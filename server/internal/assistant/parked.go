@@ -10,6 +10,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/matter/gate"
 	"github.com/nwverse/persona/server/internal/assistant/parkwatch"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
+	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistant/todo/statestore"
 	"github.com/nwverse/persona/server/internal/assistant/watchstall"
@@ -120,11 +121,11 @@ const parkElse = "A task that waits for nothing is not parked: decide it yoursel
 // readPark checks the external wait and its source-backed evidence before any review is written. The error names
 // everything missing at once.
 func readPark(reason, until, waitingOn string, evidence *ParkEvidence, now time.Time) (Parked, error) {
-	return readParkInput(reason, until, waitingOn, evidence, now, false)
+	return readParkInput(reason, until, waitingOn, evidence, now, false, parkDeploymentAdmission{})
 }
 
 // Only task_review verifies an owner decision after parsing a long date.
-func readParkInput(reason, until, waitingOn string, evidence *ParkEvidence, now time.Time, review bool) (Parked, error) {
+func readParkInput(reason, until, waitingOn string, evidence *ParkEvidence, now time.Time, review bool, deployAdmission parkDeploymentAdmission) (Parked, error) {
 	p := Parked{Reason: clip(oneLine(reason), 200), WaitingOn: strings.TrimSpace(waitingOn)}
 	var missing []string
 	if p.Reason == "" {
@@ -136,11 +137,11 @@ func readParkInput(reason, until, waitingOn string, evidence *ParkEvidence, now 
 	if p.WaitingOn == parkOwnerPriority {
 		missing = append(missing, "owner_priority is an owner decision: use needs_user with why_owner, reason, recommend, options and cost_of_waiting")
 	}
-	e, fields := readParkEvidence(evidence, p.WaitingOn, until, now)
+	e, fields := readParkEvidence(evidence, p.WaitingOn, until, now, deployAdmission)
 	missing = append(missing, fields...)
 	if e != nil && (e.Kind == "external_event" || e.Kind == "merge_review") && e.Deploy == nil && e.InteractionID == "" &&
 		githubParkPRURL(e.URL) == "" && githubIssueURL(e.URL) == "" && strings.TrimSpace(until) == "" {
-		until = unobservedExternalWait.String()
+		until = stages.UnobservedWait.String()
 	}
 	parse := parseParkUntil
 	if review {
@@ -402,7 +403,7 @@ func (s *Service) parkedEntry(ctx context.Context, r *TaskReview) *prompts.Super
 	if r.WaitReading != nil {
 		reading = r.WaitReading.Count
 	}
-	count, left := parkwatch.EntryBudget(r.Parks, reading, reminderOnlyPark(r.Evidence), reparkLimitForPolicy(s.modelLedOrchestration(ctx)))
+	count, left := parkwatch.EntryBudget(r.Parks, reading, reminderOnlyPark(r.Evidence), reparkLimitForPolicy(s.autonomousOrchestration(ctx)))
 	return &prompts.SuperviseParked{Fingerprinted: r.WaitReading != nil, ReminderOnly: reminderOnlyPark(r.Evidence), Reason: r.Reason + parkProgressWarning(r), WaitingOn: r.WaitingOn, Count: count,
 		Until: r.Until.In(s.location(ctx)).Format(toolTimeLayout), Left: left}
 }
@@ -473,9 +474,6 @@ func (s *Service) reconcileUndispatchedWait(ctx context.Context, t Todo, now tim
 		v.Reviews = append(v.Reviews, TaskReview{At: now.UTC(), Verdict: reviewParked, By: todoWaitReviewBy,
 			Reason: t.WaitingOn, Until: deadline.UTC(), WaitingOn: parkExternalEvent, Parks: 1,
 			Evidence: &ParkEvidence{Kind: parkExternalEvent, Target: t.WaitingOn, Wake: "Recheck the external result", NextActor: nextActorExternal}})
-		if len(v.Reviews) > 20 {
-			v.Reviews = v.Reviews[len(v.Reviews)-20:]
-		}
 		return true
 	})
 	if err != nil {

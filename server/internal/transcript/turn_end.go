@@ -1,6 +1,7 @@
 package transcript
 
 import (
+	"slices"
 	"strings"
 	"time"
 
@@ -34,21 +35,56 @@ func LastTurnEnd(items []proto.Item) (key string, at time.Time) {
 	return "", time.Time{}
 }
 
+// WithoutCompletionPlaceholders keeps the native end and its actual reply
+// together when a runtime appends synthetic rows on reopening a transcript.
+// A placeholder alone cannot establish that a turn completed.
+func WithoutCompletionPlaceholders(items []proto.Item) []proto.Item {
+	end := len(items)
+	for end > 0 {
+		it := items[end-1]
+		if !resumePlaceholder(it) || it.Wake || it.Task != nil || it.Injected != nil || it.ModelRefusal != nil {
+			break
+		}
+		end--
+	}
+	if end > 0 && end < len(items) && items[end-1].Kind == "turn_duration" {
+		return items[:end]
+	}
+	return items
+}
+
 // LastTurnEndForSession excludes standalone compaction from task turn recovery. Older runtimes without turn_duration
 // may confirm a completed assistant reply with StatusDone. Claude Code and Codex require a native end.
 func LastTurnEndForSession(row proto.Session, items []proto.Item) (key string, at time.Time) {
 	if row.Compaction.Running() {
 		return "", time.Time{}
 	}
-	key, at = LastTurnEnd(items)
+	key, at = LastTurnEnd(WithoutCompletionPlaceholders(items))
 	if key == "" {
 		key, at = replyTurnEnd(row, items)
 	}
-	if c := row.Compaction; c != nil && c.FinishedAt != nil && !c.StartedAt.IsZero() &&
-		!at.Before(c.StartedAt) && !at.After(*c.FinishedAt) {
+	if writtenWhileCompacting(row, at) {
 		return "", time.Time{}
 	}
 	return key, at
+}
+
+// WithoutCompactionEnds is items without the turn_duration records row's own compaction wrote: those inside its
+// interval, which LastTurnEndForSession leaves out too, and those since it started while it runs. A turn that ended
+// before the session was compacted keeps its end.
+func WithoutCompactionEnds(row proto.Session, items []proto.Item) []proto.Item {
+	if row.Compaction == nil {
+		return items
+	}
+	return slices.DeleteFunc(slices.Clone(items), func(it proto.Item) bool {
+		return it.Kind == "turn_duration" && (writtenWhileCompacting(row, it.TS) || row.Compaction.Running() && !it.TS.Before(row.Compaction.StartedAt))
+	})
+}
+
+// writtenWhileCompacting reports whether at falls inside row's finished compaction.
+func writtenWhileCompacting(row proto.Session, at time.Time) bool {
+	c := row.Compaction
+	return c != nil && c.FinishedAt != nil && !c.StartedAt.IsZero() && !at.Before(c.StartedAt) && !at.After(*c.FinishedAt)
 }
 
 func replyTurnEnd(row proto.Session, items []proto.Item) (key string, at time.Time) {

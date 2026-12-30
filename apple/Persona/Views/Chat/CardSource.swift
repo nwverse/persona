@@ -94,13 +94,13 @@ nonisolated enum CardSource {
             Supervision.tool(name, input: use.toolInput) == "ask_user"
     }
 
-    /// The agent's last words before the call at `call` in its turn, or the message that started the turn.
+    /// The agent's last answer before the call at `call` in its turn, or the message that started the turn.
     private static func message(before call: Int, in items: [Item]) -> String? {
         var i = call - 1
         while i >= 0 {
             let it = items[i]
             if it.role == "user", it.kind == .text, it.toolUseID == nil { return it.id }
-            if it.role == "assistant", it.kind == .text, !(it.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            if it.hasAnswerContent {
                 return it.id
             }
             i -= 1

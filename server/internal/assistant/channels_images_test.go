@@ -17,6 +17,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/assistant/channelpace"
 	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -42,9 +43,8 @@ func pngImage() []byte {
 	return b.Bytes()
 }
 
-// localPicturesRig is an assistant of manager id whose channel "examplechat" of kind chat sends pictures, on the
-// machine "server" of kind machine with a home of its own, its main conversation running in the directory named dir
-// there. It records what channels.send got.
+// localPicturesRig is an assistant of manager id whose "examplechat" chat sends pictures, on machine "server" with its
+// own home and main conversation in dir; it records what channels.send got.
 func localPicturesRig(t *testing.T, id, machine string, chat channel.Kind, dir string) (*Service, *fakeHub, func() []map[string]any, string) {
 	t.Helper()
 	home := t.TempDir()
@@ -73,11 +73,10 @@ func localPicturesRig(t *testing.T, id, machine string, chat channel.Kind, dir s
 	return s, f, func() []map[string]any { mu.Lock(); defer mu.Unlock(); return slices.Clone(sends) }, home
 }
 
-// An answer's picture saved in the assistant directory of a computer whose node the manager starts itself (#14462) goes
-// as a picture, in a private reply (a chat of no kind, as WeChat's, or a direct one). That is the hub's own machine for
-// the built-in manager (a Mac mini running the hub and its managers), and the same computer for another manager there,
-// from its own directory only. A conversation on another computer, a group, a topic, a mention in someone else's chat
-// and a push name it instead, indented code on the answer's first line stays code, and no node is asked for the file.
+// An answer's picture saved in the assistant directory of a computer whose node the manager starts itself (#14462)
+// goes as a picture in a private reply (a chat of no kind, as WeChat's, or a direct one): the built-in manager on the
+// hub's own machine, or another manager from its own directory only. Other computers, groups, topics, mentions in
+// someone else's chat and pushes name it instead; indented code stays code and no node is asked for the file.
 func TestChannelAnswerSendsPicturesFromThisComputer(t *testing.T) {
 	for _, c := range []struct {
 		name, id, machine string
@@ -135,9 +134,8 @@ func TestChannelAnswerSendsPicturesFromThisComputer(t *testing.T) {
 	}
 }
 
-// The turn's prompt offers files of the working directory only where an answer's are read: a channel that sends
-// pictures, not a mention, a local computer, and a conversation running in the assistant directory (not the health
-// space's).
+// The turn's prompt offers files only where an answer's are read: a channel that sends pictures, no mention, on a
+// local computer, in a conversation running in the assistant directory (not the health space's).
 func TestChannelPromptOffersFilesOnlyWhereTheyAreSent(t *testing.T) {
 	for _, c := range []struct {
 		name, machine string
@@ -154,10 +152,13 @@ func TestChannelPromptOffersFilesOnlyWhereTheyAreSent(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			s, _, _, _ := localPicturesRig(t, "assistant", c.machine, c.chat, c.dir)
+			if c.dir == "health" {
+				newClaimedHealthExt(s)
+			} // #38749: Health-space writes are refused while Health is off
 			v, _, err := s.pluginChannelNow(context.Background(), "examplechat")
 			var turn *preparedChannelTurn
 			if err == nil {
-				turn, err = s.prepareChannelTurn(context.Background(), threadBindingRef{channel: "examplechat"}, v, channel.Message{ID: "m2", Text: "画个图", Owner: new(true), ChatID: string(c.kind), ChatKind: c.kind})
+				turn, err = s.prepareChannelTurn(context.Background(), channelpace.NewBinding("examplechat", "", 0, 0, 0), v, channel.Message{ID: "m2", Text: "画个图", Owner: new(true), ChatID: string(c.kind), ChatKind: c.kind})
 			}
 			if err != nil || turn == nil {
 				t.Fatalf("prepareChannelTurn: %+v %v", turn, err)

@@ -14,7 +14,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
-	"github.com/nwverse/persona/server/internal/assistant/settings"
+	"github.com/nwverse/persona/server/internal/assistant/settings/permissions"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
@@ -75,6 +75,9 @@ func (st *parkWatchIntegrationStore) ClaimParkWatches(_ context.Context, now tim
 		cp.Condition = slices.Clone(r.Condition)
 		cp.Observation = slices.Clone(r.Observation)
 		out = append(out, cp)
+		if len(out) == db.ParkWatchClaimLimit {
+			break
+		}
 	}
 	st.claimCount += len(out)
 	return out, nil
@@ -211,9 +214,32 @@ type parkWatchIntegrationDevices struct {
 	hash       string
 	summary    string
 	exitCode   int
+	offline    bool
+}
+
+func (d *parkWatchIntegrationDevices) setOffline(v bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.offline = v
+}
+
+func (d *parkWatchIntegrationDevices) ConnectedNodeIDs() []string {
+	d.mu.Lock()
+	off := d.offline
+	d.mu.Unlock()
+	if off {
+		return nil
+	}
+	return d.autonomyTestDevices.ConnectedNodeIDs()
 }
 
 func (d *parkWatchIntegrationDevices) NodeAnnounced(_, capability string) bool {
+	d.mu.Lock()
+	off := d.offline
+	d.mu.Unlock()
+	if off {
+		return false
+	}
 	return capability == nodeproto.ParkWatch || capability == nodeproto.ParkWatchPatterns || capability == nodeproto.ParkWatchSinkRedirects
 }
 
@@ -512,9 +538,46 @@ func watchParkAtFromTodo(t *testing.T, svc *assistant.Service, id string) time.T
 	return at
 }
 
+func TestParkWatchDrainsFullBatches(t *testing.T) {
+	for _, count := range []int{9, 17} {
+		t.Run(fmt.Sprint(count), func(t *testing.T) {
+			svc, st, devs, _, _ := seedParkWatchService(t, permissions.OrchestrationAutonomous, false)
+			args := mustJSON(t, map[string]any{
+				"kind": "blocked", "text": "Waiting for build",
+				"watch": map[string]any{
+					"until": "1h", "target": "Build", "wake": "Build changes",
+					"condition": map[string]any{"machine": "server", "command": "gh run list", "trigger": "changed"},
+				},
+			})
+			var id string
+			for i := range count {
+				todoID, worker := spawnSupervisedTodo(t, svc, devs, fmt.Sprintf("Watch build %d", i))
+				if res := callAgentMCP(t, svc, "server", worker, "report_to_supervisor", args); res.IsError {
+					t.Fatalf("park %s: %+v", todoID, res)
+				}
+				id = todoID
+			}
+			// One manual check must drain the backlog without another request or tick.
+			body := fmt.Sprintf(`{"park_at":%q}`, watchParkAtFromTodo(t, svc, id).Format(time.RFC3339Nano))
+			rec := doHTTP(t, svc, http.MethodPost, "/api/v1/todos/"+id+"/watch/check", "full", body)
+			if rec.Code != http.StatusAccepted {
+				t.Fatal(rec.Code, rec.Body.String())
+			}
+			waitUntilTrue(t, "all watches finished", func() bool { return st.finishes() == count })
+			st.mu.Lock()
+			defer st.mu.Unlock()
+			for _, row := range st.rows {
+				if !row.LeaseUntil.IsZero() || !row.NextAt.After(time.Now()) {
+					t.Fatalf("watch %s still leased or due", row.TodoID)
+				}
+			}
+		})
+	}
+}
+
 func TestAutonomousParkWatchExecutionSweepManualAndRevertToGuided(t *testing.T) {
 	ctx := context.Background()
-	svc, st, devs, logs, _ := seedParkWatchService(t, settings.OrchestrationAutonomous, false)
+	svc, st, devs, logs, _ := seedParkWatchService(t, permissions.OrchestrationAutonomous, false)
 
 	todoID, _ := spawnSupervisedTodo(t, svc, devs, "Verify deployment job 42")
 	helperID, _ := spawnSupervisedTodo(t, svc, devs, "Low-risk watch helper")
@@ -631,7 +694,7 @@ func TestAutonomousParkWatchExecutionSweepManualAndRevertToGuided(t *testing.T) 
 	callsBeforeGuided := devs.calls(highCmd2)
 
 	// Switch back to guided while park_watch_auto_approve remains false and no exact approval exists.
-	setOrchestrationTier(t, st, settings.OrchestrationGuided, false)
+	setOrchestrationTier(t, st, permissions.OrchestrationGuided, false)
 
 	// Manual "Check now" must fail loudly with 403 Forbidden (never a false 202 Accepted).
 	checkBody2 := fmt.Sprintf(`{"park_at":%q}`, parkAt2.Format(time.RFC3339Nano))
@@ -700,14 +763,14 @@ func TestAutonomousParkWatchExecutionSweepManualAndRevertToGuided(t *testing.T) 
 	}
 
 	// Re-enabling autonomous immediately lets manual watch/check execute without waiting on a stale 3m lease.
-	setOrchestrationTier(t, st, settings.OrchestrationAutonomous, false)
+	setOrchestrationTier(t, st, permissions.OrchestrationAutonomous, false)
 	requestManualWatchCheckUntil(t, svc, todoID, parkAt2, "watch executes immediately after re-enabling autonomous", func() bool {
 		return devs.calls(highCmd2) >= callsBeforeGuided+1
 	})
 }
 
 func TestAutonomousParkWatchAgentRecordedByAndRevert(t *testing.T) {
-	svc, st, devs, _, _ := seedParkWatchService(t, settings.OrchestrationAutonomous, false)
+	svc, st, devs, _, _ := seedParkWatchService(t, permissions.OrchestrationAutonomous, false)
 
 	todoID, workerSess := spawnSupervisedTodo(t, svc, devs, "Deploy service 99")
 	const agentCmd = "custom-cli deploy status 99"
@@ -752,7 +815,7 @@ func TestAutonomousParkWatchAgentRecordedByAndRevert(t *testing.T) {
 	})
 
 	// Switching to guided must immediately deny manual check.
-	setOrchestrationTier(t, st, settings.OrchestrationGuided, false)
+	setOrchestrationTier(t, st, permissions.OrchestrationGuided, false)
 	rec = doHTTP(t, svc, http.MethodPost, "/api/v1/todos/"+todoID+"/watch/check", "full", fmt.Sprintf(`{"park_at":%q}`, parkAt.Format(time.RFC3339Nano)))
 	if rec.Code != http.StatusForbidden {
 		t.Fatalf("agent watch manual check under guided = %d %s, want 403", rec.Code, rec.Body.String())
@@ -760,12 +823,12 @@ func TestAutonomousParkWatchAgentRecordedByAndRevert(t *testing.T) {
 }
 
 func TestAutonomousParkWatchWaitUntilAgentWaitAndRevert(t *testing.T) {
-	svc, st, devs, _, _ := seedParkWatchService(t, settings.OrchestrationAutonomous, false)
+	svc, st, devs, _, _ := seedParkWatchService(t, permissions.OrchestrationAutonomous, false)
 	if err := st.PutSetting(context.Background(), "assistant", map[string]any{
 		"machine_id":              "server",
 		"main":                    "main-sess",
 		"leaders":                 []string{"lead-sess"},
-		"orchestration_policy":    settings.OrchestrationAutonomous,
+		"orchestration_policy":    permissions.OrchestrationAutonomous,
 		"park_watch_auto_approve": false,
 		"wait_until":              true,
 	}); err != nil {
@@ -809,7 +872,7 @@ func TestAutonomousParkWatchWaitUntilAgentWaitAndRevert(t *testing.T) {
 		return json.Unmarshal(row.Observation, &obs) == nil && !obs.CheckedAt.IsZero()
 	})
 
-	setOrchestrationTier(t, st, settings.OrchestrationGuided, false)
+	setOrchestrationTier(t, st, permissions.OrchestrationGuided, false)
 	rec = doHTTP(t, svc, http.MethodPost, "/api/v1/todos/"+todoID+"/watch/check", "full", fmt.Sprintf(`{"park_at":%q}`, parkAt.Format(time.RFC3339Nano)))
 	if rec.Code != http.StatusForbidden {
 		t.Fatalf("wait_until watch manual check under guided = %d %s, want 403", rec.Code, rec.Body.String())
@@ -818,7 +881,7 @@ func TestAutonomousParkWatchWaitUntilAgentWaitAndRevert(t *testing.T) {
 
 func TestAutonomousParkWatchForbiddenAndStoreErrorFailClosed(t *testing.T) {
 	ctx := context.Background()
-	svc, st, devs, logs, _ := seedParkWatchService(t, settings.OrchestrationAutonomous, false)
+	svc, st, devs, logs, _ := seedParkWatchService(t, permissions.OrchestrationAutonomous, false)
 
 	todoID, _ := spawnSupervisedTodo(t, svc, devs, "Verify policy fail-closed")
 	until := time.Now().UTC().Add(time.Hour).Format(time.RFC3339)
@@ -893,4 +956,93 @@ func TestAutonomousParkWatchForbiddenAndStoreErrorFailClosed(t *testing.T) {
 	if !logs.has("manual watch check authorization failed (approval_store_error)") {
 		t.Fatalf("expected approval_store_error log")
 	}
+}
+
+func TestParkWatchSurvivesTransientNodeReconnectBlipsAndResumes(t *testing.T) {
+	ctx := context.Background()
+	svc, st, devs, _, _ := seedParkWatchService(t, permissions.OrchestrationAutonomous, false)
+
+	todoID, _ := spawnSupervisedTodo(t, svc, devs, "Wait for PR checks to merge")
+	until := time.Now().UTC().Add(time.Hour).Format(time.RFC3339)
+	const cmd = "gh pr checks 49283"
+	parkArgs := mustJSON(t, map[string]any{
+		"todo_id":    todoID,
+		"verdict":    "parked",
+		"waiting_on": "external_event",
+		"until":      until,
+		"reason":     "Wait for PR checks to complete",
+		"evidence": map[string]any{
+			"kind":       "watch",
+			"target":     "PR #49283",
+			"wake":       "Checks change",
+			"next_actor": "external",
+			"watch": map[string]any{
+				"machine":    "server",
+				"command":    cmd,
+				"trigger":    "changed",
+				"interval_s": 300,
+				"timeout_s":  10,
+			},
+		},
+	})
+	if res := svc.Tool(ctx, assistant.ToolCall{Name: "task_review", MachineID: "server", SessionID: "main-sess", Arguments: parkArgs}); res.IsError {
+		t.Fatalf("park watch failed: %+v", res)
+	}
+	parkAt := watchParkAtFromTodo(t, svc, todoID)
+	waitUntilTrue(t, "initial baseline observation", func() bool {
+		row, ok := st.rowFor(todoID, parkAt)
+		if !ok {
+			return false
+		}
+		var obs db.ParkWatchObservation
+		return json.Unmarshal(row.Observation, &obs) == nil && obs.Baseline != ""
+	})
+
+	// Simulate 3 consecutive polls landing during brief LAN disconnect/reconnect blips.
+	devs.setOffline(true)
+	for i := 1; i <= 3; i++ {
+		beforeFinishes := st.finishes()
+		st.makeDue(todoID, parkAt, time.Now().UTC().Add(-time.Second))
+		requestManualWatchCheckUntil(t, svc, todoID, parkAt, fmt.Sprintf("offline probe %d recorded", i), func() bool {
+			return st.finishes() > beforeFinishes
+		})
+		row, ok := st.rowFor(todoID, parkAt)
+		if !ok || row.Stopped || row.WakeKey != "" {
+			t.Fatalf("offline probe %d prematurely ended watch: %+v", i, row)
+		}
+		if row.NextAt.Sub(time.Now().UTC()) > 30*time.Second {
+			t.Fatalf("offline probe %d did not schedule short retry delay: next_at=%v", i, row.NextAt)
+		}
+		var obs db.ParkWatchObservation
+		if err := json.Unmarshal(row.Observation, &obs); err != nil || obs.Failures != i || obs.OfflineSince.IsZero() {
+			t.Fatalf("offline probe %d observation = %+v err=%v", i, obs, err)
+		}
+		item := fetchTodoView(t, svc, todoID)
+		sup, _ := item["supervision"].(map[string]any)
+		if sup["state"] != "parked" {
+			t.Fatalf("offline probe %d bounced parked task to state=%v", i, sup["state"])
+		}
+	}
+
+	// Node reconnects and output changes -> resets offline failure streak and wakes review on real hit.
+	devs.setOffline(false)
+	devs.setOutput(strings.Repeat("b", 64), "all checks green", 0)
+	beforeFinishes := st.finishes()
+	st.makeDue(todoID, parkAt, time.Now().UTC().Add(-time.Second))
+	requestManualWatchCheckUntil(t, svc, todoID, parkAt, "post-reconnect hit wakes watch", func() bool {
+		return st.finishes() > beforeFinishes
+	})
+	row, ok := st.rowFor(todoID, parkAt)
+	if !ok || !strings.HasPrefix(row.WakeKey, "hit@") {
+		t.Fatalf("post-reconnect row = %+v, want hit wake", row)
+	}
+	var obs db.ParkWatchObservation
+	if err := json.Unmarshal(row.Observation, &obs); err != nil || !obs.Hit || obs.Failures != 0 || !obs.OfflineSince.IsZero() {
+		t.Fatalf("post-reconnect observation = %+v err=%v", obs, err)
+	}
+	waitUntilTrue(t, "hit transitions supervision to pending_review", func() bool {
+		item := fetchTodoView(t, svc, todoID)
+		sup, _ := item["supervision"].(map[string]any)
+		return sup["state"] == "pending_review"
+	})
 }

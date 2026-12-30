@@ -8,11 +8,13 @@ import persona.core.contracts.Machine
 import persona.core.contracts.api.AssistantConfig
 import persona.core.contracts.api.AssistantConfigUpdate
 import persona.core.contracts.api.AssistantGovernanceBounds
+import persona.core.contracts.api.AssistantManagerChoice
 import persona.core.contracts.api.AutoSupervisionMode
 import persona.core.contracts.api.DefaultRepositoryProviders
 import persona.core.contracts.api.DirectionLeader
 import persona.core.contracts.api.DirectionNotesConflictException
 import persona.core.contracts.api.DirectionNotesResult
+import persona.core.contracts.api.ManagerRoster
 import persona.core.contracts.api.OrchestrationPolicy
 import persona.core.contracts.api.RepositoryBinding
 import persona.core.contracts.api.RepositoryCatalog
@@ -22,7 +24,6 @@ import persona.core.contracts.api.RepositoryProvider
 import persona.core.contracts.api.RepositoryRemoval
 import persona.core.contracts.api.StandingMemoryBytes
 import persona.core.contracts.api.AssistantManagement
-import persona.core.contracts.api.AssistantRefused
 import persona.core.contracts.api.AssistantSkills
 import persona.core.contracts.api.MemoryEdit
 import persona.core.contracts.api.MemoryFile
@@ -71,6 +72,7 @@ internal interface AssistantSettingsApi {
     suspend fun taskTrust(): List<TaskTrustKind> = throw UnsupportedOperationException("Task trust unavailable")
     suspend fun revokeTaskTrust(key: String): Unit = throw UnsupportedOperationException("Task trust unavailable")
     suspend fun leaders(): List<DirectionLeader> = throw UnsupportedOperationException("Leaders unavailable")
+    suspend fun directionNotes(id: String): DirectionLeader? = null
     suspend fun updateDirectionNotes(id: String, notes: String, notesAt: String?): DirectionNotesResult =
         throw UnsupportedOperationException("Direction notes unavailable")
     suspend fun repositories(): RepositoryCatalog = throw UnsupportedOperationException("Repositories unavailable")
@@ -102,6 +104,7 @@ internal fun AssistantManagement.settingsApi(): AssistantSettingsApi {
         override suspend fun taskTrust() = management.taskTrust()
         override suspend fun revokeTaskTrust(key: String) = management.revokeTaskTrust(key)
         override suspend fun leaders() = management.leaders()
+        override suspend fun directionNotes(id: String) = management.directionNotes(id)
         override suspend fun updateDirectionNotes(id: String, notes: String, notesAt: String?) =
             management.updateDirectionNotes(id, notes, notesAt)
         override suspend fun repositories() = management.repositories()
@@ -123,12 +126,39 @@ internal interface TimezoneChoice {
     var followPhone: Boolean
 }
 
+internal fun timezoneFollowPhoneKey(choice: AssistantManagerChoice.Choice): String? {
+    val hub = choice.hubId?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+    val manager = timezoneChoiceManager(choice)
+    return "timezone.follow_phone.v2.${hub.length}:$hub.${manager.length}:$manager"
+}
+
+private fun timezoneChoiceManager(choice: AssistantManagerChoice.Choice): String =
+    choice.shown.trim().ifBlank {
+        choice.defaultId.trim().ifBlank { ManagerRoster.ASSISTANT_MANAGER }
+    }
+
 internal class StoredTimezoneChoice(context: Context) : TimezoneChoice {
     private val preferences = context.applicationContext.getSharedPreferences("persona-assistant", Context.MODE_PRIVATE)
+    @Volatile private var unscoped: Pair<Pair<Long, String>, Boolean>? = null
+
     override val phoneZone: String get() = TimeZone.getDefault().id
     override var followPhone: Boolean
-        get() = preferences.getBoolean("timezone.follow_phone", true)
-        set(value) { preferences.edit().putBoolean("timezone.follow_phone", value).apply() }
+        get() {
+            val choice = AssistantManagerChoice.current.value
+            val key = timezoneFollowPhoneKey(choice)
+            if (key != null) return preferences.getBoolean(key, true)
+            val saved = unscoped
+            return if (saved != null && saved.first == (choice.generation to timezoneChoiceManager(choice))) saved.second else true
+        }
+        set(value) {
+            val choice = AssistantManagerChoice.current.value
+            val key = timezoneFollowPhoneKey(choice)
+            if (key != null) {
+                preferences.edit().putBoolean(key, value).apply()
+            } else {
+                unscoped = (choice.generation to timezoneChoiceManager(choice)) to value
+            }
+        }
 }
 
 /** The zone to send so the hub follows the phone; null when it already does or the user picked one. */
@@ -279,6 +309,8 @@ internal class AssistantSettingsState(
      */
     private val mainChanged: suspend () -> Unit = {},
     private val recentTaskChatsChanged: suspend () -> suspend (Boolean?) -> Unit = { {} },
+    /** Current conversation titles by session id, used to label pinned conversations in the notes list (#40579). */
+    private val conversationTitles: () -> Map<String, String> = { emptyMap() },
     /** After a move: the conversation list now comes from the other machine. */
     private val onMoved: suspend () -> Unit = {},
 ) {
@@ -287,6 +319,21 @@ internal class AssistantSettingsState(
     val phoneZone: String get() = timezone.phoneZone
 
     private var configRevision = 0L
+
+    // Per-list read fences. A load captures the generation it started at; a newer load or a write that changes the
+    // list advances it, so a slow stale reply can never overwrite newer state.
+    private var memoryGeneration = 0
+    private var skillsGeneration = 0
+    private var placesGeneration = 0
+    private var taskTrustGeneration = 0
+    private var directionNotesGeneration = 0
+    private var repositoriesGeneration = 0
+
+    // Whether a hub response has ever been written after passing its generation check. Optimistic rows, failed reads
+    // and unsupported reads do not set this, so an interrupted first read stays distinguishable from a real refresh.
+    private var placesLoadedFromHub = false
+    private var repositoriesLoadedFromHub = false
+
     private val recentTaskChatsLock = Mutex()
 
     private fun set(change: AssistantSettingsUiState.() -> AssistantSettingsUiState) = mutable.update(change)
@@ -339,6 +386,7 @@ internal class AssistantSettingsState(
     /** A default for future conversations; never writes the current conversation's mode. */
     suspend fun setDefaultPermission(mode: String) {
         val config = state.value.config ?: return
+        if (config.supportsPermissionTier) return
         val owner = config.manager?.takeIf(String::isNotBlank) ?: return
         if (!state.value.permissionSupported ||
             (config.defaultPermissionMode ?: "default") == mode) return
@@ -517,6 +565,7 @@ internal class AssistantSettingsState(
     /** Task orchestration policy (#18766): confirmed by hub echo. Autonomous always requires explicit confirmation. */
     suspend fun setOrchestrationPolicy(policy: OrchestrationPolicy, confirmAutonomous: Boolean = false) {
         val config = state.value.config ?: return
+        if (config.supportsPermissionTier) return
         val current = config.effectiveOrchestrationPolicy ?: return
         if (state.value.busy || current == policy || policy !in OrchestrationPolicy.OPTIONS) return
         if (policy == OrchestrationPolicy.Autonomous && !confirmAutonomous) return
@@ -538,6 +587,7 @@ internal class AssistantSettingsState(
      */
     suspend fun chooseOrchestrationPolicy(policy: OrchestrationPolicy) {
         val config = state.value.config ?: return
+        if (config.supportsPermissionTier) return
         val current = config.effectiveOrchestrationPolicy ?: return
         if (state.value.busy || current == policy || policy !in OrchestrationPolicy.OPTIONS) return
         if (policy == OrchestrationPolicy.Autonomous) {
@@ -730,28 +780,51 @@ internal class AssistantSettingsState(
     }
 
     suspend fun loadMemory() {
+        val generation = ++memoryGeneration
         set { copy(memory = memory.copy(loading = true, failed = false)) }
         try {
             val entries = memoryEntries(api.memory())
+            currentCoroutineContext().ensureActive()
+            if (generation != memoryGeneration) return
             set { copy(memory = MemoryState(entries)) }
-        } catch (error: CancellationException) { throw error }
-        catch (_: Exception) { set { copy(memory = memory.copy(loading = false, failed = true)) } }
+        } catch (error: CancellationException) {
+            if (generation == memoryGeneration) set { copy(memory = memory.copy(loading = false)) }
+            throw error
+        }
+        catch (_: Exception) {
+            if (generation == memoryGeneration) set { copy(memory = memory.copy(loading = false, failed = true)) }
+        }
     }
 
     /** A failed reload keeps the list it had, like iOS; the reason shows only while there is nothing to list. */
     suspend fun loadSkills() {
+        val generation = ++skillsGeneration
         set { copy(skills = skills.copy(loading = true)) }
         try {
             val list = api.skills()
+            currentCoroutineContext().ensureActive()
+            if (generation != skillsGeneration) return
             set { copy(skills = SkillsState(list)) }
-        } catch (error: CancellationException) { throw error }
+        } catch (error: CancellationException) {
+            if (generation == skillsGeneration) set { copy(skills = skills.copy(loading = false)) }
+            throw error
+        }
         catch (error: Exception) {
-            val reason = (error as? AssistantRefused)?.message?.trim()?.ifEmpty { null }
+            if (generation != skillsGeneration) return
+            val reason = hubOwnedReason(error)
             set { copy(skills = skills.copy(loading = false, failed = true, reason = reason)) }
         }
     }
 
+    /** Fences an in-flight memory read and clears its loading flag before the write starts. */
+    private fun beginMemoryWrite() {
+        memoryGeneration++
+        set { copy(memory = memory.copy(loading = false)) }
+    }
+
     suspend fun saveMemory(name: String, edit: MemoryEdit): Boolean {
+        if (state.value.busy) return false
+        beginMemoryWrite()
         val saved = perform(SettingsText(R.string.assistant_settings_save_failed), preferMessage = true) {
             val updated = api.editMemory(name, edit)
             set { copy(memory = memory.copy(entries = memory.entries?.map { if (it.file.name == name) parseMemory(updated) else it })) }
@@ -762,6 +835,8 @@ internal class AssistantSettingsState(
     }
 
     suspend fun deleteMemory(name: String): Boolean {
+        if (state.value.busy) return false
+        beginMemoryWrite()
         val deleted = perform(SettingsText(R.string.assistant_settings_delete_failed)) {
             api.deleteMemory(name)
             set { copy(memory = memory.copy(entries = memory.entries?.filterNot { it.file.name == name })) }
@@ -773,13 +848,21 @@ internal class AssistantSettingsState(
 
     /** A failed reload keeps the list it had; [PlacesState.error] is shown only while there is nothing to list. */
     suspend fun loadPlaces() {
+        val generation = ++placesGeneration
         set { copy(places = places.copy(loading = true, failed = false)) }
         try {
             val entries = api.places()
+            currentCoroutineContext().ensureActive()
+            if (generation != placesGeneration) return
             set { copy(places = PlacesState(entries = entries)) }
-        } catch (error: CancellationException) { throw error }
+            placesLoadedFromHub = true
+        } catch (error: CancellationException) {
+            if (generation == placesGeneration) set { copy(places = places.copy(loading = false)) }
+            throw error
+        }
         catch (error: Exception) {
-            val reason = error.message?.trim()?.ifEmpty { null }
+            if (generation != placesGeneration) return
+            val reason = failureDetailReason(error)
             set {
                 copy(places = places.copy(loading = false, failed = true, error = reason ?: places.error))
             }
@@ -789,6 +872,12 @@ internal class AssistantSettingsState(
     /** Adds or updates a place; null when the hub refused (busy, duplicate name, …). Trims name and address first. */
     suspend fun savePlace(place: SavedPlace): SavedPlace? {
         if (state.value.busy) return null
+        // A create can outrun the first places read. The optimistic row makes entries non-null without proving the
+        // full list arrived, so the hub-authoritative flag decides whether a reconcile is still owed.
+        val authoritativeBeforeWrite = placesLoadedFromHub
+        val interruptedUnloadedRead = state.value.places.loading && !authoritativeBeforeWrite
+        val writeGeneration = ++placesGeneration
+        set { copy(places = places.copy(loading = false)) }
         val draft = place.copy(
             name = place.name.trim(),
             address = place.address.trim(),
@@ -806,6 +895,10 @@ internal class AssistantSettingsState(
             }
             done(SettingsText(R.string.assistant_settings_places_saved, result.name))
         }
+        val reconcileInitialLoad = placesGeneration == writeGeneration &&
+            !placesLoadedFromHub &&
+            (ok || interruptedUnloadedRead)
+        if (reconcileInitialLoad) quietly { loadPlaces() }
         return if (ok) saved else null
     }
 
@@ -813,11 +906,24 @@ internal class AssistantSettingsState(
     suspend fun deletePlace(place: SavedPlace): Boolean {
         // Busy first: otherwise an optimistic remove rolls back with a reload and no message (#9293 R7).
         if (place.id.isBlank() || state.value.busy) return false
+        val generation = ++placesGeneration
         val before = state.value.places.entries
-        set { copy(places = places.copy(entries = places.entries?.filterNot { it.id == place.id })) }
-        val deleted = perform(SettingsText(R.string.assistant_settings_delete_failed)) {
-            api.deletePlace(place.id)
-            done(SettingsText(R.string.assistant_settings_places_deleted, place.name))
+        set {
+            copy(
+                places = places.copy(
+                    entries = places.entries?.filterNot { it.id == place.id },
+                    loading = false,
+                ),
+            )
+        }
+        val deleted = try {
+            perform(SettingsText(R.string.assistant_settings_delete_failed)) {
+                api.deletePlace(place.id)
+                done(SettingsText(R.string.assistant_settings_places_deleted, place.name))
+            }
+        } catch (cancelled: CancellationException) {
+            if (placesGeneration == generation) set { copy(places = places.copy(entries = before)) }
+            throw cancelled
         }
         if (!deleted) {
             set { copy(places = places.copy(entries = before)) }
@@ -838,9 +944,7 @@ internal class AssistantSettingsState(
         return try { block(); true }
         catch (error: CancellationException) { throw error }
         catch (error: Exception) {
-            val text = if (preferMessage) {
-                error.message?.trim()?.takeIf { it.isNotEmpty() }?.let(SettingsText::plain) ?: failure
-            } else failure
+            val text = if (preferMessage) failureSettingsText(error, failure) else failure
             set { copy(notice = SettingsNotice(text, error = true)) }
             false
         }
@@ -923,6 +1027,18 @@ internal class AssistantSettingsState(
             rollback = { it.copy(taskWorkspacePreference = was) },
             update = AssistantConfigUpdate(taskWorkspacePreference = pref),
             verify = { it.taskWorkspacePreference == null || it.taskWorkspacePreference == pref },
+        )
+    }
+
+    suspend fun setAgentReplyWakeDefault(mode: String): Boolean {
+        val config = state.value.config ?: return false
+        val was = config.agentReplyWakeDefault ?: return false
+        if (was == mode || mode !in AssistantGovernanceBounds.REPLY_WAKE_DEFAULTS) return false
+        return updateGovernanceConfig(
+            optimistic = { it.copy(agentReplyWakeDefault = mode) },
+            rollback = { it.copy(agentReplyWakeDefault = was) },
+            update = AssistantConfigUpdate(agentReplyWakeDefault = mode),
+            verify = { it.agentReplyWakeDefault == null || it.agentReplyWakeDefault == mode },
         )
     }
 
@@ -1225,7 +1341,7 @@ internal class AssistantSettingsState(
         } catch (error: CancellationException) {
             throw error
         } catch (error: Exception) {
-            AutoCompactSaveOutcome.Failed(error.message?.trim().orEmpty())
+            AutoCompactSaveOutcome.Failed(failureDetailReason(error).orEmpty())
         } finally {
             set { copy(busy = false) }
         }
@@ -1234,26 +1350,45 @@ internal class AssistantSettingsState(
     // ------------------------------------------------------------------ Task trust
 
     suspend fun loadTaskTrust() {
+        val generation = ++taskTrustGeneration
         set { copy(taskTrust = taskTrust.copy(loading = true, failed = false)) }
         try {
             val kinds = api.taskTrust()
+            currentCoroutineContext().ensureActive()
+            if (generation != taskTrustGeneration) return
             set { copy(taskTrust = TaskTrustState(kinds = kinds, supported = true)) }
         } catch (error: CancellationException) {
+            if (generation == taskTrustGeneration) set { copy(taskTrust = taskTrust.copy(loading = false)) }
             throw error
         } catch (_: UnsupportedOperationException) {
-            set { copy(taskTrust = TaskTrustState(supported = false)) }
+            if (generation == taskTrustGeneration) set { copy(taskTrust = TaskTrustState(supported = false)) }
         } catch (_: Exception) {
-            set { copy(taskTrust = taskTrust.copy(loading = false, failed = true)) }
+            if (generation == taskTrustGeneration) set { copy(taskTrust = taskTrust.copy(loading = false, failed = true)) }
         }
     }
 
     suspend fun revokeTaskTrust(kind: TaskTrustKind): Boolean {
         if (kind.key.isBlank() || state.value.busy) return false
+        val generation = ++taskTrustGeneration
         val before = state.value.taskTrust.kinds
-        set { copy(taskTrust = taskTrust.copy(kinds = taskTrust.kinds?.filterNot { it.key == kind.key })) }
-        val ok = perform(SettingsText(R.string.assistant_settings_delete_failed), preferMessage = true) {
-            api.revokeTaskTrust(kind.key)
-            done(SettingsText(R.string.assistant_governance_task_trust_revoked))
+        set {
+            copy(
+                taskTrust = taskTrust.copy(
+                    kinds = taskTrust.kinds?.filterNot { it.key == kind.key },
+                    loading = false,
+                ),
+            )
+        }
+        val ok = try {
+            perform(SettingsText(R.string.assistant_settings_delete_failed), preferMessage = true) {
+                api.revokeTaskTrust(kind.key)
+                done(SettingsText(R.string.assistant_governance_task_trust_revoked))
+            }
+        } catch (cancelled: CancellationException) {
+            if (taskTrustGeneration == generation) {
+                set { copy(taskTrust = taskTrust.copy(kinds = before)) }
+            }
+            throw cancelled
         }
         if (!ok) {
             set { copy(taskTrust = taskTrust.copy(kinds = before)) }
@@ -1265,16 +1400,59 @@ internal class AssistantSettingsState(
     // ------------------------------------------------------------------ Direction notes
 
     suspend fun loadLeaders() {
+        val generation = ++directionNotesGeneration
         set { copy(directionNotes = directionNotes.copy(loading = true, failed = false)) }
         try {
             val active = api.leaders().filter { it.id.isNotBlank() && !it.ended }
-            set { copy(directionNotes = DirectionNotesState(leaders = active, supported = true)) }
+            currentCoroutineContext().ensureActive()
+            val seen = active.mapTo(HashSet()) { it.id }
+            val cfg = state.value.config ?: try {
+                api.config()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                null
+            }
+            val mainId = cfg?.main?.takeIf(String::isNotBlank)
+            val background = cfg?.backgroundSupervisor?.takeIf(String::isNotBlank)
+            val titleMap = conversationTitles()
+            val pinnedEntries = cfg?.conversationPins.orEmpty().mapNotNull { raw ->
+                val id = raw.normalized()?.conversationId ?: return@mapNotNull null
+                if (id == mainId || id == background || !seen.add(id)) return@mapNotNull null
+                val fallbackTitle = titleMap[id].orEmpty()
+                val detail = try {
+                    api.directionNotes(id)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    null
+                }
+                DirectionLeader(
+                    id = id,
+                    name = detail?.name.orEmpty(),
+                    title = detail?.title?.takeIf(String::isNotBlank) ?: fallbackTitle,
+                    project = detail?.project.orEmpty(),
+                    ended = false,
+                    notes = detail?.notes.orEmpty(),
+                    notesAt = detail?.notesAt,
+                )
+            }
+            currentCoroutineContext().ensureActive()
+            if (generation != directionNotesGeneration) return
+            set { copy(directionNotes = DirectionNotesState(leaders = active + pinnedEntries, supported = true)) }
         } catch (error: CancellationException) {
+            if (generation == directionNotesGeneration) {
+                set { copy(directionNotes = directionNotes.copy(loading = false)) }
+            }
             throw error
         } catch (_: UnsupportedOperationException) {
-            set { copy(directionNotes = DirectionNotesState(supported = false)) }
+            if (generation == directionNotesGeneration) {
+                set { copy(directionNotes = DirectionNotesState(supported = false)) }
+            }
         } catch (_: Exception) {
-            set { copy(directionNotes = directionNotes.copy(loading = false, failed = true)) }
+            if (generation == directionNotesGeneration) {
+                set { copy(directionNotes = directionNotes.copy(loading = false, failed = true)) }
+            }
         }
     }
 
@@ -1288,8 +1466,15 @@ internal class AssistantSettingsState(
     ): DirectionNotesResult? {
         if (leaderId.isBlank() || notes.codePointCount(0, notes.length) > AssistantGovernanceBounds.DIRECTION_NOTES_MAX) return null
         if (state.value.busy) return null
+        directionNotesGeneration++
         val conflictAt = state.value.directionNotes.conflict?.takeIf { it.leaderId == leaderId }?.currentNotesAt
-        set { copy(busy = true, notice = null, directionNotes = directionNotes.copy(conflict = null)) }
+        set {
+            copy(
+                busy = true,
+                notice = null,
+                directionNotes = directionNotes.copy(conflict = null, loading = false),
+            )
+        }
         return try {
             val at = if (forceOverwrite) {
                 conflictAt ?: state.value.directionNotes.leaders?.firstOrNull { it.id == leaderId }?.notesAt
@@ -1321,8 +1506,7 @@ internal class AssistantSettingsState(
             }
             null
         } catch (error: Exception) {
-            val text = error.message?.trim()?.takeIf { it.isNotEmpty() }?.let(SettingsText::plain)
-                ?: SettingsText(R.string.assistant_settings_save_failed)
+            val text = failureSettingsText(error, SettingsText(R.string.assistant_settings_save_failed))
             set { copy(notice = SettingsNotice(text, error = true)) }
             null
         } finally {
@@ -1333,10 +1517,20 @@ internal class AssistantSettingsState(
     // ------------------------------------------------------------------ Repositories CRUD
 
     suspend fun loadRepositories() {
+        val generation = ++repositoriesGeneration
         set { copy(repositories = repositories.copy(loading = true, failed = false)) }
         try {
             val catalog = api.repositories()
-            val providers = runCatching { api.repositoryProviders() }.getOrDefault(DefaultRepositoryProviders)
+            currentCoroutineContext().ensureActive()
+            val providers = try {
+                api.repositoryProviders()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                DefaultRepositoryProviders
+            }
+            currentCoroutineContext().ensureActive()
+            if (generation != repositoriesGeneration) return
             set {
                 copy(
                     repositories = repositories.copy(
@@ -1349,20 +1543,28 @@ internal class AssistantSettingsState(
                     ),
                 )
             }
+            repositoriesLoadedFromHub = true
         } catch (error: CancellationException) {
+            if (generation == repositoriesGeneration) {
+                set { copy(repositories = repositories.copy(loading = false)) }
+            }
             throw error
         } catch (_: UnsupportedOperationException) {
-            set { copy(repositories = RepositoriesState(supported = false)) }
+            if (generation == repositoriesGeneration) {
+                set { copy(repositories = RepositoriesState(supported = false)) }
+            }
         } catch (error: Exception) {
-            val reason = error.message?.trim()?.ifEmpty { null }
-            set {
-                copy(
-                    repositories = repositories.copy(
-                        loading = false,
-                        failed = true,
-                        error = reason ?: repositories.error,
-                    ),
-                )
+            if (generation == repositoriesGeneration) {
+                val reason = failureDetailReason(error)
+                set {
+                    copy(
+                        repositories = repositories.copy(
+                            loading = false,
+                            failed = true,
+                            error = reason ?: repositories.error,
+                        ),
+                    )
+                }
             }
         }
     }
@@ -1382,6 +1584,9 @@ internal class AssistantSettingsState(
             set { copy(notice = SettingsNotice(SettingsText(invalid), error = true)) }
             return null
         }
+        val interruptedUnloadedRead = state.value.repositories.loading && !repositoriesLoadedFromHub
+        val writeGeneration = ++repositoriesGeneration
+        set { copy(repositories = repositories.copy(loading = false)) }
         var saved: RepositoryBinding? = null
         val ok = perform(SettingsText(R.string.assistant_settings_save_failed), preferMessage = true) {
             val result = if (id.isNullOrBlank()) api.createRepository(input) else api.updateRepository(id, input)
@@ -1405,33 +1610,50 @@ internal class AssistantSettingsState(
             }
             done(SettingsText(R.string.assistant_governance_repositories_saved, result.displayName))
         }
-        if (ok) quietly { loadRepositories() }
+        if (ok) {
+            quietly { loadRepositories() }
+        } else if (
+            repositoriesGeneration == writeGeneration &&
+            interruptedUnloadedRead &&
+            !repositoriesLoadedFromHub
+        ) {
+            quietly { loadRepositories() }
+        }
         return if (ok) saved else null
     }
 
     suspend fun deleteRepository(repo: RepositoryBinding): Boolean {
         if (repo.id.isBlank() || state.value.busy) return false
+        val generation = ++repositoriesGeneration
         val before = state.value.repositories.catalog
         set {
             val cur = repositories.catalog
             copy(
                 repositories = repositories.copy(
                     catalog = cur?.copy(repositories = cur.repositories.filterNot { it.id == repo.id }),
+                    loading = false,
                 ),
             )
         }
         var receipt = ""
-        val deleted = perform(SettingsText(R.string.assistant_settings_delete_failed), preferMessage = true) {
-            val removal = api.deleteRepository(repo.id)
-            receipt = removal.receipt
-            set {
-                copy(
-                    repositories = repositories.copy(
-                        undo = receipt.takeIf(String::isNotBlank)?.let { RemovedRepositoryUndo(repo.id, repo.displayName, it) },
-                    ),
-                )
+        val deleted = try {
+            perform(SettingsText(R.string.assistant_settings_delete_failed), preferMessage = true) {
+                val removal = api.deleteRepository(repo.id)
+                receipt = removal.receipt
+                set {
+                    copy(
+                        repositories = repositories.copy(
+                            undo = receipt.takeIf(String::isNotBlank)?.let { RemovedRepositoryUndo(repo.id, repo.displayName, it) },
+                        ),
+                    )
+                }
+                done(SettingsText(R.string.assistant_governance_repositories_removed, repo.displayName))
             }
-            done(SettingsText(R.string.assistant_governance_repositories_removed, repo.displayName))
+        } catch (cancelled: CancellationException) {
+            if (repositoriesGeneration == generation) {
+                set { copy(repositories = repositories.copy(catalog = before)) }
+            }
+            throw cancelled
         }
         if (!deleted) {
             set { copy(repositories = repositories.copy(catalog = before)) }
@@ -1445,6 +1667,8 @@ internal class AssistantSettingsState(
     suspend fun undoDeleteRepository(): Boolean {
         val pending = state.value.repositories.undo ?: return false
         if (state.value.busy) return false
+        repositoriesGeneration++
+        set { copy(repositories = repositories.copy(loading = false)) }
         var restored: RepositoryBinding? = null
         val ok = perform(SettingsText(R.string.assistant_settings_save_failed), preferMessage = true) {
             val binding = api.restoreRepository(pending.id, pending.receipt)

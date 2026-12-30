@@ -6,12 +6,14 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/prfacts"
+	"pgregory.net/rapid"
 )
 
 func httpGetter(srv *httptest.Server) prfacts.Getter {
@@ -416,7 +418,7 @@ func TestReadGitHubChecksJudgesEachCheckByNewestRun(t *testing.T) {
 			wantFailingName: "Go archguard Delta Gate",
 			wantFailingID:   100,
 			wantFailingCnt:  1,
-			wantDigest:      "go archguard delta gate",
+			wantDigest:      "go archguard delta gate:cancelled",
 		},
 		{
 			name: "mixed checks report only the genuinely failing check",
@@ -442,7 +444,7 @@ func TestReadGitHubChecksJudgesEachCheckByNewestRun(t *testing.T) {
 			wantFailingName: "Go Tests",
 			wantFailingID:   200,
 			wantFailingCnt:  1,
-			wantDigest:      "go tests",
+			wantDigest:      "go tests:cancelled",
 		},
 		{
 			name: "newer skipped run does not supersede older executed cancelled run",
@@ -454,7 +456,7 @@ func TestReadGitHubChecksJudgesEachCheckByNewestRun(t *testing.T) {
 			wantFailingName: "Go Tests",
 			wantFailingID:   100,
 			wantFailingCnt:  1,
-			wantDigest:      "go tests",
+			wantDigest:      "go tests:cancelled",
 		},
 		{
 			name: "newer skipped run supersedes never-ran cancelled run",
@@ -698,8 +700,139 @@ func TestReadGitHubChecksTimedOutJobNotHiddenBySameNamedJobInOtherWorkflow(t *te
 				t.Fatalf("actions/runs requests = %d, want 1", actionsReqs.Load())
 			}
 			fc := got.FailingCheck()
-			if got.Checks() != "failure" || fc.Name() != "build" || fc.Digest() != "build" {
-				t.Fatalf("Checks()=%q name=%q digest=%q, want failure/build/build", got.Checks(), fc.Name(), fc.Digest())
+			if got.Checks() != "failure" || fc.Name() != "build" || fc.Digest() != "build:cancelled" {
+				t.Fatalf("Checks()=%q name=%q digest=%q, want failure/build/build:cancelled", got.Checks(), fc.Name(), fc.Digest())
+			}
+		})
+	}
+}
+
+func TestReadGitHubChecksPendingWorkflowRunWithoutMatchingJob(t *testing.T) {
+	const noStatus = `{"state":"success","total_count":0}`
+	oldGate := checkRunJSON(101, "Go archguard Delta Gate", "completed", "cancelled",
+		"2026-12-28T08:11:27Z", "2026-12-28T08:11:27Z", 10, 1000)
+	oldChecks := checkRunJSON(102, "Go archguard Checks", "completed", "cancelled",
+		"2026-12-28T08:11:26Z", "2026-12-28T08:11:26Z", 10, 1000)
+	newOtherJob := checkRunJSON(201, "Python Static Delta Guards", "completed", "success",
+		"2026-12-28T08:16:05Z", "2026-12-28T08:16:22Z", 20, 2000)
+	newUnrelatedJob := checkRunJSON(203, "Core UI Governance", "completed", "success",
+		"2026-12-28T08:16:05Z", "2026-12-28T08:16:22Z", 20, 2000)
+	newSameName := checkRunJSON(202, "Go archguard Delta Gate", "in_progress", "",
+		"2026-12-28T08:35:38Z", "", 20, 2000)
+	realFailure := checkRunJSON(301, "TestDistBudget measured ceiling", "completed", "failure",
+		"2026-12-28T08:17:24Z", "2026-12-28T08:18:45Z", 30, 3000)
+	ranCancelledGate := checkRunJSON(104, "Python Static Delta Guards", "completed", "cancelled",
+		"2026-12-28T18:54:35Z", "2026-12-28T18:57:36Z", 10, 1000)
+	timeoutGate := checkRunJSON(103, "iOS build", "completed", "cancelled",
+		"2026-12-28T08:00:00Z", "2026-12-28T08:30:00Z", 10, 1000)
+
+	workflowRuns := func(newWorkflowID int64, newStatus string) string {
+		return fmt.Sprintf(`{"total_count":3,"workflow_runs":[`+
+			`{"id":1000,"workflow_id":1001,"check_suite_id":10,"status":"completed","conclusion":"cancelled","created_at":"2026-12-28T08:11:24Z"},`+
+			`{"id":2000,"workflow_id":%d,"check_suite_id":20,"status":%q,"created_at":"2026-12-28T08:16:00Z"},`+
+			`{"id":3000,"workflow_id":446121730,"check_suite_id":30,"status":"completed","conclusion":"failure","created_at":"2026-12-28T08:11:24Z"}]}`,
+			newWorkflowID, newStatus)
+	}
+
+	cases := []struct {
+		name        string
+		runs        []string
+		newWorkflow int64
+		newStatus   string
+		workflowErr bool
+		wantChecks  string
+		wantID      int64
+		wantName    string
+		wantDigest  string
+		wantCount   int
+		wantReqs    int32
+	}{
+		{
+			name: "all old jobs cancelled while replacement run is running before same-name job appears",
+			runs: []string{newOtherJob, oldGate, oldChecks}, newWorkflow: 1001, newStatus: "in_progress",
+			wantChecks: "pending", wantReqs: 1,
+		},
+		{
+			name: "replacement run is queued before same-name job appears",
+			runs: []string{newOtherJob, oldGate, oldChecks}, newWorkflow: 1001, newStatus: "queued",
+			wantChecks: "pending", wantReqs: 1,
+		},
+		{
+			name: "completed replacement run without same-name job stays failure",
+			runs: []string{newOtherJob, oldGate, oldChecks}, newWorkflow: 1001, newStatus: "completed",
+			wantChecks: "failure", wantID: 102,
+			wantDigest: "go archguard checks:cancelled,go archguard delta gate:cancelled", wantCount: 2, wantReqs: 1,
+		},
+		{
+			name: "ran job cancelled after minutes while replacement run is active",
+			runs: []string{newUnrelatedJob, ranCancelledGate}, newWorkflow: 1001, newStatus: "in_progress",
+			wantChecks: "pending", wantReqs: 1,
+		},
+		{
+			name: "real timeout cancellation is waiting while replacement runs",
+			runs: []string{newOtherJob, timeoutGate}, newWorkflow: 1001, newStatus: "in_progress",
+			wantChecks: "pending", wantReqs: 1,
+		},
+		{
+			name: "real timeout cancellation is failure after replacement completes without same-name check",
+			runs: []string{newOtherJob, timeoutGate}, newWorkflow: 1001, newStatus: "completed",
+			wantChecks: "failure", wantID: 103, wantDigest: "ios build:cancelled", wantCount: 1, wantReqs: 1,
+		},
+		{
+			name:       "timeout cancellation without replacement run fails immediately",
+			runs:       []string{timeoutGate},
+			wantChecks: "failure", wantID: 103, wantDigest: "ios build:cancelled", wantCount: 1, wantReqs: 0,
+		},
+		{
+			name: "same-name job in another workflow does not wait for this workflow",
+			runs: []string{newSameName, oldGate}, newWorkflow: 2002, newStatus: "in_progress",
+			wantChecks: "failure", wantID: 101, wantDigest: "go archguard delta gate:cancelled", wantCount: 1, wantReqs: 1,
+		},
+		{
+			name: "real failure beside pending replacement keeps failing",
+			runs: []string{newOtherJob, oldGate, oldChecks, realFailure}, newWorkflow: 1001, newStatus: "in_progress",
+			wantChecks: "failure", wantID: 301, wantName: "TestDistBudget", wantDigest: "testdistbudget measured ceiling",
+			wantCount: 1, wantReqs: 1,
+		},
+		{
+			name: "workflow lookup failure keeps cancelled failure",
+			runs: []string{newOtherJob, oldGate}, newWorkflow: 1001, newStatus: "in_progress", workflowErr: true,
+			wantChecks: "failure", wantID: 101, wantDigest: "go archguard delta gate:cancelled", wantCount: 1, wantReqs: 1,
+		},
+		{
+			name:       "cancelled run without replacement run does not call workflow API",
+			runs:       []string{oldGate},
+			wantChecks: "failure", wantID: 101, wantDigest: "go archguard delta gate:cancelled", wantCount: 1, wantReqs: 0,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var actionsReqs atomic.Int32
+			var handler func(http.ResponseWriter, *http.Request)
+			if tc.wantReqs > 0 {
+				handler = func(w http.ResponseWriter, _ *http.Request) {
+					if tc.workflowErr {
+						http.Error(w, "server error", http.StatusInternalServerError)
+						return
+					}
+					_, _ = fmt.Fprint(w, workflowRuns(tc.newWorkflow, tc.newStatus))
+				}
+			}
+			got := readCheckRunsFixtureWithWorkflows(t, noStatus, handler, &actionsReqs,
+				checkRunsPageJSON(len(tc.runs), tc.runs...))
+			if got.Checks() != tc.wantChecks {
+				t.Fatalf("Checks()=%q, want %q (failing=%+v)", got.Checks(), tc.wantChecks, got.FailingCheck())
+			}
+			fc := got.FailingCheck()
+			if fc.ID() != tc.wantID || fc.Count() != tc.wantCount || fc.Digest() != tc.wantDigest {
+				t.Fatalf("FailingCheck()=%+v, want id=%d count=%d digest=%q", fc, tc.wantID, tc.wantCount, tc.wantDigest)
+			}
+			if tc.wantName != "" && !strings.Contains(fc.Name(), tc.wantName) {
+				t.Fatalf("FailingCheck().Name()=%q, want contains %q", fc.Name(), tc.wantName)
+			}
+			if int32(actionsReqs.Load()) != tc.wantReqs {
+				t.Fatalf("actions/runs requests = %d, want %d", actionsReqs.Load(), tc.wantReqs)
 			}
 		})
 	}
@@ -785,6 +918,9 @@ func TestReadGitHubChecksCommitStatusFailureBesideSameNamedCheckRun(t *testing.T
 	got := readCheckRunsFixture(t, status, checkRunsPageJSON(1, pass))
 	if got.Checks() != "failure" || got.FailingCheck().Digest() != "build" {
 		t.Fatalf("Checks()=%q digest=%q, want failure/build", got.Checks(), got.FailingCheck().Digest())
+	}
+	if n := got.FailingCheck().Count(); n != 1 {
+		t.Fatalf("Count()=%d, want 1 for a legacy status plus the same-named check run", n)
 	}
 }
 
@@ -937,4 +1073,422 @@ func TestReadGitHubChecksNewerSkippedSameWorkflowGuardsTimeouts(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestReadGitHubChecksCancelledToRerunFailureReplay replays one head through the same GitHub snapshots an
+// Agent sees over time: a lone cancelled run, its in-flight re-run, then the failed re-run. The #34709
+// supersession filter drops the cancelled run only once a newer executed/in-flight run exists, and the final
+// failure keeps one distinct identity (the same check name) so routing can recognize a new failure episode.
+func TestReadGitHubChecksCancelledToRerunFailureReplay(t *testing.T) {
+	const head = "c0ffee1234567890"
+	noStatus := `{"state":"success","total_count":0}`
+	cancelled := checkRunJSON(100, "Go Tests", "completed", "cancelled", "2026-12-26T10:00:00Z", "2026-12-26T10:00:01Z", 10, 1000)
+	running := checkRunJSON(200, "Go Tests", "in_progress", "", "2026-12-26T10:05:00Z", "", 20, 2000)
+	failed := checkRunJSON(200, "Go Tests", "completed", "failure", "2026-12-26T10:05:00Z", "2026-12-26T10:12:00Z", 20, 2000)
+	passed := checkRunJSON(300, "Go Tests", "completed", "success", "2026-12-26T10:15:00Z", "2026-12-26T10:20:00Z", 20, 3000)
+	pages := []string{
+		checkRunsPageJSON(1, cancelled),
+		checkRunsPageJSON(2, cancelled, running),
+		checkRunsPageJSON(2, cancelled, failed),
+		checkRunsPageJSON(2, cancelled, passed),
+	}
+	workflows := `{"total_count":2,"workflow_runs":[` +
+		`{"id":1000,"workflow_id":1001,"check_suite_id":10},` +
+		`{"id":2000,"workflow_id":1001,"check_suite_id":20}]}`
+	var phase atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		base := "/repos/example/app/commits/" + head
+		switch uri := r.URL.RequestURI(); {
+		case uri == "/repos/example/app/pulls/12":
+			_, _ = fmt.Fprintf(w, `{"state":"open","head":{"sha":%q}}`, head)
+		case uri == "/repos/example/app/pulls/12/reviews?per_page=100":
+			_, _ = fmt.Fprint(w, `[]`)
+		case uri == base+"/status":
+			_, _ = fmt.Fprint(w, noStatus)
+		case uri == base+"/check-runs?per_page=100&filter=latest":
+			_, _ = fmt.Fprint(w, pages[phase.Load()])
+		case strings.HasPrefix(uri, "/repos/example/app/actions/runs?head_sha="+head):
+			_, _ = fmt.Fprint(w, workflows)
+		default:
+			http.Error(w, "unexpected: "+uri, http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	cases := []struct {
+		checks, digest, conclusion string
+		count                      int
+	}{
+		{"failure", "go tests:cancelled", "cancelled", 1}, // first snapshot: only the cancelled run
+		{"pending", "", "", 0},                            // re-run in flight supersedes it; no failing check
+		{"failure", "go tests", "failure", 1},             // the re-run fails: real failure identity, new episode
+		{"success", "", "", 0},                            // a later re-run passes in the same suite: green again
+	}
+	for i, want := range cases {
+		phase.Store(int32(i))
+		got, _, err := prfacts.ReadGitHubPRStatus(context.Background(), httpGetter(srv), "example/app", 12, false)
+		if err != nil {
+			t.Fatalf("phase %d: ReadGitHubPRStatus: %v", i, err)
+		}
+		fc := got.FailingCheck()
+		if got.Checks() != want.checks || fc.Digest() != want.digest || fc.Count() != want.count || fc.Conclusion() != want.conclusion {
+			t.Fatalf("phase %d: Checks=%q Digest=%q Count=%d Conclusion=%q, want %+v",
+				i, got.Checks(), fc.Digest(), fc.Count(), fc.Conclusion(), want)
+		}
+	}
+}
+
+// TestCIFailureEventIDEpisodeReplay locks the durable event identity across the same time series: a failure
+// without an armed episode keeps the historical base key, while an armed episode (a failure after a non-failure
+// pass) carries a stable time suffix across every later poll, and different episodes get different keys.
+func TestCIFailureEventIDEpisodeReplay(t *testing.T) {
+	episode := time.Date(2026, 12, 26, 10, 12, 0, 0, time.UTC)
+	suffix := episode.Format(time.RFC3339Nano)
+	base := "checks:go tests"
+	cases := []struct {
+		name, digest, want string
+		id                 int64
+		checkName          string
+		episodeAt          time.Time
+	}{
+		{"first observation keeps base", "go tests", base, 0, "", time.Time{}},
+		{"cancelled digest is distinct from real failure", "go tests:cancelled", "checks:go tests:cancelled", 0, "", time.Time{}},
+		{"real failure digest stays historical base", "go tests", base, 0, "", time.Time{}},
+		{"armed episode is stable across polls", "go tests", base + "#" + suffix, 0, "", episode},
+		{"numeric id fallback keeps prefix", "", "check:9001#" + suffix, 9001, "", episode},
+		{"name fallback keeps prefix", "", "check:lint#" + suffix, 0, "lint", episode},
+		{"generic fallback without episode", "", "checks:failure", 0, "", time.Time{}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := prfacts.CIFailureEventID(tc.digest, tc.id, tc.checkName, tc.episodeAt)
+			if got != tc.want {
+				t.Fatalf("CIFailureEventID = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestFailureEpisodeAtReplay pins the episode boundaries the router relies on: first observation and legacy
+// failures stay unarmed, a non-failure -> failure pass starts a stable episode, and later failure polls carry it.
+func TestFailureEpisodeAtReplay(t *testing.T) {
+	at := time.Date(2026, 12, 26, 10, 12, 0, 0, time.UTC)
+	prev := at.Add(-10 * time.Minute)
+	cases := []struct {
+		name, current, previous string
+		prevEpisode             time.Time
+		want                    time.Time
+	}{
+		{"first observation unarmed", "failure", "", time.Time{}, time.Time{}},
+		{"failure after pending arms", "failure", "pending", time.Time{}, at},
+		{"failure after success arms", "failure", "success", time.Time{}, at},
+		{"continuing failure carries episode", "failure", "failure", prev, prev},
+		{"legacy failure without episode stays unarmed", "failure", "failure", time.Time{}, time.Time{}},
+		{"pending clears episode", "pending", "failure", prev, time.Time{}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := prfacts.FailureEpisodeAt(tc.current, tc.previous, tc.prevEpisode, at)
+			if !got.Equal(tc.want) {
+				t.Fatalf("FailureEpisodeAt = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestReadGitHubChecksCancelledAndFailedRerunConsecutiveDigests locks the P1 identity split when the 10-minute
+// poll misses the in-flight pending state or the workflow lookup fails to supersede the cancelled run: the
+// cancelled snapshot carries the ":cancelled" digest and the genuine failed re-run the plain name digest, so the
+// routed event id changes without any non-failure aggregate snapshot in between.
+func TestReadGitHubChecksCancelledAndFailedRerunConsecutiveDigests(t *testing.T) {
+	const noStatus = `{"state":"success","total_count":0}`
+	workflowFailure := func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "workflow lookup unavailable", http.StatusInternalServerError)
+	}
+	cancelled := checkRunJSON(100, "Go Tests", "completed", "cancelled", "2026-12-26T10:00:00Z", "2026-12-26T10:00:01Z", 10, 1000)
+	failedRerun := checkRunJSON(200, "Go Tests", "completed", "failure", "2026-12-26T10:05:00Z", "2026-12-26T10:12:00Z", 20, 2000)
+
+	first := readCheckRunsFixtureWithWorkflows(t, noStatus, workflowFailure, nil, checkRunsPageJSON(1, cancelled))
+	if got := first.FailingCheck().Digest(); got != "go tests:cancelled" {
+		t.Fatalf("cancelled-only digest=%q, want go tests:cancelled", got)
+	}
+	second := readCheckRunsFixtureWithWorkflows(t, noStatus, workflowFailure, nil, checkRunsPageJSON(1, failedRerun))
+	if got := second.FailingCheck().Digest(); got != "go tests" {
+		t.Fatalf("failed re-run digest=%q, want go tests", got)
+	}
+	if first.FailingCheck().Digest() == second.FailingCheck().Digest() {
+		t.Fatal("cancelled and genuine failure must not share a digest identity")
+	}
+}
+
+// TestReadGitHubChecksMixedCancelledAndFailedChecksReissueIdentity covers another way the aggregate Checks stays
+// "failure" continuously: A stays red while B is first cancelled and later really fails. The mixed digest changes.
+func TestReadGitHubChecksMixedCancelledAndFailedChecksReissueIdentity(t *testing.T) {
+	const noStatus = `{"state":"success","total_count":0}`
+	workflowFailure := func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "workflow lookup unavailable", http.StatusInternalServerError)
+	}
+	lintFailure := checkRunJSON(100, "lint", "completed", "failure", "2026-12-26T10:00:00Z", "2026-12-26T10:01:00Z", 10, 1000)
+	testCancelled := checkRunJSON(101, "test", "completed", "cancelled", "2026-12-26T10:00:00Z", "2026-12-26T10:00:01Z", 10, 1000)
+	testFailed := checkRunJSON(201, "test", "completed", "failure", "2026-12-26T10:05:00Z", "2026-12-26T10:12:00Z", 20, 2000)
+
+	cancelledPhase := readCheckRunsFixtureWithWorkflows(t, noStatus, workflowFailure, nil,
+		checkRunsPageJSON(2, lintFailure, testCancelled))
+	if got := cancelledPhase.FailingCheck().Digest(); got != "lint,test:cancelled" {
+		t.Fatalf("mixed cancelled digest=%q, want lint,test:cancelled", got)
+	}
+	failedPhase := readCheckRunsFixtureWithWorkflows(t, noStatus, workflowFailure, nil,
+		checkRunsPageJSON(2, lintFailure, testFailed))
+	if got := failedPhase.FailingCheck().Digest(); got != "lint,test" {
+		t.Fatalf("mixed real-failure digest=%q, want lint,test", got)
+	}
+}
+
+// TestReadGitHubChecksSameNamedFailuresFromDistinctProvidersCountedSeparately locks P2: two same-named failing runs
+// from different apps/workflows are two checks even though the name-only digest stays one stable key; a legacy
+// status with the same name is merged away without merging the two runs.
+func TestReadGitHubChecksSameNamedFailuresFromDistinctProvidersCountedSeparately(t *testing.T) {
+	const noStatus = `{"state":"success","total_count":0}`
+	runA := `{"id":100,"name":"build","status":"completed","conclusion":"failure","app":{"id":1,"slug":"app-a"}}`
+	runB := `{"id":200,"name":"build","status":"completed","conclusion":"failure","app":{"id":2,"slug":"app-b"}}`
+	got := readCheckRunsFixture(t, noStatus, checkRunsPageJSON(2, runA, runB))
+	if fc := got.FailingCheck(); fc.Count() != 2 || fc.Digest() != "build" {
+		t.Fatalf("count=%d digest=%q, want 2 / build", fc.Count(), fc.Digest())
+	}
+
+	status := `{"state":"failure","total_count":1,"statuses":[{"id":9,"context":"build","state":"failure"}]}`
+	withStatus := readCheckRunsFixture(t, status, checkRunsPageJSON(2, runA, runB))
+	if fc := withStatus.FailingCheck(); fc.Count() != 2 || fc.Digest() != "build" {
+		t.Fatalf("with legacy status count=%d digest=%q, want 2 / build (status merged, runs kept)", fc.Count(), fc.Digest())
+	}
+}
+
+// TestReadGitHubChecksTruncatedCancelledDigest distinguishes an all-cancelled truncated page from a mixed one so a
+// later genuine failure after truncation still re-announces.
+func TestReadGitHubChecksTruncatedCancelledDigest(t *testing.T) {
+	const noStatus = `{"state":"success","total_count":0}`
+	cancelled := checkRunJSON(100, "Go Tests", "completed", "cancelled", "2026-12-26T10:00:00Z", "2026-12-26T10:00:01Z", 10, 1000)
+	failure := checkRunJSON(200, "Lint", "completed", "failure", "2026-12-26T10:01:00Z", "2026-12-26T10:02:00Z", 10, 1000)
+
+	allCancelled := readCheckRunsFixtureWithWorkflows(t, noStatus, func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "workflow lookup unavailable", http.StatusInternalServerError)
+	}, nil, checkRunsPageJSON(3, cancelled))
+	if fc := allCancelled.FailingCheck(); fc.Digest() != "truncated:cancelled" || fc.Count() != 1 {
+		t.Fatalf("all-cancelled truncated: digest=%q count=%d, want truncated:cancelled / 1", fc.Digest(), fc.Count())
+	}
+	mixed := readCheckRunsFixtureWithWorkflows(t, noStatus, func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "workflow lookup unavailable", http.StatusInternalServerError)
+	}, nil, checkRunsPageJSON(3, failure, cancelled))
+	if fc := mixed.FailingCheck(); fc.Digest() != "truncated" || fc.Count() != 2 {
+		t.Fatalf("mixed truncated: digest=%q count=%d, want truncated / 2", fc.Digest(), fc.Count())
+	}
+}
+
+func TestReadGitHubPRStatusReviewerBotCaseDeletedAndOrder(t *testing.T) {
+	const head = "deadbeef"
+	serve := func(t *testing.T, reviewsJSON string) prfacts.GitHubPRStatus {
+		t.Helper()
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.URL.Path == "/repos/org/repo/pulls/7":
+				_, _ = fmt.Fprintf(w, `{"number":7,"state":"open","head":{"sha":%q},"user":{"login":"Author"}}`, head)
+			case r.URL.Path == "/repos/org/repo/pulls/7/reviews":
+				_, _ = fmt.Fprint(w, reviewsJSON)
+			case r.URL.Path == "/repos/org/repo/commits/"+head+"/status":
+				_, _ = fmt.Fprint(w, `{"state":"success","total_count":0}`)
+			case r.URL.Path == "/repos/org/repo/commits/"+head+"/check-runs":
+				_, _ = fmt.Fprint(w, `{"total_count":0,"check_runs":[]}`)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		t.Cleanup(srv.Close)
+		got, _, err := prfacts.ReadGitHubPRStatus(context.Background(), httpGetter(srv), "org/repo", 7, false)
+		if err != nil {
+			t.Fatalf("ReadGitHubPRStatus: %v", err)
+		}
+		return got
+	}
+
+	t.Run("bot suffix login and lowercase bot type do not satisfy currentHeadReviewed", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			reviews string
+		}{
+			{
+				name:    "bot suffix with empty user type",
+				reviews: `[{"id":11,"state":"COMMENTED","commit_id":"deadbeef","submitted_at":"2026-12-27T10:00:00Z","user":{"login":"copilot-reviewer[bot]","type":""}}]`,
+			},
+			{
+				name:    "lowercase bot user type",
+				reviews: `[{"id":12,"state":"APPROVED","commit_id":"deadbeef","submitted_at":"2026-12-27T10:00:00Z","user":{"login":"ci-helper","type":"bot"}}]`,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				got := serve(t, tc.reviews)
+				if got.CurrentHeadReviewed() == nil || *got.CurrentHeadReviewed() {
+					t.Fatalf("CurrentHeadReviewed() = %v, want false for bot review", got.CurrentHeadReviewed())
+				}
+			})
+		}
+	})
+
+	t.Run("case-differing login approval clears earlier changes_requested", func(t *testing.T) {
+		reviews := `[
+			{"id":10,"state":"CHANGES_REQUESTED","commit_id":"deadbeef","submitted_at":"2026-12-27T10:00:00Z","user":{"login":"Alice","type":"User"}},
+			{"id":20,"state":"APPROVED","commit_id":"deadbeef","submitted_at":"2026-12-27T10:05:00Z","user":{"login":"alice","type":"User"}}
+		]`
+		got := serve(t, reviews)
+		if got.Review() != "approved" {
+			t.Fatalf("Review() = %q, want approved", got.Review())
+		}
+		if got.ChangesRequestedAt() != nil {
+			t.Fatalf("ChangesRequestedAt() = %v, want nil", got.ChangesRequestedAt())
+		}
+	})
+
+	t.Run("out-of-order dated reviews keep newer decision", func(t *testing.T) {
+		reviews := `[
+			{"id":20,"state":"APPROVED","commit_id":"deadbeef","submitted_at":"2026-12-27T10:05:00Z","user":{"login":"alice","type":"User"}},
+			{"id":10,"state":"CHANGES_REQUESTED","commit_id":"deadbeef","submitted_at":"2026-12-27T10:00:00Z","user":{"login":"Alice","type":"User"}}
+		]`
+		got := serve(t, reviews)
+		if got.Review() != "approved" {
+			t.Fatalf("Review() = %q, want approved", got.Review())
+		}
+	})
+
+	t.Run("distinct deleted-account reviews do not overwrite each other", func(t *testing.T) {
+		reviews := `[
+			{"id":10,"state":"CHANGES_REQUESTED","commit_id":"deadbeef","submitted_at":"2026-12-27T10:00:00Z","user":{}},
+			{"id":20,"state":"DISMISSED","commit_id":"deadbeef","submitted_at":"2026-12-27T10:05:00Z","user":{}}
+		]`
+		got := serve(t, reviews)
+		if got.Review() != "changes_requested" {
+			t.Fatalf("Review() = %q, want changes_requested", got.Review())
+		}
+	})
+}
+
+func TestReadGitHubChecksWorkflowRunIDFromQueryFragmentAndPathCollisionURLs(t *testing.T) {
+	const noStatus = `{"state":"success","total_count":0}`
+	for _, tc := range []struct {
+		name       string
+		cancelURL  string
+		passURL    string
+		conclusion string
+	}{
+		{
+			name:       "query string on run url without check_suite id",
+			cancelURL:  "https://github.com/org/repo/actions/runs/1000?check_suite_focus=true",
+			passURL:    "https://github.com/org/repo/actions/runs/2000?check_suite_focus=true",
+			conclusion: "cancelled",
+		},
+		{
+			name:       "fragment on run url without check_suite id",
+			cancelURL:  "https://github.com/org/repo/actions/runs/1000#step:1:1",
+			passURL:    "https://github.com/org/repo/actions/runs/2000#step:2:1",
+			conclusion: "cancelled",
+		},
+		{
+			name:       "repo path collision containing actions/runs prefix",
+			cancelURL:  "https://github.com/actions/runs/actions/runs/1000/job/100",
+			passURL:    "https://github.com/actions/runs/actions/runs/2000/job/200",
+			conclusion: " cancelled ",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cancelled := fmt.Sprintf(
+				`{"id":100,"name":"Go Tests","status":"completed","conclusion":%q,"started_at":"2026-12-27T10:00:00Z","completed_at":"2026-12-27T10:00:01Z","app":{"id":15368,"slug":"github-actions"},"details_url":%q}`,
+				tc.conclusion, tc.cancelURL,
+			)
+			passed := fmt.Sprintf(
+				`{"id":200,"name":"Go Tests","status":"completed","conclusion":"success","started_at":"2026-12-27T10:01:00Z","completed_at":"2026-12-27T10:02:00Z","app":{"id":15368,"slug":"github-actions"},"details_url":%q}`,
+				tc.passURL,
+			)
+			var actionsReqs atomic.Int32
+			got := readCheckRunsFixtureWithWorkflows(t, noStatus, func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = fmt.Fprint(w, `{"total_count":2,"workflow_runs":[{"id":1000,"workflow_id":1001,"check_suite_id":10},{"id":2000,"workflow_id":1001,"check_suite_id":20}]}`)
+			}, &actionsReqs, checkRunsPageJSON(2, passed, cancelled))
+			if actionsReqs.Load() != 1 {
+				t.Fatalf("actions/runs requests = %d, want 1", actionsReqs.Load())
+			}
+			if got.Checks() != "success" {
+				t.Fatalf("Checks() = %q, want success (failing=%+v)", got.Checks(), got.FailingCheck())
+			}
+		})
+	}
+}
+
+func TestRapidReadGitHubPRStatusReviewPermutationInvariance(t *testing.T) {
+	type reviewRow struct {
+		ID          int64  `json:"id"`
+		State       string `json:"state"`
+		CommitID    string `json:"commit_id"`
+		SubmittedAt string `json:"submitted_at"`
+		User        struct {
+			Login string `json:"login"`
+			Type  string `json:"type"`
+		} `json:"user"`
+	}
+	const head = "abc1234"
+	baseTime := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+
+	rapid.Check(t, func(rt *rapid.T) {
+		n := rapid.IntRange(1, 8).Draw(rt, "n")
+		rows := make([]reviewRow, n)
+		for i := range rows {
+			loginBase := rapid.SampledFrom([]string{"alice", "ALICE", "bob", "Bob", "helper[bot]", ""}).Draw(rt, "login")
+			state := rapid.SampledFrom([]string{"APPROVED", "CHANGES_REQUESTED", "DISMISSED", "COMMENTED"}).Draw(rt, "state")
+			userType := rapid.SampledFrom([]string{"User", "Bot", "bot", ""}).Draw(rt, "type")
+			offsetSec := rapid.IntRange(0, 60).Draw(rt, "offsetSec")
+			r := reviewRow{
+				ID:          int64(i + 1),
+				State:       state,
+				CommitID:    head,
+				SubmittedAt: baseTime.Add(time.Duration(offsetSec) * time.Second).Format(time.RFC3339),
+			}
+			r.User.Login = loginBase
+			r.User.Type = userType
+			rows[i] = r
+		}
+		reversed := slices.Clone(rows)
+		slices.Reverse(reversed)
+
+		eval := func(list []reviewRow) prfacts.GitHubPRStatus {
+			raw, err := json.Marshal(list)
+			if err != nil {
+				rt.Fatal(err)
+			}
+			get := func(_ context.Context, path string, out any) error {
+				switch {
+				case path == "/repos/org/repo/pulls/1":
+					return json.Unmarshal([]byte(`{"number":1,"state":"open","head":{"sha":"abc1234"},"user":{"login":"author"}}`), out)
+				case strings.HasPrefix(path, "/repos/org/repo/pulls/1/reviews"):
+					return json.Unmarshal(raw, out)
+				case strings.HasSuffix(path, "/status"):
+					return json.Unmarshal([]byte(`{"state":"success","total_count":0}`), out)
+				default:
+					return json.Unmarshal([]byte(`{"total_count":0,"check_runs":[]}`), out)
+				}
+			}
+			got, _, err := prfacts.ReadGitHubPRStatus(context.Background(), get, "org/repo", 1, false)
+			if err != nil {
+				rt.Fatal(err)
+			}
+			return got
+		}
+
+		a := eval(rows)
+		b := eval(reversed)
+		if a.Review() != b.Review() {
+			rt.Fatalf("Review() depended on order: forward=%q reverse=%q", a.Review(), b.Review())
+		}
+		if *a.CurrentHeadReviewed() != *b.CurrentHeadReviewed() {
+			rt.Fatalf("CurrentHeadReviewed() depended on order: forward=%v reverse=%v", *a.CurrentHeadReviewed(), *b.CurrentHeadReviewed())
+		}
+		if a.ActionableReview() != b.ActionableReview() {
+			rt.Fatalf("ActionableReview() depended on order: forward=%+v reverse=%+v", a.ActionableReview(), b.ActionableReview())
+		}
+	})
 }

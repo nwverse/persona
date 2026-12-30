@@ -1,6 +1,7 @@
 package db
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -79,6 +80,77 @@ type preparedConversationItem struct {
 	sourceBytes int
 	position    int
 	nav         logwire.NavigationRow
+}
+
+type existingConversationItem struct {
+	payload     []byte
+	sourceBytes int
+}
+
+func canonicalItemPayloadWithoutMemoryInjections(raw []byte) ([]byte, bool) {
+	if len(raw) == 0 {
+		return nil, false
+	}
+	var obj map[string]json.RawMessage
+	if json.Unmarshal(raw, &obj) != nil || obj == nil {
+		return nil, false
+	}
+	delete(obj, "memory_injections")
+	out, err := json.Marshal(obj)
+	if err != nil {
+		return nil, false
+	}
+	return out, true
+}
+
+func equivalentItemPayloadIgnoringMemoryInjections(a, b []byte) bool {
+	if bytes.Equal(a, b) {
+		return true
+	}
+	ca, oka := canonicalItemPayloadWithoutMemoryInjections(a)
+	cb, okb := canonicalItemPayloadWithoutMemoryInjections(b)
+	return oka && okb && bytes.Equal(ca, cb)
+}
+
+// preserveLegacyMemoryInjectionPayloads keeps the stored payload bytes when a
+// rewrite differs only by removed memory_injections metadata, so assistant
+// share prefix frontiers stay valid across rolling upgrades.
+func preserveLegacyMemoryInjectionPayloads(prepared []preparedConversationItem, existing map[string]existingConversationItem) {
+	for i := range prepared {
+		old, ok := existing[prepared[i].id]
+		if !ok || bytes.Equal(old.payload, prepared[i].payload) {
+			continue
+		}
+		if !equivalentItemPayloadIgnoringMemoryInjections(old.payload, prepared[i].payload) {
+			continue
+		}
+		prepared[i].payload = old.payload
+		prepared[i].sourceBytes = old.sourceBytes
+	}
+}
+
+func loadExistingConversationPayloads(ctx context.Context, tx pgx.Tx, machine, session string, prepared []preparedConversationItem) (map[string]existingConversationItem, error) {
+	ids := make([]string, 0, len(prepared))
+	for _, row := range prepared {
+		ids = append(ids, row.id)
+	}
+	rows, err := tx.Query(ctx, `SELECT item_id, payload, source_bytes FROM conversation_items
+		WHERE machine_id=$1 AND session_id=$2 AND item_id = ANY($3::text[])`,
+		machine, session, ids)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	existing := make(map[string]existingConversationItem, len(ids))
+	for rows.Next() {
+		var id string
+		var row existingConversationItem
+		if err := rows.Scan(&id, &row.payload, &row.sourceBytes); err != nil {
+			return nil, err
+		}
+		existing[id] = row
+	}
+	return existing, rows.Err()
 }
 
 // prepareConversationPageRows validates, bounds, and JSON-marshals every item before
@@ -238,6 +310,13 @@ func (d *DB) PutConversationPage(ctx context.Context, p ConversationPage) error 
 				navBackfillDone = inserted.RowsAffected() > 0
 			}
 		}
+		if !generationChanged && len(prepared) > 0 {
+			existing, err := loadExistingConversationPayloads(ctx, tx, p.MachineID, p.SessionID, prepared)
+			if err != nil {
+				return err
+			}
+			preserveLegacyMemoryInjectionPayloads(prepared, existing)
+		}
 		if p.ClearFloorSeq != nil {
 			floor := *p.ClearFloorSeq
 			if navClearFloor == nil || floor > *navClearFloor {
@@ -245,6 +324,7 @@ func (d *DB) PutConversationPage(ctx context.Context, p ConversationPage) error 
 				navClearFloor = &v
 			}
 		}
+		wasComplete := tail != nil && logread.Covers(ranges, 0, *tail)
 		ranges = logread.MergeRanges(ranges, logwire.Range{From: p.FromSeq, Through: p.ThroughSeq})
 		if len(ranges) > 128 {
 			return errors.New("too many disjoint conversation ranges; synchronize the missing prefix")
@@ -376,7 +456,16 @@ func (d *DB) PutConversationPage(ctx context.Context, p ConversationPage) error 
 				$10::integer,$11::integer,$12::text,$13::boolean))`,
 			p.MachineID, p.SessionID, p.History, nextRevision, raw, tail,
 			navHistory, navRaw, navClearFloor, navBackfillSeq, navBackfillPos, navBackfillItem, navBackfillDone, changed)
-		return err
+		if err != nil {
+			return err
+		}
+		// A tail can arrive before a missing middle page. Even an empty
+		// page can finish coverage and prove a source item is gone.
+		complete := tail != nil && logread.Covers(ranges, 0, *tail)
+		if generationChanged || changed || p.Tail || p.ClearFloorSeq != nil || (complete && !wasComplete) {
+			return reconcileReactionsTx(ctx, tx, p.MachineID, p.SessionID, &reactionPageEdit{generationChanged, complete, navClearFloor})
+		}
+		return nil
 	})
 }
 
@@ -404,6 +493,8 @@ func (d *DB) ConversationHistoryStats(ctx context.Context) (ConversationHistoryS
 // The rows picked are always one contiguous run of sequence numbers, so the page is everything between the first
 // and last picked seq. The bounds are computed once (a materialized CTE read through scalar subqueries, which
 // Postgres runs as init plans) and the page is a single index range scan on conversation_items_sequence.
+// Ties cannot change either bound. Ordering only by seq lets a backward index scan stop at the limit
+// without sorting tied rows. The outer query orders all blocks in each selected sequence.
 //
 // It used to be `seq IN (SELECT seq FROM selected)` with the CTE inlined. When the table's statistics did not know a
 // conversation (a session created after the last ANALYZE: every new segment of a logical conversation after an
@@ -420,12 +511,12 @@ func conversationItemsQuery(newest bool) string {
 		SELECT min(s.seq) AS lo, max(s.seq) AS hi FROM (
 			SELECT i.seq FROM conversation_items i JOIN conversation_histories h USING(machine_id,session_id)
 			WHERE i.machine_id=$1 AND i.session_id=$2 AND h.history=$3 AND i.seq>$4 AND i.seq<=$5
-			ORDER BY i.seq %s,i.position %s,i.item_id LIMIT $6
+			ORDER BY i.seq %s LIMIT $6
 		) s
 	) SELECT payload,complete,source_bytes FROM conversation_items i
 		WHERE i.machine_id=$1 AND i.session_id=$2 AND i.seq>$4 AND i.seq<=$5
 		AND i.seq>=(SELECT lo FROM bounds) AND i.seq<=(SELECT hi FROM bounds)
-		ORDER BY i.seq,i.position,i.item_id`, order, order)
+		ORDER BY i.seq,i.position,i.item_id`, order)
 }
 
 // ConversationItems returns bounded ordered rows of the expected generation.
@@ -436,40 +527,11 @@ func (d *DB) ConversationItems(ctx context.Context, machine, session, history st
 	}
 	// Large callers may request thousands of bodies. Bound the extra raw
 	// buffer per snapshot and advance only across whole source lines.
-	const batchLimit = 256
 	query := conversationItemsQuery(newest)
 	var checkpoint string
-	var out []logwire.Item
-	for len(out) < limit {
-		n := min(batchLimit, limit-len(out))
-		batch, err := d.readConversationPage(ctx, machine, session, history, &checkpoint, query, machine, session, history, after, through, n)
-		if err != nil {
-			return nil, err
-		}
-		if len(out) == 0 && (len(batch) < n || len(batch) >= limit) {
-			return batch, nil
-		}
-		if newest {
-			slices.Reverse(batch)
-		}
-		out = append(out, batch...)
-		if len(batch) < n {
-			break
-		}
-		last := batch[len(batch)-1].Item.Seq
-		if newest {
-			through = last - 1
-		} else {
-			after = last
-		}
-		if through <= after {
-			break
-		}
-	}
-	if newest {
-		slices.Reverse(out)
-	}
-	return out, ctx.Err()
+	return logread.ReadBatches(ctx, after, through, limit, newest, func(after, through, n int) ([]logwire.Item, error) {
+		return d.readConversationPage(ctx, machine, session, history, &checkpoint, query, machine, session, history, after, through, n)
+	})
 }
 
 // readConversationPage holds the snapshot just for the checkpoint and the
@@ -490,7 +552,7 @@ func (d *DB) readConversationPage(ctx context.Context, machine, session, history
 			return ErrConversationHistoryChanged
 		}
 		*checkpoint = version
-		rows, err := tx.Query(ctx, query, args...)
+		rows, err := tx.Query(ctx, logread.HistoryPageSQL(ctx, query), args...)
 		if err != nil {
 			return err
 		}
@@ -732,5 +794,6 @@ func (d *DB) ConversationItem(ctx context.Context, machine, session, history, id
 		return nil, err
 	}
 	err = json.Unmarshal(raw, &row.Item)
+	row.Item.MemoryInjections = nil
 	return &row, err
 }

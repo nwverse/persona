@@ -11,6 +11,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/buswire"
 	"github.com/nwverse/persona/server/internal/node/actionbatchgate"
+	larkgate "github.com/nwverse/persona/server/internal/node/larkgate"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -94,7 +95,7 @@ func (n *Node) prepareActionBatch(ctx context.Context, b proto.ActionBatch, appr
 		}
 		g := cfg.Gates[index]
 		c := larkCall{Gate: index, Method: a.Method, Path: a.Path, Query: a.Query, Account: normalizeAgentAccount(a.Account), Body: a.Body, BodyLiteral: true}
-		if _, ok := gateAgentToken(g); !ok || !isLarkGateTitle(g.Title) || !larkCallUserMessageSend(c) || larkDecision(cfg, c) != "confirm" || larkCallHasVoiceHardBlocks(cfg, c) {
+		if _, ok := gateAgentToken(g); !ok || !larkgate.IsLarkGateTitle(g.Title) || !larkgate.LarkCallUserMessageSend(c) || larkgate.LarkDecision(cfg, c) != "confirm" || larkgate.LarkCallHasVoiceHardBlocks(cfg, c) {
 			return nil, actionbatchgate.ErrUnavailable
 		}
 		gates[i], calls[i] = g, c
@@ -108,15 +109,15 @@ func (n *Node) prepareActionBatch(ctx context.Context, b proto.ActionBatch, appr
 	meta := make([]proto.ActionContext, len(calls))
 	for i, c := range calls {
 		bounded, cancel := context.WithTimeout(ctx, larkCardContextTimeout)
-		m := larkContextFromGate(bounded, n, cfg, c)
+		m := larkgate.LarkContextFromGate(bounded, n, cfg, c)
 		cancel()
-		meta[i] = proto.ActionContext{Chat: stripUnsafeDisplay(m.Chat), Sender: stripUnsafeDisplay(m.ReplySender), Excerpt: stripUnsafeDisplay(m.ReplyText)}
+		meta[i] = proto.ActionContext{Chat: larkgate.StripUnsafeDisplay(m.Chat), Sender: larkgate.StripUnsafeDisplay(m.ReplySender), Excerpt: larkgate.StripUnsafeDisplay(m.ReplyText)}
 	}
 	return meta, nil
 }
 
 func (n *Node) matchBatch(ctx context.Context, generation uint64, session string, g proto.CommandGate, c larkCall, consume bool) (proto.LarkLetThrough, bool) {
-	if c.Method != "POST" || !larkCallUserMessageSend(c) || !consume && !c.BodyLiteral && strings.Contains(c.Body, "$") {
+	if c.Method != "POST" || !larkgate.LarkCallUserMessageSend(c) || !consume && !c.BodyLiteral && strings.Contains(c.Body, "$") {
 		return proto.LarkLetThrough{}, false
 	}
 	machine, epoch, local := n.batchOrigin(session)

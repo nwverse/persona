@@ -11,6 +11,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/settings/timezone"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -20,11 +21,6 @@ import (
 func TestTurnEndsWaitOnTimers(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ft := newFleetTestNoStore(t)
-		t.Cleanup(func() {
-			if q := ft.s.fleet.q.ch; q != nil {
-				close(q) // the in-order worker ends with the bubble
-			}
-		})
 		const n, delay = 100, time.Minute
 		ft.f.mu.Lock()
 		ft.f.hello.DoneDelayMS = delay.Milliseconds() // the tasks' and the launchers' window too
@@ -77,13 +73,8 @@ func TestTaskReceiptAndRetryAfterTheWindow(t *testing.T) {
 		f := newFakeHub()
 		f.sessions["box"] = nil
 		f.ownModels = true
-		f.settings = &Settings{Timezone: "Asia/Shanghai"}
+		f.settings = &Settings{Zone: timezone.Named("Asia/Shanghai")}
 		s := newStorelessService(t, f)
-		t.Cleanup(func() {
-			if q := s.fleet.q.ch; q != nil {
-				close(q)
-			}
-		})
 		startedTask(t, s, f)
 		const delay = time.Minute
 		f.mu.Lock()

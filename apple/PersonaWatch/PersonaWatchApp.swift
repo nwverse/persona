@@ -13,7 +13,9 @@ struct PersonaWatchApp: App {
     var body: some Scene {
         WindowGroup {
             WatchRootView()
+                .task { model.start() }
                 .onOpenURL { url in
+                    model.start()
                     // The All-Day Recording complication (persona://allday?action=…): start, continue or show it. The
                     // Record one (persona://record?meeting=1): straight into a meeting recording.
                     if HubNaming.accepts(scheme: url.scheme), let action = AllDayLink.action(of: url) {
@@ -32,6 +34,7 @@ struct PersonaWatchApp: App {
         }
         .onChange(of: phase) { _, p in
             if p == .active {
+                model.start()
                 // First: the microphone can open only now (a recording a call paused, a start a link asked for).
                 WatchAllDay.shared.becameActive()
                 Task { await model.refresh() }
@@ -41,14 +44,19 @@ struct PersonaWatchApp: App {
         // The watch face's frog stays current while the app is not open (docs/apple/persona.md), and all-day recording
         // closes a day left open just after midnight: one request shared between them (`WatchBackgroundRefresh`).
         .backgroundTask(.appRefresh(WatchBackgroundRefresh.Job.pet.rawValue)) {
+            await model.start()
             await WatchBackgroundRefresh.run(.pet, model: model)
         }
         .backgroundTask(.appRefresh(WatchBackgroundRefresh.Job.allDay.rawValue)) {
+            await model.start()
             await WatchBackgroundRefresh.run(.allDay, model: model)
         }
         // What the phone sends a suspended or closed app (all-day recording's commands and acknowledgements) arrives
         // here: without this handler it would wait for the next time the app is opened.
-        .backgroundTask(.watchConnectivity) { await WatchAllDay.shared.receiveConnectivity() }
+        .backgroundTask(.watchConnectivity) {
+            await model.start()
+            await WatchAllDay.shared.receiveConnectivity()
+        }
     }
 }
 
@@ -83,11 +91,16 @@ final class WatchModel {
     var groups: [String] { configs.keys.sorted { ($0.isEmpty ? 0 : 1, $0) < ($1.isEmpty ? 0 : 1, $1) } }
     var sessions: [Session] = []
     var interactions: [Interaction] = []
+    /// Card `uid`s with an explicit `interrupt_and_deliver` request currently in flight.
+    var interruptingIDs: Set<String> = []
     /// Non-muted pending cards (including delegating questions) plus supervisor-held cards so `WatchPet.status` knows
     /// which `needs_you` sessions are held only by their supervisor.
     private var petInteractions: [Interaction] = []
     /// The inbox's Needs You (Feishu messages, mail and connectors' items the AI says need the user), newest first.
     var inbox: [InboxItem] = []
+    /// Conditional ETag cache for periodic watchOS `/api/v1/inbox` polls so unchanged lists answer `304 Not Modified`.
+    /// Allocated lazily in `refresh()` so `WatchModel()` stays cheap inside `@State` (docs/apple/performance.md P3).
+    @ObservationIgnored private var inboxCache: APIClient.InboxConditionalCache?
     var machines: [Machine] = []
     var error: String?
     /// Failed groups whose earlier cards and agents stay on screen: each gets a line at the top (#4369).
@@ -112,16 +125,17 @@ final class WatchModel {
         !WatchGroupRefresh.pollableGroups(groups, incompatible: groupIncompatibilities, manual: false).isEmpty
     }
     /// The persona chosen on the phone: the Milk Frog shows only for its own.
-    var persona = UserDefaults.standard.string(forKey: WatchModel.personaKey)
+    var persona: String?
     /// The meetings' minutes the phone relays (`WatchMinutes`, docs/apple/recording.md「Apple Watch」).
-    var minutes = WatchMinutes()
+    var minutes: WatchMinutes = .empty
     /// Recordings opens without starting unless the complication explicitly offered Record.
     var recordingRequest: WatchRecordingLink?
 
-    /// The Milk Frog's files on this watch.
-    let pet = WatchPetPack()
+    /// The Milk Frog's files on this watch (created lazily so `@State` construction stays trivial, P3/P10).
+    @ObservationIgnored private lazy var petStorage = WatchPetPack()
+    var pet: WatchPetPack { petStorage }
     /// The Milk Frog on the watch face.
-    @ObservationIgnored private let complication = WatchPetComplication()
+    @ObservationIgnored private lazy var complication = WatchPetComplication()
     private static let petRefreshEvery: TimeInterval = 30 * 60
     private static let personaKey = "persona"
     private var petWanted: Bool { WatchPet.supports(persona) }
@@ -144,7 +158,8 @@ final class WatchModel {
     /// blanked by the groups that answered (#4369).
     @ObservationIgnored private var groupData: [String: WatchGroupData] = [:]
     /// Interaction uids the wrist already buzzed for, oldest first; persisted across launches and group outages.
-    @ObservationIgnored private var seenInteractionUids: [String]
+    @ObservationIgnored private var seenInteractionUids: [String] = []
+    @ObservationIgnored private var started = false
     private static let seenUidsKey = "seenInteractionUids"
 
     /// The default (or first) group's client: the inbox (each hub has its own; the watch shows the first group's).
@@ -152,8 +167,14 @@ final class WatchModel {
     /// A group's client.
     func api(_ group: String) -> APIClient? { configs[group].map { APIClient(config: $0, group: group) } }
 
-    init() {
+    /// Runs once on first scene appearance, URL open, active transition, or background task so `@State` initialization
+    /// stays side-effect free (docs/apple/performance.md, P3/P10).
+    func start() {
+        guard !started else { return }
+        started = true
         NativeStateMigration.prepare()
+        persona = UserDefaults.standard.string(forKey: WatchModel.personaKey)
+        pet.loadStoredIfNeeded()
         seenInteractionUids = UserDefaults.standard.stringArray(forKey: Self.seenUidsKey) ?? []
         if let all = WatchConfigs.stored() {
             (configs, names, missing) = (all.configs, all.names, all.missing ?? [])
@@ -186,7 +207,10 @@ final class WatchModel {
             error = nil
             syncExtensionSurfaces()
             WatchConfigs(configs: ["": c]).store()
-            Task { await self.refresh(manual: true) }
+            Task {
+                await self.inboxCache?.clear()
+                await self.refresh(manual: true)
+            }
             Task { await self.refreshExtensionSurfaces() }
         }
         WatchSync.shared.onConfigs = { [weak self] all in
@@ -202,17 +226,29 @@ final class WatchModel {
             error = nil
             syncExtensionSurfaces()
             all.store()
-            Task { await self.refresh(manual: true) }
+            Task {
+                await self.inboxCache?.clear()
+                await self.refresh(manual: true)
+            }
             Task { await self.refreshExtensionSurfaces() }
         }
         WatchSync.shared.onPersona = { [weak self] id in
             self?.persona = id
-            UserDefaults.standard.set(id, forKey: WatchModel.personaKey)
+            UserDefaults.standard.setPref(id, for: .watchSelectedPersona)
             Task { await self?.fetchPet() }
         }
         WatchSync.shared.onMinutes = { [weak self] m in self?.minutes = m }
         // The phone's word on its hub's recording module changed (#15214): the Record complication draws it.
+        RecordingCapture.shared.allowsRecording = { PhoneRecordingAllowance.stored().offersWrites }
         WatchSync.shared.onRecordingAllowance = {
+            // Only an explicit server-disabled "off" stops an active recording; transient/awaiting, absent, or unknown
+            // values keep recording running, and server disablement preserves all-day intent for one-tap Continue (#41329).
+            if PhoneRecordingAllowance.runningAction() == .stopByServer {
+                WatchAllDay.shared.stopByServer()
+                let capture = RecordingCapture.shared
+                if !capture.allDay, capture.state != .idle { capture.stop() }
+            }
+            WatchAllDay.shared.recordingAllowanceChanged()
             WidgetCenter.shared.reloadTimelines(ofKind: PhoneRecordingAllowance.recordWidgetKind)
         }
         WatchSync.shared.onSummary = { [weak self] s in
@@ -259,7 +295,7 @@ final class WatchModel {
         lastUpdate = at
         guard !freshUids.isEmpty else { return }
         seenInteractionUids = WatchGroupRefresh.rememberSeen(seenInteractionUids, adding: freshUids)
-        UserDefaults.standard.set(seenInteractionUids, forKey: Self.seenUidsKey)
+        UserDefaults.standard.setPref(seenInteractionUids, for: .watchSeenInteractionUIDs)
         WKInterfaceDevice.current().play(.notification)
     }
 
@@ -267,7 +303,7 @@ final class WatchModel {
     private func forgetSeen(_ uid: String) {
         guard seenInteractionUids.contains(uid) else { return }
         seenInteractionUids.removeAll { $0 == uid }
-        UserDefaults.standard.set(seenInteractionUids, forKey: Self.seenUidsKey)
+        UserDefaults.standard.setPref(seenInteractionUids, for: .watchSeenInteractionUIDs)
     }
 
     private func applyInbox(_ items: [InboxItem]) {
@@ -343,7 +379,15 @@ final class WatchModel {
         }
         if let firstGroup = groups.first, groupIncompatibilities[firstGroup] == nil, let first = api(firstGroup) {
             do {
-                applyInbox(try await first.inbox(connectors: true))
+                let cache = inboxCache ?? {
+                    let created = APIClient.InboxConditionalCache()
+                    inboxCache = created
+                    return created
+                }()
+                let result = try await cache.load(using: first, connectors: true)
+                if !result.notModified {
+                    applyInbox(result.listing.items)
+                }
             } catch {
                 if let compat = WatchGroupCompat.of(error) {
                     groupIncompatibilities[firstGroup] = compat
@@ -406,13 +450,28 @@ final class WatchModel {
 
     func resolve(_ ix: Interaction, _ r: Resolution) async {
         let current = interactions.first { $0.uid == ix.uid } ?? ix
+        let interruptQueued = r.isInterruptAndDeliver
         // To the hub of the interaction's own group.
-        guard canAnswer(current), !current.answerLocked, !current.hasQuestionBody, let api = api(ix.group) else { return }
+        guard canAnswer(current), current.allowsResolutionWhileLocked(r),
+              (!current.hasQuestionBody || interruptQueued),
+              WatchPermissionPolicy.canResolve(ix, latest: current, resolution: r),
+              let api = api(ix.group) else { return }
+        if interruptQueued {
+            guard interruptingIDs.insert(ix.uid).inserted else { return }
+        }
+        defer {
+            if interruptQueued { interruptingIDs.remove(ix.uid) }
+        }
         do {
-            let result = try await api.resolve(ix.id, r, occurrence: ix.createdAtWire, canQueue: ix.canQueueAnswer == true)
+            let result = try await api.resolve(ix.id, r, occurrence: ix.createdAtWire, canQueue: current.canQueueAnswer == true)
             if result.status == AnswerDelivery.queued.rawValue {
-                interactions = markInteractionAnswerQueued(interactions, answered: ix)
-                petInteractions = markInteractionAnswerQueued(petInteractions, answered: ix)
+                if interruptQueued {
+                    interactions = markInteractionInterruptRequested(interactions, interrupted: ix)
+                    petInteractions = markInteractionInterruptRequested(petInteractions, interrupted: ix)
+                } else {
+                    interactions = markInteractionAnswerQueued(interactions, answered: ix)
+                    petInteractions = markInteractionAnswerQueued(petInteractions, answered: ix)
+                }
                 WKInterfaceDevice.current().play(.click)
                 return
             }
@@ -433,7 +492,7 @@ final class WatchModel {
 
     /// Each message carries an id (Codex app-server and runtime sessions refuse one without, codex_send_guard); a tap
     /// again after a failure sends the same id, so the hub types it at most once (#1185).
-    @ObservationIgnored private var retries = RetryIDs<Unsent>()
+    @ObservationIgnored private lazy var retries = RetryIDs<Unsent>()
     private struct Unsent: Hashable {
         var key: SessionKey
         var text: String
@@ -527,7 +586,7 @@ struct WatchRootView: View {
                                          ?? String(localized: "Can't reach a hub group; showing older data"))
                                         .font(Theme.Font.caption).foregroundStyle(.secondary).lineLimit(2)
                                 } icon: {
-                                    Image(systemName: Theme.Icon.offline).foregroundStyle(Theme.caution)
+                                    Theme.Icon.image(Theme.Icon.offline).foregroundStyle(Theme.caution)
                                 }
                                 .watchCard()
                             }
@@ -570,7 +629,7 @@ struct WatchRootView: View {
                     Section("Running [Session Panes 1f0eb9]") {
                         if model.lastUpdate == nil {
                             HStack(spacing: Theme.Space.s) {
-                                ProgressView().frame(width: 22, height: 22)
+                                ProgressView().frame(width: Theme.Size.iconS, height: Theme.Size.iconS)
                                 Text("Loading [Persona Watch App d04fcb]").font(.footnote).foregroundStyle(.secondary)
                             }
                             .watchCard()
@@ -582,10 +641,11 @@ struct WatchRootView: View {
                             NavigationLink { WatchSessionView(session: s) } label: {
                                 HStack(alignment: .firstTextBaseline, spacing: Theme.Space.s) {
                                     // On the title's first line (titles wrap to two), not centered on the row.
-                                    Circle().fill(s.stateTone.dot).frame(width: 8, height: 8)
+                                    Circle().fill(s.stateTone.dot).frame(width: Theme.Size.dot, height: Theme.Size.dot)
                                         .alignmentGuide(.firstTextBaseline) { $0[.bottom] + 2 }
                                     VStack(alignment: .leading, spacing: Theme.Watch.lineSpacing) {
                                         WatchTitle(session: s)
+                                        if s.isBot { WatchBotTag() }
                                         Text([s.spaceName, s.slotLabel].compactMap { $0 }.joined(separator: " › ").isEmpty
                                              ? (model.machine(s.machineRef)?.title ?? s.machineID)
                                              : [s.spaceName, s.slotLabel].compactMap { $0 }.joined(separator: " › "))
@@ -740,7 +800,7 @@ struct WatchRootView: View {
                             Text(e).font(.footnote).foregroundStyle(.secondary).lineLimit(3)
                         }
                     } icon: {
-                        Image(systemName: Theme.Icon.offline).foregroundStyle(Theme.danger)
+                        Theme.Icon.image(Theme.Icon.offline).foregroundStyle(Theme.danger)
                     }
                     .watchCard()
                 }
@@ -806,6 +866,7 @@ extension Interaction {
 struct WatchInteractionView: View {
     @Environment(WatchModel.self) private var model
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var phase
     var interaction: Interaction
     @State private var picks: [String: Set<String>] = [:]
 
@@ -829,24 +890,94 @@ struct WatchInteractionView: View {
             : String(localized: "This session can't be approved on the watch. Handle it on the computer.")
     }
 
-    private func answerDeliveryMessage(_ delivery: AnswerDelivery) -> LocalizedStringKey {
-        switch delivery {
-        case .queued: "The answer is queued. It will be delivered when the Agent is idle."
-        case .unconfirmed: "Codex did not confirm the answer. Check the conversation or terminal before trying again."
-        case .inputDraft: "The terminal has a draft. Send or clear it there, then submit your answer again."
-        case .dialogOpen: "The terminal is waiting for a choice. Resolve it there, then submit your answer again."
-        }
+    private var hasQueuedClock: Bool {
+        phase == .active
+            && currentInteraction.answerDeliveryState == .queued
+            && currentInteraction.answerQueuedAt?.isMeaningful == true
+    }
+
+    private var isReadOnly: Bool {
+        currentInteraction.terminalOnly == true
     }
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: Theme.Watch.blockSpacing) {
-                if !requiresQuestionReviewOnPhone, let blockedReason {
-                    Text(blockedReason).font(Theme.Font.caption).foregroundStyle(Theme.cautionText)
+                if !requiresQuestionReviewOnPhone || isReadOnly, let blockedReason {
+                    Text(blockedReason)
+                        .font(Theme.Font.caption)
+                        .foregroundStyle(currentInteraction.codexSourceBlock?.isAnswerInApp == true ? AnyShapeStyle(.secondary) : AnyShapeStyle(Theme.cautionText))
                 }
-                if let delivery = currentInteraction.answerDeliveryState {
-                    Text(answerDeliveryMessage(delivery)).font(Theme.Font.caption).foregroundStyle(.secondary)
+                if currentInteraction.answerDeliveryState != nil {
+                    if hasQueuedClock {
+                        TimelineView(.periodic(from: .now, by: 1)) { ctx in
+                            Text(AnswerDelivery.statusLine(for: currentInteraction, now: ctx.date) ?? "")
+                                .font(Theme.Font.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    } else {
+                        Text(AnswerDelivery.statusLine(for: currentInteraction, now: .now) ?? "")
+                            .font(Theme.Font.caption)
+                            .foregroundStyle(.secondary)
+                    }
                 }
+                if isReadOnly {
+                    readOnlyBody
+                } else {
+                    interactiveBody
+                        .disabled(!model.canAnswer(currentInteraction) || currentInteraction.answerLocked)
+                }
+            }
+        }
+        .buttonStyle(.bordered)
+        .tint(Theme.primaryText)
+        .navigationTitle(interaction.kind.watchTitle)
+    }
+
+    /// Read-only content for a card only another app or the computer takes the answer to (`terminal_only`, #41220):
+    /// full readable text, all questions and choices, and zero answer buttons.
+    @ViewBuilder private var readOnlyBody: some View {
+        switch currentInteraction.kind {
+        case .question:
+            if let fallback = currentInteraction.contextView?.fallback {
+                Text(verbatim: fallback).font(Theme.Font.secondary)
+            }
+            ForEach(ReadQuestions.parse(currentInteraction)) { block in
+                if let header = block.header, !header.isEmpty {
+                    Text(header).font(Theme.Font.caption).foregroundStyle(.secondary)
+                }
+                if !block.question.isEmpty {
+                    Text(block.question).font(.headline)
+                }
+                if Question.hasBody(block.body), let body = block.body {
+                    Text(body).font(.footnote).foregroundStyle(.secondary)
+                }
+                ForEach(block.options) { opt in
+                    WatchReadOnlyChoiceRow(choice: opt)
+                }
+            }
+        case .plan:
+            Text(WatchText.shown(currentInteraction.plan ?? "")).font(.footnote)
+        case .permission:
+            if let tool = currentInteraction.toolDisplayName, !tool.isEmpty {
+                Text(tool).font(.headline)
+            }
+            if let subject = currentInteraction.permissionSubject ?? currentInteraction.summary, !subject.isEmpty {
+                Text(subject).font(.caption2.monospaced())
+            }
+        case .screen:
+            if let d = currentInteraction.screenDialog, !d.question.isEmpty {
+                Text(d.question).font(.headline)
+            }
+            if let detail = currentInteraction.screenDialog?.detail ?? currentInteraction.screen, !detail.isEmpty {
+                Text(detail).font(.caption2.monospaced())
+            }
+        case .elicitation:
+            Text(currentInteraction.watchSummary).font(.footnote)
+        }
+    }
+
+    @ViewBuilder private var interactiveBody: some View {
                 switch interaction.kind {
                 case .question where requiresQuestionReviewOnPhone:
                     ForEach(currentInteraction.questions ?? []) { question in
@@ -876,13 +1007,10 @@ struct WatchInteractionView: View {
                                 HStack(spacing: Theme.Space.sm) {
                                     Text(text).font(.footnote).lineLimit(1).minimumScaleFactor(0.8)
                                     if recommended {
-                                        Text(LocalizedStringResource("watch.recommended", defaultValue: "Pick", comment: "Tag on the recommended answer, beside it on one watch button: as short as possible")).font(.caption2.weight(.semibold)).foregroundStyle(Theme.ai)
-                                            .padding(.horizontal, 5).padding(.vertical, 1)
-                                            .background(Theme.aiTint, in: .capsule)
-                                            .fixedSize()
+                                        WatchRecommendedTag()
                                     }
                                     Spacer(minLength: 0)
-                                    if picks[q.question, default: []].contains(opt.label) { Image(systemName: Theme.Icon.done) }
+                                    if picks[q.question, default: []].contains(opt.label) { Theme.Icon.image(Theme.Icon.done) }
                                 }
                             }
                         }
@@ -894,20 +1022,27 @@ struct WatchInteractionView: View {
                         Label("Some questions are unanswered", systemImage: Theme.Icon.error).font(Theme.Font.caption).foregroundStyle(Theme.caution)
                     }
                 case .plan:
-                    Text(WatchText.shown(interaction.plan ?? "")).font(.footnote)
-                    // acceptEdits like the phone's lock-screen buttons: commands still ask. Auto-run stays on the phone.
-                    Button("Approve & Run") { act(Resolution(approve: true, mode: "acceptEdits")) }
-                        .lineLimit(1).minimumScaleFactor(0.8).buttonStyle(.borderedProminent).tint(Theme.accent)
-                    Button("Send Back [Notification Actions a20f13]") { act(Resolution(approve: false, feedback: "请重新考虑这个计划")) }.lineLimit(1) // i18n-ignore: feedback sent to the agent
-                case .permission:
-                    Text(interaction.summary ?? "").font(.caption2.monospaced())
-                    if interaction.requiresInput {
-                        // The hub takes no values or sender selections from the watch's answer-only credential (#1581).
-                        Text(interaction.requiresInteractiveApproval
-                             ? String(localized: "Open Persona on your iPhone to review and allow")
-                             : String(localized: "Fill this in on your iPhone or computer to allow it"))
+                    Text(WatchText.shown(currentInteraction.plan ?? "")).font(.footnote)
+                    if WatchPermissionPolicy.action(for: interaction, latest: currentInteraction) != .allow {
+                        Text("Open Persona on your iPhone to review and allow")
                             .font(Theme.Font.caption)
                     } else {
+                        // acceptEdits like the phone's lock-screen buttons: commands still ask. Auto-run stays on the phone.
+                        Button("Approve & Run") { act(Resolution(approve: true, mode: "acceptEdits")) }
+                            .lineLimit(1).minimumScaleFactor(0.8).buttonStyle(.borderedProminent).tint(Theme.accent)
+                    }
+                    Button("Send Back [Notification Actions a20f13]") { act(Resolution(approve: false, feedback: "请重新考虑这个计划")) }.lineLimit(1) // i18n-ignore: feedback sent to the agent
+                case .permission:
+                    Text(currentInteraction.summary ?? "").font(.caption2.monospaced())
+                    switch WatchPermissionPolicy.action(for: interaction, latest: currentInteraction) {
+                    case .reviewOnPhone:
+                        // The hub takes no values, sender selections, or unreviewed approvals from the watch (#1581).
+                        Text("Open Persona on your iPhone to review and allow")
+                            .font(Theme.Font.caption)
+                    case .fillOnPhoneOrComputer:
+                        Text("Fill this in on your iPhone or computer to allow it")
+                            .font(Theme.Font.caption)
+                    case .allow:
                         Button { act(Resolution(allow: true)) } label: { Text("Allow [Notification Actions ce7ef2]").lineLimit(1) }
                             .buttonStyle(.borderedProminent).tint(Theme.accent)
                     }
@@ -925,7 +1060,7 @@ struct WatchInteractionView: View {
                                 HStack(spacing: Theme.Space.sm) {
                                     Text("\(opt.key). \(opt.label)").lineLimit(1).minimumScaleFactor(0.8)
                                     Spacer(minLength: 0)
-                                    if ticked.contains(opt.key) { Image(systemName: Theme.Icon.done) }
+                                    if ticked.contains(opt.key) { Theme.Icon.image(Theme.Icon.done) }
                                 }
                             }
                             .font(.caption2)
@@ -963,12 +1098,6 @@ struct WatchInteractionView: View {
                     Button("Handle on Computer") { act(.dismissed) }
                         .lineLimit(1).minimumScaleFactor(0.8).font(.caption2).foregroundStyle(.secondary)
                 }
-            }
-        }
-        .buttonStyle(.bordered)
-        .tint(Theme.primaryText)
-        .navigationTitle(interaction.kind.watchTitle)
-        .disabled(!model.canAnswer(currentInteraction) || currentInteraction.answerLocked)
     }
 
     /// Submit was tapped with a question left: say so under the button until every question has a pick.
@@ -1034,7 +1163,7 @@ struct WatchSessionView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: Theme.Watch.blockSpacing) {
                 HStack(spacing: Theme.Space.sm) {
-                    Circle().fill(session.stateTone.dot).frame(width: 7, height: 7)
+                    Circle().fill(session.stateTone.dot).frame(width: Theme.Size.dotS, height: Theme.Size.dotS)
                     Text(session.stateLabel).font(.caption2.weight(.semibold)).foregroundStyle(session.stateTone.text)
                 }
                 if let run = session.leadWorkflow { WatchWorkflowChip(run: run) }
@@ -1046,7 +1175,7 @@ struct WatchSessionView: View {
                     } else if let n = it.injected {
                         // Persona's message for the model (a task's notice, a scheduled run…): its line, centered, never
                         // its words (docs/protocol/protocol.md「Messages injected by Persona」).
-                        Label { Text(n.line) } icon: { Image(systemName: InjectedLook.icon(n)).foregroundStyle(InjectedLook.tint(n)) }
+                        Label { Text(n.line) } icon: { Theme.Icon.image(InjectedLook.icon(n)).foregroundStyle(InjectedLook.tint(n)) }
                             .font(Theme.Font.caption)
                             .foregroundStyle(.secondary)
                             .lineLimit(2)
@@ -1063,7 +1192,7 @@ struct WatchSessionView: View {
                             .foregroundStyle(own ? Theme.userBubbleText : .primary)
                             .padding(Theme.Watch.bubblePadding)
                             .background(own ? Theme.userBubble : Color.white.opacity(0.08), in: .rect(cornerRadius: Theme.Radius.control))
-                            .padding(it.role == "user" ? .leading : .trailing, 14)
+                            .padding(it.role == "user" ? .leading : .trailing, Theme.Space.l)
                             .frame(maxWidth: .infinity, alignment: it.role == "user" ? .trailing : .leading)
                         // Came in from a channel (WeChat, the Feishu bot…), as under the phone's bubble.
                         if it.fromCard {
@@ -1097,7 +1226,7 @@ struct WatchSessionView: View {
                 HStack {
                     Button("Continue") { Task { await model.send(session.key, String(localized: "Continue")) } }.lineLimit(1).disabled(!session.canSend)
                     if session.status.isActive && session.canInterrupt {
-                        Button { Task { await model.interrupt(session.key) } } label: { Image(systemName: Theme.Icon.interrupt) }
+                        Button { Task { await model.interrupt(session.key) } } label: { Theme.Icon.image(Theme.Icon.interrupt) }
                             .tint(Theme.danger)
                     }
                 }
@@ -1149,13 +1278,13 @@ struct WatchPairView: View {
     @State private var allDay = WatchAllDay.shared
     /// The phone's `recordingDay`: absent from a phone that doesn't take day recordings, 0 until its user agrees.
     @AppStorage(WatchSync.phoneDayKey) private var phoneDay: Int?
-    /// The phone's word on its hub's recording module (`PhoneRecordingAllowance`, #15214); absent means allowed.
+    /// The phone's word on its hub's recording module (`PhoneRecordingAllowance`, #15214); absent means off.
     @AppStorage(WatchSync.phoneRecordingKey) private var phoneRecording: String?
 
     var body: some View {
         ScrollView {
             VStack(spacing: 10) {
-                Image(systemName: Theme.Icon.handoff).font(.title2).foregroundStyle(Theme.accent)
+                Theme.Icon.image(Theme.Icon.handoff).font(.title2).foregroundStyle(Theme.accent)
                 if model.missing.isEmpty {
                     Text("Not paired yet").font(.headline)
                     Text("Once Persona on your iPhone is paired, tap Sync from iPhone below.").font(.footnote).foregroundStyle(.secondary)
@@ -1235,9 +1364,9 @@ struct WatchInboxRow: View {
             Label {
                 Text(source).lineLimit(1)
             } icon: {
-                if item.isLark { Image(Theme.Brand.lark).resizable().scaledToFit().frame(width: 14, height: 14) }
-                else if item.connector != nil { Image(systemName: Theme.Icon.inbox) }
-                else { Image(systemName: Theme.Icon.mailFilled) }
+                if item.isLark { Image(Theme.Brand.lark).resizable().scaledToFit().frame(width: Theme.Size.markS, height: Theme.Size.markS) }
+                else if item.connector != nil { Theme.Icon.image(Theme.Icon.inbox) }
+                else { Theme.Icon.image(Theme.Icon.mailFilled) }
             }
                 .font(.footnote.weight(.semibold))
                 .foregroundStyle(item.kind == "mention" ? StatusPalette.needsYou.text : Theme.accent)
@@ -1354,7 +1483,7 @@ struct WatchWorkflowChip: View {
     var body: some View {
         let text = "workflow" + (run.progress.map { " \($0.done)/\($0.started)" } ?? "")
         HStack(spacing: Theme.Space.xs) {
-            Image(systemName: Theme.Icon.workflow)
+            Theme.Icon.image(Theme.Icon.workflow)
             // Rolls when either number changes: a new agent (169/185 → 169/186) as well as one coming back.
             Text(text).lineLimit(1)
                 .contentTransition(.numericText(value: Double((run.progress?.done ?? 0) + (run.progress?.started ?? 0))))

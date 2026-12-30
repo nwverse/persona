@@ -22,6 +22,40 @@ func idleRecord() *assistantwire.TodoDisplayState {
 	return &assistantwire.TodoDisplayState{Section: "todo", Lifecycle: "open", ExecutionState: "idle"}
 }
 
+func TestProjectionNestedWaitKeepsSourceAndDirectStep(t *testing.T) {
+	list := []Facts{
+		{ID: "parent", Canonical: idleRecord()},
+		{ID: "child", PartOf: "parent", Title: "Prepare", Canonical: idleRecord()},
+		{ID: "leaf", PartOf: "child", Title: "Get approval", Canonical: idleRecord(),
+			ActiveBlockers: []assistantwire.TodoActiveBlocker{{ID: "edge", TargetRef: "Approval", State: assistantwire.TodoBlockerStateActive}}},
+	}
+	VisitReadRows(list, testNow, true, func(i int, v assistantwire.TodoSummary, wait *assistantwire.TodoWait, _ string, id assistantwire.TodoBlockerID) {
+		if id != "edge" {
+			t.Errorf("%s lost the wait's blocker: %q", list[i].ID, id)
+		}
+		if i < 2 && (wait == nil || wait.Step != list[i+1].Title || v.Line == nil || v.Line.Args["step"] != wait.Step) {
+			t.Errorf("%s must name its direct step: line=%+v wait=%+v", list[i].ID, v.Line, wait)
+		}
+	}, func(i int, _ assistantwire.TodoSummary, wait *assistantwire.TodoWait, _ string, id assistantwire.TodoBlockerID) {
+		if i < 2 && (wait != nil || id != "") {
+			t.Errorf("parent gained a blocker of its own: %s %+v", id, wait)
+		}
+	})
+}
+
+func TestProjectionDeliveredStepCountsBeforeSeen(t *testing.T) {
+	done := hours(-1)
+	for _, state := range []*assistantwire.TodoDisplayState{nil, idleRecord()} {
+		views := Views([]Facts{
+			{ID: "parent", Canonical: state},
+			{ID: "child", PartOf: "parent", DoneAt: &done, Canonical: &assistantwire.TodoDisplayState{Section: "done", Lifecycle: "delivered", ExecutionState: "idle"}},
+		}, testNow)
+		if steps := views[0].Steps; steps == nil || steps.Done != 1 || steps.Total != 1 || views[1].Section != assistantwire.TodoListSectionJustFinished {
+			t.Errorf("parent %v: steps=%+v delivered section=%s", state, steps, views[1].Section)
+		}
+	}
+}
+
 func linkedRun(id, state string, at time.Time) (Agent, proto.Session) {
 	status := proto.StatusDone
 	if state == proto.StateWorking {
@@ -124,17 +158,54 @@ func TestCanonicalRunningWithStoppedRunsReadsAsItsRuns(t *testing.T) {
 		supervised.Supervision = &Supervision{Supervisor: "conv_main", State: "working"}
 		unlisted := taskWithRuns("todo_unlisted", runningRecord(), stoppedAt, [2]string{"run-1", proto.StateUnread})
 		unlisted.Sessions = nil
-		asks := taskWithRuns("todo_asks", runningRecord(), stoppedAt, [2]string{"run-1", proto.StateNeedsYou})
 		starting := taskWithRuns("todo_starting", runningRecord(), stoppedAt, [2]string{"run-1", proto.StateIdle})
 		starting.Sessions[0].Starting = true
 		noAgent := taskWithRuns("todo_no_agent", runningRecord(), stoppedAt)
 		external := taskWithRuns("todo_external", runningRecord(), stoppedAt, [2]string{"run-1", proto.StateUnread})
 		external.ExternalRun = &assistantwire.TodoExternalRun{Source: "muse", RunID: "run-x", Status: assistantwire.TodoExternalRunStatusRunning, UpdatedAt: stoppedAt}
-		for _, f := range []Facts{supervised, unlisted, asks, starting, noAgent, external} {
+		for _, f := range []Facts{supervised, unlisted, starting, noAgent, external} {
 			row := readRows([]Facts{f}, now)[0]
 			if row.board != "working" {
 				t.Errorf("%s = %s/%+v, want working as recorded", f.ID, row.board, row.view)
 			}
+		}
+	})
+
+	t.Run("a linked session waiting on the owner lifts the working record to Needs you", func(t *testing.T) {
+		f := taskWithRuns("todo_asks", runningRecord(), stoppedAt, [2]string{"run-1", proto.StateNeedsYou})
+		f.Sessions[0].AttentionReason = "Trusting the directory"
+		row := readRows([]Facts{f}, now)[0]
+		v := row.view
+		if row.board != "needs_you" || v.Phase != assistantwire.TodoPhaseNeedsYou ||
+			v.Section != assistantwire.TodoListSectionNeedsYou || v.Reason != assistantwire.TodoReasonAgentAsks {
+			t.Fatalf("asking run = %s/%+v, want needs_you/agent_asks", row.board, v)
+		}
+		if len(v.Asks) != 1 || v.Asks[0].Text != "Trusting the directory" || v.Asks[0].Run == nil ||
+			v.Asks[0].Run.SessionID != "run-1" {
+			t.Fatalf("asks = %+v, want the session's dialog as the owner ask", v.Asks)
+		}
+		if v.Line == nil || v.Line.Key != string(assistantwire.TodoLineKeyAgentAsks) || !v.Since.Equal(stoppedAt) {
+			t.Fatalf("line = %+v since %v", v.Line, v.Since)
+		}
+	})
+
+	t.Run("a Codex run before its first message lifts a todo record to Needs you", func(t *testing.T) {
+		f := taskWithRuns("todo_first_message", idleRecord(), stoppedAt, [2]string{"run-1", proto.StateIdle})
+		f.Sessions[0].AwaitingFirstMessage = true
+		row := readRows([]Facts{f}, now)[0]
+		if row.board != "needs_you" || row.view.Reason != assistantwire.TodoReasonAgentAsks {
+			t.Fatalf("first-message wait = %s/%+v, want needs_you/agent_asks", row.board, row.view)
+		}
+	})
+
+	t.Run("a card delegated to the supervisor is not the owner's wait", func(t *testing.T) {
+		f := taskWithRuns("todo_delegated", runningRecord(), stoppedAt, [2]string{"run-1", proto.StateNeedsYou})
+		f.Interactions = []proto.Interaction{{
+			ID: "card-1", MachineID: "box", SessionID: "run-1", Delegating: true, CreatedAt: stoppedAt,
+		}}
+		row := readRows([]Facts{f}, now)[0]
+		if row.board != "working" {
+			t.Fatalf("delegated card = %s/%+v, want working as the supervisor's own work", row.board, row.view)
 		}
 	})
 
@@ -377,6 +448,131 @@ func TestParentWithNoStoredStateCarriesFinishedSteps(t *testing.T) {
 		rows := readRows(list, now)
 		if rows[0].board == "pending_review" || rows[0].view.Section == assistantwire.TodoListSectionJustFinished {
 			t.Fatalf("legacy parent of a legacy step = %s/%+v, want the legacy rollup (no finished lift)", rows[0].board, rows[0].view)
+		}
+	})
+}
+
+func TestCanonicalRunningWithDismissedOrReleasedAgentsFallback(t *testing.T) {
+	now := stoppedRunsNow()
+	at := now.Add(-2 * time.Hour)
+
+	t.Run("legacy open running row with all agents dismissed settles to todo", func(t *testing.T) {
+		for _, sup := range []*Supervision{nil, {Supervisor: "conv_main", State: "working"}} {
+			f := Facts{
+				ID: "todo_dismissed", Title: "Unlinked task", CreatedAt: at.Add(-time.Hour), UpdatedAt: at,
+				Canonical:          runningRecord(),
+				Supervision:        sup,
+				HasDismissedAgents: true,
+			}
+			row := readRows([]Facts{f}, now)[0]
+			if row.board != "todo" || row.view.Phase != assistantwire.TodoPhaseTodo ||
+				row.view.Section != assistantwire.TodoListSectionTodo || row.view.Reason != assistantwire.TodoReasonRest {
+				t.Fatalf("dismissed (sup=%v) = %s/%+v, want todo/rest", sup != nil, row.board, row.view)
+			}
+			if c := Counts([]Facts{f}, []assistantwire.TodoSummary{row.view}); c.InProgress != 0 {
+				t.Fatalf("dismissed counts = %+v, want InProgress=0", c)
+			}
+		}
+	})
+
+	t.Run("legacy supervised running row with every agent released settles to todo", func(t *testing.T) {
+		released := at.Add(time.Minute)
+		f := taskWithRuns("todo_sup_released", runningRecord(), at, [2]string{"run-1", proto.StateWorking})
+		f.Supervision = &Supervision{Supervisor: "conv_main", State: "working"}
+		f.Agents[0].ReleasedAt = &released
+		row := readRows([]Facts{f}, now)[0]
+		if row.board != "todo" || row.view.Phase != assistantwire.TodoPhaseTodo || row.view.Reason != assistantwire.TodoReasonRest {
+			t.Fatalf("supervised released = %s/%+v, want todo/rest", row.board, row.view)
+		}
+	})
+
+	t.Run("all agents dismissed with repo gate or blocker projects as waiting instead of working", func(t *testing.T) {
+		f := Facts{
+			ID: "todo_dismissed_wait", Title: "Waiting after unlink", CreatedAt: at.Add(-time.Hour), UpdatedAt: at,
+			Canonical:          runningRecord(),
+			HasDismissedAgents: true,
+			RepoGate:           RepoGateWait("project", "https://github.com/example/project/pull/9", ""),
+		}
+		row := readRows([]Facts{f}, now)[0]
+		if row.board != "waiting" || row.view.Phase != assistantwire.TodoPhaseWaiting || row.view.Reason != assistantwire.TodoReasonPrOpen {
+			t.Fatalf("dismissed with repo gate = %s/%+v, want waiting/pr_open", row.board, row.view)
+		}
+	})
+
+	t.Run("negative cases stay working or keep their canonical state", func(t *testing.T) {
+		// 1. StartInFlight keeps working/starting even when prior agents were dismissed.
+		starting := Facts{
+			ID: "todo_starting_again", Title: "Relaunching", CreatedAt: at.Add(-time.Hour), UpdatedAt: at,
+			Canonical:          runningRecord(),
+			HasDismissedAgents: true,
+			StartInFlight:      true,
+		}
+		if row := readRows([]Facts{starting}, now)[0]; row.board != "working" || row.view.Phase != assistantwire.TodoPhaseWorking || row.view.Reason != assistantwire.TodoReasonStarting {
+			t.Fatalf("StartInFlight with dismissed history = %s/%+v, want working/starting", row.board, row.view)
+		}
+
+		// 2. ExternalRun bound on a legacy dismissed-running row follows the external run's own status.
+		for _, tc := range []struct {
+			name      string
+			status    assistantwire.TodoExternalRunStatus
+			wantBoard string
+			wantPhase assistantwire.TodoPhase
+		}{
+			{"running", assistantwire.TodoExternalRunStatusRunning, "working", assistantwire.TodoPhaseWorking},
+			{"waiting", assistantwire.TodoExternalRunStatusWaiting, "needs_you", assistantwire.TodoPhaseNeedsYou},
+			{"done", assistantwire.TodoExternalRunStatusDone, "pending_review", assistantwire.TodoPhaseReady},
+			{"failed", assistantwire.TodoExternalRunStatusFailed, "todo", assistantwire.TodoPhaseTodo},
+			{"cancelled", assistantwire.TodoExternalRunStatusCancelled, "todo", assistantwire.TodoPhaseTodo},
+		} {
+			ext := Facts{
+				ID: "todo_external_dismissed_" + tc.name, Title: "External run " + tc.name, CreatedAt: at.Add(-time.Hour), UpdatedAt: at,
+				Canonical:          runningRecord(),
+				HasDismissedAgents: true,
+				ExternalRun:        &assistantwire.TodoExternalRun{Source: "muse", RunID: "run-1", Status: tc.status, UpdatedAt: at},
+			}
+			if row := readRows([]Facts{ext}, now)[0]; row.board != tc.wantBoard || row.view.Phase != tc.wantPhase {
+				t.Fatalf("ExternalRun (%s) with dismissed history = %s/%+v, want %s/%s", tc.name, row.board, row.view, tc.wantBoard, tc.wantPhase)
+			}
+		}
+
+		// ExternalRun (failed/cancelled) on a legacy dismissed-running row with a RepoGate lifts to waiting.
+		extWait := Facts{
+			ID: "todo_external_dismissed_wait", Title: "External failed with PR gate", CreatedAt: at.Add(-time.Hour), UpdatedAt: at,
+			Canonical:          runningRecord(),
+			HasDismissedAgents: true,
+			ExternalRun:        &assistantwire.TodoExternalRun{Source: "muse", RunID: "run-1", Status: assistantwire.TodoExternalRunStatusFailed, UpdatedAt: at},
+			RepoGate:           RepoGateWait("project", "https://github.com/example/project/pull/10", ""),
+		}
+		if row := readRows([]Facts{extWait}, now)[0]; row.board != "waiting" || row.view.Phase != assistantwire.TodoPhaseWaiting || row.view.Reason != assistantwire.TodoReasonPrOpen {
+			t.Fatalf("ExternalRun failed + RepoGate with dismissed history = %s/%+v, want waiting/pr_open", row.board, row.view)
+		}
+
+		// 3. Multi-agent task where one was dismissed/released but another active agent is still running stays working.
+		multi := taskWithRuns("todo_multi_active", runningRecord(), at, [2]string{"run-live", proto.StateWorking})
+		multi.HasDismissedAgents = true
+		multi.Supervision = &Supervision{Supervisor: "conv_main", State: "working"}
+		if row := readRows([]Facts{multi}, now)[0]; row.board != "working" || row.view.Phase != assistantwire.TodoPhaseWorking || row.view.Reason != assistantwire.TodoReasonAgentRunning {
+			t.Fatalf("multi-agent with live sibling = %s/%+v, want working/agent_running", row.board, row.view)
+		}
+
+		// 4. Non-running canonical states (waiting_external, needs_review, waiting_owner) are unaffected.
+		for _, tc := range []struct {
+			name    string
+			state   *assistantwire.TodoDisplayState
+			wantSec string
+		}{
+			{"waiting_external", &assistantwire.TodoDisplayState{Section: "waiting", Lifecycle: "open", ExecutionState: "waiting_external"}, "waiting"},
+			{"needs_review", &assistantwire.TodoDisplayState{Section: "pending_review", Lifecycle: "open", ExecutionState: "needs_review"}, "pending_review"},
+			{"waiting_owner", &assistantwire.TodoDisplayState{Section: "needs_you", Lifecycle: "open", ExecutionState: "waiting_owner", AskID: "ask-1"}, "needs_you"},
+		} {
+			f := Facts{
+				ID: "todo_" + tc.name, Title: tc.name, CreatedAt: at.Add(-time.Hour), UpdatedAt: at,
+				Canonical:          tc.state,
+				HasDismissedAgents: true,
+			}
+			if row := readRows([]Facts{f}, now)[0]; row.board != tc.wantSec {
+				t.Fatalf("%s with dismissed agents = %s/%+v, want %s", tc.name, row.board, row.view, tc.wantSec)
+			}
 		}
 	})
 }

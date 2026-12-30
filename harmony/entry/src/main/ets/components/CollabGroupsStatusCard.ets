@@ -20,6 +20,7 @@ import { Colors } from '../design/Colors';
 import { SelectStyles } from '../design/Controls';
 import { PersonaStatusPill } from '../design/NormalizedPrimitives';
 import { PhoneStyle } from '../design/PhoneStyle';
+import { formatCount } from '../core/LocalePluralize';
 import { tr, trError } from '../design/Strings';
 import { Tokens } from '../design/Tokens';
 import { ClientModel } from '../models/ClientModel';
@@ -48,6 +49,7 @@ export struct CollabGroupsStatusCard {
 
   private mounted: boolean = false;
   private loadSeq: number = 0;
+  private saveSeq: number = 0;
   private lastScope: string = '';
 
   aboutToAppear(): void {
@@ -59,11 +61,18 @@ export struct CollabGroupsStatusCard {
   aboutToDisappear(): void {
     this.mounted = false;
     this.loadSeq += 1;
+    this.saveSeq += 1;
+    this.loading = false;
+    this.saving = false;
   }
 
   @Monitor('model', 'model.connected', 'model.profile')
   onModelChanged(): void {
     const scope = this.model.scope();
+    this.loadSeq += 1;
+    this.saveSeq += 1;
+    this.loading = false;
+    this.saving = false;
     if (scope !== this.lastScope) {
       this.lastScope = scope;
       this.setting = undefined;
@@ -71,22 +80,28 @@ export struct CollabGroupsStatusCard {
       this.groups = [];
       this.unsupported = false;
       this.errorText = '';
+      this.groupsOpen = false;
+      this.requestsOpen = false;
+      this.bindingsOpen = false;
     }
     void this.loadAll();
   }
 
   private async loadAll(): Promise<void> {
-    if (!this.mounted || (!this.model.connected && !this.model.demo)) return;
+    const seq = ++this.loadSeq;
+    if (!this.mounted || (!this.model.connected && !this.model.demo)) {
+      this.loading = false;
+      return;
+    }
     const owner = this.model;
     const gen = owner.connectionGeneration();
     const scope = owner.scope();
-    const seq = ++this.loadSeq;
     const current = (): boolean => this.mounted && seq === this.loadSeq && owner === this.model && owner.owns(gen, scope);
 
     this.loading = true;
     this.errorText = '';
     try {
-      const rawSetting = await owner.repo().call(COLLAB_SETTING_PATH, 'GET');
+      const rawSetting = await owner.repo().call(COLLAB_SETTING_PATH, 'GET', undefined, '', current);
       if (!current()) return;
       const parsed = parseCollabSetting(rawSetting);
       if (!parsed) {
@@ -117,7 +132,7 @@ export struct CollabGroupsStatusCard {
 
   private async loadCollabDetails(owner: ClientModel, current: () => boolean): Promise<void> {
     try {
-      const rawLark = await owner.repo().call(COLLAB_LARK_SETTING_PATH, 'GET');
+      const rawLark = await owner.repo().call(COLLAB_LARK_SETTING_PATH, 'GET', undefined, '', current);
       if (!current()) return;
       this.lark = parseCollabLarkSetting(rawLark);
     } catch (_) {
@@ -125,7 +140,7 @@ export struct CollabGroupsStatusCard {
       this.lark = undefined;
     }
     try {
-      const rawGroups = await owner.repo().call(COLLAB_GROUPS_PATH, 'GET');
+      const rawGroups = await owner.repo().call(COLLAB_GROUPS_PATH, 'GET', undefined, '', current);
       if (!current()) return;
       this.groups = parseCollabGroupList(rawGroups);
     } catch (_) {
@@ -135,17 +150,35 @@ export struct CollabGroupsStatusCard {
   }
 
   private async setCollabEnabled(nextEnabled: boolean): Promise<void> {
-    if (!this.setting || !this.setting.writable || this.saving || this.setting.enabled === nextEnabled) return;
+    if (
+      !this.mounted ||
+      !this.setting ||
+      !this.setting.writable ||
+      this.saving ||
+      this.setting.enabled === nextEnabled ||
+      (!this.model.connected && !this.model.demo)
+    ) {
+      return;
+    }
     const owner = this.model;
     const gen = owner.connectionGeneration();
     const scope = owner.scope();
-    const seq = ++this.loadSeq;
-    const current = (): boolean => this.mounted && seq === this.loadSeq && owner === this.model && owner.owns(gen, scope);
+    const loadToken = ++this.loadSeq;
+    const saveToken = ++this.saveSeq;
+    this.loading = false;
+    const current = (): boolean =>
+      this.mounted && saveToken === this.saveSeq && loadToken === this.loadSeq && owner === this.model && owner.owns(gen, scope);
 
     this.saving = true;
     this.errorText = '';
     try {
-      const res = await owner.repo().call(COLLAB_SETTING_PATH, 'PUT', buildSetCollabEnabledPayload(nextEnabled));
+      const res = await owner.repo().call(
+        COLLAB_SETTING_PATH,
+        'PUT',
+        buildSetCollabEnabledPayload(nextEnabled),
+        '',
+        current
+      );
       if (!current()) return;
       const parsed = parseCollabSetting(res);
       if (parsed) {
@@ -164,22 +197,33 @@ export struct CollabGroupsStatusCard {
       this.errorText = trError(err instanceof Error ? err.message : String(err));
       Haptics.error();
     } finally {
-      if (this.mounted && seq === this.loadSeq) this.saving = false;
+      if (this.mounted && saveToken === this.saveSeq) this.saving = false;
     }
   }
 
   private async updateLarkSetting(payload: Record<string, Object>): Promise<void> {
-    if (!this.setting || !this.setting.writable || this.saving) return;
+    if (
+      !this.mounted ||
+      !this.setting ||
+      !this.setting.writable ||
+      this.saving ||
+      (!this.model.connected && !this.model.demo)
+    ) {
+      return;
+    }
     const owner = this.model;
     const gen = owner.connectionGeneration();
     const scope = owner.scope();
-    const seq = ++this.loadSeq;
-    const current = (): boolean => this.mounted && seq === this.loadSeq && owner === this.model && owner.owns(gen, scope);
+    const loadToken = ++this.loadSeq;
+    const saveToken = ++this.saveSeq;
+    this.loading = false;
+    const current = (): boolean =>
+      this.mounted && saveToken === this.saveSeq && loadToken === this.loadSeq && owner === this.model && owner.owns(gen, scope);
 
     this.saving = true;
     this.errorText = '';
     try {
-      const res = await owner.repo().call(COLLAB_LARK_SETTING_PATH, 'PUT', payload);
+      const res = await owner.repo().call(COLLAB_LARK_SETTING_PATH, 'PUT', payload, '', current);
       if (!current()) return;
       const parsed = parseCollabLarkSetting(res);
       if (parsed) this.lark = parsed;
@@ -190,7 +234,7 @@ export struct CollabGroupsStatusCard {
       this.errorText = trError(err instanceof Error ? err.message : String(err));
       Haptics.error();
     } finally {
-      if (this.mounted && seq === this.loadSeq) this.saving = false;
+      if (this.mounted && saveToken === this.saveSeq) this.saving = false;
     }
   }
 
@@ -310,7 +354,7 @@ export struct CollabGroupsStatusCard {
                   .maxFontScale(Tokens.typeMaxScale('secondary'))
                   .fontWeight(FontWeight.Medium)
                   .fontColor(Colors.ink)
-                Text(tr('collab_lark_topics_count').replace('{count}', String(this.lark.topics)))
+                Text(formatCount(tr, 'collab_lark_topics_count_one', 'collab_lark_topics_count', this.lark.topics))
                   .fontSize(Tokens.typeSize('caption', this.compact))
                   .minFontScale(Tokens.typeMinScale('caption'))
                   .maxFontScale(Tokens.typeMaxScale('caption'))

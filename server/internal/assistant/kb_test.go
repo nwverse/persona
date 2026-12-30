@@ -16,6 +16,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
+	"github.com/nwverse/persona/server/internal/assistant/ownconfig"
+	"github.com/nwverse/persona/server/internal/assistant/settings/timezone"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/cliport"
 	"github.com/nwverse/persona/server/internal/db"
@@ -131,7 +133,7 @@ func TestKBRouteProjectAgents(t *testing.T) {
 func TestKBZoneFromTheSettings(t *testing.T) {
 	st := newKBStore()
 	s := kbServiceOn(t, newFakeHub(), st, t.TempDir(), nil)
-	setSettings(t, s, func(v *Settings) { v.Timezone = "Asia/Shanghai" })
+	setSettings(t, s, func(v *Settings) { v.Zone = timezone.Named("Asia/Shanghai") })
 	st.mu.Lock()
 	st.down = true
 	st.mu.Unlock()
@@ -262,7 +264,7 @@ func TestKBReadOnlyManagerConfiguration(t *testing.T) {
 	if err := os.WriteFile(file, []byte(`{"kb":{"enabled":true,"read_only":true}}`), 0600); err != nil {
 		t.Fatal(err)
 	}
-	c, err := readOwnConfig(file)
+	c, err := ownconfig.Read(file, maxSupervisionBatchMinutes)
 	if err != nil {
 		t.Fatal(err)
 	}

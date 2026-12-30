@@ -33,23 +33,16 @@ func TestAssistantSendKeepsCompactingProcessForRestart(t *testing.T) {
 
 	// Simulate an in-place main-chat compaction on the live process and its session record.
 	startedAt := time.Now().UTC().Add(-time.Second)
-	p.mu.Lock()
-	p.compacting, p.manual = true, true
-	p.lastActive = time.Now()
-	p.mu.Unlock()
-	f.n.setCompaction(id, "", &proto.Compaction{State: proto.CompactionRunning, StartedAt: startedAt})
+	p.CompactionAsked("", startedAt)
+	f.n.state.startCompaction(id, "", startedAt)
+	f.n.notifySessions()
 
-	// The instructions file the process started without now exists with content: instructionsStale() would force a
-	// fresh process on the next send in the ordinary idle path.
-	if err := os.WriteFile(filepath.Join(cwd, "CLAUDE.md"), []byte("# Persona instructions\nnew prompts after upgrade\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	if _, err := f.n.assistantSend(context.Background(), id, "", "", "owner message while compacting", nil, "", "", cliExec()); err != nil {
+	// A start-only permission mode change would force a fresh process on the next idle send.
+	if _, err := f.n.assistantSend(context.Background(), id, "", "", "owner message while compacting", nil, proto.ModeBypass, "", cliExec()); err != nil {
 		t.Fatalf("send during compaction: %v", err)
 	}
 
-	if f.proc(id) != p || !p.alive() {
+	if f.proc(id) != p || !p.Alive() {
 		t.Fatal("compacting process was stopped or replaced")
 	}
 
@@ -73,6 +66,7 @@ func TestAssistantSendKeepsCompactingProcessForRestart(t *testing.T) {
 	}
 }
 
+// A changed catalog replaces an open conversation's process only after a compaction, and then only an idle one (#42159).
 func TestMCPSchemaStaleResumesOnlyWhenIdle(t *testing.T) {
 	f, cwd := cliTestBash(t), t.TempDir()
 	send := func(id string) string {
@@ -88,29 +82,34 @@ func TestMCPSchemaStaleResumesOnlyWhenIdle(t *testing.T) {
 	id := send("")
 	p := f.proc(id)
 	writeFakeClaudeTranscript(t, f.n, id)
-	send(id)
 	checkKept := func() {
 		t.Helper()
-		if f.proc(id) != p || !p.alive() || p.startupCatalog() != "first" {
+		send(id)
+		if f.proc(id) != p || !p.Alive() || p.StartupCatalog() != "first" {
 			t.Fatal("active process replaced or marked current")
 		}
 	}
 	checkKept()
-	manual := func(on bool) { p.mu.Lock(); p.manual = on; p.mu.Unlock() }
+	compacts := func(on bool) {
+		if on {
+			p.CompactionAsked("", time.Now())
+		} else {
+			p.CompactionNotSent()
+		}
+	}
 	f.fh.setCatalog("second", nil)
-	manual(true)
-	send(id)
 	checkKept()
-	manual(false)
+	f.n.contextCompacted(id)
+	compacts(true)
+	checkKept()
+	compacts(false)
 	// Work begins during the RPC, after the initial idle check.
-	f.fh.setCatalog("second", func() { manual(true) })
-	send(id)
+	f.fh.setCatalog("second", func() { compacts(true) })
 	checkKept()
-	manual(false)
+	compacts(false)
 	// A live hook is only visible to stopSettled's final check.
 	leave := make(chan func(), 1)
 	f.fh.setCatalog("second", func() { leave <- f.n.hookFlights.enter(id) })
-	send(id)
 	checkKept()
 	select {
 	case release := <-leave:
@@ -120,7 +119,7 @@ func TestMCPSchemaStaleResumesOnlyWhenIdle(t *testing.T) {
 	}
 	send(id)
 	resumed := f.proc(id)
-	if resumed == p || resumed.startupCatalog() != "second" {
+	if resumed == p || resumed.StartupCatalog() != "second" {
 		t.Fatal("idle process did not refresh")
 	}
 	send(id)
@@ -136,9 +135,9 @@ func TestWarmSpareRejectsStaleCatalog(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.n.mu.Lock()
-	spare := f.n.spare
+	spare := f.n.processes.Spare()
 	f.n.mu.Unlock()
-	if spare == nil || spare.startupCatalog() != "before" {
+	if spare == nil || spare.StartupCatalog() != "before" {
 		t.Fatal("missing warm snapshot")
 	}
 	f.fh.setCatalog("after", nil)
@@ -147,7 +146,7 @@ func TestWarmSpareRejectsStaleCatalog(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.idle(t, id)
-	if id == spare.id || f.proc(id).startupCatalog() != "after" || spare.startupCatalog() != "before" {
+	if id == spare.ID() || f.proc(id).StartupCatalog() != "after" || spare.StartupCatalog() != "before" {
 		t.Fatal("stale spare was adopted or relabeled")
 	}
 }

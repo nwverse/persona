@@ -3,6 +3,7 @@ import PersonaKit
 import Photos
 import SwiftUI
 import PersonaWire
+import PersonaExtensionWire
 
 /// A message to share as a picture (Share in the long-press bar).
 struct ShareMessage: Identifiable {
@@ -17,7 +18,10 @@ struct ShareMessage: Identifiable {
     var showsTerminalMark = false
     /// Keeps the session's letter mark when its display name would pick a different logo.
     var prefersLetterMark = false
-    var id: String { text }
+    /// Plain text for Share Text when it differs from the rendered card (e.g., companion HTML page names, #41874).
+    var sharedText: String? = nil
+    var plainText: String { sharedText ?? text }
+    var id: String { plainText }
 }
 
 /// The message laid out as a card: who said it, where, the words, and a quiet Persona mark — drawn into an image.
@@ -460,7 +464,7 @@ struct MessageShareSheet: View {
                 .disabled(image == nil)
                 .accessibilityLabel("Copy [Readiness Views d37380]")
         } trailing: {
-            ShareLink(item: message.text) { ViewerIcon(symbol: Theme.Icon.text) }
+            ShareLink(item: message.plainText) { ViewerIcon(symbol: Theme.Icon.text) }
                 .accessibilityLabel("Share Text")
         }
     }

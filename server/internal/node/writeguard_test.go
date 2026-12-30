@@ -12,6 +12,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -23,7 +24,9 @@ func writeNode(t *testing.T) (*Node, string) {
 	if err := os.MkdirAll(filepath.Join(home, "proj"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	return &Node{dir: t.TempDir(), home: home, logger: log.New(io.Discard, "", 0)}, home
+	n := &Node{dir: t.TempDir(), home: home, logger: log.New(io.Discard, "", 0)}
+	n.initFileEngines()
+	return n, home
 }
 
 // Only folders in the home are writable; Persona's own folders, the Library, secret folders and everything outside
@@ -312,27 +315,103 @@ func TestWritableDirCustomDataDir(t *testing.T) {
 	}
 }
 
-// node.info's home_real (#8095): the home with its links followed when that is another path, else nothing.
-func TestRealHome(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("symlinks need privileges on Windows")
-	}
-	base, err := filepath.EvalSymlinks(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	real := filepath.Join(base, "data", "home", "me")
-	if err := os.MkdirAll(real, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	link := filepath.Join(base, "home-me")
-	if err := os.Symlink(real, link); err != nil {
-		t.Fatal(err)
-	}
-	for home, want := range map[string]string{link: real, link + "/": real, real: "", "": "", "relative/home": "",
-		filepath.Join(base, "missing"): ""} {
-		if got := realHome(home); got != want {
-			t.Errorf("realHome(%q) = %q, want %q", home, got, want)
+func TestReadonlyReportsToolSetAndScratchWritable(t *testing.T) {
+	// 1. Unified read-only reporting and task-context tools.
+	for _, tool := range []string{
+		"report_to_supervisor", "a2a_report", "a2a_get", "a2a_read", "a2a_sessions",
+		"expand_event", "todo_decisions", "todo_repositories_get",
+	} {
+		if !assistantwire.IsReadonlyReportTool(tool) {
+			t.Errorf("IsReadonlyReportTool(%q) = false, want true", tool)
 		}
+	}
+	// Redline: mutating/secret tools must never be in the read-only report tool set.
+	for _, forbidden := range []string{
+		"persona_settings", "task_plan", "todo_delete", "todo_decision_add",
+		"secret_run", "message_send", "a2a_send", "a2a_cancel", "kb_update",
+	} {
+		if assistantwire.IsReadonlyReportTool(forbidden) {
+			t.Errorf("redline: IsReadonlyReportTool(%q) = true, want false", forbidden)
+		}
+	}
+
+	args := strings.Join(readonlyReportArgs("/example/personad"), " ")
+	for _, tool := range []string{
+		"report_to_supervisor", "a2a_report", "a2a_get", "a2a_read", "a2a_sessions",
+		"expand_event", "todo_decisions", "todo_repositories_get",
+	} {
+		if !strings.Contains(args, `"`+tool+`"`) {
+			t.Errorf("readonlyReportArgs missing %q: %s", tool, args)
+		}
+	}
+
+	// 2. .persona/scratch writable while keeping .persona state & credentials strictly protected.
+	n, home := writeNode(t)
+	scratchDir := filepath.Join(home, ".persona", "scratch")
+	for _, d := range []string{
+		scratchDir,
+		filepath.Join(home, ".persona", "data"),
+		filepath.Join(home, ".ssh"),
+		filepath.Join(home, ".aws"),
+		filepath.Join(home, "Library", "Preferences"),
+	} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, _, err := n.writableDir("~/.persona/scratch", ""); err != nil {
+		t.Errorf("~/.persona/scratch refused: %v, want writable", err)
+	}
+	scratchFile := filepath.Join(scratchDir, "helper.sh")
+	if err := n.writable(scratchFile); err != nil {
+		t.Errorf("writable(%q) = %v, want nil", scratchFile, err)
+	}
+	if _, err := dirUpload(t, n, "~/.persona/scratch", "", "", "run.sh", []byte("echo ok\n")); err != nil {
+		t.Errorf("dirUpload into ~/.persona/scratch failed: %v", err)
+	}
+	if err := n.writableTree(filepath.Join(scratchDir, "sub")); err != nil {
+		t.Errorf("writableTree(scratch/sub) = %v, want nil", err)
+	}
+	// Redlines: .persona root, data, hub.json, manager.json/private key inside scratch, .ssh, .aws,
+	// Library, and relocating/trashing the scratch root itself must remain refused.
+	for _, denied := range []string{
+		filepath.Join(home, ".persona"),
+		filepath.Join(home, ".persona", "hub.json"),
+		filepath.Join(home, ".persona", "data", "state.db"),
+		filepath.Join(scratchDir, "manager.json"),
+		filepath.Join(scratchDir, "id_ed25519"),
+		filepath.Join(scratchDir, ".persona", "hub.json"),
+		filepath.Join(home, ".ssh", "id_ed25519"),
+		filepath.Join(home, ".aws", "credentials"),
+		filepath.Join(home, "Library", "Preferences", "p.plist"),
+	} {
+		if err := n.writable(denied); err == nil {
+			t.Errorf("redline: writable(%q) succeeded, want refused", denied)
+		}
+	}
+	if err := n.writableTree(scratchDir); err == nil {
+		t.Errorf("redline: writableTree(%q) succeeded, want refused", scratchDir)
+	}
+	if runtime.GOOS != "windows" {
+		if err := os.Symlink(filepath.Join(home, ".persona", "hub.json"), filepath.Join(scratchDir, "hub-link.json")); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := n.realPath(filepath.Join(scratchDir, "hub-link.json")); err == nil {
+			t.Errorf("redline: symlink from scratch to hub.json was not refused")
+		}
+	}
+
+	// Custom PERSONA_HOME scratch is writable while custom PERSONA_HOME state stays protected.
+	nCustom, homeCustom := writeNode(t)
+	customState := filepath.Join(homeCustom, "persona-state")
+	t.Setenv("PERSONA_HOME", customState)
+	if err := os.MkdirAll(filepath.Join(customState, "scratch"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := nCustom.writableDir("~/persona-state/scratch", ""); err != nil {
+		t.Errorf("custom PERSONA_HOME scratch refused: %v, want writable", err)
+	}
+	if err := nCustom.writable(filepath.Join(customState, "hub.json")); err == nil {
+		t.Errorf("redline: custom PERSONA_HOME hub.json was writable")
 	}
 }

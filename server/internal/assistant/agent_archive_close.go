@@ -63,7 +63,7 @@ func (svc *Service) archiveAndCloseAgentSession(ctx context.Context, mid, sid st
 		return agentArchiveCloseResult{}, err
 	}
 	if archiveread.CloseBusy(row) {
-		return agentArchiveCloseResult{}, archiveBusyRefusal(row, true)
+		return agentArchiveCloseResult{}, archiveRefusal(http.StatusConflict, "agent_busy", i18n.ErrEnglish("hub-agent_archives."+archiveread.BusyRefusalKey(row, true)))
 	}
 	if row, err = svc.setAgentArchive(ctx, row.MachineID, row.SessionID, true); err != nil {
 		return agentArchiveCloseResult{}, err
@@ -77,6 +77,9 @@ func (svc *Service) archiveAndCloseAgentSession(ctx context.Context, mid, sid st
 			// The terminal is gone even when its secondary metadata could not be saved. Recheck the generation before
 			// preserving the immediate retry, so a newer restore cannot be overwritten after a read/lock failure too.
 			svc.retryNativeArchiveClosed(ctx, row)
+		}
+		if !row.Assistant && row.Cwd != "" {
+			svc.managedWorkspace().ReclaimOnArchiveAsync(ctx, row.MachineID, res.Session, row.Cwd)
 		}
 	}
 	return res, nil
@@ -208,6 +211,7 @@ func (svc *Service) noteAgentArchiveClosed(ctx context.Context, s proto.Session,
 	}
 	writes := b.writes.Load()
 	b.unlock()
+	svc.endDepartedCodexQuestions(s.MachineID)
 	markArchivedSessionRead(svc, ctx, s)
 	return writes, nil
 }

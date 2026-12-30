@@ -13,6 +13,8 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/supervisepure"
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -288,7 +290,7 @@ func TestScheduledTodoCheckDecisionGoesToSupervisor(t *testing.T) {
 			ctx := context.Background()
 			s.superviseTimes.gather = time.Hour
 			task, a := checkAskedTwice(t, s, todo.ID)
-			if a == nil || !decideAsk(a) || a.Check != task.ID || len(a.Options) != 2 {
+			if a == nil || !a.IsDecision() || a.Check != task.ID || len(a.Options) != 2 {
 				t.Fatalf("the check's decision is not marked as the check's: %+v", a)
 			}
 			agentAtWork(f, todo)
@@ -479,7 +481,7 @@ func TestScheduledTodoCheckDecisionTextGoesToSupervisor(t *testing.T) {
 				if w.Code != http.StatusOK {
 					t.Fatalf("conversation answer: %d %s", w.Code, w.Body)
 				}
-				var response struct{ Item *FeedItem }
+				var response struct{ Item *assistantwire.FeedItem }
 				if err := json.Unmarshal(w.Body.Bytes(), &response); err != nil || response.Item == nil || response.Item.ID != "" {
 					t.Errorf("an answer for the supervisor should have no routed feed item: %s (%v)", w.Body, err)
 				}
@@ -508,7 +510,7 @@ func TestScheduledTodoCheckDecisionTextGoesToSupervisor(t *testing.T) {
 			if !ok || g.Detail != words || g.Told || g.Decision == nil {
 				t.Errorf("the supervisor was not handed the owner's words: %+v", g)
 			}
-			if got := askOf(s, todo.ID); got == nil || got.AcceptedAt.IsZero() || got.Chosen != words || got.TextDelivery != decisionTextRecorded {
+			if got := askOf(s, todo.ID); got == nil || got.AcceptedAt.IsZero() || got.Chosen != words || got.TextDelivery != acceptance.TextRecorded {
 				t.Errorf("the answer was not closed as recorded for the supervisor: %+v", got)
 			}
 		})

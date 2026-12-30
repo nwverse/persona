@@ -1,9 +1,13 @@
 package assistant
 
 import (
-	"github.com/nwverse/persona/server/internal/assistant/inboxage"
+	"context"
+	"time"
+
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/inboxfollow/inboxfollowadapt"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/domainkit/instant"
 )
 
 // Following a matter up (docs/assistant/inbox.md "Following up"): an item stays one matter for as long as it goes on.
@@ -13,11 +17,11 @@ import (
 
 // Who wrote an item's title and summary (InboxItem.TitleBy).
 const (
-	TitleByModel     = "model"     // the grouping model
-	TitleByRules     = "rules"     // the connector's fallback grouping
-	TitleByAssistant = "assistant" // the processing conversation
-	TitleByUser      = "user"      // the user
-	TitleByMerged    = "merged"    // the model, for rows the user merged (inbox_merge_title.go): grouping leaves it alone
+	TitleByModel     = "model"                 // the grouping model
+	TitleByRules     = "rules"                 // the connector's fallback grouping
+	TitleByAssistant = record.TitleByAssistant // the processing conversation
+	TitleByUser      = "user"                  // the user
+	TitleByMerged    = "merged"                // the model, for rows the user merged (inbox_merge_title.go): grouping leaves it alone
 )
 
 // InboxFollow is the wire shape kept in assistantwire.
@@ -39,50 +43,36 @@ const (
 	NowFailed         = "failed"          // the AI could not finish (Handling.Error says why)
 	NowNeedsYou       = "needs_you"       // needs the user, nothing prepared
 	NowFYI            = "fyi"             // worth knowing
-	NowFolded         = "folded"          // folded
-	NowDoneReplied    = "done_replied"    // done: the user replied
-	NowDoneManager    = "done_manager"    // done: the AI looked, nothing to do
-	NowDoneUser       = "done_user"       // done: the user marked it done
-	NowDoneRead       = "done_read"       // done: read elsewhere
-	NowDoneDismissed  = "done_dismissed"  // done: the user dismissed it
-	NowDoneMuted      = "done_muted"      // done: muted (done_by read; the newest done entry has By "muted")
-	NowDoneSuperseded = "done_superseded" // done: a newer item took its place
-	NowDoneAgedOut    = "done_aged_out"   // done: folded noise aged out
+
+	NowDoneReplied    = "done_replied"           // done: the user replied
+	NowDoneManager    = "done_manager"           // done: the AI looked, nothing to do
+	NowDoneUser       = "done_user"              // done: the user marked it done
+	NowDoneRead       = "done_read"              // done: read elsewhere
+	NowDoneDismissed  = "done_dismissed"         // done: the user dismissed it
+	NowDoneMuted      = record.NowDoneMuted      // done: muted (done_by read; the newest done entry has By "muted")
+	NowDoneSuperseded = record.NowDoneSuperseded // done: a newer item took its place
+	NowDoneAgedOut    = record.NowDoneAgedOut    // done: folded noise aged out
 )
 
 // inboxFollowUpAskChecks is how many consecutive looks with nothing new send the matter back to the user.
-const inboxFollowUpAskChecks = 3
+const inboxFollowUpAskChecks = record.FollowUpAskChecks
 
-// nowKey is the item's state key, from the item alone (no clock, no settings: the list memo holds,
-// inbox_list_memo.go). An unknown done_by has no mapped key: leave Now empty so the apps keep their own done words.
-func (it *InboxItem) nowKey() string {
-	var st inboxfollowadapt.NowState
-	if !it.open() {
-		latestDoneBy := ""
-		if it.DoneBy == "read" {
-			for i := len(it.Chain) - 1; i >= 0; i-- {
-				if it.Chain[i].Kind == ChainDone {
-					latestDoneBy = it.Chain[i].By
-					break
-				}
-			}
-		}
-		st.Done(it.DoneBy, latestDoneBy, inboxage.Reason)
-		return st.Record().NowKey
+// checkInboxFollowUps is the unified worker admission pass. Deferred source wakes use their first-deferred time and
+// due checks use Follow.CheckAt; item id breaks ties. Already active conversations count before either kind, and every
+// new admission consumes capacity immediately. Non-waking terminal due-check outcomes retain their old behavior.
+func (s *Service) checkInboxFollowUps(ctx context.Context, cfg InboxAgentConfig, now time.Time) {
+	s.inbox.CheckFollowUps(ctx, cfg, now)
+}
+
+const inboxFollowDefault = 24 * time.Hour
+
+type suggestFollow = assistantwire.TwinFollowInput
+
+func parseSuggestFollow(f *suggestFollow, now time.Time) (*InboxFollow, error) {
+	rec, err := inboxfollowadapt.ParseFollowInput(*f, instant.At(now))
+	if err != nil {
+		return nil, errSuggestion{err.Error()}
 	}
-	st.Open(it.Tier)
-	if g := currentSuggestion(it); g != nil {
-		st.Suggestion(g.Kind, g.Handback)
-	}
-	if h := it.Handling; h != nil {
-		agentState, sid := "", ""
-		if it.Agent != nil {
-			agentState, sid = it.Agent.State, it.Agent.SessionID
-		}
-		st.Handling(h.State, agentState, sid)
-	}
-	if f := it.Follow; f != nil {
-		st.Follow(f.Checks, f.Due)
-	}
-	return st.Record().NowKey
+	at := rec.CheckAt
+	return &InboxFollow{Who: rec.Who, Next: rec.Next, CheckAt: &at, TargetKind: rec.TargetKind, TaskID: rec.TaskID, ExternalRef: rec.ExternalRef}, nil
 }

@@ -13,7 +13,6 @@ package feed
 
 import (
 	"context"
-	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -22,7 +21,7 @@ import (
 )
 
 // Host is what the feed takes from the rest of the assistant: the platform's base, and what it asks of the other
-// parts in its own words (docs/server/architecture.md "The assistant root package"). The root's feed_wire.go
+// parts in its own words (docs/server/architecture.md "The assistant root package"). kernel/assembly/feed.go
 // implements it.
 type Host interface {
 	platform.Base
@@ -49,10 +48,9 @@ type Host interface {
 	// IsLogicalOfflineRow says whether row is an offline logical conversation's placeholder, with no directory or
 	// space of its own.
 	IsLogicalOfflineRow(row proto.Session) bool
-	// KeptFeed is the cards of the conversation's feed the assistant keeps without a database that keep takes, in the
-	// feed's order. keep runs under the feed's lock with each card, the last change of the plan its ref names (nil: no
-	// plan) and whether that plan is open.
-	KeptFeed(conversation string, keep func(it assistantwire.FeedItem, planAt *time.Time, planOpen bool) bool) []assistantwire.FeedItem
+	// KeptFeed is the cards of the conversation's feed the assistant keeps without a database that Window keeps,
+	// in the feed's order. In open-read mode it also returns whether each plan ref is open.
+	KeptFeed(conversation string, w Window) ([]assistantwire.FeedItem, map[string]bool)
 	// LaterTodos is the to-do each ask put off for later was made for, by the ask's id; false when the later asks cannot
 	// be read.
 	LaterTodos(ctx context.Context) (map[string]string, bool)
@@ -72,8 +70,8 @@ type Host interface {
 	// Shown is items as the apps read them: task notices and plan snapshots worked out, message cards settled and
 	// filed, archived cards left out.
 	Shown(ctx context.Context, conversation string, items []assistantwire.FeedItem) []assistantwire.FeedItem
-	// TodoOpen says whether to-do id is in memory and not done.
-	TodoOpen(id string) bool
+	// Todo says whether to-do id is kept, and whether it is not done.
+	Todo(id string) (kept, open bool)
 	// TodosHidden is which of the to-dos ids (and others it had to decide too) an extension's token is not shown, by
 	// id; one it leaves out it did not judge.
 	TodosHidden(ctx context.Context, ids []string) map[string]bool

@@ -20,6 +20,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extwire"
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"github.com/nwverse/persona/server/internal/webasset"
 )
 
@@ -187,7 +188,7 @@ func readWebShellCookie(r *http.Request) (ext, id string, ok bool) {
 		raw = unescaped
 	}
 	if id, local := strings.CutPrefix(raw, "local/"); local {
-		return "local", id, localWebShellID.MatchString(id)
+		return "local", id, webasset.LocalShellID.MatchString(id)
 	}
 	ext, id, ok = extension.ParseWebShellKey(raw)
 	return ext, id, ok && ext != "local"
@@ -249,15 +250,15 @@ func serveWebShell(w http.ResponseWriter, r *http.Request, shell *cachedWebShell
 	name := strings.TrimPrefix(path.Clean("/"+r.URL.Path), "/")
 
 	// Allow custom Web Shells to share the built-in OPAQUE WASM auth assets under /pake/ without bundling Go WASM.
-	if (name == "pake" || strings.HasPrefix(name, "pake/")) && !isFile(site, name) {
+	if (name == "pake" || strings.HasPrefix(name, "pake/")) && !httpauth.IsStaticFile(site, name) {
 		builtin.ServeHTTP(w, r)
 		return
 	}
 
 	file := name
 	asset := strings.HasPrefix(name, "assets/")
-	hidden := slices.ContainsFunc(strings.Split(name, "/"), func(seg string) bool { return strings.HasPrefix(seg, ".") })
-	if name == "" || hidden || !isFile(site, name) {
+	hidden := httpauth.HasHiddenPathSegment(name)
+	if name == "" || hidden || !httpauth.IsStaticFile(site, name) {
 		if asset {
 			http.NotFound(w, r)
 			return
@@ -368,7 +369,8 @@ func webShellCacheKey(managerID string, ref extwire.WebShellRef, shellID string)
 
 func (h *Hub) findWebShell(ctx context.Context, ext, id string) (*cachedWebShell, bool) {
 	if ext == "local" {
-		if shell := h.openLocalWebShell(id); shell != nil {
+		if fsys, closeFS, ok := webasset.OpenLocalShell(h.cfg.dir, id); ok {
+			shell := &cachedWebShell{selector: "local/" + id, fs: fsys, tags: &rootTags{}, close: closeFS}
 			return shell, true
 		}
 		// An existing extension called "local" can still serve its shells.

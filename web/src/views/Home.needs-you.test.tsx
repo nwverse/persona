@@ -167,6 +167,38 @@ describe("Home cross-direction needs_user decisions", () => {
     }
   });
 
+  it("separates chat requests, task decisions and quiet work and puts rechecks above the long list", () => {
+    const decision: Todo = {
+      id: "current", title: "Choose a venue", created_at: at, updated_at: at,
+      ask: { outcome: "decide", asked_at: at, verdict: "Which venue?" },
+      view: { phase: "needs_you", section: "needs_you", reason: "owner_decides", rank: 0 },
+    };
+    const quiet = { ...decision, id: "quiet", quiet: true };
+    fake.todos = [quiet, decision, { ...quiet, id: "check", freshness: "recheck", freshness_reason: "source_superseded", freshness_checked_at: at }];
+    fake.interactions = [{ id: "chat", kind: "question", machine_id: "mac", session_id: "chat" }];
+    try {
+      const render = () => renderToStaticMarkup(<Home onToggleSidebar={() => {}} />);
+      const both = render();
+      expect(both).toContain(t("overview-morning.needs", { count: 2 }));
+      expect(both).toContain(t("overview-morning.chat_requests", { count: 1 }));
+      expect(both).toContain(t("overview-morning.task_decisions", { count: 1 }));
+      expect(both).toContain(t("assistant-decisionrow.newer_outcome"));
+      expect(both.indexOf("data-overview-recheck-toggle")).toBeLessThan(both.indexOf('data-overview-request="chat"'));
+      expect(both.indexOf('data-overview-decision="current"')).toBeLessThan(both.indexOf('data-overview-decision="quiet"'));
+      expect(both.match(/data-overview-decision="/g)).toHaveLength(3);
+      fake.interactions = [];
+      fake.todos = [quiet];
+      const only = render();
+      expect(only).toContain(t("overview-morning.quiet_decisions"));
+      expect(only).toContain('href="/todos?id=quiet"');
+      expect(only).not.toContain(t("overview-morning.needs", { count: 1 }));
+      expect(only).not.toContain(t("assistant-tasks.review_needs_user"));
+    } finally {
+      fake.todos = [];
+      fake.interactions = [];
+    }
+  });
+
   it("splits stale decisions into a separate revalidation group with its own count while keeping every link", async () => {
     await loadPages();
     fake.interactions = [];
@@ -277,4 +309,28 @@ describe("Home cross-direction needs_user decisions", () => {
       fake.todos = [];
     }
   });
+});
+
+it.each([
+  [false, "Choose a topic", "Choose a topic"],
+  [false, "  ", undefined],
+  [false, "Open /private/log", undefined],
+  [true, undefined, undefined],
+] as const)("routes an uncarded wait by terminal access (%s, %s)", async (terminal, reason, shown) => {
+  await loadPages();
+  fake.sessions = [{ machine_id: "mac", session_id: "s1", status: "blocked", state: "needs_you", title: "Review",
+    cwd: "", attention_reason: reason, capabilities: { read: true, send: true, terminal } }];
+  try {
+    const html = renderToStaticMarkup(<Home onToggleSidebar={() => {}} />);
+    expect(html).toContain(`/s/mac/s1?view=${terminal ? "term" : "chat"}`);
+    expect(html).toContain(terminal ? t("overview-morning.open_terminal") : t("overview-morning.open_session"));
+    if (terminal) expect(html).toContain(t("lib-state-labels.terminal_dialog"));
+    else {
+      expect(html).not.toContain(t("lib-state-labels.terminal_dialog"));
+      expect(html).not.toContain("Open /private/log");
+      if (shown) expect(html).toContain(shown);
+    }
+  } finally {
+    fake.sessions = [];
+  }
 });

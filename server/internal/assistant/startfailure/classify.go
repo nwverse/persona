@@ -37,8 +37,14 @@ func Classify(o Observation) Fact {
 	re, _ := errors.AsType[*rpc.Error](o.err)
 	if re != nil && re.Code != "" {
 		var detail struct{ Where, Kind string }
+		var data map[string]any
 		if (re.Code == proto.CodeLauncherMissing || re.Code == proto.CodeClaudeMissing) && json.Unmarshal(re.Data, &detail) == nil {
 			return codedFact(re.Code, detail.Where, detail.Kind)
+		}
+		if re.Code == proto.CodeAgentStartStalled && json.Unmarshal(re.Data, &data) == nil && terminalReviewReason(data["reason"], data["terminal_action"]) {
+			f := codedFact(re.Code, "", "")
+			f.kind, f.command = KindTerminalReview(), CommandCodex()
+			return f
 		}
 		return codedFact(re.Code, "", "")
 	}
@@ -47,6 +53,11 @@ func Classify(o Observation) Fact {
 		// A failed start can share a session row with an older turn.
 		switch {
 		case s.StartErrorCode != "":
+			if s.StartErrorCode == proto.CodeAgentStartStalled && terminalReviewReason(s.StartErrorArgs["reason"], s.StartErrorArgs["terminal_action"]) {
+				f := codedFact(s.StartErrorCode, "", "")
+				f.kind, f.command = KindTerminalReview(), CommandCodex()
+				return f
+			}
 			return codedFact(s.StartErrorCode, s.StartErrorArgs["where"], s.StartErrorArgs["kind"])
 		case s.StartError != "":
 			sessionText = s.StartError
@@ -62,7 +73,12 @@ func Classify(o Observation) Fact {
 	}
 	if p, ok := workspaceProblem(o.err); ok && p != "" {
 		// A workspace diagnostic can quote any underlying launcher error.
-		if p == "operation_unknown" {
+		switch p {
+		case "invalid_input", "not_ready", "unsupported", "identity_mismatch", "result_mismatch",
+			"invalid_path", "path_symlink", "path_conflict", "local_objects_missing",
+			"workspace_drift", "git_layout_mismatch":
+			return Fact{kind: KindRequestRejected(), evidence: EvidenceStructured()}
+		case "operation_unknown":
 			return Fact{kind: KindWorkspaceUnknown(), evidence: EvidenceStructured()}
 		}
 		return Fact{evidence: EvidenceStructured()}
@@ -194,7 +210,9 @@ func codedFact(code, where, problem string) Fact {
 		"runtime_session", "native_archive_failed", "native_archive_busy", "native_archive_live", proto.CodeResumeUnknown,
 		"identity_conflict", "ultracode_unsupported", "readonly_unsupported", proto.CodeDirectoryUntypable, proto.CodeDirectoryUnavailable,
 		proto.CodeCodexInvalidConfigModel, proto.CodeNodeOutdated, proto.CodeLauncherKindMissing, proto.CodeLauncherIncompatible, proto.CodeModelNotOffered,
-		proto.CodeWorkspaceStartInFlight, proto.CodeWorkspaceSessionActive:
+		"visitor_ownership_unavailable", "visitor_unsupported", "visitor_system_unsupported", "visitor_session_mismatch", "visitor_start_unconfirmed",
+		proto.CodeWorkspaceStartInFlight, proto.CodeWorkspaceSessionActive, "task_workspace_busy",
+		"backend_workspace_unsupported", "backend_workspace_start_refused", "codex_writable_symlink", proto.CodeCodexEffortTerminal:
 		f.kind = KindRequestRejected()
 	default:
 		if strings.HasPrefix(code, "codex_takeover_") {
@@ -202,4 +220,8 @@ func codedFact(code, where, problem string) Fact {
 		}
 	}
 	return f
+}
+
+func terminalReviewReason(reason, action any) bool {
+	return reason == proto.StartReasonTerminalActionReview && action == "review" || reason == proto.StartReasonHooksReview
 }

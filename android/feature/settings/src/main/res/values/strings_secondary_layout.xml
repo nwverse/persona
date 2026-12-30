@@ -58,6 +58,7 @@
     <string name="settings_layout_action_agent_close">Close agent</string>
     <string name="settings_layout_action_agent_delete">Delete chat</string>
     <string name="settings_layout_action_worktree_new_child">New child worktree</string>
+    <string name="settings_layout_action_worktree_project_groups">Manage project groups</string>
     <string name="settings_layout_action_worktree_rename">Rename worktree</string>
     <string name="settings_layout_action_worktree_copy_name">Copy worktree name</string>
     <string name="settings_layout_action_worktree_copy_path">Copy worktree path</string>
@@ -107,6 +108,7 @@
     <string name="settings_layout_page_delivery">Message delivery shortcuts</string>
     <string name="settings_layout_action_task_workspace">Open task workspace</string>
     <string name="settings_layout_action_include_hidden">Include hidden sessions</string>
+    <string name="settings_layout_action_bots">Bots</string>
     <string name="settings_layout_action_device_events">Show phone calendar events</string>
     <string name="settings_layout_action_page_data">Manage page data</string>
     <string name="settings_layout_action_page_delete">Delete page permanently</string>
@@ -119,4 +121,23 @@
     <string name="settings_layout_action_files_share">Share</string>
     <string name="settings_layout_action_chat_link_lark_app">Open in Lark</string>
     <string name="settings_layout_action_chat_link_share">Share</string>
+    <string name="settings_layout_header_actions">Conversation header actions</string>
+    <string name="settings_layout_spaces_actions">Spaces menu</string>
+    <string name="settings_layout_action_overflow_todo">To-do</string>
+    <string name="settings_layout_action_take_over">Take over</string>
+    <string name="settings_layout_action_continue_takeover">Continue in a new session</string>
+    <string name="settings_layout_action_review_session">Review this work</string>
+    <string name="settings_layout_action_review_session_with">Review with…</string>
+    <string name="settings_layout_action_attach_live">Join live</string>
+    <string name="settings_layout_action_side_sessions">Side sessions</string>
+    <string name="settings_layout_action_resume_terminal">Resume in Terminal</string>
+    <string name="settings_layout_action_peers">Peers</string>
+    <string name="settings_layout_action_fork_session">Branch to new chat</string>
+    <string name="settings_layout_action_space_edit">Edit</string>
+    <string name="settings_layout_action_space_archive">Archive</string>
+    <string name="settings_layout_area_sidebar_header">Sidebar header</string>
+    <string name="settings_layout_area_sidebar_conversation_menu">Conversation menu</string>
+    <string name="settings_layout_action_sidebar_search">Search chats</string>
+    <string name="settings_layout_action_main_edit_tags">Edit tags (main conversation)</string>
+    <string name="settings_layout_group_navigation">Navigation</string>
 </resources>

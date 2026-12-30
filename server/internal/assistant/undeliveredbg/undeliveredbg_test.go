@@ -147,3 +147,17 @@ func TestHandleStopAndSend(t *testing.T) {
 		}
 	})
 }
+
+// A refused try says what the send itself would have said: Cursor's words for Cursor, the launcher's name for others.
+func TestAuthRequiredErrReasonKeepsCursorsWords(t *testing.T) {
+	cursorOut := &rpc.Error{Code: "cursor_acp_auth_required", Message: "node text"}
+	other := &rpc.Error{Code: proto.CodeAgyNotLoggedIn, Message: "node text"}
+	for _, lang := range []i18n.Lang{i18n.En, i18n.ZhHans, i18n.Ja} {
+		if got := AuthRequiredErrReason(lang, cursorOut, "cursor"); !IsAuthRequiredErr(cursorOut) || got != i18n.T(lang, "rpc-errors.assistant_cursor_signed_out") {
+			t.Fatalf("%s cursor: %q", lang, got)
+		}
+		if got := AuthRequiredErrReason(lang, other, "agy"); got != AuthRequiredReason(lang, "agy") {
+			t.Fatalf("%s agy: %q", lang, got)
+		}
+	}
+}

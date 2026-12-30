@@ -6,6 +6,7 @@ vi.hoisted(() => { window.matchMedia ??= ((query: string) => ({ matches: false, 
 import { initI18n } from "../i18n";
 import { credentialOwner, setToken } from "../lib/api";
 import { WorkspaceNaming, WorkspaceNamingPreview } from "./WorkspaceNaming";
+import { Group } from "../views/settings/SettingsParts";
 import type { WorkspaceNamingPreview as Preview } from "../lib/workspace-naming";
 import type { TaskRepository } from "../lib/task-repositories";
 import previewMetadata from "../../../spec/fixtures/workspace-naming/preview-metadata.json";
@@ -164,7 +165,7 @@ it("shows the effective assistant fallback for tasks and clears only the task ov
   expect(document.body.textContent).not.toContain("System default");
   await type(""); await click("Save");
   const save = calls.at(-1)!;
-  expect(save.path).toBe("/todos/todo_example/workspace-rules");
+  expect(save.path).toBe("/modules/task-workspace/tasks/todo_example/workspace-rules");
   expect(JSON.parse(save.init.body as string)).toEqual({ expected_revision: 4, workspace_rules: { base_directory: null, task_directory_template: null, branch_template: "task/{task-id}" } });
   await answer(save, { todo_id: "todo_example", revision: 5, workspace_rules: { branch_template: "task/{task-id}" } });
   await refreshTask({ todo_id: "todo_example", revision: 5, workspace_rules: { branch_template: "task/{task-id}" } }, { ...settings, effective_workspace_rules: fallback });
@@ -297,7 +298,7 @@ it("keeps a cleared task override after a failed save and reload, then retries w
   await answer(taskRepositoryCalls().at(-1)!, taskRepositories);
   expect(field.value).toBe(""); expect(button("Save").disabled).toBe(false);
   await click("Save"); const retry = calls.at(-1)!;
-  expect(retry.path).toBe("/todos/todo_example/workspace-rules");
+  expect(retry.path).toBe("/modules/task-workspace/tasks/todo_example/workspace-rules");
   expect(JSON.parse(retry.init.body as string)).toEqual({ expected_revision: 4, workspace_rules: { base_directory: null, task_directory_template: null, branch_template: null } });
   await answer(retry, { todo_id: "todo_example", revision: 5, workspace_rules: {} });
   await refreshTask({ todo_id: "todo_example", revision: 5, workspace_rules: {} });
@@ -379,4 +380,42 @@ it("starts open and loading with defaultOpen, as a click on its title would, and
   await answer(calls[0], settings);
   expect(document.querySelectorAll(".workspace-naming-field")).toHaveLength(3);
   expect(calls).toHaveLength(1);
+});
+
+it("starts open without a duplicate toggle in embedded mode", async () => {
+  await act(async () => root.render(<WorkspaceNaming manager="assistant" owner={credentialOwner()} embedded />));
+  expect(document.querySelector(".workspace-naming-toggle")).toBeNull();
+  expect(calls.map((c) => c.path)).toEqual(["/assistant"]);
+  await answer(calls[0], settings);
+  expect(document.querySelectorAll(".workspace-naming-field")).toHaveLength(3);
+  expect(document.querySelector<HTMLInputElement>(".workspace-naming-field input")?.disabled).toBe(false);
+  expect(calls).toHaveLength(1);
+});
+
+it("keeps warning diagnostics quiet and reveals a folded preview only for errors", async () => {
+  const renderDiagnostic = async (severity: "warning" | "error") => {
+    const result: Preview = {
+      ...named("root", []),
+      status: severity === "error" ? "invalid" : "incomplete",
+      plan: undefined,
+      diagnostics: [{ code: severity === "error" ? "path_invalid" : "timezone_defaulted", field: "task_directory_template", severity }],
+    };
+    await act(async () => root.render(
+      <Group title="Workspace naming" anchor="workspace-diagnostic" collapsible>
+        <WorkspaceNamingPreview result={result} />
+      </Group>,
+    ));
+    await act(async () => { await Promise.resolve(); });
+  };
+
+  await renderDiagnostic("warning");
+  const section = document.querySelector('[data-settings-group="workspace-diagnostic"]')!;
+  expect(section.querySelector('[data-group-title] button[aria-expanded]')?.getAttribute("aria-expanded")).toBe("false");
+  expect(section.querySelector('[role="alert"]')).toBeNull();
+
+  await renderDiagnostic("error");
+  expect(section.querySelector('[data-group-title] button[aria-expanded]')?.getAttribute("aria-expanded")).toBe("true");
+  const alert = section.querySelector('[role="alert"]')!;
+  expect(alert).not.toBeNull();
+  expect(alert.closest("[inert]")).toBeNull();
 });

@@ -12,7 +12,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
+	"github.com/nwverse/persona/server/internal/assistant/settings/timezone"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -133,7 +135,7 @@ func TestOneOffFollowupLinksTodo(t *testing.T) {
 // read now, and in a group the people whose reply it waits for.
 func TestScheduleFollowupWakeOnIsChecked(t *testing.T) {
 	f := newFakeHub()
-	f.settings = &Settings{Timezone: "Asia/Shanghai"}
+	f.settings = &Settings{Zone: timezone.Named("Asia/Shanghai")}
 	h := newStorelessService(t, f)
 	chat := &wakeChat{}
 	chat.answer(f)
@@ -198,7 +200,7 @@ func TestScheduleFollowupWakeOnIsChecked(t *testing.T) {
 // run it again, after a restart either; the run happens once and the follow-up is then done.
 func TestAFollowupWaitingForAReplyRunsWhenItComes(t *testing.T) {
 	f := newFakeHub().withMachine()
-	f.settings = &Settings{Timezone: "Asia/Shanghai"}
+	f.settings = &Settings{Zone: timezone.Named("Asia/Shanghai")}
 	st := &memStore{}
 	h := newServiceOn(t, f, st)
 	chat := &wakeChat{}
@@ -262,7 +264,7 @@ func TestAFollowupWaitingForAReplyRunsWhenItComes(t *testing.T) {
 // No reply: it runs at its time as any one-off, told Persona saw none; a reply by then is in its message.
 func TestAFollowupWaitingForAReplyRunsAtItsTimeWithoutOne(t *testing.T) {
 	f := newFakeHub().withMachine()
-	f.settings = &Settings{Timezone: "Asia/Shanghai"}
+	f.settings = &Settings{Zone: timezone.Named("Asia/Shanghai")}
 	h := newServiceOn(t, f, &memStore{})
 	chat := &wakeChat{}
 	chat.answer(f)
@@ -295,7 +297,7 @@ func TestAFollowupWaitingForAReplyRunsAtItsTimeWithoutOne(t *testing.T) {
 // longer waits.
 func TestAWokenRunWaitingAgainSkipsTheReplyThatWokeIt(t *testing.T) {
 	f := newFakeHub()
-	f.settings = &Settings{Timezone: "Asia/Shanghai"}
+	f.settings = &Settings{Zone: timezone.Named("Asia/Shanghai")}
 	h := newStorelessService(t, f)
 	chat := &wakeChat{}
 	chat.answer(f)
@@ -323,9 +325,7 @@ func TestAWokenRunWaitingAgainSkipsTheReplyThatWokeIt(t *testing.T) {
 	}
 
 	h.schedule().RecordRun(schedule.ScheduleRun{Kind: "followup", RefID: "fu_1", Status: schedule.RunOK, MachineID: "server", SessionID: "run-2"})
-	if _, err := withConsentApproved(t, h, func() (string, error) {
-		return h.schedule().ToolScheduleFollowup(t.Context(), "server", "run-2", followupArgs(t, map[string]any{"at": "1h", "title": "Sam's answer", "prompt": "p"}))
-	}); err != nil {
+	if _, err := h.schedule().ToolScheduleFollowup(t.Context(), "server", "run-2", followupArgs(t, map[string]any{"at": "1h", "title": "Sam's answer", "prompt": "p"})); err != nil {
 		t.Fatal(err)
 	}
 	if task, _ := taskByID(h, "fu_1"); task.WakeOn != nil || task.Repeat != schedule.RepeatInterval {
@@ -362,13 +362,13 @@ func TestAnInboxRoundInAWaitedChatReadsItAndLeavesTheItem(t *testing.T) {
 	default:
 		t.Fatal("a new message in the waited chat asks for a read")
 	}
-	var item *InboxItem
+	var item *record.InboxItem
 	for _, it := range openItems(h) {
 		if it.Source == "larkx" {
 			item = it
 		}
 	}
-	if item == nil || item.externallyRouted() || item.ExternalRouteOf != "" {
+	if item == nil || item.ExternallyRouted() || item.ExternalRouteOf != "" {
 		t.Fatalf("the chat's item stays the Inbox's: %+v", item)
 	}
 	// The same newest message again asks for nothing; another chat's neither.

@@ -1,3 +1,5 @@
+//go:build !node_shard || node_codex
+
 package node
 
 import (
@@ -40,6 +42,13 @@ func installCountedDBGlobs(t *testing.T, home string) (history, state *atomic.In
 		codexAppDBGlob = oldApp
 	})
 	return history, state
+}
+
+func sqliteFallbackForTest(t *testing.T, dirs ...string) {
+	t.Helper()
+	old := codexSQLiteFallbackDirs
+	codexSQLiteFallbackDirs = func() []string { return dirs }
+	t.Cleanup(func() { codexSQLiteFallbackDirs = old })
 }
 
 // installMissingSQLite makes every injected LookPath report sqlite3 absent and counts the real lookup attempts.
@@ -262,7 +271,7 @@ func TestSessionListInMixedSessionsConstantTraexLookups(t *testing.T) {
 			n.mu.Unlock()
 			t.Fatal(err)
 		}
-		n.agents[id] = host.Agent{Agent: agent, AgentStatus: proto.StatusIdle, Cwd: home}
+		seedLiveAgent(n, id, host.Agent{Agent: agent, AgentStatus: proto.StatusIdle, Cwd: home})
 		n.paths[id] = transcript
 		if n.pathsAt == nil {
 			n.pathsAt = map[string]time.Time{}
@@ -272,7 +281,7 @@ func TestSessionListInMixedSessionsConstantTraexLookups(t *testing.T) {
 	n.mu.Unlock()
 
 	for range rounds {
-		pass := newCodexListPass()
+		pass := newListRound()
 		rows := n.sessionListIn(context.Background(), false, pass)
 		if len(rows) < nSessions {
 			t.Fatalf("sessionListIn returned %d rows, want at least the %d agents", len(rows), nSessions)
@@ -303,14 +312,14 @@ func TestSessionListInMixedSessionsConstantTraexLookups(t *testing.T) {
 func TestTraexThreadInReusesPassSnapshot(t *testing.T) {
 	n := remoteTestNode(t)
 	home := n.traexHome()
-	pass := newCodexListPass()
+	pass := newListRound()
 	idA := "0e000000-0000-4000-8000-0000000000a1"
 	idB := "0e000000-0000-4000-8000-0000000000b2"
 	threads := map[string]codexAppThread{
 		idA: {ID: idA, Title: "A"},
 		idB: {ID: idB, Title: "B"},
 	}
-	pass.paginated[home] = threads
+	pass.rollouts.paginated[home] = threads
 
 	calls := 0
 	oldApp := codexAppDBGlob
@@ -320,10 +329,10 @@ func TestTraexThreadInReusesPassSnapshot(t *testing.T) {
 	}
 	t.Cleanup(func() { codexAppDBGlob = oldApp })
 
-	if ta, ok := n.traexThreadIn(idA, pass); !ok || ta.Title != "A" || !ta.includeRunning {
+	if ta, ok := n.traexThreadIn(idA, pass.rolloutFacts()); !ok || ta.Title != "A" || !ta.includeRunning {
 		t.Fatalf("thread-a = %+v, %v", ta, ok)
 	}
-	if tb, ok := n.traexThreadIn(idB, pass); !ok || tb.Title != "B" {
+	if tb, ok := n.traexThreadIn(idB, pass.rolloutFacts()); !ok || tb.Title != "B" {
 		t.Fatalf("thread-b = %+v, %v", tb, ok)
 	}
 	if calls != 0 {
@@ -344,7 +353,7 @@ func BenchmarkFindOwnTranscriptPathMixed500(b *testing.B) {
 		b.Fatal(err)
 	}
 	ids := make([]string, nSessions)
-	pass := newCodexListPass()
+	pass := newListRound()
 	pass.agentKinds = map[string]string{} // populated as sessionListIn does
 	for i := range nSessions {
 		id := fmt.Sprintf("0e000000-0000-4000-8000-%012x", i+1)
@@ -363,7 +372,7 @@ func BenchmarkFindOwnTranscriptPathMixed500(b *testing.B) {
 		if err := os.WriteFile(transcript, nil, 0o600); err != nil {
 			b.Fatal(err)
 		}
-		n.agents[id] = host.Agent{Agent: kind}
+		seedLiveAgent(n, id, host.Agent{Agent: kind})
 		n.setPath(id, transcript)
 		pass.agentKinds[id] = kind
 	}

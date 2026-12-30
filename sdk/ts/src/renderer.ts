@@ -97,7 +97,7 @@ export class Renderer implements HookOwner {
   private pendingEffects = 0;
   private pendingLoads = new Set<AbortController>();
   private dirtyLoads = new Set<EffectHook>();
-  private loadFailed = false;
+  private failedLoads = new Set<EffectHook>();
   private readiness?: () => void;
   private readinessGuard?: () => void;
   private limits: Required<NonNullable<RendererOptions["limits"]>>;
@@ -144,7 +144,7 @@ export class Renderer implements HookOwner {
       keys.add(key);
       return key;
     };
-    const lower = (value: unknown, key: string, depth: number, ancestors: Set<object>, slot: string): any => {
+    const lower = (value: unknown, key: string, depth: number, ancestors: Set<object>, slot: string, allowCallbacks = true): any => {
       if (++propCount > this.limits.props) throw new Error("UI prop limit exceeded");
       if (depth > this.limits.depth) throw new Error("UI depth limit exceeded");
       if (typeof value === "string") { strings.add(value); return value; }
@@ -152,14 +152,15 @@ export class Renderer implements HookOwner {
       if (typeof value === "number" && Number.isFinite(value)) return value;
       if (typeof value !== "object") throw new Error("only native JSON props and registered callbacks are allowed");
       if (callbackTag in value) {
+        if (!allowCallbacks) throw new Error("invalid callback action options");
         const cb = value as CallbackAction;
         const identity = JSON.stringify([key, slot]);
         if (registrations.size >= this.limits.callbacks) throw new Error("UI callback limit exceeded");
         const id = previousActions.get(identity) ?? `cb.${globalThis.crypto.randomUUID()}`;
-        const options = lower(cb.options === undefined ? {} : cb.options, key, depth + 1, ancestors, pathPart(slot, "options"));
+        const options = lower(cb.options === undefined ? {} : cb.options, key, depth + 1, ancestors, pathPart(slot, "options"), false);
         const isRecord = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === "object" && !Array.isArray(v);
         if (!isRecord(options) || Object.keys(options).some((name) => !["confirm", "submit", "push", "values"].includes(name))) throw new Error("invalid callback action options");
-        if (options.values !== undefined && !isRecord(options.values)) throw new Error("invalid callback action options");
+        if (options.values !== undefined && (!isRecord(options.values) || Object.values(options.values).some(v => typeof v !== "string"))) throw new Error("invalid callback action options");
         if (options.push !== undefined) {
           if (!isRecord(options.push)) throw new Error("invalid callback action options");
           if (options.push.page !== undefined || Object.keys(options.push).some((name) => !["ui", "state", "title", "presentation"].includes(name))) throw new Error("assistant-only action");
@@ -172,8 +173,9 @@ export class Renderer implements HookOwner {
       ancestors.add(value);
       try {
         if (Array.isArray(value)) {
-          if (value.length > this.limits.props - propCount) throw new Error("UI prop limit exceeded");
-          return Array.from(value, (item, index) => lower(item, key, depth + 1, ancestors, pathPart(slot, "array", String(index))));
+          const length = value.length;
+          if (length > this.limits.props - propCount) throw new Error("UI prop limit exceeded");
+          return Array.from({ length }, (_, index) => lower(value[index], key, depth + 1, ancestors, pathPart(slot, "array", String(index)), allowCallbacks));
         }
         if (Object.getPrototypeOf(value) !== Object.prototype && Object.getPrototypeOf(value) !== null) throw new Error("native props must be plain JSON");
         if (elementTag in value) throw new Error("unsupported native prop");
@@ -184,7 +186,7 @@ export class Renderer implements HookOwner {
           if (propCount >= this.limits.props) throw new Error("UI prop limit exceeded");
           const item = (value as Record<string, unknown>)[name];
           if (item !== undefined) {
-            Object.defineProperty(out, name, { value: lower(item, key, depth + 1, ancestors, pathPart(slot, "prop", name)), enumerable: true });
+            Object.defineProperty(out, name, { value: lower(item, key, depth + 1, ancestors, pathPart(slot, "prop", name), allowCallbacks), enumerable: true });
           } else ++propCount;
         }
         return out;
@@ -196,16 +198,19 @@ export class Renderer implements HookOwner {
       if (node === null || node === undefined || node === false) return [];
       if (Array.isArray(node)) {
         // Check width before scanning siblings, including arrays of empty nodes or sparse slots.
-        if (node.length > this.limits.props - traversalCount) throw new Error("UI prop limit exceeded: child traversal limit");
+        // Snapshot numeric slots once so custom iterators or getters cannot bypass bounds or sibling checks.
+        const length = node.length;
+        if (length > this.limits.props - traversalCount) throw new Error("UI prop limit exceeded: child traversal limit");
+        const children = Array.from({ length }, (_, index) => node[index]);
         const siblingKeys = new Set<string>();
-        for (const child of node) {
+        for (const child of children) {
           if (child && !Array.isArray(child) && child.type !== Fragment) {
             if (!child.key || siblingKeys.has(child.key)) throw new Error("missing or duplicate sibling key");
             siblingKeys.add(child.key);
           }
         }
         const items: any[] = [];
-        for (const child of node) items.push(...resolve(child, parent, depth + 1));
+        for (const child of children) items.push(...resolve(child, parent, depth + 1));
         return items;
       }
       const element = node as Element;
@@ -257,6 +262,7 @@ export class Renderer implements HookOwner {
       } else out = lower(props, key, depth + 1, new Set(), JSON.stringify([identity, kind]));
       return [{ kind: "component", key, value: { ...out, type: kind, key } }];
     };
+    let published: Snapshot;
     try {
       const roots = resolve(this.tree, "", 0);
       if (roots.length !== 1 || roots[0].kind !== "view") throw new Error("one native View root is required");
@@ -267,6 +273,7 @@ export class Renderer implements HookOwner {
       for (const [controller, id] of this.activeEvents) if (!registrations.has(id)) controller.abort();
       for (const instance of this.instances.values()) for (const hook of instance.hooks) {
         if (hook.kind === "effect") {
+          if (!hook.snapshot || hook.changed) this.failedLoads.delete(hook);
           if (hook.snapshot && hook.changed) this.dirtyLoads.add(hook); else this.dirtyLoads.delete(hook);
           if (hook.changed) hook.stop?.();
         }
@@ -274,14 +281,16 @@ export class Renderer implements HookOwner {
       this.registrations = registrations;
       this.callbackIDs = new Map([...registrations].map(([id, registration]) => [registration.identity, id]));
       this.nativeNodes = nativeNodes;
-      const published = this.snapshot = freeze(snapshot);
-      try { this.options.onRender?.(published); } catch (error) { this.report(error); }
-      this.commitEffects();
-      return published;
+      published = this.snapshot = freeze(snapshot);
     } catch (error) {
       this.dispose();
       throw error;
-    } finally { this.rendering = false; this.readiness?.(); }
+    } finally { this.rendering = false; }
+    const visibility = this.visibility;
+    try { this.options.onRender?.(published); } catch (error) { this.report(error); }
+    if (this.snapshot === published && this.visibility === visibility) this.commitEffects();
+    this.readiness?.();
+    return published;
   }
   /** Read the latest immutable snapshot without triggering rendering or advancing its version. */
   current(): Snapshot {
@@ -338,7 +347,7 @@ export class Renderer implements HookOwner {
         // Effects and publication callbacks can synchronously change visibility.
         // Never return a snapshot from the epoch that was just suspended/resumed.
         check();
-        if (this.loadFailed) throw new Error("snapshot loading effect failed");
+        if (this.failedLoads.size) throw new Error("snapshot loading effect failed");
         if (!this.pendingLoads.size && !this.dirtyLoads.size && !this.scheduled && !this.activeEvents.size) return this.current();
         // Runnable work needs no external wake. The turn ceiling bounds self-invalidation.
         if (this.scheduled) continue;
@@ -371,9 +380,11 @@ export class Renderer implements HookOwner {
   private commitEffects(): void {
     // Commit effects after the published snapshot, independently of invalidation tickets.
     // A state update from one effect must not suppress another effect or its errors.
+    const visibility = this.visibility;
+    const snapshot = this.snapshot;
     for (const instance of this.instances.values()) {
       for (const hook of instance.hooks) {
-        if (this.disposed || this.suspended) return;
+        if (this.disposed || this.suspended || this.visibility !== visibility || this.snapshot !== snapshot) return;
         if (hook.kind === "effect" && hook.changed) this.runEffect(hook);
       }
     }
@@ -386,6 +397,7 @@ export class Renderer implements HookOwner {
     }
     hook.changed = false;
     this.dirtyLoads.delete(hook);
+    this.failedLoads.delete(hook);
     const snapshot = hook.snapshot;
     const controller = new AbortController();
     let cleanup: (() => void) | undefined;
@@ -403,7 +415,7 @@ export class Renderer implements HookOwner {
       if (stopped) clean();
     };
     const failed = (error: unknown) => {
-      if (snapshot && !controller.signal.aborted) this.loadFailed = true;
+      if (snapshot && !controller.signal.aborted) this.failedLoads.add(hook);
       stop(); this.report(error);
     };
     try {
@@ -428,7 +440,7 @@ export class Renderer implements HookOwner {
   }
   private remove(instance: Instance): void {
     instance.active = false;
-    for (const hook of instance.hooks) if (hook.kind === "effect") { this.dirtyLoads.delete(hook); hook.stop?.(); }
+    for (const hook of instance.hooks) if (hook.kind === "effect") { this.dirtyLoads.delete(hook); this.failedLoads.delete(hook); hook.stop?.(); }
   }
   private cancelEvents(): void { for (const controller of this.activeEvents.keys()) controller.abort(); }
   /** Only accepts saved callbacks. The manager first authenticates owner/extension/contribution/session.
@@ -477,15 +489,16 @@ export class Renderer implements HookOwner {
         return this.options.transformResult ? this.options.transformResult(value) : value;
       }).finally(() => {
         if (invoked && this.snapshot && this.snapshot.version >= 9007199254740991) this.dispose();
-        if (invoked && this.snapshot && !this.disposed) {
+        const notify = invoked && this.snapshot && !this.disposed;
+        if (notify) {
           // Rendering may already have advanced several times while awaiting the
           // callback. Consume one more revision; the manager coalesces wire frames.
-          this.snapshot = freeze({ ...this.snapshot, version: this.snapshot.version + 1 });
-          if (!this.suspended) {
-            try { this.options.onRender?.(this.snapshot); } catch (error) { this.report(error); }
-          }
+          this.snapshot = freeze({ ...this.snapshot!, version: this.snapshot!.version + 1 });
         }
         this.activeEvents.delete(controller);
+        if (notify && !this.suspended && this.snapshot) {
+          try { this.options.onRender?.(this.snapshot); } catch (error) { this.report(error); }
+        }
         this.readiness?.();
       });
       this.receipts.set(saved.eventId, { fingerprint, result });
@@ -504,9 +517,10 @@ export class Renderer implements HookOwner {
       ancestors.add(item);
       try {
         if (Array.isArray(item)) {
-          if (item.length > this.limits.props - count) throw new Error("UI event value limit exceeded");
+          const length = item.length;
+          if (length > this.limits.props - count) throw new Error("UI event value limit exceeded");
           // Visit sparse slots too: undefined is not JSON and must not alias a null retry.
-          return Array.from(item, child => copy(child, depth + 1));
+          return Array.from({ length }, (_, index) => copy(item[index], depth + 1));
         }
         if (Object.getPrototypeOf(item) !== Object.prototype && Object.getPrototypeOf(item) !== null) throw new Error("UI event values must be plain JSON");
         const keys: string[] = [];
@@ -526,7 +540,7 @@ export class Renderer implements HookOwner {
     if (this.disposed || this.suspended) return;
     this.suspended = true;
     this.visibility++;
-    this.loadFailed = false;
+    this.failedLoads.clear();
     this.readiness?.();
     this.scheduled = false;
     ++this.ticket;
@@ -536,13 +550,14 @@ export class Renderer implements HookOwner {
   }
   /** Publish a new full snapshot before effects/timers restart. Never replay a stale callback table. */
   resume(): Snapshot {
-    if (this.disposed || !this.suspended) throw new Error("renderer cannot resume");
+    if (this.disposed || !this.suspended || this.rendering) throw new Error("renderer cannot resume");
     this.suspended = false;
     return this.render();
   }
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    this.failedLoads.clear();
     this.readiness?.();
     this.scheduled = false;
     ++this.ticket;

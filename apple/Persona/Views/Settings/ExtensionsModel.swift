@@ -1,13 +1,14 @@
 import Foundation
 import Observation
 import PersonaWire
+import PersonaExtensionWire
 
 // Settings › Extensions (docs/extensions/extensions.md「The hub's API」): the hub's plugins, each one's switch, its configuration as a form drawn
 // from its schema (`form.fields`), its secrets, write-only, and the pages it draws (`ui`, ExtensionUIModel). Installing,
 // upgrading and removing are done on the hub's machine (`personad plugin`), or from a plugin market the hub has
 // (ExtensionMarketModel: only what a market lists).
 
-/// One of GET /api/v1/plugins.
+/// One of GET /api/v1/extensions.
 nonisolated struct HubExtension: Codable, Hashable, Sendable, Identifiable {
     var id: String
     var name: String
@@ -133,7 +134,7 @@ nonisolated struct ExtensionNodeState: Codable, Hashable, Sendable {
     }
 }
 
-/// A market plugin's newer version and where it stands (ExtensionView.upgrade, GET /api/v1/plugins/-/upgrades).
+/// A market plugin's newer version and where it stands (ExtensionView.upgrade, GET /api/v1/extensions/-/upgrades).
 nonisolated struct ExtensionUpgrade: Codable, Hashable, Sendable, Identifiable {
     var id: String
     var name: String?
@@ -148,12 +149,16 @@ nonisolated struct ExtensionUpgrade: Codable, Hashable, Sendable, Identifiable {
     var skippedBy: String?
     /// The new version's ID when it changes the extension's ID (`id` stays the installed one).
     var renameTo: String?
+    /// The market it was installed from, when that market no longer lists it and `market` (the official one) does:
+    /// the move waits for the owner's confirmation (#36381).
+    var movedFrom: String?
 
     enum CodingKeys: String, CodingKey {
         case id, name, market, from, to, state, detail
         case addedPermissions = "added_permissions"
         case skippedBy = "skipped_by"
         case renameTo = "rename_to"
+        case movedFrom = "moved_from"
     }
 }
 
@@ -167,7 +172,7 @@ nonisolated struct ExtensionUpgradeNote: Codable, Hashable, Sendable {
     var at: Date
 }
 
-/// GET /api/v1/plugins/-/upgrades: the global switch and the newer versions.
+/// GET /api/v1/extensions/-/upgrades: the global switch and the newer versions.
 nonisolated struct ExtensionUpgrades: Decodable, Hashable, Sendable {
     var auto: Bool
     var upgrades: [ExtensionUpgrade]
@@ -390,7 +395,7 @@ nonisolated struct ExtensionPackEnabledMember: Decodable, Hashable, Sendable {
     }
 }
 
-/// GET /api/v1/plugins/{id}/-/: the plugin with its form, settings, secrets and permissions.
+/// GET /api/v1/extensions/{id}/-/: the plugin with its form, settings, secrets and permissions.
 nonisolated struct HubExtensionDetail: Decodable, Hashable, Sendable {
     var plugin: HubExtension
     var publisher: String?
@@ -456,22 +461,21 @@ nonisolated struct HubExtensionDetail: Decodable, Hashable, Sendable {
     }
 }
 
-/// GET /api/v1/plugins: the plugins, and whether this hub has plugin markets (`markets`: Settings › Extensions › Extension Market).
+/// GET /api/v1/extensions: the extensions, and whether this hub has extension markets (`markets`: Settings › Extensions › Extension Market).
 nonisolated struct HubExtensionList: Decodable, Sendable {
     var plugins: [HubExtension]
     var canInstall: Bool
     var markets: Bool
 
     private enum CodingKeys: String, CodingKey {
-        case plugins, extensions, markets
+        case plugins = "extensions"
         case canInstall = "can_install"
+        case markets
     }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        // `extensions` under /api/v1/extensions, `plugins` under the old path (#1844).
-        plugins = try c.decodeIfPresent([HubExtension].self, forKey: .extensions)
-            ?? c.decodeIfPresent([HubExtension].self, forKey: .plugins) ?? []
+        plugins = try c.decodeIfPresent([HubExtension].self, forKey: .plugins) ?? []
         canInstall = try c.decodeIfPresent(Bool.self, forKey: .canInstall) ?? false
         markets = try c.decodeIfPresent(Bool.self, forKey: .markets) ?? false
     }
@@ -495,6 +499,9 @@ extension APIClient {
                          body: (any Encodable)? = nil, timeout: TimeInterval = 30) async throws -> HubExtensionDetail {
         let data = try await request(method, path, query: query, body: body, timeout: timeout,
                                      extraHeaders: extensionUIHeaders)
+        // A change this phone made to an extension (a switch, its settings, a secret): the copies of what the extensions
+        // declare and list are read again (#41159). The hub pushes none of these.
+        if method != "GET" { ExtensionDeclarations.changed() }
         return try JSON.decoder.decode(HubExtensionDetail.self, from: data)
     }
 
@@ -802,6 +809,10 @@ enum ExtensionText {
     /// The Update section's line for a newer version: what happens to it (docs/extensions/extensions.md「Auto-upgrade」).
     static func upgradeDetail(_ u: ExtensionUpgrade) -> String {
         let why = u.detail.flatMap { $0.isEmpty ? nil : $0 }
+        // A move to the official market is confirmed for its new source, whatever else changed (#36381).
+        if u.movedFrom != nil, u.state == "needs_permission" || u.state == "off" {
+            return why ?? String(localized: "Now provided by the official extension market")
+        }
         switch u.state {
         case "needs_permission":
             // A rename is confirmed for the ID change, not for permissions: the hub's words, or ours for a version
@@ -955,20 +966,8 @@ enum ExtensionScheduleText {
 
     /// Parses the RFC 3339 strings the wire carries (whole seconds, or fractional seconds).
     static func parse(_ iso: String) -> Date? {
-        iso8601.date(from: iso) ?? iso8601Fractional.date(from: iso)
+        JSON.parseDate(iso)
     }
-
-    nonisolated(unsafe) private static let iso8601: ISO8601DateFormatter = {
-        let formatter = ISO8601DateFormatter()
-        formatter.formatOptions = [.withInternetDateTime]
-        return formatter
-    }()
-
-    nonisolated(unsafe) private static let iso8601Fractional: ISO8601DateFormatter = {
-        let formatter = ISO8601DateFormatter()
-        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        return formatter
-    }()
 }
 
 /// Settings › Extensions: only the current assistant's installed extensions.

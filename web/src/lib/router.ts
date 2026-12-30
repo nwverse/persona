@@ -5,10 +5,11 @@ import { useSyncExternalStore } from "react";
 import { navigateOverlay } from "./back-close";
 import { BASE, stripBase } from "./base";
 import { decodeURIComponentSafe } from "./uri";
-import { moduleExtensionAt, moduleKBKindAt, modulePath, moduleRouteAt } from "../core/module-host";
+import { moduleExtensionAt, moduleKBKindAt, moduleOn, modulePath, moduleRouteAt } from "../core/module-host";
 import { healthReadOnlyRoute } from "./health-archive";
 import { resetSeenVisitOnNavigation } from "./seen-rows";
 import { preserveSafeUi } from "./settings/safe-ui";
+import { navOnPopstate, navStateWithExistingMeta, navUpdateCurrentPath, prepareNavPush, prepareNavReplace } from "./nav-stack";
 
 // Persona's main conversation is the front door (like the app, which opens on the assistant): `/` and `/persona` open it, `/persona/<id>` is
 // one conversation, `/persona/new` starts a one-off one, and "Overview" lives at `/overview`. `/extension/<id>/<ui>` is an extension's page
@@ -16,7 +17,7 @@ import { preserveSafeUi } from "./settings/safe-ui";
 /** What the middle of an agent's page shows (docs/web/web.md "Terminal ⇄ chat"): its conversation, or its terminal in place. */
 export type SessionView = "chat" | "term";
 
-type TaskAddress = { id?: string; manager?: string; conversation?: string; direction?: string };
+type TaskAddress = { id?: string; manager?: string; conversation?: string; direction?: string; standalone?: true };
 
 export type Route =
   | { name: "home" }
@@ -79,6 +80,8 @@ export type Route =
   | { name: "agents"; id?: string }
   // the phone's "Agents" page (#1996): the sidebar's Agents block on a page of its own, next to the assistant
   | { name: "agent-list" }
+  // the staged new-agent conversation page (/agents/new)
+  | { name: "agent-new" }
   // the agents archived from the Agents list (lib/agent-archives.ts), to find and restore
   | { name: "agent-archives" }
   // the runs of one New agent start side by side (#8916, lib/compare-runs.ts)
@@ -147,13 +150,21 @@ function taskAddress(q: URLSearchParams, pathId?: string): TaskAddress {
   const manager = q.get("manager");
   const conversation = q.get("conversation");
   const direction = q.get("direction");
-  return { ...(id && { id }), ...(manager && { manager }), ...(conversation && { conversation }), ...(direction && { direction }) };
+  const standalone = Boolean(id) && q.get("standalone") === "1";
+  return {
+    ...(id && { id }),
+    ...(manager && { manager }),
+    ...(conversation && { conversation }),
+    ...(direction && { direction }),
+    ...(standalone && { standalone: true as const }),
+  };
 }
 
 function writeTaskScope(q: URLSearchParams, route: TaskAddress) {
   if (route.direction) q.set("direction", route.direction);
   if (route.conversation) q.set("conversation", route.conversation);
   if (route.manager) q.set("manager", route.manager);
+  if (route.id && route.standalone) q.set("standalone", "1");
 }
 
 export function parse(path: string, search = "", hash = ""): Route {
@@ -183,7 +194,10 @@ export function parse(path: string, search = "", hash = ""): Route {
   if (p[0] === "lark-oauth" && !p[1]) return { name: "lark-oauth" };
   if (p[0] === "authorize-browser" && !p[1]) return authorizeBrowserRoute(search);
   if (p[0] === "history") return p[1] ? { name: "history", origin: p[1] } : { name: "history" };
-  if (p[0] === "review-center") return p[1] ? { name: "review-center", id: p[1] } : { name: "review-center" };
+  if (p[0] === "review-center") {
+    if (!moduleOn("external-review")) return notFound(path, search);
+    return p[1] ? { name: "review-center", id: p[1] } : { name: "review-center" };
+  }
   if (p[0] === "report" && p[1] && p[2]) {
     const q = new URLSearchParams(search);
     const manager = q.get("manager")?.trim() || undefined;
@@ -192,7 +206,7 @@ export function parse(path: string, search = "", hash = ""): Route {
   // External Review Center owns `/review-center/...` plus legacy `/reviews` and `/reviews/<snapshot_id>`, while the
   // weekly-review module owns ISO-week paths (`/reviews/YYYY-WNN/...`). Handled via helper so `reviews` stays out of CORE_PATHS.
   const legacyReview = legacyReviewCenterRoute(p);
-  if (legacyReview) return legacyReview;
+  if (legacyReview) return moduleOn("external-review") ? legacyReview : notFound(path, search);
   const moduleQuery = new URLSearchParams(search);
   const trackAt = moduleQuery.get("at") ?? undefined;
   const module = moduleRouteAt(p, moduleQuery.get("manager") ?? undefined);
@@ -263,7 +277,7 @@ export function parse(path: string, search = "", hash = ""): Route {
   }
   if (p[0] === "shell") return p[1] ? { name: "shell", mid: p[1], ...(p[2] && { id: p[2] }) } : { name: "shell" };
   if (p[0] === "a") return { name: "agents", id: p[1] };
-  if (p[0] === "agents") return p[1] === "archived" ? { name: "agent-archives" } : { name: "agent-list" };
+  if (p[0] === "agents") return p[1] === "new" && !p[2] ? { name: "agent-new" } : p[1] === "archived" ? { name: "agent-archives" } : { name: "agent-list" };
   if (p[0] === "compare" && p[1] && !p[2]) return { name: "compare", id: p[1] };
   if (p[0] === "split" && !p[1]) return { name: "split" };
   if (p[0] === "settings") return { name: "settings" };
@@ -415,6 +429,8 @@ export function routePath(r: Route): string {
       return r.id ? `/a/${encodeURIComponent(r.id)}` : "/a";
     case "agent-list":
       return "/agents";
+    case "agent-new":
+      return "/agents/new";
     case "agent-archives":
       return "/agents/archived";
     case "compare":
@@ -472,6 +488,11 @@ export function withWorkView(r: Route, work: boolean): Route {
   return work && (r.name === "session" || r.name === "tab") ? { ...r, work: true } : r;
 }
 
+/** Keep the explicit middle view when one agent address settles or redirects to another session. */
+export function withSessionView(r: Route, view: SessionView | undefined): Route {
+  return view && (r.name === "session" || r.name === "tab") ? { ...r, view } : r;
+}
+
 const listeners = new Set<() => void>();
 // A replace can change a page's history state without changing its address (#12055): route readers still draw again.
 let revision = 0;
@@ -504,6 +525,7 @@ let returnedTo = "";
 if (typeof addEventListener !== "undefined") {
   addEventListener("popstate", () => {
     returnedTo = location.pathname + location.search;
+    navOnPopstate();
     routeChanged();
   });
   addEventListener("hashchange", routeChanged);
@@ -511,12 +533,15 @@ if (typeof addEventListener !== "undefined") {
 
 /** Redirect the entry just reached by Back or Forward, keeping scroll restoration on its final URL. */
 export function replaceReturnedEntry(url: string, state: unknown) {
-  history.replaceState(state, "", preserveSafeUi(url, location));
+  const finalUrl = preserveSafeUi(url, location);
+  history.replaceState(navStateWithExistingMeta(state), "", finalUrl);
   returnedTo = location.pathname + location.search;
+  navUpdateCurrentPath(finalUrl);
 }
 
 /** Notifies route subscribers after an out-of-band `history.replaceState` (such as consuming `?at=`). */
 export function syncRouteAfterReplace() {
+  if (typeof location !== "undefined") navUpdateCurrentPath((location.pathname || "") + (location.search || ""));
   routeChanged();
 }
 
@@ -550,10 +575,13 @@ export function navigate(r: Route | string, replace = false, state: Record<strin
     state = { ...state, extensionBack: location.pathname + location.search };
   }
   returnedTo = "";
+  // Keep the bounded page-history stack in step with the browser's entries: a push adds a record and its cursor, a
+  // replace updates the current record in place (filters and ?at= consumption never add entries).
+  const nextState = replace ? prepareNavReplace(to, state) : prepareNavPush(to, state);
   // From inside an open overlay stack: unwind the overlay entries and navigate, or carry a replace down to the base (#1996, #11643).
-  if (navigateOverlay(to, state, replace, routeChanged)) return;
-  if (replace) history.replaceState(state ?? history.state, "", to);
-  else history.pushState(state, "", to);
+  if (navigateOverlay(to, nextState, replace, routeChanged)) return;
+  if (replace) history.replaceState(nextState, "", to);
+  else history.pushState(nextState, "", to);
   routeChanged();
 }
 

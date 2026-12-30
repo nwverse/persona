@@ -68,7 +68,7 @@ const readEts = (rel) => readFile('entry/src/main/ets/' + rel);
 const readResource = (locale, file) => JSON.parse(readFile('entry/src/main/resources/' + locale + '/element/' + file));
 
 const { chatCodeLanguageLabel, chatCodeRuns } = await import('../entry/src/main/ets/core/ChatCode.ts');
-const { rewriteMathMarkdown, texFromMathUri, mathUriForTex } = await import('../entry/src/main/ets/core/MathMarkdown.ts');
+const { inlineMathSpans, rewriteMathMarkdown, texFromMathUri, mathUriForTex } = await import('../entry/src/main/ets/core/MathMarkdown.ts');
 const { parseMarkdown, markdownInlineText, markdownCodeSelection } = await import('../entry/src/main/ets/core/Markdown.ts');
 const {
   RENDER_CACHE_VERSION,
@@ -326,7 +326,7 @@ test('3. Closeout parsing, Hub verification contradictions, report stripping, an
   const transportSrc = readEts('platform/HubTransport.ets');
   assert.ok(transportSrc.includes('CLOSEOUT_MARKDOWN_FEATURE'));
   const clientSrc = readEts('models/ClientModel.ets');
-  assert.ok(clientSrc.includes('closeout.markdown.v1'));
+  assert.ok(readEts('models/ClientConnectionController.ets').includes('closeout.markdown.v1'));
   assert.ok(clientSrc.includes('refreshSessionDetail'));
 });
 
@@ -609,13 +609,283 @@ test('8. Wave 27C review regressions: Closeout found=false, transient abandonAct
   assert.match(botmuxSrc, /const reqItemId = this\.itemId/);
   assert.match(botmuxSrc, /this\.itemId \+ ':tag:' \+ String\(idx\)/);
   const convSrc = readEts('components/Conversation.ets');
-  assert.match(convSrc, /Repeat<WorkflowRun>\(this\.workflowsForWork/);
-  assert.match(convSrc, /Repeat<SubagentItem>\(this\.subagentsForWork/);
-  assert.match(convSrc, /candidate\.role === 'user' \|\| candidate\.event\?\.supervision_user === true\) break/);
-  assert.match(convSrc, /text:\s*entry\.item\.message!\.role === 'assistant' \? this\.renderedMessageText\(entry\.item\.message!\) : entry\.item\.message!\.text/);
+  const rowSrc = readEts('components/ConversationMessageRow.ets');
+  assert.match(convSrc, /workflowsForWork: [^\n]*=> this\.workflowsForWork\(work\)/);
+  assert.match(convSrc, /subagentsForWork: [^\n]*=> this\.subagentsForWork\(work\)/);
+  assert.match(rowSrc, /Repeat<WorkflowRun>\(this\.messages\.workflowsForWork/);
+  assert.match(rowSrc, /Repeat<SubagentItem>\(this\.messages\.subagentsForWork/);
+  assert.match(readEts('models/ConversationMessages.ets'), /candidate\.role === 'user' \|\| candidate\.event\?\.supervision_user === true\) break/);
+  assert.match(rowSrc, /text:\s*this\.line\.message!\.role === 'assistant' \? this\.messages\.renderedMessageText\(this\.line\.message!\) : this\.line\.message!\.text/);
   assert.match(convSrc, /!hidesBotmuxSentinel\(entry\.item\.message!\.text/);
   const idxSrc = readEts('pages/Index.ets');
   assert.match(idxSrc, /isSubagentChat/);
-  const cmSrc = readEts('models/ClientModel.ets');
-  assert.match(cmSrc, /canAutoRenameAgent[\s\S]*?subagent_transcript/);
+  const storeSrc = readEts('models/ClientSessionStore.ets');
+  assert.match(storeSrc, /canAutoRenameAgent[\s\S]*?subagent_transcript/);
+});
+
+test('MathMarkdown encodes parentheses in persona-math URIs, handles lone surrogates, and skips escaped backslashes in \\( ... \\)', () => {
+  const halfOpenRight = rewriteMathMarkdown('Range $[0, 1)$ and $\\left[0, \\infty\\right)$ here.');
+  const rightBlocks = parseMarkdown(halfOpenRight);
+  assert.equal(rightBlocks.length, 1);
+  const rightMath = rightBlocks[0].inlines.filter((n) => n.kind === 'math').map((n) => n.text);
+  assert.deepEqual(rightMath, ['[0, 1)', '\\left[0, \\infty\\right)']);
+  assert.equal(markdownInlineText(rightBlocks[0].inlines), 'Range [0, 1) and \\left[0, \\infty\\right) here.');
+
+  const halfOpenLeft = rewriteMathMarkdown('Domain $(0, 1]$ and $(-\\infty, 0]$ only.');
+  const leftBlocks = parseMarkdown(halfOpenLeft);
+  assert.equal(leftBlocks.length, 1);
+  const leftMath = leftBlocks[0].inlines.filter((n) => n.kind === 'math').map((n) => n.text);
+  assert.deepEqual(leftMath, ['(0, 1]', '(-\\infty, 0]']);
+  assert.equal(markdownInlineText(leftBlocks[0].inlines), 'Domain (0, 1] and (-\\infty, 0] only.');
+
+  const uri = mathUriForTex('[0, 1)');
+  assert.equal(uri.includes('(') || uri.includes(')'), false);
+  assert.equal(texFromMathUri(uri), '[0, 1)');
+
+  const surrogateUri = mathUriForTex('x=\uD800+1');
+  assert.equal(texFromMathUri(surrogateUri), 'x=\uFFFD+1');
+
+  const spansBreak = inlineMathSpans('Line \\(a \\\\) + b\\) end');
+  assert.equal(spansBreak.length, 1);
+  assert.equal(spansBreak[0].tex, 'a \\\\) + b');
+
+  const spansTrailingBreak = inlineMathSpans('End \\(a \\\\\\) ok');
+  assert.equal(spansTrailingBreak.length, 1);
+  assert.equal(spansTrailingBreak[0].tex, 'a \\\\');
+});
+
+test('MathMarkdown isolates dollar signs per table cell and ignores 4-space indented fence markers', () => {
+  const img = (tex) => '![' + tex.replace(/\[/g, '(').replace(/\]/g, ')') + '](' + mathUriForTex(tex) + ')';
+
+  // Two dollar signs in different cells must not pair across `|` and corrupt the table.
+  const unchangedTables = [
+    '| Cost ($) | **Gain/$** |\n|---|---|\n| 0.42 | +0.003 |',
+    '| Plan | Notes |\n|---|---|\n| ($) monthly | yearly/$ |',
+    'Cost ($) | Gain/$\n---|---\n1 | 2',
+    '> | Cost ($) | Gain/$ |\n> |---|---|\n> | a ($) | b/$ |',
+    '- | Cost ($) | Gain/$ |\n  |---|---|\n  | a ($) | b/$ |',
+    'Prices:\n| Cost ($) | Gain/$ |\n| :-- | --: |\n| `a ($)` | b/$ |',
+    '$a | b$\n---|---\n$c | d$'
+  ];
+  for (const table of unchangedTables) {
+    assert.equal(rewriteMathMarkdown(table), table, `table corrupted:\n${table}`);
+  }
+
+  // Formulas inside a single cell still rewrite, while escaped `\|` stays in its cell.
+  const cellMath = '| Area | **Cost ($)** | Note |\n|---|---|---|\n| $x^2$ | $y$ | per/$ |\n| \\(z\\) | $5 | $6 |';
+  assert.equal(
+    rewriteMathMarkdown(cellMath),
+    `| Area | **Cost ($)** | Note |\n|---|---|---|\n| ${img('x^2')} | ${img('y')} | per/$ |\n| ${img('z')} | $5 | $6 |`
+  );
+  assert.equal(
+    rewriteMathMarkdown('| a | b |\n|---|---|\n| $p\\|q$ | c |'),
+    `| a | b |\n|---|---|\n| ${img('p\\|q')} | c |`
+  );
+
+  // Outside a table (or once a table ends), `$|x|$` remains a valid formula.
+  assert.equal(rewriteMathMarkdown('so $|x|$ holds'), `so ${img('|x|')} holds`);
+  assert.equal(rewriteMathMarkdown('$|x|$'), '```math\n|x|\n```');
+  for (const after of ['\n$|x|$ again', '---\n$|x|$ again', '- $|x|$ again', '## $|x|$ again', '> $|x|$ again']) {
+    const md = '| a | b |\n|---|---|\n| 1 | 2 |\n' + after;
+    assert.equal(rewriteMathMarkdown(md), md.replace('$|x|$', img('|x|')), `table end: ${after}`);
+  }
+  assert.ok(rewriteMathMarkdown('| a | b |\n|---|---|\n$$|x|$$').endsWith('\n```math\n|x|\n```'));
+  assert.ok(rewriteMathMarkdown('| a | b |\n|---|---|\n$$y$$\nwhere $|x|$ holds').endsWith('```\nwhere ' + img('|x|') + ' holds'));
+
+  // Indented code is neither a table header/delimiter nor a fenced code block opener.
+  for (const before of [
+    '    | h | h |\n|---|---|',
+    '| h | h |\n    |---|---|',
+    '| a | b |\n|---|---|\n| 1 | 2 |\n    code | here',
+    '- | a | b |\n  |---|---|\n  | 1 | 2 |',
+    '- | a | b |\n|---|---|'
+  ]) {
+    assert.equal(rewriteMathMarkdown(before + '\n$|x|$ holds'), before + '\n' + img('|x|') + ' holds', before);
+  }
+  assert.ok(rewriteMathMarkdown('| one | two |\n|---|\n$|x|$ here').includes(img('|x|')));
+  assert.ok(rewriteMathMarkdown('Title | x\n---\n$|x|$ here').includes(img('|x|')));
+
+  // A 4-space indented ``` is indented code, not a fenced code block opener, so later math still rewrites.
+  const indentedFence = '    ```\nThe answer is $x^2$.';
+  assert.equal(rewriteMathMarkdown(indentedFence), `    \`\`\`\nThe answer is ${img('x^2')}.`);
+
+  // A 4-space indented ``` inside a real fence does not close the fence.
+  const nestedIndentedClose = '```\n    ```\n$x^2$\n```';
+  assert.equal(rewriteMathMarkdown(nestedIndentedClose), nestedIndentedClose);
+
+  // Pipe-free paragraph line ends table mode (matching Markdown.ts), so following $|x|$ still rewrites.
+  const tableThenParagraphThenMath = '| a | b |\n|---|---|\n| 1 | 2 |\nNote:\n$|x|$ holds';
+  assert.equal(
+    rewriteMathMarkdown(tableThenParagraphThenMath),
+    `| a | b |\n|---|---|\n| 1 | 2 |\nNote:\n${img('|x|')} holds`
+  );
+
+  // Pipes inside backtick code spans stay in the same table cell (matching Markdown.ts), so trailing math rewrites.
+  const codeSpanPipeCell = '| Code | Notes |\n|---|---|\n| `x|y` and $z^2$ | ok |';
+  assert.equal(
+    rewriteMathMarkdown(codeSpanPipeCell),
+    `| Code | Notes |\n|---|---|\n| \`x|y\` and ${img('z^2')} | ok |`
+  );
+
+  // List-nested fences (2-space opener with 4-space closer, or 4-space nested fence) open and close cleanly.
+  const listFenceMixedIndent = '- item\n  ```ts\n  const x = $a$;\n    ```\nAfter $x^2$';
+  assert.equal(
+    rewriteMathMarkdown(listFenceMixedIndent),
+    `- item\n  \`\`\`ts\n  const x = $a$;\n    \`\`\`\nAfter ${img('x^2')}`
+  );
+  const listFourSpaceFence = '1. item\n    ```ts\n    const x = $a$;\n    ```\nAfter $x^2$';
+  assert.equal(
+    rewriteMathMarkdown(listFourSpaceFence),
+    `1. item\n    \`\`\`ts\n    const x = $a$;\n    \`\`\`\nAfter ${img('x^2')}`
+  );
+
+  // Spaced thematic breaks (* * * / - - -) must not create a list-indent context.
+  const ruleThenIndentedFence = '* * *\n    ```ts\nAfter $x^2$';
+  assert.equal(
+    rewriteMathMarkdown(ruleThenIndentedFence),
+    `* * *\n    \`\`\`ts\nAfter ${img('x^2')}`
+  );
+  const dashRuleThenIndentedFence = '- - -\n    ```ts\nAfter $x^2$';
+  assert.equal(
+    rewriteMathMarkdown(dashRuleThenIndentedFence),
+    `- - -\n    \`\`\`ts\nAfter ${img('x^2')}`
+  );
+
+  // An unclosed list-nested fence ends when a dedented line terminates the list item.
+  const unclosedListFence = '1. item\n    ```ts\n    const x = $a$;\nAfter $x^2$';
+  assert.equal(
+    rewriteMathMarkdown(unclosedListFence),
+    `1. item\n    \`\`\`ts\n    const x = $a$;\nAfter ${img('x^2')}`
+  );
+  // A dedented ``` after an unclosed list fence ends the list item and opens a top-level fence.
+  const dedentedFenceAfterList = '1. item\n    ```ts\n    const x = $a$;\n```\n$x^2$';
+  assert.equal(rewriteMathMarkdown(dedentedFenceAfterList), dedentedFenceAfterList);
+
+  // Escaped-pipe and code-span-only lines do not continue or open tables (matching Markdown.ts hasTableSeparator).
+  for (const breaker of ['Note \\| text', 'Note \\|', 'Use `a|b`', 'Use `a\\|b`']) {
+    const md = `| a | b |\n|---|---|\n| 1 | 2 |\n${breaker}\n$|x|$`;
+    assert.equal(
+      rewriteMathMarkdown(md),
+      `| a | b |\n|---|---|\n| 1 | 2 |\n${breaker}\n\`\`\`math\n|x|\n\`\`\``,
+      `table breaker: ${breaker}`
+    );
+  }
+  // Display math with only escaped pipes right after a table terminates the table instead of rewriting as a row.
+  assert.equal(
+    rewriteMathMarkdown('| a | b |\n|---|---|\n| 1 | 2 |\n$\\|x\\|$'),
+    '| a | b |\n|---|---|\n| 1 | 2 |\n```math\n\\|x\\|\n```'
+  );
+  // Escaped-pipe and code-span-only lines before a single-column delimiter row do not open a phantom table.
+  for (const fakeHeader of ['Note \\| text', 'Note \\|', 'Use `a|b`']) {
+    const md = `${fakeHeader}\n|---|\n$|x|$`;
+    assert.equal(
+      rewriteMathMarkdown(md),
+      `${fakeHeader}\n|---|\n\`\`\`math\n|x|\n\`\`\``,
+      `non-table header: ${fakeHeader}`
+    );
+  }
+  // An unescaped trailing pipe after an even number of backslashes still continues the table.
+  assert.equal(
+    rewriteMathMarkdown('| a | b |\n|---|---|\n| 1 | 2 |\nNote \\\\|\n| $p\\|q$ | $r$ |'),
+    `| a | b |\n|---|---|\n| 1 | 2 |\nNote \\\\|\n| ${img('p\\|q')} | ${img('r')} |`
+  );
+});
+
+test('MarkdownRenderCache blocks percent-encoded/query rawfile traversals, validates matte buffer bounds, and encodes lone surrogates as U+FFFD in sha256Hex', async () => {
+  const { createHash } = await import('node:crypto');
+
+  const unsafeRawfileUrls = [
+    'resource://rawfile/render/%2e%2e/secret',
+    'resource://rawfile/render/%252e%252e/secret',
+    'resource://rawfile/render/100%25%2f%252e%252e/secret',
+    'resource://rawfile/render/katex.min.js%2f..%2fsecret',
+    'resource://rawfile/render/%5c..%5csecret',
+    'resource://rawfile/render/x%00.js',
+    'resource://rawfile/render/..?x=1',
+    'resource://rawfile/render/..#frag',
+    'resource://rawfile/render/bad%zz.js',
+    'resource://rawfile/render/has space.js'
+  ];
+  for (const bad of unsafeRawfileUrls) {
+    assert.equal(isAllowedMarkdownRenderUrl(bad), false, `expected rejected rawfile URL: ${bad}`);
+  }
+  assert.equal(isAllowedMarkdownRenderUrl('resource://rawfile/render/render.html'), true);
+  assert.equal(isAllowedMarkdownRenderUrl('resource://rawfile/render/katex.min.js'), true);
+  assert.equal(isAllowedMarkdownRenderUrl('about:blank'), true);
+  assert.equal(isAllowedMarkdownRenderUrl('data:font/woff2;base64,AAA'), true);
+
+  const lone = 'a\uD800b\uDC00c';
+  const expected = createHash('sha256').update(new TextEncoder().encode(lone)).digest('hex');
+  assert.equal(sha256Hex(lone), expected);
+
+  assert.equal(extractMathAlphaFromWhiteMatte(new Uint8Array(8), 2, 2, 4, false).length, 0);
+  assert.equal(extractMathAlphaFromWhiteMatte(new Uint8Array(8), 2, 2, 8, false).length, 0);
+  assert.equal(extractRgbaFromWhiteBlackMatte(new Uint8Array(8), new Uint8Array(16), 2, 2, 8, false).length, 0);
+  assert.equal(extractRgbaFromWhiteBlackMatte(new Uint8Array(16), new Uint8Array(8), 2, 2, 8, false).length, 0);
+  assert.equal(extractRgbaFromWhiteBlackMatte(new Uint8Array(16), new Uint8Array(16), 2, 2, 4, false).length, 0);
+});
+
+test('Closeout workArtifactLink rejects backslashes, Unicode whitespace, malformed hosts/IPv6, and invalid TCP ports', () => {
+  const unsafeRefs = [
+    'https://evil.example\\@good.example/pull/1',
+    'https://example.com/a\\b',
+    'https://example.com/pull\u00a0/1',
+    'https://example.com:0/pull/1',
+    'https://example.com:65536/pull/1',
+    'https://example.com:abc/pull/1',
+    'https://example.com:1:2/pull/1',
+    'https://a..b/pull/1',
+    'https://host%20name/pull/1',
+    'https://[bad]/pull/1',
+    'https://[2001:db8::1/pull/1',
+    'https://[2001:db8::1]:99999/pull/1'
+  ];
+  for (const ref of unsafeRefs) {
+    assert.equal(workArtifactLink(ref), undefined, `expected rejected artifact link: ${ref}`);
+  }
+  assert.equal(workArtifactLink('https://example.com:8443/org/repo/pull/42'), 'https://example.com:8443/org/repo/pull/42');
+  assert.equal(workArtifactLink('https://[2001:db8::1]:8443/org/repo/pull/42'), 'https://[2001:db8::1]:8443/org/repo/pull/42');
+  assert.equal(workArtifactLabel('pr', 'https://example.com:8443/org/repo/pull/42'), 'PR #42');
+});
+
+test('Closeout fence detection matches CommonMark and handles CRLF and longer closing fences', () => {
+  const report = '### Persona work report\n\n- Status: done\n- Merged: yes\n- Deployed: n/a\n- Did: Checked fence parsing.\n\n---';
+  const inlineLead = '```persona-view``` cards stay visible.\n\n' + report;
+  assert.equal(holdsCloseoutBlock(inlineLead), true);
+  assert.equal(stripCloseoutBlock(inlineLead), '```persona-view``` cards stay visible.');
+
+  const inlineNested = '``` `status` ``` was updated.\n\n' + report;
+  assert.equal(holdsCloseoutBlock(inlineNested), true);
+  assert.equal(stripCloseoutBlock(inlineNested), '``` `status` ``` was updated.');
+
+  const fourSpaceLead = 'Example:\n\n    ```md\n    sample\n\n' + report;
+  assert.equal(holdsCloseoutBlock(fourSpaceLead), true);
+  assert.equal(stripCloseoutBlock(fourSpaceLead), 'Example:\n\n    ```md\n    sample');
+
+  const tabLead = 'Example:\n\n\t```md\n\tsample\n\n' + report;
+  assert.equal(holdsCloseoutBlock(tabLead), true);
+  assert.equal(stripCloseoutBlock(tabLead), 'Example:\n\n\t```md\n\tsample');
+
+  const threeSpaceOpen = '   ```md\n' + report;
+  assert.equal(holdsCloseoutBlock(threeSpaceOpen), false);
+  assert.equal(stripCloseoutBlock(threeSpaceOpen), threeSpaceOpen);
+
+  const fourSpaceClose = '```md\n    ```\n' + report;
+  assert.equal(holdsCloseoutBlock(fourSpaceClose), false);
+  assert.equal(stripCloseoutBlock(fourSpaceClose), fourSpaceClose);
+
+  const tildeBacktickInfo = '~~~`md`\n' + report;
+  assert.equal(holdsCloseoutBlock(tildeBacktickInfo), false);
+  assert.equal(stripCloseoutBlock(tildeBacktickInfo), tildeBacktickInfo);
+
+  const ideographicClose = '```md\n```\u3000\n' + report;
+  assert.equal(holdsCloseoutBlock(ideographicClose), false);
+  assert.equal(stripCloseoutBlock(ideographicClose), ideographicClose);
+
+  const xmlBlock = '<closeout status="done">summary</closeout>';
+  assert.equal(stripCloseoutBlock(`Done.\r\n\r\n\`\`\`xml\r\n${xmlBlock}\r\n\`\`\`\r\n`, false), 'Done.');
+  assert.equal(stripCloseoutBlock(`Done.\n\n\`\`\`xml\n${xmlBlock}\n\`\`\`\`\n\nAfter.`, false), 'Done.\n\nAfter.');
+  assert.equal(stripCloseoutBlock(`Done.\r\n\r\n~~~\`xml\`\r\n${xmlBlock}\r\n~~~~\r\n`, false), 'Done.');
+  assert.equal(stripCloseoutBlock(`Done.\n\n\`\`\`\`xml\n${xmlBlock}\n\`\`\``, false), 'Done.\n\n````xml\n\n```');
+  assert.equal(stripCloseoutBlock(`Done.\n\n\`\`\`code\`\`\`\n${xmlBlock}\n\`\`\``, false), 'Done.\n\n```code```\n\n```');
 });

@@ -24,6 +24,8 @@ export class DirectionTreeModel {
   private scope: string = '';
   private stopEvents: (() => void) | undefined = undefined;
   private pending: Promise<void> | undefined = undefined;
+  private pendingGeneration: number = -1;
+  private pendingTransport: Object | undefined = undefined;
   private sequence: number = 0;
   private requestedConversationHomes: boolean = false;
   private connected: boolean = false;
@@ -66,12 +68,27 @@ export class DirectionTreeModel {
       this.owner = owner;
       this.scope = scope;
       this.stopEvents = owner.observeEvents((_payload: string, type: string): void => {
-        if (type === 'hello' || type === 'directions') void this.refreshDirectionTree(true);
+        if (type === 'hello') {
+          Promise.resolve().then((): void => {
+            if (this.owner === owner && this.scope === scope) {
+              void this.refreshDirectionTree(true);
+            }
+          });
+          return;
+        }
+        if (type === 'directions') void this.refreshDirectionTree(true);
       });
     }
     const reconnected = owner.connected && !this.connected;
     this.connected = owner.connected;
-    if (this.connected) void this.refreshDirectionTree(reconnected);
+    if (this.connected) {
+      void this.refreshDirectionTree(reconnected);
+    } else {
+      this.invalidatePending();
+      if (this.directionTreeStatus === 'loading') {
+        this.directionTreeStatus = 'idle';
+      }
+    }
   }
 
   close(): void {
@@ -80,8 +97,7 @@ export class DirectionTreeModel {
     this.owner = undefined;
     this.scope = '';
     this.connected = false;
-    this.sequence++;
-    this.pending = undefined;
+    this.invalidatePending();
     this.directionTree = emptyDirectionTree();
     this.directionTreeConversationHomes = false;
     this.directionTreeStatus = 'idle';
@@ -91,25 +107,43 @@ export class DirectionTreeModel {
 
   refreshDirectionTree(invalidate: boolean = false): Promise<void> {
     const owner = this.owner;
-    if (!owner || !owner.connected || this.scope !== owner.scope()) return Promise.resolve();
+    if (!owner || this.scope !== owner.scope()) return Promise.resolve();
+    if (!owner.connected) {
+      this.invalidatePending();
+      if (this.directionTreeStatus === 'loading') {
+        this.directionTreeStatus = 'idle';
+      }
+      return Promise.resolve();
+    }
     const repo = owner.repo();
     if (!repo.isDefaultManager()) {
-      this.directionTreeStatus = 'unsupported';
+      this.invalidatePending();
+      this.markUnsupported();
       return Promise.resolve();
     }
     const conversationHomes = this.sidebarConversationTreesEnabled();
-    if (!invalidate && this.pending && this.requestedConversationHomes === conversationHomes) return this.pending;
+    const generation = owner.connectionGeneration(), scope = this.scope, transport = repo.transport;
+    if (
+      !invalidate &&
+      this.pending &&
+      this.requestedConversationHomes === conversationHomes &&
+      this.pendingGeneration === generation &&
+      this.pendingTransport === transport
+    ) {
+      return this.pending;
+    }
 
     this.requestedConversationHomes = conversationHomes;
+    this.pendingGeneration = generation;
+    this.pendingTransport = transport;
     const sequence = ++this.sequence;
-    const generation = owner.connectionGeneration(), scope = this.scope, transport = repo.transport;
     const current = (): boolean => this.owner === owner && owner.owns(generation, scope) && owner.connected &&
-      owner.repo() === repo && repo.transport === transport && sequence === this.sequence &&
-      conversationHomes === this.sidebarConversationTreesEnabled();
+      owner.repo() === repo && repo.transport === transport && repo.isDefaultManager() &&
+      sequence === this.sequence && conversationHomes === this.sidebarConversationTreesEnabled();
 
     this.directionTreeStatus = 'loading';
     this.directionTreeError = '';
-    const read = repo.call(directionTreePath(conversationHomes)).then((result: Record<string, Object>): void => {
+    const read = repo.call(directionTreePath(conversationHomes), 'GET', {}, '', current).then((result: Record<string, Object>): void => {
       if (!current()) return;
       if (!Array.isArray(result['directions'])) {
         this.markUnsupported();
@@ -128,15 +162,35 @@ export class DirectionTreeModel {
       this.directionTreeError = error.message || 'failed';
       this.directionTreeStatus = 'error';
     }).finally((): void => {
-      if (sequence === this.sequence) this.pending = undefined;
+      if (sequence === this.sequence) {
+        this.pending = undefined;
+        this.pendingGeneration = -1;
+        this.pendingTransport = undefined;
+        if (this.directionTreeStatus === 'loading') {
+          if (this.owner === owner && this.scope === scope && owner.connected && owner.repo() === repo && !repo.isDefaultManager()) {
+            this.markUnsupported();
+          } else {
+            this.directionTreeStatus = 'idle';
+          }
+        }
+      }
     });
     this.pending = read;
     return read;
+  }
+
+  private invalidatePending(): void {
+    this.sequence++;
+    this.pending = undefined;
+    this.pendingGeneration = -1;
+    this.pendingTransport = undefined;
   }
 
   private markUnsupported(): void {
     this.directionTree = emptyDirectionTree();
     this.directionTreeConversationHomes = false;
     this.directionTreeStatus = 'unsupported';
+    this.directionTreeError = '';
+    this.expanded = [];
   }
 }

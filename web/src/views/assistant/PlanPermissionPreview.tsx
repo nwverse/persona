@@ -60,6 +60,30 @@ export interface OwnerConfirmation {
   cancel: () => void;
 }
 
+/** Why an unverified row can't start and what the owner can do, by the server's unverified_cause (a hub from before it
+ *  sends none: the generic sentence). While a row is blocked the card's edit button reads plan_permission_adjust. */
+function unverifiedCopy(permission: TaskPermissionPreview, machine: string): { why: string; next: string; detail?: string } {
+  const edit = t("assistant-tasks.plan_permission_adjust");
+  switch (permission.unverified_cause) {
+    case "agent_unknown":
+      return {
+        why: permission.launcher ? t("assistant-tasks.plan_permission_agent_unknown", { launcher: permission.launcher }) : t("assistant-tasks.plan_permission_agent_unknown_any"),
+        next: t("assistant-tasks.plan_permission_agent_unknown_next", { edit }),
+      };
+    case "computer_offline":
+      return { why: t("assistant-tasks.plan_permission_offline", { name: machine }), next: t("assistant-tasks.plan_permission_offline_next", { edit }) };
+    case "launch_failed":
+      return {
+        why: t("assistant-tasks.plan_permission_launch_failed", { name: machine }),
+        next: t("assistant-tasks.plan_permission_launch_failed_next", { edit }),
+        detail: permission.unverified_detail?.trim() || undefined,
+      };
+    case "target_unresolved":
+      return { why: t("assistant-tasks.plan_permission_target"), next: t("assistant-tasks.plan_permission_target_next", { edit }) };
+  }
+  return { why: t("assistant-tasks.plan_permission_unverified", { name: machine }), next: t("assistant-tasks.plan_permission_target_next", { edit }) };
+}
+
 export function PlanTaskPermissionNote({ permission, machine, ownerConfirm }: { permission: TaskPermissionPreview; machine: string; ownerConfirm?: OwnerConfirmation }) {
   if (permission.reason === "unverified" && permission.owner_confirmable && ownerConfirm && permission.requested) {
     const mode = agentApprovalModeTitle(permission.requested);
@@ -73,6 +97,16 @@ export function PlanTaskPermissionNote({ permission, machine, ownerConfirm }: { 
         <p data-plan-permission-blocked className="flex min-w-0 items-start gap-1.5 text-label text-orange"><Icon name="info" size={12} className="mt-0.5 shrink-0" />{t("assistant-tasks.plan_permission_unverified", { name: machine })}</p>
         <p className="text-submeta text-ink-3">{t("assistant-tasks.plan_permission_confirm_hint")}</p>
         <Button size="sm" tone="secondary" data-plan-permission-confirm="" disabled={ownerConfirm.disabled} onClick={ownerConfirm.confirm}>{t("assistant-tasks.plan_permission_confirm_start", { mode })}</Button>
+      </div>
+    );
+  }
+  if (permission.reason === "unverified") {
+    const { why, next, detail } = unverifiedCopy(permission, machine);
+    return (
+      <div data-plan-permission-unverified={permission.unverified_cause || ""} className="flex flex-col items-start gap-1">
+        <p data-plan-permission-blocked className="flex min-w-0 items-start gap-1.5 text-label text-orange"><Icon name="info" size={12} className="mt-0.5 shrink-0" />{why}</p>
+        {detail && <p data-plan-permission-detail className="text-submeta text-ink-2 [overflow-wrap:anywhere]">{detail}</p>}
+        <p className="text-submeta text-ink-3">{next}</p>
       </div>
     );
   }

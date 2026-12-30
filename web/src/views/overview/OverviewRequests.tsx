@@ -1,9 +1,11 @@
 import { t } from "../../i18n";
-import { cardState, requestRoute } from "../../lib/card-focus";
+import { cardState } from "../../lib/card-focus";
+import { requestRoute } from "../../lib/request-route";
 import { conversationRoute } from "../../lib/conversation-page";
 import { decisionSource } from "../../lib/decision-details";
 import { feedCacheScope, readMemoryPage } from "../../lib/feed-cache";
-import { interactionCanAnswer, sessionCan } from "../../lib/format";
+import { interactionCanAnswer } from "../../lib/answer-target";
+import { attentionReason, sessionCan } from "../../lib/format";
 import { interactionTitle } from "../../lib/inbox";
 import { interactionTitleSources, realInteractionTitle, resolveInteractionFallbackTitle } from "../../lib/interaction-title";
 import { requestHome, requestHomeMachine } from "../../lib/child-sessions";
@@ -120,12 +122,15 @@ function RequestLine({ title, detail, action, to, card }: {
   );
 }
 
-export default function OverviewRequests({ overview, showFollowAll, children }: {
+export default function OverviewRequests({ overview, showFollowAll, outline = false, children }: {
   overview: NonNullable<ReturnType<typeof useOverviewActions>>;
   showFollowAll: boolean;
+  /** The direction outline lab is on: the outline replaced the follow-up list, so this section carries Follow all. */
+  outline?: boolean;
   children: React.ReactNode;
 }) {
   const { cards, dialogs, todos, current, count, loading, error, retry } = overview;
+  const chats = cards.length + dialogs.length;
   // Bump on mutable card-row hints as well as immutable state. This selector changes whenever an
   // exact/off-page lookup resolves privacy metadata that the pending-work projection did not carry.
   useStore((s) => s.cardRowVersion);
@@ -137,12 +142,22 @@ export default function OverviewRequests({ overview, showFollowAll, children }: 
   return (
     <section data-overview-needs-you>
       <Rule
-        title={t("lib-state-labels.needs_you")}
+        title={outline ? t("overview-morning.act_now") : t("lib-state-labels.needs_you")}
         count={count || undefined}
         tone="text-status-needs-ink"
-        link={current.length && showFollowAll ? { to: { name: "todos" }, label: t("overview-morning.follow_all"), placementId: OVERVIEW_FOLLOW_ALL } : undefined}
+        // With the outline on, Follow all is the Overview's way to every to-do, kept whether or not a decision waits now;
+        // off, the follow-up list below carries it and this section shows it only beside waiting decisions.
+        link={showFollowAll && (outline || current.length > 0) ? { to: { name: "todos" }, label: t("overview-morning.follow_all"), placementId: OVERVIEW_FOLLOW_ALL } : undefined}
       />
       <div className="flex flex-col gap-1.5">
+        {count > 0 && (
+          <p className="mb-1 text-label text-ink-2">
+            {[
+              chats > 0 && t("overview-morning.chat_requests", { count: chats }),
+              current.length > 0 && t("overview-morning.task_decisions", { count: current.length }),
+            ].filter(Boolean).join(" · ")}
+          </p>
+        )}
         {cards.map((ix) => {
           const resolved = resolvedSession(ix, overview.actionSessions, assistant);
           const session = resolved.row;
@@ -161,15 +176,20 @@ export default function OverviewRequests({ overview, showFollowAll, children }: 
               card={ix} to={cardDestination(ix, assistant, standalone, overview.actionSessions)} />
           );
         })}
-        {dialogs.map((s) => (
-          <RequestLine
-            key={agentKey(s)}
-            title={(!interactionTitleSources(s, { ...sources, session: s }).isolated && preview(s.title)) || t("home.session")}
-            detail={t("lib-state-labels.terminal_dialog")}
-            action={sessionCan(s, "terminal") ? t("overview-morning.open_terminal") : t("overview-morning.open_session")}
-            to={{ name: "session", mid: s.machine_id, sid: s.session_id, view: sessionCan(s, "terminal") ? "term" : "chat" }}
-          />
-        ))}
+        {dialogs.map((s) => {
+          const terminal = sessionCan(s, "terminal");
+          const { isolated } = interactionTitleSources(s, { ...sources, session: s });
+          const reason = !isolated && preview(attentionReason(s));
+          return (
+            <RequestLine
+              key={agentKey(s)}
+              title={(!isolated && preview(s.title)) || t("home.session")}
+              detail={reason || (terminal ? t("lib-state-labels.terminal_dialog") : t("lib-state-labels.needs_you"))}
+              action={terminal ? t("overview-morning.open_terminal") : t("overview-morning.open_session")}
+              to={{ name: "session", mid: s.machine_id, sid: s.session_id, view: terminal ? "term" : "chat" }}
+            />
+          );
+        })}
         {children}
         {error ? <ListError text={t("sidebar.agents_read_failed")} onRetry={retry} /> : loading && <ListLoading />}
       </div>

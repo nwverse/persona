@@ -2,21 +2,29 @@ package extmgr
 
 // Test-only wiring for the built-in program -> module ownership seam.
 //
-// The production composition root (internal/modules/all) registers ego/cua ownership from a build-tag-free file and
-// marks computer-use present only in builds that link the module. extmgr's white-box test binary does not link that
+// The production composition root (internal/modules/all) registers ego/cua and iphone ownership from a build-tag-free
+// file and marks computer-use and phone-extra present only in builds that link the module. extmgr's white-box test binary does not link that
 // root (and must not import it: Core depends on the neutral seam, not on the composition package), so tests of the
 // generic filtering and gating mechanism explicitly register the canonical FULL-build state through
-// registerFullComputerUseSeam. This replaces the former package init() that silently ran for every test and masked
+// registerFullComputerUseSeam and registerFullPhoneExtraSeam. This replaces the former package init() that silently ran for every test and masked
 // the trimmed-build registration gap; the real per-tag wiring is asserted in internal/modules/all's tag-gated tests.
 
 import (
+	"io/fs"
+	"os"
+	"path/filepath"
 	"testing"
+	"testing/fstest"
 
 	"github.com/nwverse/persona/server/internal/builtinext"
+	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-const testComputerUseModule = "computer-use"
+const (
+	testComputerUseModule = "computer-use"
+	testPhoneExtraModule  = "phone-extra"
+)
 
 // registerFullComputerUseSeam records the ego/cua ownership and the computer-use provider presence exactly as a
 // default (full) composition root does. Registration is idempotent; call it from test harness constructors or tests
@@ -24,7 +32,23 @@ const testComputerUseModule = "computer-use"
 func registerFullComputerUseSeam() {
 	builtinext.RegisterBuiltinProgramModule(egoExtensionID, testComputerUseModule)
 	builtinext.RegisterBuiltinProgramModule(cuaExtensionID, testComputerUseModule)
-	builtinext.RegisterBuiltinProgramModulePresent(testComputerUseModule)
+	builtinext.RegisterBuiltinProgramModulePresent(testComputerUseModule, moduleProgramFiles(testComputerUseModule))
+}
+
+// registerFullPhoneExtraSeam is the same for the iphone program and the phone-extra module.
+func registerFullPhoneExtraSeam() {
+	builtinext.RegisterBuiltinProgramModule(iphoneExtensionID, testPhoneExtraModule)
+	builtinext.RegisterBuiltinProgramModulePresent(testPhoneExtraModule, moduleProgramFiles(testPhoneExtraModule))
+}
+
+// moduleProgramFiles are the definitions module embeds, read from its directory: a test build without the module
+// (persona_core_only) does not link them, and the manager's core may not import a module.
+func moduleProgramFiles(module string) fs.FS {
+	dir, err := filepath.Abs(filepath.Join("..", "modules", module, "programs"))
+	if err != nil {
+		panic(err)
+	}
+	return os.DirFS(dir)
 }
 
 // The pure switch/build decision is the part of programModuleOn that depends on the three facts; table-test it so
@@ -59,5 +83,26 @@ func TestModernBuiltinProgramInfoMarker(t *testing.T) {
 	}
 	if !modernBuiltinProgramInfo(proto.NodeInfo{BuiltinHandoffs: []string{"imessage"}}) {
 		t.Fatal("an info advertising builtin_handoffs must be read as a modern node")
+	}
+}
+
+// A module that defines something else under a program's id, or leaves a language out, puts nothing in the registry.
+func TestModuleProgramDefinitionRefused(t *testing.T) {
+	h := newTestManager(t)
+	for name, tc := range map[string]struct {
+		id, node, lang string
+		ok             bool
+	}{
+		"complete":               {"cua", `{"command": "builtin", "machines": "machines"}`, "zh-Hans", true},
+		"another id":             {"ego", `{"command": "builtin", "machines": "machines"}`, "zh-Hans", false},
+		"not a built-in program": {"cua", `null`, "zh-Hans", false},
+		"a language missing":     {"cua", `{"command": "builtin", "machines": "machines"}`, "fr", false},
+	} {
+		text, reg := &fstest.MapFile{Data: []byte(`{"name": "Example"}`)}, extension.NewRegistry(t.TempDir(), nil, nil, 0)
+		err := h.addModuleProgram(reg, fstest.MapFS{"cua/l10n/ja.json": text, "cua/l10n/" + tc.lang + ".json": text, "cua/manifest.json": {
+			Data: []byte(`{"manifest_version": 1, "id": "` + tc.id + `", "name": "Example", "node": ` + tc.node + `}`)}}, cuaExtensionID)
+		if p := reg.Snapshot(cuaExtensionID); (err == nil) != tc.ok || (p != nil) != tc.ok || p != nil && (p.Record.Enabled || p.Record.Version != h.version) {
+			t.Errorf("%s: registered %+v, %v", name, p, err)
+		}
 	}
 }

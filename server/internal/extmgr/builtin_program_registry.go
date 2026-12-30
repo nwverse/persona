@@ -3,16 +3,22 @@ package extmgr
 // builtin_program_registry.go is the Core side of the generic seam between built-in node programs and the optional
 // modules that provide them. The programID -> moduleID ownership table itself lives in the neutral builtinext
 // package (builtinext.RegisterBuiltinProgramModule / BuiltinProgramModule) so module composition roots can register
-// without importing extmgr; extmgr only reads it here. Core never names a concrete feature module id beyond the two
-// legacy defaults held by builtinext (extmgr/AGENTS.md "Must Not": never add extension-specific glue to Core).
+// without importing extmgr; extmgr only reads it here. Core never names a concrete feature module id beyond the
+// legacy imessage default held by builtinext (extmgr/AGENTS.md "Must Not": never add extension-specific glue to Core).
 //
 // switchedInfo uses builtinProgramModule to filter switched-off modules from node.info, and the per-node surface
-// gates (browser.go / computer.go) use the Manager methods below.
+// gates (browser.go / computer.go / iphone.go) use the Manager methods below.
 
 import (
+	"encoding/json"
+	"fmt"
+	"io/fs"
+	"maps"
 	"slices"
 
 	"github.com/nwverse/persona/server/internal/builtinext"
+	"github.com/nwverse/persona/server/internal/extension"
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -43,7 +49,56 @@ func (h *Manager) programModuleOn(programID string) bool {
 	if !ok {
 		return true // no owner registered: core-provided, not switch- or build-gated
 	}
-	return programModuleEnabled(true, builtinext.BuiltinProgramModulePresent(mod), h.modules().On(mod))
+	_, present := builtinext.BuiltinProgramModulePresent(mod)
+	return programModuleEnabled(true, present, h.modules().On(mod))
+}
+
+// addModulePrograms puts the built-in programs the manager calls on the computers (builtinPrefixes) in the registry, each
+// as its module defines it, off until the user turns it on. The registry keeps each one's switch and settings in its
+// extension row and shows them under its id to the extension routes and the extension.<id> setting. A module switched
+// off keeps its programs here, so what is stored can still be read and a consent taken back; programModuleOn withdraws
+// what they offer. A build without the module has no definition and lists no such extension: Load sets a saved row aside
+// unread and unchanged, for a build that has the module.
+func (h *Manager) addModulePrograms(reg *extension.Registry) {
+	for _, id := range slices.Sorted(maps.Values(builtinPrefixes)) {
+		owner, _ := builtinProgramModule(id)
+		programs, ok := builtinext.BuiltinProgramModulePresent(owner)
+		if !ok {
+			continue
+		}
+		if err := h.addModuleProgram(reg, programs, id); err != nil {
+			h.logf("plugin %s: %v", id, err)
+		}
+	}
+}
+
+func (h *Manager) addModuleProgram(reg *extension.Registry, programs fs.FS, id string) error {
+	raw, err := fs.ReadFile(programs, id+"/manifest.json")
+	if err != nil {
+		return err
+	}
+	var m extension.Manifest
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return err
+	}
+	if m.ID != id || !m.Node.Builtin() {
+		return fmt.Errorf("its module defines %q, not this built-in program", m.ID)
+	}
+	m.Version = h.version
+	translations := extension.Translations{}
+	for _, lang := range i18n.Langs {
+		if lang == i18n.En { // the manifest's own text
+			continue
+		}
+		raw, err := fs.ReadFile(programs, id+"/"+extension.L10nDir+"/"+string(lang)+".json")
+		if err != nil {
+			return err
+		}
+		if translations[lang], err = extension.ParseTranslation(raw); err != nil {
+			return fmt.Errorf("%s/%s.json: %w", extension.L10nDir, lang, err)
+		}
+	}
+	return reg.AddBuiltinTranslated(&m, "", false, translations)
 }
 
 // modernBuiltinProgramInfo reports whether info comes from a node new enough that an empty builtin_programs list is
@@ -74,14 +129,49 @@ func (h *Manager) nodeAdvertisesBuiltin(m *Machine, programID string) bool {
 	return slices.Contains(programs, programID)
 }
 
+// builtinProgramSupportsOS reports whether goos is an eligible platform for programID according to its registered
+// extension manifest's machine-picker schema (node.machines -> x-os). When no extension registry or OS declaration is
+// present (such as unit tests without started extensions or legacy manifests), it falls back to darwin-only so
+// single-platform built-ins never match unsupported machines by accident.
+func (h *Manager) builtinProgramSupportsOS(programID, goos string) bool {
+	if h.extensions != nil {
+		h.extensions.mu.Lock()
+		reg := h.extensions.reg
+		h.extensions.mu.Unlock()
+		if reg != nil {
+			if p := reg.Snapshot(programID); p != nil && p.Schema != nil && p.Manifest != nil && p.Manifest.Node != nil {
+				fieldName := p.Manifest.Node.Machines
+				for _, f := range p.Schema.Fields {
+					if f.Name != fieldName {
+						continue
+					}
+					var allowed []string
+					if f.Items != nil && len(f.Items.OS) > 0 {
+						allowed = f.Items.OS
+					} else if len(f.OS) > 0 {
+						allowed = f.OS
+					}
+					if len(allowed) > 0 {
+						return slices.Contains(allowed, goos)
+					}
+					break
+				}
+			}
+		}
+	}
+	return goos == "darwin"
+}
+
 // builtinProgramAvailableOnConfigured reports whether one of the configured machine ids can serve programID. The
-// assistant tool surface is hub-global, so one capable or not-yet-known Mac keeps the tools; the surface is hidden
-// only when every machine that could be a Mac is a confirmed trimmed node that omits the program.
+// assistant tool surface is hub-global, so one capable or not-yet-known machine on a supported platform keeps the
+// tools; the surface is hidden only when every configured machine on a supported platform is a confirmed trimmed node
+// that omits the program.
 //
 // A configured machine whose record is missing or whose node.info / OS has not arrived (a hub restart with an offline
-// Mac) gives no evidence it lacks the program, so it is treated as available rather than as a trim. A known
-// non-Darwin machine cannot run the Mac program and is ignored. A known Darwin Mac with an empty list is judged by
-// the modern marker: legacy unknown keeps availability, a modern authoritative empty list trims it.
+// machine) gives no evidence it lacks the program, so it is treated as available rather than as a trim. A known
+// machine whose OS is not among the program's supported platforms (declared on its extension manifest) is ignored. A
+// known supported-platform machine with an empty list is judged by the modern marker: legacy unknown keeps
+// availability, a modern authoritative empty list trims it.
 func (h *Manager) builtinProgramAvailableOnConfigured(programID string, machineIDs []string) bool {
 	for _, id := range machineIDs {
 		m := h.machineByID(id)
@@ -98,19 +188,19 @@ func (h *Manager) builtinProgramAvailableOnConfigured(programID string, machineI
 			// node.info has not been reported yet (e.g. after a restart): capability unknown.
 			return true
 		}
-		if goos != "darwin" {
+		if !h.builtinProgramSupportsOS(programID, goos) {
 			continue
 		}
 		if len(programs) == 0 {
 			if !modern {
 				return true // legacy node: the empty list means unknown
 			}
-			continue // modern trimmed Mac: authoritative absence; check the next machine
+			continue // modern trimmed node: authoritative absence; check the next machine
 		}
 		if slices.Contains(programs, programID) {
 			return true
 		}
-		// Known Mac with a non-empty list omitting the program: trimmed; keep checking other machines.
+		// Known supported-platform machine with a non-empty list omitting the program: trimmed; keep checking other machines.
 	}
 	return false
 }

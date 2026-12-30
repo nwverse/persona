@@ -1,16 +1,22 @@
 package extmgr
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/builtinext"
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extension/host"
+	"github.com/nwverse/persona/server/internal/extmgr/autohandoff"
 	"github.com/nwverse/persona/server/internal/extmgr/storage"
 	"github.com/nwverse/persona/server/internal/moduleswitch"
 )
@@ -19,7 +25,9 @@ import (
 // standard fixture built-in registered with the automatic handoff policy.
 // marketHub already started the manager against an empty standard set; the
 // helper replaces the registry with one carrying the fixture and starts its
-// runtime. When persist is false Load is skipped (memory-only registration).
+// runtime. Load always runs. With persist true (the default) the helper makes
+// the first owner switch so the fixture has a real finalized row; false keeps
+// the fresh memory-only slot.
 func autoHandoffHub(t *testing.T, auto bool, persist ...bool) (*Manager, string, *extension.Registry, *extensionStore) {
 	t.Helper()
 	h, phone, _ := marketHub(t)
@@ -35,21 +43,19 @@ func autoHandoffHub(t *testing.T, auto bool, persist ...bool) (*Manager, string,
 	h.opts.Store = store
 	storeBase := store.marketTestStore.extensionStore
 	h.SyncModules(moduleswitch.Set{}) // the fixture module is not the harness's default-off set
-	reg := extension.NewRegistry(h.extensions.root, h.store.(extension.Store), nil, h.build.Number)
-	reg.PlanGuard = h.guardExtensionPlan
-	reg.OnChange = h.extensions.changed
-	h.extensions.reg = reg
 	desc := standardFixture()
 	desc.AutoHandoff = auto
-	if err := h.addStandardBuiltin(reg, desc); err != nil {
-		t.Fatal(err)
-	}
+	reg, ctx := restartWithBuiltin(t, h, standardID, desc), t.Context()
 	if len(persist) == 0 || persist[0] {
-		if err := reg.Load(t.Context()); err != nil {
+		// A fresh standard built-in writes no default row; an owner switch is the first valid modification.
+		if err := reg.SetEnabled(ctx, standardID, false, "test"); err != nil {
+			t.Fatal(err)
+		}
+		if err := reg.SetEnabled(ctx, standardID, true, "test"); err != nil {
 			t.Fatal(err)
 		}
 	}
-	h.startExtensions(t.Context())
+	h.startExtensions(ctx)
 	return h, phone, reg, storeBase
 }
 
@@ -97,7 +103,7 @@ func shellQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
-// ---- Group 1: zero silent install ----
+// ---- Group 1: what is off, uninstalled or opted out stays ----
 
 func TestAutoHandoffZeroSilentInstall(t *testing.T) {
 	ctx := t.Context()
@@ -109,12 +115,6 @@ func TestAutoHandoffZeroSilentInstall(t *testing.T) {
 		eligible bool
 	}{
 		{name: "opt out", auto: false, persist: true, eligible: false},
-		{name: "fresh memory-only registration has no persisted row", auto: true, persist: false, eligible: false,
-			setup: func(t *testing.T, h *Manager, reg *extension.Registry, store *extensionStore) {
-				store.mu.Lock()
-				delete(store.rows, standardID)
-				store.mu.Unlock()
-			}},
 		{name: "disabled row", auto: true, persist: true,
 			setup: func(t *testing.T, h *Manager, reg *extension.Registry, store *extensionStore) {
 				if err := reg.SetEnabled(ctx, standardID, false, "test"); err != nil {
@@ -164,12 +164,191 @@ func TestAutoHandoffZeroSilentInstall(t *testing.T) {
 	}
 }
 
-// A genuinely eligible enabled row is accepted by the predicate.
-func TestAutoHandoffEligiblePersistedRow(t *testing.T) {
-	h, _, _, _ := autoHandoffHub(t, true)
-	p := h.extensions.reg.SnapshotExact(standardID)
-	if !h.autoHandoffEligible(p) {
-		t.Fatalf("persisted enabled finalized row should be eligible: %+v", p.Record)
+// ---- Built-ins the owner never changed ----
+
+// The package of a built-in that was never saved continues the installation that was running: what the built-in owned
+// stays with it. It is saved as it stands on the way, and the owner is told once.
+func TestAutoHandoffNeverChanged(t *testing.T) {
+	ctx := t.Context()
+	h, phone, _ := unsavedBuiltinHub(t, true)
+	reg := h.extensions.reg
+	before := reg.SnapshotExact(standardID).Record
+	publishFixtureMarket(t, h, phone, fixtureMarketDir(t, "9.9.9"))
+	h.extensionUpgrades().upgrade(ctx)
+	got := reg.SnapshotExact(standardID).Record
+	if got.Source != extension.SourceInstalled || !got.Enabled || !got.VerifiedLegacyDataOwner() || !got.InstalledAt.Equal(before.InstalledAt) {
+		t.Fatalf("not the same installation: %+v", got)
+	}
+	waitLong(t, "the upgraded note", func() bool {
+		s, err := h.extensionUpgrades().settingsForTest(ctx)
+		return err == nil && s.Last[standardID].Kind == "upgraded"
+	})
+	// Rolling back returns to the compiled built-in, still on, and this version is not tried again.
+	if _, err := h.rollbackExtension(ctx, standardID, "test"); err != nil {
+		t.Fatal(err)
+	}
+	h.extensionUpgrades().upgrade(ctx)
+	if p := reg.SnapshotExact(standardID); p.Record.Source != extension.SourceBuiltin || !p.Record.Enabled {
+		t.Fatalf("after the rollback: %+v", p.Record)
+	}
+}
+
+// Nothing is saved or installed when the package asks for more, or automatic upgrades are off.
+func TestAutoHandoffNeverChangedStillWaits(t *testing.T) {
+	for _, tc := range []struct {
+		name, state string
+		dir         func(*testing.T) string
+		off         bool
+	}{
+		{"more permissions", upgradeNeedsConsent, moreNetworkDir, false},
+		{"automatic upgrades off", upgradeOff, func(t *testing.T) string { return fixtureMarketDir(t, "9.9.9") }, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, phone, store := unsavedBuiltinHub(t, true)
+			u := h.extensionUpgrades()
+			if tc.off {
+				if err := u.change(t.Context(), func(s *extensionUpgradeSettings) { s.Off = []string{standardID} }); err != nil {
+					t.Fatal(err)
+				}
+			}
+			publishFixtureMarket(t, h, phone, tc.dir(t))
+			u.upgrade(t.Context())
+			if _, list := handoffShown(t, h, phone, standardID); list != tc.state {
+				t.Fatalf("handoff = %q, want %q", list, tc.state)
+			}
+			requireNoRow(t, store)
+		})
+	}
+}
+
+// unreadableRowsStore is a store whose installations cannot be read while broken is set; everything else works.
+type unreadableRowsStore struct {
+	*standardStore
+	broken atomic.Bool
+}
+
+func (s *unreadableRowsStore) Extensions(ctx context.Context) ([]extension.Record, error) {
+	if s.broken.Load() {
+		return nil, errors.New("connection lost")
+	}
+	return s.standardStore.Extensions(ctx)
+}
+
+// A store that cannot be read does not say that the built-in was never saved, or still is: it is blocked, nothing is
+// saved and its program keeps running.
+func TestAutoHandoffUnreadableStore(t *testing.T) {
+	for _, saved := range []bool{false, true} {
+		ctx := t.Context()
+		h, phone, _, rows := autoHandoffHub(t, true, saved)
+		store := &unreadableRowsStore{standardStore: h.store.(*standardStore)}
+		h.store = store
+		desc := standardFixture()
+		desc.AutoHandoff, desc.Manifest = true, bytes.Replace(desc.Manifest, []byte(`"on_call"`), []byte(`"on_startup"`), 1)
+		reg := restartWithBuiltin(t, h, standardID, desc)
+		h.extensions.apply(ctx, standardID)
+		running := func() bool { return h.extensions.view(ctx, reg.SnapshotExact(standardID)).Status == "running" }
+		waitLong(t, "the built-in to run", running)
+		publishFixtureMarket(t, h, phone, fixtureMarketDir(t, "9.9.9"))
+		before, was := h.extensions.get(standardID), rows.rows[standardID]
+		store.broken.Store(true)
+		if _, list := handoffShown(t, h, phone, standardID); list != autohandoff.Blocked {
+			t.Errorf("saved %v: handoff = %q, want blocked", saved, list)
+		}
+		h.extensionUpgrades().upgrade(ctx)
+		if got := rows.rows[standardID]; !reflect.DeepEqual(got, was) || h.extensions.get(standardID) != before || !running() {
+			t.Errorf("saved %v: saved or stopped: %+v", saved, got)
+		}
+		store.broken.Store(false)
+		if _, list := handoffShown(t, h, phone, standardID); list != upgradeAvailable {
+			t.Errorf("saved %v: readable again: handoff = %q", saved, list)
+		}
+	}
+}
+
+// The owner switches it off while the package is on its way: it stays off and built in. A package the hub refuses
+// leaves the built-in on, saved as it stood.
+func TestAutoHandoffNeverChangedFailsClosed(t *testing.T) {
+	for _, off := range []bool{true, false} {
+		h, phone, _ := unsavedBuiltinHub(t, true)
+		reg, u := h.extensions.reg, h.extensionUpgrades()
+		publishFixtureMarket(t, h, phone, fixtureMarketDir(t, "9.9.9"))
+		p := reg.SnapshotExact(standardID)
+		up, rec, e, ok := u.candidate(p)
+		if !ok || up.State != upgradeAvailable {
+			t.Fatalf("candidate = %+v, %v", up, ok)
+		}
+		if off {
+			if err := reg.SetEnabled(t.Context(), standardID, false, "owner"); err != nil {
+				t.Fatal(err)
+			}
+		} else {
+			reg.PlanGuard = func(context.Context, []*extension.Preview) (func(), error) { return nil, extension.ErrSettingsMoved }
+		}
+		u.install(t.Context(), p, rec, e, up)
+		got := reg.SnapshotExact(standardID).Record
+		if got.Source != extension.SourceBuiltin || got.Enabled == off || got.MemoryOnlyBuiltin() {
+			t.Fatalf("owner switched it off %v: %+v", off, got)
+		}
+		if s, err := u.settingsForTest(t.Context()); err != nil || s.Last[standardID].Kind != upgradeFailed {
+			t.Fatalf("the reason was not kept: %+v, %v", s.Last, err)
+		}
+	}
+}
+
+// The official package takes the row over by itself once the market can be read, when the owner had it on and it asks
+// for nothing more. Otherwise the row stays as it was; the owner is told once of one that asks for more.
+func TestOrphanAdoptedAutomatically(t *testing.T) {
+	ctx := t.Context()
+	same := func(t *testing.T) string { return fixtureMarketDir(t, "9.9.9") }
+	for _, tc := range []struct {
+		name  string
+		dir   func(*testing.T) string
+		set   func(*extension.Registry, *extensionUpgrades) error
+		state string
+		taken bool
+	}{
+		{"on", same, nil, upgradeAvailable, true},
+		{"asks for more", moreNetworkDir, nil, upgradeNeedsConsent, false},
+		{"off", same, func(r *extension.Registry, _ *extensionUpgrades) error {
+			return r.SetEnabled(ctx, standardID, false, "test")
+		}, "", false},
+		{"automatic upgrades off", same, func(_ *extension.Registry, u *extensionUpgrades) error {
+			return u.change(ctx, func(s *extensionUpgradeSettings) { s.Off = []string{standardID} })
+		}, upgradeOff, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, phone, reg, store := autoHandoffHub(t, true)
+			if tc.set != nil && tc.set(reg, h.extensionUpgrades()) != nil {
+				t.Fatal("not set")
+			}
+			reg = restartWithBuiltin(t, h, standardID, builtinext.StandardExtension{})
+			before, u := store.rows[standardID], h.extensionUpgrades()
+			unchanged := func() bool {
+				return reflect.DeepEqual(store.rows[standardID], before) && reg.SnapshotExact(standardID) == nil
+			}
+			if u.upgrade(ctx); !unchanged() {
+				t.Fatal("changed without a market")
+			}
+			publishFixtureMarket(t, h, phone, tc.dir(t))
+			if ups := reviewShown(t, h, phone, "").Upgrades; (len(ups) == 0) != (tc.state == "") || len(ups) > 0 && ups[0].State != tc.state {
+				t.Fatalf("listed as %+v, want %q", ups, tc.state)
+			}
+			u.upgrade(ctx)
+			u.upgrade(ctx)
+			if !tc.taken {
+				if s, err := u.settingsForTest(ctx); !unchanged() || err != nil || (s.Notified[standardID] != "") != (tc.state == upgradeNeedsConsent) {
+					t.Fatalf("%+v; told: %+v, %v", store.rows[standardID], s.Notified, err)
+				}
+				return
+			}
+			waitLong(t, "the package to run and the owner to be told", func() bool {
+				s, err := u.settingsForTest(ctx)
+				return err == nil && s.Last[standardID].Kind == "upgraded" && h.extensions.view(ctx, reg.SnapshotExact(standardID)).Status == "running"
+			})
+			if got := reg.SnapshotExact(standardID).Record; !got.VerifiedLegacyDataOwner() || !got.Enabled || !got.InstalledAt.Equal(before.InstalledAt) {
+				t.Fatalf("not the same installation: %+v", got)
+			}
+		})
 	}
 }
 
@@ -303,7 +482,7 @@ func TestWatchUpgradeManualNilProcessDoesNotRollBack(t *testing.T) {
 	id := standardID
 	p := reg.SnapshotExact(id)
 	ps := h.extensions
-	hp := &hubExtension{id: id, status: host.StateError, err: "bwrap unavailable"}
+	hp := &hubExtension{id: id, status: host.StateError, err: errors.New("bwrap unavailable")}
 	ps.mu.Lock()
 	ps.byID[id] = hp
 	ps.mu.Unlock()
@@ -321,7 +500,7 @@ func TestWatchUpgradeAutomaticNilProcessRollbackFailureIsHonest(t *testing.T) {
 	id := standardID
 	p := reg.SnapshotExact(id)
 	ps := h.extensions
-	hp := &hubExtension{id: id, status: host.StateError, err: "instance failed"}
+	hp := &hubExtension{id: id, status: host.StateError, err: errors.New("instance failed")}
 	ps.mu.Lock()
 	ps.byID[id] = hp
 	ps.mu.Unlock()
@@ -377,5 +556,36 @@ func TestWatchedBlockPersistsAndPrecedesAvailability(t *testing.T) {
 	s2, _ := u.settingsForTest(ctx)
 	if s2.Blocked[key] != "" {
 		t.Fatal("manual action must clear the block")
+	}
+}
+
+// A manual (owner-triggered) upgrade whose watch confirms success must clear a
+// persistent Blocked marker left by an earlier rollback/restore failure, just as
+// the automatic confirmed path and an explicit rollback do. Otherwise the stale
+// block keeps suppressing later automatic upgrades.
+func TestWatchedManualConfirmedClearsBlocked(t *testing.T) {
+	ctx := t.Context()
+	h, _, reg, _ := autoHandoffHub(t, true)
+	u := h.extensionUpgrades()
+	id := standardID
+	key := reg.SnapshotExact(id).Record.StorageKey()
+	to := reg.SnapshotExact(id).Record.Version
+	if err := u.change(ctx, func(s *extensionUpgradeSettings) {
+		if s.Blocked == nil {
+			s.Blocked = map[string]string{}
+		}
+		s.Blocked[key] = blockedRollbackFailed
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Manual retry: no inflight marker, and the committed row is already at to.
+	u.watched(ctx, id, "1.0.0", to, watchConfirmed, "")
+	s, err := u.settingsForTest(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.Blocked[key] != "" {
+		t.Fatalf("manual confirmed upgrade must clear Blocked, got %+v", s.Blocked)
 	}
 }

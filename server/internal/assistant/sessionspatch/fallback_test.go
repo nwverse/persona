@@ -24,7 +24,7 @@ func TestFleetSessionsPatchFallbacks(t *testing.T) {
 		}
 		return b
 	}
-	base, patch := patchFleetSessions(first, encode(first), nil)
+	base, patch := patchFleetSessions(first, encode(first), nil, false)
 	if base == nil || patch != nil {
 		t.Fatal("first list must set a base and go whole")
 	}
@@ -39,7 +39,7 @@ func TestFleetSessionsPatchFallbacks(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			msg := assistantwire.FleetSessions{MachineID: "box", Sessions: tc.rows}
-			if saved, patch := patchFleetSessions(msg, encode(msg), base); saved != nil || patch != nil {
+			if saved, patch := patchFleetSessions(msg, encode(msg), base, false); saved != nil || patch != nil {
 				t.Fatal("unindexable list must go whole and cannot be a base")
 			}
 		})
@@ -50,7 +50,7 @@ func TestFleetSessionsPatchFallbacks(t *testing.T) {
 	for i := n; i < len(over); i++ {
 		over[i] = ' '
 	}
-	if saved, patch := patchFleetSessions(first, over, base); saved != nil || patch != nil {
+	if saved, patch := patchFleetSessions(first, over, base, false); saved != nil || patch != nil {
 		t.Fatal("a patch would bypass the whole list's bus limit")
 	}
 }
@@ -83,7 +83,13 @@ func TestSentKeepsNoList(t *testing.T) {
 			t.Fatalf("%s kept nothing of its list", id)
 		}
 	}
-	if c := h.enc.Cap(); c > 2*longest {
+	// bytes.Buffer growth sizes a new array as the larger of twice the old capacity and the current length plus the
+	// pending write; the JSON encoder also grows headroom after a flush. At the last growth both the old capacity and
+	// the pending write stay on the scale of one list, so capacity settles within about 3x the longest list rather
+	// than scaling per machine. Measured with Go 1.27.3 on this fixture: longest list 13,337 bytes, final capacity
+	// 32,768 bytes (~2.46x; 3x = 40,011). The guard still catches per-machine growth: retaining all 20 lists would be
+	// linear in the machine count (~20x).
+	if c := h.enc.Cap(); c > 3*longest {
 		t.Fatalf("the buffer holds %d bytes for lists of at most %d", c, longest)
 	}
 }

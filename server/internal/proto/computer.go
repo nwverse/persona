@@ -96,6 +96,19 @@ type ScreenVideo struct {
 	// so x264 can be turned on for this Mac (docs/extensions/computer-use.md "x264 on a direct LAN (#8859)").
 	// Absent: none found, or not tested yet.
 	X264 string `json:"x264,omitempty"`
+	// Helper: the helper binary behind the channel; absent when none is installed or its origin is unknown.
+	Helper *ScreenVideoHelper `json:"helper,omitempty"`
+}
+
+// ScreenVideoHelper identifies the helper binary behind the video channel.
+type ScreenVideoHelper struct {
+	// Version: the helper's own version (the second field of its `version` line).
+	Version string `json:"version,omitempty"`
+	// SHA256: of the installed binary.
+	SHA256 string `json:"sha256,omitempty"`
+	// Managed: who owns the binary: "hub" (installed by screen.helper_install) or "external" (the one
+	// PERSONA_SCREEN_HELPER names, which the hub never replaces).
+	Managed string `json:"managed,omitempty"`
 }
 
 // Browser is a Mac's ego lite, the agent browser the assistant may drive (the built-in plugin ego,
@@ -112,9 +125,17 @@ type Browser struct {
 	Imported bool `json:"imported"`
 	// Analytics: Chromium's usage statistics, on | off | unknown.
 	Analytics string `json:"analytics,omitempty"`
+	// Desktop: active (this user's desktop is on screen) | locked (its screen is locked) | away (logged out, or another
+	// user is on the console, e.g. the login window). macOS ego lite needs a logged-in desktop; empty on Linux CDP or
+	// older nodes.
+	Desktop string `json:"desktop,omitempty"`
 	// Ready: a read-only call through ego-browser worked a moment ago. Note: what is missing, in Chinese for the app.
-	Ready         bool         `json:"ready"`
-	Note          string       `json:"note,omitempty"`
+	Ready bool   `json:"ready"`
+	Note  string `json:"note,omitempty"`
+	// Backend is the browser driver: empty for macOS ego lite, or "cdp" for local loopback Chromium CDP on Linux.
+	Backend string `json:"backend,omitempty"`
+	// ScreenPath is the hub's screen takeover route (e.g. "/screen/<mid>") when desktop VNC is available on Linux.
+	ScreenPath    string       `json:"screen_path,omitempty"`
 	ScreenSharing bool         `json:"screen_sharing"`
 	Displays      []Display    `json:"displays,omitempty"` // as in Computer
 	Job           *ComputerJob `json:"job,omitempty"`
@@ -125,6 +146,22 @@ type Browser struct {
 	ScreenInput *ScreenInput `json:"screen_input,omitempty"`
 	// PhoneScreen: as in Computer (#9314).
 	PhoneScreen *PhoneScreen `json:"phone_screen,omitempty"`
+}
+
+// MacBrowserDesktop reports the macOS desktop state ("active", "locked", "away", or "") for a computer's browser.
+// It prefers Browser.Desktop when present and falls back to Computer.Desktop for older nodes. Non-macOS computers,
+// Linux CDP browsers, and machines without browser status return "".
+func MacBrowserDesktop(goos string, b *Browser, c *Computer) string {
+	if goos != "darwin" || b == nil || b.Backend == "cdp" {
+		return ""
+	}
+	if b.Desktop != "" {
+		return b.Desktop
+	}
+	if c != nil {
+		return c.Desktop
+	}
+	return ""
 }
 
 // Display is one of a Mac's displays: its frame in points in the global display space (origin at the top-left corner
@@ -170,6 +207,11 @@ type BrowserCookies struct {
 	Imported int                 `json:"imported,omitempty"`
 	Skipped  int                 `json:"skipped,omitempty"` // expired or malformed
 	Removed  int                 `json:"removed,omitempty"`
+}
+
+// BrowserCookieExport answers browser.cookies.export for cross-machine sync: only cookies for requested sites.
+type BrowserCookieExport struct {
+	Cookies []BrowserCookie `json:"cookies"`
 }
 
 // ComputerJob is one install or grant the node runs in the background (docs/extensions/computer-use.md "One-tap installation").

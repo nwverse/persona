@@ -214,6 +214,7 @@ class ExecutionPermissionUiTest {
                 tasks: List<PlanTask>?,
                 permissions: List<TaskPermissionPreview>,
                 startReadyOnly: Boolean,
+                confirmUnverified: List<Int>,
             ): TaskPlan {
                 startedReadyOnly = startReadyOnly
                 return plan.copy(state = "started", tasks = listOf(plan.tasks[0].copy(todoId = "t-1"), plan.tasks[1].copy(permissionDeferred = true)))
@@ -299,6 +300,7 @@ class ExecutionPermissionUiTest {
                 tasks: List<PlanTask>?,
                 permissions: List<TaskPermissionPreview>,
                 startReadyOnly: Boolean,
+                confirmUnverified: List<Int>,
             ): TaskPlan {
                 submittedEdits = tasks
                 submittedPermissions = permissions

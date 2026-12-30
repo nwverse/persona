@@ -15,7 +15,7 @@ import (
 const putInboxItemSQL = `INSERT INTO inbox_items (id, data, updated_at, done_at) VALUES ($1, $2, $3, $4)
 	ON CONFLICT (id) DO UPDATE SET data = $2, updated_at = $3, done_at = $4`
 
-// PutInboxItem stores one inbox item (the manager's inbox, assistant/inbox.go, owns the JSON). data is stored as json,
+// PutInboxItem stores one inbox item (the manager's inbox, assistant/inbox/record, owns the JSON). data is stored as json,
 // the bytes as written (0471: every reader unmarshals them). NUL bytes and \u0000 / \U0000 escapes in JSON string
 // values are stripped before writing (preserving literal \\u0000 and normal fields) because Postgres computes the
 // source column from data and rejects U+0000 with SQLSTATE 22P05. Invalid JSON and NUL in object keys are still
@@ -86,6 +86,13 @@ func (d *DB) PutConversationInboxItems(ctx context.Context, machine, session str
 // deleteInboxSourceSQL finds a source's rows through inbox_items_source: source is the item's, kept by Postgres (0471),
 // so the delete reads no document. data->>'source' read every row's JSON (the done ones kept as history included).
 const deleteInboxSourceSQL = `DELETE FROM inbox_items WHERE id = ANY($1) OR source = $2 RETURNING id`
+
+// HasInboxSource checks both active and historical Inbox rows after deletion.
+func (d *DB) HasInboxSource(ctx context.Context, source string) (bool, error) {
+	var found bool
+	err := d.pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM inbox_items WHERE source=$1)`, source).Scan(&found)
+	return found, err
+}
 
 // DeleteInboxSource removes a source's inbox items for good (the user deleted its data): ids (the items the manager
 // holds) and every other row whose item has that source, the done ones kept as history included. It returns the ids
@@ -221,6 +228,96 @@ func (d *DB) StoredInboxSourceLabels(ctx context.Context) ([]InboxSourceLabel, e
 		return nil, err
 	}
 	return pgx.CollectRows(rows, pgx.RowToStructByPos[InboxSourceLabel])
+}
+
+// RecentInboxItems returns up to limit (1..200) raw inbox_items payloads for sources updated at or
+// after since, newest first (tie-broken by id DESC), excluding visibility_excluded, merged members
+// and merged/undone survivors (whose combined context/preview can contain text from other chats,
+// sources, or accounts), and bot/bot_handoff items. When targetForms is non-empty, SQL filters to
+// items targeting one of targetForms before applying LIMIT so high-volume unrelated chats cannot
+// starve the target chat.
+// Note: inbox_items_source narrows by source (acting as a bitmap/seq scan on high-cardinality
+// sources), so callers must still enforce a short context timeout and fail open.
+func (d *DB) RecentInboxItems(ctx context.Context, sources, targetForms []string, since time.Time, limit int) ([][]byte, error) {
+	if len(sources) == 0 {
+		return nil, nil
+	}
+	if limit <= 0 {
+		limit = 100
+	}
+	limit = min(limit, 200)
+	if targetForms == nil {
+		targetForms = []string{}
+	}
+	rows, err := d.pool.Query(ctx, `SELECT data FROM inbox_items
+		WHERE source = ANY($1)
+		  AND updated_at >= $2
+		  AND COALESCE(data->>'visibility_excluded', '') <> 'true'
+		  AND COALESCE(data->>'merged_into', '') = ''
+		  AND COALESCE(data->>'pre_merge_tier', '') = ''
+		  AND COALESCE(data->>'merge_title', '') = ''
+		  AND COALESCE(data->>'title_by', '') <> 'merged'
+		  AND CASE
+		        WHEN data->'merged_from' IS NULL OR json_typeof(data->'merged_from') = 'null' THEN 0
+		        WHEN json_typeof(data->'merged_from') = 'array' THEN json_array_length(data->'merged_from')
+		        ELSE 1
+		      END = 0
+		  AND CASE
+		        WHEN data->'visibility_content_refs' IS NULL OR json_typeof(data->'visibility_content_refs') = 'null' THEN 0
+		        WHEN json_typeof(data->'visibility_content_refs') = 'array' THEN json_array_length(data->'visibility_content_refs')
+		        ELSE 1
+		      END = 0
+		  AND CASE
+		        WHEN data->'reply_content_sources' IS NULL OR json_typeof(data->'reply_content_sources') = 'null' THEN FALSE
+		        WHEN json_typeof(data->'reply_content_sources') = 'array' THEN (
+		          json_array_length(data->'reply_content_sources') > 1
+		          OR EXISTS (
+		            SELECT 1 FROM json_array_elements_text(data->'reply_content_sources') AS s(val)
+		            WHERE btrim(s.val) <> '' AND btrim(s.val) <> COALESCE(data->>'source', '')
+		          )
+		        )
+		        ELSE TRUE
+		      END = FALSE
+		  AND CASE
+		        WHEN data->'chain' IS NULL OR json_typeof(data->'chain') = 'null' THEN FALSE
+		        WHEN json_typeof(data->'chain') = 'array' THEN EXISTS (
+		          SELECT 1 FROM json_array_elements(data->'chain') AS c
+		          WHERE json_typeof(c) = 'object' AND c->>'kind' = 'merged'
+		        )
+		        ELSE TRUE
+		      END = FALSE
+		  AND COALESCE(data->>'kind', '') NOT IN ('bot', 'bot_handoff')
+		  AND (
+		    COALESCE(cardinality($3::text[]), 0) = 0
+		    OR data->'lark'->>'feed_id' = ANY($3)
+		    OR data->'mail'->>'thread' = ANY($3)
+		    OR data->'connector'->>'thread' = ANY($3)
+		    OR (
+		      split_part(COALESCE(data->'connector'->>'thread', ''), ':', 2) = 'chat'
+		      AND split_part(COALESCE(data->'connector'->>'thread', ''), ':', 3) = ANY($3)
+		    )
+		    OR (
+		      json_typeof(data->'connector'->'tags') = 'array'
+		      AND EXISTS (
+		        SELECT 1 FROM json_array_elements(data->'connector'->'tags') AS t
+		        WHERE t->>'key' = 'chat' AND t->>'value' = ANY($3)
+		      )
+		    )
+		  )
+		ORDER BY updated_at DESC, id DESC
+		LIMIT $4`, sources, since, targetForms, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out [][]byte
+	for rows.Next() {
+		out = append(out, bytes.Clone(rows.RawValues()[0]))
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 // DoneInboxItemsByID returns the done items stored under ids (the history, whether the manager holds them or not); an

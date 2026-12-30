@@ -1,3 +1,5 @@
+//go:build !node_shard || node_codex
+
 package node
 
 import (
@@ -177,7 +179,7 @@ func TestCodexAssistantAtRestIsListed(t *testing.T) {
 		if err := os.Chtimes(p, c.at, c.at); err != nil {
 			t.Fatal(err)
 		}
-		n.state.Sessions[id] = sessionState{Cwd: c.cwd, Launcher: "codex", StartedAt: time.Now()}
+		n.state.Sessions[id] = sessionState{Cwd: c.cwd, Launcher: "codex", StartedAt: time.Now(), StopCause: proto.StopRestart}
 		if c.kept {
 			kept = append(kept, id)
 		}
@@ -189,13 +191,16 @@ func TestCodexAssistantAtRestIsListed(t *testing.T) {
 	for _, s := range n.sessionList(context.Background(), false) {
 		if s.SessionID == "0e000000-0000-4000-8000-0000000000d1" {
 			count++
+			if s.Capabilities == nil || s.Capabilities.StopCause != proto.StopRestart || n.assistantExecution(t.Context(), s.SessionID).StopCause != proto.StopRestart {
+				t.Fatal("restart missing from listing or execution probe")
+			}
 		}
 	}
 	if count != 1 {
 		t.Fatalf("resting conversation is on the list %d times", count)
 	}
 
-	rows := n.codexAssistantsAtRest(map[string]bool{})
+	rows := n.codexAssistantsAtRestIn(map[string]bool{}, nil)
 	got := map[string]proto.Session{}
 	for _, s := range rows {
 		got[s.SessionID] = s
@@ -212,7 +217,7 @@ func TestCodexAssistantAtRestIsListed(t *testing.T) {
 			t.Errorf("%s is not a sendable resting row: %+v", id, s)
 		}
 	}
-	if rows = n.codexAssistantsAtRest(map[string]bool{"0e000000-0000-4000-8000-0000000000d1": true}); len(rows) != 1 {
+	if rows = n.codexAssistantsAtRestIn(map[string]bool{"0e000000-0000-4000-8000-0000000000d1": true}, nil); len(rows) != 1 {
 		t.Fatalf("a row already listed came again: %+v", rows)
 	}
 }

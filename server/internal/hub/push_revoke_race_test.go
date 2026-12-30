@@ -1,8 +1,9 @@
+//go:build !hub_shard || hub_push
+
 package hub
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -14,96 +15,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/db"
+	pushapp "github.com/nwverse/persona/server/internal/hub/push/app"
 )
-
-func waitUntil(t *testing.T, desc string, cond func() bool) {
-	t.Helper()
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
-		if cond() {
-			return
-		}
-		runtime.Gosched()
-	}
-	t.Fatalf("timed out waiting for %s", desc)
-}
-
-type pushRevokeRaceStore struct {
-	*meshStore
-	mu           sync.Mutex
-	onUpsert     func(db.Device) error
-	onSetPrefs   func(id, credential string) error
-	onPutSetting func(key string) error
-	onDeleteHook func(id string)
-}
-
-func (s *pushRevokeRaceStore) UpsertDevice(ctx context.Context, d db.Device) error {
-	s.mu.Lock()
-	hook := s.onUpsert
-	s.mu.Unlock()
-	if hook != nil {
-		if err := hook(d); err != nil {
-			return err
-		}
-	}
-	return s.meshStore.UpsertDevice(ctx, d)
-}
-
-func (s *pushRevokeRaceStore) SetDevicePrefs(ctx context.Context, id, credential string, prefs json.RawMessage) error {
-	s.mu.Lock()
-	hook := s.onSetPrefs
-	s.mu.Unlock()
-	if hook != nil {
-		if err := hook(id, credential); err != nil {
-			return err
-		}
-	}
-	return s.meshStore.SetDevicePrefs(ctx, id, credential, prefs)
-}
-
-func (s *pushRevokeRaceStore) PutSetting(ctx context.Context, key string, v any) error {
-	s.mu.Lock()
-	hook := s.onPutSetting
-	s.mu.Unlock()
-	if hook != nil {
-		if err := hook(key); err != nil {
-			return err
-		}
-	}
-	return s.meshStore.PutSetting(ctx, key, v)
-}
-
-func (s *pushRevokeRaceStore) DeleteDevice(ctx context.Context, id string) error {
-	s.mu.Lock()
-	hook := s.onDeleteHook
-	s.mu.Unlock()
-	if hook != nil {
-		hook(id)
-	}
-	return s.meshStore.DeleteDevice(ctx, id)
-}
-
-func newPushRevokeTestHub(t *testing.T) (*Hub, *pushRevokeRaceStore) {
-	t.Helper()
-	h := newTestHub(t)
-	store := &pushRevokeRaceStore{meshStore: newMeshStore()}
-	h.store = store
-	h.push.store = store
-	h.push.web.store = store
-	return h, store
-}
-
-func issueTestDeviceToken(t *testing.T, store Store, id, rawTok string) {
-	t.Helper()
-	if err := store.CreateDeviceToken(context.Background(), db.DeviceToken{
-		ID:   id,
-		Name: "Phone " + id,
-		Kind: "phone",
-		Role: roleFull,
-	}, hashToken(rawTok)); err != nil {
-		t.Fatalf("CreateDeviceToken(%s): %v", id, err)
-	}
-}
 
 func storeHasDevice(t *testing.T, store Store, deviceID string) (db.Device, bool) {
 	t.Helper()
@@ -172,7 +85,7 @@ func TestPushRegisterInFlightDuringRevocationDoesNotResurrectDevice(t *testing.T
 	}()
 
 	waitUntil(t, "revocation marked in h.devtok", func() bool {
-		return h.isDeviceRevoked(credID)
+		return h.devtok.devices.Revoked(credID)
 	})
 	unblock()
 
@@ -251,7 +164,7 @@ func TestPushPrefsUpdateInFlightDuringRevocationDoesNotResurrectDevice(t *testin
 	}()
 
 	waitUntil(t, "revocation marked in h.devtok", func() bool {
-		return h.isDeviceRevoked(credID)
+		return h.devtok.devices.Revoked(credID)
 	})
 	unblock()
 
@@ -298,7 +211,7 @@ func TestPushConflictForRevokedCredentialReturnsUnauthorized(t *testing.T) {
 			}()
 		})
 		waitUntil(t, "credID marked revoked during UpsertDevice conflict", func() bool {
-			return h.isDeviceRevoked(credID)
+			return h.devtok.devices.Revoked(credID)
 		})
 		return db.ErrPushRegistrationConflict
 	}
@@ -336,7 +249,7 @@ func TestPushConflictForRevokedCredentialReturnsUnauthorized(t *testing.T) {
 			}()
 		})
 		waitUntil(t, "credID2 marked revoked during SetDevicePrefs conflict", func() bool {
-			return h.isDeviceRevoked(credID2)
+			return h.devtok.devices.Revoked(credID2)
 		})
 		return db.ErrPushRegistrationConflict
 	}
@@ -440,15 +353,15 @@ func TestSignedOutDoesNotClobberNewerCredentialForSameDeviceID(t *testing.T) {
 func TestWebPushSubscribeRejectsRevokedCredential(t *testing.T) {
 	h, _ := newPushRevokeTestHub(t)
 	h.revoked("cred_web_revoked")
-	err := h.push.web.subscribe(webSub{
+	err := h.push.web.Subscribe(webSub{
 		Device:     "web-1",
 		Credential: "cred_web_revoked",
 		Endpoint:   "https://fcm.googleapis.com/revoked",
 	})
-	if !errors.Is(err, errCredentialRevoked) {
-		t.Fatalf("webPusher.subscribe err = %v, want %v", err, errCredentialRevoked)
+	if !errors.Is(err, pushapp.ErrCredentialRevoked) {
+		t.Fatalf("webPusher.subscribe err = %v, want %v", err, pushapp.ErrCredentialRevoked)
 	}
-	if _, ok := h.push.web.get("web-1"); ok {
+	if _, ok := h.push.web.Get("web-1"); ok {
 		t.Fatal("revoked credential's web push subscription was stored")
 	}
 }
@@ -461,8 +374,8 @@ func TestWebPushSubscribeInFlightDuringRevocationRollsBackWithoutPublishing(t *t
 	base := time.Date(2026, 11, 27, 12, 0, 0, 0, time.UTC)
 	for i := range webPushMax {
 		ts := base.Add(time.Duration(i) * time.Minute)
-		h.push.web.now = func() time.Time { return ts }
-		if err := h.push.web.subscribe(webSub{
+		h.push.web.SetClock(func() time.Time { return ts })
+		if err := h.push.web.Subscribe(webSub{
 			Device:     fmt.Sprintf("web-%02d", i),
 			Credential: fmt.Sprintf("cred-valid-%02d", i),
 			Endpoint:   fmt.Sprintf("https://fcm.googleapis.com/valid-%02d", i),
@@ -470,7 +383,7 @@ func TestWebPushSubscribeInFlightDuringRevocationRollsBackWithoutPublishing(t *t
 			t.Fatalf("seed web-%02d: %v", i, err)
 		}
 	}
-	h.push.web.now = func() time.Time { return base.Add(time.Hour) }
+	h.push.web.SetClock(func() time.Time { return base.Add(time.Hour) })
 
 	putEntered := make(chan struct{})
 	releasePut := make(chan struct{})
@@ -490,7 +403,7 @@ func TestWebPushSubscribeInFlightDuringRevocationRollsBackWithoutPublishing(t *t
 
 	subDone := make(chan error, 1)
 	go func() {
-		subDone <- h.push.web.subscribe(webSub{
+		subDone <- h.push.web.Subscribe(webSub{
 			Device:     "web-revoked-new",
 			Credential: "cred_web_inflight",
 			Endpoint:   "https://fcm.googleapis.com/revoked-new",
@@ -509,7 +422,7 @@ func TestWebPushSubscribeInFlightDuringRevocationRollsBackWithoutPublishing(t *t
 		h.revoked("cred_web_inflight")
 	}()
 	waitUntil(t, "web revocation marked in h.devtok", func() bool {
-		return h.isDeviceRevoked("cred_web_inflight")
+		return h.devtok.devices.Revoked("cred_web_inflight")
 	})
 
 	// Clear hook before releasing so rollback PutSetting proceeds cleanly.
@@ -530,16 +443,16 @@ func TestWebPushSubscribeInFlightDuringRevocationRollsBackWithoutPublishing(t *t
 		t.Fatal("h.revoked did not complete")
 	}
 
-	if !errors.Is(err, errCredentialRevoked) {
-		t.Fatalf("subscribe err = %v, want %v", err, errCredentialRevoked)
+	if !errors.Is(err, pushapp.ErrCredentialRevoked) {
+		t.Fatalf("subscribe err = %v, want %v", err, pushapp.ErrCredentialRevoked)
 	}
-	if _, ok := h.push.web.get("web-revoked-new"); ok {
+	if _, ok := h.push.web.Get("web-revoked-new"); ok {
 		t.Fatal("revoked web push subscription leaked into w.subs")
 	}
-	if _, ok := h.push.web.get("web-00"); !ok {
+	if _, ok := h.push.web.Get("web-00"); !ok {
 		t.Fatal("oldest valid web push subscription web-00 was evicted by a revoked subscribe")
 	}
-	if got := len(h.push.web.list()); got != webPushMax {
+	if got := len(h.push.web.List()); got != webPushMax {
 		t.Fatalf("len(w.list()) = %d, want %d", got, webPushMax)
 	}
 

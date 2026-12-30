@@ -7,6 +7,40 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
+func TestInboxReplyFormattingByChannel(t *testing.T) {
+	rule := render("inbox/reply_format", nil)
+	for _, want := range []string{
+		"Lark", "WeChat", "iMessage", "SMS", "WhatsApp", "Moments", "plain text", "line breaks", "simple numbering",
+		"Do not use Markdown", "**bold**", "*italic*", "`code`", "# headings", "```", "[text](url)",
+		"natural prose for email", "GitHub comments may use Markdown",
+	} {
+		if !strings.Contains(rule, want) {
+			t.Errorf("missing reply formatting guidance %q", want)
+		}
+	}
+	for locale, language := range map[string]string{"zh-Hans": "", "en": "English", "ja": "日本語"} {
+		t.Run(locale, func(t *testing.T) {
+			item := InboxItem{Language: language, Kind: "dm"}
+			update := ExternalInboxUpdate{Language: language, Item: "sample"}
+			if strings.Contains(RenderExternalInboxUpdate(update), rule) {
+				t.Error("ordinary forwarded update includes reply drafting instructions")
+			}
+			update.ProcessingTurn = "turn-1"
+			for name, text := range map[string]string{
+				"draft":           RenderInboxDraft(InboxDraft{Language: language}),
+				"draft_agent":     RenderInboxDraftAgent(InboxDraftAgent{Language: language, Item: item}),
+				"agent":           RenderInboxAgent(InboxAgent{Language: language, Item: item}),
+				"handoff":         RenderInboxHandoff(InboxHandoff{Language: language}),
+				"external_update": RenderExternalInboxUpdate(update),
+			} {
+				if count := strings.Count(text, rule); count != 1 {
+					t.Errorf("%s: got %d copies of the shared reply rule, want one", name, count)
+				}
+			}
+		})
+	}
+}
+
 func TestInboxDirectMailPutsContextOnItsOwnLine(t *testing.T) {
 	for _, tc := range []struct{ language, label string }{
 		{"English", "Type: email sent directly to the user"},
@@ -367,5 +401,23 @@ func TestInboxHandlingNoteContinueInAllLanguages(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestExternalReviewPromptBindsOnlyTheAssignedTurn(t *testing.T) {
+	in := ExternalInboxUpdate{Language: "English", Event: "event", Item: "item-1", Summary: "Check the release"}
+	if text := RenderExternalInboxUpdate(in); strings.Contains(text, "processing_turn") || strings.Contains(text, in.Item) {
+		t.Fatal("ordinary forwarding exposed a review grant")
+	}
+	in.ProcessingTurn = "external:7:event"
+	text := RenderExternalInboxUpdate(in)
+	before, payload, ok := strings.Cut(text, "<external_update>")
+	if !ok || !strings.Contains(payload, in.Summary) {
+		t.Fatalf("missing external data: %q", text)
+	}
+	for _, part := range []string{"inbox_suggest", "processing_turn", in.Item, in.ProcessingTurn, "OK", "urgent"} {
+		if !strings.Contains(before, part) || strings.Contains(payload, part) {
+			t.Fatalf("misplaced review instruction %q: %q", part, text)
+		}
 	}
 }

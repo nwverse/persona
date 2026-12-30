@@ -159,18 +159,27 @@ func TestDeviceTokenLookupConcurrentRevocation(t *testing.T) {
 			h := newTestHub(t)
 			const token, id = "jd_inflight", "dev_inflight"
 			hash := hashToken(token)
-			s := &pausedTokenStore{
-				tokenStore: &tokenStore{memStore: *newMemStore(), rows: map[string]db.DeviceToken{
-					hash: {ID: id, Name: "phone", Role: roleFull},
-				}, rev: map[string]bool{}},
-				read: make(chan struct{}), release: make(chan struct{}),
+			rows := map[string]db.DeviceToken{
+				hash: {ID: id, Name: "phone", Role: roleFull},
 			}
-			h.store = s
+			warm := &tokenStore{memStore: *newMemStore(), rows: rows, rev: map[string]bool{}}
+			h.store = warm
 			if expired {
-				h.devtok.cache = map[string]cachedToken{
-					hash: {p: &principal{ID: id, Role: roleFull}, at: time.Now().Add(-2 * tokenCacheFor)},
+				// Prewarm through the real owner with a clock 60s in the past, so
+				// the entry is past the 30s TTL. The paused reader is not used.
+				_, ok, err := h.devtok.devices.Lookup(context.Background(), warm, hash,
+					h.cfg.Security.cacheEntries(), func() time.Time {
+						return time.Now().Add(-60 * time.Second)
+					})
+				if err != nil || !ok {
+					t.Fatalf("prewarm: ok=%v err=%v", ok, err)
 				}
 			}
+			s := &pausedTokenStore{
+				tokenStore: &tokenStore{memStore: *newMemStore(), rows: rows, rev: map[string]bool{}},
+				read:       make(chan struct{}), release: make(chan struct{}),
+			}
+			h.store = s
 			release := sync.OnceFunc(func() { close(s.release) })
 			defer release()
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -202,37 +211,10 @@ func TestDeviceTokenLookupConcurrentRevocation(t *testing.T) {
 			case <-ctx.Done():
 				t.Fatal("lookup did not finish")
 			}
-			h.devtok.mu.Lock()
-			_, cached := h.devtok.cache[hash]
-			h.devtok.mu.Unlock()
-			if cached {
-				t.Fatal("stale lookup repopulated the cache after revocation")
-			}
 			if _, ok := h.authenticate(ctx, token); ok {
 				t.Fatal("subsequent lookup authenticated revoked device")
 			}
 		})
-	}
-}
-
-func TestDeviceRevocationRetention(t *testing.T) {
-	h := newTestHub(t)
-	h.devtok.revokedIDs = map[string]time.Time{
-		"dev_old":    time.Now().Add(-2 * tokenRevokedFor),
-		"dev_recent": time.Now().Add(-time.Minute),
-	}
-	if h.isDeviceRevoked("dev_old") || h.isDeviceRevoked("dev_unknown") || h.isDeviceRevoked("") {
-		t.Fatal("expired, unknown or master credentials marked revoked")
-	}
-	h.revoked("dev_new")
-	if !h.isDeviceRevoked("dev_new") || !h.isDeviceRevoked("dev_recent") {
-		t.Fatal("recent revocations were not retained")
-	}
-	h.devtok.mu.Lock()
-	_, retained := h.devtok.revokedIDs["dev_old"]
-	h.devtok.mu.Unlock()
-	if retained {
-		t.Fatal("expired revocation was not pruned")
 	}
 }
 
@@ -284,7 +266,7 @@ func TestDeviceTokens(t *testing.T) {
 	if code, _ := call(t, mux, "POST", "/api/v1/interactions/ix_x/resolve", watchTok, `{"allow":true}`); code != http.StatusGone {
 		t.Fatalf("watch answer reaches the handler (410: no such card), got %d", code)
 	}
-	for _, p := range []string{"/api/v1/auth/tokens", "/api/v1/machines/m/reconnect", "/api/v1/sessions"} {
+	for _, p := range []string{"/api/v1/auth/tokens", "/api/v1/machines/m/reconnect", "/api/v1/sessions/m/s/focus", "/api/v1/sessions"} {
 		if code, _ := call(t, mux, "POST", p, watchTok, `{}`); code != http.StatusForbidden {
 			t.Fatalf("watch POST %s: %d", p, code)
 		}
@@ -298,6 +280,11 @@ func TestDeviceTokens(t *testing.T) {
 	// Revoking the phone shuts it out at once; the pairing token and the watch keep working.
 	if code, _ := call(t, mux, "DELETE", "/api/v1/auth/tokens/"+phone["id"].(string), master, ""); code != 200 {
 		t.Fatal(code)
+	}
+	for _, token := range []string{"", phoneTok} {
+		if code, _ := call(t, mux, "POST", "/api/v1/sessions/m/s/focus", token, `{"action":"status"}`); code != http.StatusUnauthorized {
+			t.Fatalf("missing or revoked outbox credential: %d", code)
+		}
 	}
 	if code, _ := call(t, mux, "GET", "/api/v1/interactions", phoneTok, ""); code != http.StatusUnauthorized {
 		t.Fatalf("revoked phone: %d", code)
@@ -317,7 +304,12 @@ func TestDeviceTokens(t *testing.T) {
 			t.Fatalf("watch GET %s: %d", p, code)
 		}
 	}
-	// The Milk Frog's art reaches the watch through the whole chain, auth and the package's own file check (#4869).
+	// Without custom-looks installed, the watch's pet route answers 404.
+	if code, _ := call(t, mux, "GET", "/api/v1/personas/nwverse/pet/pet.json", watchTok, ""); code != http.StatusNotFound {
+		t.Fatalf("watch GET missing frog: %d, want 404", code)
+	}
+	// Once custom-looks is installed, Milk Frog's art reaches the watch through auth and the package's file check (#4869).
+	reportLooks(h, lookReport(t, customLooksDir(), "nwverse"))
 	if code, pet := call(t, mux, "GET", "/api/v1/personas/nwverse/pet/pet.json", watchTok, ""); code != 200 || pet["clips"] == nil {
 		t.Fatalf("watch GET the frog's manifest: %d %v", code, pet)
 	}
@@ -415,7 +407,7 @@ func TestAnswerRoleCannotPickTheFreeTextField(t *testing.T) {
 		reportInteraction(t, h, proto.Interaction{ID: id, MachineID: "box", SessionID: "s1", Kind: proto.IxScreen, Dialog: d})
 	}
 	stillPending := func(id string) bool {
-		_, ok := h.pendingInteraction(id)
+		_, ok := h.reported.cards.Find(id)
 		return ok
 	}
 	relayed := func(code int, body map[string]any) bool {

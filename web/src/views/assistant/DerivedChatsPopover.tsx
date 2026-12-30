@@ -1,19 +1,24 @@
 // Derived worker sessions and linked todos in a floating panel beside the sidebar when clicking a Persona conversation
 // or dispatched task row, mirroring AllChatsPopover beside Main Chat while keeping the selected view open.
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { createPortal } from "react-dom";
 import {
   closedHistoryError,
+  conversationTasksEnabled,
   loadConversationHistoryPage,
   loadOlderClosed,
+  scopedTaskIdsForConversation,
+  subscribeScopedConversationMemberships,
   TODO_RELATED_CONVERSATION_FEATURE,
 } from "../../features/tasks/closed-history";
 import { errorText } from "../../lib/api";
+import { sessionRowKey } from "../../lib/child-sessions";
 import { t } from "../../i18n";
 import { conversationPage, spacePage } from "../../lib/conversation-page";
 import { conversationTitle } from "../../lib/conversations";
 import { shortTime } from "../../lib/format";
 import { defaultManager } from "../../lib/manager-choice";
+import { currentRoster, onRoster } from "../../lib/managers";
 import { machineWithHub } from "../../lib/mesh";
 import { href, navigate, type Route } from "../../lib/router";
 import {
@@ -27,8 +32,11 @@ import { useStore } from "../../lib/store";
 import { stateName } from "../../lib/state-labels";
 import type { Todo } from "../../lib/todos";
 import type { Session } from "../../lib/types";
+import { usePublicUIPlacements } from "../../lib/ui-placements-client";
 import { useChildSessions } from "../../lib/use-child-sessions";
 import { cx } from "../../ui/atoms";
+import { NARROW, useMedia } from "../../ui/media-query";
+import { DERIVED_CHAT_FILTER, projectDerivedChats } from "../chat/side-chat-placements";
 import { SidebarFilterSegments } from "../SidebarFilterSegments";
 import { Icon } from "../../ui/icons";
 import { StatusMark } from "../../ui/StatusMark";
@@ -71,7 +79,7 @@ export function DerivedChatsPopover({ open, onClose, anchor, target, conversatio
   anchor: HTMLElement | null;
   target: DerivedPopoverTarget;
   conversations: Session[];
-  /** Currently open route key (`s:<mid>/<sid>`, `session:<mid>/<sid>`, or `j:<sid>`), drawn lit. */
+  /** Currently open route key (`sessionRowKey`, its `session:` form, or `j:<sid>`), drawn lit. */
   activeKey: string;
   /** Auto-close after a short debounce once a mouse pointer leaves both anchor and panel. */
   closeOnPointerLeave?: boolean;
@@ -82,9 +90,13 @@ export function DerivedChatsPopover({ open, onClose, anchor, target, conversatio
 }) {
   const panel = useRef<HTMLDivElement>(null);
   const input = useRef<HTMLInputElement>(null);
-  const [query, setQuery] = useState("");
+  const derived = projectDerivedChats(usePublicUIPlacements(), useMedia(NARROW) ? "compact" : "regular");
+  const [typed, setQuery] = useState("");
+  const query = derived.showSearch ? typed : "";
   const [composingSearch, setComposingSearch] = useState(false);
   const [filter, setFilter] = useState<FilterKind>("active");
+  // Without the filter nothing is left out.
+  useEffect(() => setFilter(derived.showFilter ? "active" : "all"), [derived.showFilter]);
   const [olderOpen, setOlderOpen] = useState(false);
   const [at, setAt] = useState(0);
   const [place, setPlace] = useState<{ left: number; top: number; maxHeight: number } | null>(null);
@@ -99,7 +111,21 @@ export function DerivedChatsPopover({ open, onClose, anchor, target, conversatio
   const targetManager = isConversation ? target.conversation.manager || defaultManager() : undefined;
   const targetConversationId = isConversation ? target.conversation.session_id : "";
   const supportsRelatedFilter = useStore((s) => s.features.includes(TODO_RELATED_CONVERSATION_FEATURE));
-  const useScopedHistory = isConversation && supportsRelatedFilter;
+  // Scoped history proves memberships the narrow Core summary omits; subscribe so a page arriving after the first
+  // render adds its tasks to this conversation's derived list without rewriting any todo wire field.
+  const scopedTaskIds = useSyncExternalStore(
+    subscribeScopedConversationMemberships,
+    () => scopedTaskIdsForConversation(targetConversationId),
+    () => undefined,
+  );
+  // Subscribe to roster changes so the Core capability below reacts to the first snapshot; the loader re-reads it.
+  useSyncExternalStore(onRoster, currentRoster, currentRoster);
+  // Either generation's server filter makes the conversation-scoped history read possible: the legacy To-dos
+  // capability, or the Core one on a contract manager. `conversationTasksEnabled` applies the target manager's own
+  // contract/filter flags, so a capable manager works even when another connected manager withholds the aggregate
+  // hello feature. `loadConversationHistoryPage` picks the actual transport.
+  const supportsScopedHistory = supportsRelatedFilter || conversationTasksEnabled(targetManager);
+  const useScopedHistory = isConversation && supportsScopedHistory;
   const closedCursor = useStore((s) => targetManager ? s.closedCursors[targetManager] : undefined);
   const storeClosedLoading = useStore((s) => s.closedLoading);
   const storeHistoryError = useStore((s) => targetManager ? closedHistoryError(s, targetManager) : null);
@@ -114,6 +140,8 @@ export function DerivedChatsPopover({ open, onClose, anchor, target, conversatio
     loading: boolean;
     error: string | null;
     attempted: boolean;
+    /** Which domain minted `cursor`, so later pages never mix cursor dialects. */
+    transport?: "tasks" | "legacy";
   }>({ key: "", cursor: "", hasMore: true, loading: false, error: null, attempted: false });
   const convAbort = useRef<AbortController | null>(null);
   const currentConvPaging = convPaging.key === targetKey
@@ -149,6 +177,7 @@ export function DerivedChatsPopover({ open, onClose, anchor, target, conversatio
         conversations,
         todos,
         machineNames,
+        scopedTaskIds,
       });
     }
     return resolveTaskDerived({
@@ -163,7 +192,7 @@ export function DerivedChatsPopover({ open, onClose, anchor, target, conversatio
         : undefined,
       machineNames,
     });
-  }, [target, cached, summaries, children, conversations, todos, machineNames, assistant]);
+  }, [target, cached, summaries, children, conversations, todos, machineNames, assistant, scopedTaskIds]);
 
   const hasDerived = derivedTotal > 0 || derivedTodos.length > 0;
   const showTodosSection = isConversation && derivedTodos.length > 0;
@@ -201,8 +230,15 @@ export function DerivedChatsPopover({ open, onClose, anchor, target, conversatio
     return { primaryWorkers: nextPrimary, olderWorkers: nextOlder, shownTodos: nextTodos, entries: list, indexByKey: idxMap };
   }, [query, filter, olderOpen, derivedRecentAndActive, derivedOlder, derivedTodos, showTodosSection]);
 
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
   useLayoutEffect(() => {
     if (!open || !anchor) return;
+    if (!anchor.isConnected) {
+      setPlace(null);
+      onCloseRef.current();
+      return;
+    }
     const side = anchor.closest("[data-sidebar-root]")?.getBoundingClientRect() ?? anchor.getBoundingClientRect();
     const row = anchor.getBoundingClientRect();
     // its top stays below the macOS titlebar strip, where clicks would drag the window
@@ -217,6 +253,10 @@ export function DerivedChatsPopover({ open, onClose, anchor, target, conversatio
     setAt(0);
   }, [open, anchor, targetKey]);
 
+  useLayoutEffect(() => {
+    if (open && anchor && !anchor.isConnected) onCloseRef.current();
+  });
+
   const loadHistory = useCallback(() => {
     if (!targetManager) return;
     if (useScopedHistory && targetConversationId) {
@@ -226,18 +266,19 @@ export function DerivedChatsPopover({ open, onClose, anchor, target, conversatio
       convAbort.current = ac;
       const cursor = currentConvPaging.cursor;
       const reqKey = targetKey;
-      setConvPaging({ key: reqKey, cursor, hasMore: currentConvPaging.hasMore, loading: true, error: null, attempted: true });
+      setConvPaging({ key: reqKey, cursor, hasMore: currentConvPaging.hasMore, loading: true, error: null, attempted: true, transport: currentConvPaging.transport });
       void loadConversationHistoryPage({
         conversationId: targetConversationId,
         manager: targetManager,
         cursor: cursor || undefined,
+        transport: currentConvPaging.transport,
         signal: ac.signal,
       }).then((res) => {
         if (ac.signal.aborted) return;
-        setConvPaging({ key: reqKey, cursor: res.nextCursor, hasMore: res.hasMore, loading: false, error: null, attempted: true });
+        setConvPaging({ key: reqKey, cursor: res.nextCursor, hasMore: res.hasMore, loading: false, error: null, attempted: true, transport: res.transport });
       }).catch((reason) => {
         if (ac.signal.aborted) return;
-        setConvPaging({ key: reqKey, cursor, hasMore: true, loading: false, error: errorText(reason), attempted: true });
+        setConvPaging({ key: reqKey, cursor, hasMore: true, loading: false, error: errorText(reason), attempted: true, transport: currentConvPaging.transport });
       });
       return;
     }
@@ -277,7 +318,7 @@ export function DerivedChatsPopover({ open, onClose, anchor, target, conversatio
 
   const positioned = place !== null;
   useLayoutEffect(() => {
-    if (open && positioned) input.current?.focus();
+    if (open && positioned) (input.current ?? panel.current)?.focus();
   }, [open, positioned, targetKey]);
 
   usePopoverPointerLeave({
@@ -313,6 +354,7 @@ export function DerivedChatsPopover({ open, onClose, anchor, target, conversatio
     if (e.key === "Escape") {
       e.preventDefault();
       onClose();
+      if (anchor?.isConnected) anchor.focus({ preventScroll: true });
       return;
     }
     if ((e.target as HTMLElement).closest("button")) return;
@@ -333,7 +375,8 @@ export function DerivedChatsPopover({ open, onClose, anchor, target, conversatio
   const renderWorkerRow = (item: RelatedSession) => {
     const i = indexByKey.get(`w:${item.key}`) ?? -1;
     const to = workerRoute(item);
-    const current = activeKey === `s:${item.key}` || activeKey === `session:${item.key}` || activeKey === `j:${item.sid}`;
+    const rowKey = sessionRowKey(item.mid, item.sid);
+    const current = activeKey === rowKey || activeKey === `session:${rowKey.slice(2)}` || activeKey === `j:${item.sid}`;
     const machine = item.machineName || t("session-relations.unknown_machine");
     const statusText = item.state === "needs_you"
       ? t("assistant-history.derived_status_needs")
@@ -410,10 +453,11 @@ export function DerivedChatsPopover({ open, onClose, anchor, target, conversatio
     <div
       ref={panel}
       role="dialog"
+      tabIndex={-1}
       aria-label={t("assistant-history.derived_popover_title")}
       onKeyDown={onKey}
       data-derived-chats
-      className="fixed z-50 flex flex-col overflow-hidden rounded-card bg-surface shadow-overlay"
+      className="fixed z-50 flex flex-col overflow-hidden rounded-card bg-surface shadow-overlay outline-none"
       style={{ left: place.left, top: place.top, width: WIDTH, maxHeight: place.maxHeight }}
     >
       <div className="flex items-center gap-2 px-3 pt-2.5 pb-1">
@@ -439,7 +483,7 @@ export function DerivedChatsPopover({ open, onClose, anchor, target, conversatio
           </a>
         </div>
       )}
-      <div className="px-2 pt-1 pb-1">
+      {derived.showSearch && <div className="px-2 pt-1 pb-1">
         <label className="flex h-8 items-center gap-2 rounded-chip bg-field px-2.5 text-ink-3">
           <Icon name="search" size={13} stroke={2} />
           <input
@@ -456,13 +500,14 @@ export function DerivedChatsPopover({ open, onClose, anchor, target, conversatio
             className="min-w-0 flex-1 bg-transparent text-meta text-ink outline-none placeholder:text-ink-3"
           />
         </label>
-      </div>
-      {hasDerived && (
+      </div>}
+      {hasDerived && (derived.showFilter && (
         <SidebarFilterSegments
           label={t("assistant-history.derived_popover_title")}
           value={filter}
           onChange={(f) => { setFilter(f); setAt(0); }}
           data-derived-filter-tabs
+          data-ui-placement={DERIVED_CHAT_FILTER}
           className="px-3"
           options={[
             { id: "active", label: t("assistant-history.derived_filter_active"), count: derivedActiveCount, leading: <StatusMark state="working" size="sm" />, attrs: { "data-derived-tab": "active" } },
@@ -470,7 +515,7 @@ export function DerivedChatsPopover({ open, onClose, anchor, target, conversatio
             { id: "all", label: t("assistant-history.derived_filter_all"), count: summaryCount, attrs: { "data-derived-tab": "all" } },
           ]}
         />
-      )}
+      ))}
       <div role="listbox" aria-label={t("assistant-history.derived_popover_title")} className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-1.5 pb-1.5">
         {primaryWorkers.length > 0 && (
           <div role="group" aria-label={t("assistant-history.derived_section_workers")}>

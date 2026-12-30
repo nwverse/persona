@@ -17,6 +17,8 @@ import persona.core.designsystem.LocalWindowLayout
 
 enum class SecondaryPlacementRegion(private val surface: String) {
     SidebarConversations("navigation.sidebar-conversations"),
+    SidebarHeader("navigation.sidebar-header"),
+    SidebarConversationMenu("navigation.sidebar-conversation-menu"),
     InboxList("inbox.list-toolbar"),
     InboxDetail("inbox.detail-toolbar"),
     Messages("messages.workspace-toolbar"),
@@ -35,7 +37,9 @@ enum class SecondaryPlacementRegion(private val surface: String) {
     MessageFooter("message.footer"),
     TodoCalendar("todos.calendar-options"),
     PublishedCard("published.card-actions"),
-    Delivery("conversation.delivery-actions");
+    Delivery("conversation.delivery-actions"),
+    HeaderOverflow("conversation.header-overflow"),
+    SpacesActions("projects.spaces-actions");
 
     val namespace = surface.substringBefore('.')
     val actions by lazy { SecondaryAction.entries.filter { it.surface == this } }
@@ -59,6 +63,8 @@ enum class SecondaryAction(
     override val defaultVisibility: UIPlacementVisibility = Hidden,
 ) : PlacementAction {
     ConversationDirectionMark(SecondaryPlacementRegion.SidebarConversations, "conversation-row-direction-badge", Hidden),
+    SidebarSearch(SecondaryPlacementRegion.SidebarHeader, "search-chats", Hidden),
+    MainEditTags(SecondaryPlacementRegion.SidebarConversationMenu, "main-edit-tags", Hidden),
     InboxFilters(SecondaryPlacementRegion.InboxList, "filters", Pinned),
     InboxSearch(SecondaryPlacementRegion.InboxList, "search", Pinned),
     InboxSources(SecondaryPlacementRegion.InboxList, "source-scopes", Pinned),
@@ -97,6 +103,7 @@ enum class SecondaryAction(
     AgentDelete(SecondaryPlacementRegion.AgentRow, "row-delete", More),
     AgentArchive(SecondaryPlacementRegion.AgentRow, "row-archive", More),
     WorktreeNewChild(SecondaryPlacementRegion.AgentWorktree, "worktree-new-child", More),
+    WorktreeProjectGroups(SecondaryPlacementRegion.AgentWorktree, "worktree-project-groups", Hidden),
     WorktreeRename(SecondaryPlacementRegion.AgentWorktree, "worktree-rename", More),
     WorktreeCopyName(SecondaryPlacementRegion.AgentWorktree, "worktree-copy-name", More),
     WorktreeCopyPath(SecondaryPlacementRegion.AgentWorktree, "worktree-copy-path", More),
@@ -140,6 +147,7 @@ enum class SecondaryAction(
     ExportImage(SecondaryPlacementRegion.MessageFooter, "export-image", Hidden),
     TaskWorkspace(SecondaryPlacementRegion.TasksBoard, "open-workspace", Hidden),
     DirectoryIncludeHidden(SecondaryPlacementRegion.AgentsDirectory, "directory-include-hidden", Hidden),
+    DirectoryBots(SecondaryPlacementRegion.AgentsDirectory, "directory-bots", Hidden),
     CalendarDeviceEvents(SecondaryPlacementRegion.TodoCalendar, "device-events", Hidden),
     PageData(SecondaryPlacementRegion.PublishedCard, "manage-data", Hidden),
     PageDelete(SecondaryPlacementRegion.PublishedCard, "permanent-delete", Hidden),
@@ -152,7 +160,21 @@ enum class SecondaryAction(
     FileBrowserShare(SecondaryPlacementRegion.FileBrowser, "browser-share", Hidden),
     FilePreviewShare(SecondaryPlacementRegion.FilePreview, "preview-share", Hidden),
     LinkOpenApp(SecondaryPlacementRegion.LinkPreview, "open-app", Hidden),
-    LinkShare(SecondaryPlacementRegion.LinkPreview, "share", Hidden);
+    LinkShare(SecondaryPlacementRegion.LinkPreview, "share", Hidden),
+    // Previously shipped conversation header and spaces actions (#45619). The catalog releases them hidden with an
+    // Android pre_adoption mount. Until the binding is accepted nativeVisibility keeps their existing position.
+    OverflowTodo(SecondaryPlacementRegion.HeaderOverflow, "todo-detail", Hidden),
+    TakeOver(SecondaryPlacementRegion.HeaderOverflow, "take-over", Hidden),
+    ContinueTakeover(SecondaryPlacementRegion.HeaderOverflow, "continue-takeover", Hidden),
+    ReviewSession(SecondaryPlacementRegion.HeaderOverflow, "review-session", Hidden),
+    ReviewSessionWith(SecondaryPlacementRegion.HeaderOverflow, "review-session-with", Hidden),
+    AttachLive(SecondaryPlacementRegion.HeaderOverflow, "attach-live", Hidden),
+    SideSessionsMenu(SecondaryPlacementRegion.HeaderOverflow, "side-sessions", Hidden),
+    ResumeTerminal(SecondaryPlacementRegion.HeaderOverflow, "resume-terminal", Hidden),
+    Peers(SecondaryPlacementRegion.HeaderOverflow, "peers", Hidden),
+    ForkSession(SecondaryPlacementRegion.HeaderOverflow, "fork-session", Hidden),
+    SpaceEditReadme(SecondaryPlacementRegion.SpacesActions, "space-edit-readme", Hidden),
+    SpaceArchive(SecondaryPlacementRegion.SpacesActions, "space-archive", Hidden);
 
     override val id = UIPlacementID("core/${surface.namespace}.$name")
 
@@ -160,7 +182,10 @@ enum class SecondaryAction(
     // Preserve only those original native positions while the window has no accepted binding.
     internal val nativeVisibility: UIPlacementVisibility get() = when (this) {
         AgentShare, AgentFork, FileTerminalHere, FileFolderZip, FileCompress, FileBrowserShare,
-        FilePreviewShare, LinkOpenApp, LinkShare -> More
+        FilePreviewShare, LinkOpenApp, LinkShare,
+        OverflowTodo, TakeOver, ContinueTakeover, ReviewSession, ReviewSessionWith, AttachLive,
+        SideSessionsMenu, ResumeTerminal, Peers, ForkSession, SpaceEditReadme, SpaceArchive,
+        MainEditTags, SidebarSearch -> More
         else -> defaultVisibility
     }
 }

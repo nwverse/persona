@@ -15,15 +15,17 @@ import {
   useComposerSurfaceMode,
 } from "../../../lib/composer-collapse";
 import { storedValue } from "../../../lib/compatibility";
-import { useComposerFiles } from "../../../lib/composer-files";
+import { useComposerFiles } from "../../../lib/composer-file-drafts";
 import { hasImageDraft } from "../../../lib/composer-images-index";
 import { useComposerImages, useComposerPreparingImages } from "../../../lib/composer-images";
 import { useComposerPasted } from "../../../lib/composer-pasted";
-import { COMPOSER_INPUT } from "../../../lib/dock-focus";
+import { COMPOSER_INPUT, focusComposerInput } from "../../../lib/dock-focus";
 import { onDraftEvent, useLeftDraft, useQuotes } from "../../../lib/drafts";
 import { draftText } from "../../../lib/inline-mentions";
 import { useContexts } from "../../../lib/links";
+import { useKeepPanelComposerOpen } from "../../../lib/settings/panel-composer";
 import { NARROW, useMedia } from "../../../lib/viewport";
+import { cx } from "../../../ui/atoms";
 import { Icon } from "../../../ui/icons";
 
 export interface CollapsibleComposerProps {
@@ -42,6 +44,8 @@ export interface CollapsibleComposerProps {
    * have a resolved model; the summary itself returns null when the model is unknown.
    */
   modelSummary?: ReactNode;
+  foldedPermission?: ReactNode;
+  foldedModel?: ReactNode;
   collapsedAction?: ReactNode;
   children: (ctx: { collapsed: boolean; autoFocus: boolean; top: ReactNode }) => ReactNode;
 }
@@ -57,12 +61,17 @@ export function CollapsibleComposer({
   top,
   hideTopWhenCollapsed,
   modelSummary,
+  foldedPermission,
+  foldedModel,
   collapsedAction,
   children,
 }: CollapsibleComposerProps) {
   const surfaceMode = useComposerSurfaceMode();
   const isNarrow = useMedia(NARROW);
   const collapsible = isComposerCollapsibleSurface(surfaceMode, isNarrow);
+  // Only the automatic behavior changes. Keep the manual controls and compact focus policy.
+  const keepOpen = useKeepPanelComposerOpen();
+  const autoCollapse = collapsible && (isNarrow || !keepOpen);
   const leftDraft = useLeftDraft(draftKey);
   const liveQuotes = useQuotes(draftKey);
   const liveContexts = useContexts(draftKey);
@@ -78,14 +87,14 @@ export function CollapsibleComposer({
 
   const computeDefaultCollapsed = useCallback(
     () =>
-      shouldDefaultCollapseComposer({
+      autoCollapse && shouldDefaultCollapseComposer({
         surfaceMode,
         isNarrowViewport: isNarrow,
         isEmptyWelcome,
         hasDraftContent,
         needsImmediateInput: needsImmediateInput || loadingDraft,
       }),
-    [hasDraftContent, isEmptyWelcome, isNarrow, loadingDraft, needsImmediateInput, surfaceMode],
+    [autoCollapse, hasDraftContent, isEmptyWelcome, isNarrow, loadingDraft, needsImmediateInput, surfaceMode],
   );
 
   // Keep Composer's autoFocus prop stable per draftKey so manual collapse/expand never triggers
@@ -101,13 +110,13 @@ export function CollapsibleComposer({
   const isComposingRef = useRef(false);
   const idleTimerRef = useRef<number | null>(null);
   const prevKeyRef = useRef(draftKey);
-  const prevCompactRef = useRef(collapsible);
+  const prevAutoCollapseRef = useRef(autoCollapse);
   const prevEmptyRef = useRef(isEmptyWelcome);
   const userInteractedRef = useRef(false);
   const manualCollapsedRef = useRef(false);
   const prevHasDraftRef = useRef(hasDraftContent);
 
-  const focusInnerInput = useCallback(() => {
+  const focusInnerInput = useCallback((mode: "focus" | "edit") => {
     const focusNow = () => {
       const box = editorRef.current;
       if (!box) return;
@@ -115,7 +124,8 @@ export function CollapsibleComposer({
         box.querySelector<HTMLElement>(COMPOSER_INPUT) ??
         box.querySelector<HTMLTextAreaElement>("textarea:not(.xterm-helper-textarea)");
       if (target && !target.matches(":disabled,[aria-disabled=true]")) {
-        target.focus();
+        if (mode === "edit") focusComposerInput(target);
+        else target.focus();
       }
     };
     if (typeof requestAnimationFrame === "function") {
@@ -126,11 +136,11 @@ export function CollapsibleComposer({
   }, []);
 
   const expand = useCallback(
-    (shouldFocus = true) => {
+    (shouldFocus: boolean, mode: "focus" | "edit" = "focus") => {
       userInteractedRef.current = true;
       manualCollapsedRef.current = false;
       setCollapsed(false);
-      if (shouldFocus) focusInnerInput();
+      if (shouldFocus) focusInnerInput(mode);
     },
     [focusInnerInput],
   );
@@ -138,16 +148,15 @@ export function CollapsibleComposer({
   // Re-evaluate default collapsed state when switching conversations, entering/leaving collapsible layout,
   // or when an existing session's transcript finishes loading on a narrow screen.
   useEffect(() => {
-    const compactNow = collapsible;
     const keyChanged = prevKeyRef.current !== draftKey;
-    const enteredCompact = !prevCompactRef.current && compactNow;
-    const leftCompact = prevCompactRef.current && !compactNow;
+    const startedAutoCollapse = !prevAutoCollapseRef.current && autoCollapse;
+    const stoppedAutoCollapse = prevAutoCollapseRef.current && !autoCollapse;
     const transcriptLoaded = prevEmptyRef.current && !isEmptyWelcome;
     prevKeyRef.current = draftKey;
-    prevCompactRef.current = compactNow;
+    prevAutoCollapseRef.current = autoCollapse;
     prevEmptyRef.current = isEmptyWelcome;
 
-    if (leftCompact) {
+    if (stoppedAutoCollapse && (!collapsible || !manualCollapsedRef.current)) {
       setCollapsed(false);
       return;
     }
@@ -156,7 +165,7 @@ export function CollapsibleComposer({
       userInteractedRef.current = false;
       manualCollapsedRef.current = false;
       setCollapsed(computeDefaultCollapsed());
-    } else if (enteredCompact || (transcriptLoaded && compactNow && !userInteractedRef.current)) {
+    } else if (startedAutoCollapse || (transcriptLoaded && autoCollapse && !userInteractedRef.current)) {
       const dom = probeComposerDomGuard(editorRef.current);
       const allowed = canAutoCollapseComposer({
         hasDraftText: hasDraftContent,
@@ -173,7 +182,7 @@ export function CollapsibleComposer({
         setCollapsed(true);
       }
     }
-  }, [collapsible, computeDefaultCollapsed, draftKey, hasDraftContent, hasQuotes, isEmptyWelcome, loadingDraft, needsImmediateInput]);
+  }, [autoCollapse, collapsible, computeDefaultCollapsed, draftKey, hasDraftContent, hasQuotes, isEmptyWelcome, loadingDraft, needsImmediateInput]);
 
   // Any draft, quote, edit-last, or immediate-input requirement expands the composer immediately.
   useEffect(() => {
@@ -207,7 +216,7 @@ export function CollapsibleComposer({
         const paneEl = el.closest("[data-split-pane]");
         if (paneEl && paneEl.getAttribute("data-focused") !== "true") return;
       }
-      expand(true);
+      expand(true, "edit");
     };
     window.addEventListener(EXPAND_COMPOSER_EVENT, onExpand);
     return () => window.removeEventListener(EXPAND_COMPOSER_EVENT, onExpand);
@@ -243,6 +252,8 @@ export function CollapsibleComposer({
 
     const schedule = () => {
       clearTimer();
+      // Still track IME start/end if the preference changes during composition.
+      if (!autoCollapse) return;
       idleTimerRef.current = window.setTimeout(() => {
         idleTimerRef.current = null;
         const g = latestGuardsRef.current;
@@ -308,7 +319,7 @@ export function CollapsibleComposer({
         el.removeEventListener("compositionend", onCompEnd, true);
       }
     };
-  }, [collapsible, effectiveCollapsed, idleTimeoutMs]);
+  }, [autoCollapse, collapsible, effectiveCollapsed, idleTimeoutMs]);
 
   const hideTop = effectiveCollapsed && hideTopWhenCollapsed;
   const topSlot = useMemo(() => top && (
@@ -322,6 +333,7 @@ export function CollapsibleComposer({
     </div>
   ), [collapsible, hideTop, loadingDraft, top]);
 
+  const hasSettings = Boolean(foldedModel || foldedPermission);
   return (
     <div
       data-collapsible-composer
@@ -350,19 +362,25 @@ export function CollapsibleComposer({
       )}
       {collapsible && topSlot}
       {effectiveCollapsed && (
-        <div className="mx-auto flex w-full max-w-3xl items-center gap-2 py-1">
+        <div className="@container/composer mx-auto flex w-full max-w-3xl items-center gap-1 py-1">
           <button
             type="button"
             data-composer-collapsed-bar
+            aria-label={hasSettings ? t("chat-composer.expand_composer") : undefined}
             disabled={disabled}
             onClick={() => expand(true)}
-            className="flex h-9 min-w-0 flex-1 items-center gap-2 rounded-card border border-line bg-surface px-3 text-left text-xs text-ink-3 shadow-hairline transition-colors hover:border-line-2 hover:bg-hover hover:text-ink disabled:opacity-60"
+            className={cx("flex h-9 min-w-0 items-center gap-2 rounded-card border border-line bg-surface text-left text-xs text-ink-3 shadow-hairline transition-colors hover:border-line-2 hover:bg-hover hover:text-ink disabled:opacity-60",
+              hasSettings ? "w-9 flex-none justify-center" : "flex-1 px-3")}
           >
-            <Icon name="edit" size={13} className="shrink-0 text-ink-3" />
-            <span className="min-w-0 flex-1 truncate">{placeholder?.trim() || t("chat-composer.expand_composer")}</span>
-            {modelSummary}
-            <Icon name="chevronUp" size={13} className="shrink-0 text-ink-3" />
+            <Icon name="pencil" size={15} className="shrink-0 text-ink-3" />
+            {!hasSettings && <>
+              <span className="min-w-0 flex-1 truncate">{placeholder?.trim() || t("chat-composer.expand_composer")}</span>
+              {modelSummary}
+              <Icon name="chevronUp" size={13} className="shrink-0 text-ink-3" />
+            </>}
           </button>
+          {foldedPermission}
+          {foldedModel && <span className="ml-auto flex min-w-0 items-center gap-1">{foldedModel}</span>}
           {collapsedAction}
         </div>
       )}

@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/buswire"
 	"github.com/nwverse/persona/server/internal/devicewire"
+	"github.com/nwverse/persona/server/internal/hub/clientop"
 	"github.com/nwverse/persona/server/internal/hub/machinecards"
 	"github.com/nwverse/persona/server/internal/hub/sessioncache"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -59,8 +60,11 @@ type Machine struct {
 	// warmUntil: shown as before a restart until then — the hub's, while the manager comes back (calls wait for it in
 	// busNode), or the manager's, while the node comes back (its report's) (devices_warm.go).
 	warmUntil time.Time
-	err       string
-	lastSeen  time.Time
+	// Set once before publishing a restored machine. Its runtime can reconnect
+	// just after the first report clears warmUntil.
+	indexWarmUntil time.Time
+	err            string
+	lastSeen       time.Time
 	// sessions is the manager's last list. A list once kept is never changed in place, only replaced (a change copies
 	// it first): keptSessions hands it out without a copy, to be read after m.mu is let go.
 	sessions             []proto.Session
@@ -73,15 +77,13 @@ type Machine struct {
 	// fleetList is the patch base, before local changes such as the deleted-conversation overlay. Its lock orders
 	// acceptance of whole lists and patches across bus connections.
 	fleetListMu sync.Mutex
-	fleetList   fleetListBase
-	// archived are the archived rows the manager archivedBy tells apart from its list (fleet.archived, #6836), in the
-	// order told, and archivedAt each one's index by id. The apps never get them (Hub.shown leaves archived rows out);
-	// everything else that read the manager's list when they were in it reads them too (session, sessionList,
-	// keptWhole), so a row answers the same either way (a port it listens on, a lookup by id, a busy agent). Replaced
-	// whole, never changed in place.
-	archived   []proto.Session
-	archivedAt map[string]int
-	archivedBy string
+	fleetList   sessioncache.FleetList
+	exactLookup sessioncache.ExactLookup
+	// archived holds archived rows told apart from sessions (fleet.archived / fleet.archived_patch), replaced whole.
+	archived     []proto.Session
+	archivedAt   map[string]int
+	archivedBy   string
+	archivedList sessioncache.ArchivedList
 	// raws are the bytes each session of the list rawsOf names came in, by id ("" for an id the list names twice),
 	// when that list was decoded from them: a list kept any other way since has none (rawsFor). Never changed: a new
 	// list gets a new map.
@@ -96,8 +98,9 @@ type Machine struct {
 	// session.unwatch calls per session (a 1-slot channel, so a wait for it can end with the caller's ctx), nodeWatch
 	// is what the last of them left (absent: not watched). A slot goes when no call holds or waits for it and the
 	// session is neither subscribed nor watched on the node (dropWatchSlot).
-	watchMu   map[string]*watchSlot
-	nodeWatch map[string]nodeWatchState
+	watchMu    map[string]*watchSlot
+	nodeWatch  map[string]nodeWatchState
+	watchRetry sessioncache.WatchRetry
 	// The web panels' open folders on this machine (fswatch.go): fswMu guards the fields below. One worker syncs the
 	// node at a time, with fswPending coalescing changes made while it is out; fswForce resends even an empty set on a
 	// new connection. fswSent says an empty set must still be sent (the node has a non-empty one, or a forced one
@@ -314,7 +317,13 @@ func (m *Machine) reconnect() {
 	}
 }
 
-func (m *Machine) call(ctx context.Context, method string, params any, out any) error {
+func (m *Machine) call(ctx context.Context, method string, params any, out any) (resultErr error) {
+	invoked := false
+	defer func() {
+		if !invoked && resultErr != nil && assistantwire.TracksSessionWrite(method) {
+			resultErr = rpc.NotSent(resultErr)
+		}
+	}()
 	if err := m.deletedCall(method, params); err != nil {
 		return err
 	}
@@ -344,11 +353,15 @@ func (m *Machine) call(ctx context.Context, method string, params any, out any) 
 		proto.KeyOfStart(params) != "" {
 		return &rpc.Error{Code: proto.CodeNodeOutdated, Message: i18n.T(m.hub.contextLang(ctx), "assistant-tasks.start_replay_requires_update")}
 	}
+	if proto.MissingVisitorCapability(info, params) != "" || !slices.Contains(info.Capabilities, nodeproto.VisitorCodex) && proto.VisitorCodexRequest(params) {
+		return &rpc.Error{Code: proto.CodeNodeOutdated, Message: "This computer's Persona needs an update to run visitor sessions."}
+	}
 	select {
 	case <-p.Done(): // closed, a new connection on its way: nothing was sent
 		return fmt.Errorf("%s: %w", m.name(), errOffline)
 	default:
 	}
+	invoked = true
 	if err := p.Call(ctx, method, params, out); err != nil {
 		return err
 	}
@@ -387,8 +400,7 @@ func (m *Machine) notify(event string, params any) error {
 	return p.Notify(event, params)
 }
 
-// sessionList is a copy of the manager's whole list: its list, then the archived rows it told apart (archived).
-// What the apps get leaves archived rows out (Hub.shown) either way.
+// sessionList returns a copy of sessions plus archived rows.
 func (m *Machine) sessionList() []proto.Session {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -396,17 +408,14 @@ func (m *Machine) sessionList() []proto.Session {
 	return append(append(out, m.sessions...), m.archived...)
 }
 
-// keptSessions is the machine's list itself, not a copy: only to be read (Machine.sessions). The pushes read a busy
-// machine's ~200 KB list on every change of one session; a copy each time was most of what they allocated.
+// keptSessions returns the machine's session slice without copying (read-only).
 func (m *Machine) keptSessions() []proto.Session {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.sessions
 }
 
-// keptWhole is keptSessions and the archived rows told apart (archived), neither copied, only to be read: the
-// manager's whole list, for what reads every row it listed rather than what the apps get (port access, busy agents,
-// space names).
+// keptWhole returns keptSessions and archived rows without copying (read-only).
 func (m *Machine) keptWhole() (list, archived []proto.Session) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -428,40 +437,37 @@ func (m *Machine) session(id string) (proto.Session, bool) {
 	return proto.Session{}, false
 }
 
-// setArchived keeps list as the archived rows manager told apart (fleet.archived).
 func (m *Machine) setArchived(manager string, list []proto.Session) {
-	at := archivedIndex(list)
+	m.takeArchivedList(nil, manager, list, false)
+}
+func (m *Machine) setArchivedList(manager string, list []proto.Session, incomplete bool) {
+	m.takeArchivedList(nil, manager, list, incomplete)
+}
+func (m *Machine) takeArchivedList(epoch *byte, manager string, list []proto.Session, incomplete bool) {
 	m.mu.Lock()
-	m.archived, m.archivedAt, m.archivedBy = list, at, manager
+	sessioncache.TakeArchived(&m.archived, &m.archivedAt, &m.archivedBy, &m.archivedList, epoch, manager, list, incomplete)
 	m.mu.Unlock()
 }
-
-// archivedIndex is each row's index in list by id, the first for an id listed twice, as a lookup in the list finds it.
-func archivedIndex(list []proto.Session) map[string]int {
-	at := make(map[string]int, len(list))
-	for i := range list {
-		if _, ok := at[list[i].SessionID]; !ok {
-			at[list[i].SessionID] = i
-		}
-	}
-	return at
+func (m *Machine) applyArchivedPatch(epoch *byte, manager string, p assistantwire.FleetArchivedPatch) (bool, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return sessioncache.ApplyArchivedPatch(&m.archived, &m.archivedAt, &m.archivedList, epoch, manager, p)
 }
-
-// archivedOnlyOf drops the archived rows unless manager told them: a list from another manager (the machine moved to
-// one that tells them in its list) has its own.
+func (m *Machine) lostArchivedPatch(epoch *byte, asked bool) {
+	m.mu.Lock()
+	m.archivedList.Lost(epoch, asked)
+	m.mu.Unlock()
+}
 func (m *Machine) archivedOnlyOf(manager string) {
 	m.mu.Lock()
 	if m.archivedBy != manager {
 		m.archived, m.archivedAt, m.archivedBy = nil, nil, ""
+		m.archivedList.Reset()
 	}
 	m.mu.Unlock()
 }
 
-// watcherJoined counts one more app subscribed to session id, watcherLeft one fewer. Neither tells the node: the
-// caller syncs the node's watch afterwards (syncWatch, syncUnwatch). An app's connection counts in its read loop, in
-// the order its messages came, and syncs from a goroutine: the node may take up to watchCallTimeout to answer, and
-// nothing else the app sends is read while its read loop waits (#5915). Counting cannot move to the goroutine
-// too: a leave that ran ahead of its join would find nothing to take away, and the join would then stay for good.
+// watcherJoined/watcherLeft count app subscriptions; caller syncs node watch asynchronously (#5915).
 func (m *Machine) watcherJoined(id string) {
 	m.mu.Lock()
 	m.watchers[id]++
@@ -474,39 +480,35 @@ func (m *Machine) watcherLeft(id string) {
 	if m.watchers[id] <= 0 {
 		delete(m.watchers, id)
 		delete(m.liveTools, id)
+		m.watchRetry.Cancel(id)
 	}
 	m.mu.Unlock()
 }
 
-// syncUnwatch syncs session id's watch after an app left it, not on that app's connection, which may be gone.
 func (m *Machine) syncUnwatch(id string) {
 	ctx, cancel := context.WithTimeout(context.Background(), watchCallTimeout)
 	defer cancel()
 	m.syncWatch(ctx, id)
 }
 
-// addWatcher is a join and its sync in one call, removeWatcher a leave and its sync: for a caller that may wait for
-// the node, which a connection's read loop may not (watcherJoined).
 func (m *Machine) addWatcher(ctx context.Context, id string) {
 	m.watcherJoined(id)
 	m.syncWatch(ctx, id)
 }
+func (m *Machine) removeWatcher(id string) { m.watcherLeft(id); m.syncUnwatch(id) }
 
-func (m *Machine) removeWatcher(id string) {
-	m.watcherLeft(id)
-	m.syncUnwatch(id)
-}
-
-// setSessionList keeps list as the sessions the node has now, and drops the highest item seq of those it no longer
-// lists that no app watches and the node was not told to watch: nothing will ask for their since_seq again. A
-// session it no longer lists whose last session.watch / session.unwatch failed (nodeWatchUnknown) and that no app
-// watches gets its unwatch sent again in the background, then its watch state goes (settleEnded).
+// setSessionList replaces the machine's session list and retires unsubscribed watch state.
 func (m *Machine) setSessionList(list []proto.Session) { m.setSessionListRaws(list, nil) }
 
 // setSessionListRaws is setSessionList of a list the manager's bytes were decoded into: raws[i] are the bytes list[i]
 // came in (proto.SessionListDecoder), by which a push tells which sessions' rows it can send again (encodeKept); nil
 // for a list that came another way.
 func (m *Machine) setSessionListRaws(list []proto.Session, raws []string) {
+	m.setSessionListState(list, raws, false)
+}
+
+func (m *Machine) setSessionListState(list []proto.Session, raws []string, incomplete bool) []proto.Session {
+	list = sessioncache.NormalizeLegacyOrigins(list)
 	var newDeletions []string
 	for _, row := range list {
 		if row.IsDeleted() && !m.conversationDeleted(row.SessionID) {
@@ -527,22 +529,18 @@ func (m *Machine) setSessionListRaws(list []proto.Session, raws []string) {
 			m.deletedConversations[row.SessionID] = row
 		}
 	}
+	if incomplete {
+		list, raws, m.archived, m.archivedAt = sessioncache.MergeIncompleteMachineLists(list, raws, m.sessions, m.archived, m.archivedAt)
+		m.archivedList.Reset()
+	}
 	if len(m.deletedConversations) > 0 {
 		list = m.overlayDeletedLocked(list)
 		raws = nil // A delayed row's original bytes must not bypass the tombstone.
 	}
 	m.sessions, m.listedOnce = list, true
-	m.raws, m.rawsOf = nil, keptList{}
-	if len(raws) == len(list) && len(list) > 0 {
-		byID := make(map[string]string, len(list))
-		for i, raw := range raws {
-			id := list[i].SessionID
-			if _, twice := byID[id]; twice {
-				raw = "" // named twice, which no manager does: encoded every time
-			}
-			byID[id] = raw
-		}
-		m.raws, m.rawsOf = byID, keptListOf(list)
+	m.raws, m.rawsOf = sessioncache.RawsByID(list, raws), keptList{}
+	if m.raws != nil {
+		m.rawsOf = keptListOf(list)
 	}
 	m.lastSeen = time.Now().UTC()
 	listed := make(map[string]bool, len(list))
@@ -573,6 +571,7 @@ func (m *Machine) setSessionListRaws(list []proto.Session, raws []string) {
 	for _, id := range unsettled {
 		go m.settleEnded(id)
 	}
+	return list
 }
 
 // keptList is a kept list as rawsOf names it: where its sessions are and how many. A list is never changed in place
@@ -709,32 +708,101 @@ func (m *Machine) dropWatchSlot(id string, slot *watchSlot) {
 //
 // A caller whose ctx ends while another call holds the turn gives up waiting: the holder looks at the count again
 // when its call is done and sends what changed meanwhile (syncWatchLocked), so no change is lost.
-func (m *Machine) syncWatch(ctx context.Context, id string) {
+func (m *Machine) syncWatch(ctx context.Context, id string) { _ = m.syncWatchErr(ctx, id) }
+
+func (m *Machine) syncWatchErr(ctx context.Context, id string) error {
 	unlock, ok := m.watchLock(ctx, id)
 	if !ok {
-		return
+		return ctx.Err()
 	}
 	defer unlock()
-	m.syncWatchLocked(ctx, id)
+	return m.syncWatchLocked(ctx, id)
+}
+
+func (m *Machine) syncWatchWithRetry(ctx context.Context, id string) {
+	retryable := func(err error) bool { return sessioncache.NodeUnavailable(err) && !errors.Is(err, errOffline) }
+	active := func() bool { return (m.hub == nil || !m.hub.stopping.Load()) && m.reachable() }
+	if err := m.syncWatchErr(ctx, id); !retryable(err) || !active() {
+		return
+	}
+	m.mu.Lock()
+	retry, p := m.watchers[id] > 0 && m.nodeWatch[id] == nodeWatchUnknown, m.peer
+	m.mu.Unlock()
+	if !retry {
+		return
+	}
+	var parent context.Context
+	if m.hub != nil {
+		parent = m.hub.deployCtx
+	}
+	var done <-chan struct{}
+	if p != nil {
+		done = p.Done()
+	}
+	m.watchRetry.Schedule(parent, id, done, func(rctx context.Context) bool {
+		if !active() {
+			return true
+		}
+		m.mu.Lock()
+		want := m.watchers[id] > 0 && m.nodeWatch[id] != nodeWatching
+		m.mu.Unlock()
+		if !want {
+			return true
+		}
+		rerr := m.syncWatchErr(rctx, id)
+		m.mu.Lock()
+		settled := m.watchers[id] == 0 || m.nodeWatch[id] == nodeWatching
+		m.mu.Unlock()
+		return settled || (rerr != nil && !retryable(rerr)) || !active()
+	})
+}
+
+func (m *Machine) recoverUnknownWatches() {
+	if m.hub != nil && m.hub.stopping.Load() {
+		return
+	}
+	m.mu.Lock()
+	var ids []string
+	for id, state := range m.nodeWatch {
+		if state == nodeWatchUnknown && m.watchers[id] > 0 {
+			ids = append(ids, id)
+		}
+	}
+	m.mu.Unlock()
+	for _, id := range ids {
+		ctx := context.Background()
+		if m.hub != nil && m.hub.deployCtx != nil {
+			ctx = m.hub.deployCtx
+		}
+		go m.syncWatchWithRetry(ctx, id)
+	}
+}
+
+func (m *Machine) backlogTip(cache *sessioncache.Cache, key sessioncache.Key, sid string) sessioncache.BacklogTip {
+	row, _ := m.session(sid)
+	m.mu.Lock()
+	seq, hist := m.lastSeq[sid], m.lastHistory[sid]
+	m.mu.Unlock()
+	return sessioncache.BuildBacklogTip(cache, key, seq, hist, row.Status, row.State, row.Rev)
 }
 
 // syncWatchLocked is syncWatch with session id's watchLock held. It sends calls until the node was told what the
 // subscriber count wants or a call fails (the next sync sends again then).
-func (m *Machine) syncWatchLocked(ctx context.Context, id string) {
+func (m *Machine) syncWatchLocked(ctx context.Context, id string) error {
 	for first := true; ; first = false {
 		if !first {
 			// A later round is for subscribers that came or went meanwhile, not for this caller's connection.
 			ctx = context.Background()
 		}
-		if !m.syncWatchOnce(ctx, id) {
-			return
+		if more, err := m.syncWatchOnce(ctx, id); !more {
+			return err
 		}
 	}
 }
 
 // syncWatchOnce sends the one call session id's watch needs now, if any, and records what it left. It reports whether
 // a call went out and succeeded (another may be needed: the count may have changed while it was on its way).
-func (m *Machine) syncWatchOnce(ctx context.Context, id string) bool {
+func (m *Machine) syncWatchOnce(ctx context.Context, id string) (bool, error) {
 	m.mu.Lock()
 	want := m.watchers[id] > 0
 	state := m.nodeWatch[id]
@@ -752,7 +820,7 @@ func (m *Machine) syncWatchOnce(ctx context.Context, id string) bool {
 		method, params = "session.unwatch", map[string]any{"session_id": id}
 		ctx = context.Background() // not the leaving app's connection
 	default:
-		return false
+		return false, nil
 	}
 	ctx, cancel := context.WithTimeout(ctx, watchCallTimeout)
 	defer cancel()
@@ -778,7 +846,7 @@ func (m *Machine) syncWatchOnce(ctx context.Context, id string) bool {
 		m.nodeWatch[id] = next
 	}
 	m.mu.Unlock()
-	return err == nil
+	return err == nil, err
 }
 
 // watchAgainFresh syncs session id's watch with a manager that is new: it watches nothing yet, whatever the old one
@@ -793,7 +861,7 @@ func (m *Machine) watchAgainFresh(ctx context.Context, id string) {
 	m.mu.Lock()
 	delete(m.nodeWatch, id)
 	m.mu.Unlock()
-	m.syncWatchLocked(ctx, id)
+	_ = m.syncWatchLocked(ctx, id)
 }
 
 func (m *Machine) onEvent(event string, params json.RawMessage) {
@@ -953,6 +1021,7 @@ func (m *Machine) onEvent(event string, params json.RawMessage) {
 			p["machine_id"] = m.cfg.ID
 			m.hub.broadcast(p)
 			if sid, _ := p["session_id"].(string); p["event"] == "Stop" {
+				m.hub.ttft.Completed(m.cfg.ID, sid)
 				m.hub.agentTurnEnded(m.cfg.ID, sid) // the extensions' agent.changed (agent_changed.go)
 			}
 		}
@@ -961,8 +1030,10 @@ func (m *Machine) onEvent(event string, params json.RawMessage) {
 
 // onRequest answers what is the hub's of a node's requests (devices.request): personad notify on the machine. The
 // interactions, the MCP tools and assistant.lark are the manager's (assistant/fleet.go).
-func (m *Machine) onRequest(_ context.Context, method string, params json.RawMessage) (any, error) {
+func (m *Machine) onRequest(ctx context.Context, method string, params json.RawMessage) (any, error) {
 	switch method {
+	case "session.model_input":
+		return clientop.RecordModelInput(ctx, m.hub.store, m.cfg.ID, params)
 	case "notify": // personad notify on this machine (node/scriptcli.go)
 		return m.scriptNotify(params)
 	case assistantwire.MethodViewCheck:

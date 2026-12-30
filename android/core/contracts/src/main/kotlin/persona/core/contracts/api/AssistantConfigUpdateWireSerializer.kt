@@ -47,6 +47,7 @@ internal data class AssistantConfigUpdateConversationGroup(
 @Serializable
 internal data class AssistantConfigUpdatePermissionsGroup(
     @SerialName("default_permission_mode") val defaultPermissionMode: String? = null,
+    @SerialName("permission_tier") val permissionTier: PermissionTier? = null,
     @SerialName("agent_card_supervision") val agentCardSupervision: String? = null,
     @SerialName("agent_cards_to_owner") val agentCardsToOwner: Boolean? = null,
     @SerialName("owner_reply_approval") val ownerReplyApproval: Boolean? = null,
@@ -81,8 +82,6 @@ internal data class AssistantConfigUpdateOrchestrationPromptsGroup(
 
 @Serializable
 internal data class AssistantConfigUpdateKernelHighlightsGroup(
-    @SerialName("tasks_kernel") val tasksKernel: FieldUpdate<Boolean>? = null,
-    @SerialName("expected_tasks_kernel") val expectedTasksKernel: Boolean? = null,
     @SerialName("timeline_highlights") val timelineHighlights: Boolean? = null,
     @SerialName("expected_timeline_highlights") val expectedTimelineHighlights: Boolean? = null,
     @SerialName("agents_highlights") val agentsHighlights: Boolean? = null,
@@ -125,6 +124,7 @@ internal data class AssistantConfigUpdateLifecycleCompactGroup(
     @SerialName("cache_keepalive_minutes") val cacheKeepaliveMinutes: Int? = null,
     @SerialName("cache_keepalive_max") val cacheKeepaliveMax: Int? = null,
     @SerialName("task_workspace_preference") val taskWorkspacePreference: String? = null,
+    @SerialName("agent_reply_wake_default") val agentReplyWakeDefault: String? = null,
     @SerialName("fold_routine_relay_replies") val foldRoutineRelayReplies: Boolean? = null,
     @SerialName("agent_tasks") val agentTasks: Boolean? = null,
     @SerialName("inbox_signals") val inboxSignals: Boolean? = null,
@@ -281,6 +281,7 @@ object AssistantConfigUpdateSerializer : KSerializer<AssistantConfigUpdate> {
 
     private fun AssistantConfigUpdate.toPermissionsGroup(): AssistantConfigUpdatePermissionsGroup = AssistantConfigUpdatePermissionsGroup(
         defaultPermissionMode = this.defaultPermissionMode,
+        permissionTier = this.permissionTier,
         agentCardSupervision = this.agentCardSupervision,
         agentCardsToOwner = this.agentCardsToOwner,
         ownerReplyApproval = this.ownerReplyApproval,
@@ -312,8 +313,6 @@ object AssistantConfigUpdateSerializer : KSerializer<AssistantConfigUpdate> {
     )
 
     private fun AssistantConfigUpdate.toKernelHighlightsGroup(): AssistantConfigUpdateKernelHighlightsGroup = AssistantConfigUpdateKernelHighlightsGroup(
-        tasksKernel = this.tasksKernel,
-        expectedTasksKernel = this.expectedTasksKernel,
         timelineHighlights = this.timelineHighlights,
         expectedTimelineHighlights = this.expectedTimelineHighlights,
         agentsHighlights = this.agentsHighlights,
@@ -353,6 +352,7 @@ object AssistantConfigUpdateSerializer : KSerializer<AssistantConfigUpdate> {
         cacheKeepaliveMinutes = this.cacheKeepaliveMinutes,
         cacheKeepaliveMax = this.cacheKeepaliveMax,
         taskWorkspacePreference = this.taskWorkspacePreference,
+        agentReplyWakeDefault = this.agentReplyWakeDefault,
         foldRoutineRelayReplies = this.foldRoutineRelayReplies,
         agentTasks = this.agentTasks,
         inboxSignals = this.inboxSignals,
@@ -390,6 +390,7 @@ object AssistantConfigUpdateSerializer : KSerializer<AssistantConfigUpdate> {
         mainSupervisesOwnTasks = conversation.mainSupervisesOwnTasks,
         closeEndedTerminals = conversation.closeEndedTerminals,
         defaultPermissionMode = permissions.defaultPermissionMode,
+        permissionTier = permissions.permissionTier,
         agentCardSupervision = permissions.agentCardSupervision,
         agentCardsToOwner = permissions.agentCardsToOwner,
         ownerReplyApproval = permissions.ownerReplyApproval,
@@ -412,8 +413,6 @@ object AssistantConfigUpdateSerializer : KSerializer<AssistantConfigUpdate> {
         scheduleConclusionRelay = orchestrationPrompts.scheduleConclusionRelay,
         scheduleLauncherFallback = orchestrationPrompts.scheduleLauncherFallback,
         confirmAutonomous = orchestrationPrompts.confirmAutonomous,
-        tasksKernel = kernelHighlights.tasksKernel,
-        expectedTasksKernel = kernelHighlights.expectedTasksKernel,
         timelineHighlights = kernelHighlights.timelineHighlights,
         expectedTimelineHighlights = kernelHighlights.expectedTimelineHighlights,
         agentsHighlights = kernelHighlights.agentsHighlights,
@@ -444,6 +443,7 @@ object AssistantConfigUpdateSerializer : KSerializer<AssistantConfigUpdate> {
         cacheKeepaliveMinutes = lifecycleCompact.cacheKeepaliveMinutes,
         cacheKeepaliveMax = lifecycleCompact.cacheKeepaliveMax,
         taskWorkspacePreference = lifecycleCompact.taskWorkspacePreference,
+        agentReplyWakeDefault = lifecycleCompact.agentReplyWakeDefault,
         foldRoutineRelayReplies = lifecycleCompact.foldRoutineRelayReplies,
         agentTasks = lifecycleCompact.agentTasks,
         inboxSignals = lifecycleCompact.inboxSignals,

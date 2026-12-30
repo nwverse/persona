@@ -6,23 +6,41 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"reflect"
 	"sort"
+	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/callerror"
+	"github.com/nwverse/persona/server/internal/assistant/safetyrefusal"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/modelretry/httpstatus"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/textfmt"
 	"github.com/nwverse/persona/server/internal/transcript"
+	"github.com/nwverse/persona/server/internal/turnerr"
 )
 
 const (
 	turnResumeScanEvery = 15 * time.Second
 	turnResumeMinAge    = 8 * time.Second
-	turnResumeClaimTTL  = 2 * time.Minute
-	turnResumeBatch     = 50
+	// turnResumeMaxIdle bounds how long before the manager started the turn may have
+	// last been active and still count as interrupted by the restart.
+	turnResumeMaxIdle = 30 * time.Minute
+	// turnResumeNoticeAge is how long after its last activity a turn may still get a notice
+	// or a continuation. Without it, the first scan after an upgrade would leave a notice in
+	// every old conversation with an unfinished turn.
+	turnResumeNoticeAge = 24 * time.Hour
+	// turnResumeInputGrace is how long an accepted input may be missing from the
+	// transcript after a restart. It can still be queued for another delivery.
+	turnResumeInputGrace = 3 * time.Minute
+	turnResumeClaimTTL   = 2 * time.Minute
+	turnResumeBatch      = 50
 	// turnResumeStallAfterGone is how long a process-gone continuation with no
 	// final answer is observed before it is handed to manual recovery. The clock
 	// only starts once assistant.execution says the runtime is no longer live;
@@ -42,6 +60,16 @@ func continuationProcessLive(state string) bool {
 	}
 }
 
+// ProcessRunning tells whether the node knows a process to be running for the conversation,
+// at work or not. Anything it cannot say for sure is no.
+func ProcessRunning(h Host) func(ctx context.Context, machine, session string) bool {
+	return func(ctx context.Context, machine, session string) bool {
+		raw, err := h.ReadOnlyPhysical(ctx, machine, "assistant.execution", map[string]any{"session_id": session})
+		var execution proto.AssistantExecution
+		return err == nil && json.Unmarshal(raw, &execution) == nil && execution.State == proto.ExecutionRunning
+	}
+}
+
 // resumeStallManual decides whether a resuming row whose transcript still has
 // no final answer may be handed to manual recovery. A live or unclassifiable
 // process is never stalled by the clock; only a gone process after the grace
@@ -56,11 +84,10 @@ func resumeStallManual(executionState string, sinceUpdate time.Duration) bool {
 // turnResumeLoop is active-only and deliberately slow: a live model request is
 // reported running by assistant.execution and is never claimed. The durable
 // ledger prevents overlapping managers from sending the same continuation.
-func (c *Component) Loop(ctx context.Context) {
+func (c *Component) Loop(ctx context.Context, started time.Time) {
 	if c.ledger() == nil {
 		return
 	}
-	started := time.Now()
 	timer := time.NewTimer(0)
 	defer timer.Stop()
 	for {
@@ -81,32 +108,37 @@ func (c *Component) Sweep(ctx context.Context, started time.Time) {
 	if ledger == nil || ctx.Err() != nil {
 		return
 	}
-	rows, err := ledger.RecoverableTurns(ctx, "", "", turnResumeBatch)
+	// This startup worker only recovers inputs admitted by an earlier manager
+	// incarnation. A normal empty answer from the current process belongs to
+	// the existing missing-reply path, not a restart recovery.
+	rows, err := ledger.InterruptedTurns(ctx, started, c.scanned, turnResumeBatch)
 	if err != nil {
 		c.host.Logf("turn resume: scan: %v", err)
 		return
 	}
-	for i := range rows {
+	// Rows that cannot be judged yet stay open. The next sweep starts behind them, and
+	// wraps around after the last page, so they never keep later rows out of the batch.
+	c.scanned = db.TurnExecution{}
+	if len(rows) == turnResumeBatch {
+		c.scanned = rows[len(rows)-1]
+	}
+	now := time.Now()
+	for _, t := range rows {
 		if ctx.Err() != nil {
 			return
 		}
-		t := rows[i]
-		// This startup worker only recovers inputs admitted by an earlier manager
-		// incarnation. A normal empty answer from the current process belongs to
-		// the existing missing-reply path, not a restart recovery.
-		if t.CreatedAt.After(started) {
+		if now.Sub(t.UpdatedAt) < turnResumeMinAge {
 			continue
 		}
-		if time.Since(t.UpdatedAt) < turnResumeMinAge {
-			continue
-		}
-		c.RecoverOne(ctx, t)
+		c.reconcile(ctx, t, nil, started, false)
 	}
 }
 
 type turnResumePage struct {
-	Items   []proto.Item `json:"items"`
-	HasMore bool         `json:"has_more"`
+	History    string       `json:"history"`
+	NextBefore int          `json:"next_before_seq"`
+	Items      []proto.Item `json:"items"`
+	HasMore    bool         `json:"has_more"`
 }
 
 // turnResumeScopePages bounds how many exchange pages the recovery reads to find the owner's
@@ -114,28 +146,46 @@ type turnResumePage struct {
 // were inserted after the kill.
 const turnResumeScopePages = 6
 
-// fetchTurnResumeScope reads exchange pages from the tail until the owner's delivery id (or its
-// hash-verified text) is in scope or the page history is exhausted. A single turns:1 page can be
-// entirely an inserted supervisor round and hide the interrupted owner turn.
-func (c *Component) fetchScope(ctx context.Context, machineID, physicalSession string) ([]proto.Item, bool, bool) {
+func (c *Component) readResumePage(ctx context.Context, machineID, session string, before int) (turnResumePage, bool) {
+	params := map[string]any{
+		"session_id": session, "turns": 3, "lazy_images": true, "fold_work": false,
+	}
+	if before > 0 {
+		params["before_seq"] = before
+	}
+	raw, err := c.host.ReadOnlyPhysical(ctx, machineID, assistantwire.DeviceSessionItems, params)
+	var page turnResumePage
+	if err != nil || json.Unmarshal(raw, &page) != nil || page.Items == nil {
+		return turnResumePage{}, false
+	}
+	return page, true
+}
+
+// fetchScope keeps a contiguous suffix. The second result marks a window
+// that ran out of pages before finding an exact delivery ID.
+func (c *Component) fetchScope(ctx context.Context, machineID, physicalSession, inputID string) ([]proto.Item, bool, bool) {
 	var merged []proto.Item
 	seenID := map[string]bool{}
 	beforeSeq := 0
-	for range turnResumeScopePages {
-		params := map[string]any{
-			"session_id": physicalSession, "turns": 3, "lazy_images": true, "fold_work": false,
-		}
-		if beforeSeq > 0 {
-			params["before_seq"] = beforeSeq
-		}
-		raw, err := c.host.ReadOnlyPhysical(ctx, machineID, assistantwire.DeviceSessionItems, params)
-		if err != nil {
+	var tail turnResumePage
+	gap := false
+	for remaining := turnResumeScopePages; remaining > 0; remaining-- {
+		page, ok := c.readResumePage(ctx, machineID, physicalSession, beforeSeq)
+		if !ok {
 			return nil, false, false
 		}
-		var page turnResumePage
-		if json.Unmarshal(raw, &page) != nil || len(page.Items) == 0 {
-			return nil, false, false
+		if beforeSeq == 0 {
+			tail = page
+		} else if page.History != tail.History {
+			// A rewrite can replace the answer at the same sequence. Restart
+			// from the tail within the original read budget.
+			merged = nil
+			clear(seenID)
+			beforeSeq = 0
+			gap = false
+			continue
 		}
+		foundInput := false
 		for _, it := range page.Items {
 			key := it.ID
 			if key == "" {
@@ -146,143 +196,316 @@ func (c *Component) fetchScope(ctx context.Context, machineID, physicalSession s
 			}
 			seenID[key] = true
 			merged = append(merged, it)
+			foundInput = foundInput || inputID != "" && it.ClientMsgID == inputID && it.Role == "user" &&
+				(it.Kind == proto.KindText || it.Kind == proto.KindImage)
 		}
-		if !page.HasMore {
-			sort.SliceStable(merged, func(i, j int) bool { return merged[i].Seq < merged[j].Seq })
-			return merged, false, true
+		next := page.NextBefore
+		if len(page.Items) > 0 {
+			next = page.Items[0].Seq
+		} else if page.HasMore {
+			// An empty bounded page can skip an oversized line, even an answer.
+			gap = true
 		}
-		oldest := page.Items[0].Seq
-		if oldest <= 0 || (beforeSeq > 0 && oldest >= beforeSeq) {
-			sort.SliceStable(merged, func(i, j int) bool { return merged[i].Seq < merged[j].Seq })
-			return merged, true, true
+		more := !foundInput && page.HasMore
+		if more && (next <= 0 || beforeSeq > 0 && next >= beforeSeq) {
+			break
 		}
-		beforeSeq = oldest
+		// Reserve the final request for a tail check on unversioned nodes.
+		legacy := tail.History == "" && !gap
+		if more && remaining > 1 && !(legacy && remaining == 2) {
+			beforeSeq = next
+			continue
+		}
+		if gap {
+			break
+		}
+		if legacy && beforeSeq > 0 {
+			if remaining == 1 {
+				break
+			}
+			current, ok := c.readResumePage(ctx, machineID, physicalSession, 0)
+			if !ok || !reflect.DeepEqual(current, tail) {
+				break
+			}
+		}
+		sort.SliceStable(merged, func(i, j int) bool { return merged[i].Seq < merged[j].Seq })
+		return merged, more, true
 	}
-	sort.SliceStable(merged, func(i, j int) bool { return merged[i].Seq < merged[j].Seq })
-	return merged, true, true
+	return nil, false, false
 }
 
 func (c *Component) RecoverOne(ctx context.Context, t db.TurnExecution) {
-	ledger := c.ledger()
-	if ledger == nil {
+	c.reconcile(ctx, t, nil, time.Now(), false)
+}
+
+// reconcile settles or continues one unfinished turn. end is the session whose end event
+// asked for it, nil for a scan by the manager that started at started.
+func (c *Component) reconcile(ctx context.Context, t db.TurnExecution, end *proto.Session, started time.Time, answerOnly bool) {
+	endEvent := end != nil
+	if c.conversationDisabled != nil && c.conversationDisabled(ctx, t.Machine, t.Session) {
 		return
 	}
-	st := c.logicalStore()
-	if st == nil {
+	ledger, st := c.ledger(), c.logicalStore()
+	if ledger == nil || st == nil {
 		return
 	}
 	conv, err := st.LogicalConversation(ctx, t.Machine, t.Session)
-	if err != nil || conv == nil || conv.Deleted || conv.Epoch != t.Epoch {
-		return
-	}
-	if ownerGen, stopGen, latest, cerr := ledger.ConversationTurnControls(ctx, t.Machine, t.Session); cerr == nil {
-		if latest != t.ClientMsgID || ownerGen != t.OwnerGeneration {
-			_, _ = ledger.FinishTurnExecution(ctx, t.Machine, t.Session, t.ClientMsgID, t.ClaimToken, db.TurnCancelled, db.TurnClaimNewInput)
-			return
-		}
-		if stopGen != t.StopGeneration {
-			_, _ = ledger.FinishTurnExecution(ctx, t.Machine, t.Session, t.ClientMsgID, t.ClaimToken, db.TurnCancelled, db.TurnClaimStop)
-			return
-		}
-	} else {
+	if err != nil || conv == nil || conv.Deleted {
 		return
 	}
 	active, ok := conv.Active()
-	if !ok || active.ID != t.SegmentID || active.MachineID != t.SegmentMachine || active.SessionID != t.SegmentSession {
-		_, _ = ledger.FinishTurnExecution(ctx, t.Machine, t.Session, t.ClientMsgID, t.ClaimToken, db.TurnCancelled, db.TurnClaimEpoch)
+	if !ok || conv.Epoch != t.Epoch || active.ID != t.SegmentID || active.MachineID != t.SegmentMachine || active.SessionID != t.SegmentSession {
+		c.finish(ctx, t, db.TurnCancelled, db.TurnClaimEpoch)
 		return
 	}
-	notifyChannel := !transcript.IsSystemTurnID(t.ClientMsgID)
-	if len(t.ConfigFingerprint) == 32 && string(t.ConfigFingerprint) != string(turnConfigFingerprint(conv)) {
-		c.manual(ctx, t, "execution configuration changed since the interrupted turn", notifyChannel)
+	ownerGen, stopGen, latest, err := ledger.ConversationTurnControls(ctx, t.Machine, t.Session)
+	if err != nil {
 		return
 	}
-	if proto.AssistantEngineKind(active.Engine) == "" && proto.AssistantEngineKind(active.Launcher) == "" {
-		c.manual(ctx, t, "unsupported assistant engine", notifyChannel)
+	if latest != t.ClientMsgID || ownerGen != t.OwnerGeneration {
+		c.finish(ctx, t, db.TurnCancelled, db.TurnClaimNewInput)
+		return
+	}
+	if stopGen != t.StopGeneration {
+		c.finish(ctx, t, db.TurnCancelled, db.TurnClaimStop)
+		return
+	}
+	failure, failureKind := "", "" // the error the conversation rests with, unless the restart itself stopped it
+	row, listed := c.host.HistorySession(ctx, active.MachineID, active.SessionID)
+	cause := proto.StopUnknown
+	if listed {
+		if row.IsDeleted() {
+			return
+		}
+		if row.Capabilities != nil {
+			cause = row.Capabilities.StopCause
+		}
+	}
+	// An end event can precede the history update. Neither source may
+	// override an explicit stop in the other.
+	if endEvent && end.Capabilities != nil && !cause.UserStopped() && end.Capabilities.StopCause != proto.StopUnknown {
+		cause = end.Capabilities.StopCause
+	}
+	if cause.UserStopped() {
+		c.finish(ctx, t, db.TurnCancelled, db.TurnClaimStop)
 		return
 	}
 	var execution proto.AssistantExecution
-	raw, err := c.host.ReadOnlyPhysical(ctx, active.MachineID, "assistant.execution", map[string]any{"session_id": active.SessionID})
-	if err != nil || json.Unmarshal(raw, &execution) != nil {
-		return // unknown liveness: do not start a second runtime
-	}
-	if t.State != db.TurnResuming {
-		switch execution.State {
-		case proto.ExecutionRunning, proto.ExecutionStarting, proto.ExecutionUnknown:
-			return
-		case proto.ExecutionOffline:
-			if execution.Source == "runtime" {
-				return // runtime companion (e.g. AGY) is still reconnecting; wait for next scan without burning budget
-			}
-		case proto.ExecutionStopped:
-		default:
+	if !endEvent {
+		raw, err := c.host.ReadOnlyPhysical(ctx, active.MachineID, "assistant.execution", map[string]any{"session_id": active.SessionID})
+		if err != nil || json.Unmarshal(raw, &execution) != nil || continuationProcessLive(execution.State) {
 			return
 		}
+		if execution.State != proto.ExecutionStopped && (execution.State != proto.ExecutionOffline ||
+			execution.Source == "runtime" && !execution.RuntimeConnected) {
+			return
+		}
+		// The startup sweep can run before the first refreshed history list.
+		if execution.StopCause.UserStopped() {
+			c.finish(ctx, t, db.TurnCancelled, db.TurnClaimStop)
+			return
+		}
+		if execution.StopCause != proto.StopUnknown {
+			cause = execution.StopCause
+		}
 	}
-	pageItems, hasMore, pageOK := c.fetchScope(ctx, active.MachineID, active.SessionID)
+	if !endEvent && t.State == db.TurnResuming {
+		// A cached stop may refer to the original turn. Native execution reads
+		// the current stop record, cleared on input. An external runtime must
+		// identify the interrupted input, even if its row says "restart".
+		cause = execution.StopCause
+		if execution.Source != "native" {
+			cause = proto.StopUnknown
+			if execution.Source == "runtime" && execution.RuntimeConnected && execution.State == proto.ExecutionStopped &&
+				listed && row.Capabilities != nil && (row.Capabilities.StopCause == proto.StopUnknown || row.Capabilities.StopCause == proto.StopRestart) &&
+				(execution.StopCause == proto.StopUnknown || execution.StopCause == proto.StopRestart) &&
+				row.Capabilities.RestartInputHash == fmt.Sprintf("%x", sha256.Sum256([]byte(transcript.AutoResumeClientIDPrefix+t.ClaimToken))) {
+				cause = proto.StopRestart
+			}
+		}
+	}
+	if listed && cause != proto.StopRestart {
+		failure, failureKind = turnerr.LatestTurnError(row)
+	}
+	pageItems, limited, pageOK := c.fetchScope(ctx, active.MachineID, active.SessionID, strings.TrimPrefix(t.ClientMsgID, transcript.SystemTurnClientIDPrefix))
+	if limited {
+		pageItems, pageOK = transcript.ResumeWindow(pageItems, t.ClientMsgID, t.OwnerTextHash, t.CreatedAt)
+	}
 	if !pageOK {
+		if !endEvent && !answerOnly && execution.State == proto.ExecutionStopped {
+			c.awaitHistory(ctx, t, nil)
+		}
 		return
+	}
+	// Only a new session can have received the owner input before registration.
+	var admission []time.Time
+	if !t.FirstOwnerInput {
+		admission = []time.Time{t.CreatedAt}
 	}
 	assess := func(items []proto.Item) (transcript.TurnResumeBoundary, transcript.TurnResumeReason) {
 		if t.State == db.TurnResuming {
-			return transcript.AssessTurnResumeSettled(items, t.ClientMsgID, int(t.CheckpointSeq), t.OwnerTextHash)
+			previous := t.ResumeClaims() - 1
+			if t.Reason == db.TurnResumeLastTry {
+				previous-- // the refused first dispatch left no prompt
+			}
+			return transcript.AssessClaimedContinuation(items, t.ClientMsgID, int(t.CheckpointSeq), t.OwnerTextHash, transcript.AutoResumeClientIDPrefix+t.ClaimToken, cause, previous, admission...)
 		}
-		return transcript.AssessTurnResume(items, hasMore, t.ClientMsgID, t.OwnerTextHash)
+		// An ordinary missing-reply prompt before restart belongs to the
+		// same owner input. System turns require a fresh opening.
+		settled := !transcript.IsSystemTurnID(t.ClientMsgID)
+		return transcript.AssessTurnResumeWithCause(items, t.ClientMsgID, t.OwnerTextHash, cause, settled, admission...)
 	}
 	boundary, reason := assess(pageItems)
-	if reason == transcript.TurnResumeNoOwner && len(t.OwnerTextHash) == 32 && c.hydrateTruncatedUserItems(ctx, active.MachineID, active.SessionID, pageItems) {
+	if len(pageItems) == 0 && t.State != db.TurnResuming {
+		// A successful empty history has no input yet, not a truncated turn.
+		reason = transcript.TurnResumeNoOwner
+	}
+	if reason == transcript.TurnResumeNoOwner && len(t.OwnerTextHash) == 32 && c.hydrateTruncatedUserItems(ctx, active.MachineID, active.SessionID, pageItems, !transcript.IsSystemTurnID(t.ClientMsgID)) {
 		boundary, reason = assess(pageItems)
+	}
+	if answerOnly && reason != transcript.TurnResumeAlreadyAnswered {
+		return
+	}
+	if endEvent && reason == transcript.TurnResumeStopped && cause == proto.StopUnknown {
+		// A done or idle row lists no stop cause, so the first list after a restart cannot tell the restart from a
+		// stop. The node's own record can. A restart, or no answer yet, is left to the startup sweep.
+		raw, err := c.host.ReadOnlyPhysical(ctx, active.MachineID, "assistant.execution", map[string]any{"session_id": active.SessionID})
+		if err != nil || json.Unmarshal(raw, &execution) != nil || execution.State == proto.ExecutionUnknown || execution.StopCause == proto.StopRestart {
+			return
+		}
 	}
 	switch reason {
 	case transcript.TurnResumeAlreadyAnswered:
-		_, _ = ledger.FinishTurnExecution(ctx, t.Machine, t.Session, t.ClientMsgID, t.ClaimToken, db.TurnDone, "final answer observed")
+		c.finish(ctx, t, db.TurnDone, "final answer observed")
 		return
-	case transcript.TurnResumeNewInput:
-		_, _ = ledger.FinishTurnExecution(ctx, t.Machine, t.Session, t.ClientMsgID, "", db.TurnCancelled, string(reason))
+	case transcript.TurnResumeNewInput, transcript.TurnResumeStopped:
+		c.finish(ctx, t, db.TurnCancelled, reason)
 		return
-	case transcript.TurnResumeEligible:
-		if t.State == db.TurnResuming {
-			// A large-context continuation can stay in one model request for many
-			// minutes. The stall bound only applies once the node no longer owns a
-			// live process; a running/starting continuation is left for the turn-end
-			// settlement and the next scan.
-			if resumeStallManual(execution.State, time.Since(t.UpdatedAt)) {
-				// The ordinary continuation was already sent and the channel read
-				// layer spans it as the same turn; its watcher settles the topic.
-				c.manual(ctx, t, "continuation ended without a final answer", false)
+	}
+	if t.State == db.TurnResuming {
+		// An end event for the original turn can race with a claim that is
+		// about to send. Only the exact continuation's own end can settle early.
+		if boundary.ContinuationEnded() && transcript.TurnReachedUser(boundary.LaterItems(pageItems)) {
+			c.finish(ctx, t, db.TurnDone, "the continuation reached the owner")
+			return
+		}
+		if boundary.ContinuationEnded() && !boundary.ContinuationInterrupted() {
+			c.manual(ctx, t, "continuation ended without a final answer", boundary.OwnerItemID())
+			return
+		}
+		if endEvent {
+			return
+		}
+		restart := reason == transcript.TurnResumeEligible && boundary.ContinuationInterrupted() && t.ClaimToken != "" && t.UpdatedAt.Before(started) &&
+			!row.TurnErrorAfterWork && row.PendingInteractions == 0 && row.State != proto.StateNeedsYou
+		if !restart {
+			claimExpired := t.ClaimExpiresAt != nil && time.Now().After(*t.ClaimExpiresAt)
+			if (claimExpired || boundary.ContinuationSeen()) && resumeStallManual(execution.State, time.Since(t.UpdatedAt)) &&
+				!c.abandoned(ctx, t, lastActivity(t, boundary)) {
+				c.manual(ctx, t, "continuation ended without a final answer", boundary.OwnerItemID())
 			}
 			return
 		}
-	case transcript.TurnResumeStopped:
-		// The owner stopped the turn; the channel watcher sends the stop ending.
-		c.manual(ctx, t, string(reason), false)
-		return
-	case transcript.TurnResumeUnsafeTool,
-		transcript.TurnResumeNoOwner, transcript.TurnResumeBadBoundary:
-		c.manual(ctx, t, string(reason), notifyChannel)
-		return
-	default:
-		return // truncated/cut page or an unclassified state: retry on the next scan, do not burn the budget
+		if t.ResumeClaims() >= db.MaxResumeClaims {
+			c.manual(ctx, t, db.TurnClaimBudget, boundary.OwnerItemID())
+			return
+		}
 	}
-	if boundary.LastItemID() == "" || boundary.LastSeq() <= 0 {
-		c.manual(ctx, t, "missing checkpoint identity", notifyChannel)
+	if endEvent {
+		// A stop during teardown leaves the row for startup, as does a synthetic no-output
+		// or stopped error. Only the startup sweep can dispatch.
+		if reason != transcript.TurnResumeEligible || ctx.Err() != nil || cause == proto.StopRestart {
+			return
+		}
+		switch {
+		case end.TurnError == "" && end.Status != proto.StatusInterrupted && end.Status != proto.StatusOffline &&
+			transcript.TurnReachedUser(boundary.OwnerItems(pageItems)):
+			c.finish(ctx, t, db.TurnDone, "the turn reached the owner")
+		case restsWithFailure(boundary, end.TurnError, end.TurnErrorKind):
+			// The session's error must belong to this owner turn.
+			c.finish(ctx, t, db.TurnNeedsManual, failedTurn)
+		}
 		return
 	}
-	publicLastItemID := active.ItemID(boundary.LastItemID())
-	ref := fmt.Sprintf("%s#%d", publicLastItemID, boundary.LastSeq())
-	changed, err := ledger.MarkTurnCheckpoint(ctx, t, int64(boundary.LastSeq()), ref, db.TurnRecoverable, "")
-	if err != nil || !changed {
+	if reason == transcript.TurnResumeNoOwner {
+		if execution.State == proto.ExecutionOffline {
+			return
+		}
+		if t.Reason == db.TurnResumeRefused || t.HistoryWaitAt != nil {
+			c.awaitHistory(ctx, t, pageItems)
+			return
+		}
+		c.awaitInput(ctx, t, pageItems)
 		return
 	}
-	t.CheckpointSeq, t.CheckpointRef, t.State = int64(boundary.LastSeq()), ref, db.TurnRecoverable
-	ownerGen, stopGen, latest, err := ledger.ConversationTurnControls(ctx, t.Machine, t.Session)
-	if err != nil || latest != t.ClientMsgID {
+	if t.State != db.TurnResuming && reason == transcript.TurnResumeEligible && transcript.LastCallReachedUser(boundary.OwnerItems(pageItems)) {
+		c.finish(ctx, t, db.TurnDone, "the turn reached the owner")
 		return
+	}
+	if reason == transcript.TurnResumeEligible && boundary.FailedBefore() {
+		if !listed { // its row tells whether the conversation still rests with that error
+			c.abandoned(ctx, t, lastActivity(t, boundary))
+			return
+		}
+		if restsWithFailure(boundary, failure, failureKind) {
+			// The conversation still rests with the error of the turn that the message had joined. It is taken care of
+			// like any failed turn: a passing one is continued, the rest waits for the owner. A message that the
+			// runtime had gone on to when the restart killed it is continued below.
+			c.finish(ctx, t, db.TurnNeedsManual, failedTurn)
+			return
+		}
+	}
+	if reason == transcript.TurnResumeEligible && boundary.FailedAfterAnswer() {
+		// The answer and the error are both in the chat. A continuation has every tool and would
+		// answer again, so this settles as an end event settles a failed turn.
+		c.finish(ctx, t, db.TurnNeedsManual, failedTurn)
+		return
+	}
+	// Judge the interruption by the turn's own last activity: a long turn can have been
+	// admitted hours before the restart that killed it.
+	lastActive := lastActivity(t, boundary)
+	if c.abandoned(ctx, t, lastActive) {
+		return
+	}
+	if started.Sub(lastActive) > turnResumeMaxIdle {
+		c.manual(ctx, t, idleTurn, boundary.OwnerItemID())
+		return
+	}
+	if reason == transcript.TurnResumeEligible {
+		reason = c.resumeBlocker(ctx, t, conv, pageItems, boundary)
+	}
+	if reason != transcript.TurnResumeEligible {
+		c.manual(ctx, t, reason, boundary.OwnerItemID())
+		return
+	}
+	if c.replyAttempted != nil {
+		attempted, err := c.replyAttempted(ctx, t)
+		if err != nil {
+			return
+		}
+		if attempted {
+			c.manual(ctx, t, db.TurnClaimBudget, boundary.OwnerItemID())
+			return
+		}
+	}
+	if t.State != db.TurnResuming {
+		publicLastItemID := active.ItemID(boundary.LastItemID())
+		ref := fmt.Sprintf("%s#%d", publicLastItemID, boundary.LastSeq())
+		kept := "" // only a refused first attempt matters to the claim below
+		if t.Reason == db.TurnResumeRefused {
+			kept = t.Reason
+		}
+		changed, err := ledger.MarkTurnCheckpoint(ctx, t, int64(boundary.LastSeq()), ref, db.TurnRecoverable, kept)
+		if err != nil || !changed {
+			return
+		}
+		t.CheckpointSeq, t.CheckpointRef, t.State = int64(boundary.LastSeq()), ref, db.TurnRecoverable
 	}
 	fence := db.TurnResumeFence{
 		Machine: t.Machine, Session: t.Session, ClientMsgID: t.ClientMsgID,
-		Epoch: t.Epoch, SegmentID: t.SegmentID, SegmentMachine: t.SegmentMachine, SegmentSession: t.SegmentSession, OwnerGeneration: ownerGen,
-		StopGeneration: stopGen, CheckpointSeq: t.CheckpointSeq, CheckpointRef: ref,
+		Epoch: t.Epoch, SegmentID: t.SegmentID, SegmentMachine: t.SegmentMachine, SegmentSession: t.SegmentSession, OwnerGeneration: t.OwnerGeneration,
+		StopGeneration: t.StopGeneration, CheckpointSeq: t.CheckpointSeq, CheckpointRef: t.CheckpointRef,
+		PreviousClaimToken: t.ClaimToken,
 	}
 	token := randomTurnToken()
 	claim, err := ledger.ClaimTurnResume(ctx, fence, token, turnResumeClaimTTL)
@@ -331,104 +554,318 @@ func (c *Component) RecoverOne(ctx context.Context, t db.TurnExecution) {
 	}
 	callErr := c.host.Call(ctx, t.Machine, assistantwire.DeviceSessionSendOnce, params, nil)
 	if callErr != nil {
-		// An uncertain transport error may still have reached the node. The claim
-		// is never retried automatically; terminal reconciliation decides whether
-		// the continuation produced an answer.
 		c.host.Logf("turn resume %s: continuation send failed: %v", shortID(t.Session), callErr)
+		t.State, t.ClaimToken = db.TurnResuming, token
+		c.sendRefused(ctx, t, boundary.OwnerItemID(), callErr)
 		return
 	}
-	c.host.Logf("turn resume %s: sent one tooled continuation after %d verified tool calls", shortID(t.Session), boundary.ToolCalls())
+	c.host.Logf("turn resume %s: sent one tooled continuation after %d verified tool calls", shortID(t.Session), boundary.ToolCalls()-len(boundary.DanglingCalls()))
 }
 
-func (c *Component) SettleLedger(ctx context.Context, machine, physicalSession string, failed bool) {
+// sendRefused decides what follows a failed send of the claimed continuation. Only an answer
+// that says nothing was delivered is acted on. A passing cause puts the turn back for one more
+// attempt, which a later sweep makes after judging the turn afresh; any other gets its notice.
+// Every other error may still have reached the node: the claim stays, and reconciliation
+// decides whether the continuation produced an answer.
+func (c *Component) sendRefused(ctx context.Context, t db.TurnExecution, ownerItemID string, sendErr error) {
+	var re *rpc.Error
+	if callerror.Delivered(sendErr) != "none" || !errors.As(sendErr, &re) {
+		return
+	}
+	var data struct {
+		Retryable bool                     `json:"retryable"`
+		Reason    assistantwire.BusyReason `json:"reason"`
+	}
+	_ = json.Unmarshal(re.Data, &data)
+	busy := re.Code == assistantwire.CodeConversationBusy
+	if busy && data.Reason == assistantwire.BusyReasonBackgroundTasks {
+		return // the hub may keep this message and send it when the tasks end
+	}
+	// The node says when a refusal can pass by itself, and a busy conversation frees up. A
+	// sign-in, usage limit or model problem does neither.
+	if busy || data.Retryable {
+		reopened, err := c.ledger().ReopenRefusedTurn(ctx, t)
+		if err != nil {
+			c.host.Logf("turn resume %s: could not keep the refused continuation for another attempt: %v", shortID(t.Session), err)
+			return
+		}
+		if reopened {
+			c.host.Logf("turn resume %s: %s; one more attempt follows", shortID(t.Session), db.TurnResumeRefused)
+			return
+		}
+	}
+	c.manual(ctx, t, db.TurnResumeRefused, ownerItemID)
+}
+
+// lastActivity is when the turn last did anything. The admission of its input is itself an
+// owner action, so it is the least this can be when the transcript has no later time.
+func lastActivity(t db.TurnExecution, b transcript.TurnResumeBoundary) time.Time {
+	if t.CreatedAt.After(b.LastActivity()) {
+		return t.CreatedAt
+	}
+	return b.LastActivity()
+}
+
+// restsWithFailure reports whether the session's error, words of a kind, is the one that the owner's message failed with.
+// A stopped turn or one without output is none. Without words only a lasting error counts, for a message that had joined
+// the turn: the automatic continue needs the words, so after a passing one nothing else would continue the message.
+func restsWithFailure(b transcript.TurnResumeBoundary, words, kind string) bool {
+	if proto.SilentTurnKind(kind) {
+		return false
+	}
+	return b.MatchesOwnerFailure(words) || b.FailedBefore() && words == "" && kind != "" && kind != proto.TurnErrorTransient
+}
+
+// abandoned settles a turn that has been silent for turnResumeNoticeAge, for good and
+// without a notice: one after so long would only bring an old conversation back up.
+func (c *Component) abandoned(ctx context.Context, t db.TurnExecution, lastActive time.Time) bool {
+	if time.Since(lastActive) <= turnResumeNoticeAge {
+		return false
+	}
+	c.finish(ctx, t, db.TurnNeedsManual, "the turn has been inactive for over a day")
+	return true
+}
+
+// inputMissing marks a turn whose accepted input the transcript does not show yet.
+const inputMissing = "waiting for the input to reach the transcript"
+
+// failedTurn settles a turn that ended in an error of its own. The chat already shows the error.
+const failedTurn = "runtime turn failed before restart"
+
+// idleTurn settles a turn that did nothing for turnResumeMaxIdle before the restart. The
+// owner may have moved on, so it is never continued, only reported.
+const idleTurn = "the turn was idle too long before the restart to continue it"
+
+// awaitHistory bounds unreadable scans without consuming a refused retry or
+// changing the claim clock. Always try the read before checking this deadline.
+func (c *Component) awaitHistory(ctx context.Context, t db.TurnExecution, items []proto.Item) {
+	if ctx.Err() != nil {
+		return
+	}
+	if t.Reason == inputMissing {
+		c.awaitInput(ctx, t, items)
+		return
+	}
+	if t.HistoryWaitAt == nil {
+		if err := c.ledger().StartTurnHistoryWait(ctx, t); err != nil {
+			c.host.Logf("turn resume %s: cannot record history wait: %v", shortID(t.Session), err)
+		}
+		return
+	}
+	if time.Since(*t.HistoryWaitAt) < turnResumeInputGrace ||
+		t.State == db.TurnResuming && (t.ClaimExpiresAt == nil || time.Now().Before(*t.ClaimExpiresAt)) {
+		return
+	}
+	c.awaitInput(ctx, t, items)
+}
+
+// awaitInput gives an input that the transcript lacks time to be delivered: the runtime
+// may have accepted it without reading it, and it can be sent again after a restart. The
+// wait starts when the ledger first records it, so later restarts do not extend it.
+func (c *Component) awaitInput(ctx context.Context, t db.TurnExecution, items []proto.Item) {
+	if c.abandoned(ctx, t, t.CreatedAt) {
+		return
+	}
+	if t.Reason == inputMissing || t.HistoryWaitAt != nil {
+		if t.HistoryWaitAt == nil && time.Since(t.UpdatedAt) < turnResumeInputGrace {
+			return
+		}
+		if transcript.AnsweredRewordedInput(items, t.CreatedAt, t.OwnerTextHash) {
+			// The input could not be identified, but the conversation went on to an answer.
+			c.finish(ctx, t, db.TurnNeedsManual, "an answer followed an input the transcript does not identify")
+		} else {
+			c.manual(ctx, t, transcript.TurnResumeNoOwner, "")
+		}
+		return
+	}
+	if _, err := c.ledger().HoldTurn(ctx, t, inputMissing); err != nil {
+		c.host.Logf("turn resume %s: could not record the wait for its input: %v", shortID(t.Session), err)
+	}
+}
+
+// SettleLedger reconciles an end event under the manager's run context.
+func (c *Component) SettleLedger(ctx context.Context, machine string, sess proto.Session) {
+	c.settleLedger(ctx, machine, sess, false)
+}
+
+// CheckAnswer handles a late revision without replaying turn-end side effects.
+// A tool-only revision cannot claim a continuation or trigger a missing-reply notice.
+func (c *Component) CheckAnswer(ctx context.Context, machine string, sess proto.Session) {
+	c.settleLedger(ctx, machine, sess, true)
+}
+
+func (c *Component) settleLedger(ctx context.Context, machine string, sess proto.Session, answerOnly bool) {
+	if ctx.Err() != nil {
+		return
+	}
 	ledger := c.ledger()
 	st := c.logicalStore()
 	if ledger == nil || st == nil {
 		return
 	}
-	var roots []db.LogicalConversation
-	// A session-ending callback knows the physical node identity. Use its unique segment mapping when the store
-	// provides it instead of loading every logical conversation just to find this one.
-	if physical, ok := st.(interface {
-		LogicalConversationForPhysicalSession(context.Context, string, string) (*db.LogicalConversation, error)
-	}); ok {
-		conv, err := physical.LogicalConversationForPhysicalSession(ctx, machine, physicalSession)
-		if err != nil {
-			return
-		}
-		if conv != nil {
-			active, ok := conv.Active()
-			if !ok || !c.host.SameMachine(active.MachineID, machine) || active.SessionID != physicalSession {
-				conv = nil // stale/alias mapping: let the full index resolve the physical session below
-			}
-		}
-		if conv != nil {
-			roots = []db.LogicalConversation{*conv}
-		} else {
-			// The callback's physical machine may be an absorbed alias. The full index's SameMachine check below
-			// still resolves that case, so only a definite mapping hit avoids the legacy scan.
-			loaded, err := st.LogicalConversations(ctx)
-			if err != nil {
-				return
-			}
-			roots = loaded
-		}
-	} else {
-		loaded, err := st.LogicalConversations(ctx)
-		if err != nil {
-			return
-		}
-		roots = loaded
-	}
-	for _, conv := range roots {
-		if conv.Deleted {
-			continue
-		}
-		active, ok := conv.Active()
-		if !ok || !c.host.SameMachine(active.MachineID, machine) || active.SessionID != physicalSession {
-			continue
-		}
+	settle := func(conv *db.LogicalConversation) {
 		rows, err := ledger.RecoverableTurns(ctx, conv.MachineID, conv.SessionID, 10)
 		if err != nil {
 			return
 		}
 		for _, t := range rows {
-			if t.State != db.TurnResuming {
-				state, reason := db.TurnDone, "runtime turn settled"
-				if failed {
-					state, reason = db.TurnNeedsManual, "runtime turn failed; not an orphaned request"
-				}
-				_, _ = ledger.FinishTurnExecution(ctx, conv.MachineID, conv.SessionID, t.ClientMsgID, "", state, reason)
-				continue
-			}
-			if failed {
-				// The continuation was already sent and the channel read layer
-				// spans it as the same turn; its watcher reports the failed end.
-				c.manual(ctx, t, "continuation failed without a verified final answer", false)
-				continue
-			}
-			c.RecoverOne(ctx, t)
+			c.reconcile(ctx, t, &sess, time.Time{}, answerOnly)
 		}
+	}
+	// Fleet rows name the logical root even after the active segment moves.
+	root, err := st.LogicalConversation(ctx, machine, sess.SessionID)
+	if err != nil {
 		return
+	}
+	if root != nil && !root.Deleted {
+		if _, ok := root.Active(); ok {
+			settle(root)
+			return
+		}
+	}
+	// Physical callbacks must still identify the current segment. A stale
+	// mapping or an absorbed machine alias can require the legacy index.
+	matches := func(conv *db.LogicalConversation) bool {
+		if conv == nil || conv.Deleted {
+			return false
+		}
+		active, ok := conv.Active()
+		return ok && c.host.SameMachine(active.MachineID, machine) && active.SessionID == sess.SessionID
+	}
+	if physical, ok := st.(interface {
+		LogicalConversationForPhysicalSession(context.Context, string, string) (*db.LogicalConversation, error)
+	}); ok {
+		conv, err := physical.LogicalConversationForPhysicalSession(ctx, machine, sess.SessionID)
+		if err != nil {
+			return
+		}
+		if matches(conv) {
+			settle(conv)
+			return
+		}
+	}
+	roots, err := st.LogicalConversations(ctx)
+	if err != nil {
+		return
+	}
+	for i := range roots {
+		if matches(&roots[i]) {
+			settle(&roots[i])
+			return
+		}
 	}
 }
 
-// manual settles the turn as needing a human. notify asks this package to post
-// one visible interruption notice to the originating channel topic when the
-// turn can never be auto-resumed. Owner stops and a continuation already sent
-// rely on the channel watcher's own ending, so they pass notify=false.
-func (c *Component) manual(ctx context.Context, t db.TurnExecution, reason string, notify bool) {
-	if t.State == db.TurnNeedsManual {
+func (c *Component) resumeBlocker(ctx context.Context, t db.TurnExecution, conv *db.LogicalConversation, items []proto.Item, b transcript.TurnResumeBoundary) string {
+	switch {
+	case t.State != db.TurnResuming && (t.ResumeSpent() || b.ContinuationSeen()):
+		return db.TurnClaimBudget
+	case len(t.ConfigFingerprint) == 32 && string(t.ConfigFingerprint) != string(turnConfigFingerprint(conv)):
+		return "execution configuration changed since the interrupted turn"
+	case b.LastItemID() == "" || b.LastSeq() <= 0:
+		return "missing checkpoint identity"
+	case turnEndedInSafetyRefusal(items, b.OwnerSeq(), b.LastSeq()):
+		return "turn ended with model safety refusal"
+	}
+	active, _ := conv.Active()
+	if proto.AssistantEngineKind(active.Engine) == "" && proto.AssistantEngineKind(active.Launcher) == "" {
+		return "unsupported assistant engine"
+	}
+	for _, call := range b.DanglingCalls() {
+		if call.EndedAtRestart() {
+			continue // the continuation names it and has the model check its effect first
+		}
+		switch call.Name() {
+		case "Read", "Glob", "Grep":
+			// The built-in file reads and searches can be repeated safely.
+		default:
+			return transcript.TurnResumeUnsafeTool
+		}
+	}
+	return transcript.TurnResumeEligible
+}
+
+func (c *Component) finish(ctx context.Context, t db.TurnExecution, state, reason string) {
+	changed, err := c.ledger().FinishTurnExecution(ctx, t.Machine, t.Session, t.ClientMsgID, t.ClaimToken, state, reason)
+	if err != nil {
+		c.host.Logf("turn resume %s: could not settle the turn: %v", shortID(t.Session), err)
+	} else if changed {
+		c.host.Logf("turn resume %s: %s", shortID(t.Session), reason)
+	}
+}
+
+func (c *Component) manual(ctx context.Context, t db.TurnExecution, reason, ownerItemID string) {
+	if transcript.IsSystemTurnID(t.ClientMsgID) {
+		c.finish(ctx, t, db.TurnNeedsManual, reason)
 		return
 	}
-	if _, err := c.ledger().FinishTurnExecution(ctx, t.Machine, t.Session, t.ClientMsgID, t.ClaimToken, db.TurnNeedsManual, reason); err != nil {
-		c.host.Logf("turn resume %s: mark needs_manual: %v", shortID(t.Session), err)
+	if c.finishRestart == nil {
 		return
 	}
-	c.host.Logf("turn resume %s: needs manual continuation: %s", shortID(t.Session), reason)
-	if notify {
-		c.notifyInterruptedChannel(ctx, t)
+	changed, err := c.finishRestart(ctx, t, reason, ownerItemID)
+	if err != nil {
+		c.host.Logf("turn resume %s: could not record the interruption notice: %v", shortID(t.Session), err)
+		return
 	}
+	if changed {
+		c.host.Logf("turn resume %s: needs manual continuation: %s", shortID(t.Session), reason)
+		if t.State != db.TurnResuming && reason != idleTurn && reason != "turn ended with model safety refusal" {
+			c.notifyInterruptedChannel(ctx, t)
+		}
+	}
+}
+
+// turnEndedInSafetyRefusal reads how the owner's own segment ended: only its last model-facing item counts. A
+// model_refusal_fallback row is not an ending once the runtime's fallback model worked on the request (thinking, text,
+// tools) or failed for a reason of its own; it is one while nothing came after it, or when that fallback is not served.
+func turnEndedInSafetyRefusal(items []proto.Item, ownerSeq, lastSeq int) bool {
+	cutOff, sawCutOffReply, sawThinking := "", false, false
+	for i := len(items) - 1; i >= 0 && items[i].Seq > ownerSeq; i-- {
+		it := items[i]
+		switch {
+		case it.Seq > lastSeq:
+			continue
+		case it.ModelRefusal != nil:
+			if it.ModelRefusal.Subtype != "model_refusal_fallback" {
+				return true
+			}
+			if sawCutOffReply {
+				return refusalFallbackUnserved(cutOff, it.ModelRefusal.FallbackModel)
+			}
+			return !sawThinking
+		case it.Kind == proto.KindToolUse || it.Kind == proto.KindToolResult:
+			return false
+		case it.Role == "assistant" && it.Kind == proto.KindThinking:
+			sawThinking = true
+		case it.Kind == proto.KindNotice && it.IsError, it.Role == "assistant" && it.Kind == proto.KindText:
+			if sawCutOffReply {
+				return false
+			}
+			if (it.IsError || assistantwire.CutOff(it.Text)) && safetyrefusal.Text(it.Text) {
+				return true
+			}
+			if it.Role == "assistant" && it.Kind == proto.KindText && (it.IsError || assistantwire.CutOff(it.Text)) {
+				cutOff, sawCutOffReply = it.Text, true
+				continue
+			}
+			return false
+		}
+	}
+	return false
+}
+
+// refusalFallbackUnserved reports whether cutOff says the refusal fallback model is not served, matching
+// proto.TurnErrorModelFallbackUnavailable (never a transient 503/429 that happens to name the fallback model).
+func refusalFallbackUnserved(text, model string) bool {
+	if turnerr.TransientError(text) || turnerr.RateLimitTurnText(text) {
+		return false
+	}
+	if turnerr.TurnErrorCode(text) == proto.TurnErrorModelRoute {
+		return true
+	}
+	low := strings.ToLower(text)
+	return strings.Contains(low, "model_not_found") ||
+		model != "" && strings.Contains(low, strings.ToLower(model)) && httpstatus.Has(low, "404")
 }
 
 func randomTurnToken() string {
@@ -479,19 +916,21 @@ const maxHydrateUserItems = 4
 
 // hydrateTruncatedUserItems loads full text for at most maxHydrateUserItems
 // clipped user items (such as long scheduled or inbox prompts without a
-// client_msg_id) so hash matching can verify them accurately.
-func (c *Component) hydrateTruncatedUserItems(ctx context.Context, machineID, physicalSession string, items []proto.Item) bool {
+// client_msg_id) so hash matching can verify them accurately. For an owner's turn it
+// skips the rounds Persona opened itself, which can outnumber the limit.
+func (c *Component) hydrateTruncatedUserItems(ctx context.Context, machineID, physicalSession string, items []proto.Item, owner bool) bool {
 	hydrated := false
 	checked := 0
 	for i := len(items) - 1; i >= 0 && checked < maxHydrateUserItems; i-- {
 		it := items[i]
-		if it.Role != "user" || it.Kind != proto.KindText || it.ClientMsgID != "" || it.FullSize <= 0 || it.ID == "" {
+		if it.Role != "user" || it.Kind != proto.KindText || it.ClientMsgID != "" || it.FullSize <= 0 || it.ID == "" ||
+			owner && (it.From != "" || it.Injected != nil || prompts.ItemSource(it) != nil || prompts.ParseInjected(it.Text) != nil) {
 			continue
 		}
 		checked++
 		raw, err := c.host.ReadOnlyPhysical(ctx, machineID, "session.item", map[string]any{
 			"session_id": physicalSession,
-			"id":         it.ID,
+			"item_id":    it.ID,
 		})
 		if err != nil {
 			continue

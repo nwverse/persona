@@ -2,15 +2,17 @@ package lark
 
 import (
 	"context"
+	"errors"
 	"net/url"
+	"strings"
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/extensions/lark/formats"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/i18n"
-	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // The Feishu turns (turn.go, cot.go, cot_worker.go, stream.go): how a run of the Feishu bot shows in the chat, its
@@ -20,7 +22,7 @@ import (
 
 // turns is the module's state of the Feishu turns, one per layer.
 type turns struct {
-	h  Host
+	h  host
 	mu sync.Mutex
 	// kitDown: CardKit would not make a progress card (stream.go); until then they are sent as messages.
 	kitDown time.Time
@@ -57,6 +59,7 @@ type turns struct {
 	// review never triggers concurrent duplicate LLM calls or double quota consumption (second_opinion_card.go).
 	secondOpinionInFlight map[string]bool
 	busGate               botcard.InboundBusGate
+	scopePending          botcard.PendingScopeQueue
 }
 
 // workerGroup counts in-flight background workers so Layer.Wait can drain them with a context deadline
@@ -113,7 +116,7 @@ func (t *turns) wait(ctx context.Context) error {
 	return nil
 }
 
-func newTurns(h Host) *turns {
+func newTurns(h host) *turns {
 	t := &turns{h: h}
 	t.book.now = h.ChatNow
 	return t
@@ -124,7 +127,7 @@ func (t *turns) sink() feishuSink { return feishuSink{s: core{h: t.h, t: t}} }
 
 // core is the assistant as the turn code calls it: the host's methods under the names the code has always used.
 type core struct {
-	h Host
+	h host
 	t *turns
 }
 
@@ -172,19 +175,41 @@ func (s core) botPostTo(ctx context.Context, to feishuTarget, replyTo string, ca
 	if err == nil || !botcard.SensitiveContentRejected(err) {
 		return mid, err
 	}
-	// Feishu 230028 content audit / EMAIL_ADDRESS: the same body is refused on every retry and
-	// its rich-text/plain fallbacks carry the same text, so re-sending them cannot help. Send the
-	// fixed content-free sensitive fallback card with the App deep link instead (card_design.go).
+	// Feishu 230028 (and related content-audit rejections): redact matching sensitive values in a
+	// copy of the card JSON and retry once before falling back to the content-free safe card.
 	lang := s.botLang(ctx)
-	safeCard, safeFallback := sensitiveFallbackCard(lang, s.sensitiveAppLink(ctx))
-	safeKey := key
-	if safeKey != "" {
-		safeKey = safeKey + ":sensitive"
+	if card != nil {
+		cats := formats.ParseAuditCategories(err.Error())
+		note := i18n.T(lang, "assistant-feishu_cards.sensitive_redacted_note")
+		redactedCard, redactedFallback, hits := formats.RedactCardJSON(card.JSON(), fallback, cats, note)
+		if hits > 0 {
+			rmid, rerr := s.h.PostContent(ctx, to, replyTo, redactedCard, redactedFallback, formats.AuditDerivedKey(key, "redacted"))
+			var fenced interface{ SendNotStarted() bool }
+			if errors.As(rerr, &fenced) && fenced.SendNotStarted() {
+				return rmid, rerr // refused before anything was sent: let the caller defer the card
+			}
+			if rerr == nil {
+				s.logf("bots: card refused by content audit (code=%d); sent redacted retry (categories=%s hits=%d)",
+					botcard.ErrorCode(err), strings.Join(cats, ","), hits)
+				return rmid, nil
+			}
+			if !botcard.SensitiveContentRejected(rerr) {
+				s.logf("bots: redacted retry failed (code=%d; categories=%s hits=%d): %v",
+					botcard.ErrorCode(rerr), strings.Join(cats, ","), hits, rerr)
+				return rmid, rerr
+			}
+			s.logf("bots: redacted retry still refused by content audit (code=%d; categories=%s hits=%d); falling back to safe card",
+				botcard.ErrorCode(rerr), strings.Join(cats, ","), hits)
+		}
 	}
-	smid, serr := s.h.Post(ctx, to, replyTo, safeCard, safeFallback, safeKey)
+	safeCard, safeFallback := sensitiveFallbackCard(lang, s.sensitiveAppLink(ctx))
+	smid, serr := s.h.Post(ctx, to, replyTo, safeCard, safeFallback, formats.AuditDerivedKey(key, "sensitive"))
+	var fenced interface{ SendNotStarted() bool }
+	if errors.As(serr, &fenced) && fenced.SendNotStarted() {
+		return smid, serr // refused before anything was sent: the caller defers the card instead of losing it
+	}
 	if serr != nil {
-		s.logf("bots: sensitive-content fallback failed (code=%d: %v); original rejection: %v",
-			botcard.ErrorCode(serr), serr, err)
+		s.logf("bots: sensitive-content fallback failed (code=%d: %v); original rejection: %v", botcard.ErrorCode(serr), serr, err)
 		return mid, err
 	}
 	s.logf("bots: card refused by content audit (code=%d); sent sensitive-content fallback", botcard.ErrorCode(err))
@@ -239,10 +264,6 @@ func (s core) setRunExt(r *channel.Run, key, value string) { s.h.SetRunExt(r, ke
 
 func (s core) runSteps(id string) []string { return s.h.RunSteps(id) }
 
-func (s core) unreachable(err error) bool { return s.h.Unreachable(err) }
-
-func (s core) botStepParts(l i18n.Lang, it proto.Item) (string, string) { return s.h.StepParts(l, it) }
-
 func (s core) linkNamer(ctx context.Context) func(*url.URL) string { return s.h.LinkNamer(ctx) }
 
 func (s core) openButton(ctx context.Context, machine, session string) botcard.Button {
@@ -280,9 +301,9 @@ func cloneExt(m map[string]string) map[string]string {
 }
 
 // runLive is the module's state of one live run (Host.RunState), beside the core's: the progress card as last sent
-// and its entity, the agent message's cursor and its worker. sentCard, backoff, quietUntil, kit and, for a private
-// run, cot are used under the run's progress lock (the core holds it around TurnProgress and TurnAnswer); mu guards
-// native and cot where a topic run's worker shares them.
+// and its entity, the agent message's cursor and its worker. sentCard, backoff, quietUntil, kit,
+// notCardReplacements, progressNonCard and, for a private run, cot are used under the run's progress lock (the core
+// holds it around TurnProgress and TurnAnswer); mu guards native and cot where a topic run's worker shares them.
 type runLive struct {
 	mu     sync.Mutex
 	cot    cotProgress
@@ -292,6 +313,11 @@ type runLive struct {
 	sentCard   [32]byte
 	backoff    time.Duration
 	quietUntil time.Time
+	// notCardReplacements counts consecutive NotCard progress-card replacements since the last successful card
+	// update (or turn start); progressNonCard suppresses further progress-card posts/PATCHes for the remainder of
+	// the turn once a replacement also fails with NotCard.
+	notCardReplacements int
+	progressNonCard     bool
 	// kit is the progress card as a CardKit entity, streamed into (stream.go); nil before it is sent, or for a card
 	// sent as a message.
 	kit *cardKit
@@ -309,11 +335,13 @@ func (p *runLive) Abort() {
 	}
 }
 
-// NextTurn forgets the agent message of a held run's turn: the next turn gets its own (called under the channels'
-// lock).
+// NextTurn forgets the agent message and progress-card fallback state of a held run's turn: the next turn gets its
+// own (called under the channels' lock).
 func (p *runLive) NextTurn() {
 	p.mu.Lock()
 	p.cot, p.native = cotProgress{}, nil
+	p.notCardReplacements = 0
+	p.progressNonCard = false
 	p.mu.Unlock()
 }
 

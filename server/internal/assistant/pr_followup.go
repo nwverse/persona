@@ -3,12 +3,13 @@ package assistant
 import (
 	"context"
 	"errors"
-	"os"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/repository"
+	"github.com/nwverse/persona/server/internal/assistant/task/stages"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
 )
@@ -89,9 +90,7 @@ func (s *Service) prFollowupDB() prFollowupStore {
 
 // sweepPRFollowupsBounded is sweepPRFollowups with the same per-pass deadline as the open-to-do PR sweep.
 func (s *Service) sweepPRFollowupsBounded(now time.Time) {
-	ctx, cancel := context.WithTimeout(context.Background(), prStatusPassMost)
-	defer cancel()
-	s.sweepPRFollowups(ctx, now)
+	s.tasks.turns.judging.RunTimeout(context.Background(), "", prStatusPassMost, func(ctx context.Context) { s.sweepPRFollowups(ctx, now) })
 }
 
 // followupRecheck bounds how often one subscription's PR is polled, reusing the deploy sweep's cadence. A var so tests
@@ -132,7 +131,7 @@ func (s *Service) initialFollowupWatchState(ctx context.Context, prURL string) (
 		if _, ok := forge.(prStatusForge); !ok {
 			return repository.PRFollowupWatchHostNotConnected, repository.PRFollowupReasonHostNotConnected
 		}
-		if g, ok := forge.(githubForge); ok && g.base == "https://api.github.com" && !s.githubAuthConfiguredLocally(ctx, g) {
+		if g, ok := forge.(githubForge); ok && g.base == "https://api.github.com" && s.githubAuthStatus(ctx).State == assistantwire.GitHubAuthMissing {
 			return repository.PRFollowupWatchHostNotConnected, repository.PRFollowupReasonHostNotConnected
 		}
 		return repository.PRFollowupWatchActive, ""
@@ -148,26 +147,6 @@ func (s *Service) initialFollowupWatchState(ctx context.Context, prURL string) (
 		return repository.PRFollowupWatchHostNotConnected, repository.PRFollowupReasonHostNotConnected
 	}
 	return repository.PRFollowupWatchActive, ""
-}
-
-// githubAuthConfiguredLocally reports whether production githubForge has any local credential source available
-// (connected GitHub connector, environment token, or official gh CLI) without making remote network calls.
-func (s *Service) githubAuthConfiguredLocally(ctx context.Context, g githubForge) bool {
-	if g.via != nil {
-		if st, ok := s.ext.(githubConnectorStatus); ok {
-			if st.GitHubConnected(ctx) {
-				return true
-			}
-		} else {
-			// Custom test githubGetter without status check: let the first sweep decide.
-			return true
-		}
-	}
-	if strings.TrimSpace(os.Getenv("GH_TOKEN")) != "" || strings.TrimSpace(os.Getenv("GITHUB_TOKEN")) != "" {
-		return true
-	}
-	cli, err := hasGitHubCLI(ctx)
-	return err != nil || cli
 }
 
 // createPRFollowups records the task's closure time and initial watch status so the first sweep can date any terminal
@@ -332,7 +311,7 @@ const (
 
 type followupObserveResult struct {
 	outcome followupObserveOutcome
-	status  TodoPRStatus
+	status  stages.TodoPRStatus
 	reason  string
 }
 
@@ -393,7 +372,7 @@ func (s *Service) observeFollowupPR(ctx context.Context, url string, f prStatusF
 
 // applyFollowupObservation clears terminal subscriptions, records news for the next conversation turn, and refreshes
 // the stored facts and active watch status for PRs that remain open.
-func (s *Service) applyFollowupObservation(ctx context.Context, st prFollowupStore, sub repository.PRFollowup, status TodoPRStatus, observedAt time.Time) {
+func (s *Service) applyFollowupObservation(ctx context.Context, st prFollowupStore, sub repository.PRFollowup, status stages.TodoPRStatus, observedAt time.Time) {
 	terminal := status.State == "merged" || status.State == "closed"
 	// Conflict and review only act on the current head, and each head is recorded once.
 	newConflict := status.State == "open" && status.Conflicts && status.HeadOID != "" &&
@@ -413,7 +392,7 @@ func (s *Service) applyFollowupObservation(ctx context.Context, st prFollowupSto
 	case terminal:
 		s.observeWorkspaceMerge(ctx, sub.TodoID, status)
 		// An open observation proves a transition. Forge time can also prove one before the first poll.
-		if (sub.State == repository.ReviewOpen || status.terminalAt.After(sub.CreatedAt)) &&
+		if (sub.State == repository.ReviewOpen || status.TerminalAt.After(sub.CreatedAt)) &&
 			!s.keepPRFollowup(ctx, sub, title, supervisor, status.State, status.HeadOID) {
 			return // retry the observation until the quiet record is safe
 		}

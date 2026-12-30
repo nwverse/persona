@@ -9,7 +9,6 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/externalsourcestore"
-	"github.com/nwverse/persona/server/internal/assistant/settings"
 	w "github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
@@ -221,37 +220,6 @@ func MaxReworkRoundsChange(raw json.RawMessage, before, hardMax int, key string,
 		return i18n.T(l, "assistant-settings_tool.change_max_rework_rounds", i18n.Args{"before": before, "after": next, "max": hardMax})
 	}
 	return next, false, savedMsg, cardFn, nil
-}
-
-// OrchestrationPolicyCard builds the confirmation card text for an assistant.orchestration_policy change.
-func OrchestrationPolicyCard(before, policy string, retired bool) func(i18n.Lang) string {
-	return func(l i18n.Lang) string {
-		text := settings.OrchestrationPolicyCardText(l, before, policy)
-		if retired {
-			text += i18n.T(l, "assistant-settings_tool.model_led_retired_note")
-		}
-		return text
-	}
-}
-
-// OrchestrationPolicyChange validates an assistant.orchestration_policy write and returns its normalized target,
-// note, unchanged flag, and card renderer.
-func OrchestrationPolicyChange(raw json.RawMessage, before, key string, hasStore bool) (policy, note string, unchanged bool, cardFn func(i18n.Lang) string, err error) {
-	policy, err = settings.ValidateOrchestrationPolicyToolWrite(raw)
-	if err != nil {
-		return "", "", false, nil, err
-	}
-	retired := settings.OrchestrationPolicyNotice(raw) != ""
-	if retired {
-		note = settings.ModelLedRetiredToolNote
-	}
-	if policy == before {
-		return policy, key + " is unchanged" + note, true, nil, nil
-	}
-	if !hasStore {
-		return "", "", false, nil, errors.New("no database on this manager")
-	}
-	return policy, note, false, OrchestrationPolicyCard(before, policy, retired), nil
 }
 
 // AllowWaitBacklogHint checks and updates per-task and per-direction wait-state backlog hint cooldown maps.

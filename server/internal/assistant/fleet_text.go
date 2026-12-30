@@ -2,7 +2,6 @@ package assistant
 
 import (
 	"context"
-	"errors"
 	"path/filepath"
 
 	"github.com/nwverse/persona/server/internal/assistant/managedworkspace"
@@ -35,16 +34,15 @@ func (s *Service) startFailureText(ctx context.Context, machine, launcher string
 	if code == proto.CodeStartOutcomeUnknown || code == proto.CodeStartIdempotencyExpired {
 		return i18n.T(s.lang(ctx), "assistant-tasks.start_outcome_unknown")
 	}
-	var checkout taskCheckoutRefusal
-	if code == proto.CodeCheckoutDirty && errors.As(err, &checkout) {
+	if checkout := managedworkspace.CheckoutMessage(err); code == proto.CodeCheckoutDirty && checkout != nil {
 		return checkout.Text(s.lang(ctx))
 	}
 	if code == "" {
 		if problem, ok := managedworkspace.BareWorktreeInUse(err); ok {
 			name := s.machineName(machine)
 			if problem.Path != "" {
-				if owner, ownerPath := s.taskWorkspaceOccupant(ctx, machine, problem.Path, "", false); owner != nil {
-					return "task_workspace_worktree_in_use: " + managedworkspace.WorktreeInUseReason(s.lang(ctx), owner.ID, owner.Title, name, problem.Path, ownerPath)
+				if id, title, ownerPath := s.WorkspaceOccupant(ctx, machine, problem.Path, "", false); id != "" {
+					return "task_workspace_worktree_in_use: " + managedworkspace.WorktreeInUseReason(s.lang(ctx), id, title, name, problem.Path, ownerPath, s.taskDirKey(ctx, machine))
 				}
 			}
 			return "task_workspace_worktree_in_use: " + managedworkspace.WorktreeInUseFallbackReason(s.lang(ctx), name, problem.Path)

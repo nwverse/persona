@@ -6,13 +6,14 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/rolepipeline"
+	"github.com/nwverse/persona/server/internal/assistant/task/reports"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
 
 // unstartedTodo uses durable state, not the old process's retrying, reusing or receipt maps. Even a released
 // agent means this task has run before; a user-completed or cancelled task must stay closed.
 func unstartedTodo(t Todo) bool {
-	return t.Origin != "" && t.DoneAt == nil && !t.Cancelled() && t.StartError == "" && len(t.Agents) == 0
+	return t.Origin != "" && t.DoneAt == nil && !t.Cancelled() && t.StartError == "" && len(t.Agents) == 0 && (t.SomedayUntil == nil || !t.SomedayUntil.After(time.Now()))
 }
 
 // recoverTaskStarts resolves starts left without a result by the previous process.
@@ -24,25 +25,22 @@ func (s *Service) recoverTaskStarts(ctx context.Context, before time.Time) error
 	}
 	// Read plans before changing any: writing one task's error updates the whole plan's UpdatedAt, including
 	// its other interrupted starts. Old plans are left alone rather than reviving historical work on deployment.
-	plans := map[string]*TaskPlan{}
+	waiting := s.todosWhere(ctx, "*", func(t *Todo) bool { return todoWaitsForStart(*t, before) })
+	plans, err := loadTodoPlans(ctx, s, waiting)
+	if err != nil {
+		return err
+	}
 	conversations := map[string]bool{}
-	for _, t := range s.todosWhere(ctx, "*", func(t *Todo) bool { return todoWaitsForStart(*t, before) }) {
+	for _, t := range waiting {
 		if t.PlanID == "" {
 			// A reused topic to-do intentionally has no PlanID; its plan holds ReuseTodo instead.
 			conversations[t.Origin] = true
-			continue
 		}
-		if _, ok := plans[t.PlanID]; ok {
-			continue
+	}
+	for id, p := range plans {
+		if p == nil {
+			delete(plans, id)
 		}
-		p, err := s.loadPlan(ctx, t.PlanID)
-		if errors.Is(err, errPlanNotFound) {
-			continue
-		}
-		if err != nil {
-			return err
-		}
-		plans[t.PlanID] = p
 	}
 	for conversation := range conversations {
 		group, err := s.conversationPlans(ctx, conversation)
@@ -70,7 +68,7 @@ func (s *Service) recoverTaskStarts(ctx context.Context, before time.Time) error
 			if pt.TodoID == "" || pt.Error != "" || pt.Start != nil && pt.startAttempt == nil || pt.Queue != nil {
 				continue
 			}
-			if (pt.startAttempt == nil && p.UpdatedAt.Before(before.Add(-pt.planStartTimeout()))) || s.taskStartOnWay(pt.TodoID) {
+			if (pt.startAttempt == nil && p.UpdatedAt.Before(before.Add(-pt.planStartTimeout()))) || s.taskStartInFlight(pt.TodoID) {
 				continue
 			}
 			if pt.startAttempt != nil {
@@ -103,23 +101,28 @@ func (s *Service) recoverTaskStarts(ctx context.Context, before time.Time) error
 			if err := s.patchPlanTask(ctx, p.ID, i, func(t *PlanTask) { t.Error = reason }); err != nil {
 				failures = append(failures, err)
 			}
-			s.tasks.mu.Lock()
-			s.tasks.receipted[pt.TodoID] = time.Now()
-			s.tasks.mu.Unlock()
-			if _, err := s.appendFeed(ctx, p.Conversation, feedReceipt, pt.TodoID, receiptBody{Title: pt.Title, State: "failed",
-				Summary: i18n.T(s.lang(ctx), "assistant-tasks.failed_start", i18n.Args{"reason": reason})}); err != nil {
+			if err := s.reportInterruptedStart(ctx, p, pt, reason); err != nil {
 				failures = append(failures, err)
-			}
-			if todo, ok := s.todoNow(pt.TodoID); ok {
-				s.taskStartFailed(ctx, todo, pt.Machine, pt.Start, reason)
-				s.taskReport(todo, reportFailed, pt.Machine, [2]string{}, reason, nil)
 			}
 		}
 	}
 	if queueErr != nil {
 		failures = append(failures, queueErr)
 	} else {
-		s.recoverAdmissionQueueClaimsIn(ctx, queuePlans, before)
+		failures = append(failures, s.recoverAdmissionQueueClaimsIn(ctx, queuePlans, before))
 	}
 	return errors.Join(failures...)
+}
+
+func (s *Service) reportInterruptedStart(ctx context.Context, p *TaskPlan, pt PlanTask, reason string) error {
+	s.tasks.mu.Lock()
+	s.tasks.receipted[pt.TodoID] = time.Now()
+	s.tasks.mu.Unlock()
+	_, err := s.appendFeedAt(ctx, p.Conversation, feedReceipt, pt.TodoID, receiptBody{Title: pt.Title, State: "failed",
+		Summary: i18n.T(s.lang(ctx), "assistant-tasks.failed_start", i18n.Args{"reason": reason})}, time.Now())
+	if todo, ok := s.todoNow(pt.TodoID); ok {
+		s.taskStartFailed(ctx, todo, pt.Machine, pt.Start, reason)
+		s.taskReport(todo, reports.Failed, pt.Machine, [2]string{}, reason, nil)
+	}
+	return err
 }

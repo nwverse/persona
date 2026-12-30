@@ -14,6 +14,7 @@ type dispatchInput struct {
 	Title         string          `json:"title"`
 	Prompt        string          `json:"prompt"`
 	TodoID        string          `json:"todo_id,omitempty"`
+	DirectionID   string          `json:"direction_id,omitempty"`
 	Machine       string          `json:"machine,omitempty"`
 	Cwd           string          `json:"cwd,omitempty"`
 	Tier          string          `json:"tier,omitempty"`
@@ -22,13 +23,14 @@ type dispatchInput struct {
 	Workspace     *string         `json:"workspace,omitempty"`
 	DoneWhen      []string        `json:"done_when,omitempty"`
 	Goal          string          `json:"goal,omitempty"`
+	StartedWhy    string          `json:"started_why,omitempty"`
 	UserRequested *bool           `json:"user_requested"`
 }
 
 var compactFields = map[string][]string{
-	DispatchTool:        {"title", "prompt", "todo_id", "machine", "cwd", "tier", "role_pipeline", "readonly", "workspace", "done_when", "goal", "user_requested"},
+	DispatchTool:        {"title", "prompt", "todo_id", "direction_id", "machine", "cwd", "tier", "role_pipeline", "readonly", "workspace", "done_when", "goal", "started_why", "user_requested"},
 	"agent_send":        {"machine", "session_id", "text", "effort", "resume", "resume_why", "attachments"},
-	"schedule_followup": {"at", "prompt", "title", "wake_on", "push", "user_requested"},
+	"schedule_followup": {"at", "prompt", "title", "wake_on", "push", "delivery", "user_requested"},
 }
 
 // ValidateCompactCall rejects parameters offered only through the advanced tool. Servers that advertised the
@@ -52,6 +54,12 @@ func ValidateCompactCall(name string, raw json.RawMessage) error {
 		var id string
 		if json.Unmarshal(todoID, &id) != nil || strings.TrimSpace(id) == "" || strings.ContainsFunc(id, unicode.IsControl) {
 			return errors.New("task_dispatch: todo_id must be a nonempty to-do ID")
+		}
+	}
+	if dirID, present := args["direction_id"]; name == DispatchTool && present {
+		var id *string
+		if json.Unmarshal(dirID, &id) != nil || id == nil || strings.ContainsFunc(*id, unicode.IsControl) {
+			return errors.New("task_dispatch: direction_id must be a string without control characters")
 		}
 	}
 	if name == "schedule_followup" {
@@ -85,6 +93,7 @@ func DispatchPlan(raw json.RawMessage) (json.RawMessage, error) {
 		}
 	}
 	in.TodoID = strings.TrimSpace(in.TodoID)
+	in.DirectionID = strings.TrimSpace(in.DirectionID)
 	var workspace any
 	if in.Workspace != nil {
 		switch *in.Workspace {
@@ -186,7 +195,7 @@ func RoutineUsesFollowup(raw json.RawMessage) (bool, error) {
 	if !slices.ContainsFunc(followup, func(key string) bool { return args[key] != nil }) {
 		return false, nil
 	}
-	for _, key := range []string{"id", "time", "weekdays", "enabled", "page_id", "report", "run_if", "ack_alert", "ack_note"} {
+	for _, key := range []string{"id", "time", "weekdays", "enabled", "page_id", "report", "execution_machine_id", "run_if", "ack_alert", "ack_note"} {
 		if args[key] != nil {
 			return false, fmt.Errorf("schedule_routine: %s cannot be combined with advanced follow-up options", key)
 		}

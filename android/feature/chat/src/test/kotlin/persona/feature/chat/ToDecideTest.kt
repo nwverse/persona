@@ -8,6 +8,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import persona.core.contracts.Delegate
 import persona.core.contracts.DialogOption
 import persona.core.contracts.Elicitation
 import persona.core.contracts.Interaction
@@ -36,6 +37,21 @@ class ToDecideTest {
         assertEquals("Example task", cards.last().title)
     }
 
+    @Test fun aCardPassedUpFromAnotherConversationIsAnsweredHereOnce() {
+        val up = Delegate(reason = "Only the owner knows.")
+        val budget = card("budget", "lead", "question", 2).copy(delegate = up)
+        val write = card("write", "lead", "permission", 4).copy(delegate = up)
+        val copy = card("write-copy", "main", "permission", 4).copy(delegate = up, mirrorOf = "write")
+        val held = card("held", "lead", "permission", 1).copy(delegating = true)
+        val direct = card("direct", "lead", "question", 1)
+        val requests = listOf(write, copy, budget, held, direct)
+        val cards = toDecideCards(listOf(copy), requests, emptySet(), passedUpFrom = setOf("lead")) { "Garden" }
+        assertEquals(listOf("budget", "write"), cards.map { it.id })
+        // Another session asks it, so its own chat says whether it can be answered and where it came from.
+        assertTrue(cards.all { it.task && it.title == "Garden" })
+        assertEquals(listOf("write-copy"), toDecideCards(listOf(copy), requests, emptySet()) { "Garden" }.map { it.id })
+    }
+
     @Test fun arrivalsKeepTheShownCardAndAnswersAdvanceInPlace() {
         val state = ToDecideState()
         val original = listOf("one", "two", "three")
@@ -57,6 +73,81 @@ class ToDecideTest {
         state.show(listOf("one", "two"), "two")
         assertFalse(state.isCollapsed(listOf("one", "two")))
         assertEquals(1, state.selected(listOf("one", "two")))
+    }
+
+    @Test fun firstAutoShowOpensAndRecordsThePendingCards() {
+        val cache = MemoryDecisionShownCache()
+        val state = ToDecideState()
+        val ids = listOf("one", "two")
+
+        ToDecideAutoShow(SESSION, state, cache).onCards(ids)
+
+        assertFalse(state.isCollapsed(ids))
+        assertEquals(0, state.selected(ids))
+        assertEquals(ids, cache.shown(SESSION))
+    }
+
+    @Test fun reenteringWithOnlyShownCardsStartsFolded() {
+        val cache = MemoryDecisionShownCache()
+        val ids = listOf("one", "two")
+        ToDecideAutoShow(SESSION, ToDecideState(), cache).onCards(ids)
+
+        val reentered = ToDecideState()
+        ToDecideAutoShow(SESSION, reentered, cache).onCards(ids)
+
+        assertTrue(reentered.isCollapsed(ids))
+        assertEquals(0, reentered.newSinceCollapse(ids))
+    }
+
+    @Test fun unseenCardArrivingAfterFoldOpensAtTheNewCard() {
+        val cache = MemoryDecisionShownCache()
+        val firstIds = listOf("one")
+        ToDecideAutoShow(SESSION, ToDecideState(), cache).onCards(firstIds)
+        val state = ToDecideState()
+        val autoShow = ToDecideAutoShow(SESSION, state, cache)
+        autoShow.onCards(firstIds)
+        assertTrue(state.isCollapsed(firstIds))
+
+        val updatedIds = listOf("one", "two")
+        autoShow.onCards(updatedIds)
+
+        assertFalse(state.isCollapsed(updatedIds))
+        assertEquals(1, state.selected(updatedIds))
+        assertTrue(cache.unshown(SESSION, listOf("two")).isEmpty())
+    }
+
+    @Test fun reconciliationWithThePreAutoShowIndexDoesNotReplaceTheNewCard() {
+        val cache = MemoryDecisionShownCache()
+        val ids = listOf("one", "two")
+        cache.markShown(SESSION, listOf("one"))
+        val state = ToDecideState(current = "one", index = 0, folded = setOf("one"), initiallyInitialized = true)
+        val staleResolvedIndex = state.selected(ids)
+
+        ToDecideAutoShow(SESSION, state, cache).onCards(ids)
+        assertEquals(1, state.selected(ids))
+
+        state.reconcile(ids, staleResolvedIndex)
+        assertEquals(1, state.selected(ids))
+        assertFalse(state.isCollapsed(ids))
+    }
+
+    @Test fun explicitShowOpensShownCardsAndIsNotFoldedByAutoMemory() {
+        val cache = MemoryDecisionShownCache()
+        val ids = listOf("one")
+        ToDecideAutoShow(SESSION, ToDecideState(), cache).onCards(ids)
+
+        val reentered = ToDecideState()
+        val autoShow = ToDecideAutoShow(SESSION, reentered, cache)
+        autoShow.onCards(ids)
+        reentered.show(ids, "one")
+        assertFalse(reentered.isCollapsed(ids))
+        assertEquals(0, reentered.selected(ids))
+
+        // An explicit open can also win before the first card-list effect runs.
+        val explicitlyOpened = ToDecideState()
+        explicitlyOpened.show(ids, "one")
+        ToDecideAutoShow(SESSION, explicitlyOpened, cache).onCards(ids)
+        assertFalse(explicitlyOpened.isCollapsed(ids))
     }
 
     @Test fun equalTimestampsUseStableSessionAndIdTieBreakers() {
@@ -158,6 +249,26 @@ class ToDecideTest {
         ).keepsInlineInputDock())
         assertFalse(card("pl", "main", "plan", 0).keepsInlineInputDock())
         assertFalse(card("bash", "main", "permission", 0).copy(toolName = "Bash").keepsInlineInputDock())
+    }
+
+    private class MemoryDecisionShownCache : DecisionShownCache {
+        private val shown = mutableMapOf<String, MutableList<String>>()
+
+        override fun unshown(session: SessionKey, ids: List<String>): List<String> {
+            val values = shown[session.path].orEmpty()
+            return ids.filterNot { it in values }
+        }
+
+        override fun markShown(session: SessionKey, ids: List<String>) {
+            val values = shown.getOrPut(session.path) { mutableListOf() }
+            ids.forEach { id -> if (id !in values) values.add(id) }
+        }
+
+        fun shown(session: SessionKey): List<String> = shown[session.path].orEmpty()
+    }
+
+    private companion object {
+        val SESSION = SessionKey("host", "main")
     }
 
     private fun card(id: String, session: String, kind: String, second: Int): Interaction = Interaction(

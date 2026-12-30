@@ -1,3 +1,5 @@
+//go:build !node_shard || node_session
+
 package node
 
 import (
@@ -11,12 +13,13 @@ import (
 
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orca"
+	localws "github.com/nwverse/persona/server/internal/node/taskworkspace/local"
 	"github.com/nwverse/persona/server/internal/orcart/orcarttest"
 	"github.com/nwverse/persona/server/internal/proto"
 	repository "github.com/nwverse/persona/server/internal/repositorywire"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/taskworkspace"
-	localws "github.com/nwverse/persona/server/internal/taskworkspace/local"
 	"github.com/nwverse/persona/server/internal/workspacenaming"
 )
 
@@ -68,7 +71,7 @@ func TestOrcaBackendWorkspaceLaunchCwd(t *testing.T) {
 				} else if tc.mismatch {
 					cwd = other
 				}
-				procs.set(pane, orcaProc{pid: pid, agent: "claude", cwd: cwd})
+				procs.set(pane, orca.NewProc(pid, "claude", cwd, time.Time{}, ""))
 				h.mu.Lock()
 				h.procsAt = time.Time{}
 				h.mu.Unlock()
@@ -334,6 +337,33 @@ func TestBackendWorkspaceLaunchAndRepositoryRouting(t *testing.T) {
 	}
 }
 
+func prepareLaunchWorkspace(t *testing.T, n *Node, req taskworkspace.Request) {
+	t.Helper()
+	if ready := workspaceCall(t, n, "prepare", req); ready.State != "ready" {
+		t.Fatalf("prepare: %s %v", ready.State, ready.Error)
+	}
+	if acq := workspaceCall(t, n, "acquire", req); acq.Error != nil {
+		t.Fatalf("acquire: %v", acq.Error)
+	}
+}
+
+func editLaunchReceipt(t *testing.T, n *Node, req taskworkspace.Request, edit func(*workspaceJournal)) {
+	t.Helper()
+	path := filepath.Join(n.dir, "task-workspaces", taskworkspace.Hash(req.WorkspaceID), "receipt.json")
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var journal workspaceJournal
+	if err := json.Unmarshal(raw, &journal); err != nil {
+		t.Fatal(err)
+	}
+	edit(&journal)
+	if err := localws.WriteReceipt(path, &journal); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestBackendWorkspaceSameUseRetryRecoversConfirmedStop(t *testing.T) {
 	n, f, home, _ := piHerdrNode(t)
 	home = moveHome(t, n, home)
@@ -404,20 +434,10 @@ func TestBackendWorkspaceSameUseRetryRecoversConfirmedStop(t *testing.T) {
 	if r := workspaceCall(t, n, "acquire", req); r.Error != nil {
 		t.Fatal(r.Error)
 	}
-	receiptPath := filepath.Join(n.dir, "task-workspaces", taskworkspace.Hash(req.WorkspaceID), "receipt.json")
-	raw, err := os.ReadFile(receiptPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var journal workspaceJournal
-	if err := json.Unmarshal(raw, &journal); err != nil {
-		t.Fatal(err)
-	}
 	const expectedOnly = "33333333-3333-4333-8333-333333333333"
-	journal.Launch = &taskworkspace.Launch{UseID: req.UseID, ExpectedSessionID: expectedOnly, TaskDispatch: true}
-	if err := localws.WriteReceipt(receiptPath, &journal); err != nil {
-		t.Fatal(err)
-	}
+	editLaunchReceipt(t, n, req, func(j *workspaceJournal) {
+		j.Launch = &taskworkspace.Launch{UseID: req.UseID, ExpectedSessionID: expectedOnly, TaskDispatch: true}
+	})
 
 	// Uncertain ExpectedSessionID must stay fail-closed on both start and release.
 	uncertain := startWith("44444444-4444-4444-8444-444444444444")
@@ -444,20 +464,10 @@ func TestBackendWorkspaceCodexStartupFailureRecoveryAndFailClosed(t *testing.T) 
 
 		source := localWorkspaceSource(t, n, workspaceRemote(t, "trunk"), "")
 		plan := localWorkspacePlan(t, n, source, "")
-		req := taskworkspace.Request{
-			WorkspaceID:  "ws_codex_unprep",
-			OperationID:  "op_codex_unprep",
-			UseID:        "launch_codex_unprep",
-			Plan:         plan,
-			TaskDispatch: true,
-		}
+		req := taskworkspace.Request{WorkspaceID: "ws_codex_unprep", OperationID: "op_codex_unprep", UseID: "launch_codex_unprep",
+			Plan: plan, TaskDispatch: true}
 		root := req.Plan.RootPath
-		if ready := workspaceCall(t, n, "prepare", req); ready.State != "ready" {
-			t.Fatalf("prepare: %s %v", ready.State, ready.Error)
-		}
-		if acq := workspaceCall(t, n, "acquire", req); acq.Error != nil {
-			t.Fatalf("acquire: %v", acq.Error)
-		}
+		prepareLaunchWorkspace(t, n, req)
 
 		f.reply("workspace.create", map[string]any{
 			"workspace": map[string]any{"workspace_id": "w-codex", "label": "Codex"},
@@ -537,20 +547,10 @@ func TestBackendWorkspaceCodexStartupFailureRecoveryAndFailClosed(t *testing.T) 
 
 		source := localWorkspaceSource(t, n, workspaceRemote(t, "trunk"), "")
 		plan := localWorkspacePlan(t, n, source, "")
-		req := taskworkspace.Request{
-			WorkspaceID:  "ws_codex_failclosed",
-			OperationID:  "op_codex_failclosed",
-			UseID:        "launch_codex_failclosed",
-			Plan:         plan,
-			TaskDispatch: true,
-		}
+		req := taskworkspace.Request{WorkspaceID: "ws_codex_failclosed", OperationID: "op_codex_failclosed", UseID: "launch_codex_failclosed",
+			Plan: plan, TaskDispatch: true}
 		root := req.Plan.RootPath
-		if ready := workspaceCall(t, n, "prepare", req); ready.State != "ready" {
-			t.Fatalf("prepare: %s %v", ready.State, ready.Error)
-		}
-		if acq := workspaceCall(t, n, "acquire", req); acq.Error != nil {
-			t.Fatalf("acquire: %v", acq.Error)
-		}
+		prepareLaunchWorkspace(t, n, req)
 
 		f.reply("workspace.create", map[string]any{
 			"workspace": map[string]any{"workspace_id": "w-codex-fc", "label": "Codex"},
@@ -607,19 +607,9 @@ func TestBackendWorkspaceCodexStartupFailureRecoveryAndFailClosed(t *testing.T) 
 		home = moveHome(t, n, home)
 		source := localWorkspaceSource(t, n, workspaceRemote(t, "trunk"), "")
 		plan := localWorkspacePlan(t, n, source, "")
-		req := taskworkspace.Request{
-			WorkspaceID:  "ws_reject_empty",
-			OperationID:  "op_reject_empty",
-			UseID:        "launch_reject_empty",
-			Plan:         plan,
-			TaskDispatch: true,
-		}
-		if ready := workspaceCall(t, n, "prepare", req); ready.State != "ready" {
-			t.Fatalf("prepare: %s %v", ready.State, ready.Error)
-		}
-		if acq := workspaceCall(t, n, "acquire", req); acq.Error != nil {
-			t.Fatalf("acquire: %v", acq.Error)
-		}
+		req := taskworkspace.Request{WorkspaceID: "ws_reject_empty", OperationID: "op_reject_empty", UseID: "launch_reject_empty",
+			Plan: plan, TaskDispatch: true}
+		prepareLaunchWorkspace(t, n, req)
 		e, lock, err := n.localWorkspace().LockBackendReceipt(req.WorkspaceID, "start", "")
 		if err != nil {
 			t.Fatal(err)
@@ -672,38 +662,61 @@ func TestBackendWorkspaceLaunchStoppedRecoveryAndFailClosed(t *testing.T) {
 		n, f, home, rh := piHerdrNode(t)
 		home = moveHome(t, n, home)
 		plan := workspacePlan(t, home, repository.LayoutContainer)
-		req := taskworkspace.Request{
-			WorkspaceID:  wsID,
-			OperationID:  opID,
-			UseID:        useID,
-			Plan:         plan,
-			TaskDispatch: true,
-		}
-		if ready := workspaceCall(t, n, "prepare", req); ready.State != "ready" {
-			t.Fatalf("prepare: %s %v", ready.State, ready.Error)
-		}
-		if acq := workspaceCall(t, n, "acquire", req); acq.Error != nil {
-			t.Fatalf("acquire: %v", acq.Error)
-		}
+		req := taskworkspace.Request{WorkspaceID: wsID, OperationID: opID, UseID: useID,
+			Plan: plan, TaskDispatch: true}
+		prepareLaunchWorkspace(t, n, req)
 		return n, f, rh, req
 	}
 
 	writeLaunch := func(t *testing.T, n *Node, req taskworkspace.Request, launch *taskworkspace.Launch) {
 		t.Helper()
-		path := filepath.Join(n.dir, "task-workspaces", taskworkspace.Hash(req.WorkspaceID), "receipt.json")
-		raw, err := os.ReadFile(path)
-		if err != nil {
-			t.Fatal(err)
-		}
-		var journal workspaceJournal
-		if err := json.Unmarshal(raw, &journal); err != nil {
-			t.Fatal(err)
-		}
-		journal.Launch = launch
-		if err := localws.WriteReceipt(path, &journal); err != nil {
-			t.Fatal(err)
-		}
+		editLaunchReceipt(t, n, req, func(j *workspaceJournal) { j.Launch = launch })
 	}
+
+	t.Run("rework after a short Codex stage", func(t *testing.T) {
+		n, f, _, req := setupWorkspace(t, "ws_rework", "op_rework", "launch_writer")
+		n.codices = newCodexRegistry()
+		n.codices.scan = func() []codexProcess { return nil }
+		complete := true
+		n.codices.checked = func() ([]codexProcess, bool) { return nil, complete }
+		fixtureCodexIndex(n.codices)
+		n.configureCodex(proto.CodexConfig{})
+		n.codexHanded()
+		f.reply("session.snapshot", snapshot(nil, nil, nil, nil))
+		now := time.Now()
+		writeRollout(t, n.home, startThread, req.Plan.RootPath, now, now)
+		n.state.put(startThread, sessionState{Cwd: req.Plan.RootPath, Launcher: "codex", StartedAt: now.Add(-time.Second)})
+		writeLaunch(t, n, req, &taskworkspace.Launch{UseID: req.UseID, SessionID: startThread, TaskDispatch: true})
+		if s := byID(listSessions(t, n))[startThread]; s.SourceKind != "codex_history" || s.ReadOnlyReason != stoppedReason {
+			t.Fatalf("expected stopped Codex history, got %+v", s)
+		}
+		blocked := func() {
+			t.Helper()
+			if r := workspaceCall(t, n, "release", req); r.Error == nil || r.Error.Code != "worktree_in_use" {
+				t.Fatal("released without proof of a stopped writer", r)
+			}
+		}
+		n.takeovers.lockHeld = func(codexSource) bool { return true }
+		blocked()
+		n.takeovers.lockHeld = nil
+		n.takeovers.writers = func(codexSource) ([]codexWriter, error) { return []codexWriter{{}}, nil }
+		blocked()
+		n.takeovers.writers = nil
+		complete = false
+		blocked()
+		complete = true
+		codexResumes.Store(startThread, now)
+		t.Cleanup(func() { codexResumes.Delete(startThread) })
+		blocked()
+		codexResumes.Delete(startThread)
+		if r := workspaceCall(t, n, "release", req); r.Error != nil || r.Launch != nil {
+			t.Fatal("stopped Codex stage blocked rework", r.Error)
+		}
+		req.UseID = "launch_rework"
+		if r := workspaceCall(t, n, "acquire", req); r.Error != nil {
+			t.Fatal(r.Error)
+		}
+	})
 
 	t.Run("runtime session vanished after restart releases and allows cleanup", func(t *testing.T) {
 		n, f, rh, req := setupWorkspace(t, "ws_rt_gone", "op_rt_gone", "launch_rt_gone")
@@ -731,8 +744,7 @@ func TestBackendWorkspaceLaunchStoppedRecoveryAndFailClosed(t *testing.T) {
 		}
 		rt := dialRuntimeAt(t, rh.path, hello)
 		probeResult := error(&rpc.Error{Code: codeNotFound, Message: "session not found"})
-		rt.mu.Lock()
-		rt.answer = func(method string, _ json.RawMessage) (any, error) {
+		setRuntimeAnswer(rt, func(method string, _ json.RawMessage) (any, error) {
 			if method == "session.items" {
 				if probeResult != nil {
 					return nil, probeResult
@@ -740,8 +752,7 @@ func TestBackendWorkspaceLaunchStoppedRecoveryAndFailClosed(t *testing.T) {
 				return map[string]any{"items": []any{}}, nil
 			}
 			return map[string]any{"ok": true}, nil
-		}
-		rt.mu.Unlock()
+		})
 		if r := workspaceCall(t, n, "release", req); r.Error == nil || r.Error.Code != "worktree_in_use" {
 			t.Fatalf("unlisted runtime released checkout: %+v", r)
 		}
@@ -775,49 +786,51 @@ func TestBackendWorkspaceLaunchStoppedRecoveryAndFailClosed(t *testing.T) {
 		}
 	})
 
-	t.Run("known runtime session live vs evicted", func(t *testing.T) {
-		n, f, rh, req := setupWorkspace(t, "ws_rt_known", "op_rt_known", "launch_rt_known")
-		f.reply("session.snapshot", snapshot(nil, nil, nil, nil))
-		const sid = "paseo-session-01"
-		writeLaunch(t, n, req, &taskworkspace.Launch{UseID: req.UseID, SessionID: sid, TaskDispatch: true})
-
-		rt := dialRuntimeAt(t, rh.path, paseoEngineHello())
-		rt.mu.Lock()
-		rt.answer = func(method string, _ json.RawMessage) (any, error) {
-			if method == "session.items" {
-				return nil, &rpc.Error{Code: codeNotFound, Message: "not found"}
+	for _, reply := range []string{"evicted", "missing", "open", "closed"} {
+		t.Run("known runtime session "+reply, func(t *testing.T) {
+			n, f, rh, req := setupWorkspace(t, "ws_rt_known", "op_rt_known", "launch_rt_known")
+			f.reply("session.snapshot", snapshot(nil, nil, nil, nil))
+			const sid = "paseo-session-01"
+			writeLaunch(t, n, req, &taskworkspace.Launch{UseID: req.UseID, SessionID: sid, TaskDispatch: true})
+			rt := dialRuntimeAt(t, rh.path, paseoEngineHello())
+			setRuntimeAnswer(rt, func(method string, _ json.RawMessage) (any, error) {
+				if method == "session.items" && (reply == "missing" || reply == "evicted") {
+					return nil, &rpc.Error{Code: codeNotFound, Message: "not found"}
+				}
+				return map[string]any{"closed": reply == "closed"}, nil
+			})
+			publish := func(rows ...proto.Session) {
+				if err := rt.peer.Notify("runtime.sessions", map[string]any{"sessions": rows}); err != nil {
+					t.Fatal(err)
+				}
+				waitFor(t, "runtime session list", func() bool {
+					h, _, known := n.runtimes.belongs(sid)
+					if !known || h == nil {
+						return false
+					}
+					row, listed := h.row(sid)
+					return !listed && len(rows) == 0 || listed && len(rows) == 1 && row.Status == rows[0].Status
+				})
 			}
-			return map[string]any{"ok": true}, nil
-		}
-		rt.mu.Unlock()
-		if err := rt.peer.Notify("runtime.sessions", map[string]any{
-			"sessions": []map[string]any{{"session_id": sid, "cwd": req.Plan.RootPath, "status": proto.StatusWorking}},
-		}); err != nil {
-			t.Fatal(err)
-		}
-		waitFor(t, "runtime owns live session", func() bool { h, _, known := n.runtimes.belongs(sid); return known && h != nil })
-
-		// Live runtime session must refuse release.
-		if r := workspaceCall(t, n, "release", req); r.Error == nil || r.Error.Code != "worktree_in_use" {
-			t.Fatalf("live runtime session released checkout: %+v", r)
-		}
-
-		// Runtime removes session from list (still known in registry) and answers not_found: release succeeds.
-		if err := rt.peer.Notify("runtime.sessions", map[string]any{"sessions": []any{}}); err != nil {
-			t.Fatal(err)
-		}
-		waitFor(t, "runtime dropped session from list", func() bool {
-			h, _, known := n.runtimes.belongs(sid)
-			if !known || h == nil {
-				return false
+			publish(proto.Session{SessionID: sid, Cwd: req.Plan.RootPath, Status: proto.StatusWorking})
+			if r := workspaceCall(t, n, "release", req); r.Error == nil || r.Error.Code != "worktree_in_use" {
+				t.Fatal("live runtime session released checkout")
 			}
-			_, listed := h.row(sid)
-			return !listed
+			if reply == "evicted" {
+				publish([]proto.Session{}...)
+			} else {
+				publish(proto.Session{SessionID: sid, Cwd: req.Plan.RootPath, Status: proto.StatusDone})
+			}
+			r := workspaceCall(t, n, "release", req)
+			if reply == "evicted" || reply == "closed" {
+				if r.Error != nil || r.Launch != nil || len(r.Uses) != 0 {
+					t.Fatalf("stopped runtime retained: %+v", r)
+				}
+			} else if r.Error == nil || r.Error.Code != "worktree_in_use" {
+				t.Fatalf("unconfirmed session released: %+v", r)
+			}
 		})
-		if r := workspaceCall(t, n, "release", req); r.Error != nil || r.Launch != nil || len(r.Uses) != 0 {
-			t.Fatalf("evicted known runtime session did not release: %+v", r)
-		}
-	})
+	}
 
 	t.Run("terminal session vanished after restart vs host failure and loading state", func(t *testing.T) {
 		n, f, _, req := setupWorkspace(t, "ws_term_gone", "op_term_gone", "launch_term_gone")
@@ -905,19 +918,7 @@ func TestBackendWorkspaceLaunchStoppedRecoveryAndFailClosed(t *testing.T) {
 
 		// Inject a stale second use alongside the live active launch; releasing the stale use must
 		// drop only the stale use while keeping the live launch and active use intact.
-		path := filepath.Join(n.dir, "task-workspaces", taskworkspace.Hash(req.WorkspaceID), "receipt.json")
-		raw, err := os.ReadFile(path)
-		if err != nil {
-			t.Fatal(err)
-		}
-		var journal workspaceJournal
-		if err := json.Unmarshal(raw, &journal); err != nil {
-			t.Fatal(err)
-		}
-		journal.Uses = []string{"launch_active", "launch_stale"}
-		if err := localws.WriteReceipt(path, &journal); err != nil {
-			t.Fatal(err)
-		}
+		editLaunchReceipt(t, n, req, func(j *workspaceJournal) { j.Uses = []string{"launch_active", "launch_stale"} })
 		f.reply("session.snapshot", snapshot(nil, nil, []any{
 			claudeAgent(freshID, proto.StatusWorking, "w-re:p1", "w-re:t1", "w-re", req.Plan.RootPath, "Retry"),
 		}, nil))

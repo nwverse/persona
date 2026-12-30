@@ -3,6 +3,8 @@ package lark
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"os"
 	"strconv"
 	"strings"
@@ -370,8 +372,10 @@ func TestTaskResultCardGolden(t *testing.T) {
 }
 
 // TestTaskDigest230028Fallback reproduces the production rejection class end-to-end through the
-// Layer task digest path: the first (full F1) card is refused with 230028 EMAIL_ADDRESS, and the
-// send guard must post the deterministic content-free sensitive fallback card with the App link.
+// Layer task digest path: the first (full F1) card is refused with 230028 EMAIL_ADDRESS, the
+// send guard retries once with a redacted copy (without the raw email), and when that retry is
+// still refused with 230028 it posts the deterministic content-free sensitive fallback card with
+// the App link.
 func TestTaskDigest230028Fallback(t *testing.T) {
 	now := time.Unix(95_000, 0)
 	f := newFakeHub()
@@ -382,7 +386,7 @@ func TestTaskDigest230028Fallback(t *testing.T) {
 	posts := 0
 	f.answerApp(AppFeishu, FeishuPost, func(json.RawMessage) (any, error) {
 		posts++
-		if posts == 1 {
+		if posts <= 2 {
 			return nil, &botcard.APIError{Op: "send", Code: 230028,
 				Msg: "The messages do NOT pass the audit, ext=contain sensitive data: EMAIL_ADDRESS"}
 		}
@@ -398,14 +402,25 @@ func TestTaskDigest230028Fallback(t *testing.T) {
 	layer.TaskDigestMirror(context.Background(), to, turn)
 
 	params := f.appParams(AppFeishu, FeishuPost)
-	if len(params) != 2 {
-		t.Fatalf("FeishuPost calls = %d, want 2 (original + sensitive fallback)", len(params))
+	if len(params) != 3 {
+		t.Fatalf("FeishuPost calls = %d, want 3 (original + redacted retry + sensitive fallback)", len(params))
 	}
 	firstCard, _ := params[0]["card"].(string)
 	if !strings.Contains(firstCard, "alice@example.com") {
 		t.Fatalf("first card should be the rejected PII-bearing F1 card:\n%s", firstCard)
 	}
-	safeCard, _ := params[1]["card"].(string)
+	redactedCard, _ := params[1]["card"].(string)
+	if strings.Contains(redactedCard, "alice@example.com") {
+		t.Fatalf("redacted retry leaked the original email:\n%s", redactedCard)
+	}
+	redactedNote := i18n.T(i18n.En, "assistant-feishu_cards.sensitive_redacted_note")
+	if !strings.Contains(redactedCard, redactedNote) {
+		t.Fatalf("redacted retry missing notation note %q:\n%s", redactedNote, redactedCard)
+	}
+	if err := botcard.ValidateCardNesting(redactedCard); err != nil {
+		t.Fatalf("redacted retry nesting invalid: %v\n%s", err, redactedCard)
+	}
+	safeCard, _ := params[2]["card"].(string)
 	notice := i18n.T(i18n.En, "assistant-feishu_cards.sensitive_card_notice")
 	if !strings.Contains(safeCard, notice) {
 		t.Fatalf("fallback card missing sensitive notice:\n%s", safeCard)
@@ -418,6 +433,46 @@ func TestTaskDigest230028Fallback(t *testing.T) {
 	}
 	if err := botcard.ValidateCardNesting(safeCard); err != nil {
 		t.Fatalf("fallback card nesting invalid: %v\n%s", err, safeCard)
+	}
+}
+
+// notStartedSend is a send the core's fence refused before anything went out (roundbind.ErrSendNotStarted's shape).
+type notStartedSend struct{ error }
+
+func (notStartedSend) SendNotStarted() bool { return true }
+
+// postScriptHost answers each Post with the next of errs.
+type postScriptHost struct {
+	Host
+	errs []error
+}
+
+func (h *postScriptHost) Post(context.Context, feishuTarget, string, *botcard.Card, string, string) (string, error) {
+	err := h.errs[0]
+	h.errs = h.errs[1:]
+	return "", err
+}
+
+// TestSensitiveFallbackError: a fallback card refused before it was sent is told as such, so that the caller sends it
+// later; one that failed otherwise leaves the original rejection.
+func TestSensitiveFallbackError(t *testing.T) {
+	audit := &botcard.APIError{Op: "send", Code: 230028, Msg: "The messages do NOT pass the audit"}
+	refused, timeout := notStartedSend{errors.New("the writer lease is lost")}, errors.New("gateway timeout")
+	for _, c := range []struct {
+		name            string
+		fallback, wants error
+	}{{"refused before send", fmt.Errorf("post: %w", refused), refused}, {"failed in flight", timeout, audit}} {
+		t.Run(c.name, func(t *testing.T) {
+			svc := newTestService(t, newFakeHub())
+			h := &postScriptHost{Host: svc, errs: []error{audit, c.fallback}}
+			_, err := core{h: host{h, given(svc)}, t: &turns{h: host{h, given(svc)}}}.botPostTo(t.Context(), feishuTarget{}, "", botcard.NewCard("t", botcard.Red, "t"), "t", "")
+			if !errors.Is(err, c.wants) {
+				t.Fatalf("botPostTo error = %v, want %v", err, c.wants)
+			}
+			if len(h.errs) != 0 {
+				t.Fatalf("%d posts left, want the card and its fallback sent", len(h.errs))
+			}
+		})
 	}
 }
 

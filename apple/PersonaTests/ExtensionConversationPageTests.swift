@@ -2,11 +2,12 @@ import Foundation
 import Testing
 @testable import Persona
 import PersonaWire
+import PersonaExtensionWire
 
 @MainActor @Suite(.serialized)
 struct ExtensionConversationPageTests {
     private static let streamFeatures = ["extension_ui_stream_v1", "extension_ui_conversation_v1"]
-    private static let path = "/api/v1/plugins/example/-/ui/page"
+    private static let path = "/api/v1/extensions/example/-/ui/page"
     private static let intent = #"{"conversation":{"scope":"note","object_ref":"obj_abcd","prompt_id":"review","presentation":"panel"}}"#
     private static let row = #"{"sessions":[{"machine_id":"box","session_id":"thread","assistant":true,"manager":"owner"}]}"#
 

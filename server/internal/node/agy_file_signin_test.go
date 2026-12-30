@@ -12,9 +12,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/nwverse/persona/server/internal/agentexec/agy"
-	"github.com/nwverse/persona/server/internal/agentexec/modelpool"
-	"github.com/nwverse/persona/server/internal/node/agygeminidir"
+	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
+	"github.com/nwverse/persona/server/internal/node/agentexec/agy/agygeminidir"
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelpool"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -47,7 +47,7 @@ func fileSignInValues(env []string) []string {
 	return out
 }
 
-// TestAgyKeepsFileSignIn moved to agentexec/agy/signin_files_test.go (W6-5 #33387).
+// TestAgyKeepsFileSignIn moved to node/agentexec/agy/signin_files_test.go (W6-5 #33387).
 
 // agyTokenIso is a model.run folder whose data directory links a token file when token is true.
 func agyTokenIso(t *testing.T, token, byFlag bool) agygeminidir.Isolation {
@@ -82,7 +82,7 @@ func TestAgyWarmShellLauncherKeepsFileSignIn(t *testing.T) {
 	t.Setenv(agy.FileSignInEnv, "")
 	os.Unsetenv(agy.FileSignInEnv)
 	for _, token := range []bool{true, false} {
-		cmd, err := (&Node{}).buildAgyWarmCmd(proto.ModelRunParams{Launcher: "agy"}, false, modelpool.Launch{}, t.TempDir(), agyTokenIso(t, token, token))
+		cmd, err := (&Node{}).agyRuns().buildAgyWarmCmd(proto.ModelRunParams{Launcher: "agy"}, false, modelpool.Launch{}, t.TempDir(), agyTokenIso(t, token, token))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -156,7 +156,7 @@ func TestAgyLauncherModelsKeepsFileSignIn(t *testing.T) {
 	os.Unsetenv("ANTIGRAVITY_CLI_CONFIG_DIR")
 	for _, token := range []bool{true, false} {
 		home, _ := agyTokenHome(t, token)
-		cmd, err := (&Node{home: home}).agentModelsCommand(context.Background(), "agy", agyAgent, t.TempDir())
+		cmd, err := modelsCommand(context.Background(), &Node{home: home}, "agy", agyAgent, t.TempDir())
 		if err != nil {
 			t.Fatal(err)
 		}

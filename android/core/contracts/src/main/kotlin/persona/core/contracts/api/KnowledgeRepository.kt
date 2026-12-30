@@ -10,6 +10,18 @@ import persona.core.contracts.generated.LarkJoinRecordingID
 import persona.core.contracts.generated.LarkMeetingJoin
 import persona.core.contracts.generated.LarkMeetingJoinRequest
 import persona.core.contracts.generated.LarkUpcomingMeetings
+import persona.core.contracts.generated.MeetingBooking
+import persona.core.contracts.generated.MeetingBookingID
+import persona.core.contracts.generated.MeetingBookingRepeat
+import persona.core.contracts.generated.MeetingBookingRequest
+import persona.core.contracts.generated.MeetingBookings
+import persona.core.contracts.generated.MeetingCalendarGrant
+import persona.core.contracts.generated.MeetingEventID
+import persona.core.contracts.generated.MeetingJoin
+import persona.core.contracts.generated.MeetingJoinID
+import persona.core.contracts.generated.MeetingJoinRequest
+import persona.core.contracts.generated.MeetingProviderID
+import persona.core.contracts.generated.MeetingsUpcoming
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.emptyFlow
@@ -21,7 +33,16 @@ import kotlinx.serialization.descriptors.PrimitiveKind
 import kotlinx.serialization.descriptors.PrimitiveSerialDescriptor
 import kotlinx.serialization.encoding.Decoder
 import kotlinx.serialization.encoding.Encoder
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonDecoder
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonEncoder
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
+import java.util.Locale
 
 /** The kinds of the knowledge base, in the order the list offers them (docs/assistant/knowledge.md). */
 @Serializable
@@ -64,6 +85,9 @@ data class KnowledgeEntry(
     val parent: String? = null,
     /** A project's milestone flags (#12927); null without any and from an older hub. Read only on Android. */
     val milestones: List<KnowledgeMilestone>? = null,
+    /** Calendar span supplied by the hub. An entry's update time is not an event time. */
+    @SerialName("start_at") val startAt: String? = null,
+    @SerialName("end_at") val endAt: String? = null,
 ) {
     val key: String get() = "$kind/$id"
 }
@@ -406,6 +430,198 @@ sealed interface ProjectLessonMutationResult {
     data class ChangedElsewhere(override val list: ProjectLessonsList) : ProjectLessonMutationResult
 }
 
+/** Kind of an effective project memory record (`GET /api/v1/kb/projects/{id}/memory`, #33599, PR #44155). */
+@Serializable(with = ProjectMemoryKindSerializer::class)
+enum class ProjectMemoryKind(val wire: String) {
+    Outcome("outcome"),
+    Decision("decision"),
+    Pitfall("pitfall"),
+    Unknown("unknown");
+
+    companion object {
+        fun fromWire(value: String): ProjectMemoryKind =
+            entries.firstOrNull { it != Unknown && it.wire == value.trim().lowercase(Locale.ROOT) } ?: Unknown
+    }
+}
+
+object ProjectMemoryKindSerializer : KSerializer<ProjectMemoryKind> {
+    override val descriptor = PrimitiveSerialDescriptor("persona.core.contracts.api.ProjectMemoryKind", PrimitiveKind.STRING)
+    override fun deserialize(decoder: Decoder): ProjectMemoryKind {
+        if (decoder is JsonDecoder) {
+            val raw = (decoder.decodeJsonElement() as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull
+            return raw?.let(ProjectMemoryKind::fromWire) ?: ProjectMemoryKind.Unknown
+        }
+        return ProjectMemoryKind.fromWire(decoder.decodeString())
+    }
+    override fun serialize(encoder: Encoder, value: ProjectMemoryKind) = encoder.encodeString(value.wire)
+}
+
+/** One effective project memory record returned by `GET` or `DELETE /api/v1/kb/projects/{id}/memory`. */
+@Serializable
+data class ProjectMemoryRecord(
+    val id: String,
+    val type: ProjectMemoryKind = ProjectMemoryKind.Unknown,
+    val text: String = "",
+    @SerialName("recorded_at") val recordedAt: String? = null,
+    val source: String? = null,
+    val summary: String? = null,
+)
+
+private fun JsonObject.nonBlankStringField(key: String): String? =
+    (this[key] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull?.takeIf { it.isNotBlank() }
+
+private fun JsonObject.rawStringField(key: String): String? =
+    (this[key] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull
+
+/**
+ * Tolerant list serializer for project memory records: skips null/non-object/blank-id entries and defaults unknown
+ * or non-string fields so newer server shapes or one damaged line never fail the whole list.
+ */
+object TolerantProjectMemoryRecordListSerializer : KSerializer<List<ProjectMemoryRecord>> {
+    override val descriptor = JsonElement.serializer().descriptor
+
+    override fun deserialize(decoder: Decoder): List<ProjectMemoryRecord> {
+        if (decoder !is JsonDecoder) return emptyList()
+        val array = decoder.decodeJsonElement() as? JsonArray ?: return emptyList()
+        val out = ArrayList<ProjectMemoryRecord>(array.size)
+        for (element in array) {
+            val obj = element as? JsonObject ?: continue
+            val id = obj.nonBlankStringField("id") ?: continue
+            val type = obj.rawStringField("type")?.let(ProjectMemoryKind::fromWire) ?: ProjectMemoryKind.Unknown
+            val text = obj.rawStringField("text").orEmpty()
+            out += ProjectMemoryRecord(
+                id = id,
+                type = type,
+                text = text,
+                recordedAt = obj.nonBlankStringField("recorded_at"),
+                source = obj.nonBlankStringField("source"),
+                summary = obj.nonBlankStringField("summary"),
+            )
+        }
+        return out
+    }
+
+    override fun serialize(encoder: Encoder, value: List<ProjectMemoryRecord>) {
+        if (encoder is JsonEncoder) {
+            val elements = value.map { record ->
+                buildJsonObject {
+                    put("id", JsonPrimitive(record.id))
+                    put("type", JsonPrimitive(record.type.wire))
+                    put("text", JsonPrimitive(record.text))
+                    record.recordedAt?.let { put("recorded_at", JsonPrimitive(it)) }
+                    record.source?.let { put("source", JsonPrimitive(it)) }
+                    record.summary?.let { put("summary", JsonPrimitive(it)) }
+                }
+            }
+            encoder.encodeJsonElement(JsonArray(elements))
+        }
+    }
+}
+
+/** Response of `GET /api/v1/kb/projects/{id}/memory`. */
+@Serializable
+data class ProjectMemoryList(
+    @Serializable(with = TolerantProjectMemoryRecordListSerializer::class)
+    val records: List<ProjectMemoryRecord> = emptyList(),
+)
+
+/** Resolution reported by `DELETE /api/v1/kb/projects/{id}/memory/{record}` (#33599, PR #44155). */
+@Serializable(with = ProjectMemoryRetireStatusSerializer::class)
+enum class ProjectMemoryRetireStatus(val wire: String) {
+    Created("created"),
+    Already("already"),
+    Tombstone("tombstone"),
+    Hidden("hidden"),
+    Unknown("unknown");
+
+    companion object {
+        fun fromWire(value: String): ProjectMemoryRetireStatus =
+            entries.firstOrNull { it != Unknown && it.wire == value.trim().lowercase(Locale.ROOT) } ?: Unknown
+    }
+}
+
+object ProjectMemoryRetireStatusSerializer : KSerializer<ProjectMemoryRetireStatus> {
+    override val descriptor = PrimitiveSerialDescriptor("persona.core.contracts.api.ProjectMemoryRetireStatus", PrimitiveKind.STRING)
+    override fun deserialize(decoder: Decoder): ProjectMemoryRetireStatus {
+        if (decoder is JsonDecoder) {
+            val raw = (decoder.decodeJsonElement() as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull
+            return raw?.let(ProjectMemoryRetireStatus::fromWire) ?: ProjectMemoryRetireStatus.Unknown
+        }
+        return ProjectMemoryRetireStatus.fromWire(decoder.decodeString())
+    }
+    override fun serialize(encoder: Encoder, value: ProjectMemoryRetireStatus) = encoder.encodeString(value.wire)
+}
+
+/** The `memory_retired` tombstone named in a retire response (null when the target was only hidden by a newer record). */
+@Serializable
+data class ProjectMemoryTombstone(
+    val id: String = "",
+    @SerialName("supersedes_id") val supersedesId: String? = null,
+    val reason: String? = null,
+    @SerialName("recorded_at") val recordedAt: String? = null,
+)
+
+/** Tolerant nullable serializer so `null` or an unexpected shape for `record` never fails the retire response decode. */
+object TolerantProjectMemoryTombstoneSerializer : KSerializer<ProjectMemoryTombstone?> {
+    override val descriptor = JsonElement.serializer().descriptor
+
+    override fun deserialize(decoder: Decoder): ProjectMemoryTombstone? {
+        if (decoder !is JsonDecoder) return null
+        val obj = decoder.decodeJsonElement() as? JsonObject ?: return null
+        return ProjectMemoryTombstone(
+            id = obj.rawStringField("id").orEmpty(),
+            supersedesId = obj.nonBlankStringField("supersedes_id"),
+            reason = obj.nonBlankStringField("reason"),
+            recordedAt = obj.nonBlankStringField("recorded_at"),
+        )
+    }
+
+    override fun serialize(encoder: Encoder, value: ProjectMemoryTombstone?) {
+        if (encoder is JsonEncoder) {
+            if (value == null) {
+                encoder.encodeJsonElement(JsonNull)
+            } else {
+                encoder.encodeJsonElement(
+                    buildJsonObject {
+                        put("id", JsonPrimitive(value.id))
+                        value.supersedesId?.let { put("supersedes_id", JsonPrimitive(it)) }
+                        value.reason?.let { put("reason", JsonPrimitive(it)) }
+                        value.recordedAt?.let { put("recorded_at", JsonPrimitive(it)) }
+                    },
+                )
+            }
+        }
+    }
+}
+
+/** Wire body of `200` from `DELETE /api/v1/kb/projects/{id}/memory/{record}`. */
+@Serializable
+data class ProjectMemoryRetireResponse(
+    val status: ProjectMemoryRetireStatus = ProjectMemoryRetireStatus.Unknown,
+    @Serializable(with = TolerantProjectMemoryTombstoneSerializer::class)
+    val record: ProjectMemoryTombstone? = null,
+    @Serializable(with = TolerantProjectMemoryRecordListSerializer::class)
+    val records: List<ProjectMemoryRecord> = emptyList(),
+)
+
+/** Outcome of retiring one project memory record (`DELETE /api/v1/kb/projects/{id}/memory/{record}`). */
+sealed interface ProjectMemoryRetireResult {
+    /** The hub answered `200` with its resolution status, optional tombstone, and authoritative post-request list. */
+    data class Retired(
+        val status: ProjectMemoryRetireStatus,
+        val record: ProjectMemoryTombstone? = null,
+        val records: List<ProjectMemoryRecord> = emptyList(),
+    ) : ProjectMemoryRetireResult {
+        val alreadyRetired: Boolean
+            get() = status == ProjectMemoryRetireStatus.Already ||
+                status == ProjectMemoryRetireStatus.Tombstone ||
+                status == ProjectMemoryRetireStatus.Hidden
+    }
+
+    /** The hub answered `404`: the record (or project) is no longer present on the hub. */
+    data class NotFound(val message: String? = null) : ProjectMemoryRetireResult
+}
+
 /**
  * Tagging and manual edits (`PUT /api/v1/kb/{kind}/{id}`); the hub keeps them over its automatic writes. Only fields
  * that are non-null go on the wire; explicit empty values (such as `pinned = ""`, `parent = ""`, or empty [tags])
@@ -564,6 +780,18 @@ interface KnowledgeRepository {
     suspend fun deleteProjectLesson(projectId: String, lessonId: String): ProjectLessonMutationResult =
         throw UnsupportedOperationException("Project lessons unavailable")
 
+    /** Reads a project's effective memory records, newest first (`GET /api/v1/kb/projects/{id}/memory`). */
+    suspend fun projectMemory(projectId: String): ProjectMemoryList =
+        throw UnsupportedOperationException("Project memory unavailable")
+
+    /** Retires one project memory record with an optional reason (`DELETE /api/v1/kb/projects/{id}/memory/{record}`). */
+    suspend fun retireProjectMemory(
+        projectId: String,
+        recordId: String,
+        reason: String = "",
+    ): ProjectMemoryRetireResult =
+        throw UnsupportedOperationException("Project memory unavailable")
+
     /** Asks for a recording's minutes, new or again (`POST /api/v1/recordings/{id}/minutes`, #2738): `409` while its transcript isn't complete. */
     suspend fun makeMinutes(id: String): Unit = throw UnsupportedOperationException("Minutes unavailable")
 
@@ -642,6 +870,44 @@ interface KnowledgeRepository {
     /** Enables meeting permissions on the paired Feishu bot (`POST /api/v1/bots/feishu/meetings/configure`, #32149). */
     suspend fun configureFeishuMeetingPermissions(): FeishuMeetingConfigureResponse =
         throw UnsupportedOperationException("Feishu meeting permissions unavailable")
+
+    // --- Provider-neutral meetings API (#33038, docs/protocol/protocol.md "Meetings: joining and booking ahead") ---
+
+    /** Reads upcoming online meetings across every provider with a ready calendar (`GET /api/v1/meetings/upcoming`). */
+    suspend fun meetingsUpcoming(days: Int = 14, from: String? = null): MeetingsUpcoming =
+        throw UnsupportedOperationException("Meetings unavailable")
+
+    /** Starts one-tap calendar authorization for a provider (`POST /api/v1/meetings/calendar-grant`). */
+    suspend fun meetingsCalendarGrant(provider: MeetingProviderID): MeetingCalendarGrant =
+        throw UnsupportedOperationException("Meetings unavailable")
+
+    /** Sends the assistant into a meeting now (`POST /api/v1/meetings/join`). */
+    suspend fun meetingsJoin(request: MeetingJoinRequest): MeetingJoin =
+        throw UnsupportedOperationException("Meetings unavailable")
+
+    /** Reads one join (`GET /api/v1/meetings/joins/{id}`). */
+    suspend fun meetingsJoinStatus(id: MeetingJoinID): MeetingJoin =
+        throw UnsupportedOperationException("Meetings unavailable")
+
+    /** Stops a waiting join (`DELETE /api/v1/meetings/joins/{id}`). */
+    suspend fun meetingsCancelJoin(id: MeetingJoinID): MeetingJoin =
+        throw UnsupportedOperationException("Meetings unavailable")
+
+    /** Reads every booking (`GET /api/v1/meetings/bookings`). */
+    suspend fun meetingsBookings(): MeetingBookings =
+        throw UnsupportedOperationException("Meetings unavailable")
+
+    /** Books the assistant into a meeting ahead (`POST /api/v1/meetings/bookings`). */
+    suspend fun meetingsBook(request: MeetingBookingRequest): MeetingBooking =
+        throw UnsupportedOperationException("Meetings unavailable")
+
+    /** Skips the next (or a named) occurrence of a series booking (`POST /api/v1/meetings/bookings/{id}/skip`). */
+    suspend fun meetingsSkipBooking(id: MeetingBookingID, eventId: MeetingEventID? = null): MeetingBooking =
+        throw UnsupportedOperationException("Meetings unavailable")
+
+    /** Cancels a booking, naming what the owner saw (`DELETE /api/v1/meetings/bookings/{id}?repeat=`). */
+    suspend fun meetingsCancelBooking(id: MeetingBookingID, repeat: MeetingBookingRepeat): MeetingBookings =
+        throw UnsupportedOperationException("Meetings unavailable")
 }
 
 /** The composition root clears this before disposing a pairing's HTTP client. */

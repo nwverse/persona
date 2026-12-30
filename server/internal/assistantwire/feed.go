@@ -1,11 +1,22 @@
 package assistantwire
 
 import (
+	"bytes"
 	"encoding/json"
+	"errors"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/timelinewire"
 )
 
-// FeedItem is one item the hub inserted into an assistant conversation. Clients merge it with the transcript by At.
+// FeedTurnID names the conversation turn a feed card causally belongs to.
+type FeedTurnID string
+
+// FeedAnchorItemID names the transcript item after which a feed card causally renders (U7 after_item_id).
+type FeedAnchorItemID string
+
+// FeedItem is one item the hub inserted into an assistant conversation. Clients merge it with the transcript by At,
+// or by its optional U7 causal anchor when one is present.
 type FeedItem struct {
 	ID           string    `json:"id"`
 	Conversation string    `json:"conversation"`
@@ -15,19 +26,43 @@ type FeedItem struct {
 	// TodoWriteSeq is the to-do write high-water mark when this task or plan item was published; older hubs omit it.
 	TodoWriteSeq uint64          `json:"todo_write_seq,omitempty"`
 	Body         json.RawMessage `json:"body,omitempty"`
+	// TurnID identifies the conversation turn this card belongs to when the server can prove it. Older hubs omit it.
+	TurnID FeedTurnID `json:"turn_id,omitempty"`
+	// AfterItemID is the transcript item after which this card renders (U7 causal anchor). It shares the historical
+	// branch after_item_id field's meaning; legacy rows and older hubs omit it.
+	AfterItemID FeedAnchorItemID `json:"after_item_id,omitempty"`
+	// CausalSeq is the positive server-assigned causal sequence of this card; 0/absent for legacy rows.
+	CausalSeq int64 `json:"causal_seq,omitempty"`
+	// CausalEpoch is the positive conversation causal generation that wrote this card; 0/absent for legacy rows.
+	CausalEpoch int64 `json:"causal_epoch,omitempty"`
 }
 
 // FeedView identifies a live view card. Ref is the view ID.
 const FeedView = "view"
 
-// FeedNotice is the kind of a line the hub writes into a conversation. Its ref is the to-do id for a task notice, and
-// its body is a FeedNoticeBody. The web reads it in web/src/lib/feed.ts (feedNotice).
+// FeedNotice is the kind of a line the hub writes into a conversation. Its ref is the to-do id for a task notice; an
+// EmptyNudgeExhausted notice instead copies the owner item id into Ref for old clients and is exempt from to-do
+// filtering. Its body is a FeedNoticeBody; the web reads text in web/src/lib/feed.ts (feedNotice).
 const FeedNotice = "notice"
 
 // FeedNoticeBody is a notice's body.
 type FeedNoticeBody struct {
+	// Cause is NoticeCauseRestart on the notice of a turn a restart cut off, so a client does not
+	// explain the missing reply a second time.
+	Cause string `json:"cause,omitempty"`
+
 	Text string `json:"text"`
+	// EmptyNudgeExhausted marks the bounded automatic empty-reply follow-ups for one owner turn as spent. Clients use
+	// it together with OwnerItemID to re-anchor the manual Retry action to that owner segment even though later injected
+	// nudge segments are the transcript's last lines. The same id is also copied to FeedItem.Ref for older web clients;
+	// the feed scope exempts this marker so that Ref is not treated as a to-do id.
+	EmptyNudgeExhausted bool `json:"empty_nudge_exhausted,omitempty"`
+	// OwnerItemID is the original owner item id of an EmptyNudgeExhausted notice.
+	OwnerItemID ConversationItemID `json:"owner_item_id,omitempty"`
 }
+
+// NoticeCauseRestart is FeedNoticeBody.Cause for a turn interrupted by a restart.
+const NoticeCauseRestart = "restart"
 
 // FeedReportBody is the payload of a supervisor's task report.
 type FeedReportBody struct {
@@ -66,11 +101,72 @@ type FeedEventType string
 
 const FeedItemChanged FeedEventType = "assistant_feed"
 
-// FeedEvent carries an inserted or updated item to the clients watching a conversation.
+// FeedEvent carries an inserted or updated item to the clients watching a conversation. TimelineEntries, when present,
+// is the source-authoritative display metadata for Item (and the plan or task cards the item settles) in the same
+// shape a feed read returns; older clients ignore it and keep their own fail-closed rendering.
 type FeedEvent struct {
-	Conversation string        `json:"conversation"`
-	Item         FeedItem      `json:"item"`
-	Type         FeedEventType `json:"type"`
+	Conversation    string                           `json:"conversation"`
+	Item            FeedItem                         `json:"item"`
+	Type            FeedEventType                    `json:"type"`
+	TimelineEntries []timelinewire.TimelineEntryMeta `json:"timeline_entries,omitempty"`
+}
+
+// TaskAudience identifies who a task is meant for: unset (""), human-facing ("human"),
+// autonomous ("autonomous"), or an explicit unknown value decoded from a newer peer ("unknown").
+type TaskAudience string
+
+const (
+	TaskAudienceUnset      TaskAudience = ""
+	TaskAudienceHuman      TaskAudience = "human"
+	TaskAudienceAutonomous TaskAudience = "autonomous"
+	TaskAudienceUnknown    TaskAudience = "unknown"
+)
+
+// ParseTaskAudience normalizes a raw audience string into the closed TaskAudience set.
+func ParseTaskAudience(raw string) TaskAudience {
+	switch TaskAudience(raw) {
+	case TaskAudienceUnset:
+		return TaskAudienceUnset
+	case TaskAudienceHuman:
+		return TaskAudienceHuman
+	case TaskAudienceAutonomous:
+		return TaskAudienceAutonomous
+	default:
+		return TaskAudienceUnknown
+	}
+}
+
+// Valid reports whether a is one of the known audience values (unset, human, or autonomous).
+func (a TaskAudience) Valid() bool {
+	switch a {
+	case TaskAudienceUnset, TaskAudienceHuman, TaskAudienceAutonomous:
+		return true
+	default:
+		return false
+	}
+}
+
+// MarshalJSON encodes known values verbatim and normalizes any unrecognized value to TaskAudienceUnknown.
+func (a TaskAudience) MarshalJSON() ([]byte, error) {
+	return json.Marshal(string(ParseTaskAudience(string(a))))
+}
+
+// UnmarshalJSON decodes empty or null as TaskAudienceUnset, known values verbatim, and any
+// unrecognized string from a newer peer as TaskAudienceUnknown.
+func (a *TaskAudience) UnmarshalJSON(data []byte) error {
+	if a == nil {
+		return errors.New("assistantwire.TaskAudience: UnmarshalJSON on nil pointer")
+	}
+	if bytes.Equal(bytes.TrimSpace(data), []byte("null")) {
+		*a = TaskAudienceUnset
+		return nil
+	}
+	var raw string
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	*a = ParseTaskAudience(raw)
+	return nil
 }
 
 // TaskCard is a stable rendering slot for a task's plan, progress and completion.
@@ -89,4 +185,8 @@ type TaskCard struct {
 	Reason    string `json:"reason,omitempty"`
 	ReceiptID string `json:"receipt_id,omitempty"`
 	ReportID  string `json:"report_id,omitempty"`
+	// Audience and OwnerRequested reflect the live to-do's owner-facing flags so timeline projection sees updates
+	// made after a plan was created. Older clients ignore these optional fields.
+	Audience       TaskAudience `json:"audience,omitempty"`
+	OwnerRequested bool         `json:"owner_requested,omitempty"`
 }

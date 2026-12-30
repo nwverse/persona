@@ -11,6 +11,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/agentdelivery"
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -19,7 +21,6 @@ import (
 func ownerAnswerRoute(ctx context.Context, askedAt time.Time) context.Context {
 	return withTaskDecisionSend(withOwnerDecisionAnswer(ctx), askedAt)
 }
-
 func TestOwnerAnswerResumesStoppedTaskAgent(t *testing.T) {
 	for _, released := range []bool{false, true} {
 		name := "linked"
@@ -88,7 +89,6 @@ func TestOwnerAnswerResumesStoppedTaskAgent(t *testing.T) {
 		})
 	}
 }
-
 func TestDecisionCardHTTPOptionResumesOriginalSession(t *testing.T) {
 	s, f, todo, _, _ := conclusionService(t, false)
 	waitsForReview(t, s, f, todo.ID, "两种走法")
@@ -128,7 +128,6 @@ func TestDecisionCardHTTPOptionResumesOriginalSession(t *testing.T) {
 		t.Fatal("the resumed structured answer is absent from task history")
 	}
 }
-
 func TestLarkPassWordsResumeStoppedAgent(t *testing.T) {
 	needsLarkLayer(t)
 	s, f, todo, _, _ := conclusionService(t, false)
@@ -148,7 +147,6 @@ func TestLarkPassWordsResumeStoppedAgent(t *testing.T) {
 	}
 	t.Fatalf("OK reply did not resume %s: %v", c.SessionID, startCalls(f))
 }
-
 func TestOwnerAnswerCodexAppServerOfflineRowResumes(t *testing.T) {
 	s, f := newQuietService(t)
 	c := stoppedBoxAgent("codex-app-1")
@@ -172,7 +170,6 @@ func TestOwnerAnswerCodexAppServerOfflineRowResumes(t *testing.T) {
 		t.Fatalf("Codex app-server offline row: resumes=%v sends=%v", resumes, sentToAgent(f))
 	}
 }
-
 func TestOwnerAnswerLiveAgentStillUsesDirectSend(t *testing.T) {
 	s, f := newQuietService(t)
 	c := boxAgent("live0001")
@@ -186,7 +183,6 @@ func TestOwnerAnswerLiveAgentStillUsesDirectSend(t *testing.T) {
 		t.Fatalf("live route started %v and sent %v", startCalls(f), sentToAgent(f))
 	}
 }
-
 func TestOwnerAnswerResumeFailureRecordsTakeoverOnly(t *testing.T) {
 	s, f := newQuietService(t)
 	c := stoppedWithCause("userstop1", proto.StopUser)
@@ -221,7 +217,6 @@ func TestOwnerAnswerResumeFailureRecordsTakeoverOnly(t *testing.T) {
 		t.Fatalf("takeover reason = %q", takeover)
 	}
 }
-
 func TestVerificationFeedbackStartsSuccessorAfterDefiniteResumeRefusal(t *testing.T) {
 	s, f := newQuietService(t)
 	c := stoppedBoxAgent("stop0001")
@@ -245,7 +240,6 @@ func TestVerificationFeedbackStartsSuccessorAfterDefiniteResumeRefusal(t *testin
 		t.Fatalf("expected one failed resume followed by one successor, got %v", starts)
 	}
 }
-
 func TestCompactSendFailureDoesNotStartSuccessorOrReleaseLink(t *testing.T) {
 	s, f := newQuietService(t)
 	c := stoppedBoxAgent("stop-full")
@@ -266,7 +260,7 @@ func TestCompactSendFailureDoesNotStartSuccessorOrReleaseLink(t *testing.T) {
 	})
 	_, err := s.routeToTaskAs(ownerAnswerRoute(t.Context(), time.Now()), todo.Origin, todo.ID,
 		"Please fix the remaining tests", "", "", func(cur Todo) bool { return cur.ID == todo.ID })
-	if err == nil || !answerResumePostStartError(err) || answerResumeCanTakeOver(err) {
+	if err == nil || !agentdelivery.ResumeFailedAfterStart(err) || answerResumeCanTakeOver(err) {
 		t.Fatalf("post-start compaction failure was treated as pre-start: %v", err)
 	}
 	if len(startCalls(f)) != 1 || len(sentToAgent(f)) != 0 {
@@ -277,7 +271,6 @@ func TestCompactSendFailureDoesNotStartSuccessorOrReleaseLink(t *testing.T) {
 		t.Fatalf("resumed Agent link was released: %+v", currentTodo.Agents)
 	}
 }
-
 func TestFullContextStartRefusalCanFallBack(t *testing.T) {
 	s, f := newQuietService(t)
 	c := stoppedBoxAgent("stop-full")
@@ -295,7 +288,7 @@ func TestFullContextStartRefusalCanFallBack(t *testing.T) {
 	})
 	_, err := s.routeToTaskAs(ownerAnswerRoute(t.Context(), time.Now()), todo.Origin, todo.ID,
 		"Please continue", "", "", func(cur Todo) bool { return cur.ID == todo.ID })
-	if err == nil || answerResumePostStartError(err) || !answerResumeCanTakeOver(err) {
+	if err == nil || agentdelivery.ResumeFailedAfterStart(err) || !answerResumeCanTakeOver(err) {
 		t.Fatalf("definite start refusal was classified as post-start: %v", err)
 	}
 	starts := startCalls(f)
@@ -309,7 +302,6 @@ func TestFullContextStartRefusalCanFallBack(t *testing.T) {
 		}
 	}
 }
-
 func TestCompletedNodeWriteUncertainResumeKeepsLink(t *testing.T) {
 	s, f := newQuietService(t)
 	c := stoppedBoxAgent("stop0001")
@@ -333,7 +325,6 @@ func TestCompletedNodeWriteUncertainResumeKeepsLink(t *testing.T) {
 		t.Fatalf("uncertain start released the Agent link: %+v", currentTodo.Agents)
 	}
 }
-
 func TestDeadlineDefaultDoesNotResumeStoppedAgent(t *testing.T) {
 	s, f := newQuietService(t)
 	c := stoppedBoxAgent("stop0001")
@@ -348,7 +339,6 @@ func TestDeadlineDefaultDoesNotResumeStoppedAgent(t *testing.T) {
 		t.Fatalf("an automatic deadline default resumed the Agent: %v", startCalls(f))
 	}
 }
-
 func TestOwnerAnswerPreflightTimeoutCanFallBack(t *testing.T) {
 	s, f := newQuietService(t)
 	c := stoppedBoxAgent("stop0001")
@@ -367,9 +357,8 @@ func TestOwnerAnswerPreflightTimeoutCanFallBack(t *testing.T) {
 		t.Fatalf("session.start was attempted after preflight failure: %v", startCalls(f))
 	}
 }
-
 func TestPreflightTimeoutIsNotAnUncertainStart(t *testing.T) {
-	err := answerResumePreflightError{error: context.DeadlineExceeded}
+	err := agentdelivery.MarkResumePreflight(context.DeadlineExceeded)
 	if answerResumeUncertain(err) {
 		t.Fatal("a preflight timeout was classified as an uncertain start")
 	}
@@ -377,7 +366,6 @@ func TestPreflightTimeoutIsNotAnUncertainStart(t *testing.T) {
 		t.Fatal("a definite pre-start failure should retain the original fallback")
 	}
 }
-
 func TestArchivedAgentInfoTimeoutCanFallBack(t *testing.T) {
 	s, f := newQuietService(t)
 	c := stoppedBoxAgent("stop0001")
@@ -393,7 +381,6 @@ func TestArchivedAgentInfoTimeoutCanFallBack(t *testing.T) {
 		t.Fatalf("preflight timeout did not use the original fallback: %v", err)
 	}
 }
-
 func TestUncertainOwnerAnswerResumeDoesNotFallBack(t *testing.T) {
 	s, f := newQuietService(t)
 	c := stoppedBoxAgent("stop0001")
@@ -409,7 +396,6 @@ func TestUncertainOwnerAnswerResumeDoesNotFallBack(t *testing.T) {
 		t.Fatalf("uncertain resume started %v, sent %v", startCalls(f), sentToAgent(f))
 	}
 }
-
 func TestOwnerAnswerAliasedOwnAgentResumes(t *testing.T) {
 	s, f := newQuietService(t)
 	const placeholder = "agy-w1-p1"
@@ -441,7 +427,6 @@ func TestOwnerAnswerAliasedOwnAgentResumes(t *testing.T) {
 		t.Fatalf("aliased link was not restored: %+v", current.Agents)
 	}
 }
-
 func TestOwnerAnswerActiveOtherAgentDoesNotStartSuccessor(t *testing.T) {
 	s, f := newQuietService(t)
 	stopped := stoppedBoxAgent("stop0001")
@@ -461,7 +446,6 @@ func TestOwnerAnswerActiveOtherAgentDoesNotStartSuccessor(t *testing.T) {
 		t.Fatalf("conflict started %v and sent %v", startCalls(f), sentToAgent(f))
 	}
 }
-
 func TestOwnerAnswerStoppedPredecessorDoesNotBlockResume(t *testing.T) {
 	s, f := newQuietService(t)
 	old := stoppedBoxAgent("stop-old")
@@ -490,7 +474,6 @@ func TestOwnerAnswerStoppedPredecessorDoesNotBlockResume(t *testing.T) {
 		t.Fatalf("resumes = %v, want only %s", resumes, newer.SessionID)
 	}
 }
-
 func TestUncertainOwnerAnswerWakesWaiterWithoutAnotherDelivery(t *testing.T) {
 	s, f := newQuietService(t)
 	c := stoppedBoxAgent("stop0001")
@@ -514,10 +497,8 @@ func TestUncertainOwnerAnswerWakesWaiterWithoutAnotherDelivery(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("leader did not reach session.start")
 	}
-	s.tasks.mu.Lock()
-	st := s.tasks.retrying[todo.ID]
-	s.tasks.mu.Unlock()
-	if st == nil {
+	st, claimed := s.tasks.starts.Claim(todo.ID)
+	if claimed {
 		t.Fatal("leader has no in-flight taskStart")
 	}
 	waiter := make(chan error, 1)
@@ -546,7 +527,6 @@ func TestUncertainOwnerAnswerWakesWaiterWithoutAnotherDelivery(t *testing.T) {
 		t.Fatalf("waiter resent the answer: %v", sends)
 	}
 }
-
 func TestDeliveredOwnerAnswerLetsWaiterSendToResumedSession(t *testing.T) {
 	s, f := newQuietService(t)
 	c := stoppedBoxAgent("stop0001")
@@ -571,10 +551,8 @@ func TestDeliveredOwnerAnswerLetsWaiterSendToResumedSession(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("leader did not reach session.start")
 	}
-	s.tasks.mu.Lock()
-	st := s.tasks.retrying[todo.ID]
-	s.tasks.mu.Unlock()
-	if st == nil {
+	st, claimed := s.tasks.starts.Claim(todo.ID)
+	if claimed {
 		t.Fatal("leader has no in-flight taskStart")
 	}
 	waiter := make(chan error, 1)
@@ -600,11 +578,10 @@ func TestDeliveredOwnerAnswerLetsWaiterSendToResumedSession(t *testing.T) {
 		t.Fatalf("waiter sends = %v, want one second answer", sent)
 	}
 }
-
 func TestAnswerResumeTakeOverClassification(t *testing.T) {
 	if answerResumeCanTakeOver(nil) || answerResumeCanTakeOver(nodeAfterWrite) ||
 		answerResumeCanTakeOver(db.ErrTodoCompleted) || answerResumeCanTakeOver(db.ErrTodoNotFound) ||
-		answerResumeCanTakeOver(errAcceptStore) || answerResumeCanTakeOver(errSendNotKept{}) {
+		answerResumeCanTakeOver(acceptance.ErrStore) || answerResumeCanTakeOver(errSendNotKept{}) {
 		t.Fatal("uncertain or task-state failure was eligible for a second recovery path")
 	}
 	if !answerResumeCanTakeOver(errors.New("launcher unavailable")) {

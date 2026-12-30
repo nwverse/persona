@@ -5,7 +5,6 @@ import (
 	"errors"
 	"reflect"
 	"slices"
-	"time"
 )
 
 // AllowBuiltinHandoff registers this built-in's public ID for a same-ID package
@@ -27,22 +26,23 @@ func (r *Registry) AllowAutoBuiltinHandoff(id string) {
 }
 
 // PersistedBuiltinRow returns the persisted SourceBuiltin row for id, or nil
-// when no such row exists in the store. The unattended auto-handoff uses it to
-// distinguish a real database installation from a memory-only registration.
-func (r *Registry) PersistedBuiltinRow(ctx context.Context, id string) *Record {
+// when no such row exists in the store. An error means it is not known whether
+// there is one. The unattended auto-handoff uses it to distinguish a real
+// database installation from a memory-only registration.
+func (r *Registry) PersistedBuiltinRow(ctx context.Context, id string) (*Record, error) {
 	if r.store == nil {
-		return nil
+		return nil, nil
 	}
 	rows, err := r.store.Extensions(ctx)
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	for i := range rows {
 		if rows[i].ID == id && rows[i].Source == SourceBuiltin {
-			return &rows[i]
+			return &rows[i], nil
 		}
 	}
-	return nil
+	return nil, nil
 }
 
 // AutoBuiltinHandoffOptedIn reports the host's explicit automatic-handoff
@@ -70,12 +70,30 @@ func (row Record) VerifiedBuiltinPredecessor() bool {
 	return row.BuiltinPredecessor && row.hasOfficialMarketKey()
 }
 
+// VerifiedLegacyDataOwner authorizes the predecessor's global, pre-isolation data. The persistent bit is set only
+// by guardHandoff after it found and pinned the authentic old row; NewInstallation is process state and can never
+// prove it. ID == StorageKey keeps this authority in the original installation slot.
+func (row Record) VerifiedLegacyDataOwner() bool {
+	return row.LegacyDataOwner && row.ID == row.StorageKey() && !row.InstalledAt.IsZero() && row.VerifiedBuiltinPredecessor()
+}
+
+// KeepsBuiltinDefaults preserves the default uses of existing verified successors.
+// An installation's age never proves ownership of the built-in's legacy data.
+func (row Record) KeepsBuiltinDefaults() bool {
+	return row.VerifiedLegacyDataOwner() || row.PredatesOwnerProof && row.VerifiedBuiltinPredecessor()
+}
+
 // Stored provenance alone cannot authorize a new handoff. The host also
 // checks the identity and signature of the market before superseding a package.
 func (row Record) hasOfficialMarketKey() bool {
 	market := FromMarket(row.Origin)
 	return row.Source == SourceInstalled && market != "" && row.Origin == MarketOrigin(market, row.ID) &&
-		row.MarketKey != "" && (row.MarketKey == Official.SigningKey || slices.Contains(Official.PreviousSigningKeys, row.MarketKey))
+		officialKey(row.MarketKey)
+}
+
+// officialKey: key is the official market's signing key as a record keeps it, current or retired.
+func officialKey(key string) bool {
+	return key != "" && (key == Official.SigningKey || slices.Contains(Official.PreviousSigningKeys, key))
 }
 
 // Only the installed program can serve a fresh alias. An attached process
@@ -112,7 +130,7 @@ func (r *Registry) checkAutoHandoffPreview(ctx context.Context, old *Extension, 
 		return err
 	}
 	id := old.Record.ID
-	if !r.autoHandoffs[id] || !old.Record.Enabled || old.bootstrapFailed || old.PendingBuiltin != nil ||
+	if !r.autoHandoffs[id] || old.Record.MemoryOnlyBuiltin() || !old.Record.Enabled || old.bootstrapFailed || old.PendingBuiltin != nil ||
 		old.Record.SupersedesPackage() || old.Record.InstalledAt.IsZero() || old.Record.UpdatedAt.IsZero() {
 		return ErrIdentity
 	}
@@ -190,17 +208,29 @@ func (r *Registry) guardHandoff(ctx context.Context, old *Extension, row *Record
 			!slices.Equal(saved.DisabledContributions, want.DisabledContributions) || !slices.Equal(saved.PackOff, want.PackOff) {
 			return ErrSettingsMoved
 		}
-		row.ExpectedID, row.ExpectedVersion = saved.ID, saved.Version
-		row.ExpectedSource, row.ExpectedUpdatedAt = saved.Source, saved.UpdatedAt
+		// Only this persisted row can prove continuity. A real built-in row is the original owner; an installed
+		// successor keeps the proof its own verified predecessor committed. The in-memory `want` bit is not enough.
+		row.LegacyDataOwner = want.Source == SourceBuiltin || saved.LegacyDataOwner
+		row.pinBaseline(saved)
 		row.InstalledAt = saved.InstalledAt
 		return nil
 	}
-	if want.Source != SourceBuiltin || !want.InstalledAt.IsZero() {
+	if want.Source != SourceBuiltin || !want.InstalledAt.IsZero() && !want.MemoryOnlyBuiltin() {
 		return ErrIdentity
 	}
+	// No stored predecessor: this is a new installation even when a compiled built-in is serving the slot.
+	row.LegacyDataOwner = false
 	row.ExpectedID, row.ExpectedVersion = "", ""
+	row.ExpectedSource, row.ExpectedOrigin = "", nil
+	row.ExpectedConfig = nil
 	row.NewInstallation = true
-	row.InstalledAt = r.now()
+	if want.InstalledAt.IsZero() {
+		row.InstalledAt = r.now()
+	} else {
+		// A memory-only built-in keeps the runtime generation it started with; the signed package is inserted
+		// as the first real installation row, never as an update to a row that is not there.
+		row.InstalledAt = want.InstalledAt
+	}
 	return nil
 }
 
@@ -221,6 +251,12 @@ func (r *Registry) rollbackBuiltin(ctx context.Context, old *Extension, actor st
 		return nil, ErrNoBuiltinRollback
 	}
 	if old.Record.Enabled {
+		r.mu.Lock()
+		err := exclusiveConflict(r.extensions, back.Full.Without(old.Record.DisabledContributions))
+		r.mu.Unlock()
+		if err != nil {
+			return nil, err
+		}
 		if err := r.canEnable(ctx, back.Record, back.Full); err != nil {
 			return nil, err
 		}
@@ -274,8 +310,7 @@ func (r *Registry) commitBuiltinRollback(ctx context.Context, old, back *Extensi
 		}
 		return nil, err
 	}
-	row.ExpectedID, row.ExpectedVersion, row.ExpectedSource = "", "", ""
-	row.ExpectedUpdatedAt = time.Time{}
+	row.clearBaseline()
 	back.Record, back.Manifest = row, back.Full.Without(row.DisabledContributions)
 	r.extensions[id] = back
 	delete(r.yielded, id)

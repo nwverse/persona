@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistant/turnread"
+	channelbook "github.com/nwverse/persona/server/internal/assistant/conversation/channels"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/channel"
@@ -20,38 +20,12 @@ import (
 	"github.com/nwverse/persona/server/internal/larkhost"
 	"github.com/nwverse/persona/server/internal/moduleswitch"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/pushrefuse"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 // The channels' pipeline end to end (the hub's transport, the bus, the assistant) is the hub's channels_test.go and
 // bots_test.go; these are the assistant's own parts.
-
-func TestBotStepAndStripContext(t *testing.T) {
-	if s := turnread.BotStep("", proto.Item{Kind: proto.KindToolUse, ToolName: "Bash", ToolInput: json.RawMessage(`{"command":"go test ./...\nmore"}`)}); s != "运行 `go test ./...`" {
-		t.Fatalf("bash step %q", s)
-	}
-	if s := turnread.BotStep("", proto.Item{Kind: proto.KindText}); s != "" {
-		t.Fatalf("text step %q", s)
-	}
-	in := "<persona-context kind=\"context\" title=\"x\" url=\"\">\n快照\n</persona-context>\n真正的问题"
-	if got := stripContext(in); got != "真正的问题" {
-		t.Fatalf("strip %q", got)
-	}
-	for in, want := range map[string]string{
-		"<persona-context kind=\"context\" title=\"x\" url=\"\">\n快照\n</persona-context>\n真正的问题":                                      "真正的问题",
-		"<persona-context>\n快照\n</persona-context>\n<persona-context kind=\"doc\">文档</persona-context>\n问题":                           "问题",
-		"问题\n<persona-context kind=\"context\">\n被截断":                                                                                 "问题",
-		"<persona-context kind=\"quote\" title=\"Persona\">\n含 <persona-context> 标签\n</persona-context>\n\n修":                         "修",
-		"<persona-context kind=\"quote\" title=\"Persona\">\n含 <persona-context>x</persona-context>\n</persona-context>\n\n修":         "修",
-		"<persona-context kind=\"quote\" title=\"Persona\">\n含 &lt;persona-context> 和 &lt;/persona-context>\n</persona-context>\n\n修": "修",
-		"请修 <persona-context> 标签问题": "请修 <persona-context> 标签问题",
-		"<persona-context> 标签裸露，修":  "<persona-context> 标签裸露，修",
-	} {
-		if got := stripContext(in); got != want {
-			t.Fatalf("strip %q = %q, want %q", in, got, want)
-		}
-	}
-}
 
 // Commands run before the normal message's feature gate, so /stop and /status must check botAllowed against the
 // target they resolve: a feature that is off can neither be interrupted nor shown in a status (#3903).
@@ -151,29 +125,6 @@ func TestBotStopFollowsTheRepliedThread(t *testing.T) {
 	}
 }
 
-// The snapshot says which channels each conversation's messages came from (newest first) and where a channel's turn is
-// followed or was just answered: the hub draws the first and leaves the finished push out for the second.
-func TestChannelsReportMarksAndTurns(t *testing.T) {
-	s := newTestService(t, newFakeHub().withMachine())
-	now := time.Date(2026, 11, 4, 10, 0, 0, 0, time.UTC)
-	s.chans.now = func() time.Time { return now }
-	s.noteChannelConversation("wechat", "server", "c1")
-	time.Sleep(2 * time.Millisecond)
-	s.noteChannelConversation(channel.Feishu, "server", "c1")
-	s.chans.mu.Lock()
-	s.loadChannelStateLocked(context.Background())
-	s.chans.st.Runs = append(s.chans.st.Runs, &channel.Run{ID: "r1", Channel: "wechat", MachineID: "server", SessionID: "c2"})
-	s.chans.answered = map[[2]string]time.Time{{"server", "c3"}: now.Add(-time.Minute), {"server", "old"}: now.Add(-2 * time.Hour)}
-	s.chans.mu.Unlock()
-	r := s.channelsReport()
-	if r == nil || len(r.Marks) != 1 || r.Marks[0].SessionID != "c1" || len(r.Marks[0].Channels) != 2 || r.Marks[0].Channels[0] != channel.Feishu {
-		t.Fatalf("marks %+v", r)
-	}
-	if len(r.Turns) != 2 || r.Turns[0].SessionID != "c2" || !r.Turns[0].Answered.IsZero() || r.Turns[1].SessionID != "c3" || r.Turns[1].Answered.IsZero() {
-		t.Fatalf("turns %+v", r.Turns)
-	}
-}
-
 // The turns an older hub kept in the Feishu bot's state come over to the channels' runs once.
 func TestFeishuLegacyRunsMove(t *testing.T) {
 	needsLarkLayer(t) // the chat is the lark module's
@@ -183,7 +134,7 @@ func TestFeishuLegacyRunsMove(t *testing.T) {
 		"runs": []map[string]any{{"id": "fb_om_2", "message_id": "om_2", "target": map[string]any{"kind": "persona", "machine_id": "server", "session_id": "c1"},
 			"base": 7, "card": "om_card", "reaction": "rx"}}})
 	s := newServiceOn(t, newFakeHub().withMachine(), st)
-	runs := s.channelRuns(channel.Feishu)
+	runs := s.channels().Runs(channel.Feishu)
 	if len(runs) != 1 || runs[0].SessionID != "c1" || runs[0].Base != 7 || runs[0].Ext["card"] != "om_card" || runs[0].MsgIDs[0] != "feishu-om_2" {
 		t.Fatalf("runs %+v", runs)
 	}
@@ -193,7 +144,7 @@ func TestFeishuLegacyRunsMove(t *testing.T) {
 		t.Fatalf("the chat's state keeps %+v", left)
 	}
 	again := newServiceOn(t, newFakeHub().withMachine(), st)
-	if n := len(again.channelRuns(channel.Feishu)); n != 1 {
+	if n := len(again.channels().Runs(channel.Feishu)); n != 1 {
 		t.Fatalf("%d runs after a second start", n)
 	}
 }
@@ -230,7 +181,7 @@ func TestChannelSendSplitsAndKnowsCannotSend(t *testing.T) {
 		t.Fatalf("sent %v", sent)
 	}
 	refused = true
-	if err := s.channelSend(ctx, "examplechat", "ref2", "短", channel.OutAsk, ""); !errors.Is(err, errCannotSend) {
+	if err := s.channelSend(ctx, "examplechat", "ref2", "短", channel.OutAsk, ""); !errors.Is(err, pushrefuse.ErrCannotSend) {
 		t.Fatalf("cannot_send: %v", err)
 	}
 }
@@ -245,7 +196,7 @@ func TestFeishuChatStartsAfreshWithANewPairing(t *testing.T) {
 	old := "ou_a@100"
 	_ = st.PutSetting(ctx, botStateKey, botState{Current: botTarget{Kind: targetAgent, MachineID: "server", SessionID: "a1"},
 		Threads: map[string]*botThread{"om_t": {Target: botTarget{Kind: targetAgent, MachineID: "server", SessionID: "a1"}}}, Pairing: &old})
-	_ = st.PutSetting(ctx, channelsStateKey, channelsState{Runs: []*channel.Run{{ID: "fb_1", Channel: channel.Feishu, MachineID: "server", SessionID: "a1"}}})
+	_ = st.PutSetting(ctx, channelbook.StateKey, storedChannels{Runs: []*channel.Run{{ID: "fb_1", Channel: channel.Feishu, MachineID: "server", SessionID: "a1"}}})
 	f, _ := feishuHub("ou_b", time.Unix(200, 0))
 	s := newServiceOn(t, f, st)
 	if _, err := s.chat().Status(ctx); err != nil {
@@ -254,8 +205,8 @@ func TestFeishuChatStartsAfreshWithANewPairing(t *testing.T) {
 	if cur := s.larkModule().Route("", ""); cur.Kind != targetMain {
 		t.Fatalf("current %+v", cur)
 	}
-	if got := s.larkModule().Route("om_t", ""); got.Kind != targetMain || len(s.channelRuns(channel.Feishu)) != 0 {
-		t.Fatalf("threads %+v, runs %v", got, s.channelRuns(channel.Feishu))
+	if got := s.larkModule().Route("om_t", ""); got.Kind != targetMain || len(s.channels().Runs(channel.Feishu)) != 0 {
+		t.Fatalf("threads %+v, runs %v", got, s.channels().Runs(channel.Feishu))
 	}
 	// A state from before: the pairing now is recorded, nothing reset.
 	st2 := &memStore{}
@@ -478,22 +429,22 @@ func TestChannelAnswerWaitsForTheHub(t *testing.T) {
 		f.answerApp(AppChannels, ChannelsList, func(json.RawMessage) (any, error) { return map[string]any{}, away })
 		s := newTestService(t, f)
 		logged, now := logCounter(s), time.Now()
-		s.chans.now = func() time.Time { return now }
+		driveChannels(s, func() time.Time { return now })
 		r := &channel.Run{ID: "examplechat_m1", Channel: "examplechat", MachineID: "server", SessionID: "c1", ReplyTo: "m1", Base: 3, Started: now}
-		liveRun(s, r, &chanLive{})
-		s.finishChannelRun(r, &channel.Result{Answer: "answer"})
-		if n := len(s.channelRuns("examplechat")); n != 1 || len(*sent) != 0 || logged("where to answer") != 1 || logged("trying again") != 1 {
+		s.channels().Start(r, nil)
+		finishRun(s, r, &channel.Result{Answer: "answer"})
+		if n := len(s.channels().Runs("examplechat")); n != 1 || len(*sent) != 0 || logged("where to answer") != 1 || logged("trying again") != 1 {
 			t.Fatalf("%d (%v), away: %d runs, sent %v, %d lines", i, away, n, *sent, logged("where to answer"))
 		}
 		if back {
 			sent = exampleChannelSink(f, 0)
-			s.forgetChannelList()
+			s.channels().ForgetList()
 		}
 		now = now.Add(channelAnswerTries)
-		s.finishChannelRun(r, &channel.Result{Answer: "answer"})
+		finishRun(s, r, &channel.Result{Answer: "answer"})
 		delivered := len(*sent) == 1 && (*sent)[0]["ref"] == "examplechat_m1:3" && (*sent)[0]["text"] == "answer"
 		gaveUp := logged("where to answer: no channel; giving up on it: its answer (6 bytes) is not sent") == 1
-		if n := len(s.channelRuns("examplechat")); n != 0 || delivered != back || gaveUp == back {
+		if n := len(s.channels().Runs("examplechat")); n != 0 || delivered != back || gaveUp == back {
 			t.Fatalf("%d (%v), after: %d runs, sent %v, gave up %v", i, away, n, *sent, gaveUp)
 		}
 	}
@@ -534,7 +485,8 @@ func TestReadTurnOverTheBus(t *testing.T) {
 		{ID: "a4", Seq: 4, Role: "assistant", Kind: proto.KindText, Text: "the whole…", FullSize: 16},
 	}}
 	s := withSettings(t, f, New(Options{Hub: h, Store: func() Store { return &memStore{} }, Logf: testLogf(t)}))
-	rd, err := s.readTurn(context.Background(), &channel.Run{MachineID: "server", SessionID: "s1", MsgIDs: []string{"wechat-1"}})
+	run := &channel.Run{MachineID: "server", SessionID: "s1", MsgIDs: []string{"wechat-1"}}
+	rd, err := s.transcript(run).ReadTurn(context.Background(), run)
 	if err != nil || !rd.Found || rd.Answer != "the whole answer" || rd.Last != 4 {
 		t.Fatalf("%+v %v", rd, err)
 	}
@@ -550,8 +502,8 @@ func TestReadTurnOverTheBus(t *testing.T) {
 func TestChannelsReadFailureNeverOverwrites(t *testing.T) {
 	ctx := context.Background()
 	store := &memStore{}
-	_ = store.PutSetting(ctx, channelsKey, map[string]*channelPrefs{"telegram": {Features: map[string]bool{"asks": false}}})
-	_ = store.PutSetting(ctx, channelsStateKey, channelsState{Runs: []*channel.Run{{ID: "wechat_x_m0", Channel: "wechat_x"}},
+	_ = store.PutSetting(ctx, channelbook.Key, map[string]any{"telegram": map[string]any{"features": map[string]bool{"asks": false}}})
+	_ = store.PutSetting(ctx, channelbook.StateKey, storedChannels{Runs: []*channel.Run{{ID: "wechat_x_m0", Channel: "wechat_x"}},
 		Seen: map[string][]string{"wechat_x": {"m0"}}})
 	pairing := "ou_example@100" // the hub's pairing below: its owner and when it paired
 	_ = store.PutSetting(ctx, botStateKey, botState{Current: botTarget{Kind: targetMain}, Pairing: &pairing,
@@ -598,8 +550,8 @@ func TestChannelsReadFailureNeverOverwrites(t *testing.T) {
 		}
 		h.larkModule().RememberThread("om_bot", botTarget{Kind: targetMain}, "示例")
 		h.larkModule().SetTarget(botTarget{Kind: targetAgent, MachineID: "server", SessionID: "s2"})
-		h.noteChannelConversation("wechat_x", "server", "s1")
-		h.startChannelRun(&channel.Run{ID: "wechat_x_m2", Channel: "wechat_x", MachineID: "server", SessionID: "s1"})
+		h.channels().NoteConversation("wechat_x", "server", "s1")
+		h.channels().Start(&channel.Run{ID: "wechat_x_m2", Channel: "wechat_x", MachineID: "server", SessionID: "s1"}, nil)
 	}()
 	if n := store.Puts() - writes; n != 0 {
 		t.Fatalf("%d writes while the state could not be read", n)
@@ -621,7 +573,7 @@ func TestChannelsReadFailureNeverOverwrites(t *testing.T) {
 	// The run started while unreadable is kept next to the stored one, each with its own fields (the load used to
 	// decode into the live run, under its watcher), and both are written back.
 	runs := map[string]channel.Run{}
-	for _, r := range h.channelRuns("wechat_x") {
+	for _, r := range h.channels().Runs("wechat_x") {
 		runs[r.ID] = r
 	}
 	if r := runs["wechat_x_m0"]; r.Channel != "wechat_x" || r.MachineID != "" || r.SessionID != "" {
@@ -630,15 +582,15 @@ func TestChannelsReadFailureNeverOverwrites(t *testing.T) {
 	if r := runs["wechat_x_m2"]; r.Channel != "wechat_x" || r.MachineID != "server" || r.SessionID != "s1" {
 		t.Fatalf("the run started while unreadable: %+v (runs %+v)", r, runs)
 	}
-	var saved channelsState
-	_, _ = store.Setting(ctx, channelsStateKey, &saved)
+	var saved storedChannels
+	_, _ = store.Setting(ctx, channelbook.StateKey, &saved)
 	if len(saved.Runs) != 2 || !slices.Contains(saved.Seen["wechat_x"], "m0") {
-		t.Fatalf("the stored state: %s", stored()[channelsStateKey])
+		t.Fatalf("the stored state: %s", stored()[channelbook.StateKey])
 	}
-	var prefs map[string]*channelPrefs
-	_, _ = store.Setting(ctx, channelsKey, &prefs)
+	var prefs map[string]*storedChannelPrefs
+	_, _ = store.Setting(ctx, channelbook.Key, &prefs)
 	if prefs["telegram"] == nil {
-		t.Fatalf("the channels' settings: %s", stored()[channelsKey])
+		t.Fatalf("the channels' settings: %s", stored()[channelbook.Key])
 	}
 	if !lark {
 		return // the chat's state is the lark module's
@@ -653,24 +605,6 @@ func TestChannelsReadFailureNeverOverwrites(t *testing.T) {
 	_, _ = store.Setting(ctx, botStateKey, &bot)
 	if !slices.Contains(bot.Seen, "om_new") || bot.Pairing == nil || *bot.Pairing != pairing || bot.Threads["om_old"] == nil {
 		t.Fatalf("the chat's state: %s", stored()[botStateKey])
-	}
-}
-
-// The bot's cards and lines read in the user's language; without one they are Chinese.
-func TestBotTextInLanguages(t *testing.T) {
-	yes := true
-	if got := resolutionText(i18n.En, proto.Interaction{}, proto.Resolution{Approve: &yes, Mode: "acceptEdits"}); got != "Approved, auto-accepting edits" {
-		t.Fatal(got)
-	}
-	if got := resolutionText("", proto.Interaction{}, proto.Resolution{Approve: &yes}); got != "已批准" {
-		t.Fatal(got)
-	}
-	bash := proto.Item{Kind: proto.KindToolUse, ToolName: "Bash", ToolInput: json.RawMessage(`{"command":"go test ./..."}`)}
-	if got := turnread.BotStep(i18n.Ja, bash); got != "実行 `go test ./...`" {
-		t.Fatal(got)
-	}
-	if err := botAllowed(i18n.Ja, FeishuFeatures{}, botTarget{Kind: targetMain}); err == nil || !strings.Contains(err.Error(), "Larkボット") {
-		t.Fatal(err)
 	}
 }
 
@@ -806,19 +740,6 @@ func TestFeishuOpenButtonNeedsAWebAddress(t *testing.T) {
 	}
 }
 
-// A turn that ended without words says why, when the conversation says; otherwise the plain line as before.
-func TestEmptyAnswerSaysWhyItStopped(t *testing.T) {
-	if got := emptyAnswer("zh-Hans", "API 错误：overloaded"); got != "这一轮没有文字回答就停了：API 错误：overloaded" {
-		t.Fatalf("with a reason: %q", got)
-	}
-	if got := emptyAnswer("zh-Hans", " "); got != "（这一轮没有文字回答）" {
-		t.Fatalf("without: %q", got)
-	}
-	if got := emptyAnswer("en", "已中断"); !strings.Contains(got, "stopped without a text answer: 已中断") {
-		t.Fatalf("en: %q", got)
-	}
-}
-
 // A notify_user push goes to Feishu laid out like the bot's answers and whole: its title heads the first card, the
 // open button is under the last only, and a long body is more cards instead of one Feishu refuses.
 func TestFeishuPushIsLaidOutAndWhole(t *testing.T) {
@@ -856,19 +777,16 @@ func TestFeishuPushIsLaidOutAndWhole(t *testing.T) {
 // A held run's next turn starts from nothing: not the first turn's open calls, counters or subtasks.
 func TestHeldRunsNextTurnStartsItsCountsAgain(t *testing.T) {
 	s, _, _ := cotHub(t, false)
-	r, prog := cotRun(s)
-	s.chans.mu.Lock()
-	prog.from = 1
-	noteRunItems("", r, prog, []proto.Item{
+	r := bareCotRun(s)
+	s.channels().Arrived("", r.MachineID, r.SessionID, []proto.Item{
 		{Seq: 2, Kind: proto.KindToolUse, ToolUseID: "a", ToolName: "Read", ToolInput: json.RawMessage(`{"file_path":"/a.go"}`)},
 		{Seq: 3, Kind: proto.KindToolUse, ToolUseID: "b", ToolName: "Task", ToolInput: json.RawMessage(`{"description":"查"}`)},
-	}, time.Now())
-	s.chans.mu.Unlock()
-	if v := s.runLiveView(r.ID); v.Calls != 2 || v.Read != 1 || len(v.Open) != 2 || len(v.Subs) != 1 {
+	})
+	if v := s.runProgress(r); v.Calls != 2 || v.Read != 1 || len(v.Open) != 2 || len(v.Subs) != 1 {
 		t.Fatalf("first turn: %+v", v)
 	}
-	s.finishChannelRun(r, &channel.Result{Answer: "先答一部分", Held: true})
-	if v := s.runLiveView(r.ID); v.Calls != 0 || v.Read != 0 || v.Edited != 0 || len(v.Open) != 0 || len(v.Subs) != 0 || v.SubsMore != 0 {
+	finishRun(s, r, &channel.Result{Answer: "先答一部分", Held: true})
+	if v := s.runProgress(r); v.Calls != 0 || v.Read != 0 || v.Edited != 0 || len(v.Open) != 0 || len(v.Subs) != 0 || v.SubsMore != 0 {
 		t.Fatalf("second turn starts with %+v", v)
 	}
 }
@@ -925,8 +843,8 @@ func TestFeishuMessagesGoInInTheOrderTheyCame(t *testing.T) {
 	if got := strings.Join(sent(), " "); got != "feishu-om_1 feishu-om_2 feishu-om_3" {
 		t.Fatalf("went in as %s", got)
 	}
-	waitUntil(t, func() bool { return len(s.channelRuns(channel.Feishu)) == 1 })
-	r := s.channelRuns(channel.Feishu)[0]
+	waitUntil(t, func() bool { return len(s.channels().Runs(channel.Feishu)) == 1 })
+	r := s.channels().Runs(channel.Feishu)[0]
 	if r.ReplyTo != "om_3" || len(r.Folded) != 2 || r.Folded[0].ReplyTo != "om_1" || r.Folded[1].ReplyTo != "om_2" {
 		t.Fatalf("the answer replies to %s, folded %+v", r.ReplyTo, r.Folded)
 	}
@@ -940,13 +858,12 @@ func TestFeishuMessagesGoInInTheOrderTheyCame(t *testing.T) {
 func TestFeishuRunBeingAnsweredIsNotFolded(t *testing.T) {
 	needsLarkLayer(t)
 	s, posts, _ := cotHub(t, true)
-	r, prog := cotRun(s)
-	r.MsgIDs = []string{"feishu-m1"}
-	prog.mu.Lock() // a progress update is on it
+	r := cotRun(s, func(r *channel.Run) { r.MsgIDs = []string{"feishu-m1"} })
+	release, _ := liveTurn(s, r).HoldProgress() // a progress update is on it
 	finished := make(chan struct{})
 	go func() {
 		defer close(finished)
-		s.finishChannelRun(r, &channel.Result{Answer: "答一"})
+		finishRun(s, r, &channel.Result{Answer: "答一"})
 	}()
 	time.Sleep(50 * time.Millisecond) // the answer waits for the update
 	next := &channel.Run{ID: "fb_m2", Channel: channel.Feishu, MachineID: "server", SessionID: "c1", ReplyTo: "om_m2", Label: "Persona",
@@ -954,10 +871,10 @@ func TestFeishuRunBeingAnsweredIsNotFolded(t *testing.T) {
 	started := make(chan struct{})
 	go func() {
 		defer close(started)
-		s.startChannelRun(next)
+		s.channels().Start(next, nil)
 	}()
 	time.Sleep(50 * time.Millisecond)
-	prog.mu.Unlock()
+	release()
 	for _, ch := range []chan struct{}{finished, started} {
 		select {
 		case <-ch:
@@ -965,9 +882,8 @@ func TestFeishuRunBeingAnsweredIsNotFolded(t *testing.T) {
 			t.Fatal("timed out")
 		}
 	}
-	s.chans.mu.Lock()
-	folded, ids := len(next.Folded), slices.Clone(next.MsgIDs)
-	s.chans.mu.Unlock()
+	kept, _ := s.channels().Run(next.ID)
+	folded, ids := len(kept.Folded), kept.MsgIDs
 	if folded != 0 || len(ids) != 1 {
 		t.Fatalf("the next run took in the one being answered: %d folded, msg ids %v", folded, ids)
 	}
@@ -1106,16 +1022,16 @@ func TestNewConversationsFirstMessageFoldedIsAnswered(t *testing.T) {
 	}}
 	s := withSettings(t, f, New(Options{Hub: h, Store: func() Store { return &memStore{} }, Logf: testLogf(t)}))
 	// As the lark module's message.go leaves it on its rt.isNew path, then as its session.send path does.
-	s.startChannelRun(&channel.Run{ID: "fb_om1", Channel: channel.Feishu, ReplyTo: "om1", MachineID: "server", SessionID: "s1",
-		TargetKind: targetPersona, Started: time.Now().UTC(), Ext: map[string]string{}})
-	s.startChannelRun(&channel.Run{ID: "fb_om2", Channel: channel.Feishu, ReplyTo: "om2", MachineID: "server", SessionID: "s1",
+	s.channels().Start(&channel.Run{ID: "fb_om1", Channel: channel.Feishu, ReplyTo: "om1", MachineID: "server", SessionID: "s1",
+		TargetKind: targetPersona, Started: time.Now().UTC(), Ext: map[string]string{}}, nil)
+	s.channels().Start(&channel.Run{ID: "fb_om2", Channel: channel.Feishu, ReplyTo: "om2", MachineID: "server", SessionID: "s1",
 		TargetKind: targetPersona, Base: 3, MsgIDs: []string{"feishu-om2"}, Probe: "second", Started: time.Now().UTC(),
-		Ext: map[string]string{}})
-	runs := s.channelRuns(channel.Feishu)
+		Ext: map[string]string{}}, nil)
+	runs := s.channels().Runs(channel.Feishu)
 	if len(runs) != 1 || runs[0].ID != "fb_om2" || len(runs[0].Folded) != 1 {
 		t.Fatalf("runs %+v", runs)
 	}
-	rd, err := s.readTurn(context.Background(), &runs[0])
+	rd, err := s.transcript(&runs[0]).ReadTurn(context.Background(), &runs[0])
 	if err != nil || !rd.Found || rd.Answer != "first answer\n\nsecond answer" {
 		t.Fatalf("%+v %v", rd, err)
 	}

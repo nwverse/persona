@@ -72,6 +72,21 @@ func TestRunnerChild(t *testing.T) {
 	}
 	os.Exit(0)
 }
+
+// runnerDir is a data directory of its own with a path short enough for a unix socket, and an empty runners directory.
+func runnerDir(t *testing.T) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("", "nr-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	if err = os.MkdirAll(filepath.Join(dir, "run", "runners"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
 func startHost(t *testing.T, orphan time.Duration) (runnerproto.Metadata, <-chan error, context.CancelFunc) {
 	t.Helper()
 	return startHostCommand(t, orphan, []string{os.Args[0], "-test.run=^TestRunnerChild$"})
@@ -602,4 +617,33 @@ func TestStopAfterChildCompletePreservesExitError(t *testing.T) {
 			t.Fatalf("trial %d: Run returned %v, want exit code 42", i, err)
 		}
 	}
+}
+
+func TestHandoverReplaysFinalOutputAfterExit(t *testing.T) {
+	m, done, cancel := startHost(t, 0)
+	defer cancel()
+	c := dial(t, m, 0)
+	hold := true
+	send(t, c, runnerproto.Request{Type: runnerproto.RequestHeartbeat, HoldReplay: &hold})
+	if e := next(t, c); e.Type != runnerproto.EventHeartbeat {
+		t.Fatal(e)
+	}
+	send(t, c, runnerproto.Request{Type: "input", Data: []byte("last\nquit\n")})
+	if e := next(t, c); e.Seq != 1 || string(e.Data) != "last" {
+		t.Fatal(e)
+	}
+	if e := next(t, c); e.Type != "exit" {
+		t.Fatal(e)
+	}
+	c.Close() // The old controller did not apply the output.
+	reader := dial(t, m, 0)
+	if e := next(t, reader); e.Seq != 1 || string(e.Data) != "last" {
+		t.Fatal(e)
+	}
+	if e := next(t, reader); e.Type != "exit" {
+		t.Fatal(e)
+	}
+	hold = false
+	send(t, reader, runnerproto.Request{Type: runnerproto.RequestHeartbeat, HoldReplay: &hold})
+	waitExit(t, done)
 }

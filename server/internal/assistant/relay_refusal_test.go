@@ -15,6 +15,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -65,7 +66,7 @@ func relayRefusalEnv(t *testing.T, refusal error) (*Service, *fakeHub, *[]string
 	return s, f, relayTries(f, "side1")
 }
 
-// Not-now refusals stay queued and retry after relayRetryGap; setup refusals notify the owner once, tools not loaded later (#31628).
+// Not-now refusals stay queued and retry after relayRetryGap; the owner hears once of a setup, and the sender of all but the short ones.
 func TestQueuedNotNowRefusalWaitsForTheGap(t *testing.T) {
 	testkit.Slow(t, "drains every relay failure code through the database (about 10 s)")
 	const gap = 100 * time.Millisecond
@@ -105,10 +106,10 @@ func TestQueuedNotNowRefusalWaitsForTheGap(t *testing.T) {
 			if got := tries(); got[1].Sub(got[0]) < gap {
 				t.Fatalf("tried again after %v, sooner than the gap", got[1].Sub(got[0]))
 			}
-			wantPush := map[bool]int{true: 1}[slices.Contains(relaySetupCodes, code)]
-			if s.queuedFor("conv1") != 1 || len(f.pushList()) != wantPush || f.sentTo("conv2") != 0 {
-				t.Fatalf("unexpected refusal state: queued=%d pushes=%d wantPush=%d sender=%d", s.queuedFor("conv1"), len(f.pushList()), wantPush, f.sentTo("conv2"))
-			}
+			wantPush, wantTold := map[bool]int{true: 1}[slices.Contains(relaySetupCodes, code)], map[bool]int{false: 1}[slices.Contains([]string{assistantwire.CodeConversationBusy, assistantwire.CodeConversationCompacting, "adapter_busy", "handover", "node_restarting", "deadline", "steer_timeout"}, code)]
+			waitFor(t, fmt.Sprintf("the message to wait, the owner told %d times, the sender %d", wantPush, wantTold), func() bool {
+				return s.queuedFor("conv1") == 1 && len(f.pushList()) == wantPush && f.sentTo("conv2")+s.queuedFor("conv2") == wantTold
+			})
 			f.mu.Lock()
 			f.failAssistant = nil
 			f.mu.Unlock()
@@ -119,7 +120,7 @@ func TestQueuedNotNowRefusalWaitsForTheGap(t *testing.T) {
 }
 
 // A role-change refusal holds the whole conversation, not only the message that happened to be picked. Otherwise two
-// queued messages take turns being b.stuck and every drain finds a different one to send before relayRetryGap (#13918).
+// queued messages take turns being passed over and every drain finds a different one to send before relayRetryGap (#13918).
 func TestQueuedRoleChangeRefusalDoesNotRotateAroundRetryGap(t *testing.T) {
 	s, f := newQuietService(t)
 	gap := relayRetryGap
@@ -133,18 +134,12 @@ func TestQueuedRoleChangeRefusalDoesNotRotateAroundRetryGap(t *testing.T) {
 	refuseSendsTo(f, "conv1", &rpc.Error{Code: assistantwire.CodeConversationBusy, Message: "role changed while working"})
 
 	drainSettled(t, s, idle)
-	if got := len(triesOf(f, tries)); got != 1 {
-		t.Fatalf("first drain made %d tries, want 1", got)
-	}
+	requireSupervisionEqual(t, len(triesOf(f, tries)), 1, "first drain made %d tries, want 1")
 	for i := 0; i < 3; i++ {
 		drainSettled(t, s, idle)
 	}
-	if got := len(triesOf(f, tries)); got != 1 {
-		t.Fatalf("repeated session events made %d tries inside the retry gap, want 1", got)
-	}
-	if got := s.queuedFor("conv1"); got != 2 {
-		t.Fatalf("%d messages remain queued, want both", got)
-	}
+	requireSupervisionEqual(t, len(triesOf(f, tries)), 1, "repeated session events made %d tries inside the retry gap, want 1")
+	requireSupervisionEqual(t, s.queuedFor("conv1"), 2, "%d messages remain queued, want both")
 }
 
 // A role change may be refused while the old process still has a foreground turn or background tasks. Once a list has
@@ -187,12 +182,8 @@ func TestQueuedRoleChangeRefusalWaitsForWorkCompletion(t *testing.T) {
 			for i := 0; i < 3; i++ {
 				drainSettled(t, s, tc.active)
 			}
-			if got := len(triesOf(f, tries)); got != 1 {
-				t.Fatalf("active work led to %d tries, want only the first", got)
-			}
-			if got := s.queuedFor("conv1"); got != 2 {
-				t.Fatalf("%d messages remain queued while work runs, want both", got)
-			}
+			requireSupervisionEqual(t, len(triesOf(f, tries)), 1, "active work led to %d tries, want only the first")
+			requireSupervisionEqual(t, s.queuedFor("conv1"), 2, "%d messages remain queued while work runs, want both")
 
 			f.mu.Lock()
 			f.failAssistant = nil
@@ -207,14 +198,10 @@ func TestQueuedRoleChangeRefusalWaitsForWorkCompletion(t *testing.T) {
 			for i, text := range got {
 				got[i] = relayWords(text)
 			}
-			slices.Sort(got) // pickLocked deliberately takes the message that was not stuck first
-			if !slices.Equal(got, []string{"first", "second"}) {
-				t.Fatalf("delivered texts %q, want first and second once each", got)
-			}
+			slices.Sort(got) // the pick deliberately takes the message that was not stuck first
+			failSupervisionIf(t, !slices.Equal(got, []string{"first", "second"}), "delivered texts %q, want first and second once each", got)
 			drainSettled(t, s, idle) // a repeated completion event has nothing to deliver again
-			if got := len(triesOf(f, tries)); got != 3 {
-				t.Fatalf("completion made %d total tries, want one refusal and two deliveries", got)
-			}
+			requireSupervisionEqual(t, len(triesOf(f, tries)), 3, "completion made %d total tries, want one refusal and two deliveries")
 		})
 	}
 }
@@ -277,9 +264,7 @@ func TestQueuedRefusalForGoodEndsByKind(t *testing.T) {
 				t.Fatalf("%d tries, %d still queued: want one try and none", got, s.queuedFor("side1"))
 			}
 			pushes := f.pushList()
-			if tc.body == "" && len(pushes) != 0 {
-				t.Fatalf("pushed %+v", pushes)
-			}
+			failSupervisionIf(t, tc.body == "" && len(pushes) != 0, "pushed %+v", pushes)
 			if want := i18n.T(s.lang(ctx), tc.body); tc.body != "" && (len(pushes) != 1 || pushes[0].SessionID != "side1" || pushes[0].Body != want) {
 				t.Fatalf("pushes %+v, want one about side1 saying %q", pushes, want)
 			}
@@ -307,9 +292,7 @@ func TestQueuedRefusalForGoodEndsByKind(t *testing.T) {
 				drainSettled(t, s, sender)
 				drainSettled(t, s, main)
 			}
-			if len(triesOf(f, tries)) != 1 || len(f.pushList()) != len(pushes) || f.sentTo("conv1") > 1 || f.sentTo("conv2") > 1 {
-				t.Fatal("a later drain sent the refused message again or told it twice")
-			}
+			failSupervisionIf(t, len(triesOf(f, tries)) != 1 || len(f.pushList()) != len(pushes) || f.sentTo("conv1") > 1 || f.sentTo("conv2") > 1, "a later drain sent the refused message again or told it twice")
 		})
 	}
 }
@@ -327,6 +310,7 @@ func TestRefusedForGoodPushSaysWhy(t *testing.T) {
 	}{
 		{"supervision, runtime", superviseTool, superviseTool, runtime, "assistant-conversations.supervision_delivery_failed"},
 		{"supervision, account", superviseTool, superviseTool, assistantwire.CodeSupervisionAccount, "rpc-errors.assistant_supervision_account"},
+		{"supervision, role overrides", superviseTool, superviseTool, proto.CodeOrchestratorOverrideUnsupported, "rpc-errors.orchestrator_override_unsupported"},
 		{"supervision, other", superviseTool, superviseTool, "unheard_of", "assistant-conversations.supervision_delivery_refused"},
 		{"task end, runtime", taskEndTool, "todo_1", runtime, "rpc-errors.assistant_supervision_runtime"},
 		{"task end, other", taskEndTool, "todo_1", "unheard_of", "assistant-conversations.notice_delivery_refused"},
@@ -336,6 +320,9 @@ func TestRefusedForGoodPushSaysWhy(t *testing.T) {
 			t.Run(tc.name+"/"+path, func(t *testing.T) {
 				ctx := context.Background()
 				refusal := &rpc.Error{Code: tc.code, Message: "no"}
+				if tc.code == proto.CodeOrchestratorOverrideUnsupported {
+					refusal.Data = json.RawMessage(`{"delivered":"none","retryable":false}`)
+				}
 				s, f, tries := relayRefusalEnv(t, refusal)
 				f.mu.Lock()
 				f.hello.Locale = "en"
@@ -353,15 +340,12 @@ func TestRefusedForGoodPushSaysWhy(t *testing.T) {
 					t.Fatalf("push %q / %q about %s, want %q about side1", p.Title, p.Body, p.SessionID, want)
 				}
 				texts[want] = true
-				if s.queuedFor("side1") != 0 || path == "queued" && len(triesOf(f, tries)) != 1 {
-					t.Fatal("the message did not end at its one try")
-				}
+				failSupervisionIf(t, s.queuedFor("side1") != 0 || path == "queued" && len(triesOf(f, tries)) != 1, "the message did not end at its one try")
+				failSupervisionIf(t, len(laterFor(s, "conv1"))+len(laterFor(s, "side1")) != 0, "a known refusal left an unconfirmed-delivery notice")
 			})
 		}
 	}
-	if len(texts) != 5 {
-		t.Fatalf("%d different texts, want the five kinds of refusal told apart", len(texts))
-	}
+	failSupervisionIf(t, len(texts) != 6, "%d different texts, want the six kinds of refusal told apart", len(texts))
 }
 
 // A card answer the main conversation refuses as well stays queued there; it is not moved again.
@@ -411,16 +395,14 @@ func TestMovedCardAnswerReleasesTheMainConversationsQuestion(t *testing.T) {
 	}
 	select {
 	case text := <-done:
-		if !strings.Contains(text, "no longer holds this turn") {
-			t.Fatalf("the question's call returned %q", text)
-		}
+		failSupervisionIf(t, !strings.Contains(text, "no longer holds this turn"), "the question's call returned %q", text)
 	case <-time.After(5 * time.Second):
 		t.Fatal("the main conversation's question still holds its turn with the moved answer waiting")
 	}
 }
 
 // The direct tries refused for good end the same way: a task's end is not queued and the owner is pushed once, a card
-// answer moves to the main conversation, an approval result is queued for its conversation, and a supervision
+// answer moves to the main conversation, an approval result stays queued for its conversation, and a supervision
 // message to a side conversation ends in the owner's push, neither queued nor moved.
 func TestDirectRefusalForGoodEndsByKind(t *testing.T) {
 	ctx := context.Background()
@@ -428,19 +410,13 @@ func TestDirectRefusalForGoodEndsByKind(t *testing.T) {
 	t.Run("task end", func(t *testing.T) {
 		s, f, tries := relayRefusalEnv(t, refusal)
 		s.relayOrQueue(ctx, "side1", relayMsg{From: "todo_1", FromTitle: "任务「x」", Tool: taskEndTool, Text: "🔔 accepted", At: time.Now().UTC()})
-		if len(triesOf(f, tries)) != 1 || s.queuedFor("side1") != 0 || len(f.pushList()) != 1 {
-			t.Fatal("a task's end refused for good was queued, or not told once")
-		}
+		failSupervisionIf(t, len(triesOf(f, tries)) != 1 || s.queuedFor("side1") != 0 || len(f.pushList()) != 1, "a task's end refused for good was queued, or not told once")
 	})
 	t.Run("card answer", func(t *testing.T) {
 		s, f, tries := relayRefusalEnv(t, refusal)
-		if err := s.relayToAsker(ctx, askTodo{TodoID: "todo_2", MachineID: "server", SessionID: "side1"}, "待办「y」", "the owner chose B", true); err != nil {
-			t.Fatal(err)
-		}
+		requireSupervisionOK(t, s.tellAsker(ctx, askTodo{TodoID: "todo_2", MachineID: "server", SessionID: "side1"}, "y", "the owner chose B"))
 		waitFor(t, "the answer in the main conversation", func() bool { return f.sentTo("conv1") == 1 })
-		if len(triesOf(f, tries)) != 1 || s.queuedFor("side1") != 0 || !strings.Contains(f.sentTexts("conv1")[0], "the owner chose B") {
-			t.Fatal("the refused card answer did not move to the main conversation")
-		}
+		failSupervisionIf(t, len(triesOf(f, tries)) != 1 || s.queuedFor("side1") != 0 || !strings.Contains(f.sentTexts("conv1")[0], "the owner chose B"), "the refused card answer did not move to the main conversation")
 	})
 	t.Run("approval result", func(t *testing.T) {
 		s, f, tries := relayRefusalEnv(t, refusal)
@@ -448,10 +424,8 @@ func TestDirectRefusalForGoodEndsByKind(t *testing.T) {
 			Result: "Approval ix1 applied", UpdatedAt: time.Now().UTC()}); err != nil {
 			t.Fatal(err)
 		}
-		waitFor(t, "the queue's try", func() bool { return len(triesOf(f, tries)) == 2 && !drainingNow(s, "side1") })
-		if s.queuedFor("side1") != 1 || f.sentTo("conv1") != 0 || len(f.pushList()) != 0 {
-			t.Fatal("a refused approval result was not kept for its conversation")
-		}
+		waitFor(t, "the queue's try", func() bool { return len(triesOf(f, tries)) == 1 && !drainingNow(s, "side1") })
+		failSupervisionIf(t, s.queuedFor("side1") != 1 || f.sentTo("conv1") != 0 || len(f.pushList()) != 0, "a refused approval result was not kept for its conversation")
 	})
 	t.Run("supervision message", func(t *testing.T) {
 		s, f, task := newSupervisedService(t)
@@ -469,26 +443,22 @@ func TestDirectRefusalForGoodEndsByKind(t *testing.T) {
 		}
 		now := time.Now()
 		task = todoNow(s, task.ID)
-		if !s.deliverDigest(ctx, s.settings(ctx), "side1", watchSignals(task, nil, now), "", now, time.Time{}) {
-			t.Fatal("the refused supervision message was not retired")
-		}
+		failSupervisionIf(t, !s.deliverDigest(ctx, s.settings(ctx), "side1", watchSignals(task, nil, now), "", now, time.Time{}), "the refused supervision message was not retired")
 		waitFor(t, "the owner's push", func() bool {
 			return slices.ContainsFunc(f.pushList(), func(p Notification) bool {
 				return p.SessionID == "side1" && p.Body == i18n.T(s.lang(ctx), "assistant-conversations.supervision_delivery_refused")
 			})
 		})
-		if len(triesOf(f, tries)) != 1 || s.queuedFor("side1") != 0 || f.sentTo("conv1") != main {
-			t.Fatal("the refused supervision message was queued or moved")
-		}
+		failSupervisionIf(t, len(triesOf(f, tries)) != 1 || s.queuedFor("side1") != 0 || f.sentTo("conv1") != main, "the refused supervision message was queued or moved")
 		if got := todoNow(s, task.ID); got.DoneAt != nil || got.Supervision.State != reviewPending {
 			t.Fatalf("the task must stay open for review: %+v", got)
 		}
 	})
 }
 
-// Until #11393's decision 1 is answered, conversation_send returns the coded "not now" refusals and the setups the
-// owner fixes to the sender and queues nothing, as before; a computer away still queues the message, in each shape
-// its refusal comes: the node's code, the bus's, and the bare error of the manager's own computers.
+// conversation_send queues what a conversation can't take now, whatever has to pass or be put right first, and says so in its
+// answer; a computer away in each shape its refusal comes: the node's code, the bus's, and the bare error of the manager's own
+// computers.
 func TestConversationSendNotNowRefusals(t *testing.T) {
 	try := func(t *testing.T, refusal error) (string, error, int) {
 		s, f := newQuietService(t)
@@ -502,8 +472,8 @@ func TestConversationSendNotNowRefusals(t *testing.T) {
 		return out, err, s.queuedFor("conv1")
 	}
 	for _, code := range slices.Concat(relayBusyCodes, relaySetupCodes, []string{"agy_mcp_unavailable"}) {
-		if out, err, queued := try(t, &rpc.Error{Code: code, Message: "not now"}); err == nil || queued != 0 {
-			t.Errorf("%s: reported %q, %d queued", code, out, queued)
+		if out, err, queued := try(t, &rpc.Error{Code: code, Message: "not now"}); err != nil || queued != 1 || !strings.Contains(out, "could not take the message now") {
+			t.Errorf("%s: reported %q, %v, %d queued", code, out, err, queued)
 		}
 	}
 	for name, away := range map[string]error{
@@ -535,16 +505,10 @@ func TestQuietNoticeRefusedForGoodSendsItsPush(t *testing.T) {
 			// Build the legacy unsupervised quiet task directly: new agent_start work is main-supervised (#5732),
 			// while this test exercises the refusal fallback for an already-existing legacy notification route.
 			todo, err := s.newTodo(ctx, "看看 CI", "看看 CI", "lark1", "", true)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err := s.linkTodoAgent(ctx, todo.ID, "box", "s1", todo.Title, "/code/app", ""); err != nil {
-				t.Fatal(err)
-			}
+			requireSupervisionOK(t, err)
+			requireSupervisionOK(t, s.linkTodoAgent(ctx, todo.ID, "box", "s1", todo.Title, "/code/app", ""))
 			todo = onlyTodo(s)
-			if !todo.Quiet || todo.Supervision != nil || todo.Origin != "lark1" {
-				t.Fatalf("not a quiet task told in lark1: %+v", todo)
-			}
+			failSupervisionIf(t, !todo.Quiet || todo.Supervision != nil || todo.Origin != "lark1", "not a quiet task told in lark1: %+v", todo)
 			refuseSendsTo(f, "lark1", &rpc.Error{Code: "unheard_of", Message: "no"})
 			tries := relayTries(f, "lark1")
 			// The card the notice stands for was raised first; a newer one of the same agent waits too.
@@ -554,13 +518,8 @@ func TestQuietNoticeRefusedForGoodSendsItsPush(t *testing.T) {
 				Questions: []proto.Question{{Question: "要不要合并？"}}}
 			if strings.HasPrefix(tc, "needs") {
 				agentTurn(s, f, proto.StatusBlocked, "", 2)
-				s.fleet.mu.Lock()
-				if s.fleet.interactions == nil {
-					s.fleet.interactions = map[string]*pending{}
-				}
-				s.fleet.interactions[asked.ID] = &pending{ix: asked}
-				s.fleet.interactions[newer.ID] = &pending{ix: newer}
-				s.fleet.mu.Unlock()
+				pendCard(s, cardbooktest.Card{Ix: asked})
+				pendCard(s, cardbooktest.Card{Ix: newer})
 			}
 			switch tc {
 			case "needs":
@@ -579,26 +538,16 @@ func TestQuietNoticeRefusedForGoodSendsItsPush(t *testing.T) {
 			p := f.pushList()[before]
 			switch tc {
 			case "needs":
-				if p.Kind != assistantwire.NotifyInput || p.Interaction == nil || p.Interaction.ID != asked.ID {
-					t.Fatalf("push %+v, want the card the notice stood for", p)
-				}
+				failSupervisionIf(t, p.Kind != assistantwire.NotifyInput || p.Interaction == nil || p.Interaction.ID != asked.ID, "push %+v, want the card the notice stood for", p)
 			case "needs queued by an older manager":
-				if p.Kind != assistantwire.NotifyInput || p.Interaction == nil || p.Interaction.ID != newer.ID {
-					t.Fatalf("push %+v, want the task's newest card", p)
-				}
+				failSupervisionIf(t, p.Kind != assistantwire.NotifyInput || p.Interaction == nil || p.Interaction.ID != newer.ID, "push %+v, want the task's newest card", p)
 			case "failed":
-				if p.SessionID != "lark1" || !strings.Contains(p.Title, todo.Title) {
-					t.Fatalf("push %+v, want the failed start's", p)
-				}
+				failSupervisionIf(t, p.SessionID != "lark1" || !strings.Contains(p.Title, todo.Title), "push %+v, want the failed start's", p)
 			case "done":
-				if p.SessionID != "lark1" || p.Body != i18n.T(s.lang(ctx), "assistant-conversations.notice_delivery_refused") {
-					t.Fatalf("push %+v, want one saying an update was refused", p)
-				}
+				failSupervisionIf(t, p.SessionID != "lark1" || p.Body != i18n.T(s.lang(ctx), "assistant-conversations.notice_delivery_refused"), "push %+v, want one saying an update was refused", p)
 			}
 			drainSettled(t, s, lark)
-			if len(triesOf(f, tries)) != 1 || s.queuedFor("lark1") != 0 || len(f.pushList()) != before+1 {
-				t.Fatal("the refused notice was tried or told again")
-			}
+			failSupervisionIf(t, len(triesOf(f, tries)) != 1 || s.queuedFor("lark1") != 0 || len(f.pushList()) != before+1, "the refused notice was tried or told again")
 		})
 	}
 }
@@ -617,10 +566,53 @@ func TestRelayRefusedLineInTheOwnersLanguage(t *testing.T) {
 			waitFor(t, "the line to the sender", func() bool { return f.sentTo("conv2") == 1 })
 			sent := f.lastSend(t)
 			text, id := sent["text"].(string), sent["once_id"].(string)
-			if id == "" || prompts.RelayMessageID(text) != id {
-				t.Fatalf("the refusal notice is missing its delivery ID %q", id)
-			}
+			failSupervisionIf(t, id == "" || prompts.RelayMessageID(text) != id, "the refusal notice is missing its delivery ID %q", id)
 			golden(t, tc.golden, strings.Replace(text, id, "relay-example", 1))
+		})
+	}
+}
+
+// The conversation that raised a card hears why the one it was handed to did not get it (#44214), however the card went
+// there: once, with the next message that goes in, and only of a card that still waited there.
+func TestCardNotDeliveredTellsWhoRaisedIt(t *testing.T) {
+	at := time.Now().UTC()
+	ix := proto.Interaction{ID: "ix_refused", MachineID: "server", SessionID: "conv2", Kind: proto.IxPermission, ToolName: "Bash", CreatedAt: at, ExpiresAt: at.Add(time.Hour)}
+	direct := routedCardRelay(ix, cardAgentPermission, at, prompts.RoutedCard{})
+	digest := relayMsg{From: superviseTool, Tool: superviseTool, Text: "📋 a card waits", At: at, Signals: encodeDigestSignals([]superviseSignal{{Todo: "todo_1", Kind: sigAsk, Key: ix.ID + "@0"}})}
+	older := direct
+	older.CardCreatedAt = at.Add(-time.Minute)
+	for name, tc := range map[string]struct {
+		msg  relayMsg
+		told int
+	}{"handed over": {direct, 1}, "in a supervision message": {digest, 1}, "an older card of the same ID": {older, 0}} {
+		t.Run(name, func(t *testing.T) {
+			s, f, _ := relayRefusalEnv(t, &rpc.Error{Code: "unheard_of", Message: "no"})
+			pendCard(s, cardbooktest.Card{Ix: ix, Route: cardbooktest.ReviewedBy("todo_1", "server", "side1", time.Hour, at)})
+			if tc.msg.Tool == superviseTool { // a drain drops one whose task is not there
+				s.refusedDirect(t.Context(), "server", "side1", tc.msg, &rpc.Error{Code: "unheard_of", Message: "no"})
+			} else {
+				s.queueRelay("side1", tc.msg)
+			}
+			for range 2 {
+				drainSettled(t, s, side1)
+			}
+			kept := func() []relayMsg {
+				s.relays.mu.Lock()
+				defer s.relays.mu.Unlock()
+				return slices.Clone(s.relays.st.Later["conv2"])
+			}
+			if tc.told > 0 {
+				waitFor(t, "why, kept for who raised the card", func() bool { return len(kept()) > 0 })
+			}
+			got := kept()
+			if len(got) != tc.told || f.sentTo("conv2") != 0 || s.queuedFor("side1") != 0 {
+				t.Fatalf("kept %+v, %d turns started, %d still queued: want %d kept and nothing else", got, f.sentTo("conv2"), s.queuedFor("side1"), tc.told)
+			}
+			for _, m := range got {
+				if !strings.Contains(m.Text, "unheard_of") || !strings.Contains(m.Text, "side1") || !strings.Contains(m.Text, "Bash") {
+					t.Errorf("the line does not say which card, to whom and why: %s", m.Text)
+				}
+			}
 		})
 	}
 }
@@ -716,20 +708,14 @@ func TestMultiMessageQueueDoesNotPingPongPastRetryGap(t *testing.T) {
 			// Drain 1 tries "first"; drain 2 tries "second" once (per-message fairness).
 			drainSettled(t, s, idle)
 			drainSettled(t, s, idle)
-			if got := len(triesOf(f, tries)); got != 2 {
-				t.Fatalf("after first two drains: %d tries, want 2 (one per message)", got)
-			}
+			requireSupervisionEqual(t, len(triesOf(f, tries)), 2, "after first two drains: %d tries, want 2 (one per message)")
 
 			// Further session lists inside relayRetryGap must not ping-pong between "first" and "second".
 			for range 5 {
 				drainSettled(t, s, idle)
 			}
-			if got := len(triesOf(f, tries)); got != 2 {
-				t.Fatalf("repeated session lists ping-ponged to %d tries inside relayRetryGap, want 2", got)
-			}
-			if got := s.queuedFor("conv1"); got != 2 {
-				t.Fatalf("queued = %d, want 2", got)
-			}
+			requireSupervisionEqual(t, len(triesOf(f, tries)), 2, "repeated session lists ping-ponged to %d tries inside relayRetryGap, want 2")
+			requireSupervisionEqual(t, s.queuedFor("conv1"), 2, "queued = %d, want 2")
 
 			// A newly queued third message may still try once; when it succeeds, conversation backoff clears and the
 			// previously failed messages deliver immediately on subsequent drains.
@@ -765,9 +751,7 @@ func TestMultiMessageQueueRetriesAfterBackoffExpires(t *testing.T) {
 
 	drainSettled(t, s, idle)
 	drainSettled(t, s, idle)
-	if got := len(triesOf(f, tries)); got != 2 {
-		t.Fatalf("initial tries = %d, want 2", got)
-	}
+	requireSupervisionEqual(t, len(triesOf(f, tries)), 2, "initial tries = %d, want 2")
 
 	// Clear the failure and let the backoff timer expire; the next drain delivers.
 	f.mu.Lock()
@@ -788,9 +772,7 @@ func TestMultiMessageQueueRetriesAfterBackoffExpires(t *testing.T) {
 // transient deferral.
 func TestNotFoundClassifiedAsGoneAcrossRelayKinds(t *testing.T) {
 	notFound := &rpc.Error{Code: "not_found", Message: "conversation is unreadable"}
-	if !sendNotTaken(notFound) {
-		t.Fatal("sendNotTaken(not_found) = false, want true")
-	}
+	failSupervisionIf(t, !sendNotTaken(notFound), "sendNotTaken(not_found) = false, want true")
 
 	t.Run("approval result leaves queue immediately", func(t *testing.T) {
 		s, f, tries := relayRefusalEnv(t, notFound)
@@ -799,12 +781,8 @@ func TestNotFoundClassifiedAsGoneAcrossRelayKinds(t *testing.T) {
 		for range 3 {
 			drainSettled(t, s, side1)
 		}
-		if got := s.queuedFor("side1"); got != 0 {
-			t.Fatalf("approval result remained queued (%d) after not_found", got)
-		}
-		if got := len(triesOf(f, tries)); got != 1 {
-			t.Fatalf("tries = %d, want 1", got)
-		}
+		requireSupervisionEqual(t, s.queuedFor("side1"), 0, "approval result remained queued (%d) after not_found")
+		requireSupervisionEqual(t, len(triesOf(f, tries)), 1, "tries = %d, want 1")
 	})
 
 	t.Run("main conversation card answer leaves queue instead of looping", func(t *testing.T) {
@@ -819,12 +797,8 @@ func TestNotFoundClassifiedAsGoneAcrossRelayKinds(t *testing.T) {
 		for range 3 {
 			drainSettled(t, s, main)
 		}
-		if got := s.queuedFor("conv1"); got != 0 {
-			t.Fatalf("main-chat card answer remained queued (%d) after not_found", got)
-		}
-		if got := len(triesOf(f, tries)); got != 1 {
-			t.Fatalf("tries = %d, want 1", got)
-		}
+		requireSupervisionEqual(t, s.queuedFor("conv1"), 0, "main-chat card answer remained queued (%d) after not_found")
+		requireSupervisionEqual(t, len(triesOf(f, tries)), 1, "tries = %d, want 1")
 	})
 
 	t.Run("side conversation card answer moves to main conversation", func(t *testing.T) {
@@ -832,12 +806,8 @@ func TestNotFoundClassifiedAsGoneAcrossRelayKinds(t *testing.T) {
 		s.queueRelay("side1", relayMsg{From: "todo_1", FromTitle: "Todo", Tool: askAnswerTool, Text: "owner chose B", At: time.Now().UTC(), Owner: true})
 		drainSettled(t, s, side1)
 		waitFor(t, "card answer delivered to main", func() bool { return f.sentTo("conv1") == 1 })
-		if got := s.queuedFor("side1"); got != 0 {
-			t.Fatalf("side1 queued = %d, want 0", got)
-		}
-		if got := len(triesOf(f, tries)); got != 1 {
-			t.Fatalf("side1 tries = %d, want 1", got)
-		}
+		requireSupervisionEqual(t, s.queuedFor("side1"), 0, "side1 queued = %d, want 0")
+		requireSupervisionEqual(t, len(triesOf(f, tries)), 1, "side1 tries = %d, want 1")
 		if texts := f.sentTexts("conv1"); len(texts) != 1 || !strings.Contains(texts[0], "owner chose B") {
 			t.Fatalf("main conversation got %q, want card answer", texts)
 		}
@@ -854,9 +824,7 @@ func TestNotFoundClassifiedAsGoneAcrossRelayKinds(t *testing.T) {
 		if got := s.queuedFor("side1"); got != 0 || len(triesOf(f, tries)) != 1 {
 			t.Fatalf("queued=%d tries=%d, want 0 and 1", s.queuedFor("side1"), len(triesOf(f, tries)))
 		}
-		if notice := f.sentTexts("conv2")[0]; !strings.Contains(notice, "no longer available (gone)") {
-			t.Fatalf("sender notice = %q, want gone notice", notice)
-		}
+		requireSupervisionText(t, f.sentTexts("conv2")[0], "no longer available (gone)", true, "sender notice = %q, want gone notice")
 	})
 
 	t.Run("logical placeholder still defers transient not_found until physical row arrives", func(t *testing.T) {
@@ -878,9 +846,7 @@ func TestNotFoundClassifiedAsGoneAcrossRelayKinds(t *testing.T) {
 		s.queueRelay("lead1", relayMsg{From: "conv1", FromTitle: "Main", Tool: "conversation_send", Text: "wait for physical", At: time.Now().UTC()})
 		refuseSendsTo(f, "lead1", notFound)
 		drainSettled(t, s, placeholder)
-		if got := s.queuedFor("lead1"); got != 1 {
-			t.Fatalf("after first not_found on placeholder: queued = %d, want 1", got)
-		}
+		requireSupervisionEqual(t, s.queuedFor("lead1"), 1, "after first not_found on placeholder: queued = %d, want 1")
 
 		f.mu.Lock()
 		f.onAssistantSend = nil

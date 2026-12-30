@@ -41,22 +41,26 @@ func (m *Machine) slog() *slog.Logger {
 	return causaltrace.NewLogfAdapter(m.d.logf, "devices")
 }
 
+type stateLoadConnKey struct{}
+
 type nodeConn struct {
-	routeMu       sync.RWMutex
-	path          *nodePath
-	via, trigger  string
-	routeRev      uint64
-	routeStarted  time.Time
-	switching     bool
-	pipeNow       atomic.Pointer[nodePipe]
-	ctx           context.Context
-	peer          *rpc.Peer
-	info          proto.NodeInfo
-	served        chan error
-	cancel        context.CancelFunc
-	connEpoch     uint64
-	restarting    atomic.Bool
-	resumeExpired atomic.Bool
+	routeMu        sync.RWMutex
+	path           *nodePath
+	via, trigger   string
+	routeRev       uint64
+	routeStarted   time.Time
+	switching      bool
+	pipeNow        atomic.Pointer[nodePipe]
+	ctx            context.Context
+	peer           *rpc.Peer
+	info           proto.NodeInfo
+	negotiatedInfo atomic.Pointer[proto.NodeInfo]
+	served         chan error
+	cancel         context.CancelFunc
+	connEpoch      uint64
+	restarting     atomic.Bool
+	revoked        atomic.Bool
+	resumeExpired  atomic.Bool
 }
 
 func (c *nodeConn) pipe() *nodePipe            { return c.pipeNow.Load() }
@@ -143,6 +147,18 @@ func (m *Machine) noPath() {
 		}
 	}
 }
+
+// A prepared route may already be using the same address-keyed tunnel.
+func (m *Machine) retireTailcat(next *nodeConn) {
+	if next != nil {
+		p, via := next.route()
+		if via == "tailcat" && p.src != nil && p.src.cfg.TailcatAddr == m.cfg.TailcatAddr {
+			return
+		}
+	}
+	m.tailcatReset()
+}
+
 func (m *Machine) run(ctx context.Context) {
 	var conn *nodeConn
 	var dropAt time.Time
@@ -212,9 +228,14 @@ func (m *Machine) run(ctx context.Context) {
 		if errors.Is(err, rpc.ErrFrame) {
 			m.noteFrameFailure(err)
 		}
+		// A replacement server needs a fresh peer registration even on a planned restart.
+		if connVia == "tailcat" {
+			connPath.src.retireTailcat(next)
+		}
 		// Peer.Close preserves the first cause: a later reconnect cannot hide a real failure.
-		m.d.pathEndedWithResume(connPath, true, err, routeLasted, planned || conn.restarting.Load() || errors.Is(conn.peer.Err(), errReconnect), conn.resumeExpired.Load())
+		m.d.pathEndedWithResume(connPath, true, err, routeLasted, planned || conn.restarting.Load() || conn.revoked.Load() || errors.Is(conn.peer.Err(), errReconnect), conn.resumeExpired.Load())
 		conn.close()
+		m.untrackConn(conn)
 		m.eventRetire.Lock()
 		m.detach(err, planned)
 		m.eventRetire.Unlock()
@@ -227,6 +248,7 @@ func (m *Machine) run(ctx context.Context) {
 	for _, c := range [2]*nodeConn{conn, m.takeNext()} {
 		if c != nil {
 			c.close()
+			m.untrackConn(c)
 		}
 	}
 }
@@ -282,15 +304,25 @@ func (m *Machine) establishViaOnce(ctx context.Context, p *nodePath, via string,
 	peer := rpc.New("h", l.w)
 	peer.ReadLimit = nodeproto.RPCReadLimit
 	peer.Limits = rpc.Limits{FrameBytes: nodeproto.RPCReadLimit, ConcurrentRequests: 128, PendingCalls: 256, ControlReserve: 16,
-		Mode: rpc.LimitsModeFromEnv(), ControlMethods: []string{"node.info", "engine.use", proto.MethodDebugTraceQuery}, OnLimit: rpc.LogLimit("node:"+m.cfg.ID, m.d.logf)}
+		Mode: rpc.LimitsModeFromEnv(), ControlMethods: []string{"node.info", "engine.use", proto.MethodDebugTraceQuery, nodeproto.MethodStopLossSync}, OnLimit: rpc.LogLimit("node:"+m.cfg.ID, m.d.logf)}
 	peer.EnableLanes(nodeproto.ControlLane, nodeproto.BulkLane)
-	peer.Cancels = map[string]bool{proto.MethodModelHTTP: true, proto.MethodModelRun: true, proto.MethodRoutineCheck: true,
-		"file.copy": true, "file.zip": true, nodeproto.StopIfIdle: true, nodeproto.RetireGuarded: true, nodeproto.SessionClose: true, nodeproto.SessionArchiveGuarded: true, "usage.windows.refresh": true}
+	peer.Cancels = map[string]bool{proto.MethodModelHTTP: true, proto.MethodModelRun: true, proto.MethodRoutineCheck: true, proto.MethodScheduledScript: true,
+		assistantwire.DeviceLaunchersCheck: true, "file.copy": true, "file.zip": true, nodeproto.StopIfIdle: true, nodeproto.RetireGuarded: true, nodeproto.SessionClose: true, nodeproto.SessionArchiveGuarded: true, "usage.windows.refresh": true}
 	for _, rm := range devicewire.ReadCallMethods() {
 		peer.Cancels[rm] = true
 	}
 	c := &nodeConn{path: p, via: via, ctx: cctx, peer: peer, served: make(chan error, 1), cancel: cancel, connEpoch: m.connEpoch.Add(1)}
 	c.pipeNow.Store(l)
+	m.trackConn(c)
+	// Register-then-check barrier: prevents TOCTOU zombie nodeConn if RevokeMachine raced with openPipe.
+	if m.d.isMachineRevoked(m) {
+		c.revoked.Store(true)
+		peer.Close(errMachineRevoked)
+		cancel()
+		go l.close()
+		m.untrackConn(c)
+		return nil, errMachineRevoked
+	}
 	peer.OnClose = func(err error, inflight []string) { _, v := c.route(); m.logCutOff(v, err, inflight) }
 	peer.OnLost = func(err error) { m.resumeConn(c, err) }
 	peer.OnRequest = func(ctx context.Context, method string, params json.RawMessage) (any, error) {
@@ -311,6 +343,7 @@ func (m *Machine) establishViaOnce(ctx context.Context, p *nodePath, via string,
 				}
 				return m.residentRestartBarrier(ctx, peer, *b.RestartBarrier)
 			}
+			ctx = context.WithValue(ctx, stateLoadConnKey{}, c)
 		}
 		return m.onRequest(ctx, method, params)
 	}
@@ -327,6 +360,7 @@ func (m *Machine) establishViaOnce(ctx context.Context, p *nodePath, via string,
 			m.nodeUpdateHandoverLocked(params)
 		}
 		m.mu.Unlock()
+		m.d.bumpSessionsSeq()
 	}
 	var lanesLate atomic.Int32
 	lanesLateLog := func() {
@@ -350,15 +384,34 @@ func (m *Machine) establishViaOnce(ctx context.Context, p *nodePath, via string,
 			}
 		}
 		replay := m.d.takeReplay(ictx, m.cfg.ID)
+		features := []string{nodeproto.SourcePermissions, nodeproto.ToolVisibility, nodeproto.NetTunnel, nodeproto.SessionRouteLeases, nodeproto.SessionRouteFencing, nodeproto.SessionListPatch, nodeproto.StopLossSync, nodeproto.StopLossFallbackSeq, nodeproto.NotifyFirstTry, assistantwire.NodeGoalWait, assistantwire.ManagerFeatureGoalSync}
+		m.mu.Lock()
+		warmLocal := via == "local" && m.warmLocked(time.Now())
+		m.mu.Unlock()
+		if warmLocal {
+			features = append(features, nodeproto.DeferredClaudeVersion)
+		}
 		c.info, err = buswire.Call(ictx, peer, devicewire.NodeInfoMethod, nodeproto.NodeInfoQuery{
-			ManagerFeatures:  []string{nodeproto.SourcePermissions, nodeproto.ToolVisibility, nodeproto.NetTunnel, nodeproto.SessionRouteLeases, nodeproto.SessionRouteFencing, nodeproto.SessionListPatch, assistantwire.NodeGoalWait, assistantwire.ManagerFeatureGoalSync},
+			ManagerFeatures:  features,
 			RouteEpochPrefix: m.d.routeEpochs.prefixID(),
 			Replay:           replay,
 			ManagerEpoch:     mgrEpoch,
 			ManagerScope:     mgrScope,
+			Probation:        m.d.opts.IsProbation != nil && m.d.opts.IsProbation(),
 		})
 		if err != nil {
 			m.d.putBackReplay(m.cfg.ID, replay) // the node may never have seen it: the next connection asks again
+		} else if m.d.isMachineRevoked(m) || m.d.isRevoked(wireids.MachineID(m.cfg.ID), devicewire.NodeUID(c.info.MachineUID)) {
+			c.revoked.Store(true)
+			m.learnRevokedUID(c.info.MachineUID)
+			m.forceRevokeDisconnect()
+			if c.info.MachineUID != "" && !m.d.isRevoked(wireids.MachineID(m.cfg.ID), "") {
+				go m.d.reportRevokedAlias(wireids.MachineID(m.cfg.ID), devicewire.NodeUID(c.info.MachineUID))
+			}
+			err = errMachineRevoked
+		} else {
+			infoCopy := c.info
+			c.negotiatedInfo.Store(&infoCopy)
 		}
 	}
 	m.mu.Lock()
@@ -392,6 +445,7 @@ func (m *Machine) establishViaOnce(ctx context.Context, p *nodePath, via string,
 		return c, nil
 	}
 	c.close()
+	m.untrackConn(c)
 	if via == "tailcat" {
 		p.src.tailcatReset()
 	}
@@ -430,6 +484,7 @@ func (m *Machine) serve(ctx context.Context, c *nodeConn) error {
 	}
 	defer finishResync()
 	m.loadRoutePins(ctx)
+	m.hydrateSpoolDedupe(ctx)
 	epoch := c.connEpoch
 	if epoch == 0 {
 		epoch = m.connEpoch.Add(1)
@@ -444,6 +499,8 @@ func (m *Machine) serve(ctx context.Context, c *nodeConn) error {
 	launchersReady, listed, now := make(chan struct{}), make(chan struct{}), time.Now().UTC()
 	m.mu.Lock()
 	m.peer, m.info, m.online, m.err, m.lastSeen, m.connectedAt = c.peer, c.info, true, "", now, now
+	m.listBase.attached()
+	m.sessionGeneration = new(byte)
 	m.launchersReady, m.sessionsListed, m.initialListDone, m.sessionsComplete, m.sessionsReady = launchersReady, false, false, false, listed
 	m.sessionsUnforwarded = false
 	m.reloadUntil, m.herdrAsked, m.via, m.path = time.Time{}, time.Time{}, via, ""
@@ -466,6 +523,7 @@ func (m *Machine) serve(ctx context.Context, c *nodeConn) error {
 		}
 	}
 	m.mu.Unlock()
+	m.d.bumpSessionsSeq()
 	c.routeMu.Unlock()
 	m.fenceCapabilityManifest(!nodeHas(c.info, nodeproto.MachineCapabilityManifest))
 	if via == "ssh" && p.src != nil && p.src != m {
@@ -496,12 +554,16 @@ func (m *Machine) serve(ctx context.Context, c *nodeConn) error {
 		m.d.logf("[%s] node %s speaks node protocol %d (min manager %d, missing %v): this manager speaks %d (min node %d), %s: update it",
 			m.cfg.ID, info.Version, info.Protocol, info.ProtocolMin, compat.Missing, nodeproto.Version, nodeproto.MinVersion, compat.Incompatible)
 	} else if v := m.d.nodeTarget(info); buildDiffers(v, info.Version) {
-		m.d.logf("[%s] node %s is not build %s (node protocol %d): %s", m.cfg.ID, info.Version, v, info.Protocol, nodeVersionMismatchLog(m.cfg.Kind, info))
+		m.d.logf("[%s] node %s is not build %s (node protocol %d): %s", m.cfg.ID, info.Version, v, info.Protocol, nodeVersionMismatchLog(m.cfg.Kind, m.d.opts.ManagerID, info))
 	}
 	m.d.reportNow()
 	m.d.learnUID(p, info.MachineUID)
 	sctx, scancel := context.WithCancel(ctx)
 	defer scancel()
+	deferredVersion := nodeHas(info, nodeproto.DeferredClaudeVersion) && info.ClaudeVersion == "" && compat.Incompatible == ""
+	if deferredVersion {
+		go m.retryClaudeVersion(sctx, c.peer)
+	}
 	if via == "tailcat" && p.src == m {
 		go m.watchTailcat(sctx, c)
 	}
@@ -527,7 +589,7 @@ func (m *Machine) serve(ctx context.Context, c *nodeConn) error {
 		lcancel()
 		listedOK := err == nil
 		if listedOK {
-			m.acceptSessionsListWithCompleteness(snap, list.Sessions, !list.Incomplete, true)
+			m.acceptSessionsListWithCompleteness(snap, list.Sessions, list.Complete(), true)
 			m.notePersonaFilterCounts(list.PersonaFilter)
 			updates = true
 		} else if ctx.Err() == nil {
@@ -563,7 +625,7 @@ func (m *Machine) serve(ctx context.Context, c *nodeConn) error {
 		go m.rewatchRefused(sctx, c.peer, refused, rewatchWait, rewatchTries)
 	}
 	go m.watchPaths(sctx, ctx, c)
-	if info.ClaudeVersion == "" {
+	if !deferredVersion && info.ClaudeVersion == "" {
 		go m.retryClaudeVersion(sctx, c.peer)
 	}
 	var err error
@@ -588,12 +650,20 @@ func (m *Machine) serve(ctx context.Context, c *nodeConn) error {
 	return err
 }
 
-func nodeVersionMismatchLog(kind string, info proto.NodeInfo) string {
+func nodeVersionMismatchLog(kind, managerID string, info proto.NodeInfo) string {
 	if isMacBundleManaged(info) {
 		return "managed by Persona Link.app; hub node update skipped"
 	}
 	if kind == "local" && (runtime.GOOS == "linux" || runtime.GOOS == "darwin") {
-		return "the resident node has not switched; the hub retries the idle restart while this executable is still running"
+		resident := slices.Contains(info.Capabilities, nodeproto.NodeResume) || info.NodeUpdate && nodeHas(info, nodeproto.NodeUpdate)
+		switch {
+		case !resident:
+			return "no resident node serves this connection; the manager starts this node from its own program, so it changes when the manager is updated"
+		case managerID == "" || managerID == assistantwire.AssistantID:
+			return "the resident node has not switched; the hub retries the idle restart while this executable is still running"
+		case !(info.NodeUpdate && nodeHas(info, nodeproto.NodeUpdate)):
+			return "this resident node has no automatic updates, as when it was started by hand; restart it with the new program"
+		}
 	}
 	return "an update is offered"
 }
@@ -688,7 +758,7 @@ func (m *Machine) retryInitialSessionGate(ctx context.Context, peer *rpc.Peer, i
 				list, err := buswire.Call(lctx, peer, devicewire.SessionsListMethod, buswire.None{})
 				lcancel()
 				if err == nil {
-					m.acceptSessionsListWithCompleteness(snapshot, list.Sessions, !list.Incomplete, true)
+					m.acceptSessionsListWithCompleteness(snapshot, list.Sessions, list.Complete(), true)
 					m.notePersonaFilterCounts(list.PersonaFilter)
 					listedOK = true
 					m.slog().Info("retried initial sessions.list succeeded", slog.String("event", "initial_list_retry_ok"), slog.String("machine_id", m.cfg.ID), slog.Int("sessions", len(list.Sessions)))
@@ -766,6 +836,7 @@ func (m *Machine) watchPaths(ctx, runCtx context.Context, c *nodeConn) {
 		next.cancel = func() { inner(); cancel() }
 		if !m.installPathSwitch(ctx, c, rev, membership, next) {
 			next.close()
+			m.untrackConn(next)
 			if ctx.Err() != nil {
 				return
 			}
@@ -822,6 +893,7 @@ func (m *Machine) detach(err error, planned bool) {
 	// cannot leave the previous connection's hidden counts on the chip.
 	m.clearPersonaFilterCounts()
 	stopping := m.d.stopping.Load()
+	revoked := m.d.isMachineRevoked(m)
 	quiet := stopping || m.stopped()
 	m.mu.Lock()
 	peer := m.peer
@@ -835,7 +907,7 @@ func (m *Machine) detach(err error, planned bool) {
 		}
 		return
 	}
-	warm := !planned && m.online && m.reconnectGrace > 0 && m.cfg.Kind != kindLink
+	warm := !planned && m.online && m.reconnectGrace > 0 && m.cfg.Kind != kindLink && !revoked
 	var ch chan struct{}
 	if !planned {
 		m.online = false
@@ -853,9 +925,11 @@ func (m *Machine) detach(err error, planned bool) {
 					m.sessions[i].Status = proto.StatusUnknown
 				}
 			}
+			m.recordDeltaLocked(SessionDelta{full: true})
 		}
 	}
 	m.mu.Unlock()
+	m.d.bumpSessionsSeq()
 	m.fenceCapabilityManifest(false)
 	if warm {
 		m.slog().Info("disconnected; holding warm grace", slog.String("event", "warm_disconnect"), slog.String("machine_id", m.cfg.ID), slog.Duration("grace", m.reconnectGrace), slog.Any("reason", err))
@@ -884,6 +958,7 @@ func (m *Machine) markOffline(err error) {
 		m.err, m.dialErrAt = err.Error(), time.Now()
 	}
 	m.mu.Unlock()
+	m.d.bumpSessionsSeq()
 	m.d.logf("[%s] offline: %v", m.cfg.ID, err)
 	if err != nil {
 		m.tellLinks(false, err.Error())
@@ -946,9 +1021,18 @@ func (m *Machine) unavailableWhy() string {
 }
 func (m *Machine) retryClaudeVersion(ctx context.Context, peer *rpc.Peer) {
 	waits := *claudeVersionRetry.Load()
-	for i := 0; sleepCtx(ctx, waits[min(i, len(waits)-1)]); i++ {
+	m.mu.Lock()
+	deferred := m.peer == peer && nodeHas(m.info, nodeproto.DeferredClaudeVersion)
+	m.mu.Unlock()
+	// A deferred probe has not failed. Run it immediately, then use
+	// the usual backoff if the executable is missing.
+	i := 0
+	if deferred {
+		i = -1
+	}
+	for ; ctx.Err() == nil && (i < 0 || sleepCtx(ctx, waits[min(i, len(waits)-1)])); i++ {
 		cctx, cancel := context.WithTimeout(ctx, 40*time.Second)
-		info, err := buswire.Call(cctx, peer, devicewire.NodeInfoMethod, nodeproto.NodeInfoQuery{})
+		info, err := buswire.Call(cctx, peer, devicewire.NodeInfoMethod, nodeproto.NodeInfoQuery{ClaudeVersionOnly: deferred})
 		cancel()
 		if err == nil && info.ClaudeVersion != "" {
 			m.mu.Lock()

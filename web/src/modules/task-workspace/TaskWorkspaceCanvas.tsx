@@ -2,9 +2,13 @@
 // Shown whenever no specific task is selected (default, "All workspace", or any direction scope).
 // Houses the 5 governance tabs (Overview | Decisions | Conflicts | Merge train | Organize) in a
 // breathable top tab bar and automatically scopes every tab to the selected direction.
-import { useCallback, useEffect, useId, useMemo, useState, type ReactNode } from "react";
+import { lazy, Suspense, useCallback, useEffect, useId, useMemo, useState, type ReactNode } from "react";
+import type { TasksPageSlotProps } from "../../core/module-host";
 import { getCachedTaskDetail, type TaskSummary } from "../../features/tasks";
 import { t } from "../../i18n";
+import { usePublicUIPlacements } from "../../lib/ui-placements-client";
+import { ONE_PANE, useMedia } from "../../lib/viewport";
+import { projectTasksBoardToolbar, TASKS_PANORAMA } from "../../views/tasks/tasks-board-toolbar-placements";
 import { parseTodoBoardSectionKey, type TodoBoardProjection } from "../../lib/todo-board-wire";
 import { Button, cx, IconButton, PageLoading } from "../../ui/atoms";
 import { Empty } from "../../ui/Empty";
@@ -18,7 +22,14 @@ import type {
   WorkspaceFilterOption,
   WorkspaceWriteConflict,
 } from "./api";
+import {
+  directionGroupCapsuleStyle,
+  directionGroupDotStyle,
+  directionGroupHueVar,
+  type DirectionGroupMeta,
+} from "./direction-group-color";
 import { TaskStatusIndicator } from "./TaskStatusMark";
+import { DirectionOkrSlot } from "./direction-okr/DirectionOkrSlot";
 import {
   type DirectionKanbanNestingMode,
   readKanbanNestingModePref,
@@ -36,13 +47,16 @@ import type { HydratedTaskMeta } from "./useTaskTitleHydration";
 import type { WorkspaceSidebarTask } from "./workspace-tree";
 
 export type WorkspaceCanvasTab = "overview" | "decisions" | "conflicts" | "mergetrain" | "maintenance";
-export type WorkspaceOverviewMode = "summary" | "board";
+const WorkPanorama = lazy(() => import("./WorkPanorama"));
+
+export type WorkspaceOverviewMode = "summary" | "board" | "panorama";
 
 const OVERVIEW_MODE_STORAGE_KEY = "persona.task-workspace.overview-mode";
 
 function readOverviewModePref(): WorkspaceOverviewMode {
   try {
-    return localStorage.getItem(OVERVIEW_MODE_STORAGE_KEY) === "board" ? "board" : "summary";
+    const value = localStorage.getItem(OVERVIEW_MODE_STORAGE_KEY);
+    return value === "board" || value === "panorama" ? value : "summary";
   } catch {
     return "summary";
   }
@@ -93,12 +107,15 @@ export interface TaskWorkspaceCanvasProps {
   canWrite: boolean;
   loading: boolean;
   board: TodoBoardProjection | null;
+  requests?: TasksPageSlotProps["requests"];
   directionHistory: ReactNode;
   onShowDirectionHistory: () => void;
   focused?: boolean;
   activeTab: WorkspaceCanvasTab;
   onSelectTab: (tab: WorkspaceCanvasTab) => void;
   directionFilter: string;
+  query?: string;
+  includeOwnerAsks?: boolean;
   directionLabel?: string;
   onSelectDirection: (directionId: string) => void;
   scopedTaskIds: ReadonlySet<string> | null;
@@ -113,6 +130,7 @@ export interface TaskWorkspaceCanvasProps {
   hydratedTitles: Readonly<Record<string, HydratedTaskMeta>>;
   directionByTask: ReadonlyMap<string, { id: string; label: string }>;
   directionLabelById?: ReadonlyMap<string, string>;
+  directionGroupById?: ReadonlyMap<string, DirectionGroupMeta>;
   directionOptions: readonly WorkspaceFilterOption[];
   workspaceTaskOptions: readonly WorkspaceTaskOption[];
   resolveTitle: (id: string) => string;
@@ -133,9 +151,12 @@ export function TaskWorkspaceCanvas({
   canWrite,
   loading,
   board,
+  requests,
   directionHistory,
   onShowDirectionHistory,
   focused,
+  query = "",
+  includeOwnerAsks = false,
   activeTab: selectedTab,
   onSelectTab,
   directionFilter,
@@ -153,6 +174,7 @@ export function TaskWorkspaceCanvas({
   hydratedTitles,
   directionByTask,
   directionLabelById,
+  directionGroupById,
   directionOptions,
   workspaceTaskOptions,
   resolveTitle,
@@ -167,7 +189,13 @@ export function TaskWorkspaceCanvas({
   onToggleRail,
 }: TaskWorkspaceCanvasProps) {
   const isDirectionScoped = Boolean(directionFilter);
-  const [overviewMode, setOverviewMode] = useState<WorkspaceOverviewMode>(readOverviewModePref);
+  const [preference, setOverviewMode] = useState<WorkspaceOverviewMode>(readOverviewModePref);
+  const placements = usePublicUIPlacements();
+  const compact = useMedia(ONE_PANE);
+  const canShowPanorama = projectTasksBoardToolbar(placements, compact ? "compact" : "regular")
+    .visible.includes(TASKS_PANORAMA);
+  const overviewMode = (preference === "panorama" && !canShowPanorama) || (preference === "board" && isDirectionScoped)
+    ? "summary" : preference;
   const [kanbanNestingMode, setKanbanNestingMode] = useState<DirectionKanbanNestingMode>(readKanbanNestingModePref);
   const [showEmptyDirections, setShowEmptyDirections] = useState(false);
   const [emptyDirectionCount, setEmptyDirectionCount] = useState(0);
@@ -263,7 +291,9 @@ export function TaskWorkspaceCanvas({
     cancelled: 0,
     open_total: 0,
   };
-  const attentionCount = Math.max(counts.needs_you + counts.can_wait, pendingDecisionCount);
+  // The full Requests list includes quiet items and source reviews outside the workspace.
+  const requestCount = requests ? requests.count : Math.max(counts.needs_you + counts.can_wait, pendingDecisionCount);
+  const needsAttention = !requests && (counts.needs_you > 0 || pendingDecisionCount > 0);
 
   const DoneMetric = directionHistory ? "button" : "div";
 
@@ -305,11 +335,26 @@ export function TaskWorkspaceCanvas({
               </nav>
             )}
             <div className="flex min-w-0 items-center gap-2">
-              <Icon
-                name={isDirectionScoped ? "target" : "layers"}
-                size={16}
-                className="shrink-0 text-ink-2"
-              />
+              {isDirectionScoped && directionGroupById?.get(directionFilter) ? (() => {
+                const scopedGroup = directionGroupById.get(directionFilter)!;
+                return (
+                  <span
+                    className="tw-group-dot tw-group-dot-lg"
+                    data-testid="tw-canvas-direction-group-dot"
+                    data-group-color={scopedGroup.color}
+                    data-group-tag={scopedGroup.tag}
+                    title={scopedGroup.tag}
+                    aria-hidden="true"
+                    style={directionGroupDotStyle(scopedGroup.color)}
+                  />
+                );
+              })() : (
+                <Icon
+                  name={isDirectionScoped ? "target" : "layers"}
+                  size={16}
+                  className="shrink-0 text-ink-2"
+                />
+              )}
               <h2 className="truncate text-base font-semibold tracking-[-0.01em] text-ink" data-testid="tw-canvas-title">
                 {scopeTitle}
               </h2>
@@ -337,8 +382,7 @@ export function TaskWorkspaceCanvas({
             onChange={onSelectTab}
             items={visibleTabs}
             end={
-              // the Overview's view switch and the board's controls: only under the whole workspace's Overview
-              !isDirectionScoped && activeTab === "overview" ? (
+              (!isDirectionScoped || canShowPanorama) && activeTab === "overview" ? (
                 <>
               {showDirectionKanban && (
                 <Button
@@ -374,7 +418,7 @@ export function TaskWorkspaceCanvas({
                     : t("task-workspace.kanban_show_empty_directions", { count: emptyDirectionCount })}
                 </Button>
               )}
-              <Segmented
+              <Segmented<WorkspaceOverviewMode>
                 compact
                 testId="tw-overview-mode-switch"
                 label={t("task-workspace.overview_mode_label")}
@@ -382,7 +426,8 @@ export function TaskWorkspaceCanvas({
                 onChange={chooseOverviewMode}
                 options={[
                   { v: "summary", label: t("task-workspace.overview_mode_summary"), testId: "tw-overview-mode-summary" },
-                  { v: "board", label: t("task-workspace.overview_mode_board"), testId: "tw-overview-mode-board" },
+                  ...(!isDirectionScoped ? [{ v: "board" as const, label: t("task-workspace.overview_mode_board"), testId: "tw-overview-mode-board" }] : []),
+                  ...(canShowPanorama ? [{ v: "panorama" as const, label: t("task-workspace.panorama"), testId: "tw-overview-mode-panorama" }] : []),
                 ]}
               />
                 </>
@@ -439,6 +484,21 @@ export function TaskWorkspaceCanvas({
             />
           ) : loading && !board ? (
             <PageLoading className="h-48" />
+          ) : overviewMode === "panorama" ? (
+            <Suspense fallback={<PageLoading className="h-48" />}>
+              <WorkPanorama
+                key={JSON.stringify([owner, manager, directionFilter])}
+                tasks={openTaskById}
+                summaries={taskById}
+                manager={manager}
+                query={query}
+                includeOwnerAsks={includeOwnerAsks}
+                scope={scopedTaskIds}
+                refreshTick={refreshTick}
+                onSelectTask={onSelectTask}
+                bucketLabel={bucketLabel}
+              />
+            </Suspense>
           ) : showDirectionKanban ? (
             <TaskWorkspaceDirectionKanban
               manager={manager}
@@ -451,6 +511,7 @@ export function TaskWorkspaceCanvas({
               directionByTask={directionByTask}
               directionOptions={directionOptions}
               directionLabelById={directionLabelById}
+              directionGroupById={directionGroupById}
               resolveTitle={resolveTitle}
               showEmptyDirections={showEmptyDirections}
               nestingMode={kanbanNestingMode}
@@ -467,25 +528,28 @@ export function TaskWorkspaceCanvas({
                   type="button"
                   className="tw-metric-card"
                   data-testid="tw-metric-needs-you"
-                  data-tone={attentionCount > 0 ? "attention" : "muted"}
-                  onClick={() => {
-                    if (pendingDecisionCount > 0) onSelectTab("decisions");
-                  }}
-                  disabled={pendingDecisionCount === 0}
+                  data-tone={needsAttention ? "attention" : "muted"}
+                  onClick={requests?.open ?? (() => onSelectTab("decisions"))}
+                  disabled={!requests && pendingDecisionCount === 0}
                 >
-                  <span className="text-submeta text-ink-3">{t("task-workspace.metric_needs_you")}</span>
+                  <span className="flex w-full items-center justify-between gap-1 text-submeta text-ink-3">
+                    {requests ? t("task-workspace.metric_all_requests") : t("task-workspace.metric_needs_you")}
+                    {requests && <Icon name="chevronRight" size={12} className="shrink-0" />}
+                  </span>
                   <span
                     className={cx(
                       "text-xl font-semibold tabular-nums",
-                      attentionCount > 0 ? "text-attention" : "text-ink",
+                      needsAttention ? "text-attention" : "text-ink",
                     )}
                   >
-                    {attentionCount}
+                    {requestCount ?? "—"}
                   </span>
                 </button>
 
                 <div className="tw-metric-card" data-tone="green">
-                  <span className="text-submeta text-ink-3">{t("task-workspace.metric_active")}</span>
+                  <span className="text-submeta text-ink-3">
+                    {requests ? t("task-workspace.metric_workspace_active") : t("task-workspace.metric_active")}
+                  </span>
                   <span className="text-xl font-semibold text-ink tabular-nums">{counts.open_total}</span>
                 </div>
 
@@ -581,17 +645,33 @@ export function TaskWorkspaceCanvas({
                       const id = dg.direction_id!.trim();
                       const label = dg.label?.trim() || id;
                       const activeCount = dg.counts.needs_you + dg.counts.in_progress + dg.counts.pending_review + dg.counts.waiting;
+                      const dirGroup = directionGroupById?.get(id);
                       return (
                         <button
                           key={id}
                           type="button"
                           className="tw-direction-card"
                           data-testid={`tw-overview-dir-${id}`}
+                          data-group-color={dirGroup?.color}
+                          data-group-tag={dirGroup?.tag}
+                          style={dirGroup ? directionGroupHueVar(dirGroup.color) : undefined}
                           onClick={() => onSelectDirection(id)}
                         >
                           <div className="flex items-center justify-between gap-2">
                             <span className="flex min-w-0 items-center gap-1.5 text-meta font-semibold text-ink">
-                              <Icon name="target" size={13} className="shrink-0 text-ink-3" />
+                              {dirGroup ? (
+                                <span
+                                  className="tw-group-dot"
+                                  data-testid="tw-overview-dir-group-dot"
+                                  data-group-color={dirGroup.color}
+                                  data-group-tag={dirGroup.tag}
+                                  title={dirGroup.tag}
+                                  aria-hidden="true"
+                                  style={directionGroupDotStyle(dirGroup.color)}
+                                />
+                              ) : (
+                                <Icon name="target" size={13} className="shrink-0 text-ink-3" />
+                              )}
                               <span className="truncate">{label}</span>
                             </span>
                             <Icon name="chevronRight" size={13} className="shrink-0 text-ink-3" />
@@ -610,6 +690,19 @@ export function TaskWorkspaceCanvas({
                     })}
                   </div>
                 </section>
+              )}
+
+              {/* Direction OKR & attribution board: strictly below urgent conflicts & pending decisions, above active tasks */}
+              {isDirectionScoped && (
+                <DirectionOkrSlot
+                  directionId={directionFilter}
+                  directionLabel={directionLabel}
+                  manager={manager}
+                  owner={owner}
+                  canWrite={canWrite}
+                  refreshTick={refreshTick}
+                  compact={Boolean(onBack)}
+                />
               )}
 
               {/* Active tasks focus list */}
@@ -645,12 +738,31 @@ export function TaskWorkspaceCanvas({
                               {parentTitle}
                             </span>
                           )}
-                          {dir && (
-                            <Tag className="tw-tag-fit gap-1">
-                              <Icon name="target" size={10} className="shrink-0 text-ink-3" />
-                              <span className="truncate">{dir.label}</span>
-                            </Tag>
-                          )}
+                          {dir && (() => {
+                            const dirGroup = directionGroupById?.get(dir.id);
+                            return dirGroup ? (
+                              <span
+                                className="tw-direction-group-pill tw-direction-group-pill-overview"
+                                data-testid="tw-overview-task-direction"
+                                data-group-color={dirGroup.color}
+                                data-group-tag={dirGroup.tag}
+                                style={directionGroupCapsuleStyle(dirGroup.color)}
+                                title={`${dir.label} · ${dirGroup.tag}`}
+                              >
+                                <span
+                                  className="tw-group-dot"
+                                  aria-hidden="true"
+                                  style={directionGroupDotStyle(dirGroup.color)}
+                                />
+                                <span className="min-w-0 truncate">{dir.label}</span>
+                              </span>
+                            ) : (
+                              <Tag className="tw-tag-fit gap-1">
+                                <Icon name="target" size={10} className="shrink-0 text-ink-3" />
+                                <span className="truncate">{dir.label}</span>
+                              </Tag>
+                            );
+                          })()}
                           <span className="shrink-0 text-submeta text-ink-3 whitespace-nowrap">
                             {bucketLabel(bucketKey)}
                           </span>

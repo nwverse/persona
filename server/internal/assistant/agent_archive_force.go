@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/archiveread"
+	"github.com/nwverse/persona/server/internal/assistant/cardanswer"
 	"github.com/nwverse/persona/server/internal/assistant/idleclose"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -24,26 +25,9 @@ func (s *Service) forceArchivePrecheck(ctx context.Context, mid, sid string) (pr
 	if err != nil {
 		return proto.Session{}, nil, err
 	}
-	if !archiveread.ConfirmationArchiveSafe(row) {
-		return proto.Session{}, nil, forceArchiveRefusal(row)
-	}
-	if !listed {
-		return proto.Session{}, nil, archiveRefusal(http.StatusConflict, "agent_busy", i18n.ErrEnglish("hub-agent_archives.force_unverified"))
-	}
-	if !archiveread.ConfirmationArchiveSafe(raw) {
-		// The decorated target is blocked even if the raw row no longer is.
-		// Do not suggest plain archive from that less restrictive snapshot.
-		if archiveread.ArchiveBusy(raw) {
-			return proto.Session{}, nil, archiveBusyRefusal(raw, false)
-		}
-		return proto.Session{}, nil, archiveRefusal(http.StatusConflict, "agent_busy", i18n.ErrEnglish("hub-agent_archives.force_unverified"))
-	}
-	ixIDs, hasQuestion := idleclose.CollectForceConfirmations(s.pendingInteractions(), row.MachineID, sid)
-	if hasQuestion {
-		return proto.Session{}, nil, archiveRefusal(http.StatusConflict, "agent_busy", i18n.ErrEnglish("hub-agent_archives.force_question"))
-	}
-	if len(ixIDs) == 0 && idleclose.IsAntigravityDesktop(row, raw, sid) {
-		return proto.Session{}, nil, archiveRefusal(http.StatusConflict, "agent_busy", i18n.ErrEnglish("hub-agent_archives.force_unverified"))
+	ixIDs, refusalKey := idleclose.EvaluateForceArchivePrecheck(row, raw, listed, sid, s.pendingInteractions())
+	if refusalKey != "" {
+		return proto.Session{}, nil, archiveRefusal(http.StatusConflict, "agent_busy", i18n.ErrEnglish("hub-agent_archives."+refusalKey))
 	}
 	return row, ixIDs, nil
 }
@@ -70,7 +54,7 @@ func (s *Service) forceArchiveConfirmation(ctx context.Context, mid, sid string)
 	}
 	closedAt := time.Now().UTC()
 	idleclose.CancelCapturedConfirmations(s.pendingInteractions(), row.MachineID, sid, ixIDs, s.resolve, func(id string, err error) {
-		if !errors.Is(err, errNotPending) {
+		if !errors.Is(err, cardanswer.ErrNotPending) {
 			s.logf("force archive %s: cancel confirmation %s after close: %v", short(sid), id, err)
 		}
 	})
@@ -80,6 +64,7 @@ func (s *Service) forceArchiveConfirmation(ctx context.Context, mid, sid string)
 	}
 	if publishMark != 0 {
 		s.publishListAtArchiveMark(row.MachineID, publishMark)
+		s.refreshDirectionTree(false)
 	}
 	return nil
 }
@@ -118,13 +103,4 @@ func (s *Service) confirmationArchiveFenceAt(ctx context.Context, row proto.Sess
 	}
 	delete(b.pending, key)
 	return changedAt, nil
-}
-
-// An idle session does not qualify for force cancellation, even if plain archive
-// is available. Keep that distinction from the busy-state refusal.
-func forceArchiveRefusal(row proto.Session) error {
-	if !archiveread.CloseBusy(row) {
-		return archiveRefusal(http.StatusConflict, "agent_busy", i18n.ErrEnglish("hub-agent_archives.force_not_blocked"))
-	}
-	return archiveBusyRefusal(row, true)
 }

@@ -1,3 +1,5 @@
+//go:build !node_shard || node_codex
+
 package node
 
 import (
@@ -9,6 +11,9 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/node/secgate"
 )
 
 func TestCodexSharedDaemonSurvivesWorktreeCleanup(t *testing.T) {
@@ -60,7 +65,7 @@ mv "$CODEX_HOME/fixture.sock" "$CODEX_HOME/app-server-control/app-server-control
 		}
 		dir, err := os.ReadFile(daemonCwd)
 		if err != nil || !dirExists(strings.TrimSuffix(string(dir), "\n")) {
-			return &codexError{Code: -32603, Message: "provider auth cwd must resolve"}, true
+			return &nodekit.CodexError{Code: -32603, Message: "provider auth cwd must resolve"}, true
 		}
 		id := remoteRaw
 		if p["cwd"] == cwdB {
@@ -73,7 +78,7 @@ mv "$CODEX_HOME/fixture.sock" "$CODEX_HOME/app-server-control/app-server-control
 	t.Cleanup(func() { _ = server.Close() })
 
 	start := func(ctx context.Context, cwd string) (*codexPreparedThread, error) {
-		return n.prepareCodexEffort(ctx, &herdrHost{}, []string{cli}, cwd, modelExecution{})
+		return n.prepareCodexEffort(ctx, &herdrHost{}, []string{cli}, cwd, modelExecution{}, "")
 	}
 	type startResult struct {
 		thread *codexPreparedThread
@@ -105,8 +110,8 @@ mv "$CODEX_HOME/fixture.sock" "$CODEX_HOME/app-server-control/app-server-control
 	}
 	env, err := os.ReadFile(filepath.Join(home, "daemon-env"))
 	wantEnv := []string{home, "http://rc-proxy.example.com:8080", "http://proxy.example.com:8080",
-		"1", "herdr", "false", opGuardConfigDir(n.dir),
-		opGuardBinDir(n.dir) + ":" + rcBin + ":/usr/bin:/bin", opGuardShimPath(n.dir)}
+		"1", "herdr", "false", secgate.OpGuardConfigDir(n.dir),
+		secgate.OpGuardBinDir(n.dir) + ":" + rcBin + ":/usr/bin:/bin", secgate.OpGuardShimPath(n.dir)}
 	if err != nil || string(env) != strings.Join(wantEnv, "\n")+"\n" {
 		t.Errorf("daemon environment = %q (%v), want %q", env, err, wantEnv)
 	}

@@ -13,10 +13,12 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant"
+	"github.com/nwverse/persona/server/internal/assistant/healthtell"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/healthhost"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -193,6 +195,28 @@ func (st *healthTrackStore) SetHealthTellResult(_ context.Context, id, status, m
 	return false, nil
 }
 
+func (st *healthTrackStore) HealthTellByID(_ context.Context, id string) (db.HealthTell, bool, error) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	for _, r := range st.tells {
+		if r.ID == id {
+			return r, true, nil
+		}
+	}
+	return db.HealthTell{}, false, nil
+}
+
+func (st *healthTrackStore) HealthTellByClientID(_ context.Context, clientID string) (db.HealthTell, bool, error) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	for _, r := range st.tells {
+		if r.ClientID == clientID {
+			return r, true, nil
+		}
+	}
+	return db.HealthTell{}, false, nil
+}
+
 func (st *healthTrackStore) tellRow(id string) db.HealthTell {
 	st.mu.Lock()
 	defer st.mu.Unlock()
@@ -356,6 +380,37 @@ func (h *dispatchSpyHub) lastSend(t *testing.T) map[string]any {
 	return h.sends[len(h.sends)-1]
 }
 
+type claimedTrackDispatchExt struct {
+	platformtest.ClaimedHealthProvider
+	bridge *healthtell.Bridge
+}
+
+func (e *claimedTrackDispatchExt) ServeInternalHTTP(w http.ResponseWriter, r *http.Request, _, path string, _ http.Header) error {
+	if r.Method == http.MethodPost && path == "/__health_compat/v1/assistant/health/tell" && e.bridge != nil {
+		var in assistantwire.HealthTell
+		if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return nil
+		}
+		tellID := "tell-" + in.ClientID
+		params, _ := json.Marshal(assistantwire.HealthTellDeliverParams{
+			TellID:         assistantwire.HealthTellID(tellID),
+			Text:           in.Text,
+			IdempotencyKey: in.ClientID,
+		})
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusAccepted)
+		_ = json.NewEncoder(w).Encode(assistantwire.HealthTellReceipt{ID: tellID, Status: assistantwire.HealthTellReceived})
+		go func() {
+			ctx := assistantwire.WithExtensionCaller(context.Background(), healthhost.ProviderID)
+			_, _, _ = e.bridge.Request(ctx, "host.health.tell.deliver", params)
+		}()
+		return nil
+	}
+	http.NotFound(w, r)
+	return nil
+}
+
 func newTestAssistant(t *testing.T, h *dispatchSpyHub, st *healthTrackStore) *assistant.Service {
 	t.Helper()
 	s := assistant.New(assistant.Options{
@@ -363,6 +418,7 @@ func newTestAssistant(t *testing.T, h *dispatchSpyHub, st *healthTrackStore) *as
 		Store: func() assistant.Store { return st },
 		Logf:  func(string, ...any) {},
 	})
+	s.SetExtensions(&claimedTrackDispatchExt{bridge: s.HealthBridgeForTest()})
 	return s
 }
 

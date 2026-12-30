@@ -6,17 +6,15 @@ import (
 	"path/filepath"
 	"runtime"
 
-	"github.com/nwverse/persona/server/internal/hooks"
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
+	"github.com/nwverse/persona/server/internal/node/hooks"
 	"github.com/nwverse/persona/server/internal/node/secgate"
+	"github.com/nwverse/persona/server/internal/nodeclient"
 )
 
-// Persona's hooks (questions, permission requests and turn ends go to the phone; docs/integrations/claude-integration.md) reach
-// the claude it starts as a plugin of their own, loaded for that session only (#1411). A start can give claude any
-// number of --plugin-dir, each adding to the rest, but Claude Code keeps only the last --settings: a launcher (an
-// alias, or a function in ~/.zshrc, whose words the node cannot read) may pass its own, with the gateway, its token
-// and the model in it, and Persona's hooks in a --settings after it dropped all of that ("Not logged in"). A claude
-// that does not load plugins (claudeLoadsPlugins, agentplugin.go) still gets them in --settings (launcher_settings.go).
+// Persona's hooks reach Claude as a per-session --plugin-dir when supported so launcher --settings stay intact;
+// older Claude builds fall back to merged --settings (launcher_settings.go).
 
 // hooksPluginName is the plugin's name in a session; a session loads one of the two.
 const hooksPluginName = "persona-hooks"
@@ -24,12 +22,6 @@ const hooksPluginName = "persona-hooks"
 // hooksPlugin is the plugin with the hooks of kind's starts: "claude" (the agents Persona starts, the hooks of
 // claude-settings.json) or "assistant" (its assistant, assistant-settings.json's).
 func (n *Node) hooksPlugin(kind string) string { return filepath.Join(n.dir, kind+"-hooks") }
-
-// hooksPluginFiles is the plugin with hooks (a settings file's "hooks") as files, by path under its directory; its
-// version is theirs (a hash), so it changes when they do.
-func hooksPluginFiles(hooks any) (map[string][]byte, error) {
-	return pluginFiles(hooksPluginName, "Persona's hooks for the sessions it starts: questions, permission requests and turn ends go to the phone", hooks)
-}
 
 // The live replies of the Agents Persona starts (livereply.go, #1309) come from Claude Code's MessageDisplay hook, in a
 // plugin of its own that a start loads only while the machine's setting is on (Settings › Claude Code, node.configure
@@ -45,22 +37,15 @@ const (
 // liveRepliesPluginFiles is the live replies plugin for a claude whose hook program is bin, of the node whose directory
 // is dir.
 func liveRepliesPluginFiles(bin, dir string) (map[string][]byte, error) {
-	return pluginFiles(liveRepliesPluginName, "Persona's live replies: an Agent's reply goes to the phone as Claude shows it",
-		map[string]any{"MessageDisplay": displayHooks(bin, dir)})
+	return hooks.PluginFiles(liveRepliesPluginName, "Persona's live replies: an Agent's reply goes to the phone as Claude shows it",
+		map[string]any{"MessageDisplay": secgate.DisplayHooks(bin, dir, nodeclient.HomeFlag)}, marshalJSON)
 }
 
-// liveRepliesPlugin is the --plugin-dir of the live replies for an Agent's start whose hooks plugin is hooks ("" when
-// it has none: a claude that loads no plugins gets its hooks in --settings, and the event is newer than that): "" while
-// the setting is off or the plugin is not written.
 func (n *Node) liveRepliesPlugin(hooks string) string {
-	if hooks == "" || n.live.off.Load() {
+	if hooks == "" {
 		return ""
 	}
-	dir := filepath.Join(n.dir, liveRepliesDir)
-	if _, err := os.Stat(filepath.Join(dir, "hooks", "hooks.json")); err != nil {
-		return ""
-	}
-	return dir
+	return secgate.LiveRepliesPluginDir(n.dir, liveRepliesDir, hooks, n.live.off.Load(), false, os.Stat)
 }
 
 // setLiveReplies is node.configure claude_live_replies. The Claude sessions Persona started in herdr get their resume
@@ -86,7 +71,7 @@ func (n *Node) setLiveReplies(on bool) {
 		if spec.Agent != "" && spec.Agent != "claude" {
 			continue
 		}
-		if d := n.liveRepliesPlugin(spec.Hooks); d != spec.Display {
+		if d := secgate.LiveRepliesPluginDir(n.dir, liveRepliesDir, spec.Hooks, n.live.off.Load(), spec.SkipLiveReplies, os.Stat); d != spec.Display {
 			spec.Display = d
 			n.launches[pane] = spec
 			work = append(work, todo{pane, spec})
@@ -118,13 +103,6 @@ func (n *Node) setAgyLiveReplies(on bool) {
 	}
 }
 
-// pluginFiles builds a hook plugin's manifest and hooks.json. The hashing and
-// file layout live in internal/hooks (PluginFiles); the node keeps its indented
-// JSON formatting via marshalJSON.
-func pluginFiles(name, description string, hooksPayload any) (map[string][]byte, error) {
-	return hooks.PluginFiles(name, description, hooksPayload, marshalJSON)
-}
-
 // claudeStartSettings is how a claude start of launcher gets Persona's hooks for kind ("claude" / "assistant") and a
 // managed launcher's gateway: settings is the --settings to pass and hooks the --plugin-dir, "" for none.
 //
@@ -136,12 +114,17 @@ func (n *Node) claudeStartSettings(ctx context.Context, launcher, kind, cwd stri
 	plugin := n.hooksPlugin(kind)
 	worktreeCwd := ""
 	if kind == "claude" {
-		worktreeCwd = n.pluginWorktreeStartCwd(cwd)
+		worktreeCwd = claude.PluginWorktreeStartCwd(cwd, n.pluginWorktreesDir())
 	}
 	if _, err := os.Stat(filepath.Join(plugin, "hooks", "hooks.json")); err != nil || !n.claudeLoadsPlugins(ctx) {
 		return n.mergeClaudeStartSettings(ctx, launcher, ours, cwd, worktreeCwd, configDir...), ""
 	}
-	if m, ok := n.managedLauncher(launcher); ok {
+	if !n.claudeNativeHookArgs(ctx) {
+		if plugin = n.shellHooksPlugin(kind); plugin == "" {
+			return n.mergeClaudeStartSettings(ctx, launcher, ours, cwd, worktreeCwd, configDir...), ""
+		}
+	}
+	if m, ok := n.managedLauncher(launcher); ok && !m.Local {
 		if path, err := n.mergeManagedStartSettings(launcher, m, "", worktreeCwd, configDir...); err != nil {
 			n.logf("launcher %s: its gateway not written for the start: %v", launcher, err)
 		} else {
@@ -157,15 +140,24 @@ func (n *Node) claudeStartSettings(ctx context.Context, launcher, kind, cwd stri
 	return settings, plugin
 }
 
-func (n *Node) readonlyHooksPlugin() string {
-	return secgate.EnsureReadonlyPlugin(filepath.Join(n.dir, "claude-hooks", "readonly"), readonlyPreToolEntry(runtime.GOOS, n.bin, n.dir), func(p string, b []byte) error {
-		_ = os.MkdirAll(filepath.Dir(p), 0o700)
-		return writeFileAtomic(p, b)
-	})
+func (n *Node) shellHooksPlugin(kind string) string {
+	dir := filepath.Join(n.hooksPlugin(kind), secgate.ShellHooksSubdir)
+	cmd := secgate.HookCmd(n.bin, n.dir, "hook", shellQuote, rootAssign)
+	pHooks := secgate.PluginHooksForOS(runtime.GOOS, false, n.bin, n.dir, cmd, nodeclient.HomeFlag, nodeclient.ResultContextFlag, cuaMCPMatcher)
+	return secgate.EnsureHooksPlugin(dir, hooksPluginName, hooksPluginDescription, pHooks, marshalJSON, writeNodePluginFile)
+}
+
+func (n *Node) readonlyHooksPlugin(hooksDir string) string {
+	dir, native := secgate.ReadonlyPluginTarget(n.hooksPlugin("claude"), hooksDir, runtime.GOOS)
+	cmd := secgate.HookCmd(n.bin, n.dir, "hook "+nodeclient.DispatchReadonlyFlag, shellQuote, rootAssign)
+	entry := secgate.ReadonlyPreToolEntryFor(runtime.GOOS, native, n.bin, n.dir, cmd, nodeclient.HomeFlag, nodeclient.DispatchReadonlyFlag)
+	return secgate.EnsureReadonlyPlugin(dir, entry, writeNodePluginFile)
 }
 
 func (n *Node) claudeReadonlyStartSettings(settings string) (string, error) {
-	return secgate.WriteReadonlySettings(settings, readonlyPreToolEntry(runtime.GOOS, n.bin, n.dir), os.ReadFile, func(b []byte) (string, error) {
+	cmd := secgate.HookCmd(n.bin, n.dir, "hook "+nodeclient.DispatchReadonlyFlag, shellQuote, rootAssign)
+	entry := secgate.ReadonlyPreToolEntryFor(runtime.GOOS, false, n.bin, n.dir, cmd, nodeclient.HomeFlag, nodeclient.DispatchReadonlyFlag)
+	return secgate.WriteReadonlySettings(settings, entry, os.ReadFile, func(b []byte) (string, error) {
 		return writeModelSettings(n.dir, "readonly", b)
 	})
 }

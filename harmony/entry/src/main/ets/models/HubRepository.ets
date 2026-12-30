@@ -1,4 +1,5 @@
 import {
+  interactionCreatedAt,
   interactionHasEditableText,
   interactionHasSenderOptions,
   interactionHasVoiceLintHardBlocks,
@@ -17,13 +18,18 @@ import { ResourceRow, Wire, ChatMessage, Decision, DecisionField, SessionLaunche
 import { LocalStore } from '../platform/LocalStore';
 import { MutationStore, MutationRecord } from './MutationStore';
 import type { PersonalTodoRequest } from '../core/PersonalTodos';
+import type { MessageReceiptTarget } from '../core/TransportPolicy';
 import type { CallFirstStartOptions } from '../core/StarterCallCoordinator';
 import {
+  domainDetailRow,
   legacyPathForTaskPath,
   mayRetryLegacyPrefix,
+  PERSONAL_ITEMS_PREFIX,
+  readCompleteCursorPages,
+  taskRowToWide,
   type RouteAbsenceEvidence
 } from './TaskRouteCompat';
-import type { UIPlacementPatch } from './UIPlacementsWire';
+import type { UIPlacementPatch, UIPlacementPlanSource } from './UIPlacementsWire';
 
 const REPO_FEED_FULL_FEATURE: string = 'feed_full';
 const HUB_SWITCH_SEND_WAIT_MS: number = 510000;
@@ -31,8 +37,57 @@ const SECOND_OPINION_TIMEOUT_MS: number = 120000;
 
 export function segment(value: string): string { return encodeURIComponent(value); }
 
-function publicPlacementPath(view: string): string {
-  return '/api/v1/navigation/placements' + (view ? '?view=' + segment(view) : '');
+/** Adapt a personal module item to the wide to-do vocabulary the ResourceRow consumers read. */
+function personalItemRowWide(item: Record<string, Object>, manager: string): Record<string, Object> {
+  const out: Record<string, Object> = {};
+  for (const key of Object.keys(item)) {
+    if (key !== '__proto__') out[key] = item[key];
+  }
+  if (!Wire.text(out, 'manager')) out['manager'] = manager;
+  if (!Wire.text(out, 'item_type')) out['item_type'] = 'personal';
+  let status = Wire.text(out, 'status').trim().toLowerCase();
+  if (status !== 'done' && status !== 'cancelled' && status !== 'archived') {
+    if (Wire.text(out, 'done_at').trim() || Wire.bool(out, 'done_at')) status = 'done';
+    else if (Date.parse(Wire.text(out, 'someday_until')) > Date.now()) status = 'someday';
+  }
+  out['status'] = status || 'open';
+  return out;
+}
+
+/** Fill empty fields of a Core row from a same-id personal row without overwriting Core values. */
+function mergeDirectoryRichRow(base: Record<string, Object>, incoming: Record<string, Object>): Record<string, Object> {
+  const out: Record<string, Object> = {};
+  for (const key of Object.keys(base)) {
+    if (key !== '__proto__') out[key] = base[key];
+  }
+  for (const key of Object.keys(incoming)) {
+    if (key === '__proto__') continue;
+    const value = incoming[key];
+    if (value === undefined || value === null || value === '') continue;
+    const current = out[key];
+    if (current === undefined || current === null || current === '' || (Array.isArray(current) && current.length === 0)) {
+      out[key] = value;
+    }
+  }
+  return out;
+}
+
+function publicPlacementPath(view: string, resolvedHost: string = '', timeline: boolean = false): string {
+  const params: string[] = [];
+  if (view) {
+    params.push('view=' + segment(view));
+    if (resolvedHost) params.push('resolved=' + segment(resolvedHost));
+  }
+  if (timeline) params.push('timeline=1');
+  return '/api/v1/navigation/placements' + (params.length > 0 ? '?' + params.join('&') : '');
+}
+
+function publicPlacementPlanPath(scope: string, source: UIPlacementPlanSource, view: string = '', timeline: boolean = false): string {
+  const params: string[] = ['scope=' + segment(scope), 'source=' + segment(source.kind)];
+  if (source.kind === 'preset' && source.preset_id) params.push('preset=' + segment(source.preset_id));
+  if (view) params.push('view=' + segment(view));
+  if (timeline) params.push('timeline=1');
+  return '/api/v1/navigation/placements/plan?' + params.join('&');
 }
 
 function completeSessionRow(row: Record<string, Object>): boolean {
@@ -71,21 +126,40 @@ export class HubRepository {
   private defaultOwner: string;
   readonly mutations: MutationStore | undefined;
   private changed: () => void;
+  private stopMutationChanges?: () => void;
   private sessionRevision: string = '';
   private sessionSnapshot = new Map<string, ResourceRow>();
+  private sessionEpoch: number = 0;
+  get sessionReadEpoch(): number { return this.sessionEpoch; }
   private pagedRead?: Promise<ResourceRow[]>;
   private inFlightGets: Map<string, InFlightGetEntry> = new Map<string, InFlightGetEntry>();
   constructor(config: EndpointConfig, local?: LocalStore, changed: () => void = () => {}, defaultOwner: string = config.managerId,
     transport?: HubTransport) {
     this.activeTransport = transport || new HubTransport(config); this.owner = config.managerId; this.changed = changed; this.defaultOwner = defaultOwner;
-    if (local) this.mutations = MutationStore.shared(local, JSON.stringify([config.hubId, config.managerId]));
+    if (local) {
+      this.mutations = MutationStore.shared(local, JSON.stringify([config.hubId, config.managerId]));
+      this.stopMutationChanges = this.mutations.observeChanged((): void => { this.changed(); });
+    }
   }
   /** Keep repository and transcript ownership when a verified socket for the same Hub takes over. */
   replaceTransport(transport: HubTransport): void {
     const previous = this.activeTransport;
+    if (transport === previous) return;
     this.activeTransport = transport;
-    this.invalidateInFlightGets('');
+    this.retireReads();
     previous.close();
+  }
+
+  // A verified handoff stays on the same Hub. Keep the last complete snapshot
+  // as a delta base, but never carry a live request or cursor across routes.
+  private retireReads(): void {
+    this.sessionEpoch++;
+    this.pagedRead = undefined;
+    this.invalidateInFlightGets('');
+  }
+
+  private checkSessionRead(epoch: number): void {
+    if (this.sessionEpoch !== epoch) throw new HttpFailure(0, 'request_updated');
   }
 
   /**
@@ -109,11 +183,14 @@ export class HubRepository {
       this.inFlightGets.delete(drop[i]);
     }
   }
-  publicUIPlacements(view: string): Promise<Record<string, Object>> {
-    return this.call(publicPlacementPath(view));
+  publicUIPlacements(view: string, resolvedHost: string = '', timeline: boolean = false): Promise<Record<string, Object>> {
+    return this.call(publicPlacementPath(view, resolvedHost, timeline));
   }
-  async patchPublicUIPlacements(patch: UIPlacementPatch, view: string): Promise<Record<string, Object>> {
-    return this.patchUIPlacements(publicPlacementPath(view), patch);
+  publicUIPlacementPlan(scope: string, source: UIPlacementPlanSource, view: string = '', timeline: boolean = false): Promise<Record<string, Object>> {
+    return this.call(publicPlacementPlanPath(scope, source, view, timeline));
+  }
+  async patchPublicUIPlacements(patch: UIPlacementPatch, view: string, timeline: boolean = false): Promise<Record<string, Object>> {
+    return this.patchUIPlacements(publicPlacementPath(view, '', timeline), patch);
   }
   privateUIPlacements(manager: string): Promise<Record<string, Object>> {
     return this.call('/api/v1/managers/' + segment(manager) + '/navigation/placements');
@@ -123,14 +200,21 @@ export class HubRepository {
   }
   private async patchUIPlacements(path: string, patch: UIPlacementPatch): Promise<Record<string, Object>> {
     // The layout revision is the write precondition. An uncertain reply is resolved by reading the layout.
-    return Wire.parse(await this.transport.request(path, 'PATCH', JSON.stringify(patch)));
+    try {
+      return Wire.parse(await this.transport.request(path, 'PATCH', JSON.stringify(patch)));
+    } finally {
+      this.invalidateInFlightGets(path);
+    }
   }
 
   private propagateCallFailure(error: Object): Error {
     if (error instanceof HttpFailure) {
       if (error.status !== 409) return error;
       if (error.rawBody) {
-        const parsed = Wire.parse(error.rawBody);
+        // Go http.Error sends plain text. Enrich a JSON rejection when possible,
+        // but never replace the transport's status or certainty with a parse error.
+        let parsed: Record<string, Object>;
+        try { parsed = Wire.parse(error.rawBody); } catch (_) { return error; }
         const bodyMsg = Wire.text(parsed, 'user_message') || Wire.text(parsed, 'error') || Wire.text(parsed, 'message');
         if (!error.userMessage && bodyMsg) {
           return new HttpFailure(error.status, error.code, error.resultUnknown, error.resultPending, bodyMsg,
@@ -195,13 +279,18 @@ export class HubRepository {
     op: string,
     messageRequestBytes: number | undefined,
     timeout: number | undefined,
-    headers: Record<string, string> | undefined
+    headers: Record<string, string> | undefined,
+    receiptTarget: MessageReceiptTarget = 'agent'
   ): Promise<string> {
     const verb = (method || 'GET').toUpperCase();
     const isTaskFamily = (p: string): boolean =>
       p === '/api/v1/tasks' || p.startsWith('/api/v1/tasks/') || p.startsWith('/api/v1/tasks?') ||
-      p === '/api/v1/todos' || p.startsWith('/api/v1/todos/') || p.startsWith('/api/v1/todos?');
-    const isDedupeGet = verb === 'GET' && isTaskFamily(path);
+      p === '/api/v1/todos' || p.startsWith('/api/v1/todos/') || p.startsWith('/api/v1/todos?') ||
+      p === '/api/v1/modules/personal-todos/items' || p.startsWith('/api/v1/modules/personal-todos/items/') ||
+      p.startsWith('/api/v1/modules/personal-todos/items?');
+    const isInboxFamily = (p: string): boolean =>
+      p === '/api/v1/inbox' || p.startsWith('/api/v1/inbox/') || p.startsWith('/api/v1/inbox?');
+    const isDedupeGet = verb === 'GET' && (isTaskFamily(path) || path === '/api/v1/inbox' || path.startsWith('/api/v1/inbox?'));
     const dedupeKey = isDedupeGet ? (verb + '\n' + path + '\n' + getHeadersSignature(headers)) : '';
     if (dedupeKey) {
       const existing = this.inFlightGets.get(dedupeKey);
@@ -210,23 +299,31 @@ export class HubRepository {
     const exec = async (): Promise<string> => {
       let responseText: string;
       try {
-        responseText = await this.transport.request(path, method, payload, op, messageRequestBytes, timeout, headers);
-      } catch (error) {
-        const evidence = error instanceof HttpFailure ? error as Object as RouteAbsenceEvidence : undefined;
-        const legacyPath = legacyPathForTaskPath(path, method);
-        if (!evidence || !legacyPath || !mayRetryLegacyPrefix(method, evidence)) {
-          if (error instanceof Error) {
-            throw error;
+        try {
+          responseText = await this.transport.request(path, method, payload, op, messageRequestBytes, timeout, headers, receiptTarget);
+        } catch (error) {
+          const evidence = error instanceof HttpFailure ? error as Object as RouteAbsenceEvidence : undefined;
+          const legacyPath = legacyPathForTaskPath(path, method);
+          if (!evidence || !legacyPath || !mayRetryLegacyPrefix(method, evidence)) {
+            if (error instanceof Error) {
+              throw error;
+            }
+            throw HttpFailure.requestFailed(String(error));
           }
-          throw HttpFailure.requestFailed(String(error));
+          responseText = await this.transport.request(legacyPath, method, payload, op, messageRequestBytes, timeout, headers);
         }
-        responseText = await this.transport.request(legacyPath, method, payload, op, messageRequestBytes, timeout, headers);
+        return responseText;
+      } finally {
+        if (verb !== 'GET' && verb !== 'HEAD') {
+          if (isTaskFamily(path)) {
+            this.invalidateInFlightGets('/api/v1/tasks');
+            this.invalidateInFlightGets('/api/v1/todos');
+            this.invalidateInFlightGets('/api/v1/modules/personal-todos/items');
+          } else if (isInboxFamily(path)) {
+            this.invalidateInFlightGets('/api/v1/inbox');
+          }
+        }
       }
-      if (verb !== 'GET' && verb !== 'HEAD' && isTaskFamily(path)) {
-        this.invalidateInFlightGets('/api/v1/tasks');
-        this.invalidateInFlightGets('/api/v1/todos');
-      }
-      return responseText;
     };
     if (!dedupeKey) return exec();
     const entry: InFlightGetEntry = { path, promise: exec() };
@@ -242,7 +339,8 @@ export class HubRepository {
 
   async call(path: string, method: string = 'GET', body: Record<string, Object> = {}, op: string = '', admit?: () => boolean, completedAsAck: boolean = false,
     acknowledged?: (result: Record<string, Object>) => boolean, emptyRequest: boolean = false,
-    messageRequestBytes?: number, extraHeaders?: Record<string, string>, customTimeout?: number): Promise<Record<string, Object>> {
+    messageRequestBytes?: number, extraHeaders?: Record<string, string>, customTimeout?: number,
+    prepare?: (recordId: string) => Promise<boolean>, receiptTarget: MessageReceiptTarget = 'agent'): Promise<Record<string, Object>> {
     const payload=method==='GET' || emptyRequest && !Object.keys(body).length ? '' : JSON.stringify(body);
     const catalogRead = method === 'GET' && /^\/api\/v1\/machines\/[^/]+\/launchers\/[^/]+\/models(?:\?|$)/.test(path);
     // An earlier transcript page can make the Hub read a long file from the computer; it is prefetched, so waiting is unseen.
@@ -252,10 +350,11 @@ export class HubRepository {
       : method === 'POST' && (path === '/api/v1/sessions' || path.endsWith('/takeover')) ? 110000
       : method === 'POST' && path.endsWith('/fork') ? 100000 : undefined;
     if (method === 'GET' || !this.mutations) {
+      if (prepare) throw new HttpFailure(0, 'request_updated', false);
       if (admit && !admit()) throw new HttpFailure(0, 'request_updated', false);
       let result: Record<string, Object>;
       try {
-        result = Wire.parse(await this.requestWithLegacyTwin(path, method, payload, op, messageRequestBytes, timeout, extraHeaders));
+        result = Wire.parse(await this.requestWithLegacyTwin(path, method, payload, op, messageRequestBytes, timeout, extraHeaders, receiptTarget));
       } catch (error) {
         if (error instanceof HttpFailure && error.status !== 409) throw error;
         const normalized = this.propagateCallFailure(error as Object);
@@ -276,8 +375,13 @@ export class HubRepository {
     const record = await this.mutations.begin(path, method, payload, op, extraHeaders?.['X-Persona-Manager'] || ''); this.changed();
     let pendingReceipt = false;
     try {
+      if (prepare) {
+        let prepared = false;
+        try { prepared = await prepare(record.id); } catch (_) { prepared = false; }
+        if (!prepared) { await this.mutations.finish(record, 'failed'); throw new HttpFailure(0, 'request_updated', false); }
+      }
       if (admit && !admit()) { await this.mutations.finish(record, 'failed'); throw new HttpFailure(0, 'request_updated', false); }
-      const result = Wire.parse(await this.requestWithLegacyTwin(path, method, payload, record.id, messageRequestBytes, timeout, extraHeaders));
+      const result = Wire.parse(await this.requestWithLegacyTwin(path, method, payload, record.id, messageRequestBytes, timeout, extraHeaders, receiptTarget));
       const state = Wire.text(result, 'state');
       if (state === 'pending' || state === 'unknown' || Wire.text(result, 'delivered') === 'unknown') {
         pendingReceipt = state === 'pending'; await this.mutations.finish(record, pendingReceipt ? 'pending' : 'unknown');
@@ -392,18 +496,24 @@ export class HubRepository {
   hasSessionRevision(revision: string): boolean { return !!revision && this.sessionRevision === revision; }
 
   async sessions(paged: boolean = false): Promise<ResourceRow[]> {
-    if (!paged) return this.list('/api/v1/sessions', 'sessions', 'session', true);
+    const epoch = this.sessionEpoch;
+    if (!paged) {
+      const rows = await this.list('/api/v1/sessions', 'sessions', 'session', true);
+      this.checkSessionRead(epoch);
+      return rows;
+    }
     if (this.pagedRead) return this.pagedRead;
-    const read = this.readSessionPages(this.sessionRevision).catch((error: Error): Promise<ResourceRow[]> => {
+    const read = this.readSessionPages(this.sessionRevision, epoch).catch((error: Error): Promise<ResourceRow[]> => {
+      this.checkSessionRead(epoch);
       if (error instanceof HttpFailure && error.status === 409 && ['cursor_expired', 'revision_expired'].includes(error.code))
-        return this.readSessionPages('');
+        return this.readSessionPages('', epoch);
       throw error;
     });
     this.pagedRead = read;
     try { return await read; } finally { if (this.pagedRead === read) this.pagedRead = undefined; }
   }
 
-  private async readSessionPages(since: string): Promise<ResourceRow[]> {
+  private async readSessionPages(since: string, epoch: number): Promise<ResourceRow[]> {
     // The desktop and held-message views need complete rows, including agents hidden from the list UI.
     // Keep the previous revision intact until every page of this revision has arrived.
     let snapshot = since ? this.sessionSnapshot : new Map<string, ResourceRow>();
@@ -412,6 +522,7 @@ export class HubRepository {
     let cursor = '', revision = '', total = 0;
     do {
       const page = await this.call(query + (cursor ? '&cursor=' + segment(cursor) : ''));
+      this.checkSessionRead(epoch);
       const nextRevision = Wire.text(page, 'revision');
       const rows = Wire.rows(page, 'sessions');
       const pageTotal = Wire.number(page, 'total', -1);
@@ -446,7 +557,63 @@ export class HubRepository {
   }
   async machines(): Promise<ResourceRow[]> { return this.list('/api/v1/machines', 'machines', 'machine', true); }
   isDefaultManager(): boolean { return !this.defaultOwner || this.owner === this.defaultOwner; }
-  async todos(): Promise<ResourceRow[]> { return this.list('/api/v1/todos', 'todos', 'todo'); }
+  /**
+   * Generic resource list for to-dos (#34745 H1, #38498 MA P2 #3/#6): the canonical Core `/tasks` collection is
+   * the primary read and all `next_cursor` pages are followed (Core defaults to 50/page). The transport's strict
+   * route-absence fallback retries the wide `/todos` ledger once on an N-1 Hub; that legacy answer is unpaged.
+   * Sparse TaskSummary rows are folded to the wide vocabulary so ResourceRow consumers keep reading status.
+   *
+   * When the caller (or a capability probe wired by the connection layer) advertises the Personal To-dos module,
+   * the owner reminder page is merged by `manager:id` with Core precedence, so a resource created through the
+   * module (saveResource/createTodoFromText) stays visible immediately. A module read failure degrades to the Core
+   * list; a Core failure still throws so callers keep their error path.
+   */
+  async todos(): Promise<ResourceRow[]> {
+    const tasksRead = await readCompleteCursorPages('/api/v1/tasks', (path: string): Promise<Record<string, Object>> =>
+      this.call(path));
+    const coreEnvelopeIsTasks = tasksRead.pages.length > 0 && Wire.has(tasksRead.pages[0], 'tasks');
+    const coreRows = tasksRead.rows.map((row: Record<string, Object>): Record<string, Object> =>
+      coreEnvelopeIsTasks ? taskRowToWide(row) : row);
+    const merged = new Map<string, Record<string, Object>>();
+    const putIfAbsent = (row: Record<string, Object>, personal: boolean): void => {
+      const id = Wire.text(row, 'id').trim();
+      if (!id) return;
+      const manager = Wire.text(row, 'manager', this.owner).trim() || this.owner;
+      const key = manager + ':' + id;
+      const existing = merged.get(key);
+      if (existing) {
+        // Core rows are inserted first and win; a same-id personal row fills only genuinely empty fields.
+        if (personal) merged.set(key, mergeDirectoryRichRow(existing, personalItemRowWide(row, manager)));
+        return;
+      }
+      merged.set(key, personal ? personalItemRowWide(row, manager) : row);
+    };
+    for (const row of coreRows) putIfAbsent(row, false);
+    if (this.personalModuleProbe?.() === true) {
+      try {
+        const personalRead = await readCompleteCursorPages(PERSONAL_ITEMS_PREFIX, (path: string): Promise<Record<string, Object>> =>
+          this.call(path));
+        const firstPersonal = personalRead.pages[0];
+        if (firstPersonal && Wire.has(firstPersonal, 'items')) {
+          // Canonical module page: stamp the personal classification the module wire omits.
+          for (const row of personalRead.rows) putIfAbsent(row, true);
+        } else if (firstPersonal && Wire.has(firstPersonal, 'todos')) {
+          // The strict absence retry answered the wide {todos} ledger. Those rows already carry their real
+          // item_type (personal reminders are stored item_type=personal); merge them as plain wide rows so
+          // personal-only reminders are added without relabelling Core tasks.
+          for (const row of personalRead.rows) putIfAbsent(row, false);
+        }
+      } catch (_) {
+        // The module is optional: a 403/500/network failure must not hide the Core list. Route absence is already
+        // retried once by the transport; any residual failure degrades to Core rows only.
+      }
+    }
+    return this.resourceRows(Array.from(merged.values()), 'todo', false);
+  }
+
+  /** Optional authoritative capability probe (hello features + roster module_features), wired by the connection layer. */
+  private personalModuleProbe: (() => boolean) | undefined;
+  setPersonalModuleProbe(probe: (() => boolean) | undefined): void { this.personalModuleProbe = probe; }
   async inbox(): Promise<ResourceRow[]> { return this.list('/api/v1/inbox?sources=all', 'items', 'inbox', true); }
   async knowledge(kind: string = 'projects', query: string = ''): Promise<ResourceRow[]> {
     if (!['projects', 'chats', 'people', 'docs', 'meetings', 'events', 'recordings'].includes(kind)) throw new Error('unsupported');
@@ -459,7 +626,6 @@ export class HubRepository {
     const rows = await this.list('/api/v1/kb/' + kind, 'items', 'knowledge');
     rows.forEach((row: ResourceRow) => row.path = kind); return rows;
   }
-  async conversations(): Promise<ResourceRow[]> { return this.list('/api/v1/assistant', 'conversations', 'conversation'); }
   async newConversation(
     main: boolean,
     op: string,
@@ -509,37 +675,45 @@ export class HubRepository {
   }
   async resource(row: ResourceRow): Promise<ResourceRow> {
     if (row.kind === 'knowledge_hit') return row;
-    const root = row.kind === 'todo' ? '/todos/' : row.kind === 'inbox' ? '/inbox/' : '/kb/' + segment(row.path) + '/';
+    if (row.kind === 'todo') {
+      // H1 domain detail: canonical Core Task detail ({task} rich row); the strict transport
+      // fallback answers the legacy wide {todo} on an N-1 Hub. Personal-source rows are addressed
+      // through the personal module by their source marker.
+      const managerQuery = row.manager ? '?manager=' + segment(row.manager) : '';
+      const personal = Wire.text(row.data(), 'item_type') === 'personal' ||
+        Wire.text(row.data(), 'source_domain') === 'personal';
+      const path = personal
+        ? '/api/v1/modules/personal-todos/items/' + segment(row.id) + managerQuery
+        : '/api/v1/tasks/' + segment(row.id) + managerQuery;
+      const result = await this.call(path);
+      const data = domainDetailRow(result) || Wire.object(result, 'todo');
+      const next = ResourceRow.from(Object.keys(data).length ? data : result, row.kind);
+      next.path = row.path; next.manager = row.manager;
+      if (next.id && next.id !== row.id) throw new Error('identity_changed');
+      next.id = row.id; return next;
+    }
+    const root = row.kind === 'inbox' ? '/inbox/' : '/kb/' + segment(row.path) + '/';
     const result = await this.call('/api/v1' + root + segment(row.id) + '?manager=' + segment(row.manager));
-    const data = Wire.object(result, row.kind === 'todo' ? 'todo' : row.kind === 'knowledge' ? 'detail' : 'item');
+    const data = Wire.object(result, row.kind === 'knowledge' ? 'detail' : 'item');
     const next = ResourceRow.from(Object.keys(data).length ? data : result, row.kind); next.path = row.path; next.manager = row.manager;
     if (next.id && next.id !== row.id) throw new Error('identity_changed');
     next.id = row.id; return next;
   }
   async save(row: ResourceRow, title: string, content: string, done?: boolean): Promise<void> {
-    if (row.kind !== 'todo') throw new Error('unsupported');
-    const body = Wire.payload(['title'], [title]);
-    body[row.kind === 'todo' ? 'notes' : 'content'] = content;
+    // Edits only: ClientResourceController owns creation, because the target manager's modules
+    // decide where a personal to-do goes.
+    if (row.kind !== 'todo' || !row.id) throw new Error('unsupported');
+    const body = Wire.payload(['title', 'notes'], [title, content]);
     if (done !== undefined) body['done'] = done;
-    const managerQuery = '?manager=' + segment(row.manager);
-    if (row.id) {
-      // Existing-item edit shares the identical handler at /tasks/{id} (Core write API); the
-      // caller ignores the ack and re-reads the wide list. The ack envelope difference
-      // ({task} vs {todo}) is harmless here; the repo retries /todos on an N-1 route absence.
-      await this.call('/api/v1/tasks/' + segment(row.id) + managerQuery, 'PATCH', body);
-      return;
-    }
-    // Creation stays on /todos: POST /tasks forces item_type=task, while ResourcePage can create
-    // personal-classified to-dos whose classification the wide create preserves until PR-2.
-    await this.call('/api/v1/todos' + managerQuery, 'POST', body);
+    // Existing-item edit shares the identical handler at /tasks/{id} (Core write API); the
+    // caller ignores the ack and re-reads the wide list. The ack envelope difference
+    // ({task} vs {todo}) is harmless here; the repo retries /todos on an N-1 route absence.
+    await this.call('/api/v1/tasks/' + segment(row.id) + '?manager=' + segment(row.manager), 'PATCH', body);
   }
   async remove(row: ResourceRow): Promise<void> {
     if (row.kind !== 'todo') throw new Error('unsupported');
     // DELETE /tasks/{id} returns {"ok":true} like the legacy route; the caller re-reads the list.
     await this.call('/api/v1/tasks/' + segment(row.id) + '?manager=' + segment(row.manager), 'DELETE');
-  }
-  async feed(row: ResourceRow): Promise<Record<string, Object>> {
-    return this.call('/api/v1/sessions/' + segment(row.machine) + '/' + segment(row.session || row.id) + '/items?lines=80&fold_work=1&lazy_images=1');
   }
   async cards(row: ResourceRow): Promise<Record<string, Object>> {
     return this.call(
@@ -561,7 +735,8 @@ export class HubRepository {
     return this.call(path, 'GET', {}, '', admit);
   }
   async send(row: ResourceRow, text: string, op: string, context: string, images: Object[] = [], admit?: () => boolean, messageRequestBytes?: number,
-    editGroupId: string = '', reuseImagesFromItemId: string = '', clearDraft: string = '', applySwitch: boolean = false, steer?: boolean): Promise<Record<string, Object>> {
+    editGroupId: string = '', reuseImagesFromItemId: string = '', clearDraft: string = '', applySwitch: boolean = false, steer?: boolean,
+    prepare?: (recordId: string) => Promise<boolean>, receiptTarget?: MessageReceiptTarget): Promise<Record<string, Object>> {
     const sid = row.session || row.id;
     if (sid.includes('@') || Wire.bool(row.data(), 'is_subagent') || Wire.text(row.data(), 'source_kind') === 'subagent_transcript') {
       throw new HttpFailure(409, 'subagent_read_only');
@@ -573,7 +748,9 @@ export class HubRepository {
     if (clearDraft) body['clear_draft'] = clearDraft;
     if (applySwitch) body['apply_switch'] = true;
     if (typeof steer === 'boolean') body['steer'] = steer;
-    return this.call('/api/v1/sessions/' + segment(row.machine) + '/' + segment(sid) + '/messages', 'POST', body, op, admit, true, undefined, false, messageRequestBytes, undefined, applySwitch ? HUB_SWITCH_SEND_WAIT_MS : undefined);
+    const target: MessageReceiptTarget = receiptTarget ?? (row.kind === 'conversation' || Wire.bool(row.data(), 'assistant') ? 'assistant' : 'agent');
+    return this.call('/api/v1/sessions/' + segment(row.machine) + '/' + segment(sid) + '/messages', 'POST', body,
+      op, admit, true, undefined, false, messageRequestBytes, undefined, applySwitch ? HUB_SWITCH_SEND_WAIT_MS : undefined, prepare, target);
   }
   async gitReview(machine: string, cwd: string, paths: readonly string[] = [], admit?: () => boolean): Promise<Record<string, Object>> {
     const query: string[] = ['cwd=' + segment(cwd)];
@@ -710,9 +887,12 @@ export class HubRepository {
       throw new HttpFailure(403, 'outbound_card_only');
     }
     const feature = secretResolveFeaturesHeader(request.kind, tool, toolInput, allow, fromCard);
+    const createdAt = interactionCreatedAt(request).trim();
     let extraHeaders: Record<string, string> | undefined = undefined;
-    if (feature) {
-      extraHeaders = { 'X-Persona-Features': feature };
+    if (feature || createdAt) {
+      extraHeaders = {};
+      if (feature) extraHeaders['X-Persona-Features'] = feature;
+      if (createdAt) extraHeaders['X-Persona-Interaction-Created-At'] = createdAt;
     }
     return this.call('/api/v1/interactions/' + segment(request.id) + '/resolve', 'POST', body, op, admit,
       false, undefined, false, undefined, extraHeaders);
@@ -749,6 +929,22 @@ export class HubRepository {
   async processInbox(row: ResourceRow): Promise<ResourceRow> {
     const result = await this.call('/api/v1/inbox/' + segment(row.id) + '/done?manager=' + segment(row.manager), 'POST', Wire.payload(['done'], [!row.isDone()]));
     const item = Wire.object(result, 'item'); const next = ResourceRow.from(Object.keys(item).length ? item : result, 'inbox'); next.manager = row.manager; return next;
+  }
+  async retryFailedInbox(
+    ids: readonly string[],
+    manager: string = '',
+    admit?: () => boolean,
+    defaultOwner: string = this.defaultOwner
+  ): Promise<Record<string, Object>> {
+    const cleanIds = ids.map((id: string): string => (id || '').trim()).filter((id: string): boolean => !!id);
+    if (!cleanIds.length) throw new Error('invalid_path');
+    const cleanManager = (manager || '').trim();
+    const path = '/api/v1/inbox/bulk' + (cleanManager ? '?manager=' + segment(cleanManager) : '');
+    const headers: Record<string, string> = cleanManager
+      ? (this.taskInboxHeaders(cleanManager, defaultOwner) || { 'X-Persona-Manager': cleanManager })
+      : { 'X-Persona-Manager': '' };
+    const body: Record<string, Object> = Wire.payload(['action', 'ids'], ['retry', cleanIds]);
+    return this.call(path, 'POST', body, util.generateRandomUUID(), admit, false, undefined, false, undefined, headers);
   }
   private taskInboxHeaders(manager: string = '', defaultOwner: string = this.defaultOwner): Record<string, string> | undefined {
     const clean = (manager || '').trim();
@@ -958,5 +1154,10 @@ export class HubRepository {
       throw error as Error;
     }
   }
-  close(): void { this.transport.close(); }
+  close(): void {
+    this.retireReads();
+    this.stopMutationChanges?.();
+    this.stopMutationChanges = undefined;
+    this.transport.close();
+  }
 }

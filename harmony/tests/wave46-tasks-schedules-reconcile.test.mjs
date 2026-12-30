@@ -79,6 +79,7 @@ registerHooks({
             revision() { return 0; }
             accepts() { return true; }
             async put(k, v) { this.data.set(k, v); }
+            async keys(prefix = '') { return [...this.data.keys()].filter(k => k.startsWith(prefix)); }
             async get(k) { return this.data.get(k) || ''; }
             async remove(k) { this.data.delete(k); }
             allowHub() {}
@@ -97,6 +98,7 @@ registerHooks({
           export function clearImagePreviews() {}
           export const common = {};
           export const bundleManager = { BundleFlag: { GET_BUNDLE_INFO_DEFAULT: 0 }, getBundleInfoForSelfSync: () => ({ versionCode: 1000000 }) };
+          export function getCachedVersionCode() { return 1000000; }
           export const preferences = { async getPreferences() { return { getSync: () => '', putSync() {}, async flush() {} }; } };
           export const replyTranslationStore = { pauseAll() {}, resumeAll() {}, resetAll() {}, async loadLocalPrefs() {} };
           export class ReplyTranslationOwner {}

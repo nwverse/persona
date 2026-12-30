@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	directionowner "github.com/nwverse/persona/server/internal/assistant/conversation/direction"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
@@ -111,15 +112,6 @@ func TestLeaderOrderSetting(t *testing.T) {
 	}
 }
 
-func TestNormalizeLeaderOrderBounds(t *testing.T) {
-	if got, err := normalizeLeaderOrder([]string{"", " lead_a ", "lead_a", "dir_abc123"}); err != nil || !slices.Equal(got, []string{"lead_a", "dir_abc123"}) {
-		t.Fatalf("normalizeLeaderOrder: got=%v err=%v", got, err)
-	}
-	if _, err := normalizeLeaderOrder(make([]string, leaderOrderMax+1)); err == nil {
-		t.Fatal("oversized leader order accepted")
-	}
-}
-
 func TestDirectionTreeAndLeadersFollowLeaderOrder(t *testing.T) {
 	e := treeEnv(t)
 	e.s.dtree.after = e.clock.After
@@ -133,13 +125,13 @@ func TestDirectionTreeAndLeadersFollowLeaderOrder(t *testing.T) {
 
 	// Set distinct historical timestamps so ended directions verify (At, ID) ordering while active follow Settings.Leaders.
 	base := time.Date(2026, 11, 10, 9, 0, 0, 0, time.UTC)
-	e.s.directions.mu.Lock()
-	e.s.directions.m["conv_lead_a"].At = base.Add(1 * time.Hour)
-	e.s.directions.m["conv_lead_b"].At = base.Add(2 * time.Hour)
-	e.s.directions.m["conv_lead_c"].At = base.Add(3 * time.Hour)
-	e.s.directions.m["conv_lead_old_1"].At = base.Add(5 * time.Hour)
-	e.s.directions.m["conv_lead_old_2"].At = base.Add(4 * time.Hour)
-	e.s.directions.mu.Unlock()
+	editDirections(t, e.s, func(m map[string]*directionowner.Direction) {
+		m["conv_lead_a"].At = base.Add(1 * time.Hour)
+		m["conv_lead_b"].At = base.Add(2 * time.Hour)
+		m["conv_lead_c"].At = base.Add(3 * time.Hour)
+		m["conv_lead_old_1"].At = base.Add(5 * time.Hour)
+		m["conv_lead_old_2"].At = base.Add(4 * time.Hour)
+	})
 
 	// End historical directions, leaving a, b, c active.
 	e.leaders("conv_lead_a", "conv_lead_b", "conv_lead_c")

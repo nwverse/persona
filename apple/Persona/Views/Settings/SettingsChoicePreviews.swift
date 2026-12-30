@@ -48,6 +48,31 @@ private struct SettingsChoicePreview<Example: View>: View {
     }
 }
 
+struct PhoneChatsPreview: View {
+    let title: String
+    let enabled: Bool
+
+    var body: some View {
+        SettingsChoicePreview(title: title, identifier: "settings-preview-phone-chats", selected: enabled) { trial in
+            VStack(spacing: Theme.Space.s) {
+                HStack(spacing: Theme.Space.xs) {
+                    if trial { HistoryMark() } else { PersonaAvatar(size: Theme.Size.iconXS) }
+                    Spacer(minLength: Theme.Space.xs)
+                    ThemedIcon(Theme.Icon.compose)
+                }
+                Text("Weekend Trip [Direction Badge Preview]")
+                    .padding(Theme.Space.xs)
+                    .background(Theme.Fill.well, in: Capsule())
+                HStack(spacing: Theme.Space.s) {
+                    ThemedIcon(trial ? Theme.Icon.conversation : Theme.Icon.ai)
+                    if !trial { ThemedIcon(Theme.Icon.agents) }
+                    ThemedIcon(trial ? Theme.Icon.topicGeneral : Theme.Icon.more)
+                }
+            }
+        }
+    }
+}
+
 struct SidebarConversationTreeSettingsPreview: View {
     let title: String
     let enabled: Bool
@@ -95,7 +120,10 @@ struct DirectionBadgeSettingsPreview: View {
                     .foregroundStyle(.primary)
                     .fixedSize(horizontal: false, vertical: true)
                 if shown {
-                    DirectionRowIndicator()
+                    ThemedIcon(Theme.Icon.directions)
+                        .font(Theme.Font.label)
+                        .foregroundStyle(Color.secondary)
+                        .accessibilityHidden(true)
                 }
                 Spacer(minLength: 0)
             }
@@ -180,6 +208,32 @@ struct ComposerGlowSettingsPreview: View {
     }
 }
 
+struct InlinePasteSettingsPreview: View {
+    var hidden: Bool
+
+    var body: some View {
+        SettingsChoicePreview(title: String(localized: "Hide Paste Button in Chat"), identifier: "settings-preview-inline-paste",
+                              selected: hidden) { hideButton in
+            HStack(spacing: Theme.Space.xs) {
+                Text("Message [Settings Preview]").foregroundStyle(Theme.Reply.secondaryInk)
+                Spacer(minLength: 0)
+                if !hideButton {
+                    Text("Paste")
+                        .font(Theme.Font.captionStrong)
+                        .foregroundStyle(Theme.accent)
+                        .padding(.horizontal, Theme.Space.xs)
+                        .background(Theme.accentTint, in: Capsule())
+                }
+            }
+            .lineLimit(1)
+            .minimumScaleFactor(0.75)
+            .padding(.horizontal, Theme.Space.s)
+            .padding(.vertical, Theme.Space.xs)
+            .background(Theme.Shell.composer, in: Capsule())
+        }
+    }
+}
+
 struct ReplyMotionSettingsPreview: View {
     var enabled: Bool
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -240,22 +294,47 @@ struct CaptureHeaderSettingsPreview: View {
     var body: some View {
         SettingsChoicePreview(title: String(localized: "Persona Banner in Screenshots"), identifier: "settings-preview-capture-header",
                               selected: enabled) { banner in
-            VStack(alignment: .leading, spacing: Theme.Space.xs) {
-                HStack(spacing: Theme.Space.xs) {
-                    if banner {
-                        PersonaFace(size: Theme.Size.iconS, design: .mochi, state: .idle)
-                        Text("Mochi").font(Theme.Font.captionStrong)
-                        Spacer(minLength: 0)
-                    } else {
+            if ScreenshotBanner.usesPhoneStatusBarMark {
+                VStack(alignment: .leading, spacing: Theme.Space.xs) {
+                    // Status-bar strip above the kept top bar: centered GitHub mark + repository when on, blank gap when off.
+                    HStack(spacing: Theme.Space.xs) {
+                        BrandMark(Theme.Brand.github, side: Theme.Size.markXS, scaled: false)
+                        Text(verbatim: PersonaBrandLockup.repository)
+                            .font(Theme.Font.labelStrong)
+                    }
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.75)
+                    .frame(maxWidth: .infinity, alignment: .center)
+                    .opacity(banner ? 1 : 0)
+                    HStack(spacing: Theme.Space.xs) {
                         ThemedIcon(Theme.Icon.back)
                         Text("Main Chat").font(Theme.Font.captionStrong)
                         Spacer(minLength: 0)
                         ThemedIcon(Theme.Icon.more)
                     }
+                    .padding(Theme.Space.xs)
+                    .background(Theme.Fill.well, in: RoundedRectangle(cornerRadius: Theme.Radius.control))
+                    Text("The meeting starts at three. [Settings Preview]")
                 }
-                .padding(Theme.Space.xs)
-                .background(Theme.Fill.well, in: RoundedRectangle(cornerRadius: Theme.Radius.control))
-                Text("The meeting starts at three. [Settings Preview]")
+            } else {
+                VStack(alignment: .leading, spacing: Theme.Space.xs) {
+                    HStack(spacing: Theme.Space.xs) {
+                        if banner {
+                            PersonaFace(size: Theme.Size.iconS, design: .mochi, state: .idle)
+                            Text("Mochi").font(Theme.Font.captionStrong)
+                            Spacer(minLength: 0)
+                        } else {
+                            ThemedIcon(Theme.Icon.back)
+                            Text("Main Chat").font(Theme.Font.captionStrong)
+                            Spacer(minLength: 0)
+                            ThemedIcon(Theme.Icon.more)
+                        }
+                    }
+                    .padding(Theme.Space.xs)
+                    .background(Theme.Fill.well, in: RoundedRectangle(cornerRadius: Theme.Radius.control))
+                    Text("The meeting starts at three. [Settings Preview]")
+                }
             }
         }
     }

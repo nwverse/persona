@@ -19,7 +19,7 @@ from them instead of being written once per platform:
 | `activity.schema.json` | **Plugin-side.** Bounded activity reads (`docs/extensions/extensions.md` "Bounded activity reads"): `activity.read` from the program with the exact `permissions.hub` grant `activity.read:<selector>` (never `hub_api`); one selector per call (`owner_activity`, `owner_words`, `agent_conclusions`, `owner_agent_words`, `chat_days`, `project_activity`, `meeting_minutes`) |
 | `machines.schema.json` | **Plugin-side.** Pairing links and status (#12798): `machines.pair_link` (`machines.pair`) and `machines.status` (`machines.read` or `machines.pair`). `machines.usage_snapshot` requires `machines.usage.read` and the owner's selected local computer. |
 | `browser.schema.json` | **Plugin-side.** Cross-machine browser automation via pluggable `BrowserBackend` (#12866): `browser.machines` and `browser.run` (`browser.run`) |
-| `device_relay.schema.json` | **Plugin-side.** Generic extension-to-device relay channels over authenticated `/api/v1/ws`: `device.relay.devices`, `device.relay.call` and `device.relay.cancel` (`device.relay:<channel>`, named grant only) |
+| `device_relay.schema.json` | **Plugin-side.** Generic extension-to-device relay channels over authenticated `/api/v1/ws`: `device.relay.devices`, `device.relay.call` and `device.relay.cancel` (`device.relay:<channel>`, named grant only), plus the optional negotiated request, device support and host-verified installation origin binding |
 | `models.schema.json` | **Plugin-side.** Calling a model through the hub (`docs/extensions/extensions.md` "Model calls"): `model.complete` with the permission `models` |
 | `model_channel.schema.json` | **Plugin-side.** Live metadata for the `model_channels` extension point: the `model_channel.describe` call and the `model_channel.changed` event keep the hub's channel snapshot current; API credentials stay sealed on the hub |
 | `transcription.schema.json` | **Plugin-side.** With `transcription`, a consumer sends its own audio to the transcriber the owner chose (`transcription.start`, `transcription.audio`, `transcription.finish`, `transcription.cancel`). The separate named grant `speech.provide` binds a provider's `SpeechProvider` declaration to its own secret and existing speech/transcription contributions. `SpeechInfo` and `SpeechSpeakParams` describe the HTTP speech point. See `docs/extensions/extensions.md` "Transcription for extensions" and "Standard speech providers". |
@@ -87,7 +87,7 @@ python3 scripts/test/test_extension_schema.py     # --check, and the examples ho
 | --- | --- | --- |
 | Go | `sdk/go/wire/wire_gen.go` (its own module `github.com/nwverse/persona/sdk/go`, without dependencies) | Structs; a union is **one flat struct** (every variant's fields together, all optional, `Type` says which), like the hub's `UIElem`; an enum is string constants and a list (`Tones`); `ComponentSince` is the UI version each component came with; `Calls` is the calls and events of the extension points (below) |
 | TypeScript | `sdk/ts/src/wire.ts`; the web app has a copy without the plugin-side schemas, `web/src/lib/extension-wire.ts` | Interfaces; a union is the union of its variants (`Component = TextComponent \| …`); an enum is a union of literals plus `string & {}` (values from a newer hub still read); `CALLS` as in Go |
-| Swift | `apple/Packages/PersonaWire/Sources/PersonaWire/ExtensionWire.swift` | Type names with an `Extension` prefix (`ExtensionView`), `public nonisolated`, `Codable`, `Hashable`, `Sendable`; legacy models take zero/nil for missing or mistyped fields, while stream envelopes reject missing required and mistyped present fields; a union is an enum, an unknown or unreadable component is `.unknown(type:)`; free JSON is `JSONValue` |
+| Swift | `apple/Packages/PersonaWire/Sources/PersonaExtensionWire/ExtensionWire.swift` | Type names with an `Extension` prefix (`ExtensionView`), `public nonisolated`, `Codable`, `Hashable`, `Sendable`; legacy models take zero/nil for missing or mistyped fields, while stream envelopes reject missing required and mistyped present fields; a union is an enum, an unknown or unreadable component is `.unknown(type:)`; free JSON is `JSONValue` |
 | Kotlin | `android/core/contracts/src/main/kotlin/persona/core/contracts/generated/ExtensionWire.kt` | kotlinx.serialization data classes, also with the `Extension` prefix, every field with a default; a union is a sealed interface plus a serializer reading `type`, an unknown or unreadable one is `Unknown(type, raw)` and written back as it was. Unlike Swift, an object other than a component with a field of the wrong type does not read at all (the hub checks Views against the schema first, so what the apps get holds) |
 
 The same generator also writes the hub wire types of `schema/wire/` (TypeScript, Swift, Go and Kotlin, each where its
@@ -312,13 +312,14 @@ The generator understands only what is below; anything else stops it with an err
 
 - Each schema file has only `$defs` (the manifest's root also has a `$ref` to `Manifest`, for validation), plus the
   annotations `x-side`, `x-methods` and `x-events` above. **Definition names are global**; a reference to another file
-  is `<file>.json#/$defs/<name>`.
+  is `<file>.json#/$defs/<name>`. A definition cannot be called `Record`: the generated TypeScript writes maps as
+  `Record<string, …>`, which a type of that name in the same file would shadow (the generator refuses it).
 - A definition is one of:
   - **A validation-only alias**: `$ref` to an existing named native type, optionally with validation overlays. The
     generator reuses that type and rejects alias cycles; no second model is generated.
-  - **A struct**: `"type": "object"` + `properties` + `required`. An object `oneOf` may contain single-field
-    `required` alternatives for exactly one payload; TS generates an exclusive union, other models rely on schema
-    validation. Validation-only `allOf`, `anyOf` and `not` overlays constrain combinations such as source versus process runtimes in both canonical validators; they do not generate additional models. Known fields keep their types. An object that says
+  - **A struct**: `"type": "object"` + `properties` + `required`. An object `oneOf` may contain disjoint
+    `required` groups for exactly one payload. TypeScript requires every field in the chosen group and forbids
+    fields from other groups. Use validation overlays to reject partial combinations at runtime. Validation-only `allOf`, `anyOf` and `not` overlays constrain combinations such as source versus process runtimes in both canonical validators; they do not generate additional models. Known fields keep their types. An object that says
     `additionalProperties: true` or a sub-schema also keeps extra keys (see "Custom contributions" below); one that
     says nothing or `false` is generated as before.
   - **A string enum**: `"type": "string"` + `enum`. The field stays a string in every language (an unknown value

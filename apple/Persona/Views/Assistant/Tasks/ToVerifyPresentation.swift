@@ -6,21 +6,53 @@ import SwiftUI
 /// Keeps summary extraction, deliverable deduplication, criteria counting, and Return routing out of SwiftUI `body`
 /// (docs/apple/performance.md P4) so every rule is unit-tested directly.
 nonisolated enum ToVerifyPresentation {
-    /// Hub capability flag enabling `POST /api/v1/todos/{id}/criteria/review`.
-    static let criterionReviewFeature = "todo_criterion_review"
-    /// Server limit on `reason` for criterion return (`criterion_review.go`).
+    /// Server limit on `reason` for Return feedback.
     static let maxReturnReasonLength = 1000
+    /// Maximum number of visual-evidence screenshots rendered per decision card across clients (#38512).
+    static let maxVisualEvidenceScreenshots = 4
 
     struct DeliverableImage: Equatable, Hashable, Identifiable, Sendable {
         enum Source: Equatable, Hashable, Sendable {
             case machineFile(FileRef)
             case remoteURL(URL)
+            case hubPath(String)
         }
 
         var id: String
         var label: String
         var caption: String?
         var source: Source
+    }
+
+    struct VisualScreenshotItem: Equatable, Hashable, Identifiable, Sendable {
+        var id: String
+        var label: String
+        var caption: String?
+        var image: DeliverableImage?
+        var unavailable: Bool
+        var rejectedReason: String?
+    }
+
+    struct VisualMetricItem: Equatable, Hashable, Identifiable, Sendable {
+        var id: String
+        var metric: String
+        var comparison: String
+        var delta: String?
+        var tone: DeliverableLink.Tone
+    }
+
+    struct VisualEvidenceSummary: Equatable, Sendable {
+        var screenshots: [VisualScreenshotItem] = []
+        var metrics: [VisualMetricItem] = []
+        var links: [TodoCardLink] = []
+
+        var readyImages: [DeliverableImage] {
+            screenshots.compactMap { $0.unavailable ? nil : $0.image }
+        }
+
+        var isEmpty: Bool {
+            screenshots.isEmpty && metrics.isEmpty && links.isEmpty
+        }
     }
 
     struct DeliverableLink: Equatable, Hashable, Identifiable, Sendable {
@@ -60,14 +92,7 @@ nonisolated enum ToVerifyPresentation {
         var totalCount: Int
     }
 
-    struct CriterionOption: Equatable, Hashable, Identifiable, Sendable {
-        var criterion: String
-        var revision: String
-        var id: String { criterion }
-    }
-
     enum ReturnRoute: Equatable, Sendable {
-        case criteria([CriterionOption])
         case verificationFeedback(conversation: String, askedAt: String)
         case taskFeedback(conversation: String)
     }
@@ -351,11 +376,17 @@ nonisolated enum ToVerifyPresentation {
 
         // 2. Sanitized visual evidence screenshots and links on the ask.
         if let visual = ask?.visualEvidence {
-            for screenshot in visual.screenshots {
-                guard let url = safeURL(screenshot.previewURL) else { continue }
+            for (index, screenshot) in visual.screenshots.prefix(maxVisualEvidenceScreenshots).enumerated() {
+                let rejected = nonEmpty(screenshot.rejectedReason)
+                guard !screenshot.unavailable, rejected == nil else { continue }
                 let label = nonEmpty(screenshot.label) ?? nonEmpty(screenshot.caption) ?? String(localized: "Screenshot [To Verify]")
-                addImage(DeliverableImage(id: "url:\(url.absoluteString)", label: label,
-                                          caption: nonEmpty(screenshot.caption), source: .remoteURL(url)))
+                if let hubPath = decisionImagePath(screenshot.imageURL, todoID: todo.id, fallbackManager: todo.manager) {
+                    addImage(DeliverableImage(id: "hub:\(hubPath):\(index)", label: label,
+                                              caption: nonEmpty(screenshot.caption), source: .hubPath(hubPath)))
+                } else if let url = safeURL(screenshot.previewURL) {
+                    addImage(DeliverableImage(id: "url:\(url.absoluteString)", label: label,
+                                              caption: nonEmpty(screenshot.caption), source: .remoteURL(url)))
+                }
             }
             for link in visual.links {
                 if let item = cardLinkToDeliverable(link) { addLink(item) }
@@ -389,6 +420,241 @@ nonisolated enum ToVerifyPresentation {
         return Deliverables(images: images, links: links, files: files)
     }
 
+    // MARK: - Decision Visual Evidence (#38512)
+
+    /// Projects `ask.visualEvidence` into bounded, validated screenshot tiles, metric rows, and links
+    /// for ordinary decision cards (`DecisionRow`, `BriefAcceptRow`), kept out of SwiftUI `body` (P4).
+    static func visualEvidence(todo: TodoItem, ask: TodoAsk?) -> VisualEvidenceSummary? {
+        guard let visual = ask?.visualEvidence, visual.hasAny else { return nil }
+        let screenshots: [VisualScreenshotItem] = visual.screenshots
+            .prefix(maxVisualEvidenceScreenshots)
+            .enumerated()
+            .map { index, shot in
+                let label = nonEmpty(shot.label) ?? String(localized: "Screenshot [To Verify]")
+                let caption = nonEmpty(shot.caption)
+                let rejected = nonEmpty(shot.rejectedReason)
+                if shot.unavailable || rejected != nil {
+                    return VisualScreenshotItem(
+                        id: "unavailable:\(index):\(label)",
+                        label: label,
+                        caption: caption,
+                        image: nil,
+                        unavailable: true,
+                        rejectedReason: rejected
+                    )
+                }
+                if let hubPath = decisionImagePath(shot.imageURL, todoID: todo.id, fallbackManager: todo.manager) {
+                    let img = DeliverableImage(
+                        id: "hub:\(hubPath):\(index)",
+                        label: label,
+                        caption: caption,
+                        source: .hubPath(hubPath)
+                    )
+                    return VisualScreenshotItem(
+                        id: img.id,
+                        label: label,
+                        caption: caption,
+                        image: img,
+                        unavailable: false,
+                        rejectedReason: nil
+                    )
+                }
+                if let url = safeURL(shot.previewURL) {
+                    let img = DeliverableImage(
+                        id: "url:\(url.absoluteString):\(index)",
+                        label: label,
+                        caption: caption,
+                        source: .remoteURL(url)
+                    )
+                    return VisualScreenshotItem(
+                        id: img.id,
+                        label: label,
+                        caption: caption,
+                        image: img,
+                        unavailable: false,
+                        rejectedReason: nil
+                    )
+                }
+                return VisualScreenshotItem(
+                    id: "unavailable:\(index):\(label)",
+                    label: label,
+                    caption: caption,
+                    image: nil,
+                    unavailable: true,
+                    rejectedReason: nil
+                )
+            }
+
+        let metrics: [VisualMetricItem] = visual.metrics.enumerated().compactMap { index, row in
+            let name = nonEmpty(row.metric) ?? ""
+            let before = nonEmpty(row.before) ?? ""
+            let after = nonEmpty(row.after) ?? ""
+            guard !name.isEmpty || !before.isEmpty || !after.isEmpty else { return nil }
+            let comparison: String
+            if !before.isEmpty && !after.isEmpty {
+                comparison = "\(before) → \(after)"
+            } else if !after.isEmpty {
+                comparison = after
+            } else {
+                comparison = before
+            }
+            return VisualMetricItem(
+                id: "metric:\(index):\(name)",
+                metric: name,
+                comparison: comparison,
+                delta: nonEmpty(row.delta),
+                tone: metricTone(row.status)
+            )
+        }
+
+        let links = visual.links.filter { safeURL($0.url) != nil }
+        let summary = VisualEvidenceSummary(screenshots: screenshots, metrics: metrics, links: links)
+        return summary.isEmpty ? nil : summary
+    }
+
+    /// Returns true only when both briefing and live ask carry non-empty timestamps for the exact same round
+    /// with full sub-millisecond/nanosecond precision.
+    /// Prevents legacy briefings without `asked_at` from attaching a later round's live visual evidence.
+    static func matchesBriefRound(rowAskedAt: String?, liveAskedAt: String?) -> Bool {
+        guard let a = nonEmpty(rowAskedAt), let b = nonEmpty(liveAskedAt) else { return false }
+        if a == b { return true }
+        return JSON.compareOccurrenceTimes(a, b) == .orderedSame
+    }
+
+    private static let maxDecisionImagePathLength = 2048
+    private static let maxSafeDecisionImageIndex: UInt64 = 9_007_199_254_740_991
+
+    /// Strictly validates a Hub-relative decision screenshot path (`/api/v1/(tasks|todos)/<todoID>/images/decision-<RFC3339Nano>-<index>(?manager=<id>)?`).
+    /// Returns the normalized relative path with `?manager=` attached when applicable, or `nil` when invalid/foreign.
+    static func decisionImagePath(_ raw: String?, todoID: String, fallbackManager: String?) -> String? {
+        guard let raw, !raw.isEmpty, raw.count <= maxDecisionImagePathLength else { return nil }
+        guard isValidDecisionTodoID(todoID) else { return nil }
+        if raw.contains("//") || raw.contains("\\") || raw.contains("#") { return nil }
+        if raw.unicodeScalars.contains(where: { $0.value <= 0x20 || $0.value == 0x7F }) { return nil }
+
+        let parts = raw.split(separator: "?", omittingEmptySubsequences: false)
+        guard parts.count <= 2 else { return nil }
+        let pathPart = String(parts[0])
+        var managerFromQuery: String?
+        if parts.count == 2 {
+            let query = String(parts[1])
+            guard query.hasPrefix("manager=") else { return nil }
+            let candidate = String(query.dropFirst("manager=".count))
+            guard isValidManagerID(candidate) else { return nil }
+            managerFromQuery = candidate
+        }
+
+        let segments = pathPart.split(separator: "/", omittingEmptySubsequences: false)
+        // Expect ["", "api", "v1", "todos"|"tasks", "<encodedTodoID>", "images", "decision-..."]
+        guard segments.count == 7,
+              segments[0].isEmpty,
+              segments[1] == "api",
+              segments[2] == "v1",
+              segments[3] == "todos" || segments[3] == "tasks",
+              segments[5] == "images" else { return nil }
+        let encodedID = String(segments[4])
+        guard !encodedID.isEmpty, encodedID != ".", encodedID != "..",
+              !encodedID.lowercased().contains("%2f"),
+              !encodedID.lowercased().contains("%5c"),
+              !encodedID.lowercased().contains("%00"),
+              let decodedID = encodedID.removingPercentEncoding,
+              isValidDecisionTodoID(decodedID),
+              decodedID == todoID else { return nil }
+
+        let imageID = String(segments[6])
+        guard isValidDecisionImageID(imageID) else { return nil }
+
+        let effectiveManager = managerFromQuery ?? nonEmpty(fallbackManager).flatMap { isValidManagerID($0) ? $0 : nil }
+        if let effectiveManager {
+            return "\(pathPart)?manager=\(effectiveManager)"
+        }
+        return pathPart
+    }
+
+    /// Strict ASCII task ID grammar matching Web `DECISION_IMAGE_ID_RE` (`^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`).
+    private static func isValidDecisionTodoID(_ raw: String) -> Bool {
+        let scalars = Array(raw.unicodeScalars)
+        guard !scalars.isEmpty, scalars.count <= 64 else { return false }
+        let first = scalars[0].value
+        let firstOK = (first >= 0x41 && first <= 0x5A)
+            || (first >= 0x61 && first <= 0x7A)
+            || (first >= 0x30 && first <= 0x39)
+        guard firstOK else { return false }
+        return scalars.allSatisfy { s in
+            let v = s.value
+            return (v >= 0x41 && v <= 0x5A)
+                || (v >= 0x61 && v <= 0x7A)
+                || (v >= 0x30 && v <= 0x39)
+                || v == 0x5F || v == 0x2D
+        }
+    }
+
+    private static func isASCIIDigits(_ slice: Substring) -> Bool {
+        !slice.isEmpty && slice.unicodeScalars.allSatisfy { $0.value >= 0x30 && $0.value <= 0x39 }
+    }
+
+    private static func isValidManagerID(_ raw: String) -> Bool {
+        guard !raw.isEmpty, raw.count <= 32, let first = raw.unicodeScalars.first else { return false }
+        guard first.value >= 0x61 && first.value <= 0x7A else { return false }
+        return raw.unicodeScalars.allSatisfy { scalar in
+            (scalar.value >= 0x61 && scalar.value <= 0x7A)
+                || (scalar.value >= 0x30 && scalar.value <= 0x39)
+                || scalar.value == 0x2D
+        }
+    }
+
+    private static func isValidDecisionImageID(_ imageID: String) -> Bool {
+        guard imageID.hasPrefix("decision-") else { return false }
+        let rest = imageID.dropFirst("decision-".count)
+        guard let zDash = rest.range(of: "Z-") else { return false }
+        let indexSlice = rest[zDash.upperBound...]
+        guard isASCIIDigits(indexSlice) else { return false }
+        if indexSlice.count > 1 && indexSlice.first == "0" { return false }
+        guard let indexValue = UInt64(indexSlice), indexValue <= maxSafeDecisionImageIndex else { return false }
+        let timestampPart = String(rest[..<zDash.lowerBound]) + "Z"
+        // Expect YYYY-MM-DDTHH:MM:SS(.nnnnnnnnn)?Z with valid UTC calendar date and no empty segments.
+        let isoParts = timestampPart.split(separator: "T", omittingEmptySubsequences: false)
+        guard isoParts.count == 2 else { return false }
+        let dateParts = isoParts[0].split(separator: "-", omittingEmptySubsequences: false)
+        guard dateParts.count == 3,
+              dateParts[0].count == 4, dateParts[1].count == 2, dateParts[2].count == 2,
+              isASCIIDigits(dateParts[0]), isASCIIDigits(dateParts[1]), isASCIIDigits(dateParts[2]),
+              let year = Int(dateParts[0]), let month = Int(dateParts[1]), let day = Int(dateParts[2]),
+              year >= 1970, (1...12).contains(month) else { return false }
+        let maxDay: Int = switch month {
+        case 1, 3, 5, 7, 8, 10, 12: 31
+        case 4, 6, 9, 11: 30
+        case 2: ((year % 4 == 0 && year % 100 != 0) || year % 400 == 0) ? 29 : 28
+        default: 0
+        }
+        guard (1...maxDay).contains(day) else { return false }
+        var timePart = String(isoParts[1])
+        guard timePart.hasSuffix("Z") else { return false }
+        timePart.removeLast()
+        let fracSplit = timePart.split(separator: ".", omittingEmptySubsequences: false)
+        guard fracSplit.count <= 2 else { return false }
+        if fracSplit.count == 2 {
+            let frac = fracSplit[1]
+            guard (1...9).contains(frac.count), isASCIIDigits(frac) else { return false }
+        }
+        let clockParts = fracSplit[0].split(separator: ":", omittingEmptySubsequences: false)
+        guard clockParts.count == 3,
+              clockParts[0].count == 2, clockParts[1].count == 2, clockParts[2].count == 2,
+              isASCIIDigits(clockParts[0]), isASCIIDigits(clockParts[1]), isASCIIDigits(clockParts[2]),
+              let hour = Int(clockParts[0]), let minute = Int(clockParts[1]), let second = Int(clockParts[2]),
+              (0...23).contains(hour), (0...59).contains(minute), (0...59).contains(second) else { return false }
+        return true
+    }
+
+    private static func metricTone(_ status: String?) -> DeliverableLink.Tone {
+        switch status?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "improved", "pass": .positive
+        case "regressed", "fail": .danger
+        case "warn": .caution
+        default: .neutral
+        }
+    }
+
     // MARK: - Criteria Summary
 
     static func criteriaSummary(_ supervision: TaskSupervision?) -> CriteriaSummary? {
@@ -403,16 +669,7 @@ nonisolated enum ToVerifyPresentation {
     // MARK: - Return Routing & Normalization
 
     static func returnRoute(todo: TodoItem, ask: TodoAsk?, features: Set<String>) -> ReturnRoute? {
-        if features.contains(criterionReviewFeature), todo.goalReview == nil {
-            let options: [CriterionOption] = (todo.supervision?.criteria ?? []).compactMap { criterion in
-                guard let review = criterion.review,
-                      !review.revision.isEmpty,
-                      review.actions.contains("return"),
-                      !criterion.criterion.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
-                return CriterionOption(criterion: criterion.criterion, revision: review.revision)
-            }
-            if !options.isEmpty { return .criteria(options) }
-        }
+        _ = features
         guard let origin = nonEmpty(todo.origin) else { return nil }
         if let ask, !ask.askedAt.isEmpty, nonEmpty(ask.outcome) == nil {
             return .verificationFeedback(conversation: origin, askedAt: ask.askedAt)
@@ -602,15 +859,13 @@ private nonisolated extension String {
         case returned(delivered: Bool)
         /// 409 on a verification round that was already handled elsewhere.
         case alreadyHandled
-        /// 409 on criterion review: evidence changed; keep draft so the owner doesn't lose their note.
-        case stale(String)
         /// Network / hub error; draft stays intact for retry.
         case failed(String)
 
         var isSettled: Bool {
             switch self {
             case .returned, .alreadyHandled: true
-            case .busy, .stale, .failed: false
+            case .busy, .failed: false
             }
         }
     }
@@ -619,11 +874,8 @@ private nonisolated extension String {
 
     private(set) var opened: Set<String> = []
     private(set) var drafts: [String: String] = [:]
-    private(set) var selectedCriteria: [String: String] = [:]
     private(set) var outcomes: [String: Outcome] = [:]
 
-    @ObservationIgnored private let returnCriterion: @MainActor (_ todoID: String, _ criterion: String, _ revision: String,
-                                                                 _ reason: String, _ group: String) async throws -> Bool
     @ObservationIgnored private let sendVerificationFeedback: @MainActor (_ conversation: String, _ todoID: String,
                                                                           _ askedAt: String, _ text: String, _ group: String) async throws -> Void
     @ObservationIgnored private let sendTaskFeedback: @MainActor (_ conversation: String, _ todoID: String,
@@ -631,14 +883,6 @@ private nonisolated extension String {
     @ObservationIgnored private let reloadTodos: @MainActor () -> Void
 
     init(
-        returnCriterion: @escaping @MainActor (_ todoID: String, _ criterion: String, _ revision: String,
-                                               _ reason: String, _ group: String) async throws -> Bool = { todoID, criterion, revision, reason, group in
-            guard let api = AppModel.shared.api(group)?.manager(TodoStore.shared.named(todoID)) else {
-                throw APIError(status: 0, message: String(localized: "Not connected to a hub [Todo Store 04f822]"))
-            }
-            let reply = try await api.returnCriterion(todoID: todoID, criterion: criterion, revision: revision, reason: reason)
-            return reply.delivery != "failed"
-        },
         sendVerificationFeedback: @escaping @MainActor (_ conversation: String, _ todoID: String,
                                                         _ askedAt: String, _ text: String, _ group: String) async throws -> Void = { conversation, todoID, askedAt, text, group in
             guard let api = AppModel.shared.api(group)?.manager(TodoStore.shared.named(todoID)) else {
@@ -655,7 +899,6 @@ private nonisolated extension String {
         },
         reloadTodos: @escaping @MainActor () -> Void = { TasksStore.shared.reloadTodos() }
     ) {
-        self.returnCriterion = returnCriterion
         self.sendVerificationFeedback = sendVerificationFeedback
         self.sendTaskFeedback = sendTaskFeedback
         self.reloadTodos = reloadTodos
@@ -671,36 +914,20 @@ private nonisolated extension String {
     func isBusy(_ key: String) -> Bool { outcomes[key] == .busy }
     func isSettled(_ key: String) -> Bool { outcomes[key]?.isSettled == true }
 
-    func selectedCriterion(_ key: String, options: [ToVerifyPresentation.CriterionOption]) -> ToVerifyPresentation.CriterionOption? {
-        if let picked = selectedCriteria[key], let match = options.first(where: { $0.criterion == picked }) {
-            return match
-        }
-        return options.first
-    }
-
-    func open(_ key: String, defaultCriterion: String? = nil) {
+    func open(_ key: String) {
         guard !isSettled(key) else { return }
         opened.insert(key)
-        if let defaultCriterion, selectedCriteria[key] == nil {
-            selectedCriteria[key] = defaultCriterion
-        }
     }
 
     func cancel(_ key: String) {
         guard !isBusy(key) else { return }
         opened.remove(key)
         if case .failed? = outcomes[key] { outcomes[key] = nil }
-        if case .stale? = outcomes[key] { outcomes[key] = nil }
     }
 
     func setDraft(_ text: String, for key: String) {
         drafts[key] = text.isEmpty ? nil : text
         if case .failed? = outcomes[key] { outcomes[key] = nil }
-    }
-
-    func selectCriterion(_ criterion: String, for key: String) {
-        selectedCriteria[key] = criterion
-        if case .stale? = outcomes[key] { outcomes[key] = nil }
     }
 
     func submit(key: String, todoID: String, group: String, route: ToVerifyPresentation.ReturnRoute,
@@ -711,13 +938,6 @@ private nonisolated extension String {
         outcomes[key] = .busy
         do {
             switch route {
-            case .criteria(let options):
-                guard let target = selectedCriterion(key, options: options) else {
-                    outcomes[key] = nil
-                    return
-                }
-                let delivered = try await returnCriterion(todoID, target.criterion, target.revision, reason, group)
-                outcomes[key] = .returned(delivered: delivered)
             case .verificationFeedback(let conversation, let askedAt):
                 let text = rawDraft.isEmpty
                     ? reason
@@ -736,13 +956,9 @@ private nonisolated extension String {
             Haptics.success()
             reloadTodos()
         } catch let error as APIError where error.status == 409 {
-            if case .criteria = route {
-                outcomes[key] = .stale(String(localized: "Evidence changed. Check again before returning; your feedback is kept. [To Verify]"))
-            } else {
-                outcomes[key] = .alreadyHandled
-                drafts[key] = nil
-                opened.remove(key)
-            }
+            outcomes[key] = .alreadyHandled
+            drafts[key] = nil
+            opened.remove(key)
             reloadTodos()
         } catch {
             Haptics.error()

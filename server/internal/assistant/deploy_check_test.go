@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -25,7 +26,7 @@ func TestMergedNotDeployedIsHeldUntilTheHubHasIt(t *testing.T) {
 	agentTurn(s, f, proto.StatusDone, deployedReply, 0)
 	waitFor(t, "the held delivery", func() bool { d := todoNow(s, todo.ID).Delivery; return d != nil })
 	got := todoNow(s, todo.ID)
-	if got.Delivery.State != deliveryMerged || !strings.Contains(got.Delivery.Gate, "等部署") || !strings.Contains(got.Delivery.Gate, "aaaaaaa1") {
+	if got.Delivery.State != stages.DeliveryMerged || !strings.Contains(got.Delivery.Gate, "等部署") || !strings.Contains(got.Delivery.Gate, "aaaaaaa1") {
 		t.Fatalf("delivery %+v", got.Delivery)
 	}
 	if got.Stage != "merge" {
@@ -45,14 +46,14 @@ func TestMergedNotDeployedIsHeldUntilTheHubHasIt(t *testing.T) {
 	// The same hub: nothing changes, and GitHub is not asked again.
 	calls := forge.calls
 	s.sweepDeploys(time.Now())
-	if forge.calls != calls || todoNow(s, todo.ID).Delivery.State != deliveryMerged {
+	if forge.calls != calls || todoNow(s, todo.ID).Delivery.State != stages.DeliveryMerged {
 		t.Fatalf("same hub: %d calls, %+v", forge.calls-calls, todoNow(s, todo.ID).Delivery)
 	}
 
 	hub.deploy(newHub)
 	s.sweepDeploys(time.Now())
 	got = todoNow(s, todo.ID)
-	if got.Delivery == nil || got.Delivery.State != deliveryLive {
+	if got.Delivery == nil || got.Delivery.State != stages.DeliveryLive {
 		t.Fatalf("deployed, delivery %+v", got.Delivery)
 	}
 	a := askOf(s, todo.ID)
@@ -66,10 +67,7 @@ func TestMergedNotDeployedIsHeldUntilTheHubHasIt(t *testing.T) {
 	if n := countAcceptCards(posts()); n != 0 {
 		t.Fatalf("%d 请验收 cards to the owner for a small task", n)
 	}
-	s.reports.mu.Lock()
-	watch := s.reports.stages[todo.ID].Deploy
-	s.reports.mu.Unlock()
-	if watch != nil {
+	if watch := s.taskStage(t.Context(), todo.ID).Deploy; watch != nil {
 		t.Fatalf("still watched: %+v", watch)
 	}
 }
@@ -83,7 +81,7 @@ func TestDeployWatchKeepsConfirmedMergeAcrossBuildsDuringForgeOutage(t *testing.
 	putTodo(s, Todo{ID: "todo_merge", Title: "Confirm delivery", Origin: "conv1", CreatedAt: now})
 	s.setTaskStage(ctx, "todo_merge", "review", pr)
 	s.sweepDeploys(now)
-	if got := todoNow(s, "todo_merge"); got.Delivery == nil || got.Delivery.State != deliveryMerged {
+	if got := todoNow(s, "todo_merge"); got.Delivery == nil || got.Delivery.State != stages.DeliveryMerged {
 		t.Fatalf("initial confirmed merge: %+v", got.Delivery)
 	}
 
@@ -93,7 +91,7 @@ func TestDeployWatchKeepsConfirmedMergeAcrossBuildsDuringForgeOutage(t *testing.
 		writeDeployed(t, s, sha, oldHub+" unrelated change (#5)")
 		s.sweepDeploys(now.Add(time.Duration(i+1) * time.Minute))
 		got := todoNow(s, "todo_merge")
-		if got.Delivery == nil || got.Delivery.State != deliveryMerged || !strings.Contains(got.Delivery.Gate, "还没有这个 PR") {
+		if got.Delivery == nil || got.Delivery.State != stages.DeliveryMerged || !strings.Contains(got.Delivery.Gate, "还没有这个 PR") {
 			t.Fatalf("build %s lost its upstream merge evidence: %+v", sha, got.Delivery)
 		}
 	}
@@ -101,7 +99,7 @@ func TestDeployWatchKeepsConfirmedMergeAcrossBuildsDuringForgeOutage(t *testing.
 	if stage, live := s.gateDeployStage(ctx, got, "deploy", pr, "", "", ""); stage != "merge" || live {
 		t.Fatalf("repeat deployment claim during outage: stage %s, live %v", stage, live)
 	}
-	if d := s.gateDelivery(ctx, got, TodoDelivery{State: deliveryLive}, "https://github.com/o/r/pull/10", true); d.State != deliveryPR {
+	if d := s.gateDelivery(ctx, got, stages.TodoDelivery{State: stages.DeliveryLive}, "https://github.com/o/r/pull/10", true); d.State != stages.DeliveryPR {
 		t.Fatalf("another PR inherited merge evidence: %+v", d)
 	}
 }
@@ -122,7 +120,7 @@ func TestDeployedInTheRunningHub(t *testing.T) {
 	if a := askOf(s, todo.ID); !a.ByAssistant || a.MessageID != "" {
 		t.Fatalf("ask %+v", a)
 	}
-	if got := todoNow(s, todo.ID); got.Stage != "verify" || got.Delivery != nil && got.Delivery.held() {
+	if got := todoNow(s, todo.ID); got.Stage != "verify" || got.Delivery != nil && got.Delivery.Held() {
 		t.Fatalf("todo %q %+v", got.Stage, got.Delivery)
 	}
 	if n := countAcceptCards(posts()); n != 0 {
@@ -156,7 +154,7 @@ func TestDeployCheckFailingIsNotDeployed(t *testing.T) {
 	agentTurn(s, f, proto.StatusDone, deployedReply, 0)
 	waitFor(t, "the held delivery", func() bool { return todoNow(s, todo.ID).Delivery != nil })
 	got := todoNow(s, todo.ID)
-	if got.Delivery.State != deliveryPR || got.Stage != "review" || !strings.Contains(got.Delivery.Gate, "等确认部署") {
+	if got.Delivery.State != stages.DeliveryPR || got.Stage != "review" || !strings.Contains(got.Delivery.Gate, "等确认部署") {
 		t.Fatalf("todo %q %+v", got.Stage, got.Delivery)
 	}
 	waitReportQueue(t, s)
@@ -170,7 +168,7 @@ func TestDeployCheckFailingIsNotDeployed(t *testing.T) {
 	agentTurn(s2, f2, proto.StatusWorking, "", 0)
 	agentTurn(s2, f2, proto.StatusDone, deployedReply, 0)
 	waitFor(t, "the ask", func() bool { a := askOf(s2, other.ID); return a != nil && !a.AskedAt.IsZero() })
-	if got := todoNow(s2, other.ID); got.Delivery != nil && got.Delivery.held() {
+	if got := todoNow(s2, other.ID); got.Delivery != nil && got.Delivery.Held() {
 		t.Fatalf("unverified work held: %+v", got.Delivery)
 	}
 }
@@ -180,18 +178,18 @@ func TestJudgedLiveIsGated(t *testing.T) {
 	s, _, _, hub, _ := deployService(t)
 	ctx := context.Background()
 	todo := Todo{ID: "todo_g", PRURL: "https://github.com/o/r/pull/9"}
-	if d := s.gateDelivery(ctx, todo, TodoDelivery{State: deliveryLive}, "", false); d.State != deliveryMerged || d.Gate != "" || d.Unblock == unblockOther {
+	if d := s.gateDelivery(ctx, todo, stages.TodoDelivery{State: stages.DeliveryLive}, "", false); d.State != stages.DeliveryMerged || d.Gate != "" || d.Unblock == stages.UnblockOther {
 		t.Fatalf("the default floor must check the build without requiring deployment: %+v", d)
 	}
 	setDeliveryGate(t, s, deliveryGateLive)
-	if d := s.gateDelivery(ctx, todo, TodoDelivery{State: deliveryLive}, "", false); d.State != deliveryMerged || d.Unblock != unblockOther {
+	if d := s.gateDelivery(ctx, todo, stages.TodoDelivery{State: stages.DeliveryLive}, "", false); d.State != stages.DeliveryMerged || d.Unblock != stages.UnblockOther {
 		t.Fatalf("not deployed: %+v", d)
 	}
 	hub.deploy(newHub)
-	if d := s.gateDelivery(ctx, todo, TodoDelivery{State: deliveryLive}, "", false); d.State != deliveryLive {
+	if d := s.gateDelivery(ctx, todo, stages.TodoDelivery{State: stages.DeliveryLive}, "", false); d.State != stages.DeliveryLive {
 		t.Fatalf("deployed: %+v", d)
 	}
-	if d := s.gateDelivery(ctx, Todo{ID: "todo_x"}, TodoDelivery{State: deliveryLive}, "", false); d.State != deliveryLive {
+	if d := s.gateDelivery(ctx, Todo{ID: "todo_x"}, stages.TodoDelivery{State: stages.DeliveryLive}, "", false); d.State != stages.DeliveryLive {
 		t.Fatalf("no PR: %+v", d)
 	}
 }
@@ -212,45 +210,6 @@ func TestBusHubReadsTheHubBuild(t *testing.T) {
 	}
 }
 
-// GitHub's answers as the forge reads them: a merged PR's merge commit; compare's status (ahead / identical: the hub
-// has it, behind / diverged: not); 404 a commit the repository does not have. Through the connector, its 404 error is
-// the same "not found".
-func TestGitHubForge(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/repos/o/r/pulls/9":
-			_, _ = w.Write([]byte(`{"merged":true,"merge_commit_sha":"` + mergeSHA + `"}`))
-		case "/repos/o/r/compare/" + mergeSHA + "..." + newHub:
-			_, _ = w.Write([]byte(`{"status":"ahead"}`))
-		case "/repos/o/r/compare/" + mergeSHA + "..." + oldHub:
-			_, _ = w.Write([]byte(`{"status":"behind"}`))
-		default:
-			http.NotFound(w, r)
-		}
-	}))
-	defer srv.Close()
-	ctx := context.Background()
-	g := githubForge{base: srv.URL, client: srv.Client()}
-	if merged, sha, err := g.PRMerge(ctx, "o/r", 9); !merged || sha != mergeSHA || err != nil {
-		t.Fatalf("PR: %v %q %v", merged, sha, err)
-	}
-	for head, want := range map[string][2]bool{newHub: {true, true}, oldHub: {false, true}, "ddddddd": {false, false}} {
-		in, found, err := g.Contains(ctx, "o/r", mergeSHA, head)
-		if err != nil || in != want[0] || found != want[1] {
-			t.Errorf("%s: %v %v %v, want %v", head, in, found, err, want)
-		}
-	}
-	if _, _, err := g.PRMerge(ctx, "o/r", 10); !errors.Is(err, errForgeNotFound) {
-		t.Fatalf("missing PR: %v", err)
-	}
-	via := githubForge{base: "http://127.0.0.1:1", client: srv.Client(), via: func(_ context.Context, path string, out any) (bool, error) {
-		return true, errors.New("GitHub GET " + path + ": 404 Not Found")
-	}}
-	if _, found, err := via.Contains(ctx, "o/r", mergeSHA, "ddddddd"); found || err != nil {
-		t.Fatalf("connector 404: %v %v", found, err)
-	}
-}
-
 // An open to-do that names a merged PR (stage review, no delivery: done_needs_delivery off) is not a PR to merge: the
 // sweep finds it merged and not in the running hub, "merged, not deployed"; once the hub has it, deployed (Just
 // finished). An open PR is left as it is and not asked about again before deployRecheck.
@@ -265,13 +224,13 @@ func TestMergedPRIsNotAPRToMerge(t *testing.T) {
 	}
 	s.sweepDeploys(time.Now())
 	got := todoNow(s, "todo_m")
-	if got.Delivery == nil || got.Delivery.State != deliveryMerged || got.Stage != "merge" {
+	if got.Delivery == nil || got.Delivery.State != stages.DeliveryMerged || got.Stage != "merge" {
 		t.Fatalf("merged, not deployed: %q %+v", got.Stage, got.Delivery)
 	}
 	hub.deploy(newHub)
 	s.sweepDeploys(time.Now())
 	got = todoNow(s, "todo_m")
-	if got.Delivery == nil || got.Delivery.State != deliveryLive || got.Stage != "deploy" {
+	if got.Delivery == nil || got.Delivery.State != stages.DeliveryLive || got.Stage != "deploy" {
 		t.Fatalf("deployed: %q %+v", got.Stage, got.Delivery)
 	}
 	if askOf(s, "todo_m") != nil || countAcceptCards(posts()) != 0 {

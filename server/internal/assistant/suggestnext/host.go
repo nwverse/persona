@@ -19,7 +19,7 @@ import (
 
 // Host is what the next-message suggestion takes from the rest of the assistant: the platform's base, the models,
 // and what it asks of the settings, the hub's watches, the session lists and the transcripts in its own words
-// (docs/server/architecture.md "The assistant root package"). The root's suggestnext_wire.go implements it.
+// (docs/server/architecture.md "The assistant root package"). kernel/assembly implements it with narrow root callbacks.
 type Host interface {
 	platform.Base
 
@@ -33,7 +33,7 @@ type Host interface {
 	LastTurn(items []proto.Item) []proto.Item
 	// Models is the models component: the small model that proposes a next message.
 	Models() *models.Component
-	// NextSuggestionsOn says whether the owner turned the model's suggestions on (next_suggestions, off by default).
+	// NextSuggestionsOn says whether next-message suggestions are enabled (next_suggestions, on by default).
 	NextSuggestionsOn(ctx context.Context) bool
 	// PublishSessions tells the apps machine's session list again.
 	PublishSessions(machine string)

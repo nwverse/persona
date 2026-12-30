@@ -1,8 +1,9 @@
+//go:build !node_shard || node_codex
+
 package node
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -14,8 +15,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/agentexec/codex/codexdiscovery"
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/screen"
@@ -24,13 +25,6 @@ import (
 
 // Model and effort of a Codex on the terminal route (codex_terminal_modes.go), against a fake herdr whose Codex answers
 // a typed /model the way Codex 0.169 does: thread_settings_applied in its rollout, or its refusal on the screen.
-
-// cxModelsCache is the Codex home's models_cache.json in these tests: gpt-a takes low to high, gpt-b low, medium and
-// max (low its default), gpt-c no level at all.
-const cxModelsCache = `{"models":[
-{"slug":"gpt-a","default_reasoning_level":"medium","supported_reasoning_levels":[{"effort":"low"},{"effort":"medium"},{"effort":"high"}]},
-{"slug":"gpt-b","default_reasoning_level":"low","supported_reasoning_levels":[{"effort":"low"},{"effort":"medium"},{"effort":"max"}]},
-{"slug":"gpt-c","supported_reasoning_levels":[]}]}`
 
 // cxTerminalNode is codexNode's Codex on the terminal route, its session started by Codex version, running model at
 // effort (its rollout's turn_context), with cxModelsCache in its home and an empty box on the screen.
@@ -50,18 +44,6 @@ func cxTerminalNode(t *testing.T, status, version, model, effort string) (*Node,
 	}
 	f.setScreen(cxPane, cxEmpty)
 	return n, f, path
-}
-
-// cxSettingsLine is the thread_settings_applied Codex writes when it applies model and effort ("" effort: null).
-func cxSettingsLine(model, effort string) string {
-	var e any
-	if effort != "" {
-		e = effort
-	}
-	b, _ := json.Marshal(map[string]any{"timestamp": time.Now().UTC().Format(time.RFC3339Nano), "type": "event_msg",
-		"payload": map[string]any{"type": "thread_settings_applied", "thread_id": cxID,
-			"thread_settings": map[string]any{"model": model, "reasoning_effort": e, "approval_policy": "on-request"}}})
-	return string(b)
 }
 
 // cxModelAnswers makes the Codex in cxPane, running model, take a typed /model as Codex 0.169 does: the settings it
@@ -317,6 +299,21 @@ func TestCodexTerminalModesRefused(t *testing.T) {
 			t.Fatalf("typed %q", typed)
 		}
 	})
+	t.Run("no permission or unknown screen input", func(t *testing.T) {
+		n, f, _ := cxTerminalNode(t, proto.StatusIdle, "0.169.1", "gpt-a", "medium")
+		for _, mode := range []string{proto.ModeDefault, proto.ModeBypass} {
+			if err := cxModes(t, n, map[string]any{"permission_mode": mode, "model": "gpt-a", "effort": "high"}); err == nil {
+				t.Fatalf("accepted %s", mode)
+			}
+		}
+		f.setScreen(cxPane, "unknown prompt")
+		if err := cxModes(t, n, map[string]any{"effort": "high"}); refusalCode(err) != screen.DialogOpen {
+			t.Fatalf("unknown screen: %v", err)
+		}
+		if typed := cxTyped(f); len(typed) != 0 {
+			t.Fatalf("typed %q", typed)
+		}
+	})
 	t.Run("level the model does not take", func(t *testing.T) {
 		n, f, _ := cxTerminalNode(t, proto.StatusIdle, "0.169.1", "gpt-a", "medium")
 		if err := cxModes(t, n, map[string]any{"effort": "max"}); err == nil || !strings.Contains(err.Error(), "low / medium / high") {
@@ -341,9 +338,7 @@ func TestCodexTerminalModesRefused(t *testing.T) {
 	t.Run("no rollout yet", func(t *testing.T) {
 		n, f, _ := cxTerminalNode(t, proto.StatusIdle, "0.169.1", "gpt-a", "medium")
 		fresh := "01a19756-0000-7000-8000-000000000001"
-		n.mu.Lock()
-		n.agents[fresh] = host.Agent{Agent: "codex", PaneID: "w1:p2", AgentStatus: proto.StatusIdle}
-		n.mu.Unlock()
+		seedLiveAgent(n, fresh, host.Agent{Agent: "codex", PaneID: "w1:p2", AgentStatus: proto.StatusIdle})
 		if _, err := request(t, n, "session.modes", map[string]any{"session_id": fresh, "effort": "high"}); refusalCode(err) != proto.CodeModesCodexNoRollout {
 			t.Fatalf("err %v", err)
 		}
@@ -446,11 +441,9 @@ func TestCodexTerminalModesRefused(t *testing.T) {
 	t.Run("botmux pane", func(t *testing.T) {
 		// botmux hands what is typed over as a whole message: /model would reach the model as a turn.
 		n, f, _ := cxTerminalNode(t, proto.StatusIdle, "0.169.1", "gpt-a", "medium")
-		n.mu.Lock()
-		a := n.agents[cxID]
+		a := n.panes.View().Agent(cxID)
 		a.PaneID = host.Botmux + ":b1"
-		n.agents[cxID] = a
-		n.mu.Unlock()
+		seedLiveAgent(n, cxID, a)
 		if s := paneRow(t, n, cxID); s.Capabilities != nil && s.Capabilities.Model != nil && *s.Capabilities.Model || len(s.Efforts) != 0 {
 			t.Fatalf("a botmux pane offers model %v, efforts %v", s.Capabilities.Model, s.Efforts)
 		}
@@ -709,11 +702,9 @@ func TestCodexTerminalRunningVersion(t *testing.T) {
 		n, f, _ := cxTerminalNode(t, proto.StatusIdle, "0.163.0", "gpt-a", "medium")
 		bin := writeFakeCodexBin(t, filepath.Join(t.TempDir(), "codex"), "stub")
 		const pid = 41006
-		n.mu.Lock()
-		a := n.agents[cxID]
+		a := n.panes.View().Agent(cxID)
 		a.ForegroundPID = pid
-		n.agents[cxID] = a
-		n.mu.Unlock()
+		seedLiveAgent(n, cxID, a)
 		codexProcessExecPath = func(p int) string {
 			if p == pid {
 				return bin

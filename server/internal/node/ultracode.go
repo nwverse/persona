@@ -10,6 +10,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/lazyre"
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelpool"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/screen"
@@ -140,7 +141,7 @@ func ultracodeOutcome(shown string, on bool) (value *bool, note string, modelRej
 		model := strings.SplitN(strings.SplitN(flat, "Ultracode isn't available on ", 2)[1], ". ", 2)[0]
 		return nil, "模型 " + strings.TrimSpace(model) + " 不支持 ultracode，请切换模型后重试", true
 	case strings.Contains(flat, "CLAUDE_CODE_EFFORT_LEVEL=") && strings.Contains(flat, "overrides"):
-		if err := effortOutcome(flat, "ultracode"); err != nil {
+		if err := modelpool.EffortOutcome(flat, "ultracode"); err != nil {
 			return nil, err.Error(), false
 		}
 	case strings.Contains(flat, "Invalid argument"), strings.Contains(flat, "Usage: /effort"), strings.Contains(flat, "Usage: /ultracode"):
@@ -155,14 +156,10 @@ func ultracodeOutcome(shown string, on bool) (value *bool, note string, modelRej
 	return nil, "", false
 }
 
-func (n *Node) ultracodeMeta(id string) quickMeta {
-	return n.ultracodeMetaIn(id, nil)
-}
-
-func (n *Node) ultracodeMetaIn(id string, pass *codexListPass) quickMeta {
+func (n *Node) ultracodeMetaIn(id string, pass *listRound) quickMeta {
 	var m quickMeta
 	if p := n.transcriptPathIn(id, pass); p != "" {
-		if st, err := pass.stat(p); err == nil {
+		if st, err := pass.files().stat(p); err == nil {
 			m = n.meta(p, st)
 		}
 	}
@@ -301,7 +298,7 @@ func (u *ultracodeState) versionNote(m quickMeta) string {
 // beginUltracodeProcess invalidates every older observation. The hook for a
 // process started here completes its boundary without dropping its start choice.
 func (n *Node) beginUltracodeProcess(id string, resume, own bool, now time.Time) {
-	m := n.ultracodeMeta(id)
+	m := n.ultracodeMetaIn(id, nil)
 	n.mu.Lock()
 	u := n.ultracodeLocked(id)
 	u.observe(m)
@@ -346,8 +343,8 @@ func (n *Node) ultracodeHook(req sockRequest, in hookInput) {
 
 // ultracodeRow fills a Claude row's ultracode fields and runs a queued switch once its turn is over. Only a running
 // row reads its transcript: an offline one shows what was last seen of its process, and no version of the past. pass
-// is the list's (codexListPass; nil: each lookup made again).
-func (n *Node) ultracodeRow(s *proto.Session, pass *codexListPass) {
+// is the list's (listRound; nil: each lookup made again).
+func (n *Node) ultracodeRow(s *proto.Session, pass *listRound) {
 	if s.Agent != "claude" {
 		return
 	}
@@ -487,7 +484,7 @@ func (n *Node) setUltracode(ctx context.Context, id string, on *bool, dismiss bo
 	if r := n.ultracodeHostRefusal(pane); r != nil {
 		return r
 	}
-	m := n.ultracodeMeta(id)
+	m := n.ultracodeMetaIn(id, nil)
 	n.mu.Lock()
 	u := n.ultracodeLocked(id)
 	u.observe(m)
@@ -615,7 +612,7 @@ func (n *Node) applyUltracode(ctx context.Context, id, pane string) (typed bool,
 		wait(ultracodeWaitNote(err))
 		return false, nil
 	}
-	m := n.ultracodeMeta(id)
+	m := n.ultracodeMetaIn(id, nil)
 	n.mu.Lock()
 	note := u.versionNote(m)
 	n.mu.Unlock()

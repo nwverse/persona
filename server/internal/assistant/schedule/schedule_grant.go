@@ -168,7 +168,7 @@ func (c *Component) TaskGrantBasis(ctx context.Context, t Task) (string, error) 
 	if record.Binding == (assistantwire.ModelBinding{}) {
 		return t.GrantBasis(), nil
 	}
-	base, err := c.TaskModelBaseline(ctx, c.TaskMachine(ctx, t))
+	base, err := c.TaskModelBaseline(ctx, t.ID, c.TaskMachine(ctx, t))
 	if err != nil {
 		return "", err
 	}
@@ -407,11 +407,24 @@ func (c *Component) CleanRoundSession(session string) bool {
 	return ok
 }
 
-// roundUnderWay: the hub has a scheduled round under way in session on machine.
+// roundUnderWay: the hub has a live (within RoundTTL) scheduled round under way in session on machine.
 func (c *Component) roundUnderWay(machine, session string) bool {
 	c.sched.Mu.Lock()
 	defer c.sched.Mu.Unlock()
-	return len(c.sched.rounds[RoundKey(machine, session)]) > 0
+	k := RoundKey(machine, session)
+	rounds := c.sched.rounds[k]
+	if len(rounds) == 0 {
+		return false
+	}
+	live := c.sched.liveRoundsLocked(machine, session, c.scheduleNow())
+	if len(live) == 0 {
+		delete(c.sched.rounds, k)
+		return false
+	}
+	if len(live) < len(rounds) {
+		c.sched.rounds[k] = live
+	}
+	return true
 }
 
 // LiveRound is the one round the hub has under way in session, false when there is none or more than one (two tasks'
@@ -423,16 +436,21 @@ func (c *Component) LiveRound(machine, session string, now time.Time) (schedRoun
 }
 
 func (sc *Schedule) liveRoundLocked(machine, session string, now time.Time) (schedRound, bool) {
+	live := sc.liveRoundsLocked(machine, session, now)
+	if len(live) != 1 {
+		return schedRound{}, false
+	}
+	return live[0], true
+}
+
+func (sc *Schedule) liveRoundsLocked(machine, session string, now time.Time) []schedRound {
 	var live []schedRound
 	for _, r := range sc.rounds[RoundKey(machine, session)] {
 		if now.Sub(r.at) <= RoundTTL {
 			live = append(live, r)
 		}
 	}
-	if len(live) != 1 {
-		return schedRound{}, false
-	}
-	return live[0], true
+	return live
 }
 
 // ScheduledRoundOf is the scheduled task whose round the turn task_plan is called in is, from what the hub knows
@@ -452,6 +470,22 @@ func (c *Component) scheduledRoundFor(ctx context.Context, machine, session stri
 	if !ok {
 		return Task{}, false
 	}
+	t, ok := c.taskForRound(ctx, r, verifyBasis)
+	if !ok {
+		return Task{}, false
+	}
+	items, read := c.host.LastTurnItems(ctx, machine, session)
+	if !read {
+		return Task{}, false
+	}
+	_, turn := splitLastTurn(items)
+	if !RoundTurn(turn, r.at, t.Label()) {
+		return Task{}, false
+	}
+	return t, true
+}
+
+func (c *Component) taskForRound(ctx context.Context, r schedRound, verifyBasis bool) (Task, bool) {
 	t, ok := c.ScheduledTask(ctx, r.Task)
 	if !ok {
 		return Task{}, false
@@ -462,14 +496,6 @@ func (c *Component) scheduledRoundFor(ctx context.Context, machine, session stri
 			return Task{}, false
 		}
 		t.RunGrantBasis = r.basis
-	}
-	items, read := c.host.LastTurnItems(ctx, machine, session)
-	if !read {
-		return Task{}, false
-	}
-	_, turn := splitLastTurn(items)
-	if !RoundTurn(turn, r.at, t.Label()) {
-		return Task{}, false
 	}
 	return t, true
 }
@@ -664,59 +690,63 @@ var (
 	TurnScheduled   = TurnProvenance{2}
 )
 
-type turnProvenanceCtxKey struct{}
-
-type cachedTurnProvenance struct {
-	machine string
-	session string
-	prov    TurnProvenance
-}
-
-// WithTurnProvenance caches one turn-provenance lookup on ctx for downstream checks within the same request.
-func WithTurnProvenance(ctx context.Context, machine, session string, prov TurnProvenance) context.Context {
-	return context.WithValue(ctx, turnProvenanceCtxKey{}, cachedTurnProvenance{machine: machine, session: session, prov: prov})
-}
-
 // TurnProvenance classifies the latest turn of session on machine as TurnScheduled (active round or
 // definite scheduled/automated prompt, even on a capped page), TurnInteractive (verified non-empty,
 // complete, non-truncated ordinary user prompt), or TurnUnknown (unreadable, empty, partial/fallback,
 // truncated, or unrecognized source).
 func (c *Component) TurnProvenance(ctx context.Context, machine, session string) TurnProvenance {
-	if session == "" {
-		return TurnUnknown
+	return c.latestTurn(ctx, machine, session).prov
+}
+
+// turnPageProvenance classifies the latest turn of a page and returns the items it was judged by, the opening one first.
+func turnPageProvenance(res proto.TurnOriginPage) (TurnProvenance, []proto.Item) {
+	if len(res.Items) == 0 {
+		return TurnUnknown, nil
 	}
-	if cached, ok := ctx.Value(turnProvenanceCtxKey{}).(cachedTurnProvenance); ok && cached.machine == machine && cached.session == session {
-		return cached.prov
+	// When the source supplied an authoritative, complete TurnOrigin on a non-partial/non-fallback read, classify
+	// directly from the full turn's opening item and every non-tool-result user item through the tail — even when
+	// the single turn exceeded the 2,000-item session.items page cap (#45430). Older nodes omit TurnOrigin and keep
+	// the existing fail-closed page-cap path below.
+	if !res.Partial && !res.Fallback && res.TurnOrigin != nil {
+		return classifyTurnOrigin(res.TurnOrigin), res.TurnOrigin.UserItems
 	}
-	if c.roundUnderWay(machine, session) || c.CleanRoundSession(session) {
-		return TurnScheduled
+	_, turn := splitLastTurn(res.Items)
+	if len(turn) == 0 {
+		return TurnUnknown, nil
 	}
-	var res struct {
-		Items    []proto.Item `json:"items"`
-		Partial  bool         `json:"partial"`
-		Fallback bool         `json:"fallback"`
+	first := turn[0]
+	// Preserve definite unattended / scheduled provenance BEFORE treating a 2,000-item page cap as unknown.
+	if !res.Partial && !res.Fallback && isScheduledTurnFirstItem(first) {
+		return TurnScheduled, turn
 	}
+	if res.Partial || res.Fallback || len(res.Items) >= sharedelegation.HandoffTurnMost {
+		return TurnUnknown, turn
+	}
+	return classifyTurnItems(first, turn), turn
+}
+
+func (c *Component) readTurnOriginPage(ctx context.Context, machine, session string) (proto.TurnOriginPage, bool) {
+	var res proto.TurnOriginPage
 	cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	if err := c.host.Call(cctx, machine, assistantwire.DeviceSessionItems, map[string]any{
 		"session_id": session, "turns": 1, "lazy_images": true,
 	}, &res); err != nil {
+		return res, false
+	}
+	return res, true
+}
+
+func classifyTurnOrigin(origin *proto.TurnOrigin) TurnProvenance {
+	if origin == nil || !origin.Complete || origin.Opening == nil || len(origin.UserItems) == 0 {
 		return TurnUnknown
 	}
-	if len(res.Items) == 0 {
-		return TurnUnknown
-	}
-	_, turn := splitLastTurn(res.Items)
-	if len(turn) == 0 {
-		return TurnUnknown
-	}
-	first := turn[0]
-	// Preserve definite unattended / scheduled provenance BEFORE treating a 2,000-item page cap as unknown.
-	if !res.Partial && !res.Fallback && isScheduledTurnFirstItem(first) {
+	return classifyTurnItems(*origin.Opening, origin.UserItems)
+}
+
+func classifyTurnItems(first proto.Item, turn []proto.Item) TurnProvenance {
+	if isScheduledTurnFirstItem(first) {
 		return TurnScheduled
-	}
-	if res.Partial || res.Fallback || len(res.Items) >= sharedelegation.HandoffTurnMost {
-		return TurnUnknown
 	}
 	if first.Role != "user" || first.Queued || (first.Kind != proto.KindText && first.Kind != proto.KindImage) {
 		return TurnUnknown
@@ -724,11 +754,23 @@ func (c *Component) TurnProvenance(ctx context.Context, machine, session string)
 	if first.Kind == proto.KindText && strings.TrimSpace(first.Text) == "" {
 		return TurnUnknown
 	}
-	if isScheduledTurnFirstItem(first) {
-		return TurnScheduled
-	}
 	if first.Source != nil || first.Injected != nil || first.From != "" || first.Task != nil || prompts.ItemSource(first) != nil {
 		return TurnUnknown
+	}
+	// Verify no non-owner/injected/wake/peer item entered mid-turn (e.g. a supervision or wake absorbed mid-turn).
+	for _, it := range turn {
+		if it.Wake {
+			return TurnScheduled
+		}
+		if it.Role != "user" || it.Kind == proto.KindToolResult || it.ToolUseID != "" {
+			continue
+		}
+		if isScheduledTurnFirstItem(it) {
+			return TurnScheduled
+		}
+		if it.Source != nil || it.Injected != nil || it.From != "" || it.Task != nil || prompts.ItemSource(it) != nil {
+			return TurnUnknown
+		}
 	}
 	return TurnInteractive
 }

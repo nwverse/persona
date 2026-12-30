@@ -9,8 +9,10 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -285,7 +287,7 @@ func TestScheduleTierRequiresAssistantLauncher(t *testing.T) {
 				t.Fatal(err)
 			}
 			send := f.lastSend(t)
-			for k, want := range map[string]any{"launcher": "traex", "model": "m-fast", "effort": "high", "permission_mode": "plan", "origin": OriginTask, "origin_known": true} {
+			for k, want := range map[string]any{"launcher": "traex", "model": "m-fast", "effort": "high", "permission_mode": "plan", "origin": conversationhistory.OriginTask, "origin_known": true} {
 				if send[k] != want {
 					t.Errorf("scheduled assistant.send %s = %v, want %v", k, send[k], want)
 				}
@@ -317,14 +319,35 @@ func TestFollowupReschedulesWithTier(t *testing.T) {
 		t.Fatalf("refused reschedule changed the task: %+v", got)
 	}
 	for _, tier := range []string{"core", ""} {
-		if _, err := withConsentApproved(t, s, func() (string, error) {
-			raw, _ := json.Marshal(map[string]string{"at": "30m", "title": task.Title, "prompt": task.Prompt, "tier": tier})
-			return s.runTool(ctx, "server", "previous", "schedule_followup", raw)
-		}); err != nil {
+		if err := update(tier); err != nil {
 			t.Fatal(err)
 		}
 		if got, _ := taskByID(s, task.ID); got.Tier != tier || !got.Enabled {
 			t.Fatalf("rescheduled follow-up: %+v", got)
 		}
 	}
+}
+
+// routineTierFixture: one computer with launchers alpha and beta, Main chat on alpha, and two profiles. Economy (in
+// use) has only core, on alpha; performance has core on beta and deep.
+func routineTierFixture(t *testing.T) (*Service, *fakeHub) {
+	t.Helper()
+	f := newFakeHub().withMachine()
+	f.ownModels = true
+	f.launcherList = []proto.Launcher{{Name: "alpha", Source: "zshrc", Agent: "claude"}, {Name: "beta", Source: "zshrc", Agent: "claude"}}
+	s := newTestService(t, f)
+	setTasks(s)
+	efforts := []string{"low", "medium", "high", "xhigh", "max"}
+	f.answerNode(assistantwire.DeviceLaunchersModels, func(string, json.RawMessage) (any, error) {
+		return proto.LauncherModels{Agent: "claude", Models: []proto.AgentModel{
+			{ID: "default", Resolved: "m-default", Default: true, Efforts: efforts},
+			{ID: "m-fast", Efforts: efforts},
+			{ID: "m-deep", Efforts: efforts},
+		}}, nil
+	})
+	setModel(t, s, "assistant", ModelBinding{Provider: "launcher.alpha", Model: "m-fast", Effort: "low"})
+	putTierProfiles(t, s, "economy",
+		map[string]models.ModelTier{"core": {Launcher: "alpha", Model: "m-fast", Effort: "medium"}},
+		map[string]models.ModelTier{"core": {Launcher: "beta", Model: "m-deep", Effort: "high"}, "deep": {Launcher: "beta", Effort: "xhigh"}})
+	return s, f
 }

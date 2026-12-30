@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -34,7 +35,7 @@ func TestLarkLiteralPrefixPermissionModes(t *testing.T) {
 			cwd := t.TempDir()
 			n.setPolicy(olCfg(), time.Now().Add(time.Hour))
 			n.editPolicy(func(c *proto.AssistantLark) { c.Gates = []proto.CommandGate{exampleGate("")} })
-			n.processes.Register(testThread, "", &assistantProc{id: testThread, agent: "claude", origin: tc.origin, cwd: cwd, exited: make(chan struct{})})
+			n.processes.Register(testThread, "", testProc(agentexec.ProcessStart{ID: testThread, Agent: "claude", Origin: tc.origin, Cwd: cwd}))
 			n.persistModes(testThread, tc.mode, "")
 			if tc.health {
 				n.gates().markSpace(testThread)
@@ -76,7 +77,7 @@ func TestLarkLiteralConcatSubshellPermissionModes(t *testing.T) {
 			cwd := t.TempDir()
 			n.setPolicy(olCfg(), time.Now().Add(time.Hour))
 			n.editPolicy(func(c *proto.AssistantLark) { c.Gates = []proto.CommandGate{exampleGate("")} })
-			n.processes.Register(testThread, "", &assistantProc{id: testThread, agent: "claude", origin: tc.origin, cwd: cwd, exited: make(chan struct{})})
+			n.processes.Register(testThread, "", testProc(agentexec.ProcessStart{ID: testThread, Agent: "claude", Origin: tc.origin, Cwd: cwd}))
 			n.persistModes(testThread, tc.mode, "")
 			if tc.health {
 				n.gates().markSpace(testThread)
@@ -93,7 +94,7 @@ func TestLarkLiteralConcatSubshellPermissionModes(t *testing.T) {
 
 // A literal stdout/stderr file redirect changes no shell variable, so a proven command prefix survives it (#21575).
 // Dynamic, relative or special targets, descriptor variables, input and here-documents, and any binding the write
-// may replace keep clearing bindings; writes later executed stay visible to larkTextRuns.
+// may replace keep clearing bindings; writes later executed stay visible to LarkTextRuns.
 
 func TestLarkLiteralFileOutputPermissionModes(t *testing.T) {
 	const read = "REQUEST=/tmp/example/scripts/ex.sh\n$REQUEST GET /health > /tmp/example/health.json; $REQUEST GET /health"
@@ -121,7 +122,7 @@ func TestLarkLiteralFileOutputPermissionModes(t *testing.T) {
 			cwd := t.TempDir()
 			n.setPolicy(olCfg(), time.Now().Add(time.Hour))
 			n.editPolicy(func(c *proto.AssistantLark) { c.Gates = []proto.CommandGate{exampleGate("")} })
-			n.processes.Register(testThread, "", &assistantProc{id: testThread, agent: "claude", origin: tc.origin, cwd: cwd, exited: make(chan struct{})})
+			n.processes.Register(testThread, "", testProc(agentexec.ProcessStart{ID: testThread, Agent: "claude", Origin: tc.origin, Cwd: cwd}))
 			n.persistModes(testThread, tc.mode, "")
 			if tc.health {
 				n.gates().markSpace(testThread)

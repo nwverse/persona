@@ -9,15 +9,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistant/archiveread"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
-
-func archiveTool(t *testing.T, ft *fleetTest, name string, args map[string]any) (string, error) {
-	t.Helper()
-	return runJSON(t, ft.s, "conv1", name, args)
-}
 
 func blockedDiscoveredCodex(row *proto.Session) {
 	row.Agent, row.SessionID, row.PaneID = "codex", "external-thread", ""
@@ -25,6 +19,11 @@ func blockedDiscoveredCodex(row *proto.Session) {
 	row.SourceKind, row.SourceInstanceID = "codex_app_server", "discovered-1234"
 	row.Status, row.State = proto.StatusBlocked, proto.StateNeedsYou
 	row.Capabilities = &proto.SessionCapabilities{Read: true}
+}
+
+func archiveTool(t *testing.T, ft *fleetTest, name string, args map[string]any) (string, error) {
+	t.Helper()
+	return runJSON(t, ft.s, "conv1", name, args)
 }
 
 func TestAgentArchiveReadOnlyDiscoveredCodex(t *testing.T) {
@@ -104,34 +103,6 @@ func TestAgentArchiveDiscoveredCodexCloseRefused(t *testing.T) {
 	}
 }
 
-func TestAgentArchiveDiscoveredCodexGuards(t *testing.T) {
-	for name, edit := range map[string]func(*proto.Session){
-		"queued":     func(row *proto.Session) { row.Queued = []string{"Stop"} },
-		"pane":       func(row *proto.Session) { row.PaneID = "w1:p1" },
-		"ordinary":   func(row *proto.Session) { row.SourceInstanceID = "managed" },
-		"history":    func(row *proto.Session) { row.SourceKind = "codex_history" },
-		"unknown":    func(row *proto.Session) { row.Capabilities = nil },
-		"send":       func(row *proto.Session) { row.Capabilities.Send = true },
-		"interrupt":  func(row *proto.Session) { row.Capabilities.Interrupt = true },
-		"approve":    func(row *proto.Session) { row.Capabilities.Approve = true },
-		"answer":     func(row *proto.Session) { row.Capabilities.AnswerQuestions = true },
-		"terminal":   func(row *proto.Session) { row.Capabilities.Terminal = true },
-		"attach":     func(row *proto.Session) { row.Capabilities.Attach = true },
-		"close":      func(row *proto.Session) { row.Capabilities.Close = proto.Bool(true) },
-		"pending":    func(row *proto.Session) { row.PendingInteractions = 1 },
-		"background": func(row *proto.Session) { row.BackgroundWorking = true },
-	} {
-		t.Run(name, func(t *testing.T) {
-			var row proto.Session
-			blockedDiscoveredCodex(&row)
-			edit(&row)
-			if !archiveread.ArchiveBusy(row) {
-				t.Fatal("blocked session lost archive protection")
-			}
-		})
-	}
-}
-
 // agent_archive / agent_unarchive: the apps' reversible archive, without a card; agents_list leaves archived ones out
 // unless asked for them; already archived / not archived change nothing; unknown sessions and Persona's own
 // conversations are refused.
@@ -178,7 +149,7 @@ func TestAgentArchiveTool(t *testing.T) {
 		t.Fatalf("unknown session: %v", err)
 	}
 	machine, _ := ft.s.fleetMachine("mac")
-	conv := proto.Session{SessionID: "persona-conv", Agent: "claude", Cwd: machine.assistantCwd(), Status: proto.StatusIdle,
+	conv := proto.Session{SessionID: "persona-conv", Agent: "claude", Cwd: machine.AssistantCwd(), Status: proto.StatusIdle,
 		UpdatedAt: time.Now().Add(-time.Hour)}
 	ft.d.setSessions("mac", []proto.Session{row, conv})
 	if _, err := archiveTool(t, ft, "agent_archive", map[string]any{"machine": "mac", "session_id": conv.SessionID}); err == nil ||

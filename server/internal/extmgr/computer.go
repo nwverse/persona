@@ -18,7 +18,6 @@ import (
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/devicecontrol"
-	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/lcuconfirm"
 	"github.com/nwverse/persona/server/internal/mcpwait"
@@ -28,63 +27,6 @@ import (
 )
 
 const cuaExtensionID = "cua"
-
-// cuaConfigSchema is the settings form's canonical (English) schema, preserving the field order of the previous
-// Chinese form; cuaTranslations supplies the zh-Hans/ja field titles, descriptions, confirmations and choice labels
-// through the extension L10n mechanism (the zh-Hans text is the original wording).
-func cuaConfigSchema() json.RawMessage {
-	ct := func(key string) string { return i18n.T(i18n.En, "hub-computer.cfg_"+key) }
-	q := jsonString
-	return json.RawMessage(`{"type":"object","properties":{` +
-		`"machines":{"type":"array","title":` + q(ct("machines_title")) + `,"description":` + q(ct("machines_description")) + `,"items":{"type":"string","format":"machine","x-os":["darwin"]},"uniqueItems":true},` +
-		`"backend":{"type":"string","title":` + q(ct("backend_title")) + `,"description":` + q(ct("backend_description")) + `,"oneOf":[{"const":"cua","title":` + q(ct("backend_choice_cua")) + `},{"const":"lcu","title":` + q(ct("backend_choice_lcu")) + `},{"const":"auto","title":` + q(ct("backend_choice_auto")) + `}],"default":"cua"},` +
-		`"confirm":{"type":"boolean","title":` + q(ct("confirm_title")) + `,"description":` + q(ct("confirm_description")) + `,"default":false},` +
-		`"app_approval":{"type":"boolean","title":` + q(ct("app_approval_title")) + `,"description":` + q(ct("app_approval_description")) + `,"default":true},` +
-		`"no_auto_lock":{"type":"array","title":` + q(ct("no_auto_lock_title")) + `,"description":` + q(ct("no_auto_lock_description")) + `,"items":{"type":"string","format":"machine","x-os":["darwin"]},"uniqueItems":true,"x-confirm":` + q(ct("no_auto_lock_confirm")) + `},` +
-		`"screen_x264":{"type":"array","title":` + q(ct("screen_x264_title")) + `,"description":` + q(ct("screen_x264_description")) + `,"items":{"type":"string","format":"machine","x-os":["darwin"]},"uniqueItems":true,"x-confirm":` + q(ct("screen_x264_confirm")) + `},` +
-		`"keep_awake":{"type":"boolean","title":` + q(ct("keep_awake_title")) + `,"description":` + q(ct("keep_awake_description")) + `,"default":true},` +
-		`"click_sound":{"type":"string","title":` + q(ct("click_sound_title")) + `,"description":` + q(ct("click_sound_description")) + `,"oneOf":[{"const":"none","title":` + q(ct("click_sound_choice_none")) + `},{"const":"foreground","title":` + q(ct("click_sound_choice_foreground")) + `},{"const":"all","title":` + q(ct("click_sound_choice_all")) + `}],"default":"none"},` +
-		`"show_cursor":{"type":"boolean","title":` + q(ct("show_cursor_title")) + `,"description":` + q(ct("show_cursor_description")) + `,"default":true}` +
-		`}}`)
-}
-
-// cuaManifest is the built-in Computer use extension's manifest in English; cuaTranslations carries its name and
-// description in the other languages (a built-in has no package l10n/ files, as for iphone and volc). The Chinese
-// text stays the zh-Hans translation, so a Simplified Chinese UI is unchanged.
-func cuaManifest(h *Manager) *extension.Manifest {
-	items, _ := json.Marshal([]extension.ComputerItem{{ID: cuaExtensionID, Name: "Cua Driver"}})
-	return &extension.Manifest{ManifestVersion: extension.ManifestVersion, ID: cuaExtensionID,
-		Name:        i18n.T(i18n.En, "hub-computer.manifest_name"),
-		Version:     h.version,
-		Description: i18n.T(i18n.En, "hub-computer.manifest_description"),
-		Homepage:    "https://github.com/trycua/cua", Contributes: map[string]json.RawMessage{"computer": items},
-		Configuration: cuaConfigSchema(), Node: builtinNode("machines")}
-}
-
-// cuaTranslations are the manifest's name, description and settings-form text in every language but English.
-func cuaTranslations() extension.Translations {
-	out := extension.Translations{}
-	for _, l := range []i18n.Lang{i18n.ZhHans, i18n.Ja} {
-		t := func(key string) string { return i18n.T(l, "hub-computer."+key) }
-		ct := func(key string) string { return i18n.T(l, "hub-computer.cfg_"+key) }
-		out[l] = &extension.Translation{
-			Name:        t("manifest_name"),
-			Description: t("manifest_description"),
-			Configuration: map[string]*extension.FieldText{
-				"machines":     {Title: ct("machines_title"), Description: ct("machines_description")},
-				"backend":      {Title: ct("backend_title"), Description: ct("backend_description"), Choices: map[string]string{"cua": ct("backend_choice_cua"), "lcu": ct("backend_choice_lcu"), "auto": ct("backend_choice_auto")}},
-				"confirm":      {Title: ct("confirm_title"), Description: ct("confirm_description")},
-				"app_approval": {Title: ct("app_approval_title"), Description: ct("app_approval_description")},
-				"no_auto_lock": {Title: ct("no_auto_lock_title"), Description: ct("no_auto_lock_description"), Confirm: ct("no_auto_lock_confirm")},
-				"screen_x264":  {Title: ct("screen_x264_title"), Description: ct("screen_x264_description"), Confirm: ct("screen_x264_confirm")},
-				"keep_awake":   {Title: ct("keep_awake_title"), Description: ct("keep_awake_description")},
-				"click_sound":  {Title: ct("click_sound_title"), Description: ct("click_sound_description"), Choices: map[string]string{"none": ct("click_sound_choice_none"), "foreground": ct("click_sound_choice_foreground"), "all": ct("click_sound_choice_all")}},
-				"show_cursor":  {Title: ct("show_cursor_title"), Description: ct("show_cursor_description")},
-			},
-		}
-	}
-	return out
-}
 
 // cuaSettings is the plugin's state: On when it is on, then the machines it is on for and whether to ask first.
 type cuaSettings struct {
@@ -130,17 +72,8 @@ func (h *Manager) cua() cuaSettings { return h.machineExtension(cuaExtensionID) 
 
 // machineExtension is a built-in plugin that is turned on per Mac (cua, ego): on or not, its Macs, whether to ask first.
 func (h *Manager) machineExtension(id string) cuaSettings {
-	if h.extensions == nil || h.extensions.reg == nil {
-		return cuaSettings{}
-	}
-	// A snapshot, not the registry's shared *Extension: SetEnabled and SetConfig write its record under the
-	// registry lock while tells and refreshes read it here.
-	p := h.extensions.reg.Snapshot(id)
-	if p == nil || !p.Record.Enabled {
-		return cuaSettings{}
-	}
-	s := cuaSettings{On: true}
-	_ = json.Unmarshal(h.extensions.reg.Config(p), &s)
+	var s cuaSettings
+	s.On = h.deviceSettings(id).read(&s)
 	return s
 }
 
@@ -264,56 +197,26 @@ func (h *Manager) putComputer(w http.ResponseWriter, r *http.Request, m *Machine
 		return
 	}
 	if in.Enabled != nil {
-		if err := h.setExtensionMachine(r.Context(), cuaExtensionID, m.cfg.ID, *in.Enabled); err != nil {
+		if err := h.deviceSettings(cuaExtensionID).put(r.Context(), "machines", m.cfg.ID, *in.Enabled); err != nil {
 			writeErr(w, http.StatusInternalServerError, err)
 			return
 		}
 	}
 	if in.NoAutoLock != nil {
-		if err := h.setExtensionList(r.Context(), cuaExtensionID, "no_auto_lock", m.cfg.ID, *in.NoAutoLock); err != nil {
+		if err := h.deviceSettings(cuaExtensionID).put(r.Context(), "no_auto_lock", m.cfg.ID, *in.NoAutoLock); err != nil {
 			writeErr(w, http.StatusInternalServerError, err)
 			return
 		}
 		h.logf("[%s] no auto lock %v", m.cfg.ID, *in.NoAutoLock)
 	}
 	if in.ScreenX264 != nil {
-		if err := h.setExtensionList(r.Context(), cuaExtensionID, "screen_x264", m.cfg.ID, *in.ScreenX264); err != nil {
+		if err := h.deviceSettings(cuaExtensionID).put(r.Context(), "screen_x264", m.cfg.ID, *in.ScreenX264); err != nil {
 			writeErr(w, http.StatusInternalServerError, err)
 			return
 		}
 		h.logf("[%s] live screen x264 %v", m.cfg.ID, *in.ScreenX264)
 	}
 	writeJSON(w, i18n.ComputerStatus(h.requestLang(r), h.refreshComputer(r.Context(), m)))
-}
-
-// setExtensionMachine turns a per-Mac plugin on or off for a machine: its config's machines (the machine page's switch,
-// the same as the plugin page's).
-func (h *Manager) setExtensionMachine(ctx context.Context, extension, machine string, on bool) error {
-	return h.setExtensionList(ctx, extension, "machines", machine, on)
-}
-
-// setExtensionList puts machine in, or takes it out of, the plugin's machine list key.
-func (h *Manager) setExtensionList(ctx context.Context, extension, key, machine string, on bool) error {
-	reg := h.extensions.reg
-	p := reg.Snapshot(extension)
-	if p == nil {
-		return i18n.ErrEnglish("hub-computer.err_no_extension", i18n.Args{"extension": extension})
-	}
-	cfg := map[string]any{}
-	saved, revision := reg.ConfigSnapshot(p)
-	_ = json.Unmarshal(p.Schema.Effective(saved), &cfg)
-	var list []string
-	if raw, err := json.Marshal(cfg[key]); err == nil {
-		_ = json.Unmarshal(raw, &list)
-	}
-	list = slices.DeleteFunc(list, func(id string) bool { return id == machine })
-	if on {
-		list = append(list, machine)
-	}
-	cfg[key] = list
-	raw, _ := json.Marshal(cfg)
-	_, err := reg.SaveConfig(ctx, extension, raw, "app", true, revision)
-	return err
 }
 
 // postComputerJob: POST /api/v1/machines/{mid}/computer/{install|grant|cancel}, the machine page's "Install Cua
@@ -439,6 +342,7 @@ func (h *Manager) callComputerToolFrom(ctx context.Context, callerMachine, sessi
 	if err != nil {
 		return proto.TextResult(err.Error(), true)
 	}
+	var reads *screenReads      // what this call read of the screen is read once (computer_reads.go)
 	if name == "computer_run" { // a fill's references: computer_secrets.go
 		if a.Script != "" && len(h.scriptSecretRefs(a.Script)) > 0 {
 			return proto.TextResult(`Nothing was filled: a script cannot take secret references; give steps, with {"secret": "op://…"} in a type_text or set_value step`, true)
@@ -455,6 +359,8 @@ func (h *Manager) callComputerToolFrom(ctx context.Context, callerMachine, sessi
 			return h.callComputerWithSecrets(ctx, m, sessionID, computerFillCall{app: a.App, pid: a.PID, win: a.WindowID,
 				steps: a.Steps, observe: a.Observe, delay: b.Delay}, refs)
 		}
+		reads = newScreenReads(h, m)
+		ctx = reads.with(ctx)
 	}
 	session := cuaConversationLabel(sessionID)
 	lcu := h.callBackend(m) == "lcu"
@@ -583,6 +489,7 @@ func (h *Manager) callComputerToolFrom(ctx context.Context, callerMachine, sessi
 		return declined(computerLogWhat(tool, a.Script, a.Steps), r)
 	}
 	if asked || h.cua().Confirm { // a card may have waited minutes: look again
+		reads.newEpoch() // at the Mac as it is now, not as it was before the card
 		if v := guard(tool, in); v.Why != "" {
 			return refuse(v)
 		}
@@ -599,9 +506,11 @@ func (h *Manager) callComputerToolFrom(ctx context.Context, callerMachine, sessi
 	}
 
 	if !lcu && tool == "run_steps" && unnamedSteps(a.App, a.Steps) && !lastLook.CanBatch(a.Steps) {
-		res, stopped, err = h.runStepsOneByOne(ctx, m, session, sessionID, a.Steps, a.Observe, callMore, func(step json.RawMessage) protectedapps.Verdict {
+		oneByOne := func(step json.RawMessage) protectedapps.Verdict {
+			reads.newEpoch() // the step before it ran: the screen may have changed
 			return guard("run_steps", map[string]any{"steps": []json.RawMessage{step}})
-		})
+		}
+		res, stopped, err = h.runStepsOneByOne(ctx, m, session, sessionID, a.Steps, a.Observe, callMore, oneByOne)
 	} else {
 		res, err = h.computerCallMore(ctx, m, session, sessionID, tool, in, callMore)
 	}

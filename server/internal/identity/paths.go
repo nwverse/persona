@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"maps"
 	"os"
+	"path"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -52,6 +53,18 @@ func DataDir(home string) string {
 		return root
 	}
 	return defaultDataDir(home)
+}
+
+// StateDirOn returns name under a machine's reported data directory, or its default ~/.persona.
+// An empty home means the machine has not reported a usable layout yet.
+func StateDirOn(home, dataDir, name string) string {
+	if home == "" {
+		return ""
+	}
+	if dataDir != "" {
+		return path.Join(dataDir, name)
+	}
+	return path.Join(home, ".persona", name)
 }
 
 // MacServiceDataDir resolves PERSONA_HOME for --mac-service using the precedence:
@@ -137,7 +150,17 @@ func PrepareHome(home string) (string, error) {
 }
 
 func SocketDir(home string) string {
-	return DataDir(home)
+	return SocketDirForData(home, DataDir(home))
+}
+
+// SocketDirForData is SocketDir when the data directory is known. A custom PERSONA_HOME stays
+// where it is; only a default state directory may leave a filesystem that rejects Unix sockets.
+func SocketDirForData(home, dir string) string {
+	// Generated hooks repeat PERSONA_HOME even for the default store.
+	if dir != filepath.Join(home, ".persona") && dir != filepath.Join(home, compat.StateDir) {
+		return dir
+	}
+	return HarmonySocketDir("persona", dir, nil)
 }
 
 func AssistantDir(home string) string {

@@ -1,6 +1,7 @@
 package node
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -170,13 +171,7 @@ func (n *Node) renameSession(ctx context.Context, id string, tab, title *string)
 		return err
 	}
 	// Persona's carried title is also the fallback while the runtime's own title is catching up.
-	n.state.update(id, func(st *sessionState) bool {
-		if st.InheritedTitle == "" || st.InheritedTitle == t {
-			return false
-		}
-		st.InheritedTitle = t
-		return true
-	})
+	n.state.followRename(id, t)
 	return nil
 }
 
@@ -185,7 +180,7 @@ func (n *Node) renameNativeTitle(ctx context.Context, id, title string, a host.A
 		if server := n.codexArchiveServer(id, home); server != nil {
 			call, cancel := context.WithTimeout(ctx, 30*time.Second)
 			defer cancel()
-			return server.wire.call(call, "thread/name/set", map[string]any{"threadId": thread, "name": title}, nil)
+			return server.wire.Call(call, "thread/name/set", map[string]any{"threadId": thread, "name": title}, nil)
 		}
 		if !live {
 			return fmt.Errorf("%w: connect this Codex session before renaming it", host.ErrUnsupported)
@@ -193,11 +188,12 @@ func (n *Node) renameNativeTitle(ctx context.Context, id, title string, a host.A
 	}
 	if a.Agent == agyAgent {
 		conversation := n.agyConversation(id, a.PaneID)
-		h := n.runtimes.agyPaneRenameConn(conversation, n.agyRootKnownFor(conversation), n.agyDataRoot())
+		rootDir := n.agyRootKnownFor(conversation)
+		h := n.runtimes.agyPaneRenameConn(conversation, rootDir, n.agyDataRoot())
 		if h == nil || h.peer == nil {
 			return fmt.Errorf("%w: Antigravity rename requires a linked conversation and companion", host.ErrUnsupported)
 		}
-		runtimeID := agyAgent + "-" + conversation
+		runtimeID := cmp.Or(n.agyPrefixForRoot(rootDir), agyAgent+"-") + conversation
 		callCtx, cancel := context.WithTimeout(ctx, runtimeCallTimeout)
 		defer cancel()
 		var out json.RawMessage
@@ -288,10 +284,8 @@ func (n *Node) retitle(id, title string) error {
 	if p := n.transcriptPath(id); p != "" {
 		return appendCustomTitle(p, id, title)
 	}
-	n.mu.Lock()
-	proc := n.processes.Session(id)
-	n.mu.Unlock()
-	if proc == nil {
+	ref, ok := n.Assistants().Current(id)
+	if !ok {
 		return fmt.Errorf("transcript for session %s not found", id)
 	}
 	s.mu.Lock()
@@ -300,7 +294,7 @@ func (n *Node) retitle(id, title string) error {
 	}
 	s.titles[id] = title
 	s.mu.Unlock()
-	go n.titleWhenWritten(id, proc.exited)
+	go n.titleWhenWritten(id, ref.ExitSignal())
 	return nil
 }
 

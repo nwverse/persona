@@ -483,7 +483,7 @@ test('Wave 73: HomeShortcuts meetings routing, secret rejection & NativeFormSync
     personaWidgetDest: 'meetings',
     meetingId: '{"password":"secretValue123"}'
   });
-  assert.equal(badRoute.meetingId, '');
+  assert.equal(badRoute, undefined, 'meeting identifiers require a profile before any fallback');
   const badScopeRoute = parseHomeLaunchWant('', {
     personaWidgetDest: 'meetings',
     meetingId: 'mtg-42',
@@ -597,7 +597,10 @@ test('Wave 73: form_config.json 2*2 AgentsPulse, 4-locale i18n parity & UI gover
   // ClientModel.updateWidgetMeetings enforces required sourceScope & monotonic epoch (A->B and A->B->A)
   const clientSrc = readText('ets/models/ClientModel.ets');
   assert.match(clientSrc, /if \(sourceScope !== currentScope \|\| sourceEpoch !== this\.widgetMeetingsEpoch\) return;/);
-  assert.equal((clientSrc.match(/this\.resetWidgetMeetings\(\)/g) || []).length, 4);
+  const connectionSrc = readText('ets/models/ClientConnectionController.ets');
+  const demo = clientSrc.match(/  private async activateDemo\(\): Promise<void> \{[\s\S]*?\n  \}/)[0];
+  assert.equal((demo.match(/this\.resetWidgetMeetings\(\)/g) || []).length, 1);
+  assert.equal((connectionSrc.match(/this\.host\.resetWidgetMeetings\(\)/g) || []).length, 3);
   const overviewSrc = readText('ets/models/OverviewModel.ets');
   assert.match(overviewSrc, /client\.updateWidgetMeetings\(projectedMeetings, requestWidgetScope, requestWidgetEpoch\)/);
 });
@@ -608,8 +611,9 @@ test('Wave 73: runtime async meeting race, dispatchXiaoYiRoute owner-scoping & A
   // 1. Runtime execution of real ClientModel widget-meeting owner/epoch methods
   const clientSrc = readText('ets/models/ClientModel.ets');
   const mStart = clientSrc.indexOf('  widgetMeetings: Object[] = [];');
-  const mEnd = clientSrc.indexOf('  private generation: number = 0;', mStart);
-  assert.ok(mStart > 0 && mEnd > mStart);
+  const updateStart = clientSrc.indexOf('  updateWidgetMeetings(', mStart);
+  const mEnd = clientSrc.indexOf('\n  }', updateStart) + 4;
+  assert.ok(mStart > 0 && updateStart > mStart && mEnd > updateStart);
   let syncCalls = 0;
   const Harness = new Function('scheduleWidgetSnapshotSync', stripTypeScriptTypes(
     `class Harness {\n  detached = false;\n  demo = false;\n  profile = { id: 'hub-a', manager: 'mgr-1' };\n  context = {};\n${clientSrc.slice(mStart, mEnd)}\n}`,
@@ -686,12 +690,14 @@ test('Wave 73: runtime async meeting race, dispatchXiaoYiRoute owner-scoping & A
   assert.ok(dStart > 0 && dEnd > dStart);
   const wireMock = {
     parse: (raw) => JSON.parse(raw),
+    bool: (obj, key) => obj[key] === true,
+    payload: (keys, values) => Object.fromEntries(keys.map((k, i) => [k, values[i]])),
     text: (obj, key) => (typeof obj[key] === 'string' ? obj[key] : '')
   };
   const dispatchFn = new Function(
     'Wire', 'deviceFeatures', 'formatSharedDraftText', 'tr',
     stripTypeScriptTypes(rhSrc.slice(dStart, dEnd).replace(/^export\s+/, ''), { mode: 'strip' }) + '\nreturn dispatchXiaoYiRoute;'
-  )(wireMock, { canStartVoice: () => true, voiceCallsOffer: false }, () => '', (k) => k);
+  )(wireMock, { canStartVoice: () => true }, () => '', (k) => k);
 
   const runDispatch = async (routeObj, currentProfile, switchOk) => {
     const spaces = [];
@@ -702,7 +708,12 @@ test('Wave 73: runtime async meeting race, dispatchXiaoYiRoute owner-scoping & A
         pendingXiaoYiRoute: encodeHomeShortcutRoute(routeObj),
         profile: currentProfile,
         scope: () => `${currentProfile.id}:${currentProfile.manager}`,
-        prepareShareHandoffTarget: async (p, m) => { switchCalls.push([p, m]); return switchOk; }
+        openNotification: async target => switchCalls.push([target.profile, target.manager]),
+        prepareShareHandoffTarget: async (p, m) => {
+          switchCalls.push([p, m]);
+          if (switchOk) host.model.profile = { id: p, manager: m || currentProfile.manager };
+          return switchOk;
+        }
       },
       navigationRestoredScope: `${currentProfile.id}:${currentProfile.manager}`,
       closeOverlays: () => {},
@@ -712,7 +723,6 @@ test('Wave 73: runtime async meeting race, dispatchXiaoYiRoute owner-scoping & A
       newConversation: () => {},
       routeOverview: () => {},
       openLinkedResource: () => {},
-      openSpeechSetup: () => {},
       openSettings: () => {},
       openPhoneSettingsPage: () => {},
       openInboxHistory: () => {},
@@ -754,6 +764,18 @@ test('Wave 73: runtime async meeting race, dispatchXiaoYiRoute owner-scoping & A
   assert.deepEqual(crossAccepted.switchCalls, [['hub-a', 'mgr-1']]);
   assert.deepEqual(crossAccepted.spaces, ['recordings']);
 
+  const defaultSession = parseHomeLaunchWant('', { personaWidgetDest: 'session', profile: 'hub-a', machine: 'm', session: 's' });
+  const session = await runDispatch(defaultSession, { id: 'hub-a', manager: 'named' }, true);
+  assert.deepEqual(session.switchCalls, [['hub-a', '']], 'the session handoff must not inherit the active manager');
+  const defaultMeeting = parseHomeLaunchWant('', { personaWidgetDest: 'meetings', profile: 'hub-a', meetingId: 'mtg' });
+  const wrongManager = await runDispatch(defaultMeeting, { id: 'hub-a', manager: 'named' }, true);
+  assert.deepEqual(wrongManager.spaces, [], 'a successful handoff must still match the exact manager');
+  const scopedAgents = parseHomeLaunchWant('', { personaWidgetDest: 'agents', profile: 'hub-a' });
+  const otherManager = await runDispatch(scopedAgents, { id: 'hub-a', manager: 'named' }, true);
+  assert.deepEqual(otherManager.spaces, []);
+  const defaultManager = await runDispatch(scopedAgents, { id: 'hub-a', manager: '' }, true);
+  assert.deepEqual(defaultManager.spaces, ['agents']);
+
   // 3. Runtime execution of AgentsPulseWidget openAgents/openTopAgent 4-case routing
   const apSrc = readText('ets/widget/pages/AgentsPulseWidget.ets');
   const aStart = apSrc.indexOf('  private openAgents(): void {');
@@ -761,22 +783,55 @@ test('Wave 73: runtime async meeting race, dispatchXiaoYiRoute owner-scoping & A
   assert.ok(aStart > 0 && aEnd > aStart);
   const posted = [];
   const postCardAction = (_self, action) => posted.push(action);
+  const { widgetRouteParams } = await import('../entry/src/main/ets/core/CardRoutes.ts');
   const makeAp = (props) => new Function(
+    'widgetRouteParams',
     'postCardAction',
     stripTypeScriptTypes(
       `class Ap {\n${apSrc.slice(aStart, aEnd)}\n}`,
       { mode: 'strip' }
     ) + '\nreturn Ap;'
-  )(postCardAction);
+  )(widgetRouteParams, postCardAction);
   const runAp = (props) => {
     posted.length = 0;
     const Ap = makeAp(props);
     const inst = Object.assign(new Ap(), props);
     inst.openTopAgent();
-    return posted[0]?.params;
+    const route = parseHomeLaunchWant('', posted[0]?.params);
+    assert.equal(route?.profile, props.topAgentProfile);
+    assert.equal(route?.manager, props.topAgentManager);
+    return route.dest === 'session' ? { personaWidgetDest: route.dest, machine: route.machine,
+      session: route.session, profile: route.profile, manager: route.manager } : { personaWidgetDest: route.dest };
   };
   assert.deepEqual(runAp({ swarmActiveCount: 0, swarmMachine: '', swarmSession: '', topAgentMachine: 'mac-t', topAgentSession: 'ses-t', topAgentProfile: 'hub-a', topAgentManager: 'mgr-1' }), { personaWidgetDest: 'session', machine: 'mac-t', session: 'ses-t', profile: 'hub-a', manager: 'mgr-1' });
   assert.deepEqual(runAp({ swarmActiveCount: 1, swarmMachine: 'mac-s', swarmSession: 'ses-s', topAgentMachine: 'mac-t', topAgentSession: 'ses-t', topAgentProfile: 'hub-a', topAgentManager: 'mgr-1' }), { personaWidgetDest: 'session', machine: 'mac-s', session: 'ses-s', profile: 'hub-a', manager: 'mgr-1' });
   assert.deepEqual(runAp({ swarmActiveCount: 1, swarmMachine: '', swarmSession: '', topAgentMachine: 'other-m', topAgentSession: 'other-s', topAgentProfile: 'hub-a', topAgentManager: 'mgr-1' }), { personaWidgetDest: 'agents' });
   assert.deepEqual(runAp({ swarmActiveCount: 2, swarmMachine: 'mac-s', swarmSession: 'ses-s', topAgentMachine: 'other-m', topAgentSession: 'other-s', topAgentProfile: 'hub-a', topAgentManager: 'mgr-1' }), { personaWidgetDest: 'agents' });
+});
+
+test('applyOptimisticTodoToggle preserves upcomingMeetings so widgets roll over after the active meeting ends', () => {
+  const now = 1_760_000_000_000;
+  const snap = buildWidgetCardsSnapshot({
+    profileId: 'hub-1',
+    managerId: 'mgr-1',
+    todos: [{ id: 't-1', title: 'Ship patch', done: false, urgent: true, dueDate: '', dueAt: '', stage: 'todo', state: 'open' }],
+    meetings: [
+      { id: 'm-1', title: 'Morning Standup', provider: 'Zoom', startMs: now, endMs: now + 1_800_000, allDay: false, autoJoinEnabled: true, isPrivate: false },
+      { id: 'm-2', title: 'Design Review', provider: 'Meet', startMs: now + 3_600_000, endMs: now + 5_400_000, allDay: false, autoJoinEnabled: false, isPrivate: false }
+    ],
+    nowMs: now
+  });
+  assert.equal(snap.nextMeetingId, 'm-1');
+  assert.equal(snap.upcomingMeetings?.length, 2);
+
+  const toggled = applyOptimisticTodoToggle(snap, [], 't-1', now + 5_000);
+  assert.equal(toggled.changed, true);
+  assert.equal(toggled.snapshot.upcomingMeetings?.length, 2, 'upcomingMeetings queue must survive optimistic todo toggle');
+
+  // After persisting and reloading (as PersonaFormAbility does), rollover past m-1 end must surface m-2.
+  const persisted = parseWidgetCardsSnapshot(serializeWidgetCardsSnapshot(toggled.snapshot));
+  const afterFirstEnds = reconcileWidgetMeetingAtTime(persisted, now + 2_000_000);
+  assert.equal(afterFirstEnds.nextMeetingId, 'm-2');
+  assert.equal(afterFirstEnds.nextMeetingTitle, 'Design Review');
+  assert.equal(afterFirstEnds.nextMeetingPhase, 'upcoming');
 });

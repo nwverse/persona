@@ -10,6 +10,15 @@ const read = (file: string) => readFileSync(new URL(file, import.meta.url), "utf
 const valueImport = (module: string) => new RegExp(`^import\\s+(?!type\\b)[^;]*from\\s+["'][./]*(?:lib/|views/|ui/)?${module}["']`, "m");
 
 describe("first-screen code loaded on demand", () => {
+  it("keeps palette commands behind the overlay while the shell can open it immediately", () => {
+    for (const file of ["../App.tsx", "../views/AgentsPage.tsx", "./use-shortcuts.ts"]) {
+      expect(read(file), file).toMatch(valueImport("palette-state"));
+      expect(read(file), file).not.toMatch(valueImport("palette"));
+    }
+    expect(read("./palette-state.ts")).not.toMatch(valueImport("palette"));
+    expect(read("../views/shell/overlays/Palette.tsx")).toMatch(valueImport("palette"));
+  });
+
   it("keeps selection tools and side questions behind their loaders", () => {
     for (const file of ["../views/chat/CommentMarks.tsx", "../views/chat/CommentBarOverlay.tsx"]) {
       expect(read(file), file).not.toMatch(valueImport("CommentBar"));
@@ -48,11 +57,41 @@ describe("first-screen code loaded on demand", () => {
     expect(read("../views/ConversationRowMenu.tsx")).toMatch(valueImport("ConversationMenuItems"));
   });
 
-  it("loads every Agent and connector mark as a file of its own", () => {
-    for (const file of ["../ui/AgentMark.tsx", "../ui/BrandMark.tsx"]) {
+  it("loads every Agent, connector, and model-provider mark as a file of its own", () => {
+    for (const file of ["../ui/AgentMark.tsx", "../ui/BrandMark.tsx", "../ui/ProviderBrandMark.tsx"]) {
       const marks = [...read(file).matchAll(/from\s+"\.\/brands\/[\w-]+\.svg(\?[\w-]+)?"/g)];
       expect(marks.length, file).toBeGreaterThan(0);
       expect(marks.filter((m) => m[1] !== "?no-inline").map((m) => m[0]), file).toEqual([]);
     }
+  });
+
+  it("keeps external-review unread polling off the first screen", () => {
+    for (const file of ["../views/SidebarParts.tsx", "../views/assistant/Profile.tsx", "../sharing/review-unread-lazy.ts"]) {
+      expect(read(file), file).not.toMatch(valueImport("(?:sharing/)?review-unread"));
+      expect(read(file), file).not.toMatch(valueImport("(?:sharing/)?review-list"));
+    }
+    expect(read("../sharing/review-unread-lazy.ts")).toContain('import("./review-unread")');
+  });
+
+  it("keeps to-do write helpers and task-write-ack out of lib/todos.ts", () => {
+    const todos = read("./todos.ts");
+    for (const mod of ["task-write-ack", "task-twin", "todo-domain-wire", "domain-detail-cache", "task-conversation-memberships"]) {
+      expect(todos, mod).not.toMatch(valueImport(mod));
+    }
+  });
+
+  it("keeps opened work rows, path links, disconnect host, and split gate body off the first screen (#34740)", () => {
+    const workGroup = read("../views/chat/WorkGroup.tsx");
+    for (const mod of ["ActionRow", "WorkflowCard", "TaskCard"]) {
+      expect(workGroup, mod).not.toMatch(valueImport(mod));
+    }
+    expect(read("../views/chat/CardReplyNote.tsx")).not.toMatch(valueImport("PathLinks"));
+    expect(read("../views/chat/CardReplyNote.tsx")).toMatch(valueImport("PathTextOnDemand"));
+    expect(read("../views/AssistantSwitcher.tsx")).not.toMatch(valueImport("DisconnectBrowser"));
+    expect(read("../views/AssistantSwitcher.tsx")).toContain('import("./DisconnectBrowser")');
+    const todosGate = read("../views/TodosSplitGate.tsx");
+    expect(todosGate).not.toMatch(valueImport("TodosSplitGateBody"));
+    expect(todosGate).not.toMatch(/from\s+["']\.\.\/features\/tasks\/target-capability["']/);
+    expect(todosGate).toContain('import("./TodosSplitGateBody")');
   });
 });

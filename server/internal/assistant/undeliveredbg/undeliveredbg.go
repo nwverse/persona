@@ -14,6 +14,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -87,10 +88,51 @@ func FilterParams(raw map[string]any, maxBytes int, badReqCode string) (map[stri
 			params[k] = v
 		}
 	}
+	if rawMode, ok := raw["migrate_auth_mode"].(string); ok {
+		if mode, valid := proto.CanonicalAgyNativeAuthMode(rawMode); valid {
+			params["migrate_auth_mode"] = mode
+		}
+	}
 	if b, err := json.Marshal(params); err != nil || len(b) > maxBytes {
 		return nil, &rpc.Error{Code: badReqCode, Message: "the message is too big to keep"}
 	}
 	return params, nil
+}
+
+// IsCompactionRefusal reports whether err is a pre-delivery refusal because the target
+// conversation is currently compacting its context, returning the canonical refusal code and
+// structured busy reason to forward to assistant.keep_undelivered.
+func IsCompactionRefusal(err error) (string, assistantwire.BusyReason, bool) {
+	if err == nil {
+		return "", "", false
+	}
+	code := ErrCode(err)
+	if code == assistantwire.CodeConversationCompacting {
+		return code, "", true
+	}
+	if code == assistantwire.CodeConversationBusy && assistantwire.BusyReason(ErrReason(err)) == assistantwire.BusyReasonCompacting {
+		return code, assistantwire.BusyReasonCompacting, true
+	}
+	return "", "", false
+}
+
+// ChannelKeepParams builds the raw keepable send-params map for a channel message before
+// SendParams mutates it. Images are normalized to JSON-compatible maps so KeptMessage sees the
+// same structure both in memory and after a Postgres reload.
+func ChannelKeepParams(text, clientMsgID string, images []proto.Image) map[string]any {
+	params := map[string]any{"text": text, "client_msg_id": clientMsgID}
+	if len(images) > 0 {
+		list := make([]any, len(images))
+		for i, img := range images {
+			entry := map[string]any{"mime": img.Mime, "data": img.Data}
+			if img.OriginalPath != "" {
+				entry["original_path"] = img.OriginalPath
+			}
+			list[i] = entry
+		}
+		params["images"] = list
+	}
+	return params
 }
 
 // Reason is the localized status line for a kept message's refusal code.
@@ -240,7 +282,7 @@ func IsAuthRequiredErr(err error) bool {
 		return false
 	}
 	code := ErrCode(err)
-	if proto.IsAgySignInRefusal(code) {
+	if proto.IsAgySignInRefusal(code) || code == codeCursorSignedOut {
 		return true
 	}
 	return (code == "" || code == "internal") && IsAuthRequiredText(err.Error())
@@ -260,6 +302,17 @@ func ErrLauncher(err error, fallbacks ...string) string {
 		}
 	}
 	return proto.SignInLauncher(fallbacks...)
+}
+
+// codeCursorSignedOut is the node's refusal of a message while cursor-agent is signed out (node/agentexec/cursor).
+const codeCursorSignedOut = "cursor_acp_auth_required"
+
+// AuthRequiredErrReason is AuthRequiredReason for a refused try: Cursor's says what the send itself would have said.
+func AuthRequiredErrReason(lang i18n.Lang, err error, launcher string) string {
+	if ErrCode(err) == codeCursorSignedOut {
+		return i18n.T(lang, "rpc-errors.assistant_cursor_signed_out")
+	}
+	return AuthRequiredReason(lang, launcher)
 }
 
 // AuthRequiredReason returns the localized sign-in failure line shown on a kept message bubble, naming launcher
@@ -393,4 +446,37 @@ func HandleDelete(w http.ResponseWriter, r *http.Request, lang i18n.Lang, sid, m
 	}
 	after(context.WithoutCancel(r.Context()), machine)
 	apierr.WriteJSON(w, assistantwire.UndeliveredStopResult{OK: true})
+}
+
+// ViewActionRetryable reports whether a failed view-action send was refused before anything was typed and should stay
+// pending for retry, together with the localized waiting reason shown on the card.
+func ViewActionRetryable(lang i18n.Lang, err, errNoDevice error, errCode func(error) (string, bool), switchingReason, machineOfflineCode string, now time.Time) (bool, string) {
+	if err == nil {
+		return false, ""
+	}
+	if errors.Is(err, apierr.ErrOffline) || errors.Is(err, errNoDevice) {
+		return true, i18n.T(lang, "assistant-view_actions.waiting_machine")
+	}
+	code, coded := errCode(err)
+	if !coded {
+		return false, ""
+	}
+	switch code {
+	case assistantwire.CodeConversationBusy, "adapter_busy":
+		if ErrReason(err) == switchingReason {
+			return true, i18n.T(lang, "assistant-undelivered.switch_pending")
+		}
+		if blocker, tasks, count := ErrBackgroundTasks(err); blocker == proto.UndeliveredBlockerBackgroundTasks {
+			return true, BackgroundTasksReason(lang, tasks, count, now)
+		}
+		return true, i18n.T(lang, "assistant-undelivered.busy")
+	case assistantwire.CodeConversationCompacting:
+		return true, i18n.T(lang, "assistant-undelivered.compacting")
+	case assistantwire.CodeUndeliveredAhead:
+		return true, i18n.T(lang, "assistant-undelivered.behind")
+	case machineOfflineCode, assistantwire.CodeNoDevice, devicewire.CodeNodeReconnecting, "node_restarting", "runtime_away", "handover":
+		return true, i18n.T(lang, "assistant-view_actions.waiting_machine")
+	default:
+		return false, ""
+	}
 }

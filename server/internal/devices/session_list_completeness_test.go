@@ -121,6 +121,7 @@ func TestEarlyEventCompletenessSurvivesInitialListRevisionFence(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			d := newTestDevices(t)
+			forwarded := recordSessionEventStatuses(d)
 			var nodePeer atomic.Pointer[rpc.Peer]
 			allowInitialList := make(chan struct{})
 			firstListSeen := make(chan struct{}, 1)
@@ -166,7 +167,7 @@ func TestEarlyEventCompletenessSurvivesInitialListRevisionFence(t *testing.T) {
 				t.Fatal("initial sessions.list did not start")
 			}
 
-			payload := map[string]any{"sessions": []proto.Session{{SessionID: "early-event"}}}
+			payload := map[string]any{"sessions": []proto.Session{{SessionID: "early-event", Status: proto.StatusDone}}}
 			if tc.earlyIncomplete {
 				payload["incomplete"] = true
 			}
@@ -199,8 +200,50 @@ func TestEarlyEventCompletenessSurvivesInitialListRevisionFence(t *testing.T) {
 			if complete != tc.wantComplete {
 				t.Fatalf("snapshot complete=%v after revision-fenced initial list, want %v", complete, tc.wantComplete)
 			}
+			if tc.wantComplete {
+				eventually(t, 3*time.Second, "publish the accepted early event once it becomes complete", func() bool {
+					got := forwarded()
+					return len(got) == 2 && got[0] == proto.StatusDone && got[1] == proto.StatusDone
+				})
+			} else if got := forwarded(); len(got) != 1 {
+				t.Fatalf("incomplete report repeated: %v", got)
+			}
 			if d.CurrentConnectionListComplete("box") != tc.wantComplete {
 				t.Fatalf("CurrentConnectionListComplete=%v, want %v", d.CurrentConnectionListComplete("box"), tc.wantComplete)
+			}
+		})
+	}
+}
+
+func TestSessionsChangedNullIsCompleteEmptyList(t *testing.T) {
+	d := newTestDevices(t)
+	a, b := net.Pipe()
+	t.Cleanup(func() { _ = a.Close(); _ = b.Close() })
+	peer := rpc.New("m", a)
+	m := newMachine(d, MachineConfig{ID: "box", Name: "box", Kind: "ssh"})
+	m.mu.Lock()
+	m.peer, m.online, m.initialListDone, m.sessionsListed = peer, true, true, true
+	m.mu.Unlock()
+	d.addEntry(m)
+
+	for _, tc := range []struct {
+		name     string
+		params   string
+		complete bool
+	}{
+		{name: "explicit null", params: `{"sessions":null}`, complete: true},
+		{name: "empty array", params: `{"sessions":[]}`, complete: true},
+		{name: "missing member", params: `{}`, complete: false},
+		{name: "null marked incomplete", params: `{"sessions":null,"incomplete":true}`, complete: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m.onEvent("sessions.changed", json.RawMessage(tc.params))
+			_, ok, complete := d.SessionsSnapshot("box")
+			if !ok {
+				t.Fatal("machine missing")
+			}
+			if complete != tc.complete {
+				t.Fatalf("SessionsSnapshot complete=%v, want %v", complete, tc.complete)
 			}
 		})
 	}
@@ -265,5 +308,60 @@ func TestSessionsSnapshotConcurrentReadWrite(t *testing.T) {
 	close(errCh)
 	for msg := range errCh {
 		t.Fatal(msg)
+	}
+}
+
+func TestAppendSessionsSnapshotStateSeparatesPreListPartialAndComplete(t *testing.T) {
+	d := newTestDevices(t)
+	a, b := net.Pipe()
+	t.Cleanup(func() { _ = a.Close(); _ = b.Close() })
+	peer := rpc.New("m", a)
+	m := newMachine(d, MachineConfig{ID: "box", Name: "box", Kind: "ssh"})
+	d.addEntry(m)
+
+	// Retained pre-reconnect snapshot before current connection lists: listed=false, complete=false.
+	m.mu.Lock()
+	m.peer, m.online = peer, true
+	m.sessions = []proto.Session{{SessionID: "stale-from-prev-conn"}}
+	m.sessionsListed, m.initialListDone, m.sessionsComplete = false, false, false
+	m.mu.Unlock()
+	list, found, listed, complete := d.AppendSessionsSnapshotState(nil, "box")
+	if !found || listed || complete || len(list) != 1 || list[0].SessionID != "stale-from-prev-conn" {
+		t.Fatalf("pre-list state = (%+v, found=%v, listed=%v, complete=%v), want found=true listed=false complete=false", list, found, listed, complete)
+	}
+
+	// Current connection supplies an incomplete snapshot: listed=true, complete=false.
+	m.setSessionsState([]proto.Session{{SessionID: "partial-live"}}, true, false)
+	list, found, listed, complete = d.AppendSessionsSnapshotState(nil, "box")
+	if !found || !listed || complete || len(list) != 1 || list[0].SessionID != "partial-live" {
+		t.Fatalf("partial state = (%+v, found=%v, listed=%v, complete=%v), want found=true listed=true complete=false", list, found, listed, complete)
+	}
+
+	// Warm or reload grace suppresses both listed and complete.
+	m.mu.Lock()
+	m.warmUntil = time.Now().Add(time.Minute)
+	m.mu.Unlock()
+	_, found, listed, complete = d.AppendSessionsSnapshotState(nil, "box")
+	if !found || listed || complete {
+		t.Fatalf("warm grace state = (found=%v, listed=%v, complete=%v), want found=true listed=false complete=false", found, listed, complete)
+	}
+	m.mu.Lock()
+	m.warmUntil = time.Time{}
+	m.mu.Unlock()
+
+	// Complete snapshot enables both listed and complete.
+	m.setSessionsState([]proto.Session{{SessionID: "full-1"}, {SessionID: "full-2"}}, true, true)
+	list, found, listed, complete = d.AppendSessionsSnapshotState(nil, "box")
+	if !found || !listed || !complete || len(list) != 2 {
+		t.Fatalf("complete state = (%+v, found=%v, listed=%v, complete=%v), want found=true listed=true complete=true", list, found, listed, complete)
+	}
+
+	// Disconnected machine reports listed=false, complete=false.
+	m.mu.Lock()
+	m.online = false
+	m.mu.Unlock()
+	_, found, listed, complete = d.AppendSessionsSnapshotState(nil, "box")
+	if !found || listed || complete {
+		t.Fatalf("offline state = (found=%v, listed=%v, complete=%v), want found=true listed=false complete=false", found, listed, complete)
 	}
 }

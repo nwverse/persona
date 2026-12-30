@@ -1,3 +1,5 @@
+//go:build !node_shard || node_assistant
+
 package node
 
 import (
@@ -27,9 +29,7 @@ while IFS= read -r line; do
   esac
 done
 `
-	if err := os.WriteFile(filepath.Join(os.Getenv("HOME"), "bin", "claude"), []byte("#!/bin/sh\n"+cli), 0o700); err != nil {
-		t.Fatal(err)
-	}
+	replaceFakeClaude(t, cli)
 	n := f.n
 	n.home = os.Getenv("HOME")
 	n.dir = filepath.Join(n.home, ".persona")
@@ -40,12 +40,12 @@ done
 		t.Fatal(err)
 	}
 	n.mu.Lock()
-	spare := n.spare
+	spare := n.processes.Spare()
 	n.mu.Unlock()
 	if spare == nil {
 		t.Fatal("no warm spare")
 	}
-	t.Cleanup(spare.stop)
+	t.Cleanup(spare.Stop)
 	send := map[string]any{"launcher": "claude", "cwd": cwd, "text": "hello", "permission_mode": "default", "model_fingerprint": "spare-preflight-test"}
 	answer, err := nodeCall(t, n, "assistant.send", send)
 	if err != nil {
@@ -57,8 +57,8 @@ done
 	if err := json.Unmarshal(answer, &res); err != nil {
 		t.Fatal(err)
 	}
-	if res.SessionID != spare.id {
-		t.Fatalf("session %q is not the warm spare %q", res.SessionID, spare.id)
+	if res.SessionID != spare.ID() {
+		t.Fatalf("session %q is not the warm spare %q", res.SessionID, spare.ID())
 	}
 	if _, err := os.Stat(filepath.Join(os.Getenv("CLI_FAKE_DIR"), "auth-ran")); !os.IsNotExist(err) {
 		t.Fatal("a reused warm spare was preflighted")

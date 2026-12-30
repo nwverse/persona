@@ -39,7 +39,7 @@ final class AgentSync {
     private var revReads: [SessionKey: AgentSyncPacing.RevReads] = [:]
     /// What has been pulled, by rev ("<machine>/<session>" → rev); kept across launches, beside the chats' disk cache it
     /// describes (`StateCache`). Not in UserDefaults: it changes with nearly every push, and each write to UserDefaults
-    /// draws every `@AppStorage` view in the app again; the Agents list re-laid itself out under the finger
+    /// draws every SwiftUI AppStorage view in the app again; the Agents list re-laid itself out under the finger
     /// (docs/archive/apple/live-updates.md「Forced refreshes while scrolling」).
     private var synced: [String: Int64]
     private var queue: [SessionKey] = []
@@ -61,7 +61,7 @@ final class AgentSync {
         synced = StateCache.load(Self.stateName) ?? [:]
         saved = synced
         // Where it was kept before 2026-11-01: the recent chats are pulled once more.
-        UserDefaults.standard.removeObject(forKey: "agentSync.revs")
+        UserDefaults.standard.removePref(.legacyAgentSyncRevs)
         Self.started = self
     }
 
@@ -356,7 +356,8 @@ final class AgentSync {
         guard let api = model.api(key.group) else { return .failed(refused: false) }
 
         do {
-            let synced = try await pullToDisk(key, api, cacheFolder: model.stateFolder, foldBackground: model.requestsBackgroundFolds(key))
+            let foldQuery = model.historyFoldQuery(for: key)
+            let synced = try await pullToDisk(key, api, cacheFolder: model.stateFolder, foldQuery: foldQuery)
             return synced ? .pulled : .skipped
         } catch let error where Task.isCancelled || error.isCancellation {
             return .stopped
@@ -420,7 +421,8 @@ final class AgentSync {
     /// What comes after the cache's `covered` is added when it continues it; anything else (a capped catch-up, a
     /// replaced transcript) writes the latest page instead. Not cancelled once it writes: a file is never left half done.
     /// Returns `false` when the hub serves a degraded fallback page that must neither overwrite disk cache nor advance `synced`.
-    private func pullToDisk(_ key: SessionKey, _ api: APIClient, cacheFolder: URL?, foldBackground: Bool) async throws -> Bool {
+    private func pullToDisk(_ key: SessionKey, _ api: APIClient, cacheFolder: URL?,
+                            foldQuery: UIPlacementTimelineHistoryQuery) async throws -> Bool {
         let (cached, hasFile) = await withCheckedContinuation { continuation in
             CacheWrites.enqueue {
                 let entry = ChatCache.load(key, in: cacheFolder)
@@ -461,7 +463,8 @@ final class AgentSync {
                 return true
             }
         }
-        let page = try await api.items(key, beforeSeq: nil, foldBackground: foldBackground)
+        let page = try await api.items(key, beforeSeq: nil, foldBackground: foldQuery.foldBackground,
+                                       timelineMeta: foldQuery.timelineMeta, foldClasses: foldQuery.foldClasses)
         guard page.fallback != true else { return false }
         let outcome = await Task.detached(priority: .utility) { () -> DiskLatestOutcome in
             let items = ChatStore.withImageRefs(page.items, key)

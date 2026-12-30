@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/hub/federation"
 )
 
 func TestLoadConfigMachineTrust(t *testing.T) {
@@ -59,7 +60,7 @@ func TestAssistantPlacementTreatsWorkAsPersonal(t *testing.T) {
 				t.Fatalf("placement: %+v", hello.Assistant)
 			}
 			// A manager that owns only the legacy work computer still places the assistant on it.
-			h.devices.assign = map[string]string{"personal": "other"}
+			_ = h.devices.owners.Transfer(context.Background(), nil, "personal", "other", "")
 			placed := h.placedFor(hello, assistantwire.AssistantID)
 			if placed.Assistant.MachineID != "local" || len(placed.Assistant.WorkMachines) != 0 {
 				t.Fatalf("placement for own manager: %+v", placed.Assistant)
@@ -121,7 +122,7 @@ func TestMemberHubWorkPathDoesNotBlockAssistantPlacement(t *testing.T) {
 		paths: []pathInfo{{Via: viaHub, HubID: "member", ID: "computer"}}}
 	h.machines, h.byID[m.cfg.ID] = []*Machine{m}, m
 	for _, trust := range []string{"", "work", "personal"} {
-		h.mesh.view.Store(&meshView{hubs: map[string]*viewHub{"member": {rec: &hubRecord{Machines: []recMachine{{ID: "computer", Cfg: MachineConfig{Trust: trust}}}}}}})
+		h.mesh.view.Store(federation.NewTopologyView("", map[string]*federation.ViewHub{"member": {Rec: &federation.Record{Machines: []federation.RecMachine{{ID: "computer", Cfg: MachineConfig{Trust: trust}}}}}}))
 		if got := h.defaultAssistantMachine(); got != "remote" {
 			t.Fatalf("trust %q: assistant %q, want remote", trust, got)
 		}

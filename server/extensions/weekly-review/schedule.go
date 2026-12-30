@@ -51,7 +51,7 @@ func (svc *service) schedule(ctx context.Context) error {
 	now := svc.now().In(svc.loc)
 	due := dueIn(now, svc.loc, settings.Weekday, minutes)
 	if now.Before(due) {
-		due = dueIn(now.AddDate(0, 0, -7), svc.loc, settings.Weekday, minutes)
+		due = dueIn(dayStart(now.Year(), now.Month(), now.Day()-7, svc.loc), svc.loc, settings.Weekday, minutes)
 	}
 	if now.Before(due) || now.Sub(due) > scheduledLate {
 		return nil
@@ -124,16 +124,17 @@ func (svc *service) prepare(ctx context.Context, id reviewID) error {
 		return err
 	}
 	result := record.reviewData
-	from, fromErr := time.Parse(time.RFC3339, result.From)
-	to, toErr := time.Parse(time.RFC3339, result.To)
-	if fromErr != nil || toErr != nil {
+	from, to, moved, ok := preparedWindow(result, svc.loc)
+	if !ok {
 		result.State, result.Problem = reviewStateFailed, textFor(svc.lang, "problem_window")
 	} else {
 		settings, _, err := svc.settings(ctx)
 		if err != nil {
 			return err
 		}
-		from, to = from.In(svc.loc), to.In(svc.loc)
+		if moved {
+			result.From, result.To = stamp(from, svc.loc), stamp(to, svc.loc)
+		}
 		inputs := svc.gather(ctx, settings.Sources, from, to)
 		result.Pages, result.Sources = pagesOf(svc.lang, svc.loc, from, to, inputs)
 		result.State = reviewStateReady
@@ -191,9 +192,14 @@ func (svc *service) gather(ctx context.Context, sources reviewSettingsSources, f
 	}
 	if inputs.assistantOn {
 		result, err := svc.activity(ctx, wire.ActivityReadParamsOwnerActivity, from, to)
-		if err == nil && result.Truncated {
-			// Partial hour counts would understate the week's rhythm, so they count as unread.
-			result, err = wire.ActivityReadResult{}, errIncompleteActivity
+		if err == nil {
+			if result.Truncated {
+				// Partial hour counts would understate the week's rhythm, so they count as unread.
+				result, err = wire.ActivityReadResult{}, errIncompleteActivity
+			} else if _, outOfWindow := filterWindowMessages(svc.loc, from, to, result.Hours); outOfWindow {
+				// Activity hours outside the review window indicate a zone mismatch with the hub.
+				result, err = wire.ActivityReadResult{}, errIncompleteActivity
+			}
 		}
 		inputs.messages, inputs.messagesErr = result.Hours, err
 	}
@@ -203,7 +209,9 @@ func (svc *service) gather(ctx context.Context, sources reviewSettingsSources, f
 func messageCount(hours []wire.ActivityHour) int {
 	total := 0
 	for _, hour := range hours {
-		total += hour.Count
+		if hour.Hour >= 0 && hour.Hour < 24 && hour.Count > 0 {
+			total += hour.Count
+		}
 	}
 	return total
 }
@@ -255,7 +263,32 @@ func (svc *service) ownerLedger(ctx context.Context) ([]ext.OwnerLedgerRow, erro
 			return svc.client.ListPersonalTodoItems(ctx)
 		},
 		Todos: func(ctx context.Context, o ext.ListTodosOptions) (ext.TodoListResult, error) {
-			return svc.client.ListTodos(ctx, o)
+			o.Limit = 200
+			var rows []ext.Todo
+			seen := map[string]bool{}
+			for {
+				page, err := svc.client.ListTodos(ctx, o)
+				if err != nil {
+					var e *ext.HubHTTPError
+					if o.Cursor == "" && errors.As(err, &e) && ((e.StatusCode == 501 && e.Code == "todos_pagination_unsupported") || (e.StatusCode == 400 && e.Code == "todos_pagination_manager_required")) {
+						return svc.client.ListTodos(ctx, ext.ListTodosOptions{})
+					}
+					return ext.TodoListResult{}, err
+				}
+				if page.Partial || page.ClosedHasMore || page.Oversized {
+					return ext.TodoListResult{}, errors.New("incomplete to-do list")
+				}
+				rows = append(rows, page.Todos...)
+				if page.NextCursor == "" && !page.HasMore {
+					page.Todos = rows
+					return page, nil
+				}
+				if page.NextCursor == "" || seen[page.NextCursor] || len(page.Todos) == 0 {
+					return ext.TodoListResult{}, errors.New("incomplete to-do list")
+				}
+				seen[page.NextCursor] = true
+				o.Cursor = page.NextCursor
+			}
 		},
 	}, ext.OwnerLedgerOptions{LegacyFallback: true})
 	if err != nil {

@@ -1,11 +1,13 @@
 package node
 
 import (
-	"encoding/json"
-	"fmt"
 	"os"
-	"path/filepath"
 	"strings"
+	"time"
+
+	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
+	agytranscript "github.com/nwverse/persona/server/internal/node/agentexec/agy/transcript"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // agyDesktopHubPIDsOf is swapped by unit tests to inject deterministic desktop host PIDs without touching disk.
@@ -21,70 +23,53 @@ func (n *Node) agyDesktopHostPIDs() []int {
 	return agyDesktopHubPIDsOf(n.home)
 }
 
-func agyDesktopDataRootsFor(home string) []string {
-	if dir := strings.TrimSpace(os.Getenv("ANTIGRAVITY_APP_DATA_DIR")); dir != "" {
-		return []string{dir}
-	}
-	if home == "" {
-		return nil
-	}
-	return []string{
-		filepath.Join(home, ".gemini", "antigravity"),
-		filepath.Join(home, ".gemini", "antigravity-ide"),
-	}
+func agyDesktopFileOwnedByCurrentUser(info os.FileInfo) bool {
+	return agy.DesktopFileOwnedByCurrentUser(info)
 }
 
-// readAgyDesktopHubPIDs reads the local Antigravity Desktop / IDE daemon descriptors under
-// ANTIGRAVITY_APP_DATA_DIR (when set), or ~/.gemini/antigravity and ~/.gemini/antigravity-ide,
-// using the same ownership, permission, size, and filename invariants as the desktop companion.
 func readAgyDesktopHubPIDs(home string) []int {
-	roots := agyDesktopDataRootsFor(home)
-	if len(roots) == 0 {
-		return nil
+	return agy.ReadDesktopHubPIDs(home, agyDesktopHubAlive)
+}
+
+// boundQuietAgyAssistantsIn drops from rows the Antigravity assistant conversations that are quiet (a compaction in
+// flight is not: the row shows its status from before it), not kept, and older than offlineWindow or past the newest
+// maxAssistantOffline quiet ones; every other row stays, in its order. Uses the list pass's path resolutions and
+// guest-directory memo (nil for fresh checks).
+func (n *Node) boundQuietAgyAssistantsIn(rows []proto.Session, now time.Time, pass *listRound) []proto.Session {
+	kept := n.keptSessions()
+	return agy.BoundQuietAssistants(rows, now, agyAgent, offlineWindow, maxAssistantOffline, func(s *proto.Session) bool {
+		return !kept[s.SessionID] && n.runtimes.activeCompaction(s.SessionID) == nil && n.runtimeAssistantIn(s.SessionID, pass)
+	}, n.agySwarmWorks)
+}
+
+// Constructors for the aliased AGY transcript read-model types. The model
+// structs keep exported type names but unexported fields, so composite literals
+// go through these constructors and the generated setters.
+func newAgyStep() *agyStep                 { return agytranscript.NewAgyStep() }
+func newAgyToolCall() *agyToolCall         { return agytranscript.NewAgyToolCall() }
+func newAgyHistory() *agyHistory           { return agytranscript.NewAgyHistory() }
+func newAgyRevision() *agyRevision         { return agytranscript.NewAgyRevision() }
+func newAgyMedia() *agyMedia               { return agytranscript.NewAgyMedia() }
+func newAgyPreview() *agyPreview           { return agytranscript.NewAgyPreview() }
+func newAgyTurnEvidence() *agyTurnEvidence { return agytranscript.NewAgyTurnEvidence() }
+
+// applyAgyActivity puts the newest landed tool call on the row as its activity (#26900).
+func (n *Node) applyAgyActivity(s *proto.Session, turn agyTurnEvidence) {
+	agytranscript.ApplyActivity(s, turn, n.live.agyOff.Load())
+}
+
+// applyAgyTurnEvidence annotates the engine state for readers. The engine still supplies the control state.
+func (n *Node) applyAgyTurnEvidence(s *proto.Session, conversation string, turn agyTurnEvidence) {
+	if conversation == "" || n.agyConversation(s.SessionID, s.PaneID) != conversation {
+		return
 	}
-	var pids []int
-	for _, root := range roots {
-		dir := filepath.Join(root, "daemon")
-		entries, err := os.ReadDir(dir)
-		if err != nil {
-			continue
-		}
-		for _, entry := range entries {
-			name := entry.Name()
-			if !strings.HasPrefix(name, "hub_") || !strings.HasSuffix(name, ".json") {
-				continue
-			}
-			path := filepath.Join(dir, name)
-			info, err := os.Lstat(path)
-			if err != nil || !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > 16384 {
-				continue
-			}
-			if !agyDesktopFileOwnedByCurrentUser(info) {
-				continue
-			}
-			raw, ok := readAgyDesktopHubFile(path, info)
-			if !ok {
-				continue
-			}
-			var hub struct {
-				PID       int    `json:"pid"`
-				HTTPPort  int    `json:"httpPort"`
-				CSRFToken string `json:"csrfToken"`
-			}
-			if json.Unmarshal(raw, &hub) != nil {
-				continue
-			}
-			if hub.PID <= 1 || hub.HTTPPort < 1 || hub.HTTPPort > 65535 || strings.TrimSpace(hub.CSRFToken) == "" {
-				continue
-			}
-			if name != fmt.Sprintf("hub_%d.json", hub.HTTPPort) {
-				continue
-			}
-			if !agyDesktopHubAlive(hub.PID, hub.HTTPPort) {
-				continue
-			}
-			pids = append(pids, hub.PID)
-		}
-	}
-	return cleanHostPIDs(pids)
+	r := n.panes.View().AgyReport(s.PaneID)
+	agytranscript.ApplyTurnEvidence(s, conversation, turn, n.live.agyOff.Load(), agytranscript.TurnReport{
+		Conversation:    r.Conversation(),
+		Event:           r.Event(),
+		PromptDigest:    r.PromptDigest(),
+		InvocationSteps: r.InvocationSteps(),
+		Settled:         r.Settled(),
+		At:              r.At(),
+	})
 }

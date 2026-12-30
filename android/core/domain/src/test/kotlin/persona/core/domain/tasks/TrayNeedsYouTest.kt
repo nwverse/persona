@@ -6,6 +6,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import persona.core.contracts.Delegate
 import persona.core.contracts.FeedItem
 import persona.core.contracts.InboxSuggestion
 import persona.core.contracts.Interaction
@@ -133,8 +134,64 @@ class TrayNeedsYouTest {
         assertEquals(listOf("sessionless-approval", "sessionless-ask"), withFlag.own.map { it.id })
     }
 
+    @Test fun aPassedUpCardATasksRowAsksIsListedOnce() {
+        val lead = Session(machineId = "box", sessionId = "lead", title = "Garden", cwd = "/", state = "idle", status = "idle", assistant = true)
+        val up = Delegate(reason = "Only the owner knows.")
+        // The task's Agent is folded under the direction that runs it; both of its rows would claim the card.
+        val inTask = Interaction("in-task", "box", "worker-live", kind = "question", foldedUnder = "lead", delegate = up, createdAt = at)
+        val leads = Interaction("leads-own", "box", "lead", kind = "question", delegate = up, createdAt = at)
+        val cards = listOf(inTask, leads)
+        val from = otherConversations(listOf(lead, idle), "main", "assistant", "assistant")
+        assertEquals(setOf("lead"), from)
+        val task = NeedsYouEntry.Task(goLive, TriageStatus.NeedsYou, listOf(inTask))
+        val entries = assistantEntries("main", "main", emptyList(), listOf(idle), cards, emptyList(), emptyList(), now).copy(needsYou = listOf(task))
+        val got = trayNeedsYou("main", entries, cards, emptyList(), groupByOrigin = false, passedUpFrom = from)
+        assertEquals(listOf("leads-own"), got.own.map { it.id })
+        assertEquals(2, got.count)
+    }
+
     @Test fun draftsMoveHereUnchanged() {
         assertEquals(listOf(TrayDraft.Inbox(inbox), TrayDraft.Feed(message)), trayDrafts(listOf(inbox), listOf(message)))
         assertEquals("mail-1", TrayDraft.Feed(message).id)
+    }
+
+    @Test fun conversationTaskKeysIncludesDirectionAndSupervisorAndKeepsMainScoped() {
+        fun task(id: String, origin: String, extra: String = "") = JsonCodec.decodeFromString(Todo.serializer(), """
+            {"id":"$id","title":"Task $id","origin":"$origin","created_at":"$at","updated_at":"$at",
+             "agents":[{"machine_id":"box","session_id":"worker-$id","linked_at":"$at"}]$extra}
+        """.trimIndent())
+
+        val originDir = task("origin", "dir-1")
+        val supervisedDir = task("sup", "main", ""","supervision":{"supervisor":"dir-1","state":"accepted"}""")
+        val effectiveDir = task("eff", "main", ""","effective_direction_id":"dir-1"""")
+        val explicitDir = task("exp", "other", ""","direction_id":"dir-1"""")
+        val closedDir = task("done", "main", ""","effective_direction_id":"dir-1","done_at":"$at"""")
+        val unrelated = task("other", "dir-2", ""","effective_direction_id":"dir-2"""")
+        val all = listOf(originDir, supervisedDir, effectiveDir, explicitDir, closedDir, unrelated)
+
+        val dirKeys = conversationTaskKeys(all, SessionKey("hub", "dir-1"))
+        assertEquals(
+            setOf(
+                SessionKey("box", "worker-origin"),
+                SessionKey("box", "worker-sup"),
+                SessionKey("box", "worker-eff"),
+                SessionKey("box", "worker-exp"),
+            ),
+            dirKeys,
+        )
+
+        // Main keeps everyTodo = false so unrelated direction tasks do not leak into main's taskKeys.
+        val mainKeys = conversationTaskKeys(all, main)
+        assertEquals(
+            setOf(SessionKey("box", "worker-sup"), SessionKey("box", "worker-eff")),
+            mainKeys,
+        )
+
+        // Supervisor-held non-question cards remain excluded from trayNeedsYou even when matched by direction.
+        val heldCard = Interaction("held-1", "box", "worker-eff", kind = "permission", delegating = true, createdAt = at)
+        val openCard = Interaction("ask-1", "box", "worker-eff", kind = "question", createdAt = at)
+        val dirEntries = assistantEntries("dir-1", "main", all, emptyList(), listOf(heldCard, openCard), emptyList(), emptyList(), now)
+        val dirTray = trayNeedsYou("dir-1", dirEntries, listOf(heldCard, openCard), emptyList(), groupByOrigin = false)
+        assertEquals(listOf("ask-1"), dirTray.rows.filterIsInstance<TrayNeedsYouRow.Card>().map { it.request.id })
     }
 }

@@ -56,6 +56,9 @@ import persona.core.designsystem.Tokens
 import persona.core.designsystem.foldToggle
 import persona.core.designsystem.icons.PersonaIcons
 import persona.core.designsystem.icons.PhIcon
+import persona.core.moduleapi.SecondaryAction
+import persona.core.moduleapi.SecondaryPlacementRegion
+import persona.core.moduleapi.rememberSecondaryPlacement
 
 /**
  * Single-line top bar for the narrow non-merged drawer across Glass, Brief, and Board, aligned with Web Mobile
@@ -130,13 +133,16 @@ private fun NarrowSidebarHeaderTrailing(
     showMainShortcut: Boolean,
 ) {
     Row(verticalAlignment = Alignment.CenterVertically) {
-        CompactSidebarIconButton(
-            icon = PersonaIcons.search,
-            contentDescription = stringResource(R.string.assistant_search_chats),
-            selected = searchActive,
-            onClick = onToggleSearch,
-            modifier = Modifier.testTag("sidebar-header-search"),
-        )
+        val searchPlacement = rememberSecondaryPlacement(SecondaryPlacementRegion.SidebarHeader)
+        if (searchPlacement.shown(SecondaryAction.SidebarSearch)) {
+            CompactSidebarIconButton(
+                icon = PersonaIcons.search,
+                contentDescription = stringResource(R.string.assistant_search_chats),
+                selected = searchActive,
+                onClick = onToggleSearch,
+                modifier = Modifier.testTag("sidebar-header-search"),
+            )
+        }
         if (showMainShortcut) NarrowMainChatButton(
             main = main,
             selected = mainSelected,
@@ -161,6 +167,8 @@ private fun NarrowMainChatButton(
     onDiagnostics: (() -> Unit)?,
 ) {
     var menu by remember { mutableStateOf(false) }
+    val tagsPlacement = rememberSecondaryPlacement(SecondaryPlacementRegion.SidebarConversationMenu)
+    val mainEditTags = onEditTags?.takeIf { tagsPlacement.shown(SecondaryAction.MainEditTags) }
     val palette = PersonaTheme.palette
     val status = main?.conversationStatus()
     val pending = main?.pendingInteractions ?: 0
@@ -219,10 +227,9 @@ private fun NarrowMainChatButton(
                 resources = LocalResources.current,
                 leader = false,
                 live = main.isLive,
-                onLeader = null,
                 onCopy = onCopy,
                 onEnd = onEnd,
-                onEditTags = onEditTags,
+                onEditTags = mainEditTags,
                 onDiagnostics = onDiagnostics,
                 glass = true,
             ),
@@ -471,12 +478,14 @@ internal fun WideSidebarHead(
     val headPadding = Modifier
         .padding(horizontal = if (drawer) Tokens.Space.l else Tokens.Space.xs)
         .padding(top = Tokens.Space.s)
-    val headTrailing: (@Composable () -> Unit)? = if (searchInHead || onFoldColumn != null) ({
+    val searchPlacement = rememberSecondaryPlacement(SecondaryPlacementRegion.SidebarHeader)
+    val searchShown = searchPlacement.shown(SecondaryAction.SidebarSearch)
+    val headTrailing: (@Composable () -> Unit)? = if ((searchInHead && searchShown) || onFoldColumn != null) ({
         Row(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(Tokens.Space.xs),
         ) {
-            if (searchInHead) {
+            if (searchInHead && searchShown) {
                 JIconButton(
                     icon = PersonaIcons.search,
                     contentDescription = stringResource(R.string.assistant_search_chats),
@@ -513,7 +522,11 @@ internal fun WideSidebarHead(
     if (switcher != null) switcher(headPadding, headTrailing, plainHead) else plainHead()
 }
 
-/** Bottom footer for Merged and wide-column sidebars (omitted in the narrow non-merged drawer). */
+/**
+ * Bottom footer for sidebars. In narrow non-merged drawers (where New chat lives on the Persona Chats header), renders
+ * only the host-protected Settings button so Settings stays reachable even when the optional sidebar `settings` row is
+ * hidden by default (#44362 / #44500).
+ */
 @Composable
 internal fun SidebarDrawerFooter(
     drawer: Boolean,
@@ -524,11 +537,14 @@ internal fun SidebarDrawerFooter(
     settingsCount: Int,
     settingsDot: Boolean,
     settingsBadge: String?,
+    narrowDrawer: Boolean = false,
 ) {
     merged?.usage?.invoke()
+    val searchPlacement = rememberSecondaryPlacement(SecondaryPlacementRegion.SidebarHeader)
+    val searchShown = searchPlacement.shown(SecondaryAction.SidebarSearch)
     val footerPadding = Modifier
-        .then(if (drawer) Modifier.padding(horizontal = Tokens.Space.l) else Modifier)
-        .padding(vertical = if (drawer) Tokens.Space.m else Tokens.Space.s)
+        .then(if (drawer && !narrowDrawer) Modifier.padding(horizontal = Tokens.Space.l) else Modifier.padding(horizontal = Tokens.Space.xs))
+        .padding(vertical = if (drawer && !narrowDrawer) Tokens.Space.m else Tokens.Space.s)
     val newChatLabel = stringResource(R.string.assistant_new_conversation)
     val settings: @Composable () -> Unit = {
         Box {
@@ -536,7 +552,8 @@ internal fun SidebarDrawerFooter(
                 icon = PersonaIcons.settings,
                 contentDescription = stringResource(R.string.assistant_open_settings),
                 onClick = onSettings,
-                raised = drawer && merged == null,
+                modifier = Modifier.testTag("sidebar-footer-settings"),
+                raised = drawer && merged == null && !narrowDrawer,
             )
             when {
                 settingsBadge != null -> JTag(settingsBadge, Modifier.align(Alignment.TopEnd))
@@ -547,12 +564,17 @@ internal fun SidebarDrawerFooter(
     }
     if (merged != null) {
         JSidebarFooterActions(newChatLabel, onNew, footerPadding) {
-            JIconButton(
+            if (searchShown) JIconButton(
                 icon = PersonaIcons.search,
                 contentDescription = stringResource(R.string.assistant_sidebar_search),
                 onClick = onFullSearch,
                 raised = false,
             )
+            settings()
+        }
+    } else if (narrowDrawer) {
+        Row(Modifier.fillMaxWidth().then(footerPadding), verticalAlignment = Alignment.CenterVertically) {
+            Spacer(Modifier.weight(1f))
             settings()
         }
     } else {

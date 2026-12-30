@@ -9,6 +9,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -218,8 +219,14 @@ func TestRunHistoryPhases(t *testing.T) {
 var _ Host = (*lifecycleHost)(nil)
 
 func TestRunHistoryMixedVersions(t *testing.T) {
-	for _, tc := range []struct{ phase, want string }{
-		{"accepted", "accepted"}, {"running", "running"}, {"unconfirmed", "unconfirmed"}, {"future", "future"},
+	for _, tc := range []struct {
+		phase, want string
+		countedOK   bool
+	}{
+		{"accepted", "accepted", false},
+		{"running", "running", false},
+		{"unconfirmed", "unconfirmed", true},
+		{"future", "future", false},
 	} {
 		var rows []ScheduleRun
 		if err := json.Unmarshal([]byte(`[{"id":"pending","phase":"`+tc.phase+`","status":"ok"},{"id":"legacy","status":"ok"}]`), &rows); err != nil {
@@ -235,9 +242,26 @@ func TestRunHistoryMixedVersions(t *testing.T) {
 		if !legacy[0].WatchExtendedUntil.IsZero() || !full[0].WatchExtendedUntil.IsZero() {
 			t.Fatal("schedule history exposed the internal watch cutoff")
 		}
-		if Counted(full[0]) {
-			t.Fatalf("%s changed the failure streak", tc.phase)
+		if got := Counted(full[0]); got != tc.countedOK {
+			t.Fatalf("%s Counted=%v, want %v", tc.phase, got, tc.countedOK)
 		}
+	}
+}
+
+func TestHistoryProjectsOnlyCommittedProgress(t *testing.T) {
+	r := ScheduleRun{ID: "wait", Phase: assistantwire.ScheduleUnconfirmed, WaitingAtExit: true,
+		StateClaim: runStateClaim{Bound: true, Base: 4}}
+	rows := historyResponse([]ScheduleRun{r})["run_states"].([]ScheduleRun)
+	if rows[0].ProgressSaved || !rows[0].WaitingAtExit {
+		t.Fatal("binding an existing note is not a save")
+	}
+	r.StateClaim.Saved = 5
+	if !r.settle(ScheduleRun{Phase: assistantwire.ScheduleSucceeded}, RunOK, "") {
+		t.Fatal("expected late settlement")
+	}
+	final := historyResponse([]ScheduleRun{r})["runs"].([]ScheduleRun)
+	if !final[0].ProgressSaved || final[0].WaitingAtExit || final[0].StateClaim != (runStateClaim{}) {
+		t.Fatal("the settled row must retain only the public save indicator")
 	}
 }
 

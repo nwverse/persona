@@ -10,10 +10,17 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/bus"
+	"github.com/nwverse/persona/server/internal/buswire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/devicewire"
+	"github.com/nwverse/persona/server/internal/hub/federation"
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"github.com/nwverse/persona/server/internal/hub/machinecards"
+	"github.com/nwverse/persona/server/internal/hub/machineremove"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // A computer the user has not said is theirs yet (docs/assistant/onboarding.md 4.2 "Your computers ↔ hub", 5.3). Persona-managed keys go
@@ -54,6 +61,16 @@ type credentialRevoker interface {
 	RevokeMachineCredentials(ctx context.Context, machine string) ([]string, error)
 }
 
+// machineRevokeStore is the optional compromised-node revocation persistence capability (db.DB has it).
+type machineRevokeStore interface {
+	RevokeMachine(ctx context.Context, machineID wireids.MachineID, machineUID devicewire.NodeUID, reason, revokedBy string) (db.MachineRevokeResult, error)
+	UnrevokeMachine(ctx context.Context, machineID wireids.MachineID) (bool, error)
+	ListMachineRevocations(ctx context.Context) ([]db.MachineRevocation, error)
+	IsMachineRevoked(ctx context.Context, machineID wireids.MachineID, machineUID devicewire.NodeUID) (bool, error)
+}
+
+var _ machineRevokeStore = (*db.DB)(nil)
+
 // machineTrust is the pending computers as the database has them, kept in memory: the machine list asks often.
 type machineTrust struct {
 	mu      sync.Mutex
@@ -65,7 +82,143 @@ type machineTrust struct {
 	// A hub that never read them (tests that do not run it) has none.
 	unknown bool
 	// change serializes confirming, rejecting and the sweep, so one computer is not confirmed while it is removed.
-	change sync.Mutex
+	change      sync.Mutex
+	revocations machineremove.RevokeBook
+}
+
+func (h *Hub) revokeStore() machineRevokeStore {
+	rs, _ := h.store.(machineRevokeStore)
+	return rs
+}
+
+func dbRevocationsToBook(in []db.MachineRevocation) []machineremove.RevocationRecord {
+	out := make([]machineremove.RevocationRecord, len(in))
+	for i, r := range in {
+		out[i] = machineremove.RevocationRecord{
+			MachineID: r.MachineID, MachineUID: r.MachineUID, Reason: r.Reason, RevokedBy: r.RevokedBy, RevokedAt: r.RevokedAt,
+		}
+	}
+	return out
+}
+
+// loadMachineRevocations loads persisted revocations at Hub startup (fail-closed if DB load fails).
+func (h *Hub) loadMachineRevocations(ctx context.Context) error {
+	rs := h.revokeStore()
+	if rs == nil {
+		return nil
+	}
+	list, err := rs.ListMachineRevocations(ctx)
+	return h.trust.revocations.Load(dbRevocationsToBook(list), err)
+}
+
+func (h *Hub) isMachineRevoked(id wireids.MachineID, uid devicewire.NodeUID) bool {
+	if h == nil {
+		return false
+	}
+	if uid == "" && id != "" {
+		uid = h.machineUIDOf(id)
+	}
+	return h.trust.revocations.IsRevoked(id, uid)
+}
+
+func (h *Hub) isRevokedID(id string) bool { return h.isMachineRevoked(wireids.MachineID(id), "") }
+
+func (m *Machine) nodeUID() devicewire.NodeUID {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.info.MachineUID != "" {
+		return devicewire.NodeUID(m.info.MachineUID)
+	}
+	if m.snap != nil && m.snap.MachineUID != "" {
+		return devicewire.NodeUID(m.snap.MachineUID)
+	}
+	return ""
+}
+
+func (h *Hub) machineUIDOf(id wireids.MachineID) devicewire.NodeUID {
+	if h == nil || id == "" {
+		return ""
+	}
+	if m := h.machineByID(string(id)); m != nil {
+		if uid := m.nodeUID(); uid != "" {
+			return uid
+		}
+	}
+	for _, m := range h.machinesNow() {
+		if m.cfg.ID == string(id) {
+			if uid := m.nodeUID(); uid != "" {
+				return uid
+			}
+		}
+	}
+	h.devices.mu.Lock()
+	defer h.devices.mu.Unlock()
+	for _, byMid := range h.devices.reported {
+		if e, ok := byMid[string(id)]; ok && e.Info.MachineUID != "" {
+			return devicewire.NodeUID(e.Info.MachineUID)
+		}
+	}
+	return ""
+}
+
+func (h *Hub) machinesWithUID(uid devicewire.NodeUID) []wireids.MachineID {
+	if h == nil || uid == "" {
+		return nil
+	}
+	seen := map[wireids.MachineID]bool{}
+	var out []wireids.MachineID
+	add := func(id wireids.MachineID) {
+		if id != "" && !seen[id] {
+			seen[id] = true
+			out = append(out, id)
+		}
+	}
+	for _, m := range h.machinesNow() {
+		if m.nodeUID() == uid {
+			add(wireids.MachineID(m.cfg.ID))
+		}
+	}
+	h.devices.mu.Lock()
+	for from, to := range h.devices.absorbed {
+		if seen[wireids.MachineID(to)] {
+			add(wireids.MachineID(from))
+		}
+	}
+	for _, byMid := range h.devices.reported {
+		for mid, e := range byMid {
+			if devicewire.NodeUID(e.Info.MachineUID) == uid {
+				add(wireids.MachineID(mid))
+			}
+		}
+	}
+	h.devices.mu.Unlock()
+	slices.Sort(out)
+	return out
+}
+
+func (h *Hub) notifyManagersRevoke(ctx context.Context, id wireids.MachineID, uid devicewire.NodeUID, reason string) {
+	req := devicewire.RevokeMachineRequest{MachineID: id, MachineUID: uid, Reason: reason}
+	var wg sync.WaitGroup
+	for _, p := range h.busRoster() {
+		if p.Role != bus.RoleManager {
+			continue
+		}
+		wg.Add(1)
+		go func(mgrID string) {
+			defer wg.Done()
+			mctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			defer cancel()
+			_, _ = buswire.Call(mctx, h.managerCaller(mgrID), devicewire.RevokeMachineMethod, req)
+		}(p.ID)
+	}
+	wg.Wait()
+	h.pushDevicesConfigForce()
+}
+
+func (h *Hub) syncCenterMachineRevocations(rec *federation.Record) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	machineremove.SyncFromCenter(ctx, revokePort{h}, rec.Epoch, rec.Rev, rec.RevokedEntries, rec.RevokedMachines, rec.RevokedNodeUIDs)
 }
 
 func (h *Hub) trustStore() machineTrustStore {
@@ -241,17 +394,15 @@ func (h *Hub) rejectMachine(ctx context.Context, id, actor, action string) error
 	}
 	// Out until the manager has let it go: from ForgetMachineTrust on it has no row, which is a confirmed one.
 	h.setLeaving(id, true)
-	if kept, err := h.removeKeptMachine(ctx, id); kept {
-		if err != nil { // its manager away: tried again (the expiry loop, the user)
-			h.setLeaving(id, false)
-			return err
-		}
-	} else {
-		if h.cfg != nil && h.cfg.dir != "" {
-			if _, err := removeMachineEntry(h.cfg.dir, id); err != nil {
-				return err
-			}
-		}
+	kept, err := h.removeKeptMachine(ctx, id)
+	if !kept && h.cfg != nil && h.cfg.dir != "" {
+		_, err = removeMachineEntry(h.cfg.dir, id)
+	}
+	if err != nil { // its manager away, or hub.json not written: still there, tried again (the expiry loop, the user)
+		h.setLeaving(id, false)
+		return err
+	}
+	if !kept {
 		h.clearKept(ctx, id) // an old record of a manager that kept it (machines_kept.go)
 		h.removeMachineLive(id)
 	}
@@ -320,9 +471,9 @@ func (h *Hub) expirePending(ctx context.Context, now time.Time) {
 	t.mu.Unlock()
 	slices.Sort(due)
 	for _, id := range due {
-		// Rejecting a computer writes the trust rows; its audit, and hub.json's
-		// machine entry: left for the next sweep while a snapshot pauses writes.
-		if !h.quiesce.begin() {
+		// Rejecting a computer writes the trust rows; its audit, and hub.json's machine entry: left
+		// for a later sweep while a snapshot pauses writes or the hub is in DR quarantine (admin.go).
+		if h.drQuarantined() || !h.quiesce.begin() {
 			return
 		}
 		err := h.rejectMachine(ctx, id, "hub", "expire")
@@ -370,48 +521,26 @@ func trustActor(p principal) string {
 // mayTrust: a signed-in full device (not a pairing code's stand-in) or hub.json's token.
 func mayTrust(p principal) bool { return p.Role == roleFull && p.PairHash == "" }
 
+// machineTrustRoutes is the white-box registration seam tests call directly; the HTTP mechanics
+// live in hub/httpauth behind machineTrustDeps.
 func (h *Hub) machineTrustRoutes(api *http.ServeMux) {
-	api.HandleFunc("POST /api/v1/machines/{id}/confirm", func(w http.ResponseWriter, r *http.Request) {
-		p := principalOf(r.Context())
-		if !mayTrust(p) {
-			writeErrCode(w, http.StatusForbidden, "forbidden", i18n.Err("hub-machine_trust.confirm_forbidden"))
-			return
-		}
-		id := r.PathValue("id")
-		ok, err := h.confirmMachine(r.Context(), id, trustActor(p))
-		if err != nil {
-			writeErr(w, http.StatusInternalServerError, err)
-			return
-		}
-		if !ok && h.localMachine(id) == nil && h.knownEntry(id) == nil {
-			writeErrCode(w, http.StatusNotFound, "not_found", i18n.Err("hub-machine_trust.no_machine"))
-			return
-		}
-		writeJSON(w, map[string]any{"ok": true}) // a confirmed one again is fine
-	})
-	api.HandleFunc("POST /api/v1/machines/{id}/reject", func(w http.ResponseWriter, r *http.Request) {
-		p := principalOf(r.Context())
-		if !mayTrust(p) {
-			writeErrCode(w, http.StatusForbidden, "forbidden", i18n.Err("hub-machine_trust.reject_forbidden"))
-			return
-		}
-		id := r.PathValue("id")
-		err := h.rejectMachine(r.Context(), id, trustActor(p), "reject")
-		switch {
-		case errors.Is(err, errNotPending):
-			if h.localMachine(id) == nil && h.knownEntry(id) == nil {
-				writeErrCode(w, http.StatusNotFound, "not_found", i18n.Err("hub-machine_trust.no_machine"))
-				return
-			}
-			writeErrCode(w, http.StatusConflict, "not_pending", err)
-		case errors.Is(err, errKeeperAway): // the manager that keeps it is away (machines_kept.go)
-			writeErrCode(w, http.StatusServiceUnavailable, "assistant_offline", err)
-		case err != nil:
-			writeErr(w, http.StatusInternalServerError, err)
-		default:
-			writeJSON(w, map[string]any{"ok": true})
-		}
-	})
+	httpauth.RegisterMachineTrustRoutes(api, h.machineTrustDeps())
+}
+
+func (h *Hub) machineTrustDeps() httpauth.MachineTrustDeps {
+	return httpauth.MachineTrustDeps{
+		Caller: func(r *http.Request) httpauth.MachineTrustCaller {
+			p := principalOf(r.Context())
+			return httpauth.MachineTrustCaller{Actor: trustActor(p), Allowed: mayTrust(p)}
+		},
+		IsRevoked:     h.isRevokedID,
+		Confirm:       h.confirmMachine,
+		Reject:        h.rejectMachine,
+		LocalMachine:  func(id string) bool { return h.localMachine(id) != nil },
+		KnownEntry:    func(id string) bool { return h.knownEntry(id) != nil },
+		ErrNotPending: errNotPending,
+		ErrKeeperAway: errKeeperAway,
+	}
 }
 
 // ---- what the apps see of a machine ----
@@ -435,24 +564,5 @@ func (h *Hub) withTrust(s *proto.Machine, kind string) {
 
 // removeMachineEntry takes the machine out of hub.json's machines; false when it was not there.
 func removeMachineEntry(dir, id string) (bool, error) {
-	found := false
-	err := editHubJSON(dir, func(o *jsonObject) error {
-		list, err := machineEntries(o)
-		if err != nil {
-			return err
-		}
-		kept := make([]json.RawMessage, 0, len(list))
-		for _, raw := range list {
-			if machineEntryID(raw) == id {
-				found = true
-				continue
-			}
-			kept = append(kept, raw)
-		}
-		if !found {
-			return nil
-		}
-		return o.Set("machines", kept)
-	})
-	return found, err
+	return httpauth.RemoveMachineEntry(dir, id)
 }

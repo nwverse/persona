@@ -1,3 +1,5 @@
+//go:build !node_shard || node_session
+
 package node
 
 import (
@@ -59,9 +61,7 @@ func TestBackendWorkspaceReplacementInspection(t *testing.T) {
 		if got := workspaceCall(t, n, "inspect", req); got.Error == nil || got.Error.Code != "worktree_in_use" || got.IdleChecked {
 			t.Fatalf("inspection accepted a checkout with a cached live owner: %+v", got)
 		}
-		n.mu.Lock()
-		n.agents = nil
-		n.mu.Unlock()
+		seedLiveAgents(n, nil)
 		engine.err = errors.New("inventory unavailable")
 		if got := workspaceCall(t, n, "inspect", req); got.Error == nil || got.IdleChecked {
 			t.Fatalf("inspection accepted unavailable host inventory: %+v", got)

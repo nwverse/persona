@@ -161,9 +161,15 @@ export struct ComposerTopStrip {
             .fontColor(Colors.ink)
         }
       }
-      .padding({ left: Tokens.spaceM, right: Tokens.spaceM, top: Tokens.spaceXs, bottom: Tokens.spaceXs })
-      .constraintSize({ minHeight: Tokens.controlBar })
+      .padding({ left: 10, right: 10, top: 3, bottom: 3 })
+      .constraintSize({ minHeight: 28 })
+      .responseRegion({ x: 0, y: -8, width: '100%', height: Tokens.controlBar })
       .backgroundColor(Colors.control)
+      .border({
+        width: PhoneStyle.surfaceEdgeWidth(0.5),
+        color: Colors.hairlineGlass,
+        radius: Tokens.radiusCapsule
+      })
       .accessibilityText(tr(this.delivering ? 'relay_delivering' : 'relay_deliver_label'))
       .enabled(!this.busy && !this.delivering)
       .onClick(() => {
@@ -174,7 +180,7 @@ export struct ComposerTopStrip {
       .id('composer.relay.deliver')
     }
     .width('100%')
-    .padding({ left: Tokens.spaceS, right: Tokens.spaceXs, bottom: Tokens.spaceXs })
+    .padding({ left: Tokens.spaceXs, right: Tokens.spaceXs, bottom: Tokens.spaceXxs })
     .alignItems(VerticalAlign.Center)
   }
 
@@ -191,12 +197,9 @@ export struct ComposerTopStrip {
               .minFontScale(Tokens.typeMinScale('label'))
               .maxFontScale(Tokens.typeMaxScale('label'))
               .fontFeature(Tokens.tabularNumerals)
-              .fontWeight(FontWeight.Medium)
-              .fontColor(Colors.secondary)
+              .fontWeight(600)
+              .fontColor(Colors.ink)
               .maxLines(1)
-              .padding({ left: 7, right: 7, top: 2, bottom: 2 })
-              .backgroundColor(Colors.control)
-              .borderRadius(Tokens.radiusCapsule)
             if (!this.expanded && this.queue.preview) {
               Text(this.queue.preview)
                 .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
@@ -211,7 +214,7 @@ export struct ComposerTopStrip {
             }
             SymbolGlyph(Symbols.down)
               .fontSize('11vp')
-              .fontColor([Colors.tertiary])
+              .fontColor([Colors.secondary])
               .rotate({ angle: this.expanded ? 180 : 0 })
               .animation(Motion.state(this.env.reduceMotion))
           }
@@ -401,7 +404,7 @@ export struct ComposerTopStrip {
             ]))
           }
           .width('100%')
-          .padding({ left: Tokens.spaceXs, right: Tokens.spaceXs, bottom: Tokens.spaceSm })
+          .padding({ left: Tokens.spaceXs, right: Tokens.spaceSm, bottom: Tokens.spaceSm })
         }
         .scrollable(ScrollDirection.Vertical)
         .scrollBar(BarState.Auto)

@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -20,11 +21,15 @@ func (n *Node) assistantAgent(ctx context.Context, launcher string) (string, err
 				return "claude", nil
 			}
 		}
-		return "", externalRefusal(ctx, "adapter_target_not_found")
+		return "", nodeassistant.ExternalRefusal(ctx, "adapter_target_not_found")
 	}
 	switch launcher {
 	case "claude", traexAgent:
 		return launcher, nil
+	case cursorAgent:
+		if n.cursorAssistantCapable() {
+			return cursorAgent, nil
+		}
 	}
 	if n.assistantRuntime(launcher) != nil {
 		return assistantOnRuntime, nil
@@ -67,6 +72,12 @@ func (n *Node) assistantResumeLauncher(ctx context.Context, id, launcher string,
 		return launcher, false, nil // explicit adapter picks must be refused, not silently replaced
 	}
 	if n.runtimeAssistant(id) {
+		if n.isCursorACPSession(id) || st.Launcher == cursorAgent {
+			if !n.cursorAssistantLauncher(launcher) {
+				return "", true, nil
+			}
+			return launcher, false, nil
+		}
 		if n.assistantRuntime(launcher) == nil {
 			return "", true, nil
 		}
@@ -97,16 +108,17 @@ func (n *Node) assistantResumeLauncher(ctx context.Context, id, launcher string,
 
 // conversationAgent preserves the engine that owns a conversation across a cold resume.
 func (n *Node) conversationAgent(id string) string {
-	n.mu.Lock()
-	p := n.processes.Session(id)
-	n.mu.Unlock()
+	p := n.localSessionProc(id)
 	if p != nil {
-		return p.agent
+		return p.StartedWith().Agent
+	}
+	if n.isCursorACPSession(id) {
+		return cursorAgent
 	}
 	path := n.transcriptPath(id)
 	rollout := strings.HasPrefix(filepath.Base(path), "rollout-")
 	if path != "" && (pathWithin(path, n.traexHome()) ||
-		rollout && strings.HasPrefix(strings.ToLower(readCodexOrigin(path).originator), "traex")) {
+		rollout && strings.HasPrefix(strings.ToLower(readCodexOriginIn(path, nil).originator), "traex")) {
 		return traexAgent
 	}
 	if n.state != nil {

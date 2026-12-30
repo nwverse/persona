@@ -263,7 +263,8 @@ nonisolated enum RecordingDayUpload {
     /// stored append; `sentMeta`: what its last stored request said. `force`: no throttle (the catch-up, a day or part
     /// that ended). `limit`: segments per append (fewer after `413 too_large`).
     static func step(_ record: RecordingDayRecord, partIndex index: Int, isLast: Bool, now: Date, lastAppend: LastAppend?,
-                     sentMeta: RecordingDayMeta?, force: Bool, limit: Int = RecordingDayContract.maxAppendSegments) -> Step {
+                     sentMeta: RecordingDayMeta?, force: Bool, limit: Int = RecordingDayContract.maxAppendSegments,
+                     watch: RecordingDayWatchState? = nil) -> Step {
         let part = record.parts[index]
         guard part.created, part.pendingPut == nil, !part.needsRepair else { return .put }
         let layout = layout(record, part: part.part)
@@ -283,7 +284,7 @@ nonisolated enum RecordingDayUpload {
         }
         if isLast, record.chunks.values.contains(where: \.hasUnplacedText) { return .assign }
         if part.complete { return .done }
-        guard meta(record, partIndex: index, sent: part.next, now: now) != sentMeta else { return .done }
+        guard meta(record, partIndex: index, sent: part.next, now: now, watch: watch) != sentMeta else { return .done }
         return throttled ? .wait(due) : .meta
     }
 
@@ -502,9 +503,11 @@ nonisolated enum RecordingDayUpload {
 
     /// What a request for `record.parts[index]` says beside its segments, the hub holding its positions below `sent`
     /// after it. Every part carries the day's duration and bookmarks: parts are storage, not stretches of the day.
-    static func meta(_ record: RecordingDayRecord, partIndex index: Int, sent: Int, now: Date) -> RecordingDayMeta {
+    static func meta(_ record: RecordingDayRecord, partIndex index: Int, sent: Int, now: Date,
+                     watch: RecordingDayWatchState? = nil) -> RecordingDayMeta {
         let part = record.parts[index]
-        let coverage = RecordingDayCoverage.compute(record: record, part: part, sentToPositionBelow: sent, now: now)
+        var coverage = RecordingDayCoverage.compute(record: record, part: part, sentToPositionBelow: sent, now: now)
+        coverage.watch = RecordingDayCoverage.Watch(watch, for: record)
         let complete = RecordingDayCoverage.isComplete(record: record, part: part, sentToPositionBelow: sent, coverage: coverage)
         let duration = record.chunks.values.reduce(0.0) { sum, chunk in
             chunk.duration > 0 && !chunk.isErasedOrLost ? sum + chunk.duration : sum
@@ -526,7 +529,10 @@ nonisolated enum RecordingDayUpload {
 /// `appendInterval` while the day records, at once once it ended. The hub's word on a day comes from `RecordingSync`'s
 /// reconciliation (`reconciled`), the flag from each `hello` (`helloReceived`).
 @MainActor @Observable final class RecordingDaySync {
-    static let shared = RecordingDaySync()
+    /// Works through what the phone already holds: with the live grant, or before this launch's hello with the one this
+    /// hub last gave (`RecordingBacklog`); the hub's HTTP answer decides from there.
+    static let shared = RecordingDaySync(allowsRecording: { RecordingModule.backlog.offersCatchUp })
+    @ObservationIgnored private let allowsRecording: () -> Bool
 
     /// How a day's visit ended.
     nonisolated enum Outcome: Sendable, Equatable {
@@ -585,6 +591,7 @@ nonisolated enum RecordingDayUpload {
     /// after `413 too_large`, and the highest revision the hub was seen to hold.
     @ObservationIgnored private var lastAppend: [UUID: RecordingDayUpload.LastAppend] = [:]
     @ObservationIgnored private var lastStored: [UUID: Date] = [:]
+    @ObservationIgnored private var watch: RecordingDayWatchState?
     @ObservationIgnored private var sentMeta: [UUID: RecordingDayMeta] = [:]
     @ObservationIgnored private var batch: [UUID: Int] = [:]
     @ObservationIgnored private var hubRevision: [UUID: Int64] = [:]
@@ -621,6 +628,7 @@ nonisolated enum RecordingDayUpload {
     ///     watch (`RecordingSync.delete`, which comes back through `removedHere`).
     ///   - recapFinal: a day's final recap time became known (the keeper's 3-day clock).
     init(store: RecordingDayStore = .shared, library: RecordingLibrary = .shared,
+         allowsRecording: @escaping () -> Bool = { true },
          api: @escaping () -> APIClient? = { AppModel.shared.api },
          features: @escaping () -> Set<String> = { AppModel.shared.hubFeatures },
          now: @escaping () -> Date = { .now },
@@ -634,6 +642,7 @@ nonisolated enum RecordingDayUpload {
          removeEverywhere: @escaping (UUID) -> Void = { try? RecordingSync.shared.delete($0, day: true) },
          recapFinal: @escaping () -> Void = { RecordingDayKeeper.shared.deadlineChanged() },
          debounce: Duration = .seconds(1)) {
+        self.allowsRecording = allowsRecording
         self.store = store; self.library = library; self.api = api; self.features = features; self.now = now
         self.audioDays = audioDays; self.appState = appState; self.noteParts = noteParts; self.removed = removed
         self.removeEverywhere = removeEverywhere; self.recapFinal = recapFinal; self.debounce = debounce
@@ -652,6 +661,13 @@ nonisolated enum RecordingDayUpload {
     }
 
     /// A day changed (a chunk, its text, an event, an erase, its library row): visited soon.
+    /// Even when no new file arrives, a backlog or a halt can change the next metadata append.
+    func receive(watch state: RecordingDayWatchState) {
+        guard state != watch else { return }
+        watch = state
+        if let id = state.recording { changed(id) }
+    }
+
     func changed(_ id: UUID) {
         settled.remove(id)
         dirty.insert(id)
@@ -750,14 +766,14 @@ nonisolated enum RecordingDayUpload {
                 record.parts[i].maxSentRevision = max(part.maxSentRevision, revision)
             }
         }
-        _ = await store.flush(id)
+        _ = await store.flushSyncState(id)
         changed(id)
     }
 
     /// A pass soon (several changes in a row become one), when a day may go now and the upload may work: in front, or in
     /// the background inside a grant. While the catch-up runs, it alone starts passes (`drain`).
     func kick(immediately: Bool = false) {
-        guard worker == nil, !draining, !dueDays().isEmpty else { return }
+        guard allowsRecording(), worker == nil, !draining, !dueDays().isEmpty else { return }
         guard appState.inForeground || ensureGrant() else { return }
         startWorker(immediately: immediately)
     }
@@ -778,11 +794,12 @@ nonisolated enum RecordingDayUpload {
     /// The background catch-up: every day the phone holds, throttle aside, inside the catch-up's own time; a day that
     /// failed before gets one more try. True when something is left to send. Cancelled, nothing starts again after it.
     func drain() async -> Bool {
+        guard allowsRecording() else { return false }
         draining = true
         defer { draining = false }
         dirty.formUnion(await store.ids())
         releaseBackoff()
-        while !Task.isCancelled {
+        while allowsRecording(), !Task.isCancelled {
             // A pass already going (in front, or in a grant) becomes the catch-up's; the next ones start here.
             if worker == nil {
                 guard !dueDays().isEmpty else { break }
@@ -824,7 +841,7 @@ nonisolated enum RecordingDayUpload {
             guard !ids.isEmpty else { return }
             dirty.subtract(ids)
             for (i, id) in ids.enumerated() {
-                guard !Task.isCancelled, mayWork else {
+                guard allowsRecording(), !Task.isCancelled, mayWork else {
                     dirty.formUnion(ids[i...])
                     interrupted = true
                     break
@@ -896,7 +913,7 @@ nonisolated enum RecordingDayUpload {
     private func scheduleWake() {
         timer?.cancel()
         timer = nil
-        guard let at = (Array(waits.values) + retry.values.map(\.at)).min() else { return }
+        guard allowsRecording(), let at = (Array(waits.values) + retry.values.map(\.at)).min() else { return }
         let delay = max(0, at.timeIntervalSince(now()))
         timer = Task { [weak self] in
             try? await Task.sleep(for: .seconds(delay))
@@ -930,7 +947,7 @@ nonisolated enum RecordingDayUpload {
 
     private func visit(_ id: UUID, force: Bool) async -> Outcome {
         if let rows = pendingRows.removeValue(forKey: id) { await apply(rows.rows, listedAt: rows.at, to: id) }
-        guard !paused, let api = api(), !api.config.isDemo else { return .blocked }
+        guard allowsRecording(), !paused, let api = api(), !api.config.isDemo else { return .blocked }
         guard RecordingDayDefaults.offered(features()) else { return .blocked }
         guard let record = await store.record(id) else { return .done }
         guard record.problem == nil else { return .blocked }
@@ -993,14 +1010,14 @@ nonisolated enum RecordingDayUpload {
     private func visit(_ id: UUID, part number: Int, api: APIClient, force: Bool) async -> Outcome {
         var stale = 0, puts = 0
         for _ in 0..<Self.maxSteps {
-            guard !Task.isCancelled, mayWork else { return .cancelled }
+            guard allowsRecording(), !Task.isCancelled, mayWork else { return .cancelled }
             guard let record = await store.record(id), let index = record.parts.firstIndex(where: { $0.part == number }) else { return .done }
             let part = record.parts[index]
             guard !part.expired, !part.deleted, part.problem == nil, record.problem == nil, !record.unsupportedUntilHello else { return .done }
             let isLast = RecordingDayUpload.takingIndex(record) == index
             let limit = batch[part.hubID] ?? RecordingDayContract.maxAppendSegments
             let step = RecordingDayUpload.step(record, partIndex: index, isLast: isLast, now: now(), lastAppend: lastAppend[part.hubID],
-                                               sentMeta: sentMeta[part.hubID], force: force || record.closedAt != nil, limit: limit)
+                                               sentMeta: sentMeta[part.hubID], force: force || record.closedAt != nil, limit: limit, watch: watch)
             let flow: Flow
             switch step {
             case .done: return .done
@@ -1053,7 +1070,7 @@ nonisolated enum RecordingDayUpload {
             record.parts[i].needsRepair = false
             record.parts[i].count = RecordingDayUpload.renumber(&record, part: number)
         }
-        guard await store.flush(id), let record = await store.record(id),
+        guard await store.flushSyncState(id), let record = await store.record(id),
               let index = record.parts.firstIndex(where: { $0.part == number }), let revision = record.parts[index].pendingPut else {
             return .stop(.failed)
         }
@@ -1063,7 +1080,7 @@ nonisolated enum RecordingDayUpload {
         guard let segments = RecordingDayUpload.segments(record, placed: layout.placed, from: 0, to: carried) else {
             return .stop(.failed)
         }
-        let meta = RecordingDayUpload.meta(record, partIndex: index, sent: carried, now: now())
+        let meta = RecordingDayUpload.meta(record, partIndex: index, sent: carried, now: now(), watch: watch)
         let language = library.entry(id)?.locale ?? RecordingDefaults.locale
         let body = RecordingDayPutBody(revision: revision, day: record.day, tz: record.timeZone, part: number,
                                        startedAt: record.startedAt, language: language, meta: meta, segments: segments)
@@ -1130,8 +1147,8 @@ nonisolated enum RecordingDayUpload {
             guard let i = record.parts.firstIndex(where: { $0.part == number }) else { return }
             record.parts[i].maxSentRevision = max(record.parts[i].maxSentRevision, revision)
         }
-        guard await store.flush(id) else { return .stop(.failed) }
-        let meta = RecordingDayUpload.meta(record, partIndex: index, sent: to, now: now())
+        guard await store.flushSyncState(id) else { return .stop(.failed) }
+        let meta = RecordingDayUpload.meta(record, partIndex: index, sent: to, now: now(), watch: watch)
         let body = RecordingDayAppendBody(base: base, revision: revision, from: from, segments: segments, tz: record.timeZone, meta: meta)
         let data: Data
         do {
@@ -1281,7 +1298,7 @@ nonisolated enum RecordingDayUpload {
             record.parts[i].endedAt = record.parts[i].endedAt ?? at
             moved.withLock { $0 = true }
         }
-        _ = await store.flush(id)
+        _ = await store.flushSyncState(id)
         if let record = await store.record(id) { notePartsIfNeeded(id, record) }
         return moved.withLock { $0 }
     }
@@ -1295,7 +1312,7 @@ nonisolated enum RecordingDayUpload {
             let done = RecordingDayUpload.repartition(&record, from: number, refused: refused, now: at, newID: { UUID() })
             planned.withLock { $0 = done }
         }
-        _ = await store.flush(id)
+        _ = await store.flushSyncState(id)
         if let record = await store.record(id) { notePartsIfNeeded(id, record) }
         return planned.withLock { $0 }
     }
@@ -1360,6 +1377,7 @@ nonisolated enum RecordingDayUpload {
     /// whole part's text, encoded where the UI isn't.
     private func send(_ id: UUID, _ api: APIClient, _ method: String, _ path: String,
                       _ body: some Encodable & Sendable) async throws -> Data {
+        guard allowsRecording() else { throw CancellationError() }
         uploading = id
         defer { uploading = nil }
         let request = Task.detached(priority: .utility) { try await api.request(method, path, body: body, timeout: 60) }

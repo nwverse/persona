@@ -1,3 +1,5 @@
+//go:build !node_shard || node_codex
+
 package node
 
 import (
@@ -7,9 +9,9 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strconv"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -17,8 +19,12 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/appdb"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/sessionhistory/historywire"
+	"github.com/nwverse/persona/server/internal/testhome"
 )
 
 func TestCodexIndexListsHealthyHomeWhileAnotherScanIsBlocked(t *testing.T) {
@@ -65,11 +71,11 @@ func TestCodexIndexSharesBlockedWork(t *testing.T) {
 			synctest.Wait()
 		})
 		for range 4 {
-			if index.available("slow", time.Now().Add(codexHomeListWait), read) {
+			if index.available("slow", time.Now().Add(codexhome.DefaultListWait), read) {
 				t.Fatal("an unfinished scan was reported ready")
 			}
 		}
-		if calls.Load() != 1 || !index.available("healthy", time.Now().Add(codexHomeListWait), func() (time.Duration, bool) { return time.Second, true }) {
+		if calls.Load() != 1 || !index.available("healthy", time.Now().Add(codexhome.DefaultListWait), func() (time.Duration, bool) { return time.Second, true }) {
 			t.Fatalf("blocked scan ran %d times or prevented an unrelated scan", calls.Load())
 		}
 	})
@@ -100,7 +106,6 @@ func TestCodexHomeUnavailableLogRateLimit(t *testing.T) {
 		}
 		list()
 		wantLog(fmt.Sprintf("codex home unavailable home=%q reason=probe_running snapshot_rows=1 scan_ms=0 probe_ms=0 refresh_ms=0 suppressed=0 holder=- held_ms=0\n", home))
-
 		synctest.Sleep(59 * time.Second)
 		index.probes[other] = &codexHomeRun{started: time.Now()}
 		n.configureCodex(proto.CodexConfig{Homes: []string{other}})
@@ -134,7 +139,6 @@ func TestCodexSessionsCarryGoalAndPlan(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.Close()
-
 	rows := n.codexSessions(map[string]bool{})
 	var found *proto.Session
 	for i := range rows {
@@ -167,56 +171,63 @@ func TestCodexIndexUsesOneWaitBudgetForAList(t *testing.T) {
 			return time.Second, true
 		}
 		start := time.Now()
-		deadline := start.Add(codexHomeScanWait)
+		deadline := start.Add(codexhome.DefaultScanWait)
 		for j := range 8 {
 			index.available(strconv.Itoa(j), deadline, scan)
 		}
-		if took := time.Since(start); took != codexHomeScanWait {
-			t.Fatalf("8 blocked scans held the list for %v, want %v", took, codexHomeScanWait)
+		if took := time.Since(start); took != codexhome.DefaultScanWait {
+			t.Fatalf("8 blocked scans held the list for %v, want %v", took, codexhome.DefaultScanWait)
 		}
 	})
 }
 
+// Other homes hold every scan slot. A home nothing runs in keeps its rows and the list stays complete; one the list cannot
+// vouch for makes it incomplete, so the hub keeps the state marks of what is not listed, and offers no stale controls.
 func TestCodexIndexRetainsObservedRowsWhenWorkersAreBusy(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		n := boundedTestNode(t)
-		const id = "cccc0000-0000-4000-8000-000000000003"
-		writeThread(t, n.home, id, n.home, "keep this history")
-		rows := n.codexSessions(map[string]bool{})
-		if len(rows) != 1 || rows[0].SessionID != id {
-			t.Fatalf("initial list = %v", rows)
-		}
-		home := canonicalCodexHome(n.codexHome(), n.home)
-		n.codices.index.mu.Lock()
-		n.codices.index.homes[home].fresh = time.Time{}
-		n.codices.index.mu.Unlock()
-		// Let the initial index worker return its slot before reserving the pool.
-		synctest.Wait()
-		acquired := 0
-	fill:
-		for {
-			select {
-			case codexHomeScanSlots <- struct{}{}:
-				acquired++
-			default:
-				break fill
-			}
-		}
-		defer func() {
-			for range acquired {
-				<-codexHomeScanSlots
-			}
-		}()
-		seen := map[string]bool{}
-		got := n.codexSessions(seen)
-		if len(got) != 1 || got[0].SessionID != id || got[0].Title != rows[0].Title || got[0].Status != proto.StatusUnknown ||
-			got[0].Capabilities == nil || got[0].Capabilities.Send || !seen[id] {
-			t.Fatalf("a busy index lost the last observation or offered stale controls: %v", got)
-		}
-		if dupe := n.codexSessions(map[string]bool{id: true}); len(dupe) != 0 {
-			t.Fatalf("a live row was duplicated with stale history: %v", dupe)
-		}
-	})
+	const id = "cccc0000-0000-4000-8000-000000000003"
+	for name, change := range map[string]func(n *Node, home string){
+		"idle":         nil,
+		"not scanned":  func(n *Node, _ string) { n.codices.writers, n.codices.writerScan = codexhome.WriterSnapshot{}, 0 },
+		"running":      func(n *Node, home string) { n.codices.liveHomeProcs = map[string]int{home: 1} },
+		"new thread":   func(n *Node, home string) { n.registerCodex(home, "cccc0000-0000-4000-8000-000000000014", "") },
+		"never listed": func(n *Node, home string) { n.configureCodex(proto.CodexConfig{Homes: []string{home + "-other"}}) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				n := boundedTestNode(t)
+				writeThread(t, n.home, id, n.home, "keep this history")
+				n.discoverCodex()
+				list := func(seen map[string]bool) ([]proto.Session, bool) {
+					pass := newListRound()
+					return n.codexSessionsIn(seen, pass), n.sessionListIncomplete(pass, false)
+				}
+				before, incomplete := list(map[string]bool{})
+				if len(before) != 1 || before[0].SessionID != id || incomplete {
+					t.Fatalf("initial list = %v, incomplete %t", before, incomplete)
+				}
+				synctest.Wait() // the index worker has returned its slot
+				n.codices.index.homes[canonicalCodexHome(n.codexHome(), n.home)].fresh = time.Time{}
+				defer testhome.FillSlots(codexHomeScanSlots)()
+				if change != nil {
+					change(n, canonicalCodexHome(n.codexHome(), n.home))
+				}
+				for range 2 { // the second list starts from what the first carried over
+					seen := map[string]bool{}
+					rows, incomplete := list(seen)
+					if len(rows) != 1 || !seen[id] || rows[0].Title != before[0].Title || incomplete != (change != nil) {
+						t.Fatalf("rows = %+v, incomplete %t; before %+v", rows, incomplete, before)
+					}
+					carried := change == nil || name == "never listed" // the other home is the one missing
+					if carried && !reflect.DeepEqual(rows, before) || !carried && (rows[0].Status != proto.StatusUnknown || rows[0].Capabilities.Send) {
+						t.Fatalf("a busy index changed an idle row or vouched for another: %+v", rows)
+					}
+				}
+				if dupe, _ := list(map[string]bool{id: true}); len(dupe) != 0 {
+					t.Fatalf("a live row was duplicated with stale history: %v", dupe)
+				}
+			})
+		})
+	}
 }
 
 func TestCodexFirstMessageFindsHealthyHomePastABlockedOne(t *testing.T) {
@@ -246,8 +257,8 @@ func TestCodexFirstMessageFindsHealthyHomePastABlockedOne(t *testing.T) {
 				go func() {
 					defer close(done)
 					if waiting {
-						w := codexWait{pane: "pane", cwd: n.home, began: began}
-						for _, thread := range n.newCodexThreads(&w, codexHeld{}) {
+						w := panes.NewWait("", "pane", n.home, began, false, "")
+						for _, thread := range n.newCodexThreads(w, codexHeld{}) {
 							if thread.first == prompt {
 								result <- thread.id
 								return
@@ -274,8 +285,7 @@ func TestCodexFirstMessageFindsHealthyHomePastABlockedOne(t *testing.T) {
 	}
 }
 
-// A stalled rollout cache must not block other homes in codexSessions or sessionList,
-// even while the index still reports the home as fresh.
+// A stalled rollout cache must not block other homes while the index still reports the home fresh.
 func TestCodexListDoesNotBlockWhenMutexTakenAfterFreshIndex(t *testing.T) {
 	n := boundedTestNode(t)
 	slowRoot := t.TempDir()
@@ -303,11 +313,10 @@ func TestCodexListDoesNotBlockWhenMutexTakenAfterFreshIndex(t *testing.T) {
 
 	// Also place a live non-Herdr Codex pane on slowHome so sessionList exercises codexTitleIn/transcriptPathIn directly.
 	n.mu.Lock()
-	n.agents = map[string]host.Agent{
+	seedLiveAgents(n, map[string]host.Agent{
 		slowPublicID: {Agent: "codex", PaneID: "tmux:%1", Cwd: n.home, AgentStatus: proto.StatusIdle, Title: "slow pane"},
-	}
+	})
 	n.mu.Unlock()
-
 	cache := rolloutCacheFor(slowHome)
 	cache.lock("test-holder")
 	var once sync.Once
@@ -375,9 +384,9 @@ func TestCodexListKeepsLiveHerdrControlsDuringRolloutCacheContention(t *testing.
 		t.Fatalf("initial history list = %d rows, want 1", len(rows))
 	}
 	n.mu.Lock()
-	n.agents = map[string]host.Agent{
+	seedLiveAgents(n, map[string]host.Agent{
 		id: {Agent: "codex", PaneID: "w1:p1", Cwd: n.home, AgentStatus: proto.StatusIdle, Title: "live pane"},
-	}
+	})
 	n.mu.Unlock()
 	initial := n.sessionList(context.Background(), false)
 	if !slices.ContainsFunc(initial, func(s proto.Session) bool {
@@ -385,7 +394,6 @@ func TestCodexListKeepsLiveHerdrControlsDuringRolloutCacheContention(t *testing.
 	}) {
 		t.Fatalf("initial live pane was not healthy: %+v", initial)
 	}
-
 	cache := rolloutCacheFor(n.codexHomeOf(id))
 	cache.lock("test-hold-live-history")
 	defer cache.unlock()
@@ -404,16 +412,14 @@ func TestCodexListKeepsLiveHerdrControlsDuringRolloutCacheContention(t *testing.
 	}
 }
 
-// A configured home that does not exist yet uses a short retry interval so creating it after startup
-// makes its history visible promptly; non-directory or broken stat failures are not cached as healthy.
+// A not-yet-created home gets a short retry so post-startup creation appears promptly; non-dir/broken stats are not cached healthy.
 func TestCodexIndexRecoversNewlyCreatedHomeAndPropagatesStatFailure(t *testing.T) {
 	n := remoteTestNode(t)
 	lateRoot := t.TempDir()
 	lateHome := canonicalCodexHome(filepath.Join(lateRoot, ".codex"), n.home)
 	n.configureCodex(proto.CodexConfig{Homes: []string{lateHome}})
-
 	before := time.Now()
-	if !n.indexCodexHome(lateHome, time.Now().Add(codexHomeListWait)) {
+	if !n.indexCodexHome(lateHome, time.Now().Add(codexhome.DefaultListWait)) {
 		t.Fatal("a not-yet-created home should not fail readiness")
 	}
 	n.codices.index.mu.Lock()
@@ -437,27 +443,26 @@ func TestCodexIndexRecoversNewlyCreatedHomeAndPropagatesStatFailure(t *testing.T
 	if err := os.WriteFile(notDir, []byte("x"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if n.indexCodexHome(notDir, time.Now().Add(codexHomeListWait)) {
+	if n.indexCodexHome(notDir, time.Now().Add(codexhome.DefaultListWait)) {
 		t.Fatal("non-directory home was reported as a healthy fresh scan")
 	}
-	if n.indexCodexHome(notDir, time.Now().Add(codexHomeListWait)) {
+	if n.indexCodexHome(notDir, time.Now().Add(codexhome.DefaultListWait)) {
 		t.Fatal("cached non-directory home was reported as healthy on repeat check")
 	}
 }
 
-// A failed scan (transient permission, mount, or I/O error) must not be cached as fresh so the next bounded scan
-// restores healthy rows as soon as the filesystem recovers.
+// A failed scan (permission/mount/I/O) is not cached fresh, so the next bounded scan restores rows on recovery.
 func TestCodexIndexDoesNotCacheFailedScanAsFresh(t *testing.T) {
 	t.Run("available does not cache failed scan TTL", func(t *testing.T) {
 		var index codexHomeIndex
 		var calls atomic.Int32
-		if index.available("flaky", time.Now().Add(codexHomeListWait), func() (time.Duration, bool) {
+		if index.available("flaky", time.Now().Add(codexhome.DefaultListWait), func() (time.Duration, bool) {
 			calls.Add(1)
 			return time.Minute, false
 		}) {
 			t.Fatal("failed scan was reported available")
 		}
-		if !index.available("flaky", time.Now().Add(codexHomeListWait), func() (time.Duration, bool) {
+		if !index.available("flaky", time.Now().Add(codexhome.DefaultListWait), func() (time.Duration, bool) {
 			calls.Add(1)
 			return time.Second, true
 		}) {
@@ -477,7 +482,7 @@ func TestCodexIndexDoesNotCacheFailedScanAsFresh(t *testing.T) {
 			t.Fatal(err)
 		}
 		n.configureCodex(proto.CodexConfig{Homes: []string{home}})
-		if n.indexCodexHome(home, time.Now().Add(codexHomeListWait)) {
+		if n.indexCodexHome(home, time.Now().Add(codexhome.DefaultListWait)) {
 			t.Fatal("non-directory home succeeded")
 		}
 		// Immediately replace it with a healthy Codex home containing a thread.
@@ -493,9 +498,8 @@ func TestCodexIndexDoesNotCacheFailedScanAsFresh(t *testing.T) {
 	})
 }
 
-// A healthy pass where another surface (a live pane or a runtime claim) suppresses a thread's history row must still
-// retain the last observed snapshot so a subsequent home stall + pane/runtime removal emits a StatusUnknown row
-// instead of making the thread vanish.
+// When a live pane or runtime claim suppresses a history row, retain the last snapshot so a later stall plus
+// claim removal emits StatusUnknown instead of letting the thread vanish.
 func TestCodexListPreservesSnapshotAcrossLiveOwnershipAndRuntimeClaims(t *testing.T) {
 	t.Run("history -> healthy live ownership -> home stall -> pane removal -> recovery", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
@@ -523,9 +527,9 @@ func TestCodexListPreservesSnapshotAcrossLiveOwnershipAndRuntimeClaims(t *testin
 
 			// 2. Healthy live ownership suppresses the history row via seen[id].
 			n.mu.Lock()
-			n.agents = map[string]host.Agent{
+			seedLiveAgents(n, map[string]host.Agent{
 				slowPublicID: {Agent: "codex", PaneID: "tmux:%1", Cwd: n.home, AgentStatus: proto.StatusIdle, Title: "live pane"},
-			}
+			})
 			n.mu.Unlock()
 			livePass := n.sessionList(context.Background(), false)
 			if !slices.ContainsFunc(livePass, func(s proto.Session) bool { return s.SessionID == slowPublicID && s.PaneID == "tmux:%1" }) {
@@ -533,11 +537,8 @@ func TestCodexListPreservesSnapshotAcrossLiveOwnershipAndRuntimeClaims(t *testin
 			}
 
 			// 3. Home stalls and the pane disappears.
-			n.mu.Lock()
-			n.agents = map[string]host.Agent{}
-			n.mu.Unlock()
+			seedLiveAgents(n, map[string]host.Agent{})
 			release := blockCodexIndexScanFor(t, n, slowHome)
-
 			stalled := n.sessionList(context.Background(), false)
 			var sawSlowUnavailable, sawHealthy bool
 			for _, r := range stalled {
@@ -581,7 +582,7 @@ func TestCodexListPreservesSnapshotAcrossLiveOwnershipAndRuntimeClaims(t *testin
 			}
 
 			// 2. Live runtime claim suppresses the history row on a healthy pass.
-			pass := newCodexListPass()
+			pass := newListRound()
 			pass.runtimes = map[string]codexClaim{slowID: {session: "rt-1", live: true}}
 			if rows := n.codexSessionsIn(map[string]bool{}, pass); len(rows) != 0 {
 				t.Fatalf("live runtime claim did not suppress history row: %+v", rows)
@@ -589,7 +590,6 @@ func TestCodexListPreservesSnapshotAcrossLiveOwnershipAndRuntimeClaims(t *testin
 
 			// 3. Home stalls and runtime claim is gone: cached unknown-status row must still appear.
 			blockCodexIndexScanFor(t, n, slowHome)
-
 			stalled := n.codexSessions(map[string]bool{})
 			if len(stalled) != 1 || stalled[0].SessionID != slowPublicID || stalled[0].Status != proto.StatusUnknown ||
 				stalled[0].Title != initial[0].Title {
@@ -611,9 +611,9 @@ func TestCodexListPreservesSnapshotAcrossLiveOwnershipAndRuntimeClaims(t *testin
 
 			// First observation is exclusively as a live pane (never seen as offline history before).
 			n.mu.Lock()
-			n.agents = map[string]host.Agent{
+			seedLiveAgents(n, map[string]host.Agent{
 				slowPublicID: {Agent: "codex", PaneID: "tmux:%2", Cwd: n.home, AgentStatus: proto.StatusIdle, Title: "live pane"},
-			}
+			})
 			n.mu.Unlock()
 			first := n.sessionList(context.Background(), false)
 			var liveTitle string
@@ -626,12 +626,9 @@ func TestCodexListPreservesSnapshotAcrossLiveOwnershipAndRuntimeClaims(t *testin
 				t.Fatalf("live-first row missing: %+v", first)
 			}
 
-			// Home stalls and pane drops from n.agents (as after a pane lookup timeout).
-			n.mu.Lock()
-			n.agents = map[string]host.Agent{}
-			n.mu.Unlock()
+			// Home stalls and pane drops from the live rows (as after a pane lookup timeout).
+			seedLiveAgents(n, map[string]host.Agent{})
 			blockCodexIndexScanFor(t, n, slowHome)
-
 			stalled := n.sessionList(context.Background(), false)
 			if !slices.ContainsFunc(stalled, func(s proto.Session) bool {
 				return s.SessionID == slowPublicID && s.Status == proto.StatusUnknown && s.Title == liveTitle &&
@@ -643,12 +640,10 @@ func TestCodexListPreservesSnapshotAcrossLiveOwnershipAndRuntimeClaims(t *testin
 	})
 }
 
-// Cold Codex home scans that invoke sqlite3 subprocesses (desktop projects and sidebar threads) can
-// exceed the production 100ms per-home scan cutoff under multi-shard CI load. remoteTestNode raises
-// its per-node index wait budget so healthy fixtures do not return empty lists, while boundedTestNode
-// (and zero-value production codexHomeIndex) still cut off stalled homes at codexHomeScanWait.
+// Cold scans invoking sqlite3 can exceed the 100ms per-home cutoff under multi-shard CI; remoteTestNode raises
+// the wait budget so healthy fixtures list rows, while boundedTestNode/zero-value index still cut off stalls.
 func TestCodexIndexCustomWaitBudgetAllowsSlowHealthyScan(t *testing.T) {
-	delay := codexHomeScanWait + 40*time.Millisecond
+	delay := codexhome.DefaultScanWait + 40*time.Millisecond
 
 	t.Run("remoteTestNode waits for healthy scan slower than codexHomeScanWait", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
@@ -657,13 +652,11 @@ func TestCodexIndexCustomWaitBudgetAllowsSlowHealthyScan(t *testing.T) {
 			writeThread(t, n.home, id, n.home, "slow but healthy")
 			home := canonicalCodexHome(n.codexHome(), n.home)
 			entered, release := blockCodexGlobsFor(t, n, home, &codexAppDBGlob)
-
 			done := make(chan []proto.Session, 1)
 			go func() { done <- n.codexSessions(map[string]bool{}) }()
 			<-entered
 			synctest.Sleep(delay)
 			release()
-
 			rows := <-done
 			if !slices.ContainsFunc(rows, func(s proto.Session) bool { return s.SourceThreadID == id }) {
 				t.Fatalf("remoteTestNode missed healthy thread after %v scan delay: %+v", delay, rows)
@@ -678,16 +671,14 @@ func TestCodexIndexCustomWaitBudgetAllowsSlowHealthyScan(t *testing.T) {
 			writeThread(t, n.home, id, n.home, "stalled scan")
 			home := canonicalCodexHome(n.codexHome(), n.home)
 			_, release := blockCodexGlobsFor(t, n, home, &codexAppDBGlob)
-
 			start := time.Now()
 			if rows := n.codexSessions(map[string]bool{}); len(rows) != 0 {
 				t.Fatalf("boundedTestNode did not cut off blocked scan at production budget: %+v", rows)
 			}
-			if took := time.Since(start); took != codexHomeScanWait {
-				t.Fatalf("boundedTestNode waited %v for the blocked scan, want %v", took, codexHomeScanWait)
+			if took := time.Since(start); took != codexhome.DefaultScanWait {
+				t.Fatalf("boundedTestNode waited %v for the blocked scan, want %v", took, codexhome.DefaultScanWait)
 			}
 			release()
-
 			rows := n.codexSessions(map[string]bool{})
 			if !slices.ContainsFunc(rows, func(s proto.Session) bool { return s.SourceThreadID == id }) {
 				t.Fatalf("released bounded home did not recover: %+v", rows)
@@ -696,8 +687,35 @@ func TestCodexIndexCustomWaitBudgetAllowsSlowHealthyScan(t *testing.T) {
 	})
 }
 
-// A bounded history scan may be unavailable while the connected app-server still
-// reports the current turn. History I/O must not turn that live state into unknown.
+// A turn that starts while a list waits for the home's scan runs in that list's row: the status is taken after the wait.
+func TestCodexPaneTakesItsStatusAfterTheHomeWait(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		n := remoteTestNode(t)
+		const id = "fa000000-0000-4000-8000-000000000001"
+		writeThread(t, n.home, id, n.home, "a turn to come")
+		home := canonicalCodexHome(n.codexHome(), n.home)
+		owner := &codexRemote{n: n, spec: proto.CodexServer{ID: "live", Home: home}, ready: true,
+			threads: map[string]remoteThread{id: {id: id, status: proto.StatusIdle, joined: true}}}
+		n.codices.mu.Lock()
+		n.codices.remotes["live"] = owner
+		n.codices.mu.Unlock()
+		n.registerCodex(home, id, "")
+		seedLiveAgent(n, id, host.Agent{Agent: "codex", PaneID: "w1:p1", Cwd: n.home, AgentStatus: proto.StatusIdle})
+		entered, release := blockCodexGlobsFor(t, n, home, &codexAppDBGlob)
+		done := make(chan []proto.Session, 1)
+		go func() { done <- n.sessionList(context.Background(), false) }()
+		<-entered
+		owner.mu.Lock()
+		owner.threads[id] = remoteThread{id: id, status: proto.StatusWorking, turn: "turn", joined: true}
+		owner.mu.Unlock()
+		release()
+		if rows := <-done; len(rows) != 1 || rows[0].Status != proto.StatusWorking {
+			t.Fatalf("the turn started during the wait does not run in the row: %+v", rows)
+		}
+	})
+}
+
+// A bounded history scan may be unavailable while the app-server reports the current turn; history I/O must not mark it unknown.
 func TestCodexUnavailableHomeUsesConnectedOwnerStatus(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		n := boundedTestNode(t)
@@ -722,21 +740,7 @@ func TestCodexUnavailableHomeUsesConnectedOwnerStatus(t *testing.T) {
 		n.codices.index.mu.Unlock()
 		// Let the initial index worker return its slot before reserving the pool.
 		synctest.Wait()
-		acquired := 0
-	fillSlots:
-		for {
-			select {
-			case codexHomeScanSlots <- struct{}{}:
-				acquired++
-			default:
-				break fillSlots
-			}
-		}
-		defer func() {
-			for range acquired {
-				<-codexHomeScanSlots
-			}
-		}()
+		defer testhome.FillSlots(codexHomeScanSlots)()
 		check := func(want string) {
 			t.Helper()
 			rows := n.codexSessions(map[string]bool{})
@@ -810,7 +814,6 @@ func blockCodexIndexScanFor(t *testing.T, n *Node, home string) func() {
 		scan.fresh = time.Time{}
 	}
 	index.mu.Unlock()
-
 	entered := make(chan struct{})
 	release := make(chan struct{})
 	unblock := sync.OnceFunc(func() {
@@ -826,63 +829,8 @@ func blockCodexIndexScanFor(t *testing.T, n *Node, home string) func() {
 	})
 	<-entered
 	// These ownership tests exercise a home that stays unavailable past the list grace period.
-	synctest.Sleep(rolloutRefreshGrace)
+	synctest.Sleep(codexhome.DefaultGrace)
 	return unblock
-}
-
-func waitCodexIndexIdle(n *Node) {
-	for {
-		n.codices.index.mu.Lock()
-		var waits []chan struct{}
-		for _, s := range n.codices.index.homes {
-			if s != nil && s.run != nil {
-				waits = append(waits, s.run.done)
-			}
-		}
-		for _, p := range n.codices.index.probes {
-			if p != nil {
-				waits = append(waits, p.done)
-			}
-		}
-		n.codices.index.mu.Unlock()
-		if len(waits) == 0 {
-			return
-		}
-		for _, ch := range waits {
-			<-ch
-		}
-	}
-}
-
-// blockCodexGlobsFor holds the given filesystem hooks for home inside a synctest bubble.
-func blockCodexGlobsFor(t *testing.T, n *Node, home string, globs ...*func(string) ([]string, error)) (<-chan struct{}, func()) {
-	t.Helper()
-	entered := make(chan struct{})
-	release := make(chan struct{})
-	markEntered := sync.OnceFunc(func() { close(entered) })
-	closeRelease := sync.OnceFunc(func() { close(release) })
-	unblock := func() {
-		closeRelease()
-		waitCodexIndexIdle(n)
-		// The worker returns its slot after publishing the result.
-		synctest.Wait()
-	}
-	prefix := filepath.Clean(home) + string(filepath.Separator)
-	for _, glob := range globs {
-		old := *glob
-		*glob = func(pattern string) ([]string, error) {
-			if strings.HasPrefix(filepath.Clean(pattern), prefix) {
-				markEntered()
-				<-release
-			}
-			return old(pattern)
-		}
-		t.Cleanup(func() {
-			unblock()
-			*glob = old
-		})
-	}
-	return entered, unblock
 }
 
 func TestCodexBlockedHomeDoesNotStallSessionListLinkCodexSides(t *testing.T) {
@@ -924,8 +872,8 @@ func TestCodexBlockedHomeDoesNotStallDesktopWorkspaces(t *testing.T) {
 		if err := os.MkdirAll(projectRoot, 0o700); err != nil {
 			t.Fatal(err)
 		}
-		desktopCatalogJSON(t, filepath.Join(n.codexHome(), codexGlobalStateJSONName), map[string]any{
-			"local-projects": map[string]codexAppProject{"p1": newCodexAppProject("Healthy Project", []string{projectRoot})},
+		desktopCatalogJSON(t, filepath.Join(n.codexHome(), appdb.GlobalStateJSONName), map[string]any{
+			"local-projects": map[string]codexAppProject{"p1": appdb.NewCodexAppProject("Healthy Project", []string{projectRoot})},
 		})
 		slowRoot := t.TempDir()
 		slowHome := canonicalCodexHome(filepath.Join(slowRoot, ".codex"), n.home)
@@ -934,7 +882,6 @@ func TestCodexBlockedHomeDoesNotStallDesktopWorkspaces(t *testing.T) {
 		}
 		n.configureCodex(proto.CodexConfig{Homes: []string{slowHome}})
 		blockCodexGlobsFor(t, n, slowHome, &codexAppDBGlob)
-
 		rows, sources, _ := n.desktopWorkspaces()
 		if sources != 1 || !slices.ContainsFunc(rows, func(w proto.Workspace) bool { return w.Title == "Healthy Project" }) {
 			t.Fatalf("desktopWorkspaces missed healthy project: sources=%d rows=%+v", sources, rows)
@@ -996,12 +943,12 @@ func TestCodexBlockedHomeDoesNotStallOldTranscriptAndHistory(t *testing.T) {
 		wantSlow := rolloutPath(slowHome, slowRaw)
 
 		_, unblock := blockCodexGlobsFor(t, n, slowHome, &codexTranscriptGlob, &codexAppDBGlob)
-		if got := n.oldCodexTranscript(fastID); got != wantFast {
+		if got := n.oldCodexTranscriptIn(fastID, nil); got != wantFast {
 			t.Fatalf("oldCodexTranscript(fast) = %q, want %q", got, wantFast)
 		}
 
 		// A lookup that skipped the blocked home must not poison the negative cache for slowID.
-		if got := n.oldCodexTranscript(slowID); got != "" {
+		if got := n.oldCodexTranscriptIn(slowID, nil); got != "" {
 			t.Fatalf("oldCodexTranscript(slow while blocked) = %q, want empty", got)
 		}
 
@@ -1014,7 +961,7 @@ func TestCodexBlockedHomeDoesNotStallOldTranscriptAndHistory(t *testing.T) {
 
 		// Once unblocked, slowID resolves immediately without waiting for a negative cache TTL.
 		unblock()
-		if got := n.oldCodexTranscript(slowID); got != wantSlow {
+		if got := n.oldCodexTranscriptIn(slowID, nil); got != wantSlow {
 			t.Fatalf("oldCodexTranscript(slow after unblock) = %q, want %q", got, wantSlow)
 		}
 	})
@@ -1028,13 +975,13 @@ func TestCodexListKeepsJoinedPaneWithAbsentHome(t *testing.T) {
 	if ok, absent := n.codexHomeStatus(home, time.Now().Add(n.codexHomeListBudget())); !ok || !absent {
 		t.Fatalf("home status = (%t, %t), want a confirmed absent home", ok, absent)
 	}
-	pass := newCodexListPass()
+	pass := newListRound()
 	rows := n.sessionListIn(t.Context(), false, pass)
 	row := requireCodexSession(t, rows, remoteRaw)
 	if row.Status != proto.StatusIdle || row.CodexRoute != codexRouteAppServer || row.PaneID != "w1:p1" || !row.Capabilities.Terminal {
 		t.Fatalf("joined pane lost its live status or controls: %+v", row)
 	}
-	if pass.homeUnavailable(home) {
+	if pass.rolloutFacts().homeUnavailable(home) {
 		t.Fatal("the list marked a confirmed absent home unavailable")
 	}
 }

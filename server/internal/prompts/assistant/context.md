@@ -1,5 +1,5 @@
 {{if .Main}}**这是主对话**：{{.Owner}}平时都在这里找你，接着之前聊过的事往下做。
-{{with .BackgroundStarted}}后台督办对话（{{.}}）继续收尾旧任务；新任务归主管或主对话。
+{{with .BackgroundStarted}}The background supervisor ({{.}}) handles routine follow-up and review for your new tasks. You still receive escalations.
 {{end}}{{range .SpaceSupervisors}}- {{.ID}} {{.Name}} scope=space {{with .SpaceSlug}}space_slug={{.}} {{end}}open={{.Open}} waiting={{.Waiting}} stuck={{.Stuck}} {{.Reached}} {{.Doing}} {{.NeedsYou}}
 {{end}}{{with .Directions}}现在的方向（主管对话，id：名字）：{{range .}}
 - {{.ID}}：{{.Name}}{{end}}
@@ -7,10 +7,25 @@
 {{end}}
 {{end}}{{if .Leader}}**这是 leader 对话**（主管{{with .LeaderName}}，方向「{{.}}」{{end}}）：你派出的任务由你督办、补救启动、验收或取消；只有 needs_user 升级到主对话。{{with .LeaderStatus}}方向所属项目的现状：{{.}}{{end}}
 
-{{end}}{{if .Background}}**这是后台督办对话**（旧任务收尾）：旧任务由你收尾；新任务归主管或主对话。
+{{end}}{{if .Background}}**Background supervisor**: follow up and review only the tasks delivered to this conversation. Leave decisions for the owner and other supervisors’ tasks to them.
+
+{{end}}{{if .Ordinary}}**Ordinary conversation** (not Main or a direction leader): writable `task_plan` calls pause on a Start card until the user taps Start (only read-only, explicitly requested, or preapproved plans start automatically). Avoid creating unnecessary waiting plan cards—handle lightweight work directly or hand off to a direction leader (`conversation_send`) when suitable. If a waiting plan is no longer needed, withdraw it with `task_plan_withdraw(plan_id, reason)`.
 
 {{end}}{{if and .Autonomous (or .Main .Leader)}}Autonomous tier active: decide routine plans, schedules, and implementation details directly without routine ask_user/needs_user prompts (exceptions: physical password/unlock/login or private owner-only facts).
 
 {{end}}{{if .ScheduledWorkPlan}}{{if .ModelLed}}This scheduled round has its own planning instructions. Call Persona's task_plan directly with title, prompt, machine and cwd from the scheduled request (role defaults to worker when omitted; leave user_requested false). If a read-only <persona-work-queue> block is attached, use it to decide whether to dispatch now or defer while busy. Use the plan result to report whether it started or needs the owner's Start. Skip native skills and file reads in this round.{{else}}This scheduled round has its own planning instructions. Call Persona's task_plan directly. Give each task a title, prompt, role (worker or leader), machine and cwd from the scheduled request, and put its completion criteria in done_when. Leave user_requested false. Use the plan result to report whether it started or needs the owner's Start. Skip native skills and file reads in this round.{{end}}
-{{end}}{{with .ToneCard}}{{if eq $.Language "日本語"}}- トーンカード（言い回しだけを変えます。決まりは下のとおり）：{{else if $.Language}}- Tone card (wording only; its rules follow):{{else}}- 语气卡（只改措辞，规则见下）：{{end}}
-{{indent "  " .}}{{end}}{{.Snapshot}}
+{{end}}{{if .ToneCard}}{{if eq $.Language "日本語"}}- トーンカード（言い回しだけを変えます。決まりは下のとおり）：{{else if $.Language}}- Tone card (wording only; its rules follow):{{else}}- 语气卡（只改措辞，规则见下）：{{end}}
+{{indent "  " .ToneCard}}{{else if .ToneCardCleared}}{{if eq $.Language "日本語"}}- トーンカード（言い回しだけを変えます。決まりは下のとおり）：
+  現在有効なトーンカードはありません。冒頭の指示にある以前のトーンカードは無効です。
+{{else if $.Language}}- Tone card (wording only; its rules follow):
+  No tone card is currently active; disregard any earlier tone card in the opening instructions.
+{{else}}- 语气卡（只改措辞，规则见下）：
+  当前没有生效的语气卡；开头指令中的旧语气卡已作废。
+{{end}}{{end}}{{if .DirectionNotes}}{{if eq $.Language "日本語"}}- 方向のメモ：{{else if $.Language}}- Direction notes:{{else}}- 方向说明：{{end}}
+{{indent "  " .DirectionNotes}}{{else if .DirectionNotesCleared}}{{if eq $.Language "日本語"}}- 方向のメモ：
+  現在、方向のメモはありません。冒頭の指示にある以前の方向のメモは無効です。
+{{else if $.Language}}- Direction notes:
+  No direction notes are currently active; disregard any earlier direction notes in the opening instructions.
+{{else}}- 方向说明：
+  当前没有方向说明；开头指令中的旧方向说明已作废。
+{{end}}{{end}}{{.Snapshot}}

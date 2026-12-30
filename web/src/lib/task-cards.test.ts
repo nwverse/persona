@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { taskCardSlots, taskInConversation, taskMeter, taskSubtaskMeter, upsertTaskCards, type TaskCardMetadata } from "./task-cards";
+import { taskCardSlots, taskInConversation, taskMeter, taskSubtaskMeter, todoBelongsToOtherDirection, upsertTaskCards, type TaskCardMetadata } from "./task-cards";
 import type { TaskPlan, FeedItem } from "./feed";
 import type { Todo } from "./todos";
 import type { Session } from "./types";
@@ -163,5 +163,55 @@ describe("expired ask_user question homes to its asking conversation (#1617)", (
     const slots = taskCardSlots("c-asker", [], [], {}, [expiredAsk]);
     expect(slots.map((s) => s.todo_id)).toEqual(["todo_ask_ix123"]);
     expect(taskCardSlots("c-other", [], [], {}, [expiredAsk])).toEqual([]);
+  });
+});
+
+describe("taskInConversation direction membership (#40070)", () => {
+  const needsUserInDir: Todo = {
+    ...todo,
+    id: "t-needs-dir",
+    origin: "main",
+    effective_direction_id: "dir-1",
+    supervision: { supervisor: "main", state: "needs_user" },
+    ask: { verdict: "Choose rollout", outcome: "decide", asked_at: at },
+  };
+  const userCheckInDir: Todo = {
+    ...todo,
+    id: "t-verify-dir",
+    origin: "other-chat",
+    effective_direction_id: "dir-1",
+    supervision: { supervisor: "main", state: "user_check" },
+    ask: { verdict: "Please verify", asked_at: at },
+  };
+  const explicitDir: Todo = {
+    ...todo,
+    id: "t-explicit-dir",
+    origin: "main",
+    direction_id: "dir-2",
+  };
+
+  it("matches tasks by effective_direction_id and direction_id even when origin and supervisor differ", () => {
+    expect(taskInConversation(needsUserInDir, "dir-1")).toBe(true);
+    expect(taskInConversation(userCheckInDir, "dir-1")).toBe(true);
+    expect(taskInConversation(needsUserInDir, "dir-2")).toBe(false);
+    expect(taskInConversation(explicitDir, "dir-2")).toBe(true);
+    expect(taskInConversation(explicitDir, "dir-1")).toBe(false);
+    expect(taskInConversation(needsUserInDir, "")).toBe(false);
+  });
+
+  it("includes effective_direction_id tasks in taskCardSlots for the direction conversation", () => {
+    const slots = taskCardSlots("dir-1", [], [], {}, [needsUserInDir, userCheckInDir, explicitDir]);
+    expect(slots.map((s) => s.todo_id)).toEqual(["t-needs-dir", "t-verify-dir"]);
+    expect(taskCardSlots("dir-2", [], [], {}, [needsUserInDir, userCheckInDir, explicitDir]).map((s) => s.todo_id))
+      .toEqual(["t-explicit-dir"]);
+  });
+
+  it("identifies tasks belonging to another direction via effective_direction_id or direction_id", () => {
+    expect(todoBelongsToOtherDirection({ effective_direction_id: "dir-1" }, "main")).toBe(true);
+    expect(todoBelongsToOtherDirection({ direction_id: "dir-2" }, "main")).toBe(true);
+    expect(todoBelongsToOtherDirection({ effective_direction_id: "main" }, "main")).toBe(false);
+    expect(todoBelongsToOtherDirection({ direction_id: "main" }, "main")).toBe(false);
+    expect(todoBelongsToOtherDirection({ effective_direction_id: "  ", direction_id: "" }, "main")).toBe(false);
+    expect(todoBelongsToOtherDirection({}, "main")).toBe(false);
   });
 });

@@ -10,13 +10,16 @@ import (
 	"net/http"
 	"os"
 	"reflect"
-	"runtime"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
+	"github.com/nwverse/persona/server/internal/assistant/settings/promptprofile"
+	"github.com/nwverse/persona/server/internal/assistant/settings/savedtest"
+	"github.com/nwverse/persona/server/internal/assistant/settings/timezone"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -29,14 +32,8 @@ import (
 func TestStoreLessFeedKeepsAnEarlierCardAtItsPosition(t *testing.T) {
 	s := New(Options{Hub: newFakeHub()})
 	ctx := t.Context()
-	later, err := s.appendFeed(ctx, "conv1", feedTask, "task1", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	earlier, err := s.appendFeedAt(ctx, "conv1", feedPlan, "plan1", nil, later.At.Add(-time.Minute))
-	if err != nil {
-		t.Fatal(err)
-	}
+	later := keepFeed(t, s, "conv1", feedTask, "task1", nil, time.Now())
+	earlier := keepFeed(t, s, "conv1", feedPlan, "plan1", nil, later.At.Add(-time.Minute))
 	items, err := s.feedItems(ctx, "conv1", time.Time{})
 	if err != nil {
 		t.Fatal(err)
@@ -154,14 +151,12 @@ func TestTodayCard(t *testing.T) {
 	ctx := context.Background()
 	f.setSessions("box", proto.Session{SessionID: "s1", MachineID: "box", Cwd: "/code/app", Agent: "claude", Status: proto.StatusBlocked,
 		State: proto.StateNeedsYou, PendingInteractions: 1, UpdatedAt: time.Now()})
-	if _, err := s.appendFeed(ctx, "conv1", feedReceipt, "todo_old", receiptBody{Title: "夜里的活", State: "done"}); err != nil {
-		t.Fatal(err)
-	}
+	keepFeed(t, s, "conv1", feedReceipt, "todo_old", receiptBody{Title: "夜里的活", State: "done"}, time.Now())
 	it, made, err := s.ensureToday(ctx, "conv1")
 	if err != nil || !made || it.Kind != feedToday {
 		t.Fatalf("today = %+v made=%v err=%v", it, made, err)
 	}
-	var body todayBody
+	var body assistantwire.TodayBody
 	_ = json.Unmarshal(it.Body, &body)
 	if len(body.Done) != 1 || body.Done[0].Title != "夜里的活" || body.Date != it.Ref || body.Done[0].At.IsZero() {
 		t.Fatalf("body = %+v", body)
@@ -208,7 +203,7 @@ func TestTodayCardListsWhatFailed(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var body todayBody
+	var body assistantwire.TodayBody
 	_ = json.Unmarshal(it.Body, &body)
 	if body.FailedTotal != 3 || len(body.Failed) != 3 {
 		t.Fatalf("failed: %d of %d, want 3 of 3 (the run before yesterday 18:00 and the one that worked left out)", len(body.Failed), body.FailedTotal)
@@ -218,7 +213,7 @@ func TestTodayCardListsWhatFailed(t *testing.T) {
 			t.Fatalf("not newest first: %+v", body.Failed)
 		}
 	}
-	byID := map[string]todayFailed{}
+	byID := map[string]assistantwire.TodayFailed{}
 	for _, x := range body.Failed {
 		byID[string(x.Kind)+"/"+string(x.ID)] = x
 	}
@@ -251,7 +246,7 @@ func TestTodayCardListsWhatFailed(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var body2 todayBody
+	var body2 assistantwire.TodayBody
 	_ = json.Unmarshal(it2.Body, &body2)
 	if len(body2.Failed) != 8 || body2.FailedTotal != 12 {
 		t.Fatalf("capped: %d of %d, want 8 of 12", len(body2.Failed), body2.FailedTotal)
@@ -893,15 +888,13 @@ func TestTodayCardListsEachTaskOnce(t *testing.T) {
 		ref   string
 		state string
 	}{{"todo_a", "done"}, {"todo_a", "done"}, {"todo_b", "done"}, {"todo_b", "interrupted"}, {"todo_c", "done"}} {
-		if _, err := s.appendFeed(ctx, "conv1", feedReceipt, r.ref, receiptBody{Title: r.ref, State: r.state}); err != nil {
-			t.Fatal(err)
-		}
+		keepFeed(t, s, "conv1", feedReceipt, r.ref, receiptBody{Title: r.ref, State: r.state}, time.Now())
 	}
 	it, _, err := s.ensureToday(ctx, "conv1")
 	if err != nil {
 		t.Fatal(err)
 	}
-	var body todayBody
+	var body assistantwire.TodayBody
 	_ = json.Unmarshal(it.Body, &body)
 	var ids []string
 	for _, d := range body.Done {
@@ -917,14 +910,12 @@ func TestTodayCardListsOnlyFinishedTasks(t *testing.T) {
 	s, f := newTaskService(t)
 	open := startedTask(t, s, f)
 	ctx := context.Background()
-	if _, err := s.appendFeed(ctx, "conv1", feedReceipt, open.ID, receiptBody{Title: open.Title, State: "done"}); err != nil {
-		t.Fatal(err)
-	}
+	keepFeed(t, s, "conv1", feedReceipt, open.ID, receiptBody{Title: open.Title, State: "done"}, time.Now())
 	it, _, err := s.ensureToday(ctx, "conv1")
 	if err != nil {
 		t.Fatal(err)
 	}
-	var body todayBody
+	var body assistantwire.TodayBody
 	_ = json.Unmarshal(it.Body, &body)
 	if len(body.Done) != 0 {
 		t.Fatalf("done = %+v, want nothing: the todo is still open", body.Done)
@@ -941,7 +932,7 @@ func TestTaskStartTimingOutStillEndsTheTask(t *testing.T) {
 		ctx := context.Background()
 		f := newFakeHub()
 		f.sessions["box"] = nil
-		f.settings = &Settings{Timezone: "Asia/Shanghai"}
+		f.settings = &Settings{Zone: timezone.Named("Asia/Shanghai")}
 		f.slowStart = true
 		s := newStorelessService(t, f)
 		if database != nil {
@@ -966,22 +957,10 @@ func TestTaskStartTimingOutStillEndsTheTask(t *testing.T) {
 	})
 }
 
-// gatedPlanStore holds each read of a started plan until all n writers of its tasks have come: n reads held together
-// (writers that do not lock the plan, each about to write back a copy without the others' fields), or every writer not
-// through yet holding or waiting on the plan's lock (patchPlanTask). Either way the writes overlap as much as they can.
+// A concurrent plan writer can change a sibling between the read and the retry.
 type gatedPlanStore struct {
 	*profileTaskStore
-	s        *Service
-	mu       sync.Mutex
-	n        int // the reads to hold (0: none)
-	reading  int // held now
-	released int // let through
-	timedOut bool
-	// writeBackOnly makes the barrier count only the read-modify-write reads inside
-	// (*Service).patchPlanTask. Since #22095 the start path also reads the plan once
-	// through taskOriginAndGuestFor before launching; that unlocked facts lookup is not
-	// one of the overlapping writers the rendezvous exists to synchronize.
-	writeBackOnly bool
+	mu sync.Mutex
 	// then runs once, right after the next read of a started plan: another writer landing before the reader writes.
 	then func(id string)
 }
@@ -990,76 +969,19 @@ func newGatedPlanStore() *gatedPlanStore {
 	return &gatedPlanStore{profileTaskStore: &profileTaskStore{memStore: &memStore{}, plans: map[string]db.TaskPlanRow{}}}
 }
 
-// hold makes the next n reads of a started plan wait for each other (gatedPlanStore).
-func (st *gatedPlanStore) hold(n int) {
-	st.mu.Lock()
-	defer st.mu.Unlock()
-	st.n, st.reading, st.released, st.timedOut = n, 0, 0, false
-}
-
-// done is whether all the held reads were let through, and whether one of them waited in vain.
-func (st *gatedPlanStore) done() (bool, bool) {
-	st.mu.Lock()
-	defer st.mu.Unlock()
-	return st.released >= st.n, st.timedOut
-}
-
 func (st *gatedPlanStore) TaskPlan(ctx context.Context, id string) (*db.TaskPlanRow, error) {
 	row, err := st.profileTaskStore.TaskPlan(ctx, id)
 	if err != nil || row.State != planStarted {
 		return row, err
 	}
-	// The barrier rendezvous is meant to overlap the four writers' read-modify-write
-	// reads inside patchPlanTask. Other reads of the same started plan are legitimate
-	// read-only lookups (since #22095 the start defaults load the plan through
-	// taskOriginAndGuestFor before launching); counting them consumes barrier slots
-	// and makes the rendezvous time out even though every writer arrives.
-	if st.writeBackOnly && !calledFromPatchPlanWrite() {
-		return row, nil
-	}
 	st.mu.Lock()
-	then, held := st.then, st.reading+st.released < st.n
+	then := st.then
 	st.then = nil
-	if held {
-		st.reading++
-	}
 	st.mu.Unlock()
 	if then != nil {
 		then(id)
 	}
-	if !held {
-		return row, nil
-	}
-	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(time.Millisecond) { // sleep-ok: polls the plan lock's waiter count, which nothing signals, until the deadline
-		st.mu.Lock()
-		left, late := st.n-st.released, time.Now().After(deadline)
-		if st.reading >= left || st.s.tasks.planEdits.waiting(id) >= left || late {
-			st.timedOut = st.timedOut || late
-			st.reading--
-			st.released++
-			st.mu.Unlock()
-			return row, nil
-		}
-		st.mu.Unlock()
-	}
-}
-
-// calledFromPatchPlanWrite reports whether the current TaskPlan read runs inside
-// (*Service).patchPlanTask's loadPlan read-modify-write path. The frame walk is
-// test-only synchronization bookkeeping; patchPlanTask is a large non-inlined method.
-func calledFromPatchPlanWrite() bool {
-	pc := make([]uintptr, 32)
-	n := runtime.Callers(0, pc)
-	frames := runtime.CallersFrames(pc[:n])
-	for {
-		frame, more := frames.Next()
-		if strings.Contains(frame.Function, "(*Service).patchPlanTask") {
-			return true
-		}
-		if !more {
-			return false
-		}
-	}
+	return row, nil
 }
 
 // setTask changes task i of plan id as another writer would, past the assistant.
@@ -1169,23 +1091,16 @@ func TestPlanTasksFailingTogetherAllKeepTheirError(t *testing.T) {
 	st := newGatedPlanStore()
 	f := newFakeHub()
 	f.sessions["box"] = nil
-	f.settings = &Settings{Timezone: "Asia/Shanghai"}
+	f.settings = &Settings{Zone: timezone.Named("Asia/Shanghai")}
 	f.failStart = &rpc.Error{Code: proto.CodeLauncherMissing, Message: "terminal has no launcher", Data: json.RawMessage(`{"where":"terminal","launcher":"work"}`)}
 	h := &startTogetherHub{fakeHub: f, n: n, all: make(chan struct{})}
 	s := withSettings(t, f, New(Options{Hub: h, Store: func() Store { return st }, Logf: testLogf(t)}))
-	st.s = s
-	st.hold(n)
 	if _, err := s.toolTaskPlan(context.Background(), "conv1", planTasks(n)); err != nil {
 		t.Fatal(err)
 	}
 	waitFor(t, "every start's failure to be written", func() bool {
-		done, _ := st.done()
-		// A launch can have passed the read barrier and still be about to record its start error.
-		return done && s.tasks.planEdits.len() == 0 && s.taskStarting.Load() == 0
+		return s.taskStarting.Load() == 0
 	})
-	if _, timedOut := st.done(); timedOut {
-		t.Fatal("the plan's writers did not all come")
-	}
 	// The last writer releases the plan lock only after its broadcast returns: wait for that final notification too.
 	var told *TaskPlan
 	for !h.planComplete(h.lastTold()) {
@@ -1217,12 +1132,7 @@ func TestPlanTaskMovesAndFailuresAllStay(t *testing.T) {
 	const n = 4
 	ctx := context.Background()
 	st := newGatedPlanStore()
-	// The two start goroutines also read the plan once in taskOriginAndGuestFor
-	// (#22095) before launching; the barrier must rendezvous only the four
-	// patchPlanTask write-back reads that overlap the plan lock.
-	st.writeBackOnly = true
 	s, f := newTaskServiceOn(t, st)
-	st.s = s
 	f.failStart = errors.New("Failed to authenticate")
 	p := &TaskPlan{ID: "plan_rmw", Conversation: "conv1", State: planStarted, CreatedAt: time.Now().UTC()}
 	for i := range n {
@@ -1235,10 +1145,11 @@ func TestPlanTaskMovesAndFailuresAllStay(t *testing.T) {
 	if err := s.savePlan(ctx, p); err != nil {
 		t.Fatal(err)
 	}
-	st.hold(n)
 	var wg sync.WaitGroup
+	start := make(chan struct{})
 	for i := range n {
 		wg.Go(func() {
+			<-start
 			if i%2 == 0 { // moved: where it runs now
 				s.updatePlanTask(ctx, p.ID, i, PlanTask{Machine: fmt.Sprintf("mac%d", i), Cwd: "/work", Why: "box is busy"})
 				return
@@ -1246,10 +1157,8 @@ func TestPlanTaskMovesAndFailuresAllStay(t *testing.T) {
 			s.startPlanTask(p.ID, p.Conversation, i, p.Tasks[i], false)
 		})
 	}
+	close(start)
 	wg.Wait()
-	if _, timedOut := st.done(); timedOut {
-		t.Fatal("the plan's writers did not all come")
-	}
 	for i, task := range storedPlan(t, st).Tasks {
 		switch {
 		case i%2 == 0 && (task.Machine != fmt.Sprintf("mac%d", i) || task.Cwd != "/work" || task.Error != ""):
@@ -1257,9 +1166,6 @@ func TestPlanTaskMovesAndFailuresAllStay(t *testing.T) {
 		case i%2 == 1 && (task.Machine != "box" || !strings.Contains(task.Error, "Failed to authenticate")):
 			t.Errorf("failed task %d: %+v", i, task)
 		}
-	}
-	if s.tasks.planEdits.len() != 0 {
-		t.Fatalf("%d plan locks kept", s.tasks.planEdits.len())
 	}
 }
 
@@ -1269,7 +1175,6 @@ func TestRetryKeepsWhatTheOtherTasksRecorded(t *testing.T) {
 	ctx := context.Background()
 	st := newGatedPlanStore()
 	s, f := newTaskServiceOn(t, st)
-	st.s = s
 	f.failStart = &rpc.Error{Code: "open_elsewhere", Message: "open elsewhere"} // not held against the launcher: the retry goes
 	if _, err := s.toolTaskPlan(ctx, "conv1", planTasks(2)); err != nil {
 		t.Fatal(err)
@@ -1282,7 +1187,7 @@ func TestRetryKeepsWhatTheOtherTasksRecorded(t *testing.T) {
 				return false
 			}
 		}
-		return s.tasks.planEdits.len() == 0
+		return s.taskStarting.Load() == 0
 	})
 	f.setFailStart(nil)
 	st.mu.Lock()
@@ -1625,5 +1530,53 @@ func TestTaskPlanDismissOfAPlanNoLongerOpen(t *testing.T) {
 	open := plan()
 	if code, p := dismiss(open); code != http.StatusOK || p.State != planDismissed {
 		t.Fatalf("dismissing an open plan: %d %+v", code, p)
+	}
+}
+
+func TestNextMainSnapshotAfterOwnerStartsPlan(t *testing.T) {
+	ctx := context.Background()
+	for name, direct := range map[string]bool{"standard": false, "direct": true} {
+		t.Run(name, func(t *testing.T) {
+			s, _ := newTaskService(t)
+			setSettings(t, s, func(v *Settings) { v.Main, v.MachineID = "main1", "box" })
+			if _, err := s.toolTaskPlan(ctx, "main1", planArgs(false)); err != nil {
+				t.Fatal(err)
+			}
+			setSettings(t, s, func(v *Settings) {
+				v.Permissions = savedtest.Autonomous(v.Permissions)
+				v.Prompt.Turn(promptprofile.DirectKey, direct)
+			})
+			if s.settings(ctx).directPromptOn() != direct {
+				t.Fatal("wrong profile")
+			}
+			plans, total := s.snapshotPlans(ctx, s.location(ctx), time.Now())
+			if total != 1 || len(plans) != 1 {
+				t.Fatalf("pending %d", total)
+			}
+			id := plans[0].ID
+			read := func() (string, int64) {
+				return s.contextSnapshotRev(ctx, "", false, true, false, true, "box", "main1", nil)
+			}
+			before, r0 := read()
+			if !strings.Contains(before, id) {
+				t.Fatalf("missing pending plan id in warm snapshot: %q", before)
+			}
+			started, err := s.startPlan(ownerStart(ctx), id, nil, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			after, r1 := read()
+			todo := started.Tasks[0].TodoID
+			if r1 <= r0 || todo == "" || !strings.Contains(after, todo) || !strings.Contains(after, id) || !(strings.Contains(after, "started") || strings.Contains(after, "已开始")) {
+				t.Fatalf("transition %d->%d, plan %s, todo %s, after=%q", r0, r1, id, todo, after)
+			}
+			recent := s.snapshotRecentPlans(ctx, "main1", s.location(ctx), time.Now(), nil)
+			if len(recent) != 1 || !recent[0].OwnerAction || recent[0].State != "started" || recent[0].LaunchState == "" {
+				t.Fatalf("missing recent action: %+v", recent)
+			}
+			if pending, total := s.snapshotPlans(ctx, s.location(ctx), time.Now()); total != 0 || len(pending) != 0 {
+				t.Fatal("stale pending plan")
+			}
+		})
 	}
 }

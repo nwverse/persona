@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/nwverse/persona/server/internal/compat"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -20,8 +19,12 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/buswire"
+	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/hub/clientop"
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
+	"github.com/nwverse/persona/server/internal/hub/publicshare"
+	"github.com/nwverse/persona/server/internal/hub/pushburst"
 	"github.com/nwverse/persona/server/internal/hub/routeowner"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/managerconf"
@@ -53,32 +56,48 @@ type assistantState struct {
 	// toolsFresh: tools were asked for since it last connected (another manager's are asked when needed).
 	toolsFresh bool
 
-	helloMu   sync.Mutex
-	lastHello string      // the hello answer it last got (manager.hello, manager.updated), as JSON
-	updating  atomic.Bool // a manager.updated check is on its way
+	helloMu       sync.Mutex
+	lastHello     string      // the hello answer it last got (manager.hello, manager.updated), as JSON
+	updating      atomic.Bool // a manager.updated check is on its way
+	skipTaskDelay atomic.Bool // tests: settle tasks immediately for this hub's assistant
 
 }
 
-// taskSettleDelay is how long the assistant lets a task's agents stay still before the task counts as done: the
-// delay of the hub's own finished push (tests shorten it).
-var taskSettleDelay = func(c NotifyConfig) time.Duration { return c.doneDelay() }
+// authorizeProjectTodo asks the managers whose ptc_ credential tok is (httpauth/ptc.go); the verdict's manager decides.
+func (h *Hub) authorizeProjectTodo(ctx context.Context, tok string) (principal, bool, error) {
+	v, id, err := httpauth.PTCAsk(ctx, tok, h.listManagers, h.busConnOf, func(err error) bool { return errors.Is(err, errBusOffline) })
+	if v == nil {
+		return principal{}, false, err
+	}
+	return principal{ID: "ptc:" + string(v.CredentialID), Name: "project-todo", Role: httpauth.PTCRole, Manager: id, ptc: v}, true, nil
+}
 
 // assistantRoutesRelayed relays the apps' requests on the assistant's routes to it (http.request, forwardHTTP: the
 // caller's role goes with them); while it is not connected they are answered 503 assistant_offline.
 func (h *Hub) assistantRoutesRelayed(api *http.ServeMux) {
 	for _, pattern := range assistantwire.Routes {
+		if slices.Contains(assistantwire.ReactionRoutes, pattern) {
+			api.HandleFunc(pattern, httpauth.ReactionHandler(func(r *http.Request) (string, bool) {
+				p := principalOf(r.Context())
+				return p.Role, userDeviceWrite(p)
+			}, h.scopedPublicSession, h.sessionOwner, h.forwardHTTP))
+			continue
+		}
+		if httpauth.PTCRouteAllowed(pattern) { // an integration route: a ptc_ principal, to the manager that vouched for it
+			api.HandleFunc(pattern, httpauth.PTCOnly(func(r *http.Request) (string, bool) { p := principalOf(r.Context()); return p.Manager, p.ptc != nil }, h.forwardHTTP))
+			continue
+		}
+		if isUIPlacementsRoute(pattern) {
+			api.HandleFunc(pattern, h.forwardUIPlacements)
+			continue
+		}
 		switch pattern {
 		case assistantwire.RouteHealthCatalogMedia:
 			api.HandleFunc(pattern, h.forwardHealthCatalogMedia)
 			continue
-		case assistantwire.RouteUIPlacementsGet, assistantwire.RouteUIPlacementsPatch,
-			assistantwire.RoutePrivatePlacementsGet, assistantwire.RoutePrivatePlacementsPatch:
-			api.HandleFunc(pattern, h.forwardUIPlacements)
-			continue
-		case assistantwire.RouteCapabilityInspect:
+		case assistantwire.RouteCapabilityInspect, assistantwire.RouteWorkspaceReclaimSummary, assistantwire.RouteWorkspaceReclaimRun:
 			api.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) {
-				if !isFullCredential(principalOf(r.Context())) {
-					writeErr(w, http.StatusForbidden, i18n.Err("assistant-capabilities.owner_only"))
+				if !h.requireStorageFullRole(w, r) {
 					return
 				}
 				h.forwardOwned(w, r, h.byRequest)
@@ -115,7 +134,11 @@ func (h *Hub) assistantRoutesRelayed(api *http.ServeMux) {
 			continue
 		}
 		if pattern == assistantwire.RouteAgentIdleArchive || pattern == assistantwire.RouteAgentIdleArchiveAudit {
-			api.HandleFunc(pattern, h.forwardAgentIdleArchive)
+			api.HandleFunc(pattern, h.forwardAgentManagerCap(assistantwire.CapabilityAgentSessionIdleArchive, "agent_idle_archive_unsupported"))
+			continue
+		}
+		if pattern == assistantwire.RouteAgentHiddenList || pattern == assistantwire.RouteAgentHide || pattern == assistantwire.RouteAgentUnhide {
+			api.HandleFunc(pattern, h.forwardAgentManagerCap(assistantwire.CapabilityAgentSessionVisibility, "agent_visibility_unsupported"))
 			continue
 		}
 		if pattern == "POST /api/v1/sessions/{mid}/{sid}/autoname" { // a full device, a capable owner (agent_autoname.go)
@@ -125,7 +148,7 @@ func (h *Hub) assistantRoutesRelayed(api *http.ServeMux) {
 		if pattern == assistantwire.RouteOutboundAdaptTone || pattern == assistantwire.RouteOutboundDocBrief {
 			api.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) {
 				if !userDeviceWrite(principalOf(r.Context())) {
-					writeErrCode(w, http.StatusForbidden, codeMessagingWriteNeedsDevice, errMessagingWriteNeedsDevice)
+					writeErrCode(w, http.StatusForbidden, httpauth.CodeMessagingWriteNeedsDevice, httpauth.ErrMessagingWriteNeedsDevice)
 					return
 				}
 				h.forwardOwned(w, r, h.byRequest)
@@ -140,7 +163,7 @@ func (h *Hub) assistantRoutesRelayed(api *http.ServeMux) {
 			api.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) { h.mergeList(w, r, key, h.forwardHTTP) })
 			continue
 		}
-		if pattern == todoPlacesRoute { // the To-dos places: every manager's, joined (todo_view.go)
+		if pattern == todoPlacesRoute || pattern == assistantwire.TaskWorkspaceWave0Places { // the To-dos places: every manager's, joined (todo_view.go); the module alias is the same read
 			api.HandleFunc(pattern, h.mergeTodoPlaces)
 			continue
 		}
@@ -178,6 +201,13 @@ func (h *Hub) assistantRoutesRelayed(api *http.ServeMux) {
 		if todoReceipt { // relayed as a send: one cut off on the way may have been taken (todo_receipts.go)
 			relay = h.todoRelay(todoKind, by)
 		}
+		if pattern == "POST /api/v1/assistant/conversations/{id}/aside" {
+			relay = func(w http.ResponseWriter, r *http.Request) {
+				if id, ok := h.owner(w, r, by); ok && httpauth.GuardAsideImages(w, r, h.busConnOf(id) == nil || h.managerCan(id, assistantwire.CapabilityAssistantAsideImages)) {
+					h.forwardHTTP(w, r, id)
+				}
+			}
+		}
 		if pattern == "POST /api/v1/sessions/{mid}/{sid}/unread-promote" {
 			next := relay
 			relay = h.extensionControllable(func(w http.ResponseWriter, r *http.Request) {
@@ -195,6 +225,10 @@ func (h *Hub) assistantRoutesRelayed(api *http.ServeMux) {
 		if pattern == "GET /api/v1/machines/{mid}/launchers/{name}/start-options" {
 			next := relay
 			relay = h.withMachine(func(w http.ResponseWriter, r *http.Request, m *Machine) {
+				if h.isRevokedID(m.cfg.ID) {
+					writeErrCode(w, http.StatusForbidden, "machine_revoked", errors.New("machine is revoked"))
+					return
+				}
 				if h.machineUntrusted(m.cfg.ID) {
 					writeErrCode(w, http.StatusConflict, "machine_pending", errors.New("Confirm this computer before starting a session."))
 					return
@@ -205,8 +239,8 @@ func (h *Hub) assistantRoutesRelayed(api *http.ServeMux) {
 		if slices.Contains(storedTerminalTexts, pattern) {
 			relay = h.withoutTerminalControls(relay)
 		}
-		if kind, ok := meetingReceiptRoutes[pattern]; ok {
-			relay = h.withBodyIDReceipt(kind, relay) // meeting_receipts.go
+		if receipt, ok := assistantwire.RecordingBodyIDReceipt(pattern); ok {
+			relay = clientop.OwnedReceipt(func(w http.ResponseWriter, r *http.Request) (string, bool) { return h.owner(w, r, by) }, withManager, func(next http.HandlerFunc) http.HandlerFunc { return h.withBodyIDReceipt(string(receipt.Kind), next) }, func(w http.ResponseWriter, r *http.Request) { h.forwardHTTP(w, r, managerOfContext(r)) })
 		}
 		if todoReceipt {
 			relay = h.withTodoReceipt(todoKind, relay) // todo_receipts.go
@@ -218,14 +252,9 @@ func (h *Hub) assistantRoutesRelayed(api *http.ServeMux) {
 // storedTerminalTexts are the assistant's routes that keep text it later puts in an agent's prompt (a todo, its
 // decisions, a knowledge-base entry): an extension's token may not send terminal control characters on them either.
 var storedTerminalTexts = []string{
-	"POST /api/v1/todos",
-	"PATCH /api/v1/todos/{id}",
-	"POST /api/v1/todos/{id}/decisions",
-	assistantwire.RouteTaskCreate,
-	assistantwire.RouteTaskEdit,
-	assistantwire.RouteTaskRecordDecision,
-	"PUT /api/v1/kb/{kind}/{id}",
-	"PUT /api/v1/kb/docs/{id}/content",
+	"POST /api/v1/todos", "PATCH /api/v1/todos/{id}", "POST /api/v1/todos/{id}/decisions", assistantwire.RouteTodoCancel,
+	assistantwire.RouteTaskCreate, assistantwire.RouteTaskEdit, assistantwire.RouteTaskCancel, assistantwire.RouteTaskRecordDecision,
+	"PUT /api/v1/kb/{kind}/{id}", "PUT /api/v1/kb/docs/{id}/content",
 }
 
 // Bind the receipt and the relay to the same manager. A replacement connection must advertise its own
@@ -245,13 +274,19 @@ func (h *Hub) startConversationOnce() http.HandlerFunc {
 		r = withManager(withHumanStart(r), id) // a person's own app: its first message is theirs (secret_handoff.go)
 		if legacyAppOwner(r.Context()) {
 			r = r.WithContext(assistantwire.WithReplyInput(r.Context()))
-		} else if !h.isMember() && personSent(r.Context()) {
+		} else if !h.peerComponent().IsMember() && personSent(r.Context()) {
 			if caller, tokenHash, ok := h.admitOwnerDevice(r); ok {
 				proof := h.mintTurnStartProof(id, tokenHash, caller)
 				defer h.deleteTurnStartProof(proof)
 				r = withShareTurnStartProof(r, proof)
 			}
 		}
+		turnDone, ok := h.waitHandoverHoldTurnHTTP(w, r, id, false)
+		if !ok {
+			return
+		}
+		r, finish := clientop.WithStartTurn(r, turnDone)
+		defer finish()
 		h.bus.mu.Lock()
 		c := h.bus.current[id]
 		if c == nil || c.replaced {
@@ -280,7 +315,7 @@ func (h *Hub) startPlanRelayed() http.HandlerFunc {
 		if !ok {
 			return
 		}
-		if !h.isMember() && personSent(r.Context()) && !legacyAppOwner(r.Context()) {
+		if !h.peerComponent().IsMember() && personSent(r.Context()) && !legacyAppOwner(r.Context()) {
 			if planID := strings.TrimSpace(r.PathValue("id")); planID != "" {
 				if caller, tokenHash, ok := h.admitOwnerDevice(r); ok {
 					proof := h.mintPlanStartProof(id, planID, tokenHash, caller)
@@ -312,9 +347,9 @@ func (l assistantLink) helloBase() assistantwire.Hello {
 	// SecretHandoffGate: this hub checks who approves a hand-off card (secret_handoff.go). ArchivedApart: it takes a
 	// machine's archived rows apart from its list (fleet.archived, fleet_link.go). TodoAnswerDelivery: it settles the
 	// receipts of recorded answers (todo.answer_delivery, todo_receipts.go).
-	out := assistantwire.Hello{Locale: string(h.userLang()), SecretHandoffGate: true, ArchivedApart: true, ApprovalMirrors: true,
-		SessionsPatch: proto.DecodeChangedSessions, ContextViewPush: true, QuestionBodyPush: true, TodoAnswerDelivery: true,
-		ModelOverrideWrites: true, ModelSwitchAll: true, NotifyOccurrences: true}
+	out := assistantwire.Hello{Locale: string(h.userLang()), SecretHandoffGate: true, ArchivedApart: true, ApprovalMirrors: true, UIPlacementHubScope: h.hubID(),
+		SessionsPatch: proto.DecodeChangedSessions, IncompleteSessions: true, TodosTold: proto.DecodeChangedSessions, ContextViewPush: true, QuestionBodyPush: true, TodoAnswerDelivery: true,
+		ModelOverrideWrites: true, ModelSwitchAll: true, NotifyOccurrences: true, UnverifiedP0Held: true, LookBundles: true, SlimSnapshot: true, ArchivedPatch: true, CacheInvalidationEvents: true}
 	if m, ok := h.mutesEvent(); ok { // the hub's mutes, before the manager pushes anything (fleet_link.go)
 		out.Mutes = m.Mutes
 	}
@@ -329,12 +364,14 @@ func (l assistantLink) helloBase() assistantwire.Hello {
 	}
 	// The address the apps are told the hub's links start with (hello.go): the managers write theirs from it (#36081).
 	out.PublicURL = strings.TrimRight(strings.TrimSpace(h.cfg.PublicURL), "/")
-	out.Assistant = assistantwire.Placement{MachineID: h.defaultAssistantMachine(), Standby: h.isMember() || h.drQuarantined(), DRQuarantine: h.drQuarantined()}
+	out.Assistant = assistantwire.Placement{MachineID: h.defaultAssistantMachine(), Standby: h.peerComponent().IsMember() || h.drQuarantined(), DRQuarantine: h.drQuarantined()}
 	out.Assistant.Machines = h.machineIDs()
 	out.PersonaView, out.HTMLViews = true, true // for a manager from before #5509, which still reads them
-	out.DoneDelayMS = taskSettleDelay(h.cfg.Notify).Milliseconds()
+	if !h.assistant.skipTaskDelay.Load() {
+		out.DoneDelayMS = h.cfg.Notify.doneDelay().Milliseconds()
+	}
 	// The finished push's timings: the manager's to apply (fleet_push.go there).
-	out.Notify = assistantwire.NotifyTimings{DoneDelayMS: taskSettleDelay(h.cfg.Notify).Milliseconds(),
+	out.Notify = assistantwire.NotifyTimings{DoneDelayMS: out.DoneDelayMS,
 		LongTurnMS: h.cfg.Notify.longTurn().Milliseconds(), BackgroundHoldMS: h.cfg.Notify.backgroundHold().Milliseconds()}
 	out.Models = h.hubModels() // the launchers hub.json's machines add (assistant_models.go)
 	return out
@@ -376,23 +413,23 @@ func (l assistantLink) deviceCallFrom(ctx context.Context, from string, p assist
 			list := []assistantwire.Device{}
 			others := []string{} // ids the hub knows that are not listed: untrusted for now, or absorbed by another entry
 			for _, m := range h.machinesNow() {
-				if h.machineUntrusted(m.cfg.ID) || h.machineOwner(m.cfg.ID) != from { // none of these (machine_trust.go, ownership.go)
+				if h.machineUntrusted(m.cfg.ID) || h.isRevokedID(m.cfg.ID) || h.machineOwner(m.cfg.ID) != from { // none of these (machine_trust.go, ownership.go)
 					others = append(others, m.cfg.ID)
 					continue
 				}
 				m.mu.Lock()
-				online, info := m.online, m.info
+				online, info, detail := m.online, m.info, m.err
 				m.mu.Unlock()
+				computer, browser, _ := h.extrasOf(m)
 				list = append(list, assistantwire.Device{ID: m.cfg.ID, Name: m.name(), Kind: m.kind(), SSHHost: m.cfg.SSHHost, Home: info.Home,
-					HomeReal: info.HomeReal, DataDir: info.DataDir, Online: online, Reachable: m.reachable(), Version: info.Version,
+					HomeReal: info.HomeReal, DataDir: info.DataDir, Online: online, Reachable: m.reachable(), Version: info.Version, StatusTimedOut: !online && proto.MachineStatusTimedOut(detail),
 					ModelConfiguration: info.ModelConfiguration, ClaudeVersion: info.ClaudeVersion, Engine: startEngine(info),
-					TaskInstructions:  info.Protocol > 0 && slices.Contains(info.Capabilities, nodeproto.TaskInstructions),
-					StartIdempotency:  info.Protocol > 0 && slices.Contains(info.Capabilities, nodeproto.StartIdempotency),
-					ScratchWorkspace:  info.Protocol > 0 && slices.Contains(info.Capabilities, nodeproto.ScratchWorkspace),
-					SpaceWorkspace:    info.Protocol > 0 && slices.Contains(info.Capabilities, nodeproto.SpaceWorkspace),
+					BrowserDesktop:   proto.MacBrowserDesktop(info.OS, browser, computer),
+					TaskInstructions: info.Protocol > 0 && slices.Contains(info.Capabilities, nodeproto.TaskInstructions), StartIdempotency: info.Protocol > 0 && slices.Contains(info.Capabilities, nodeproto.StartIdempotency),
+					ScratchWorkspace: info.Protocol > 0 && slices.Contains(info.Capabilities, nodeproto.ScratchWorkspace), SpaceWorkspace: info.Protocol > 0 && slices.Contains(info.Capabilities, nodeproto.SpaceWorkspace),
 					ExternalInventory: info.Protocol > 0 && slices.Contains(info.Capabilities, nodeproto.ExternalLauncherInventory),
 					RepoAdapters:      online && info.Protocol > 0 && slices.Contains(info.Capabilities, nodeproto.RepoAdapters),
-					TodoCreationID:    info.Protocol > 0 && slices.Contains(info.Capabilities, nodeproto.TodoCreationID)})
+					TodoCreationID:    info.Protocol > 0 && slices.Contains(info.Capabilities, nodeproto.TodoCreationID), BoundaryConstraints: info.Protocol > 0 && slices.Contains(info.Capabilities, nodeproto.BoundaryConstraints)})
 			}
 			d := &h.devices
 			d.mu.Lock()
@@ -406,7 +443,8 @@ func (l assistantLink) deviceCallFrom(ctx context.Context, from string, p assist
 				"complete": h.devicesUpFor(from) && !h.trustUnknown(), "others": others, "apps": h.clientAppList(ctx)})
 		case assistantwire.DeviceInteractionsList:
 			list := []proto.Interaction{}
-			for _, ix := range h.pendingInteractions() {
+			cards, _ := h.reported.cards.Snapshot()
+			for _, ix := range cards {
 				// A manager reconnects authoritative operations; display copies belong only in app snapshots.
 				if ix.MirrorOf == "" && cmp.Or(ix.Manager, assistantwire.AssistantID) == from && h.cardAllowed(from, ix) {
 					list = append(list, ix)
@@ -416,8 +454,8 @@ func (l assistantLink) deviceCallFrom(ctx context.Context, from string, p assist
 		}
 	}
 	m := h.localMachine(p.Device)
-	if m == nil || h.machineUntrusted(m.cfg.ID) {
-		return nil, noDevice(p.Device)
+	if m == nil || h.machineUntrusted(m.cfg.ID) || h.isRevokedID(m.cfg.ID) {
+		return nil, rpc.NotSent(noDevice(p.Device))
 	}
 	// The node is reached only while the machine is still from's (busNode.Call checks it again as it sends): a move
 	// after the check does not make this call reach the new manager's node.
@@ -431,7 +469,8 @@ func (l assistantLink) deviceCallFrom(ctx context.Context, from string, p assist
 			return nil, noDevice(p.Device)
 		}
 		list := []proto.Interaction{}
-		for _, ix := range h.pendingInteractions() {
+		cards, _ := h.reported.cards.Snapshot()
+		for _, ix := range cards {
 			// A manager reconnects authoritative operations; display copies belong only in app snapshots.
 			if ix.MirrorOf == "" && (ix.MachineID == "" || ix.MachineID == m.cfg.ID) && cmp.Or(ix.Manager, assistantwire.AssistantID) == from && h.cardAllowed(from, ix) {
 				list = append(list, ix)
@@ -470,7 +509,7 @@ func (l assistantLink) deviceCallFrom(ctx context.Context, from string, p assist
 				Workspace json.RawMessage `json:"backend_workspace"`
 			}
 			if err := json.Unmarshal(identity, &in); err != nil {
-				return nil, err
+				return nil, rpc.NotSent(err)
 			}
 			identity = in.Workspace
 		}
@@ -483,7 +522,7 @@ func (l assistantLink) deviceCallFrom(ctx context.Context, from string, p assist
 			} `json:"plan"`
 		}
 		if json.Unmarshal(identity, &named) != nil || named.Plan.Source.Manager != from || named.Plan.Source.MachineID != p.Device {
-			return nil, &rpc.Error{Code: "invalid_params", Message: "workspace routing identity mismatch"}
+			return nil, rpc.NotSent(&rpc.Error{Code: "invalid_params", Message: "workspace routing identity mismatch"})
 		}
 	}
 	if p.Method == "session.items" && isBackfillItemsParams(p.Params) {
@@ -501,7 +540,7 @@ func (l assistantLink) deviceCallFrom(ctx context.Context, from string, p assist
 			ctx = withLegacyTodoStart(ctx)
 		} else {
 			ctx = withAllowTodoCreationID(ctx)
-			if p.ShareDelegation != nil && !rawParamsHaveResume(p.Params) {
+			if p.ShareDelegation != nil && !publicshare.RawParamsHaveResume(p.Params) {
 				if res := h.verifyShareDelegation(ctx, from, m.cfg.ID, *p.ShareDelegation); res.Verified {
 					ctx = withVerifiedDelegatedShare(ctx, res)
 				}
@@ -584,7 +623,11 @@ func (l assistantLink) keepSnapshot(c *busConn, s assistantwire.Snapshot) (assis
 	from := c.managerID()
 	a := h.assistantOf(from)
 	a.mu.Lock()
-	if a.got && s.Epoch == a.epoch && s.Seq <= a.seq {
+	// Commit under the same lock as the active connection swap. A request
+	// admitted before decoding can belong to a manager that has since left.
+	h.bus.mu.Lock()
+	if h.bus.current[from] != c || c.replaced || a.got && s.Epoch == a.epoch && s.Seq <= a.seq {
+		h.bus.mu.Unlock()
 		a.mu.Unlock()
 		return assistantwire.SnapshotResult{}, assistantwire.ErrStaleSnapshot
 	}
@@ -604,7 +647,8 @@ func (l assistantLink) keepSnapshot(c *busConn, s assistantwire.Snapshot) (assis
 	}
 	a.revokeMainExtension(a.profile)
 	c.extensionOwnerProfile.Store(s.Profile)
-	taskContractsChanged := h.updateManagerTasksKernel(c, s.TasksKernel)
+	taskContractsChanged := c.updateTasksKernelLocked(s.TasksKernel)
+	h.bus.mu.Unlock()
 	// Apply the projections in snapshot order. Only the built-in assistant's profile is kept in the database.
 	saveProfile := from == assistantwire.AssistantID && s.Profile != nil && !jsonSame(oldProfile, s.Profile)
 	if saveProfile {
@@ -639,7 +683,7 @@ func init() {
 	deviceCall := func(h *Hub, ctx context.Context, c *busConn, p assistantwire.DeviceCall) (json.RawMessage, error) {
 		// A manager acts only on its own machines (ownership.go deviceCallAllowed); the list of them is its own too.
 		if err := h.deviceCallAllowed(c.managerID(), p); err != nil {
-			return nil, err
+			return nil, busCodedError(rpc.NotSent(err))
 		}
 		out, err := assistantLink{h}.deviceCallFrom(ctx, c.managerID(), p)
 		return out, busCodedError(err)
@@ -672,7 +716,14 @@ func init() {
 				return assistantwire.NotifyResult{}, &rpc.Error{Code: bus.CodeStoreUnavailable, Message: "hub writes are paused"}
 			}
 			if !first {
-				return assistantwire.NotifyResult{OK: true}, nil // delivered already: it came again (outbox_relay.go)
+				res, ok, rerr := h.handedOver.RecallResult(ctx, h.store, from, id, h.logf)
+				if rerr != nil {
+					return assistantwire.NotifyResult{}, &rpc.Error{Code: bus.CodeStoreUnavailable, Message: "handover result read failed"}
+				}
+				if !ok {
+					res = clientop.UnknownOutboxResult()
+				}
+				return res, nil
 			}
 			release = rel
 		}
@@ -687,7 +738,11 @@ func init() {
 			}
 			return assistantwire.NotifyResult{}, busCodedError(err)
 		}
-		return notifyAnswer(out), nil
+		res := notifyAnswer(out)
+		if id != "" {
+			h.handedOver.RememberResult(ctx, h.store, from, id, res, h.logf)
+		}
+		return res, nil
 	})
 	handleTypedBus(assistantwire.SnapshotMethod, assistantwire.MethodSnapshot+": ", func(h *Hub, _ context.Context, c *busConn, s assistantwire.Snapshot) (assistantwire.SnapshotResult, error) {
 		res, err := assistantLink{h}.keepSnapshot(c, s)
@@ -696,38 +751,25 @@ func init() {
 	// ws.broadcast is relayBroadcastFrom's (bus_forward.go).
 }
 
-// notifyAnswer is notify.request's answer for a push that went where out says (nil: not reported). held/reason mark
-// a grading, attention or structured-dedup hold. A mute or keyless cooldown has held=false with its own reason,
-// matching the delivery-drop distinction in POST /api/v1/notify. devices (always there when out is) counts selected
-// device routes, and with none, reason can also be "no_device" or "filtered"; kept counts offline devices that get it
-// on reconnect. A hub before devices answered only ok and held.
+// notifyAnswer adapts the root transport outcome to the pure answer rule in pushburst.
 func notifyAnswer(out *pushOutcome) assistantwire.NotifyResult {
-	res := assistantwire.NotifyResult{OK: true}
 	if out == nil {
-		return res
+		return pushburst.NotifyAnswer(nil)
 	}
-	devices := out.devices
-	res.Devices = &devices
-	res.GradingBasis = out.gradingBasis
-	if out.kept > 0 {
-		res.Kept = out.kept
-	}
-	switch {
-	case out.held != "":
-		res.Held = true
-		res.Reason = out.held
-	case out.dropped != "":
-		res.Reason = out.dropped
-	case out.devices == 0:
-		res.Reason = out.reason()
-	}
-	return res
+	return pushburst.NotifyAnswer(&pushburst.NotifyOutcome{
+		Devices: out.devices, Reachable: out.reachable, Kept: out.kept, Held: out.held, Dropped: out.dropped,
+		GradingBasis: out.gradingBasis,
+	})
 }
 
 // busCodedError puts what the assistant's code tells errors apart by on the wire as a code: a machine the hub does
 // not have, one that is offline, a node link that dropped, a stale snapshot, a paused model. A node's own coded
 // refusal (*rpc.Error) goes as it is; anything else as its message.
 func busCodedError(err error) error {
+	return buswire.EncodeDispatchError(err, assistantBusError(err))
+}
+
+func assistantBusError(err error) error {
 	var re *rpc.Error
 	switch {
 	case err == nil || errors.As(err, &re):
@@ -974,7 +1016,7 @@ func (a assistantRemote) callAsIs(ctx context.Context, method string, params, ou
 
 // assistantOffline is a bus call's error as the assistant's callers get it: assistant_offline while it is not connected.
 func assistantOffline(err error) error {
-	if errors.Is(err, errBusOffline) {
+	if errors.Is(err, errBusOffline) || errors.Is(err, bus.ErrHandoverHoldOverflow) || errors.Is(err, bus.ErrHandoverHoldTimeout) || errors.Is(err, bus.ErrHandoverAborted) {
 		return &rpc.Error{Code: assistantwire.CodeAssistantOffline, Message: errAssistantOffline.Error()}
 	}
 	return err

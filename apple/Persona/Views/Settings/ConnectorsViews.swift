@@ -16,7 +16,11 @@ enum ConnectorText {
     }
 
     static func deviceSummary() -> String {
-        let on = PhoneDataSource.onThisDevice.filter(\.isEnabled).count
+        deviceSummary(allowsPhoneHealth: AppModel.shared.allowsPhoneHealth)
+    }
+
+    static func deviceSummary(allowsPhoneHealth: Bool) -> String {
+        let on = PhoneDataSource.onThisDevice.filter { $0.isEnabled && ($0 != .health || allowsPhoneHealth) }.count
         return on == 0 ? String(localized: "Off [Connectors Views a0a4c7]") : String(localized: "\(on) on [Connectors Views 8df743]")
     }
 
@@ -482,10 +486,10 @@ struct ConnectorsSection: View {
                 ForEach(hub.rows(lark: model.larkFeatures.chats, mail: MailModule.access.offersMail)) { row in
                     switch row {
                     case .mail:
-                        NavigationLink(value: SettingsPage.mail) {
+                        NavigationLink(value: SettingsPage.mail()) {
                             ConnectorRowLabel(title: String(localized: "Mail [Mail Views 730752]"), symbol: Theme.Icon.mailAccounts, value: ConnectorText.mailSummary(accounts))
                         }
-                        .settingsListRow(SettingsPage.mail)
+                        .settingsListRow(SettingsPage.mail())
                     case .lark:
                         NavigationLink(value: SettingsPage.feishu()) {
                             ConnectorRowLabel(title: String(localized: "Lark [Inbox Event Views 7e4419]"), symbol: Theme.Icon.mailAccounts, brand: Theme.Brand.lark, value: ConnectorText.larkSummary(lark))
@@ -556,9 +560,9 @@ private struct ConnectorRowLabel: View {
     var value: String
 
     var body: some View {
-        if AppStyle.current.usesBeautifulUI {
+        StyleAdaptiveView {
             SettingsRow(title: title, symbol: symbol, tint: Theme.accent, value: value, brand: brand)
-        } else {
+        } plain: {
             LabeledContent {
                 Text(value).lineLimit(1)
             } label: {
@@ -777,6 +781,7 @@ struct HubConnectorView: View {
     @State private var loading = true
     @State private var loadGeneration = 0
     @State private var failure: String?
+    @State private var notInstalled = false
     /// The manager's name on another manager's copy, for the page to say whose it is.
     @State private var managerName: String?
     /// Its source subscriptions (#2041): the entry row's counts, nil while it is hidden.
@@ -788,7 +793,16 @@ struct HubConnectorView: View {
     }
 
     var body: some View {
-        SettingsForm {
+        Group {
+            if notInstalled {
+                MissingExtensionInstallHost(
+                    extensionID: id,
+                    title: title,
+                    line: String(localized: "The hub doesn't have this connector"),
+                    manager: manager
+                )
+            } else {
+                SettingsForm {
             // A connector that is only a channel's binding (WeChat's): the channel is where it is set up.
             if ChannelDirectory.shared.list.contains(where: { $0.id == id && $0.source == "plugin" }) {
                 ChannelLinkSection(channelID: id, manager: manager)
@@ -868,8 +882,6 @@ struct HubConnectorView: View {
         .themedPage()
         .detailTitle(title)
         .navigationBarTitleDisplayMode(.inline)
-        // Again once paired (opened at launch, before the hub's address is known) or paired to another hub.
-        .task(id: model.config) { await load() }
         // Its own manager's subscriptions (the current assistant's in Settings), as everything else on the page.
         .subscriptionCounts($subscriptions, manager: manager) { [id] in $0.connector == id }
         // Switched on, its program takes a moment to start (1 s while undescribed, 3 s while reporting starting).
@@ -884,6 +896,10 @@ struct HubConnectorView: View {
             }
         }
         .refreshable { await load() }
+            }
+        }
+        // Again once paired (opened at launch, before the hub's address is known) or paired to another hub.
+        .task(id: model.config) { await load() }
     }
 
     nonisolated private enum StartPoll: Equatable, Hashable, Sendable { case undescribed, starting }
@@ -901,7 +917,7 @@ struct HubConnectorView: View {
         if let brand = ConnectorText.brand(id) {
             BrandMark(brand, side: Theme.Size.wellM)
         } else {
-            Image(systemName: ConnectorText.symbol(id)).resizable().scaledToFit().foregroundStyle(Theme.accent)
+            ThemedIcon(ConnectorText.symbol(id), fitted: true).foregroundStyle(Theme.accent)
                 .scaledFrame(width: Theme.Size.wellM, height: Theme.Size.wellM)
         }
     }
@@ -909,7 +925,10 @@ struct HubConnectorView: View {
     private var tint: Color { ConnectorText.tone(connector) }
 
     private var stateText: String {
-        guard let connector else { return loading ? String(localized: "Checking…") : String(localized: "Couldn't get status") }
+        guard let connector else {
+            if loading { return String(localized: "Checking…") }
+            return notInstalled ? String(localized: "Not Installed") : String(localized: "Couldn't get status")
+        }
         // Another manager's copy says whose it is (the default's page is as before).
         return [ConnectorText.state(connector), managerName].compactMap { $0 }.joined(separator: " · ")
     }
@@ -928,9 +947,12 @@ struct HubConnectorView: View {
             let found = try await api.connectors().first { $0.id == id }
             guard generation == loadGeneration else { return }
             connector = found
-            failure = found == nil ? String(localized: "The hub doesn't have this connector") : nil
+            let hasMarket = model.hubFeatures.hasExtensionFeature("manager")
+            notInstalled = found == nil && hasMarket
+            failure = found == nil && !hasMarket ? String(localized: "The hub doesn't have this connector") : nil
         } catch {
             guard generation == loadGeneration else { return }
+            notInstalled = false
             failure = error.shown.map { String(localized: "Couldn't get the connector's status: \($0)") }
         }
         if let name = await name, generation == loadGeneration { managerName = name }

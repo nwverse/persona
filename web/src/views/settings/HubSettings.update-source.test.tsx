@@ -7,17 +7,26 @@ import type { HubUpdateStatus } from "../../lib/hub-update";
 
 let current: HubUpdateStatus;
 let checked: HubUpdateStatus | Promise<HubUpdateStatus> | undefined;
+type UpdateRequestBody = {
+  source?: HubUpdateStatus["source"];
+  preview?: boolean;
+  check_interval_minutes?: number;
+};
 let onCheck: ((opts?: { json?: { preview?: boolean } }) => HubUpdateStatus | Promise<HubUpdateStatus>) | undefined;
-let onSettings: ((opts?: { json?: { source?: HubUpdateStatus["source"] } }) => HubUpdateStatus | Promise<HubUpdateStatus>) | undefined;
+let onSettings: ((opts?: { json?: UpdateRequestBody }) => HubUpdateStatus | Promise<HubUpdateStatus>) | undefined;
 
-const updateApi = vi.fn(async (path: string, opts?: { json?: { source?: HubUpdateStatus["source"]; preview?: boolean } }) => {
+const updateApi = vi.fn(async (path: string, opts?: { json?: UpdateRequestBody }) => {
   switch (path) {
     case "/hub/update": return current;
     case "/hub/update/check": return onCheck ? onCheck(opts) : checked;
     case "/hub/update/backups": return { backups: [] };
     case "/hub/update/history": return { history: [] };
     case "/hub/update/settings":
-      return onSettings ? onSettings(opts) : { ...current, source: opts?.json?.source, last_check: undefined, latest: undefined };
+      if (onSettings) return onSettings(opts);
+      if (opts?.json?.check_interval_minutes !== undefined) {
+        return { ...current, check_interval_minutes: opts.json.check_interval_minutes };
+      }
+      return { ...current, source: opts?.json?.source, last_check: undefined, latest: undefined };
     default: return {};
   }
 });
@@ -66,21 +75,39 @@ afterEach(async () => {
 });
 
 describe("Settings › Hub update source", () => {
-  it("keeps the cached version visible during the opening preview and starts the latest target", async () => {
-    let finish!: (s: HubUpdateStatus) => void;
-    checked = new Promise(resolve => { finish = resolve; });
+  it("reuses a cached latest candidate on open and starts the latest target without checking", async () => {
     const offer = status({ supports_preview: true, source: "web-dev", latest: { ...latest, commit: "b".repeat(40), newer: true } });
     await mount(offer);
+    expect(updateApi.mock.calls.some(([path]) => path === "/hub/update/check")).toBe(false);
     expect(host.textContent).toContain("bbbbbbbbbbbb");
-    expect(button("Checking…")).toBeDefined();
-    expect(updateApi).toHaveBeenCalledWith("/hub/update/check", expect.objectContaining({ method: "POST", json: { preview: true }, query: { async: "1" } }));
-    await act(async () => finish({ ...offer, latest: { ...offer.latest!, commit: "c".repeat(40) } }));
-    expect(host.textContent).toContain("cccccccccccc");
+    const updateButton = button("Update Persona server")!;
+    expect(updateButton.disabled).toBe(false);
     current = { ...offer, state: "resolving" };
-    await act(async () => button("Update Persona server")!.click());
+    await act(async () => updateButton.click());
     expect(updateApi).toHaveBeenCalledWith("/hub/update", { method: "POST", json: { target: "latest" } });
     expect(host.textContent).toContain("Checking the latest version before updating");
-    expect(host.querySelector('[aria-label="Update pipeline"]')).toBeNull();
+  });
+
+  it("reuses a cached last-check result on open when no candidate is stored", async () => {
+    await mount(status({ supports_preview: true, source: "web-dev", latest: undefined }));
+    expect(updateApi.mock.calls.some(([path]) => path === "/hub/update/check")).toBe(false);
+    expect(button("Check for updates")?.disabled).toBe(false);
+    expect(updateCard().textContent).toContain("Up to date");
+  });
+
+  it("runs one read-only preview check on open only when web-dev has no cached result", async () => {
+    checked = status({ supports_preview: true, source: "web-dev" });
+    await mount(status({ supports_preview: true, source: "web-dev", latest: undefined, last_check: undefined }));
+    expect(updateApi).toHaveBeenCalledWith("/hub/update/check", expect.objectContaining({ method: "POST", json: { preview: true }, query: { async: "1" } }));
+    expect(updateApi.mock.calls.filter(([path]) => path === "/hub/update/check")).toHaveLength(1);
+  });
+
+  it("keeps manual checks on web-dev working", async () => {
+    await mount(status({ supports_preview: true, source: "web-dev" }));
+    expect(updateApi.mock.calls.some(([path]) => path === "/hub/update/check")).toBe(false);
+    checked = current;
+    await act(async () => button("Check for updates")!.click());
+    expect(updateApi).toHaveBeenCalledWith("/hub/update/check", expect.objectContaining({ method: "POST", query: { async: "1" } }));
     expect(updateApi.mock.calls.filter(([path]) => path === "/hub/update/check")).toHaveLength(1);
   });
 
@@ -88,7 +115,7 @@ describe("Settings › Hub update source", () => {
     ["web-dev", "available", false], ["web-dev", "building", true], ["web-dev", "resolving", true],
     ["release", "available", true], ["beta", "available", true],
   ] as const)("skips opening preview for %s / %s / support %s", async (source, state, supports_preview) => {
-    await mount(status({ source, state, supports_preview }));
+    await mount(status({ source, state, supports_preview, latest: undefined, last_check: undefined }));
     expect(updateApi.mock.calls.some(([path]) => path === "/hub/update/check")).toBe(false);
   });
 
@@ -105,10 +132,49 @@ describe("Settings › Hub update source", () => {
     expect(updateCard().querySelector('[data-update-guidance="neutral"]')).not.toBeNull();
     expect(updateCard().textContent).toContain("Running a newer Web development build");
     expect(updateCard().textContent).toContain("Downgrades aren't supported to protect database and state compatibility.");
-    expect(updateCard().textContent).toContain("Keep this source selected to update automatically or manually once a newer official release is published.");
+    expect(updateCard().textContent).toContain(source === "beta"
+      ? "GitHub Releases"
+      : "Keep this source selected to update automatically or manually once a newer official release is published.");
     expect(updateCard().textContent).not.toContain("Up to date");
     expect(button("Update Persona server")).toBeUndefined();
     expect(button("Check for updates")?.disabled).toBe(false);
+  });
+
+  it.each([
+    { build: 0, source_behind: undefined },
+    { build: latest.build, source_behind: undefined },
+    { build: latest.build + 1, source_behind: true },
+    { build: latest.build + 1, source_behind: undefined },
+  ])("explains Beta promotion after checking build $build with source_behind=$source_behind", async ({ build, source_behind }) => {
+    const selected = { source: "beta", version: "0.28.0-beta.1", build } as const;
+    await mount(status({ ...selected, last_check: undefined, latest: undefined }));
+    expect(updateCard().textContent).not.toContain("GitHub Releases");
+    checked = status({ ...selected, source_behind, latest: { ...latest, version: "0.25.0-beta.3" } });
+    await act(async () => button("Check for updates")!.click());
+
+    const text = updateCard().textContent;
+    expect(text).toContain("0.25.0-beta.3");
+    expect(text).toContain("promoted");
+    expect(text).toContain("GitHub Releases");
+    expect(text).not.toContain("Up to date");
+    expect(text).not.toContain("Set update.url");
+    expect(button("Update Persona server")).toBeUndefined();
+    expect(button("Check for updates")?.disabled).toBe(false);
+  });
+
+  it.each(["en", "ja", "zh-Hans"])("localizes the Beta feed explanation in %s", async lang => {
+    await initI18n(lang);
+    await mount(status({ source: "beta", version: latest.version, build: latest.build }));
+    const text = updateCard().querySelector("[data-update-guidance]")?.textContent;
+    expect(text).toContain("Beta");
+    expect(text).toContain("GitHub Releases");
+    expect(text).not.toContain("settings-hubsettings.");
+  });
+
+  it("keeps the install offer for a promoted Beta", async () => {
+    await mount(status({ source: "beta", latest: { ...latest, newer: true } }));
+    expect(updateCard().textContent).not.toContain("GitHub Releases");
+    expect(button("Update Persona server")).toBeDefined();
   });
 
   it("auto-checks read-only after switching update source and displays the target channel status immediately", async () => {
@@ -305,6 +371,39 @@ describe("Settings › Hub update source", () => {
     expect(text).not.toContain("Up to date");
   });
 
+  it.each(["en", "zh-Hans", "ja"])("never suggests overriding update.url for Beta source_behind with a check error in %s", async lang => {
+    await initI18n(lang);
+    await mount(status({
+      source: "beta",
+      version: "0.29.0-beta.1",
+      build: 202612281652,
+      update_url: "https://github.com/nwverse/persona/releases/download/beta-channel",
+      latest: { ...latest, version: "0.25.0-beta.3", build: 202612221701 },
+      source_behind: true,
+      error: "Fixture check failed",
+    }));
+    const text = updateCard().textContent ?? "";
+    expect(text).toContain("0.25.0-beta.3");
+    expect(text).toContain("Fixture check failed");
+    expect(text).not.toContain("update.url");
+    expect(text).not.toContain("hub.json");
+    expect(text).not.toContain("lib-hub-update.");
+  });
+
+  it("tells Beta users with a custom source to remove custom update.url rather than configure one", async () => {
+    await mount(status({
+      source: "beta",
+      can_update: false,
+      why_not: "Beta updates need the official GitHub release source and a valid beta manifest; the current source stays unchanged",
+      latest: undefined,
+      last_check: undefined,
+    }));
+    const text = updateCard().textContent ?? "";
+    expect(text).toContain("Remove any custom update.url from hub.json");
+    expect(text).not.toContain("configuring a valid update.url");
+    expect(text).not.toContain("Configure a valid update.url");
+  });
+
   it.each([
     { lang: "en", aheadTitle: "Running a newer Web development build", cannotTitle: "Updates aren't available for this source", checkHint: "Checking isn't available for this source." },
     { lang: "zh-Hans", aheadTitle: "当前 Web 开发版高于此更新来源", cannotTitle: "当前来源暂无法更新", checkHint: "当前更新来源暂不支持检查更新。" },
@@ -320,5 +419,39 @@ describe("Settings › Hub update source", () => {
     expect(updateCard().textContent).toContain(cannotTitle);
     expect(updateCard().textContent).toContain("server reason");
     expect(versionCard().textContent).toContain(checkHint);
+  });
+});
+
+describe("Settings › Hub check frequency", () => {
+  it("renders the presets and saves a new interval", async () => {
+    await mount(status({ check_interval_minutes: 60 }));
+    const select = host.querySelector<HTMLSelectElement>('select[aria-label="Check frequency"]')!;
+    expect(select).not.toBeNull();
+    expect(select.value).toBe("60");
+    expect([...select.options].map(option => [option.value, option.textContent])).toEqual([
+      ["15", "15 minutes"], ["30", "30 minutes"], ["60", "1 hour"],
+      ["360", "6 hours"], ["720", "12 hours"], ["1440", "24 hours"],
+    ]);
+
+    await act(async () => {
+      select.value = "360";
+      select.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    expect(updateApi).toHaveBeenCalledWith("/hub/update/settings", { method: "PUT", json: { check_interval_minutes: 360 } });
+    expect(select.value).toBe("360");
+  });
+
+  it("stays hidden on an older hub that does not advertise the interval", async () => {
+    await mount(status({ check_interval_minutes: undefined }));
+    expect(host.querySelector('select[aria-label="Check frequency"]')).toBeNull();
+    expect(versionCard().textContent).not.toContain("Check frequency");
+  });
+
+  it("keeps a non-preset effective value visible", async () => {
+    await mount(status({ check_interval_minutes: 90 }));
+    const select = host.querySelector<HTMLSelectElement>('select[aria-label="Check frequency"]')!;
+    expect(select.value).toBe("90");
+    expect(select.selectedOptions[0].textContent).toBe("90 minutes");
+    expect([...select.options].map(option => option.value)).toContain("90");
   });
 });

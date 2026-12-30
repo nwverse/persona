@@ -1,3 +1,5 @@
+//go:build !node_shard || node_assistant
+
 package node
 
 import (
@@ -5,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -15,6 +18,9 @@ import (
 
 	"github.com/nwverse/persona/server/internal/compaction"
 	"github.com/nwverse/persona/server/internal/compat"
+	"github.com/nwverse/persona/server/internal/node/agentexec"
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
@@ -48,10 +54,10 @@ func TestClaudeCompactionResult(t *testing.T) {
 			p := viewErrorsClaude(t, n, in)
 			start := func() {
 				t.Helper()
-				if _, err := nodeCall(t, n, "assistant.compact", map[string]any{"session_id": p.id, "lang": tc.locale}); err != nil {
+				if _, err := nodeCall(t, n, "assistant.compact", map[string]any{"session_id": p.ID(), "lang": tc.locale}); err != nil {
 					t.Fatal(err)
 				}
-				if st, _ := n.state.get(p.id); st.Compaction == nil || st.Compaction.State != proto.CompactionRunning {
+				if st, _ := n.state.get(p.ID()); st.Compaction == nil || st.Compaction.State != proto.CompactionRunning {
 					t.Fatalf("after starting: %+v", st.Compaction)
 				}
 			}
@@ -60,12 +66,12 @@ func TestClaudeCompactionResult(t *testing.T) {
 				t.Fatalf("no /compact written: %s", in.String())
 			}
 			idleCompactStream(n, p, tc.lines...)
-			if st, _ := n.state.get(p.id); st.Compaction == nil || st.Compaction.State != tc.state || st.Compaction.Error != tc.text || st.Compaction.FinishedAt == nil {
+			if st, _ := n.state.get(p.ID()); st.Compaction == nil || st.Compaction.State != tc.state || st.Compaction.Error != tc.text || st.Compaction.FinishedAt == nil {
 				t.Fatalf("after result: %+v, want %s with %q", st.Compaction, tc.state, tc.text)
 			}
 			start()
 			idleCompactStream(n, p, emptyResult)
-			if st, _ := n.state.get(p.id); st.Compaction == nil || st.Compaction.State != proto.CompactionFailed || st.Compaction.Error != fallback {
+			if st, _ := n.state.get(p.ID()); st.Compaction == nil || st.Compaction.State != proto.CompactionFailed || st.Compaction.Error != fallback {
 				t.Fatalf("next compaction inherited the previous result: %+v", st.Compaction)
 			}
 		})
@@ -101,14 +107,14 @@ func TestColdAssistantCompactionUsesCurrentManagedWindow(t *testing.T) {
 				t.Fatal(err)
 			}
 			p := f.proc(id)
-			if p == nil || p.startupCatalog() != "compact" {
+			if p == nil || p.StartupCatalog() != "compact" {
 				t.Fatal("cold compaction did not start Claude with the catalog")
 			}
-			if got := envValue(p.cmd.Env, "CLAUDE_CODE_AUTO_COMPACT_WINDOW"); got != strconv.Itoa(tc.want) {
+			if got := envValue(nowOf(p).Cmd.Env, "CLAUDE_CODE_AUTO_COMPACT_WINDOW"); got != strconv.Itoa(tc.want) {
 				t.Fatalf("cold compaction window = %q, want %d", got, tc.want)
 			}
-			if p.declaredWindow != tc.want {
-				t.Fatalf("declared window = %d, want %d", p.declaredWindow, tc.want)
+			if p.StartedWith().DeclaredWindow != tc.want {
+				t.Fatalf("declared window = %d, want %d", p.StartedWith().DeclaredWindow, tc.want)
 			}
 		})
 	}
@@ -119,7 +125,7 @@ func TestAssistantManualCompactionRejectsCanceledExternalRequest(t *testing.T) {
 	const id = "11111111-2222-3333-4444-555555555555"
 	launcher := proto.ExternalLauncherName("example-adapter", "example-target")
 	in := &stdinBuf{}
-	p := &assistantProc{id: id, agent: "claude", launcher: launcher, stdin: in}
+	p := procNow{ProcessStart: agentexec.ProcessStart{ID: id, Agent: "claude", Launcher: launcher, Stdin: in}}.proc(atCompactSize)
 	n.processes.Register(id, "", p)
 	n.state.put(id, sessionState{Launcher: launcher})
 	ctx, cancel := context.WithCancel(t.Context())
@@ -128,7 +134,7 @@ func TestAssistantManualCompactionRejectsCanceledExternalRequest(t *testing.T) {
 	if code := refusalCode(n.assistantCompact(ctx, id, false)); code != "adapter_unavailable" {
 		t.Fatalf("canceled external compaction: %q", code)
 	}
-	if in.Len() != 0 || p.compacting || p.compacted || p.manual {
+	if in.Len() != 0 || compactsNow(p) || !p.IdleCompactable() {
 		t.Fatal("a canceled external compaction wrote input or changed the process")
 	}
 	if st, _ := n.state.get(id); st.Compaction != nil || n.externalStarts.has(id) {
@@ -142,7 +148,7 @@ func TestAssistantManualCompaction(t *testing.T) {
 	n := assistantNode(t)
 	const id = "11111111-2222-3333-4444-555555555555"
 	in := &stdinBuf{}
-	p := &assistantProc{id: id, agent: "claude", stdin: in, busy: true}
+	p := testProcAt(agentexec.ProcessStart{ID: id, Agent: "claude", Stdin: in}, agentexec.ProcessRun{Busy: true}, modelExecution{})
 	n.processes.Register(id, "", p)
 	stream := func(lines ...string) { n.readAssistant(p, strings.NewReader(strings.Join(lines, "\n")+"\n")) }
 	state := func() proto.Compaction {
@@ -157,7 +163,7 @@ func TestAssistantManualCompaction(t *testing.T) {
 	if code := refusalCode(n.assistantCompact(t.Context(), id, false)); code != "busy" {
 		t.Fatalf("while it answers: %q", code)
 	}
-	p.busy = false
+	p.ReleaseTurn()
 	if err := n.assistantCompact(t.Context(), id, true); err != nil { // only_running (the hub's, #8253): it runs
 		t.Fatal(err)
 	}
@@ -188,9 +194,7 @@ func TestAssistantManualCompaction(t *testing.T) {
 	if c := state(); c.State != proto.CompactionFailed || c.Error != "Error: Not enough messages to compact." {
 		t.Fatalf("without a boundary: %+v", c)
 	}
-	p.mu.Lock()
-	compacting := p.compacting
-	p.mu.Unlock()
+	_, compacting, _, _ := p.Activity()
 	if compacting {
 		t.Fatal("still compacting after the turn ended")
 	}
@@ -208,7 +212,7 @@ func TestAssistantManualCompaction(t *testing.T) {
 		t.Fatalf("its process is gone: %+v", c)
 	}
 	s := proto.Session{SessionID: id}
-	n.decorate(&s)
+	n.decorateIn(&s, nil)
 	if s.Compaction == nil || s.Compaction.State != proto.CompactionFailed {
 		t.Fatalf("on the session list: %+v", s.Compaction)
 	}
@@ -226,12 +230,12 @@ func TestAssistantManualCompactionDoesNotRequireMain(t *testing.T) {
 			const id = "11111111-2222-3333-4444-555555555555"
 			n.state.put(id, sessionState{IsMain: main})
 			in := &stdinBuf{}
-			p := &assistantProc{id: id, agent: "claude", stdin: in, busy: true}
+			p := testProcAt(agentexec.ProcessStart{ID: id, Agent: "claude", Stdin: in}, agentexec.ProcessRun{Busy: true}, modelExecution{})
 			n.processes.Register(id, "", p)
 			if code := refusalCode(n.assistantCompact(t.Context(), id, false)); code != "busy" {
 				t.Fatalf("answering: %q", code)
 			}
-			p.busy = false
+			p.ReleaseTurn()
 			if err := n.assistantCompact(t.Context(), id, false); err != nil {
 				t.Fatal(err)
 			}
@@ -282,15 +286,14 @@ func TestCompactIdleRequiresDiscussionCheckpoint(t *testing.T) {
 	n := assistantNode(t)
 	const id = "11111111-2222-3333-4444-555555555555"
 	n.state.put(id, sessionState{Launcher: "claude", CompactProfile: compaction.Discussion(), CompactInstructions: "discussion"})
-	proc, in := reapTestProc(id, 2*assistantIdleTimeout)
+	proc, in := reapTestProc(id, 2*nodeassistant.IdleTimeout, atCompactSize)
 	n.processes.Register(id, "", proc)
 	n.compactIdle(proc)
-	if closes, writes := in.counts(); closes != 1 || writes != 0 || n.processes.Session(id) != nil || !proc.compacted {
+	if closes, writes := in.counts(); closes != 1 || writes != 0 || n.processes.Session(id) != nil || proc.IdleCompactable() {
 		t.Fatal("did not release the idle process without compacting")
 	}
-	proc, _ = reapTestProc(id, 2*assistantIdleTimeout)
 	buf := &stdinBuf{}
-	proc.stdin = buf
+	proc = startedLike(proc, func(v *procNow) { v.Stdin, v.LastActive = buf, time.Now().Add(-2*nodeassistant.IdleTimeout) })
 	n.processes.Register(id, "", proc)
 	n.dir = t.TempDir()
 	n.setPath(id, writeRefusalTranscript(t, n, id, `{"type":"user","sessionId":"`+id+`","message":{"content":"Check guide.md:42?"}}`))
@@ -332,8 +335,8 @@ func TestCompactIdleRequiresDiscussionCheckpoint(t *testing.T) {
 		t.Fatal("missing merged discussion", out, err)
 	}
 	n.state.update(id, func(v *sessionState) bool { v.CompactInstructions = ""; return true })
-	if out, err = n.handleHookWithResult(t.Context(), req, owns, nil); err != nil || out != nil {
-		t.Fatal("disabled instructions emitted text")
+	if out, err = n.handleHookWithResult(t.Context(), req, owns, nil); err != nil || out == nil {
+		t.Fatal("discussion profile without instructions lost hook ledger", out, err)
 	}
 	n.state.update(id, func(v *sessionState) bool {
 		v.CompactProfile = compaction.Delivery()
@@ -343,6 +346,33 @@ func TestCompactIdleRequiresDiscussionCheckpoint(t *testing.T) {
 	if out, err = n.handleHookWithResult(t.Context(), req, owns, nil); err != nil || out != nil {
 		t.Fatal("delivery emitted discussion data", out, err)
 	}
+}
+
+func TestDiscussionCompactionWithEmptyInstructions(t *testing.T) {
+	n := assistantNode(t)
+	const id = "11111111-2222-3333-4444-555555555556"
+	n.dir = t.TempDir()
+	n.state.put(id, sessionState{Launcher: "claude", CompactProfile: compaction.Discussion(), CompactInstructions: ""})
+	n.setPath(id, writeRefusalTranscript(t, n, id, `{"type":"user","sessionId":"`+id+`","message":{"content":"Check guide.md:42?"}}`))
+	buf := &stdinBuf{}
+	proc := testProc(agentexec.ProcessStart{ID: id, Agent: "claude", Stdin: buf, Cmd: &exec.Cmd{}, LastActive: time.Now().Add(-2 * nodeassistant.IdleTimeout)})
+	n.processes.Register(id, "", proc)
+
+	t.Run("preCompact", func(t *testing.T) {
+		req := sockRequest{Input: json.RawMessage(`{"hook_event_name":"PreCompact","session_id":"` + id + `"}`)}
+		owns := func(session string) bool { return session == id }
+		out, err := n.handleHookWithResult(t.Context(), req, owns, nil)
+		if block, ok := out.(string); err != nil || !ok || !strings.Contains(block, "guide.md:42") || !strings.Contains(compaction.Load(n.dir, id), "guide.md:42") {
+			t.Fatalf("PreCompact with empty instructions lost discussion ledger: out=%#v err=%v", out, err)
+		}
+	})
+
+	t.Run("compactIdle", func(t *testing.T) {
+		n.compactIdle(proc)
+		if !strings.Contains(buf.String(), `"content":"/compact"`) {
+			t.Fatalf("idle compact with empty instructions did not send bare /compact: %q", buf.String())
+		}
+	})
 }
 
 // Compacting a meeting's room whose process is not running (#8253: the hub compacts long meetings' rooms) starts it as
@@ -404,7 +434,9 @@ func TestCompactingAStoppedRoomKeepsItsRestrictions(t *testing.T) {
 	// resume of it reads it, and what it got when it started.
 	st, _ = n.state.get(room)
 	_, _, kind, granted, _ := n.guestSessionInfo(room, cwd)
-	roomFlags := n.guestMCPAndTools(room, kind, granted, meetingWebReadAllowed(kind, st.GuestWebRead), !n.hubSupportsPersonaContracts())
+	roomFlags := nodekit.GuestMCPFlags(n.bin, nodekit.AssistantMCPEnv(room, n.dir), kind,
+		meetingGuestDefaultBuiltinTools, meetingGuestWebReadBuiltinTools, granted,
+		meetingWebReadAllowed(kind, st.GuestWebRead), kind == guestMeeting)
 	for _, flag := range []string{"--tools", "--allowedTools"} {
 		want := flagAfter(t, roomFlags, flag)
 		if got := argsLineFlag(t, line, flag); got != want {
@@ -418,7 +450,7 @@ func TestCompactingAStoppedRoomKeepsItsRestrictions(t *testing.T) {
 	// tool, and none of the assistant's own.
 	builtins := strings.Split(argsLineFlag(t, line, "--tools"), ",")
 	allowed := strings.Split(argsLineFlag(t, line, "--allowedTools"), ",")
-	for _, mcp := range compat.MCPAllowedToolNames(canonicalGuestTools(tools), !n.hubSupportsPersonaContracts()) {
+	for _, mcp := range compat.MCPAllowedToolNames(canonicalGuestTools(tools)) {
 		if !slices.Contains(allowed, mcp) {
 			t.Fatalf("the room's process for its compaction is not allowed %s: %s", mcp, line)
 		}
@@ -585,8 +617,8 @@ func TestColdAssistantCompactionPullsWithheldManagedSecretsAndSanitizes(t *testi
 		if p == nil {
 			t.Fatal("cold compaction did not start Claude")
 		}
-		if !p.model.FollowsSetting || !p.model.PersistedModel {
-			t.Fatalf("expected FollowsSetting and PersistedModel to be preserved, got %+v", p.model)
+		if !nowOf(p).Model.FollowsSetting || !nowOf(p).Model.PersistedModel {
+			t.Fatalf("expected FollowsSetting and PersistedModel to be preserved, got %+v", nowOf(p).Model)
 		}
 	})
 
@@ -618,8 +650,8 @@ func TestColdAssistantCompactionPullsWithheldManagedSecretsAndSanitizes(t *testi
 		if p == nil {
 			t.Fatal("cold compaction did not start Claude")
 		}
-		if p.model.Model != "" || p.model.Effort != "" || p.model.PersistedModel {
-			t.Fatalf("expected sanitized execution on cold-compacted process, got %+v", p.model)
+		if nowOf(p).Model.Model != "" || nowOf(p).Model.Effort != "" || nowOf(p).Model.PersistedModel {
+			t.Fatalf("expected sanitized execution on cold-compacted process, got %+v", nowOf(p).Model)
 		}
 	})
 
@@ -651,8 +683,8 @@ func TestColdAssistantCompactionPullsWithheldManagedSecretsAndSanitizes(t *testi
 		if p == nil {
 			t.Fatal("cold compaction did not start Claude")
 		}
-		if p.model.Model != "example-model" || p.model.Effort != "" {
-			t.Fatalf("expected valid model preserved and incompatible effort cleared, got %+v", p.model)
+		if nowOf(p).Model.Model != "example-model" || nowOf(p).Model.Effort != "" {
+			t.Fatalf("expected valid model preserved and incompatible effort cleared, got %+v", nowOf(p).Model)
 		}
 	})
 

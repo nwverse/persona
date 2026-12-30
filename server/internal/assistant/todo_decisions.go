@@ -9,12 +9,13 @@ import (
 	"slices"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/agentprompt"
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/agentdelivery"
 	"github.com/nwverse/persona/server/internal/assistant/askround"
 	"github.com/nwverse/persona/server/internal/assistant/ownerwait"
+	"github.com/nwverse/persona/server/internal/assistant/task/lifecycleapi"
 	"github.com/nwverse/persona/server/internal/assistant/todo/visual"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -68,62 +69,38 @@ func (s *Service) todoDecisionRoutes() {
 		apierr.WriteJSON(w, map[string]any{"decisions": views})
 	})
 
-	// POST /api/v1/todos/{id}/decisions: write one {question, choice, reason?, supersedes_id?, source?, ref?}. A device
-	// writes one by hand (source manual, the default), an outcome, or on a concern the report of its outcome to the owner
-	// (source reported: choice is what they were told; question defaults to the concern's title; it closes the concern,
-	// concerns.go); an extension (todos.write) writes only outcomes,
-	// such as a scheduler's acceptance evidence, never the user's decisions and never superseding one. ref (an
-	// extension's, at most decisionRefMax runes, no '#') makes the write idempotent: the same ref and question is
-	// written once, and a replay answers inserted false.
-	s.handleTodoAndTask("POST /api/v1/todos/{id}/decisions", assistantwire.RouteTaskRecordDecision, func(w http.ResponseWriter, r *http.Request) {
-		if !todoWriter(r) {
-			apierr.Write(w, http.StatusForbidden, errors.New("read-only role cannot modify todos"))
-			return
-		}
-		st, id, ok := s.decisionTodo(w, r)
-		if !ok {
-			return
-		}
-		var in struct {
-			Question     string `json:"question"`
-			Choice       string `json:"choice"`
-			Reason       string `json:"reason"`
-			SupersedesID string `json:"supersedes_id"`
-			Source       string `json:"source"`
-			Ref          string `json:"ref"`
-		}
-		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&in); err != nil {
-			apierr.Write(w, http.StatusBadRequest, err)
-			return
-		}
-		if strings.TrimSpace(in.Source) == db.DecisionReported {
-			s.reportConcernRoute(w, r, id, in.Choice)
-			return
-		}
-		row := db.TodoDecisionRow{ID: "dec_" + randomHex(8), TodoID: id, Question: decisionText(in.Question),
-			Choice: decisionText(in.Choice), Reason: decisionText(in.Reason), Source: db.DecisionManual,
-			SupersedesID: strings.TrimSpace(in.SupersedesID), CreatedAt: decisionNow()}
-		if err := decisionOrigin(r, &row, strings.TrimSpace(in.Source), strings.TrimSpace(in.Ref)); err != nil {
-			apierr.Write(w, http.StatusBadRequest, err)
-			return
-		}
-		if _, findingDrop := findingDropID(row.Question); findingDrop && ownerFindingDropRequest(r) &&
-			row.Source == db.DecisionManual && row.SourceMachine == "" && row.Choice == "Drop" {
-			// A model can relay an answer and write a manual decision, but this
-			// provenance is minted only for a direct owner-app decision.
-			row.SourceMessage = findingOwnerDecisionPrefix + row.ID
-		}
-		if row.Question == "" || row.Choice == "" {
-			apierr.Write(w, http.StatusBadRequest, errors.New("question and choice cannot be empty"))
-			return
-		}
-		inserted, err := s.saveTodoDecision(r.Context(), st, row)
-		if err != nil {
-			decisionErr(w, err)
-			return
-		}
-		apierr.WriteJSON(w, map[string]any{"decision": row, "inserted": inserted})
-	})
+	// POST /api/v1/todos/{id}/decisions: write one {question, choice, reason?, supersedes_id?, source?, ref?,
+	// owner_cancel_intent?, expected_version?}. A device writes manual (default), outcome, reported (concerns.go),
+	// or a full-device owner_cancel_intent decision; an extension (todos.write) writes outcomes only with optional ref.
+	s.handleTodoAndTask("POST /api/v1/todos/{id}/decisions", assistantwire.RouteTaskRecordDecision, lifecycleapi.ServeTodoDecisionCreate(
+		todoWriter,
+		func(ctx context.Context, w http.ResponseWriter) (any, bool) {
+			st := s.todoDB()
+			if st == nil {
+				apierr.Write(w, http.StatusServiceUnavailable, errNoDecisionStore)
+				return nil, false
+			}
+			if err := s.ensureTodosLoaded(ctx); err != nil {
+				apierr.Write(w, http.StatusServiceUnavailable, errTodosUnavailable)
+				return nil, false
+			}
+			return st, true
+		},
+		func(id string) bool { _, ok := s.todoNow(id); return ok },
+		s.reportConcernRoute,
+		func() string { return "dec_" + randomHex(8) },
+		decisionNow,
+		decisionText,
+		func(ctx context.Context, store any, row db.TodoDecisionRow) (bool, error) {
+			return s.saveTodoDecision(ctx, store.(todoStore), row)
+		},
+		func(ctx context.Context, row db.TodoDecisionRow) {
+			s.bridgeTodoDecision(ctx, bridgeEventTodoDecisionCreated, row)
+			s.todoDecisionEvent(row)
+			s.decisionsChanged(ctx, row.TodoID, row.CreatedAt)
+		},
+		decisionErr,
+	))
 
 	// PATCH /api/v1/todos/{id}/decisions/{did}: {supersedes_id}: mark it as replacing an earlier decision ("" undoes it).
 	s.handleTodoAndTask("PATCH /api/v1/todos/{id}/decisions/{did}", assistantwire.RouteTaskEditDecision, func(w http.ResponseWriter, r *http.Request) {
@@ -147,12 +124,16 @@ func (s *Service) todoDecisionRoutes() {
 			return
 		}
 		at := decisionNow()
-		row, err := st.SetTodoDecisionSupersedes(r.Context(), id, r.PathValue("did"), strings.TrimSpace(*in.SupersedesID), at)
+		row, updatedAt, err := st.SetTodoDecisionSupersedes(r.Context(), id, r.PathValue("did"), strings.TrimSpace(*in.SupersedesID), at)
 		if err != nil {
 			decisionErr(w, err)
 			return
 		}
-		s.decisionsChanged(r.Context(), id, at)
+		s.decisionsChanged(r.Context(), id, updatedAt)
+		// PATCH updates an existing row via SetTodoDecisionSupersedes, so decisionInserted does not run.
+		if row != nil {
+			s.bridgeTodoDecision(r.Context(), bridgeEventTodoDecisionUpdated, *row)
+		}
 		apierr.WriteJSON(w, map[string]any{"decision": row})
 	})
 }
@@ -219,56 +200,11 @@ func decisionErr(w http.ResponseWriter, err error) {
 }
 
 // decisionRefMax bounds an extension's ref.
-const decisionRefMax = 200
+const decisionRefMax = lifecycleapi.DecisionRefMax
 
 // ownerFindingDropRequest reports whether r is a validated non-extension owner-app
 // request allowed to mint owner-finding-drop provenance.
-func ownerFindingDropRequest(r *http.Request) bool {
-	return r.Header.Get(RoleHeader) == roleFull &&
-		strings.TrimSpace(r.Header.Get(ExtensionHeader)) == "" &&
-		r.Header.Get(assistantwire.PersonHeader) == "1"
-}
-
-// decisionOrigin sets row's source and provenance from who asks: a device's source is manual (the default) or outcome;
-// an extension's is outcome only, its machine "extension:<id>", and with a ref its message "ext:<id>:<ref>" (the key
-// that keeps a replay from writing twice). An extension may not supersede.
-func decisionOrigin(r *http.Request, row *db.TodoDecisionRow, source, ref string) error {
-	ext := strings.TrimSpace(r.Header.Get(ExtensionHeader))
-	if r.Header.Get(RoleHeader) == roleExtension {
-		if ext == "" {
-			return errors.New("extension unknown")
-		}
-	} else if ext != "" {
-		return errors.New("extension identity requires extension role")
-	}
-	switch {
-	case source == "" && ext != "", source == db.DecisionOutcome:
-		row.Source = db.DecisionOutcome
-	case source == "" || source == db.DecisionManual:
-		if ext != "" {
-			return errors.New("an extension writes outcomes only")
-		}
-	default:
-		return errors.New("source must be manual or outcome")
-	}
-	if ext == "" {
-		if ref != "" {
-			return errors.New("ref is an extension's")
-		}
-		return nil
-	}
-	if row.SupersedesID != "" {
-		return errors.New("an extension cannot supersede a decision")
-	}
-	if strings.Contains(ref, "#") || utf8.RuneCountInString(ref) > decisionRefMax {
-		return fmt.Errorf("ref must be at most %d characters without '#'", decisionRefMax)
-	}
-	row.SourceMachine = "extension:" + ext
-	if ref != "" {
-		row.SourceMessage = "ext:" + ext + ":" + ref
-	}
-	return nil
-}
+func ownerFindingDropRequest(r *http.Request) bool { return lifecycleapi.OwnPersonFullDevice(r) }
 
 // decisionNow is now as Postgres keeps it (microseconds), so the order checks compare what was stored.
 func decisionNow() time.Time { return time.Now().UTC().Truncate(time.Microsecond) }
@@ -283,9 +219,7 @@ func (s *Service) bindInteractionTodo(ctx context.Context, ix proto.Interaction)
 		if err := s.ensureTodosLoaded(ctx); err != nil {
 			return "", err
 		}
-		s.todos.mu.RLock()
-		defer s.todos.mu.RUnlock()
-		return wireids.TodoID(s.todos.activeBySession[[2]string{ix.MachineID, ix.SessionID}]), nil
+		return wireids.TodoID(s.ActiveTodoOf(ix.MachineID, ix.SessionID)), nil
 	}, s.logf)
 }
 
@@ -439,7 +373,8 @@ func (s *Service) agentDecisionTool(ctx context.Context, machine, session, name 
 		return "", fmt.Errorf("too many decisions: at most %d in %d minutes; note only the calls that change the work",
 			reportLimit, int(reportWindow.Minutes()))
 	}
-	if _, err := s.insertDecision(ctx, st, row); err != nil {
+	_, err := s.insertDecision(ctx, st, row)
+	if err != nil {
 		if errors.Is(err, db.ErrDecisionSupersede) {
 			return "", errors.New("supersedes_id must be an earlier decision of this todo (see todo_decisions)")
 		}
@@ -465,7 +400,7 @@ func (s *Service) decisionsChanged(ctx context.Context, todoID string, at time.T
 }
 
 // todoDecisionsContext is the context block of one todo's decisions in effect, for supervision and card delegation;
-// empty when it has none or they cannot be read.
+// empty when it has none, with a warning if the read failed.
 func (s *Service) todoDecisionsContext(ctx context.Context, todoID string) string {
 	return s.renderTodoDecisionsContext(ctx, todoID, []string{todoID})
 }
@@ -473,34 +408,19 @@ func (s *Service) todoDecisionsContext(ctx context.Context, todoID string) strin
 // todoHandoffDecisionsContext also carries the decisions of the todo's actual continuation ancestors. Their records
 // stay historical context: no decision supersedes one on another todo, and none creates an authorization.
 func (s *Service) todoHandoffDecisionsContext(ctx context.Context, todoID string) string {
-	return s.renderTodoDecisionsContext(ctx, todoID, s.continuationTodos(todoID))
+	return s.renderTodoDecisionsContext(ctx, todoID, s.tbriefs.ContinuationTodos(todoID))
 }
 
-// renderTodoDecisionsContext renders the effective decisions of ids (oldest first), globally in time order. A read
-// failure omits only that todo's decisions and is logged; the handoff still goes on with the rest.
+// renderTodoDecisionsContext carries the effective decisions across todos in chronological order.
 func (s *Service) renderTodoDecisionsContext(ctx context.Context, todoID string, ids []string) string {
 	st := s.todoDB()
 	if st == nil || todoID == "" {
 		return ""
 	}
-	var list []db.TodoDecisionRow
-	for _, id := range ids {
-		rows, err := st.ListTodoDecisions(ctx, id, false)
-		if err != nil {
-			s.logf("decisions: todo %s: %v", id, err)
-			continue
-		}
-		list = append(list, rows...)
-	}
-	if len(list) == 0 {
+	history := agentdelivery.ReadDecisionHistory(ctx, ids, st.ListTodoDecisions, s.logf)
+	if history.Empty() {
 		return ""
 	}
-	slices.SortFunc(list, func(a, b db.TodoDecisionRow) int {
-		if c := a.CreatedAt.Compare(b.CreatedAt); c != 0 {
-			return c
-		}
-		return strings.Compare(a.ID, b.ID)
-	})
 	todos := map[string]Todo{}
 	agents := map[[2]string]string{}
 	for _, id := range ids {
@@ -512,8 +432,8 @@ func (s *Service) renderTodoDecisionsContext(ctx context.Context, todoID string,
 		}
 	}
 	loc := s.location(ctx)
-	d := prompts.TodoDecisions{Language: answerLanguage(s.hello(ctx).Locale), Title: contextText(todos[todoID].Title)}
-	for i, r := range list {
+	language := answerLanguage(s.hello(ctx).Locale)
+	return history.Render(language, contextText(todos[todoID].Title), func(r db.TodoDecisionRow) prompts.TodoDecision {
 		var source, asker, ancestor string
 		switch r.Source {
 		case db.DecisionOutcome: // todo_outcome.go: pulled out of a reply, the user did not make it
@@ -538,18 +458,13 @@ func (s *Service) renderTodoDecisionsContext(ctx context.Context, todoID string,
 			}
 			ancestor = contextText(oneLine(ancestor))
 		}
-		d.Decisions = append(d.Decisions, prompts.TodoDecision{N: i + 1, Question: contextText(r.Question),
+		return prompts.TodoDecision{Question: contextText(r.Question),
 			Choice: contextText(r.Choice), Reason: contextText(r.Reason), When: r.CreatedAt.In(loc).Format("01-02 15:04"),
-			Source: source, Asker: asker, Ancestor: ancestor})
-	}
-	return prompts.RenderTodoDecisions(d)
+			Source: source, Asker: asker, Ancestor: ancestor}
+	})
 }
 
-// contextText keeps a text from closing the context block it is put in (prompts.ContextBody), and indents its later lines under the item, so a text cannot pass for a
-// decision of its own (a "\n2. Chose: …" line).
-func contextText(s string) string {
-	return strings.ReplaceAll(strings.TrimSpace(prompts.ContextBody(s)), "\n", "\n      ")
-}
+func contextText(s string) string { return prompts.ContextItem(s) }
 
 // withTodoDecisions puts the todo's and its continuation ancestors' decisions before text handed to an agent;
 // text as it is without any.

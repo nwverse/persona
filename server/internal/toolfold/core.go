@@ -70,13 +70,13 @@ var GrantSafeTools = map[string]bool{
 // advertised list is stable regardless of map or input order.
 var sceneCores = map[Scene][]string{
 	SceneMain: {
-		"ask_user", "notify_user", "agents_list", "agent_read", "agent_send", "task_plan", "task_review",
+		"ask_user", "ask_escalate", "notify_user", "agents_list", "agent_read", "agent_send", "task_plan", "task_review",
 		"todo_list", "todo_get", "todo_update", "kb_search", "kb_get", "conversations_list",
 		"conversation_read", "conversation_send", "interaction_answer", "schedule_followup", "list_followups", "supervision_finish",
 	},
 	SceneLeader: {
 		// Leaders also keep Agent starts, task review, progress, and to-do creation direct.
-		"ask_user", "notify_user", "agents_list", "agent_read", "agent_send", "agent_start",
+		"ask_user", "ask_escalate", "notify_user", "agents_list", "agent_read", "agent_send", "agent_start",
 		"todo_list", "todo_get", "todo_update", "kb_search", "kb_get", "conversations_list",
 		"conversation_read", "conversation_send", "interaction_answer", "schedule_followup", "list_followups", "supervision_finish",
 		"task_plan", "task_review", "leader_progress", "todo_create",
@@ -101,6 +101,21 @@ var sceneCores = map[Scene][]string{
 		"agent_communication", "task_plan", "task_review",
 	},
 }
+
+// foldCallableCoreTools are direct core tool names that remain dispatchable through persona_tool_call as well.
+// Supervision tools stay reachable through the fold catalog in every scene: whether a call is allowed is decided by
+// real-time task authorization, never by which tools happen to be advertised in the session's static tools/list
+// (#41245). report_to_supervisor is fold-callable so agent sessions whose client deferred direct MCP tools behind
+// tool search can always discover it through persona_tools_search and invoke it via persona_tool_call (#39513).
+var foldCallableCoreTools = map[string]bool{
+	"agent_read": true, "agent_send": true, "agents_list": true, "ask_escalate": true,
+	"interaction_answer": true, "supervision_finish": true, "report_to_supervisor": true,
+}
+
+// FoldCallableCore reports whether persona_tool_call dispatches a tool that the fixed scene core also advertises
+// directly. The advertised list is static for the session; the fold channel keeps these operations reachable and
+// the per-call authorization layer decides each invocation.
+func FoldCallableCore(name string) bool { return foldCallableCoreTools[name] }
 
 // Core returns the fixed direct-connect core set for a folding scene, sorted by name. It returns nil for scenes
 // without a new core (Background, Aside, Guest), whose existing narrow semantics are unchanged (a side chat's listing

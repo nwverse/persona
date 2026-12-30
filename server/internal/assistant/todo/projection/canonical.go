@@ -26,19 +26,51 @@ var canonicalListSections = map[string]struct {
 	"cancelled":      {assistantwire.TodoPhaseDone, assistantwire.TodoListSectionDone, assistantwire.TodoReasonCanceled},
 }
 
-// unsettledStop reads an open to-do recorded as running once every linked run has stopped: unsupervised to-dos
-// (#27083), and any open to-do whose linked agents the orphan watch confirmed closed/gone (`OrphanReason` "closed"
-// or "error") while no run is live again. Linking an Agent records the run as started whether or not it works, and
+func (r *reading) noActiveLocalLinks() bool {
+	f := r.f
+	hadAgents := len(f.Agents) > 0 || f.HasDismissedAgents
+	return hadAgents && !slices.ContainsFunc(f.Agents, func(a Agent) bool {
+		return a.ReleasedAt == nil && a.DismissedAt == nil && a.StartError == ""
+	})
+}
+
+func (r *reading) applyIdleWaitingLift(section string) (string, int, *assistantwire.TodoWait) {
+	f := r.f
+	blocker := slices.IndexFunc(f.ActiveBlockers, func(b assistantwire.TodoActiveBlocker) bool {
+		return b.State == assistantwire.TodoBlockerStateActive
+	})
+	switch {
+	case f.RepoGate != nil:
+		return "waiting", blocker, copyWait(*f.RepoGate)
+	case blocker >= 0:
+		return "waiting", blocker, nil
+	case len(f.BlockerWaits) > 0:
+		return "waiting", blocker, copyWait(f.BlockerWaits[0])
+	case f.BlockerReadFailed:
+		return "waiting", blocker, nil
+	case f.StartQueuedAt.IsZero() && f.ledgerWait() != nil:
+		return "waiting", blocker, f.ledgerWait()
+	}
+	return section, blocker, nil
+}
+
+// unsettledStop reads an open to-do recorded as running once every linked run has stopped or left: unsupervised to-dos
+// (#27083), any open to-do whose linked agents the orphan watch confirmed closed/gone (`OrphanReason` "closed" or
+// "error") while no run is live again, and legacy open running rows whose linked Agents have all been released or
+// dismissed with no active run remaining. Linking an Agent records the run as started whether or not it works, and
 // normally only a supervisor's judgment of a stop moves the record back to idle (settleSupervisedExecution). When every
-// linked agent is orphaned closed, no stop judgment is coming, so keeping it as running would spin forever. Its runs
-// then say how it stands: stop is the leading stopped run (nil for supervised or orphaned-closed unlisted/error runs,
-// which read as idle in To do); ok is false while any run works, starts, asks, waits or (when not orphaned) was cut off
-// or unlisted, for a to-do bound to an external run (#16160), or for one no Agent was ever linked to.
+// linked agent is orphaned closed or unlinked/released, no stop judgment is coming, so keeping it as running would spin
+// forever. Its runs then say how it stands: stop is the leading stopped run (nil for supervised, unlinked/released, or
+// orphaned-closed unlisted/error runs, which read as idle in To do); ok is false while any run works, starts, asks,
+// waits or (when not orphaned) was cut off or unlisted, while a launch is in flight, for a to-do bound to an external
+// run (#16160), or for one no Agent was ever linked to.
 func (r *reading) unsettledStop() (stop *run, unread, ok bool) {
 	f, state := r.f, r.f.Canonical
 	orphaned := f.OrphanReason == "closed" || f.OrphanReason == "error"
-	if state.Lifecycle != "open" || state.ExecutionState != "running" || f.ExternalRun != nil || len(f.Agents) == 0 ||
-		(r.supervised() && !orphaned) {
+	hadAgents := len(f.Agents) > 0 || f.HasDismissedAgents
+	noActiveLinks := r.noActiveLocalLinks()
+	if state.Lifecycle != "open" || state.ExecutionState != "running" || f.ExternalRun != nil || !hadAgents ||
+		f.StartInFlight || (r.supervised() && !orphaned && !noActiveLinks) {
 		return nil, false, false
 	}
 	recordStop := !r.supervised() && f.OrphanReason != "error"
@@ -80,7 +112,7 @@ func (r *reading) awaitsUserCheck() (at time.Time, ok bool) {
 	f, state := r.f, r.f.Canonical
 	review := latestReview(f.Supervision)
 	if state.Lifecycle != "open" || state.Section != "pending_review" || reviewState(f) != reviewUserCheck ||
-		review == nil || review.Verdict != reviewAccepted || externalRunActive(f) {
+		review == nil || review.Verdict != reviewAccepted || externalRunActive(f) || f.StartInFlight {
 		return time.Time{}, false
 	}
 	for _, rn := range r.runs {
@@ -92,20 +124,128 @@ func (r *reading) awaitsUserCheck() (at time.Time, ok bool) {
 	return cmp.Or(review.At, f.Supervision.UpdatedAt), true
 }
 
+// liveOwnerAsk finds a linked session that itself waits for the owner even though the canonical axes have not recorded
+// that ask: a terminal dialog or an approval on the screen (the fleet's needs-you row) while the stored section still
+// says working/todo, and a Codex empty start waiting for its first message. Cards the supervisor still holds are its
+// work, not the owner's.
+func (r *reading) liveOwnerAsk() (run, bool) {
+	for _, rn := range r.runs {
+		if !rn.found {
+			continue
+		}
+		switch runReading(rn, r.now) {
+		case runAsks:
+			if !r.supervisorHoldsAsk(rn) {
+				return rn, true
+			}
+		case runIdle:
+			if rn.s.AwaitingFirstMessage && !r.supervisorHoldsAsk(rn) {
+				return rn, true
+			}
+		}
+	}
+	return run{}, false
+}
+
+// supervisorHoldsAsk reports that every pending card on run is delegated to its supervising conversation; a run with
+// no card (a screen dialog) is the owner's own wait.
+func (r *reading) supervisorHoldsAsk(rn run) bool {
+	var total, delegating int
+	for i := range r.f.Interactions {
+		c := &r.f.Interactions[i]
+		if !cardForRun(c, rn.link) {
+			continue
+		}
+		total++
+		if c.Delegating {
+			delegating++
+		} else {
+			return false
+		}
+	}
+	return total > 0 && delegating == total
+}
+
+// settledSupervisedFinish recognizes an open supervised task whose Agent stopped after work and whose execution axis
+// was settled back to idle after judgment (SettleTodoWork), with no review, wait or live run holding it. The judge may
+// be unable to assess (check verdict waiting/unsure, e.g. the model is unconfigured) or the Agent may have reported done
+// itself (supervision progress kind done). The work ended, so the row is finished work to look at rather than a task
+// that never started. at is the newest finish evidence and title the leading stopped run's title.
+func (r *reading) settledSupervisedFinish() (at time.Time, title string, ok bool) {
+	f, state := r.f, r.f.Canonical
+	if state.Lifecycle != "open" || state.ExecutionState != "idle" || !r.supervised() || f.ExternalRun != nil {
+		return time.Time{}, "", false
+	}
+	switch reviewState(f) {
+	case reviewPending, reviewUserCheck, reviewNeedsUser, reviewParked:
+		return time.Time{}, "", false
+	}
+	if f.RepoGate != nil || f.BlockerReadFailed || f.ledgerWait() != nil || r.runtimeWait() != nil ||
+		!f.StartQueuedAt.IsZero() || f.StartInFlight {
+		return time.Time{}, "", false
+	}
+	if slices.IndexFunc(f.ActiveBlockers, func(b assistantwire.TodoActiveBlocker) bool {
+		return b.State == assistantwire.TodoBlockerStateActive
+	}) >= 0 || len(f.BlockerWaits) > 0 {
+		return time.Time{}, "", false
+	}
+	fresh := func(t time.Time) bool {
+		return !t.IsZero() && (f.ReopenedAt == nil || !t.Before(*f.ReopenedAt))
+	}
+	if c := f.Check; c != nil && fresh(c.At) {
+		switch c.Verdict {
+		case checkVerdictDone, checkVerdictWaiting, checkVerdictUnsure:
+			at = c.At
+		}
+	}
+	if p := f.Supervision.Progress; p != nil && p.Kind == progressKindDone && fresh(p.At) && p.At.After(at) {
+		at = p.At
+	}
+	if at.IsZero() {
+		return time.Time{}, "", false
+	}
+	var lead run
+	var haveLead bool
+	for _, rn := range r.runs {
+		if !rn.found {
+			return time.Time{}, "", false
+		}
+		switch runReading(rn, r.now) {
+		case runIdle, runUnread:
+		default:
+			return time.Time{}, "", false
+		}
+		if !haveLead || rn.since().After(lead.since()) {
+			lead, haveLead = rn, true
+		}
+	}
+	if haveLead {
+		title = lead.title()
+	} else if len(f.Agents) > 0 {
+		title = f.Agents[0].Title
+	}
+	return at, title, true
+}
+
 func (r *reading) canonicalPlace() placement {
 	f, state := r.f, r.f.Canonical
 	section := string(state.Section)
 	blocker := -1
-	var ledger *assistantwire.TodoWait // the to-do's own external wait, when only it puts the row in Waiting
-	// Generic bindings record their run status separately from local execution. Only an open, idle local
-	// axis can read from that binding. A persisted local review, wait or close keeps its canonical section.
-	external := f.ExternalRun != nil && state.Lifecycle == "open" && state.ExecutionState == "idle"
+	var projectedWait *assistantwire.TodoWait // a repository gate, prerequisite or external wait outside the stored axes
+	// Generic bindings record their run status separately from local execution. An open, idle local axis — or a legacy
+	// open running row whose local Agents were all dismissed or released with no launch in flight — reads from that
+	// binding. A live local run, persisted local review, wait, or close keeps its canonical section.
+	externalStaleLocal := state.Lifecycle == "open" && state.ExecutionState == "running" && !f.StartInFlight && r.noActiveLocalLinks()
+	external := f.ExternalRun != nil && state.Lifecycle == "open" && (state.ExecutionState == "idle" || externalStaleLocal)
 	externalDone := external && f.ExternalRun.Status == assistantwire.TodoExternalRunStatusDone
 	externalSeen := externalDone && r.seenSince(f.ExternalRun.UpdatedAt)
 	stop, stopUnread, stopped := r.unsettledStop()
 	stopSeen := stop != nil && r.seenSince(stop.since())
 	checkAt, userCheck := r.awaitsUserCheck()
 	checkSeen := userCheck && r.seenSince(checkAt)
+	finishAt, finishTitle, settledFinish := r.settledSupervisedFinish()
+	finishSeen := settledFinish && r.seenSince(finishAt)
+	_, liveAsk := r.liveOwnerAsk()
 	switch {
 	case state.Lifecycle == "open" && r.blockedAsk() != nil: // its answer refused: the owner's again, whatever state says (#25490)
 		section = "needs_you"
@@ -117,9 +257,16 @@ func (r *reading) canonicalPlace() placement {
 	case external && externalRunActive(f):
 		section = "working"
 	case externalDone:
+		section = "todo"
 		if !externalSeen || r.now.Before(f.SeenAt.Add(justFinishedFor)) {
 			section = "pending_review"
 		}
+	case external && externalStaleLocal:
+		section = "todo"
+		section, blocker, projectedWait = r.applyIdleWaitingLift(section)
+	case state.Lifecycle == "open" && (section == "working" || section == "todo") && liveAsk:
+		// A screen dialog or first-message wait the canonical axes did not record as an ask.
+		section = "needs_you"
 	case userCheck: // accepted, left to the owner to verify: finished work, never Persona working (#29491)
 		section = "todo"
 		if !checkSeen || r.now.Before(f.SeenAt.Add(justFinishedFor)) {
@@ -130,19 +277,46 @@ func (r *reading) canonicalPlace() placement {
 		if stopUnread && (!stopSeen || r.now.Before(f.SeenAt.Add(justFinishedFor))) {
 			section = "pending_review"
 		}
+		if section == "todo" && stop == nil {
+			section, blocker, projectedWait = r.applyIdleWaitingLift(section)
+		}
+	case settledFinish: // supervised work settled after its judgment: finished evidence, not "not started"
+		section = "todo"
+		if !finishSeen || r.now.Before(f.SeenAt.Add(justFinishedFor)) {
+			section = "pending_review"
+		}
 	case state.Lifecycle == "open" && (state.ExecutionState == "idle" || state.ExecutionState == "queued"):
+		if f.StartInFlight {
+			section = "working"
+			break
+		}
 		blocker = slices.IndexFunc(f.ActiveBlockers, func(b assistantwire.TodoActiveBlocker) bool {
 			return b.State == assistantwire.TodoBlockerStateActive
 		})
 		switch {
-		case blocker >= 0 || f.BlockerReadFailed:
+		case section == "todo" && f.RepoGate != nil:
+			section, projectedWait = "waiting", copyWait(*f.RepoGate)
+		case blocker >= 0:
+			section = "waiting"
+		case section != "waiting" && len(f.BlockerWaits) > 0:
+			section, projectedWait = "waiting", copyWait(f.BlockerWaits[0])
+		case f.BlockerReadFailed:
 			section = "waiting"
 		case section == "todo" && state.ExecutionState == "idle" && f.StartQueuedAt.IsZero() && f.ledgerWait() != nil:
-			section, ledger = "waiting", f.ledgerWait()
+			section, projectedWait = "waiting", f.ledgerWait()
+		}
+	}
+	// A stored can_wait row stays deferred only while its decision is still held for the briefing;
+	// live work outranks it, and a released or SLA-expired decision is an immediate owner decision.
+	if state.Lifecycle == "open" && section == "can_wait" {
+		if !r.canonicalHeldDecision(state) {
+			section = "needs_you"
+		} else if r.liveWork() {
+			section = "working"
 		}
 	}
 	display := canonicalListSections[section]
-	if (externalDone || stopped || userCheck) && section == "pending_review" {
+	if (externalDone || stopped || userCheck || settledFinish) && section == "pending_review" {
 		display.phase, display.section, display.reason = assistantwire.TodoPhaseReady,
 			assistantwire.TodoListSectionJustFinished, assistantwire.TodoReasonFinishedUnseen
 	}
@@ -152,6 +326,13 @@ func (r *reading) canonicalPlace() placement {
 		// Deferring notification does not defer visibility of an owner decision.
 		p.CanWait = true
 		p.boardSection = "needs_you"
+		if a := r.decisionAsk(); a != nil {
+			if duration, ok := canWaitSLADuration(f); ok {
+				if deadline := a.AskedAt.Add(duration); deadline.After(r.now) {
+					p.NextChangeAt = utc(deadline)
+				}
+			}
+		}
 	}
 	if len(f.Steps) > 0 {
 		p.Steps = &assistantwire.TodoStepCount{Total: len(f.Steps)}
@@ -180,12 +361,12 @@ func (r *reading) canonicalPlace() placement {
 	switch section {
 	case "waiting":
 		switch {
+		case projectedWait != nil:
+			p.wait = projectedWait
 		case blocker >= 0:
 			p.blocker = &f.ActiveBlockers[blocker]
 			p.wait = copyWait(BlockerWait(*p.blocker))
-		case ledger != nil:
-			p.wait = ledger
-		case state.Section != "waiting":
+		case state.Section != "waiting" && len(f.BlockerWaits) > 0:
 			// The stored blocker graph was unavailable. Keep the established read-error affordance.
 			p.wait = copyWait(f.BlockerWaits[0])
 		default:
@@ -225,6 +406,13 @@ func (r *reading) canonicalPlace() placement {
 		case userCheck:
 			p.Line, p.Since, p.Seen = line(assistantwire.TodoLineKeyAccepted), utc(checkAt), checkSeen
 			if checkSeen {
+				p.Reason = assistantwire.TodoReasonFinishedRecent
+				p.NextChangeAt = utc(f.SeenAt.Add(justFinishedFor))
+			}
+			r.canonicalStepRollup(&p, false)
+		case settledFinish:
+			p.Line, p.Since, p.Seen = line(assistantwire.TodoLineKeyFinished, "run", finishTitle), utc(finishAt), finishSeen
+			if finishSeen {
 				p.Reason = assistantwire.TodoReasonFinishedRecent
 				p.NextChangeAt = utc(f.SeenAt.Add(justFinishedFor))
 			}
@@ -273,6 +461,9 @@ func (r *reading) canonicalPlace() placement {
 			p.Line = line(assistantwire.TodoLineKeyFinishedSeen, assistantwire.TodoLineArgAt, stamp(p.Since))
 		case userCheck:
 			p.Reason, p.Since, p.Seen = assistantwire.TodoReasonFinishedSeen, utc(checkAt), true
+			p.Line = line(assistantwire.TodoLineKeyFinishedSeen, assistantwire.TodoLineArgAt, stamp(p.Since))
+		case settledFinish:
+			p.Reason, p.Since, p.Seen = assistantwire.TodoReasonFinishedSeen, utc(finishAt), true
 			p.Line = line(assistantwire.TodoLineKeyFinishedSeen, assistantwire.TodoLineArgAt, stamp(p.Since))
 		}
 	}
@@ -333,7 +524,7 @@ func (r *reading) canonicalStepRollup(p *placement, finished bool) bool {
 	if lead.wait != nil {
 		p.wait = cloneWait(lead.wait)
 		p.wait.Step = lead.step.Title
-		p.wake = lead.wake
+		p.wake, p.blocker = lead.wake, lead.blocker
 	}
 	return true
 }
@@ -343,6 +534,27 @@ func (r *reading) completionTime() time.Time {
 		return *r.f.DoneAt
 	}
 	return r.f.UpdatedAt
+}
+
+// A saved ask can carry the original offset or the UTC spelling of the
+// same round. Keep the stored identifier when attaching the decision.
+func matchesDecisionRound(at time.Time, id string) bool {
+	return DecisionAskID(at) == id || DecisionAskID(at.UTC()) == id
+}
+
+// canonicalHeldDecision reports whether the stored can_wait owner ask is still deferred: its round
+// is the stored ask and the decision still waits for the briefing within its SLA.
+func (r *reading) canonicalHeldDecision(state *assistantwire.TodoDisplayState) bool {
+	a := r.decisionAsk()
+	if a == nil || !r.canWaitAsk(a) {
+		return false
+	}
+	return string(state.AskID) == "" || matchesDecisionRound(a.AskedAt, string(state.AskID))
+}
+
+// liveWork reports whether an Agent or Persona is working on the to-do now.
+func (r *reading) liveWork() bool {
+	return externalRunActive(r.f) || r.localRunActive() || r.f.StartInFlight
 }
 
 func (r *reading) canonicalAttention(p *placement) {
@@ -403,11 +615,20 @@ func (r *reading) canonicalAttention(p *placement) {
 		}
 	case state.ExecutionState == "waiting_owner":
 		p.Line = line(assistantwire.TodoLineKeyDecision)
-		if ask, src := r.ownAsk(); src != nil && DecisionAskID(src.AskedAt.UTC()) == string(state.AskID) {
+		if ask, src := r.ownAsk(); src != nil && matchesDecisionRound(src.AskedAt, string(state.AskID)) {
 			ask.ID, ask.CanWait = string(state.AskID), p.CanWait
 			p.addAsk(ask, src)
 			p.Line = line(assistantwire.TodoLineKeyDecision, "text", ask.Text, "recommend", ask.Recommend)
 			p.Since = utc(src.AskedAt)
+		}
+	default:
+		// The canonical axes stayed running/todo while the session itself waits on a screen dialog or its first message.
+		if rn, ok := r.liveOwnerAsk(); ok {
+			p.Reason = assistantwire.TodoReasonAgentAsks
+			rn.card, _ = pendingCards(f, rn.link) // the stored state names no card here, so the ask is what the card is
+			ask := runAsk(rn)
+			p.Asks = []assistantwire.OwnerAsk{ask}
+			p.Line, p.Since = line(assistantwire.TodoLineKeyAgentAsks, "run", rn.title(), "text", ask.Text), utc(rn.since())
 		}
 	}
 }
@@ -417,9 +638,15 @@ func (r *reading) canonicalWork(p *placement) {
 	switch state.ExecutionState {
 	case "waiting_agent_input":
 		p.Reason, p.Line = assistantwire.TodoReasonPersonaWorking, line(assistantwire.TodoLineKeyPersonaWorking)
-	case "idle", "running":
+	case "queued":
+		p.Reason, p.Line = assistantwire.TodoReasonStarting, line(assistantwire.TodoLineKeyStarting)
+		p.Since = utc(cmp.Or(f.StartQueuedAt, f.UpdatedAt))
+	case "idle", "running", "waiting_owner":
 		if externalRunActive(f) {
 			r.externalRunWorkLine(p)
+		} else if f.StartInFlight && !r.localRunActive() {
+			p.Reason, p.Line = assistantwire.TodoReasonStarting, line(assistantwire.TodoLineKeyStarting)
+			p.Since = utc(cmp.Or(f.StartQueuedAt, f.UpdatedAt))
 		} else if i := slices.IndexFunc(r.runs, func(rn run) bool { return rn.found }); i >= 0 {
 			rn := r.runs[i]
 			p.Line = line(assistantwire.TodoLineKeyWorking, "run", rn.title(), "text", cmp.Or(rn.s.Activity, firstLine(rn.s.LastText)))

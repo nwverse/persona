@@ -49,6 +49,24 @@ func TestCgroupMemoryLimit(t *testing.T) {
 			"/cg/memory.max": "max", "/cg/a/memory.max": "1073741824", "/cg/a/b/memory.max": "max\n",
 		}, 1 << 30, true},
 		{"v2 child tighter than parent", "0::/a/b", cgroupTree{"/cg/a/memory.max": "1073741824", "/cg/a/b/memory.max": "536870912"}, 512 << 20, true},
+		{"v2 parent tighter than finite child", "0::/a/b", cgroupTree{
+			"/cg/memory.max": "max", "/cg/a/memory.max": "512", "/cg/a/b/memory.max": "1024",
+		}, 512, true},
+		{"v2 finite child under unlimited root", "0::/a", cgroupTree{
+			"/cg/memory.max": "max", "/cg/a/memory.max": "4096",
+		}, 4096, true},
+		{"v2 skip missing zero and sentinel limits", "0::/a/b/c", cgroupTree{
+			"/cg/memory.max": "1024", "/cg/a/memory.max": "0", "/cg/a/b/memory.max": "1152921504606846976",
+		}, 1024, true},
+		{"v2 all files missing", "0::/a/b", nil, 0, false},
+		{"v1 nested parent tighter than child", "4:memory:/a/b", cgroupTree{
+			"/cg/memory/a/memory.limit_in_bytes": "1024", "/cg/memory/a/b/memory.limit_in_bytes": "2048",
+		}, 1024, true},
+		{"hybrid prefers v1 even when v2 is tighter", "0::/a\n4:memory:/b", cgroupTree{
+			"/cg/a/memory.max": "512", "/cg/memory/b/memory.limit_in_bytes": "1024",
+		}, 1024, true},
+		{"reject parent traversal", "0::/a/../b", cgroupTree{"/cg/b/memory.max": "512", "/cg/memory.max": "1024"}, 0, false},
+		{"reject v1 escape", "4:memory:/../../a", cgroupTree{"/cg/memory/memory.limit_in_bytes": "1024"}, 0, false},
 		{"v2 no limit anywhere", "0::/a", cgroupTree{"/cg/a/memory.max": "max", "/cg/memory.max": "max"}, 0, false},
 		{"v1 memory controller", "5:cpu,cpuacct:/x\n4:memory:/docker/abc\n0::/", cgroupTree{
 			"/cg/memory/memory.limit_in_bytes":            "805306368",
@@ -61,7 +79,7 @@ func TestCgroupMemoryLimit(t *testing.T) {
 		{"relative path", "0::a", cgroupTree{"/cg/memory.max": "1073741824"}, 0, false},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			got, found := cgroupMemoryLimit("/cg", []byte(c.self), c.files.read)
+			got, found := CgroupMemoryLimit("/cg", []byte(c.self), c.files.read)
 			if got != c.want || found != c.found {
 				t.Fatalf("got %d %v, want %d %v", got, found, c.want, c.found)
 			}
@@ -221,7 +239,7 @@ func TestWatcherLogsAFailedSnapshot(t *testing.T) {
 func TestReadUsageReadsTheRuntime(t *testing.T) {
 	runtime.GC() // the live heap is measured by a collection
 	u := readUsage()
-	if u.inUse == 0 || u.live == 0 || u.goroutines == 0 || u.live > u.inUse {
+	if u.inUse == 0 || u.live == 0 || u.heapAlloc == 0 || u.nextGC == 0 || u.totalAlloc == 0 || u.numGC == 0 || u.goroutines == 0 || u.live > u.inUse {
 		t.Fatalf("usage %+v", u)
 	}
 }
@@ -266,5 +284,51 @@ func TestSharedContainerBudget(t *testing.T) {
 		if limit != size/100*tc.percent || sharedGC(tc.e.lookup, policy) != tc.gc {
 			t.Errorf("%v: limit=%d policy=%q", tc.e, limit, policy)
 		}
+	}
+}
+
+func TestCgroupMemoryLimitNilReader(t *testing.T) {
+	if got, ok := CgroupMemoryLimit("/cg", []byte("0::/\n"), nil); got != 0 || ok {
+		t.Fatalf("CgroupMemoryLimit with nil reader = (%d, %v), want (0, false)", got, ok)
+	}
+}
+
+func TestWatcherBackwardClockDoesNotStallSnapshots(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "diagnostics")
+	now := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+	writes := 0
+	var l logs
+	w := &watcher{
+		dir: dir, role: "assistant", pid: 7, threshold: 512 * mib,
+		now:   func() time.Time { return now },
+		read:  func() usage { return usage{inUse: 600 * mib, live: 500 * mib, goroutines: 10} },
+		write: func(string) error { writes++; return nil },
+		logf:  l.logf,
+	}
+
+	w.step()
+	if writes != 1 {
+		t.Fatalf("initial writes = %d, want 1", writes)
+	}
+
+	// Wall clock jumps backward by 1 hour: snapshot cooldown must not stall for 1h10m.
+	now = now.Add(-time.Hour)
+	w.step()
+	if writes != 2 {
+		t.Fatalf("writes after backward clock step = %d, want 2", writes)
+	}
+
+	// Within cooldown after the reset timestamp, snapshots remain throttled.
+	now = now.Add(cooldown - time.Second)
+	w.step()
+	if writes != 2 {
+		t.Fatalf("writes within cooldown after reset = %d, want 2", writes)
+	}
+
+	// Once cooldown elapses from the reset timestamp, snapshots fire again.
+	now = now.Add(time.Second)
+	w.step()
+	if writes != 3 {
+		t.Fatalf("writes after cooldown from reset = %d, want 3", writes)
 	}
 }

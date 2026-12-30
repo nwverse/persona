@@ -6,8 +6,9 @@ import (
 )
 
 type cacheEntry struct {
-	at    time.Time
-	texts []string
+	at       time.Time
+	texts    []string
+	revision string
 }
 
 type refreshState[R any] struct {
@@ -36,15 +37,25 @@ func (q *WireCache[R]) init() {
 
 // Remember replaces the projected queue texts for a thread at now.
 func (q *WireCache[R]) Remember(threadID string, texts []string, now time.Time) {
+	q.RememberRevision(threadID, texts, "", now)
+}
+
+// RememberRevision stores the identity and texts of the same wire read.
+func (q *WireCache[R]) RememberRevision(threadID string, texts []string, revision string, now time.Time) {
 	if threadID == "" {
 		return
 	}
 	cp := append([]string(nil), texts...)
 	q.init()
 	q.mu.Lock()
-	q.m[threadID] = cacheEntry{at: now, texts: cp}
+	q.m[threadID] = cacheEntry{at: now, texts: cp, revision: revision}
 	q.gens[threadID]++
 	q.mu.Unlock()
+}
+
+func withinWindow(at, now time.Time, ttl time.Duration) bool {
+	elapsed := now.Sub(at)
+	return elapsed >= 0 && elapsed <= ttl
 }
 
 // Append adds one text to a thread's fresh projection, dropping expired rows first.
@@ -55,9 +66,10 @@ func (q *WireCache[R]) Append(threadID, text string, now time.Time, ttl time.Dur
 	q.init()
 	q.mu.Lock()
 	e := q.m[threadID]
-	if e.at.IsZero() || now.Sub(e.at) > ttl {
+	if e.at.IsZero() || !withinWindow(e.at, now, ttl) {
 		e.texts = nil
 	}
+	e.revision = "" // Optimistic text has no authoritative submission identity.
 	e.at = now
 	e.texts = append(append([]string(nil), e.texts...), text)
 	q.m[threadID] = e
@@ -67,17 +79,23 @@ func (q *WireCache[R]) Append(threadID, text string, now time.Time, ttl time.Dur
 
 // Cached returns the fresh projected queue texts for threadID and whether a fresh entry exists.
 func (q *WireCache[R]) Cached(threadID string, now time.Time, ttl time.Duration) ([]string, bool) {
+	texts, _, ok := q.CachedRevision(threadID, now, ttl)
+	return texts, ok
+}
+
+// CachedRevision reads both parts under the same lock.
+func (q *WireCache[R]) CachedRevision(threadID string, now time.Time, ttl time.Duration) ([]string, string, bool) {
 	if threadID == "" {
-		return nil, false
+		return nil, "", false
 	}
 	q.init()
 	q.mu.Lock()
 	e, ok := q.m[threadID]
 	q.mu.Unlock()
-	if !ok || now.Sub(e.at) > ttl {
-		return nil, false
+	if !ok || !withinWindow(e.at, now, ttl) {
+		return nil, "", false
 	}
-	return append([]string(nil), e.texts...), true
+	return append([]string(nil), e.texts...), e.revision, true
 }
 
 // ActiveRefreshDone returns the completion channel for an in-flight refresh of threadID, if any.
@@ -98,7 +116,18 @@ func (q *WireCache[R]) Refresh(
 	list func(R, string) ([]string, []string, error),
 	onCommitted func(R, []string),
 ) {
-	if threadID == "" {
+	if list == nil {
+		return
+	}
+	q.RefreshRevision(threadID, remote, func(r R, id string) ([]string, []string, string, error) {
+		texts, ids, err := list(r, id)
+		return texts, ids, "", err
+	}, onCommitted)
+}
+
+// RefreshRevision fences the revision with the same generation as the queue.
+func (q *WireCache[R]) RefreshRevision(threadID string, remote R, list func(R, string) ([]string, []string, string, error), onCommitted func(R, []string)) {
+	if threadID == "" || list == nil {
 		return
 	}
 	q.init()
@@ -115,13 +144,22 @@ func (q *WireCache[R]) Refresh(
 	q.mu.Unlock()
 
 	go func(cur R, gen uint64) {
-		defer close(st.done)
+		defer func() {
+			if recover() != nil {
+				q.mu.Lock()
+				if q.refreshing[threadID] == st {
+					delete(q.refreshing, threadID)
+				}
+				q.mu.Unlock()
+			}
+			close(st.done)
+		}()
 		for {
-			texts, clientIDs, err := list(cur, threadID)
+			texts, clientIDs, revision, err := list(cur, threadID)
 			q.mu.Lock()
 			stale := q.gens[threadID] != gen || st.repoll
 			if err == nil && !stale {
-				q.m[threadID] = cacheEntry{at: time.Now(), texts: texts}
+				q.m[threadID] = cacheEntry{at: time.Now(), revision: revision, texts: append([]string(nil), texts...)}
 				q.gens[threadID]++
 				delete(q.refreshing, threadID)
 				q.mu.Unlock()

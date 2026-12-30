@@ -9,10 +9,18 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { initI18n, t } from "../../i18n";
 import { ApiError } from "../../lib/api";
 import type { ChannelCatalogView, ExecutionCatalog } from "../../lib/execution";
+import { EXTENSIONS_CHANGED } from "../../lib/extension-prompts";
 import { LAUNCHER_HEALTH_STALE_MS } from "../../lib/machine-alerts";
+import {
+  chooseManager,
+  MANAGER_HEADER,
+  resetManagerChoice,
+  setRosterDefault,
+  settleRosterDefault,
+} from "../../lib/manager-choice";
 import type { Machine } from "../../lib/types";
 import { ChannelAliasNote, ChannelAliasPill, launcherWriteFailed } from "./ChannelAliasNote";
-import { ExecutionChannelsCard } from "./ExecutionChannelsCard";
+import { ExecutionChannelsCard, openExecutionChannel } from "./ExecutionChannelsCard";
 import { RuntimesCard } from "./RuntimesCard";
 
 const toast = vi.hoisted(() => vi.fn());
@@ -72,6 +80,7 @@ afterEach(() => {
   act(() => root.unmount());
   host.remove();
   document.body.innerHTML = "";
+  resetManagerChoice();
   vi.unstubAllGlobals();
 });
 
@@ -96,13 +105,26 @@ const writes = () => calls.filter((c) => c.method !== "GET");
 /** The editor's folded section titled `title`. */
 const disclosure = (title: string) =>
   [...document.querySelectorAll<HTMLButtonElement>("[data-channel-editor] button[aria-expanded]")].find((b) => b.textContent?.includes(title)) ?? null;
-async function choose(id: string, value: string) {
-  await act(async () => {
-    const sel = testId<HTMLSelectElement>(id)!;
-    sel.value = value;
-    sel.dispatchEvent(new Event("change", { bubbles: true }));
-  });
-  await flush();
+const selectValue = (id: string) => {
+  const el = testId<HTMLElement>(id)!;
+  return el instanceof HTMLSelectElement ? el.value : el.dataset.value ?? "";
+};
+async function choose(id: string, value: string, label?: string) {
+  const el = testId<HTMLElement>(id)!;
+  if (el instanceof HTMLSelectElement) {
+    await act(async () => {
+      el.value = value;
+      el.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    await flush();
+    return;
+  }
+  await click(el);
+  const items = [...document.querySelectorAll<HTMLButtonElement>('[role="menuitemradio"]')];
+  const want = label ?? value;
+  const item = items.find((b) => b.textContent?.trim() === want) ?? items.find((b) => b.textContent?.toLowerCase().includes(want.toLowerCase()));
+  expect(item, `SettingsSelect option ${want} for ${id}`).toBeDefined();
+  await click(item!);
 }
 async function card(catalog?: ExecutionCatalog | null) {
   await act(async () => root.render(<ExecutionChannelsCard catalog={catalog} />));
@@ -185,12 +207,11 @@ describe("Channels", () => {
 
   it("opts into hourly refresh alongside filters and allows switching back to manual", async () => {
     await card();
-    for (const mode of ["hourly", "manual"]) {
+    for (const mode of ["hourly", "manual"] as const) {
       await click(testId("channel-edit-gw"));
       await click(disclosure(t("execution.discovery_rules")));
-      const select = testId<HTMLSelectElement>("channel-discovery-refresh")!;
-      expect(select.value).toBe(mode === "hourly" ? "manual" : "hourly");
-      await choose("channel-discovery-refresh", mode);
+      expect(selectValue("channel-discovery-refresh")).toBe(mode === "hourly" ? "manual" : "hourly");
+      await choose("channel-discovery-refresh", mode, t(`execution.discovery_${mode}`));
       expect(document.body.textContent?.includes(t("execution.discovery_hourly_note"))).toBe(mode === "hourly");
       await type("channel-discovery-include", "vendor/*");
       const policy = { mode: "passthrough" as const, discover: { path: "/v1/models", refresh: mode, include: ["vendor/*"] } };
@@ -213,11 +234,7 @@ describe("Channels", () => {
     await type("channel-discovery-exclude", "*-region, *-preview");
     await click(testId("channel-default-effort-high"));
     await click(testId("channel-default-effort-low"));
-    await act(async () => {
-      const sel = testId<HTMLSelectElement>("channel-default-effort")!;
-      sel.value = "high";
-      sel.dispatchEvent(new Event("change", { bubbles: true }));
-    });
+    await choose("channel-default-effort", "high");
     await click(testId("channel-save"));
     expect(writes()[0].body!.model_policy).toEqual({ mode: "passthrough", discover: { path: "/v1/models", refresh: "save",
       include: ["vendor/*"], exclude: ["*-region", "*-preview"], efforts: ["low", "high"], default_effort: "high" } });
@@ -226,6 +243,9 @@ describe("Channels", () => {
   it("sends a typed key once, and checks a new channel before writing", async () => {
     await card();
     await click(testId("channel-add"));
+    expect(document.querySelectorAll("[data-channel-editor] select")).toHaveLength(0);
+    // Computer scope defaults to all computers and stays folded for a new channel.
+    expect(disclosure(t("execution.channel_scope"))?.getAttribute("aria-expanded")).toBe("false");
     await click(testId("channel-save"));
     expect(document.querySelector('[data-channel-editor] [role="alert"]')?.textContent).toBe(t("execution.err_name"));
     expect(writes()).toEqual([]);
@@ -235,20 +255,44 @@ describe("Channels", () => {
     await type("channel-key", "sk-example");
     await click(testId("channel-save"));
     const body = writes()[0].body!;
-    expect(body).toMatchObject({ name: "new-gw", api_key: "sk-example", endpoints: [{ protocol: "anthropic_messages", base_url: "https://new.example/anthropic" }],
+    expect(body).toMatchObject({ name: "new-gw", api_key: "sk-example", share: "all", endpoints: [{ protocol: "anthropic_messages", base_url: "https://new.example/anthropic" }],
       model_policy: { mode: "passthrough" }, revision: 7 });
     expect(body).not.toHaveProperty("bindings");
     expect(body).not.toHaveProperty("aliases");
   });
 
-  it.each(["save", "hourly"])("allows the first discovery to populate a fixed channel on %s", async (refresh) => {
+  it("sends server-accepted auth values ('api_key' for x-api-key, 'bearer' for Bearer) instead of 'x-api-key'", async () => {
+    await card();
+    await click(testId("channel-edit-gw"));
+    await choose("channel-auth", "api_key", "x-api-key");
+    expect(selectValue("channel-auth")).toBe("api_key");
+    await click(testId("channel-save"));
+    expect(writes().at(-1)?.body?.auth).toBe("api_key");
+
+    await click(testId("channel-edit-gw"));
+    await choose("channel-auth", "bearer", "Bearer");
+    expect(selectValue("channel-auth")).toBe("bearer");
+    await click(testId("channel-save"));
+    expect(writes().at(-1)?.body?.auth).toBe("bearer");
+  });
+
+  it("folds computer scope for default all-computer channels and auto-expands for custom selected/none isolation", async () => {
+    await card();
+    await click(testId("channel-edit-gw"));
+    expect(disclosure(t("execution.channel_scope"))?.getAttribute("aria-expanded")).toBe("false");
+    await click(testId("channel-edit-bare"));
+    expect(disclosure(t("execution.channel_scope"))?.getAttribute("aria-expanded")).toBe("true");
+    expect(selectValue("channel-scope")).toBe("none");
+  });
+
+  it.each(["save", "hourly"] as const)("allows the first discovery to populate a fixed channel on %s", async (refresh) => {
     await card();
     await click(testId("channel-add"));
     await type("channel-name", "fixed-gw");
     await type("channel-base-url", "https://fixed.example");
-    await choose("channel-model-policy", "fixed");
+    await choose("channel-model-policy", "fixed", t("execution.model_policy_fixed"));
     await click(disclosure(t("execution.discovery_rules")));
-    await choose("channel-discovery-refresh", refresh);
+    await choose("channel-discovery-refresh", refresh, t(`execution.discovery_${refresh}`));
     await click(testId("channel-save"));
     expect(writes()[0]?.body?.model_policy).toEqual({ mode: "fixed", discover: { path: "/v1/models", refresh } });
   });
@@ -258,12 +302,7 @@ describe("Channels", () => {
     await click(testId("channel-add"));
     await type("channel-name", "fixed-gw");
     await type("channel-base-url", "https://fixed.example");
-    await act(async () => {
-      const el = testId<HTMLSelectElement>("channel-model-policy")!;
-      el.value = "fixed";
-      el.dispatchEvent(new Event("change", { bubbles: true }));
-    });
-    await flush();
+    await choose("channel-model-policy", "fixed", t("execution.model_policy_fixed"));
     await click(testId("channel-save"));
     expect(document.querySelector('[data-channel-editor] [role="alert"]')?.textContent).toBe(t("execution.err_fixed_needs_models"));
     expect(writes()).toEqual([]);
@@ -556,7 +595,7 @@ describe("the channel editor's models and Claude Code settings", () => {
     await type("channel-model-context-claude-opus-5-5", "1,000,000");
     await click(testId("channel-model-level-claude-opus-5-5-medium"));
     await click(testId("channel-model-level-claude-opus-5-5-high"));
-    expect(testId<HTMLSelectElement>("channel-model-default-level-claude-opus-5-5")!.value).toBe("");
+    expect(selectValue("channel-model-default-level-claude-opus-5-5")).toBe("");
     await choose("channel-model-default-level-claude-opus-5-5", "medium");
     await click(testId("channel-model-on-claude-haiku-5-5"));
     await type("channel-model-add", "bad id");
@@ -620,5 +659,614 @@ describe("the channel editor's models and Claude Code settings", () => {
     expect(disclosure(t("execution.channel_claude_code"))).not.toBeNull();
     await click(testId("channel-endpoint-anthropic_messages"));
     expect(disclosure(t("execution.channel_claude_code"))).toBeNull();
+  });
+});
+
+describe("extension detail jumps", () => {
+  const extChannelsView = (overrides?: Partial<ChannelCatalogView>): ChannelCatalogView => ({
+    revision: 12,
+    channels: [
+      {
+        name: "live-gw",
+        display_name: "Live Gateway",
+        base_url: "https://live.example",
+        endpoints: [{ protocol: "anthropic_messages", api: true }],
+        has_key: true,
+        share: "all",
+        extension_source: {
+          extension_id: "example-gw",
+          contribution_id: "main",
+          mode: "live",
+          snapshot_version: "2.12.0",
+          health_state: "live",
+        },
+      },
+      {
+        name: "degraded-setup-gw",
+        display_name: "Setup Needed Gateway",
+        base_url: "https://setup.example",
+        endpoints: [{ protocol: "anthropic_messages", api: true }],
+        has_key: true,
+        share: "all",
+        extension_source: {
+          extension_id: "example-gw",
+          contribution_id: "setup",
+          mode: "live",
+          snapshot_version: "2.12.0",
+          health_state: "cached_degraded",
+          degraded_reason: "unconfigured",
+        },
+      },
+      {
+        name: "degraded-disabled-gw",
+        display_name: "Disabled Ext Gateway",
+        base_url: "https://disabled.example",
+        endpoints: [{ protocol: "anthropic_messages", api: true }],
+        has_key: true,
+        share: "all",
+        extension_source: {
+          extension_id: "example-gw",
+          contribution_id: "disabled",
+          mode: "live",
+          snapshot_version: "2.12.0",
+          health_state: "cached_degraded",
+          degraded_reason: "extension_disabled",
+        },
+      },
+      {
+        name: "detached-gw",
+        display_name: "Detached Gateway",
+        base_url: "https://detached.example",
+        endpoints: [{ protocol: "openai_responses" }],
+        has_key: true,
+        share: "all",
+        extension_source: {
+          extension_id: "example-gw",
+          contribution_id: "old",
+          mode: "detached",
+        },
+      },
+    ],
+    rollbacks: [],
+    ...overrides,
+  });
+
+  it("isolates same extension ID across two managers and routes each click to its own host five-section detail page", async () => {
+    const extRequests: Array<{ url: string; manager: string | null }> = [];
+    const extByManager: Record<string, Array<{ id: string; manager: string; enabled: boolean; status: string }>> = {
+      "mgr-a": [{ id: "example-gw", manager: "mgr-a", enabled: true, status: "running" }],
+      "mgr-b": [{ id: "example-gw", manager: "mgr-b", enabled: true, status: "running" }],
+    };
+    view = extChannelsView();
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const mgr = new Headers(init?.headers).get(MANAGER_HEADER);
+      if (url.endsWith("/execution/channels")) return json(view);
+      if (url.includes("/execution/health")) return json({ records: [] });
+      if (url.endsWith("/extensions") || url.endsWith("/plugins")) {
+        extRequests.push({ url, manager: mgr });
+        return json({ extensions: extByManager[mgr ?? ""] ?? [] });
+      }
+      return json({});
+    }));
+
+    const onOpenIntegration = vi.fn();
+    await act(async () => root.render(<ExecutionChannelsCard manager="mgr-a" onOpenIntegration={onOpenIntegration} />));
+    await flush();
+
+    // Live and unconfigured-degraded channels expose the jump; disabled-degraded and detached channels do not.
+    const liveJumpA = testId<HTMLButtonElement>("channel-ext-open-live-gw");
+    expect(liveJumpA).not.toBeNull();
+    expect(liveJumpA?.getAttribute("data-extension-jump-manager")).toBe("mgr-a");
+    expect(liveJumpA?.textContent).toContain(t("execution.ext_manage_in_extension"));
+    expect(testId("channel-ext-open-degraded-setup-gw")).not.toBeNull();
+    expect(testId("channel-ext-open-degraded-disabled-gw")).toBeNull();
+    expect(testId("channel-ext-open-detached-gw")).toBeNull();
+
+    await click(liveJumpA);
+    expect(onOpenIntegration).toHaveBeenLastCalledWith({
+      scope: { kind: "owned", manager: "mgr-a" },
+      view: { kind: "extension", id: "example-gw" },
+      filter: "all",
+    });
+
+    // Switching owning manager to mgr-b routes strictly to mgr-b without leaking mgr-a.
+    await act(async () => root.render(<ExecutionChannelsCard manager="mgr-b" onOpenIntegration={onOpenIntegration} />));
+    await flush();
+
+    const liveJumpB = testId<HTMLButtonElement>("channel-ext-open-live-gw");
+    expect(liveJumpB?.getAttribute("data-extension-jump-manager")).toBe("mgr-b");
+    await click(liveJumpB);
+    expect(onOpenIntegration).toHaveBeenLastCalledWith({
+      scope: { kind: "owned", manager: "mgr-b" },
+      view: { kind: "extension", id: "example-gw" },
+      filter: "all",
+    });
+    expect(extRequests.map((r) => r.manager)).toEqual(["mgr-a", "mgr-b"]);
+  });
+
+  it("retracts extension jump automatically when disabled, uninstalled, or when extensions catalog is unavailable", async () => {
+    let extRows: Array<{ id: string; manager: string; enabled: boolean; status: string }> = [
+      { id: "example-gw", manager: "mgr-a", enabled: true, status: "running" },
+    ];
+    let extStatus = 200;
+    view = extChannelsView();
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/execution/channels")) return json(view);
+      if (url.includes("/execution/health")) return json({ records: [] });
+      if (url.endsWith("/extensions") || url.endsWith("/plugins")) {
+        return extStatus === 200 ? json({ extensions: extRows }) : json({ error: "not found" }, extStatus);
+      }
+      return json({});
+    }));
+
+    const onOpenIntegration = vi.fn();
+    await act(async () => root.render(<ExecutionChannelsCard manager="mgr-a" onOpenIntegration={onOpenIntegration} />));
+    await flush();
+    expect(testId("channel-ext-open-live-gw")).not.toBeNull();
+
+    // Disable extension -> jump retracts, channel row and metadata remain intact
+    extRows = [{ id: "example-gw", manager: "mgr-a", enabled: false, status: "disabled" }];
+    await act(async () => {
+      window.dispatchEvent(new Event(EXTENSIONS_CHANGED));
+    });
+    await flush();
+    expect(testId("channel-ext-open-live-gw")).toBeNull();
+    expect(testId("channel-ext-open-degraded-setup-gw")).toBeNull();
+    expect(document.querySelector('[data-channel="live-gw"]')?.textContent).toContain("Live Gateway");
+
+    // Remove extension -> still retracted
+    extRows = [];
+    await act(async () => {
+      window.dispatchEvent(new Event(EXTENSIONS_CHANGED));
+    });
+    await flush();
+    expect(testId("channel-ext-open-live-gw")).toBeNull();
+    expect(document.querySelector('[data-channel="live-gw"]')).not.toBeNull();
+
+    // Older hub returning 404 -> degrades cleanly with no crash or dead button
+    extStatus = 404;
+    await act(async () => {
+      window.dispatchEvent(new Event(EXTENSIONS_CHANGED));
+    });
+    await flush();
+    expect(testId("channel-ext-open-live-gw")).toBeNull();
+    expect(document.querySelector('[data-channel="live-gw"]')).not.toBeNull();
+  });
+
+  it("waits for the roster default on cold default channel links instead of querying placeholder assistant", async () => {
+    resetManagerChoice();
+    const extRequests: Array<string | null> = [];
+    const extByManager: Record<string, Array<{ id: string; manager: string; enabled: boolean; status: string }>> = {
+      assistant: [{ id: "example-gw", manager: "assistant", enabled: true, status: "running" }],
+      "mgr-b": [{ id: "example-gw", manager: "mgr-b", enabled: true, status: "running" }],
+    };
+    view = extChannelsView();
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const mgr = new Headers(init?.headers).get(MANAGER_HEADER);
+      if (url.endsWith("/execution/channels")) return json(view);
+      if (url.includes("/execution/health")) return json({ records: [] });
+      if (url.endsWith("/extensions") || url.endsWith("/plugins")) {
+        extRequests.push(mgr);
+        return json({ extensions: extByManager[mgr ?? ""] ?? [] });
+      }
+      return json({});
+    }));
+
+    const onOpenIntegration = vi.fn();
+    await act(async () => root.render(<ExecutionChannelsCard onOpenIntegration={onOpenIntegration} />));
+    await flush();
+
+    // Channels render immediately, but no extension catalog request or jump button fires while /managers is unsettled.
+    expect(document.querySelector('[data-channel="live-gw"]')).not.toBeNull();
+    expect(extRequests).toEqual([]);
+    expect(testId("channel-ext-open-live-gw")).toBeNull();
+
+    // Once the roster settles to another online manager, only that real default is queried and targeted.
+    await act(async () => setRosterDefault("mgr-b"));
+    await flush();
+
+    expect(extRequests).toEqual(["mgr-b"]);
+    const liveJump = testId<HTMLButtonElement>("channel-ext-open-live-gw");
+    expect(liveJump).not.toBeNull();
+    expect(liveJump?.getAttribute("data-extension-jump-manager")).toBe("mgr-b");
+    await click(liveJump);
+    expect(onOpenIntegration).toHaveBeenLastCalledWith({
+      scope: { kind: "owned", manager: "mgr-b" },
+      view: { kind: "extension", id: "example-gw" },
+      filter: "all",
+    });
+  });
+
+  it("resolves default channel jump after legacy roster settlement and respects saved non-builtin picks immediately", async () => {
+    resetManagerChoice();
+    const extRequests: Array<string | null> = [];
+    view = extChannelsView();
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const mgr = new Headers(init?.headers).get(MANAGER_HEADER);
+      if (url.endsWith("/execution/channels")) return json(view);
+      if (url.includes("/execution/health")) return json({ records: [] });
+      if (url.endsWith("/extensions") || url.endsWith("/plugins")) {
+        extRequests.push(mgr);
+        return json({ extensions: mgr ? [{ id: "example-gw", manager: mgr, enabled: true, status: "running" }] : [] });
+      }
+      return json({});
+    }));
+
+    const onOpenIntegration = vi.fn();
+    await act(async () => root.render(<ExecutionChannelsCard onOpenIntegration={onOpenIntegration} />));
+    await flush();
+    expect(extRequests).toEqual([]);
+    expect(testId("channel-ext-open-live-gw")).toBeNull();
+
+    // Legacy hub with no /managers endpoint settles default to built-in "assistant".
+    await act(async () => settleRosterDefault());
+    await flush();
+    expect(extRequests).toEqual(["assistant"]);
+    expect(testId("channel-ext-open-live-gw")?.getAttribute("data-extension-jump-manager")).toBe("assistant");
+
+    // A saved non-builtin pick resolves immediately even before /managers settles.
+    resetManagerChoice();
+    chooseManager("mgr-c");
+    extRequests.length = 0;
+    await act(async () => root.render(<ExecutionChannelsCard onOpenIntegration={onOpenIntegration} />));
+    await flush();
+    expect(extRequests).toEqual(["mgr-c"]);
+    expect(testId("channel-ext-open-live-gw")?.getAttribute("data-extension-jump-manager")).toBe("mgr-c");
+  });
+});
+
+describe("ExecutionChannelsCard and ChannelEditor concurrency fencing", () => {
+  const deferred = <T,>() => {
+    let resolve!: (v: T) => void;
+    let reject!: (e: unknown) => void;
+    const promise = new Promise<T>((res, rej) => {
+      resolve = res;
+      reject = rej;
+    });
+    return { promise, resolve, reject };
+  };
+
+  const clickSync = (el: HTMLElement) => {
+    el.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
+  };
+
+  it("blocks duplicate rollback/delete/save submits, resets editor on channel switch, and suppresses stale settlements", async () => {
+    const rollbackGate = deferred<Response>();
+    const deleteGate = deferred<Response>();
+    const saveGate = deferred<Response>();
+    let rollbackCalls = 0;
+    let deleteCalls = 0;
+    let saveCalls = 0;
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const method = (init?.method ?? "GET").toUpperCase();
+        if (method === "GET" && url.endsWith("/execution/channels")) return Promise.resolve(json(view));
+        if (method === "GET" && url.includes("/execution/health")) return Promise.resolve(json({ records: [] }));
+        if (method === "POST" && url.endsWith("/execution/channels/rollback")) {
+          rollbackCalls++;
+          return rollbackGate.promise;
+        }
+        if (method === "DELETE" && url.includes("/execution/channels/bare")) {
+          deleteCalls++;
+          return deleteGate.promise;
+        }
+        if (method === "PUT" && url.endsWith("/execution/channels/gw")) {
+          saveCalls++;
+          return saveGate.promise;
+        }
+        return Promise.resolve(json({ ok: true, revision: 8 }));
+      }),
+    );
+
+    await card();
+
+    // 1. Synchronous double-click on Undo last rollback must issue only 1 POST /rollback.
+    const undoBtn = testId<HTMLButtonElement>("channel-undo")!;
+    const refreshBtn = testId<HTMLButtonElement>("channel-refresh-gw")!;
+    await act(async () => {
+      clickSync(undoBtn);
+      clickSync(undoBtn);
+      clickSync(refreshBtn);
+    });
+    expect(rollbackCalls).toBe(1);
+    await act(async () => rollbackGate.resolve(json({ ok: true, revision: 8 })));
+    await flush();
+
+    // 2. Synchronous double-click on channel delete confirm must issue only 1 DELETE.
+    await click(testId("channel-delete-bare"));
+    const delConfirm = testId<HTMLButtonElement>("channel-delete-confirm-bare")!;
+    await act(async () => {
+      clickSync(delConfirm);
+      clickSync(delConfirm);
+    });
+    expect(deleteCalls).toBe(1);
+
+    // Unmount while delete is pending and reject it: must not emit stale toast.
+    toast.mockClear();
+    act(() => root.unmount());
+    await act(async () => deleteGate.reject(new Error("late delete failure")));
+    await flush();
+    expect(toast).not.toHaveBeenCalled();
+
+    // 3. Re-mount, open gw in editor, double-click Save (only 1 PUT), then switch to bare via openExecutionChannel mid-save.
+    root = createRoot(host);
+    await card();
+    await click(testId("channel-edit-gw"));
+    const saveBtn = testId<HTMLButtonElement>("channel-save")!;
+    await act(async () => {
+      clickSync(saveBtn);
+      clickSync(saveBtn);
+    });
+    expect(saveCalls).toBe(1);
+
+    await act(async () => openExecutionChannel("bare"));
+    await flush();
+    expect(testId<HTMLInputElement>("channel-name")?.value).toBe("bare");
+    expect(testId<HTMLInputElement>("channel-base-url")?.value).toBe("https://bare.example");
+
+    // Resolve gw's stale PUT: must NOT close bare's editor or emit gw's saved toast.
+    toast.mockClear();
+    await act(async () => saveGate.resolve(json({ ok: true, revision: 8 })));
+    await flush();
+    expect(document.querySelector("[data-channel-editor]")).not.toBeNull();
+    expect(testId<HTMLInputElement>("channel-name")?.value).toBe("bare");
+    expect(toast).not.toHaveBeenCalled();
+  });
+
+  it("preserves single-flight card mutations and editor epoch/unmount fencing across seeded interleavings", async () => {
+    const mulberry32 = (seed: number) => {
+      let state = seed >>> 0;
+      return () => {
+        state = (state + 0x6d2b79f5) >>> 0;
+        let value = state;
+        value = Math.imul(value ^ (value >>> 15), value | 1);
+        value ^= value + Math.imul(value ^ (value >>> 7), value | 61);
+        return ((value ^ (value >>> 14)) >>> 0) / 4294967296;
+      };
+    };
+
+    const makeRichView = (): ChannelCatalogView => ({
+      revision: 10,
+      channels: [
+        { name: "gw", display_name: "Team gateway", base_url: "https://gw.example", endpoints: [{ protocol: "anthropic_messages" }], has_key: true, share: "all" },
+        { name: "bare", display_name: "Bare gateway", base_url: "https://bare.example", endpoints: [{ protocol: "openai_responses" }], models: [{ canonical: "gpt-x" }], share: "none" },
+        {
+          name: "deg",
+          display_name: "Degraded gateway",
+          base_url: "https://deg.example",
+          endpoints: [{ protocol: "anthropic_messages" }],
+          has_key: true,
+          share: "all",
+          extension_source: { extension_id: "ext-1", contribution_id: "c1", mode: "live", health_state: "cached_degraded", degraded_reason: "extension_crashed" },
+        },
+      ],
+      rollbacks: [{ revision: 9, at: "2026-11-27T00:00:00Z", action: "save", channel: "gw", channels: ["gw"] }],
+    });
+
+    const channelNames = ["gw", "bare", "deg"] as const;
+    const baseURLByName: Record<string, string> = {
+      gw: "https://gw.example",
+      bare: "https://bare.example",
+      deg: "https://deg.example",
+    };
+
+    const hits = {
+      duplicateCardWriteBlocked: 0,
+      duplicateEditorSaveBlocked: 0,
+      editorSwitchDuringSave: 0,
+      abaEditorSwitch: 0,
+      staleEditorSaveBlocked: 0,
+      currentEditorSaveSucceeded: 0,
+      currentCardWriteSucceeded: 0,
+      unmountSettledSafely: 0,
+    };
+
+    for (let seed = 1; seed <= 16; seed++) {
+      const rng = mulberry32(seed * 7907);
+      view = makeRichView();
+
+      type PendingKind = "card" | "editor";
+      interface PendingWrite {
+        kind: PendingKind;
+        op: string;
+        channel: string;
+        editorEpoch: number;
+        resolve: (r: Response) => void;
+        reject: (e: unknown) => void;
+      }
+
+      const pending: PendingWrite[] = [];
+      let mounted = true;
+      let openChannel: string | null = null;
+      let prevChannel = "";
+      let editorEpoch = 0;
+      let cardWritesIssued = 0;
+      let editorWritesInEpoch = 0;
+
+      vi.stubGlobal(
+        "fetch",
+        vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+          const url = String(input);
+          const method = (init?.method ?? "GET").toUpperCase();
+          if (method === "GET" && url.endsWith("/execution/channels")) return Promise.resolve(json(view));
+          if (method === "GET" && url.includes("/execution/health")) return Promise.resolve(json({ records: [] }));
+
+          if (method === "PUT" && url.includes("/execution/channels/")) {
+            const name = url.split("/execution/channels/")[1] ?? "";
+            editorWritesInEpoch++;
+            return new Promise<Response>((resolve, reject) => {
+              pending.push({ kind: "editor", op: "save", channel: name, editorEpoch, resolve, reject });
+            });
+          }
+
+          cardWritesIssued++;
+          return new Promise<Response>((resolve, reject) => {
+            pending.push({ kind: "card", op: `${method} ${url}`, channel: "", editorEpoch: 0, resolve, reject });
+          });
+        }),
+      );
+
+      await card();
+
+      const settle = async (idx: number) => {
+        const [item] = pending.splice(idx, 1);
+        if (!item) return;
+        const outcome = rng();
+        toast.mockClear();
+
+        if (item.kind === "card") {
+          await act(async () => {
+            if (outcome < 0.25) item.reject(new Error("card network fail"));
+            else if (outcome < 0.4) item.resolve(json({ error: "conflict" }, 409));
+            else item.resolve(json({ ok: true, revision: 11, health_state: "live" }));
+          });
+          await flush();
+          if (!mounted) {
+            expect(toast, `seed=${seed}: unmounted card emitted toast`).not.toHaveBeenCalled();
+            hits.unmountSettledSafely++;
+          } else {
+            expect(toast).toHaveBeenCalledTimes(1);
+            hits.currentCardWriteSucceeded++;
+          }
+        } else {
+          const stale = !mounted || openChannel === null || item.editorEpoch !== editorEpoch;
+          await act(async () => {
+            if (outcome < 0.25) item.reject(new Error("save network fail"));
+            else if (outcome < 0.4) item.resolve(json({ error: "conflict" }, 409));
+            else item.resolve(json({ ok: true, revision: 11 }));
+          });
+          await flush();
+          if (stale) {
+            expect(toast, `seed=${seed}: stale editor save emitted toast`).not.toHaveBeenCalled();
+            if (mounted && openChannel !== null) {
+              expect(document.querySelector("[data-channel-editor]"), `seed=${seed}: stale save closed active editor`).not.toBeNull();
+              expect(testId<HTMLInputElement>("channel-name")?.value).toBe(openChannel);
+            }
+            if (!mounted) hits.unmountSettledSafely++;
+            else hits.staleEditorSaveBlocked++;
+          } else if (outcome >= 0.4) {
+            expect(toast).toHaveBeenCalledWith(t("execution.channel_saved", { channel: item.channel }), "ok");
+            expect(document.querySelector("[data-channel-editor]")).toBeNull();
+            openChannel = null;
+            hits.currentEditorSaveSucceeded++;
+          }
+        }
+      };
+
+      for (let step = 0; step < 12; step++) {
+        const roll = rng();
+        const hasCardPending = pending.some((p) => p.kind === "card");
+        const hasEditorPending = openChannel !== null && pending.some((p) => p.kind === "editor" && p.editorEpoch === editorEpoch);
+
+        if (roll < 0.35 && !hasCardPending) {
+          const cardOp = Math.floor(rng() * 5);
+          const before = cardWritesIssued;
+          if (cardOp === 0) {
+            const btn = testId<HTMLButtonElement>("channel-undo");
+            if (btn && !btn.disabled) {
+              await act(async () => { clickSync(btn); clickSync(btn); });
+              expect(cardWritesIssued).toBe(before + 1);
+              hits.duplicateCardWriteBlocked++;
+            }
+          } else if (cardOp === 1) {
+            const btn = testId<HTMLButtonElement>("channel-refresh-gw");
+            const undo = testId<HTMLButtonElement>("channel-undo");
+            if (btn && !btn.disabled && undo && !undo.disabled) {
+              await act(async () => { clickSync(btn); clickSync(undo); });
+              expect(cardWritesIssued).toBe(before + 1);
+              hits.duplicateCardWriteBlocked++;
+            }
+          } else if (cardOp === 2) {
+            const btn = testId<HTMLButtonElement>("channel-ext-sync-deg");
+            if (btn && !btn.disabled) {
+              await act(async () => { clickSync(btn); clickSync(btn); });
+              expect(cardWritesIssued).toBe(before + 1);
+              hits.duplicateCardWriteBlocked++;
+            }
+          } else if (cardOp === 3) {
+            const btn = testId<HTMLButtonElement>("channel-ext-detach-deg");
+            if (btn && !btn.disabled) {
+              await act(async () => { clickSync(btn); clickSync(btn); });
+              expect(cardWritesIssued).toBe(before + 1);
+              hits.duplicateCardWriteBlocked++;
+            }
+          } else {
+            const openDel = testId<HTMLButtonElement>("channel-delete-bare");
+            if (openDel && !openDel.disabled) {
+              await act(async () => { clickSync(openDel); });
+              const confirm = testId<HTMLButtonElement>("channel-delete-confirm-bare");
+              if (confirm && !confirm.disabled) {
+                await act(async () => { clickSync(confirm); clickSync(confirm); });
+                expect(cardWritesIssued).toBe(before + 1);
+                hits.duplicateCardWriteBlocked++;
+              }
+            }
+          }
+        } else if (roll < 0.65) {
+          if (openChannel === null) {
+            const pick = channelNames[Math.floor(rng() * channelNames.length)]!;
+            await act(async () => openExecutionChannel(pick));
+            await flush();
+            openChannel = pick;
+            editorEpoch++;
+            editorWritesInEpoch = 0;
+            expect(testId<HTMLInputElement>("channel-name")?.value).toBe(pick);
+            expect(testId<HTMLInputElement>("channel-base-url")?.value).toBe(baseURLByName[pick]);
+          } else if (!hasEditorPending && rng() < 0.55) {
+            const saveBtn = testId<HTMLButtonElement>("channel-save");
+            if (saveBtn && !saveBtn.disabled) {
+              const before = editorWritesInEpoch;
+              await act(async () => { clickSync(saveBtn); clickSync(saveBtn); });
+              expect(editorWritesInEpoch).toBe(before + 1);
+              hits.duplicateEditorSaveBlocked++;
+            }
+          } else {
+            if (hasEditorPending) hits.editorSwitchDuringSave++;
+            const others = channelNames.filter((n) => n !== openChannel);
+            const next: string = prevChannel && prevChannel !== openChannel && rng() < 0.5 ? prevChannel : others[Math.floor(rng() * others.length)]!;
+            if (next === prevChannel) hits.abaEditorSwitch++;
+            prevChannel = openChannel;
+            openChannel = next;
+            editorEpoch++;
+            editorWritesInEpoch = 0;
+            await act(async () => openExecutionChannel(next));
+            await flush();
+            expect(testId<HTMLInputElement>("channel-name")?.value).toBe(next);
+            expect(testId<HTMLInputElement>("channel-base-url")?.value).toBe(baseURLByName[next]);
+          }
+        } else if (pending.length > 0) {
+          const staleIdx = pending.findIndex((p) => p.kind === "editor" && (openChannel === null || p.editorEpoch !== editorEpoch));
+          const idx = staleIdx >= 0 && rng() < 0.7 ? staleIdx : Math.floor(rng() * pending.length);
+          await settle(idx);
+        }
+      }
+
+      if (seed % 3 === 0 && pending.length > 0) {
+        mounted = false;
+        act(() => root.unmount());
+        while (pending.length > 0) await settle(0);
+      } else {
+        while (pending.length > 0) await settle(0);
+        mounted = false;
+        act(() => root.unmount());
+      }
+      root = createRoot(host);
+    }
+
+    expect(hits.duplicateCardWriteBlocked).toBeGreaterThanOrEqual(8);
+    expect(hits.duplicateEditorSaveBlocked).toBeGreaterThanOrEqual(6);
+    expect(hits.editorSwitchDuringSave).toBeGreaterThanOrEqual(3);
+    expect(hits.abaEditorSwitch).toBeGreaterThanOrEqual(3);
+    expect(hits.staleEditorSaveBlocked).toBeGreaterThanOrEqual(3);
+    expect(hits.currentEditorSaveSucceeded).toBeGreaterThanOrEqual(2);
+    expect(hits.currentCardWriteSucceeded).toBeGreaterThanOrEqual(4);
+    expect(hits.unmountSettledSafely).toBeGreaterThanOrEqual(2);
   });
 });

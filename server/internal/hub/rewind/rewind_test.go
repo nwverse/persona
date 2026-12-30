@@ -147,7 +147,11 @@ func TestCheckpointIsAtomicAndConversationFirst(t *testing.T) {
 // A missing checkpoint is refused before conversation or file changes, and so is any checkpoint of a session whose
 // folder is outside Git (#35821): not a 502.
 func TestCheckpointMissingTouchesNothing(t *testing.T) {
-	for _, f := range []*fakeNode{{points: []checkpointEntry{{Turn: 1}}}, {listErr: &rpc.Error{Code: proto.CodeNotGit, Message: "not a Git repository"}}} {
+	for _, f := range []*fakeNode{
+		{points: []checkpointEntry{{Turn: 1}}},
+		{listErr: &rpc.Error{Code: proto.CodeNotGit, Message: "not a Git repository"}},
+		{listErr: &rpc.Error{Code: proto.CodeNoFolder, Message: "folder is not there"}}, // #36558
+	} {
 		w := post(t, f, checkpointBody())
 		if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), `"code":"checkpoint_not_found"`) {
 			t.Fatalf("missing checkpoint: %d %s", w.Code, w.Body.String())
@@ -155,6 +159,19 @@ func TestCheckpointMissingTouchesNothing(t *testing.T) {
 		if strings.Join(f.calls, ",") != assistantwire.DeviceCheckpointList {
 			t.Fatalf("calls = %v, want only the existence check", f.calls)
 		}
+	}
+}
+
+// Git that cannot read the checkpoints stops the rewind before anything moves, and is not "no checkpoint": the
+// refusal keeps its own code (#36558).
+func TestCheckpointUnreadableTouchesNothing(t *testing.T) {
+	f := &fakeNode{listErr: &rpc.Error{Code: proto.CodeCheckpointsUnreadable, Message: "could not read the checkpoints: for-each-ref failed"}}
+	w := post(t, f, checkpointBody())
+	if w.Code == http.StatusOK || strings.Contains(w.Body.String(), "checkpoint_not_found") {
+		t.Fatalf("unreadable checkpoints: %d %s", w.Code, w.Body.String())
+	}
+	if strings.Join(f.calls, ",") != assistantwire.DeviceCheckpointList {
+		t.Fatalf("calls = %v, want only the existence check", f.calls)
 	}
 }
 
@@ -197,6 +214,47 @@ func TestCheckpointRequestValidation(t *testing.T) {
 		}
 		if len(f.calls) != 0 {
 			t.Errorf("%s reached the node: %v", name, f.calls)
+		}
+	}
+}
+
+// A preview is a call of its own: it never reaches session.rewind, and needs the exact item.
+func TestPreviewNeverRewinds(t *testing.T) {
+	f := &fakeNode{}
+	if w := post(t, f, `{"target_item_id":"u2#0","restore":"preview"}`); w.Code != http.StatusOK {
+		t.Fatalf("preview: %d %s", w.Code, w.Body.String())
+	}
+	if strings.Join(f.calls, ",") != assistantwire.DeviceSessionRewindPreview || f.params[0]["target_item_id"] != "u2#0" {
+		t.Fatalf("calls %v with %v", f.calls, f.params)
+	}
+	f = &fakeNode{}
+	if w := post(t, f, `{"prompt":"fix it","occurrence":1,"restore":"preview"}`); w.Code != http.StatusBadRequest || len(f.calls) != 0 {
+		t.Fatalf("preview by words: %d, calls %v", w.Code, f.calls)
+	}
+}
+
+// The boundary of the preview the owner confirmed goes with the rewind, and only when the app sent one.
+func TestRewindPassesTheConfirmedBoundary(t *testing.T) {
+	for body, want := range map[string]any{
+		`{"target_item_id":"u2#0","restore":"conversation","expected_boundary":"a3"}`: "a3",
+		`{"target_item_id":"u2#0","restore":"conversation"}`:                          nil,
+	} {
+		f := &fakeNode{convAnswer: map[string]any{}}
+		if w := post(t, f, body); w.Code != http.StatusOK || f.params[0]["expected_boundary"] != want {
+			t.Fatalf("%s: %d, node got %v", body, w.Code, f.params)
+		}
+	}
+}
+
+// stop reaches the node only when the app asked for it.
+func TestStopIsPassedOn(t *testing.T) {
+	for body, want := range map[string]any{
+		`{"target_item_id":"u2#0","restore":"conversation","reason":"rewind","stop":true}`: true,
+		`{"target_item_id":"u2#0","restore":"conversation","reason":"rewind"}`:             nil,
+	} {
+		f := &fakeNode{convAnswer: map[string]any{}}
+		if w := post(t, f, body); w.Code != http.StatusOK || f.params[0]["stop"] != want {
+			t.Fatalf("%s: %d, params %v", body, w.Code, f.params)
 		}
 	}
 }

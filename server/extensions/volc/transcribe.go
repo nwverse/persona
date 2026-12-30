@@ -67,31 +67,37 @@ var (
 var liveSpeed = 2.0
 
 const (
-	ackEvery     = 5.0 // seconds of audio between acks
-	paceAhead    = 1.0 // seconds a session may be sent ahead of its pace
-	liveRingSecs = 60
-	replayPause  = 0.5 // seconds of quiet a window ends at
-	livePause    = 0.3 // seconds of quiet a session rolls over at
-	holePad      = 3.0 // seconds of silence a session with speakers is sent before the audio after a hole
-	setupKey     = "key"
+	ackEvery         = 5.0 // seconds of audio between acks
+	paceAhead        = 1.0 // seconds a session may be sent ahead of its pace
+	liveRingSecs     = 60
+	replayPause      = 0.5 // seconds of quiet a window ends at
+	livePause        = 0.3 // seconds of quiet a session rolls over at
+	holePad          = 3.0 // seconds of silence a session with speakers is sent before the audio after a hole
+	setupKey         = "key"
+	setupKeyRejected = "key_rejected"
 )
 
 // speakerModel: the recognition model tells speakers apart (2.0; the service does not recommend 1.0 for it).
 func speakerModel(model string) bool { return strings.HasPrefix(model, "volc.seedasr.") }
 
 // serveTranscriptionInfo is GET /transcription/{cid}/info: {protocol, features, setup?}; setup "key" until a key is
-// saved.
+// saved, "key_rejected" while recognition refuses it.
 func (pl *Plugin) serveTranscriptionInfo(w http.ResponseWriter, r *http.Request) {
 	if !pl.transcriptionCaller(w, r) {
 		return
 	}
+	cfg := pl.snapshot()
+	print := fingerprint(cfg.cred, cfg.form)
 	info := wire.TranscriptionInfo{Protocol: wire.TranscriptionProtocol,
 		Features: []string{wire.TranscriptionLive, wire.TranscriptionReplay, wire.TranscriptionInterim, wire.TranscriptionExactTimes}}
-	if speakerModel(pl.form.asrModel()) {
+	if speakerModel(cfg.form.asrModel()) {
 		info.Features = append(info.Features, wire.TranscriptionSpeakers)
 	}
-	if !pl.cred.set() {
+	switch {
+	case !cfg.cred.set():
 		info.Setup = setupKey
+	case pl.keyRejected(print, serviceASR):
+		info.Setup = setupKeyRejected
 	}
 	writeJSON(w, http.StatusOK, info)
 }
@@ -101,12 +107,15 @@ func (pl *Plugin) serveTranscriptionWS(w http.ResponseWriter, r *http.Request) {
 	if !pl.transcriptionCaller(w, r) {
 		return
 	}
-	c, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true}) // the extension's own socket
+	c, err := websocket.Accept(w, r, nil)
 	if err != nil {
 		return
 	}
 	c.SetReadLimit(1 << 20)
-	ctx, cancel := context.WithCancel(context.WithoutCancel(r.Context()))
+	// A job outlives the HTTP request (the socket is hijacked), but not the
+	// program: when the hub stops the extension, the job closes its upstream
+	// sessions and the manager's socket instead of leaking them.
+	ctx, cancel := context.WithCancel(pl.lifeCtx())
 	j := &job{pl: pl, id: pl.jobs.Add(1), c: c, ctx: ctx, cancel: cancel, began: time.Now(),
 		in: make(chan inMsg, 64), evs: make(chan sessEv, 64), ups: make(chan dialed)}
 	j.run()
@@ -227,6 +236,11 @@ type job struct {
 	c      *websocket.Conn
 	ctx    context.Context
 	cancel context.CancelFunc
+	// generation captured at start: one job uses the settings/key it began with
+	form   Form
+	cred   credentials
+	key    string
+	print  string
 	began  time.Time
 	in     chan inMsg
 	evs    chan sessEv
@@ -256,6 +270,7 @@ type job struct {
 	sessions  []*sess // open (dialing included), oldest first
 	cur       *sess   // the one new audio goes to
 	dialing   *sess
+	tail      *sess // remaining non-speaker replay range queued after speaker downgrade
 	n         int
 	fails     int     // dials or drops in a row
 	retry     []*sess // sessions to open again (their at, until and tries), each when its due passes, in failure order
@@ -312,7 +327,8 @@ func (j *job) run() {
 			j.c.Close(websocket.StatusNormalClosure, "")
 			return
 		}
-		if j.ended && len(j.sessions) == 0 && j.dialing == nil && len(j.retry) == 0 {
+		j.advanceTail()
+		if j.ended && len(j.sessions) == 0 && j.dialing == nil && len(j.retry) == 0 && j.tail == nil {
 			j.release()
 			j.sendUsage()
 			_ = j.send(wire.TranscriptionFrame{Type: wire.TFDone})
@@ -378,22 +394,45 @@ func (j *job) send(f wire.TranscriptionFrame) error {
 	return j.c.Write(ctx, websocket.MessageText, b)
 }
 
+// safe scrubs credentials and caps the message before it leaves the job.
+func (j *job) safe(msg string) string {
+	return limitRunes(redactSecrets(msg, j.key), 200)
+}
+
 func (j *job) fail(code, msg string) {
 	if j.fatal == nil {
-		j.fatal = &wire.TranscriptionFrame{Type: wire.TFError, Code: code, Message: msg, Fatal: true}
+		j.fatal = &wire.TranscriptionFrame{Type: wire.TFError, Code: code, Message: j.safe(msg), Fatal: true}
 	}
 }
 
 func (j *job) warn(code, msg string) {
 	j.warnings++
+	msg = j.safe(msg)
 	j.logf("warning %s: %s", code, msg)
 	_ = j.send(wire.TranscriptionFrame{Type: wire.TFWarning, Code: code, Message: msg})
 }
 
 func (j *job) live() bool { return j.mode == wire.TranscriptionLive }
 
+// frameKnownKeys are the exact spellings of the manager frame's fields. An
+// additive unknown key is tolerated; a case/fold variant of a known one is
+// rejected so it cannot silently bind.
+var frameKnownKeys = []string{
+	"type", "mode", "speed", "language", "glossary", "speakers", "at", "from", "to",
+	"start", "end", "text", "speaker", "features", "kept", "seconds", "sessions",
+	"code", "message", "fatal",
+}
+
 // onFrame handles one text frame of the manager's.
 func (j *job) onFrame(raw []byte) {
+	if err := checkStrictJSONObject(raw, maxFrameBytes); err != nil {
+		j.fail(wire.TEBadFrame, "a text frame that is not a single bounded JSON object")
+		return
+	}
+	if err := validateExactKeys(raw, frameKnownKeys); err != nil {
+		j.fail(wire.TEBadFrame, "a text frame with an unknown spelling of a known field")
+		return
+	}
 	var f wire.TranscriptionFrame
 	if err := json.Unmarshal(raw, &f); err != nil {
 		j.fail(wire.TEBadFrame, "a text frame that is not JSON")
@@ -421,12 +460,22 @@ func (j *job) onFrame(raw []byte) {
 		}
 	case wire.TFEnd:
 		j.ended = true
+		if j.tail != nil && j.tail.until < 0 {
+			j.tail.until = j.ring.end()
+		}
 		j.endCurrent()
 		j.release()
 	}
 }
 
 func (j *job) onStart(f wire.TranscriptionFrame) {
+	cfg := j.pl.snapshot()
+	j.form, j.cred, j.key = cfg.form, cfg.cred, cfg.cred.key
+	j.print = fingerprint(cfg.cred, cfg.form)
+	// The job's clock starts with the manager's start frame: the ready
+	// deadline ("within 30 seconds of start") and the done log count from it,
+	// not from when the socket happened to be opened.
+	j.began = time.Now()
 	j.started = true
 	j.mode = wire.TranscriptionLive
 	if f.Mode == wire.TranscriptionReplay {
@@ -448,7 +497,7 @@ func (j *job) onStart(f wire.TranscriptionFrame) {
 	j.ring = ring{at: at, most: most}
 	j.hot = hotwords(f.Glossary, j.live())
 	j.usageAt = time.Now()
-	j.model = j.pl.form.asrModel()
+	j.model = j.form.asrModel()
 	switch {
 	case !f.Speakers || j.live():
 	case !speakerModel(j.model):
@@ -460,7 +509,7 @@ func (j *job) onStart(f wire.TranscriptionFrame) {
 	}
 	j.logf("%s at %.1f, language %s, %d glossary terms (%d as hotwords), model %s%s", j.mode, at, firstNonEmpty(f.Language, "-"),
 		len(f.Glossary), len(j.hot), j.model, map[bool]string{true: ", speakers", false: ""}[j.speakers])
-	if !j.pl.cred.set() {
+	if !j.cred.set() {
 		j.fail(wire.TENoUpstream, "no Volcengine key is saved")
 		return
 	}
@@ -515,7 +564,7 @@ func (j *job) onAudio(pcm []byte) {
 	j.ring.add(pcm)
 	j.q.add(pcm)
 	j.inPos = j.ring.end()
-	if j.cur == nil && j.dialing == nil {
+	if j.cur == nil && j.dialing == nil && j.tail == nil {
 		open := len(j.retry) == 0
 		if !j.live() && len(j.retry) > 0 {
 			// A pending unbounded retry still owns new audio. Otherwise start after every bounded retry and window,
@@ -577,8 +626,8 @@ func (j *job) open(ss *sess, first bool) {
 		endpoint = endpointReplay
 	}
 	ss.ask = asrAsk{speakers: j.speakers, ssd: j.ssd}
-	base := j.pl.asrBase
-	cred, model, hot, ask := j.pl.cred, j.model, j.hot, ss.ask
+	base := asrBase
+	cred, model, hot, ask := j.cred, j.model, j.hot, ss.ask
 	j.dialWG.Add(1)
 	go func() {
 		defer j.dialWG.Done()
@@ -613,12 +662,14 @@ func (j *job) onDialed(d dialed) {
 				j.speakers = false
 				j.logf("no speakers from here: the service refused them")
 			}
-			j.open(&sess{at: ss.at, until: ss.until, why: ss.why, tries: ss.tries}, false)
+			next := &sess{at: ss.at, until: ss.until, why: ss.why, tries: ss.tries}
+			j.splitWindow(next)
+			j.open(next, false)
 			return
 		}
 		switch kindOf(d.err) {
 		case failForbidden, failNotEnabled, failVoice:
-			j.pl.board.set(serviceASR, d.err, 0, sourceUse)
+			j.pl.board.recordIfCurrent(j.print, serviceASR, d.err, 0, sourceUse)
 			j.fail(wire.TEUpstreamForbidden, d.err.Error())
 			return
 		}
@@ -628,7 +679,7 @@ func (j *job) onDialed(d dialed) {
 	ss.s = d.s
 	ss.paceSvc, ss.paceT = ss.svc, time.Now()
 	if ss.n == 1 { // the page's word on recognition: it works (once a job: not on every session)
-		j.pl.board.set(serviceASR, nil, 0, sourceUse)
+		j.pl.board.recordIfCurrent(j.print, serviceASR, nil, 0, sourceUse)
 	}
 	j.logf("session %d (%s) at %.1f%s", ss.n, ss.why, ss.at, logidNote(d.s.logid))
 	if ss.until < 0 {
@@ -684,6 +735,9 @@ func (j *job) again(ss *sess, err error) {
 		}
 		if from := j.ring.from(next.at); next.at < from && (next.until < 0 || from <= next.until) { // in a hole: from the audio after it
 			next.at = from
+		}
+		if !j.speakers {
+			j.splitWindow(next)
 		}
 		next.due = time.Now().Add(retryDelays[min(max(j.fails-1, 0), len(retryDelays)-1)])
 		j.retry = append(j.retry, next)
@@ -769,6 +823,45 @@ func (j *job) forward(ss *sess) {
 	case j.evs <- sessEv{ss: ss, closed: true}:
 	case <-j.ctx.Done():
 	}
+}
+
+// splitWindow bounds a non-speaker replay session to replayWindow when its bounded or buffered span exceeds
+// replayWindowMost, queuing the rest in j.tail so each window opens in turn without advancing TFAck past the active
+// window.
+func (j *job) splitWindow(ss *sess) {
+	if j.live() || j.speakers {
+		return
+	}
+	stop := ss.end(j.ring.end())
+	if ss.until >= 0 && stop-ss.at <= replayWindowMost.Seconds()+0.0001 {
+		return
+	}
+	if ss.until < 0 && stop-ss.at < replayWindowMost.Seconds()-0.0001 {
+		return
+	}
+	cut := ss.at + replayWindow.Seconds()
+	j.tail = &sess{at: cut, until: ss.until, why: "window"}
+	ss.until = cut
+}
+
+// advanceTail opens the next queued non-speaker replay window once earlier windows have finished and released.
+func (j *job) advanceTail() {
+	if j.tail == nil || len(j.sessions) > 0 || j.dialing != nil || len(j.retry) > 0 {
+		return
+	}
+	next := j.tail
+	j.tail = nil
+	if from := j.ring.from(next.at); next.at < from {
+		if next.until >= 0 && from >= next.until-0.0001 {
+			return
+		}
+		next.at = from
+	}
+	if next.until >= 0 && next.until <= next.at+0.0001 {
+		return
+	}
+	j.splitWindow(next)
+	j.open(next, false)
 }
 
 // endCurrent ends the session new audio goes to where the audio ends now: it is sent the rest and finished.
@@ -1199,7 +1292,7 @@ func (j *job) release() {
 		if len(j.sessions) > 0 && j.sessions[0].at < at-0.0001 {
 			break
 		}
-		if j.dialing != nil && j.dialing.at < at-0.0001 || j.retried(at) {
+		if j.dialing != nil && j.dialing.at < at-0.0001 || j.tail != nil && j.tail.at < at-0.0001 || j.retried(at) {
 			break
 		}
 		j.flushes = j.flushes[1:]
@@ -1243,7 +1336,9 @@ func (j *job) onTick() {
 			}
 			j.speakers, j.speakersOff = false, "no sentence in the first minutes"
 			j.fails = 0
-			j.open(&sess{at: ss.at, until: ss.until, why: "windows"}, false)
+			next := &sess{at: ss.at, until: ss.until, why: "windows"}
+			j.splitWindow(next)
+			j.open(next, false)
 		case !ss.waitT.IsZero() && now.Sub(ss.waitT) > answerWait:
 			ss.failed = true
 			ss.s.close()

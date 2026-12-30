@@ -16,6 +16,10 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/node/agentexec"
+	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
+	"github.com/nwverse/persona/server/internal/node/machineops/doctor"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -312,7 +316,7 @@ func TestLiveReplyOnlyAnAgentsOwn(t *testing.T) {
 	sub["agent_id"] = "a1b2c3"
 	raw, _ := json.Marshal(sub)
 	n.displayHook(raw)
-	n.processes.Register(liveSession, "", &assistantProc{})
+	n.processes.Register(liveSession, "", testProc(agentexec.ProcessStart{}))
 	n.displayHook(batch(liveSecond, 0, false, "Mine.\n"))
 	time.Sleep(50 * time.Millisecond)
 	if got := ev.all(); len(got) != 0 {
@@ -548,7 +552,7 @@ func TestLiveRepliesPlugin(t *testing.T) {
 		}
 	}
 	// The doctor finds the program of the exec-form hook, space and all.
-	if c := checkCommandPaths(n.dir); c.Status != DoctorOK {
+	if c := doctor.CheckCommandPathsIn(n.dir, i18n.Default); c.Status != DoctorOK {
 		t.Fatalf("command paths: %+v", c)
 	}
 	// It is part of the Agents' hooks for the doctor: current now, stale when it goes, and its command checked.
@@ -577,7 +581,7 @@ func TestLiveRepliesSetting(t *testing.T) {
 	}
 	hooks, live := filepath.Join(n.dir, "claude-hooks"), filepath.Join(n.dir, liveRepliesDir)
 	line := func() string {
-		return n.claudeCommandLine(claudeLaunch{Launcher: "claude", Hooks: hooks, Display: n.liveRepliesPlugin(hooks)}, "--session-id "+startID, shellQuote)
+		return termherdr.ClaudeCommandLine(resumeBuildDeps{n: n}, claudeLaunch{Launcher: "claude", Hooks: hooks, Display: n.liveRepliesPlugin(hooks)}, "--session-id "+startID, shellQuote)
 	}
 	on := func(want bool, why string) {
 		t.Helper()
@@ -757,7 +761,7 @@ func TestAgyActivityFromLandedStep(t *testing.T) {
 		`{"step_index":0,"type":"USER_INPUT","status":"DONE","created_at":"`+stamp+`","content":"check it"}`+"\n"+
 			`{"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"`+stamp+`","tool_calls":[{"name":"run_command","args":{"CommandLine":"\"go test ./...\"","Cwd":"\"`+dir+`\""}}]}`+"\n")
 	row := proto.Session{Status: proto.StatusWorking}
-	n.mergeAgyTranscript(&row, agyTestID)
+	n.mergeAgyTranscriptIn(&row, agyTestID, nil)
 	if row.Activity != "在跑测试" || row.ActivityAt == nil || !row.ActivityAt.Equal(at) {
 		t.Fatalf("activity %q at %v, want the landed test run at %v", row.Activity, row.ActivityAt, at)
 	}
@@ -767,7 +771,7 @@ func TestAgyActivityFromLandedStep(t *testing.T) {
 
 	n.live.agyOff.Store(true)
 	off := proto.Session{Status: proto.StatusWorking}
-	n.mergeAgyTranscript(&off, agyTestID)
+	n.mergeAgyTranscriptIn(&off, agyTestID, nil)
 	if off.Activity != "" || off.ActivityAt != nil {
 		t.Fatalf("activity with the switch off: %q %v", off.Activity, off.ActivityAt)
 	}
@@ -776,7 +780,7 @@ func TestAgyActivityFromLandedStep(t *testing.T) {
 	agyTestAppend(t, filepath.Join(dir, "brain", agyTestID, agyTranscriptPath),
 		`{"step_index":2,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"`+stamp+`","content":"all green"}`+"\n")
 	done := proto.Session{Status: proto.StatusWorking} // the append changed the file's size: the next read is fresh
-	n.mergeAgyTranscript(&done, agyTestID)
+	n.mergeAgyTranscriptIn(&done, agyTestID, nil)
 	if done.Activity != "" {
 		t.Fatalf("activity after the reply's words: %q", done.Activity)
 	}

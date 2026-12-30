@@ -1,7 +1,6 @@
 import type { TodoReadMetadata } from "./todo-board-wire";
 import type { PendingCard } from "./card-actions-wire";
 import type { AgentPhase, AgentView } from "./agent-view-wire";
-import type { PromptCache } from "./prompt-cache-wire";
 import type { PlanSnapshot } from "./plan-snapshot-wire";
 import type { SessionClearSupport } from "./session-clear-support-wire";
 import type { UsageCard } from "./tokens";
@@ -91,6 +90,16 @@ export interface Machine {
   /** Switching this ssh computer to Persona Link (#10662): set by a manager that can, for its ssh computers and for an
    *  hour after a switch ended; absent from older hubs, which then offer nothing. */
   link_switch?: MachineLinkSwitch;
+  /** File transfer switch (docs/protocol/file-transfer.md): off until the user turns it on; `inbox` is its receive
+   *  folder while on. Absent from older managers, which clients read as off. */
+  file_transfer?: MachineFileTransfer;
+}
+
+/** A computer's file transfer switch (`proto.MachineFileTransfer`): off until turned on; `inbox` is its receive
+ *  folder while enabled. */
+export interface MachineFileTransfer {
+  enabled?: boolean;
+  inbox?: string;
 }
 
 /** `Machine.orca_chat_starts` (#17650, `proto.OrcaChatStarts`): a closed set; a later value reads as absent. */
@@ -181,6 +190,15 @@ export interface PendingSwitch {
   at?: string;
 }
 
+/** Session.pending_model (docs/protocol/protocol.md "Queuing a model change"): a model, and maybe its effort, picked while
+ *  the session worked, which it switches to once the turn is over; `error` says the switch did not happen. */
+export interface QueuedModel {
+  model: string;
+  effort?: string;
+  at?: string;
+  error?: string;
+}
+
 /** One earlier stretch of a conversation that moved between Claude Code and Codex (Session.engine_history, #5054): the
  *  session that ran it, its engine ("claude" / "codex"), and when the conversation was switched away from it. */
 export interface EngineLeg {
@@ -197,9 +215,16 @@ export interface SessionCapabilities {
   read?: boolean;
   send?: boolean;
   interrupt?: boolean;
+  /** A model picked while it works waits for the turn to end (pending_model) instead of being refused (#38181). */
+  model_queue?: boolean;
   queue_edit?: boolean;
   queue_send_now?: boolean;
+  /** Set, possibly empty, where only these messages can be taken back, each by its id (interactive Claude Code). */
+  queue_withdraw?: { client_msg_id: string; text: string }[];
   approve?: boolean;
+  /** A queue edit is refused (queue_changed) when the queue is not its expected_queue, with nothing changed. */
+  queue_expected?: boolean;
+  queue_revision?: string;
   /** This session can receive replies to its native async questions. */
   answer_questions?: boolean;
   /** Native async question capability hint; absent falls back to descriptor/legacy Codex predicate. */
@@ -223,6 +248,8 @@ export interface SessionCapabilities {
   rewind_code?: boolean;
   /** In-place bubble editing and read-only history branches (#18238). */
   edit_in_place?: boolean;
+  /** session.rewind takes any item of the conversation, stops a running turn when asked, and previews (lib/rewind-points.ts). */
+  rewind_any_point?: boolean;
   /** A Claude outside Persona's terminals with Persona's plugin: your own messages go in as your input while it rests
    *  (docs/integrations/claude-integration.md "Owner input through the Persona plugin"). Absent from older nodes. */
   plugin_input?: boolean;
@@ -282,7 +309,7 @@ export interface Closeout {
   checked?: { merged?: string; deployed?: string };
 }
 
-/** Settings › Session triage (GET / PUT /agents/triage): all off until the user turns them on. */
+/** Settings › Session triage (GET / PUT /agents/triage): most switches are off until enabled. */
 export interface TriageSwitches {
   enabled: boolean;
   auto_continue: boolean;
@@ -299,6 +326,8 @@ export interface TriageSwitches {
   reply_reminder?: boolean;
   /** How long after the user saw it the reminder goes out, in minutes (the hub's default when absent). */
   reply_reminder_minutes?: number;
+  /** Continue after transient model errors (#3208): on when absent, and independent of `enabled`. */
+  transient_retry?: boolean;
 }
 
 /** A port an agent's processes listen on that answers HTTP (docs/operations/ports.md): its dev server. */
@@ -352,6 +381,8 @@ export interface Session {
   start_error_args?: Record<string, string>;
   state?: Extract<AgentPhase, "needs_you" | "working" | "idle"> | "unread" | "offline" | "unknown";
   view?: AgentView;
+  /** Future UTC deadline until which this Agent session is snoozed (#44352); omitted when unset or expired. */
+  snoozed_until?: string;
   /** Local seen-outbox overlay until the manager acknowledges the read. */
   locallySeen?: boolean;
   state_since?: string;
@@ -382,11 +413,20 @@ export interface Session {
    *  with now). `launcher` above stays the one it runs on until then (docs/protocol/protocol.md "Switching a running Agent
    *  to another provider"). */
   pending_switch?: PendingSwitch;
+  /** A model picked while it works, for after this turn (`capabilities.model_queue`, #38181). */
+  pending_model?: QueuedModel;
+  pending_permission_mode?: string;
+  permission_change_failed?: boolean;
+  pending_effort?: string;
+  effort_change_failed?: boolean;
   /** The model its transcript says answered, which a gateway may name otherwise than the one asked for. */
   model?: string;
   /** A Persona-managed session: the last model ID its process was started with, "" its launcher's default; absent from
    *  an observed session or an older node (docs/protocol/protocol.md, "Summary rows"). */
   requested_model?: string;
+  /** Configured provider pick -> expected upstream echoed model ID mappings for this session's launcher (#43195).
+   *  Present only when the session's launcher declares at least one ProviderModel.reported_model. */
+  reported_models?: Record<string, string>;
   permission_mode?: string;
   effort?: string;
   /** This Claude Code may switch to Allow All while it runs: it was started with a flag that allows it (#1379). */
@@ -407,9 +447,6 @@ export interface Session {
   context_window?: number;
   /** Structured context window occupancy split with exact/estimated honesty marker (proto.ContextBreakdown, #12542). */
   context_breakdown?: ContextBreakdown;
-  /** When a Claude Code Agent's prompt cache most likely expires and how many tokens the next message then writes to it
-   *  again; sent only for a large context (#18249, lib/prompt-cache.ts). */
-  prompt_cache?: PromptCache;
   /** The levels `effort` may be set to when they are not Claude Code's: a Codex thread driven through its app-server (only its effort changes; docs/protocol/protocol.md). */
   efforts?: string[];
   /** Native Codex speed. Absent while the current setting is unknown. */
@@ -490,6 +527,10 @@ export interface Session {
   turn_error_resets_at?: string;
   /** The CLI continues by itself once the usage limit resets. */
   turn_error_resumes?: boolean;
+  /** Automatic deliveries (supervision, relayed messages, notices, scheduled follow-ups) are paused after a refusal. */
+  updates_paused?: boolean;
+  /** How many automatic updates are waiting while updates_paused is true. */
+  updates_paused_count?: number;
   /** Where it stands in its work (docs/assistant/agent-work.md): set by the hub once it triaged a stopped turn. */
   work?: WorkState;
   pending_interactions?: number;
@@ -586,12 +627,16 @@ export interface Session {
   /** An assistant conversation moved out of the list (docs/assistant/assistant.md "Managing its own conversations"), or
    *  an archived agent (docs/protocol/protocol.md "Agent session archives": only the Archived list has those). */
   archived?: boolean;
+  /** Client-only: hydrated from exact `/info` outside the active list (read-only history, never a list member). */
+  unlisted?: boolean;
   /** Monotonic timestamp when this Agent session's archive state last changed. */
   archive_changed_at?: string;
   /** Provenance of the last archive state change (who/what archived or restored the Agent session). */
   archive_source?: ArchiveSource;
   /** Manager-owned visibility policy; recording and direct session access remain available. */
   hidden_by_directory?: boolean;
+  /** Individually hidden from default lists without archiving or closing (feature agent_session_visibility). */
+  session_hidden?: boolean;
   /** The user-defined labels of an assistant conversation (docs/assistant/assistant.md "Conversation tags"), newest
    *  write first's provenance aside; omitted when it carries none. An older hub never sends it. */
   tags?: string[];
@@ -608,6 +653,10 @@ export interface Session {
   /** The extension whose token opened it, by id (docs/protocol/protocol.md "Origin of assistant chats"): noted when it
    *  opened, never backfilled; absent for any other and on older hubs. */
   opened_by?: string;
+  /** Eligible Lark-originated assistant conversation moved from Persona chats into the Agents sidebar section (#37843). */
+  listed_in_agents?: boolean;
+  /** Conversation-dispatched Agent hidden from the Agents list while remaining under its owning conversation and task (#40686). */
+  hidden_in_agents?: boolean;
   /** The channels messages came into it from, newest first (docs/extensions/channels.md "Source markers"). */
   channels?: string[];
   todo?: { id: string; title: string };
@@ -638,6 +687,14 @@ export interface Session {
   topic_summary?: ConversationTopicSummary;
   /** Optional driver capability descriptor attached by a newer hub; omitted on older hubs. */
   driver?: DriverDescriptorWire;
+  /** Present on a bot's session (`home`: the bot's open Home Chat, #42034); absent for every other session. */
+  bot?: SessionBot;
+}
+
+export interface SessionBot {
+  id: string;
+  name?: string;
+  home?: boolean;
 }
 
 /** Lightweight Conversation Topics rollup attached to an assistant conversation row when a durable board exists
@@ -651,9 +708,24 @@ export interface ConversationTopicSummary {
   version?: number;
 }
 
+export interface ContextMCPServer {
+  name: string;
+  eager_tools: number;
+  lazy_tools: number;
+  estimated_tokens: number;
+  configured_only?: boolean;
+}
+
+export interface ContextRuleSource {
+  label: string;
+  estimated_tokens: number;
+}
+
 /** Structured context window occupancy split with exact/estimated honesty marker (proto.ContextBreakdown, #12542).
  *  Omitted categories are unavailable; explicit 0 means genuinely zero. */
 export interface ContextBreakdown {
+  mcp_servers?: ContextMCPServer[];
+  rule_sources?: ContextRuleSource[];
   source: "exact" | "estimated";
   system_and_rules?: number;
   tools_and_mcp?: number;
@@ -904,10 +976,19 @@ export interface Botmux {
 export interface Item {
   stored?: { machine_id?: string; session_id?: string; history?: string; item_id?: string; complete?: boolean };
   id: string;
+  /** Former address at this position. Saved user inputs must also match the original time. */
+  previous_item_id?: string;
+  /** Opaque source generation for an exact numeric user block. */
+  input_generation?: string;
   seq: number;
   ts?: string;
   role: "user" | "assistant" | "system";
   kind: "text" | "thinking" | "tool_use" | "tool_result" | "notice" | "image" | "fold" | "recap" | "visualization";
+  /** Optional, backward-compatible U7 chat timeline causal anchor fields (older hubs omit them). */
+  turn_id?: string;
+  after_item_id?: string;
+  causal_seq?: number;
+  causal_epoch?: number;
   text?: string;
   tool_use_id?: string;
   tool_name?: string;
@@ -929,9 +1010,10 @@ export interface Item {
   fold?: { items: number; tools: number; thoughts: number; errors?: number; tool_names?: string[]; until?: string; through_seq: number; through_id?: string; scope?: "work" | "background" | (string & {}); rounds?: number; categories?: FoldCategoryCount[]; images?: FoldImage[]; tasks?: FoldTaskSnapshot[]; plan_snapshot?: PlanSnapshot; latest_thinking?: Item; supervision_user?: boolean; owner_alert?: "none" | "attempt" | (string & {}); unrecovered_error?: "none" | "unrecovered" | (string & {}); changes?: FoldChange[] | null; usage?: TokenUsage[]; sources?: FoldSource[]; botmux?: Botmux[]; tool_views?: FoldToolView[] };
   /** Out-of-band declarative UI views returned by a tool call (#14730); never sent to model runtimes. */
   tool_views?: unknown[];
-  image?: { mime: string; data?: string; lazy?: boolean; size?: number; width?: number; height?: number; version?: string; source_machine?: string };
-  /** A Codex visualize marker (kind "visualization"): a self-contained HTML fragment on the node, fetched through the
-   *  session visualization route. `mode` is "wide" or absent; the bytes are never carried here. */
+  image?: { mime: string; data?: string; lazy?: boolean; size?: number; width?: number; height?: number; version?: string; source_machine?: string; original_path?: string };
+  /** An HTML page the agent shows in its reply (kind "visualization"), fetched through the session visualization route:
+   *  its path on the node, or the bare file name of an Orca chat's. `mode` is "wide" or absent; the bytes are never
+   *  carried here. */
   visualization?: { path: string; mode?: string; title?: string };
   /** Sent by another Claude session (cross-session messaging), not typed by you: its name. */
   from?: string;
@@ -957,6 +1039,7 @@ export interface Item {
    *  as the switch named it (proto.Item.ModelSwitch, #26534). Drawn as a marker on the next reply, never as a message;
    *  absent from older hubs, which reported a switch as a user message "/model <id>". */
   model_switch?: string;
+  turn_model?: string;
   /** The language an assistant reply is written in, "zh", "ja" or "en" (proto.Item.TextLang, #21695): set by the hub,
    *  absent when it can't tell and from older hubs. A reply already in the interface language gets no Translate button
    *  (lib/reply-translation.ts offersTranslation). */
@@ -991,6 +1074,15 @@ export interface Item {
   /** The wire field behind it (proto.Item.SupervisionUser, `supervision_user`): a user's visible action folded into this
    *  work item. Absent from older nodes; either spelling promotes a round. */
   supervision_user?: boolean;
+  /** Sanitized reference memories automatically injected into this turn's model context (main and direction chats). */
+  memory_injections?: TurnMemoryInjection[];
+}
+
+export type TurnMemorySource = "local_kb" | "extension" | "project_shared" | (string & {});
+
+export interface TurnMemoryInjection {
+  summary: string;
+  source: TurnMemorySource;
 }
 
 export type BranchKind = "edit" | "rewind";
@@ -1059,6 +1151,10 @@ export interface BranchFeedItem {
   kind: string;
   ref?: string;
   after_item_id?: string;
+  /** Optional U7 causal anchor fields carried by newer hubs; older hubs omit them. */
+  turn_id?: string;
+  causal_seq?: number;
+  causal_epoch?: number;
   title?: string;
   body?: Record<string, unknown>;
 }
@@ -1115,7 +1211,8 @@ export interface ModelRestore {
 
 /** Message provenance supplied by the assistant, not a group-chat member or a model role. */
 export interface MessageSource {
-  kind: "conversation" | "patrol" | "followup" | "supervision" | "extension" | (string & {});
+  kind: "conversation" | "patrol" | "followup" | "supervision" | "reaction" | "extension" | (string & {});
+  reaction_id?: string;
   conversation_id?: string;
   title?: string;
   /** A scheduled input's delivery mode, persisted with it (proto.MessageSource.Push): "asked" suppresses that run's
@@ -1149,6 +1246,8 @@ export interface Injected {
 
 export interface ItemsPage {
   items: Item[];
+  /** Source-authoritative display metadata, present only for a negotiated timeline read. */
+  timeline_entries?: import("./assistant-timeline-wire").TimelineEntryMeta[];
   clear_floor_seq?: number;
   has_more?: boolean;
   more_after?: boolean;
@@ -1301,7 +1400,10 @@ export interface GatedCommandSummary {
 export interface Interaction {
   native_question_indices?: number[];
   question_source_unavailable?: boolean;
+  /** A card to read: only the place that asked takes its answer. */
   terminal_only?: boolean;
+  /** The app that takes the answer of a `terminal_only` card ("orca"); absent, the agent's own terminal or app. */
+  answer_in?: string;
   id: string;
   can_queue_answer?: boolean;
   answer_delivery?: "queued" | "unconfirmed" | "input_draft" | "dialog_open";
@@ -1413,11 +1515,16 @@ export interface Interaction {
   /** Session.folded_as of the card's session (#5180): `"worker"` when a lead's worker asks, `"side"` when a side
    *  session does (#7944). */
   folded_as?: "worker" | "side";
+  /** Set by this page, never by the hub: Main chat's copy of a card another Persona conversation asked (lib/main-chat-cards.ts). */
+  from_conversation?: true;
   /** Session.folded_side of the card's session (#7944): the side session whose chat the card is answered in. */
   folded_side?: string;
   elicitation?: Elicitation;
   /** Whether this assistant-owned operation can take a non-final owner question. */
   can_clarify?: boolean;
+  /** The manager requires the owner to open the complete card before Allow is offered (#44271); mirrored on `card`.
+   *  Absent or false: quick Allow paths keep their existing behavior. */
+  requires_review?: boolean;
   /** True when the card has no interactive computer terminal or UI to hand back to (headless assistant, command gates,
    *  manager-owned cards, headless ACP companions like AGY, Grok, and builtin OpenCode); absent/false keeps "Leave to computer". */
   no_hand_back?: boolean;
@@ -1480,7 +1587,7 @@ export interface Launcher {
    *  (`default`, sent as no mode) and, where it has one, Full access. Such a launcher's start also takes only the efforts
    *  its model lists (lib/launcher-models.ts `effortRule`). Absent: Claude Code's five, or none. */
   permission_modes?: string[];
-  /** The resolved permission mode that "Launcher default" runs in on this computer (GET /machines/{mid}/launchers). */
+  /** The resolved permission mode that "Computer's setting" runs in on this computer (GET /machines/{mid}/launchers). */
   default_permission_mode?: string;
   /** A Codex launcher the computer starts in a shell pane the user picked (Run agent here), keeping that pane when the
    *  start fails (#5504); absent from an older computer, where Run agent here offers Claude Code only. */
@@ -1500,6 +1607,8 @@ export interface Launcher {
   /** How its last check or start went on the computer the list is for (GET /machines/{mid}/launchers,
    *  docs/server/launcher-health.md); absent: never checked, a failure too old to count, or an older hub. */
   health?: LauncherHealth;
+  /** Structured native sign-in status ("not_logged_in" when known signed out); absent when authenticated or unknown. */
+  auth_status?: string;
   /** A Persona-managed provider pi on this computer can use too (docs/integrations/pi.md "Persona's model providers");
    *  absent for every other launcher and from an older hub. */
   pi?: boolean;
@@ -1676,11 +1785,12 @@ export interface ConversationPin {
   machine_id: string;
 }
 
-/** Receipt returned by POST / DELETE /api/v1/assistant/conversations/{id}/pin (#31269). */
+/** Receipt returned by POST / DELETE /api/v1/assistant/conversations/{id}/pin (#31269, #40229). */
 export interface ConversationPinReceipt {
   conversation_id: string;
   pinned: boolean;
   changed: boolean;
+  ended?: boolean;
 }
 
 /** Receipt returned by POST /api/v1/assistant/directions/{id}/end-and-pin (#31269). */
@@ -1746,6 +1856,8 @@ export interface GitHubAuthStatus {
 }
 
 export interface AssistantInfo extends TodoReadMetadata {
+  /** Which supervision messages are sent: `all`, `outcomes` or `off` (#16417). Absent from an older hub. */
+  auto_supervision_mode?: string;
   /** Omitted by older hubs; zero is an authoritative empty list. */
   sidebar?: { unarchived_chat_count: number } | null;
   /** The assistant can save and track an owner-confirmed move in its main chat. */
@@ -1753,14 +1865,25 @@ export interface AssistantInfo extends TodoReadMetadata {
   /** Opt in to the Sorting model for complex approval explanations. Omitted by older managers. */
   approval_plain_explain?: boolean;
   auto_approve_reversible_settings?: boolean;
-  todo_detail_layout?: UILabChoice;
+  /** Unified global permission level ("default" | "acceptEdits" | "auto" | "bypassPermissions"). Omitted by older managers. */
+  permission_tier?: string;
+  /** True when permission_tier has been explicitly persisted on the manager (omitted on older 3-tier managers). */
+  permission_tier_explicit?: boolean;
+  /** Supported canonical permission tiers advertised by the manager (omitted on older 3-tier managers). */
+  permission_tiers?: string[];
   verify_drawer?: UILabChoice;
   review_report?: UILabChoice;
   health_main_chat?: UILabChoice;
   sidebar_keep_place?: UILabChoice;
   code_projects?: UILabChoice;
+  kb_topic_tree?: UILabChoice;
+  side_workspace?: UILabChoice;
+  session_insights?: UILabChoice;
+  selection_menu?: UILabChoice;
   /** Hide the pinned Focused/Full log switch bar in direction conversations (#33228); null until a choice is saved. */
   hide_leader_view_bar?: UILabChoice;
+  /** Hide tasks owned by resident directions from the main conversation's non-Needs-you task trays; null until chosen. */
+  main_tray_exclude_directions?: UILabChoice;
   /** Derived-sidebar chat rows open the derived work popover on plain click; null means the historical default (on). */
   sidebar_derived_click_popover?: UILabChoice;
   /** The feature channel and what it decides; omitted by managers without `feature_channels`. */
@@ -1769,6 +1892,8 @@ export interface AssistantInfo extends TodoReadMetadata {
   feature_channel_changes?: Partial<Record<FeatureChannel, { on: string[]; off: string[] }>>;
   /** The manager that answered, including the default whose request carried no manager header. */
   manager?: string;
+  /** Owner switch for the usage page's task outcomes section (#33451); off/absent hides it and issues no queries. */
+  usage_task_outcomes?: boolean;
   dictation_transcription_mode?: "auto" | "hub" | "device";
   dictation_transcription_extension?: string;
   dictation_transcription_ready?: boolean;
@@ -1786,11 +1911,14 @@ export interface AssistantInfo extends TodoReadMetadata {
   /** Starting sections within the same chat. Older managers omit the setting. */
   auto_fresh_segment?: AutoFreshSegmentSettings;
   timezone?: string;
+  timezone_picked?: boolean;
   notes?: string;
   notes_effective?: string;
   /** The current directions' opaque ids, in hub order: a conversation-backed id indexes `conversations`; an external
    *  one has no Persona conversation and gets its target from the direction tree or `/assistant/leaders` (#8236). */
   leaders?: string[];
+  /** Active direction hard cap advertised by the manager (read-only, #40229); omitted on older hubs. */
+  direction_limit?: number;
   /** Ordinary pinned Persona conversations in hub order (newest pin first; edited via pin endpoints, read-only on PUT/PATCH, #31269). */
   pinned_conversations?: ConversationPin[];
   /** True when both the current Hub and Manager support ordinary conversation pins and end-and-pin (#31269). */
@@ -1801,6 +1929,8 @@ export interface AssistantInfo extends TodoReadMetadata {
   main_background_folded?: boolean;
   /** "Follow-up messages while replying" in effect. Off by default and absent from older managers. */
   interject_background?: boolean;
+  /** Show per-turn automatically injected reference memories above assistant replies (default true). */
+  memory_turn_display?: boolean;
   /** Opt-in to fold routine relay replies and skip their finished notification in the main conversation. */
   fold_routine_relay_replies?: boolean;
   /** Opt-in to detach routine background rounds and scheduled conclusions out of main chat (#24004); default off. */
@@ -1830,8 +1960,6 @@ export interface AssistantInfo extends TodoReadMetadata {
   /** The background supervisor's conversation (#4927, lib/background-supervisor.ts): its session id once the hub made
    *  it; absent before that and from an older hub. Read-only. */
   background_supervisor?: string;
-  /** Task Kernel Labs toggle (#19908). On by default and absent from older hubs. */
-  tasks_kernel?: boolean;
   /** Auto-clear unseen badges for autonomously completed to-dos under todos_v2 (#16098, #16111); defaults to "all_autonomous". */
   todos_v2_auto_seen?: TodosV2AutoSeen;
   /** Quiet window in hours before pending_review escalates to needs_you under todos_v2 (#16098, #16111); defaults to 24. */
@@ -1852,6 +1980,8 @@ export interface AssistantInfo extends TodoReadMetadata {
   workspace_checkpoint_rewind?: boolean;
   /** Covered-by task relation (#31238); off by default and absent from older hubs. */
   covered_by_task?: boolean;
+  /** Off by default. Older assistants omit the field. */
+  switch_reference_handoff?: boolean;
   /** Experimental Agents Highlights tab Labs toggle (#18803, #18807); off by default and absent from older hubs. */
   agents_highlights?: boolean;
   /** null until saved, absent on managers without this UI lab. */

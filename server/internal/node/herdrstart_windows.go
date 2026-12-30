@@ -3,9 +3,11 @@ package node
 import (
 	"context"
 
-	termherdr "github.com/nwverse/persona/server/internal/agentexec/termhost/herdr"
 	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost"
+	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/hostproc"
 )
 
 // Herdr's server is not started on Windows; the platform stub lives in
@@ -27,9 +29,9 @@ var herdrRestoreShells = windowsRestoreShells
 
 // adoptedPaneShells / paneShellProgram are the Windows shell classification
 // seams used by panes_actions.go and shellmiss.go.
-var adoptedPaneShells = windowsAdoptedPaneShells
+var adoptedPaneShells = hostproc.WindowsAdoptedPaneShells
 
-var paneShellProgram = windowsShellProgram
+var paneShellProgram = termhost.IsWindowsShellProgram
 
 // freshPaneShells resolves a new pane. Only classic herdr gets foreground/config
 // detection and a PowerShell default.
@@ -44,7 +46,7 @@ func (n *Node) freshPaneShells(ctx context.Context, launch host.Launcher, create
 			foreground = names
 		}
 	}
-	if windowsForegroundUsable(foreground) {
+	if hostproc.WindowsForegroundUsable(foreground) {
 		return windowsPaneShellDecision(true, "", foreground, "")
 	}
 	return windowsPaneShellDecision(true, "", foreground, herdr.TerminalDefaultShell(n.home))

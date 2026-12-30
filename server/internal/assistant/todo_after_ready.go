@@ -11,34 +11,32 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/delivered"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
+	"github.com/nwverse/persona/server/internal/assistant/schedule"
+	"github.com/nwverse/persona/server/internal/assistant/settings/prvalidation"
 	"github.com/nwverse/persona/server/internal/assistant/task/afterwake"
+	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistant/todo/topology"
-	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
-	"github.com/nwverse/persona/server/internal/taskworkspace"
 )
 
 // todo_ready tells the owning supervisor when all after prerequisites are satisfied or a settled round needs a decision.
 
 const todoReadyWakesKey = "assistant.todo_ready_wakes"
 
-func (s *Service) observeWorkspaceMerge(ctx context.Context, todo string, status TodoPRStatus) {
-	proof := status.mergeProof
+func (s *Service) observeWorkspaceMerge(ctx context.Context, todo string, status stages.TodoPRStatus) {
+	proof := status.MergeProof
 	if status.State != "merged" || proof == nil || (status.URL != proof.PRURL && !(ciPRURL.MatchString(status.URL) && normalizePRKey(status.URL) == proof.PRURL)) {
 		return
 	}
-	if st, ok := s.store().(interface {
-		SaveWorkspaceDeliveryMerge(context.Context, string, string, taskworkspace.MergeProof) (bool, error)
-	}); ok {
-		changed, err := st.SaveWorkspaceDeliveryMerge(ctx, s.managerIdentity(), todo, *proof)
-		if err != nil {
-			s.logf("task %s: save workspace merge evidence: %v", todo, err)
-		} else if changed {
-			s.todos.reclaimWake.Notify()
-		}
-	}
+	store, _ := s.store().(schedule.MergeProofStore)
+	schedule.NewMergeManager(s.managerIdentity, store, s.mergeDirection, workspaceConfigPort{s: s}, &s.moduleRuntime, s.runCtx, s.todos.reclaimWake.Notify, s.logf).Observe(ctx, todo, *proof)
+}
+func (s *Service) mergeDirection(ctx context.Context, todoID string) (string, bool) {
+	todo, _ := s.todoNow(todoID)
+	directionID, _, ok := s.directionForTodo(ctx, todo)
+	return directionID, ok && directionID != ""
 }
 
 // todoReadyWakeMarker records that dependent to-do TodoID was already woken for canonical prerequisite set Key.
@@ -94,17 +92,18 @@ func (s *Service) todoDeliveryPRs(ctx context.Context, t Todo) ([]string, error)
 	if err != nil {
 		return nil, err
 	}
-	return deliveryPRURLsExcept(t, bound, excluded), nil
+	links, _, _ := repository.LinkedDeliveryRefs(bound, normalizePRKey)
+	return deliveryPRURLs(t, links, excluded, s.settings(ctx).PRValidation), nil
 }
 
 func deliveryPRURLsExcept(t Todo, bound []repository.TaskRepository, excluded map[string]bool) []string {
 	links, _, _ := repository.LinkedDeliveryRefs(bound, normalizePRKey)
-	return deliveryPRURLs(t, links, excluded)
+	return deliveryPRURLs(t, links, excluded, prvalidation.Settings{})
 }
 
-func deliveryPRURLs(t Todo, links []repository.TaskLink, excluded map[string]bool) []string {
+func deliveryPRURLs(t Todo, links []repository.TaskLink, excluded map[string]bool, prVal prvalidation.Settings) []string {
 	return taskapp.DeliveryPRs(links, append([]string{t.PRURL}, t.PRs...), excluded, normalizePRKey, func(url string) bool {
-		return ciPRURL.MatchString(url) || repository.OtherReviewLink(url) || taskapp.PRKey(url) != ""
+		return ciPRURL.MatchString(url) || repository.OtherReviewLink(url) || taskapp.PRKey(url) != "" || prVal.MatchesPRURL(url)
 	})
 }
 
@@ -138,13 +137,13 @@ func prerequisiteMergedPRsExcept(t Todo, bound []repository.TaskRepository, excl
 }
 
 // todoObservedPRState finds the latest observed PR status for url on to-do t, matching exact or normalized URLs.
-func todoObservedPRState(t Todo, url string) (TodoPRStatus, bool) {
+func todoObservedPRState(t Todo, url string) (stages.TodoPRStatus, bool) {
 	if f := prFacts(t, url); f != nil {
 		return *f, true
 	}
 	want := normalizePRKey(url)
 	if want == "" {
-		return TodoPRStatus{}, false
+		return stages.TodoPRStatus{}, false
 	}
 	if t.PRStatus != nil && normalizePRKey(t.PRStatus.URL) == want {
 		return *t.PRStatus, true
@@ -154,7 +153,7 @@ func todoObservedPRState(t Todo, url string) (TodoPRStatus, bool) {
 			return f, true
 		}
 	}
-	return TodoPRStatus{}, false
+	return stages.TodoPRStatus{}, false
 }
 
 // todoObservedMergedPRs collects historical delivery evidence for display after a prerequisite is otherwise satisfied.
@@ -550,12 +549,8 @@ func (s *Service) releaseAfterWait(ctx context.Context, g superviseSignal, preda
 		}
 	}
 	if err == nil && t.waitingAfter() && !predates(t.runtimeAt) {
-		_, err = s.updateTaskRuntime(ctx, t.ID, func(cur Todo, st *todoStage) (bool, error) {
-			if !slices.Equal(cur.After, t.After) || !st.RuntimeAt.Equal(t.runtimeAt) || !afterwake.AfterWait(cur.After, st.Phase, st.WaitState) {
-				return false, nil
-			}
-			st.Phase, st.WaitState, st.ObservedWait, st.BlockedReport, st.RuntimeAt = assistantwire.TaskPhasePreparing, nil, false, nil, time.Now().UTC()
-			return true, nil
+		_, err = s.changeTaskRuntime(ctx, t.ID, func(cur *Todo, f stages.Follower) (bool, error) {
+			return s.stages().PrerequisitesDone(ctx, t.ID, t.After, t.runtimeAt, func() bool { return slices.Equal(cur.After, t.After) }, f)
 		})
 	}
 	return err
@@ -674,7 +669,7 @@ func (s *Service) todoReadySignal(ctx context.Context, candidate Todo) (supervis
 	}
 	// The sweep takes a snapshot before reading the plans and prerequisites. A workspace waiter can
 	// finish its automatic dispatch in the meantime. Its cleared queue is no longer a request to start it.
-	if s.isWorkspaceDispatching(candidate.ID) {
+	if s.tasks.workspaces.Dispatching(candidate.ID) {
 		return superviseSignal{}, false, nil
 	}
 	current, ok := s.todoNow(candidate.ID)

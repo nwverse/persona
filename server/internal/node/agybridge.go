@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -17,10 +16,10 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/agentexec/agy/panebind"
+	"github.com/nwverse/persona/server/internal/modelhttp/sourceproxy"
+	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
+	"github.com/nwverse/persona/server/internal/node/agentexec/agy/panebind"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
-	"github.com/nwverse/persona/server/internal/noderunner"
-	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/runtimepkg"
 )
 
@@ -50,6 +49,7 @@ type agyBridge struct {
 	// lifecycleMu serializes setAgyBridge start/stop transitions across unlocked waits (<-done,
 	// expectAgyCompanion, companion stop); always acquired before mu.
 	lifecycleMu sync.Mutex
+	disabled    atomic.Bool // fixed at cancellation, before the parent can also end
 	mu          sync.Mutex
 	cancel      context.CancelFunc
 	done        chan struct{}
@@ -57,6 +57,8 @@ type agyBridge struct {
 	pid         int
 	bin         string
 	hello       companionHello
+	childStart  string
+	reconnectBy time.Time
 	wakeCh      chan struct{}
 	yieldGrace  time.Duration
 	takeover    sync.Mutex
@@ -136,30 +138,33 @@ func (n *Node) agyChannelFor(ctx context.Context, launcher string) (*agyChannelS
 	if len(rawEnv) == 0 && l.APIKey == "" {
 		return nil, nil
 	}
-	envMap := make(map[string]string, len(rawEnv)+1)
-	for _, kv := range rawEnv {
-		if k, v, ok := strings.Cut(kv, "="); ok && k != "" {
-			envMap[k] = v
-		}
-	}
-	return buildAgyChannelSpec(l.Name, l.Rev, envMap), nil
+	return panebind.NewChannelSpecFromEnvList(l.Name, l.Rev, rawEnv), nil
 }
 
 // agyChannelForRuntime keeps shell account settings on the local companion selected for Assistant.
 func (n *Node) agyChannelForRuntime(ctx context.Context, h *runtimeConn, launcher string) (*agyChannelSpec, error) {
+	var ch *agyChannelSpec
+	var err error
 	if strings.HasPrefix(launcher, agyProfilePrefix) {
 		if h != nil && !n.isBuiltinAgyRuntime(h) && !h.localAgyRuntime() {
 			return nil, errors.New("agy-profile: a local Antigravity companion is required")
 		}
-		return n.agyChannelFor(ctx, launcher)
-	}
-	if env, ok := discoveredAgyWrapperEnv(launcher); ok {
+		ch, err = n.agyChannelFor(ctx, launcher)
+	} else if env, ok := discoveredAgyWrapperEnv(launcher); ok {
 		if h == nil || h != n.runtimes.discoveredAgyAssistant() {
 			return nil, nil
 		}
-		return buildAgyChannelSpec(launcher, "", env), nil
+		ch = buildAgyChannelSpec(launcher, "", env)
+	} else {
+		ch, err = n.agyChannelFor(ctx, launcher)
 	}
-	return n.agyChannelFor(ctx, launcher)
+	if err != nil || ch == nil {
+		return ch, err
+	}
+	if src := sourceproxy.SourceFrom(ctx); src.Role != "" && h.supportsChannelScope() {
+		return panebind.ApplyChannelSource(n.sourceProxyLazy(), ch, src), nil
+	}
+	return ch, nil
 }
 
 func buildAgyChannelSpec(id, rev string, envMap map[string]string) *agyChannelSpec {
@@ -175,10 +180,29 @@ func (rh *RuntimeHost) builtinAgyInstance() string {
 
 func (rh *RuntimeHost) noteAgyHello(instance string) {
 	rh.agy().mu.Lock()
-	defer rh.agy().mu.Unlock()
 	if rh.agy().instance == instance {
 		rh.agy().hello.receive()
+		select {
+		case rh.agy().wakeCh <- struct{}{}:
+		default:
+		}
 	}
+	rh.agy().mu.Unlock()
+}
+
+func (rh *RuntimeHost) agyHelloReceived(instance string) bool {
+	rh.agy().mu.Lock()
+	defer rh.agy().mu.Unlock()
+	return rh.agy().instance == instance && rh.agy().hello.received
+}
+
+// Only the inherited process may vouch for its MCP descendants before its first hello.
+func (rh *RuntimeHost) reconnectingAgy(line []int) bool {
+	b := rh.agy()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.cancel != nil && !b.hello.received && b.pid > 1 && b.childStart != "" &&
+		time.Now().Before(b.reconnectBy) && slices.Contains(line, b.pid) && procStartMarkOf(b.pid) == b.childStart
 }
 
 func (rh *RuntimeHost) builtinAgyPID() int {
@@ -225,6 +249,7 @@ func (rh *RuntimeHost) setAgyBridge(on bool) {
 		return
 	}
 	if !on {
+		b.disabled.Store(rh.ctx == nil || rh.ctx.Err() == nil)
 		b.cancel()
 		b.cancel = nil
 		b.wakeCh = nil
@@ -239,14 +264,24 @@ func (rh *RuntimeHost) setAgyBridge(on bool) {
 				c.supervise(rh.dataDir, rh.dialPath())
 			} else {
 				b.mu.Unlock()
-				c.stop(rh.dataDir)
+				// An immediate disable may beat the log readers. Drain
+				// final output so the controller can consume the exit.
+				if c.slotAdopted {
+					go io.Copy(io.Discard, c.runner.Stdout())
+					go io.Copy(io.Discard, c.runner.Stderr())
+					c.supervise(rh.dataDir, rh.dialPath())
+				}
+				if !rh.releaseSlotAgy(c) {
+					c.stop(rh.dataDir)
+				}
 				b.mu.Lock()
 			}
 		default:
 		}
-		b.adopted, b.expected = nil, ""
+		b.adopted, b.expected, b.childStart = nil, "", ""
 		return
 	}
+	b.disabled.Store(false)
 	ctx, cancel := rh.bridgeContext()
 	done := make(chan struct{})
 	wakeCh := make(chan struct{}, 1)
@@ -254,9 +289,14 @@ func (rh *RuntimeHost) setAgyBridge(on bool) {
 	b.wakeCh = wakeCh
 	b.adopted = make(chan *agyCompanion, 1)
 	b.mu.Unlock()
-	rh.expectAgyCompanion()
+	var recovery error
+	if rh.slotRelease == nil {
+		rh.expectAgyCompanion()
+	} else {
+		recovery = rh.recoverSlotAgy(ctx)
+	}
 	b.mu.Lock()
-	go rh.agyBridgeLoop(ctx, done, wakeCh)
+	go rh.agyBridgeLoop(ctx, done, wakeCh, recovery)
 }
 
 // findAgyExecutable finds an installed `agy` CLI binary without spawning a login shell.
@@ -274,9 +314,7 @@ var findAgyExecutable = func() string {
 		candidates = append(candidates, filepath.Join(dir, bin))
 	}
 	candidates = append(candidates, filepath.Join(home, ".volta", "bin", bin))
-	nvmDirs, _ := filepath.Glob(filepath.Join(home, ".nvm", "versions", "node", "*", "bin", bin))
-	sort.Sort(sort.Reverse(sort.StringSlice(nvmDirs)))
-	candidates = append(candidates, nvmDirs...)
+	candidates = append(candidates, nvmBinPaths(filepath.Join(home, ".nvm", "versions", "node"), bin)...)
 	for _, p := range candidates {
 		if st, err := os.Stat(p); err == nil && !st.IsDir() && (st.Mode().Perm()&0o111 != 0 || runtime.GOOS == "windows") {
 			return p
@@ -352,19 +390,12 @@ var agyBridgeCommand = func(ctx context.Context, rh *RuntimeHost, agyBin, instan
 	if err != nil {
 		return nil, err
 	}
-	args := []string{filepath.Join(dir, "antigravity", "companion.mjs"),
-		"--socket", rh.dialPath(), "--agy-bin", agyBin, "--no-update", "--parent-stdin",
-		"--native-proxy-file", filepath.Join(rh.dataDir, "agy-proxy"),
-		"--companion-source", "builtin"}
-	if instance != "" {
-		args = append(args, "--instance", instance)
+	socketArg := rh.dialPath()
+	if rh.usesPipeDiscovery() {
+		socketArg = ""
 	}
-	// The companion attaches `<this program> mcp` to its chats for Persona's tools, and is told which program that is:
-	// a Persona Link install calls it persona-node, which a lookup for personad does not find (#14582).
-	if bin := ownProgram(); bin != "" {
-		args = append(args, "--personad-bin", bin)
-	}
-	cmd := exec.Command(js.Path, args...)
+	// The companion attaches `<this program> mcp` to its chats for Persona's tools (#14582).
+	cmd := exec.Command(js.Path, agy.BridgeArgs(dir, rh.dataDir, socketArg, agyBin, instance, ownProgram())...)
 	cmd.Env = withOpGuardEnv(js.env(agyBridgeEnv(ctx, rh, os.Environ())), rh.dataDir)
 	cmd.Dir = dir
 	return cmd, nil
@@ -376,7 +407,7 @@ var agyBridgeCommand = func(ctx context.Context, rh *RuntimeHost, agyBin, instan
 func agyBridgeEnv(ctx context.Context, rh *RuntimeHost, base []string) []string {
 	env := slices.Clone(base)
 	if rh != nil {
-		env = setEnvVar(env, "PERSONA_RUNTIME_SOCKET", rh.dialPath())
+		env = agy.ApplyRuntimeEndpointEnv(env, rh.dialPath(), rh.dataDir, rh.usesPipeDiscovery())
 	}
 	env = withSystemProxyEnv(ctx, env)
 	return withShellProxyEnv(ctx, env)
@@ -390,20 +421,25 @@ func (rh *RuntimeHost) agyConnected() bool {
 	return builtin != nil || external
 }
 
-// replaceLeftAgy stops each built-in companion an earlier node process left running in its runner without handing it
-// over (a node the hub starts over ssh never does: nodecmd), so the bridge supervises its own instead of yielding to
-// one nobody supervises, or refusing an outdated one every 30 seconds for good (#35545). One still at work, or not
-// back on runtime.sock within agyYieldGrace of began, is looked at again after the wait it returns (0: none left);
-// nothing is started beside it meanwhile. A companion this process supervises, or whose node process runs, stays.
+// A rollback can own the sockets without being able to offer a future
+// transfer. After generation adoption settles, check for a completed slot
+// transfer even when its original launcher is still draining. Ordinary
+// crash records keep their reconnect grace and busy-turn protection (#35545).
 func (rh *RuntimeHost) replaceLeftAgy(ctx context.Context, began time.Time) (wait time.Duration) {
 	for conv, rec := range readCompanionRecords(rh.dataDir, rh.logger.Printf) {
-		state, err := decodeAgyCompanionState(rec.State)
-		var pid int // the node process that launched it, from its instance (runAgyBridge)
-		if _, err := fmt.Sscanf(state.Instance, "builtin-agy-%d-", &pid); err != nil {
-			pid = 0
+		if _, ours := liveCompanions.Load(conv); ours {
+			return agyBridgeProbeEvery
 		}
-		if _, ours := liveCompanions.Load(conv); ours || err != nil || pid <= 0 || pid == os.Getpid() || processAlive(pid, "") {
+		if rec.Slot != nil {
 			continue
+		}
+		state, err := agy.DecodeCompanionState(rec.State)
+		if err != nil {
+			continue
+		}
+		var pid int
+		if _, err := fmt.Sscanf(state.Instance, "builtin-agy-%d-", &pid); err == nil && pid > 0 && processAlive(pid, "") && !rec.Exited() {
+			return agyBridgeProbeEvery
 		}
 		var again time.Duration
 		if left, _ := rh.agyPeers(state.Instance); left != nil && left.agyBusy() {
@@ -411,25 +447,22 @@ func (rh *RuntimeHost) replaceLeftAgy(ctx context.Context, began time.Time) (wai
 		} else if left == nil {
 			again = agyYieldGrace - time.Since(began) // not back yet: it may be in the middle of a turn
 		}
-		if again > 0 {
-			if wait == 0 || again < wait {
-				wait = again
-			}
-			continue
+		if again > 0 && (wait == 0 || again < wait) {
+			wait = again
 		}
-		rctx, cancel := context.WithTimeout(ctx, reclaimRunnersWait)
-		result, err := noderunner.Reclaim(rctx, rh.dataDir, conv)
-		cancel()
-		if err == nil {
-			retireRunnerRecord(rh.dataDir, conv)
-		}
-		rh.logger.Printf("agy runtime: companion %s an earlier node process left: reclaim %s, err=%v", conv, result, err)
+	}
+	// Even without a receipt, reconcile runners and occupied endpoints before launch.
+	if wait == 0 && !rh.slotTransfer().AwaitRecovery(ctx, rh.recoverSlotAgy(ctx), rh.recoverSlotAgy) {
+		return agyBridgeProbeEvery
 	}
 	return wait
 }
 
-func (rh *RuntimeHost) agyBridgeLoop(ctx context.Context, done chan struct{}, wake <-chan struct{}) {
+func (rh *RuntimeHost) agyBridgeLoop(ctx context.Context, done chan struct{}, wake <-chan struct{}, recovery error) {
 	defer close(done)
+	if recovery != nil && !rh.slotTransfer().AwaitRecovery(ctx, recovery, rh.recoverSlotAgy) {
+		return
+	}
 	wait, began := agyBridgeRestartMin, time.Now()
 	loggedMissingJS := false
 	for ctx.Err() == nil {
@@ -453,6 +486,9 @@ func (rh *RuntimeHost) agyBridgeLoop(ctx context.Context, done chan struct{}, wa
 			case <-time.After(again):
 			}
 			continue
+		}
+		if ctx.Err() != nil || len(rh.agy().adopted) != 0 {
+			continue // consume the recovered companion before considering a launch
 		}
 		agyBin := findAgyExecutable()
 		if agyBin == "" || rh.agyConnected() {
@@ -519,7 +555,7 @@ func (rh *RuntimeHost) clearAgyCompanion(instance string) {
 	rh.agy().mu.Lock()
 	defer rh.agy().mu.Unlock()
 	if rh.agy().instance == instance {
-		rh.agy().instance, rh.agy().pid, rh.agy().bin = "", 0, ""
+		rh.agy().instance, rh.agy().pid, rh.agy().bin, rh.agy().childStart = "", 0, "", ""
 		rh.agy().hello = companionHello{}
 	}
 }
@@ -538,19 +574,21 @@ func (rh *RuntimeHost) superviseAgyCompanion(ctx context.Context, c *agyCompanio
 		rh.agy().hello = companionHello{}
 	}
 	rh.agy().instance, rh.agy().pid, rh.agy().bin, rh.agy().expected = instance, c.pid(), c.binPath(), ""
-	stopHelloWait := rh.agy().hello.watch(ctx, rh, c.runner.done)
+	stopHelloWait := rh.agy().hello.watch(ctx, rh, c.runner.Done())
 	rh.agy().mu.Unlock()
 	defer rh.clearAgyCompanion(instance)
 	defer stopHelloWait()
 	c.supervise(dataDir, rh.dialPath())
+	stale := agy.NewSocketWatch(c.currentSocket(), rh.dialPath(), c.pipeDiscovery, rh.usesPipeDiscovery())
+	defer stale.Stop()
 	proxySig := agyProxySignature(ctx)
 	bin := c.bin // the file the companion runs; a different one later restarts it once idle (agyChange)
-	rh.logger.Printf("agy runtime: running (pid %d, agy %s)", c.pid(), bin.path)
+	rh.logger.Printf("agy runtime: running (pid %d, agy %s)", c.pid(), bin.Path)
 	logged := make(chan struct{})
 	go func() {
 		defer close(logged)
 		var wg sync.WaitGroup
-		for _, out := range []io.Reader{c.runner.stdout, c.runner.stderr} {
+		for _, out := range []io.Reader{c.runner.Stdout(), c.runner.Stderr()} {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
@@ -561,13 +599,13 @@ func (rh *RuntimeHost) superviseAgyCompanion(ctx context.Context, c *agyCompanio
 	}()
 	exited := make(chan error, 1)
 	go func() {
-		<-c.runner.done
+		<-c.runner.Done()
 		stopHelloWait()
 		if c.handedOff() {
 			return // the next node process supervises it; nothing of it ends here
 		}
 		<-logged
-		exited <- c.runner.wait()
+		exited <- c.runner.Wait()
 	}()
 	stopChild := func() {
 		stopHelloWait()
@@ -579,6 +617,13 @@ func (rh *RuntimeHost) superviseAgyCompanion(ctx context.Context, c *agyCompanio
 	var proxyChange agyProxyChange
 	// idleRestart restarts the companion once no turn is at work on it and no call waits on it: admissions are
 	// suspended while it checks again, so no turn racing in is cut.
+	samePeer := func(peer *runtimeConn) bool {
+		if !c.slotAdopted {
+			return true
+		}
+		current, _ := rh.agyPeers(instance)
+		return current == peer && peer.listedSessions()
+	}
 	idleRestart := func(builtin *runtimeConn) bool {
 		if builtin == nil {
 			return true
@@ -587,7 +632,7 @@ func (rh *RuntimeHost) superviseAgyCompanion(ctx context.Context, c *agyCompanio
 			return false
 		}
 		builtin.peer.SuspendCalls()
-		if builtin.agyBusy() {
+		if !samePeer(builtin) || builtin.agyBusy() {
 			builtin.peer.ResumeCalls()
 			return false
 		}
@@ -602,30 +647,48 @@ func (rh *RuntimeHost) superviseAgyCompanion(ctx context.Context, c *agyCompanio
 			rh.logger.Printf("agy runtime: liveness quarantined (pid %d); restarting companion", c.pid())
 			stopChild()
 			return false, errors.New("agy companion liveness quarantined")
+		} else if (builtin != nil || rh.agyHelloReceived(instance)) && stale.Connected() {
+			c.updateSocket(rh.dialPath())
 		}
 		select {
 		case err := <-exited:
-			liveCompanions.Delete(c.runner.conv)
-			retireRunnerRecord(dataDir, c.runner.conv) // it ended here: nothing left for a next node to take over
+			liveCompanions.Delete(c.runner.Conv())
+			retireRunnerRecord(dataDir, c.runner.Conv()) // it ended here: nothing left for a next node to take over
 			return false, err
 		case <-wake:
+		case <-stale.Timer():
+			if builtin, _ := rh.agyPeers(instance); builtin != nil || rh.agyHelloReceived(instance) {
+				if stale.Connected() {
+					c.updateSocket(rh.dialPath())
+				}
+				continue
+			}
+			rh.logger.Printf("agy runtime: companion bound to %s did not connect to %s within %s; restarting", stale.Recorded(), rh.dialPath(), stale.Grace())
+			stopChild()
+			return true, nil
 		case <-probe.C:
+			builtin, _ := rh.agyPeers(instance)
+			if c.slotAdopted && !builtin.listedSessions() {
+				continue
+			}
 			now := statAgy(findAgyExecutable())
-			if change.see(bin, now) {
-				builtin, _ := rh.agyPeers(instance)
+			if change.See(bin, now) {
+				if !samePeer(builtin) {
+					continue
+				}
 				if builtin != nil && builtin.agyBusy() {
-					if now.path != "" && builtin.supportsBinaryUpdate() {
+					if now.Path != "" && builtin.supportsBinaryUpdate() {
 						cutCtx, cutCancel := context.WithTimeout(ctx, 5*time.Second)
-						err := builtin.peer.Call(cutCtx, "runtime.binary_update", map[string]any{"path": now.path}, nil)
+						err := builtin.peer.Call(cutCtx, "runtime.binary_update", map[string]any{"path": now.Path}, nil)
 						cutCancel()
 						if err == nil {
-							rh.logger.Printf("agy runtime: %s; switched companion live to new binary while active sessions finish", change.describe(bin))
+							rh.logger.Printf("agy runtime: %s; switched companion live to new binary while active sessions finish", change.Describe(bin))
 							bin = now
 							change = agyChange{}
 							c.updateBin(now)
 							rh.agy().mu.Lock()
 							if rh.agy().instance == instance {
-								rh.agy().bin = now.path
+								rh.agy().bin = now.Path
 							}
 							rh.agy().mu.Unlock()
 							continue
@@ -634,23 +697,22 @@ func (rh *RuntimeHost) superviseAgyCompanion(ctx context.Context, c *agyCompanio
 					}
 				}
 				if !idleRestart(builtin) {
-					if change.drainSince.IsZero() {
-						change.drainSince = time.Now()
+					if change.DrainSince.IsZero() {
+						change.DrainSince = time.Now()
 					}
-					if agyBridgeDrainMax > 0 && time.Since(change.drainSince) >= agyBridgeDrainMax {
-						rh.logger.Printf("agy runtime: %s; drain limit (%s) reached while sessions remain active; restarting", change.describe(bin), agyBridgeDrainMax)
+					if samePeer(builtin) && agyBridgeDrainMax > 0 && time.Since(change.DrainSince) >= agyBridgeDrainMax {
+						rh.logger.Printf("agy runtime: %s; drain limit (%s) reached while sessions remain active; restarting", change.Describe(bin), agyBridgeDrainMax)
 						stopChild()
 						return true, nil
 					}
-					change.logWait(rh.logger, bin)
+					change.LogWait(rh.logger, bin)
 					continue
 				}
-				rh.logger.Printf("agy runtime: %s; restarting", change.describe(bin))
+				rh.logger.Printf("agy runtime: %s; restarting", change.Describe(bin))
 				stopChild()
 				return true, nil
 			}
-			if proxyChange.see(proxySig, agyProxySignature(ctx)) {
-				builtin, _ := rh.agyPeers(instance)
+			if proxyChange.See(proxySig, agyProxySignature(ctx)) {
 				if !idleRestart(builtin) {
 					continue
 				}
@@ -661,7 +723,6 @@ func (rh *RuntimeHost) superviseAgyCompanion(ctx context.Context, c *agyCompanio
 			if hash := builtinAgyPackageHash(); c.pkgHash != "" && hash != "" && c.pkgHash != hash {
 				// Taken over from an image that carried another companion package: it runs on until it is idle, and
 				// is then replaced by this image's, without holding up the update that brought it (no drain).
-				builtin, _ := rh.agyPeers(instance)
 				if !idleRestart(builtin) {
 					continue
 				}
@@ -670,7 +731,7 @@ func (rh *RuntimeHost) superviseAgyCompanion(ctx context.Context, c *agyCompanio
 				return true, nil
 			}
 		case <-ctx.Done():
-			if armed, _, _ := runnerHandoverArmed(); armed || c.handedOff() {
+			if armed, _, _ := runnerHandoverArmed(); armed || c.handedOff() || rh.releaseSlotAgy(c) {
 				// A hot exit: the keeper hands it to the next node process with the runners (handOffCompanions), and
 				// it runs on in its runner meanwhile.
 				rh.logger.Printf("agy runtime: left running for the next node process (pid %d)", c.pid())
@@ -690,91 +751,17 @@ var agyProxySignature = func(ctx context.Context) string {
 }
 
 // agyProxyChange confirms a changed signature on two consecutive probes, including removal of a proxy.
-type agyProxyChange struct {
-	seen    string
-	pending bool
-}
+type agyProxyChange = agy.ProxyChange
 
-func (c *agyProxyChange) see(initial, now string) bool {
-	if now == initial {
-		*c = agyProxyChange{}
-		return false
-	}
-	if !c.pending || c.seen != now {
-		c.seen, c.pending = now, true
-		return false
-	}
-	return true
-}
+// agyBinary is an agy executable as a companion started on it. The stat/change
+// state machines live in node/agentexec/agy (bridgewatch.go); these aliases keep
+// the root call sites and white-box tests on their original names.
+type agyBinary = agy.Binary
 
-// agyBinary is an agy executable as a companion started on it: its path and the file there then (nil: none could be
-// read). The node resolves agy once per companion start, so one installed elsewhere later, or replaced in place by an
-// update, is noticed only by comparing (#14533).
-type agyBinary struct {
-	path string
-	info os.FileInfo
-}
+func statAgy(path string) agyBinary { return agy.StatBinary(path) }
 
-func statAgy(path string) agyBinary {
-	b := agyBinary{path: path}
-	if path != "" {
-		if info, err := os.Stat(path); err == nil {
-			b.info = info
-		}
-	}
-	return b
-}
-
-// same: o is the same path to the same file, unchanged (os.SameFile, size and modification time).
-func (b agyBinary) same(o agyBinary) bool {
-	if b.path != o.path || (b.info == nil) != (o.info == nil) {
-		return false
-	}
-	return b.info == nil || os.SameFile(b.info, o.info) && b.info.Size() == o.info.Size() && b.info.ModTime().Equal(o.info.ModTime())
-}
-
-// agyChange follows what the probes find in place of the companion's agy. A change counts once two probes in a row
-// see the same one, so an installer caught between removing the old file and writing the new one restarts nothing.
-type agyChange struct {
-	seen       *agyBinary
-	logged     bool
-	drainSince time.Time
-}
-
-// see records what a probe found, now, against the companion's own bin; true once the same change was seen twice.
-func (c *agyChange) see(bin, now agyBinary) bool {
-	if now.same(bin) {
-		c.seen, c.logged, c.drainSince = nil, false, time.Time{}
-		return false
-	}
-	if c.seen == nil || !c.seen.same(now) {
-		c.seen, c.logged, c.drainSince = &now, false, time.Time{}
-		return false
-	}
-	return true
-}
-
-func (c *agyChange) describe(bin agyBinary) string {
-	switch {
-	case c.seen == nil:
-		return "agy is unchanged"
-	case c.seen.path == "":
-		return fmt.Sprintf("agy at %s is gone", bin.path)
-	case c.seen.path != bin.path:
-		return fmt.Sprintf("agy moved from %s to %s", bin.path, c.seen.path)
-	}
-	return fmt.Sprintf("agy at %s was replaced", bin.path)
-}
-
-// logWait says once per change that the restart waits for the companion's work: an agy turn in flight, finite
-// background work a session left running, or a call the node is waiting on, would be cut by it. The old file keeps
-// running until then, with no deadline: a background command that never ends holds the restart until it is stopped.
-func (c *agyChange) logWait(logger *log.Logger, bin agyBinary) {
-	if !c.logged {
-		c.logged = true
-		logger.Printf("agy runtime: %s; restarting once no agy session is working or running background work", c.describe(bin))
-	}
-}
+// agyChange follows what the probes find in place of the companion's agy.
+type agyChange = agy.Change
 
 // builtinAgyPackageHash returns the hash of the node's built-in persona-antigravity-runtime package, or "" when none is loaded.
 func builtinAgyPackageHash() string {
@@ -890,34 +877,5 @@ func (h *runtimeConn) agyBusy() bool {
 func (h *runtimeConn) agyWorking() bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	for _, session := range h.sessions {
-		if session.Status == proto.StatusWorking || agyFiniteBackground(session) {
-			return true
-		}
-	}
-	return false
-}
-
-// agyFiniteBackground: s lists background work the companion identified and that ends by itself, which a companion
-// restart would stop ("All your subagents and background tasks have been stopped due to server restart"): a Background
-// task agyIdentifiedFiniteTask accepts, or a running entry in Subagents or Workflows. Only identified work counts, so a
-// misread row can never hold an upgrade forever: integrations/antigravity/lib/background.js extractBackground calls a
-// task shell both for a matched run_command (with its command line) and for any start notice it could not match to its
-// tool call (none, or two calls claiming the step), and a description cannot tell an unmatched command from an
-// unmatched schedule in either direction (its own fixtures include a one-shot timer described "Check status" and a
-// cron schedule described "Timer: 60s"). Schedules (kind monitor: agy's `schedule`, cron or one-shot, which the row does
-// not tell apart) are left out too, so a one-shot timer, like an unmatched task, is still stopped by a restart, as
-// before #17200; closing that needs the companion to carry what it knows (its computed oneShot, whether a task was
-// matched), the companion-side follow-up.
-// The rows are the companion's runtime.sessions: Background lists only tasks running in a session its `agy acp` has
-// loaded (a terminal's tasks come separately, in agyPaneBackground, and a restart does not stop them), and the
-// hub-derived BackgroundWorking / BackgroundWaiting are not read, as they count a monitor too. Unlike
-// agy.RowSafeIdle, which keeps idle compaction off every session with any background entry, this only decides
-// whether a restart must wait. The list is not a full inventory: the companion lists only its recent sessions
-// (rt.recent: up to 80 from the last 14 days, besides those with live work, assistants and ones the phone drove lately)
-// and at most 50 running tasks per session, which this node caps at 50 too, so a command in an unlisted idle session or
-// behind 50 schedules is missed. Closing that needs a drain signal the companion computes before those limits (#17200,
-// the companion-side follow-up).
-func agyFiniteBackground(s proto.Session) bool {
-	return panebind.FiniteBackground(s)
+	return panebind.CompanionWorking(h.sessions)
 }

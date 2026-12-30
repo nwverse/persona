@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/nwverse/persona/server/internal/assistant/settings/standing"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -15,6 +16,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/task/taskapp/roundbind"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -45,7 +47,7 @@ func (s *selfCheckConfirmOnlyStore) ConfirmationCounts(context.Context, time.Tim
 type selfCheckTodoReloadStore struct {
 	*selfCheckTestStore
 	todoStore
-	supervisionStore
+	roundbind.SupervisionStore
 	todoRows []db.TodoRow
 	supRows  []db.TodoSupervisionRow
 	listErr  error
@@ -106,22 +108,20 @@ func makeSentRow(at time.Time, connector, action, chat, identity, throughKind, s
 }
 
 func answerOutboundPrepare(f *fakeHub, scopes map[string]assistantwire.InboxOutboundOption, errTargets map[string]error) {
-	f.answerApp(AppInbox, assistantwire.InboxOutboundPrepare, func(raw json.RawMessage) (any, error) {
-		var p assistantwire.InboxOutboundPrepareParams
-		if err := json.Unmarshal(raw, &p); err != nil {
-			return nil, err
-		}
+	f.prepareOutbound = func(_ context.Context, p assistantwire.InboxOutboundPrepareParams) (assistantwire.InboxOutboundPrepareResult, error) {
 		if err, hasErr := errTargets[p.Target]; hasErr {
-			return nil, err
+			return assistantwire.InboxOutboundPrepareResult{}, err
 		}
 		opt, ok := scopes[p.Target]
 		if !ok {
 			return assistantwire.InboxOutboundPrepareResult{}, nil
 		}
+		opt.OptionKey = "bot"
+		opt.Key = proto.SenderKey(opt.Connector + ":bot")
 		return assistantwire.InboxOutboundPrepareResult{
 			Options: []assistantwire.InboxOutboundOption{opt},
 		}, nil
-	})
+	}
 }
 
 func TestSelfCheckSummaryAnswersAllThreeQuestionsAndLocales(t *testing.T) {
@@ -171,16 +171,16 @@ func TestSelfCheckSummaryAnswersAllThreeQuestionsAndLocales(t *testing.T) {
 	}
 
 	// Pre-populate standing authorization for oc_already_granted.
-	if err := st.PutSetting(ctx, standingAuthorizationsKey, StandingAuthorizations{
+	if err := st.PutSetting(ctx, standing.Key, standing.StandingAuthorizations{
 		Revision: 1,
-		Authorizations: []StandingAuthorization{{
+		Authorizations: []standing.StandingAuthorization{{
 			ID:         "sa_existing_1",
 			Actions:    []string{"send"},
 			Reversible: true,
 			Quote:      "Allow bot alerts to synthetic test group",
 			Source:     "test-fixture",
 			GrantedAt:  now.Add(-24 * time.Hour),
-			Messages: &MessageAuthorization{
+			Messages: &standing.MessageAuthorization{
 				Channel:  "larkcli",
 				Target:   "oc_already_granted",
 				Scenario: "assistant_message",

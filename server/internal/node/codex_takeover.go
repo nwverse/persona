@@ -12,10 +12,12 @@ import (
 	"sync"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/agentexec/codex/codexdiscovery"
-	"github.com/nwverse/persona/server/internal/agentexec/codex/codextakeover"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codextakeover"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/hostproc"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -62,15 +64,11 @@ func takeoverRefusal(key string) error {
 // probeCodexWriterLock is codexWriterLockHeldOS, indirected so tests can count OS flock probes.
 var probeCodexWriterLock = codexWriterLockHeldOS
 
-func (n *Node) codexWriterLockHeld(src codexSource) bool {
-	return n.codexWriterLockHeldIn(src, nil)
-}
-
-// codexWriterLockHeldIn is codexWriterLockHeld sharing a per-pass directory listing of
+// codexWriterLockHeldIn says whether a writer holds src's lock, with a per-pass directory listing of
 // <home>/thread-writer-locks. When <thread>.lock is absent from the directory listing, the
 // thread cannot hold a writer lock, avoiding per-row os.Open syscalls on every 1s list pass.
 // Present lock files are still flock-probed once per pass; nil-pass callers always probe directly.
-func (n *Node) codexWriterLockHeldIn(src codexSource, pass *codexListPass) bool {
+func (n *Node) codexWriterLockHeldIn(src codexSource, pass *codexRound) bool {
 	if n != nil && n.takeovers.lockHeld != nil {
 		return n.takeovers.lockHeld(src)
 	}
@@ -110,7 +108,7 @@ func (n *Node) codexLiveCannotQuit(id string) bool {
 
 // codexDesktopConflict reports whether a Codex App process could still own or write threads in src.home.
 // When fresh is false and pass is non-nil, desktop bus availability is reused from the per-home list pass cache.
-func (n *Node) codexDesktopConflict(src codexSource, fresh bool, pass *codexListPass) bool {
+func (n *Node) codexDesktopConflict(src codexSource, fresh bool, pass *codexRound) bool {
 	if src.home == "" {
 		return true
 	}
@@ -162,7 +160,7 @@ func (n *Node) takeoverSource(id string) (codexSource, bool) {
 	if _, live := n.agent(id); live {
 		return codexSource{}, false
 	}
-	o := codexThreadOrigin(src)
+	o := codexThreadOriginIn(src, nil)
 	if (!o.cli && !o.desktop && !o.interactive()) || o.exec || o.sub || o.parent != "" || o.guardian {
 		return codexSource{}, false
 	}
@@ -170,7 +168,7 @@ func (n *Node) takeoverSource(id string) (codexSource, bool) {
 		return codexSource{}, false
 	}
 	if o.desktop && src.path == "" {
-		if _, hasAppRow := codexAppThreadOf(src); !hasAppRow {
+		if _, hasAppRow := codexAppThreadOfIn(src, nil); !hasAppRow {
 			return codexSource{}, false
 		}
 	}
@@ -251,11 +249,7 @@ func (n *Node) canContinueCodex(ctx context.Context) bool {
 }
 
 // The listing is advisory. Preparation and commit both inspect the actual writer and lock again.
-func (n *Node) codexTakeoverRow(id string, src codexSource, m quickMeta, running bool) *proto.CodexTakeover {
-	return n.codexTakeoverRowIn(id, src, m, running, nil)
-}
-
-func (n *Node) codexTakeoverRowIn(id string, src codexSource, m quickMeta, running bool, pass *codexListPass) *proto.CodexTakeover {
+func (n *Node) codexTakeoverRowIn(id string, src codexSource, m quickMeta, running bool, pass *codexRound) *proto.CodexTakeover {
 	o := codexThreadOriginIn(src, pass)
 	if (!o.cli && !o.desktop && !o.interactive()) || o.exec || o.sub || o.parent != "" || o.guardian {
 		return nil
@@ -269,18 +263,18 @@ func (n *Node) codexTakeoverRowIn(id string, src codexSource, m quickMeta, runni
 			return nil
 		}
 		if src.path == "" {
-			t, ok := codexAppThreadOfIn(src, pass)
-			if !ok || t.Cwd == "" || n.codexAppHistoryPath(src, pass) == "" {
+			t, ok := codexAppThreadOfIn(src, pass.rolloutFacts())
+			if !ok || t.Cwd == "" || n.codexAppHistoryPath(src, pass.rolloutFacts()) == "" {
 				return nil
 			}
 		} else if m.cwd == "" {
-			if rm, ok := metaOfIn(src.home, src.path, pass); !ok || rm.cwd == "" {
+			if rm, ok := metaOfIn(src.home, src.path, pass.rolloutFacts()); !ok || rm.cwd == "" {
 				return nil
 			}
 		}
 	}
 	_, hostErr := n.takeoverHost(context.Background())
-	hasShared := n.codexSharedRemoteIn(src.home, pass) != nil
+	hasShared := n.codexSharedRemoteIn(src.home, pass.rolloutFacts().files()) != nil
 	canResumeTarget := hostErr == nil || hasShared
 	if !canResumeTarget && !n.canContinueCodex(context.Background()) {
 		return nil
@@ -390,9 +384,7 @@ func (n *Node) takeoverWriters(src codexSource) ([]codexWriter, error) {
 		return n.takeovers.writers(src)
 	}
 	// Discovery's shared process snapshot lasts ten seconds, which is unsafe at a writer handoff.
-	procSnapshot.Lock()
-	procSnapshot.at = time.Time{}
-	procSnapshot.Unlock()
+	hostproc.InvalidateProcSnapshot()
 	n.codices.mu.Lock()
 	scan := n.codices.checked
 	n.codices.mu.Unlock()
@@ -441,7 +433,7 @@ func codexDiscoveryFromProcess(p codexProcess) codexdiscovery.Process {
 
 func (n *Node) sharedTakeoverCodex(ctx context.Context, src codexSource) ([]string, error) {
 	socket := filepath.Join(src.home, "app-server-control", "app-server-control.sock")
-	if _, err := codexSocketPath(socket); err != nil {
+	if _, err := codexdaemon.SocketPath(socket); err != nil {
 		dir := n.codexDaemonDir()
 		if dir == "" {
 			return nil, takeoverRefusal("shared_unavailable")
@@ -575,15 +567,15 @@ func (n *Node) codexTakeoverPorts() codextakeover.TakeoverPorts {
 		},
 		Host:              n.takeoverHost,
 		CanContinue:       n.canContinueCodex,
-		SharedRemote:      func(home string) any { return n.codexSharedRemote(home) },
-		HasShared:         func(home string) bool { return n.codexSharedRemote(home) != nil },
+		SharedRemote:      func(home string) any { return n.codexSharedRemoteIn(home, nil) },
+		HasShared:         func(home string) bool { return n.codexSharedRemoteIn(home, nil) != nil },
 		StatMeta:          n.leafStatCwd,
 		AppThread:         n.leafAppThread,
 		RefreshAppHistory: n.refreshCodexAppHistory,
 		AppHistoryPath:    func(src codextakeover.SourceInfo) string { return n.codexAppHistoryPath(nodeSource(src), nil) },
 		Row:               n.leafTakeoverRow,
 		Writers:           n.leafTakeoverWriters,
-		WriterLockHeld:    func(src codextakeover.SourceInfo) bool { return n.codexWriterLockHeld(nodeSource(src)) },
+		WriterLockHeld:    func(src codextakeover.SourceInfo) bool { return n.codexWriterLockHeldIn(nodeSource(src), nil) },
 		LiveCannotQuit:    n.codexLiveCannotQuit,
 		TurnRunning:       n.leafTurnRunning,
 		RemoteConnecting:  n.codexRemoteConnecting,
@@ -609,7 +601,7 @@ func (n *Node) codexTakeoverPorts() codextakeover.TakeoverPorts {
 		ResumeCodex:     n.leafResumeCodex,
 		AgentPane:       n.leafAgentPane,
 		WaitTakeover:    n.waitCodexTakeover,
-		PutState:        n.leafPutState,
+		RecordTakeover:  n.state.takeOverCodex,
 		SessionFor:      n.leafSessionFor,
 
 		DefaultHome:   func() string { return n.codexHome() },
@@ -641,7 +633,7 @@ func (n *Node) leafStatCwd(path string) (string, error) {
 }
 
 func (n *Node) leafAppThread(src codextakeover.SourceInfo) (string, bool) {
-	t, ok := codexAppThreadOf(nodeSource(src))
+	t, ok := codexAppThreadOfIn(nodeSource(src), nil)
 	return t.Cwd, ok
 }
 
@@ -685,7 +677,7 @@ func (n *Node) leafContinuation(path string) (string, error) {
 
 func (n *Node) leafDesktopConflict(src codextakeover.SourceInfo) bool {
 	s := nodeSource(src)
-	o := readCodexOrigin(s.path)
+	o := readCodexOriginIn(s.path, nil)
 	return o.desktopThread(s, nil) && n.codexDesktopConflict(s, true, nil)
 }
 
@@ -744,10 +736,6 @@ func (n *Node) leafResumeCodex(ctx context.Context, launch any, id string, st co
 func (n *Node) leafAgentPane(id string) (string, bool) {
 	a, ok := n.agent(id)
 	return a.PaneID, ok
-}
-
-func (n *Node) leafPutState(id string, st codextakeover.SessionState) {
-	n.state.put(id, sessionState{Launcher: st.Launcher, Cwd: st.Cwd, Pane: st.Pane})
 }
 
 func (n *Node) leafSessionFor(id string) *proto.Session {

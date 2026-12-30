@@ -4,6 +4,8 @@
 #10613 and follows #7891's package-split rules. S2, S3 and W2 have landed; each other step becomes its own issue and PR
 and lands under section 4's rules. No step changes what a user sees (no UI, setting, default or wire change), so the
 design-principles self-check does not apply.
+*Updated 2026-12-27 (#43790):* D3's gates were measured and hold, and the item record and the book are being moved. The
+"Gates and order" note under section 6 has the figures, and where that work differs from S8, S9, D1 and D4.
 
 **How the numbers were taken**, as of `origin/main` at 287db61638 (2026-11-20), re-checked at 81361c1dd1 and
 13c0e93f6f (2026-11-22):
@@ -40,7 +42,7 @@ The Inbox is the busiest single domain on every side, and most of its changes al
   hook (1045); `assistant/bus.go` the needs-you tell after each handshake (292-298) and the dispatch to `inboxRequest`
   (696); `assistant/tools.go` five names in `toolNames` (38-39) and five `runTool` cases (221-230); `extwire/scopes.go`
   the 31 Inbox scope entries (22-52); `assistant/handler.go` four Inbox methods on `Handler` (99-105), called only from
-  `assistant/inbox_bus.go`.
+  `assistant/inbox_hub.go`.
 - **Ten files outside the Inbox core** (`inbox*.go` less the task bridge's files) **reach its in-memory state**
   (`inboxBook`, `s.inbox`). Five write no item: `assistant/context.go` (`followingInboxItems`, 529-532),
   `assistant/tasks_draft_decisions.go` (88-89, 111-118), `assistant/service.go` (350), and through `b := &s.inbox`
@@ -97,7 +99,7 @@ a communication center. "Inbox" is the user-facing Inbox, not #7563's durable in
   AppInbox calls. No step moves their code, so `docs/design/proposals/inbox-sources-migration.md` ("Order") goes on as
   designed: the issues of P1-P5, M1 and M2 are closed; M3 (Lark) and M4 (mail) remain.
 - **The hub**, which no step changes. It relays the routes, merges, pages and localizes lists, merges deltas, caches
-  answers, and keeps reply and hand-off receipts and the roster's needs-you count. `hub/bus_forward.go` picks Inbox
+  answers, and keeps reply and hand-off receipts and the roster's needs-you count. `hub/bus_broadcast.go` picks Inbox
   answers by path (`strings.HasPrefix(r.URL.Path, "/api/v1/inbox")` at 245, with `/api/v1/translate` beside it);
   comments in `hub/inbox_answers.go`, `hub/inbox_delta.go` and `hub/inbox_forms.go` name it. The answer-only regexes in
   `hub/devicetokens.go` are a security boundary and stay hand-edited.
@@ -328,7 +330,7 @@ repository and the facade; and the client steps wait for the client domain guard
 | S5 | The five tools through the kernel | Medium: 15 open PRs on `assistant/tools.go`; #6539 and #9782 append next to inbox_post (39 and 230), and S5 adds one conflicted file to each | after #6539 and #9782 (Windows), with or after the registry stage's tool placement (#7891) |
 | S6 | Inbox scopes in their own extwire file | Low: 4 open PRs on `extwire/scopes.go`, #4512 with three Inbox scopes; the move made no open PR conflict more | now, as one PR with the registry stage's scope step (D7) |
 | S7 | The task bridge renamed; the core calls it through one interface | Medium: #6206 (a draft), #9744, #10808, #10894, #12508 and #12524 (a repair of #9744) edit bridge files, all task-side work | its own hunk gate under X6 (D5) |
-| S8 | The item slice: S8b, the lifecycle core and the stored types' methods; S8a, the stored item as a record in the core's adapter | High: `assistant/inbox.go` has 5 open PRs (#4512, #9790 with its repairs #10580 and #10587, #12508); 12 open PRs touch non-test `inbox*.go`, 11 of them with heads from the last 7 days; the text move broke 7 open PRs (51e333fc90). Rollback: later steps first | under D3's gates, S8b first and S8a after it (Windows) |
+| S8 | The item slice: S8b, the lifecycle core and the stored types' methods; S8a, the stored item as a record in the core's adapter | High: assistant/inbox.go has 5 open PRs (#4512, #9790 with its repairs #10580 and #10587, #12508); 12 open PRs touch non-test `inbox*.go`, 11 of them with heads from the last 7 days; the text move broke 7 open PRs (51e333fc90). Rollback: later steps first | under D3's gates, S8b first and S8a after it (Windows) |
 | S9 | The stateful module | Very high: every open server Inbox PR, and 124 test files rewritten. Rollback: before later PRs add files to the package | not planned; only if every D3 gate passes |
 | W1 | Web feature folder, starting with the section bar | None: the moved files and the edited lines have no open PR; `web/src/startup-preload.ts` (16 open PRs) and the startup namespaces (26) are untouched | after the client domain guard (section 3.3; D8a, Windows) |
 | W2 | Non-Inbox helpers leave `lib/inbox.ts` | Low: its open PRs miss the moved ranges | landed (#11538) |
@@ -380,7 +382,7 @@ repository and the facade; and the client steps wait for the client domain guard
   open PRs add: `inbox_replay` (#6539), `message_send` (#9782, described there, staying in `toolNames` at S5) and
   #4512's three scopes. Two open PRs add files that reach the book, allowed apart with their counts until they land or
   close: `outbound_messages.go` (#9782, a reader) and `tasks_inbox_existing.go` (#9744, the bridge's). In
-  `server/internal/assistant/inbox_listed_keys_test.go`, `TestListedKeys` fills every exported field by reflection and
+  `server/internal/assistant/inboxread/integration/inbox_listed_keys_test.go`, `TestListedKeys` fills every exported field by reflection and
   pins the 43 key paths `listed()` leaves out, with `tier_was` (#4512) and `reply_approval` (#9790, #10580, #10587)
   added ahead of their PRs. `inbox_every_block` follows `inbox_list` in `spec/fixtures/wire/inbox.json`, whose bytes
   stay unchanged, and Android's `WireFixturesTest` decodes it. Deferred: the agreement test with `hub/devicetokens.go`,
@@ -390,7 +392,7 @@ repository and the facade; and the client steps wait for the client domain guard
 
 ### S3. Seams in quiet files
 - **Change:** pure moves in package assistant, in files no open PR touches. `clipRunesTo`
-  (`assistant/inbox_merge.go:50`, also used by the urgent-call files) and `cardLocks` (`assistant/inbox_bus.go:144`,
+  (`assistant/inbox_merge.go:50`, also used by the urgent-call files) and `cardLocks` (`assistant/inbox_hub.go`,
   also used by `assistant/tasks.go`) move to neutral files. The Inbox half of `assistant/extension_context.go`
   (`inboxExtensionCache`, `inboxExtensionContext`) moves to an inbox-prefixed file; `projectExtensionContext` stays for
   `assistant/todo_outcome.go:542`. `assistant/tasks_draft_decisions.go` reads the book through the first two Reader
@@ -492,7 +494,7 @@ Every part waits for D3's gates, in this order.
   the item's id, a sealed state (open; done with its time and actor; filed with its folder), commands and events, and a
   Decide that returns the next item with its events. Go cannot define methods on an alias of a non-local type, so
   package assistant could not keep calling the stored types' methods after a move, and they leave first: InboxItem's 11
-  (open, tiered, listed, Listed, arrived, arrivedAfter and done in `assistant/inbox.go`; status and handled in
+  (open, tiered, listed, Listed, arrived, arrivedAfter and done in assistant/inbox.go; status and handled in
   `assistant/inbox_events.go`; unfiled in `assistant/inbox_folders.go`; nowKey in `assistant/inbox_follow.go`), and
   those of `InboxAgent` and `InboxMail`, become core behaviour or application functions, one file per PR when its file
   is quiet (X6).
@@ -731,6 +733,35 @@ history. Each row is what the plan now does; sections 3 and 4 carry the details.
 | D12 | **Inbox wire generation is not reopened**; #9117's decision stands, on the conditions below |
 | Windows | S1 once #12899's domain rules land, then S4 in the same shape once agentref, the shared session identity that follows them, does, with no window and no wait for the registry stage. S6 and A1 now. W1, I1 and A2 once the client domain guard lands (section 3.3), and A4 after A2, that guard and #13024. S5 keeps its gate on #6539 and #9782. S8 under D3's gates, S8b first and S8a after it. Every push runs X6's measures (section 4). *Revised 2026-11-22 in #10613:* S1 and S4 wait for the domain rules and agentref they are written to, W1, I1 and A2 for the client domain guard, A4 also for #13024, and S8's order |
 | X6 | **Landing beside open PRs** is section 4's rule, for every pure-move or seam step here (and the registry stage's): merge-tree and a merged `go vet` per open PR head, activity by head commit age; a failing line stays and moves in a follow-up |
+
+**Gates and order, 2026-12-27 (#43790).** The rows above stay as decided; this is what was measured and what changes.
+
+- **G1** holds: adopted on 2026-12-04 (#22548).
+- **G3** holds. A throwaway prototype moved the item record and then the book (items, lock, load, save, rollback,
+  collection batch and filing) into packages under `assistant/inbox`. `scripts/check-fast.sh` after the same one-line
+  edit of the rollback, three alternating runs each after one to warm the caches, took 1,184, 1,206 and 1,314 s on main
+  and 387, 366 and 369 s on the prototype: medians of 1,206 and 369 s, 0.31 of main's against the limit of a third.
+  check-fast runs its checks side by side, so the prototype's time is that of the repository-wide guards (about 360 s),
+  with `go vet` at about 285 s and the Inbox package's own checks at a few seconds. Tests that move into the package
+  do not change the result while they take less time than the guards; slower guards would.
+- **G4** holds, at its limit: 3 open PRs with heads from the last 7 days touch non-test `inbox*.go` (#39756, #42637,
+  #40383). The moves are made by type-checked scripts that can be replayed on another base.
+- **Not verified by the prototype:** it ran without a database, and its lock order was not checked under the race
+  detector. 1,958 Inbox tests (4,708 with their subtests) gave the same results on both sides. The PR that moves the
+  book has to run with both.
+- **Order (changes D4):** the stored types move together with their methods and the helpers these need, in one scripted
+  step, instead of the methods leaving first. D4's concern was that the methods could not follow; they need nothing of
+  the Service or the book, so they can. The two that do need more became functions of the root.
+- **Package (changes D1 and S8a for the record):** the record is `assistant/inbox/record`, declared
+  `//persona:layer application`, with its types under the names they had. inbox/item stays reserved for the lifecycle
+  core of S8b, which this work neither needs nor rules out.
+- **Aliases:** aliases_inbox.go in the root held the same-name aliases as D4 says, until the last of #43790's steps
+  replaced each use with the record's own name.
+- **The book** (S9's state) is `assistant/inbox/ledger` since step 2 of #43790, moved by a replayable script and checked
+  with Postgres and the race detector. Since the last of #43790's steps nothing outside it holds its items: the sources
+  (`inbox/source`), the models' answers (`inbox/assist`) and the tasks (`task/inboxlink`) change them in steps of it.
+- **S9** is taken in #43790's steps: the book, then user actions and rules, sending, sources, triage, suggestions and the
+  task bridge. One item stays one record with one owner.
 
 **D12 in detail.** #9117 ended Inbox wire generation, and nothing in this plan depends on it. Since #9117 the generator
 (`scripts/gen/extension_schema.py`, its `schema/wire/` channel) writes Go into assistantwire

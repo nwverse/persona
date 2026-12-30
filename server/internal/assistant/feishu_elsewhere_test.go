@@ -13,6 +13,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance/acceptancetest"
 	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/db"
@@ -98,7 +100,7 @@ func TestElsewhereOpensATopicAndATodo(t *testing.T) {
 		if h.machine != "server" || h.session != "mask" || !strings.Contains(h.text, "修登录崩溃") || !strings.Contains(h.text, todo.ID) {
 			t.Fatalf("handed over %+v", h)
 		}
-		runs := e.s.channelRuns(channel.Feishu)
+		runs := e.s.channels().Runs(channel.Feishu)
 		if len(runs) != 1 || runs[0].ReplyTo != "om_root1" || runs[0].Ext["chat"] != askHome || runs[0].Ext["thread"] != "omt_home" {
 			t.Fatalf("runs %+v", runs)
 		}
@@ -318,7 +320,7 @@ func TestElsewhereWithNoHomeGroupIsTakenInThePrivateChat(t *testing.T) {
 		if h.machine != "server" || h.session != "mask" || !strings.Contains(h.text, "修登录崩溃") || !strings.Contains(h.text, todo.ID) || !strings.Contains(h.text, "没有绑话题") {
 			t.Fatalf("handed over %+v", h)
 		}
-		runs := e.s.channelRuns(channel.Feishu)
+		runs := e.s.channels().Runs(channel.Feishu)
 		if len(runs) != 1 || runs[0].ReplyTo != "om_dm1" || runs[0].Ext["chat"] != "" || runs[0].Ext["thread"] != "" {
 			t.Fatalf("runs %+v", runs)
 		}
@@ -704,13 +706,7 @@ func TestSourceReportWhenAccepted(t *testing.T) {
 			t.Fatal("not applied")
 		}
 		s := e.s
-		s.accept.mu.Lock()
-		s.loadAcceptLocked(ctx)
-		if s.accept.asks == nil {
-			s.accept.asks = map[string]*acceptAsk{}
-		}
-		s.accept.asks[id] = &acceptAsk{MessageID: "om_card", Messages: []string{"om_card"}, AskedAt: time.Now()}
-		s.accept.mu.Unlock()
+		acceptancetest.Put(s.accept, id, acceptance.Ask{MessageID: "om_card", Messages: []string{"om_card"}, AskedAt: time.Now()})
 		if !s.accepted(ctx, id, "om_card") {
 			t.Fatal("not accepted")
 		}

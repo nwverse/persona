@@ -13,7 +13,25 @@ import (
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/lazyre"
 )
+
+// outboundAnnotationCodePattern bounds a provider annotation code to the
+// machine-safe character set the card pipeline accepts (matching the schema).
+var outboundAnnotationCodePattern = lazyre.New(`^[A-Za-z0-9._:-]+$`)
+
+// outboundHintSurface maps a neutral card hint to the only outbound surface
+// that may declare it.
+func outboundHintSurface(hint string) (string, bool) {
+	switch hint {
+	case "missing_decision_ask", "dialect_residual":
+		return string(wire.OutboundSurfaceMessage), true
+	case "referenced_doc_stale":
+		return string(wire.OutboundSurfaceDocument), true
+	default:
+		return "", false
+	}
+}
 
 // Validate checks everything a manifest can be checked for on its own (docs/plans/plan-extensions.md "Key decisions"). What depends on
 // the hub (the platform's command, engines, ids other plugins use) is the registry's.
@@ -105,6 +123,9 @@ func (m *Manifest) validate(installed bool) error {
 		if (u.Prepare || u.HealthCheck) && !m.Runtime.SpeaksRPC() {
 			bad("upgrade.prepare and upgrade.health_check need a runtime that speaks the protocol")
 		}
+		if u.WriterDrain && !m.Runtime.SpeaksRPC() && !m.Node.SpeaksRPC() {
+			bad("upgrade.writer_drain needs a runtime that speaks the protocol")
+		}
 	}
 	for _, name := range sortedKeys(m.Contributes) {
 		p, known := Points[name]
@@ -139,6 +160,37 @@ func (m *Manifest) validate(installed bool) error {
 				bad("contributes.%s: %q twice", name, id)
 			}
 			seen[id] = true
+		}
+		if name == "outbound" {
+			var outbound []wire.OutboundItem
+			if err := json.Unmarshal(m.Contributes[name], &outbound); err != nil {
+				bad("contributes.%s: %v", name, err)
+			} else {
+				seenHints := map[string]bool{}
+				for index, item := range outbound {
+					for _, declared := range item.AnnotationHints {
+						if n := utf8.RuneCountInString(declared.Code); n < 1 || n > 64 ||
+							!outboundAnnotationCodePattern.MatchString(declared.Code) {
+							bad("contributes.outbound[%d].annotation_hints code %q: 1-64 chars of A-Za-z0-9._:-", index, declared.Code)
+							continue
+						}
+						surface, ok := outboundHintSurface(declared.Hint)
+						if !ok {
+							bad("contributes.outbound[%d].annotation_hints hint %q: must be missing_decision_ask, dialect_residual or referenced_doc_stale", index, declared.Hint)
+							continue
+						}
+						if !slices.Contains(item.Surfaces, surface) {
+							bad("contributes.outbound[%d].annotation_hints %q: %q hint requires the %s surface", index, declared.Code, declared.Hint, surface)
+							continue
+						}
+						key := surface + "\x00" + declared.Code
+						if seenHints[key] {
+							bad("contributes.outbound: annotation code %q is declared twice for the %s surface", declared.Code, surface)
+						}
+						seenHints[key] = true
+					}
+				}
+			}
 		}
 		if p.NeedsRPC && !m.Runtime.SpeaksRPC() && (name != "ui" || !m.hasOnlyStaticUI()) {
 			bad("contributes.%s needs a runtime that speaks the protocol", name)
@@ -213,6 +265,26 @@ func (m *Manifest) validate(installed bool) error {
 						bad("contributes.repository_providers: the host %q is in both %s and %s", h, other, it.ID)
 					}
 					claimed[h] = it.ID
+				}
+			}
+			if err := checkReservedRepositoryHosts(m, true); err != nil {
+				bad("contributes.%v", err)
+			}
+			for _, err := range m.checkRepositoryHostSettings() {
+				bad("contributes.%v", err)
+			}
+		}
+		if name == "deployment_verifiers" {
+			// One (environment, repository) or (environment, host) pair is one verifier's, within a manifest as
+			// across extensions (claimClashes).
+			claimed := map[string]string{}
+			for _, it := range m.DeploymentVerifiers() {
+				cid := string(it.ID)
+				for _, scope := range deploymentVerifierScopeKeys(it) {
+					if other, ok := claimed[scope]; ok && other != cid {
+						bad("contributes.deployment_verifiers: scope %q is in both %s and %s", formatDeploymentScope(scope), other, cid)
+					}
+					claimed[scope] = cid
 				}
 			}
 		}
@@ -467,11 +539,6 @@ func (r *NodeRuntime) validate(m *Manifest) []error {
 		if !hostPattern.MatchString(h) || len(h) > 253 {
 			bad("node.permissions.network: %q is not a host name (lowercase, no scheme, port or path; *. allowed first)", h)
 		}
-	}
-	// agent_runtimes hands the program a relay to the machine's runtime socket, so it must be a real packaged program
-	// with a per-platform command the node can start; a built-in or commandless node cannot own that relay.
-	if r.Permissions.AgentRuntimes && (r.Builtin() || len(r.Command.ByPlatform) == 0) {
-		bad("node.permissions.agent_runtimes: requires a legal node.command with one program per platform (not builtin)")
 	}
 	f := m.NodeMachines()
 	switch {

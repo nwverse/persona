@@ -3,11 +3,12 @@ package lark
 import (
 	"context"
 	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"strconv"
 	"time"
 
+	"github.com/nwverse/persona/server/extensions/lark/botcodec"
+	"github.com/nwverse/persona/server/extensions/lark/formats"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/channel"
@@ -17,10 +18,9 @@ import (
 
 // ---- the turn, as it looks in Feishu ----
 
-// feishuSink is the Feishu bot as the pipeline's sink: a progress card replying to the message after a few seconds,
-// rewritten every few, the answer written into it (or cards of their own when long), and the message's reaction going
-// from OnIt to DONE. With cot_answer on, a turn whose agent message is allowed writes its answer into that message and
-// sends no card, falling back to these cards when the message cannot carry it (#16847).
+// feishuSink renders a turn in Feishu: progress card (suppressed while native CoT carries the process, falling back
+// past cot_unified_grace, on refusal/failure, or on checking), full Card 2.0 final answer (or in-CoT with cot_answer),
+// and OnIt->DONE reactions (#16847, #39071).
 type feishuSink struct{ s core }
 
 // progressIdle: the card's elapsed time moves every few seconds, new steps or not: a long turn must not look stuck.
@@ -52,23 +52,18 @@ func (f feishuSink) cotWorked(ctx context.Context, r *channel.Run, scope int) bo
 	return false
 }
 
-// holdsCard is unified mode holding the progress card back: none has been posted, the agent message is not off,
-// and it is open already or the turn is still inside the grace. w is nil before the first snapshot. Past the grace a
-// turn with no process gets its card.
-func (f feishuSink) holdsCard(r *channel.Run, w *cotWorker, took time.Duration) bool {
-	if r.Ext["card"] != "" {
+// holdsCard holds the progress card back while native CoT carries (or is opening for) the turn (#16847, #39071).
+func (f feishuSink) holdsCard(ctx context.Context, r *channel.Run, scope int, w *cotWorker, took time.Duration) bool {
+	if f.s.runExt(r, "card") != "" {
 		return false
 	}
+	var open, off bool
 	if w != nil {
-		open, off := w.state()
-		if off {
-			return false
-		}
-		if open {
-			return true
-		}
+		open, off = w.state()
+	} else {
+		open, off = f.s.runExt(r, "cot") != "", f.s.runExt(r, "cot_off") != ""
 	}
-	return took < f.s.timing("cot_unified_grace")
+	return !off && (open || f.cotAllowed(ctx, scope) && took < f.s.timing("cot_unified_grace"))
 }
 
 // When Feishu says the card is updated too often, updates stop for 5 s, then 10, 20, at most 30; the answer is not
@@ -89,7 +84,7 @@ func (f feishuSink) progress(ctx context.Context, r *channel.Run, took time.Dura
 		return
 	}
 	v := s.h.RunProgress(r)
-	scope := s.cotScope(r)
+	scope := cotScope(s.runExts(r, readChatKey, "chat"))
 	switch {
 	case v.Waiting == "checking":
 		// This notice must also reach a chat using an agent message for progress.
@@ -98,19 +93,22 @@ func (f feishuSink) progress(ctx context.Context, r *channel.Run, took time.Dura
 		// progress tick holds across this call, so queuing first would keep that tick, and the next one's card,
 		// waiting on the native API. The queue itself only replaces a snapshot.
 		defer func() { f.cotQueue(r, nil) }()
-		if f.cotUnified(ctx, scope) && f.holdsCard(r, f.nativeWorker(r), took) {
-			return // unified mode: no progress card while the agent message carries the turn
+		if f.holdsCard(ctx, r, scope, f.nativeWorker(r), took) {
+			return // no redundant progress card while the agent message carries (or is opening for) the turn
 		}
 	case f.cotProgressNow(ctx, r):
+		return
+	}
+	prog := s.live(r.ID)
+	if prog == nil {
+		prog = &runLive{} // a run not followed any more: nothing to remember
+	}
+	if prog.progressNonCard {
 		return
 	}
 	c := progressCard(s.botLang(ctx), r.Label, took, steps, live, v)
 	if v.Waiting == "checking" {
 		c.AppendToLinks(s.openButton(ctx, r.MachineID, r.SessionID))
-	}
-	prog := s.live(r.ID)
-	if prog == nil {
-		prog = &runLive{} // a run not followed any more: nothing to remember
 	}
 	sum := sha256.Sum256([]byte(c.JSON()))
 	if card := s.runExt(r, "card"); card != "" {
@@ -123,23 +121,42 @@ func (f feishuSink) progress(ctx context.Context, r *channel.Run, took time.Dura
 		if sum == prog.sentCard {
 			return // nothing new
 		}
-		if f.kitProgress(ctx, r, prog, c) { // a card entity: written into, its words streamed (stream.go)
-			prog.sentCard = sum
-			return
-		}
 		if now.Before(prog.quietUntil) {
 			return // Feishu asked us to slow down: a later tick sends the latest
+		}
+		if f.kitProgress(ctx, r, prog, c) { // a card entity: written into, its words streamed (stream.go)
+			if !now.Before(prog.quietUntil) {
+				prog.sentCard = sum
+				prog.notCardReplacements = 0
+			}
+			return
+		}
+		if ctx.Err() != nil {
+			return
 		}
 		err := s.botUpdateCard(ctx, card, c)
 		switch {
 		case err == nil:
-			prog.sentCard, prog.backoff = sum, 0
+			prog.sentCard, prog.backoff, prog.notCardReplacements = sum, 0, 0
 		case botcard.RateLimited(err):
 			prog.backoff = min(max(2*prog.backoff, cardBackoffFirst), cardBackoffMost)
 			prog.quietUntil = now.Add(prog.backoff)
 			s.logf("bots: progress update: %v; quiet for %s", err, prog.backoff)
-		case botcard.MessageGone(err):
-			// Withdrawn or deleted: the next tick posts a new card, and the answer does not go into this one.
+		case botcard.NotCard(err):
+			// Non-card fallback (e.g. a downgraded rich-text/plain-text message): clear r.Ext["card"] so
+			// answer() replies cleanly, allow at most one replacement attempt in case of a one-off downgrade,
+			// then suppress further progress cards for the remainder of the turn.
+			s.forgetProgressCard(r, prog)
+			if prog.notCardReplacements < 1 {
+				prog.notCardReplacements++
+				s.logf("bots: progress card is not a card: %v; allowing one replacement", err)
+			} else {
+				prog.progressNonCard = true
+				s.logf("bots: progress card repeatedly not a card: %v; suppressing progress cards for this turn", err)
+			}
+		case botcard.MessageGone(err) || botcodec.CardUpdateUneditableCode(kitErrCode(err)):
+			// Withdrawn, deleted, or past its edit window: the next tick posts a new card,
+			// and the answer does not go into this one.
 			s.forgetProgressCard(r, prog)
 			s.logf("bots: progress card gone: %v", err)
 		default:
@@ -147,14 +164,19 @@ func (f feishuSink) progress(ctx context.Context, r *channel.Run, took time.Dura
 		}
 		return
 	}
-	to := runTo(s.runExts(r, "chat", "thread"))
-	mid, err, kit := f.kitPost(ctx, r, prog, c, to)
-	if !kit {
+	ext := s.runExts(r, "chat", "thread")
+	to := runTo(ext)
+	mid, _, err := s.postTopicAnchor(ctx, to, ext["thread"], r.ReplyTo, "", func(dst feishuTarget, anchor, _ string, retried bool) (string, error) {
+		if !retried {
+			if m, e, kit := f.kitPost(ctx, r, prog, c, dst); kit {
+				return m, e
+			}
+		}
 		// A card sent as a message has no entity, even one an earlier card of the run had (forgetProgressCard).
 		s.setRunExt(r, "card_id", "")
 		prog.kit = nil
-		mid, err = s.botPostTo(ctx, to, r.ReplyTo, c, "", "")
-	}
+		return s.botPostTo(ctx, dst, anchor, c, "", "")
+	})
 	if err != nil {
 		s.logf("bots: progress card: %v", err)
 		return
@@ -259,14 +281,19 @@ func (f feishuSink) answer(ctx context.Context, r *channel.Run, answer, note str
 	native := false
 	var worker *cotWorker
 	var repair *cotFallback
-	scope := s.cotScope(r)
+	scope := cotScope(s.runExts(r, readChatKey, "chat"))
 	read := readRun(r.Ext)
 	images := botcard.FeishuDiagramImageUploaderForOwnerDM(s.h.Call, r.Ext, read)
+	var answerImgs botcard.AnswerImageResolver
+	if !read {
+		allowLocal := r.Ext["chat"] == "" && r.Ext["thread"] == "" && r.TargetKind != targetAgent
+		answerImgs = s.answerImageResolver(r.MachineID, allowLocal)
+	}
 	card := r.Ext["card"]
 	fin := &cotFinal{end: end}
 	worked := f.cotWorked(ctx, r, scope)
 	if worked && end == channel.EndDone && !quiet && !read && card == "" && f.cotUnified(ctx, scope) {
-		if plain := answerCards(ctx, l, s.linkNamer(ctx), answer, false, nil, foot, botcard.PVactScopeFor(s.h.PVactKey(ctx), botTargetOf(r), r.Ext, read), images); len(plain) == 1 && plain[0].fallback != "" {
+		if plain := answerCardsWithImages(ctx, l, s.linkNamer(ctx), answer, false, nil, foot, botcard.PVactScopeFor(s.h.PVactKey(ctx), botTargetOf(r), r.Ext, read), images, answerImgs); len(plain) == 1 && plain[0].fallback != "" && !plain[0].card.HasImages() {
 			fin.answer = plain[0].fallback // answerCards already appends the foot tail; do not add foot twice in unified mode
 		}
 	}
@@ -318,10 +345,10 @@ func (f feishuSink) answer(ctx context.Context, r *channel.Run, answer, note str
 	if newCard {
 		answerSteps = nil // they go into the folded progress card
 	}
-	cards := answerCards(ctx, l, s.linkNamer(ctx), answer, quiet, answerSteps, foot, botcard.PVactScopeFor(s.h.PVactKey(ctx), botTargetOf(r), r.Ext, read), images)
+	cards := answerCardsWithImages(ctx, l, s.linkNamer(ctx), answer, quiet, answerSteps, foot, botcard.PVactScopeFor(s.h.PVactKey(ctx), botTargetOf(r), r.Ext, read), images, answerImgs)
 	var fallbackCards []botAnswerCard
 	if worker != nil && native && !read {
-		fallbackCards = answerCards(ctx, l, s.linkNamer(ctx), answer, quiet, all, foot, botcard.PVactScopeFor(s.h.PVactKey(ctx), botTargetOf(r), r.Ext, read), images)
+		fallbackCards = answerCardsWithImages(ctx, l, s.linkNamer(ctx), answer, quiet, all, foot, botcard.PVactScopeFor(s.h.PVactKey(ctx), botTargetOf(r), r.Ext, read), images, answerImgs)
 	}
 	if quiet {
 		c := botcard.NewCard("", "", foot)
@@ -348,10 +375,20 @@ func (f feishuSink) answer(ctx context.Context, r *channel.Run, answer, note str
 	if strictTopic {
 		to.NoDetour = true
 	}
+	threadID, replyTo := r.Ext["thread"], r.ReplyTo
+	postCard := func(c *botcard.Card, fallback, key string) (string, error) {
+		mid, used, err := s.postTopicAnchor(ctx, to, threadID, replyTo, key, func(dst feishuTarget, anchor, uuid string, _ bool) (string, error) {
+			return s.botPostTo(ctx, dst, anchor, c, fallback, uuid)
+		})
+		if err == nil && used != "" {
+			replyTo = used
+		}
+		return mid, err
+	}
 	var missing []int // the pieces that did not get out (1-based): said at the end, not sent again
 	defer func() {
 		if len(missing) > 0 {
-			s.botNoteTo(ctx, to, r.ReplyTo, missingPiecesNote(l, missing))
+			s.botNoteTo(ctx, to, replyTo, missingPiecesNote(l, missing))
 		}
 	}()
 	for i, ac := range cards {
@@ -367,6 +404,9 @@ func (f feishuSink) answer(ctx context.Context, r *channel.Run, answer, note str
 			if fallback != nil {
 				fallback.AppendToLinks(s.openButton(ctx, r.MachineID, r.SessionID))
 			}
+		}
+		if i == len(cards)-1 && !quiet {
+			s.addRefusalChoices(ctx, l, r, end, c, fallback)
 		}
 		if i == 0 {
 			endHeader(l, c, end)
@@ -392,7 +432,7 @@ func (f feishuSink) answer(ctx context.Context, r *channel.Run, answer, note str
 			}
 			if post {
 				var mid string
-				mid, err = s.botPostTo(ctx, to, r.ReplyTo, c, foot, endKey(r.ID))
+				mid, err = postCard(c, foot, endKey(r.ID))
 				if err == nil {
 					quietMessage = mid
 				}
@@ -401,7 +441,7 @@ func (f feishuSink) answer(ctx context.Context, r *channel.Run, answer, note str
 				}
 			}
 			if err != nil {
-				if s.unreachable(err) {
+				if s.h.Unreachable(err) {
 					return err // nothing went out: the ending is tried again later, under the same key
 				}
 				s.logf("bots: the run's quiet ending: %v", err)
@@ -419,7 +459,7 @@ func (f feishuSink) answer(ctx context.Context, r *channel.Run, answer, note str
 		cardRateLimited := false
 		if i == 0 && newCard {
 			// Under a key of the progress card's: a retry after an unreachable failure lands once.
-			if mid, err = s.botPostTo(ctx, to, r.ReplyTo, c, piece, answerKey(r.ID, card)); err == nil {
+			if mid, err = postCard(c, piece, answerKey(r.ID, card)); err == nil {
 				answerPostedNew = true
 				cardUpdated = true
 				if worker != nil && native && !read {
@@ -428,7 +468,7 @@ func (f feishuSink) answer(ctx context.Context, r *channel.Run, answer, note str
 				if ferr := s.botUpdateAnswerCard(ctx, card, s.foldedProgressCard(l, steps)); ferr != nil {
 					s.logf("bots: fold the progress card: %v", ferr)
 				}
-			} else if s.unreachable(err) {
+			} else if s.h.Unreachable(err) {
 				delivery.AllRefused = false
 				return err // nothing is confirmed: the whole answer is tried again later, under the same key
 			} else {
@@ -455,11 +495,11 @@ func (f feishuSink) answer(ctx context.Context, r *channel.Run, answer, note str
 				// its own turn, so a retry after an unreachable failure lands once in the group (#11987).
 				key = readAnswerKey(r.ID, r.WaitFrom(), i)
 			}
-			mid, err = s.botPostTo(ctx, to, r.ReplyTo, c, piece, key)
+			mid, err = postCard(c, piece, key)
 		}
 		delivery.AllRefused = delivery.AllRefused && s.h.AnswerDefinitelyRejected(err)
 		if err != nil {
-			if i == 0 && s.unreachable(err) {
+			if i == 0 && s.h.Unreachable(err) {
 				return err // nothing went out: the whole answer is tried again later
 			}
 			s.logf("bots: answer: %v", err)
@@ -510,7 +550,7 @@ func (f feishuSink) holdRead(ctx context.Context, r *channel.Run, cards []botAns
 		list[i], fallbacks[i], keys[i] = ac.card, ac.fallback, readAnswerKey(r.ID, r.WaitFrom(), i)
 	}
 	if err := s.holdRead(ctx, r, list, fallbacks, keys, quiet); err != nil {
-		if s.unreachable(err) || errors.Is(err, errHeldStore) {
+		if s.h.Unreachable(err) || errors.Is(err, errHeldStore) {
 			return err
 		}
 		s.logf("bots: hold a /read's answer: %v", err)
@@ -540,19 +580,35 @@ func (f feishuSink) finishReactions(ctx context.Context, r *channel.Run, final b
 	}
 }
 
-// answerKey is the key a run's answer goes out under as a new card (answer_new_card): one per progress card, as a
-// held run answers each turn under a card of its own. Hashed to fit Feishu's 50-character uuid, as endKey is.
-func answerKey(id, card string) string {
-	sum := sha256.Sum256([]byte("answer:" + id + "\x00" + card))
-	return "ans-" + hex.EncodeToString(sum[:12])
+// postTopicAnchor sends a turn card in a topic with one in-thread fallback when replyTo is unusable,
+// and records successful bot messages as visible anchors for the same topic.
+func (s core) postTopicAnchor(ctx context.Context, to feishuTarget, threadID, replyTo, key string, send func(dst feishuTarget, anchor, uuid string, retried bool) (string, error)) (string, string, error) {
+	if to.ChatID == "" || !to.InThread || to.Read || threadID == "" {
+		mid, err := send(to, replyTo, key, false)
+		return mid, replyTo, err
+	}
+	mid, used, err := formats.RetryTopicAnchor(replyTo, key,
+		func(anchor, uuid string, retried bool) (string, error) {
+			dst := to
+			if retried {
+				dst.InThread, dst.NoDetour = true, true
+			}
+			return send(dst, anchor, uuid, retried)
+		},
+		botcard.ErrorCode,
+		func(bad string) { s.forgetTopicMessage(ctx, to.ChatID, threadID, bad) },
+		func(exclude string) string { return s.nextTopicAnchor(ctx, to.ChatID, threadID, exclude) },
+	)
+	if err == nil && mid != "" {
+		s.rememberTopicMessage(ctx, to.ChatID, threadID, mid)
+	}
+	return mid, used, err
 }
 
-// readAnswerKey is the key piece i of a /read's answer goes out under: the same for every retry of the turn (a retry
-// keeps the run and its wait's start; its footer's elapsed time changes, so the hub's key from the card's words would
-// not), another for each piece and for a held run's later turn. Hashed to fit Feishu's 50-character uuid.
+func answerKey(id, card string) string { return formats.FeishuHashedKey("ans-", "answer", id, card) }
+
 func readAnswerKey(id string, turn time.Time, i int) string {
-	sum := sha256.Sum256([]byte("read:" + id + "\x00" + strconv.FormatInt(turn.UnixNano(), 10) + "\x00" + strconv.Itoa(i)))
-	return "rd-" + hex.EncodeToString(sum[:12])
+	return formats.FeishuHashedKey("rd-", "read", id, strconv.FormatInt(turn.UnixNano(), 10), strconv.Itoa(i))
 }
 
 // foldedProgressCard is what a progress card becomes once its answer went out as a new card: the process, folded,
@@ -575,12 +631,7 @@ func (s core) closedProgressCard(l i18n.Lang, steps []string, foot string, end c
 	return c.Note(note).Note(foot)
 }
 
-// endKey is the key a run's quiet ending goes out under when it is posted as a card of its own: a retry after an
-// unreachable failure lands once. Feishu caps a uuid at 50 characters, so it is hashed like the nudge's.
-func endKey(id string) string {
-	sum := sha256.Sum256([]byte("end:" + id))
-	return "end-" + hex.EncodeToString(sum[:12])
-}
+func endKey(id string) string { return formats.FeishuHashedKey("end-", "end", id) }
 
 // botUpdateAnswerCard writes the answer into the progress card. Feishu refusing the update for being too often is
 // waited out once: the run is over, so no later update writes that card again, and the owner would keep a card that

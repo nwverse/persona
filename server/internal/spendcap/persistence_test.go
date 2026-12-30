@@ -8,6 +8,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/aiwire"
@@ -48,6 +49,15 @@ func (m *memWindowStore) LoadSpendCapWindow(_ context.Context, w string, start t
 	defer m.mu.Unlock()
 	u, ok := m.rows[m.key(w, start)]
 	return u, time.Now().UTC(), ok, nil
+}
+
+func (m *memWindowStore) UpsertSpendCapWindows(ctx context.Context, windows []assistantwire.SpendingCapWindowUsage, _ int64) error {
+	for _, u := range windows {
+		if err := m.UpsertSpendCapWindow(ctx, u); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (m *memWindowStore) UpsertSpendCapWindow(_ context.Context, u assistantwire.SpendingCapWindowUsage) error {
@@ -884,4 +894,213 @@ func TestSpendCapTrailingDebounceAndShutdownFlush(t *testing.T) {
 			t.Fatalf("expected >= 2 upsert attempts across retry, got %d", got)
 		}
 	})
+}
+
+func TestInflightCallCapSaturationDoesNotLatchFalseBreach(t *testing.T) {
+	t.Parallel()
+
+	clk := &fakeClock{now: time.Date(2026, 12, 20, 14, 0, 0, 0, time.UTC)}
+	ws := &memWindowStore{}
+	var noticeMu sync.Mutex
+	var notices []assistantwire.SpendingCapNotice
+
+	lim := spendcap.New(
+		spendcap.WithClock(clk.Now),
+		spendcap.WithWindowStore(ws),
+		spendcap.WithPersistInterval(10*time.Second),
+		spendcap.WithNotify(func(_ context.Context, n assistantwire.SpendingCapNotice) {
+			noticeMu.Lock()
+			notices = append(notices, n)
+			noticeMu.Unlock()
+		}),
+		spendcap.WithPolicy(assistantwire.SpendingCapPolicy{
+			Enabled: true,
+			Action:  assistantwire.SpendingCapActionStop,
+			Daily:   assistantwire.SpendingCapWindowConfig{MaxCalls: int64Ptr(1)},
+		}),
+	)
+	t.Cleanup(func() { _ = lim.Shutdown(context.Background()) })
+
+	ctx := spendcap.WithCaller(context.Background(), assistantwire.SpendingCapCallerBackground, "worker")
+
+	// Caller 1 reserves the single available call slot.
+	finish1, err := lim.BeginModelCall(ctx, "gpt-5", "model_api")
+	if err != nil {
+		t.Fatalf("caller 1 BeginModelCall = %v, want nil", err)
+	}
+
+	// While Caller 1 is in flight, Caller 2 must still be rejected to prevent overshooting MaxCalls.
+	if _, err := lim.BeginModelCall(ctx, "gpt-5", "model_api"); !spendcap.IsExceeded(err) {
+		t.Fatalf("caller 2 BeginModelCall = %v, want ExceededError", err)
+	}
+
+	// Caller 1 aborts before running (ran=false): no call completed, so the window must not be breached,
+	// no owner alert should have been sent, nothing should be persisted, and the breaker must be closed.
+	finish1("gpt-5", aiwire.Usage{}, false, false)
+
+	noticeMu.Lock()
+	gotNotices := len(notices)
+	noticeMu.Unlock()
+	if gotNotices != 0 {
+		t.Fatalf("tentative in-flight rejection emitted %d owner notices, want 0", gotNotices)
+	}
+	if snap := lim.Snapshot(); snap.Daily.Breached || snap.Daily.OwnerNotified || snap.Daily.Calls != 0 {
+		t.Fatalf("aborted call left stale breach state: %+v", snap.Daily)
+	}
+	if ws.upserts.Load() != 0 {
+		t.Fatalf("tentative in-flight rejection persisted %d times, want 0", ws.upserts.Load())
+	}
+	if bs := lim.BreakerSnapshots(clk.Now()); len(bs) != 1 || bs[0].State() != breakerreg.StateClosed {
+		t.Fatalf("breaker after aborted call = %+v, want StateClosed", bs)
+	}
+
+	// A subsequent call is admitted and actually completes (ran=true), crossing MaxCalls for real.
+	finish2, err := lim.BeginModelCall(ctx, "gpt-5", "model_api")
+	if err != nil {
+		t.Fatalf("caller 3 BeginModelCall = %v, want nil", err)
+	}
+	finish2("gpt-5", aiwire.Usage{InputTokens: 10, OutputTokens: 5}, true, false)
+
+	noticeMu.Lock()
+	finalNotices := append([]assistantwire.SpendingCapNotice(nil), notices...)
+	noticeMu.Unlock()
+	if len(finalNotices) != 1 || finalNotices[0].UsedCalls != 1 {
+		t.Fatalf("notices after real breach = %+v, want 1 notice with UsedCalls=1", finalNotices)
+	}
+	if snap := lim.Snapshot(); !snap.Daily.Breached || !snap.Daily.OwnerNotified || snap.Daily.Calls != 1 {
+		t.Fatalf("snapshot after real breach = %+v, want breached=true notified=true calls=1", snap.Daily)
+	}
+	if bs := lim.BreakerSnapshots(clk.Now()); len(bs) != 1 || bs[0].State() != breakerreg.StateOpen {
+		t.Fatalf("breaker after real breach = %+v, want StateOpen", bs)
+	}
+}
+
+func TestSpendCapBackwardClockPersistenceAndBreakerBounds(t *testing.T) {
+	t.Parallel()
+	clk := &fakeClock{now: time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC)}
+	ws := &memWindowStore{}
+	capCalls := int64(1)
+	lim := spendcap.New(
+		spendcap.WithClock(clk.Now),
+		spendcap.WithWindowStore(ws),
+		spendcap.WithPersistInterval(10*time.Second),
+		spendcap.WithPolicy(assistantwire.SpendingCapPolicy{
+			Enabled: true,
+			Action:  assistantwire.SpendingCapActionWarnOnly,
+			Daily:   assistantwire.SpendingCapWindowConfig{MaxCalls: &capCalls},
+		}),
+	)
+	t.Cleanup(func() { _ = lim.Shutdown(context.Background()) })
+
+	ctx := context.Background()
+	// First call persists immediately (lastPersistAt = 10:00:00) and breaches daily window [00:00, next 00:00).
+	lim.RecordModelCall(ctx, "m1", "api", aiwire.Usage{InputTokens: 10}, false)
+	firstUpserts := ws.upserts.Load()
+	if firstUpserts == 0 {
+		t.Fatal("initial RecordModelCall did not persist")
+	}
+
+	// Querying BreakerSnapshots before periodStart (previous day) must report StateClosed, not an active future breach.
+	prevDay := time.Date(2026, 12, 19, 23, 0, 0, 0, time.UTC)
+	if bs := lim.BreakerSnapshots(prevDay); len(bs) != 1 || bs[0].State() != breakerreg.StateClosed {
+		t.Fatalf("BreakerSnapshots before periodStart = %+v, want StateClosed", bs)
+	}
+
+	// Step wall clock backward by 2 hours within the same day: persistence must NOT stall for 2h+10s.
+	clk.Advance(-2 * time.Hour)
+	lim.RecordModelCall(ctx, "m1", "api", aiwire.Usage{InputTokens: 20}, false)
+	if ws.upserts.Load() <= firstUpserts {
+		t.Fatalf("RecordModelCall after backward clock step did not persist immediately (upserts=%d, prev=%d)", ws.upserts.Load(), firstUpserts)
+	}
+
+	// Verify trailing debounce timer also recovers promptly when TryLock contention schedules it after a backward step.
+	blockUpsert := make(chan struct{})
+	inUpsert := make(chan struct{}, 1)
+	trailingDone := make(chan struct{}, 1)
+	var hitCount atomic.Int32
+	ws.mu.Lock()
+	ws.onUpsert = func(u assistantwire.SpendingCapWindowUsage) {
+		if u.Window != assistantwire.SpendingCapWindowDaily {
+			return
+		}
+		n := hitCount.Add(1)
+		if n == 1 {
+			select {
+			case inUpsert <- struct{}{}:
+			default:
+			}
+			<-blockUpsert
+		} else if n >= 2 && u.InputTokens >= 60 {
+			select {
+			case trailingDone <- struct{}{}:
+			default:
+			}
+		}
+	}
+	ws.mu.Unlock()
+
+	clk.Advance(15 * time.Second)
+	firstDone := make(chan struct{})
+	go func() {
+		defer close(firstDone)
+		lim.RecordModelCall(ctx, "m1", "api", aiwire.Usage{InputTokens: 10}, false)
+	}()
+	select {
+	case <-inUpsert:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for first contended upsert")
+	}
+	// Step wall clock backward before the contended RecordModelCall hits TryLock -> scheduleTrailingPersistLocked.
+	clk.Advance(-time.Hour)
+	lim.RecordModelCall(ctx, "m1", "api", aiwire.Usage{InputTokens: 20}, false)
+	close(blockUpsert)
+	<-firstDone
+
+	select {
+	case <-trailingDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("trailing persist timer stalled after backward wall-clock step")
+	}
+}
+
+func TestSpendCapAdaptiveCheckpoints(t *testing.T) {
+	for _, monthly := range []bool{false, true} {
+		synctest.Test(t, func(t *testing.T) {
+			limit := int64(100)
+			policy := assistantwire.SpendingCapPolicy{Enabled: true}
+			if monthly {
+				policy.Monthly.MaxTokens = &limit
+			} else {
+				policy.Daily.MaxTokens = &limit
+			}
+			st := new(memWindowStore)
+			l := spendcap.New(spendcap.WithWindowStore(st), spendcap.WithPolicy(policy))
+			record := func(tokens int64) { l.RecordAgentUsage(t.Context(), "machine", "model", "agent", tokens, 0, 0, 0, 0) }
+			check := func(after time.Duration, rows int32) {
+				t.Helper()
+				<-time.After(after)
+				synctest.Wait()
+				if got := st.upserts.Load(); got != rows {
+					t.Fatalf("monthly=%v: wrote %d windows, want %d", monthly, got, rows)
+				}
+			}
+			record(1)
+			record(87)
+			check(4999*time.Millisecond, 2)
+			check(time.Millisecond, 4)
+			record(1) // arm the five-second timer
+			check(200*time.Millisecond, 4)
+			record(1) // 90% shortens the pending timer
+			check(799*time.Millisecond, 4)
+			check(time.Millisecond, 6)
+			record(0)
+			check(5*time.Second, 6)
+			record(1)
+			record(1)
+			if err := l.Shutdown(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			check(5*time.Second, 10)
+		})
+	}
 }

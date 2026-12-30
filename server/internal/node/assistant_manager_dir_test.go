@@ -1,3 +1,5 @@
+//go:build !node_shard || node_assistant
+
 package node
 
 import (
@@ -29,9 +31,7 @@ func TestAssistantLaterMessagesKeepManagerDir(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := cliTestBash(t)
-			if err := os.WriteFile(filepath.Join(os.Getenv("HOME"), "bin", "claude"), []byte("#!/bin/sh\n"+managerDirCLI), 0o700); err != nil {
-				t.Fatal(err)
-			}
+			replaceFakeClaude(t, managerDirCLI)
 			n := f.n
 			t.Setenv("PERSONA_HOME", n.dir)
 			if _, err := nodeCall(t, n, "node.configure", map[string]any{"machine_id": "box", "manager_id": tc.manager}); err != nil {
@@ -69,7 +69,7 @@ func TestAssistantLaterMessagesKeepManagerDir(t *testing.T) {
 				if !ok || st.Cwd != dir || st.Origin != tc.origin {
 					t.Fatalf("%s: recorded cwd=%q origin=%q, want %q %q", round, st.Cwd, st.Origin, dir, tc.origin)
 				}
-				if p := f.proc(id); p == nil || p.cwd != dir {
+				if p := f.proc(id); p == nil || p.StartedWith().Cwd != dir {
 					t.Fatalf("%s: process %+v, want it in %s", round, p, dir)
 				}
 				// The row the manager reads: its assistant tools are for a row in its own assistant directory only.

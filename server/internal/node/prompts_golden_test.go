@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude/peer"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -55,11 +56,12 @@ func TestGoldenRuntimeInstructions(t *testing.T) {
 	mem := t.TempDir()
 	_ = os.WriteFile(filepath.Join(mem, "MEMORY.md"), []byte("- [习惯](habits.md) — 回复先给结论\n"), 0o600)
 	clean := func(s string) string { return strings.ReplaceAll(s, mem, "<dir>") }
-	goldenNode(t, "runtime_instructions", clean(n.runtimeInstructions(cwd, mem)))
+	goldenNode(t, "runtime_instructions", clean(n.runtimeInstructionsWithTools(cwd, mem, false)))
+	goldenNode(t, "runtime_instructions.standing", prompts.RenderRuntimeInstructions(prompts.RuntimeInstructions{Dir: "<dir>", Standing: true}))
 	script := filepath.Join(cwd, ".agents", "skills", "example", "scripts", "ex.sh")
 	_ = os.MkdirAll(filepath.Dir(script), 0o755)
 	_ = os.WriteFile(script, []byte("#!/bin/bash\n"), 0o755)
-	goldenNode(t, "runtime_instructions.gate", clean(n.runtimeInstructions(cwd, mem)))
+	goldenNode(t, "runtime_instructions.gate", clean(n.runtimeInstructionsWithTools(cwd, mem, false)))
 }
 
 func TestGoldenLostTasksNotice(t *testing.T) {
@@ -85,7 +87,7 @@ func TestGoldenLostTasksNotice(t *testing.T) {
 // The line the node writes into a Claude session's peer inbox for a message from the phone (claudepeer.go): Claude
 // Code's envelope around agents/peer_message, which says whose the words are.
 func TestGoldenPeerMessage(t *testing.T) {
-	b, err := peerMessage("0d000000-0000-4000-8000-00000000000a", "reply with OK")
+	b, err := peer.Message("0d000000-0000-4000-8000-00000000000a", "reply with OK")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -103,7 +105,7 @@ func TestGoldenPeerMessage(t *testing.T) {
 // What the phone's Stop writes into the peer inbox of a Claude session outside Persona's terminals (claudebg.go
 // interruptOutside): agents/peer_stop as the user's words of a peer message.
 func TestGoldenPeerStop(t *testing.T) {
-	b, err := peerMessageAt("0d000000-0000-4000-8000-00000000000a", prompts.PeerStop(), peerNow, "")
+	b, err := peer.MessageAt("0d000000-0000-4000-8000-00000000000a", prompts.PeerStop(), peerNow, "")
 	if err != nil {
 		t.Fatal(err)
 	}

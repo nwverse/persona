@@ -22,9 +22,8 @@ func TestMessagesApplyReasoningEffortOffByModel(t *testing.T) {
 		wantThinking     any
 		wantOutputConfig any
 	}{
-		// Non-Claude models receive thinking.disabled when "off" reaches ApplyReasoningEffort
-		// (unknown catalog or explicit off support; declared low..max catalogs degrade earlier in
-		// messagesEffortForRequest).
+		// Non-Claude models receive thinking.disabled when "off" reaches ApplyReasoningEffort, whatever levels
+		// their catalog declares (only ModelNoEffort stops it earlier, in messagesEffortForRequest).
 		{name: "gpt-6-astra off", model: "gpt-6-astra", effort: "off", wantThinking: disabled},
 		{name: "gpt-6-astra none", model: "gpt-6-astra", effort: "none", wantThinking: disabled},
 		{name: "gpt-6-astra disabled", model: "gpt-6-astra", effort: "disabled", wantThinking: disabled},
@@ -67,7 +66,7 @@ func TestMessagesApplyReasoningEffortOffByModel(t *testing.T) {
 func TestMessagesEffortRejectionRetryAndCache(t *testing.T) {
 	const unsupportedNone = `{"type":"error","error":{"type":"invalid_request_error","message":"Unsupported value: 'none' is not supported with the 'gpt-6-astra' model. Supported values are: 'low', 'medium', 'high', 'xhigh', and 'max'."}}`
 
-	t.Run("strips thinking on unsupported none 400, succeeds, and remembers for next call", func(t *testing.T) {
+	t.Run("falls back to lowest listed effort on unsupported none 400, succeeds, and remembers for next call", func(t *testing.T) {
 		var requests []map[string]any
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			var body map[string]any
@@ -96,8 +95,8 @@ func TestMessagesEffortRejectionRetryAndCache(t *testing.T) {
 				t.Fatalf("call %d: reply=%+v err=%v", i+1, reply, err)
 			}
 		}
-		// Call 1: attempt 1 with thinking.disabled -> 400, attempt 2 without thinking -> 200.
-		// Call 2: cached rejection -> 1 request without thinking -> 200.
+		// Call 1: attempt 1 with thinking.disabled -> 400 (listing low..max), attempt 2 with effort=low -> 200.
+		// Call 2: cached fallback -> 1 request with effort=low -> 200.
 		if len(requests) != 3 {
 			t.Fatalf("requests = %d, want 3: %v", len(requests), requests)
 		}
@@ -108,8 +107,8 @@ func TestMessagesEffortRejectionRetryAndCache(t *testing.T) {
 			if _, ok := requests[idx]["thinking"]; ok {
 				t.Fatalf("request %d unexpectedly sent thinking: %v", idx+1, requests[idx])
 			}
-			if _, ok := requests[idx]["output_config"]; ok {
-				t.Fatalf("request %d unexpectedly sent output_config: %v", idx+1, requests[idx])
+			if oc, _ := requests[idx]["output_config"].(map[string]any); oc["effort"] != "low" {
+				t.Fatalf("request %d output_config = %v, want effort=low", idx+1, requests[idx]["output_config"])
 			}
 		}
 
@@ -126,6 +125,48 @@ func TestMessagesEffortRejectionRetryAndCache(t *testing.T) {
 		}
 		if oc, _ := requests[3]["output_config"].(map[string]any); oc["effort"] != "high" {
 			t.Fatalf("explicit high effort was suppressed by off-only rejection: %v", requests[3])
+		}
+	})
+
+	t.Run("strips thinking without output_config when rejection lists no supported values", func(t *testing.T) {
+		var requests []map[string]any
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var body map[string]any
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Error(err)
+			}
+			requests = append(requests, body)
+			if body["thinking"] != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = fmt.Fprint(w, `{"type":"error","error":{"type":"invalid_request_error","message":"thinking.type: 'disabled' is not supported"}}`)
+				return
+			}
+			_, _ = fmt.Fprint(w, `{"content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn"}`)
+		}))
+		defer srv.Close()
+
+		client := New(Config{API: "messages", BaseURL: srv.URL, APIKey: "example-key", Model: "claude-haiku-5-5"})
+		for i := range 2 {
+			reply, err := client.Chat(context.Background(), Request{
+				System:          "sys",
+				Messages:        []Message{{Role: RoleUser, Content: "ping"}},
+				MaxTokens:       64,
+				DisableThinking: true,
+			})
+			if err != nil || reply.Text != "ok" {
+				t.Fatalf("call %d: reply=%+v err=%v", i+1, reply, err)
+			}
+		}
+		if len(requests) != 3 {
+			t.Fatalf("requests = %d, want 3: %v", len(requests), requests)
+		}
+		for _, idx := range []int{1, 2} {
+			if _, ok := requests[idx]["thinking"]; ok {
+				t.Fatalf("request %d unexpectedly sent thinking: %v", idx+1, requests[idx])
+			}
+			if _, ok := requests[idx]["output_config"]; ok {
+				t.Fatalf("request %d unexpectedly sent output_config: %v", idx+1, requests[idx])
+			}
 		}
 	})
 
@@ -613,16 +654,16 @@ func TestMessagesEffortForRequestWithModelCapabilities(t *testing.T) {
 		want string
 	}{
 		{
-			name: "non-claude with declared low..max catalog maps DisableThinking to lowest effort",
+			name: "non-claude with declared low..max catalog keeps DisableThinking off",
 			cfg:  Config{Model: "gpt-6-astra", ReasoningEffort: "high", ModelEfforts: []string{"low", "medium", "high", "xhigh", "max"}},
 			req:  Request{DisableThinking: true},
-			want: "low",
+			want: "off",
 		},
 		{
-			name: "non-claude with declared low..max catalog maps ReasoningEffort off to lowest effort",
+			name: "non-claude with declared low..high catalog keeps ReasoningEffort off",
 			cfg:  Config{Model: "acme/chat-v1", ReasoningEffort: "off", ModelEfforts: []string{"low", "medium", "high"}},
 			req:  Request{},
-			want: "low",
+			want: "off",
 		},
 		{
 			name: "non-claude without catalog efforts sends off for DisableThinking",
@@ -709,16 +750,16 @@ func TestMessagesEffortForRequestWithModelCapabilities(t *testing.T) {
 			want: "off",
 		},
 		{
-			name: "non-claude with medium+high catalog picks medium as lowest",
+			name: "non-claude with medium+high catalog keeps off",
 			cfg:  Config{Model: "gpt-6-astra", ModelEfforts: []string{"medium", "high"}},
 			req:  Request{DisableThinking: true},
-			want: "medium",
+			want: "off",
 		},
 		{
-			name: "non-claude with non-messages catalog lacking off omits effort",
+			name: "non-claude with non-messages catalog lacking off keeps off",
 			cfg:  Config{Model: "acme/chat-v1", ModelEfforts: []string{"minimal"}},
 			req:  Request{DisableThinking: true},
-			want: "",
+			want: "off",
 		},
 		{
 			name: "unsupported configured effort dropped when catalog excludes it",
@@ -784,5 +825,109 @@ func TestMessagesGatewayErrorSummaryExcludesPlainBodyAndRedactsSecrets(t *testin
 	// LogReason remains unchanged (never appends error.message).
 	if lr := LogReason(answer(400, string(body))); lr != "ai: HTTP 400 invalid_request_error" {
 		t.Fatalf("LogReason changed: %q", lr)
+	}
+}
+
+func TestTruncatedWithoutTextUsesVisibleAnswer(t *testing.T) {
+	for _, tc := range []struct {
+		text, stop string
+		want       bool
+	}{
+		{"", "max_tokens", true},
+		{" \t\n", "max_tokens", true},
+		{"{", "max_tokens", false},
+		{"", "end_turn", false},
+	} {
+		raw := fmt.Sprintf(`{"stop_reason":%q,"content":[{"type":"thinking","thinking":"partial"},{"type":"text","text":%q}],"usage":{"output_tokens":100,"thinking_tokens":99}}`, tc.stop, tc.text)
+		reply, _, err := readMessage(strings.NewReader(raw))
+		if err != nil || reply.TruncatedWithoutText() != tc.want {
+			t.Errorf("stop %q text %q: %+v, %v", tc.stop, tc.text, reply, err)
+		}
+	}
+}
+
+func TestLowEffortRetryMessagesPayload(t *testing.T) {
+	cfg := Config{API: "messages", Model: "test", ReasoningEffort: "high"}
+	var retry Request
+	if !retry.TryLowEffort(cfg) {
+		t.Fatal("expected low effort retry")
+	}
+	for _, tc := range []struct {
+		req  Request
+		want string
+	}{{Request{}, "high"}, {retry, "low"}, {Request{}, "high"}} {
+		body := map[string]any{}
+		ApplyReasoningEffort(body, cfg.API, cfg.Model, messagesEffortForRequest(cfg, tc.req))
+		if !reflect.DeepEqual(body, map[string]any{"output_config": map[string]any{"effort": tc.want}}) {
+			t.Errorf("wanted only effort %s, got %v", tc.want, body)
+		}
+	}
+}
+
+func TestLowEffortRetryRechecksLeaf(t *testing.T) {
+	var retry Request
+	if !retry.TryLowEffort(Config{Model: "first", ReasoningEffort: "ultra"}) {
+		t.Fatal("ultra should allow a low effort retry")
+	}
+	for _, api := range []string{"messages", "chat", "responses"} {
+		for _, cfg := range []Config{
+			{}, {Model: "  ", ReasoningEffort: "high"},
+			{Model: "leaf", ReasoningEffort: "off"}, {Model: "leaf", ReasoningEffort: "none"},
+			{Model: "leaf", ReasoningEffort: "disabled"}, {Model: "leaf", ReasoningEffort: "minimal"},
+			{Model: "leaf", ReasoningEffort: "low"}, {Model: "leaf", ModelNoEffort: true},
+			{Model: "leaf", ReasoningEffort: "high", ModelEfforts: []string{"high"}},
+			{Model: "leaf", RunLauncher: "cli"},
+		} {
+			cfg.API = api
+			var req Request
+			if req.TryLowEffort(cfg) || effortForRequest(cfg, retry) != cfg.ReasoningEffort {
+				t.Errorf("unexpected low effort override for %+v", cfg)
+			}
+		}
+		cfg := Config{API: api, Model: "leaf", ReasoningEffort: "ultra", ModelEfforts: []string{"low", "ultra"}}
+		if effortForRequest(cfg, retry) != "low" {
+			t.Errorf("%s: eligible leaf did not lower ultra", api)
+		}
+	}
+	for _, cfg := range []Config{
+		{Model: "leaf", API: "gemini"},
+		{Model: "chat-latest", API: "chat", BaseURL: "https://api.openai.com", ReasoningEffort: "medium"},
+		{Model: "chat-latest", API: "responses", BaseURL: "https://api.openai.com", ReasoningEffort: "medium"},
+	} {
+		var req Request
+		if req.TryLowEffort(cfg) || effortForRequest(cfg, retry) != cfg.ReasoningEffort {
+			t.Errorf("unsupported connection override for %+v", cfg)
+		}
+	}
+}
+
+func TestResolvedDelegateObservesOnlyLeafConfig(t *testing.T) {
+	leaf := NewRun(Config{Model: "leaf", ReasoningEffort: "ultra"}, func(context.Context, Request) (Reply, error) {
+		return Reply{Truncated: true}, nil
+	})
+	client := NewResolved(func(context.Context) (*Client, error) {
+		return NewDelegate(Config{Model: "wrapper", ReasoningEffort: "off"}, leaf.Chat), nil
+	})
+	var calls []string
+	var req Request
+	req.OnConfig = func(cfg Config) { calls = append(calls, cfg.Model+":"+cfg.ReasoningEffort) }
+	if _, err := client.Chat(t.Context(), req); err != nil || !reflect.DeepEqual(calls, []string{"leaf:ultra"}) {
+		t.Fatalf("observed %v, err %v", calls, err)
+	}
+}
+
+func TestFilteredOffPreservesOmissionOnRetry(t *testing.T) {
+	for _, api := range []string{"chat", "responses"} {
+		cfg := Config{API: api, Model: "leaf", ModelEfforts: []string{"low", "high"}}
+		for _, requested := range []string{"off", "none", "disabled"} {
+			req := Request{}.WithRequestedEffort(requested, "")
+			if effortForRequest(cfg, req) != "" || req.TryLowEffort(cfg) || effortForRequest(cfg, req) != "" {
+				t.Errorf("%s: filtered %q must not request reasoning", api, requested)
+			}
+		}
+		var unset Request
+		if !unset.TryLowEffort(cfg) || effortForRequest(cfg, unset) != "low" {
+			t.Errorf("%s: an unset default should allow a low effort retry", api)
+		}
 	}
 }

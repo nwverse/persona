@@ -1,3 +1,5 @@
+//go:build !node_shard || node_codex
+
 package node
 
 import (
@@ -6,7 +8,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/transcript"
 )
 
 func speedPane(t *testing.T) (*Node, *remoteFixture, *codexRemote) {
@@ -14,7 +19,7 @@ func speedPane(t *testing.T) (*Node, *remoteFixture, *codexRemote) {
 	n, f, c := effortPane(t)
 	joinPane(t, n)
 	c.mu.Lock()
-	c.models = map[string]codexModelEfforts{"example": {levels: []string{"low", "high"}, tiers: []proto.ServiceTier{{ID: "priority", Name: "Fast"}}}}
+	c.models = map[string]agentexec.CodexModelEfforts{"example": {Levels: []string{"low", "high"}, Tiers: []proto.ServiceTier{{ID: "priority", Name: "Fast"}}}}
 	thread := c.threads[remoteRaw]
 	thread.model, thread.effort = "example", "high"
 	c.threads[remoteRaw] = thread
@@ -29,7 +34,7 @@ func TestCodexSpeedNativeSettings(t *testing.T) {
 	if row.ServiceTier != "" || len(row.ServiceTiers) != 2 {
 		t.Fatalf("unknown speed: %+v", row)
 	}
-	n.setCodexPending(remoteRaw, &codexPending{effort: "low", conn: c.generation, thread: remoteRaw})
+	n.mergeCodexPending(remoteRaw, c.generation, remoteRaw, codex.EffortChange("", "low"))
 	_, err := n.handle(context.Background(), "session.speed", json.RawMessage(`{"session_id":"`+remoteRaw+`","service_tier":"priority"}`))
 	if err != nil {
 		t.Fatal(err)
@@ -80,7 +85,7 @@ func TestCodexSpeedAllAdvertisedTiers(t *testing.T) {
 	n, f, c := speedPane(t)
 	c.mu.Lock()
 	model := c.models["example"]
-	model.tiers = []proto.ServiceTier{
+	model.Tiers = []proto.ServiceTier{
 		{ID: "standard", Name: "Standard"}, {ID: "fast", Name: "Fast"},
 		{ID: "ultrafast", Name: "Ultrafast"}, {ID: "flex", Name: "Flex"},
 	}
@@ -107,15 +112,15 @@ func TestCodexSpeedAllAdvertisedTiers(t *testing.T) {
 func TestCodexSpeedNotifications(t *testing.T) {
 	n, _, c := speedPane(t)
 	for _, raw := range []string{`"priority"`, `null`, `"fast"`} {
-		c.message(codexMessage{Method: "thread/settings/updated", Params: json.RawMessage(`{"threadId":"` + remoteRaw + `","threadSettings":{"model":"example","effort":"high","serviceTier":` + raw + `}}`)})
+		c.message(agentexec.CodexMessage{Method: "thread/settings/updated", Params: agentexec.CodexPayload(json.RawMessage(`{"threadId":"` + remoteRaw + `","threadSettings":{"model":"example","effort":"high","serviceTier":` + raw + `}}`))})
 		row := proto.Session{SessionID: remoteRaw}
 		n.codexSpeedRow(&row)
-		if row.ServiceTier != codexServiceTier(json.RawMessage(raw)) {
+		if row.ServiceTier != transcript.CodexServiceTier(json.RawMessage(raw)) {
 			t.Fatalf("notification: %+v", row)
 		}
 	}
 	for _, raw := range []string{"", `false`, `{}`} {
-		if got := codexServiceTier(json.RawMessage(raw)); got != "" {
+		if got := transcript.CodexServiceTier(json.RawMessage(raw)); got != "" {
 			t.Fatalf("invalid or absent %q: %q", raw, got)
 		}
 	}
@@ -176,13 +181,13 @@ func TestCodexSpeedPreservesNewerNativeSettings(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		c.message(codexMessage{Method: "thread/settings/updated", Params: params})
+		c.message(agentexec.CodexMessage{Method: "thread/settings/updated", Params: params})
 	}
 	f.mu.Lock()
 	var requestID json.RawMessage
 	for _, message := range f.got {
 		if message.Method == "thread/settings/update" {
-			requestID = message.ID
+			requestID = json.RawMessage(message.ID)
 		}
 	}
 	f.mu.Unlock()

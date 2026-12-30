@@ -21,10 +21,11 @@ import (
 
 	"github.com/nwverse/persona/server/internal/browsersite"
 	"github.com/nwverse/persona/server/internal/lazyre"
-	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/modules/computer-use/internal/formfill"
 	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/secretref"
+	"github.com/nwverse/persona/server/internal/textfmt"
 )
 
 // Secret fills in the browser (docs/extensions/secret-providers.md "Filling a page in the browser", #20352). The
@@ -80,14 +81,9 @@ func clearValues(values [][]byte) {
 
 // ---- what the node remembers of a conversation's fills ----
 
-// browserFillMemory is this module's per-conversation fill memory (by browser session). The shared implementation
-// lives in node/nodekit because the Cua driver fill path in the node root keeps its own instance of the same memory.
-var browserFillMemory = nodekit.NewFillMemory()
-
-// scrubText is text with session's handed-over values hidden; the engine is the shared nodekit redactor.
-func scrubText(scrub *nodekit.SecretScrubber, text string) string {
-	return nodekit.String(scrub, text)
-}
+// browserFillMemory is this module's per-conversation fill memory (by browser session), separate from the Cua
+// driver module's instance.
+var browserFillMemory = formfill.NewFillMemory()
 
 // ---- one call's fills ----
 
@@ -102,6 +98,12 @@ type browserFill struct {
 	mu                       sync.Mutex // one fill at a time
 	filled                   int
 	done                     chan struct{}
+
+	connMu   sync.Mutex
+	stopped  bool
+	conns    map[net.Conn]struct{}
+	wg       sync.WaitGroup
+	stopOnce sync.Once
 }
 
 // fillLabel and fillNonce are what a script's request may name: a page's label, and the mark it put on the field.
@@ -157,7 +159,7 @@ func startBrowserFill(bin, dir, session string, sec proto.BrowserSecretFill) (*b
 		return nil, fmt.Errorf("browser.call: open the fill socket: %w", err)
 	}
 	f := &browserFill{bin: bin, session: session, site: site, sock: sock, items: sec.Items, frameSites: sec.FrameWebsites, values: values,
-		ln: ln, done: make(chan struct{})}
+		ln: ln, done: make(chan struct{}), conns: make(map[net.Conn]struct{})}
 	browserFillMemory.Remember(session, values...) // handed over: hidden from now on, the call's own output included
 	return f, nil
 }
@@ -177,6 +179,15 @@ func (f *browserFill) serve(ctx context.Context) {
 		if err != nil {
 			return
 		}
+		f.connMu.Lock()
+		if f.stopped {
+			f.connMu.Unlock()
+			_ = conn.Close()
+			return
+		}
+		f.conns[conn] = struct{}{}
+		f.wg.Add(1)
+		f.connMu.Unlock()
 		go f.answer(ctx, conn)
 	}
 }
@@ -200,7 +211,13 @@ type fillReply struct {
 }
 
 func (f *browserFill) answer(ctx context.Context, conn net.Conn) {
-	defer conn.Close()
+	defer f.wg.Done()
+	defer func() {
+		f.connMu.Lock()
+		delete(f.conns, conn)
+		f.connMu.Unlock()
+		_ = conn.Close()
+	}()
 	_ = conn.SetDeadline(time.Now().Add(fillStepTimeout + 5*time.Second))
 	line, err := bufio.NewReader(io.LimitReader(conn, fillRequestMost)).ReadBytes('\n')
 	var reply fillReply
@@ -228,11 +245,14 @@ func (f *browserFill) fill(ctx context.Context, req fillRequest) fillReply {
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.isStopped() {
+		return fillReply{Code: "stopped", Error: "the fill call has ended"}
+	}
 	kind := f.items[i].Kind
 	value := f.values[i]
 	otp := req.OTP || kind == proto.SecretKindOTP // a one-time password's secret is never filled as it is
 	if otp {
-		code, err := currentCode(value, time.Now())
+		code, err := formfill.CurrentCode(value, time.Now())
 		if err != nil {
 			return fillReply{Code: "not_otp", Error: err.Error()}
 		}
@@ -279,20 +299,20 @@ func fillRefusal(code string, outcome map[string]any, site string, types []strin
 	switch code {
 	case "site":
 		origin, _ := outcome["origin"].(string)
-		return fmt.Sprintf("the field is on %s, not on %s, the site the user approved: nothing was filled", nodekit.ClipText(origin, 200), site)
+		return fmt.Sprintf("the field is on %s, not on %s, the site the user approved: nothing was filled", textfmt.ClipText(origin, 200), site)
 	case "element":
 		tag, _ := outcome["tag"].(string)
 		if tag == "" {
 			tag = "element"
 		}
-		got := "<" + nodekit.ClipText(tag, 40)
+		got := "<" + textfmt.ClipText(tag, 40)
 		if t, _ := outcome["type"].(string); t != "" {
-			got += fmt.Sprintf(" type=%q", nodekit.ClipText(t, 40))
+			got += fmt.Sprintf(" type=%q", textfmt.ClipText(t, 40))
 		}
 		return "after focusing that target, focus was on a " + got + ">, not an <input>: target the <input> itself (for example input[type=password]) and try again"
 	case "type":
 		got, _ := outcome["type"].(string)
-		return fmt.Sprintf("this value goes only into a field of type %s, not %q", strings.Join(types, ", "), nodekit.ClipText(got, 40))
+		return fmt.Sprintf("this value goes only into a field of type %s, not %q", strings.Join(types, ", "), textfmt.ClipText(got, 40))
 	case "disabled":
 		return "the field is disabled or read-only"
 	case "gone":
@@ -306,21 +326,40 @@ func fillRefusal(code string, outcome map[string]any, site string, types []strin
 	case "frame_site":
 		origin, _ := outcome["origin"].(string)
 		return fmt.Sprintf("the field is inside a frame on %s, which is not on the websites saved for every item of this call: nothing was filled",
-			nodekit.ClipText(origin, 200))
+			textfmt.ClipText(origin, 200))
 	}
 	return "the browser could not fill the field"
 }
 
-// stop closes the socket, waits for its requests and zeroes the values.
+func (f *browserFill) isStopped() bool {
+	f.connMu.Lock()
+	defer f.connMu.Unlock()
+	return f.stopped
+}
+
+// stop closes the socket and active connections, waits for all request handlers to finish, and zeroes the values.
 func (f *browserFill) stop() {
-	_ = f.ln.Close()
-	<-f.done
-	f.mu.Lock() // a fill in progress finishes first
-	clearValues(f.values)
-	f.mu.Unlock()
-	if dir := filepath.Dir(f.sock); strings.HasPrefix(filepath.Base(dir), "pf-") {
-		_ = os.RemoveAll(dir)
-	}
+	f.stopOnce.Do(func() {
+		f.connMu.Lock()
+		f.stopped = true
+		conns := f.conns
+		f.conns = nil
+		f.connMu.Unlock()
+
+		_ = f.ln.Close()
+		for conn := range conns {
+			_ = conn.Close()
+		}
+		<-f.done
+		f.wg.Wait()
+
+		f.mu.Lock()
+		clearValues(f.values)
+		f.mu.Unlock()
+		if dir := filepath.Dir(f.sock); strings.HasPrefix(filepath.Base(dir), "pf-") {
+			_ = os.RemoveAll(dir)
+		}
+	})
 }
 
 func (f *browserFill) count() int {

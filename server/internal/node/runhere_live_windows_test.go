@@ -254,7 +254,7 @@ func newRunHereNode(t *testing.T, dir, bin string, c *herdr.Client) *Node {
 	n.home, n.dir, n.bin = home, dir, bin
 	n.hosts = herdrHosts(c)
 	n.shellSettled, n.readyPoll = false, 0 // the production waits for the shell and for claude
-	n.panes, n.panePIDs, n.modes, n.driving = map[string]string{}, map[string]panePID{}, map[string]sessionModes{}, map[string]bool{}
+	n.panePIDs, n.modes, n.driving = map[string]panePID{}, map[string]sessionModes{}, map[string]bool{}
 	n.files, n.metas, n.bgScans = map[string]*transcript.File{}, map[string]quickMeta{}, map[string]*bgScan{}
 	ctx, cancel := context.WithCancel(context.Background())
 	n.firstPromptParent = ctx
@@ -263,7 +263,7 @@ func newRunHereNode(t *testing.T, dir, bin string, c *herdr.Client) *Node {
 		cancel()
 		n.firstWait.Wait()
 	})
-	if err := writeGeneratedConfig(dir, bin, true); err != nil {
+	if err := (&Node{dir: dir, bin: bin}).writeClaudeConfig(); err != nil {
 		t.Fatal(err)
 	}
 	return n

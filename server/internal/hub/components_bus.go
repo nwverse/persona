@@ -12,6 +12,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/extwire"
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
@@ -51,7 +52,7 @@ func (h *Hub) componentHello(ctx context.Context, c *busConn, params json.RawMes
 func (h *Hub) componentPrefixReserved(prefix string) bool {
 	// These namespaces have routes outside the API mux or below its prefix probes.
 	switch prefix {
-	case "admin", "app", "auth", "bus", "health", "hub", "phone", "push", "ready", "settings", "sharing":
+	case "admin", "app", "auth", "bus", "health", "hub", "phone", "push", "ready", "settings", "sharing", "web-boot-errors":
 		return true
 	}
 	return h.apiMux != nil && muxOwnsPrefix(h.apiMux, prefix)
@@ -89,21 +90,21 @@ func (h *Hub) releaseComponentPrefixes(id string) {
 	}
 }
 
-// componentsResponse is the reply to GET /api/v1/components: the online peer components.
-type componentsResponse struct {
-	Components []componentInfo `json:"components"`
+func (h *Hub) componentRoutes(api *http.ServeMux) {
+	httpauth.RegisterComponentRoutes(api, httpauth.ComponentRoutesDeps{
+		Components: h.onlineComponents,
+	})
 }
 
-func (h *Hub) componentRoutes(api *http.ServeMux) {
-	api.HandleFunc("GET /api/v1/components", func(w http.ResponseWriter, r *http.Request) {
-		components := []componentInfo{}
-		for _, p := range h.busRoster() {
-			if p.component != nil {
-				components = append(components, *p.component)
-			}
+// onlineComponents lists the declarations of the currently online bus peers that offer a component.
+func (h *Hub) onlineComponents() []componentInfo {
+	components := []componentInfo{}
+	for _, p := range h.busRoster() {
+		if p.component != nil {
+			components = append(components, *p.component)
 		}
-		writeJSON(w, componentsResponse{Components: components})
-	})
+	}
+	return components
 }
 
 // sanitizeComponentResponse prevents peer components from setting Hub-origin cookies,

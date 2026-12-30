@@ -15,6 +15,24 @@ func (t *Task) Started(now time.Time) {
 		t.StatusRun = t.LastRun // stored before StatusRun was kept: the outcome is LastRun's
 	}
 	t.LastRun = now.UTC()
+	t.CalendarCursor = nil
+}
+
+// calendarThrough keeps legacy records readable until the first independent manual start.
+func (t Task) calendarThrough() time.Time {
+	if t.CalendarCursor != nil && t.Calendar() {
+		return *t.CalendarCursor
+	}
+	return t.LastRun
+}
+
+// Briefings deliberately share a scheduled slot with a manual refresh.
+func (t *Task) startManual(now time.Time) {
+	through := t.calendarThrough()
+	t.Started(now)
+	if t.Calendar() && !t.isBriefing() {
+		t.CalendarCursor = &through
+	}
 }
 
 // ended sets the outcome of the run that started at of: a record's own start (an automatic retry's is the retry's), so
@@ -66,7 +84,10 @@ func (current *ScheduleRun) settle(r ScheduleRun, status, errText string) bool {
 	}
 	wasUnconfirmed := current.Phase == assistantwire.ScheduleUnconfirmed
 	current.Phase = phase
+	current.WaitingAtExit = phase == assistantwire.ScheduleUnconfirmed && r.WaitingAtExit
 	current.Status, current.Error = status, errText
+	current.ToolRecovery.ChecksMissing = r.ToolRecovery.ChecksMissing
+	current.ToolRecovery.ShellOnly = r.ToolRecovery.ShellOnly
 	if r.DeliveryUnknown {
 		current.DeliveryUnknown = true
 	} else if current.DeliveryUnknown && wasUnconfirmed && !phase.Unresolved() && r.SessionID != "" {

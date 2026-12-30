@@ -217,7 +217,7 @@ func TestManagedCodexAssistantProxyEnv(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { p.stop(); p.waitExitDone() })
+	t.Cleanup(func() { p.Stop(); p.WaitExitDone() })
 	got, err := os.ReadFile(record)
 	if want := proxy + "|" + proxy + "||\n"; err != nil || string(got) != want {
 		t.Fatalf("Codex proxy environment = %q, %v, want %q", got, err, want)
@@ -363,24 +363,6 @@ func TestLaunchDropsDeadInheritedProxies(t *testing.T) {
 	netdiag.WithoutDeadProxies([]string{"HTTPS_PROXY=http://me:secret@" + strings.TrimPrefix(dead, "http://")}, nil, alive, warn)
 	if len(said) != 1 || strings.Contains(said[0], "secret") || strings.Contains(said[0], "me:") {
 		t.Errorf("the warning shows the proxy's user: %q", said)
-	}
-}
-
-func TestProxyAddr(t *testing.T) {
-	for raw, want := range map[string]string{
-		"http://127.0.0.1:7890":     "127.0.0.1:7890",
-		"127.0.0.1:7890":            "127.0.0.1:7890",
-		"user:pw@proxy.example:808": "proxy.example:808",
-		"http://[::1]:7890":         "[::1]:7890",
-		"https://proxy.example":     "proxy.example:443",
-		"http://proxy.example":      "proxy.example:80",
-		"socks5h://proxy.example":   "proxy.example:1080",
-		"ftp://proxy.example":       "",
-		"":                          "",
-	} {
-		if got := netdiag.ProxyAddr(raw); got != want {
-			t.Errorf("%q: %q, want %q", raw, got, want)
-		}
 	}
 }
 

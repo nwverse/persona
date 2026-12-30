@@ -12,7 +12,8 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/bus"
-	"github.com/nwverse/persona/server/internal/hub/todocreate"
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
+	"github.com/nwverse/persona/server/internal/hub/todoids"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
@@ -41,7 +42,7 @@ const (
 	todoCreateOp = "todo_create"
 )
 
-// todoCreateImagesKey marks a create that really carries images, as decided by todocreate.Check.
+// todoCreateImagesKey marks a create that really carries images, as decided by todoids.CheckCreate.
 type todoCreateImagesKey struct{}
 
 // todoReceiptRoutes are the relayed to-do routes with a receipt, and the receipt's kind.
@@ -67,6 +68,25 @@ func (h *Hub) todoRelay(kind string, by ownerOf) http.HandlerFunc {
 		id, ok := h.owner(w, r, by)
 		if !ok {
 			return
+		}
+		if kind == todoAnswerOp || kind == todoRouteOp {
+			h.bus.mu.Lock()
+			c := h.bus.current[id]
+			var target managerHTTPConnection
+			var replyImages bool
+			if c != nil && !c.replaced {
+				target = managerHTTPConnection{conn: c, bodyStream: slices.Contains(c.presence.Capabilities, assistantwire.CapabilityHTTPBodyStream)}
+				replyImages = slices.Contains(c.presence.Capabilities, assistantwire.CapabilityDecisionReplyImages)
+			}
+			h.bus.mu.Unlock()
+			if target.conn == nil {
+				writeErrCode(w, http.StatusServiceUnavailable, assistantwire.CodeAssistantOffline, errAssistantOffline)
+				return
+			}
+			if !httpauth.GuardDecisionReplyImages(w, r, replyImages) {
+				return
+			}
+			r = withManagerHTTPConnection(r, target)
 		}
 		if f, ok := r.Context().Value(todoFlightKey{}).(*todoFlight); ok {
 			f.manager = id // whose answer a later todo.answer_delivery may settle (todoSettleOf)
@@ -115,7 +135,7 @@ func (h *Hub) withTodoReceipt(kind string, next http.HandlerFunc) http.HandlerFu
 	})
 	return func(w http.ResponseWriter, r *http.Request) {
 		if kind == todoCreateOp && r.Pattern != assistantwire.RouteTaskCreate {
-			withImages, ok := todocreate.Check(w, r, busHTTPLimit)
+			withImages, ok := todoids.CheckCreate(w, r, busHTTPLimit)
 			if !ok {
 				return
 			}

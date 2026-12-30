@@ -10,10 +10,39 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec"
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelpool"
+	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/transcript"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
+
+// A Codex answer can pin the pane that showed a particular revision. The
+// optional constraint is separate from the generic pane argument on panes.*.
+type dialogAnswer struct {
+	CodexPane string   `json:"codex_pane"`
+	Rev       string   `json:"rev"`
+	Option    string   `json:"option"`
+	Multi     bool     `json:"multi"`
+	Options   []string `json:"options"`
+	FreeText  string   `json:"free_text"`
+}
+
+// ParseDialogAnswer decodes only session.keys. Other calls use rev differently.
+func ParseDialogAnswer(method string, params json.RawMessage) (d dialogAnswer, err error) {
+	if method == "session.keys" {
+		err = json.Unmarshal(params, &d)
+	}
+	return d, err
+}
+
+// AllowsTerminal keeps a conflicting lease from being redirected to the card.
+func (d dialogAnswer) AllowsTerminal(lease, terminal proto.SessionRouteRef) bool {
+	return d.Rev != "" && (!lease.Valid() || lease.Kind == proto.SessionRouteAppServer || lease == terminal)
+}
 
 type runtimeDispatchCtxKey struct{}
 
@@ -178,20 +207,6 @@ func HasScopedSession[V any](m map[string]V, sessionID string, keep func(V) bool
 	return false
 }
 
-// RetirementTokenFromClose extracts an optional retirement_token string from a companion session.close response.
-func RetirementTokenFromClose(answer json.RawMessage) string {
-	if len(answer) == 0 || !bytes.Contains(answer, []byte("retirement_token")) {
-		return ""
-	}
-	var res struct {
-		Token string `json:"retirement_token"`
-	}
-	if json.Unmarshal(answer, &res) != nil {
-		return ""
-	}
-	return strings.TrimSpace(res.Token)
-}
-
 // MergeRetireGuardResult formats the session.retire_guarded response map, carrying any companion retirement token.
 func MergeRetireGuardResult(closed bool, token string) map[string]any {
 	out := map[string]any{"closed": closed, "guard_verified": true}
@@ -269,18 +284,16 @@ func OKResult(err error) any {
 	return map[string]any{"ok": true}
 }
 
-// WithFlag adds flag: true to a map result when answer carries that boolean flag.
-func WithFlag(res any, answer json.RawMessage, flag string) any {
-	if m, ok := res.(map[string]any); ok && RuntimeAnswerFlag(answer, flag) {
-		m[flag] = true
+// SentResult is a send's answer to the manager: nil after an error, else ok, and queued when the message only waits.
+func SentResult(queued bool, err error) any {
+	if err != nil {
+		return nil
+	}
+	res := map[string]any{"ok": true}
+	if queued {
+		res["queued"] = true
 	}
 	return res
-}
-
-// RuntimeAnswerFlag reports whether a JSON object answer has field flag set to true.
-func RuntimeAnswerFlag(answer json.RawMessage, flag string) bool {
-	var a map[string]json.RawMessage
-	return len(answer) != 0 && json.Unmarshal(answer, &a) == nil && string(a[flag]) == "true"
 }
 
 // IsRPCError reports whether err wraps *rpc.Error.
@@ -306,31 +319,27 @@ func HasSession(err error) bool {
 	return err == nil || RPCCode(err) == proto.CodeNotLoaded
 }
 
-// RuntimeCloseParams constructs the companion session.close RPC payload with optional force or guarded idle-retire fields.
-func RuntimeCloseParams(sessionID string, force, idleRetire, allowIdleRetire bool, expectedRev *int64, expectedUpdatedAt, interactionID string, interactionIDs []string) map[string]any {
-	closeParams := map[string]any{"session_id": sessionID}
-	if force {
-		closeParams["force"] = true
-		if expectedRev != nil {
-			closeParams["expected_rev"] = *expectedRev
-		}
-		if interactionID != "" {
-			closeParams["interaction_id"] = interactionID
-		}
-		if len(interactionIDs) > 0 {
-			closeParams["interaction_ids"] = interactionIDs
-		}
-	}
+// CloseCancelMeta resolves the cancellation source and reason for a runtime session.close RPC.
+func CloseCancelMeta(force, idleRetire, allowIdleRetire bool, source, reason string) (string, string) {
+	defaultReason := "close"
 	if idleRetire && allowIdleRetire {
-		closeParams["idle_retire"] = true
-		if expectedRev != nil {
-			closeParams["expected_rev"] = *expectedRev
-		}
-		if expectedUpdatedAt != "" {
-			closeParams["expected_updated_at"] = expectedUpdatedAt
-		}
+		defaultReason = "idle_retire"
+	} else if force {
+		defaultReason = "force_close"
 	}
-	return closeParams
+	return nodekit.ResolveCancelMeta("session_close", defaultReason, source, reason)
+}
+
+// RuntimeSendNowParams builds the companion session.queue.send_now RPC payload along with resolved cancel metadata.
+func RuntimeSendNowParams(sessionID string, stopBackground bool, source, reason string) (map[string]any, string, string) {
+	defaultSource, defaultReason := "send_now", "promote_queued"
+	if stopBackground {
+		defaultSource, defaultReason = "send_now_stop_background", "stop_background"
+	}
+	resolvedSource, resolvedReason := nodekit.ResolveCancelMeta(defaultSource, defaultReason, source, reason)
+	params := map[string]any{"session_id": sessionID, "stop_background": stopBackground}
+	nodekit.ApplyCancelMeta(params, resolvedSource, resolvedReason)
+	return params, resolvedSource, resolvedReason
 }
 
 // SessionQueueEditParams parses and builds the companion session.queue.edit RPC payload.
@@ -344,8 +353,10 @@ func SessionQueueEditParams(sessionID string, params json.RawMessage) (map[strin
 		return nil, err
 	}
 	editParams := map[string]any{"session_id": sessionID}
+	if edit.ExpectedQueue != nil || edit.ExpectedUnconfirmed != nil {
+		editParams["expected_queue"] = edit.ExpectedQueue // the queue as the app shows it, when it says so
+	}
 	if edit.ExpectedUnconfirmed != nil {
-		editParams["expected_queue"] = edit.ExpectedQueue
 		editParams["expected_unconfirmed"] = edit.ExpectedUnconfirmed
 	}
 	if keep := bytes.TrimSpace(edit.Keep); len(keep) > 0 && !bytes.Equal(keep, []byte("null")) {
@@ -514,13 +525,21 @@ func ValidateRuntimeModesCaps(capsModes, capsModel bool, label, agent, agyAgent,
 	if !orch.Empty() && agent != agyAgent {
 		return unsupported(label, "Orchestrator")
 	}
+	if err := ValidateRuntimeOrchestratorModel(model, orch, refusalFn); err != nil {
+		return err
+	}
+	return validModes(permMode, effort)
+}
+
+// ValidateRuntimeOrchestratorModel checks role IDs and any explicit base model.
+func ValidateRuntimeOrchestratorModel(model string, orch *proto.OrchestratorConfig, refusalFn func(string, string, map[string]any) error) error {
 	if err := orch.Validate(); err != nil {
 		return refusalFn("invalid_orchestrator_model", err.Error(), nil)
 	}
 	if !orch.Empty() && model != "" && !proto.IsOrchestratorModelID(model) {
 		return refusalFn("orchestrator_requires_orchestrator_model", "Orchestrator planner and executor settings require an Orchestrator model", nil)
 	}
-	return validModes(permMode, effort)
+	return nil
 }
 
 // ValidateRuntimeModesOrigin enforces guest and inbox restrictions for session.modes.
@@ -542,31 +561,28 @@ func ValidateRuntimeModesOrigin(model, permMode string, orch *proto.Orchestrator
 	return nil
 }
 
-// BuildRuntimeSendBase constructs the base session.send input map before launcher/cursor/steer augmentation.
-func BuildRuntimeSendBase(sessionID, text, model, permMode string, images []proto.Image, clientMsgID string, syntheticSegment, isAgy, capsModel, enforceRO, isAssistant bool, rowPermMode, savedAgyMode string, modesUnsupported func() error) (map[string]any, error) {
-	input := map[string]any{"session_id": sessionID, "text": text}
-	if len(images) > 0 {
-		input["images"] = images
-	}
+// RuntimeSendBase is a message to a runtime's session before the launcher, Cursor and steering add to it. An empty
+// client_msg_id is sent as one, except for a segment's message, whose id is the node's own.
+func RuntimeSendBase(text, model, permMode string, images []proto.Image, clientMsgID string, syntheticSegment, isAgy, capsModel bool, enforcedMode string, isAssistant bool, rowPermMode, savedAgyMode string, modesUnsupported func() error) (agentexec.SendRequest, error) {
+	req := agentexec.SendRequest{Delivery: agentexec.Delivery{Text: text, Images: images}, EmptyID: !syntheticSegment}
 	if !syntheticSegment {
-		input["client_msg_id"] = clientMsgID
+		req.ClientMsgID = wireids.ClientMsgID(clientMsgID)
 	}
-	if isAgy && capsModel && model != "" {
-		input["model"] = model
+	if isAgy && capsModel {
+		req.Model = model
 	}
-	if enforceRO {
-		if permMode != "" && permMode != proto.ModeDefault {
-			return nil, modesUnsupported()
+	switch {
+	case enforcedMode != "":
+		if !modelpool.ReadonlyModeAllowed(permMode, enforcedMode, false) {
+			return agentexec.SendRequest{}, modesUnsupported()
 		}
-		input["mode"] = proto.ModeDefault
-	} else if permMode != "" {
-		input["mode"] = permMode
-	} else if isAgy && !isAssistant {
-		if mode := AgySendMode(rowPermMode, savedAgyMode); mode != "" {
-			input["mode"] = mode
-		}
+		req.EnforceReadonly, req.Mode = !isAgy, enforcedMode
+	case permMode != "":
+		req.Mode = permMode
+	case isAgy && !isAssistant:
+		req.Mode = AgySendMode(rowPermMode, savedAgyMode)
 	}
-	return input, nil
+	return req, nil
 }
 
 // MarkConfirmedMissing attaches confirmed_missing=true to a not_found RPC error when locallyHeld is false.
@@ -728,4 +744,25 @@ func RetireResultToken(res any) string {
 		return token
 	}
 	return ""
+}
+
+// StartRefused says whether err, a runtime's answer to a start, means that nothing runs: it refused, or was not asked. An
+// answer that was lost does not.
+func StartRefused(err error) bool {
+	var re *rpc.Error
+	return errors.Is(err, rpc.ErrNotSent) || errors.Is(err, rpc.ErrNotWritten) ||
+		errors.As(err, &re) && re.Code != proto.CodeStartOutcomeUnknown && re.Message != rpc.ErrClosed.Error() && !sessionexec.MaybeDelivered(err)
+}
+
+// SendSeen forwards a read only to the runtime still listing the same result. An ordinary session.seen
+// from an older manager has no turn reference and leaves the legacy call shape intact.
+func SendSeen(receipt proto.RuntimeSeen, lookup func(string) (proto.Session, bool), call func(string, any) (json.RawMessage, error)) error {
+	if receipt.Turn != "" {
+		current, listed := lookup(string(receipt.SessionID))
+		if !listed || current.RuntimeReadTurn() != receipt.Turn {
+			return nil
+		}
+	}
+	_, err := call("session.seen", receipt)
+	return err
 }

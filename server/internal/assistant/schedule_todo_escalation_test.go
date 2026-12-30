@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
+	"github.com/nwverse/persona/server/internal/assistant/settings/permissions"
+	"github.com/nwverse/persona/server/internal/assistant/settings/savedtest"
 	"github.com/nwverse/persona/server/internal/db"
 )
 
@@ -106,7 +108,7 @@ func TestScheduledTodoTaskLeaderEscalation(t *testing.T) {
 				t.Fatalf("expected one review by the supervising conversation, got %d", reviews)
 			}
 			ask := askOf(s, worker.ID)
-			if ask == nil || !decideAsk(ask) || len(ask.Options) != 2 {
+			if ask == nil || !ask.IsDecision() || len(ask.Options) != 2 {
 				t.Fatalf("the worker lacks the existing actionable owner decision: %+v", ask)
 			}
 			assessTodoRun(t, s, task.ID, nil)
@@ -153,9 +155,6 @@ func TestScheduledTodoEscalationMarkerRecovery(t *testing.T) {
 				t.Fatalf("the review was not created before the failed marker write: %+v", original.Supervision)
 			}
 			review := original.Supervision.Reviews[0]
-			s.accept.mu.Lock()
-			s.loadAcceptLocked(ctx)
-			s.accept.mu.Unlock()
 			ask := askOf(s, task.TodoID)
 			if ask == nil || len(ask.Options) != 2 {
 				t.Fatal("the original decision was not saved")
@@ -230,9 +229,6 @@ func TestScheduledTodoEscalationMarkerRecovery(t *testing.T) {
 				tc.other && cur.Supervision.Reviews[1].Note != "An unrelated owner question" {
 				t.Fatal("marker recovery duplicated or replaced its existing owner review")
 			}
-			s.accept.mu.Lock()
-			s.loadAcceptLocked(ctx)
-			s.accept.mu.Unlock()
 			recoveredAsk := askOf(s, task.TodoID)
 			if recoveredAsk == nil || !recoveredAsk.AskedAt.Equal(ask.AskedAt) {
 				t.Fatal("marker recovery replaced its existing owner decision")
@@ -275,5 +271,58 @@ func TestScheduledTodoEscalationIdentityResetsWithProgress(t *testing.T) {
 	current, _ = taskByID(s, task.ID)
 	if scheduleJSON(t, current.TodoProgress)["escalation_run"] != second.ID {
 		t.Fatal("a new streak reused the previous escalation's identity")
+	}
+}
+
+// A to-do its supervisor parked on something external is quiet as expected: under autonomous the check tells the
+// supervisor and leaves the park, whose watch and time the owner's question would end.
+func TestScheduledTodoParkedExternallyStaysWithSupervisor(t *testing.T) {
+	external := func(r *TaskReview) { r.Evidence = &ParkEvidence{Kind: parkExternalEvent, NextActor: nextActorExternal} }
+	for _, tc := range []struct {
+		name, policy, waiting string
+		until                 time.Duration
+		park                  func(*TaskReview)
+		asks                  bool
+	}{
+		{"autonomous, external", permissions.OrchestrationAutonomous, "", time.Hour, external, false},
+		{"autonomous, external wait recorded", permissions.OrchestrationAutonomous, db.WaitingKindExternal, time.Hour, external, false},
+		{"autonomous, the park's time came", permissions.OrchestrationAutonomous, "", -time.Minute, external, true},
+		{"autonomous, no evidence", permissions.OrchestrationAutonomous, "", time.Hour, func(*TaskReview) {}, true},
+		{"autonomous, the owner acts next", permissions.OrchestrationAutonomous, "", time.Hour, func(r *TaskReview) {
+			r.Evidence = &ParkEvidence{Kind: parkExternalEvent, NextActor: "owner"}
+		}, true},
+		{"autonomous, owner decision", permissions.OrchestrationAutonomous, db.WaitingKindOwnerDecision, time.Hour, external, true},
+		{"autonomous, owner action", permissions.OrchestrationAutonomous, db.WaitingKindOwnerAction, time.Hour, external, true},
+		{"guided, external", permissions.OrchestrationGuided, "", time.Hour, external, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, _, todo := scheduledTodoFixture(t)
+			setSettings(t, s, func(v *Settings) { v.Permissions = savedtest.With(v.Permissions, "orchestration_policy", tc.policy) })
+			now := time.Now().UTC()
+			park := TaskReview{Verdict: reviewParked, At: now.Add(-time.Hour), Reason: "The upstream release is not out",
+				WaitingOn: parkExternalEvent, Until: now.Add(tc.until)}
+			tc.park(&park)
+			todo.WaitingKind = tc.waiting
+			todo.Supervision.State, todo.Supervision.Reviews = reviewParked, []TaskReview{park}
+			putTodo(s, todo)
+			task := todoProgressTask(todo.ID)
+			setTasks(s, task)
+			assessTodoBaseline(t, s, task.ID)
+			assessTodoRun(t, s, task.ID, nil)
+			if _, second := assessTodoRun(t, s, task.ID, nil); second.State != "no_progress" || second.NoProgress != 2 {
+				t.Fatalf("second assessment: %+v", second)
+			}
+			current, _ := taskByID(s, task.ID)
+			cur, _ := s.todoNow(todo.ID)
+			if !current.TodoProgress.Signaled {
+				t.Fatal("the supervisor was not told of the stall")
+			}
+			if asked := cur.Supervision.State == reviewNeedsUser; asked != tc.asks || current.TodoProgress.Escalated != tc.asks {
+				t.Fatalf("asked the owner = %v (escalated %v), want %v", asked, current.TodoProgress.Escalated, tc.asks)
+			}
+			if held := cur.Supervision.parking(); !tc.asks && (held == nil || !held.ParkEndedAt.IsZero() || !held.Until.Equal(park.Until)) {
+				t.Fatalf("the check ended the park: %+v", cur.Supervision)
+			}
+		})
 	}
 }

@@ -1,8 +1,8 @@
 // @vitest-environment jsdom
 import { act, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import type { Todo } from "../../lib/todos";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { Todo, TodoDecisionLaterReceipt } from "../../lib/todos";
 
 vi.hoisted(() => {
   window.matchMedia = ((media: string) => ({
@@ -19,10 +19,13 @@ vi.mock("../../lib/new-agent", async (original) => ({
 import { t } from "../../i18n";
 import { getToken, setToken } from "../../lib/api";
 import { resetManagerChoice } from "../../lib/manager-choice";
-import { getState, refreshTodos, reset, todosPushed } from "../../lib/store";
+import { getState, putTodo, refreshTodos, reset, todosPushed } from "../../lib/store";
+import { taskSummaryToTodo } from "../../lib/todo-domain-wire";
+import type { TaskSummary } from "./types";
 import { HandoverDialog } from "./HandoverDialog";
 import { todoWithDetail, useTodoDetail, useTodoSearchNotes } from "./todo-reads";
 import { checklist, reportText } from "../../lib/supervision-more";
+import { todoReadsChanged } from "../../lib/todo-read-changes";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -224,6 +227,198 @@ it.each([
   expect(todoWithDetail(olderRow, { ...snapshot, data: full }).supervision).toBe(full.supervision);
 });
 
+const coreSummary = (extra: Partial<TaskSummary> = {}): Todo => taskSummaryToTodo({
+  id: row.id, manager: row.manager, title: row.title, updated_at: at, ...extra,
+} as TaskSummary);
+
+it("keeps the detail's ask and decision review while a background refresh is in flight (Core task summary)", () => {
+  const ask = { outcome: "accept", verdict: "needs_user", asked_at: at, summary: "Check the result" };
+  const detailTodo: Todo = {
+    ...full,
+    ask,
+    decision_review: { review_at: at, dismissal_id: "dismiss-1" },
+    decision_later: { round_at: at, later_until: "2026-12-02T08:00:00Z", receipt: "later-1" as TodoDecisionLaterReceipt },
+  };
+  const summaryRow = coreSummary({ phase: "pending_review", ask_pending: true });
+  const merged = todoWithDetail(summaryRow, { loading: true, data: detailTodo });
+  expect(merged.ask).toEqual(ask);
+  expect(merged.decision_review).toEqual({ review_at: at, dismissal_id: "dismiss-1" });
+  expect(merged.decision_later).toEqual(detailTodo.decision_later);
+});
+
+it("drops the detail's ask when a Core task summary has no open ask pending", () => {
+  const detailTodo: Todo = { ...full, ask: { outcome: "accept", verdict: "needs_user", asked_at: at, summary: "Check the result" } };
+  const summaryRow = coreSummary({ phase: "working" });
+  expect(todoWithDetail(summaryRow, { loading: true, data: detailTodo }).ask).toBeUndefined();
+});
+
+it("drops a stale needs_user or blocked decision ask when a Core summary moves to pending_review or working with frozen updated_at", () => {
+  const decideAsk: NonNullable<Todo["ask"]> = {
+    outcome: "decide",
+    verdict: "Which remote alias?",
+    asked_at: at,
+    options: [
+      { label: "Use fallback path", leads_to: "Continue with fallback workspace" },
+      { label: "Provide host alias", leads_to: "Sync against custom remote host" },
+    ],
+  };
+  const needsUserDetail: Todo = {
+    ...full,
+    phase: "needs_you",
+    ask_pending: true,
+    ask: decideAsk,
+    supervision: { supervisor: "dir-1", state: "needs_user" },
+    decision_review: { review_at: at, dismissal_id: "dismiss-1" },
+    decision_later: { round_at: at, later_until: "2026-12-02T08:00:00Z", receipt: "later-1" as TodoDecisionLaterReceipt },
+  };
+  // 1. Answered -> working (omitempty ask_pending absent, updated_at frozen, settled snapshot).
+  const workingRow = coreSummary({ phase: "working" });
+  const workingMerged = todoWithDetail(workingRow, { loading: false, data: needsUserDetail });
+  expect(workingMerged.ask).toBeUndefined();
+  expect(workingMerged.phase).toBe("working");
+
+  // 2. Promoted to user_check (pending_review + ask_pending: true) while cached detail still holds the old decide ask.
+  const userCheckRow = coreSummary({ phase: "pending_review", ask_pending: true });
+  const userCheckLoading = todoWithDetail(userCheckRow, { loading: true, data: needsUserDetail });
+  expect(userCheckLoading.ask).toBeUndefined();
+  expect(userCheckLoading.decision_review).toBeUndefined();
+  expect(userCheckLoading.decision_later).toBeUndefined();
+  expect(userCheckLoading.supervision?.state).toBe("user_check");
+
+  const userCheckSettled = todoWithDetail(userCheckRow, { loading: false, data: needsUserDetail });
+  expect(userCheckSettled.ask).toBeUndefined();
+  expect(userCheckSettled.supervision?.state).toBe("user_check");
+
+  // 3. Blocked decision ask on cached detail is also dropped on pending_review.
+  const blockedDetail: Todo = {
+    ...needsUserDetail,
+    ask: { ...decideAsk, delivery: "blocked", chosen: "Use fallback path" },
+  };
+  expect(todoWithDetail(userCheckRow, { loading: true, data: blockedDetail }).ask).toBeUndefined();
+});
+
+it("honors a row that carries the decision fields and omits them", () => {
+  const detailTodo: Todo = {
+    ...full,
+    ask: { outcome: "accept", verdict: "needs_user", asked_at: at, summary: "Check the result" },
+    decision_review: { review_at: at, dismissal_id: "dismiss-1" },
+    decision_later: { round_at: at, later_until: "2026-12-02T08:00:00Z", receipt: "later-1" as TodoDecisionLaterReceipt },
+  };
+  const merged = todoWithDetail({ ...row, notes: "Review the build output" }, { loading: true, data: detailTodo });
+  expect(merged.ask).toBeUndefined();
+  expect(merged.decision_review).toBeUndefined();
+  expect(merged.decision_later).toBeUndefined();
+});
+
+it("honors omitted decision fields on a legacy list row that carries a phase and empty notes", () => {
+  const detailTodo: Todo = {
+    ...full,
+    ask: { outcome: "accept", verdict: "needs_user", asked_at: at, summary: "Check the result" },
+    decision_review: { review_at: at, dismissal_id: "dismiss-1" },
+    decision_later: { round_at: at, later_until: "2026-12-02T08:00:00Z", receipt: "later-1" as TodoDecisionLaterReceipt },
+  };
+  // A `/todos?fields=list` row: notes are shadowed away, an empty notes preview is omitted, and a structured runtime
+  // report still gives it a phase, so its wire shape alone does not tell it apart from a Core task summary.
+  const legacyRow: Todo = {
+    id: row.id, manager: row.manager, title: row.title, created_at: at, updated_at: at, phase: "working",
+    done_at: null, goal_review: null, spaces: [], agents: [], quiet: false,
+  };
+  const merged = todoWithDetail(legacyRow, { loading: true, data: detailTodo });
+  expect(merged.ask).toBeUndefined();
+  expect(merged.decision_review).toBeUndefined();
+  expect(merged.decision_later).toBeUndefined();
+});
+
+it.each([
+  ["a row carrying the fields", false],
+  ["a Core summary row", true],
+])("honors an explicit clear of the decision fields (%s)", (_name, summaryOnly) => {
+  const detailTodo: Todo = {
+    ...full,
+    ask: { outcome: "accept", verdict: "needs_user", asked_at: at, summary: "Check the result" },
+    decision_review: { review_at: at, dismissal_id: "dismiss-1" },
+    decision_later: { round_at: at, later_until: "2026-12-02T08:00:00Z", receipt: "later-1" as TodoDecisionLaterReceipt },
+  };
+  const base: Todo = summaryOnly ? coreSummary({ phase: "needs_you", ask_pending: true }) : { ...row, notes: "Review the build output" };
+  const cleared: Todo = { ...base, ask: undefined, decision_review: undefined, decision_later: undefined };
+  const merged = todoWithDetail(cleared, { loading: true, data: detailTodo });
+  expect(merged.ask).toBeUndefined();
+  expect(merged.decision_review).toBeUndefined();
+  expect(merged.decision_later).toBeUndefined();
+});
+
+it("keeps a confirmed decision clear across the list refresh that replaces its Core summary row", async () => {
+  const original = vi.mocked(fetch).getMockImplementation()!;
+  let reads = 0;
+  vi.mocked(fetch).mockImplementation((url, init) => url === listURL
+    ? Promise.resolve(Response.json({ todos: [row] }, { headers: { ETag: `W/"list-${++reads}"`, "X-Persona-Todos-Revision": listRevision } }))
+    : original(url, init));
+  row = coreSummary({ phase: "needs_you", ask_pending: true });
+  await act(refreshTodos);
+  putTodo({ ...getState().todos[0], decision_review: undefined, decision_later: undefined, ask: undefined });
+  // The next successful list read replaces the row with the bare summary, which has none of the decision keys.
+  row = coreSummary({ phase: "working" });
+  await act(refreshTodos);
+  expect(reads).toBe(2);
+  const detailTodo: Todo = {
+    ...full,
+    ask: { outcome: "accept", verdict: "needs_user", asked_at: at, summary: "Check the result" },
+    decision_review: { review_at: at, dismissal_id: "dismiss-1" },
+    decision_later: { round_at: at, later_until: "2026-12-02T08:00:00Z", receipt: "later-1" as TodoDecisionLaterReceipt },
+  };
+  const stale = { loading: false, error: new Error("Detail unavailable"), data: detailTodo };
+  expect(todoWithDetail(getState().todos[0], stale).ask).toBeUndefined();
+  expect(todoWithDetail(getState().todos[0], stale).decision_review).toBeUndefined();
+  expect(todoWithDetail(getState().todos[0], stale).decision_later).toBeUndefined();
+  // A summary that says an ask is open again disproves the ask clear, so the detail's ask shows.
+  row = coreSummary({ phase: "needs_you", ask_pending: true });
+  await act(refreshTodos);
+  expect(todoWithDetail(getState().todos[0], { loading: true, data: detailTodo }).ask).toEqual(detailTodo.ask);
+});
+
+it("keeps the list's ask when it carries one during a background refresh", () => {
+  const listAsk = { outcome: "decide", verdict: "Pick one", asked_at: at, summary: "From the list" };
+  const detailTodo: Todo = { ...full, ask: { outcome: "decide", verdict: "Pick one", asked_at: at, summary: "From the detail" } };
+  const merged = todoWithDetail({ ...row, ask: listAsk }, { loading: true, data: detailTodo });
+  expect(merged.ask).toEqual(listAsk);
+});
+
+it("distinguishes authoritative cleared list from older hub list lacking close_guard on detail refresh failure", () => {
+  const staleDetail: Todo = {
+    ...full,
+    updated_at: at,
+    close_guard: { code: "investigation_handoff_open" },
+    view: { phase: "todo", section: "todo", reason: "rest", rank: 0, close_guard: { code: "investigation_handoff_open" } },
+  };
+  const clearedCoreRow: Todo = {
+    ...row,
+    notes: undefined,
+    updated_at: at,
+    close_guard: undefined,
+    close_guard_known: true,
+    view: undefined,
+  };
+  const oldHubCoreRow: Todo = {
+    ...row,
+    notes: undefined,
+    updated_at: at,
+    close_guard: undefined,
+    close_guard_known: undefined,
+    view: undefined,
+  };
+  const clearedLegacyRow: Todo = {
+    ...row,
+    updated_at: at,
+    close_guard: undefined,
+    view: { phase: "todo", section: "todo", reason: "rest", rank: 0 },
+  };
+  const failed = { data: staleDetail, loading: false, error: new Error("Detail unavailable") };
+  expect(todoWithDetail(clearedCoreRow, failed).close_guard).toBeUndefined();
+  expect(todoWithDetail(oldHubCoreRow, failed).close_guard).toEqual({ code: "investigation_handoff_open" });
+  expect(todoWithDetail(clearedLegacyRow, failed).close_guard).toBeUndefined();
+  expect(todoWithDetail(clearedLegacyRow, failed).view?.close_guard).toBeUndefined();
+});
+
 it.each([undefined, projected.manager])("reads full details for Manager %s separately from the list", async (manager) => {
   row = { ...row, manager };
   full = { ...full, manager };
@@ -299,6 +494,49 @@ it("refreshes the open detail if the revision probe skips the list read", async 
   expect(getCalls(searchURL)).toHaveLength(1);
   expect(getCalls(detailURL)).toHaveLength(2);
   expect(detail().textContent).toBe(full.notes);
+});
+
+it.each([200, 500])("rereads the open detail once after a Core 304 and a personal list response of %i", async (status) => {
+  const coreDetail = "/api/v1/tasks/" + projected.id;
+  const revision = "/api/v1/tasks/revision";
+  const personal = "/api/v1/modules/personal-todos/items";
+  const pending = deferred();
+  let pushed = false;
+  getState().features = ["tasks_contracts_v1", "module.personal-todos"];
+  vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+    if (url === revision) return new Response(null, { status: 304 });
+    if (url === personal) return pushed ? pending.promise : Response.json({ items: [] });
+    if (url === coreDetail) return Response.json({ task: full });
+    if (url.startsWith("/api/v1/tasks?")) {
+      return Response.json({ tasks: [] }, { headers: { "X-Persona-Tasks-Revision": listRevision, "X-Persona-Tasks-Owner-Rows": "1" } });
+    }
+    return Response.json({});
+  }));
+  await act(refreshTodos);
+  await show(<DetailProbe manager={row.manager} />);
+  expect(getCalls(coreDetail)).toHaveLength(1);
+
+  vi.useFakeTimers();
+  try {
+    pushed = true;
+    await act(async () => {
+      todosPushed();
+      await vi.dynamicImportSettled();
+      await vi.advanceTimersByTimeAsync(200);
+    });
+    expect(getCalls(revision)).toHaveLength(1);
+    expect(getCalls(personal)).toHaveLength(2);
+    expect(getCalls(coreDetail)).toHaveLength(1);
+    full = { ...full, notes: "Notes after the push" };
+    const response = status === 200 ? { items: [{ id: "personal-1", title: "Reminder" }] } : { error: "Unavailable" };
+    await act(async () => pending.resolve(Response.json(response, { status })));
+    if (status === 200) expect(getState().todos.map((item) => item.id)).toContain("personal-1");
+    else expect(getState().todosError).toBeTruthy();
+    expect(getCalls(coreDetail)).toHaveLength(2);
+    expect(detail().textContent).toBe(full.notes);
+  } finally {
+    vi.useRealTimers();
+  }
 });
 
 it("waits for the full row before handing over and sends notes beyond the preview", async () => {
@@ -423,3 +661,62 @@ it("fetches already loaded older rows outside the bounded search window from the
   const [request] = getCalls("/api/v1/todos/older");
   expect(new Headers(request[1]?.headers).get("X-Persona-Manager")).toBe(old.manager);
 });
+
+describe("a card's detail (#39368)", () => {
+  const reads = () => vi.mocked(fetch).mock.calls.filter(([url]) => url === detailURL).length;
+  function Card({ todo }: { todo: Todo }) {
+    const detail = useTodoDetail(todo.id, todo.manager, todo.card_version);
+    return <p data-card>{todoWithDetail(todo, detail).supervision?.reviews?.at(-1)?.checks?.[0]?.evidence ?? "cut"}</p>;
+  }
+  function Page() {
+    useTodoDetail(projected.id, projected.manager);
+    return null;
+  }
+  const pushed = (change?: "detail") => act(async () => { todoReadsChanged(change); });
+  const text = () => host.querySelector("[data-card]")?.textContent;
+
+  it("is read once, and again only when the card's version moves", async () => {
+    await show(<Card todo={{ ...row, card_version: "v1" }} />);
+    expect(reads()).toBe(1);
+    expect(text()).toBe("Opened on a clean system");
+    await pushed();
+    await pushed("detail");
+    await show(<Card todo={{ ...row, card_version: "v1" }} />);
+    expect(reads()).toBe(1);
+
+    full = { ...full, supervision: { ...full.supervision!, reviews: [{ at, verdict: "rework", checks: [{ criterion: "Installer opens", met: true, evidence: "Opened again" }] }] } };
+    await show(<Card todo={{ ...row, card_version: "v2" }} />);
+    expect(reads()).toBe(2);
+    expect(text()).toBe("Opened again");
+    await pushed();
+    expect(reads()).toBe(2);
+  });
+
+  it("is read on the owner's own write, and on every push while a page of the task is open beside it", async () => {
+    const card = <Card todo={{ ...row, card_version: "v1" }} />;
+    await show(card);
+    await act(async () => { todoReadsChanged({ id: projected.id, manager: projected.manager }); });
+    expect(reads()).toBe(2);
+    await show(<>{card}<Page /></>);
+    await pushed();
+    expect(reads()).toBe(3);
+    await show(card);
+    await pushed();
+    expect(reads()).toBe(3);
+  });
+
+  it("from an older hub names no version and is read on every push", async () => {
+    await show(<Card todo={row} />);
+    await pushed();
+    expect(reads()).toBe(2);
+  });
+
+  it("shows the list's newer row until the moved version is read", async () => {
+    await show(<Card todo={{ ...row, card_version: "v1" }} />);
+    const settled = { data: { ...full, card_version: "v1" }, loading: false };
+    const listed = { ...row, card_version: "v2", decision_later: { round_at: at, later_until: at, receipt: "later_1" } } as Todo;
+    expect(todoWithDetail(listed, settled).decision_later?.receipt).toBe("later_1");
+    expect(todoWithDetail({ ...listed, card_version: "v1" }, settled)).toBe(settled.data);
+  });
+});
+

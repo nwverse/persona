@@ -33,6 +33,10 @@ enum PersonaHostApp: ModuleHost {
         var failed: FailedStart.Message? = nil
         var resend: () -> Void = {}
         var delete: () -> Void = {}
+        /// Whether the page carrying this context also shows the official extension home beside it as a tab
+        /// (the Health workspace in `HealthPlacePage`). Only then may the legacy dashboard hide the sections
+        /// the extension home already provides; direct shell/drawer/iPad pages keep the full dashboard.
+        var besideExtensionHome: Bool = false
     }
 
     /// Where a module's views go, each in one slot.
@@ -43,6 +47,8 @@ enum PersonaHostApp: ModuleHost {
         case chatFooter
         /// Under a tool call (`ModuleSlot.chatCardKinds`).
         case toolCall
+        /// Inside Settings › Health (`ModuleSlot.settings`).
+        case healthSettings
     }
 
     /// What the core hands a view at a place: whichever of these the place has.
@@ -64,12 +70,10 @@ enum PersonaHostApp: ModuleHost {
         case .chatMenu: .toolbarItems
         case .chatFooter: .chatAccessories
         case .toolCall: .chatCardKinds
+        case .healthSettings: .settings
         }
     }
 }
-
-/// A view of an active module at one of the app's places.
-typealias ModulePlaceView = ModuleView<PersonaHostApp>
 
 /// A page of an active module in the app's shell (`ModuleSlot.shellPlaces`).
 typealias ModuleShellPlace = ModuleShellPage<PersonaHostApp>
@@ -161,7 +165,7 @@ enum HubModuleMemory {
     static func remember(hello features: Set<String>, group: String, in defaults: UserDefaults = .standard) -> Bool {
         guard !features.isEmpty else { return false }
         let heard = HubModules(hello: features)
-        guard heard != remembered(group, in: defaults) else { return false }
+        guard heard.published != remembered(group, in: defaults).published else { return false }
         if let stored = heard.stored { defaults.set(stored, forKey: key(group)) } else { defaults.removeObject(forKey: key(group)) }
         return true
     }

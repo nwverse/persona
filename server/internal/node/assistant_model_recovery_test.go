@@ -1,3 +1,5 @@
+//go:build !node_shard || node_assistant
+
 package node
 
 import (
@@ -9,30 +11,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/modelhttp"
+	"github.com/nwverse/persona/server/internal/node/agentexec"
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	"github.com/nwverse/persona/server/internal/node/assistantrecovery"
 	"github.com/nwverse/persona/server/internal/proto"
 )
-
-// A gateway names when an exhausted account is back; the bare clock form is the next such moment in UTC, the dated
-// form is read as written. Other words name no time.
-func TestGatewayAvailableAgain(t *testing.T) {
-	at := time.Date(2026, 11, 14, 15, 16, 0, 0, time.UTC)
-	for _, c := range []struct {
-		text string
-		want time.Time
-		ok   bool
-	}{
-		{"an account becomes available again at 15:48 UTC (in 32m)", time.Date(2026, 11, 14, 15, 48, 0, 0, time.UTC), true},
-		{"an account becomes available again at 09:00 UTC (in 17h44m)", time.Date(2026, 11, 15, 9, 0, 0, 0, time.UTC), true},
-		{"available again at 2026-11-17 04:03 UTC (in 2d12h)", time.Date(2026, 11, 17, 4, 3, 0, 0, time.UTC), true},
-		{"API Error: Rate limit reached", time.Time{}, false},
-		{"available again at 25:00 UTC", time.Time{}, false},
-	} {
-		got, ok := GatewayAvailableAgain(c.text, at)
-		if ok != c.ok || !got.Equal(c.want) {
-			t.Errorf("%q: %v %v, want %v %v", c.text, got, ok, c.want, c.ok)
-		}
-	}
-}
 
 // recoveryTestNode is a node with conversation id recorded as the main conversation on launcher "claude" asking for
 // primary-model, and recovery pinned to an ordered list primary → fallback → last, with sends captured.
@@ -44,7 +28,7 @@ func recoveryTestNode(t *testing.T, id string, isMain, followsSetting bool) (*No
 		return proto.LauncherModels{Models: []proto.AgentModel{{ID: "primary-model"}, {ID: "fallback-model"}, {ID: "last-model"}}}, nil
 	}
 	sent := make(chan modelExecution, 8)
-	assistantRecoverySend = func(_ context.Context, _ *Node, _ *assistantProc, _, _ string, execution modelExecution) error {
+	assistantRecoverySend = func(_ context.Context, _ *Node, _ *nodeassistant.Process, _, _ string, execution modelExecution) error {
 		sent <- execution
 		return nil
 	}
@@ -84,7 +68,7 @@ func TestProtectedConversationsNeverRecoverOnAnotherModel(t *testing.T) {
 		} {
 			t.Run(role.name+"/"+failure, func(t *testing.T) {
 				n, sent := recoveryTestNode(t, id, role.main, role.leader)
-				p := &assistantProc{id: id, agent: "claude", launcher: "claude", model: modelExecution{Model: "primary-model"}}
+				p := testProcAt(agentexec.ProcessStart{ID: id, Agent: "claude", Launcher: "claude"}, agentexec.ProcessRun{}, modelExecution{Model: "primary-model"})
 				n.processes.Register(id, "", p)
 				// Exercise repeated failures, including the old exhausted same-model budget.
 				for attempt := 0; attempt < 3; attempt++ {
@@ -92,7 +76,7 @@ func TestProtectedConversationsNeverRecoverOnAnotherModel(t *testing.T) {
 						t.Fatal("protected failure entered automatic model recovery")
 					}
 				}
-				if p.model.Model != "primary-model" || n.modelRecovery(id) != nil || n.recoveryReg().Lookup(id) != nil || len(sent) != 0 {
+				if nowOf(p).Model.Model != "primary-model" || n.modelRecovery(id) != nil || n.recoveryReg().Lookup(id) != nil || len(sent) != 0 {
 					t.Fatal("protected failure changed model or queued an immediate retry")
 				}
 			})
@@ -251,7 +235,7 @@ func TestDefaultModelRecoveryReturnsAfterProbe(t *testing.T) {
 			if s.ModelFallback == nil || s.ModelFallback.OriginalModel != "default" || !s.ModelFallback.RecoveryReturning {
 				t.Fatalf("an empty default's returning line would be hidden: %+v", s.ModelFallback)
 			}
-			n.unavailable = map[string]time.Time{unavailableKey("claude", "primary-model"): time.Now().Add(time.Hour)}
+			n.unavailable = map[string]time.Time{assistantrecovery.UnavailableKey("claude", "primary-model"): time.Now().Add(time.Hour)}
 			asked := modelExecution{Model: requested, IsMain: true}
 			execution, expired := n.heldFallbackWithExpiry(id, "claude", asked)
 			execution = n.applyModelRecoveryReturn(context.Background(), id, asked.Model, execution, expired)
@@ -265,7 +249,7 @@ func TestDefaultModelRecoveryReturnsAfterProbe(t *testing.T) {
 				t.Fatalf("the fallback hold outlived the confirmed return: %q", got.Model)
 			}
 			n.mu.Lock()
-			_, unavailable := n.unavailable[unavailableKey("claude", "primary-model")]
+			_, unavailable := n.unavailable[assistantrecovery.UnavailableKey("claude", "primary-model")]
 			n.mu.Unlock()
 			if unavailable {
 				t.Fatal("the concrete default's unavailable record outlived the return")
@@ -367,13 +351,14 @@ func TestRecoveryMarkerOnlyForMainAndLeaders(t *testing.T) {
 		{"worker", false, false, false},
 	} {
 		n, sent := recoveryTestNode(t, id, c.isMain, c.follows)
-		p := &assistantProc{id: id, agent: "claude", launcher: "claude", model: modelExecution{Model: "primary-model"}}
+		p := testProcAt(agentexec.ProcessStart{ID: id, Agent: "claude", Launcher: "claude"}, agentexec.ProcessRun{}, modelExecution{Model: "primary-model"})
 		n.processes.Register(id, "", p)
 		if c.want {
 			// Legacy records remain visible even though new protected turns cannot switch.
 			n.recordRecoverySwitch(id, "claude", "primary-model", "", "fallback-model", proto.ModelRecoveryReasonSafeguards, nil, []string{"primary-model", "fallback-model"})
 		} else {
-			if !n.recoverAssistantResult(p, true, "API Error: safeguards flagged this message") {
+			n.recoveryReg().Set(id, &assistantTurnRecovery{retried: map[string]bool{"primary-model": true}, used: map[string]bool{"primary-model": true}})
+			if !n.recoverAssistantResult(p, true, recoveryChoiceFailure(p)) {
 				t.Fatal("worker recovery was disabled")
 			}
 			if e := waitRecoverySend(t, sent); e.Model != "fallback-model" {
@@ -485,70 +470,34 @@ func waitRecovery(t *testing.T, what string, ok func() bool) {
 	waitWithin(t, 3*time.Second, what, ok)
 }
 
-// When the 30-minute fallback hold expires on its own, the next message asks for the configured model again even if no
-// availability probe can run: the marker must not linger after the conversation has effectively returned (#7824).
+// Both an in-memory marker and one reloaded after reconnect must expire with the hold.
 func TestRecoveryMarkerClearsWhenTheHoldExpiresWithoutAProbe(t *testing.T) {
-	const id = "11111111-2222-3333-4444-555555555555"
-	n, _ := recoveryTestNode(t, id, true, false)
-	// A marker on the fallback, and a hold whose window has already passed.
-	n.putModelRecovery(id, &proto.ModelRecovery{From: "primary-model", To: "fallback-model", Reason: proto.ModelRecoveryReasonQuota})
-	n.fallbacks = map[string]*assistantFallback{id: {launcher: "claude",
-		from:  modelExecution{Model: "primary-model"},
-		to:    modelExecution{Model: "fallback-model"},
-		at:    time.Now().Add(-assistantRefusalSticky - time.Minute), // older than both the hold and the sticky window
-		until: time.Now().Add(-time.Minute)}}
-	// No gateway can be probed in this node (assistantModelProbe is replaced by recoveryTestNode to return false).
-	asked := modelExecution{Model: "primary-model"}
-	got := n.heldFallback(id, "claude", asked)
-	if got.Model != "primary-model" {
-		t.Fatalf("the expired hold did not return the asked model: %q", got.Model)
-	}
-	backViaHold := asked.Model == "primary-model" && got.Model == "primary-model"
-	if !backViaHold {
-		t.Fatal("the natural-expiry condition should hold")
-	}
-	// Mirror assistantSend: natural expiry clears only the marker, with no successful probe required.
-	if r := n.modelRecovery(id); r != nil {
-		n.clearModelRecovery(id)
-	}
-	if n.modelRecovery(id) != nil {
-		t.Fatal("the marker outlived the expired hold")
-	}
-	if got := n.heldFallback(id, "claude", asked); got.Model != "primary-model" {
-		t.Fatalf("a later message is not on the configured model: %q", got.Model)
+	const id = recoveryChoiceProvenanceID
+	for _, reconnect := range []bool{false, true} {
+		n, _ := recoveryTestNode(t, id, true, false)
+		n.putModelRecovery(id, &proto.ModelRecovery{From: "primary-model", To: "fallback-model", Reason: proto.ModelRecoveryReasonQuota})
+		age := assistantRefusalSticky + time.Minute
+		if reconnect {
+			n.recoveryMarks = nil
+			age = assistantFallbackHold + time.Minute
+		}
+		asked := modelExecution{Model: "primary-model"}
+		expired := &assistantFallback{launcher: "claude", from: asked, to: modelExecution{Model: "fallback-model"},
+			at: time.Now().Add(-age), until: time.Now().Add(-time.Minute)}
+		n.fallbacks = map[string]*assistantFallback{id: expired}
+		if n.modelRecovery(id) == nil {
+			t.Fatalf("reconnect=%t: missing preexisting marker", reconnect)
+		}
+		if got := recoveryChoiceClassify(n, "claude", asked); got.Model != asked.Model {
+			t.Fatalf("reconnect=%t: expired hold kept %q", reconnect, got.Model)
+		}
+		if st, _ := n.state.get(id); st.ModelRecovery != nil || n.modelRecovery(id) != nil || n.heldFallback(id, "claude", asked).Model != asked.Model {
+			t.Fatalf("reconnect=%t: marker or fallback survived expiry", reconnect)
+		}
 	}
 }
 
-// A reconnect has the same expired hold and persisted marker, but no recoveryMarks map entry yet.
-func TestRecoveryStateOnlyMarkerClearsWhenTheHoldExpiresWithoutAProbe(t *testing.T) {
-	const id = "11111111-2222-3333-4444-555555555555"
-	n, _ := recoveryTestNode(t, id, true, false)
-	n.putModelRecovery(id, &proto.ModelRecovery{From: "primary-model", To: "fallback-model", Reason: proto.ModelRecoveryReasonQuota})
-	n.recoveryMarks = nil
-	n.fallbacks = map[string]*assistantFallback{id: {launcher: "claude",
-		from: modelExecution{Model: "primary-model"}, to: modelExecution{Model: "fallback-model"},
-		at: time.Now().Add(-assistantFallbackHold - time.Minute), until: time.Now().Add(-time.Minute)}}
-	if r := n.modelRecovery(id); r == nil {
-		t.Fatal("the state-only marker is not visible before assistantSend")
-	}
-	asked := modelExecution{Model: "primary-model"}
-	got := n.heldFallback(id, "claude", asked)
-	backViaHold := asked.Model == "primary-model" && got.Model == "primary-model"
-	if !backViaHold {
-		t.Fatalf("the expired hold did not reach assistantSend's backViaHold branch: %+v", got)
-	}
-	// Mirror assistantSend's natural-expiry branch: clear the marker but keep the sticky fallback record.
-	n.clearModelRecovery(id)
-	if n.modelRecovery(id) != nil {
-		t.Fatal("the state-only marker outlived the expired hold")
-	}
-	if st, _ := n.state.get(id); st.ModelRecovery != nil {
-		t.Fatal("the state-only marker was not cleared from session state")
-	}
-}
-
-// Natural hold expiry clears the visible marker, but a new 429 inside the two-hour sticky window goes straight to the
-// fallback instead of paying for another same-model retry. This drives the real assistantSend branch and needs no zsh.
+// A protected send clears even a pre-upgrade sticky hold.
 func TestRecoveryHoldExpiryKeepsStickyFallback(t *testing.T) {
 	const id = "11111111-2222-3333-4444-555555555555"
 	n, sent := recoveryTestNode(t, id, true, false)
@@ -557,8 +506,8 @@ func TestRecoveryHoldExpiryKeepsStickyFallback(t *testing.T) {
 	n.fallbacks = map[string]*assistantFallback{id: {launcher: "claude",
 		from: modelExecution{Model: "primary-model"}, to: modelExecution{Model: "fallback-model"},
 		at: time.Now().Add(-assistantFallbackHold - time.Minute), until: time.Now().Add(-time.Minute)}}
-	n.unavailable = map[string]time.Time{unavailableKey("claude", "primary-model"): time.Now().Add(time.Hour)}
-	p := &assistantProc{id: id, agent: "claude", launcher: "claude", model: modelExecution{Model: "primary-model"}}
+	n.unavailable = map[string]time.Time{assistantrecovery.UnavailableKey("claude", "primary-model"): time.Now().Add(time.Hour)}
+	p := testProcAt(agentexec.ProcessStart{ID: id, Agent: "claude", Launcher: "claude"}, agentexec.ProcessRun{}, modelExecution{Model: "primary-model"})
 	n.processes.Register(id, "", p)
 	sentinel := errors.New("stop after assistantSend chooses the configured model")
 	probeKey := n.home + "\x00claude\x00primary-model"
@@ -580,7 +529,7 @@ func TestRecoveryHoldExpiryKeepsStickyFallback(t *testing.T) {
 	}
 	n.mu.Lock()
 	from, launcher, sticky := n.recentFallback(id)
-	_, unavailableKept := n.unavailable[unavailableKey("claude", "primary-model")]
+	_, unavailableKept := n.unavailable[assistantrecovery.UnavailableKey("claude", "primary-model")]
 	n.mu.Unlock()
 	if sticky || unavailableKept {
 		t.Fatalf("protected send retained legacy fallback: %+v %q %v", from, launcher, sticky)
@@ -692,7 +641,7 @@ func TestRecoveryConfirmedReturnReleasesFallbackThroughAssistantSend(t *testing.
 			}
 			n.fallbacks = map[string]*assistantFallback{id: {launcher: "claude",
 				from: modelExecution{Model: "primary-model"}, to: modelExecution{Model: "fallback-model"}, at: at, until: until}}
-			n.unavailable = map[string]time.Time{unavailableKey("claude", "primary-model"): time.Now().Add(time.Hour)}
+			n.unavailable = map[string]time.Time{assistantrecovery.UnavailableKey("claude", "primary-model"): time.Now().Add(time.Hour)}
 			var probes atomic.Int32
 			assistantModelProbe = func(_ context.Context, _ *Node, _, model string) bool {
 				if model != "primary-model" {
@@ -724,7 +673,7 @@ func TestRecoveryConfirmedReturnReleasesFallbackThroughAssistantSend(t *testing.
 			}
 			n.mu.Lock()
 			_, _, sticky := n.recentFallback(id)
-			_, unavailable := n.unavailable[unavailableKey("claude", "primary-model")]
+			_, unavailable := n.unavailable[assistantrecovery.UnavailableKey("claude", "primary-model")]
 			n.mu.Unlock()
 			if sticky {
 				t.Fatal("the confirmed return left the fallback hold or sticky record")
@@ -808,7 +757,7 @@ func TestClearAssistantRecoveryReleasesWithoutDeadlock(t *testing.T) {
 		t.Fatal("the state-only marker is not visible before the release")
 	}
 	// A recovery that switched, now answered on the configured model again.
-	p := &assistantProc{id: id, agent: "claude", launcher: "claude", model: modelExecution{Model: "primary-model"}}
+	p := testProcAt(agentexec.ProcessStart{ID: id, Agent: "claude", Launcher: "claude"}, agentexec.ProcessRun{}, modelExecution{Model: "primary-model"})
 	n.processes.Register(id, "", p)
 	n.recoveryReg().Replace(map[string]*assistantTurnRecovery{id: {
 		retried: map[string]bool{}, used: map[string]bool{}, launcher: "claude",
@@ -843,8 +792,8 @@ func TestClearAssistantRecoveryAcceptsLauncherDefault(t *testing.T) {
 	const id = "11111111-2222-3333-4444-555555555555"
 	n, _ := recoveryTestNode(t, id, true, false)
 	n.putModelRecovery(id, &proto.ModelRecovery{From: "", ProbeFrom: "primary-model", To: "fallback-model", Reason: proto.ModelRecoveryReasonServer})
-	n.unavailable = map[string]time.Time{unavailableKey("claude", "primary-model"): time.Now().Add(time.Hour)}
-	p := &assistantProc{id: id, agent: "claude", launcher: "claude", model: modelExecution{Model: ""}}
+	n.unavailable = map[string]time.Time{assistantrecovery.UnavailableKey("claude", "primary-model"): time.Now().Add(time.Hour)}
+	p := testProcAt(agentexec.ProcessStart{ID: id, Agent: "claude", Launcher: "claude"}, agentexec.ProcessRun{}, modelExecution{Model: ""})
 	n.processes.Register(id, "", p)
 	n.recoveryReg().Replace(map[string]*assistantTurnRecovery{id: {
 		retried: map[string]bool{}, used: map[string]bool{}, launcher: "claude",
@@ -866,7 +815,7 @@ func TestClearAssistantRecoveryAcceptsLauncherDefault(t *testing.T) {
 		t.Fatal("the default marker remains persisted")
 	}
 	n.mu.Lock()
-	_, unavailable := n.unavailable[unavailableKey("claude", "primary-model")]
+	_, unavailable := n.unavailable[assistantrecovery.UnavailableKey("claude", "primary-model")]
 	f := n.fallbacks[id]
 	n.mu.Unlock()
 	if unavailable {
@@ -883,12 +832,16 @@ func TestProtectedExecutionBeforeSessionState(t *testing.T) {
 	for _, execution := range []modelExecution{
 		{Model: "primary-model", IsMain: true},
 		{Model: "primary-model", FollowsSetting: true},
+		{Model: "primary-model", Source: modelhttp.Source{Role: "main"}},
+		{Model: "primary-model", Supervision: true},
 	} {
 		n, sent := recoveryTestNode(t, id, false, false)
-		p := &assistantProc{id: id, agent: "claude", launcher: "claude", model: execution}
+		p := testProcAt(agentexec.ProcessStart{ID: id, Agent: "claude", Launcher: "claude"}, agentexec.ProcessRun{}, execution)
 		n.processes.Register(id, "", p)
-		if n.recoverAssistantResult(p, true, "API Error: Request rejected (429) · upstream account quota usage limit has been reached; an account becomes available again at 23:59 UTC (in 32m)", proto.TurnErrorTransient, assistantRecordKind) || len(sent) != 0 {
-			t.Fatal("an unpersisted protected role entered quota fallback")
+		for _, failure := range []string{"API Error: Request rejected (429) · upstream account quota usage limit has been reached; an account becomes available again at 23:59 UTC (in 32m)", "API Error: safeguards flagged this message"} {
+			if n.recoverAssistantResult(p, true, failure, proto.TurnErrorTransient, assistantRecordKind) || len(sent) != 0 {
+				t.Fatalf("an unpersisted protected role entered fallback after %s", failure)
+			}
 		}
 	}
 }
@@ -897,11 +850,11 @@ func TestQueuedProtectedRecoveryCannotSwitch(t *testing.T) {
 	const id = "11111111-2222-3333-4444-555555555555"
 	n, sent := recoveryTestNode(t, id, false, true)
 	execution := modelExecution{Model: "primary-model"}
-	p := &assistantProc{id: id, agent: "claude", launcher: "claude", model: execution}
+	p := testProcAt(agentexec.ProcessStart{ID: id, Agent: "claude", Launcher: "claude"}, agentexec.ProcessRun{}, execution)
 	n.processes.Register(id, "", p)
 	r := n.newAssistantRecovery(id, "claude", execution, execution.Model, execution.Model, "")
 	n.runAssistantRecovery(p, r, "claude", "", execution, execution.Model, false)
-	if p.model.Model != execution.Model || len(sent) != 0 || n.recoveryReg().Lookup(id) != nil {
+	if nowOf(p).Model.Model != execution.Model || len(sent) != 0 || n.recoveryReg().Lookup(id) != nil {
 		t.Fatal("a queued legacy recovery switched the protected model")
 	}
 }
@@ -917,7 +870,7 @@ func TestProtectedClaudeQuotaClassificationRetainsResetWait(t *testing.T) {
 			writeRefusalTranscript(t, n, id, `{"type":"assistant","uuid":"quota","timestamp":"2026-11-20T12:00:00Z","isApiErrorMessage":true,"apiErrorStatus":429,"message":{"role":"assistant","model":"<synthetic>","content":[{"type":"text","text":"API Error: Request rejected (429) · upstream account quota usage limit has been reached; an account becomes available again at 13:00 UTC (in 60m)"}]}}`)
 			kinds := n.claudeResultKinds(id)
 			want := proto.TurnErrorTransient
-			if protected && !strict {
+			if !strict {
 				want = proto.TurnErrorUsageLimit
 			}
 			if len(kinds) != 2 || kinds[0] != want || kinds[1] != assistantRecordKind {
@@ -930,7 +883,7 @@ func TestProtectedClaudeQuotaClassificationRetainsResetWait(t *testing.T) {
 func TestProtectedSendWithoutLegacyRecoveryKeepsSharedAvailability(t *testing.T) {
 	const id = "11111111-2222-3333-4444-555555555555"
 	n, _ := recoveryTestNode(t, id, true, false)
-	key := unavailableKey("claude", "primary-model")
+	key := assistantrecovery.UnavailableKey("claude", "primary-model")
 	n.unavailable = map[string]time.Time{key: time.Now().Add(time.Hour)}
 	sentinel := errors.New("configured model selected")
 	probeKey := n.home + "\x00claude\x00primary-model"
@@ -964,7 +917,7 @@ func TestProtectedStrictTaskKeepsOneSameModelRetry(t *testing.T) {
 		} {
 			n, sent := recoveryTestNode(t, id, main, !main)
 			execution := modelExecution{Strict: true, Model: "primary-model", IsMain: main, FollowsSetting: !main}
-			p := &assistantProc{id: id, agent: "claude", launcher: "claude", model: execution}
+			p := testProcAt(agentexec.ProcessStart{ID: id, Agent: "claude", Launcher: "claude"}, agentexec.ProcessRun{}, execution)
 			n.processes.Register(id, "", p)
 			if !n.recoverAssistantResult(p, true, failure, proto.TurnErrorTransient, assistantRecordKind) {
 				t.Fatalf("strict protected task lost its same-model retry: %s", failure)
@@ -999,7 +952,7 @@ func TestStrictTaskSkipsLocalNetworkRetry(t *testing.T) {
 		"stream disconnected before completion: custom provider connection failed: DNS 解析失败",
 	} {
 		n, sent := recoveryTestNode(t, id, false, true)
-		p := &assistantProc{id: id, agent: "claude", launcher: "claude", model: modelExecution{Strict: true, Model: "primary-model", FollowsSetting: true}}
+		p := testProcAt(agentexec.ProcessStart{ID: id, Agent: "claude", Launcher: "claude"}, agentexec.ProcessRun{}, modelExecution{Strict: true, Model: "primary-model", FollowsSetting: true})
 		n.processes.Register(id, "", p)
 		if n.recoverAssistantResult(p, true, failure, proto.TurnErrorTransient, assistantRecordKind) || len(sent) != 0 {
 			t.Fatalf("strict task retried local network failure %q (sent=%d)", failure, len(sent))
@@ -1135,4 +1088,41 @@ func TestProbeModelRecoveriesIgnoresStaleProbeAfterMarkerChanges(t *testing.T) {
 			t.Fatalf("stale probe resurrected cleared marker: %+v", got)
 		}
 	})
+}
+
+// After the manager convergence (#41500) a supervision delivery on an existing session carries the conversation's
+// own execution, so persisting it must leave the owner's launcher, model, effort, fingerprint and follows setting.
+func TestSupervisionWithOwnerExecutionLeavesTheOwnerModel(t *testing.T) {
+	const id = recoveryChoiceProvenanceID
+	n, _ := recoveryTestNode(t, id, true, false)
+	st, _ := n.state.get(id)
+	st.ModelEffort, st.ModelFingerprint, st.FollowsSetting = "high", "owner", true
+	n.state.put(id, st)
+	n.persistAssistantSendMetadata(id, st.Launcher, st.Cwd, modelExecution{Supervision: true, Model: st.Model, Effort: "high", Fingerprint: "owner", IsMain: true, FollowsSetting: true}, false, true, true)
+	if got, _ := n.state.get(id); got.Launcher != st.Launcher || got.Model != st.Model || got.ModelEffort != st.ModelEffort || got.ModelFingerprint != st.ModelFingerprint || got.FollowsSetting != st.FollowsSetting {
+		t.Fatal("a converged supervision turn changed the owner's next model")
+	}
+}
+
+// A message runs on the fallback its conversation is held on, not under the mark of the manager's message that fallback
+// answered: the owner's next one is the owner's.
+func TestHeldFallbackDoesNotMakeTheOwnersMessageASupervisionOne(t *testing.T) {
+	f, cwd := toolSearchCLITest(t), t.TempDir()
+	configured := modelExecution{Model: "primary-model", Fingerprint: "fp-main"}
+	id, err := f.n.assistantSend(t.Context(), "", cwd, "claude", "original request", nil, "", "", configured)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.idle(t, id)
+	fallback := modelExecution{Model: "fallback-model", Supervision: true}
+	f.n.mu.Lock()
+	f.n.holdFallback(id, "claude", configured, fallback)
+	f.n.mu.Unlock()
+	if _, err := f.n.assistantSend(t.Context(), id, cwd, "claude", "next message", nil, "", "", configured); err != nil {
+		t.Fatal(err)
+	}
+	f.idle(t, id)
+	if model := nowOf(f.proc(id)).Model; model.Model != fallback.Model || model.Supervision {
+		t.Fatalf("the owner's message runs on %q, marked as the manager's: %v", model.Model, model.Supervision)
+	}
 }

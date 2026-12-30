@@ -102,6 +102,7 @@ func (s *primaryQueueStore) DeviceTokens(ctx context.Context) ([]db.DeviceToken,
 func primaryPhoneHub(t *testing.T, tools ...string) (*Hub, *primaryQueueStore, *fleetPushSink) {
 	t.Helper()
 	h := newTestHub(t)
+	setDefaultManagerFeatures(h, []string{"modules", "module.health"})
 	store := &primaryQueueStore{meshStore: newMeshStore()}
 	h.store = store
 	sink := &fleetPushSink{}
@@ -134,16 +135,10 @@ func phoneToolsNamed(names ...string) []proto.Tool {
 	return tools
 }
 
-// connectPhone connects device's app (credential dev_<device>) and registers its tools.
+// connectPhone connects device's app (credential dev_<device>), which names no OS, and registers its tools.
 func connectPhone(t *testing.T, h *Hub, device, name, platform string, tools ...string) *client {
 	t.Helper()
-	c := &client{hub: h, device: "dev_" + device, role: roleFull, out: make(chan []byte, 16)}
-	addTestClient(h, c)
-	reg, _ := json.Marshal(map[string]any{"type": "register_phone", "device_id": device, "device_name": name, "platform": platform,
-		"tools": phoneToolsNamed(tools...)})
-	h.onClientMessage(context.Background(), c, reg)
-	waitHelloWrites(t, h)
-	return c
+	return connectPhoneWithOS(t, h, device, name, platform, "", tools...)
 }
 
 // choosePrimary chooses credential as the primary device, as the setting route does.
@@ -600,6 +595,6 @@ func TestGoldenPhonePrimaryPrompts(t *testing.T) {
 	golden(t, "phone_primary_offline", prompts.RenderPhonePrimaryOffline(prompts.PhonePrimaryOffline{Primary: "iPhone"}))
 	golden(t, "phone_tool_not_offered", prompts.RenderPhoneToolNotOffered(prompts.PhoneToolNotOffered{Device: "iPhone", Tool: "phone_health_summary"}))
 	golden(t, "phone_tool_not_offered.unnamed", prompts.RenderPhoneToolNotOffered(prompts.PhoneToolNotOffered{Tool: "phone_health_summary"}))
-	golden(t, "phone_health_no_ios_device", prompts.RenderPhoneHealthNoIOSDevice(prompts.PhoneHealthNoIOSDevice{Device: "Test iPad", Tool: "phone_health_summary"}))
-	golden(t, "phone_health_no_ios_device.unnamed", prompts.RenderPhoneHealthNoIOSDevice(prompts.PhoneHealthNoIOSDevice{Tool: "phone_health_summary"}))
+	golden(t, "phone_health_no_ios_device", prompts.RenderPhoneToolNoIOSDevice("tools/phone_health_no_ios_device", "Test iPad", "phone_health_summary"))
+	golden(t, "phone_health_no_ios_device.unnamed", prompts.RenderPhoneToolNoIOSDevice("tools/phone_health_no_ios_device", "", "phone_health_summary"))
 }

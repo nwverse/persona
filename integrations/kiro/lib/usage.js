@@ -28,49 +28,120 @@ function fitLabel(name, suffix) {
   return clipped ? `${clipped} ${suffix}` : undefined
 }
 
-// A date-only value ("2027-01-01") names midnight UTC.
+function formatCredits(value) {
+  return Number.isInteger(value) ? String(value) : String(Number(value.toPrecision(12)))
+}
+
+// A date-only value ("2027-01-01") names midnight UTC; full RFC 3339 timestamps require an explicit
+// zone and preserve both their instant and encoded calendar date for monthly cycle span arithmetic.
 function resetDay(value) {
   if (typeof value !== 'string') return undefined
-  const match = /^(\d{4})-(\d{2})-(\d{2})/.exec(value.trim())
+  const trimmed = value.trim()
+  const match = /^(\d{4})-(\d{2})-(\d{2})(?:[Tt](\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?(?:[Zz]|([+-])(\d{2}):(\d{2})))?$/.exec(trimmed)
   if (!match) return undefined
   const year = Number(match[1])
   const month = Number(match[2])
   const day = Number(match[3])
-  const ms = Date.UTC(year, month - 1, day)
-  const parsed = new Date(ms)
+  if (year < 100) return undefined
+  const dayMs = Date.UTC(year, month - 1, day)
+  const parsed = new Date(dayMs)
   // Reject dates that Date.UTC normalized into another day or month.
   if (parsed.getUTCFullYear() !== year || parsed.getUTCMonth() !== month - 1 || parsed.getUTCDate() !== day) {
     return undefined
   }
-  return ms
+  if (match[4] === undefined) {
+    return { ms: dayMs, year, month, day, hour: 0, minute: 0, second: 0, millis: 0, wallMs: dayMs }
+  }
+  const hour = Number(match[4])
+  const minute = Number(match[5])
+  const second = Number(match[6])
+  if (hour > 23 || minute > 59 || second > 59) return undefined
+  let offsetMinutes = 0
+  if (match[8] !== undefined) {
+    const offHour = Number(match[9])
+    const offMinute = Number(match[10])
+    if (offHour > 23 || offMinute > 59) return undefined
+    offsetMinutes = (match[8] === '-' ? -1 : 1) * (offHour * 60 + offMinute)
+  }
+  const millis = match[7] ? Number(match[7].slice(0, 3).padEnd(3, '0')) : 0
+  const wallMs = Date.UTC(year, month - 1, day, hour, minute, second, millis)
+  const ms = wallMs - offsetMinutes * 60_000
+  if (!Number.isFinite(ms) || new Date(ms).getUTCFullYear() < 100) return undefined
+  return { ms, year, month, day, hour, minute, second, millis, wallMs }
 }
 
 function monthly(entry, cycleReset) {
   if (!entry || entry.hasLimit !== true || !finite(entry.limit) || entry.limit <= 0) return undefined
-  const label = fitLabel('Monthly', String(entry.limit))
-  const resetAt = resetDay(cycleReset)
-  if (!label || resetAt === undefined) return undefined
+  const label = fitLabel('Monthly', formatCredits(entry.limit))
+  const reset = resetDay(cycleReset)
+  if (!label || reset === undefined) return undefined
   let used = entry.percentage
-  if (!finite(used)) used = finite(entry.used) ? (entry.used / entry.limit) * 100 : NaN
+  if (!finite(used)) {
+    used = finite(entry.used)
+      ? (entry.used <= 0 ? 0 : entry.used >= entry.limit ? 100 : (entry.used / entry.limit) * 100)
+      : NaN
+  }
   if (!finite(used)) return undefined
-  const reset = new Date(resetAt)
-  const previous = Date.UTC(reset.getUTCFullYear(), reset.getUTCMonth() - 1, reset.getUTCDate())
-  const minutes = Math.round((resetAt - previous) / 60_000)
+  const prevLastDay = new Date(Date.UTC(reset.year, reset.month - 1, 0)).getUTCDate()
+  const prevWallMs = Date.UTC(
+    reset.year,
+    reset.month - 2,
+    Math.min(reset.day, prevLastDay),
+    reset.hour,
+    reset.minute,
+    reset.second,
+    reset.millis,
+  )
+  const minutes = Math.round((reset.wallMs - prevWallMs) / 60_000)
   if (!Number.isSafeInteger(minutes) || minutes <= 0) return undefined
-  return { label, window_minutes: minutes, used_percent: clamp(used), resets_at: reset.toISOString() }
+  return { label, window_minutes: minutes, used_percent: clamp(used), resets_at: new Date(reset.ms).toISOString() }
 }
 
-function allowance(entry, now) {
-  if (!entry || typeof entry.name !== 'string' || !entry.name.trim()) return undefined
-  if (!finite(entry.total) || entry.total <= 0 || !finite(entry.used) || !finite(entry.daysUntilExpiry)) return undefined
-  const days = Math.floor(entry.daysUntilExpiry)
-  const label = fitLabel(entry.name.trim(), String(entry.total))
-  const minutes = Math.max(1, days) * 1_440
-  if (!label || !Number.isSafeInteger(minutes)) return undefined
-  const start = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate())
-  const reset = new Date(start + days * DAY_MS)
-  if (!Number.isFinite(reset.getTime())) return undefined
-  return { label, window_minutes: minutes, used_percent: clamp((entry.used / entry.total) * 100), resets_at: reset.toISOString() }
+// Kiro may grant several bonuses that expire on the same day; the hub deduplicates windows by
+// length, so entries sharing a window length become one window with their totals added.
+// Entries group by the clamped day count that also sets window_minutes: a negative
+// daysUntilExpiry has already expired and is skipped, while 0..1 day and 1..2 days both fall
+// into the same 1-day (1440 minute) window. Each entry's used amount is clamped to
+// [0, total] before summing so one malformed entry cannot skew the group's percentage.
+function allowances(data, now) {
+  const groups = new Map()
+  for (const key of ['bonusCredits', 'addOnCredits']) {
+    for (const entry of Array.isArray(data[key]) ? data[key] : []) {
+      if (!entry || typeof entry.name !== 'string' || !entry.name.trim()) continue
+      if (!finite(entry.total) || entry.total <= 0 || !finite(entry.used) || !finite(entry.daysUntilExpiry)) continue
+      if (entry.daysUntilExpiry < 0) continue
+      const days = Math.max(1, Math.floor(entry.daysUntilExpiry))
+      const minutes = days * 1_440
+      if (!Number.isSafeInteger(minutes)) continue
+      const start = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate())
+      const reset = new Date(start + days * DAY_MS)
+      if (!Number.isFinite(reset.getTime())) continue
+      const used = Math.min(entry.total, Math.max(0, entry.used))
+      const group = groups.get(days)
+      if (group) {
+        const nextTotal = group.total + entry.total
+        const nextUsed = group.used + used
+        if (!finite(nextTotal) || !finite(nextUsed)) continue
+        group.used = nextUsed
+        group.total = nextTotal
+        group.count++
+      } else {
+        groups.set(days, { name: entry.name.trim(), minutes, reset, used, total: entry.total, count: 1 })
+      }
+    }
+  }
+  const windows = []
+  for (const group of groups.values()) {
+    const label = fitLabel(group.count > 1 ? 'Bonus' : group.name, formatCredits(group.total))
+    if (!label) continue
+    const usedPercent = group.used >= group.total ? 100 : (group.used / group.total) * 100
+    if (!finite(usedPercent)) continue
+    windows.push({
+      label, window_minutes: group.minutes,
+      used_percent: clamp(usedPercent), resets_at: group.reset.toISOString(),
+    })
+  }
+  return windows
 }
 
 /**
@@ -85,17 +156,25 @@ export function usageReport(data, now = new Date()) {
   const plan = planName && Buffer.byteLength(planName) <= 128 ? planName : undefined
   const windows = []
   const add = (window) => {
-    if (window) windows.push(window)
+    if (window && windows.length < MAX_WINDOWS) windows.push(window)
     return windows.length >= MAX_WINDOWS
   }
+  const monthlyWindows = []
   for (const entry of Array.isArray(data.usageBreakdowns) ? data.usageBreakdowns : []) {
-    if (add(monthly(entry, data.billingCycleReset))) break
+    const window = monthly(entry, data.billingCycleReset)
+    if (window) monthlyWindows.push(window)
   }
-  for (const key of ['bonusCredits', 'addOnCredits']) {
-    for (const entry of Array.isArray(data[key]) ? data[key] : []) {
-      if (add(allowance(entry, at))) break
+  const allowanceWindows = allowances(data, at)
+  // A full monthly window would hide the allowances the account can still spend.
+  const hasUnusedAllowance = allowanceWindows.some((window) => window.used_percent < 100)
+  for (const window of monthlyWindows) {
+    if (hasUnusedAllowance && window.used_percent >= 100) continue
+    if (add(window)) break
+  }
+  if (windows.length < MAX_WINDOWS) {
+    for (const window of allowanceWindows) {
+      if (add(window)) break
     }
-    if (windows.length >= MAX_WINDOWS) break
   }
   return {
     provider: 'kiro', name: plan || 'Kiro', ...(plan ? { plan } : {}),

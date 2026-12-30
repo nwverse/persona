@@ -14,6 +14,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/notifylog"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
+	"github.com/nwverse/persona/server/internal/assistant/settings/savedtest"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -247,7 +248,7 @@ func TestRoutineDoneIsRecordedWithTheDeliveryResult(t *testing.T) {
 		s.publish(context.Background()) // as the origin backfill does: a list set by hand raced it (#28324)
 		ft.sessions("mac", proto.Session{MachineID: "mac", SessionID: "sess-r", Title: "Morning brief", Assistant: true,
 			Status: proto.StatusDone, LastText: "Brief is ready", UpdatedAt: now})
-		tb := s.turnsBook()
+		tb := &s.fleet.done
 		tb.Working("mac/sess-r", now.Add(-time.Minute))
 		gen := tb.Ended("mac/sess-r", now.Add(-time.Second), false)
 		s.notifyFinishedNow("mac", "sess-r", gen, s.notifyTimings(), supervisionEnd{})
@@ -461,10 +462,8 @@ func TestRecentlyNotifiedIsLiveThroughTheSnapshotCache(t *testing.T) {
 	p := ContextParams{SessionID: "main-0000-0000", MachineID: "server"}
 	startBefore := s.claudeMD(ctx, "server", false)
 	first := s.Context(ctx, p)
-	s.live.mu.Lock()
-	cachedAt := s.live.at
-	cached := s.live.snap
-	s.live.mu.Unlock()
+	cachedAt := s.live.cache.Read().At()
+	cached := liveSnap(s)
 	if cached == nil || time.Since(cachedAt) > time.Second {
 		t.Fatalf("the snapshot is not cached (%v ago, %v)", time.Since(cachedAt), cached)
 	}
@@ -473,9 +472,7 @@ func TestRecentlyNotifiedIsLiveThroughTheSnapshotCache(t *testing.T) {
 	}
 	notifyAs(t, s, "work-0000-0000", "Disk is almost full")
 	second := s.Context(ctx, p)
-	s.live.mu.Lock()
-	reused := s.live.at.Equal(cachedAt)
-	s.live.mu.Unlock()
+	reused := s.live.cache.Read().At().Equal(cachedAt)
 	if !reused {
 		t.Fatal("the snapshot was read again: the test no longer reaches the cache")
 	}
@@ -503,31 +500,6 @@ func TestRecentlyNotifiedIsLiveThroughTheSnapshotCache(t *testing.T) {
 	}
 }
 
-// The hub numbers the snapshots it answers in the order their live parts were read, across concurrent messages.
-func TestContextRevisionsOnlyGrow(t *testing.T) {
-	var c contextRevisions
-	var mu sync.Mutex
-	var seen []int64
-	var wg sync.WaitGroup
-	for range 50 {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			var read int64
-			rev := c.readLive(func() { mu.Lock(); read = int64(len(seen)); seen = append(seen, -1); mu.Unlock() })
-			mu.Lock()
-			seen[read] = rev
-			mu.Unlock()
-		}()
-	}
-	wg.Wait()
-	for i := 1; i < len(seen); i++ {
-		if seen[i] <= seen[i-1] {
-			t.Fatalf("revision %d after %d: the order of the reads is lost", seen[i], seen[i-1])
-		}
-	}
-}
-
 // Quoting a title never makes the snapshot longer than the budget allows: a title of escapes is shortened by the
 // budget like any other, not by hard-cutting what is above it.
 func TestRecentlyNotifiedEscapedTitlesStayWithinTheBudget(t *testing.T) {
@@ -548,7 +520,7 @@ func TestRecentlyNotifiedEscapedTitlesStayWithinTheBudget(t *testing.T) {
 func TestDirectSnapshotCarriesTheExceptions(t *testing.T) {
 	s, _ := notifyHub(t)
 	ctx := context.Background()
-	setSettings(t, s, func(v *Settings) { v.OrchestrationPolicy = orchestrationAutonomous })
+	setSettings(t, s, func(v *Settings) { v.Permissions = savedtest.Autonomous(v.Permissions) })
 	p := ContextParams{SessionID: "main-0000-0000", MachineID: "server"}
 	if first := s.Context(ctx, p).Text; !s.settings(ctx).directPromptOn() || strings.Contains(first, "没成功的定时任务") || strings.Contains(first, "被静音没响") {
 		t.Fatalf("not the direct profile, or an exception before anything happened:\n%s", first)
@@ -558,11 +530,9 @@ func TestDirectSnapshotCarriesTheExceptions(t *testing.T) {
 			kind: assistantwire.NotificationKindNotifyUser, source: cardNotifyUser, title: fmt.Sprint("held=", held), body: "x",
 			machineID: "server", sessionID: "main-0000-0000", spaceKnown: true, held: held})
 	}
-	s.live.mu.Lock()
-	s.live.snap.Missed, s.live.snap.MissedTotal = []prompts.SnapshotMiss{{At: time.Now(), Label: "Nightly backup", Why: "disk full"}}, 1
-	s.live.snap.OpenTodos = append(s.live.snap.OpenTodos, prompts.SnapshotOpenTodo{ID: "todo_ok", Title: "Started fine"},
+	liveSnap(s).Missed, liveSnap(s).MissedTotal = []prompts.SnapshotMiss{{At: time.Now(), Label: "Nightly backup", Why: "disk full"}}, 1
+	liveSnap(s).OpenTodos = append(liveSnap(s).OpenTodos, prompts.SnapshotOpenTodo{ID: "todo_ok", Title: "Started fine"},
 		prompts.SnapshotOpenTodo{ID: "todo_bad", Title: "Rename the photos", Failed: true})
-	s.live.mu.Unlock()
 	got := s.Context(ctx, p).Text
 	for _, want := range []string{`P0 "held=true"`, `Nightly backup 失败了: disk full`, `"Rename the photos" (todo_bad)`} {
 		if !strings.Contains(got, want) || strings.Contains(got, "held=false") || strings.Contains(got, "Started fine") {

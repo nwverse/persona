@@ -2,6 +2,7 @@ package assistant
 
 import (
 	"context"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -15,6 +16,7 @@ import (
 type memExtensionSource struct {
 	batch memoryExtensionBatch
 	asked []bool
+	logs  []string
 }
 
 func (m *memExtensionSource) MemoryExtensionEntries(_ context.Context, personal bool) (memoryExtensionBatch, error) {
@@ -60,6 +62,7 @@ func memoryExtensionService(t *testing.T, tagged bool) (*Service, *memExtensionS
 	s.memoryEntries = &memEntrySource{}
 	src := &memExtensionSource{batch: memoryExtensionBatch{Entries: extQAEntries(), Tagged: tagged}}
 	s.memoryExtension = src
+	s.logf = func(format string, args ...any) { src.logs = append(src.logs, fmt.Sprintf(format, args...)) }
 	return s, src
 }
 
@@ -127,7 +130,7 @@ func TestMemoryExtensionRecall(t *testing.T) {
 	s, _ := memoryExtensionService(t, true)
 	p := proto.AssistantEntriesParams{Scope: &proto.AssistantEntryScopeFilter{Executor: "assistant"}}
 	recall := func() assembled {
-		a, err := s.assembleMemory(ctx, s.assembleForConversation(ctx, "qa-main", assembleRecall), p, true)
+		a, err := s.assembleMemory(ctx, s.assembleForConversation(ctx, "qa-main", memoryapp.RoleRecall), p, true)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -185,19 +188,19 @@ func TestMemoryHandoffStandingWhole(t *testing.T) {
 		wire.MemoryEntry{ID: "ext-main-leader", Text: "qa: only main and leaders", Standing: true,
 			Who: &wire.MemoryWho{Mode: "limited", Executors: []string{"main", "leader"}}},
 		wire.MemoryEntry{ID: "ext-fact-relevant", Text: "qa fact: quarterly budget envelope totals"},
-		wire.MemoryEntry{ID: "ext-fact-big", Text: "qa quarterly budget envelope totals " + strings.Repeat("x", 1600)})...)
+		wire.MemoryEntry{ID: "ext-rule-big-a", Text: strings.Repeat("r", 4096), Standing: true},
+		wire.MemoryEntry{ID: "ext-rule-big-b", Text: strings.Repeat("r", 4096), Standing: true})...)
 	same := func(a assembled, want ...string) {
 		t.Helper()
 		if got := entryIDList(a.Entries); !slices.Equal(got, want) {
 			t.Fatalf("hand-off = %v, want %v", got, want)
 		}
 	}
-	on := true
-	setSettings(t, s, func(v *Settings) { v.MemoryApplicability, v.MemoryHandoffStanding = &on, &on })
-	_, a := s.handOffMemoryContext(ctx, task, "qa-machine")
-	same(a, extID(extQAFinance), extID(extQAFinanceUntagged), extID(extQAPlain), extID(extQAMain), memoryExtensionIDPrefix+"ext-fact-relevant")
-	if !slices.Equal(a.Sensitive, []string{extID(extQAFinance), extID(extQAFinanceUntagged)}) || a.project != "qa-project" {
-		t.Errorf("sensitive = %v, project = %q", a.Sensitive, a.project)
+	setSettings(t, s, func(v *Settings) { v.MemoryApplicability, v.MemoryHandoffStanding = ptr(true), ptr(true) })
+	a := s.handOffMemory(ctx, task, "qa-machine")
+	same(a, extID(extQAFinance), extID(extQAFinanceUntagged), extID(extQAPlain), extID(extQAMain), memoryExtensionIDPrefix+"ext-rule-big-a", memoryExtensionIDPrefix+"ext-rule-big-b", memoryExtensionIDPrefix+"ext-fact-relevant")
+	if !slices.Equal(a.Sensitive, []string{extID(extQAFinance), extID(extQAFinanceUntagged)}) || a.project != "qa-project" || strings.Count(fmt.Sprint(a.Entries), strings.Repeat("r", 4096)) != 2 || !strings.Contains(fmt.Sprint(src.logs), "[handoff_rules] over threshold role=worker scene=dev_agent_handoff") {
+		t.Errorf("sensitive = %v, project = %q, logs = %v", a.Sensitive, a.project, src.logs)
 	}
 	unconfirmed := task
 	unconfirmed.OwnerStarted = false
@@ -206,8 +209,7 @@ func TestMemoryHandoffStandingWhole(t *testing.T) {
 	}
 	oldPath := []string{extID(extQAFinance), extID(extQAFinanceUntagged), memoryExtensionIDPrefix + "ext-fact-relevant"}
 	for _, c := range []struct{ h2, h3 bool }{{true, false}, {false, true}} {
-		h2, h3 := c.h2, c.h3
-		setSettings(t, s, func(v *Settings) { v.MemoryApplicability, v.MemoryHandoffStanding = &h2, &h3 })
+		setSettings(t, s, func(v *Settings) { v.MemoryApplicability, v.MemoryHandoffStanding = ptr(c.h2), ptr(c.h3) })
 		same(s.handOffMemory(ctx, task, "qa-machine"), oldPath...)
 	}
 }
@@ -221,7 +223,7 @@ func TestMemoryExtensionOlderCarriesNothing(t *testing.T) {
 	}
 	p := proto.AssistantEntriesParams{Scope: &proto.AssistantEntryScopeFilter{Executor: "assistant"}}
 	for _, sid := range []string{"qa-main", "qa-plain-1", "qa-finance-1"} {
-		for _, r := range []assembleRole{assembleStanding, assembleRecall} {
+		for _, r := range []int{memoryapp.RoleStanding, memoryapp.RoleRecall} {
 			if a, _ := s.assembleMemory(ctx, s.assembleForConversation(ctx, sid, r), p, true); len(a.Entries) != 0 {
 				t.Errorf("%s role %d carries %s", sid, r, entryIDList(a.Entries))
 			}

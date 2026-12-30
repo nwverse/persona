@@ -2,11 +2,12 @@
 // Consumes only lightweight catalog / resolved layout / sidebar metadata — NEVER imports preview scenes.
 import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import { t } from "../../../i18n";
+import { useComposition } from "../../../lib/ime";
 import { DEFAULT_ROW_DISPLAY } from "../../../lib/sidebar-display";
 import type { PublicPlacements } from "../../../lib/ui-placements-client";
 import { Icon, type IconName } from "../../../ui/icons";
 import { COMPOSER_SAVED_PROMPTS_REGION } from "../../chat/composer-saved-prompt-placements";
-import type { WorkbenchPlatform, WorkbenchScene } from "../interface-layout-catalog";
+import { isAdvancedItem, isAdvancedRegion, WORKBENCH_DOMAINS, type WorkbenchPlatform, type WorkbenchScene } from "../interface-layout-catalog";
 import { navPagePlacementId } from "./preview/previewShared";
 import type { WorkbenchController } from "./useWorkbenchController";
 import type { PreviewHost } from "./useWorkbenchNavigation";
@@ -26,19 +27,21 @@ interface SearchEntry {
   scene: WorkbenchScene;
   icon: IconName;
   status: SearchStatus;
+  advanced?: boolean;
   supportedHosts: readonly WorkbenchPlatform[];
   supportedOnPreviewHost: boolean;
   searchText: string;
   aliasText: string;
 }
 
-const KNOWN_HOSTS: readonly WorkbenchPlatform[] = ["web", "ios", "android", "harmony", "macos"];
+const KNOWN_HOSTS: readonly WorkbenchPlatform[] = ["web", "ios", "android", "harmony"];
 
 /** Trilingual everyday search-matching keywords (search input matching data, not rendered UI text). */
 const ENTRY_ALIASES: Readonly<Record<string, string>> = {
   "core/composer.context-meter": "上下文 token tokens 百分比 进度条 环形 余量 容量 窗口 context percentage percent ring bar meter capacity コンテキスト トークン パーセント リング", // i18n-ignore
   "core/composer.status-workspace": "分支 git 工作区 仓库 目录 branch repo repository workspace ブランチ リポジトリ ワークスペース", // i18n-ignore
-  "core/composer.status-quota": "额度 配额 用量 费用 余额 quota usage limit cost billing 使用量 残高 クォータ", // i18n-ignore
+  "core/composer.status-quota": "额度 配额 用量 费用 余额 圆环 订阅 套餐 quota usage ring subscription plan balance 使用量 残高 クォータ リング", // i18n-ignore
+  "core/composer.quota-ring": "额度 配额 用量 余额 圆环 订阅 套餐 quota usage ring subscription plan balance クォータ 残高 利用枠 リング", // i18n-ignore
   "core/composer.status-source": "来源 引擎 运行时 模型来源 source runtime provider engine ソース プロバイダ", // i18n-ignore
   "core/composer.open-attachments": "附件 加号 文件 图片 命令 attach attachment plus upload file 添付 プラス ファイル", // i18n-ignore
   "core/composer.add-files": "附件 上传 图片 文件 attach upload image photo file 添付 画像 アップロード", // i18n-ignore
@@ -46,6 +49,16 @@ const ENTRY_ALIASES: Readonly<Record<string, string>> = {
   "core/composer.model": "模型 切换模型 llm model ai claude codex gemini モデル", // i18n-ignore
   "core/composer.plan-mode": "计划 规划 方案 plan planning プラン", // i18n-ignore
   "module/voice/dictation": "语音 听写 麦克风 说话 voice dictation mic microphone speech 音声 マイク", // i18n-ignore
+  "module/voice/call": "语音 通话 打电话 实时语音 voice call live talk 音声通話 電話", // i18n-ignore
+  "module/recording/online-meetings": "会议 在线会议 录音 纪要 meeting online recording オンライン会議 録音", // i18n-ignore
+  "module/health/starter-prompts": "健康 引导 提示词 health starter prompts ヘルス", // i18n-ignore
+  "module/health/starter-retry": "健康 重试 health retry ヘルス", // i18n-ignore
+  "module/task-workspace/direction-okr": "方向 目标 归因 看板 进度 okr direction attribution metrics 目標 貢献", // i18n-ignore
+  "core/composer.reference-workspace": "引用 工作区 reference workspace ワークスペース", // i18n-ignore
+  "core/composer.reference-repository": "引用 仓库 代码库 reference repository git リポジトリ", // i18n-ignore
+  "core/composer.reference-role": "引用 角色 reference role ロール", // i18n-ignore
+  "core/composer.reference-direction": "引用 方向 reference direction ディレクション", // i18n-ignore
+  "core/files.touched-only": "改动 变更 文件 touched modified changed files 変更ファイル", // i18n-ignore
   "core/conversation.tasks": "任务 待办 task tasks todo todos タスク", // i18n-ignore
   "core/conversation.share": "分享 链接 导出 share link 共有", // i18n-ignore
   "core/conversation.compact": "压缩 上下文 总结 compact summarize context 要約 圧縮", // i18n-ignore
@@ -144,8 +157,8 @@ export interface WorkbenchSearchProps {
 
 export function WorkbenchSearch({ controller }: WorkbenchSearchProps) {
   const { navigation, layout, sidebar } = controller;
-  const { previewHost, locateTarget } = navigation;
-  const { snapshot, visibleRegions, privateResolved, assistantName } = layout;
+  const { previewHost, locateTarget, focusRegion, advancedOptions } = navigation;
+  const { snapshot, activeRegion, searchableRegions, visibleRegions, privateResolved, assistantName } = layout;
   const {
     purePages,
     navArrangement,
@@ -156,8 +169,11 @@ export function WorkbenchSearch({ controller }: WorkbenchSearchProps) {
 
   const [query, setQuery] = useState("");
   const [open, setOpen] = useState(false);
-  const [onlyHidden, setOnlyHidden] = useState(false);
+  const [browseTab, setBrowseTab] = useState<"all" | "regions" | "hidden">("all");
   const [activeIndex, setActiveIndex] = useState(0);
+
+  const onlyHidden = browseTab === "hidden";
+  const showingRegionsDirectory = !query.trim() && browseTab === "regions";
 
   const wrapRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
@@ -176,7 +192,7 @@ export function WorkbenchSearch({ controller }: WorkbenchSearchProps) {
     const hostSupported = (hosts: readonly WorkbenchPlatform[], host: PreviewHost) => hosts.includes(host);
 
     // 1. Public controls + regions
-    for (const resolved of visibleRegions) {
+    for (const resolved of searchableRegions) {
       const { region, items } = resolved;
       const regionTitle = t(region.titleKey);
       const sceneLabel = t(`settings-ui-layout.scene_${region.scene}`);
@@ -192,7 +208,7 @@ export function WorkbenchSearch({ controller }: WorkbenchSearchProps) {
       const regionHosts: readonly WorkbenchPlatform[] =
         regionHostSet.size > 0 ? KNOWN_HOSTS.filter((h) => regionHostSet.has(h)) : region.clients;
 
-      const regionHasHidden = items.some((e) => e.visibility === "hidden");
+      const regionHasHidden = items.some((e) => e.visibility === "hidden" && (advancedOptions || !isAdvancedItem(e.item)));
       list.push({
         key: `region:${region.id}`,
         kind: "region",
@@ -202,6 +218,7 @@ export function WorkbenchSearch({ controller }: WorkbenchSearchProps) {
         scene: region.scene,
         icon: region.icon,
         status: regionHasHidden ? "hidden" : "visible",
+        advanced: isAdvancedRegion(region),
         supportedHosts: regionHosts,
         supportedOnPreviewHost: hostSupported(regionHosts, previewHost),
         aliasText: regionAliases.toLowerCase(),
@@ -240,6 +257,7 @@ export function WorkbenchSearch({ controller }: WorkbenchSearchProps) {
           scene: region.scene,
           icon: item.icon,
           status,
+          advanced: isAdvancedRegion(region) || isAdvancedItem(item),
           supportedHosts,
           supportedOnPreviewHost: hostSupported(supportedHosts, previewHost),
           aliasText: `${aliases}${hiddenWords}`.toLowerCase(),
@@ -327,6 +345,7 @@ export function WorkbenchSearch({ controller }: WorkbenchSearchProps) {
 
     return list;
   }, [
+    advancedOptions,
     assistantName,
     localHiddenPageEntries,
     localRowDisplay,
@@ -334,22 +353,29 @@ export function WorkbenchSearch({ controller }: WorkbenchSearchProps) {
     previewHost,
     privateResolved.items,
     purePages,
+    searchableRegions,
     serverHostsByEntry,
     sharedOmittedEntries,
-    visibleRegions,
   ]);
+
+  // Typing finds every control. The lists and counts shown before that follow the advanced options.
+  const listedEntries = useMemo(
+    () => (advancedOptions ? entries : entries.filter((e) => !e.advanced)),
+    [advancedOptions, entries],
+  );
 
   const hiddenEntriesCount = useMemo(
     () =>
-      entries.filter((e) => e.kind !== "region" && (e.status === "hidden" || e.status === "local_hidden")).length,
-    [entries],
+      listedEntries.filter((e) => e.kind !== "region" && (e.status === "hidden" || e.status === "local_hidden")).length,
+    [listedEntries],
   );
 
   const results = useMemo<SearchEntry[]>(() => {
     const trimmed = query.trim().toLowerCase();
+    const pool = trimmed ? entries : listedEntries;
     const base = onlyHidden
-      ? entries.filter((e) => e.kind !== "region" && (e.status === "hidden" || e.status === "local_hidden"))
-      : entries;
+      ? pool.filter((e) => e.kind !== "region" && (e.status === "hidden" || e.status === "local_hidden"))
+      : pool;
 
     if (!trimmed) {
       // Show helpful quick-jump set: hidden items first if any, then high-frequency controls.
@@ -376,11 +402,11 @@ export function WorkbenchSearch({ controller }: WorkbenchSearchProps) {
     }
     scored.sort((a, b) => b.score - a.score || a.entry.title.localeCompare(b.entry.title));
     return scored.slice(0, 16).map((row) => row.entry);
-  }, [entries, onlyHidden, query]);
+  }, [entries, listedEntries, onlyHidden, query]);
 
   useEffect(() => {
     setActiveIndex(0);
-  }, [query, onlyHidden, open]);
+  }, [query, browseTab, open]);
 
   // Global `/` shortcut to focus workbench search without hijacking active form inputs.
   // SettingsV2Shell registers an earlier capture-phase `/` listener on window that moves focus to its
@@ -430,7 +456,12 @@ export function WorkbenchSearch({ controller }: WorkbenchSearchProps) {
     [locateTarget],
   );
 
+  const ime = useComposition();
   const handleInputKeyDown = (e: ReactKeyboardEvent<HTMLInputElement>) => {
+    if (ime.busy(e.nativeEvent)) {
+      e.stopPropagation(); // fullscreen listens for Escape on the window
+      return;
+    }
     if (e.key === "ArrowDown") {
       e.preventDefault();
       setOpen(true);
@@ -492,6 +523,8 @@ export function WorkbenchSearch({ controller }: WorkbenchSearchProps) {
             setQuery(e.target.value);
             if (!open) setOpen(true);
           }}
+          {...ime.handlers}
+          onBlur={ime.onBlur}
           onKeyDown={handleInputKeyDown}
         />
         {query ? (
@@ -508,7 +541,35 @@ export function WorkbenchSearch({ controller }: WorkbenchSearchProps) {
             <Icon name="x" size={11} stroke={2.1} />
           </button>
         ) : (
-          <kbd className="uil-search-kbd" aria-hidden="true">/</kbd>
+          <>
+            <button
+              type="button"
+              className="uil-search-dir-btn"
+              data-testid="uil-locate-trigger"
+              data-active={open && showingRegionsDirectory ? "true" : undefined}
+              aria-expanded={open && showingRegionsDirectory}
+              aria-haspopup="listbox"
+              aria-label={t("settings-ui-layout.search_browse_regions_aria", {
+                region: t(activeRegion.titleKey),
+                count: visibleRegions.length,
+              })}
+              title={t("settings-ui-layout.search_browse_regions_hint", {
+                region: t(activeRegion.titleKey),
+                count: visibleRegions.length,
+              })}
+              onClick={() => {
+                if (open && showingRegionsDirectory) {
+                  setOpen(false);
+                } else {
+                  setBrowseTab("regions");
+                  setOpen(true);
+                }
+              }}
+            >
+              <Icon name="list" size={12} stroke={1.9} />
+            </button>
+            <kbd className="uil-search-kbd" aria-hidden="true">/</kbd>
+          </>
         )}
       </div>
 
@@ -526,17 +587,28 @@ export function WorkbenchSearch({ controller }: WorkbenchSearchProps) {
                 type="button"
                 className="uil-filter-tab"
                 data-testid="uil-search-filter-all"
-                aria-pressed={!onlyHidden}
-                onClick={() => setOnlyHidden(false)}
+                aria-pressed={browseTab === "all"}
+                onClick={() => setBrowseTab("all")}
               >
                 {t("settings-ui-layout.filter_all")}
               </button>
+              {!query.trim() && (
+                <button
+                  type="button"
+                  className="uil-filter-tab"
+                  data-testid="uil-search-filter-regions"
+                  aria-pressed={browseTab === "regions"}
+                  onClick={() => setBrowseTab("regions")}
+                >
+                  {t("settings-ui-layout.search_filter_regions", { count: visibleRegions.length })}
+                </button>
+              )}
               <button
                 type="button"
                 className="uil-filter-tab"
                 data-testid="uil-search-filter-hidden"
-                aria-pressed={onlyHidden}
-                onClick={() => setOnlyHidden(true)}
+                aria-pressed={browseTab === "hidden"}
+                onClick={() => setBrowseTab("hidden")}
               >
                 {t("settings-ui-layout.filter_hidden", { count: hiddenEntriesCount })}
               </button>
@@ -544,7 +616,41 @@ export function WorkbenchSearch({ controller }: WorkbenchSearchProps) {
             <span className="uil-search-scope-note">{t("settings-ui-layout.search_keeps_scope_hint")}</span>
           </div>
 
-          {results.length === 0 ? (
+          {showingRegionsDirectory ? (
+            <div className="uil-search-regions-list" data-testid="uil-regions-directory">
+              {WORKBENCH_DOMAINS.map((domain) => {
+                const domainRegions = visibleRegions.filter(({ region }) => region.domain === domain.id);
+                if (!domainRegions.length) return null;
+                return (
+                  <div key={domain.id} className="uil-locate-group">
+                    <div className="uil-locate-group-label">{t(domain.titleKey)}</div>
+                    {domainRegions.map(({ region }) => {
+                      const isCurrent = region.id === activeRegion.id;
+                      return (
+                        <button
+                          key={region.id}
+                          type="button"
+                          role="option"
+                          aria-selected={isCurrent}
+                          data-active={isCurrent ? "true" : undefined}
+                          data-locate-slot={region.id}
+                          className="uil-locate-item"
+                          onClick={() => {
+                            setOpen(false);
+                            focusRegion(region.id, { scrollFeed: true });
+                          }}
+                        >
+                          <Icon name={region.icon} size={13} stroke={1.8} className="uil-menu-item-icon" />
+                          <span className="uil-locate-item-label">{t(region.titleKey)}</span>
+                          {isCurrent && <Icon name="check" size={12} stroke={2.2} />}
+                        </button>
+                      );
+                    })}
+                  </div>
+                );
+              })}
+            </div>
+          ) : results.length === 0 ? (
             <p className="uil-pop-empty" data-testid="uil-search-empty">
               {t("settings-ui-layout.search_empty")}
             </p>
@@ -583,6 +689,11 @@ export function WorkbenchSearch({ controller }: WorkbenchSearchProps) {
                         {badge && (
                           <span className="uil-search-pill" data-tone={badge.tone}>
                             {badge.label}
+                          </span>
+                        )}
+                        {entry.advanced && (
+                          <span className="uil-search-pill" data-tone="muted" data-search-advanced="true">
+                            {t("settings-ui-layout.advanced_badge")}
                           </span>
                         )}
                       </span>

@@ -81,16 +81,25 @@ func (s *Service) withWorkspaceContext(ctx context.Context) (context.Context, fu
 	}
 }
 
-// CancelWorkspace cancels registered operations for the channel or the workspace provider.
-func (s *Service) CancelWorkspace(id string) {
-	if id != Channel && id != WorkspaceProviderID {
-		return
+// CancelWorkspace cancels registered operations when any changed installation is
+// the visitor channel itself or the private workspace provider. It reports
+// whether a dependency changed so the root can notify the assistant.
+func (s *Service) CancelWorkspace(extensionIDs ...string) bool {
+	affected := false
+	for _, id := range extensionIDs {
+		if id == channelID || id == WorkspaceProviderID {
+			affected = true
+		}
+	}
+	if !affected {
+		return false
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, cancel := range s.workspace {
 		cancel()
 	}
+	return true
 }
 
 // applyWorkspaceConfig reads the workspace grant block from the same extension config. The legacy backend switch is
@@ -108,6 +117,7 @@ func applyWorkspaceConfig(c *config, raw json.RawMessage) {
 }
 
 func (c config) workspaceGrant(sender, chat string) (workspaceGrant, bool) {
+	c = c.resolve(sender, chat, false)
 	if !c.enabled || !c.workspaceEnabled || c.mode == modeOff ||
 		!c.senders[sender] || (len(c.chats) > 0 && !c.chats[chat]) || chat == "" {
 		return workspaceGrant{}, false
@@ -121,6 +131,9 @@ func (c config) workspaceGrant(sender, chat string) (workspaceGrant, bool) {
 			return workspaceGrant{}, false
 		}
 		found = grant
+		if mode := c.rules.people[sender].Mode; mode == modeConfirm || mode == modeShadow {
+			found.AutoSend = false
+		}
 	}
 	return found, found.Profile != ""
 }
@@ -190,7 +203,7 @@ func (s *Service) WorkspaceCall(ctx context.Context, h WorkspaceHost, req assist
 	case "check":
 		return out, nil
 	case "send", "auto_send":
-		cfg := parseConfig(h.ConfigRaw())
+		cfg := parseConfig(h.ConfigRaw()).resolve(string(req.SenderID), string(req.ChatID), false)
 		if cfg.mode != modeAuto && cfg.mode != modeConfirm {
 			return out, ErrWorkspaceUnavailable
 		}

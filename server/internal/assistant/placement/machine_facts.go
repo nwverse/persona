@@ -6,6 +6,7 @@ import (
 	"math"
 	"strings"
 
+	"github.com/nwverse/persona/server/internal/modelretry/httpstatus"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -76,6 +77,7 @@ type MachineFacts struct {
 	sampleAgeSeconds, workingAgents, failingLaunchers MachineFact
 	nodeOutdated                                      MachineFact
 	secretFill                                        MachineFact // whether browser_run / computer_run may fill secrets there, and if not, why
+	browserDesktop                                    *MachineFact
 }
 
 // machineFactsJSON is MachineFacts' JSON shape, the struct it was before its fields went private; the field order is
@@ -102,6 +104,7 @@ type machineFactsJSON struct {
 	FailingLaunchers     MachineFact  `json:"failing_launchers"`
 	NodeOutdated         MachineFact  `json:"node_outdated"`
 	SecretFill           MachineFact  `json:"secret_fill"`
+	BrowserDesktop       *MachineFact `json:"browser_desktop,omitempty"`
 }
 
 // NewMachineFacts starts the row of computer id: pending, with no system, sample, sessions or launcher health
@@ -176,6 +179,9 @@ func (m *MachineFacts) SetWorkingAgents(f MachineFact) { m.workingAgents = f }
 // SetFailingLaunchers records the launchers whose health checks fail there.
 func (m *MachineFacts) SetFailingLaunchers(f MachineFact) { m.failingLaunchers = f }
 
+// SetBrowserDesktop records the macOS browser console desktop state when reported; absent rows leave browser_desktop out.
+func (m *MachineFacts) SetBrowserDesktop(f MachineFact) { m.browserDesktop = &f }
+
 // ID is the computer's id.
 func (m MachineFacts) ID() string { return m.id }
 
@@ -233,6 +239,9 @@ func (m MachineFacts) BatteryCharging() *MachineFact { return m.batteryCharging 
 // TempC is the temperature; nil when the computer reports none.
 func (m MachineFacts) TempC() *MachineFact { return m.tempC }
 
+// BrowserDesktop is the macOS browser console desktop state; nil when unreported or not applicable.
+func (m MachineFacts) BrowserDesktop() *MachineFact { return m.browserDesktop }
+
 // MarshalJSON writes the same bytes the exported-field struct did.
 func (m MachineFacts) MarshalJSON() ([]byte, error) {
 	return marshalJSON(machineFactsJSON{ID: m.id, Name: m.name, State: m.state, StateReason: m.stateReason, OS: m.os,
@@ -240,7 +249,7 @@ func (m MachineFacts) MarshalJSON() ([]byte, error) {
 		Swap: m.swap, DiskFreeBytes: m.diskFreeBytes, RxBytesPerSec: m.rxBytesPerSec, TxBytesPerSec: m.txBytesPerSec,
 		BatteryPercent: m.batteryPercent, BatteryCharging: m.batteryCharging, TempC: m.tempC,
 		SampleAgeSeconds: m.sampleAgeSeconds, WorkingAgents: m.workingAgents, FailingLaunchers: m.failingLaunchers,
-		NodeOutdated: m.nodeOutdated, SecretFill: m.secretFill})
+		NodeOutdated: m.nodeOutdated, SecretFill: m.secretFill, BrowserDesktop: m.browserDesktop})
 }
 
 // UnmarshalJSON reads what MarshalJSON writes.
@@ -254,7 +263,7 @@ func (m *MachineFacts) UnmarshalJSON(b []byte) error {
 		diskFreeBytes: j.DiskFreeBytes, rxBytesPerSec: j.RxBytesPerSec, txBytesPerSec: j.TxBytesPerSec,
 		batteryPercent: j.BatteryPercent, batteryCharging: j.BatteryCharging, tempC: j.TempC,
 		sampleAgeSeconds: j.SampleAgeSeconds, workingAgents: j.WorkingAgents, failingLaunchers: j.FailingLaunchers,
-		nodeOutdated: j.NodeOutdated, secretFill: j.SecretFill}
+		nodeOutdated: j.NodeOutdated, secretFill: j.SecretFill, browserDesktop: j.BrowserDesktop}
 	return nil
 }
 
@@ -272,12 +281,15 @@ func marshalJSON(v any) ([]byte, error) {
 
 // ConnectionReason follows the same categories as the machine page; unknown errors are not guessed.
 func ConnectionReason(err string) string {
+	if httpstatus.Has(err, "401", "403") {
+		return "authentication"
+	}
 	t := strings.ToLower(err)
 	for _, group := range []struct {
 		name  string
 		terms []string
 	}{
-		{"authentication", []string{"permission denied", "publickey", "authentication", "unauthorized", "unauthorised", "invalid token", "invalid_token", "forbidden", "host key verification", "access denied", "401", "403"}},
+		{"authentication", []string{"permission denied", "publickey", "authentication", "unauthorized", "unauthorised", "invalid token", "invalid_token", "forbidden", "host key verification", "access denied"}},
 		{"version", []string{"version mismatch", "protocol version", "unknown method", "incompatible"}},
 		{"timeout", []string{"timed out", "timeout", "deadline exceeded", "no pong"}},
 		{"unreachable", []string{"refused", "no route", "unreachable", "could not resolve", "no such host", "network is", "connection reset", "connection closed", "connection lost", "broken pipe", "eof", "node exited", "waiting for", "lookup ", "dial "}},

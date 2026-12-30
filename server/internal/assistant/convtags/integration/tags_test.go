@@ -160,7 +160,7 @@ func healthManager(t *testing.T, st assistant.Store, groups []w.ConversationGrou
 	n.Rows[1].Title = "1105 | 研究 | 工作的事"
 	n.Rows[2].Cwd, n.Rows[2].Space = "/home/u/.persona/health", "health"
 	n.Rows[3].Cwd = "/home/u/.persona/health"
-	g.Put(t, st, settings.ProfileKey, assistant.Settings{MachineID: "server", Main: n.Rows[0].SessionID, ConversationGroups: groups})
+	g.Put(t, st, settings.ProfileKey, assistant.Settings{MachineID: "server", Main: n.Rows[0].SessionID, Groups: g.Grouped(groups, nil)})
 	return manager(st, n, nil), n
 }
 
@@ -236,7 +236,7 @@ func TestConversationTagsToolCommitsOnlyTheConfirmedProposal(t *testing.T) {
 				args, before = `{"id":"work-000","tags":["trip","keep"]}`, `["trip","keep"]`
 			}
 			path := g.Root + "/conversations/" + work + "/tags"
-			new(g.Trace).Edit(t, s, http.MethodPut, path, `{"tags":`+before+`}`, 200, true)
+			new(g.Trace).Do(t, s, http.MethodPut, path, `{"tags":`+before+`}`, 200)
 			card, answer := pending(t, s, n, args)
 			var proposal struct {
 				ID   string   `json:"id"`
@@ -249,7 +249,7 @@ func TestConversationTagsToolCommitsOnlyTheConfirmedProposal(t *testing.T) {
 			case "group changed":
 				new(g.Trace).Edit(t, s, http.MethodPost, g.Rename, `{"from":"trip","to":"travel","expected_conversation_groups":`+groups+`}`, 200, true)
 			case "tags changed", "unchanged proposal overtaken":
-				new(g.Trace).Edit(t, s, http.MethodPut, path, `{"tags":["elsewhere"]}`, 200, true)
+				new(g.Trace).Do(t, s, http.MethodPut, path, `{"tags":["elsewhere"]}`, 200)
 			}
 			old := g.Pair(t, st)
 			res := answer(true)

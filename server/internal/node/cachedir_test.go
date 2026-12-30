@@ -2,13 +2,11 @@ package node
 
 import (
 	"context"
-	"encoding/base64"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/nwverse/persona/server/internal/localpath"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -102,45 +100,6 @@ func TestPrivateCacheDirFallbackIsThisProcesss(t *testing.T) {
 	}
 }
 
-func orcaTestImages() []proto.Image {
-	return []proto.Image{{Mime: "image/png", Data: "data:image/png;base64," + base64.StdEncoding.EncodeToString([]byte("png bytes"))}}
-}
-
-// Images for Orca go to the user's cache, not the shared temp folder, and the ones Orca has long read are removed.
-func TestOrcaImagesInTheUserCache(t *testing.T) {
-	cache, tmp := cacheEnv(t, true)
-	dir := filepath.Join(cache, "persona", "orca-images")
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	old, fresh := filepath.Join(dir, "old.png"), filepath.Join(dir, "fresh.png")
-	for _, p := range []string{old, fresh} {
-		if err := os.WriteFile(p, []byte("x"), 0o600); err != nil {
-			t.Fatal(err)
-		}
-	}
-	past := time.Now().Add(-orcaImageKeep - time.Hour)
-	if err := os.Chtimes(old, past, past); err != nil {
-		t.Fatal(err)
-	}
-	paths, err := orcaImages(orcaTestImages())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(paths) != 1 || filepath.Dir(paths[0]) != dir || strings.HasPrefix(paths[0], tmp) {
-		t.Fatalf("paths %v, want in %s", paths, dir)
-	}
-	if b, err := os.ReadFile(paths[0]); err != nil || string(b) != "png bytes" {
-		t.Fatalf("read %q (%v)", b, err)
-	}
-	if _, err := os.Stat(old); !os.IsNotExist(err) {
-		t.Fatalf("an image older than a day is still there (%v)", err)
-	}
-	if _, err := os.Stat(fresh); err != nil {
-		t.Fatalf("a recent image was removed: %v", err)
-	}
-}
-
 // convertFixture is a document to convert with a fake LibreOffice, which counts its runs in calls.
 func convertFixture(t *testing.T) (n *Node, req proto.FileConvertRequest, calls string) {
 	t.Helper()
@@ -182,7 +141,7 @@ func TestFileCachesWithoutUserCacheAreThisProcesss(t *testing.T) {
 	}
 
 	n, req, _ := convertFixture(t)
-	pdf, err := n.convertFile(context.Background(), req)
+	pdf, err := n.filesService().ConvertFile(context.Background(), req)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -208,7 +167,7 @@ func TestFileCachesWithoutUserCacheAreThisProcesss(t *testing.T) {
 func TestFileCachesInTheUserCacheRefuseASymlink(t *testing.T) {
 	cache, _ := cacheEnv(t, true)
 	n, req, calls := convertFixture(t)
-	pdf, err := n.convertFile(context.Background(), req)
+	pdf, err := n.filesService().ConvertFile(context.Background(), req)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -230,7 +189,7 @@ func TestFileCachesInTheUserCacheRefuseASymlink(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if got, err := n.convertFile(context.Background(), req); err == nil {
+	if got, err := n.filesService().ConvertFile(context.Background(), req); err == nil {
 		t.Fatalf("converted into %s through a symlink", got.Path)
 	}
 	if got, err := bn.gitBlob(context.Background(), breq); err == nil {
@@ -244,14 +203,14 @@ func TestFileCachesInTheUserCacheRefuseASymlink(t *testing.T) {
 	}
 }
 
-// Opening a cached copy again leaves the revision a download in progress is pinned to alone (usedCached).
+// Opening a cached copy again leaves the revision a download in progress is pinned to alone (machineops/local usedCached).
 func TestFileCacheHitsKeepADownloadGoing(t *testing.T) {
 	cacheEnv(t, true)
 	n, req, _ := convertFixture(t)
 	bn, breq := blobFixture(t)
 	open := func() map[string]string {
 		t.Helper()
-		pdf, err := n.convertFile(context.Background(), req)
+		pdf, err := n.filesService().ConvertFile(context.Background(), req)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -264,7 +223,7 @@ func TestFileCacheHitsKeepADownloadGoing(t *testing.T) {
 	paths := open()
 	revs := map[string]string{}
 	for name, path := range paths {
-		head, err := n.readFileChunk(proto.FileChunkRequest{Path: path})
+		head, err := n.filesService().ReadChunk(proto.FileChunkRequest{Path: path})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -272,7 +231,7 @@ func TestFileCacheHitsKeepADownloadGoing(t *testing.T) {
 	}
 	open() // another client opens both while the first one reads them
 	for name, path := range paths {
-		if _, err := n.readFileChunk(proto.FileChunkRequest{Path: path, Length: 4, Revision: revs[name]}); err != nil {
+		if _, err := n.filesService().ReadChunk(proto.FileChunkRequest{Path: path, Length: 4, Revision: revs[name]}); err != nil {
 			t.Fatalf("%s: %v", name, err)
 		}
 	}

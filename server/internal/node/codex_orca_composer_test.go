@@ -1,3 +1,5 @@
+//go:build !node_shard || node_codex
+
 package node
 
 import (
@@ -11,6 +13,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orca"
 	"github.com/nwverse/persona/server/internal/orcart/orcarttest"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/screen"
@@ -51,98 +54,118 @@ func assertCodexLiveWritable(t *testing.T, n *Node, wantPane string) {
 	}
 }
 
-// Delaying an older empty terminal-host snapshot until after a newer live snapshot commits
-// must never overwrite the live Codex binding with read-only history or a stale layout (#2133).
-func TestRefreshHostsDropsStaleOutOfOrderOrcaSnapshot(t *testing.T) {
-	ctx := context.Background()
+type pauseFirstSnapshotHost struct {
+	host.Host
+	calls           atomic.Int32
+	paused, release chan struct{}
+}
+
+func (p *pauseFirstSnapshotHost) Snapshot(ctx context.Context) (*host.Layout, error) {
+	l, err := p.Host.Snapshot(ctx)
+	if p.calls.Add(1) == 1 {
+		close(p.paused)
+		select {
+		case <-p.release:
+		case <-ctx.Done():
+		}
+	}
+	return l, err
+}
+
+func onceClose(t *testing.T) (chan struct{}, func()) {
+	ch := make(chan struct{})
+	var done atomic.Bool
+	closeOnce := func() {
+		if done.CompareAndSwap(false, true) {
+			close(ch)
+		}
+	}
+	t.Cleanup(closeOnce)
+	return ch, closeOnce
+}
+
+func waitChan[T any](t *testing.T, ch <-chan T, label string) (v T) {
+	t.Helper()
+	select {
+	case v = <-ch:
+		return v
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for %s", label)
+		return v
+	}
+}
+
+func pauseFirstOrcaRefresh(t *testing.T, ctx context.Context, n *Node) func() error {
+	t.Helper()
+	releaseCh, release := onceClose(t)
+	p := &pauseFirstSnapshotHost{Host: n.hosts.Get(host.Orca), paused: make(chan struct{}), release: releaseCh}
+	n.hosts.Set(p)
+	errCh := make(chan error, 1)
+	go func() { errCh <- n.refreshHosts(ctx) }()
+	waitChan(t, p.paused, "first snapshot pause")
+	return func() error {
+		release()
+		return waitChan(t, errCh, "paused refreshHosts")
+	}
+}
+
+func codexOrcaSnapshotFixture(t *testing.T, pid int) (*Node, *orcarttest.Fake, *fakeProcs, map[string]any) {
+	t.Helper()
 	n, _, o, procs, home := orcaNode(t)
 	writeOrcaCodexRollout(t, home, orcaCwd, cxUserLine("hello"))
-
-	codexTerm := orcaTerm("term_1", "tab1", "leaf1", "codex")
-	procs.set("tab1:leaf1", orcaProc{pid: 5151, agent: "codex"})
+	procs.set("tab1:leaf1", orca.NewProc(pid, "codex", "", time.Time{}, ""))
 	n.mu.Lock()
-	n.panes["orca:tab1:leaf1"] = cxID
+	n.panes.Bind(n.paneGrants(), "orca:tab1:leaf1", cxID)
 	n.mu.Unlock()
 	o.SetWorktrees(orcarttest.Worktree("repo::"+orcaCwd, orcaCwd, "refs/heads/feature-x",
 		orcarttest.Agent("tab1:leaf1", "codex", "done")))
+	return n, o, procs, orcaTerm("term_1", "tab1", "leaf1", "codex")
+}
 
-	// Prime layout cache so the delayed snapshot performs a single terminal.list call.
+// Delaying an older empty terminal-host snapshot until after a newer live snapshot commits
+// must never overwrite the live Codex binding with read-only history or a stale layout (#2133).
+func TestRefreshHostsDropsStaleOutOfOrderOrcaSnapshot(t *testing.T) {
+	ctx := t.Context()
+	n, o, procs, codexTerm := codexOrcaSnapshotFixture(t, 5151)
+
 	o.SetTerminals()
-	if err := n.refreshHosts(ctx); err != nil {
-		t.Fatalf("prime refreshHosts: %v", err)
-	}
-
-	firstStarted := make(chan struct{})
-	releaseFirst := make(chan struct{})
-	var listCalls atomic.Int32
-	var termClosed atomic.Bool
-	o.Handle("terminal.list", func(map[string]any) any {
-		if listCalls.Add(1) == 1 {
-			close(firstStarted)
-			<-releaseFirst
-			return map[string]any{"terminals": []any{}}
-		}
-		if termClosed.Load() {
-			return map[string]any{"terminals": []any{}}
-		}
-		return map[string]any{"terminals": []any{codexTerm}}
-	})
-
-	errCh := make(chan error, 1)
-	go func() {
-		errCh <- n.refreshHosts(ctx)
-	}()
-	<-firstStarted
+	finishFirst := pauseFirstOrcaRefresh(t, ctx, n)
 
 	// Newer live snapshot arrives and commits while snapshot #1 is still delayed.
+	o.SetTerminals(codexTerm)
 	if err := n.refreshHosts(ctx); err != nil {
 		t.Fatalf("newer refreshHosts: %v", err)
 	}
 	assertCodexLiveWritable(t, n, "orca:tab1:leaf1")
 
 	// Release the older delayed empty snapshot: it must be dropped as stale.
-	close(releaseFirst)
-	if err := <-errCh; err != nil {
+	if err := finishFirst(); err != nil {
 		t.Fatalf("older refreshHosts returned unexpected error: %v", err)
 	}
 	assertCodexLiveWritable(t, n, "orca:tab1:leaf1")
 
-	n.mu.Lock()
-	paneCount := len(n.layouts[host.Orca].panes)
-	n.mu.Unlock()
-	if paneCount != 1 {
-		t.Fatalf("orca layout panes=%d after stale snapshot, want 1", paneCount)
+	if l, _ := n.panes.View().LayoutOf(host.Orca); l.PaneCount() != 1 {
+		t.Fatalf("orca layout panes=%d after stale snapshot, want 1", l.PaneCount())
 	}
 
 	// A genuinely newer empty snapshot must still apply once the terminal actually closes.
-	termClosed.Store(true)
+	o.SetTerminals()
 	o.SetWorktrees()
 	procs.set("tab1:leaf1")
 	if err := n.refreshHosts(ctx); err != nil {
 		t.Fatalf("subsequent empty refreshHosts: %v", err)
 	}
-	n.mu.Lock()
-	_, stillLive := n.agents[cxID]
-	afterPaneCount := len(n.layouts[host.Orca].panes)
-	n.mu.Unlock()
-	if stillLive || afterPaneCount != 0 {
-		t.Fatalf("newer empty snapshot did not apply: stillLive=%v panes=%d", stillLive, afterPaneCount)
+	_, stillLive := n.panes.View().AgentOK(cxID)
+	l, _ := n.panes.View().LayoutOf(host.Orca)
+	if stillLive || l.PaneCount() != 0 {
+		t.Fatalf("newer empty snapshot did not apply: stillLive=%v panes=%d", stillLive, l.PaneCount())
 	}
 }
 
 // A delayed strict pane refresh must also yield to a newer snapshot instead of clobbering it (#2133).
 func TestRefreshHostForPaneStrictDropsStaleSnapshot(t *testing.T) {
-	ctx := context.Background()
-	n, _, o, procs, home := orcaNode(t)
-	writeOrcaCodexRollout(t, home, orcaCwd, cxUserLine("hello"))
-
-	codexTerm := orcaTerm("term_1", "tab1", "leaf1", "codex")
-	procs.set("tab1:leaf1", orcaProc{pid: 5152, agent: "codex"})
-	n.mu.Lock()
-	n.panes["orca:tab1:leaf1"] = cxID
-	n.mu.Unlock()
-	o.SetWorktrees(orcarttest.Worktree("repo::"+orcaCwd, orcaCwd, "refs/heads/feature-x",
-		orcarttest.Agent("tab1:leaf1", "codex", "done")))
+	ctx := t.Context()
+	n, o, _, codexTerm := codexOrcaSnapshotFixture(t, 5152)
 
 	// Prime the layout cache so the delayed call issues a single terminal.list.
 	o.SetTerminals()
@@ -152,37 +175,38 @@ func TestRefreshHostForPaneStrictDropsStaleSnapshot(t *testing.T) {
 	}
 
 	firstStarted := make(chan struct{})
-	releaseFirst := make(chan struct{})
+	releaseFirst, release := onceClose(t)
 	var listCalls atomic.Int32
 	o.Handle("terminal.list", func(map[string]any) any {
 		if listCalls.Add(1) == 1 {
 			close(firstStarted)
-			<-releaseFirst
-			return map[string]any{"terminals": []any{}}
+			select {
+			case <-releaseFirst:
+			case <-ctx.Done():
+			case <-time.After(5 * time.Second):
+			}
+			return map[string]any{"terminals": []any{}, "truncated": false}
 		}
-		return map[string]any{"terminals": []any{codexTerm}}
+		return map[string]any{"terminals": []any{codexTerm}, "truncated": false}
 	})
 
 	errCh := make(chan error, 1)
-	go func() {
-		errCh <- n.refreshHostForPaneStrict(ctx, h, "orca:tab1:leaf1")
-	}()
-	<-firstStarted
+	go func() { errCh <- n.refreshHostForPaneStrict(ctx, h, "orca:tab1:leaf1") }()
+	waitChan(t, firstStarted, "strict terminal.list")
 
 	if err := n.refreshHosts(ctx, h); err != nil {
 		t.Fatalf("newer refreshHosts: %v", err)
 	}
 	assertCodexLiveWritable(t, n, "orca:tab1:leaf1")
 
-	close(releaseFirst)
-	if err := <-errCh; err != nil {
+	release()
+	if err := waitChan(t, errCh, "older strict refresh"); err != nil {
 		t.Fatalf("older strict refresh returned unexpected error: %v", err)
 	}
 	assertCodexLiveWritable(t, n, "orca:tab1:leaf1")
 
-	oh := h.(*orcaHost)
 	before := listCalls.Load()
-	cachedTerm, err := oh.Terminal(t.Context(), "tab1:leaf1", false)
+	cachedTerm, err := h.(*orcaHost).Terminal(t.Context(), "tab1:leaf1", false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -191,23 +215,18 @@ func TestRefreshHostForPaneStrictDropsStaleSnapshot(t *testing.T) {
 	}
 }
 
-// setAgentsAtGen must refuse to commit when a newer hostAgents generation has already been published (#2133).
+// setAgentsAtGen must refuse to commit when a newer merge has already been published (#2133).
 func TestSetAgentsAtGenDropsSupersededCommit(t *testing.T) {
 	n, _, _ := herdrNode(t)
-	n.mu.Lock()
-	epoch := n.engEpoch
-	n.agentsGen, n.agentsCommitted = 2, 2
-	n.agents[cxID] = host.Agent{Agent: "codex", PaneID: "orca:tab1:leaf1", Cwd: orcaCwd}
-	n.mu.Unlock()
+	epoch := n.panes.View().Epoch()
+	n.setAgentsAtGen(nil, epoch, 2, nil) // a newer merge is already committed
+	seedLiveAgent(n, cxID, host.Agent{Agent: "codex", PaneID: "orca:tab1:leaf1", Cwd: orcaCwd})
 
 	committed, epochChanged := n.setAgentsAtGen(nil, epoch, 1, map[string]bool{host.Orca: true})
 	if committed || epochChanged {
 		t.Fatalf("superseded gen committed=%v epochChanged=%v, want false, false", committed, epochChanged)
 	}
-	n.mu.Lock()
-	got := n.agents[cxID]
-	n.mu.Unlock()
-	if got.PaneID != "orca:tab1:leaf1" {
+	if got := n.panes.View().Agent(cxID); got.PaneID != "orca:tab1:leaf1" {
 		t.Fatalf("superseded setAgentsAtGen overwrote newer live binding: %+v", got)
 	}
 }
@@ -217,11 +236,10 @@ func TestSetAgentsAtGenDropsSupersededCommit(t *testing.T) {
 // the older one after it is dropped.
 func TestSetAgentsAtGenCommitsBeforeANewerRunningMerge(t *testing.T) {
 	n, _, _ := herdrNode(t)
-	n.mu.Lock()
-	epoch := n.engEpoch
-	n.agentsGen = 2 // merges 1 and 2 are taken; neither is written
-	n.agents[cxID] = host.Agent{Agent: "codex", PaneID: "orca:tab1:leaf1", Cwd: orcaCwd}
-	n.mu.Unlock()
+	epoch := n.panes.View().Epoch()
+	seedHostAnswer(n, host.Orca, 1, nil, nil)
+	seedHostAnswer(n, host.Orca, 2, nil, nil) // merges 1 and 2 are taken; neither is written
+	seedLiveAgent(n, cxID, host.Agent{Agent: "codex", PaneID: "orca:tab1:leaf1", Cwd: orcaCwd})
 	heard := map[string]bool{host.Orca: true}
 
 	if committed, changed := n.setAgentsAtGen(nil, epoch, 1, heard); !committed || changed {
@@ -242,59 +260,27 @@ func TestSetAgentsAtGenCommitsBeforeANewerRunningMerge(t *testing.T) {
 // snapshot's agents listed, never its own older ones: its caller (sessions.list, the list engine.use sends) reads the
 // agents next, and before #17826 it got the ones from before both refreshes, none right after an engine switch.
 func TestRefreshHostsSupersededSnapshotListsTheNewerOne(t *testing.T) {
-	ctx := context.Background()
-	n, _, o, procs, home := orcaNode(t)
-	writeOrcaCodexRollout(t, home, orcaCwd, cxUserLine("hello"))
-	procs.set("tab1:leaf1", orcaProc{pid: 5153, agent: "codex"})
-	n.mu.Lock()
-	n.panes["orca:tab1:leaf1"] = cxID
-	n.mu.Unlock()
-	o.SetWorktrees(orcarttest.Worktree("repo::"+orcaCwd, orcaCwd, "refs/heads/feature-x",
-		orcarttest.Agent("tab1:leaf1", "codex", "done")))
-	o.SetTerminals() // nothing listed yet; the layout cache primed, so the older refresh lists once
-	if err := n.refreshHosts(ctx); err != nil {
-		t.Fatalf("prime refreshHosts: %v", err)
-	}
+	ctx := t.Context()
+	n, o, _, codexTerm := codexOrcaSnapshotFixture(t, 5153)
+	o.SetTerminals()
+	finishOlder := pauseFirstOrcaRefresh(t, ctx, n)
 
-	codexTerm := orcaTerm("term_1", "tab1", "leaf1", "codex")
-	olderStarted, releaseOlder := make(chan struct{}), make(chan struct{})
-	var listCalls atomic.Int32
-	o.Handle("terminal.list", func(map[string]any) any {
-		if listCalls.Add(1) == 1 {
-			close(olderStarted)
-			<-releaseOlder
-			return map[string]any{"terminals": []any{}}
-		}
-		return map[string]any{"terminals": []any{codexTerm}}
-	})
-	errCh := make(chan error, 1)
-	go func() { errCh <- n.refreshHosts(ctx) }()
-	<-olderStarted
-
-	// A newer refresh's first half (refreshHostInventoryWithFailures): its snapshot is in hostAgents and its merge is
+	// A newer refresh's first half (refreshHostInventoryWithFailures): its snapshot is kept and its merge is
 	// taken, not yet written.
+	o.SetTerminals(codexTerm)
 	h := n.hosts.Get(host.Orca)
-	n.mu.Lock()
-	epoch, seq := n.engEpoch, n.nextHostSnapSeqLocked(host.Orca)
-	n.mu.Unlock()
-	agents, _, err := n.lookAtSnapshot(ctx, h, epoch, seq, false, "")
+	epoch, seqs := n.panes.BeginRefresh(host.Orca)
+	agents, _, _, err := n.lookAtSnapshotWithRaw(ctx, h, epoch, seqs[0], false, "")
 	if err != nil || len(agents) == 0 {
 		t.Fatalf("newer snapshot: %v, %d agents", err, len(agents))
 	}
-	n.mu.Lock()
-	n.hostAgentsSeq[host.Orca], n.hostAgents[host.Orca] = seq, agents
-	n.agentsGen++
-	n.mu.Unlock()
+	seedHostAnswer(n, host.Orca, seqs[0], agents, nil)
 
-	close(releaseOlder)
-	if err := <-errCh; err != nil {
+	if err := finishOlder(); err != nil {
 		t.Fatalf("older refreshHosts: %v", err)
 	}
 	assertCodexLiveWritable(t, n, "orca:tab1:leaf1")
-	n.mu.Lock()
-	kept := len(n.hostAgents[host.Orca])
-	n.mu.Unlock()
-	if kept == 0 {
+	if !n.panes.View().HostAnswered(host.Orca) {
 		t.Fatal("the older empty snapshot replaced the newer one in hostAgents")
 	}
 }
@@ -334,9 +320,9 @@ func TestOrcaCodexAsyncQuestionActiveFooterAndPasteConfirmation(t *testing.T) {
 			o.SetTerminals(orcaTerm("term_1", "tab1", "leaf1", "codex"))
 			o.SetWorktrees(orcarttest.Worktree("repo::"+orcaCwd, orcaCwd, "refs/heads/feature-x",
 				orcarttest.Agent("tab1:leaf1", "codex", state)))
-			procs.set("tab1:leaf1", orcaProc{pid: 5153, agent: "codex"})
+			procs.set("tab1:leaf1", orca.NewProc(5153, "codex", "", time.Time{}, ""))
 			n.mu.Lock()
-			n.panes["orca:tab1:leaf1"] = cxID
+			n.panes.Bind(n.paneGrants(), "orca:tab1:leaf1", cxID)
 			n.mu.Unlock()
 			if err := n.refreshHosts(t.Context()); err != nil {
 				t.Fatal(err)

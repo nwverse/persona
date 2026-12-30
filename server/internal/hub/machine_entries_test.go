@@ -10,12 +10,13 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/devicewire"
+	"github.com/nwverse/persona/server/internal/hub/federation"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // The owners of the tests below: lap is m-0a0a0a's, every other machine the carrier's.
 func lapMovedOwners() *ownersStore {
-	return &ownersStore{kept: map[string]json.RawMessage{machineOwnersKey: json.RawMessage(`{"lap":"m-0a0a0a"}`)}}
+	return &ownersStore{kept: map[string]json.RawMessage{"managers.machines": json.RawMessage(`{"lap":"m-0a0a0a"}`)}}
 }
 
 func keptEntries(t *testing.T, st Store) reportedMachines {
@@ -110,7 +111,7 @@ func TestTheHubKeepsWhatEachManagerReported(t *testing.T) {
 	// m-0a0a0a goes away (lap seen until then); the hub stops without handing over (a crash). Meanwhile a manager
 	// left the roster and a machine left hub.json: the next hub reads neither.
 	gone := time.Now().UTC().Add(-time.Second)
-	h.devicesGone("m-0a0a0a")
+	h.devicesGone("m-0a0a0a", h.deviceGeneration("m-0a0a0a"))
 	waitFor(t, "the first hub's writes done", func() bool { return entriesSettled(h) })
 	r = keptEntries(t, st)
 	r["x-left"] = map[string]reportedEntry{"box": {Cfg: json.RawMessage(`{"id":"box"}`)}}
@@ -215,7 +216,7 @@ func TestMachineEntriesReadLateKeepTheOthers(t *testing.T) {
 	_ = st.meshStore.PutSetting(ctx, machineEntriesKey, before)
 	h := newTestHub(t)
 	h.store = st
-	h.bus.idents = &ownersStore{kept: map[string]json.RawMessage{machineOwnersKey: json.RawMessage(`{"far":"m-0b0b0b"}`)}}
+	h.bus.idents = &ownersStore{kept: map[string]json.RawMessage{"managers.machines": json.RawMessage(`{"far":"m-0b0b0b"}`)}}
 	h.cfg.Machines = []MachineConfig{{ID: "box", Name: "Box", Kind: "ssh"}, {ID: "far", Name: "Far", Kind: "ssh"}}
 	h.startDevices(ctx) // the read fails
 	h.applyDeviceStatesFrom(devicesOwner, devicewire.States{
@@ -284,7 +285,7 @@ func TestRecordReachIsTheOwnersReport(t *testing.T) {
 		Machines: []devicewire.State{{Machine: proto.Machine{ID: "lap", Name: "Lap", Kind: "ssh", Online: true}, Connected: true}},
 		Entries:  []devicewire.RecMachine{{ID: "lap", Kind: "ssh", Avail: true, RTTMS: 7}},
 	})
-	got := map[string]recMachine{}
+	got := map[string]federation.RecMachine{}
 	for _, r := range h.recordEntries() {
 		got[r.ID] = r
 	}
@@ -292,8 +293,8 @@ func TestRecordReachIsTheOwnersReport(t *testing.T) {
 		t.Fatalf("the record: %+v", got)
 	}
 	// m-0a0a0a goes away: the hub cannot reach lap through it now.
-	h.devicesGone("m-0a0a0a")
-	got = map[string]recMachine{}
+	h.devicesGone("m-0a0a0a", h.deviceGeneration("m-0a0a0a"))
+	got = map[string]federation.RecMachine{}
 	for _, r := range h.recordEntries() {
 		got[r.ID] = r
 	}

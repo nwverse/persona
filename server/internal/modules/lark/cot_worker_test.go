@@ -747,7 +747,117 @@ func TestFeishuTopicTerminalRefusalWithoutDeliveredAnswerStops(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("worker waited for an answer target after the run ended")
 	}
-	if len(*posts) != 1 {
+	if len(*posts) != 0 {
 		t.Fatalf("undelivered answer produced extra visible cards: %v", *posts)
+	}
+}
+
+// Graceful shutdown (runCtx cancelled) stops cotWorker without calling cot_complete or setting cot_done=1,
+// preserving the open agent message for restart recovery.
+func TestFeishuCotWorkerGracefulShutdownPreservesOpenBubble(t *testing.T) {
+	s, _, _ := cotHub(t, false)
+	ctx, cancel := context.WithCancel(context.Background())
+	s.ctx = ctx
+	r, p := topicCotRun(s)
+	f := s.hub.(*fakeHub)
+	topicCotProgress(t, s, r, time.Second, nil, "")
+	if r.Ext["cot"] == "" || r.Ext["cot_done"] != "" {
+		t.Fatalf("initial ext = %v, want open cot without cot_done", r.Ext)
+	}
+	w := p.native()
+	cancel()
+	select {
+	case <-w.done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("worker did not exit on graceful shutdown")
+	}
+	if got := len(f.appParams(AppFeishu, FeishuCotComplete)); got != 0 {
+		t.Fatalf("graceful shutdown closed live bubble: cot_complete=%d", got)
+	}
+	if r.Ext["cot_done"] != "" {
+		t.Fatalf("graceful shutdown marked live bubble done: ext=%v", r.Ext)
+	}
+}
+
+// When an aborted worker closes an owned live bubble via cotEnd, cot_done=1 is persisted safely.
+func TestFeishuCotWorkerAbortPersistsCotDoneWhenOwned(t *testing.T) {
+	s, _, _ := cotHub(t, false)
+	r, p := topicCotRun(s)
+	f := s.hub.(*fakeHub)
+	topicCotProgress(t, s, r, time.Second, nil, "")
+	w := p.native()
+	w.abort()
+	select {
+	case <-w.done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("aborted worker did not exit")
+	}
+	if got := len(f.appParams(AppFeishu, FeishuCotComplete)); got != 1 {
+		t.Fatalf("cot_complete calls = %d, want 1", got)
+	}
+	if r.Ext["cot_done"] != "1" {
+		t.Fatalf("owned run did not persist cot_done=1: ext=%v", r.Ext)
+	}
+}
+
+// gatedHost holds a worker back as its look begins, before it reads anything of its run.
+type gatedHost struct {
+	Host
+	entered, release chan struct{}
+	once             sync.Once
+}
+
+func (h *gatedHost) SendAs(ctx context.Context, kind, machine, session string) context.Context {
+	if kind == "progress" {
+		h.once.Do(func() { close(h.entered); <-h.release })
+	}
+	return h.Host.SendAs(ctx, kind, machine, session)
+}
+
+// A run taken up after a restart has an open agent message, and its answer leaves it held for its next turn. The answer
+// does not wait for the worker, which still ends that message, and only that one, whatever the run keeps by then.
+func TestFeishuCotWorkerEndsItsOwnMessageAfterTheRunWentOn(t *testing.T) {
+	for _, next := range []string{"", "cot_next"} {
+		t.Run("next="+next, func(t *testing.T) {
+			s, _, _ := cotHub(t, false)
+			h := &gatedHost{Host: s, entered: make(chan struct{}), release: make(chan struct{})}
+			s.layer = New(h, given(s))
+			r, _ := topicCotRun(s)
+			withCot(s, r)
+			s.finishChannelRun(r, &channel.Result{Answer: "Synthetic answer", Held: true})
+			<-h.entered
+			if s.runExt(r, "cot") != "" {
+				t.Fatal("the held run kept its turn's agent message")
+			}
+			if next != "" {
+				s.setRunExt(r, "cot", next)
+				s.setRunExt(r, "cot_msg", "om_next")
+			}
+			close(h.release)
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			if err := s.layer.Wait(ctx); err != nil {
+				t.Fatalf("the worker did not end: %v", err)
+			}
+			f := s.hub.(*fakeHub)
+			if n := len(f.appParams(AppFeishu, FeishuCotCreate)); n != 0 {
+				t.Errorf("agent messages created = %d, want none", n)
+			}
+			ends := 0
+			for _, a := range f.appParams(AppFeishu, FeishuCotAppend) {
+				if a["cot_id"] != "cot1" || a["message_id"] != "om_cot" {
+					t.Errorf("wrote into %v / %v, not the run's own agent message", a["cot_id"], a["message_id"])
+				}
+				if events, _ := json.Marshal(a["events"]); strings.Contains(string(events), "RUN_FINISHED") {
+					ends++
+				}
+			}
+			if ends != 1 {
+				t.Errorf("the open agent message was ended %d times, want once", ends)
+			}
+			if got := s.runExt(r, "cot"); got != next {
+				t.Errorf("the run's next turn has agent message %q, want %q", got, next)
+			}
+		})
 	}
 }

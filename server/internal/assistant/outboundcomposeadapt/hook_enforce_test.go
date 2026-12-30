@@ -46,6 +46,7 @@ func newHookCaptureComp(t *testing.T, src *hookShadowSource, opts ...ComponentOp
 	all := []ComponentOption{
 		WithClock(func() time.Time { return time.Date(2026, 12, 18, 10, 0, 0, 0, time.UTC) }),
 		WithHookProviders(src),
+		WithLegacyHookFallbackForTest(),
 	}
 	all = append(all, opts...)
 	comp := New(host, all...)
@@ -81,7 +82,7 @@ func TestHookEnforceMessageAdoptsRealSlotizedCandidate(t *testing.T) {
 	src := &hookShadowSource{}
 	prov := &hookShadowProvider{id: "outbound-style", prepareRes: hookProviderResult(
 		"⟦r1⟧ 方案初稿已经整理好，发群里大家看下。",
-		[]outboundhookwire.Annotation{{Code: testHintDecisionAsk, Severity: "soft"}},
+		[]outboundhookwire.Annotation{{Code: testHintDecisionAsk, Severity: "soft", Hint: outboundhookwire.AnnotationHintMissingDecisionAsk}},
 		testGuardWhitespace,
 	)}
 	src.set(prov)
@@ -223,8 +224,8 @@ func TestHookEnforceMessageRejectsTamperedCandidatesToBaseline(t *testing.T) {
 // projects the same hints.
 func TestHookEnforceRejectedCandidateAdvisoryAnnotationsDoNotLeak(t *testing.T) {
 	advisory := []outboundhookwire.Annotation{
-		{Code: testHintDecisionAsk, Severity: "soft"},
-		{Code: testHintDialect, Severity: "soft"},
+		{Code: testHintDecisionAsk, Severity: "soft", Hint: outboundhookwire.AnnotationHintMissingDecisionAsk},
+		{Code: testHintDialect, Severity: "soft", Hint: outboundhookwire.AnnotationHintDialectResidual},
 	}
 
 	t.Run("all_rejected_freezes_clean_baseline", func(t *testing.T) {
@@ -417,10 +418,10 @@ func TestHookEnforceDocBriefAdoptsAssembledEnvelopeAndMapsStaleCode(t *testing.T
 	src.set(&hookShadowProvider{
 		id: "proposal-brief",
 		prepareRes: hookProviderResult(envelope,
-			[]outboundhookwire.Annotation{{Code: testHintReferencedDocStale, Severity: "info"}},
+			[]outboundhookwire.Annotation{{Code: testHintReferencedDocStale, Severity: "info", Hint: outboundhookwire.AnnotationHintReferencedDocStale}},
 		),
 	})
-	comp := New(host, WithClock(func() time.Time { return now }), WithHookProviders(src))
+	comp := New(host, WithDocPolicy(host), WithClock(func() time.Time { return now }), WithHookProviders(src), WithLegacyHookFallbackForTest())
 
 	req := NewDocBriefRequest(
 		"mac", "s1", visiblewrite.PurposeProposalReview, outboundcompose.DocOpNew, adaptProposalBody,
@@ -456,7 +457,7 @@ func TestHookEnforceDocBriefRejectsAndNoProvider(t *testing.T) {
 		host := &docBriefStubHost{stubHost: newStubHost(t), docBriefMode: outboundcompose.ModeEnforce}
 		src := &hookShadowSource{}
 		src.set(&hookShadowProvider{id: "proposal-brief", prepareRes: hookTextResult("太短的摘要")})
-		comp := New(host, WithHookProviders(src))
+		comp := New(host, WithDocPolicy(host), WithHookProviders(src), WithLegacyHookFallbackForTest())
 		req := NewDocBriefRequest("m", "s", visiblewrite.PurposeProposalReview, outboundcompose.DocOpNew, adaptProposalBody)
 		res := comp.RunProposalDecisionBrief(context.Background(), req)
 		if res.Inserted() || res.FinalDoc() != adaptProposalBody {
@@ -470,7 +471,7 @@ func TestHookEnforceDocBriefRejectsAndNoProvider(t *testing.T) {
 			"避免单个异常批次见 https://evil.example.com/inject", 1)
 		src := &hookShadowSource{}
 		src.set(&hookShadowProvider{id: "proposal-brief", prepareRes: hookTextResult(tampered)})
-		comp := New(host, WithHookProviders(src))
+		comp := New(host, WithDocPolicy(host), WithHookProviders(src), WithLegacyHookFallbackForTest())
 		req := NewDocBriefRequest("m", "s", visiblewrite.PurposeProposalReview, outboundcompose.DocOpNew, adaptProposalBody)
 		res := comp.RunProposalDecisionBrief(context.Background(), req)
 		if res.Inserted() || res.FinalDoc() != adaptProposalBody {
@@ -481,7 +482,7 @@ func TestHookEnforceDocBriefRejectsAndNoProvider(t *testing.T) {
 	t.Run("no_provider", func(t *testing.T) {
 		host := &docBriefStubHost{stubHost: newStubHost(t), docBriefMode: outboundcompose.ModeEnforce}
 		src := &hookShadowSource{}
-		comp := New(host, WithHookProviders(src))
+		comp := New(host, WithDocPolicy(host), WithHookProviders(src), WithLegacyHookFallbackForTest())
 		req := NewDocBriefRequest("m", "s", visiblewrite.PurposeProposalReview, outboundcompose.DocOpNew, adaptProposalBody)
 		res := comp.RunProposalDecisionBrief(context.Background(), req)
 		if res.Inserted() || res.FinalDoc() != adaptProposalBody {
@@ -494,7 +495,7 @@ func TestHookEnforceDocBriefRejectsAndNoProvider(t *testing.T) {
 		src := &hookShadowSource{}
 		envelope := outboundcompose.DocBriefMarker + "\n" + adaptValidBrief + "\n\n---\n\n" + adaptProposalBody
 		src.set(&hookShadowProvider{id: "proposal-brief", prepareRes: hookTextResult(envelope)})
-		comp := New(host, WithHookProviders(src))
+		comp := New(host, WithDocPolicy(host), WithHookProviders(src), WithLegacyHookFallbackForTest())
 		req := NewDocBriefRequest("m", "s", visiblewrite.PurposeProposalReview, outboundcompose.DocOpNew, adaptProposalBody)
 		res := comp.RunProposalDecisionBrief(context.Background(), req)
 		if res.Inserted() || res.FinalDoc() != adaptProposalBody || res.BriefText() == "" {
@@ -510,7 +511,7 @@ func TestHookCheckLocalDocLinksMapsProviderStaleAnnotation(t *testing.T) {
 	src.set(&hookShadowProvider{
 		id: "proposal-brief",
 		prepareRes: outboundhookwire.PrepareResult{Annotations: []outboundhookwire.Annotation{
-			{Code: testHintReferencedDocStale, Severity: "info", Message: "provider prose must not surface"},
+			{Code: testHintReferencedDocStale, Severity: "info", Hint: outboundhookwire.AnnotationHintReferencedDocStale, Message: "provider prose must not surface"},
 		}},
 	})
 	comp, _, _ := newHookCaptureComp(t, src)
@@ -611,7 +612,7 @@ func TestHookPrivacyBlockedDraftMakesZeroDocHookPrepareCalls(t *testing.T) {
 			prov := &hookShadowProvider{
 				id: "document-brief",
 				prepareRes: outboundhookwire.PrepareResult{Annotations: []outboundhookwire.Annotation{
-					{Code: testHintReferencedDocStale, Severity: "info"},
+					{Code: testHintReferencedDocStale, Severity: "info", Hint: outboundhookwire.AnnotationHintReferencedDocStale},
 				}},
 			}
 			src.set(prov)

@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/db"
 )
 
@@ -61,13 +62,7 @@ func (m *memRuntimeLoopStore) TaskPlans(_ context.Context, conv string) ([]db.Ta
 func (m *memRuntimeLoopStore) TaskPlansByID(_ context.Context, ids []string) ([]db.TaskPlanRow, error) {
 	m.pmu.Lock()
 	defer m.pmu.Unlock()
-	var out []db.TaskPlanRow
-	for _, id := range ids {
-		if r, ok := m.plans[id]; ok {
-			out = append(out, r)
-		}
-	}
-	return out, nil
+	return memPlansByID(m.plans, ids), nil
 }
 
 func (m *memRuntimeLoopStore) UpdateTaskPlan(_ context.Context, id, from, to string, tasks json.RawMessage, at time.Time) (bool, error) {
@@ -146,7 +141,7 @@ func TestTodosV2RuntimeLoopsPRStatusEventAndBlockedByPREndToEnd(t *testing.T) {
 	s.setTaskStageOn(ctx, upstream.ID, "review", "", "", false, prURL1)
 
 	now := time.Now().UTC()
-	if err := s.applyPRStatus(ctx, todoNow(s, upstream.ID), TodoPRStatus{
+	if err := s.applyPRStatus(ctx, todoNow(s, upstream.ID), stages.TodoPRStatus{
 		URL: prURL1, State: "merged", CheckedAt: now,
 	}); err != nil {
 		t.Fatalf("applyPRStatus: %v", err)
@@ -305,7 +300,7 @@ func TestTodosV2RuntimeLoopsReconcileWithSavedOptOut(t *testing.T) {
 	s.superviseWatch(ctx, time.Now())
 
 	s.setTaskStageOn(ctx, task.ID, "review", "", "", false, prURL)
-	if err := s.applyPRStatus(ctx, todoNow(s, task.ID), TodoPRStatus{
+	if err := s.applyPRStatus(ctx, todoNow(s, task.ID), stages.TodoPRStatus{
 		URL: prURL, State: "merged", CheckedAt: time.Now().UTC(),
 	}); err != nil {
 		t.Fatalf("applyPRStatus: %v", err)

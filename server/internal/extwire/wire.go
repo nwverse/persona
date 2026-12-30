@@ -386,6 +386,8 @@ func (r *HubCallResult) UnmarshalJSON(data []byte) error {
 
 // Report is EventReport's params.
 type Report struct {
+	// PhoneToolsReady advertises support for scoped phone.tools.ready delivery.
+	PhoneToolsReady bool `json:"phone_tools_ready,omitempty"`
 	// Features are the extensions' features the apps see beside the hub's (hello, health).
 	Features []string `json:"features,omitempty"`
 	// APIs are the parts of the app's API under /api/v1/<prefix>/ the running extensions serve.
@@ -394,9 +396,14 @@ type Report struct {
 	Machines map[string]MachineExtras `json:"machines,omitempty"`
 	// ScreenKeepAwake: a Mac whose screen the app watches stays awake meanwhile (the plugin cua's setting).
 	ScreenKeepAwake bool `json:"screen_keep_awake,omitempty"`
-	// Looks are the looks of the extensions that are on (docs/extensions/extensions.md "Avatars"), with their files: the hub serves
-	// them as persona packages beside its own.
+	// Looks are the looks of the extensions that are on (docs/extensions/extensions.md "Avatars"), with their files:
+	// the hub serves them as persona packages beside its own. Used for N/N-1 compatibility with hubs that do not
+	// advertise assistantwire.Hello.LookBundles; newer hubs receive lightweight LookRefs instead.
 	Looks []LookPackage `json:"looks,omitempty"`
+	// LookRefs are lightweight descriptors of enabled extensions' looks (metadata + content digest, without inline
+	// file bytes). File bytes stay out of Report to keep bus frames and settings lightweight; the hub fetches a look
+	// package on demand via HubLookBundle and caches it by digest.
+	LookRefs []LookRef `json:"look_refs,omitempty"`
 	// WebShells are lightweight descriptors of enabled extensions' static Web/Desktop shells (docs/extensions/extensions.md "Web shells", #15396).
 	// File bytes stay out of Report to remain well below bus.MaxMessage; the hub fetches a bundle on demand via HubWebShellBundle.
 	WebShells []WebShellRef `json:"web_shells,omitempty"`
@@ -465,6 +472,28 @@ type LookPackage struct {
 	Files         map[string][]byte `json:"files"`
 }
 
+// LookRef is one extension's validated look descriptor (metadata + content digest only, without inline file bytes).
+type LookRef struct {
+	Extension     string          `json:"extension"`
+	ExtensionName string          `json:"extension_name"`
+	Version       string          `json:"version"`
+	Item          json.RawMessage `json:"item"`
+	Digest        string          `json:"digest"`
+	// Tiered is true when the look ships a tiered persona.json so the hub can wake persona tier polling without
+	// pulling the bundle during report handling.
+	Tiered bool `json:"tiered,omitempty"`
+}
+
+// LookBundle is HubLookBundle's answer: the validated package files of one extension look fetched on demand.
+type LookBundle struct {
+	Extension     string            `json:"extension"`
+	ExtensionName string            `json:"extension_name"`
+	Version       string            `json:"version"`
+	Item          json.RawMessage   `json:"item"`
+	Digest        string            `json:"digest"`
+	Files         map[string][]byte `json:"files"`
+}
+
 // WebShellRef is one extension's validated static Web/Desktop shell descriptor (metadata + content digest only).
 type WebShellRef struct {
 	Extension     string            `json:"extension"`
@@ -505,6 +534,7 @@ type WebShellsResponse struct {
 // own (GET /api/v1/ops/{id}).
 type APIPrefix struct {
 	Prefix   string       `json:"prefix"`
+	Routes   []string     `json:"routes,omitempty"`
 	Receipts []APIReceipt `json:"receipts,omitempty"`
 	// Events are the types its api.broadcast sends the apps: the hub passes on a manager's message of such a type
 	// (besides the managers' own types) only from the manager whose extension declares it.
@@ -549,6 +579,8 @@ const (
 	HubAudit = "audit"
 	// HubWebShellBundle: {extension, id} → WebShellBundle: read one validated web shell's static bundle on demand.
 	HubWebShellBundle = "web_shell.bundle"
+	// HubLookBundle: {extension, id, digest?} → LookBundle: read one validated look's package files on demand.
+	HubLookBundle = "look.bundle"
 )
 
 // What the hub records with HubAudit (Audit.Action).

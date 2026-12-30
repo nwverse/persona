@@ -14,55 +14,20 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/codexapptest"
 	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/rpc"
 )
 
-// writeArchiveRollout writes thread's rollout in today's directory of home and returns its path.
 func writeArchiveRollout(t *testing.T, home, thread string) string {
 	t.Helper()
-	now := time.Now()
-	dir := filepath.Join(home, "sessions", now.Format("2006"), now.Format("01"), now.Format("02"))
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	path := filepath.Join(dir, "rollout-"+now.Format("2006-01-02T15-04-05")+"-"+thread+".jsonl")
-	line := `{"timestamp":"2026-01-01T00:00:00Z","type":"session_meta","payload":{"id":"` + thread + `","cwd":"` + filepath.ToSlash(home) + `"}}` + "\n"
-	if err := os.WriteFile(path, []byte(line), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	return path
+	return codexapptest.WriteArchiveRollout(t, home, thread)
 }
 
-// moveCodexRollout plays Codex's archive (to archived_sessions) or unarchive (back to its day directory).
 func moveCodexRollout(t *testing.T, home, thread string, archive bool) {
 	t.Helper()
-	from := rolloutPath(home, thread)
-	if from == "" || codexArchived(home, from) == archive {
-		return
+	if from := rolloutPath(home, thread); from != "" && codexArchived(home, from) != archive {
+		codexapptest.MoveRollout(t, home, from, archive)
 	}
-	var to string
-	if archive {
-		to = filepath.Join(home, "archived_sessions", filepath.Base(from))
-	} else {
-		now := time.Now()
-		to = filepath.Join(home, "sessions", now.Format("2006"), now.Format("01"), now.Format("02"), filepath.Base(from))
-	}
-	if err := os.MkdirAll(filepath.Dir(to), 0o700); err != nil {
-		t.Error(err)
-		return
-	}
-	if err := os.Rename(from, to); err != nil {
-		t.Error(err)
-	}
-}
-
-func archiveCode(err error) string {
-	var re *rpc.Error
-	if errors.As(err, &re) {
-		return re.Code
-	}
-	return ""
 }
 
 func archiveIn(t *testing.T, home, thread string) bool {
@@ -120,7 +85,7 @@ func TestNativeArchiveCodexAnswersAreCheckedOnDisk(t *testing.T) {
 	f.mu.Lock()
 	f.reject = "thread/archive"
 	f.mu.Unlock()
-	if _, err := n.nativeArchive(ctx, id, true); archiveCode(err) != nativeArchiveFailed || archiveIn(t, home, remoteRaw) {
+	if _, err := n.nativeArchive(ctx, id, true); refusalCode(err) != nativeArchiveFailed || archiveIn(t, home, remoteRaw) {
 		t.Fatalf("a refused archive: %v", err)
 	}
 	f.mu.Lock()
@@ -139,15 +104,15 @@ func TestNativeArchiveCodexAnswersAreCheckedOnDisk(t *testing.T) {
 	c.threads[remoteRaw] = th
 	c.mu.Unlock()
 	calls := f.count("thread/archive")
-	if _, err := n.nativeArchive(ctx, id, true); archiveCode(err) != nativeArchiveBusy || f.count("thread/archive") != calls {
+	if _, err := n.nativeArchive(ctx, id, true); refusalCode(err) != nativeArchiveBusy || f.count("thread/archive") != calls {
 		t.Fatalf("a running turn: %v", err)
 	}
 	c.mu.Lock()
 	th.turn = ""
 	c.threads[remoteRaw] = th
 	c.mu.Unlock()
-	n.agents[id] = host.Agent{Agent: "codex", PaneID: "w1:p3", AgentStatus: proto.StatusIdle} // its TUI on the daemon
-	if _, err := n.nativeArchive(ctx, id, true); archiveCode(err) != nativeArchiveLive || f.count("thread/archive") != calls {
+	seedLiveAgent(n, id, host.Agent{Agent: "codex", PaneID: "w1:p3", AgentStatus: proto.StatusIdle}) // its TUI on the daemon
+	if _, err := n.nativeArchive(ctx, id, true); refusalCode(err) != nativeArchiveLive || f.count("thread/archive") != calls {
 		t.Fatalf("open in a pane: %v", err)
 	}
 }
@@ -185,6 +150,7 @@ func stubCodexArchiveCommand(t *testing.T) *codexArchiveRecorder {
 // A herdr Codex with no app-server connected: `codex archive|unarchive <thread>` in the thread's home, never while a
 // Codex still has it open (a live pane), and never while it works.
 func TestNativeArchiveCodexCommandLine(t *testing.T) {
+	ensureTestShellLaunchers(t)
 	n := remoteTestNode(t)
 	writeArchiveRollout(t, n.codexHome(), remoteOther)
 	home := canonicalCodexHome(n.codexHome(), n.home) // resolved once it exists, as the node resolves it
@@ -192,19 +158,19 @@ func TestNativeArchiveCodexCommandLine(t *testing.T) {
 	ctx := context.Background()
 
 	n.codices.checked = func() ([]codexProcess, bool) { return nil, false } // the processes could not all be read
-	if _, err := n.nativeArchive(ctx, remoteOther, true); archiveCode(err) != nativeArchiveLive || len(r.runs) != 0 {
+	if _, err := n.nativeArchive(ctx, remoteOther, true); refusalCode(err) != nativeArchiveLive || len(r.runs) != 0 {
 		t.Fatalf("unknown holders: %v (runs %v)", err, r.runs)
 	}
 	n.codices.checked = func() ([]codexProcess, bool) { return nil, true }
-	n.agents[remoteOther] = host.Agent{Agent: "codex", PaneID: "w1:p1", AgentStatus: proto.StatusWorking}
-	if _, err := n.nativeArchive(ctx, remoteOther, true); archiveCode(err) != nativeArchiveBusy {
+	seedLiveAgent(n, remoteOther, host.Agent{Agent: "codex", PaneID: "w1:p1", AgentStatus: proto.StatusWorking})
+	if _, err := n.nativeArchive(ctx, remoteOther, true); refusalCode(err) != nativeArchiveBusy {
 		t.Fatalf("working: %v", err)
 	}
-	n.agents[remoteOther] = host.Agent{Agent: "codex", PaneID: "w1:p1", AgentStatus: proto.StatusIdle}
-	if _, err := n.nativeArchive(ctx, remoteOther, true); archiveCode(err) != nativeArchiveLive || len(r.runs) != 0 {
+	seedLiveAgent(n, remoteOther, host.Agent{Agent: "codex", PaneID: "w1:p1", AgentStatus: proto.StatusIdle})
+	if _, err := n.nativeArchive(ctx, remoteOther, true); refusalCode(err) != nativeArchiveLive || len(r.runs) != 0 {
 		t.Fatalf("open in a pane: %v (runs %v)", err, r.runs)
 	}
-	delete(n.agents, remoteOther)
+	deleteLiveAgent(n, remoteOther)
 
 	res, err := n.nativeArchive(ctx, remoteOther, true)
 	if err != nil || res.Native != nativeArchiveDone || res.Via != "cli" || !archiveIn(t, home, remoteOther) {
@@ -221,7 +187,7 @@ func TestNativeArchiveCodexCommandLine(t *testing.T) {
 	r.mu.Lock()
 	r.move, r.fail, r.out = false, true, "Error: failed to archive session"
 	r.mu.Unlock()
-	if _, err := n.nativeArchive(ctx, remoteOther, true); archiveCode(err) != nativeArchiveFailed || !strings.Contains(err.Error(), "failed to archive session") {
+	if _, err := n.nativeArchive(ctx, remoteOther, true); refusalCode(err) != nativeArchiveFailed || !strings.Contains(err.Error(), "failed to archive session") {
 		t.Fatalf("refused: %v", err)
 	}
 	r.mu.Lock()
@@ -237,7 +203,7 @@ func TestNativeArchiveClaudeIsPersonaOnly(t *testing.T) {
 	n := remoteTestNode(t)
 	r := stubCodexArchiveCommand(t)
 	id := "99999999-8888-7777-6666-555555555555"
-	n.agents[id] = host.Agent{Agent: "claude", PaneID: "w1:p2"}
+	seedLiveAgent(n, id, host.Agent{Agent: "claude", PaneID: "w1:p2"})
 	for _, method := range []string{"session.archive", "session.unarchive"} {
 		raw, err := n.handle(context.Background(), method, json.RawMessage(`{"session_id":"`+id+`"}`))
 		res, _ := raw.(nativeArchiveResult)

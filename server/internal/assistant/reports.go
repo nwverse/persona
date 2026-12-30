@@ -3,17 +3,20 @@ package assistant
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
-	"maps"
 	"slices"
-	"sort"
 	"strings"
-	"sync"
 	"time"
 	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/assistant/linkroles"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
+	taskview "github.com/nwverse/persona/server/internal/assistant/task/projection"
+	"github.com/nwverse/persona/server/internal/assistant/task/reports"
+	"github.com/nwverse/persona/server/internal/assistant/task/stages"
+	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
+	"github.com/nwverse/persona/server/internal/assistant/task/taskapp/roundbind"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/closeout"
@@ -26,7 +29,7 @@ import (
 
 // Task reports in Feishu (#2768, docs/extensions/bots.md "Task progress"): the user reads the bot's chat, not the app, so how the
 // main conversation's tasks go — done, waiting for the user, cut off, did not start, closed by the judge — is told
-// there by the bot itself (no lark-cli, nothing to approve per message). Changes within reportDelay are one card:
+// there by the bot itself (no lark-cli, nothing to approve per message). Changes within a minute are one card:
 // what needs the user's decision on top (each with its own answerable card below it), then each task with its stage
 // (plan → develop → review → merge → deploy → verified), a line of what happened and links to its page, its PR and its agent.
 // That is the card with report_steps on; off (the default) only goal-level changes go out (#3218, below).
@@ -37,53 +40,19 @@ import (
 // Goal-level reports (#3218): by default the card is not a log of the work. A finished turn, an interruption, a closing
 // by the judge and the stage moving on are execution steps and are not pushed; what is pushed is a change of the task's
 // goal: reached (the conclusion card, conclusion.go, or the "Please verify" card of deployed work), waiting on the owner
-// (the decision's own answerable card) and stuck (it did not start, or its turns were cut off reportStuckAfter times in a
+// (the decision's own answerable card) and stuck (it did not start, or its turns were cut off reports.StuckAfter times in a
 // row). A stuck task's card says the goal, where it is now and one line of evidence with a link: no agent's words, no
 // stage bar. The bot's report_steps switch brings back the card as it was.
-
-// reportStuckAfter is how many interrupted turns in a row, with no finished one between, make a task stuck.
-const reportStuckAfter = 3
 
 // goalCardMaxItems bounds the stuck card; the rest are counted in a line pointing to the to-do list.
 const goalCardMaxItems = 10
 
-// reportDelay is how long a change waits for others before the card goes out (reportBook.delay overrides it).
-const reportDelay = time.Minute
-
-// reportRetryDelay is how long a batch Feishu could not take waits before it is sent again (reportBook.retry
-// overrides it). reportMaxRetries caps the retries after the first attempt: then the batch is given up and logged,
-// so a dead transport cannot pin the queue (and terminal reports) forever.
 const (
-	reportRetryDelay = 30 * time.Second
-	reportMaxRetries = 3
 	// Keep the existing card-budget names for the assistant's other card builders.
 	reportCardMaxBytes    = botcard.MaxBytes
 	reportCardMaxElements = botcard.MaxElements
 	reportFallbackMax     = 1500 // runes of a card's rich-text fallback (PostMarkdown clips neither)
 )
-
-// Report states, in the order a card lists them after the decisions.
-const (
-	reportNeeds       = "needs"
-	reportFailed      = "failed"
-	reportInterrupted = "interrupted"
-	reportDone        = "done"
-	reportClosed      = "closed"
-)
-
-var reportOrder = map[string]int{reportNeeds: 0, reportFailed: 1, reportInterrupted: 2, reportDone: 3, reportClosed: 4}
-
-// Stages of a task, in order (Todo.Stage; the apps draw the same bar).
-var taskStages = []string{"plan", "develop", "review", "merge", "deploy", "verify"}
-
-func stageIndex(s string) int {
-	for i, x := range taskStages {
-		if x == s {
-			return i
-		}
-	}
-	return -1
-}
 
 var (
 	deployWords = lazyre.New(`(?i)\bdeployed\b|\bis live\b|\bwent live\b|已部署|已经部署|完成部署|部署好|部署了|部署完|部署到|部署上线|上线了|已上线|发布了|已发布|发版了`)
@@ -136,7 +105,7 @@ func negatedBefore(pre string) bool {
 // stageOf reads a reply on its own. A structured closeout may name a PR, and unbound legacy tasks can use a single
 // unambiguous PR from prose.
 func stageOf(text string) (stage, pr string) {
-	if deliveryCloseout(text) != "" {
+	if closeout.DeliveryBlock(text) != "" {
 		pr = prLink.FindString(closeoutPRRef(text))
 		return stageFromReply(text, pr != ""), pr
 	}
@@ -186,11 +155,11 @@ func (s *Service) advanceTaskReplyAt(ctx context.Context, t Todo, machine, sessi
 		t.PRURL, t.PRs = cur.PRURL, cur.PRs
 		t.Phase, t.WaitState = cur.Phase, cur.WaitState
 	}
-	brief, _ := s.committedBriefOfTodo(t.ID)
+	brief, _ := s.tbriefs.CommittedOfTodo(s, t.ID)
 	structured := t.hasStructuredDelivery(brief)
 	urls := taskRepositoryReportLinks(text)
 	references := linkroles.ReferenceReportLinks(text, urls)
-	block := deliveryCloseout(text)
+	block := closeout.DeliveryBlock(text)
 	var rows []repository.TaskRepository
 	bindingsRead := true
 	if block == "" && !structured && t.PRURL == "" && len(t.PRs) == 0 && (len(urls) != 0 || strings.Contains(text, "#")) {
@@ -266,7 +235,7 @@ func (s *Service) advanceTaskReplyAt(ctx context.Context, t Todo, machine, sessi
 					return
 				}
 				if s.applyTaskReplyStage(ctx, current, machine, session, text, stage, link, len(accepted) > 0, legacy) {
-					go s.askAcceptance(current, machine, session, text)
+					s.tasks.turns.judging.Go(ctx, t.ID, func(ctx context.Context) { s.askAcceptance(ctx, current, machine, session, text) })
 				}
 			})
 		if err != nil {
@@ -302,12 +271,8 @@ func (s *Service) applyTaskReplyStage(ctx context.Context, t Todo, machine, sess
 	if pr == "" && !hasOwnedPR && (stage == "review" || stage == "merge") {
 		stage = "develop"
 	}
-	if changeSeen(text) {
-		s.restage(ctx, t.ID, func(st *todoStage) {
-			if !st.hasTaskRuntime() {
-				st.Change = true
-			}
-		})
+	if taskapp.ChangeSeen(text) {
+		s.restage(ctx, t.ID, stages.ChangeShown())
 	}
 	if replyNamesOtherPR(text, cmp.Or(pr, t.PRURL), link.raw) {
 		if pr != "" || hasOwnedPR {
@@ -326,10 +291,10 @@ func (s *Service) applyTaskReplyStage(ctx context.Context, t Todo, machine, sess
 			stage = "merge"
 		}
 	}
-	if stageIndex(stage) < stageIndex("merge") && pr == "" && t.PRURL != "" && said(mergedWords, text) {
+	if taskview.StageIndex(stage) < taskview.StageIndex("merge") && pr == "" && t.PRURL != "" && said(mergedWords, text) {
 		stage = "merge" // later replies need not repeat the link already kept on the task
 	}
-	if pr == "" && (stage == "develop" || t.PRURL == "" && stageIndex(stage) >= stageIndex("deploy")) {
+	if pr == "" && (stage == "develop" || t.PRURL == "" && taskview.StageIndex(stage) >= taskview.StageIndex("deploy")) {
 		return false // a delivery claim needs a bound PR for the deployment check
 	}
 	stage, deployed := s.gateDeployStage(ctx, t, stage, pr, machine, session, text)
@@ -338,9 +303,9 @@ func (s *Service) applyTaskReplyStage(ctx context.Context, t Todo, machine, sess
 			t = cur
 		}
 		if t.Delivery != nil {
-			if st := deliveryStage(t.Delivery.State); st != "" {
+			if st := stages.DeliveryStage(t.Delivery.State); st != "" {
 				stage = st
-			} else if t.Delivery.State == deliveryNone {
+			} else if t.Delivery.State == stages.DeliveryNone {
 				stage = "develop"
 			}
 		}
@@ -354,92 +319,38 @@ func (s *Service) applyTaskReplyStage(ctx context.Context, t Todo, machine, sess
 	return deployed
 }
 
-type reportItem struct {
-	todo    string
-	state   string
-	machine string // a name
-	session [2]string
-	text    string
-	ix      *proto.Interaction
-	at      time.Time
-	tries   int  // sends already attempted for this change (0: the first send is pending)
-	cuts    int  // interrupted turns in a row so far, this one included (interrupted only)
-	cutOff  bool // these cuts make the task stuck: the one reaching reportStuckAfter, or a later one replacing it unsent
-}
-
-type reportBook struct {
-	stageWriting sync.Mutex // serialize stage/delivery storage through todo publication
-	mu           sync.Mutex
-	sending      sync.Mutex             // serializes sendReports: a later timer must not take a batch while a post is still in flight
-	pending      map[string]*reportItem // by todo id: the latest change of each
-	timer        *time.Timer
-	stages       map[string]todoStage // by todo id (reportStagesKey)
-	loaded       bool
-	delay        time.Duration  // 0: reportDelay (the tests' is shorter)
-	retry        time.Duration  // 0: reportRetryDelay (the tests' is shorter)
-	cuts         map[string]int // by todo id: interrupted turns in a row (a finished or closed one resets it)
-}
-
-type todoStage struct {
-	Stage string `json:"stage"`
-	Kind  string `json:"stage_kind,omitempty"`
-	// CreationRun is the attempt that sent the task's creation ID to the node.
-	CreationRun *db.TodoRun `json:"creation_run,omitempty"`
-	// Readonly: its latest start handed it out read-only; Change: a reply showed a change made without its PR's link (a
-	// closeout's commit or branch, a delivery held at a PR or a merge). What taskStageKind keeps reading (restage).
-	Readonly bool `json:"readonly,omitempty"`
-	// ReadonlyAt is the latest read-only dispatch. Owner approval to widen scope must postdate it.
-	ReadonlyAt time.Time `json:"readonly_at,omitzero"`
-	// ReadonlyOrigin marks that this to-do ever started read-only. Unlike Readonly, a writable successor does not
-	// clear it, so later replanning cannot forget the owner-approval history.
-	ReadonlyOrigin bool                   `json:"readonly_origin,omitempty"`
-	Change         bool                   `json:"change,omitempty"`
-	PR             string                 `json:"pr,omitempty"`
-	PRs            []string               `json:"prs,omitempty"`      // the PRs named before PR, newest last, at most stagePRsKept (#6507)
-	Delivery       *TodoDelivery          `json:"delivery,omitempty"` // delivery.go
-	Deploy         *deployWatch           `json:"deploy,omitempty"`   // deploy_check.go: held until the running hub has the work
-	Deployments    map[string]deployWatch `json:"deployments,omitempty"`
-	Verified       bool                   `json:"verified,omitempty"`  // explicit acceptance outranks delivery and reply keywords
-	Check          *TodoCheck             `json:"check,omitempty"`     // task_check.go
-	PRStatus       *TodoPRStatus          `json:"pr_status,omitempty"` // Observed forge facts, not a task state.
-	// EarlierPRStatus: the same facts for the PRs in PRs, by URL (#7935): work that spans several PRs waits for merge
-	// while any of them is open, not only the last one named.
-	EarlierPRStatus map[string]TodoPRStatus      `json:"prs_status,omitempty"`
-	Phase           assistantwire.TaskPhase      `json:"phase,omitempty"`
-	WaitState       *assistantwire.TaskWaitState `json:"wait_state,omitempty"`
-	RuntimeAt       time.Time                    `json:"runtime_at,omitzero"` // most recent report or observed start
-	MergeTrain      map[string]mergeTrainTiming  `json:"merge_train,omitempty"`
-	ObservedWait    bool                         `json:"observed_wait,omitempty"` // wait supplied by a provider
-	BlockedReport   *taskRuntimeBlock            `json:"blocked_report,omitempty"`
-}
-
-// otherPRFacts are st's facts for its earlier PRs, newest first: what Todo.OtherPRs carries.
-func (st todoStage) otherPRFacts() []TodoPRStatus {
-	var out []TodoPRStatus
-	for i := len(st.PRs) - 1; i >= 0; i-- {
-		if f, ok := st.EarlierPRStatus[st.PRs[i]]; ok && st.PRs[i] != st.PR {
-			out = append(out, f)
-		}
+// stages is how far the tasks' work went (task/stages), made on first use so a Service a test builds as a literal has it.
+func (s *Service) stages() *stages.Book {
+	if l := s.tasks.stageBook.Load(); l != nil {
+		return l
 	}
-	return out
+	s.tasks.stageBook.CompareAndSwap(nil, stages.New(taskHost{s}))
+	return s.tasks.stageBook.Load()
 }
 
-const reportStagesKey = db.TodoStagesKey
-
-// empty: st keeps nothing (its row can go).
-func (st todoStage) empty() bool {
-	return st.Stage == "" && st.Kind == "" && !st.Readonly && !st.ReadonlyOrigin && !st.Change && st.PR == "" && len(st.PRs) == 0 && st.Delivery == nil &&
-		st.Deploy == nil && len(st.Deployments) == 0 && !st.Verified && st.Check == nil && st.PRStatus == nil && len(st.EarlierPRStatus) == 0 && st.CreationRun == nil && !st.hasTaskRuntime()
+// reports is the task changes waiting for the bot's next card (task/reports), made on first use too.
+func (s *Service) reports() *reports.Queue {
+	if q := s.tasks.reportQueue.Load(); q != nil {
+		return q
+	}
+	s.tasks.reportQueue.CompareAndSwap(nil, reports.NewQueue(taskHost{s}, s.tasks.timings.ReportDelay, s.tasks.timings.ReportRetry))
+	return s.tasks.reportQueue.Load()
 }
 
-// stagePRsKept bounds a task's earlier PRs (todoStage.PRs).
-const stagePRsKept = 20
+// taskHost is what the task stages and reports ask of the Service.
+type taskHost struct{ s *Service }
 
-// keptPRs is prs with pr moved to its end (a PR named again is the newest), at most stagePRsKept.
-func keptPRs(prs []string, pr string) []string {
-	out := append(slices.DeleteFunc(slices.Clone(prs), func(p string) bool { return p == pr }), pr)
-	return out[max(0, len(out)-stagePRsKept):]
+func (h taskHost) StageStore() stages.Store {
+	if st := h.s.store(); st != nil {
+		return st
+	}
+	return nil
 }
+func (h taskHost) Logf(format string, args ...any) { h.s.logf(format, args...) }
+func (h taskHost) Write(ctx context.Context, write func(context.Context) error) error {
+	return h.s.tasks.turns.judging.Write(ctx, write)
+}
+func (h taskHost) ReportsStopped() bool { return h.s.tasks.turns.judging.Stopped() }
 
 // stageMirrorsLink matches an unbound link to the current or an earlier stage PR. Rows saved before provenance was
 // recorded use the same stage comparison (#17796).
@@ -452,71 +363,25 @@ func stageMirrorsLink(pr string, earlier []string, link repository.TaskLink) boo
 	return key != "" && (same(pr) || slices.ContainsFunc(earlier, same))
 }
 
-// forgetTaskPR removes a non-delivery record and installs only an explicitly recovered delivery, never an
-// unproven historical reference. A confirmed no-PR result also discards that reference history and its hold.
+// forgetTaskPR removes a non-delivery record (stages.Book.ForgetPR).
 func (s *Service) forgetTaskPR(ctx context.Context, id, pr, replacement string) error {
-	b := &s.reports
-	b.stageWriting.Lock()
-	defer b.stageWriting.Unlock()
-	b.mu.Lock()
-	if !s.loadStagesLocked(ctx) {
-		b.mu.Unlock()
-		return fmt.Errorf("task %s: stages could not be read", id)
-	}
-	cur := b.stages[id]
-	if replacement == "" {
-		if err := s.forgetReportedPRLinks(ctx, id, cur); err != nil {
-			b.mu.Unlock()
-			return err
-		}
-	}
-	removed := cur.PR == pr
-	history := slices.DeleteFunc(slices.Clone(cur.PRs), func(p string) bool { return p == pr })
-	changed := removed || len(history) != len(cur.PRs)
-	cur.PRs = history
-	if removed {
-		cur.PR = replacement
-		if replacement != "" {
-			cur.PRs = slices.DeleteFunc(cur.PRs, func(p string) bool { return p == replacement })
-		} else {
-			cur.PRs = nil
-		}
-		if cur.PRStatus != nil && (cur.PR == "" || cur.PRStatus.URL == pr) {
-			cur.PRStatus = nil
-		}
-		if cur.PR == "" && !cur.Verified && (cur.Stage == "review" || cur.Stage == "merge") {
-			cur.Stage = "develop"
-		}
-	}
-	removedWatch := cur.Deploy != nil && (cur.Deploy.PR == pr || removed && cur.PR == "")
-	if removedWatch {
-		cur.Deploy, changed = nil, true
-	}
-	if (removed || removedWatch) && cur.Delivery != nil && (cur.Delivery.State == deliveryPR || cur.Delivery.State == deliveryMerged) {
-		cur.Delivery = nil
-	}
-	if !changed {
-		b.mu.Unlock()
-		return nil
-	}
-	cur.Check = clearCheckEvidence(cur.Check)
-	cur.pruneDeployments()
-	if err := s.keepTodoStageLocked(ctx, id, cur); err != nil {
-		b.mu.Unlock()
-		return fmt.Errorf("task %s: remove non-PR: %w", id, err)
-	}
-	b.mu.Unlock()
-	s.publishRuntimeStage(id, cur)
+	return s.stages().ForgetPR(ctx, id, pr, replacement,
+		func(st stages.TodoStage) error { return s.forgetReportedPRLinks(ctx, id, st) },
+		func(st stages.TodoStage) { s.showChangedPRs(ctx, id, st) })
+}
+
+// showChangedPRs shows task id's stage after its PRs changed, and has its deployment looked up again.
+func (s *Service) showChangedPRs(ctx context.Context, id string, st stages.TodoStage) {
+	s.publishRuntimeStage(id, st)
 	s.deploy.mu.Lock()
 	delete(s.deploy.seen, id)
 	s.deploy.mu.Unlock()
 	s.todosChanged(ctx)
-	return nil
 }
 
 // forgetReportedPRLinks removes reported PRs and retains other links. A saved delivery binding can appear while
 // acceptance checks the forge, so recheck the links and require the revision read here when saving.
-func (s *Service) forgetReportedPRLinks(ctx context.Context, id string, stage todoStage) error {
+func (s *Service) forgetReportedPRLinks(ctx context.Context, id string, stage stages.TodoStage) error {
 	st, ok := s.store().(todoRepositoryStore)
 	if !ok {
 		return nil
@@ -565,33 +430,7 @@ func (s *Service) taskReport(t Todo, state, machine string, session [2]string, t
 	if t.Origin == "" || s.isLeaderRef(t.Origin) { // a task leader's worker is no task of the owner's chat (task_leader.go)
 		return
 	}
-	b := &s.reports
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if b.pending == nil {
-		b.pending = map[string]*reportItem{}
-	}
-	it := &reportItem{todo: t.ID, state: state, machine: machine, session: session, text: text, ix: ix, at: time.Now()}
-	switch state {
-	case reportInterrupted:
-		if b.cuts == nil {
-			b.cuts = map[string]int{}
-		}
-		b.cuts[t.ID]++
-		it.cuts = b.cuts[t.ID]
-		prev := b.pending[t.ID]
-		it.cutOff = it.cuts == reportStuckAfter || prev != nil && prev.cutOff // a stuck card still unsent is not lost
-	case reportDone, reportClosed:
-		delete(b.cuts, t.ID)
-	}
-	b.pending[t.ID] = it
-	if b.timer == nil {
-		d := b.delay
-		if d <= 0 {
-			d = reportDelay
-		}
-		b.timer = time.AfterFunc(d, s.sendReports)
-	}
+	s.reports().Add(reports.New(t.ID, state, text, ix).By(machine, session))
 }
 
 // setTaskStage moves task id to stage (never back) with its PR, kept in the store and on the todo.
@@ -620,259 +459,126 @@ func (s *Service) writeTaskStage(ctx context.Context, id, stage, pr, kind string
 			}
 		}
 	}
-	var in runtimeInputs
-	var roleErr error
+	step := stages.NewStep(stage, pr, kind).Verified(verified).OnPR(onPR)
+	if prose {
+		step = step.FromReply(legacy)
+	}
 	if pr != "" {
-		in, roleErr = s.runtimeInputs(ctx, id)
-	}
-	b := &s.reports
-	b.stageWriting.Lock()
-	defer b.stageWriting.Unlock()
-	if onPR != "" || legacy {
-		// The to-do's PR changes only under stageWriting (below), so it is read before b.mu, in the usual lock order.
-		if t, ok := s.todoNow(id); !ok || t.DoneAt != nil || t.PRURL != onPR {
-			return false
+		if in, err := s.runtimeInputs(ctx, id); err == nil {
+			step = step.WithRuntime(in)
 		}
 	}
-	if legacy {
-		if rows, ok := s.replyRepositoryBindings(ctx, id); !ok || linkroles.ReportBindingsBlockAcceptedLegacy(rows, pr) {
-			return false
-		}
-	}
-	b.mu.Lock()
-	if !s.loadStagesLocked(ctx) {
-		b.mu.Unlock()
-		s.logf("task %s: stage %s not kept: the stages could not be read", id, stage)
-		return false
-	}
-	cur := b.stages[id]
-	if prose && cur.hasTaskRuntime() {
-		b.mu.Unlock()
-		return false
-	}
-	if (onPR != "" || legacy) && cur.PR != onPR {
-		b.mu.Unlock()
-		return false
-	}
-	changed := false
-	if verified && !cur.Verified {
-		cur.Verified, changed = true, true
-	}
-	if stage == "unverified" {
-		// A later review requests another check: an older acceptance or keyword match is not a pass.
-		if cur.Verified {
-			cur.Verified, changed = false, true
-		}
-		stage = ""
-		if cur.Stage == "verify" {
-			cur.Stage, changed = "deploy", true
-			if cur.Delivery != nil && deliveryStage(cur.Delivery.State) != "" {
-				cur.Stage = deliveryStage(cur.Delivery.State)
+	return s.stages().Advance(ctx, id, step, func() bool {
+		if onPR != "" || legacy {
+			// The to-do's PR changes only with its stage, which waits for this.
+			if t, ok := s.todoNow(id); !ok || t.DoneAt != nil || t.PRURL != onPR {
+				return false
 			}
 		}
-	}
-	if cur.Verified {
-		stage = "verify"
-	}
-	if pr != "" || cur.PR != "" {
-		kind = "code"
-	}
-	if kind != "" && kind != cur.Kind {
-		cur.Kind, changed = kind, true
-	}
-	if stageIndex(stage) > stageIndex(cur.Stage) {
-		cur.Stage, changed = stage, true
-	}
-	changed = cur.bindPR(pr) || changed
-	if pr != "" && cur.hasTaskRuntime() && roleErr == nil {
-		changed = cur.refreshRuntimeFromProviders(time.Now(), in, "") || changed
-	}
-	if changed {
-		if err := s.keepTodoStageLocked(ctx, id, cur); err != nil {
-			b.mu.Unlock()
-			s.logf("task %s: stage: %v", id, err)
-			return false
+		if legacy {
+			rows, ok := s.replyRepositoryBindings(ctx, id)
+			return ok && !linkroles.ReportBindingsBlockAcceptedLegacy(rows, pr)
 		}
-	}
-	b.mu.Unlock()
-	if !changed {
 		return true
-	}
-	s.todos.mu.Lock()
-	if t := s.todos.todos[id]; t != nil {
-		t.Stage, t.PRURL, t.PRs, t.StageKind, t.stageVerified = cur.Stage, cur.PR, cur.PRs, cur.Kind, cur.Verified
-		t.PRStatus, t.OtherPRs = cur.PRStatus, cur.otherPRFacts()
-		t.Delivery = cur.Delivery
-		cur.applyRuntime(t)
-	}
-	s.todos.mu.Unlock()
-	s.todosChanged(ctx)
-	return true
+	}, func(st stages.TodoStage) {
+		s.todos.mu.Lock()
+		if t := s.todos.todos[id]; t != nil {
+			t.Stage, t.PRURL, t.PRs, t.StageKind, t.stageVerified = st.Stage, st.PR, st.PRs, st.Kind, st.Verified
+			t.PRStatus, t.OtherPRs = st.PRStatus, st.OtherPRFacts()
+			t.Delivery = st.Delivery
+			applyRuntime(st, t)
+		}
+		s.todos.unlockMutated(id)
+		s.syncTaskRuntimeWork(ctx, id, st)
+		s.todosChanged(ctx)
+	})
 }
 
-// bindPR changes the current delivery reference and keeps its earlier facts
-// with their own references.
-func (st *todoStage) bindPR(pr string) bool {
-	if pr == "" || pr == st.PR {
-		return false
-	}
-	if st.PR != "" {
-		st.PRs = keptPRs(st.PRs, st.PR)
-	}
-	st.PRs = slices.DeleteFunc(slices.Clone(st.PRs), func(u string) bool { return u == pr })
-	facts := maps.Clone(st.EarlierPRStatus)
-	if facts == nil {
-		facts = map[string]TodoPRStatus{}
-	}
-	if st.PRStatus != nil && st.PRStatus.URL == st.PR && st.PR != "" {
-		facts[st.PR] = *st.PRStatus
-	}
-	st.PRStatus = nil
-	if f, ok := facts[pr]; ok {
-		st.PRStatus = &f
-	}
-	st.EarlierPRStatus = nil
-	for _, u := range st.PRs {
-		if f, ok := facts[u]; ok {
-			if st.EarlierPRStatus == nil {
-				st.EarlierPRStatus = map[string]TodoPRStatus{}
-			}
-			st.EarlierPRStatus[u] = f
-		}
-	}
-	st.PR, st.Kind = pr, "code"
-	st.pruneMergeTrain()
-	st.pruneDeployments()
-	return true
+// taskStage is how far task id's work went, nothing while the stages cannot be read.
+func (s *Service) taskStage(ctx context.Context, id string) stages.TodoStage {
+	st, _ := s.stages().Of(ctx, id)
+	return st
 }
 
-// loadStagesLocked reads the stages once and reports whether they are in memory; s.reports.mu is held. A failed read
-// leaves them unloaded (the next look tries again): writing the book after it would put one task's stage over every
-// other task's stage, PR and delivery.
-func (s *Service) loadStagesLocked(ctx context.Context) bool {
-	b := &s.reports
-	if b.loaded {
-		return true
-	}
-	stages := map[string]todoStage{}
-	if st := s.store(); st != nil {
-		if _, err := st.Setting(ctx, reportStagesKey, &stages); err != nil {
-			s.logf("todo stages: %v", err)
-			return false
-		}
-		if stages == nil {
-			stages = map[string]todoStage{}
-		}
-	}
-	b.stages, b.loaded = stages, true
-	return true
-}
+var errTaskModeUnread = errors.New("could not verify the task mode; retry the report or review")
 
 // readonlyStage reads one persisted dispatch flag. A failed load must not
 // silently turn a read-only report into an ordinary one.
 func (s *Service) readonlyStage(ctx context.Context, id string) (bool, error) {
-	b := &s.reports
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if !s.loadStagesLocked(ctx) {
-		return false, fmt.Errorf("could not verify the task mode; retry the report or review")
-	}
-	return b.stages[id].Readonly, nil
+	st, err := s.readonlyReportStage(ctx, id)
+	return st.Readonly, err
 }
 
-// todoStages are the kept stages, for the todos as they are read.
-func (s *Service) todoStages(ctx context.Context) map[string]todoStage {
-	b := &s.reports
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if !s.loadStagesLocked(ctx) {
-		return map[string]todoStage{}
+func (s *Service) readonlyReportStage(ctx context.Context, id string) (stages.TodoStage, error) {
+	st, read := s.stages().Of(ctx, id)
+	if !read {
+		return st, errTaskModeUnread
 	}
-	out := make(map[string]todoStage, len(b.stages))
-	for k, v := range b.stages {
-		out[k] = v
-	}
-	return out
+	return st, nil
 }
 
-// sendReports sends the changes noted since the last card: one card, the decisions first. Nothing goes out while the
+// SendReports sends the changes noted since the last card: one card, the decisions first. Nothing goes out while the
 // bot is off, unpaired or its reports switch is off (the changes are dropped: a later card says how things are then).
-// A transport failure is not a drop: the batch goes back to pending and is retried (requeueReports).
-func (s *Service) sendReports() {
-	b := &s.reports
-	// Hold sending for the whole post: a normal-delay timer that fires while a long post is still in flight waits
-	// here, so its run cannot snapshot the newer items a failed run needs to merge with.
-	b.sending.Lock()
-	defer b.sending.Unlock()
-	b.mu.Lock()
-	items := make([]*reportItem, 0, len(b.pending))
-	for _, it := range b.pending {
-		items = append(items, it)
-	}
-	b.pending, b.timer = nil, nil
-	b.mu.Unlock()
-	if len(items) == 0 {
-		return
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+// A transport failure is not a drop: what it returns goes back to the queue and is retried.
+func (h taskHost) SendReports(items []reports.Report) (left []reports.Report, tried bool) {
+	s := h.s
+	ctx, cancel := s.tasks.turns.judging.Detach(context.Background(), 60*time.Second) // 60s report-card budget; also ends on stop
 	defer cancel()
+	if ctx.Err() != nil {
+		s.logf("bots: report: stopped before send (%d dropped)", len(items))
+		return nil, false
+	}
+	if s.writerLease.Held().Err() != nil {
+		return items, false // transient lease lapse: defer without burning retry budget
+	}
 	f, ready := s.chat().Features(ctx)
 	if !ready || !f.Reports {
-		return
+		if !ready && s.writerLease.Held().Err() != nil {
+			return items, false
+		} else if !ready && s.tasks.turns.judging.Stopped() {
+			s.logf("bots: report: stopped before send (%d dropped)", len(items))
+		}
+		return nil, false
 	}
-	var keep, asks []*reportItem // asks: decisions whose own card goes out without a line in the report (only_conclusions)
+	var keep, asks []reports.Report // asks: decisions whose own card goes out without a line in the report (only_conclusions)
 	quiet := s.quietModeOn(ctx)
 	for _, it := range items {
-		t, ok := s.todoNow(it.todo)
+		t, ok := s.todoNow(it.Todo())
 		if !ok {
 			continue // deleted meanwhile
 		}
-		if it.state == reportNeeds && !s.taskWaits(ctx, t) {
+		if it.Is(reports.Needs) && !s.taskWaits(ctx, t) {
 			continue // answered meanwhile
 		}
-		if it.state == reportNeeds && it.ix != nil && s.botCardOut(it.ix.ID) {
+		if it.Is(reports.Needs) && it.Ask() != nil && s.botCardOut(it.Ask().ID) {
 			continue // its question card is in the chat already (cards / all_cards): that says it waits
 		}
-		if t.Quiet && f.Sync && it.state != reportClosed {
+		if t.Quiet && f.Sync && !it.Is(reports.Closed) {
 			continue // told in the main conversation, whose turns the chat mirrors (sync); closing is not told there
 		}
-		if quiet {
-			// Low-distraction mode (push_quiet.go): no progress, stuck or conclusion lines in the chat; the briefing and the
-			// board have them. A decision still gets its own answerable card.
-			if it.state == reportNeeds && it.ix != nil {
+		// Low-distraction mode (push_quiet.go), only_conclusions, and ask-only retries skip the report card; a decision
+		// still gets its own answerable card.
+		if it.OnlyAsks() || quiet || f.OnlyConclusions && !it.Ends() {
+			if it.Is(reports.Needs) && it.Ask() != nil {
 				asks = append(asks, it)
 			}
 			continue
 		}
-		if f.OnlyConclusions && !reportConclusion(it.state) {
-			if it.state == reportNeeds && it.ix != nil {
-				asks = append(asks, it) // the decision itself still reaches the owner
-			}
-			continue
-		}
 		if !f.ReportSteps {
-			if it.state == reportNeeds && it.ix != nil {
+			if it.Is(reports.Needs) && it.Ask() != nil {
 				asks = append(asks, it) // the decision is the push: its own answerable card
 			}
-			if !it.stuck() {
+			if !it.Stuck() {
 				continue // an execution step: a turn ended, was cut off once, or the judge closed it (#3218)
 			}
 		}
 		keep = append(keep, it)
 	}
+	reports.Sort(keep)
+	reports.Sort(asks)
 	if len(keep) == 0 {
-		s.postReportAsks(asks)
-		return
+		return s.postReportAsks(asks), false
 	}
-	sort.SliceStable(keep, func(i, j int) bool {
-		if a, b := reportOrder[keep[i].state], reportOrder[keep[j].state]; a != b {
-			return a < b
-		}
-		if !keep[i].at.Equal(keep[j].at) {
-			return keep[i].at.Before(keep[j].at)
-		}
-		return keep[i].todo < keep[j].todo // identical timestamps stay in a stable, repost-safe order
-	})
 	var cards []*botcard.Card
 	var fallbacks []string
 	if f.ReportSteps {
@@ -884,47 +590,64 @@ func (s *Service) sendReports() {
 	// A notifications companion takes the report (feishu_companions.go); the decisions' own cards, which answer for
 	// the owner, still go to the chat below.
 	if s.divertNotices(ctx, assistantwire.NoticeReport(), cards, fallbacks) {
-		s.postReportAsks(append(asks, keep...))
-		return
+		return s.postReportAsks(append(asks, keep...)), false
 	}
 	// Every card must land: a failure after some went out requeues the whole batch (reposts early ones, retry-capped).
 	for i, c := range cards {
 		if _, err := s.chat().Post(ctx, larkhost.Target{}, "", c, fallbacks[i], ""); err != nil {
-			s.logf("bots: report: %v", err)
-			s.requeueReports(append(keep, asks...)) // the decisions held back from the card are not lost with it
-			return
+			if !s.tasks.turns.judging.StoppedErr(err) {
+				if !errors.Is(err, db.ErrWriterLeaseLost) {
+					s.logf("bots: report: %v", err)
+				}
+				return append(keep, asks...), !errors.Is(err, roundbind.ErrSendNotStarted)
+			}
+			s.logf("bots: report: stopped during send (%d dropped)", len(keep)+len(asks))
+			return nil, false
 		}
 	}
-	s.postReportAsks(append(asks, keep...))
+	return s.postReportAsks(append(asks, keep...)), false
 }
 
 // postReportAsks: a decision to make gets its own card with the choices, answerable there, unless one is already in the chat.
-func (s *Service) postReportAsks(items []*reportItem) {
-	for _, it := range items {
-		if it.state == reportNeeds && it.ix != nil && !s.botCardOut(it.ix.ID) {
-			// Its card goes out whatever the cards switches say; answering it goes as any card's (the hub checks the
-			// owner pressed it).
-			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-			s.larkModule().AskPost(ctx, *it.ix)
-			cancel()
+// Each card gets its own 30s stop-only context (fenced inside appCall) so a slow report card or earlier timeout never
+// drops later decisions; only unattempted or refused-before-send decisions are returned, and stops log any drops.
+func (s *Service) postReportAsks(items []reports.Report) (left []reports.Report) {
+	for i, it := range items {
+		if !it.Is(reports.Needs) || it.Ask() == nil || s.botCardOut(it.Ask().ID) {
+			continue
+		}
+		actx, cancel := s.tasks.turns.judging.Detach(context.Background(), 30*time.Second)
+		stopped, deferNow := actx.Err() != nil, s.writerLease.Held().Err() != nil
+		if !stopped && !deferNow {
+			err := s.larkModule().AskPost(actx, *it.Ask())
+			deferNow = errors.Is(err, roundbind.ErrSendNotStarted)
+			stopped = deferNow && s.tasks.turns.judging.StoppedErr(err)
+		}
+		cancel()
+		if stopped || deferNow {
+			for _, r := range items[i:] {
+				if r.Is(reports.Needs) && r.Ask() != nil && !s.botCardOut(r.Ask().ID) {
+					left = append(left, r.AskAgain())
+				}
+			}
+			if stopped {
+				s.logf("bots: report: stopped before decision card (%d dropped)", len(left))
+				return nil
+			}
+			return left
 		}
 	}
-}
-
-// stuck: the change says the task's goal is stuck — it did not start, or its turns were cut off reportStuckAfter times in
-// a row (told once, on the turn that makes it so).
-func (it *reportItem) stuck() bool {
-	return it.state == reportFailed || it.state == reportInterrupted && it.cutOff
+	return nil
 }
 
 // goalCard is the goal-level card for stuck tasks: for each, the goal, where it is now and one line of evidence with its
 // link (#3218). items are sorted; past goalCardMaxItems a line counts the rest.
-func (s *Service) goalCard(ctx context.Context, items []*reportItem) (*botcard.Card, string) {
+func (s *Service) goalCard(ctx context.Context, items []reports.Report) (*botcard.Card, string) {
 	l, web := s.botLang(ctx), s.webBase(ctx)
 	names := s.feishuDirections(ctx)
 	var titles, lines []string
 	for _, it := range items[:min(len(items), goalCardMaxItems)] {
-		t, _ := s.todoNow(it.todo)
+		t, _ := s.todoNow(it.Todo())
 		direction := s.feishuDirection(ctx, t, names)
 		titles = append(titles, direction+clip(oneLine(t.Title), 40))
 		if len(items) == 1 {
@@ -951,16 +674,16 @@ func (s *Service) goalCard(ctx context.Context, items []*reportItem) (*botcard.C
 
 // goalLines are a stuck task's three lines: its goal, where it is now, and the evidence — the error in a line and a link
 // (the agent's conversation, else the task's page).
-func goalLines(l i18n.Lang, web string, t Todo, it *reportItem, direction string) string {
+func goalLines(l i18n.Lang, web string, t Todo, it reports.Report, direction string) string {
 	now := i18n.T(l, "assistant-reports.goal_now_failed")
-	if it.state == reportInterrupted {
-		now = i18n.T(l, "assistant-reports.goal_now_cut", i18n.Args{"n": it.cuts})
+	if it.Is(reports.Interrupted) {
+		now = i18n.T(l, "assistant-reports.goal_now_cut", i18n.Args{"n": it.Cuts()})
 	}
 	link := todoLink(web, t.ID)
-	if it.session[1] != "" && web != "" {
-		link = sessionLink(web, it.session[0], it.session[1], false)
+	if it.Session()[1] != "" && web != "" {
+		link = sessionLink(web, it.Session()[0], it.Session()[1], false)
 	}
-	evidence := botcard.EscapeMarkdown(clip(oneLine(it.text), 80))
+	evidence := botcard.EscapeMarkdown(clip(oneLine(it.Text()), 80))
 	if link != "" {
 		a := "[" + i18n.T(l, "assistant-reports.goal_open") + "](" + link + ")"
 		evidence = strings.TrimSpace(evidence + " " + a)
@@ -970,60 +693,6 @@ func goalLines(l i18n.Lang, web string, t Todo, it *reportItem, direction string
 	}
 	return i18n.T(l, "assistant-reports.goal_lines", i18n.Args{"goal": botcard.EscapeMarkdown(direction + clip(oneLine(t.Title), 80)),
 		"now": now, "evidence": evidence})
-}
-
-// reportConclusion says a report state tells how a task ended (closed by the judge, or did not start), the lines
-// only_conclusions keeps.
-func reportConclusion(state string) bool { return state == reportClosed || state == reportFailed }
-
-// dropTaskReport forgets task id's change still waiting for the next card: its conclusion card tells how it ended.
-func (s *Service) dropTaskReport(id string) {
-	b := &s.reports
-	b.mu.Lock()
-	delete(b.pending, id)
-	b.mu.Unlock()
-}
-
-// requeueReports puts a batch the transport could not deliver back for a short-delayed retry. It keeps the semantic
-// drops sendReports already made (deleted, answered, quiet-synced items are not in the batch). A change of the same
-// todo that arrived while the send was in flight replaces the failed one when it is newer; items that have used
-// reportMaxRetries retries are given up (and logged). Whatever is pending afterwards — requeued or newly arrived —
-// gets one timer.
-func (s *Service) requeueReports(items []*reportItem) {
-	b := &s.reports
-	b.mu.Lock()
-	if b.pending == nil {
-		b.pending = map[string]*reportItem{}
-	}
-	var gaveUp []string
-	for _, it := range items {
-		if cur, ok := b.pending[it.todo]; ok && cur.at.After(it.at) {
-			if it.cutOff && cur.state == reportInterrupted {
-				cur.cutOff = true // the newer cut still tells the stuck task the failed batch carried
-			}
-			continue // a newer change of this todo arrived meanwhile
-		}
-		if it.tries >= reportMaxRetries {
-			gaveUp = append(gaveUp, it.todo)
-			continue
-		}
-		it.tries++
-		b.pending[it.todo] = it
-	}
-	if len(b.pending) > 0 {
-		if b.timer != nil {
-			b.timer.Stop() // a new change's normal-delay timer: the failed batch gets the short retry delay
-		}
-		d := b.retry
-		if d <= 0 {
-			d = reportRetryDelay
-		}
-		b.timer = time.AfterFunc(d, s.sendReports)
-	}
-	b.mu.Unlock()
-	for _, id := range gaveUp {
-		s.logf("bots: report: giving up task %s after %d failed sends", id, reportMaxRetries+1)
-	}
 }
 
 // botCardOut: the bot has posted (or is posting) a card for interaction id.
@@ -1040,21 +709,21 @@ type reportEntry struct {
 	bytes   int // marshaled JSON length of its Markdown block plus button row
 }
 
-func (s *Service) reportCards(ctx context.Context, items []*reportItem) ([]*botcard.Card, []string) {
-	l, web, stages := s.botLang(ctx), s.webBase(ctx), s.todoStages(ctx)
+func (s *Service) reportCards(ctx context.Context, items []reports.Report) ([]*botcard.Card, []string) {
+	l, web, kept := s.botLang(ctx), s.webBase(ctx), s.stages().All(ctx)
 	names := s.feishuDirections(ctx)
 	es, needs := make([]reportEntry, len(items)), 0
 	for i, it := range items {
-		if it.state == reportNeeds {
+		if it.Is(reports.Needs) {
 			needs++
 		}
-		t, _ := s.todoNow(it.todo)
+		t, _ := s.todoNow(it.Todo())
 		direction := s.feishuDirection(ctx, t, names)
 		title := direction + clip(oneLine(t.Title), 40)
 		if len(items) == 1 {
 			direction = ""
 		}
-		md, buttons := s.reportItemView(l, web, stages, t, it, direction)
+		md, buttons := s.reportItemView(l, web, kept[t.ID], t, it, direction)
 		es[i] = reportEntry{title: title, md: md, buttons: buttons}
 		es[i].bytes = feishuElBytes(func(c *botcard.Card) {
 			c.Markdown(md)
@@ -1159,74 +828,44 @@ func reportCardStart(l i18n.Lang, title, template string) *botcard.Card {
 
 // reportStateColors are the colours of an item's state tag: waiting for the owner orange, failed or cut off red, a
 // turn finished blue (the task goes on), done green.
-var reportStateColors = map[string]string{reportNeeds: botcard.Orange, reportFailed: botcard.Red,
-	reportInterrupted: botcard.Red, reportDone: botcard.Blue, reportClosed: botcard.Green}
+var reportStateColors = map[string]string{reports.Needs: botcard.Orange, reports.Failed: botcard.Red,
+	reports.Interrupted: botcard.Red, reports.Done: botcard.Blue, reports.Closed: botcard.Green}
 
 // reportItemView renders one item's Markdown body and its link buttons (task page, PR, agent chat).
-func (s *Service) reportItemView(l i18n.Lang, web string, stages map[string]todoStage, t Todo, it *reportItem, direction string) (string, []botcard.Button) {
+func (s *Service) reportItemView(l i18n.Lang, web string, kept stages.TodoStage, t Todo, it reports.Report, direction string) (string, []botcard.Button) {
 	var md strings.Builder
-	color := reportStateColors[it.state]
+	color := reportStateColors[it.State()]
 	if color == "" {
 		color = botcard.Neutral
 	}
-	md.WriteString(botcard.InlineTag(i18n.T(l, "assistant-reports.state_"+it.state), color) + " **" + botcard.EscapeMarkdown(direction+clip(oneLine(t.Title), 40)) + "**")
-	if it.machine != "" {
-		md.WriteString(" · " + botcard.EscapeMarkdown(it.machine))
+	md.WriteString(botcard.InlineTag(i18n.T(l, "assistant-reports.state_"+it.State()), color) + " **" + botcard.EscapeMarkdown(direction+clip(oneLine(t.Title), 40)) + "**")
+	if it.Machine() != "" {
+		md.WriteString(" · " + botcard.EscapeMarkdown(it.Machine()))
 	}
 	if t.StageKind != "general" {
-		if t.Stage == "" {
-			t.Stage = stages[t.ID].Stage
-		}
-		md.WriteString("\n" + stageBar(l, t.Stage, stageDone(t)))
+		t.Stage, t.Delivery = cmp.Or(t.Stage, kept.Stage), currentDelivery(t)
+		t.Stage = t.displayStage(t.Delivery)
+		md.WriteString("\n" + taskview.StageBar(l, t.Stage, stageDone(t)))
 	}
-	if text := strings.TrimSpace(it.text); text != "" {
+	if text := strings.TrimSpace(it.Text()); text != "" {
 		// Charts become numbers first, as the bot's answers and the briefing card do: clipMarkdown drops a persona-card
 		// block it cannot draw down to its title, so a chart in the answer would reach the owner without its numbers.
 		md.WriteString("\n" + botcard.CardMarkdown(clipMarkdown(botcard.PersonaCards(text), 300)))
 	}
-	if it.state == reportNeeds {
+	if it.Is(reports.Needs) {
 		md.WriteString("\n" + i18n.T(l, "assistant-reports.answer_below"))
 	}
 	var bs []botcard.Button
 	if link := todoLink(web, t.ID); link != "" {
 		bs = append(bs, botcard.PageBtn(i18n.T(l, "assistant-reports.open_task"), link))
 	}
-	if pr := stages[t.ID].PR; pr != "" {
+	if pr := kept.PR; pr != "" {
 		bs = append(bs, botcard.LinkBtn(i18n.T(l, "assistant-reports.open_pr"), pr))
 	}
-	if it.session[1] != "" && web != "" {
-		bs = append(bs, botcard.PageBtn(i18n.T(l, "assistant-reports.open_agent"), sessionLink(web, it.session[0], it.session[1], false)))
+	if it.Session()[1] != "" && web != "" {
+		bs = append(bs, botcard.PageBtn(i18n.T(l, "assistant-reports.open_agent"), sessionLink(web, it.Session()[0], it.Session()[1], false)))
 	}
 	return md.String(), bs
-}
-
-// stageBar draws the stages with the one reached marked: ✅ before it, 🔵 on it, ⚪ after (none known: all ⚪). done: the
-// work ended there with nothing left to deploy (stageDone): the steps it went through, then Done, all ✅.
-func stageBar(l i18n.Lang, stage string, done bool) string {
-	at := stageIndex(stage)
-	if done && at >= 0 {
-		parts := make([]string, 0, at+2)
-		for _, st := range taskStages[:at+1] {
-			parts = append(parts, "✅"+i18n.T(l, "assistant-reports.stage_"+st))
-		}
-		return strings.Join(append(parts, "✅**"+i18n.T(l, "assistant-reports.stage_done")+"**"), " → ")
-	}
-	parts := make([]string, len(taskStages))
-	for i, st := range taskStages {
-		mark := "⚪"
-		switch {
-		case i < at:
-			mark = "✅"
-		case i == at:
-			mark = "🔵"
-		}
-		name := i18n.T(l, "assistant-reports.stage_"+st)
-		if i == at {
-			name = "**" + name + "**"
-		}
-		parts[i] = mark + name
-	}
-	return strings.Join(parts, " → ")
 }
 
 // taskAsks notes a card of a task's agent (not a quiet one: InteractionRaised notes those) for the next report.
@@ -1241,19 +880,14 @@ func (s *Service) taskAsks(ix proto.Interaction) {
 	if m, ok := s.device(ctx, ix.MachineID); ok {
 		name = m.Name
 	}
-	s.taskReport(t, reportNeeds, name, [2]string{ix.MachineID, ix.SessionID}, noticeAsk(ix), &ix)
+	s.taskReport(t, reports.Needs, name, [2]string{ix.MachineID, ix.SessionID}, noticeAsk(ix), &ix)
 }
 
 // taskClosedReport: the judge closed task t (reason: why). Its done report still waiting becomes this one, keeping
 // what the agent said; else the reason is the line.
 func (s *Service) taskClosedReport(t Todo, reason string) {
-	b := &s.reports
-	b.mu.Lock()
-	if cur, ok := b.pending[t.ID]; ok && cur.state == reportDone {
-		cur.state = reportClosed
-		b.mu.Unlock()
+	if s.reports().Close(t.ID) {
 		return
 	}
-	b.mu.Unlock()
-	s.taskReport(t, reportClosed, "", [2]string{}, reason, nil)
+	s.taskReport(t, reports.Closed, "", [2]string{}, reason, nil)
 }

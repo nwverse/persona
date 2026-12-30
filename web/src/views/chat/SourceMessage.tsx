@@ -2,7 +2,7 @@ import { useRpgRoleIcons } from "../../ui/RpgRoleIcon";
 import { lazy, Suspense, useId, useMemo } from "react";
 import { replaceContextBlocks } from "../../lib/compatibility";
 import { injectedOf } from "../../lib/injected";
-import { inboxForwardFallback, isRelayContext, sourceLabel } from "../../lib/message-source";
+import { inboxForwardFallback, RELAY_BODY, sourceLabel } from "../../lib/message-source";
 import { plainMarkdown } from "../../lib/plain-markdown";
 import { parseUserText } from "../../lib/turns";
 import type { UserMessage } from "../../lib/turns";
@@ -15,7 +15,8 @@ import { t } from "../../i18n";
 import { cx } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
 import { CollaborationHeader, ROLE_ACTIVITY_SURFACE, roleActivityBinding } from "./CollaborationHeader";
-import { readSupervisionPrompt, supervisionFallbackText, type SupervisionPrompt } from "./supervision-prompt";
+import { readSupervisionPrompt, type SupervisionPrompt } from "./supervision-prompt";
+import { supervisionFallbackText } from "./supervision-prompt-text";
 import { supervisionTriggerLabel } from "./supervision-trigger";
 import { DisclosureButton } from "../../ui/Disclosure";
 import { MarkdownOnDemand } from "../../ui/MarkdownOnDemand";
@@ -30,6 +31,12 @@ import { LazyFileCards } from "./LazyFileCards";
 import { Thumb } from "./Steps";
 import { ContextGroup } from "./ContextGroup";
 import { hasSystemEventSummary } from "./system-event-summary";
+
+/** Only the verified relay control envelope is omitted; selected/knowledge contexts remain inspectable. */
+export function isRelayContext(context: { kind: string; title?: string; text: string }): boolean {
+  const body = RELAY_BODY.exec(context.text.trim());
+  return context.kind === "context" && /^来自对话「.*」$/u.test(context.title ?? "") && Boolean(body && body[1] === body[5]); // i18n-ignore: canonical relay title
+}
 
 export type SourceProps = {
   msg: UserMessage;
@@ -164,7 +171,7 @@ function SupervisionRoleActivity({ msg, mid, sid, activity }: SourceProps & { ac
           onClick={() => openSourceConversation(conversation)}>{t("chat-messages.open_source_conversation", { name: role.name ?? builtInName })}</button>}
         {contexts.length > 0 && <ContextGroup contexts={contexts} align="start" />}
         {msg.images.length > 0 && <div className="flex flex-wrap gap-1.5">{msg.images.map((image) => <Thumb key={image.id} item={image} mid={mid} sid={sid} />)}</div>}
-        {msg.photos && <AttachedPhotos paths={msg.photos} mid={mid} sid={sid} />}
+        {msg.photos && <AttachedPhotos paths={msg.photos} raw={msg.rawInput} mid={mid} sid={sid} />}
         {msg.files && <LazyFileCards files={msg.files} mid={mid} />}
       </>}
     </div>
@@ -221,12 +228,14 @@ function RelayedSourceMessage({ msg, mid, sid }: SourceProps) {
   const headerClass = cx("chat-source-label", role && "text-accent-ink", promoted && "min-w-0", compactSummary && "shrink-0 max-w-[45%]");
   const contexts = (parsed?.contexts ?? msg.contexts).filter((context) => context.kind !== "message-source" && !isRelayContext(context));
   const extTone = msg.injected?.state === "critical" ? "text-red" : msg.injected?.state === "warning" ? "text-accent" : "text-ink-3";
+  const extSeverity = compactAutomated && source.kind === "extension" && (msg.injected?.state === "critical" || msg.injected?.state === "warning");
   const leadIcon = role && rpgIcons ? <rpgIcons.RpgRoleIcon role="watcher-eye" size={26} decorative />
     : compactAutomated && (source.kind === "patrol" || source.kind === "followup") ? <Icon name="clock" size={12} className="shrink-0 text-ink-3" />
     : compactAutomated && source.kind === "extension" ? <Icon name={msg.injected?.state === "critical" || msg.injected?.state === "warning" ? "warning" : "extension"} size={12} className={cx("shrink-0", extTone)} />
     : compactAutomated && source.kind === "notice" ? <Icon name="info" size={12} className="shrink-0 text-ink-3" />
     : null;
-  const caption = leadIcon ? <span className="inline-flex min-w-0 items-center gap-1.5">{leadIcon}<span className="min-w-0 truncate">{header}</span></span> : header;
+  // Collapsed promoted summaries omit decorative icons; extension alerts keep their severity symbol.
+  const caption = leadIcon && (!promoted || open || extSeverity) ? <span className="inline-flex min-w-0 items-center gap-1.5">{leadIcon}<span className="min-w-0 truncate">{header}</span></span> : header;
   const sourceHeader = (!msg.continuedSource || promoted) && (source.conversation_id ? (
     <button
       type="button"
@@ -247,7 +256,7 @@ function RelayedSourceMessage({ msg, mid, sid }: SourceProps) {
     className={promoted ? "ml-auto shrink-0 whitespace-nowrap" : "-ml-2"} controls={promoted ? detail : undefined}
     onToggle={toggleExpanded} />;
   return (
-    <div className={cx("chat-source", promoted && "py-1.5")} data-message-source={source.kind} data-compact-automated={compactAutomated ? "true" : undefined} data-source-conversation={source.conversation_id} data-items={ids.join(" ")}>
+    <div className={cx("chat-source", promoted && (open ? "py-1.5" : "chat-source-summary"))} data-message-source={source.kind} data-compact-automated={compactAutomated ? "true" : undefined} data-source-summary={promoted && !open ? "true" : undefined} data-source-conversation={source.conversation_id} data-items={ids.join(" ")}>
       {promoted ? (
         <div className="flex w-full min-w-0 items-center gap-2">
           {sourceHeader}
@@ -279,7 +288,7 @@ function RelayedSourceMessage({ msg, mid, sid }: SourceProps) {
       {!collapsed && <>
         {contexts.length > 0 && <ContextGroup contexts={contexts} align="start" />}
         {msg.images.length > 0 && <div className="flex flex-wrap gap-1.5">{msg.images.map((image) => <Thumb key={image.id} item={image} mid={mid} sid={sid} />)}</div>}
-        {msg.photos && <AttachedPhotos paths={msg.photos} mid={mid} sid={sid} />}
+        {msg.photos && <AttachedPhotos paths={msg.photos} raw={msg.rawInput} mid={mid} sid={sid} />}
         {msg.files && <LazyFileCards files={msg.files} mid={mid} />}
         {full.more}
       </>}

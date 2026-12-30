@@ -5,6 +5,8 @@ import (
 	"errors"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
@@ -111,24 +113,28 @@ func (s *Component) saveCall(ctx context.Context, st CallStore, c db.UrgentCall)
 // falls back to a P0 push and reminders. Test calls and meetings just end.
 func (s *Component) urgentMissed(ctx context.Context, st CallStore, c db.UrgentCall, now time.Time) {
 	c.State = CallMissed
+	var saved bool
 	switch {
 	case !usesUrgentPolicy(c.Why):
 		c.NextAt, c.Step = nil, ""
-		s.saveCall(ctx, st, c)
+		saved = s.saveCall(ctx, st, c)
 	case c.Attempt == 1:
 		set, _ := s.Settings(ctx)
 		at := now.Add(time.Duration(max(set.RetryMinutes, 1)) * time.Minute)
 		c.NextAt, c.Step = &at, StepRetry
-		s.saveCall(ctx, st, c)
+		saved = s.saveCall(ctx, st, c)
 	default:
 		at := now.Add(urgentRemindFirst)
 		c.NextAt, c.Step = &at, StepRemind
-		if s.saveCall(ctx, st, c) {
+		saved = s.saveCall(ctx, st, c)
+		if saved {
 			title, body := missedText(s.host.Lang(ctx), c)
 			s.urgentPush(ctx, c, title, body)
 		}
 	}
-	s.urgentBroadcast(ctx, c)
+	if saved {
+		s.urgentBroadcast(ctx, c)
+	}
 }
 
 // urgentRetry rings a missed matter once more, unless it was settled meanwhile (its card answered) or the owner
@@ -137,13 +143,16 @@ func (s *Component) urgentRetry(ctx context.Context, st CallStore, c db.UrgentCa
 	if c.InteractionID != "" {
 		if _, pending := s.host.PendingIx(c.InteractionID); !pending {
 			c.State, c.NextAt, c.Step = CallCancelled, nil, ""
-			s.saveCall(ctx, st, c)
-			s.urgentBroadcast(ctx, c)
+			if s.saveCall(ctx, st, c) {
+				s.urgentBroadcast(ctx, c)
+			}
 			return
 		}
 	}
 	set, _ := s.Settings(ctx)
-	if !set.Enabled || set.Quiet.InQuiet(now.In(s.host.Location(ctx))) {
+	quiet := set.Quiet.InQuiet(now.In(s.host.Location(ctx))) &&
+		!(set.OncallP0BreakQuiet && set.OncallTrigger().Enabled && s.isOncallP0Call(ctx, c))
+	if !set.Enabled || quiet {
 		at := now.Add(urgentRemindFirst)
 		c.NextAt, c.Step = &at, StepRemind
 		if s.saveCall(ctx, st, c) {
@@ -161,6 +170,20 @@ func (s *Component) urgentRetry(ctx context.Context, st CallStore, c db.UrgentCa
 	if res := s.ring(ctx, c); res.Devices == 0 {
 		s.urgentMissed(ctx, st, c, now) // the second ring went nowhere: as missed, the push and reminders
 	}
+}
+
+// isOncallP0Call reports whether c is a Feishu oncall P0 call, consulting the stored context packet
+// first and falling back to the persisted RuleText when the runtime packet is absent or evicted.
+func (s *Component) isOncallP0Call(ctx context.Context, c db.UrgentCall) bool {
+	if c.RuleID != string(assistantwire.UrgentTriggerOncall) {
+		return false
+	}
+	if rt, err := s.loadRuntime(ctx); err == nil {
+		if pkt, ok := rt.Packets[c.ID]; ok {
+			return pkt.Purpose == assistantwire.OutboundPurposeOncall && pkt.Severity == connectorwire.OncallSeverityP0
+		}
+	}
+	return c.RuleText == "Feishu oncall "+string(connectorwire.OncallSeverityP0)
 }
 
 // urgentRemind pushes a missed matter again (after 10 and 30 minutes) until it is settled.

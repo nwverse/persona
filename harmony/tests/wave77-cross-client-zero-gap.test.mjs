@@ -70,15 +70,16 @@ const mockModules = new Map([
     };
     export const fileIo = {
       OpenMode: { READ_ONLY: 0, WRITE_ONLY: 1, CREATE: 2, TRUNC: 4 },
-      statSync(p) {
-        if (s.directories.has(p)) return { size: 0 };
-        const buf = s.files.get(p);
+      async stat(p) {
+        const path = typeof p === 'string' ? p : s.fds.get(p)?.p;
+        if (s.directories.has(path)) return { size: 0 };
+        const buf = s.files.get(path);
         if (!buf) throw new Error('ENOENT');
         return { size: buf.byteLength };
       },
-      mkdirSync(p) { s.directories.add(p); },
-      unlinkSync(p) { s.files.delete(p); },
-      openSync(p, mode) {
+      async mkdir(p) { s.directories.add(p); },
+      async unlink(p) { s.files.delete(p); },
+      async open(p, mode) {
         const fd = s.nextFd++;
         if (mode === 0) {
           const buf = s.files.get(p);
@@ -89,7 +90,7 @@ const mockModules = new Map([
         }
         return { fd };
       },
-      readSync(fd, dst, opts) {
+      async read(fd, dst, opts) {
         const h = s.fds.get(fd);
         const take = Math.min(opts?.length ?? dst.byteLength, h.buf.byteLength - h.pos);
         if (take <= 0) return 0;
@@ -97,14 +98,15 @@ const mockModules = new Map([
         h.pos += take;
         return take;
       },
-      writeSync(fd, src, opts) {
+      async write(fd, src, opts) {
         const h = s.fds.get(fd);
         const len = opts?.length ?? src.byteLength;
         h.chunks.push(new Uint8Array(src.slice(0, len)));
         return len;
       },
-      closeSync(fd) {
-        const h = s.fds.get(fd);
+      async close(fd) {
+        const id = typeof fd === 'number' ? fd : fd?.fd;
+        const h = s.fds.get(id);
         if (h && !h.read) {
           const total = h.chunks.reduce((a, b) => a + b.byteLength, 0);
           const merged = new Uint8Array(total);
@@ -112,7 +114,7 @@ const mockModules = new Map([
           for (const c of h.chunks) { merged.set(c, off); off += c.byteLength; }
           s.files.set(h.p, merged);
         }
-        s.fds.delete(fd);
+        s.fds.delete(id);
       }
     };
   `],
@@ -209,6 +211,13 @@ const mockModules = new Map([
         return out;
       }
     };
+  `],
+  ['w77:draft-store', `
+    export class DraftForwardImage {
+      constructor(id = '', mime = '', data = '', item = '') {
+        this.id = id; this.mime = mime; this.data = data; this.item = item;
+      }
+    }
   `]
 ]);
 
@@ -221,6 +230,7 @@ registerHooks({
     if (context.parentURL?.endsWith('/ChatAttachments.ets')) {
       if (specifier === '../platform/HubTransport') return { url: 'w77-mod:w77:transport', shortCircuit: true };
       if (specifier === '../platform/LocalStore') return { url: 'w77-mod:w77:local-store', shortCircuit: true };
+      if (specifier === './ChatDraftStore') return { url: 'w77-mod:w77:draft-store', shortCircuit: true };
       if (specifier === './Wire') return { url: 'w77-mod:w77:wire', shortCircuit: true };
     }
     if ((specifier.startsWith('./') || specifier.startsWith('../')) && !/\.(ts|ets|mjs|js)$/.test(specifier)) {
@@ -309,20 +319,35 @@ const SUPPLEMENTAL_HARMONY_EVIDENCE = new Map([
     'harmony/tests/wave63-unread-quiet-idle-close-inbox-automation.test.mjs'
   ]],
   ['model-inheritance-catalog', [
-    'harmony/entry/src/main/ets/core/ModelProfiles.ts',
-    'harmony/tests/wave61-models-switch-all-quota.test.mjs'
+    'harmony/entry/src/main/ets/core/ModelSwitchAll.ts',
+    'harmony/entry/src/main/ets/models/ModelSwitchAllModel.ets',
+    'harmony/entry/src/main/ets/components/PhoneAgentSettingsPage.ets',
+    'harmony/tests/wave108-settings.mjs'
   ]],
   ['model-override-reset-restore', [
-    'harmony/entry/src/main/ets/core/AssistantModelSwitchLogic.ts',
-    'harmony/tests/wave61-models-switch-all-quota.test.mjs'
+    'harmony/entry/src/main/ets/core/ModelSwitchAll.ts',
+    'harmony/entry/src/main/ets/models/ModelSwitchAllModel.ets',
+    'harmony/entry/src/main/ets/components/PhoneAgentSettingsPage.ets',
+    'harmony/tests/wave108-settings.mjs'
   ]],
   ['model-switch-all', [
     'harmony/entry/src/main/ets/core/ModelSwitchAll.ts',
-    'harmony/tests/wave61-models-switch-all-quota.test.mjs'
+    'harmony/entry/src/main/ets/models/ModelSwitchAllModel.ets',
+    'harmony/entry/src/main/ets/components/PhoneAgentSettingsPage.ets',
+    'harmony/tests/wave108-settings.mjs'
+  ]],
+  ['queued-model-change', [
+    'harmony/entry/src/main/ets/core/QueuedModelChange.ts',
+    'harmony/entry/src/main/ets/models/Wire.ets',
+    'harmony/entry/src/main/ets/models/SessionComposerModes.ets',
+    'harmony/entry/src/main/ets/components/SessionComposerModeChip.ets',
+    'harmony/entry/src/main/ets/components/AssistantModelSheet.ets',
+    'harmony/tests/wave108-queue.mjs'
   ]],
   ['model-pick-pin', [
-    'harmony/entry/src/main/ets/core/ModelDisplay.ts',
-    'harmony/tests/wave61-models-switch-all-quota.test.mjs'
+    'harmony/entry/src/main/ets/models/AssistantModelSwitch.ets',
+    'harmony/entry/src/main/ets/components/AssistantModelSheet.ets',
+    'harmony/tests/wave108-queue.mjs'
   ]],
   ['long-picture-slices', [
     'harmony/entry/src/main/ets/core/LongImageSlices.ts',
@@ -336,22 +361,56 @@ const SUPPLEMENTAL_HARMONY_EVIDENCE = new Map([
     'harmony/entry/src/main/ets/models/ClientModel.ets',
     'harmony/entry/src/main/ets/components/PhoneBackgroundActivity.ets',
     'harmony/tests/wave77-cross-client-zero-gap.test.mjs'
+  ]],
+  ['plan-owner-confirm-unverified', [
+    'harmony/entry/src/main/ets/core/ExecutionPermission.ts',
+    'harmony/entry/src/main/ets/models/AssistantFeed.ets',
+    'harmony/entry/src/main/ets/models/AssistantPlanController.ets',
+    'harmony/entry/src/main/ets/components/AssistantCards.ets',
+    'harmony/entry/src/main/ets/components/AssistantApprovalCard.ets',
+    'harmony/entry/src/main/ets/components/AssistantPlanCard.ets',
+    'harmony/entry/src/main/ets/components/AssistantTrayPanel.ets',
+    'harmony/entry/src/main/ets/components/AssistantTaskBoard.ets',
+    'harmony/tests/wave80-capstone-closeout.test.mjs'
+  ]],
+  ['partial-plan-dismissal', [
+    'harmony/entry/src/main/ets/core/ExecutionPermission.ts',
+    'harmony/entry/src/main/ets/models/AssistantPlanController.ets',
+    'harmony/entry/src/main/ets/models/AssistantTrays.ets',
+    'harmony/entry/src/main/ets/components/AssistantPlanCard.ets',
+    'harmony/tests/assistant-feed.test.mjs'
   ]]
 ]);
 
-test('Wave 77 evidence-path audit covers all 67 spec/cross-client-tracking.yaml items with existing Harmony implementation files', () => {
+test('Wave 77 evidence-path audit covers all 80 spec/cross-client-tracking.yaml items with existing Harmony implementation files', () => {
   const raw = readFileSync(path.join(REPO_ROOT, 'spec/cross-client-tracking.yaml'), 'utf8').replace(/\r\n/g, '\n');
   const chunks = raw.split('\n  - id: ');
-  assert.ok(chunks.length >= 68, `expected >= 67 items, got ${chunks.length - 1}`);
+  assert.equal(chunks.length - 1, 80, 'cross-client tracking item count changed; update the frozen audit expectation deliberately');
   const missing = [];
+  const knownGaps = [];
   const missingFiles = [];
   for (let i = 1; i < chunks.length; i++) {
     const chunk = chunks[i];
     const id = chunk.split('\n')[0].trim();
+    const harmonyStatus = chunk.match(/^\s+harmony:\n\s+status:\s*(\w+)/m)?.[1];
     const yamlPaths = Array.from(chunk.matchAll(/-\s+(harmony\/[^\s]+)/g)).map((m) => m[1]);
-    const extraPaths = SUPPLEMENTAL_HARMONY_EVIDENCE.get(id) || [];
+    let extraPaths = SUPPLEMENTAL_HARMONY_EVIDENCE.get(id) || [];
+    if (id === 'voice-playout-reports' && yamlPaths.length === 0) {
+      // A shipped implementation must supply its own cross-client evidence.
+      assert.match(chunk, /^      harmony:\n        status: gap$/m);
+      const receiverPath = 'harmony/entry/src/main/ets/models/DeviceFeatures.ets';
+      const receiver = readFileSync(path.join(REPO_ROOT, receiverPath), 'utf8');
+      assert.match(receiver, /this\.voiceAudio\.enqueue\(payload\)/);
+      extraPaths = [receiverPath];
+    }
     const combined = Array.from(new Set([...yamlPaths, ...extraPaths]));
     if (combined.length === 0) {
+      if (harmonyStatus === 'gap') {
+        const note = chunk.match(/^\s+note:\s*(.+)$/m)?.[1]?.trim();
+        assert.ok(note, `${id}: explicit Harmony gap must state its limitation`);
+        knownGaps.push(id);
+        continue;
+      }
       missing.push(id);
       continue;
     }
@@ -369,6 +428,16 @@ test('Wave 77 evidence-path audit covers all 67 spec/cross-client-tracking.yaml 
   }
   assert.deepEqual(missing, [], `unmapped tracking items: ${missing.join(', ')}`);
   assert.deepEqual(missingFiles, [], `items with no existing Harmony evidence files: ${JSON.stringify(missingFiles)}`);
+  // The audit tracks deliberate Harmony gaps separately. They must remain explicit in
+  // the cross-client matrix and must not be disguised with implementation paths.
+  assert.deepEqual(knownGaps.sort(), [
+    'assistant-computer-migration',
+    'decision-reply-images',
+    'machine-op-guard-switch',
+    'orca-bot-rows',
+    'rewind-any-point',
+    'workspace-project-groups'
+  ]);
 });
 
 // ---------------------------------------------------------------------------
@@ -942,14 +1011,17 @@ test('BackgroundSeenStore preserves nanoseconds, per-session isolation, prototyp
 // 3. long-picture-slices (#35106 / #35218 / #35244) — geometry, budget & runtime
 // ---------------------------------------------------------------------------
 test('LongImageSlices matches Web/Android protocol constants, geometry, stepping, prefix & notes', async () => {
-  assert.equal(LONG_IMAGE_RATIO, 2);
+  assert.equal(LONG_IMAGE_RATIO, 2.5);
   assert.equal(LONG_IMAGE_SLICE_OVERLAP, 48);
   assert.equal(LONG_IMAGE_MIN_SHORT_SIDE, 720);
 
   // Thresholds
   assert.equal(shouldSliceLongImage(1080, 8400, 1600), true);
   assert.equal(shouldSliceLongImage(8400, 1080, 1600), true);
-  assert.equal(shouldSliceLongImage(1080, 2160, 1600), false, 'exact 2:1 must not slice');
+  assert.equal(shouldSliceLongImage(1080, 2700, 1440), false, 'exact 2.5:1 tall stays whole');
+  assert.equal(shouldSliceLongImage(1080, 2701, 1440), true);
+  assert.equal(shouldSliceLongImage(3240, 1080, 1600), false, 'exact 3:1 wide stays whole');
+  assert.equal(shouldSliceLongImage(3241, 1080, 1600), true);
   assert.equal(shouldSliceLongImage(400, 1000, 1600), false, 'already within maxSide must not slice');
   assert.equal(estimateLongImageSliceCount(1080, 8400, 1600), 6);
 

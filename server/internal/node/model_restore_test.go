@@ -13,9 +13,13 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/hooks/hookwire"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/node/agentexec"
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	"github.com/nwverse/persona/server/internal/node/assistantrecovery"
+	"github.com/nwverse/persona/server/internal/node/hooks/hookwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -66,9 +70,9 @@ func (c *stopCounter) counts() (int, int) {
 	return c.closes, c.writes
 }
 
-func rsProc(id string) (*assistantProc, *stopCounter) {
+func rsProc(id string) (*nodeassistant.Process, *stopCounter) {
 	c := &stopCounter{}
-	return &assistantProc{id: id, agent: "claude", stdin: c, cmd: &exec.Cmd{}, exited: make(chan struct{})}, c
+	return testProc(agentexec.ProcessStart{ID: agentexec.SessionID(id), Agent: "claude", Stdin: c, Cmd: &exec.Cmd{}}), c
 }
 
 type rsEnv struct {
@@ -102,13 +106,13 @@ func (e *rsEnv) appendLines(t *testing.T, lines ...string) {
 	}
 }
 
-func (e *rsEnv) setProc(p *assistantProc) {
+func (e *rsEnv) setProc(p *nodeassistant.Process) {
 	e.n.mu.Lock()
 	e.n.processes.Register(rsID, "", p)
 	e.n.mu.Unlock()
 }
 
-func (e *rsEnv) proc() *assistantProc {
+func (e *rsEnv) proc() *nodeassistant.Process {
 	e.n.mu.Lock()
 	defer e.n.mu.Unlock()
 	return e.n.processes.Session(rsID)
@@ -208,33 +212,32 @@ func TestRestoreModelWithoutProcess(t *testing.T) {
 func TestRestoreModelKeepsWorkingProcess(t *testing.T) {
 	for _, c := range []struct {
 		name string
-		set  func(p *assistantProc)
+		set  func(p *nodeassistant.Process)
+		from func(*procNow)
 	}{
-		{"busy", func(p *assistantProc) { p.busy = true }},
-		{"background task", func(p *assistantProc) { p.tasks = []string{"synthetic monitor"} }},
-		{"idle compaction", func(p *assistantProc) { p.compacting = true }},
-		{"manual compaction", func(p *assistantProc) { p.manual = true }},
-		{"pending control", func(p *assistantProc) {
-			p.controls = map[string]chan assistantControlResponse{"req-1": make(chan assistantControlResponse, 1)}
-		}},
-		{"queued input", func(p *assistantProc) {
-			p.written = []assistantInput{{at: time.Now(), queued: true}}
-		}},
-		{"unacknowledged input", func(p *assistantProc) {
-			p.lifecycle = true
-			p.written = []assistantInput{{at: time.Now()}}
-		}},
+		{name: "busy", from: func(v *procNow) { v.ProcessRun = agentexec.ProcessRun{Busy: true} }},
+		{name: "background task", from: func(v *procNow) { v.ProcessRun = agentexec.ProcessRun{Tasks: []string{"synthetic monitor"}} }},
+		{name: "idle compaction", set: func(p *nodeassistant.Process) { beginsIdleCompaction(t, p) }},
+		{name: "manual compaction", set: func(p *nodeassistant.Process) { p.CompactionAsked("", time.Now()) }},
+		{name: "pending control", set: func(p *nodeassistant.Process) { t.Cleanup(pendingControl(t, p)) }},
+		{name: "queued input", set: func(p *nodeassistant.Process) { holdsInput(t, p, true, agentexec.ProcessInput{}) }},
+		{name: "unacknowledged input", set: func(p *nodeassistant.Process) { holdsInput(t, p, false, agentexec.ProcessInput{}) }},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			e := newRestoreEnv(t, rsUser, rsRefusal, rsNotFound)
 			p, counter := rsProc(rsID)
-			c.set(p)
-			e.setProc(p)
-			if _, err := e.n.restoreModel(context.Background(), rsID); codeOf(err) != restoreBusy {
-				t.Fatalf("err %v, want %s", err, restoreBusy)
+			if c.from != nil {
+				p = startedLike(p, c.from)
+			} else {
+				c.set(p)
 			}
-			if closes, writes := counter.counts(); closes != 0 || writes != 0 {
-				t.Fatalf("closes %d writes %d", closes, writes)
+			e.setProc(p)
+			_, before := counter.counts()
+			if _, err := e.n.restoreModel(context.Background(), rsID); refusalCode(err) != modelswitch.RestoreBusy {
+				t.Fatalf("err %v, want %s", err, modelswitch.RestoreBusy)
+			}
+			if closes, writes := counter.counts(); closes != 0 || writes != before {
+				t.Fatalf("closes %d writes %d", closes, writes-before)
 			}
 			if e.proc() != p {
 				t.Fatal("process taken out")
@@ -274,7 +277,7 @@ func TestRestoreModelWaitsOutPermissionRequest(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("the permission card never reached the hub")
 	}
-	if _, err := e.n.restoreModel(context.Background(), rsID); codeOf(err) != restoreBusy {
+	if _, err := e.n.restoreModel(context.Background(), rsID); refusalCode(err) != modelswitch.RestoreBusy {
 		t.Fatalf("err %v while a permission card waits, want busy", err)
 	}
 	if closes, _ := counter.counts(); closes != 0 {
@@ -317,7 +320,7 @@ func TestRestoreModelLockHeldThenCancelled(t *testing.T) {
 		}
 		t.Fatal("restore waited for the lock instead of answering busy")
 	}
-	if codeOf(err) != restoreBusy {
+	if refusalCode(err) != modelswitch.RestoreBusy {
 		t.Fatalf("err %v with the lock held, want busy", err)
 	}
 	if closes, _ := counter.counts(); closes != 0 || e.proc() != p {
@@ -353,7 +356,7 @@ func TestRestoreModelLeavesSpare(t *testing.T) {
 	e := newRestoreEnv(t, rsUser, rsRefusal, rsNotFound)
 	sp, sc := rsProc("")
 	e.n.mu.Lock()
-	e.n.spare = sp
+	e.n.processes.KeepSpare(sp)
 	e.n.mu.Unlock()
 	p, _ := rsProc(rsID)
 	e.setProc(p)
@@ -361,7 +364,7 @@ func TestRestoreModelLeavesSpare(t *testing.T) {
 		t.Fatal(err)
 	}
 	e.n.mu.Lock()
-	still := e.n.spare == sp
+	still := e.n.processes.Spare() == sp
 	e.n.mu.Unlock()
 	if closes, writes := sc.counts(); !still || closes != 0 || writes != 0 {
 		t.Fatalf("spare kept %v closes %d writes %d", still, closes, writes)
@@ -372,10 +375,10 @@ func TestRestoreModelLeavesSpare(t *testing.T) {
 func TestRestoreModelRefusesTerminal(t *testing.T) {
 	e := newRestoreEnv(t, rsUser, rsRefusal, rsNotFound)
 	e.n.mu.Lock()
-	e.n.agents[rsID] = host.Agent{PaneID: "synthetic-pane"}
+	seedLiveAgent(e.n, rsID, host.Agent{PaneID: "synthetic-pane"})
 	e.n.mu.Unlock()
 	_, err := e.n.restoreModel(context.Background(), rsID)
-	if codeOf(err) != restoreUnsupported || !strings.Contains(err.Error(), "/model primary-model") {
+	if refusalCode(err) != modelswitch.RestoreUnsupported || !strings.Contains(err.Error(), "/model primary-model") {
 		t.Fatalf("err %v", err)
 	}
 	e.fh.mu.Lock()
@@ -397,7 +400,7 @@ func TestRestoreModelNeedsConfiguredModel(t *testing.T) {
 	e.fh.mu.Unlock()
 	p, c := rsProc(rsID)
 	e.setProc(p)
-	if _, err := e.n.restoreModel(context.Background(), rsID); codeOf(err) != restoreUnknown {
+	if _, err := e.n.restoreModel(context.Background(), rsID); refusalCode(err) != modelswitch.RestoreUnknown {
 		t.Fatalf("err %v", err)
 	}
 	if closes, _ := c.counts(); closes != 0 || e.proc() != p {
@@ -410,13 +413,13 @@ func TestRestoreModelWithoutFallback(t *testing.T) {
 	e := newRestoreEnv(t, rsUser, rsReplyOld)
 	p, c := rsProc(rsID)
 	e.setProc(p)
-	if _, err := e.n.restoreModel(context.Background(), rsID); codeOf(err) != restoreNothing {
+	if _, err := e.n.restoreModel(context.Background(), rsID); refusalCode(err) != modelswitch.RestoreNothing {
 		t.Fatalf("err %v", err)
 	}
 	if closes, _ := c.counts(); closes != 0 {
 		t.Fatal("closed")
 	}
-	if _, err := e.n.restoreModel(context.Background(), "44444444-4444-4444-8444-444444444444"); codeOf(err) != restoreGone {
+	if _, err := e.n.restoreModel(context.Background(), "44444444-4444-4444-8444-444444444444"); refusalCode(err) != modelswitch.RestoreGone {
 		t.Fatalf("unknown session: %v", err)
 	}
 }
@@ -599,8 +602,8 @@ func TestRestoreModelWhileScanPending(t *testing.T) {
 	e.n.mu.Unlock()
 	p, c := rsProc(rsID)
 	e.setProc(p)
-	if _, err := e.n.restoreModel(context.Background(), rsID); codeOf(err) != restoreUnknown {
-		t.Fatalf("err %v, want %s", err, restoreUnknown)
+	if _, err := e.n.restoreModel(context.Background(), rsID); refusalCode(err) != modelswitch.RestoreUnknown {
+		t.Fatalf("err %v, want %s", err, modelswitch.RestoreUnknown)
 	}
 	if closes, _ := c.counts(); closes != 0 || e.proc() != p {
 		t.Fatal("closed while the transcript was unread")
@@ -616,8 +619,8 @@ func TestRestoreModelReadsAgain(t *testing.T) {
 		t.Fatal("no fallback to begin with")
 	}
 	e.appendLines(t, rsReply("2026-11-09T01:10:00Z", "primary-model")) // within the interval of the read above
-	if _, err := e.n.restoreModel(context.Background(), rsID); codeOf(err) != restoreNothing {
-		t.Fatalf("err %v, want %s", err, restoreNothing)
+	if _, err := e.n.restoreModel(context.Background(), rsID); refusalCode(err) != modelswitch.RestoreNothing {
+		t.Fatalf("err %v, want %s", err, modelswitch.RestoreNothing)
 	}
 	if closes, _ := c.counts(); closes != 0 || e.proc() != p {
 		t.Fatal("closed for a fallback that is over")
@@ -637,7 +640,7 @@ func TestRestoreModelRefusesActiveRecovery(t *testing.T) {
 			e := newRestoreEnv(t, rsUser, rsReplyOld)
 			e.n.state.put(rsID, sessionState{Cwd: identity.AssistantDir(e.n.home), IsMain: true})
 			e.n.putModelRecovery(rsID, &proto.ModelRecovery{From: "configured-model", To: "fallback-model", At: time.Now().UTC()})
-			var p *assistantProc
+			var p *nodeassistant.Process
 			var counter *stopCounter
 			if tc.withProc {
 				p, counter = rsProc(rsID)
@@ -646,8 +649,8 @@ func TestRestoreModelRefusesActiveRecovery(t *testing.T) {
 			e.n.mu.Lock()
 			e.n.recoveryReg().Replace(map[string]*assistantTurnRecovery{rsID: {proc: p}})
 			e.n.mu.Unlock()
-			if _, err := e.n.restoreModel(context.Background(), rsID); codeOf(err) != restoreBusy {
-				t.Fatalf("err = %v, want %s", err, restoreBusy)
+			if _, err := e.n.restoreModel(context.Background(), rsID); refusalCode(err) != modelswitch.RestoreBusy {
+				t.Fatalf("err = %v, want %s", err, modelswitch.RestoreBusy)
 			}
 			if tc.withProc {
 				if closes, writes := counter.counts(); closes != 0 || writes != 0 {
@@ -657,7 +660,7 @@ func TestRestoreModelRefusesActiveRecovery(t *testing.T) {
 					t.Fatal("registered process was removed during active recovery")
 				}
 			}
-			if r := e.n.modelRecovery(rsID); !modelRecoverySwitched(r) {
+			if r := e.n.modelRecovery(rsID); !assistantrecovery.Switched(r) {
 				t.Fatalf("modelRecovery was cleared during active recovery: %+v", r)
 			}
 			if s := e.view(t); s.ModelRestore != nil {

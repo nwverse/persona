@@ -10,6 +10,9 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
+	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
@@ -171,7 +174,7 @@ func acceptVerificationErrCode(err error) string {
 	switch {
 	case errors.Is(err, db.ErrTodoNotFound):
 		return "not_found"
-	case errors.Is(err, errAcceptStore):
+	case errors.Is(err, acceptance.ErrStore):
 		return "todo_accept_store_unavailable"
 	case errors.Is(err, db.ErrTodoStateConflict):
 		return "todo_accept_round_changed"
@@ -198,8 +201,8 @@ func (s *Service) acceptOneVerification(ctx context.Context, it acceptVerificati
 	if reason := verificationIneligible(t); reason != "" {
 		return false, skipVerification(reason)
 	}
-	if dismissed, err := s.decisionDismissed(ctx, t); err != nil {
-		return false, errAcceptStore
+	if dismissed, err := s.dismissals.Dismissed(ctx, t.ID, currentDecisionReview(t)); err != nil {
+		return false, acceptance.ErrStore
 	} else if dismissed {
 		return false, skipVerification(skipDismissed)
 	}
@@ -208,9 +211,9 @@ func (s *Service) acceptOneVerification(ctx context.Context, it acceptVerificati
 	if s.taskCloseWorkSnapshot(t, time.Now()) != nil {
 		return false, skipVerification(skipActiveWork)
 	}
-	a, readable, found := s.askCopyReadable(t.ID)
+	a, readable, found := s.accept.Read(t.ID)
 	if !readable {
-		return false, errAcceptStore
+		return false, acceptance.ErrStore
 	}
 	if !found {
 		// A verification no round was raised for (#16002): the tray's Pass closes it as the to-do's own Done does.
@@ -218,19 +221,19 @@ func (s *Service) acceptOneVerification(ctx context.Context, it acceptVerificati
 			return false, skipVerification(skipRoundChanged)
 		}
 		done := true
-		if _, err := s.editTodo(withoutCompositeOneShot(ctx), t.ID, db.TodoEdit{Done: &done}); err != nil {
+		if _, err := s.editTodo(approvaldurable.WithoutCompositeOneShot(ctx), t.ID, db.TodoEdit{Done: &done}); err != nil {
 			return false, err
 		}
 		return true, nil
 	}
-	if decideAsk(&a) || a.Conclusion && a.Outcome != "" && a.Outcome != outcomeDone {
+	if a.IsDecision() || a.Conclusion && a.Outcome != "" && a.Outcome != acceptance.OutcomeDone {
 		return false, skipVerification(skipNotVerification)
 	}
 	if !a.AcceptedAt.IsZero() {
 		return false, nil
 	}
 	at, err := time.Parse(timeKeyLayout, it.AskedAt)
-	if it.AskedAt == "" || err != nil || !a.AskedAt.Equal(at) || acceptAskStale(&a, t) {
+	if it.AskedAt == "" || err != nil || !a.AskedAt.Equal(at) || a.Stale(taskFacts(t)) {
 		return false, skipVerification(skipRoundChanged)
 	}
 	res, err := s.acceptReviewRound(ctx, t.ID, it.AskedAt)
@@ -247,7 +250,7 @@ func verificationIneligible(t Todo) string {
 	if t.Supervision == nil || t.Supervision.state(t) != reviewUserCheck || !userCheckAsked(t) {
 		return skipNotVerification
 	}
-	if d := t.Delivery; d.held() && d.Unblock == unblockUser {
+	if d := t.Delivery; d.Held() && d.Unblock == stages.UnblockUser {
 		return skipOwnerApproval
 	}
 	return ""

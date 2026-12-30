@@ -139,7 +139,7 @@ func snapshotHubOn(t *testing.T, full bool, store Store) *Hub {
 		h.store = store
 	}
 	h.cfg.PublicURL = "http://hub.example.com:18660" // the default names this machine, and it shows in the links
-	putAssistantSettings(t, h, assistant.Settings{Timezone: "Asia/Shanghai"})
+	putAssistantSettings(t, h, assistant.Settings{Zone: zoneNamed("Asia/Shanghai")})
 	goldenMachines(h)
 	if !full { // no live state: chats and calendar left out
 		connectAssistant(t, h)
@@ -208,7 +208,7 @@ func TestGoldenAssistantContextMain(t *testing.T) {
 	}
 	t.Cleanup(func() { clearAssistantSettings(store) })
 	h := snapshotHubOn(t, false, store)
-	putAssistantSettings(t, h, assistant.Settings{Main: "main-session", Timezone: "Asia/Shanghai"})
+	putAssistantSettings(t, h, assistant.Settings{Main: "main-session", Zone: zoneNamed("Asia/Shanghai")})
 	setManagerJSON(t, h, "assistant.owner", "示例用户")
 	raw, _ := json.Marshal(map[string]string{"session_id": "main-session"})
 	res, err := nodeAsks(ctx, h.byID["server"], "assistant.context", raw)
@@ -448,9 +448,9 @@ func TestTodoDecisionsGolden(t *testing.T) {
 	if got := prompts.RenderTodoDecisions(prompts.TodoDecisions{Title: "x"}); got != "" {
 		t.Fatalf("no decisions = %q, want nothing", got)
 	}
-	golden(t, "todo_decisions.two", prompts.RenderTodoDecisions(prompts.TodoDecisions{Title: `天气 App "1.3"`, Decisions: []prompts.TodoDecision{
-		{N: 1, Question: "先发哪个平台？", Choice: "安卓", Reason: "iOS 审核卡住了", When: "11-04 10:02"},
-		{N: 2, Question: "用哪个迁移号？", Choice: "0311", When: "11-04 11:30", Source: prompts.TodoDecisionCard, Asker: "发版 Agent"},
+	golden(t, "todo_decisions.two", prompts.RenderTodoDecisions(prompts.TodoDecisions{Title: `Weather App "1.3"`, Decisions: []prompts.TodoDecision{
+		{N: 1, Question: "Which platform first?", Choice: "Android", Reason: "iOS review is pending", When: "11-04 10:02"},
+		{N: 2, Question: "Which migration?", Choice: "0311", When: "11-04 11:30", Source: prompts.TodoDecisionCard, Asker: "Release Agent"},
 	}}))
 }
 

@@ -1,3 +1,5 @@
+//go:build !node_shard || node_assistant
+
 package node
 
 import (
@@ -9,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/i18n"
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -29,7 +32,7 @@ read line
 printf '%s\n' '{"type":"system","subtype":"init"}'
 sleep 30
 `)
-			for _, k := range append([]string{"CLAUDE_CONFIG_DIR"}, claudeModelVars...) {
+			for _, k := range append([]string{"CLAUDE_CONFIG_DIR"}, nodeassistant.ClaudeModelVars()...) {
 				t.Setenv(k, "")
 			}
 			managed, managedDirs := claudeManagedSettings, claudeManagedSettingsDirs
@@ -65,9 +68,9 @@ sleep 30
 			if p == nil {
 				t.Fatal("expected running claude process")
 			}
-			i := indexOf(p.cmd.Args, "--model")
-			if i < 0 || i+1 >= len(p.cmd.Args) || p.cmd.Args[i+1] != tc.model {
-				t.Fatalf("spawned args missing --model %q: %q", tc.model, p.cmd.Args)
+			i := indexOf(nowOf(p).Cmd.Args, "--model")
+			if i < 0 || i+1 >= len(nowOf(p).Cmd.Args) || nowOf(p).Cmd.Args[i+1] != tc.model {
+				t.Fatalf("spawned args missing --model %q: %q", tc.model, nowOf(p).Cmd.Args)
 			}
 			st, ok := n.state.get(id)
 			if !ok || st.Model != tc.model {
@@ -153,9 +156,9 @@ func TestAssistantGatewayModelResolutionFailsClosedOnUnresolvableTier(t *testing
 		if err != nil {
 			t.Fatalf("spawnClaude(default): %v", err)
 		}
-		defer n.stopAssistant(p.id)
-		if indexOf(p.cmd.Args, "--model") >= 0 {
-			t.Fatalf("expected no --model for gateway default, got %q", p.cmd.Args)
+		defer n.stopAssistant(p.ID())
+		if indexOf(nowOf(p).Cmd.Args, "--model") >= 0 {
+			t.Fatalf("expected no --model for gateway default, got %q", nowOf(p).Cmd.Args)
 		}
 	})
 
@@ -172,9 +175,9 @@ func TestAssistantGatewayModelResolutionFailsClosedOnUnresolvableTier(t *testing
 		if err != nil {
 			t.Fatalf("spawnClaude(tier default opus): %v", err)
 		}
-		defer n.stopAssistant(p.id)
-		if indexOf(p.cmd.Args, "--model") >= 0 {
-			t.Fatalf("expected no --model when matching launcher tier default, got %q", p.cmd.Args)
+		defer n.stopAssistant(p.ID())
+		if indexOf(nowOf(p).Cmd.Args, "--model") >= 0 {
+			t.Fatalf("expected no --model when matching launcher tier default, got %q", nowOf(p).Cmd.Args)
 		}
 
 		for _, other := range []string{"haiku", "sonnet", "fable"} {
@@ -201,10 +204,10 @@ func TestAssistantGatewayModelResolutionFailsClosedOnUnresolvableTier(t *testing
 		if err != nil {
 			t.Fatalf("spawnClaude(mapped opus): %v", err)
 		}
-		defer n.stopAssistant(p.id)
-		i := indexOf(p.cmd.Args, "--model")
-		if i < 0 || i+1 >= len(p.cmd.Args) || p.cmd.Args[i+1] != "route/claude-opus-5-5" {
-			t.Fatalf("args = %q, want --model route/claude-opus-5-5", p.cmd.Args)
+		defer n.stopAssistant(p.ID())
+		i := indexOf(nowOf(p).Cmd.Args, "--model")
+		if i < 0 || i+1 >= len(nowOf(p).Cmd.Args) || nowOf(p).Cmd.Args[i+1] != "route/claude-opus-5-5" {
+			t.Fatalf("args = %q, want --model route/claude-opus-5-5", nowOf(p).Cmd.Args)
 		}
 	})
 }

@@ -1,0 +1,82 @@
+package pluginkit
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"os"
+	"time"
+)
+
+// SocketEnv names the unix socket, under the name a hub sent it with before the rename (#1844).
+const SocketEnv = "PERSONA_PLUGIN_SOCKET"
+
+// socketEnvNames is the socket's name under each hub generation, newest first: a current hub sends
+// PERSONA_EXTENSION_SOCKET (as sdk/go/ext's Env reads it), older ones PERSONA_PLUGIN_SOCKET, and legacy hubs
+// JARVIS_PLUGIN_SOCKET (without trailing punctuation).
+var socketEnvNames = [3]string{"PERSONA_EXTENSION_SOCKET", SocketEnv, "JARVIS_PLUGIN_SOCKET"}
+
+// Socket is where the hub wants the plugin's HTTP ("" when the manifest asks for none). It reads the name under
+// whichever of the hub generations started the plugin, the current one first.
+func Socket() string {
+	for _, name := range socketEnvNames {
+		if s := os.Getenv(name); s != "" {
+			return s
+		}
+	}
+	return ""
+}
+
+// ServeHTTP serves h on the unix socket path until ctx ends (a stale socket file from a crash is replaced).
+func ServeHTTP(ctx context.Context, path string, h http.Handler) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if path == "" {
+		return errors.New("pluginkit: empty unix socket path")
+	}
+	if ctx.Err() != nil {
+		return nil
+	}
+	if fi, err := os.Lstat(path); err == nil {
+		if fi.IsDir() {
+			return fmt.Errorf("pluginkit: unix socket path %q is a directory", path)
+		}
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	ln, err := listenUnix(path)
+	if err != nil {
+		return err
+	}
+	if ctx.Err() != nil {
+		_ = ln.Close()
+		return nil
+	}
+	srv := &http.Server{Handler: h, ReadHeaderTimeout: 30 * time.Second}
+	serveDone := make(chan struct{})
+	shutdownDone := make(chan struct{})
+	go func() {
+		defer close(shutdownDone)
+		select {
+		case <-ctx.Done():
+			sctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if err := srv.Shutdown(sctx); err != nil {
+				_ = srv.Close()
+			}
+		case <-serveDone:
+		}
+	}()
+	err = srv.Serve(ln)
+	close(serveDone)
+	<-shutdownDone
+	if err != nil && !errors.Is(err, http.ErrServerClosed) {
+		return err
+	}
+	return nil
+}

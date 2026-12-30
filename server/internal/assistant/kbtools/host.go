@@ -13,6 +13,7 @@ import (
 	"encoding/json"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/memoryapp"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/kb"
 )
@@ -43,11 +44,79 @@ type Host interface {
 	ListRank(importance string, relevance int) string
 }
 
-// Component is the kb tools on a Host. It holds no state.
-type Component struct {
-	host       Host
-	syncSource syncReader
+// Option configures explicit collaborator ports on a Component.
+type Option func(*Component)
+
+// WithCallerAuthority wires the caller-authority fact reader used by retire_memory authorization.
+func WithCallerAuthority(authority CallerAuthority) Option {
+	return func(c *Component) { c.callerAuthority = authority }
 }
 
-// New is the kb tools on h.
-func New(h Host) *Component { return &Component{host: h} }
+// WithLogger wires the assistant root's log sink for automatic-injection
+// reason lines. Without it those lines fall back to the standard logger.
+func WithLogger(logf func(string, ...any)) Option {
+	return func(c *Component) { c.logf = logf }
+}
+
+// WithTodoState enables semantic search tri-state to-do filtering using
+// todoState. Passing a nil callback still enforces fail-closed filtering.
+func WithTodoState(todoState func(context.Context, string) int) Option {
+	return func(c *Component) {
+		c.todoCheck = true
+		c.todoState = todoState
+	}
+}
+
+// WithTodoStateIf enables semantic search tri-state to-do filtering only when
+// enabled is true (matching the assistant.memory_applicability one-step
+// rollback contract).
+func WithTodoStateIf(enabled bool, todoState func(context.Context, string) int) Option {
+	if !enabled {
+		return nil
+	}
+	return WithTodoState(todoState)
+}
+
+// WithTodoStore enables semantic search tri-state to-do filtering against
+// store in the host's time zone.
+func WithTodoStore(store any) Option {
+	return func(c *Component) {
+		loc := func(context.Context) *time.Location { return time.UTC }
+		if c.host != nil {
+			loc = c.host.Location
+		}
+		c.todoCheck = true
+		c.todoState = memoryapp.TodoStateLookup(store, loc)
+	}
+}
+
+// WithTodoStoreIf enables semantic search tri-state to-do filtering against
+// store only when enabled is true (assistant.memory_applicability).
+func WithTodoStoreIf(enabled bool, store any) Option {
+	if !enabled {
+		return nil
+	}
+	return WithTodoStore(store)
+}
+
+// Component is the kb tools on a Host. It holds no state.
+type Component struct {
+	host            Host
+	syncSource      syncReader
+	memorySource    any
+	callerAuthority CallerAuthority
+	todoCheck       bool
+	todoState       func(context.Context, string) int
+	logf            func(string, ...any)
+}
+
+// New is the kb tools on h with any explicit collaborator options.
+func New(h Host, opts ...Option) *Component {
+	c := &Component{host: h}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(c)
+		}
+	}
+	return c
+}

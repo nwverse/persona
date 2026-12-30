@@ -1,5 +1,73 @@
 # Lessons: Android
 
+## Test Overview before opening a conversation (#49807)
+
+A cached Today card depends on visiting the main conversation and on the card surviving feed eviction. Exercise a
+cold Overview with one routine, then add a synced event and follow both taps to its detail. Test a refused read
+after a successful one. An empty response from a synced list only describes what has been imported.
+Test an undated list after a dated one as well (#49846). Throwing on missing optional times made the refresh
+keep the previous event and its tap destination. Keep missing dates distinct from a failed request.
+
+## A kept link does not say how a task ended (#11854)
+
+A hand-off card took "it still has a to-do id" to mean "the to-do is there". Once a to-do outside the list window kept its
+id for an exact read, its card said "Closed before an Agent started" about a task that had run. Ask
+`AgentHandoff.closedUnstarted`, not the id. The tests missed it because they left `hasOlderTodos` at its default and
+checked for a missing to-do before the card would. Pass what the screen passes, and read the state the way it does.
+
+## Check the drawer key and the organizer key together (#48633)
+
+A route can open the right checklist while its shortcut edits a different page on another device. Test with
+the key the other client sends, then with both spellings, an omission and an older server. Include a hide,
+reload and restore. A fixture that enables every built-in page hides this failure.
+
+## Exercise the drawer with the older server’s own response (#48458)
+
+A test that sets both `pages.shown` and `sidebar_enabled` can pass even when no real phone on a v1 server can
+reach Overview. Replay the advertised features and navigation response through the repository into the drawer.
+Check the first row, expand More and open the destination. An empty v2 opt-in list has a different meaning
+from a v1 server that has never supported the field. Write permission cannot distinguish the two.
+
+## Check both ends of a scoped read (#47544)
+
+The Labs switch could round-trip a value without a corresponding grouping in the list. The raw HTTP client also
+implemented token history while the routed client lost that capability before it reached the page. Exercise the menu
+with the flag both ways, follow a tap into detail and test the selected manager after a switch. A passing decoder
+test alone cannot cover the wiring.
+
+## Keep the distinguishing text in the action label (#43704)
+
+The worktree parent picker uses `JActionSheet`, which draws only the action label. A folder path in the
+subtitle left two worktrees with the same name indistinguishable. Include the host's group and project in the
+label and show the folder when labels still collide. Send only the selected workspace ID to the server.
+
+## A local read must cover the Agent view for the same reply (#42093)
+
+Overview can return from a chat before its session list receives the read or the start of the next turn.
+Changing only the old state string leaves a typed unread reason intact. Match the phone's receipt by session
+and version, preserve side conversations and explicit unread reminders, and ask for changes since the current
+list revision on return. Test Back while the receipt is in flight, including refusal and a second reply.
+
+## A task read receipt can change without changing activity (#42022)
+
+Overview reads the narrow task list. A seen mark on the detail alone left completions in Unread after a refresh.
+Read `seen_at` even when `updated_at` is unchanged. If a previously known mark disappears from the summary, an
+older manager may have omitted it. Use the bounded detail read to distinguish that case from an explicit undo.
+Only the full task revision validates both windows. A 304 for the active page still requires the closed rows.
+Check both directions with the same completion time, then finish the task again after the mark.
+
+## Check the source again when switching workspace or restoring a recent folder (#42023)
+
+Two engines can report the same launcher name or working directory. Switching back to a folder can clear the workspace
+while leaving the previous engine's launcher list on screen. Cancel any outstanding workspace request, restore the
+computer's own launcher list before applying the saved choice, and guard submission as well as the Start button.
+A catalog refresh can also return cached rows alongside per-source failures. Keep those pins readable, gate changes
+on fresh identity and availability, and keep healthy sources usable. Test switching during a suspended read and after
+a failed one, including a pin with no sessions.
+A cancelled read may finish after the same machine and launcher have been picked again. Check cancellation
+before publishing either success or failure. Verify the permission sent in the start request after both a
+fallback and a return to the original launcher.
+
 ## A pane that fits has no priority on a smaller screen (#32644)
 
 The Tasks workspace saved both fold flags as false on first use and after reopening a conversation. Those flags
@@ -546,6 +614,14 @@ Pitfalls in the new multi-module Android App (`android/`, `docs/android/android.
 
 - `activity-alias` does not inherit its target Activity's metadata (2026-11-03, #758). After retaining the old launcher alias, reading `componentName` returned empty alias metadata, so the DEBUG launch adapter did not load and mock hub, style, and light / dark arguments were ignored. Query canonical `MainActivity` metadata, retaining the original key and single launcher; Release still must not register the DEBUG adapter. Screenshot scripts must verify pairing, actual mock requests, and every subprocess exit code. A welcome page or a successful later `printf` exit is not screenshot acceptance.
 
+- **An `AndroidView` with the focus must give it up before it leaves a lazy list's row** (#41216, #41468). Android looks for the next
+  view to focus the moment such a view is taken out. In touch mode only a text field qualifies, so the search ends in the
+  list, which measures itself at once for rows beyond its edge while the row is still losing the view, and the next frame
+  throws "LayoutNode should be attached to an owner" (Compose 1.12.1). Where it does not throw, the composer gets the focus
+  and the keyboard opens. Turn the view's `isFocusable` off in an effect and leave the view out one composition later
+  (`RowView` in `feature/settings/ReplyHtmlPage.kt`, for a reply's pages and an assistant's HTML cards). A test sees the crash only with the view focused, a level deeper in
+  its row than the row's own root, and `setInTouchMode(true)` before the window is made (`RowViewTest`); the same view in a
+  plain scrolling column passes.
 - Android's `AndroidView` does not clip to its layout bounds. A View calling `drawColor` in `onDraw` covers siblings above it (the terminal toolbar was entirely covered by the background); add `Modifier.clipToBounds()`.
 - A full-page Compose `Dialog(usePlatformDefaultWidth = false)` does not extend under system bars by default, leaving gray strips at the status bar and gesture bar (the scrim behind it).
   After adding `decorFitsSystemWindows = false`, the dialog's status-bar icons still do not follow the Activity and remain white on a light page (seen on historical sessions). Hence `JFullScreen`; the token baseline's `dialog` category counts direct `Dialog` calls in pages.
@@ -742,6 +818,9 @@ memory; output isolation must not become a reason to compare against a file anot
 Stable task-card upserts are identity hints, not newer than live to-dos by definition. Reopened tasks keep raw accepted supervision ledgers; require an actual completion timestamp before drawing a success check. Cancelled and failed-start to-dos also carry `done_at`, so check their reason/state first. Read PRs from the live `pr_url` as well as audit receipts, and keep unknown step totals indeterminate rather than making up a percentage. Collect manager-choice StateFlows in Compose; a direct `.value` read silently leaves owner-scoped trays stale.
 
 ## Emulators and physical devices
+
+- A completed round of launch attempts can yield no usable cold starts. Save the comparison only when a round
+  adds a measurement, or a later failure can leave device metadata where a previous report used to be (#39609).
 
 - A headless x86 emulator without KVM can finish booting long before its first visible window is drawn. Wait with a deadline for both boot completion and a focused window, then inspect the image. With emulator 37.2 / API 35 / software SwiftShader, guest `adb exec-out screencap -p` returned an all-black PNG while the launcher was visibly rendered in the host framebuffer (#2878). `adb -s <owned emulator> emu screenrecord screenshot <host output path>` captured the actual emulator display. Label this source accurately, retain the failed guest captures, and never treat a black screenshot or a Native JVM component image as emulator acceptance. This does not measure physical-device performance.
 
@@ -1275,3 +1354,52 @@ visible peers only. Test both window sizes and a menu with an unranked navigatio
   result with `aapt2 dump badging` (`uses-feature-not-required`) and `build/outputs/logs/manifest-merger-*-report.txt`.
 - **`:spacepro` treats a dropped must-use result as a compile error** (`configureReturnValueChecks()`): a `runCatching { … }`
   statement or `list.add(x)` at the end of a `Unit` lambda fails the build; write `val _ = …`.
+
+## Space Pro Overview and spatial review (#44151)
+
+- The main page and floating glance have different lifetimes. A focus preset can exclude the companion without
+  blocking an explicit visit to Overview. Keep the companion's focus epoch guard on its own callbacks.
+- A clicked request can be anywhere in the queue. Revalidate the displayed occurrence under the hub lock.
+  Calling Next would open the oldest request or its successor, even if the user selected a different row.
+- A usage series may end yesterday. Align points by local calendar date and preserve missing days.
+- Capture the original home before an Agent inspector takes over. The next Back must still return to Agents
+  if the user opened Overview there. Fence an automatic Inbox thread load before selecting the server transport.
+- A read Inbox item can remain open. A failed launch can have a completion timestamp. Use the read flag and
+  shared closed-history rules before counting either on the morning page.
+
+## Space Pro window ownership and delayed input (#43970)
+
+- A weighted child of a Compose `FlowRow` can receive an intrinsic size query. A nested `BoxWithConstraints` cannot
+  answer it. Read the width at the conversation boundary and pass the layout decision to the compact trigger.
+- A session key can be open in the cockpit and a detached window at the same time. Include the window owner, hub
+  generation and history token in work disclosures. Recheck these after each read. Never turn a fold count into
+  placeholder steps or load the range into the shared transcript.
+- A delayed pinch can arrive after the reviewer has advanced or a microphone has switched owners. Bind actions to
+  the request occurrence or capture token the user actually saw. Keep Stop and Send in distinct positions, even
+  when the recognizer produces text before the user stops.
+- Closing a review can restore an inspector only if the old destination is still authorized. Check the navigation
+  generation and the current session or pane identity before resubscribing. A pane ID can be reused.
+
+## A row keeps its height only if its lines do, in every script (#41195)
+
+A row whose second line goes from a state's word to a message in another language grows or shrinks by a few dp, and
+everything under it moves: a single line takes the height of the fonts it falls back to, about 1.17 times the text size for
+Latin and 1.45 for Chinese and Japanese. A `lineHeight` below that does not hold it, not even with
+`LineHeightStyle.Trim.None`: Compose pads the first and last line back to the font's own height so that nothing is cut. Give
+the line its place in layout instead (`Modifier.evenLine` in `AgentBots.kt`: measure the text freely, report a height taken
+from its size, center it). Test it under `@GraphicsMode(NATIVE)` by the place of what comes after the rows, with words in
+Latin, Chinese and Japanese, and none.
+
+## `JsonCodec` parses an HTML page (#41195)
+
+The app's codec is lenient, so `parseToJsonElement("<html>…")` is a string, not an error, and `as? JsonObject` makes it look
+like an answer without the list: a proxy's sign-in page answered with 200 would empty a page. Where an empty list
+replaces rows, throw unless the body is a JSON object (`AgentBot.decodeList`), so the caller keeps what it had.
+
+## The socket's identity is not its feature list (#28869)
+
+Send receipts, the Health relay, phone control and extension conversations compare `currentHello` by reference or restart
+on each new value, so `features_changed` must not replace it: every assistant restart would end their work. It updates
+`serverFeatures` and `offeredHello`, the hello as the hub would say it now. Read `offeredHello` for a capability that comes
+and goes with a manager, and `currentHello` for which socket this is. `UIPlacementsReader` compares only the placement
+features, so another feature neither reads the layout again nor ends an edit.

@@ -278,19 +278,19 @@ describe("扩展的接口", () => {
       "DELETE /api/v1/extensions/a%20b/-/implied-events?entry_lists=1&object_lists=1",
     ]);
   });
-  it("calls a hub from before #1844 on its old routes, and reads its old keys", async () => {
+  it("uses the new routes and keys even when only the old plugin feature bits are advertised", async () => {
     hub.features = ["plugins", "plugin_manager"];
     const calls: string[] = [];
     vi.stubGlobal("localStorage", { getItem: () => "t", setItem: () => {}, removeItem: () => {} });
     vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
       calls.push(`${init.method ?? "GET"} ${url}`);
-      if (url.endsWith("/plugins")) return new Response(JSON.stringify({ plugins: [extension("running")], can_install: true }));
-      return new Response(JSON.stringify({ id: "a", name: "x", kind: "k", status: "running", ui: [{ plugin: "a", plugin_name: "A", id: "usage", title: "用量", placement: "plugin_page" }] }));
+      if (url.endsWith("/extensions")) return new Response(JSON.stringify({ extensions: [extension("running")], can_install: true }));
+      return new Response(JSON.stringify({ id: "a", name: "x", kind: "k", status: "running", ui: [{ extension: "a", extension_name: "A", id: "usage", title: "用量", placement: "plugin_page" }] }));
     });
     expect((await listExtensions()).map((p) => p.status)).toEqual(["running"]);
     const d = await extensionDetail("a");
     expect(d.ui).toEqual([{ extension: "a", extension_name: "A", id: "usage", title: "用量", placement: "plugin_page" }]);
-    expect(calls).toEqual(["GET /api/v1/plugins", "GET /api/v1/plugins/a/-/?entry_lists=1&object_lists=1"]);
+    expect(calls).toEqual(["GET /api/v1/extensions", "GET /api/v1/extensions/a/-/?entry_lists=1&object_lists=1"]);
   });
   it("refreshes the extension's places after a secret is set or cleared, not after a refused one", async () => {
     // A secret change restarts the extension (registry SetSecret / DeleteSecret), so its sidebar entries, cards and
@@ -389,6 +389,12 @@ describe("auto-upgrade (docs/extensions/extensions.md「Auto-upgrade」)", () =>
     expect(upgradeDetail(up("skipped", { skipped_by: "user" }))).toBe("你已将该版本回滚至 1.0.0，因此不会再自动升级到此版本");
     expect(upgradeAction(up("skipped", { skipped_by: "user" }))).toBe("升级");
     expect(upgradeDetail(up("failed", { detail: "下载失败" }))).toBe("安装失败：下载失败");
+    // Moved to the official market (#36381): confirmed for the new source, also while its auto-upgrade is off.
+    const moved = up("needs_permission", { market: "official", moved_from: "private", added_permissions: [{ key: "network", title: "访问更多网络" }] });
+    expect([upgradeDetail(moved), upgradeAction(moved)]).toEqual(["已改由官方扩展市场提供", "去确认"]);
+    expect(upgradeDetail({ ...moved, detail: "Hub 的说法" })).toBe("Hub 的说法");
+    expect([upgradeDetail(up("off", { moved_from: "private" })), upgradeAction(up("off", { moved_from: "private" }))]).toEqual(["已改由官方扩展市场提供", "升级"]);
+    expect(upgradeDetail(up("incompatible", { moved_from: "private" }))).toBe(upgradeDetail(up("incompatible")));
     expect(morePermissions([])).toBe("所需权限已变更");
     expect(morePermissions([{ key: "a", title: "甲" }, { key: "b", title: "乙", detail: "x" }])).toBe("需新增两项权限：甲、乙（x）");
   });

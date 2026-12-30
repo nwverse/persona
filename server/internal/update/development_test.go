@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -14,10 +15,12 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/operations/backup"
 )
 
@@ -131,6 +134,23 @@ while not pathlib.Path(os.environ["FIXTURE_DUMP_CONTINUE"]).exists():
 	}
 	if got := slices.Compact(steps); !slices.Equal(got, []string{"preflight", "quiesce", "database_dump", "archive_files", "resume_writers", "archive_programs", "verify_snapshot"}) {
 		t.Fatalf("backup steps: %v", got)
+	}
+	var lastDump *DevelopmentProgress
+	for i := range events {
+		p := &events[i]
+		if p.Step != "database_dump" {
+			continue
+		}
+		if p.ItemDone != nil && *p.ItemDone == 0 && p.BytesTotal != nil {
+			t.Fatalf("cold-start dump invented a byte total: %+v", p)
+		}
+		lastDump = p
+	}
+	if lastDump == nil || lastDump.ItemDone == nil || *lastDump.ItemDone != 1 ||
+		lastDump.BytesDone == nil || *lastDump.BytesDone != 1029 ||
+		lastDump.BytesTotal == nil || *lastDump.BytesTotal != 1029 ||
+		lastDump.Percent == nil || *lastDump.Percent != 100 {
+		t.Fatalf("final database dump progress is incomplete: %+v", lastDump)
 	}
 	if _, err := os.Stat(dumped); err != nil {
 		t.Fatal("did not receive live dump bytes", err)
@@ -584,6 +604,125 @@ func TestDevelopmentResolveFloorPreview(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := DevelopmentResolveFloorPreview(tc.r); got != tc.want {
 				t.Fatalf("DevelopmentResolveFloorPreview() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// ValidBuildNumberMatchesDevicewire keeps this package's build-number rule and devicewire's validBuild in step.
+// The comparison lives here, not in devicewire: a contract package imports no business package, and update
+// imports assistantwire (which imports devicewire), so devicewire's test cannot import update without a cycle.
+func TestValidBuildNumberMatchesDevicewire(t *testing.T) {
+	commit := strings.Repeat("b", 40)
+	for _, n := range []int64{0, 42, -1, 202611230942, 202611239942, 202602290000, 202402290000, 202612312359, 202612312360,
+		999999999999, 100000000000, 99999999999, 1000000000000, -20261123094} {
+		_, err := ParseNumber(strconv.FormatInt(n, 10))
+		target := devicewire.DevelopmentBuild(commit, fmt.Sprintf("web-dev-%s-%d", commit[:12], n), n)
+		if got := target.Valid(); got != (err == nil) {
+			t.Errorf("ParseNumber(%d) = %v, devicewire says %v", n, err, got)
+		}
+	}
+}
+
+func TestDevelopmentRequestExternalQuiescedHookRunsInsideQuiesceWindow(t *testing.T) {
+	python, err := exec.LookPath("python3")
+	if runtime.GOOS == "windows" || err != nil {
+		t.Skip("development helper needs Python on Unix")
+	}
+	dir := t.TempDir()
+	tools := t.TempDir()
+	t.Setenv("PATH", tools+string(os.PathListSeparator)+os.Getenv("PATH"))
+	for name, source := range map[string]string{
+		"pg_dump":    "import pathlib, sys\npathlib.Path(sys.argv[-1]).write_bytes(b'PGDMP' + bytes(64))\n",
+		"pg_restore": "print('fixture dump inventory')\n",
+	} {
+		if err := os.WriteFile(filepath.Join(tools, name), []byte("#!"+python+"\n"+source), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	home := t.TempDir()
+	if err := os.WriteFile(filepath.Join(home, "hub.json"), []byte(`{"database_url":"fixture-db"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	hostBin := filepath.Join(t.TempDir(), "fakenode")
+	if err := os.WriteFile(hostBin, []byte("#!/bin/sh\necho v1.0.0\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	legacyDir := filepath.Join(home, "extensions", "tools", "demo", "machine-fakenode")
+	if err := os.MkdirAll(filepath.Join(legacyDir, "bin"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(hostBin, filepath.Join(legacyDir, "bin", "fakenode")); err != nil {
+		t.Fatal(err)
+	}
+	machineLink := filepath.Join(home, "extensions", "machine-tools", "demo", "fakenode-0123456789ab", "bin", "fakenode")
+	marker := filepath.Join(dir, "writers-quiesced")
+	store := filepath.Join(dir, "snapshots")
+	binary := filepath.Join(dir, "personad")
+	if err := os.WriteFile(binary, []byte("pinned binary"), 0700); err != nil {
+		t.Fatal(err)
+	}
+
+	hookSawQuiesced := false
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	ctx = WithDevelopmentQuiescedHook(ctx, func() {
+		if _, err := os.Stat(marker); err == nil {
+			hookSawQuiesced = true
+		}
+		// Move the external host symlink out of extensions/tools/ into excluded extensions/machine-tools/.
+		_ = os.MkdirAll(filepath.Dir(machineLink), 0755)
+		_ = os.Symlink(hostBin, machineLink)
+		_ = os.RemoveAll(legacyDir)
+	})
+
+	var saved DevelopmentBackup
+	cfg := &DevelopmentConfig{Backup: DevelopmentBackupConfig{
+		Directory: store,
+		Quiesce:   []string{"/bin/sh", "-c", "touch " + marker},
+		Resume:    []string{"/bin/sh", "-c", "rm -f " + marker},
+	}}
+	err = DevelopmentRequest(ctx, cfg, dir, "backup",
+		map[string]any{"runtime": home, "candidate": DevelopmentCandidate{Commit: strings.Repeat("a", 40)},
+			"platform": "linux-amd64", "executables": map[string]string{"personad": binary}},
+		&saved, nil, nil)
+	if err != nil || saved.ID == "" {
+		t.Fatalf("external quiesce backup failed: %v (%+v)", err, saved)
+	}
+	if !hookSawQuiesced {
+		t.Fatal("quiesced hook did not run inside external quiesce window")
+	}
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Fatalf("resume hook did not clear marker: %v", err)
+	}
+	assertDevelopmentArchiveMembers(t, filepath.Join(store, saved.ID, "files.tar.gz"),
+		[]string{"root-0", "root-0/extensions", "root-0/extensions/tools", "root-0/extensions/tools/demo", "root-0/hub.json"})
+}
+
+func TestClearAdoptionRetiresOnlyItsOwnOrdinaryUpdate(t *testing.T) {
+	started := time.Unix(100, 5).UTC()
+	own := Pending{FromBuild: 1, ToBuild: 2, Started: started, InstallComplete: true}
+	for name, tc := range map[string]struct {
+		edit    func(*Pending)
+		cleared bool
+	}{
+		"own record":           {func(*Pending) {}, true},
+		"another installation": {func(p *Pending) { p.Started = started.Add(time.Second) }, false},
+		"another build":        {func(p *Pending) { p.ToBuild = 3 }, false},
+		"another predecessor":  {func(p *Pending) { p.FromBuild = 9 }, false},
+		"not confirmed":        {func(p *Pending) { p.InstallComplete = false }, false},
+		"controlled attempt":   {func(p *Pending) { p.ControlledAttempt = "attempt" }, false},
+		"development build":    {func(p *Pending) { p.Development = &DevelopmentCandidate{Commit: "c"} }, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			record := own
+			tc.edit(&record)
+			if err := Save(DevelopmentAdoptionPath(dir), record); err != nil {
+				t.Fatal(err)
+			}
+			if err := ClearAdoption(dir, own); err != nil || AdoptionUnresolved(dir) == tc.cleared {
+				t.Fatalf("cleared = %t, %v, want %t", !AdoptionUnresolved(dir), err, tc.cleared)
 			}
 		})
 	}

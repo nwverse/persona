@@ -1,3 +1,5 @@
+//go:build !node_shard || node_assistant
+
 package node
 
 import (
@@ -25,6 +27,7 @@ func TestAssistantProfileFollowsSymlinkedProjects(t *testing.T) {
 			os.Unsetenv("CLAUDE_CONFIG_DIR")
 			profile := filepath.Join(n.home, ".config", "claude-code", "profiles", "work")
 			writeFile(t, filepath.Join(n.home, ".zshrc"), `function work { CLAUDE_CONFIG_DIR=`+shellQuote(profile)+` command claude "$@"; }`+"\n")
+			settleFile(t, filepath.Join(n.home, ".zshrc"))
 			home := filepath.Join(n.home, ".claude")
 			link := func(target, name string) {
 				t.Helper()
@@ -78,7 +81,7 @@ func TestAssistantProfileFollowsSymlinkedProjects(t *testing.T) {
 				t.Fatalf("resume refused: %v", err)
 			}
 			p := f.proc(id)
-			if got := envValue(p.cmd.Environ(), "CLAUDE_CONFIG_DIR"); got != profile {
+			if got := envValue(nowOf(p).Cmd.Environ(), "CLAUDE_CONFIG_DIR"); got != profile {
 				t.Fatalf("process profile %q, want %q", got, profile)
 			}
 			if st, _ := n.state.get(id); st.ConfigDir != profile {

@@ -24,7 +24,6 @@ const modules = import.meta.glob<Catalog>("./src/i18n/locales/*/_meta.json", { q
 // each module's own catalog, by its id (a module added to src/modules/index.ts gets a line here: the test below fails
 // until it does)
 const moduleCatalogs: Record<string, Record<string, () => Promise<Catalog>>> = {
-  health: import.meta.glob<Catalog>("./src/i18n/locales/*/_meta.json", { query: "?catalog=module-health" }),
   voice: import.meta.glob<Catalog>("./src/i18n/locales/*/_meta.json", { query: "?catalog=module-voice" }),
   mail: import.meta.glob<Catalog>("./src/i18n/locales/*/_meta.json", { query: "?catalog=module-mail" }),
   office: import.meta.glob<Catalog>("./src/i18n/locales/*/_meta.json", { query: "?catalog=module-office" }),
@@ -32,6 +31,7 @@ const moduleCatalogs: Record<string, Record<string, () => Promise<Catalog>>> = {
   lark: import.meta.glob<Catalog>("./src/i18n/locales/*/_meta.json", { query: "?catalog=module-lark" }),
   "screen-share": import.meta.glob<Catalog>("./src/i18n/locales/*/_meta.json", { query: "?catalog=module-screen-share" }),
   "weekly-review": import.meta.glob<Catalog>("./src/i18n/locales/*/_meta.json", { query: "?catalog=module-weekly-review" }),
+  "external-review": import.meta.glob<Catalog>("./src/i18n/locales/*/_meta.json", { query: "?catalog=module-external-review" }),
   "execution-pools": import.meta.glob<Catalog>("./src/i18n/locales/*/_meta.json", { query: "?catalog=module-execution-pools" }),
   "personal-todos": import.meta.glob<Catalog>("./src/i18n/locales/*/_meta.json", { query: "?catalog=module-personal-todos" }),
   "task-workspace": import.meta.glob<Catalog>("./src/i18n/locales/*/_meta.json", { query: "?catalog=module-task-workspace" }),
@@ -45,7 +45,7 @@ function expected(lang: string, kind: "client" | "admin"): Record<string, string
   const read = (name: string) => JSON.parse(readFileSync(join(dir, name), "utf8")) as Record<string, string>;
   const resources = Object.fromEntries(files.map((name) => [`./${name}`, read(name)]));
   if (kind === "client") {
-    for (const id of ["office", "mail", "execution-pools", "personal-todos", "task-workspace"]) {
+    for (const id of ["office", "mail", "external-review", "execution-pools", "personal-todos", "task-workspace"]) {
       resources[`./${id}.json`] = JSON.parse(readFileSync(join(dir, "../../../modules", id, "locales", lang, `${id}.json`), "utf8"));
     }
   }
@@ -208,12 +208,19 @@ describe("catalogModule", () => {
     const namespaces = new Set(keys.map((k) => k.split(".")[0]));
     // "ns" takes "ns.a", and "ns.a" takes "ns.ab": the narrower entry says nothing
     const covers = (wider: string, entry: string) => wider.includes(".") ? entry.startsWith(wider) : entry === wider || entry.startsWith(`${wider}.`);
-    for (const list of [startupNamespaces, earlyNamespaces]) {
+    // "!ns.a" takes a word out: one that the list takes without that entry, and that the early list does not take
+    const taken = startupNamespaces.filter((entry) => !entry.startsWith("!"));
+    const [inStartup, inTaken, inEarly] = [startupNamespaces, taken, earlyNamespaces].map(startupMatcher);
+    const later = keys.filter((key) => inTaken(key) && !inStartup(key));
+    expect(later.filter(inEarly)).toEqual([]);
+    const idle = startupNamespaces.filter((entry) => entry.startsWith("!") && !later.some((key) => !startupMatcher([entry.slice(1, entry.indexOf(".")), entry])(key) && key.startsWith(entry.slice(1))));
+    expect(idle).toEqual([]);
+    for (const list of [taken, earlyNamespaces]) {
       const stale = list.filter((entry) => (entry.includes(".") ? !keys.some((k) => k.startsWith(entry)) : !namespaces.has(entry)));
       expect(stale).toEqual([]);
       expect(list.filter((entry, i) => list.some((wider, j) => i !== j && covers(wider, entry)))).toEqual([]);
     }
-    expect(earlyNamespaces.filter((entry) => startupNamespaces.some((wider) => covers(wider, entry)))).toEqual([]);
+    expect(earlyNamespaces.filter((entry) => taken.some((wider) => covers(wider, entry)))).toEqual([]);
   });
 
   it.each(langs)("%s: gives the dev server and the build identical keys and fallbacks in every tier", (lang) => {

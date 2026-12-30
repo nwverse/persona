@@ -1,3 +1,5 @@
+//go:build !node_shard || node_session
+
 package node
 
 import (
@@ -12,6 +14,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/usagequota"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -308,7 +311,7 @@ func TestClaudeFastSpeedFunctionWithoutZsh(t *testing.T) {
 		if err == nil {
 			t.Fatal("expected refusal for hidden --settings")
 		}
-		if errors.Is(err, errProbeUnseen) {
+		if errors.Is(err, usagequota.ErrProbeUnseen) {
 			t.Fatalf("probe did not see bash function: %v", err)
 		}
 		if !strings.Contains(err.Error(), "--settings") {
@@ -322,8 +325,8 @@ func TestClaudeFastSpeedFunctionWithoutZsh(t *testing.T) {
 		t.Setenv("ZDOTDIR", home)
 		shellLaunchers(t, "speedmissing")
 		_, err := n.claudeFastModeSettings(context.Background(), "speedmissing", "", home)
-		if !errors.Is(err, errProbeUnseen) {
-			t.Fatalf("error = %v, want errProbeUnseen", err)
+		if !errors.Is(err, usagequota.ErrProbeUnseen) {
+			t.Fatalf("error = %v, want usagequota.ErrProbeUnseen", err)
 		}
 	})
 }
@@ -361,4 +364,22 @@ func TestSessionStartSpeedRefusesCursorACPBeforeDispatch(t *testing.T) {
 	if list, _ := res["sessions"].([]any); len(list) != 0 {
 		t.Errorf("refused cursor starts created %d sessions", len(list))
 	}
+}
+
+func setupCursorACPQueueTest(t *testing.T, uuid string) (*Node, string) {
+	t.Helper()
+	home := t.TempDir()
+	cursorHome := filepath.Join(home, ".cursor")
+	t.Setenv("PERSONA_CURSOR_HOME", cursorHome)
+	if err := os.MkdirAll(cursorHome, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	workDir := filepath.Join(t.TempDir(), "repo")
+	if err := os.MkdirAll(workDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	traceFile := filepath.Join(t.TempDir(), "trace.jsonl")
+	useFakeCursorACP(t, cursorHome, "normal", uuid, traceFile)
+	n, _, _, _ := setupCursorACPTestNode(t, home, nil)
+	return n, workDir
 }

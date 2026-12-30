@@ -1,16 +1,20 @@
 package nodebrowser
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
+	"net"
 	"os"
 	osexec "os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/modules/computer-use/internal/formfill"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -43,14 +47,14 @@ func TestCurrentCodeFollowsRFC6238(t *testing.T) {
 		{"gezd gnbv gy3t qojq gezd gnbv gy3t qojq", 59, "287082"},                  // a bare secret, as some items keep it
 		{"123456", 59, "123456"}, // a code the provider computed (?attribute=otp)
 	} {
-		got, err := currentCode([]byte(c.value), at(c.when))
+		got, err := formfill.CurrentCode([]byte(c.value), at(c.when))
 		if err != nil || got != c.want {
 			t.Errorf("currentCode(%q, %d) = %q, %v; want %q", c.value, c.when, got, err, c.want)
 		}
 	}
 	for _, bad := range []string{"hunter2", "otpauth://hotp/x?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&counter=1",
 		"otpauth://totp/x?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&algorithm=MD5", "otpauth://totp/x?secret=GEZD", "12345"} {
-		if code, err := currentCode([]byte(bad), at(59)); !errors.Is(err, errNotOTP) {
+		if code, err := formfill.CurrentCode([]byte(bad), at(59)); !errors.Is(err, formfill.ErrNotOTP) {
 			t.Errorf("currentCode(%q) = %q, %v; want errNotOTP", bad, code, err)
 		}
 	}
@@ -64,6 +68,7 @@ type fakeEgo struct {
 
 func newFakeEgo(t *testing.T, p1 string) *fakeEgo {
 	t.Helper()
+	withDarwinBrowser(t)
 	nodeBin, err := osexec.LookPath("node")
 	if err != nil {
 		t.Skip("node is needed for the fake ego")
@@ -186,7 +191,7 @@ func callBrowser(t *testing.T, params map[string]any) (*proto.ComputerResult, ma
 // noValues fails when text holds a filled value or the code of this moment.
 func noValues(t *testing.T, what, text string) {
 	t.Helper()
-	code, _ := currentCode([]byte(fillTestOTP), time.Now())
+	code, _ := formfill.CurrentCode([]byte(fillTestOTP), time.Now())
 	for _, v := range []string{fillTestUser, fillTestPassword, "GEZDGNBVGY3TQOJQ", code} {
 		if strings.Contains(text, v) {
 			t.Fatalf("%s holds a filled value (%q):\n%s", what, v, text)
@@ -397,5 +402,164 @@ func TestBrowserProbeReadsOnlyTheAddress(t *testing.T) {
 	}
 	if out["url"] != fillSite+"/" || out["snapshot"] != nil || out["value"] != nil || res.Image != nil {
 		t.Fatalf("probe = %v (image %v)", out, res.Image != nil)
+	}
+}
+
+func TestBrowserFillStopDrainsAcceptedConnectionsAndRejectsLateFills(t *testing.T) {
+	ego := newFakeEgo(t, fillSite+"/")
+	tickets := installFillTestSeam(t)
+	staged := stageFillForTest(t, tickets, fillTestPassword)
+	f, err := startBrowserFill(egoBin(), t.TempDir(), "persona-fill-stop", proto.BrowserSecretFill{
+		Ticket: staged.Ticket,
+		Site:   fillSite,
+		Items:  []proto.BrowserSecretItem{{Ref: fillRefPass, Kind: proto.SecretKindConcealed}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	go f.serve(t.Context())
+
+	// Open a connection and send an incomplete line so answer() is already running when stop() is called.
+	slowConn, err := net.Dial("unix", f.sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer slowConn.Close()
+	if _, err := slowConn.Write([]byte(`{"label":"p1"`)); err != nil {
+		t.Fatal(err)
+	}
+
+	// Synchronize via a second connection: the Unix listen backlog is FIFO, so receiving a reply on
+	// probeConn guarantees serve() already accepted slowConn.
+	probeConn, err := net.Dial("unix", f.sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := probeConn.Write([]byte("bad\n")); err != nil {
+		probeConn.Close()
+		t.Fatal(err)
+	}
+	if _, err := bufio.NewReader(probeConn).ReadBytes('\n'); err != nil {
+		probeConn.Close()
+		t.Fatal(err)
+	}
+	probeConn.Close()
+
+	// stop() must close active connections and drain all answer goroutines promptly instead of
+	// returning while slowConn is still live or hanging until the 25s read deadline.
+	stopDone := make(chan struct{})
+	go func() {
+		f.stop()
+		close(stopDone)
+	}()
+	select {
+	case <-stopDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("browserFill.stop() did not drain an idle accepted connection promptly")
+	}
+
+	// Finishing the request after stop() must not run a fill script with zeroed values.
+	_, _ = slowConn.Write([]byte(`,"nonce":"f0123456789abcdef0123456789abcdef","ref":"` + fillRefPass + `"}` + "\n"))
+	_ = slowConn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	reply, readErr := bufio.NewReader(slowConn).ReadBytes('\n')
+	if readErr == nil {
+		t.Fatalf("accepted connection still received a fill reply after stop(): %s", strings.TrimSpace(string(reply)))
+	}
+	if entries, err := os.ReadDir(ego.scripts); err == nil && len(entries) != 0 {
+		t.Fatalf("fill script executed after stop(): %d script(s)", len(entries))
+	}
+
+	// stop() must also be idempotent so callers can stop before clearFills() while keeping defer fill.stop().
+	f.stop()
+}
+
+func TestBrowserFillStopRejectsQueuedRequestBehindInFlightFill(t *testing.T) {
+	ego := newFakeEgo(t, fillSite+"/")
+	tickets := installFillTestSeam(t)
+	staged := stageFillForTest(t, tickets, fillTestPassword)
+	f, err := startBrowserFill(egoBin(), t.TempDir(), "persona-fill-queued", proto.BrowserSecretFill{
+		Ticket: staged.Ticket,
+		Site:   fillSite,
+		Items:  []proto.BrowserSecretItem{{Ref: fillRefPass, Kind: proto.SecretKindConcealed}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	go f.serve(t.Context())
+
+	// Hold f.mu to simulate an in-flight fill, then queue a valid fill request behind it.
+	f.mu.Lock()
+	queuedConn, err := net.Dial("unix", f.sock)
+	if err != nil {
+		f.mu.Unlock()
+		t.Fatal(err)
+	}
+	defer queuedConn.Close()
+	if _, err := queuedConn.Write([]byte(`{"label":"p1","nonce":"f0123456789abcdef0123456789abcdef","ref":"` + fillRefPass + `"}` + "\n")); err != nil {
+		f.mu.Unlock()
+		t.Fatal(err)
+	}
+	// FIFO listen-queue barrier: probeConn only touches bad_request without f.mu.
+	probeConn, err := net.Dial("unix", f.sock)
+	if err != nil {
+		f.mu.Unlock()
+		t.Fatal(err)
+	}
+	if _, err := probeConn.Write([]byte("bad\n")); err != nil {
+		probeConn.Close()
+		f.mu.Unlock()
+		t.Fatal(err)
+	}
+	if _, err := bufio.NewReader(probeConn).ReadBytes('\n'); err != nil {
+		probeConn.Close()
+		f.mu.Unlock()
+		t.Fatal(err)
+	}
+	probeConn.Close()
+
+	stopDone := make(chan struct{})
+	go func() {
+		f.stop()
+		close(stopDone)
+	}()
+	// Wait until stop() has closed the listener (after marking stopped) before releasing f.mu.
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		c, dialErr := net.Dial("unix", f.sock)
+		if dialErr != nil {
+			break
+		}
+		c.Close()
+		if time.Now().After(deadline) {
+			f.mu.Unlock()
+			t.Fatal("browserFill.stop() did not close listener promptly")
+		}
+		runtime.Gosched()
+	}
+
+	// Values must remain intact while the simulated in-flight fill holds f.mu.
+	if got := string(f.values[0]); got != fillTestPassword {
+		f.mu.Unlock()
+		t.Fatalf("values zeroed while in-flight fill held lock: %q", got)
+	}
+	f.mu.Unlock()
+
+	select {
+	case <-stopDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("browserFill.stop() did not finish after in-flight fill released lock")
+	}
+
+	// Wait for queuedConn to observe EOF/reply so any leaked goroutine would have finished too.
+	_ = queuedConn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	_, _ = bufio.NewReader(queuedConn).ReadBytes('\n')
+
+	if entries, err := os.ReadDir(ego.scripts); err == nil && len(entries) != 0 {
+		t.Fatalf("queued fill script executed after stop(): %d script(s)", len(entries))
+	}
+	for i, b := range f.values[0] {
+		if b != 0 {
+			t.Fatalf("secret byte %d was not zeroed after stop()", i)
+		}
 	}
 }

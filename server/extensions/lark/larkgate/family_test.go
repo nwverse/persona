@@ -106,3 +106,60 @@ func TestIsNotMessageSend(t *testing.T) {
 		}
 	}
 }
+
+func TestIsMessageSendCoversOpenAPIThreadForwardAndMessageV4(t *testing.T) {
+	g := Classifier{}
+	for _, tc := range []struct {
+		method, path string
+		want         bool
+	}{
+		{"POST", "/open-apis/im/v1/threads/omt_123/forward", true},
+		{"POST", "/im/v1/threads/omt_123/forward", true},
+		{"POST", "/open-apis/im/v1/threads/omt_123/forward?receive_id_type=chat_id", true},
+		{"POST", "/open-apis/message/v4/send", true},
+		{"POST", "/open-apis/message/v4/batch_send", true},
+		{"POST", "/message/v4/send", true},
+		{"POST", "/message/v4/batch_send", true},
+		{"GET", "/open-apis/im/v1/threads/omt_123/forward", false},
+		{"GET", "/open-apis/message/v4/batch_send", false},
+	} {
+		if got := g.IsMessageSend(tc.method, tc.path); got != tc.want {
+			t.Errorf("IsMessageSend(%q, %q) = %v, want %v", tc.method, tc.path, got, tc.want)
+		}
+		if got := g.IsOutboundEmit(tc.method, tc.path); got != tc.want {
+			t.Errorf("IsOutboundEmit(%q, %q) = %v, want %v", tc.method, tc.path, got, tc.want)
+		}
+	}
+}
+
+func TestIsMessageSendCoversCLIBatchPositionalAndUrgentRoutes(t *testing.T) {
+	g := Classifier{}
+	for _, tc := range []struct {
+		path         string
+		wantSend     bool
+		wantBoundary int
+	}{
+		{"/im/batch_messages/create", true, BoundaryOutbound},
+		{"/im/messages/om_123/merge_forward", true, BoundaryOutbound},
+		{"/im/messages/om_123/urgent", true, BoundaryOutbound},
+		{"/im/messages/om_123/urgent_app", true, BoundaryOutbound},
+		{"/im/messages/om_123/urgent_phone", true, BoundaryOutbound},
+		{"/im/messages/om_123/urgent_sms", true, BoundaryOutbound},
+		{"/im/threads/omt_123/forward", true, BoundaryOutbound},
+		{"/im/+messages-urgent", true, BoundaryOutbound},
+		{"/im/batch_messages/read_user", false, BoundaryOrdinary},
+		{"/im/batch_messages/get_progress", false, BoundaryOrdinary},
+		{"/im/batch_messages/delete", false, BoundaryDeletion},
+	} {
+		if got := g.IsMessageSend("CLI", tc.path); got != tc.wantSend {
+			t.Errorf("IsMessageSend(CLI, %q) = %v, want %v", tc.path, got, tc.wantSend)
+		}
+		if got := g.IsOutboundEmit("CLI", tc.path); got != tc.wantSend {
+			t.Errorf("IsOutboundEmit(CLI, %q) = %v, want %v", tc.path, got, tc.wantSend)
+		}
+		_, boundary, _ := g.ClassifyAction("CLI", tc.path)
+		if boundary != tc.wantBoundary {
+			t.Errorf("ClassifyAction(CLI, %q) boundary = %d, want %d", tc.path, boundary, tc.wantBoundary)
+		}
+	}
+}

@@ -2,11 +2,12 @@ package actionbatchgate
 
 import (
 	"cmp"
+	"context"
 	"fmt"
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/actionbatch"
-	"github.com/nwverse/persona/server/internal/execpolicy"
+	"github.com/nwverse/persona/server/internal/node/execpolicy"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -46,4 +47,52 @@ func TaintPivotDenyReason(dec execpolicy.TaintPivotDecision, userMsg string) str
 		return msg
 	}
 	return fmt.Sprintf("Blocked %s write in tainted session (%s): explicit owner approval required.", dec.Match().Class(), cmp.Or(dec.Match().Reason(), string(dec.Match().Class())))
+}
+
+// EvaluateTaintPivot runs taint-pivot bash enforcement and returns the gate decision tuple. note is what the owner wrote when they
+// refused on its card.
+func EvaluateTaintPivot(
+	ctx context.Context,
+	eval *execpolicy.TaintPivotTracker,
+	taint *proto.ContentTaint,
+	canonSID, cwd, command, permMode string,
+	detachable, hasPeer bool,
+	ix proto.Interaction,
+	genID func() string,
+	notify func(proto.TaintPivotEvent),
+	ask func(context.Context, proto.Interaction) (proto.Resolution, bool, error),
+) (decision, reason string, card proto.LarkLetThrough, pending bool, note string, handled bool, err error) {
+	if !taint.Active() {
+		return "", "", proto.LarkLetThrough{}, false, "", false, nil
+	}
+	dec := eval.EvaluateBash(canonSID, cwd, command, taint)
+	if !dec.Observed() {
+		return "", "", proto.LarkLetThrough{}, false, "", false, nil
+	}
+	if notify != nil {
+		notify(dec.Event())
+	}
+	if !dec.ShouldConfirm() {
+		return "", "", proto.LarkLetThrough{}, false, "", false, nil
+	}
+	pm := strings.TrimSpace(permMode)
+	if strings.EqualFold(pm, proto.ModePlan) || strings.EqualFold(pm, "dontAsk") || !hasPeer {
+		return "deny", TaintPivotDenyReason(dec, ""), proto.LarkLetThrough{}, false, "", true, nil
+	}
+	if ix.ID == "" {
+		ix.ID = genID()
+	}
+	ix.ExecutionCwd = cmp.Or(ix.ExecutionCwd, cwd)
+	ix.Detachable = detachable
+	res, ok, err := ask(ctx, BuildTaintPivotCard(ix, command, dec, taint))
+	if err != nil {
+		return "", "", proto.LarkLetThrough{}, false, "", true, err
+	}
+	if !ok || res.Allow == nil || !*res.Allow {
+		if ok && res.UserDenied() && res.Reason == "" && !res.Pending {
+			note = strings.TrimSpace(res.Message)
+		}
+		return "deny", TaintPivotDenyReason(dec, res.Message), proto.LarkLetThrough{}, res.Pending, note, true, nil
+	}
+	return "allow", "", proto.LarkLetThrough{Kind: proto.LarkThroughCard, InteractionID: cmp.Or(res.ApprovalID, ix.ID), AnsweredBy: res.AnsweredBy}, false, "", true, nil
 }

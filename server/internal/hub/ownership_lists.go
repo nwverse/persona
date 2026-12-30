@@ -16,6 +16,8 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/extwire"
+	"github.com/nwverse/persona/server/internal/hub/inboxdelta"
+	"github.com/nwverse/persona/server/internal/hub/sessioncache"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
 
@@ -248,7 +250,10 @@ func (h *Hub) mergeList(w http.ResponseWriter, r *http.Request, key string, ask 
 		return
 	}
 	if key == "source_options" {
-		writeInboxSourceOptions(w, answers)
+		sourceOK, sourceBodies := sourceAnswerBodies(answers)
+		inboxdelta.WriteSourceOptions(w, sourceOK, sourceBodies, func() {
+			writeMerged(w, "source_options", answers)
+		})
 		return
 	}
 	writeMerged(w, key, answers)
@@ -479,7 +484,7 @@ func mergeScanned(key string, answers []listAnswer, set map[string]json.RawMessa
 			first := true
 			for _, p := range parts {
 				var quoted [64]byte
-				idJSON := appendJSONID(quoted[:0], p.id)
+				idJSON := sessioncache.AppendJSONID(quoted[:0], p.id)
 				for _, it := range p.items {
 					if !first {
 						out = append(out, ',')
@@ -537,19 +542,6 @@ func withMembers(members []jsonMember, set map[string]json.RawMessage) []jsonMem
 		}
 	}
 	return out
-}
-
-// appendJSONID appends id as json.Marshal writes it, quoting it by hand when nothing in it is escaped.
-func appendJSONID(out []byte, id string) []byte {
-	for i := 0; i < len(id); i++ {
-		if c := id[i]; c < 0x20 || c > 0x7e || c == '"' || c == '\\' || c == '<' || c == '>' || c == '&' {
-			b, _ := json.Marshal(id)
-			return append(out, b...)
-		}
-	}
-	out = append(out, '"')
-	out = append(out, id...)
-	return append(out, '"')
 }
 
 // appendStamped appends item with "manager": id as json.Marshal writes stampManager's item in a list.

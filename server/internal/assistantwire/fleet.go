@@ -27,6 +27,9 @@ const (
 	// never see. EventFleetSessions then leaves them out. Told when they change, and once per machine after each
 	// handshake; the hub reads them wherever it read the manager's list, except what the apps get (#6836).
 	EventFleetArchived = "fleet.archived"
+	// EventFleetArchivedPatch is an incremental add/update/remove patch against a machine's last complete
+	// EventFleetArchived baseline (FleetArchivedPatch), sent to a hub whose hello says Hello.ArchivedPatch.
+	EventFleetArchivedPatch = "fleet.archived_patch"
 	// EventFleetInteraction is a pending interaction that is new or shown again (FleetInteraction).
 	EventFleetInteraction = "fleet.interaction"
 	// EventFleetResolved is an interaction that is over (FleetResolved).
@@ -40,8 +43,10 @@ const (
 
 // Hub → manager, one way.
 const (
-	// EventFleetSessionsResync asks for a machine's whole list after a patch did not apply.
+	// EventFleetSessionsResync asks for a fresh whole list after a delivery gap.
 	EventFleetSessionsResync = "fleet.sessions_resync"
+	// EventFleetArchivedResync asks for a machine's whole archived list after an archived patch did not apply.
+	EventFleetArchivedResync = "fleet.archived_resync"
 	// EventClients is what the hub's connected apps can take now (Clients), after every change.
 	EventClients = "fleet.clients"
 	// EventMutes is the muted spaces / agents (FleetMutes), the hub's: once after each handshake (on the manager's
@@ -58,6 +63,12 @@ const (
 	EventSeen = "fleet.seen"
 	// EventInteractionSeen: an app displayed a pending interaction card to the user (FleetInteractionSeen).
 	EventInteractionSeen = "fleet.interaction_seen"
+	// EventPhoneToolsChanged notifies managers that the hub's phone tool catalog changed so their
+	// event-invalidated phonetools caches invalidate immediately.
+	EventPhoneToolsChanged = "fleet.phone_tools_changed"
+	// EventDevicesChanged notifies managers that the hub's device inventory (machines, phone_online,
+	// or client apps) changed so their event-invalidated devicelist caches invalidate immediately.
+	EventDevicesChanged = "fleet.devices_changed"
 )
 
 // The hub's apps the manager calls for what is still the hub's to run (app.call).
@@ -73,6 +84,23 @@ const (
 // → {}, kind the card's in the queue; an error: refused).
 // Answered in the manager's process (internal/extmgr channels_bus.go).
 const InteractionsOwnerAction = "interactions.owner_action"
+
+// MethodFleetSessionLookup reads one public session missing from the hub's index.
+const MethodFleetSessionLookup = "fleet.session_lookup"
+
+var FleetSessionLookupMethod = buswire.Method[FleetSessionLookupParams, FleetSessionLookupResult]{Name: MethodFleetSessionLookup}
+
+type FleetSessionLookupParams struct {
+	MachineID wireids.MachineID `json:"machine_id"`
+	SessionID wireids.SessionID `json:"session_id"`
+}
+
+// Archived identifies an Agent row that requires include_archived.
+type FleetSessionLookupResult struct {
+	Session  *proto.Session `json:"session,omitempty"`
+	Found    bool           `json:"found"`
+	Archived bool           `json:"archived,omitempty"`
+}
 
 // MethodFleetAsk is a card one of the hub's own features asks the user (a mail send, Cua's apps, persona_settings):
 // {interaction} → proto.Resolution, when it is answered, expires or the call ends.
@@ -185,6 +213,13 @@ type FleetSessions struct {
 	Sessions  []proto.Session   `json:"sessions"`
 	Muted     []string          `json:"muted,omitempty"`
 	Spaces    []FleetSpace      `json:"spaces,omitempty"`
+	// Incomplete is true when the machine's physical session list is missing one or more sources (such as an unlisted
+	// runtime or unavailable Codex home). Hubs merge listed rows without evicting previously known sessions until a
+	// complete snapshot arrives.
+	Incomplete bool `json:"incomplete,omitempty"`
+	// TodosTold are the to-dos of these rows and of the computer's pending cards that extensions may be told of by name,
+	// by id in order. Any other is not named to them, and none is when a manager does not say.
+	TodosTold []wireids.TodoID `json:"todos_told,omitempty"`
 }
 
 // FleetSessionsEnvelopeBytes is the size of the bus event line around FleetSessions params. A patch must rebuild
@@ -193,7 +228,7 @@ const FleetSessionsEnvelopeBytes = len("{\"event\":\"" + EventFleetSessions + "\
 
 // FleetSessionsPatch counts patches since the last whole list in Base (zero for the first patch). Rows contains
 // the original JSON of changed or new rows. Order, when present, replaces the whole order and drops unlisted ids.
-// Muted and Spaces replace their whole fields when present, with an empty array clearing the field.
+// Muted, Spaces and TodosTold replace their whole fields when present, with an empty array clearing the field.
 type FleetSessionsPatch struct {
 	MachineID wireids.MachineID                     `json:"machine_id"`
 	Base      *int                                  `json:"base"`
@@ -201,6 +236,7 @@ type FleetSessionsPatch struct {
 	Order     *[]wireids.SessionID                  `json:"order,omitempty"`
 	Muted     *[]string                             `json:"muted,omitempty"`
 	Spaces    *[]FleetSpace                         `json:"spaces,omitempty"`
+	TodosTold *[]wireids.TodoID                     `json:"todos_told,omitempty"`
 }
 
 // FleetSessionRow is one row of a FleetSessions list (a proto.Session) as the manager encoded it. The hub splices it
@@ -227,15 +263,34 @@ type FleetSpace struct {
 	Key   string `json:"key"`
 }
 
-// FleetArchived is EventFleetArchived's params: all of the machine's archived rows, replacing the ones told before.
+// FleetArchived is EventFleetArchived's params: all of the machine's archived rows, replacing the ones told before
+// unless Incomplete is true, in which case the hub merges listed rows without evicting previously known archived rows.
 type FleetArchived struct {
+	MachineID  wireids.MachineID `json:"machine_id"`
+	Sessions   []proto.Session   `json:"sessions"`
+	Incomplete bool              `json:"incomplete,omitempty"`
+}
+
+// FleetArchivedPatch is EventFleetArchivedPatch's params: incremental upserts and removals applied against the
+// machine's last complete EventFleetArchived baseline. Base counts patches since that baseline (zero for the first
+// patch). Upsert adds new archived rows or replaces existing ones by session_id; Remove drops rows by session_id.
+type FleetArchivedPatch struct {
+	MachineID wireids.MachineID   `json:"machine_id"`
+	Base      *int                `json:"base"`
+	Upsert    []proto.Session     `json:"upsert,omitempty"`
+	Remove    []wireids.SessionID `json:"remove,omitempty"`
+}
+
+// FleetArchivedResync is EventFleetArchivedResync's params.
+type FleetArchivedResync struct {
 	MachineID wireids.MachineID `json:"machine_id"`
-	Sessions  []proto.Session   `json:"sessions"`
 }
 
 // FleetInteraction is EventFleetInteraction's params.
 type FleetInteraction struct {
 	Interaction proto.Interaction `json:"interaction"`
+	// Titles says whose its task_title and session_title are, for the hub alone (FleetSessions.TodosTold).
+	Titles proto.CardTitles `json:"titles,omitzero"`
 }
 
 // InteractionCreatedAtHeader carries the exact displayed occurrence on an
@@ -261,6 +316,8 @@ type FleetResolved struct {
 // FleetInteractions is EventFleetInteractions' params, oldest first.
 type FleetInteractions struct {
 	Interactions []proto.Interaction `json:"interactions"`
+	// Titles are the FleetInteraction.Titles of each, by its id.
+	Titles map[wireids.InteractionID]proto.CardTitles `json:"titles,omitempty"`
 }
 
 // FleetLive is EventFleetLive's params.
@@ -453,7 +510,11 @@ type FleetItem struct {
 	Progress             *FleetProgress `json:"progress,omitempty"`
 	Interaction          string         `json:"interaction,omitempty"`          // what "Allow" / "Deny" / "Approve" resolve
 	InteractionCreatedAt string         `json:"interactionCreatedAt,omitempty"` // exact occurrence those buttons displayed
-	Since                float64        `json:"since,omitempty"`
+	// AllowBlocked withholds quick Allow / Approve on the Live Activity because the card needs in-app input or
+	// full-card review (apple/Shared/FleetState.swift allowBlocked; Interaction.requiresInput). The interaction id
+	// stays for review-gated cards so permission rows keep Deny; omitted when false.
+	AllowBlocked bool    `json:"allowBlocked,omitempty"`
+	Since        float64 `json:"since,omitempty"`
 }
 
 // FleetProgress is a background workflow's agents done of those it started so far, as Detail prints them ("169/185"):

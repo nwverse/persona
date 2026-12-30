@@ -15,6 +15,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/task/permconfirm"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
@@ -29,7 +30,7 @@ func TestCrossMachinePlanContinuationExecuteApproval(t *testing.T) {
 		research, question, changed              bool
 	}{
 		{name: "no approval", mode: "execute", requested: "default"},
-		{name: "no approval inherits plan", mode: "execute", want: "plan"},
+		{name: "no approval inherits plan", mode: "execute", want: "assistant-tasks.readonly_reuse"},
 		{name: "unbound card grants nothing", mode: "execute", requested: "default", card: true, unbound: true},
 		{name: "manual note is not approval", mode: "execute", manual: true, invalidScope: true},
 		{name: "approval before predecessor", mode: "execute", stale: true, invalidScope: true},
@@ -120,6 +121,13 @@ func TestCrossMachinePlanContinuationExecuteApproval(t *testing.T) {
 				if !errors.As(err, &blocked) || blocked.code != "permission_escalation" || !strings.Contains(err.Error(), "decision_id") {
 					t.Fatalf("invalid scope decision was accepted: %v", err)
 				}
+				if tc.question || tc.research {
+					for _, want := range []string{"not marked grants_execute: true", `task_review(verdict="needs_user")`, "distinct_from"} {
+						if !strings.Contains(err.Error(), want) {
+							t.Fatalf("missing recovery hint %q: %v", want, err)
+						}
+					}
+				}
 				if tc.requested == "" {
 					return
 				}
@@ -127,9 +135,9 @@ func TestCrossMachinePlanContinuationExecuteApproval(t *testing.T) {
 				t.Fatalf("record scope: %v", err)
 			}
 			if decisionID != "" && !tc.invalidScope {
-				brief, ok := e.s.briefOfTodo(todo.ID)
+				brief, ok := e.s.tbriefs.OfTodo(e.s, todo.ID)
 				event := brief.Log[len(brief.Log)-1]
-				if !ok || event.DecisionID != decisionID || !event.ScopeRevision.Equal(brief.scopeRevision()) {
+				if !ok || event.DecisionID != decisionID || !event.ScopeRevision.Equal(brief.ScopeRevision()) {
 					t.Fatalf("scope did not retain decision and revision: %+v", event)
 				}
 			}
@@ -162,6 +170,15 @@ func TestCrossMachinePlanContinuationExecuteApproval(t *testing.T) {
 				escalated := errors.As(err, &blocked) && blocked.code == "permission_escalation"
 				if (tc.changed && !errors.Is(err, permconfirm.ErrExecutionPermissionChanged)) || (!tc.changed && !escalated) || len(taskStartMachines(e.f)) != 0 {
 					t.Fatalf("expected permission refusal, got %q (%v)", out, err)
+				}
+				return
+			}
+			if tc.want == "assistant-tasks.readonly_reuse" {
+				var msg *i18n.Message
+				if !errors.As(err, &msg) || msg.Key != tc.want || planIDRe.FindString(out) != "" ||
+					len(taskStartMachines(e.f)) != 0 {
+					t.Fatalf("expected %s with no plan and no start, got err=%v out=%q starts=%d",
+						tc.want, err, out, len(taskStartMachines(e.f)))
 				}
 				return
 			}
@@ -238,7 +255,7 @@ func TestContinuationOwnerStepsRemainTyped(t *testing.T) {
 			e.s.mainPlansWait = false
 			raw, err := json.Marshal(map[string]any{"tasks": []map[string]any{{
 				"title": "Continue with owner step", "prompt": "Finish the authorized work.",
-				"machine": "box", "cwd": "/code/app", "launcher": "codex", "role": "worker",
+				"machine": "box", "cwd": "/code/app", "launcher": "profiles-ag", "role": "worker", // Codex cannot take the inherited default
 				"continues": todo.ID, "continues_why": "Switch launcher", "user_requested": true, "owner_step": step,
 			}}})
 			if err != nil {
@@ -337,7 +354,7 @@ func TestNonOwnerPlanWaitsDoNotPush(t *testing.T) {
 		e.sessions("server", proto.Session{SessionID: "m1", MachineID: "server", Assistant: true, Space: SpaceHealth, Status: proto.StatusIdle})
 		raw, err := json.Marshal(map[string]any{"tasks": []map[string]any{{
 			"title": "Continue private work", "prompt": "Continue the existing task.", "machine": "box", "cwd": "/code/app",
-			"launcher": "codex", "role": "worker", "continues": todo.ID, "continues_why": "Switch launcher",
+			"launcher": "profiles-ag", "role": "worker", "continues": todo.ID, "continues_why": "Switch launcher", // Codex cannot take the inherited default
 		}}})
 		if err != nil {
 			t.Fatal(err)

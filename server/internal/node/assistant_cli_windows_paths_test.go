@@ -1,9 +1,10 @@
+//go:build !node_shard || node_assistant
+
 package node
 
 import (
 	"io"
 	"log"
-
 	"runtime"
 	"slices"
 	"strings"
@@ -58,9 +59,9 @@ func TestCodexAssistantCommandWindowsPathsUseForwardSlashes(t *testing.T) {
 		t.Skip("Windows native process boundary")
 	}
 	n := windowsScriptNode(t, `C:\Program Files\Persona\personad.exe`, "box")
-	cmd := n.codexAssistantCommand("pwsh.exe", "box", []string{"--listen", "stdio://", "a' $[]"})
+	cmd := n.codexAssistantCommand("pwsh.exe", "box", []string{"--listen", "stdio://", "a' $[]"}, false)
 	script := strings.Join(cmd.Args, " ")
-	custom := n.codexAssistantCommand("pwsh.exe", "custom", nil)
+	custom := n.codexAssistantCommand("pwsh.exe", "custom", nil, false)
 	if !strings.Contains(strings.Join(custom.Args, " "), "$env:PERSONA_ASSISTANT_BIN") {
 		t.Fatal("custom launcher lost the assistant PATH")
 	}
@@ -74,7 +75,7 @@ func TestAgentModelsCommandWindowsPathsUseForwardSlashes(t *testing.T) {
 		t.Skip("Windows native process boundary")
 	}
 	n := windowsScriptNode(t, `C:\Program Files\Persona\personad.exe`, "box")
-	cmd, err := n.agentModelsCommand(t.Context(), "box", "codex", t.TempDir())
+	cmd, err := modelsCommand(t.Context(), n, "box", "codex", t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -83,7 +84,7 @@ func TestAgentModelsCommandWindowsPathsUseForwardSlashes(t *testing.T) {
 	}
 	start := `C:\Users\O'Example\profile`
 	n.claudeStartDir.Store(&start)
-	cmd, err = n.agentModelsCommand(t.Context(), "claude", "claude", t.TempDir())
+	cmd, err = modelsCommand(t.Context(), n, "claude", "claude", t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}

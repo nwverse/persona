@@ -12,6 +12,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/settings/timezone"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -30,7 +31,7 @@ func newFastSettleFixture(t *testing.T, delay time.Duration) *fastSettleFixture 
 	f := newFakeHub()
 	f.sessions["box"] = nil
 	f.ownModels = true
-	f.settings = &Settings{Timezone: "Asia/Shanghai"}
+	f.settings = &Settings{Zone: timezone.Named("Asia/Shanghai")}
 	f.judge = `{"verdict":"done","reason":"verified"}`
 	f.mu.Lock()
 	f.hello.DoneDelayMS = delay.Milliseconds()
@@ -49,19 +50,8 @@ func newFastSettleFixture(t *testing.T, delay time.Duration) *fastSettleFixture 
 		}
 		s.supervise.mu.Unlock()
 		s.supervise.lines.Wait()
-		s.fleet.mu.Lock()
-		s.fleet.completionStopped = true
-		for tm := range s.fleet.completionTimers {
-			if tm.Stop() {
-				delete(s.fleet.completionTimers, tm)
-				s.fleet.completionRuns.Done()
-			}
-		}
-		s.fleet.mu.Unlock()
-		s.fleet.completionRuns.Wait()
-		if q := s.fleet.q.ch; q != nil {
-			close(q)
-		}
+		s.fleet.delayer.stopForTest()
+		s.fleet.delayer.runs.Wait()
 	})
 	setSettings(t, s, func(v *Settings) { v.Main = "conv1" })
 	superviseTimed(t, s, superviseTimings{gather: 50 * time.Millisecond, every: time.Hour, urgent: 50 * time.Millisecond})
@@ -198,9 +188,6 @@ func TestFastDoneReportSettlesBeforeDoneDelay(t *testing.T) {
 				}
 				ft.s.supervise.mu.Unlock()
 				ft.s.supervise.lines.Wait()
-				if q := ft.s.fleet.q.ch; q != nil {
-					close(q)
-				}
 			})
 			ft.f.mu.Lock()
 			ft.f.hello.DoneDelayMS = delay.Milliseconds()
@@ -248,9 +235,7 @@ func TestFastDoneReportSettlesBeforeDoneDelay(t *testing.T) {
 				return n
 			}
 			pendingCompletionTimers := func() int {
-				ft.s.fleet.mu.Lock()
-				defer ft.s.fleet.mu.Unlock()
-				return len(ft.s.fleet.completionTimers)
+				return ft.s.fleet.delayer.pendingForTest()
 			}
 
 			armedCompletionTimers := pendingCompletionTimers()
@@ -847,7 +832,7 @@ func TestStopTaskSettleTimersCancelsBlockedCallback(t *testing.T) {
 		f := newFakeHub()
 		f.sessions["box"] = nil
 		f.ownModels = true
-		f.settings = &Settings{Timezone: "Asia/Shanghai"}
+		f.settings = &Settings{Zone: timezone.Named("Asia/Shanghai")}
 		f.mu.Lock()
 		f.hello.DoneDelayMS = 0
 		f.mu.Unlock()
@@ -858,11 +843,6 @@ func TestStopTaskSettleTimersCancelsBlockedCallback(t *testing.T) {
 			ctxErr:  make(chan error, 1),
 		}
 		s := newServiceOnOpts(t, f, nil, Options{Hub: &hubOver{Hub: f, deviceCall: bh.deviceCall}})
-		t.Cleanup(func() {
-			if q := s.fleet.q.ch; q != nil {
-				close(q)
-			}
-		})
 		ctx := context.Background()
 		todo, err := s.newTodo(ctx, "Blocked settle", "test cancel", "conv1", "", false)
 		if err != nil {

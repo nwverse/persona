@@ -1,3 +1,5 @@
+//go:build !node_shard || node_assistant
+
 package node
 
 import (
@@ -8,6 +10,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec"
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/osproc"
 )
 
@@ -29,7 +33,7 @@ func TestAssistantOverlongLineStopsTheProcess(t *testing.T) {
 		t.Fatal("no process")
 	}
 	select {
-	case <-p.exited:
+	case <-p.Exited():
 	case <-time.After(10 * time.Second):
 		t.Fatal("the process that printed an overlong line is still running")
 	}
@@ -38,9 +42,6 @@ func TestAssistantOverlongLineStopsTheProcess(t *testing.T) {
 
 // The same for the Codex app-server: an overlong line stops its process, which the exit goroutine then cleans up.
 func TestCodexOverlongLineStopsTheProcess(t *testing.T) {
-	old := codexLineMax
-	codexLineMax = 128 * 1024 // above the scanner's 64 KiB first buffer, which also caps a line
-	t.Cleanup(func() { codexLineMax = old })
 	if _, err := exec.LookPath("sleep"); err != nil {
 		t.Skip("no sleep")
 	}
@@ -49,21 +50,21 @@ func TestCodexOverlongLineStopsTheProcess(t *testing.T) {
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
-	exited := make(chan struct{})
-	go func() { _ = cmd.Wait(); close(exited) }()
 	t.Cleanup(func() { _ = cmd.Process.Kill() })
 	inR, inW := io.Pipe()
 	defer inW.Close()
 	go func() { _, _ = io.Copy(io.Discard, inR) }()
-	p := &assistantProc{agent: "codex", launcher: "cx_test", cmd: cmd, stdin: inW, exited: exited}
-	c := &codexConn{n: codexTestNode(t), p: p, key: "proc-test"}
+	p := testProc(agentexec.ProcessStart{Agent: "codex", Launcher: "cx_test", Cmd: cmd, Stdin: inW})
+	p.WatchedOn(nil, nil, false)
+	go func() { _ = cmd.Wait(); p.Ended(); p.ExitHandled() }()
+	n, c := codexTestNode(t), nodeassistant.NewCodexConn(p, agentexec.CodexLink{Key: "proc-test"}, nil, nil, nil)
 	done := make(chan struct{})
 	go func() {
-		c.read(strings.NewReader("{" + strings.Repeat("a", 256*1024) + "}\n"))
+		n.readCodexWithLimit(c, strings.NewReader("{"+strings.Repeat("a", 256*1024)+"}\n"), 128*1024)
 		close(done)
 	}()
 	select {
-	case <-exited:
+	case <-p.Exited():
 	case <-time.After(10 * time.Second):
 		t.Fatal("the app-server that printed an overlong line is still running")
 	}

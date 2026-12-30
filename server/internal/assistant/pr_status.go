@@ -1,100 +1,29 @@
 package assistant
 
 import (
-	"bytes"
 	"cmp"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
+	taskview "github.com/nwverse/persona/server/internal/assistant/task/projection"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/deliveryverify"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
+	"github.com/nwverse/persona/server/internal/assistant/inboxcontext"
 	"github.com/nwverse/persona/server/internal/assistant/prfacts"
+	"github.com/nwverse/persona/server/internal/assistant/prwait"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
-	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
+	"github.com/nwverse/persona/server/internal/assistant/task/records"
+	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
-	"github.com/nwverse/persona/server/internal/taskworkspace"
 )
 
-// TodoPRStatus keeps forge observations beside the existing stage/delivery. A ready,
-// open PR with no working Agent is a view of that state, not another task lifecycle.
-type TodoPRStatus struct {
-	URL                string     `json:"url"`
-	Title              string     `json:"title,omitempty"`
-	HeadOID            string     `json:"head_oid,omitempty"`
-	BaseOID            string     `json:"base_oid,omitempty"`
-	State              string     `json:"state"`
-	Draft              bool       `json:"draft"`
-	Own                bool       `json:"own,omitempty"`
-	Review             string     `json:"review"`
-	ChangesRequestedAt *time.Time `json:"changes_requested_at,omitempty"`
-	MergedAt           *time.Time `json:"merged_at,omitempty"` // see datedMerge; absent on merges observed before it was kept
-	Checks             string     `json:"checks"`
-	Conflicts          bool       `json:"conflicts"`
-	CheckedAt          time.Time  `json:"checked_at"`
-
-	terminalAt          time.Time                 // forge time for a merge or close, when known
-	mergeProof          *taskworkspace.MergeProof // kept on matching workspace operations, outside stage facts
-	currentHeadReviewed *bool                     // nil when the provider did not verify current-head review facts
-	submittedReview     prSubmittedReview         // consumed by the park in the same pass, separate from the stage's review summary
-	actionableReview    prActionableReview        // current-head changes_requested for opt-in Agent routing
-	failingCheck        prFailingCheck            // current-head failing CI summary for opt-in Agent routing
-}
-
-// datedMerge dates p's merge against previous saved facts (prfacts.DatedMerge).
-func (p TodoPRStatus) datedMerge(previous *TodoPRStatus) TodoPRStatus {
-	var prevState string
-	var prevMerged *time.Time
-	if previous != nil {
-		prevState, prevMerged = previous.State, previous.MergedAt
-	}
-	p.MergedAt = prfacts.DatedMerge(p.State, p.MergedAt, p.terminalAt, p.CheckedAt, prevState, prevMerged)
-	return p
-}
-
-func (p TodoPRStatus) sameRuntimeFacts(o TodoPRStatus) bool {
-	return p.State == o.State && p.HeadOID == o.HeadOID && p.Draft == o.Draft &&
-		p.Checks == o.Checks && p.Review == o.Review && p.Conflicts == o.Conflicts
-}
-
-// sameListedFacts reports whether p shows what o shows in the to-do list, whenever each was checked.
-func (p TodoPRStatus) sameListedFacts(o TodoPRStatus) bool {
-	p.CheckedAt = o.CheckedAt
-	a, errA := json.Marshal(p)
-	b, errB := json.Marshal(o)
-	return errA == nil && errB == nil && bytes.Equal(a, b)
-}
-
-type prSubmittedReview struct {
-	State       string    `json:"state,omitempty"`
-	ID          int64     `json:"id"`
-	SubmittedAt time.Time `json:"submitted_at"`
-}
-
-type prActionableReview struct {
-	ID          int64
-	Author      string
-	State       string
-	Body        string
-	URL         string
-	SubmittedAt time.Time
-}
-
-type prFailingCheck struct {
-	ID         int64
-	Name       string
-	Conclusion string
-	URL        string
-	Summary    string
-	Count      int
-	Digest     string
-}
-
 type prStatusForge interface {
-	PRStatus(context.Context, string, int) (TodoPRStatus, error)
+	PRStatus(context.Context, string, int) (stages.TodoPRStatus, error)
 }
 
 // prFeedback is an observation for the routing pass. It stays out of persisted PR status and park evidence.
@@ -172,25 +101,25 @@ func (g githubForge) checkPRFeedbackSource(ctx context.Context, path, head strin
 	return nil
 }
 
-func (g githubForge) PRStatus(ctx context.Context, repo string, number int) (TodoPRStatus, error) {
+func (g githubForge) PRStatus(ctx context.Context, repo string, number int) (stages.TodoPRStatus, error) {
 	return g.readPRStatus(ctx, repo, number, nil)
 }
 
-func (g githubForge) readPRStatus(ctx context.Context, repo string, number int, feedback *prFeedback) (TodoPRStatus, error) {
-	got, fb, err := prfacts.ReadGitHubPRStatus(ctx, g.get, repo, number, feedback != nil)
+func (g githubForge) readPRStatus(ctx context.Context, repo string, number int, feedback *prFeedback) (stages.TodoPRStatus, error) {
+	got, fb, branch, err := prfacts.ReadTaskPR(ctx, g.get, repo, number, feedback != nil)
 	if err != nil {
-		return TodoPRStatus{}, err
+		return stages.TodoPRStatus{}, err
 	}
 	sr, ar, fc := got.SubmittedReview(), got.ActionableReview(), got.FailingCheck()
-	out := TodoPRStatus{
+	out := stages.TodoPRStatus{
 		Title: got.Title(), HeadOID: got.HeadOID(), BaseOID: got.BaseOID(),
-		State: got.State(), Draft: got.Draft(), Own: got.Own(),
+		Mergeable: got.Mergeable(), State: got.State(), Draft: got.Draft(), Own: got.Own(),
 		Review: got.Review(), ChangesRequestedAt: got.ChangesRequestedAt(), MergedAt: got.MergedAt(),
 		Checks: got.Checks(), Conflicts: got.Conflicts(),
-		terminalAt: got.TerminalAt(), mergeProof: got.MergeProof(), currentHeadReviewed: got.CurrentHeadReviewed(),
-		submittedReview:  prSubmittedReview{ID: sr.ID(), SubmittedAt: sr.SubmittedAt(), State: sr.State()},
-		actionableReview: prActionableReview{ID: ar.ID(), Author: ar.Author(), State: ar.State(), Body: ar.Body(), URL: ar.URL(), SubmittedAt: ar.SubmittedAt()},
-		failingCheck:     prFailingCheck{ID: fc.ID(), Name: fc.Name(), Conclusion: fc.Conclusion(), URL: fc.URL(), Summary: fc.Summary(), Count: fc.Count(), Digest: fc.Digest()},
+		TerminalAt: got.TerminalAt(), MergeProof: got.MergeProof(), CurrentHeadReviewed: got.CurrentHeadReviewed(),
+		SubmittedReview:  stages.PrSubmittedReview{ID: sr.ID(), SubmittedAt: sr.SubmittedAt(), State: sr.State()},
+		ActionableReview: stages.PrActionableReview{ID: ar.ID(), Author: ar.Author(), State: ar.State(), Body: ar.Body(), URL: ar.URL(), SubmittedAt: ar.SubmittedAt()},
+		FailingCheck:     stages.PrFailingCheck{Branch: branch, ID: fc.ID(), Name: fc.Name(), Conclusion: fc.Conclusion(), URL: fc.URL(), Summary: fc.Summary(), Count: fc.Count(), Digest: fc.Digest()},
 	}
 	if feedback != nil && fb.PullPath() != "" {
 		res := prFeedback{
@@ -207,7 +136,7 @@ func (g githubForge) readPRStatus(ctx context.Context, repo string, number int, 
 	return out, nil
 }
 
-// prsPolled bounds how many of a task's earlier PRs the poll reads besides its current one, newest first.
+// prsPolled bounds the earlier PRs per task, including the rotating slot.
 const prsPolled = 4
 
 // polledPRs retains the current PR and bounded earlier sample (#7935), then includes a typed wait's source if needed.
@@ -224,30 +153,30 @@ func todoParking(t Todo) *TaskReview {
 }
 
 func polledPRsExcept(t Todo, excluded map[string]bool) []string {
+	return observedPRsExcept(t, excluded, 0)
+}
+
+// Criterion-only reference PRs are updated by Inbox events, outside this delivery sample.
+func observedPRsExcept(t Todo, excluded map[string]bool, round uint64) []string {
 	var out []string
 	if t.PRURL != "" && !excluded[normalizePRKey(t.PRURL)] {
 		out = append(out, t.PRURL)
 	}
-	known := map[string]TodoPRStatus{}
+	known := map[string]stages.TodoPRStatus{}
 	for _, f := range t.OtherPRs {
 		known[f.URL] = f
 	}
-	limit := len(out) + prsPolled
-	for i := len(t.PRs) - 1; i >= 0 && len(out) < limit; i-- {
-		u := t.PRs[i]
+	earlier := prfacts.PollHistory(t.PRs, prsPolled, round, func(u string) bool {
 		if u == t.PRURL || excluded[normalizePRKey(u)] || !ciPRURL.MatchString(u) && !otherReviewCandidate(u) {
-			continue
+			return false
 		}
 		if f, ok := known[u]; ok && (f.State == "merged" || f.State == "closed") {
-			// A reopened concern gets one fresh look at the terminal delivery PRs that made its previous
-			// generation ready. Once that look records a newer observation, the usual terminal skip resumes.
-			reopened := t.isConcern() && t.ReopenedAt != nil && f.CheckedAt.Before(*t.ReopenedAt)
-			if !reopened {
-				continue
-			}
+			// A reopened concern gets one fresh look at its previous generation's terminal PRs.
+			return t.isConcern() && t.ReopenedAt != nil && f.CheckedAt.Before(*t.ReopenedAt)
 		}
-		out = append(out, u)
-	}
+		return true
+	})
+	out = append(out, earlier...)
 	if r := todoParking(t); r != nil && r.Evidence != nil {
 		for i := len(t.PRs) - 1; i >= 0; i-- {
 			u := t.PRs[i]
@@ -268,14 +197,8 @@ func polledPRsExcept(t Todo, excluded map[string]bool) []string {
 	return out
 }
 
-// observedPRsExcept keeps the delivery sample unchanged. Criterion-only reference PRs are updated by Inbox events,
-// not by a background poll; adding them here would spend GitHub API reads without a new event.
-func observedPRsExcept(t Todo, excluded map[string]bool) []string {
-	return polledPRsExcept(t, excluded)
-}
-
 // prFacts are t's last observed facts for PR url: its current PR's, or an earlier one's.
-func prFacts(t Todo, url string) *TodoPRStatus {
+func prFacts(t Todo, url string) *stages.TodoPRStatus {
 	if url == t.PRURL {
 		if t.PRStatus != nil && t.PRStatus.URL == url {
 			return t.PRStatus
@@ -294,6 +217,7 @@ func prFacts(t Todo, url string) *TodoPRStatus {
 // snapshot, and failures leave the last observation to expire rather than invent success.
 // A review request on another host is polled through its code host (code_host.go) for any facts the host supplies.
 func (s *Service) sweepPRStatuses(ctx context.Context, now time.Time) {
+	s.resetFailedPRSeenOnAuthRecovery(ctx)
 	f, github := s.forge().(prStatusForge)
 	if s.ensureTodosLoaded(ctx) != nil {
 		return
@@ -311,6 +235,8 @@ func (s *Service) sweepPRStatuses(ctx context.Context, now time.Time) {
 		}
 	}
 	s.todos.mu.RUnlock()
+	// Rotate once per recheck window, even if the previous read failed.
+	round := uint64(now.Unix()) / uint64(deployRecheck/time.Second)
 	for _, t := range tasks {
 		if t.Cancelled() {
 			continue
@@ -330,7 +256,7 @@ func (s *Service) sweepPRStatuses(ctx context.Context, now time.Time) {
 		held := todoParking(t)
 		source := externalParkPRURL(held)
 		prCtx := s.withTaskRepoMachine(ctx, t.ID)
-		for _, url := range observedPRsExcept(t, excluded) {
+		for _, url := range observedPRsExcept(t, excluded, round) {
 			m := ciPRURL.FindStringSubmatch(url)
 			if m != nil && !github {
 				continue
@@ -376,7 +302,7 @@ func (s *Service) sweepPRStatuses(ctx context.Context, now time.Time) {
 			last.statusPR, last.statusAt = url, now
 			p.seen[key] = last // failures are attempts too, not fresh evidence
 			p.mu.Unlock()
-			var status TodoPRStatus
+			var status stages.TodoPRStatus
 			var feedback prFeedback
 			g, canReadFeedback := f.(githubForge)
 			var err error
@@ -404,6 +330,11 @@ func (s *Service) sweepPRStatuses(ctx context.Context, now time.Time) {
 			if err := s.applyPRStatus(ctx, t, status); err != nil {
 				s.logf("task %s: keep PR status: %v", t.ID, err)
 				continue
+			}
+			if report := todoDeliveryVerification(t); deliveryverify.HasPRReadFailure(report) || deliveryverify.HasMissingGate(report) {
+				if cur, ok := s.todoNow(t.ID); ok && cur.DoneAt == nil && cur.Supervision != nil {
+					reviewDeliveryEvidence(ctx, s, cur, true)
+				}
 			}
 			if feedback.pullPath != "" {
 				if err := s.routePRFeedback(ctx, t.ID, status, g, feedback); err != nil {
@@ -488,7 +419,7 @@ func (s *Service) finalPRLook(ctx context.Context, f prStatusForge, github bool,
 		}
 		p.seen[key] = prSeen{statusPR: url, statusAt: now}
 		p.mu.Unlock()
-		var status TodoPRStatus
+		var status stages.TodoPRStatus
 		if other != nil {
 			status, err = otherPRStatus(prCtx, other, url)
 		} else {
@@ -507,54 +438,14 @@ func (s *Service) finalPRLook(ctx context.Context, f prStatusForge, github bool,
 }
 
 // keepClosedTodoPRFacts persists only observed PR facts for closed task t without claims, signals, or state changes.
-func (s *Service) keepClosedTodoPRFacts(ctx context.Context, t Todo, status TodoPRStatus) error {
+func (s *Service) keepClosedTodoPRFacts(ctx context.Context, t Todo, status stages.TodoPRStatus) error {
 	if excluded, err := s.stagePRExclusions(ctx, t.ID); err != nil || excluded[normalizePRKey(status.URL)] {
 		return nil
 	}
-	b := &s.reports
-	b.stageWriting.Lock()
-	defer b.stageWriting.Unlock()
-	b.mu.Lock()
-	if !s.loadStagesLocked(ctx) {
-		b.mu.Unlock()
-		return fmt.Errorf("stages could not be read")
-	}
-	cur := b.stages[t.ID]
-	var previous *TodoPRStatus
-	switch {
-	case cur.PR == status.URL:
-		previous = cur.PRStatus
-	case slices.Contains(cur.PRs, status.URL):
-		if f, ok := cur.EarlierPRStatus[status.URL]; ok {
-			previous = &f
-		}
-	default:
-		b.mu.Unlock()
-		return nil
-	}
-	if previous != nil && (status.CheckedAt.Before(previous.CheckedAt) || previous.State == "merged" && status.State != "merged") {
-		b.mu.Unlock()
-		return nil
-	}
-	status = status.datedMerge(previous)
-	if cur.PR == status.URL {
-		cur.PRStatus = &status
-	} else {
-		facts := make(map[string]TodoPRStatus, len(cur.EarlierPRStatus)+1)
-		for u, f := range cur.EarlierPRStatus {
-			facts[u] = f
-		}
-		facts[status.URL] = status
-		cur.EarlierPRStatus = facts
-	}
-	if err := s.keepTodoStageLocked(ctx, t.ID, cur); err != nil {
-		b.mu.Unlock()
-		return err
-	}
-	b.mu.Unlock()
-	s.publishRuntimeStage(t.ID, cur)
-	s.todosChanged(ctx)
-	return nil
+	return s.stages().ObserveClosed(ctx, t.ID, status, func(st stages.TodoStage) {
+		s.publishRuntimeStage(t.ID, st)
+		s.todosChanged(ctx)
+	})
 }
 
 // stagePRExclusions lets saved link roles and removal receipts override old stage records when applying or routing PR facts.
@@ -573,7 +464,7 @@ func (s *Service) stagePRDelivers(ctx context.Context, id, url string) bool {
 }
 func (s *Service) stageDelivery(ctx context.Context, id, url string) (bool, error) {
 	excluded, err := s.stagePRExclusions(ctx, id)
-	return err == nil && !excluded[normalizePRKey(url)] && s.stageFollows(id, url), err
+	return err == nil && !excluded[normalizePRKey(url)] && s.stages().Follows(id, url), err
 }
 
 func prConflictSignal(todoID, url, head string) superviseSignal {
@@ -581,7 +472,7 @@ func prConflictSignal(todoID, url, head string) superviseSignal {
 		Detail: fmt.Sprintf("PR %s at head %s is open and has merge conflicts.", url, head)}
 }
 
-func (s *Service) applyExternalParkOnlyPRStatus(ctx context.Context, current Todo, held *TaskReview, status TodoPRStatus) error {
+func (s *Service) applyExternalParkOnlyPRStatus(ctx context.Context, current Todo, held *TaskReview, status stages.TodoPRStatus) error {
 	if !externalParkAcceptsStatus(current, held, status) {
 		return nil
 	}
@@ -591,13 +482,13 @@ func (s *Service) applyExternalParkOnlyPRStatus(ctx context.Context, current Tod
 	if st == nil {
 		return s.applyPRStatusClaim(ctx, claim)
 	}
-	if err := st.PutSetting(ctx, claim.key(), claim); err != nil {
+	if err := s.tasks.turns.judging.Gated(st).PutSetting(ctx, claim.key(), claim); err != nil {
 		return err
 	}
 	return s.completePRStatusClaim(ctx, claim.key())
 }
 
-func (s *Service) applyPRStatus(ctx context.Context, t Todo, status TodoPRStatus) error {
+func (s *Service) applyPRStatus(ctx context.Context, t Todo, status stages.TodoPRStatus) error {
 	s.observeWorkspaceMerge(ctx, t.ID, status)
 	// The wait belongs to the snapshot taken before the forge request, not a park created while it was in flight.
 	held := todoParking(t)
@@ -622,7 +513,7 @@ func (s *Service) applyPRStatus(ctx context.Context, t Todo, status TodoPRStatus
 		return err
 	}
 	in, roleErr := s.runtimeInputs(ctx, current.ID)
-	if in.excluded[normalizePRKey(status.URL)] || roleErr != nil && isExternalParkPR ||
+	if in.Excludes(status.URL) || roleErr != nil && isExternalParkPR ||
 		current.PRURL != status.URL && !slices.Contains(current.PRs, status.URL) {
 		if isExternalParkPR {
 			if err := s.applyExternalParkOnlyPRStatus(ctx, current, held, status); err != nil {
@@ -636,68 +527,43 @@ func (s *Service) applyPRStatus(ctx context.Context, t Todo, status TodoPRStatus
 	}
 	t = current
 	claim := s.newPRStatusClaim(t, status, held)
-	// The stage's PRs are checked under the stage lock first (below): an observation of a PR an Agent reply replaced
-	// while the request was in flight changes nothing, neither the facts nor the supervision.
-	b := &s.reports
-	b.stageWriting.Lock()
-	b.mu.Lock()
-	if !s.loadStagesLocked(ctx) {
-		b.mu.Unlock()
-		b.stageWriting.Unlock()
-		return fmt.Errorf("stages could not be read")
+	// Save the forwarding plan with the observation, before Inbox can archive it.
+	claim.InboxCI = status.Own && status.Checks == "failure" && s.inboxTodoForwardOn(ctx)
+	settle := &in
+	if roleErr != nil {
+		settle = nil
 	}
-	cur := b.stages[t.ID]
-	var previous *TodoPRStatus
-	if cur.PR == status.URL {
-		previous = cur.PRStatus
-	} else if f, ok := cur.EarlierPRStatus[status.URL]; ok {
-		previous = &f
-	}
-	if previous != nil && (status.CheckedAt.Before(previous.CheckedAt) || previous.State == "merged" && status.State != "merged") {
-		b.mu.Unlock()
-		b.stageWriting.Unlock()
-		return nil // an older response must not replace newer facts or resolve a wait
-	}
-	if previous != nil && previous.CheckedAt.Equal(status.CheckedAt) && status.sameRuntimeFacts(*previous) {
-		var err error
-		changed := roleErr == nil && cur.hasTaskRuntime() && cur.refreshRuntimeFromProviders(status.CheckedAt, in, "")
-		if changed {
-			err = s.keepTodoStageLocked(ctx, t.ID, cur)
-		}
-		b.mu.Unlock()
-		if changed && err == nil {
-			s.publishRuntimeStage(t.ID, cur)
+	// The ledger checks the stage's PRs first: an observation of a PR an Agent reply replaced while the request was in
+	// flight changes nothing, neither the facts nor the supervision.
+	st, seen, err := s.stages().ObservePR(ctx, t.ID, status, settle, func(status stages.TodoPRStatus, previous *stages.TodoPRStatus) (map[string]any, error) {
+		claim.Status, claim.Previous = status, previous
+		// A legacy PR-stage hold may first be observed when its source is already terminal.
+		claim.LegacyHold = previous == nil && (t.Delivery != nil && t.Delivery.State == stages.DeliveryPR ||
+			t.Stage == "review" || t.Stage == "merge" && len(t.PRs) > 0)
+		return s.prStatusClaimSettings(claim)
+	}, func(st stages.TodoStage, seen stages.Observed) {
+		s.publishRuntimeStage(t.ID, st)
+		if seen.Settled() {
 			s.todosChanged(ctx)
+			return
 		}
-		b.stageWriting.Unlock()
-		if err != nil || s.store() == nil {
-			return err
+		// Keep title writes in observation order, even if two polls for the same PR finish together.
+		if db, ok := s.store().(todoPRLinkTitleStore); ok && roleErr == nil && status.Title != "" {
+			if err := db.SetTodoPRLinkTitle(ctx, t.ID, triageNormalizePRURL(status.URL), status.Title); err != nil {
+				// A link metadata error can retry on the next poll without delaying delivery or supervision.
+				s.logf("task %s: save PR link title: %v", t.ID, err)
+			}
 		}
-		return s.completePRStatusClaim(ctx, claim.key()) // preserve the observation's original transition evidence
+	})
+	if err != nil {
+		return err
 	}
-	status = status.datedMerge(previous)
-	if previous != nil {
-		cp := *previous
-		claim.Previous = &cp
-	}
-	// A legacy PR-stage hold may first be observed when its source is already terminal.
-	claim.LegacyHold = previous == nil && (t.Delivery != nil && t.Delivery.State == deliveryPR ||
-		t.Stage == "review" || t.Stage == "merge" && len(t.PRs) > 0)
 	switch {
-	case cur.PR == status.URL:
-		cur.PRStatus = &status
-	case slices.Contains(cur.PRs, status.URL):
-		facts := make(map[string]TodoPRStatus, len(cur.EarlierPRStatus)+1)
-		for u, f := range cur.EarlierPRStatus {
-			facts[u] = f
-		}
-		facts[status.URL] = status
-		cur.EarlierPRStatus = facts
-	default:
-		b.mu.Unlock()
-		b.stageWriting.Unlock()
+	case seen.Stale():
+		return nil // an older response must not replace newer facts or resolve a wait
+	case seen.Replaced():
 		if isExternalParkPR {
-			if err := s.applyExternalParkOnlyPRStatus(ctx, current, held, status); err != nil {
+			if err := s.applyExternalParkOnlyPRStatus(ctx, current, held, claim.Status); err != nil {
 				return err
 			}
 		}
@@ -705,38 +571,21 @@ func (s *Service) applyPRStatus(ctx context.Context, t Todo, status TodoPRStatus
 			reconcileTerminalBlockers()
 		}
 		return nil // a new Agent reply replaced the PR while the request was in flight
-	}
-	if roleErr == nil {
-		cur.noteMergeTrainObservation(status, previous, time.Now().UTC())
-		if cur.hasTaskRuntime() {
-			var changedPR string
-			if previous == nil || !status.sameRuntimeFacts(*previous) {
-				changedPR = status.URL
-			}
-			cur.refreshRuntimeFromProviders(status.CheckedAt, in, changedPR)
+	case seen.Same():
+		if seen.Settled() {
+			s.syncTaskRuntimeWork(ctx, t.ID, st)
 		}
+		if s.store() == nil {
+			return nil
+		}
+		return s.completePRStatusClaim(ctx, claim.key()) // preserve the observation's original transition evidence
 	}
-	if err := s.keepTodoStageWithClaimLocked(ctx, t.ID, cur, &claim); err != nil {
-		b.mu.Unlock()
-		b.stageWriting.Unlock()
-		return err
-	}
-	b.mu.Unlock()
-	s.publishRuntimeStage(t.ID, cur)
 	if roleErr != nil {
-		b.stageWriting.Unlock()
 		// The observation can be reused after storage recovers. Role-dependent effects wait for the binding read.
 		s.logf("task %s: kept PR observation while repository links are unavailable: %v", t.ID, roleErr)
 		return nil
 	}
-	// Keep title writes in observation order, even if two polls for the same PR finish together.
-	if st, ok := s.store().(todoPRLinkTitleStore); ok && status.Title != "" {
-		if err := st.SetTodoPRLinkTitle(ctx, t.ID, triageNormalizePRURL(status.URL), status.Title); err != nil {
-			// A link metadata error can retry on the next poll without delaying delivery or supervision.
-			s.logf("task %s: save PR link title: %v", t.ID, err)
-		}
-	}
-	b.stageWriting.Unlock()
+	s.syncTaskRuntimeWork(ctx, t.ID, st)
 	s.refreshTodoFreshness(ctx, t.ID)
 	if s.store() == nil {
 		return s.applyPRStatusClaim(ctx, claim)
@@ -772,7 +621,7 @@ func (s *Service) applyPRStatusClaim(ctx context.Context, claim prStatusClaim) e
 	}
 	if !claim.ExternalOnly {
 		f := prFacts(t, status.URL)
-		if f == nil || !f.sameRuntimeFacts(status) || !s.stageFollows(t.ID, status.URL) || excluded[normalizePRKey(status.URL)] {
+		if f == nil || !f.SameRuntimeFacts(status) || !f.FailureEpisodeAt.Equal(status.FailureEpisodeAt) || !s.stages().Follows(t.ID, status.URL) || excluded[normalizePRKey(status.URL)] {
 			if terminal {
 				return reconcileTerminalBlockers()
 			}
@@ -783,20 +632,31 @@ func (s *Service) applyPRStatusClaim(ctx context.Context, claim prStatusClaim) e
 	// status claim retries ingestion failures instead of losing the event.
 	parkedRoute := parkedPREvent(todoParking(t), status) && parkedPREvent(held, status) &&
 		todoParking(t).At.Equal(held.At)
-	if !parkedRoute && !claim.ExternalOnly {
+	if !claim.ExternalOnly && (!parkedRoute || status.Mergeable) {
 		if err := s.publishReviewConflict(ctx, t.ID, status); err != nil {
 			return err
 		}
 	}
-	inboxConflict := !parkedRoute && s.inboxTodoForwardOn(ctx) && reviewConflictPublishable(status)
+	inboxConflict := !parkedRoute && s.inboxTodoForwardOn(ctx) && inboxcontext.ReviewConflictPublishable(status.Own, status.State, status.Conflicts, status.HeadOID, status.BaseOID)
 	eventStatus := status
+	if prev := claim.Previous; !claim.ExternalOnly && prev != nil && prev.Own && prev.Checks == "failure" && (status.State != "open" || status.HeadOID != prev.HeadOID || status.Checks != "failure") {
+		if err := s.leaveInboxFailure(ctx, status); err != nil {
+			return err
+		}
+	}
+	if !claim.ExternalOnly && status.Own && status.State == "open" && status.HeadOID != "" && status.Checks == "failure" && inboxFilesCI(status.URL) {
+		if err := s.forwardInboxFailure(ctx, t, held, status, claim.Previous, claim.InboxCI || s.inboxTodoForwardOn(ctx)); err != nil {
+			return err
+		}
+		eventStatus.Checks = "" // The Inbox claim owns the handoff, including direct mode.
+	}
 	if inboxConflict {
 		eventStatus.Conflicts = false // Inbox owns this wake; retain the actual observed facts.
 	}
 	s.discardStalePRFeedback(ctx, t.ID, claim.Previous, status)
 	// A recheck that found the same facts, only later, leaves the to-do list and its cached copies as they were (#36284):
 	// they show the earlier checked_at until the next change.
-	if claim.Previous == nil || !claim.Previous.sameListedFacts(status) {
+	if claim.Previous == nil || !claim.Previous.SameListedFacts(status) {
 		defer s.todosChanged(ctx)
 	}
 
@@ -842,7 +702,7 @@ func (s *Service) applyPRStatusClaim(ctx context.Context, claim prStatusClaim) e
 			wake(superviseSignal{Todo: t.ID, Kind: sigDraftPR, PRURL: status.URL, Key: status.URL + "@" + status.HeadOID})
 		}
 		if t.Supervision != nil && (parkedPREvent(held, status) || s.prEventsRouteToAgentOn(ctx)) {
-			routes, err = s.routePREvents(ctx, t, todoStage{PR: t.PRURL, PRs: t.PRs}, held, eventStatus)
+			routes, err = s.routePREvents(ctx, t, stages.TodoStage{PR: t.PRURL, PRs: t.PRs}, held, eventStatus)
 			if err != nil {
 				return err
 			}
@@ -876,7 +736,7 @@ func (s *Service) applyPRStatusClaim(ctx context.Context, claim prStatusClaim) e
 					return false
 				}
 				now, ok := s.todoNow(t.ID)
-				if !ok || now.DoneAt != nil || now.PRURL != status.URL && !slices.Contains(now.PRs, status.URL) || !s.stageFollows(t.ID, status.URL) {
+				if !ok || now.DoneAt != nil || now.PRURL != status.URL && !slices.Contains(now.PRs, status.URL) || !s.stages().Follows(t.ID, status.URL) {
 					return false
 				}
 				f := prFacts(now, status.URL)
@@ -920,7 +780,7 @@ func (s *Service) applyPRStatusClaim(ctx context.Context, claim prStatusClaim) e
 			}
 		}
 	}
-	if terminal && t.PRURL != "" && stageIndex(t.Stage) < stageIndex("merge") && len(prerequisiteMergedPRsExcept(t, bound, excluded)) > 0 {
+	if terminal && t.PRURL != "" && taskview.StageIndex(t.Stage) < taskview.StageIndex("merge") && len(prerequisiteMergedPRsExcept(t, bound, excluded)) > 0 {
 		s.setTaskStageOn(ctx, t.ID, "merge", "", "", false, t.PRURL)
 	}
 	if terminal {
@@ -949,28 +809,11 @@ func (s *Service) applyPRStatusClaim(ctx context.Context, claim prStatusClaim) e
 
 // parkReviewChangeRequested dates an active current-head review, not the poll, against this typed wait. Ambiguous
 // same-second provider times stay parked rather than attributing a possibly pre-park review to a newer wait.
-func parkReviewChangeRequested(r *TaskReview, status TodoPRStatus) bool {
+func parkReviewChangeRequested(r *TaskReview, status stages.TodoPRStatus) bool {
 	return r != nil && !r.At.IsZero() && r.Evidence != nil && parkWaitsOnPR(r, status.URL) &&
 		status.State == "open" && status.HeadOID != "" && status.Review == "changes_requested" &&
 		status.ChangesRequestedAt != nil && status.ChangesRequestedAt.After(r.At) &&
 		!status.CheckedAt.IsZero() && !status.ChangesRequestedAt.After(status.CheckedAt)
-}
-
-// stagePR is the PR task id's stage holds now ("" when none).
-func (s *Service) stagePR(id string) string {
-	b := &s.reports
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.stages[id].PR
-}
-
-// stageFollows says whether task id's stage still follows the PR at url: its current PR or an earlier one.
-func (s *Service) stageFollows(id, url string) bool {
-	b := &s.reports
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	st := b.stages[id]
-	return st.PR == url || slices.Contains(st.PRs, url)
 }
 
 // parkPRsResolved matches a terminal observation to the current wait under the supervision write lock.
@@ -1001,56 +844,27 @@ func parkPRsResolved(t Todo, r *TaskReview, observed string, excluded map[string
 	return parkWaitsOnPR(r, terminal...)
 }
 
-// parkWaitsOnPR uses the exact source of a typed review or an automatically admitted passive PR wait.
-// Only legacy parks without evidence use prose or bare "#N"; manual external-event binding is separate.
+// parkWaitsOnPR adapts the full review's park facts to the pure PR-wait rule.
 func parkWaitsOnPR(r *TaskReview, urls ...string) bool {
-	if r == nil || r.WaitingOn != parkExternalEvent && r.WaitingOn != parkSomeoneElse {
+	if r == nil {
 		return false
 	}
-	if e := r.Evidence; e != nil {
-		if externalParkPRURL(r) != "" {
-			return false // independent exact PR subscription
-		}
-		review := e.Kind == "merge_review" && e.Ready && r.WaitingOn == parkSomeoneElse
-		automatic := r.Automatic != nil && e.Kind == "external_event" && r.WaitingOn == parkExternalEvent
-		if !review && !automatic {
-			return false
-		}
-		source := taskapp.PRObjectURL(e.URL)
-		if source == "" || ciPRURL.FindString(source) != source && !repository.OtherReviewLink(source) { // the PR itself (#24499); other hosts: code_host.go
-			return false
-		}
-		return slices.ContainsFunc(urls, func(u string) bool { return triageNormalizePRURL(u) == source })
+	var evidence *prwait.ParkEvidence
+	if r.Evidence != nil {
+		evidence = prwait.NewParkEvidence(r.Evidence.Kind, r.Evidence.URL, r.Evidence.Ready)
 	}
-	reason := strings.ToLower(r.Reason)
-	links, refs := ciPRURL.FindAllStringSubmatch(reason, -1), prBareRef.FindAllStringSubmatch(reason, -1)
-	for _, url := range urls {
-		m := ciPRURL.FindStringSubmatch(url)
-		if m == nil {
-			continue
-		}
-		for _, link := range links {
-			if strings.EqualFold(link[1], m[1]) && link[2] == m[2] {
-				return true
-			}
-		}
-		for _, ref := range refs {
-			if ref[1] == m[2] {
-				return true
-			}
-		}
-	}
-	return false
+	review := prwait.NewParkReview(r.WaitingOn, r.Reason, evidence, r.Automatic != nil, externalParkPRURL(r) != "")
+	return prwait.ParkWaitsOnPR(review, urls...)
 }
 
 // reviewFactsHost optionally supplies full observations, including verified ownership,
 // head, base and conflicts. State-only hosts never invent these facts.
 type reviewFactsHost interface {
-	ReviewFacts(context.Context, string) (TodoPRStatus, error)
+	ReviewFacts(context.Context, string) (stages.TodoPRStatus, error)
 }
 
 // otherPRStatus projects the provider's observation with the same review and checks defaults as the GitHub reader.
-func otherPRStatus(ctx context.Context, h codeHost, url string) (TodoPRStatus, error) {
+func otherPRStatus(ctx context.Context, h codeHost, url string) (stages.TodoPRStatus, error) {
 	cctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 	if richer, ok := h.(reviewFactsHost); ok {
@@ -1061,11 +875,38 @@ func otherPRStatus(ctx context.Context, h codeHost, url string) (TodoPRStatus, e
 		err = errReviewUnsupported
 	}
 	if err != nil {
-		return TodoPRStatus{}, fmt.Errorf("%s: %w", h.Name(), err)
+		return stages.TodoPRStatus{}, fmt.Errorf("%s: %w", h.Name(), err)
 	}
-	return TodoPRStatus{
-		State: st.State, Title: st.Title, HeadOID: st.HeadSHA, Draft: st.Draft,
+	return stages.TodoPRStatus{
+		Mergeable: strings.EqualFold(st.Mergeable, "mergeable"), State: st.State, Title: st.Title, HeadOID: st.HeadSHA, Draft: st.Draft,
 		Own: st.ViewerIsAuthor != nil && *st.ViewerIsAuthor, Conflicts: strings.EqualFold(st.Mergeable, "conflicting"),
-		Review: cmp.Or(string(st.ReviewState), "pending"), Checks: cmp.Or(string(st.CIState), "none"), terminalAt: st.TerminalAt, mergeProof: st.MergeProof,
+		Review: cmp.Or(string(st.ReviewState), "pending"), Checks: cmp.Or(string(st.CIState), "none"), TerminalAt: st.TerminalAt, MergeProof: st.MergeProof,
 	}, nil
+}
+
+// A shared PR can have newer observations on another task.
+func (s *Service) stalePRWake(ctx context.Context, it *record.InboxItem) bool {
+	if it.Connector == nil || it.Kind != "review_conflict" && it.Kind != inboxcontext.DeploymentSkipKind {
+		return false
+	}
+	url := normalizePRKey(it.Connector.URL)
+	matches := func(p stages.TodoPRStatus) bool { return normalizePRKey(p.URL) == url }
+	tasks, err := s.todos.read(records.WithHeaderOnly(records.ForLiveWork(ctx)), nil, func(t *Todo) bool {
+		return t.PRStatus != nil && matches(*t.PRStatus) || slices.ContainsFunc(t.OtherPRs, matches)
+	})
+	if err != nil {
+		return false
+	}
+	var latest inboxcontext.LatestPR
+	for _, t := range tasks {
+		if p := t.PRStatus; p != nil && matches(*p) {
+			latest.Observe(p.State, p.HeadOID, p.Mergeable, p.Conflicts, p.CheckedAt)
+		}
+		for _, p := range t.OtherPRs {
+			if matches(p) {
+				latest.Observe(p.State, p.HeadOID, p.Mergeable, p.Conflicts, p.CheckedAt)
+			}
+		}
+	}
+	return latest.Stale(ctx, s.store(), it.Kind, it.Connector.URL, string(it.Connector.HeadOID), it.UpdatedAt)
 }

@@ -69,6 +69,58 @@ func TestTurnTrackerConcurrent(t *testing.T) {
 	}
 }
 
+func TestTurnTrackerGenerationIsolationAndLateRegistration(t *testing.T) {
+	tr := newTurnTracker()
+	tr.registerGen(1, "turn-gen1")
+	tr.registerGen(2, "turn-gen2")
+
+	// Closing generation 1 settles turn-gen1 without disturbing generation 2.
+	tr.closeGeneration(1)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	if !tr.wait(ctx, "turn-gen1") {
+		t.Fatal("generation 1 turn did not settle on closeGeneration(1)")
+	}
+	if tr.quiet() {
+		t.Fatal("closeGeneration(1) prematurely settled active generation 2 turn")
+	}
+	if tr.wait(ctx, "turn-gen2") {
+		t.Fatal("generation 2 turn must still be active after closeGeneration(1)")
+	}
+
+	// Late registration for dead generation 1 settles immediately without
+	// disturbing generation 2 or wedging quiet() once generation 2 finishes.
+	tr.registerGen(1, "turn-gen1-late")
+	waitLateCtx, waitLateCancel := context.WithTimeout(context.Background(), time.Second)
+	defer waitLateCancel()
+	if !tr.wait(waitLateCtx, "turn-gen1-late") {
+		t.Fatal("late registration for closed generation 1 did not settle immediately")
+	}
+
+	tr.complete("turn-gen2")
+	if !tr.quiet() {
+		t.Fatal("turnTracker stayed non-quiet after generation 2 completed and dead generation 1 had a late registration")
+	}
+}
+
+func TestTurnTrackerGenerationReuseOfTurnID(t *testing.T) {
+	tr := newTurnTracker()
+	tr.registerGen(1, "turn-1")
+	tr.closeGeneration(1)
+
+	// A replacement app-server generation reusing the same turn ID must track
+	// an active signal rather than inheriting the closed signal from generation 1.
+	tr.registerGen(2, "turn-1")
+	if tr.quiet() {
+		t.Fatal("replacement generation reusing turn-1 must not start quiet")
+	}
+	tr.complete("turn-1")
+	if !tr.quiet() {
+		t.Fatal("replacement generation turn-1 should settle on complete")
+	}
+}
+
 func itoaTest(i int) string {
 	if i == 0 {
 		return "0"
@@ -81,4 +133,37 @@ func itoaTest(i int) string {
 		i /= 10
 	}
 	return string(b[pos:])
+}
+
+func TestDriverCloseSettlesTurnsAndRejectsLateRegistrations(t *testing.T) {
+	d, err := New(Config{Home: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := d.stateFor("active")
+	st.turnID = "running"
+	d.turns.registerGen(1, st.turnID)
+	d.turns.mu.Lock()
+	done := d.turns.signals[st.turnID].done
+	d.turns.mu.Unlock()
+	if err := d.Close(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-done:
+	default:
+		t.Error("Close returned with a pending interrupt waiter")
+	}
+	if st.turnID != "" {
+		t.Errorf("session still names turn %q after Close", st.turnID)
+	}
+	for _, gen := range []uint64{0, 1, 2} {
+		d.turns.registerGen(gen, "late")
+		if !d.turns.finished("late") || !d.turns.quiet() {
+			t.Errorf("generation %d admitted work after Close", gen)
+		}
+	}
+	if err := d.Close(); err != nil {
+		t.Fatal(err)
+	}
 }

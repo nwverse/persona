@@ -55,56 +55,13 @@ nonisolated enum TodoAskRefusal {
     }
 }
 
-/// One to-do as `GET /api/v1/todos/{id}` answers it: the row and its view, worked out over the whole list.
-nonisolated struct ViewedTodo: Equatable, Sendable {
-    var todo: TodoItem
-    var view: TodoSummary?
-}
-
-/// The To-dos redesign's routes (#10465), beside the list's (`APIClient.todos(etag:)`) and today's writes
+/// The To-dos redesign's routes (#10465), beside the list's (`APIClient.todos(etag:)`) and today's reads/writes
 /// (`TodoModels.swift`). Ids go in the path with every `/`, `?` and `#` escaped: a run's or a step's ask id carries a
 /// session's ids (`run:<machine>/<session>…`), and `APIClient.encodedPath` takes a path that has escapes as it is.
 nonisolated extension APIClient {
     /// How long a message to a to-do may take: the hub relays it for up to five minutes (its forward's deadline) while
     /// the node takes it or a new Agent starts for it, so the call waits a little longer than that.
     static let todoRelayWait: TimeInterval = 5 * 60 + 20
-
-    /// `id` escaped for one segment of a path.
-    static func todoPath(_ id: String) -> String {
-        id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed.subtracting(CharacterSet(charactersIn: "/?#"))) ?? id
-    }
-
-    private struct TodoAnswer: Decodable, Sendable {
-        var todo: TodoItem
-        /// What the closed to-do's Agent still runs (#25811); absent when nothing does, and from an older hub.
-        var stillRunning: StillRunningWork?
-
-        enum CodingKeys: String, CodingKey { case todo, stillRunning = "still_running" }
-
-        init(from decoder: Decoder) throws {
-            let c = try decoder.container(keyedBy: CodingKeys.self)
-            todo = try c.decode(TodoItem.self, forKey: .todo)
-            stillRunning = (try? c.decodeIfPresent(StillRunningWork.self, forKey: .stillRunning)).flatMap { $0 }
-        }
-    }
-
-    /// `GET /api/v1/todos/{id}`: the row as the list has it, its view included. The answer names no manager: the caller
-    /// keeps the list's stamp (it asked through the to-do's manager). `TodoNotThere` when the hub has no such route.
-    func todo(id: String) async throws -> ViewedTodo {
-        struct Answer: Decodable, Sendable {
-            var todo: TodoItem
-            var view: TodoSummary?
-            enum Outer: String, CodingKey { case todo }
-            enum Inner: String, CodingKey { case view }
-            init(from decoder: Decoder) throws {
-                let c = try decoder.container(keyedBy: Outer.self)
-                todo = try c.decode(TodoItem.self, forKey: .todo)
-                view = (try? c.nestedContainer(keyedBy: Inner.self, forKey: .todo).decodeIfPresent(TodoSummary.self, forKey: .view)) ?? nil
-            }
-        }
-        let answer = try await getDecodedOffMain("/api/v1/todos/\(Self.todoPath(id))", as: Answer.self)
-        return ViewedTodo(todo: answer.todo, view: answer.view)
-    }
 
     /// All To-dos, Today, Upcoming and each project with open to-dos, and the list's counts. Asked only while the hub
     /// lists `todo_places`; `TodoNotThere` from a hub without it.
@@ -113,26 +70,63 @@ nonisolated extension APIClient {
     /// hub's merged read that stamps each project place with its manager. A single-manager hub uses the module route,
     /// with the legacy route as its N-1 fallback; a multi-manager hub keeps the merged read.
     func todoPlaces(viaTaskWorkspaceModule: Bool = true) async throws -> TodoPlaces {
-        try await TaskRouteFallback.read(canonical: viaTaskWorkspaceModule && taskWorkspaceModule) {
+        try await TaskRouteFallback.read(canonical: viaTaskWorkspaceModule && taskWorkspaceCanonical) {
             try await getDecodedOffMain("/api/v1/modules/task-workspace/places", as: TodoPlaces.self)
         } legacy: {
             try await getDecodedOffMain("/api/v1/todos/places", as: TodoPlaces.self)
         }
     }
 
-    /// Someday (`PUT …/someday`): back on `until`, or with none on no set day. The hub answers the to-do; its `view`
-    /// comes with the next read of the list. A closed to-do is refused (409 `todo_closed`). `opID`: the list's held
-    /// write's (`TodoOutbox`), the same on every send of it.
-    func setSomeday(id: String, until: Date?, opID: UUID? = nil) async throws -> TodoItem {
+    /// Someday (`PUT …/someday`): back on `until`, or with none on no set day. Strict dual-domain Hubs keep new Someday
+    /// deferrals in the Personal To-dos module; the legacy route still accepts them on every row.
+    /// `opID`: the list's held write's (`TodoOutbox`), the same on every send of it.
+    func setSomeday(id: String, until: Date?, opID: UUID? = nil, domain: TodoDomain = .personal) async throws -> TodoItem {
         struct Body: Encodable { var until: Date? }
-        let data = try await request("PUT", "/api/v1/todos/\(Self.todoPath(id))/someday", body: Body(until: until), opID: opID)
-        return try JSON.decoder.decode(TodoAnswer.self, from: data).todo
+        guard domain == .personal
+                || taskRouteFeatures.personalTodosRoute == .legacy
+                || taskRouteFeatures.personalTodosRoute == .unknown else {
+            throw TodoDomainUnsupportedError(operation: "someday")
+        }
+        let path = Self.todoPath(id)
+        if domain == .task {
+            let data = try await request("PUT", "/api/v1/todos/\(path)/someday", body: Body(until: until), opID: opID)
+            return try checkedTodoIdentity(try JSON.decoder.decode(TodoResponse.self, from: data).todo, expected: id)
+        }
+        return try await TaskRouteFallback.personalWrite(api: self) {
+            let data = try await request("PUT", "/api/v1/modules/personal-todos/items/\(path)/someday",
+                                         body: Body(until: until), opID: opID)
+            return try decodePersonalTodoWrite(data, expected: id)
+        } legacy: {
+            let data = try await request("PUT", "/api/v1/todos/\(path)/someday", body: Body(until: until), opID: opID)
+            return try decodeLegacyTodoWrite(data, expected: id).todo
+        }
     }
 
-    /// Back from Someday (`DELETE …/someday`).
-    func clearSomeday(id: String, opID: UUID? = nil) async throws -> TodoItem {
-        let data = try await request("DELETE", "/api/v1/todos/\(Self.todoPath(id))/someday", opID: opID)
-        return try JSON.decoder.decode(TodoAnswer.self, from: data).todo
+    /// Back from Someday (`DELETE …/someday`). A Core Task can have a deferral written through the old route; the
+    /// task route clears it, and an older hub without that route falls back to the legacy twin with the same op id.
+    /// No new Core deferral is created.
+    func clearSomeday(id: String, opID: UUID? = nil, domain: TodoDomain = .personal) async throws -> TodoItem {
+        let path = Self.todoPath(id)
+        if domain == .task {
+            if taskWriteRoutes {
+                return try await TaskRouteFallback.twinWrite(canonical: true) {
+                    let data = try await request("DELETE", "/api/v1/tasks/\(path)/someday", opID: opID)
+                    return try decodeCoreTaskWrite(data, expected: id).todo
+                } legacy: {
+                    let data = try await request("DELETE", "/api/v1/todos/\(path)/someday", opID: opID)
+                    return try decodeLegacyTodoWrite(data, expected: id).todo
+                }
+            }
+            let data = try await request("DELETE", "/api/v1/todos/\(path)/someday", opID: opID)
+            return try decodeLegacyTodoWrite(data, expected: id).todo
+        }
+        return try await TaskRouteFallback.personalWrite(api: self) {
+            let data = try await request("DELETE", "/api/v1/modules/personal-todos/items/\(path)/someday", opID: opID)
+            return try decodePersonalTodoWrite(data, expected: id)
+        } legacy: {
+            let data = try await request("DELETE", "/api/v1/todos/\(path)/someday", opID: opID)
+            return try decodeLegacyTodoWrite(data, expected: id).todo
+        }
     }
 
     // The list's held writes (`TodoOutbox`), each with its op id. A tick, Someday or a delete sent again is the same
@@ -142,45 +136,28 @@ nonisolated extension APIClient {
     /// The tick (`PATCH …/todos/{id}` with `done`), which also stops the follow-ups of its Agents, or a reopen.
     /// An older hub may block up to 45 s closing a to-do with active Agent work, on its confirmation card in the main chat
     /// (`todoCloseConfirmWait`); a hub since #25875 closes it at once and says what still runs (`setTodoDoneReply`).
-    func setTodoDone(id: String, done: Bool, opID: UUID) async throws -> TodoItem {
-        try await setTodoDoneReply(id: id, done: done, opID: opID).todo
+    func setTodoDone(id: String, done: Bool, opID: UUID, domain: TodoDomain? = nil) async throws -> TodoItem {
+        try await setTodoDoneReply(id: id, done: done, opID: opID, domain: domain).todo
     }
 
-    /// `setTodoDone` with what the closed to-do's Agent still runs (#25811).
-    func setTodoDoneReply(id: String, done: Bool, opID: UUID) async throws -> TodoWriteReply {
-        struct Body: Encodable { var done: Bool }
-        let timeout: TimeInterval = done ? Self.todoCloseConfirmWait : 30
-        let data = try await request("PATCH", "/api/v1/todos/\(Self.todoPath(id))", body: Body(done: done), timeout: timeout, opID: opID)
-        let answer = try JSON.decoder.decode(TodoAnswer.self, from: data)
-        return TodoWriteReply(todo: answer.todo, stillRunning: answer.stillRunning)
+    /// `setTodoDone` with what the closed to-do's Agent still runs (#25811). Delegates to `updateTodoReply` so Task and
+    /// Personal routing, timeout handling, and write decoding stay in one shared implementation.
+    func setTodoDoneReply(id: String, done: Bool, opID: UUID, domain: TodoDomain? = nil) async throws -> TodoWriteReply {
+        try await updateTodoReply(id: id, done: done, domain: domain, opID: opID)
     }
 
-    /// `DELETE …/tasks/{id}` (legacy `/todos/{id}` on an older hub).
-    func deleteTodo(id: String, opID: UUID) async throws {
-        let path = Self.todoPath(id)
-        _ = try await TaskRouteFallback.write(canonical: taskWriteRoutes) {
-            try await request("DELETE", "/api/v1/tasks/\(path)", opID: opID)
-        } legacy: {
-            try await request("DELETE", "/api/v1/todos/\(path)", opID: opID)
-        }
+    /// `DELETE /api/v1/tasks/{id}` for a task or `/api/v1/modules/personal-todos/items/{id}` for a personal row (legacy
+    /// `/todos/{id}` on an older hub).
+    func deleteTodo(id: String, opID: UUID, domain: TodoDomain? = nil) async throws {
+        try await deleteTodo(id: id, domain: domain, opID: opID)
     }
 
     /// `POST /api/v1/todos`: a new to-do with its title and notes, named by the hub. Made in a To-dos place, its due day
     /// or moment and its project go in the same write (#10465), so a retry never leaves it outside the place.
     func createTodo(title: String, notes: String?, dueAt: Date? = nil, dueDate: String? = nil, project: String? = nil,
-                    opID: UUID) async throws -> TodoItem {
-        struct Body: Encodable {
-            var title: String
-            var notes: String?
-            var dueAt: Date?
-            var dueDate: String?
-            var project: String?
-            enum CodingKeys: String, CodingKey { case title, notes, project, dueAt = "due_at", dueDate = "due_date" }
-        }
-        let body = Body(title: title.trimmingCharacters(in: .whitespacesAndNewlines),
-                        notes: notes?.trimmingCharacters(in: .whitespacesAndNewlines), dueAt: dueAt, dueDate: dueDate, project: project)
-        let data = try await request("POST", "/api/v1/todos", body: body, opID: opID)
-        return try JSON.decoder.decode(TodoAnswer.self, from: data).todo
+                    opID: UUID, domain: TodoDomain? = nil) async throws -> TodoItem {
+        try await createTodoItem(title: title, notes: notes, dueAt: dueAt, dueDate: dueDate,
+                                 project: project, opID: opID, domain: domain)
     }
 
     /// An answer to one of a to-do's own asks (`POST …/tasks/{id}/asks/{ask}/answer`, legacy `/todos/…` on an older
@@ -189,7 +166,8 @@ nonisolated extension APIClient {
     /// answer carries the row as it reads after it, which says whether the ask still waits.
     func answerAsk(todo id: String, ask: String, _ answer: TodoAskAnswer, opID: UUID) async throws -> TodoAskAnswered {
         let suffix = "\(Self.todoPath(id))/asks/\(Self.todoPath(ask))/answer"
-        let data = try await TaskRouteFallback.write(canonical: taskWriteRoutes) {
+        let data = try await TaskRouteFallback.write(canonical: taskWriteCanonical,
+                                                     allowPreHandlerReplay: taskRouteFeatures.targetUnknown) {
             try await request("POST", "/api/v1/tasks/\(suffix)", body: answer, timeout: Self.todoRelayWait, opID: opID)
         } legacy: {
             try await request("POST", "/api/v1/todos/\(suffix)", body: answer, timeout: Self.todoRelayWait, opID: opID)
@@ -197,34 +175,17 @@ nonisolated extension APIClient {
         return try JSON.decoder.decode(TodoAskAnswered.self, from: data)
     }
 
-    /// Restore on an inactive to-do (`PUT …/restored`): activity for its status, never an edit.
+    /// Restore on an inactive to-do (`PUT …/restored`): activity for its status, never an edit. Personal rows use the
+    /// module item route; an older hub uses the legacy route, and an explicitly off module refuses without falling back.
     func restore(id: String) async throws -> TodoItem {
-        let data = try await request("PUT", "/api/v1/todos/\(Self.todoPath(id))/restored")
-        return try JSON.decoder.decode(TodoAnswer.self, from: data).todo
-    }
-
-    /// Result of `POST /api/v1/todos/{id}/criteria/review`.
-    nonisolated struct CriterionReviewResponse: Decodable, Sendable {
-        var todo: TodoItem
-        var delivery: String?
-
-        enum CodingKeys: String, CodingKey { case todo, delivery }
-    }
-
-    /// Returns one acceptance criterion for rework (`POST /api/v1/todos/{id}/criteria/review`).
-    func returnCriterion(todoID: String, criterion: String, revision: String, reason: String,
-                         opID: UUID = UUID()) async throws -> CriterionReviewResponse {
-        struct Body: Encodable {
-            var criterion: String
-            var revision: String
-            var action: String
-            var reason: String
+        let path = Self.todoPath(id)
+        return try await TaskRouteFallback.personalWrite(api: self) {
+            let data = try await request("PUT", "/api/v1/modules/personal-todos/items/\(path)/restored")
+            return try decodePersonalTodoWrite(data, expected: id)
+        } legacy: {
+            let data = try await request("PUT", "/api/v1/todos/\(path)/restored")
+            return try decodeLegacyTodoWrite(data, expected: id).todo
         }
-        let body = Body(criterion: criterion, revision: revision, action: "return",
-                        reason: HubNaming.outbound(reason, canonical: personaNaming))
-        let data = try await request("POST", "/api/v1/todos/\(Self.todoPath(todoID))/criteria/review", body: body,
-                                     timeout: Self.todoRelayWait, opID: opID)
-        return try JSON.decoder.decode(CriterionReviewResponse.self, from: data)
     }
 
     /// Tells a to-do's work something through its origin conversation (`POST …/conversations/{origin}/route`); with
@@ -241,7 +202,7 @@ nonisolated extension APIClient {
             enum CodingKeys: String, CodingKey { case text, verification, todoID = "todo_id", askedAt = "asked_at" }
         }
         struct Answer: Decodable { var item: FeedItem }
-        let body = Body(todoID: todoID, text: HubNaming.outbound(text, canonical: personaNaming),
+        let body = Body(todoID: todoID, text: text,
                         askedAt: askedAt, verification: verification ? true : nil)
         let data = try await request("POST", "/api/v1/assistant/conversations/\(Self.todoPath(conversation))/route", body: body,
                                      timeout: Self.todoRelayWait, opID: opID)

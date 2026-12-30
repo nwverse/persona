@@ -138,6 +138,8 @@ CREATE INDEX todo_decisions_card_lookup ON public.todo_decisions USING btree (to
 CREATE UNIQUE INDEX todo_decisions_pkey ON public.todo_decisions USING btree (id)
 CREATE UNIQUE INDEX todo_decisions_todo_ask_id ON public.todo_decisions USING btree (todo_id, ask_id) WHERE (ask_id <> ''::text)
 CREATE UNIQUE INDEX todo_freshness_signals_todo_id_source_kind_source_ref_key ON public.todo_freshness_signals USING btree (todo_id, source_kind, source_ref)
+CREATE UNIQUE INDEX todo_history_segments_pkey ON public.todo_history_segments USING btree (kind, entity_id, version, seq)
+CREATE UNIQUE INDEX todo_history_segments_kind_entity_id_position_key ON public.todo_history_segments USING btree (kind, entity_id, "position")
 CREATE UNIQUE INDEX todo_images_pkey ON public.todo_images USING btree (todo_id, id)
 CREATE UNIQUE INDEX todo_images_todo_id_position_key ON public.todo_images USING btree (todo_id, "position")
 CREATE UNIQUE INDEX todo_imports_pkey ON public.todo_imports USING btree (source, external_id)
@@ -163,6 +165,12 @@ CREATE UNIQUE INDEX todos_external_run_identity ON public.todos USING btree (((e
 CREATE UNIQUE INDEX todos_pkey ON public.todos USING btree (id)
 CREATE UNIQUE INDEX todos_thread ON public.todos USING btree (((thread ->> 'channel'::text)), ((thread ->> 'chat_id'::text)), ((thread ->> 'thread_id'::text))) WHERE (thread IS NOT NULL)
 CREATE UNIQUE INDEX workspace_naming_plans_pkey ON public.workspace_naming_plans USING btree (operation_id)
+O CREATE CONSTRAINT TRIGGER todo_list_seq_task_brief_todos AFTER INSERT OR DELETE OR UPDATE ON public.task_brief_todos DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION bump_todo_list_seq()
+O CREATE CONSTRAINT TRIGGER todo_list_seq_todo_blockers AFTER INSERT OR DELETE OR UPDATE ON public.todo_blockers DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION bump_todo_list_seq()
+O CREATE CONSTRAINT TRIGGER todo_list_seq_todo_category_assignments AFTER INSERT OR DELETE OR UPDATE ON public.todo_category_assignments DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION bump_todo_list_seq()
+O CREATE CONSTRAINT TRIGGER todo_list_seq_todo_repository_sets AFTER INSERT OR DELETE OR UPDATE ON public.todo_repository_sets DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION bump_todo_list_seq()
+O CREATE CONSTRAINT TRIGGER todo_list_seq_todo_supervision AFTER INSERT OR DELETE OR UPDATE ON public.todo_supervision DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION bump_todo_list_seq()
+O CREATE CONSTRAINT TRIGGER todo_list_seq_todos AFTER INSERT OR DELETE OR UPDATE ON public.todos DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION bump_todo_list_seq()
 O CREATE TRIGGER todo_blockers_legacy_pr_insert BEFORE INSERT ON public.todo_blockers FOR EACH ROW EXECUTE FUNCTION todo_blockers_legacy_pr_insert()
 O CREATE TRIGGER todo_blockers_legacy_reactivation BEFORE UPDATE OF state ON public.todo_blockers FOR EACH ROW WHEN ((new.state = 'active'::text)) EXECUTE FUNCTION todo_blockers_legacy_reactivation()
 O CREATE TRIGGER todo_recovery_intent_session BEFORE UPDATE OF machine_id, session_id ON public.todo_recovery_state FOR EACH ROW WHEN (((old.machine_id IS DISTINCT FROM new.machine_id) OR (old.session_id IS DISTINCT FROM new.session_id))) EXECUTE FUNCTION clear_moved_todo_recovery_intent()
@@ -183,8 +191,17 @@ reference agent_placements.task_id
 reference assistant_conversation_topics.todo_id
 reference assistant_custody.todo_id
 reference checkpoint_forks.parent_todo_id
+reference dispatch_wait_records.todo_id
+reference dispatch_wait_wake_outbox.todo_id
+reference interaction_prior_metadata.todo_id
 reference interactions.todo_id
 reference model_routing.todo_id
+reference overview_outline_nodes.source_todo_id
+reference project_todo_adopt_evidence.todo_id
+reference project_todo_followups.todo_id
+reference project_todo_instances.todo_id
+reference project_todo_mappings.todo_id
+reference project_todo_projections.todo_id
 reference supervised_jobs.todo_id
 reference supervision_triage.todo_id
 reference task_brief_todos.continues
@@ -194,6 +211,7 @@ reference task_workspace_tasks.task_id
 reference task_workspace_utterances.task_id
 reference todo_appointments.projected_todo_id
 reference todo_blockers.target_ref
+reference todo_instance_events.todo_id
 reference todo_role_pipelines.todo_id
 reference todo_source_keys.todo_id
 reference todos.after_ids
@@ -222,6 +240,8 @@ todo_context_handoffs.todo_context_handoffs_todo_id_fkey FOREIGN KEY (todo_id) R
 todo_decisions.todo_decisions_supersedes_id_fkey FOREIGN KEY (supersedes_id) REFERENCES todo_decisions(id) ON DELETE SET NULL
 todo_decisions.todo_decisions_todo_id_fkey FOREIGN KEY (todo_id) REFERENCES todos(id) ON DELETE CASCADE
 todo_freshness_signals.todo_freshness_signals_todo_id_fkey FOREIGN KEY (todo_id) REFERENCES todos(id) ON DELETE CASCADE
+todo_history_segments.todo_history_segments_brief_id_fkey FOREIGN KEY (brief_id) REFERENCES task_briefs(id) ON DELETE CASCADE
+todo_history_segments.todo_history_segments_todo_id_fkey FOREIGN KEY (todo_id) REFERENCES todos(id) ON DELETE CASCADE
 todo_images.todo_images_todo_id_fkey FOREIGN KEY (todo_id) REFERENCES todos(id) ON DELETE CASCADE
 todo_imports.todo_imports_todo_id_fkey FOREIGN KEY (todo_id) REFERENCES todos(id) ON DELETE SET NULL
 todo_pr_followups.todo_pr_followups_todo_id_fkey FOREIGN KEY (todo_id) REFERENCES todos(id) ON DELETE CASCADE

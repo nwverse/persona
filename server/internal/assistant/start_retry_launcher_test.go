@@ -71,12 +71,12 @@ func TestReadOnlyStartRefusalOffersRetryToSupervisor(t *testing.T) {
 	}
 	ctx := t.Context()
 	target, _ := json.Marshal(map[string]string{"id": todo.ID})
-	result, err := s.toolTaskGet(ctx, target)
+	result, err := s.toolTaskGet(ctx, "", target)
 	if err != nil || !strings.Contains(result, `"retry_with":["codex"]`) {
 		t.Fatalf("task_get = %s, %v", result, err)
 	}
 	items, _, err := s.feed(ctx, "conv1", time.Time{})
-	if err != nil || !slices.ContainsFunc(items, func(item FeedItem) bool {
+	if err != nil || !slices.ContainsFunc(items, func(item assistantwire.FeedItem) bool {
 		var receipt receiptBody
 		return item.Ref == todo.ID && item.Kind == feedReceipt && json.Unmarshal(item.Body, &receipt) == nil &&
 			slices.Equal(receipt.RetryWith, []string{"codex"})
@@ -136,7 +136,7 @@ func TestTaskRetryWithLauncherOverride(t *testing.T) {
 		t.Fatalf("plan task %+v", pt)
 	}
 	items, _, _ := s.feed(context.Background(), "conv1", time.Time{})
-	moved := slices.ContainsFunc(items, func(it FeedItem) bool {
+	moved := slices.ContainsFunc(items, func(it assistantwire.FeedItem) bool {
 		var b startRemedyBody
 		_ = json.Unmarshal(it.Body, &b)
 		return it.Kind == feedStartRemedy && b.By == "user" && b.LauncherFrom == "work" && b.LauncherTo == "claude"
@@ -306,7 +306,7 @@ func TestTaskRetrySwitchStartOmitsStaleEffortAndHost(t *testing.T) {
 	if status != 200 {
 		t.Fatalf("retry status %d: %v", status, body)
 	}
-	waitFor(t, "the replacement start", func() bool { return len(f.starts) >= 2 })
+	waitFor(t, "the replacement start", func() bool { f.mu.Lock(); defer f.mu.Unlock(); return len(f.starts) >= 2 })
 	f.mu.Lock()
 	last := f.starts[len(f.starts)-1]
 	f.mu.Unlock()

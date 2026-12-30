@@ -12,18 +12,16 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"runtime"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/lazyre"
-	"github.com/nwverse/persona/server/internal/node/displays"
-	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/node/machineops/displays"
+	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
+	secretscrub "github.com/nwverse/persona/server/internal/secretref/scrub"
 )
 
 // cuaBin is the cua-driver CLI, "" when not installed (tests set it). The resident node (launchd) has only the
@@ -73,9 +71,7 @@ func computerStatus(ctx context.Context) proto.Computer {
 			}
 		}
 	}
-	if out, err := exec.CommandContext(ctx, "/usr/sbin/ioreg", "-n", "Root", "-d1").Output(); err == nil {
-		c.Desktop = parseConsole(string(out), os.Getuid())
-	}
+	c.Desktop = osproc.ConsoleDesktop(ctx)
 	c.ScreenSharing = host.ScreenSharing(ctx)
 	c.Displays = displays.ScreenDisplays(ctx, c.ScreenSharing)
 	c.ScreenVideo = host.ScreenVideo(ctx) // #3954: nil until advertiseScreenVideo
@@ -93,28 +89,8 @@ func computerStatus(ctx context.Context) proto.Computer {
 // screenPort and the RFB probe live in nodekit (ScreenPort / ScreenSharing) so the node root's desktop and browser
 // surfaces share the same probe without importing this module.
 
-var consoleLocked = lazyre.New(`"IOConsoleLocked" = Yes`)
-
-// parseConsole reads `ioreg -n Root -d1`: whose desktop is on screen (IOConsoleUsers) and whether it is locked.
-// active: uid's desktop is on the console and unlocked; locked; away: uid has no desktop on the console (logged out,
-// another user switched in, the login window). "" when ioreg says nothing about it.
-func parseConsole(out string, uid int) string {
-	_, users, ok := strings.Cut(out, `"IOConsoleUsers" = (`)
-	if !ok {
-		return ""
-	}
-	mine := regexp.MustCompile(`"kCGSSessionUserIDKey"=` + strconv.Itoa(uid) + `\b`)
-	for _, d := range strings.Split(users, "{") {
-		if !mine.MatchString(d) || !strings.Contains(d, `"kCGSSessionOnConsoleKey"=Yes`) {
-			continue
-		}
-		if strings.Contains(d, `"CGSSessionScreenIsLocked"=Yes`) || consoleLocked.MatchString(out) {
-			return "locked"
-		}
-		return "active"
-	}
-	return "away"
-}
+// parseConsole delegates to osproc.ParseConsole so browser and computer probes share one ioreg parser.
+func parseConsole(out string, uid int) string { return osproc.ParseConsole(out, uid) }
 
 // computerReady: whether the assistant can operate the Mac now, and if not what is missing, for the app.
 func computerReady(c proto.Computer) (bool, string) {
@@ -218,7 +194,7 @@ func computerCall(ctx context.Context, params json.RawMessage) (*proto.ComputerR
 	if scrub := computerFillMemory.Scrubber(p.Session); scrub != nil {
 		scrubComputer(scrub, res)
 		if err != nil {
-			err = errors.New(nodekit.String(scrub, err.Error()))
+			err = errors.New(secretscrub.String(scrub, err.Error()))
 		}
 	}
 	return res, err
@@ -236,7 +212,7 @@ func computerFillCall(ctx context.Context, bin, session, sound string, sec proto
 	if err != nil {
 		return nil, err
 	}
-	fills, err := fill.steps(args, nonce, time.Now())
+	fills, err := fill.steps(args, session, nonce, time.Now())
 	if err != nil {
 		return nil, errors.New("Nothing was filled: " + err.Error())
 	}
@@ -246,6 +222,9 @@ func computerFillCall(ctx context.Context, bin, session, sound string, sec proto
 		computerFillMemory.Remember(session, fillForms(v)...)
 	}
 	playClicks(sound, "run_steps", args)
+	if args["session"] == session { // here, not in the input: that one holds the values and is zeroed after the call
+		args["session"] = cuaNames.of(bin, session)
+	}
 	return fill.run(func(tool string, input []byte) (*proto.ComputerResult, error) {
 		return driver.InvokeFill(ctx, bin, tool, input)
 	},
@@ -275,9 +254,6 @@ func startCua(ctx context.Context, bin string) {
 	}
 }
 
-// screenshotImage lives in nodekit, shared with the subpackages.
-var screenshotImage = nodekit.ScreenshotImage
-
 // computerInspect uses the same per-session output scrubbing as computer.call.
 func computerInspect(ctx context.Context, params json.RawMessage) (*proto.ComputerResult, error) {
 	var req proto.ComputerInspectRequest
@@ -297,12 +273,12 @@ func computerInspect(ctx context.Context, params json.RawMessage) (*proto.Comput
 		if res != nil && res.Ambiguous != nil {
 			for i := range res.Ambiguous.Candidates {
 				w := &res.Ambiguous.Candidates[i]
-				w.Title = nodekit.String(scrub, w.Title)
-				w.App = nodekit.String(scrub, w.App)
+				w.Title = secretscrub.String(scrub, w.Title)
+				w.App = secretscrub.String(scrub, w.App)
 			}
 		}
 		if err != nil {
-			err = errors.New(nodekit.String(scrub, err.Error()))
+			err = errors.New(secretscrub.String(scrub, err.Error()))
 		}
 	}
 	return res, err

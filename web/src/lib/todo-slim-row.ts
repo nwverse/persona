@@ -12,7 +12,8 @@ import { isAgentTask } from "./todo-list-filter";
 import { isRawTodoId } from "./todo-shared-blockers";
 import { openMergePRs, type OwnerNeed, type TriageSection } from "./todo-triage";
 import type { TodoWait } from "./todo-wait-wire";
-import { askTone, heldDelivery, isCancelled, normalizedPR, openAsk, responsibleOf, type Todo } from "./todos";
+import { heldDelivery, isCancelled, normalizedPR, openAsk, responsibleOf, type Todo } from "./todos";
+import { askTone } from "./todos-ask";
 
 export type SlimCueTone = "attention" | "red" | "green" | "orange" | "muted";
 

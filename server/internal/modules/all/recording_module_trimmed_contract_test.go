@@ -5,15 +5,14 @@ package all
 // Wave C1a compile-time contract for the trimmed builds. The recording module's composition-root registration
 // (recording.go) is excluded by either tag, so the recordinghost port has no provider and Builtin() omits the module.
 // These assertions run ONLY under -tags persona_without_recording or -tags persona_core_only; the matching full-build
-// behavior is locked by the untagged and !persona_* suites. They pin the "built out == switched off" seam that Wave C
-// relies on while moving the runtime into the standard extension.
+// behavior is locked by the untagged and !persona_* suites. They pin that a build without the program has
+// recording only from the official package.
 
 import (
 	"slices"
 	"testing"
 
-	"github.com/nwverse/persona/server/internal/moduleswitch"
-	"github.com/nwverse/persona/server/internal/recordinghost"
+	"github.com/nwverse/persona/server/internal/assistant/meetingbook"
 )
 
 // The recording module id must not be in the linked built-in list in either trimmed build.
@@ -22,19 +21,35 @@ func TestWaveC1aRecordingAbsentFromBuiltinUnderTrimTags(t *testing.T) {
 	for _, m := range Builtin() {
 		ids = append(ids, m.Info().ID)
 	}
-	if slices.Contains(ids, recordinghost.ModuleID) {
+	if slices.Contains(ids, "recording") {
 		t.Fatalf("recording module linked under a trimmed build: %v", ids)
 	}
 }
 
-// The host seam reports the module as not in this build and cannot construct a layer. This is the same false the
-// runtime switch-off produces, so the assistant registers no recording business routes (Core KB read routes stay).
-func TestWaveC1aRecordingHostSeamAbsentUnderTrimTags(t *testing.T) {
-	set := moduleswitch.Set{}
-	if recordinghost.InBuild(set) {
-		t.Fatal("recordinghost.InBuild is true with no provider in a trimmed build")
+// Left out of the build, recording is there only while the module is on and the official package is installed: a build
+// without the program no longer means recording is off.
+func TestRecordingC5dTrimmed(t *testing.T) {
+	off := meetingbook.NewRecordingRuntime(false, meetingbook.RecordingCompiled(), nil)
+	off.SetPackaged(true)
+	if off.Enabled() || off.Ready() {
+		t.Fatalf("the module is off: enabled=%v ready=%v", off.Enabled(), off.Ready())
 	}
-	if layer, ok := recordinghost.New(set, nil, nil); ok || layer != nil {
-		t.Fatalf("recordinghost.New returned layer=%v ok=%v in a trimmed build", layer, ok)
+	on := meetingbook.NewRecordingRuntime(true, meetingbook.RecordingCompiled(), nil)
+	if on.Enabled() || on.Capture() != nil {
+		t.Fatalf("no package: enabled=%v capture=%v", on.Enabled(), on.Capture())
+	}
+	on.SetPackaged(true)
+	if !on.Enabled() || on.Ready() {
+		t.Fatalf("the package is installed: enabled=%v ready=%v", on.Enabled(), on.Ready())
+	}
+	on.SetPackaged(false)
+	if on.Enabled() {
+		t.Fatal("recording outlived its package")
+	}
+}
+
+func TestWaveC1aRecordingHostSeamAbsentUnderTrimTags(t *testing.T) {
+	if meetingbook.RecordingCompiled() {
+		t.Fatal("meetingbook.RecordingCompiled is true in a trimmed build")
 	}
 }

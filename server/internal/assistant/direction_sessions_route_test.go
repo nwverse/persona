@@ -14,6 +14,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -61,15 +63,15 @@ type directionEndedTaskView struct {
 }
 
 type directionReadAnswer struct {
-	ID         string                   `json:"id"`
-	Name       string                   `json:"name"`
-	EndedAt    *time.Time               `json:"ended_at"`
-	Notes      string                   `json:"notes"`
-	NotesAt    *time.Time               `json:"notes_at"`
-	Progress   *leaderProgress          `json:"progress"`
-	Sessions   []directionSessionView   `json:"sessions"`
-	EndedTasks []directionEndedTaskView `json:"ended_tasks"`
-	More       bool                     `json:"more"`
+	ID         string                                `json:"id"`
+	Name       string                                `json:"name"`
+	EndedAt    *time.Time                            `json:"ended_at"`
+	Notes      string                                `json:"notes"`
+	NotesAt    *time.Time                            `json:"notes_at"`
+	Progress   *assistantwire.LeaderProgressSnapshot `json:"progress"`
+	Sessions   []directionSessionView                `json:"sessions"`
+	EndedTasks []directionEndedTaskView              `json:"ended_tasks"`
+	More       bool                                  `json:"more"`
 	// SessionsUnavailable (#11458): what places sessions could not be read; the ended tasks are still there.
 	SessionsUnavailable bool `json:"sessions_unavailable"`
 }
@@ -267,7 +269,7 @@ func TestDirectionFilingPersistsMovesOnOwnAndUndoAcrossRestart(t *testing.T) {
 		t.Fatalf("on its own: %+v", onOwn)
 	}
 	// Make the on-own choice observable: without that record this recorded origin would put the chat under A.
-	ft.s.originSet(context.Background(), "mac", "chat-a", OriginSpawned, "conv_lead_a", "")
+	ft.s.originSet(context.Background(), "mac", "chat-a", conversationhistory.OriginSpawned, "conv_lead_a", "")
 	ft = directionFilingFleetEnv(t, st)
 	if got := directionMustRead(t, ft.s, "", "conv_lead_a"); slices.Contains(directionSessionIDs(got.Sessions), "chat-a") {
 		t.Fatalf("on-own did not survive restart and override origin: %+v", got.Sessions)
@@ -489,7 +491,7 @@ func TestDirectionFilingHasNoModelSendOrWakeSideEffects(t *testing.T) {
 func TestDirectionFilingPreviousIgnoresNonDirectionOrigin(t *testing.T) {
 	e := directionFilingEnv(t, nil)
 	// conversation_new records any opener, not only a direction. An ordinary opener was not a direction placement.
-	e.s.originSet(context.Background(), "server", "chat-opened", OriginSpawned, "chat-b", "")
+	e.s.originSet(context.Background(), "server", "chat-opened", conversationhistory.OriginSpawned, "chat-b", "")
 	filed := directionFilingMustPut(t, e.s, "server", "chat-opened", "conv_lead_a")
 	if filed.Previous != nil {
 		t.Fatalf("ordinary opener became a previous direction: %s", filed.Raw)
@@ -519,7 +521,7 @@ func directionBookHas(t *testing.T, s *Service, machine, session string) bool {
 func TestDirectionFilingAddsNoMCPToolAndSessionsChangeDoesNotFile(t *testing.T) {
 	e := directionFilingEnv(t, nil, taskWorkspaceID)
 	for _, tool := range append(e.s.Tools(context.Background()), e.s.AgentTools()...) {
-		if strings.Contains(tool.Name, "direction") && tool.Name != "direction_name" && tool.Name != "leader_progress" {
+		if strings.Contains(tool.Name, "direction") && tool.Name != "direction_name" && tool.Name != "direction_get" {
 			t.Fatalf("filing gained an MCP tool or prompt: %s", tool.Name)
 		}
 	}

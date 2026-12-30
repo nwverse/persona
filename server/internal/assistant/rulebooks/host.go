@@ -20,7 +20,7 @@ import (
 
 // Host is what the rulebooks take from the rest of the assistant: the platform's base, and what they ask of the other
 // parts, each the root Service's member it names, narrowed to the values the rulebooks read
-// (docs/server/architecture.md "The assistant root package"). The root's rulebooks_wire.go implements it.
+// (docs/server/architecture.md "The assistant root package"). kernel/assembly/rulebooks.go implements it.
 type Host interface {
 	platform.Base
 
@@ -51,7 +51,7 @@ type Host interface {
 	// IsLeader says whether conversation id is a direction's leader: Service.supervisionRoleOf(ctx, id).IsLeader(), its
 	// supervision role, not the settings' leaders list Service.isLeader reads (2 uses).
 	IsLeader(ctx context.Context, id string) bool
-	// DirectionProject is the project of the direction conversation id leads (Service.directionSnapshot), and whether
+	// DirectionProject is the project of the direction conversation id leads (conversation/direction), and whether
 	// that direction is open (it has not ended); "", false when there is none (2 uses).
 	DirectionProject(ctx context.Context, id string) (project string, open bool)
 	// EntriesReadAccess is the ledger API's ReadAccess: whether the extension's live grant reads the ledger (1 uses).
@@ -62,7 +62,7 @@ type Host interface {
 }
 
 // Component is the rulebooks on a Host, with the state the Service held before the move: the views' (rulebookViews).
-// A Service gets it at its first use (the root's rulebooks_wire.go).
+// A Service gets it at its first use (the root's settings_tool.go).
 type Component struct {
 	host    Host
 	views   rulebookViews

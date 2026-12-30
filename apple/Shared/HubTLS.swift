@@ -37,46 +37,56 @@ nonisolated enum HubPinSessionPool {
             let configuration = URLSessionConfiguration.ephemeral
             configuration.urlCache = nil
             configuration.httpMaximumConnectionsPerHost = 64
-            return URLSession(configuration: configuration, delegate: HubPinTrust(origin: origin, pinSet: pinSet), delegateQueue: nil)
+            let delegate = HubPinnedRedirectDelegate(policy: .sameOrigin, origin: origin, pinSet: pinSet)
+            return URLSession(configuration: configuration, delegate: delegate, delegateQueue: nil)
         }
     }
 }
 
-nonisolated class HubOriginRedirects: HubRedirects, @unchecked Sendable {
+nonisolated class HubOriginRedirects: HubRedirectPolicyDelegate, @unchecked Sendable {
     static let strict = HubOriginRedirects(sameOriginOnly: true)
+
+    init(sameOriginOnly: Bool) {
+        super.init(policy: sameOriginOnly ? .sameOrigin : .cloudflareAccess, reportMetrics: true)
+    }
+}
+
+/// Redirect delegate for `/items/{iid}/image?preview=…`: follows redirects under the same origin / Cloudflare Access
+/// policy as `HubRedirects`, and preserves `Authorization` across same-origin redirects (older hubs/nodes respond with
+/// a `302` back to the full `/image` URL when they do not support `?preview=`, and `URLSession` strips `Authorization`
+/// even on same-origin redirects). Cross-origin redirects never receive `Authorization`.
+nonisolated final class SameOriginAuthRedirects: HubRedirects, @unchecked Sendable {
+    static let standard = SameOriginAuthRedirects(sameOriginOnly: false)
+    static let strict = SameOriginAuthRedirects(sameOriginOnly: true)
+
     private let sameOriginOnly: Bool
 
-    init(sameOriginOnly: Bool) { self.sameOriginOnly = sameOriginOnly }
+    init(sameOriginOnly: Bool) {
+        self.sameOriginOnly = sameOriginOnly
+        super.init()
+    }
 
     override func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
                              newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
-        guard !sameOriginOnly || CloudflareAccess.sameOrigin(request.url, task.originalRequest?.url) else {
+        guard var followed = CloudflareAccess.follow(request, from: task.originalRequest) else {
             completionHandler(nil)
             return
         }
-        super.urlSession(session, task: task, willPerformHTTPRedirection: response, newRequest: request, completionHandler: completionHandler)
-    }
-}
-
-private nonisolated final class HubPinTrust: HubOriginRedirects, @unchecked Sendable {
-    private let origin: URL
-    private let pinSet: SPKIPinSet
-
-    init(origin: URL, pinSet: SPKIPinSet) {
-        self.origin = origin
-        self.pinSet = pinSet
-        super.init(sameOriginOnly: true)
-    }
-
-    func urlSession(_ session: URLSession, didReceive challenge: URLAuthenticationChallenge,
-                    completionHandler: @escaping @Sendable (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
-        let (disposition, credential) = pinSet.evaluate(challenge: challenge, pinnedOrigin: origin)
-        completionHandler(disposition, credential)
-    }
-
-    func urlSession(_ session: URLSession, task: URLSessionTask, didReceive challenge: URLAuthenticationChallenge,
-                    completionHandler: @escaping @Sendable (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
-        let (disposition, credential) = pinSet.evaluate(challenge: challenge, pinnedOrigin: origin)
-        completionHandler(disposition, credential)
+        let sameOrigin = CloudflareAccess.sameOrigin(followed.url, task.originalRequest?.url)
+        if sameOriginOnly && !sameOrigin {
+            completionHandler(nil)
+            return
+        }
+        if sameOrigin, let original = task.originalRequest {
+            if followed.value(forHTTPHeaderField: "Authorization") == nil,
+               let auth = original.value(forHTTPHeaderField: "Authorization") {
+                followed.setValue(auth, forHTTPHeaderField: "Authorization")
+            }
+            if followed.value(forHTTPHeaderField: "Accept-Language") == nil,
+               let lang = original.value(forHTTPHeaderField: "Accept-Language") {
+                followed.setValue(lang, forHTTPHeaderField: "Accept-Language")
+            }
+        }
+        completionHandler(followed)
     }
 }

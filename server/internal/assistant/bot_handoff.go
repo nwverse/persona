@@ -4,6 +4,7 @@ import (
 	"context"
 	"strings"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/larkxdm"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/channel"
@@ -36,7 +37,7 @@ func (s *Service) StartHandoffGuest(ctx context.Context, handoff, text, launcher
 		return "", "", err
 	}
 	sess, err := s.Start(ctx, StartParams{Text: text, Launcher: launcher, GuestTools: names, GuestHandoff: handoff,
-		NewSessionID: id, Origin: OriginChannel, OriginRef: channel.Feishu})
+		NewSessionID: id, Origin: conversationhistory.OriginChannel, OriginRef: channel.Feishu})
 	if err != nil {
 		_ = s.guestDrop(context.WithoutCancel(ctx), id) // a start that never ran leaves no guest behind
 		return "", "", err
@@ -75,7 +76,7 @@ func (s *Service) WithdrawHandoffDecision(ctx context.Context, id string) {
 // answer, a fixed response) declines. caller is the decision's own caller key.
 func (s *Service) handoffDecided(ctx context.Context, caller, handoff, option string) {
 	if caller == larkxdm.DecisionCallerKey {
-		larkxDMDecisionDecided(s, ctx, handoff, option)
+		larkxComponent(s).DecisionDecided(ctx, handoff, option) // delivers or drops an approved draft
 		return
 	}
 	if caller != botHandoffCaller("").key {

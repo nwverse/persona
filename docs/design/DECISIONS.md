@@ -4,6 +4,61 @@ The history of the rules in `docs/design/DESIGN_SYSTEM.md`: what was decided, wh
 
 ## 2026-12
 
+- **12-28 Conversation pinning and sidebar tag groups are unified into one single-slot resident grouping model** (#45539,
+  extends the 12-27 entry of #44826 and the 12-08 sidebar groups of #25940). **Pinned** and custom sidebar tag groups
+  (`conversation_groups`) are no longer mutually exclusive mechanisms with different capabilities: **Pinned** is the
+  built-in top quick group, and every active conversation occupies at most one sidebar slot (**Pinned**, one custom
+  sidebar tag group, or **Recent**).
+  - **Atomic single-slot transitions**: moving a pinned chat into a custom group (`PUT /api/v1/assistant/conversations/{id}/group`,
+    `POST /api/v1/assistant/conversation-groups/apply`, or `PUT /api/v1/assistant/conversation-groups`) atomically removes
+    it from `pinned_conversations` and applies its group tag in the same multi-key CAS transaction while keeping it
+    continuously in `assistant.leaders`; pinning a grouped chat (`POST`/`PUT /api/v1/assistant/conversations/{id}/pin`)
+    atomically clears its sidebar group tag(s) (preserving ordinary filter tags) and pins it in one CAS transaction while
+    keeping it continuously in `assistant.leaders` (subsequent unpin returns cleanly to Recent). Changing effective groups
+    (including editing `conversation_tag_filters` while `conversation_groups` is still unset) reconciles `assistant.leaders`
+    in the same transaction, processing departures before promotions so full-roster swaps never trip the seat cap.
+  - **Equal resident capabilities & capacity**: conversations in **Pinned** and every custom sidebar group share identical
+    resident leader capabilities (main-chat overview bounded by `SnapshotActiveConversationCap = 24`, automatic new-Agent
+    routing candidates, node session keepalive, memory dreaming & standing notes, and active delete protection).
+    `convpins.Limit = 100` remains the Pinned quick-group cap; total resident capacity rises to `leadersMost =
+    convpins.ResidentLimit = 200` (mapped to 409 on overflow). Leaving all sidebar groups drops `assistant.leaders`
+    non-destructively (active tasks stay under live side supervision). Loose ordinary filter tags outside
+    `conversation_groups` stay display/filter-only and never promote into `assistant.leaders`.
+  - **Delete protection & cross-client UX**: active (unarchived) chats in any sidebar group are protected from accidental
+    deletion (`400 conversation_protected`, `assistant-conversation_delete.grouped_protected`, fail-closed when the tag
+    book cannot be read); archived chats remain exempt. Across Web, Apple (iOS/macOS), Android, and HarmonyOS, the
+    "Unpin this chat first to put it in a group" hold is removed so users move chats directly between Pinned, custom
+    groups, and Recent via menus and drag-and-drop.
+  - Rejected: forcing two-step unpin-then-group workflows, keeping custom sidebar groups display-only without resident
+    capabilities, or granting resident status to loose All Chats filter tags. Where: `docs/design/DESIGN_SYSTEM.md`
+    ("Directions and pinned chats", "Conversation groups in the sidebar"), `docs/assistant/assistant.md`,
+    `docs/assistant/unified-entry.md`, `docs/protocol/protocol.md`, `docs/protocol/rolling-upgrade-compatibility.md`,
+    `docs/web/web.md`, `docs/apple/sidebar.md`, `docs/android/android.md`, `docs/harmony/harmony.md`,
+    `docs/cross-client-tracking.md`.
+- **12-27 Direction membership is unified with conversation pinning; manual direction filing UI is retired** (#44826,
+  supersedes the 12-13 entry of #31269). All Assistant conversations are equal work conversations that can dispatch and
+  supervise their own tasks and unfold their task tree whenever they have open work. Pinning is now the single explicit
+  resident switch: `POST`/`PUT /api/v1/assistant/conversations/{id}/pin` atomically pins the chat in
+  `pinned_conversations` and promotes it into `assistant.leaders` under one shared cap of 100, and
+  `DELETE /api/v1/assistant/conversations/{id}/pin` atomically removes both **without** handing open tasks back to the
+  main chat (active tasks remain supervised by the conversation under live side supervision, handing back to main only
+  on archive, delete, or inactivity timeout). Across Web, Apple (iOS/macOS), Android, and HarmonyOS, conversation menus
+  offer instant **Pin** / **Unpin** with no confirmation dialog, retiring the 3-state **Direction…** sheet/dialog,
+  **Move to direction…** menus on conversations and Agents, inline direction badges, and the All Chats **Directions**
+  filter chip. Legacy direction endpoints (`/directions/{id}/make`, `/end`, `/end-and-pin`) and read-only
+  `direction_sessions` paths remain on the server for rolling-upgrade compatibility and existing outside directions.
+  Rejected: keeping separate Pin, Direction, and manual filing concepts in everyday Assistant menus (overlapping
+  organization roles with extra modals and badges) or forcing active tasks back to main on unpin (destructive). Where:
+  `docs/design/DESIGN_SYSTEM.md` ("Directions and pinned chats"), `docs/assistant/assistant.md`,
+  `docs/assistant/unified-entry.md`, `docs/protocol/protocol.md`, `docs/protocol/rolling-upgrade-compatibility.md`,
+  `docs/web/web.md`, `docs/apple/sidebar.md`, `docs/apple/ios.md`, `docs/android/android.md`, `docs/harmony/harmony.md`,
+  `docs/cross-client-tracking.md`.
+- **12-26 Only an Agent that an Agent or Persona started is a herdr tab's worker** (#42305, narrows the 11-12 entry of
+  #5180). The pane's position alone made every Agent outside a tab's first pane a worker, so conversations the user had
+  opened side by side in splits were in no list and no count. A tab's worker now also has to be `agent_introduced`
+  (#19545); an Agent opened by hand stays a row of its own. The Team panel, its timing and the lead's rollup are
+  unchanged for the workers that remain. Rejected: a setting to turn the fold off, which leaves the default hiding them.
+  Limit: an Agent started through herdr without that mark is listed too. Where: 3.3, 3.4, 4.8.
 - **12-18 An Agent's plan is a chip in its work summary's header, not a card among the steps** (#35032, option A of
   the mockup review, with its recommended counting, narrow-width and stopped-turn rules): the exchange's plan shows as a
   ring, step / total and the current step after the outermost header's chevron, rides the sticky header while the

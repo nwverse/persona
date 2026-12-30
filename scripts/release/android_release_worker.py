@@ -15,11 +15,202 @@ import time
 
 STATUS_CONTEXT = "release/android"
 VERSION_BASE = 100000
+# Low-order stride reserved for the channel rank inside a version code. First
+# parent count stays the high-order monotonic component, so every newer commit
+# advances the code by STRIDE while the same source can still order its channels:
+# beta rank 0 < stable rank 1. This fixes same-source beta and stable sharing
+# one versionCode, which made a beta install unable to see the stable build.
+VERSION_CHANNEL_STRIDE = 10
+VERSION_CODE_LIMIT = 2100000000
+CHANNEL_BETA = "beta"
+CHANNEL_STABLE = "stable"
+CHANNEL_RANK = {CHANNEL_BETA: 0, CHANNEL_STABLE: 1}
+BETA_VERSION_RE = re.compile(r"^\d+\.\d+\.\d+-beta\.\d+(?:[.-][0-9A-Za-z]+)*$")
+
+GRADLE_MAX_ATTEMPTS = 3
+GRADLE_RETRY_BACKOFF_SECONDS = (5, 15)
+# Extend per-request HTTP timeouts and repository retries inside Gradle without
+# forcing --refresh-dependencies, tolerating brief mirror hiccups (#33471).
+GRADLE_NETWORK_ARGS = (
+    "-Dorg.gradle.internal.http.connectionTimeout=60000",
+    "-Dorg.gradle.internal.http.socketTimeout=60000",
+    "-Dorg.gradle.internal.repository.max.retries=5",
+    "-Dorg.gradle.internal.repository.initial.backoff=1000",
+)
+
+# Genuine build, compile, R8, signing, test, OOM, or local plugin/script errors
+# must fail immediately and never be masked by resolution retries.
+_GRADLE_NON_RETRYABLE_PATTERNS = (
+    re.compile(r"(?m)^e:\s+(?:file://|\S+\.(?:kt|kts|java):)"),
+    re.compile(r"\b(?:Script\s+)?Compilation error\b", re.IGNORECASE),
+    re.compile(r"\bUnresolved reference(?::|\s+')", re.IGNORECASE),
+    re.compile(r"\bCould not compile (?:build|settings|initialization) (?:file|script)\b", re.IGNORECASE),
+    re.compile(r"\berror: (?:cannot find symbol|incompatible types)\b"),
+    re.compile(r"\bMissing classes detected while running R8\b", re.IGNORECASE),
+    re.compile(r"\bcom\.android\.tools\.r8\.(?:CompilationFailedException|AbortException|internal\.\w*Exception)\b"),
+    re.compile(r"(?m)^ERROR:\s*R8\b"),
+    re.compile(r"\bR8\s+(?:compilation|shrinking|minification)\s+failed\b", re.IGNORECASE),
+    re.compile(r"\bAndroid resource linking failed\b", re.IGNORECASE),
+    re.compile(r"\bProGuard\b.*\b(?:error|failed)\b", re.IGNORECASE),
+    re.compile(r"\b(?:Keystore|keystore)\b.*\b(?:not found|incorrect|tampered|corrupt|invalid|failed)\b"),
+    re.compile(r"\bFailed to read key\b", re.IGNORECASE),
+    re.compile(r"\b(?:apksigner|zipalign)\b.*\b(?:failed|error)\b", re.IGNORECASE),
+    re.compile(r"\bSigningConfig\b"),
+    re.compile(r"\bThere were failing tests\b", re.IGNORECASE),
+    re.compile(r"\bLint found errors in the project\b", re.IGNORECASE),
+    re.compile(r"\berror\[E\d{4}\]:"),
+    re.compile(
+        r"Execution failed for task '[^']*:(?:minify\w*WithR8|validateSigning\w*|package\w*|sign\w*)'\.\s*\n>\s*(?!Could not resolve)",
+        re.IGNORECASE,
+    ),
+    re.compile(r"\bOutOfMemoryError\b"),
+    re.compile(r"\bGC overhead limit exceeded\b", re.IGNORECASE),
+    re.compile(r"\bJVM heap space is exhausted\b", re.IGNORECASE),
+    re.compile(r"\bNo space left on device\b", re.IGNORECASE),
+    re.compile(r"\bPKIX path building failed\b", re.IGNORECASE),
+    re.compile(r"\bunable to find valid certification path\b", re.IGNORECASE),
+    re.compile(r"\bplugin dependency must include a version number\b", re.IGNORECASE),
+    re.compile(r"\bInvalid plugin request\b", re.IGNORECASE),
+    re.compile(r"\bPlugin with id '[^']+' not found\b", re.IGNORECASE),
+)
+
+_GRADLE_RESOLUTION_CONTEXT_PATTERNS = (
+    re.compile(r"\bcould not resolve plugin artifact\b", re.IGNORECASE),
+    re.compile(r"\bwas not found in any of the following sources\b", re.IGNORECASE),
+    re.compile(r"\bCould not resolve all (?:files|artifacts|dependencies) for configuration\b", re.IGNORECASE),
+    re.compile(r"\bCould not resolve\s+\S+:\S+", re.IGNORECASE),
+    re.compile(r"\bCould not (?:GET|HEAD)\s+['\"]?https?://", re.IGNORECASE),
+    re.compile(r"\bCould not get resource\s+['\"]?https?://", re.IGNORECASE),
+    re.compile(r"\b(?:Could not|Failed to) download\b", re.IGNORECASE),
+    re.compile(r"\bDownloading https://services\.gradle\.org/distributions/", re.IGNORECASE),
+)
+
+_GRADLE_TRANSIENT_NETWORK_PATTERNS = (
+    re.compile(r"\bReceived status code (?:408|429|5\d\d)\b", re.IGNORECASE),
+    re.compile(r"\bServer returned HTTP response code:\s*(?:408|429|5\d\d)\b", re.IGNORECASE),
+    re.compile(r"\bHTTP(?:/\d(?:\.\d)?)?\s+(?:408|429|5\d\d)\b"),
+    re.compile(r"\bRead timed out\b", re.IGNORECASE),
+    re.compile(r"\bConnect(?:ion)? timed out\b", re.IGNORECASE),
+    re.compile(r"\bSocketTimeoutException\b"),
+    re.compile(r"\bConnection reset\b", re.IGNORECASE),
+    re.compile(r"\bConnection refused\b", re.IGNORECASE),
+    re.compile(r"\bRemote host (?:closed connection|terminated the handshake)\b", re.IGNORECASE),
+    re.compile(r"\bNoHttpResponseException\b"),
+    re.compile(r"\bPremature end of Content-Length\b", re.IGNORECASE),
+    re.compile(r"\bTruncatedChunkException\b"),
+    re.compile(r"\bUnexpected end of file from server\b", re.IGNORECASE),
+    re.compile(r"\bUnknownHostException\b"),
+    re.compile(r"\bTemporary failure in name resolution\b", re.IGNORECASE),
+    re.compile(r"\bSSL(?:Handshake)?Exception\b"),
+)
+
+_GRADLE_PLUGIN_NOT_FOUND_PATTERN = re.compile(
+    r"\bwas not found in any of the following sources\b", re.IGNORECASE
+)
+_GRADLE_PLUGIN_ARTIFACT_PATTERN = re.compile(
+    r"\bcould not resolve plugin artifact\b", re.IGNORECASE
+)
+_GRADLE_PERMANENT_RESOLUTION_PATTERNS = (
+    re.compile(r"\bReceived status code (?!408\b|429\b)4\d\d\b", re.IGNORECASE),
+    re.compile(r"\bServer returned HTTP response code:\s*(?!408\b|429\b)4\d\d\b", re.IGNORECASE),
+    re.compile(r"\bHTTP(?:/\d(?:\.\d)?)?\s+(?!408\b|429\b)4\d\d\b"),
+    re.compile(r"\bModuleVersionNotFoundException\b"),
+    re.compile(r"\bCould not find\s+[^\s]+:[^\s]+:[^\s]+", re.IGNORECASE),
+)
+
+
+def run_tee(args, cwd=None, env=None):
+    """Run args, streaming combined stdout/stderr live while capturing it for inspection."""
+    chunks = []
+    proc = subprocess.Popen(
+        args,
+        cwd=cwd,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        bufsize=1,
+        errors="replace",
+    )
+    try:
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            sys.stdout.write(line)
+            sys.stdout.flush()
+            chunks.append(line)
+    except BaseException:
+        proc.kill()
+        proc.wait()
+        raise
+    finally:
+        if proc.stdout is not None:
+            proc.stdout.close()
+    returncode = proc.wait()
+    output = "".join(chunks)
+    if returncode != 0:
+        raise subprocess.CalledProcessError(returncode, args, output=output)
+    return output
 
 
 def run(args, cwd=None, capture=False, env=None):
+    """Run args; capture=True returns stdout, capture='tee' streams and captures combined output."""
+    if capture == "tee":
+        return run_tee(args, cwd=cwd, env=env)
     return subprocess.run(args, cwd=cwd, env=env, check=True, text=True,
                           stdout=subprocess.PIPE if capture else None).stdout
+
+
+def _error_output(error):
+    parts = []
+    for value in (error.output, error.stderr):
+        if isinstance(value, bytes):
+            parts.append(value.decode("utf-8", errors="replace"))
+        elif isinstance(value, str):
+            parts.append(value)
+    return "\n".join(part for part in parts if part)
+
+
+def is_transient_gradle_resolution_failure(output):
+    """Return True only when Gradle failed on a transient plugin/dependency repository error."""
+    if not output or not output.strip():
+        return False
+    if any(pattern.search(output) for pattern in _GRADLE_NON_RETRYABLE_PATTERNS):
+        return False
+    has_context = any(pattern.search(output) for pattern in _GRADLE_RESOLUTION_CONTEXT_PATTERNS)
+    if has_context and any(pattern.search(output) for pattern in _GRADLE_TRANSIENT_NETWORK_PATTERNS):
+        return True
+    # Gradle's default plugin-repository summary omits underlying HTTP details; retry a
+    # plugin-marker artifact failure only when no permanent 4xx/NotFound cause is present.
+    if (_GRADLE_PLUGIN_NOT_FOUND_PATTERN.search(output)
+            and _GRADLE_PLUGIN_ARTIFACT_PATTERN.search(output)
+            and not any(pattern.search(output) for pattern in _GRADLE_PERMANENT_RESOLUTION_PATTERNS)):
+        return True
+    return False
+
+
+def run_gradle(args, cwd=None, env=None, max_attempts=GRADLE_MAX_ATTEMPTS,
+               backoff_seconds=GRADLE_RETRY_BACKOFF_SECONDS, runner=None, sleep=None):
+    """Run Gradle with bounded retries for transient plugin/dependency resolution failures."""
+    if max_attempts < 1:
+        raise ValueError("max_attempts must be at least 1")
+    execute = run if runner is None else runner
+    pause = time.sleep if sleep is None else sleep
+    for attempt in range(1, max_attempts + 1):
+        try:
+            return execute(args, cwd, capture="tee", env=env)
+        except subprocess.CalledProcessError as error:
+            output = _error_output(error)
+            if attempt >= max_attempts or not is_transient_gradle_resolution_failure(output):
+                raise
+            delay = backoff_seconds[min(attempt - 1, len(backoff_seconds) - 1)] if backoff_seconds else 0
+            print(
+                f"Transient Gradle plugin/dependency resolution failure "
+                f"(attempt {attempt}/{max_attempts}); retrying in {delay}s",
+                file=sys.stderr,
+                flush=True,
+            )
+            if delay > 0:
+                pause(delay)
 
 
 def atomic_json(path, value):
@@ -51,16 +242,46 @@ def gzip_file(source, destination):
     temporary.replace(destination)
 
 
-def version_code(checkout, sha, base=VERSION_BASE):
+def channel_rank(channel):
+    """Canonicalize a release channel to its monotonic rank within one source."""
+    channel = (channel or CHANNEL_STABLE).strip().lower()
+    if channel in ("dev", "canary"):
+        channel = CHANNEL_BETA
+    if channel not in CHANNEL_RANK:
+        raise ValueError("unknown android release channel: " + channel)
+    return CHANNEL_RANK[channel]
+
+
+def channel_for_version(version):
+    """A version tag's name selects beta versus stable, matching tag_release."""
+    if version and BETA_VERSION_RE.match(version.strip()):
+        return CHANNEL_BETA
+    return CHANNEL_STABLE
+
+
+def encode_version_code(count, channel=CHANNEL_STABLE, base=VERSION_BASE):
+    """Encode first-parent history count plus channel rank into one int.
+
+    The count is the monotonic high-order component and the channel rank the
+    low-order one. For one source the stable code is exactly one above beta;
+    the next commit's beta stays above the previous stable because the stride
+    is larger than the rank range.
+    """
+    if type(base) is not int or base < 0:
+        raise ValueError("version_base must be a nonnegative integer")
+    if type(count) is not int or count < 0:
+        raise ValueError("history count must be a nonnegative integer")
+    code = base + count * VERSION_CHANNEL_STRIDE + channel_rank(channel)
+    if not base < code <= VERSION_CODE_LIMIT:
+        raise ValueError("Android version range exhausted")
+    return code
+
+
+def version_code(checkout, sha, base=VERSION_BASE, channel=CHANNEL_STABLE):
     # First-parent history orders master merges independently of wall clocks,
     # queue timing and retries. A rewritten history is rejected before building.
     count = int(run(["git", "rev-list", "--first-parent", "--count", sha], checkout, True))
-    if type(base) is not int or base < 0:
-        raise ValueError("version_base must be a nonnegative integer")
-    version = base + count
-    if not base < version <= 2100000000:
-        raise ValueError("Android version range exhausted")
-    return version
+    return encode_version_code(count, channel, base)
 
 
 def status(config, sha, state, description):
@@ -95,14 +316,17 @@ def check_history(checkout, previous, sha):
         run(["git", "merge-base", "--is-ancestor", previous, sha], checkout)
 
 
-def build(config, checkout, sha, directory, name=None, release_only=False):
+def build(config, checkout, sha, directory, name=None, release_only=False, channel=None):
     """Build the unsigned release APK of sha. name is its version name: a version tag's release version
     (android_tag_release.py), else the main branch's 0.1.<code>-<commit>. release_only is valid only after
     the standard sharded CI has already passed every required test on this same source commit."""
     run(["git", "checkout", "--detach", "--force", sha], checkout)
     # The dedicated clone never contains user work. Do not remove its build caches.
     env = dict(os.environ, **config.get("build_environment", {}))
-    code = version_code(checkout, sha, config.get("version_base", VERSION_BASE))
+    if channel is None:
+        # The untagged main-branch build is the beta feed; a tag name classifies itself.
+        channel = channel_for_version(name) if name else CHANNEL_BETA
+    code = version_code(checkout, sha, config.get("version_base", VERSION_BASE), channel)
     name = name or f"0.1.{code}-{sha[:12]}"
     unsigned = directory / "unsigned.apk"
     receipt = directory / "build.json"
@@ -130,12 +354,13 @@ def build(config, checkout, sha, directory, name=None, release_only=False):
                     [":core:hub:test", ":feature:settings:testDebugUnitTest",
                      ":feature:agents:testDebugUnitTest", ":platform:notify:testDebugUnitTest",
                      ":app:assembleRelease"])
-    run(["./gradlew", "--no-daemon", "--console=plain",
-         "-PpersonaApplicationId=" + config["application_id"],
-         f"-PpersonaVersionCode={code}", "-PpersonaVersionName=" + name,
-         # The About page shows the commit this APK is built from: the checkout's full sha, passed explicitly.
-         "-PpersonaBuildCommit=" + sha,
-         *gradle_tasks], checkout / "android", env=env)
+    run_gradle(["./gradlew", "--no-daemon", "--console=plain",
+                *GRADLE_NETWORK_ARGS,
+                "-PpersonaApplicationId=" + config["application_id"],
+                f"-PpersonaVersionCode={code}", "-PpersonaVersionName=" + name,
+                # The About page shows the commit this APK is built from: the checkout's full sha, passed explicitly.
+                "-PpersonaBuildCommit=" + sha,
+                *gradle_tasks], checkout / "android", env=env)
     apk = outputs / "apk/release/app-release-unsigned.apk"
     # R8 keeps only what code references; stop before signing when it dropped something reached by name.
     run(["python3", "scripts/release/check_android_shrink.py", str(apk), str(outputs / "mapping/release")],
@@ -161,20 +386,35 @@ def signing(config, request, directory):
     queue.mkdir(parents=True, exist_ok=True, mode=0o700)
     signed = queue / "signed.apk"
     receipt = queue / "receipt.json"
+    request_file = queue / "request.json"
+    queued_unsigned = queue / "unsigned.apk"
     # Publish the request last so the remote signer never sees a partial input.
-    existing = json.loads((queue / "request.json").read_text()) if (queue / "request.json").exists() else None
-    if existing != request:
-        (queue / "request.json").unlink(missing_ok=True)
-        shutil.copyfile(directory / "unsigned.apk", queue / "unsigned.tmp")
-        (queue / "unsigned.tmp").replace(queue / "unsigned.apk")
+    existing = None
+    if request_file.exists():
+        try:
+            existing = json.loads(request_file.read_text())
+        except json.JSONDecodeError:
+            existing = None
+    restage = existing != request
+    if not restage and not (receipt.exists() and signed.exists()) and (directory / "unsigned.apk").exists():
+        restage = not queued_unsigned.exists() or digest(queued_unsigned) != request["unsigned_sha256"]
+    if restage:
+        request_file.unlink(missing_ok=True)
         receipt.unlink(missing_ok=True)
-        atomic_json(queue / "request.json", request)
+        signed.unlink(missing_ok=True)
+        unsigned_tmp = queue / "unsigned.tmp"
+        try:
+            shutil.copyfile(directory / "unsigned.apk", unsigned_tmp)
+            unsigned_tmp.replace(queued_unsigned)
+        finally:
+            unsigned_tmp.unlink(missing_ok=True)
+        atomic_json(request_file, request)
     deadline = time.monotonic() + config.get("signing_timeout_seconds", 1200)
     print("Waiting for the configured signing host", flush=True)
     while time.monotonic() < deadline:
         if receipt.exists() and signed.exists():
             result = json.loads(receipt.read_text())
-            if result.get("source_sha") == request["source_sha"]:
+            if isinstance(result, dict) and result.get("source_sha") == request["source_sha"]:
                 for key in ("unsigned_sha256", "package", "version_code"):
                     if result.get(key) != request[key]:
                         raise ValueError("signing receipt identity mismatch")
@@ -182,7 +422,14 @@ def signing(config, request, directory):
                     raise ValueError("signing receipt certificate mismatch")
                 if result.get("signed_sha256") != digest(signed):
                     raise ValueError("signing receipt digest mismatch")
-                shutil.copyfile(signed, directory / "signed.apk")
+                target = directory / "signed.apk"
+                if signed.resolve() != target.resolve():
+                    signed_tmp = directory / "signed.tmp"
+                    try:
+                        shutil.copyfile(signed, signed_tmp)
+                        signed_tmp.replace(target)
+                    finally:
+                        signed_tmp.unlink(missing_ok=True)
                 atomic_json(directory / "signature.json", result)
                 return
         time.sleep(5)
@@ -264,7 +511,8 @@ def cycle(config, verify_source=None):
         check_history(checkout, previous.get("source_sha"), sha)
         directory = state / "runs" / sha
         directory.mkdir(parents=True, exist_ok=True)
-        code = version_code(checkout, sha, config.get("version_base", VERSION_BASE))
+        # The untagged main-branch build is the beta feed, matching build(name=None).
+        code = version_code(checkout, sha, config.get("version_base", VERSION_BASE), CHANNEL_BETA)
         if previous and code <= previous["version_code"]:
             raise ValueError("new source version must exceed the published version")
         if (directory / "verified.json").exists():

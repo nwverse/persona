@@ -6,8 +6,8 @@
 // the nodes are kept until the map or its folding changes.
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type ReactNode, type RefObject, useSyncExternalStore } from "react";
 import { t } from "../../i18n";
-import { api, enc, errorText, isAbort } from "../../lib/api";
-import { BASE } from "../../lib/base";
+import { api, enc, isAbort } from "../../lib/api";
+import { plainErrorText } from "./plain-error";
 import { type KBDetail, type KBDetailResponse, type KBEntry, type KBList } from "../../lib/kb";
 import { pointDay, pointSources, pointWarns, POINT_KINDS, pointKindLabel } from "../../lib/kb-points";
 import { applyFolds, pickAgain, readPlace, wayTo, withFold, withPick, writePlace, type Place } from "../../lib/kb-map-place";
@@ -24,12 +24,11 @@ import { type MenuAt } from "../../ui/menu-model";
 import { Icon } from "../../ui/icons";
 import { onSegmentKey } from "../../ui/Segmented";
 import { scrollBehavior } from "../../ui/stream/motion";
-import { settingsHref } from "../../lib/settings-href";
 import { currentKBScope } from "./cache";
 import { giveContext } from "../link/handoff";
 import { ErrorBox } from "./KBList";
 import { Card, SectionTitle, TonePill } from "./KBParts";
-import { moveProject, nodeMenu, ProjectHome, TreeRootPanel, useTreeData } from "./ProjectTree";
+import { captureProjectScope, isSameProjectScope, moveProject, nodeMenu, ProjectHome, TreeRootPanel, useMilestoneControl, useTreeData, type ProjectScope } from "./ProjectTree";
 
 const TONE = { accent: "var(--accent)", green: "var(--green)", orange: "var(--orange)" } as const;
 const tint = (c: string, p: number) => `color-mix(in srgb, ${c} ${p}%, var(--surface))`;
@@ -122,7 +121,7 @@ function measure(n: MapNode): Box {
 
 // ── data ────────────────────────────────────────────────
 type View = "topics" | "projects" | "tree";
-type Load = { root: MapNode; failed: number; empty: boolean; off: boolean } | { error: string } | null;
+type Load = { root: MapNode; failed: number; empty: boolean } | { error: string } | null;
 
 /** Every entry of a kind with its detail (a failed detail still gives the entry; `failed` counts them). */
 async function entries(kind: string, signal: AbortSignal, query = ""): Promise<{ list: KBEntry[]; details: Map<string, KBDetail>; failed: number }> {
@@ -137,7 +136,7 @@ async function entries(kind: string, signal: AbortSignal, query = ""): Promise<{
 /** A view's map: read from scratch when the view or `reload` changes (Loading, then the map or the error), and quietly on
  *  `refresh()`: what is drawn stays while it reads, and a drawn map stays when that read fails. */
 function useMapData(view: View, reload: number): [Load, () => void] {
-  // The topic tree (Labs, browser-local): on, the list is asked for the groups above its topics too
+  // The topic tree (Labs): on, the list is asked for the groups above its topics too
   // (GET /kb/topics?groups=1) and drawn as a tree; off, the same read and flat map as before.
   const tree = useSyncExternalStore(subscribeKbTopicTree, kbTopicTree, kbTopicTree);
   const [state, setState] = useState<Record<View, Load>>({ topics: null, projects: null, tree: null });
@@ -152,23 +151,16 @@ function useMapData(view: View, reload: number): [Load, () => void] {
     (async () => {
       try {
         if (view === "topics") {
-          const [{ list, details, failed }, setting] = await Promise.all([
-            entries("topics", ac.signal, tree ? "?groups=1" : ""),
-            // Only to say why the map is empty: a failed read is not the map's error.
-            api<{ kb_topics?: boolean }>("/assistant", { signal: ac.signal }).catch((e): { kb_topics?: boolean } => {
-              if (isAbort(e)) throw e;
-              return {};
-            }),
-          ]);
+          const { list, details, failed } = await entries("topics", ac.signal, tree ? "?groups=1" : "");
           const data: TopicData[] = list.map((entry) => ({ entry, detail: details.get(entry.id) }));
-          setState((s) => ({ ...s, topics: { root: tree ? buildTopicTreeMap(data) : buildTopicMap(data), failed, empty: list.length === 0, off: setting.kb_topics === false } }));
+          setState((s) => ({ ...s, topics: { root: tree ? buildTopicTreeMap(data) : buildTopicMap(data), failed, empty: list.length === 0 } }));
         } else {
           const { list, details, failed } = await entries("projects", ac.signal);
-          setState((s) => ({ ...s, projects: { root: buildProjectMap(list, details), failed, empty: list.length === 0, off: false } }));
+          setState((s) => ({ ...s, projects: { root: buildProjectMap(list, details), failed, empty: list.length === 0 } }));
         }
       } catch (e) {
         if (isAbort(e)) return;
-        const error = errorText(e);
+        const error = plainErrorText(e);
         setState((s) => (quiet && s[view] && "root" in s[view] ? s : { ...s, [view]: { error } }));
       }
     })();
@@ -337,18 +329,25 @@ export function KnowledgeMap({ onToggleSidebar }: { onToggleSidebar: () => void 
   const [mapLoad, refresh] = useMapData(view, reload);
   // The project tree: its own list, drawn by hierarchy or by tag; what the user opened or closed survives a redraw.
   const tree = useTreeData(view === "tree", reload);
+  const milestoneControl = useMilestoneControl();
   const [mode, setMode] = useState<"tree" | "tag">("tree");
   const closed = useRef(new Map<string, boolean>());
   const treeRoot = useMemo(() => (view === "tree" && tree.list ? buildTreeMap(tree.list, tree.parents, mode, closed.current) : null), [view, tree.list, tree.parents, mode]);
-  const load: Load = view === "tree" ? (tree.error && !tree.list ? { error: tree.error } : treeRoot ? { root: treeRoot, failed: 0, empty: !tree.list?.length, off: false } : null) : mapLoad;
-  const [menu, setMenu] = useState<{ node: MapNode; at: MenuAt } | null>(null);
+  const load: Load = view === "tree" ? (tree.error && !tree.list ? { error: tree.error } : treeRoot ? { root: treeRoot, failed: 0, empty: !tree.list?.length } : null) : mapLoad;
+  const [menu, setMenu] = useState<{ node: MapNode; at: MenuAt; scope: ProjectScope } | null>(null);
+  const activeMenu = view === "tree" && menu && menu.node.project && isSameProjectScope(menu.scope) ? menu : null;
+  useEffect(() => {
+    if (menu && !activeMenu) setMenu(null);
+  }, [menu, activeMenu]);
   const [milestoneAsk, setMilestoneAsk] = useState(0);
   const [sheet, setSheet] = useState(false);
   // A map that could not be read while the hub was away, or only in part (some entries' details failed), is read again
   // once it is back (its hello), quietly: what is drawn stays until the new read lands. A map read whole is not, since
   // reading it again means every entry's detail.
   const failed = Boolean(load && ("error" in load || load.failed > 0));
-  useEffect(() => (failed ? onHubEvent("hello", () => refresh()) : undefined), [failed, refresh]);
+  const reconnectRefresh = useRef<() => void>(refresh);
+  reconnectRefresh.current = view === "tree" ? tree.refresh : refresh;
+  useEffect(() => (failed ? onHubEvent("hello", () => reconnectRefresh.current()) : undefined), [failed]);
   const [sel, setSel] = useState("");
   // The folding lives on the nodes (MapNode.collapsed); `folds` counts its changes, so the layout is redone only then.
   const [folds, bump] = useState(0);
@@ -479,7 +478,7 @@ export function KnowledgeMap({ onToggleSidebar }: { onToggleSidebar: () => void 
   const drop = useCallback((a: MapNode, b: MapNode) => void moveProject(treeLive.current, a.project!.id, b.kind === "root" ? null : b.project!.id), []);
   const drag = useMemo<DragApi>(() => ({ canDrop, onDrop: drop }), [canDrop, drop]);
   const dragEnabled = view === "tree" && mode === "tree" && tree.list ? drag : undefined;
-  const onMenu = view === "tree" && tree.list ? (n: MapNode, at: MenuAt) => { if (n.project) setMenu({ node: n, at }); } : undefined;
+  const onMenu = view === "tree" && tree.list ? (n: MapNode, at: MenuAt) => { if (n.project) setMenu({ node: n, at, scope: captureProjectScope() }); } : undefined;
   // The topic tree (root.tree) opens its panel as a sheet on a narrow screen too, where the side panel is not shown.
   const topicSheet = view === "topics" && root?.tree === true;
   const choose = (n: MapNode) => {
@@ -489,7 +488,7 @@ export function KnowledgeMap({ onToggleSidebar }: { onToggleSidebar: () => void 
   };
   const panel = (n: MapNode) => view === "tree"
     ? n.project
-      ? <ProjectHome node={n} data={tree} onOpen={openProject} milestoneAsk={milestoneAsk} onMenu={(el) => setMenu({ node: n, at: { anchor: el } })} />
+      ? <ProjectHome node={n} data={tree} onOpen={openProject} milestoneAsk={milestoneAsk} milestoneControl={milestoneControl} onMenu={(el) => setMenu({ node: n, at: { anchor: el }, scope: captureProjectScope() })} />
       : <TreeRootPanel data={tree} />
     : <Panel node={n} root={load && "root" in load ? load.root : n} parents={parents} failed={load && "root" in load ? load.failed : 0} onOpen={reveal} />;
 
@@ -533,7 +532,7 @@ export function KnowledgeMap({ onToggleSidebar }: { onToggleSidebar: () => void 
       ) : "error" in load ? (
         <div className="mx-auto w-full max-w-[560px] p-6"><ErrorBox text={load.error} onRetry={() => setReload((x) => x + 1)} /></div>
       ) : load.empty ? (
-        <Empty view={view} off={load.off} />
+        <Empty view={view} />
       ) : (
         <div className="flex min-h-0 flex-1">
           <div className="relative min-w-0 flex-1">
@@ -561,29 +560,24 @@ export function KnowledgeMap({ onToggleSidebar }: { onToggleSidebar: () => void 
           )}
         </div>
       )}
-      {menu && menu.node.project && (
-        <Menu items={nodeMenu(tree, menu.node.project, () => { setSel(menu.node.id); setMilestoneAsk((x) => x + 1); setSheet(true); })}
-          anchor={menu.at.anchor ?? null} point={menu.at.point} header={menu.node.title} headerAsWritten width={260} onClose={() => setMenu(null)} />
+      {activeMenu && activeMenu.node.project && (
+        <Menu items={nodeMenu(tree, activeMenu.node.project, () => { setSel(activeMenu.node.id); setMilestoneAsk((x) => x + 1); setSheet(true); }, activeMenu.scope)}
+          anchor={activeMenu.at.anchor ?? null} point={activeMenu.at.point} header={activeMenu.node.title} headerAsWritten width={260} onClose={() => setMenu(null)} />
       )}
     </div>
   );
 }
 
-function Empty({ view, off }: { view: View; off: boolean }) {
+function Empty({ view }: { view: View }) {
   return (
     <div className="flex flex-col items-center px-6 py-16 text-center">
       <span className="mb-3 flex size-10 items-center justify-center rounded-[11px] bg-field text-ink-3">
         <Icon name={view === "topics" ? "light" : "layers"} size={18} />
       </span>
-      <p className="text-[13.5px] font-medium text-ink">{t(view !== "topics" ? "knowledge-knowledgemap.empty_projects" : off ? "knowledge-knowledgemap.empty_off" : "knowledge-knowledgemap.empty_topics")}</p>
+      <p className="text-[13.5px] font-medium text-ink">{t(view !== "topics" ? "knowledge-knowledgemap.empty_projects" : "knowledge-knowledgemap.empty_topics")}</p>
       <p className="mt-1 max-w-[380px] text-[12.5px] leading-relaxed text-ink-3">
-        {t(view !== "topics" ? "knowledge-knowledgemap.empty_projects_body" : off ? "knowledge-knowledgemap.empty_off_body" : "knowledge-knowledgemap.empty_topics_body")}
+        {t(view !== "topics" ? "knowledge-knowledgemap.empty_projects_body" : "knowledge-knowledgemap.empty_topics_body")}
       </p>
-      {view === "topics" && off && (
-        <div className="mt-4">
-          <Button tone="secondary" icon="gear" onClick={() => { location.href = BASE + settingsHref("knowledge", null, false); }}>{t("knowledge-knowledgemap.open_settings")}</Button>
-        </div>
-      )}
     </div>
   );
 }

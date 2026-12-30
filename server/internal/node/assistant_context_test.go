@@ -1,18 +1,21 @@
+//go:build !node_shard || node_assistant
+
 package node
 
 import (
 	"bytes"
-	"context"
 	"encoding/json"
-	"io"
 	"log"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec"
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/prompts"
-	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 const snapA = `**这是主对话**：示例用户平时都在这里找你，接着之前聊过的事往下做。
@@ -24,10 +27,6 @@ const snapA = `**这是主对话**：示例用户平时都在这里找你，接�
 - 飞书日历今天接下来：16:00–17:00 评审
 - 已安排的跟进：没有`
 
-type stdinBuf struct{ bytes.Buffer }
-
-func (*stdinBuf) Close() error { return nil }
-
 // A long conversation about to be let go is compacted first; a compaction makes the next message carry the whole
 // snapshot again.
 func TestAssistantIdleCompaction(t *testing.T) {
@@ -35,7 +34,7 @@ func TestAssistantIdleCompaction(t *testing.T) {
 	const id = "11111111-2222-3333-4444-555555555555"
 	n.state.put(id, sessionState{IsMain: true})
 	in := &stdinBuf{}
-	p := &assistantProc{id: id, agent: "claude", stdin: in}
+	p := testProc(agentexec.ProcessStart{ID: id, Agent: "claude", Stdin: in})
 	n.processes.Register(id, "", p)
 	stream := func(lines ...string) { n.readAssistant(p, strings.NewReader(strings.Join(lines, "\n")+"\n")) }
 	_, commit := n.turnContext(id, contextAnswer{Text: snapA})
@@ -44,10 +43,8 @@ func TestAssistantIdleCompaction(t *testing.T) {
 	stream(`{"type":"stream_event","event":{"type":"message_start","message":{"usage":{"input_tokens":2,"cache_read_input_tokens":180000,"cache_creation_input_tokens":900}}},"parent_tool_use_id":null}`,
 		`{"type":"stream_event","event":{"type":"message_start","message":{"usage":{"input_tokens":2,"cache_read_input_tokens":9000}}},"parent_tool_use_id":"toolu_1"}`,
 		`{"type":"result","subtype":"success"}`)
-	later := time.Now().Add(assistantIdleTimeout + time.Minute)
-	p.mu.Lock()
-	tokens, reap, compact := p.context, p.reapable(later), p.idleCompactable()
-	p.mu.Unlock()
+	later := time.Now().Add(nodeassistant.IdleTimeout + time.Minute)
+	tokens, reap, compact := nowOf(p).Context, p.Reapable(later), p.IdleCompactable()
 	if tokens != 180902 {
 		t.Fatalf("context %d: the main thread's last request, not a subagent's", tokens)
 	}
@@ -56,21 +53,18 @@ func TestAssistantIdleCompaction(t *testing.T) {
 	}
 
 	n.compactIdle(p)
-	if got := strings.TrimSpace(in.String()); got != `{"message":{"content":"/compact","role":"user"},"type":"user"}` {
-		t.Fatalf("sent %s", got)
+	var sent any
+	if err := json.Unmarshal([]byte(in.String()), &sent); err != nil || !reflect.DeepEqual(sent, map[string]any{"type": "user", "message": map[string]any{"role": "user", "content": "/compact"}}) {
+		t.Fatalf("sent %s: %v", in.String(), err)
 	}
-	p.mu.Lock()
-	reap, stuck := p.reapable(time.Now().Add(5*time.Minute)), p.reapable(time.Now().Add(11*time.Minute))
-	p.mu.Unlock()
+	reap, stuck := p.Reapable(time.Now().Add(5*time.Minute)), p.Reapable(time.Now().Add(11*time.Minute))
 	if reap || !stuck {
 		t.Fatalf("while compacting: let go %v; one that never reports back let go after 10 minutes %v", reap, stuck)
 	}
 	stream(`{"type":"system","subtype":"compact_boundary","compact_metadata":{"trigger":"manual","pre_tokens":180902,"post_tokens":9500}}`,
 		`{"type":"result","subtype":"success"}`)
-	p.mu.Lock()
-	tokens, busy := p.context, p.busy
-	reap, compact = p.reapable(time.Now().Add(assistantIdleTimeout+time.Minute)), p.idleCompactable()
-	p.mu.Unlock()
+	tokens, busy := nowOf(p).Context, p.Turning()
+	reap, compact = p.Reapable(time.Now().Add(nodeassistant.IdleTimeout+time.Minute)), p.IdleCompactable()
 	if tokens != 9500 || busy {
 		t.Fatalf("after the compaction: context %d, busy %v", tokens, busy)
 	}
@@ -89,7 +83,7 @@ func TestToolsChangedIsLogged(t *testing.T) {
 	var logs bytes.Buffer
 	n.logger = log.New(&logs, "", 0)
 	const id = "11111111-2222-3333-4444-555555555555"
-	p := &assistantProc{id: id, agent: "claude"}
+	p := testProc(agentexec.ProcessStart{ID: id, Agent: "claude"})
 	start := func(tools string) {
 		n.readAssistant(p, strings.NewReader(`{"type":"system","subtype":"init","tools":[`+tools+`]}`+"\n"))
 	}
@@ -108,16 +102,10 @@ func TestToolsChangedIsLogged(t *testing.T) {
 // context on its first turn, before assistant.send returns or sessions.changed arrives (#17557).
 func TestAssistantContextSendsCwd(t *testing.T) {
 	n := codexTestNode(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	n2hR, n2hW := io.Pipe()
-	h2nR, h2nW := io.Pipe()
-	peer := rpc.New("n", n2hW)
-	hub := rpc.New("h", h2nW)
-	n.peer = peer
-
+	ctx := t.Context()
 	var mu sync.Mutex
 	var calls []map[string]any
-	hub.OnRequest = func(_ context.Context, method string, raw json.RawMessage) (any, error) {
+	peer, closePeer := fakeRuntimePeer(t, func(method string, raw json.RawMessage) (any, error) {
 		if method == "assistant.context" {
 			var body map[string]any
 			_ = json.Unmarshal(raw, &body)
@@ -127,47 +115,44 @@ func TestAssistantContextSendsCwd(t *testing.T) {
 			return map[string]any{"text": "- 现在：测试时间"}, nil
 		}
 		return map[string]any{}, nil
-	}
-	go peer.Serve(ctx, h2nR)
-	go hub.Serve(ctx, n2hR)
-	t.Cleanup(func() {
-		cancel()
-		_ = n2hW.Close()
-		_ = h2nW.Close()
-		_ = n2hR.Close()
-		_ = h2nR.Close()
 	})
+	n.peer = peer
+	t.Cleanup(closePeer)
 
-	// 1. Existing session state supplies cwd to assistantContext(id).
+	// Existing session state supplies cwd to assistantContext(id).
 	const spaceDir = "/home/u/.persona/tracks/qa-plain"
 	n.state.put("sess-known", sessionState{Launcher: "claude", Cwd: spaceDir})
 	_ = n.assistantContext("sess-known")
 
-	// 2. New Codex/app-server start has an empty session id when asking for context, and still carries cwd.
-	_ = n.assistantContextForCwd("", spaceDir, "hello codex")
+	// A new session has no id yet. Only the source kind travels with the query.
+	sources := []proto.MessageSource{
+		{Kind: proto.SourceNotice}, {Kind: proto.SourceSupervision},
+		{Kind: proto.SourceConversation, OwnerQuoted: true},
+		{Kind: proto.SourceExtension, Origin: proto.MessageOriginChannelHuman, Title: "Feishu"},
+	}
+	for i := range sources {
+		n.assistantContextForCwd(withSupervisionDelivery(ctx, &sources[i]), "", spaceDir, "hello codex", "")
+	}
 
-	// 3. Real assistantSend supplies cwd on assistant.context during a send (even if state was not set yet).
-	in := &stdinBuf{}
-	p := viewErrorsClaude(t, n, in)
-	p.cwd = spaceDir
+	// Real assistantSend supplies cwd on assistant.context during a send even when session state has none.
+	viewErrorsClaude(t, n, &stdinBuf{}, func(s *procNow) { s.Cwd = spaceDir })
 	n.state.put(testThread, sessionState{Launcher: "claude", StartedAt: time.Now().UTC()})
-	if _, err := n.assistantSend(context.Background(), testThread, spaceDir, "claude", "hello space", nil, "", ""); err != nil {
+	if _, err := n.assistantSend(withRuntimeInterject(ctx, true), testThread, spaceDir, "claude", "hello space", nil, "", ""); err != nil {
 		t.Fatal(err)
 	}
-
 	mu.Lock()
 	defer mu.Unlock()
-	if len(calls) < 3 {
-		t.Fatalf("expected at least 3 assistant.context calls, got %d", len(calls))
+	if len(calls) < len(sources)+2 {
+		t.Fatalf("missing context calls: %v", calls)
 	}
-	if got, _ := calls[0]["cwd"].(string); got != spaceDir {
-		t.Fatalf("assistantContext(sess-known) cwd = %q, want %q (params=%v)", got, spaceDir, calls[0])
-	}
-	if got, _ := calls[1]["cwd"].(string); got != spaceDir {
-		t.Fatalf("assistantContextForCwd(empty id) cwd = %q, want %q (params=%v)", got, spaceDir, calls[1])
-	}
-	if got, _ := calls[2]["cwd"].(string); got != spaceDir {
-		t.Fatalf("assistantSend assistant.context cwd = %q, want %q (params=%v)", got, spaceDir, calls[2])
+	for i, call := range calls[:len(sources)+2] {
+		var kind any
+		if i > 0 && i <= len(sources) {
+			kind = sources[i-1].Kind
+		}
+		if call["cwd"] != spaceDir || call["message_source_kind"] != kind || i > 0 && call["query"] == nil {
+			t.Fatalf("context %d: want cwd %q and kind %v, got %v", i, spaceDir, kind, call)
+		}
 	}
 }
 
@@ -182,4 +167,121 @@ func notifiedLine(list ...prompts.SnapshotNotified) string {
 		}
 	}
 	return ""
+}
+
+func supervisionQuestion(task, card string, decisions ...prompts.TodoDecision) string {
+	return prompts.RelayMessageText(prompts.RenderSupervise(prompts.Supervise{
+		Asked: true,
+		Entries: []prompts.SuperviseEntry{{
+			ID: task, Title: "Review", Kind: "ask",
+			Asks: []prompts.SuperviseAsk{{ID: card, Text: "Check " + card}},
+			Decisions: prompts.RenderTodoDecisions(prompts.TodoDecisions{
+				Language: "English", Title: "Review", Decisions: decisions,
+			}),
+		}},
+	}), &proto.MessageSource{Kind: proto.SourceSupervision}, card)
+}
+
+func TestSupervisionDecisionDelivery(t *testing.T) {
+	n := codexTestNode(t)
+	withFakeHub(t, n)
+	in := &fakeClaudeIn{}
+	p := viewErrorsClaude(t, n, in)
+	in.p = p
+	ctx := withSupervisionDelivery(t.Context(), &proto.MessageSource{Kind: proto.SourceSupervision})
+	send := func(card string, decisions ...prompts.TodoDecision) string {
+		t.Helper()
+		text := supervisionQuestion("task-1", card, decisions...)
+		if _, err := n.assistantSend(ctx, testThread, p.StartedWith().Cwd, "claude", text, nil, "", ""); err != nil {
+			t.Fatal(err)
+		}
+		lines := in.userLines()
+		line := lines[len(lines)-1]
+		p.CommandLifecycle(line.id, "queued")
+		p.CommandLifecycle(line.id, "started")
+		got := line.text
+		if !strings.Contains(got, "interaction_id="+card) || !strings.Contains(got, "Check "+card) || prompts.RelayMessageID(got) != card {
+			t.Fatalf("lost current request or relay identity: %s", got)
+		}
+		n.readAssistant(p, strings.NewReader(`{"type":"result","subtype":"success"}`+"\n"))
+		return got
+	}
+	first := prompts.TodoDecision{N: 1, Question: "Which branch?", Choice: "keep-stable"}
+	second := prompts.TodoDecision{N: 2, Question: "Release?", Choice: "wait-for-review"}
+	if got := send("card-1", first); !strings.Contains(got, first.Choice) {
+		t.Fatalf("missing initial decision: %s", got)
+	}
+	if got := send("card-2", first, second); strings.Contains(got, first.Choice) || !strings.Contains(got, second.Choice) {
+		t.Fatalf("expected only the appended decision: %s", got)
+	}
+	if got := send("card-3", first, second); strings.Contains(got, first.Choice) || strings.Contains(got, second.Choice) {
+		t.Fatalf("replayed unchanged decisions: %s", got)
+	}
+	n.contextCompacted(testThread)
+	if got := send("card-4", first, second); !strings.Contains(got, first.Choice) || !strings.Contains(got, second.Choice) {
+		t.Fatalf("missing decisions after compaction: %s", got)
+	}
+}
+
+// Exercise invalidation through real node lifecycle events.
+func TestSupervisionDecisionNeedsSuccessfulTurn(t *testing.T) {
+	row := prompts.TodoDecision{N: 1, Question: "Release?", Choice: "Wait"}
+	text := supervisionQuestion("task", "card", row)
+	for _, test := range []string{"failed turn", "queued", "compaction during write", "replacement process", "ordinary input"} {
+		t.Run(test, func(t *testing.T) {
+			n := codexTestNode(t)
+			p := viewErrorsClaude(t, n, &stdinBuf{})
+			_, commit := p.SupervisionInput(text, true, func() {})
+			success := func() {
+				n.readAssistant(p, strings.NewReader(`{"type":"result","subtype":"success"}`+"\n"))
+			}
+			supervised := true
+			switch test {
+			case "failed turn":
+				commit()
+				n.readAssistant(p, strings.NewReader(`{"type":"result","subtype":"error_during_execution","is_error":true,"result":"request failed"}`+"\n"))
+			case "queued":
+				id := holdsInput(t, p, true, agentexec.ProcessInput{Supervision: true})
+				commit()
+				p.CommandLifecycle(id, "cancelled")
+				success()
+			case "compaction during write":
+				n.contextCompacted(testThread)
+				commit()
+				success()
+			case "replacement process":
+				commit()
+				success()
+				p = testProc(agentexec.ProcessStart{ID: testThread})
+			case "ordinary input":
+				commit()
+				success()
+				supervised = false
+			}
+			if got, _ := p.SupervisionInput(text, supervised, func() {}); got != text {
+				t.Fatalf("reused an unconfirmed decision or changed ordinary input: %s", got)
+			}
+		})
+	}
+}
+
+func TestSupervisionDecisionCodexReceipts(t *testing.T) {
+	n := codexTestNode(t)
+	p, c, _ := newFakeCodex(t, n, t.TempDir(), func(s *procNow) { s.ID = testThread })
+	n.processes.Register(testThread, "", p)
+	row := prompts.TodoDecision{N: 1, Question: "Which release?", Choice: "stable"}
+	text := supervisionQuestion("task", "card", row)
+	_, commit := p.SupervisionInput(text, true, func() {})
+	// A fast result can beat the writer's receipt.
+	n.codexNotified(c, "turn/completed", json.RawMessage(`{"turn":{"id":"first","status":"completed"}}`))
+	commit()
+	got, commit := p.SupervisionInput(text, true, func() {})
+	if strings.Contains(got, row.Choice) {
+		t.Fatalf("lost confirmed prefix: %s", got)
+	}
+	commit()
+	n.codexNotified(c, "turn/completed", json.RawMessage(`{"turn":{"id":"second","status":"interrupted"}}`))
+	if got, _ := p.SupervisionInput(text, true, func() {}); got != text {
+		t.Fatalf("reused history after interruption: %s", got)
+	}
 }

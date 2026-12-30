@@ -4,9 +4,28 @@
  * Pure TypeScript so every state transition, privacy masking rule, and payload mapping
  * is verified in host unit tests.
  */
+import { conflictingCardUris, parseCardUri, validCardId } from './CardRoutes.ts';
+import type { SessionRouteOwner } from './SessionRouteOwner.ts';
+export { buildCardUri } from './CardRoutes.ts';
+import { countdownMs, elapsedSinceMs } from './WidgetSnapshot.ts';
+import { requiresLockRedaction } from './LockScreenLiveFormState.ts';
+export { MeetingEventFence } from './LockScreenLiveFormState.ts';
+import { payloadRequiresReview } from './QuickApprovalGuard.ts';
+
+interface LivePrivacy {
+  locked?: boolean;
+  lockScreenRedacted?: boolean;
+  redacted?: boolean;
+}
+
+export function allowLiveDetails(state: LivePrivacy): boolean {
+  return state.locked !== true && state.lockScreenRedacted !== true && state.redacted !== true;
+}
+
 export type FleetPhase = 'needsYou' | 'working' | 'done' | 'none';
 export type FleetItemKind = 'permission' | 'plan' | 'question' | 'screen' | 'working' | 'unread';
 export type FleetLifecycleStep = 'start' | 'update' | 'endSoon' | 'nothing';
+export type FleetActionButtons = 'permissionAllowDeny' | 'permissionDenyOnly' | 'planViewApprove' | null;
 
 export interface FleetItemProgress {
   done: number;
@@ -14,15 +33,24 @@ export interface FleetItemProgress {
 }
 
 export interface FleetItem {
+  readonly owner?: SessionRouteOwner;
   id: string;
   title: string;
   place: string;
   kind: FleetItemKind;
   detail: string;
   interaction: string;
+  interactionCreatedAt?: string;
+  allowBlocked?: boolean;
   since: number;
   background: boolean;
   progress: FleetItemProgress | undefined;
+}
+
+export interface FleetQuickApproveOverlayOptions {
+  readonly unverifiedInteractionIds?: ReadonlySet<string> | readonly string[];
+  readonly knownOccurrences?: ReadonlyMap<string, string>;
+  readonly owner?: SessionRouteOwner;
 }
 
 export interface FleetStats {
@@ -31,7 +59,7 @@ export interface FleetStats {
   requests: number;
 }
 
-export interface FleetLiveState {
+export interface FleetLiveState extends LivePrivacy {
   phase: FleetPhase;
   needsYou: number;
   working: number;
@@ -44,6 +72,7 @@ export interface FleetLiveState {
 }
 
 export interface FleetSessionSummary {
+  readonly owner?: SessionRouteOwner;
   machine: string;
   session: string;
   title: string;
@@ -59,6 +88,8 @@ export interface FleetSessionSummary {
   progressStarted: number;
   interactionKind: string;
   interactionId: string;
+  interactionCreatedAt?: string;
+  allowBlocked?: boolean;
 }
 
 export interface FleetStrings {
@@ -116,7 +147,8 @@ export interface FleetLiveViewSpec {
 
 export type MeetingLivePhase = 'upcoming' | 'starting_soon' | 'live' | 'ended' | 'none';
 
-export interface MeetingLiveState {
+export interface MeetingLiveState extends LivePrivacy {
+  revision?: number;
   phase: MeetingLivePhase;
   meetingId: string;
   title: string;
@@ -142,7 +174,8 @@ export interface MeetingLiveStrings {
 
 export type SwarmLivePhase = 'active' | 'waiting' | 'done' | 'none';
 
-export interface SwarmLiveState {
+export interface SwarmLiveState extends LivePrivacy {
+  readonly owner?: SessionRouteOwner;
   phase: SwarmLivePhase;
   swarmId: string;
   title: string;
@@ -172,7 +205,7 @@ export interface LiveViewOpenRouteDecision {
   readonly routeJson: string;
 }
 
-export interface MeetingLiveScheduleEntry {
+export interface MeetingLiveScheduleEntry extends LivePrivacy {
   readonly id: string;
   readonly title: string;
   readonly provider: string;
@@ -194,6 +227,7 @@ export interface OverviewLiveMeetingSource {
 }
 
 export interface SwarmSessionLiveInput {
+  readonly owner?: SessionRouteOwner;
   readonly machine: string;
   readonly session: string;
   readonly swarmId: string;
@@ -208,7 +242,7 @@ export interface SwarmSessionLiveInput {
 
 export type RecordingLivePhase = 'recording' | 'paused' | 'uploading' | 'none';
 
-export interface RecordingLiveState {
+export interface RecordingLiveState extends LivePrivacy {
   phase: RecordingLivePhase;
   recordingId: string;
   topic: string;
@@ -278,6 +312,196 @@ export function isFleetItemNeedsYou(item: FleetItem): boolean {
   return item.kind !== 'working' && item.kind !== 'unread';
 }
 
+/**
+ * Resolves which Live View quick-action buttons an item offers (`apple/Shared/FleetState.swift` `actionButtons`):
+ * - `permission` + `allowBlocked` -> `'permissionDenyOnly'` (keeps `interaction` + `interactionCreatedAt` for Deny)
+ * - `permission` + `!allowBlocked` -> `'permissionAllowDeny'`
+ * - `plan` + `allowBlocked` -> `null` (tap opens card; plans have no Deny button on Live View)
+ * - `plan` + `!allowBlocked` -> `'planViewApprove'`
+ * - other kinds or empty `interaction` -> `null`
+ */
+export function fleetItemActionButtons(item: FleetItem | undefined | null): FleetActionButtons {
+  if (!item) return null;
+  const id = sanitizeFleetInteractionId(item.interaction || '');
+  if (!id) return null;
+  if (item.kind === 'permission') {
+    return item.allowBlocked === true ? 'permissionDenyOnly' : 'permissionAllowDeny';
+  }
+  if (item.kind === 'plan') {
+    return item.allowBlocked === true ? null : 'planViewApprove';
+  }
+  return null;
+}
+
+/** First fleet item with a quick-action button (`apple/Shared/FleetState.swift` `firstActionable`). */
+export function firstActionableFleetItem(state: FleetLiveState): FleetItem | undefined {
+  for (let i = 0; i < state.items.length; i++) {
+    if (fleetItemActionButtons(state.items[i]) !== null) {
+      return state.items[i];
+    }
+  }
+  return undefined;
+}
+
+function toInteractionIdSet(ids: ReadonlySet<string> | readonly string[] | undefined): Set<string> {
+  const out = new Set<string>();
+  if (!ids) return out;
+  if (Array.isArray(ids)) {
+    for (let i = 0; i < ids.length; i++) {
+      const id = (ids[i] || '').trim();
+      if (id) out.add(id);
+    }
+    return out;
+  }
+  (ids as ReadonlySet<string>).forEach((value: string): void => {
+    const id = (value || '').trim();
+    if (id) out.add(id);
+  });
+  return out;
+}
+
+function sameFleetOwner(a: SessionRouteOwner | undefined, b: SessionRouteOwner | undefined): boolean {
+  if (!a || !b) return true;
+  return a.profile === b.profile && a.manager === b.manager;
+}
+
+function cloneFleetItem(item: FleetItem, overrides?: {
+  interaction?: string;
+  interactionCreatedAt?: string;
+  allowBlocked?: boolean;
+}): FleetItem {
+  return {
+    owner: item.owner,
+    id: item.id,
+    title: item.title,
+    place: item.place,
+    kind: item.kind,
+    detail: item.detail,
+    interaction: overrides?.interaction !== undefined ? overrides.interaction : item.interaction,
+    interactionCreatedAt: overrides?.interactionCreatedAt !== undefined
+      ? overrides.interactionCreatedAt
+      : item.interactionCreatedAt,
+    allowBlocked: overrides?.allowBlocked !== undefined ? overrides.allowBlocked : item.allowBlocked,
+    since: item.since,
+    background: item.background,
+    progress: item.progress
+  };
+}
+
+/**
+ * Withholds quick Allow / Approve on fleet items matching `blockedInteractionIds` (or fail-closed
+ * unverified / occurrence-mismatched local decisions), keeping `interaction` and
+ * `interactionCreatedAt` intact so permission rows retain quick Deny with
+ * `X-Persona-Interaction-Created-At` (`apple/Shared/FleetState.swift` `hidingQuickApprove(for:)`).
+ * Preserves existing server-provided `allowBlocked: true` monotonically.
+ */
+export function hideFleetQuickApprove(
+  state: FleetLiveState,
+  blockedInteractionIds: ReadonlySet<string> | readonly string[],
+  options?: FleetQuickApproveOverlayOptions
+): FleetLiveState {
+  const blockedSet = toInteractionIdSet(blockedInteractionIds);
+  const unverifiedSet = toInteractionIdSet(options?.unverifiedInteractionIds);
+  const knownOccurrences = options?.knownOccurrences;
+  const overlayOwner = options?.owner;
+  const hasKnownOccurrences = Boolean(knownOccurrences && knownOccurrences.size > 0);
+  if (blockedSet.size === 0 && unverifiedSet.size === 0 && !hasKnownOccurrences) {
+    return state;
+  }
+  let changed = false;
+  const nextItems: FleetItem[] = [];
+  for (let i = 0; i < state.items.length; i++) {
+    const item = state.items[i];
+    const id = sanitizeFleetInteractionId(item.interaction || '');
+    let nextBlocked = item.allowBlocked === true;
+    if (id && !nextBlocked && sameFleetOwner(item.owner, overlayOwner)) {
+      if (blockedSet.has(id) || unverifiedSet.has(id)) {
+        nextBlocked = true;
+      } else if (knownOccurrences && knownOccurrences.has(id)) {
+        const knownOcc = (knownOccurrences.get(id) || '').trim();
+        const itemOcc = (item.interactionCreatedAt || '').trim();
+        if (knownOcc && (!itemOcc || itemOcc !== knownOcc)) {
+          nextBlocked = true;
+        }
+      }
+    }
+    if (nextBlocked !== (item.allowBlocked === true)) {
+      changed = true;
+      nextItems.push(cloneFleetItem(item, { allowBlocked: nextBlocked }));
+    } else {
+      nextItems.push(item);
+    }
+  }
+  if (!changed) return state;
+  return {
+    phase: state.phase,
+    needsYou: state.needsYou,
+    working: state.working,
+    unread: state.unread,
+    items: nextItems,
+    workingSince: state.workingSince,
+    assistant: state.assistant,
+    locked: state.locked,
+    lockScreenRedacted: state.lockScreenRedacted,
+    redacted: state.redacted,
+    details: state.details,
+    stats: state.stats
+  };
+}
+
+/**
+ * Projects `FleetLiveState` for lock-screen detail visibility (`apple/Shared/FleetState.swift` `tailored(details:)`).
+ * When details are hidden or redacted, clears `interaction`, `interactionCreatedAt`, and `allowBlocked`
+ * so lock-screen cards never expose quick-action bindings or review metadata.
+ */
+export function tailorFleetLockDetails(state: FleetLiveState, lockDetails: boolean): FleetLiveState {
+  const effectiveDetails = lockDetails && allowLiveDetails(state);
+  if (!effectiveDetails) {
+    const stripped: FleetItem[] = [];
+    for (let i = 0; i < state.items.length; i++) {
+      const item = state.items[i];
+      stripped.push(cloneFleetItem(item, {
+        interaction: '',
+        interactionCreatedAt: '',
+        allowBlocked: false
+      }));
+    }
+    return {
+      phase: state.phase,
+      needsYou: state.needsYou,
+      working: state.working,
+      unread: state.unread,
+      items: stripped,
+      workingSince: state.workingSince,
+      assistant: state.assistant,
+      locked: state.locked,
+      lockScreenRedacted: state.lockScreenRedacted,
+      redacted: state.redacted,
+      details: false,
+      stats: state.stats
+    };
+  }
+  if (state.details) return state;
+  return {
+    phase: state.phase,
+    needsYou: state.needsYou,
+    working: state.working,
+    unread: state.unread,
+    items: state.items,
+    workingSince: state.workingSince,
+    assistant: state.assistant,
+    locked: state.locked,
+    lockScreenRedacted: state.lockScreenRedacted,
+    redacted: state.redacted,
+    details: true,
+    stats: state.stats
+  };
+}
+
+function isUnverifiedCachedSource(obj: Record<string, Object>): boolean {
+  return readBool(obj, 'cached', false) || readBool(obj, 'stale', false) || obj['authoritative_live'] === false;
+}
+
 export function fleetItemProgressPercent(item: FleetItem): number {
   if (!item.progress || item.progress.started <= 0) return -1;
   const clamped = Math.max(0, Math.min(item.progress.done, item.progress.started));
@@ -285,8 +509,11 @@ export function fleetItemProgressPercent(item: FleetItem): number {
 }
 
 /** Lenient decoder matching Swift `FleetState.init(from:)` and Go `hub.FleetState`. */
-export function decodeFleetState(raw: Record<string, Object>, lockDetails: boolean): FleetLiveState {
+export function decodeFleetState(raw: Record<string, Object>, lockDetails: boolean, owner?: SessionRouteOwner): FleetLiveState {
   const source = readObject(raw, 'fleet') || raw;
+  const locked = requiresLockRedaction(raw) || requiresLockRedaction(source);
+  lockDetails = lockDetails && !locked;
+  const cachedSource = isUnverifiedCachedSource(raw) || isUnverifiedCachedSource(source);
   const rawPhase = readString(source, 'phase', '');
   const needsYou = Math.max(0, Math.floor(readNumber(source, 'needsYou', 0)));
   const working = Math.max(0, Math.floor(readNumber(source, 'working', 0)));
@@ -310,13 +537,27 @@ export function decodeFleetState(raw: Record<string, Object>, lockDetails: boole
     const progress: FleetItemProgress | undefined = progressRaw && readNumber(progressRaw, 'started', 0) > 0
       ? { done: Math.max(0, Math.floor(readNumber(progressRaw, 'done', 0))), started: Math.floor(readNumber(progressRaw, 'started', 0)) }
       : undefined;
+    const interaction = lockDetails ? sanitizeFleetInteractionId(readString(item, 'interaction')) : '';
+    const rawCreatedAt = readString(item, 'interactionCreatedAt').trim() ||
+      readString(item, 'interaction_created_at').trim();
+    const interactionCreatedAt = lockDetails && interaction ? rawCreatedAt : '';
+    const itemCached = cachedSource || isUnverifiedCachedSource(item);
+    // Unconditionally fail closed on cached/stale/non-authoritative rows (matches QuickApprovalGuard.establishesReviewState).
+    const rawAllowBlocked = readBool(item, 'allowBlocked', false) ||
+      readBool(item, 'allow_blocked', false) ||
+      payloadRequiresReview(item) ||
+      (itemCached && (kind === 'permission' || kind === 'plan'));
+    const allowBlocked = lockDetails && interaction ? rawAllowBlocked : false;
     items.push({
+      owner: owner,
       id: id,
       title: readString(item, 'title'),
       place: readString(item, 'place'),
       kind: kind,
       detail: readString(item, 'detail'),
-      interaction: lockDetails ? readString(item, 'interaction') : '',
+      interaction: interaction,
+      interactionCreatedAt: interactionCreatedAt,
+      allowBlocked: allowBlocked,
       since: Math.max(0, readNumber(item, 'since', 0)),
       background: readBool(item, 'background', false),
       progress: progress
@@ -336,6 +577,7 @@ export function decodeFleetState(raw: Record<string, Object>, lockDetails: boole
     items: items.slice(0, 3),
     workingSince: Math.max(0, readNumber(source, 'workingSince', 0)),
     assistant: readBool(source, 'assistant', false),
+    locked: locked,
     details: lockDetails,
     stats: stats
   };
@@ -360,13 +602,19 @@ export function deriveFleetFromSessions(sessions: FleetSessionSummary[], lockDet
     if (isNeeds) {
       const kind: FleetItemKind = s.interactionKind === 'permission' || s.interactionKind === 'plan' || s.interactionKind === 'question'
         ? s.interactionKind as FleetItemKind : 'screen';
+      const interaction = lockDetails ? sanitizeFleetInteractionId(s.interactionId || '') : '';
+      const interactionCreatedAt = lockDetails && interaction ? (s.interactionCreatedAt || '').trim() : '';
+      const allowBlocked = lockDetails && interaction ? s.allowBlocked === true : false;
       needs.push({
+        owner: s.owner,
         id: id,
         title: s.title,
         place: s.place,
         kind: kind,
         detail: s.detail,
-        interaction: lockDetails ? s.interactionId : '',
+        interaction: interaction,
+        interactionCreatedAt: interactionCreatedAt,
+        allowBlocked: allowBlocked,
         since: s.updatedAtSec,
         background: false,
         progress: undefined
@@ -378,6 +626,7 @@ export function deriveFleetFromSessions(sessions: FleetSessionSummary[], lockDet
         ? { done: Math.min(Math.max(0, s.progressDone), s.progressStarted), started: s.progressStarted }
         : undefined;
       working.push({
+        owner: s.owner,
         id: id,
         title: s.title,
         place: s.place,
@@ -390,6 +639,7 @@ export function deriveFleetFromSessions(sessions: FleetSessionSummary[], lockDet
       });
     } else if (s.state === 'unread') {
       unread.push({
+        owner: s.owner,
         id: id,
         title: s.title,
         place: s.place,
@@ -440,6 +690,7 @@ export function shouldClearFleetNow(shown: FleetLiveState | undefined, next: Fle
 }
 
 export function fleetFingerprint(state: FleetLiveState): string {
+  const disclosed = state.details && allowLiveDetails(state);
   return JSON.stringify({
     phase: state.phase,
     needsYou: state.needsYou,
@@ -447,13 +698,19 @@ export function fleetFingerprint(state: FleetLiveState): string {
     unread: state.unread,
     workingSince: Math.floor(state.workingSince),
     assistant: state.assistant,
-    details: state.details,
+    details: disclosed,
     items: state.items.map((item) => ({
       id: item.id,
-      title: state.details ? item.title : '',
-      place: state.details ? item.place : '',
+      profile: item.owner?.profile,
+      manager: item.owner?.manager,
+      title: disclosed ? item.title : '',
+      place: disclosed ? item.place : '',
       kind: item.kind,
-      detail: state.details ? item.detail : '',
+      detail: disclosed ? item.detail : '',
+      interaction: disclosed ? (item.interaction || '') : '',
+      interactionCreatedAt: disclosed ? (item.interactionCreatedAt || '') : '',
+      allowBlocked: disclosed ? item.allowBlocked === true : false,
+      actionButtons: disclosed ? (fleetItemActionButtons(item) || '') : '',
       bg: item.background,
       p: item.progress ? `${item.progress.done}/${item.progress.started}` : ''
     }))
@@ -512,6 +769,7 @@ function detailedLine(item: FleetItem, strings: FleetStrings): string {
  * - none:     #FF0071E3 (Persona blue)
  */
 export function buildFleetLiveViewSpec(state: FleetLiveState, strings: FleetStrings, nowMs: number = Date.now()): FleetLiveViewSpec {
+  const details = state.details && allowLiveDetails(state);
   const totalActive = state.needsYou + state.working + state.unread;
   const first = state.items[0];
   const second = state.items[1];
@@ -556,9 +814,9 @@ export function buildFleetLiveViewSpec(state: FleetLiveState, strings: FleetStri
 
   const content: LiveViewRichSegment[] = [];
   if (first) {
-    const primaryLine = state.details ? detailedLine(first, strings) : anonymousLine(first, strings);
+    const primaryLine = details ? detailedLine(first, strings) : anonymousLine(first, strings);
     const lines: string[] = [primaryLine.slice(0, 120)];
-    if (state.details && second) {
+    if (details && second) {
       const extra = hidden > 0 ? ' ' + strings.moreSuffix.replace('{count}', String(hidden)) : '';
       lines.push((detailedLine(second, strings) + extra).slice(0, 120));
     } else if (hidden > 0) {
@@ -572,7 +830,7 @@ export function buildFleetLiveViewSpec(state: FleetLiveState, strings: FleetStri
   }
 
   const progressPct = first ? fleetItemProgressPercent(first) : -1;
-  const elapsedMs = state.workingSince > 0 ? Math.max(0, Math.floor(nowMs - state.workingSince * 1000)) : 0;
+  const elapsedMs = elapsedSinceMs(state.workingSince * 1000, nowMs);
 
   let capsuleKind: 'text' | 'timer' | 'progress' = 'text';
   let layoutKind: 'default' | 'progress' | 'pickup' = 'default';
@@ -585,12 +843,12 @@ export function buildFleetLiveViewSpec(state: FleetLiveState, strings: FleetStri
   } else if (state.phase === 'working' && state.workingSince > 0) {
     capsuleKind = 'timer';
     layoutKind = 'pickup';
-    pickupTitle = state.details && first?.title ? first.title.slice(0, 64) : strings.workingCount.replace('{count}', String(state.working));
+    pickupTitle = details && first?.title ? first.title.slice(0, 64) : strings.workingCount.replace('{count}', String(state.working));
     pickupContent = '${placeholder.timer}';
   } else if (state.phase === 'needsYou' && first) {
     layoutKind = 'pickup';
-    pickupTitle = state.details && first.title ? first.title.slice(0, 64) : title;
-    pickupContent = (state.details && first.detail ? first.detail : anonymousLine(first, strings)).slice(0, 96);
+    pickupTitle = details && first.title ? first.title.slice(0, 64) : title;
+    pickupContent = (details && first.detail ? first.detail : anonymousLine(first, strings)).slice(0, 96);
   }
 
   // Deep-link directly when there is a single active agent OR a single urgent Needs-You agent
@@ -626,6 +884,31 @@ export function buildFleetLiveViewSpec(state: FleetLiveState, strings: FleetStri
   };
 }
 
+const MAX_FLEET_INTERACTION_ID_LEN: number = 512;
+
+/**
+ * Validate an opaque server `InteractionID` for LiveView card params.
+ * Unlike route slugs, server interaction IDs may contain internal spaces (e.g. "card 1")
+ * and exceed 128 chars; reject control/bidi characters BEFORE trimming, blank values,
+ * IPC oversize (>512 chars), and sensitive patterns.
+ */
+export function sanitizeFleetInteractionId(raw: string): string {
+  const source = raw || '';
+  if (!source || ROUTE_ID_FORBIDDEN_RE.test(source)) return '';
+  const value = source.trim();
+  if (!value || value.length > MAX_FLEET_INTERACTION_ID_LEN) return '';
+  if (isLiveViewSensitive(value)) return '';
+  return value;
+}
+
+export function sanitizeFleetTimestamp(raw: string): string {
+  const value = (raw || '').trim();
+  if (!value || value.length > 64) return '';
+  if (!/^[0-9T:.\-+Z]+$/.test(value)) return '';
+  if (isLiveViewSensitive(value)) return '';
+  return value;
+}
+
 /** Builds bounded (<= 50 pairs) string parameters for API 26 `LiveViewCardExtensionAbility.onRender`. */
 export function buildCustomLiveViewParams(
   state: FleetLiveState,
@@ -633,6 +916,7 @@ export function buildCustomLiveViewParams(
   subtitle: string,
   strings: FleetStrings
 ): Record<string, string> {
+  const details = state.details && allowLiveDetails(state);
   const params: Record<string, string> = {
     mode: 'fleet',
     phase: state.phase,
@@ -641,14 +925,26 @@ export function buildCustomLiveViewParams(
     needsYou: String(state.needsYou),
     working: String(state.working),
     unread: String(state.unread),
-    details: state.details ? '1' : '0'
+    details: details ? '1' : '0'
   };
   const visibleItems = state.items.slice(0, 3);
   for (let i = 0; i < visibleItems.length; i++) {
     const item = visibleItems[i];
-    const line = state.details ? detailedLine(item, strings) : anonymousLine(item, strings);
-    params['item' + String(i)] = line.slice(0, 120);
-    params['itemKind' + String(i)] = item.kind;
+    const line = details ? detailedLine(item, strings) : anonymousLine(item, strings);
+    const idx = String(i);
+    params['item' + idx] = line.slice(0, 120);
+    params['itemKind' + idx] = item.kind;
+    if (details) {
+      const safeInteraction = sanitizeFleetInteractionId(item.interaction || '');
+      const safeCreatedAt = safeInteraction ? sanitizeFleetTimestamp(item.interactionCreatedAt || '') : '';
+      const buttons = safeInteraction
+        ? fleetItemActionButtons(cloneFleetItem(item, { interaction: safeInteraction }))
+        : null;
+      params['itemAction' + idx] = buttons || '';
+      params['itemAllowBlocked' + idx] = item.allowBlocked === true ? '1' : '0';
+      params['itemInteraction' + idx] = safeInteraction;
+      params['itemCreatedAt' + idx] = safeCreatedAt;
+    }
   }
   return params;
 }
@@ -670,12 +966,10 @@ export function buildRecordingLiveViewSpec(
   strings: RecordingLiveStrings,
   nowMs: number = Date.now()
 ): FleetLiveViewSpec {
-  const topic = (state.topic || '').trim() || strings.defaultTopic;
-  const elapsedMs = state.elapsedMs > 0
-    ? Math.floor(state.elapsedMs)
-    : state.startedAtMs > 0
-      ? Math.max(0, Math.floor(nowMs - state.startedAtMs))
-      : 0;
+  const details = allowLiveDetails(state);
+  const topic = (details ? (state.topic || '').trim() : '') || strings.defaultTopic;
+  const elapsedMs = state.phase === 'recording' && state.startedAtMs > 0
+    ? elapsedSinceMs(state.startedAtMs, nowMs) : nonNegativeInt(state.elapsedMs);
 
   let title = strings.recordingTitle;
   let capsuleBg = '#FFD93A3A';
@@ -691,7 +985,7 @@ export function buildRecordingLiveViewSpec(
     capsuleTitle = strings.capsuleUploading;
   }
 
-  const statusLine = (state.statusText || '').trim();
+  const statusLine = details ? (state.statusText || '').trim() : '';
   const body = statusLine ? (topic + ' · ' + statusLine).slice(0, 120) : topic.slice(0, 120);
   const customParams: Record<string, string> = {
     mode: 'recording',
@@ -699,7 +993,8 @@ export function buildRecordingLiveViewSpec(
     title: title.slice(0, 120),
     topic: topic.slice(0, 120),
     status: (statusLine || title).slice(0, 120),
-    recordingId: state.recordingId.slice(0, 64),
+    recordingId: details ? sanitizeLiveViewRouteId(state.recordingId, 64) : '',
+    startedAtEpochMs: String(nonNegativeInt(state.startedAtMs)),
     participant: state.participantMode ? '1' : '0'
   };
 
@@ -722,6 +1017,7 @@ export function buildRecordingLiveViewSpec(
     pickupContent: '${placeholder.timer}',
     targetMachine: '',
     targetSession: '',
+    targetDest: 'recording',
     keepTimeSec: state.phase === 'none' ? 0 : 15,
     isMute: true,
     customAbilityName: state.phase === 'none' ? undefined : LIVE_VIEW_CARD_ABILITY_NAME,
@@ -739,6 +1035,8 @@ export function sampleFleetState(phase: string, lockDetails: boolean, nowMs: num
     kind: 'permission',
     detail: 'Bash: hvigorw assembleHap',
     interaction: lockDetails ? 'demo-plan-review' : '',
+    interactionCreatedAt: lockDetails ? new Date((nowSec - 90) * 1000).toISOString() : '',
+    allowBlocked: false,
     since: nowSec - 90,
     background: false,
     progress: undefined
@@ -817,7 +1115,7 @@ function clipLiveViewText(text: string, maxChars: number): string {
   return chars.slice(0, Math.max(1, maxChars - 1)).join('') + '…';
 }
 
-const INVISIBLE_BIDI_RE = /[\u00ad\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]/g;
+const INVISIBLE_BIDI_RE = /[\u00ad\u061c\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]/g;
 const CONTROL_CHARS_RE = /[\u0000-\u001f\u007f-\u009f]/g;
 
 function normalizeLiveViewInput(raw: string): string {
@@ -830,7 +1128,7 @@ function normalizeLiveViewInput(raw: string): string {
     .trim();
 }
 
-const ROUTE_ID_FORBIDDEN_RE = /[\u0000-\u001f\u007f-\u009f\u00ad\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]/;
+const ROUTE_ID_FORBIDDEN_RE = /[\u0000-\u001f\u007f-\u009f\u00ad\u061c\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]/;
 
 function isLiveViewSensitive(raw: string): boolean {
   const spaced = normalizeLiveViewInput(raw);
@@ -857,7 +1155,7 @@ function sanitizeLiveViewLabel(raw: string, maxChars: number): LiveViewSanitized
 
 function sanitizeLiveViewRouteId(raw: string, maxLen: number = 256): string {
   const value = raw || '';
-  if (!value || value.length > maxLen) return '';
+  if (!value || value.length > maxLen || !validCardId(value, 'meetingId')) return '';
   if (value !== value.trim()) return '';
   if (ROUTE_ID_FORBIDDEN_RE.test(value)) return '';
   if (isLiveViewSensitive(value)) return '';
@@ -895,8 +1193,8 @@ export function buildMeetingLiveViewSpec(
   nowMs: number = Date.now()
 ): FleetLiveViewSpec {
   const alive = state.phase === 'upcoming' || state.phase === 'starting_soon' || state.phase === 'live';
-  const safeTitle = state.lockDetails ? sanitizeLiveViewLabel(state.title, 64) : { text: '', redacted: false };
-  const safeProvider = state.lockDetails ? sanitizeLiveViewLabel(state.provider, 32) : { text: '', redacted: false };
+  const safeTitle = state.lockDetails && allowLiveDetails(state) ? sanitizeLiveViewLabel(state.title, 64) : { text: '', redacted: false };
+  const safeProvider = state.lockDetails && allowLiveDetails(state) ? sanitizeLiveViewLabel(state.provider, 32) : { text: '', redacted: false };
   const topic = state.lockDetails && !safeTitle.redacted && !safeProvider.redacted && safeTitle.text
     ? safeTitle.text
     : strings.redactedTopic;
@@ -908,24 +1206,19 @@ export function buildMeetingLiveViewSpec(
   let capsuleBg = '#FF4F46E5';
   let capsuleTitle = strings.capsuleUpcoming;
   let isCountdown = true;
-  let timerMs = state.startsAtMs > 0 ? Math.max(0, Math.floor(state.startsAtMs - nowMs)) : 0;
+  let timerMs = countdownMs(state.startsAtMs, nowMs);
 
   if (state.phase === 'starting_soon') {
     title = strings.startingSoonTitle;
     capsuleBg = '#FFB35400';
     capsuleTitle = strings.capsuleUpcoming;
     isCountdown = true;
-    timerMs = state.startsAtMs > 0 ? Math.max(0, Math.floor(state.startsAtMs - nowMs)) : 0;
   } else if (state.phase === 'live') {
     title = strings.liveTitle;
     capsuleBg = '#FF1F8F54';
     capsuleTitle = strings.capsuleLive;
     isCountdown = false;
-    timerMs = state.elapsedMs > 0
-      ? Math.floor(state.elapsedMs)
-      : state.startsAtMs > 0
-        ? Math.max(0, Math.floor(nowMs - state.startsAtMs))
-        : 0;
+    timerMs = state.startsAtMs > 0 ? elapsedSinceMs(state.startsAtMs, nowMs) : nonNegativeInt(state.elapsedMs);
   }
 
   const statusParts: string[] = [];
@@ -945,6 +1238,8 @@ export function buildMeetingLiveViewSpec(
     topic: safeTopic,
     status: safeStatus,
     autoJoin: state.autoJoinEnabled ? '1' : '0',
+    targetEpochMs: isCountdown ? String(nonNegativeInt(state.startsAtMs)) : '0',
+    startedAtEpochMs: isCountdown ? '0' : String(nonNegativeInt(state.startsAtMs)),
     meetingId: safeMeetingId
   };
 
@@ -1016,7 +1311,7 @@ export function buildSwarmLiveViewSpec(
   const doneThreads = Math.min(nonNegativeInt(state.doneThreads), totalThreads);
   const progress = computeSwarmProgressPercent(state);
 
-  const safeTitle = state.lockDetails ? sanitizeLiveViewLabel(state.title, 64) : { text: '', redacted: false };
+  const safeTitle = state.lockDetails && allowLiveDetails(state) ? sanitizeLiveViewLabel(state.title, 64) : { text: '', redacted: false };
   const displayName = state.lockDetails && !safeTitle.redacted && safeTitle.text
     ? safeTitle.text
     : strings.redactedTitle;
@@ -1146,7 +1441,7 @@ export function deriveMeetingLiveStateFromSchedule(
   const restrictedIds = new Set<string>();
   for (let i = 0; i < entries.length; i++) {
     const entry = entries[i];
-    if (entry.isPrivate !== false) {
+    if (entry.isPrivate !== false || !allowLiveDetails(entry)) {
       restrictedIds.add(entry.id);
     }
   }
@@ -1191,7 +1486,7 @@ export function deriveMeetingLiveStateFromSchedule(
       provider: livePick.provider,
       startsAtMs: startMs,
       endsAtMs: Math.floor(liveEffectiveEndMs),
-      elapsedMs: Math.max(0, Math.floor(nowMs - startMs)),
+      elapsedMs: elapsedSinceMs(startMs, nowMs),
       autoJoinEnabled: livePick.autoJoinEnabled,
       participantCount: 0,
       lockDetails: lockDetails && livePick.isPrivate === false && !restrictedIds.has(livePick.id)
@@ -1255,10 +1550,10 @@ export function reconcileMeetingStateAtTime(
         provider: state.provider,
         startsAtMs: state.startsAtMs,
         endsAtMs: state.endsAtMs,
-        elapsedMs: Math.max(0, Math.floor(effectiveNow - state.startsAtMs)),
+        elapsedMs: elapsedSinceMs(state.startsAtMs, effectiveNow),
         autoJoinEnabled: state.autoJoinEnabled,
         participantCount: state.participantCount,
-        lockDetails: state.lockDetails
+        lockDetails: state.lockDetails && allowLiveDetails(state)
       };
     }
     if (state.phase === 'upcoming' && state.startsAtMs - effectiveNow <= MEETING_STARTING_SOON_WINDOW_MS) {
@@ -1272,17 +1567,14 @@ export function reconcileMeetingStateAtTime(
         elapsedMs: state.elapsedMs,
         autoJoinEnabled: state.autoJoinEnabled,
         participantCount: state.participantCount,
-        lockDetails: state.lockDetails
+        lockDetails: state.lockDetails && allowLiveDetails(state)
       };
     }
     return state;
   }
   if (state.phase === 'live') {
-    const nextElapsedMs = state.elapsedMs > 0
-      ? state.elapsedMs + Math.max(0, Math.floor(queueDelayMs))
-      : state.startsAtMs > 0
-        ? Math.max(0, Math.floor(effectiveNow - state.startsAtMs))
-        : Math.max(0, Math.floor(queueDelayMs));
+    const nextElapsedMs = state.startsAtMs > 0 ? elapsedSinceMs(state.startsAtMs, effectiveNow)
+      : nonNegativeInt(state.elapsedMs) + nonNegativeInt(queueDelayMs);
     return {
       phase: state.phase,
       meetingId: state.meetingId,
@@ -1293,7 +1585,7 @@ export function reconcileMeetingStateAtTime(
       elapsedMs: nextElapsedMs,
       autoJoinEnabled: state.autoJoinEnabled,
       participantCount: state.participantCount,
-      lockDetails: state.lockDetails
+      lockDetails: state.lockDetails && allowLiveDetails(state)
     };
   }
   return state;
@@ -1307,7 +1599,8 @@ export function sameMeetingOccurrence(a: MeetingLiveState, b: MeetingLiveState):
 
 export function normalizeMeetingRolloverSchedule(
   entries: readonly MeetingLiveScheduleEntry[],
-  nowMs: number = Date.now()
+  nowMs: number = Date.now(),
+  isEnded?: (id: string, start: number) => boolean
 ): MeetingLiveScheduleEntry[] {
   const safeNow = Number.isFinite(nowMs) && nowMs > 0 ? nowMs : Date.now();
   const maxStartMs = safeNow + MEETING_ROLLOVER_HORIZON_MS;
@@ -1315,7 +1608,7 @@ export function normalizeMeetingRolloverSchedule(
   const restrictedIds = new Set<string>();
   for (let i = 0; i < entries.length; i++) {
     const entry = entries[i];
-    if (entry.isPrivate !== false) {
+    if (entry.isPrivate !== false || !allowLiveDetails(entry)) {
       restrictedIds.add(entry.id);
     }
   }
@@ -1324,7 +1617,7 @@ export function normalizeMeetingRolloverSchedule(
     const entry = entries[i];
     if (entry.allDay || entry.startMs === null || !Number.isFinite(entry.startMs)) continue;
     const startMs = Math.floor(entry.startMs);
-    if (startMs <= 0 || startMs > maxStartMs) continue;
+    if (startMs <= 0 || startMs > maxStartMs || isEnded?.(entry.id, startMs)) continue;
     if (entry.endMs !== null && entry.endMs !== undefined && (!Number.isFinite(entry.endMs) || Math.floor(entry.endMs) <= startMs)) {
       continue;
     }
@@ -1525,6 +1818,7 @@ export function deriveSwarmLiveStateFromSessions(
   const single = activeList.length === 1;
   return {
     phase: workingSum > 0 ? 'active' : 'waiting',
+    owner: single ? primary.owner : undefined,
     swarmId: primary.swarmId,
     title: primary.title,
     machine: single ? primary.machine : '',
@@ -1539,10 +1833,29 @@ export function deriveSwarmLiveStateFromSessions(
 }
 
 export function parseLiveViewOpenRoute(
-  params: Record<string, Object> | undefined | null
+  params: Record<string, Object> | undefined | null,
+  wantUri: string = ''
 ): LiveViewOpenRouteDecision {
-  if (!params || typeof params !== 'object' || Array.isArray(params)) {
+  if (!params || typeof params !== 'object' || Array.isArray(params) || conflictingCardUris(wantUri, params)) {
     return { kind: 'none', routeJson: '' };
+  }
+  const rejected: LiveViewOpenRouteDecision = { kind: 'none', routeJson: '' };
+  const uri = params['personaCardUri'] ?? params['uri'] ?? params['deep_link'] ?? params['personaXiaoYiUri'] ?? (wantUri || undefined);
+  if (uri !== undefined) {
+    if (typeof uri !== 'string' || (params['uri'] !== undefined && uri !== params['uri']) ||
+      (params['deep_link'] !== undefined && uri !== params['deep_link'])) return rejected;
+    if (params['personaWidgetDest'] !== undefined || params['autoStart'] !== undefined || params['todoId'] !== undefined) return rejected;
+    const route = parseCardUri(uri, 'liveview');
+    if (!route || (params['dest'] !== undefined && route.dest !== params['dest']) ||
+      (params['profile'] !== undefined && route.profile !== params['profile']) ||
+      (params['manager'] !== undefined && route.manager !== params['manager']) ||
+      (params['meetingId'] !== undefined && route.meetingId !== params['meetingId']) ||
+      (params['machine'] !== undefined && route.machine !== params['machine']) ||
+      (params['session'] !== undefined && route.session !== params['session'])) return rejected;
+    return { kind: 'route', routeJson: JSON.stringify(route) };
+  }
+  for (const key of ['dest', 'profile', 'manager', 'machine', 'session', 'meetingId']) {
+    if (!validCardId(params[key], key)) return rejected;
   }
   const dest = readString(params, 'dest');
   const profile = readString(params, 'profile');
@@ -1550,13 +1863,10 @@ export function parseLiveViewOpenRoute(
   const machine = readString(params, 'machine');
   const session = readString(params, 'session');
   const meetingId = readString(params, 'meetingId');
-  const fields: string[] = [dest, profile, manager, machine, session, meetingId];
-  for (let i = 0; i < fields.length; i++) {
-    const v = fields[i];
-    if (v.length > 256 || v !== v.trim() || ROUTE_ID_FORBIDDEN_RE.test(v)) {
-      return { kind: 'none', routeJson: '' };
-    }
-  }
+  if (manager && !profile) return rejected;
+  if (dest && dest !== 'session' && (machine || session)) return rejected;
+  if (dest !== 'meetings' && meetingId) return rejected;
+  if (dest === 'recording') return { kind: 'route', routeJson: JSON.stringify({ dest, profile, manager }) };
   if (dest === 'meetings') {
     const safeMeetingId = meetingId ? sanitizeLiveViewRouteId(meetingId, 256) : '';
     return {

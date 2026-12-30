@@ -11,6 +11,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/channelroute"
+	channelbook "github.com/nwverse/persona/server/internal/assistant/conversation/channels"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -20,7 +22,7 @@ func TestIntegrationsGAColdSettingsGuardsAndReplay(t *testing.T) {
 	_, f, _ := threadsChannelService(t, true)
 	st := &memStore{}
 	st.SetRaw(settingsKey, []byte(`{"main":"m1","machine_id":"server","integrations_v2":false}`))
-	st.SetRaw(channelsKey, []byte(`{"examplechat":{"thread_mode":"per_group_and_topic"}}`))
+	st.SetRaw(channelbook.Key, []byte(`{"examplechat":{"thread_mode":"per_group_and_topic"}}`))
 	st.FailKey(settingsKey, errors.New("temporarily unavailable"))
 	s := New(Options{Hub: f, Store: func() Store { return st }, Logf: testLogf(t)})
 	t.Cleanup(s.stopReceiptRechecks)
@@ -38,7 +40,7 @@ func TestIntegrationsGAColdSettingsGuardsAndReplay(t *testing.T) {
 	if exists, err := st.HasChannelAdmission(t.Context(), "examplechat", "retry"); err != nil || exists {
 		t.Fatalf("cold admission persisted a receipt: %t, %v", exists, err)
 	}
-	if _, found := st.Raw(channelsStateKey); found {
+	if _, found := st.Raw(channelbook.StateKey); found {
 		t.Fatal("unreadable settings consumed the message ID")
 	}
 	for _, req := range []struct{ method, path, body string }{
@@ -70,7 +72,7 @@ func TestIntegrationsGAColdSettingsGuardsAndReplay(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitAdmissionDrained(t, s)
-	if f.sent() != 1 || boundThread(s, channelGroupRouteKey("group")) == "" || lastSendOnceSession(f) != "" {
+	if f.sent() != 1 || boundThread(s, channelroute.GroupKey("group")) == "" || lastSendOnceSession(f) != "" {
 		t.Fatalf("replay missed the saved group routing: starts=%d last continuation=%q", f.sent(), lastSendOnceSession(f))
 	}
 	assertIntegrationsGAProfile(t, s)
@@ -92,19 +94,20 @@ func TestQueuedChannelDeliveryKeepsRouteAndTTLWhenProfileIsCold(t *testing.T) {
 		t.Fatal("could not seed a settled binding")
 	}
 	msg := channel.Message{ID: "in-flight", Text: "Continue the topic.", Thread: "opaque-topic"}
-	accepted, err := s.admitChannelMessage(t.Context(), "examplechat", msg, "")
+	accepted, err := s.channels().Admit(t.Context(), "examplechat", msg, "")
 	if err != nil || accepted == nil {
 		t.Fatalf("admission: %v", err)
 	}
+	seq := lastAdmission(t.Context(), st)
 	channelUpdateDetail(t, channelAPIRequest(t, s, http.MethodPut, path, "full", `{"thread_mode":"channel_default","thread_idle_hours":1}`))
 	st.FailKey(settingsKey, errors.New("temporarily unavailable"))
 	restarted := New(Options{Hub: f, Store: func() Store { return st }, Logf: testLogf(t)})
 	t.Cleanup(restarted.stopReceiptRechecks)
 	now := time.Now().Add(90 * time.Minute)
 	restarted.setChannelTestClock(func() time.Time { return now })
-	restarted.recoverChannelAdmissions(t.Context())
+	restarted.channels().Recover(t.Context())
 	waitAdmissionDrained(t, restarted)
-	row := channelReceipt(t, st, accepted.seq)
+	row := channelReceipt(t, st, seq)
 	if got := lastSendOnceSession(f); got != "bound-topic" || row.State != assistantwire.ChannelDelivered || row.IdleTTL != 2*time.Hour {
 		t.Fatalf("queued receipt %q went to %q with TTL %v", row.State, got, row.IdleTTL)
 	}
@@ -118,7 +121,7 @@ func TestUnconfiguredChannelKeepsLegacyGroupRouting(t *testing.T) {
 	registerAssistantSession(f, "existing")
 	receive := func(id, text string) {
 		t.Helper()
-		m := channel.Message{ID: id, Text: text, ChatID: "group", ChatKind: channel.ChatKindGroup, Thread: key}
+		m := channel.Message{Owner: new(true), ID: id, Text: text, ChatID: "group", ChatKind: channel.ChatKindGroup, Thread: key}
 		raw, err := json.Marshal(m)
 		if err != nil {
 			t.Fatal(err)
@@ -174,12 +177,12 @@ func TestChannelRoutingDefaultsAcrossManagers(t *testing.T) {
 			t.Fatalf("%s: target override %+v, want %q", s.id, d.TargetOverride, override)
 		}
 		msg := channel.Message{Thread: "legacy", ChatID: "chat", TopicID: "topic"}
-		binding, _, err := s.threadBindingForTest(context.Background(), "examplechat", msg)
-		if err != nil || binding.isThread() != (key != "") || binding.topic != s.storedThreadBindingForTest("examplechat", key).topic {
-			t.Fatalf("%s: route %q, want identity for %q, err=%v", s.id, binding.topic, key, err)
+		binding, err := s.threadBindingForTest(context.Background(), "examplechat", msg)
+		if err != nil || binding.IsThread() != (key != "") || binding.Topic() != s.storedThreadBindingForTest("examplechat", key).Topic() {
+			t.Fatalf("%s: route %q, want identity for %q, err=%v", s.id, binding.Topic(), key, err)
 		}
 	}
-	topic := channelTopicRouteKey("chat", "topic")
+	topic := channelroute.TopicKey("chat", "topic")
 	seedIntegrationsV2Preference(t, a, false)
 	check(a, channel.ThreadModePerTopic, channel.TargetOverrideThreads, topic, 0)
 	check(b, channel.ThreadModePerTopic, channel.TargetOverrideThreads, topic, 0)
@@ -190,27 +193,6 @@ func TestChannelRoutingDefaultsAcrossManagers(t *testing.T) {
 	a = New(Options{ID: a.id, Hub: hubA, Store: func() Store { return storeA }, Logf: testLogf(t)})
 	check(a, channel.ThreadModeChannelDefault, "", "", 7)
 	check(b, channel.ThreadModePerTopic, channel.TargetOverrideThreads, topic, 0)
-}
-
-func TestChannelRoutingPUTRequiresReadablePrefs(t *testing.T) {
-	_, f, _ := threadsChannelService(t, true)
-	st := &memStore{}
-	st.SetRaw(channelsKey, []byte(`{"examplechat":{"thread_mode":"per_topic"}}`))
-	st.FailKey(channelsKey, errors.New("temporarily unavailable"))
-	s := newServiceOn(t, f, st)
-	put := func() int {
-		return channelAPIRequest(t, s, http.MethodPut, "/api/v1/channels/examplechat", "full", `{"thread_idle_hours":8}`).Code
-	}
-	if got := put(); got != http.StatusServiceUnavailable {
-		t.Fatalf("PUT with unreadable prefs: %d", got)
-	}
-	st.FailKey(channelsKey, nil)
-	if got := put(); got != http.StatusOK {
-		t.Fatalf("retry: %d", got)
-	}
-	if d := getChannelDetail(t, newServiceOn(t, f, st), "examplechat"); d.ThreadIdleHours != 8 || d.ThreadMode != channel.ThreadModePerTopic {
-		t.Fatalf("reloaded: %+v", d.View)
-	}
 }
 
 func TestMentionChannelRoutingAndIdleHoursHTTP(t *testing.T) {
@@ -237,7 +219,7 @@ func TestMentionChannelRoutingAndIdleHoursHTTP(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitAdmissionDrained(t, s)
-	if got := boundThreadFor(s, "mention", channelTopicRouteKey("chat", "topic")); got == "" {
+	if got := boundThreadFor(s, "mention", channelroute.TopicKey("chat", "topic")); got == "" {
 		t.Fatal("owner mention did not start a topic conversation")
 	}
 }
@@ -307,10 +289,10 @@ func TestPerChatAndTopicDeliversEachChatToItsOwnConversation(t *testing.T) {
 		registerAssistantSession(f, bound)
 		return bound
 	}
-	dmA := first(channel.Message{ID: "a1", Text: "first in A", ChatID: "dm-a", ChatKind: channel.ChatKindDirect, Thread: "dm-a:a1"}, channelDirectRouteKey("dm-a"))
-	dmB := first(channel.Message{ID: "b1", Text: "first in B", ChatID: "dm-b", ChatKind: channel.ChatKindDirect, Thread: "dm-b:b1"}, channelDirectRouteKey("dm-b"))
-	group := first(channel.Message{ID: "g1", Text: "in the group", ChatID: "group", ChatKind: channel.ChatKindGroup, Thread: "group:g1"}, channelGroupRouteKey("group"))
-	topic := first(channel.Message{ID: "t1", Text: "in a topic", ChatID: "dm-a", ChatKind: channel.ChatKindDirect, TopicID: "root", Thread: "dm-a:root"}, channelTopicRouteKey("dm-a", "root"))
+	dmA := first(channel.Message{ID: "a1", Text: "first in A", ChatID: "dm-a", ChatKind: channel.ChatKindDirect, Thread: "dm-a:a1"}, channelroute.DirectKey("dm-a"))
+	dmB := first(channel.Message{ID: "b1", Text: "first in B", ChatID: "dm-b", ChatKind: channel.ChatKindDirect, Thread: "dm-b:b1"}, channelroute.DirectKey("dm-b"))
+	group := first(channel.Message{ID: "g1", Text: "in the group", ChatID: "group", ChatKind: channel.ChatKindGroup, Thread: "group:g1"}, channelroute.GroupKey("group"))
+	topic := first(channel.Message{ID: "t1", Text: "in a topic", ChatID: "dm-a", ChatKind: channel.ChatKindDirect, TopicID: "root", Thread: "dm-a:root"}, channelroute.TopicKey("dm-a", "root"))
 	seen := map[string]bool{}
 	for _, session := range []string{dmA, dmB, group, topic} {
 		if seen[session] {

@@ -13,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/buswire"
 	"github.com/nwverse/persona/server/internal/linkwire"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // LegacyTaskExecution is an internal assistant.send hint for unconfigured scheduled turns.
@@ -155,6 +156,7 @@ type MachineEngine struct {
 }
 
 var readCallMethodList = []string{
+	proto.MethodSessionContextDetail,
 	"session.items",
 	"session.get",
 	"sessions.list",
@@ -323,6 +325,10 @@ type Config struct {
 	// LinkSwitch: this hub answers devices.link_switch.* (link_switch.go) and takes Persona Link now (its TLS port or
 	// an https public_url); an older hub, or one no Persona Link can reach, leaves it out and no switch is offered.
 	LinkSwitch bool `json:"link_switch,omitempty"`
+	// RevokedMachines and RevokedNodeUIDs carry the hub's persistent compromised-node revocation blacklist so
+	// managers enforce immediate blocking across restarts, re-handovers, and alternate paths.
+	RevokedMachines []wireids.MachineID `json:"revoked_machines,omitempty"`
+	RevokedNodeUIDs []NodeUID           `json:"revoked_node_uids,omitempty"`
 }
 
 // LinkEndpoint is one address Persona Link may use (internal/link.Endpoint).
@@ -381,8 +387,10 @@ type State struct {
 	// Config is the machine's entry: hub.json's, or a member's (a derived machine), as the hub gave it.
 	Config json.RawMessage `json:"config"`
 	Info   proto.NodeInfo  `json:"info"`
-	// Connected: its node is connected, a call would go out now (Machine.Online counts the warm start too: what the
-	// apps see); ConnectedAt: when the node's connection began (a new one is a reconnect).
+	// Connected: a call would go out now (Machine.Online is what the apps see). It is true during the warm start too,
+	// while the node is still away and calls wait for it (#5356): the node is really back when WarmUntil is zero as well.
+	// Check for zero, not the time: it is the manager's clock. ConnectedAt: when the node's connection began (a new one
+	// is a reconnect).
 	Connected   bool      `json:"connected,omitempty"`
 	ConnectedAt time.Time `json:"connected_at,omitempty"`
 	// WarmUntil: shown as before the manager's restart until then, while its node reconnects.
@@ -639,6 +647,8 @@ var Routes = []string{
 	// old claude-live-replies route above stays as it was.
 	"GET /api/v1/machines/{mid}/live-replies",
 	"PUT /api/v1/machines/{mid}/live-replies",
+	"GET /api/v1/machines/{mid}/op-guard",
+	"PUT /api/v1/machines/{mid}/op-guard",
 	// Sharing the machine's clipboard with the phone (#3064, internal/devices clipboard.go).
 	"GET /api/v1/machines/{mid}/clipboard",
 	"PUT /api/v1/machines/{mid}/clipboard",
@@ -679,6 +689,11 @@ var MetricsRoutes = []string{
 	"GET /api/v1/usage/directions",
 	"GET /api/v1/usage/projects",
 	"GET /api/v1/usage/projects/detail",
+	// Task-dimension outcomes and coverage gaps (#33440): read-only projection
+	// of the same machine_usage source, gated by assistant.usage_task_outcomes.
+	"GET /api/v1/usage/task-outcomes",
+	"GET /api/v1/usage/task-outcomes/detail",
+	"GET /api/v1/usage/coverage-gaps",
 }
 
 // The usage dialog's routes (docs/server/usage-windows.md "Account details" and "Refresh now"): the accounts under the

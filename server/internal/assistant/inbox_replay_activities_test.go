@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
 )
@@ -28,7 +29,7 @@ func TestInboxReplayRetainsEachSelectedMoveForReadOnlyReceipt(t *testing.T) {
 			}
 			check := func() map[string]string {
 				t.Helper()
-				read := func(ids ...string) []InboxItem {
+				read := func(ids ...string) []record.InboxItem {
 					t.Helper()
 					args, err := json.Marshal(inboxReplayToolArgs{ChatID: "oc_example_chat",
 						Start: at.Add(-time.Minute).Format(time.RFC3339), End: at.Add(time.Minute).Format(time.RFC3339),
@@ -41,7 +42,7 @@ func TestInboxReplayRetainsEachSelectedMoveForReadOnlyReceipt(t *testing.T) {
 						t.Fatal(err)
 					}
 					var result struct {
-						Items []InboxItem `json:"items"`
+						Items []record.InboxItem `json:"items"`
 					}
 					if err := json.Unmarshal([]byte(raw), &result); err != nil {
 						t.Fatal(err)
@@ -59,9 +60,9 @@ func TestInboxReplayRetainsEachSelectedMoveForReadOnlyReceipt(t *testing.T) {
 					}
 					it := got[0]
 					ids[last] = it.ID
-					wantTier := TierFYI
+					wantTier := record.TierFYI
 					if last == "om_second" {
-						wantTier = TierAction
+						wantTier = record.TierAction
 					}
 					if it.Connector.Thread != thread || it.Tier != wantTier || it.Count != 1 {
 						t.Fatalf("selected move inherited another activity: %+v", it)
@@ -81,7 +82,7 @@ func TestInboxReplayRetainsEachSelectedMoveForReadOnlyReceipt(t *testing.T) {
 			ids := check()
 			// Exact-ID recovery remains stable even if the caller reverses its selection.
 			if err := h.Service.InboxCollected(ctx, assistantwire.InboxRound{Replay: true,
-				Sources: []assistantwire.InboxSource{{ID: "larkcli", Things: []connector.InboxThing{things[1], things[0]}}},
+				Sources: []assistantwire.InboxSource{{ID: "larkcli", Trusted: true, Things: []connector.InboxThing{things[1], things[0]}}},
 			}); err != nil {
 				t.Fatal(err)
 			}
@@ -91,23 +92,23 @@ func TestInboxReplayRetainsEachSelectedMoveForReadOnlyReceipt(t *testing.T) {
 					t.Fatalf("recovery replaced a retained item: before=%v after=%v", ids, again)
 				}
 			}
-			h.Service.inbox.mu.Lock()
-			handled := h.Service.inbox.items[ids["om_first"]]
+			h.Service.inbox.Hold()
+			handled := h.Service.inbox.look().Items()[ids["om_first"]]
 			doneAt := time.Now()
-			handled.done(doneAt, "user")
-			h.Service.inbox.mu.Unlock()
-			if failed := h.Service.saveInbox(ctx, []*InboxItem{handled}); len(failed) != 0 {
+			handled.Done(doneAt, "user")
+			h.Service.inbox.Release()
+			if failed := h.Service.inbox.Save(ctx, []*record.InboxItem{handled}); len(failed) != 0 {
 				t.Fatalf("could not save synthetic handled item: %v", failed)
 			}
 			if err := h.Service.InboxCollected(ctx, assistantwire.InboxRound{Replay: true,
-				Sources: []assistantwire.InboxSource{{ID: "larkcli", Things: things}},
+				Sources: []assistantwire.InboxSource{{ID: "larkcli", Trusted: true, Things: things}},
 			}); err != nil {
 				t.Fatal(err)
 			}
 			check()
-			h.Service.inbox.mu.Lock()
-			defer h.Service.inbox.mu.Unlock()
-			if handled.DoneAt == nil || !handled.DoneAt.Equal(doneAt) || len(h.Service.inbox.items) != 2 {
+			h.Service.inbox.Hold()
+			defer h.Service.inbox.Release()
+			if handled.DoneAt == nil || !handled.DoneAt.Equal(doneAt) || len(h.Service.inbox.look().Items()) != 2 {
 				t.Fatal("recovery reopened or duplicated a handled selected move")
 			}
 		})

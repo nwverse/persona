@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
+	"github.com/nwverse/persona/server/internal/assistant/settings/timezone"
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance/acceptancetest"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -36,7 +38,7 @@ func briefingPreflightFixture(t *testing.T, routine string, opts Options, edit f
 		}
 	}
 	f := readyHub()
-	f.settings = &Settings{Timezone: loc.String()}
+	f.settings = &Settings{Zone: timezone.Named(loc.String())}
 	st := &selfCheckTestStore{memStore: &memStore{}}
 	if err := st.PutSetting(t.Context(), schedule.TasksKey, tasks); err != nil {
 		t.Fatal(err)
@@ -145,8 +147,9 @@ func TestBriefingPreflightLetsSignalsAndUnknownsRun(t *testing.T) {
 		{name: "source sync unavailable", input: func(s *Service, _ *fakeHub, _ *selfCheckTestStore) {
 			s.SetExtensions(&sourceSyncFixture{ExtensionTools: &guestExt{}, err: errors.New("source sync unavailable")})
 		}},
-		{name: "unreadable facts", input: func(_ *Service, _ *fakeHub, st *selfCheckTestStore) {
-			st.FailKey(acceptanceKey, errors.New("temporarily unavailable"))
+		{name: "unreadable facts", input: func(s *Service, _ *fakeHub, st *selfCheckTestStore) {
+			st.FailKey(acceptancetest.Key, errors.New("temporarily unavailable"))
+			rereadAsks(s)
 		}},
 		{name: "custom prompt", edit: func(task *schedule.Task) { task.Prompt = "Review the latest notes." }},
 		{name: "ordinary task with facts", edit: func(task *schedule.Task) { task.ID = "my-review" }},

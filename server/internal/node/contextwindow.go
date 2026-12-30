@@ -4,6 +4,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/runtimereg"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
@@ -230,14 +231,6 @@ func setContext(s *proto.Session, m quickMeta) {
 	s.SetContextBreakdown(transcript.BuildContextBreakdown(m.contextStats, int(s.ContextTokens), int(s.ContextWindow), 0, m.contextFullWindow))
 }
 
-// Claude Desktop's meter uses the effective budget when its process sets an earlier compaction threshold.
-func setClaudeProcessWindow(s *proto.Session, env map[string]string) {
-	limit := smallerCapacity(contextLimit(env["CLAUDE_CODE_MAX_CONTEXT_TOKENS"]), contextLimit(env["CLAUDE_CODE_AUTO_COMPACT_WINDOW"]))
-	if limit > 0 {
-		s.ContextWindow = proto.Tokens32(smallerCapacity(int(s.ContextWindow), limit))
-	}
-}
-
 // setRuntimeContext is setContext for a runtime's session whose conversation is a transcript here (Paseo). The model
 // the runtime runs it as decides the window when it names the 1M variant: the transcript records the id without the
 // suffix, and behind a gateway another id altogether, so such a session read as 200k, or as no window at all, until
@@ -247,7 +240,7 @@ func setClaudeProcessWindow(s *proto.Session, env map[string]string) {
 // Paseo makes of that prompt (runtimetitle.go, #8133).
 func setRuntimeContext(s *proto.Session, m quickMeta) {
 	setContext(s, m)
-	runtimeTitleSource(s, m)
+	runtimereg.TitleSource(s, m.first)
 	if s.ContextTokens == 0 || m.contextWindow > 0 || m.modelFallback != nil {
 		return
 	}
@@ -364,15 +357,9 @@ func (n *Node) sessionAutoCompactThreshold(id, explicitLauncher string, window i
 		threshold = smallerCapacity(threshold, l.CompactWindow)
 	}
 	if id != "" {
-		n.mu.Lock()
-		p := n.processes.Session(id)
-		n.mu.Unlock()
-		if p != nil {
-			p.mu.Lock()
-			dw := p.declaredWindow
-			p.mu.Unlock()
-			if dw > 0 && (window <= 0 || dw < window) {
-				threshold = smallerCapacity(threshold, dw)
+		if ref, ok := n.Assistants().Current(id); ok {
+			if idn, _ := n.Assistants().Read(ref); idn.DeclaredWindow > 0 && (window <= 0 || idn.DeclaredWindow < window) {
+				threshold = smallerCapacity(threshold, idn.DeclaredWindow)
 			}
 		}
 	}
@@ -466,7 +453,7 @@ func (n *Node) setRuntimeSessionContext(s *proto.Session, m quickMeta) {
 
 // applyLauncherContextWindow fills ContextWindow on a decorated non-Codex row (such as a cached offline Claude row)
 // whose transcript reported tokens without a recorded window before Launcher or the launcher catalog was available.
-func (n *Node) applyLauncherContextWindow(s *proto.Session, pass *codexListPass) {
+func (n *Node) applyLauncherContextWindow(s *proto.Session, pass *agyRound) {
 	if n == nil || s == nil || s.ContextTokens == 0 || s.Launcher == "" || s.Agent == "codex" || s.ModelFallback != nil {
 		return
 	}

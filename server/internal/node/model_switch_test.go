@@ -11,14 +11,15 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // TestModelCommand (the pure /model line builder) moved to
-// agentexec/modelswitch/model_command_rules_test.go (W10-1b3).
+// node/agentexec/modelswitch/model_command_rules_test.go (W10-1b3).
 
 // TestModelOutcome and TestModelPicker (pure screen parsing) moved to
-// agentexec/modelswitch/model_screen_rules_test.go (W10-1b3).
+// node/agentexec/modelswitch/model_screen_rules_test.go (W10-1b3).
 
 func TestShownModelHoldsThePickUntilTheTranscriptMovesOn(t *testing.T) {
 	n := &Node{modes: map[string]sessionModes{}}
@@ -35,7 +36,7 @@ func TestShownModelHoldsThePickUntilTheTranscriptMovesOn(t *testing.T) {
 	}
 	n.mu.Lock()
 	m := n.modes["a"]
-	m.Model.At = time.Now().Add(-2 * pendingModelTTL)
+	m.Model.At = time.Now().Add(-2 * modelswitch.PendingModelTTL)
 	n.modes["a"] = m
 	n.mu.Unlock()
 	if got := n.shownModel("a", "claude-sonnet-4"); got != "claude-sonnet-4" {
@@ -180,32 +181,6 @@ func shownModelOf(t *testing.T, n *Node) string {
 	return byID(listSessions(t, n))[sidA].Model
 }
 
-// What a transcript got since the typing records the switch only as that command's own output.
-func TestModelRecordIn(t *testing.T) {
-	cmd := func(model string) string {
-		return `{"content":"<command-name>/model</command-name>\n<command-args>` + model + `</command-args>"}` + "\n"
-	}
-	const set = `{"content":"<local-command-stdout>Set model to A</local-command-stdout>"}` + "\n"
-	const refused = `{"content":"<local-command-stderr>Model not found</local-command-stderr>"}` + "\n"
-	for _, tc := range []struct {
-		name, added string
-		want        bool
-	}{
-		{"made", cmd("opus") + set, true},
-		{"typed, not run yet", cmd("opus"), false},
-		{"refused", cmd("opus") + refused, false},
-		{"refused, then another switch made", cmd("opus") + refused + cmd("sonnet") + set, false},
-		{"no output, then another switch made", cmd("opus") + cmd("sonnet") + set, false},
-		{"another model's", cmd("sonnet") + set, false},
-		{"made, after an earlier try refused", cmd("opus") + refused + cmd("opus") + set, true},
-		{"a longer id is another model", cmd("opus[1m]") + set, false},
-	} {
-		if got := modelRecordIn([]byte(tc.added), "opus"); got != tc.want {
-			t.Errorf("%s: %v, want %v", tc.name, got, tc.want)
-		}
-	}
-}
-
 // Claude Code's own record of the switch confirms it while the screen does not show it (#10810).
 func TestHerdrSetModelConfirmsFromTheTranscript(t *testing.T) {
 	n, _ := modelSwitchFixture(t, "recorded at once")
@@ -255,7 +230,7 @@ func TestHerdrSetModelTakesALateSwitchFromTheTranscript(t *testing.T) {
 		n.mu.Lock()
 		m := n.modes[sidA]
 		late := *m.Awaited
-		late.At = time.Now().Add(-2 * awaitedModelTTL)
+		late.At = time.Now().Add(-2 * modelswitch.AwaitedModelTTL)
 		m.Awaited = &late
 		n.modes[sidA] = m
 		n.mu.Unlock()
@@ -276,7 +251,7 @@ func TestHerdrSetModelTakesALateSwitchFromTheTranscript(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := file.WriteString(`{"type":"summary","summary":"` + strings.Repeat("x", modelRecordMost) + `"}` + "\n"); err != nil {
+		if _, err := file.WriteString(`{"type":"summary","summary":"` + strings.Repeat("x", modelswitch.ModelRecordMost) + `"}` + "\n"); err != nil {
 			t.Fatal(err)
 		}
 		file.Close()

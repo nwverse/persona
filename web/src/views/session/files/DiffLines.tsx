@@ -3,7 +3,8 @@
 // a + under the pointer, the box under the diff, and `at` opens it on a line (a comment card's click).
 import { useLayoutEffect, useMemo, useRef } from "react";
 import { addCodeComment, commentKey, markedLines } from "../../../lib/comment-target";
-import { codeQuote, diffPick, rangeLabel, type DiffScope } from "../../../lib/comments";
+import { rangeLabel, type DiffScope } from "../../../lib/comments";
+import { codeQuote, diffPick } from "../../../lib/comments-code";
 import { useQuotes } from "../../../lib/drafts";
 import { parseDiff, type DiffLine } from "../../../lib/files";
 import { columns } from "../../../lib/file-panels";

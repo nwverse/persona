@@ -5,6 +5,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/fleetstate"
+	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -14,13 +16,11 @@ func (s *Service) taskPlanApproval() {
 	s.tasks.planApprovalMu.Lock()
 	defer s.tasks.planApprovalMu.Unlock()
 	plans := map[SessionRef]bool{}
-	s.fleet.mu.Lock()
-	for _, p := range s.fleet.interactions {
-		if !p.claimed && p.ix.Kind == proto.IxPlan {
-			plans[SessionRef{MachineID: p.ix.MachineID, SessionID: p.ix.SessionID}] = true
+	for _, ix := range fleetstate.UnclaimedRawCards(s.fleet.cards.Views()) {
+		if ix.Kind == proto.IxPlan {
+			plans[SessionRef{MachineID: ix.MachineID, SessionID: ix.SessionID}] = true
 		}
 	}
-	s.fleet.mu.Unlock()
 	s.todos.mu.Lock()
 	changed := false
 	for _, t := range s.todos.todos {
@@ -87,7 +87,7 @@ func (s *Service) taskStageSessions(ctx context.Context, d DeviceSessions) {
 		s.tasks.stageReplies[ref] = key
 		s.tasks.mu.Unlock()
 		if t.StageKind == "" {
-			s.restage(ctx, t.ID, nil)
+			s.restage(ctx, t.ID, stages.Mark{})
 		}
 		if strings.TrimSpace(c.LastText) == "" {
 			continue

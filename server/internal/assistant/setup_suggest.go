@@ -4,9 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/nwverse/persona/server/internal/assistant/settings/standing"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/availability"
+	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/deeplink"
@@ -72,7 +74,7 @@ var setupOrder = []string{setupDelegate, setupStanding, setupTrust, setupDecide,
 var setupSettings = map[string]string{
 	setupLeaders: "assistant.leaders", setupDelegate: ruleDelegateSetting,
 	setupDecide: triageSettingKey + ".decide", setupAutoContinue: triageSettingKey + ".auto_continue", setupWake: triageSettingKey + ".wake",
-	setupStanding: standingAuthorizationsKey, setupTrust: trustSetting,
+	setupStanding: standing.Key, setupTrust: trustSetting,
 	setupSample: "assistant.review_sample_percent", setupReview: "agents.review.launcher",
 	setupSupervisorTier: models.PurposeSupervise,
 }
@@ -112,18 +114,6 @@ type setupBlock struct {
 	Suggestions []setupSuggestion
 }
 
-// lines are the block's lines as the model is given them.
-func (b *setupBlock) lines() []string {
-	if b == nil {
-		return nil
-	}
-	out := make([]string, 0, len(b.Suggestions))
-	for _, sg := range b.Suggestions {
-		out = append(out, sg.Text)
-	}
-	return out
-}
-
 // setupWeek names the week of now in loc: its ISO year and week (Monday first).
 func setupWeek(now time.Time, loc *time.Location) string {
 	y, w := now.In(loc).ISOWeek()
@@ -159,7 +149,7 @@ type setupEvidence struct {
 	// What is already granted: a kind tasks.trust holds or a scope a standing authorization covers is not counted.
 	trusted map[string]bool
 	homes   map[string]trustHome // the machines' homes, for a kind a remembered directory holds (trustCovers)
-	grants  StandingAuthorizations
+	grants  standing.StandingAuthorizations
 }
 
 // setupCount counts, per mechanism, what it would have removed in [since, now). Each definition takes only what the
@@ -180,7 +170,7 @@ type setupEvidence struct {
 //     started before within setupLookback, never dismissed, and tasks.trust does not hold.
 //   - independent_review: reworks a supervisor sent after the judge had called the work done (review_rework,
 //     judged_done).
-func setupCount(ev setupEvidence, since, now time.Time) map[string]setupNumber {
+func setupCount(ctx context.Context, ev setupEvidence, since, now time.Time) map[string]setupNumber {
 	out := map[string]setupNumber{}
 	add := func(id string, seconds float64) {
 		c := out[id]
@@ -190,27 +180,8 @@ func setupCount(ev setupEvidence, since, now time.Time) map[string]setupNumber {
 	}
 	in := func(at time.Time) bool { return !at.Before(since) && at.Before(now) }
 
-	for _, e := range ev.events {
-		if !in(e.At) {
-			continue
-		}
-		str := func(k string) string { v, _ := e.Detail[k].(string); return v }
-		flag := func(k string) bool { v, _ := e.Detail[k].(bool); return v }
-		switch e.Kind {
-		case "resumed":
-			switch str("hand") { // a row without it does not say the stop was one a switch would have gone on with
-			case handAutoContinue:
-				add(setupAutoContinue, 0)
-			case handDecide:
-				add(setupDecide, 0)
-			case handWake:
-				add(setupWake, 0)
-			}
-		case reviewReworkEvent:
-			if flag("judged_done") {
-				add(setupReview, 0)
-			}
-		}
+	if !availability.CountSetupEvents(ctx, ev.events, since, now, add) {
+		return out
 	}
 
 	passed, decided := ruleEscalations(ev.events), ruleOwnerDecisions(ev.events)
@@ -223,6 +194,9 @@ func setupCount(ev setupEvidence, since, now time.Time) map[string]setupNumber {
 	}
 	scopes := map[string]*goAheads{}
 	for _, row := range ev.decisions {
+		if ctx != nil && ctx.Err() != nil {
+			return out
+		}
 		if !ruleOwnAnswer(row, passed, decided) {
 			continue
 		}
@@ -248,12 +222,12 @@ func setupCount(ev setupEvidence, since, now time.Time) map[string]setupNumber {
 		}
 	}
 	for card, rows := range answers {
-		if len(rows) == 1 && in(rows[0].CreatedAt) && ruleSameAnswer(rows[0].Choice, passed[card].recommend) {
+		if len(rows) == 1 && in(rows[0].CreatedAt) && cardpolicy.RuleSameAnswer(rows[0].Choice, passed[card].recommend) {
 			add(setupDelegate, 0)
 		}
 	}
 	for _, g := range scopes {
-		if g.refused || ruleCovered(ev.grants, g.machineID, g.directory, g.action) {
+		if g.refused || standing.Covers(ev.grants, g.machineID, g.directory, g.action) {
 			continue
 		}
 		for i, at := range g.at {
@@ -276,32 +250,37 @@ func setupCount(ev setupEvidence, since, now time.Time) map[string]setupNumber {
 		}
 	}
 	started := map[string]bool{} // the kinds the owner started before
-	for _, p := range ev.plans {
-		if p.State != planStarted || ev.health != nil && ev.health(p.Conversation) {
-			continue
-		}
-		kinds := map[string]bool{}
-		owner := true
-		for _, t := range p.Tasks {
-			if !ruleStartable(t) {
-				continue
+	if !availability.WalkConversations(ctx, len(ev.plans),
+		func(i int) bool { return ev.plans[i].State != planStarted },
+		func(i int) string { return ev.plans[i].Conversation },
+		ev.health,
+		func(i int) {
+			p := ev.plans[i]
+			kinds := map[string]bool{}
+			owner := true
+			for _, t := range p.Tasks {
+				if !ruleStartable(t) {
+					continue
+				}
+				kinds[trustKey(t)] = true
+				owner = owner && t.OwnerStarted
 			}
-			kinds[trustKey(t)] = true
-			owner = owner && t.OwnerStarted
-		}
-		if len(kinds) == 0 || !owner {
-			continue // nothing in it waited for Start, or the hub started it without asking
-		}
-		repeat := true
-		for k := range kinds {
-			repeat = repeat && started[k] && !dismissed[k] && !trustCovers(ev.trusted, ev.homes, k)
-		}
-		if repeat && in(p.CreatedAt) {
-			add(setupTrust, 0)
-		}
-		for k := range kinds {
-			started[k] = true
-		}
+			if len(kinds) == 0 || !owner {
+				return // nothing in it waited for Start, or the hub started it without asking
+			}
+			repeat := true
+			for k := range kinds {
+				repeat = repeat && started[k] && !dismissed[k] && !trustCovers(ev.trusted, ev.homes, k)
+			}
+			if repeat && in(p.CreatedAt) {
+				add(setupTrust, 0)
+			}
+			for k := range kinds {
+				started[k] = true
+			}
+		},
+	) {
+		return out
 	}
 
 	return out
@@ -337,7 +316,7 @@ func (st setupState) suggests(id string, c setupNumber) bool {
 	case setupStanding, setupTrust:
 		return c.n >= setupMin
 	case setupSupervisorTier:
-		return c.lower != "" && c.n >= setupTierMin && c.reopened*setupTierReopenedIn <= c.n
+		return c.lower != "" && c.n >= availability.SetupTierMin && c.reopened*availability.SetupTierReopenedIn <= c.n
 	}
 	return false
 }
@@ -396,7 +375,7 @@ func (s *Service) setupRead(ctx context.Context, now time.Time) (setupEvidence, 
 		return ev, err
 	}
 	ev.homes = s.trustHomes(ctx)
-	if ev.grants, err = s.standingAuthorizations(ctx); err != nil {
+	if ev.grants, err = standing.Read(ctx, s); err != nil {
 		return ev, err
 	}
 	seen := map[string]*TaskPlan{}
@@ -407,7 +386,7 @@ func (s *Service) setupRead(ctx context.Context, now time.Time) (setupEvidence, 
 		}
 		return s.ruleTodoScope(ctx, t, seen)
 	}
-	ev.health = func(conversation string) bool { return s.selfPolicy(ctx, conversation).ConfirmOutbound }
+	ev.health = availability.MemoizeConversationFlag(func(conversation string) bool { return s.selfPolicy(ctx, conversation).ConfirmsOutbound() })
 	return ev, nil
 }
 
@@ -437,9 +416,17 @@ func (s *Service) setupFor(ctx context.Context, now time.Time, loc *time.Locatio
 		s.logf("setup suggestions: %v", err)
 		return nil
 	}
-	counts, state := setupCount(ev, now.Add(-setupWindow), now), s.setupStateNow(ctx)
-	if c, ok := s.setupTier(ctx, ev, now); ok {
-		counts[setupSupervisorTier] = c
+	counts := setupCount(ctx, ev, now.Add(-setupWindow), now)
+	if ctx.Err() != nil {
+		return nil
+	}
+	state := s.setupStateNow(ctx)
+	cfg := s.settings(ctx)
+	model, name, lowerName, ok := s.availability().SupervisorTier(ctx,
+		s.backgroundOn(cfg) && cfg.BackgroundSupervisor != "" && cfg.BackgroundSupervisor != cfg.Main)
+	if ok {
+		n, reopened := availability.SetupTierCount(ev.reviews, model, now.Add(-setupLookback), now)
+		counts[setupSupervisorTier] = setupNumber{n: n, reopened: reopened, model: name, lower: lowerName}
 	}
 	for _, id := range setupOrder {
 		c := counts[id]

@@ -1,0 +1,383 @@
+// Package phonefallback classifies Hub phone-tool failures and builds the active iOS full-role
+// credential allowlist carried inside the private Hub <-> Manager phone.call.v2 envelope.
+//
+//persona:layer library
+package phonefallback
+
+import (
+	"bytes"
+	"encoding/json"
+	"io"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/hub/taskcaps"
+	"github.com/nwverse/persona/server/internal/prompts"
+	"github.com/nwverse/persona/server/internal/proto"
+)
+
+// DeviceRecord is one candidate device credential observed by the Hub for offline Health fallback filtering.
+// Fields stay unexported to satisfy library domain rules; construct via NewDeviceRecord.
+type DeviceRecord struct {
+	credentialID         string
+	role                 string
+	revoked              bool
+	expired              bool
+	osName               string
+	pushIPad             bool
+	offersIPhoneOnlyTool bool
+}
+
+// NewDeviceRecord constructs a DeviceRecord from Hub device metadata.
+func NewDeviceRecord(credentialID, role string, revoked, expired bool, osName string, pushIPad, offersIPhoneOnlyTool bool) DeviceRecord {
+	return DeviceRecord{
+		credentialID:         credentialID,
+		role:                 role,
+		revoked:              revoked,
+		expired:              expired,
+		osName:               osName,
+		pushIPad:             pushIPad,
+		offersIPhoneOnlyTool: offersIPhoneOnlyTool,
+	}
+}
+
+// ActiveIOSFallbackCreds returns the sorted, deduplicated list of active iPhone (iOS full-role) credential IDs
+// eligible to serve cached Health summaries. Revoked, expired, non-full, iPadOS, and Android credentials are
+// unconditionally excluded.
+func ActiveIOSFallbackCreds(records []DeviceRecord) []string {
+	if len(records) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(records))
+	out := make([]string, 0, len(records))
+	for _, r := range records {
+		cred := strings.TrimSpace(r.credentialID)
+		if cred == "" || seen[cred] || r.revoked || r.expired || r.pushIPad {
+			continue
+		}
+		if r.role != "" && r.role != "full" {
+			continue
+		}
+		if taskcaps.IsIPadOSName(r.osName) || taskcaps.IsAndroidOSName(r.osName) {
+			continue
+		}
+		if !taskcaps.IsIOSPhoneOSName(r.osName) && !(strings.TrimSpace(r.osName) == "" && r.offersIPhoneOnlyTool) {
+			continue
+		}
+		seen[cred] = true
+		out = append(out, cred)
+	}
+	slices.Sort(out)
+	return out
+}
+
+// CollectDeviceRecords merges Hub token records (when available) with live/registered client OS and health tool hints.
+func CollectDeviceRecords(
+	tokens []db.DeviceToken,
+	hasStore bool,
+	now time.Time,
+	isRevoked func(string) bool,
+	clientOS map[string]string,
+	appsOS map[string]string,
+	pushPad map[string]bool,
+	regs []db.PhoneToolRegistration,
+	connectedClients []DeviceRecord,
+) []DeviceRecord {
+	regIPhoneOnly := make(map[string]bool, len(regs))
+	regPushPad := make(map[string]bool)
+	for _, r := range regs {
+		if r.CredentialID == "" {
+			continue
+		}
+		if pushPad != nil && (pushPad[r.DeviceID] || pushPad[r.CredentialID]) {
+			regPushPad[r.CredentialID] = true
+		}
+		for _, t := range r.Tools {
+			if taskcaps.PhoneToolSkipsIPad(t.Name) {
+				regIPhoneOnly[r.CredentialID] = true
+				break
+			}
+		}
+	}
+	connByCred := make(map[string]DeviceRecord, len(connectedClients))
+	for _, c := range connectedClients {
+		if c.credentialID == "" {
+			continue
+		}
+		prev := connByCred[c.credentialID]
+		prev.credentialID = c.credentialID
+		if c.osName != "" {
+			prev.osName = c.osName
+		}
+		prev.pushIPad = prev.pushIPad || c.pushIPad
+		prev.offersIPhoneOnlyTool = prev.offersIPhoneOnlyTool || c.offersIPhoneOnlyTool
+		connByCred[c.credentialID] = prev
+	}
+
+	resolveOS := func(cred string) string {
+		if c, ok := connByCred[cred]; ok && c.osName != "" {
+			return c.osName
+		}
+		if osName := clientOS[cred]; osName != "" {
+			return osName
+		}
+		return appsOS[cred]
+	}
+	isPad := func(cred string) bool {
+		if c, ok := connByCred[cred]; ok && c.pushIPad {
+			return true
+		}
+		return regPushPad[cred] || (pushPad != nil && pushPad[cred])
+	}
+
+	if hasStore {
+		out := make([]DeviceRecord, 0, len(tokens))
+		for _, tok := range tokens {
+			revoked := tok.RevokedAt != nil || (isRevoked != nil && isRevoked(tok.ID))
+			expired := tok.ExpiresAt != nil && !tok.ExpiresAt.After(now)
+			offersIPhoneOnly := regIPhoneOnly[tok.ID] || connByCred[tok.ID].offersIPhoneOnlyTool
+			out = append(out, DeviceRecord{
+				credentialID:         tok.ID,
+				role:                 tok.Role,
+				revoked:              revoked,
+				expired:              expired,
+				osName:               resolveOS(tok.ID),
+				pushIPad:             isPad(tok.ID),
+				offersIPhoneOnlyTool: offersIPhoneOnly,
+			})
+		}
+		return out
+	}
+
+	// Fallback for in-memory hub tests without a backing database.
+	creds := make(map[string]bool)
+	for cred := range connByCred {
+		creds[cred] = true
+	}
+	for cred := range regIPhoneOnly {
+		creds[cred] = true
+	}
+	for cred := range clientOS {
+		creds[cred] = true
+	}
+	for cred := range appsOS {
+		creds[cred] = true
+	}
+	out := make([]DeviceRecord, 0, len(creds))
+	for cred := range creds {
+		out = append(out, DeviceRecord{
+			credentialID:         cred,
+			role:                 "full",
+			revoked:              isRevoked != nil && isRevoked(cred),
+			osName:               resolveOS(cred),
+			pushIPad:             isPad(cred),
+			offersIPhoneOnlyTool: regIPhoneOnly[cred] || connByCred[cred].offersIPhoneOnlyTool,
+		})
+	}
+	return out
+}
+
+// Meta builds a PhoneFallbackMeta value for one Hub failure branch.
+func Meta(kind, primaryCred string, activeCreds []string, authoritative bool) *assistantwire.PhoneFallbackMeta {
+	return &assistantwire.PhoneFallbackMeta{
+		FailureKind:                 kind,
+		PrimaryCred:                 primaryCred,
+		ActiveIOSFallbackCreds:      activeCreds,
+		ActiveIOSCredsAuthoritative: authoritative,
+	}
+}
+
+// Response wraps a proto.ToolResult and optional private fallback metadata into PhoneCallResponse.
+func Response(result proto.ToolResult, meta *assistantwire.PhoneFallbackMeta) assistantwire.PhoneCallResponse {
+	return assistantwire.PhoneCallResponse{Result: result, Fallback: meta}
+}
+
+// DisabledResponse builds the PhoneCallResponse when a tool family's module switch is off.
+func DisabledResponse(text string) assistantwire.PhoneCallResponse {
+	return Response(proto.TextResult(text, true), Meta(assistantwire.PhoneFallbackDisabled, "", nil, false))
+}
+
+// NotOfferedResponse builds the PhoneCallResponse when a phone is connected without offering the tool.
+func NotOfferedResponse(text string) assistantwire.PhoneCallResponse {
+	return Response(proto.TextResult(text, true), Meta(assistantwire.PhoneFallbackNotOffered, "", nil, false))
+}
+
+// NoIOSDeviceResponse builds the PhoneCallResponse when only an iPad is connected and no paired iPhone exists.
+func NoIOSDeviceResponse(text string) assistantwire.PhoneCallResponse {
+	return Response(proto.TextResult(text, true), Meta(assistantwire.PhoneFallbackNoIOSDevice, "", nil, false))
+}
+
+// IPadOnlyResponse builds the tool family's declared iPad-only hint. handled is false when the policy does not skip
+// iPad, names no hint template, or another phone exists.
+func IPadOnlyResponse(policy taskcaps.PhoneToolPolicy, tool, ipad string, onlyIPad bool) (assistantwire.PhoneCallResponse, bool) {
+	if !onlyIPad || !policy.SkipIPad() || policy.IPadOnlyHintTemplate() == "" {
+		return assistantwire.PhoneCallResponse{}, false
+	}
+	return NoIOSDeviceResponse(prompts.RenderPhoneToolNoIOSDevice(policy.IPadOnlyHintTemplate(), ipad, tool)), true
+}
+
+// PrimaryOfflineResponse builds the PhoneCallResponse when the configured primary device is unreachable.
+func PrimaryOfflineResponse(text, primaryCred string, activeCreds []string, authoritative bool) assistantwire.PhoneCallResponse {
+	return Response(proto.TextResult(text, true), Meta(assistantwire.PhoneFallbackPrimaryOffline, primaryCred, activeCreds, authoritative))
+}
+
+// OfflineResponse builds the PhoneCallResponse when no phone is connected in Automatic mode.
+func OfflineResponse(text string, activeCreds []string, authoritative bool) assistantwire.PhoneCallResponse {
+	return Response(proto.TextResult(text, true), Meta(assistantwire.PhoneFallbackOffline, "", activeCreds, authoritative))
+}
+
+// TimeoutResponse builds the PhoneCallResponse when waiting for the phone times out.
+// When primaryCred is non-empty, PrimaryCred is propagated so Manager never falls back to a secondary device's cache.
+func TimeoutResponse(name string, args json.RawMessage, confirmed bool, primaryCred string, activeCreds []string, authoritative bool) assistantwire.PhoneCallResponse {
+	return Response(TimeoutToolResult(name, args, confirmed), Meta(assistantwire.PhoneFallbackTimeout, primaryCred, activeCreds, authoritative))
+}
+
+// TimeoutToolResult returns the exact user-facing timeout ToolResult for a phone tool call.
+func TimeoutToolResult(name string, args json.RawMessage, confirmed bool) proto.ToolResult {
+	if confirmed {
+		return proto.TextResult("Timed out waiting for the user to approve this on the phone. The approval may still be "+
+			"open there, or the change may already be saved: check first (list the events / reminders / alarms / contacts, or "+
+			"ask the user about a playlist) and do not just call it again.", true)
+	}
+	if PhoneMediaActs(name, args) {
+		return proto.TextResult("Timed out waiting for the iPhone (is the Persona app still open?). It may have been done "+
+			"already: check what is playing first (phone_media_control with action status) and do not just call it again.", true)
+	}
+	return proto.TextResult("Timed out waiting for the iPhone (is the Persona app still open?).", true)
+}
+
+// PhoneMediaActs reports whether a phone media call changes playback state rather than only reading status.
+func PhoneMediaActs(name string, args json.RawMessage) bool {
+	if name == "phone_media_play" {
+		return true
+	}
+	if name != "phone_media_control" {
+		return false
+	}
+	action, present, ok := strictObjectStringField(args, "action", false)
+	return !ok || !present || action != "status"
+}
+
+// ConfirmedTools are the phone tools that wait for owner confirmation on the phone before completing.
+var ConfirmedTools = map[string]bool{
+	"phone_calendar_create_event": true,
+	"phone_calendar_update_event": true,
+	"phone_calendar_delete_event": true,
+	"phone_reminders_create":      true,
+	"phone_reminders_complete":    true,
+	"phone_reminders_update":      true,
+	"phone_reminders_delete":      true,
+	"phone_health_write_sample":   true,
+	"phone_alarm_create":          true,
+	"phone_timer_start":           true,
+	"phone_alarm_cancel":          true,
+	"phone_messages_compose":      true,
+	"phone_call_start":            true,
+	"phone_shortcuts_register":    true,
+	"phone_home_control":          true,
+	"phone_home_run_scene":        true,
+	"phone_contacts_create":       true,
+	"phone_contacts_update":       true,
+	"phone_photos_favorite":       true,
+	"phone_photos_album_create":   true,
+	"phone_photos_album_add":      true,
+	"phone_photos_album_remove":   true,
+	"phone_photos_delete":         true,
+}
+
+// OnScreenTools work only while Persona is in the foreground on the phone (never woken by silent push).
+var OnScreenTools = map[string]bool{
+	"phone_clipboard_get":         true,
+	"phone_clipboard_set":         true,
+	"phone_health_request_access": true,
+}
+
+// NotOnScreenMessage is returned when no foreground phone can serve an on-screen tool.
+const NotOnScreenMessage = "Persona is not open on the user's phone, and the phone lets only the app on screen use the " +
+	"clipboard or ask for Health access: ask the user to open Persona, then retry."
+
+// NotConnectedMessage is returned when no phone is connected and silent push wake did not bring one online.
+const NotConnectedMessage = "The user's iPhone is not connected and did not wake up in the background: ask them to open the Persona app, then retry."
+
+// AutonomousEligible is the hub's independent secondary check for autonomous phone writes.
+func AutonomousEligible(name string, args json.RawMessage, confirmedTools map[string]bool) bool {
+	switch name {
+	case "phone_health_request_access",
+		"phone_photos_favorite",
+		"phone_photos_album_create",
+		"phone_photos_album_add",
+		"phone_photos_album_remove",
+		"phone_photos_delete",
+		"phone_photos_review_create":
+		return false
+	case "phone_clipboard_set":
+		file, _, ok := strictObjectStringField(args, "file", true)
+		return ok && strings.TrimSpace(file) == ""
+	case "phone_home_control":
+		control, _, ok := strictObjectStringField(args, "control", false)
+		guarded := []string{"lock", "door", "garage_door", "security_system"}
+		return ok && !slices.Contains(guarded, strings.ToLower(strings.TrimSpace(control)))
+	}
+	if strings.HasPrefix(name, "phone_photos_") {
+		return false
+	}
+	return confirmedTools[name]
+}
+
+// strictObjectStringField parses args as a single top-level JSON object and extracts field.
+// It fails closed (ok=false) on non-object or malformed payloads, trailing tokens, non-canonical
+// key casing, duplicate or case-colliding keys matching field, or non-string field values (except
+// JSON null when allowNull is true).
+func strictObjectStringField(args json.RawMessage, field string, allowNull bool) (val string, present bool, ok bool) {
+	if len(args) == 0 {
+		return "", false, true
+	}
+	dec := json.NewDecoder(bytes.NewReader(args))
+	tok, err := dec.Token()
+	if err != nil || tok != json.Delim('{') {
+		return "", false, false
+	}
+	for dec.More() {
+		keyTok, err := dec.Token()
+		if err != nil {
+			return "", false, false
+		}
+		key, isStr := keyTok.(string)
+		if !isStr {
+			return "", false, false
+		}
+		var rawVal json.RawMessage
+		if err := dec.Decode(&rawVal); err != nil {
+			return "", false, false
+		}
+		if strings.EqualFold(key, field) {
+			if key != field || present {
+				return "", false, false
+			}
+			present = true
+			if bytes.Equal(bytes.TrimSpace(rawVal), []byte("null")) {
+				if !allowNull {
+					return "", false, false
+				}
+				val = ""
+				continue
+			}
+			var s string
+			if err := json.Unmarshal(rawVal, &s); err != nil {
+				return "", false, false
+			}
+			val = s
+		}
+	}
+	endTok, err := dec.Token()
+	if err != nil || endTok != json.Delim('}') {
+		return "", false, false
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return "", false, false
+	}
+	return val, present, true
+}

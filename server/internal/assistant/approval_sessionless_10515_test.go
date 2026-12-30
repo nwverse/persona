@@ -29,7 +29,7 @@ func TestSessionlessPreparedSettingUsesOneShotFallback10515(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ft := newFleetTest(t)
 			preparedTestConversation(ft) // another live conversation must never receive this outcome
-			setSettings(t, ft.s, func(v *Settings) { on := true; v.MainTasksQuiet = &on })
+			setSettings(t, ft.s, func(v *Settings) { v.TaskQuiet.Turn(true) })
 			done := make(chan proto.ToolResult, 2)
 			go func() {
 				done <- ft.s.Tool(context.Background(), ToolCall{Name: "persona_settings", MachineID: tc.machine, SessionID: tc.session,
@@ -57,7 +57,7 @@ func TestSessionlessPreparedSettingUsesOneShotFallback10515(t *testing.T) {
 			if card.CanClarify {
 				t.Fatal("a card without a live origin conversation must use the non-clarifiable one-shot fallback")
 			}
-			if err := ft.s.clarify(context.Background(), card.ID, "Can this execute?", "sessionless-question", nil); err == nil {
+			if err := clarifyFlow.ClarifyAt(resolvePortFor(ft.s), context.Background(), card.ID, "Can this execute?", "sessionless-question", nil, nil); err == nil {
 				t.Fatal("the non-conversational fallback accepted a clarification")
 			}
 			if got := ownerQuestionSends(ft); len(got) != 0 {
@@ -92,8 +92,8 @@ func TestSessionlessPreparedSettingUsesOneShotFallback10515(t *testing.T) {
 			if _, err := ft.s.Action(context.Background(), Action{Op: "answer", InteractionID: card.ID, Answer: raw}); err == nil {
 				t.Fatal("a duplicate terminal answer was accepted")
 			}
-			ft.s.deliverApprovalResults()
-			ft.s.deliverApprovalResults()
+			ft.s.approvals.DeliverResults(journalPort(ft.s))
+			ft.s.approvals.DeliverResults(journalPort(ft.s))
 			ft.f.mu.Lock()
 			var crossed []string
 			for _, p := range ft.f.sends {

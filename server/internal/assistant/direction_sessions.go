@@ -13,6 +13,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	directionowner "github.com/nwverse/persona/server/internal/assistant/conversation/direction"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/origins"
 	"github.com/nwverse/persona/server/internal/assistant/convpins"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
@@ -247,7 +249,7 @@ func (s *Service) fileDirectionSessionInput(ctx context.Context, in fileDirectio
 			}, nil
 		}
 		if *in.Target != "" {
-			rec, known, ok := s.directionSnapshot(ctx, *in.Target)
+			rec, known, ok := s.directions().Snapshot(ctx, *in.Target)
 			if !ok {
 				return directionFilingResult{}, &directionRefusal{
 					status: http.StatusServiceUnavailable, code: "direction_unavailable", err: errDirectionUnavailable,
@@ -306,7 +308,7 @@ func (s *Service) directionFilingExtensionGuard(ctx context.Context, machine, si
 		}
 		return proto.Session{}
 	}()) {
-		if s.directionSessionHiddenFromExtension(ctx, machine, id, live) {
+		if s.directionSessionHidden(ctx, id, live, func(sp string) bool { return s.trackPolicy(ctx, sp).HidesFromExtensions() }) {
 			return &directionRefusal{status: http.StatusNotFound, code: "session_not_found", err: errDirectionSessionNotFound}
 		}
 	}
@@ -315,7 +317,7 @@ func (s *Service) directionFilingExtensionGuard(ctx context.Context, machine, si
 		return &directionRefusal{status: http.StatusServiceUnavailable, code: "direction_unavailable", err: errDirectionUnavailable}
 	}
 	if entry, ok := s.directionEntries(records)[[2]string{machine, sid}]; ok && entry.live() && entry.Direction != "" {
-		rec, known, ok := s.directionSnapshot(ctx, entry.Direction)
+		rec, known, ok := s.directions().Snapshot(ctx, entry.Direction)
 		if !ok {
 			return &directionRefusal{status: http.StatusServiceUnavailable, code: "direction_unavailable", err: errDirectionUnavailable}
 		}
@@ -329,62 +331,60 @@ func (s *Service) directionFilingExtensionGuard(ctx context.Context, machine, si
 // directionHiddenFromExtension reports whether direction id is in a space hidden from extensions (or, for a
 // conversation-backed direction, whether its space cannot be determined). Outside directions without a hidden coding
 // Agent live in the default space and remain visible.
-func (s *Service) directionHiddenFromExtension(ctx context.Context, id string, record direction, known bool) bool {
+func (s *Service) directionHiddenFromExtension(ctx context.Context, id string, record directionowner.Direction, known bool) bool {
+	return s.directionHidden(ctx, id, record, known, func(sp string) bool { return s.trackPolicy(ctx, sp).HidesFromExtensions() })
+}
+
+func (s *Service) directionHidden(ctx context.Context, id string, record directionowner.Direction, known bool, blocked func(string) bool) bool {
 	if known && record.Outside != nil {
 		if record.Outside.MachineID != "" && record.Outside.SessionID != "" {
-			if sp := s.notedSpaces(ctx, []string{record.Outside.SessionID})[record.Outside.SessionID]; sp != "" && s.trackPolicy(ctx, sp).HideFromExtensions {
+			if sp := s.notedSpaces(ctx, []string{record.Outside.SessionID})[record.Outside.SessionID]; sp != "" && blocked(sp) {
 				return true
 			}
 			if c, ok := s.session(ctx, record.Outside.MachineID, record.Outside.SessionID); ok {
-				if s.trackPolicy(ctx, runSpace(c)).HideFromExtensions {
-					return true
-				}
+				return blocked(runSpace(c))
 			}
 		}
 		return false
 	}
-	if sp := s.notedSpaces(ctx, []string{id})[id]; sp != "" && s.trackPolicy(ctx, sp).HideFromExtensions {
+	if sp := s.notedSpaces(ctx, []string{id})[id]; sp != "" && blocked(sp) {
 		return true
 	}
 	if m := cmp.Or(s.conversationMachine(ctx, id, ""), record.MachineID, s.settings(ctx).MachineID); m != "" {
 		if c, ok := s.session(ctx, m, id); ok {
-			if s.trackPolicy(ctx, runSpace(c)).HideFromExtensions {
+			if blocked(runSpace(c)) {
 				return true
 			}
 			if s.logicalHistory().IsLogicalOfflineRow(c) {
 				sp, spKnown := s.logicalHistory().LogicalRowSpace(ctx, c)
-				return !spKnown || s.trackPolicy(ctx, sp).HideFromExtensions
+				return !spKnown || blocked(sp)
 			}
 			return false
 		}
 	}
 	space, spKnown := s.conversationSpace(ctx, id)
-	return !spKnown || s.trackPolicy(ctx, space).HideFromExtensions
+	return !spKnown || blocked(space)
 }
 
-// directionSessionHiddenFromExtension reports whether session (machine, sid) belongs to a space hidden from
-// extensions. When live is non-nil it checks the live session's space/directory first; otherwise it falls back to
-// noted spaces and known conversation spaces.
-func (s *Service) directionSessionHiddenFromExtension(ctx context.Context, machine, sid string, live *proto.Session) bool {
-	if sp := s.notedSpaces(ctx, []string{sid})[sid]; sp != "" && s.trackPolicy(ctx, sp).HideFromExtensions {
+// Check both the recorded space and the live directory, including logical offline rows.
+func (s *Service) directionSessionHidden(ctx context.Context, sid string, live *proto.Session, blocked func(string) bool) bool {
+	if sp := s.notedSpaces(ctx, []string{sid})[sid]; sp != "" && blocked(sp) {
 		return true
 	}
 	if live != nil {
-		if s.trackPolicy(ctx, runSpace(*live)).HideFromExtensions {
+		if blocked(runSpace(*live)) {
 			return true
 		}
 		if s.logicalHistory().IsLogicalOfflineRow(*live) {
 			sp, spKnown := s.logicalHistory().LogicalRowSpace(ctx, *live)
-			if !spKnown || s.trackPolicy(ctx, sp).HideFromExtensions {
+			if !spKnown || blocked(sp) {
 				return true
 			}
 		}
 		return live.Assistant && s.extensionHidesConversation(ctx, *live)
 	}
-	if space, spKnown := s.conversationSpace(ctx, sid); spKnown && s.trackPolicy(ctx, space).HideFromExtensions {
-		return true
-	}
-	return false
+	space, known := s.conversationSpace(ctx, sid)
+	return known && blocked(space)
 }
 
 func directionFileNodeReply(out directionFilingResult, refusal *directionRefusal, err error) map[string]any {
@@ -512,40 +512,19 @@ func (s *Service) directionSpecialSessions(ctx context.Context, cfg Settings) (m
 			knownDirections[id] = true
 		}
 	}
-	b := &s.directions
-	b.mu.Lock()
-	if !s.directionsLocked(ctx) {
-		b.mu.Unlock()
+	records, loaded := s.directions().All(ctx)
+	if !loaded {
 		return nil, nil, errors.New("directions could not be read")
 	}
-	for id, d := range b.m {
-		if d == nil {
-			continue
-		}
+	for id, d := range records {
 		keys = append(keys, [2]string{cmp.Or(d.MachineID, cfg.MachineID), id})
 		knownDirections[id] = true
 	}
-	b.mu.Unlock()
 	out := make(map[[2]string]bool, len(keys))
 	for _, k := range keys { // a direction recorded on a computer id another one absorbed since is that one's
 		out[[2]string{s.canonical(k[0]), k[1]}] = true
 	}
 	return out, knownDirections, nil
-}
-
-// directionSnapshot returns a copy of one direction record. A current leader without its first sync has no record yet.
-func (s *Service) directionSnapshot(ctx context.Context, id string) (direction, bool, bool) {
-	b := &s.directions
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if !s.directionsLocked(ctx) {
-		return direction{}, false, false
-	}
-	d, ok := b.m[id]
-	if !ok || d == nil {
-		return direction{}, false, true
-	}
-	return *d, true, true
 }
 
 // openSupervisedTask: a task placement rule 1 holds an Agent to (#11391): not done or cancelled (a failed start still
@@ -562,15 +541,24 @@ type taskFollowers map[[2]string]bool
 
 func (s *Service) taskFollowers() taskFollowers {
 	var agents [][2]string
-	s.todos.mu.RLock()
-	for _, t := range s.todos.todos {
+	add := func(t *Todo) {
 		if !openSupervisedTask(t) {
-			continue
+			return
 		}
 		for _, a := range t.Agents {
 			if a.active() {
 				agents = append(agents, [2]string{a.MachineID, a.SessionID})
 			}
+		}
+	}
+	s.todos.mu.RLock()
+	if curGen := s.todos.gen.Load(); curGen != 0 {
+		for _, id := range s.todos.indexCache.SnapshotLocked(curGen, s.buildTodoIndexSnapshotLocked).OpenOrFailedIDs() {
+			add(s.todos.todos[id])
+		}
+	} else {
+		for _, t := range s.todos.todos {
+			add(t)
 		}
 	}
 	s.todos.mu.RUnlock()
@@ -617,20 +605,12 @@ func (s *Service) directionSessionRecords(ctx context.Context) (map[string]direc
 	return directionRecordsOf(b.m), nil
 }
 
-func (s *Service) directionOriginRecords(ctx context.Context) (map[string]convOrigin, error) {
-	b := &s.origins
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if !s.originsLocked(ctx) {
+func (s *Service) directionOrigins(ctx context.Context) (map[string]origins.Origin, error) {
+	all, read := s.origins().All(ctx)
+	if !read {
 		return nil, errors.New("conversation origins could not be read")
 	}
-	out := make(map[string]convOrigin, len(b.m))
-	for id, origin := range b.m {
-		if origin != nil {
-			out[id] = *origin
-		}
-	}
-	return out, nil
+	return all, nil
 }
 
 // directionEntry is one of the book's entries and the key it is kept under.

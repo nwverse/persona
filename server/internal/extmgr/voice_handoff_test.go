@@ -17,28 +17,21 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/builtinext"
+	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/moduleswitch"
 )
 
 // The built-in voice extension handing off to its official package (#16264): the form's built-in may move to the
-// package in the same row, comes back on a rollback, and stays where a quota gateway upstream, a call archive or
-// hub.json's takeover is something the package cannot take; the key keeps following the address and the default
-// meeting transcription ("") follows the verified successor on any build.
+// package in the same row, comes back on a rollback, and the verified package runs its own program (the built-in no
+// longer stands in for an older one). A quota gateway upstream or a call archive target no longer blocks the handoff;
+// hub.json's takeover still does (its id and upstreams are hub.json's). The key keeps following the address and the
+// default meeting transcription ("") follows the verified successor on any build.
 
 // voicePackageScopes are the named hub scopes the official voice package runs on (#17851): no hub_api.
 var voicePackageScopes = []string{extwire.ScopeKBRead, extwire.ScopeAgentsRead, extwire.ScopeAgentsControl,
 	extwire.ScopeMachinesRead, extwire.ScopeAssistantAsk}
-
-// voiceEventsTopic is the topic the package's events contribution subscribes to: agent.changed once the hub has it
-// (#17851), else a topic of today's, which leaves the handoff's check the same (it never reads the topics).
-func voiceEventsTopic() string {
-	if extension.EventTopics["agent.changed"] {
-		return "agent.changed"
-	}
-	return "agent.finished"
-}
 
 // voiceLike is a manifest of the built-in voice extension's shape (its id, both contributions, its settings and key),
 // written out so that a build without the module has it too. pkg makes it the official package's (named scopes, the
@@ -54,11 +47,20 @@ func voiceLike(version string, rt *extension.Runtime, pkg, events bool) *extensi
 		Secrets:       []extension.SecretSpec{{Name: voiceSecretKey, Title: "API Key"}, {Name: voiceTTSSecretKey, Title: "TTS API Key"}}}
 	if pkg {
 		m.Permissions = extension.Permissions{Hub: slices.Clone(voicePackageScopes), Network: []string{"config:url:http", "config:tts_url:http"}}
+		// The published 1.3.0 manifest declares the built-in's same six secrets; the handoff keeps every sealed value.
+		m.Secrets = []extension.SecretSpec{
+			{Name: voiceSecretKey, Title: "API Key"},
+			{Name: voiceSTTSecretKey, Title: "STT API Key"},
+			{Name: voiceTTSSecretKey, Title: "TTS API Key"},
+			{Name: voiceAvatarSecretKey, Title: "Avatar Service Key"},
+			{Name: voiceAvatarRoomKeySecret, Title: "LiveKit API Key"},
+			{Name: voiceAvatarRoomSecretValue, Title: "LiveKit API Secret"},
+		}
 		m.Secrets[0].Required = true
 		m.Configuration = voicePackageConfig()
 	}
 	if events {
-		subs, _ := json.Marshal([]extension.EventsItem{{ID: "runs", Subscribe: []string{voiceEventsTopic()}}})
+		subs, _ := json.Marshal([]extension.EventsItem{{ID: "runs", Subscribe: []string{"agent.changed"}}})
 		m.Contributes["events"] = subs
 	}
 	return m
@@ -111,16 +113,22 @@ func voicePackageDir(t *testing.T, version string, runs, events bool) string {
 }
 
 // stageOfficialVoice puts the package of dir in the test's official market and answers the market's id.
-func stageOfficialVoice(t *testing.T, h *Manager, phone, dir string) string {
+func stageOfficialVoice(t *testing.T, h *Manager, phone, dir string, others ...string) string {
 	t.Helper()
 	pkg := tarDir(t, dir)
 	key := newMarketKey(t)
 	useOfficialMarket(t, "github:example/plugins", key.text)
-	ix, err := json.Marshal(map[string]any{"market_version": 1, "name": "Official", "extensions": []any{marketEntry(t, dir, "release:v1/voice.tar.gz", pkg)}})
+	entries, assets := []any{marketEntry(t, dir, "release:v1/voice.tar.gz", pkg)}, map[string][]byte{"voice.tar.gz": pkg}
+	for i, other := range others {
+		name := fmt.Sprintf("other-%d.tar.gz", i)
+		assets[name] = tarDir(t, other)
+		entries = append(entries, marketEntry(t, other, "release:v1/"+name, assets[name]))
+	}
+	ix, err := json.Marshal(map[string]any{"market_version": 1, "name": "Official", "extensions": entries})
 	if err != nil {
 		t.Fatal(err)
 	}
-	gh := &fakeGitHub{release: "v1", files: map[string][]byte{extension.IndexFile: key.sign(ix)}, assets: map[string][]byte{"voice.tar.gz": pkg}}
+	gh := &fakeGitHub{release: "v1", files: map[string][]byte{extension.IndexFile: key.sign(ix)}, assets: assets}
 	srv := httptest.NewTLSServer(gh)
 	t.Cleanup(srv.Close)
 	gh.storage = srv.URL
@@ -217,6 +225,7 @@ func officialVoiceRow(mid string, predecessor bool, config string) extension.Rec
 		MarketKey: extension.Official.SigningKey, Version: "1.0.0", Manifest: raw, Config: json.RawMessage(config), InstalledAt: at, UpdatedAt: at}
 	if predecessor {
 		r.BuiltinPredecessor, r.PreviousOrigin, r.PreviousVersion = true, "builtin:voice", "test"
+		r.LegacyDataOwner = true
 	}
 	return r
 }
@@ -234,6 +243,13 @@ func TestVoiceBuiltinMarketHandoff(t *testing.T) {
 		t.Fatal("the form's voice extension was not registered for handoff")
 	}
 	setUpBuiltinVoice(t, h, true)
+	// Every sealed secret of the built-in's manifest moves with the same row (the package 1.3.0 declares the same six).
+	for _, name := range []string{voiceSTTSecretKey, voiceTTSSecretKey, voiceAvatarSecretKey,
+		voiceAvatarRoomKeySecret, voiceAvatarRoomSecretValue} {
+		if err := reg.SetSecret(ctx, voiceExtensionID, name, "sk-test-"+name, "test"); err != nil {
+			t.Fatal(err)
+		}
+	}
 	waitLong(t, "the built-in's program", func() bool {
 		hp := h.extensions.get(voiceExtensionID)
 		return hp != nil && hp.proc != nil && hp.healthy(ctx)
@@ -245,7 +261,7 @@ func TestVoiceBuiltinMarketHandoff(t *testing.T) {
 		t.Fatalf("the default transcription before: %q", pinned)
 	}
 
-	mid := stageOfficialVoice(t, h, phone, voicePackageDir(t, "1.0.0", true, false))
+	mid := stageOfficialVoice(t, h, phone, voicePackageDir(t, "1.3.0", true, false))
 	if item := voiceCatalogItem(t, h, phone); item["upgradable"] != true || item["installed_source"] != extension.SourceBuiltin {
 		t.Fatalf("catalog item %+v", item)
 	}
@@ -253,12 +269,17 @@ func TestVoiceBuiltinMarketHandoff(t *testing.T) {
 
 	cur := reg.SnapshotExact(voiceExtensionID)
 	if cur == nil || cur.Record.Source != extension.SourceInstalled || !cur.Record.VerifiedBuiltinPredecessor() || !cur.Record.Enabled ||
-		h.extensions.isVoice(cur) || !h.extensions.isVoiceProvider(cur) || !cur.Record.InstalledAt.Equal(before.InstalledAt) ||
+		h.extensions.isVoice(cur) || !h.installedModuleProvider(ctx, cur).Official || !cur.Record.InstalledAt.Equal(before.InstalledAt) ||
+		cur.Record.StorageKey() != before.StorageKey() ||
 		!sameValue(reg.SavedConfig(cur), before.Config) {
 		t.Fatalf("after the handoff %+v\nbefore %+v", cur.Record, before)
 	}
-	if !reg.SecretsSet(ctx, cur)[voiceSecretKey] {
-		t.Fatal("the key did not stay")
+	stored := reg.SecretsSet(ctx, cur)
+	for _, name := range []string{voiceSecretKey, voiceSTTSecretKey, voiceTTSSecretKey, voiceAvatarSecretKey,
+		voiceAvatarRoomKeySecret, voiceAvatarRoomSecretValue} {
+		if !stored[name] {
+			t.Fatalf("the sealed secret %s did not stay", name)
+		}
 	}
 	if !h.IsTranscriptionContribution("") || h.TranscriptionInstall("") != pinned {
 		t.Fatalf("the default transcription after: %q", h.TranscriptionInstall(""))
@@ -270,6 +291,25 @@ func TestVoiceBuiltinMarketHandoff(t *testing.T) {
 		hp := h.extensions.get(voiceExtensionID)
 		return hp != nil && hp != builtin && hp.proc != nil && hp.healthy(ctx) && hp.proc.Ready()
 	})
+	// The official package runs its own published program under its row: the host no longer substitutes the built-in
+	// binary for an older package.
+	hp := h.extensions.get(voiceExtensionID)
+	spec, err := h.extensions.specOf(ctx, cur, hp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := filepath.Join(cur.Dir, "bin", "voice"); spec.Command != want {
+		t.Fatalf("the package program must run itself: command %q, want %q", spec.Command, want)
+	}
+	// The official package owns its settings: the host injects no built-in-only hub/derived upstream env.
+	for _, env := range spec.Env {
+		if strings.HasPrefix(env, "PERSONA_VOICE_HUB_CONFIG=") ||
+			strings.HasPrefix(env, "PERSONA_VOICE_GATEWAY_CONFIG=") ||
+			strings.HasPrefix(env, "PERSONA_VOICE_VOLC_CONFIG=") ||
+			strings.HasPrefix(env, "PERSONA_VOICE_DEEPSEEK_CONFIG=") {
+			t.Fatalf("the official package was given the built-in's upstream env: %s", env)
+		}
+	}
 	if code, info := call(t, h.routes(), "GET", "/api/v1/extensions/voice/info", h.cfg.Token, ""); code != 200 {
 		t.Fatalf("the package's /info %d %v", code, info)
 	}
@@ -317,20 +357,25 @@ func TestVoiceSuccessorKeepsYieldedBuiltinAfterRestart(t *testing.T) {
 	}
 }
 
-// The official package is not offered where the built-in has what it cannot take: a quota gateway's upstream (given
-// to the built-in only), a computer to archive calls on (the package's 1.0.0 writes none), or hub.json's takeover
-// (its id and upstreams are hub.json's; disabled there it is held off as well). The form's built-in alone is offered.
-func TestVoiceHandoffNotOfferedWithGatewayOrHubJSON(t *testing.T) {
+// The built-in stays on the hub while the official package cannot yet take over what it has: a call archive
+// computer (the machine files routes stay closed to extension tokens), a quota gateway's, Volcengine Speech's or
+// DeepSeek Speech's derived upstream (only the built-in receives PERSONA_VOICE_*_CONFIG), or a manager.json
+// takeover (AllowBuiltinHandoff is registered for the default form row only, so CanHandoffBuiltin refuses it). A
+// plain direct-upstream form configuration is offered and hands off to official market 1.3.0; the package then runs
+// its own program (no voice_standin substitution, #40978). A package missing one of the built-in's points is not
+// offered either.
+func TestVoiceHandoffGuardBlocksArchiveAndDerivedUpstreams(t *testing.T) {
 	needsVoiceModule(t)
 	ctx := context.Background()
-	t.Run("form", func(t *testing.T) {
+
+	t.Run("direct upstream offered to 1.3.0", func(t *testing.T) {
 		h, phone := voiceMarketHub(t)
 		setUpBuiltinVoice(t, h, false)
-		mid := stageOfficialVoice(t, h, phone, voicePackageDir(t, "1.0.0", false, false))
+		mid := stageOfficialVoice(t, h, phone, voicePackageDir(t, "1.3.0", false, false))
 		if !voiceUpgradeOffered(t, h, phone, mid) {
-			t.Fatal("the form's built-in is not offered the upgrade")
+			t.Fatal("the form's built-in is not offered the 1.3.0 upgrade")
 		}
-		// A package without one of the built-in's points (the calls, or meeting transcription) cannot stand in for it.
+		// A package without one of the built-in's points (the calls, or meeting transcription) cannot replace it.
 		rec, entry, err := h.marketEntry(mid, voiceExtensionID)
 		if err != nil {
 			t.Fatal(err)
@@ -345,40 +390,90 @@ func TestVoiceHandoffNotOfferedWithGatewayOrHubJSON(t *testing.T) {
 			}
 		}
 	})
-	t.Run("gateway", func(t *testing.T) {
+
+	// assertBlocked pins the guard at every decision point: voiceStaysBuiltin, the upgrade decision/catalog and the
+	// preview all withhold the offer.
+	assertBlocked := func(t *testing.T, h *Manager, phone, mid string) {
+		t.Helper()
+		if !h.extensions.voiceStaysBuiltin(ctx, h.extensions.reg.SnapshotExact(voiceExtensionID)) {
+			t.Fatal("voiceStaysBuiltin is false for a configuration the package cannot take over")
+		}
+		if voiceUpgradeOffered(t, h, phone, mid) {
+			t.Fatal("the upgrade is offered despite the retained handoff guard")
+		}
+		code, preview := call(t, h.routes(), "POST", "/api/v1/extensions/-/catalog/preview", phone,
+			fmt.Sprintf(`{"market":%q,"extension":"voice"}`, mid))
+		if code == 200 && preview["upgrade"] == true {
+			t.Fatalf("previewed as an upgrade: %+v", preview)
+		}
+	}
+
+	t.Run("quota gateway", func(t *testing.T) {
 		h, phone := voiceMarketHub(t)
 		setUpBuiltinVoice(t, h, false)
-		mid := stageOfficialVoice(t, h, phone, voicePackageDir(t, "1.0.0", false, false))
 		addQuotaGateway(t, h, true)
 		if h.extensions.voiceGatewayState(ctx) == nil {
 			t.Fatal("no gateway upstream")
 		}
-		if voiceUpgradeOffered(t, h, phone, mid) {
-			t.Fatal("offered with a gateway upstream")
-		}
-		code, preview := call(t, h.routes(), "POST", "/api/v1/extensions/-/catalog/preview", phone, fmt.Sprintf(`{"market":%q,"extension":"voice"}`, mid))
-		if code == 200 && preview["upgrade"] == true {
-			t.Fatalf("previewed as an upgrade: %+v", preview)
-		}
+		mid := stageOfficialVoice(t, h, phone, voicePackageDir(t, "1.3.0", true, false))
+		assertBlocked(t, h, phone, mid)
 	})
-	t.Run("archive", func(t *testing.T) {
+	t.Run("volcengine speech", func(t *testing.T) {
+		needsVolcModule(t)
+		h, phone := voiceMarketHub(t)
+		setUpBuiltinVoice(t, h, false)
+		reg := h.extensions.reg
+		reg.SettingsCheck = nil // seed settings directly, without the program's network check
+		if err := reg.SetEnabled(ctx, volcSpeechID, true, "test"); err != nil {
+			t.Fatal(err)
+		}
+		if err := reg.SetSecret(ctx, volcSpeechID, "key", "test-key-0123456789", "test"); err != nil {
+			t.Fatal(err)
+		}
+		if h.extensions.voiceVolcSpec(ctx, false) == nil {
+			t.Fatal("no Volcengine upstream")
+		}
+		mid := stageOfficialVoice(t, h, phone, voicePackageDir(t, "1.3.0", false, false))
+		assertBlocked(t, h, phone, mid)
+	})
+	t.Run("deepseek speech", func(t *testing.T) {
+		needsDeepSeekSpeechModule(t)
+		h, phone := voiceMarketHub(t)
+		setUpBuiltinVoice(t, h, false)
+		reg := h.extensions.reg
+		reg.SettingsCheck = nil // seed settings directly, as TestVoiceGetsTheDeepSeekUpstream does
+		if err := reg.SetEnabled(ctx, deepSeekSpeechID, true, "test"); err != nil {
+			t.Fatal(err)
+		}
+		if err := reg.SetConfig(ctx, deepSeekSpeechID,
+			json.RawMessage(`{"voice":"tide","chat_model":"deepseek-v4.1-flash"}`), "test"); err != nil {
+			t.Fatal(err)
+		}
+		if err := reg.SetSecret(ctx, deepSeekSpeechID, "key", "sk-main-0123456789", "test"); err != nil {
+			t.Fatal(err)
+		}
+		if h.extensions.voiceDeepSeekSpec(ctx, false) == nil {
+			t.Fatal("no DeepSeek upstream")
+		}
+		mid := stageOfficialVoice(t, h, phone, voicePackageDir(t, "1.3.0", false, false))
+		assertBlocked(t, h, phone, mid)
+	})
+	t.Run("archive machine", func(t *testing.T) {
 		h, phone := voiceMarketHub(t)
 		setUpBuiltinVoice(t, h, false)
 		// Saved as the settings page saves it once the computer is known (the form checks the machine's id).
 		row, _ := storedVoice(t, h)
-		row.Config = json.RawMessage(`{"url":"wss://live.example.com/v1/live","archive_machine":"m1","archive_dir":"~/Calls"}`)
+		archiveConfig := json.RawMessage(`{"url":"wss://live.example.com/v1/live","archive_machine":"m1","archive_dir":"~/Calls"}`)
+		row.Config = archiveConfig
 		if err := h.store.(extension.Store).PutExtension(ctx, row); err != nil {
 			t.Fatal(err)
 		}
 		reg := restartExtensions(h)
-		mid := stageOfficialVoice(t, h, phone, voicePackageDir(t, "1.0.0", false, false))
-		if !reg.CanHandoffBuiltin(voiceExtensionID) || voiceUpgradeOffered(t, h, phone, mid) {
-			t.Fatal("offered with a call archive set")
+		mid := stageOfficialVoice(t, h, phone, voicePackageDir(t, "1.3.0", false, false))
+		if !reg.CanHandoffBuiltin(voiceExtensionID) {
+			t.Fatal("the form row lost its handoff registration after restart")
 		}
-		code, preview := call(t, h.routes(), "POST", "/api/v1/extensions/-/catalog/preview", phone, fmt.Sprintf(`{"market":%q,"extension":"voice"}`, mid))
-		if code == 200 && preview["upgrade"] == true {
-			t.Fatalf("previewed as an upgrade: %+v", preview)
-		}
+		assertBlocked(t, h, phone, mid)
 		// Clearing the archive computer makes the hub's built-in movable again.
 		if err := reg.SetConfig(ctx, voiceExtensionID, json.RawMessage(`{"url":"wss://live.example.com/v1/live"}`), "test"); err != nil {
 			t.Fatal(err)
@@ -388,7 +483,7 @@ func TestVoiceHandoffNotOfferedWithGatewayOrHubJSON(t *testing.T) {
 		}
 	})
 	for _, disabled := range []bool{false, true} {
-		t.Run(fmt.Sprintf("hub.json disabled=%v", disabled), func(t *testing.T) {
+		t.Run(fmt.Sprintf("manager.json disabled=%v", disabled), func(t *testing.T) {
 			entry := voiceEntry(voiceExtensionID)
 			entry.Disabled = disabled
 			h, phone := voiceMarketHub(t, entry)
@@ -460,7 +555,7 @@ func TestVoiceHandoffAcceptsAnAddedEventsPoint(t *testing.T) {
 	}
 	reg := h.extensions.reg
 	cur := reg.SnapshotExact(voiceExtensionID)
-	if cur == nil || !cur.Record.VerifiedBuiltinPredecessor() || len(cur.Full.Items("events")) != 1 || !reg.SecretsSet(ctx, cur)[voiceSecretKey] ||
+	if cur == nil || !cur.Record.VerifiedBuiltinPredecessor() || cur.Record.Enabled || len(cur.Full.Items("events")) != 1 || !reg.SecretsSet(ctx, cur)[voiceSecretKey] ||
 		!sameValue(reg.SavedConfig(cur), before.Config) || h.TranscriptionInstall("") != "builtin:voice" {
 		t.Fatalf("after the upgrade: %+v", cur)
 	}
@@ -506,8 +601,8 @@ func TestVoiceProviderKeysOutliveTheirAddresses(t *testing.T) {
 			reg := restartExtensions(h)
 			reloadMarkets(h)
 			p := reg.SnapshotExact(voiceExtensionID)
-			if p == nil || p.Record.Source != extension.SourceInstalled || h.extensions.isVoiceProvider(p) != tc.official {
-				t.Fatalf("listed %+v, provider %v", p, h.extensions.isVoiceProvider(p))
+			if p == nil || p.Record.Source != extension.SourceInstalled || h.installedModuleProvider(ctx, p).Official != tc.official {
+				t.Fatalf("listed %+v, provider %v", p, h.installedModuleProvider(ctx, p).Official)
 			}
 			keySet := func(name string) bool { return reg.SecretsSet(ctx, reg.Get(voiceExtensionID))[name] }
 			if err := reg.SetSecret(ctx, voiceExtensionID, voiceSecretKey, "sk-test-voice", "test"); err != nil {
@@ -576,16 +671,15 @@ func TestVoiceProviderKeysOutliveTheirAddresses(t *testing.T) {
 }
 
 // A quota gateway changing restarts the built-in voice extension (which is given its upstream), never the package
-// that took its id: restarting it would drop its calls.
+// that took its id: an official package runs its own program and is not restarted, which would drop its calls.
 func TestGatewayChangeDoesNotRestartInstalledVoice(t *testing.T) {
-	voice := needsVoiceModule(t)
+	needsVoiceModule(t)
 	ctx := context.Background()
 	h, phone := voiceMarketHub(t)
 	setUpBuiltinVoice(t, h, true)
 	addQuotaGateway(t, h, false) // no key yet: no upstream, so the upgrade is offered
-	// At the version this build's voice code ships in: the package runs its own program (an older one would have the
-	// built-in stand in for it, which is restarted: TestGatewayChangeRestartsTheStandIn).
-	mid := stageOfficialVoice(t, h, phone, voicePackageDir(t, voice.PackageVersion, true, false))
+	// The current official package runs its own program; the host never substitutes the built-in module for it.
+	mid := stageOfficialVoice(t, h, phone, voicePackageDir(t, "1.3.0", true, false))
 	handoffVoice(t, h, phone, mid)
 	waitLong(t, "the package's program", func() bool {
 		hp := h.extensions.get(voiceExtensionID)
@@ -623,8 +717,18 @@ func TestVoiceInstalledPackageKeepsItsSlotOnModuleBuild(t *testing.T) {
 		h.extensions.voiceID != "" || reg.CanHandoffBuiltin(voiceExtensionID) || strings.Contains(p.Problem, "身份") {
 		t.Fatalf("the installed package: %+v (voice id %q)", p, h.extensions.voiceID)
 	}
-	if h.IsTranscriptionContribution("") || !h.extensions.isVoiceProvider(p) {
+	if h.IsTranscriptionContribution("") || !h.installedModuleProvider(t.Context(), p).Official {
 		t.Fatal("the fresh package took the default transcription, or lost the key's guarantee")
+	}
+	// Its files gone, the enabled channel is listed with the error rather than hidden.
+	row := officialVoiceRow(mid, false, `{}`)
+	row.Enabled = true
+	if err := errors.Join(os.RemoveAll(p.Dir), h.store.(extension.Store).PutExtension(t.Context(), row)); err != nil {
+		t.Fatal(err)
+	}
+	restartExtensions(h)
+	if v, ok := h.voiceChannel(t.Context()); !ok || !v.Enabled || v.State != channel.StateError || v.Error == "" {
+		t.Fatalf("broken voice package: %+v, listed %t", v, ok)
 	}
 }
 
@@ -642,19 +746,15 @@ func storedVoice(t *testing.T, h *Manager) (extension.Record, map[string]string)
 	t.Helper()
 	s := h.store.(*marketTestStore)
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	row, ok := s.rows[voiceExtensionID]
-	secrets := map[string]string{}
-	for k, v := range s.secrets[voiceExtensionID] {
-		secrets[k] = v
-	}
-	s.mu.Unlock()
 	if !ok {
 		t.Fatal("no voice row")
 	}
 	raw, _ := json.Marshal(row)
-	var copied extension.Record
+	copied := extension.Record{LegacyDataOwner: row.LegacyDataOwner, PredatesOwnerProof: row.PredatesOwnerProof}
 	_ = json.Unmarshal(raw, &copied)
-	return copied, secrets
+	return copied, maps.Clone(s.secrets[voiceExtensionID])
 }
 
 // On a build without the module, the built-in voice row an earlier build left is taken over by the official package
@@ -763,42 +863,53 @@ func TestVoiceModulesOffHoldsInstalledProvider(t *testing.T) {
 	}
 }
 
+func TestUnsavedVoiceRequiresMeetingConsent(t *testing.T) {
+	needsVoiceModule(t)
+	h, phone := voiceMarketHub(t)
+	mid := stageOfficialVoice(t, h, phone, voicePackageDir(t, "1.0.0", true, false))
+	handoffVoice(t, h, phone, mid)
+	setUpBuiltinVoice(t, h, true) // first configure and enable it after the package is installed
+	for pass := range 2 {
+		if pass == 1 {
+			restartExtensions(h)
+			reloadMarkets(h)
+		}
+		named := h.TranscriptionInstall("voice/gpt-live")
+		if h.IsTranscriptionContribution("") || h.TranscriptionInstall("") != "" || named != "builtin:voice" {
+			t.Errorf("default %q, explicit %q", h.TranscriptionInstall(""), named)
+		}
+	}
+}
+
 // The default meeting transcription ("") follows the built-in's verified successor on any build, pinned as the
 // built-in's; the official package installed fresh does not get it (installing an extension never sends it meeting
 // audio), and neither does a package of the id from anywhere else.
 func TestDefaultTranscriptionFollowsVoiceSuccessor(t *testing.T) {
 	h, phone, _ := marketHub(t)
 	mid := stageOfficialVoice(t, h, phone, voicePackageDir(t, "1.0.0", false, false))
-	for _, tc := range []struct {
-		name string
-		row  extension.Record
-		want bool
-	}{
-		{"the built-in's successor", officialVoiceRow(mid, true, `{}`), true},
-		{"installed fresh", officialVoiceRow(mid, false, `{}`), false},
-		{"a successor's row with another key", func() extension.Record {
-			r := officialVoiceRow(mid, true, `{}`)
-			r.MarketKey = newMarketKey(t).text
-			return r
-		}(), false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			if err := h.store.(extension.Store).PutExtension(context.Background(), tc.row); err != nil {
-				t.Fatal(err)
-			}
-			restartExtensions(h)
-			reloadMarkets(h)
-			if got := h.IsTranscriptionContribution(""); got != tc.want {
-				t.Fatalf("\"\" resolves: %v", got)
-			}
-			if tc.want && h.TranscriptionInstall("") != "builtin:voice" {
-				t.Fatalf("the pin %q", h.TranscriptionInstall(""))
-			}
-			if _, _, _, err := h.beginTranscriber(context.Background(), ""); !errors.Is(err, ErrNoTranscriber) {
-				t.Fatalf("a switched-off provider transcribes: %v", err)
-			}
-		})
+	check := func(row extension.Record, want string) {
+		t.Helper()
+		if err := h.store.(extension.Store).PutExtension(t.Context(), row); err != nil {
+			t.Fatal(err)
+		}
+		restartExtensions(h)
+		reloadMarkets(h)
+		if pin := h.TranscriptionInstall(""); pin != want || h.IsTranscriptionContribution("") != (want != "") {
+			t.Fatalf("default pin %q, want %q", pin, want)
+		}
+		if _, _, _, err := h.beginTranscriber(t.Context(), ""); !errors.Is(err, ErrNoTranscriber) {
+			t.Fatalf("a switched-off provider transcribes: %v", err)
+		}
 	}
+	successor := officialVoiceRow(mid, true, `{}`)
+	check(successor, "builtin:voice")
+	check(officialVoiceRow(mid, false, `{}`), "")
+	successor.LegacyDataOwner = false
+	check(successor, "")
+	successor.PredatesOwnerProof = true
+	check(successor, "builtin:voice")
+	successor.MarketKey = newMarketKey(t).text
+	check(successor, "")
 }
 
 // The report's voice module follows the official package from the handoff on (#16264): its switch and its call
@@ -811,12 +922,7 @@ func TestReportModulesFollowRegistryForVoice(t *testing.T) {
 	reg := h.extensions.reg
 	voice := func(step string, want ...extwire.ModuleProvider) {
 		t.Helper()
-		var got []extwire.ModuleProvider
-		for _, m := range h.report().Modules {
-			if m.ID == "voice" {
-				got = append(got, m)
-			}
-		}
+		got := slices.DeleteFunc(h.report().Modules, func(m extwire.ModuleProvider) bool { return m.ID != "voice" })
 		if !slices.Equal(got, want) {
 			t.Fatalf("%s: report's voice = %+v, want %+v", step, got, want)
 		}

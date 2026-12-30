@@ -1,9 +1,7 @@
-// Browser-local visibility preferences and folding helpers for the Web sidebar's Directions section (#31791).
-// Stored in localStorage in this browser only, synchronized across tabs via the `storage` event, and removed when at
-// default (0 = no automatic folding, matching lib/sidebar-display.ts and lib/sidebar-recent.ts).
+// Browser-local ordering and section-folding helpers for the Web sidebar's Directions / Pinned section.
 import { useMemo, useRef, useSyncExternalStore } from "react";
 import type { SidebarDirectionEntry } from "./direction-conversations";
-import type { LeaderCounts } from "./direction-names";
+import { visibleSectionCounts, type LeaderCounts } from "./direction-names";
 import { taskAgents, type DirectionTree } from "./direction-tree";
 import type { FoldedCounts } from "./folded-counts";
 import { activityOf, backgroundWaiting } from "./format";
@@ -14,71 +12,10 @@ import {
 } from "./sidebar-time-sort";
 import { timeMs } from "./times";
 import type { Session } from "./types";
+import { sessionRowKey } from "./child-sessions";
 
 export const DIRECTIONS_FOLD_KEY = "directions";
 const PINNED_ORDER_PREFIX = "persona.sidebar-pinned-order:";
-export const DIRECTIONS_MAX_VISIBLE_KEY = "persona.sidebar-directions-max-visible";
-export const DIRECTIONS_MAX_VISIBLE_DEFAULT = 0;
-export const DIRECTIONS_MAX_VISIBLE_PRESETS = [0, 3, 5, 8, 10] as const;
-
-export function parseDirectionsMaxVisible(raw: string | null): number {
-  if (!raw) return DIRECTIONS_MAX_VISIBLE_DEFAULT;
-  const trimmed = raw.trim();
-  if (!/^\d+$/.test(trimmed)) return DIRECTIONS_MAX_VISIBLE_DEFAULT;
-  const parsed = Number(trimmed);
-  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : DIRECTIONS_MAX_VISIBLE_DEFAULT;
-}
-
-function normalizeDirectionsMaxVisible(value: number): number {
-  return Number.isSafeInteger(value) && value > 0 ? value : DIRECTIONS_MAX_VISIBLE_DEFAULT;
-}
-
-const listeners = new Set<() => void>();
-let cached: { raw: string | null; value: number } = { raw: null, value: DIRECTIONS_MAX_VISIBLE_DEFAULT };
-let volatileValue: number | null = null;
-
-const notify = () => listeners.forEach((l) => l());
-const subscribe = (l: () => void) => {
-  listeners.add(l);
-  return () => void listeners.delete(l);
-};
-
-/** Configured maximum number of visible Directions before overflow folding (`0` = no limit). */
-export function getDirectionsMaxVisible(): number {
-  if (volatileValue !== null) return volatileValue;
-  let raw: string | null = null;
-  try {
-    raw = localStorage.getItem(DIRECTIONS_MAX_VISIBLE_KEY);
-  } catch {
-    // storage blocked: default
-  }
-  if (raw !== cached.raw) cached = { raw, value: parseDirectionsMaxVisible(raw) };
-  return cached.value;
-}
-
-export function setDirectionsMaxVisible(value: number): void {
-  const normalized = normalizeDirectionsMaxVisible(value);
-  const raw = normalized === DIRECTIONS_MAX_VISIBLE_DEFAULT ? null : String(normalized);
-  try {
-    if (raw !== null) localStorage.setItem(DIRECTIONS_MAX_VISIBLE_KEY, raw);
-    else localStorage.removeItem(DIRECTIONS_MAX_VISIBLE_KEY);
-    volatileValue = null;
-  } catch {
-    volatileValue = normalized;
-  }
-  cached = { raw, value: normalized };
-  notify();
-}
-
-export function resetDirectionsMaxVisible(): number {
-  const before = getDirectionsMaxVisible();
-  setDirectionsMaxVisible(DIRECTIONS_MAX_VISIBLE_DEFAULT);
-  return before;
-}
-
-export function useDirectionsMaxVisible(): number {
-  return useSyncExternalStore(subscribe, getDirectionsMaxVisible, () => DIRECTIONS_MAX_VISIBLE_DEFAULT);
-}
 
 const NO_PIN_ORDER: readonly string[] = [];
 const pinOrderListeners = new Set<() => void>();
@@ -128,7 +65,7 @@ export function directionRowKey(entry: SidebarDirectionEntry): string {
   if (entry.conversation) return `j:${entry.conversation.session_id}`;
   const mid = entry.external?.machine_id;
   const sid = entry.external?.session_id;
-  return mid && sid ? `s:${mid}/${sid}` : `j:${entry.id}`;
+  return mid && sid ? sessionRowKey(mid, sid) : `j:${entry.id}`;
 }
 
 /** Returns the direction ID matching the currently active/located sidebar key, if any. */
@@ -169,10 +106,25 @@ export function partitionVisibleDirections<T extends { id: string }>(
   return { visible: head, hidden: tail, hasOverflow: tail.length > 0 };
 }
 
+/** The Persona chats section header's tally over only the rendered visible direction rows (U8-P2-2): overflow-hidden
+ *  directions are excluded from the visible section header while keeping their canonical owner-surface count and their
+ *  separate overflow tally. */
+export function visibleDirectionSectionCounts(
+  counts: ReadonlyMap<string, LeaderCounts>,
+  directions: readonly { id: string }[],
+  maxVisible: number,
+  expanded: boolean,
+  activeId: string | undefined,
+  visibleRecentIds: readonly string[] = [],
+): LeaderCounts {
+  const visible = partitionVisibleDirections(directions, maxVisible, expanded, activeId).visible;
+  return visibleSectionCounts(counts, visible.map((direction) => direction.id), visibleRecentIds);
+}
+
 /** Compact folded state tally across a set of directions, matching the sidebar's priority order. */
 export function directionFoldedCounts(
   entries: readonly SidebarDirectionEntry[],
-  counts: ReadonlyMap<string, Pick<LeaderCounts, "needs_you" | "running">>,
+  counts: ReadonlyMap<string, Pick<LeaderCounts, "needs_you" | "running" | "starting">>,
   isUnread: (s: Session) => boolean,
 ): FoldedCounts {
   const result: FoldedCounts = { needs_you: 0, working: 0, bg_waiting: 0, unread: 0 };
@@ -182,7 +134,7 @@ export function directionFoldedCounts(
     const st = conv ? activityOf(conv) : undefined;
     if (st === "needs_you" || (dc?.needs_you ?? 0) > 0) result.needs_you++;
     else if (conv && backgroundWaiting(conv)) result.bg_waiting++;
-    else if (st === "working" || dc?.running) result.working++;
+    else if (st === "working" || dc?.running || dc?.starting) result.working++;
     else if (conv && isUnread(conv)) result.unread++;
   }
   return result;
@@ -204,8 +156,9 @@ export function indexSessionActivityMs(sessions: readonly Session[]): ReadonlyMa
 }
 
 /**
- * Computes a Direction's latest activity timestamp (epoch ms) across its own session
- * (conversation or external agent) and its active subtree (filed sessions and task agents).
+ * Computes a pinned/direction entry's latest activity timestamp (epoch ms) across its own session
+ * (conversation or external agent) and its active subtree (filed sessions and task agents, for both
+ * directions and pinned ordinary conversations).
  */
 export function directionActivityTimeMs(
   entry: SidebarDirectionEntry,
@@ -219,7 +172,9 @@ export function directionActivityTimeMs(
   if (entry.external?.machine_id && entry.external?.session_id) {
     consider(sessionActivityMs.get(sessionRefKey(entry.external.machine_id, entry.external.session_id)) ?? 0);
   }
-  const node = directionTree?.directions.find((d) => d.id === entry.id && !d.secretary);
+  const node =
+    directionTree?.directions.find((d) => d.id === entry.id && !d.secretary) ??
+    directionTree?.conversations?.find((d) => d.id === entry.id && !d.secretary);
   if (node) {
     for (const filed of node.sessions ?? []) {
       if (filed.at) consider(timeMs(filed.at));
@@ -294,11 +249,6 @@ export function useOrderedSidebarDirections(
 // Sync across browser tabs (including storage.clear(), where e.key === null) and lazy local saves.
 if (typeof window !== "undefined") {
   window.addEventListener("storage", (e) => {
-    if (e.key === null || e.key === DIRECTIONS_MAX_VISIBLE_KEY) {
-      volatileValue = null;
-      cached = { raw: null, value: DIRECTIONS_MAX_VISIBLE_DEFAULT };
-      notify();
-    }
     if (e.key === null || e.key.startsWith(PINNED_ORDER_PREFIX)) notifyPinOrder();
   });
   window.addEventListener(PINNED_ORDER_EVENT, notifyPinOrder);

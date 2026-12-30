@@ -1,4 +1,4 @@
-//go:build windows
+//go:build windows && (!node_shard || node_codex)
 
 package node
 
@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 	"time"
 
@@ -17,7 +16,7 @@ import (
 func TestCodexAssistantWindowsExtendedLengthRolloutPath(t *testing.T) {
 	n := codexTestNode(t)
 	n.codices = newCodexRegistry()
-	home := sessionScopePath(t.TempDir())
+	home := sessionScopePathIn(t.TempDir(), nil)
 	n.configureCodex(proto.CodexConfig{Homes: []string{home}, LegacyHome: home})
 
 	asstDir := identity.AssistantDir(n.home)
@@ -36,16 +35,7 @@ func TestCodexAssistantWindowsExtendedLengthRolloutPath(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if !codexAssistantRolloutIn(home, verbatimRollout) {
-		t.Fatalf("codexAssistantRolloutIn(%q, %q) = false, want true", home, verbatimRollout)
-	}
-	if !pathWithin(verbatimRollout, home) || !pathWithin(strings.ToLower(verbatimRollout), home) {
-		t.Fatalf("pathWithin(%q, %q) = false, want true", verbatimRollout, home)
-	}
-	if got := realPath(verbatimRollout); got != rollout {
-		t.Fatalf("realPath(%q) = %q, want %q", verbatimRollout, got, rollout)
-	}
-
+	// Pure path predicates live in agentexec/codex/codexhome/win_extended_path_windows_test.go.
 	// Registering the assistant thread directly from an app-server \\?\ path succeeds and strips the prefix.
 	sid := n.registerCodexAssistant(home, threadID, verbatimRollout)
 	if sid != threadID {
@@ -108,7 +98,7 @@ func TestCodexAssistantWindowsExtendedLengthRolloutPath(t *testing.T) {
 	n.codices.threads[sid] = codexSource{home: home, thread: threadID, path: verbatimRollout}
 	n.codices.mu.Unlock()
 
-	listed, visible := n.listedCodexSource(sid, codexSource{home: home, thread: threadID, path: verbatimRollout}, newCodexListPass())
+	listed, visible := n.listedCodexSource(sid, codexSource{home: home, thread: threadID, path: verbatimRollout}, newListRound().codex)
 	if !visible || listed.path != rollout {
 		t.Fatalf("listedCodexSource = (%+v, %v), want visible path %q", listed, visible, rollout)
 	}

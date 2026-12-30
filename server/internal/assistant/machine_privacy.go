@@ -16,38 +16,19 @@ func (s *Service) sameMachine(a, b string) bool {
 	return a == b
 }
 
-func (s *Service) beginAssistantStart(machine string) func() {
-	return s.beginAssistantStartSpace(machine, "", "")
-}
-
 func (s *Service) beginAssistantStartSpace(machine, space, sessionID string) func() {
-	if s.devs != nil {
-		machine = s.devs.Canonical(machine)
-	}
-	return s.startingAssistants.Begin(machine, space, sessionID)
+	return s.startingAssistants.Begin(s.canonical(machine), sessionID, sessionauth.NewStartCatalog(space, "", false, false))
 }
 
 func (s *Service) startingSpace(machine, sessionID string) (space string, known, ambiguous bool) {
-	if machine == "" {
-		return "", false, false
-	}
-	if s.devs != nil {
-		machine = s.devs.Canonical(machine)
-	}
-	return s.startingAssistants.Space(machine, sessionID)
+	return s.startingAssistants.Space(s.canonical(machine), sessionID)
 }
 
 func (s *Service) startedAssistantOn(ctx context.Context, machine, session string) bool {
 	if machine == "" || session == "" {
 		return false
 	}
-	s.origins.mu.Lock()
-	defer s.origins.mu.Unlock()
-	if !s.originsLocked(ctx) {
-		return false
-	}
-	o := s.origins.m[session]
-	return o != nil && o.By == originByStart && s.sameMachine(machine, o.MachineID)
+	return s.origins().StartedOn(ctx, machine, session)
 }
 
 // assistantCaller checks the connection's machine before considering the session. The node's
@@ -60,7 +41,7 @@ func (s *Service) assistantCaller(ctx context.Context, machine, session string) 
 	cfg := s.settings(ctx)
 	allowed := s.sameMachine(machine, cfg.MachineID) ||
 		s.sameMachine(machine, s.hello(ctx).Models.InboxAgentMachine) ||
-		s.assistantStarting(machine)
+		s.startingAssistants.Active(s.canonical(machine))
 	startedHere := s.startedAssistantOn(ctx, machine, session)
 	if startedHere {
 		allowed = true
@@ -81,7 +62,7 @@ func (s *Service) assistantCaller(ctx context.Context, machine, session string) 
 	} // its tool whitelist and no-context rule are enforced separately
 	if known && sess.Cwd != "" {
 		m, ok := s.fleetMachine(machine)
-		if ok && m.isAssistant(sess) {
+		if ok && fleetIsAssistant(m, sess) {
 			return true
 		}
 		// A background supervisor or its forked round branch (no host pane) keeps its assistant tool
@@ -89,7 +70,7 @@ func (s *Service) assistantCaller(ctx context.Context, machine, session string) 
 		if s.isBackgroundCallerOn(ctx, machine, session) {
 			return true
 		}
-		// A headless conversation started by this manager (originByStart) stays authorized in custom
+		// A headless conversation started by this manager (origins.Origin.ByStart) stays authorized in custom
 		// working directories (#20844) and before fleetMachine's home is populated, excluding plain guest
 		// directories and other managers' assistant directories.
 		return startedHere && sessionauth.AllowsStartedCustomCwd(sess.Cwd, s.id, m.Home, m.DataDir)
@@ -107,15 +88,5 @@ func (s *Service) assistantDiscovery(ctx context.Context, machine, session strin
 	if session != "" || machine == "" {
 		return false
 	}
-	s.origins.mu.Lock()
-	defer s.origins.mu.Unlock()
-	if !s.originsLocked(ctx) {
-		return false
-	}
-	for _, o := range s.origins.m {
-		if o.By == originByStart && s.sameMachine(machine, o.MachineID) {
-			return true
-		}
-	}
-	return false
+	return s.origins().StartedAnyOn(ctx, machine)
 }

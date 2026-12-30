@@ -9,6 +9,26 @@ import (
 	"github.com/nwverse/persona/server/internal/update"
 )
 
+// NoAttemptResidue judges, without reading any file, a controlled pending marker found while the journal has no active
+// attempt. residue is false when the marker is not such a leftover. clean says it may be removed: either the journal
+// retired exactly this attempt through a pre-commit rollback and the previous build runs, or the marker reserved an
+// attempt that was never journaled. A leftover that is not clean stops startup. ReconcileNoAttemptPending still proves
+// the restored programs before it removes anything.
+func (s InstallStatus) NoAttemptResidue(p update.Pending, runningBuild int64) (residue, clean bool) {
+	if s.Phase() != NoAttempt() || p.ControlledAttempt == "" {
+		return false, false
+	}
+	id, err := ParseAttemptID(p.ControlledAttempt)
+	if err != nil {
+		return true, false
+	}
+	if s.resolvedAttempt != (AttemptID{}) {
+		return true, s.RetiredPreCommitRollback(id) && runningBuild == p.FromBuild
+	}
+	reserve := !p.ControlledReady && p.RecoveryReady && runningBuild == p.FromBuild
+	return reserve, reserve
+}
+
 // ReconcileNoAttemptPending finishes the residual cleanup of a controlled pending marker once the install journal
 // has no active attempt (Inspect exposes a retired resolved attempt as NoAttempt). It is the single strict gate for
 // the crash window between retiring the attempt and removing pending.json.
@@ -25,11 +45,14 @@ import (
 // marker with no retired attempt is the unpublished reserve that never replaced programs; its historical idempotent
 // cleanup is retained and writes no rollback marker.
 func ReconcileNoAttemptPending(status InstallStatus, updateDir string, p update.Pending, loadErr error, runningBuild int64) (bool, error) {
-	if status.Phase() != NoAttempt() || p.ControlledAttempt == "" || loadErr != nil {
+	if loadErr != nil {
 		return false, nil
 	}
-	id, err := ParseAttemptID(p.ControlledAttempt)
-	if err != nil {
+	residue, clean := status.NoAttemptResidue(p, runningBuild)
+	if !residue {
+		return false, nil
+	}
+	if !clean {
 		return true, ErrInstallState
 	}
 	if status.resolvedAttempt != (AttemptID{}) {
@@ -37,7 +60,7 @@ func ReconcileNoAttemptPending(status InstallStatus, updateDir string, p update.
 		// a verifiable pre-commit rollback receipt, the saved build and a matching program group.
 		// A mismatched id, a post-commit resolution, or any identity mismatch is ambiguous and fails
 		// closed rather than cleaning a marker that may belong to another attempt.
-		if !status.RetiredPreCommitRollback(id) || runningBuild != p.FromBuild || update.VerifyRestoredGroup(p) != nil {
+		if update.VerifyRestoredGroup(p) != nil {
 			return true, ErrInstallState
 		}
 		// The crash window can land between the journal retiring the attempt with its rollback receipt and
@@ -46,14 +69,9 @@ func ReconcileNoAttemptPending(status InstallStatus, updateDir string, p update.
 		if err := ensureRetiredRollbackMarker(updateDir, p); err != nil {
 			return true, err
 		}
-	} else {
-		// No attempt was retired: the marker reserved an attempt before the intent was journaled and
-		// no program was replaced. Retain the historical idempotent cleanup for that unpublished
-		// reserve, and leave anything not in that shape to the ordinary boot flow.
-		if p.ControlledReady || !p.RecoveryReady || runningBuild != p.FromBuild {
-			return false, nil
-		}
 	}
+	// Otherwise no attempt was retired: the marker reserved an attempt before the intent was journaled and no program
+	// was replaced. That unpublished reserve keeps its historical idempotent cleanup.
 	if err := os.Remove(update.PendingPath(updateDir)); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return true, err
 	}

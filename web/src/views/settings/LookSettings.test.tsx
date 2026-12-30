@@ -20,11 +20,12 @@ vi.mock("../../lib/api", async (orig) => {
 import { t } from "../../i18n";
 import { applyFonts, fontPreference } from "../../ui/font-preference";
 import { BUILTIN_PERSONA, type PersonaInfo } from "../../lib/persona";
-import { ACCENT_PRESETS, applyLook, savedPersonaAccent, setAccentChoice, setGlassTranslucency, setPersonaAccent, setSurfaceStyle } from "../../ui/look";
+import { ACCENT_PRESETS, applyLook, REPLY_HIGHLIGHT_KEY, REPLY_HIGHLIGHTS, savedPersonaAccent, setAccentChoice, setGlassTranslucency, setPersonaAccent, setReplyHighlight, setSurfaceStyle } from "../../ui/look";
 import { TONES } from "../../ui/tone";
 import { choosePersona, refreshPersonas } from "../assistant/Persona";
-import { AgentIconStyleRows, AssistantTokenSpeedRow, ConversationTopicsBarRow, FontRows, NavRailSideRow, SurfaceStyleRow, ThemeColorPicker, ToneRow, TurnLoadingStyleRows } from "./LookSettings";
+import { AgentIconStyleRows, AssistantTokenSpeedRow, ComposerQuotaWindowRow, ConversationTopicsBarRow, FontRows, NavRailSideRow, ReplyHighlightRow, SurfaceStyleRow, ThemeColorPicker, ToneRow, TurnLoadingStyleRows } from "./LookSettings";
 import { ASSISTANT_TOKEN_SPEED_KEY, setAssistantTokenSpeedShown } from "../../lib/assistant-token-speed";
+import { COMPOSER_QUOTA_WINDOW_KEY, setComposerQuotaWindow } from "../../lib/composer-quota-window";
 import { setAgentEngineBadgeShown, setAgentIconBackdrop } from "../../lib/agent-avatar-style";
 import { setTurnLoadingIcon, setTurnLoadingSurface } from "../../lib/turn-loading-style";
 import { NAV_RAIL_SIDE_KEY, navRailSide, setNavRailSide } from "../../lib/nav-rail-side";
@@ -237,6 +238,55 @@ describe("主题色's options", () => {
     await act(async () => matchAvatar.click());
     expect(document.documentElement.dataset.accent).toBe("persona");
     expect(document.getElementById("persona-accent")?.textContent).toContain("--accent: #2255a0;");
+  });
+
+  it("keeps Reply highlighting out of the theme color picker", async () => {
+    const radios = await draw();
+    expect(radios).toHaveLength(1 + ACCENT_PRESETS.length);
+    expect(radios.some((radio) => radio.getAttribute("aria-label")?.includes(t("ui-look.reply_highlight")))).toBe(false);
+  });
+});
+
+describe("Reply highlighting", () => {
+  let host: HTMLDivElement;
+  let root: Root;
+  beforeEach(async () => {
+    localStorage.clear();
+    setAccentChoice("coral");
+    setReplyHighlight("off");
+    host = document.createElement("div");
+    document.body.appendChild(host);
+    root = createRoot(host);
+    await act(async () => root.render(<ReplyHighlightRow />));
+  });
+  afterEach(() => {
+    act(() => root.unmount());
+    host.remove();
+    localStorage.clear();
+    applyLook();
+  });
+
+  const cards = () => [...host.querySelectorAll<HTMLButtonElement>('[data-settings-row="reply-highlight"] [role="radio"]')];
+  const checked = () => cards().filter((card) => card.getAttribute("aria-checked") === "true").map((card) => card.getAttribute("aria-label"));
+
+  it("offers every palette as a card that shows its own colors", () => {
+    expect(cards().map((card) => card.getAttribute("aria-label"))).toEqual(REPLY_HIGHLIGHTS.map((v) => t(`ui-look.reply_highlight_${v}`)));
+    expect(cards().map((card) => card.querySelector<HTMLElement>("[data-reply-highlight-preview]")!.dataset.replyHighlight))
+      .toEqual(REPLY_HIGHLIGHTS.map((v) => (v === "off" ? undefined : v)));
+  });
+
+  it("applies the chosen palette at once, independently of the selected accent, and restores Off", () => {
+    expect(checked()).toEqual([t("ui-look.reply_highlight_off")]);
+    for (const [i, value] of REPLY_HIGHLIGHTS.entries()) {
+      act(() => cards()[i]!.click());
+      expect(checked()).toEqual([t(`ui-look.reply_highlight_${value}`)]);
+      expect(localStorage.getItem(REPLY_HIGHLIGHT_KEY)).toBe(value);
+      expect(document.documentElement.dataset.replyHighlight).toBe(value === "off" ? undefined : value);
+      expect(localStorage.getItem("persona.accent")).toBe("coral");
+      expect(document.documentElement.dataset.accent).toBe("coral");
+    }
+    act(() => cards()[0]!.click());
+    expect(document.documentElement.dataset.replyHighlight).toBeUndefined();
   });
 });
 
@@ -600,6 +650,62 @@ describe("Show token speed (TPS) in Assistant chats setting (#26174)", () => {
     });
     expect(searchV2Settings("tok/s").items).toContainEqual(
       expect.objectContaining({ category: "appearance", anchor: "assistant-token-speed" }),
+    );
+    expect(detectModifiedCategories().has("appearance")).toBe(true);
+  });
+});
+
+describe("ComposerQuotaWindowRow", () => {
+  let host: HTMLDivElement;
+  let root: Root;
+
+  beforeEach(async () => {
+    localStorage.clear();
+    setComposerQuotaWindow("tightest");
+    host = document.createElement("div");
+    document.body.append(host);
+    root = createRoot(host);
+    await act(async () => root.render(<ComposerQuotaWindowRow />));
+  });
+
+  afterEach(() => {
+    act(() => root.unmount());
+    host.remove();
+    localStorage.clear();
+    setComposerQuotaWindow("tightest");
+  });
+
+  it("defaults to tightest, persists 5h/7d, syncs across tabs, and integrates with Settings v2 search", async () => {
+    const radios = () => [...host.querySelectorAll<HTMLButtonElement>('[data-settings-row="composer-quota-window"] [role="radio"]')];
+    expect(radios().map((b) => b.getAttribute("aria-checked"))).toEqual(["true", "false", "false"]);
+    expect(localStorage.getItem(COMPOSER_QUOTA_WINDOW_KEY)).toBeNull();
+
+    await act(async () => radios()[2].click());
+    expect(radios().map((b) => b.getAttribute("aria-checked"))).toEqual(["false", "false", "true"]);
+    expect(localStorage.getItem(COMPOSER_QUOTA_WINDOW_KEY)).toBe("7d");
+
+    await act(async () => radios()[1].click());
+    expect(radios().map((b) => b.getAttribute("aria-checked"))).toEqual(["false", "true", "false"]);
+    expect(localStorage.getItem(COMPOSER_QUOTA_WINDOW_KEY)).toBe("5h");
+
+    await act(async () => radios()[0].click());
+    expect(radios().map((b) => b.getAttribute("aria-checked"))).toEqual(["true", "false", "false"]);
+    expect(localStorage.getItem(COMPOSER_QUOTA_WINDOW_KEY)).toBeNull();
+
+    localStorage.setItem(COMPOSER_QUOTA_WINDOW_KEY, "7d");
+    await act(async () => {
+      dispatchEvent(new StorageEvent("storage", { key: COMPOSER_QUOTA_WINDOW_KEY, newValue: "7d" }));
+    });
+    expect(radios().map((b) => b.getAttribute("aria-checked"))).toEqual(["false", "false", "true"]);
+
+    const { resolveSettingsV2Route } = await import("../../lib/settings/compat-routes");
+    const { detectModifiedCategories, searchV2Settings } = await import("../settings-v2/registry");
+    expect(resolveSettingsV2Route(new URL("/settings#composer-quota-window", "https://example.invalid"))).toEqual({
+      category: "appearance",
+      anchor: "composer-quota-window",
+    });
+    expect(searchV2Settings("7d").items).toContainEqual(
+      expect.objectContaining({ category: "appearance", anchor: "composer-quota-window" }),
     );
     expect(detectModifiedCategories().has("appearance")).toBe(true);
   });

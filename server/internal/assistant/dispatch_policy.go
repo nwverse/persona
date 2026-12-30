@@ -2,14 +2,14 @@ package assistant
 
 import (
 	"context"
-	"errors"
-	"fmt"
-	"slices"
-	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/channelpace"
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
+	dc "github.com/nwverse/persona/server/internal/assistant/dispatch/dispatchcontrol"
+	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
 	"github.com/nwverse/persona/server/internal/i18n"
-	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -17,190 +17,61 @@ import (
 // stored policy, or one past its expiry, every conversation behaves as without the feature. The owner sets it with
 // the assistant settings (GET/PUT /api/v1/assistant); an installed extension granted the assistant.dispatch_policy
 // hub scope may also write one through GET/PUT /api/v1/assistant/dispatch-policy, and a policy written that way must
-// expire within dispatchPolicyMaxExpiry so a stopped or uninstalled extension leaves nothing enforced.
+// expire within an hour so a stopped or uninstalled extension leaves nothing enforced.
 
-// Conversation classes a policy rule can name.
-const (
-	dispatchClassMain                 = "main"
-	dispatchClassLeader               = "leader"
-	dispatchClassBackgroundSupervisor = "background_supervisor"
-	dispatchClassScheduled            = "scheduled"
-	dispatchClassOther                = "other"
-	dispatchPolicyMaxRules            = 10
-	dispatchPolicyMaxMessageRunes     = 300
-	dispatchPolicyMaxExpiry           = time.Hour
-)
-
-// Actions a rule can deny.
-const (
-	dispatchActionTaskPlan          = "task_plan"
-	dispatchActionAgentStart        = "agent_start"
-	dispatchActionStartConversation = "start_conversation"
-	dispatchActionSendToMain        = "send_to_main"
-	dispatchActionSendToLeader      = "send_to_leader"
-)
-
-var (
-	dispatchClasses = []string{
-		dispatchClassMain, dispatchClassLeader, dispatchClassBackgroundSupervisor,
-		dispatchClassScheduled, dispatchClassOther,
+// classLimit is what the policy in force says about the conversation's class.
+func (s *Service) classLimit(ctx context.Context, machine, self string) dc.Limit {
+	policy := s.settings(ctx).DispatchPolicy.InForce(time.Now().UTC())
+	if policy.Empty() {
+		return dc.Limit{}
 	}
-	dispatchActions = []string{
-		dispatchActionTaskPlan, dispatchActionAgentStart, dispatchActionStartConversation,
-		dispatchActionSendToMain, dispatchActionSendToLeader,
-	}
-)
-
-// DispatchRule denies the listed actions of one conversation class. Message, when set, is shown to the model after
-// the generic refusal line, for example where findings should be written instead.
-type DispatchRule struct {
-	ConversationClass string   `json:"conversation_class"`
-	Deny              []string `json:"deny"`
-	Message           string   `json:"message,omitempty"`
-}
-
-// DispatchPolicy is the stored policy. ExpiresAt is optional for the owner's own setting; a policy an extension
-// writes must carry one no more than dispatchPolicyMaxExpiry ahead. An expired policy is treated as absent.
-type DispatchPolicy struct {
-	Rules     []DispatchRule `json:"rules"`
-	ExpiresAt *time.Time     `json:"expires_at,omitempty"`
-}
-
-// validate checks the shape without touching the store. allowNoExpiry is true for the owner's own settings write.
-func (p *DispatchPolicy) validate(allowNoExpiry bool, now time.Time) error {
-	if p == nil {
-		return nil
-	}
-	if len(p.Rules) == 0 {
-		return errors.New("dispatch_policy.rules must name at least one rule")
-	}
-	if len(p.Rules) > dispatchPolicyMaxRules {
-		return fmt.Errorf("dispatch_policy.rules has %d entries; at most %d", len(p.Rules), dispatchPolicyMaxRules)
-	}
-	seen := map[string]bool{}
-	for i, rule := range p.Rules {
-		if !slices.Contains(dispatchClasses, rule.ConversationClass) {
-			return fmt.Errorf("dispatch_policy.rules[%d].conversation_class must be one of %v", i, dispatchClasses)
-		}
-		if seen[rule.ConversationClass] {
-			return fmt.Errorf("dispatch_policy.rules[%d] repeats conversation_class %q", i, rule.ConversationClass)
-		}
-		seen[rule.ConversationClass] = true
-		if len(rule.Deny) == 0 {
-			return fmt.Errorf("dispatch_policy.rules[%d].deny must name at least one action", i)
-		}
-		for _, action := range rule.Deny {
-			if !slices.Contains(dispatchActions, action) {
-				return fmt.Errorf("dispatch_policy.rules[%d].deny has an unknown action %q; allowed: %v", i, action, dispatchActions)
-			}
-		}
-		if n := len([]rune(rule.Message)); n > dispatchPolicyMaxMessageRunes {
-			return fmt.Errorf("dispatch_policy.rules[%d].message is %d runes; at most %d", i, n, dispatchPolicyMaxMessageRunes)
-		}
-	}
-	if p.ExpiresAt == nil {
-		if !allowNoExpiry {
-			return errors.New("dispatch_policy.expires_at is required on this route")
-		}
-		return nil
-	}
-	if !p.ExpiresAt.After(now) {
-		return errors.New("dispatch_policy.expires_at must be in the future")
-	}
-	// Only an extension's policy is bounded: it proves it is still installed by refreshing it. The owner's own
-	// settings write may keep an expiry as far ahead as they choose.
-	if !allowNoExpiry {
-		if max := now.Add(dispatchPolicyMaxExpiry); p.ExpiresAt.After(max) {
-			return fmt.Errorf("dispatch_policy.expires_at must be at most %s ahead", dispatchPolicyMaxExpiry)
-		}
-	}
-	return nil
-}
-
-// activeDispatchPolicy returns the stored policy while it is in force. An absent or expired policy is no policy.
-func (s *Service) activeDispatchPolicy(ctx context.Context) *DispatchPolicy {
-	p := s.settings(ctx).DispatchPolicy
-	if p == nil || len(p.Rules) == 0 {
-		return nil
-	}
-	if p.ExpiresAt != nil && !p.ExpiresAt.After(time.Now().UTC()) {
-		return nil
-	}
-	return p
-}
-
-// ruleFor returns the rule that names the conversation's class, or nil.
-func (p *DispatchPolicy) ruleFor(class string) *DispatchRule {
-	for i := range p.Rules {
-		if p.Rules[i].ConversationClass == class {
-			return &p.Rules[i]
-		}
-	}
-	return nil
+	return policy.Limits(s.dispatchConversationClass(ctx, machine, self))
 }
 
 // dispatchConversationClass names the class of sid on machine. The checks run most specific first: a conversation a
 // scheduled task runs in can itself be made the main or a leader conversation later, and the stored lists can still
 // contain an old main id. A task's own conversation keeps its class even when the schedule cannot be read or its task
-// was deleted mid-run, because the origin book records OriginTask when the run's conversation starts: the schedule
+// was deleted mid-run, because the origin book records conversationhistory.OriginTask when the run's conversation starts: the schedule
 // book alone would fail open in those windows.
 func (s *Service) dispatchConversationClass(ctx context.Context, machine, sid string) string {
 	if sid == "" {
-		return dispatchClassOther
+		return dc.ClassOther
 	}
 	cfg := s.settings(ctx)
-	if cfg.Main != "" && cfg.Main == sid {
-		return dispatchClassMain
-	}
-	if s.supervisionRoleOf(ctx, sid).IsLeader() {
-		return dispatchClassLeader
-	}
-	if s.isBackgroundSession(ctx, sid) {
-		return dispatchClassBackgroundSupervisor
-	}
 	if s.devs != nil {
 		machine = s.devs.Canonical(machine) // isTaskConversation compares machine ids as the task book keeps them
 	}
-	if s.isTaskConversation(ctx, machine, sid) {
-		return dispatchClassScheduled
-	}
-	if s.originIsTaskOn(machine, sid) {
-		return dispatchClassScheduled
-	}
-	return dispatchClassOther
+	return dc.ConversationClass(dc.NewClassInput(
+		sid, cfg.Main, s.supervisionRoleOf(ctx, sid).IsLeader(),
+		s.isBackgroundSession(ctx, sid), s.isTaskConversation(ctx, machine, sid),
+		s.originIsTaskOn(machine, sid),
+	))
 }
 
 // originIsTaskOn says the origin book records sid as a conversation a scheduled task started on machine. The book is
 // written before the run's first turn (startConversation → originSet), so it also covers the window before the run
 // session is adopted and a turn still running after its task was deleted.
 func (s *Service) originIsTaskOn(machine, sid string) bool {
-	b := &s.origins
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	o := b.m[sid]
-	return o != nil && o.Origin == OriginTask && (o.MachineID == "" || o.MachineID == machine)
+	o := s.origins().Cached(sid)
+	return o.Is(conversationhistory.OriginTask) && o.Names(machine)
 }
 
 // dispatchToolGuard refuses a model's tool call that the active policy denies this conversation class. It only sees
 // the model's entry point (Service.Tool): the hub's own runTool calls never reach it.
 func (s *Service) dispatchToolGuard(ctx context.Context, machine, self, tool string) error {
 	action := map[string]string{
-		"task_plan":        dispatchActionTaskPlan,
-		"agent_start":      dispatchActionAgentStart,
-		"conversation_new": dispatchActionStartConversation,
+		"task_plan":        dc.ActionTaskPlan,
+		"agent_start":      dc.ActionAgentStart,
+		"conversation_new": dc.ActionStartConversation,
 	}[tool]
 	if action == "" {
 		return nil
 	}
-	policy := s.activeDispatchPolicy(ctx)
-	if policy == nil {
+	limit := s.classLimit(ctx, machine, self)
+	if !limit.Denies(action) {
 		return nil
 	}
-	rule := policy.ruleFor(s.dispatchConversationClass(ctx, machine, self))
-	if rule == nil || !slices.Contains(rule.Deny, action) {
-		return nil
-	}
-	return s.dispatchRefusal(ctx, rule, "refused_dispatch", i18n.Args{"action": action})
+	return s.dispatchRefusal(ctx, limit, "refused_dispatch", i18n.Args{"action": action})
 }
 
 // toolCallerMachine is the machine the model's tool call came from, stored on the context in Service.Tool. The
@@ -223,15 +94,11 @@ func (s *Service) dispatchNewConversationGuard(ctx context.Context, self string)
 // on the exact denied actions: a limited conversation must not be able to change the schedule that gives it its
 // class, regardless of which actions its rule names.
 func (s *Service) dispatchScheduleGuard(ctx context.Context, machine, self string) error {
-	policy := s.activeDispatchPolicy(ctx)
-	if policy == nil {
+	limit := s.classLimit(ctx, machine, self)
+	if !limit.Any() {
 		return nil
 	}
-	rule := policy.ruleFor(s.dispatchConversationClass(ctx, machine, self))
-	if rule == nil {
-		return nil
-	}
-	return s.dispatchRefusal(ctx, rule, "refused_schedule", nil)
+	return s.dispatchRefusal(ctx, limit, "refused_schedule", nil)
 }
 
 // dispatchSendGuard refuses conversation_send to the main or a leader conversation when the policy limits the
@@ -248,114 +115,59 @@ func (s *Service) dispatchSendGuard(ctx context.Context, self, targetMachine, ta
 func (s *Service) dispatchRelayGuard(ctx context.Context, machine, self, targetClass, text string) error {
 	var action string
 	switch targetClass {
-	case dispatchClassMain:
-		action = dispatchActionSendToMain
-	case dispatchClassLeader:
-		action = dispatchActionSendToLeader
+	case dc.ClassMain:
+		action = dc.ActionSendToMain
+	case dc.ClassLeader:
+		action = dc.ActionSendToLeader
 	default:
 		return nil
 	}
-	policy := s.activeDispatchPolicy(ctx)
-	if policy == nil {
+	limit := s.classLimit(ctx, machine, self)
+	if !limit.Denies(action) {
 		return nil
 	}
-	rule := policy.ruleFor(s.dispatchConversationClass(ctx, machine, self))
-	if rule == nil || !slices.Contains(rule.Deny, action) {
-		return nil
-	}
-	if targetClass == dispatchClassMain {
+	if targetClass == dc.ClassMain {
 		allowed, err := s.ownerWordsRelay(ctx, machine, self, text)
 		if err != nil {
-			return s.dispatchRefusal(ctx, rule, "refused_unreadable", nil)
+			return s.dispatchRefusal(ctx, limit, "refused_unreadable", nil)
 		}
 		if allowed {
 			return nil
 		}
 	}
 	key := "refused_send_leader"
-	if targetClass == dispatchClassMain {
+	if targetClass == dc.ClassMain {
 		key = "refused_send_main"
 	}
-	return s.dispatchRefusal(ctx, rule, key, nil)
+	return s.dispatchRefusal(ctx, limit, key, nil)
 }
 
 // dispatchRefusal builds the localized refusal line and appends the rule's own note when it has one.
-func (s *Service) dispatchRefusal(ctx context.Context, rule *DispatchRule, key string, args i18n.Args) error {
-	line := i18n.T(s.lang(ctx), "assistant-dispatch_policy."+key, args)
-	if rule != nil && strings.TrimSpace(rule.Message) != "" {
-		line += " " + strings.TrimSpace(rule.Message)
-	}
-	return errors.New(line)
+func (s *Service) dispatchRefusal(ctx context.Context, limit dc.Limit, key string, args i18n.Args) error {
+	return dc.Refusal(s.lang(ctx), key, args, limit.Note())
 }
 
-// ownerWordsRelay says whether text may go from self to the main conversation as the owner's own words.
-//
-// A message counts as the owner's when it is a user text item with a client message id and no source marking it as a
-// scheduled run, a supervision message, a relay or a system notice. Two ways qualify: the latest such input that
-// started the current turn is the owner's, or the sent text starts with one of the owner's recent messages
-// verbatim. A node's transcript call that fails is an error: the caller fails closed rather than guessing.
+// ownerWordsRelay delegates the owner-words relay decision to dispatchcontrol.
 func (s *Service) ownerWordsRelay(ctx context.Context, machine, self, text string) (bool, error) {
-	if machine == "" || self == "" {
-		return false, errors.New("the calling conversation is unknown")
-	}
-	var res struct {
-		Items []proto.Item `json:"items"`
-	}
-	cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
-	if err := s.call(cctx, machine, DeviceSessionItems,
-		map[string]any{"session_id": self, "turns": briefOriginTurns, "lazy_images": true}, &res); err != nil {
-		s.logf("dispatch policy: read %s on %s: %v", short(self), machine, err)
-		return false, err
-	}
-	sent := strings.TrimSpace(text)
-	var turnStarterOwner bool
-	for i := len(res.Items) - 1; i >= 0; i-- {
-		it := res.Items[i]
-		if it.Role != "user" || it.Kind != proto.KindText {
-			continue
-		}
-		ownerText := ownerMessageText(it)
-		if ownerText == "" {
-			continue // a scheduled run, a supervision message, a relay or a system notice
-		}
-		if sent != "" && strings.HasPrefix(sent, ownerText) {
-			return true, nil // the sent text starts with the owner's own words
-		}
-		// The latest non-queued user input is what started the current turn; a message the owner interjected while
-		// the turn was already running (Queued) does not change who started it, so it is not checked here.
-		if !it.Queued && !turnStarterOwner {
-			turnStarterOwner = latestTextInputIsTurnStarter(res.Items, i)
-		}
-	}
-	return turnStarterOwner, nil
+	return dc.OwnerWordsRelay(ctx, machine, self, text, s.call, s.logf, func(it proto.Item) string { return dc.OwnerMessageText(it, channelpace.ClipContext) }, briefs.OriginTurns)
 }
 
-// latestTextInputIsTurnStarter says whether the user text item at index i (an owner item) is the input that started
-// the current turn: the latest user text item which is neither queued nor a background task's notice.
-func latestTextInputIsTurnStarter(items []proto.Item, ownerIndex int) bool {
-	for i := len(items) - 1; i >= 0; i-- {
-		it := items[i]
-		if it.Role != "user" || it.Kind != proto.KindText || it.Queued {
-			continue
+func (s *Service) initialDispatch(ctx context.Context, t *PlanTask, params map[string]any, caller models.StartPick) func(string, string, string, string) {
+	task := dc.NewInitialTask(t.planID, t.planIndex, t.TodoID, t.TaskType, caller.Tier, caller.Model, caller.Launcher, caller.Effort, t.Channel, t.Runtime, t.Pool, t.RolePipeline != nil, t.StartOpID, t.run)
+	route := dc.InitialRouteCommit(s.ReworkProfile, func(role, _, launcher, model, effort string) {
+		t.Tier, t.Launcher, t.Model, t.Effort = role, launcher, model, effort
+		params["tier"], params["launcher"], params["model"], params["effort"] = role, launcher, model, effort
+	})
+	deps := dc.NewInitialDeps(s.ext, s.store(), func(c context.Context, id string) (dc.InitialPlan, error) {
+		p, err := s.loadPlan(c, id)
+		if err != nil {
+			return dc.InitialPlan{}, err
 		}
-		if it.Task != nil && !it.Wake {
-			continue // a background task's notice inside the turn, not an input that starts one
+		tasks := make([]dc.SavedPlanTask, len(p.Tasks))
+		for i, r := range p.Tasks {
+			tasks[i] = dc.NewSavedPlanTask(r.TodoID, r.TaskType)
 		}
-		return i == ownerIndex
-	}
-	return false
-}
-
-// ownerMessageText returns the owner's own words from an item, or "" when the item is not theirs. The client message
-// id is the part briefOrigin lacks: Persona's own notices have no source of their own and would otherwise be taken
-// for the owner's words.
-func ownerMessageText(it proto.Item) string {
-	if it.ClientMsgID == "" || it.From != "" || it.Wake {
-		return ""
-	}
-	if prompts.ItemSource(it) != nil {
-		return ""
-	}
-	return strings.TrimSpace(stripContext(it.Text))
+		return dc.NewInitialPlan(p.State, p.ID, tasks), nil
+	}, s.readTodoRun, s.getDispatchMode, s.ReworkProfile, s.workEvent, func(k string) { t.dispatchActionKey = k }, dc.InitialPermit, route)
+	return dc.StartInitial(ctx, task, deps)
 }

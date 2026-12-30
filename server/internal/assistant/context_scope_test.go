@@ -12,6 +12,9 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
+	"github.com/nwverse/persona/server/internal/assistant/settings/timezone"
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance/acceptancetest"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -46,16 +49,12 @@ func scopeFixture(t *testing.T) (*Service, *fakeHub) {
 		Supervision: &Supervision{Supervisor: "lead"}})
 	putTodo(s, Todo{ID: "todo_lead_watch", Title: "leader supervises", Origin: "main", CreatedAt: old, UpdatedAt: old,
 		Supervision: &Supervision{Supervisor: "lead"}})
-	b := &s.accept
-	b.mu.Lock()
-	if !s.loadAcceptLocked(context.Background()) {
-		b.mu.Unlock()
+	if !s.accept.Ready(context.Background()) {
 		t.Fatal("acceptance book not loaded")
 	}
 	for i, id := range []string{"todo_other_00", "todo_side_open", "todo_other_01"} {
-		b.asks[id] = &acceptAsk{Changed: "changed " + id, AskedAt: now.Add(time.Duration(i-10) * time.Hour)}
+		acceptancetest.Put(s.accept, id, acceptance.Ask{Changed: "changed " + id, AskedAt: now.Add(time.Duration(i-10) * time.Hour)})
 	}
-	b.mu.Unlock()
 	return s, f
 }
 
@@ -161,13 +160,13 @@ func TestSnapshotScopeKeepsTheWholeListForTheMainConversationsStandIns(t *testin
 	sc.Tasks = append(sc.Tasks, schedule.Task{ID: "digest", RunSessionID: "routine"})
 	sc.Mu.Unlock()
 	for id, want := range map[string]string{"main": "", "bg": "", "routine": "", "": "", "side": "side", "lead": "lead"} {
-		if got := s.snapshotScope(ctx, id); got != want {
+		if got := s.snapshotScope(ctx, "mac", id); got != want {
 			t.Errorf("scope of %q = %q, want %q", id, got, want)
 		}
 	}
 	f := newFakeHub()
 	f.settings = &Settings{Leaders: []string{"lead"}}
-	if got := newStorelessService(t, f).snapshotScope(ctx, "side"); got != "" {
+	if got := newStorelessService(t, f).snapshotScope(ctx, "mac", "side"); got != "" {
 		t.Errorf("with no main conversation the scope of side is %q, want every task", got)
 	}
 }
@@ -214,7 +213,7 @@ func TestScopeSnapshotLeavesOutPersonalTodos(t *testing.T) {
 
 func TestLiveSnapshotBacklogScopesKnowledgeAndRoutines(t *testing.T) {
 	f := newFakeHub().withMachine()
-	f.settings = &Settings{Main: "main", Leaders: []string{"lead"}, BackgroundSupervisor: "bg", Timezone: "UTC"}
+	f.settings = &Settings{Main: "main", Leaders: []string{"lead"}, BackgroundSupervisor: "bg", Zone: timezone.Named("UTC")}
 	f.answerApp(AppFeishu, FeishuStatusGet, func(json.RawMessage) (any, error) {
 		return FeishuStatus{PublicURL: "https://assistant-snapshot-fixtures.example.com"}, nil
 	})

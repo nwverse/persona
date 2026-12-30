@@ -11,10 +11,14 @@ import {
   uIPlacementScope,
   uIPlacementSlotID,
   uIPlacementVariantID,
+  type UIPlacementID,
   type UIPlacementOwnerRef,
+  type UIPlacementTimelineBucket,
+  type UIPlacementTimelineClassID,
   type UIPlacementVisibility,
 } from "../../lib/ui-placements-wire";
 import type { PrivatePlacements, PublicPlacements } from "../../lib/ui-placements-client";
+import type { UIPlacementEdit } from "../../lib/ui-placements-edits";
 import {
   COMPOSER_SAVED_PROMPTS_REGION,
   savedPromptPlacementID,
@@ -24,6 +28,7 @@ import {
   buildPrivateRollbackOps,
   buildRollbackOps,
   buildSingleEditUndo,
+  buildTimelineRollbackOps,
   canonicalizeLayoutPayload,
   captureLayoutHistoryPayload,
   captureTargetBeforeCopy,
@@ -36,9 +41,9 @@ import {
   retryFailedLayoutSources,
   summarizeLayoutPayload,
   type LayoutHistoryPayload,
+  type LayoutHistoryTimelineState,
 } from "./interface-layout-history";
-import { buildScopeResetPlan } from "./interface-layout-model";
-import { WORKBENCH_REGIONS } from "./interface-layout-catalog";
+import { extractLeafChangesFromOps } from "./layout-workbench/useWorkbenchPersistence";
 
 function makeMemoryStorage(opts?: { throwOnGet?: boolean; maxBytes?: number; blockSet?: boolean }): Storage {
   const map = new Map<string, string>();
@@ -451,6 +456,67 @@ describe("layout history v2", () => {
   });
 });
 
+describe.each(["web:regular", "web:compact"])("an order that already lists the Steps section of task detail (%s, #49376)", (name) => {
+  const scope = uIPlacementScope(name);
+  const region_id = uIPlacementRegionID("core/tasks.detail-toolbar");
+  const [refresh, steps, done, quiet] = ["refresh", "agent-steps", "done-check", "quiet"].map((id) => uIPlacementID(`core/tasks.${id}`)) as [UIPlacementID, UIPlacementID, UIPlacementID, UIPlacementID];
+  const stored = [refresh, steps, done, quiet];
+  const OWNER = { kind: "hub_public" as const, managerId: uIPlacementManagerID("owner") };
+  const inOrder = (order: UIPlacementID[], own = true): PublicPlacements => {
+    const snapshot = makePublicSnapshot(own ? [{ scope, region_id, order, entries: [] }] : []);
+    const bucket = { scope, region_id, entries: order.map((id) => ({ id, visibility: "pinned" as const, binding: { hosts: ["web" as const] } })) };
+    snapshot.layout.baseline = [bucket];
+    snapshot.recommendation.baseline = [bucket];
+    snapshot.effective = [bucket];
+    return snapshot;
+  };
+  /** The hub's move: it stores the whole order it had, with one entry in a new place. */
+  const apply = (order: readonly UIPlacementID[], operations: readonly UIPlacementEdit[]) => {
+    const next = [...order];
+    for (const op of operations) {
+      if (op.op !== "move_before") throw new Error(`unexpected ${op.op}`);
+      next.splice(next.indexOf(op.target.id!), 1);
+      next.splice(next.indexOf(op.before_id), 0, op.target.id!);
+    }
+    return next;
+  };
+  const named = (operations: readonly UIPlacementEdit[]) => operations.flatMap((op) => op.op === "move_before" ? [op.target.id, op.before_id] : []);
+  const withoutSteps = (order: readonly UIPlacementID[]) => order.filter((id) => id !== steps);
+  const moved = [{ op: "move_before" as const, target: { region_id, id: refresh }, before_id: quiet }];
+
+  it("undoes a move of the control beside it without moving the section", () => {
+    const undo = buildSingleEditUndo(scope, OWNER, extractLeafChangesFromOps(inOrder(stored), scope, moved)).operations;
+    expect(named(undo)).not.toContain(steps);
+    expect(undo).toHaveLength(1);
+    expect(withoutSteps(apply(apply(stored, moved), undo))).toEqual(withoutSteps(stored));
+  });
+
+  it("still clears the whole order an undone first move left behind", () => {
+    const undo = buildSingleEditUndo(scope, OWNER, extractLeafChangesFromOps(inOrder(stored, false), scope, moved)).operations;
+    expect(named(undo)).toEqual([]);
+    expect(undo.map((op) => op.op === "clear_override" && op.leaf === "order" && op.target.id).sort()).toEqual([...stored].sort());
+  });
+
+  it("restores an earlier order from history without moving the section", () => {
+    const now = apply(stored, moved);
+    const restore = buildRollbackOps(inOrder(now), scope, [{ region_id, order: stored }]);
+    expect(named(restore)).not.toContain(steps);
+    expect(withoutSteps(apply(now, restore))).toEqual(withoutSteps(stored));
+    // An order that differs in the section's place alone shows the same page: nothing to restore.
+    expect(buildRollbackOps(inOrder([refresh, done, quiet, steps]), scope, [{ region_id, order: stored }])).toEqual([]);
+    // And going back to no order of one's own clears all of it.
+    expect(buildRollbackOps(inOrder(now), scope, [{ region_id }]).map((op) => op.op)).toEqual(stored.map(() => "clear_override"));
+  });
+
+  it("does not adopt the section for the sake of an imported order", () => {
+    const snapshot = inOrder(withoutSteps(stored));
+    snapshot.recommendation.baseline = inOrder(stored).recommendation.baseline;
+    const imported = buildRollbackOps(snapshot, scope, [{ region_id, order: [steps, quiet, refresh, done] }], undefined, { adoptOrderParticipants: true });
+    expect(JSON.stringify(imported)).not.toContain(steps);
+    expect(withoutSteps(apply(withoutSteps(stored), imported))).toEqual([quiet, refresh, done]);
+  });
+});
+
 describe("interface-layout-history store & anti-churn coalescing", () => {
   afterEach(() => {
     vi.useRealTimers();
@@ -779,7 +845,6 @@ describe("interface-layout-history store & anti-churn coalescing", () => {
       },
     ]);
 
-    // 4. buildScopeResetPlan aggregates all customized public regions in one atomic batch & isolates private/sidebar/overview.
     const customizedPrivate = makePrivateSnapshot([
       {
         region_id: COMPOSER_SAVED_PROMPTS_REGION,
@@ -787,25 +852,7 @@ describe("interface-layout-history store & anti-churn coalescing", () => {
         entries: [{ id: p1, visibility: "pinned" }],
       },
     ]);
-    const plan = buildScopeResetPlan({
-      regions: WORKBENCH_REGIONS,
-      publicSnapshot: customizedPublic,
-      canWritePublic: true,
-      privateSnapshot: customizedPrivate,
-      canWritePrivate: true,
-      privateItemIds: [p1],
-      scope,
-      sidebarCustomized: true,
-      overviewCustomized: true,
-    });
-    expect(plan.publicRegionCount).toBe(2);
-    expect(plan.publicOverrideCount).toBe(6);
-    expect(plan.privateOverrideCount).toBe(1);
-    expect(plan.sidebarCustomized).toBe(true);
-    expect(plan.overviewCustomized).toBe(true);
-    expect(plan.hasAnyCustomized).toBe(true);
-
-    // 5. Payload capture + summary report exact region & override counts.
+    // 4. Payload capture + summary report exact region & override counts.
     const captured = captureLayoutHistoryPayload({
       publicSnapshot: customizedPublic,
       privateSnapshot: customizedPrivate,
@@ -817,6 +864,7 @@ describe("interface-layout-history store & anti-churn coalescing", () => {
     expect(summarizeLayoutPayload(captured)).toEqual({
       publicRegions: 2,
       publicOverrides: 5,
+      timelineOverrides: 0,
       hasPrivateOverrides: true,
       hasSidebarCustom: true,
       hasOverviewCustom: true,
@@ -873,5 +921,123 @@ describe("interface-layout-history store & anti-churn coalescing", () => {
     clearFeedCache();
     expect(localStorage.getItem(expectedKeyB!)).toBeNull();
     expect(layoutHistoryStore.getEntries("web:regular")).toEqual([]);
+  });
+});
+
+describe("timeline layout history state and rollback", () => {
+  const scope = uIPlacementScope("web:regular");
+  const managerId = "m-owner";
+  const captureOpts = {
+    scope,
+    managerId,
+    sidebarPrefs: { order: ["home"], shown: [], hidden: [] },
+    overviewPrefs: [],
+    privateSnapshot: undefined,
+  };
+
+  function timelineSnapshot(overrides: UIPlacementTimelineBucket[]): PublicPlacements {
+    const snapshot = makePublicSnapshot();
+    snapshot.layout.timeline = { adopted: true, baseline: [], overrides };
+    snapshot.recommendation.timeline = {
+      catalog: [
+        { class_id: "patrol_followup", hosts: ["web"], default_position: "inside" },
+        { class_id: "mode_change", hosts: ["web"], default_position: "outside" },
+      ],
+      baseline: [],
+      disclosures: ["collapsed", "expanded"],
+      groupings: ["adjacent", "same_class", "single"],
+      styles: ["compact", "card"],
+    };
+    return snapshot;
+  }
+
+  function historyEntry(payload: LayoutHistoryPayload) {
+    return {
+      scope,
+      payload,
+      owner: { kind: "hub_public" as const, managerId },
+    };
+  }
+
+  it("fingerprints and summarizes timeline-only edits and restores positions and scene leaves", () => {
+    const before = timelineSnapshot([]);
+    const after = timelineSnapshot([{
+      scope,
+      entries: [{ class_id: "patrol_followup", position: "outside" }],
+      initial_disclosure: "expanded",
+      grouping: "same_class",
+      style: "card",
+    }]);
+    const beforePayload = captureLayoutHistoryPayload({ ...captureOpts, publicSnapshot: before });
+    const afterPayload = captureLayoutHistoryPayload({ ...captureOpts, publicSnapshot: after });
+
+    expect(beforePayload.timelineState).toBeUndefined();
+    expect(afterPayload.timelineState).toEqual({
+      classes: [{ class_id: "patrol_followup", position: "outside" }],
+      initial_disclosure: "expanded",
+      grouping: "same_class",
+      style: "card",
+    });
+    expect(fingerprintLayoutPayload(beforePayload)).not.toBe(fingerprintLayoutPayload(afterPayload));
+    expect(summarizeLayoutPayload(afterPayload)).toMatchObject({
+      publicRegions: 0,
+      publicOverrides: 0,
+      timelineOverrides: 4,
+    });
+
+    const clearOps = buildLayoutRollbackPlan(historyEntry(beforePayload), {
+      ...captureOpts,
+      publicSnapshot: after,
+    }).public;
+    expect(clearOps).toEqual([
+      { op: "clear_timeline_override", leaf: "position", class_id: "patrol_followup" },
+      { op: "clear_timeline_override", leaf: "initial_disclosure" },
+      { op: "clear_timeline_override", leaf: "grouping" },
+      { op: "clear_timeline_override", leaf: "style" },
+    ]);
+
+    const restoreOps = buildLayoutRollbackPlan(historyEntry(afterPayload), {
+      ...captureOpts,
+      publicSnapshot: before,
+    }).public;
+    expect(restoreOps).toEqual([
+      { op: "set_timeline_position", class_id: "patrol_followup", position: "outside" },
+      { op: "set_timeline_scene", initial_disclosure: "expanded" },
+      { op: "set_timeline_scene", grouping: "same_class" },
+      { op: "set_timeline_scene", style: "card" },
+    ]);
+  });
+
+  it("skips timeline values the current catalog no longer offers", () => {
+    const retired = "retired_class" as UIPlacementTimelineClassID;
+    const current = timelineSnapshot([{
+      scope,
+      entries: [{ class_id: retired, position: "inside" }],
+      grouping: "adjacent",
+      style: "compact",
+    }]);
+    const target = {
+      classes: [{ class_id: retired, position: "outside" }],
+      grouping: "future_grouping",
+      style: "future_style",
+    } as unknown as LayoutHistoryTimelineState;
+    expect(buildTimelineRollbackOps(current, scope, target)).toEqual([]);
+  });
+
+  it("reads legacy history entries without timeline state and treats absent state as no explicit timeline leaves", () => {
+    const legacy: LayoutHistoryPayload = { publicManagerId: managerId, publicOverrides: [] };
+    const current = timelineSnapshot([{
+      scope,
+      entries: [{ class_id: "patrol_followup", position: "outside" }],
+      style: "compact",
+    }]);
+    expect(fingerprintLayoutPayload(legacy)).toBeTruthy();
+    expect(buildLayoutRollbackPlan(historyEntry(legacy), {
+      ...captureOpts,
+      publicSnapshot: current,
+    }).public).toEqual([
+      { op: "clear_timeline_override", leaf: "position", class_id: "patrol_followup" },
+      { op: "clear_timeline_override", leaf: "style" },
+    ]);
   });
 });

@@ -8,11 +8,12 @@ import { useModuleStates } from "../../core/module-host";
 import { ModuleModelsPage } from "../../core/ModuleModelsPage";
 import { SettingsRows } from "../../core/SettingsRows";
 import { t } from "../../i18n";
+import type { ExecutionCatalog } from "../../lib/execution";
 import { Segmented } from "../assistant/parts";
 import { useExecutionCatalog } from "../execution/hooks";
 import { DiscoveredToolsCard } from "./DiscoveredToolsCard";
 import { DefaultLauncherHealthBanner } from "../DefaultLauncherHealthBanner";
-import { ExecutionChannelsCard } from "./ExecutionChannelsCard";
+import type { OpenIntegrationHandler } from "./extension-detail-jump";
 import { ModelConfiguration } from "./ModelConfiguration";
 import { ModelGroups } from "./ModelGroups";
 import { availableModelsPages, shownModelsPage, type ModelsPage } from "./models-pages";
@@ -35,16 +36,17 @@ export interface ModelsSettingsProps {
   onPage: (page: ModelsPage) => void;
   /** The assistant these pages configure: what a hub was found to lack is forgotten when it changes. */
   manager?: string;
-  /** The model providers list, the Settings page's own. */
-  providers: ReactNode;
+  /** The model providers list, the Settings page's own (or a render function receiving the shared execution catalog). */
+  providers: ReactNode | ((ctx: { catalog?: ExecutionCatalog | null; manager?: string; onOpenIntegration?: OpenIntegrationHandler }) => ReactNode);
   /** The use open in its dialog, and opening or closing one. */
   purpose: string | null;
   onPurpose: (id: string | null) => void;
   onProviders: () => void;
   onJump?: (target: string) => void;
+  onOpenIntegration?: OpenIntegrationHandler;
 }
 
-export function ModelsSettings({ requested, onPage, manager, providers, purpose, onPurpose, onProviders, onJump }: ModelsSettingsProps) {
+export function ModelsSettings({ requested, onPage, manager, providers, purpose, onPurpose, onProviders, onJump, onOpenIntegration }: ModelsSettingsProps) {
   const moduleStates = useModuleStates();
   // eslint-disable-next-line react-hooks/exhaustive-deps
   const extraPages = useMemo(() => enabledModelsPages(), [moduleStates]);
@@ -76,9 +78,14 @@ export function ModelsSettings({ requested, onPage, manager, providers, purpose,
     switch (p) {
       case "connections":
         return <>
-          <section id="settings-providers" className="scroll-mt-4">{providers}</section>
-          <section id="settings-execution-channels" className="scroll-mt-4">
-            <ExecutionChannelsCard catalog={catalog.loading || catalog.error ? undefined : catalog.catalog} />
+          <section id="settings-providers" className="scroll-mt-4">
+            {typeof providers === "function"
+              ? providers({
+                  catalog: catalog.loading || catalog.error ? undefined : catalog.catalog,
+                  manager,
+                  onOpenIntegration,
+                })
+              : providers}
           </section>
           {/* how the model picker groups these providers' models: an advanced item, folded (principle 2) */}
           <section id="settings-model-groups" className="scroll-mt-4"><ModelGroups /></section>
@@ -100,7 +107,7 @@ export function ModelsSettings({ requested, onPage, manager, providers, purpose,
           <>
             <section id="settings-model-config" className="scroll-mt-4">
               {/* no section: the row is on the page in view, which stays where it is (#4282) */}
-              <ModelConfiguration open={purpose} onOpen={onPurpose} onProviders={onProviders} onJump={onJump} />
+              <ModelConfiguration manager={manager} open={purpose} onOpen={onPurpose} onProviders={onProviders} onJump={onJump} />
             </section>
             {/* The collaboration roles card is the one ModelConfiguration draws (Settings › Models › By purpose),
                 only while Labs collaboration_roles is on. There is no second catalog here. */}

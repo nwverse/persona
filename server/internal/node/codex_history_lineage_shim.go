@@ -1,8 +1,8 @@
 package node
 
 import (
-	"github.com/nwverse/persona/server/internal/agentexec/codex/codexhistory"
-	"github.com/nwverse/persona/server/internal/node/codexdesktop"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdesktop"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
 )
 
 // Revert keeps the abandoned rows. A continuation's session_meta names the retained base and its exclusive
@@ -12,15 +12,13 @@ type codexHistorySegment struct {
 	end *int64
 }
 
-func codexContinuationPath(path string) bool { return codexdesktop.IsContinuationPath(path) }
-
 // codexHistoryPreviewThread returns the current physical key only when the App and
 // the retained history agree. A missing continuation can leave indexed stale rows.
 func codexHistoryPreviewThread(src codexSource, t codexAppThread) string {
 	if current, ok := codexPaginatedThreadOf(src); ok && current.RolloutPath != t.RolloutPath {
 		return ""
 	}
-	if !codexContinuationPath(t.RolloutPath) {
+	if !codexdesktop.IsContinuationPath(t.RolloutPath) {
 		return src.thread
 	}
 	segments, err := codexHistorySegments(src.home, t)

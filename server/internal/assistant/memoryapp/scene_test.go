@@ -136,20 +136,24 @@ func TestSceneRecallOverflowsStayReachable(t *testing.T) {
 
 func TestStandingPinRechecksScopeAndSpeaker(t *testing.T) {
 	no := false
-	original, _, _ := FromWire(wire.MemoryEntry{ID: "rule", Status: "active", Domain: "work", Text: "first", SpeakerVerified: &no})
+	original, _, _ := FromWire(wire.MemoryEntry{ID: "rule", Status: "active", Standing: true, Domain: "work", Text: "first", SpeakerVerified: &no})
 	var pins Pins
-	pins.Open("machine", "session", "").Remember([]Entry{original}, []proto.AssistantEntry{original.Assistant("")})
-	changed, _, _ := FromWire(wire.MemoryEntry{ID: "rule", Status: "active", Domain: "work", Text: "next"})
-	got := pins.Open("machine", "session", "").Select([]Entry{changed})
+	v := pins.Open("machine", "session", "")
+	turn := v.Begin()
+	_, snap := turn.Select([]Entry{original})
+	turn.Remember(snap, []proto.AssistantEntry{original.Assistant("")})
+	same, _, _ := FromWire(wire.MemoryEntry{ID: "rule", Status: "active", Standing: true, Domain: "work", Text: "first", SpeakerVerified: &no})
+	got := pins.Open("machine", "session", "").Select([]Entry{same})
 	if len(got) != 1 || got[0].record.Text != "first" || got[0].Guarded("en") == got[0].record.Text {
 		t.Fatal(got)
 	}
-	changed.record.Domain = "health"
-	if got := pins.Open("machine", "session", "").Select([]Entry{changed}); len(got) != 0 {
+	changed, _, _ := FromWire(wire.MemoryEntry{ID: "rule", Status: "active", Standing: true, Domain: "work", Text: "next"})
+	if got := pins.Open("machine", "session", "").Select([]Entry{changed}); len(got) != 1 || got[0].record.Text != "next" {
 		t.Fatal(got)
 	}
+	changed.record.Domain = "health"
 	pins.Reset("machine", "session")
-	if got := pins.Open("machine", "session", "").Select([]Entry{changed}); len(got) != 1 || got[0].record.Text != "next" {
+	if got := pins.Open("machine", "session", "").Select([]Entry{changed}); len(got) != 1 || got[0].record.Text != "next" || got[0].domain() != "health" {
 		t.Fatal(got)
 	}
 }
@@ -297,5 +301,56 @@ func TestMemorySceneSemanticAndLocalMatching(t *testing.T) {
 		if render(1) != 0 || (render(2560) == 1) != tc.want || render(2560) != 0 {
 			t.Fatal(tc)
 		}
+	}
+}
+
+func TestMainFactsCarryEveryEntryOnce(t *testing.T) {
+	var entries []Entry
+	for i, text := range []string{strings.Repeat("x", 4000), "warehouse delivery today", "warehouse delivery today", "warehouse delivery later", "warehouse delivery tomorrow", "warehouse delivery next week"} {
+		entries = append(entries, Entry{record: wire.MemoryEntry{ID: strconv.Itoa(i), Status: "active", Layer: "fact", Text: text}}.AtSource("source", true, true))
+	}
+	if !entries[1].AutoFact() || entries[1].AtSource("source", true, false).AutoFact() {
+		t.Fatal("query evidence")
+	}
+	d := memrecall.NewTurnDedup()
+	text, sent, shown := MainFactsWithInjections(entries, "English", d, strings.ToLower)
+	if len(sent) != 5 || len(shown) != len(sent) || strings.Count(text, "today") != 1 || !strings.Contains(text, "xxx") || !strings.Contains(text, "next week") {
+		t.Fatalf("sent %d, shown %d", len(sent), len(shown))
+	}
+	if text, _ := MainFacts(entries, "English", d, strings.ToLower); text != "" {
+		t.Fatal("repeated fact")
+	}
+}
+
+func TestAutoFactPolicy(t *testing.T) {
+	fact := Entry{sceneMatched: true, record: wire.MemoryEntry{Layer: "fact", Status: "active"}}
+	for _, change := range []func(*Entry){
+		func(e *Entry) { e.record.Subjects = []string{"track:health"} },
+		func(e *Entry) { e.record.Standing = true },
+		func(e *Entry) { e.where = &proto.AssistantEntryWhere{} },
+		func(e *Entry) { e.record.Layer = "stance" },
+	} {
+		e := fact
+		change(&e)
+		if e.AutoFact() {
+			t.Fatal("ineligible automatic fact")
+		}
+	}
+}
+
+func TestOwnerProjectAutoFact(t *testing.T) {
+	place := proto.AssistantEntryPlace{Kind: proto.AssistantEntryPlaceProject, ID: "atlas"}
+	e := Entry{sceneMatched: true, record: wire.MemoryEntry{Layer: "fact", Status: "active"}, where: &proto.AssistantEntryWhere{Mode: proto.AssistantEntryApplicabilityLimited, Places: []proto.AssistantEntryPlace{place}}}
+	if !e.AutoFact() || e.WorkerFact("beta") || e.WorkerFact("") {
+		t.Fatal("owner or worker grant")
+	}
+	e.record.OriginSpace = "guest-a"
+	if e.AutoFact() {
+		t.Fatal("foreign space")
+	}
+	e.record.OriginSpace = ""
+	e.where.Excluded = []proto.AssistantEntryPlace{place}
+	if e.AutoFact() || e.WorkerFact("atlas") {
+		t.Fatal("excluded project")
 	}
 }

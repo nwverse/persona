@@ -1026,7 +1026,7 @@ test('Wave 69 governance, strictly read-only swarm pulse, live wiring & line rat
 
   // Live producer/consumer wiring
   assert.match(controllersSrc, /normalizeExternalDropToComposer\(rawRecords, existingKeys\)/);
-  assert.match(controllersSrc, /applyComposerDropToDraft\(host\.model\.draft, norm, Tokens\.maxMessage, existingKeys\)/);
+  assert.match(controllersSrc, /applyComposerDropToDraft\(host\.model\.draft, norm, Tokens\.maxMessage, existingKeys, utf8Bytes\)/);
   assert.match(controllersSrc, /applied\.capacityRejectedCount > 0/);
   assert.match(controllersSrc, /tr\('composer_drop_limit_reached'\)/);
   assert.match(controllersSrc, /return crossPaneDropIdentityKey\(payload\);/);
@@ -1037,14 +1037,14 @@ test('Wave 69 governance, strictly read-only swarm pulse, live wiring & line rat
   assert.match(detachedSrc, /@Monitor\('floatWindow\.syncRevision'\)/);
   assert.match(detachedSrc, /this\.floatWindow\.syncHub\.reconcileDetachedTarget\(/);
   assert.match(detachedSrc, /this\.floatWindow\.closeSubWindowIfIdentityMatches\(/);
-  assert.match(indexSrc, /@Monitor\('detailModel', 'detailModel\.selected', 'detailModel\.draftLoading', 'detailModel\.connected', 'foldWorkbenchTab'\)/);
+  assert.match(indexSrc, /@Monitor\('routes\.detailModel', 'routes\.detailModel\.selected', 'routes\.detailModel\.draftLoading', 'routes\.detailModel\.connected', 'workstation\.foldWorkbenchTab'\)/);
   assert.match(indexSrc, /sel && canPublishMainSelection\(/);
   assert.match(indexSrc, /this\.floatWindow\.publishMainSelection\(/);
   assert.match(indexSrc, /private tryDrainPendingDrops\(notifyOnFull: boolean = true\): void/);
   assert.match(indexSrc, /this\.floatWindow\.drainFittingDropsForMain\(/);
   assert.match(indexSrc, /private dropOverflowToast: OverflowToastTracker = new OverflowToastTracker\(\);/);
   assert.match(indexSrc, /this\.dropOverflowToast\.shouldNotify\(/);
-  assert.match(indexSrc, /@Monitor\('detailModel\.draft'\) onDraftSpaceChanged\(\): void/);
+  assert.match(indexSrc, /@Monitor\('routes\.detailModel\.draft'\) onDraftSpaceChanged\(\): void/);
   assert.match(indexSrc, /tr\('composer_drop_limit_reached'\)/);
   assert.match(indexSrc, /@Monitor\('floatWindow\.syncRevision'\)/);
 });

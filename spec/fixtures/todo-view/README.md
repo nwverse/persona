@@ -12,7 +12,7 @@ unchanged (Go `server/internal/assistantwire/todo_view_gen_test.go`, Kotlin
 
 | File | What it pins | Cases |
 | --- | --- | --- |
-| `todo_view.json` | One to-do, its runs' sessions and pending cards → its view | 66: every phase and section at least once, every reason the hub produces, each kind of ask's risk, and compatibility edge cases, unfinished closeout and pending acceptance |
+| `todo_view.json` | One to-do, its runs' sessions and pending cards → its view | 73: every phase and section at least once, every reason the hub produces, each kind of ask's risk, compatibility edge cases, unfinished closeout, pending acceptance, and legacy canonical running rows with dismissed Agents |
 
 ## Format
 
@@ -41,6 +41,11 @@ unchanged (Go `server/internal/assistantwire/todo_view_gen_test.go`, Kotlin
   normalized title) or a closed finished to-do sharing plan, PR, issue or title
   (`docs/assistant/todo-status-sop.md` "Related to-dos"). The hub works it out over the whole list, as
   `spec/fixtures/todo-counts` shows.
+- `input.direct_cancel` (optional, added here): the row was cancelled directly rather than via a supervision review.
+- `input.canonical` (optional, added here): the row's stored canonical state axes (`section`, `lifecycle`,
+  `execution_state`), for cases that pin canonical projection when the stored axes differ from legacy row fields.
+- `input.has_dismissed_agents` (optional, added here): whether the backing row had linked Agent rows that were
+  soft-unlinked (`dismissed_at` set) and stripped from `input.todo.agents`.
 - `expected.view`: the `TodoSummary`. Compare as JSON values: a field that is absent must stay absent. Optional
   booleans (`seen`, `can_wait`) are written only when true, an empty `args` is left out, and every time is RFC 3339 as
   Go writes it (`2026-11-10T09:00:00Z`, no `.000`).
@@ -119,6 +124,8 @@ failed start reads as open although `done_at` is stored: `done` holds exactly wh
 | `new_activity_after_seen_at` | ready · just_finished · `finished_unseen`, `seen` cleared by newer turn | row 9 | just_done · finished_unseen |
 | `parked_until_expired_stays_waiting` | waiting · waiting · `parked`, expired `until` sets no `next_change_at` | row 8 | parked · parked |
 | `parked_real_wake_agent_running` | working · working · `agent_running`, real wake beats lingering park | rows 5, 8 | working · agent_running |
+| `canonical_running_dismissed_agents_settles_to_todo` | todo · todo · `rest`, legacy canonical `running` row with all Agents dismissed | rows 13, 14 | other · rest |
+| `canonical_running_dismissed_agents_lifts_to_waiting` | waiting · waiting · `parked`, legacy canonical `running` row with all Agents dismissed and external ledger wait | rows 8, 10 | parked · parked |
 
 The last column is what `triageTodo` answers for the same input, for the web's shadow comparison; the view differs
 from it only where 6.3 changes a rule. It was computed with `triageTodo` as of commit `d477f040e2` (the last change to
@@ -158,7 +165,9 @@ no steps.
   "Judgement calls"; the cases give every session, so none shows it).
 - `can_wait`: true for deferred urgency, including visible owner decisions in Needs you; also true for the Can wait section.
 - `asks`: only on rows in Needs you or Can wait that an ask holds there, the most urgent first: a failed start's retry;
-  then every run that waits on the owner, the oldest first; then the to-do's own decision, when one also waits.
+  then every run that waits on the owner, the oldest first, one card once (a sub-agent's card that two of the to-do's
+  runs see, its task Agent's and the row that Agent folds under, is asked by the first of them the to-do lists); then
+  the to-do's own decision, when one also waits.
   - `id`: whose ask it is, `@`, and when it was asked, so a later ask of the same kind never takes an earlier one's id:
     `todo:<kind>@<round>` for the to-do's own ask with a round (`todo:decision@2026-11-10T09:00:00Z`);
     `todo:retry@<done_at>` for a failed start, since a retry that fails again stores a new `done_at`;
@@ -176,7 +185,8 @@ no steps.
     opened (`POST /api/v1/todos/{id}/retry` refuses the others), so its row only says why it did not start.
   - A run that waits on the owner: one ask with `run`, and `text` from the session's `asks` (else its
     `attention_reason`). Its `kind` and `interaction` come from the run's pending card, as `input.interactions` says
-    (see "Risk and the lock screen"); with no card, a `question` with no `interaction`.
+    (see "Risk and the lock screen"). With no card there is no `interaction`: `terminal` when the reply asked nothing and
+    the session has a terminal, where alone it can be answered, else a `question`.
   - `risk` and `lockscreen` on every ask: `lockscreen` is `open_only` exactly when `risk` is `open`, else `answer`.
   - A conclusion that says the work cannot be done: a `decision` with its round and no text or options.
   - A step's ask on its parent's row: `step:<step id>/` and the step's own id.
@@ -207,7 +217,8 @@ offers nothing on the lock screen (`lockscreen` `open_only`).
 | A run's card: a plan | `plan` | `open` |
 | A run's card: fields to fill in, or an MCP server's form | `form` | `open` |
 | A run's card that asks for a password (on the screen, or a field to fill in) | `secret` | `open` |
-| A run that asks with no card the hub holds | `question` | `open` |
+| A run that asks in its reply, or has no terminal, with no card the hub holds | `question` | `open` |
+| A run that waits in its terminal, with no card the hub holds | `terminal` | `open` |
 
 ### Line keys
 
@@ -237,7 +248,7 @@ strings, and a time is absolute RFC 3339. The keys are stable identifiers: never
 | `run_waits` | `someone_else`, for a run whose turn ended blocked on another Agent or a named outside event | `run`: the waiting run's title; `on`: `agent` (another Agent) or `external` (an outside event) |
 | `finished_seen` | `finished_seen` | `at`: when it finished (its `since`) |
 | `completed` | `closed_unseen` or `completed`, a to-do closed any other way | `by`: its `done_by` (`auto`, `review` for an accepting review), absent when the owner closed it |
-| `canceled` | `closed_unseen` or `canceled`, a cancelled to-do: `done_by` `review` with the ledger's `state` `cancelled` (or a `cancelled_at`) | `reason`: the first line of the cancelling review's `note`, else its `cancelled_reason`; absent when neither |
+| `canceled` | `closed_unseen` or `canceled`, a cancelled to-do: `done_by` `review` with the ledger's `state` `cancelled` (or a `cancelled_at` / `done_by` `cancelled`) | `reason`: for explicit direct cancellations (`direct_cancel`, or `done_by` `cancelled` with a non-empty reason that does not carry the `task_review` cancellation prefix), the first line of `cancelled_reason` (absent when empty); otherwise — including `done_by` `cancelled` rows whose stored reason is empty or carries the review prefix — the first line of the newest `cancelled` supervision review whose `at` is not before `reopened_at` (including ordinary supervised cancellations where `done_at` is stamped after `review.at`), else the first line of `cancelled_reason`; absent when neither |
 | `reported` | `closed_unseen` or `reported`, a concern closed by its report | none |
 | `superseded` | `closed_unseen` or `superseded`, a failed start whose work is covered by a related active or finished to-do | `todo_id`, `todo_title`: the covering to-do when known; absent when not supplied |
 | `someday` | `deferred` | `until`: `someday_until`, absent for Someday with no date |
@@ -365,11 +376,24 @@ Where the proposal and today's code leave a choice open, these cases make it; ch
   and reopened is the owner's (`done_by` empty). A failed start its supervisor cancelled before #5322 keeps its
   `start_error` with `done_by` empty in the store; the list sends it as #5322 leaves one (`done_by` `review`, a
   `cancelled_at`, no `start_error`), and the projection reads the stored shape as cancelled too when the ledger's last
-  review is that cancellation, at or after the failure (`CancelledFailedStart`, #24264).
+  review is that cancellation, at or after the failure (`CancelledFailedStart`, #24264). Ordinary supervised
+  cancellations store `done_by` `cancelled` with an empty or review-prefixed `done_reason` and stamp `done_at` slightly
+  after the closing review's `at`, so `done_at > review.at` keeps that review's clean note
+  (`canceled_review_done_after_review`). Earlier-round cancellation reviews before `reopened_at` are ignored so a
+  reopened task later cancelled directly shows its own `cancelled_reason` (`canceled_direct_after_reopen`) or omits
+  `reason` when empty (`canceled_direct_after_reopen_empty_reason`), and a direct cancellation without reopen
+  (`direct_cancel`, or `done_by` `cancelled` with a non-empty non-review reason) prefers its own `cancelled_reason` over
+  an older review note (`canceled_direct_overrides_review`).
 - **A start that fails on a to-do already closed** keeps the close as its `done_at` (FailTodo leaves a set one), so it
   reads as a failed start, open, its 48 hours counted from the close; today's hub reads it the same way.
 - **A due day ends at midnight in `loc`**, and a task due ahead gets no Inactive mark (`due_day_in_loc`, where the day
   has ended in UTC but not in the owner's zone).
+- **Legacy canonical running rows whose linked Agents were all dismissed or released settle out of Working**: when an
+  open to-do's stored canonical axes still say `running` with no active linked Agent left (`has_dismissed_agents` or
+  every `agents[]` entry released/errored) and no launch in flight, projection settles it to To do
+  (`canonical_running_dismissed_agents_settles_to_todo`), or lifts it to Waiting when a delivery gate, active blocker,
+  or recorded external wait holds it (`canonical_running_dismissed_agents_lifts_to_waiting`), keeping `in_progress`
+  accurate instead of spinning indefinitely.
 
 ## Not produced yet
 

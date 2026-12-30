@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec"
+	"github.com/nwverse/persona/server/internal/node/larkgate"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -21,7 +23,7 @@ func TestRuntimeGateCardKeepsTheCompleteToolInput(t *testing.T) {
 	cwd := t.TempDir()
 	r.processIn(cwd, testThread)
 	r.n.mu.Lock()
-	r.n.processes.Register(testThread, "", &assistantProc{id: testThread, agent: "claude", cwd: cwd})
+	r.n.processes.Register(testThread, "", testProc(agentexec.ProcessStart{ID: testThread, Agent: "claude", Cwd: cwd}))
 	g := r.n.policyConfig().Gates[0]
 	g.Tool = &proto.GateTool{Name: "example_gate"}
 	r.n.mu.Unlock()
@@ -112,12 +114,12 @@ func TestLarkEditDetachedRetryUsesOriginalApprovalGrant(t *testing.T) {
 	updated, _ := retry["updatedInput"].(map[string]any)
 	updatedCommand, _ := updated["command"].(string)
 	innerCommand := unwrapEditedHookCommand(t, updatedCommand, edited)
-	v := classifyLark(innerCommand, r.n.policyConfig().Gates, cwd, r.n.larkCLIRisk(r.n.policyConfig()))
+	v := larkgate.ClassifyLark(innerCommand, r.n.policyConfig().Gates, cwd, r.n.larkCLIRisk(r.n.policyConfig()))
 	if len(v.Calls) != 1 || v.Other || v.Unparsed || v.Unknown || v.Unsure || v.Deny != "" {
 		t.Fatalf("edited retry is not the same standalone call: %q\n%+v", innerCommand, v)
 	}
 	call := v.Calls[0]
-	_, text, ok := editableTextFields(call.Body)
+	_, text, ok := larkgate.EditableTextFields(call.Body)
 	if !ok || text != edited {
 		t.Fatalf("edited retry body = %q, text %q, parsed %v", call.Body, text, ok)
 	}

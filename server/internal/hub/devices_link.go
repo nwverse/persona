@@ -10,7 +10,10 @@ import (
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/buswire"
 	"github.com/nwverse/persona/server/internal/devicewire"
+	"github.com/nwverse/persona/server/internal/hub/machinecards/assignment"
+	"github.com/nwverse/persona/server/internal/hub/machineremove"
 	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // The computers are the manager's (docs/server/machines.md "Who connects to computers", devicewire). The carrier
@@ -78,9 +81,8 @@ type devicesState struct {
 	up        map[string]chan struct{}
 	upOpen    map[string]bool
 	warmUntil time.Time
-	// conns counts owner's connections (devicesConnected): the end of one forgets its up state only when no newer one
-	// came meanwhile (upGone).
-	conns map[string]uint64
+	// The last accepted bus epoch survives disconnect until the next manager takes over.
+	conns map[string]int64
 	// fresh: the manager's connection is new (by manager); at its first report the hub asks it to watch what the
 	// apps watch.
 	fresh map[string]bool
@@ -92,12 +94,10 @@ type devicesState struct {
 	// Node feature pushes take turns and each reads the current default manager before sending.
 	nodeFeaturesMu       sync.Mutex
 	nodeFeaturesDisabled []string
-	// assign: hub.json's machines handed to another manager than the carrier (ownership.go), machine → manager.
-	assign map[string]string
-	// assignRead: assign is what machineOwnersKey holds (read, or nothing to read); a move writes only over a read one.
-	assignRead   bool
-	assignFailed bool // ownership read failed: dedicated local machines must not fall back to the carrier
-	// moving keeps moves one at a time: each writes the whole of assign, from the one before it (moveMachine).
+	// owners keeps which hub.json machine another manager carries and the
+	// dedicated-machine reservations, with its read/failed state (assignment.Book).
+	owners assignment.Book
+	// moving keeps moves one at a time: each writes the whole table, from the one before it (moveMachine).
 	moving        sync.Mutex
 	due           bool
 	nodeUpdateDue bool // an explicit policy write also requests a fresh package check
@@ -116,11 +116,13 @@ func init() {
 			h.logf("bus: [%s] %s: %v", c.ident.ID, devicewire.EventState, err)
 			return
 		}
-		h.applyDeviceStatesFrom(c.managerID(), st)
+		if h.busCurrent(c) {
+			h.applyDeviceReport(c.managerID(), c.busEpoch.Load(), st)
+		}
 	})
 	handleBusEvent(devicewire.EventNode, func(h *Hub, c *busConn, params json.RawMessage) {
 		var ev devicewire.NodeEvent
-		if json.Unmarshal(params, &ev) != nil || h.ownsMachine(c, ev.MachineID) != nil {
+		if json.Unmarshal(params, &ev) != nil || h.ownsMachine(c, ev.MachineID) != nil || h.isMachineRevoked(wireids.MachineID(ev.MachineID), "") {
 			return // only its manager speaks for a machine's node (ownership.go)
 		}
 		m := h.machineByID(ev.MachineID)
@@ -135,6 +137,9 @@ func init() {
 	handleTypedBus(devicewire.RequestMethod, devicewire.MethodRequest+": ", func(h *Hub, ctx context.Context, c *busConn, p devicewire.NodeCall) (json.RawMessage, error) {
 		if err := h.ownsMachine(c, p.MachineID); err != nil {
 			return nil, err
+		}
+		if h.isMachineRevoked(wireids.MachineID(p.MachineID), "") {
+			return nil, &rpc.Error{Code: "machine_revoked", Message: "machine is revoked"}
 		}
 		m := h.machineByID(p.MachineID)
 		if m == nil {
@@ -160,11 +165,23 @@ func init() {
 		if err := h.ownsMachine(c, p.MachineID); err != nil {
 			return devicewire.ConnectedReply{}, err
 		}
+		if h.isMachineRevoked(wireids.MachineID(p.MachineID), "") {
+			return devicewire.ConnectedReply{}, &rpc.Error{Code: "machine_revoked", Message: "machine is revoked"}
+		}
 		m := h.machineByID(p.MachineID)
 		if m == nil {
 			return devicewire.ConnectedReply{}, &rpc.Error{Code: devicewire.CodeNoDevice, Message: fmt.Sprintf("no machine %q", p.MachineID)}
 		}
 		return h.machineConnected(ctx, m, p.ConnectedAt), nil
+	})
+	handleTypedBus(devicewire.RevokeAliasMethod, "", func(h *Hub, ctx context.Context, c *busConn, p devicewire.RevokeAliasRequest) (buswire.None, error) {
+		if p.MachineID == "" || p.MachineUID == "" || h.ownsMachine(c, string(p.MachineID)) != nil {
+			return buswire.None{}, nil
+		}
+		if h.trust.revocations.IsRevoked("", p.MachineUID) {
+			_, _ = machineremove.RevokeMachine(ctx, revokePort{h}, p.MachineID, p.MachineUID, "revoked node uid alias", "hub", "uid-alias")
+		}
+		return buswire.None{}, nil
 	})
 	// A service machine's credential goes only to the manager that carries it (ownership.go).
 	handleTypedBus(devicewire.ConnectorCredMethod, "", func(h *Hub, ctx context.Context, c *busConn, p devicewire.ConnectorCredRequest) (devicewire.ConnectorCred, error) {

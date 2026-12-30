@@ -27,6 +27,7 @@ type Options struct {
 	dataDir, conv, binaryVersion string
 	command                      []string
 	orphanTimeout                time.Duration
+	detachLimit                  time.Duration
 	environment                  []string
 	cwd                          string
 	commandLine                  string
@@ -67,8 +68,10 @@ type host struct {
 	inSeq        atomic.Uint64 // the last numbered input written to the child (runnerproto.Request.Seq)
 	mu           sync.Mutex
 	control      net.Conn
+	holder       string // the Controller that attached last, connected or not
 	idle         bool
 	detached     time.Time
+	detachLimit  time.Duration
 	stop         chan struct{}
 	stopOnce     sync.Once
 	cache        cacheCapability
@@ -78,11 +81,15 @@ type host struct {
 	firstControl chan struct{}
 	attachOnce   sync.Once
 	childExited  bool
+	holdReplay   bool
 	inputGrace   time.Duration
 }
 
 // inputLostGrace is how long an input the child could not take waits for the child's end before it is reported.
 const inputLostGrace = 5 * time.Second
+
+// controlWriteWait is how long the host waits for a controller to read before it drops it.
+const controlWriteWait = 5 * time.Second
 
 func (h *host) requestStop() { h.stopOnce.Do(func() { close(h.stop) }) }
 
@@ -147,8 +154,15 @@ func Run(ctx context.Context, o Options) error {
 	if unix, ok := ln.(*osproc.UnixListener); ok {
 		unix.SetUnlinkOnClose(false)
 	}
+	// Record verified pre-metadata socket ownership so forced termination before
+	// conv.json is published can safely reclaim this runner's stale socket.
+	// Defer order is LIFO: remove ownerPath before unlinking socket so a replacement
+	// runner cannot bind socket and lose its own stamp to this defer.
+	ownerPath := socket + ".owner"
+	_ = writeSocketOwner(ownerPath, os.Getpid(), id.Start)
 	defer ln.Close()
 	defer os.Remove(socket)
+	defer os.Remove(ownerPath)
 	if err = os.Chmod(socket, 0600); err != nil {
 		return err
 	}
@@ -160,7 +174,7 @@ func Run(ctx context.Context, o Options) error {
 		return err
 	}
 	defer os.RemoveAll(j.dir)
-	h := &host{meta: runnerproto.Metadata{Conv: o.conv, PID: os.Getpid(), StartTime: id.Start, RunnerProtocol: runnerproto.Protocol, BinaryVersion: o.binaryVersion, Socket: socket, Runtime: o.runtime}, journal: j, cache: o.cache, cachePolicy: o.cachePolicy, cacheTripped: make(chan struct{}), stop: make(chan struct{}), firstControl: make(chan struct{}), detached: time.Now(), inputGrace: cmp.Or(o.inputGrace, inputLostGrace)}
+	h := &host{meta: runnerproto.Metadata{Conv: o.conv, PID: os.Getpid(), StartTime: id.Start, RunnerProtocol: runnerproto.Protocol, BinaryVersion: o.binaryVersion, Socket: socket, Runtime: o.runtime}, journal: j, cache: o.cache, cachePolicy: o.cachePolicy, cacheTripped: make(chan struct{}), stop: make(chan struct{}), firstControl: make(chan struct{}), detached: time.Now(), detachLimit: o.detachLimit, inputGrace: cmp.Or(o.inputGrace, inputLostGrace)}
 	if h.cache != nil {
 		h.cache.SetTripHandler(func() {
 			h.tripOnce.Do(func() { close(h.cacheTripped) })
@@ -252,6 +266,8 @@ func Run(ctx context.Context, o Options) error {
 		<-exited
 		return err
 	}
+	// conv.json now owns the verified runner identity; drop the temporary pre-metadata stamp.
+	_ = os.Remove(ownerPath)
 	if o.ready != nil {
 		if err := o.ready(h.meta); err != nil {
 			_ = osproc.StopSession(h.child.Process.Pid, true)
@@ -275,7 +291,11 @@ func Run(ctx context.Context, o Options) error {
 	if o.orphanTimeout <= 0 {
 		o.orphanTimeout = 24 * time.Hour
 	}
-	tick := time.NewTicker(min(o.orphanTimeout, time.Minute))
+	interval := min(o.orphanTimeout, time.Minute)
+	if o.detachLimit > 0 {
+		interval = min(interval, time.Second)
+	}
+	tick := time.NewTicker(interval)
 	defer tick.Stop()
 	var result error
 	running := true
@@ -300,13 +320,21 @@ func Run(ctx context.Context, o Options) error {
 				}
 				timer.Stop()
 			}
+			h.mu.Lock()
+			hold := h.holdReplay
+			h.mu.Unlock()
+			if hold {
+				// Exit evidence is not delivery. Keep accepting a successor until
+				// its adapter owns the stream, bounded even if no node returns.
+				time.AfterFunc(min(o.orphanTimeout, 15*time.Minute), h.retireReplay)
+			}
 			if h.cache == nil {
-				running = false
+				running = hold
 			} else {
 				// The proxy belongs to the conversation. An idle CLI release must not
 				// discard its confirmed request before the 55-minute cache refresh.
 				h.cache.CloseListener()
-				if h.cache.Discarded() {
+				if !hold && h.cache.Discarded() {
 					h.requestStop()
 				}
 			}
@@ -314,6 +342,7 @@ func Run(ctx context.Context, o Options) error {
 			ctxDone = nil
 			h.requestStop()
 		case <-tick.C:
+			h.expireDetached(time.Now())
 			if h.cache != nil {
 				h.mu.Lock()
 				policy, idle := h.cachePolicy, h.idle
@@ -369,6 +398,45 @@ func Run(ctx context.Context, o Options) error {
 	}
 }
 
+// A detached local companion gets three edge release budgets (20s each),
+// including activation and rollback. A busy child has the same deadline.
+func (h *host) expiredLocked(now time.Time) bool {
+	return h.detachLimit > 0 && h.control == nil && now.Sub(h.detached) >= h.detachLimit
+}
+
+func (h *host) expireDetached(now time.Time) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.expiredLocked(now) {
+		h.requestStop()
+	}
+}
+
+// Commit expiry and controller replacement under the same lock, before
+// sending Ready. A late connection cannot revive a retiring child.
+func (h *host) claimController(c net.Conn, controller string, reattach bool, now time.Time) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.detachLimit > 0 {
+		if h.expiredLocked(now) {
+			h.requestStop()
+		}
+		select {
+		case <-h.stop:
+			return false
+		default:
+		}
+	}
+	if reattach && controller != h.holder {
+		return false
+	}
+	if h.control != nil {
+		h.control.Close()
+	}
+	h.control, h.holder = c, controller
+	return true
+}
+
 func (h *host) serve(c net.Conn) {
 	defer c.Close()
 	_ = c.SetDeadline(time.Now().Add(5 * time.Second))
@@ -381,7 +449,7 @@ func (h *host) serve(c net.Conn) {
 	send := func(e runnerproto.Event) error {
 		writeMu.Lock()
 		defer writeMu.Unlock()
-		_ = c.SetWriteDeadline(time.Now().Add(5 * time.Second))
+		_ = c.SetWriteDeadline(time.Now().Add(controlWriteWait))
 		return json.NewEncoder(c).Encode(e)
 	}
 	identity := osproc.ProcIdentity{Start: hello.StartTime}
@@ -395,12 +463,20 @@ func (h *host) serve(c net.Conn) {
 			return
 		}
 	}
-	h.mu.Lock()
-	if h.control != nil {
-		h.control.Close()
+	if !h.claimController(c, hello.Controller, hello.Reattach, time.Now()) {
+		_ = send(runnerproto.Event{Type: runnerproto.EventError, Message: "another controller took this one's place"})
+		return
 	}
-	h.control = c
-	h.mu.Unlock()
+	if hello.NoReplay {
+		// The shutdown controller deliberately abandons the replay cursor.
+		h.mu.Lock()
+		h.holdReplay = false
+		exited := h.childExited
+		h.mu.Unlock()
+		if exited {
+			h.retireReplay()
+		}
+	}
 	defer func() {
 		h.mu.Lock()
 		if h.control == c {
@@ -410,7 +486,7 @@ func (h *host) serve(c net.Conn) {
 		h.mu.Unlock()
 	}()
 	_ = c.SetReadDeadline(time.Now().Add(90 * time.Second))
-	if send(runnerproto.Event{Type: runnerproto.EventReady, Seq: h.journal.last(), InSeq: h.inSeq.Load()}) != nil {
+	if send(runnerproto.Event{Type: runnerproto.EventReady, Seq: h.journal.last(), InSeq: h.inSeq.Load(), Reattach: true}) != nil {
 		return
 	}
 	h.attachOnce.Do(func() { close(h.firstControl) })
@@ -483,6 +559,18 @@ func (h *host) serve(c net.Conn) {
 					err = nil
 				}
 			case runnerproto.RequestHeartbeat:
+				if r.HoldReplay != nil {
+					h.mu.Lock()
+					if h.control == c {
+						h.holdReplay = *r.HoldReplay
+					}
+					// The journal can announce exit before Run consumes childWait.
+					retire := h.control == c && !h.holdReplay
+					h.mu.Unlock()
+					if retire && h.childComplete() {
+						h.retireReplay()
+					}
+				}
 				err = send(runnerproto.Event{Type: runnerproto.EventHeartbeat})
 			case runnerproto.RequestIdle:
 				h.mu.Lock()
@@ -582,6 +670,15 @@ func (h *host) serve(c net.Conn) {
 				return
 			}
 			_ = send(runnerproto.Event{Type: runnerproto.EventExit, Message: h.journal.exitStatus(), ExitCode: h.child.ProcessState.ExitCode()})
+			h.mu.Lock()
+			hold := h.holdReplay
+			h.mu.Unlock()
+			if h.cache == nil && hold {
+				select {
+				case <-done:
+				case <-h.stop:
+				}
+			}
 			if h.cache != nil {
 				for {
 					select {
@@ -654,9 +751,18 @@ func (h *host) recordEnded(path string) {
 	_ = writePrivate(path, data)
 }
 
+func (h *host) retireReplay() {
+	h.mu.Lock()
+	h.holdReplay = false
+	h.mu.Unlock()
+	if h.cache == nil || h.cache.Discarded() {
+		h.requestStop()
+	}
+}
+
 func (h *host) retireEmptyCache() {
 	h.mu.Lock()
-	exited := h.childExited
+	exited := h.childExited && !h.holdReplay
 	h.mu.Unlock()
 	if exited && h.cache != nil && h.cache.Discarded() {
 		h.requestStop()

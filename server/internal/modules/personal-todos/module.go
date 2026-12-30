@@ -26,19 +26,23 @@ func (Module) Info() modapi.Info {
 }
 
 func (Module) Register(h modapi.Host) error {
-	s := service{logf: h.Logf}
+	s := service{logf: h.Logf, etags: newListETagState()}
 	if todos := h.Todos(); todos != nil {
 		s.port = todos.Personal()
+		s.source, _ = s.port.(personalTodoSource)
+		s.rev, _ = s.port.(personalTodoListRevision)
 	}
 	const items = modapi.PersonalTodosPath + "/items"
+	fromSource := modapi.PersonalTodosPath + "/from-source"
 	routes := []struct {
 		pattern string
 		handle  http.HandlerFunc
 	}{
 		{"GET " + items, s.readRoute(s.list)},
-		{"POST " + items, s.ownerRoute(s.create)},
+		{"POST " + items, s.writeRoute(s.create)},
 		{"GET " + items + "/{id}", s.ownerRoute(s.get)},
-		{"PATCH " + items + "/{id}", s.ownerRoute(s.edit)},
+		{"PATCH " + items + "/{id}", s.writeRoute(s.edit)},
+		{"POST " + fromSource, s.writeRoute(s.fromSource)},
 		{"DELETE " + items + "/{id}", s.ownerRoute(s.delete)},
 		{"PUT " + items + "/{id}/someday", s.ownerRoute(s.someday)},
 		{"DELETE " + items + "/{id}/someday", s.ownerRoute(s.clearSomeday)},

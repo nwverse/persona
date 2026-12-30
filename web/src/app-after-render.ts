@@ -1,14 +1,16 @@
 import { t } from "./i18n";
+import { whenFirstMessages, whenStartupSidebar } from "./lib/first-screen-gate";
+import { dataSaverEnabled } from "./lib/lazy-page";
 import { startLanguageSync } from "./lib/language-sync";
 import { startCompatGuard, startNewVersion } from "./lib/new-version";
 import { startBrowserTimezoneSync } from "./lib/user-timezone";
-import { DEVICE_PREFS_FEATURE, devicePrefReceiver } from "./lib/settings/device-prefs";
 import type { DevicePrefReady } from "./lib/settings/device-prefs-wire";
 import { appSocketReady, getState, onAppSocket, onHubEvent, send } from "./lib/store";
 import { toast } from "./ui/atoms";
-import { setTextSize, textSize } from "./ui/look";
-import { setTheme, themePreference } from "./views/theme";
+import { preloadAfterPaint } from "./views/after-paint";
 import { startWhatsNew } from "./views/settings/open-whats-new";
+
+const DEVICE_PREFS_FEATURE = "device_prefs_v1";
 
 // An open page switches to a new build or another tab's language when idle, or offers to reload.
 startNewVersion((reloadNow, held) => toast(held ?? t("app.new_version"), "info", { label: t("app.new_version_reload"), run: reloadNow, sticky: true }));
@@ -27,19 +29,44 @@ startCompatGuard({
 });
 startLanguageSync();
 // Report the browser zone to the assistant profile so usage history and title dates use the user's zone (G16/G22).
-startBrowserTimezoneSync();
+whenStartupSidebar(startBrowserTimezoneSync);
 // Show the what's-new card after a Hub/frontend upgrade (#26677).
 startWhatsNew();
+// The rare parts the page draws (views/after-paint.tsx), so they draw at once when their moment comes. With Data Saver
+// on, as for every other prefetch (lib/lazy-page.ts preloadPages), they load when drawn, but for the load-error notice,
+// which is drawn when a fetch of its own would likely fail too.
+void preloadAfterPaint(dataSaverEnabled() ? "notice" : undefined).catch(() => {});
+// Start owner-scoped UI placement usage counting off the first screen (#40301).
+whenFirstMessages(() => {
+  void import("./lib/ui-placement-usage").then((m) => m.startPlacementUsage()).catch(() => {});
+});
 
-const receiveDevicePref = devicePrefReceiver({
-  theme: { read: themePreference, write: setTheme },
-  textSize: { read: textSize, write: setTextSize },
-  followLanguage: () => location.reload(),
-}, (receipt) => send({ ...receipt }));
+// Load the device-prefs catalog and setters only when a live request arrives, keeping them off the first screen.
+let receiverPromise: Promise<(msg: unknown) => void> | null = null;
+let requestChain: Promise<void> = Promise.resolve();
+function loadDevicePrefReceiver(): Promise<(msg: unknown) => void> {
+  if (!receiverPromise) {
+    receiverPromise = import("./lib/settings/device-prefs-runtime")
+      .then((mod) => mod.receiveDevicePref)
+      .catch((err) => {
+        receiverPromise = null;
+        throw err;
+      });
+  }
+  return receiverPromise;
+}
 
 const supportsDevicePrefs = () => appSocketReady() && getState().features.includes(DEVICE_PREFS_FEATURE);
 onHubEvent("device_pref_request", (msg) => {
-  if (supportsDevicePrefs()) receiveDevicePref(msg);
+  if (!supportsDevicePrefs()) return;
+  requestChain = requestChain
+    .then(() => loadDevicePrefReceiver())
+    .then((receive) => {
+      if (supportsDevicePrefs()) receive(msg);
+    })
+    .catch(() => {
+      // If loading the lazy receiver chunk fails (e.g. stale asset), leave the hub to report unconfirmed.
+    });
 });
 function offerDevicePrefs() {
   if (!supportsDevicePrefs()) return;

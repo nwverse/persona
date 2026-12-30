@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	dc "github.com/nwverse/persona/server/internal/assistant/dispatch/dispatchcontrol"
 	"maps"
 	"net/http"
 	"net/http/httptest"
@@ -20,10 +21,17 @@ import (
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/autonomy"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/managedworkspace"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
+	"github.com/nwverse/persona/server/internal/assistant/settings/savedtest"
+	"github.com/nwverse/persona/server/internal/assistant/settings/timezone"
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance/acceptancetest"
+	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
+	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
@@ -40,6 +48,18 @@ import (
 // Test helpers of the task tests that tests in other files also use. A testkit_*_test.go file
 // holds helpers only (no Test, Benchmark, Fuzz or Example functions) and carries no shard
 // build tag, so every shard build of this package compiles it.
+
+// waitSignal blocks until ch is closed or fails the test after a bounded deadline, without fixed sleeps.
+func waitSignal(t *testing.T, ch <-chan struct{}, what string) {
+	t.Helper()
+	timeout := time.NewTimer(5 * time.Second)
+	defer timeout.Stop()
+	select {
+	case <-ch:
+	case <-timeout.C:
+		t.Fatalf("timed out waiting for %s", what)
+	}
+}
 
 const (
 	delegateAnswer = "answer" // the assistant answers for the user
@@ -241,9 +261,9 @@ func newDispatchPolicyHarnessOn(t *testing.T, st Store) *dispatchPolicyHarness {
 	return d
 }
 
-func (d *dispatchPolicyHarness) putPolicy(t *testing.T, p *DispatchPolicy) {
+func (d *dispatchPolicyHarness) putPolicy(t *testing.T, policy string) {
 	t.Helper()
-	setSettings(t, d.s, func(v *Settings) { v.DispatchPolicy = p })
+	setSettings(t, d.s, func(v *Settings) { v.DispatchPolicy.Save(savedtest.From[dc.Policy](policy)) })
 }
 
 func (d *dispatchPolicyHarness) tool(t *testing.T, session, name string, args string) proto.ToolResult {
@@ -262,7 +282,7 @@ func newDispatchService(t *testing.T, on bool) (*Service, *fakeHub, *memStore) {
 	f := newFakeHub()
 	f.sessions["mac"] = []proto.Session{{SessionID: "caller-0001", Title: "fix the build", Status: proto.StatusWorking, Cwd: "/code/app"}}
 	f.sessions["box"] = nil
-	f.settings = &Settings{Timezone: "UTC"}
+	f.settings = &Settings{Zone: timezone.Named("UTC")}
 	if on {
 		f.hello.Agents.Dispatch.Enabled = &on
 	}
@@ -300,9 +320,9 @@ func toolListed(tools []proto.Tool, name string) bool {
 	return false
 }
 
-// withOptIn is the switched-off list ReadModuleSwitch returns for disabled on a switch that enables nothing.
+// withOptIn is the switched-off list ReadModuleSwitch returns for disabled on a switch that enables nothing (#39824).
 func withOptIn(disabled ...string) []string {
-	return append(slices.Clone(disabled), modapi.OptInModules()...)
+	return append(slices.Clone(disabled), slices.DeleteFunc(append([]string{"external-review"}, modapi.OptInModules()...), func(id string) bool { return slices.Contains(disabled, id) })...)
 }
 
 const testChannel = `{"base_url":"https://gw.example.com","api_key":"` + fakeKey + `",
@@ -452,7 +472,7 @@ func newSpawnHarness(t *testing.T) *spawnHarness {
 func newSpawnHarnessOn(t *testing.T, st Store) *spawnHarness {
 	t.Helper()
 	h := &spawnHarness{f: newFakeHub().withMachine()}
-	h.f.settings = &Settings{MachineID: "server", Timezone: "Asia/Shanghai"}
+	h.f.settings = &Settings{MachineID: "server", Zone: timezone.Named("Asia/Shanghai")}
 	h.s = withSettings(t, h.f, New(Options{Hub: h.f, Store: func() Store { return st }, Logf: func(format string, args ...any) {
 		h.mu.Lock()
 		h.logs = append(h.logs, fmt.Sprintf(format, args...))
@@ -612,7 +632,7 @@ func snapshotStatesForTest(s *Service, ctx context.Context) map[string]struct{ S
 	return out
 }
 
-func startEstimateTask(t *testing.T, st Store, over map[string]any) (*Service, *fakeHub, Todo, TaskBrief) {
+func startEstimateTask(t *testing.T, st Store, over map[string]any) (*Service, *fakeHub, Todo, briefs.TaskBrief) {
 	t.Helper()
 	s, f, _ := briefServiceOn(t, st, "please fix the login crash before Friday")
 	if got, isErr := tool(t, s, "task_plan", briefTask(over)); isErr {
@@ -620,7 +640,7 @@ func startEstimateTask(t *testing.T, st Store, over map[string]any) (*Service, *
 	}
 	waitFor(t, "the agent", func() bool { return len(onlyTodo(s).Agents) == 1 })
 	todo := onlyTodo(s)
-	brief, ok := s.briefOfTodo(todo.ID)
+	brief, ok := s.tbriefs.OfTodo(s, todo.ID)
 	if !ok {
 		t.Fatal("the started task has no brief")
 	}
@@ -970,24 +990,7 @@ func busyHealthy(d *resourceDevs) {
 // admissionHubOn is admissionHub with a real database, for the SQL-only queue-selection cases.
 func admissionHubOn(t *testing.T, st *db.DB) (*Service, *fakeHub, *resourceDevs) {
 	t.Helper()
-	f := newFakeHub().withMachine()
-	f.devices = []Device{
-		{ID: "busy", Name: "Busy", Home: "/home/me", Online: true, Reachable: true},
-		{ID: "idle", Name: "Idle", Home: "/home/me", Online: true, Reachable: true},
-	}
-	f.sessions["busy"], f.sessions["idle"] = nil, nil
-	f.launcherList = []proto.Launcher{{Name: "work"}}
-	s := newServiceOn(t, f, st)
-	d := &resourceDevs{fleetDevs: newFleetDevs(), machines: map[string]*proto.Machine{}, samples: map[string]*proto.MetricSample{}, versions: map[string]*bool{}}
-	d.add("busy", "Busy")
-	d.add("idle", "Idle")
-	s.devs = d
-	on := true
-	s.admission.cached = &AdmissionSettings{Enabled: &on}
-	s.admission.at = time.Now()
-	s.admission.machineClaims = map[string]int{}
-	s.admission.directionClaims = map[string]int{}
-	return s, f, d
+	return admissionFixture(t, st, []proto.Launcher{{Name: "work"}})
 }
 
 // timeOutQueue makes task 0's queue record overdue and past the queue bounds, then sweeps it.
@@ -1023,7 +1026,7 @@ func queuedCard(t *testing.T, s *Service, planID string) TaskCard {
 	if err != nil {
 		t.Fatal(err)
 	}
-	items := []FeedItem{{ID: "plan", Kind: feedPlan, Ref: planID, At: time.Now()}}
+	items := []assistantwire.FeedItem{{ID: "plan", Kind: feedPlan, Ref: planID, At: time.Now()}}
 	cards, err := s.taskCards(context.Background(), items, map[string]*TaskPlan{planID: loaded})
 	if err != nil || len(cards) != 1 {
 		t.Fatalf("cards %+v, %v", cards, err)
@@ -1156,17 +1159,12 @@ func newDecisionAnswerServiceOn(t *testing.T, st Store) (*Service, *fakeHub, Tod
 	return s, f, onlyTodo(s)
 }
 
-func assertAnswerDismissal(t *testing.T, s *Service, st Store, id string, want taskReviewDismissal) {
+// assertAnswerDismissal: the store has want of task id, and the service reads it so.
+func assertAnswerDismissal(t *testing.T, s *Service, id string, want acceptancetest.Dismissal) {
 	t.Helper()
-	s.reviewDismissals.mu.Lock()
-	got := s.reviewDismissals.byTodo[id]
-	s.reviewDismissals.mu.Unlock()
-	var saved map[string]taskReviewDismissal
-	if _, err := st.Setting(context.Background(), taskReviewDismissalsKey, &saved); err != nil {
-		t.Fatal(err)
-	}
-	if got != want || saved[id] != want {
-		t.Fatalf("dismissal changed: memory %+v, stored %+v; want %+v", got, saved[id], want)
+	hidden, err := s.dismissals.Dismissed(context.Background(), id, &want.DecisionReview)
+	if saved := acceptancetest.StoredDismissal(t, s.store(), id); err != nil || saved != want || hidden == want.Undone {
+		t.Fatalf("dismissal changed: hidden %v (%v), stored %+v; want %+v", hidden, err, saved, want)
 	}
 }
 
@@ -1178,10 +1176,9 @@ func dismissalEnv(t *testing.T, st Store, at time.Time, ask bool) *todoEnv {
 		State: reviewNeedsUser, Reviews: []TaskReview{{At: at, Verdict: reviewNeedsUser, Note: "Original explanation"}},
 	}}}
 	if ask {
-		e.s.accept.loaded = true
-		e.s.accept.asks = map[string]*acceptAsk{"task": {AskedAt: at.Add(time.Second), Conclusion: true, Outcome: outcomeDecide,
+		acceptancetest.PutAll(e.s.accept, map[string]*acceptance.Ask{"task": {AskedAt: at.Add(time.Second), Conclusion: true, Outcome: acceptance.OutcomeDecide,
 			Reason: "Which option?", Recommend: "Option A", Options: []DecisionOption{{Label: "Option A"}, {Label: "Option B"}},
-			Deadline: at.Add(-time.Minute), Reversible: true}}
+			Deadline: at.Add(-time.Minute), Reversible: true}})
 	}
 	return e
 }
@@ -1191,10 +1188,10 @@ func dismissalBody(at time.Time, receipt string) string {
 	return string(b)
 }
 
-func dismissReview(t *testing.T, e *todoEnv, at time.Time) decisionReview {
+func dismissReview(t *testing.T, e *todoEnv, at time.Time) projection.DecisionReview {
 	t.Helper()
 	w := e.must("POST", "/api/v1/todos/task/decision-dismiss", dismissalBody(at, ""))
-	var state decisionReview
+	var state projection.DecisionReview
 	if err := json.Unmarshal(w.Body.Bytes(), &state); err != nil || state.DismissalID == "" || !state.ReviewAt.Equal(at) {
 		t.Fatalf("dismissal receipt: %s (%v)", w.Body, err)
 	}
@@ -1227,7 +1224,7 @@ func agePendingReview(t *testing.T, s *Service, id string) {
 }
 
 func briefLogLen(s *Service, id string) int {
-	brief, ok := s.briefOfTodo(id)
+	brief, ok := s.tbriefs.OfTodo(s, id)
 	if !ok {
 		return 0
 	}
@@ -1447,7 +1444,7 @@ func stillTurns(t *testing.T, what string, want turnCounts, s *Service, todo str
 // in it. The fake model's server starts outside (its accept loop would hold the clock); each call closes its connection.
 func turnBubble(t *testing.T, fn func(t *testing.T, s *Service, f *fakeHub, todo Todo)) {
 	f := newFakeHub()
-	f.sessions["box"], f.settings = nil, &Settings{Timezone: "Asia/Shanghai"}
+	f.sessions["box"], f.settings = nil, &Settings{Zone: timezone.Named("Asia/Shanghai")}
 	f.fakeModel(t)
 	f.hello.Models.AI.Headers = map[string]string{"Connection": "close"} // a custom header: model errors here read "close" as "***"
 	synctest.Test(t, func(t *testing.T) {
@@ -2071,11 +2068,9 @@ type containerTestHarness struct {
 	startCalls   int
 	lastPrepare  taskworkspace.Request
 	lastStart    struct {
-		cwd         string
-		host        string
-		prompt      string
-		workspace   taskworkspace.Request
-		workspaceID string
+		cwd, host, prompt string
+		workspace         taskworkspace.Request
+		workspaceID, opID string
 	}
 	physical map[string]*taskworkspace.Record
 	failNext error
@@ -2191,6 +2186,7 @@ func workspaceTestHarnessOn(st workspaceFixtureStore, s *Service, f *fakeHub) *c
 				Host        string                `json:"host"`
 				Prompt      string                `json:"prompt"`
 				WorkspaceID string                `json:"workspace_id"`
+				OpID        string                `json:"op_id"`
 				Workspace   taskworkspace.Request `json:"backend_workspace"`
 			}
 			if err := json.Unmarshal(raw, &in); err != nil {
@@ -2198,11 +2194,9 @@ func workspaceTestHarnessOn(st workspaceFixtureStore, s *Service, f *fakeHub) *c
 			}
 			h.mu.Lock()
 			h.startCalls++
-			h.lastStart.cwd = in.Cwd
-			h.lastStart.host = in.Host
-			h.lastStart.prompt = in.Prompt
+			h.lastStart.cwd, h.lastStart.host, h.lastStart.prompt = in.Cwd, in.Host, in.Prompt
 			h.lastStart.workspace = in.Workspace
-			h.lastStart.workspaceID = in.WorkspaceID
+			h.lastStart.workspaceID, h.lastStart.opID = in.WorkspaceID, in.OpID
 			fail := h.failNext
 			h.failNext = nil
 			sid := fmt.Sprintf("sess_container_%d", h.startCalls)
@@ -2238,7 +2232,7 @@ func statRequestPath(t *testing.T, raw json.RawMessage) string {
 	return in.Paths[0]
 }
 
-func dispatchedCardPlan(t *testing.T, item FeedItem) *TaskPlan {
+func dispatchedCardPlan(t *testing.T, item assistantwire.FeedItem) *TaskPlan {
 	t.Helper()
 	var body struct{ Plan *TaskPlan }
 	if err := json.Unmarshal(item.Body, &body); err != nil || body.Plan == nil {
@@ -2270,7 +2264,7 @@ func existingInboxCall(t *testing.T, s *Service, name string, args map[string]an
 func assertExistingInboxLink(t *testing.T, s *Service, id string, todo Todo) {
 	t.Helper()
 	raw, ok := s.InboxItemJSON(t.Context(), id)
-	var item InboxItem
+	var item record.InboxItem
 	if !ok || json.Unmarshal(raw, &item) != nil {
 		t.Fatal("Inbox detail is unavailable", string(raw))
 	}
@@ -2279,27 +2273,27 @@ func assertExistingInboxLink(t *testing.T, s *Service, id string, todo Todo) {
 	}
 	agentLinks := 0
 	for _, entry := range item.Chain {
-		if entry.Kind == ChainAgent && inboxChainSession(entry, todo.Agents[0].MachineID, todo.Agents[0].SessionID) {
+		if entry.Kind == ChainAgent && entry.LinksTo(todo.Agents[0].MachineID, todo.Agents[0].SessionID) {
 			agentLinks++
 		}
 	}
-	if agentLinks != 1 || !item.open() {
+	if agentLinks != 1 || !item.Open() {
 		t.Fatalf("Inbox detail needs exactly one live Agent link and must remain open: %d, %+v", agentLinks, item)
 	}
 }
 
-func taskInboxItem(t *testing.T, s *Service, id, machine, conversation string) *InboxItem {
+func taskInboxItem(t *testing.T, s *Service, id, machine, conversation string) *record.InboxItem {
 	t.Helper()
 	ctx := context.Background()
 	if err := s.inboxReady(ctx); err != nil {
 		t.Fatal(err)
 	}
-	it := &InboxItem{ID: id, Source: "example", Kind: KindDM, Title: "Investigate a report", Tier: TierAction, Last: "1"}
-	s.inbox.mu.Lock()
-	s.inbox.items[id] = it
+	it := &record.InboxItem{ID: id, Source: "example", Kind: KindDM, Title: "Investigate a report", Tier: record.TierAction, Last: "1"}
+	s.inbox.Hold()
+	s.inbox.look().Items()[id] = it
 	s.inbox.noteHandoff(it, SessionRef{MachineID: machine, SessionID: conversation}, namedClientID(id), time.Now())
-	s.inbox.mu.Unlock()
-	if s.saveInbox(ctx, []*InboxItem{it})[id] {
+	s.inbox.Release()
+	if s.inbox.Save(ctx, []*record.InboxItem{it})[id] {
 		t.Fatal("save handed item")
 	}
 	return it
@@ -2529,7 +2523,7 @@ type receiptHooks struct {
 	beforeCall func(DeviceCall) // only a test that must distinguish the node from the main conversation's relay reads
 	after      func(read int)
 	afterCall  func(DeviceCall)
-	receipt    func(FeedItem)
+	receipt    func(assistantwire.FeedItem)
 }
 
 func (f *fakeHub) hookReads(h receiptHooks) {
@@ -2581,7 +2575,7 @@ func fleetTaskTest(t *testing.T, ft *fleetTest) *fleetTest {
 	ft.d.add("box", "box")
 	ft.d.add("server", "server")
 	ft.f.sessions["box"], ft.f.sessions["server"] = nil, nil
-	ft.f.settings = &Settings{Timezone: "Asia/Shanghai"}
+	ft.f.settings = &Settings{Zone: timezone.Named("Asia/Shanghai")}
 	withSettings(t, ft.f, ft.s)
 	shortSupervise(t, ft.s)
 	ft.f.hello.Assistant.MachineID = "server"
@@ -2727,17 +2721,15 @@ func stoppedTaskOnGate(t *testing.T) (*Service, *successorGateHub, Todo) {
 	old := quietNoticeDelay
 	quietNoticeDelay = 30 * time.Millisecond
 	t.Cleanup(func() { quietNoticeDelay = old })
-	reachA, reachB, reachM := agentReachAttempts, agentReachBackoff, agentReachMax
-	agentReachAttempts, agentReachBackoff, agentReachMax = 2, time.Millisecond, 200*time.Millisecond
-	t.Cleanup(func() { agentReachAttempts, agentReachBackoff, agentReachMax = reachA, reachB, reachM })
 	f := newFakeHub()
 	f.sessions["box"] = nil
-	f.settings = &Settings{Timezone: "Asia/Shanghai"}
+	f.settings = &Settings{Zone: timezone.Named("Asia/Shanghai")}
 	// No fake model server: its listener would never count as durably blocked in the test's bubble, and nothing here
 	// asks a model.
 	f.ownModels = true
 	h := &successorGateHub{Hub: f, arrived: make(chan struct{}, 4), gate: make(chan struct{})}
 	s := withSettings(t, f, New(Options{Hub: h, Logf: testLogf(t)}))
+	shortAgentReach(s)
 	t.Cleanup(s.stopQuietTimers)
 	shortSupervise(t, s)
 	f.hello.Assistant.MachineID = "server"
@@ -2838,7 +2830,7 @@ func seedVerifiedOwnerTurn(t testing.TB, s *Service, f *fakeHub, machine, sessio
 	f.mu.Lock()
 	f.sentItems[session][0].ID = msgID
 	f.mu.Unlock()
-	s.originSet(context.Background(), firstNonEmpty(machine, "server"), session, OriginUser, "", "")
+	s.originSet(context.Background(), firstNonEmpty(machine, "server"), session, "", "", "") // the user's own
 	s.humanSent.note(session, msgID, words)
 }
 
@@ -2859,7 +2851,7 @@ func newTaskServiceWithOpts(t testing.TB, st Store, opts Options) (*Service, *fa
 	t.Helper()
 	f := newFakeHub()
 	f.sessions["box"] = nil
-	f.settings = &Settings{Timezone: "Asia/Shanghai"}
+	f.settings = &Settings{Zone: timezone.Named("Asia/Shanghai")}
 	return newServiceOnOpts(t, f, st, opts), f
 }
 

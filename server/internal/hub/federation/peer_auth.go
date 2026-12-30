@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 	"strings"
 	"time"
 
@@ -29,7 +30,7 @@ func (h *peer) meshCall(ctx context.Context, to, method string, params any, out 
 	}
 	self := h.hubID()
 	if to == self {
-		res, err := h.meshLocalCall(ctx, self, method, raw)
+		res, err := h.meshLocalCall(ctx, self, self, method, raw)
 		if err != nil || out == nil {
 			return err
 		}
@@ -40,7 +41,7 @@ func (h *peer) meshCall(ctx context.Context, to, method string, params any, out 
 		return json.Unmarshal(b, out)
 	}
 	l := h.nextLink(to)
-	if l == nil {
+	if l == nil || l.RPC == nil {
 		return errHubUnreachable
 	}
 	return relayCall(ctx, l.RPC, meshRelayReq{To: to, From: self, TTL: meshTTL, Method: method, Params: raw}, out)
@@ -66,22 +67,42 @@ func (h *peer) meshRelay(ctx context.Context, from *peerLink, req meshRelayReq) 
 	if req.TTL < 1 || req.TTL > meshTTL {
 		return nil, errors.New("mesh: invalid hop budget")
 	}
+	directFrom := ""
+	if from != nil {
+		directFrom = from.HubID
+	}
+	checkCaller := func() error {
+		if req.From == "" || req.From == h.hubID() {
+			return errors.New("mesh: invalid caller")
+		}
+		if req.TTL == meshTTL && (directFrom == "" || req.From != directFrom) {
+			return errors.New("mesh: caller does not match authenticated peer link")
+		}
+		return nil
+	}
 	if req.To == h.hubID() {
-		return h.meshLocalCall(ctx, req.From, req.Method, req.Params)
+		if err := checkCaller(); err != nil {
+			return nil, err
+		}
+		return h.meshLocalCall(ctx, req.From, directFrom, req.Method, req.Params)
 	}
 	if req.TTL <= 1 {
 		return nil, errors.New("mesh: too many hops")
 	}
 	l := h.nextLink(req.To)
-	if l == nil || from != nil && l.HubID == from.HubID {
+	if l == nil || l.RPC == nil || from != nil && l.HubID == from.HubID {
 		return nil, errHubUnreachable
+	}
+	if err := checkCaller(); err != nil {
+		return nil, err
 	}
 	req.TTL--
 	return buswire.Call(ctx, l.RPC, peerRelayMethod, req)
 }
 
-// meshLocalCall is what another hub may ask this one.
-func (h *peer) meshLocalCall(ctx context.Context, from, method string, params json.RawMessage) (any, error) {
+// meshLocalCall is what another hub may ask this one. directFrom is the authenticated peer link hub ID
+// that delivered the call directly (empty when unknown), preventing multi-hop req.From forgery on privileged calls.
+func (h *peer) meshLocalCall(ctx context.Context, from, directFrom, method string, params json.RawMessage) (any, error) {
 	switch method {
 	case "pair.code", "creds.import":
 		if !h.isCenter() {
@@ -95,17 +116,45 @@ func (h *peer) meshLocalCall(ctx context.Context, from, method string, params js
 		}
 	case "creds.revoked":
 	case machineremove.Method:
-		return h.MachineRemove(ctx, from, params)
+		if directFrom == "" || directFrom != from {
+			return nil, errors.New("only a direct authenticated center link may remove computers")
+		}
+		return h.MachineRemove(ctx, directFrom, params)
+	case machineremove.RevokeMethod:
+		if directFrom == "" || directFrom != from {
+			return nil, errors.New("only a direct authenticated center link may revoke computers")
+		}
+		return h.MachineRevoke(ctx, directFrom, params)
+	case machineremove.UnrevokeMethod:
+		if directFrom == "" || directFrom != from {
+			return nil, errors.New("only a direct authenticated center link may unrevoke computers")
+		}
+		return h.MachineUnrevoke(ctx, directFrom, params)
 	case meshMethodArtifactsBus:
-		return h.MeshHandleArtifactsBus(ctx, from, params)
+		if directFrom == "" || directFrom != from {
+			return nil, errors.New("only a direct authenticated member link may relay web publishing requests")
+		}
+		return h.MeshHandleArtifactsBus(ctx, directFrom, params)
 	case meshMethodArtifactsCardRaise:
-		return h.MeshHandleArtifactsCardRaise(ctx, from, params)
+		if directFrom == "" || directFrom != from {
+			return nil, errors.New("only a direct authenticated member link may raise web publishing confirmation cards")
+		}
+		return h.MeshHandleArtifactsCardRaise(ctx, directFrom, params)
 	case meshMethodArtifactsCardResolve:
-		return h.MeshHandleArtifactsCardResolve(ctx, from, params)
+		if directFrom == "" || directFrom != from {
+			return nil, errors.New("only a direct authenticated member link may resolve web publishing confirmation cards")
+		}
+		return h.MeshHandleArtifactsCardResolve(ctx, directFrom, params)
 	case meshMethodArtifactsDraftSettled:
-		return h.MeshHandleArtifactsDraftSettled(ctx, from, params)
+		if directFrom == "" || directFrom != from {
+			return nil, errors.New("only a direct authenticated center link may settle web publishing drafts")
+		}
+		return h.MeshHandleArtifactsDraftSettled(ctx, directFrom, params)
 	case meshMethodArtifactsStateSettled:
-		return h.MeshHandleArtifactsStateSettled(ctx, from, params)
+		if directFrom == "" || directFrom != from {
+			return nil, errors.New("only a direct authenticated center link may settle web publishing state")
+		}
+		return h.MeshHandleArtifactsStateSettled(ctx, directFrom, params)
 	default:
 		return nil, errors.New("unknown mesh call " + method)
 	}
@@ -148,7 +197,7 @@ func (h *peer) meshLocalCall(ctx context.Context, from, method string, params js
 	if err != nil {
 		return nil, err
 	}
-	h.revokePeerAuth(keep)
+	h.revokeIdentities(keep)
 	for _, id := range ids {
 		h.revoked(id)
 	}
@@ -164,23 +213,38 @@ func (h *peer) sendRevocations(to []string) {
 	if cs == nil || len(to) == 0 {
 		return
 	}
+	h.mu.Lock()
+	parent := h.ctx
+	h.mu.Unlock()
+	if parent == nil {
+		parent = context.Background()
+	}
+	if parent.Err() != nil {
+		return
+	}
+	targets := slices.Clone(to)
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		ctx, cancel := context.WithTimeout(parent, 10*time.Second)
 		list, err := cs.RevokedAppTokens(ctx)
 		cancel()
 		if err != nil {
-			h.logf("mesh: the revoked credentials: %v", err)
+			if parent.Err() == nil {
+				h.logf("mesh: the revoked credentials: %v", err)
+			}
 			return
 		}
 		if len(list) == 0 {
 			return
 		}
-		for _, id := range to {
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		for _, id := range targets {
+			if parent.Err() != nil {
+				return
+			}
+			ctx, cancel := context.WithTimeout(parent, 10*time.Second)
 			err := h.meshCall(ctx, id, "creds.revoked", map[string]any{"tokens": list}, nil)
 			cancel()
 			// A hub from before this cannot take it until it is updated.
-			if err != nil && !errors.Is(err, errHubUnreachable) && !strings.Contains(err.Error(), "unknown mesh call") {
+			if err != nil && parent.Err() == nil && !errors.Is(err, errHubUnreachable) && !strings.Contains(err.Error(), "unknown mesh call") {
 				h.logf("mesh: tell %s about the revoked credentials: %v", h.hubLabel(id), err)
 			}
 		}
@@ -189,10 +253,9 @@ func (h *peer) sendRevocations(to []string) {
 
 // recordOf is the newest record of a hub (nil when none is held).
 func (h *peer) recordOf(id string) *Record {
-	ms := h.Mesh
-	ms.Mu.Lock()
-	defer ms.Mu.Unlock()
-	return (*ms.Records)[id]
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.records[id]
 }
 
 // The durable delete and revocation identify a single pairing generation.

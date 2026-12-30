@@ -26,13 +26,13 @@ struct InboxEventMarkLine: View {
                 Text("AI is preparing a suggestion").font(Theme.Font.labelStrong).foregroundStyle(Theme.ai).lineLimit(1)
             }
         case .working(let word):
-            (Text(Image(systemName: Theme.Icon.inProgress)) + Text(" " + word))
+            (Text(Theme.Icon.image(Theme.Icon.inProgress)) + Text(" " + word))
                 .font(Theme.Font.label).foregroundStyle(.secondary).lineLimit(1)
         case .suggestion(let kind, let line, let symbol):
-            (Text(Image(systemName: symbol)) + Text(" " + kind).fontWeight(.semibold) + Text("  " + line).foregroundStyle(.secondary))
+            (Text(Theme.Icon.image(symbol)) + Text(" " + kind).fontWeight(.semibold) + Text("  " + line).foregroundStyle(.secondary))
                 .font(Theme.Font.label).foregroundStyle(Theme.ai).lineLimit(1)
         case .failed(let words):
-            (Text(Image(systemName: Theme.Icon.error)) + Text(" " + words))
+            (Text(Theme.Icon.image(Theme.Icon.error)) + Text(" " + words))
                 .font(Theme.Font.label).foregroundStyle(Theme.danger).lineLimit(1)
         }
     }
@@ -41,7 +41,7 @@ struct InboxEventMarkLine: View {
 /// The small spinner of the inbox's rows, in the current style.
 struct InboxSpinner: View {
     var body: some View {
-        if AppStyle.current.usesBeautifulUI { BUISpinner(size: Theme.Size.dotXL) } else { ProgressView().controlSize(.mini) }
+        ThemedMiniSpinner()
     }
 }
 
@@ -153,7 +153,7 @@ struct InboxEventBlocks: View {
         if let text = item.markdownBody {
             InboxMarkdownBody(id: item.key, text: text)
         } else if let s = item.summary, !s.isEmpty {
-            (Text(Image(systemName: Theme.Icon.ai)).foregroundStyle(Theme.ai) + Text(" " + s))
+            (Text(Theme.Icon.image(Theme.Icon.ai)).foregroundStyle(Theme.ai) + Text(" " + s))
                 .font(Theme.Font.secondary)
                 .lookUpWords(plain: "\u{FFFC} " + s) // the mark is one attachment character
                 .lineHeight(.secondary)
@@ -589,11 +589,7 @@ struct InboxSuggestionButton: View {
             }
             .frame(maxWidth: fill ? .infinity : nil)
         }
-        if AppStyle.current.usesBeautifulUI {
-            button.buttonStyle(.bui(prominent ? .accent : .secondary))
-        } else {
-            button.themedButton(prominent: prominent)
-        }
+        button.buiActionButton(prominent: prominent)
     }
 }
 
@@ -635,7 +631,7 @@ struct InboxSuggestionEditor: View {
         NavigationStack {
             VStack(spacing: 0) {
                 if let note = suggestion.note, !note.isEmpty {
-                    (Text(Image(systemName: Theme.Icon.ai)).foregroundStyle(Theme.ai) + Text(" " + note))
+                    (Text(Theme.Icon.image(Theme.Icon.ai)).foregroundStyle(Theme.ai) + Text(" " + note))
                         .font(Theme.Font.caption).foregroundStyle(.secondary).lineLimit(4)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(.horizontal, Theme.Space.l)
@@ -768,7 +764,7 @@ struct InboxMarkdownBody: View {
 
     var body: some View {
         LineFold(lines: Self.foldedLines, id: "inbox-body-" + id) {
-            Markdown(MarkdownMemo.content(text))
+            Markdown(MarkdownMemo.lines(text))
                 .markdownSoftBreakMode(.lineBreak)
                 .markdownTheme(.persona)
                 .readingContent()
@@ -1200,6 +1196,16 @@ struct InboxEventPage: View {
             VStack(alignment: .leading, spacing: Theme.Space.l) {
                 header
                 InboxEventBlocks(item: item, model: suggestion, showsSummary: true, showsConversation: true, edit: { editing = true })
+                if item.doc == nil, item.connector == nil, item.moment == nil, item.larkConversation == nil,
+                   let mail = item.mailSummary {
+                    VStack(alignment: .leading, spacing: Theme.Space.s) {
+                        InboxBlockTitle(title: String(localized: "Original Email"))
+                        MailReaderView(item: item, summary: mail, accounts: accounts, embedded: true)
+                            .card(padding: Theme.Space.l)
+                    }
+                    .accessibilityElement(children: .contain)
+                    .accessibilityIdentifier("inbox.mail.inline")
+                }
                 InboxLineSection(tree: line)
             }
             .padding(.horizontal, Theme.Space.page)

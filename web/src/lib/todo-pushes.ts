@@ -12,6 +12,19 @@ type Hooks = [
   inFront: () => boolean,
   request: typeof api,
   refreshDetails: () => void,
+  /**
+   * Revision endpoint for the active backbone. The strict domain backbone uses `GET /tasks/revision`
+   * (`X-Persona-Tasks-Revision`); an N-1 legacy hub keeps `GET /todos/revision`. Defaults to the canonical route.
+   */
+  revisionPath?: () => string,
+  /**
+   * Whether the revision validator covers the whole merged list. The legacy `/todos/revision` does; the strict
+   * `/tasks/revision` covers only the Core snapshot, so a 304 there must still take the coarse merged refresh
+   * (which re-reads the personal domain). Defaults to true (legacy behavior).
+   */
+  revisionCoversWholeList?: () => boolean,
+  /** Optional jittered backoff cooldown (ms) after recent timeout or transient list failures. */
+  backoffMs?: () => number,
 ];
 
 const TODO_PUSH_SETTLE = 200;
@@ -34,12 +47,14 @@ async function refreshPushedTodos(epoch: number) {
   }
   let status = 0;
   try {
-    await h[3]("/todos/revision", {
+    await h[3](h[5] ? h[5]() : "/tasks/revision", {
       headers: { "If-None-Match": revision },
       onResponse: (_headers, code) => { status = code; },
     });
     if (epoch !== pushedEpoch) return;
-    if (status === 304) {
+    // A Core 304 says nothing about personal items. The merged refresh below already invalidates
+    // open details, so only notify them here when the revision lets us skip the list entirely.
+    if (status === 304 && h[6]?.() !== false) {
       h[4]();
       return;
     }
@@ -85,7 +100,7 @@ function run() {
       pushedHidden = false;
       run();
     });
-  }, Math.max(TODO_PUSH_SETTLE, lastPushedRead + TODO_PUSH_MIN_GAP - Date.now()));
+  }, Math.max(TODO_PUSH_SETTLE, lastPushedRead + TODO_PUSH_MIN_GAP - Date.now(), h[7]?.() ?? 0));
 }
 
 export function push(h: Hooks) {

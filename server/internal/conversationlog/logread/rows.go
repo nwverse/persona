@@ -34,6 +34,7 @@ func scanStored(row pgx.Row) (storedItem, error) {
 func (s storedItem) decode() (logwire.Item, error) {
 	row := logwire.Item{Complete: s.Complete, SourceBytes: s.SourceBytes}
 	err := json.Unmarshal(s.Payload, &row.Item)
+	row.Item.MemoryInjections = nil
 	return row, err
 }
 
@@ -47,7 +48,10 @@ func ScanItem(rows pgx.Row) (logwire.Item, error) {
 }
 
 func (items StoredItems) Decode(ctx context.Context) ([]logwire.Item, error) {
-	var out []logwire.Item
+	if len(items) == 0 {
+		return nil, ctx.Err()
+	}
+	out := make([]logwire.Item, 0, len(items))
 	for i, s := range items {
 		if err := ctx.Err(); err != nil {
 			return nil, err

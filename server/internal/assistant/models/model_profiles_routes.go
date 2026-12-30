@@ -15,6 +15,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/requestrole"
+	"github.com/nwverse/persona/server/internal/assistant/settings/rolefield"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -429,9 +430,7 @@ func mergeTierInput(was, in map[string]ModelTier, fieldsSent map[string]map[stri
 			if _, sent := fieldsSent[name]["candidate_policy"]; !sent {
 				t.CandidatePolicy = old.CandidatePolicy
 			}
-			if _, sent := fieldsSent[name]["delegation_mode"]; !sent {
-				t.DelegationMode = old.DelegationMode
-			}
+			rolefield.RestorePairMap(&t.DelegationMode, old.DelegationMode, fieldsSent[name], "delegation_mode", &t.BriefingStyle, old.BriefingStyle, fieldsSent[name], "briefing_style")
 			if _, sent := fieldsSent[name]["readonly"]; !sent {
 				t.Readonly = old.Readonly
 			}
@@ -567,6 +566,10 @@ func (c *Component) ModelProfileRoutes() {
 			return
 		}
 		ctx := r.Context()
+		if in.Capture && in.PinResolved {
+			// Pinning resolves the launcher's local CLI default, so the save may read it from the computer.
+			ctx = withLocalDefaultProbe(ctx)
+		}
 		_, err := c.SaveModelProfile(ctx, in.Revision, r.PathValue("id"), RequestActor(r), func(p *ModelProfile, exists bool) error {
 			p.Name, p.Description = in.Name, in.Description
 			if !in.Capture {

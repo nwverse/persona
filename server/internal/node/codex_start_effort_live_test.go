@@ -1,4 +1,4 @@
-//go:build !windows
+//go:build !windows && (!node_shard || node_codex)
 
 package node
 
@@ -130,12 +130,12 @@ trust_level = "trusted"
 
 	t.Run("reproduce zero-turn resume", func(t *testing.T) {
 		var reply struct{ Thread remoteThreadData }
-		if err := c.wire.call(ctx, "thread/start", map[string]any{"cwd": cwd, "config": map[string]any{"model_reasoning_effort": "high"}}, &reply); err != nil {
+		if err := c.wire.Call(ctx, "thread/start", map[string]any{"cwd": cwd, "config": map[string]any{"model_reasoning_effort": "high"}}, &reply); err != nil {
 			t.Fatal(err)
 		}
 		thread := &codexPreparedThread{server: c, raw: reply.Thread.ID, path: reply.Thread.Path}
 		t.Cleanup(thread.discard)
-		if err := c.wire.call(ctx, "thread/settings/update", map[string]any{"threadId": thread.raw, "effort": "high"}, nil); err != nil {
+		if err := c.wire.Call(ctx, "thread/settings/update", map[string]any{"threadId": thread.raw, "effort": "high"}, nil); err != nil {
 			t.Fatal(err)
 		}
 		if codexRolloutExists(reply.Thread.Path) {
@@ -145,14 +145,14 @@ trust_level = "trusted"
 	})
 
 	t.Run("unsupported effort", func(t *testing.T) {
-		thread, err := n.prepareCodexEffort(ctx, nil, cli, cwd, modelExecution{Model: "gpt-5.5", Effort: "max"})
+		thread, err := n.prepareCodexEffort(ctx, nil, cli, cwd, modelExecution{Model: "gpt-5.5", Effort: "max"}, "")
 		if thread != nil || err == nil || !strings.Contains(err.Error(), `does not support effort "max"`) {
 			t.Fatalf("want a model capability refusal, got %v", err)
 		}
 	})
 
 	t.Run("without explicit effort", func(t *testing.T) {
-		thread, err := n.prepareCodexEffort(ctx, nil, append(cli, "--yolo"), cwd, modelExecution{})
+		thread, err := n.prepareCodexEffort(ctx, nil, append(cli, "--yolo"), cwd, modelExecution{}, "")
 		if err != nil || thread == nil {
 			t.Fatalf("shared start preparation without effort failed: %v", err)
 		}
@@ -162,7 +162,7 @@ trust_level = "trusted"
 
 	for _, effort := range []string{"max", "high", "low"} {
 		t.Run(effort, func(t *testing.T) {
-			thread, err := n.prepareCodexEffort(ctx, nil, cli, cwd, modelExecution{Effort: effort})
+			thread, err := n.prepareCodexEffort(ctx, nil, cli, cwd, modelExecution{Effort: effort}, "")
 			if err != nil || thread == nil {
 				t.Fatalf("shared start preparation failed: %v", err)
 			}

@@ -53,34 +53,6 @@ func encodeStamped(list []proto.Session, manager string) []sentSession {
 	return sessioncache.EncodeStamped(list, manager)
 }
 
-func encodeRows(list []proto.Session, stamp bool, manager string, size int) []sentSession {
-	return sessioncache.EncodeRows(list, stamp, manager, size)
-}
-
-func sessionsMessage(machine string, list []sentSession) []byte {
-	return sessioncache.SessionsMessage(machine, list)
-}
-
-func forDelta(list []sentSession, have map[string][]byte) []sentSession {
-	return sessioncache.ForDelta(list, have)
-}
-
-func sessionsDelta(machine string, list []sentSession, have map[string][]byte) ([]byte, map[string][]byte) {
-	return sessioncache.Delta(machine, list, have)
-}
-
-func unchanged(list []sentSession, have map[string][]byte) bool {
-	return sessioncache.Unchanged(list, have)
-}
-
-func sameSessions(a, b []sentSession) bool {
-	return sessioncache.SameRows(a, b)
-}
-
-func allAsIs(list []sentSession) bool {
-	return sessioncache.AllAsIs(list)
-}
-
 // encodeKept keeps the Machine method name as the root white-box tests and call sites use it; the row book lives
 // in sessioncache.
 func (m *Machine) encodeKept(list []proto.Session, owner string, raws map[string]string) []sentSession {
@@ -91,19 +63,23 @@ func (m *Machine) encodeKept(list []proto.Session, owner string, raws map[string
 // they last got (an interaction shown, a session seen, a node pass that changed nothing the app reads), a delta app
 // what changed for it. The whole-list message (~150 KB) is put together only when the list changed and an older app
 // is connected, once for all of them. The lock is held until everything is queued, so what was recorded is what the
-// apps got last. list is the machine's as kept (keptSessions) or as decorated: the apps get it stamped with its
-// manager either way, and it is never changed.
+// apps got last. The immutable kept list is its own version (keptListOf).
 func (h *Hub) broadcastSessions(m *Machine, list []proto.Session) {
 	owner := h.machineOwner(m.cfg.ID)
 	shown := h.shown(m.cfg.ID, list)
 	enc := m.kept.Encode(shown, owner, m.rawsFor(list))
 	h.sessionsMu.Lock()
 	defer h.sessionsMu.Unlock()
-	before := h.listCache.index.Revision()
-	if h.listCache.machines != nil { // a paginated reader: its index reads the sessions themselves
+	// A replacement list, including a deletion, may already have been published during encoding.
+	if keptListOf(list) != keptListOf(m.keptSessions()) {
+		return
+	}
+	h.listCache.Legacy().InvalidateMachine(m.cfg.ID)
+	before := h.listCache.TransportIndex().Revision()
+	if h.listCache.Enabled() { // a paginated reader: its index reads the sessions themselves
 		h.indexSessionsLocked(m.cfg.ID, stamped(shown, owner), enc)
 	}
-	revision := h.listCache.index.Revision()
+	revision := h.listCache.TransportIndex().Revision()
 	prev, sent := h.sessionsSent[m.cfg.ID]
 	changed := !sent || !sessioncache.SameRows(prev, enc)
 	if changed {
@@ -143,6 +119,7 @@ func (h *Hub) broadcastSessions(m *Machine, list []proto.Session) {
 	var deltaBuf [4]delta
 	deltas := deltaBuf[:0]
 	var hint *listHint
+	var localized sessioncache.AttentionFrames
 	for i := range targets {
 		t := &targets[i]
 		if t.listMode {
@@ -180,6 +157,9 @@ func (h *Hub) broadcastSessions(m *Machine, list []proto.Session) {
 				}
 			}
 			t.out = projected[k]
+		}
+		if t.out != nil {
+			t.out = localized.For(t.c.lang(), t.out)
 		}
 	}
 	h.mu.Lock()
@@ -230,15 +210,17 @@ func (h *Hub) snapshotSessions(c *client, m *Machine) {
 	kept := m.keptSessions()
 	visible := h.shown(m.cfg.ID, kept)
 	rows := m.kept.Encode(visible, h.machineOwner(m.cfg.ID), m.rawsFor(kept))
+	var localized sessioncache.AttentionFrames
 	if !c.delta {
 		if visible == nil {
 			c.sendJSON(proto.NewSessionsEvent(wireids.MachineID(m.cfg.ID), nil))
 		} else if len(rows) == len(visible) { // sendJSON dropped the frame on any bad row
-			c.queue(sessioncache.SessionsMessage(m.cfg.ID, rows))
+			c.queue(localized.For(c.lang(), sessioncache.SessionsMessage(m.cfg.ID, rows)))
 		}
 		return
 	}
-	shown := sessioncache.ForDelta(rows, nil)
+	// A language change can refresh a connected client after a live row became history.
+	shown := sessioncache.ForDelta(rows, c.have[m.cfg.ID])
 	have := make(map[string][]byte, len(shown))
 	for _, s := range shown {
 		have[s.ID] = s.Listed()
@@ -252,7 +234,7 @@ func (h *Hub) snapshotSessions(c *client, m *Machine) {
 	}
 	h.mu.Unlock()
 	c.have[m.cfg.ID] = have
-	c.queue(sessioncache.SessionsMessage(m.cfg.ID, shown))
+	c.queue(localized.For(c.lang(), sessioncache.SessionsMessage(m.cfg.ID, shown)))
 }
 
 // mapIdentity is which map have is (a map value is a pointer): the apps' maps are never changed once handed out (a
@@ -279,7 +261,7 @@ func (c *client) queueProjected(b []byte) bool {
 	default:
 	}
 	if c.bootstrap != nil {
-		if c.makeBootstrapRoom(b) {
+		if c.bootstrap.MakeRoom(c.out, b) {
 			return true
 		}
 		// The final batch may have drained the channel while we waited for it.
@@ -296,7 +278,15 @@ func (c *client) queueProjected(b []byte) bool {
 // dropSlow closes a client too slow to take what it is sent, in the background and once: the close waits on its stuck
 // connection (up to about 10 s), and until it ends the client is still sent to, each send finding the queue full.
 func (c *client) dropSlow() {
-	if c.dropped.CompareAndSwap(false, true) && c.conn != nil {
-		go c.conn.Close(websocket.StatusPolicyViolation, "too slow")
+	if c.dropped.CompareAndSwap(false, true) {
+		if c.hub != nil {
+			c.hub.traffic.flow.NoteDropSlow()
+		}
+		if c.terminal != nil {
+			c.terminal.Close()
+		}
+		if c.conn != nil {
+			go c.conn.Close(websocket.StatusPolicyViolation, "too slow")
+		}
 	}
 }

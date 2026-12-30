@@ -10,7 +10,7 @@ import (
 	"testing"
 	"unicode/utf8"
 
-	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/prompts"
 )
 
@@ -79,21 +79,6 @@ func TestTaskDoneWithoutModelSentinelGate(t *testing.T) {
 	}
 }
 
-func TestAllCriteriaEvidenced(t *testing.T) {
-	if allCriteriaEvidenced(nil) {
-		t.Fatal("no criteria must not count as all evidenced")
-	}
-	if allCriteriaEvidenced([]db.TodoCriterion{{State: "met"}, {State: "met"}}) != true {
-		t.Fatal("all met -> true")
-	}
-	if allCriteriaEvidenced([]db.TodoCriterion{{State: "met"}, {State: "not_met"}}) {
-		t.Fatal("one not_met -> false")
-	}
-	if allCriteriaEvidenced([]db.TodoCriterion{{State: "pending"}}) {
-		t.Fatal("pending -> false")
-	}
-}
-
 func TestJudgeTaskDoneWithVerdicts(t *testing.T) {
 	deployed := []taskDoneReply{doneReply("Deployed to production and checked the login flow: retry works.")}
 	for _, tc := range []struct {
@@ -110,9 +95,9 @@ func TestJudgeTaskDoneWithVerdicts(t *testing.T) {
 		{"a made-up verdict is unsure", false, `{"verdict":"finished","reason":"looks finished"}`, verdictUnsure, false, "", "", ""},
 		{"waiting stays open", false, `{"verdict":"waiting","reason":"waiting for CI"}`, verdictWaiting, false, "", "", ""},
 		{"delivery off ignores the delivery fields", false, `{"verdict":"done","delivery":"pr","gate":"merge","unblock":"user"}`, verdictDone, false, "", "", ""},
-		{"done but held at a PR is undelivered", true, `{"verdict":"done","delivery":"pr","gate":"merge approval","unblock":"user"}`, verdictUndelivered, false, deliveryPR, "merge approval", unblockUser},
-		{"done and live stays open", true, `{"verdict":"done","delivery":"live","gate":"none","unblock":"user"}`, verdictDone, false, deliveryLive, "", ""},
-		{"not done keeps its verdict while delivery is judged", true, `{"verdict":"not_done","delivery":"pr"}`, verdictNotDone, false, deliveryPR, "", ""},
+		{"done but held at a PR is undelivered", true, `{"verdict":"done","delivery":"pr","gate":"merge approval","unblock":"user"}`, verdictUndelivered, false, stages.DeliveryPR, "merge approval", stages.UnblockUser},
+		{"done and live stays open", true, `{"verdict":"done","delivery":"live","gate":"none","unblock":"user"}`, verdictDone, false, stages.DeliveryLive, "", ""},
+		{"not done keeps its verdict while delivery is judged", true, `{"verdict":"not_done","delivery":"pr"}`, verdictNotDone, false, stages.DeliveryPR, "", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			m := &cannedJSON{answer: tc.answer}

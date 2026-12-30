@@ -5,8 +5,10 @@ import { basename, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { test } from 'node:test'
 import { startFakeNode, until } from '../../runtime-sdk/testing/fake-node.js'
-import { nativeWorking, transcriptState, transcriptStatus } from '../lib/map.js'
+import { nativeWorking, transcriptState } from '../lib/map.js'
 import { createAgyRuntime } from '../lib/runtime.js'
+
+const transcriptStatus = (steps, summary) => transcriptState(steps, summary).status
 
 const ID = '11111111-2222-3333-4444-555555555555'
 const SESSION = `agy-${ID}`
@@ -67,15 +69,33 @@ async function fixture(t, steps, summary, options = {}) {
   const state = (value) => {
     if (!db) {
       db = new DatabaseSync(summaryFile)
-      db.exec('CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, status TEXT, not_fully_idle NUMERIC, killed NUMERIC, step_count INTEGER, title TEXT, workspace_uris TEXT, last_modified_time TEXT)')
+      db.exec('CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, status TEXT, not_fully_idle NUMERIC, killed NUMERIC, step_count INTEGER, title TEXT, workspace_uris TEXT, last_modified_time TEXT, last_user_input_step_index INTEGER)')
     }
-    db.prepare('INSERT OR REPLACE INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
+    db.prepare('INSERT OR REPLACE INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)')
       .run(ID, value.status, value.not_fully_idle ?? 0, value.killed ?? 0, value.step_count ?? steps.length,
-        value.title ?? '', value.workspace_uris ?? '[]', value.last_modified_time ?? '')
+        value.title ?? '', value.workspace_uris ?? '[]', value.last_modified_time ?? '', value.last_user_input_step_index ?? null)
   }
   if (summary) state(summary)
+  const inventory = join(home, 'inventory')
+  const when = new Date(Date.now() - 3600_000)
+  const saved = (status = 'idle', count = 1) => {
+    const day = new Date(+when - when.getTimezoneOffset() * 60_000).toISOString().slice(0, 16).replace('T', ' ')
+    writeFileSync(inventory, `Saved conversations: ${count} (total 1 KB)\n\nID  SIZE  MODIFIED  STATUS  TITLE\n${ID}  1 KB  ${day}  ${status}  example\n`)
+  }
+  if (options.legacy) {
+    const store = join(agyDir, 'conversations', ID + '.pb')
+    mkdirSync(join(agyDir, 'conversations'))
+    writeFileSync(store, 'native')
+    for (const path of [store, transcript]) utimesSync(path, when, when)
+    saved()
+  }
   const binary = join(home, 'fake-agy.mjs')
   writeFileSync(binary, `#!/usr/bin/env node
+if (process.argv[2] === 'conversations' && process.argv.slice(3).join(' ') === 'list --limit 0') {
+  const { readFileSync } = await import('node:fs')
+  process.stdout.write(readFileSync(${JSON.stringify(inventory)}))
+  process.exit(0)
+}
 if (process.argv.includes('models')) { console.log('test-model\\tTest Model'); process.exit(0) }
 import { createInterface } from 'node:readline'
 createInterface({ input: process.stdin }).on('line', (line) => {
@@ -86,7 +106,7 @@ createInterface({ input: process.stdin }).on('line', (line) => {
 `, { mode: 0o700 })
   const node = await startFakeNode(t)
   const lines = []
-  const runtime = createAgyRuntime({ home, agyDir, agyBin: binary, socketPath: node.path, listDays: 1, maxSessions: 1, log: (line) => lines.push(line) })
+  const runtime = createAgyRuntime({ home, agyDir, runtime: options.runtime, agyBin: binary, socketPath: node.path, listDays: 1, maxSessions: 1, log: (line) => lines.push(line) })
   t.after(async () => {
     await runtime.stop()
     db?.close()
@@ -102,7 +122,7 @@ createInterface({ input: process.stdin }).on('line', (line) => {
     await until('inventory refreshed', () => node.all('runtime.sessions').length > before)
     return node.last('runtime.sessions').sessions[0]?.status
   }
-  return { node, write, state, refresh, summaryFile, database: () => db, logs: lines }
+  return { node, write, state, refresh, summaryFile, database: () => db, logs: lines, saved, inventory }
 }
 
 test('untitled conversations take their title from the first line of the preview', { timeout: 15_000 }, async (t) => {
@@ -260,6 +280,20 @@ test('unavailable native summary stores cannot turn narration into completion', 
 })
 
 const unknownReports = (logs) => logs.filter((line) => line.startsWith('agy unknown status:'))
+
+test('idle summary aliases preserve transcript and activity checks', () => {
+  const reply = step('PLANNER_RESPONSE', { content: 'Finished' })
+  for (const status of ['IDLE', 'DONE', idle.status]) {
+    const summary = { ...idle, status }
+    assert.deepEqual(transcriptState([reply], summary), { status: 'done' })
+    assert.deepEqual(transcriptState([], { status, step_count: 0 }), { status: 'idle' })
+    assert.deepEqual(transcriptState([reply], { status }), { status: 'unknown', reason: 'summary_behind' })
+    assert.deepEqual(transcriptState([reply], { status, step_count: 0 }), { status: 'unknown', reason: 'summary_behind' })
+    assert.equal(transcriptStatus([reply], { ...summary, not_fully_idle: 1 }), 'working')
+    assert.equal(transcriptStatus([reply], { ...summary, killed: 1 }), 'idle')
+  }
+  assert.deepEqual(transcriptState([reply], { ...idle, status: 'NOT_DONE' }), { status: 'unknown', reason: 'summary_not_idle' })
+})
 
 test('unknown transcript states name the missing evidence', () => {
   const reply = step('PLANNER_RESPONSE', { content: 'Running the experiment' })
@@ -622,4 +656,59 @@ createInterface({ input: process.stdin }).on('line', (line) => {
   await node2.ready
   await until('real session listed after restart', () => node2.last('runtime.sessions')?.sessions?.length > 0)
   assert.deepEqual(node2.last('runtime.sessions').sessions.map((s) => s.session_id), [`agy-${realId}`])
+})
+
+test('a legacy placeholder needs the same terminal export and a complete fresh native idle listing', async t => {
+  const summary = { status: '', step_count: 0, last_modified_time: '0001-01-01 00:00:00+00:00', last_user_input_step_index: -1 }
+  const input = step('USER_INPUT', { source: 'USER_EXPLICIT', content: 'work' })
+  const reply = step('PLANNER_RESPONSE', { source: 'MODEL', content: 'Finished.' })
+  const f = await fixture(t, [input, reply], summary, { legacy: true })
+  const check = async () => (await f.node.peer.call('runtime.check_idle', {})).idle
+  assert.equal(f.node.last('runtime.sessions').sessions[0].status, 'done')
+  assert.equal(await check(), true)
+  f.saved('running')
+  assert.equal(await check(), false, 'a display cache must never authorize a switch')
+  f.saved('idle', 2)
+  assert.equal(await check(), false, 'truncated native inventory')
+  f.saved('idle')
+  const listing = readFileSync(f.inventory, 'utf8')
+  writeFileSync(f.inventory, listing.replace(/\d{4}-/, '1997-'))
+  assert.equal(await check(), false, 'different native revision')
+  writeFileSync(f.inventory, listing.replace('conversations: 1', 'conversations: 2') + listing.split('\n')[3] + '\n')
+  assert.equal(await check(), false, 'duplicate native row')
+  rmSync(f.inventory)
+  assert.equal(await check(), false, 'failed native read')
+  f.saved()
+  assert.equal(await check(), true)
+  f.state({ ...summary, not_fully_idle: 1 })
+  assert.equal(await check(), false)
+  f.state({ ...summary, last_user_input_step_index: 2 })
+  assert.equal(await check(), false)
+  f.state(summary)
+  f.write([input, reply, input])
+  assert.equal(await check(), false, 'new work after a terminal export')
+})
+
+test('only an independent local companion can attest an externally running native turn', async t => {
+  const running = { status: 'CASCADE_RUN_STATUS_RUNNING' }
+  const steps = [step('PLANNER_RESPONSE', { content: 'Reading', created_at: new Date().toISOString() })]
+  for (const runtime of [undefined, 'separate-client']) {
+    const f = await fixture(t, steps, running, { runtime })
+    const row = f.node.last('runtime.sessions').sessions[0]
+    const idle = async () => (await f.node.peer.call('runtime.check_idle', {})).idle
+    assert.equal(row.status, 'working')
+    assert.equal(!!row.capabilities?.independent_turn, !!runtime)
+    assert.equal(await idle(), !!runtime)
+    f.state({ status: 'CASCADE_RUN_STATUS_CANCELING' })
+    assert.equal(await idle(), false)
+  }
+})
+
+test('a separate companion cannot discount a turn it drives through ACP', async t => {
+  const { node, state } = await fixture(t, [step('PLANNER_RESPONSE', { content: 'Done' })], idle, { runtime: 'separate-client' })
+  await node.peer.call('session.send', { session_id: node.last('runtime.sessions').sessions[0].session_id, text: 'Continue', client_msg_id: 'own-turn' })
+  state({ status: 'CASCADE_RUN_STATUS_RUNNING' })
+  await until('owned turn', () => node.last('runtime.sessions')?.sessions[0]?.status === 'working')
+  assert.equal(!!node.last('runtime.sessions').sessions[0].capabilities?.independent_turn, false)
+  assert.equal((await node.peer.call('runtime.check_idle', {})).idle, false)
 })

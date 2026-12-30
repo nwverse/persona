@@ -4,7 +4,7 @@
 // it came from (forkedFrom: {sessionId, messageUuid}). The bridge follows those back when it did not see the agent move
 // (it was not running then). Only a transcript's first records are read, never what was said.
 
-import { closeSync, existsSync, openSync, readdirSync, readSync, realpathSync } from 'node:fs'
+import { closeSync, constants, existsSync, fstatSync, openSync, readdirSync, readSync, realpathSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { CLAUDE_ID } from './map.js'
@@ -25,7 +25,8 @@ export const projectKey = (cwd) => cwd.replace(/[^a-zA-Z0-9]/g, '-')
 export function readHead(path, id) {
   let fd
   try {
-    fd = openSync(path, 'r')
+    fd = openSync(path, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0))
+    if (!fstatSync(fd).isFile()) return undefined
     const chunks = []
     let size = 0
     let lines = 0
@@ -47,9 +48,13 @@ export function readHead(path, id) {
       }
     })
     if (!records[0]) return undefined
-    const from = records[0].forkedFrom?.sessionId
-    const parent = typeof from === 'string' && CLAUDE_ID.test(from) && from !== id ? from : undefined
+    const parent = records
+      .map((r) => r?.forkedFrom?.sessionId)
+      .find((from) => typeof from === 'string' && CLAUDE_ID.test(from) && from !== id)
     const startedAt = records.map((r) => Date.parse(r?.timestamp)).find((t) => Number.isFinite(t))
+    // A newly created transcript may only have preamble records (e.g. mode, file-history-snapshot)
+    // flushed before the first timestamped/forked user record arrives; wait rather than caching plain.
+    if (!parent && !Number.isFinite(startedAt) && lines < HEAD_LINES) return undefined
     return { parent, startedAt }
   } catch {
     return undefined
@@ -62,13 +67,14 @@ export function readHead(path, id) {
  * The reader. dirs: Claude Code config directories to look in besides env's $CLAUDE_CONFIG_DIR and home's .claude (those
  * Paseo's providers set).
  */
-export function createLineage({ dirs = () => [], home = homedir(), env = process.env } = {}) {
+export function createLineage({ dirs = () => [], home = homedir(), env = process.env, now = Date.now } = {}) {
   const heads = new Map() // path → its head: a transcript's first records never change
   const missed = new Map() // session id → when it was not found
   const plain = new Set() // sessions read that are no fork of their agent's own (rootOf): asked again for each change
 
-  const configDirs = () => [...new Set([env.CLAUDE_CONFIG_DIR, join(home, '.claude'), ...dirs()].filter(Boolean)
-    .map((d) => (d.startsWith('~/') ? join(home, d.slice(2)) : d)))]
+  const configDirs = () => [...new Set([env.CLAUDE_CONFIG_DIR, join(home, '.claude'), ...dirs()]
+    .filter((d) => typeof d === 'string' && d)
+    .map((d) => (d === '~' ? home : d.startsWith('~/') ? join(home, d.slice(2)) : d)))]
 
   function real(p) {
     try {
@@ -80,13 +86,21 @@ export function createLineage({ dirs = () => [], home = homedir(), env = process
 
   /** Session id's transcript: in folder (a fork is written beside its source), else cwd's project folder, else any. */
   function find(id, cwd, folder) {
+    if (typeof id !== 'string' || !CLAUDE_ID.test(id)) return undefined
     const name = `${id}.jsonl`
     const near = folder ? [join(folder, name)] : []
     for (const d of configDirs()) {
       for (const c of new Set([cwd, real(cwd)])) if (typeof c === 'string' && c) near.push(join(d, 'projects', projectKey(c), name))
     }
     const found = near.find((p) => existsSync(p))
-    if (found || Date.now() - (missed.get(id) ?? 0) < MISS_AGAIN) return found
+    if (found) {
+      missed.delete(id)
+      return found
+    }
+    const current = now()
+    const lastMiss = missed.get(id)
+    if (lastMiss !== undefined && current >= lastMiss && current - lastMiss < MISS_AGAIN) return undefined
+    missed.delete(id)
     for (const d of configDirs()) {
       let folders
       try {
@@ -100,7 +114,7 @@ export function createLineage({ dirs = () => [], home = homedir(), env = process
       }
     }
     if (missed.size > 2000) missed.clear()
-    missed.set(id, Date.now())
+    missed.set(id, current)
     return undefined
   }
 
@@ -122,12 +136,12 @@ export function createLineage({ dirs = () => [], home = homedir(), env = process
    * the line: its id is known from its fork's records.
    */
   function rootOf(id, { cwd, createdAt, taken = () => false } = {}) {
-    if (plain.has(id)) return undefined
+    if (typeof id !== 'string' || !CLAUDE_ID.test(id) || plain.has(id)) return undefined
     const path = find(id, cwd)
     let h = path && head(path, id)
     const created = Date.parse(createdAt)
     if (!h?.parent || !Number.isFinite(created) || !(h.startedAt >= created - BEGAN_SLACK)) {
-      if (h) { // read, and no fork of its agent's own: it stays so (an agent's every change asks again)
+      if (h && (!h.parent || !Number.isFinite(h.startedAt))) { // read, and never a fork for any createdAt
         if (plain.size > 4000) plain.clear()
         plain.add(id)
       }

@@ -3,7 +3,6 @@ package node
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"log"
 	"os"
 	"path/filepath"
@@ -11,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/devicewire"
+	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
@@ -25,7 +25,7 @@ func TestShareCreationResultDistinguishesAbsentAndPartialReceiptRequests(t *test
 			var line strings.Builder
 			n := &Node{state: newState(), logger: log.New(&line, "", 0)}
 			const id = "synthetic-start"
-			out, err := n.creationResult(&proto.Session{SessionID: id}, nil, "", tc.creation, tc.incarnation)
+			out, err := n.creationResultWithTodo(&proto.Session{SessionID: id}, nil, "", tc.creation, tc.incarnation, "")
 			if err != nil || len(out.(map[string]any)) != 1 {
 				t.Fatalf("unexpected reply: %+v %v", out, err)
 			}
@@ -46,7 +46,7 @@ func TestShareCreationResultPreservesReceiptAcrossStateUpdates(t *testing.T) {
 	}
 	for _, id := range []string{"synthetic-terminal", "synthetic-async", "synthetic-runtime-launcher", "synthetic-engine-runtime"} {
 		s := &proto.Session{SessionID: id, Launcher: "synthetic-launcher", Cwd: "/workspace", Starting: id == "synthetic-async"}
-		if _, err := n.creationResult(s, nil, "", "creation:"+id, "incarnation:"+id); err != nil {
+		if _, err := n.creationResultWithTodo(s, nil, "", "creation:"+id, "incarnation:"+id, ""); err != nil {
 			t.Fatal(err)
 		}
 		n.state.put(id, sessionState{Launcher: "synthetic-launcher", Cwd: "/workspace"})
@@ -57,15 +57,6 @@ func TestShareCreationResultPreservesReceiptAcrossStateUpdates(t *testing.T) {
 	}
 	if count != 8 {
 		t.Fatal("creation state was not emitted durably")
-	}
-	resumed := &proto.Session{SessionID: "synthetic-resume"}
-	_, _ = n.creationResult(resumed, nil, "old-session", "new-creation", "new-incarnation")
-	if _, ok := n.state.get(resumed.SessionID); ok {
-		t.Fatal("resume established ownership receipt")
-	}
-	_, _ = n.creationResult(&proto.Session{SessionID: "synthetic-failed"}, errors.New("synthetic failure"), "", "new-creation", "new-incarnation")
-	if _, ok := n.state.get("synthetic-failed"); ok {
-		t.Fatal("failure established receipt")
 	}
 }
 
@@ -109,7 +100,7 @@ func TestShareProjectionRefusesAssistantSessions(t *testing.T) {
 			assistantStateSID: statePath,
 		},
 	}
-	n.processes.Register(assistantProcSID, "", &assistantProc{})
+	n.processes.Register(assistantProcSID, "", testProc(agentexec.ProcessStart{}))
 	n.state.put(assistantStateSID, sessionState{RuntimeAssistant: true, Cwd: filepath.Join(home, ".persona", "assistant")})
 
 	project := func(sid string) devicewire.ShareProjection {

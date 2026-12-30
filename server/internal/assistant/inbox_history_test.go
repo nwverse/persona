@@ -5,12 +5,16 @@ package assistant
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 )
 
 // historyIDs walks GET /api/v1/inbox/done page by page (query: limit, sources…) and returns the ids in the order
@@ -48,7 +52,7 @@ func TestInboxHistoryPagesTheStoredDoneItems(t *testing.T) {
 	h := newInboxHub(t)
 	ctx := context.Background()
 	now := time.Now()
-	store := func(it *InboxItem) {
+	store := func(it *record.InboxItem) {
 		t.Helper()
 		raw, _ := json.Marshal(it)
 		if err := h.st.PutInboxItem(ctx, it.ID, raw, it.UpdatedAt, it.DoneAt); err != nil {
@@ -56,22 +60,22 @@ func TestInboxHistoryPagesTheStoredDoneItems(t *testing.T) {
 		}
 	}
 	old := now.Add(-30 * 24 * time.Hour) // done long ago: stored, not loaded
-	store(&InboxItem{ID: "mail:old", Source: "mail", Kind: KindMail, UpdatedAt: old, DoneAt: &old, DoneBy: "user", Context: "示例正文"})
+	store(&record.InboxItem{ID: "mail:old", Source: "mail", Kind: record.KindMail, UpdatedAt: old, DoneAt: &old, DoneBy: "user", Context: "示例正文"})
 	gh := now.Add(-time.Minute)
-	store(&InboxItem{ID: "github:1", Source: "github", Kind: "mention", UpdatedAt: gh, DoneAt: &gh, Connector: &InboxConnector{Thread: "t"}})
-	store(&InboxItem{ID: "mail:open", Source: "mail", Kind: KindMail, UpdatedAt: now})
+	store(&record.InboxItem{ID: "github:1", Source: "github", Kind: "mention", UpdatedAt: gh, DoneAt: &gh, Connector: &InboxConnector{Thread: "t"}})
+	store(&record.InboxItem{ID: "mail:open", Source: "mail", Kind: record.KindMail, UpdatedAt: now})
 	var bulk []string
 	for i := range 5 {
 		id := fmt.Sprintf("mail:b%d", i)
-		store(&InboxItem{ID: id, Source: "mail", Kind: KindMail, UpdatedAt: now.Add(-time.Hour)})
+		store(&record.InboxItem{ID: id, Source: "mail", Kind: record.KindMail, UpdatedAt: now.Add(-time.Hour)})
 		bulk = append(bulk, id)
 	}
 	if err := h.Service.inboxReady(ctx); err != nil {
 		t.Fatal(err)
 	}
-	h.Service.inbox.mu.Lock()
-	_, loaded := h.Service.inbox.items["mail:old"]
-	h.Service.inbox.mu.Unlock()
+	h.Service.inbox.Hold()
+	_, loaded := h.Service.inbox.look().Items()["mail:old"]
+	h.Service.inbox.Release()
 	if loaded {
 		t.Fatal("an item done 30 days ago was loaded into memory")
 	}
@@ -80,15 +84,15 @@ func TestInboxHistoryPagesTheStoredDoneItems(t *testing.T) {
 	if code, out := inboxCall(t, mux, "POST", "/api/v1/inbox/bulk", `{"action":"dismiss","ids":`+string(ids)+`}`); code != http.StatusOK {
 		t.Fatalf("bulk: %d %v", code, out)
 	}
-	h.Service.inbox.mu.Lock()
-	at := *h.Service.inbox.items["mail:b0"].DoneAt
+	h.Service.inbox.Hold()
+	at := *h.Service.inbox.look().Items()["mail:b0"].DoneAt
 	for _, id := range bulk {
-		if !h.Service.inbox.items[id].DoneAt.Equal(at) {
-			h.Service.inbox.mu.Unlock()
+		if !h.Service.inbox.look().Items()[id].DoneAt.Equal(at) {
+			h.Service.inbox.Release()
 			t.Fatal("the bulk action filed its items at different instants")
 		}
 	}
-	h.Service.inbox.mu.Unlock()
+	h.Service.inbox.Release()
 
 	// Pages of 2 end twice among the five filed together; the third is full, so a fourth (empty) ends it.
 	got, pages := historyIDs(t, mux, "limit=2")
@@ -119,14 +123,14 @@ func TestInboxHistoryFromMemory(t *testing.T) {
 	}
 	now := time.Now()
 	tie, newer := now.Add(-time.Hour), now.Add(-time.Minute)
-	s.inbox.mu.Lock()
+	s.inbox.Hold()
 	for _, id := range []string{"mail:a", "mail:c", "mail:b", "mail:d"} {
-		s.inbox.items[id] = &InboxItem{ID: id, Source: "mail", Kind: KindMail, UpdatedAt: tie, DoneAt: &tie}
+		s.inbox.look().Items()[id] = &record.InboxItem{ID: id, Source: "mail", Kind: record.KindMail, UpdatedAt: tie, DoneAt: &tie}
 	}
-	s.inbox.items["mail:new"] = &InboxItem{ID: "mail:new", Source: "mail", Kind: KindMail, UpdatedAt: newer, DoneAt: &newer}
-	s.inbox.items["mail:open"] = &InboxItem{ID: "mail:open", Source: "mail", Kind: KindMail, UpdatedAt: now}
-	s.inbox.items["github:1"] = &InboxItem{ID: "github:1", Source: "github", UpdatedAt: now, DoneAt: &now, Connector: &InboxConnector{Thread: "t"}}
-	s.inbox.mu.Unlock()
+	s.inbox.look().Items()["mail:new"] = &record.InboxItem{ID: "mail:new", Source: "mail", Kind: record.KindMail, UpdatedAt: newer, DoneAt: &newer}
+	s.inbox.look().Items()["mail:open"] = &record.InboxItem{ID: "mail:open", Source: "mail", Kind: record.KindMail, UpdatedAt: now}
+	s.inbox.look().Items()["github:1"] = &record.InboxItem{ID: "github:1", Source: "github", UpdatedAt: now, DoneAt: &now, Connector: &InboxConnector{Thread: "t"}}
+	s.inbox.Release()
 	got, pages := historyIDs(t, s, "limit=2")
 	if want := "mail:new,mail:d,mail:c,mail:b,mail:a"; strings.Join(got, ",") != want || pages != 3 {
 		t.Fatalf("history in %d pages: %v, want %s in 3", pages, got, want)
@@ -144,12 +148,12 @@ func TestInboxHistoryLimits(t *testing.T) {
 		t.Fatal(err)
 	}
 	now := time.Now()
-	s.inbox.mu.Lock()
+	s.inbox.Hold()
 	for i := range inboxHistoryMax + 10 {
 		id := fmt.Sprintf("mail:%03d", i)
-		s.inbox.items[id] = &InboxItem{ID: id, Source: "mail", Kind: KindMail, UpdatedAt: now, DoneAt: &now}
+		s.inbox.look().Items()[id] = &record.InboxItem{ID: id, Source: "mail", Kind: record.KindMail, UpdatedAt: now, DoneAt: &now}
 	}
-	s.inbox.mu.Unlock()
+	s.inbox.Release()
 	for query, want := range map[string]int{"": inboxHistoryLimit, "limit=1": 1, "limit=200": inboxHistoryMax} {
 		code, out := inboxCall(t, s, "GET", "/api/v1/inbox/done?"+query, "")
 		if items, _ := out["items"].([]any); code != http.StatusOK || len(items) != want || out["next"] == nil {
@@ -170,15 +174,15 @@ func TestInboxHistoryLimits(t *testing.T) {
 	}
 }
 
-// Done items leave memory after inboxForget but their rows stay: the history reaches them until inboxKeepHistory,
-// when a round (at most every inboxPurgeEvery) or the next load deletes them.
+// Done items leave memory after ledger.ForgetAfter but their rows stay: the history reaches them until ledger.KeepHistory,
+// when a round (at most every ledger.PurgeEvery) or the next load deletes them.
 func TestInboxDoneRowsOutliveMemory(t *testing.T) {
 	h := newInboxHub(t)
 	ctx := context.Background()
 	now := time.Now()
 	put := func(id string, done time.Time) {
 		t.Helper()
-		raw, _ := json.Marshal(&InboxItem{ID: id, Source: "mail", Kind: KindMail, UpdatedAt: done, DoneAt: &done})
+		raw, _ := json.Marshal(&record.InboxItem{ID: id, Source: "mail", Kind: record.KindMail, UpdatedAt: done, DoneAt: &done})
 		if err := h.st.PutInboxItem(ctx, id, raw, done, &done); err != nil {
 			t.Fatal(err)
 		}
@@ -189,27 +193,27 @@ func TestInboxDoneRowsOutliveMemory(t *testing.T) {
 		_, ok := h.st.rows[id]
 		return ok
 	}
-	put("mail:past", now.Add(-inboxKeepHistory-time.Hour)) // purged at load
+	put("mail:past", now.Add(-ledger.KeepHistory-time.Hour)) // purged at load
 	if err := h.Service.inboxReady(ctx); err != nil {
 		t.Fatal(err)
 	}
 	if rowKept("mail:past") {
 		t.Fatal("the load kept a row done past inboxKeepHistory")
 	}
-	// Done past inboxForget while the manager runs: held until the next round.
-	forgotten := now.Add(-inboxForget - time.Minute)
+	// Done past ledger.ForgetAfter while the manager runs: held until the next round.
+	forgotten := now.Add(-ledger.ForgetAfter - time.Minute)
 	put("mail:forgotten", forgotten)
-	h.Service.inbox.mu.Lock()
-	h.Service.inbox.items["mail:forgotten"] = &InboxItem{ID: "mail:forgotten", Source: "mail", Kind: KindMail, UpdatedAt: forgotten, DoneAt: &forgotten}
-	h.Service.inbox.mu.Unlock()
-	put("mail:expiring", now.Add(-inboxKeepHistory-time.Minute)) // stored meanwhile; the round purges it
-	h.Service.inbox.mu.Lock()
-	h.Service.inbox.purgedAt = now.Add(-inboxPurgeEvery)
-	h.Service.inbox.mu.Unlock()
+	h.Service.inbox.Hold()
+	h.Service.inbox.look().Items()["mail:forgotten"] = &record.InboxItem{ID: "mail:forgotten", Source: "mail", Kind: record.KindMail, UpdatedAt: forgotten, DoneAt: &forgotten}
+	h.Service.inbox.Release()
+	put("mail:expiring", now.Add(-ledger.KeepHistory-time.Minute)) // stored meanwhile; the round purges it
+	h.Service.inbox.Hold()
+	h.Service.inbox.look().SetPurgedAt(now.Add(-ledger.PurgeEvery))
+	h.Service.inbox.Release()
 	h.collectInbox(ctx, roundPoll)
-	h.Service.inbox.mu.Lock()
-	_, held := h.Service.inbox.items["mail:forgotten"]
-	h.Service.inbox.mu.Unlock()
+	h.Service.inbox.Hold()
+	_, held := h.Service.inbox.look().Items()["mail:forgotten"]
+	h.Service.inbox.Release()
 	if held {
 		t.Fatal("the round kept an item done past inboxForget in memory")
 	}
@@ -223,20 +227,31 @@ func TestInboxDoneRowsOutliveMemory(t *testing.T) {
 	if got, _ := historyIDs(t, h.routes(), ""); strings.Join(got, ",") != "mail:forgotten" {
 		t.Fatalf("history: %v", got)
 	}
-	// A round within inboxPurgeEvery of the last purge does not purge again.
-	put("mail:later", now.Add(-inboxKeepHistory-time.Minute))
+	// A round within ledger.PurgeEvery of the last purge does not purge again.
+	put("mail:later", now.Add(-ledger.KeepHistory-time.Minute))
 	h.collectInbox(ctx, roundPoll)
 	if !rowKept("mail:later") {
 		t.Fatal("a round purged again within inboxPurgeEvery")
 	}
 }
 
-// Forgetting a source's data deletes its rows kept only as history too, and counts them.
+// Forgetting a source's data deletes its rows kept only as history too, and counts them. A deletion the database refused
+// is an error, leaves everything in place and tells the apps nothing; the retry tells them once.
 func TestInboxForgetDeletesTheHistory(t *testing.T) {
 	h := newInboxHub(t)
 	ctx := context.Background()
+	down := errors.New("the database is down")
+	st := &inboxOver{inboxMemStore: h.st, deleteInboxSource: func(ctx context.Context, source string, ids []string) ([]string, error) {
+		if down != nil {
+			return nil, down
+		}
+		return h.st.DeleteInboxSource(ctx, source, ids)
+	}}
+	h.Service = New(Options{Hub: h.f, Store: func() Store { return st }, Logf: testLogf(t)})
+	h.in.svc = h.Service
 	old := time.Now().Add(-30 * 24 * time.Hour)
-	for _, it := range []*InboxItem{
+	for _, it := range []*record.InboxItem{
+		{ID: "example:open", Source: "example", UpdatedAt: time.Now()},
 		{ID: "example:old", Source: "example", UpdatedAt: old, DoneAt: &old},
 		{ID: "mail:old", Source: "mail", UpdatedAt: old, DoneAt: &old},
 	} {
@@ -249,10 +264,17 @@ func TestInboxForgetDeletesTheHistory(t *testing.T) {
 		t.Fatal(err)
 	}
 	before := h.in.pushes()
-	if n, err := h.Service.InboxForget(ctx, "example"); err != nil || n != 1 {
+	if n, err := h.Service.InboxForget(ctx, "example"); !errors.Is(err, down) || n != 0 {
+		t.Fatalf("forget with the database down: %d %v", n, err)
+	}
+	if _, kept := h.Service.inbox.ItemCopy("example:open"); !kept || len(h.st.rows) != 3 || h.in.pushes() != before {
+		t.Fatalf("after a refused deletion: item kept %v, %d rows, %d pushes", kept, len(h.st.rows), h.in.pushes()-before)
+	}
+	down = nil
+	if n, err := h.Service.InboxForget(ctx, "example"); err != nil || n != 2 {
 		t.Fatalf("forget: %d %v", n, err)
 	}
-	if h.st.rows["example:old"] != nil || h.st.rows["mail:old"] == nil || h.in.pushes() != before+1 {
+	if _, kept := h.Service.inbox.ItemCopy("example:open"); kept || h.st.rows["example:open"] != nil || h.st.rows["example:old"] != nil || h.st.rows["mail:old"] == nil || h.in.pushes() != before+1 {
 		t.Fatalf("after forgetting: rows %v, %d pushes", h.st.rows, h.in.pushes()-before)
 	}
 	if n, err := h.Service.InboxForget(ctx, "example"); err != nil || n != 0 || h.in.pushes() != before+1 {
@@ -267,8 +289,8 @@ func TestInboxHistoryItemOpensAndComesBack(t *testing.T) {
 	ctx := context.Background()
 	old := time.Now().Add(-20 * 24 * time.Hour)
 	for _, id := range []string{"mail:a", "mail:b", "mail:c", "mail:d"} {
-		it := &InboxItem{ID: id, Source: "mail", Kind: KindMail, Title: "示例", UpdatedAt: old, DoneAt: &old, DoneBy: "user",
-			Context: "示例正文", Last: "7", Mail: &InboxMail{AccountID: "a1", Mailbox: "INBOX", UIDs: []uint32{7}, MessageID: "m@example.com",
+		it := &record.InboxItem{ID: id, Source: "mail", Kind: record.KindMail, Title: "示例", UpdatedAt: old, DoneAt: &old, DoneBy: "user",
+			Context: "示例正文", Last: "7", Mail: &record.InboxMail{AccountID: "a1", Mailbox: "INBOX", UIDs: []uint32{7}, MessageID: "m@example.com",
 				From: MailAddress{Email: "sender@example.com"}}}
 		raw, _ := json.Marshal(it)
 		if err := h.st.PutInboxItem(ctx, it.ID, raw, it.UpdatedAt, it.DoneAt); err != nil {
@@ -280,9 +302,9 @@ func TestInboxHistoryItemOpensAndComesBack(t *testing.T) {
 	}
 	mux := h.routes()
 	held := func(id string) bool {
-		h.Service.inbox.mu.Lock()
-		defer h.Service.inbox.mu.Unlock()
-		_, ok := h.Service.inbox.items[id]
+		h.Service.inbox.Hold()
+		defer h.Service.inbox.Release()
+		_, ok := h.Service.inbox.look().Items()[id]
 		return ok
 	}
 	listed := func(id string) bool {
@@ -388,14 +410,14 @@ func doneDaysOf(t *testing.T, h http.Handler, query string) string {
 
 // doneDaysItems are done items around one UTC midnight (base, ten days back) and the days they fall on: in UTC and in
 // a zone 8 hours ahead an item done at 17:00 UTC is on different days, and the connector's only counts with sources=all.
-func doneDaysItems(base time.Time) []*InboxItem {
+func doneDaysItems(base time.Time) []*record.InboxItem {
 	at := func(h float64) *time.Time { t := base.Add(time.Duration(h * float64(time.Hour))); return &t }
-	return []*InboxItem{
-		{ID: "mail:a", Source: "mail", Kind: KindMail, UpdatedAt: *at(15), DoneAt: at(15)},
-		{ID: "mail:b", Source: "mail", Kind: KindMail, UpdatedAt: *at(17), DoneAt: at(17)},
-		{ID: "mail:c", Source: "mail", Kind: KindMail, UpdatedAt: *at(-14), DoneAt: at(-14)},
+	return []*record.InboxItem{
+		{ID: "mail:a", Source: "mail", Kind: record.KindMail, UpdatedAt: *at(15), DoneAt: at(15)},
+		{ID: "mail:b", Source: "mail", Kind: record.KindMail, UpdatedAt: *at(17), DoneAt: at(17)},
+		{ID: "mail:c", Source: "mail", Kind: record.KindMail, UpdatedAt: *at(-14), DoneAt: at(-14)},
 		{ID: "github:1", Source: "github", UpdatedAt: *at(16.5), DoneAt: at(16.5), Connector: &InboxConnector{Thread: "t"}},
-		{ID: "mail:open", Source: "mail", Kind: KindMail, UpdatedAt: *at(18)},
+		{ID: "mail:open", Source: "mail", Kind: record.KindMail, UpdatedAt: *at(18)},
 	}
 }
 
@@ -450,15 +472,15 @@ func TestInboxDoneDaysFromMemory(t *testing.T) {
 		t.Fatal(err)
 	}
 	base := time.Now().UTC().Truncate(24*time.Hour).AddDate(0, 0, -3)
-	s.inbox.mu.Lock()
+	s.inbox.Hold()
 	for _, it := range doneDaysItems(base) {
-		s.inbox.items[it.ID] = it
+		s.inbox.look().Items()[it.ID] = it
 	}
-	s.inbox.mu.Unlock()
+	s.inbox.Release()
 	checkDoneDays(t, s, base)
-	s.inbox.mu.Lock()
-	clear(s.inbox.items)
-	s.inbox.mu.Unlock()
+	s.inbox.Hold()
+	clear(s.inbox.look().Items())
+	s.inbox.Release()
 	if got := doneDaysOf(t, s, "tz=UTC"); got != "" {
 		t.Fatalf("no done items: %q", got)
 	}

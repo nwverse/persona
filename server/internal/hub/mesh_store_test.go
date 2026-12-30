@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/hub/federation"
 	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -32,7 +33,7 @@ type meshStore struct {
 	groupErr    error
 	codes       map[string]time.Time // hash -> expiry
 	usedCodes   map[string]bool
-	group       *meshGroup
+	group       *federation.Group
 	connectors  map[string]db.ConnectorCredential
 	password    *db.ClientPassword
 }
@@ -85,7 +86,7 @@ func (s *meshStore) CleanupClientOps(context.Context, time.Time) error          
 func (s *meshStore) ReplacePhoneTools(context.Context, db.PhoneToolRegistration) error { return nil }
 func (s *meshStore) PhoneTools(context.Context) ([]db.PhoneToolRegistration, error)    { return nil, nil }
 func (s *meshStore) ClaimSend(context.Context, string, string, string) (string, error) {
-	return "new", nil
+	return "", nil
 }
 func (s *meshStore) SettleSend(context.Context, string, string) error { return nil }
 
@@ -438,7 +439,7 @@ func (s *meshStore) SaveMeshGroup(_ context.Context, _, center string, term int6
 	if s.groupErr != nil {
 		return s.groupErr
 	}
-	s.group = &meshGroup{Center: center, Term: term}
+	s.group = &federation.Group{Center: center, Term: term}
 	return nil
 }
 
@@ -602,8 +603,8 @@ func (s *meshStore) ListTodoDecisions(context.Context, string, bool) ([]db.TodoD
 func (s *meshStore) InsertTodoDecision(context.Context, db.TodoDecisionRow) (bool, error) {
 	return false, db.ErrTodoNotFound
 }
-func (s *meshStore) SetTodoDecisionSupersedes(context.Context, string, string, string, time.Time) (*db.TodoDecisionRow, error) {
-	return nil, db.ErrDecisionNotFound
+func (s *meshStore) SetTodoDecisionSupersedes(context.Context, string, string, string, time.Time) (*db.TodoDecisionRow, time.Time, error) {
+	return nil, time.Time{}, db.ErrDecisionNotFound
 }
 
 // Queue tests use Postgres; this unrelated fixture has no durable phone delivery store.

@@ -27,7 +27,7 @@ concurrency:
 jobs:
   changes:
     name: Manual path selection
-    runs-on: ubuntu-latest
+    runs-on: persona-linux-fast
     timeout-minutes: 10
     outputs:
       base: ${{ steps.base.outputs.base }}
@@ -69,8 +69,10 @@ jobs:
   guards:
     name: Manual repository guards
     needs: changes
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
+    runs-on: persona-linux-fast
+    # The repository privacy scan alone may run up to 900s on the grown tree
+    # (issue #39447), plus the remaining fast ratchets.
+    timeout-minutes: 25
     steps:
       # The commit privacy range, the migration freeze and the ratchets read the base, but only a few of its files: Git
       # fetches each missing one on demand, without the token checkout has dropped by then (the repository is public).
@@ -127,7 +129,7 @@ jobs:
     name: CI required
     needs: [changes, guards, server, web, android, apple, core, runtimes, desktop, scripts]
     if: always()
-    runs-on: ubuntu-latest
+    runs-on: persona-linux-fast
     timeout-minutes: 12
     steps:
       # required.py reads only the needs JSON and never calls git, so the default shallow checkout is enough.

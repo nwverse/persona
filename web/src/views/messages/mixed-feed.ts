@@ -5,6 +5,7 @@
 // Paging boundary rule: while any visible messaging source still has another unloaded page, items from other streams
 // older than the oldest loaded conversation of that paginated source wait until the next page loads, so older items
 // do not jump ahead of newer conversations on page 2. With no next page (or while searching) every matching item shows.
+import { botRowKeys, omitListedBotHomes } from "../../lib/agent-bot";
 import { matchesQuery, type AgentSession } from "../../lib/agents";
 import { resolveCodingAgentAvatar, resolveHostingEngine } from "../../lib/coding-agent-avatar";
 import { sessionPreview, sessionTitle } from "../../lib/format";
@@ -118,7 +119,7 @@ export function eligibleCodingSessions(sessions: readonly Session[]): Session[] 
     && !s.is_subagent
     && !s.folded_under
     && !s.hidden_by_directory,
-  );
+  ).filter((s) => !s.session_hidden);
 }
 
 /** Merge store `sessions` (complete rows) and `sessionSummaries` (paged list deltas) into one deduplicated list of active coding Agents. */
@@ -288,7 +289,9 @@ export function arrangeFeed(x: FeedInput): Feed {
 
   const codingPinList = x.codingPins ?? [];
   const codingPinSet = new Set(codingPinList);
-  const coding = showCoding ? eligibleCodingSessions(x.coding ?? []) : [];
+  const allEligibleCoding = showCoding ? eligibleCodingSessions(x.coding ?? []) : [];
+  const shownBotKeys = showAgents ? botRowKeys(agents) : new Set<string>();
+  const coding = showCoding ? omitListedBotHomes(allEligibleCoding, shownBotKeys) : [];
   const codingByKey = new Map(coding.map((s) => [codingSessionKey(s), s]));
   const pinnedCoding = codingPinList.flatMap((k) => codingByKey.get(k) ?? []);
   const restCoding = coding.filter((s) => !codingPinSet.has(codingSessionKey(s)));
@@ -316,7 +319,8 @@ export function arrangeFeed(x: FeedInput): Feed {
     const lark = filterConversations([...larkPinned, ...larkRows], q);
     const matchedMessaging = [...sourcePinned, ...sourceRest].filter((m) => matchesMessagingQuery(m, q));
     const matchedAgents = agents.filter((s) => matchesQuery(s, q));
-    const matchedCoding = coding.filter((s) => matchesCodingQuery(s, q, x.codingMeta?.(s)));
+    const matchedBotKeys = showAgents ? botRowKeys(matchedAgents) : new Set<string>();
+    const matchedCoding = omitListedBotHomes(allEligibleCoding, matchedBotKeys).filter((s) => matchesCodingQuery(s, q, x.codingMeta?.(s)));
     return {
       pinned: [],
       rows: interleave(lark, matchedAgents, matchedCoding, matchedMessaging),

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { blockReason, initialLauncher, launcherBlock, NOT_IN_TERMINAL, usableFirst } from "./launcher-health";
+import { blockReason, TERMINAL_REVIEW, initialLauncher, isLauncherNotLoggedIn, isUnavailableNotLoggedIn, launcherBlock, NOT_IN_TERMINAL, NOT_LOGGED_IN, usableFirst } from "./launcher-health";
 import { launcherBlockedReason, launcherErrorText } from "./machine-alerts";
 import type { Launcher } from "./types";
 
@@ -38,6 +38,12 @@ describe("launcherBlock", () => {
     }))!;
     expect(noise.detail).not.toContain("\u001b");
     expect(noise.detail).toContain("Error: 401");
+  });
+
+  it("gives Codex hook review its own terminal-action reason", () => {
+    const b = launcherBlock(l("codex", { state: "blocked", kind: TERMINAL_REVIEW }))!;
+    expect(b.reason).toBe("需要本人在该电脑的终端完成审核");
+    expect(b.notInTerminal).toBe(false);
   });
 
   it("gives other blocked classes their own line, and a generic one for a class it doesn't know", () => {
@@ -87,5 +93,20 @@ describe("usableFirst", () => {
     const list = [l("work_gw", { state: "blocked", kind: NOT_IN_TERMINAL }), l("claude", { state: "ok" }), l("team_gw", { state: "blocked", kind: "auth" }), l("slow", { state: "failing" })];
     expect(usableFirst(list).map((x) => x.name)).toEqual(["claude", "slow", "work_gw", "team_gw"]);
     expect(usableFirst([])).toEqual([]);
+  });
+
+  it("treats explicit not_logged_in launchers as non-usable while failing open when fields are absent", () => {
+    const signedOutByAuth: Launcher = { name: "claude", auth_status: NOT_LOGGED_IN };
+    const signedOutByHealth = l("codex", { state: NOT_LOGGED_IN });
+    const legacyUnknown = l("gw_claude");
+    expect(isLauncherNotLoggedIn(signedOutByAuth)).toBe(true);
+    expect(isLauncherNotLoggedIn(signedOutByHealth)).toBe(true);
+    expect(isLauncherNotLoggedIn(legacyUnknown)).toBe(false);
+    expect(isLauncherNotLoggedIn(undefined)).toBe(false);
+    expect(isUnavailableNotLoggedIn({ auth_status: NOT_LOGGED_IN })).toBe(true);
+    expect(isUnavailableNotLoggedIn({ code: NOT_LOGGED_IN })).toBe(true);
+    expect(isUnavailableNotLoggedIn({ code: "launcher_unhealthy" })).toBe(false);
+    expect(initialLauncher("claude", [signedOutByAuth, legacyUnknown])).toBe("gw_claude");
+    expect(usableFirst([signedOutByAuth, legacyUnknown, signedOutByHealth]).map((x) => x.name)).toEqual(["gw_claude", "claude", "codex"]);
   });
 });

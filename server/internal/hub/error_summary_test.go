@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/extwire"
+	"github.com/nwverse/persona/server/internal/hub/publicshare"
 )
 
 func TestHubErrorSummary(t *testing.T) {
@@ -93,7 +94,7 @@ func TestHubErrorSummary(t *testing.T) {
 	if view.Errors != 7 || view.ErrorsHours != 24 || len(view.Buckets) != 6 {
 		t.Fatalf("wrong summary: %+v", view)
 	}
-	h.upd.loaded = true
+	h.upd.Loaded = true
 	update, _ := getUpdate(t, h.upd)
 	if update.Process.Errors != view.Errors || update.Process.ErrorsHours != view.ErrorsHours {
 		t.Fatalf("process count %+v disagrees with summary %+v", update.Process, view)
@@ -139,7 +140,7 @@ func TestHubErrorSummaryRouteRedaction(t *testing.T) {
 		{"GET", "/i/<code>/docker", "GET /i/{code}/docker"},
 		{"GET", "/i/<code>/fixture-private-tail", "GET /i/{code}"},
 		{"GET", "/share/fixture-capability", "GET /share/{capability}"},
-		{"GET", publicSharePrefix + "<capability>/fixture-private-tail", "GET " + publicSharePrefix + "{capability}"},
+		{"GET", publicshare.AgentSharePrefix + "<capability>/fixture-private-tail", "GET " + publicshare.AgentSharePrefix + "{capability}"},
 	} {
 		if got := h.errorRoute(tc.method, tc.path); got != tc.want {
 			t.Errorf("%s %s: got %q, want %q", tc.method, tc.path, got, tc.want)

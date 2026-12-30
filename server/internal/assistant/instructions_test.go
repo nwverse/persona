@@ -7,12 +7,21 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/assistant/settings/retired"
+	"github.com/nwverse/persona/server/internal/assistant/settings/savedtest"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 )
 
+func newInstructionService(t *testing.T, f *fakeHub) *Service {
+	t.Helper()
+	s := newTestService(t, f)
+	newClaimedHealthExt(s)
+	return s
+}
+
 func TestRefreshInstructions(t *testing.T) {
 	f := healthHub()
-	s := newTestService(t, f)
+	s := newInstructionService(t, f)
 	setSettings(t, s, func(v *Settings) { v.MachineID = "server" })
 	main, health := s.assistantRel(), s.healthRel()
 	refresh := func(online bool, version string, want ...string) {
@@ -65,7 +74,7 @@ func (devices settingsSkillDevices) NodeAnnounced(machine, capability string) bo
 func TestRefreshInstructionsSettingsSkillCapability(t *testing.T) {
 	hub := healthHub()
 	hub.devices[0].Online = true
-	service := newTestService(t, hub)
+	service := newInstructionService(t, hub)
 	setSettings(t, service, func(settings *Settings) { settings.MachineID = "server" })
 	devices := &settingsSkillDevices{Devices: newFleetDevs()}
 	service.devs = devices
@@ -104,7 +113,7 @@ func TestPluginInstructionsBaseDigest(t *testing.T) {
 		asked = append(asked, a.Base)
 		return map[string]any{"instructions": "\n\n<!-- plugin notes (data) -->\nExtension words.\n", "skills": nil}, nil
 	})
-	s := newTestService(t, f)
+	s := newInstructionService(t, f)
 	setSettings(t, s, func(v *Settings) { v.MachineID = "server" })
 	s.refreshInstructions(ctx)
 	if len(asked) != 2 || len(asked[0]) != 32 || asked[1] != "" {
@@ -190,15 +199,17 @@ func TestRefreshInstructionsSkillChanged(t *testing.T) {
 	f := healthHub()
 	f.devices[0].Online = true
 	n := newSkillsNode(f, "v1")
-	s := newTestService(t, f)
+	s := newInstructionService(t, f)
 	mainDir, healthDir := s.assistantRel(), s.healthRel()
 	for _, step := range []struct {
 		digest     string
-		preference uint8
+		preference string
 	}{
-		{"v1", labsUnset}, {"v2", labsOff}, {"v3", labsOn},
+		{"v1", `{}`}, {"v2", `{"settings_v2":false}`}, {"v3", `{"settings_v2":true}`},
 	} {
-		setSettings(t, s, func(v *Settings) { v.MachineID, v.SettingsV2.state = "server", step.preference })
+		setSettings(t, s, func(v *Settings) {
+			v.MachineID, v.Retired = "server", savedtest.From[retired.Settings](step.preference)
+		})
 		n.digest, n.prepares = step.digest, nil
 		s.refreshInstructions(t.Context())
 		s.refreshInstructions(t.Context())
@@ -216,7 +227,7 @@ func TestRefreshInstructionsSkillsNeed(t *testing.T) {
 	f := healthHub()
 	f.devices[0].Online = true
 	n := newSkillsNode(f, "v1")
-	s := newTestService(t, f)
+	s := newInstructionService(t, f)
 	setSettings(t, s, func(v *Settings) { v.MachineID = "server" })
 	mainDir, healthDir := s.assistantRel(), s.healthRel()
 	s.refreshInstructions(ctx)

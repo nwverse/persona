@@ -13,7 +13,10 @@ import SwiftUI
         didSet {
             guard list !== oldValue else { return }
             listWatch = list?.observe(\.contentOffset, options: [.new]) { @Sendable [weak self] _, _ in
-                MainActor.assumeIsolated { self?.keepHeld() }
+                MainActor.assumeIsolated {
+                    self?.keepHeld()
+                    self?.reachedNewest()
+                }
             }
         }
     }
@@ -29,12 +32,40 @@ import SwiftUI
         }
         attachment = owner
         self.list = list
+        if touches.view !== list {
+            touches.pin = self
+            list.addGestureRecognizer(touches)
+        }
+        reachedNewest()
+    }
+
+    /// Whether a finger has been on the list since the chat last landed on a line: from then on nothing moves under it, a tap
+    /// on a link included (`movesReader`).
+    var touched = false
+    private lazy var touches = TouchWatch()
+
+    /// Sees each touch on the list as it begins and takes none: it has failed before anything could wait for it.
+    private final class TouchWatch: UIGestureRecognizer {
+        weak var pin: ChatPin?
+
+        init() {
+            super.init(target: nil, action: nil)
+            cancelsTouchesInView = false
+            delaysTouchesBegan = false
+            delaysTouchesEnded = false
+        }
+
+        override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
+            pin?.touched = true
+            state = .failed
+        }
     }
 
     func detach(owner: ObjectIdentifier) {
         guard attachment == owner else { return }
         if jumps.running { jumps.cancel() }
         release()
+        leftReading = readsHistory
         list = nil
         attachment = nil
     }
@@ -43,6 +74,45 @@ import SwiftUI
     var measuredNewestGap: CGFloat? {
         guard let list else { return nil }
         return list.contentOffset.y + list.adjustedContentInset.top
+    }
+
+    /// Whether the chat shows something older than its newest end; off the screen (a page over it), whether it did.
+    var readsHistory: Bool { measuredNewestGap.map { $0 > 0.5 } ?? leftReading }
+    private var leftReading = false
+
+    /// Set by the chat: whether it keeps the line it was opened at in place itself now.
+    var keepsPlace: (() -> Bool)?
+
+    /// Whether a row that changes its height moves what is read: the newest end stays in place, and so does the line the chat
+    /// was opened at until the user touches the list.
+    var movesReader: Bool { readsHistory && (touched || keepsPlace?() != true) }
+
+    /// What waits for the list to be back at its newest end (`FilePresence.settled`).
+    private var atNewest: (() -> Void)?
+
+    /// Whether something waits for the newest end.
+    var waits: Bool { atNewest != nil }
+
+    /// Runs what waits for the newest end now: the chat keeps its line in place itself (`keepsPlace`).
+    func runWaiting() {
+        guard let run = atNewest else { return }
+        atNewest = nil
+        run()
+    }
+
+    /// Runs `run` once the list is at its newest end.
+    func whenAtNewest(_ run: @escaping () -> Void) {
+        atNewest = run
+        reachedNewest()
+    }
+
+    private func reachedNewest() {
+        guard atNewest != nil, !readsHistory else { return }
+        Task { @MainActor [weak self] in // not while the list lays out
+            guard let self, let run = atNewest, !readsHistory else { return }
+            atNewest = nil
+            run()
+        }
     }
 
     /// Reasserts an already requested edge using the current UIKit offset, which may differ from SwiftUI's last report.
@@ -69,11 +139,25 @@ import SwiftUI
     /// newest end while following, it goes up to the top bar (`riseTop`) first, what opened growing up from the newest
     /// end, which stays on screen (#3757).
     var toggled: ((_ closing: Bool) -> (keep: Bool, rise: Bool))?
-    /// Set by the chat: how high on screen (window y) a held row may rise, just under the top bar.
+    /// Set by the chat: how high on screen (in `MessageMenu.area`) a held row may rise, just under the top bar.
     var riseTop: CGFloat = 0
+    /// Set by the chat: the list's full frame in `MessageMenu.area`, matching `Spot.y` and `show(_:bottom:)`.
+    var listFrame: CGRect?
     /// Set by the chat: a kept hold whose header the list could not keep where it was (a work line folded at the newest
     /// end, `glide`) took the list to the newest end. The chat follows again from there (#1173).
     var landed: (() -> Void)?
+    /// Set by the chat: whether `key`'s row is currently drawn in the viewport (`scratch.drawnLines`). While the held
+    /// header is still drawn on screen, `watch()` must not extrapolate `list.contentSize.height` growth onto
+    /// `contentOffset.y` (in a long chat, `LazyVStack` re-estimating older rows above the header would teleport the list
+    /// screens upward into old history).
+    var isRowDrawn: ((String) -> Bool)?
+
+    /// Whether `watch()` may extrapolate `list.contentSize.height` growth onto `contentOffset.y`. Only allowed when the
+    /// held header has not yet reported a geometry move AND is no longer drawn on screen (genuinely evicted in one pass).
+    nonisolated static func shouldWatchContentGrowth(reported: Bool, rowDrawn: Bool?) -> Bool {
+        guard !reported else { return false }
+        return rowDrawn != true
+    }
 
     func unregisterCallbacks() {
         release()
@@ -81,6 +165,8 @@ import SwiftUI
         onRising = nil
         toggled = nil
         landed = nil
+        keepsPlace = nil
+        isRowDrawn = nil
         #if DEBUG && (os(iOS) || os(visionOS))
         PagePerf.touchers.removeValue(forKey: ObjectIdentifier(self))
         #endif
@@ -181,6 +267,10 @@ import SwiftUI
                 try? await Task.sleep(for: .milliseconds(16))
                 guard let self, let h = self.held, !h.reported, let list = self.list else { return }
                 if list.isTracking || list.isDecelerating { return }
+                // While the tapped header is still drawn on screen, any genuine expansion below it reports its exact
+                // content shift through `moved(_:to:)`; `contentSize.height` changes before that come from LazyVStack
+                // re-estimating older rows above the header and must not teleport the scroll offset upward.
+                guard Self.shouldWatchContentGrowth(reported: h.reported, rowDrawn: self.isRowDrawn?(h.key)) else { continue }
                 let grown = list.contentSize.height - h.height
                 guard grown > 0.5 else { continue }
                 self.rising(grown)
@@ -539,7 +629,9 @@ import SwiftUI
         // Opened at the newest end while following, it rises to show what opened (`rise`, #3757): that hold does this.
         if let h = held, h.key == key, h.rise > 0 { return }
         // The list is upside down: its content top inset is the composer side on screen, its bottom inset the far side.
-        let frame = list.convert(list.bounds, to: nil)
+        // Use the chat's `MessageMenu.area` list frame when reported so `top`, `bottom`, and `frame` share one coordinate
+        // space even in a presented sheet offset from the window origin (#48751).
+        let frame = listFrame ?? list.convert(list.bounds, to: nil)
         let inset = list.adjustedContentInset
         let edge = frame.maxY - inset.top, gap = list.contentOffset.y + inset.top
         let over = bottom - edge, room = top - (frame.minY + inset.bottom)
@@ -748,9 +840,10 @@ private struct ChatPinReport: ViewModifier {
 
     func body(content: Content) -> some View {
         if let pin {
-            // The content is upside down: the row's top on screen is its far edge there.
+            // The content is upside down: the row's top on screen is its far edge there. Measure in the chat page's
+            // named coordinate space (quantized to whole points) so horizontal shell/drawer slides never fire updates.
             content.onGeometryChange(for: ChatPin.Spot.self, of: {
-                ChatPin.Spot(y: $0.frame(in: .global).minY, content: $0.frame(in: .named(ChatPin.space)).maxY)
+                ChatPin.Spot(y: $0.frame(in: .named(MessageMenu.area)).minY.rounded(), content: $0.frame(in: .named(ChatPin.space)).maxY)
             }) { pin.moved(key, to: $0) }
         } else {
             content

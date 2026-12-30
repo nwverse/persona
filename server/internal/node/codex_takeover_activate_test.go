@@ -1,3 +1,5 @@
+//go:build !node_shard || node_codex
+
 package node
 
 import (
@@ -15,101 +17,17 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
-	"github.com/nwverse/persona/server/internal/agentexec/codex/codexhome"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/node/agentexec"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
 	"github.com/nwverse/persona/server/internal/proto"
 )
-
-type fakeTakeoverLauncherHost struct {
-	kind        string
-	readText    string
-	readBySrc   map[string]string
-	readErr     error
-	readSources []string
-	onRead      func(host.ReadOpts)
-	pids        []int
-	pidsErr     error
-	keysSent    [][]string
-	keysErr     error
-	paneEnv     string
-	workspace   string
-}
-
-func (h *fakeTakeoverLauncherHost) Kind() string                   { return h.kind }
-func (h *fakeTakeoverLauncherHost) PaneEnv() string                { return h.paneEnv }
-func (h *fakeTakeoverLauncherHost) Version(context.Context) string { return "1.0" }
-func (h *fakeTakeoverLauncherHost) Snapshot(context.Context) (*host.Layout, error) {
-	return &host.Layout{}, nil
-}
-func (h *fakeTakeoverLauncherHost) Agents(context.Context) ([]host.Agent, error) { return nil, nil }
-func (h *fakeTakeoverLauncherHost) Agent(context.Context, host.PaneRef) (*host.Agent, error) {
-	return nil, host.ErrNoAgent
-}
-func (h *fakeTakeoverLauncherHost) Read(_ context.Context, _ host.PaneRef, opts host.ReadOpts) (string, error) {
-	h.readSources = append(h.readSources, opts.Source)
-	if h.onRead != nil {
-		h.onRead(opts)
-	}
-	if h.readBySrc != nil {
-		if text, ok := h.readBySrc[opts.Source]; ok {
-			return text, h.readErr
-		}
-	}
-	return h.readText, h.readErr
-}
-func (h *fakeTakeoverLauncherHost) SendText(context.Context, host.PaneRef, string) error { return nil }
-func (h *fakeTakeoverLauncherHost) SendKeys(_ context.Context, _ host.PaneRef, keys ...string) error {
-	h.keysSent = append(h.keysSent, slices.Clone(keys))
-	return h.keysErr
-}
-func (h *fakeTakeoverLauncherHost) Prompt(context.Context, host.PaneRef, string) error { return nil }
-func (h *fakeTakeoverLauncherHost) PaneProcesses(context.Context, host.PaneRef) ([]int, error) {
-	return slices.Clone(h.pids), h.pidsErr
-}
-func (h *fakeTakeoverLauncherHost) Spaces(context.Context) ([]host.Space, error) {
-	return nil, nil
-}
-func (h *fakeTakeoverLauncherHost) CreateSpace(context.Context, string, string) (*host.Created, error) {
-	return &host.Created{SpaceID: "s1", SlotID: "t1", Pane: host.PaneRef{Kind: h.kind, ID: "p1"}}, nil
-}
-func (h *fakeTakeoverLauncherHost) CreateSlot(context.Context, string, string, string) (*host.Created, error) {
-	return &host.Created{SpaceID: "s1", SlotID: "t1", Pane: host.PaneRef{Kind: h.kind, ID: "p1"}}, nil
-}
-func (h *fakeTakeoverLauncherHost) Run(context.Context, host.PaneRef, string) error { return nil }
-func (h *fakeTakeoverLauncherHost) NameAgent(context.Context, host.PaneRef, string) error {
-	return nil
-}
 
 var (
 	_ host.Host     = (*fakeTakeoverLauncherHost)(nil)
 	_ host.Launcher = (*fakeTakeoverLauncherHost)(nil)
 )
-
-func writeCodexTestRollout(t *testing.T, home, thread, cwd, originator string, source any, at time.Time, extra ...string) string {
-	t.Helper()
-	dir := filepath.Join(home, "sessions", at.UTC().Format("2006"), at.UTC().Format("01"), at.UTC().Format("02"))
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	payload := map[string]any{"id": thread, "cwd": cwd}
-	if originator != "" {
-		payload["originator"] = originator
-	}
-	if source != nil {
-		payload["source"] = source
-	}
-	meta, _ := json.Marshal(map[string]any{"timestamp": at.UTC().Format(time.RFC3339Nano), "type": "session_meta", "payload": payload})
-	lines := append([]string{string(meta)}, extra...)
-	path := filepath.Join(dir, "rollout-2026-11-23T10-00-00-"+thread+".jsonl")
-	if err := os.WriteFile(path, []byte(strings.Join(lines, "\n")+"\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chtimes(path, at, at); err != nil {
-		t.Fatal(err)
-	}
-	return path
-}
 
 func codexEventAt(kind string, at time.Time) string {
 	b, _ := json.Marshal(map[string]any{
@@ -740,11 +658,11 @@ func TestCodexTakeoverColdResumeSurvivesConcurrentRefresh(t *testing.T) {
 			if err != nil {
 				return
 			}
-			var m codexMessage
+			var m agentexec.CodexMessage
 			if json.Unmarshal(b, &m) != nil || len(m.ID) == 0 {
 				continue
 			}
-			go func(m codexMessage) {
+			go func(m agentexec.CodexMessage) {
 				var p map[string]any
 				_ = json.Unmarshal(m.Params, &p)
 				tid, _ := p["threadId"].(string)
@@ -882,9 +800,9 @@ func TestCodexTakeoverRowReusesListPassDesktopProbe(t *testing.T) {
 	n.takeovers.lockHeld = func(codexSource) bool { return false }
 
 	// A bus seen by the list pass still reports app_running even though a fresh probe would find no live socket.
-	pass := newCodexListPass()
-	pass.desktop[src.home] = true
-	got := n.codexTakeoverRowIn(id, src, quickMeta{}, false, pass)
+	pass := newListRound()
+	pass.codex.desktop[src.home] = true
+	got := n.codexTakeoverRowIn(id, src, quickMeta{}, false, pass.codexFacts())
 	if got == nil || got.CanResume || got.Reason != "app_running" || !got.AppOwned {
 		t.Fatalf("pass-cached desktop probe was bypassed: got %+v", got)
 	}
@@ -930,11 +848,11 @@ func TestCodexTakeoverColdResumeRollbackNotResurrectedByConcurrentRefresh(t *tes
 			if err != nil {
 				return
 			}
-			var m codexMessage
+			var m agentexec.CodexMessage
 			if json.Unmarshal(b, &m) != nil || len(m.ID) == 0 {
 				continue
 			}
-			go func(m codexMessage) {
+			go func(m agentexec.CodexMessage) {
 				var p map[string]any
 				_ = json.Unmarshal(m.Params, &p)
 				tid, _ := p["threadId"].(string)
@@ -1045,7 +963,7 @@ func TestCodexTakeoverColdResumeDeliversApprovalAnsweredBeforeResumeReply(t *tes
 	id := n.registerCodex(home, remoteRaw, path)
 
 	releaseResume := make(chan struct{})
-	replyGot := make(chan codexMessage, 1)
+	replyGot := make(chan agentexec.CodexMessage, 1)
 	var writeMu sync.Mutex
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		c, err := websocket.Accept(w, r, nil)
@@ -1066,7 +984,7 @@ func TestCodexTakeoverColdResumeDeliversApprovalAnsweredBeforeResumeReply(t *tes
 			if err != nil {
 				return
 			}
-			var m codexMessage
+			var m agentexec.CodexMessage
 			if json.Unmarshal(b, &m) != nil {
 				continue
 			}
@@ -1080,7 +998,7 @@ func TestCodexTakeoverColdResumeDeliversApprovalAnsweredBeforeResumeReply(t *tes
 			if len(m.ID) == 0 {
 				continue
 			}
-			go func(m codexMessage) {
+			go func(m agentexec.CodexMessage) {
 				var p map[string]any
 				_ = json.Unmarshal(m.Params, &p)
 				tid, _ := p["threadId"].(string)

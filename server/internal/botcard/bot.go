@@ -41,6 +41,23 @@ func FromOfficialConnection(ctx context.Context) bool {
 	return ctx.Value(officialConnectionKey{}) == true
 }
 
+type ownerMessageKey struct{}
+
+// WithMessageOwner binds the paired user's verified identity to this event alone.
+// Synthetic replies and other messages sharing the same context cannot inherit it.
+func WithMessageOwner(ctx context.Context, ev MessageEvent, owner string) context.Context {
+	id := ""
+	if ev.Sender.SenderType == "user" && strings.TrimSpace(owner) != "" && ev.Sender.SenderID.OpenID == owner {
+		id = ev.Message.MessageID
+	}
+	return context.WithValue(ctx, ownerMessageKey{}, id)
+}
+
+// IsOwnerMessage is independent of the stronger proof required for card actions.
+func IsOwnerMessage(ctx context.Context, id string) bool {
+	return id != "" && ctx.Value(ownerMessageKey{}) == id
+}
+
 type verifiedOwnerProofKey struct{}
 
 // WithVerifiedOwnerProof marks a card press the bot manager verified as the paired owner through the official
@@ -105,6 +122,7 @@ type ConfigureReport struct {
 	VersionID  string         // the version the publish created, when the answer carried one
 	Skipped    bool           // nothing was tried (a private domain)
 	Issue      ConfigureIssue // "" when everything it tried worked
+	Code       int            // platform numeric error code or HTTP status for a failure, for logging only
 	Detail     string         // the platform's own words for a failure, for the log only
 }
 
@@ -186,6 +204,39 @@ type TokenSource interface {
 	TenantToken(ctx context.Context) (token string, lifetime time.Duration, err error)
 	// Endpoint is the long connection's address and the ping interval the platform asked for (0: its default).
 	Endpoint(ctx context.Context) (url string, ping time.Duration, err error)
+}
+
+// EndpointConfig is the long connection's address and platform client settings supplied by a TokenSource.
+// ReconnectCount, ReconnectInterval and ReconnectNonce carry the raw ClientConfig values (0: unset).
+type EndpointConfig struct {
+	url               string
+	ping              time.Duration
+	reconnectCount    int
+	reconnectInterval int
+	reconnectNonce    int
+}
+
+// NewEndpointConfig constructs an EndpointConfig with raw ClientConfig reconnect fields (0: unset).
+func NewEndpointConfig(url string, ping time.Duration, reconnectCount, reconnectInterval, reconnectNonce int) EndpointConfig {
+	return EndpointConfig{
+		url:               url,
+		ping:              ping,
+		reconnectCount:    reconnectCount,
+		reconnectInterval: reconnectInterval,
+		reconnectNonce:    reconnectNonce,
+	}
+}
+
+func (c EndpointConfig) URL() string            { return c.url }
+func (c EndpointConfig) Ping() time.Duration    { return c.ping }
+func (c EndpointConfig) ReconnectCount() int    { return c.reconnectCount }
+func (c EndpointConfig) ReconnectInterval() int { return c.reconnectInterval }
+func (c EndpointConfig) ReconnectNonce() int    { return c.reconnectNonce }
+
+// EndpointConfigSource is an optional extension of TokenSource that preserves the full endpoint ClientConfig
+// (reconnect count, interval and nonce) alongside the address and ping interval.
+type EndpointConfigSource interface {
+	EndpointConfig(ctx context.Context) (EndpointConfig, error)
 }
 
 // Handler takes one event's payload (the JSON Feishu would POST to a webhook) and returns what to answer: nil for an

@@ -1,10 +1,13 @@
 // The multi-role stage pipeline (Labs: collaboration_roles): one durable document per to-do, served by the manager.
 // Only loaded when the Labs switch is on; a default install makes no request.
 import { api } from "./api";
+import type { CriterionArtifact } from "./criterion-evidence-wire";
 import { MANAGER_HEADER } from "./manager-choice";
 import { apiTaskTwin } from "./task-twin";
-import type { RolePipelineSeatState, RolePipelineStageKind, RolePipelineState } from "./task-core-wire";
-export type { RolePipelineSeatState, RolePipelineStageKind, RolePipelineState };
+import type {
+  RolePipelineEffectiveState, RolePipelineRecoveryKind, RolePipelineSeatState, RolePipelineStageKind, RolePipelineState, RolePipelineSummary,
+} from "./task-core-wire";
+export type { RolePipelineEffectiveState, RolePipelineRecoveryKind, RolePipelineSeatState, RolePipelineStageKind, RolePipelineState };
 
 export type RoleStageKind = RolePipelineStageKind;
 
@@ -67,11 +70,24 @@ export interface RolePipelineAttempt {
   at: string;
 }
 
+export interface RolePipelineReviewCheck {
+  criterion: string;
+  met: boolean;
+  evidence?: string;
+  index?: number;
+  /** Structured artifacts attached to this check by task_review. */
+  artifacts?: CriterionArtifact[];
+}
+
 export interface RolePipelineRework {
   from_stage: number;
   to_stage: number;
   round: number;
   findings: string[];
+  /** Full structured review checks carried into the stage handoff. */
+  checks?: RolePipelineReviewCheck[];
+  /** Server-internal idempotency key persisted with the rework; clients treat it as optional metadata. */
+  request_key?: string;
   head?: string;
   artifact_ref?: string;
   summary?: string;
@@ -97,6 +113,9 @@ export interface RolePipeline {
   stages: RolePipelineStage[];
   max_rework_rounds: number;
   state: RolePipelineState;
+  /** Closure reason recorded when a task settled an active pipeline (accepted, cancelled, closed or taken over). */
+  closed_reason?: string;
+  closed_at?: string;
   current: number;
   rework_rounds: number;
   attempts?: RolePipelineAttempt[];
@@ -112,6 +131,8 @@ export interface RolePipeline {
 
 export interface RolePipelineResponse {
   pipeline?: RolePipeline;
+  summary?: RolePipelineSummary;
+  replayed?: boolean;
 }
 
 export interface CollaborationRole {
@@ -173,16 +194,65 @@ export async function startRolePipeline(todoId: string, manager: string | undefi
   return res.pipeline;
 }
 
-export async function hotSwapRole(todoId: string, manager: string | undefined, role: string, reason?: string): Promise<RolePipeline> {
+/** Optimistic-concurrency and replay options shared by pipeline writes that the recovery surface sends. */
+export interface RolePipelineWriteOptions {
+  expectedRevision?: number;
+  idempotencyKey?: string;
+  runtime?: string;
+  model?: string;
+  launcher?: string;
+}
+
+export function newRolePipelineKey(): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") return crypto.randomUUID();
+  return `rp-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+export async function hotSwapRole(todoId: string, manager: string | undefined, role: string, reason?: string, options?: RolePipelineWriteOptions): Promise<RolePipeline> {
+  const json = {
+    role, reason,
+    ...(options?.runtime ? { runtime: options.runtime } : {}),
+    ...(options?.model ? { model: options.model } : {}),
+    ...(options?.launcher ? { launcher: options.launcher } : {}),
+    ...(options?.expectedRevision ? { expected_revision: options.expectedRevision } : {}),
+    ...(options?.idempotencyKey ? { idempotency_key: options.idempotencyKey } : {}),
+  };
   const res = await apiTaskTwin<RolePipelineResponse>(`/tasks/${encodeURIComponent(todoId)}/pipeline/hot-swap`, `/todos/${encodeURIComponent(todoId)}/pipeline/hot-swap`, {
-    method: "POST", headers: headers(manager), json: { role, reason },
+    method: "POST", headers: headers(manager), json,
   });
   if (!res.pipeline) throw new Error("no pipeline");
   return res.pipeline;
 }
 
-export async function cancelRolePipeline(todoId: string, manager?: string): Promise<RolePipeline> {
+export async function cancelRolePipeline(todoId: string, manager?: string, options?: Pick<RolePipelineWriteOptions, "expectedRevision" | "idempotencyKey">): Promise<RolePipeline> {
+  const json = {
+    ...(options?.expectedRevision ? { expected_revision: options.expectedRevision } : {}),
+    ...(options?.idempotencyKey ? { idempotency_key: options.idempotencyKey } : {}),
+  };
   const res = await apiTaskTwin<RolePipelineResponse>(`/tasks/${encodeURIComponent(todoId)}/pipeline/cancel`, `/todos/${encodeURIComponent(todoId)}/pipeline/cancel`, {
+    method: "POST", headers: headers(manager), json,
+  });
+  if (!res.pipeline) throw new Error("no pipeline");
+  return res.pipeline;
+}
+
+/** Apply one server-recommended recovery action with its optimistic revision and idempotency key. */
+export async function recoverRolePipeline(todoId: string, manager: string | undefined, action: RolePipelineRecoveryKind, options?: Pick<RolePipelineWriteOptions, "expectedRevision" | "idempotencyKey"> & { note?: string }): Promise<RolePipelineResponse> {
+  const json = {
+    action,
+    ...(options?.expectedRevision ? { expected_revision: options.expectedRevision } : {}),
+    ...(options?.idempotencyKey ? { idempotency_key: options.idempotencyKey } : {}),
+    ...(options?.note ? { note: options.note } : {}),
+  };
+  const res = await apiTaskTwin<RolePipelineResponse>(`/tasks/${encodeURIComponent(todoId)}/pipeline/recover`, `/todos/${encodeURIComponent(todoId)}/pipeline/recover`, {
+    method: "POST", headers: headers(manager), json,
+  });
+  if (!res.pipeline) throw new Error("no pipeline");
+  return res;
+}
+
+export async function resumeRolePipeline(todoId: string, manager?: string): Promise<RolePipeline> {
+  const res = await apiTaskTwin<RolePipelineResponse>(`/tasks/${encodeURIComponent(todoId)}/pipeline/resume`, `/todos/${encodeURIComponent(todoId)}/pipeline/resume`, {
     method: "POST", headers: headers(manager), json: {},
   });
   if (!res.pipeline) throw new Error("no pipeline");
@@ -209,20 +279,22 @@ export async function dispatchRoleAgent(todoId: string, manager: string | undefi
 }
 
 export function shortHead(head?: string): string {
-  if (!head) return "";
+  if (!head || !/^[a-f0-9]{7,64}$/i.test(head)) return "";
   return head.slice(0, 10);
 }
 
-/** A task status (lib/todos.ts TodoStatus) that says its Agent stopped without a stage receipt: cut off by an error
- *  (Interrupted), held by a usage limit, or never started (Didn't start). */
-export type RolePipelineStop = "interrupted" | "usage_limit" | "failed";
+/** A task status or server effective state that says a stage stopped without a receipt: its Agent stopped normally
+ *  without delivering one (receipt_missing), was cut off by an error (interrupted), held by a usage limit
+ *  (usage_limit), or never started (failed). */
+export type RolePipelineStop = "interrupted" | "usage_limit" | "failed" | "receipt_missing";
 
 /** The task's own status, when it says the current stage's Agent stopped while the pipeline is still active (ready,
  *  running or rework). The document moves only on receipts, cancel and rework, and nothing is inferred from an Agent
  *  stopping, so a stage whose Agent stopped on an error still reads `running` there (#33033). The pipeline's surfaces then
  *  say the task's status instead, so they never contradict its row and header. Undefined otherwise: a pipeline that waits
  *  for review, passed, needs the user or ended keeps its own word, and so does one whose task works, waits or asks. */
-export function rolePipelineStop(state: RolePipelineState | undefined, taskStatus: string | undefined): RolePipelineStop | undefined {
+export function rolePipelineStop(state: RolePipelineState | RolePipelineEffectiveState | undefined, taskStatus: string | undefined): RolePipelineStop | undefined {
+  if (state === "receipt_missing" || state === "interrupted" || state === "usage_limit" || state === "failed") return state;
   if (state !== "ready" && state !== "running" && state !== "rework") return undefined;
   return taskStatus === "interrupted" || taskStatus === "usage_limit" || taskStatus === "failed" ? taskStatus : undefined;
 }

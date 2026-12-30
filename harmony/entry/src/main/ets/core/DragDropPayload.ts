@@ -19,6 +19,19 @@ export interface SanitizedDropPayload {
 }
 
 const ALLOWED_URI_SCHEMES: readonly string[] = ['file://', 'datashare://', 'dataability://'];
+const ROOT_FORBIDDEN_SYSTEM_PATH_RE: RegExp =
+  /^\/+(?:etc|proc|sys|dev|root|system|vendor)(?:\/|$)|^\/+data\/(?:local|system)(?:\/|$)/i;
+
+function clipUtf16Boundary(value: string, maxUnits: number): string {
+  const cap = Math.max(0, Math.floor(maxUnits));
+  if (cap === 0 || !value) return '';
+  if (value.length <= cap) return value;
+  const lastCode = value.charCodeAt(cap - 1);
+  if (lastCode >= 0xd800 && lastCode <= 0xdbff) {
+    return value.slice(0, cap - 1);
+  }
+  return value.slice(0, cap);
+}
 
 export function sanitizeDropText(raw: string | undefined | null, limit: number = MAX_DROP_TEXT_CHARS): string {
   if (typeof raw !== 'string' || !raw) return '';
@@ -32,6 +45,15 @@ export function sanitizeDropText(raw: string | undefined | null, limit: number =
       out += '\n';
       continue;
     }
+    if (code >= 0xd800 && code <= 0xdbff && i + 1 < raw.length) {
+      const nextCode = raw.charCodeAt(i + 1);
+      if (nextCode >= 0xdc00 && nextCode <= 0xdfff) {
+        if (out.length + 2 > cap) break;
+        out += ch + raw.charAt(i + 1);
+        i++;
+        continue;
+      }
+    }
     if (ch === '\n' || ch === '\t' || (code >= 0x20 && code !== 0x7f)) {
       out += ch;
     }
@@ -39,24 +61,80 @@ export function sanitizeDropText(raw: string | undefined | null, limit: number =
   return out;
 }
 
-function hasTraversalSegment(candidate: string): boolean {
-  if (/%2e%2e/i.test(candidate)) return true;
-  const check = (value: string): boolean => {
-    const normalized = value.replace(/\\/g, '/');
-    const parts = normalized.split('/');
-    for (const part of parts) {
-      if (part === '..') return true;
-    }
-    return false;
-  };
-  if (check(candidate)) return true;
-  try {
-    const decoded = decodeURIComponent(candidate);
-    if (check(decoded)) return true;
-  } catch (_) {
-    return true;
+function hasControlChars(value: string): boolean {
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) return true;
   }
   return false;
+}
+
+function hasDotDotSegment(value: string): boolean {
+  const normalized = value.replace(/\\/g, '/');
+  const parts = normalized.split('/');
+  for (const part of parts) {
+    if (part === '..') return true;
+  }
+  return false;
+}
+
+function decodeNextPercentLayer(value: string): string {
+  return value.replace(/(?:%[0-9a-fA-F]{2})+/g, (seq: string): string => {
+    try {
+      return decodeURIComponent(seq);
+    } catch (_) {
+      return seq.replace(/%[0-7][0-9a-fA-F]/g, (asciiHex: string): string => {
+        return String.fromCharCode(parseInt(asciiHex.slice(1), 16));
+      });
+    }
+  });
+}
+
+function decodeUriLayers(candidate: string): string | undefined {
+  let current = candidate;
+  for (let pass = 0; pass < 4; pass++) {
+    if (hasControlChars(current) || hasDotDotSegment(current)) return undefined;
+    let next = current;
+    if (pass === 0) {
+      try {
+        next = decodeURIComponent(current);
+      } catch (_) {
+        return undefined;
+      }
+    } else {
+      next = decodeNextPercentLayer(current);
+    }
+    if (next === current) return current;
+    current = next;
+  }
+  if (hasControlChars(current) || hasDotDotSegment(current)) return undefined;
+  return decodeNextPercentLayer(current) === current ? current : undefined;
+}
+
+function canonicalizeFileUriPath(rawPath: string): string {
+  const segments = rawPath.split('/');
+  const kept: string[] = [];
+  for (let i = 0; i < segments.length; i++) {
+    const seg = segments[i];
+    if (!seg || seg === '.') continue;
+    kept.push(seg);
+  }
+  return '/' + kept.join('/');
+}
+
+function hasTraversalSegment(candidate: string): boolean {
+  if (/%2e%2e/i.test(candidate)) return true;
+  return decodeUriLayers(candidate) === undefined;
+}
+
+function extractAuthorityPart(remainder: string): string {
+  for (let i = 0; i < remainder.length; i++) {
+    const ch = remainder.charAt(i);
+    if (ch === '/' || ch === '?' || ch === '#') {
+      return remainder.slice(0, i);
+    }
+  }
+  return remainder;
 }
 
 export function isSafeDropUri(rawUri: string | undefined | null): boolean {
@@ -68,19 +146,30 @@ export function isSafeDropUri(rawUri: string | undefined | null): boolean {
     if (code <= 0x1f || code === 0x7f || code === 0x20) return false;
   }
   const lower = trimmed.toLowerCase();
-  let schemeMatched = false;
-  let schemeLen = 0;
+  let matchedScheme = '';
   for (const scheme of ALLOWED_URI_SCHEMES) {
     if (lower.startsWith(scheme)) {
-      schemeMatched = true;
-      schemeLen = scheme.length;
+      matchedScheme = scheme;
       break;
     }
   }
-  if (!schemeMatched) return false;
-  const remainder = trimmed.slice(schemeLen);
+  if (!matchedScheme) return false;
+  const remainder = trimmed.slice(matchedScheme.length);
   if (!remainder) return false;
-  if (hasTraversalSegment(remainder)) return false;
+  if (extractAuthorityPart(remainder).includes('@')) return false;
+  if (/%2e%2e/i.test(remainder)) return false;
+  const decodedRemainder = decodeUriLayers(remainder);
+  if (decodedRemainder === undefined) return false;
+  if (decodedRemainder.includes('\\')) return false;
+  if (extractAuthorityPart(decodedRemainder).includes('@')) return false;
+  if (matchedScheme === 'file://') {
+    const slashIdx = decodedRemainder.indexOf('/');
+    const rawPathPart = slashIdx >= 0 ? decodedRemainder.slice(slashIdx).split(/[?#]/)[0] : '';
+    if (rawPathPart) {
+      const canonicalPath = canonicalizeFileUriPath(rawPathPart);
+      if (ROOT_FORBIDDEN_SYSTEM_PATH_RE.test(canonicalPath)) return false;
+    }
+  }
   return true;
 }
 
@@ -146,12 +235,12 @@ export function mergeDroppedTextIntoDraft(
   const cleanDrop = sanitizeDropText(droppedText, MAX_DROP_TEXT_CHARS).trim();
   if (!cleanDrop) return currentDraft;
   if (!currentDraft) {
-    return cleanDrop.slice(0, maxLength);
+    return clipUtf16Boundary(cleanDrop, maxLength);
   }
   const needsGap = !/\s$/.test(currentDraft);
   const separator = needsGap ? '\n' : '';
   const combined = currentDraft + separator + cleanDrop;
-  return combined.length <= maxLength ? combined : combined.slice(0, maxLength);
+  return combined.length <= maxLength ? combined : clipUtf16Boundary(combined, maxLength);
 }
 
 export const CROSS_PANE_ENVELOPE_PREFIX: string = 'persona-dnd:v1:';
@@ -246,6 +335,108 @@ export interface NormalizedComposerDrop {
   readonly chipLabels: string[];
   readonly rejectedCount: number;
   readonly duplicateExistingCount: number;
+}
+
+class ComposerDropSpan {
+  readonly item: CrossPaneDropPayload;
+  readonly offset: number;
+  readonly inserted: string;
+  constructor(item: CrossPaneDropPayload, offset: number, inserted: string) {
+    this.item = item;
+    this.offset = offset;
+    this.inserted = inserted;
+  }
+}
+
+/** A chip can only remove the text the drop introduced. Preserve the original
+ * whitespace and identical snippets the author typed. An overlapping edit
+ * relinquishes the chip without changing the user's draft. */
+export class ComposerDropSelection {
+  readonly owner: string;
+  readonly text: string;
+  private readonly spans: ComposerDropSpan[];
+  readonly chips: CrossPaneDropPayload[];
+
+  constructor(owner: string = '', text: string = '', spans: ComposerDropSpan[] = []) {
+    this.owner = owner;
+    this.text = text;
+    this.spans = spans;
+    this.chips = spans.map((span: ComposerDropSpan): CrossPaneDropPayload => span.item);
+  }
+
+  current(owner: string, text: string): ComposerDropSelection {
+    if (owner !== this.owner) return new ComposerDropSelection(owner, text);
+    if (text === this.text) return this;
+    if (!text || !this.spans.length) return new ComposerDropSelection(owner, text);
+    const oldLen = this.text.length, newLen = text.length;
+    const minLen = Math.min(oldLen, newLen);
+    let maxPrefix = 0;
+    while (maxPrefix < minLen && this.text[maxPrefix] === text[maxPrefix]) maxPrefix++;
+    let maxSuffix = 0;
+    while (maxSuffix < minLen && this.text[oldLen - 1 - maxSuffix] === text[newLen - 1 - maxSuffix]) maxSuffix++;
+    const minTail = oldLen - maxSuffix;
+    const removed = Math.max(0, oldLen - newLen);
+    // Any single contiguous edit that maps this.text -> text lies inside [editMinStart, editMaxEnd].
+    // Spans intersecting this ambiguity envelope (or fused directly to a non-whitespace token at its
+    // edge) cannot be aligned uniquely, so relinquish chip ownership instead of corrupting user text.
+    const editMinStart = Math.max(0, Math.min(maxPrefix, minTail - removed));
+    const editMaxEnd = Math.min(oldLen, Math.max(minTail, maxPrefix + removed));
+    const shift = newLen - oldLen;
+    const kept: ComposerDropSpan[] = [];
+    for (const span of this.spans) {
+      const spanStart = span.offset;
+      const spanEnd = span.offset + span.inserted.length;
+      if (spanEnd <= editMinStart) {
+        if (text.slice(spanStart, spanEnd) !== span.inserted) continue;
+        if (spanEnd === editMinStart && spanEnd < newLen &&
+          !/\s/.test(span.inserted[span.inserted.length - 1]) && !/\s/.test(text[spanEnd]) &&
+          (spanEnd === oldLen || /\s/.test(this.text[spanEnd]))) {
+          continue;
+        }
+        kept.push(span);
+      } else if (spanStart >= editMaxEnd) {
+        const nextStart = spanStart + shift;
+        if (nextStart < 0 || text.slice(nextStart, nextStart + span.inserted.length) !== span.inserted) continue;
+        if (spanStart === editMaxEnd && nextStart > 0 &&
+          !/\s/.test(span.inserted[0]) && !/\s/.test(text[nextStart - 1]) &&
+          (spanStart === 0 || /\s/.test(this.text[spanStart - 1]))) {
+          continue;
+        }
+        kept.push(new ComposerDropSpan(span.item, nextStart, span.inserted));
+      }
+    }
+    return new ComposerDropSelection(owner, text, kept);
+  }
+
+  append(result: ComposerDropApplyResult): ComposerDropSelection {
+    const next = this.spans.slice();
+    let end = this.text.length;
+    for (let i = 0; i < result.acceptedStructured.length; i++) {
+      const item = result.acceptedStructured[i], snippet = result.acceptedSnippets[i];
+      const start = result.nextDraft.indexOf(snippet, end);
+      if (start < 0) break;
+      const after = start + snippet.length;
+      next.push(new ComposerDropSpan(item, end, result.nextDraft.slice(end, after)));
+      end = after;
+    }
+    return new ComposerDropSelection(this.owner, result.nextDraft, next);
+  }
+
+  without(item: CrossPaneDropPayload, text: string,
+    strip: (draft: string, snippet: string, offset: number) => string): ComposerDropSelection {
+    const selection = this.current(this.owner, text);
+    const removed = selection.spans.find((span: ComposerDropSpan): boolean => span.item === item);
+    if (!removed) return selection;
+    const result = strip(text, removed.inserted, removed.offset);
+    if (result === text) return selection;
+    const kept: ComposerDropSpan[] = [];
+    for (const span of selection.spans) {
+      if (span === removed) continue;
+      kept.push(span.offset < removed.offset ? span :
+        new ComposerDropSpan(span.item, span.offset - removed.inserted.length, span.inserted));
+    }
+    return new ComposerDropSelection(this.owner, result, kept);
+  }
 }
 
 export interface ComposerDropApplyResult {
@@ -587,10 +778,12 @@ export function applyComposerDropToDraft(
   currentDraft: string,
   norm: NormalizedComposerDrop,
   maxLen: number,
-  existingChipKeys?: ReadonlySet<string>
+  existingChipKeys?: ReadonlySet<string>,
+  measure: (text: string) => number = (text: string): number => text.length
 ): ComposerDropApplyResult {
   const limit = Number.isFinite(maxLen) && maxLen > 0 ? Math.floor(maxLen) : 0;
   let nextDraft = currentDraft;
+  let remaining = limit - measure(currentDraft);
   const acceptedStructured: CrossPaneDropPayload[] = [];
   const acceptedSnippets: string[] = [];
   const seenKeys: Set<string> = new Set();
@@ -610,10 +803,12 @@ export function applyComposerDropToDraft(
     const sep = nextDraft.length > 0 && !/\s$/.test(nextDraft)
       ? (item.kind === 'code_file' ? ' ' : '\n')
       : '';
-    if (nextDraft.length + sep.length + snippet.length > limit) {
+    const cost = sep.length + measure(snippet);
+    if (cost > remaining) {
       capacityRejectedCount++;
       continue;
     }
+    remaining -= cost;
     seenKeys.add(idKey);
     nextDraft = nextDraft + sep + snippet;
     acceptedStructured.push(item);
@@ -624,10 +819,12 @@ export function applyComposerDropToDraft(
     const cleanText = sanitizeDropText(norm.snippets[i], MAX_DROP_TEXT_CHARS).trim();
     if (!cleanText) continue;
     const sep = nextDraft.length > 0 && !/\s$/.test(nextDraft) ? '\n' : '';
-    if (nextDraft.length + sep.length + cleanText.length > limit) {
+    const cost = sep.length + measure(cleanText);
+    if (cost > remaining) {
       capacityRejectedCount++;
       continue;
     }
+    remaining -= cost;
     nextDraft = nextDraft + sep + cleanText;
     acceptedPlainCount++;
   }

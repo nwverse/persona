@@ -17,11 +17,22 @@ func TestReadonlyGateGuidance(t *testing.T) {
 	}
 }
 
+func TestUnprovenCommandGuidanceCannotBeOverriddenByUserPrompt(t *testing.T) {
+	for _, lang := range []Lang{"en", "zh-Hans", "ja"} {
+		msg := T(lang, "node-dispatch-readonly.deny_command_unproven", Args{"subject": "mycorp-cli"})
+		for _, marker := range []string{"AskUserQuestion", "report_to_supervisor"} {
+			if !strings.Contains(msg, marker) {
+				t.Errorf("%s: deny_command_unproven missing %q: %s", lang, marker, msg)
+			}
+		}
+	}
+}
+
 func TestCDChainGuidanceRendersInAllLanguages(t *testing.T) {
 	for _, lang := range []Lang{"en", "zh-Hans", "ja"} {
 		msg := T(lang, "node-dispatch-readonly.deny_cd_chain", Args{"subject": "cd"})
-		if msg == "node-dispatch-readonly.deny_cd_chain" || !strings.Contains(msg, "cd") {
-			t.Errorf("%s: deny_cd_chain did not render: %q", lang, msg)
+		if msg == "node-dispatch-readonly.deny_cd_chain" || !strings.Contains(msg, "cd") || !strings.Contains(msg, "&&") {
+			t.Errorf("%s: deny_cd_chain did not render cd/&& guidance: %q", lang, msg)
 		}
 		if strings.Count(msg, "report_to_supervisor") != 1 {
 			t.Errorf("%s: expected exactly one report_to_supervisor guidance: %s", lang, msg)
@@ -48,6 +59,33 @@ func TestReadonlyDenialAvoidsUnmountedToolNames(t *testing.T) {
 					t.Errorf("%s %s must not hardcode potentially unmounted tool %q: %s", lang, k, forbidden, msg)
 				}
 			}
+		}
+	}
+}
+
+func TestReadonlyContinuationGuidance(t *testing.T) {
+	for lang, markers := range map[Lang][]string{
+		"en":      {"Start", "task_decided cannot grant execution"},
+		"zh-Hans": {"启动", "task_decided 无法授予执行权限"},
+		"ja":      {"開始", "task_decided では実行権限を付与できません"},
+	} {
+		for _, key := range []string{"assistant-tasks.readonly_overlap", "assistant-tasks.readonly_scope_owner", "assistant-tasks.readonly_scope_wait_hint"} {
+			msg := T(lang, key, Args{"todo": "example"})
+			for _, marker := range append(markers, "example", "needs_user", "grants_execute") {
+				if !strings.Contains(msg, marker) {
+					t.Errorf("%s %s missing %q: %s", lang, key, marker, msg)
+				}
+			}
+		}
+	}
+}
+
+func TestReadonlyModeSwitchNamesTheNextStep(t *testing.T) {
+	for _, lang := range []Lang{"en", "zh-Hans", "ja"} {
+		msg := T(lang, "rpc-errors.session_modes_readonly", nil)
+		// An iPhone shows it for four seconds in three lines at most, and it is read by people who never see parameters.
+		if len([]rune(msg)) > 110 || strings.Contains(msg, "readonly") || msg == T(lang, "rpc-errors.session_modes_unavailable", nil) {
+			t.Errorf("%s: %s", lang, msg)
 		}
 	}
 }

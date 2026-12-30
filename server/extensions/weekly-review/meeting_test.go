@@ -388,3 +388,158 @@ func TestReplayAfterLostReceiptWrite(test *testing.T) {
 		test.Fatal("status failure was treated as a missed call")
 	}
 }
+
+func TestDetailAndPickRespectAvailabilityTimezone(test *testing.T) {
+	fixture := testService(test, friday)
+	ctx := test.Context()
+	must(test, fixture.saveReview(ctx, storedReview{reviewData: sampleReview()}))
+
+	shanghai, err := time.LoadLocation("Asia/Shanghai")
+	must(test, err)
+	quietHours := &wire.AppointmentQuietHours{StartMinute: 22 * 60, EndMinute: 11 * 60}
+	available := wire.AppointmentAvailability{
+		Timezone:   "Asia/Shanghai",
+		QuietHours: quietHours,
+		Booking:    wire.AppointmentBooking{State: wire.AppointmentStateAbsent},
+	}
+	answer(fixture.host, "appointments.availability", func(wire.AppointmentQuery) (wire.AppointmentAvailability, error) {
+		return available, nil
+	})
+	var bookedAt time.Time
+	answer(fixture.host, "appointments.book", func(request wire.AppointmentBookParams) (wire.AppointmentBooking, error) {
+		bookedAt = request.DueAt
+		available.Booking = appointment(request.DueAt).Booking
+		return available.Booking, nil
+	})
+
+	detail, err := fixture.detail(ctx, weekID("2026-W49"))
+	must(test, err)
+	if detail.Meeting == nil || len(detail.Meeting.Slots) == 0 {
+		test.Fatalf("expected offered slots, got %+v", detail.Meeting)
+	}
+	if detail.Meeting.Slots[0] != "2026-12-05T14:00:00+08:00" {
+		test.Fatalf("first slot = %q, want 2026-12-05T14:00:00+08:00 (all slots: %v)", detail.Meeting.Slots[0], detail.Meeting.Slots)
+	}
+	for _, raw := range detail.Meeting.Slots {
+		parsed, parseErr := time.Parse(time.RFC3339, raw)
+		must(test, parseErr)
+		if !strings.HasSuffix(raw, "+08:00") {
+			test.Errorf("slot %q not stamped in Asia/Shanghai", raw)
+		}
+		if quiet(parsed.In(shanghai), quietHours) {
+			test.Errorf("offered slot %q falls inside Asia/Shanghai quiet hours", raw)
+		}
+	}
+
+	// 2026-12-05T14:00:00Z is 22:00 in Asia/Shanghai (quiet hours) and must be rejected by pick().
+	if _, err := fixture.pick(ctx, weekID("2026-W49"), reviewMeetingPick{
+		Choice: reviewMeetingChoiceSlot,
+		At:     "2026-12-05T14:00:00Z",
+	}); !errors.Is(err, errSlotGone) {
+		test.Fatalf("pick during Asia/Shanghai quiet hours err = %v, want errSlotGone", err)
+	}
+	if !bookedAt.IsZero() {
+		test.Fatalf("quiet-hours slot was booked at %v", bookedAt)
+	}
+
+	// Picking a valid Asia/Shanghai slot succeeds and stamps Meeting.At in Asia/Shanghai.
+	picked, err := fixture.pick(ctx, weekID("2026-W49"), reviewMeetingPick{
+		Choice: reviewMeetingChoiceSlot,
+		At:     detail.Meeting.Slots[0],
+	})
+	must(test, err)
+	if picked.Meeting == nil || picked.Meeting.At != "2026-12-05T14:00:00+08:00" {
+		test.Fatalf("picked meeting = %+v, want At=2026-12-05T14:00:00+08:00", picked.Meeting)
+	}
+}
+
+func TestDetailMatchesDoneCallClockAcrossZones(test *testing.T) {
+	fixture := testService(test, friday)
+	ctx := test.Context()
+	review := sampleReview()
+	review.Meeting = &reviewMeeting{State: reviewMeetingStateBooked, Minutes: 30, At: "2026-12-04T17:00:00Z"}
+	must(test, fixture.saveReview(ctx, storedReview{reviewData: review}))
+	must(test, fixture.save(ctx, meetingKey, meetingRecord{
+		Week:  review.ID,
+		At:    "2026-12-05T01:00:00+08:00",
+		State: reviewMeetingCallEnded,
+	}, ""))
+	answer(fixture.host, "appointments.availability", func(wire.AppointmentQuery) (wire.AppointmentAvailability, error) {
+		return wire.AppointmentAvailability{
+			Timezone: "Asia/Shanghai",
+			Booking:  wire.AppointmentBooking{State: wire.AppointmentStateDone},
+		}, nil
+	})
+
+	detail, err := fixture.detail(ctx, review.ID)
+	must(test, err)
+	if detail.Meeting == nil || detail.Meeting.Call != reviewMeetingCallEnded {
+		test.Fatalf("completed meeting call state = %+v, want %q", detail.Meeting, reviewMeetingCallEnded)
+	}
+}
+
+func TestUsualHoursAndSlotsHandleDSTGapsAndBadHours(test *testing.T) {
+	ny, err := time.LoadLocation("America/New_York")
+	must(test, err)
+
+	// 1) Out-of-range and negative ActivityHour values must not panic rankActiveHours,
+	// and a zero valid peak must fall back to default usualHours.
+	bad := rankActiveHours([]wire.ActivityHour{
+		{Date: "2026-04-04", Hour: -1, Count: 50},
+		{Date: "2026-04-04", Hour: 24, Count: 50},
+		{Date: "2026-04-04", Hour: 10, Count: -5},
+	})
+	if len(bad) != len(usualHours) || bad[0] != usualHours[0] {
+		test.Fatalf("bad-hour fallback = %v, want default %v", bad, usualHours)
+	}
+
+	// 2) 28 days before 2026-04-05 02:30 EDT is 2026-03-08 02:30 (DST gap); the clamped range must satisfy !to.After(from.AddDate(0, 0, 28)).
+	fixture := testService(test, time.Date(2026, 4, 5, 2, 30, 0, 0, ny))
+	ctx := test.Context()
+	var asked wire.ActivityReadParams
+	answer(fixture.host, "activity.read", func(query wire.ActivityReadParams) (wire.ActivityReadResult, error) {
+		asked = query
+		return activityResult(query), nil
+	})
+	_ = fixture.usualHours(ctx)
+	if asked.To.In(ny).After(asked.From.In(ny).AddDate(0, 0, 28)) {
+		test.Fatalf("28-day activity window exceeded hub limit: %s..%s", asked.From.In(ny).Format(time.RFC3339), asked.To.In(ny).Format(time.RFC3339))
+	}
+
+	// 3) On NY spring-forward Sunday (2026-03-08), hours 1 and 2 must never produce duplicate 01:00 EST slots.
+	springDay := time.Date(2026, 3, 7, 23, 30, 0, 0, ny)
+	fixture = testService(test, springDay)
+	answer(fixture.host, "activity.read", func(query wire.ActivityReadParams) (wire.ActivityReadResult, error) {
+		res := activityResult(query)
+		res.Hours = []wire.ActivityHour{
+			{Date: "2026-03-01", Hour: 1, Count: 10},
+			{Date: "2026-03-01", Hour: 2, Count: 10},
+			{Date: "2026-03-01", Hour: 3, Count: 10},
+		}
+		return res, nil
+	})
+	slots := fixture.slots(ctx, wire.AppointmentAvailability{Timezone: "America/New_York"})
+	seen := map[string]bool{}
+	for _, slot := range slots {
+		key := slot.Format(time.RFC3339)
+		if seen[key] {
+			test.Fatalf("duplicate DST slot %s in %v", key, slots)
+		}
+		seen[key] = true
+	}
+
+	// 3) On Havana 2026-03-07 00:00 (midnight DST transition the next day), slots must span distinct civil days.
+	havana, err := time.LoadLocation("America/Havana")
+	must(test, err)
+	fixture = testService(test, time.Date(2026, 3, 7, 0, 0, 0, 0, havana))
+	slots = fixture.slots(ctx, wire.AppointmentAvailability{Timezone: "America/Havana"})
+	if len(slots) != 3 {
+		test.Fatalf("got %d slots, want 3: %v", len(slots), slots)
+	}
+	wantDays := []string{"2026-03-07", "2026-03-08", "2026-03-09"}
+	for i, slot := range slots {
+		if got := slot.In(havana).Format(time.DateOnly); got != wantDays[i] {
+			test.Fatalf("slot[%d] date = %s, want %s (all: %v)", i, got, wantDays[i], slots)
+		}
+	}
+}

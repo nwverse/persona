@@ -3,6 +3,7 @@ package models
 import (
 	"cmp"
 	"context"
+	"encoding/json"
 	"errors"
 	"maps"
 	"net/http"
@@ -38,6 +39,10 @@ func (c *Component) LauncherRoutes() {
 		}
 		extension := r.Header.Get(assistantwire.RoleHeader) == roleExtension
 		views := c.withKeyMachines(ctx, c.launcherViewsFrom(ctx, zshrc, c.StoredLaunchers(ctx), !extension))
+		if r.URL.Query().Get("same_name") != "1" {
+			stored := c.StoredLaunchers(ctx)
+			views = slices.DeleteFunc(views, func(v LauncherView) bool { return ownUnderRegisteredName(stored, v.Name, v.Source) })
+		}
 		if b, ok := c.builtinClaude(ctx, zshrc); ok {
 			views = append(views, b)
 		}
@@ -56,8 +61,12 @@ func (c *Component) LauncherRoutes() {
 		ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 		defer cancel()
 		name := r.PathValue("name")
-		if l, ok := c.ManagedNamed(ctx, name); ok {
-			c.writeGatewayLauncherView(w, ctx, l, false)
+		// ?machine=<id>: the launcher that computer runs by this name. A local one stored for other computers is not it.
+		machine := r.URL.Query().Get("machine")
+		stored, isStored := c.ManagedNamed(ctx, name)
+		own := isStored && !c.RegisteredOn(stored, machine)
+		if isStored && !own {
+			c.writeGatewayLauncherView(w, ctx, stored, false)
 			return
 		}
 		if b, ok := c.builtinClaude(ctx, c.ZshrcLaunchers(ctx, false)); ok && name == b.Name {
@@ -65,7 +74,7 @@ func (c *Component) LauncherRoutes() {
 			return
 		}
 		for _, v := range c.withKeyMachines(ctx, c.LauncherViews(ctx)) {
-			if v.Name != name {
+			if v.Name != name || own && (compat.Source(v.Source) == "persona" || !slices.Contains(v.Machines, machine)) {
 				continue
 			}
 			if MachineSource(v.Source) {
@@ -129,6 +138,19 @@ func (c *Component) LauncherRoutes() {
 			apierr.WriteJSON(w, map[string]any{"launcher": v})
 			return
 		}
+		if machine != "" {
+			d, hasDev := c.host.Device(ctx, machine)
+			c.models.ZshrcMu.Lock()
+			syncState := c.models.ZshrcSync[machine]
+			c.models.ZshrcMu.Unlock()
+			if (hasDev && !d.Online) || isReconnectingLauncherSync(syncState) {
+				apierr.Call(w, ReconnectingLauncherErrorOn(textfmt.FirstNonEmpty(d.Name, syncState.Name, machine), apierr.ErrReconnecting))
+				return
+			}
+		} else if reconnectingName, reconnecting := c.reconnectingLauncherMachine(ctx); reconnecting {
+			apierr.Call(w, ReconnectingLauncherErrorOn(reconnectingName, apierr.ErrReconnecting))
+			return
+		}
 		apierr.Write(w, http.StatusNotFound, errors.New("no such launcher"))
 	})
 	c.host.Handle("POST /api/v1/launchers", func(w http.ResponseWriter, r *http.Request) {
@@ -153,11 +175,12 @@ func (c *Component) LauncherRoutes() {
 			apierr.Write(w, http.StatusInternalServerError, err)
 			return
 		}
-		views := c.LauncherViewsFrom(ctx, c.ZshrcLaunchers(ctx, false), stored)
+		zshrc := c.ZshrcLaunchers(ctx, false)
+		views := c.LauncherViewsFrom(ctx, zshrc, stored)
 		taken := func(n string) bool {
 			return slices.ContainsFunc(views, func(v LauncherView) bool { return v.Name == n })
 		}
-		if in.Name == "" {
+		if in.Name == "" && !in.local() {
 			display := ""
 			if in.DisplayName != nil {
 				display = strings.TrimSpace(*in.DisplayName)
@@ -202,7 +225,12 @@ func (c *Component) LauncherRoutes() {
 			apierr.Write(w, http.StatusBadRequest, err)
 			return
 		}
-		if taken(in.Name) {
+		// The computer that is to run a local launcher is the owner's to name: a guess would run the program elsewhere.
+		if in.local() && in.Share == nil {
+			apierr.Write(w, http.StatusBadRequest, i18n.Err("assistant-models_launchers.err_local_scope"))
+			return
+		}
+		if in.local() && localNameTaken(zshrc, stored, in.Name) || !in.local() && taken(in.Name) {
 			apierr.Write(w, http.StatusConflict, i18n.Err("assistant-models_launchers.err_name_taken", i18n.Args{"name": in.Name}))
 			return
 		}
@@ -246,17 +274,31 @@ func (c *Component) LauncherRoutes() {
 				break
 			}
 		}
+		if old != nil && old.Local {
+			if in.Local != nil && !*in.Local {
+				apierr.Write(w, http.StatusBadRequest, errLocalChange)
+				return
+			}
+			in.Local = &old.Local // an app from before the field edits it as what it is
+		} else if old != nil && in.local() {
+			apierr.Write(w, http.StatusBadRequest, errLocalChange)
+			return
+		}
 		if old != nil && old.Kind == proto.KindFallback && in.Kind == "" {
 			in.Kind = proto.KindFallback
 		}
 		if old != nil && in.Agent == "" && in.Kind != "api" && in.Kind != proto.KindFallback {
 			in.Agent = old.Agent
 		}
-		if old == nil && in.DefaultPermissionMode != nil && c.isCursorLauncher(r.Context(), in.Name) {
-			mode, err := c.SetCursorDefaultPermissionMode(r.Context(), *in.DefaultPermissionMode)
-			if err != nil {
-				apierr.Write(w, http.StatusBadRequest, err)
-				return
+		if old == nil && (in.DefaultPermissionMode != nil || !in.hasManagedPayload()) && c.isCursorLauncher(r.Context(), in.Name) {
+			mode := c.CursorDefaultPermissionMode(r.Context())
+			if in.DefaultPermissionMode != nil {
+				var err error
+				mode, err = c.SetCursorDefaultPermissionMode(r.Context(), *in.DefaultPermissionMode)
+				if err != nil {
+					apierr.Write(w, http.StatusBadRequest, err)
+					return
+				}
 			}
 			views := c.LauncherViewsFrom(r.Context(), c.ZshrcLaunchers(r.Context(), false), stored)
 			for _, v := range views {
@@ -326,9 +368,10 @@ func (c *Component) LauncherRoutes() {
 				return
 			}
 			// Check dependencies, delete and publish the confirmed snapshot under the configuration lock.
+			hadReported := len(launcherReportedModels(list[i])) > 0
 			uses, err := c.ProviderModelUses(WithManagedSnapshot(ctx, list), LauncherProvider(name))
 			if err == nil && len(uses) == 0 {
-				err = c.storeManagedLaunchers(ctx, slices.Delete(list, i, i+1))
+				err = c.storeWithoutLauncher(ctx, list, i)
 			}
 			c.models.Mu.Unlock()
 			if err != nil {
@@ -341,21 +384,24 @@ func (c *Component) LauncherRoutes() {
 			}
 			c.forgetLauncherSecrets(name) // what was kept of its keys (launcher_secrets.go)
 			c.invalidateGatewayModelRows(name)
+			c.pruneRemovedLauncherPicks(ctx, func(_, launcher string) bool { return launcher == name })
+			if hadReported {
+				c.notifyReportedModelsChanged(ctx, name)
+			}
 			apierr.WriteJSON(w, map[string]any{"ok": true, "deleted": true})
 			return
 		}
 		// an rc-file launcher, or plain claude (#4384): hidden in Persona, the file is not touched; a start that names it,
-		// or a default that runs it, still runs it. Under the lock, like an import's hiding and a restore.
-		hidden, err := c.readHiddenLaunchers(ctx)
-		if err == nil && !slices.Contains(hidden, name) {
-			err = c.PutSetting(ctx, LaunchersHiddenKey, append(hidden, name))
-		}
+		// or a default that runs it, still runs it. The shared writer takes the same lock as imports and restores.
 		c.models.Mu.Unlock()
-		if err != nil {
-			apierr.Write(w, http.StatusInternalServerError, err)
+		if err := c.updateHiddenLauncher(ctx, name, true); err != nil {
+			status := http.StatusInternalServerError
+			if errors.Is(err, errHiddenLauncherName) {
+				status = http.StatusBadRequest
+			}
+			apierr.Write(w, status, err)
 			return
 		}
-		c.InvalidateLauncherListCache("")
 		apierr.WriteJSON(w, map[string]any{"ok": true, "hidden": true})
 	})
 	// "Test": one real request through the launcher on a machine (default: the assistant's).
@@ -374,7 +420,13 @@ func (c *Component) LauncherRoutes() {
 				break
 			}
 		}
-		machine, res, err := c.CheckModelProvider(ctx, provider, r.URL.Query().Get("machine"), r.URL.Query().Get("purpose"))
+		machine, res, err := r.URL.Query().Get("machine"), proto.LauncherCheck{}, error(nil)
+		if machine == "" {
+			machine, err = c.localCheckMachine(ctx, name)
+		}
+		if err == nil {
+			machine, res, err = c.CheckModelProvider(ctx, provider, machine, r.URL.Query().Get("purpose"))
+		}
 		if err != nil {
 			if errors.Is(err, errNoLauncherCheckMachine) {
 				apierr.Write(w, http.StatusBadRequest, err)
@@ -418,18 +470,14 @@ func (c *Component) LauncherRoutes() {
 		apierr.WriteJSON(w, map[string]any{"uses": append([]string{}, uses...)})
 	})
 	c.host.Handle("POST /api/v1/launchers/{name}/restore", func(w http.ResponseWriter, r *http.Request) {
-		ctx, name := r.Context(), r.PathValue("name")
-		c.models.Mu.Lock() // launchers.hidden changes one at a time (the import, hiding, restoring)
-		hidden, err := c.readHiddenLaunchers(ctx)
-		if err == nil {
-			err = c.PutSetting(ctx, LaunchersHiddenKey, slices.DeleteFunc(hidden, func(n string) bool { return n == name }))
-		}
-		c.models.Mu.Unlock()
-		if err != nil {
-			apierr.Write(w, http.StatusInternalServerError, err)
+		if err := c.updateHiddenLauncher(r.Context(), r.PathValue("name"), false); err != nil {
+			status := http.StatusInternalServerError
+			if errors.Is(err, errHiddenLauncherName) {
+				status = http.StatusBadRequest
+			}
+			apierr.Write(w, status, err)
 			return
 		}
-		c.InvalidateLauncherListCache("")
 		apierr.WriteJSON(w, map[string]any{"ok": true})
 	})
 }
@@ -606,7 +654,9 @@ func (c *Component) MachineLauncherRoutes() {
 		ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 		defer cancel()
 		refresh := queryRefresh(r)
-		if !refresh {
+		if refresh {
+			ctx, _ = devicelist.LiveContext(ctx)
+		} else {
 			ctx = devicelist.WithCachedDevices(ctx)
 		}
 		ctx = c.host.WithRequestDeviceMemo(ctx)
@@ -670,6 +720,10 @@ func (c *Component) MachineLauncherRoutes() {
 			})
 		}
 		if err != nil {
+			if (!d.Online || !IsLauncherQueryTimeout(err)) && IsLauncherQueryReconnecting(err) {
+				apierr.Call(w, ReconnectingLauncherErrorOn(textfmt.FirstNonEmpty(d.Name, mid), err))
+				return
+			}
 			apierr.Call(w, err)
 			return
 		}
@@ -688,7 +742,7 @@ func (c *Component) MachineLauncherRoutes() {
 		if purpose == "assistant" {
 			healthKeep = "" // Assistant keeps failed defaults visible in unavailable, never as pickable launchers.
 		}
-		shown, left := c.WithHealth(ctx, mid, list, healthKeep)
+		shown, left := c.WithHealthForPurpose(ctx, d, purpose, list, healthKeep, refresh)
 		if (purpose == "" || purpose == "agent.new") && host == "" {
 			// a default a sign-in check found signed out here is left out above: what a start that keeps the default
 			// runs instead (#24277), the person seeing it before they start
@@ -723,7 +777,7 @@ func (c *Component) MachineLauncherRoutes() {
 		out := map[string]any{"launchers": shown, "default": def}
 		if purpose == "assistant" {
 			// Match the separate assistant.main request, which resolves the default without a picker list.
-			out["main_default"] = c.assistantPickerDefaultFor(ctx, nil, PurposeMain)
+			out["main_default"] = c.assistantPickerDefaultFor(ctx, mid, nil, PurposeMain)
 		}
 		if unavailable != nil {
 			out["unavailable"] = unavailable
@@ -743,7 +797,7 @@ func (c *Component) MachineLauncherRoutes() {
 				out["tiers"], out["tiers_profile"] = tiers, map[string]string{"id": p.ID, "name": p.Name}
 			}
 		}
-		if purpose == "" || purpose == "agent.new" || purpose == "assistant" || purpose == PurposeSupervise || purpose == PurposeAgent {
+		if purpose == "" || purpose == "agent.new" || purpose == "assistant" || purpose == "task" || purpose == PurposeSupervise || purpose == PurposeAgent {
 			// The launchers whose latest check failed, and the providers left out here for their
 			// own-service rule (#8109), as the main chat's has them: listed off, with why
 			lang := c.host.RequestLang(r)
@@ -762,25 +816,29 @@ func (c *Component) MachineLauncherRoutes() {
 		ctx, cancel := context.WithTimeout(WithLauncherPurpose(r.Context(), r.URL.Query().Get("purpose")), 70*time.Second)
 		defer cancel()
 		refresh := r.URL.Query().Get("refresh") == "1"
-		if !refresh {
+		if refresh {
+			ctx, _ = devicelist.LiveContext(ctx)
+		} else {
 			ctx = devicelist.WithCachedDevices(ctx)
 		}
 		ctx = c.host.WithRequestDeviceMemo(ctx)
 		mid := r.PathValue("mid")
-		if _, ok := c.host.Device(ctx, mid); !ok {
+		d, ok := c.host.Device(ctx, mid)
+		if !ok {
 			apierr.Write(w, http.StatusNotFound, ErrUnknownMachine)
 			return
 		}
 		if host := r.URL.Query().Get("host"); launcherPurpose(ctx) == "" && (host == "agy" || proto.IsEngineHost(host)) {
 			ctx = context.WithValue(ctx, LauncherModelHostKey{}, host)
 		}
-		res, err := c.AskLauncherModels(ctx, mid, r.PathValue("name"), refresh)
+		name := r.PathValue("name")
+		res, err := c.AskLauncherModels(ctx, mid, name, refresh)
 		if err != nil {
-			writeLauncherModelsErr(w, err)
+			writeLauncherModelsErrFor(w, textfmt.FirstNonEmpty(d.Name, mid), name, err)
 			return
 		}
-		models := c.WithCustomModels(ctx, mid, r.PathValue("name"), res)
-		limits, pending := c.LauncherModelQuotaView(ctx, mid, r.PathValue("name"), models)
+		models := c.WithCustomModels(ctx, mid, name, res)
+		limits, pending := c.LauncherModelQuotaView(ctx, mid, name, models)
 		apierr.WriteJSON(w, struct {
 			proto.LauncherModels
 			UnavailableModels  map[string]*time.Time `json:"unavailable_models,omitempty"`
@@ -816,11 +874,52 @@ func (c *Component) pickMachine(ctx context.Context, has []string, want string) 
 	return "", false
 }
 
-// providerModels is GET /api/v1/model-config/providers/{id}/models: a launcher provider's /model list for Model configuration
-// (docs/assistant/model-config.md "Choosing a model in model configuration"). Model configuration is not one machine's, so the list comes from a machine that has the
-// launcher (pickMachine), and the answer says which. Other providers have no list to ask for: a plugin's comes with
-// it, an API connection has none.
+func assistantPickerFullRequest(r *http.Request) bool {
+	return slices.Equal(r.Header.Values(assistantwire.RoleHeader), []string{"full"}) && len(r.Header.Values(assistantwire.ExtensionHeader)) == 0
+}
+
+// assistantRuntimePickerProviders supplies runtime launchers missing from Model Providers but pickable in Assistant.
+// It uses the native picker's capability and health rules, never an external inventory or a different computer.
+func (c *Component) assistantRuntimePickerProviders(ctx context.Context, machine string, lang i18n.Lang, catalog []ModelProvider) []ModelProvider {
+	if machine == "" {
+		return nil
+	}
+	d, ok := c.host.Device(ctx, machine)
+	if !ok || !d.Online || d.ExternalInventory {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, LauncherSyncTimeout+2*PickerSlack())
+	defer cancel()
+	deadline, _ := ctx.Deadline()
+	ctx = context.WithValue(ctx, PickerDiscoveryDeadline{}, deadline)
+	_, fit, _, err := c.AssistantPickerLaunchers(ctx, d, false, lang)
+	if err != nil {
+		return nil
+	}
+	stored := c.StoredLaunchers(ctx)
+	fit = slices.DeleteFunc(slices.Clone(fit), func(l assistantwire.ConfiguredLauncher) bool {
+		return l.Name == "" || proto.IsExternalLauncher(l.Name) || l.Source == proto.ExternalLauncherSource ||
+			!RuntimeSource(l.Source) || listedRCLauncher(l.Launcher) || ownUnderRegisteredName(stored, l.Name, l.Source)
+	})
+	shown, _ := c.WithHealthForPurpose(ctx, d, "assistant", fit, "", false)
+	var out []ModelProvider
+	for _, l := range shown {
+		id := "launcher." + l.Name
+		if slices.ContainsFunc(catalog, func(v ModelProvider) bool { return v.ID == id }) ||
+			slices.ContainsFunc(out, func(v ModelProvider) bool { return v.ID == id }) {
+			continue
+		}
+		// The launcher's Model may be a display label. Resolve defaults from model rows or local settings instead.
+		out = append(out, ModelProvider{ID: id, Name: cmp.Or(l.DisplayName, l.Name), Kind: "launcher",
+			Source: l.Source, Agent: cmp.Or(l.AgentType, l.Agent), Machines: []string{machine}, PermissionModes: l.PermissionModes})
+	}
+	return out
+}
+
+// providerModels serves the model list for a launcher. Catalog providers can use any online machine that offers them
+// (pickMachine); a runtime-only Assistant choice can only be resolved on its exact machine with full credentials.
 func (c *Component) providerModels(w http.ResponseWriter, r *http.Request) {
+	extension := r.Header.Get(assistantwire.RoleHeader) == roleExtension
 	ctx, cancel := context.WithTimeout(r.Context(), 70*time.Second)
 	defer cancel()
 	// pickMachine chooses the node to query from a live inventory. WithRequestDeviceMemo also enables WithSettingsMemo.
@@ -859,24 +958,47 @@ func (c *Component) providerModels(w http.ResponseWriter, r *http.Request) {
 		p, ok := c.claudeDesktopProvider(ctx, c.ZshrcLaunchers(ctx, false), nil)
 		found, has = ok, p.Machines
 	}
+	wantMachine := r.URL.Query().Get("machine")
+	var machine string
 	if !found {
-		apierr.Write(w, http.StatusNotFound, i18n.Err("assistant-models_launchers.err_no_provider"))
-		return
-	}
-	if everywhere {
-		has = has[:0]
-		for _, d := range c.host.DeviceList(ctx) {
-			has = append(has, d.ID)
+		if !assistantPickerFullRequest(r) || proto.IsExternalLauncher(name) || wantMachine == "" || wantMachine != c.host.Settings(ctx).machineID ||
+			!slices.ContainsFunc(c.assistantRuntimePickerProviders(ctx, wantMachine, c.host.RequestLang(r), nil), func(v ModelProvider) bool { return v.ID == r.PathValue("id") }) {
+			apierr.Write(w, http.StatusNotFound, i18n.Err("assistant-models_launchers.err_no_provider"))
+			return
 		}
-	}
-	machine, ok := c.pickMachine(ctx, has, r.URL.Query().Get("machine"))
-	if !ok {
-		apierr.Write(w, http.StatusServiceUnavailable, i18n.Err("assistant-models_launchers.err_all_offline"))
-		return
+		machine = wantMachine
+		ctx = WithLauncherPurpose(ctx, "assistant")
+	} else {
+		if everywhere {
+			has = has[:0]
+			for _, d := range c.host.DeviceList(ctx) {
+				has = append(has, d.ID)
+			}
+		}
+		if extension {
+			wantMachine = "" // The extension gets the default online reader, never a machine of its choosing.
+		}
+		machine, ok = c.pickMachine(ctx, has, wantMachine)
+		if !ok {
+			apierr.Write(w, http.StatusServiceUnavailable, i18n.Err("assistant-models_launchers.err_all_offline"))
+			return
+		}
 	}
 	res, err := c.AskLauncherModels(ctx, machine, name, r.URL.Query().Get("refresh") == "1")
 	if err != nil {
-		writeLauncherModelsErr(w, err)
+		if extension {
+			writeExtensionModelCatalogError(w, http.StatusBadGateway)
+			return
+		}
+		machineName := machine
+		if d, ok := c.host.Device(ctx, machine); ok {
+			machineName = textfmt.FirstNonEmpty(d.Name, machine)
+		}
+		writeLauncherModelsErrFor(w, machineName, name, err)
+		return
+	}
+	if extension {
+		apierr.WriteJSON(w, providerModelsForExtension(res))
 		return
 	}
 	apierr.WriteJSON(w, struct {
@@ -888,6 +1010,10 @@ func (c *Component) providerModels(w http.ResponseWriter, r *http.Request) {
 // writeLauncherModelsErr answers a failed /model list: a node too old to list them is 404 like an older hub (the apps
 // leave the picker out instead of offering a retry that cannot work).
 func writeLauncherModelsErr(w http.ResponseWriter, err error) {
+	writeLauncherModelsErrFor(w, "", "", err)
+}
+
+func writeLauncherModelsErrFor(w http.ResponseWriter, machineName, launcher string, err error) {
 	if strings.HasPrefix(err.Error(), "unknown method") {
 		apierr.WriteCode(w, http.StatusNotFound, proto.CodeNodeOutdated, i18n.Err("assistant-models_launchers.err_node_outdated"))
 		return
@@ -900,8 +1026,45 @@ func writeLauncherModelsErr(w http.ResponseWriter, err error) {
 			apierr.WriteBody(w, http.StatusBadGateway, body)
 			return
 		}
+		if launcherModelClaudeMissing(re.Message) {
+			fields := map[string]string{"delivered": "none"}
+			if launcher != "" {
+				fields["launcher"] = launcher
+			}
+			data, _ := json.Marshal(fields)
+			err = &rpc.Error{Code: proto.CodeClaudeMissing, Message: re.Message, Data: data}
+		}
+	}
+	if IsLauncherQueryReconnecting(err) {
+		apierr.Call(w, ReconnectingLauncherErrorOn(machineName, err))
+		return
+	}
+	if machineName != "" {
+		err = apierr.OnMachine(err, machineName)
 	}
 	apierr.Call(w, err)
+}
+
+// launcherModelClaudeMissing recognizes uncoded claude-not-found messages returned by older nodes during
+// launchers.models discovery (e.g. `claude 没有给出模型列表：unexpected EOF（zsh:1: command not found: claude）` or
+// `personad launch: claude not found in PATH ...`), so the hub maps them to structured claude_missing instead of 502.
+func launcherModelClaudeMissing(message string) bool {
+	if strings.Contains(message, "claude not found in PATH") {
+		return true
+	}
+	for _, needle := range []string{
+		"command not found: claude",
+		": claude: command not found",
+		"claude: command not found",
+		"Unknown command: claude",
+		"Unknown command 'claude'",
+		": claude: not found",
+	} {
+		if strings.Contains(message, needle) {
+			return true
+		}
+	}
+	return false
 }
 
 // Older companions report these failures as text. Keep arbitrary CLI output out of the picker.

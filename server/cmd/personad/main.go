@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 
@@ -33,10 +34,12 @@ import (
 	"github.com/nwverse/persona/server/internal/settingscli"
 	"github.com/nwverse/persona/server/internal/todocli"
 
+	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extension/sandbox"
 	"github.com/nwverse/persona/server/internal/extension/sourcevalidate"
 	"github.com/nwverse/persona/server/internal/hubcli"
 	"github.com/nwverse/persona/server/internal/managercli"
+	"github.com/nwverse/persona/server/internal/moduleswitch"
 	"github.com/nwverse/persona/server/internal/relay"
 	"github.com/nwverse/persona/server/internal/shareproxy"
 	"github.com/nwverse/persona/server/internal/supervise"
@@ -46,19 +49,22 @@ import (
 // What the build wrote in (-X): the version for people, and for updates (docs/operations/hub-update.md) the channel
 // (release / docker / dev), the build number (UTC YYYYMMDDHHMM), where the publisher's dl/ is, the commit it was
 // built from ("-dirty" after it with changes not committed: a release has to contain it to be installed by itself),
-// and for the Docker image the image it was built as (where to look for newer ones).
+// that commit's Git committer time, and for the Docker image the image it was built as (where to look for newer ones).
 var (
-	version   = "dev"
-	channel   = ""
-	build     = ""
-	updateURL = ""
-	commit    = ""
-	image     = ""
+	version    = "dev"
+	channel    = ""
+	build      = ""
+	updateURL  = ""
+	commit     = ""
+	commitTime = ""
+	image      = ""
 )
 
 func buildInfo() update.Build {
 	b := update.Make(version, channel, build, updateURL)
-	b.Commit, b.Image = commit, image
+	b.Commit = commit
+	b.CommitTime = commitTime
+	b.Image = image
 	return b
 }
 
@@ -75,6 +81,8 @@ func usageText() string {
                            read the interruption and availability north star from the databases, read-only
   personad assistant search-reindex  empty the built-in manager's chat search index: it reads its chats again from
                            the start (personad manager search-reindex for a manager made in the app)
+  personad assistant todo-ownership [--summary]
+                           count which to-dos the storage split keeps as tasks, with reasons and ids, read-only
   personad assistant owner-utterances backfill --since RFC3339 --until RFC3339 [--dry-run] [--sample N]
                            fill the queue of the owner's own words for a window from what the manager stores;
                            --dry-run: read-only, print the counts (docs/assistant/owner-utterances.md)
@@ -100,6 +108,7 @@ func usageText() string {
 ` + recordingcli.Usage + `
 ` + agentsend.Usage + `
 ` + quotacli.Usage + `
+` + hubcli.PoolUsage + `
   personad kb put-doc --id <id> --title <title> --body <text>|--body-file <path|-> [options]
                            write a controlled knowledge-base document as the owner through this machine's Persona node
                            (no token; personad kb put-doc -h; docs/assistant/knowledge.md "Command line")
@@ -116,7 +125,7 @@ func usageText() string {
   personad update-watch <pending>
                            the watchdog the hub starts over its own update (docs/operations/hub-update.md "Updating")
   personad upgrade check   check this build against the local Hub databases (read only)
-  personad trace [<id> | --recent] [--nodes] [--limit N] [--json]
+  personad trace [<id> | --recent] [--errors] [--slow duration] [--include-health] [--nodes] [--limit N] [--json]
                            inspect causal trace spans across the hub, connected managers, and optionally nodes (read only)
   personad version [-v]     the version; -v adds the channel and build number`
 }
@@ -200,10 +209,12 @@ func main() {
 		err = chatexport.Run(ctx, os.Args[2:], os.Stdout, os.Stderr)
 	case "recordings":
 		err = recordingcli.Run(ctx, os.Args[2:], os.Stdout)
-	case "kb": // `personad kb put-doc`: credential-free owner KB write through the local node (internal/kbcli)
+	case "kb": // `personad kb`: credential-free reads and owner writes through the local node (internal/kbcli)
 		os.Exit(kbcli.Main(ctx, os.Args[2:], os.Stdin, os.Stdout, os.Stderr))
 	case "settings":
 		err = settingscli.Settings(ctx, os.Args[2:], os.Stdout)
+	case "pool": // execution pools over the hub's /api/v1/execution/pools (internal/hubcli/pool.go)
+		err = hubcli.Pool(ctx, os.Args[2:], os.Stdin, os.Stdout)
 	case "backup":
 		err = backup.Run(ctx, os.Args[2:], os.Stdout, os.Stderr)
 	case "dr":
@@ -254,8 +265,29 @@ func main() {
 				break
 			}
 			if len(os.Args) > 2 {
-				err = usageError(commandName() + " " + os.Args[1] + " takes no arguments")
-				break
+				// The read-only manifest probe is the one argument a built-in
+				// subcommand accepts. Answer it here from the manifest the module
+				// registered with builtinext: the same embedded bytes the
+				// standalone program answers through ext.Main (its
+				// answeredManifest probe is identity for the bundled manifests,
+				// which carry no source-only tags/icon), followed by the same
+				// single newline. This keeps runners whose Run only calls
+				// ext.Serve (mail, github, cache-monitor, imessage) out of the
+				// stdio loop, where `manifest` would otherwise block on stdin or
+				// end in a non-zero EOF exit instead of printing the probe.
+				if len(os.Args) == 3 && os.Args[2] == "manifest" {
+					if manifest, ok := standardBuiltinManifest(os.Args[1]); ok {
+						_, _ = os.Stdout.Write(append(append([]byte(nil), manifest...), '\n'))
+						break
+					}
+					// A program registered without a manifest descriptor (voice)
+					// owns its own probe: present it with the same argv shape as
+					// the standalone binary (`<program> manifest`).
+					os.Args = []string{os.Args[0], "manifest"}
+				} else {
+					err = usageError(commandName() + " " + os.Args[1] + " takes no arguments")
+					break
+				}
 			}
 			err = run(ctx, version)
 			break
@@ -264,6 +296,33 @@ func main() {
 		os.Exit(2)
 	}
 	finish(err)
+}
+
+// standardBuiltinManifest returns the embedded manifest registered for a
+// standard extension subcommand. A zero module switch set treats every
+// compiled-in module as on: the read-only probe answers what this binary ships
+// even when a runtime `modules` switch would disable the extension, and only a
+// build tag that removes the module removes the subcommand itself.
+func standardBuiltinManifest(name string) ([]byte, bool) {
+	for _, desc := range builtinext.StandardExtensions(moduleswitch.Set{}) {
+		if desc.Subcommand == name && len(desc.Manifest) > 0 {
+			return desc.Manifest, true
+		}
+	}
+	return nil, false
+}
+
+// standardBuiltinIDs are the ids of the standard extensions this binary ships, in order, whatever the module switches
+// say (as in standardBuiltinManifest). Never nil: a binary without any has an empty list.
+func standardBuiltinIDs() []string {
+	ids := []string{}
+	for _, desc := range builtinext.StandardExtensions(moduleswitch.Set{}) {
+		if m, err := extension.Parse(desc.Manifest); err == nil {
+			ids = append(ids, m.ID)
+		}
+	}
+	slices.Sort(ids)
+	return slices.Compact(ids)
 }
 
 // finish reports how a command ended: a usage mistake with exit 2, -h with 0, any other error fatally.

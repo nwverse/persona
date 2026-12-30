@@ -20,6 +20,53 @@ type TodoRolePipelineRow struct {
 
 var ErrTodoRolePipelineNotFound = errors.New("to-do role pipeline not found")
 var ErrTodoRolePipelineConflict = errors.New("to-do role pipeline changed")
+var ErrTodoAgentNotLinked = errors.New("target Agent session is no longer linked to this task")
+
+// PutTodoRolePipelineIfAgentLinked atomically verifies under lockTodoAgentMembership that todoID is open and
+// actively linked to (machineID, sessionID) (matching expectedLinkedAt when non-zero), then commits the pipeline
+// compare-and-set in the same database transaction.
+func (d *DB) PutTodoRolePipelineIfAgentLinked(ctx context.Context, todoID, machineID, sessionID string, expectedLinkedAt time.Time,
+	pipeline json.RawMessage, expectedRevision int64, at time.Time) (*TodoRolePipelineRow, error) {
+	var row *TodoRolePipelineRow
+	err := d.TransactionContext(ctx, func(ctx context.Context, tx pgx.Tx) error {
+		targetDoneAt, err := lockTodoAgentMembership(ctx, tx, todoID, machineID, sessionID)
+		if err != nil {
+			return err
+		}
+		if targetDoneAt != nil {
+			return ErrTodoAgentNotLinked
+		}
+		var linkedAt time.Time
+		err = tx.QueryRow(ctx,
+			`SELECT linked_at FROM todo_agents
+			 WHERE todo_id = $1 AND machine_id = $2 AND session_id = $3 AND released_at IS NULL AND dismissed_at IS NULL`,
+			todoID, machineID, sessionID).Scan(&linkedAt)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrTodoAgentNotLinked
+		}
+		if err != nil {
+			return err
+		}
+		if !expectedLinkedAt.IsZero() && !linkedAt.Truncate(time.Microsecond).Equal(expectedLinkedAt.Truncate(time.Microsecond)) {
+			return ErrTodoAgentNotLinked
+		}
+		var revision int64
+		var storedAt time.Time
+		err = tx.QueryRow(ctx,
+			`UPDATE todo_role_pipelines SET pipeline = $2, revision = revision + 1, updated_at = $3
+			 WHERE todo_id = $1 AND revision = $4
+			 RETURNING revision, updated_at`, todoID, []byte(pipeline), at, expectedRevision).Scan(&revision, &storedAt)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrTodoRolePipelineConflict
+		}
+		if err != nil {
+			return err
+		}
+		row = &TodoRolePipelineRow{TodoID: todoID, Pipeline: pipeline, Revision: revision, UpdatedAt: storedAt}
+		return nil
+	})
+	return row, err
+}
 
 // TodoRolePipeline reads one to-do's pipeline; ErrTodoRolePipelineNotFound when it has none.
 func (d *DB) TodoRolePipeline(ctx context.Context, todoID string) (*TodoRolePipelineRow, error) {
@@ -94,6 +141,51 @@ func (d *DB) PutTodoRolePipeline(ctx context.Context, todoID string, pipeline js
 		return nil, err
 	}
 	return &TodoRolePipelineRow{TodoID: todoID, Pipeline: pipeline, Revision: revision, UpdatedAt: storedAt}, nil
+}
+
+// TodoRolePipelineWrite is a pipeline compare-and-set carried by a supervision or review transaction guard, so the
+// task ledger and collaboration pipeline commit together. A revision alone guards a ledger write without
+// rewriting an already accepted receipt.
+type TodoRolePipelineWrite struct {
+	Pipeline         json.RawMessage
+	ExpectedRevision int64
+	At               time.Time
+}
+
+func putTodoRolePipelineTx(ctx context.Context, tx pgx.Tx, todoID string, w *TodoRolePipelineWrite) error {
+	if w == nil || len(w.Pipeline) == 0 && w.ExpectedRevision == 0 {
+		return nil
+	}
+	if len(w.Pipeline) == 0 {
+		var revision int64
+		err := tx.QueryRow(ctx, `SELECT revision FROM todo_role_pipelines WHERE todo_id = $1 FOR SHARE`, todoID).Scan(&revision)
+		if errors.Is(err, pgx.ErrNoRows) || err == nil && revision != w.ExpectedRevision {
+			return ErrTodoRolePipelineConflict
+		}
+		return err
+	}
+	if w.ExpectedRevision == 0 {
+		tag, err := tx.Exec(ctx,
+			`INSERT INTO todo_role_pipelines (todo_id, pipeline, revision, updated_at) VALUES ($1, $2, 1, $3)
+			 ON CONFLICT (todo_id) DO NOTHING`, todoID, []byte(w.Pipeline), w.At)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() == 0 {
+			return ErrTodoRolePipelineConflict
+		}
+		return nil
+	}
+	tag, err := tx.Exec(ctx,
+		`UPDATE todo_role_pipelines SET pipeline = $2, revision = revision + 1, updated_at = $3
+		 WHERE todo_id = $1 AND revision = $4`, todoID, []byte(w.Pipeline), w.At, w.ExpectedRevision)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrTodoRolePipelineConflict
+	}
+	return nil
 }
 
 // DeleteTodoRolePipeline removes a to-do's pipeline with the to-do; a missing row is not an error.

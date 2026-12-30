@@ -11,15 +11,18 @@ vi.mock("../../lib/managers", () => ({
 }));
 vi.mock("../assistant/Persona", () => ({ usePersona: () => ({ name: "Persona" }), PersonaAvatar: () => null }));
 vi.mock("./Skills", () => ({ SkillsGroup: () => null }));
-vi.mock("../../lib/store", () => ({ useStore: () => [], refreshAssistant: vi.fn(), onHubEvent: () => () => {} }));
+vi.mock("../../ui/atoms", async (original) => ({ ...await original<typeof import("../../ui/atoms")>(), toast: vi.fn() }));
+vi.mock("../../lib/store", () => ({ useStore: () => [], getState: () => ({ assistant: null }), refreshAssistant: vi.fn(), onHubEvent: () => () => {} }));
 import { initI18n, t } from "../../i18n";
 import { resetManagerChoice, setRosterDefault } from "../../lib/manager-choice";
+import { toast } from "../../ui/atoms";
 import { AssistantSettings } from "./AssistantSettings";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 let root: Root;
 let host: HTMLDivElement;
 let stored: Record<string, unknown>;
+let delayedSetting: Promise<Response> | undefined;
 let writes: Record<string, unknown>[];
 const json = (value: unknown) => new Response(JSON.stringify(value));
 const flush = async () => { for (let i = 0; i < 10; i++) await act(async () => { await Promise.resolve(); }); };
@@ -36,12 +39,15 @@ beforeEach(async () => {
     supervision_digest_enabled: false, supervision_batch_minutes: 10,
     supervision_todo_interval_minutes: 10, supervision_dedup_window_minutes: 30,
   };
+  delayedSetting = undefined;
   writes = [];
   vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const path = String(input).split("?")[0];
     if (path.endsWith("/assistant")) {
       if (init?.method === "PUT") {
-        const body = JSON.parse(String(init.body)); writes.push(body); stored = { ...stored, ...body };
+        const body = JSON.parse(String(init.body)); writes.push(body);
+        if (delayedSetting && !body.timezone) return delayedSetting;
+        stored = { ...stored, ...body };
       }
       return json(stored);
     }
@@ -60,10 +66,71 @@ async function renderAdvanced() {
 }
 
 describe("supervision digest settings", () => {
+  it.each(["supervision-digest", "stale-todo-enabled", "direction-decisions-wait"])("rolls back only %s after a time zone save", async (anchor) => {
+    Object.assign(stored, {
+      timezone: "Asia/Shanghai", timezone_picked: true,
+      stale_todo_enabled: false, stale_todo_after_minutes: 10,
+      stale_todo_brief_after_minutes: 20, stale_todo_owner_after_minutes: 30,
+      direction_decisions_wait: false,
+    });
+    let fail!: (response: Response) => void;
+    delayedSetting = new Promise(resolve => { fail = resolve; });
+    await renderAdvanced();
+    const toggle = host.querySelector<HTMLButtonElement>(`[data-settings-row="${anchor}"] [role="switch"]`)!;
+    await click(toggle);
+    expect(toggle.getAttribute("aria-checked")).toBe("true");
+    const trigger = host.querySelector<HTMLButtonElement>('[data-settings-row="assistant-timezone"] button')!;
+    await click(trigger);
+    const tokyo = [...document.querySelectorAll<HTMLElement>('[role="option"]')].find(option => option.textContent?.includes("Asia/Tokyo"));
+    await click(tokyo!);
+    expect(stored.timezone).toBe("Asia/Tokyo");
+    expect(trigger.textContent).toContain("Asia/Tokyo");
+    await act(async () => fail(new Response("offline", { status: 500 })));
+    expect(toggle.getAttribute("aria-checked")).toBe("false");
+    expect(trigger.textContent).toContain("Asia/Tokyo");
+  });
+
   it("hides on a hub without the fields", async () => {
     delete stored.supervision_digest_enabled;
     await renderAdvanced();
     expect(host.querySelector('[data-settings-row="supervision-digest"]')).toBeNull();
+    expect(host.querySelector('[data-settings-row="direction-decisions-wait"]')).toBeNull();
+  });
+
+  // Shown as on while the hub did not say so, the owner would count on decisions that are still taken by default.
+  it.each([
+    ["the hub leaves the field out", { manager: "assistant" }, false],
+    ["the hub answers another value", { manager: "assistant", direction_decisions_wait: false }, false],
+    ["another assistant answers", { manager: "work", direction_decisions_wait: true }, false],
+    ["the hub confirms it", { manager: "assistant", direction_decisions_wait: true }, true],
+  ])("keeps priority and acceptance decisions waiting only when confirmed: %s", async (_, answer, confirmed) => {
+    vi.mocked(toast).mockClear();
+    Object.assign(stored, { direction_decisions_wait: false, supervision_triage: false });
+    let reply!: (response: Response) => void;
+    delayedSetting = new Promise(resolve => { reply = resolve; });
+    await renderAdvanced();
+    const toggle = host.querySelector<HTMLButtonElement>('[data-settings-row="direction-decisions-wait"] [role="switch"]')!;
+    await click(toggle);
+    expect(writes).toEqual([{ direction_decisions_wait: true }]);
+    expect(toggle.disabled).toBe(true);
+    await act(async () => reply(json(answer)));
+    await flush();
+    expect(toggle.getAttribute("aria-checked")).toBe(String(confirmed));
+    expect(toggle.disabled).toBe(false);
+    if (confirmed) expect(toast).not.toHaveBeenCalled();
+    else expect(toast).toHaveBeenCalledWith(expect.stringContaining(t("settings-assistantsettings.supervision_triage_unconfirmed")), "error");
+    // Nothing else on the page moved with it.
+    expect(host.querySelector('[data-settings-row="supervision-triage"] [role="switch"]')!.getAttribute("aria-checked")).toBe("false");
+  });
+
+  it("goes back to on when switching off is not confirmed", async () => {
+    stored.direction_decisions_wait = true;
+    delayedSetting = Promise.resolve(json({ manager: "assistant" }));
+    await renderAdvanced();
+    const toggle = host.querySelector<HTMLButtonElement>('[data-settings-row="direction-decisions-wait"] [role="switch"]')!;
+    await click(toggle);
+    expect(writes).toEqual([{ direction_decisions_wait: false }]);
+    expect(toggle.getAttribute("aria-checked")).toBe("true");
   });
 
   it("writes the switch and all three minute values with hub-confirmed readback", async () => {

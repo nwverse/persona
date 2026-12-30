@@ -3,8 +3,9 @@ package autonomy
 import (
 	"testing"
 
-	"github.com/nwverse/persona/server/internal/assistant/settings"
+	"github.com/nwverse/persona/server/internal/assistant/settings/permissions"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"pgregory.net/rapid"
 )
 
 // The owner-conversation and trusted-schedule roles: admitted only in autonomous mode, after every taint check, and
@@ -18,7 +19,7 @@ func TestEvaluateCallerOwnerConversationAndTrustedScheduleMatrix(t *testing.T) {
 	}
 
 	// 1. guided, model_led, empty and unknown tiers deny both roles exactly as before.
-	for _, policy := range []string{"", settings.OrchestrationGuided, settings.LegacyOrchestrationModelLed, "future_tier"} {
+	for _, policy := range []string{"", permissions.OrchestrationGuided, permissions.LegacyOrchestrationModelLed, "future_tier"} {
 		for name, cc := range map[string]CallerContext{"owner": owner(policy), "schedule": sched(policy)} {
 			if d := EvaluateCaller(cc); d.Allowed() || d.Reason() != "policy_not_autonomous" || d.Role() != "" {
 				t.Fatalf("%s policy=%q: allowed=%v role=%q reason=%q, want policy_not_autonomous", name, policy, d.Allowed(), d.Role(), d.Reason())
@@ -33,11 +34,11 @@ func TestEvaluateCallerOwnerConversationAndTrustedScheduleMatrix(t *testing.T) {
 		role   assistantwire.AutonomousCallerRole
 		reason string
 	}{
-		{"owner_conversation", owner(settings.OrchestrationAutonomous), assistantwire.AutonomousCallerOwnerConversation, "trusted_owner_conversation"},
-		{"trusted_schedule", sched(settings.OrchestrationAutonomous), assistantwire.AutonomousCallerTrustedSchedule, "trusted_schedule_run"},
-		{"schedule_over_owner", sched(settings.OrchestrationAutonomous).WithOwnerConversation(true), assistantwire.AutonomousCallerTrustedSchedule, "trusted_schedule_run"},
-		{"supervised_over_schedule", sched(settings.OrchestrationAutonomous).WithRoles(false, false, false, true), assistantwire.AutonomousCallerSupervisedTask, "trusted_supervised_task_chain"},
-		{"main_over_owner", owner(settings.OrchestrationAutonomous).WithRoles(true, false, false, false), assistantwire.AutonomousCallerMain, "trusted_main"},
+		{"owner_conversation", owner(permissions.OrchestrationAutonomous), assistantwire.AutonomousCallerOwnerConversation, "trusted_owner_conversation"},
+		{"trusted_schedule", sched(permissions.OrchestrationAutonomous), assistantwire.AutonomousCallerTrustedSchedule, "trusted_schedule_run"},
+		{"schedule_over_owner", sched(permissions.OrchestrationAutonomous).WithOwnerConversation(true), assistantwire.AutonomousCallerTrustedSchedule, "trusted_schedule_run"},
+		{"supervised_over_schedule", sched(permissions.OrchestrationAutonomous).WithRoles(false, false, false, true), assistantwire.AutonomousCallerSupervisedTask, "trusted_supervised_task_chain"},
+		{"main_over_owner", owner(permissions.OrchestrationAutonomous).WithRoles(true, false, false, false), assistantwire.AutonomousCallerMain, "trusted_main"},
 	} {
 		d := EvaluateCaller(tc.cc)
 		if !d.Allowed() || d.Role() != tc.role || d.Reason() != tc.reason || !d.Role().Valid() {
@@ -63,17 +64,19 @@ func TestEvaluateCallerOwnerConversationAndTrustedScheduleMatrix(t *testing.T) {
 		}, "trust_verification_unavailable"},
 	}
 	for _, tc := range taints {
-		for name, cc := range map[string]CallerContext{"owner": owner(settings.OrchestrationAutonomous), "schedule": sched(settings.OrchestrationAutonomous)} {
-			if d := EvaluateCaller(tc.taint(cc)); d.Allowed() || d.Reason() != tc.reason || d.Role() != "" {
-				t.Fatalf("%s %s: allowed=%v role=%q reason=%q, want %q", name, tc.name, d.Allowed(), d.Role(), d.Reason(), tc.reason)
+		for name, cc := range map[string]CallerContext{"owner": owner(permissions.OrchestrationAutonomous), "schedule": sched(permissions.OrchestrationAutonomous)} {
+			d := EvaluateCaller(tc.taint(cc))
+			wantEmptyRole := tc.name != "external_data_turn"
+			if d.Allowed() || d.Reason() != tc.reason || (wantEmptyRole && d.Role() != "") || (!wantEmptyRole && !d.AllowedForInternalLowRisk()) {
+				t.Fatalf("%s %s: allowed=%v lowRisk=%v role=%q reason=%q, want %q", name, tc.name, d.Allowed(), d.AllowedForInternalLowRisk(), d.Role(), d.Reason(), tc.reason)
 			}
 		}
 	}
 
 	// 4. Missing identity fails closed even with both roles claimed.
 	for _, cc := range []CallerContext{
-		NewCallerContext(settings.OrchestrationAutonomous, "", "owner-1").WithOwnerConversation(true).WithTrustedSchedule(true),
-		NewCallerContext(settings.OrchestrationAutonomous, "srv", " ").WithOwnerConversation(true).WithTrustedSchedule(true),
+		NewCallerContext(permissions.OrchestrationAutonomous, "", "owner-1").WithOwnerConversation(true).WithTrustedSchedule(true),
+		NewCallerContext(permissions.OrchestrationAutonomous, "srv", " ").WithOwnerConversation(true).WithTrustedSchedule(true),
 	} {
 		if d := EvaluateCaller(cc); d.Allowed() || d.Reason() != "unauthenticated_caller" {
 			t.Fatalf("missing identity: allowed=%v reason=%q", d.Allowed(), d.Reason())
@@ -82,9 +85,9 @@ func TestEvaluateCallerOwnerConversationAndTrustedScheduleMatrix(t *testing.T) {
 
 	// 5. An unregistered session (no role the server verified) stays untrusted; a role set then cleared does too.
 	for _, cc := range []CallerContext{
-		NewCallerContext(settings.OrchestrationAutonomous, "srv", "stranger"),
-		owner(settings.OrchestrationAutonomous).WithOwnerConversation(false),
-		sched(settings.OrchestrationAutonomous).WithTrustedSchedule(false),
+		NewCallerContext(permissions.OrchestrationAutonomous, "srv", "stranger"),
+		owner(permissions.OrchestrationAutonomous).WithOwnerConversation(false),
+		sched(permissions.OrchestrationAutonomous).WithTrustedSchedule(false),
 	} {
 		if d := EvaluateCaller(cc); d.Allowed() || d.Reason() != "untrusted_caller_role" {
 			t.Fatalf("unverified caller: allowed=%v reason=%q", d.Allowed(), d.Reason())
@@ -105,4 +108,53 @@ func TestAutonomousWireEnumsStayBackwardCompatible(t *testing.T) {
 		assistantwire.AutonomousActionTodoManage != "todo_manage" {
 		t.Fatal("unexpected wire enum validity")
 	}
+}
+
+func TestOwnerChannelTaskPlanEligibleMatrixAndProperty(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		by, origin  string
+		visitor     bool
+		dm, tree    string
+		sameMachine bool
+		spaceBlock  bool
+		want        bool
+	}{
+		{"owner_lark_agent", "start", "lark_agent", false, "", "", true, false, true},
+		{"owner_channel", "start", "channel", false, "", "", true, false, true},
+		{"backfill_lark_agent_denied", "backfill", "lark_agent", false, "", "", true, false, false},
+		{"empty_by_denied", "", "channel", false, "", "", true, false, false},
+		{"visitor_flag_denied", "start", "lark_agent", true, "", "", true, false, false},
+		{"dm_visitor_denied", "start", "channel", false, "dm-root", "", true, false, false},
+		{"visitor_tree_denied", "start", "channel", false, "", "visitor-root", true, false, false},
+		{"unsure_visitor_tree_denied", "start", "lark_agent", false, "", "unsure", true, false, false},
+		{"other_machine_denied", "start", "lark_agent", false, "", "", false, false, false},
+		{"privacy_space_denied", "start", "lark_agent", false, "", "", true, true, false},
+		{"extension_origin_denied", "start", "extension", false, "", "", true, false, false},
+		{"inbox_origin_denied", "start", "inbox", false, "", "", true, false, false},
+		{"meeting_origin_denied", "start", "meeting", false, "", "", true, false, false},
+		{"aside_origin_denied", "start", "aside", false, "", "", true, false, false},
+		{"task_origin_denied", "start", "task", false, "", "", true, false, false},
+		{"user_origin_not_channel_helper", "start", "user", false, "", "", true, false, false},
+	} {
+		if got := OwnerChannelTaskPlanEligible(tc.by, tc.origin, tc.visitor, tc.dm, tc.tree, tc.sameMachine, tc.spaceBlock); got != tc.want {
+			t.Errorf("%s: OwnerChannelTaskPlanEligible = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+
+	rapid.Check(t, func(rt *rapid.T) {
+		by := rapid.SampledFrom([]string{"", "start", "backfill", "other"}).Draw(rt, "by")
+		origin := rapid.SampledFrom([]string{"", "lark_agent", "channel", "user", "extension", "inbox", "meeting", "aside", "task", "spawned"}).Draw(rt, "origin")
+		visitor := rapid.Bool().Draw(rt, "visitor")
+		dm := rapid.SampledFrom([]string{"", "dm-1"}).Draw(rt, "dm")
+		tree := rapid.SampledFrom([]string{"", "v-1", "unsure"}).Draw(rt, "tree")
+		sameMachine := rapid.Bool().Draw(rt, "sameMachine")
+		spaceBlocked := rapid.Bool().Draw(rt, "spaceBlocked")
+		got := OwnerChannelTaskPlanEligible(by, origin, visitor, dm, tree, sameMachine, spaceBlocked)
+		want := by == "start" && (origin == "lark_agent" || origin == "channel") &&
+			!visitor && dm == "" && tree == "" && sameMachine && !spaceBlocked
+		if got != want {
+			rt.Fatalf("got %v, want %v", got, want)
+		}
+	})
 }

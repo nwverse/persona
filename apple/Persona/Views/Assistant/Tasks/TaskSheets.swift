@@ -1,4 +1,6 @@
 import SwiftUI
+import PersonaModuleAPI
+import PersonaWire
 
 /// A task's detail, risen from the bottom like a link (docs/assistant/unified-entry.md「Task details」): opens full, pulled down to
 /// 0.6 the conversation behind stays usable. Its agent's page is the Agents page's own chat (`ChatView(style: .dev)`),
@@ -95,13 +97,23 @@ struct TaskDetailSheet: View {
                 agentPage(key, host: hosted(title: todo.title, note: nil, agents: sessions, menu: AnyView(taskMenu(todo, state: state)),
                                             showsLinkedTodo: false))
             } else {
-                // No agent yet (opening, or it did not start): the task's own header over why.
+                // No active agent session: show superseded/start-failure diagnostics, an answerable ask/decision,
+                // or the task's actual non-agent status (only showing "Starting the agent" while starting).
+                let noAgent = Self.resolveNoAgentContent(
+                    todo: todo,
+                    state: state,
+                    view: store.views[todo.id],
+                    superseded: store.supersededInfo(for: todo),
+                    startFailure: store.startFailure(todo),
+                    isStarting: store.isStarting(todo)
+                )
                 header(title: todo.title, line: nil, showsMenu: true) { TaskMark(state: state).scaledFrame(width: Theme.Size.markM) } menu: {
                     taskMenu(todo, state: state)
                 }
                 Divider()
                 Group {
-                    if let superseded = store.supersededInfo(for: todo) {
+                    switch noAgent {
+                    case .superseded(let superseded):
                         ScrollView {
                             VStack(alignment: .leading, spacing: Theme.Space.m) {
                                 Text(superseded.text)
@@ -124,20 +136,90 @@ struct TaskDetailSheet: View {
                             .frame(maxWidth: .infinity, alignment: .leading)
                         }
                         .accessibilityIdentifier("task.superseded")
-                    } else if let failure = store.startFailure(todo) ?? todo.agents.first?.startError {
+                    case .startFailure(let failure):
                         ScrollView {
                             VStack(alignment: .leading, spacing: Theme.Space.m) {
                                 let summary = store.startFailureSummary(todo) ?? failure
                                 ReadinessCard(title: String(localized: "The agent didn't start"), detail: summary, tone: .danger,
                                               details: summary == failure ? [] : [failure])
                                 if let task = store.planTask(todo) { TaskShellQuestion(todo: todo, task: task) }
-                                TaskRetryButtons(todo: todo, remove: { store.askRemove(todo, pending: $removing) })
+                                TaskRetryButtons(todo: todo, remove: SecondaryLayout<HeaderOverflowPlacement>(AppModel.shared.hub).isVisible(.panelRemoveTask)
+                                    ? { store.askRemove(todo, pending: $removing) } : nil)
                             }
                             .padding(Theme.Space.page)
                             .frame(maxWidth: .infinity, alignment: .leading)
                         }
-                    } else {
+                    case .openAsk(let ask):
+                        ScrollView {
+                            TodoAskRow(
+                                todo: todo,
+                                ask: ask,
+                                group: AppModel.shared.hub?.group ?? "",
+                                open: { showTodoDetail = true },
+                                showsTitle: false,
+                                openedChat: { dismiss() }
+                            )
+                            .padding(Theme.Space.page)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        .accessibilityIdentifier("task.open-ask")
+                    case .starting:
                         EmptyStateView(symbol: Theme.Icon.working, title: String(localized: "Starting the agent"), message: String(localized: "Once it's up, its chat appears here."))
+                            .accessibilityIdentifier("task.starting")
+                    case .cancelled(let reason):
+                        EmptyStateView(
+                            symbol: Theme.Icon.denied,
+                            title: String(localized: "Canceled"),
+                            message: reason ?? String(localized: "This task was canceled. Open To-Do Details to review it."),
+                            action: (String(localized: "To-Do Details"), { showTodoDetail = true }),
+                            actionLook: .link
+                        )
+                        .accessibilityIdentifier("task.canceled")
+                    case .done(let reason):
+                        EmptyStateView(
+                            symbol: Theme.Icon.success,
+                            title: String(localized: "Done"),
+                            message: reason ?? String(localized: "This task is complete. Open To-Do Details to review it."),
+                            action: (String(localized: "To-Do Details"), { showTodoDetail = true }),
+                            actionLook: .link
+                        )
+                        .accessibilityIdentifier("task.done")
+                    case .waiting(let detail):
+                        EmptyStateView(
+                            symbol: Theme.Icon.time,
+                            title: String(localized: "Task Waiting [State Names]"),
+                            message: detail ?? String(localized: "This task is waiting before work continues. Open To-Do Details to inspect it."),
+                            action: (String(localized: "To-Do Details"), { showTodoDetail = true }),
+                            actionLook: .link
+                        )
+                        .accessibilityIdentifier("task.waiting")
+                    case .working:
+                        EmptyStateView(
+                            symbol: Theme.Icon.inProgress,
+                            title: String(localized: "In Progress"),
+                            message: String(localized: "Work is continuing in subtasks. Open To-Do Details to inspect progress."),
+                            action: (String(localized: "To-Do Details"), { showTodoDetail = true }),
+                            actionLook: .link
+                        )
+                        .accessibilityIdentifier("task.working")
+                    case .notStarted:
+                        EmptyStateView(
+                            symbol: Theme.Icon.todo,
+                            title: String(localized: "Not started"),
+                            message: String(localized: "No agent is running for this task yet. Open To-Do Details to view or start it."),
+                            action: (String(localized: "To-Do Details"), { showTodoDetail = true }),
+                            actionLook: .link
+                        )
+                        .accessibilityIdentifier("task.not-started")
+                    case .noActiveAgent:
+                        EmptyStateView(
+                            symbol: Theme.Icon.agents,
+                            title: String(localized: "No agents running"),
+                            message: String(localized: "Open To-Do Details to review this task or start a new agent."),
+                            action: (String(localized: "To-Do Details"), { showTodoDetail = true }),
+                            actionLook: .link
+                        )
+                        .accessibilityIdentifier("task.no-active-agent")
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -153,7 +235,10 @@ struct TaskDetailSheet: View {
             Label("To-Do Details", systemImage: Theme.Icon.todo)
         }
         .accessibilityIdentifier("task.todo-detail")
-        if state.isRemovable { TaskRemoveMenuItem(todo: todo, state: state, pending: $removing) }
+        let overflowLayout = SecondaryLayout<HeaderOverflowPlacement>(AppModel.shared.hub)
+        if state.isRemovable, overflowLayout.isVisible(.panelRemoveTask) {
+            TaskRemoveMenuItem(todo: todo, state: state, pending: $removing)
+        }
     }
 
     /// The page's header while it has no agent's page under it (`DetailHeader`).
@@ -167,6 +252,66 @@ struct TaskDetailSheet: View {
 }
 
 extension TaskDetailSheet {
+    /// What `TaskDetailSheet` shows when a task has no active Agent session (`key == nil`).
+    nonisolated enum NoAgentContent: Equatable, Sendable {
+        case superseded(TodoSupersededInfo)
+        case startFailure(String)
+        case openAsk(TodoAsk)
+        case starting
+        case cancelled(reason: String?)
+        case done(reason: String?)
+        case waiting(detail: String?)
+        case working
+        case notStarted
+        case noActiveAgent
+    }
+
+    /// Pure routing for the no-agent branch of `TaskDetailSheet`: keeps superseded and start-failure diagnostics
+    /// first, surfaces an answerable ask before empty placeholders, and limits `"Starting the agent"` to active starts.
+    nonisolated static func resolveNoAgentContent(
+        todo: TodoItem,
+        state: TaskState,
+        view: TodoSummary?,
+        superseded: TodoSupersededInfo?,
+        startFailure: String?,
+        isStarting: Bool
+    ) -> NoAgentContent {
+        if let superseded {
+            return .superseded(superseded)
+        }
+        let failure = startFailure ?? todo.agents.compactMap(\.startError).first { !$0.isEmpty }
+        if let failure, !failure.isEmpty {
+            return .startFailure(failure)
+        }
+        if todo.isCancelled || view?.reason == .canceled {
+            let reason = todo.cancellationReason?.trimmingCharacters(in: .whitespacesAndNewlines)
+            return .cancelled(reason: reason?.isEmpty == false ? reason : nil)
+        }
+        if todo.effectiveDoneAt(view: view) != nil || state == .done {
+            let reason = todo.doneReason?.trimmingCharacters(in: .whitespacesAndNewlines)
+            return .done(reason: reason?.isEmpty == false ? reason : nil)
+        }
+        if let ask = todo.openAsk {
+            return .openAsk(ask)
+        }
+        if isStarting {
+            return .starting
+        }
+        if state == .waiting || todo.wait != nil {
+            let detail = [todo.wait?.reason, todo.wait?.waitingOn]
+                .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .first { !$0.isEmpty }
+            return .waiting(detail: detail)
+        }
+        if state == .working {
+            return .working
+        }
+        if state == .notStarted {
+            return .notStarted
+        }
+        return .noActiveAgent
+    }
+
     /// The agent's page under its own title, said in ⋯ to be an agent of its own.
     @ViewBuilder private func agentContent(_ key: SessionKey) -> some View {
         let session = AppModel.shared.session(key)
@@ -192,11 +337,10 @@ extension TaskDetailSheet {
                    select: { picked = $0 }, menu: menu, showsLinkedTodo: showsLinkedTodo,
                    openInAgents: { key in
                        // The sheet (or the pushed page) goes, and the Agents page opens on the agent.
-                       store.detailTask = nil
-                       store.detailAgent = nil
+                       TaskNavigationRouter.shared.clearDetail()
                        AppModel.shared.open(key)
                    },
-                   expand: pushed ? nil : { store.expand($0) })
+                   expand: pushed ? nil : { TaskNavigationRouter.shared.expand($0) })
     }
 
     /// The agent's own page (the Agents page's chat), its header the sheet's. Pushed, it is the detail column's page
@@ -230,14 +374,33 @@ private struct AgentMarkLine: View {
 /// All: the conversation's tasks by where they are — waiting for the user, going on, done, stopped.
 struct TaskBoardSheet: View {
     var conversation: String
+    /// The conversation's session key, so multi-manager hubs scope tasks and agents to the viewed conversation's
+    /// manager rather than the global switcher pick.
+    var key: SessionKey? = nil
+    /// The manager this conversation was opened for before its session is listed (`ChatView.itemManager`).
+    var itemManager: String? = nil
     @State private var removing: TodoItem?
     @Environment(\.dismiss) private var dismiss
     private var store: TasksStore { .shared }
 
+    @MainActor static func boardContent(
+        conversation: String,
+        key: SessionKey? = nil,
+        itemManager: String? = nil,
+        store: TasksStore = .shared,
+        model: AppModel = .shared
+    ) -> (rows: [(todo: TodoItem, state: TaskState)], agents: [DockAgent]) {
+        let shown = model.assistantShown(for: key, itemManager: itemManager)
+        let rows = store.tasks(of: conversation, shown: shown).map { (todo: $0, state: store.state($0)) }
+        let agents = store.agents(of: conversation, shown: shown, model: model)
+        return (rows, agents)
+    }
+
     var body: some View {
         NavigationStack {
-            let rows = store.tasks(of: conversation).map { (todo: $0, state: store.state($0)) }
-            let agents = store.agents(of: conversation)
+            let board = Self.boardContent(conversation: conversation, key: key, itemManager: itemManager, store: store)
+            let rows = board.rows
+            let agents = board.agents
             List {
                 if rows.isEmpty && agents.isEmpty {
                     EmptyStateView(symbol: Theme.Icon.todo, title: String(localized: "No tasks yet"), message: String(localized: "Tell Persona what needs doing in a chat, and it'll turn it into a task."))
@@ -269,13 +432,12 @@ struct TaskBoardSheet: View {
                 ForEach(rows, id: \.todo.id) { row in
                     if let ask = row.todo.openAsk {
                         TodoAskRow(todo: row.todo, ask: ask, group: AppModel.shared.hub?.group ?? "", open: {
-                            store.openAfterBoard = row.todo.id
-                            store.showBoard = false
-                        }, openedChat: { store.showBoard = false })
+                            TaskNavigationRouter.shared.deferTaskAfterBoard(row.todo.id)
+                        }, openedChat: { TaskNavigationRouter.shared.closeBoard() })
                     } else {
                         Button {
-                            store.openAfterBoard = row.todo.id // opened once the board is down (one sheet at a time)
-                            store.showBoard = false
+                            TaskNavigationRouter.shared.openAfterBoard = row.todo.id // opened once the board is down (one sheet at a time)
+                            TaskNavigationRouter.shared.showBoard = false
                         } label: {
                             HStack(spacing: Theme.Space.m) {
                                 TaskMark(state: row.state).scaledFrame(width: Theme.Size.markM)
@@ -310,8 +472,8 @@ struct TaskBoardSheet: View {
 
     private func agentRow(_ agent: DockAgent) -> some View {
         Button {
-            store.openAgentAfterBoard = agent.key // opened once the board is down (one sheet at a time)
-            store.showBoard = false
+            TaskNavigationRouter.shared.openAgentAfterBoard = agent.key // opened once the board is down (one sheet at a time)
+            TaskNavigationRouter.shared.showBoard = false
         } label: {
             HStack(spacing: Theme.Space.m) {
                 StatusDot(state: agent.state, size: Theme.Size.dotL).scaledFrame(width: Theme.Size.markM)

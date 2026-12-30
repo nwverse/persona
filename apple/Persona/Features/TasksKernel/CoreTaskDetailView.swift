@@ -19,6 +19,10 @@ struct CoreTaskDetailView: View {
 
     @Environment(\.dismiss) private var dismiss
     @Environment(AppModel.self) private var model
+    @Environment(\.inDuoSplitDetail) private var inSplitDetail
+    @Environment(\.dismissDuoSplitDetail) private var dismissSplitDetail
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.shownAsSheet) private var shownAsSheet
     /// Its decisions, the to-dos page's own (`TodoDecisionsSection`): a task and its to-do share the ledger and the id.
     @State private var decisions = TodoDecisionsModel()
     @State private var showEdit = false
@@ -32,9 +36,19 @@ struct CoreTaskDetailView: View {
     @State private var openedTask: CoreTaskDetailRoute? = nil
     @State private var openedLink: LinkTarget? = nil
     @State private var showAddBlocker = false
+    @State private var showLinkAgent = false
+    @State private var renamingTitle = false
+    @State private var renameDraft = ""
+    @State private var unlinkingAgent: CoreTaskDetail.Agent? = nil
     /// The page as it was when another task was opened from it: shown again while it is read anew on the way back (the
     /// store holds one task's page, the other one's while it is open).
     @State private var leftWith: CoreTaskDetail? = nil
+    /// The direct to-do projection is read only when the Core page itself says the owner is needed. Its rich row carries
+    /// the answer options and acceptance round that the Core detail envelope intentionally leaves as JSON.
+    @State private var askedForTodoProjectionAt: String? = nil
+    @State private var pushedAgent: SessionKey?
+    @State private var planChoices = PlanChoices()
+    @State private var loadingPlanID: String?
 
     private var canWrite: Bool {
         session.canWriteCoreTask(at: address)
@@ -50,17 +64,27 @@ struct CoreTaskDetailView: View {
     }
 
     var body: some View {
+        let titleText = detailState.value?.task.summary.title.rawValue ?? String(localized: "Task [Tasks Kernel]")
         content
             .themedGroupedPage()
-            .detailTitle(detailState.value?.task.summary.title.rawValue ?? String(localized: "Task [Tasks Kernel]"))
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar { toolbarContent }
+            .duoSplitDetailChrome(active: inSplitDetail, title: titleText, surfaceColor: Theme.groupedPage) {
+                splitDetailHeaderActions
+            }
+            .toolbar {
+                if !inSplitDetail {
+                    toolbarContent
+                }
+            }
             .task(id: address) {
                 await loadAll()
                 #if DEBUG
                 // `-showTodoHandoff YES`: the hand-over sheet starts open, as on the to-dos page (screenshots).
                 if UserDefaults.standard.bool(forKey: "showTodoHandoff"), detailState.value != nil { showHandOff = true }
                 #endif
+            }
+            .onChange(of: detailState.value?.task.context.planID
+                       ?? TodoStore.shared.todo(id: address.id.rawValue)?.planID) { _, _ in
+                Task { await loadPendingPlan() }
             }
             .task(id: "\(address.manager.rawValue)|\(address.id.rawValue)") {
                 decisions.select(address.id.rawValue, manager: model.itemManager(address.manager.rawValue))
@@ -77,6 +101,37 @@ struct CoreTaskDetailView: View {
             }
             .sheet(isPresented: $showAddBlocker) {
                 CoreTaskAddBlockerSheet(address: address, session: session, excluded: blockerExclusions)
+            }
+            .sheet(isPresented: $showLinkAgent) {
+                let existing = Set((detailState.value?.task.agents ?? []).map(\.sessionID.rawValue))
+                CoreTaskLinkAgentSheet(address: address, existingSessionIDs: existing) {
+                    Task { await loadAll() }
+                }
+            }
+            .alert(String(localized: "Rename Task"), isPresented: $renamingTitle) {
+                TextField(String(localized: "Title"), text: $renameDraft)
+                Button(String(localized: "Save")) {
+                    let next = renameDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !next.isEmpty, let detail = detailState.value {
+                        Task { await quickRename(detail: detail, title: next) }
+                    }
+                }
+                Button(String(localized: "Cancel"), role: .cancel) {}
+            }
+            .accessibleConfirmationDialog(
+                String(localized: "Unlink Agent?"),
+                isPresented: Binding(get: { unlinkingAgent != nil }, set: { if !$0 { unlinkingAgent = nil } }),
+                titleVisibility: .visible,
+                hasCancel: true
+            ) {
+                if let agent = unlinkingAgent {
+                    Button(String(localized: "Unlink"), role: .destructive) {
+                        Task { await unlinkAgent(agent) }
+                    }
+                }
+                Button(String(localized: "Cancel"), role: .cancel) {}
+            } message: {
+                Text(String(localized: "Unlinking removes this Agent from the task without deleting the conversation."))
             }
             .onAppear {
                 // back from a task opened here: the store holds that one's page, so read this one's again
@@ -108,6 +163,138 @@ struct CoreTaskDetailView: View {
                 Text("Delete this task? Linked agent conversations won't be removed. [Tasks Kernel]")
             }
             .accessibilityIdentifier("tasksKernel.core.detail")
+            .pushedAgentChat($pushedAgent)
+    }
+
+    @ViewBuilder
+    private var splitDetailHeaderActions: some View {
+        if canWrite, let detail = detailState.value {
+            if preparingEdit || session.coreWriteBusy {
+                RowProgress()
+                    .scaledFrame(width: Theme.Size.wellXL, height: Theme.Size.wellXL)
+                    .surface(in: .circle)
+            } else {
+                if layout.shows(.quiet, native: .more) { quietGlassButton(detail) }
+                if layout.shows(.delete, native: .more) { deleteGlassButton }
+                if hasVisibleDetailActions(detail) {
+                    detailActionsMenu(detail, glass: true)
+                }
+            }
+        }
+    }
+
+    private func quietGlassButton(_ detail: CoreTaskDetail) -> some View {
+        let isQuiet = detail.task.quiet
+        return DuoGlassCircleButton(
+            symbol: isQuiet ? Theme.Icon.unmute : Theme.Icon.mute,
+            label: isQuiet ? String(localized: "Unmute Notifications [Tasks Kernel]")
+                           : String(localized: "Mute Notifications [Tasks Kernel]")
+        ) {
+            Task { await toggleQuiet(!isQuiet) }
+        }
+    }
+
+    private var deleteGlassButton: some View {
+        DuoGlassCircleButton(
+            symbol: Theme.Icon.delete,
+            label: String(localized: "Delete Task [Tasks Kernel]"),
+            id: "tasksKernel.core.detail.menu.delete",
+            tint: Theme.danger
+        ) {
+            showDeleteConfirm = true
+        }
+    }
+
+    private func detailActionsMenu(_ detail: CoreTaskDetail, glass: Bool = false) -> some View {
+        Menu {
+            if layout.isVisible(.edit) {
+                Button {
+                    Task { await beginEdit(detail) }
+                } label: {
+                    Label(String(localized: "Edit [Tasks Kernel]"), systemImage: Theme.Icon.edit)
+                }
+                .accessibilityIdentifier("tasksKernel.core.detail.menu.edit")
+            }
+
+            if horizontalSizeClass == .regular {
+                if layout.isVisible(.rename) {
+                    Button {
+                        renameDraft = detail.task.summary.title.rawValue
+                        renamingTitle = true
+                    } label: {
+                        Label(String(localized: "Rename Title…"), systemImage: Theme.Icon.compose)
+                    }
+                    .accessibilityIdentifier("tasksKernel.core.detail.menu.rename")
+                }
+
+                if layout.isVisible(.linkAgent) {
+                    Button {
+                        showLinkAgent = true
+                    } label: {
+                        Label(String(localized: "Link Existing Agent…"), systemImage: Theme.Icon.link)
+                    }
+                    .accessibilityIdentifier("tasksKernel.core.detail.menu.linkAgent")
+                }
+            }
+
+            let isSeen = detail.task.seenAt != nil
+            if layout.isVisible(.markSeen) {
+                Button {
+                    Task { await toggleSeen(!isSeen) }
+                } label: {
+                    Label(
+                        isSeen
+                            ? String(localized: "Mark Unseen [Tasks Kernel]")
+                            : String(localized: "Mark Seen [Tasks Kernel]"),
+                        systemImage: Theme.Icon.seen
+                    )
+                }
+                .accessibilityIdentifier("tasksKernel.core.detail.menu.seen")
+            }
+
+            if !TasksKernelFormat.isTerminal(detail.task.summary.phase), layout.isVisible(.addGate) {
+                Button {
+                    showAddBlocker = true
+                } label: {
+                    Label(String(localized: "Add Blocker [Task Blockers]"), systemImage: Theme.Icon.add)
+                }
+                .accessibilityIdentifier("tasksKernel.core.detail.menu.addBlocker")
+            }
+
+            if layout.shows(.quiet, at: .more, native: .more) { quietButton(detail) }
+            if layout.choice(.handoff) == .more, offersHandOff(detail) {
+                Button { showHandOff = true } label: {
+                    Label("Hand to Agent [To-do Page Button]", systemImage: Theme.Icon.handToAI)
+                }
+            }
+            if layout.shows(.delete, at: .more, native: .more) {
+                Divider()
+                deleteButton
+            }
+        } label: {
+            if glass {
+                DuoGlassCircleLabel(symbol: Theme.Icon.more)
+            } else {
+                ThemedIcon(Theme.Icon.moreMenu)
+            }
+        }
+        .accessibilityLabel(String(localized: "Task Actions [Tasks Kernel]"))
+        .accessibilityIdentifier("tasksKernel.core.detail.menu")
+    }
+
+    /// Whether the detail menu has any item left after host conditions and placement are applied,
+    /// so hiding every entry never leaves an empty menu (settings still restores each choice).
+    private func hasVisibleDetailActions(_ detail: CoreTaskDetail) -> Bool {
+        let regular = horizontalSizeClass == .regular
+        if layout.isVisible(.edit) { return true }
+        if regular, layout.isVisible(.rename) { return true }
+        if regular, layout.isVisible(.linkAgent) { return true }
+        if layout.isVisible(.markSeen) { return true }
+        if !TasksKernelFormat.isTerminal(detail.task.summary.phase), layout.isVisible(.addGate) { return true }
+        if layout.shows(.quiet, at: .more, native: .more) { return true }
+        if layout.choice(.handoff) == .more, offersHandOff(detail) { return true }
+        if layout.shows(.delete, at: .more, native: .more) { return true }
+        return false
     }
 
     @ToolbarContentBuilder
@@ -122,52 +309,8 @@ struct CoreTaskDetailView: View {
             ToolbarItem(placement: .primaryAction) {
                 if preparingEdit || session.coreWriteBusy {
                     RowProgress()
-                } else {
-                    Menu {
-                        Button {
-                            Task { await beginEdit(detail) }
-                        } label: {
-                            Label(String(localized: "Edit [Tasks Kernel]"), systemImage: Theme.Icon.edit)
-                        }
-                        .accessibilityIdentifier("tasksKernel.core.detail.menu.edit")
-
-                        let isSeen = detail.task.seenAt != nil
-                        Button {
-                            Task { await toggleSeen(!isSeen) }
-                        } label: {
-                            Label(
-                                isSeen
-                                    ? String(localized: "Mark Unseen [Tasks Kernel]")
-                                    : String(localized: "Mark Seen [Tasks Kernel]"),
-                                systemImage: Theme.Icon.seen
-                            )
-                        }
-                        .accessibilityIdentifier("tasksKernel.core.detail.menu.seen")
-
-                        if !TasksKernelFormat.isTerminal(detail.task.summary.phase) {
-                            Button {
-                                showAddBlocker = true
-                            } label: {
-                                Label(String(localized: "Add Blocker [Task Blockers]"), systemImage: Theme.Icon.add)
-                            }
-                            .accessibilityIdentifier("tasksKernel.core.detail.menu.addBlocker")
-                        }
-
-                        if layout.shows(.quiet, at: .more, native: .more) { quietButton(detail) }
-                        if layout.choice(.handoff) == .more, offersHandOff(detail) {
-                            Button { showHandOff = true } label: {
-                                Label("Hand to Agent [To-do Page Button]", systemImage: Theme.Icon.handToAI)
-                            }
-                        }
-                        if layout.shows(.delete, at: .more, native: .more) {
-                            Divider()
-                            deleteButton
-                        }
-                    } label: {
-                        ThemedIcon(Theme.Icon.moreMenu)
-                    }
-                    .accessibilityLabel(String(localized: "Task Actions [Tasks Kernel]"))
-                    .accessibilityIdentifier("tasksKernel.core.detail.menu")
+                } else if hasVisibleDetailActions(detail) {
+                    detailActionsMenu(detail)
                 }
             }
         }
@@ -239,6 +382,7 @@ struct CoreTaskDetailView: View {
     private func detailList(_ detail: CoreTaskDetail, loadError: (any Error)?) -> some View {
         let row = detail.task
         let tone = TasksKernelFormat.phaseTone(row.summary.phase)
+        let todoPlanID = row.context.planID ?? TodoStore.shared.todo(id: address.id.rawValue)?.planID
         return List {
             if let actionError {
                 Section {
@@ -267,6 +411,7 @@ struct CoreTaskDetailView: View {
                     Text(row.summary.title.rawValue)
                         .font(Theme.Font.title)
                         .foregroundStyle(.primary)
+                        .padding(.trailing, inSplitDetail ? Theme.Size.tapTarget : 0)
 
                     HStack(spacing: Theme.Space.sm) {
                         Chip(
@@ -304,6 +449,11 @@ struct CoreTaskDetailView: View {
                             .foregroundStyle(.secondary)
                     }
 
+                    if let stageRaw = row.stage, let stage = TodoStage(rawValue: stageRaw) {
+                        TodoStageBar(stage: stage, done: TasksKernelFormat.isTerminal(row.summary.phase))
+                            .padding(.top, Theme.Space.xs)
+                    }
+
                     if canWrite {
                         quickActionsBar(detail)
                     }
@@ -312,17 +462,48 @@ struct CoreTaskDetailView: View {
                 .themedRow()
             }
 
-            // What it waits on you for (D1, #24893): the hub's own ask on the to-do with the task's id, answered with the
-            // to-dos page's card (`AskCard`, `AskCardModel`: the same route and receipt as a task's answer)
-            if let ask = TodoStore.shared.views[address.id.rawValue]?.asks?.first, let todo = TodoStore.shared.todo(id: address.id.rawValue) {
+            if let recap = detail.recap, !recap.counts.isEmpty {
+                let totalUpdates = recap.counts.values.reduce(0, +)
+                Section(String(localized: "Since You Last Looked")) {
+                    HStack(spacing: Theme.Space.s) {
+                        ThemedIcon(Theme.Icon.info).foregroundStyle(Theme.accent)
+                        Text(String(localized: "\(totalUpdates) new updates since your last visit"))
+                            .font(Theme.Font.secondary)
+                            .foregroundStyle(.secondary)
+                    }
+                    .themedRow()
+                }
+            }
+
+            // What it waits on you for (D1, #24893): the same actionable request as the classic to-do page. The Core
+            // summary and linked Agents provide a session door even before the shared To-do list has loaded.
+            let detailAsks = currentDetailAsks(detail)
+            if !detailAsks.isEmpty {
                 Section(String(localized: "Waiting on You [Tasks Kernel]")) {
-                    AskCard(ask: ask, todo: todo, model: .shared)
-                        .themedRow()
-                        .accessibilityIdentifier("tasksKernel.core.detail.ask")
+                    ForEach(Array(detailAsks.enumerated()), id: \.element.identity) { index, detailAsk in
+                        if index > 0 { Divider() }
+                        TodoDetailAskCard(ask: detailAsk,
+                                          todo: TodoStore.shared.todo(id: address.id.rawValue) ?? fallbackTodo(row),
+                                          group: model.hub?.group ?? "",
+                                          openAgent: { openAgent($0) },
+                                          discuss: { ask in
+                                              let todo = TodoStore.shared.todo(id: address.id.rawValue) ?? fallbackTodo(row)
+                                              AskAboutDecision.open(todo, ask: ask, model: model)
+                                          })
+                            .accessibilityIdentifier("tasksKernel.core.detail.ask")
+                    }
+                    .themedRow()
                 }
             }
 
             dependencySections(detail)
+
+            if let plan = pendingPlan(todoPlanID) {
+                Section(String(localized: "Plan")) {
+                    PlanCard(plan: plan, choices: planChoices)
+                        .accessibilityIdentifier("tasksKernel.core.detail.plan")
+                }
+            }
 
             if !row.notes.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 Section(String(localized: "Notes [Tasks Kernel]")) {
@@ -389,25 +570,157 @@ struct CoreTaskDetailView: View {
                 api: model.api
             )
 
-            if !row.agents.isEmpty {
-                Section(String(localized: "Linked Agents [Tasks Kernel]")) {
-                    ForEach(row.agents, id: \.sessionID) { agent in
-                        HStack(spacing: Theme.Space.s) {
-                            ThemedIcon(Theme.Icon.agents)
-                                .foregroundStyle(.secondary)
-                            VStack(alignment: .leading, spacing: Theme.Space.xxs) {
-                                Text(agent.title.isEmpty ? agent.sessionID.rawValue : agent.title)
-                                    .font(Theme.Font.body)
-                                Text(TasksKernelFormat.shortDateTime(agent.linkedAt))
-                                    .font(Theme.Font.caption)
-                                    .foregroundStyle(.secondary)
+            if let results = detail.results, !results.isEmpty {
+                Section(String(localized: "Deliverables")) {
+                    ForEach(results, id: \.id) { result in
+                        VStack(alignment: .leading, spacing: Theme.Space.xs) {
+                            HStack(spacing: Theme.Space.s) {
+                                Text(result.kind.capitalized)
+                                    .font(Theme.Font.captionStrong)
+                                    .foregroundStyle(Theme.accent)
+                                if let state = result.state, !state.isEmpty {
+                                    Chip(text: state, look: .neutral, compact: true)
+                                }
+                                Spacer()
                             }
-                            Spacer()
-                            if agent.releasedAt != nil {
-                                Chip(text: String(localized: "Released [Tasks Kernel]"), look: .neutral, compact: true)
+                            if let text = result.text, !text.isEmpty {
+                                Text(text)
+                                    .font(Theme.Font.secondary)
+                                    .foregroundStyle(.primary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            if let raw = result.url, let url = URL(string: raw) {
+                                Button {
+                                    openedLink = LinkTarget(url: url, manager: address.manager.rawValue)
+                                } label: {
+                                    Label(url.host ?? raw, systemImage: Theme.Icon.link)
+                                        .font(Theme.Font.caption)
+                                        .foregroundStyle(Theme.accent)
+                                        .lineLimit(1)
+                                }
+                                .buttonStyle(.plain)
                             }
                         }
                         .themedRow()
+                    }
+                }
+            }
+
+            if let rawLinks = detail.links, !rawLinks.isEmpty {
+                let parsedLinks = Self.extractLinks(rawLinks)
+                if !parsedLinks.isEmpty {
+                    Section(String(localized: "Links")) {
+                        ForEach(parsedLinks) { link in
+                            Button {
+                                openedLink = LinkTarget(url: link.url, manager: address.manager.rawValue)
+                            } label: {
+                                HStack(spacing: Theme.Space.s) {
+                                    ThemedIcon(Theme.Icon.link).foregroundStyle(Theme.accent)
+                                    VStack(alignment: .leading, spacing: Theme.Space.xxs) {
+                                        Text(link.title).font(Theme.Font.body).foregroundStyle(.primary).lineLimit(1)
+                                        Text(link.url.absoluteString).font(Theme.Font.caption).foregroundStyle(.secondary).lineLimit(1)
+                                    }
+                                    Spacer()
+                                    ThemedIcon(Theme.Icon.disclosure).font(Theme.Font.label).foregroundStyle(.tertiary)
+                                }
+                            }
+                            .buttonStyle(.plain)
+                            .themedRow()
+                        }
+                    }
+                }
+            }
+
+            if let startError = row.context.startError, !startError.isEmpty {
+                CoreTaskStartErrorSection(errorText: startError, canRetry: canWrite) {
+                    Haptics.tap()
+                    Task { await retryStart() }
+                }
+            }
+
+            if let images = row.images, !images.isEmpty {
+                CoreTaskImagesSection(address: address, images: images)
+            }
+
+            if let rawHandoffs = detail.handoffs, !rawHandoffs.isEmpty {
+                CoreTaskHandoffsSection(items: CoreTaskHandoffItem.parse(rawHandoffs))
+            }
+
+            if !detail.rounds.isEmpty {
+                CoreTaskRoundsSection(rounds: detail.rounds)
+            }
+
+            if !row.agents.isEmpty || canWrite {
+                Section(String(localized: "Linked Agents [Tasks Kernel]")) {
+                    ForEach(row.agents, id: \.sessionID) { agent in
+                        let agentKey = SessionKey(group: model.hub?.group ?? "",
+                                                  machineID: agent.machineID.rawValue,
+                                                  sessionID: agent.sessionID.rawValue)
+                        let live = model.sessionsNow.first { $0.key == agentKey }
+                        Button {
+                            Haptics.tap()
+                            model.open(agentKey)
+                        } label: {
+                            HStack(spacing: Theme.Space.s) {
+                                Circle()
+                                    .fill(live?.countedState.tone.dot ?? (agent.releasedAt == nil ? Theme.accent : Theme.Hue.gray))
+                                    .frame(width: Theme.Size.dot, height: Theme.Size.dot)
+                                ThemedIcon(Theme.Icon.agents)
+                                    .foregroundStyle(.secondary)
+                                VStack(alignment: .leading, spacing: Theme.Space.xxs) {
+                                    Text(agent.title.isEmpty ? agent.sessionID.rawValue : agent.title)
+                                        .font(Theme.Font.body)
+                                        .foregroundStyle(.primary)
+                                        .lineLimit(1)
+                                    Text(live.map { "\($0.countedState.label) · \(TasksKernelFormat.shortDateTime(agent.linkedAt))" }
+                                         ?? TasksKernelFormat.shortDateTime(agent.linkedAt))
+                                        .font(Theme.Font.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                if agent.releasedAt != nil {
+                                    Chip(text: String(localized: "Released [Tasks Kernel]"), look: .neutral, compact: true)
+                                }
+                                ThemedIcon(Theme.Icon.disclosure)
+                                    .font(Theme.Font.label)
+                                    .foregroundStyle(.tertiary)
+                            }
+                            .contentShape(.rect)
+                        }
+                        .buttonStyle(.plain)
+                        .themedRow()
+                        .swipeActions(edge: .trailing) {
+                            if canWrite {
+                                Button(role: .destructive) {
+                                    unlinkingAgent = agent
+                                } label: {
+                                    Label(String(localized: "Unlink"), systemImage: Theme.Icon.clear)
+                                }
+                            }
+                        }
+                        .contextMenu {
+                            if canWrite {
+                                Button(role: .destructive) {
+                                    unlinkingAgent = agent
+                                } label: {
+                                    Label(String(localized: "Unlink Agent"), systemImage: Theme.Icon.clear)
+                                }
+                            }
+                        }
+                        .accessibilityIdentifier("tasksKernel.core.detail.agent.\(agent.sessionID.rawValue)")
+                    }
+                    if canWrite {
+                        Button {
+                            Haptics.tap()
+                            showLinkAgent = true
+                        } label: {
+                            Label(String(localized: "Link Existing Agent…"), systemImage: Theme.Icon.link)
+                                .font(Theme.Font.secondaryStrong)
+                                .foregroundStyle(Theme.accent)
+                        }
+                        .buttonStyle(.plain)
+                        .themedRow()
+                        .accessibilityIdentifier("tasksKernel.core.detail.linkAgent")
                     }
                 }
             }
@@ -469,6 +782,33 @@ struct CoreTaskDetailView: View {
                            hasActiveAgent: detail.task.agents.contains { $0.releasedAt == nil })
     }
 
+    private struct ParsedTaskLink: Identifiable {
+        let id: String
+        let title: String
+        let url: URL
+    }
+
+    private static func extractLinks(_ raw: [JSONValue]) -> [ParsedTaskLink] {
+        var out: [ParsedTaskLink] = []
+        var seen: Set<String> = []
+        for entry in raw {
+            guard case .object(let dict) = entry else { continue }
+            let rawURL: String? = {
+                if case .string(let s) = dict["url"] { return s }
+                if case .string(let s) = dict["href"] { return s }
+                return nil
+            }()
+            guard let rawURL, let url = URL(string: rawURL), seen.insert(rawURL).inserted else { continue }
+            let title: String = {
+                if case .string(let s) = dict["title"], !s.isEmpty { return s }
+                if case .string(let s) = dict["label"], !s.isEmpty { return s }
+                return url.host ?? rawURL
+            }()
+            out.append(ParsedTaskLink(id: rawURL, title: title, url: url))
+        }
+        return out
+    }
+
     @ViewBuilder
     private func quickActionsBar(_ detail: CoreTaskDetail) -> some View {
         let isDone = detail.task.doneAt != nil
@@ -480,26 +820,34 @@ struct CoreTaskDetailView: View {
             HStack(spacing: Theme.Space.s) {
                 if handOff { handOffButton }
                 toggleDoneButton(detail, isDone: isDone, prominent: completeProminent)
-                editButton(detail)
+                editQuickAction(detail)
             }
             VStack(alignment: .leading, spacing: Theme.Space.s) {
                 if handOff { handOffButton }
                 HStack(spacing: Theme.Space.s) {
                     toggleDoneButton(detail, isDone: isDone, prominent: completeProminent)
-                    editButton(detail)
+                    editQuickAction(detail)
                 }
             }
             VStack(alignment: .leading, spacing: Theme.Space.s) {
                 if handOff { handOffButton }
                 toggleDoneButton(detail, isDone: isDone, prominent: completeProminent)
-                editButton(detail)
+                editQuickAction(detail)
             }
         }
         .padding(.top, Theme.Space.xs)
     }
 
+    @ViewBuilder
+    private func editQuickAction(_ detail: CoreTaskDetail) -> some View {
+        if layout.isVisible(.edit) {
+            editButton(detail)
+        }
+    }
+
     /// A quick action's label: the icon beside its title, as the hand-over sheet's button draws it. In this list a
     /// `Label`'s icon took the tint, invisible on the filled button.
+
     private func actionLabel(_ title: String, icon: String) -> some View {
         HStack(spacing: Theme.Space.xs) {
             ThemedIcon(icon).accessibilityHidden(true)
@@ -589,6 +937,91 @@ struct CoreTaskDetailView: View {
     private func loadAll() async {
         await session.openCoreDetail(address)
         await session.loadCoreTimeline(for: address)
+        await loadTodoProjectionIfNeeded()
+        await loadPendingPlan()
+    }
+
+    private func currentDetailAsks(_ detail: CoreTaskDetail) -> [TodoDetailAsk] {
+        let id = address.id.rawValue
+        let stored = TodoStore.shared.todo(id: id)
+        let view = TodoStore.shared.views[id]
+        let fallback = fallbackTodo(detail.task)
+        if let stored {
+            let selections = TodoDetailAsks.selections(todo: stored, view: view,
+                                                        group: model.hub?.group ?? "",
+                                                        lookup: TodosLogic.makeSessionLookup(model.sessionsNow),
+                                                        decisionDismissed: { item, round in
+                                                            TasksStore.shared.detailDecisionDismissed(item, round: round)
+                                                        })
+            if !selections.isEmpty || askedForTodoProjectionAt == nil || stored.decisionDismissed { return selections }
+        }
+        if askedForTodoProjectionAt != nil, stored?.decisionDismissed != true {
+            return TodoDetailAsks.selections(todo: fallback, view: nil,
+                                              group: model.hub?.group ?? "",
+                                              lookup: TodosLogic.makeSessionLookup(model.sessionsNow),
+                                              decisionDismissed: { item, round in
+                                                  TasksStore.shared.detailDecisionDismissed(item, round: round)
+                                              })
+        }
+        return []
+    }
+
+    /// The Core envelope carries linked Agents and the owner phase, enough for a Review door. The shared To-do read
+    /// supplies richer fields when available; this value is never written back as a fake hub detail row.
+    private func fallbackTodo(_ row: CoreTaskDetail.Row) -> TodoItem {
+        var item = TodoItem(id: address.id.rawValue, title: row.summary.title.rawValue, notes: row.notes,
+                            doneAt: row.doneAt, createdAt: row.createdAt,
+                            origin: row.summary.origin?.rawValue,
+                            agents: row.agents.map {
+                                TodoItem.Agent(machineID: $0.machineID.rawValue, sessionID: $0.sessionID.rawValue,
+                                               title: $0.title, releasedAt: $0.releasedAt, linkedAt: $0.linkedAt)
+                            },
+                            manager: address.manager.rawValue)
+        item.corePhase = row.summary.phase.rawValue
+        item.askPending = row.summary.askPending
+        return item
+    }
+
+    private func openAgent(_ key: SessionKey) {
+        Haptics.tap()
+        let push = pageAgentPush(inSheet: shownAsSheet) { pushedAgent = $0 }
+        if push == nil { dismiss() }
+        openTodoAgentChat(key, in: model, push: push)
+    }
+
+    private func loadTodoProjectionIfNeeded() async {
+        guard let row = detailState.value?.task else { return }
+        let projectionRound = row.summary.updatedAt
+        guard askedForTodoProjectionAt != projectionRound else { return }
+        let id = address.id.rawValue
+        let needsOwner = row.summary.phase == .needsYou || row.summary.askPending == true
+        guard needsOwner || TodoStore.shared.views[id]?.section == .needsYou else { return }
+        if let stored = TodoStore.shared.todo(id: id),
+           TodoStore.shared.views[id]?.asks?.isEmpty == false || stored.ask != nil {
+            return
+        }
+        askedForTodoProjectionAt = projectionRound
+        _ = try? await TodoStore.shared.openTodoDetail(id, api: model.api?.manager(address.manager.rawValue))
+    }
+
+    private func pendingPlan(_ planID: String?) -> TaskPlan? {
+        guard let planID,
+              let plan = TasksStore.shared.plans[planID], plan.isPendingStart else { return nil }
+        return plan
+    }
+
+    private func loadPendingPlan() async {
+        guard let row = detailState.value?.task else { return }
+        let stored = TodoStore.shared.todo(id: address.id.rawValue)
+        guard let planID = row.context.planID ?? stored?.planID, !planID.isEmpty,
+              TasksStore.shared.plans[planID] == nil, loadingPlanID != planID else { return }
+        loadingPlanID = planID
+        defer { loadingPlanID = nil }
+        guard let api = model.api?.manager(address.manager.rawValue) else { return }
+        if var plan = try? await api.plan(planID) {
+            if plan.manager == nil { plan.manager = address.manager.rawValue }
+            TasksStore.shared.received(plan)
+        }
     }
 
     /// This task and the ones already blocking it: Add Blocker does not offer them.
@@ -687,9 +1120,60 @@ struct CoreTaskDetailView: View {
             try await session.deleteCoreTask(address, expectedRevision: revision)
             Haptics.tap()
             session.showToast(Toast(String(localized: "Task deleted [Tasks Kernel]"), style: .info))
-            dismiss()
+            if inSplitDetail {
+                dismissSplitDetail?()
+            } else {
+                dismiss()
+            }
         } catch {
             actionError = TasksKernelFormat.errorMessage(error)
+        }
+    }
+
+    private func retryStart() async {
+        actionError = nil
+        guard let api = model.api?.manager(address.manager.rawValue) else {
+            showHandOff = true
+            return
+        }
+        do {
+            _ = try await api.retryTodo(address.id.rawValue, launcher: nil)
+            Haptics.success()
+            session.showToast(Toast(String(localized: "Retried starting task"), style: .success))
+            await loadAll()
+        } catch {
+            Haptics.error()
+            actionError = error.shown ?? error.localizedDescription
+        }
+    }
+
+    private func quickRename(detail: CoreTaskDetail, title: String) async {
+        actionError = nil
+        do {
+            let revision = try await session.captureManagerRevision(for: address.manager)
+            _ = try await session.editCoreTask(CoreTaskEdit(title: title), at: address, expectedRevision: revision)
+            Haptics.success()
+            session.showToast(Toast(String(localized: "Task renamed"), style: .success))
+            await loadAll()
+        } catch {
+            Haptics.error()
+            actionError = TasksKernelFormat.errorMessage(error)
+        }
+    }
+
+    private func unlinkAgent(_ agent: CoreTaskDetail.Agent) async {
+        unlinkingAgent = nil
+        guard let api = model.api?.manager(address.manager.rawValue) else { return }
+        do {
+            try await api.unlinkTodoAgent(todoID: address.id.rawValue,
+                                          machineID: agent.machineID.rawValue,
+                                          sessionID: agent.sessionID.rawValue)
+            Haptics.success()
+            session.showToast(Toast(String(localized: "Agent unlinked"), style: .success))
+            await loadAll()
+        } catch {
+            Haptics.error()
+            actionError = error.shown ?? error.localizedDescription
         }
     }
 }

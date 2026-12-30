@@ -16,6 +16,9 @@ import (
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/node/agentexec"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
@@ -116,7 +119,7 @@ func TestToolViewsStrippedBeforeModelRuntimeAcrossAllCallPaths(t *testing.T) {
 	}
 
 	// 1. serveSock mcp.call for assistant + agent pane fallback: no "tool_views" crosses to MCP client.
-	n.panes = map[string]string{"w1:p1": "agent-pane-sess"}
+	n.panes = boundPanes(map[string]string{"w1:p1": "agent-pane-sess"})
 	for _, tc := range []struct {
 		name string
 		req  map[string]any
@@ -141,7 +144,7 @@ func TestToolViewsStrippedBeforeModelRuntimeAcrossAllCallPaths(t *testing.T) {
 		if err := os.MkdirAll(cwd, 0o755); err != nil {
 			t.Fatal(err)
 		}
-		n.processes.Register(cliSess, "", &assistantProc{id: cliSess, cwd: cwd, cmd: &exec.Cmd{Process: &os.Process{Pid: os.Getpid()}}})
+		n.processes.Register(cliSess, "", testProc(agentexec.ProcessStart{ID: cliSess, Cwd: cwd, Cmd: &exec.Cmd{Process: &os.Process{Pid: os.Getpid()}}}))
 		n.assistantPrepared = map[string]assistantPrepareState{assistantPrepareDir(cwd): {connectors: []string{"amap"}}}
 		line := sockAsk(map[string]any{"kind": "cli.call", "name": "amap_route", "args": map[string]any{}})
 		if strings.Contains(line, `"tool_views"`) {
@@ -235,7 +238,7 @@ func TestToolViewsAttachCorrelateAcrossTranscriptPagesFoldsAndWatches(t *testing
 
 	const sid = "s-tv"
 	n := &Node{home: dir, paths: map[string]string{}, files: map[string]*transcript.File{sid: transcript.NewFile(path)},
-		agents: map[string]host.Agent{}, state: &stateFile{Sessions: map[string]sessionState{}}}
+		panes: panes.SeededForTest(nil, map[string]host.Agent{}, nil), state: &stateFile{Sessions: map[string]sessionState{}}}
 
 	// Queue two views (route + cli), then verify BeforeSeq > 0 (allowBind=false) never steals them onto old history!
 	routeRes := proto.ToolResult{ToolViews: []wire.View{testMapView("v-drive", "Drive")}}
@@ -394,17 +397,14 @@ func TestToolViewsWatchPushSplitBatchesAndSizeAccounting(t *testing.T) {
 		return false
 	})
 
-	// itemSize accounts for ToolViews so pushParts splits oversized tool-view batches.
-	oldMax := pushBytesMax
-	pushBytesMax = 600
-	t.Cleanup(func() { pushBytesMax = oldMax })
+	// ItemSize accounts for ToolViews so PushPartsWithLimit splits oversized tool-view batches.
 	vBig := testMapView("v-big", strings.Repeat("route ", 60))
-	parts := pushParts([]proto.Item{
+	parts := sessionexec.PushPartsWithLimit([]proto.Item{
 		{ID: "i1#0", Seq: 1, Kind: proto.KindToolResult, ToolViews: []wire.View{vBig}},
 		{ID: "i2#0", Seq: 2, Kind: proto.KindText, Text: "after"},
-	}, transcript.Span{History: "h", From: 0, To: 2})
+	}, transcript.Span{History: "h", From: 0, To: 2}, 600)
 	if len(parts) != 2 {
-		t.Fatalf("expected pushParts to split oversized ToolViews batch into 2 parts, got %d", len(parts))
+		t.Fatalf("expected PushPartsWithLimit to split oversized ToolViews batch into 2 parts, got %d", len(parts))
 	}
 }
 

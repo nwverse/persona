@@ -1,6 +1,6 @@
-import { useEffect, useId, useMemo, useRef, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { t } from "../../i18n";
-import { api, credentialOwner, enc, errorText } from "../../lib/api";
+import { api, credentialOwner, enc, errorText, subscribeCredentialOwner } from "../../lib/api";
 import { conversationPage } from "../../lib/conversation-page";
 import { directionLabel, useDirectionNames } from "../../lib/direction-names";
 import { mainConversationMachine } from "../../lib/feed-cache";
@@ -9,16 +9,19 @@ import { openFromPage } from "../../lib/handoff";
 import { matches } from "../../lib/launcher-models";
 import { openNewAgent } from "../../lib/new-agent";
 import { askPersonaOf } from "../../lib/ask-persona";
-import { adoptConversation, entryReason, outboxEntry, queueToSession } from "../../lib/outbox";
+import { entryReason, outboxEntry } from "../../lib/outbox";
+import { adoptConversation, queueToSession } from "../../lib/outbox-ask";
 import { composing } from "../../lib/send-history";
 import { useFullAgentSessions } from "../../lib/sessions";
 import { refresh, refreshAssistant, refreshTodos, useStore } from "../../lib/store";
 import { byTime } from "../../lib/times";
 import { formatTodoContext, todoContextRef, type TodoContextKind } from "../../lib/todo-details";
-import { updateTodo, type Todo, type TodoDecision } from "../../lib/todos";
+import type { Todo, TodoDecision } from "../../lib/todos";
+import { updateTodo } from "../../lib/todo-writes";
 import { fetchTodoDecisions } from "./todo-history";
 import type { Machine, Session } from "../../lib/types";
 import { useMedia } from "../../lib/viewport";
+import { ListLoading } from "../../ui/ListError";
 import { Button, cx, Dialog, toast } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
 import { SHEET_QUERY } from "../../ui/overlay";
@@ -85,6 +88,7 @@ export function HandoverDialog({
   onClose,
   kind = "todo",
 }: HandoverDialogProps) {
+  const owner = useSyncExternalStore(subscribeCredentialOwner, credentialOwner, credentialOwner);
   const detail = useTodoDetail(open ? todo.id : undefined, todo.manager);
   const assistant = useStore((s) => s.assistant);
   const [tab, setTab] = useState<"persona" | "new" | "existing">(() => (assistant ? "persona" : "new"));
@@ -105,7 +109,7 @@ export function HandoverDialog({
     sessionGenRef.current += 1;
     inFlightGenRef.current = -1;
     setBusy(false);
-  }, [open, todo.id, todo.manager]);
+  }, [open, todo.id, todo.manager, owner]);
   const phone = useMedia(SHEET_QUERY);
   const pickLabel = useId();
   const personaPickLabel = useId();
@@ -161,7 +165,8 @@ export function HandoverDialog({
 
   // For "existing" (New agent's computer is New Agent's own choice):
   const onlineMachines = useMemo(() => machines.filter((m) => m.online), [machines]);
-  const { sessions: allSessions } = useFullAgentSessions(open);
+  // read once the dialog opens: until it is (or while it cannot be, retried every few seconds) nobody knows there is none
+  const { sessions: allSessions, loaded: agentsLoaded, error: agentsError } = useFullAgentSessions(open);
   const eligibleSessions = useMemo(() => {
     const online = new Set(onlineMachines.map((m) => m.id));
     const linked = new Set((todo.agents ?? []).filter((a) => !a.released_at).map((a) => `${a.machine_id}/${a.session_id}`));
@@ -183,12 +188,13 @@ export function HandoverDialog({
   // what Send hands it to: only a row in sight
   const chosenSession = visibleSessions.find((s) => agentKey(s) === selectedKey);
 
-  // The form starts over when the dialog opens. While it is open the lists change with every push of a session or a
-  // machine: what is typed stays, and the picked agent changes only once it is gone from its list.
-  const wasOpen = useRef(false);
+  // The form starts over when the dialog opens, switches to another todo/manager, or switches credential owner.
+  // While it stays on the same item, live session/machine pushes keep typed text and preserve valid picks.
+  const openScope = open ? `${owner}\0${todo.manager ?? ""}\0${todo.id}` : null;
+  const lastOpenScope = useRef<string | null>(null);
   useEffect(() => {
-    const opening = open && !wasOpen.current;
-    wasOpen.current = open;
+    const opening = Boolean(openScope && openScope !== lastOpenScope.current);
+    lastOpenScope.current = openScope;
     if (!open) return;
     if (opening) {
       setPrompt("");
@@ -204,7 +210,7 @@ export function HandoverDialog({
       return shown[0] ? agentKey(shown[0]) : "";
     });
     setSelectedPersonaKey((key) => opening || !personaTargets.some((target) => target.key === key) ? "main" : key);
-  }, [open, onlineMachines, eligibleSessions, visibleSessions, personaTargets, assistant]);
+  }, [open, openScope, onlineMachines, eligibleSessions, visibleSessions, personaTargets, assistant]);
 
   const previewTodo = todoWithDetail(todo, detail);
   const readyTodo = todo.notes !== undefined || (detail.data && !detail.loading && detail.error == null) ? previewTodo : undefined;
@@ -225,23 +231,25 @@ export function HandoverDialog({
   const openNew = async () => {
     const gen = sessionGenRef.current;
     if (!readyTodo || inFlightGenRef.current === gen) return;
+    const startOwner = credentialOwner();
+    const isCurrent = () => mountedRef.current && sessionGenRef.current === gen && credentialOwner() === startOwner;
     inFlightGenRef.current = gen;
     setBusy(true);
     try {
       await reopenFailed();
-      if (!mountedRef.current || sessionGenRef.current !== gen) return;
+      if (!isCurrent()) return;
       openNewAgent({
         forwards: [todoContextRef(readyTodo, kind)],
         prompt: prompt.trim(),
         continuation: { todo: { id: todo.id, title: readyTodo.title } },
-        onStarted: () => { if (mountedRef.current) onClose(); },
+        onStarted: () => { if (isCurrent()) onClose(); },
       });
     } catch (e) {
       // only the reopen can fail here, before anything is started
-      if (mountedRef.current && sessionGenRef.current === gen) toast(errorText(e), "error");
+      if (isCurrent()) toast(errorText(e), "error");
     } finally {
       if (inFlightGenRef.current === gen) inFlightGenRef.current = -1;
-      if (mountedRef.current && sessionGenRef.current === gen) setBusy(false);
+      if (isCurrent()) setBusy(false);
     }
   };
 
@@ -249,13 +257,14 @@ export function HandoverDialog({
     const gen = sessionGenRef.current;
     const s = chosenSession;
     if (!readyTodo || !s || inFlightGenRef.current === gen) return;
-    const owner = credentialOwner();
+    const startOwner = credentialOwner();
+    const isCurrent = () => mountedRef.current && sessionGenRef.current === gen && credentialOwner() === startOwner;
     inFlightGenRef.current = gen;
     setBusy(true);
     let succeeded = false;
     try {
       await reopenFailed();
-      if (!mountedRef.current || sessionGenRef.current !== gen || owner !== credentialOwner()) return;
+      if (!isCurrent()) return;
       const fullText = [formatTodoContext(readyTodo.title, readyTodo.notes, kind), prompt.trim()].filter(Boolean).join("\n\n");
       const clientMsgId = uuid();
       await api(`/sessions/${enc(s.machine_id)}/${enc(s.session_id)}/messages`, {
@@ -266,19 +275,21 @@ export function HandoverDialog({
           todo_id: todo.id,
         },
       });
+      if (!isCurrent()) return;
       await refreshTodos();
+      if (!isCurrent()) return;
       await refresh();
-      if (!mountedRef.current || sessionGenRef.current !== gen) return;
+      if (!isCurrent()) return;
       succeeded = true;
       toast(t("todos.sent"), "ok");
       onClose();
       openFromPage({ name: "session", mid: s.machine_id, sid: s.session_id });
     } catch (e) {
-      if (mountedRef.current && sessionGenRef.current === gen) toast(t("todos.send_failed", { error: errorText(e) }), "error");
+      if (isCurrent()) toast(t("todos.send_failed", { error: errorText(e) }), "error");
     } finally {
       if (!succeeded) {
         if (inFlightGenRef.current === gen) inFlightGenRef.current = -1;
-        if (mountedRef.current && sessionGenRef.current === gen) setBusy(false);
+        if (isCurrent()) setBusy(false);
       }
     }
   };
@@ -287,24 +298,27 @@ export function HandoverDialog({
     const gen = sessionGenRef.current;
     const target = personaTargets.find((x) => x.key === selectedPersonaKey) ?? personaTargets[0];
     if (!readyTodo || !target || inFlightGenRef.current === gen) return;
+    const startOwner = credentialOwner();
+    const isCurrent = () => mountedRef.current && sessionGenRef.current === gen && credentialOwner() === startOwner;
     inFlightGenRef.current = gen;
     setBusy(true);
     let succeeded = false;
     try {
       await reopenFailed();
-      if (!mountedRef.current || sessionGenRef.current !== gen) return;
+      if (!isCurrent()) return;
       const decisions = await fetchTodoDecisions(todo.id).catch(() => [] as TodoDecision[]);
-      if (!mountedRef.current || sessionGenRef.current !== gen) return;
+      if (!isCurrent()) return;
       const fullText = formatPersonaTodoHandoff(readyTodo, decisions, prompt, kind);
       if (target.kind === "main") {
         if (assistant?.main && target.machineId) {
           adoptConversation(todo.manager, assistant.main, target.machineId);
           const entry = queueToSession(target.machineId, assistant.main, { text: fullText });
           if (!(await entry.sent)) {
+            if (!isCurrent()) return;
             const failed = outboxEntry(target.machineId, assistant.main, entry.id);
             throw new Error((failed && entryReason(failed)) || t("todos.send_failed", { error: "" }));
           }
-          if (!mountedRef.current || sessionGenRef.current !== gen) return;
+          if (!isCurrent()) return;
           void refreshAssistant().catch(() => {});
           succeeded = true;
           toast(t("todos.sent_persona", { target: target.label }), "ok");
@@ -312,10 +326,12 @@ export function HandoverDialog({
           openFromPage(conversationPage(assistant.main, target.machineId, todo.manager));
         } else {
           const { sent } = await askPersonaOf(todo.manager, fullText);
+          if (!isCurrent()) return;
           if (!(await sent)) {
+            if (!isCurrent()) return;
             throw new Error(t("todos.send_failed", { error: "" }));
           }
-          if (!mountedRef.current || sessionGenRef.current !== gen) return;
+          if (!isCurrent()) return;
           succeeded = true;
           toast(t("todos.sent_persona", { target: target.label }), "ok");
           onClose();
@@ -324,10 +340,11 @@ export function HandoverDialog({
         adoptConversation(todo.manager, target.session.session_id, target.machineId);
         const entry = queueToSession(target.machineId, target.session.session_id, { text: fullText });
         if (!(await entry.sent)) {
+          if (!isCurrent()) return;
           const failed = outboxEntry(target.machineId, target.session.session_id, entry.id);
           throw new Error((failed && entryReason(failed)) || t("todos.send_failed", { error: "" }));
         }
-        if (!mountedRef.current || sessionGenRef.current !== gen) return;
+        if (!isCurrent()) return;
         void refreshAssistant().catch(() => {});
         succeeded = true;
         toast(t("todos.sent_persona", { target: target.label }), "ok");
@@ -343,11 +360,11 @@ export function HandoverDialog({
         );
       }
     } catch (e) {
-      if (mountedRef.current && sessionGenRef.current === gen) toast(t("todos.send_failed", { error: errorText(e) }), "error");
+      if (isCurrent()) toast(t("todos.send_failed", { error: errorText(e) }), "error");
     } finally {
       if (!succeeded) {
         if (inFlightGenRef.current === gen) inFlightGenRef.current = -1;
-        if (mountedRef.current && sessionGenRef.current === gen) setBusy(false);
+        if (isCurrent()) setBusy(false);
       }
     }
   };
@@ -512,7 +529,11 @@ export function HandoverDialog({
                 autoFocus={!phone}
               />
             )}
-            {eligibleSessions.length === 0 ? (
+            {eligibleSessions.length === 0 && !agentsLoaded ? (
+              agentsError
+                ? <p role="status" className="py-6 text-center text-meta text-ink-3">{t("todos.agents_retrying")}</p>
+                : <ListLoading className="py-6 text-center text-meta" />
+            ) : eligibleSessions.length === 0 ? (
               <div className="py-6 text-center text-meta text-ink-3">{t("todos.no_live_agents")}</div>
             ) : visibleSessions.length === 0 ? (
               <p role="status" className="rounded-control border border-line py-6 text-center text-meta text-ink-3">{t("todos.no_matching_agents")}</p>

@@ -9,27 +9,32 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/bgjobwire"
 	"github.com/nwverse/persona/server/internal/connectorwire"
+	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/extension/hostpressure/pressurewire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/knowledgeuihost"
 )
 
-// LoadUI binds the existing assistant tools and selection routes to the
-// trusted driver once. The active installation is resolved per operation.
+// LoadUI binds the optional controls and execution once, before the loops start.
 func (c *Component) LoadUI() {
-	if ui, ok := knowledgeuihost.New(c.host.ModuleSwitch(), knowledgeUIHost{c}); ok {
-		c.ui = ui
-	}
+	c.controls, c.dispatch = knowledgeuihost.New(c.host.ModuleSwitch(), knowledgeUIHost{c})
 }
 
 // HistoryTool keeps the original tool wire and the host's owner checks.
 func (c *Component) HistoryTool(ctx context.Context, name string, args json.RawMessage) (string, error) {
-	ctx, done, _, ok := c.historyRun(ctx)
+	if c.controls != nil && name == "kb_history_stop" {
+		return c.controls.Call(ctx, nil, name, args)
+	}
+	work, done, slot, ok := c.historyRun(ctx)
 	if !ok {
+		if c.controls != nil && name == "kb_history_status" {
+			return c.controls.Call(ctx, nil, name, args)
+		}
 		return "", errors.New("unknown tool " + name)
 	}
 	defer done()
-	return c.ui.Call(ctx, name, args)
+	return c.controls.Call(work, slot, name, args)
 }
 
 // knowledgeUIHost is the component as the module reaches it (knowledgeuihost.Host).
@@ -172,12 +177,56 @@ func (h knowledgeUIHost) JobWake(source string) {
 	default:
 	}
 }
+
+// HostPressure reports generic runtime pressure indicators (foreground DB pool waiting/utilization,
+// cumulative saturation and lock-not-available counters, and active foreground KB requests) so
+// background history import can yield cooperatively without stopping permanently.
+func (h knowledgeUIHost) HostPressure(_ context.Context) (fgWaiting int64, fgUtil int, saturatedTotal int64, lockNotAvailTotal int64, fgActive int64) {
+	fgActive = h.c.kb.foregroundActive.Load()
+	st := h.c.host.Store()
+	if st == nil {
+		return 0, 0, 0, 0, fgActive
+	}
+	stats, ok := st.(interface{ PoolStats() db.PoolStatsReport })
+	if !ok {
+		return 0, 0, 0, 0, fgActive
+	}
+	rep := stats.PoolStats()
+	saturatedTotal = rep.SaturatedTotal
+	lockNotAvailTotal = rep.LockNotAvailableTotal
+	for _, p := range rep.Pools {
+		if p.Role != db.PoolForeground.String() && p.Role != "" {
+			continue
+		}
+		fgWaiting += p.Waiting
+		if p.MaxConns > 0 {
+			if util := int(p.Acquired * 100 / p.MaxConns); util > fgUtil {
+				fgUtil = util
+			}
+		}
+	}
+	return fgWaiting, fgUtil, saturatedTotal, lockNotAvailTotal, fgActive
+}
+
+// hostPressureForeground is the same reading for the process's host pressure sampler, which grades it for
+// host.pressure and the local snapshot file (extension/hostpressure).
+func (c *Component) hostPressureForeground() pressurewire.Foreground {
+	waiting, util, saturated, lockRefused, active := knowledgeUIHost{c: c}.HostPressure(context.Background())
+	return pressurewire.Foreground{Active: active, DBWaiting: waiting, DBUtilizationPercent: util, DBSaturatedTotal: saturated,
+		DBLockNotAvailableTotal: lockRefused}
+}
 func (c *Component) JobWakes() <-chan string { return c.kb.history.jobWake }
+func (c *Component) JobIdentity() (string, string) {
+	return knowledgeuihost.SupervisedJobKind, knowledgeuihost.SupervisedJobTarget
+}
+func (c *Component) JobTitle(source string) string {
+	return knowledgeuihost.SupervisedJobTitle(source)
+}
 func (c *Component) JobSnapshots(ctx context.Context) []bgjobwire.JobSnapshot {
-	ctx, done, _, ok := c.historyRun(ctx)
+	ctx, done, slot, ok := c.historyRun(ctx)
 	if !ok {
 		return []bgjobwire.JobSnapshot{{State: bgjobwire.StateUnavailable}}
 	}
 	defer done()
-	return c.ui.JobSnapshots(ctx)
+	return c.controls.JobSnapshots(ctx, slot)
 }

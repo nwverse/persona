@@ -13,6 +13,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 )
 
@@ -66,7 +67,7 @@ func TestTaskWorkspaceSerialQueueParksWithoutNeedsYouError(t *testing.T) {
 			t.Fatalf("queued task must not emit a failure receipt: %s", feedKinds(s, "conv1"))
 		}
 		// Task card shows waiting (not failed) with the localized owner-naming reason.
-		items := []FeedItem{{ID: "plan", Kind: feedPlan, Ref: p.ID, At: time.Now()}}
+		items := []assistantwire.FeedItem{{ID: "plan", Kind: feedPlan, Ref: p.ID, At: time.Now()}}
 		cards, err := s.taskCards(ctx, items, map[string]*TaskPlan{p.ID: saved})
 		if err != nil || len(cards) != 1 || cards[0].State != "waiting" || cards[0].Reason != pt.Queue.Reason {
 			t.Fatalf("card = %+v, err=%v; want waiting with %q", cards, err, pt.Queue.Reason)
@@ -115,7 +116,7 @@ func TestTaskWorkspaceSerialQueueFIFOAcrossThreeTasksAndCancellation(t *testing.
 		if loaded2.Tasks[0].Queue != nil {
 			t.Fatalf("cancelled queued task must clear its queue entry: %+v", loaded2.Tasks[0].Queue)
 		}
-		cards2, err := s.taskCards(ctx, []FeedItem{{ID: "plan2", Kind: feedPlan, Ref: p2.ID, At: time.Now()}}, map[string]*TaskPlan{p2.ID: loaded2})
+		cards2, err := s.taskCards(ctx, []assistantwire.FeedItem{{ID: "plan2", Kind: feedPlan, Ref: p2.ID, At: time.Now()}}, map[string]*TaskPlan{p2.ID: loaded2})
 		if err != nil || len(cards2) != 1 || cards2[0].State != "cancelled" {
 			t.Fatalf("cancelled queued card = %+v, err=%v", cards2, err)
 		}
@@ -395,25 +396,17 @@ func TestTaskWorkspaceSerialQueueRestartDurabilityAndIdempotency(t *testing.T) {
 		// Simulate hub restart: deserialize persisted plans & todos into a brand-new Service with fresh in-memory state.
 		restarted := newStorelessService(t, f)
 		restarted.briefsOptional = true
-		s.tasks.mu.Lock()
-		restarted.tasks.mu.Lock()
-		for id, plan := range s.tasks.plans {
+		for _, plan := range s.queueCandidatePlans(t.Context()) {
 			raw, err := json.Marshal(plan)
 			if err != nil {
-				restarted.tasks.mu.Unlock()
-				s.tasks.mu.Unlock()
 				t.Fatal(err)
 			}
 			var cloned TaskPlan
 			if err := json.Unmarshal(raw, &cloned); err != nil {
-				restarted.tasks.mu.Unlock()
-				s.tasks.mu.Unlock()
 				t.Fatal(err)
 			}
-			restarted.tasks.plans[id] = &cloned
+			mustSaveTestPlan(t, restarted, &cloned)
 		}
-		restarted.tasks.mu.Unlock()
-		s.tasks.mu.Unlock()
 		s.todos.mu.RLock()
 		restarted.todos.mu.Lock()
 		if restarted.todos.todos == nil {

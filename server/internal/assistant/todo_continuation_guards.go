@@ -7,7 +7,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
 	"github.com/nwverse/persona/server/internal/assistant/task/permconfirm"
+	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -61,7 +63,7 @@ func (s *Service) todoPredecessor(ctx context.Context, todo Todo) (todoPredecess
 		// enforces the read-only boundary. The exact assignment still matters.
 		info.boundReadonly = r.Todo == todo.ID && r.Capability == "readonly"
 	}
-	info.planReadonly = s.todoStages(ctx)[todo.ID].Readonly || strings.TrimSpace(info.session.PermissionMode) == "plan"
+	info.planReadonly = s.taskStage(ctx, todo.ID).Readonly || strings.TrimSpace(info.session.PermissionMode) == "plan"
 	if info.tier == "" || info.model() == "" || strings.TrimSpace(info.session.PermissionMode) == "" || strings.TrimSpace(info.session.Launcher) == "" || !info.planReadonly {
 		if p, idx, err := s.currentPlanAssignment(ctx, todo); err == nil && p != nil && idx >= 0 && idx < len(p.Tasks) {
 			pt := p.Tasks[idx]
@@ -184,7 +186,7 @@ func (s *Service) checkContinuationBlockers(ctx context.Context, todo Todo, targ
 		if other != "" && other != todo.ID {
 			continue
 		}
-		if agyCompanionIDRe.MatchString(a.SessionID) && s.otherTodoOwnsNamedSession(ctx, a, todo.ID) {
+		if taskapp.AgyCompanionIDRe.MatchString(a.SessionID) && s.otherTodoOwnsNamedSession(ctx, a, todo.ID) {
 			continue
 		}
 		var sess proto.Session
@@ -244,17 +246,17 @@ func (s *Service) continuationExecution(ctx context.Context, todo Todo, pred tod
 	if !pred.executionNeedsApproval() || pred.agent.LinkedAt.IsZero() {
 		return db.TodoDecisionRow{}, false
 	}
-	brief, ok := s.briefOfTodo(todo.ID)
+	brief, ok := s.tbriefs.OfTodo(s, todo.ID)
 	if !ok || brief.WorkModeNow != assistantwire.WorkModeExecute {
 		return db.TodoDecisionRow{}, false
 	}
 	for i := len(brief.Log) - 1; i >= 0; i-- {
 		event := brief.Log[i]
-		if event.Kind != briefEventScope {
+		if event.Kind != briefs.EventScope {
 			continue
 		}
 		if event.Todo == todo.ID && event.WorkMode == assistantwire.WorkModeExecute &&
-			event.At.After(pred.agent.LinkedAt) && event.ScopeRevision.Equal(brief.scopeRevision()) {
+			event.At.After(pred.agent.LinkedAt) && event.ScopeRevision.Equal(brief.ScopeRevision()) {
 			return s.continuationDecision(ctx, todo, pred, event.DecisionID, event.At)
 		}
 		break

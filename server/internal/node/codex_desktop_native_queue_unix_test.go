@@ -1,4 +1,4 @@
-//go:build !windows
+//go:build !windows && (!node_shard || node_codex)
 
 package node
 
@@ -16,8 +16,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/agentexec/codex/codexdesktop"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/node/agentexec"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdesktop"
 	"github.com/nwverse/persona/server/internal/node/codexapptest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -248,10 +249,10 @@ func TestCodexNativeQueueDiscoveryUsesPATHAndCachesEachHome(t *testing.T) {
 		return previous(home)
 	}
 	t.Cleanup(func() { codexDesktopQueueCLI = previous })
-	pass := newCodexListPass()
+	pass := newListRound()
 	for range 2 {
 		for _, home := range homes {
-			if got := pass.desktopQueueCLI(home); got != cli || calls[home] != 1 {
+			if got := pass.codexFacts().desktopQueueCLI(home); got != cli || calls[home] != 1 {
 				t.Fatalf("PATH queue CLI=%q want=%q, discovery calls=%d", got, cli, calls[home])
 			}
 		}
@@ -570,7 +571,7 @@ func TestCodexDesktopNativeQueueCapabilitiesAndControls(t *testing.T) {
 	appendLines(t, path, event("task_started"))
 	id := n.registerCodex(home, appChat, path)
 	src, _ := n.codexSource(id)
-	withCodexAppModels(t, src.home, map[string]codexModelEfforts{"gpt-x": {levels: []string{"low", "high"}, def: "low"}})
+	withCodexAppModels(t, src.home, map[string]agentexec.CodexModelEfforts{"gpt-x": {Levels: []string{"low", "high"}, Def: "low"}})
 
 	if row := appChatRow(t, n); row.Capabilities.Send {
 		t.Fatal("PATH queue advertised Send for an unloaded thread")

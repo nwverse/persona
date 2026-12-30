@@ -13,6 +13,9 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
 	"github.com/nwverse/persona/server/internal/assistant/callerror"
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
+	"github.com/nwverse/persona/server/internal/assistant/schedule"
+	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -121,53 +124,40 @@ func TestExpiredReceiptAllowsDirectAndQueuedConversationSend(t *testing.T) {
 // conversation with no active owner presence, due time, doubt mark, or in-memory retry timer (for example after a hub
 // restart, missed SessionsChanged, or a delivery failure after owner-presence cleanup).
 func TestDrainHeldRelaysRecoversIdleConversationQueuedMessages(t *testing.T) {
-	t.Run("default machine", func(t *testing.T) {
-		s, f := newQuietService(t)
-		t.Cleanup(func() { stopRelayTimer(s, "conv1") })
-		f.setSessions("server", proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle})
-
-		s.queueRelay("conv1", relayMsg{
-			From:      "conv2",
-			FromTitle: "Research",
-			Tool:      "conversation_send",
-			Text:      "stranded on idle",
-			At:        time.Now().UTC(),
+	for _, tc := range []struct{ name, machine, text string }{
+		{"default machine", "server", "stranded on idle"},
+		{"main conversation on routed machine", "laptop", "routed main message"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, f := newQuietService(t)
+			if tc.machine != "server" {
+				f.mu.Lock()
+				f.hello.Assistant.Machines = []string{"server", tc.machine}
+				f.mu.Unlock()
+				setSettings(t, s, func(v *Settings) {
+					v.MachineID, v.MainMachineID, v.Main = "server", tc.machine, "conv1"
+				})
+				f.setSessions("server")
+			}
+			f.setSessions(tc.machine, proto.Session{SessionID: "conv1", MachineID: tc.machine, Assistant: true, Status: proto.StatusIdle})
+			queueStrandedRelay(t, s, "Research", tc.text)
+			checkStrandedRelay(t, s, f, time.Now())
 		})
-		stopRelayTimer(s, "conv1")
+	}
+}
 
-		s.drainHeldRelays(context.Background(), time.Now())
-		waitFor(t, "drainHeldRelays delivers stranded conversation_send", func() bool {
-			return f.sentTo("conv1") == 1 && s.queuedFor("conv1") == 0 && !drainingNow(s, "conv1")
-		})
-	})
+func queueStrandedRelay(t *testing.T, s *Service, title, text string) {
+	t.Helper()
+	t.Cleanup(func() { stopRelayTimer(s, "conv1") })
+	s.queueRelay("conv1", relayMsg{From: "conv2", FromTitle: title, Tool: "conversation_send", Text: text, At: time.Now().UTC()})
+	stopRelayTimer(s, "conv1")
+}
 
-	t.Run("main conversation on routed machine", func(t *testing.T) {
-		s, f := newQuietService(t)
-		t.Cleanup(func() { stopRelayTimer(s, "conv1") })
-		f.mu.Lock()
-		f.hello.Assistant.Machines = []string{"server", "laptop"}
-		f.mu.Unlock()
-		setSettings(t, s, func(v *Settings) {
-			v.MachineID = "server"
-			v.MainMachineID = "laptop"
-			v.Main = "conv1"
-		})
-		f.setSessions("server")
-		f.setSessions("laptop", proto.Session{SessionID: "conv1", MachineID: "laptop", Assistant: true, Status: proto.StatusIdle})
-
-		s.queueRelay("conv1", relayMsg{
-			From:      "conv2",
-			FromTitle: "Research",
-			Tool:      "conversation_send",
-			Text:      "routed main message",
-			At:        time.Now().UTC(),
-		})
-		stopRelayTimer(s, "conv1")
-
-		s.drainHeldRelays(context.Background(), time.Now())
-		waitFor(t, "drainHeldRelays delivers on mainRouteMachine", func() bool {
-			return f.sentTo("conv1") == 1 && s.queuedFor("conv1") == 0 && !drainingNow(s, "conv1")
-		})
+func checkStrandedRelay(t *testing.T, s *Service, f *fakeHub, now time.Time) {
+	t.Helper()
+	s.drainHeldRelays(t.Context(), now)
+	waitFor(t, "stranded relay delivered exactly once and queue drained", func() bool {
+		return f.sentTo("conv1") == 1 && s.queuedFor("conv1") == 0 && !drainingNow(s, "conv1")
 	})
 }
 
@@ -179,6 +169,7 @@ func TestConversationSendTurningIdleDuringEnqueueDrainsImmediately(t *testing.T)
 	f.mu.Lock()
 	f.known["conv2"] = true
 	f.mu.Unlock()
+	f.listSession("server", "conv2") // selfSpace needs the caller in the hub session cache, not only the node list (#37646)
 
 	var listCalls atomic.Int32
 	f.answerNode(DeviceSessionsList, func(_ string, _ json.RawMessage) (any, error) {
@@ -204,7 +195,7 @@ func TestConversationSendTurningIdleDuringEnqueueDrainsImmediately(t *testing.T)
 	})
 }
 
-// When a turn starts and finishes while b.draining[id] is still active for the preceding message, the next queued
+// When a turn starts and finishes while b.sending.Sending(id) is still active for the preceding message, the next queued
 // message must drain immediately once the in-flight drain finishes rather than waiting forever for another list edge.
 func TestFastTurnEndingDuringDrainDrainsNextQueuedMessage(t *testing.T) {
 	s, f := newQuietService(t)
@@ -274,26 +265,12 @@ func TestDrainHeldRelaysReleasesMissedOwnerTurnEnd(t *testing.T) {
 	presenceTimes(t, 0, time.Hour)
 
 	s, f := newQuietService(t)
-	t.Cleanup(func() { stopRelayTimer(s, "conv1") })
-	ctx := context.Background()
-
-	s.UserSpoke(ctx, SessionRef{MachineID: "server", SessionID: "conv1"})
+	s.UserSpoke(t.Context(), SessionRef{MachineID: "server", SessionID: "conv1"})
 	s.ownerRoundsSeen([]proto.Session{{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusWorking}})
-	s.queueRelay("conv1", relayMsg{
-		From:      "conv2",
-		FromTitle: "Planning",
-		Tool:      "conversation_send",
-		Text:      "waiting on missed owner turn end",
-		At:        time.Now().UTC(),
-	})
-	stopRelayTimer(s, "conv1")
+	queueStrandedRelay(t, s, "Planning", "waiting on missed owner turn end")
 	// The node now reports conv1 idle, but no SessionsChanged reached the hub.
 	f.setSessions("server", proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle})
-
-	s.drainHeldRelays(ctx, time.Now())
-	waitFor(t, "drainHeldRelays releases stale owner turn gate and delivers queued message", func() bool {
-		return f.sentTo("conv1") == 1 && s.queuedFor("conv1") == 0 && !drainingNow(s, "conv1")
-	})
+	checkStrandedRelay(t, s, f, time.Now())
 }
 
 // Ensure drainConversations refuses to drain when retractConfirmedStartUnknowns cannot read state, so drainHeldRelays
@@ -302,13 +279,11 @@ func TestDrainHeldRelaysPreservesSpokeWhenRetractionUnavailable(t *testing.T) {
 	presenceTimes(t, 0, time.Hour)
 	st := &memStore{}
 	s, f := newQuietServiceOn(t, st)
-	t.Cleanup(func() { stopRelayTimer(s, "conv1") })
 	f.setSessions("server", proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle})
 
 	ctx := context.Background()
 	s.UserSpoke(ctx, SessionRef{MachineID: "server", SessionID: "conv1"})
-	s.queueRelay("conv1", relayMsg{From: "conv2", FromTitle: "Research", Tool: "conversation_send", Text: "wait", At: time.Now().UTC()})
-	stopRelayTimer(s, "conv1")
+	queueStrandedRelay(t, s, "Research", "wait")
 
 	st.FailKey(taskTurnsKey, errors.New("db unavailable"))
 	s.drainHeldRelays(ctx, time.Now().Add(time.Minute))
@@ -317,10 +292,7 @@ func TestDrainHeldRelaysPreservesSpokeWhenRetractionUnavailable(t *testing.T) {
 	}
 
 	st.FailKey(taskTurnsKey, nil)
-	s.drainHeldRelays(ctx, time.Now().Add(time.Minute))
-	waitFor(t, "drainHeldRelays delivers once store recovers", func() bool {
-		return f.sentTo("conv1") == 1 && s.queuedFor("conv1") == 0
-	})
+	checkStrandedRelay(t, s, f, time.Now().Add(time.Minute))
 }
 
 // A live timer is not evidence that its original owner-turn deadline still applies.
@@ -393,7 +365,7 @@ func TestDigestRetriesAdvanceIdleRelaysAcrossTurns(t *testing.T) {
 			ctx := context.Background()
 			row := proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusWorking}
 			f.setSessions("server", row)
-			if err := s.applyPRStatus(ctx, task, TodoPRStatus{URL: task.PRURL, State: "open", HeadOID: "head-idle-relay", Conflicts: true, CheckedAt: time.Now()}); err != nil {
+			if err := s.applyPRStatus(ctx, task, stages.TodoPRStatus{URL: task.PRURL, State: "open", HeadOID: "head-idle-relay", Conflicts: true, CheckedAt: time.Now()}); err != nil {
 				t.Fatal(err)
 			}
 			g, ok := pendingPRConflict(s, task.ID)
@@ -457,4 +429,74 @@ func TestDigestRetriesAdvanceIdleRelaysAcrossTurns(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestDelayedQueuedReceiptProtectsNewerOwnerTurn(t *testing.T) {
+	s, f := newQuietService(t)
+	yes := true
+	c := proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle,
+		Queued: []string{"still waiting"}, Capabilities: &proto.SessionCapabilities{QueueSendNow: &yes}}
+	f.setSessions("server", c)
+	b := &s.relays
+	now := b.clock()
+	b.mu.Lock()
+	b.ownerSpokeLocked("conv1", now, "new")
+	b.mu.Unlock()
+	check := func(machine string, tried time.Time, want bool) {
+		t.Helper()
+		s.releaseStaleQueuedOwnerTurn(machine, "conv1", tried)
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		if _, ok := b.ownerTurns["conv1"]; ok != want {
+			t.Fatalf("owner turn present = %v, want %v for receipt at %v", ok, want, tried)
+		}
+	}
+	check("server", now.Add(-time.Second), true)
+	check("unknown", now.Add(time.Second), true)
+	c.Status = proto.StatusUnknown
+	f.setSessions("server", c)
+	check("server", now.Add(time.Second), true)
+	c.Status = proto.StatusIdle
+	f.setSessions("server", c)
+	check("server", now.Add(time.Second), false)
+}
+
+// A node's rows do not say which are assistant conversations: one started in its own folder is one, an Agent is not.
+func TestRefusalClosesAssistantConversationsOnly(t *testing.T) {
+	d := newFleetDevs()
+	d.add("server", "Computer")
+	d.setSessions("server", []proto.Session{{SessionID: "own-folder", Cwd: "/home/u/trip", TurnError: "The model's safeguards flagged this request."},
+		{SessionID: "agent", Cwd: "/home/u/trip", TurnError: "The model's safeguards flagged this request."}})
+	s, _ := newQuietServiceWithOpts(t, nil, shortSuperviseTimings, Options{Devices: d})
+	stopHolds(t, s)
+	s.originSet(t.Context(), "server", "own-folder", conversationhistory.OriginUser, "", "")
+	if own, agent := s.refusalCloses(t.Context(), "server", "own-folder"), s.refusalCloses(t.Context(), "server", "agent"); !own || agent {
+		t.Fatalf("closed: the conversation in its own folder %v, the ordinary Agent %v", own, agent)
+	}
+}
+
+// "Resume updates" wakes a run that waits, and stays until one is sent: a daily run too late to run and a busy node leave it.
+func TestResumeWaitsForARunThatIsSent(t *testing.T) {
+	s, f := newQuietServiceOn(t, &memStore{})
+	stopHolds(t, s)
+	f.setSessions("server", proto.Session{SessionID: "side", MachineID: "server", Assistant: true, Status: proto.StatusDone, TurnError: "The model's safeguards flagged this request."})
+	var tries atomic.Int32
+	f.answerNode(DeviceAssistantSend, func(string, json.RawMessage) (any, error) {
+		tries.Add(1)
+		return nil, &rpc.Error{Code: assistantwire.CodeConversationBusy, Message: "busy", Data: json.RawMessage(`{"delivered":"none"}`)}
+	})
+	now, late, armed := time.Now().UTC(), time.Now().Add(-45*time.Minute), time.Now().Add(-2*time.Hour)
+	setTasks(s, schedule.Task{ID: "late", Prompt: "p", Repeat: schedule.RepeatDaily, Time: late.In(s.location(t.Context())).Format("15:04"), MachineID: "server", SessionID: "side", Enabled: true, ArmedAt: armed},
+		schedule.Task{ID: "hourly", Prompt: "p", Repeat: schedule.RepeatInterval, EveryMinutes: 60, At: now.Add(-time.Minute), MachineID: "server", SessionID: "side", Enabled: true, ArmedAt: armed})
+	go s.schedule().ScheduleLoop(t.Context())
+	waitFor(t, "the owner's notice", func() bool { f.mu.Lock(); defer f.mu.Unlock(); return len(f.pushes) > 0 })
+	at := time.Now()
+	if _, err := s.resumeUpdates(t.Context(), "side"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "a run to be tried", func() bool { return tries.Load() > 0 })
+	if took := time.Since(at); took > 8*time.Second { // the schedule looks again by itself after ten seconds
+		t.Errorf("tried %s after Resume updates", took)
+	}
+	waitFor(t, "Resume updates to be left for the next try", func() bool { return !s.refusalCloses(t.Context(), "server", "side") })
 }

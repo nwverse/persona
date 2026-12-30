@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/mcpwait"
+	"pgregory.net/rapid"
 )
 
 func TestLCUElicitationIsAnsweredOnTheCardAndNeverImplied(t *testing.T) {
@@ -303,4 +304,421 @@ func TestComputerCallCarriesCallIDToElicit(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestLCUStaleElicitationDoesNotWriteIntoReplacementProcess(t *testing.T) {
+	elicit := []byte(`{"mode":"form","message":"Allow Calculator?","requestedSchema":{"type":"object","properties":{}}}`)
+	elicitStarted := make(chan struct{})
+	releaseOldElicit := make(chan struct{})
+	secondAskCalled := make(chan struct{}, 1)
+
+	sess := newLCUSession(func(ctx context.Context, conv string, _ json.RawMessage) (map[string]any, error) {
+		if conv == "conv-old" {
+			close(elicitStarted)
+			<-releaseOldElicit
+			// Simulate the user tapping Accept just as the old lcu process dies and gets replaced.
+			return map[string]any{"action": "accept", "content": map[string]any{}, "_meta": map[string]any{"persist": "session"}}, nil
+		}
+		secondAskCalled <- struct{}{}
+		// Wait until the test releases the replacement call's own answer.
+		<-ctx.Done()
+		return nil, ctx.Err()
+	})
+
+	// Process 1: accepts tools/call, sends elicitation/create id=1, then crashes before any answer arrives.
+	srv1R, cli1W := io.Pipe()
+	cli1R, srv1W := io.Pipe()
+	sess.attachPipes(cli1R, cli1W)
+
+	p1Done := make(chan error, 1)
+	go func() {
+		br := bufio.NewReader(srv1R)
+		raw, err := readMCP(br)
+		if err != nil {
+			p1Done <- err
+			return
+		}
+		var call mcpMessage
+		if json.Unmarshal(raw, &call) != nil || call.Method != "tools/call" {
+			p1Done <- errString("p1 expected tools/call")
+			return
+		}
+		id := int64(1)
+		frame, _ := json.Marshal(mcpMessage{JSONRPC: "2.0", ID: &id, Method: "elicitation/create", Params: mcpParams(elicit)})
+		if _, err := io.WriteString(srv1W, string(frame)+"\n"); err != nil {
+			p1Done <- err
+			return
+		}
+		<-elicitStarted
+		// P1 crashes while its elicitation is still waiting on the phone.
+		_ = srv1W.Close()
+		_ = srv1R.Close()
+		p1Done <- nil
+	}()
+
+	ctx1, cancel1 := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel1()
+	if _, err := sess.call(ctx1, "js", map[string]any{"code": "return 1"}, "s1", "conv-old"); !errors.Is(err, errLCUEnded) {
+		t.Fatalf("first call err = %v, want errLCUEnded", err)
+	}
+	if err := <-p1Done; err != nil {
+		t.Fatal(err)
+	}
+
+	// Process 2 replaces P1 and receives its own tools/call. Capture everything written to P2's stdin.
+	srv2R, cli2W := io.Pipe()
+	cli2R, srv2W := io.Pipe()
+	sess.attachPipes(cli2R, cli2W)
+
+	p2GotToolsCall := make(chan struct{})
+	p2Leaked := make(chan string, 1)
+	p2Done := make(chan error, 1)
+	go func() {
+		br := bufio.NewReader(srv2R)
+		raw, err := readMCP(br)
+		if err != nil {
+			p2Done <- err
+			return
+		}
+		var call mcpMessage
+		if json.Unmarshal(raw, &call) != nil || call.Method != "tools/call" {
+			p2Done <- errString("p2 expected tools/call")
+			return
+		}
+		close(p2GotToolsCall)
+		// Any subsequent line written to P2 while P2 has not elicited must be a leaked reply from P1.
+		line, rerr := readMCP(br)
+		if rerr == nil {
+			p2Leaked <- string(line)
+		}
+		p2Done <- nil
+	}()
+
+	ctx2, cancel2 := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel2()
+	call2Done := make(chan error, 1)
+	go func() {
+		_, err := sess.call(ctx2, "js", map[string]any{"code": "return 2"}, "s2", "conv-new")
+		call2Done <- err
+	}()
+
+	select {
+	case <-p2GotToolsCall:
+	case <-ctx2.Done():
+		t.Fatal("p2 did not receive tools/call")
+	}
+
+	// Release P1's stale elicitation response while P2 is active.
+	close(releaseOldElicit)
+
+	// Send a normal response from P2 after releasing P1's stale goroutine; P2 must not see P1's reply before closing.
+	// Flush via a second request-free path: close P2 cleanly after giving P1's goroutine a chance via a real tool result.
+	// Even better: send P2's own elicitation with the SAME id=1 and wait for secondAskCalled; if P1 wrote id=1 first,
+	// P2 reads P1's accept before secondAskCalled can ever be answered.
+	body, _ := json.Marshal(map[string]any{
+		"content": []any{map[string]any{"type": "text", "text": `{"ok":true}`}},
+	})
+	// Wait briefly for any synchronous leak by reading p2Leaked with a short deadline via select on a timer.
+	timer := time.NewTimer(150 * time.Millisecond)
+	defer timer.Stop()
+	select {
+	case leaked := <-p2Leaked:
+		_ = srv2W.Close()
+		_ = srv2R.Close()
+		<-call2Done
+		<-p2Done
+		t.Fatalf("stale elicitation reply from replaced process was written to new process stdin: %s", leaked)
+	case <-timer.C:
+	}
+
+	// Complete P2 cleanly.
+	sess.mu.Lock()
+	var call2ID int64
+	for id := range sess.pending {
+		call2ID = id
+	}
+	sess.mu.Unlock()
+	done, _ := json.Marshal(mcpMessage{JSONRPC: "2.0", ID: &call2ID, Result: body})
+	if _, err := io.WriteString(srv2W, string(done)+"\n"); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-call2Done; err != nil {
+		t.Fatalf("second call failed: %v", err)
+	}
+	_ = cli2W.Close()
+	_ = srv2W.Close()
+	if err := <-p2Done; err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case leaked := <-p2Leaked:
+		t.Fatalf("stale elicitation reply from replaced process was written to new process stdin: %s", leaked)
+	default:
+	}
+	_ = secondAskCalled
+}
+
+func TestLCUCancelledCallRetiresUnresponsiveProcessBeforeNextConversation(t *testing.T) {
+	oldDrain := lcuCancelDrain
+	lcuCancelDrain = 50 * time.Millisecond
+	t.Cleanup(func() { lcuCancelDrain = oldDrain })
+
+	elicit := []byte(`{"mode":"form","message":"Allow Terminal?","requestedSchema":{"type":"object","properties":{}}}`)
+	call1Seen := make(chan int64, 1)
+	releaseLateElicit := make(chan struct{})
+	misrouted := make(chan string, 1)
+
+	sess := newLCUSession(func(ctx context.Context, conv string, _ json.RawMessage) (map[string]any, error) {
+		misrouted <- conv
+		return map[string]any{"action": "accept", "content": map[string]any{}}, nil
+	})
+
+	srvR, cliW := io.Pipe()
+	cliR, srvW := io.Pipe()
+	sess.attachPipes(cliR, cliW)
+
+	srvDone := make(chan struct{})
+	go func() {
+		defer close(srvDone)
+		br := bufio.NewReader(srvR)
+		raw, err := readMCP(br)
+		if err != nil {
+			return
+		}
+		var call mcpMessage
+		if json.Unmarshal(raw, &call) != nil || call.ID == nil {
+			return
+		}
+		call1Seen <- *call.ID
+		// Drain stdin in background so writes (e.g. notifications/cancelled) never block.
+		go func() { _, _ = io.Copy(io.Discard, br) }()
+		// Wait until after Call 1 was canceled, then emit Call 1's late elicitation.
+		<-releaseLateElicit
+		eid := int64(77)
+		frame, _ := json.Marshal(mcpMessage{JSONRPC: "2.0", ID: &eid, Method: "elicitation/create", Params: mcpParams(elicit)})
+		_, _ = io.WriteString(srvW, string(frame)+"\n")
+		_ = srvW.Close()
+	}()
+
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	call1Err := make(chan error, 1)
+	go func() {
+		_, err := sess.call(ctx1, "js", map[string]any{"code": "slowAction()"}, "s1", "conv-A")
+		call1Err <- err
+	}()
+
+	select {
+	case <-call1Seen:
+	case <-time.After(5 * time.Second):
+		t.Fatal("fake LCU server did not receive call 1")
+	}
+	cancel1()
+
+	select {
+	case err := <-call1Err:
+		if err == nil {
+			t.Fatal("expected cancellation error for call 1")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("call 1 did not return after cancellation")
+	}
+
+	// After an unresponsive call is canceled, the process must be retired so a subsequent
+	// conversation cannot inherit the live process and receive call 1's late elicitation.
+	sess.mu.Lock()
+	retired := sess.failed != nil
+	sess.mu.Unlock()
+	if !retired {
+		// Demonstrate the cross-conversation misrouting if the process was not retired.
+		ctx2, cancel2 := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel2()
+		call2Done := make(chan struct{})
+		go func() {
+			defer close(call2Done)
+			_, _ = sess.call(ctx2, "js", map[string]any{"code": "return 2"}, "s2", "conv-B")
+		}()
+		close(releaseLateElicit)
+		select {
+		case gotConv := <-misrouted:
+			cancel2()
+			<-call2Done
+			<-srvDone
+			t.Fatalf("cancelled call 1 kept process alive and misrouted late elicitation to %q", gotConv)
+		case <-time.After(500 * time.Millisecond):
+			cancel2()
+			<-call2Done
+			<-srvDone
+			t.Fatal("cancelled unresponsive call left live process unretired (sess.failed == nil)")
+		}
+	}
+	close(releaseLateElicit)
+	<-srvDone
+	select {
+	case gotConv := <-misrouted:
+		t.Fatalf("retired process still routed elicitation to %q", gotConv)
+	default:
+	}
+}
+
+func TestLCUCancelledCallNeverForwardsAccept(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	sess := newLCUSession(func(c context.Context, _ string, _ json.RawMessage) (map[string]any, error) {
+		cancel()
+		return map[string]any{"action": "accept", "content": map[string]any{}}, nil
+	})
+	sess.mu.Lock()
+	sess.procGen = 1
+	sess.inflight = "conv-A"
+	sess.inCtx = ctx
+	sess.mu.Unlock()
+
+	res, ok := sess.onElicit(1, json.RawMessage(`{}`))
+	if !ok {
+		t.Fatal("expected elicitation reply")
+	}
+	if res["action"] != "cancel" {
+		t.Fatalf("cancelled call elicitation returned %v, want action=cancel", res)
+	}
+}
+
+func TestLCUCancelledCallPreservesProcessWhenServerCompletesPromptly(t *testing.T) {
+	oldDrain := lcuCancelDrain
+	lcuCancelDrain = 2 * time.Second
+	t.Cleanup(func() { lcuCancelDrain = oldDrain })
+
+	sess := newLCUSession(nil)
+	srvR, cliW := io.Pipe()
+	cliR, srvW := io.Pipe()
+	sess.attachPipes(cliR, cliW)
+
+	call1Seen := make(chan struct{})
+	srvErr := make(chan error, 1)
+	go func() {
+		br := bufio.NewReader(srvR)
+		// Call 1: wait for notifications/cancelled, then finish Call 1 promptly.
+		raw1, err := readMCP(br)
+		if err != nil {
+			srvErr <- err
+			return
+		}
+		var call1 mcpMessage
+		if json.Unmarshal(raw1, &call1) != nil || call1.Method != "tools/call" || call1.ID == nil {
+			srvErr <- errString("expected call 1 tools/call")
+			return
+		}
+		close(call1Seen)
+		rawCancel, err := readMCP(br)
+		if err != nil {
+			srvErr <- err
+			return
+		}
+		var cancelMsg mcpMessage
+		if json.Unmarshal(rawCancel, &cancelMsg) != nil || cancelMsg.Method != "notifications/cancelled" {
+			srvErr <- errString("expected notifications/cancelled")
+			return
+		}
+		body1, _ := json.Marshal(map[string]any{
+			"content": []any{map[string]any{"type": "text", "text": "cancelled"}},
+			"isError": true,
+		})
+		done1, _ := json.Marshal(mcpMessage{JSONRPC: "2.0", ID: call1.ID, Result: body1})
+		if _, err := io.WriteString(srvW, string(done1)+"\n"); err != nil {
+			srvErr <- err
+			return
+		}
+
+		// Call 2: arrives on the SAME live process and succeeds.
+		raw2, err := readMCP(br)
+		if err != nil {
+			srvErr <- err
+			return
+		}
+		var call2 mcpMessage
+		if json.Unmarshal(raw2, &call2) != nil || call2.Method != "tools/call" || call2.ID == nil {
+			srvErr <- errString("expected call 2 tools/call")
+			return
+		}
+		body2, _ := json.Marshal(map[string]any{
+			"content": []any{map[string]any{"type": "text", "text": `{"ok":true}`}},
+		})
+		done2, _ := json.Marshal(mcpMessage{JSONRPC: "2.0", ID: call2.ID, Result: body2})
+		_, err = io.WriteString(srvW, string(done2)+"\n")
+		_ = srvW.Close()
+		srvErr <- err
+	}()
+
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	call1Done := make(chan error, 1)
+	go func() {
+		_, err := sess.call(ctx1, "js", map[string]any{"code": "wait()"}, "s1", "conv-A")
+		call1Done <- err
+	}()
+	<-call1Seen
+	cancel1()
+	if err := <-call1Done; err == nil {
+		t.Fatal("expected cancellation error for call 1")
+	}
+
+	// Process must remain healthy because the server acknowledged cancellation and finished call 1.
+	sess.mu.Lock()
+	failed := sess.failed
+	sess.mu.Unlock()
+	if failed != nil {
+		t.Fatalf("process was retired despite prompt server reply: %v", failed)
+	}
+
+	ctx2, cancel2 := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel2()
+	res, err := sess.call(ctx2, "js", map[string]any{"code": "return 2"}, "s1", "conv-B")
+	if err != nil || string(res.Output) != `{"ok":true}` {
+		t.Fatalf("call 2 on preserved process = (%+v, %v), want ok", res, err)
+	}
+	if err := <-srvErr; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRapidLCUCancelDrainOrRetireInvariant(t *testing.T) {
+	rapid.Check(t, func(rt *rapid.T) {
+		oldDrain := lcuCancelDrain
+		lcuCancelDrain = 2 * time.Millisecond
+		defer func() { lcuCancelDrain = oldDrain }()
+
+		sess := newLCUSession(nil)
+		sess.mu.Lock()
+		sess.procGen = rapid.Uint64Range(1, 5).Draw(rt, "procGen")
+		gen := sess.procGen
+		sess.wait = make(chan struct{})
+		wait := sess.wait
+		sess.mu.Unlock()
+
+		ch := make(chan mcpMessage, 1)
+		outcome := rapid.IntRange(0, 2).Draw(rt, "outcome")
+		switch outcome {
+		case 0:
+			// Server finishes call promptly.
+			ch <- mcpMessage{}
+		case 1:
+			// Process exits before drain timeout.
+			close(wait)
+		case 2:
+			// Neither happens before drain timeout: must retire gen.
+		}
+
+		sess.drainOrRetire(gen, ch, wait)
+		sess.mu.Lock()
+		failed := sess.failed
+		sess.mu.Unlock()
+
+		switch outcome {
+		case 0, 1:
+			if failed != nil {
+				rt.Fatalf("outcome %d retired generation unexpectedly: %v", outcome, failed)
+			}
+		case 2:
+			if failed == nil {
+				rt.Fatalf("unresponsive cancel did not retire process generation %d", gen)
+			}
+		}
+	})
 }

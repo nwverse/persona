@@ -1,3 +1,5 @@
+//go:build !node_shard || node_codex
+
 package node
 
 import (
@@ -6,77 +8,15 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
-	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/link"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/sqlitecli"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
-
-type historyTurn struct {
-	thread, id, status string
-	ordinal            int
-	errJSON            string
-	items              [][2]string // kind, JSON
-}
-
-// writeCodexHistory inserts items in reverse order to exercise ordinal-based reads.
-func writeCodexHistory(t *testing.T, home string, turns []historyTurn) {
-	t.Helper()
-	q := func(s string) string { return "'" + strings.ReplaceAll(s, "'", "''") + "'" }
-	var b strings.Builder
-	b.WriteString(`CREATE TABLE IF NOT EXISTS thread_turns (thread_id TEXT NOT NULL, turn_id TEXT NOT NULL, rollout_ordinal INTEGER NOT NULL,
-		status TEXT NOT NULL, error_json TEXT, duration_ms INTEGER, PRIMARY KEY (thread_id, turn_id));
-		CREATE TABLE IF NOT EXISTS thread_items (thread_id TEXT NOT NULL, turn_id TEXT NOT NULL, item_id TEXT NOT NULL,
-		rollout_ordinal INTEGER NOT NULL, created_at_ms INTEGER NOT NULL, item_json TEXT NOT NULL, item_type TEXT NOT NULL DEFAULT '',
-		PRIMARY KEY (thread_id, turn_id, item_id)); DELETE FROM thread_turns; DELETE FROM thread_items;`)
-	n := 0
-	var rows []string
-	for _, turn := range turns {
-		errJSON := "NULL"
-		if turn.errJSON != "" {
-			errJSON = q(turn.errJSON)
-		}
-		fmt.Fprintf(&b, "INSERT INTO thread_turns VALUES (%s, %s, %d, %s, %s, 1200);", q(turn.thread), q(turn.id), turn.ordinal, q(turn.status), errJSON)
-		for _, it := range turn.items {
-			// Item ids sort against their ordinals (z…a): neither the rows' order nor the key's is the history's.
-			rows = append(rows, fmt.Sprintf("INSERT INTO thread_items VALUES (%s, %s, 'i%04d', %d, %d, %s, %s);", q(turn.thread), q(turn.id), 9999-n, n,
-				time.Date(2026, 11, 1, 10, 0, n, 0, time.UTC).UnixMilli(), q(it[1]), q(it[0])))
-			n++
-		}
-	}
-	for i := len(rows) - 1; i >= 0; i-- {
-		b.WriteString(rows[i])
-	}
-	sqliteWrite(t, filepath.Join(home, "thread_history_1.sqlite"), b.String())
-}
-
-func userItem(id, text string) [2]string {
-	return [2]string{"userMessage", fmt.Sprintf(`{"type":"userMessage","id":%q,"content":[{"type":"text","text":%q,"text_elements":[]}]}`, id, text)}
-}
-
-func answerItem(id, text string) [2]string {
-	return [2]string{"agentMessage", fmt.Sprintf(`{"type":"agentMessage","id":%q,"text":%q,"phase":"final_answer"}`, id, text)}
-}
-
-func historyText(list []proto.Item) string {
-	var parts []string
-	for _, it := range list {
-		parts = append(parts, it.Role+":"+string(it.Kind)+":"+it.Text)
-	}
-	return strings.Join(parts, " | ")
-}
-
-func statOf(t *testing.T, p string) os.FileInfo {
-	t.Helper()
-	st, err := os.Stat(p)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return st
-}
 
 func TestCodexAppHistoryDistinguishesRecordedAndInheritedQuestionTimes(t *testing.T) {
 	n := remoteTestNode(t)
@@ -288,9 +228,9 @@ func TestCodexAppHistoryRebuildsLegacyMarks(t *testing.T) {
 	if err := os.WriteFile(p, []byte(legacy), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	mark, size := readCodexHistoryMark(p)
+	mark, size := codexhistory.ReadMark(p)
 	mark.Version, mark.Size = 0, size
-	if err := writeCodexHistoryMark(p, mark); err != nil {
+	if err := codexhistory.WriteMark(p, mark); err != nil {
 		t.Fatal(err)
 	}
 	if err := n.refreshCodexAppHistory(id); err != nil {
@@ -300,7 +240,7 @@ func TestCodexAppHistoryRebuildsLegacyMarks(t *testing.T) {
 	if err != nil || !strings.Contains(string(rebuilt), withImage) {
 		t.Fatalf("a legacy mark kept the image-less history: %v; %s", err, rebuilt)
 	}
-	if got, _ := readCodexHistoryMark(p); got.Version != codexAppHistoryVersion {
+	if got, _ := codexhistory.ReadMark(p); got.Version != codexhistory.Version {
 		t.Fatalf("the rebuilt history did not advance its mark: %+v", got)
 	}
 }
@@ -325,10 +265,10 @@ func TestCodexAppHistoryPath(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			n := &Node{dir: t.TempDir()}
-			pass := newCodexListPass()
-			pass.paginated[home] = nil
+			pass := newListRound()
+			pass.rollouts.paginated[home] = nil
 			if tc.paginatedRollout != "" {
-				pass.paginated[home] = map[string]codexAppThread{src.thread: {ID: src.thread, RolloutPath: tc.paginatedRollout, Paginated: true}}
+				pass.rollouts.paginated[home] = map[string]codexAppThread{src.thread: {ID: src.thread, RolloutPath: tc.paginatedRollout, Paginated: true}}
 			}
 			history := n.codexAppHistoryFile(src)
 			if tc.hasHistory {
@@ -340,7 +280,7 @@ func TestCodexAppHistoryPath(t *testing.T) {
 				}
 			}
 			if tc.lineage != "" {
-				if err := writeCodexHistoryMark(history, codexHistoryMark{Lineage: tc.lineage}); err != nil {
+				if err := codexhistory.WriteMark(history, codexhistory.Mark{Lineage: tc.lineage}); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -348,7 +288,7 @@ func TestCodexAppHistoryPath(t *testing.T) {
 			if tc.wantHistory {
 				want = history
 			}
-			if got := n.codexAppHistoryPath(src, pass); got != want {
+			if got := n.codexAppHistoryPath(src, pass.rolloutFacts()); got != want {
 				t.Fatalf("App history path = %q, want %q", got, want)
 			}
 		})
@@ -369,23 +309,23 @@ func TestCodexAppHistoryPathIneligible(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			src := codexSource{home: home, thread: tc.thread}
-			pass := newCodexListPass()
-			pass.paginated[home] = map[string]codexAppThread{src.thread: {ID: src.thread, RolloutPath: continuation, Paginated: true}}
-			pass.statPath = func(path string) (os.FileInfo, error) {
+			pass := newListRound()
+			pass.rollouts.paginated[home] = map[string]codexAppThread{src.thread: {ID: src.thread, RolloutPath: continuation, Paginated: true}}
+			pass.fs.statPath = func(path string) (os.FileInfo, error) {
 				t.Fatalf("ineligible row probed %q", path)
 				return nil, os.ErrNotExist
 			}
 			if got := tc.node.codexAppHistoryFile(src); got != "" {
 				t.Fatalf("App history file = %q, want empty", got)
 			}
-			if got := tc.node.codexAppHistoryPath(src, pass); got != "" {
+			if got := tc.node.codexAppHistoryPath(src, pass.rolloutFacts()); got != "" {
 				t.Fatalf("App history path = %q, want empty", got)
 			}
 		})
 	}
 }
 
-func ordinaryCodexAppHistoryRow(t testing.TB) (*Node, codexSource, *codexListPass) {
+func ordinaryCodexAppHistoryRow(t testing.TB) (*Node, codexSource, *listRound) {
 	t.Helper()
 	home := t.TempDir()
 	n := &Node{dir: t.TempDir()}
@@ -393,10 +333,10 @@ func ordinaryCodexAppHistoryRow(t testing.TB) (*Node, codexSource, *codexListPas
 	if err := os.WriteFile(src.path, nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	pass := n.newPollListPass()
+	pass := n.newPollRound()
 	// An earlier lookup in the same list pass already found no paginated threads and confirmed that the rollout exists.
-	pass.paginated[home] = nil
-	if _, err := pass.stat(src.path); err != nil {
+	pass.rollouts.paginated[home] = nil
+	if _, err := pass.files().stat(src.path); err != nil {
 		t.Fatal(err)
 	}
 	return n, src, pass
@@ -405,7 +345,7 @@ func ordinaryCodexAppHistoryRow(t testing.TB) (*Node, codexSource, *codexListPas
 func TestCodexAppHistoryPathOrdinaryRowAllocs(t *testing.T) {
 	n, src, pass := ordinaryCodexAppHistoryRow(t)
 	allocs := testing.AllocsPerRun(100, func() {
-		if got := n.codexAppHistoryPath(src, pass); got != "" {
+		if got := n.codexAppHistoryPath(src, pass.rolloutFacts()); got != "" {
 			t.Fatalf("ordinary row's App history path = %q, want empty", got)
 		}
 	})
@@ -418,7 +358,7 @@ func BenchmarkCodexAppHistoryPathOrdinaryRow(b *testing.B) {
 	n, src, pass := ordinaryCodexAppHistoryRow(b)
 	b.ReportAllocs()
 	for b.Loop() {
-		if got := n.codexAppHistoryPath(src, pass); got != "" {
+		if got := n.codexAppHistoryPath(src, pass.rolloutFacts()); got != "" {
 			b.Fatalf("ordinary row's App history path = %q, want empty", got)
 		}
 	}
@@ -448,7 +388,7 @@ func TestCodexAppChatHistoryAfterItsRolloutWasDeleted(t *testing.T) {
 		t.Fatal(err)
 	}
 	expireRollouts(home, true)
-	if got := n.codexAppHistoryPath(src, newCodexListPass()); got != "" {
+	if got := n.codexAppHistoryPath(src, newListRound().rolloutFacts()); got != "" {
 		t.Fatalf("found App history before it was written: %q", got)
 	}
 	f, err := n.file(id)
@@ -462,12 +402,12 @@ func TestCodexAppChatHistoryAfterItsRolloutWasDeleted(t *testing.T) {
 	if s := historyText(got); !strings.Contains(s, "user:text:from the database") {
 		t.Fatalf("history = %s", s)
 	}
-	pass := newCodexListPass()
-	if got := n.codexAppHistoryPath(src, pass); got != f.Where() {
+	pass := newListRound()
+	if got := n.codexAppHistoryPath(src, pass.rolloutFacts()); got != f.Where() {
 		t.Fatalf("App history path after its rollout was deleted = %q, want %q", got, f.Where())
 	}
-	pass.paginated[src.home] = map[string]codexAppThread{src.thread: {ID: src.thread, RolloutPath: src.path, Paginated: true}}
-	if got := n.codexAppHistoryPath(src, pass); got != f.Where() {
+	pass.rollouts.paginated[src.home] = map[string]codexAppThread{src.thread: {ID: src.thread, RolloutPath: src.path, Paginated: true}}
+	if got := n.codexAppHistoryPath(src, pass.rolloutFacts()); got != f.Where() {
 		t.Fatalf("paginated App history path after its rollout was deleted = %q, want %q", got, f.Where())
 	}
 }
@@ -574,26 +514,6 @@ func TestCodexAppChatFailedTurnAndRunningOnly(t *testing.T) {
 	})
 }
 
-// readChat lists the chats and reads one's transcript afresh.
-func readChat(t *testing.T, n *Node, thread string) (string, string) {
-	t.Helper()
-	var id string
-	for _, s := range n.codexSessions(map[string]bool{}) {
-		if s.SourceThreadID == thread {
-			id = s.SessionID
-		}
-	}
-	f, err := n.file(id)
-	if err != nil {
-		return id, ""
-	}
-	got, err := f.Refresh()
-	if err != nil {
-		t.Fatal(err)
-	}
-	return id, historyText(got)
-}
-
 // A turn left "in progress" (the App quit during it) is over once a later turn comes: written as interrupted, it does not
 // hold back the turns after it. The last turn finishing in the history database, with updated_at_ms unchanged, is
 // written on the next read. A rolled back turn, and a file unlike its mark, are written anew.
@@ -688,46 +608,46 @@ func TestWatchedCodexAppHistoryShowsTheLatestActiveReply(t *testing.T) {
 	const segmentID = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
 	segment := strings.TrimSuffix(base, ".jsonl") + "_" + segmentID + ".jsonl"
 	header := fmt.Sprintf(`{"type":"session_meta","payload":{"id":%q,"history_base":{"thread_id":%q,"end_ordinal_exclusive":1}}}`+"\n", appChat, appChat)
-	writeCodexApp(t, home, project, codexAppSchema+
-		codexAppRow(appChat, segment, project, "Desktop conversation", time.Now(), 0)+
-		`ALTER TABLE threads ADD COLUMN history_mode TEXT DEFAULT 'paginated';`)
+	writeCodexApp(t, home, project, codexAppSchema+codexAppRow(appChat, segment, project, "Desktop conversation", time.Now(), 0)+`ALTER TABLE threads ADD COLUMN history_mode TEXT DEFAULT 'paginated';`)
 	first := strings.Repeat("x", 32768) + " Checking the details"
 	turns := []historyTurn{
 		{thread: appChat, id: "old", status: "completed", ordinal: 0, items: [][2]string{answerItem("old", "Previous reply")}},
 		{thread: appChat, id: "abandoned", status: "inProgress", ordinal: 1, items: [][2]string{answerItem("abandoned", "Abandoned reply")}},
 		{thread: segmentID, id: "current", status: "inProgress", ordinal: 2, items: [][2]string{userItem("input", "Please check"), answerItem("first", first)}},
 	}
-	var running atomic.Bool
-	running.Store(true)
-	n.codices.scan = func() []codexProcess {
-		if running.Load() {
-			return []codexProcess{{home: home, desktop: true}}
-		}
-		return nil
-	}
 	writeCodexHistory(t, home, turns)
-	sqliteWrite(t, codexHistoryDBPath(home), "UPDATE thread_items SET created_at_ms = CAST(strftime('%s','now') AS INTEGER) * 1000;")
 	id, hub := n.registerCodex(home, appChat, segment), withHub(t, n)
 	if err := n.watch(id, 0); err != nil {
 		t.Fatal(err)
 	}
 	defer n.unwatch(id)
-	waitFor(t, "the unverified continuation to have no preview", func() bool { return slices.Equal(hub.liveTextEvents(), []string{""}) })
+	if err := n.refreshCodexAppHistory(id); err == nil || strings.Contains(historyText(hub.got()), "Abandoned reply") {
+		t.Fatalf("unverified continuation leaked history: err=%v items=%s", err, historyText(hub.got()))
+	}
 	writeFile(t, segment, header)
-	waitFor(t, "the stored live reply", func() bool {
-		return slices.Contains(hub.liveTextEvents(), first) && !strings.Contains(historyText(hub.got()), first)
+	waitFor(t, "running turn items projected", func() bool {
+		g := historyText(hub.got())
+		return strings.Contains(g, "user:text:Please check") && strings.Contains(g, "assistant:text:"+first) && !strings.Contains(g, "Abandoned reply")
 	})
-
+	src, _, _ := n.codexAppHistoryChat(id)
+	projected, beforeAppend := n.codexAppHistoryFile(src), statOf(t, n.codexAppHistoryFile(src))
+	turns[2].items = append(turns[2].items, userItem("steer", "Also verify edge cases"), answerItem("step2", "Checked edge cases"))
+	writeCodexHistory(t, home, turns)
+	waitFor(t, "incremental open-turn append", func() bool {
+		g := historyText(hub.got())
+		return strings.Contains(g, "user:text:Also verify edge cases") && strings.Contains(g, "assistant:text:Checked edge cases") && os.SameFile(beforeAppend, statOf(t, projected))
+	})
 	second := first + " The details look right"
 	turns[2].items[1] = answerItem("first", second)
-	turns[2].items = append(turns[2].items, [2]string{"reasoning", `{"id":"thinking","summary":["Private reasoning"]}`})
 	writeCodexHistory(t, home, turns)
-	waitFor(t, "the replacement live reply", func() bool { return slices.Contains(hub.liveTextEvents(), second) })
-	running.Store(false)
-	waitFor(t, "the abandoned turn to clear", func() bool { return slices.Equal(hub.liveTextEvents(), []string{"", first, second, ""}) })
+	waitFor(t, "in-place edit rebuilds transcript", func() bool { return strings.Contains(historyText(hub.got()), second) })
+	beforeClose := statOf(t, projected)
 	turns[2].status = "completed"
 	writeCodexHistory(t, home, turns)
-	waitFor(t, "the final transcript", func() bool { return strings.Contains(historyText(hub.got()), second) })
+	waitFor(t, "completion appends task_complete in place", func() bool {
+		raw, _ := os.ReadFile(projected)
+		return strings.Count(string(raw), `"type":"task_complete"`) == 2 && os.SameFile(beforeClose, statOf(t, projected))
+	})
 }
 
 func closeLikeTheApp(t *testing.T, db string) {
@@ -735,7 +655,7 @@ func closeLikeTheApp(t *testing.T, db string) {
 	sqliteWrite(t, db, "PRAGMA journal_mode=WAL; PRAGMA wal_checkpoint(TRUNCATE);")
 	os.Remove(db + "-wal")
 	os.Remove(db + "-shm")
-	if codexDBTarget(db) == db {
+	if sqlitecli.Target(db) == db {
 		t.Fatalf("%s is not left as the App leaves it", db)
 	}
 }

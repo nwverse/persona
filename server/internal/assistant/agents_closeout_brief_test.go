@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/settings/timezone"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -129,6 +130,7 @@ func TestCloseoutStart(t *testing.T) {
 	s.todos.todos["todo_r"] = &Todo{ID: "todo_r", Title: "x", Supervision: &Supervision{AutoReview: &AutoReview{ID: "rv_1",
 		State: autoRunning, MachineID: "box", Worktree: "/tmp/review-1"}},
 		Agents: []TodoAgent{{MachineID: "box", SessionID: "rev1", Source: sourceReview}}}
+	s.todos.gen.Add(1)
 	s.todos.mu.Unlock()
 	if c := ask("new", "/tmp/review-1"); c != "" {
 		t.Fatalf("a reviewer was told, by its worktree: %q", c)
@@ -175,29 +177,6 @@ func TestCloseoutNotDoneIsShown(t *testing.T) {
 	}
 }
 
-func TestCloseoutLine(t *testing.T) {
-	for name, tc := range map[string]struct {
-		c    proto.Closeout
-		want string
-	}{
-		"missing":      {proto.Closeout{Status: proto.CloseoutNotDone, Missing: "the staging key", Did: []string{"x"}}, "Not finished: the staging key"},
-		"waiting":      {proto.Closeout{Status: proto.CloseoutBlocked, Waiting: "review"}, "Not finished: review"},
-		"did":          {proto.Closeout{Status: proto.CloseoutNotDone, Did: []string{"moved the cache", "y"}}, "Not finished: moved the cache"},
-		"nothing":      {proto.Closeout{Status: proto.CloseoutNotDone}, "Not finished"},
-		"not merged":   {proto.Closeout{Status: proto.CloseoutDone, Merged: "yes", Deployed: "yes", Checked: &proto.CloseoutChecked{Merged: "no", Deployed: "no"}}, "Says merged, but the pull request is not merged"},
-		"not deployed": {proto.Closeout{Status: proto.CloseoutDone, Merged: "yes", Deployed: "yes", Checked: &proto.CloseoutChecked{Merged: "yes", Deployed: "no"}}, "Says deployed, but the running version does not have it"},
-		"confirmed":    {proto.Closeout{Status: proto.CloseoutNotDone, Merged: "yes", Missing: "a deploy", Checked: &proto.CloseoutChecked{Merged: "yes"}}, "Not finished: a deploy"},
-	} {
-		if got := closeoutLine(tc.c, i18n.En); got != tc.want {
-			t.Errorf("%s: %q, want %q", name, got, tc.want)
-		}
-	}
-	long := closeoutLine(proto.Closeout{Status: proto.CloseoutNotDone, Missing: strings.Repeat("字", 200)}, i18n.ZhHans)
-	if n := len([]rune(long)); n > 61 { // 60 and the ellipsis, as the other work lines are cut
-		t.Errorf("a long line has %d characters", n)
-	}
-}
-
 // A claim the hub disproved is shown too, with the claim that is not so as its line.
 func TestCloseoutDisprovedIsShown(t *testing.T) {
 	s, f, _, hub, forge := deployService(t)
@@ -241,26 +220,6 @@ func TestCodexCloseoutIsRead(t *testing.T) {
 	}
 }
 
-func TestSnapshotCloseout(t *testing.T) {
-	for name, tc := range map[string]struct {
-		c    *proto.Closeout
-		want *prompts.SnapshotAgentCloseout
-	}{
-		"none":         {nil, nil},
-		"says neither": {&proto.Closeout{Status: "done"}, nil},
-		"claims":       {&proto.Closeout{Merged: "yes", Deployed: "no"}, &prompts.SnapshotAgentCloseout{Merged: "yes", Deployed: "no"}},
-		"confirmed":    {&proto.Closeout{Merged: "yes", Checked: &proto.CloseoutChecked{Merged: "yes"}}, &prompts.SnapshotAgentCloseout{Merged: "yes"}},
-		"differs": {&proto.Closeout{Merged: "yes", Deployed: "yes", Checked: &proto.CloseoutChecked{Merged: "yes", Deployed: "no"}},
-			&prompts.SnapshotAgentCloseout{Merged: "yes", Deployed: "yes", FoundDeployed: "no"}},
-		"found, unsaid": {&proto.Closeout{Checked: &proto.CloseoutChecked{Merged: "yes"}}, &prompts.SnapshotAgentCloseout{FoundMerged: "yes"}},
-	} {
-		got := snapshotCloseout(&proto.WorkState{Closeout: tc.c})
-		if (got == nil) != (tc.want == nil) || got != nil && *got != *tc.want {
-			t.Errorf("%s: %+v, want %+v", name, got, tc.want)
-		}
-	}
-}
-
 // In the live snapshot an agent's line ends with what its closeout claims of merging and deploying, and with the
 // hub's finding where that differs. Finished-unread agents are a count there (#16606), so the two whose turn is not
 // finished stopped on the user's decision here, which keeps their rows under "unread".
@@ -269,7 +228,7 @@ func TestGoldenAssistantSnapshotCloseout(t *testing.T) {
 	s := ft.s
 	ft.f.devices = []Device{{ID: "server", Name: "服务器", Online: true, Reachable: true}}
 	ft.d.add("server", "服务器")
-	setSettings(t, s, func(v *Settings) { v.Timezone = "Asia/Shanghai" })
+	setSettings(t, s, func(v *Settings) { v.Zone = timezone.Named("Asia/Shanghai") })
 	at := time.Now().Add(-10 * time.Minute).UTC()
 	ft.d.setSessions("server", []proto.Session{
 		{SessionID: "aaaaaaaa-1", Cwd: "/code/demo", Title: "修登录", Status: proto.StatusDone, UpdatedAt: at},

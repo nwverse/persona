@@ -3,6 +3,7 @@ package transcript
 import (
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -229,6 +230,145 @@ func TestSettledTurnMaskAndActiveTurnStartSeq(t *testing.T) {
 		}
 		if got := SettledTurnMask(queuedWake); !slices.Equal(got, []bool{false, false, false}) {
 			t.Fatalf("queuedWake mask = %v, want [false false false]", got)
+		}
+	})
+
+	t.Run("turn_duration naming mid-turn queued user input closes the turn across all helpers", func(t *testing.T) {
+		t0 := time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC)
+		open := []proto.Item{
+			{ID: "u1#0", Seq: 1, TS: t0, Role: "user", Kind: proto.KindText, Text: "turn 1"},
+			{ID: "a1#0", Seq: 2, TS: t0.Add(time.Second), Role: "assistant", Kind: proto.KindText, Text: "working"},
+			{ID: "q1#0", Seq: 3, TS: t0.Add(2 * time.Second), Role: "user", Kind: proto.KindText, Queued: true, Text: "mid-turn steer"},
+			{ID: "a1b#0", Seq: 4, TS: t0.Add(3 * time.Second), Role: "assistant", Kind: proto.KindText, Text: "done with steer"},
+		}
+		// While open, the mid-turn queued steer must not settle earlier items.
+		if got := SettledTurnMask(open); !slices.Equal(got, []bool{false, false, false, false}) {
+			t.Fatalf("open mask = %v, want [false false false false]", got)
+		}
+		if beforeSeq, throughSeq, ok := ActiveTurnStartSeq(open); !ok || beforeSeq != 1 || throughSeq != 0 {
+			t.Fatalf("ActiveTurnStartSeq(open) = (%d, %d, %v), want (1, 0, true)", beforeSeq, throughSeq, ok)
+		}
+
+		// Once turn_duration closes the turn by naming the mid-turn queued user item,
+		// SettledTurnMask, ActiveTurnStartSeq, WithoutEarlierTurnEnds, and TurnsBegunBy must all recognize it.
+		closed := append(slices.Clone(open), proto.Item{
+			ID: "d1#0", Seq: 5, TS: t0.Add(4 * time.Second), Role: "system", Kind: "turn_duration",
+			TurnDuration: &proto.TurnDuration{UserItemID: "q1#0"},
+		})
+		if got := WithoutEarlierTurnEnds(closed); len(got) != len(closed) {
+			t.Fatalf("WithoutEarlierTurnEnds dropped valid queued-input turn_duration: len=%d, want %d", len(got), len(closed))
+		}
+		if got := SettledTurnMask(closed); !slices.Equal(got, []bool{true, true, true, true, false}) {
+			t.Fatalf("closed mask = %v, want [true true true true false]", got)
+		}
+		if beforeSeq, throughSeq, ok := ActiveTurnStartSeq(closed); !ok || beforeSeq != 0 || throughSeq != 5 {
+			t.Fatalf("ActiveTurnStartSeq(closed) = (%d, %d, %v), want (0, 5, true)", beforeSeq, throughSeq, ok)
+		}
+
+		// An autonomous follow-up reply after the closed turn and after cutoff must be trimmed by TurnsBegunBy.
+		withAutonomousAfter := append(slices.Clone(closed), proto.Item{
+			ID: "a2#0", Seq: 6, TS: t0.Add(10 * time.Second), Role: "assistant", Kind: proto.KindText, Text: "autonomous follow-up",
+		})
+		begun, later := TurnsBegunBy(withAutonomousAfter, t0.Add(5*time.Second))
+		if !later || len(begun) != len(closed) {
+			t.Fatalf("TurnsBegunBy = (len=%d, later=%v), want (len=%d, true)", len(begun), later, len(closed))
+		}
+
+		// A late turn_duration naming turn 1's queued steer arriving after turn 2 starts must still be ignored.
+		lateInTurn2 := append(slices.Clone(open),
+			proto.Item{ID: "u2#0", Seq: 5, TS: t0.Add(5 * time.Second), Role: "user", Kind: proto.KindText, Text: "turn 2"},
+			proto.Item{ID: "a2#0", Seq: 6, TS: t0.Add(6 * time.Second), Role: "assistant", Kind: proto.KindText, Text: "streaming 2"},
+			proto.Item{
+				ID: "d1-late#0", Seq: 7, TS: t0.Add(7 * time.Second), Role: "system", Kind: "turn_duration",
+				TurnDuration: &proto.TurnDuration{UserItemID: "q1#0"},
+			},
+		)
+		if got := SettledTurnMask(lateInTurn2); !slices.Equal(got, []bool{true, true, true, true, false, false, false}) {
+			t.Fatalf("lateInTurn2 mask = %v, want [true true true true false false false]", got)
+		}
+		if beforeSeq, throughSeq, ok := ActiveTurnStartSeq(lateInTurn2); !ok || beforeSeq != 5 || throughSeq != 0 {
+			t.Fatalf("ActiveTurnStartSeq(lateInTurn2) = (%d, %d, %v), want (5, 0, true)", beforeSeq, throughSeq, ok)
+		}
+	})
+
+	t.Run("TurnsBegunBy on prompt-less page cuts only after a proven end", func(t *testing.T) {
+		t0 := time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC)
+		at := func(sec int) time.Time { return t0.Add(time.Duration(sec) * time.Second) }
+		release := at(3)
+
+		// Unanchored named end (e.g. stale d1(u1) from previous turn) must not cut continued turn activity a2 after release.
+		staleUnanchored := []proto.Item{
+			{ID: "c2#0", Seq: 1, TS: at(1), Role: "assistant", Kind: proto.KindToolUse, ToolUseID: "c2"},
+			{ID: "d1#0", Seq: 2, TS: at(2), Role: "system", Kind: "turn_duration", TurnDuration: &proto.TurnDuration{UserItemID: "u1#0"}},
+			{ID: "a2#0", Seq: 3, TS: at(4), Role: "assistant", Kind: proto.KindText, Text: "still working"},
+		}
+		if begun, later := TurnsBegunBy(staleUnanchored, release); later || len(begun) != len(staleUnanchored) {
+			t.Fatalf("stale unanchored end cut continued turn: len=%d later=%v, want len=%d false", len(begun), later, len(staleUnanchored))
+		}
+
+		// Stale parent-anchored end pointing to an off-page reply must not cut continued turn activity.
+		staleOffPageParent := []proto.Item{
+			{ID: "2@abc#0", Seq: 1, TS: at(1), Role: "assistant", Kind: proto.KindToolUse, ToolUseID: "c2"},
+			{ID: "1@abc#turn_duration", Seq: 2, TS: at(2), Role: "system", Kind: "turn_duration", TurnDuration: &proto.TurnDuration{Source: "agy_turn_end", ParentUUID: "1@abc", UserItemID: "0@abc#0"}},
+			{ID: "2@abc#1", Seq: 3, TS: at(4), Role: "assistant", Kind: proto.KindText, Text: "still working"},
+		}
+		if begun, later := TurnsBegunBy(staleOffPageParent, release); later || len(begun) != len(staleOffPageParent) {
+			t.Fatalf("stale off-page parent end cut continued turn: len=%d later=%v, want len=%d false", len(begun), later, len(staleOffPageParent))
+		}
+
+		// Stale parent-anchored end pointing to an earlier on-page item superseded by newer work must not cut continued turn activity.
+		staleEarlierOnPageParent := []proto.Item{
+			{ID: "1@abc#0", Seq: 1, TS: at(1), Role: "assistant", Kind: proto.KindText, Text: "earlier reply"},
+			{ID: "2@abc#0", Seq: 2, TS: at(1), Role: "assistant", Kind: proto.KindToolUse, ToolUseID: "c2"},
+			{ID: "1@abc#turn_duration", Seq: 3, TS: at(2), Role: "system", Kind: "turn_duration", TurnDuration: &proto.TurnDuration{Source: "agy_turn_end", ParentUUID: "1@abc", UserItemID: "0@abc#0"}},
+			{ID: "2@abc#1", Seq: 4, TS: at(4), Role: "assistant", Kind: proto.KindText, Text: "still working"},
+		}
+		if begun, later := TurnsBegunBy(staleEarlierOnPageParent, release); later || len(begun) != len(staleEarlierOnPageParent) {
+			t.Fatalf("stale earlier on-page parent end cut continued turn: len=%d later=%v, want len=%d false", len(begun), later, len(staleEarlierOnPageParent))
+		}
+
+		// An active item without an ID advances the current turn boundary and invalidates an older parent anchor.
+		staleBeforeIDLessActive := []proto.Item{
+			{ID: "1@abc#0", Seq: 1, TS: at(1), Role: "assistant", Kind: proto.KindText, Text: "earlier reply"},
+			{ID: "", Seq: 2, TS: at(1), Role: "assistant", Kind: proto.KindText, Text: "newer unindexed work"},
+			{ID: "1@abc#turn_duration", Seq: 3, TS: at(2), Role: "system", Kind: "turn_duration", TurnDuration: &proto.TurnDuration{Source: "agy_turn_end", ParentUUID: "1@abc", UserItemID: "0@abc#0"}},
+			{ID: "2@abc#1", Seq: 4, TS: at(4), Role: "assistant", Kind: proto.KindText, Text: "still working"},
+		}
+		if begun, later := TurnsBegunBy(staleBeforeIDLessActive, release); later || len(begun) != len(staleBeforeIDLessActive) {
+			t.Fatalf("stale parent before ID-less active item cut continued turn: len=%d later=%v, want len=%d false", len(begun), later, len(staleBeforeIDLessActive))
+		}
+
+		// Named end anchored by ParentUUID to the immediately preceding active item (including multi-part line) proves closure and cuts later autonomous work.
+		provenParent := []proto.Item{
+			{ID: "2@abc#0", Seq: 1, TS: at(1), Role: "assistant", Kind: proto.KindThinking, Text: "thinking"},
+			{ID: "2@abc#1", Seq: 2, TS: at(1), Role: "assistant", Kind: proto.KindText, Text: "done"},
+			{ID: "2@abc#turn_duration", Seq: 3, TS: at(2), Role: "system", Kind: "turn_duration", TurnDuration: &proto.TurnDuration{Source: "agy_turn_end", ParentUUID: "2@abc", UserItemID: "1@abc#0"}},
+			{ID: "3@abc#0", Seq: 4, TS: at(4), Role: "assistant", Kind: proto.KindText, Text: "later autonomous turn"},
+		}
+		if begun, later := TurnsBegunBy(provenParent, release); !later || len(begun) != 3 {
+			t.Fatalf("proven parent end = (len=%d, later=%v), want (3, true)", len(begun), later)
+		}
+
+		// Cross-segment ParentUUID must not match across segment boundaries.
+		crossSegment := []proto.Item{
+			{ID: "segment:s2:2@abc#0", Seq: 1, TS: at(1), Role: "assistant", Kind: proto.KindText, Text: "working"},
+			{ID: "segment:s1:2@abc#turn_duration", Seq: 2, TS: at(2), Role: "system", Kind: "turn_duration", TurnDuration: &proto.TurnDuration{Source: "agy_turn_end", ParentUUID: "2@abc", UserItemID: "segment:s1:1@abc#0"}},
+			{ID: "segment:s2:2@abc#1", Seq: 3, TS: at(4), Role: "assistant", Kind: proto.KindText, Text: "still working"},
+		}
+		if begun, later := TurnsBegunBy(crossSegment, release); later || len(begun) != len(crossSegment) {
+			t.Fatalf("cross-segment parent end cut continued turn: len=%d later=%v, want len=%d false", len(begun), later, len(crossSegment))
+		}
+
+		// Once an autonomous turn starts after a proven end before cutoff, prior turn's parent anchor is cleared.
+		reusedOldParent := []proto.Item{
+			{ID: "2@abc#0", Seq: 1, TS: at(1), Role: "assistant", Kind: proto.KindText, Text: "turn 2 done"},
+			{ID: "2@abc#turn_duration", Seq: 2, TS: at(1), Role: "system", Kind: "turn_duration", TurnDuration: &proto.TurnDuration{Source: "agy_turn_end", ParentUUID: "2@abc", UserItemID: "1@abc#0"}},
+			{ID: "3@abc#0", Seq: 3, TS: at(2), Role: "assistant", Kind: proto.KindText, Text: "turn 3 working"},
+			{ID: "2@abc#turn_duration_dup", Seq: 4, TS: at(2), Role: "system", Kind: "turn_duration", TurnDuration: &proto.TurnDuration{Source: "agy_turn_end", ParentUUID: "2@abc", UserItemID: "1@abc#0"}},
+			{ID: "3@abc#1", Seq: 5, TS: at(4), Role: "assistant", Kind: proto.KindText, Text: "turn 3 still working"},
+		}
+		if begun, later := TurnsBegunBy(reusedOldParent, release); later || len(begun) != len(reusedOldParent) {
+			t.Fatalf("old parent anchor after new autonomous turn cut turn 3: len=%d later=%v, want len=%d false", len(begun), later, len(reusedOldParent))
 		}
 	})
 }

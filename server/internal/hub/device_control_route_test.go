@@ -58,6 +58,7 @@ func TestDeviceControlUnifiedEscalationChainOverBus(t *testing.T) {
 
 	h := newTestHub(t)
 	h.bus.idents = &memIdents{}
+	ringConnect(t, h, "phone", "ws_notify")
 	srv := httptest.NewServer(h.routes())
 	t.Cleanup(srv.Close)
 
@@ -87,7 +88,7 @@ func TestDeviceControlUnifiedEscalationChainOverBus(t *testing.T) {
 		Main:                 "main-1",
 		BackgroundSupervisor: "bg-1",
 		Leaders:              []string{"lead-infra"},
-		Timezone:             "UTC",
+		Zone:                 zoneNamed("UTC"),
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -236,7 +237,7 @@ func TestDeviceControlUnifiedEscalationChainOverBus(t *testing.T) {
 		eventually(t, 5*time.Second, "ledger entry for "+ix.ID+" ("+source+")", func() bool {
 			return maps.Equal(readCardLedgerCounts(t, st.settingsStore), want)
 		})
-		if p, ok := h.pendingInteraction(ix.ID); !ok || p.Delegating || !p.CreatedAt.Equal(ix.CreatedAt) {
+		if p, ok := h.reported.cards.Find(ix.ID); !ok || p.Delegating || !p.CreatedAt.Equal(ix.CreatedAt) {
 			t.Fatalf("%s no longer pending for the owner", ix.ID)
 		}
 	}

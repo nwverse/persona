@@ -63,7 +63,7 @@ Hand part of your own task to workers. Only delegated leaders have this tool. Ea
 {{end}}          "capability": {
             "type": "string",
             "enum": ["readonly", "plan", "workspace", "full"],
-            "description": "capability ceiling"
+            "description": "optional capability ceiling (capped at your own level); omit on routine writable tasks to inherit global tier (bare workspace inherits Full access; pass permission=\"acceptEdits\" to narrow)"
           },
 {{if not .CollaborationRoles}}          "launcher": {
             "type": "string",
@@ -94,14 +94,15 @@ Hand part of your own task to workers. Only delegated leaders have this tool. Ea
             "type": "string",
             "enum": [
               "bypassPermissions",
+              "acceptEdits",
               "plan"
             ],
-            "description": "legacy mode; empty: default"
+            "description": "explicit mode; empty: default"
           },
           "multi_issue_report": {"type":"boolean","description":"Only for a report investigating several issues; requires a findings list before park or close."},
           "readonly": {
             "type": "boolean",
-            "description": "true when the worker only reads (no project file edits); false when it writes files"
+            "description": "true when the worker only reads (no project file edits), whatever access is named; false when it writes files"
           },
           "done_when": {
             "type": "array",

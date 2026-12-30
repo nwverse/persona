@@ -4,7 +4,9 @@ import SwiftUI
 /// A message to land on once its chat is open (a hub link's `?at=`, #2696): taken by that chat's view.
 struct MessageJump: Equatable {
     var key: SessionKey
-    var item: String
+    /// A nil item requests the live end, overriding a saved reading position once.
+    var item: String?
+    static func latest(in key: SessionKey) -> Self { Self(key: key, item: nil) }
     var id = UUID() // the same message linked twice still moves there again
     /// A task's card in the assistant's pager whose View in Chat opened this chat (#12625): `item` is found from it once the
     /// chat's items are in (`CardSource.source`), the message that asked or, without a tool use id, the newest question.
@@ -79,7 +81,7 @@ extension AppModel {
     func linkedSession(_ group: String, machine: String, session: String) -> SessionKey {
         let sessions = sessionsByMachine[MachineRef(group: group, id: machine)] ?? []
         if !sessions.contains(where: { $0.sessionID == session }) {
-            let matches = sessions.filter { $0.sessionID.hasPrefix(session) }
+            let matches = sessions.filter { !$0.isArchivedAgent && $0.sessionID.hasPrefix(session) }
             if session.count >= Self.sessionPrefixMinimum, matches.count == 1 { return SessionKey(group: group, machineID: machine, sessionID: matches[0].sessionID) }
         }
         return SessionKey(group: group, machineID: machine, sessionID: session)
@@ -95,18 +97,19 @@ extension AppModel {
             return
         }
         archivedLinkLookup?.cancel()
+        resolvingLink = key
         archivedLinkLookup = Task {
-            var row: Session?
-            if api.sessionLookup {
-                row = try? await api.sessionListDetailAnswer(key, title: "", includingArchived: true).row
-            }
-            if row == nil, !Task.isCancelled,
+            let answer = try? await api.sessionListDetailAnswer(key, title: "", includingArchived: true)
+            var row = answer?.row
+            if resolvingLink == key, answer?.confirmedMissing == true, row == nil, latest(key) == nil, !Task.isCancelled,
                let archives = try? await api.archivedAgents(machine: key.machineID) {
                 row = Self.archivedLinkMatch(key, in: archives)
             }
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, self.api(key.group)?.config.url == api.config.url else { return }
+            if resolvingLink != key || latest(key) != nil { row = latest(key) }
             archivedLinkLookup = nil
             if let row, row.isArchivedAgent { holdArchivedAgent(row) }
+            if let row, row.unlisted { holdHistory(row) }
             openLinked(row?.key ?? key, item: item)
         }
     }
@@ -147,17 +150,19 @@ enum HubLinkOpen: Equatable {
     case sheet(HubLinkSheet)
 }
 
-/// A page a link opens over the screen it was tapped on: a to-do, a knowledge entry, a computer.
+/// A page a link opens over the screen it was tapped on: a to-do, a knowledge entry, a computer, or a photo review.
 enum HubLinkSheet: Identifiable, Hashable {
     case todo(String)
     case knowledge(KBEntry)
     case machine(MachineRef)
+    case photoReview(String)
 
     var id: String {
         switch self {
         case .todo(let id): "todo/" + id
         case .knowledge(let e): "kb/" + e.kind + "/" + e.id
         case .machine(let ref): "machine/" + ref.path
+        case .photoReview(let id): "photo-review/" + id
         }
     }
 }
@@ -169,6 +174,16 @@ extension AppModel {
     func openOwnLink(_ url: URL, preferring group: String? = nil) -> HubLinkOpen? {
         guard let (g, page) = hubPage(url, preferring: group) else { return nil }
         return openHubPage(page, group: g)
+    }
+
+    /// Opens the page a push names (`PushLink`), for a push of the hub on screen: the module that claims it, else the
+    /// app's own page for the same path. False: neither has one, and the tap opens what it opened before.
+    func openPushLink(_ url: URL, modules: (URL) -> Bool) -> Bool {
+        if modules(url) { return true }
+        SDKOperations.switchInput("link") // a conversation it opens came from a link (#40918)
+        guard let page = URL(string: "persona://open" + url.path), let opened = openOwnLink(page) else { return false }
+        if case .sheet(let sheet) = opened { linkSheet = sheet }
+        return true
     }
 
     /// Goes to `page` of `group`. The hub-level pages (Persona, the Inbox, to-dos, knowledge, Settings) open only for the
@@ -198,6 +213,8 @@ extension AppModel {
             return .sheet(.machine(MachineRef(group: group, id: id)))
         case .extensionPage(let ext, let ui, let state):
             return openExtension(ExtensionSystemLink(owner: ext, ui: ui, group: group, state: state)) ? .opened : nil
+        case .photoReview(let id):
+            return .sheet(.photoReview(id))
         case .agents:
             selectedTab = .chats
         #if os(iOS)
@@ -263,14 +280,35 @@ extension AppModel {
             openSentRecords()
             return
         }
+        if tab == "integrations" {
+            #if os(iOS)
+            var pages: [SettingsPage] = [.integrations]
+            #else
+            var pages: [SettingsPage] = [.plugins] // visionOS has no Integrations page
+            #endif
+            if let market = item?.split(separator: "/"), market.count == 3 { // -market/<market>/<extension>
+                pages.append(.marketExtension(market: String(market[1]), id: String(market[2])))
+            }
+            settingsPath = NavigationPath(pages)
+            showSettings()
+            return
+        }
         let pages: [SettingsPage] = switch tab ?? "" {
         case "persona": [.assistant]
+        case "inbox-twin": [.inboxTwin(manager: item)]
         case "avatar": [.persona]
         case "models": [.models]
         case "agents": [.agents]
         case "appearance": [.appearance]
         case "channels": [.channels] + (item.map { [.channel($0)] } ?? [])
-        case "connectors": item.map { [.connector($0)] } ?? []
+        case "connectors":
+            switch item {
+            case "mail": [.mail()]
+            case "feishu": [.feishu()]
+            case "feishu-bot": [.feishuBot]
+            case let id?: [.connector(id)]
+            case nil: []
+            }
         case "sources": [.inboxSources]
         case "extensions": [.plugins]
         case "notifications": [.notifications]

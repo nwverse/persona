@@ -93,6 +93,12 @@ export function canCheckHubUpdate(s: Pick<HubUpdateStatus, "can_update" | "chann
     Boolean(s.latest?.newer && !s.upgrade?.attempt && isHardBlockedUpgrade(s.upgrade));
 }
 
+/** Whether opening Hub settings should run the one-time preview check for a web-dev source with no cached result. */
+export function shouldAutoCheckOnOpen(s: Pick<HubUpdateStatus, "latest" | "last_check" | "state" | "source" | "supports_preview">): boolean {
+  return s.source === "web-dev" && Boolean(s.supports_preview) && !s.latest && !s.last_check &&
+    s.state !== "checking" && !updateWorking(s);
+}
+
 /** Whether switching Update source should immediately run a read-only check to populate the target source's status. */
 export function shouldAutoCheckAfterSourceSwitch(s: Pick<HubUpdateStatus, "can_update" | "latest" | "state" | "source" | "supports_preview">): boolean {
   if (!s.can_update || s.latest || s.state === "checking" || updateWorking(s)) return false;
@@ -153,13 +159,24 @@ export interface UpdateGuidance {
 }
 
 export function updateGuidance(s: HubUpdateStatus, view: UpdateView = updateView(s)): UpdateGuidance | null {
-  if (view.kind === "ahead") {
+  const beta = s.source === "beta" && s.can_update && s.state === "idle" && !s.error && s.latest?.newer === false;
+  if (beta && view.kind === "current") {
+    return {
+      tone: "neutral",
+      title: t("settings-hubsettings.beta_no_update"),
+      body: t("settings-hubsettings.beta_promotion"),
+      nextStep: t("settings-hubsettings.beta_next_step"),
+    };
+  }
+  if (view.kind === "ahead" || (beta && view.kind === "source_behind")) {
     const webDev = runningChannelOf(s) === "web-dev";
     return {
       tone: "neutral",
       title: t(webDev ? "settings-hubsettings.ahead_web_dev_title" : "settings-hubsettings.ahead_title"),
       body: t(webDev ? "settings-hubsettings.ahead_web_dev_body" : "settings-hubsettings.ahead_of_source"),
-      nextStep: t("settings-hubsettings.ahead_next_step"),
+      nextStep: beta
+        ? `${t("settings-hubsettings.beta_promotion")} ${t("settings-hubsettings.beta_next_step")}`
+        : t("settings-hubsettings.ahead_next_step"),
     };
   }
   if (view.kind === "cannot") {
@@ -186,6 +203,7 @@ function cannotUpdateNextStep(s: Pick<HubUpdateStatus, "channel" | "source" | "d
   if (s.channel === "dev") {
     return t(canSwitch ? "settings-hubsettings.cannot_next_step_dev_or_switch" : "settings-hubsettings.cannot_next_step_dev");
   }
+  if (s.source === "beta") return t("settings-hubsettings.cannot_next_step_beta");
   return t(canSwitch ? "settings-hubsettings.cannot_next_step_source_or_switch" : "settings-hubsettings.cannot_next_step_config");
 }
 
@@ -199,9 +217,13 @@ export function latestWarning(s: HubUpdateStatus): string | null {
 }
 
 /** The line in place of "Up to date" when the update source looks stopped (`source_behind`, docs/operations/hub-update.md
- *  "Update source"): it names the source and where it came from, and hub.json's update.url, which sets another. */
+ *  "Update source"): for Release it names hub.json's update.url; for Beta it never suggests overriding update.url because
+ *  the official Beta channel rejects custom update.url values. */
 export function sourceBehindWarning(s: HubUpdateStatus): string | null {
   if (!s.source_behind || !s.latest || !s.update_url) return null;
+  if (s.source === "beta") {
+    return t("lib-hub-update.warning_source_behind_beta", { url: s.update_url, version: s.latest.version });
+  }
   const from = t(s.update_url_from === "hub.json" ? "lib-hub-update.source_from_config" : "lib-hub-update.source_from_build");
   return t("lib-hub-update.warning_source_behind", { url: s.update_url, from, version: s.latest.version });
 }

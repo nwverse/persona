@@ -1,11 +1,13 @@
 package sessionauth_test
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"sync"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/assistant/requestrole"
 	"github.com/nwverse/persona/server/internal/assistant/sessionauth"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -19,14 +21,14 @@ func TestStartsLifecycleAndConcurrency(t *testing.T) {
 	if _, known, amb := s.Space("mac", ""); known || amb {
 		t.Fatalf("zero Space = (%v, %v), want (false, false)", known, amb)
 	}
-	end1 := s.Begin("mac", "", "s1")
+	end1 := s.Begin("mac", "s1", sessionauth.StartCatalog{})
 	if !s.Active("mac") {
 		t.Fatal("expected active start on mac")
 	}
 	if sp, known, amb := s.Space("mac", "s1"); sp != "" || !known || amb {
 		t.Fatalf("Space(mac, s1) = (%q, %v, %v), want ('', true, false)", sp, known, amb)
 	}
-	end2 := s.Begin("mac", identity.SpaceHealth, "s2")
+	end2 := s.Begin("mac", "s2", sessionauth.NewStartCatalog(identity.SpaceHealth, "", false, false))
 	if _, known, amb := s.Space("mac", ""); known || !amb {
 		t.Fatalf("concurrent spaces should be ambiguous: known=%v amb=%v", known, amb)
 	}
@@ -52,7 +54,7 @@ func TestStartsLifecycleAndConcurrency(t *testing.T) {
 		wg.Add(1)
 		go func(n int) {
 			defer wg.Done()
-			done := s.Begin("box", "", "")
+			done := s.Begin("box", "", sessionauth.StartCatalog{})
 			_ = s.Active("box")
 			_, _, _ = s.Space("box", "")
 			done()
@@ -62,6 +64,41 @@ func TestStartsLifecycleAndConcurrency(t *testing.T) {
 	if s.Active("box") {
 		t.Fatal("expected box inactive after concurrent starts completed")
 	}
+}
+
+func TestStartsCatalog(t *testing.T) {
+	var starts sessionauth.Starts
+	owner := sessionauth.NewStartCatalog("work", "user", true, false)
+	routine := sessionauth.NewStartCatalog("work", "task", false, false)
+	check := func(id string, want sessionauth.StartCatalog, wantKnown, wantPending bool) {
+		t.Helper()
+		if got, known, pending := starts.Catalog("mac", id); got != want || known != wantKnown || pending != wantPending {
+			t.Fatalf("Catalog(%q) = (%+v, %v, %v), want (%+v, %v, %v)", id, got, known, pending, want, wantKnown, wantPending)
+		}
+	}
+	empty := sessionauth.StartCatalog{}
+	endOwner := starts.Begin("mac", "", owner)
+	check("runtime-id", owner, true, true)
+	check("", empty, false, false)
+
+	endRoutine := starts.Begin("mac", "", routine)
+	check("runtime-id", empty, false, true) // agreeing on space does not identify a start
+	named := starts.Begin("mac", "owner-id", owner)
+	check("owner-id", owner, true, true)
+	check("runtime-id", empty, false, true)
+
+	duplicate := starts.Begin("mac", "work", routine)
+	check("work", routine, true, true)
+	duplicate()
+	duplicate = starts.Begin("mac", "owner-id", routine)
+	check("owner-id", empty, false, true)
+	duplicate()
+	check("owner-id", owner, true, true)
+	endOwner()
+	endRoutine()
+	check("runtime-id", empty, false, false) // a sole preassigned start still requires its own ID
+	named()
+	check("owner-id", empty, false, false)
 }
 
 func TestIsGuestCwd(t *testing.T) {
@@ -271,4 +308,85 @@ func TestIsAssistantSessionExcludesSubagentsAndUnownedAgentIntroduced(t *testing
 			t.Errorf("%s: expected IsAssistantSession = true", tc.name)
 		}
 	}
+}
+
+func TestStartsOutwardPendingAndContextIsolation(t *testing.T) {
+	trustedCtx := requestrole.WithTrustedStartContext(context.Background())
+	plainCtx := context.Background()
+
+	trustedCases := []struct {
+		name    string
+		catalog sessionauth.StartCatalog
+	}{
+		{"owner main", sessionauth.NewStartCatalog("", "user", true, false)},
+		{"owner space", sessionauth.NewStartCatalog("work", "user", true, false)},
+		{"trusted channel topic", sessionauth.NewStartCatalog("", "channel", false, false)},
+		{"supervisor task", sessionauth.NewStartCatalog("work", "task", false, false)},
+		{"spawned", sessionauth.NewStartCatalog("", "spawned", false, false)},
+		{"aside", sessionauth.NewStartCatalog("", "aside", false, false)},
+		{"weekly review", sessionauth.NewStartCatalog("", "weekly_review", false, false)},
+	}
+	for _, tc := range trustedCases {
+		t.Run("trusted/"+tc.name, func(t *testing.T) {
+			var starts sessionauth.Starts
+			end := starts.Begin("mac", "sess-1", tc.catalog)
+			defer end()
+			if starts.OutwardPending("mac", "sess-1") {
+				t.Fatalf("trusted exact start %s must not be outward", tc.name)
+			}
+			if starts.OutwardPending("mac", "runtime-chosen") {
+				t.Fatalf("sole trusted start %s must allow runtime-chosen session", tc.name)
+			}
+			if starts.OutwardPendingForContext(trustedCtx, "mac", "sess-1") {
+				t.Fatalf("trusted memory context for %s must not be outward", tc.name)
+			}
+			if !starts.OutwardPendingForContext(plainCtx, "mac", "sess-1") {
+				t.Fatalf("plain tool context during start %s must remain fail-closed", tc.name)
+			}
+		})
+	}
+
+	untrustedCases := []struct {
+		name    string
+		catalog sessionauth.StartCatalog
+	}{
+		{"inbox twin", sessionauth.NewStartCatalog("", "inbox", false, true)},
+		{"lark agent", sessionauth.NewStartCatalog("", "lark_agent", false, true)},
+		{"extension opened", sessionauth.NewStartCatalog("", "extension", false, true)},
+		{"visitor flag", sessionauth.NewStartCatalog("", "user", false, true)},
+		{"unknown empty origin", sessionauth.NewStartCatalog("", "", false, false)},
+		{"meeting room", sessionauth.NewStartCatalog("", sessionauth.OriginMeeting, false, false)},
+		{"subagent", sessionauth.NewStartCatalog("", "subagent", false, false)},
+	}
+	for _, tc := range untrustedCases {
+		t.Run("untrusted/"+tc.name, func(t *testing.T) {
+			var starts sessionauth.Starts
+			end := starts.Begin("mac", "sess-u", tc.catalog)
+			defer end()
+			if !starts.OutwardPending("mac", "sess-u") {
+				t.Fatalf("untrusted start %s must fail closed", tc.name)
+			}
+			if !starts.OutwardPendingForContext(trustedCtx, "mac", "sess-u") {
+				t.Fatalf("trusted memory context for untrusted start %s must fail closed", tc.name)
+			}
+		})
+	}
+
+	t.Run("concurrent owner and visitor", func(t *testing.T) {
+		var starts sessionauth.Starts
+		endOwner := starts.Begin("mac", "owner-sess", sessionauth.NewStartCatalog("work", "user", true, false))
+		defer endOwner()
+		endVisitor := starts.Begin("mac", "visitor-sess", sessionauth.NewStartCatalog("", "user", false, true))
+		defer endVisitor()
+
+		if starts.OutwardPendingForContext(trustedCtx, "mac", "owner-sess") {
+			t.Fatal("exact preassigned owner session must not be blocked by concurrent visitor start")
+		}
+		if !starts.OutwardPendingForContext(trustedCtx, "mac", "visitor-sess") {
+			t.Fatal("exact visitor session must fail closed")
+		}
+		if !starts.OutwardPendingForContext(trustedCtx, "mac", "unknown-runtime-id") {
+			t.Fatal("unmatched session while a visitor start is in flight must fail closed")
+		}
+	})
 }

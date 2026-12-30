@@ -2,6 +2,7 @@ package schedule
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"strings"
@@ -139,6 +140,18 @@ func TestFollowupKeepsModelScope(t *testing.T) {
 	parent.Tier = "deep"
 	setTasks(c, parent)
 	check("server", "chat", follow, true)
+	var stored any // the source as the queue kept it
+	if raw, err := json.Marshal(follow); err != nil || json.Unmarshal(raw, &stored) != nil {
+		t.Fatal(err)
+	}
+	for _, source := range []any{follow, stored} {
+		if !c.KeepsFollowupModel(ctx, "server", "chat", map[string]any{"message_source": source}) {
+			t.Fatalf("the follow-up %v of a task with its own tier follows the default", source)
+		}
+	}
+	if c.KeepsFollowupModel(ctx, "server", "chat", map[string]any{"text": "typed by the owner"}) {
+		t.Fatal("a message that is no follow-up keeps the task's model")
+	}
 	check("other", "chat", follow, false)
 	check("server", "chat", nil, false)
 	check("server", "chat", TaskMessageSource(Task{Repeat: RepeatDaily}), false)
@@ -149,4 +162,34 @@ func TestFollowupKeepsModelScope(t *testing.T) {
 	c = newServiceOnST(t, readyHubST(), c.store())
 	setTasks(c, parent)
 	check("server", "chat", follow, false)
+}
+
+func TestTaskExecutionEditPreservesFallbacks(t *testing.T) {
+	ctx := t.Context()
+	f := readyHubST()
+	s := newTestServiceST(t, f)
+	setTasks(s, Task{ID: "job", Title: "Check", Prompt: "Check files", Repeat: RepeatInterval, EveryMinutes: 30, Enabled: true, MachineID: "server"})
+	fbs := []assistantwire.PurposeFallbackBinding{{Provider: "launcher.codex", Model: "gpt-5.4"}}
+	if err := s.store().PutSetting(ctx, models.ModelRecordKey("task.job"), models.ModelRecord{
+		Revision:  1,
+		Binding:   assistantwire.ModelBinding{Provider: "launcher.claude", Model: "claude-opus-4-6"},
+		Fallbacks: &fbs,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	body := `{"title":"Check","prompt":"Check files","repeat":"interval","every_minutes":30,"enabled":true,"launcher":"claude","model":"claude-sonnet-4-5"}`
+	if r := request(s, "PUT", "/api/v1/assistant/tasks/job", body); r.Code != http.StatusOK {
+		t.Fatalf("PUT task execution: %d %s", r.Code, r.Body.String())
+	}
+	rec, err := s.host.Models().ModelRecord(ctx, "task.job")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec.Binding.Model != "claude-sonnet-4-5" {
+		t.Fatalf("expected updated task model, got %+v", rec.Binding)
+	}
+	gotFbs := rec.FallbackList()
+	if len(gotFbs) != 1 || gotFbs[0] != fbs[0] {
+		t.Fatalf("task execution edit dropped Fallbacks: got %+v, want %+v", gotFbs, fbs)
+	}
 }

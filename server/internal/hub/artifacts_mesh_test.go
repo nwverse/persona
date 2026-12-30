@@ -1,3 +1,5 @@
+//go:build !hub_shard || hub_artifacts
+
 package hub
 
 import (
@@ -39,19 +41,6 @@ import (
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
-type artifactMeshNode struct {
-	h      *Hub
-	srv    *httptest.Server
-	cancel context.CancelFunc
-}
-
-func (n *artifactMeshNode) stop() {
-	n.h.stopPeerLinks()
-	n.cancel()
-	n.srv.CloseClientConnections()
-	n.srv.Close()
-}
-
 func startArtifactMeshPair(t *testing.T, centerStore *db.DB, centerArtifacts *ArtifactsConfig) (center, member *artifactMeshNode, memberStore *meshStore) {
 	t.Helper()
 	memberStore = newMeshStore()
@@ -69,17 +58,15 @@ func startArtifactMeshPair(t *testing.T, centerStore *db.DB, centerArtifacts *Ar
 		cfg.Mesh.Discovery = &off
 		cfg.Mesh.PathSwitchSeconds = 1
 
-		h := &Hub{
+		h := withLive(&Hub{
 			cfg:     cfg,
 			version: "test",
 			logger:  log.New(io.Discard, "", 0),
 			byID:    map[string]*Machine{},
 			clients: map[*client]struct{}{},
-			calls:   map[string]chan proto.ToolResult{},
 			push:    newPusher(dir, nil, func(string, ...any) {}),
 			store:   st,
-		}
-		h.live = newLiveActivities(h)
+		})
 		h.push.hubID = h.hubID
 		h.public.id = id
 		setAdmin(h, AdminConfig{Access: accessAny})
@@ -94,9 +81,7 @@ func startArtifactMeshPair(t *testing.T, centerStore *db.DB, centerArtifacts *Ar
 		ctx, cancel := context.WithCancel(context.Background())
 		h.linkPing = [2]time.Duration{300 * time.Millisecond, 2 * time.Second}
 		h.initMesh(ctx)
-		h.mesh.mu.Lock()
-		h.mesh.ping = [2]time.Duration{300 * time.Millisecond, 2 * time.Second}
-		h.mesh.mu.Unlock()
+		h.peerComponent().SetPing(300*time.Millisecond, 2*time.Second)
 		h.startMesh(ctx)
 
 		node := &artifactMeshNode{h: h, srv: srv, cancel: cancel}
@@ -111,20 +96,20 @@ func startArtifactMeshPair(t *testing.T, centerStore *db.DB, centerArtifacts *Ar
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	code, err := center.h.newPeerCode(ctx)
+	code, err := center.h.peerComponent().NewPeerCode(ctx)
 	meshNoError(t, err)
-	if _, err := member.h.joinPeer(ctx, code.Code); err != nil {
+	if _, err := member.h.peerComponent().JoinPeer(ctx, code.Code); err != nil {
 		t.Fatalf("joinPeer: %v", err)
 	}
 	eventually(t, 15*time.Second, "two-hub mesh link and records", func() bool {
-		if member.h.centerID() != centerID || !member.h.isMember() || !center.h.isCenter() {
+		if member.h.peerComponent().CenterID() != centerID || !member.h.peerComponent().IsMember() || !center.h.peerComponent().IsCenter() {
 			return false
 		}
-		if member.h.peerLinkTo(centerID) == nil || center.h.peerLinkTo(memberID) == nil {
+		if member.h.peerComponent().PeerLinkTo(centerID) == nil || center.h.peerComponent().PeerLinkTo(memberID) == nil {
 			return false
 		}
-		cRec := member.h.recordOf(centerID)
-		mRec := center.h.recordOf(memberID)
+		cRec := member.h.peerComponent().RecordOf(centerID)
+		mRec := center.h.peerComponent().RecordOf(memberID)
 		if cRec == nil || mRec == nil || mRec.Center != centerID {
 			return false
 		}
@@ -134,38 +119,6 @@ func startArtifactMeshPair(t *testing.T, centerStore *db.DB, centerArtifacts *Ar
 		return len(mRec.AppOrigins) > 0
 	})
 	return center, member, memberStore
-}
-
-func doArtifactNodeReq(t *testing.T, n *artifactMeshNode, host, method, path, tok, contentType string, body []byte, extraHeaders map[string]string) (*http.Response, []byte) {
-	t.Helper()
-	req, err := http.NewRequestWithContext(t.Context(), method, n.srv.URL+path, bytes.NewReader(body))
-	if err != nil {
-		t.Fatalf("NewRequest: %v", err)
-	}
-	if host != "" {
-		req.Host = host
-	}
-	if tok != "" {
-		req.Header = http.Header{"Authorization": {"Bearer " + tok}, "X-Persona-Client-Protocol": {"2"}, "X-Persona-Min-Hub-Protocol": {"1"}}
-	}
-	if contentType != "" {
-		req.Header.Set("Content-Type", contentType)
-	}
-	for k, v := range extraHeaders {
-		req.Header.Set(k, v)
-	}
-	client := n.srv.Client()
-	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	resp, err := client.Do(req)
-	if err != nil {
-		t.Fatalf("%s %s: %v", method, path, err)
-	}
-	defer resp.Body.Close()
-	raw, err := io.ReadAll(resp.Body)
-	if err != nil {
-		t.Fatalf("read body %s %s: %v", method, path, err)
-	}
-	return resp, raw
 }
 
 func assertNoHubTopologyLeak(t *testing.T, label, text string) {
@@ -392,7 +345,7 @@ func TestArtifactsTwoHubUnifiedWebPublishingAndIdentity(t *testing.T) {
 	// 5. When center is unreachable, member's /api/v1/artifacts* errors NEVER name a hub or leak topology.
 	center.stop()
 	eventually(t, 10*time.Second, "member sees center offline", func() bool {
-		return !member.h.meshView().reachable(center.h.hubID())
+		return !member.h.topologyView().Reachable(center.h.hubID())
 	})
 	resp, raw = doArtifactNodeReq(t, member, "entry.example.com", http.MethodGet, "/api/v1/artifacts/config", tokA, "", nil, nil)
 	if resp.StatusCode != http.StatusServiceUnavailable || !strings.Contains(string(raw), `"unavailable"`) {
@@ -943,7 +896,7 @@ func TestArtifactsTwoHubManagerBusAndWebPublishing(t *testing.T) {
 	// 9. When center becomes unreachable, bus RPCs on member return topology-free "unavailable" error.
 	center.stop()
 	eventually(t, 10*time.Second, "member sees center offline for bus RPC", func() bool {
-		return !member.h.meshView().reachable(center.h.hubID())
+		return !member.h.topologyView().Reachable(center.h.hubID())
 	})
 	_, unavailErr := hc.ArtifactsConfig(ctx)
 	var re *rpc.Error
@@ -1579,7 +1532,7 @@ func TestArtifactsTwoHubPageStorage(t *testing.T) {
 	// The center is unreachable: storage says "try again" (503), the page itself is missing (404), and no word names a hub.
 	center.stop()
 	eventually(t, 10*time.Second, "entry sees the center offline", func() bool {
-		return !member.h.meshView().reachable(center.h.hubID())
+		return !member.h.topologyView().Reachable(center.h.hubID())
 	})
 	resp, raw = doArtifactNodeReq(t, member, "pages.example.com", http.MethodGet, sitePath+"__state/_session", "", "", nil, stateHdr)
 	if resp.StatusCode != http.StatusServiceUnavailable || !strings.Contains(string(raw), `"code":"UNAVAILABLE"`) || resp.Header.Get("Retry-After") == "" {
@@ -1840,7 +1793,7 @@ func TestArtifactsTwoHubPageStateActionsAndPublicReadConfirmation(t *testing.T) 
 	// 6. When center goes offline, state RPCs via member hub return topology-free "unavailable".
 	center.stop()
 	eventually(t, 10*time.Second, "member sees center offline for state bus RPC", func() bool {
-		return !member.h.meshView().reachable(center.h.hubID())
+		return !member.h.topologyView().Reachable(center.h.hubID())
 	})
 	_, offlineErr := host.hubClient.ArtifactsStateList(ctx, assistantwire.ArtifactStateListParams{
 		ArtifactStateCaller: assistantwire.ArtifactStateCaller{

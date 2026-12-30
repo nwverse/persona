@@ -73,6 +73,14 @@ func (h *Manager) selfSettings(ctx context.Context) []selfSetting {
 				return strconv.FormatBool(state.Enabled), err
 			},
 			set: h.setInboxTwinSetting},
+		selfSetting{key: inboxTwinMachineKey, title: ss(l, "title_inbox_twin_machine"),
+			about: "the preferred computer for new Inbox AI twin work; changes require owner confirmation",
+			value: `a computer ID on this manager, or "" to follow the assistant's default computer`,
+			get: func(ctx context.Context) (string, error) {
+				state, err := h.inboxTwin(ctx)
+				return h.twinMachineLabel(state.Machine), err
+			},
+			set: h.setInboxTwinMachineSetting},
 		selfSetting{key: inboxTwinAutoStartAgentKey, title: ss(l, "title_inbox_twin_auto_start_agent"),
 			about: "whether the AI twin automatically starts suggested Agents after the configured wait window (default off); requires the AI twin to be enabled",
 			value: "a boolean (true turns it on, false turns it off)",
@@ -206,6 +214,7 @@ type selfSetting struct {
 type selfChange struct {
 	switchIdentity func() (string, string)
 	runtime        *runtimePatch
+	ownerOnly      bool
 	summary        string
 	fields         []proto.Field
 	preview        *settingPreview
@@ -599,7 +608,7 @@ func (h *Manager) toolPersonaSettings(ctx context.Context, machineID, sessionID 
 	var a struct {
 		Key string `json:"key"`
 	}
-	if err == nil && json.Unmarshal(args, &a) == nil && a.Key == "extension."+iphoneExtensionID && !h.iphoneSomeAllowed() {
+	if err == nil && json.Unmarshal(args, &a) == nil && a.Key == "extension."+iphoneExtensionID && h.iphoneNeedsSetup() {
 		out += "\n" + iphoneSetupHint
 	}
 	return out, err
@@ -666,6 +675,7 @@ func (h *Manager) personaSettings(ctx context.Context, machineID, sessionID stri
 		Denied:      deniedText,
 		Unanswered:  unansweredText,
 		Durable:     durable,
+		OwnerOnly:   change.ownerOnly || ix.DecisionClass == proto.DecisionInPerson,
 		Apply: func(ctx context.Context, r proto.Resolution) (string, error) {
 			// Before clarification the original caller still owns this apply. If it
 			// stopped waiting while the answer arrived, preserve the old no-caller/

@@ -28,6 +28,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.Layout
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
@@ -94,14 +95,17 @@ private fun FoldChevron(folded: Boolean) {
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun RepoTreeLine(
-    level: Int, onClick: () -> Unit, modifier: Modifier, spoken: SemanticsPropertyReceiver.() -> Unit,
+    level: Int, onClick: (() -> Unit)?, modifier: Modifier, spoken: SemanticsPropertyReceiver.() -> Unit,
+    onClickLabel: String? = null,
     onLongClick: (() -> Unit)? = null, onLongClickLabel: String? = null,
     mark: @Composable () -> Unit, content: @Composable RowScope.() -> Unit,
 ) {
     Row(
         modifier.fillMaxWidth().heightIn(min = Tokens.MinTouch.android)
             .onSecondaryClick(onLongClick)
-            .combinedClickable(role = Role.Button, onClick = onClick, onLongClick = onLongClick, onLongClickLabel = onLongClickLabel)
+            .then(if (onClick == null) Modifier else Modifier.combinedClickable(
+                role = Role.Button, onClick = onClick, onClickLabel = onClickLabel,
+                onLongClick = onLongClick, onLongClickLabel = onLongClickLabel))
             .clearAndSetSemantics(spoken)
             .padding(start = TreeIndent * level, top = TreeRowPadding, bottom = TreeRowPadding),
         verticalAlignment = Alignment.CenterVertically,
@@ -147,7 +151,8 @@ fun AgentRepoHeader(
         },
         mark = { JIcon(if (main) PhIcons.House else PersonaIcons.folder, null, size = Tokens.Space.l, tint = palette.ink2) },
     ) {
-        Text(title, style = PersonaTheme.type.bodyStrong, color = if (offline) palette.ink2 else palette.ink, maxLines = 1,
+        Text(title, style = PersonaTheme.type.bodyStrong, color = if (offline) palette.detailInk else palette.ink,
+            maxLines = if (LocalDensity.current.fontScale >= 1.3f) 2 else 1,
             overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
         if (pinned) JIcon(PersonaIcons.pinned, null, size = TreeWorktreeMark, tint = palette.ink2)
         FoldChevron(folded)
@@ -177,6 +182,7 @@ fun AgentWorktreeLine(
     pinned: Boolean = false,
     onLongClick: (() -> Unit)? = null,
     actionsLabel: String? = null,
+    empty: Boolean = false,
 ) {
     val palette = PersonaTheme.palette
     val type = PersonaTheme.type
@@ -187,30 +193,44 @@ fun AgentWorktreeLine(
     val pinnedText = stringResource(R.string.designsystem_project_pinned)
     val foldState = stringResource(if (folded) R.string.designsystem_folded else R.string.designsystem_expanded)
     val separator = stringResource(R.string.designsystem_separator)
+    val count = if (empty) stringResource(R.string.designsystem_worktree_empty) else tally
+    val stackDetails = LocalDensity.current.fontScale >= 1.3f || (main && (branch != null || detached || empty))
     RepoTreeLine(
-        level = level, onClick = onToggle, onLongClick = onLongClick, onLongClickLabel = actionsLabel, modifier = modifier,
+        level = level, onClick = if (empty) onLongClick else onToggle, onClickLabel = actionsLabel.takeIf { empty },
+        onLongClick = onLongClick, onLongClickLabel = actionsLabel, modifier = modifier,
         spoken = {
             contentDescription = listOfNotNull(kind, name, primary.takeIf { main }, branch ?: detachedText.takeIf { detached },
-                offlineText.takeIf { offline }, pinnedText.takeIf { pinned }, tally).joinToString(separator)
-            stateDescription = foldState
+                offlineText.takeIf { offline }, pinnedText.takeIf { pinned }, count).joinToString(separator)
+            if (!empty) stateDescription = foldState
         },
         // Only the main checkout wears a mark; other worktrees stay text-only, matching the web sidebar. RepoTreeLine
         // reserves the mark column either way, so the names stay aligned.
         mark = { if (main) JIcon(PhIcons.House, null, size = TreeWorktreeMark, tint = palette.ink2) },
     ) {
         val detail = branch ?: detachedText.takeIf { detached }
-        NameFirst(Modifier.weight(1f), chip = main, detail = detail != null) {
-            Text(name, style = type.labelSmall, color = if (quiet || offline) palette.ink2 else palette.ink, maxLines = 1,
-                overflow = TextOverflow.Ellipsis)
-            if (main) JTag(primary)
-            detail?.let {
-                Text(it, style = type.caption, color = if (branch == null) palette.cautionText else palette.ink2, maxLines = 1,
-                    overflow = TextOverflow.Ellipsis)
+        val nameInk = if (quiet || offline) palette.detailInk else palette.ink
+        if (stackDetails) {
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(Tokens.Space.xxs)) {
+                Text(name, style = type.labelSmall, color = nameInk, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                detail?.let { Text(it, style = type.caption, color = if (branch == null) palette.cautionText else palette.detailInk,
+                    maxLines = 1, overflow = TextOverflow.MiddleEllipsis) }
+                val info = listOfNotNull(primary.takeIf { main }, count)
+                if (info.isNotEmpty()) Text(info.joinToString(separator), style = type.caption, color = palette.detailInk)
             }
+        } else {
+            NameFirst(Modifier.weight(1f), chip = main, detail = detail != null) {
+                Text(name, style = type.labelSmall, color = nameInk, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                if (main) JTag(primary)
+                detail?.let {
+                    Text(it, style = type.caption, color = if (branch == null) palette.cautionText else palette.detailInk, maxLines = 1,
+                        overflow = TextOverflow.MiddleEllipsis)
+                }
+            }
+            count?.let { Text(it, style = type.caption, color = palette.detailInk, maxLines = 1) }
         }
-        tally?.let { Text(it, style = type.caption, color = palette.ink2, maxLines = 1) }
-        if (pinned) JIcon(PersonaIcons.pinned, null, size = TreeWorktreeMark, tint = palette.ink2)
-        FoldChevron(folded)
+        if (pinned) JIcon(PersonaIcons.pinned, null, size = TreeWorktreeMark, tint = palette.detailInk)
+        if (!empty) FoldChevron(folded)
+        else if (onLongClick != null) JIcon(PersonaIcons.moreMenu, null, size = TreeChevron, tint = palette.detailInk)
     }
 }
 

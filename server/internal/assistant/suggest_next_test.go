@@ -29,8 +29,8 @@ func newSuggestTest(t *testing.T, on bool) *suggestTest {
 	t.Helper()
 	ft := newFleetTestOn(t, &memStore{})
 	ft.f.fakeModel(t)
-	if on {
-		setSettings(t, ft.s, func(v *Settings) { v.NextSuggestions = &on })
+	if !on {
+		setSettings(t, ft.s, func(v *Settings) { v.NextStep.Turn(on) })
 	}
 	st := &suggestTest{fleetTest: ft, done: make(chan string, 8)}
 	st.items = []proto.Item{
@@ -62,7 +62,7 @@ func (st *suggestTest) suggestAsked() []modelCall {
 	defer st.f.mu.Unlock()
 	var out []modelCall
 	for _, c := range st.f.asked {
-		if strings.Contains(c.System, "suggest the next message") {
+		if strings.Contains(c.System, "predict the next message") {
 			out = append(out, c)
 		}
 	}
@@ -261,43 +261,6 @@ func TestSuggestNextNothingSensibleShowsNothing(t *testing.T) {
 	}
 }
 
-// The session lists mark a risky suggestion with the work agents' risky words (agents_work_turns.go) too.
-func TestSuggestionRisky(t *testing.T) {
-	for _, c := range []struct {
-		text  string
-		risky bool
-	}{
-		{"Fix both", false},
-		{"Do 1 and 3", false},
-		{"继续", false},
-		{"Yes, go ahead", false},
-		{"Make it shorter", false},
-		{"Delete the old branch", true},
-		{"push it", true},
-		{"Deploy to staging", true},
-		{"发布吧", true},
-		{"Send the reply", true},
-		{"run `make test`", true},
-		{"git reset --hard", true},
-		{"rm -rf build", true},
-		{"Docker compose up", true},
-		{"运行npm test", true},
-		{"Open ~/Downloads/report.pdf", true},
-		{"Look at src/app/main.go", true},
-		{"Check /etc/hosts/", true},
-		{"See https://example.com/x", true},
-		{"Try example.com", true},
-		{"Use sk-abcdef123456789", true},
-		{"The token is a8f3k29dk3l2m4n5b6v7c8x9z0q1", true},
-	} {
-		sess := proto.Session{Suggestion: c.text}
-		decorateSuggestion(&sess, nil)
-		if sess.SuggestionRisky != c.risky {
-			t.Errorf("%q: risky=%v, want %v", c.text, sess.SuggestionRisky, c.risky)
-		}
-	}
-}
-
 func TestGoldenNextMessage(t *testing.T) {
 	st := newSuggestTest(t, true)
 	st.f.replies = []string{"Fix both"}
@@ -398,7 +361,7 @@ func TestReportedNextStepRemainsOptionalWhenChatOpensLater(t *testing.T) {
 	if got.Suggestion != step || !got.SuggestionRisky || len(st.suggestAsked()) != 0 || len(st.f.sentToAgents()) != 0 {
 		t.Fatalf("late opener got %q, risky=%v", got.Suggestion, got.SuggestionRisky)
 	}
-	if got := st.s.hubSuggestions("another-machine"); len(got) != 0 {
+	if got := st.s.suggestNext().Suggestions("another-machine"); len(got) != 0 {
 		t.Fatalf("another machine got %v", got)
 	}
 	st.s.UserSpoke(t.Context(), SessionRef{MachineID: "mac", SessionID: sess.SessionID})
@@ -447,6 +410,87 @@ func TestReportedNextStepReadsTheFullAnswer(t *testing.T) {
 	}
 }
 
+func TestSuggestNextDefaultOnAndExplicitOff(t *testing.T) {
+	// Fresh untouched settings have NextSuggestions == nil -> effective true.
+	st := newSuggestTest(t, true)
+	pushed := func(want string) { // what a connecting computer is told
+		t.Helper()
+		if call, ok := st.s.agyNodeConfigureCall(t.Context(), "mac"); !ok || !strings.Contains(string(call.Params), `"next_suggestions":`+want) {
+			t.Fatalf("node.configure %t %s, want next_suggestions %s", ok, call.Params, want)
+		}
+	}
+	pushed("true")
+	if !st.s.view(t.Context(), false, "").NextSuggestions {
+		t.Fatal("fresh profile NextSuggestions = false, want true")
+	}
+	st.f.replies = []string{"Fix both"}
+	watchSession(st.d, "mac", "cx1", true)
+	st.turn(codexSession(), proto.StatusDone)
+	if got := st.waitDone(t); got != "Fix both" {
+		t.Fatalf("fresh default-on suggestion = %q, want %q", got, "Fix both")
+	}
+
+	// Explicit false disables model-generated suggestions.
+	setSettings(t, st.s, func(v *Settings) { v.NextStep.Turn(false) })
+	pushed("false")
+	if st.s.view(t.Context(), false, "").NextSuggestions {
+		t.Fatal("explicit false NextSuggestions = true, want false")
+	}
+	st.f.replies = []string{"Should not run"}
+	st.turn(codexSession(), proto.StatusDone)
+	if got := st.waitDone(t); got != "" {
+		t.Fatalf("explicit false offered %q", got)
+	}
+	st.noCall(t, 1)
+}
+
+func TestSuggestNextSkipsBackgroundWakeAndPreFilledNativeSuggestion(t *testing.T) {
+	t.Run("woke by task skips fallback model", func(t *testing.T) {
+		st := newSuggestTest(t, true)
+		st.f.replies = []string{"Should not run"}
+		sess := codexSession()
+		sess.WokeByTask = true
+		watchSession(st.d, "mac", sess.SessionID, true)
+		st.turn(sess, proto.StatusDone)
+		if got := st.waitDone(t); got != "" {
+			t.Fatalf("woke turn offered %q", got)
+		}
+		st.noCall(t)
+	})
+	t.Run("folded background round in transcript skips fallback model", func(t *testing.T) {
+		st := newSuggestTest(t, true)
+		st.f.replies = []string{"Should not run"}
+		st.f.setItems(
+			proto.Item{Seq: 1, Role: "user", Kind: proto.KindText, Text: "Hello"},
+			proto.Item{Seq: 2, Role: "assistant", Kind: proto.KindText, Text: "Hi"},
+			proto.Item{Seq: 3, Role: "user", Kind: proto.KindText, Text: "Supervision update", Source: &proto.MessageSource{Kind: proto.SourceSupervision}},
+			proto.Item{Seq: 4, Role: "assistant", Kind: proto.KindText, Text: "Ack."},
+		)
+		sess := proto.Session{SessionID: "as-main", Agent: "claude", Assistant: true, Cwd: "/home/u/.persona/assistant"}
+		watchSession(st.d, "mac", sess.SessionID, true)
+		st.turn(sess, proto.StatusIdle)
+		if got := st.waitDone(t); got != "" {
+			t.Fatalf("background round offered %q", got)
+		}
+		st.noCall(t)
+	})
+	t.Run("node-provided native suggestion avoids duplicate hub fallback", func(t *testing.T) {
+		st := newSuggestTest(t, true)
+		st.f.replies = []string{"Hub fallback"}
+		sess := proto.Session{SessionID: "as-native", Agent: "claude", Assistant: true, Cwd: "/home/u/.persona/assistant", Suggestion: "Run the unit tests"}
+		watchSession(st.d, "mac", sess.SessionID, true)
+		st.turn(sess, proto.StatusDone)
+		if got := st.waitDone(t); got != "" {
+			t.Fatalf("native suggestion still returned hub model reply %q", got)
+		}
+		st.noCall(t)
+		got := shownSuggestion(t, st.lastList("mac"), "as-native")
+		if got.Suggestion != "Run the unit tests" {
+			t.Fatalf("native suggestion overwritten: %q", got.Suggestion)
+		}
+	})
+}
+
 func TestOwnerReplyCancelsPendingReportSuggestion(t *testing.T) {
 	st := newSuggestTest(t, false)
 	const record = "<closeout status=\"done\">\nnext: Draft a comparison.\n</closeout>"
@@ -462,19 +506,19 @@ func TestOwnerReplyCancelsPendingReportSuggestion(t *testing.T) {
 	}})
 	sess := codexSession()
 	sess.Status = proto.StatusDone
-	st.s.suggestTurnEnded("mac", sess)
+	st.s.suggestNext().TurnEnded("mac", sess)
 	select {
 	case <-reading:
 	case <-time.After(5 * time.Second):
 		close(release)
 		t.Fatal("report read did not start")
 	}
-	st.s.suggestDrop("mac", sess.SessionID)
+	st.s.suggestNext().Drop("mac", sess.SessionID)
 	close(release)
 	if got := st.waitDone(t); got != "" {
 		t.Fatalf("late report published %q", got)
 	}
-	if len(st.s.hubSuggestions("mac")) != 0 || len(st.f.sentToAgents()) != 0 {
+	if len(st.s.suggestNext().Suggestions("mac")) != 0 || len(st.f.sentToAgents()) != 0 {
 		t.Fatal("an expired suggestion was offered or sent")
 	}
 }

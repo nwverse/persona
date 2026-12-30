@@ -40,7 +40,7 @@ registerHooks({
     if (specifier === './MutationStore') return { url: 'demo-stub:mutation-store', shortCircuit: true };
     if (specifier === '@kit.ArkTS') return { url: 'demo-stub:arkts', shortCircuit: true };
     if (specifier === '../core/DemoRichMediaFixtures') return { url: new URL('../core/DemoRichMediaFixtures.ts', context.parentURL).href, shortCircuit: true };
-    if (context.parentURL?.endsWith('.ets') && (specifier === '../core/OutboundSenders' || specifier === '../core/ClientLocale' || specifier === '../core/SupervisionFleet' || specifier === '../core/DriverDescriptor'))
+    if (context.parentURL?.endsWith('.ets') && (specifier === '../core/OutboundSenders' || specifier === '../core/ClientLocale' || specifier === '../core/SupervisionFleet' || specifier === '../core/DriverDescriptor' || specifier === '../core/QuickApprovalGuard' || specifier === '../core/ScreenNotice'))
       return { url: new URL(specifier + '.ts', context.parentURL).href, shortCircuit: true };
     if (context.parentURL?.endsWith('.ets') && specifier.startsWith('.') && !specifier.endsWith('.ts'))
       return { url: new URL(specifier.endsWith('.ets') ? specifier : specifier + '.ets', context.parentURL).href, shortCircuit: true };
@@ -334,7 +334,16 @@ test('demo manager permissions, new conversations and the independent AI twin st
  assert.deepEqual(clean.override,{model:'other'});assert.equal(clean.effective.permission_mode,'default');
  await assert.rejects(repo.call(twin.replace('manager=demo','manager=other')),{status:404});
  assert.equal((await repo.call(conf)).default_permission_mode,'acceptEdits');
- repo.seed();assert.equal((await repo.call(conf)).default_permission_mode,'default');assert.deepEqual((await repo.call(twin)).purpose.override,{});
+ // Unified four-tier permission_tier support in demo mode (#42728)
+ assert.deepEqual((await repo.call(conf)).permission_tiers,['default','acceptEdits','auto','bypassPermissions']);
+ assert.equal((await repo.call(conf)).permission_tier_explicit,false);
+ await assert.rejects(repo.call(conf,'PUT',{permission_tier:'bypassPermissions'}),{status:400,code:'full_access_confirmation_required'});
+ const fullReply=await repo.call(conf,'PUT',{permission_tier:'bypassPermissions',confirm_autonomous:true});
+ assert.equal(fullReply.permission_tier,'bypassPermissions');
+ assert.equal(fullReply.permission_tier_explicit,true);
+ assert.equal(fullReply.default_permission_mode,'bypassPermissions');
+ assert.equal((await repo.call('/api/v1/model-config?manager=demo')).permission_tier,'bypassPermissions');
+ repo.seed();assert.equal((await repo.call(conf)).default_permission_mode,'default');assert.equal((await repo.call(conf)).permission_tier_explicit,false);assert.deepEqual((await repo.call(twin)).purpose.override,{});
  assert.equal(globalThis.__demoTransportCalls,0);
 });
 

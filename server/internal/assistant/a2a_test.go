@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/nwverse/persona/server/internal/assistant/relaypriority"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -1507,5 +1508,41 @@ func TestDelegatedA2ARotatesCursorAfterRebinding(t *testing.T) {
 	}
 	if after, _ := s.mcpChanges.Snapshot(); after == before {
 		t.Fatal("reassigned read tools did not refresh")
+	}
+}
+
+func (s *Service) a2aResolve(ctx context.Context, cfg assistantwire.A2AConfig, ref a2aRef) a2aRef {
+	if ref.Session == "" || !s.a2aMachineAllowed(ctx, cfg, ref.Machine) {
+		return ref
+	}
+	_, listed, err := s.readNodeSession(ref.Machine, ref.Session)
+	if err != nil {
+		return ref
+	}
+	target := relaypriority.A2AAliasTarget(ref.Session, listed, func() []proto.Session { return s.a2aSessionsOn(ctx, ref.Machine) })
+	if target != ref.Session {
+		s.logf("a2a: %s on %s is listed as %s now", ref.Session, ref.Machine, target)
+	}
+	return a2aRef{Machine: ref.Machine, Session: target}
+}
+
+// A request waits outside a conversation whose latest turn was refused, past the ten minutes another wait may take.
+func TestA2AWaitsOutsideRefusedConversation(t *testing.T) {
+	s, h, st, cfg, caller, parent := a2aAssistantWakeFixture(t)
+	refuse := func(turnError string) {
+		h.mu.Lock()
+		h.sessions[parent.Machine][0].TurnError = turnError
+		h.mu.Unlock()
+	}
+	refuse("The model's safeguards flagged this request.")
+	task := startWake(t, s, st, cfg, caller, parent, wakeHubOn(t, s, h, false, nil, nil), "refused", "Automatic message.")
+	a2aProcessOne(t, s, st, cfg, task.ID)
+	if v, err := decodeA2A(st.A2AGet(t.Context(), task.ID)); err != nil || v.Events[0].Delivery != a2aQueued || !v.Events[0].WaitingSince.IsZero() || len(h.sentCalls()) != 0 {
+		t.Fatalf("%+v %v, %d sent", v, err, len(h.sentCalls()))
+	}
+	refuse("")
+	a2aProcessOne(t, s, st, cfg, task.ID)
+	if a2aDeliveryNow(st, task.ID, 0) == a2aQueued {
+		t.Fatal("still waits after the conversation recovered")
 	}
 }

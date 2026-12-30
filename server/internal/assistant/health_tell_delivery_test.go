@@ -12,6 +12,8 @@ import (
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/healthtell"
+	"github.com/nwverse/persona/server/internal/assistant/settings/featurechoice/choicetest"
+	"github.com/nwverse/persona/server/internal/assistant/settings/timezone"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -49,12 +51,13 @@ func TestHealthTellReceivedBeforeRestartIsHandled(t *testing.T) {
 	s, f, st := healthTellService(t)
 	tellNodeListsStarts(f)
 	r := tellHealth(t, s, "restart-client", "private restart")
-	// A new service runs the production worker against the same durable rows, without another POST or kick.
+	// A new service runs the Tell worker against the same durable rows, without another POST or kick.
 	resumed := newServiceOn(t, f, st)
+	newClaimedHealthExt(resumed)
 	setSettings(t, resumed, func(v *Settings) { v.MachineID = "server" })
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan struct{})
-	go func() { defer close(done); resumed.Run(ctx) }()
+	go func() { defer close(done); resumed.healthTell().Loop(ctx) }()
 	defer func() {
 		cancel()
 		select {
@@ -101,6 +104,7 @@ func TestHealthTellRestartDoesNotStartTwice(t *testing.T) {
 	// The pointer may have been saved before the terminal row update was lost.
 	s.healthTell().KeepTrainingChat(t.Context(), time.Now().In(s.location(t.Context())).Format("2006-01-02"), SessionRef{MachineID: "server", SessionID: sid}, true)
 	resumed := newServiceOn(t, f, st)
+	newClaimedHealthExt(resumed)
 	setSettings(t, resumed, func(v *Settings) { v.MachineID = "server" })
 	resumed.healthTell().TellRound(t.Context(), st)
 	if got := st.Row(t, r.ID); got.Status != "delivered" || got.SessionID != sid || f.made != 0 || len(f.sentOnce) != 0 || len(f.sentItems[sid]) != 0 {
@@ -136,7 +140,7 @@ func TestHealthTellContinuesTodaysChat(t *testing.T) {
 	s, f, st := healthTellService(t)
 	tellNodeListsStarts(f)
 	ctx := t.Context()
-	setSettings(t, s, func(v *Settings) { v.Timezone = "Asia/Tokyo" })
+	setSettings(t, s, func(v *Settings) { v.Zone = timezone.Named("Asia/Tokyo") })
 	// Two receipt dates straddle Tokyo's midnight while staying in the same UTC date.
 	now := time.Now().UTC()
 	midnight := time.Date(now.Year(), now.Month(), now.Day(), 15, 0, 0, 0, time.UTC)
@@ -246,7 +250,6 @@ func TestHealthTellFailurePushFixedText(t *testing.T) {
 				st.Rows[0].UpdatedAt = time.Now().Add(-healthtell.TellRetryInterval)
 				f.failAssistant = errors.New("definite refusal")
 			case "unknown-start":
-				s.healthMod = nil
 				setModel(t, s, "assistant", ModelBinding{Provider: "launcher.codex"})
 				f.failAssistant = context.DeadlineExceeded
 			}
@@ -330,7 +333,9 @@ func TestHealthTellRepliesPushFixedText(t *testing.T) {
 func TestHealthMainChatFromAppStart(t *testing.T) {
 	s, f, st := healthTellService(t)
 	tellNodeListsStarts(f)
-	setSettings(t, s, func(v *Settings) { v.HealthMainChat = assistantwire.LabOn })
+	setSettings(t, s, func(v *Settings) {
+		v.Features = choicetest.Labs(assistantwire.UILabs{HealthMainChat: assistantwire.LabOn})
+	})
 	create := func() string {
 		t.Helper()
 		w := serve(s, "POST", "/api/v1/assistant/conversations", `{"space":"health","prompt":"How did I sleep?"}`)

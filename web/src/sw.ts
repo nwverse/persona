@@ -5,10 +5,11 @@
 // A persona.keep-shell message fetches and caches the current shell with its first-screen assets.
 // The API is never touched (lib/sw-routes.ts). It also shows what the hub pushes while no page is open (Web Push, #7459,
 // lib/sw-push.ts).
+import { bounded, cachedAsset, fetchAsset, openCache } from "./lib/sw-assets";
 import { clickNotification, type ClickClients } from "./lib/sw-click";
-import { pushedNotification } from "./lib/sw-push";
-import { ASSET_CACHE, ASSET_LIMIT, assetsIn, SHELL_CACHE, SHELL_TIMEOUT_MS, strategy } from "./lib/sw-routes";
-import { dropShellIfMissingAsset, isCacheableAsset, isShell, keepCompleteShell, onKeepShellMessage, shellKeeper, shellResponse, trimAssetCache, verifiedCachedShell } from "./lib/sw-shell";
+import { applyPushBadge, pushedNotification, type WorkerBadgingNavigator } from "./lib/sw-push";
+import { afterPaintIn, ASSET_CACHE, ASSET_LIMIT, assetsIn, SHELL_CACHE, SHELL_TIMEOUT_MS, strategy } from "./lib/sw-routes";
+import { dropShellIfMissingAsset, ensureKeptShell, isCacheableAsset, keepCompleteShell, onKeepShellMessage, pageFirst, restoreShellIfCached, shellKeeper, shellResponse, trimAssetCache, verifiedCachedShell, type CacheLike } from "./lib/sw-shell";
 
 // The tsconfig has the DOM's types, not the worker's: the few this file uses.
 interface ExtendableEvent extends Event {
@@ -20,6 +21,7 @@ interface NotificationEvent extends ExtendableEvent {
   action: string;
 }
 interface FetchEvent extends ExtendableEvent {
+  clientId: string;
   request: Request;
   respondWith(r: Promise<Response>): void;
 }
@@ -28,9 +30,10 @@ interface PushEvent extends ExtendableEvent {
 }
 const worker = self as unknown as {
   location: Location;
+  navigator?: WorkerBadgingNavigator;
   registration: ServiceWorkerRegistration;
   skipWaiting(): Promise<void>;
-  clients: ClickClients & { claim(): Promise<void> };
+  clients: ClickClients & { get(id: string): Promise<{ postMessage(data: string): void } | undefined>; claim(): Promise<void> };
   addEventListener(type: "install" | "activate", f: (e: ExtendableEvent) => void): void;
   addEventListener(type: "notificationclick", f: (e: NotificationEvent) => void): void;
   addEventListener(type: "fetch", f: (e: FetchEvent) => void): void;
@@ -38,38 +41,83 @@ const worker = self as unknown as {
   addEventListener(type: "push", f: (e: PushEvent) => void): void;
 };
 
-// Keeps a fresh shell only after all startup assets it references are cached in ASSET_CACHE.
-async function keepShell(res: Response) {
-  const [shells, assets] = await Promise.all([caches.open(SHELL_CACHE), caches.open(ASSET_CACHE)]);
-  return keepCompleteShell(res, shells, assets, (u) => fetch(u), ASSET_LIMIT, assetsIn);
+// Keep speculative downloads off the first screen. An explicit pre-update request still runs immediately.
+const KEEP_DELAY_MS = 15_000;
+
+// The page's requests for hashed files while they download (asset below), for keepShell to wait on rather than fetch
+// the same file beside the page (lib/sw-shell.ts pageFirst).
+const downloading = new Map<string, Promise<unknown>>();
+let askedAt = 0;
+const pageRequests = { pending: (url: string) => downloading.get(url), lastAsked: () => askedAt };
+
+let isUpdate = false;
+let lastKeptShell: Response | undefined;
+const openShellCache = () => openCache(SHELL_CACHE);
+
+// Startup assets are required. Keep the after-paint files on a best-effort basis for offline visits.
+async function keepShell(res: Response, patience = 0) {
+  const copy = res.clone();
+  const assets = await openCache(ASSET_CACHE);
+  const download = patience > 0 ? pageFirst(assets, patience, fetchAsset, [], pageRequests) : fetchAsset;
+  const ok = await bounded(
+    keepCompleteShell(res, openShellCache, assets, download, ASSET_LIMIT, assetsIn, afterPaintIn),
+    25_000,
+  );
+  if (ok && isUpdate) lastKeptShell = copy;
+  return ok;
 }
 
 // Give the hub the same response budget as a navigation so a stalled fetch cannot block later messages.
-const keepNow = shellKeeper(
-  () => fetch("/", { cache: "no-cache", signal: AbortSignal.timeout(SHELL_TIMEOUT_MS) }),
-  keepShell,
-);
-worker.addEventListener("message", (e) => onKeepShellMessage(e, keepNow));
+const fetchShell = () => fetch("/", { cache: "no-cache", signal: AbortSignal.timeout(SHELL_TIMEOUT_MS) });
+const keepNow = shellKeeper(fetchShell, (r) => keepShell(r, 0));
+const keepDeferred = shellKeeper(fetchShell, (r) => keepShell(r, 2000));
+// Read the current shell after the delay so an old navigation cannot overwrite a newer build.
+let scheduled: Promise<boolean> | undefined;
+function keepLater() {
+  scheduled ??= new Promise<void>((resolve) => setTimeout(resolve, KEEP_DELAY_MS))
+    .then(keepDeferred).finally(() => { scheduled = undefined; });
+  return scheduled;
+}
+worker.addEventListener("message", (e) => {
+  if (e.data === "persona.keep-later") e.waitUntil(keepLater());
+  else onKeepShellMessage(e, keepNow);
+});
 
 // Oldest first: Cache.keys() is in insertion order; never evict assets required by the kept shell.
-async function trim(cache: Cache) {
+async function trim(cache: CacheLike) {
   const keys = await cache.keys();
   if (keys.length <= ASSET_LIMIT) return;
   let keep: Set<string> | undefined;
   try {
-    const saved = await (await caches.open(SHELL_CACHE)).match("/", { ignoreVary: true });
-    if (saved) keep = new Set(assetsIn(await saved.clone().text()));
+    const saved = await (await openCache(SHELL_CACHE)).match("/", { ignoreVary: true });
+    if (saved) {
+      const html = await bounded(saved.clone().text());
+      keep = new Set([...assetsIn(html), ...afterPaintIn(html)]);
+    }
   } catch {
-    // trim without protection if shell cache cannot be read
+    // A cache timeout gives no evidence that the saved shell is disposable.
+    return;
   }
   await trimAssetCache(cache, ASSET_LIMIT, keep);
 }
 
+// Verify after claiming clients that an open stale tab did not delete or overwrite the shell kept during install (#48590).
+async function ensureUpdateShell() {
+  isUpdate = false;
+  const kept = lastKeptShell;
+  lastKeptShell = undefined;
+  try {
+    await ensureKeptShell(openShellCache, kept, keepNow);
+  } catch {
+    // Best effort: never block activation on transient storage or network errors.
+  }
+}
+
 worker.addEventListener("install", (e) => {
+  // Cold first visits defer shell caching to keep-later off the first screen (#48615); deploy updates keep the new shell.
+  isUpdate = Boolean(worker.registration.active || worker.registration.waiting);
   e.waitUntil(
-    fetch("/", { cache: "no-cache" })
-      .then((r) => (isShell(r) ? keepShell(r) : undefined))
-      .catch(() => {})
+    (isUpdate ? keepNow().catch(() => {}) : Promise.resolve())
       .then(() => worker.skipWaiting()),
   );
 });
@@ -77,10 +125,10 @@ worker.addEventListener("install", (e) => {
 worker.addEventListener("activate", (e) => {
   const mine = [SHELL_CACHE, ASSET_CACHE];
   e.waitUntil(
-    caches
-      .keys()
-      .then((names) => Promise.all(names.filter((n) => n.startsWith("persona-") && !mine.includes(n)).map((n) => caches.delete(n))))
-      .then(() => worker.clients.claim()),
+    bounded(caches.keys()
+      .then((names) => Promise.all(names.filter((n) => n.startsWith("persona-") && !mine.includes(n)).map((n) => caches.delete(n))))).catch(() => {})
+      .then(() => worker.clients.claim())
+      .then(() => (isUpdate ? ensureUpdateShell() : undefined)),
   );
 });
 
@@ -90,7 +138,7 @@ worker.addEventListener("fetch", (e) => {
     case "shell":
       return e.respondWith(shell(e));
     case "asset":
-      return e.respondWith(asset(req));
+      return e.respondWith(asset(e));
     case "static":
       return e.respondWith(fresh(req));
     // Pass-through requests, including recovery navigations, keep the browser's normal network and redirect handling.
@@ -134,48 +182,73 @@ async function hasActiveCustomShellCookie(): Promise<boolean> {
   }
 }
 
+async function keepFromNavigation(res: Response) {
+  try {
+    await restoreShellIfCached(openShellCache, await openCache(ASSET_CACHE), res, assetsIn);
+  } catch {
+    // Fall through to the normal delayed refresh.
+  }
+  return keepLater();
+}
+
 // The hub's shell when it answers within SHELL_TIMEOUT_MS (and it's kept for next time); the cached one when it's slow,
 // unreachable or fails; a redirect or 401/403 (an expired sign-in) goes to the browser so it follows it
 // (lib/sw-shell.ts). Without a verified bootable cached shell, whatever the hub does.
 function shell(e: FetchEvent): Promise<Response> {
   return shellResponse({
     fetch: () => fetch(e.request),
-    cached: async () => {
+    cached: () => bounded((async () => {
       if (await hasActiveCustomShellCookie()) return undefined;
-      const [shells, assets] = await Promise.all([caches.open(SHELL_CACHE), caches.open(ASSET_CACHE)]);
+      const [shells, assets] = await Promise.all([openCache(SHELL_CACHE), openCache(ASSET_CACHE)]);
       return verifiedCachedShell(shells, assets, assetsIn);
-    },
-    keep: keepShell,
+    })(), 1200).catch(() => undefined),
+    keep: keepFromNavigation,
     onCustomShell: () => dropBuiltInCaches(),
     waitUntil: (p) => e.waitUntil(p),
     timeoutMs: SHELL_TIMEOUT_MS,
   });
 }
 
-async function asset(req: Request): Promise<Response> {
-  const cache = await caches.open(ASSET_CACHE);
-  // A hashed file is the same whoever asks: keepShell kept it with a plain fetch, the page asks for its module script
-  // with an Origin, and a server answering `Vary: Origin` or `Vary: Cookie` would make that a miss.
-  // Never serve cached /assets/ when a custom web_shell response arrives.
-  const hit = await cache.match(req, { ignoreVary: true });
+async function asset(event: FetchEvent): Promise<Response> {
+  const req = event.request;
+  const hit = await cachedAsset(req);
   if (hit) return hit;
-  const r = await fetch(req);
-  if (isCacheableAsset(r)) await cache.put(req, r.clone()).then(() => trim(cache)).catch(() => {});
-  else if (r.status === 404) {
-    await caches.open(SHELL_CACHE).then((shells) => dropShellIfMissingAsset(shells, new URL(req.url).pathname, assetsIn)).catch(() => {});
-  }
-  return r;
+  const path = new URL(req.url).pathname;
+  askedAt = Date.now();
+  const notify = event.clientId && /\.(js|css)$/.test(path) ? () => {
+    void worker.clients.get(event.clientId).then((client) => client?.postMessage("persona.boot-bytes")).catch(() => {});
+  } : undefined;
+  const got = fetchAsset(req, notify);
+  // Clone before respondWith consumes the body. A blocked write or trim never holds up the page.
+  const settled = got.then(async (r) => {
+    if (isCacheableAsset(r)) {
+      const copy = r.clone();
+      const cache = await openCache(ASSET_CACHE);
+      await cache.put(req, copy);
+      await trim(cache);
+    } else if (r.status === 404) {
+      await dropShellIfMissingAsset(await openCache(SHELL_CACHE), path, assetsIn);
+    }
+  }).catch(() => {}).finally(() => {
+    if (downloading.get(path) === settled) downloading.delete(path);
+  });
+  downloading.set(path, settled);
+  event.waitUntil(settled);
+  return got.catch(async () => (await cachedAsset(req)) ?? Response.error());
 }
 
 // The icons and the manifest: the hub's, kept with the shell; the kept copy when the hub can't be reached.
 async function fresh(req: Request): Promise<Response> {
-  const cache = await caches.open(SHELL_CACHE);
   try {
-    const r = await fetch(req);
-    if (isCacheableAsset(r)) await cache.put(req, r.clone()).catch(() => {});
+    const r = await fetchAsset(req);
+    if (isCacheableAsset(r)) {
+      const cache = await openCache(SHELL_CACHE).catch(() => undefined);
+      await cache?.put(req, r.clone()).catch(() => {});
+    }
     return r;
   } catch {
-    return (await cache.match(req, { ignoreVary: true })) ?? Response.error();
+    const cache = await openCache(SHELL_CACHE).catch(() => undefined);
+    return (await cache?.match(req, { ignoreVary: true }).catch(() => undefined)) ?? Response.error();
   }
 }
 
@@ -198,5 +271,10 @@ worker.addEventListener("push", (e) => {
     raw = undefined; // not JSON: still a notification, the app's name
   }
   const n = pushedNotification(raw, worker.registration.scope);
-  e.waitUntil(worker.registration.showNotification(n.title, n.options));
+  e.waitUntil(
+    Promise.all([
+      worker.registration.showNotification(n.title, n.options),
+      applyPushBadge(raw, worker.navigator, worker.clients).catch(() => false),
+    ]),
+  );
 });

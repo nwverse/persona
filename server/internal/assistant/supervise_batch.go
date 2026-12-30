@@ -3,14 +3,12 @@ package assistant
 import (
 	"context"
 	"encoding/json"
-	"errors"
-	"slices"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/assistant/settings"
 )
 
-const maxSupervisionBatchMinutes = 1440
+const maxSupervisionBatchMinutes = settings.MaxSupervisionBatchMinutes
 
 // syncBatchInterval releases optional deadlines when batching is switched off. The next routing pass applies the
 // ordinary recipient cooldown instead; a disabled hour-long batch must not survive as a routine cooldown. b.mu is held.
@@ -25,11 +23,8 @@ func (b *superviseBook) syncBatchInterval(interval time.Duration) {
 	b.batchInterval = interval
 }
 
-// superviseRoutineCooldown is how long notices for a conversation wait after a supervision message went to it, so that
-// several tasks' progress, no-progress and routine signals arriving one after another make one wake, not one each
-// (#11614). Every wake re-reads the supervisor's whole context, which is what costs. Work handed back and decisions
-// (custodyClass: Return and Decision) never wait for it and take the held notices with
-// them (#22427).
+// Coalesce routine notices for the same conversation (#11614). Decisions
+// and returns take the held notices with them immediately (#22427).
 var superviseRoutineCooldown = 10 * time.Minute
 
 // routineCooldown is p's cooldown, or superviseRoutineCooldown bounded by five times the shortest spacing: the hub's
@@ -57,10 +52,7 @@ func (s *Service) toldRecipient(to string, now time.Time) {
 // supervisionBatchMinutesOf is the additional per-recipient routine batching interval. Zero keeps the legacy shared
 // gather and spacing exactly as they were. Invalid saved values fail back to that behavior.
 func supervisionBatchMinutesOf(v Settings) int {
-	if v.SupervisionBatchMinutes == nil || *v.SupervisionBatchMinutes < 0 || *v.SupervisionBatchMinutes > maxSupervisionBatchMinutes {
-		return 0
-	}
-	return *v.SupervisionBatchMinutes
+	return settings.SupervisionBatchMinutesOf(v.SupervisionBatchMinutes)
 }
 
 // digestWaitWithBatch is digestWait while optional batching is off. With it on, recipient batch deadlines replace the
@@ -72,30 +64,10 @@ func digestWaitWithBatch(now, last time.Time, pending []superviseSignal, p super
 
 func digestWaitWithBatchEnabled(now, last time.Time, pending []superviseSignal, p superviseTimings, batch time.Duration,
 	digestEnabled bool) (time.Duration, bool) {
-	if batch <= 0 {
-		return digestWaitWithUrgency(now, last, pending, p, digestEnabled)
+	if batch > 0 {
+		last = time.Time{} // per-recipient deadlines replace the shared cooldown
 	}
-	var due time.Time
-	for _, g := range pending {
-		at := superviseGatherAt(g, p.gather)
-		if due := g.hold.Due(g.NotBefore); due.After(at) {
-			at = due
-		}
-		atOnce := g.immediate()
-		if digestEnabled {
-			atOnce = g.digestAtOnce()
-		}
-		if batch > 0 && !atOnce && g.batchUntil.After(at) {
-			at = g.batchUntil
-		}
-		if due.IsZero() || at.Before(due) {
-			due = at
-		}
-	}
-	if due.IsZero() {
-		return 0, false
-	}
-	return max(0, due.Sub(now)), true
+	return digestWaitWithUrgency(now, last, pending, p, digestEnabled)
 }
 
 // supervisionBatchDeferred reports whether g stays pending while another recipient or an immediate signal is delivered.
@@ -108,98 +80,10 @@ func supervisionBatchDeferred(g superviseSignal, now time.Time, digestEnabled bo
 	return !atOnce && g.batchUntil.After(now.Add(time.Second))
 }
 
-// gateDigestBatches holds routine groups until their own recipient's deadline: with a batch interval, that interval
-// after the first routine signal; without one, the routine cooldown after the last supervision message that went to
-// the recipient (none recently: no wait). An immediate group also releases that recipient's previously held routine
-// signals, so a mixed digest is delivered whole. Returned groups still use the existing deliverDigest path, including
-// its busy-recipient relay queue.
-// gateDigestBatches is the legacy entry used by the existing focused tests and by callers that do not carry the new
-// policy. Production sends through gateDigestBatchesForPolicy.
+// Legacy callers share one recipient deadline. Both policies use the
+// same release path, including the per-key checkpoint and retry guards.
 func (s *Service) gateDigestBatches(order []string, groups map[string][]superviseSignal, now time.Time, interval, cooldown time.Duration) []string {
-	return s.gateDigestBatchesLegacy(order, groups, now, interval, cooldown)
-}
-
-func (s *Service) gateDigestBatchesLegacy(order []string, groups map[string][]superviseSignal, now time.Time, interval, cooldown time.Duration) []string {
-	if interval <= 0 && cooldown <= 0 {
-		return order
-	}
-	out := make([]string, 0, len(order))
-	for _, to := range order {
-		list := groups[to]
-		immediate := slices.ContainsFunc(list, superviseSignal.immediate)
-		b := &s.supervise
-		b.mu.Lock()
-		deadline, told := b.batch[to], b.told[to]
-		b.mu.Unlock()
-		if !immediate {
-			if deadline.IsZero() && interval <= 0 && !told.IsZero() {
-				deadline = told.Add(cooldown)
-			}
-			if deadline.IsZero() && interval > 0 {
-				anchor := now
-				for _, g := range list {
-					if !g.At.IsZero() && g.At.Before(anchor) {
-						anchor = g.At
-					}
-				}
-				deadline = anchor.Add(interval)
-			}
-			if deadline.After(now.Add(time.Second)) {
-				s.holdDigestBatch(to, deadline, list)
-				delete(groups, to)
-				continue
-			}
-		}
-		groups[to] = s.releaseDigestBatch(to, list)
-		out = append(out, to)
-	}
-	return out
-}
-
-// holdDigestBatch returns an unaccepted group to pending with one recipient deadline. A newer copy queued meanwhile
-// stays newer and inherits the same deadline; neither copy is marked sent.
-func (s *Service) holdDigestBatch(to string, deadline time.Time, list []superviseSignal) {
-	b := &s.supervise
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	b.init()
-	if b.batch == nil {
-		b.batch = map[string]time.Time{}
-	}
-	b.batch[to] = deadline
-	for _, g := range list {
-		if b.sent[g.id()] == g.Key {
-			delete(b.sent, g.id())
-		}
-		if cur, ok := b.pending[g.id()]; ok {
-			g = cur
-		}
-		g.batchTo, g.batchUntil = to, deadline
-		b.pending[g.id()] = g
-	}
-}
-
-// releaseDigestBatch takes every held signal for to, merges newer copies queued while this digest was being built,
-// clears its batch clock and reserves the released signals in the existing early sent cache.
-func (s *Service) releaseDigestBatch(to string, current []superviseSignal) []superviseSignal {
-	b := &s.supervise
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	var held []superviseSignal
-	for id, g := range b.pending {
-		if g.batchTo != to {
-			continue
-		}
-		held = append(held, g)
-		delete(b.pending, id)
-	}
-	delete(b.batch, to)
-	out := mergeSignals(current, held)
-	for i := range out {
-		out[i].batchTo, out[i].batchUntil = "", time.Time{}
-		b.sent[out[i].id()] = out[i].Key
-	}
-	return out
+	return s.gateDigestBatchesForPolicy(context.Background(), order, groups, now, supervisionDigestPolicy{Batch: interval}, cooldown)
 }
 
 // rescheduleSupervision makes a settings write take effect without waiting for an old timer. Existing nonzero batch
@@ -225,29 +109,17 @@ func (s *Service) schedulePendingSupervision() {
 }
 
 func (s *Service) setSupervisionBatchMinutes(ctx context.Context, raw json.RawMessage) (*ownChange, error) {
-	var input *int
-	if err := json.Unmarshal(raw, &input); err != nil || input == nil || *input < 0 || *input > maxSupervisionBatchMinutes {
-		return nil, i18n.Err("assistant-settings_tool.bad_supervision_batch_minutes")
-	}
-	value := *input
 	before := supervisionBatchMinutesOf(s.settings(ctx))
-	if value == before {
-		return &ownChange{summary: i18n.T(s.lang(ctx), "assistant-settings_tool.supervision_batch_minutes_unchanged")}, nil
+	prepared, err := settings.PrepareSupervisionBatchMinutes[Settings](raw, before, s.lang(ctx),
+		func() bool { return s.store() != nil }, s.updatePreparedSetting, s.settingsChanged,
+		func(context.Context) { s.rescheduleSupervision() },
+		func(v Settings) any { return v.SupervisionBatchMinutes },
+		func(v *Settings, value int) error {
+			v.SupervisionBatchMinutes = &value
+			return nil
+		})
+	if err != nil {
+		return nil, err
 	}
-	if s.store() == nil {
-		return nil, errors.New("no database on this hub")
-	}
-	savedMsg := i18n.T(s.lang(ctx), "assistant-settings_tool.supervision_batch_minutes_saved", i18n.Args{"value": value})
-	return &ownChange{cardText: func(l i18n.Lang) string {
-		return i18n.T(l, "assistant-settings_tool.change_supervision_batch_minutes", i18n.Args{"before": before, "after": value})
-	}, apply: func(ctx context.Context) (string, error) {
-		if _, err := s.updateSettings(ctx, func(v *Settings) error { v.SupervisionBatchMinutes = &value; return nil }); err != nil {
-			return "", err
-		}
-		s.settingsChanged(ctx)
-		s.rescheduleSupervision()
-		return savedMsg, nil
-	}, reversible: s.settingsReversible(ctx, before, value, func(v Settings) any { return v.SupervisionBatchMinutes },
-		func(v *Settings) error { v.SupervisionBatchMinutes = &value; return nil }, savedMsg,
-		func(context.Context) { s.rescheduleSupervision() })}, nil
+	return s.preparedOwnChange(ctx, prepared), nil
 }

@@ -56,3 +56,46 @@ func TestAskTextShowsBodyAndAnswersByQuestion(t *testing.T) {
 		t.Fatalf("channel reply did not resolve the question by its headline: %+v", answer)
 	}
 }
+
+// What an ask still waits for is said again as it was asked: a question of several, the one it is at now.
+func TestStillAsks(t *testing.T) {
+	questions := []proto.Question{{Question: "Which day?"}, {Question: "Which hour?", Options: []proto.QuestionOption{{Label: "Nine"}}}}
+	several := NewAsk("chat", proto.Interaction{Kind: proto.IxQuestion, SessionTitle: "Trip", Questions: questions}, time.Now())
+	if _, done, _ := ReadAnswer(i18n.En, several, "Monday"); done || several.Step != 1 {
+		t.Fatalf("one answer of two: done %v, step %d", done, several.Step)
+	}
+	if got := StillAsks(i18n.En, several); !strings.HasPrefix(got, "[Trip] ") || !strings.Contains(got, "Which hour?\n1. Nine") || strings.Contains(got, "Which day?") {
+		t.Errorf("at its second question: %q", got)
+	}
+	kept := &Ask{Kind: proto.IxPermission, Title: "Trip"}
+	if got := StillAsks(i18n.En, kept); got != "[Trip] " {
+		t.Errorf("kept from before its text was: %q", got)
+	}
+	if kept.Text = "[Trip] Wants to run: ls"; StillAsks(i18n.En, kept) != kept.Text {
+		t.Errorf("a permission: %q", StillAsks(i18n.En, kept))
+	}
+	if got := StillAsks(i18n.En, &Ask{Kind: proto.IxPlan}); got != "" {
+		t.Errorf("nothing is known of it: %q", got)
+	}
+}
+
+// A card Orca alone takes the answer to is told in a channel to read: what it asks with its choices, and where to
+// answer it, never how to reply.
+func TestAskTextOfACardToRead(t *testing.T) {
+	where := i18n.T(i18n.En, "card-answer_in.orca")
+	for _, tc := range []struct {
+		ix   proto.Interaction
+		want string
+	}{
+		{proto.Interaction{Kind: proto.IxQuestion, Questions: []proto.Question{{Question: "Which branch?",
+			Options: []proto.QuestionOption{{Label: "main", Description: "the default"}, {Label: "release"}}}}}, "Which branch?\n• main — the default\n• release"},
+		{proto.Interaction{Kind: proto.IxPermission, ToolName: "Bash", Summary: "rm -rf build"}, "Bash\nrm -rf build"},
+		{proto.Interaction{Kind: proto.IxPlan, Plan: "1. Read it"}, "1. Read it"},
+	} {
+		tc.ix.TerminalOnly, tc.ix.AnswerIn = true, proto.AnswerAppOrca
+		text, answerable := AskText(i18n.En, tc.ix, NewAsk("examplechat", tc.ix, time.Now()))
+		if answerable || text != tc.want+"\n\n"+where {
+			t.Errorf("%s: %v %q, want %q and where to answer", tc.ix.Kind, answerable, text, tc.want)
+		}
+	}
+}

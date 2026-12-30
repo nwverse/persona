@@ -694,6 +694,8 @@ export class HubRouteController {
 
   stop(): void {
     this.stopped = true;
+    this.activeFailurePending = false;
+    this.networkRecheckPending = false;
     this.cancelTimer();
     this.inFlight?.abort();
   }
@@ -702,6 +704,8 @@ export class HubRouteController {
     if (this.current.url.href === next.url.href) return;
     this.current = next;
     this.previousChallenge = undefined;
+    this.activeFailurePending = false;
+    this.lastFailoverAt = -Infinity;
     this.inFlight?.abort();
     this.syncTimer();
   }
@@ -718,7 +722,7 @@ export class HubRouteController {
     if (this.stopped || this.candidates.length <= 1) return;
     this.recheckTimer = this.setTimer(() => {
       this.recheckTimer = undefined;
-      void this.recheckPreferred().finally(() => {
+      void this.recheckPreferred().catch(() => undefined).finally(() => {
         if (this.recheckTimer === undefined) this.syncTimer();
       });
     }, this.recheckMs);
@@ -730,6 +734,7 @@ export class HubRouteController {
     this.network = network;
     this.networkRecheckPending = true;
     this.previousChallenge = undefined;
+    this.lastFailoverAt = -Infinity;
     this.inFlight?.abort();
   }
 
@@ -751,6 +756,7 @@ export class HubRouteController {
       return undefined;
     }
     if (this.inFlight) return undefined;
+    const networkRecheck = this.networkRecheckPending;
     this.networkRecheckPending = false;
     const network = this.network;
     const ac = new AbortController();
@@ -760,10 +766,18 @@ export class HubRouteController {
       const tried = await Promise.all(ordered.map(candidate => measureCandidate(candidate, this.inspect, ac.signal, this.now)));
       this.updateNetwork();
       if (ac.signal.aborted || !this.canRecheck()) {
+        if (networkRecheck && !this.stopped && this.network === network && !this.canRecheck()) {
+          this.networkRecheckPending = true;
+        }
         this.previousChallenge = undefined;
         return undefined;
       }
-      if (this.activeFailurePending) return undefined;
+      if (this.activeFailurePending) {
+        if (networkRecheck && !this.stopped && this.network === network) {
+          this.networkRecheckPending = true;
+        }
+        return undefined;
+      }
       const active = tried.find(sample => sample.candidate.hub.url.href === this.current.url.href);
       if (!active) return undefined;
       this.preferences.record(network, tried);
@@ -789,7 +803,7 @@ export class HubRouteController {
       this.previousChallenge = undefined;
       return await this.switchTo(challenger, ac, activeFailed ? "failure" : "latency");
     } finally {
-      this.finishProbes();
+      this.finishProbes(ac);
     }
   }
 
@@ -830,22 +844,38 @@ export class HubRouteController {
       return await this.switchTo(result.winner, ac, "failure");
     } finally {
       ac.abort();
-      this.finishProbes();
+      this.finishProbes(ac);
     }
   }
 
-  private finishProbes(): void {
-    this.inFlight = undefined;
-    if (!this.activeFailurePending) return;
-    this.activeFailurePending = false;
-    void this.handleActiveFailure();
+  private finishProbes(ac: AbortController): void {
+    if (this.inFlight === ac) this.inFlight = undefined;
+    if (this.stopped || this.inFlight) return;
+    if (this.activeFailurePending) {
+      this.activeFailurePending = false;
+      void this.handleActiveFailure().catch(() => undefined);
+      return;
+    }
+    if (this.networkRecheckPending && this.canRecheck()) {
+      this.syncTimer();
+      void this.recheckPreferred().catch(() => undefined);
+    }
   }
 
   private async switchTo(
     target: RouteCandidate, ac: AbortController, reason: "latency" | "failure",
   ): Promise<RouteCandidate | undefined> {
-    if (!await this.onReroute(target, ac.signal, reason) || ac.signal.aborted) return undefined;
+    let ok: boolean;
+    try {
+      ok = await this.onReroute(target, ac.signal, reason);
+    } catch {
+      return undefined;
+    }
+    if (!ok || ac.signal.aborted) return undefined;
     this.current = target.hub;
+    this.previousChallenge = undefined;
+    this.activeFailurePending = false;
+    if (reason === "latency") this.lastFailoverAt = -Infinity;
     this.updateNetwork();
     if (!ac.signal.aborted) this.preferences.prefer(this.network, target);
     this.syncTimer();

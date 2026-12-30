@@ -20,7 +20,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/extension"
-	"github.com/nwverse/persona/server/internal/hub/setuproutestest"
+	"github.com/nwverse/persona/server/internal/hub/routeowner/setuproutestest"
 )
 
 // Tests use an in-process assistant and never wait for tools without one.
@@ -67,7 +67,7 @@ func TestSetupRoutesThroughHub(t *testing.T) {
 	answer := addTestDeviceToken(t, tokens, "device-answer", "", roleAnswer)
 	store := &platformtest.MemStore{}
 	extensionToken := fakeExtOf(h).issue("setup-test", "Setup Test", extension.HubScopes)
-	connectAssistant(t, h, store)
+	connectAssistant(t, h, setuproutestest.RevisionStore{MemStore: store})
 	srv := httptest.NewServer(h.routes())
 	t.Cleanup(srv.Close)
 	setuproutestest.CheckRoutes(t, setuproutestest.Fixture{
@@ -109,7 +109,7 @@ func dialAssistantWithModulesOff(t *testing.T, h *Hub, url string, schedule bool
 	}
 	bh := assistant.NewBusHub(o)
 	mgr, _ := managerDBOf(t, h) // taken now: a call of the assistant's that outlives the test never falls back to h.store
-	svc := assistant.New(assistant.Options{Hub: bh, Logf: o.Logf, Devices: o.Devices, Store: func() assistant.Store {
+	svc := assistant.New(assistant.Options{Hub: bh, PrepareOutbound: fakeExtOf(h).prepareOutbound, Logf: o.Logf, Devices: o.Devices, Store: func() assistant.Store {
 		switch {
 		case store != nil:
 			return store

@@ -7,8 +7,9 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/modelretry"
-	"github.com/nwverse/persona/server/internal/node/steerrest"
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/textfmt"
 )
 
 type assistantExitError struct {
@@ -32,52 +33,29 @@ func (n *Node) clearAssistantExitError(id string) {
 
 // recordAssistantExitError retains a redacted turn error when an assistant subprocess dies unexpectedly mid-turn
 // before finishing its result, so the chat shows why the turn stopped instead of collapsing to "No response returned".
-func (n *Node) recordAssistantExitError(id string, p *assistantProc, waitErr error) {
+func (n *Node) recordAssistantExitError(id string, p *nodeassistant.Process, waitErr error) {
 	if n == nil || p == nil || id == "" {
 		return
 	}
-	if p.stderrDone != nil {
-		select {
-		case <-p.stderrDone:
-		case <-time.After(200 * time.Millisecond):
-		}
-	}
-	p.mu.Lock()
-	wasBusy := p.busy
-	turnErr, turnKind := p.turnError, p.turnErrorKind
-	unreadErr := p.unreadErr
-	stopReason := p.stopReason
-	interrupted := p.turnInterrupted
-	tail := append([]string(nil), p.stderrTail...)
-	p.mu.Unlock()
+	p.WaitStderr(200 * time.Millisecond)
+	last := p.LastState()
 
 	var text, kind string
 	switch {
-	case !wasBusy && turnErr != "" && p.cacheWarmTripped():
+	case !last.Busy && last.TurnErr.Text != "" && p.CacheWarmTripped():
 		// The result may have no corresponding transcript entry after the wedged proxy's CLI is recycled.
-		text, kind = turnErr, turnKind
-	case !wasBusy || turnErr != "" || unreadErr == nil && (p.stopped.Load() || stopReason != "" || interrupted):
+		text, kind = last.TurnErr.Text, string(last.TurnErr.Kind)
+	case !last.Busy || last.TurnErr.Text != "" || last.Unread == nil && (p.Stopped() || last.StopReason != "" || last.Interrupted):
 		return
-	case unreadErr != nil:
-		text = "Assistant process stopped: unreadable output (" + redactCheck(unreadErr.Error()) + ")"
-		kind = proto.TurnErrorUser
-	case len(tail) > 0:
-		rawTail := redactCheck(strings.Join(tail, " | "))
-		text = "Assistant process exited unexpectedly: " + rawTail
-		if assistantwire.UserTurnErrorText(rawTail) {
-			kind = proto.TurnErrorUser
-		}
-	case waitErr != nil:
-		text = "Assistant process exited unexpectedly (" + redactCheck(waitErr.Error()) + ")"
 	default:
-		text = "Assistant process exited unexpectedly before replying"
+		text, kind = nodeassistant.ExitFailure(last.Unread, last.Stderr, waitErr, redactCheck)
 	}
 	n.rememberAssistantExitError(id, text, kind, nil)
 }
 
 // retiring is the still-registered process whose result is being preserved before it stops.
-func (n *Node) rememberAssistantExitError(id, text, kind string, retiring *assistantProc) {
-	text = clipText(strings.TrimSpace(text), 400)
+func (n *Node) rememberAssistantExitError(id, text, kind string, retiring *nodeassistant.Process) {
+	text = textfmt.ClipText(strings.TrimSpace(text), 400)
 	if text == "" {
 		return
 	}
@@ -87,7 +65,7 @@ func (n *Node) rememberAssistantExitError(id, text, kind string, retiring *assis
 	if path := n.transcriptPath(id); path != "" {
 		if st, err := os.Stat(path); err == nil {
 			m := n.meta(path, st)
-			rev, lastText = st.Size(), snippet(assistantAnswer(m))
+			rev, lastText = st.Size(), snippet(nodeassistant.AnswerText(m.answer, m.lastText))
 		}
 	}
 
@@ -121,6 +99,16 @@ func (n *Node) rememberAssistantExitError(id, text, kind string, retiring *assis
 		delete(n.exitErrors, oldestID)
 	}
 	n.mu.Unlock()
+	if retiring == nil && n.peer != nil && !n.botmuxPending() && n.canPublishSessionList() {
+		n.sent.SendExit(n.peer, func() []proto.Session {
+			n.mu.Lock()
+			defer n.mu.Unlock()
+			if n.sessionProbeAt.IsZero() || n.exitErrors[id].text != text || n.processes.Session(id) != nil || n.recoveryReg().Lookup(id) != nil {
+				return nil
+			}
+			return n.sessionProbeList
+		}, id, text, kind)
+	}
 }
 
 func (n *Node) decorateAssistantExitError(s *proto.Session) {
@@ -158,29 +146,4 @@ func classifyTaskTurnFailure(s *proto.Session) {
 	if text != "" && (s.TurnErrorKind == proto.TurnErrorTransient || s.TurnErrorKind == "" && modelretry.Temporary(text)) {
 		s.TurnError, s.TurnErrorKind = text, proto.TurnErrorUser
 	}
-}
-
-// claudeTurnFailure is how a Claude assistant turn failed, read off its stream-json result (#4669): its text (secrets,
-// URLs and addresses taken out) and kind, "" when it did not fail. It failed when the result is flagged is_error with
-// words in it, or when its whole answer is a model-service error line (assistantwire.ErrorOnlyText: "Invalid API key ·
-// Fix external API key" can come as an ordinary result). An interrupt the user asked for is no failure, nor is an
-// is_error result with no words (nothing to say what went wrong). kinds is what the transcript said of the turn
-// (claudeResultKinds); its kind wins, else an auth, image-limit or context-overflow error is the user's to fix
-// (TurnErrorUser, no automatic Continue or retry; #13045, #24951).
-func claudeTurnFailure(isError bool, result string, kinds []string) (text, kind string) {
-	r := strings.TrimSpace(result)
-	if r == "" || steerrest.InterruptedResult(r) {
-		return "", ""
-	}
-	if !isError && !assistantwire.ErrorOnlyText(r) {
-		return "", ""
-	}
-	text = clipText(redactCheck(r), 400)
-	if len(kinds) > 0 && kinds[0] != "" {
-		return text, kinds[0]
-	}
-	if assistantwire.UserTurnErrorText(r) {
-		return text, proto.TurnErrorUser
-	}
-	return text, ""
 }

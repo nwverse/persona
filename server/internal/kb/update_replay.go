@@ -29,6 +29,8 @@ const opReplayDir = "replay"
 const (
 	opReplayVersionWithBindings = 2
 	opReplayVersion             = 3
+	// Only a pending redirect needs a reader that understands AppendSlug.
+	opReplayPendingRedirect = 4
 )
 const replayLogMarker = " <!-- kb-op:"
 
@@ -47,6 +49,8 @@ type opReplayEntry struct {
 type replayProjectTarget struct {
 	Slug               string       `json:"slug"`
 	MustExist          bool         `json:"must_exist,omitempty"`
+	CreateOnly         bool         `json:"create_only,omitempty"`
+	AppendSlug         string       `json:"append_slug,omitempty"`
 	Parent             *string      `json:"parent,omitempty"`
 	MilestoneID        string       `json:"milestone_id,omitempty"`
 	RemovedMilestoneID string       `json:"removed_milestone_id,omitempty"`
@@ -70,6 +74,123 @@ var opReplayErrorCodes = map[string]error{
 	"identity_missing":       ErrPersonIdentityMissing,
 	"identity_unavailable":   ErrPersonIdentityUnavailable,
 	"identity_conflict":      ErrHandleConflictsExistingPerson,
+	"project_exists":         ErrProjectExists,
+	"kb_op_id_reused":        ErrReplayPayloadConflict,
+}
+
+const (
+	createMarkerNone = iota
+	createMarkerMatched
+	createMarkerPayloadConflict
+)
+
+func markProjectCreateOp(fields map[string]json.RawMessage, opID, payloadSum string) error {
+	if opID == "" {
+		return ErrProjectCreateOpIDRequired
+	}
+	operations, err := replayMetadataOperations(fields)
+	if err != nil {
+		return err
+	}
+	opSum := opIDReceiptSum(opID)
+	operations[opSum+":"+replayPrimary] = true
+	if payloadSum != "" {
+		operations[opSum+":create:"+payloadSum] = true
+	}
+	fields[replayMetadataKey], _ = json.Marshal(operations)
+	return nil
+}
+
+func matchProjectCreateMarker(fields map[string]json.RawMessage, opID, payloadSum string, requirePayload bool) (int, error) {
+	if opID == "" || fields[replayMetadataKey] == nil {
+		return createMarkerNone, nil
+	}
+	operations, err := replayMetadataOperations(fields)
+	if err != nil {
+		return createMarkerNone, err
+	}
+	opSum := opIDReceiptSum(opID)
+	createPrefix := opSum + ":create:"
+	createKey := createPrefix + payloadSum
+	hasCreateKey := false
+	for key, ok := range operations {
+		if !ok {
+			continue
+		}
+		if strings.HasPrefix(key, createPrefix) {
+			hasCreateKey = true
+			if key != createKey {
+				return createMarkerPayloadConflict, nil
+			}
+		}
+	}
+	if hasCreateKey {
+		return createMarkerMatched, nil
+	}
+	if operations[opSum+":"+replayPrimary] || operations[opSum] {
+		if requirePayload {
+			return createMarkerPayloadConflict, nil
+		}
+		return createMarkerMatched, nil
+	}
+	return createMarkerNone, nil
+}
+
+func (e *Engine) hasProjectCreateMarker(slug, opID string) (bool, error) {
+	if slug == "" || SafeID(slug) != slug || opID == "" {
+		return false, nil
+	}
+	var fields map[string]json.RawMessage
+	found, err := readRegularJSONStrict(e.Store.entityPath(KindProject, slug), &fields)
+	if err != nil || !found || fields[replayMetadataKey] == nil {
+		return false, err
+	}
+	operations, err := replayMetadataOperations(fields)
+	if err != nil {
+		return false, err
+	}
+	prefix := opIDReceiptSum(opID) + ":create:"
+	for key, ok := range operations {
+		if ok && strings.HasPrefix(key, prefix) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func (e *Engine) checkProjectCreateTarget(id, opID, payload string) (bool, error) {
+	var fields map[string]json.RawMessage
+	found, err := readRegularJSONStrict(e.Store.entityPath(KindProject, id), &fields)
+	if err != nil {
+		return false, err
+	}
+	if !found {
+		return false, nil
+	}
+	match, err := matchProjectCreateMarker(fields, opID, payload, true)
+	if err != nil {
+		return false, err
+	}
+	switch match {
+	case createMarkerMatched:
+		return true, nil
+	case createMarkerPayloadConflict:
+		return false, ErrReplayPayloadConflict
+	default:
+		return false, projectExistsErrorFromFields(id, fields)
+	}
+}
+
+func (e *Engine) replayProjectExistsError(receipt opReplayEntry) error {
+	slug := receipt.Result
+	if slug == "" && receipt.ProjectTarget != nil {
+		slug = receipt.ProjectTarget.Slug
+	}
+	name := slug
+	if p, ok := e.Store.Project(slug); ok && strings.TrimSpace(p.Name) != "" {
+		name = p.Name
+	}
+	return &ProjectExistsError{slug: slug, name: name}
 }
 
 type opReplayError struct {
@@ -138,23 +259,48 @@ func withoutReplayLogMarker(line string) string {
 	return line[:index] + line[len(content):]
 }
 
-func appendKeyedProjectLog(path, header, timestamp, record string) (bool, error) {
+// Pending operations may already have written the old body before an upgrade.
+// Match either exact record during replay and merge recovery, but only write current.
+type projectLogRecord struct {
+	current, legacy string
+}
+
+func keyedProjectLogRecord(source, line, opID string) projectLogRecord {
+	prefix := logSep + oneLine(source) + logSep
+	suffix := replayLogMarker + opIDReceiptSum(opID) + " -->"
+	return projectLogRecord{
+		current: prefix + sanitizeLogBody(source, line) + suffix,
+		legacy:  prefix + oneLine(line) + suffix,
+	}
+}
+
+func hasKeyedProjectLog(raw []byte, record projectLogRecord) bool {
+	for line := range bytes.SplitSeq(raw, []byte{'\n'}) {
+		if len(line) <= 18 || !bytes.HasPrefix(line, []byte("- ")) {
+			continue
+		}
+		tail := bytes.TrimSuffix(line[18:], []byte{'\r'})
+		if string(tail) == record.current || string(tail) == record.legacy {
+			return true
+		}
+	}
+	return false
+}
+
+func appendKeyedProjectLog(path, header, timestamp string, record projectLogRecord) (bool, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return false, err
 	}
-	tail := []byte(record)
-	for line := range bytes.SplitSeq(raw, []byte{'\n'}) {
-		if len(line) > 18 && bytes.HasPrefix(line, []byte("- ")) && bytes.Equal(bytes.TrimSuffix(line[18:], []byte{'\r'}), tail) {
-			return false, nil
-		}
+	if hasKeyedProjectLog(raw, record) {
+		return false, nil
 	}
 	if len(raw) == 0 {
 		raw = []byte(header)
 	} else if raw[len(raw)-1] != '\n' {
 		raw = append(raw, '\n')
 	}
-	raw = append(raw, "- "+timestamp+record+"\n"...)
+	raw = append(raw, "- "+timestamp+record.current+"\n"...)
 	return true, archiveWrite(path, raw)
 }
 
@@ -205,6 +351,10 @@ func replayEmptyLists(out []string, path string, value reflect.Value) []string {
 }
 
 func (e *Engine) replayUserUpdate(kind, id string, update UserUpdate) (string, error) {
+	projectCreate := kind == KindProject && update.createsEntity()
+	if projectCreate && !projectCreateOpIDValid(update.OpID) {
+		return "", ErrProjectCreateOpIDRequired
+	}
 	payload, err := replayPayload(kind, id, update)
 	if err != nil {
 		return "", err
@@ -230,51 +380,172 @@ func (e *Engine) replayUserUpdate(kind, id string, update UserUpdate) (string, e
 		if receipt.Version == 0 {
 			return "", errReplayLegacyReceipt
 		}
-		if receipt.Version != opReplayVersion && receipt.Version != opReplayVersionWithBindings {
+		switch receipt.Version {
+		case opReplayVersion, opReplayVersionWithBindings:
+		case opReplayPendingRedirect:
+			if receipt.Completed || receipt.ProjectTarget == nil || receipt.ProjectTarget.AppendSlug == "" {
+				return "", ErrReplayCorruptReceipt
+			}
+		default:
 			return "", ErrReplayCorruptReceipt
 		}
 		if receipt.Payload != payload {
 			return "", ErrReplayPayloadConflict
 		}
 		if receipt.Completed {
+			if receipt.ErrorCode == "project_exists" {
+				return "", e.replayProjectExistsError(receipt)
+			}
 			return receipt.Result, receipt.replayError()
 		}
 		if !receipt.hasReplayBindings(kind, update) {
 			return "", ErrReplayCorruptReceipt
 		}
-	} else {
-		receipt.Version, receipt.Payload = opReplayVersion, payload
-		if kind == KindProject {
-			receipt.ProjectTarget, updateErr = e.bindReplayProject(id, update)
-		} else {
-			receipt.ProjectLinks = e.bindReplayProjectLinks(update)
+		if kind == KindProject && update.Create != nil && !*update.Create && !receipt.ProjectTarget.MustExist {
+			return "", ErrReplayCorruptReceipt
 		}
-		if updateErr == nil {
+		if projectCreate {
+			if !receipt.ProjectTarget.CreateOnly || receipt.ProjectTarget.MustExist || receipt.ProjectTarget.Slug != id {
+				return "", ErrReplayCorruptReceipt
+			}
+			if err := validateEntityInit(kind, id, update); err != nil {
+				return "", err
+			}
+		}
+		// Upgrade a prior writer's pending redirect before attempting any
+		// further work. Older readers ignore AppendSlug on version 3.
+		if kind == KindProject && receipt.ProjectTarget.AppendSlug != "" && receipt.Version != opReplayPendingRedirect {
+			receipt.Version = opReplayPendingRedirect
+			if err := saveOpReplay(path, receipt); err != nil {
+				return "", fmt.Errorf("upgrade pending project log destination: %w", err)
+			}
+		}
+	} else {
+		if projectCreate {
+			if err := validateEntityInit(kind, id, update); err != nil {
+				return "", err
+			}
+			recovered, err := e.checkProjectCreateTarget(id, update.OpID, payload)
+			if err != nil {
+				return "", err
+			}
+			receipt.Version, receipt.Payload = opReplayVersion, payload
+			receipt.ProjectTarget = &replayProjectTarget{Slug: id, CreateOnly: true}
+			if recovered {
+				receipt.Completed, receipt.Result = true, id
+				if err := saveOpReplay(path, receipt); err != nil {
+					return "", fmt.Errorf("save op_id result: %w", err)
+				}
+				if p, ok := e.Store.Project(id); ok {
+					e.index(KindProject, p.Slug, p.Name, p.Tagging, p.OneLine, p.Updated)
+				}
+				return id, nil
+			}
 			if err := e.Store.saveInitialReplay(path, kind, id, update.Summary, &receipt); err != nil {
 				return "", fmt.Errorf("reserve op_id: %w", err)
+			}
+		} else {
+			if err := e.pinExistingProject(kind, id, &update); err != nil {
+				return "", err
+			}
+			receipt.Version, receipt.Payload = opReplayVersion, payload
+			if kind == KindProject {
+				receipt.ProjectTarget, updateErr = e.bindReplayProject(id, update)
+				if updateErr == nil && receipt.ProjectTarget != nil {
+					if hasCreate, herr := e.hasProjectCreateMarker(receipt.ProjectTarget.Slug, update.OpID); herr != nil {
+						return "", herr
+					} else if hasCreate {
+						return "", ErrReplayPayloadConflict
+					}
+				}
+			} else {
+				receipt.ProjectLinks = e.bindReplayProjectLinks(update)
+			}
+			if updateErr == nil {
+				if err := e.Store.saveInitialReplay(path, kind, id, update.Summary, &receipt); err != nil {
+					return "", fmt.Errorf("reserve op_id: %w", err)
+				}
 			}
 		}
 	}
 	var result string
 	if updateErr == nil {
+		recoverLog := exists && kind == KindProject && receipt.ProjectTarget.MustExist && update.projectLogOnly()
 		update.replayReceipt = &receipt
 		update.projectTarget = receipt.ProjectTarget
+		update.replayPayload = payload
 		if target := receipt.ProjectTarget; target != nil {
 			update.Parent, update.Milestones = target.Parent, target.Milestones
+			if recoverLog && target.AppendSlug != "" {
+				update.projectTarget = &replayProjectTarget{Slug: target.AppendSlug, MustExist: true}
+			}
 		}
 		if links := receipt.ProjectLinks; links != nil {
 			update.Projects, update.RemoveProjects, update.AllowProjects = links.Add, links.Remove, links.Allow
 		}
-		update.replayPrimaryApplied, updateErr = e.Store.primaryReplayApplied(kind, id, update)
+		if projectCreate {
+			var fields map[string]json.RawMessage
+			found, ferr := readRegularJSONStrict(e.Store.entityPath(KindProject, id), &fields)
+			if ferr != nil {
+				updateErr = ferr
+			} else if found {
+				match, merr := matchProjectCreateMarker(fields, update.OpID, payload, false)
+				if merr != nil {
+					updateErr = merr
+				} else if match == createMarkerMatched {
+					update.replayPrimaryApplied = true
+				} else if match == createMarkerPayloadConflict {
+					updateErr = ErrReplayPayloadConflict
+				}
+			}
+		} else {
+			update.replayPrimaryApplied, updateErr = e.Store.primaryReplayApplied(kind, id, update)
+		}
+		if recoverLog && updateErr == nil && !update.replayPrimaryApplied {
+			target, err := e.Store.pendingAppendTarget(update)
+			if err != nil {
+				return "", err
+			}
+			if target.Slug != update.projectTarget.Slug {
+				// A split can remove the route to the log before the final
+				// receipt is saved. Reserve the destination before writing
+				// there, retaining the original slug as the operation result.
+				receipt.ProjectTarget.AppendSlug = target.Slug
+				receipt.Version = opReplayPendingRedirect
+				if err := saveOpReplay(path, receipt); err != nil {
+					return "", fmt.Errorf("reserve project log destination: %w", err)
+				}
+				update.projectTarget = target
+				update.replayPrimaryApplied, updateErr = e.Store.primaryReplayApplied(kind, id, update)
+			}
+		}
 		if updateErr == nil {
 			result, updateErr = e.applyUserLocked(kind, id, update)
+			if recoverLog && updateErr == nil {
+				result = receipt.ProjectTarget.Slug
+			}
+		}
+	}
+	if !exists && projectCreate {
+		var existsErr *ProjectExistsError
+		if errors.As(updateErr, &existsErr) {
+			_ = os.Remove(path)
+			return "", updateErr
 		}
 	}
 	if isReplayIOError(updateErr) {
 		return result, updateErr
 	}
 	receipt.Completed, receipt.Result = true, result
+	if receipt.Version == opReplayPendingRedirect {
+		// All readers can return the completed result without routing a write.
+		receipt.Version = opReplayVersion
+	}
 	if updateErr != nil {
+		var existsErr *ProjectExistsError
+		if errors.As(updateErr, &existsErr) {
+			receipt.Result = existsErr.Slug()
+		}
 		receipt.Error = updateErr.Error()
 		receipt.ErrorCode = opReplayErrorCode(updateErr)
 	}
@@ -282,6 +553,112 @@ func (e *Engine) replayUserUpdate(kind, id string, update UserUpdate) (string, e
 		return "", fmt.Errorf("save op_id result: %w", err)
 	}
 	return result, updateErr
+}
+
+// Never redirect edits to project fields or links onto a merge destination.
+func (u UserUpdate) projectLogOnly() bool {
+	if u.createsEntity() || u.Log == "" {
+		return false
+	}
+	u.Log, u.Source, u.OpID = "", "", ""
+	u.Create, u.LockLists, u.SensitiveCategories, u.NotOwner = nil, nil, nil, false
+	return reflect.ValueOf(u).IsZero()
+}
+
+// A crash can leave the line durable before its project metadata. Merging
+// copies the line, but a split removes the copy. Finish the metadata on the
+// project that owns the line rather than moving the reservation to a copy.
+func (s *Store) pendingAppendTarget(update UserUpdate) (*replayProjectTarget, error) {
+	from := update.projectTarget
+	chain, err := s.replayMergeChain(from)
+	if err != nil || len(chain) == 1 {
+		return from, err
+	}
+	record := keyedProjectLogRecord(cmp.Or(update.Source, "Persona"), update.Log, update.OpID)
+	owned, err := s.hasReplayLine(from.Slug, record)
+	if err != nil {
+		return nil, err
+	}
+	if !owned {
+		return &replayProjectTarget{Slug: chain[len(chain)-1], MustExist: true}, nil
+	}
+	// Merge could only copy categories already present in the metadata.
+	// Mark the live copy first, then intermediate copies, before finishing
+	// the original operation. A failed write leaves the receipt pending.
+	if cats := normalizeSensitiveCategories(update.SensitiveCategories); len(cats) > 0 {
+		for i := len(chain) - 1; i > 0; i-- {
+			if err := s.protectReplayCopy(chain[i], record, cats); err != nil {
+				return nil, err
+			}
+		}
+	}
+	return from, nil
+}
+
+func (s *Store) hasReplayLine(slug string, record projectLogRecord) (bool, error) {
+	s.lockArchive()
+	defer s.unlockArchive()
+	raw, _, err := readRegularFileStrict(s.path(KindProject, slug, "log.md"))
+	return hasKeyedProjectLog(raw, record), err
+}
+
+func (s *Store) protectReplayCopy(slug string, record projectLogRecord, cats []string) (err error) {
+	found, err := s.hasReplayLine(slug, record)
+	if err != nil || !found {
+		return err
+	}
+	// Preserve other fields, including pending operation markers.
+	s.metaMu.Lock()
+	changed := false
+	defer func() {
+		s.metaMu.Unlock()
+		if changed && err == nil {
+			s.notify(KindProject, slug, "metadata")
+		}
+	}()
+	path := s.entityPath(KindProject, slug)
+	var fields map[string]json.RawMessage
+	ok, err := readRegularJSONStrict(path, &fields)
+	if err != nil {
+		return err
+	}
+	var id string
+	var current []string
+	if !ok || json.Unmarshal(fields["slug"], &id) != nil || id != slug ||
+		fields["sensitive_categories"] != nil && json.Unmarshal(fields["sensitive_categories"], &current) != nil {
+		return ErrReplayCorruptReceipt
+	}
+	merged := addUnique(current, cats...)
+	if len(merged) == len(current) {
+		return nil
+	}
+	slices.Sort(merged)
+	fields["sensitive_categories"], _ = json.Marshal(merged)
+	changed = true
+	return writeJSON(path, fields)
+}
+
+// Follow only stored merge links under applyMu. Looking up a name or alias
+// could select an unrelated project. Leave broken chains pending.
+func (s *Store) replayMergeChain(original *replayProjectTarget) ([]string, error) {
+	seen := make(map[string]bool)
+	var chain []string
+	for slug := original.Slug; slug != "" && !seen[slug] && SafeID(slug) == slug; {
+		seen[slug] = true
+		p, found, err := s.ProjectStrict(slug)
+		if err != nil {
+			return nil, err
+		}
+		if !found || p.Slug != slug {
+			return nil, ErrNotFound
+		}
+		chain = append(chain, slug)
+		if p.Live() {
+			return chain, nil
+		}
+		slug = p.MergedInto
+	}
+	return nil, ErrNotFound
 }
 
 func isReplayIOError(err error) bool {
@@ -301,9 +678,13 @@ func (e *Engine) bindReplayProject(id string, update UserUpdate) (*replayProject
 	if err := validateEntityInit(KindProject, id, update); err != nil {
 		return nil, err
 	}
-	target, err := e.resolveReplayProject(id, update.Name)
-	if err != nil {
-		return nil, err
+	target := update.projectTarget
+	if target == nil {
+		var err error
+		target, err = e.resolveReplayProject(id, update.Name)
+		if err != nil {
+			return nil, err
+		}
 	}
 	if update.Parent != nil {
 		want := strings.TrimSpace(*update.Parent)
@@ -415,13 +796,28 @@ func replayCreatesMilestone(update UserUpdate) bool {
 }
 
 func (receipt opReplayEntry) hasReplayBindings(kind string, update UserUpdate) bool {
+	if target := receipt.ProjectTarget; target != nil && target.AppendSlug != "" {
+		if kind != KindProject || !target.MustExist || SafeID(target.AppendSlug) != target.AppendSlug || !update.projectLogOnly() {
+			return false
+		}
+	}
 	if kind != KindProject {
 		return (receipt.ProjectLinks != nil) == hasReplayProjectLinks(update)
 	}
 	target := receipt.ProjectTarget
 	removing := update.Milestone != nil && update.Milestone.Remove
-	return target != nil && target.Slug != "" && SafeID(target.Slug) == target.Slug &&
-		(target.Parent != nil) == (update.Parent != nil) &&
+	createOnly := update.createsEntity()
+	if target == nil || target.Slug == "" || SafeID(target.Slug) != target.Slug {
+		return false
+	}
+	if target.CreateOnly != createOnly {
+		return false
+	}
+	if createOnly {
+		return !target.MustExist && target.AppendSlug == "" && target.Parent == nil &&
+			target.Milestones == nil && target.MilestoneID == "" && target.RemovedMilestoneID == ""
+	}
+	return (target.Parent != nil) == (update.Parent != nil) &&
 		(target.Parent == nil || SafeID(*target.Parent) == *target.Parent) &&
 		(target.Milestones != nil) == (update.Milestones != nil) &&
 		(target.MilestoneID != "") == replayCreatesMilestone(update) &&

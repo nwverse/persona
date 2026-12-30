@@ -1,3 +1,5 @@
+//go:build !node_shard || node_assistant
+
 package node
 
 import (
@@ -7,15 +9,10 @@ import (
 	"strings"
 	"testing"
 
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/testkit"
 )
-
-func interjectLog(t *testing.T) string {
-	t.Helper()
-	b, _ := os.ReadFile(filepath.Join(os.Getenv("HOME"), "stdin.jsonl"))
-	return string(b)
-}
 
 // interjectSecond starts a conversation that stays busy answering "first", waits for its init, then sends "second".
 // It returns what the fake claude read after "first".
@@ -33,15 +30,13 @@ func interjectSecond(t *testing.T, version string, on bool, images ...proto.Imag
 	p := n.processes.Session(id)
 	n.mu.Unlock()
 	cliWait(t, "its init", func() bool {
-		p.mu.Lock()
-		defer p.mu.Unlock()
-		return p.claudeVersion == version
+		return nowOf(p).ClaudeVersion == version
 	})
 	if _, err := n.assistantSend(context.Background(), id, "", "claude", "second", images, "", "", modelExecution{Interject: on}); err != nil {
 		t.Fatal(err)
 	}
 	cliWait(t, "the second message", func() bool { return strings.Contains(interjectLog(t), "second") })
-	if on && versionAtLeast(version, backgroundTasksMinVersion) {
+	if on && versionAtLeast(version, nodeassistant.BackgroundTasksMinVersion()) {
 		cliWait(t, "background_tasks", func() bool { return strings.Contains(interjectLog(t), "background_tasks") })
 	}
 	log := interjectLog(t)
@@ -73,22 +68,6 @@ func TestAssistantInterjectOffOrOldClaude(t *testing.T) {
 	}
 }
 
-// The note asks for one sentence in the user's language before the next tool call: what it is doing, how long or what
-// it waits for; it says the work went to the background only when it did.
-func TestInterjectNote(t *testing.T) {
-	for _, background := range []bool{false, true} {
-		text := interjectNote(background)["text"].(string)
-		for _, want := range []string{`title="插话"`, "在调用下一个工具之前", "用用户的语言", "你正在做什么，还要多久或在等什么"} {
-			if !strings.Contains(text, want) {
-				t.Errorf("background %v: no %q in\n%s", background, want, text)
-			}
-		}
-		if got := strings.Contains(text, "已经转到后台"); got != background {
-			t.Errorf("background %v: says it went to the background: %v\n%s", background, got, text)
-		}
-	}
-}
-
 // The first message of an idle conversation is no interjection: no note.
 func TestAssistantFirstMessageHasNoInterjectNote(t *testing.T) {
 	fakeClaudeHome(t, testkit.BusyClaude("2.1.322"))
@@ -102,30 +81,6 @@ func TestAssistantFirstMessageHasNoInterjectNote(t *testing.T) {
 	cliWait(t, "the first message", func() bool { return strings.Contains(interjectLog(t), "first") })
 	if strings.Contains(interjectLog(t), "插话") {
 		t.Fatalf("a message to an idle conversation carries the note:\n%s", interjectLog(t))
-	}
-}
-
-// Only a busy Claude on the CLI whose init named a Claude Code with background_tasks interjects; any busy Claude on the
-// CLI takes a message mid-turn.
-func TestAssistantInterjects(t *testing.T) {
-	for _, tc := range []struct {
-		name                   string
-		agent, v               string
-		busy, expects, midTurn bool
-	}{
-		{"busy", "claude", "2.1.139", true, true, true},
-		{"idle", "claude", "2.1.322", false, false, false},
-		{"before init", "claude", "", true, false, true},
-		{"old", "claude", "2.1.138", true, false, true},
-		{"codex", "codex", "2.1.322", true, false, false},
-	} {
-		p := &assistantProc{agent: tc.agent, claudeVersion: tc.v, busy: tc.busy}
-		if got := p.interjects(); got != tc.expects {
-			t.Errorf("%s: interjects %v, want %v", tc.name, got, tc.expects)
-		}
-		if got := p.midTurn(); got != tc.midTurn {
-			t.Errorf("%s: midTurn %v, want %v", tc.name, got, tc.midTurn)
-		}
 	}
 }
 
@@ -148,7 +103,7 @@ func TestAssistantSessionsListBackgroundWork(t *testing.T) {
 	n.mu.Lock()
 	n.paths[id] = path
 	n.mu.Unlock()
-	for _, s := range n.assistantSessions() {
+	for _, s := range n.assistantSessionsIn(nil) {
 		if s.SessionID == id {
 			if len(s.Background) != 1 || s.Background[0].ID != "beg3p1s7d" {
 				t.Fatalf("background: %+v", s.Background)

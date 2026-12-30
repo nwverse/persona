@@ -4,14 +4,15 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
-	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/repository"
+	"github.com/nwverse/persona/server/internal/assistant/task/records"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistant/task/workspace"
 	"github.com/nwverse/persona/server/internal/assistant/todolist"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/modapi"
 )
 
@@ -26,12 +27,12 @@ type workspaceRead struct {
 func (port briefTodoPort) readWorkspaceRows(ctx context.Context) (workspaceRead, error) {
 	s := port.s
 	cfg := s.todoListSettings(ctx)
-	cfg.TasksKernel = labsPreference{state: labsOn}
-	rows, err := s.collectTodoReadRows(ctx, true, false, nil, zoneOf(cfg.Timezone))
+	ctx = db.WithTerminalHeaders(records.WithHeaderOnly(ctx))
+	rows, err := s.collectTodoReadRows(ctx, false, false, nil, cfg.Zone.Location())
 	if err != nil {
 		return workspaceRead{}, err
 	}
-	now := s.todoViewNow()
+	now := s.viewBook.Now()
 	p := s.viewedWithSettings(ctx, rows, now, cfg)
 	if p.err != nil {
 		return workspaceRead{}, p.err
@@ -42,18 +43,32 @@ func (port briefTodoPort) readWorkspaceRows(ctx context.Context) (workspaceRead,
 	// Resolve inherited directions with the full hierarchy before applying filters.
 	s.populateTodoEffectiveDirections(rows, directions)
 	for i, task := range p.tasks {
-		applyWorkspaceTerminalSection(&rows[i], task.summary.Phase)
+		if p.facts[i].Canonical == nil {
+			applyWorkspaceTerminalSection(&rows[i], task.summary.Phase)
+		}
 	}
 	return workspaceRead{rows, p, directions, now, cfg.todosV2FoldChildrenOn()}, nil
 }
 
 func applyWorkspaceTerminalSection(row *listedTodo, phase assistantwire.CoreTaskPhase) {
-	if terminal := assistantwire.TodoBoardSectionKey(phase); workspace.ClosedSection(terminal) {
-		// Keep the v2 sort order for rows already in the correct terminal bucket.
-		if section, _ := classifyBoardSection(*row); section != terminal {
-			row.stateSection = string(terminal)
-		}
+	terminal := assistantwire.TodoBoardSectionKey(phase)
+	// Keep the v2 sort order for rows already in the correct terminal bucket.
+	if section, _ := classifyBoardSection(*row); workspace.ClosedSection(terminal) && section != terminal {
+		row.stateSection = string(terminal)
 	}
+}
+
+// WorkspaceBoardRevision computes a lightweight revision key without building the board.
+func (port briefTodoPort) WorkspaceBoardRevision(ctx context.Context, query modapi.WorkspaceBoardQuery) (string, error) {
+	s := port.s
+	views, known := s.viewBook.Views()
+	_, _, stale := s.viewBook.TaskFingerprints(&s.revision, 0)
+	if query.StaleAfter != 0 || !known || stale {
+		return "", nil
+	}
+	cfg := s.todoListSettings(ctx)
+	return workspace.BoardRevisionDigest(ctx, s.todoListSource(ctx).WithTaskChanges(s.revision.Writes(), s.viewBook.Moves()),
+		s.revision.Instance(), s.viewBook.Now(), cfg.Zone.Location(), todoRevisionPrefsOf(cfg), s.todoDirectionLabels(ctx, cfg), views)
 }
 
 func (port briefTodoPort) WorkspaceBoard(ctx context.Context, query modapi.WorkspaceBoardQuery) (*modapi.WorkspaceBoard, error) {
@@ -76,21 +91,13 @@ func (port briefTodoPort) buildWorkspaceBoard(ctx context.Context, query modapi.
 			continue
 		}
 		if query.StaleAfter != 0 {
-			section, _ := classifyBoardSection(row)
-			if !workspace.OpenSection(section) {
-				continue
+			var reportedAt time.Time
+			var progressLine, progressText string
+			if sv := row.Supervision; sv != nil && sv.Progress != nil {
+				reportedAt, progressLine, progressText = sv.Progress.At, sv.Progress.Line, sv.Progress.Text
 			}
-			var reported time.Time
-			if sv := row.Supervision; sv != nil && sv.Progress != nil &&
-				cmp.Or(strings.TrimSpace(sv.Progress.Line), strings.TrimSpace(sv.Progress.Text)) != "" {
-				reported = sv.Progress.At
-			}
-			hasResponsibleNotes := row.Responsible != nil && strings.TrimSpace(row.Notes) != ""
-			progress := taskapp.WorkspaceBoardProgressAt(&read.facts[i], reported, hasResponsibleNotes)
-			if !progress.Before(read.now.Add(-query.StaleAfter)) {
-				if inputs, ok := todolist.InputsFromContext(ctx); ok {
-					inputs.Deadline(progress.Add(query.StaleAfter).Add(time.Nanosecond))
-				}
+			if section, _ := classifyBoardSection(row); !workspace.OpenSection(section) ||
+				workspace.StaleBoardExcluded(ctx, &read.facts[i], reportedAt, progressLine, progressText, row.Responsible != nil, row.Notes, read.now, query.StaleAfter) {
 				continue
 			}
 		}

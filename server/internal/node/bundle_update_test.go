@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -240,9 +241,9 @@ func TestBundleUpdateCommitExitOverActiveAndStandbySockets(t *testing.T) {
 		}
 
 		// Busy assistant refuses unparked commit_exit.
-		busyProc := &assistantProc{id: "busy-bundle-check", agent: "claude", busy: true, exited: make(chan struct{})}
-		liveAssistants.Store(busyProc, struct{}{})
-		defer liveAssistants.Delete(busyProc)
+		busyProc := testProcAt(agentexec.ProcessStart{ID: "busy-bundle-check", Agent: "claude"}, agentexec.ProcessRun{Busy: true}, modelExecution{})
+		busyProc.Lives()
+		defer busyProc.Gone()
 
 		refused := sendSockLine(t, func(c net.Conn) { sb.serve(t.Context(), c) }, `{"kind":"bundle_update.commit_exit"}`)
 		if refused["ok"] != false {
@@ -253,7 +254,7 @@ func TestBundleUpdateCommitExitOverActiveAndStandbySockets(t *testing.T) {
 
 func TestBundleUpdateNodeInfoCapabilitiesAndTriggerRPC(t *testing.T) {
 	home := t.TempDir()
-	n := assistantNode(t)
+	n := assistantNode(t).bindUpdateService()
 	n.home = home
 	n.dir = filepath.Join(home, ".persona")
 	n.bundleOS = "darwin"
@@ -273,9 +274,9 @@ func TestBundleUpdateNodeInfoCapabilitiesAndTriggerRPC(t *testing.T) {
 		t.Fatalf("Capabilities missing %q: %v", nodeproto.MacBundleUpdate, info.Capabilities)
 	}
 
-	rawRes, err := n.handleUpdate(t.Context(), nodeproto.MethodUpdateTriggerBundle, json.RawMessage(`{"channel":"beta"}`))
+	rawRes, err := n.updateSvc.Handle(t.Context(), nodeproto.MethodUpdateTriggerBundle, json.RawMessage(`{"channel":"beta"}`))
 	if err != nil {
-		t.Fatalf("handleUpdate(trigger_bundle) error: %v", err)
+		t.Fatalf("updateSvc.Handle(trigger_bundle) error: %v", err)
 	}
 	res, ok := rawRes.(proto.NodeUpdateTriggerBundleResult)
 	if !ok || !res.Triggered {
@@ -285,7 +286,7 @@ func TestBundleUpdateNodeInfoCapabilitiesAndTriggerRPC(t *testing.T) {
 		t.Fatalf("launch args = (%q, %q), want (/Applications/Persona Link.app, beta)", gotBundle, gotChannel)
 	}
 
-	if _, err := n.handleUpdate(t.Context(), nodeproto.MethodUpdateTriggerBundle, json.RawMessage(`{"channel":"evil://payload"}`)); err == nil {
+	if _, err := n.updateSvc.Handle(t.Context(), nodeproto.MethodUpdateTriggerBundle, json.RawMessage(`{"channel":"evil://payload"}`)); err == nil {
 		t.Fatal("accepted invalid channel in trigger_bundle")
 	}
 
@@ -297,7 +298,7 @@ func TestBundleUpdateNodeInfoCapabilitiesAndTriggerRPC(t *testing.T) {
 	if slices.Contains(plainInfo.Capabilities, nodeproto.MacBundleUpdate) {
 		t.Fatalf("non-bundle advertised %q", nodeproto.MacBundleUpdate)
 	}
-	if _, err := n.handleUpdate(t.Context(), nodeproto.MethodUpdateTriggerBundle, json.RawMessage(`{}`)); err == nil {
+	if _, err := n.updateSvc.Handle(t.Context(), nodeproto.MethodUpdateTriggerBundle, json.RawMessage(`{}`)); err == nil {
 		t.Fatal("non-bundle node allowed trigger_bundle")
 	}
 }

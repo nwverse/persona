@@ -90,11 +90,18 @@ var identityAdded = []string{
 	"VoiceInstructions.Avatar", "VoiceInstructions.OutboundCall",
 	// The direct prompt profile renders its own templates (assistant_direct_test.go); off, these render as before.
 	"AssistantClaudeMD.Direct", "AssistantContext.Direct",
+	// Live retraction sections for opening freeze (#42159); zero renders as before.
+	"AssistantContext.ToneCardCleared", "AssistantContext.DirectionNotes", "AssistantContext.DirectionNotesCleared",
+	// Ordinary-conversation task_plan/withdraw notice (#49225); zero renders as before.
+	"AssistantContext.Ordinary",
 	// assistant.auto_memory: false (#31570) swaps the memory line; on, the instructions render as before.
 	"AssistantClaudeMD.AutoMemoryOff",
+	"AssistantClaudeMD.PrimaryMemoryWriter",
 	"VoiceMeeting.WakeNames", "VoiceMeeting.Artifacts",
 	// The owner-reply wording is only for the LarkAgentX /agent channel (#35083); off, the message renders as before.
 	"ChannelMessage.OwnerReply",
+	// Opt-in Feishu answer-image instructions; off, BotMessage renders byte-for-byte as before.
+	"BotMessage.ImagesOut", "BotMessage.LocalImages",
 }
 
 // identityWords are the strings fillIdentity picks from: the values the prompts branch on, and text that tests escaping.

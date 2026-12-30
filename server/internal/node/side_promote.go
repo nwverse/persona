@@ -1,6 +1,11 @@
 package node
 
-import "context"
+import (
+	"context"
+
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	"github.com/nwverse/persona/server/internal/node/nodekit"
+)
 
 func init() {
 	nodeRPC("assistant.aside_promote", (*Node).promoteAsideRPC)
@@ -30,7 +35,7 @@ func (n *Node) promoteSide(ctx context.Context, id string, assistant bool) (map[
 		return map[string]string{"session_id": id}, nil
 	}
 	session, listed := n.sideParent(ctx, id)
-	if !listed || sideRunning(session) || n.assistantBusy(id) || n.runtimeSideBusy(id) {
+	if !listed || nodekit.SideRunning(session) || n.assistantBusy(id) || n.runtimeSideBusy(id) {
 		return nil, refusal("conversation_busy", "Wait for the side question to finish before continuing as a regular conversation", nil)
 	}
 	if assistant {
@@ -40,7 +45,7 @@ func (n *Node) promoteSide(ctx context.Context, id string, assistant bool) (map[
 		n.forgetCacheWarm(id)
 		n.cancelAssistantRecovery(id)
 		if p := n.takeAssistant(id); p != nil {
-			if stopAndWait([]*assistantProc{p}) != 0 {
+			if stopAndWait([]*nodeassistant.Process{p}) != 0 {
 				return nil, refusal("conversation_busy", "The side question process is still stopping", nil)
 			}
 		}

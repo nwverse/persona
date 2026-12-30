@@ -9,7 +9,7 @@ import SwiftUI
 struct HealthModule: PersonaModule {
     typealias Host = PersonaHostApp
 
-    let descriptor = ModuleDescriptor(id: "health", hubGated: true, slots: [.shellPlaces])
+    let descriptor = ModuleDescriptor(id: "health", hubGated: true, slots: [.shellPlaces], requiresLiveHello: true)
 
     /// Built into every build that compiles the module (apple/modules.yml).
     var isAvailable: Bool { true }
@@ -17,7 +17,8 @@ struct HealthModule: PersonaModule {
     func register(into registrar: inout ModuleRegistrar<PersonaHostApp>) {
         registrar.shellPage(id: HealthModule.page) { c in
             HealthView(disabled: c.disabled, launcher: c.$launcher, launcherModel: c.$launcherModel, mode: c.$mode,
-                       effort: c.$effort, send: c.send, failed: c.failed, resend: c.resend, delete: c.delete)
+                       effort: c.$effort, send: c.send, failed: c.failed, resend: c.resend, delete: c.delete,
+                       besideExtensionHome: c.besideExtensionHome)
         }
     }
 

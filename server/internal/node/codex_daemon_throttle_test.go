@@ -1,3 +1,5 @@
+//go:build !node_shard || node_codex
+
 package node
 
 import (
@@ -14,8 +16,8 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
-
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -62,7 +64,7 @@ func TestCodexJoinThrottlesConcurrencyAndSharesLoadedList(t *testing.T) {
 			if err != nil {
 				return
 			}
-			var m codexMessage
+			var m agentexec.CodexMessage
 			if json.Unmarshal(b, &m) != nil || len(m.ID) == 0 {
 				continue
 			}
@@ -70,7 +72,7 @@ func TestCodexJoinThrottlesConcurrencyAndSharesLoadedList(t *testing.T) {
 			_ = json.Unmarshal(m.Params, &p)
 			switch m.Method {
 			case "initialize":
-				sendReply(m.ID, map[string]any{"codexHome": home})
+				sendReply(json.RawMessage(m.ID), map[string]any{"codexHome": home})
 			case "thread/loaded/list":
 				if counting.Load() {
 					listCallsDuringJoin.Add(1)
@@ -85,15 +87,15 @@ func TestCodexJoinThrottlesConcurrencyAndSharesLoadedList(t *testing.T) {
 				if end < len(ids) {
 					res["nextCursor"] = fmt.Sprintf("p%d", end)
 				}
-				sendReply(m.ID, res)
+				sendReply(json.RawMessage(m.ID), res)
 			case "thread/read":
 				tid, _ := p["threadId"].(string)
-				sendReply(m.ID, map[string]any{"thread": map[string]any{
+				sendReply(json.RawMessage(m.ID), map[string]any{"thread": map[string]any{
 					"id": tid, "name": "review", "cwd": home,
 					"status": map[string]any{"type": "idle", "activeFlags": []string{}},
 				}})
 			case "model/list":
-				sendReply(m.ID, map[string]any{"data": []any{}})
+				sendReply(json.RawMessage(m.ID), map[string]any{"data": []any{}})
 			case "thread/resume":
 				// Handle asynchronously so concurrent client RPCs truly overlap in flight.
 				msgID := append(json.RawMessage(nil), m.ID...)
@@ -118,7 +120,7 @@ func TestCodexJoinThrottlesConcurrencyAndSharesLoadedList(t *testing.T) {
 					}})
 				}()
 			default:
-				sendReply(m.ID, map[string]any{})
+				sendReply(json.RawMessage(m.ID), map[string]any{})
 			}
 		}
 	}))
@@ -126,16 +128,14 @@ func TestCodexJoinThrottlesConcurrencyAndSharesLoadedList(t *testing.T) {
 
 	_ = connectFixtureEndpoint(t, n, home, "daemon", "ws"+strings.TrimPrefix(srv.URL, "http"))
 
-	n.mu.Lock()
 	for i, tid := range ids {
-		n.agents[tid] = host.Agent{
+		seedLiveAgent(n, tid, host.Agent{
 			Agent:       "codex",
 			PaneID:      fmt.Sprintf("w1:p%d", i+1),
 			Cwd:         home,
 			AgentStatus: proto.StatusIdle,
-		}
+		})
 	}
-	n.mu.Unlock()
 
 	counting.Store(true)
 	n.joinCodexPanes(context.Background())
@@ -166,8 +166,10 @@ func TestCodexJoinThrottlesConcurrencyAndSharesLoadedList(t *testing.T) {
 	}
 }
 
-// Failed background joins use capped exponential backoff with jitter and reset on success (#13578).
-func TestCodexJoinBackoffAndJitter(t *testing.T) {
+// Failed background joins back off and reset on success. The capped
+// exponential-backoff arithmetic and deterministic jitter are covered black
+// box by codexdaemon.TestBackoffCapsAndJitters.
+func TestCodexDaemonJoinBackoffStateResetsOnSuccess(t *testing.T) {
 	oldRetry, oldMax, oldJitter := codexJoinRetry, codexJoinRetryMax, codexJoinJitter
 	codexJoinRetry = 10 * time.Second
 	codexJoinRetryMax = 40 * time.Second
@@ -175,19 +177,6 @@ func TestCodexJoinBackoffAndJitter(t *testing.T) {
 	t.Cleanup(func() {
 		codexJoinRetry, codexJoinRetryMax, codexJoinJitter = oldRetry, oldMax, oldJitter
 	})
-
-	if got := codexJoinBackoff(1); got != 12*time.Second {
-		t.Fatalf("fails=1 backoff = %v, want 12s", got)
-	}
-	if got := codexJoinBackoff(2); got != 24*time.Second {
-		t.Fatalf("fails=2 backoff = %v, want 24s", got)
-	}
-	if got := codexJoinBackoff(3); got != 48*time.Second {
-		t.Fatalf("fails=3 backoff = %v, want 48s (40s cap + 20%% jitter)", got)
-	}
-	if got := codexJoinBackoff(6); got != 48*time.Second {
-		t.Fatalf("fails=6 backoff = %v, want 48s", got)
-	}
 
 	var cx codexCards
 	if !cx.startJoin("t1") {

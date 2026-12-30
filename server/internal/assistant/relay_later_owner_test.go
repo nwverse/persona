@@ -13,7 +13,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/channelpace"
 	"github.com/nwverse/persona/server/internal/assistant/keptwatch"
+	"github.com/nwverse/persona/server/internal/assistant/settings/mainbackground"
+	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
 	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/chatsearch/searchtext"
@@ -116,8 +119,8 @@ func TestOwnerSendCarriesAndDrainsQuietRelay(t *testing.T) {
 		t.Fatalf("owner send payload did not prepend quiet relay context:\n%s", payload)
 	}
 	// User-visible body extraction and chat search keep only what the user typed, never raw <persona-context> markup.
-	if got := strings.TrimSpace(stripContext(payload)); got != "Check the latest status." {
-		t.Fatalf("stripContext = %q, want user text only", got)
+	if got := strings.TrimSpace(channelpace.ClipContext(payload)); got != "Check the latest status." {
+		t.Fatalf("channelpace.ClipContext = %q, want user text only", got)
 	}
 	if indexed, ok := searchtext.IndexText(proto.Item{Role: "user", Kind: proto.KindText, ClientMsgID: "owner-msg-1", Text: payload}); !ok || indexed != "Check the latest status." {
 		t.Fatalf("searchtext.IndexText = %q, %v; want user text only", indexed, ok)
@@ -725,7 +728,7 @@ func TestMainBackgroundHoldsTurnKeepsBackgroundWorkOutOfTheMainRound(t *testing.
 	atOnce := []relayMsg{
 		{From: "supervise", Tool: superviseTool, Urgent: true, Text: "needs you"},
 		{From: "s2", Tool: spawnNoticeTool, State: "failed", Text: "spawned failed"},
-		{From: "conv2", Tool: "conversation_send", Quote: &relayRequest{BriefRequest: BriefRequest{Text: "the owner said"}}, Text: "handed over"},
+		{From: "conv2", Tool: "conversation_send", Quote: &relayRequest{BriefRequest: briefs.BriefRequest{Text: "the owner said"}}, Text: "handed over"},
 		{From: "conv2", Tool: "conversation_send", Handover: "h1", Text: "handed over"},
 		{From: "s1", Tool: "notify_user", Text: "the owner asked to be told"},
 		{From: "conv2", Tool: "conversation_send", Priority: "urgent", Text: "urgent notice"},
@@ -734,7 +737,7 @@ func TestMainBackgroundHoldsTurnKeepsBackgroundWorkOutOfTheMainRound(t *testing.
 		t.Run(map[bool]string{true: "switch on", false: "off (the default)"}[on], func(t *testing.T) {
 			s, f := newQuietServiceOn(t, &memStore{})
 			if on {
-				setSettings(t, s, func(v *Settings) { v.MainBackgroundHoldsTurn = ptr(true) })
+				setSettings(t, s, func(v *Settings) { v.MainBackground.Turn(mainbackground.HoldsTurnKey, true) })
 			}
 			f.mu.Lock()
 			f.known["conv2"] = true
@@ -757,12 +760,12 @@ func TestMainBackgroundHoldsTurnKeepsBackgroundWorkOutOfTheMainRound(t *testing.
 			if !ok {
 				t.Fatal("the relay state could not be read")
 			}
-			wantKept, wantRounds := 0, len(background)
+			wantKept, wantVisible, wantRounds := 0, 0, len(background)
 			if on {
-				wantKept, wantRounds = len(background), 0
+				wantKept, wantVisible, wantRounds = len(background), len(background)-1, 0
 			}
-			if got := len(kept["conv1"]); got != wantKept {
-				t.Fatalf("kept beside the main chat = %d (%v), want %d", got, kept["conv1"], wantKept)
+			if gotLater, gotShown := len(laterFor(s, "conv1")), len(kept["conv1"]); gotLater != wantKept || gotShown != wantVisible {
+				t.Fatalf("kept beside the main chat = %d (shown %d: %v), want %d (shown %d)", gotLater, gotShown, kept["conv1"], wantKept, wantVisible)
 			}
 			if got := len(f.notices()); got != wantRounds {
 				t.Fatalf("%d background messages started a round in the main conversation, want %d", got, wantRounds)
@@ -786,7 +789,7 @@ func TestMainBackgroundHoldsTurnExemptsTodoDeliveryOutbox(t *testing.T) {
 	st := newCASTestStore()
 	s, f := newQuietServiceOn(t, st)
 	t.Cleanup(func() { stopRelayTimer(s, "conv1") })
-	setSettings(t, s, func(v *Settings) { v.MainBackgroundHoldsTurn = ptr(true) })
+	setSettings(t, s, func(v *Settings) { v.MainBackground.Turn(mainbackground.HoldsTurnKey, true) })
 	busy := proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusWorking}
 	idle := proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle}
 	f.setSessions("server", busy)
@@ -836,7 +839,7 @@ func TestMainBackgroundHoldsTurnExemptsTodoDeliveryOutbox(t *testing.T) {
 		t.Fatalf("post-ack replay produced duplicate: later=%d notices=%d pending=%v", len(laterFor(s, "conv1")), len(f.notices()), pendingKinds(s, todo.ID))
 	}
 	direct := relayMsg{From: "supervise", Tool: superviseTool, Text: "outbox-owned direct", TodoDeliveryID: "delivery-direct", At: time.Now().UTC()}
-	if s.holdMainBackground(ctx, "conv1", direct) || len(laterFor(s, "conv1")) != 0 {
+	if held, err := s.holdMainBackground(ctx, "conv1", direct); held || err != nil || len(laterFor(s, "conv1")) != 0 {
 		t.Fatalf("holdMainBackground unexpectedly held TodoDeliveryID message (later=%d)", len(laterFor(s, "conv1")))
 	}
 }

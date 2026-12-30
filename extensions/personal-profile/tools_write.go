@@ -1,0 +1,317 @@
+package main
+
+import (
+	"cmp"
+	"context"
+	"encoding/json"
+	jsonv2 "encoding/json/v2"
+	"errors"
+	"fmt"
+	"regexp"
+	"slices"
+	"strings"
+	"unicode/utf8"
+
+	"github.com/nwverse/persona-extensions/extensions/personal-profile/internal/store"
+	"github.com/nwverse/persona-extensions/extensions/personal-profile/internal/vault"
+	"github.com/nwverse/persona/sdk/go/ext"
+	"github.com/nwverse/persona/sdk/go/wire"
+)
+
+var (
+	draftKeyMaterial = regexp.MustCompile(`(?i)(^|[^a-z])(pass[ _-]?phrase|(api|access|private|secret|vault)[ _-]?key|(access|refresh)[ _-]?token)([^a-z]|$)|密钥|私钥|令牌|[a-f0-9]{64}`)
+	privateTitle     = regexp.MustCompile(`(?i)[\r\n]|([0-9][ -]?){11,}|\b[A-Z][0-9]{8}\b|\S+@\S+|身份证号|银行卡号|银行账号|证件号|护照号|病史|过敏史|血型`)
+)
+
+func sensitiveTitle(title string) bool {
+	return draftKeyMaterial.MatchString(title) || privateTitle.MatchString(title)
+}
+
+func (open openResult) prepareDraft(raw wire.MCPToolArguments) (any, error) {
+	if open.status != vaultReady || open.service == nil {
+		return nil, unavailable()
+	}
+	var args toolArgs
+	var input vault.Record
+	if jsonv2.Unmarshal(raw, &args) != nil || jsonv2.Unmarshal(args["fields"], &input.Fields) != nil {
+		return nil, draftError(vault.ErrInvalid)
+	}
+	switch {
+	case args.text("template_id") != "" && (len(args) == 2 || len(args) == 3 && args.text("title") != ""):
+		input.TemplateID, input.Title = args.text("template_id"), args.text("title")
+	case len(args) == 2 && args.text("record_id") != "":
+		input.ID = args.text("record_id")
+	default:
+		return nil, draftError(vault.ErrInvalid)
+	}
+	if sensitiveTitle(input.Title) {
+		return nil, draftError(vault.ErrForbidden)
+	}
+	for _, value := range input.Fields {
+		if draftKeyMaterial.MatchString(value) {
+			return nil, draftError(vault.ErrForbidden)
+		}
+	}
+	prefillVersion, err := open.prefillPostalCode(input)
+	if err != nil {
+		return nil, err
+	}
+	draft, err := open.service.PrepareDraft(input)
+	if err != nil {
+		return nil, draftError(err)
+	}
+	if prefillVersion != 0 && prefillVersion != draft.ExpectedVersion {
+		return nil, draftError(vault.ErrConflict)
+	}
+	preview, err := json.Marshal(draft)
+	if err != nil {
+		return nil, unavailable()
+	}
+	return wire.MCPToolCallResult{Text: string(preview)}, nil
+}
+
+func (open openResult) prefillPostalCode(input vault.Record) (uint64, error) {
+	fields := input.Fields
+	postal, supplied := fields["postal_code"]
+	if postal != "" || (input.ID == "" && input.TemplateID != "address") {
+		return 0, nil
+	}
+	code := vault.LookupCityPostalCode(fields["province"], fields["city"])
+	if code == "" && !supplied {
+		return 0, nil
+	}
+	var version uint64
+	if input.ID != "" {
+		record, current, err := open.maskedRecord(input.ID)
+		if err != nil {
+			return 0, err
+		}
+		if record.TemplateID != "address" {
+			if !supplied {
+				return 0, nil
+			}
+			return 0, draftError(vault.ErrInvalid)
+		}
+		if slices.ContainsFunc(record.Fields, func(field vault.FieldInfo) bool { return field.Key == "postal_code" }) {
+			code = ""
+		} else if !supplied && record.Sensitivity != vault.Inherit && record.Sensitivity != vault.L2 {
+			code = ""
+		}
+		version = current
+	}
+	if code == "" {
+		delete(fields, "postal_code")
+	} else {
+		fields["postal_code"] = code
+	}
+	return version, nil
+}
+
+func (open openResult) maskedRecordWithTypes(id string) (vault.RecordInfo, []vault.CustomType, uint64, error) {
+	state, err := open.service.InspectOwner(vault.ActorOwnerUI, vault.View{Channel: vault.ChannelOwnerUI})
+	if err != nil {
+		return vault.RecordInfo{}, nil, 0, lookupError(err)
+	}
+	record, ok := findRecord(state.Records, id)
+	if !ok {
+		return vault.RecordInfo{}, nil, 0, projectionError(vault.ErrInvalid)
+	}
+	return record, state.CustomTypes, state.Version, nil
+}
+
+func (open openResult) maskedRecord(id string) (vault.RecordInfo, uint64, error) {
+	record, _, version, err := open.maskedRecordWithTypes(id)
+	return record, version, err
+}
+
+func parsePlaintextSelection(raw wire.MCPToolArguments) (vault.Selection, error) {
+	var args toolArgs
+	if jsonv2.Unmarshal(raw, &args) != nil {
+		return vault.Selection{}, projectionError(vault.ErrInvalid)
+	}
+	selection, ok := args.selection()
+	if !ok || selection.RecordID == "" {
+		return vault.Selection{}, &ext.Error{Code: "invalid_params", Message: "查看明文只接受单条记录的 record_id，另选 recipe 或 fields。"}
+	}
+	return selection, nil
+}
+
+func (app *vaultApp) describePlaintext(open openResult, raw wire.MCPToolArguments) (any, error) {
+	if open.status != vaultReady || open.service == nil {
+		return nil, unavailable()
+	}
+	selection, err := parsePlaintextSelection(raw)
+	if err != nil {
+		return nil, err
+	}
+	info, err := open.service.DescribeOneTimeReveal(selection)
+	if err != nil {
+		return nil, projectionError(err)
+	}
+	projection, record, customTypes := info.Projection, info.Record, info.CustomTypes
+	lang := langFor("zh-Hans")
+	title := record.Title
+	if record.MaxSensitivity == vault.L3 || sensitiveTitle(title) || strings.Contains(projection.Text, title) || strings.Contains(title, projection.Text) {
+		title = templateDisplayName(record.TemplateID, customTypes, lang)
+	}
+	var scope string
+	if selection.RecipeID != "" {
+		scope = fmt.Sprintf("%s（%s）", lang.recipeLabel(selection.RecipeID), selection.RecipeID)
+	} else {
+		var labels []string
+		for _, field := range record.Fields {
+			if slices.Contains(selection.Fields, field.Key) {
+				labels = append(labels, field.Label)
+			}
+		}
+		scope = strings.Join(labels, "、")
+	}
+	if !app.touchActivity(open) {
+		return nil, lockedToolError()
+	}
+	const (
+		prefix = "允许助手在聊天中查看「"
+		middle = "」的"
+		suffix = "？仅本次查看明文，不修改密级。"
+	)
+	fixed := utf8.RuneCountInString(prefix) + utf8.RuneCountInString(middle) + utf8.RuneCountInString(suffix)
+	budget := wire.StringMost - fixed
+	title = clipText(title, min(200, budget/2))
+	scope = clipText(scope, budget-utf8.RuneCountInString(title))
+	return wire.MCPToolDescribeResult{Summary: prefix + title + middle + scope + suffix}, nil
+}
+
+type commitArgs struct {
+	DraftID         string  `json:"draft_id"`
+	ExpectedVersion *uint64 `json:"expected_version"`
+}
+
+func commitTarget(name wire.MCPToolName, raw wire.MCPToolArguments) (commitArgs, error) {
+	switch name {
+	case "personalprofile_lookup", "personalprofile_prepare_draft":
+		return commitArgs{}, ext.Unsupported("只读工具不支持审批写入。")
+	case "personalprofile_commit_draft":
+	default:
+		return commitArgs{}, &ext.Error{Code: wire.ErrorCodeNoContribution, Message: "未声明的资料库工具。"}
+	}
+	var args commitArgs
+	if jsonv2.Unmarshal(raw, &args, jsonv2.RejectUnknownMembers(true)) != nil || strings.TrimSpace(args.DraftID) == "" || args.ExpectedVersion == nil {
+		return commitArgs{}, &ext.Error{Code: "invalid_params", Message: "提交草稿只能提供原始 draft_id 和 expected_version。"}
+	}
+	return args, nil
+}
+
+func (app *vaultApp) describeDraft(ctx context.Context, raw json.RawMessage) (any, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	open, locale, err := app.toolSnapshot()
+	if err != nil {
+		return nil, err
+	}
+	var params wire.MCPToolCallParams
+	if jsonv2.Unmarshal(raw, &params, jsonv2.RejectUnknownMembers(true)) != nil {
+		return nil, draftError(vault.ErrInvalid)
+	}
+	if params.Contribution == "personalprofile_request_plaintext" {
+		return app.describePlaintext(open, params.Args)
+	}
+	args, err := commitTarget(params.Contribution, params.Args)
+	if err != nil {
+		return nil, err
+	}
+	if open.status != vaultReady || open.service == nil {
+		return nil, unavailable()
+	}
+	draft, err := open.service.ValidateDraft(args.DraftID, *args.ExpectedVersion)
+	if err != nil {
+		return nil, draftError(err)
+	}
+	lang := langFor(cmp.Or(locale, "zh-Hans"))
+	action := lang.t("更新", "Update")
+	if draft.Action == "create_record" {
+		action = lang.t("新建", "Create")
+	}
+	head := fmt.Sprintf(lang.t("%s%s记录 %s。写入字段：", "%s %s record %s. Fields: "), action, builtinName(lang, draft.TemplateID), draft.RecordID)
+	tail := fmt.Sprintf(lang.t("。当前版本 %d，预期版本 %d。", ". Current version %d, expected version %d."), *args.ExpectedVersion, draft.ExpectedVersion)
+	if draft.NewSubject {
+		tail += lang.t("同时新建「本人」主体。", " Also create the Myself subject.")
+	}
+	tail += lang.t("L1 字段可在聊天中显示原文。", " L1 fields can appear in chat as plaintext.")
+	previewBudget := max(1, wire.StringMost-utf8.RuneCountInString(head)-utf8.RuneCountInString(tail))
+	summary := head + clipText(draft.Preview, previewBudget) + tail
+	if !app.touchActivity(open) {
+		return nil, lockedToolError()
+	}
+	return wire.MCPToolDescribeResult{Summary: summary}, nil
+}
+
+func (app *vaultApp) commitDraft(ctx context.Context, raw json.RawMessage) (any, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	open, _, err := app.toolSnapshot()
+	if err != nil {
+		return nil, err
+	}
+	var params wire.MCPToolDoParams
+	if jsonv2.Unmarshal(raw, &params, jsonv2.RejectUnknownMembers(true)) != nil || strings.TrimSpace(string(params.RequestID)) == "" || utf8.RuneCountInString(string(params.RequestID)) > 64 {
+		return nil, &ext.Error{Code: "invalid_params", Message: "仅接受宿主批准并附带 request_id 的请求。"}
+	}
+	if params.Contribution == "personalprofile_request_plaintext" {
+		if open.status != vaultReady || open.service == nil {
+			return nil, unavailable()
+		}
+		selection, err := parsePlaintextSelection(params.Args)
+		if err != nil {
+			return nil, err
+		}
+		reveal, err := open.service.BeginOneTimeReveal(selection, string(params.RequestID))
+		if err != nil {
+			if errors.Is(err, vault.ErrReplay) {
+				return nil, draftError(err)
+			}
+			return nil, projectionError(err)
+		}
+		defer reveal.Abort()
+		if !app.touchActivity(open) {
+			return nil, lockedToolError()
+		}
+		reveal.Commit()
+		return wire.MCPToolCallResult{Text: reveal.Projection.Text}, nil
+	}
+	args, err := commitTarget(params.Contribution, params.Args)
+	if err != nil {
+		return nil, err
+	}
+	if open.status != vaultReady || open.service == nil {
+		return nil, unavailable()
+	}
+	receipt, err := open.service.CommitDraft(args.DraftID, *args.ExpectedVersion, string(params.RequestID))
+	if err != nil {
+		return nil, draftError(err)
+	}
+	app.touchActivity(open)
+	return wire.MCPToolCallResult{Text: fmt.Sprintf("已保存记录 %s，版本 %d。新字段使用模板默认密级，已有密级不变。仅本人可在主导航「个人档案」手动调整并确认降至 L1；届时原文会进入对话。", receipt.RecordID, receipt.Version)}, nil
+}
+
+func draftError(err error) error {
+	switch {
+	case errors.Is(err, store.ErrLocked):
+		return lockedToolError()
+	case isConflictError(err):
+		return &ext.Error{Code: "conflict", Message: "资料库版本已变化或与草稿不符。请先核对最新资料，勿重试旧审批。"}
+	case errors.Is(err, vault.ErrExpired):
+		return &ext.Error{Code: "expired", Message: "草稿已过期，不能提交。请本人确认是否重新准备。"}
+	case errors.Is(err, vault.ErrReplay):
+		return &ext.Error{Code: "replay", Message: "该请求已执行过或结果不确定。请在「个人档案」核对，勿重试。"}
+	case errors.Is(err, vault.ErrUncertain):
+		return &ext.Error{Code: "uncertain", Message: "写入结果不确定。请本人先在主导航「个人档案」核对，勿自动重试。"}
+	case errors.Is(err, vault.ErrForbidden):
+		return &ext.Error{Code: "forbidden", Message: "助手不能处理此内容或调整密级。银行卡、证件、健康隐私、车辆、保单和自定义类型记录请本人在主导航「个人档案」手动录入。勿发送或保存密码、密钥等凭据。"}
+	case errors.Is(err, vault.ErrInvalid):
+		return &ext.Error{Code: "invalid_params", Message: "草稿无效、已失效或字段与模板不符。请核对资料，勿自动重试。"}
+	default:
+		return unavailable()
+	}
+}

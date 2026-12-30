@@ -22,6 +22,11 @@ func historyResponse(runs []ScheduleRun) map[string]any {
 	for i := range runs {
 		runs[i].Of, runs[i].WatchExtendedUntil = time.Time{}, time.Time{}
 		runs[i].StreakDeferred = false
+		runs[i].ProgressSaved = runs[i].StateClaim.Saved != 0
+		runs[i].StateClaim = runStateClaim{}
+		runs[i].OwnerAnswer = ownerAnswerReceipt{}
+		runs[i].QuestionChecks = checkBatch{}
+		runs[i].ToolRecovery = toolRecovery{}
 		if !runs[i].Phase.Unresolved() && !runs[i].DeliveryUnknown {
 			final = append(final, runs[i])
 		}
@@ -81,18 +86,59 @@ func matchesRun(items []proto.Item, r ScheduleRun, key string) bool {
 		return false
 	}
 	src := prompts.ItemSource(items[0])
-	return src != nil && src.ScheduleRunID == "" && runKeyIn(items[0]) == key && currentTaskStateRun(items, key)
+	if src == nil || src.ScheduleRunID != "" || runKeyIn(items[0]) != key {
+		return false
+	}
+	_, current := currentRunEvidenceSlice(items, key)
+	return current
 }
 
 func (c *Component) runSucceeded(ctx context.Context, run ScheduleRun, s proto.Session, key string) ([]proto.Item, bool) {
 	items, ok := c.host.LastTurnItems(ctx, run.MachineID, run.SessionID)
-	if !ok || s.TurnError != "" || turnAPIError(items) != "" || !closedRun(s, items) {
+	reject := func(reason string) ([]proto.Item, bool) {
+		c.host.Logf("scheduled run confirmation rejected run_id=%s session_id=%s reason=%s", run.ID, run.SessionID, reason)
 		return nil, false
 	}
-	native := matchesRun(items, run, key) && runOutput(items)
-	mergedCurrent := key != "" && currentRunSuccessOutput(items, key)
-	if !(native || mergedCurrent) || !c.stillEnded(ctx, run.MachineID, run.SessionID, items) {
-		return nil, false
+	switch {
+	case !ok:
+		return reject("turn_unreadable")
+	case s.TurnError != "":
+		return reject("session_turn_error")
+	case turnAPIError(items) != "":
+		return reject("reply_api_error")
+	}
+	if reason := runClosureFailure(s, items); reason != "" {
+		return reject(reason)
+	}
+	if key != "" && !matchesRun(items, run, key) {
+		if idx, _ := latestRunPromptFor(items, key, run.ID); idx < 0 {
+			if window := c.readTaskStateHistoryWindow(ctx, run.MachineID, run.SessionID, key, run.ID); window.read && len(window.items) > 0 {
+				if turn, current := currentRunEvidenceSliceFor(window.items, key, run.ID); current && len(turn) > 0 {
+					items = turn
+					if turnAPIError(items) != "" {
+						return reject("reply_api_error")
+					}
+					if reason := runClosureFailure(s, items); reason != "" {
+						return reject(reason)
+					}
+				}
+			}
+		}
+	}
+	if matchesRun(items, run, key) {
+		if !runOutput(items) {
+			return reject("missing_output")
+		}
+	} else if key == "" {
+		return reject("prompt_mismatch")
+	} else if !currentRunSuccessOutputFor(items, key, run.ID) {
+		if _, current := currentRunEvidenceSliceFor(items, key, run.ID); !current {
+			return reject("prompt_mismatch")
+		}
+		return reject("incomplete_output")
+	}
+	if reason := c.endRecheckFailure(ctx, run.MachineID, run.SessionID, items); reason != "" {
+		return reject(reason)
 	}
 	return items, true
 }
@@ -146,19 +192,37 @@ func (c *Component) saveRunStateLocked(sc *Schedule) error {
 // Require a closed turn and actual output, and never count a report file,
 // narration, or the mere absence of an API error as success.
 func closedRun(s proto.Session, items []proto.Item) bool {
-	if s.Status == proto.StatusOffline || s.Status == proto.StatusInterrupted || s.State == proto.StateNeedsYou ||
-		s.BackgroundWorking || schedulewatch.RunBackground(items, 0) > 0 || schedulewatch.ConcreteUserWait(s) || schedulewatch.SessionInProgress(s) {
-		return false
-	}
-	if key, _ := transcript.LastTurnEndForSession(s, items); key == "" {
-		return false
+	return runClosureFailure(s, items) == ""
+}
+
+func runClosureFailure(s proto.Session, items []proto.Item) string {
+	switch {
+	case s.Status == proto.StatusOffline:
+		return "offline"
+	case s.Status == proto.StatusInterrupted:
+		return "interrupted"
+	case s.State == proto.StateNeedsYou || schedulewatch.ConcreteUserWait(s):
+		return "waiting_for_user"
+	case s.BackgroundWorking || schedulewatch.RunBackground(items, 0) > 0:
+		return "background_work"
+	case schedulewatch.SessionInProgress(s):
+		return "session_in_progress"
 	}
 	for _, it := range items {
+		if it.ModelRefusal != nil && it.ModelRefusal.Subtype != "model_refusal_fallback" {
+			return "model_refusal"
+		}
 		if it.Kind == proto.KindNotice && it.Text == transcript.InterruptedNotice {
-			return false
+			return "interrupted"
 		}
 	}
-	return true
+	if key, _ := transcript.LastTurnEndForSession(s, items); key == "" {
+		if !schedulewatch.RunPromptAnswered(items, 0, TurnDurationKind) {
+			return "unfinished_turn"
+		}
+		return "missing_turn_end"
+	}
+	return ""
 }
 
 func runOutput(items []proto.Item) bool {
@@ -189,7 +253,7 @@ func (c *Component) recoveredRunSuccess(ctx context.Context, run ScheduleRun, it
 		c.sched.Mu.Unlock()
 		// Upstream recovers ordinary one-off receipts even after their task left the list. A recurring/page run carries
 		// a state key and cannot use that exception to bypass its missing postcondition evidence.
-		return key == ""
+		return key == "" && run.OwnerAnswer.Card == ""
 	}
 	task := c.sched.Tasks[i]
 	c.sched.Mu.Unlock()
@@ -250,7 +314,7 @@ func (c *Component) ReconcileRun(ctx context.Context, machine, sid string) {
 	}
 	id = runInput(items)
 	for _, r := range candidates {
-		if r.ID != id {
+		if r.ID != id || r.OwnerAnswer.Card != "" {
 			continue
 		}
 		text := s.TurnError
@@ -259,6 +323,13 @@ func (c *Component) ReconcileRun(ctx context.Context, machine, sid string) {
 		}
 		if !c.stillEnded(ctx, machine, sid, items) {
 			return
+		}
+		if text == "" && runOutput(items) {
+			var known bool
+			if text, known = c.questionCheckFailure(ctx, r); !known {
+				return
+			}
+			r.ToolRecovery.ChecksMissing = text != ""
 		}
 		r.DeliveryUnknown = false // the exact injected prompt and its end prove delivery
 		switch {
@@ -269,6 +340,7 @@ func (c *Component) ReconcileRun(ctx context.Context, machine, sid string) {
 			if !c.recoveredRunSuccess(ctx, r, items) {
 				return
 			}
+			r.ToolRecovery.ShellOnly = shellOnlyTurn(r, items)
 			r.Phase = assistantwire.ScheduleSucceeded
 			c.UpdateRun(r, RunOK, "", true)
 		}

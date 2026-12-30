@@ -149,6 +149,9 @@ type cardSourceCaptureHost struct {
 	sources []string
 }
 
+// PhysicalDeviceLayer is absent from this lightweight test host.
+func (cardSourceCaptureHost) PhysicalDeviceLayer() DeviceLayer { return nil }
+
 func (h *cardSourceCaptureHost) Push(ctx context.Context, n assistantwire.Notification) {
 	h.sources = append(h.sources, platform.CardSource(ctx))
 	h.Host.Push(ctx, n)
@@ -189,6 +192,15 @@ func (w *windowStoreL3) LoadSpendCapWindow(_ context.Context, win string, start 
 		return w.daily, start.Add(time.Minute), true, nil
 	}
 	return assistantwire.SpendingCapWindowUsage{}, time.Time{}, false, nil
+}
+
+func (w *windowStoreL3) UpsertSpendCapWindows(ctx context.Context, windows []assistantwire.SpendingCapWindowUsage, _ int64) error {
+	for _, u := range windows {
+		if err := w.UpsertSpendCapWindow(ctx, u); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (w *windowStoreL3) UpsertSpendCapWindow(_ context.Context, u assistantwire.SpendingCapWindowUsage) error {

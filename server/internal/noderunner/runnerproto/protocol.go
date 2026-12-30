@@ -60,6 +60,11 @@ type Handshake struct {
 	LastSeq   uint64 `json:"last_seq"`
 	// NoReplay attaches as a control-only client without validating LastSeq or streaming output events.
 	NoReplay bool `json:"no_replay,omitempty"`
+	// Controller names the client that attaches, and Reattach asks for its lost connection back: the host refuses that
+	// when another controller attached since. A host that does so says it in its ready event (Event.Reattach); one from
+	// before these fields ignores them, and attaches any controller.
+	Controller string `json:"controller,omitempty"`
+	Reattach   bool   `json:"reattach,omitempty"`
 }
 
 type RequestType string
@@ -74,11 +79,14 @@ const (
 )
 
 type Request struct {
-	Type   RequestType `json:"type"`
-	Token  string      `json:"token,omitempty"`
-	Data   []byte      `json:"data,omitempty"`
-	Signal string      `json:"signal,omitempty"`
-	Idle   bool        `json:"idle,omitempty"`
+	// HoldReplay on a heartbeat reserves the journal across a resident
+	// handover. Omitted by older peers and ordinary liveness checks.
+	HoldReplay *bool       `json:"hold_replay,omitempty"`
+	Type       RequestType `json:"type"`
+	Token      string      `json:"token,omitempty"`
+	Data       []byte      `json:"data,omitempty"`
+	Signal     string      `json:"signal,omitempty"`
+	Idle       bool        `json:"idle,omitempty"`
 	// Seq numbers an input of the session from 1 (sessionhost.Input). The host writes each sequence to the child at
 	// most once and drops an input at or below the last one it wrote, so a controller may replay its queue after a
 	// handover. 0 is an unnumbered input, always written (a controller from before input sequences).
@@ -110,6 +118,8 @@ type Event struct {
 	// InSeq, on EventReady, is the last numbered input the host wrote to the child (Request.Seq); with it Seq is the
 	// last output sequence the host produced. An older host leaves both out.
 	InSeq uint64 `json:"in_seq,omitempty"`
+	// Reattach, on EventReady, says that the host refuses a Handshake.Reattach of a controller another one replaced.
+	Reattach bool `json:"reattach,omitempty"`
 }
 
 // Ended is a runner's record that its child exited, written as <conv>.ended beside the metadata when the child exits

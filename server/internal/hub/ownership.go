@@ -17,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
+	"github.com/nwverse/persona/server/internal/hub/machinecards/assignment"
 	"github.com/nwverse/persona/server/internal/hub/routeowner"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -156,6 +157,7 @@ type ownerCache struct {
 	gen   uint64 // bumped by ownersChanged: a read that began before it does not keep what it read
 
 	lastDef    string    // stale-while-revalidate snapshot for broadcasts; cleared by ownersChanged
+	seen       string    // the last default read, kept through ownersChanged (lastDefaultOwner)
 	refreshing bool      // coalesces background default-owner refreshes to one goroutine
 	refreshID  uint64    // monotonic token so stale refreshes cannot clear a newer generation's state
 	errUntil   time.Time // short failure backoff for broadcast hot path
@@ -190,11 +192,38 @@ func (h *Hub) defaultOwnerOrErr(ctx context.Context) (string, error) {
 	}
 	c.mu.Lock()
 	if c.gen == gen { // the roster did not change while it was read
-		c.def, c.lastDef, c.until = def, def, time.Now().Add(defaultOwnerTTL)
+		c.def, c.lastDef, c.seen, c.until = def, def, def, time.Now().Add(defaultOwnerTTL)
 		c.errUntil = time.Time{}
 	}
 	c.mu.Unlock()
 	return def, nil
+}
+
+// lastDefaultOwner is the default manager as last read, "" before the first read: it never waits for the database, and
+// asks for a new one in the background when it is not a fresh one.
+func (h *Hub) lastDefaultOwner() string {
+	c := &h.owners
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if now := time.Now(); c.def == "" || !now.Before(c.until) {
+		h.refreshOwnerLocked(context.Background(), now)
+	}
+	return c.seen
+}
+
+// refreshOwnerLocked reads the default manager again in the background, one read at a time and none right after a
+// failed one. h.owners.mu is held.
+func (h *Hub) refreshOwnerLocked(ctx context.Context, now time.Time) {
+	c := &h.owners
+	if c.refreshing || now.Before(c.errUntil) || h.deployCtx != nil && h.deployCtx.Err() != nil {
+		return
+	}
+	c.refreshing = true
+	c.refreshID++
+	if ctx == nil || ctx.Done() == nil {
+		ctx = cmp.Or(h.deployCtx, context.Background())
+	}
+	go h.refreshDefaultOwner(ctx, c.gen, c.refreshID)
 }
 
 // defaultOwnerForBroadcast returns the cached default manager without stalling broadcast delivery
@@ -211,18 +240,7 @@ func (h *Hub) defaultOwnerForBroadcast(ctx context.Context) (string, bool) {
 	}
 	if c.lastDef != "" {
 		def := c.lastDef
-		if !c.refreshing && !now.Before(c.errUntil) && (h.deployCtx == nil || h.deployCtx.Err() == nil) {
-			c.refreshing = true
-			c.refreshID++
-			myID, gen := c.refreshID, c.gen
-			c.mu.Unlock()
-			parent := ctx
-			if parent == nil || parent.Done() == nil {
-				parent = cmp.Or(h.deployCtx, context.Background())
-			}
-			go h.refreshDefaultOwner(parent, gen, myID)
-			return def, true
-		}
+		h.refreshOwnerLocked(ctx, now)
 		c.mu.Unlock()
 		return def, true
 	}
@@ -266,7 +284,7 @@ func (h *Hub) refreshDefaultOwner(parent context.Context, gen, myID uint64) {
 		if err != nil {
 			c.errUntil = time.Now().Add(defaultOwnerTTL)
 		} else {
-			c.def, c.lastDef, c.until = def, def, time.Now().Add(defaultOwnerTTL)
+			c.def, c.lastDef, c.seen, c.until = def, def, def, time.Now().Add(defaultOwnerTTL)
 			c.errUntil = time.Time{}
 		}
 	}
@@ -367,16 +385,7 @@ func (h *Hub) entryOwnerKnown(mid string) (string, bool) {
 			break
 		}
 	}
-	if required && d.assignFailed {
-		return unknownMachineOwner, false
-	}
-	if o := d.assign[mid]; o != "" {
-		return o, true
-	}
-	if required {
-		return unknownMachineOwner, false
-	}
-	return h.devicesOwner(), true
+	return h.devices.owners.ForEntry(mid, h.devicesOwner(), required)
 }
 
 // sessionOwner is the manager session sid on machine mid belongs to: its machine's (a manager's own conversation runs
@@ -393,7 +402,7 @@ func (h *Hub) conversationOwner(sid string) string {
 
 // interactionOwner is the manager that reported pending interaction id; "" when it is not pending.
 func (h *Hub) interactionOwner(id string) string {
-	if ix, ok := h.pendingInteraction(id); ok {
+	if ix, ok := h.reported.cards.Find(id); ok {
 		return ix.Manager
 	}
 	return ""
@@ -429,7 +438,7 @@ func (h *Hub) reviewMachineScope(ctx context.Context, from string) (allowed, exc
 	for _, mc := range entries {
 		seen[mc.ID] = struct{}{}
 	}
-	for mid := range d.assign {
+	for _, mid := range h.devices.owners.MachineIDs() {
 		seen[mid] = struct{}{}
 	}
 	for mid := range d.kept {
@@ -475,7 +484,7 @@ func (h *Hub) byExecutionMachine(r *http.Request) (string, error) {
 		return h.requestManager(r)
 	}
 	if mid := routeowner.ExecutionMachine(r); mid != "" {
-		if owner, known := h.entryOwnerKnown(mid); known && owner != unknownMachineOwner {
+		if owner, known := h.entryOwnerKnown(mid); known && owner != assignment.Unavailable {
 			return owner, nil
 		}
 	}

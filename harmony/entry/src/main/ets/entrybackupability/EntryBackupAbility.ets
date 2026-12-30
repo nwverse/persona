@@ -1,6 +1,7 @@
 import { hilog } from '@kit.PerformanceAnalysisKit';
-import { bundleManager } from '@kit.AbilityKit';
-import { BackupExtensionAbility, BundleVersion, fileIo } from '@kit.CoreFileKit';
+import { getCachedVersionCode } from '../platform/BundleInfoCache';
+import type { BusinessError } from '@kit.BasicServicesKit';
+import { BackupExtensionAbility, type BundleVersion, fileIo } from '@kit.CoreFileKit';
 import { preferences } from '@kit.ArkData';
 import { util } from '@kit.ArkTS';
 import {
@@ -8,6 +9,7 @@ import {
   BACKUP_MANIFEST_MAX_BYTES,
   BACKUP_MANIFEST_TMP_FILENAME,
   BACKUP_SAFE_PREF_STORES,
+  type BackupPrimitiveValue,
   buildBackupExtensionResultJson,
   parseAndValidateBackupManifestForRestore,
   resolveSafeBackupFilePath,
@@ -26,31 +28,30 @@ interface ManifestReadResult {
 
 interface StoreReadResult {
   stores: Record<string, Record<string, Object>>;
-  readOk: number;
   failedStores: number;
 }
 
+interface RestoreStore {
+  store: preferences.Preferences;
+  entries: Record<string, BackupPrimitiveValue>;
+  before: Record<string, preferences.ValueType>;
+  attempted: string[];
+}
+
 /**
- * Privacy-safe `BackupExtensionAbility` (Wave 76).
+ * Privacy-safe `BackupExtensionAbility`.
  * Exports and restores ONLY positive-allowlisted UI preference keys from allowlisted stores via
  * a bounded, secret-scrubbed UTF-8 JSON manifest (`<= 64 KiB`). Never backs up credentials,
  * databases, recordings, attachments, or demo/health/widget caches, and never logs pref values.
  */
 export default class EntryBackupAbility extends BackupExtensionAbility {
   private resolveInstalledVersionCode(): number {
-    try {
-      const info = bundleManager.getBundleInfoForSelfSync(bundleManager.BundleFlag.GET_BUNDLE_INFO_DEFAULT);
-      const ver = info?.versionCode;
-      if (typeof ver === 'number' && Number.isInteger(ver) && ver > 0) {
-        return ver;
-      }
-    } catch (_) {}
-    return 0;
+    const ver = getCachedVersionCode();
+    return Number.isSafeInteger(ver) && ver > 0 ? ver : 0;
   }
 
   private async readAllowlistedStores(): Promise<StoreReadResult> {
     const out: Record<string, Record<string, Object>> = {};
-    let readOk = 0;
     let failedStores = 0;
     for (let i = 0; i < BACKUP_SAFE_PREF_STORES.length; i++) {
       const storeName = BACKUP_SAFE_PREF_STORES[i];
@@ -59,65 +60,78 @@ export default class EntryBackupAbility extends BackupExtensionAbility {
         const all = await store.getAll();
         if (all && typeof all === 'object' && !Array.isArray(all)) {
           out[storeName] = all as Record<string, Object>;
+        } else {
+          failedStores++;
         }
-        readOk++;
       } catch (_) {
         failedStores++;
       }
     }
-    return { stores: out, readOk: readOk, failedStores: failedStores };
+    return { stores: out, failedStores: failedStores };
   }
 
-  private unlinkQuietly(filePath: string): void {
+  private async unlinkQuietly(filePath: string): Promise<void> {
     try {
-      if (filePath && fileIo.accessSync(filePath)) {
-        fileIo.unlinkSync(filePath);
+      if (filePath && await fileIo.access(filePath)) {
+        await fileIo.unlink(filePath);
       }
     } catch (_) {}
   }
 
-  private writeFileAtomically(targetPath: string, tmpPath: string, content: string): void {
+  private async writeFileAtomically(targetPath: string, tmpPath: string, content: string): Promise<void> {
     let file: fileIo.File | undefined = undefined;
     try {
-      // Remove any stale temp file before starting the write (Reviewer B P3).
-      this.unlinkQuietly(tmpPath);
+      // Remove any stale temp file before starting the write.
+      await this.unlinkQuietly(tmpPath);
       const encoder = new util.TextEncoder();
       const bytes = encoder.encodeInto(content);
-      file = fileIo.openSync(tmpPath, fileIo.OpenMode.CREATE | fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.TRUNC);
+      file = await fileIo.open(tmpPath, fileIo.OpenMode.CREATE | fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.TRUNC);
       let offset = 0;
       while (offset < bytes.byteLength) {
         const sliceBuf = bytes.buffer.slice(
           bytes.byteOffset + offset,
           bytes.byteOffset + bytes.byteLength
         );
-        const written = fileIo.writeSync(file.fd, sliceBuf);
-        if (typeof written !== 'number' || !Number.isFinite(written) || written <= 0) {
+        const written = await fileIo.write(file.fd, sliceBuf);
+        if (typeof written !== 'number' || !Number.isSafeInteger(written) || written <= 0 || written > sliceBuf.byteLength) {
           throw new Error('backup_incomplete_write');
         }
         offset += written;
       }
-      fileIo.fsyncSync(file.fd);
-      fileIo.closeSync(file);
+      await fileIo.fsync(file.fd);
+      const closingFile = file;
       file = undefined;
-      fileIo.renameSync(tmpPath, targetPath);
-      this.unlinkQuietly(tmpPath);
-    } catch (err) {
+      await fileIo.close(closingFile);
+      await fileIo.rename(tmpPath, targetPath);
+      await this.unlinkQuietly(tmpPath);
+    } catch (_) {
       if (file !== undefined) {
+        const closingFile = file;
+        file = undefined;
         try {
-          fileIo.closeSync(file);
-        } catch (_) {}
+          await fileIo.close(closingFile);
+        } catch (closeErr) {
+          const code = closeErr ? (closeErr as Object as Record<string, Object>)['code'] : undefined;
+          hilog.warn(DOMAIN, TAG, 'write close failed code=%{public}d', typeof code === 'number' ? code : 0);
+        }
       }
-      this.unlinkQuietly(tmpPath);
-      throw new Error(String((err as Error)?.message || 'backup_write_failed'));
+      await this.unlinkQuietly(tmpPath);
+      throw new Error('backup_write_failed');
     }
   }
 
-  private readManifestSafely(targetPath: string): ManifestReadResult {
+  private async readManifestSafely(targetPath: string): Promise<ManifestReadResult> {
+    let file: fileIo.File | undefined = undefined;
     try {
-      if (!fileIo.accessSync(targetPath)) {
-        return { status: 'missing', content: '' };
+      try {
+        file = await fileIo.open(targetPath, fileIo.OpenMode.READ_ONLY);
+      } catch (openError) {
+        if ((openError as BusinessError)?.code === 13900002) {
+          return { status: 'missing', content: '' };
+        }
+        return { status: 'io_error', content: '' };
       }
-      const stat = fileIo.statSync(targetPath);
+      const stat = await fileIo.stat(file.fd);
       if (!stat || typeof stat.size !== 'number' || !Number.isFinite(stat.size)) {
         return { status: 'io_error', content: '' };
       }
@@ -127,21 +141,50 @@ export default class EntryBackupAbility extends BackupExtensionAbility {
       if (stat.size > BACKUP_MANIFEST_MAX_BYTES) {
         return { status: 'too_large', content: '' };
       }
-      const content = fileIo.readTextSync(targetPath);
+      const buf = new ArrayBuffer(stat.size);
+      const read = await fileIo.read(file.fd, buf, { offset: 0, length: stat.size });
+      if (typeof read !== 'number' || read !== stat.size) {
+        return { status: 'io_error', content: '' };
+      }
+      const content = util.TextDecoder.create('utf-8', { fatal: true }).decodeToString(new Uint8Array(buf, 0, read));
       if (typeof content !== 'string' || !content.trim()) {
         return { status: 'empty', content: '' };
+      }
+      if (new util.TextEncoder().encodeInto(content).byteLength !== stat.size || content.includes('\uFFFD')) {
+        return { status: 'io_error', content: '' };
       }
       return { status: 'ok', content: content };
     } catch (_) {
       return { status: 'io_error', content: '' };
+    } finally {
+      if (file !== undefined) {
+        try {
+          await fileIo.close(file);
+        } catch (closeErr) {
+          const code = closeErr ? (closeErr as Object as Record<string, Object>)['code'] : undefined;
+          hilog.warn(DOMAIN, TAG, 'read close failed code=%{public}d', typeof code === 'number' ? code : 0);
+        }
+      }
     }
   }
 
-  private cleanupTempFiles(): void {
+  // Only the named file in application filesDir is in backup_config.includes.
+  // fullBackupOnly unpacks it below backupDir/restore, never over live stores.
+  private manifestDirectory(restoring: boolean): string {
+    const staging = this.context?.backupDir || '';
+    if (!resolveSafeBackupFilePath(staging, BACKUP_MANIFEST_FILENAME)) return '';
+    // Older extension contexts supplied only a staging directory.
+    if (!this.context.getApplicationContext) return staging;
+    const files = this.context.getApplicationContext().filesDir;
+    if (files !== '/data/storage/el2/base/files') return '';
+    return restoring ? staging.replace(/\/+$/, '') + '/restore' + files : files;
+  }
+
+  private async cleanupTempFiles(): Promise<void> {
     try {
-      const backupDir = this.context?.backupDir || '';
+      const backupDir = this.manifestDirectory(false);
       const tmpPath = resolveSafeBackupFilePath(backupDir, BACKUP_MANIFEST_TMP_FILENAME);
-      this.unlinkQuietly(tmpPath);
+      await this.unlinkQuietly(tmpPath);
     } catch (_) {}
   }
 
@@ -151,7 +194,7 @@ export default class EntryBackupAbility extends BackupExtensionAbility {
 
   async onBackupEx(_backupInfo: string): Promise<string> {
     try {
-      const backupDir = this.context?.backupDir || '';
+      const backupDir = this.manifestDirectory(false);
       const targetPath = resolveSafeBackupFilePath(backupDir, BACKUP_MANIFEST_FILENAME);
       const tmpPath = resolveSafeBackupFilePath(backupDir, BACKUP_MANIFEST_TMP_FILENAME);
       if (!targetPath || !tmpPath) {
@@ -159,7 +202,7 @@ export default class EntryBackupAbility extends BackupExtensionAbility {
       }
       const readResult = await this.readAllowlistedStores();
       if (readResult.failedStores > 0) {
-        // Never overwrite a known-good manifest with a partial export (Astra P1-07).
+        // Never overwrite a known-good manifest with a partial export.
         return buildBackupExtensionResultJson(-1, 'backup_read_incomplete');
       }
       const installedVer = this.resolveInstalledVersionCode();
@@ -167,7 +210,7 @@ export default class EntryBackupAbility extends BackupExtensionAbility {
         return buildBackupExtensionResultJson(-1, 'installed_version_unavailable');
       }
       const exported = sanitizeBackupManifestForExport(readResult.stores, Date.now(), installedVer);
-      this.writeFileAtomically(targetPath, tmpPath, exported.json);
+      await this.writeFileAtomically(targetPath, tmpPath, exported.json);
       hilog.info(
         DOMAIN,
         TAG,
@@ -178,23 +221,65 @@ export default class EntryBackupAbility extends BackupExtensionAbility {
       );
       return buildBackupExtensionResultJson(0, 'ok');
     } catch (_) {
-      this.cleanupTempFiles();
+      await this.cleanupTempFiles();
       return buildBackupExtensionResultJson(-1, 'backup_failed');
     }
+  }
+
+  private async rollbackSettings(stores: RestoreStore[]): Promise<boolean> {
+    let ok = true;
+    for (let i = stores.length - 1; i >= 0; i--) {
+      const change = stores[i];
+      if (change.attempted.length === 0) continue;
+      const store = change.store;
+      for (const key of change.attempted) {
+        try {
+          // Do not overwrite a preference changed by another writer since our put.
+          if (await store.get(key, '') !== change.entries[key]) continue;
+          if (change.before[key] === undefined) await store.delete(key);
+          else await store.put(key, change.before[key]);
+        } catch (_) {
+          ok = false;
+        }
+      }
+      // Even a failed put/flush can mutate the shared cache. Persist every
+      // repair and check for missing writes without abandoning earlier stores.
+      try {
+        await store.flush();
+        const after = await store.getAll() as Record<string, preferences.ValueType>;
+        for (const key of change.attempted) {
+          if (after[key] !== change.before[key]) ok = false;
+        }
+      } catch (_) {
+        ok = false;
+      }
+    }
+    return ok;
   }
 
   async onRestore(bundleVersion: BundleVersion): Promise<void> {
     await this.onRestoreEx(bundleVersion, '');
   }
 
-  async onRestoreEx(bundleVersion: BundleVersion, _restoreInfo: string): Promise<string> {
+  // The legacy and extended callbacks can overlap. Serialize the comparisons
+  // with the writes so neither observes a second restore's unflushed cache.
+  private restoreQueue: Promise<void> = Promise.resolve();
+
+  onRestoreEx(bundleVersion: BundleVersion, _restoreInfo: string): Promise<string> {
+    const sourceCode = bundleVersion?.code ?? 0;
+    const result = this.restoreQueue.then((): Promise<string> => this.restoreManifest(sourceCode));
+    this.restoreQueue = result.then((): void => {}, (): void => {});
+    return result;
+  }
+
+  private async restoreManifest(sourceCode: number): Promise<string> {
     try {
-      const backupDir = this.context?.backupDir || '';
+      const backupDir = this.manifestDirectory(true);
       const targetPath = resolveSafeBackupFilePath(backupDir, BACKUP_MANIFEST_FILENAME);
       if (!targetPath) {
         return buildBackupExtensionResultJson(-1, 'invalid_backup_dir');
       }
-      const readResult = this.readManifestSafely(targetPath);
+      const readResult = await this.readManifestSafely(targetPath);
       if (readResult.status === 'missing') {
         return buildBackupExtensionResultJson(0, 'no_manifest');
       }
@@ -217,45 +302,51 @@ export default class EntryBackupAbility extends BackupExtensionAbility {
       const validation = parseAndValidateBackupManifestForRestore(
         readResult.content,
         installedVer,
-        Date.now()
+        Date.now(),
+        sourceCode
       );
       if (!validation.ok) {
         hilog.info(DOMAIN, TAG, 'restore rejected reason=%{public}s', validation.reason);
         return buildBackupExtensionResultJson(-1, validation.reason);
       }
-      const storeNames = Object.keys(validation.entries);
-      let appliedKeys = 0;
-      let failedStores = 0;
-      for (let i = 0; i < storeNames.length; i++) {
-        const storeName = storeNames[i];
-        const kv = validation.entries[storeName];
-        try {
-          const store = await preferences.getPreferences(this.context, storeName);
-          const keys = Object.keys(kv);
-          for (let k = 0; k < keys.length; k++) {
-            const key = keys[k];
-            await store.put(key, kv[key]);
-          }
-          await store.flush();
-          // Count applied keys ONLY after flush succeeds (Astra P1-07).
-          appliedKeys += keys.length;
-        } catch (_) {
-          failedStores++;
+      // Read every target before the first mutation. A snapshot failure must
+      // leave even the stores that were successfully read untouched.
+      const stores: RestoreStore[] = [];
+      for (const name of Object.keys(validation.entries)) {
+        const store = await preferences.getPreferences(this.context, name);
+        const before = await store.getAll() as Record<string, preferences.ValueType>;
+        if (!before || typeof before !== 'object' || Array.isArray(before)) {
+          return buildBackupExtensionResultJson(-1, 'restore_read_failed');
         }
+        stores.push({ store, entries: validation.entries[name], before, attempted: [] });
       }
-      if (failedStores > 0) {
-        hilog.info(
-          DOMAIN,
-          TAG,
-          'restore incomplete applied=%{public}d failedStores=%{public}d rejected=%{public}d',
-          appliedKeys,
-          failedStores,
-          validation.rejectedKeys
-        );
-        return buildBackupExtensionResultJson(
-          -1,
-          appliedKeys > 0 ? 'partial_restore' : 'restore_failed'
-        );
+      let appliedKeys = 0;
+      try {
+        for (const change of stores) {
+          // Another writer can edit this store while an earlier store flushes.
+          // Compare and apply every key in one synchronous turn so no async yield
+          // can slip an intervening edit between checking and writing this store.
+          const keys = Object.keys(change.entries);
+          const current = change.store.getAllSync() as Record<string, preferences.ValueType>;
+          if (!current || typeof current !== 'object' || Array.isArray(current)) throw new Error('restore_read_failed');
+          if (keys.some((key: string): boolean => current[key] !== change.before[key])) {
+            const rolledBack = await this.rollbackSettings(stores);
+            return buildBackupExtensionResultJson(-1, rolledBack ? 'restore_conflict' : 'restore_rollback_failed');
+          }
+          for (const key of keys) {
+            if (change.before[key] === change.entries[key]) continue;
+            change.attempted.push(key);
+            change.store.putSync(key, change.entries[key]);
+            appliedKeys++;
+          }
+          // A retry may see matching but unflushed values after an undo failure.
+          await change.store.flush();
+        }
+      } catch (_) {
+        const rolledBack = await this.rollbackSettings(stores);
+        const reason = rolledBack ? 'restore_failed' : 'restore_rollback_failed';
+        hilog.info(DOMAIN, TAG, 'restore failed reason=%{public}s', reason);
+        return buildBackupExtensionResultJson(-1, reason);
       }
       hilog.info(
         DOMAIN,
@@ -272,7 +363,6 @@ export default class EntryBackupAbility extends BackupExtensionAbility {
   }
 
   async onRelease(_scenario: number): Promise<void> {
-    this.cleanupTempFiles();
-    await Promise.resolve();
+    await this.cleanupTempFiles();
   }
 }

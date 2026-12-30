@@ -5,24 +5,30 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 
-	filelocal "github.com/nwverse/persona/server/internal/machineops/local"
-	"github.com/nwverse/persona/server/internal/machineops/local/machinefile"
+	"github.com/nwverse/persona/server/internal/devicewire"
+	"github.com/nwverse/persona/server/internal/localpath"
+	filelocal "github.com/nwverse/persona/server/internal/node/machineops/local"
+	"github.com/nwverse/persona/server/internal/node/machineops/local/machinefile"
+	"github.com/nwverse/persona/server/internal/node/workspace"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// machinePathOptions is the node alias for the leaf resolution options. The
-// white-box boundary tests construct it directly.
-type machinePathOptions = filelocal.BrowserPathOptions
-
-// machinePathResolution is the node alias for the validated resolution result.
-type machinePathResolution = filelocal.BrowserPathResolution
+// machineFileUploads owns the Node field that holds the streaming-upload
+// session registry; the concrete registry and its session state live in
+// machineops/local.
+type machineFileUploads struct {
+	reg filelocal.UploadRegistry
+}
 
 // browserHost adapts the Node path-guard kernel and its filesystem primitives to
 // the machineops/local BrowserHost port. The browser engine owns the
 // orchestration; the node keeps the security guards and platform explanations.
 type browserHost struct{ n *Node }
+
+var _ filelocal.BrowserHost = browserHost{}
 
 func (h browserHost) Home() string { return h.n.home }
 
@@ -40,8 +46,6 @@ func (h browserHost) ExplainDenied(path string, err error) error {
 	return explainDenied(path, h.n.home, err)
 }
 
-func (h browserHost) ExplainRename(shown string, err error) error { return explainRename(shown, err) }
-
 func (h browserHost) StatSafe(path string) (string, os.FileInfo, error) {
 	return h.n.statSafe(path)
 }
@@ -58,15 +62,13 @@ func (h browserHost) InDataDirs(p string) []string { return h.n.inDataDirs(p) }
 
 func (h browserHost) SecretBehind(next string) bool { return h.n.secretBehind(next) }
 
-func (h browserHost) LongPath(p string) string { return longPath(p) }
-
 func (h browserHost) RenameExclusive(from, to string) error { return renameExcl(from, to) }
 
 func (h browserHost) PastRevision(real string, old os.FileInfo) {
-	pastRevision(real, old)
+	filelocal.PastRevision(real, old)
 }
 
-func (h browserHost) LogicalDriveRoots() []string { return logicalDriveRoots() }
+func (h browserHost) LogicalDriveRoots() []string { return machinefile.EnumerateLogicalDriveRoots() }
 
 func (h browserHost) ListWorkspaces(ctx context.Context) (proto.WorkspacesResponse, error) {
 	return h.n.listWorkspaces(ctx)
@@ -78,19 +80,21 @@ func (h browserHost) PreviewAfterRead() func() { return h.n.machineFilePreviewAf
 
 func (h browserHost) WriteBeforeVerify() func() { return h.n.machineFileWriteBeforeVerify }
 
-// browserEngine builds a stateless engine over this node's guard host. Upload
-// sessions live in n.mfUps (a long-lived Node field).
-func (n *Node) browserEngine() *filelocal.BrowserEngine {
-	return filelocal.NewBrowserEngine(browserHost{n: n})
+func (n *Node) machineUploadLimit() int64 {
+	if n.machineFileUploadMaxBytes > 0 {
+		return n.machineFileUploadMaxBytes
+	}
+	return proto.MachineFileUploadMaxBytes
 }
 
 // handleMachineFiles dispatches machine file browser RPCs (Phase 6A reads +
 // Phase 6B writes/uploads). A read of a path that is not there answers
 // not_found (readMissing); the writes say so themselves (errNotFound).
 func (n *Node) handleMachineFiles(ctx context.Context, method string, params json.RawMessage) (any, error) {
+	eng := filelocal.NewBrowserEngine(browserHost{n: n})
 	switch method {
 	case proto.MethodMachineFilesRoots:
-		return n.machineFileRoots(ctx), nil
+		return eng.Roots(ctx), nil
 	case proto.MethodMachineFilesList:
 		var req proto.MachineFileListRequest
 		if len(params) > 0 {
@@ -98,169 +102,310 @@ func (n *Node) handleMachineFiles(ctx context.Context, method string, params jso
 				return nil, fmt.Errorf("bad params: %w", err)
 			}
 		}
-		res, err := n.machineFileList(req)
-		return res, readMissing(err)
+		res, err := eng.List(req)
+		return res, workspace.ReadMissing(err)
 	case proto.MethodMachineFilesPreview:
 		var req proto.MachineFilePreviewRequest
 		if err := json.Unmarshal(params, &req); err != nil {
 			return nil, fmt.Errorf("bad params: %w", err)
 		}
-		res, err := n.machineFilePreview(req)
-		return res, readMissing(err)
+		res, err := eng.Preview(req)
+		return res, workspace.ReadMissing(err)
 	case proto.MethodMachineFilesTail:
 		var req proto.MachineFileTailRequest
 		if err := json.Unmarshal(params, &req); err != nil {
 			return nil, fmt.Errorf("bad params: %w", err)
 		}
-		res, err := n.machineFileTail(req)
-		return res, readMissing(err)
+		res, err := eng.Tail(req)
+		return res, workspace.ReadMissing(err)
 	case proto.MethodMachineFilesChunk:
 		var req proto.MachineFileChunkRequest
 		if err := json.Unmarshal(params, &req); err != nil {
 			return nil, fmt.Errorf("bad params: %w", err)
 		}
-		res, err := n.machineFileChunk(req)
-		return res, readMissing(err)
+		res, err := eng.Chunk(req)
+		return res, workspace.ReadMissing(translateBrowserMarker(err))
 	case proto.MethodMachineFilesWrite:
 		var req proto.MachineFileWriteRequest
 		if err := json.Unmarshal(params, &req); err != nil {
 			return nil, fmt.Errorf("bad params: %w", err)
 		}
-		return n.machineFileWrite(req)
+		return eng.WriteEdit(req)
 	case proto.MethodMachineFilesCreate:
 		var req proto.MachineFileCreateRequest
 		if err := json.Unmarshal(params, &req); err != nil {
 			return nil, fmt.Errorf("bad params: %w", err)
 		}
-		return n.machineFileCreate(req)
+		return eng.Create(req)
 	case proto.MethodMachineFilesRename:
 		var req proto.MachineFileRenameRequest
 		if err := json.Unmarshal(params, &req); err != nil {
 			return nil, fmt.Errorf("bad params: %w", err)
 		}
-		return n.machineFileRename(req)
+		return eng.Rename(req)
 	case proto.MethodMachineFilesDelete:
 		var req proto.MachineFileDeleteRequest
 		if err := json.Unmarshal(params, &req); err != nil {
 			return nil, fmt.Errorf("bad params: %w", err)
 		}
-		return n.machineFileDelete(req)
+		return eng.Delete(req)
 	case proto.MethodMachineFilesUploadBegin:
 		var req proto.MachineFileUploadBeginRequest
 		if err := json.Unmarshal(params, &req); err != nil {
 			return nil, fmt.Errorf("bad params: %w", err)
 		}
-		return n.machineFileUploadBegin(req)
+		return eng.UploadBegin(&n.mfUps.reg, req, n.machineUploadLimit())
 	case proto.MethodMachineFilesUploadChunk:
 		var req proto.MachineFileUploadChunkRequest
 		if err := json.Unmarshal(params, &req); err != nil {
 			return nil, fmt.Errorf("bad params: %w", err)
 		}
-		return n.machineFileUploadChunk(req)
+		resp, err := eng.UploadChunk(&n.mfUps.reg, req)
+		if errors.Is(err, filelocal.UploadRetired) {
+			return nil, filelocal.UploadRetired
+		}
+		return resp, err
 	case proto.MethodMachineFilesUploadEnd:
 		var req proto.MachineFileUploadEndRequest
 		if err := json.Unmarshal(params, &req); err != nil {
 			return nil, fmt.Errorf("bad params: %w", err)
 		}
-		return n.machineFileUploadEnd(req)
+		resp, err := eng.UploadEnd(&n.mfUps.reg, req)
+		if errors.Is(err, filelocal.UploadRetired) {
+			return nil, filelocal.UploadRetired
+		}
+		return resp, err
 	case proto.MethodMachineFilesUploadAbort:
 		var req proto.MachineFileUploadAbortRequest
 		if err := json.Unmarshal(params, &req); err != nil {
 			return nil, fmt.Errorf("bad params: %w", err)
 		}
-		n.machineFileUploadAbort(req)
+		eng.UploadAbort(&n.mfUps.reg, req.UploadID)
 		return map[string]any{"aborted": true}, nil
 	default:
 		return nil, fmt.Errorf("unknown method %s", method)
 	}
 }
 
-func machineBoundaryError(msg string) error {
-	return machinefile.BoundaryError(msg)
-}
-
-// validateRawMachinePath rejects empty, control-character-injected, or unsafe
-// Windows device/ADS/trailing-dot paths before any filesystem touch.
-func validateRawMachinePath(raw string) (string, error) {
-	return machinefile.ValidateRawPath(raw)
-}
-
-func validateRawMachinePathForOS(raw string, isWin bool) (string, error) {
-	return machinefile.ValidateRawPathForOS(raw, isWin)
-}
-
-// isWithinCanonicalRoot reports whether target lies at or beneath canonical root.
-func isWithinCanonicalRoot(target, root string) bool {
-	return machinefile.WithinCanonicalRoot(target, root)
-}
-
-func classifyMachineSensitivePath(paths ...string) (bool, string) {
-	return machinefile.ClassifySensitivePath(paths...)
-}
-
-func isBinaryExtension(name string) bool { return machinefile.IsBinaryExtension(name) }
-
-func isBinaryPreviewContent(path string, data []byte, trimLeadingUTF8, trimTrailingUTF8 bool) (bool, string) {
-	return machinefile.IsBinaryPreviewContent(path, data, trimLeadingUTF8, trimTrailingUTF8)
-}
-
-func trimLeadingPartialRune(b []byte) []byte { return machinefile.TrimLeadingPartialRune(b) }
-
-func sha256HexBytes(b []byte) string { return machinefile.SHA256HexBytes(b) }
-
-func validateMachineEntryName(name string) (string, error) {
-	return machinefile.ValidateEntryName(name)
-}
-
-func validateMachineEntryNameForOS(name string, isWin bool) (string, error) {
-	return machinefile.ValidateEntryNameForOS(name, isWin)
-}
-
-func validateMachineUTF8Text(path string, data []byte) error {
-	return machinefile.ValidateUTF8Text(path, data)
-}
-
-func dataSecretAncestor(rel string) bool { return machinefile.DataSecretAncestor(rel) }
-
-func machineBinaryError(msg string) error   { return machinefile.BinaryError(msg) }
-func machineTooLargeError(msg string) error { return machinefile.TooLargeError(msg) }
-func machineNotEmptyError() error           { return machinefile.NotEmptyError() }
-
-// resolveMachinePath is the thin node shell over the leaf resolver; the white-box
-// boundary tests and write shells call it directly.
-func (n *Node) resolveMachinePath(asked, boundaryRoot string, opts machinePathOptions) (*machinePathResolution, error) {
-	return n.browserEngine().ResolvePath(asked, boundaryRoot, filelocal.BrowserPathOptions{AllowMissingLeaf: opts.AllowMissingLeaf})
-}
-
-func (n *Node) machineFileRoots(ctx context.Context) proto.MachineFileRootsResponse {
-	return n.browserEngine().Roots(ctx)
-}
-
-func (n *Node) machineFileList(req proto.MachineFileListRequest) (*proto.MachineFileListResponse, error) {
-	return n.browserEngine().List(req)
-}
-
-func (n *Node) machineFilePreview(req proto.MachineFilePreviewRequest) (*proto.MachineFilePreviewResponse, error) {
-	return n.browserEngine().Preview(req)
-}
-
-func (n *Node) machineFileTail(req proto.MachineFileTailRequest) (*proto.MachineFileTailResponse, error) {
-	return n.browserEngine().Tail(req)
-}
-
-func (n *Node) machineFileChunk(req proto.MachineFileChunkRequest) (*proto.MachineFileChunkResponse, error) {
-	res, err := n.browserEngine().Chunk(req)
-	if err != nil {
-		return nil, translateBrowserMarker(err)
-	}
-	return res, nil
-}
-
 // translateBrowserMarker maps the leaf pinned-file drift marker back to the
-// shared node sentinel the root white-box tests assert with errors.Is.
+// shared node sentinel the root tests assert with errors.Is.
 func translateBrowserMarker(err error) error {
 	if errors.Is(err, filelocal.BrowserFileChangedMarker) {
-		return errFileChanged
+		return localpath.ErrFileChanged
 	}
 	return err
+}
+
+// These registrations bind methods whose state and engines live in the
+// machineops/local owner. The root keeps decoding, the shared admission chain
+// and node-owned guards; machine.files still run through handleMachineFiles.
+
+func init() {
+	nodeRequest("dirs.list", func(n *Node, ctx context.Context, raw json.RawMessage) (any, error) {
+		var in struct {
+			Path string `json:"path"`
+		}
+		if len(raw) > 0 {
+			if err := json.Unmarshal(raw, &in); err != nil {
+				return nil, fmt.Errorf("bad params: %w", err)
+			}
+		}
+		return filelocal.ListDirs(n.home, in.Path, n.recentDirs())
+	})
+	for _, name := range []string{
+		methodFileUploadBegin, methodFileUploadChunk, methodFileUploadEnd, methodFileUploadAbort,
+	} {
+		nodeRequest(name, func(n *Node, ctx context.Context, raw json.RawMessage) (any, error) {
+			return n.uploadCall(name, raw)
+		})
+	}
+	for _, name := range []string{
+		proto.MethodMachineFilesRoots, proto.MethodMachineFilesList, proto.MethodMachineFilesPreview,
+		proto.MethodMachineFilesTail, proto.MethodMachineFilesChunk,
+		proto.MethodMachineFilesWrite, proto.MethodMachineFilesCreate,
+		proto.MethodMachineFilesRename, proto.MethodMachineFilesDelete,
+		proto.MethodMachineFilesUploadBegin, proto.MethodMachineFilesUploadChunk,
+		proto.MethodMachineFilesUploadEnd, proto.MethodMachineFilesUploadAbort,
+	} {
+		nodeRequest(name, func(n *Node, ctx context.Context, raw json.RawMessage) (any, error) {
+			return n.handleMachineFiles(ctx, name, raw)
+		})
+	}
+	nodeRequest(methodFileRead, func(n *Node, ctx context.Context, raw json.RawMessage) (any, error) {
+		var in fileReadParams
+		if err := json.Unmarshal(raw, &in); err != nil {
+			return nil, fmt.Errorf("bad params: %w", err)
+		}
+		fc, err := n.filesService().ReadFile(in.Path, in.Cwd, in.Offset, in.Stream, n.fileReadDeps)
+		return fc, workspace.ReadMissing(err)
+	})
+	nodeRequest(methodFileChunk, func(n *Node, ctx context.Context, raw json.RawMessage) (any, error) {
+		var chunk proto.FileChunkRequest
+		if err := json.Unmarshal(raw, &chunk); err != nil {
+			return nil, err
+		}
+		return n.filesService().ReadChunk(chunk)
+	})
+	nodeRequest(methodFsStat, func(n *Node, ctx context.Context, raw json.RawMessage) (any, error) {
+		var in fsStatParams
+		if err := json.Unmarshal(raw, &in); err != nil {
+			return nil, fmt.Errorf("bad params: %w", err)
+		}
+		return map[string]any{"stats": n.filesService().StatPaths(in.Paths, in.Cwd, in.Detail)}, nil
+	})
+	nodeRequest(methodFsList, func(n *Node, ctx context.Context, raw json.RawMessage) (any, error) {
+		var in fsListParams
+		if err := json.Unmarshal(raw, &in); err != nil {
+			return nil, fmt.Errorf("bad params: %w", err)
+		}
+		res, err := n.filesService().ListDir(in.Path, in.Cwd)
+		return res, workspace.ReadMissing(err)
+	})
+	nodeRequest(methodFsTaskList, func(n *Node, ctx context.Context, raw json.RawMessage) (any, error) {
+		var in fsListParams
+		if err := json.Unmarshal(raw, &in); err != nil {
+			return nil, fmt.Errorf("bad params: %w", err)
+		}
+		res, err := n.filesService().ListTaskDir(in.Path, in.Cwd)
+		return res, workspace.ReadMissing(err)
+	})
+	nodeRequest(methodFsFind, func(n *Node, ctx context.Context, raw json.RawMessage) (any, error) {
+		var in fsFindParams
+		if err := json.Unmarshal(raw, &in); err != nil {
+			return nil, fmt.Errorf("bad params: %w", err)
+		}
+		return n.filesService().FindFiles(ctx, in.Cwd, in.Limit)
+	})
+	nodeRequest(methodFsWatch, func(n *Node, ctx context.Context, raw json.RawMessage) (any, error) {
+		if err := n.filesService().WatchSet(raw); err != nil {
+			return nil, err
+		}
+		return map[string]any{"ok": true}, nil
+	})
+	nodeRequest(devicewire.KnowledgeSearch, func(n *Node, ctx context.Context, raw json.RawMessage) (any, error) {
+		var in devicewire.KnowledgeSearchRequest
+		if err := json.Unmarshal(raw, &in); err != nil {
+			return nil, err
+		}
+		return n.filesService().SearchKnowledge(ctx, in)
+	})
+	nodeRequest(devicewire.KnowledgeRead, func(n *Node, ctx context.Context, raw json.RawMessage) (any, error) {
+		var in devicewire.KnowledgeReadRequest
+		if err := json.Unmarshal(raw, &in); err != nil {
+			return nil, err
+		}
+		return n.filesService().ReadKnowledge(in)
+	})
+	for _, name := range []string{
+		methodFileRename, methodFileMove, methodFileTrash, methodFileRestore,
+	} {
+		nodeRequest(name, func(n *Node, ctx context.Context, raw json.RawMessage) (any, error) {
+			return n.fileEditor().EditCall(name, raw)
+		})
+	}
+	for _, name := range []string{
+		methodFileMkdir, methodFileWrite, methodFileZip, methodFileCopy,
+		methodFileChmod, methodFileOperation,
+	} {
+		nodeRequest(name, func(n *Node, ctx context.Context, raw json.RawMessage) (any, error) {
+			return n.machineMaker.Call(ctx, name, raw)
+		})
+	}
+	nodeRequest(methodFileConvert, func(n *Node, ctx context.Context, raw json.RawMessage) (any, error) {
+		var c proto.FileConvertRequest
+		if err := json.Unmarshal(raw, &c); err != nil {
+			return nil, err
+		}
+		return n.filesService().ConvertFile(ctx, c)
+	})
+	nodeRequest(methodFileThumb, func(n *Node, ctx context.Context, raw json.RawMessage) (any, error) {
+		var t proto.FileThumbRequest
+		if err := json.Unmarshal(raw, &t); err != nil {
+			return nil, err
+		}
+		return n.filesService().FileThumb(ctx, t)
+	})
+}
+
+// filesHost adapts the node path guards to the machineops/local Files owner.
+type filesHost struct{ n *Node }
+
+var (
+	_ filelocal.PathGuard     = filesHost{}
+	_ filelocal.FileMetaHost  = filesHost{}
+	_ filelocal.ListingHost   = filesHost{}
+	_ filelocal.WatchHost     = filesHost{}
+	_ filelocal.EditHost      = filesHost{}
+	_ filelocal.EditLogHost   = filesHost{}
+	_ filelocal.MakeGuardHost = filesHost{}
+	_ filelocal.MakeEnvHost   = filesHost{}
+)
+
+func (h filesHost) Home() string { return h.n.home }
+func (h filesHost) RealPath(p string) (string, error) {
+	return h.n.realPath(p)
+}
+func (h filesHost) OffLimitsResolved(p string) error {
+	return h.n.offLimitsResolved(p)
+}
+func (h filesHost) IsOffLimits(err error) bool { return errors.Is(err, errOffLimits) }
+func (h filesHost) OpenNoBlockInRoot(root *os.Root, name string) (*os.File, error) {
+	return localpath.OpenNoBlockInRoot(root, name)
+}
+func (h filesHost) StatSafe(path string) (string, os.FileInfo, error) {
+	return h.n.statSafe(path)
+}
+func (h filesHost) ResolveDir(path, cwd string) (string, string, error) {
+	return h.n.resolveDir(path, cwd)
+}
+func (h filesHost) ExplainDenied(path string, err error) error {
+	return explainDenied(path, h.n.home, err)
+}
+func (h filesHost) FileChangedError() error { return localpath.ErrFileChanged }
+func (h filesHost) PathKind(info os.FileInfo) string {
+	return workspace.PathKindOf(info.Mode(), info.IsDir())
+}
+func (h filesHost) ReadMissing(err error) error { return workspace.ReadMissing(err) }
+func (h filesHost) MarkIgnored(dir string, entries []filelocal.DirEntry) {
+	markIgnored(dir, entries)
+}
+func (h filesHost) IsLinkLoop(err error) bool { return errors.Is(err, errTooManyLinks) }
+func (h filesHost) InsideVisible(path string, within []string) bool {
+	return workspace.InsideVisible(path, within, h.n.home, h.n.realPath)
+}
+func (h filesHost) FileRevision(info os.FileInfo) string { return workspace.FileRevision(info) }
+func (h filesHost) FileMime(path string, head []byte) string {
+	return workspace.FileMime(path, head)
+}
+func (h filesHost) MimeAt(path, at string) string { return workspace.MimeAt(path, at) }
+func (h filesHost) ReadHead(file *os.File) []byte { return workspace.ReadHead(file) }
+func (h filesHost) GitSignature(ctx context.Context, cwd string) string {
+	return h.n.gitSignature(ctx, cwd)
+}
+
+// Shared edit/make guard surface (EditHost and MakeHost).
+func (h filesHost) Logf(format string, args ...any) {
+	if h.n.logger != nil {
+		h.n.logger.Printf(format, args...)
+	}
+}
+func (h filesHost) ResolvePath(path, cwd string) string { return h.n.resolvePath(path, cwd) }
+func (h filesHost) Writable(real string) error          { return h.n.writable(real) }
+func (h filesHost) WritableTree(real string) error      { return h.n.writableTree(real) }
+func (h filesHost) WritableDir(path, cwd string) (string, string, error) {
+	return h.n.writableDir(path, cwd)
+}
+func (h filesHost) IsHome(path string) bool               { return isHome(fold(path), h.n.home) }
+func (h filesHost) RenameExclusive(from, to string) error { return renameExcl(from, to) }
+func (h filesHost) Logger() *log.Logger                   { return h.n.logger }
+func (h filesHost) BeforeTree() func()                    { return h.n.copyBeforeTreeHook }
+func (h filesHost) ZipTempBase() string                   { return zipTempBase() }
+func (h filesHost) SameFileRead(a, b os.FileInfo) bool    { return localpath.SameFileRead(a, b) }
+
+// files is the connection-scoped Files owner.
+func (n *Node) filesService() *filelocal.Files {
+	n.machineFilesOnce.Do(func() {
+		n.machineFiles = filelocal.NewFiles(filesHost{n: n}, filesHost{n: n}, filesHost{n: n}, filesHost{n: n})
+	})
+	return n.machineFiles
 }

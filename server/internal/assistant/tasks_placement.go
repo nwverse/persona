@@ -3,26 +3,30 @@ package assistant
 import (
 	"cmp"
 	"context"
-	"crypto/sha256"
 	"encoding/json"
 	"errors"
-	"fmt"
+	"github.com/nwverse/persona/server/internal/assistant/settings/standing"
+	"maps"
 	"slices"
 	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/agentprompt"
+	"github.com/nwverse/persona/server/internal/assistant/agentnaming"
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
+	dc "github.com/nwverse/persona/server/internal/assistant/dispatch/dispatchcontrol"
 	"github.com/nwverse/persona/server/internal/assistant/dispatchcap"
 	"github.com/nwverse/persona/server/internal/assistant/launch"
 	"github.com/nwverse/persona/server/internal/assistant/launch/launchadapt"
 	"github.com/nwverse/persona/server/internal/assistant/loadadmit"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	placementrank "github.com/nwverse/persona/server/internal/assistant/placement"
+	"github.com/nwverse/persona/server/internal/assistant/requestrole"
 	"github.com/nwverse/persona/server/internal/assistant/sharedelegation"
 	"github.com/nwverse/persona/server/internal/assistant/startfailure"
 	"github.com/nwverse/persona/server/internal/assistant/task/permconfirm"
+	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	kitoutcome "github.com/nwverse/persona/server/internal/domainkit/outcome"
@@ -31,6 +35,7 @@ import (
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/stoploss"
 	"github.com/nwverse/persona/server/internal/taskworkspace"
 	"github.com/nwverse/persona/server/internal/workflowbudget"
 )
@@ -65,8 +70,11 @@ func (t *PlanTask) canReroute() bool {
 
 func (s *Service) taskRerouteWorkspace(ctx context.Context, task PlanTask, from, alt Device) bool {
 	p := placementOf(ctx)
-	if key, args, err := s.machineMatchesPlacementConstraintsWith(ctx, task, alt, true); err != nil {
+	if key, args, err := s.machineMatchesPlacementConstraints(ctx, task, alt); err != nil {
 		p.hit(alt.ID, key, args)
+		return false
+	}
+	if s.checkRolePipelineMachine(ctx, task, alt.ID, true, false) != nil {
 		return false
 	}
 	if task.spaceWorkspace() {
@@ -130,7 +138,7 @@ func (s *Service) healthyPlace(ctx context.Context, t *PlanTask) bool {
 	var moved bool
 	if t.tierChoice != nil && t.tierChoice.QuotaBlocked {
 		alt, moved = s.models().HealthyMachine(ctx, launcher, m.ID, func(alt Device) bool {
-			return s.models().TaskQuotaCheck(ctx, alt.ID, launcher, t.Model).Available && suitable(alt)
+			return s.models().TaskQuotaCheck(t.tierChoice.TaskQuotaContext(ctx), alt.ID, launcher, t.Model).Available && suitable(alt)
 		})
 		if moved {
 			note = s.models().QuotaMachineDetourNote(ctx, m, alt, t.tierChoice)
@@ -179,16 +187,17 @@ func (s *Service) fitTaskLauncher(ctx context.Context, t *PlanTask, m Device, ow
 		Draft:      assistantwire.LaunchDraftInput{Machine: m.ID, Pool: t.Pool, Workdir: t.Cwd, Host: t.Host, Preset: cmp.Or(own.Tier, t.Tier), Runtime: t.Runtime, Channel: t.Channel, Launcher: own.Launcher, Model: own.Model, Effort: own.Effort, Speed: own.Speed, Capability: t.Capability, LegacyPermissionMode: own.Permission, ReadonlyWork: t.Readonly, Todo: t.TodoID},
 		EntryPoint: "task_plan",
 		Target:     &m, OutAgent: &agent, Space: space, SkipModelDefaults: t.LauncherDefaultModel,
+		ExcludeFamilies: slices.Clone(t.ExcludeFamilies), ExcludeLauncher: t.turn1SkipLauncher, ExcludeModel: t.turn1SkipModel,
 	}, preset, own.ExplicitLauncher(), params)
 	if err != nil {
 		return models.StartAgent{}, err
 	}
-	cp := resolved
+	cp := resolved.WithReadonlyMode(t.startReadonlyMode(s.settings(ctx).Permissions.Readonly()))
 	t.Resolved = &cp
 	if pick != nil {
 		t.tierChoice = pick
 	}
-	s.models().ApplyResolvedToParams(ctx, resolved, params)
+	s.models().ApplyResolvedToParams(ctx, cp, params, agent)
 	if err := checkAliasAgent(t.ModelAliases, agent); err != nil {
 		return agent, err
 	}
@@ -199,32 +208,7 @@ func (s *Service) fitTaskLauncher(ctx context.Context, t *PlanTask, m Device, ow
 
 // readonlyLaunchersOn lists launchers m permits for read-only work.
 func (s *Service) readonlyLaunchersOn(ctx context.Context, m Device) []string {
-	cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
-	list, err := s.models().PickerLaunchers(cctx, m.ID)
-	if err != nil && m.ClaudeVersion != "" {
-		return []string{"claude"}
-	}
-	var matched []ConfiguredLauncher
-	seen := map[string]bool{}
-	for _, l := range list {
-		if l.Name == "" || seen[l.Name] {
-			continue
-		}
-		if models.ReplacementReadonlyCompatible(l.Name, l.AgentType, l.Source) &&
-			(l.AgentType == "claude" || l.AgentType == "codex" || (l.AgentType == "agy" && compat.Source(l.Source) == proto.HostAgy)) {
-			seen[l.Name] = true
-			matched = append(matched, l)
-		}
-	}
-	models.SortReplacementOrder(matched, func(l ConfiguredLauncher) (string, string) {
-		return l.Name, l.AgentType
-	})
-	names := make([]string, 0, len(matched))
-	for _, l := range matched {
-		names = append(names, l.Name)
-	}
-	return names
+	return s.models().ReadonlyLaunchersOn(ctx, m.ID, m.ClaudeVersion)
 }
 
 // repoMappedCwd maps the source Git remote to the target's configured path; a miss keeps home re-homing.
@@ -233,7 +217,7 @@ func (s *Service) repoMappedCwd(ctx context.Context, task PlanTask, from, alt De
 	if len(paths) == 0 || task.Cwd == "" {
 		return "", false
 	}
-	identity, ok := readStandingIdentity(ctx, s, from.ID, taskRunDir(task))
+	identity, ok := standing.ReadIdentity(ctx, s, from.ID, taskRunDir(task))
 	if !ok || identity.Origin == "" {
 		return "", false
 	}
@@ -260,46 +244,18 @@ func (s *Service) taskDirectoryStatus(ctx context.Context, machine, dir string) 
 		cacheKey = pl.ID + "\x00" + flightKey
 	}
 	status, err := s.tasks.dirMeta.dirStatus.getOrFetch(
-		ctx,
-		s.taskMetaNow,
-		flightKey,
-		cacheKey,
-		5*time.Second,
-		func(status string) bool { return status == "" },
-		nil,
+		ctx, s.taskMetaNow, flightKey, cacheKey, 5*time.Second,
+		func(status string) bool { return status == "" }, nil,
 		func(callCtx context.Context) (string, error) {
-			var res struct {
-				Stats []struct {
-					Path             string `json:"path"`
-					Kind             string `json:"kind"`
-					MissingConfirmed bool   `json:"missing_confirmed"`
-				} `json:"stats"`
-			}
-			if err := s.call(callCtx, machine, "fs.stat", map[string]any{"paths": []string{dir}}, &res); err != nil {
-				return "", err
-			}
-			if len(res.Stats) == 1 && res.Stats[0].Path == dir {
-				stat := res.Stats[0]
-				switch {
-				case stat.Kind == "dir":
-					return "", nil
-				case stat.Kind == "file", stat.Kind == "missing" && stat.MissingConfirmed:
-					return "directory_missing", nil
-				}
-			}
-			return "directory_unknown", nil
+			return taskapp.ProbeDirectoryStatus(callCtx, machine, dir, s.call)
 		},
 	)
-	if err != nil {
-		if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
-			return "node_rpc_timeout"
-		}
-		return "directory_unknown"
-	}
-	return status
+	return taskapp.DirectoryProbeStatus(status, err)
 }
 
 type deferredTaskStart struct {
+	carried        assembled
+	linkedAt       time.Time // identity of the provisional link while the first prompt is in flight
 	text           string
 	images         []proto.Image
 	clientMsgID    string
@@ -315,6 +271,7 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 		t.preservePermission = true
 	}
 	t.NativePermission = ""
+	ctx = requestrole.WithVisitor(context.WithValue(ctx, placementTaskKey{}, t.TodoID), s.visitorTodo(ctx, t.TodoID)) // a visitor's to-do's Agent is theirs, whatever its node takes
 	if t.OwnerStep == ownerStepIrreversible && !t.OwnerStarted {
 		return "", "", i18n.Err("assistant-tasks.irreversible_plan_owner_start")
 	}
@@ -329,6 +286,10 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 			replayLauncher = t.verifiableAttemptLauncher()
 		}
 		defer func() { t.MachinePolicy = policy }()
+	}
+	// An earlier attempt's route: this one may not be Codex. Only a keyed start is replayed as it was.
+	if why := taskapp.DropCodexRouteNote(t.Why); t.startAttempt == nil && why != t.Why {
+		s.saveTaskWhy(ctx, t, why)
 	}
 	p := newPlacement(t.Machine, "enforce")
 	if prev := t.Placement; prev != nil && prev.isPending() && (prev.TaskID == "" && t.Reroute != nil || prev.ReasonKey == placementReasonExtension || prev.ReasonKey == placementReasonFallback) {
@@ -346,7 +307,7 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 	ctx = context.WithValue(ctx, placementKey{}, p)
 	defer func() { s.finishPlanPlacement(ctx, p, t, mid, sid, err) }()
 	t.startedAgent = ""
-	t.deferredStart = nil
+	t.deferredStart, t.dispatchTarget = nil, nil
 	if err := s.checkClaimedGatewayStart(ctx, *t); err != nil {
 		return "", "", err
 	}
@@ -362,7 +323,7 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 	if (t.HandoffID != "" || t.HandoffOperationID != "") && (t.Permission != "" || t.Readonly) {
 		t.preservePermission = true
 	}
-	t.normalizeReadonlyPermission(readonlyModeOf(s.settings(ctx)))
+	t.normalizeReadonlyPermission(s.settings(ctx).Permissions.Readonly())
 	settledPermission := t.Permission
 	if err := t.normalizeMachinePolicy(); err != nil {
 		return "", "", err
@@ -404,7 +365,7 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 	}
 	// A self-planning constraint applies only while a policy rule asks for it on this try.
 	t.planFirst = false
-	params := map[string]any{"model_source": planModelSource(*t), "launcher": t.Launcher, "model": t.Model, "effort": t.Effort, "speed": t.Speed, "tier": t.Tier}
+	params := map[string]any{"model_source": models.PlanModelSource(t.TodoID, t.Schedule), "launcher": t.Launcher, "model": t.Model, "effort": t.Effort, "speed": t.Speed, "tier": t.Tier}
 	if len(t.ModelAliases) != 0 {
 		params["model_aliases"] = t.ModelAliases
 	}
@@ -416,6 +377,15 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 	presetNote := ""
 	if withDefaults {
 		presetNote = s.applyStartPreset(ctx, t, caller, defaults, params)
+	}
+	if dc.StartObserveGuard(firstTry, retry, t.reconnectReplay, t.HandoffID, t.ReuseTodo, t.TodoID) {
+		if observe := s.initialDispatch(ctx, t, params, caller); observe != nil {
+			defer func() {
+				if err == nil {
+					observe(mid, sid, t.Model, t.Effort)
+				}
+			}()
+		}
 	}
 	if tier, _ := params["tier"].(string); strings.TrimSpace(tier) != "" {
 		t.Tier = strings.TrimSpace(tier)
@@ -461,7 +431,7 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 		}
 		return "", "", err
 	}
-	s.models().ApplyResolvedToParams(ctx, resolved, params)
+	s.models().ApplyResolvedToParams(ctx, resolved, params, fit)
 	t.Dispatch, t.tierChoice = nil, tierPickRes
 	if t.Dispatch = tierPickRes.TaskDispatch(keep, t.startFilled.Preset); t.Dispatch != nil {
 		defer func() {
@@ -537,7 +507,7 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 		checkFinalQuota = rerouted || tierPickRes.Tier.Launcher != t.Launcher || checkedModel != t.Model
 	}
 	if checkFinalQuota && t.Launcher != "" {
-		if block := s.models().TaskQuotaBlock(ctx, m.ID, t.Launcher, t.Model); block != nil {
+		if block := s.models().TaskQuotaBlock(tierPickRes.TaskQuotaContext(ctx), m.ID, t.Launcher, t.Model); block != nil {
 			return "", "", errors.New(block.QuotaNote)
 		}
 	}
@@ -562,7 +532,7 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 			t.Permission = settledPermission
 		} else {
 			t.Permission = *t.CallerPermission // a different runtime settles from the caller's value, not an earlier try's mode
-			t.normalizeReadonlyPermission(readonlyModeOf(s.settings(ctx)))
+			t.normalizeReadonlyPermission(s.settings(ctx).Permissions.Readonly())
 		}
 	}
 	if mode := dispatchcap.TaskWorkspaceMode(t.Capability, resolved, t.CallerPermission, t.Readonly); mode != "" && !t.preservePermission {
@@ -575,15 +545,15 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 	if !t.preservePermission {
 		t.Permission = dispatchcap.TaskDefault(fit, t.Readonly, t.Permission, configuredMode, nil)
 	}
-	modes := models.StartTakesModes(fit.Agent)
+	modes := fit.TakesModes()
 	if !t.preservePermission && t.CallerPermission != nil && t.Permission == "" && modes {
 		t.Permission = s.taskPermission(ctx, t.Machine, nil)
 	}
-	if t.PermissionSource == "native" && (configuredMode != "" || dispatchcap.ExplicitCallerPermission(t.CallerPermission)) {
+	if t.PermissionSource == "native" && modes && (configuredMode != "" || dispatchcap.ExplicitCallerPermission(t.CallerPermission)) {
 		return "", "", permconfirm.ErrExecutionPermissionChanged
 	}
 	if t.ExecutionDecisionID == "" && t.PermissionConfirmation == nil && t.Permission != "" && t.PermissionSource != "native" {
-		t.PermissionSource = permconfirm.TaskModeSource(resolved, fit, t.Permission, s.settings(ctx).DefaultPermissionMode)
+		t.PermissionSource = permconfirm.TaskModeSource(resolved, fit, t.Permission, s.settings(ctx).Permissions.DefaultMode())
 	}
 	if !models.StartTakesEffort(fit.Agent) {
 		delete(params, "effort")
@@ -600,19 +570,23 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 			available, _, _ := s.models().AvailabilityOn(m.ID).Check(ctx, launcher)
 			bad = !available
 		}
-		if bad && !(retry && r.Kind == models.ErrKindNotInTerminal) && !(t.autoRetrying && r.Kind == models.ErrKindTimeout) {
+		if bad && !(retry && (r.Kind == models.ErrKindNotInTerminal || (!t.autoRetrying && r.Kind == models.ErrKindTerminalReview))) && !(t.autoRetrying && r.Kind == models.ErrKindTimeout) {
 			return "", "", i18n.Err("assistant-tasks.fixed_launcher_unhealthy", i18n.Args{
 				"machine": m.ID, "launcher": t.Launcher, "reason": r.Error,
 			})
 		}
 	}
-	if _, blocked := s.models().ModelQuotaUnavailable(ctx, m.ID, t.Launcher, t.Model); blocked {
+	if _, blocked := s.models().ModelQuotaUnavailableNow(ctx, m.ID, t.Launcher, t.Model); blocked {
 		return "", "", i18n.Err("assistant-start.model_quota_unavailable", i18n.Args{"model": t.Model})
 	}
 	if err := s.checkRequestStart(ctx, *t); err != nil {
 		return "", "", err
 	}
-	if err := permconfirm.ValidateTaskPermissionStart(t.PermissionConfirmation, t.Readonly, t.Permission, m.ID, m.Engine, permissionWorkspace(*t), t.backendHost(), resolved, fit); err != nil {
+	confirmation, err := t.launchConfirmation()
+	if err != nil {
+		return "", "", err
+	}
+	if err := permconfirm.ValidateTaskPermissionStart(confirmation, t.Readonly, t.Permission, t.Capability, m.ID, m.Engine, permissionWorkspace(*t), t.backendHost(), resolved, fit); err != nil {
 		return "", "", err
 	}
 	if t.ExecutionDecisionID != "" {
@@ -659,7 +633,7 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 	if t.AgyMode != nil {
 		effectiveAgyMode = strings.TrimSpace(*t.AgyMode)
 	}
-	if facts.Guest || facts.Origin == OriginInbox {
+	if facts.Guest || facts.Origin == conversationhistory.OriginInbox {
 		if effectiveAgyMode != "" {
 			s.logf("task %s: agy_mode %q blocked (%s)", t.TodoID, effectiveAgyMode, agyRestrictionLabel(facts.Origin, facts.Guest))
 		}
@@ -708,7 +682,8 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 		}
 		prompt += "\n\n" + prompts.RenderWorkspaceRepositories(string(rows), answerLanguage(s.hello(ctx).Locale))
 	}
-	slim := t.Role != roleLeader && s.promptWorkerSlimOn(ctx)
+	cfg := s.settings(ctx)
+	slim := t.Role != roleLeader && cfg.Prompt.WorkerSlim(cfg.Permissions.SavedAutonomous())
 	current, ok := s.todoNow(t.TodoID)
 	investigation := t.Readonly || t.MultiIssueReport || ok && current.Supervision != nil && !current.Supervision.Investigation.unreportedEmpty()
 	var rules []string
@@ -722,9 +697,8 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 		prompt += "\n\n" + prompts.RenderTaskContinuation(prompts.TaskContinuation{TodoID: promptContinues, Readonly: t.Readonly})
 	}
 	language := answerLanguage(s.hello(ctx).Locale)
-	if t.Readonly {
-		prompt += "\n\n" + prompts.RenderReadonlyTaskConstraint(language)
-	} else if t.OwnerStep == ownerStepIrreversible {
+	prompt = prompts.WithReadonlyTaskConstraint(prompt, language, t.Readonly)
+	if !t.Readonly && t.OwnerStep == ownerStepIrreversible {
 		prompt += "\n\n" + prompts.RenderIrreversibleTaskConstraint(language)
 	}
 	if t.planFirst && !slim {
@@ -732,14 +706,12 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 	}
 	var entry prompts.TaskHandoff // none verified: no to-do
 	if t.TodoID != "" {
-		entryHost, _ := params["host"].(string)
-		if t.inPane != "" && entryHost == "" {
-			entryHost = proto.EngineHerdr
-		}
+		entryHost := models.TaskEntryHost(m, params, t.inPane != "")
 		entry = s.taskEntryWithHost(ctx, m.ID, fit, entryHost)
 	}
-	entry.Readonly = t.Readonly
-	contract, committed := s.committedBriefOfTodo(t.TodoID)
+	t.verifiedReportChannel = entry.VerifiedEntry()
+	entry.Readonly, entry.Language = t.Readonly, language
+	contract, committed := s.tbriefs.CommittedOfTodo(s, t.TodoID)
 	if !committed && t.Brief != nil {
 		contract = *t.Brief
 	}
@@ -751,7 +723,6 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 		if len(t.DoneWhen) > 0 {
 			prompt += "\n\n" + prompts.RenderSlimTaskDoneWhen(criteria, language)
 		}
-		entry.Language = language
 		rules = append(rules, prompts.RenderSlimTaskHandoff(prompts.SlimTaskHandoff{
 			TaskHandoff: entry, HasTodo: t.TodoID != "", UnderLeader: t.Parent != "",
 			Continues: promptContinues, Investigation: investigation, PlanFirst: t.planFirst, DeliveryPRHint: !t.Readonly && prompts.DeliveryPRHintAllowed(string(contract.WorkModeNow)),
@@ -770,6 +741,7 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 			rules = append(rules, prompts.RenderTaskWorker(s.autonomousOrchestration(ctx)))
 		}
 	}
+	prompt = taskapp.WithOutOfBounds(prompt, t.OutOfBounds, contract.OutOfBounds, handoff != nil && !freshRerun)
 	// Keep the attachment syntax available even when the task does not explicitly ask for a file (#10511).
 	if slim {
 		rules = append(rules, slimWorkerTaskFiles(t, language))
@@ -809,13 +781,15 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 			background = strings.TrimSpace(background + "\n\n" + decisions)
 		}
 	}
-	// Carry approved memory only after the owner confirmed this plan.
-	if memory, carried := s.handOffMemoryContext(ctx, *t, m.ID); memory != "" {
+	handoffTask := *t
+	handoffTask.Goal = contract.Goal
+	carried := s.handOffMemory(ctx, handoffTask, m.ID)
+	if memory := carried.dispatch.Slot(); memory != "" {
 		background = strings.TrimSpace(background + "\n\n" + memory)
 		noteCtx, todoID := context.WithoutCancel(ctx), t.TodoID
 		defer func() {
-			if err == nil && sid != "" {
-				s.noteHandOffMemory(noteCtx, todoID, carried)
+			if err == nil && sid != "" && t.deferredStart == nil {
+				s.noteHandOffMemory(noteCtx, t.Supervisor, todoID, carried)
 			}
 		}()
 	}
@@ -840,7 +814,7 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 	if len(t.Attachments)+len(t.Mentioned) > 0 {
 		handed = s.handAttachments(ctx, t.AttachFrom, m.ID, t.Attachments, t.Mentioned)
 	}
-	buildPrompt := func(list StandingAuthorizations) (string, error) {
+	buildPrompt := func(list standing.StandingAuthorizations) (string, error) {
 		pText, err := s.withStandingAuthorizationsFromList(ctx, list, m.ID, t.Cwd, basePrompt, repoPaths...)
 		if err != nil {
 			return "", err
@@ -869,6 +843,7 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 		}
 	}
 	params["cwd"], params["prompt"], params["tab_name"] = t.Cwd, basePrompt, localTabName(t.Title)
+	agentnaming.SetExplicitStartTitle(params, t.Title)
 	startID := taskStartIDPrefix + newStartSessionID()
 	if t.startAttempt != nil {
 		startID = taskStartIDPrefix + string(t.startAttempt.Key)
@@ -888,24 +863,16 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 	if t.Model != "" {
 		params["model"] = t.Model
 	}
-	if modes {
-		mode := t.Permission
-		if dispatchcap.IsPlanCapability(t.Capability) {
-			mode = "plan"
-		}
-		if mode == "" {
-			mode = dispatchcap.TaskWorkspaceMode(t.Capability, resolved, t.CallerPermission, t.Readonly)
-		}
-		if mode == "" {
-			if fit.AllowAll() {
-				mode = "bypassPermissions"
-			} else {
-				mode = s.taskPermission(ctx, m.ID, nil)
-			}
-		}
+	if mode := fit.TaskStartMode(t.Permission, t.Capability, resolved, t.CallerPermission, t.Readonly, func() string {
+		return s.taskPermission(ctx, m.ID, nil)
+	}); mode != "" {
 		params["permission_mode"] = mode
 	} // else none, plan included: a read-only task's first message carries the constraint (above)
-	if err := permconfirm.CheckLaunchParams(t.ExecutionDecisionID, t.PermissionConfirmation, sourceCwd, t.Permission, params); err != nil {
+	confirmation, err = t.launchConfirmation()
+	if err != nil {
+		return "", "", err
+	}
+	if err := permconfirm.CheckLaunchParams(t.ExecutionDecisionID, confirmation, sourceCwd, t.Permission, params); err != nil {
 		return "", "", err
 	}
 	if t.Ultracode != nil && *t.Ultracode {
@@ -915,12 +882,16 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 		params["in_pane"] = t.inPane
 	}
 	var res struct {
-		Session  proto.Session            `json:"session"`
-		Terminal *devicewire.TaskTerminal `json:"task_terminal,omitempty"`
-		// What an engine that runs only its own launchers ran in place of what was asked (#8140).
-		Instead *proto.StartInstead `json:"instead"`
+		Session                       proto.Session            `json:"session"`
+		Terminal                      *devicewire.TaskTerminal `json:"task_terminal,omitempty"`
+		Instead                       *proto.StartInstead      `json:"instead"`
+		ReadonlyReportChannelVerified *bool                    `json:"readonly_report_channel_verified,omitempty"`
 	}
 	picked, _ := params["launcher"].(string)
+	target := dc.ResolveStartTarget(ctx, s.store(), params, t.run != nil || t.HandoffID != "", t.StartOpID)
+	if target == nil {
+		t.dispatchActionKey = ""
+	}
 	startLauncher := s.models().StartLauncher(ctx, picked)
 	if t.canWaitForReconnect() && (t.startAttempt != nil || t.StartOpID == "" && s.supportsStartIdempotency(m)) {
 		if err := s.ensureStartAttempt(ctx, t, m.ID, startLauncher); err != nil {
@@ -952,11 +923,11 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 	if _, hasOp := params["op_id"]; !hasOp && t.TodoID != "" && t.startAttempt == nil {
 		if t.StartOpID == "" {
 			t.StartOpID = "op_" + randomHex(12)
-			if t.planID != "" {
+			if t.planID != "" && !t.ordinaryAdmissionClaim() {
 				pctx, pcancel := context.WithTimeout(context.WithoutCancel(ctx), taskFailTimeout)
 				if saveErr := s.patchPlanTask(pctx, t.planID, t.planIndex, func(pt *PlanTask) {
 					if pt.TodoID == t.TodoID && pt.StartOpID == "" {
-						pt.StartOpID = t.StartOpID
+						pt.StartOpID, pt.dispatchActionKey = t.StartOpID, t.dispatchActionKey
 					}
 				}); saveErr != nil {
 					s.logf("task %s: save start_op_id: %v", t.TodoID, saveErr)
@@ -978,8 +949,17 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 		params["session_id"] = expectID
 	}
 	s.setPlanThen(ctx, m.ID, params, t.Capability)
-	if t.Readonly {
+	if assistantwire.TaskEnforcesReadonly(t.Readonly, t.Resolved) {
 		params["enforce_readonly"] = true
+	}
+	if len(t.ToolEnv) > 0 {
+		params["tool_env"] = maps.Clone(t.ToolEnv)
+	}
+	if t.BoundaryConstraints.Active() {
+		if err := s.requireNodeBoundary(m, t.BoundaryConstraints); err != nil {
+			return "", "", err
+		}
+		params[proto.ParamBoundaryConstraints] = t.BoundaryConstraints.Clone()
 	}
 	deferredImages, _ := params["images"].([]proto.Image)
 	deferredText := agentprompt.DeferredTaskPrompt(prompt, params)
@@ -999,7 +979,7 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 		if params["enforce_readonly"] == true {
 			permMode = proto.ModeDefault
 		}
-		t.deferredStart = &deferredTaskStart{text: deferredText, images: append([]proto.Image(nil), deferredImages...), clientMsgID: clientMsgID, permissionMode: permMode}
+		t.deferredStart = &deferredTaskStart{carried: carried, text: deferredText, images: append([]proto.Image(nil), deferredImages...), clientMsgID: clientMsgID, permissionMode: permMode}
 	}
 	budgetReserved, budgetCtx := false, ctx
 	callNode := func() error {
@@ -1024,6 +1004,10 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 		if err != nil {
 			return err
 		}
+		paramsModel, _ := params["model"].(string)
+		if err := checkStopLossStart(s, ctx, t.TodoID, m.ID, startLauncher, cmp.Or(paramsModel, resolved.EffectiveModel(), t.Model)); err != nil {
+			return err
+		}
 		if !budgetReserved {
 			var rerr error
 			if budgetCtx, rerr = budgetRuntime(s).ReservePlanTask(ctx, t.TodoID, t.spawnedSubagent, retry, t.autoRetrying, t.budgetChildCharged); rerr != nil {
@@ -1038,11 +1022,16 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 		if spawn, ok := ctx.Value(taskSpawnLaunchKey{}).(assistantwire.LaunchCallerInput); ok {
 			taskSrcMachine, taskSrcSessions = s.canonical(spawn.ParentMachine), append([]string{spawn.ParentSession}, taskSrcSessions...)
 		}
-		s.autonomyEngine().PropagateAndAttachTaskTaint(ctx, taskSrcMachine, taskSrcSessions, todo.InboxItem, facts.Origin, builtPrompt, params, time.Now())
+		s.autonomyEngine().PropagateAndAttachTaskTaint(ctx, taskSrcMachine, taskSrcSessions, todo.InboxItem, facts.Origin, carried.dispatch.Inspect(builtPrompt), params, time.Now())
 		deferredText = agentprompt.DeferredTaskPrompt(prompt, params)
-		bindCtx := context.WithValue(budgetCtx, placementBindKey{}, p)
+		bindCtx := context.WithValue(carried.dispatch.Bind(budgetCtx), placementBindKey{}, p)
 		if req, ok := sharedelegation.ConsumeTaskDelegation(&shareDel, &s.humanSent.planGrants, t.planID, t.planIndex, t.TodoID, retry, t.reconnectReplay, s.supportsTodoCreationID(m)); ok {
 			bindCtx = devicewire.WithShareDelegation(bindCtx, req)
+		}
+		if t.ordinaryAdmissionClaim() && t.startAttempt == nil {
+			if err := s.recordAdmissionLaunch(ctx, t, m.ID); err != nil {
+				return &gatewayQueueStateError{cause: err}
+			}
 		}
 		if !t.usesPreparedWorkspace() {
 			if t.launchAttempted != nil {
@@ -1056,7 +1045,11 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 	if t.spawnedSubagent || ctx.Value(taskSpawnLaunchKey{}) != nil {
 		noticeTodoID = ""
 	}
-	start := func() error { return s.startWithCodexRouteNotice(ctx, noticeTodoID, fit.Agent, params, callNode) }
+	start := func() error {
+		return s.startWithCodexRoute(noticeTodoID, fit.Agent, params, callNode, func() {
+			s.saveTaskWhy(ctx, t, placementrank.AppendWhyNote(t.Why, i18n.T(s.lang(ctx), taskapp.CodexRouteNoticeKey)))
+		})
+	}
 	sentAt := time.Now()
 	err = start()
 	// Extras the agent it landed on cannot have (ultracode #3596, a start goal: start_defaults.go) are each dropped
@@ -1098,9 +1091,10 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 		}
 		break
 	}
-	finish := func(mid string, sess proto.Session) (string, string, error) {
+	finish := func(mid string, sess proto.Session, live bool) (string, string, error) {
 		t.NativePermission = sess.PermissionMode
-		resolved.DelegatedReadScopes = t.DelegatedReadScopes
+		resolved.Workdir = t.Cwd
+		resolved.DelegatedReadScopes, resolved.BoundaryConstraints = t.DelegatedReadScopes, t.BoundaryConstraints.Clone()
 		resolved.Agent, resolved.ActualModel = cmp.Or(sess.Agent, resolved.Agent), sess.Model
 		t.Resolved = &resolved
 		if dispatch := t.Dispatch; dispatch != nil {
@@ -1119,11 +1113,17 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 			meta.ParentKind, meta.ParentMachine, meta.ParentSession = todoCustodyParent(parent)
 		}
 		s.recordCustodyResolvedLaunch(ctx, mid, sess.SessionID, resolved, meta)
+		if err := s.checkStartedPermission(ctx, t, mid, sess, live); err != nil {
+			return mid, sess.SessionID, err
+		}
 		if ct, _ := params[proto.ParamContentTaint].(*proto.ContentTaint); ct.Active() {
 			s.autonomyEngine().SetSessionContentTaint(s.canonical(mid), sess.SessionID, ct, time.Now())
 		}
 		t.startedAgent = cmp.Or(sess.Agent, fit.Snapshot)
 		noteDeferredStart(sess)
+		if err := checkStopLossPostStart(s, ctx, t.TodoID, mid, cmp.Or(sess.Launcher, sess.Agent, startLauncher), cmp.Or(sess.Model, resolved.EffectiveModel(), t.Model), sess.SessionID); err != nil {
+			return "", "", err
+		}
 		s.nameAgentTabLater(agentTabNameStart(mid, sess, params["tab_name"].(string), t.Title))
 		return mid, sess.SessionID, nil
 	}
@@ -1131,12 +1131,15 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 		var stateErr *gatewayQueueStateError
 		var blocked *todoStartBlocked
 		var holdErr *standingLaunchHoldError
-		if workflowbudget.IsPaused(err) {
+		if workflowbudget.IsPaused(err) || stoploss.IsBlocked(err) {
 			_ = s.clearRecordedStartAttempt(context.WithoutCancel(ctx), t)
 			return "", "", err
 		}
-		if err == errGatewayTaskHandled || errors.As(err, &stateErr) || errors.As(err, &blocked) || errors.As(err, &holdErr) {
+		if err == errGatewayTaskHandled || errors.As(err, &stateErr) || errors.As(err, &blocked) || errors.As(err, &holdErr) || errors.Is(err, errLaunchClaimMismatch) {
 			return "", "", err
+		}
+		if params["visitor_bind"] != nil {
+			knownIDs = nil
 		}
 		attrLauncher := startLauncher
 		if t.startAttempt != nil && t.startAttempt.Launcher != "" {
@@ -1154,7 +1157,7 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 				s.logf("task %s: workspace already holds late session %s/%s; adopting instead of failing", t.TodoID, rm, rsid)
 				sess, _ := s.session(context.WithoutCancel(ctx), rm, rsid)
 				sess.SessionID = rsid
-				return finish(rm, sess)
+				return finish(rm, sess, true)
 			}
 		}
 		if startResultUnknown(err) {
@@ -1171,7 +1174,7 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 								sess.SessionID = rsid
 								if !startfailure.SessionBelongsToOtherTodo(sess, t.TodoID, linked) {
 									s.logf("task %s: start.status(%s) confirmed session %s/%s; adopting", t.TodoID, opID, m.ID, rsid)
-									return finish(m.ID, sess)
+									return finish(m.ID, sess, true)
 								}
 							}
 						}
@@ -1190,7 +1193,7 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 					session, found := s.adoptStartedSession(lookup, m, s.models().StartLauncher(ctx, picked), t.Cwd, expectID, nil)
 					cancel()
 					if found {
-						return finish(m.ID, session)
+						return finish(m.ID, session, true)
 					}
 				}
 				return "", "", err
@@ -1200,7 +1203,7 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 			// once, with no failure receipt, retry or reroute (and no duplicate agent on another computer, #6540).
 			if sess, ok := s.adoptTaskStartSession(ctx, m, s.models().StartLauncher(ctx, picked), t.Cwd, expectID, knownIDs, t.TodoID); ok {
 				s.logf("task %s: start answered late on %s; adopted session %s from the machine's own list", t.TodoID, m.ID, sess.SessionID)
-				return finish(m.ID, sess)
+				return finish(m.ID, sess, true)
 			}
 			// Nothing found, and the link took the answer (it closed, or the machine is not reachable now): the
 			// node may not have had the start at all. Wait for the link to come back and look once more; still
@@ -1212,7 +1215,7 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 					// of time, so a retry never opens a second agent beside one still being built (#6540).
 					if sess, ok := s.adoptTaskStartSessionUntil(ctx, m, s.models().StartLauncher(ctx, picked), t.Cwd, expectID, knownIDs, startMayHaveArrived(err, sentAt), t.TodoID); ok {
 						s.logf("task %s: start's link dropped; adopted session %s on %s after it reconnected", t.TodoID, sess.SessionID, m.ID)
-						return finish(m.ID, sess)
+						return finish(m.ID, sess, true)
 					}
 				}
 				return "", "", startLinkLost{err: err, machine: m.Name, back: back}
@@ -1251,16 +1254,13 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 	// asked for (#8140): the task names what runs, and its why says so.
 	if note := s.models().StartInsteadNote(ctx, m, res.Instead, res.Session); note != "" {
 		if res.Instead.Launcher != "" && ran != picked {
-			t.Launcher, t.Tier = ran, ""
-			t.startNamed.Launcher = true
+			t.Launcher, t.Tier, t.startNamed.Launcher = ran, "", true
 		}
 		if res.Instead.Model != "" {
-			t.Model = ""
-			t.startNamed.NoModel = true
+			t.Model, t.startNamed.NoModel = "", true
 		}
 		if res.Instead.Effort != "" {
-			t.Effort = res.Session.Effort
-			t.startNamed.Effort = true
+			t.Effort, t.startNamed.Effort = res.Session.Effort, true
 		}
 		t.noteWhy(note)
 	}
@@ -1272,7 +1272,11 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 		}
 		t.noteWhy(i18n.T(s.lang(ctx), "assistant-tasks.ultracode_skipped", i18n.Args{"reason": skipped}))
 	}
-	return finish(m.ID, res.Session)
+	if res.ReadonlyReportChannelVerified != nil {
+		t.verifiedReportChannel = *res.ReadonlyReportChannelVerified
+	}
+	t.dispatchTarget = target
+	return finish(m.ID, res.Session, false)
 }
 
 // taskStartAdoptWait bounds how long after an unanswered task start the hub asks the machine for the session its
@@ -1285,49 +1289,14 @@ var (
 	taskStartFinalAdoptTimeout = time.Minute
 )
 
-// adoptTaskStartSession gives a task start whose answer never came back a second opinion from the target machine's
-// own session list, reusing agent_start's adoption rule (adoptStartedSession): the start's own session id is matched
-// exactly first, then a session absent from the pre-start snapshot, hub-started, a non-assistant agent of the same
-// launcher and directory with a fresh sign of life that no open todo links, newest wins. The start's own context may
-// be spent, so the reconciliation runs on a detached one. A pre-start snapshot that failed (nil knownIDs) disables
-// only the heuristic: the exact expectID still needs no snapshot. With neither a snapshot nor an exact id nothing can
-// be adopted, but a nonzero until still holds the retry while the original request may be running. A machine that
-// cannot answer confirms nothing: the caller keeps its failure behavior, and nothing is started elsewhere.
 func (s *Service) adoptTaskStartSession(ctx context.Context, m Device, launcher, cwd, expectID string, knownIDs map[string]bool, todoID ...string) (proto.Session, bool) {
 	return s.adoptTaskStartSessionUntil(ctx, m, launcher, cwd, expectID, knownIDs, time.Time{}, todoID...)
 }
 
-// adoptTaskStartSessionUntil is adoptTaskStartSession that keeps looking until until when that is later than
-// taskStartAdoptWait from now. For a start that may have reached its node (nonzero until), one final lookup uses a
-// fresh context after the polling deadline: the last pre-deadline list can just miss the session (#7772).
 func (s *Service) adoptTaskStartSessionUntil(ctx context.Context, m Device, launcher, cwd, expectID string, knownIDs map[string]bool, until time.Time, todoID ...string) (proto.Session, bool) {
-	if knownIDs == nil && expectID == "" && until.IsZero() {
-		return proto.Session{}, false
-	}
-	wait := max(taskStartAdoptWait, time.Until(until))
-	actx, cancel := context.WithTimeout(context.WithoutCancel(ctx), wait)
-	defer cancel()
-	for {
-		if sess, ok := s.adoptStartedSession(actx, m, launcher, cwd, expectID, knownIDs, todoID...); ok {
-			return sess, true
-		}
-		if actx.Err() == nil {
-			select {
-			case <-time.After(taskStartAdoptPoll):
-				continue
-			case <-actx.Done():
-			}
-		}
-		if until.IsZero() {
-			return proto.Session{}, false
-		}
-		// Each list and the pause inside this final reconciliation have their own bounds, so the expired polling
-		// context must not be reused. Without a snapshot or exact id this returns false after the same safe wait.
-		// The final whole-call deadline also covers the todo book load used by heuristic adoption.
-		fctx, fcancel := context.WithTimeout(context.WithoutCancel(ctx), taskStartFinalAdoptTimeout)
-		defer fcancel()
-		return s.adoptStartedSession(fctx, m, launcher, cwd, expectID, knownIDs, todoID...)
-	}
+	return taskapp.AdoptTaskStartSessionUntil(ctx, knownIDs != nil || expectID != "", taskStartAdoptWait, taskStartAdoptPoll, taskStartFinalAdoptTimeout, until, func(actx context.Context) (proto.Session, bool) {
+		return s.adoptStartedSession(actx, m, launcher, cwd, expectID, knownIDs, todoID...)
+	})
 }
 
 // updatePlanTask keeps the machine, directory and why task i of started plan planID runs with now, its actual launch
@@ -1358,78 +1327,45 @@ func (s *Service) updatePlanTask(ctx context.Context, planID string, i int, t Pl
 	}
 }
 
-// A typed pre-launch refusal is safe to retry once the task's conversations have
-// the fallback notice. Never replay an uncertain start.
-// Under bypassPermissions approvals never go to the terminal, so announce the
-// fallback up front without writing a chat notice. Worker-spawned subagents pass
-// an empty todoID so they never emit duplicate parent-task notices.
-func (s *Service) startWithCodexRouteNotice(ctx context.Context, todoID, agent string, params map[string]any, start func() error) error {
+// startWithCodexRoute runs start, calling asksInTerminal once when Codex falls back to a terminal its approvals and
+// questions wait in: a note for the task, never a conversation row. plan and bypassPermissions starts never ask
+// (enforce_readonly under another mode can); worker-spawned subagents (an empty todoID) are their parent's business.
+// A typed pre-launch refusal is safe to retry; never replay an uncertain start.
+func (s *Service) startWithCodexRoute(todoID, agent string, params map[string]any, start func() error, asksInTerminal func()) error {
 	effort, _ := params["effort"].(string)
 	if agent != "codex" || effort == "" || params["codex_effort_fallback"] == proto.CodexFallbackAnnounced {
 		return start()
 	}
-	if mode, _ := params["permission_mode"].(string); strings.TrimSpace(mode) == "bypassPermissions" {
+	mode, _ := params["permission_mode"].(string)
+	mode = strings.TrimSpace(mode)
+	if mode == proto.ModeBypass {
 		params["codex_effort_fallback"] = proto.CodexFallbackAnnounced
 		return start()
 	}
-	if todoID == "" {
+	// Without the parameter the node picks the same route and falls back in one call.
+	if todoID == "" || mode == proto.ModePlan {
 		return start()
 	}
 	params["codex_effort_fallback"] = proto.CodexFallbackNotify
 	err := start()
-	if !refusedWith(err, proto.CodeCodexEffortTerminal) {
+	if task, ok := s.todoNow(todoID); !refusedWith(err, proto.CodeCodexEffortTerminal) || !ok || task.DoneAt != nil {
 		return err
-	}
-	task, ok := s.todoNow(todoID)
-	if !ok || task.DoneAt != nil {
-		return err
-	}
-	notice := noticeBody{Text: i18n.T(s.lang(ctx), codexRouteNoticeKey)}
-	if _, err := s.appendFeedOnce(ctx, codexRouteNoticeFeedID(task.Origin, todoID), task.Origin, feedNotice, todoID, notice); err != nil {
-		return err
-	}
-	if v := task.Supervision; v != nil && v.Supervisor != "" && v.Supervisor != task.Origin {
-		if _, err := s.appendFeedOnce(ctx, codexRouteNoticeFeedID(v.Supervisor, todoID), v.Supervisor, feedNotice, todoID, notice); err != nil {
-			return err
-		}
 	}
 	params["codex_effort_fallback"] = proto.CodexFallbackAnnounced
+	asksInTerminal()
 	return start()
 }
 
-func codexRouteNoticeFeedID(conversation, todoID string) string {
-	sum := sha256.Sum256([]byte(conversation + "\x00" + todoID))
-	return fmt.Sprintf("feed_codex_effort_%x", sum[:16])
+// saveTaskWhy sets t's reason line, on its stored card too: a settlement may never come, or see no change to save.
+func (s *Service) saveTaskWhy(ctx context.Context, t *PlanTask, why string) {
+	t.Why = why
+	if t.planID != "" {
+		patchSettlementTask(s, ctx, t.planID, t.planIndex, *t, "save the reason line", func(pt *PlanTask) { pt.Why = why })
+	}
 }
 
-const codexRouteNoticeKey = "assistant-tasks.codex_effort_terminal"
-
-// isCodexRouteNoticeText reports whether text matches the hub's Codex terminal
-// fallback notice in any supported language.
-func isCodexRouteNoticeText(text string) bool {
-	trimmed := strings.TrimSpace(text)
-	return slices.ContainsFunc(i18n.Langs, func(lang i18n.Lang) bool {
-		return trimmed == i18n.T(lang, codexRouteNoticeKey)
-	})
-}
-
-// isCodexRouteProgress reports whether p is a legacy Codex terminal fallback
-// notice previously stored in Supervision.Progress.
 func isCodexRouteProgress(p *TaskProgress) bool {
-	return p != nil && p.Kind == upReportProgress && isCodexRouteNoticeText(p.Text)
-}
-
-// readTaskNotice preserves the stored event ID and time for clients merging old feed pages.
-// Older hubs recorded this notice as an Agent's progress report.
-func readTaskNotice(item FeedItem) FeedItem {
-	if item.Kind != feedReport || item.Ref == "" {
-		return item
-	}
-	var report reportBody
-	if json.Unmarshal(item.Body, &report) == nil && report.Kind == upReportProgress && isCodexRouteNoticeText(report.Text) {
-		item.Kind = feedNotice
-	}
-	return item
+	return p != nil && taskapp.IsCodexRouteProgress(p.Kind, p.Text)
 }
 
 // taskKeep is what a start of t keeps of its previous Agent: the dispatch its plan recorded (a retry, a queued or
@@ -1461,10 +1397,10 @@ func (s *Service) taskKeep(ctx context.Context, t *PlanTask) *models.TierKeep {
 		return nil
 	}
 	keep := &models.TierKeep{Prev: *prev}
-	if todo != "" {
-		if td, ok, err := s.todo(ctx, todo); err == nil && ok && td.Supervision != nil {
-			keep.Rework = td.Supervision.Round
-		}
+	if td, ok, err := s.todo(ctx, todo); todo != "" && err == nil && ok && td.Supervision != nil {
+		keep.Rework = dc.KeepReworkRounds(td.ReopenedAt, len(td.Supervision.Reviews), func(i int) (time.Time, string, string, bool) {
+			return td.Supervision.Reviews[i].At, td.Supervision.Reviews[i].Verdict, td.Supervision.Reviews[i].ReworkKind, td.Supervision.Reviews[i].UserCheck
+		})
 	}
 	return keep
 }
@@ -1495,6 +1431,7 @@ func (s *Service) planTaskLaunchReq(ctx context.Context, t *PlanTask) models.Lau
 		Draft:      assistantwire.LaunchDraftInput{Machine: t.Machine, Pool: t.Pool, Workdir: t.Cwd, Host: t.Host, Preset: t.Tier, Runtime: t.Runtime, Channel: t.Channel, Launcher: launcher, Model: model, Effort: t.Effort, Speed: t.Speed, Capability: t.Capability, LegacyPermissionMode: perm, ReadonlyWork: t.Readonly, Todo: t.TodoID},
 		EntryPoint: "task_plan", Space: s.taskDispatchSpace(ctx, t.Supervisor), DirectionID: s.taskPinDirection(ctx, t), TaskDispatch: true,
 		SkipModelDefaults: t.LauncherDefaultModel, RequireLauncher: t.Pool != "",
+		ExcludeFamilies: slices.Clone(t.ExcludeFamilies), ExcludeLauncher: t.turn1SkipLauncher, ExcludeModel: t.turn1SkipModel,
 	}
 }
 
@@ -1508,6 +1445,9 @@ func (s *Service) resolvePlanTask(ctx context.Context, t *PlanTask, draftFn func
 	}
 	var agent models.StartAgent
 	req := s.planTaskLaunchReq(ctx, t)
+	if t.ExecutionDecisionID != "" {
+		req.Draft.Runtime, req.Draft.Channel = "", ""
+	}
 	if placementrank.IsFixed(t.MachinePolicy) {
 		req = req.WithPlacementHealth()
 	}
@@ -1516,14 +1456,14 @@ func (s *Service) resolvePlanTask(ctx context.Context, t *PlanTask, draftFn func
 	if spawn, ok := ctx.Value(taskSpawnLaunchKey{}).(assistantwire.LaunchCallerInput); ok {
 		req.DraftFn, req.Caller, req.IgnorePresetPermission = launchadapt.DraftFromTaskSpawn, spawn, true
 	}
-	resolved, pick, err := s.models().ResolveLaunch(ctx, req)
+	resolved, pick, err := s.models().ResolveTaskPlacement(ctx, req)
 	if failed := models.HealthBlockedLauncher(err); failed != "" && t.canReroute() {
 		candidate := *t
 		candidate.Launcher = failed
 		if s.previewHealthPlacement(ctx, &candidate) {
 			req.Target = nil
 			req.Draft.Machine, req.Draft.Workdir = candidate.Machine, candidate.Cwd
-			resolved, pick, err = s.models().ResolveLaunch(ctx, req)
+			resolved, pick, err = s.models().ResolveTaskPlacement(ctx, req)
 			if err == nil {
 				t.Machine, t.Cwd, t.Why, t.Reroute, t.Placement, t.WorkspaceResolved = candidate.Machine, candidate.Cwd, candidate.Why, candidate.Reroute, candidate.Placement, candidate.WorkspaceResolved
 			}
@@ -1532,12 +1472,14 @@ func (s *Service) resolvePlanTask(ctx context.Context, t *PlanTask, draftFn func
 	if err != nil {
 		return assistantwire.ResolvedLaunchWire{}, pick, models.StartAgent{}, nil, err
 	}
-	if t.Resolved != nil && !t.Resolved.SameExplicitChoices(resolved) {
+	if t.ExecutionDecisionID != "" && permconfirm.CheckSelection(t.Runtime, t.Channel, resolved) != nil {
+		return assistantwire.ResolvedLaunchWire{}, pick, models.StartAgent{}, nil, permconfirm.ErrExecutionPermissionChanged
+	}
+	if t.Resolved != nil && !t.Resolved.SameExplicitChoicesForModel(resolved, t.Model) {
 		return assistantwire.ResolvedLaunchWire{}, pick, models.StartAgent{}, nil, errors.New("resolved launch drifted from explicit preflight choices")
 	}
-	pick = s.models().CheckResolvedTaskQuota(ctx, resolved, pick)
-	cp, params := resolved, map[string]any{}
+	cp, params := resolved.WithReadonlyMode(t.startReadonlyMode(s.settings(ctx).Permissions.Readonly())), map[string]any{}
 	t.Resolved = &cp
-	s.models().ApplyResolvedToParams(ctx, resolved, params)
-	return resolved, pick, agent, params, nil
+	s.models().ApplyResolvedToParams(ctx, cp, params, agent)
+	return cp, pick, agent, params, nil
 }

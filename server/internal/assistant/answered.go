@@ -18,13 +18,13 @@ type (
 // taskAnswered: the user dealt with a card of one of the task's agents; the conversation keeps a record of it.
 func (s *Service) taskAnswered(ctx context.Context, ix proto.Interaction, r proto.Resolution, status string) {
 	t, ok := s.taskOf(ctx, ix.MachineID, ix.SessionID)
-	if !ok || status == "failed" {
+	if !ok || !cardanswer.ShouldAppendFeed(ix, r, status) {
 		return
 	}
 	body := cardanswer.FeedBody(s.lang(ctx), ix, r) // the record stays in the language the user had when they answered
 	cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
-	if _, err := s.appendFeed(cctx, t.Origin, feedAnswered, t.ID, body); err != nil {
+	if _, err := s.appendFeedAt(cctx, t.Origin, feedAnswered, t.ID, body, time.Now()); err != nil {
 		s.logf("task %s: answered: %v", t.ID, err)
 	}
 }

@@ -8,9 +8,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	directionowner "github.com/nwverse/persona/server/internal/assistant/conversation/direction"
 	"github.com/nwverse/persona/server/internal/testkit"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -18,6 +20,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/sdk/go/wire"
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -698,21 +701,14 @@ func TestDirectionClearFirstContext(t *testing.T) {
 	if status, out := clearTestPost(t, s, "lead-chat", ""); status != http.StatusOK {
 		t.Fatalf("clear HTTP %d: %v", status, out)
 	}
-	s.directions.mu.Lock()
-	if !s.directionsLocked(ctx) {
-		s.directions.mu.Unlock()
-		t.Fatal("direction settings unavailable")
-	}
-	s.directions.m["lead-chat"] = &direction{Notes: "Latest direction instruction"}
-	s.directions.mu.Unlock()
+	editDirections(t, s, func(m map[string]*directionowner.Direction) {
+		m["lead-chat"] = &directionowner.Direction{Notes: "Latest direction instruction"}
+	})
 	s.memoryEntries = &memEntrySource{entries: []proto.AssistantEntry{
 		{Type: "decision", By: "user", Trust: "user_verbatim", Status: "active", Text: "Respect the current decision", At: time.Now(), Scope: proto.AssistantEntryScope{Executor: "assistant", Personal: true}},
 		{Type: "decision", By: "user", Trust: "user_verbatim", Status: "active", Text: "Other project decision", At: time.Now(), Scope: proto.AssistantEntryScope{Executor: "assistant", Project: []string{"other-project"}, Personal: true}},
 	}}
-	s.live.mu.Lock()
-	s.live.snap = &prompts.Snapshot{Tasks: []prompts.SnapshotTask{{Title: "Old cached direction work", Owner: prompts.SnapshotOwner{Origin: "lead-chat"}}}}
-	s.live.at = time.Now()
-	s.live.mu.Unlock()
+	s.live.cache.Publish(&prompts.Snapshot{Tasks: []prompts.SnapshotTask{{Title: "Old cached direction work", Owner: prompts.SnapshotOwner{Origin: "lead-chat"}}}}, nil, false, 0, time.Now())
 	answer, ok, err := s.NodeAnswer(ctx, "server", "assistant.context", json.RawMessage(`{"session_id":"empty-chat","recovery_id":"previous-context"}`))
 	if err != nil || !ok {
 		t.Fatalf("first context: %+v %t %v", answer, ok, err)
@@ -956,7 +952,7 @@ func TestDirectionClearManagedProfileScenario(t *testing.T) {
 func TestPerMessageLauncherStaysInTheManagedProfile(t *testing.T) {
 	ctx := t.Context()
 	r := newProfileRig(t, "side-nopick:gw-key", "side-withpick:gw-key", "lark-chat:gw-key")
-	r.s.originSet(ctx, "server", "lark-chat", OriginLarkAgent, "lark-ext", "lark-ext")
+	r.s.originSet(ctx, "server", "lark-chat", conversationhistory.OriginLarkAgent, "lark-ext", "lark-ext")
 	if res := putPick(t, r.s, "side-withpick", `{"launcher":"gw-key","effort":"high"}`); res.Code != http.StatusOK {
 		t.Fatalf("a pick on gw-key: %d %s", res.Code, res.Body.String())
 	}
@@ -979,8 +975,8 @@ func TestPerMessageLauncherStaysInTheManagedProfile(t *testing.T) {
 func TestLarkConversationKeepsItsManagedProfile(t *testing.T) {
 	ctx := t.Context()
 	r := newProfileRig(t, "lark-orig:gw-key", "larkx-chat:gw-key")
-	r.s.originSet(ctx, "server", "lark-orig", OriginLarkAgent, "lark-ext", "lark-ext")
-	r.s.originSet(ctx, "server", "larkx-chat", OriginChannel, "larkx", "larkx")
+	r.s.originSet(ctx, "server", "lark-orig", conversationhistory.OriginLarkAgent, "lark-ext", "lark-ext")
+	r.s.originSet(ctx, "server", "larkx-chat", conversationhistory.OriginChannel, "larkx", "larkx")
 	setModel(t, r.s, models.PurposeLarkAgent, ModelBinding{Provider: "launcher.claude"})
 	for _, sid := range []string{"lark-orig", "larkx-chat"} {
 		if p, err := r.deliver(t, sid, map[string]any{"client_msg_id": sid}); err != nil || p["launcher"] != "gw-key" {
@@ -1037,7 +1033,7 @@ func TestRelaysKeepTheManagedProfile(t *testing.T) {
 				r.devices.setSessions("server", nil)
 			}
 			for _, sid := range []string{"main-chat", "bg-sup"} {
-				if wake := map[string]any{"text": "wake"}; r.s.a2aAssistantWakeModel(ctx, "server", sid, wake) != nil || wake["launcher"] != nil && wake["launcher"] != "gw-key" {
+				if wake := map[string]any{"text": "wake"}; r.s.a2aHop.A2AAssistantWakeModel(ctx, "server", sid, wake) != nil || wake["launcher"] != nil && wake["launcher"] != "gw-key" {
 					t.Errorf("%s's wake runs on %v, want what it ran", sid, wake["launcher"])
 				}
 				if _, _, err := r.s.sendRelay(ctx, "server", sid, relayMsg{Tool: noticeTool, Text: "Task completed", At: time.Now()}); err != nil {
@@ -1059,7 +1055,7 @@ func TestRelaysKeepTheManagedProfile(t *testing.T) {
 // (claude) for the next one configured (gw-b), named in the note; with only claude configured nothing is sent (R3-2).
 func TestRecoverySubstituteKeepsTheManagedProfile(t *testing.T) {
 	r := newProfileRig(t, "side-chat:gw-key", "larkx-chat:gw-key")
-	r.s.originSet(t.Context(), "server", "larkx-chat", OriginChannel, "larkx", "larkx")
+	r.s.originSet(t.Context(), "server", "larkx-chat", conversationhistory.OriginChannel, "larkx", "larkx")
 	putLaunchers(t, r.s, models.StoredLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "gw-key", Agent: "claude", BaseURL: "https://gw-key.example", APIKey: profileSecretKey, OwnService: proto.OwnServiceSkip}},
 		models.StoredLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "gw-b", Agent: "claude", BaseURL: "https://gw-b.example", APIKey: "example-key"}})
 	f := r.s.hub.(*fakeHub)
@@ -1128,7 +1124,7 @@ func TestManagedProfileBoundaryMatrix(t *testing.T) {
 	r := newProfileRig(t, "main-chat:gw-key", "lead-chat:gw-key", "task-chat:gw-key", "side-chat:gw-key", "native-main:claude", "oauth-side:gw-oauth", "switched-side:gw-key")
 	s := r.s
 	setSettings(t, s, func(v *Settings) { v.Main = "main-chat" })
-	s.originSet(ctx, "server", "task-chat", OriginTask, "task-1", "")
+	s.originSet(ctx, "server", "task-chat", conversationhistory.OriginTask, "task-1", "")
 	setModel(t, s, "assistant", ModelBinding{Provider: "launcher.claude"})
 	for _, sid := range []string{"main-chat", "lead-chat", "task-chat"} {
 		if p, err := r.deliver(t, sid, map[string]any{"client_msg_id": "default-" + sid}); err != nil || p["launcher"] != "gw-key" {
@@ -1247,5 +1243,25 @@ func TestDirectionClearFallbackNoticeLanguagesAndSecrets(t *testing.T) {
 		if out, err := r.s.logicalHistory().DirectionClearReceipt(ctx, r.d, c, op, assistantwire.DirectionClearResponse{OperationID: "lost-intent"}); err != nil || out.Code != clearNotLoggedIn || out.Launcher != "" {
 			t.Fatalf("receipt of a refusal without its intent: %+v %v", out, err)
 		}
+	})
+}
+
+// A cleared context starts a new segment, whose row has no refused turn: what waited goes in there.
+func TestDirectionClearOpensRefusedConversation(t *testing.T) {
+	s, _, devices := clearTestFixture(t, proto.StatusIdle, true)
+	rows, _ := s.devs.Sessions("server")
+	rows[slices.IndexFunc(rows, func(c proto.Session) bool { return c.SessionID == "lead-chat" })].TurnError = "The model's safeguards flagged this request."
+	devices.setSessions("server", rows)
+	reply, err := s.toolConversationSend(t.Context(), "side-chat", json.RawMessage(`{"id":"lead-chat","text":"Waits for the clear"}`))
+	if err != nil || !strings.Contains(reply, "queued") || len(devices.callsTo("server", DeviceAssistantSend)) != 0 {
+		t.Fatalf("%q %v", reply, err)
+	}
+	clearTestPost(t, s, "lead-chat", "")
+	waitFor(t, "the message to go into the new segment", func() bool {
+		s.logicalSweep(t.Context())
+		list, _ := s.devs.Sessions("server")
+		s.drainRelays("server", list)
+		calls := devices.callsTo("server", DeviceAssistantSend)
+		return len(calls) == 1 && strings.Contains(string(calls[0]), "Waits for the clear")
 	})
 }

@@ -155,6 +155,9 @@ final class InboxHandOffModel {
     private(set) var error: String?
     /// Where the last send went, and to which target: what `open()` opens.
     private(set) var sent: (target: Target, key: SessionKey)?
+    /// The last send has not reached the agent: the assistant keeps it and sends it by itself (`AgentSendResult.kept`), and
+    /// the item is not done.
+    private(set) var goesLater = false
     /// A send went from a sheet that is closing: `closed()` opens where it went.
     @ObservationIgnored private(set) var opensWhenClosed = false
     /// The ask waiting out the Undo window (`queue`).
@@ -510,6 +513,7 @@ final class InboxHandOffModel {
         sending = true
         error = nil
         sent = nil
+        goesLater = false
         lastAsk = ask
         defer { sending = false }
         #if os(iOS)
@@ -571,6 +575,7 @@ final class InboxHandOffModel {
                     return false
                 }
                 filed = result.filed || result.kept // a kept message has not reached the agent: nothing is filed
+                goesLater = result.kept
                 sent = (target, key)
             }
             if let sent { record(sent.target, sent.key, title: itemTitle ?? ask, clientID: UUID()) }
@@ -580,6 +585,13 @@ final class InboxHandOffModel {
             self.error = Self.words(for: error)
             return false
         }
+    }
+
+    /// What the notice says once a send ended well: where it went, or that it goes there by itself later and that the item
+    /// is still open.
+    func sentNotice(to name: String) -> (words: String, style: Toast.Style) {
+        if goesLater { return (String(localized: "Will be handed to \(name) automatically · not marked done"), .later) }
+        return (markDone ? String(localized: "Handed to \(name) · marked done") : String(localized: "Handed to \(name)"), .success)
     }
 
     /// What the sheet says for a failed send. Timeouts and no network are quiet elsewhere, but here the sheet stays open
@@ -600,7 +612,7 @@ final class InboxHandOffModel {
     /// hub unable to keep its receipt), the hub's pending or unknown receipt, or an answer saying so (`assistant_in_doubt`,
     /// `delivered: unknown` or `yes`, the node lost without `delivered: none`). The sheet says to look first, and the same
     /// ask again is the same hand-off.
-    private static func mayHaveGone(_ error: Error) -> Bool {
+    static func mayHaveGone(_ error: Error) -> Bool {
         if error is InDoubt { return true }
         if error.isCancellation { return false }
         if (error as? URLError)?.code == .networkConnectionLost || error.isTimeout { return true }
@@ -672,6 +684,7 @@ extension AppModel {
     func sendForHandOff(_ key: SessionKey, text: String, item: InboxItem? = nil, file: Bool = false) async -> InboxHandOffModel.AgentSendResult {
         guard allowSend(key) else { return .failed(session(key)?.sourceSubtitle) }
         var msg = PendingMessage(text: text, images: [])
+        msg.dispatched = false
         if file, let item {
             let group = hub?.group ?? hubGroup
             msg.inboxHandOff = .init(itemID: item.id, manager: item.manager, sourceGroup: group,
@@ -684,7 +697,9 @@ extension AppModel {
         if outcome == .sent { return handOffSent(key, msg) }
         // Not delivered yet; the assistant sends it by itself (#10194): the sheet closes, the item stays where it is.
         if outcome == .kept { return InboxHandOffModel.AgentSendResult(delivered: true, error: nil, filed: false, kept: true) }
-        if outcome == .failed { return .failed(chat(key).pending.first { $0.id == msg.id }?.failure) }
+        // Only a bubble that failed says so. Without one, or with one that waits, the message is in the chat or the hub is being
+        // asked: reported as failed, it was sent again.
+        if outcome == .failed, let failed = chat(key).pending.first(where: { $0.id == msg.id && $0.state == .failed }) { return .failed(failed.failure) }
         return await waitForHandOffDelivery(key, msg)
     }
 
@@ -699,10 +714,11 @@ extension AppModel {
         var lastFailed: PendingMessage?
         while !Task.isCancelled {
             var current = chat(key).pending.first { $0.id == tracked.id }
-            if current == nil, followRetries {
-                // An uncertain retry stays sending while its old receipt is checked, and can fail and change id between
-                // polls. Keep the original immutable identity as the fallback so recognition never depends on observing
-                // failed. Never pick between duplicates: an unrelated matching message is not evidence of this hand-off.
+            if current == nil, followRetries || tracked.requiredEffort != nil {
+                // The outbox sends one refused for an effort change again under a new id. An uncertain retry stays sending while
+                // its old receipt is checked, and can fail and change id between polls. Keep the original immutable identity as
+                // the fallback so recognition never depends on observing failed. Never pick between duplicates: an unrelated
+                // matching message is not evidence of this hand-off.
                 let identity = tracked.state == .failed ? tracked : lastFailed ?? msg
                 let candidates = chat(key).pending.filter {
                     $0.id != identity.id && $0.createdAt == identity.createdAt && $0.text == identity.text && $0.images == identity.images
@@ -719,19 +735,30 @@ extension AppModel {
                     // model is captured here; deletion below still ends the wait.
                     try? await Task.sleep(for: .milliseconds(250))
                     continue
-                case .failed: return .failed(current.failure)
+                // It waited, so an earlier try may have gone, whatever stopped this one (the computer is offline now, say).
+                case .failed: return .failed(current.refused == true || current.dispatched == false ? current.failure : Self.mayHaveArrived)
                 case .sending, .waiting: break
                 }
-            } else if chat(key).items.contains(where: {
-                PendingMessage.arrived(tracked, as: $0) || tracked.id != msg.id && PendingMessage.arrived(msg, as: $0)
-            }) {
+            } else if echoed[key]?.contains(where: { $0.id == tracked.id }) == true {
+                // the chat has its words and its request is still out: how that ends says whether it went
+            } else if !followRetries, keptSends.contains(tracked.id) {
+                return InboxHandOffModel.AgentSendResult(delivered: true, error: nil, filed: false, kept: true)
+            } else if settledByItsCopy(key, tracked) || tracked.id != msg.id && settledByItsCopy(key, msg) {
                 return handOffSent(key, tracked)
             } else {
-                return .failed() // discarded by the user or reset with its hub
+                // Discarded by the user or reset with its hub; a try of it may have gone before.
+                return .failed(tracked.dispatched == true && tracked.refused != true ? Self.mayHaveArrived : nil)
             }
             try? await Task.sleep(for: .milliseconds(50))
         }
         return .failed()
+    }
+
+    /// Its bubble went because its copy is in the chat. The chat knows which bubbles went so (`writtenAt`); `msg` alone may
+    /// be from before its request left, when no copy could be its own.
+    private func settledByItsCopy(_ key: SessionKey, _ msg: PendingMessage) -> Bool {
+        let store = chat(key)
+        return store.writtenAt[msg.id.uuidString] != nil || store.items.contains { PendingMessage.arrived(msg, as: $0) }
     }
 
     private func handOffSent(_ key: SessionKey, _ msg: PendingMessage) -> InboxHandOffModel.AgentSendResult {

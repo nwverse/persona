@@ -6,13 +6,10 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
-	"os"
 	"path/filepath"
-	"strings"
 	"sync"
 	"time"
 
@@ -20,15 +17,10 @@ import (
 	"golang.org/x/sys/windows"
 
 	"github.com/nwverse/persona/server/internal/acceptloop"
+	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
 )
 
-const (
-	runtimePipePrefix = `\\.\pipe\persona-runtime-`
-	// runtimePipeHandoverFile persists the active named pipe across a Windows Spawn handover
-	// inside the protected handover directory so surviving companion runtimes reconnect to the
-	// same pipe name once the new node process starts.
-	runtimePipeHandoverFile = "runtime-pipe.json"
-)
+const runtimePipePrefix = `\\.\pipe\persona-runtime-`
 
 var (
 	runtimePipeHandoverRetryWindow   = 3 * time.Second
@@ -75,7 +67,7 @@ func (rh *RuntimeHost) WaitClosed() {
 // SetHandoverPipe configures a one-shot handed-over named pipe path for rh to reclaim when the host
 // starts after a Windows Spawn handover. Invalid names are ignored so fresh random naming is used.
 func (rh *RuntimeHost) SetHandoverPipe(name string) {
-	if rh == nil || !validRuntimePipeName(name) {
+	if rh == nil || !agy.ValidRuntimePipeName(name) {
 		return
 	}
 	runtimePipeHandovers.mu.Lock()
@@ -94,74 +86,6 @@ func takeHostHandoverPipe(rh *RuntimeHost) string {
 	return name
 }
 
-type runtimePipeHandoverRecord struct {
-	Pipe string `json:"pipe"`
-}
-
-// SaveRuntimePipeHandover writes pipeName atomically inside handoverDir after enforcing a protected
-// single-user + SYSTEM DACL on handoverDir.
-func SaveRuntimePipeHandover(handoverDir, pipeName string) error {
-	if !validRuntimePipeName(pipeName) {
-		return fmt.Errorf("invalid runtime pipe name %q", pipeName)
-	}
-	if err := EnsurePrivateDir(handoverDir); err != nil {
-		return err
-	}
-	data, err := json.Marshal(runtimePipeHandoverRecord{Pipe: pipeName})
-	if err != nil {
-		return err
-	}
-	data = append(data, '\n')
-	tmp, err := os.CreateTemp(handoverDir, ".tmp-pipe-*")
-	if err != nil {
-		return err
-	}
-	tmpName := tmp.Name()
-	_, err = tmp.Write(data)
-	if err == nil {
-		err = tmp.Sync()
-	}
-	if cerr := tmp.Close(); err == nil {
-		err = cerr
-	}
-	dst := filepath.Join(handoverDir, runtimePipeHandoverFile)
-	if err == nil {
-		err = os.Rename(tmpName, dst)
-	}
-	if err != nil {
-		_ = os.Remove(tmpName)
-		return err
-	}
-	return nil
-}
-
-// TakeRuntimePipeHandover reads and removes a one-shot runtime pipe handover record from handoverDir.
-// Missing or invalid records return ("", nil) so the host falls back to a fresh random pipe name.
-func TakeRuntimePipeHandover(handoverDir string) (string, error) {
-	path := filepath.Join(handoverDir, runtimePipeHandoverFile)
-	data, err := os.ReadFile(path)
-	if errors.Is(err, os.ErrNotExist) {
-		return "", nil
-	}
-	if err != nil {
-		return "", err
-	}
-	_ = os.Remove(path)
-	var rec runtimePipeHandoverRecord
-	if err := json.Unmarshal(data, &rec); err != nil || !validRuntimePipeName(rec.Pipe) {
-		return "", nil
-	}
-	return rec.Pipe, nil
-}
-
-// ClearRuntimePipeHandover removes any pending runtime pipe handover record from handoverDir.
-func ClearRuntimePipeHandover(handoverDir string) {
-	if handoverDir == "" {
-		return
-	}
-	_ = os.Remove(filepath.Join(handoverDir, runtimePipeHandoverFile))
-}
-
 // listenPipe also serves runtimes on a named pipe. Node.js on Windows dials a path as a named pipe and cannot reach
 // the Unix socket at rh.path (connect EACCES), so a companion the node starts (agybridge.go, opencodebridge.go,
 // paseobridge.go) never connected and its launcher stayed the plain CLI's. Runtimes are told the pipe (dialPath).
@@ -172,7 +96,7 @@ func ClearRuntimePipeHandover(handoverDir string) {
 // process closes its handle, using go-winio's FILE_FLAG_FIRST_PIPE_INSTANCE so a squatted pipe is never joined. Only
 // this account may open it or add an instance, remote clients are refused (go-winio sets PIPE_REJECT_REMOTE_CLIENTS),
 // and the handles are not inheritable, so no process the node starts keeps a connection open (#7765). The other end's
-// process stays unknown (peerPID), as on the socket here. Without the pipe, runtimes are told the socket, as before.
+// process is identified by peerPID (GetNamedPipeClientProcessId). Without the pipe, runtimes are told the socket.
 func (rh *RuntimeHost) listenPipe(ctx context.Context) {
 	sd, err := currentUserOnlySDDL()
 	if err != nil {
@@ -183,7 +107,7 @@ func (rh *RuntimeHost) listenPipe(ctx context.Context) {
 		name string
 		ln   net.Listener
 	)
-	if handed := takeHostHandoverPipe(rh); validRuntimePipeName(handed) {
+	if handed := takeHostHandoverPipe(rh); agy.ValidRuntimePipeName(handed) {
 		ln, err = listenPipeWithRetry(ctx, handed, sd, runtimePipeHandoverRetryWindow, runtimePipeHandoverRetryInterval)
 		if err == nil {
 			name = handed
@@ -207,6 +131,8 @@ func (rh *RuntimeHost) listenPipe(ctx context.Context) {
 	endpoint := filepath.Join(filepath.Dir(rh.path), "runtime.pipe")
 	if err := publishRuntimePipe(endpoint, name); err != nil {
 		rh.logger.Printf("runtime pipe discovery %s: %v", endpoint, err)
+	} else {
+		rh.pipePublished = true
 	}
 	rh.bgWG.Add(2)
 	go func() {
@@ -260,21 +186,6 @@ func runtimePipeName() (string, error) {
 		return "", fmt.Errorf("pipe name: %w", err)
 	}
 	return runtimePipePrefix + hex.EncodeToString(b), nil
-}
-
-// validRuntimePipeName checks that name is a Persona runtime named pipe with a lowercase hex token.
-func validRuntimePipeName(name string) bool {
-	token, ok := strings.CutPrefix(name, runtimePipePrefix)
-	if !ok || len(token) < 16 || len(token) > 64 {
-		return false
-	}
-	for i := 0; i < len(token); i++ {
-		c := token[i]
-		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
-			return false
-		}
-	}
-	return true
 }
 
 // currentUserOnlySDDL is a protected DACL that gives this process's account, and nobody else, full access.

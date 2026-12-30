@@ -1,9 +1,12 @@
 import copy
 import gzip
 import hashlib
+import http.server
 import json
+import os
 from pathlib import Path
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch
 import urllib.error
@@ -57,6 +60,7 @@ class PinnedNodeTests(unittest.TestCase):
         if action == 'sessions':
             return {'sessions': []}
         if action == 'begin':
+            self.begin_params = copy.deepcopy(params)
             artifact = self.manifest['files']['darwin-arm64']
             self.assertEqual(params['sha256'], artifact['binary_sha256'])
             self.assertEqual(params['version'], self.manifest['version'])
@@ -88,14 +92,90 @@ class PinnedNodeTests(unittest.TestCase):
 
     def test_inventory_and_relay_declare_the_same_protocol(self):
         (self.root / 'hub.json').write_text(json.dumps({'token': 'fixture'}))
-        with patch('urllib.request.urlopen') as open_url:
+        with patch('urllib.request.build_opener') as build_opener:
+            open_url = build_opener.return_value.open
             open_url.return_value.__enter__.return_value.read.return_value = b'{"machines":[]}'
             promoter.machine_inventory(self.root)
             promoter.relay(self.root, TARGET, 'info')
             self.assertEqual(open_url.call_count, 2)
             for call in open_url.call_args_list:
-                self.assertEqual(call.args[0].get_header('X-persona-client-protocol'), '2')
+                self.assertEqual(call.args[0].get_header('X-persona-client-protocol'), '3')
                 self.assertEqual(call.args[0].get_header('X-persona-min-hub-protocol'), '1')
+
+    def test_inventory_and_relay_bypass_env_proxy_and_handle_empty_or_null_listen(self):
+        seen = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                seen.append(('GET', self.path, self.headers.get('Authorization')))
+                body = b'{"machines":[]}'
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_POST(self):
+                length = int(self.headers.get('Content-Length') or 0)
+                if length:
+                    self.rfile.read(length)
+                seen.append(('POST', self.path, self.headers.get('Authorization')))
+                body = b'{"version":"1.0.0"}'
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, format, *args):
+                return
+
+        proxy_hits = []
+
+        class SpyProxy(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                proxy_hits.append(('GET', self.path, self.headers.get('Authorization')))
+                self.send_response(502)
+                self.end_headers()
+
+            def do_POST(self):
+                proxy_hits.append(('POST', self.path, self.headers.get('Authorization')))
+                self.send_response(502)
+                self.end_headers()
+
+            def log_message(self, format, *args):
+                return
+
+        hub = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        proxy = http.server.ThreadingHTTPServer(('127.0.0.1', 0), SpyProxy)
+        self.addCleanup(hub.server_close)
+        self.addCleanup(hub.shutdown)
+        self.addCleanup(proxy.server_close)
+        self.addCleanup(proxy.shutdown)
+        threading.Thread(target=hub.serve_forever, daemon=True).start()
+        threading.Thread(target=proxy.serve_forever, daemon=True).start()
+
+        proxy_url = f'http://127.0.0.1:{proxy.server_port}'
+        (self.root / 'hub.json').write_text(json.dumps({
+            'listen': f'127.0.0.1:{hub.server_port}',
+            'token': 'secret-node-token',
+        }))
+        with patch.dict(os.environ, {'HTTP_PROXY': proxy_url, 'http_proxy': proxy_url,
+                                     'ALL_PROXY': proxy_url, 'all_proxy': proxy_url, 'NO_PROXY': ''}):
+            self.assertEqual(promoter.machine_inventory(self.root), [])
+            self.assertEqual(promoter.relay(self.root, TARGET, 'info'), {'version': '1.0.0'})
+        self.assertEqual(proxy_hits, [])
+        self.assertEqual(seen, [
+            ('GET', '/api/v1/machines', 'Bearer secret-node-token'),
+            ('POST', '/api/v1/machines/work-node/node-update/info', 'Bearer secret-node-token'),
+        ])
+
+        for listen in ('', None):
+            with self.subTest(listen=listen):
+                self.assertEqual(promoter._hub_port({'listen': listen}), '18660')
+        for bad_listen in ('18660', ':0', ':70000', ':18660/evil', 18660):
+            with self.subTest(bad_listen=bad_listen), self.assertRaises(ValueError):
+                promoter._hub_port({'listen': bad_listen})
 
     def test_fixed_manager_artifacts_reused_without_node_manifest_or_build(self):
         self.assertEqual(worker.validated_artifact(self.staged, self.manifest['commit']), self.manifest)
@@ -211,6 +291,19 @@ class PinnedNodeTests(unittest.TestCase):
                 patch('node_artifacts.subprocess.check_output', return_value=native_result(self.manifest)):
             self.assertEqual(promoter.promote(dict(self.payload, apply=True))['phase'], 'confirmed')
         self.assertEqual(attempt, 1)
+
+    def test_gzip_capability_compresses_transfer(self):
+        self.info['capabilities'] = ['node_update', 'node_update_gzip_v1', 'manager_update_inventory_v1']
+        result = self.promote(True)
+        self.assertEqual(result['phase'], 'confirmed')
+        self.assertEqual(self.begin_params['encoding'], 'gzip')
+        self.assertEqual(self.begin_params['size'], self.candidate['binary_size'])
+        self.assertEqual(self.begin_params['compressed_size'], len(self.transferred))
+        self.assertEqual(self.begin_params['compressed_sha256'], hashlib.sha256(self.transferred).hexdigest())
+        self.assertEqual(bytes(self.transferred[:2]), b'\x1f\x8b')
+        unpacked = gzip.decompress(bytes(self.transferred))
+        self.assertEqual(len(unpacked), self.candidate['binary_size'])
+        self.assertEqual(hashlib.sha256(unpacked).hexdigest(), self.candidate['binary_sha256'])
 
 
 class PinnedNodeWorkerTests(unittest.TestCase):
@@ -399,3 +492,4 @@ class CandidatePinTests(unittest.TestCase):
                 patch.object(worker.subprocess, 'check_output', return_value='https://github.com/example/project.git'):
             with self.assertRaises(ValueError):
                 worker.run_pinned_node(args, cfg)
+

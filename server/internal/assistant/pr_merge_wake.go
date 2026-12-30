@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/deliveryverify"
 	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
 	"github.com/nwverse/persona/server/internal/prompts"
 )
@@ -105,7 +106,7 @@ func (s *Service) checkUnparkedPRMerged(ctx context.Context, t Todo, prURL strin
 		}
 	}
 	prURL = strings.TrimSpace(prURL)
-	if prURL == "" || (t.PRURL != prURL && !slices.Contains(t.PRs, prURL)) || !s.stageFollows(t.ID, prURL) {
+	if prURL == "" || (t.PRURL != prURL && !slices.Contains(t.PRs, prURL)) || !s.stages().Follows(t.ID, prURL) {
 		return nil, false, nil
 	}
 	delivery, err := s.todoDeliveryPRs(ctx, t)
@@ -352,12 +353,13 @@ func (s *Service) maybeEmitUnparkedPRMerged(ctx context.Context, todoID, prURL s
 			return nil
 		}
 		st := cur.Supervision.state(cur)
-		if st == reviewPending && !wasOpen {
+		recoverPRRead := st == reviewPending && deliveryverify.CanRecoverPendingReviewMerge(todoDeliveryVerification(cur))
+		if st == reviewPending && !wasOpen && !recoverPRRead {
 			return nil
 		}
 		// A parked task's supervisor is not watching its PRs: a delivery PR first read merged while it waits (one only in
 		// its repository links, polled since #14049) is news too, once per PR (the marker below).
-		if !wasOpen && preStage != "merge" && st != reviewNeedsUser && st != reviewTimedOut && st != reviewRework && st != reviewParked {
+		if !wasOpen && !recoverPRRead && preStage != "merge" && st != reviewNeedsUser && st != reviewTimedOut && st != reviewRework && st != reviewParked {
 			return nil
 		}
 	}

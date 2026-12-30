@@ -1,6 +1,7 @@
 package assistant
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"net/url"
@@ -10,7 +11,9 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/parkwatch"
+	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
+	"github.com/nwverse/persona/server/internal/assistant/task/taskapp/roundbind"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/closeout"
 	"github.com/nwverse/persona/server/internal/lazyre"
@@ -48,10 +51,10 @@ func closeoutPark(reply string, previous *TaskReview, now time.Time, loc *time.L
 	if !ok || strings.HasSuffix(c.Waiting, "…") || closeoutDisproved(c) {
 		return Parked{}, false
 	}
-	if (c.Unblock == unblockUser || c.Unblock == unblockAgent) && !reportedTimedAction(c.Waiting, now, loc) {
+	if (c.Unblock == stages.UnblockUser || c.Unblock == stages.UnblockAgent) && !reportedTimedAction(c.Waiting, now, loc) {
 		return Parked{}, false
 	}
-	if c.Waiting == "" && c.Unblock == unblockOther && (c.Delivery == deliveryPR || c.Delivery == deliveryMerged || c.Delivery == deliveryOff) {
+	if c.Waiting == "" && c.Unblock == stages.UnblockOther && (c.Delivery == stages.DeliveryPR || c.Delivery == stages.DeliveryMerged || c.Delivery == stages.DeliveryOff) {
 		c.Waiting = c.Missing
 	}
 	if c.Waiting == "" {
@@ -394,7 +397,7 @@ func runtimeCloseoutPark(t Todo, now time.Time) (Parked, bool) {
 				if t.runtimeAt.IsZero() {
 					return Parked{}, false
 				}
-				deadline = t.runtimeAt.Add(unobservedExternalWait)
+				deadline = t.runtimeAt.Add(stages.UnobservedWait)
 			}
 			return Parked{Reason: clip(oneLine(w.Reason), 200), Until: deadline,
 				WaitingOn: parkExternalEvent, Evidence: e}, true
@@ -475,7 +478,12 @@ func (s *Service) parkCloseout(ctx context.Context, t Todo, c proto.Session, now
 	latest, present := s.session(ctx, c.MachineID, c.SessionID)
 	recoveredStop := false
 	if b := t.currentRuntimeBlock(); b != nil && t.WaitState != nil {
-		recoveredStop = b.Agent.MachineID == c.MachineID && b.Agent.SessionID == c.SessionID && b.Since.Equal(c.UpdatedAt)
+		sameAgent := b.Agent.MachineID == c.MachineID && b.Agent.SessionID == c.SessionID
+		if b.Closeout {
+			recoveredStop, _ = roundbind.CloseoutStop(sameAgent, b.Since, b.Rev, c.UpdatedAt, c.Rev, sameTurn(c, b.Since), "", false)
+		} else {
+			recoveredStop = sameAgent && b.Since.Equal(c.UpdatedAt)
+		}
 	}
 	if !present || !sameTurn(latest, c.UpdatedAt) || (latest.Status != proto.StatusDone && !(recoveredStop && latest.Status == proto.StatusIdle)) ||
 		latest.State == proto.StateWorking || latest.State == proto.StateNeedsYou ||
@@ -521,9 +529,6 @@ func (s *Service) parkCloseout(ctx context.Context, t Todo, c proto.Session, now
 		v.State, v.Waits = reviewParked, nil
 		v.Reviews = append(v.Reviews, TaskReview{At: now.UTC(), Verdict: reviewParked, By: "closeout",
 			Reason: p.Reason, Until: p.Until, WaitingOn: p.WaitingOn, Parks: a.Count, Evidence: p.Evidence, Automatic: &a, WaitReading: v.captureParkReading(p, nil)})
-		if len(v.Reviews) > 20 {
-			v.Reviews = v.Reviews[len(v.Reviews)-20:]
-		}
 		parked = true
 		return true
 	})
@@ -603,7 +608,7 @@ func (s *Service) backfillStoppedWait(ctx context.Context, t Todo, agents []prot
 				break
 			}
 		}
-		if session.SessionID == "" || session.UpdatedAt.IsZero() || session.UpdatedAt.Before(a.LinkedAt) || !taskAgentSettledIn(t, agents, session) || session.State == proto.StateWorking || session.Starting || session.AwaitsReply || session.Loop != nil || len(session.Queued) != 0 || session.TurnError != "" || session.ReadOnlyReason != "" {
+		if session.SessionID == "" || session.UpdatedAt.IsZero() || session.UpdatedAt.Before(a.LinkedAt) || !s.taskAgentSettledIn(t, agents, session) || session.State == proto.StateWorking || session.Starting || session.AwaitsReply || session.Loop != nil || len(session.Queued) != 0 || session.TurnError != "" || session.ReadOnlyReason != "" {
 			return t, false
 		}
 		if a.Via == "" {
@@ -639,7 +644,9 @@ func (s *Service) backfillStoppedWait(ctx context.Context, t Todo, agents []prot
 		return t, false
 	}
 	latest, exists := s.session(ctx, primary.MachineID, primary.SessionID)
-	if !exists || !sameTurn(latest, primary.UpdatedAt) || latest.State == proto.StateWorking || latest.PendingInteractions > 0 || len(latest.Queued) != 0 {
+	if !exists || (primary.Rev > 0 && latest.Rev > 0 && latest.Rev != primary.Rev) ||
+		((primary.Rev <= 0 || latest.Rev <= 0) && !sameTurn(latest, primary.UpdatedAt)) ||
+		latest.State == proto.StateWorking || latest.PendingInteractions > 0 || len(latest.Queued) != 0 {
 		return t, false
 	}
 	declaration := co.Waiting
@@ -661,7 +668,7 @@ func (s *Service) backfillStoppedWait(ctx context.Context, t Todo, agents []prot
 	}
 	var wait *assistantwire.TaskWaitState
 	phase := assistantwire.TaskPhaseWorking
-	if d := reportedTaskDeploymentWait(t, declaration, now); d != nil && co.Unblock != unblockUser && !strings.HasSuffix(co.Waiting, "…") {
+	if d := reportedTaskDeploymentWait(t, declaration, now); d != nil && co.Unblock != stages.UnblockUser && !strings.HasSuffix(co.Waiting, "…") {
 		deploymentNote := " [wait until local_hub nwverse/persona contains commit " + d.Commit + "]"
 		reason := knowledge.ClipBytes(oneLine(co.Waiting), 600-len(deploymentNote)) + deploymentNote
 		candidate := &assistantwire.TaskWaitState{WaitingOn: assistantwire.WaitExternal, Target: assistantwire.TaskWaitTarget{Ref: d.Commit, Summary: clip(oneLine(co.Waiting), 200)}, Reason: reason, Until: primary.UpdatedAt.Add(reportedBlockRecheck)}
@@ -691,6 +698,7 @@ func (s *Service) backfillStoppedWait(ctx context.Context, t Todo, agents []prot
 	}
 	block, _ := newTaskRuntimeBlock(t, SessionRef{MachineID: primary.MachineID, SessionID: primary.SessionID}, wait, "", co.Waiting, primary.UpdatedAt)
 	block.Closeout = true
+	block.Rev = cmp.Or(primary.Rev, latest.Rev)
 	if err := s.recordTaskRuntimeReport(ctx, t, primary.MachineID, primary.SessionID, upReportBlocked, phase, wait, "", block, primary.UpdatedAt); err != nil {
 		return t, false
 	}

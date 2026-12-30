@@ -137,8 +137,16 @@ final class AttachPanel {
 final class AttachLibrary {
     enum Access { case unknown, full, limited, denied }
     private(set) var access: Access = .unknown
-    private(set) var assets: [PHAsset] = []
+    private(set) var assets: [PHAsset] = [] {
+        didSet {
+            assetsByID = Dictionary(assets.map { ($0.localIdentifier, $0) }, uniquingKeysWith: { first, _ in first })
+        }
+    }
+    @ObservationIgnored private var assetsByID: [String: PHAsset] = [:]
     @ObservationIgnored private let manager = PHCachingImageManager()
+
+    /// O(1) in-memory lookup for assets already fetched into the attach grid (zero Photos XPC on `@MainActor`).
+    func cachedAsset(_ id: String) -> PHAsset? { assetsByID[id] }
     private static var warmed = false
 
     /// Opens the Photos library once, off the main thread, so the first 「+」 doesn't wait for it: the first query in a
@@ -231,14 +239,14 @@ final class AttachLibrary {
         }
     }
 
-    /// The whole picture, downloaded from iCloud if it has to be.
-    static func picture(_ asset: PHAsset) async -> UIImage? {
+    /// Raw image bytes for the whole picture, downloaded from iCloud if needed, ready for off-main-actor decoding.
+    static func pictureData(_ asset: PHAsset) async -> Data? {
         let options = PHImageRequestOptions()
         options.isNetworkAccessAllowed = true
         options.deliveryMode = .highQualityFormat
         return await withCheckedContinuation { c in
             PHImageManager.default().requestImageDataAndOrientation(for: asset, options: options) { @Sendable data, _, _, _ in
-                c.resume(returning: data.flatMap(UIImage.init(data:)))
+                c.resume(returning: data)
             }
         }
     }
@@ -292,8 +300,20 @@ final class AttachLibrary {
         }
     }
 
-    static func asset(_ id: String) -> PHAsset? {
-        PHAsset.fetchAssets(withLocalIdentifiers: [id], options: nil).firstObject
+    private struct AssetMap: @unchecked Sendable { let byID: [String: PHAsset] }
+
+    /// Batch-fetches Photos assets off `@MainActor` so multi-selection never stalls on per-item Photos XPC.
+    nonisolated static func assets(for ids: [String]) async -> [String: PHAsset] {
+        guard !ids.isEmpty else { return [:] }
+        return await Task.detached(priority: .userInitiated) {
+            let result = PHAsset.fetchAssets(withLocalIdentifiers: ids, options: nil)
+            var byID: [String: PHAsset] = [:]
+            byID.reserveCapacity(result.count)
+            result.enumerateObjects { asset, _, _ in
+                byID[asset.localIdentifier] = asset
+            }
+            return AssetMap(byID: byID)
+        }.value.byID
     }
 }
 
@@ -335,7 +355,8 @@ private final class AttachSheetState {
         }
     }
     private(set) var contextActions = AttachContextAction.all(in: nil)
-    var initialWidth: CGFloat = Theme.Space.flush
+    private(set) var layoutWidth: CGFloat = Theme.Space.flush
+    @ObservationIgnored private(set) var rawLayoutWidth: CGFloat = Theme.Space.flush
     /// False on a cold opening's presentation frame so `UISheetPresentationController` animates in without laying out
     /// `LazyVGrid` in the same frame; `LiftFrames` skips one display-link tick to mount it on a later frame and keeps it
     /// ready across warm openings.
@@ -356,6 +377,17 @@ private final class AttachSheetState {
     @ObservationIgnored var setExternalCaption: (String) -> Void = { _ in }
     @ObservationIgnored var afterPreview: (() -> Void)?
     @ObservationIgnored var gridAwayFromTop = false
+
+    func setLayoutWidth(_ next: CGFloat) {
+        guard next > 0, rawLayoutWidth != next else { return }
+        rawLayoutWidth = next
+        layoutWidth = next
+    }
+
+    func resetLayoutWidth() {
+        rawLayoutWidth = Theme.Space.flush
+        layoutWidth = Theme.Space.flush
+    }
 
     func setGridReady(_ ready: Bool) {
         guard isGridReady != ready else { return }
@@ -398,12 +430,11 @@ private struct AttachSheet: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.buiTheme) private var theme
     private var library: AttachLibrary { panel.library }
-    @State private var width: CGFloat = 0
     @FocusState private var captionFocused: Bool
 
     private var picked: [String] { panel.picked }
     private var picks: AttachPicks { panel.picks }
-    private var surface: Color { AppStyle.current.usesBeautifulUI ? theme.colors.surface : Theme.Shell.composer }
+    private var surface: Color { ComposerInk.surface(theme) }
     #if DEBUG
     /// Simulator automation: `-showAttachCamera YES` shows the camera cell on a simulator, which has no camera, so
     /// screenshots and UI tests see the grid as a phone draws it (a tap does nothing).
@@ -416,7 +447,7 @@ private struct AttachSheet: View {
         #if DEBUG || PERF_SIGNPOST
         let _ = PerfTrace.body("AttachSheet")
         #endif
-        let layoutWidth = width > 0 ? width : state.initialWidth
+        let layoutWidth = state.layoutWidth
         let previewBinding = Binding<AttachPreview?>(
             get: { state.previewing },
             set: { state.previewing = $0 }
@@ -428,10 +459,10 @@ private struct AttachSheet: View {
             // otherwise extends behind the floating pill even when the pill is in a safe area inset.
             bar(width: layoutWidth)
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .frame(minWidth: .zero, maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .background(surface.ignoresSafeArea())
         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { next in
-            if next > 0, next != width { width = next }
+            state.setLayoutWidth(next)
         }
         // Typing the caption opens the sheet to full, as the panel always did: the keyboard takes the half it rested
         // in, and the sheet stays open when the keyboard goes (#3004).
@@ -459,7 +490,7 @@ private struct AttachSheet: View {
         let id = asset.localIdentifier
         panel.edited[id] = edit.edits.isEmpty ? nil : edit
         if !panel.picked.contains(id) {
-            guard AttachGrid.hasRoom(for: asset, picked: panel.picked, photoRoom: state.photoRoom, videoRoom: state.videoRoom) else {
+            guard AttachGrid.hasRoom(for: asset, picked: panel.picked, library: panel.library, photoRoom: state.photoRoom, videoRoom: state.videoRoom) else {
                 AppModel.shared.toast = Toast(AttachGrid.noRoom(for: asset), style: .error)
                 return
             }
@@ -527,7 +558,7 @@ private struct AttachSheet: View {
                 .transition(.asymmetric(insertion: .identity, removal: .opacity))
             }
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .frame(minWidth: .zero, maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
     }
 
     @ViewBuilder private func photos(width: CGFloat) -> some View {
@@ -595,7 +626,7 @@ private struct AttachSheet: View {
         }
         .padding(.top, Theme.Space.xs)
         .padding(.bottom, Theme.Space.s)
-        .frame(maxWidth: .infinity)
+        .frame(minWidth: .zero, maxWidth: .infinity)
         .animation(reduceMotion ? nil : Theme.Motion.attachBarSwap, value: picked.isEmpty)
     }
 
@@ -759,7 +790,9 @@ private struct AttachGrid: View {
                     }
                 }
             }
+            .frame(minWidth: .zero, maxWidth: .infinity)
         }
+        .frame(minWidth: .zero, maxWidth: .infinity)
         .id(state.gridGeneration)
         .scrollIndicators(.hidden)
         .onScrollGeometryChange(for: Bool.self) { $0.contentOffset.y > 1 } action: { _, away in
@@ -795,7 +828,7 @@ private struct AttachGrid: View {
     private static func toggle(_ asset: PHAsset, panel: AttachPanel, state: AttachSheetState) {
         let id = asset.localIdentifier
         if let i = panel.picked.firstIndex(of: id) { panel.picked.remove(at: i); return }
-        guard hasRoom(for: asset, picked: panel.picked, photoRoom: state.photoRoom, videoRoom: state.videoRoom) else {
+        guard hasRoom(for: asset, picked: panel.picked, library: panel.library, photoRoom: state.photoRoom, videoRoom: state.videoRoom) else {
             AppModel.shared.toast = Toast(noRoom(for: asset), style: .error)
             return
         }
@@ -804,9 +837,9 @@ private struct AttachGrid: View {
     }
 
     /// The composer takes one more of `asset`'s kind (photos and videos are counted apart).
-    static func hasRoom(for asset: PHAsset, picked: [String], photoRoom: Int, videoRoom: Int) -> Bool {
+    static func hasRoom(for asset: PHAsset, picked: [String], library: AttachLibrary, photoRoom: Int, videoRoom: Int) -> Bool {
         let video = asset.mediaType == .video
-        let same = picked.compactMap(AttachLibrary.asset).filter { ($0.mediaType == .video) == video }.count
+        let same = picked.compactMap { library.cachedAsset($0) }.filter { ($0.mediaType == .video) == video }.count
         return same < (video ? videoRoom : photoRoom)
     }
 
@@ -1277,10 +1310,10 @@ private struct AttachSheetPresenter: UIViewRepresentable {
             coordinator.lastHasCamera = hasCamera
             state.hasCamera = hasCamera
         }
-        let styleKey = "\(AppStyle.current.rawValue)|\(context.environment.colorScheme)"
+        let styleKey = ComposerInk.surfaceCacheKey(colorScheme: context.environment.colorScheme)
         if coordinator.lastSurfaceKey != styleKey || coordinator.lastSurface == nil {
             coordinator.lastSurfaceKey = styleKey
-            coordinator.lastSurface = UIColor(AppStyle.current.usesBeautifulUI ? context.environment.buiTheme.colors.surface : Theme.Shell.composer)
+            coordinator.lastSurface = ComposerInk.surfaceUIColor(context.environment.buiTheme)
         }
         coordinator.lastPanel = panel
         coordinator.sync(shown: shown, panel: panel, surface: coordinator.lastSurface ?? .clear)
@@ -1360,6 +1393,7 @@ private struct AttachSheetPresenter: UIViewRepresentable {
             loadTask = nil
             evictAfterClose = false
             lastInitialWidth = 0
+            state.resetLayoutWidth()
             state.setGridReady(false)
             state.gridAwayFromTop = false
             lastPanel?.library.forget()
@@ -1396,12 +1430,15 @@ private struct AttachSheetPresenter: UIViewRepresentable {
                 AttachWarmSlot.claim(self) { [weak self] in
                     self?.releaseWarmResources()
                 }
-                let shellWidth = shell.bounds.width
-                if shellWidth > 0, lastInitialWidth != shellWidth {
-                    lastInitialWidth = shellWidth
-                    state.initialWidth = shellWidth
+                let nextSeed = AttachLayout.initialWidth(safeWidth: shell.safeAreaLayoutGuide.layoutFrame.width,
+                                                         boundsWidth: shell.bounds.width)
+                if let nextWidth = AttachLayout.reopenWidth(current: state.rawLayoutWidth,
+                                                            lastSeed: lastInitialWidth, nextSeed: nextSeed) {
+                    lastInitialWidth = nextSeed
+                    state.setLayoutWidth(nextWidth)
                 }
                 let window = ensureWindow(in: scene, over: shell)
+                if window.frame != shell.bounds { window.frame = shell.bounds }
                 guard let presenter = rootController, presenter.presentedViewController == nil else {
                     pendingOpen = true
                     DispatchQueue.main.async { [weak self] in self?.retryPendingOpen() }
@@ -1778,18 +1815,24 @@ extension ComposerAttachments {
     func addPicked(_ picks: AttachPicks, machine: MachineRef, model: AppModel, limits: ImageLimits, dest: String? = nil) async {
         var failed = 0
         let spill = MessagePhotos.spill(into: files, machine: machine, model: model, dest: dest)
+        let uneditedIDs = picks.ids.filter { picks.edited[$0] == nil }
+        let fetchedAssets = await AttachLibrary.assets(for: uneditedIDs)
         for id in picks.ids {
             if let edit = picks.edited[id] {
-                add(edit, model: model, limits: limits, spill: spill)
+                await addAsync(edit, model: model, limits: limits, spill: spill)
                 continue
             }
-            guard let asset = AttachLibrary.asset(id) else { failed += 1; continue }
+            guard let asset = fetchedAssets[id] else { failed += 1; continue }
             if asset.mediaType == .video {
                 guard let url = await AttachLibrary.movie(asset) else { failed += 1; continue }
                 videos.start(staged: url, machine: machine, model: model)
             } else {
-                guard let picture = await AttachLibrary.picture(asset) else { failed += 1; continue }
-                MessagePhotos.add(picture, to: &images, model: model, limits: limits, spill: spill)
+                guard let data = await AttachLibrary.pictureData(asset),
+                      let pair = await MessagePhotos.decodeAndEncodeAsync(data, maxSide: CGFloat(limits.maxSide)) else {
+                    failed += 1
+                    continue
+                }
+                MessagePhotos.addPreencoded(pair.encoded, original: pair.original, to: &images, model: model, limits: limits, spill: spill)
             }
         }
         if failed > 0 {

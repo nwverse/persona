@@ -52,6 +52,14 @@ func RenderReadonlyTaskConstraint(language string) string {
 	return render("agents/readonly_task", struct{ Language string }{language})
 }
 
+// WithReadonlyTaskConstraint ends prompt with that limit when readonly.
+func WithReadonlyTaskConstraint(prompt, language string, readonly bool) string {
+	if !readonly {
+		return prompt
+	}
+	return prompt + "\n\n" + RenderReadonlyTaskConstraint(language)
+}
+
 // RenderIrreversibleTaskConstraint tells the Agent when the plan's approval needs to be renewed.
 func RenderIrreversibleTaskConstraint(language string) string {
 	return render("agents/irreversible_task", struct{ Language string }{language})
@@ -524,6 +532,9 @@ type TaskHandoff struct {
 // Terminal: the entry rendered is the terminal one (`personad tool` through the verified Executable), not the MCP
 // tools, which win when both are known (agents/task_handoff).
 func (h TaskHandoff) Terminal() bool { return !h.MCP && h.Executable != "" }
+
+// VerifiedEntry reports whether this handoff has a verified scoped tool entry (MCP or terminal executable).
+func (h TaskHandoff) VerifiedEntry() bool { return h.MCP || h.Executable != "" }
 
 func RenderTaskHandoff(h TaskHandoff) string { return render("agents/task_handoff", h) }
 

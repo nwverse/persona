@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/agentprompt"
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -72,19 +73,6 @@ func TestAgyTodoHandoffTrimsContextlessWorkflow(t *testing.T) {
 	}
 }
 
-func TestAgyMainHandoffKeepsContextAfterWorkflowCommand(t *testing.T) {
-	s := newServiceOn(t, newFakeHub().withMachine(), &memStore{})
-	handoff := mainHandoff{From: "old-main", Summary: "old work", Until: time.Now().UTC()}
-	got := s.renderHandoff(context.Background(), handoff, " /goal ship it\nkeep the body", agentprompt.Antigravity)
-	if !strings.HasPrefix(got, "/goal ship it\nkeep the body\n\n<persona-context") || !strings.Contains(got, "old-main") {
-		t.Fatalf("agy main handoff = %q", got)
-	}
-	other := s.renderHandoff(context.Background(), handoff, "/goal ship it", "codex")
-	if !strings.HasPrefix(other, "<persona-context") {
-		t.Fatalf("non-agy main handoff order changed: %q", other)
-	}
-}
-
 func TestAgyAgentStartKeepsProjectMemoryAfterWorkflowCommand(t *testing.T) {
 	s, f, todo := outcomeEnv(t, nil, outcomeReply)
 	if err := kbEng(t, s).Store.AppendLog("天气-app", time.Now(), kb.TodoLogSource+kb.TodoLogTitle(todo.Title), "结论：启动背景"); err != nil {
@@ -133,10 +121,10 @@ func TestAgyMainSendKeepsWorkflowCommandBeforeHandoff(t *testing.T) {
 	f.launcherList = []proto.Launcher{{Name: "agy-rt", Source: "agy", Agent: agentprompt.Antigravity, Assistant: true}}
 	s := newServiceOn(t, f, &memStore{})
 	setSettings(t, s, func(v *Settings) { v.Main, v.MainMachineID, v.MachineID = "main-empty", "server", "server" })
-	s.originSet(ctx, "server", "main-empty", OriginUser, "", "")
+	s.originSet(ctx, "server", "main-empty", conversationhistory.OriginUser, "", "")
 	send := func(text string) string {
 		t.Helper()
-		if err := s.saveHandoff(ctx, mainHandoff{From: "old-main", For: "main-empty", MachineID: "server", Summary: "old work", Until: time.Now().UTC()}); err != nil {
+		if err := s.store().PutSetting(ctx, "assistant.main_handoff", mainHandoff{From: "old-main", For: "main-empty", MachineID: "server", Summary: "old work", Until: time.Now().UTC()}); err != nil {
 			t.Fatal(err)
 		}
 		out, err := s.SendParams(ctx, SendParams{MachineID: "server", SessionID: "main-empty", Human: true,

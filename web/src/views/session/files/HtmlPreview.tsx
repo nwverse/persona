@@ -1,11 +1,12 @@
 // An HTML file shown as a page (docs/web/web.md "HTML preview", #1413): in a sandboxed frame with scripts and the network
 // off; each can be turned on for this file while it is open. lib/html-preview.ts has the policy.
-import { useEffect, useMemo, useState, type HTMLAttributeReferrerPolicy } from "react";
-import { errorText, fileDownloadURL, READ_TIMEOUT_MS } from "../../../lib/api";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type HTMLAttributeReferrerPolicy } from "react";
+import { credentialOwner, errorText, fileDownloadURL, READ_TIMEOUT_MS, subscribeCredentialOwner } from "../../../lib/api";
 import { fetchWithAuth } from "../../../lib/url-sign";
 import { useArtifactsEnabled } from "../../../lib/artifacts-availability";
 import { boundedBlobReader } from "../../../lib/bounded-blob";
 import { inlineSiblings } from "../../../lib/html-inline";
+import { htmlReadScope } from "../../../lib/html-read-scope";
 import { hasScripts, previewDocument, relativeRefs, sandboxFor, type PreviewPolicy } from "../../../lib/html-preview";
 import { navigate } from "../../../lib/router";
 import { cx, IconButton, Loading, toast } from "../../../ui/atoms";
@@ -16,6 +17,8 @@ export function HtmlPreview({
   title,
   mid,
   path,
+  cwd,
+  home,
   sandbox = sandboxFor,
   referrerPolicy,
   onReload,
@@ -24,29 +27,74 @@ export function HtmlPreview({
   title: string;
   mid: string;
   path: string;
+  /** The conversation's folder and the computer's home folder: where the page may read with scripts and network on. */
+  cwd?: string | null;
+  home?: string | null;
   sandbox?: (policy: PreviewPolicy) => string;
   referrerPolicy?: HTMLAttributeReferrerPolicy;
   onReload?: () => void;
 }) {
-  const [scripts, setScripts] = useState(false);
-  const [network, setNetwork] = useState(false);
+  const owner = useSyncExternalStore(subscribeCredentialOwner, credentialOwner, credentialOwner);
+  const targetKey = JSON.stringify([mid, path, owner]);
+  const [renderedTarget, setRenderedTarget] = useState(targetKey);
+  const [rawScripts, setScripts] = useState(false);
+  const [rawNetwork, setNetwork] = useState(false);
   const [reloads, setReloads] = useState(0);
   const [publishing, setPublishing] = useState(false);
   const artifactsEnabled = useArtifactsEnabled() === true;
+
+  const mountedRef = useRef(true);
+  const scopeEpochRef = useRef(0);
+  const activeTargetRef = useRef(targetKey);
+  const publishingRef = useRef(false);
+
+  if (renderedTarget !== targetKey) {
+    setRenderedTarget(targetKey);
+    setScripts(false);
+    setNetwork(false);
+    setPublishing(false);
+  }
+
+  useLayoutEffect(() => {
+    if (activeTargetRef.current !== targetKey) {
+      activeTargetRef.current = targetKey;
+      scopeEpochRef.current += 1;
+      publishingRef.current = false;
+    }
+  }, [targetKey]);
+
+  useLayoutEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      scopeEpochRef.current += 1;
+      publishingRef.current = false;
+    };
+  }, []);
+
+  const scripts = renderedTarget === targetKey ? rawScripts : false;
+  const network = renderedTarget === targetKey ? rawNetwork : false;
   const policy = { scripts, network };
-  // Changing the sandbox policy requires a new browsing context before any scripts can run.
-  const frameKey = `${reloads}:${scripts}:${network}`;
+  // Changing the sandbox policy or target requires a new browsing context before any scripts can run.
+  const frameKey = `${targetKey}:${reloads}:${scripts}:${network}`;
   const hasPageScripts = useMemo(() => hasScripts(html), [html]);
   const local = useMemo(() => relativeRefs(html), [html]);
+  // With scripts and network both on, only the files the read scope allows are read, and the computer confines each
+  // read to its folders again (`within`); a page read in for other switches or targets is never shown (html-read-scope.ts).
+  const open = scripts && network;
+  const readKey = JSON.stringify([mid, path, html, reloads, open, cwd ?? "", home ?? "", owner]);
   // files beside the page, read from the machine and put into it: the frame has no address to load them from
-  const [inlined, setInlined] = useState<{ html: string; loaded: number; missing: number } | null>(null);
+  const [read, setRead] = useState<{ key: string; html: string; loaded: number; missing: number; open: boolean } | null>(null);
+  const inlined = read && read.key === readKey ? read : null;
   useEffect(() => {
     let live = true;
-    setInlined(null);
+    const targetOwner = owner;
+    setRead(null);
     if (!local) {
-      setInlined({ html, loaded: 0, missing: 0 });
+      setRead({ key: readKey, html, loaded: 0, missing: 0, open });
       return;
     }
+    const scope = open ? htmlReadScope(path, cwd, home) : undefined;
     const closed = new AbortController();
     void inlineSiblings(html, path, async (p, maxBytes) => {
       closed.signal.throwIfAborted();
@@ -54,7 +102,14 @@ export function HtmlPreview({
       const timer = setTimeout(() => timeout.abort(), READ_TIMEOUT_MS);
       const signal = AbortSignal.any([closed.signal, timeout.signal]);
       try {
-        const res = await fetchWithAuth(fileDownloadURL(mid, p, ""), { signal });
+        const within = scope?.roots.map((root) => root.folder);
+        let res = await fetchWithAuth(fileDownloadURL(mid, p, "", { within }), { signal });
+        // On purpose: a computer whose Persona cannot confine the read answers 409 node_outdated, and the file is read
+        // as before. The preview never takes a read as confined: an older Persona server drops `within` without a word,
+        // so the read scope above decides what is asked for either way.
+        if (within && res.status === 409 && (await res.clone().json().catch(() => null))?.code === "node_outdated") {
+          res = await fetchWithAuth(fileDownloadURL(mid, p, ""), { signal });
+        }
         if (!res.ok) {
           await res.body?.cancel();
           return null;
@@ -64,28 +119,44 @@ export function HtmlPreview({
       } finally {
         clearTimeout(timer);
       }
-    }, closed.signal)
+    }, closed.signal, scope, home)
       .catch(() => ({ html, loaded: 0, missing: local }))
-      .then((r) => live && setInlined(r));
+      .then((r) => {
+        if (live && credentialOwner() === targetOwner) setRead({ ...r, key: readKey, open });
+      });
     return () => {
       live = false;
       closed.abort();
     };
-  }, [html, path, mid, local, reloads]);
+  }, [html, path, mid, local, reloads, open, cwd, home, owner, readKey]);
   const srcDoc = useMemo(() => (inlined ? previewDocument(inlined.html, { scripts, network }) : ""), [inlined, scripts, network]);
   const state = scripts && network ? t("session-files-htmlpreview.state_both") : scripts ? t("session-files-htmlpreview.state_scripts") : network ? t("session-files-htmlpreview.state_network") : t("session-files-htmlpreview.state_none");
   const chip = (on: boolean) => cx("h-6 shrink-0 rounded-[6px] px-2 text-label font-medium whitespace-nowrap transition-colors", on ? "bg-orange-tint text-orange" : "text-ink-3 hover:bg-hover hover:text-ink");
   const handlePublish = async () => {
-    if (!inlined || publishing) return;
+    if (!inlined || publishingRef.current || !mountedRef.current) return;
+    const epoch = scopeEpochRef.current;
+    const targetOwner = owner;
+    const publishHtml = inlined.html;
+    const publishTitle = title || path.split("/").pop() || "index.html";
+    publishingRef.current = true;
     setPublishing(true);
+    const isCurrent = () =>
+      mountedRef.current &&
+      scopeEpochRef.current === epoch &&
+      credentialOwner() === targetOwner;
     try {
       const { createArtifactDraftJSON } = await import("../../../lib/artifacts");
-      const res = await createArtifactDraftJSON({ title: title || path.split("/").pop() || "index.html", html: inlined.html });
+      if (!isCurrent()) return;
+      const res = await createArtifactDraftJSON({ title: publishTitle, html: publishHtml });
+      if (!isCurrent()) return;
       navigate({ name: "published", draft: res.draft.draft_id });
     } catch (e) {
-      toast(errorText(e), "error");
+      if (isCurrent()) toast(errorText(e), "error");
     } finally {
-      setPublishing(false);
+      if (scopeEpochRef.current === epoch) {
+        publishingRef.current = false;
+        if (mountedRef.current) setPublishing(false);
+      }
     }
   };
   return (

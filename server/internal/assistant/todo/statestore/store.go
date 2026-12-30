@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
 	"github.com/nwverse/persona/server/internal/assistant/todo/state"
 	"github.com/nwverse/persona/server/internal/assistant/todo/state/stateadapt"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -45,13 +46,45 @@ func ReadDisplay(row db.TodoStateRow, id string, now time.Time) (assistantwire.T
 	if err != nil {
 		return assistantwire.TodoDisplayState{}, err
 	}
-	return stateadapt.DisplayOf(observed.snapshot), nil
+	display := stateadapt.DisplayOf(observed.snapshot)
+	display.StateRevision = row.StateRevision()
+	return display, nil
 }
 
-// DisplayStates restores every canonical row for one projection. observe receives each row before the legacy-axis
+// ListDisplays restores verified terminal headers without a second state
+// query. A missing header always falls back to the ordinary batch reader.
+func ListDisplays(n int, now time.Time,
+	header func(int) (string, *db.TodoTerminalHeader, bool),
+	read func([]string) (map[string]db.TodoStateRow, error),
+	observe func(db.TodoStateRow)) (map[string]assistantwire.TodoDisplayState, error) {
+	ids := make([]string, 0, n)
+	out := make(map[string]assistantwire.TodoDisplayState, n)
+	for i := range n {
+		id, h, cold := header(i)
+		if !cold || h == nil {
+			ids = append(ids, id)
+		} else if h.Lifecycle != "" {
+			row := db.TodoStateRow{State: Record{Lifecycle: h.Lifecycle, CloseReason: h.CloseReason, ExecutionState: h.ExecutionState}}
+			display, err := ReadDisplay(row, id, now)
+			if err != nil {
+				return nil, fmt.Errorf("restore todo state for %s: %w", id, err)
+			}
+			out[id] = display
+		}
+	}
+	if len(ids) == 0 {
+		return out, nil
+	}
+	rows, err := read(ids)
+	if err != nil {
+		return nil, err
+	}
+	return displayStates(out, rows, now, observe)
+}
+
+// displayStates restores every canonical row for one projection. observe receives each row before the legacy-axis
 // skip so list-cache deadlines still see dates on rows the canonical state has not taken over yet.
-func DisplayStates(rows map[string]db.TodoStateRow, now time.Time, observe func(db.TodoStateRow)) (map[string]assistantwire.TodoDisplayState, error) {
-	out := make(map[string]assistantwire.TodoDisplayState, len(rows))
+func displayStates(out map[string]assistantwire.TodoDisplayState, rows map[string]db.TodoStateRow, now time.Time, observe func(db.TodoStateRow)) (map[string]assistantwire.TodoDisplayState, error) {
 	for id, row := range rows {
 		if observe != nil {
 			observe(row)
@@ -79,6 +112,15 @@ func restoreAt(now time.Time, record Record, doneAt, seenAt, somedayUntil *time.
 	if record.Lifecycle == "" || record.ExecutionState == "" {
 		seen := doneAt != nil && seenAt != nil && !seenAt.Before(*doneAt)
 		completion = stateadapt.LegacyCompletion(doneAt != nil, doneBy, seen, startError)
+		if supervision == "cancelled" {
+			var latest struct {
+				Verdict string    `json:"verdict"`
+				At      time.Time `json:"at"`
+			}
+			if json.Unmarshal([]byte(review), &latest) == nil && projection.CancelledFailedStart(startError, doneBy, doneAt, latest.Verdict, latest.At) {
+				completion = stateadapt.LegacyCompletion(true, "cancelled", seen, "")
+			}
+		}
 		activity = stateadapt.LegacyActivity(someday, supervision, id, review, wait, ask)
 	}
 	snapshot, err := stateadapt.Restore(stateadapt.Record(record), completion, activity)
@@ -162,7 +204,7 @@ func (Machine) SupervisionChange(row db.TodoStateRow, ledger db.TodoSupervisionR
 		stateadapt.LegacyActivity(false, row.SupervisionState, id, string(row.SupervisionReview), string(row.SupervisionWait), ""), epochs)
 	next := state.DeriveLegacy(completion,
 		stateadapt.LegacyActivity(false, ledger.State, id, string(latest), string(ledger.Waits), ""), epochs)
-	if next == old {
+	if next == old && row.State.ExecutionState != "start_failed" {
 		return Record{}, nil
 	}
 	record := Record(stateadapt.Store(next))
@@ -172,7 +214,13 @@ func (Machine) SupervisionChange(row db.TodoStateRow, ledger db.TodoSupervisionR
 			By string `json:"by"`
 		}
 		_ = json.Unmarshal(row.SupervisionReview, &previous)
-		if previous.By != UndispatchedWaitReviewBy || row.State.ExecutionState != "waiting_external" {
+		switch now := row.State.ExecutionState; {
+		case previous.By != UndispatchedWaitReviewBy:
+			record.ExecutionState = "running"
+		case now == "waiting_external": // back to idle: no Agent had it
+		case now == "queued":
+			record.ExecutionState = now // dispatched meanwhile: its start is still to come, not running
+		default:
 			record.ExecutionState = "running"
 		}
 	}

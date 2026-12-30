@@ -16,6 +16,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/settings/timezone"
+	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
 	"github.com/nwverse/persona/server/internal/prompts"
 )
 
@@ -47,7 +49,7 @@ func TestGoldenUpdateKeepsARealFixtureOnAnIncompleteRender(t *testing.T) {
 
 func TestGoldenSessionTitle(t *testing.T) {
 	f := newFakeHub()
-	f.settings = &Settings{Timezone: "Asia/Shanghai"}
+	f.settings = &Settings{Zone: timezone.Named("Asia/Shanghai")}
 	f.replies = []string{"改个名字", "修复 | 搜索框和顶栏重叠"}
 	s := newTestService(t, f)
 	started := time.Date(2026, 11, 1, 2, 0, 0, 0, time.UTC)
@@ -66,7 +68,7 @@ func TestGoldenSessionTitle(t *testing.T) {
 // A conversation an extension opened and named: the model reads its name as a hint (#3758).
 func TestGoldenSessionTitleHinted(t *testing.T) {
 	f := newFakeHub()
-	f.settings = &Settings{Timezone: "Asia/Shanghai"}
+	f.settings = &Settings{Zone: timezone.Named("Asia/Shanghai")}
 	f.replies = []string{"探索 | 连通性测试"}
 	s := newTestService(t, f)
 	started := time.Date(2026, 11, 1, 2, 0, 0, 0, time.UTC)
@@ -82,7 +84,7 @@ func TestGoldenRelay(t *testing.T) {
 }
 
 func TestGoldenRelayQuote(t *testing.T) {
-	q := relayRequest{BriefRequest: BriefRequest{
+	q := relayRequest{BriefRequest: briefs.BriefRequest{
 		Text: "示例原话：周五前把导出修好", At: time.Date(2026, 11, 17, 4, 52, 0, 0, time.UTC),
 		Conversation: "b2e4d6f8-0000-4000-8000-000000000001", MessageID: "msg-1",
 		Via: []string{"b2e4d6f8-0000-4000-8000-000000000001", "b2e4d6f8-0000-4000-8000-000000000003"},
@@ -206,6 +208,7 @@ func TestGoldenLogicalSegmentHandoff(t *testing.T) {
 		golden(t, "segment_handoff_"+language, prompts.RenderSegmentHandoff(prompts.SegmentHandoff{
 			Language: language,
 			Previous: prompts.EngineHandoffTranscript{Engine: "agy", Session: "11111111-2222-3333-4444-555555555555", Path: "/example/session.jsonl"},
+			Older:    []prompts.EngineHandoffTranscript{{Engine: "codex", Session: "earlier-thread"}},
 			Summary:  "Earlier work", Recent: []prompts.HandoffTurn{{Role: "user", Text: "Continue the same task"}},
 			Partial: true, Text: "Next message",
 		}))

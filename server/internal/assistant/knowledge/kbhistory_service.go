@@ -4,6 +4,9 @@ import (
 	"context"
 	"errors"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/extmgr"
+	"github.com/nwverse/persona/server/internal/i18n"
 )
 
 // kbHistoryPoll is how often the import's loop looks for something to run.
@@ -34,19 +37,20 @@ func (c *Component) HistoryWake() {
 // historyLoop runs the import while ctx lasts, looking every minute (at once when woken). Without the knowledge-history
 // module there is no import and it returns at once.
 func (c *Component) historyLoop(ctx context.Context) {
-	if c.kb.dir == "" || c.ui == nil {
+	if c.kb.dir == "" || c.dispatch == nil {
 		return
 	}
-	t := time.NewTicker(kbHistoryPoll)
+	t := time.NewTimer(0)
 	defer t.Stop()
 	for {
-		c.guarded(ctx, func() { c.kbHistoryRound(ctx) })
 		select {
 		case <-ctx.Done():
 			return
 		case <-t.C:
 		case <-c.kb.history.wake:
 		}
+		c.guarded(ctx, func() { c.kbHistoryRound(ctx) })
+		t.Reset(kbHistoryPoll)
 	}
 }
 
@@ -59,16 +63,23 @@ func (c *Component) kbHistoryRound(ctx context.Context) {
 	if set := c.Settings(ctx); set == nil || !set.History.On() {
 		return
 	}
-	ctx, done, prepare, ok := c.historyRun(ctx)
-	if !ok || prepare == nil {
+	if c.historyHost == nil || ctx.Err() != nil {
 		return
 	}
-	defer done()
-	e, err := c.Get(ctx)
-	if err != nil || e.Store.ReadOnly() {
+	work, done, slot, err := c.historyHost(ctx)
+	if errors.Is(err, extmgr.ErrNoProvider) {
 		return
 	}
-	if err := c.ui.RunScheduled(ctx, e.Store.Dir, prepare); err != nil && !errors.Is(err, context.Canceled) {
+	if err != nil {
+		var reason *i18n.Message
+		if errors.As(err, &reason) {
+			err = c.dispatch(ctx, nil, err)
+		}
+	} else {
+		defer done()
+		err = c.dispatch(work, slot, nil)
+	}
+	if err != nil && !errors.Is(err, context.Canceled) {
 		c.host.Logf("kb history: %v", err)
 	}
 }

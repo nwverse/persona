@@ -135,6 +135,7 @@ enum AddComputerText {
     static func machineProblem(_ code: String?) -> String? {
         switch code {
         case "node_service_down": String(localized: "Persona's background service isn't running on this computer. Open Persona Link to install it again.")
+        case "timeout": String(localized: "Connection timed out")
         case "link_offline": String(localized: "This computer is offline: Persona Link isn't running, or the computer is asleep.")
         case "never_connected": String(localized: "Never connected: pair it once on that computer with the pairing link.")
         case "node_outdated": String(localized: "Persona on this computer is too old to update from here. Install it again on that computer.")
@@ -147,6 +148,9 @@ enum AddComputerText {
     /// error read in plain words (why, then what to do) with the raw error under it, else the raw error itself.
     static func machineLines(_ m: Machine) -> (line: String, detail: String?)? {
         if m.linkSwitchRunning { return nil } // the switch's own card explains this expected disconnect (#10671)
+        if m.deploying != true, NodeHealth.connectionTimedOut(m), let reason = NodeHealth.offlineReason(m) {
+            return (reason, m.error)
+        }
         if let p = machineProblem(m.errorCode) { return (p, nil) }
         if m.isPending { return m.online ? (String(localized: "A computer wants to join. Confirm whether it's yours."), nil) : nil }
         if let reason = NodeHealth.offlineReason(m) { return (reason, m.error) }
@@ -257,8 +261,8 @@ enum AddComputerText {
         static var live: Deps {
             .init(api: { AppModel.shared.api($0) }, canConfirm: { AppModel.shared.canConfirmComputer($0) },
                   refreshed: { await AppModel.shared.refresh() },
-                  rememberOS: { id, os in UserDefaults.standard.set(os.rawValue, forKey: "addComputer.os." + id) },
-                  rememberedOS: { id in UserDefaults.standard.string(forKey: "addComputer.os." + id).flatMap(ComputerOS.init(rawValue:)) },
+                  rememberOS: { id, os in UserDefaults.standard.setPref(os, for: PrefKey<ComputerOS?>.optionalRaw("addComputer.os." + id)) },
+                  rememberedOS: { id in UserDefaults.standard.pref(PrefKey<ComputerOS?>.optionalRaw("addComputer.os." + id)) },
                   assistant: { AppModel.shared.addingAssistant(in: $0) }, machines: { AppModel.shared.machines })
         }
     }

@@ -39,6 +39,9 @@ type bundleRef struct {
 // installExtensionPlan validates and commits the members and main package together; no caller installs the main
 // package as a separate operation afterward. Existing consent fields and permission checks are unchanged.
 func (h *Manager) installExtensionPlan(ctx context.Context, id, previewID, digest string, refs []bundleRef, actor string) (*extension.Extension, error) {
+	if err := h.openHeldModules(ctx, previewID, refs); err != nil {
+		return nil, err
+	}
 	ps := h.extensions
 	ps.packageMu.Lock()
 	defer ps.packageMu.Unlock()
@@ -46,26 +49,55 @@ func (h *Manager) installExtensionPlan(ctx context.Context, id, previewID, diges
 	for _, ref := range refs {
 		consent = append(consent, extension.PreviewRef{PreviewID: ref.PreviewID, Digest: ref.Digest})
 	}
-	if id == "" {
-		return ps.reg.InstallPlan(ctx, previewID, digest, consent, actor)
+	pv := ps.reg.PreviewOf(previewID)
+	guard, err := ps.preparePackageSwap(ctx, ps.packageSwapTargets(id, pv, refs))
+	if err != nil {
+		return nil, err
 	}
-	return ps.reg.UpgradePlan(ctx, id, previewID, digest, consent, actor)
+	if id == "" {
+		p, err := ps.reg.InstallPlan(ctx, previewID, digest, consent, actor)
+		if err != nil {
+			guard.Abort()
+			return nil, err
+		}
+		guard.Complete()
+		return p, nil
+	}
+	p, err := ps.reg.UpgradePlan(ctx, id, previewID, digest, consent, actor)
+	if err != nil {
+		guard.Abort()
+		return nil, err
+	}
+	guard.Complete()
+	return p, nil
 }
 
-// rollbackExtension records a user rollback while the caller holds packageMu.
+// rollbackExtension drains and stops any stateful writer before committing a user rollback while the caller holds
+// packageMu.
 func (h *Manager) rollbackExtension(ctx context.Context, id, actor string) (*extension.Extension, error) {
 	ps := h.extensions
 	var left string
+	var guard *packageSwapDrain
 	if cur := ps.reg.Snapshot(id); cur != nil {
 		left = cur.Record.Version
+		if _, _, ok := ps.reg.RollbackTargetFor(cur); ok {
+			var err error
+			guard, err = ps.preparePackageSwap(ctx, []packageSwapTarget{{id: cur.Record.ID, installed: cur}})
+			if err != nil {
+				return nil, err
+			}
+		}
 	}
 	p, err := ps.reg.Rollback(ctx, id, actor)
-	if err == nil {
-		u := h.extensionUpgrades()
-		u.rolledBackByUser(ctx, p.Record.ID, left)
-		u.clearBlock(ctx, p.Record.StorageKey()) // an explicit owner rollback resumes the slot
+	if err != nil {
+		guard.Abort()
+		return nil, err
 	}
-	return p, err
+	guard.Complete()
+	u := h.extensionUpgrades()
+	u.rolledBackByUser(ctx, p.Record.ID, left)
+	u.clearBlock(ctx, p.Record.StorageKey()) // an explicit owner rollback resumes the slot
+	return p, nil
 }
 
 // DependentView is an extension that needs another, for the refusal of switching that one off.

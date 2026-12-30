@@ -469,12 +469,12 @@ test('Pillar 3 (#32591/#34621): swap destination lock, unmatched follow-up count
   assert.equal(queueMod.canMoveQueueItem(q, 2, -1), true, 'confirmed-to-confirmed move up allowed');
 
   // Verify ClientModel withdrawal settlement never restores draft and uses scoped drop keys
-  const clientModelSrc = readText('entry/src/main/ets/models/ClientModel.ets');
-  const settleMatch = clientModelSrc.match(/private settleWithdrawnQueuedForSessions[\s\S]*?\n  \}/);
+  const storeSrc = readText('entry/src/main/ets/models/ClientSessionStore.ets');
+  const settleMatch = storeSrc.match(/  settleWithdrawnQueuedForSessions\(rows: readonly ResourceRow\[\]\): void \{[\s\S]*?\n  \}/);
   assert.ok(settleMatch);
   assert.doesNotMatch(settleMatch[0], /scheduleWithdrawnRestore/);
   assert.match(settleMatch[0], /JSON\.stringify\(\[scope, rowTarget, lower\]\)/);
-  assert.match(clientModelSrc, /preserveWithdrawnQueuedSummaries/);
+  assert.match(storeSrc, /preserveWithdrawnQueuedSummaries/);
 });
 
 test('Pillar 4 (#34685): pre-echo adoption, non-prefix rollover guard, turn reset, and fold image preservation', () => {
@@ -529,9 +529,12 @@ test('Pillar 5 (#34432): blocked decision card controls and execution-time mutua
   );
 
   // AssistantFeed checks both busy and sending synchronously before dispatching
-  const feedSrc = readText('entry/src/main/ets/models/AssistantFeed.ets');
-  assert.match(feedSrc, /answerTodoDecision[\s\S]*?decisionReplyState\(key\) === 'sending'/);
-  assert.match(feedSrc, /dismissTodoDecision[\s\S]*?decisionReplyState\(key\) === 'sending'/);
+  const feedSrc = readText('entry/src/main/ets/models/AssistantTodoController.ets');
+  assert.match(feedSrc, /private replyPending\(key: string\)[^}]*state === 'sending' \|\| state === 'unsure'/);
+  for (const method of ['answerTodoDecision', 'sendTodoDecisionWords', 'dismissTodoDecision']) {
+    const body = feedSrc.split(`async ${method}(`)[1].split('\n  }')[0];
+    assert.match(body, /decisionOutcomes\[key\] === 'busy' \|\| this\.replyPending\(key\)/);
+  }
   const cardsSrc = readText('entry/src/main/ets/components/AssistantCards.ets');
   assert.match(cardsSrc, /private dismiss\(entryId: string, todo: Record<string, Object>\): void/);
   assert.match(cardsSrc, /accessibilityText\(tr\('card_action_dismiss'\)/);
@@ -623,9 +626,9 @@ test('Localization parity: 13 new Wave 64 keys and reused UI keys exist across a
 });
 
 test('Index.ets launch discard callbacks preserve unsent content on Close and reject stale snapshots or live blocked ops', () => {
-  const indexSrc = readText('entry/src/main/ets/pages/Index.ets');
+  const indexSrc = readText('entry/src/main/ets/models/ShellAgentLaunch.ets');
   const extract = (name) => {
-    const m = indexSrc.match(new RegExp(`  private ${name}\\([^\\n]*`));
+    const m = indexSrc.match(new RegExp(`  ${name}\\([^\\n]*`));
     assert.ok(m, `missing ${name}`);
     const start = m.index;
     const open = indexSrc.indexOf('{', start);
@@ -1075,7 +1078,7 @@ test('R3 regressions: fail-closed launch codes, 409 epoch validation, uncertaint
   const selects = [];
   const binds = [];
   let rowData = { active_worker_session_id: 'wA' };
-  const owner = { scope: () => 'hub:1', selected: { id: 'c1', kind: 'conversation', key: () => (owner.selected.id ? 'conv:' + owner.selected.id : ''), data: () => rowData } };
+  const owner = { scope: () => 'hub:1', selected: { id: 'c1', kind: 'conversation', key: () => (owner.selected.id ? 'conv:' + owner.selected.id : ''), data: () => rowData, readData: () => rowData } };
   Object.assign(fh, {
     activeOwner: () => owner,
     isTriFold: true,
@@ -1139,4 +1142,46 @@ test('R3 regressions: fail-closed launch codes, 409 epoch validation, uncertaint
   fh.workbenchTab = 1;
   fh.workbenchTabChanged();
   assert.equal(fh.embeddedToolsTab, 0);
+});
+
+test('WithdrawnMessages ignores tool_result/tool-image/wake items after withdrawn sends, excludes wake from edit-last, and prefers in-memory sends in adoptJson', () => {
+  const withdrawnMsg = { id: 'u1#0', seq: 10, role: 'user', kind: 'text', text: 'follow-up', client_msg_id: 'w-1', withdrawn: true };
+  // Trailing tool_result, tool-attached image, and background wake lines (all role: 'user') must NOT block restore.
+  const withToolAndWake = [
+    withdrawnMsg,
+    { id: 'tr#0', seq: 11, role: 'user', kind: 'tool_result', tool_use_id: 'call-1', text: 'ok' },
+    { id: 'ti#0', seq: 12, role: 'user', kind: 'image', tool_use_id: 'call-1', text: '' },
+    { id: 'wk#0', seq: 13, role: 'user', kind: 'text', wake: true, text: 'Background job finished' }
+  ];
+  assert.equal(withdrawnMod.isNewestWithdrawnMessage(withToolAndWake, 'w-1', [], 1000), true);
+
+  // A real user image (without tool_use_id) or real user text still supersedes the withdrawn message.
+  assert.equal(
+    withdrawnMod.isNewestWithdrawnMessage(
+      withToolAndWake.concat([{ id: 'u2#0', seq: 14, role: 'user', kind: 'image', text: '' }]),
+      'w-1',
+      [],
+      1000
+    ),
+    false
+  );
+
+  // Background wake lines are not owner-typed editable last messages.
+  assert.equal(
+    withdrawnMod.isEditableLastUserItem({ id: 'wk#0', seq: 13, role: 'user', kind: 'text', wake: true, text: 'Background job finished' }),
+    false
+  );
+
+  // adoptJson must preserve fresher in-memory sends when stale persisted JSON carries the same (target, id).
+  const stale = new withdrawnMod.OwnSendsBook();
+  stale.noteSend('m/s', 'dup-1', 'stale persisted draft', 0, [], '', 100);
+  const rawStale = stale.exportJson();
+
+  const live = new withdrawnMod.OwnSendsBook();
+  live.noteSend('m/s', 'dup-1', 'fresh in-memory draft', 0, [], '', 200);
+  live.adoptJson(rawStale);
+  const taken = live.takeSend('m/s', 'dup-1');
+  assert.ok(taken);
+  assert.equal(taken.text, 'fresh in-memory draft');
+  assert.equal(taken.at, 200);
 });

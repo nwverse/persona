@@ -36,9 +36,7 @@ func TestSupervisedTaskOverTheBus(t *testing.T) {
 			_ = store.DeleteTodo(ctx, r.ID)
 		}
 	}
-	old := taskSettleDelay
-	taskSettleDelay = func(NotifyConfig) time.Duration { return 0 }
-	t.Cleanup(func() { taskSettleDelay = old })
+	h.assistant.skipTaskDelay.Store(true)
 	t.Cleanup(assistant.SetSuperviseTimings(50*time.Millisecond, 300*time.Millisecond, 100*time.Millisecond))
 
 	var verdict atomic.Value
@@ -62,7 +60,7 @@ func TestSupervisedTaskOverTheBus(t *testing.T) {
 	// The main conversation supervises its own tasks here: the background supervisor that takes them by default (#4927)
 	// is internal/assistant/supervise_background_test.go's.
 	mainSupervises := true
-	if err := store.PutSetting(ctx, "assistant", assistant.Settings{MachineID: "server", Main: "main-1", Timezone: "Asia/Shanghai",
+	if err := store.PutSetting(ctx, "assistant", assistant.Settings{MachineID: "server", Main: "main-1", Zone: zoneNamed("Asia/Shanghai"),
 		MainSupervisesOwnTasks: &mainSupervises}); err != nil {
 		t.Fatal(err)
 	}
@@ -228,9 +226,7 @@ func TestSupervisedTaskOverTheBusUnconfirmedTranscriptReleasesHold(t *testing.T)
 			_ = store.DeleteTodo(ctx, r.ID)
 		}
 	}
-	old := taskSettleDelay
-	taskSettleDelay = func(NotifyConfig) time.Duration { return 0 }
-	t.Cleanup(func() { taskSettleDelay = old })
+	h.assistant.skipTaskDelay.Store(true)
 	t.Cleanup(assistant.SetSuperviseTimings(50*time.Millisecond, 300*time.Millisecond, 100*time.Millisecond))
 
 	judge := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -252,7 +248,7 @@ func TestSupervisedTaskOverTheBusUnconfirmedTranscriptReleasesHold(t *testing.T)
 	n.known["main-1"], n.items = true, []proto.Item{{Role: "user", Kind: proto.KindText, Text: "部署 hub"}}
 	box := connectTaskNode(t, h, "box")
 	mainSupervises := true
-	if err := store.PutSetting(ctx, "assistant", assistant.Settings{MachineID: "server", Main: "main-1", Timezone: "Asia/Shanghai",
+	if err := store.PutSetting(ctx, "assistant", assistant.Settings{MachineID: "server", Main: "main-1", Zone: zoneNamed("Asia/Shanghai"),
 		MainSupervisesOwnTasks: &mainSupervises}); err != nil {
 		t.Fatal(err)
 	}

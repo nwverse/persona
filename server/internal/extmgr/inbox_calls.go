@@ -114,8 +114,11 @@ func (h *Manager) inboxAppCall(ctx context.Context, p assistantwire.AppCall) (js
 		h.kickInbox()
 		out = map[string]any{}
 	case assistantwire.AppInbox + " " + assistantwire.InboxConfigMethod:
-		var options struct{ Cached bool }
-		out, err = h.readInboxConfig(ctx, json.Unmarshal(p.Params, &options) == nil && options.Cached)
+		var options assistantwire.InboxConfigParams
+		if json.Unmarshal(p.Params, &options) != nil {
+			options = assistantwire.InboxConfigParams{}
+		}
+		out, err = h.readInboxConfig(ctx, options)
 	case assistantwire.AppInbox + " " + assistantwire.InboxMailBody:
 		var ref assistantwire.InboxMailRef
 		if err = json.Unmarshal(p.Params, &ref); err == nil {
@@ -150,11 +153,6 @@ func (h *Manager) inboxAppCall(ctx context.Context, p assistantwire.AppCall) (js
 		var a assistantwire.InboxThreadPageParams
 		if err = json.Unmarshal(p.Params, &a); err == nil {
 			out, err = h.inboxThreadPage(ctx, a)
-		}
-	case assistantwire.AppInbox + " " + assistantwire.InboxOutboundPrepare:
-		var a assistantwire.InboxOutboundPrepareParams
-		if err = json.Unmarshal(p.Params, &a); err == nil {
-			out, err = h.outboundPrepare(ctx, a)
 		}
 	case assistantwire.AppInbox + " " + assistantwire.InboxOutboundSend:
 		var a assistantwire.InboxOutboundSendParams
@@ -209,7 +207,7 @@ func (h *Manager) inboxAppCall(ctx context.Context, p assistantwire.AppCall) (js
 		}
 		if err = json.Unmarshal(p.Params, &a); err == nil {
 			in, ok := connector.As[connector.Inbox](h.connectorOf(a.Source))
-			if !ok && h.subs != nil {
+			if !ok && h.subs.Running() {
 				// A subscription's row (#6198): its connector answers, by the thread it knows the row's item by. A row it
 				// cannot answer is refused as such (inbox_cannot_reply), not as a source that is not here (#9194).
 				target, thread, err := h.subs.ReplyTarget(ctx, a.Source, a.Reply.Thread, a.Reply.Last)
@@ -225,7 +223,9 @@ func (h *Manager) inboxAppCall(ctx context.Context, p assistantwire.AppCall) (js
 				return nil, true, inboxSendRefusal(errCannotReply) // its connector is not here (the plugin switched off)
 			}
 			var sent assistantwire.InboxSent
-			if a.SenderIdentity != "" && (a.Source != "larkcli" || a.SenderIdentity != "bot" && a.SenderIdentity != "user") {
+			// Check the actual reply target, including subscription redirects.
+			// A program proxy cannot inherit a host sender's identity on replacement.
+			if c, ok := in.(connector.Connector); a.SenderIdentity != "" && (!ok || c.Manifest().Proxy || !connectorwire.OutboundIdentity(a.SenderIdentity).Valid()) {
 				return nil, true, errors.New("this source does not support the selected sender identity")
 			}
 			var messageRef string
@@ -403,14 +403,14 @@ func (h *Manager) inboxThreadPage(ctx context.Context, a assistantwire.InboxThre
 }
 
 // inboxConfigView is what the inbox goes by of this code's: the triage rules and the AI twin's (settings over
-// manager.json), the default Feishu account (the Feishu extension's, inboxLarkAccount), the
-// plugins' connectors, and the languages the devices want mail translated into.
+// manager.json), the default Feishu account (the Feishu extension's, inboxLarkAccount) and the
+// plugins' connectors.
 func (h *Manager) inboxConfigView(ctx context.Context) (assistantwire.InboxConfig, error) {
-	return h.readInboxConfig(ctx, false)
+	return h.readInboxConfig(ctx, assistantwire.InboxConfigParams{})
 }
 
-func (h *Manager) readInboxConfig(ctx context.Context, cached bool) (assistantwire.InboxConfig, error) {
-	values, err := h.inbox.settings.Read(ctx, h.store, twinKeys, cached)
+func (h *Manager) readInboxConfig(ctx context.Context, options assistantwire.InboxConfigParams) (assistantwire.InboxConfig, error) {
+	values, err := h.inbox.settings.Read(ctx, h.store, twinKeys, options.Cached)
 	if err != nil {
 		return assistantwire.InboxConfig{}, err
 	}
@@ -444,6 +444,7 @@ func (h *Manager) readInboxConfig(ctx context.Context, cached bool) (assistantwi
 	}
 
 	out.Agent.Enabled = twin.Enabled
+	out.Agent.Machine = twin.Machine
 	out.Agent.AutoStartAgent = twin.AutoStartAgent
 	delay := twin.AutoStartDelayMinutes
 	out.Agent.AutoStartDelayMinutes = &delay
@@ -465,7 +466,7 @@ func (h *Manager) readInboxConfig(ctx context.Context, cached bool) (assistantwi
 	out.Agent.SessionReuseWindowMinutes = &reuseMins
 	out.LarkAccount = h.inboxLarkAccount(ctx)
 	out.AgentPrefixes, out.AgentPrefixesUnreadable = h.inboxAgentPrefixes()
-	if h.mailAvailable() {
+	if options.Translate && h.mailAvailable() {
 		out.Translate = h.mailTargets(ctx)
 	}
 	return out, nil

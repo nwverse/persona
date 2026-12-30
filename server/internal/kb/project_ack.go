@@ -14,8 +14,9 @@ import (
 
 var errAckOtherFields = errors.New("ack_timeline_through is a standalone project update and cannot be combined with other fields")
 
-// ValidateTimelineAckPayload rejects companion fields even when their JSON values decode to Go zero values.
-func ValidateTimelineAckPayload(raw json.RawMessage) error {
+// ValidateUserUpdatePayload checks project settings before any memory retirement and
+// rejects companion fields on timeline acknowledgments even when they decode to zero values.
+func ValidateUserUpdatePayload(raw json.RawMessage) error {
 	var fields map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &fields); err != nil {
 		return err
@@ -23,6 +24,15 @@ func ValidateTimelineAckPayload(raw json.RawMessage) error {
 	var through, hasOffset, hash, other bool
 	for field, value := range fields {
 		switch strings.ToLower(field) {
+		case "summary_policy":
+			other = true
+			var policy string
+			if bytes.Equal(value, []byte("null")) || json.Unmarshal(value, &policy) != nil {
+				return fmt.Errorf("%w: summary_policy must be a string", ErrInvalidProjectSource)
+			}
+			if err := validateSummaryPolicy(policy); err != nil {
+				return err
+			}
 		case "ack_timeline_through":
 			if through {
 				return errors.New("duplicate ack_timeline_through")
@@ -63,6 +73,11 @@ func (e *Engine) ackStandaloneLocked(kind, id string, uu UserUpdate) (string, er
 		id = uu.Name
 	}
 	uu.AckTimelineThrough, uu.AckTimelineHash, uu.Name = nil, "", ""
+	// Caller metadata is not part of the standalone acknowledgment payload.
+	uu.NotOwner, uu.SensitiveCategories = false, nil
+	// LocalOnly is a server-side routing flag (json:"-"), set after raw-arg validation; it is not a caller field
+	// and must not make the standalone payload look combined.
+	uu.LocalOnly = false
 	if !reflect.ValueOf(uu).IsZero() {
 		return "", errAckOtherFields
 	}
@@ -117,7 +132,7 @@ func (s *Store) advanceProjectSummaryCoverage(slug string, through int64, expect
 		return false, errors.New("ack_timeline_through requires a locked project summary")
 	}
 	record := project.FieldCoverage["summary"]
-	timeline, err := os.Open(s.path(KindProject, slug, "log.md"))
+	timeline, info, err := openRegularFileStrict(s.path(KindProject, slug, "log.md"))
 	if errors.Is(err, os.ErrNotExist) {
 		return false, errors.New("project has no timeline to acknowledge")
 	}
@@ -125,10 +140,6 @@ func (s *Store) advanceProjectSummaryCoverage(slug string, through int64, expect
 		return false, err
 	}
 	defer timeline.Close()
-	info, err := timeline.Stat()
-	if err != nil {
-		return false, err
-	}
 	size := info.Size()
 	if through > size {
 		return false, fmt.Errorf("ack_timeline_through %d is outside the project timeline; reread the latest project timeline", through)

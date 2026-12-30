@@ -15,7 +15,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/node/nodekit"
+	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -206,30 +206,6 @@ func TestSecretEnvOverTheSocket(t *testing.T) {
 	}
 }
 
-// The connection's line filter hides values only once there are some, framed or not.
-func TestScrubFilter(t *testing.T) {
-	s := nodekit.NewSecretScrubber()
-	line := []byte(`{"result":{"text":"` + handoffTestValue + `"}}` + "\n")
-	if got := s.Filter(line); string(got) != string(line) {
-		t.Fatalf("nothing staged: %s", got)
-	}
-	s.Add([]byte(handoffTestValue))
-	if got := s.Filter(line); strings.Contains(string(got), handoffTestValue) || !strings.HasSuffix(string(got), "}}\n") {
-		t.Fatalf("staged: %s", got)
-	}
-	for _, framed := range []bool{false, true} {
-		var out syncBuffer
-		p := rpc.New("t", &out)
-		p.LineFilter = s.Filter
-		_, end := servePeer(t, p, framed)
-		_ = p.Notify("session.items", map[string]any{"items": []any{map[string]any{"text": handoffTestValue}}})
-		end()
-		if !strings.Contains(out.String(), "session.items") || strings.Contains(out.String(), handoffTestValue) {
-			t.Fatalf("framed=%t sent: %q", framed, out.String())
-		}
-	}
-}
-
 // Staging hides the values in what the node sends from then on, a terminal frame's base64 included, at any offset.
 func TestStagedValuesAreHidden(t *testing.T) {
 	launchKeyHome(t)
@@ -306,18 +282,18 @@ func TestSecretStartCommand(t *testing.T) {
 	}
 
 	spec := claudeLaunch{Launcher: "gw"}
-	line := n.withSecretTicket(n.claudeCommandLine(spec, "--session-id x", shellQuote), "gw", res.Ticket, shellQuote)
+	line := n.withSecretTicket(termherdr.ClaudeCommandLine(resumeBuildDeps{n: n}, spec, "--session-id x", shellQuote), "gw", res.Ticket, shellQuote)
 	if !strings.HasPrefix(line, "/opt/persona/personad launch --ticket "+res.Ticket+" gw --session-id x") || strings.Contains(line, handoffTestValue) {
 		t.Fatalf("managed: %s", line)
 	}
 	spec.Launcher = "claude"
-	line = n.withSecretTicket(n.claudeCommandLine(spec, "--session-id x", shellQuote), "claude", res.Ticket, shellQuote)
+	line = n.withSecretTicket(termherdr.ClaudeCommandLine(resumeBuildDeps{n: n}, spec, "--session-id x", shellQuote), "claude", res.Ticket, shellQuote)
 	if !strings.HasPrefix(line, "/opt/persona/personad launch --ticket "+res.Ticket+" -- claude --session-id x") {
 		t.Fatalf("plain claude: %s", line)
 	}
 	dir := "~/.claude-work"
 	n.claudeStartDir.Store(&dir)
-	line = n.withSecretTicket(n.claudeCommandLine(spec, "--session-id x", shellQuote), "claude", res.Ticket, shellQuote)
+	line = n.withSecretTicket(termherdr.ClaudeCommandLine(resumeBuildDeps{n: n}, spec, "--session-id x", shellQuote), "claude", res.Ticket, shellQuote)
 	if !strings.HasPrefix(line, `CLAUDE_CONFIG_DIR="$HOME"/.claude-work /opt/persona/personad launch --ticket `+res.Ticket+" -- claude --session-id x") {
 		t.Fatalf("plain claude with its directory: %s", line)
 	}
@@ -329,15 +305,10 @@ func TestSecretStartCommand(t *testing.T) {
 // withListedLaunchers has the launcher list hold list, with scripts where they are, for one test.
 func withListedLaunchers(t *testing.T, list []proto.Launcher, scripts map[string]string) {
 	t.Helper()
+	saveAndRestoreNodeLauncherState(t)
 	launcherCache.Lock()
-	oldList, oldScripts := launcherCache.list, launcherCache.scripts
 	launcherCache.list, launcherCache.scripts = list, scripts
 	launcherCache.Unlock()
-	t.Cleanup(func() {
-		launcherCache.Lock()
-		launcherCache.list, launcherCache.scripts = oldList, oldScripts
-		launcherCache.Unlock()
-	})
 }
 
 // A launcher script on PATH and a function or alias of the login shell take a hand-off too (#20563, owner decision
@@ -370,11 +341,11 @@ func TestSecretStartThroughScriptsAndShellLaunchers(t *testing.T) {
 			t.Errorf("%s took a hand-off", name)
 		}
 	}
-	line := n.withSecretTicket(n.claudeCommandLine(claudeLaunch{Launcher: "claude-work"}, "--session-id x", shellQuote), "claude-work", "tk", shellQuote)
+	line := n.withSecretTicket(termherdr.ClaudeCommandLine(resumeBuildDeps{n: n}, claudeLaunch{Launcher: "claude-work"}, "--session-id x", shellQuote), "claude-work", "tk", shellQuote)
 	if !strings.HasPrefix(line, "/opt/persona/personad launch --ticket tk -- /home/me/.local/bin/claude-work --session-id x") {
 		t.Fatalf("script: %s", line)
 	}
-	line = n.withSecretTicket(n.claudeCommandLine(claudeLaunch{Launcher: "ca"}, "--session-id x", shellQuote), "ca", "tk", shellQuote)
+	line = n.withSecretTicket(termherdr.ClaudeCommandLine(resumeBuildDeps{n: n}, claudeLaunch{Launcher: "ca"}, "--session-id x", shellQuote), "ca", "tk", shellQuote)
 	if !strings.HasPrefix(line, "/opt/persona/personad launch --ticket tk --shell -- ca --session-id x") {
 		t.Fatalf("function: %s", line)
 	}

@@ -1,6 +1,7 @@
 import Foundation
 import Testing
 import PersonaWire
+import PersonaExtensionWire
 @testable import Persona
 
 @MainActor struct HealthStrengthTests {
@@ -142,7 +143,9 @@ import PersonaWire
         #expect(app.openOwnLink(opened) == .opened)
         #expect(app.extensionOpen?.link.owner == HealthIntakeUI.id && app.extensionOpen?.link.state == state)
         hub.on("POST", HealthIntakeUI.path, json: #"{"pop":true}"#)
-        let page = ExtensionViewModel(plugin: HealthIntakeUI.id, ui: HealthIntakeUI.page, state: state, deps: .init(api: { hub.client }))
+        app.handle(.hello(HubHello(features: ["modules", "module.health", HealthStrengthUI.feature])), group: "")
+        let page = ExtensionViewModel(plugin: HealthIntakeUI.id, ui: HealthIntakeUI.page, state: state,
+                                      deps: .init(api: { hub.client }, healthLoaded: { app.loadsHealth }))
         _ = await page.perform(.init(id: action))
         #expect(page.popped)
     }

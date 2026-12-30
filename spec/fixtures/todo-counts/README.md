@@ -10,7 +10,7 @@ values to the schema and the generated types read them back unchanged (the tests
 
 | File | What it pins | Cases |
 | --- | --- | --- |
-| `todo_counts.json` | A list → its counts, places and order | 10: an empty list, one to-do in each section, a failed start counted open, a superseded failed start, a step counted once, rows ranked in every section, rows ranked by what their steps carry, runs that wait counted In progress and ranked by their wake, can_wait/supervisor-held/merged-vs-live counts, and parent/child with superseded steps |
+| `todo_counts.json` | A list → its counts, places and order | 11: an empty list, one to-do in each section, a failed start counted open, a superseded failed start, a step counted once, rows ranked in every section, rows ranked by what their steps carry, runs that wait counted In progress and ranked by their wake, can_wait/supervisor-held/merged-vs-live counts, parent/child with superseded steps, and legacy canonical running rows with dismissed Agents counted out of Working |
 
 ## Format
 
@@ -19,6 +19,8 @@ values to the schema and the generated types read them back unchanged (the tests
 - `input.now`, `input.sessions`, `input.loc` (optional): as in `spec/fixtures/todo-view`.
 - `input.todos`: the list exactly as `GET /api/v1/todos` lists it (`listedTodo` rows).
 - `input.someday_until` and `input.restored_at` (optional): by to-do id, what `spec/fixtures/todo-view` gives one to-do.
+- `input.canonical` and `input.has_dismissed_agents` (optional): by to-do id, what `spec/fixtures/todo-view` gives one
+  to-do for stored canonical state axes and soft-unlinked Agent history.
 - `input.projects` (optional, added here): the knowledge base's project titles by slug. A row carries only its
   project's slug, and a place is titled by its project.
 - `expected.counts`: the `TodoCounts`. `expected.places`: the `TodoPlaces` answer, whose `counts` equal
@@ -33,8 +35,10 @@ All data is made up.
 
 - `open`: every to-do that is not closed, in any section but Someday. A failed start is open, though its
   `done_at` is stored; a ready or `finished_seen` to-do is open.
-- `needs_you` (N): the to-dos in the Needs you section, each once; Deferred owner decisions are in Needs you and count immediately; plain awaiting-reply rows in Can wait and quiet tasks (`quiet`) are left out, as
-  the badge leaves them out today (`docs/assistant/todo-status-sop.md` "Header count").
+- `needs_you` (N): the to-dos in the Needs you section, each once; Deferred owner decisions (Can wait) are listed at
+  the foot of Needs you and left out of N while their briefing hold lasts or its SLA is pending; plain awaiting-reply
+  rows in Can wait and quiet tasks (`quiet`) are left out, as the badge leaves them out today
+  (`docs/assistant/todo-status-sop.md` "Header count").
 - `in_progress`: the rows of Working and Waiting. Just finished is not counted.
 - `sections`: the rows of each section, every `TodoListSection` key present, 0 included. A quiet task counts here as the
   row it is, so `sections.needs_you` can be larger than `needs_you`: where N is drawn, clients show `needs_you`.
@@ -52,7 +56,9 @@ All data is made up.
 
 ## Judgement calls
 
-- Quiet tasks are left out of `needs_you` only, not of `sections` or `open`, which count the rows the list shows.
+- Quiet tasks and Can wait decisions held for the briefing are left out of `needs_you` only, not of `sections` or
+  `open`, which count the rows the list shows; when the briefing hold ends or its SLA elapses, a Can wait decision
+  becomes an immediate owner decision and counts.
 - `today` and `upcoming` say 0 rather than a number nobody draws, so their bytes need no Today rule yet.
 - Projects are ordered by slug, which stays stable across languages and managers.
 - **A project whose open to-dos are all in Someday gets no place** (`reading` in `mixed_list`): places follow `open`,

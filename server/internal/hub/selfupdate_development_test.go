@@ -1,3 +1,5 @@
+//go:build !hub_shard || hub_update
+
 package hub
 
 import (
@@ -13,11 +15,16 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/hub/updateprogram"
+	"github.com/nwverse/persona/server/internal/hubedge"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/operations/backup"
@@ -58,18 +65,18 @@ func TestDevelopmentCheckManifestKeepsHubEdition(t *testing.T) {
 			h.cfg.Update.Development = &update.DevelopmentConfig{Backup: update.DevelopmentBackupConfig{Quiesce: []string{"pause"}, Resume: []string{"resume"}}}
 			addTestClient(h, &client{device: "old", role: roleFull, meta: clientMeta{Platform: "ios-app", Version: "1.0+2", ClientProtocol: proto.MinClientProtocol, MinHubProtocol: proto.Protocol}})
 			candidate := &update.DevelopmentCandidate{Branch: "main", Commit: strings.Repeat("b", 40), Protocol: proto.Protocol + 1, MinClientProtocol: proto.MinClientProtocol + 1}
-			u.devRun = func(_ context.Context, _ *update.DevelopmentConfig, _, _ string, _ map[string]any, result any, _ func(), _ func(update.DevelopmentProgress)) error {
+			u.DevRun = func(_ context.Context, _ *update.DevelopmentConfig, _, _ string, _ map[string]any, result any, _ func(), _ func(update.DevelopmentProgress)) error {
 				*result.(*update.DevelopmentCandidate) = *candidate
 				return nil
 			}
-			r, err := u.checkDevelopment(context.Background())
+			r, err := u.CheckDevelopment(context.Background())
 			if err != nil {
 				t.Fatal(err)
 			}
 			if r.Manifest.Edition != edition.Marker() || r.Manifest.Protocol != proto.Protocol+1 || r.Manifest.MinClientProtocol != proto.MinClientProtocol+1 {
 				t.Fatalf("development manifest %+v lost edition %q or resolve floors", r.Manifest, edition.Marker())
 			}
-			if v := u.view(); v.Upgrade == nil || v.Upgrade.Risk != proto.HubUpgradeRiskClientCompatWarning || len(v.Upgrade.AffectedClients) != 1 || u.clientConfirmation == nil {
+			if v := u.View(); v.Upgrade == nil || v.Upgrade.Risk != proto.HubUpgradeRiskClientCompatWarning || len(v.Upgrade.AffectedClients) != 1 || u.ClientConfirmation == nil {
 				t.Fatalf("pre-build client compat warning/confirmation missing: %+v", v.Upgrade)
 			}
 			assertDevelopmentBinaryEditions(t, r.Manifest)
@@ -83,12 +90,12 @@ func TestDevelopmentBackupManifestKeepsHubEdition(t *testing.T) {
 			h := newTestHub(t)
 			h.build.Edition = edition
 			u := h.upd
-			u.loaded, u.settings.Source = true, "web-dev"
+			u.Loaded, u.Settings.Source = true, "web-dev"
 			h.cfg.Update.Development = &update.DevelopmentConfig{Backup: update.DevelopmentBackupConfig{Quiesce: []string{"pause"}, Resume: []string{"resume"}}}
 			chosen := update.DevelopmentVersion{ID: "snapshot-fixture", Version: "web-dev-backup", Build: 202611010001,
 				Commit: strings.Repeat("b", 40), UpdatedAt: "2026-11-01T10:00:00Z"}
 			started, unblock := make(chan struct{}), make(chan struct{})
-			u.devRun = func(_ context.Context, _ *update.DevelopmentConfig, _, operation string, _ map[string]any, result any, _ func(), _ func(update.DevelopmentProgress)) error {
+			u.DevRun = func(_ context.Context, _ *update.DevelopmentConfig, _, operation string, _ map[string]any, result any, _ func(), _ func(update.DevelopmentProgress)) error {
 				if operation == "prepare_backup" {
 					close(started)
 					<-unblock
@@ -103,15 +110,15 @@ func TestDevelopmentBackupManifestKeepsHubEdition(t *testing.T) {
 				encoded, _ := json.Marshal(map[string]any{"backups": []update.DevelopmentVersion{chosen}})
 				return json.Unmarshal(encoded, result)
 			}
-			if err := u.beginDevelopmentRestore(context.Background(), chosen.ID); err != nil {
+			if err := u.BeginDevelopmentRestore(context.Background(), chosen.ID); err != nil {
 				t.Fatal(err)
 			}
 			<-started
-			u.mu.Lock()
-			manifest := *u.release.Manifest
-			u.mu.Unlock()
+			u.Mu.Lock()
+			manifest := *u.Release.Manifest
+			u.Mu.Unlock()
 			close(unblock)
-			waitFor(t, "the fixture restore to stop", func() bool { return u.view().State == "failed" })
+			waitFor(t, "the fixture restore to stop", func() bool { return u.View().State == "failed" })
 			if manifest.Edition != edition.Marker() {
 				t.Fatalf("backup manifest edition %q, hub %q", manifest.Edition, edition)
 			}
@@ -120,51 +127,12 @@ func TestDevelopmentBackupManifestKeepsHubEdition(t *testing.T) {
 	}
 }
 
-func TestDevelopmentBuildManifestKeepsEditionAndLocalNames(t *testing.T) {
-	for _, edition := range []nodeproto.Edition{nodeproto.EditionFull, nodeproto.EditionCore} {
-		t.Run(string(edition), func(t *testing.T) {
-			h := newTestHub(t)
-			u := h.upd
-			artifacts := t.TempDir()
-			m := &update.Manifest{Version: "web-dev-backup", Build: 202611010001, Commit: strings.Repeat("b", 40), Edition: edition.Marker()}
-			line := fmt.Sprintf("%s\nchannel release, build %d", m.Version, m.Build)
-			source := fmt.Sprintf("package main\n\nimport \"fmt\"\n\nfunc main() { fmt.Print(%q) }\n", line)
-			build := updatetest.ProgramSource(t, nodeproto.ProgramPersonad, "", "", source)
-			if edition == nodeproto.EditionCore {
-				build = updatetest.CoreProgramSource(t, nodeproto.ProgramPersonad, "", "", source)
-			}
-			binary, err := os.ReadFile(build)
-			if err != nil {
-				t.Fatal(err)
-			}
-			plat := runtime.GOOS + "-" + runtime.GOARCH
-			if err := os.WriteFile(filepath.Join(artifacts, "personad-"+plat+".gz"), gz(binary), 0600); err != nil {
-				t.Fatal(err)
-			}
-			u.devRun = func(_ context.Context, _ *update.DevelopmentConfig, _, operation string, _ map[string]any, result any, _ func(), _ func(update.DevelopmentProgress)) error {
-				if operation != "prepare_backup" {
-					return fmt.Errorf("unexpected operation %s", operation)
-				}
-				encoded, _ := json.Marshal(map[string]any{"artifacts": artifacts})
-				return json.Unmarshal(encoded, result)
-			}
-			r := &update.Published{Manifest: m, Development: &update.DevelopmentCandidate{Commit: m.Commit, BackupID: "snapshot-fixture"}}
-			if err := u.buildDevelopment(context.Background(), r); err != nil {
-				t.Fatal(err)
-			}
-			file := r.Manifest.Files[plat]
-			if r.Manifest.Edition != edition.Marker() || file.Served != "" {
-				t.Fatalf("local manifest edition %q, served %q", r.Manifest.Edition, file.Served)
-			}
-			downloaded, err := u.download(context.Background(), r.Manifest, file, t.TempDir(), r.Source)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err := update.CheckBinary(context.Background(), downloaded, r.Manifest); err != nil {
-				t.Fatalf("the hub's own %s development build: %v", edition, err)
-			}
-		})
-	}
+// prepareOnly runs the installer's staging of r and nothing after it.
+func prepareOnly(u *updater, r *update.Published) error {
+	u.Services = serviceFinder{} // not this computer's
+	selected := updateprogram.NewSelection(r)
+	_, err := updateprogram.Prepare(context.Background(), selected, updateprogram.PolicyFor(selected), false, u.PrepareDeps())
+	return err
 }
 
 func TestDevelopmentBuildForwardsReleaseURL(t *testing.T) {
@@ -186,18 +154,8 @@ func TestDevelopmentBuildForwardsReleaseURL(t *testing.T) {
 			h.build = update.Make(h.version, update.Release, "202611171200", tc.embedded)
 			h.cfg.Update.URL = tc.configured
 			h.cfg.Security.PrivateNetworkOnly = tc.privateOnly
-			h.upd.devRun = func(_ context.Context, _ *update.DevelopmentConfig, _, operation string, input map[string]any, _ any, _ func(), _ func(update.DevelopmentProgress)) error {
-				if operation != "build" || input["release_url"] != tc.wantURL {
-					t.Errorf("helper operation %q and release_url %q, want build and %q", operation, input["release_url"], tc.wantURL)
-				}
-				return context.Canceled
-			}
-			candidate := &update.Published{
-				Manifest:    &update.Manifest{Version: "web-dev-next", Build: 202611181200},
-				Development: &update.DevelopmentCandidate{Branch: "main", Commit: strings.Repeat("b", 40)},
-			}
-			if err := h.upd.buildDevelopment(context.Background(), candidate); !errors.Is(err, context.Canceled) {
-				t.Fatalf("expected the build fixture to stop after inspecting the request, got %v", err)
+			if got := h.upd.PrepareDeps().ReleaseURL(); got != tc.wantURL {
+				t.Fatalf("a development build goes on with %q, want %q", got, tc.wantURL)
 			}
 		})
 	}
@@ -213,7 +171,7 @@ func TestDevelopmentProgressStatusAndCleanup(t *testing.T) {
 			h, _, _, _ := updatingHub(t, newPublisher(t, "unused", 202611021700), update.Release)
 			u := h.upd
 			first := update.DevelopmentStep(c.operation, c.first)
-			u.startDevelopmentPhase(first, "legacy")
+			u.StartDevelopmentPhase(first, "legacy")
 			if v, _ := getUpdate(t, u); v.DevelopmentProgress == nil || v.DevelopmentProgress.Step != c.first {
 				t.Fatalf("missing initial development step: %+v", v.DevelopmentProgress)
 			}
@@ -221,7 +179,7 @@ func TestDevelopmentProgressStatusAndCleanup(t *testing.T) {
 			p := update.DevelopmentStep(c.operation, c.step)
 			done, total := int64(0), int64(3)
 			p.ItemDone, p.ItemTotal, p.ElapsedSeconds = &done, &total, 29
-			u.devRun = func(_ context.Context, _ *update.DevelopmentConfig, _, _ string, _ map[string]any, _ any, _ func(), report func(update.DevelopmentProgress)) error {
+			u.DevRun = func(_ context.Context, _ *update.DevelopmentConfig, _, _ string, _ map[string]any, _ any, _ func(), report func(update.DevelopmentProgress)) error {
 				late = report
 				report(p)
 				v, raw := getUpdate(t, u)
@@ -231,10 +189,10 @@ func TestDevelopmentProgressStatusAndCleanup(t *testing.T) {
 				}
 				return nil
 			}
-			if err := u.runDevelopment(context.Background(), c.operation, nil, nil, nil); err != nil {
+			if err := u.RunDevelopment(context.Background(), c.operation, nil, nil, nil); err != nil {
 				t.Fatal(err)
 			}
-			u.set(c.next, "next", "")
+			u.Set(c.next, "next", "")
 			late(p)
 			if v, raw := getUpdate(t, u); v.State != c.next || raw["development_progress"] != nil || raw["progress"] != "next" {
 				t.Fatalf("stale progress after the phase: %+v", v)
@@ -253,20 +211,20 @@ func TestDevelopmentAppliesOlderProgramBackupThroughSharedInstaller(t *testing.T
 				releaseAdmissionDatabases(t, h, db.ManagerMigrationTrack())
 			}
 			u := h.upd
-			u.client = newUpdater(h).client
+			u.Client = newUpdater(h).Client
 			nodes := t.TempDir()
 			t.Setenv("PERSONA_NODE_BINARIES", nodes)
 			stale := filepath.Join(nodes, "personad-windows-amd64")
 			os.WriteFile(stale, []byte("newer package before rollback"), 0600)
-			u.loaded, u.settings.Source, u.settings.DevelopmentAuto = true, "web-dev", true
+			u.Loaded, u.Settings.Source, u.Settings.DevelopmentAuto = true, "web-dev", true
 			h.build.Commit = strings.Repeat("a", 40)
 			h.cfg.Update.Development = &update.DevelopmentConfig{Backup: update.DevelopmentBackupConfig{Quiesce: []string{"pause"}, Resume: []string{"resume"}}}
 			data := filepath.Join(h.cfg.dir, "current-history")
 			os.WriteFile(data, []byte("messages created after the backup"), 0600)
 			version := update.DevelopmentVersion{ID: "snapshot-fixture", Version: "web-dev-older", Build: 202611010001, Commit: strings.Repeat("b", 40), UpdatedAt: "2026-11-01T10:00:00Z"}
-			prepared := filepath.Join(u.dir, "development", "prepare_backup-fixture", "artifacts")
+			prepared := filepath.Join(u.Dir, "development", "prepare_backup-fixture", "artifacts")
 			phases := make(chan string, 8)
-			u.devRun = func(ctx context.Context, cfg *update.DevelopmentConfig, dir, operation string, input map[string]any, result any, _ func(), report func(update.DevelopmentProgress)) error {
+			u.DevRun = func(ctx context.Context, cfg *update.DevelopmentConfig, dir, operation string, input map[string]any, result any, _ func(), report func(update.DevelopmentProgress)) error {
 				phases <- operation
 				var response any
 				switch operation {
@@ -309,17 +267,17 @@ func TestDevelopmentAppliesOlderProgramBackupThroughSharedInstaller(t *testing.T
 			if w := request("/api/v1/hub/update/backups/missing/apply"); w.Code != 409 {
 				t.Fatal(w.Code)
 			}
-			if !u.view().Auto {
+			if !u.View().Auto {
 				t.Fatal("missing selection changed automatic policy")
 			}
 			if w := request("/api/v1/hub/update/backups/" + version.ID + "/apply"); w.Code != 200 {
 				t.Fatal(w.Body.String())
 			}
-			if u.view().Auto {
+			if u.View().Auto {
 				t.Fatal("backup application left automatic upgrades on")
 			}
 			if corrupt {
-				waitFor(t, "preparation failure", func() bool { return u.view().State == "failed" })
+				waitFor(t, "preparation failure", func() bool { return u.View().State == "failed" })
 				v, raw := getUpdate(t, u)
 				want := su(u.h.requestLang(httptest.NewRequest(http.MethodGet, "/", nil)), "development_step_verify_snapshot")
 				if raw["development_progress"] != nil || !strings.Contains(v.Error, "prepare_backup.log") ||
@@ -335,8 +293,8 @@ func TestDevelopmentAppliesOlderProgramBackupThroughSharedInstaller(t *testing.T
 				}
 			} else if blocked || advanced {
 				setSessions(machine)
-				waitForUpdate(t, u, "backup preflight refusal", func() bool { return u.view().State == "failed" || len(execs()) != 0 })
-				view := u.view()
+				waitForUpdate(t, u, "backup preflight refusal", func() bool { return u.View().State == "failed" || len(execs()) != 0 })
+				view := u.View()
 				if view.Upgrade == nil || !preflightBlocked(view.Upgrade.Checks) || len(execs()) != 0 {
 					t.Fatalf("backup passed an invalid preflight: %+v", view)
 				}
@@ -348,19 +306,19 @@ func TestDevelopmentAppliesOlderProgramBackupThroughSharedInstaller(t *testing.T
 				}
 			} else {
 				waitFor(t, "idle wait", func() bool {
-					v := u.view()
+					v := u.View()
 					if v.State == "failed" {
 						t.Fatalf("preparation failed: %s", v.Error)
 					}
 					return v.State == "waiting_idle"
 				})
-				if u.view().Latest.Newer || u.view().Latest.Released != nil {
+				if u.View().Latest.Newer || u.View().Latest.Released != nil {
 					t.Fatal("historical backup advertised as a new release")
 				}
 				if _, err := os.Stat(prepared); !errors.Is(err, os.ErrNotExist) {
 					t.Fatal("owned build scratch was not removed", err)
 				}
-				if _, err := os.Stat(filepath.Join(u.stagedDir(version.Build), "personad-"+runtime.GOOS+"-"+runtime.GOARCH)); err != nil {
+				if _, err := os.Stat(filepath.Join(u.StagedDir(version.Build), "personad-"+runtime.GOOS+"-"+runtime.GOARCH)); err != nil {
 					t.Fatal("idle wait lost the staged program", err)
 				}
 				if w := request("/api/v1/hub/update/backups/" + version.ID + "/apply"); w.Code != 409 {
@@ -369,14 +327,14 @@ func TestDevelopmentAppliesOlderProgramBackupThroughSharedInstaller(t *testing.T
 				setSessions(machine)
 				waitForUpdate(t, u, "shared restart", func() bool { return len(execs()) == 1 })
 				var pending update.Pending
-				if ok, err := update.Load(update.PendingPath(u.dir), &pending); !ok || err != nil {
+				if ok, err := update.Load(update.PendingPath(u.Dir), &pending); !ok || err != nil {
 					t.Fatal(err)
 				}
 				if pending.ToBuild >= pending.FromBuild || pending.Backup == nil || pending.Development.BackupID != version.ID || pending.Auto {
 					t.Fatalf("wrong restoration journal: %+v", pending)
 				}
 				h.version, h.build.Number, h.build.Commit = pending.ToVersion, pending.ToBuild, version.Commit
-				u.confirm(context.Background(), pending)
+				u.Confirm(context.Background(), pending)
 				if data, _ := os.ReadFile(filepath.Join(nodes, "personad-"+runtime.GOOS+"-"+runtime.GOARCH)); !strings.Contains(string(data), version.Version) {
 					t.Fatal("rollback lost the staged historical Node package")
 				}
@@ -389,7 +347,7 @@ func TestDevelopmentAppliesOlderProgramBackupThroughSharedInstaller(t *testing.T
 				if data, err := os.ReadFile(stale + ".version"); err != nil || strings.TrimSpace(string(data)) != pending.FromVersion {
 					t.Fatal("retained package must keep its original version identity", err)
 				}
-				if u.view().State != "updated" || u.view().Development.CurrentUpdatedAt == "" {
+				if u.View().State != "updated" || u.View().Development.CurrentUpdatedAt == "" {
 					t.Fatal("missing successful installation time")
 				}
 			}
@@ -411,6 +369,154 @@ func TestDevelopmentAppliesOlderProgramBackupThroughSharedInstaller(t *testing.T
 	}
 }
 
+// savedVersionHelper answers the development helper's phases for installing the saved version, whose snapshot was made
+// under backup policy version policy.
+func savedVersionHelper(t *testing.T, u *updater, saved update.DevelopmentVersion, policy int) func(context.Context, *update.DevelopmentConfig, string, string, map[string]any, any, func(), func(update.DevelopmentProgress)) error {
+	return func(_ context.Context, _ *update.DevelopmentConfig, _, operation string, _ map[string]any, result any, _ func(), _ func(update.DevelopmentProgress)) error {
+		var response any
+		switch operation {
+		case "backups":
+			response = map[string]any{"backups": []update.DevelopmentVersion{saved}}
+		case "prepare_backup":
+			artifacts := filepath.Join(u.Dir, "development", "prepare_backup-fixture", "artifacts")
+			requireNoError(t, os.MkdirAll(artifacts, 0o700))
+			script := fmt.Appendf(nil, "#!/bin/sh\necho %s\necho 'channel release, build %d'\n", saved.Version, saved.Build)
+			requireNoError(t, os.WriteFile(filepath.Join(artifacts, "personad-"+runtime.GOOS+"-"+runtime.GOARCH+".gz"), gz(script), 0o600))
+			response = map[string]any{"artifacts": artifacts, "backup_policy_version": policy}
+		case "backup":
+			response = update.DevelopmentBackup{ID: "snapshot-now", Retained: 3}
+		default:
+			return nil
+		}
+		encoded, err := json.Marshal(response)
+		return errors.Join(err, json.Unmarshal(encoded, result))
+	}
+}
+
+// A version saved before backup policy 11 needs the built-in assistant stopped before the switch, and its computers
+// can only be asked through it (#42150): they answer and take no new work first. Whatever goes wrong afterwards, the
+// assistant runs again.
+func TestSavedVersionAsksBeforeTheAssistantStops(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("development updates are unsupported on Windows")
+	}
+	once := []string{"assistant runs", "Box takes no work", "assistant stopped", "switch"}
+	for name, tc := range map[string]struct {
+		waitsFor string // the computer that the status names while it is busy
+		want     []string
+	}{
+		"every computer is idle":          {want: append(slices.Clone(once), "Other takes no work", "switched")},
+		"work starts before it stops":     {waitsFor: "Box", want: append(slices.Clone(once), "Other takes no work", "switched")},
+		"another manager's computer busy": {waitsFor: "Other", want: append(slices.Concat(once, once), "Other takes no work", "switched")},
+		"the switch fails":                {want: append(slices.Clone(once), "assistant runs")},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h, box, target, _ := updatingHub(t, newPublisher(t, "unused", 202611021700), "release")
+			u := h.upd
+			u.Client = newUpdater(h).Client
+			u.Loaded, u.Settings.Source, h.build.Commit = true, "web-dev", strings.Repeat("a", 40)
+			u.ManualIdle = 30 * time.Second // the waits below end by themselves, also on a busy machine
+			h.cfg.Update.Development = &update.DevelopmentConfig{Backup: update.DevelopmentBackupConfig{Quiesce: []string{"pause"}, Resume: []string{"resume"}}}
+			t.Setenv("PERSONA_NODE_BINARIES", t.TempDir())
+			var mu sync.Mutex
+			var log []string
+			say := func(what string) { mu.Lock(); log = append(log, what); mu.Unlock() }
+			said := func() []string { mu.Lock(); defer mu.Unlock(); return slices.Clone(log) }
+
+			var runs, boxBusy, otherBusy, worked atomic.Bool
+			go func() { // superviseAssistant
+				for h.assistantProc.WaitResumed(t.Context()) {
+					stop := make(chan struct{})
+					if !h.assistantProc.Register(make(chan struct{}), sync.OnceFunc(func() { close(stop) })) {
+						continue
+					}
+					say("assistant runs")
+					runs.Store(true)
+					select {
+					case <-stop:
+					case <-t.Context().Done():
+						return
+					}
+					runs.Store(false)
+					say("assistant stopped")
+					h.assistantProc.Unregister()
+				}
+			}()
+			other := newMachine(h, MachineConfig{ID: "other", Name: "Other", Kind: "ssh"})
+			other.online, other.listedOnce, other.owner, other.info = true, true, "m-other", box.info
+			other.info.MachineUID = "other"
+			h.machines, h.byID["other"] = append(h.machines, other), other
+			answers := func(m *Machine, up func() bool, busy *atomic.Bool) {
+				m.peer, _ = testRPCPair(t, nil, func(_ context.Context, method string, raw json.RawMessage) (any, error) {
+					var req map[string]string
+					switch {
+					case method != nodeproto.MethodUpdateCheckIdle || json.Unmarshal(raw, &req) != nil || !up():
+						return nil, errors.New("nobody passes this on")
+					case req["confirm"] != "":
+						say(m.name() + " takes no work")
+						return map[string]bool{"held": true}, nil
+					case busy.Load():
+						return map[string]string{"proof": ""}, nil
+					}
+					if m == box && tc.waitsFor == "Box" && !worked.Swap(true) {
+						defer busy.Store(true) // right after the first answer
+					}
+					return map[string]string{"proof": "quiet"}, nil
+				}, nil)
+			}
+			answers(box, runs.Load, &boxBusy)
+			answers(other, func() bool { return true }, &otherBusy)
+
+			idle, release := u.FrontWait.Watch(u.CanHandoverIdle), u.FrontWait.Watch(func() error { return h.verifyIdleRoster(true) })
+			u.Handover = func(context.Context, string, int64) error {
+				say("switch")
+				if name == "the switch fails" {
+					return errors.New("it does not start")
+				}
+				if tc.waitsFor == "Other" && len(said()) == len(once) {
+					otherBusy.Store(true)
+				}
+				err := idle() // what the edge asks
+				if err == nil {
+					err = release()
+				}
+				if err != nil {
+					return fmt.Errorf("%w: %v", hubedge.ErrBusy, err)
+				}
+				say("switched")
+				return nil
+			}
+			saved := update.DevelopmentVersion{ID: "snapshot-old", Version: "web-dev-old", Build: 202611010001, Commit: strings.Repeat("b", 40)}
+			u.DevRun = savedVersionHelper(t, u, saved, 0)
+			waitFor(t, "the assistant", runs.Load)
+			if w := admissionRequest(h.routes(), http.MethodPost, "/api/v1/hub/update/backups/"+saved.ID+"/apply", h.cfg.Token, nil); w.Code != http.StatusOK {
+				t.Fatal(w.Body.String())
+			}
+			if tc.waitsFor != "" {
+				waitForUpdate(t, u, "the status to name "+tc.waitsFor, func() bool {
+					return slices.ContainsFunc(u.View().Busy, func(b busyItem) bool { return b.Machine == tc.waitsFor })
+				})
+				boxBusy.Store(false)
+				otherBusy.Store(false)
+			}
+			if name == "the switch fails" {
+				waitFor(t, "the assistant to run again", func() bool { return u.View().State == "failed" && runs.Load() })
+				if why := u.View().Error; !strings.Contains(why, "it does not start") {
+					t.Errorf("failed for another reason: %s", why)
+				}
+				if b, _ := os.ReadFile(target); !strings.Contains(string(b), "echo old") {
+					t.Error("the program was not put back")
+				}
+			} else {
+				waitForUpdate(t, u, "the switch", func() bool { return slices.Equal(said(), tc.want) })
+			}
+			if got := said(); !slices.Equal(got, tc.want) {
+				t.Errorf("got  %q\nwant %q", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestDevelopmentAvailableWithBuiltInQuiesce(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("development updates are unsupported on Windows")
@@ -419,7 +525,7 @@ func TestDevelopmentAvailableWithBuiltInQuiesce(t *testing.T) {
 	u := h.upd
 	// No hub.json development section: the hub pauses its own writers.
 	h.cfg.Update.Development = nil
-	if !u.developmentAvailable() {
+	if !u.DevelopmentAvailable() {
 		t.Fatal("built-in pause did not make development updates available")
 	}
 	v, _ := getUpdate(t, u)
@@ -428,14 +534,14 @@ func TestDevelopmentAvailableWithBuiltInQuiesce(t *testing.T) {
 	}
 	// Hooks are an override and must be a pair.
 	h.cfg.Update.Development = &update.DevelopmentConfig{Backup: update.DevelopmentBackupConfig{Quiesce: []string{"pause"}}}
-	if u.developmentAvailable() {
+	if u.DevelopmentAvailable() {
 		t.Fatal("a quiesce without resume was accepted")
 	}
 	if v, _ := getUpdate(t, u); v.Development.Configured || v.Development.Why == "" {
 		t.Fatalf("half-configured override: %+v", v.Development)
 	}
 	h.cfg.Update.Development.Backup = update.DevelopmentBackupConfig{Quiesce: []string{"pause"}, Resume: []string{"resume"}}
-	if !u.developmentAvailable() {
+	if !u.DevelopmentAvailable() {
 		t.Fatal("a complete hook pair was refused")
 	}
 	if v, _ := getUpdate(t, u); v.Development.BuiltinQuiesce {
@@ -523,9 +629,9 @@ func TestDevelopmentRecommendedFolderOverridesHubConfig(t *testing.T) {
 	if v.Development.BackupDirectory != v.Development.BackupDefaultDirectory {
 		t.Fatalf("explicit recommended folder = %q, want %q", v.Development.BackupDirectory, v.Development.BackupDefaultDirectory)
 	}
-	u.mu.Lock()
-	got := u.developmentBackupConfigLocked().Directory
-	u.mu.Unlock()
+	u.Mu.Lock()
+	got := u.DevelopmentBackupConfigLocked().Directory
+	u.Mu.Unlock()
 	if got != v.Development.BackupDefaultDirectory {
 		t.Fatalf("snapshot folder = %q, want %q", got, v.Development.BackupDefaultDirectory)
 	}
@@ -581,7 +687,7 @@ func TestDevelopmentBuiltInQuiescePausesWritesUntilResume(t *testing.T) {
 		gated.ServeHTTP(w, httptest.NewRequest(method, "/api/v1/example", nil))
 		return w.Code
 	}
-	resume, err := h.upd.quiesceDevelopmentWriters(context.Background(), update.DevelopmentBackupConfig{Builtin: true})
+	resume, err := h.upd.QuiesceDevelopmentWriters(context.Background(), update.DevelopmentBackupConfig{Builtin: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -599,7 +705,7 @@ func TestDevelopmentBuiltInQuiescePausesWritesUntilResume(t *testing.T) {
 	resume()
 
 	// hub.json hooks are the helper's to run: the hub stays open.
-	resume, err = h.upd.quiesceDevelopmentWriters(context.Background(),
+	resume, err = h.upd.QuiesceDevelopmentWriters(context.Background(),
 		update.DevelopmentBackupConfig{Quiesce: []string{"pause"}, Resume: []string{"resume"}})
 	if err != nil {
 		t.Fatal(err)
@@ -610,7 +716,7 @@ func TestDevelopmentBuiltInQuiescePausesWritesUntilResume(t *testing.T) {
 	resume()
 
 	// A half-configured override is never replaced by the built-in pause.
-	if _, err := h.upd.quiesceDevelopmentWriters(context.Background(),
+	if _, err := h.upd.QuiesceDevelopmentWriters(context.Background(),
 		update.DevelopmentBackupConfig{Quiesce: []string{"pause"}}); err == nil {
 		t.Fatal("half-configured hooks paused the hub")
 	}
@@ -622,17 +728,16 @@ func TestDevelopmentBuiltInQuiescePausesWritesUntilResume(t *testing.T) {
 func TestDevelopmentBackupsAPIDistinguishesFailureFromEmptyList(t *testing.T) {
 	h := newTestHub(t)
 	u := h.upd
-	u.loaded, u.settings.Source = true, "web-dev"
+	u.Loaded, u.Settings.Source = true, "web-dev"
 	h.cfg.Update.Development = &update.DevelopmentConfig{Backup: update.DevelopmentBackupConfig{Quiesce: []string{"pause"}, Resume: []string{"resume"}}}
 	failed := true
-	u.devRun = func(_ context.Context, _ *update.DevelopmentConfig, _, _ string, _ map[string]any, _ any, _ func(), _ func(update.DevelopmentProgress)) error {
+	u.DevRun = func(_ context.Context, _ *update.DevelopmentConfig, _, _ string, _ map[string]any, _ any, _ func(), _ func(update.DevelopmentProgress)) error {
 		if failed {
 			return errors.New("fixture unavailable backup directory")
 		}
 		return nil
 	}
-	api := http.NewServeMux()
-	u.routes(api)
+	api := updateTestMux(u)
 	for _, want := range []int{http.StatusConflict, http.StatusOK} {
 		w := httptest.NewRecorder()
 		api.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/v1/hub/update/backups", nil))
@@ -665,7 +770,7 @@ func TestDevelopmentPlatformsFollowRegisteredMachines(t *testing.T) {
 	h := newTestHub(t)
 	h.bus.idents = store
 	own := runtime.GOOS + "-" + runtime.GOARCH
-	if got := h.upd.developmentComputerPlatforms(true); !slices.Equal(got, []string{own}) {
+	if got := h.developmentComputerPlatforms(true); !slices.Equal(got, []string{own}) {
 		t.Fatalf("Hub-only platforms: %v", got)
 	}
 	for _, c := range []struct {
@@ -694,8 +799,10 @@ func TestDevelopmentPlatformsFollowRegisteredMachines(t *testing.T) {
 		}
 		h.machines, h.byID[c.id] = append(h.machines, m), m
 	}
-	h.devices.assign = map[string]string{"mac": "remote", "remote-only": "remote"}
-	if h.entryOwner("mac") != "remote" || !h.upd.developmentAvailable() {
+	for mid, owner := range map[string]string{"mac": "remote", "remote-only": "remote"} {
+		_ = h.devices.owners.Transfer(context.Background(), nil, mid, owner, "")
+	}
+	if h.entryOwner("mac") != "remote" || !h.upd.DevelopmentAvailable() {
 		t.Fatal("a remote assistant owning a computer should allow built-in quiesce")
 	}
 	h.bus.current = map[string]*busConn{
@@ -703,12 +810,15 @@ func TestDevelopmentPlatformsFollowRegisteredMachines(t *testing.T) {
 		"second": {presence: busPresence{ID: "second", Role: bus.RoleManager, OS: "darwin", Arch: "amd64"}},
 	}
 	var request map[string]any
-	h.upd.devRun = func(_ context.Context, _ *update.DevelopmentConfig, _, _ string, input map[string]any, _ any, _ func(), _ func(update.DevelopmentProgress)) error {
+	h.upd.DevRun = func(_ context.Context, _ *update.DevelopmentConfig, _, operation string, input map[string]any, _ any, _ func(), _ func(update.DevelopmentProgress)) error {
+		if operation == "preflight" {
+			return nil
+		}
 		request = input
 		return context.Canceled
 	}
 	candidate := &update.Published{Manifest: &update.Manifest{}, Development: &update.DevelopmentCandidate{}}
-	if err := h.upd.buildDevelopment(t.Context(), candidate); !errors.Is(err, context.Canceled) {
+	if err := prepareOnly(h.upd, candidate); !errors.Is(err, context.Canceled) {
 		t.Fatal(err)
 	}
 	want := []string{own, "darwin-arm64", "linux-arm64", "linux-riscv64"}
@@ -724,12 +834,12 @@ func TestDevelopmentPlatformsFollowRegisteredMachines(t *testing.T) {
 func TestDevelopmentBuildStopsOnManagerRosterError(t *testing.T) {
 	h := newTestHub(t)
 	h.bus.idents = &rosterReadErrorStore{newMemManagerStore()}
-	h.upd.devRun = func(context.Context, *update.DevelopmentConfig, string, string, map[string]any, any, func(), func(update.DevelopmentProgress)) error {
-		t.Fatal("started a build without the manager roster")
+	h.upd.DevRun = func(_ context.Context, _ *update.DevelopmentConfig, _, operation string, _ map[string]any, _ any, _ func(), _ func(update.DevelopmentProgress)) error {
+		requireThat(t, operation == "preflight", "started a build without the manager roster")
 		return nil
 	}
 	candidate := &update.Published{Manifest: &update.Manifest{}, Development: &update.DevelopmentCandidate{}}
-	if err := h.upd.buildDevelopment(t.Context(), candidate); !errors.Is(err, context.Canceled) {
+	if err := prepareOnly(h.upd, candidate); !errors.Is(err, context.Canceled) {
 		t.Fatalf("manager roster error: %v", err)
 	}
 }
@@ -738,16 +848,16 @@ func TestDevelopmentBackupIsNotAStoppedReleaseSource(t *testing.T) {
 	p := newPublisher(t, "v0.1.17-177-g563f7fde5b-202611071005", 202611071005)
 	h, _ := behindHub(t, p)
 	u := h.upd
-	if _, err := u.check(context.Background()); err != nil {
+	if _, err := u.Check(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if !u.view().SourceBehind {
+	if !u.View().SourceBehind {
 		t.Fatal("fixture does not exercise a stopped release source")
 	}
 	// A saved program version can predate the current release. Selecting it
 	// under Web development says nothing about the health of the Git source.
-	u.settings.Source = "web-dev"
-	u.release.Development = &update.DevelopmentCandidate{Commit: strings.Repeat("b", 40), BackupID: "snapshot-fixture"}
+	u.Settings.Source = "web-dev"
+	u.Release.Development = &update.DevelopmentCandidate{Commit: strings.Repeat("b", 40), BackupID: "snapshot-fixture"}
 	v, raw := getUpdate(t, u)
 	if v.SourceBehind || raw["source_behind"] != nil {
 		t.Fatal("historical backup reported as stopped update source")
@@ -757,39 +867,23 @@ func TestDevelopmentBackupIsNotAStoppedReleaseSource(t *testing.T) {
 	}
 }
 
-func TestDevelopmentRejectsUnrebuiltPackagesThatCannotBeSetAside(t *testing.T) {
-	h := newTestHub(t)
-	nodes := t.TempDir()
-	t.Setenv("PERSONA_NODE_BINARIES", nodes)
-	stale := filepath.Join(nodes, "personad-windows-amd64")
-	if err := os.WriteFile(stale, []byte("old package"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Mkdir(stale+".prev", 0700); err != nil {
-		t.Fatal(err)
-	}
-	if err := h.upd.updateNodes(update.Pending{Nodes: t.TempDir(), FromVersion: "previous-version", Development: &update.DevelopmentCandidate{}}); err == nil {
-		t.Fatal("accepted stale packages that still claim the new version")
-	}
-}
-
 func TestDevelopmentSettingsOptInAndActiveChannelGuard(t *testing.T) {
 	u, _, _ := updaterWithStoredSettings(t)
 	u.h.cfg.Update.Development = &update.DevelopmentConfig{}
 	if w := nodePolicyRequest(t, u, http.MethodPut, `{"source":"web-dev"}`); w.Code != 200 {
 		t.Fatal(w.Body.String())
 	}
-	if u.view().Auto || u.wantsAuto() {
+	if u.View().Auto || u.WantsAuto() {
 		t.Fatal("inherited release automatic updates")
 	}
-	if v := u.view(); !v.Development.Configured || v.Development.Branch != "main" {
+	if v := u.View(); !v.Development.Configured || v.Development.Branch != "main" {
 		t.Fatalf("unexpected development source: %+v", v.Development)
 	}
-	u.running = true
+	u.Running = true
 	if w := nodePolicyRequest(t, u, http.MethodPut, `{"source":"release"}`); w.Code != 409 {
 		t.Fatal("switched during an update")
 	}
-	u.running = false
+	u.Running = false
 	// The hub pauses its own writers, so no hub.json hook is needed.
 	if w := nodePolicyRequest(t, u, http.MethodPut, `{"auto":true}`); w.Code != 200 {
 		t.Fatal(w.Body.String())
@@ -797,7 +891,7 @@ func TestDevelopmentSettingsOptInAndActiveChannelGuard(t *testing.T) {
 	// A half-configured override is refused, not silently replaced by the
 	// built-in pause.
 	u.h.cfg.Update.Development.Backup = update.DevelopmentBackupConfig{Quiesce: []string{"pause"}}
-	if u.developmentAvailable() {
+	if u.DevelopmentAvailable() {
 		t.Fatal("availability accepted a quiesce without resume")
 	}
 	if w := nodePolicyRequest(t, u, http.MethodPut, `{"auto":true}`); w.Code != 409 {
@@ -807,23 +901,23 @@ func TestDevelopmentSettingsOptInAndActiveChannelGuard(t *testing.T) {
 	if w := nodePolicyRequest(t, u, http.MethodPut, `{"auto":true}`); w.Code != 200 {
 		t.Fatal(w.Body.String())
 	}
-	if !u.settings.DevelopmentAuto {
+	if !u.Settings.DevelopmentAuto {
 		t.Fatal("explicit automatic choice lost")
 	}
 	for _, source := range []string{"release", "web-dev"} {
-		u.settings.DevelopmentBackup = &update.DevelopmentBackup{ID: "previous-channel"}
+		u.Settings.DevelopmentBackup = &update.DevelopmentBackup{ID: "previous-channel"}
 		if w := nodePolicyRequest(t, u, http.MethodPut, fmt.Sprintf(`{"source":%q}`, source)); w.Code != 200 {
 			t.Fatal(w.Body.String())
 		}
-		if u.settings.DevelopmentBackup != nil {
+		if u.Settings.DevelopmentBackup != nil {
 			t.Fatal("channel switch retained the previous backup receipt")
 		}
 	}
-	if u.settings.DevelopmentAuto {
+	if u.Settings.DevelopmentAuto {
 		t.Fatal("channel switch retained development opt-in")
 	}
 	fence := update.Pending{ToBuild: 202611130000, Development: &update.DevelopmentCandidate{Commit: strings.Repeat("b", 40)}}
-	if err := update.BeginDevelopmentAdoption(u.dir, fence); err != nil {
+	if err := update.BeginDevelopmentAdoption(u.Dir, fence); err != nil {
 		t.Fatal(err)
 	}
 	if w := nodePolicyRequest(t, u, http.MethodPut, `{"source":"release"}`); w.Code != 409 {
@@ -839,13 +933,13 @@ func TestDevelopmentRepeatedCheckDoesNotMutatePublishedCandidate(t *testing.T) {
 			h.cfg.Update.Development = &update.DevelopmentConfig{Backup: update.DevelopmentBackupConfig{Quiesce: []string{"pause"}, Resume: []string{"resume"}}}
 			candidate := &update.DevelopmentCandidate{Branch: "main", Commit: strings.Repeat("b", 40)}
 			published := &update.Published{Manifest: &update.Manifest{Version: "frozen", Build: 202611130001}, Development: candidate}
-			u.release, u.running = published, active
-			u.settings.History = []updateRecord{{Source: "web-dev", Commit: candidate.Commit, Result: "rolled_back", ToBuild: 202611120001, ToVersion: "previous-attempt"}}
-			u.devRun = func(_ context.Context, _ *update.DevelopmentConfig, _, _ string, _ map[string]any, result any, _ func(), _ func(update.DevelopmentProgress)) error {
+			u.Release, u.Running = published, active
+			u.Settings.History = []updateRecord{{Source: "web-dev", Commit: candidate.Commit, Result: "rolled_back", ToBuild: 202611120001, ToVersion: "previous-attempt"}}
+			u.DevRun = func(_ context.Context, _ *update.DevelopmentConfig, _, _ string, _ map[string]any, result any, _ func(), _ func(update.DevelopmentProgress)) error {
 				*result.(*update.DevelopmentCandidate) = *candidate
 				return nil
 			}
-			r, err := u.checkDevelopment(context.Background())
+			r, err := u.CheckDevelopment(context.Background())
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -855,7 +949,7 @@ func TestDevelopmentRepeatedCheckDoesNotMutatePublishedCandidate(t *testing.T) {
 			if r.Manifest.Version != "previous-attempt" {
 				t.Fatal("rollback attempt identity was lost")
 			}
-			if active && u.release != published {
+			if active && u.Release != published {
 				t.Fatal("active candidate was replaced")
 			}
 		})
@@ -867,28 +961,28 @@ func TestDevelopmentHeldHistorySkipsUnbuiltBadAndUnresolvedCandidates(t *testing
 		t.Run(scenario, func(t *testing.T) {
 			h := newTestHub(t)
 			u := h.upd
-			u.loaded, u.settings.Source, u.settings.DevelopmentAuto = true, "web-dev", true
+			u.Loaded, u.Settings.Source, u.Settings.DevelopmentAuto = true, "web-dev", true
 			h.build.Commit = strings.Repeat("a", 40)
 			commit := strings.Repeat("b", 40)
 			ancestors, _ := update.EncodeAncestors([]string{commit})
-			u.release = &update.Published{Manifest: &update.Manifest{Version: "candidate", Build: 202611130001, Ancestors: ancestors}, Development: &update.DevelopmentCandidate{Commit: commit}}
+			u.Release = &update.Published{Manifest: &update.Manifest{Version: "candidate", Build: 202611130001, Ancestors: ancestors}, Development: &update.DevelopmentCandidate{Commit: commit}}
 			switch scenario {
 			case "unbuilt":
-				u.release.Manifest.Ancestors = ""
+				u.Release.Manifest.Ancestors = ""
 			case "known-bad":
-				u.settings.DevelopmentBad = []string{commit}
+				u.Settings.DevelopmentBad = []string{commit}
 			case "unresolved":
-				if err := update.BeginDevelopmentAdoption(u.dir, update.Pending{ToBuild: 202611130001, Development: u.release.Development}); err != nil {
+				if err := update.BeginDevelopmentAdoption(u.Dir, update.Pending{ToBuild: 202611130001, Development: u.Release.Development}); err != nil {
 					t.Fatal(err)
 				}
 			}
-			u.noteHeld(context.Background())
+			u.NoteHeld(context.Background())
 			if scenario == "held" {
-				if len(u.settings.History) != 1 || u.settings.History[0].Source != "web-dev" || u.settings.History[0].Commit != commit {
-					t.Fatal("missing attributed hold", u.settings.History)
+				if len(u.Settings.History) != 1 || u.Settings.History[0].Source != "web-dev" || u.Settings.History[0].Commit != commit {
+					t.Fatal("missing attributed hold", u.Settings.History)
 				}
-			} else if len(u.settings.History) != 0 {
-				t.Fatal("false held reason", u.settings.History)
+			} else if len(u.Settings.History) != 0 {
+				t.Fatal("false held reason", u.Settings.History)
 			}
 		})
 	}
@@ -902,14 +996,14 @@ func TestDevelopmentUsesSharedInstallAndPreservesRecovery(t *testing.T) {
 			machine.info.OS, machine.info.Arch = "plan9", "arm"
 			h.cfg.Machines = append(h.cfg.Machines, machine.cfg)
 			u := h.upd
-			u.client = newUpdater(h).client
+			u.Client = newUpdater(h).Client
 			nodes := filepath.Join(t.TempDir(), "nodes")
 			t.Setenv("PERSONA_NODE_BINARIES", nodes)
 			os.MkdirAll(nodes, 0755)
 			stale := filepath.Join(nodes, "personad-windows-amd64")
 			os.WriteFile(stale, []byte("older unused platform"), 0600)
-			u.settings.Source = "web-dev"
-			u.loaded = true
+			u.Settings.Source = "web-dev"
+			u.Loaded = true
 			u.h.build.Commit = strings.Repeat("a", 40)
 			cfg := &update.DevelopmentConfig{Backup: update.DevelopmentBackupConfig{Quiesce: []string{"fixture-pause"}, Resume: []string{"fixture-resume"}}}
 			u.h.cfg.Update.Development = cfg
@@ -927,7 +1021,7 @@ func TestDevelopmentUsesSharedInstallAndPreservesRecovery(t *testing.T) {
 				os.Mkdir(filepath.Join(filepath.Dir(target), "persona-manager.new"), 0700)
 			}
 			var phases []string
-			u.devRun = func(ctx context.Context, c *update.DevelopmentConfig, dir, operation string, input map[string]any, result any, _ func(), _ func(update.DevelopmentProgress)) error {
+			u.DevRun = func(ctx context.Context, c *update.DevelopmentConfig, dir, operation string, input map[string]any, result any, _ func(), _ func(update.DevelopmentProgress)) error {
 				phases = append(phases, operation)
 				if operation == "preflight" && failure == "preflight" {
 					// Run the embedded helper against a synthetic installation.
@@ -991,62 +1085,62 @@ func TestDevelopmentUsesSharedInstallAndPreservesRecovery(t *testing.T) {
 				return json.Unmarshal(data, result)
 			}
 			if failure == "adopt" {
-				u.handover = func(context.Context, string, int64) error { return errors.New("fixture standby failed") }
+				u.Handover = func(context.Context, string, int64) error { return errors.New("fixture standby failed") }
 			}
 			if failure == "restore" {
-				u.handover = func(context.Context, string, int64) error {
+				u.Handover = func(context.Context, string, int64) error {
 					if err := os.Remove(target + ".prev"); err != nil {
 						return err
 					}
 					return errors.New("fixture preimage lost before standby failed")
 				}
 			}
-			if _, err := u.check(context.Background()); err != nil {
+			if _, err := u.Check(context.Background()); err != nil {
 				t.Fatal(err)
 			}
-			if u.view().Latest.UpdatedAt != "2026-11-13T10:00:00Z" {
+			if u.View().Latest.UpdatedAt != "2026-11-13T10:00:00Z" {
 				t.Fatal("latest commit date missing from the update view")
 			}
-			if u.wantsAuto() {
+			if u.WantsAuto() {
 				t.Fatal("automatic adoption before opting in")
 			}
 			automatic := failure == "automatic"
 			if automatic {
-				u.settings.DevelopmentAuto = true
-				if !u.wantsAuto() {
+				u.Settings.DevelopmentAuto = true
+				if !u.WantsAuto() {
 					t.Fatal("explicit automatic update not scheduled")
 				}
 			}
 			if failure == "upgrade_policy" {
-				if err := u.beginTarget(t.Context(), true, "latest", ""); err != nil {
+				if err := u.BeginTarget(t.Context(), true, "latest", ""); err != nil {
 					t.Fatal(err)
 				}
-				waitForUpdate(t, u, "latest preflight refusal", func() bool { return u.view().State == "failed" })
-				if view := u.view(); view.Upgrade == nil || !preflightBlocked(view.Upgrade.Checks) || slices.Contains(phases, "backup") {
+				waitForUpdate(t, u, "latest preflight refusal", func() bool { return u.View().State == "failed" })
+				if view := u.View(); view.Upgrade == nil || !preflightBlocked(view.Upgrade.Checks) || slices.Contains(phases, "backup") {
 					t.Fatalf("latest candidate passed an invalid preflight: %+v, %v", view, phases)
 				}
 			} else {
-				u.install(context.Background(), automatic)
+				u.Install(context.Background(), automatic)
 			}
 			if failure == "restore" {
 				var pending update.Pending
-				if ok, err := update.Load(update.PendingPath(u.dir), &pending); !ok || err != nil {
+				if ok, err := update.Load(update.PendingPath(u.Dir), &pending); !ok || err != nil {
 					t.Fatal("lost pending after failed restore", err)
 				}
-				if !u.adoptionUnresolved() || u.view().State != "failed" {
+				if !u.AdoptionUnresolved() || u.View().State != "failed" {
 					t.Fatal("lost recovery fence")
 				}
-				u.pruneDownloads(0)
+				u.PruneDownloads(0)
 				if _, err := os.Stat(pending.Nodes); err != nil {
 					t.Fatal("lost staged Nodes", err)
 				}
-				if _, err := os.Stat(filepath.Join(u.stagedDir(pending.ToBuild), "programs")); err != nil {
+				if _, err := os.Stat(filepath.Join(u.StagedDir(pending.ToBuild), "programs")); err != nil {
 					t.Fatal("lost staged programs", err)
 				}
 				// Restore the unavailable preimage and simulate a fresh old-build
 				// startup. Web was already restored by the first attempt.
 				os.WriteFile(target+".prev", []byte("#!/bin/sh\necho old\n"), 0700)
-				if bootUpdater(t, u) || u.adoptionUnresolved() {
+				if bootUpdater(t, u) || u.AdoptionUnresolved() {
 					t.Fatal("recovery could not be retried")
 				}
 				data, _ := os.ReadFile(target)
@@ -1056,8 +1150,8 @@ func TestDevelopmentUsesSharedInstallAndPreservesRecovery(t *testing.T) {
 				return
 			}
 			if failure != "" && !automatic {
-				if u.view().State != "failed" {
-					t.Fatalf("state %+v", u.view())
+				if u.View().State != "failed" {
+					t.Fatalf("state %+v", u.View())
 				}
 				data, _ := os.ReadFile(target)
 				if !strings.Contains(string(data), "echo old") {
@@ -1073,14 +1167,17 @@ func TestDevelopmentUsesSharedInstallAndPreservesRecovery(t *testing.T) {
 				if data, _ := os.ReadFile(program); string(data) != "old companion" {
 					t.Fatal("old companion lost")
 				}
-				if u.adoptionUnresolved() {
+				if u.AdoptionUnresolved() {
 					t.Fatal("fully restored attempt kept an unresolved fence")
+				}
+				if slices.Contains([]string{"adopt", "preimage", "partial"}, failure) && u.Release != nil {
+					t.Fatal("a failed build whose files are gone is still offered")
 				}
 				if failure == "preflight" {
 					want := su(h.userLang(), "backup_reason_coordination")
-					if !slices.Equal(phases, []string{"resolve", "preflight"}) || !strings.Contains(u.view().Error, want) || strings.Contains(u.view().Error, "fixture-secret") ||
-						!strings.Contains(u.view().Error, su(h.userLang(), "development_step_preflight")) {
-						t.Fatalf("wrong preflight failure: %v, %s", phases, u.view().Error)
+					if !slices.Equal(phases, []string{"resolve", "preflight"}) || !strings.Contains(u.View().Error, want) || strings.Contains(u.View().Error, "fixture-secret") ||
+						!strings.Contains(u.View().Error, su(h.userLang(), "development_step_preflight")) {
+						t.Fatalf("wrong preflight failure: %v, %s", phases, u.View().Error)
 					}
 				}
 				if failure == "build" && !slices.Equal(phases, []string{"resolve", "preflight", "build"}) {
@@ -1092,7 +1189,7 @@ func TestDevelopmentUsesSharedInstallAndPreservesRecovery(t *testing.T) {
 				t.Fatal("shared restart not used")
 			}
 			var pending update.Pending
-			if ok, err := update.Load(update.PendingPath(u.dir), &pending); !ok || err != nil {
+			if ok, err := update.Load(update.PendingPath(u.Dir), &pending); !ok || err != nil {
 				t.Fatal(err)
 			}
 			if pending.Development == nil || pending.Backup == nil || pending.Nodes == "" || pending.WebPrev == "" {
@@ -1105,16 +1202,16 @@ func TestDevelopmentUsesSharedInstallAndPreservesRecovery(t *testing.T) {
 			h.build.Number = pending.ToBuild
 			h.version = pending.ToVersion
 			h.build.Commit = pending.Development.Commit
-			if offered, _ := u.confirmedDevelopment(); offered != nil {
+			if offered, _ := u.ConfirmedDevelopment(); offered != nil {
 				t.Fatal("packages advertised while the watchdog owns the adoption")
 			}
-			u.confirm(context.Background(), pending)
-			offered, held := u.confirmedDevelopment()
+			u.Confirm(context.Background(), pending)
+			offered, held := u.ConfirmedDevelopment()
 			if offered == nil || held || offered.Commit != pending.Development.Commit {
 				t.Fatal("confirmed adoption was not offered", offered)
 			}
 			var hosted update.Manifest
-			if ok, err := update.Load(filepath.Join(u.packageStore(), offered.Version, "manifest.json"), &hosted); !ok || err != nil || hosted.Commit != offered.Commit || hosted.Files["plan9-arm"].BinarySHA256 == "" {
+			if ok, err := update.Load(filepath.Join(u.PackageStore(), offered.Version, "manifest.json"), &hosted); !ok || err != nil || hosted.Commit != offered.Commit || hosted.Files["plan9-arm"].BinarySHA256 == "" {
 				t.Fatal("confirmed packages did not survive staging cleanup", err)
 			}
 			if _, err := os.Stat(filepath.Join(nodes, "personad-"+runtime.GOOS+"-"+runtime.GOARCH)); err != nil {
@@ -1129,56 +1226,8 @@ func TestDevelopmentUsesSharedInstallAndPreservesRecovery(t *testing.T) {
 			if data, err := os.ReadFile(stale + ".prev"); err != nil || string(data) != "older unused platform" {
 				t.Fatal("unrebuilt package was not preserved", err)
 			}
-			if u.view().State != "updated" {
-				t.Fatal(u.view().State)
-			}
-		})
-	}
-}
-
-func TestDevelopmentBackupKeepsUnstagedPackageIdentity(t *testing.T) {
-	for _, broken := range []bool{false, true} {
-		t.Run(fmt.Sprint(broken), func(t *testing.T) {
-			h := newTestHub(t)
-			h.version = "saved-hub-version"
-			dir, staged := t.TempDir(), t.TempDir()
-			t.Setenv("PERSONA_NODE_BINARIES", dir)
-			write := func(path, data string) {
-				t.Helper()
-				if err := os.WriteFile(path, []byte(data), 0600); err != nil {
-					t.Fatal(err)
-				}
-			}
-			write(filepath.Join(dir, "personad-linux-arm64"), "retained unlabelled")
-			write(filepath.Join(dir, "personad-windows-amd64"), "retained labelled")
-			write(filepath.Join(dir, "personad-windows-amd64.version"), "explicit-old-version\n")
-			write(filepath.Join(staged, "personad-linux-amd64"), "saved package")
-			if broken {
-				write(filepath.Join(dir, "personad-linux-arm64.version"), "")
-			}
-			err := h.upd.updateNodes(update.Pending{Nodes: staged, FromVersion: "before-rollback", Development: &update.DevelopmentCandidate{BackupID: "snapshot-fixture"}})
-			if broken {
-				if err == nil {
-					t.Fatal("accepted an unknown retained version")
-				}
-				if _, err := os.Stat(filepath.Join(staged, "personad-linux-amd64")); err != nil {
-					t.Fatal("lost staging", err)
-				}
-				return
-			}
-			if err != nil {
-				t.Fatal(err)
-			}
-			for name, want := range map[string]string{
-				"personad-linux-arm64":           "retained unlabelled",
-				"personad-linux-arm64.version":   "before-rollback\n",
-				"personad-windows-amd64":         "retained labelled",
-				"personad-windows-amd64.version": "explicit-old-version\n",
-				"personad-linux-amd64":           "saved package",
-			} {
-				if got, err := os.ReadFile(filepath.Join(dir, name)); err != nil || string(got) != want {
-					t.Fatal(name, string(got), err)
-				}
+			if u.View().State != "updated" {
+				t.Fatal(u.View().State)
 			}
 		})
 	}
@@ -1199,20 +1248,20 @@ func TestDevelopmentRequiresExternalHooksForExtrasAndOtherLocalManagers(t *testi
 		h.cfg.Update.Development = &update.DevelopmentConfig{
 			Backup: update.DevelopmentBackupConfig{ExtraDatabases: []string{"postgres://localhost/extra"}},
 		}
-		if u.developmentAvailable() {
+		if u.DevelopmentAvailable() {
 			t.Fatal("built-in mode accepted extra_databases without external hooks")
 		}
-		v := u.viewIn(i18n.En)
+		v := u.ViewIn(i18n.En)
 		if v.Development.Configured || v.Development.BuiltinQuiesce || !strings.Contains(v.Development.Why, "extra databases") {
 			t.Fatalf("development view did not explain extra_databases requirement: %+v", v.Development)
 		}
-		if _, err := u.quiesceDevelopmentWriters(context.Background(), h.cfg.Update.Development.Backup); err == nil {
+		if _, err := u.QuiesceDevelopmentWriters(context.Background(), h.cfg.Update.Development.Backup); err == nil {
 			t.Fatal("quiesceDevelopmentWriters accepted extra_databases without hooks")
 		}
 		withHooks := hooks
 		withHooks.ExtraDatabases = []string{"postgres://localhost/extra"}
 		h.cfg.Update.Development.Backup = withHooks
-		if !u.developmentAvailable() {
+		if !u.DevelopmentAvailable() {
 			t.Fatal("extra_databases with external hooks was refused")
 		}
 		if v, _ := getUpdate(t, u); !v.Development.Configured || v.Development.BuiltinQuiesce {
@@ -1226,17 +1275,17 @@ func TestDevelopmentRequiresExternalHooksForExtrasAndOtherLocalManagers(t *testi
 		h.cfg.Update.Development = &update.DevelopmentConfig{
 			Backup: update.DevelopmentBackupConfig{ExtraRoots: []string{"/srv/extra"}},
 		}
-		if u.developmentAvailable() {
+		if u.DevelopmentAvailable() {
 			t.Fatal("built-in mode accepted extra_roots without external hooks")
 		}
-		v := u.viewIn(i18n.En)
+		v := u.ViewIn(i18n.En)
 		if v.Development.Configured || v.Development.BuiltinQuiesce || !strings.Contains(v.Development.Why, "extra roots") {
 			t.Fatalf("development view did not explain extra_roots requirement: %+v", v.Development)
 		}
 		withHooks := hooks
 		withHooks.ExtraRoots = []string{"/srv/extra"}
 		h.cfg.Update.Development.Backup = withHooks
-		if !u.developmentAvailable() {
+		if !u.DevelopmentAvailable() {
 			t.Fatal("extra_roots with external hooks was refused")
 		}
 	})
@@ -1263,7 +1312,7 @@ func TestDevelopmentRequiresExternalHooksForExtrasAndOtherLocalManagers(t *testi
 		if err := os.Symlink(filepath.Join(h.cfg.dir, "managers", "README.txt"), filepath.Join(h.cfg.dir, "managers", "readme-link")); err != nil {
 			t.Fatal(err)
 		}
-		if !u.developmentAvailable() {
+		if !u.DevelopmentAvailable() {
 			t.Fatal("built-in assistant manager.json or stray files under managers/ blocked built-in quiesce")
 		}
 
@@ -1275,19 +1324,19 @@ func TestDevelopmentRequiresExternalHooksForExtrasAndOtherLocalManagers(t *testi
 		if err := os.WriteFile(filepath.Join(otherDir, "manager.json"), []byte(`{"database_url":"postgres://localhost/other"}`), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		if u.developmentAvailable() {
+		if u.DevelopmentAvailable() {
 			t.Fatal("built-in mode accepted another local manager without external hooks")
 		}
-		v := u.viewIn(i18n.En)
+		v := u.ViewIn(i18n.En)
 		if v.Development.Configured || v.Development.BuiltinQuiesce || !strings.Contains(v.Development.Why, "local manager") {
 			t.Fatalf("development view did not explain local manager requirement: %+v", v.Development)
 		}
-		if _, err := u.quiesceDevelopmentWriters(context.Background(), update.DevelopmentBackupConfig{Builtin: true}); err == nil {
+		if _, err := u.QuiesceDevelopmentWriters(context.Background(), update.DevelopmentBackupConfig{Builtin: true}); err == nil {
 			t.Fatal("quiesceDevelopmentWriters accepted another local manager in built-in mode")
 		}
 		// Configuring external hooks restores availability.
 		h.cfg.Update.Development = &update.DevelopmentConfig{Backup: hooks}
-		if !u.developmentAvailable() {
+		if !u.DevelopmentAvailable() {
 			t.Fatal("another local manager with external hooks was refused")
 		}
 		if v, _ := getUpdate(t, u); !v.Development.Configured || v.Development.BuiltinQuiesce {
@@ -1307,11 +1356,11 @@ func TestDevelopmentBackupSettingsRefusedWhileActiveOrFolderChanged(t *testing.T
 				u := h.upd
 				switch mode {
 				case "running":
-					u.running = true
+					u.Running = true
 				case "checking":
-					u.checking = true
+					u.Checking = true
 				case "unconfirmed":
-					u.confirmed = false
+					u.Confirmed.Store(false)
 				}
 				candidate := filepath.Join(t.TempDir(), "should-not-be-created")
 				if w := nodePolicyRequest(t, u, http.MethodPut, fmt.Sprintf(`{"development_backup_directory":%q}`, candidate)); w.Code != http.StatusConflict {
@@ -1323,7 +1372,7 @@ func TestDevelopmentBackupSettingsRefusedWhileActiveOrFolderChanged(t *testing.T
 				if w := nodePolicyRequest(t, u, http.MethodPut, `{"development_backup_retain":9}`); w.Code != http.StatusConflict {
 					t.Fatalf("retain change during %s -> %d: %s", mode, w.Code, w.Body.String())
 				}
-				if v, _ := getUpdate(t, u); v.Development.BackupRetain != developmentBackupRetainDefault {
+				if v, _ := getUpdate(t, u); v.Development.BackupRetain != updateprogram.DevelopmentBackupRetainDefault {
 					t.Fatalf("retain changed during %s: %d", mode, v.Development.BackupRetain)
 				}
 			})
@@ -1337,28 +1386,28 @@ func TestDevelopmentBackupSettingsRefusedWhileActiveOrFolderChanged(t *testing.T
 				initial := filepath.Join(t.TempDir(), "initial")
 				next := filepath.Join(t.TempDir(), "next")
 				other := filepath.Join(t.TempDir(), "other")
-				u.mu.Lock()
-				u.settings.DevelopmentBackupDirectory = &initial
-				u.loaded = true
-				u.mu.Unlock()
-				u.testAfterBackupRecoveryCheck = func() {
-					u.mu.Lock()
+				u.Mu.Lock()
+				u.Settings.DevelopmentBackupDirectory = &initial
+				u.Loaded = true
+				u.Mu.Unlock()
+				u.TestAfterBackupRecoveryCheck = func() {
+					u.Mu.Lock()
 					if race == "folder-changed" {
-						u.settings.DevelopmentBackupDirectory = &other
+						u.Settings.DevelopmentBackupDirectory = &other
 					} else {
-						u.running = true
+						u.Running = true
 					}
-					u.mu.Unlock()
+					u.Mu.Unlock()
 				}
 				if w := nodePolicyRequest(t, u, http.MethodPut, fmt.Sprintf(`{"development_backup_directory":%q}`, next)); w.Code != http.StatusConflict {
 					t.Fatalf("race %s was not refused -> %d: %s", race, w.Code, w.Body.String())
 				}
-				u.mu.Lock()
+				u.Mu.Lock()
 				got := ""
-				if u.settings.DevelopmentBackupDirectory != nil {
-					got = *u.settings.DevelopmentBackupDirectory
+				if u.Settings.DevelopmentBackupDirectory != nil {
+					got = *u.Settings.DevelopmentBackupDirectory
 				}
-				u.mu.Unlock()
+				u.Mu.Unlock()
 				want := initial
 				if race == "folder-changed" {
 					want = other
@@ -1378,35 +1427,35 @@ func TestDevelopmentBackupSettingsRefusedWhileActiveOrFolderChanged(t *testing.T
 				next := filepath.Join(t.TempDir(), "next")
 				other := filepath.Join(t.TempDir(), "other")
 				receipt := &update.DevelopmentBackup{ID: "keep-receipt"}
-				u.mu.Lock()
-				u.settings.Source = "web-dev"
-				u.settings.DevelopmentAuto = true
-				u.settings.DevelopmentBackup = receipt
-				u.settings.DevelopmentBackupDirectory = &initial
-				u.loaded = true
-				u.mu.Unlock()
-				u.testAfterBackupRecoveryCheck = func() {
-					u.mu.Lock()
+				u.Mu.Lock()
+				u.Settings.Source = "web-dev"
+				u.Settings.DevelopmentAuto = true
+				u.Settings.DevelopmentBackup = receipt
+				u.Settings.DevelopmentBackupDirectory = &initial
+				u.Loaded = true
+				u.Mu.Unlock()
+				u.TestAfterBackupRecoveryCheck = func() {
+					u.Mu.Lock()
 					if race == "folder-changed" {
-						u.settings.DevelopmentBackupDirectory = &other
+						u.Settings.DevelopmentBackupDirectory = &other
 					} else {
-						u.running = true
+						u.Running = true
 					}
-					u.mu.Unlock()
+					u.Mu.Unlock()
 				}
 				body := fmt.Sprintf(`{"source":"release","development_backup_directory":%q}`, next)
 				if w := nodePolicyRequest(t, u, http.MethodPut, body); w.Code != http.StatusConflict {
 					t.Fatalf("combined race %s was not refused -> %d: %s", race, w.Code, w.Body.String())
 				}
-				u.mu.Lock()
-				gotSource := u.settings.Source
-				gotDevAuto := u.settings.DevelopmentAuto
-				gotBackup := u.settings.DevelopmentBackup
+				u.Mu.Lock()
+				gotSource := u.Settings.Source
+				gotDevAuto := u.Settings.DevelopmentAuto
+				gotBackup := u.Settings.DevelopmentBackup
 				gotDir := ""
-				if u.settings.DevelopmentBackupDirectory != nil {
-					gotDir = *u.settings.DevelopmentBackupDirectory
+				if u.Settings.DevelopmentBackupDirectory != nil {
+					gotDir = *u.Settings.DevelopmentBackupDirectory
 				}
-				u.mu.Unlock()
+				u.Mu.Unlock()
 				wantDir := initial
 				if race == "folder-changed" {
 					wantDir = other
@@ -1428,35 +1477,35 @@ func TestDevelopmentBackupSettingsRefusedWhileActiveOrFolderChanged(t *testing.T
 					t.Fatal(err)
 				}
 				next := filepath.Join(t.TempDir(), "next")
-				u.mu.Lock()
-				u.settings.DevelopmentBackupDirectory = &initial
-				u.loaded = true
-				u.mu.Unlock()
-				u.testAfterBackupRecoveryCheck = func() {
+				u.Mu.Lock()
+				u.Settings.DevelopmentBackupDirectory = &initial
+				u.Loaded = true
+				u.Mu.Unlock()
+				u.TestAfterBackupRecoveryCheck = func() {
 					switch race {
 					case "update-failed-with-incomplete-marker":
-						u.mu.Lock()
-						u.running = true
-						u.opGen++
-						u.mu.Unlock()
+						u.Mu.Lock()
+						u.Running = true
+						u.OpGen++
+						u.Mu.Unlock()
 						if err := os.Mkdir(filepath.Join(initial, ".incomplete-aba"), 0o700); err != nil {
 							t.Fatal(err)
 						}
-						u.mu.Lock()
-						u.running = false
-						u.checking = false
-						u.mu.Unlock()
+						u.Mu.Lock()
+						u.Running = false
+						u.Checking = false
+						u.Mu.Unlock()
 					case "incomplete-marker-without-active-flag":
 						if err := os.Mkdir(filepath.Join(initial, ".incomplete-late"), 0o700); err != nil {
 							t.Fatal(err)
 						}
 					case "update-ran-and-finished":
-						u.mu.Lock()
-						u.running = true
-						u.opGen++
-						u.running = false
-						u.checking = false
-						u.mu.Unlock()
+						u.Mu.Lock()
+						u.Running = true
+						u.OpGen++
+						u.Running = false
+						u.Checking = false
+						u.Mu.Unlock()
 					}
 				}
 				w := nodePolicyRequest(t, u, http.MethodPut, fmt.Sprintf(`{"development_backup_directory":%q}`, next))
@@ -1466,12 +1515,12 @@ func TestDevelopmentBackupSettingsRefusedWhileActiveOrFolderChanged(t *testing.T
 				if race != "update-ran-and-finished" && !strings.Contains(w.Body.String(), "incomplete") {
 					t.Fatalf("ABA race %s body = %s, want incomplete recovery refusal", race, w.Body.String())
 				}
-				u.mu.Lock()
+				u.Mu.Lock()
 				got := ""
-				if u.settings.DevelopmentBackupDirectory != nil {
-					got = *u.settings.DevelopmentBackupDirectory
+				if u.Settings.DevelopmentBackupDirectory != nil {
+					got = *u.Settings.DevelopmentBackupDirectory
 				}
-				u.mu.Unlock()
+				u.Mu.Unlock()
 				if got != initial {
 					t.Fatalf("saved directory after %s = %q, want %q", race, got, initial)
 				}
@@ -1501,11 +1550,11 @@ func TestDevelopmentBackupPathRoundTripWithHelper(t *testing.T) {
 	if w := nodePolicyRequest(t, u, http.MethodPut, fmt.Sprintf(`{"development_backup_directory":%q}`, good)); w.Code != http.StatusOK {
 		t.Fatalf("valid path refused: %d %s", w.Code, w.Body.String())
 	}
-	u.mu.Lock()
-	u.settings.Source = "web-dev"
-	u.mu.Unlock()
-	u.devRun = update.DevelopmentRequest
-	versions, err := u.developmentBackups(context.Background())
+	u.Mu.Lock()
+	u.Settings.Source = "web-dev"
+	u.Mu.Unlock()
+	u.DevRun = update.DevelopmentRequest
+	versions, err := u.DevelopmentBackups(context.Background())
 	if err != nil {
 		t.Fatalf("webdev.py backups failed for API-saved directory %q: %v", good, err)
 	}
@@ -1568,9 +1617,9 @@ func TestDevelopmentRecommendedDirectoryMatchesThroughSymlink(t *testing.T) {
 
 	// hub.json pointing to the unresolved symlinked recommended path still
 	// reports BackupDirectoryIsDefault=true when Web override is unset.
-	u.mu.Lock()
-	u.settings.DevelopmentBackupDirectory = nil
-	u.mu.Unlock()
+	u.Mu.Lock()
+	u.Settings.DevelopmentBackupDirectory = nil
+	u.Mu.Unlock()
 	h.cfg.Update.Development = &update.DevelopmentConfig{
 		Backup: update.DevelopmentBackupConfig{Directory: filepath.Join(linkHome, "update", "development-backups")},
 	}

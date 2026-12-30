@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node/agysubagent"
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -37,25 +38,7 @@ func parseAgyConversation(id, conv string) (string, bool) {
 
 // runtimeAgyConversations reads the agy_conversation of each session in a runtime.sessions push: session → conversation.
 func runtimeAgyConversations(params json.RawMessage) map[string]string {
-	var p struct {
-		Sessions []struct {
-			SessionID       string `json:"session_id"`
-			AgyConversation string `json:"agy_conversation"`
-		} `json:"sessions"`
-	}
-	if json.Unmarshal(params, &p) != nil {
-		return nil
-	}
-	var out map[string]string
-	for _, s := range p.Sessions {
-		if conv, ok := parseAgyConversation(s.SessionID, s.AgyConversation); ok {
-			if out == nil {
-				out = map[string]string{}
-			}
-			out[s.SessionID] = conv
-		}
-	}
-	return out
+	return runtimeextras.AgyConversations(params, parseAgyConversation)
 }
 
 // setAgyConversations replaces the Antigravity conversations this runtime's sessions are (nil: none).
@@ -134,7 +117,7 @@ func (n *Node) agyCompanionRowDriving(s *proto.Session, owner *runtimeConn, sour
 
 // agyClaimedByRuntime reports whether a local Antigravity companion row should be suppressed in favor of a local
 // runtime session claiming its conversation through agy_conversation.
-func (n *Node) agyClaimedByRuntime(s *proto.Session, claims map[string]agyClaim, companion map[string]agyCompanionRow, pass *codexListPass) bool {
+func (n *Node) agyClaimedByRuntime(s *proto.Session, claims map[string]agyClaim, companion map[string]agyCompanionRow, pass *listRound) bool {
 	if len(claims) == 0 || s == nil || s.PaneID != "" || s.Assistant || s.SourceKind != proto.SourceRuntime || s.SourceInstanceID != agyRuntimeID {
 		return false
 	}

@@ -98,16 +98,40 @@ fun effectiveTodoView(todo: Todo, view: TodoSummary, nowMs: Long): TodoSummary? 
     if (nowMs < boundary) return view
     val nowIso = Instant.ofEpochMilli(nowMs).toString()
     return when {
-        view.section == TodoListSection.NeedsYou && view.reason == TodoReason.FailedStart ->
-            view.copy(
-                phase = TodoPhase.Todo,
-                section = TodoListSection.Todo,
-                reason = TodoReason.Rest,
-                line = null,
-                asks = null,
-                inactive = view.since ?: todo.doneAt ?: nowIso,
-                nextChangeAt = null,
-            )
+        view.section == TodoListSection.NeedsYou && view.reason == TodoReason.FailedStart -> {
+            val asks = view.asks.orEmpty()
+            val isStepRollup = !view.line?.args?.get(TodoLineArg.STEP).isNullOrBlank() ||
+                (view.steps?.total ?: 0) > 0 ||
+                asks.any { it.id.startsWith("step:") }
+            if (isStepRollup || asks.count { it.kind == "retry" } > 1) {
+                null
+            } else {
+                val remainingAsks = asks.filterNot { it.kind == "retry" }
+                if (remainingAsks.isNotEmpty()) {
+                    val nextReason = when {
+                        remainingAsks.any { it.kind == "decision" } -> TodoReason.OwnerDecides
+                        else -> TodoReason.AgentAsks
+                    }
+                    view.copy(
+                        phase = TodoPhase.NeedsYou,
+                        section = TodoListSection.NeedsYou,
+                        reason = nextReason,
+                        asks = remainingAsks,
+                        nextChangeAt = null,
+                    )
+                } else {
+                    view.copy(
+                        phase = TodoPhase.Todo,
+                        section = TodoListSection.Todo,
+                        reason = TodoReason.Rest,
+                        line = null,
+                        asks = null,
+                        inactive = view.since ?: todo.doneAt ?: nowIso,
+                        nextChangeAt = null,
+                    )
+                }
+            }
+        }
         view.section == TodoListSection.Working &&
             view.reason == TodoReason.PersonaWorking &&
             view.line?.key == TodoLineKey.FailedStart.raw ->
@@ -191,7 +215,7 @@ fun Todo.isSupervisorHandlingView(
     if (view == null || view.section != TodoListSection.Working || view.reason != TodoReason.PersonaWorking) {
         return false
     }
-    if (view.line?.key == TodoLineKey.FailedStart.raw || !startError.isNullOrEmpty()) return true
+    if (view.line?.key == TodoLineKey.FailedStart.raw || failedToStart(lookup)) return true
     return currentAgents.any { agent ->
         if (!agent.startError.isNullOrEmpty()) return@any false
         val owner = cardOwner(agent.key, pendingCards)
@@ -204,7 +228,7 @@ fun Todo.isSupervisorHandlingView(
 /** True when an open to-do awaits Start on a cross-conversation open [TaskPlan] or server `StepsProposed`. */
 fun Todo.hasOpenPendingPlan(plans: Collection<TaskPlan>, view: TodoSummary?): Boolean {
     if (view?.reason == TodoReason.StepsProposed) return true
-    if (isDone || isCancelled) return false
+    if (isClosedForHistory() || isCancelled) return false
     val linkedPlanId = planId?.takeIf(String::isNotBlank)
     return plans.any { plan ->
         if (!plan.isPendingStart) return@any false
@@ -390,7 +414,7 @@ fun projectTodos(
             byView = false,
             view = null,
             rank = Int.MAX_VALUE,
-            closed = !lead.checksAsOpen(leadTriage),
+            closed = !lead.checksAsOpen(leadTriage, lookup),
             inactive = inactive,
             canWait = false,
             seen = !lead.showsJustFinished(leadTriage, now),
@@ -533,7 +557,7 @@ fun hiddenNeedsYou(
     now: Long,
     restored: Map<String, Long> = emptyMap(),
     zone: ZoneId = ZoneId.systemDefault(),
-    superseded: Set<String> = supersededFailedStarts(todos),
+    superseded: Set<String> = supersededFailedStarts(todos, lookup),
     pendingCards: Map<SessionKey, List<Interaction>> = emptyMap(),
     features: Set<String>? = null,
 ): Int {

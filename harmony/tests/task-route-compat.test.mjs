@@ -142,11 +142,22 @@ test('legacyPathForTaskPath reverses the migrated twins with query preservation 
   // Handoff plural twin: GET stays plural, POST reverses to singular.
   assert.equal(legacyPathForTaskPath('/api/v1/tasks/todo-1/handoffs', 'GET'), '/api/v1/todos/todo-1/handoffs');
   assert.equal(legacyPathForTaskPath('/api/v1/tasks/todo-1/handoffs', 'POST'), '/api/v1/todos/todo-1/handoff');
-  // Bare item writes reverse for the Widget toggle; bare GET does not (envelope differs).
+  // Bare item writes reverse for the Widget toggle; bare GET detail now also reverses for the N-1
+  // Hub/Manager fallback (#38498 MA P2 #7) because every detail consumer decodes {task}/{todo}.
   assert.equal(legacyPathForTaskPath('/api/v1/tasks/todo-1?manager=w', 'PATCH'), '/api/v1/todos/todo-1?manager=w');
-  assert.equal(legacyPathForTaskPath('/api/v1/tasks/todo-1', 'GET'), undefined);
-  // No twin for unmapped tails or the collection list.
-  assert.equal(legacyPathForTaskPath('/api/v1/tasks', 'GET'), undefined);
+  assert.equal(legacyPathForTaskPath('/api/v1/tasks/todo-1', 'GET'), '/api/v1/todos/todo-1');
+  assert.equal(legacyPathForTaskPath('/api/v1/tasks/todo-1?manager=w', 'GET'), '/api/v1/todos/todo-1?manager=w');
+  assert.equal(legacyPathForTaskPath('/api/v1/tasks/todo-1', 'HEAD'), '/api/v1/todos/todo-1');
+  // H1: the bare collection GET moved to /tasks as primary and may strict-fallback to the wide
+  // /todos ledger on an N-1 Hub. Collection POST create takes the same pre-handler absence retry
+  // for unknown-capability workspace creates; business refusals never map.
+  assert.equal(legacyPathForTaskPath('/api/v1/tasks', 'GET'), '/api/v1/todos');
+  assert.equal(legacyPathForTaskPath('/api/v1/tasks?manager=w', 'GET'), '/api/v1/todos?manager=w');
+  assert.equal(legacyPathForTaskPath('/api/v1/tasks', 'POST'), '/api/v1/todos');
+  // Personal module collection/item reverse to the legacy wide routes for the N-1 absence retry.
+  assert.equal(legacyPathForTaskPath('/api/v1/modules/personal-todos/items', 'POST'), '/api/v1/todos');
+  assert.equal(legacyPathForTaskPath('/api/v1/modules/personal-todos/items/p-1?manager=w', 'PATCH'), '/api/v1/todos/p-1?manager=w');
+  // No twin for unmapped tails.
   assert.equal(legacyPathForTaskPath('/api/v1/tasks/todo-1/decisions/groups', 'GET'), undefined);
   assert.equal(legacyPathForTaskPath('/api/v1/tasks/todo-1/criteria/review', 'POST'), undefined);
 });
@@ -230,4 +241,18 @@ test('canonicalMutationPath folds a redundant scope manager query onto legacy no
     canonicalMutationPath('/api/v1/tasks/t1/retry?manager=work', 'POST', 'work'),
     '/api/v1/tasks/t1/retry'
   );
+});
+
+test('scoped legacy history keeps board metadata and skips repeated open rows', async () => {
+  const { readLegacyTodoPages } = await import('../entry/src/main/ets/models/TaskRouteCompat.ets');
+  const paths = [];
+  const result = await readLegacyTodoPages('/api/v1/todos?manager=w', async path => {
+    paths.push(path);
+    return paths.length === 1 ? { todos: [{id:'a'}], board:{total:2}, closed_next_cursor:'x+' } :
+      { todos: [{id:'a'}, {id:'b'}], has_more:false };
+  }, true);
+  assert.deepEqual(paths, ['/api/v1/todos?manager=w&closed_limit=20','/api/v1/todos?manager=w&limit=200&cursor=x%2B']);
+  assert.deepEqual(result.rows.map(row => row.id), ['a','b']);
+  assert.equal(result.pages[0].board.total, 2);
+  await assert.rejects(readLegacyTodoPages('/api/v1/todos', async () => ({todos: [], next_cursor:'again'})));
 });

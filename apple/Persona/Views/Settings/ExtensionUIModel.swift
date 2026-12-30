@@ -1,6 +1,7 @@
 import Foundation
 import Observation
 import PersonaWire
+import PersonaExtensionWire
 
 // A plugin's declarative UI (docs/extensions/extensions.md「Declarative UI」): the plugin sends a View made of a few fixed kinds of items, the
 // app draws them with its own design system (ExtensionViewRenderer) and sends the buttons back. Nothing of the plugin
@@ -10,12 +11,12 @@ import PersonaWire
 // schema/extension/view.schema.json); what follows is how the app reads them.
 
 nonisolated extension ExtensionUIPlace: Identifiable {
-    /// The extension that draws it: `extension` under /api/v1/extensions, `plugin` under the old path (#1844).
-    var owner: String { self.extension?.isEmpty == false ? self.extension! : (plugin ?? "") }
+    /// The extension that draws it: `extension` in `/api/v1/extensions` responses.
+    var owner: String { self.extension ?? "" }
     /// Stable identity for lists containing slots from more than one extension.
     var scopedID: String { owner + "/" + id }
     /// The extension's name (its entries say whose they are).
-    var ownerName: String? { extensionName?.isEmpty == false ? extensionName : pluginName }
+    var ownerName: String? { extensionName }
 
     /// The slots this app draws (anything else from a newer hub is ignored). `extension_page` is UI version 3's name for
     /// `plugin_page` (docs/extensions/extensions.md「UI version 3」, compatibility).
@@ -270,18 +271,20 @@ extension APIClient {
         /// of them gets it, a pushed one (built with its hub's group) too; only those pages are sent it (`pluginUI`).
         var assistant: () -> String? = { AppModel.shared.persona.name }
         var pinnedGroup: String? = nil
+        var healthLoaded: () -> Bool = { false }
         var conversationOwner: (String?) -> ExtensionConversationOrigin.Owner? = { _ in nil }
         var openConversation: (SessionKey, String) -> Bool = { _, _ in false }
 
         static func live(group: String, app: AppModel = .shared) -> Deps {
             .init(api: { app.api(group) }, connection: { app.socket(group) }, pinnedGroup: group,
+                  healthLoaded: { app.link(group)?.loadsHealth == true },
                   conversationOwner: { app.extensionConversationOwner(group: group, manager: $0) },
                   openConversation: { app.openExtensionConversation($0, manager: $1) })
         }
 
         /// Resolve the active Hub per read. Only the slot catalogs use this dependency.
         static func active(app: AppModel) -> Deps {
-            .init(api: { app.api }, connection: { app.hub?.live })
+            .init(api: { app.api }, connection: { app.hub?.live }, healthLoaded: { app.loadsHealth })
         }
 
         /// A child keeps the same API and connection used to discover its contribution.
@@ -1128,6 +1131,9 @@ extension APIClient {
     }
 
     private func call(_ action: String?, values: [String: String]?) async throws -> ExtensionActionResult {
+        if plugin == HealthIntakeUI.id, action != nil, !deps.healthLoaded() {
+            throw APIError(status: 403, message: String(localized: "Health is switched off."))
+        }
         if let stream, stream.hasMountedNative || (action != nil && stream.supported != false) { throw ExtensionStreamJSON.Failure.version }
         guard let api = deps.api() else { throw APIError(status: 0, message: String(localized: "Not connected to the hub yet")) }
         let version = stream?.tree?.version

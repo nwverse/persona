@@ -1,4 +1,7 @@
 import SwiftUI
+#if os(iOS)
+import class TaskWorkspace.DirectionOKRStore
+#endif
 
 // The page of everything under one direction, first version (#11516, docs/design/DESIGN_SYSTEM.md 3.4 "A direction's
 // page"): its name, In Progress (the held tree's to-dos and their Agents, drawn as the sidebar draws them, live) and
@@ -233,6 +236,10 @@ enum DirectionPageLogic {
 /// Here waits for the read, and says so while it is out or when it fails, never as empty or as "no tasks".
 struct DirectionPage: View {
     @Environment(AppModel.self) private var model
+    #if os(iOS)
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.unifiedSidebar) private var unified
+    #endif
     /// Agents' chats go on this page's path, over it (`conversationAgentPush`).
     @Environment(\.pushInboxChat) private var pushChat
     let id: String
@@ -240,6 +247,10 @@ struct DirectionPage: View {
     @State private var shownTodo: TodoDetailRoute?
     @State private var openTasks: Set<String> = []
     @State private var openAgents: Set<String> = []
+    #if os(iOS)
+    @State private var okrStore = DirectionOKRStore()
+    @State private var selectedTodoID: String?
+    #endif
 
     init(id: String) {
         self.id = id
@@ -268,52 +279,22 @@ struct DirectionPage: View {
                     .accessibilityElement(children: .contain)
                     .accessibilityIdentifier(page.status == .failed ? "direction-page-unread" : "direction-page-reading")
             } else {
-                List {
-                    if page.read?.endedAt != nil {
-                        Section {
-                            Label(String(localized: "This has ended. You can look, but nothing here can be moved. [Direction Page]"),
-                                  systemImage: Theme.Icon.info)
-                                .font(Theme.Font.secondary).foregroundStyle(.secondary)
-                                .themedRow()
-                                .accessibilityIdentifier("direction-page-ended")
-                        }
-                    }
-                    if !tasks.isEmpty {
-                        Section {
-                            ForEach(tasks) { task in
-                                DirectionTaskRow(task: task, inset: 0, unfolded: openTasks.contains(task.id),
-                                                 toggle: { openTasks.formSymmetricDifference([task.id]) },
-                                                 open: { shownTodo = TodoDetailRoute(id: task.id) })
-                                    .themedRow()
-                                if openTasks.contains(task.id) {
-                                    ForEach(task.agentLines(opened: openAgents)) { line in
-                                        DirectionAgentRow(line: line, inset: 0, unfolded: openAgents.contains(line.id),
-                                                          toggle: { openAgents.formSymmetricDifference([line.id]) }) { key in
-                                            openTodoAgentChat(key, in: model, push: conversationAgentPush(pushChat))
-                                        }
-                                        .themedRow()
-                                    }
-                                }
-                            }
-                        } header: {
-                            HStack {
-                                Text("In Progress [Direction Page]")
-                                Spacer(minLength: Theme.Space.s)
-                                // The sidebar row's own words for the same tree (`DirectionCountsText`).
-                                if let direction { DirectionCountsLine(direction: direction) }
-                            }
-                            .accessibilityElement(children: .combine)
-                            .accessibilityIdentifier("direction-page-in-progress")
-                        }
-                    }
-                    DirectionAddedSection(page: page, direction: id, hasTasks: !tasks.isEmpty, inTree: direction != nil,
-                                          pushChat: pushChat)
+                #if os(iOS)
+                if horizontalSizeClass == .regular {
+                    regularSplitContent(direction: direction, tasks: tasks)
+                } else {
+                    directionList(direction: direction, tasks: tasks, regular: false)
                 }
-                .themedPage()
-                .accessibilityIdentifier("direction-page")
+                #else
+                directionList(direction: direction, tasks: tasks, regular: false)
+                #endif
             }
         }
+        #if os(iOS)
+        .pageTitle(horizontalSizeClass == .regular ? "" : DirectionPageTitle.of(id, read: page.read, in: model))
+        #else
         .pageTitle(DirectionPageTitle.of(id, read: page.read, in: model))
+        #endif
         // Pushed pages here keep the bar's inline title: a large one draws a second title over the first section.
         .navigationBarTitleDisplayMode(.inline)
         .sheet(item: $shownTodo) { r in
@@ -326,6 +307,178 @@ struct DirectionPage: View {
         // Unpinned while open (the tree push drops it) or pinned again: one read says which.
         .onChange(of: direction == nil) { page.refresh(model.api) }
     }
+
+    /// Unified direction list shared between compact / folded single-column mode and unfolded regular split master.
+    private func directionList(direction: DirectionTree.Direction?, tasks: [DirectionTree.TaskNode], regular: Bool) -> some View {
+        List {
+            if page.read?.endedAt != nil {
+                Section {
+                    Label(String(localized: "This has ended. You can look, but nothing here can be moved. [Direction Page]"),
+                          systemImage: Theme.Icon.info)
+                        .font(Theme.Font.secondary).foregroundStyle(.secondary)
+                        .themedRow()
+                        .accessibilityIdentifier("direction-page-ended")
+                }
+            }
+            #if os(iOS)
+            DirectionOKRPageSection(store: okrStore)
+            #endif
+            if !tasks.isEmpty {
+                Section {
+                    ForEach(tasks) { task in
+                        directionTaskRows(task, regular: regular)
+                    }
+                } header: {
+                    if regular {
+                        Text("In Progress [Direction Page]")
+                            .accessibilityIdentifier("direction-page-in-progress")
+                    } else {
+                        HStack {
+                            Text("In Progress [Direction Page]")
+                            Spacer(minLength: Theme.Space.s)
+                            // The sidebar row's own words for the same tree (`DirectionCountsText`).
+                            if let direction { DirectionCountsLine(direction: direction) }
+                        }
+                        .accessibilityElement(children: .combine)
+                        .accessibilityIdentifier("direction-page-in-progress")
+                    }
+                }
+            }
+            DirectionAddedSection(page: page, direction: id, hasTasks: !tasks.isEmpty, inTree: direction != nil,
+                                  pushChat: pushChat)
+        }
+        .themedPage()
+        .accessibilityIdentifier("direction-page")
+        #if os(iOS)
+        .modifier(DirectionOKRPageHost(directionID: id, store: okrStore))
+        #endif
+    }
+
+    @ViewBuilder
+    private func directionTaskRows(_ task: DirectionTree.TaskNode, regular: Bool) -> some View {
+        let isExpanded = openTasks.contains(task.id)
+        #if os(iOS)
+        if regular {
+            let primary = SidebarConversationTaskPresentation.primaryAgent(task) {
+                model.session(model.inHub($0.key(group: "")))
+            }
+            let primaryKey = primary.map { model.inHub($0.key(group: "")) }
+            let canUnfold = SidebarConversationTaskPresentation.hasMultipleEffectiveAgents(task)
+            DirectionTaskRow(
+                task: task,
+                inset: 0,
+                unfolded: isExpanded,
+                regularTreeStyle: true,
+                canUnfold: canUnfold,
+                selected: selectedTodoID == task.id,
+                toggle: { openTasks.formSymmetricDifference([task.id]) },
+                open: { selectedTodoID = task.id },
+                openSingleAgent: primaryKey.map { key in
+                    { openDirectionAgent(key, for: task, recordBackingTodo: true) }
+                }
+            )
+            .themedRow()
+            if canUnfold, isExpanded {
+                ForEach(SidebarConversationTaskPresentation.effectiveAgentLines(task, opened: openAgents)) { line in
+                    DirectionAgentRow(line: line, inset: 0, unfolded: openAgents.contains(line.id),
+                                      toggle: { openAgents.formSymmetricDifference([line.id]) }) { key in
+                        openDirectionAgent(key, for: task, recordBackingTodo: true)
+                    }
+                    .themedRow()
+                }
+            }
+        } else {
+            compactDirectionTaskRows(task, isExpanded: isExpanded)
+        }
+        #else
+        compactDirectionTaskRows(task, isExpanded: isExpanded)
+        #endif
+    }
+
+    @ViewBuilder
+    private func compactDirectionTaskRows(_ task: DirectionTree.TaskNode, isExpanded: Bool) -> some View {
+        DirectionTaskRow(task: task, inset: 0, unfolded: isExpanded,
+                         toggle: { openTasks.formSymmetricDifference([task.id]) },
+                         open: { shownTodo = TodoDetailRoute(id: task.id) })
+            .themedRow()
+        if isExpanded {
+            ForEach(task.agentLines(opened: openAgents)) { line in
+                DirectionAgentRow(line: line, inset: 0, unfolded: openAgents.contains(line.id),
+                                  toggle: { openAgents.formSymmetricDifference([line.id]) }) { key in
+                    openDirectionAgent(key, for: task, recordBackingTodo: false)
+                }
+                .themedRow()
+            }
+        }
+    }
+
+    private func openDirectionAgent(_ key: SessionKey, for task: DirectionTree.TaskNode, recordBackingTodo: Bool) {
+        #if os(iOS)
+        if recordBackingTodo {
+            unified?.activeDirectionID = id
+            unified?.chatBackingTodo = .init(key: key, todoID: task.id, title: task.displayTitle, directionID: id)
+        }
+        #endif
+        openTodoAgentChat(key, in: model, push: conversationAgentPush(pushChat))
+    }
+
+    #if os(iOS)
+    /// Regular-width expanded Duo / iPad: two-column master-detail aligned with Web `{ name: "todos", direction }`.
+    /// Left: In Progress to-dos (with `[☑] title [💬] state`) & Added Here filed sessions.
+    /// Right: Inline TodoDetailView (no `.sheet`), opening linked Agents directly in the full-width main canvas.
+    private func regularSplitContent(direction: DirectionTree.Direction?, tasks: [DirectionTree.TaskNode]) -> some View {
+        DuoMasterDetail(
+            selection: $selectedTodoID,
+            firstSelection: tasks.first?.id,
+            onDismissDetail: {
+                let ids = tasks.map(\.id)
+                if let current = selectedTodoID, let idx = ids.firstIndex(of: current) {
+                    let remaining = ids.filter { $0 != current }
+                    selectedTodoID = remaining.isEmpty ? nil : remaining[min(idx, remaining.count - 1)]
+                } else {
+                    selectedTodoID = nil
+                }
+            }
+        ) {
+            DuoMasterColumn(
+                title: DirectionPageTitle.of(id, read: page.read, in: model),
+                surfaceColor: Theme.groupedPage
+            ) {
+                if let direction {
+                    if let summary = DirectionTreeRegularPresentation.aggregateSummary(for: [direction]) {
+                        Text(summary)
+                            .font(Theme.Font.caption)
+                            .foregroundStyle(.secondary)
+                            .monospacedDigit()
+                            .lineLimit(1)
+                    }
+                    DirectionCountsLine(direction: direction)
+                }
+            } content: {
+                directionList(direction: direction, tasks: tasks, regular: true)
+            }
+        } detail: { todoID in
+            TodoDetailView(
+                todoID: todoID,
+                openDetail: { route in selectedTodoID = route.id },
+                onOpenAgent: { key in
+                    let title = tasks.first(where: { $0.id == todoID })?.displayTitle
+                        ?? TodoStore.shared.todo(id: todoID)?.title ?? ""
+                    unified?.activeDirectionID = id
+                    unified?.chatBackingTodo = .init(key: key, todoID: todoID, title: title, directionID: id)
+                    openTodoAgentChat(key, in: model, push: conversationAgentPush(pushChat))
+                }
+            )
+            .id(todoID)
+        } placeholder: {
+            SplitPlaceholder(
+                symbol: Theme.Icon.todo,
+                title: String(localized: "Select a to-do"),
+                message: String(localized: "Pick any to-do on the left to inspect its progress, decisions, and linked agents.")
+            )
+        }
+    }
+    #endif
 }
 
 /// The page's title: the direction's name as its sidebar row says it; from the read once it is no longer in the tree.
@@ -355,7 +508,9 @@ private struct DirectionAddedSection: View {
     var body: some View {
         let filings = DirectionFilings.shared
         let read = page.read
-        let rows = filings.rows(read?.sessions ?? [], in: direction, group: model.hub?.group ?? "", live: false)
+        let rows = filings.shows(model)
+            ? filings.rows(read?.sessions ?? [], in: direction, group: model.hub?.group ?? "", live: false)
+            : []
         let ended = read?.endedAt != nil
         let stale = page.status == .failed && read != nil
         if read == nil {
@@ -395,9 +550,9 @@ private struct DirectionAddedSection: View {
                 }
             } header: { header(rows.count, fold: true) }
         } else if !hasTasks && !ended && inTree {
-            // Read, and nothing is under it at all: what the page is for, and how something gets here.
+            // Read, and nothing is under it at all.
             EmptyStateView(symbol: Theme.Icon.list, title: String(localized: "Nothing Here Yet [Direction Page]"),
-                           message: String(localized: "Use Move To… on a chat or an Agent to add it here. [Direction Page]"))
+                           message: String(localized: "Tasks and sessions started from this conversation appear here. [Direction Page]"))
                 .frame(maxWidth: .infinity)
                 .listRowBackground(Color.clear)
                 .accessibilityElement(children: .contain)
@@ -482,7 +637,8 @@ private struct DirectionAddedRow: View {
         let title = DirectionPageLogic.title(row.session, session: session)
         let standing: DirectionPageLogic.Standing? = stale.map { .offline(since: $0) }
             ?? DirectionPageLogic.standing(row.session, live: session?.state)
-        let word = row.moving ? String(localized: "Moving… [Move To]") : standing.map(DirectionPageLogic.words)
+        let choice = standing.map(DirectionPageLogic.words)
+        let word = row.moving ? String(localized: "Moving… [Move To]") : choice
         let source = row.session.addedByOwner ? String(localized: "Added by you [Filed Session]")
                                               : String(localized: "Opened from this chat [Filed Session]")
         Button { openTodoAgentChat(row.key, in: model, push: conversationAgentPush(pushChat)) } label: {
@@ -514,61 +670,11 @@ private struct DirectionAddedRow: View {
             .joined(separator: String(localized: ", ", comment: "Separator between the parts of a VoiceOver label")))
         .accessibilityAddTraits(.isButton)
         .accessibilityIdentifier("direction-page-filed")
-        .contextMenu {
-            if !ended {
-                MoveToMenu(key: row.key, title: title, state: session?.state ?? row.session.ownState ?? .unknown,
-                           from: direction)
-            }
-        }
     }
 
     private func standingText(_ word: String, _ standing: DirectionPageLogic.Standing?) -> some View {
         Text(word).font(Theme.Font.caption)
             .foregroundStyle(row.moving ? Color.secondary : DirectionPageLogic.tone(standing)).lineLimit(1)
-    }
-}
-
-/// Move To… in a session's long-press menu (#11516): the current directions by name in the tree's order, then On
-/// Its Own. Drawn only where `DirectionFilings.offers` offers it, read in this view's own body (P5). `from`: the
-/// direction the menu's row is drawn under, when it is one (the page).
-struct MoveToMenu: View {
-    @Environment(AppModel.self) private var model
-    let key: SessionKey
-    var title: String
-    var state: AgentState
-    var from: String? = nil
-
-    var body: some View {
-        let filings = DirectionFilings.shared
-        let choices = filings.offers(key, in: model)
-        if !choices.isEmpty {
-            MoveToChoices(choices: choices) { choice in
-                filings.move(key, title: title, state: state, to: choice, from: from ?? filings.placed(key))
-            }
-        }
-    }
-}
-
-/// The submenu itself, for a menu that already holds its choices (the Agent menus' facts).
-struct MoveToChoices: View {
-    static let agentTitle: LocalizedStringResource = "Move To"
-    static let onItsOwn: LocalizedStringResource = "On Its Own [Move To]"
-    let choices: [DirectionFilings.Choice]
-    var title: LocalizedStringResource = "Move To… [Move To]"
-    let pick: (DirectionFilings.Choice?) -> Void
-
-    var body: some View {
-        Menu {
-            ForEach(choices) { c in
-                Button { pick(c) } label: { Text(c.name).lineLimit(1) }
-            }
-            Divider()
-            Button { pick(nil) } label: { Text(Self.onItsOwn).lineLimit(1) }
-                .accessibilityIdentifier("move-to-own")
-        } label: {
-            Label(String(localized: title), systemImage: Theme.Icon.moveTo).lineLimit(1)
-        }
-        .accessibilityIdentifier("move-to")
     }
 }
 
@@ -590,15 +696,5 @@ struct DirectionPageMenuItem: View {
             }
             .accessibilityIdentifier("direction-default-permissions")
         }
-    }
-}
-
-/// The End Direction confirmation's words (#6214, #31269): expresses ending a direction (whether returning to Recent
-/// or converting to an ordinary pin). While the hub files sessions, adds one sentence saying what was filed under the
-/// direction stays.
-enum UnpinWords {
-    @MainActor static func message(_ base: String, model: AppModel) -> String {
-        guard DirectionFilings.shared.shows(model) else { return base }
-        return base + "\n" + String(localized: "What you added to it stays. [Move To]")
     }
 }

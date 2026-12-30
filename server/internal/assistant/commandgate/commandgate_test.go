@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/proto"
+	"pgregory.net/rapid"
 )
 
 // readTestPolicy reads assistant.command_gate from a manager.json the way the assistant's ReadPolicy does for these
@@ -285,6 +286,34 @@ func TestComponentSyncCustomRulesAndExecutablesFailClosed(t *testing.T) {
 	}
 }
 
+func TestComponentSyncReadOnlyCLIPrefixes(t *testing.T) {
+	host := &fakeGateHost{file: filepath.Join(t.TempDir(), "manager.json")}
+	write := func(raw string) {
+		t.Helper()
+		if err := os.WriteFile(host.file, []byte(raw), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(`{"assistant":{"command_gate":{"readonly_cli_prefixes":[["demo-cli","list"]]}}}`)
+	component := New(host)
+	for _, tc := range []struct {
+		raw         string
+		want        [][]string
+		sync        bool
+		invalidated int
+	}{
+		{`{"assistant":{"command_gate":{"readonly_cli_prefixes":[["opsctl","show"],["env"]]}}}`, [][]string{{"demo-cli", "list"}}, false, 0},
+		{`{"assistant":{"command_gate":{"readonly_cli_prefixes":[["demo-cli","show"]]}}}`, [][]string{{"demo-cli", "show"}}, true, 1},
+		{`{"assistant":{"command_gate":{"readonly_cli_prefixes":[]}}}`, nil, true, 2},
+	} {
+		write(tc.raw)
+		ok := component.Sync(t.Context(), true)
+		if ok != tc.sync || host.invalidated != tc.invalidated || !component.Policy().Equal(proto.CommandGatePolicy{ReadOnlyCLIPrefixes: tc.want}) {
+			t.Fatalf("syncing %s: synced=%v invalidations=%d policy=%+v", tc.raw, ok, host.invalidated, component.Policy())
+		}
+	}
+}
+
 func TestComponentSyncRetriesInvalidateLarkAfterTransientFailure(t *testing.T) {
 	writeAt := func(t *testing.T, file, raw string, mt time.Time) {
 		t.Helper()
@@ -479,6 +508,27 @@ func TestComponentSyncRetriesInvalidateLarkAfterTransientFailure(t *testing.T) {
 		}
 		if comp.Sync(ctx, false) || host.invalidated != 2 {
 			t.Fatalf("settled Sync after v2: invalidated=%d, want 2", host.invalidated)
+		}
+	})
+}
+
+func TestRapidReadOnlySelectorReload(t *testing.T) {
+	host := &fakeGateHost{file: filepath.Join(t.TempDir(), "manager.json")}
+	component := New(host)
+	rapid.Check(t, func(t *rapid.T) {
+		name := "DEPLOY_" + rapid.StringMatching(`[A-Z]{3,10}`).Draw(t, "name") + "_ENV"
+		rule := proto.ReadOnlyCLIRule{Prefix: []string{"deployctl", "status"}, AllowedEnv: []string{name}}
+		want := proto.CommandGatePolicy{ReadOnlyCLIRules: []proto.ReadOnlyCLIRule{rule}}
+		changed := !component.Policy().Equal(want)
+		for _, key := range []string{name, "LD_" + name} {
+			raw := `{"assistant":{"command_gate":{"readonly_cli_rules":[{"prefix":["deployctl","status"],"allowed_env":["` + key + `"]}]}}}`
+			if err := os.WriteFile(host.file, []byte(raw), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			synced := component.Sync(context.Background(), true)
+			if synced != (key == name && changed) || !component.Policy().Equal(want) {
+				t.Fatalf("selector %q synced=%v policy=%+v", key, synced, component.Policy())
+			}
 		}
 	})
 }

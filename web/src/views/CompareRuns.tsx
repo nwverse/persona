@@ -22,7 +22,7 @@ import { PHONE, useMedia } from "../lib/viewport";
 import { Button, cx, IconButton, Spinner, useNow } from "../ui/atoms";
 import { Icon } from "../ui/icons";
 import { StatusMark } from "../ui/StatusMark";
-import { Empty } from "./assistant/parts";
+import { Empty } from "./assistant/empty";
 import { t } from "../i18n";
 import {
   AGENTS_HISTORY_COMPARE_RUNS,

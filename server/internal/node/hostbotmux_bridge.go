@@ -2,19 +2,19 @@ package node
 
 import (
 	"context"
-	"io"
-	"os"
 	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
-	"github.com/nwverse/persona/server/internal/lazyre"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
+	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost"
 	"github.com/nwverse/persona/server/internal/node/engineport"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/tmux"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
 
@@ -42,8 +42,8 @@ var botmuxBin = func() string {
 	return ""
 }
 
-// newBotmux builds a BotMux host through the port. Tests replace it with a fake.
-var newBotmux = func(bin string, logf func(format string, args ...any)) host.Host {
+// newBotmux builds a BotMux host through the port.
+func newBotmux(bin string, logf func(format string, args ...any)) host.Host {
 	b, ok := botmuxServiceFor()
 	if !ok {
 		return nil
@@ -51,9 +51,8 @@ var newBotmux = func(bin string, logf func(format string, args ...any)) host.Hos
 	return b.OpenHost(bin, logf)
 }
 
-// botmuxOwnerRefusalKind and botmuxDaemonDown classify the module's typed delivery errors through the port. They are
-// package variables so node tests can substitute a classifier without importing the optional module.
-var botmuxOwnerRefusalKind = func(err error) (string, bool) {
+// botmuxOwnerRefusalKind and botmuxDaemonDown classify the module's typed delivery errors through the port.
+func botmuxOwnerRefusalKind(err error) (string, bool) {
 	b, ok := botmuxServiceFor()
 	if !ok {
 		return "", false
@@ -61,7 +60,7 @@ var botmuxOwnerRefusalKind = func(err error) (string, bool) {
 	return b.OwnerRefusalKind(err)
 }
 
-var botmuxDaemonDown = func(err error) (app, why string, ok bool) {
+func botmuxDaemonDown(err error) (app, why string, ok bool) {
 	b, ok := botmuxServiceFor()
 	if !ok {
 		return "", "", false
@@ -86,7 +85,7 @@ func nodeHostsFor(c proto.EngineChoice, botmux bool, logf func(format string, ar
 	hs := engineHostsFor(c, logf)
 	// tmux is not an engine to choose: it lists nothing and opens nothing. It is how a pane a Claude Code waits in is
 	// read and answered (#2562), so it is always there, next to whichever engine the machine chose.
-	hs = append(hs, newTmuxHost())
+	hs = append(hs, termhost.NewTmuxHost(tmux.Client{}))
 	if !botmux {
 		return hs
 	}
@@ -103,8 +102,7 @@ func nodeHostsFor(c proto.EngineChoice, botmux bool, logf func(format string, ar
 // setting). Until one of them, botmux is not a host, so a machine turned off never runs botmux at all, not even while
 // the node starts (and no list goes to the hub meanwhile: botmuxPending). Off, botmux is no host: no new `botmux
 // observe`, no `botmux dashboard current` (one observe under way finishes, its answer dropped), and its sessions are
-// out of the next list pushed, within a second; on, they come with the next refresh. A fallback never overrides the
-// hub's word.
+// out of the next list pushed, within a second; on, they come with the next refresh. The hub's word beats a fallback.
 func (n *Node) useBotmux(on, fallback bool) {
 	n.eng.mu.Lock()
 	if n.eng.botmux != nil && (fallback || *n.eng.botmux == on) {
@@ -133,16 +131,9 @@ func (n *Node) useBotmux(on, fallback bool) {
 	}
 	// Its sessions go now, not when the hosts next answer: a refresh nobody answers (herdr not running) keeps the
 	// agents as they were. A refresh still asking botmux drops its answer (refreshHosts), so they do not come back.
-	n.mu.Lock()
-	n.engEpoch++
-	delete(n.hostAgents, host.Botmux)
-	for id, a := range n.agents {
-		if host.ParsePane(a.PaneID).Kind == host.Botmux {
-			delete(n.agents, id)
-			delete(n.onAgentsList, id)
-		}
-	}
-	n.mu.Unlock()
+	resolved := n.resolveCodexRows(nil)
+	n.panes.RemoveBotmux(n.sweepingGrants(resolved))
+	n.outsideListGen.Add(1)
 }
 
 // botmuxPending: botmux is installed and the hub has not said yet whether its sessions are listed. No list goes to
@@ -202,7 +193,7 @@ func (n *Node) botmuxOwnerSuggestions(context.Context, struct{}) (proto.BotmuxOw
 // the head) the most recently written. A session whose rollout is not found (none yet, or a CODEX_HOME / TRAE_HOME of
 // its own that this node does not know) is not listed.
 func (n *Node) botmuxThreads(agents []host.Agent) map[string]string {
-	var out map[string]string
+	out := cursor.BotmuxThreads(agents)
 	for _, kind := range []string{"codex", traexAgent} {
 		cwds := map[string]bool{}
 		var mine []host.Agent
@@ -224,11 +215,11 @@ func (n *Node) botmuxThreads(agents []host.Agent) map[string]string {
 			at           time.Time
 		}
 		best := map[string]hit{} // botmux id → its newest rollout
-		var pass *codexListPass
+		var pass *rolloutRound
 		var deadline time.Time
 		if kind == "codex" && n.codices != nil {
-			pass = newCodexListPass()
-			pass.index = &n.codices.index
+			pass = newListRound().rollouts
+			pass.readHomesOf(n)
 			deadline = time.Now().Add(n.codexHomeListBudget())
 		}
 		for _, home := range homes {
@@ -237,7 +228,7 @@ func (n *Node) botmuxThreads(agents []host.Agent) map[string]string {
 				ok, absent, failure := n.codexHomeStatusWithFailure(home, deadline)
 				if !ok || absent {
 					if absent {
-						failure.reason = codexHomeAbsent
+						failure.reason = codexhome.ReasonAbsent
 					}
 					pass.markHomeUnavailable(home, failure)
 					continue
@@ -255,7 +246,7 @@ func (n *Node) botmuxThreads(agents []host.Agent) map[string]string {
 				if r.sub || r.cwd == "" || !cwds[filepath.Clean(r.cwd)] {
 					continue
 				}
-				for _, id := range botmuxIDsIn(r.path) {
+				for _, id := range transcript.BotmuxIDsIn(r.path) {
 					if h, ok := best[id]; !ok || r.mtime.After(h.at) {
 						best[id] = hit{home, r.id, r.mtime}
 					}
@@ -270,9 +261,6 @@ func (n *Node) botmuxThreads(agents []host.Agent) map[string]string {
 			id := h.thread
 			if kind == "codex" {
 				id = n.codexPublicID(h.home, id)
-			}
-			if out == nil {
-				out = map[string]string{}
 			}
 			out[a.PaneID] = id
 		}
@@ -294,64 +282,14 @@ func (n *Node) botmuxCodexHomes() []string {
 	return homes
 }
 
-// botmuxHeadMax: how much of a rollout's head is read for botmux's session id. The first line (session_meta, tens of
-// KB of instructions) comes before the first prompt, whose first block is the id.
-const botmuxHeadMax = 512 << 10
-
-// botmuxSessionRe is botmux's session block, as written or with JSON's escapes of < and >.
-var botmuxSessionRe = lazyre.New(`(?:<|\\u003c)session_id(?:>|\\u003e)([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})(?:<|\\u003c)/session_id(?:>|\\u003e)`)
-
-// botmuxHeads caches what each rollout's head says: read again only while the head is still being written.
-var botmuxHeads = struct {
-	sync.Mutex
-	byPath map[string]botmuxHead
-}{byPath: map[string]botmuxHead{}}
-
-type botmuxHead struct {
-	size int64
-	ids  []string
-}
-
-// botmuxIDsIn is the botmux session ids in a rollout's head.
-func botmuxIDsIn(path string) []string {
-	st, err := os.Stat(path)
-	if err != nil {
-		return nil
-	}
-	botmuxHeads.Lock()
-	h, ok := botmuxHeads.byPath[path]
-	botmuxHeads.Unlock()
-	// The first prompt, once written, is the head for good: no need to read a rollout that has its id again.
-	if ok && (len(h.ids) > 0 || h.size == st.Size() || h.size >= botmuxHeadMax) {
-		return h.ids
-	}
-	f, err := os.Open(path)
-	if err != nil {
-		return nil
-	}
-	head, _ := io.ReadAll(io.LimitReader(f, botmuxHeadMax))
-	f.Close()
-	h = botmuxHead{size: int64(len(head))}
-	for _, m := range botmuxSessionRe.FindAllSubmatch(head, -1) {
-		if id := strings.ToLower(string(m[1])); !slices.Contains(h.ids, id) {
-			h.ids = append(h.ids, id)
-		}
-	}
-	botmuxHeads.Lock()
-	botmuxHeads.byPath[path] = h
-	botmuxHeads.Unlock()
-	return h.ids
-}
-
 // botmuxSessionID identifies a BotMux transcript and reports whether its session can be refreshed.
 func (n *Node) botmuxSessionID(sessionID string) (id string, live bool) {
-	n.mu.Lock()
-	agent, listed := n.agents[sessionID]
+	v := n.panes.View()
+	agent, listed := v.AgentOK(sessionID)
 	pane := agent.PaneID
 	if !listed {
-		pane = n.lastPanes[sessionID]
+		pane = v.LastPane(sessionID)
 	}
-	n.mu.Unlock()
 	if ref := host.ParsePane(pane); ref.Kind == host.Botmux {
 		return ref.ID, listed && agent.AgentStatus != proto.StatusOffline
 	}

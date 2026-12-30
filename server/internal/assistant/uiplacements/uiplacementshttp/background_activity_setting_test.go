@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
+	"github.com/nwverse/persona/server/internal/assistant/uiplacements/uiplacementsadapt"
 	w "github.com/nwverse/persona/server/internal/assistantwire"
 )
 
@@ -231,15 +232,79 @@ func TestSettingSameValueToggleAfterOutOfBandCanonicalChangeConverges(t *testing
 	}
 }
 
-// A canonical bridge write failure after the layout row commits must surface from Apply rather than silently diverging.
+const bgSettingResetNarrowValue = `{"scope":"ios:compact","region_id":"core/message.process-blocks","id":"core/message.background-activity"}`
+
+// TestSettingBackgroundNarrowResetRestoreSyncsCanonical drives the persona_settings reset/restore path with a legacy
+// row whose fold leaf exists only at ios:compact=pinned. Reset clears that narrow override and must fold the canonical
+// bool; the reversible audit restore brings the narrow pre-image back and syncs the canonical bool to expanded again.
+// This is the setting.go syncBackgroundActivity counterpart of the HTTP narrow-undo regression.
+func TestSettingBackgroundNarrowResetRestoreSyncsCanonical(t *testing.T) {
+	ctx := t.Context()
+	f := newBackgroundSettingFixture(t)
+
+	// Seed a legacy narrow-only row grounded in the full public baseline (the same shape real client rows carry),
+	// then replace its overrides with the single ios:compact pinned leaf.
+	init, err := uiplacementsadapt.Initialize(uiplacementsadapt.Record{}, f.owner, "seed", publicRecommendation().Baseline)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var layout w.UIPlacementLayout
+	if err := json.Unmarshal(init.Stored, &layout); err != nil {
+		t.Fatal(err)
+	}
+	layout.Overrides = []w.UIPlacementBucket{{
+		Scope: "ios:compact", RegionID: messageProcessBlocks,
+		Entries: []w.UIPlacementEntry{{ID: messageBackgroundActivity, Visibility: pinned}},
+	}}
+	seeded, err := json.Marshal(layout)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.st.SetRaw(settingKey(f.owner), seeded)
+	if err := f.st.PutSetting(ctx, backgroundActivityProfileKey, json.RawMessage(`{"main_background_folded":false}`)); err != nil {
+		t.Fatal(err)
+	}
+	if f.folded(t) != false {
+		t.Fatal("seed canonical must be expanded (folded=false)")
+	}
+
+	// Reset the narrow leaf: the only moved scope is ios:compact, so the canonical bool folds to true.
+	reset, err := f.setting.Prepare(ctx, "reset", json.RawMessage(bgSettingResetNarrowValue))
+	if err != nil || reset == nil {
+		t.Fatalf("Prepare narrow reset: p=%v err=%v", reset, err)
+	}
+	if _, err := reset.Apply(ctx); err != nil {
+		t.Fatalf("Apply narrow reset: %v", err)
+	}
+	if f.folded(t) != true {
+		t.Fatalf("narrow reset must fold canonical to true, got folded=%v", f.folded(t))
+	}
+
+	// Restore the reversible pre-image through the same audit/PrepareRestore flow.
+	_, _, undo := reset.Audit()
+	restored, err := f.setting.PrepareRestore(ctx, undo)
+	if err != nil || restored == nil {
+		t.Fatalf("PrepareRestore narrow: p=%v err=%v", restored, err)
+	}
+	if _, err := restored.Apply(ctx); err != nil {
+		t.Fatalf("Apply narrow restore: %v", err)
+	}
+	if f.folded(t) != false {
+		t.Fatalf("narrow restore must expand canonical back to false, got folded=%v", f.folded(t))
+	}
+	if got := effectiveLeafFromGet(t, mustGet(t, f.setting, ctx)); got != string(pinned) {
+		t.Fatalf("Get after narrow restore = %q, want pinned", got)
+	}
+}
+
+// A profile commit failure inside the single CompareSettingsRevisions transaction must roll back the layout row as
+// well and propagate the error from Apply, leaving neither row partially written.
 func TestSettingBackgroundBridgeFailurePropagates(t *testing.T) {
 	ctx := t.Context()
-	st := &platformtest.MemStore{}
+	st := &failingFoldCommitStore{MemStore: &platformtest.MemStore{}, failProfile: true}
+	seedProfile(t, st.MemStore, `{"main_background_folded":true}`)
 	owner := w.UIPlacementOwnerRef{Kind: w.UIPlacementOwnerKindHubPublic, HubScope: "test-hub", ManagerID: "layouts"}
-	bridge := NewBackgroundActivityBridge(
-		func(context.Context) (bool, error) { return true, nil },
-		func(context.Context, bool) error { return errUnsupportedBackgroundVisibility },
-	)
+	bridge := NewStoreBackgroundActivityBridge(func() Store { return st }, func(context.Context) {})
 	setting := NewSetting("layouts", func(context.Context) w.Hello { return w.Hello{UIPlacementsOwner: owner} },
 		func() Store { return st }, func(context.Context, w.UIPlacementInvalidation) {}).
 		WithBackgroundActivityBridge(bridge)
@@ -247,7 +312,10 @@ func TestSettingBackgroundBridgeFailurePropagates(t *testing.T) {
 	if err != nil || p == nil {
 		t.Fatalf("Prepare: p=%v err=%v", p, err)
 	}
-	if _, err := p.Apply(ctx); err == nil || !strings.Contains(err.Error(), "background-activity") {
-		t.Fatalf("Apply bridge error = %v, want propagated background error", err)
+	if _, err := p.Apply(ctx); err == nil || !strings.Contains(err.Error(), errInjectedProfileCommit.Error()) {
+		t.Fatalf("Apply commit error = %v, want propagated profile commit error", err)
+	}
+	if _, exists := st.Raw(settingKey(owner)); exists {
+		t.Fatal("layout row was written despite profile commit failure")
 	}
 }

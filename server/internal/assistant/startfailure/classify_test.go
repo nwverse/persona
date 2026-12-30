@@ -38,6 +38,9 @@ func TestClassifyCodedStarts(t *testing.T) {
 		{proto.CodeLauncherKindMissing, KindRequestRejected(), ScopeRequest(), AttemptOnly(), CommandUnknown(), false},
 		{proto.CodeLauncherIncompatible, KindRequestRejected(), ScopeRequest(), AttemptOnly(), CommandUnknown(), false},
 		{"codex_takeover_busy", KindRequestRejected(), ScopeRequest(), AttemptOnly(), CommandUnknown(), false},
+		{"codex_writable_symlink", KindRequestRejected(), ScopeRequest(), AttemptOnly(), CommandUnknown(), false},
+		{proto.CodeCodexEffortTerminal, KindRequestRejected(), ScopeRequest(), AttemptOnly(), CommandUnknown(), false},
+		{"task_workspace_busy", KindRequestRejected(), ScopeRequest(), AttemptOnly(), CommandUnknown(), false},
 		{"bad_request", KindRequestRejected(), ScopeRequest(), AttemptOnly(), CommandUnknown(), false},
 		{proto.CodeCodexInvalidConfigModel, KindRequestRejected(), ScopeRequest(), AttemptOnly(), CommandUnknown(), false},
 		{devicewire.CodeDeadline, KindWaitTimeout(), ScopeTransport(), Transient(), CommandUnknown(), false},
@@ -109,6 +112,35 @@ func TestClassifyTerminalDiagnostics(t *testing.T) {
 	}
 }
 
+func TestClassifyCodexHooksReview(t *testing.T) {
+	newFact := func() Fact {
+		f := codedFact(proto.CodeAgentStartStalled, "", "")
+		f.kind, f.command = KindTerminalReview(), CommandCodex()
+		return f
+	}
+	err := &rpc.Error{Code: proto.CodeAgentStartStalled, Message: "Hooks need review", Data: json.RawMessage(`{"delivered":"none","reason":"hooks_review"}`)}
+	session := &proto.Session{StartErrorCode: proto.CodeAgentStartStalled, StartError: "Hooks need review", StartErrorArgs: map[string]string{"reason": "hooks_review"}}
+	for name, got := range map[string]Fact{
+		"rpc":     Classify(Observe(err, nil, "")),
+		"session": Classify(Observe(nil, session, "")),
+	} {
+		if want := newFact(); got != want {
+			t.Fatalf("%s: got %+v, want %+v", name, got, want)
+		}
+		if !got.RetainsStartSite() || KindString(got) != "terminal_review" {
+			t.Fatalf("%s lost terminal-only semantics: %+v kind=%s", name, got, KindString(got))
+		}
+	}
+	ordinary := Classify(Observe(&rpc.Error{Code: proto.CodeAgentStartStalled, Data: json.RawMessage(`{"reason":"timeout"}`)}, nil, ""))
+	if ordinary.Is(KindTerminalReview()) || !ordinary.Is(KindAgentStalled()) {
+		t.Fatalf("ordinary stalled start misclassified: %+v", ordinary)
+	}
+	generic := Classify(Observe(&rpc.Error{Code: proto.CodeAgentStartStalled, Data: json.RawMessage(`{"reason":"terminal_action_review","terminal_action":"review"}`)}, nil, ""))
+	if !generic.Is(KindTerminalReview()) || KindString(generic) != "terminal_review" {
+		t.Fatalf("generic terminal review was not classified: %+v", generic)
+	}
+}
+
 func TestClassifyTransport(t *testing.T) {
 	for _, tc := range []struct {
 		err  error
@@ -150,6 +182,13 @@ func TestClassifyWords(t *testing.T) {
 		{"invalid model", KindRequestRejected(), EvidenceLegacy()},
 		{assistantwire.ConfigDirClaudeOnly, KindRequestRejected(), EvidenceLegacy()},
 		{"Agents can only start with a Claude Code or Codex launcher", KindRequestRejected(), EvidenceLegacy()},
+		{"Error adding directories: Ignoring --add-dir (/repo/.git) because the effective permissions do not allow additional writable roots", KindRequestRejected(), EvidenceLegacy()},
+		{"Codex exited during startup\nIgnoring --add-dir (/401/.git) because the effective permissions do not allow additional writable roots", KindRequestRejected(), EvidenceLegacy()},
+		{"error: invalid value 'broken' for '--sandbox <SANDBOX_MODE>'", KindRequestRejected(), EvidenceLegacy()},
+		{"error: unexpected argument '--add-dir' found", KindCLIOutdated(), EvidenceHint()},
+		{"error: unexpected argument '--new-feature' found", KindCLIOutdated(), EvidenceHint()},
+		{"error: unexpected argument '--sandbox-experimental' found", KindCLIOutdated(), EvidenceHint()},
+		{"codex: command not found (worktree --add-dir)", KindLauncherMissing(), EvidenceHint()},
 		{"invalid launcher work", KindRequestRejected(), EvidenceLegacy()},
 		{"invalid session id 401", KindRequestRejected(), EvidenceLegacy()},
 		{"unknown permission mode bypass", KindRequestRejected(), EvidenceLegacy()},
@@ -238,6 +277,10 @@ func TestClassifyEvidenceOrder(t *testing.T) {
 		evidence EvidenceLevel
 	}{
 		{Observation{err: &taskworkspace.Problem{Code: "operation_unknown", Reason: "invalid API key"}}, KindWorkspaceUnknown(), EvidenceStructured()},
+		{Observation{err: &taskworkspace.Problem{Code: "workspace_drift", Reason: "invalid API key"}}, KindRequestRejected(), EvidenceStructured()},
+		{Observation{err: &taskworkspace.Problem{Code: "path_conflict", Reason: "HTTP 401"}}, KindRequestRejected(), EvidenceStructured()},
+		{Observation{err: &taskworkspace.Problem{Code: "inspection_failed", Reason: "HTTP 401"}}, KindUnknown(), EvidenceStructured()},
+		{Observation{err: &rpc.Error{Code: proto.CodeLauncherMissing, Message: "Error adding directories: Ignoring --add-dir"}}, KindLauncherMissing(), EvidenceStructured()},
 		{Observation{err: &taskworkspace.Problem{Code: "future_code", Reason: "HTTP 429"}}, KindUnknown(), EvidenceStructured()},
 		{Observation{session: &proto.Session{TurnErrorCode: proto.TurnErrorAuthFailed, TurnError: "invalid model"}}, KindAuth(), EvidenceStructured()},
 		{Observation{session: &proto.Session{TurnErrorCode: proto.TurnErrorUpstreamUnavailable, TurnError: "model not available"}}, KindUpstreamUnavailable(), EvidenceStructured()},

@@ -7,6 +7,7 @@ import { ResourceRow } from '../models/Wire';
 import { PhoneSearchIndex, PhoneChatMatch, localChatMatches, mergeChatMatches } from '../models/PhoneChatSearch';
 import { Colors } from '../design/Colors';
 import { Symbols } from '../design/Symbols';
+import { formatCount } from '../core/LocalePluralize';
 import { tr } from '../design/Strings';
 
 @ComponentV2
@@ -44,7 +45,7 @@ export struct PhoneConversationSearch {
       Row({space:this.assistantDrawer ? 8 : 5}) {
         SymbolGlyph($r('sys.symbol.magnifyingglass')).fontSize(this.assistantDrawer ? Tokens.interfaceFontVp(15,nativeEnvironment.fontScale) : '16vp').fontColor([Colors.secondary])
         TextInput({text:this.query,placeholder:tr(this.agents ? 'search_sessions' : 'flow_search_chats'),controller:this.field})
-          .height(this.fieldHeight()).padding({left:2,right:1}).layoutWeight(1).fontColor(Colors.ink)
+          .height(this.fieldHeight()).padding({left:2,right:1}).layoutWeight(1).fontColor(Colors.ink).placeholderColor(Colors.secondary)
           .fontSize(Tokens.interfaceFontVp(16,nativeEnvironment.fontScale)).placeholderFont({size:Tokens.interfaceFontVp(16,nativeEnvironment.fontScale)})
           .backgroundColor(Color.Transparent).cancelButton({style:CancelButtonStyle.INPUT,icon:{
             size:this.sidebarSize(24,32),color:Colors.tertiary,src:$r('app.media.phone_search_clear')
@@ -65,7 +66,7 @@ export struct PhoneConversationSearch {
       .labelStyle({maxLines:1,overflow:TextOverflow.Ellipsis})
       .fontWeight(this.agents === isAgent ? FontWeight.Bold : FontWeight.Normal)
       .fontColor(this.agents === isAgent ? Colors.ink : Colors.secondary)
-      .backgroundColor(this.agents === isAgent ? Colors.surface : Color.Transparent)
+      .backgroundColor(this.agents === isAgent ? (this.env.dark ? Colors.pairSegmentActive : Colors.surface) : Color.Transparent)
       .accessibilitySelected(this.agents === isAgent).onClick(() => this.agents = isAgent).id(isAgent ? 'phone_search.agents' : 'phone_search.chats')
   }
   build() {
@@ -76,11 +77,18 @@ export struct PhoneConversationSearch {
           .fontSize(Tokens.typeSize('display', this.env.isCompactSlab)).minFontScale(Tokens.typeMinScale('display')).maxFontScale(Tokens.typeMaxScale('display'))
           .fontWeight(FontWeight.Bold).fontColor(Colors.ink).layoutWeight(1)
       }.width('100%').padding({left:16,right:16,top:12,bottom:8})
-      if (this.showScopes) Row() { this.scopeButton(false,'persona'); this.scopeButton(true,'agents') }
-        .constraintSize({minHeight:35}).padding(2).margin({left:12,right:12,top:3,bottom:5}).width('92%').backgroundColor(Colors.control).borderRadius(18)
+      if (this.showScopes) {
+        Row() {
+          Row() { this.scopeButton(false,'persona'); this.scopeButton(true,'agents') }
+            .width('100%').constraintSize({minHeight:35}).padding(2)
+            .backgroundColor(this.env.dark ? Colors.pairSegmentTrack : Colors.control).borderRadius(18)
+        }.width('100%').padding({left:12,right:12,top:3,bottom:5})
+      }
       List() {
         if (this.rows.length && this.query.trim()) ListItem() {
-          Text(tr(this.agents ? 'project_agent_count' : 'phone_search_conversation_count').replace('{count}',String(this.rows.length)))
+          Text(this.agents
+            ? formatCount(tr, 'wave117_project_agent_count_one', 'project_agent_count', this.rows.length)
+            : formatCount(tr, 'phone_search_conversation_count_one', 'phone_search_conversation_count', this.rows.length))
             .fontSize(13).maxFontScale(Tokens.interfaceScaleFor(13)).minFontScale(Tokens.typeMinScale('caption')).fontFeature(Tokens.tabularNumerals).fontColor(Colors.secondary).width('100%')
             .height(this.assistantDrawer ? this.sidebarSize(35.7,43) : undefined)
             .padding({left:this.assistantDrawer ? 20 : 15,right:12,top:7,bottom:5}).id('phone_search.count')
@@ -131,7 +139,7 @@ export struct PhoneConversationSearch {
               if (!this.inline) SymbolGlyph(Symbols.expand).fontSize('12vp').fontColor([Colors.secondary])
             }.layoutWeight(1).constraintSize({minHeight:this.assistantDrawer ? this.sidebarSize(44,57.7) : 48})
               .padding({left:this.assistantDrawer ? 12 : 13,right:12,top:this.assistantDrawer ? 4 : 8,bottom:this.assistantDrawer ? 4 : 8})
-              .backgroundColor(this.inline ? Colors.subtle : Colors.surface).borderRadius(this.inline ? 12 : 0)
+              .backgroundColor(this.inline && !this.env.dark ? Colors.subtle : Colors.surface).borderRadius(this.inline ? 12 : 0)
             }.width('100%').padding({left:this.assistantDrawer ? 8 : 0,right:this.assistantDrawer ? 8 : 0})
           }.onClick(() => this.onOpen(hit.row,hit.hitId)).accessibilityGroup(true)
             .accessibilityText([this.main(hit) ? tr('main_chat') : hit.row.title,hit.subtitle].filter((s:string)=>!!s).join(', ')).id('phone_search.result')
@@ -141,7 +149,7 @@ export struct PhoneConversationSearch {
             .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab)).minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption'))
             .fontColor(Colors.secondary).padding(12)
         }
-      }.layoutWeight(1).width('100%').divider({strokeWidth:this.assistantDrawer ? 0 : 0.5,startMargin:43,endMargin:12,color:Colors.divider})
+      }.layoutWeight(1).width('100%').scrollBar(BarState.Off).divider({strokeWidth:this.assistantDrawer ? 0 : 0.5,startMargin:43,endMargin:12,color:Colors.divider})
       if (!this.inline) this.fieldBar()
     }.width('100%').height('100%').backgroundColor(this.inline ? Colors.canvas : Colors.grouped).id('phone_search.results')
   }

@@ -9,6 +9,8 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/node/agentexec"
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -38,7 +40,7 @@ func TestDirectPromptPrepareTracksTheProfile(t *testing.T) {
 	delete(params, "prompt_profile")
 	prepare(params)
 	main := modelExecution{IsMain: true, SupervisionRole: assistantwire.SupervisionRoleMain, SupervisionInstructions: "the complete policy", StyleInstructions: testToneCard}
-	if n.preparedPrompt(cwd).direct || n.localSystemLayer(cwd, main) != joinInstructionRemainderAndPolicy(prompts.RenderGuidedSupervisionPointer(), testToneCard) {
+	if n.preparedPrompt(cwd).direct || n.localSystemLayer(cwd, main) != nodeassistant.JoinInstructionRemainderAndPolicy(prompts.RenderGuidedSupervisionPointer(), testToneCard) {
 		t.Fatal("guided prepare must shorten the main policy without enabling direct tools")
 	}
 	inbox, side, leader := main, main, main
@@ -56,10 +58,10 @@ func TestDirectPromptPrepareTracksTheProfile(t *testing.T) {
 	if n.localSystemLayer(cwd, main) != main.systemLayer() {
 		t.Fatal("a changed guide replaced the manager policy")
 	}
-	delete(params, "supervision_reference")
+	params["prompt_profile"] = "standard"
 	cwd = prepare(params)
-	if _, err := os.Stat(ref); !os.IsNotExist(err) || n.preparedPrompt(cwd).direct || n.localSystemLayer(cwd, main) != main.systemLayer() {
-		t.Fatalf("standard prepare kept the direct profile: %v %v", err, n.preparedPrompt(cwd).direct)
+	if got, err := os.ReadFile(ref); err != nil || string(got) != "the complete policy" || n.preparedPrompt(cwd).direct || n.localSystemLayer(cwd, main) != main.systemLayer() {
+		t.Fatalf("standard prepare failed: %q %v %v", got, err, n.preparedPrompt(cwd).direct)
 	}
 }
 
@@ -68,8 +70,8 @@ func TestDirectPromptPrepareTracksTheProfile(t *testing.T) {
 func TestDirectPromptMainBuiltinTools(t *testing.T) {
 	n, _ := testNode(t)
 	cwd := t.TempDir()
-	standard := n.claudeAssistantMCPAndToolsWith("main", cwd, false, "", false)
-	direct := n.claudeAssistantMCPAndToolsWith("main", cwd, false, "", true)
+	standard := n.claudeAssistantMCPAndToolsWith("main", cwd, "", false)
+	direct := n.claudeAssistantMCPAndToolsWith("main", cwd, "", true)
 	if argAfter(direct, "--tools") != directBuiltinTools || argAfter(standard, "--tools") == directBuiltinTools ||
 		!slices.Contains(strings.Split(argAfter(standard, "--tools"), ","), "Bash") {
 		t.Fatalf("--tools standard %q direct %q", argAfter(standard, "--tools"), argAfter(direct, "--tools"))
@@ -79,11 +81,11 @@ func TestDirectPromptMainBuiltinTools(t *testing.T) {
 			t.Errorf("%s differs: %q / %q", flag, argAfter(standard, flag), argAfter(direct, flag))
 		}
 	}
-	if round := n.claudeAssistantMCPAndToolsWith("main", cwd, false, "round", true); argAfter(round, "--tools") != claudeShellBuiltins(runtime.GOOS, roundBuiltinTools) {
+	if round := n.claudeAssistantMCPAndToolsWith("main", cwd, "round", true); argAfter(round, "--tools") != claudeShellBuiltins(runtime.GOOS, roundBuiltinTools) {
 		t.Errorf("a supervision round got %q", argAfter(round, "--tools"))
 	}
 	n.state.put("inbox", sessionState{Origin: originInbox, OriginKnown: true})
-	if inbox := n.claudeAssistantMCPAndToolsWith("inbox", cwd, false, "", true); argAfter(inbox, "--tools") != claudeShellBuiltins(runtime.GOOS, assistantInboxBuiltinTools) {
+	if inbox := n.claudeAssistantMCPAndToolsWith("inbox", cwd, "", true); argAfter(inbox, "--tools") != claudeShellBuiltins(runtime.GOOS, assistantInboxBuiltinTools) {
 		t.Errorf("an Inbox conversation got %q", argAfter(inbox, "--tools"))
 	}
 }
@@ -115,9 +117,9 @@ func TestDirectPromptKeepsBundledSkills(t *testing.T) {
 	}
 }
 
-// claudeAssistantMCPAndToolsWith is claudeAssistantMCPAndToolsFor with the direct prompt profile's built-ins when direct.
-func (n *Node) claudeAssistantMCPAndToolsWith(id, cwd string, legacyMCP bool, toolSet string, direct bool) []string {
-	flags, _ := n.claudeAssistantMCPFlags(id, cwd, legacyMCP, toolSet, n.assistantOrigin(id) == originInbox, n.preparedMCPMounts(cwd), direct)
+// claudeAssistantMCPAndToolsWith is claudeAssistantMCPAndTools with the direct prompt profile's built-ins when direct.
+func (n *Node) claudeAssistantMCPAndToolsWith(id, cwd string, toolSet string, direct bool) []string {
+	flags, _ := n.claudeAssistantMCPFlags(id, cwd, toolSet, n.assistantOrigin(id) == originInbox, n.preparedMCPMounts(cwd), direct)
 	return flags
 }
 
@@ -144,8 +146,7 @@ func directGateCheck(t *testing.T, procDirect, dirDirect bool, origin, cmd strin
 		}
 	}
 	n.mu.Lock()
-	p := n.processes.Session(testThread)
-	p.direct, p.cwd, p.origin = procDirect, cwd, origin
+	n.processes.Register(testThread, "", startedLike(n.processes.Session(testThread), func(s *procNow) { s.Direct, s.Cwd, s.Origin = procDirect, cwd, origin }))
 	n.assistantPrepared = map[string]assistantPrepareState{assistantPrepareDir(cwd): {direct: dirDirect}}
 	n.mu.Unlock()
 	res := autoApproveCheck(t, n, cwd, cmd)
@@ -260,8 +261,8 @@ func TestDirectSessionChecksProcAndDirectory(t *testing.T) {
 		t.Fatal("empty or missing session counted as direct")
 	}
 	n.mu.Lock()
-	n.processes.Register("std", "", &assistantProc{id: "std", cwd: cwd, direct: false})
-	n.processes.Register("dir", "", &assistantProc{id: "dir", cwd: cwd, direct: true})
+	n.processes.Register("std", "", testProc(agentexec.ProcessStart{ID: "std", Cwd: cwd, Direct: false}))
+	n.processes.Register("dir", "", testProc(agentexec.ProcessStart{ID: "dir", Cwd: cwd, Direct: true}))
 	n.assistantPrepared = map[string]assistantPrepareState{assistantPrepareDir(cwd): {direct: true}}
 	n.mu.Unlock()
 	if n.directSession("std") {

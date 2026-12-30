@@ -1,6 +1,7 @@
 package assistant
 
 import (
+	"cmp"
 	"context"
 	"maps"
 	"slices"
@@ -8,6 +9,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/archiveread"
 	"github.com/nwverse/persona/server/internal/assistant/idleclose"
+	"github.com/nwverse/persona/server/internal/assistant/screencard"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/nodeproto"
@@ -72,13 +74,14 @@ type doneSeenAgent struct {
 
 func (s *Service) taskCloseLoop(ctx context.Context) {
 	// A slow or disconnected node must not delay agent retirement.
+	every := cmp.Or(s.tasks.timings.CloseEvery, taskCloseEvery)
 	cleanupDone := make(chan struct{})
 	go func() {
 		defer close(cleanupDone)
-		s.managedWorkspace().RunReclaim(ctx, &s.todos.reclaimWake, taskCloseEvery)
+		s.managedWorkspace().RunReclaim(ctx, &s.todos.reclaimWake, every)
 	}()
 	defer func() { <-cleanupDone }()
-	t := time.NewTicker(taskCloseEvery)
+	t := time.NewTicker(every)
 	defer t.Stop()
 	refused := taskCloseRefused{}
 	doneAgents := doneSeen{}
@@ -101,6 +104,8 @@ func (s *Service) taskCloseLoop(ctx context.Context) {
 		s.orphanWatch(ctx, time.Now())             // open to-dos whose agents are all gone (tasks_orphan.go)
 		if now := time.Now(); now.Sub(archived) >= autoArchiveEvery {
 			archived = now
+			s.todos.window.Schedule(ctx, now, s.sweepTodoHistory, s.logf)
+			s.agentPrefs().PruneExpiredSnoozes(ctx, now)
 			s.archiveClosedSessions(ctx, now) // closed sessions idle for days (agent_archive_auto.go)
 		}
 	}
@@ -185,12 +190,20 @@ func (s *Service) closeDoneTaskAgents(ctx context.Context, refused taskCloseRefu
 	}
 	for _, item := range ready {
 		a, key, id, c, w := item.a, item.key, item.id, item.c, item.w
+		if !w.resumed && screencard.Ended(c) {
+			s.withdrawScreenCards(c, nil)
+		} else if !w.resumed && s.taskScreenStale(ctx, a.machine, c, now) && s.doneTaskAgentStillLinked(a) {
+			if ids := s.taskStartupScreenCards(a.machine, a.session); len(ids) > 0 && len(ids) >= c.PendingInteractions {
+				s.withdrawScreenCards(c, screencard.TaskScreenOccurrence(ids, now))
+			}
+		}
 		if seen.resumedFor(a.machine, c, w) {
 			continue
 		}
 		since := seen.sinceFor(a.machine, c, a.doneAt, "")
-		startupBlocked := now.Sub(seen.sinceFor(a.machine, c, a.doneAt, a.session)) >= taskCloseIdle && idleclose.BlockedAtTaskStartup(c)
-		if (!startupBlocked && !idleclose.RetirableAfter(c, since, now, taskCloseIdle)) ||
+		idle := cmp.Or(s.tasks.timings.CloseIdle, taskCloseIdle)
+		startupBlocked := now.Sub(seen.sinceFor(a.machine, c, a.doneAt, a.session)) >= idle && idleclose.BlockedAtTaskStartup(c)
+		if (!startupBlocked && !idleclose.RetirableAfter(c, since, now, idle)) ||
 			s.autoRetireBlocked(ctx, refused, a.machine, c, now, "") || !s.doneTaskAgentStillLinked(a) {
 			continue
 		}
@@ -262,7 +275,7 @@ func (seen doneSeen) prune(keep map[[2]string]bool) {
 func (s *Service) autoRetireBlocked(ctx context.Context, refused taskCloseRefused, machine string, c proto.Session, now time.Time, excludeTodo string) bool {
 	if (runtimeCanClose(c) && !idleclose.RuntimeCanAutoRetire(c)) ||
 		s.assistantsConversation(ctx, machine, c) || s.sessionTodoProtection(machine, c, excludeTodo).HasActiveOrUnknownTask() ||
-		idleclose.SessionOrAliasPinned(machine, c, s.pinsNow().Sessions, s.settings(ctx).PinnedConversations, s.sameMachine) ||
+		idleclose.SessionOrAliasPinned(machine, c, s.pinsNow().Sessions, s.settings(ctx).Lists.Pins(), s.sameMachine) ||
 		idleclose.AnySessionID(c, func(sid string) bool { return s.sessionActivityReason(ctx, machine, sid, now) != "" }) {
 		return true
 	}
@@ -286,18 +299,15 @@ func (s *Service) doneTaskAgentStillLinked(a doneTaskAgent) bool {
 
 // taskStartupScreenCards requires positive evidence of a startup screen and preserves work or sensitive cards.
 func (s *Service) taskStartupScreenCards(machine, session string) []string {
-	s.fleet.mu.Lock()
-	defer s.fleet.mu.Unlock()
 	var ids []string
-	for id, p := range s.fleet.interactions {
-		ix := p.ix
-		if ix.SessionID != session || !s.sameMachine(ix.MachineID, machine) {
+	for _, v := range s.fleet.cards.ViewsOf(session) {
+		if !s.sameMachine(v.MachineID(), machine) {
 			continue
 		}
-		if !idleclose.StartupScreenCard(ix, p.claimed, p.prepared != nil) {
+		if !idleclose.StartupScreenCard(v.Ix(), v.Claimed(), v.HasPrepared()) {
 			return nil
 		}
-		ids = append(ids, id)
+		ids = append(ids, v.ID())
 	}
 	return ids
 }
@@ -368,7 +378,7 @@ func (s *Service) retireAgent(ctx context.Context, refused taskCloseRefused, who
 	cause, excludeTodo := idleclose.RetireCauseAndExclude(who)
 	tp := s.sessionTodoProtection(machine, c, excludeTodo)
 	if cctx.Err() != nil || s.assistantsConversation(ctx, machine, c) || tp.BlocksIdle() || (who != "idle" && tp.HasActiveOrUnknownTask()) ||
-		idleclose.SessionOrAliasPinned(machine, c, s.pinsNow().Sessions, s.settings(ctx).PinnedConversations, s.sameMachine) || idleclose.Busy(c) {
+		idleclose.SessionOrAliasPinned(machine, c, s.pinsNow().Sessions, s.settings(ctx).Lists.Pins(), s.sameMachine) || idleclose.Busy(c) {
 		return false
 	}
 	if idleclose.RuntimeCanAutoRetire(c) {
@@ -392,6 +402,7 @@ func (s *Service) retireAgent(ctx context.Context, refused taskCloseRefused, who
 			*outToken[0] = out.RetirementToken
 		}
 		delete(refused, key)
+		s.compactionCycles.Reset(machine, c.SessionID)
 		s.tasks.softFail.Load().Reset(s.canonical(machine), c.SessionID)
 		s.autonomyEngine().ClearSessionPivotBreaker(s.canonical(machine), c.SessionID)
 		s.logf("%s: closed reversible runtime agent %s/%s via session.retire_guarded", who, machine, c.SessionID)
@@ -406,6 +417,7 @@ func (s *Service) retireAgent(ctx context.Context, refused taskCloseRefused, who
 		return false
 	}
 	delete(refused, key)
+	s.compactionCycles.Reset(machine, c.SessionID)
 	s.tasks.softFail.Load().Reset(s.canonical(machine), c.SessionID)
 	s.autonomyEngine().ClearSessionPivotBreaker(s.canonical(machine), c.SessionID)
 	if msg := taskapp.RetireOutcomeLog(who, machine, c.SessionID, res.Stopped, res.Closed); msg != "" {

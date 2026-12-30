@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/proto"
+	"pgregory.net/rapid"
 )
 
 func clearStartUnknownOverride(s NodeSession) NodeSession {
@@ -457,6 +458,16 @@ func TestNodeSessionMergeProjectionParity(t *testing.T) {
 			NodeSession{Launcher: "launcher", Cwd: "/cwd"}, compareJSON},
 		{"legacy observation unknown start", NodeSession{Launcher: "launcher", Cwd: "/cwd", UltracodeProcess: json.RawMessage(`{}`)},
 			NodeSession{Launcher: "launcher", Cwd: "/cwd"}, compareJSON},
+		{"opening: lists kept from an older node's write", NodeSession{Launcher: "launcher", Cwd: "/cwd", StartedAt: start, OpeningFreeze: json.RawMessage(`{"revision":1,"tool_list":"{\"z\":1,\"a\":2}","tool_digest":"d1","skill_list":"s1"}`)},
+			NodeSession{Launcher: "launcher", Cwd: "/cwd", StartedAt: start, OpeningFreeze: json.RawMessage(`{"revision":1}`)}, compareJSON},
+		{"opening: lists kept while marking the refresh", NodeSession{Launcher: "launcher", Cwd: "/cwd", StartedAt: start, OpeningFreeze: json.RawMessage(`{"revision":1,"tool_list":"t1","tool_digest":"d1"}`)},
+			NodeSession{Launcher: "launcher", Cwd: "/cwd", StartedAt: start, OpeningFreeze: json.RawMessage(`{"revision":1,"needs_refresh":true}`)}, compareJSON},
+		{"opening: late list joins a pending refresh", NodeSession{Launcher: "launcher", Cwd: "/cwd", StartedAt: start, OpeningFreeze: json.RawMessage(`{"revision":1,"needs_refresh":true}`)},
+			NodeSession{Launcher: "launcher", Cwd: "/cwd", StartedAt: start, OpeningFreeze: json.RawMessage(`{"revision":1,"tool_list":"t1","tool_digest":"d1"}`)}, compareJSON},
+		{"opening: new revision drops the old lists", NodeSession{Launcher: "launcher", Cwd: "/cwd", StartedAt: start, OpeningFreeze: json.RawMessage(`{"revision":1,"needs_refresh":true,"tool_list":"t1","skill_list":"s1"}`)},
+			NodeSession{Launcher: "launcher", Cwd: "/cwd", StartedAt: start, OpeningFreeze: json.RawMessage(`{"revision":2}`)}, compareJSON},
+		{"opening: late write of the old revision", NodeSession{Launcher: "launcher", Cwd: "/cwd", StartedAt: start, OpeningFreeze: json.RawMessage(`{"revision":2,"tool_list":"t2"}`)},
+			NodeSession{Launcher: "launcher", Cwd: "/cwd", StartedAt: start, OpeningFreeze: json.RawMessage(`{"revision":1,"tool_list":"t1","skill_list":"s1"}`)}, compareJSON},
 		{"both zero generated start", NodeSession{Launcher: "launcher", Cwd: "/cwd"}, NodeSession{Launcher: "launcher", Cwd: "/cwd"},
 			func(t *testing.T, seq, merged NodeSession) {
 				t.Helper()
@@ -916,4 +927,402 @@ func TestMergeNodeSessionContentTaintNewestWins(t *testing.T) {
 	if inactive.ContentTaint != nil {
 		t.Fatalf("inactive ContentTaint should normalize to nil, got %+v", inactive.ContentTaint)
 	}
+}
+
+func TestNodeSessionRouterMetadataPersistsAndLatches(t *testing.T) {
+	d, ctx := open(t), t.Context()
+	now := time.Now().UTC().Truncate(time.Second)
+
+	initial := NodeSession{
+		Launcher:            "opencode",
+		Cwd:                 "/assistant",
+		StartedAt:           now,
+		SessionProfile:      "router",
+		SystemPrompt:        "[Session Profile: router - Custom Instructions]\n\nRoute only.",
+		RouterPreassignedID: "pre-router-1",
+		StartOpID:           "op-router-1",
+	}
+	partial := NodeSession{
+		Launcher:  "opencode",
+		Cwd:       "/assistant",
+		StartedAt: now,
+		RanAt:     42,
+	}
+
+	// Sequential DB puts: partial put omitting router fields must preserve all router metadata.
+	if err := d.PutNodeSession(ctx, "router-seq", "rt-final", initial); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.PutNodeSession(ctx, "router-seq", "rt-final", partial); err != nil {
+		t.Fatal(err)
+	}
+	seqRows, err := d.NodeSessions(ctx, "router-seq")
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotSeq := seqRows["rt-final"]
+	if gotSeq.SessionProfile != "router" || gotSeq.SystemPrompt != initial.SystemPrompt ||
+		gotSeq.RouterPreassignedID != "pre-router-1" || gotSeq.StartOpID != "op-router-1" {
+		t.Fatalf("sequential router round-trip lost fields: %+v", gotSeq)
+	}
+
+	// In-memory MergeNodeSession coalescing must match sequential DB projection exactly.
+	merged := partial
+	MergeNodeSession(&merged, initial)
+	if err := d.PutNodeSession(ctx, "router-merge", "rt-final", merged); err != nil {
+		t.Fatal(err)
+	}
+	mergeRows, err := d.NodeSessions(ctx, "router-merge")
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, b := sessionProjectionJSON(t, gotSeq), sessionProjectionJSON(t, mergeRows["rt-final"])
+	if !bytes.Equal(a, b) {
+		t.Fatalf("sequential projection %s != merged projection %s", a, b)
+	}
+
+	// Router profile latches even when an earlier snapshot had empty profile and a later one sets router.
+	earlierEmpty := NodeSession{Launcher: "opencode", Cwd: "/assistant", StartedAt: now}
+	laterRouter := initial
+	if err := d.PutNodeSession(ctx, "router-late-seq", "rt-late", earlierEmpty); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.PutNodeSession(ctx, "router-late-seq", "rt-late", laterRouter); err != nil {
+		t.Fatal(err)
+	}
+	lateMerged := laterRouter
+	MergeNodeSession(&lateMerged, earlierEmpty)
+	if err := d.PutNodeSession(ctx, "router-late-merge", "rt-late", lateMerged); err != nil {
+		t.Fatal(err)
+	}
+	lateSeqRows, err := d.NodeSessions(ctx, "router-late-seq")
+	if err != nil {
+		t.Fatal(err)
+	}
+	lateMergeRows, err := d.NodeSessions(ctx, "router-late-merge")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if lateSeqRows["rt-late"].SessionProfile != "router" || lateSeqRows["rt-late"].RouterPreassignedID != "pre-router-1" {
+		t.Fatalf("late router latch failed: %+v", lateSeqRows["rt-late"])
+	}
+	la, lb := sessionProjectionJSON(t, lateSeqRows["rt-late"]), sessionProjectionJSON(t, lateMergeRows["rt-late"])
+	if !bytes.Equal(la, lb) {
+		t.Fatalf("late sequential %s != merged %s", la, lb)
+	}
+}
+
+func TestMergeNodeSessionOpeningFreezeAndOlderPeerCompatibility(t *testing.T) {
+	start := time.Date(2026, 12, 26, 0, 0, 0, 0, time.UTC)
+	rev1 := json.RawMessage(`{"version":1,"revision":1,"fixed_instructions":"v1","supervision_role":"side"}`)
+	rev1Refresh := json.RawMessage(`{"version":1,"revision":1,"fixed_instructions":"v1","supervision_role":"side","needs_refresh":true}`)
+	rev2 := json.RawMessage(`{"version":1,"revision":2,"fixed_instructions":"v2","supervision_role":"side"}`)
+
+	base := func(opening json.RawMessage) NodeSession {
+		return NodeSession{Launcher: "claude", Cwd: "/assistant", StartedAt: start, OpeningFreeze: opening}
+	}
+
+	cases := []struct {
+		name         string
+		older, newer NodeSession
+		want         string
+	}{
+		{
+			name:  "older peer omitting opening_freeze preserves stored record",
+			older: base(rev1),
+			newer: base(nil),
+			want:  string(rev1),
+		},
+		{
+			name:  "first write sets opening_freeze when older is nil",
+			older: base(nil),
+			newer: base(rev1),
+			want:  string(rev1),
+		},
+		{
+			name:  "higher revision wins forward",
+			older: base(rev1Refresh),
+			newer: base(rev2),
+			want:  string(rev2),
+		},
+		{
+			name:  "higher revision wins against stale lower revision",
+			older: base(rev2),
+			newer: base(rev1Refresh),
+			want:  string(rev2),
+		},
+		{
+			name:  "equal revision keeps needs_refresh true from older",
+			older: base(rev1Refresh),
+			newer: base(rev1),
+			want:  string(rev1Refresh),
+		},
+		{
+			name:  "equal revision takes needs_refresh true from newer",
+			older: base(rev1),
+			newer: base(rev1Refresh),
+			want:  string(rev1Refresh),
+		},
+		{
+			name:  "lists survive a same-revision write that lacks them",
+			older: base(json.RawMessage(`{"revision":1,"tool_list":"{\"z\":1,\"a\":2}","tool_digest":"d1","skill_list":"s1"}`)),
+			newer: base(json.RawMessage(`{"revision":1,"needs_refresh":true}`)),
+			want:  `{"needs_refresh":true,"revision":1,"skill_list":"s1","tool_digest":"d1","tool_list":"{\"z\":1,\"a\":2}"}`,
+		},
+		{
+			name:  "a list recorded late joins a record already waiting for its refresh",
+			older: base(json.RawMessage(`{"revision":1,"needs_refresh":true}`)),
+			newer: base(json.RawMessage(`{"revision":1,"tool_list":"t1"}`)),
+			want:  `{"needs_refresh":true,"revision":1,"tool_list":"t1"}`,
+		},
+		{
+			name:  "a new revision never takes the lists of the one before",
+			older: base(json.RawMessage(`{"revision":1,"tool_list":"t1","skill_list":"s1"}`)),
+			newer: base(rev2),
+			want:  string(rev2),
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dst := tc.older
+			MergeNodeSession(&dst, tc.newer)
+			if string(dst.OpeningFreeze) != tc.want {
+				t.Fatalf("MergeNodeSession OpeningFreeze = %s, want %s", dst.OpeningFreeze, tc.want)
+			}
+		})
+	}
+
+	// Older peer JSON compatibility:
+	// 1) An older node payload without opening_freeze decodes cleanly with OpeningFreeze == nil.
+	var fromOlderNode NodeSession
+	if err := json.Unmarshal([]byte(`{"launcher":"claude","cwd":"/assistant"}`), &fromOlderNode); err != nil {
+		t.Fatalf("unmarshal older node session: %v", err)
+	}
+	if len(fromOlderNode.OpeningFreeze) != 0 {
+		t.Fatalf("older node payload should decode nil OpeningFreeze, got %s", fromOlderNode.OpeningFreeze)
+	}
+	// 2) An older hub/peer struct unaware of opening_freeze ignores the extra field cleanly.
+	raw, err := json.Marshal(base(rev1))
+	if err != nil {
+		t.Fatalf("marshal session with opening_freeze: %v", err)
+	}
+	var olderHub struct {
+		Launcher string `json:"launcher"`
+		Cwd      string `json:"cwd"`
+	}
+	if err := json.Unmarshal(raw, &olderHub); err != nil {
+		t.Fatalf("older hub failed to ignore opening_freeze: %v", err)
+	}
+	if olderHub.Launcher != "claude" || olderHub.Cwd != "/assistant" {
+		t.Fatalf("older hub decoded %+v", olderHub)
+	}
+}
+
+func TestMergeNodeSessionSideAndGoalPause(t *testing.T) {
+	start := time.Date(2026, 12, 28, 0, 0, 0, 0, time.UTC)
+	pause := json.RawMessage(`{"paused":true}`)
+	base := func() NodeSession {
+		return NodeSession{Launcher: "claude", Cwd: "/cwd", StartedAt: start}
+	}
+	cases := []struct {
+		name         string
+		older, newer NodeSession
+		wantSideOf   string
+		wantPromoted bool
+		wantPause    string
+	}{
+		{
+			name:         "partial update preserves side_of",
+			older:        func() NodeSession { s := base(); s.SideOf = "parent-1"; return s }(),
+			newer:        base(),
+			wantSideOf:   "parent-1",
+			wantPromoted: false,
+		},
+		{
+			name:         "newer non-empty side_of wins while unpromoted",
+			older:        func() NodeSession { s := base(); s.SideOf = "parent-1"; return s }(),
+			newer:        func() NodeSession { s := base(); s.SideOf = "parent-2"; return s }(),
+			wantSideOf:   "parent-2",
+			wantPromoted: false,
+		},
+		{
+			name:         "older side_promoted latches and clears incoming side_of",
+			older:        func() NodeSession { s := base(); s.SideOf = "parent-1"; s.SidePromoted = true; return s }(),
+			newer:        func() NodeSession { s := base(); s.SideOf = "parent-2"; return s }(),
+			wantSideOf:   "",
+			wantPromoted: true,
+		},
+		{
+			name:         "newer side_promoted latches and clears side_of",
+			older:        func() NodeSession { s := base(); s.SideOf = "parent-1"; return s }(),
+			newer:        func() NodeSession { s := base(); s.SideOf = "parent-2"; s.SidePromoted = true; return s }(),
+			wantSideOf:   "",
+			wantPromoted: true,
+		},
+		{
+			name:      "json null codex_goal_pause preserves older pause",
+			older:     func() NodeSession { s := base(); s.CodexGoalPause = pause; return s }(),
+			newer:     func() NodeSession { s := base(); s.CodexGoalPause = json.RawMessage(`null`); return s }(),
+			wantPause: string(pause),
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := tc.newer
+			MergeNodeSession(&got, tc.older)
+			if got.SideOf != tc.wantSideOf || got.SidePromoted != tc.wantPromoted {
+				t.Fatalf("side = (%q, %v), want (%q, %v)", got.SideOf, got.SidePromoted, tc.wantSideOf, tc.wantPromoted)
+			}
+			if string(jsonOrNil(got.CodexGoalPause)) != tc.wantPause {
+				t.Fatalf("CodexGoalPause = %q, want %q", got.CodexGoalPause, tc.wantPause)
+			}
+		})
+	}
+}
+
+func TestNodeSessionMergeSideAndGoalPauseParity(t *testing.T) {
+	d, ctx := open(t), t.Context()
+	start := time.Now().UTC().Add(-time.Hour).Truncate(time.Second)
+
+	put := func(machine string, s NodeSession) {
+		t.Helper()
+		if err := d.PutNodeSession(ctx, machine, "s", s); err != nil {
+			t.Fatal(err)
+		}
+	}
+	read := func(machine string) NodeSession {
+		t.Helper()
+		rows, err := d.NodeSessions(ctx, machine)
+		if err != nil {
+			t.Fatal(err)
+		}
+		row, ok := rows["s"]
+		if !ok {
+			t.Fatalf("machine %q missing session row", machine)
+		}
+		return row
+	}
+
+	pause := json.RawMessage(`{"paused":true}`)
+	cases := []struct {
+		name         string
+		older, newer NodeSession
+	}{
+		{
+			name:  "side_of survives partial update omitting side_of",
+			older: NodeSession{Launcher: "claude", Cwd: "/cwd", StartedAt: start, SideOf: "parent-1"},
+			newer: NodeSession{Launcher: "claude", Cwd: "/cwd", StartedAt: start, RanAt: 10},
+		},
+		{
+			name:  "side_of accepts newer non-empty side_of when unpromoted",
+			older: NodeSession{Launcher: "claude", Cwd: "/cwd", StartedAt: start, SideOf: "parent-1"},
+			newer: NodeSession{Launcher: "claude", Cwd: "/cwd", StartedAt: start, SideOf: "parent-2"},
+		},
+		{
+			name:  "older side_promoted latches and clears incoming side_of",
+			older: NodeSession{Launcher: "claude", Cwd: "/cwd", StartedAt: start, SideOf: "parent-1", SidePromoted: true},
+			newer: NodeSession{Launcher: "claude", Cwd: "/cwd", StartedAt: start, SideOf: "parent-2", SidePromoted: false},
+		},
+		{
+			name:  "newer side_promoted latches and clears older side_of",
+			older: NodeSession{Launcher: "claude", Cwd: "/cwd", StartedAt: start, SideOf: "parent-1", SidePromoted: false},
+			newer: NodeSession{Launcher: "claude", Cwd: "/cwd", StartedAt: start, SideOf: "parent-2", SidePromoted: true},
+		},
+		{
+			name:  "codex_goal_pause survives incoming json null",
+			older: NodeSession{Launcher: "codex", Cwd: "/cwd", StartedAt: start, CodexGoalPause: pause},
+			newer: NodeSession{Launcher: "codex", Cwd: "/cwd", StartedAt: start, CodexGoalPause: json.RawMessage(`null`)},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, seed := range []string{"empty", "existing"} {
+				t.Run(seed, func(t *testing.T) {
+					seqMachine := "seq-side-" + seed + "-" + tc.name
+					mergeMachine := "merge-side-" + seed + "-" + tc.name
+					if seed == "existing" {
+						base := NodeSession{Launcher: "claude", Cwd: "/cwd", StartedAt: start, SideOf: "seed-parent"}
+						put(seqMachine, base)
+						put(mergeMachine, base)
+					}
+					put(seqMachine, tc.older)
+					put(seqMachine, tc.newer)
+					merged := tc.newer
+					MergeNodeSession(&merged, tc.older)
+					put(mergeMachine, merged)
+
+					seqJSON := sessionProjectionJSON(t, read(seqMachine))
+					mergeJSON := sessionProjectionJSON(t, read(mergeMachine))
+					if !bytes.Equal(seqJSON, mergeJSON) {
+						t.Fatalf("sequential projection %s != merged projection %s", seqJSON, mergeJSON)
+					}
+				})
+			}
+		})
+	}
+}
+
+func TestRapidMergeNodeSessionSideAndGoalPause(t *testing.T) {
+	start := time.Date(2026, 12, 28, 0, 0, 0, 0, time.UTC)
+	sideGen := rapid.SampledFrom([]string{"", "parent-a", "parent-b"})
+	pauseGen := rapid.SampledFrom([]json.RawMessage{
+		nil,
+		json.RawMessage(`null`),
+		json.RawMessage(`{"paused":true}`),
+		json.RawMessage(`{"paused":false}`),
+	})
+
+	rapid.Check(t, func(rt *rapid.T) {
+		n := rapid.IntRange(2, 5).Draw(rt, "steps")
+		states := make([]NodeSession, n)
+		for i := range n {
+			states[i] = NodeSession{
+				Launcher:       "claude",
+				Cwd:            "/cwd",
+				StartedAt:      start,
+				SideOf:         sideGen.Draw(rt, fmt.Sprintf("side_%d", i)),
+				SidePromoted:   rapid.Bool().Draw(rt, fmt.Sprintf("promoted_%d", i)),
+				CodexGoalPause: pauseGen.Draw(rt, fmt.Sprintf("pause_%d", i)),
+			}
+		}
+
+		// Fold with MergeNodeSession and compare against the exact SQL projection semantics.
+		merged := states[0]
+		wantPromoted := states[0].SidePromoted
+		wantSide := states[0].SideOf
+		wantPause := jsonOrNil(states[0].CodexGoalPause)
+		for _, next := range states[1:] {
+			cur := next
+			MergeNodeSession(&cur, merged)
+			merged = cur
+
+			wantPromoted = wantPromoted || next.SidePromoted
+			if wantPromoted {
+				wantSide = ""
+			} else if next.SideOf != "" {
+				wantSide = next.SideOf
+			}
+			if p := jsonOrNil(next.CodexGoalPause); len(p) > 0 {
+				wantPause = p
+			}
+		}
+
+		if merged.SidePromoted != wantPromoted {
+			rt.Fatalf("SidePromoted = %v, want %v", merged.SidePromoted, wantPromoted)
+		}
+		if merged.SideOf != wantSide {
+			rt.Fatalf("SideOf = %q, want %q (SidePromoted=%v)", merged.SideOf, wantSide, wantPromoted)
+		}
+		if !bytes.Equal(jsonOrNil(merged.CodexGoalPause), wantPause) {
+			rt.Fatalf("CodexGoalPause = %s, want %s", merged.CodexGoalPause, wantPause)
+		}
+		// Replaying the final state onto the merged result must be idempotent.
+		replayed := states[n-1]
+		MergeNodeSession(&replayed, merged)
+		if replayed.SidePromoted != merged.SidePromoted || replayed.SideOf != merged.SideOf ||
+			!bytes.Equal(jsonOrNil(replayed.CodexGoalPause), jsonOrNil(merged.CodexGoalPause)) {
+			rt.Fatalf("replay mutated merged state: got %+v, want %+v", replayed, merged)
+		}
+	})
 }

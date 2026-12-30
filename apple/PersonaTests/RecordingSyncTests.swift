@@ -61,7 +61,7 @@ private final class FakeRecordingHub: @unchecked Sendable {
         let lib = RecordingLibrary(root: root)
         let hub = FakeRecordingHub()
         let api = api(hub)
-        return (lib, RecordingSync(library: lib, api: { api }, now: { now }, audioDaysChanged: { _ in }), hub, root)
+        return (lib, RecordingSync(library: lib, api: { api }, now: { now }, audioDaysChanged: { _ in }, recording: { .on }), hub, root)
     }
 
     private func transcribed(_ lib: RecordingLibrary, createdAt: Date = .now, text: String = "下周检查进度。") throws -> RecordingEntry {
@@ -90,6 +90,7 @@ private final class FakeRecordingHub: @unchecked Sendable {
         #expect(hub.stored[entry.id.uuidString.lowercased()] == changed.revision)
         // What was sent survives a relaunch.
         let again = RecordingSync(library: lib, api: { nil })
+        await again.waitForLoad()
         #expect(again.status(changed) == .synced)
     }
 
@@ -139,7 +140,7 @@ private final class FakeRecordingHub: @unchecked Sendable {
         defer { try? FileManager.default.removeItem(at: root) }
         let lib = RecordingLibrary(root: root), hub = FakeRecordingHub()
         var client: APIClient?
-        let sync = RecordingSync(library: lib, api: { client }, audioDaysChanged: { _ in })
+        let sync = RecordingSync(library: lib, api: { client }, audioDaysChanged: { _ in }, recording: { .on })
         let entry = try transcribed(lib)
         await sync.syncNow()
         #expect(!sync.automaticRetryPaused && sync.status(entry) == .pending)
@@ -154,7 +155,7 @@ private final class FakeRecordingHub: @unchecked Sendable {
         let lib = RecordingLibrary(root: root)
         let client = APIClient(config: ServerConfig(url: URL(string: "https://hub.invalid")!, token: "t"),
                                transport: { _ in throw URLError(.timedOut) })
-        let sync = RecordingSync(library: lib, api: { client }, audioDaysChanged: { _ in })
+        let sync = RecordingSync(library: lib, api: { client }, audioDaysChanged: { _ in }, recording: { .on })
         let entry = try transcribed(lib)
         await sync.syncNow()
         #expect(sync.status(entry) == .pending)
@@ -178,6 +179,7 @@ private final class FakeRecordingHub: @unchecked Sendable {
             #expect(hub.stored[entry.id.uuidString.lowercased()] != nil)
             #expect(sync.problem?.contains(String(localized: "Pending deletions have not been removed from Knowledge yet.")) == true)
             let relaunched = RecordingSync(library: lib, api: { nil })
+            await relaunched.waitForLoad()
             #expect(relaunched.store.deletes.contains(entry.id))
             hub.refusal = nil
             await sync.syncNow(retryPaused: true)
@@ -222,7 +224,8 @@ private final class FakeRecordingHub: @unchecked Sendable {
         await sync.syncNow()
         hub.forget(entry.id) // a new hub
         let api = api(hub)
-        let relaunched = RecordingSync(library: lib, api: { api }, audioDaysChanged: { _ in }) // asks the hub what it has first
+        let relaunched = RecordingSync(library: lib, api: { api }, audioDaysChanged: { _ in }, recording: { .on }) // asks the hub what it has first
+        await relaunched.waitForLoad()
         #expect(relaunched.status(entry) == .synced)
         await relaunched.syncNow()
         #expect(hub.stored[entry.id.uuidString.lowercased()] == entry.revision)
@@ -262,6 +265,7 @@ private final class FakeRecordingHub: @unchecked Sendable {
         #expect(lib.entry(old.id) != nil, "forever audio means no local copy is deleted for age")
         #expect(sync.store.textDays == 1000, "the exact text window survives a relaunch")
         let relaunched = RecordingSync(library: lib, api: { nil }, audioDaysChanged: { _ in })
+        await relaunched.waitForLoad()
         #expect(relaunched.audioRetentionDays == 0 && relaunched.textRetentionDays == 1000)
     }
 
@@ -307,15 +311,17 @@ private final class FakeRecordingHub: @unchecked Sendable {
     /// A `sync.json` from before #16444 has no `textDays`: it reads and the old shared window applies. The file is
     /// written the way the app wrote it, with `JSONEncoder` (#16642: a hand-written one had JSON objects where a
     /// `[UUID: Int64]` is an array, and read as no file at all).
-    @Test func anOldSyncFileStillReadsWithDaysForBothWindows() throws {
+    @Test func anOldSyncFileStillReadsWithDaysForBothWindows() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let lib = RecordingLibrary(root: root)
+        await lib.waitForLoad()
         let recording = UUID()
         let old = StoreBefore16444(synced: [recording: 3], days: 30, daysKnown: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         try JSONEncoder().encode(old).write(to: root.appendingPathComponent("sync.json"))
         let sync = RecordingSync(library: lib, api: { nil }, audioDaysChanged: { _ in })
+        await sync.waitForLoad()
         #expect(sync.store.synced == [recording: 3] && sync.store.daysKnown, "the old file was read, not replaced by the defaults")
         #expect(sync.audioRetentionDays == 30 && sync.textRetentionDays == 30)
         #expect(sync.store.audioDays == nil, "an old file has no exact field")
@@ -337,7 +343,7 @@ private final class FakeRecordingHub: @unchecked Sendable {
         let hub = FakeRecordingHub()
         let api = api(hub)
         var told: [Int] = []
-        let sync = RecordingSync(library: lib, api: { api }, audioDaysChanged: { told.append($0) })
+        let sync = RecordingSync(library: lib, api: { api }, audioDaysChanged: { told.append($0) }, recording: { .on })
         hub.days = 3
         await sync.syncNow(retryPaused: true)
         #expect(told == [3], "recordingDayKeepDays follows audio_days (docs/assistant/day-recap.md「Watch and phone capabilities」)")
@@ -365,7 +371,7 @@ private final class FakeRecordingHub: @unchecked Sendable {
         let daySync = RecordingDaySync(store: store, library: lib, api: { api }, features: { [RecordingDayContract.feature] },
                                        audioDays: { 14 }, appState: RecordingDayForeground(), noteParts: { _, _ in },
                                        removed: { stopped.append($0) }, removeEverywhere: { _ in }, recapFinal: {})
-        let sync = RecordingSync(library: lib, api: { api }, daySync: { daySync }, audioDaysChanged: { _ in })
+        let sync = RecordingSync(library: lib, api: { api }, daySync: { daySync }, audioDaysChanged: { _ in }, recording: { .on })
         let day = UUID(), second = UUID()
         lib.adoptDay(id: day, day: "2027-01-15", timeZone: "Asia/Shanghai", createdAt: .now)
         sync.noteDayParts(day, [second])
@@ -455,7 +461,7 @@ private final class FakeRecordingHub: @unchecked Sendable {
         hub.deleteThere(ReplayedMeeting.id)
         hub.deleteThere(other.id)
         let api = api(hub)
-        let relaunched = RecordingSync(library: lib, api: { api }, audioDaysChanged: { _ in })
+        let relaunched = RecordingSync(library: lib, api: { api }, audioDaysChanged: { _ in }, recording: { .on })
         await relaunched.syncNow()
         #expect(lib.entry(entry.id) != nil)
         #expect(lib.entry(other.id) == nil, "a recording deleted there still goes here")

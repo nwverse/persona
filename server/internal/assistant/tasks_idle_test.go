@@ -46,7 +46,7 @@ func TestIdleAgentIsClosed(t *testing.T) {
 		t.Fatalf("the todo lost its agent: %+v", a)
 	}
 	off := 0
-	setSettings(t, s, func(v *Settings) { v.IdleCloseHours = &off })
+	setSettings(t, s, func(v *Settings) { v.Closing.SetIdleHours(off) })
 	seen[[2]string{"box", "free"}] = time.Now().Add(-100 * time.Hour)
 	s.closeIdleAgents(ctx, refused, nil, seen)
 	assertFakeRetired(t, f, "free")
@@ -131,7 +131,7 @@ func TestDoneCloseOpenTodoGateRefusesUnsafeSessions(t *testing.T) {
 			assertFakeRetired(t, f)
 			if !tc.missing {
 				s.orphanWatch(t.Context(), now.Add(time.Minute))
-				if o, ok := s.orphanOf(todo.ID); ok {
+				if o, ok := s.orphans.Snapshot(todo.ID); ok {
 					t.Fatalf("the still-running Agent was reported as an orphan: %+v", o)
 				}
 			}
@@ -172,7 +172,7 @@ func TestDoneCloseOnParkedTodoLeavesNoOrphan(t *testing.T) {
 	f.setSessions("box", row)
 	s.orphanWatch(ctx, now.Add(3*time.Minute))
 	cur, _ := s.openTodoOfAgent("box", "session-a")
-	if o, ok := s.orphanOf(todo.ID); ok {
+	if o, ok := s.orphans.Snapshot(todo.ID); ok {
 		t.Fatalf("orphan watch recorded a false orphan: %+v", o)
 	}
 	if sig, ok := s.orphanSignal(cur); ok {
@@ -211,7 +211,7 @@ func TestIdleCloseRetiresNonPaneRuntimesAndProtectsUnsafeSessions(t *testing.T) 
 	}
 	setSettings(t, s, func(v *Settings) {
 		v.Main, v.MainMachineID, v.BackgroundSupervisor, v.BackgroundSupervisorMachineID = "desktop-agy-main", "box", "desktop-agy-sup", "box"
-		v.PinnedConversations = []assistantwire.ConversationPin{{MachineID: "box", ConversationID: "desktop-agy-cpin"}}
+		v.Lists.SetPins([]assistantwire.ConversationPin{{MachineID: "box", ConversationID: "desktop-agy-cpin"}})
 	})
 	s.agentPrefs().SetPins(assistantwire.Pins{Sessions: []string{"box/agy-alias-pin"}})
 	putTodo(s, Todo{ID: "todo-open", Origin: "conv1", UpdatedAt: now, Agents: []TodoAgent{{MachineID: "box", SessionID: "desktop-agy-todo"}}})
@@ -230,4 +230,46 @@ func TestIdleCloseRetiresNonPaneRuntimesAndProtectsUnsafeSessions(t *testing.T) 
 	if slices.Sort(guardedIDs); !slices.Equal(guardedIDs, []string{"desktop-agy-done", "desktop-agy-idle"}) || len(f.retires()) != 0 {
 		t.Fatalf("runtime idle close: retire_guarded=%v stop_if_idle=%v", guardedIDs, f.retires())
 	}
+}
+
+func TestIdleCloseRetiresReleasedStageAgentUnderDoneGrace(t *testing.T) {
+	ctx := context.Background()
+	s, f := newTaskService(t)
+	now := time.Now()
+	s.taskActivity.now = func() time.Time { return now }
+	releasedAt := now.Add(-time.Hour)
+	superseded := idleAgent(now.Add(-45 * time.Minute))
+	superseded.SessionID, superseded.PaneID = "stage-old", "w1:p2"
+	heldByStage := idleAgent(now.Add(-45 * time.Minute))
+	heldByStage.SessionID, heldByStage.PaneID = "stage-cur", "w1:p3"
+	current := idleAgent(now.Add(-45 * time.Minute))
+	current.SessionID, current.PaneID = "active-worker", "w1:p4"
+	f.setSessions("box", superseded, heldByStage, current)
+
+	putTodo(s, Todo{
+		ID:        "todo-rp",
+		Origin:    "conv1",
+		UpdatedAt: now,
+		Agents: []TodoAgent{
+			{MachineID: "box", SessionID: "stage-old", LinkedAt: releasedAt.Add(-time.Hour), ReleasedAt: &releasedAt, Source: "role_pipeline"},
+			{MachineID: "box", SessionID: "stage-cur", LinkedAt: releasedAt.Add(-time.Hour), ReleasedAt: &releasedAt, Source: "role_pipeline"},
+			{MachineID: "box", SessionID: "active-worker", LinkedAt: releasedAt, Source: "role_pipeline"},
+		},
+	})
+	s.rolePipelines.SetCached("todo-rp", &assistantwire.RolePipeline{
+		State:   assistantwire.RolePipelineRunning,
+		Current: 0,
+		Stages:  []assistantwire.RolePipelineStage{{ID: "stage-1", Role: "@dev"}},
+		StageSessions: []assistantwire.RolePipelineStageSession{
+			{StageIndex: 0, MachineID: "box", SessionID: "stage-cur"},
+		},
+	})
+	seen := idleSeen{
+		idlePrimed("box"):        now,
+		{"box", "stage-old"}:     now.Add(-45 * time.Minute),
+		{"box", "stage-cur"}:     now.Add(-45 * time.Minute),
+		{"box", "active-worker"}: now.Add(-45 * time.Minute),
+	}
+	s.closeIdleAgents(ctx, taskCloseRefused{}, nil, seen)
+	assertFakeRetired(t, f, "stage-old")
 }

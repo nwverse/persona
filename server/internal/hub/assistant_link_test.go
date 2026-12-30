@@ -21,31 +21,27 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// Helpers for the tests that drive the assistant through the hub, the way the apps and nodes do.
-
-// shown is what the hub shows of an assistant conversation: the assistant's last snapshot.
 func shown(h *Hub, id string) assistant.SessionView {
-	settleAssistant(h) // what the hub told it so far is in
+	settleAssistant(h)
+	if v, ok := testAssistants.Load(h); ok {
+		if sv, ok := v.(*testAssistant).svc.FleetSessionView(id); ok {
+			return sv
+		}
+	}
 	a := &h.assistant
 	a.mu.RLock()
 	defer a.mu.RUnlock()
 	return a.sessions[id]
 }
-
-// assistantSetting reads one of the assistant's settings as its store has it.
 func assistantSetting(t *testing.T, h *Hub, key string, out any) {
 	t.Helper()
 	if _, err := assistantStoreOf(t, h).Setting(context.Background(), key, out); err != nil {
 		t.Fatal(err)
 	}
 }
-
-// titleBy is who named a conversation, as the assistant saved it.
 func titleBy(t *testing.T, h *Hub, id string) string {
 	t.Helper()
-	var m map[string]struct {
-		By string `json:"by"`
-	}
+	var m map[string]struct{ By string }
 	assistantSetting(t, h, "assistant.titles", &m)
 	return m[id].By
 }
@@ -155,6 +151,7 @@ func TestAssistantPartialSnapshotPreservesExtensionMode(t *testing.T) {
 	h := &Hub{}
 	link := assistantLink{h}
 	c := &busConn{ident: db.BusIdentity{ID: assistantwire.AssistantID}}
+	h.bus.current = map[string]*busConn{c.ident.ID: c}
 	send := func(s assistantwire.Snapshot) {
 		t.Helper()
 		s.Epoch = "test-epoch"
@@ -201,6 +198,7 @@ func TestAssistantPartialSnapshotRevokesPreviouslyRestoredMain(t *testing.T) {
 	h := &Hub{store: store}
 	link := assistantLink{h}
 	c := &busConn{ident: db.BusIdentity{ID: assistantwire.AssistantID}}
+	h.bus.current = map[string]*busConn{c.ident.ID: c}
 	p := principal{Extension: "calendar", Manager: assistantwire.AssistantID, Scopes: []string{extwire.ScopeAgentsPermissionMode}}
 	if _, err := link.keepSnapshot(c, assistantwire.Snapshot{Epoch: "test-epoch", Seq: 1,
 		Sessions: []assistantwire.SessionView{{SessionID: "prior-main", MachineID: "server", OpenedBy: p.Extension}},
@@ -474,5 +472,42 @@ func TestAssistantLinkScratchWorkspaceCapability(t *testing.T) {
 		if err != nil || json.Unmarshal(raw, &out) != nil || len(out.Devices) != 1 || out.Devices[0].ScratchWorkspace != tc.want {
 			t.Fatalf("scratch capability=%s %v", raw, err)
 		}
+	}
+}
+
+func TestReplacedManagerSnapshot(t *testing.T) {
+	for _, partial := range []bool{false, true} {
+		t.Run(map[bool]string{false: "full", true: "partial"}[partial], func(t *testing.T) {
+			h := newTestHub(t)
+			link := assistantLink{h}
+			old := activateTestManager(h, 1)
+			entered, release := make(chan bool), make(chan struct{})
+			done := make(chan error, 1)
+			go func() {
+				entered <- h.busCurrent(old)
+				<-release
+				_, err := link.keepSnapshot(old, assistantwire.Snapshot{Epoch: "old", Seq: 200, Partial: partial,
+					Profile: &assistantwire.Profile{Main: "old"}, Sessions: []assistantwire.SessionView{{SessionID: "old"}}})
+				done <- err
+			}()
+			if !<-entered {
+				t.Fatal("old connection was not active at admission")
+			}
+			current := activateTestManager(h, 2)
+			_, err := link.keepSnapshot(current, assistantwire.Snapshot{Epoch: "new", Seq: 1,
+				Profile: &assistantwire.Profile{Main: "new"}, Sessions: []assistantwire.SessionView{{SessionID: "new"}}})
+			close(release)
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = <-done
+			a := h.assistantOf(devicesOwner)
+			a.mu.Lock()
+			defer a.mu.Unlock()
+			if !errors.Is(err, assistantwire.ErrStaleSnapshot) || a.epoch != "new" || a.seq != 1 ||
+				a.profile.Main != "new" || a.sessions["new"].SessionID != "new" {
+				t.Fatalf("late snapshot: err=%v epoch=%s seq=%d main=%s sessions=%v", err, a.epoch, a.seq, a.profile.Main, a.sessions)
+			}
+		})
 	}
 }

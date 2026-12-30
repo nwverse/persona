@@ -5,10 +5,10 @@ import { resolveSettingsV2Route, SETTINGS_CATEGORY_GROUPS } from "./compat-route
 const resolve = (path: string) => resolveSettingsV2Route(new URL(path, "https://example.invalid"));
 
 describe("Settings v2 destinations", () => {
-  it("keeps the eighteen canonical categories in sidebar order", () => {
+  it("keeps the nineteen canonical categories in sidebar order", () => {
     expect(SETTINGS_CATEGORY_GROUPS).toEqual({
       preferences: ["general", "appearance", "interface-layout", "notifications", "shortcuts"],
-      intelligence: ["assistant", "memory", "knowledge", "automation", "safety"],
+      intelligence: ["assistant", "memory", "knowledge", "automation", "safety", "background-ai"],
       capabilities: ["models", "agents", "repositories", "skills", "integrations"],
       system: ["devices", "hub", "labs"],
     });
@@ -75,6 +75,10 @@ describe("Settings v2 destinations", () => {
     ["/settings?tab=system&safe_ui=1#about-persona", { category: "general", anchor: "about-persona" }],
     ["/settings?tab=hub#about-persona", { category: "general", anchor: "about-persona" }],
     ["/settings/hub#about-persona", { category: "general", anchor: "about-persona" }],
+    ["/settings?tab=hub#read-group", { category: "notifications", anchor: "read-group" }],
+    ["/settings/hub#read-group", { category: "notifications", anchor: "read-group" }],
+    ["/settings?tab=hub#workflow-board", { category: "agents", anchor: "workflow-board" }],
+    ["/settings/hub#workflow-board", { category: "agents", anchor: "workflow-board" }],
     ["/settings?tab=advanced#glass-translucency", { category: "appearance", anchor: "glass-translucency" }],
     ["/settings?tab=advanced#outward-confirmation", { category: "safety", anchor: "outward-confirmation" }],
     ["/settings?tab=persona&manager=work#default-permissions", { category: "safety", anchor: "default-permissions" }],
@@ -127,6 +131,31 @@ describe("Settings v2 destinations", () => {
     expect(resolve(path)).toEqual(destination);
   });
 
+  it.each([
+    "memory-files",
+    "memory-turn-display",
+    "memory-turn-display-switch",
+    "memory-dreaming-switch",
+    "memory-quality",
+    "memory-quality-repeat-memory-cooldown",
+    "memory-quality-preference-source-evidence",
+    "memory-quality-task-outcome-evidence",
+    "memory-quality-style-regression-gate",
+    "memory-quality-weighted-lexical-ranking",
+    "memory-quality-unique-project-alias",
+    "memory-quality-budget-fairness",
+    "memory-quality-quality-report",
+  ])("routes the bare #%s anchor to Memory", (anchor) => {
+    expect(resolve(`/settings#${anchor}`)).toEqual({ category: "memory", anchor });
+  });
+
+  it.each(["memory-files-extra", "memory-turn-display-extra", "memory-quality-unknown", "memory-qualityful"])(
+    "leaves the unrelated bare #%s anchor on General",
+    (anchor) => {
+      expect(resolve(`/settings#${anchor}`)).toEqual({ category: "general", anchor });
+    },
+  );
+
   it("opens direction notes in Task Workspace when it owns them", () => {
     const url = new URL("https://example.invalid/settings?tab=persona#direction-notes");
     expect(resolveSettingsV2Route(url)).toEqual({ category: "memory", anchor: "direction-notes" });
@@ -153,5 +182,112 @@ describe("Settings v2 destinations", () => {
     expect(resolve("/settings/")).toEqual({ category: "general" });
     expect(resolve("/settings?tab=constructor")).toEqual({ category: "general" });
     expect(resolve("/machines#settings-providers")).toBeNull();
+  });
+
+  describe("compaction anchors routing", () => {
+    const anchors = [
+      "auto-compaction",
+      "main-compact-window",
+      "idle-auto-compact",
+      "idle-release",
+    ] as const;
+
+    it.each(anchors)("routes #%s to Automation across bare, legacy persona/assistant, models, and model-config links", (anchor) => {
+      for (const path of [
+        `/settings#${anchor}`,
+        `/settings/#${anchor}`,
+        `/settings?manager=work#${anchor}`,
+        `/settings?tab=persona&manager=work#${anchor}`,
+        `/settings/persona?manager=work#${anchor}`,
+        `/settings?tab=assistant&manager=work#${anchor}`,
+        `/settings/assistant?manager=work#${anchor}`,
+        `/settings?tab=models&manager=work#${anchor}`,
+        `/settings/models?manager=work#${anchor}`,
+        `/settings?tab=models&view=uses&manager=work#${anchor}`,
+        `/settings?tab=model-config&manager=work#${anchor}`,
+        `/settings/model-config?manager=work#${anchor}`,
+        `/settings?tab=automation&manager=work#${anchor}`,
+      ]) {
+        const url = new URL(path, "https://example.invalid");
+        expect(resolveSettingsV2Route(url), path).toEqual({
+          category: "automation",
+          anchor,
+        });
+        if (path.includes("manager=work")) expect(url.searchParams.get("manager")).toBe("work");
+      }
+      expect(
+        resolveSettingsV2Route(new URL(`/settings#${anchor}`, "https://example.invalid"), {
+          fallbackToGeneral: false,
+        }),
+      ).toEqual({ category: "automation", anchor });
+    });
+
+    it("never redirects unrelated model detail links or non-compaction fragments", () => {
+      const on = (path: string) =>
+        resolveSettingsV2Route(new URL(path, "https://example.invalid"));
+      expect(on("/settings?tab=models&purpose=assistant.supervise")).toEqual({ category: "models" });
+      expect(on("/settings?tab=models&purpose=assistant.supervise#settings-model-config")).toEqual({
+        category: "models",
+        anchor: "settings-model-config",
+      });
+      expect(on("/settings?tab=models&purpose=assistant.supervise#readonly-mode")).toEqual({
+        category: "models",
+        anchor: "readonly-mode",
+      });
+      expect(on("/settings?tab=models&purpose=assistant.supervise#auto-compaction")).toEqual({
+        category: "models",
+        anchor: "auto-compaction",
+      });
+      expect(on("/settings?tab=models&launcher=claude#auto-compaction")).toEqual({
+        category: "models",
+        anchor: "auto-compaction",
+      });
+      expect(on("/settings?tab=models&view=connections&add=1#auto-compaction")).toEqual({
+        category: "models",
+        anchor: "auto-compaction",
+      });
+      expect(on("/settings?tab=model-config&purpose=assistant.supervise")).toEqual({
+        category: "models",
+        anchor: "settings-model-config",
+      });
+      expect(on("/settings?tab=model-config&purpose=assistant.supervise#auto-compaction")).toEqual({
+        category: "models",
+        anchor: "auto-compaction",
+      });
+      // Legacy persona/assistant links with explicit model details must stay on Models.
+      expect(on("/settings?tab=persona&purpose=assistant.supervise#main-compact-window")).toEqual({
+        category: "models",
+        anchor: "main-compact-window",
+      });
+      expect(on("/settings?tab=persona&launcher=claude#idle-release")).toEqual({
+        category: "models",
+        anchor: "idle-release",
+      });
+      expect(on("/settings?tab=persona&add=1#idle-auto-compact")).toEqual({
+        category: "models",
+        anchor: "idle-auto-compact",
+      });
+      // Omitted-tab links with explicit model details must also stay on Models.
+      expect(on("/settings?purpose=assistant.supervise#main-compact-window")).toEqual({
+        category: "models",
+        anchor: "main-compact-window",
+      });
+      expect(on("/settings?launcher=claude#idle-release")).toEqual({
+        category: "models",
+        anchor: "idle-release",
+      });
+      expect(on("/settings?add=1#idle-auto-compact")).toEqual({
+        category: "models",
+        anchor: "idle-auto-compact",
+      });
+      expect(on("/settings?tab=models#settings-providers")).toEqual({
+        category: "models",
+        anchor: "settings-providers",
+      });
+      expect(on("/settings/extensions/calendar@work/ui/setup#auto-compaction")).toEqual({
+        category: "integrations",
+        anchor: "auto-compaction",
+      });
+    });
   });
 });

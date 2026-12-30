@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"mime"
 	"mime/multipart"
 	"net/http"
 	"net/textproto"
@@ -72,10 +73,9 @@ func glossaryPrompt(terms []string) string {
 	return strings.Join(parts, ", ")
 }
 
-func transcribeWAV(ctx context.Context, client *http.Client, endpoint, key, model, langHint, prompt string, pcm []byte, chunkStart float64) (sttResult, error) {
-	if client == nil {
-		client = &http.Client{}
-	}
+func transcribeWAV(ctx context.Context, client *http.Client, endpoint, key, model, langHint, prompt string, pcm []byte, chunkStart float64) (result sttResult, err error) {
+	defer func() { err = scrubError(err, key) }()
+	client = guardRedirects(client)
 	wav := encodeWAV(pcm)
 	var body bytes.Buffer
 	mw := multipart.NewWriter(&body)
@@ -121,12 +121,13 @@ func transcribeWAV(ctx context.Context, client *http.Client, endpoint, key, mode
 
 	resp, err := client.Do(req)
 	if err != nil {
+		closeResponseOnError(resp, err)
 		return sttResult{}, &failure{service: serviceASR, kind: failNetwork, err: err}
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		msg := readErrorMessage(resp.Body)
+		msg := readErrorMessageWithKey(resp.Body, key)
 		return sttResult{}, &failure{
 			service: serviceASR,
 			kind:    classifyHTTP(resp.StatusCode, msg),
@@ -144,27 +145,90 @@ func transcribeWAV(ctx context.Context, client *http.Client, endpoint, key, mode
 	}
 
 	chunkDur := samplesToSec(int64(len(pcm) / 2))
-	return parseSTTResponse(raw, resp.Header.Get("Content-Type"), chunkStart, chunkDur)
+	return parseSTTResponseWithKey(raw, resp.Header.Get("Content-Type"), resp.StatusCode, chunkStart, chunkDur, key)
 }
 
-func parseSTTResponse(raw []byte, contentType string, chunkStart, chunkDur float64) (sttResult, error) {
+func isNonEmptyJSONError(raw json.RawMessage) bool {
+	t := bytes.TrimSpace(raw)
+	return len(t) > 0 &&
+		!bytes.Equal(t, []byte("null")) &&
+		!bytes.Equal(t, []byte("false")) &&
+		!bytes.Equal(t, []byte(`""`)) &&
+		!bytes.Equal(t, []byte("{}"))
+}
+
+func parseSTTResponse(raw []byte, contentType string, statusCode int, chunkStart, chunkDur float64) (sttResult, error) {
+	return parseSTTResponseWithKey(raw, contentType, statusCode, chunkStart, chunkDur, "")
+}
+
+func parseSTTResponseWithKey(raw []byte, contentType string, statusCode int, chunkStart, chunkDur float64, key string) (sttResult, error) {
 	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 {
-		return sttResult{duration: chunkDur}, nil
+	if statusCode == http.StatusNoContent || len(trimmed) == 0 {
+		// A 2xx transcription response must carry a body; an empty or 204 reply
+		// is a malformed upstream, not a successful empty transcript.
+		return sttResult{}, &failure{
+			service: serviceASR,
+			kind:    failFailed,
+			status:  statusCode,
+			msg:     "empty transcription response from server",
+		}
+	}
+
+	plainTextResult := func() sttResult {
+		text := strings.TrimSpace(string(trimmed))
+		out := sttResult{duration: chunkDur}
+		if text != "" {
+			out.sentences = []sttSentence{{start: chunkStart, end: chunkStart + chunkDur, text: text}}
+		}
+		return out
+	}
+
+	mediaType, _, _ := mime.ParseMediaType(contentType)
+	if trimmed[0] != '{' && mediaType == "text/plain" {
+		// Some minimal servers ignore verbose_json and return text/plain.
+		return plainTextResult(), nil
+	}
+
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(trimmed, &obj); err != nil {
+		if mediaType == "text/plain" {
+			return plainTextResult(), nil
+		}
+		return sttResult{}, &failure{service: serviceASR, kind: failFailed, status: statusCode, err: fmt.Errorf("decode transcription response: %w", err)}
+	}
+	if obj == nil {
+		return sttResult{}, &failure{service: serviceASR, kind: failFailed, status: statusCode, msg: "unexpected null transcription response"}
+	}
+	if errRaw, hasErr := obj["error"]; hasErr && isNonEmptyJSONError(errRaw) {
+		msg := readErrorMessageWithKey(bytes.NewReader(trimmed), key)
+		if msg == "" {
+			msg = cut(redactSecrets(string(bytes.TrimSpace(errRaw)), key), 200)
+		}
+		return sttResult{}, &failure{
+			service: serviceASR,
+			kind:    classifyHTTP(statusCode, msg),
+			status:  statusCode,
+			msg:     msg,
+		}
+	}
+	_, hasText := obj["text"]
+	_, hasSegments := obj["segments"]
+	if !hasText && !hasSegments {
+		msg := readErrorMessageWithKey(bytes.NewReader(trimmed), key)
+		if msg == "" {
+			msg = "unexpected JSON response without transcription text"
+		}
+		return sttResult{}, &failure{
+			service: serviceASR,
+			kind:    classifyHTTP(statusCode, msg),
+			status:  statusCode,
+			msg:     msg,
+		}
 	}
 
 	var parsed sttAPIResponse
 	if err := json.Unmarshal(trimmed, &parsed); err != nil {
-		// Some minimal servers ignore verbose_json and return text/plain.
-		if strings.HasPrefix(strings.ToLower(contentType), "text/plain") {
-			text := strings.TrimSpace(string(trimmed))
-			out := sttResult{duration: chunkDur}
-			if text != "" {
-				out.sentences = []sttSentence{{start: chunkStart, end: chunkStart + chunkDur, text: text}}
-			}
-			return out, nil
-		}
-		return sttResult{}, &failure{service: serviceASR, kind: failFailed, err: fmt.Errorf("decode transcription response: %w", err)}
+		return sttResult{}, &failure{service: serviceASR, kind: failFailed, status: statusCode, err: fmt.Errorf("decode transcription response: %w", err)}
 	}
 
 	dur := parsed.Duration

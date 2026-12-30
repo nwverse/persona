@@ -2,7 +2,6 @@ package archguard
 
 import (
 	"go/ast"
-	"go/token"
 	"maps"
 	"slices"
 	"strings"
@@ -37,8 +36,8 @@ const inboxCentralHint = "register the Inbox's entries through its module instea
 // TestCentralFilesNameNoInboxCode fails when bus.go or handler.go names an identifier with "inbox" in it (any case),
 // or service.go uses one inboxCentralNames does not allow, or more often than it allows. Comments do not count.
 func TestCentralFilesNameNoInboxCode(t *testing.T) {
-	fset := token.NewFileSet()
-	files := assistantFiles(t, fset)
+	t.Parallel()
+	fset, files := assistantFiles(t)
 	for _, name := range []string{"bus.go", "handler.go", "service.go"} {
 		f := files[name]
 		if f == nil {

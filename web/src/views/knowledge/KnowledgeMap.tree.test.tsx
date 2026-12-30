@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { initI18n } from "../../i18n";
 import { setToken } from "../../lib/api";
 import type { TreeEntry } from "../../lib/kb-tree";
-import { setRosterDefault } from "../../lib/manager-choice";
+import { chooseManager, MANAGER_HEADER, resetManagerChoice, setRosterDefault } from "../../lib/manager-choice";
 import { Toasts } from "../../ui/atoms";
 import { KnowledgeMap } from "./KnowledgeMap";
 
@@ -24,6 +24,10 @@ const answer = async (match: (r: Request) => boolean, value: unknown, status = 2
 const get = (path: string) => (r: Request) => (r.init?.method ?? "GET") === "GET" && r.url.endsWith(path);
 const put = (path: string) => (r: Request) => r.init?.method === "PUT" && r.url.endsWith(path);
 const body = (r: Request) => JSON.parse(String(r.init.body));
+const managerHeader = (r: Request) => new Headers(r.init.headers).get(MANAGER_HEADER);
+const flushRequests = async () => {
+  for (let i = 0; i < 8; i++) await act(async () => { await Promise.resolve(); });
+};
 
 const p = (id: string, name: string, extra: Partial<TreeEntry> = {}): TreeEntry => ({ kind: "projects", id, name, relevance: 0, extra: "short · active", ...extra });
 const items = [
@@ -35,6 +39,7 @@ const items = [
 beforeEach(async () => {
   await initI18n("en");
   localStorage.clear();
+  resetManagerChoice();
   setToken("synthetic-owner-a");
   setRosterDefault("assistant");
   requests = [];
@@ -124,6 +129,129 @@ describe("the project tree view", () => {
     expect(body(requests.find(put("/kb/projects/garden-app"))!)).toEqual({ milestone: { title: "Launch", target: "", state: "open" } });
   });
 
+  it("locks milestone save and remove while in flight and sends one PUT per rapid double click", async () => {
+    await openTree();
+    await act(async () => node("garden-app").dispatchEvent(new MouseEvent("click", { bubbles: true })));
+    await answer(get("/kb/projects/garden-app"), { detail: { kind: "projects", id: "garden-app", path: "", log: [] }, tree: { ancestors: [], children: [], milestones: [], depth: 1 } });
+    const home = host.querySelector('aside [data-project-home="garden-app"]')!;
+    const add = [...home.querySelectorAll("button")].find((b) => b.textContent === "Add")!;
+    await act(async () => add.click());
+    const form = home.querySelector("[data-milestone-form]") as HTMLFormElement;
+    const title = form.querySelector("#ms-title") as HTMLInputElement;
+    await act(async () => {
+      const set = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+      set.call(title, "Launch");
+      title.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    const save = [...form.querySelectorAll("button")].find((b) => b.textContent === "Save") as HTMLButtonElement;
+    await act(async () => {
+      form.requestSubmit();
+      form.requestSubmit();
+      save.click();
+    });
+    expect(requests.filter(put("/kb/projects/garden-app"))).toHaveLength(1);
+    expect(save.disabled).toBe(true);
+    expect(save.getAttribute("aria-busy")).toBe("true");
+
+    // Removing an existing milestone is guarded the same way.
+    await act(async () => node("seeds").dispatchEvent(new MouseEvent("click", { bubbles: true })));
+    await answer(get("/kb/projects/seeds"), { detail: { kind: "projects", id: "seeds", path: "", log: [] }, tree: { ancestors: [], children: [], milestones: [{ id: "m1", title: "Beta out", target: "2026-12-15", state: "open" }], depth: 2 } });
+    const seedsHome = host.querySelector('aside [data-project-home="seeds"]')!;
+    const row = [...seedsHome.querySelectorAll("button")].find((b) => b.textContent?.includes("Beta out"))!;
+    await act(async () => row.click());
+    const removeForm = seedsHome.querySelector("[data-milestone-form]") as HTMLFormElement;
+    const remove = [...removeForm.querySelectorAll("button")].find((b) => b.textContent === "Remove") as HTMLButtonElement;
+    await act(async () => {
+      remove.click();
+      remove.click();
+    });
+    expect(requests.filter(put("/kb/projects/seeds"))).toHaveLength(1);
+    expect(remove.disabled).toBe(true);
+  });
+
+  it("keeps the milestone lock after closing and reopening the narrow-screen sheet", async () => {
+    await openTree();
+    await act(async () => node("garden-app").dispatchEvent(new MouseEvent("click", { bubbles: true })));
+    await answer(get("/kb/projects/garden-app"), { detail: { kind: "projects", id: "garden-app", path: "", log: [] }, tree: { ancestors: [], children: [], milestones: [], depth: 1 } });
+    const sheet = host.querySelector("[data-tree-sheet]")!;
+    expect(sheet).toBeTruthy();
+    const add = [...sheet.querySelectorAll("button")].find((b) => b.textContent === "Add")!;
+    await act(async () => add.click());
+    const form = sheet.querySelector("[data-milestone-form]") as HTMLFormElement;
+    const title = form.querySelector("#ms-title") as HTMLInputElement;
+    await act(async () => {
+      const set = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+      set.call(title, "Launch");
+      title.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await act(async () => {
+      form.requestSubmit();
+      form.requestSubmit();
+    });
+    expect(requests.filter(put("/kb/projects/garden-app"))).toHaveLength(1);
+    expect([...form.querySelectorAll("button")].find((b) => b.textContent === "Save")?.getAttribute("aria-busy")).toBe("true");
+
+    // Close the sheet (unmounts its panel) and reopen it while the save is still in flight.
+    const close = sheet.querySelector<HTMLButtonElement>('button[aria-label="Close"]')!;
+    await act(async () => close.click());
+    expect(host.querySelector("[data-tree-sheet]")).toBeNull();
+    await act(async () => node("garden-app").dispatchEvent(new MouseEvent("click", { bubbles: true })));
+    await answer(get("/kb/projects/garden-app"), { detail: { kind: "projects", id: "garden-app", path: "", log: [] }, tree: { ancestors: [], children: [], milestones: [], depth: 1 } });
+    const reopened = host.querySelector("[data-tree-sheet]")!;
+    const addAgain = [...reopened.querySelectorAll("button")].find((b) => b.textContent === "Add")!;
+    await act(async () => addAgain.click());
+    const reopenedForm = reopened.querySelector("[data-milestone-form]") as HTMLFormElement;
+    const saveAgain = [...reopenedForm.querySelectorAll("button")].find((b) => b.textContent === "Save") as HTMLButtonElement;
+    expect(saveAgain.disabled).toBe(true);
+    expect(saveAgain.getAttribute("aria-busy")).toBe("true");
+  });
+
+  it("does not let an old project's milestone success close another project's draft editor", async () => {
+    await openTree();
+    await act(async () => node("garden-app").dispatchEvent(new MouseEvent("click", { bubbles: true })));
+    await answer(get("/kb/projects/garden-app"), { detail: { kind: "projects", id: "garden-app", path: "", log: [] }, tree: { ancestors: [], children: [], milestones: [], depth: 1 } });
+    const garden = host.querySelector('aside [data-project-home="garden-app"]')!;
+    await act(async () => [...garden.querySelectorAll("button")].find((b) => b.textContent === "Add")!.click());
+    const oldForm = garden.querySelector("[data-milestone-form]") as HTMLFormElement;
+    const oldTitle = oldForm.querySelector("#ms-title") as HTMLInputElement;
+    await act(async () => {
+      const set = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+      set.call(oldTitle, "Old");
+      oldTitle.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await act(async () => oldForm.requestSubmit());
+    expect(requests.filter(put("/kb/projects/garden-app"))).toHaveLength(1);
+
+    // Switch to another project and start a draft while the old save is still pending.
+    await act(async () => node("seeds").dispatchEvent(new MouseEvent("click", { bubbles: true })));
+    await answer(get("/kb/projects/seeds"), { detail: { kind: "projects", id: "seeds", path: "", log: [] }, tree: { ancestors: [], children: [], milestones: [], depth: 2 } });
+    const seeds = host.querySelector('aside [data-project-home="seeds"]')!;
+    await act(async () => [...seeds.querySelectorAll("button")].find((b) => b.textContent === "Add")!.click());
+    const draftForm = seeds.querySelector("[data-milestone-form]") as HTMLFormElement;
+    const draftTitle = draftForm.querySelector("#ms-title") as HTMLInputElement;
+    await act(async () => {
+      const set = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+      set.call(draftTitle, "New draft");
+      draftTitle.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+
+    await answer(put("/kb/projects/garden-app"), { id: "garden-app", undo: { milestones: [] } });
+    await flushRequests();
+    const stillThere = host.querySelector('aside [data-project-home="seeds"] [data-milestone-form]') as HTMLFormElement | null;
+    expect(stillThere).not.toBeNull();
+    expect((stillThere!.querySelector("#ms-title") as HTMLInputElement).value).toBe("New draft");
+  });
+
+  it("strips a trailing HTTP status tail from a failed project move toast", async () => {
+    await openTree();
+    await act(async () => node("docs-site").dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, clientX: 10, clientY: 10 })));
+    await act(async () => ([...document.querySelectorAll('[role="menuitem"]')].find((b) => b.textContent?.includes("Move to…")) as HTMLElement).click());
+    await act(async () => ([...document.querySelectorAll('[role="menuitem"]')].find((b) => b.textContent?.includes("Seeds")) as HTMLElement).click());
+    await answer(put("/kb/projects/docs-site"), { user_message: "That parent could not be saved." }, 500);
+    expect(document.body.textContent).toContain("That parent could not be saved.");
+    expect(document.body.textContent).not.toContain("HTTP 500");
+  });
+
   it("drags a project onto another: invalid targets dim with the reason, the drop moves it", async () => {
     await openTree();
     const zoom = Number(/(\d+)%/.exec(host.textContent ?? "")![1]) / 100;
@@ -173,5 +301,108 @@ describe("the project tree view", () => {
     const move = requests.find(put("/kb/projects/garden-app"));
     expect(move, "the drop moved Garden app").toBeDefined();
     expect(body(move!)).toEqual({ parent: "docs-site" });
+  });
+
+  it("closes an open node menu when hub default assistant rotates and never routes Rename or Move to the new assistant", async () => {
+    await openTree();
+    await act(async () => node("garden-app").dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, clientX: 10, clientY: 10 })));
+    expect(document.querySelectorAll('[role="menuitem"]').length).toBeGreaterThan(0);
+
+    // Hub rotates default assistant while the right-click node menu is open.
+    await act(async () => setRosterDefault("m-b"));
+    expect(document.querySelectorAll('[role="menuitem"]')).toHaveLength(0);
+    expect(requests.filter(put("/kb/projects/garden-app"))).toHaveLength(0);
+
+    // Rotating back to the original assistant must not zombie-reopen the dismissed menu.
+    await act(async () => setRosterDefault("assistant"));
+    expect(document.querySelectorAll('[role="menuitem"]')).toHaveLength(0);
+
+    // Also verify when the Rename input is already open inside the menu before default rotation.
+    await answer((r) => get("/kb/projects")(r) && managerHeader(r) === "assistant", { items, tags: ["home"] });
+    await act(async () => node("garden-app").dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, clientX: 10, clientY: 10 })));
+    const renameItem = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find((el) => el.textContent?.includes("Rename"))!;
+    await act(async () => renameItem.click());
+    expect(document.querySelector("[data-menu] input")).toBeTruthy();
+
+    await act(async () => setRosterDefault("m-b"));
+    expect(document.querySelector("[data-menu]")).toBeNull();
+    expect(requests.filter(put("/kb/projects/garden-app"))).toHaveLength(0);
+
+    // Also verify explicit assistant switch closes an open Move submenu from ProjectHome's ⋯ button.
+    await act(async () => setRosterDefault("assistant"));
+    await answer((r) => get("/kb/projects")(r) && managerHeader(r) === "assistant", { items, tags: ["home"] });
+    await act(async () => node("garden-app").dispatchEvent(new MouseEvent("click", { bubbles: true })));
+    await answer((r) => get("/kb/projects/garden-app")(r) && managerHeader(r) === "assistant", { detail: { kind: "projects", id: "garden-app", path: "", log: [] }, tree: { ancestors: [], children: [], milestones: [], depth: 1 } });
+    const actionsBtn = host.querySelector<HTMLButtonElement>('aside [data-project-home="garden-app"] button[aria-label="Move, rename, milestone"]')!;
+    await act(async () => actionsBtn.click());
+    const moveRow = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find((el) => el.textContent?.includes("Move to…"))!;
+    await act(async () => moveRow.click());
+    expect(document.querySelectorAll('[role="menuitem"]').length).toBeGreaterThan(3);
+
+    await act(async () => chooseManager("m-b"));
+    expect(document.querySelector("[data-menu]")).toBeNull();
+    expect(requests.filter(put("/kb/projects/garden-app"))).toHaveLength(0);
+  });
+
+  it("keeps an open cold-start node menu working after roster confirms the same default assistant and pins its header", async () => {
+    resetManagerChoice();
+    await openTree();
+    expect(managerHeader(requests.find(get("/kb/projects"))!)).toBeNull();
+
+    // Open node menu before live roster confirmation.
+    await act(async () => node("garden-app").dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, clientX: 10, clientY: 10 })));
+    expect(document.querySelectorAll('[role="menuitem"]').length).toBeGreaterThan(0);
+
+    // Live roster confirms the unchanged default assistant: menu stays open and Rename succeeds with pinned header.
+    await act(async () => setRosterDefault("assistant"));
+    const renameItem = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find((el) => el.textContent?.includes("Rename"));
+    expect(renameItem).toBeTruthy();
+    await act(async () => renameItem!.click());
+    const input = document.querySelector<HTMLInputElement>("[data-menu] input")!;
+    expect(input).toBeTruthy();
+    await act(async () => {
+      const set = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+      set.call(input, "Garden v2");
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await act(async () => {
+      input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    });
+    const renamePut = requests.find(put("/kb/projects/garden-app"));
+    expect(renamePut).toBeDefined();
+    expect(body(renamePut!)).toEqual({ name: "Garden v2" });
+    expect(managerHeader(renamePut!)).toBe("assistant");
+    await answer(put("/kb/projects/garden-app"), { id: "garden-app" });
+    await flushRequests();
+
+    // Move from a cold-start menu after confirming the same default assistant also succeeds with pinned header.
+    await act(async () => root.render(null));
+    resetManagerChoice();
+    requests = [];
+    await openTree();
+    await act(async () => node("garden-app").dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, clientX: 10, clientY: 10 })));
+    await act(async () => setRosterDefault("assistant"));
+    const moveRow = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find((el) => el.textContent?.includes("Move to…"))!;
+    expect(moveRow).toBeTruthy();
+    await act(async () => moveRow.click());
+    const docsRow = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find((el) => el.textContent?.includes("Docs site"))!;
+    await act(async () => docsRow.click());
+    const movePut = requests.find(put("/kb/projects/garden-app"));
+    expect(movePut).toBeDefined();
+    expect(body(movePut!)).toEqual({ parent: "docs-site" });
+    expect(managerHeader(movePut!)).toBe("assistant");
+    await answer(put("/kb/projects/garden-app"), { id: "garden-app", undo: { parent: "" } });
+    await flushRequests();
+
+    // Opening a cold-start menu then having the roster reveal a DIFFERENT default assistant must close the menu.
+    await act(async () => root.render(null));
+    resetManagerChoice();
+    requests = [];
+    await openTree();
+    await act(async () => node("garden-app").dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, clientX: 10, clientY: 10 })));
+    expect(document.querySelectorAll('[role="menuitem"]').length).toBeGreaterThan(0);
+    await act(async () => setRosterDefault("m-b"));
+    expect(document.querySelector("[data-menu]")).toBeNull();
+    expect(requests.filter(put("/kb/projects/garden-app"))).toHaveLength(0);
   });
 });

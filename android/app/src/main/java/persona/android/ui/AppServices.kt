@@ -79,6 +79,8 @@ class ShellSession(
     val assistantManagement: AssistantManagement? = null,
     /** Selected hub group review & second-opinion API; null in demo mode. */
     val review: ReviewApi? = null,
+    /** Dictation the selected hub transcribes; null in demo mode. */
+    val dictation: persona.core.contracts.api.HubDictation? = null,
     /** Scoped Tasks Kernel clients; null in demo mode. */
     val coreTasksApi: CoreTasksApi? = null,
     val personalTodosApi: PersonalTodosApi? = null,
@@ -135,6 +137,7 @@ class AppServices @Inject constructor(
     private val computers: ComputerPairing,
     private val privilegedShell: PrivilegedShellController,
     private val standingAuthorizations: StandingAuthorizationsSource,
+    private val managerRoster: persona.android.di.ManagerRosterSource,
 ) {
     private val app = application as PersonaApp
     /** Terminal, files, chat actions and machine metrics of every hub group (docs/android/android.md "Multiple hubs"). */
@@ -180,11 +183,41 @@ class AppServices @Inject constructor(
                 fun current() = app.hub.value === hub
                 // Each carried module's part of this pairing (Modules.kt); its calls follow the live route with the pairing's
                 // pinned client and active route's token, like metrics.
-                val moduleServices = persona.android.Modules.carried.services(moduleHubFor(data.scope.path, hub, ::current))
+                val moduleServices = persona.android.Modules.carried.services(moduleHubFor(data.scope.path, hub, ::current, data.coroutineScope))
                 val phoneTransport = data.credentials.deviceId?.let { HubPhoneToolsTransport(socket) }
                 // Generic device relay channels (device_relay_call / device_relay_cancel) share the same socket hook; a
                 // channel's owner (remote screen control in PhoneToolsRuntime) collects its calls from this transport.
-                val deviceRelayTransport = data.credentials.deviceId?.let { HubDeviceRelayTransport(socket) }
+                val deviceRelayTransport = data.credentials.deviceId?.let { deviceId ->
+                    HubDeviceRelayTransport(
+                        connection = socket,
+                        expectedDeviceId = deviceId,
+                        activeManagerIds = {
+                            // A roster that has not loaded yet leaves the authenticated live hub session authoritative;
+                            // once loaded, a removed or unknown manager is rejected on the phone as well.
+                            managerRoster.roster.value?.installed?.map { it.id }?.toSet()
+                        },
+                    )
+                }
+                // The protected health-read channel is foreground-only and read-only. Its cursor state is isolated by
+                // the host-verified manager/installation/generation and cleared on socket or account teardown.
+                val healthReadBridge = deviceRelayTransport?.let { transport ->
+                    persona.platform.phonetools.createHealthReadBridge(
+                        context = app,
+                        connection = socket,
+                        transport = transport,
+                        scope = data.coroutineScope,
+                        deviceId = checkNotNull(data.credentials.deviceId),
+                        deviceName = android.os.Build.MANUFACTURER.orEmpty().trim() + " " +
+                            android.os.Build.MODEL.orEmpty().trim(),
+                        appVersion = runCatching {
+                            app.packageManager.getPackageInfo(app.packageName, 0).versionName.orEmpty()
+                        }.getOrDefault(""),
+                        foreground = {
+                            ProcessLifecycleOwner.get().lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) ||
+                                persona.android.assist.AssistOverlayPresence.visible.value
+                        },
+                    ).also { it.start() }
+                }
                 // A remote screen control task keeps the connection's foreground service while it runs; a service it
                 // started is stopped again afterwards unless Persona is on screen.
                 var controlStartedHubService = false
@@ -242,7 +275,7 @@ class AppServices @Inject constructor(
                     computers = computers, listAdapter = app.agentListAdapter, knowledgeNamespace = stack.namespace,
                     savedPromptsConnection = socket, hostAbilities = shell.hostAbilities, sidebarNavigation = stack.sidebarNavigation,
                     countsViews = stack.countsViews, assistantManagement = stack.bindings.assistantManagement,
-                    review = stack.bindings.review, coreTasksApi = stack.coreTasksApi,
+                    review = stack.bindings.review, dictation = stack.bindings.dictation, coreTasksApi = stack.coreTasksApi,
                     personalTodosApi = stack.personalTodosApi, assistantModulesApi = stack.assistantModulesApi,
                     capabilitiesCatalogApi = stack.capabilitiesCatalogApi,
                     integrationsProjectionApi = stack.integrationsProjectionApi, panes = shell.panes,
@@ -274,6 +307,7 @@ class AppServices @Inject constructor(
                     moduleServices.values.forEach { it.close() }
                     knowledgeState.value = null
                     socket.phoneMessageHandler = null
+                    healthReadBridge?.close()
                     phone?.close()
                     deviceRelayTransport?.close()
                     phoneTransport?.close()
@@ -382,11 +416,20 @@ internal fun moduleHubFor(
     identity: String,
     hub: persona.android.data.Hub,
     isCurrent: () -> Boolean,
+    scope: CoroutineScope? = null,
 ): persona.core.moduleapi.ModuleHub {
     val socket = hub.connection
+    val onlineFlow = if (scope != null) {
+        socket.state
+            .map { it == ConnectionState.Online }
+            .stateIn(scope, SharingStarted.Eagerly, socket.state.value == ConnectionState.Online)
+    } else {
+        MutableStateFlow(socket.state.value == ConnectionState.Online)
+    }
     return object : persona.core.moduleapi.ModuleHub {
         override val identity = identity
         override val features = socket.serverFeatures
+        override val online = onlineFlow
         override val token: String get() = socket.token
         override val http = socket.http.client
         override fun address() = socket.route.value?.endpoint?.url
@@ -421,6 +464,9 @@ internal class OnlyWithRoute(private val delegate: KnowledgeRepository, private 
         routed { delegate }.editProjectLesson(projectId, lessonId, text)
     override suspend fun deleteProjectLesson(projectId: String, lessonId: String) =
         routed { delegate }.deleteProjectLesson(projectId, lessonId)
+    override suspend fun projectMemory(projectId: String) = routed { delegate }.projectMemory(projectId)
+    override suspend fun retireProjectMemory(projectId: String, recordId: String, reason: String) =
+        routed { delegate }.retireProjectMemory(projectId, recordId, reason)
     override suspend fun makeMinutes(id: String) = routed { delegate }.makeMinutes(id)
     override suspend fun addMinutesTodos(id: String, version: Int, actions: List<String>) =
         routed { delegate }.addMinutesTodos(id, version, actions)
@@ -443,6 +489,23 @@ internal class OnlyWithRoute(private val delegate: KnowledgeRepository, private 
     override suspend fun joinLarkMeeting(request: LarkMeetingJoinRequest) = routed { delegate }.joinLarkMeeting(request)
     override suspend fun larkMeetingJoinStatus(recordingId: LarkJoinRecordingID) = routed { delegate }.larkMeetingJoinStatus(recordingId)
     override suspend fun configureFeishuMeetingPermissions() = routed { delegate }.configureFeishuMeetingPermissions()
+    override suspend fun meetingsUpcoming(days: Int, from: String?) =
+        routed { delegate }.meetingsUpcoming(days, from)
+    override suspend fun meetingsCalendarGrant(provider: MeetingProviderID) =
+        routed { delegate }.meetingsCalendarGrant(provider)
+    override suspend fun meetingsJoin(request: MeetingJoinRequest) =
+        routed { delegate }.meetingsJoin(request)
+    override suspend fun meetingsJoinStatus(id: MeetingJoinID) =
+        routed { delegate }.meetingsJoinStatus(id)
+    override suspend fun meetingsCancelJoin(id: MeetingJoinID) =
+        routed { delegate }.meetingsCancelJoin(id)
+    override suspend fun meetingsBookings() = routed { delegate }.meetingsBookings()
+    override suspend fun meetingsBook(request: MeetingBookingRequest) =
+        routed { delegate }.meetingsBook(request)
+    override suspend fun meetingsSkipBooking(id: MeetingBookingID, eventId: MeetingEventID?) =
+        routed { delegate }.meetingsSkipBooking(id, eventId)
+    override suspend fun meetingsCancelBooking(id: MeetingBookingID, repeat: MeetingBookingRepeat) =
+        routed { delegate }.meetingsCancelBooking(id, repeat)
 }
 
 @Module

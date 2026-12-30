@@ -90,7 +90,8 @@ func (c *Component) searchLoadIncremental(ctx context.Context, st searchStore, i
 	defer c.search.mu.Unlock()
 	c.search.cursors, c.search.readRev, c.search.readAt, c.search.retry, c.search.refusal, c.search.gone = nil, nil, nil, nil, nil, nil
 	c.search.missingRev = nil
-	c.search.prefix, c.search.verify = map[searchKey]string{}, map[searchKey]*verifyState{}
+	c.search.prefix = map[searchKey]string{}
+	c.search.clearVerifyLocked()
 	c.search.init()
 	for _, r := range rows {
 		if c.host.ConversationAvailable(ctx, r.MachineID, r.SessionID) != nil {
@@ -137,6 +138,10 @@ func (c *Component) caughtUpKeys(list []proto.Session) ([]db.SearchConversationK
 		if rev, missing := c.search.missingRev[k]; missing && rev == ver {
 			continue
 		}
+		// A refusal, like a missing transcript, cannot publish a partial stage.
+		if _, refused := c.search.refusal[k]; refused {
+			continue
+		}
 		if _, ok := c.search.cursors[k]; !ok {
 			return nil, false
 		}
@@ -180,7 +185,7 @@ func (c *Component) swapStaged(ctx context.Context, st searchStore, caughtUp []d
 		c.search.loaded = false // force searchLoad to reload active cursors (including preserved live chats)
 		wasRebuild := c.search.rebuild
 		c.search.rebuild, c.search.rebuildGen = false, ""
-		c.search.verify = map[searchKey]*verifyState{}
+		c.search.clearVerifyLocked()
 		c.search.mu.Unlock()
 		if wasRebuild {
 			c.host.Logf("assistant: search index: staged rebuild swapped; cursors will be reloaded next sweep")
@@ -190,7 +195,7 @@ func (c *Component) swapStaged(ctx context.Context, st searchStore, caughtUp []d
 	c.search.mu.Lock()
 	wasRebuild := c.search.rebuild
 	c.search.rebuild, c.search.rebuildGen = false, ""
-	c.search.verify = map[searchKey]*verifyState{}
+	c.search.clearVerifyLocked()
 	c.search.mu.Unlock()
 	if wasRebuild {
 		c.host.Logf("assistant: search index: staged rebuild caught up; swapped into the live index")
@@ -221,6 +226,10 @@ func (c *Component) reloadActiveCursors(ctx context.Context, st searchStore) err
 		prefixes[k] = r.PrefixHash
 	}
 	c.search.cursors, c.search.prefix = cursors, prefixes
+	// Refused chats kept their live cursors instead of the staged ones.
+	if len(c.search.refusal) > 0 {
+		c.search.refusalsDirty = true
+	}
 	for k := range c.search.readRev {
 		if _, ok := cursors[k]; !ok {
 			delete(c.search.readRev, k)

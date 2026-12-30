@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+	"github.com/nwverse/persona/server/internal/hub/extterminal/socketflow"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/proxyproto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -31,7 +32,7 @@ import (
 func BenchmarkSocketFrameMeter(b *testing.B) {
 	h := &Hub{logger: log.New(io.Discard, "", 0)}
 	c := &client{hub: h, device: "sample-device", meta: clientMeta{Platform: "iOS-App"}}
-	c.startSocketTraffic()
+	c.startSocketTraffic(false)
 	b.Cleanup(func() { c.rotateSocketTraffic(time.Now(), true); h.flushTraffic(time.Now(), true) })
 	for b.Loop() {
 		if c.meter != nil {
@@ -160,7 +161,7 @@ func TestHubWSHistoryHeartbeat(t *testing.T) {
 func TestHubWSHistoryMeter(t *testing.T) {
 	h := &Hub{logger: log.New(io.Discard, "", 0)}
 	c := &client{hub: h, device: "fixture"}
-	c.startSocketTraffic()
+	c.startSocketTraffic(false)
 	now := time.Now()
 	var workers sync.WaitGroup
 	for i, d := range []*socketFrameDirection{&c.meter.read, &c.meter.written} {
@@ -185,6 +186,9 @@ func TestHubWSHistoryMeter(t *testing.T) {
 	for k, row := range h.traffic.rows {
 		if k.identity != trafficIdentity(c.device) || row.maxBytes > row.bytes || row.count == 0 {
 			t.Fatalf("invalid bucket %+v: %+v", k, row)
+		}
+		if k.event != "websocket_frame" { // the socket's compression row (startSocketTraffic) is no frame
+			continue
 		}
 		i := 0
 		if k.action == "written" {
@@ -523,18 +527,20 @@ func TestHubWSHistoryProxyPorts(t *testing.T) {
 // complete replay and a large pending snapshot before orderly shutdown joins it.
 func TestHubWSHistoryResumeBurstAndShutdown(t *testing.T) {
 	h, srv := bodyHub(t)
-	h.reported.interactions = map[string]proto.Interaction{}
+	seedCards := make([]proto.Interaction, 0, 570)
 	for i := range 570 {
-		id := strconv.Itoa(i)
-		h.reported.interactions[id] = proto.Interaction{ID: id}
+		seedCards = append(seedCards, proto.Interaction{ID: strconv.Itoa(i)})
 	}
-	h.events = newEventLog()
+	replacePending(h, "", seedCards)
+	h.mu.Lock()
+	h.replay.Rotate(socketflow.NewStream("test"))
 	for range 300 {
-		h.events.add([]byte(`{"type":"notice"}`), false, time.Now())
+		h.replay.Append("notice", []byte(`{"type":"notice"}`), false, false, time.Now(), randomHex)
 	}
+	h.mu.Unlock()
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 	defer cancel()
-	ws, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(srv.URL, "http")+"/api/v1/ws?token="+h.cfg.Token+"&event_stream="+h.events.stream+"&event_seq=0", &websocket.DialOptions{HTTPHeader: http.Header{"X-Persona-Client-Protocol": {"2"}, "X-Persona-Min-Hub-Protocol": {"1"}}})
+	ws, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(srv.URL, "http")+"/api/v1/ws?token="+h.cfg.Token+"&event_stream=test&event_seq=0", &websocket.DialOptions{HTTPHeader: http.Header{"X-Persona-Client-Protocol": {"2"}, "X-Persona-Min-Hub-Protocol": {"1"}}})
 	if err != nil {
 		t.Fatal(err)
 	}

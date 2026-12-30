@@ -23,31 +23,36 @@ func FormerMorningRoutine4() string {
 	return strings.TrimSuffix(morningRoutineFormer4, "\n") // The renderer omitted the file's final newline.
 }
 
+//go:embed routine_evening_former3.md
+var eveningRoutineFormer3 string
+
+// FormerEveningRoutine3 returns the saved default before the closing question about Reminders was dropped.
+func FormerEveningRoutine3() string {
+	return strings.TrimSuffix(eveningRoutineFormer3, "\n") // The renderer omitted the file's final newline.
+}
+
 const (
-	Feature             = nodeproto.PersonaContracts
-	StateDir            = ".jarvis"
-	MCPServer           = "jarvis"
-	SettingsTool        = "jarvis_settings"
-	VoiceTool           = "ask_jarvis"
-	RuntimeProtocol     = "jarvis-runtime.v1"
-	NodeUpgrade         = "jarvis-node"
-	PushInfo            = "jarvis push v1"
-	GrantAAD            = "jarvis relay grant v1"
-	ActivityAttributes  = "JarvisActivityAttributes"
-	WakeField           = "jarvis_wake"
-	StartedField        = "started_by_jarvis"
-	DiscoveryService    = "_jarvis-hub._tcp"
-	HubService          = "jarvisd"
-	HubSocket           = "jarvisd.socket"
-	HubLabel            = "com.jarvis.hub"
-	NodeLabel           = "com.jarvis.node"
-	PortProbeAgent      = "jarvis-ports"
-	ResidentNodePattern = "([j]arvisd|[p]ersonad|[p]ersona-node) node --attach"
-	DBContainer         = "jarvis-postgres"
-	DBVolume            = "jarvis-pgdata"
-	DBName              = "jarvis"
-	DaemonBinary        = "jarvisd"
-	ConnectorBinary     = "jarvis-link"
+	Feature            = nodeproto.PersonaContracts
+	StateDir           = ".jarvis"
+	MCPServer          = "jarvis"
+	SettingsTool       = "jarvis_settings"
+	VoiceTool          = "ask_jarvis"
+	RuntimeProtocol    = "jarvis-runtime.v1"
+	NodeUpgrade        = "jarvis-node"
+	PushInfo           = "jarvis push v1"
+	GrantAAD           = "jarvis relay grant v1"
+	ActivityAttributes = "JarvisActivityAttributes"
+	DiscoveryService   = "_jarvis-hub._tcp"
+	HubService         = "jarvisd"
+	HubSocket          = "jarvisd.socket"
+	HubLabel           = "com.jarvis.hub"
+	NodeLabel          = "com.jarvis.node"
+	PortProbeAgent     = "jarvis-ports"
+	DBContainer        = "jarvis-postgres"
+	DBVolume           = "jarvis-pgdata"
+	DBName             = "jarvis"
+	DaemonBinary       = "jarvisd"
+	ConnectorBinary    = "jarvis-link"
 	// ProductName is the product's name before the cutover, as the prompts of the time wrote it into the
 	// conversations' own text. Only for reading such text back (prompts.ParseRelaySource); never product copy.
 	ProductName = "Jarvis"
@@ -93,15 +98,6 @@ func Tool(name string) string {
 	}
 	if name == VoiceTool {
 		return "ask_persona"
-	}
-	return name
-}
-func LegacyTool(name string) string {
-	if name == "persona_settings" {
-		return SettingsTool
-	}
-	if name == "ask_persona" {
-		return VoiceTool
 	}
 	return name
 }
@@ -158,19 +154,6 @@ func HeaderName(name string) string {
 	return strings.Replace(name, "X-Persona-", "X-Jarvis-", 1)
 }
 
-// Header reads the canonical value first. Callers must reject ambiguous aliases
-// for security-sensitive headers before authorization or side-effect admission.
-func Header(h http.Header, name string) string {
-	if h == nil {
-		return ""
-	}
-	canonical, legacy := headerPair(name)
-	if v := h.Get(canonical); v != "" {
-		return v
-	}
-	return h.Get(legacy)
-}
-
 // AdminCookieNames returns admin session cookie names in precedence order.
 // Over TLS the canonical name uses the __Host- prefix (Secure, Path=/, host-only)
 // so a sibling subdomain under the same registrable domain cannot toss a matching
@@ -190,14 +173,26 @@ func DelHeader(h http.Header, name string) {
 	h.Del(canonical)
 	h.Del(legacy)
 }
-func SetHeader(h http.Header, name, value string) {
-	if h == nil {
-		return
+
+// CleanHeaders drops the pre-rename spelling of names, and reports false when one of them carries conflicting values.
+// Older releases send equal pairs. Call it before authentication or forwarding, so that only the Persona value can
+// authorize a request, identify an operation or supply forwarding metadata.
+func CleanHeaders(h http.Header, names []string) bool {
+	for _, name := range names {
+		if HeaderConflict(h, name) {
+			return false
+		}
+		h.Del(HeaderName(name))
 	}
-	canonical, legacy := headerPair(name)
-	h.Set(canonical, value)
-	h.Set(legacy, value)
+	// A conflicting optional traffic hint has always meant no attribution.
+	if HeaderConflict(h, "X-Persona-Source") {
+		h.Del("X-Persona-Source")
+	}
+	h.Del(HeaderName("X-Persona-Source"))
+	return true
 }
+
+// HeaderConflict rejects ambiguous names before a request can cross a trust boundary.
 func HeaderConflict(h http.Header, name string) bool {
 	if h == nil {
 		return false
@@ -253,9 +248,6 @@ func LegacyContextTags(s string) string {
 	}
 	return out.String()
 }
-func AssistantSuffixes() []string {
-	return []string{"--persona-assistant", "--jarvis-assistant", "--persona-health", "--jarvis-health"}
-}
 func IsAssistantTranscript(path string) bool {
 	return strings.Contains(path, "-jarvis-assistant") || strings.Contains(path, "-persona-assistant")
 }
@@ -269,7 +261,6 @@ func LegacyBotCommand(cmd string) string {
 }
 func LegacyManagerUnit(id string) string  { return "jarvis-manager-" + id + ".service" }
 func LegacyManagerLabel(id string) string { return "com.jarvis.manager." + id }
-func LegacyHubDNS(id string) string       { return id + ".jarvis.invalid" }
 func Looks(name string) string {
 	switch name {
 	case "jarvis":

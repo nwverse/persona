@@ -29,13 +29,21 @@ final class LarkMedia {
 
     @ObservationIgnored private let images = NSCache<NSString, UIImage>()
     @ObservationIgnored private var inflight: [String: Task<UIImage?, Never>] = [:]
-    @ObservationIgnored private var emojiImages: [String: UIImage] = [:]
+    @ObservationIgnored private let emojiImages = NSCache<NSString, UIImage>()
     @ObservationIgnored private var emojiLoading = Set<String>()
     @ObservationIgnored private var catalogTasks: [String: Task<Void, Never>] = [:]
-    @ObservationIgnored private let dir = URL.cachesDirectory.appending(path: "lark-media", directoryHint: .isDirectory)
+    @ObservationIgnored private let dir: URL
 
     /// The app uses `shared` only; tests make their own.
-    init() { images.totalCostLimit = 120 << 20 }
+    init(directory: URL? = nil) {
+        dir = directory ?? URL.cachesDirectory.appending(path: "lark-media", directoryHint: .isDirectory)
+        images.totalCostLimit = 120 << 20
+        emojiImages.countLimit = 256
+        emojiImages.totalCostLimit = 8 << 20
+    }
+
+    var emojiCacheCountLimit: Int { emojiImages.countLimit }
+    var emojiCacheTotalCostLimit: Int { emojiImages.totalCostLimit }
 
     /// Settings › Storage cleared the files: drop the decoded copies too (emoji stay, they are tiny and on every page).
     func clearMemory() { images.removeAllObjects() }
@@ -88,13 +96,16 @@ final class LarkMedia {
 
     // MARK: Images
 
-    func cached(_ url: String, size: Int? = nil, using origin: APIClient? = nil) -> UIImage? {
-        images.object(forKey: Self.cacheKey(url, size: size, origin: origin) as NSString)
+    func cached(_ url: String, size: Int? = nil, maxPixel: CGFloat? = nil, using origin: APIClient? = nil) -> UIImage? {
+        if let maxPixel {
+            return images.object(forKey: Self.imageCacheKey(url, size: size, maxPixel: maxPixel, origin: origin) as NSString)
+        }
+        return images.object(forKey: Self.cacheKey(url, size: size, origin: origin) as NSString)
     }
 
     /// Decoded image, downsampled to `maxPixel` on its long edge (thumbnails are fetched at `size` when the hub can).
     func image(_ url: String, size: Int? = nil, maxPixel: CGFloat = 1600, using origin: APIClient? = nil) async -> UIImage? {
-        let key = Self.cacheKey(url, size: size, origin: origin)
+        let key = Self.imageCacheKey(url, size: size, maxPixel: maxPixel, origin: origin)
         if let img = images.object(forKey: key as NSString) { return img }
         if let t = inflight[key] { return await t.value }
         let t = Task<UIImage?, Never> {
@@ -104,7 +115,19 @@ final class LarkMedia {
         inflight[key] = t
         let img = await t.value
         inflight[key] = nil
-        if let img { images.setObject(img, forKey: key as NSString, cost: Int(img.size.width * img.size.height * img.scale * img.scale * 4)) }
+        if let img {
+            let cost = Int(img.size.width * img.size.height * img.scale * img.scale * 4)
+            images.setObject(img, forKey: key as NSString, cost: cost)
+            // Keep the base resource key populated for callers that probe `cached(_:size:)` without a `maxPixel`,
+            // upgrading it only when the new decode is at least as large so thumbnails never overwrite full-res entries.
+            let baseKey = Self.cacheKey(url, size: size, origin: origin) as NSString
+            let existing = images.object(forKey: baseKey)
+            let newLongEdge = max(img.size.width * img.scale, img.size.height * img.scale)
+            let oldLongEdge = existing.map { max($0.size.width * $0.scale, $0.size.height * $0.scale) } ?? 0
+            if existing == nil || newLongEdge >= oldLongEdge {
+                images.setObject(img, forKey: baseKey, cost: cost)
+            }
+        }
         return img
     }
 
@@ -129,6 +152,12 @@ final class LarkMedia {
         }
         let digest = SHA256.hash(data: Data(key.utf8))
         return digest.prefix(16).map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// Decoded bitmap cache key: extends `cacheKey` with `maxPixel` so thumbnails and fullscreen viewers
+    /// reuse raw bytes on disk without serving a downsampled thumbnail into fullscreen (#38512).
+    nonisolated static func imageCacheKey(_ url: String, size: Int?, maxPixel: CGFloat, origin: APIClient? = nil) -> String {
+        "\(cacheKey(url, size: size, origin: origin))#px=\(Int(maxPixel.rounded()))"
     }
 
     /// `url` as manager `manager` reads it (docs/assistant/managers.md "Clients"): a hub path gets `manager=`, as a picture
@@ -177,7 +206,9 @@ final class LarkMedia {
             if let q = try? await api.larkQuickReactions(), !q.isEmpty { catalogs[slot]?.quickReactions = q }
             // The long-press bar's pictures, ahead of the first long press: a context menu is drawn once when it opens,
             // so one opened before they loaded showed [HEART]-style codes, and only the three of them that fit (#1627).
-            for key in LarkQuickReactions.bar(catalog(manager).quickReactions) { _ = emojiImage(key, points: LarkMedia.barPoints, manager: manager) }
+            for key in LarkQuickReactions.bar(catalog(manager).quickReactions) {
+                _ = emojiImage(key, points: LarkMedia.barPoints, manager: manager, using: api)
+            }
         }
         catalogTasks[slot] = t
         return t
@@ -193,14 +224,17 @@ final class LarkMedia {
 
     /// An emoji of manager `manager`'s catalogue drawn at `points` for inline text, or nil while it loads (a redraw follows
     /// via `emojiVersion`).
-    func emojiImage(_ key: String, points: CGFloat, manager: String? = nil) -> UIImage? {
+    func emojiImage(_ key: String, points: CGFloat, manager: String? = nil, using origin: APIClient? = nil) -> UIImage? {
         let k = key.lowercased() + "@" + String(Int(points)) + (manager.map { "@" + $0 } ?? "")
-        if let img = emojiImages[k] { return img }
+        if let img = emojiImages.object(forKey: k as NSString) { return img }
         guard let url = emoji(key, manager: manager)?.url, !emojiLoading.contains(k) else { return nil }
         emojiLoading.insert(k)
         Task {
-            if let img = await image(Self.url(url, manager: manager), maxPixel: 96) {
-                emojiImages[k] = Self.fitted(img, points: points)
+            defer { emojiLoading.remove(k) }
+            if let img = await image(Self.url(url, manager: manager), maxPixel: 96, using: origin) {
+                let fitted = Self.fitted(img, points: points)
+                let cost = max(1, Int(fitted.size.width * fitted.size.height * fitted.scale * fitted.scale * 4))
+                emojiImages.setObject(fitted, forKey: k as NSString, cost: cost)
                 emojiVersion += 1
             }
         }
@@ -238,7 +272,7 @@ struct LarkRemoteImage: View {
                 Image(uiImage: image).resizable().aspectRatio(contentMode: contentMode)
             } else if failed {
                 Rectangle().fill(Color.primary.opacity(0.05))
-                    .overlay { Image(systemName: Theme.Icon.brokenImage).font(Theme.Font.title).foregroundStyle(.tertiary) }
+                    .overlay { ThemedIcon(Theme.Icon.brokenImage).font(Theme.Font.title).foregroundStyle(.tertiary) }
             } else {
                 Rectangle().fill(Color.primary.opacity(0.05)).overlay { ProgressView().controlSize(.small) }
             }

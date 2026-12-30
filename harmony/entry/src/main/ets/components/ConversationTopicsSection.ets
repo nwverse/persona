@@ -3,6 +3,7 @@ import { Colors } from '../design/Colors';
 import { ButtonStyles } from '../design/Controls';
 import { PersonaSectionLabel, PersonaSheetHeader, PersonaStatusPill } from '../design/NormalizedPrimitives';
 import { PhoneStyle } from '../design/PhoneStyle';
+import { formatCount } from '../core/LocalePluralize';
 import { tr, trError } from '../design/Strings';
 import { Symbols } from '../design/Symbols';
 import { Tokens } from '../design/Tokens';
@@ -83,7 +84,7 @@ export struct ConversationTopicsHeaderBadge {
         .shadow(PhoneStyle.floatingElevation(this.env.dark))
         .accessibilityText(
           this.cell.badge.needsAction > 0
-            ? tr('topics_badge_needs_action').replace('{count}', String(this.cell.badge.needsAction))
+            ? formatCount(tr, 'topics_badge_needs_action_one', 'topics_badge_needs_action', this.cell.badge.needsAction)
             : tr('topics_title')
         )
         .onClick(() => {
@@ -93,7 +94,7 @@ export struct ConversationTopicsHeaderBadge {
         .id('chat.topics.badge')
         if (this.cell.badge.needsAction > 0) {
           Text(this.cell.badge.needsAction > 99 ? '99+' : String(this.cell.badge.needsAction))
-            .fontSize(this.env.isCompactSlab ? 10 : 11)
+            .fontSize(10)
             .minFontScale(Tokens.typeMinScale('badge'))
             .maxFontScale(Tokens.typeMaxScale('badge'))
             .fontFeature(Tokens.tabularNumerals)
@@ -103,10 +104,10 @@ export struct ConversationTopicsHeaderBadge {
             .maxLines(1)
             .constraintSize({ minWidth: 16, minHeight: 16 })
             .padding({ left: 4, right: 4 })
-            .borderRadius(9)
-            .backgroundColor(Colors.needs)
-            .border({ width: 1.5, color: Colors.canvas, radius: 9 })
-            .offset({ x: 2, y: -2 })
+            .borderRadius(8)
+            .backgroundColor(Colors.needsMark)
+            .border({ width: 1.5, color: Colors.canvas, radius: 8 })
+            .offset({ x: 0, y: -2 })
             .hitTestBehavior(HitTestMode.None)
             .accessibilityLevel('no')
         } else {

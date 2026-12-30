@@ -3,6 +3,7 @@ import { constants } from 'node:fs'
 import { lstat, open, readdir } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { dirname, isAbsolute, join } from 'node:path'
+import { isDeepStrictEqual } from 'node:util'
 import { RpcError, appToolName, clipInput, page, snippet } from '../runtime-sdk/index.js'
 
 const uuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i
@@ -89,25 +90,28 @@ function textParts(record) {
 function isoTime(value) {
   const ms = typeof value === 'string' ? Date.parse(value)
     : typeof value === 'number' ? (value < 1e11 ? value * 1000 : value) : NaN
-  const time = new Date(ms)
-  return ms > 0 && Number.isFinite(time.getTime()) ? time.toISOString() : undefined
+  return ms > 0 ? validIsoMs(ms) : undefined
 }
 
-// stableIso resolves a record's real persistence time through the ordered candidates and always returns a valid ISO
-// string: the transcript file's mtime is the durable last resort (a persisted value, never the read clock), so an item
-// without any timestamp field still carries a stable ts instead of being dropped by downstream day windows.
+function validIsoMs(ms) {
+  if (!Number.isFinite(ms)) return
+  const time = new Date(ms)
+  if (Number.isFinite(time.getTime())) return time.toISOString()
+}
+
+// Fall back to the persisted mtime, never the read clock.
 function stableIso(candidates, fallbackMs) {
   for (const value of candidates) {
     const iso = isoTime(value)
     if (iso) return iso
   }
-  return isoTime(fallbackMs) ?? new Date(fallbackMs).toISOString()
+  return isoTime(fallbackMs) ?? validIsoMs(fallbackMs)
 }
 
 // Cursor adds a timestamp and a user_query envelope to interactive prompts.
 // Keep those transport details out of the visible message and its title.
 export function cursorPrompt(text) {
-  const wrapped = /^(?:<timestamp>([^<\r\n]+)<\/timestamp>\s*)?<user_query>(?:\r?\n)?([\s\S]*?)(?:\r?\n)?<\/user_query>\s*$/u.exec(text)
+  const wrapped = /^\s*(?:<timestamp>([^<\r\n]+)<\/timestamp>\s*)?<user_query>(?:\r?\n)?([\s\S]*?)(?:\r?\n)?<\/user_query>\s*$/u.exec(text)
   if (!wrapped) return { text }
   const [, stamp, body] = wrapped
   const zone = stamp && /^(.*?) \(UTC(?:([+-])(\d{1,2})(?::(\d{2}))?)?\)$/u.exec(stamp)
@@ -129,8 +133,10 @@ async function transcriptTitle(path) {
     for (const line of text.split('\n')) {
       const record = parseLine(line)
       if (record?.role !== 'user') continue
-      const first = textParts(record)[0]?.text
-      if (first) return snippet(cursorPrompt(first).text)
+      for (const part of textParts(record)) {
+        const title = snippet(cursorPrompt(part.text).text)
+        if (title) return title
+      }
     }
   } finally {
     await file.close()
@@ -176,30 +182,27 @@ async function snapshot(entry, previous, { includeTools = false } = {}) {
       if (record?.role !== 'user' && record?.role !== 'assistant') continue
       const contentParts = Array.isArray(record?.message?.content) ? record.message.content : []
       let partIndex = 0
+      function item(envelope) {
+        const ts = stableIso(
+          [record.timestamp, record.ts, envelope, record.created_at, record.createdAt, record.createdAtMs],
+          fileMs,
+        )
+        return { id: `${toSeq}#${partIndex++}`, seq: toSeq, role: record.role, ...(ts ? { ts } : {}) }
+      }
       for (const part of contentParts) {
         if (part?.type === 'text' && typeof part.text === 'string' && part.text.trim()) {
           const prompt = record.role === 'user' ? cursorPrompt(part.text) : { text: part.text }
-          // Ordered fidelity chain: the record's own timestamp fields, the <timestamp> envelope Cursor wraps prompts
-          // with, other persisted time fields, then the file's stable mtime. Never the current read time.
-          const ts = stableIso(
-            [record.timestamp, record.ts, prompt.ts, record.created_at, record.createdAt, record.createdAtMs],
-            fileMs,
-          )
-          items.push({ id: `${toSeq}#${partIndex++}`, seq: toSeq, role: record.role, kind: 'text', text: prompt.text, ts })
+          if (record.role === 'user' && !prompt.text.trim()) continue
+          items.push({ ...item(prompt.ts), kind: 'text', text: prompt.text })
         } else if (includeTools && record.role === 'assistant' && part?.type === 'tool_use' && typeof part.name === 'string') {
-          const ts = stableIso(
-            [record.timestamp, record.ts, record.created_at, record.createdAt, record.createdAtMs],
-            fileMs,
-          )
-          const input = part.input && typeof part.input === 'object' ? clipInput(part.input) : undefined
+          const input = part.input && typeof part.input === 'object' && !Array.isArray(part.input)
+            ? clipInput(part.input) : undefined
           items.push({
-            id: `${toSeq}#${partIndex++}`,
-            seq: toSeq,
-            role: 'assistant',
+            ...item(),
             kind: 'tool_use',
-            name: appToolName(part.name),
-            ...(input && { input }),
-            ts,
+            ...(typeof part.id === 'string' && part.id ? { tool_use_id: part.id } : {}),
+            tool_name: appToolName(part.name),
+            ...(input && { tool_input: input }),
           })
         }
       }
@@ -209,8 +212,9 @@ async function snapshot(entry, previous, { includeTools = false } = {}) {
     // Inode plus the first record identifies a generation after a restart.
     // Within this process the prefix comparison also catches in-place rewrites.
     // A new projection generation makes cached pages reload the normalized prompts and timestamps
-    // (v3: every item now keeps a stable fallback ts instead of omitting it; v4: includes tool_use).
-    const gen = includeTools ? 'prompt-v4' : 'prompt-v3'
+    // (v3: every item now keeps a stable fallback ts instead of omitting it; v4: empty <user_query> wrappers omitted;
+    // v5: tool_use uses proto.Item wire fields; v6: includeIde with empty <user_query> wrappers omitted).
+    const gen = includeTools ? 'prompt-v6' : 'prompt-v4'
     const identity = hash(Buffer.from(`${gen}:${entry.id}:${stat.dev}:${stat.ino}:${hash(first)}`))
     const history = samePrefix ? previous.history
       : `cursor-${identity.slice(0, 24)}${previous ? `-${digest.slice(0, 12)}` : ''}`
@@ -227,25 +231,37 @@ function slugVariants(name) {
 
 async function resolveProjectCwd(slug) {
   if (!slug || /^\d+$/.test(slug)) return ''
-  let cur = '/'
-  let rest = slug
-  while (rest) {
-    const names = (await entries(cur)).filter(e => e.isDirectory()).map(e => e.name)
-    let matched = ''
-    let matchedLen = 0
-    for (const name of names) {
-      for (const encoded of slugVariants(name)) {
-        if ((rest === encoded || rest.startsWith(encoded + '-')) && encoded.length > matchedLen) {
-          matched = name
-          matchedLen = encoded.length
+  let budget = 256
+  async function walk(cur, rest) {
+    if (!rest) return cur === '/' ? '' : cur
+    if (--budget < 0) return ''
+    let list
+    try {
+      list = await entries(cur)
+    } catch (err) {
+      if (err.code === 'EACCES' || err.code === 'EPERM') return ''
+      throw err
+    }
+    const candidates = []
+    for (const entry of list) {
+      if (!entry.isDirectory()) continue
+      let bestLen = 0
+      for (const encoded of slugVariants(entry.name)) {
+        if ((rest === encoded || rest.startsWith(encoded + '-')) && encoded.length > bestLen) {
+          bestLen = encoded.length
         }
       }
+      if (bestLen > 0) candidates.push({ name: entry.name, len: bestLen })
     }
-    if (!matched) return cur === '/' ? '' : cur
-    cur = join(cur, matched)
-    rest = rest.length === matchedLen ? '' : rest.slice(matchedLen + 1)
+    candidates.sort((a, b) => b.len - a.len)
+    for (const { name, len } of candidates) {
+      const nextRest = rest.length === len ? '' : rest.slice(len + 1)
+      const found = await walk(join(cur, name), nextRest)
+      if (found) return found
+    }
+    return ''
   }
-  return cur === '/' ? '' : cur
+  return walk('/', slug)
 }
 
 async function transcriptCwd(path) {
@@ -255,19 +271,24 @@ async function transcriptCwd(path) {
     const buffer = Buffer.alloc(64 * 1024)
     const { bytesRead } = await file.read(buffer, 0, buffer.length, 0)
     const text = buffer.subarray(0, bytesRead).toString('utf8')
-    const wsMatch = /Workspace Path:\s*(\/[^\s\n"'<>]+)/.exec(text)
-    if (wsMatch) {
+    const seen = new Set()
+    async function resolve(cand, allowFile = false) {
+      const k = allowFile + cand
+      if (seen.has(k)) return
+      seen.add(k)
       try {
-        if ((await lstat(wsMatch[1])).isDirectory()) return wsMatch[1]
+        if ((await lstat(cand)).isDirectory()) return cand
+        if (allowFile) return dirname(cand)
       } catch {}
     }
-    const pathMatch = /"(?:working_directory|path|file_path|target_file|target_directory)"\s*:\s*"(\/[^"]+)"/.exec(text)
-    if (pathMatch) {
-      const cand = pathMatch[1]
-      try {
-        const st = await lstat(cand)
-        return st.isDirectory() ? cand : dirname(cand)
-      } catch {}
+    for (const [, hint] of text.matchAll(/Workspace Path:\s*(\/[^\r\n"'<>\\]+)/g)) {
+      const full = hint.trimEnd()
+      const cwd = await resolve(full) || await resolve(full.split(/\s/, 1)[0])
+      if (cwd) return cwd
+    }
+    for (const [, path] of text.matchAll(/"(?:working_directory|path|file_path|target_file|target_directory)"\s*:\s*"(\/[^"]+)"/g)) {
+      const cwd = await resolve(path, true)
+      if (cwd) return cwd
     }
   } finally {
     await file.close()
@@ -278,6 +299,8 @@ async function transcriptCwd(path) {
 export function cursorStore(root, { includeIde = false } = {}) {
   let catalog = new Map()
   let pending
+  let scanSeq = 0
+  let pendingSeq = 0
   const cache = new Map()
   const projectCwdCache = new Map()
 
@@ -312,25 +335,28 @@ export function cursorStore(root, { includeIde = false } = {}) {
       const stats = await regularFile(path)
       if (!stats || stats.size > maxTranscriptBytes) return
       const key = idPrefix + id
-      if (next.get(key)?.modified >= stats.mtimeMs) return
+      const { mtimeMs, ctimeMs } = stats
+      const updated_at = validIsoMs(mtimeMs)
+      const modified = updated_at ? mtimeMs : -Infinity
+      if (next.get(key)?.modified >= modified) return
       const cwd = meta ? meta.cwd : (await projectCwd(project) || await transcriptCwd(path) || homedir())
       const previous = catalog.get(key)
       const title = previous?.path === path && previous.fileRev === revision(stats)
         ? previous.title : await transcriptTitle(path)
       if (title === null) return
+      const started_at = validIsoMs(meta?.createdAtMs)
+      const revs = [mtimeMs, ctimeMs].map(ms => validIsoMs(ms) ? Math.round(ms * 1000) : NaN).filter(Number.isSafeInteger)
       const row = {
         session_id: key, agent: 'cursor', cwd, title, status: meta ? 'unknown' : 'idle',
-        updated_at: new Date(stats.mtimeMs).toISOString(),
-        rev: Math.round(Math.max(stats.mtimeMs, stats.ctimeMs) * 1000),
+        ...(updated_at && { updated_at }),
+        ...(started_at && { started_at }),
+        rev: revs.length ? Math.max(...revs) : 0,
       }
       if (!meta) {
         row.capabilities = { read: true, send: false }
         row.read_only_reason = 'cursor_ide_read_only'
       }
-      if (meta && Number.isFinite(meta.createdAtMs) && Number.isFinite(new Date(meta.createdAtMs).getTime())) {
-        row.started_at = new Date(meta.createdAtMs).toISOString()
-      }
-      next.set(key, { id, path, title, modified: stats.mtimeMs, fileRev: revision(stats), row })
+      next.set(key, { id, path, title, modified, fileRev: revision(stats), row })
     }
     for (const project of await directories(projects)) {
       const folder = join(projects, project, 'agent-transcripts')
@@ -343,21 +369,42 @@ export function cursorStore(root, { includeIde = false } = {}) {
       }
     }
     const changed = next.size !== catalog.size ||
-      [...next].some(([key, v]) => v.path !== catalog.get(key)?.path || v.fileRev !== catalog.get(key)?.fileRev)
+      [...next].some(([key, v]) => {
+        const prev = catalog.get(key)
+        return v.path !== prev?.path || v.fileRev !== prev?.fileRev || !isDeepStrictEqual(v.row, prev?.row)
+      })
     catalog = next
     return changed
   }
 
   function refresh() {
-    if (!pending) pending = scan().finally(() => { pending = undefined })
+    if (!pending) {
+      const seq = ++scanSeq
+      pendingSeq = seq
+      pending = scan().finally(() => {
+        if (pendingSeq === seq) pending = undefined
+      })
+    }
     return pending
   }
 
   async function read(id) {
     let entry = catalog.get(id)
     if (!entry) {
-      await refresh()
-      entry = catalog.get(id)
+      // A scan that was already running when read() began may have traversed the
+      // directory before this session appeared on disk. Wait for it, and if the
+      // session is still missing, wait for one fresh scan started after read().
+      const targetSeq = scanSeq + 1
+      while (!entry) {
+        if (pending && pendingSeq < targetSeq) {
+          await pending
+          entry = catalog.get(id)
+          continue
+        }
+        await refresh()
+        entry = catalog.get(id)
+        break
+      }
     }
     if (!entry) throw new RpcError('Cursor CLI session not found', 'not_found')
     const stats = await regularFile(entry.path)

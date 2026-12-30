@@ -178,6 +178,20 @@ func TestCloseableTiersAndProtections(t *testing.T) {
 			want: Decision{close: true, tier: TierDone, quiet: 13 * time.Hour},
 		},
 		{
+			name: "released session without active open todo uses completed tier even after view clears done status",
+			edit: func(s *proto.Session) { s.Status = proto.StatusIdle },
+			idle: idle, done: doneDelay,
+			task: TaskProtection{}.WithReleased(true),
+			want: Decision{close: true, tier: TierDone, quiet: 13 * time.Hour},
+		},
+		{
+			name: "released marker never bypasses an active open todo",
+			edit: func(s *proto.Session) { s.Status = proto.StatusIdle },
+			idle: idle, done: doneDelay,
+			task: NewTaskProtection(true, now.Add(-time.Hour), false).WithReleased(true),
+			want: Decision{},
+		},
+		{
 			name: "ordinary idle keeps recent open task protection",
 			edit: func(*proto.Session) {},
 			idle: idle, done: 0,
@@ -266,28 +280,28 @@ func TestEvaluateTodoGate(t *testing.T) {
 }
 
 func TestSettingsDefaultsAndValidation(t *testing.T) {
-	if got := DoneAfter(nil); got != 30*time.Minute {
+	if got := doneAfter(nil); got != 30*time.Minute {
 		t.Fatalf("unset done_close_minutes = %s, want 30m", got)
 	}
 	zero, seven, negative := 0, 7, -1
-	if got := DoneAfter(&zero); got != 0 {
+	if got := doneAfter(&zero); got != 0 {
 		t.Fatalf("zero = %s, want off", got)
 	}
-	if got := DoneAfter(&seven); got != 7*time.Minute {
+	if got := doneAfter(&seven); got != 7*time.Minute {
 		t.Fatalf("seven minutes = %s", got)
 	}
-	if got := DoneAfter(&negative); got != 30*time.Minute {
+	if got := doneAfter(&negative); got != 30*time.Minute {
 		t.Fatalf("negative stored value = %s, want the default", got)
 	}
-	if got := IdleAfter(nil); got != 12*time.Hour {
+	if got := idleAfter(nil); got != 12*time.Hour {
 		t.Fatalf("unset idle_close_hours = %s, want 12h", got)
 	}
 	for _, valid := range []int{0, 30, MaxDoneCloseMinutes} {
-		if !ValidDoneMinutes(valid) {
+		if !validDoneMinutes(valid) {
 			t.Fatalf("%d should be accepted", valid)
 		}
 	}
-	if ValidDoneMinutes(-1) || ValidDoneMinutes(MaxDoneCloseMinutes+1) {
+	if validDoneMinutes(-1) || validDoneMinutes(MaxDoneCloseMinutes+1) {
 		t.Fatal("invalid done_close_minutes was accepted")
 	}
 }
@@ -839,5 +853,83 @@ func TestAnySessionLiveAndHelpersR10(t *testing.T) {
 	nonDesk.Agent = "agy"
 	if RequiresRetirementToken(nonDesk, &proto.ArchiveSource{Kind: proto.ArchiveSourceTaskRetired}) {
 		t.Fatal("non-Desktop session must not require Desktop retirement token")
+	}
+}
+
+func TestStopCannotRejectByHandingBackAScreen(t *testing.T) {
+	screen := proto.Interaction{MachineID: "box", SessionID: "thread", Kind: proto.IxScreen, ID: "screen"}
+	permission := proto.Interaction{MachineID: "box", SessionID: "thread", Kind: proto.IxPermission, ID: "permission"}
+	same := func(m string) bool { return m == "box" }
+	reject := func(id string, r proto.Resolution) error {
+		if id != permission.ID || r.Allow == nil || *r.Allow {
+			t.Errorf("unexpected resolution of %q: %+v", id, r)
+		}
+		return nil
+	}
+	fail := func(id string, err error) { t.Fatalf("resolve %q: %v", id, err) }
+	if CancelPendingConfirmations([]proto.Interaction{screen}, same, "thread", reject, fail) {
+		t.Fatal("a local dismissal would mask a refused interrupt")
+	}
+	if !CancelPendingConfirmations([]proto.Interaction{screen, permission}, same, "thread", reject, fail) {
+		t.Fatal("a real rejection should still count")
+	}
+	var dismissed bool
+	CancelCapturedConfirmations([]proto.Interaction{screen}, "box", "thread", []string{screen.ID}, func(id string, r proto.Resolution) error {
+		dismissed = id == screen.ID && r.Dismiss
+		return nil
+	}, fail)
+	if !dismissed {
+		t.Fatal("a confirmed close must still clear the captured dialog")
+	}
+}
+
+func TestInterruptNeedsCurrentTerminalEvidence(t *testing.T) {
+	target := proto.Session{Agent: "codex", PaneID: "w1:p1", Status: proto.StatusBlocked}
+	for _, row := range []proto.Session{
+		target,
+		{Agent: "codex", SourceKind: "codex_history", Status: proto.StatusOffline},
+		{Agent: "codex", SourceKind: "codex_app_server", PaneID: target.PaneID, Status: proto.StatusIdle},
+		{Agent: "codex", PaneID: target.PaneID, Status: proto.StatusUnknown},
+		{Agent: "codex", PaneID: target.PaneID, Status: proto.StatusIdle},
+		{Agent: "codex", PaneID: target.PaneID, Status: proto.StatusOffline},
+		{Agent: "codex", PaneID: "w2:p1", Status: proto.StatusDone},
+	} {
+		if InterruptConfirmed(target, row) {
+			t.Fatalf("unconfirmed stop: %s %s", row.SourceKind, row.Status)
+		}
+	}
+	target.Rev = 5
+	after := target
+	after.Status, after.Rev = proto.StatusInterrupted, 4
+	if InterruptConfirmed(target, after) {
+		t.Fatal("an older interruption confirmed the current stop")
+	}
+	after = target
+	after.Status = proto.StatusIdle
+	target.Status = proto.StatusUnknown
+	if InterruptConfirmed(target, after) {
+		t.Fatal("a transient idle row cannot settle an unknown turn")
+	}
+	after.Rev++
+	if !InterruptConfirmed(target, after) {
+		t.Fatal("the original terminal confirmed idle")
+	}
+}
+
+func TestInterruptCannotSettleOnHistoryInsteadOfTheServer(t *testing.T) {
+	target := proto.Session{Agent: "codex", SourceKind: "codex_app_server", SourceInstanceID: "server", Status: proto.StatusWorking}
+	current := target
+	current.Status = proto.StatusIdle
+	if !InterruptConfirmed(target, current) {
+		t.Fatal("the original server confirmed idle")
+	}
+	current.SourceInstanceID = "other"
+	if InterruptConfirmed(target, current) {
+		t.Fatal("a different server confirmed the stop")
+	}
+	current.SourceInstanceID = target.SourceInstanceID
+	current.SourceKind, current.Status = "codex_history", proto.StatusOffline
+	if InterruptConfirmed(target, current) {
+		t.Fatal("a history fallback confirmed the stop")
 	}
 }

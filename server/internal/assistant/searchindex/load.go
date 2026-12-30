@@ -3,6 +3,7 @@ package searchindex
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"time"
 
@@ -25,18 +26,13 @@ const (
 	searchMaxChunkItems          = 300                    // items per bounded write transaction
 	searchVerifyRowsStep         = 400                    // stored/source rows compared per verification step
 	searchVerifyPagesStep        = 4                      // source pages fetched per verification step
+	searchVerifyMaxBytes         = 4 << 20                // 4 MiB global heap cap across resumable verifyState checkpoints
 	searchIncrementalPagesPerRun = 32                     // pages one incremental read may fetch before yielding its budget
 )
 
 // errSearchYielded says background indexing stopped cooperatively because a foreground read is active or the
 // database is under pressure. It is not a read failure: the persisted checkpoint is kept and the next sweep resumes.
 var errSearchYielded = errors.New("searchindex: yielded background work")
-
-// pressureHost is an optional Host capability: true while the database is under load that background index work
-// should leave alone. It is optional so a minimal Host (tests) needs nothing and is never under pressure.
-type pressureHost interface {
-	SearchLoadPressure(ctx context.Context) bool
-}
 
 // ForegroundRead marks one interactive history read in flight until done is called. Background indexing and replay
 // yield while any foreground read is active. It is safe to call on a zero Component.
@@ -64,8 +60,8 @@ func (c *Component) ForegroundReadActive() bool {
 	return c.search.foreground > 0
 }
 
-// SetPressureCheck installs an additional database-pressure signal besides the optional Host's
-// SearchLoadPressure: while it returns true background indexing yields before its next unit of work.
+// SetPressureCheck installs a database-pressure signal: while it returns true background indexing yields before its
+// next unit of work.
 func (c *Component) SetPressureCheck(fn func(context.Context) bool) {
 	c.search.mu.Lock()
 	c.search.init()
@@ -74,30 +70,37 @@ func (c *Component) SetPressureCheck(fn func(context.Context) bool) {
 }
 
 // paused reports whether background index work should yield now: a foreground history read is active, a
-// pressure hold is in effect, or the Host's optional pressure signal (or a test hook) says the database is loaded.
+// pressure hold is in effect, or the explicit pressure signal or background database pool says the database is loaded.
 func (c *Component) paused(ctx context.Context) bool {
+	return c.pauseReason(ctx) != nil
+}
+
+// Keep the cause with this yield, even if another caller updates the cached sample.
+var errHostPressureYielded = fmt.Errorf("host pressure: %w", errSearchYielded)
+
+func (c *Component) pauseReason(ctx context.Context) error {
 	now := time.Now()
 	c.search.mu.Lock()
 	active := c.search.foreground > 0
 	until := c.search.pressureUntil
 	check := c.search.pressureCheck
 	c.search.mu.Unlock()
-	if active || now.Before(until) {
-		return true
+	if active || now.Before(until) || (check != nil && check(ctx)) {
+		return errSearchYielded
 	}
-	if check != nil && check(ctx) {
-		return true
+	if c.hostPressurePaused(ctx) {
+		return errHostPressureYielded
 	}
-	return c.searchLoadPressure(ctx)
+	if c.searchLoadPressure(ctx) {
+		return errSearchYielded
+	}
+	return nil
 }
 
-// searchLoadPressure checks the optional Host pressure signal and, for a real database store, the background pool's
-// saturation: a saturated foreground pool does not starve background work (it has its own pool), and interactive
-// history reads yield through ForegroundRead instead.
+// searchLoadPressure checks, for a real database store, the background pool's saturation: a saturated foreground pool
+// does not starve background work (it has its own pool), and interactive history reads yield through ForegroundRead
+// instead.
 func (c *Component) searchLoadPressure(ctx context.Context) bool {
-	if h, ok := c.host.(pressureHost); ok && h.SearchLoadPressure(ctx) {
-		return true
-	}
 	stats, ok := c.host.Store().(interface{ PoolStats() db.PoolStatsReport })
 	if !ok {
 		return false
@@ -114,8 +117,14 @@ func (c *Component) searchLoadPressure(ctx context.Context) bool {
 }
 
 // yieldNext returns how long a paused sweep waits before trying again.
-func (c *Component) yieldNext() time.Duration {
-	return searchYieldAfter
+// Only a host-pressure yield overrides shorter deadlines and suppresses wake-ups.
+func (c *Component) yieldNext(next time.Duration, reason error) (delay time.Duration, suppressWake bool) {
+	if errors.Is(reason, errHostPressureYielded) {
+		if d := c.hostPressureBackoffDelay(); d > 0 {
+			return d, true
+		}
+	}
+	return min(next, searchYieldAfter), false
 }
 
 // notePressure records a database-pressure symptom from a background write: subsequent background work yields for

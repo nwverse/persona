@@ -143,7 +143,7 @@ func (c *Component) StartLauncher(ctx context.Context, launcher string) string {
 	if launcher != "" {
 		return launcher
 	}
-	if b, err := c.ResolveModel(ctx, "agent.new"); err == nil {
+	if b, err := c.ResolveModel(ctx, AgentDefaultPurpose(ctx)); err == nil {
 		if name, ok := strings.CutPrefix(b.Provider, "launcher."); ok && name != "" {
 			return name
 		}
@@ -363,19 +363,50 @@ func installedRuntimesOn(d assistantwire.Device, list []proto.Launcher) map[stri
 	return out
 }
 
+// A named recovery check may revisit a hidden launcher whose configured start failed.
+// Ordinary checks and automatic repair still use the visible list. Opt-in applies to both.
+func (c *Component) withStartRecovery(ctx context.Context, machine, target string) context.Context {
+	if target != "" && len(c.HiddenLaunchers(ctx)) > 0 {
+		if rec, ok := c.LauncherHealth(ctx, machine, target); ok && rec.Source == HealthSourceStart && rec.Failing() {
+			return withAddedUnhidden(ctx, rec.Launcher)
+		}
+	}
+	return ctx
+}
+
 // CheckMachine checks machine d's launchers that are due (only: one by that name, at once); the records of launchers
 // it no longer has go. It returns the results and the launchers in scope for this check.
 func (c *Component) CheckMachine(ctx context.Context, d assistantwire.Device, cfg HealthConfig, cameOnline bool, only string) ([]LauncherHealth, []string) {
-	list, _, known, err := c.MachineLaunchersOn(ctx, d.ID, "")
+	// The lists leave out what the settings do not allow. One memo for them and for whether the settings were read: a
+	// launcher that is missing because they were not is not gone.
+	read := WithSettingsMemo(ctx)
+	// Cleanup needs the full inventory. Hiding a launcher must not erase a start failure
+	// or make the launcher eligible for additional probes and automatic repairs.
+	hidden := c.HiddenLaunchers(read)
+	inventory, hostRuntime, known, partial, err := c.machineLaunchersOn(WithUnhidden(read, hidden...), d.ID, "")
 	if err != nil {
 		c.host.Logf("launcher health: %s: launchers: %v", d.ID, err)
 		return nil, nil
 	}
+	read = c.withStartRecovery(read, d.ID, only)
+	rules, settingsKnown := c.readDiscoveredRules(read)
+	list := inventory
+	if len(rules.hidden) > 0 {
+		list = slices.DeleteFunc(slices.Clone(inventory), func(l proto.Launcher) bool {
+			return l.Source != "persona" && slices.Contains(rules.hidden, l.Name)
+		})
+	}
 	installed := installedRuntimesOn(d, list)
-	names, whileFailing, runtimes := c.HealthLaunchersOf(ctx, d.ID, list, known)
+	names, whileFailing, runtimes := c.HealthLaunchersOf(read, d.ID, list, known)
 	// "Test again" of one runtime launcher the machine lists (#14534): a person asked for this check, so it runs
 	// whatever the launcher's record says, though rounds check a runtime's launcher only as whileFailing allows.
 	asked := only != "" && slices.Contains(runtimes, only)
+	// When login-shell discovery returned a partial list, missing launchers keep their health records; an explicit
+	// "Test again" for one of those retained launchers still probes it without accepting unknown names.
+	if !asked && partial && !hostRuntime && only != "" && !slices.Contains(names, only) &&
+		c.canProbeRetainedOnPartialList(read, d.ID, only, list, rules) {
+		asked = true
+	}
 	if asked && !slices.Contains(names, only) {
 		names = append(names, only)
 	}
@@ -389,81 +420,84 @@ func (c *Component) CheckMachine(ctx context.Context, d assistantwire.Device, cf
 		}
 	}
 	// A record goes with its launcher: one the machine no longer lists, not one this run merely does not check (a
-	// runtime's launcher nobody runs on keeps the record a failed start left, #14534).
-	listed := slices.Clone(names)
-	for _, l := range list {
-		listed = append(listed, l.Name)
-	}
-	b := &c.health
-	b.Mu.Lock()
-	c.HealthLoadLocked(ctx)
-	removed := false
-	for key, r := range b.Recs {
-		if r.Machine != d.ID {
-			continue
+	// runtime's launcher nobody runs on keeps the record a failed start left, #14534). When the node returned a partial
+	// list (login-shell discovery did not complete), missing launchers are not gone and keep their health records.
+	if settingsKnown && !partial {
+		listed := slices.Clone(names)
+		for _, l := range inventory {
+			listed = append(listed, l.Name)
 		}
-		if len(r.Endpoints) > 0 {
-			var kept, dropped []assistantwire.EndpointHealth
-			for _, ep := range r.Endpoints {
-				name := ep.Launcher
-				if name == "" && len(r.Endpoints) == 1 {
-					name = r.Launcher
-				}
-				if name != "" && slices.Contains(listed, name) {
-					kept = append(kept, ep)
-				} else {
-					dropped = append(dropped, ep)
-				}
-			}
-			if len(kept) == 0 {
-				delete(b.Recs, key)
-				delete(b.RecheckAt, key)
-				delete(b.RecheckAt, HealthKey(d.ID, r.Launcher))
-				for _, ep := range dropped {
-					if ep.Launcher != "" {
-						delete(b.RecheckAt, HealthKey(d.ID, ep.Launcher))
-					}
-				}
-				removed = true
+		b := &c.health
+		b.Mu.Lock()
+		c.HealthLoadLocked(ctx)
+		removed := false
+		for key, r := range b.Recs {
+			if r.Machine != d.ID {
 				continue
 			}
-			if len(dropped) > 0 {
-				r.Endpoints = kept
-				if len(r.TransientMisses) > 0 {
-					r.TransientMisses = maps.Clone(r.TransientMisses)
-				}
-				for _, ep := range dropped {
-					if ep.Launcher != "" {
-						delete(b.RecheckAt, HealthKey(d.ID, ep.Launcher))
-						delete(r.TransientMisses, ep.Launcher)
+			if len(r.Endpoints) > 0 {
+				var kept, dropped []assistantwire.EndpointHealth
+				for _, ep := range r.Endpoints {
+					name := ep.Launcher
+					if name == "" && len(r.Endpoints) == 1 {
+						name = r.Launcher
+					}
+					if name != "" && slices.Contains(listed, name) {
+						kept = append(kept, ep)
+					} else {
+						dropped = append(dropped, ep)
 					}
 				}
-				if len(r.TransientMisses) == 0 {
-					r.TransientMisses = nil
+				if len(kept) == 0 {
+					delete(b.Recs, key)
+					delete(b.RecheckAt, key)
+					b.deleteRecheckAtLocked(d.ID, r.Launcher)
+					for _, ep := range dropped {
+						if ep.Launcher != "" {
+							b.deleteRecheckAtLocked(d.ID, ep.Launcher)
+						}
+					}
+					removed = true
+					continue
 				}
-				if !slices.ContainsFunc(kept, func(ep assistantwire.EndpointHealth) bool {
-					return ep.Kind == assistantwire.LauncherErrorKind(ErrKindUsageLimit)
-				}) {
-					r.ResetsAt, r.LimitModels, r.LimitResets = nil, nil, nil
+				if len(dropped) > 0 {
+					r.Endpoints = kept
+					if len(r.TransientMisses) > 0 {
+						r.TransientMisses = maps.Clone(r.TransientMisses)
+					}
+					for _, ep := range dropped {
+						if ep.Launcher != "" {
+							b.deleteRecheckAtLocked(d.ID, ep.Launcher)
+							delete(r.TransientMisses, ep.Launcher)
+						}
+					}
+					if len(r.TransientMisses) == 0 {
+						r.TransientMisses = nil
+					}
+					if !slices.ContainsFunc(kept, func(ep assistantwire.EndpointHealth) bool {
+						return ep.Kind == assistantwire.LauncherErrorKind(ErrKindUsageLimit)
+					}) {
+						r.ResetsAt, r.LimitModels, r.LimitResets = nil, nil, nil
+					}
+					aggregateEndpoints(r, cmp.Or(kept[0].Launcher, r.Launcher))
+					b.rev++
+					r.Rev = b.rev
+					removed = true
 				}
-				aggregateEndpoints(r, cmp.Or(kept[0].Launcher, r.Launcher))
-				b.rev++
-				r.Rev = b.rev
+				continue
+			}
+			if !slices.Contains(listed, r.Launcher) {
+				delete(b.Recs, key)
+				delete(b.RecheckAt, key)
+				b.deleteRecheckAtLocked(d.ID, r.Launcher)
 				removed = true
 			}
-			continue
 		}
-		if !slices.Contains(listed, r.Launcher) {
-			delete(b.Recs, key)
-			delete(b.RecheckAt, key)
-			delete(b.RecheckAt, HealthKey(d.ID, r.Launcher))
-			removed = true
+		if removed {
+			c.healthSaveLocked(ctx)
 		}
+		b.Mu.Unlock()
 	}
-	if removed {
-		c.healthSaveLocked(ctx)
-	}
-	b.Mu.Unlock()
 	var out []LauncherHealth
 	for i, name := range names {
 		if ctx.Err() != nil {
@@ -491,7 +525,7 @@ func (c *Component) CheckMachine(ctx context.Context, d assistantwire.Device, cf
 			continue // a runtime's launcher that works, or was never seen failing here: nothing to recheck (#10369)
 		}
 		since := now.Sub(r.CheckedAt)
-		if only == "" && recoverQuota && r.AgyQuota() {
+		if only == "" && cfg.Interval > 0 && recoverQuota && r.AgyQuota() {
 			if _, due := r.AgyQuotaProbe(now); !due && !(cameOnline && since >= HealthOnlineRecheck) {
 				continue
 			}
@@ -514,7 +548,7 @@ func (c *Component) CheckMachine(ctx context.Context, d assistantwire.Device, cf
 			case ok && since < interval && !retryDue(now, r.quotaResetRetryAt()) && !(cameOnline && since >= HealthOnlineRecheck):
 				continue
 			}
-			if ok && r.Kind == ErrKindNotInTerminal && r.Failing() {
+			if ok && (r.Kind == ErrKindNotInTerminal || r.Kind == ErrKindTerminalReview) && r.Failing() {
 				continue // the login shell's check cannot tell (recordHealth): it waits for a start, or goes stale
 			}
 		}
@@ -534,13 +568,15 @@ func (c *Component) checkMachineChannel(ctx context.Context, d assistantwire.Dev
 		records, _ := c.CheckMachine(ctx, d, cfg, false, "")
 		return dedupeHealthRecords(records)
 	}
-	list, _, known, err := c.MachineLaunchersOn(ctx, d.ID, "")
+	read := c.withStartRecovery(WithSettingsMemo(ctx), d.ID, channel)
+	rules, _ := c.readDiscoveredRules(read)
+	list, hostRuntime, known, partial, err := c.machineLaunchersOn(read, d.ID, "")
 	if err != nil {
 		c.host.Logf("launcher health: %s: launchers: %v", d.ID, err)
 		return nil
 	}
 	installed := installedRuntimesOn(d, list)
-	names, _, runtimes := c.HealthLaunchersOf(ctx, d.ID, list, known)
+	names, _, runtimes := c.HealthLaunchersOf(read, d.ID, list, known)
 	candidates := slices.Clone(names)
 	for _, rt := range runtimes {
 		if !slices.Contains(candidates, rt) {
@@ -549,7 +585,7 @@ func (c *Component) checkMachineChannel(ctx context.Context, d assistantwire.Dev
 	}
 	var matched []string
 	for _, name := range candidates {
-		target := c.ResolveHealthTarget(ctx, d.ID, name)
+		target := c.ResolveHealthTarget(read, d.ID, name)
 		if target.channel != channel && name != channel {
 			continue
 		}
@@ -557,6 +593,11 @@ func (c *Component) checkMachineChannel(ctx context.Context, d assistantwire.Dev
 			continue
 		}
 		matched = append(matched, name)
+	}
+	if partial && !hostRuntime && len(matched) == 0 {
+		if name, ok := c.retainedPartialChannelLauncher(read, d.ID, channel, list, rules); ok {
+			matched = append(matched, name)
+		}
 	}
 	var out []LauncherHealth
 	for _, name := range matched {
@@ -568,6 +609,65 @@ func (c *Component) checkMachineChannel(ctx context.Context, d assistantwire.Dev
 		}
 	}
 	return dedupeHealthRecords(out)
+}
+
+func isDesktopAppLauncherName(name string) bool {
+	return name == ClaudeDesktopLauncher || name == "codex-app"
+}
+
+func (c *Component) canProbeRetainedOnPartialList(ctx context.Context, machine, name string, list []proto.Launcher, rules discoveredRules) bool {
+	if name == "" || proto.IsExternalLauncher(name) || isDesktopAppLauncherName(name) {
+		return false
+	}
+	if slices.ContainsFunc(list, func(l proto.Launcher) bool { return l.Name == name }) {
+		return false // present in the partial list and intentionally excluded from health checks
+	}
+	if _, managed := c.ManagedOn(ctx, machine, name); managed {
+		return false // managed/local-registered launchers are populated independently of shell discovery
+	}
+	if slices.Contains(rules.hidden, name) {
+		return false
+	}
+	rec, ok := c.LauncherHealth(ctx, machine, name)
+	if !ok || rec.Machine != machine || rec.Launcher != name || rec.ChannelKind == proto.ChannelManaged {
+		return false
+	}
+	return c.retainedPartialLauncherAllowed(machine, name, rec, rules)
+}
+
+func (c *Component) retainedPartialLauncherAllowed(machine, name string, rec LauncherHealth, rules discoveredRules) bool {
+	for _, seen := range rules.seen[machine] {
+		if seen.Name != name {
+			continue
+		}
+		if !StartableLauncher(seen) && !runtimeLauncher(seen) && !(seen.Name == "claude" && seen.Source == "builtin") {
+			return false
+		}
+		return c.isDiscoveredAllowedWith(machine, seen, rules.hidden, rules.optIn)
+	}
+	candidate := proto.Launcher{Name: name, Agent: rec.Agent}
+	if c.isDiscoveredAllowedWith(machine, candidate, rules.hidden, rules.optIn) {
+		return true
+	}
+	if rec.ChannelKind == "" || rec.ChannelKind == proto.ChannelExternalShell {
+		candidate.Source = "path"
+		return c.isDiscoveredAllowedWith(machine, candidate, rules.hidden, rules.optIn)
+	}
+	return false
+}
+
+func (c *Component) retainedPartialChannelLauncher(ctx context.Context, machine, channel string, list []proto.Launcher, rules discoveredRules) (string, bool) {
+	if channel == "" {
+		return "", false
+	}
+	rec, ok := c.LauncherHealth(ctx, machine, channel)
+	if !ok || rec.Machine != machine || rec.Launcher == "" || (rec.Channel != channel && rec.Launcher != channel) {
+		return "", false
+	}
+	if !c.canProbeRetainedOnPartialList(ctx, machine, rec.Launcher, list, rules) {
+		return "", false
+	}
+	return rec.Launcher, true
 }
 
 func dedupeHealthRecords(in []LauncherHealth) []LauncherHealth {
@@ -628,7 +728,7 @@ func (c *Component) HealthyMachine(ctx context.Context, launcher, except string,
 		r, ok := c.LauncherHealth(ctx, d.ID, launcher)
 		n := 1
 		switch {
-		case ok && r.Unusable():
+		case ok && r.Unusable() && !r.AgyQuota():
 			c.host.PlacementHit(ctx, d.ID, "launcher_unhealthy", i18n.Args{"kind": r.Kind})
 			continue
 		case ok && r.State == HealthOK:
@@ -650,7 +750,8 @@ func (c *Component) HealthyMachine(ctx context.Context, launcher, except string,
 	return best, rank < 3
 }
 
-// LauncherOn: machine has launcher (managed launchers need to be in scope; a failed list says no).
+// LauncherOn: machine has launcher, hidden from the pickers or not, as a start of the configured default takes it (#4659,
+// #41754); managed launchers need to be in scope; a failed list says no.
 func (c *Component) LauncherOn(ctx context.Context, machine, launcher string) bool {
 	if proto.IsExternalLauncher(launcher) {
 		return false // external targets are never automatic relocation candidates
@@ -658,10 +759,12 @@ func (c *Component) LauncherOn(ctx context.Context, machine, launcher string) bo
 	if c.LauncherScopeErr(ctx, machine, launcher) != nil {
 		return false
 	}
-	if launcher == "claude" || slices.ContainsFunc(c.StoredLaunchers(ctx), func(l StoredLauncher) bool { return l.Name == launcher && l.Kind != "api" }) {
+	if launcher == "claude" || slices.ContainsFunc(c.StoredLaunchers(ctx), func(l StoredLauncher) bool {
+		return l.Name == launcher && l.Kind != "api" && c.RegisteredOn(l, machine)
+	}) {
 		return true
 	}
-	cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	cctx, cancel := context.WithTimeout(WithUnhidden(ctx, launcher), 10*time.Second)
 	defer cancel()
 	list, err := c.MachineLaunchers(cctx, machine)
 	return err == nil && slices.ContainsFunc(list, func(l proto.Launcher) bool {
@@ -718,13 +821,61 @@ func (c *Component) RecheckLauncherIf(ctx context.Context, machine, launcher str
 	}
 }
 
+func modelRecheckKey(machine, launcher, matchedKey string) string {
+	return HealthKey(machine, launcher) + "/" + matchedKey
+}
+
+func (b *healthBook) deleteRecheckAtLocked(machine, launcher string) {
+	base := HealthKey(machine, launcher)
+	delete(b.RecheckAt, base)
+	prefix := base + "/model:"
+	for k := range b.RecheckAt {
+		if strings.HasPrefix(k, prefix) {
+			delete(b.RecheckAt, k)
+		}
+	}
+}
+
+// recheckAgyModelQuotaNow runs or joins one single-flight on-demand probe for an active Antigravity
+// per-model usage limit, respecting HealthRecheckThrottle per (machine, launcher, matchedKey).
+func (c *Component) recheckAgyModelQuotaNow(ctx context.Context, machine, launcher, matchedKey, probeModel string) (res HealthResult, got, checked bool) {
+	limitModel := strings.TrimPrefix(matchedKey, "model:")
+	allow := func(cur LauncherHealth) bool {
+		if !cur.AgyQuota() || cur.State == HealthOK {
+			return false
+		}
+		if _, blocked := cur.AgyModelQuota(limitModel); !blocked {
+			return false
+		}
+		return time.Since(cur.agyModelCooldown(matchedKey).CheckedAt) >= HealthRecheckThrottle
+	}
+	key := modelRecheckKey(machine, launcher, matchedKey)
+	rc, run, observed := c.claimHealthRecheckKey(ctx, machine, launcher, key, HealthRecheckThrottle, allow)
+	if rc == nil {
+		return HealthResult{}, false, false
+	}
+	if run {
+		c.runHealthRecheckKey(ctx, machine, launcher, key, rc, false, observed, probeModel)
+	}
+	select {
+	case <-rc.done:
+		return rc.res, rc.got, true
+	case <-ctx.Done():
+		return HealthResult{}, false, false
+	}
+}
+
 // claimHealthRecheck reserves one probe for a failed start, detour, or conditional switch recheck.
 func (c *Component) claimHealthRecheck(ctx context.Context, machine, launcher string, minGap time.Duration, allow func(LauncherHealth) bool) (rc *HealthRecheck, run bool, observed *LauncherHealth) {
+	return c.claimHealthRecheckKey(ctx, machine, launcher, HealthKey(machine, launcher), minGap, allow)
+}
+
+func (c *Component) claimHealthRecheckKey(ctx context.Context, machine, launcher, key string, minGap time.Duration, allow func(LauncherHealth) bool) (rc *HealthRecheck, run bool, observed *LauncherHealth) {
 	var target healthTarget
 	if allow != nil {
 		target = c.ResolveHealthTarget(ctx, machine, launcher)
 	}
-	b, key := &c.health, HealthKey(machine, launcher)
+	b := &c.health
 	b.Mu.Lock()
 	defer b.Mu.Unlock()
 	c.HealthLoadLocked(ctx)
@@ -753,13 +904,27 @@ func (c *Component) claimHealthRecheck(ctx context.Context, machine, launcher st
 
 // runHealthRecheck publishes the health result before releasing waiters.
 func (c *Component) runHealthRecheck(ctx context.Context, machine, launcher string, rc *HealthRecheck, recordFailure bool, observed *LauncherHealth) {
+	c.runHealthRecheckKey(ctx, machine, launcher, HealthKey(machine, launcher), rc, recordFailure, observed, "")
+}
+
+func (c *Component) runHealthRecheckKey(ctx context.Context, machine, launcher, key string, rc *HealthRecheck, recordFailure bool, observed *LauncherHealth, probeModel string) {
 	defer func() {
 		c.health.Mu.Lock()
-		delete(c.health.Recheck, HealthKey(machine, launcher))
+		delete(c.health.Recheck, key)
 		close(rc.done)
 		c.health.Mu.Unlock()
 	}()
-	rc.res, rc.got = c.ProbeLauncherHealth(ctx, machine, launcher)
+	started := time.Now()
+	if probeModel != "" {
+		rc.res, rc.got = c.ProbeLauncherHealth(ctx, machine, launcher, probeModel)
+	} else {
+		rc.res, rc.got = c.ProbeLauncherHealth(ctx, machine, launcher)
+	}
+	result := "bad"
+	if rc.got && rc.res.Ok {
+		result = "ok"
+	}
+	c.host.Logf("launcher recheck: %s on %s: %d ms, %s", launcher, machine, time.Since(started).Milliseconds(), result)
 	if rc.got && observed != nil {
 		rc.res.Observed = observed
 	}
@@ -775,7 +940,7 @@ func (c *Component) runHealthRecheck(ctx context.Context, machine, launcher stri
 // terminal-shell failure cannot be settled by the probe's login shell; only a real start clears it.
 func (c *Component) LauncherUnusableNow(ctx context.Context, machine, launcher string) (LauncherHealth, bool) {
 	r, bad := c.LauncherUnusable(ctx, machine, launcher)
-	if !bad || r.Kind == ErrKindNotInTerminal {
+	if !bad || r.Kind == ErrKindNotInTerminal || r.Kind == ErrKindTerminalReview {
 		return r, bad
 	}
 	if r.Kind == ErrKindUsageLimit && time.Since(r.CheckedAt) < HealthRecheckThrottle {
@@ -823,21 +988,59 @@ func (c *Component) HealthDetour(ctx context.Context, m assistantwire.Device, la
 }
 
 // HealthLines are agents_list's lines about the launchers that are actively failing (machine: only there).
-// Neutral not_logged_in native channels are excluded.
+// Neutral not_logged_in native channels are excluded. AGY model quotas are only partial limits, not whole-launcher
+// outages, so they are listed separately with the affected models.
 func (c *Component) HealthLines(ctx context.Context, machine string) string {
 	var b strings.Builder
+	var unavailable, modelQuota []LauncherHealth
 	for _, r := range c.HealthRecords(ctx, "", machine) {
 		if !r.Failing() {
 			continue
 		}
-		if b.Len() == 0 {
-			b.WriteString("Launchers that do not work now (agent_start / task_plan move off them):\n")
+		if r.AgyQuota() {
+			modelQuota = append(modelQuota, r)
+		} else {
+			unavailable = append(unavailable, r)
 		}
-		fmt.Fprintf(&b, "- machine=%s launcher=%s · %s · %s: %s · checked %s", r.Machine, r.Launcher, r.State, r.Kind, textfmt.Clip(r.Error, 200), textfmt.Ago(r.CheckedAt))
-		if note := r.resetNote(); note != "" {
-			b.WriteString(" · " + note)
+	}
+	for _, group := range []struct {
+		header  string
+		records []LauncherHealth
+		partial bool
+	}{
+		{"Launchers that do not work now (agent_start / task_plan move off them):\n", unavailable, false},
+		{"Launchers with model-specific usage limits (not whole-launcher outages; other models are not blocked by these records):\n", modelQuota, true},
+	} {
+		if len(group.records) == 0 {
+			continue
 		}
-		b.WriteString("\n")
+		b.WriteString(group.header)
+		for _, r := range group.records {
+			kind := r.Kind
+			if group.partial {
+				kind = "partial usage_limit"
+			}
+			fmt.Fprintf(&b, "- machine=%s launcher=%s · %s · %s: %s · checked %s", r.Machine, r.Launcher, r.State, kind, textfmt.Clip(r.Error, 200), textfmt.Ago(r.CheckedAt))
+			if note := r.resetNote(); note != "" {
+				b.WriteString(" · " + note)
+			}
+			if group.partial {
+				models := make([]string, 0, len(r.LimitFamilies()))
+				for _, model := range r.LimitFamilies() {
+					model = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(model), "model:"))
+					if model != "" {
+						models = append(models, model)
+					}
+				}
+				slices.Sort(models)
+				models = slices.Compact(models)
+				if len(models) == 0 {
+					models = append(models, "unknown")
+				}
+				b.WriteString(" · limit_models=" + strings.Join(models, ","))
+			}
+			b.WriteString("\n")
+		}
 	}
 	return b.String()
 }
@@ -848,6 +1051,7 @@ func (c *Component) HealthLines(ctx context.Context, machine string) string {
 type LauncherWithHealth struct {
 	assistantwire.ConfiguredLauncher
 	Health                *launcherHealthView `json:"health,omitempty"`
+	AuthStatus            string              `json:"auth_status,omitempty"`
 	DefaultPermissionMode string              `json:"default_permission_mode,omitempty"`
 }
 
@@ -883,6 +1087,9 @@ func (c *Component) WithHealth(ctx context.Context, machine string, list []assis
 			}
 			if r.State == HealthOK || r.Unusable() { // not a failure too old to count
 				v.Health = &launcherHealthView{State: r.State, Kind: r.Kind, Error: r.Error, CheckedAt: r.CheckedAt}
+				if r.State == HealthNotLoggedIn {
+					v.AuthStatus = assistantwire.LauncherAuthNotLoggedIn
+				}
 				if reset, limited := r.LimitReset(); limited {
 					v.Health.ResetsAt = &reset
 				}
@@ -905,7 +1112,13 @@ func (c *Component) SignedInStandIn(ctx context.Context, machine, name string, l
 		return ""
 	}
 	now := time.Now()
-	if r, ok := c.LauncherHealth(ctx, machine, name); name == "" || !ok || !r.SignedOut(now) {
+	signedOut := false
+	if r, ok := c.LauncherHealth(ctx, machine, name); ok && r.SignedOut(now) {
+		signedOut = true
+	} else if e, ok := c.nativeAuth.getFresh(c.nativeAuthKeyFor(ctx, machine, name, ""), now); ok && e.state == assistantwire.LauncherAuthNotLoggedIn {
+		signedOut = true
+	}
+	if name == "" || !signedOut {
 		return ""
 	}
 	kind := ReplacementAgentKind(name, c.launcherKindOn(ctx, machine, name))
@@ -916,7 +1129,7 @@ func (c *Component) SignedInStandIn(ctx context.Context, machine, name string, l
 		if l.Name == name || strings.HasPrefix(l.Name, "agy@") || !StartableLauncher(l) || l.RemoteAgent || ReplacementAgentKind(l.Name, cmp.Or(l.Agent, "claude")) != kind {
 			continue
 		}
-		if r, ok := c.LauncherHealth(ctx, machine, l.Name); ok && r.Unusable() {
+		if r, ok := c.LauncherHealth(ctx, machine, l.Name); ok && r.Unusable() && (!r.AgyQuota() || c.AgyDefaultModelExhausted(ctx, machine, l.Name, r.Agent)) {
 			continue
 		}
 		return l.Name
@@ -962,12 +1175,16 @@ type UnhealthyLauncher struct {
 func UnhealthyUnavailable(lang i18n.Lang, where string, left []UnhealthyLauncher) []UnavailableLauncher {
 	out := make([]UnavailableLauncher, 0, len(left))
 	for _, l := range left {
+		notLoggedIn := l.Record.State == HealthNotLoggedIn || l.Record.Kind == ErrKindNotLoggedIn
 		reason := i18n.T(lang, UnhealthyReasonKey(l.Record.Kind), i18n.Args{"machine": where})
-		if line := textfmt.Clip(textfmt.OneLine(l.Record.Error), unhealthyLineMax); line != "" {
+		if line := textfmt.Clip(textfmt.OneLine(l.Record.Error), unhealthyLineMax); line != "" && !(notLoggedIn && strings.EqualFold(line, "not logged in")) {
 			reason = i18n.T(lang, "assistant-model_pick.unhealthy_with_error", i18n.Args{"reason": reason, "error": line})
 		}
 		v := UnavailableLauncher{Name: l.Name, DisplayName: l.DisplayName, Kind: "launcher",
 			Agent: cmp.Or(l.AgentType, l.Agent), Code: UnavailableUnhealthy, Reason: reason}
+		if notLoggedIn {
+			v.AuthStatus = assistantwire.LauncherAuthNotLoggedIn
+		}
 		if reset, limited := l.Record.LimitReset(); limited {
 			v.ResetsAt = &reset
 		}
@@ -980,14 +1197,15 @@ func UnhealthyUnavailable(lang i18n.Lang, where string, left []UnhealthyLauncher
 const unhealthyLineMax = 160
 
 var unhealthyReasonKeys = map[string]string{
-	ErrKindAuth:        "assistant-model_pick.unhealthy_auth",
-	ErrKindModelRoute:  "assistant-model_pick.unhealthy_model_route",
-	ErrKindCLIOutdated: "assistant-model_pick.unhealthy_cli_outdated",
-	ErrKindTimeout:     "assistant-model_pick.unhealthy_timeout",
-	ErrKindUsageLimit:  "assistant-model_pick.unhealthy_usage_limit",
-	ErrKindUpstream:    "assistant-model_pick.unhealthy_upstream",
-	ErrKindOnboarding:  "assistant-model_pick.unhealthy_onboarding",
-	ErrKindNotLoggedIn: "assistant-model_pick.unhealthy_not_logged_in",
+	ErrKindAuth:           "assistant-model_pick.unhealthy_auth",
+	ErrKindModelRoute:     "assistant-model_pick.unhealthy_model_route",
+	ErrKindCLIOutdated:    "assistant-model_pick.unhealthy_cli_outdated",
+	ErrKindTimeout:        "assistant-model_pick.unhealthy_timeout",
+	ErrKindUsageLimit:     "assistant-model_pick.unhealthy_usage_limit",
+	ErrKindUpstream:       "assistant-model_pick.unhealthy_upstream",
+	ErrKindOnboarding:     "assistant-model_pick.unhealthy_onboarding",
+	ErrKindTerminalReview: "assistant-model_pick.unhealthy_terminal_review",
+	ErrKindNotLoggedIn:    "assistant-model_pick.unhealthy_not_logged_in",
 }
 
 // UnhealthyReasonKey is the catalog key that words a failure class in a picker row; an unknown class is "other".

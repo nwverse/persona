@@ -354,16 +354,18 @@ type LeaseWakeGuard struct {
 	verifyTimeout  time.Duration
 	gate           *rpc.SideEffectGate
 	fence          atomic.Pointer[WriterLeaseFence]
+	paused         *atomic.Bool
 	onLost         func()
 	lostOnce       sync.Once
 	logf           func(string, ...any)
 
-	stamp      atomic.Pointer[wakeClockStamp]
-	clocks     atomic.Pointer[wakeClockFuncs]
-	sf         singleflight.Group
-	lifeCtx    context.Context
-	lifeCancel context.CancelFunc
-	inflightWg sync.WaitGroup
+	stamp        atomic.Pointer[wakeClockStamp]
+	clocks       atomic.Pointer[wakeClockFuncs]
+	sf           singleflight.Group
+	lifeCtx      context.Context
+	lifeCancel   context.CancelFunc
+	inflightWg   sync.WaitGroup
+	verifyCancel context.CancelFunc
 
 	mu           sync.Mutex
 	closed       bool
@@ -442,6 +444,26 @@ func (g *LeaseWakeGuard) SetFence(f *WriterLeaseFence) {
 		return
 	}
 	g.fence.Store(f)
+}
+
+// SetPaused binds an atomic pause flag checked before reclaiming or fencing during planned hot handover.
+func (g *LeaseWakeGuard) SetPaused(p *atomic.Bool) {
+	if g == nil {
+		return
+	}
+	g.mu.Lock()
+	g.paused = p
+	g.mu.Unlock()
+}
+
+func (g *LeaseWakeGuard) isPaused() bool {
+	if g == nil {
+		return false
+	}
+	g.mu.Lock()
+	p := g.paused
+	g.mu.Unlock()
+	return p != nil && p.Load()
 }
 
 func (g *LeaseWakeGuard) mode() WakeReverifyMode {
@@ -570,10 +592,19 @@ func (g *LeaseWakeGuard) verifyEnforce(ctx context.Context, reason string) error
 }
 
 func (g *LeaseWakeGuard) verifyOnceCoalesced(ctx context.Context, reason string) error {
+	_, err := g.verifyOnceCoalescedDetailed(ctx, reason)
+	return err
+}
+
+func (g *LeaseWakeGuard) verifyOnceCoalescedDetailed(ctx context.Context, reason string) (bool, error) {
 	g.mu.Lock()
 	if g.closed {
 		g.mu.Unlock()
-		return g.lifeCtx.Err()
+		return false, g.lifeCtx.Err()
+	}
+	if p := g.paused; p != nil && p.Load() {
+		g.mu.Unlock()
+		return false, nil
 	}
 	g.inflightWg.Add(1)
 	g.mu.Unlock()
@@ -581,21 +612,43 @@ func (g *LeaseWakeGuard) verifyOnceCoalesced(ctx context.Context, reason string)
 	ch := g.sf.DoChan("wake-verify", func() (any, error) {
 		const maxSwapRetries = 3
 		for attempt := 0; attempt < maxSwapRetries; attempt++ {
+			if g.isPaused() {
+				return false, nil
+			}
 			lease := g.handle.Current()
 			if lease == nil {
-				return nil, nil
+				return false, nil
 			}
 			timeout := g.verifyTimeout
 			if timeout <= 0 {
 				timeout = defaultWakeVerifyTimeout
 			}
 			callCtx, cancel := context.WithTimeout(db.WithRole(g.lifeCtx, db.PoolLease), timeout)
+			g.mu.Lock()
+			if g.closed {
+				g.mu.Unlock()
+				cancel()
+				return false, g.lifeCtx.Err()
+			}
+			if p := g.paused; p != nil && p.Load() {
+				g.mu.Unlock()
+				cancel()
+				return false, nil
+			}
+			g.verifyCancel = cancel
+			g.mu.Unlock()
 			startMono, startWall := g.readClocks()
 			start := time.Now()
 			err := g.reclaim(callCtx, lease, g.ttl)
 			cancel()
+			g.mu.Lock()
+			g.verifyCancel = nil
+			g.mu.Unlock()
 			if g.lifeCtx.Err() != nil {
-				return nil, g.lifeCtx.Err()
+				return false, g.lifeCtx.Err()
+			}
+			if g.isPaused() {
+				return false, nil
 			}
 			if err == nil {
 				if !sameLeaseBinding(g.handle.Current(), lease) {
@@ -606,13 +659,16 @@ func (g *LeaseWakeGuard) verifyOnceCoalesced(ctx context.Context, reason string)
 				if f := g.fence.Load(); f != nil {
 					f.extend(start, g.ttl-g.ttl/3)
 				}
-				return nil, nil
+				return true, nil
 			}
 			if errors.Is(err, db.ErrWriterLeaseLost) {
+				if g.isPaused() {
+					return false, nil
+				}
 				cur := g.handle.Current()
 				if !sameLeaseBinding(cur, lease) {
 					if cur == nil {
-						return nil, nil
+						return false, nil
 					}
 					// Binding swapped concurrently (e.g. handover take-back): re-verify new binding before NoteHealthy.
 					continue
@@ -628,16 +684,16 @@ func (g *LeaseWakeGuard) verifyOnceCoalesced(ctx context.Context, reason string)
 				if g.onLost != nil {
 					g.lostOnce.Do(g.onLost)
 				}
-				return nil, err
+				return false, err
 			}
 			g.transientErrorsTotal.Add(1)
 			if g.mode().IsObserve() {
 				g.logTransientObserve(reason, lease.Epoch, err)
-				return nil, nil
+				return false, nil
 			}
-			return nil, err
+			return false, err
 		}
-		return nil, errors.New("writer lease wake re-verification: lease binding changed repeatedly")
+		return false, errors.New("writer lease wake re-verification: lease binding changed repeatedly")
 	})
 
 	resCh := make(chan singleflight.Result, 1)
@@ -649,11 +705,12 @@ func (g *LeaseWakeGuard) verifyOnceCoalesced(ctx context.Context, reason string)
 
 	select {
 	case res := <-resCh:
-		return res.Err
+		verified, _ := res.Val.(bool)
+		return verified, res.Err
 	case <-ctx.Done():
-		return ctx.Err()
+		return false, ctx.Err()
 	case <-g.lifeCtx.Done():
-		return g.lifeCtx.Err()
+		return false, g.lifeCtx.Err()
 	}
 }
 
@@ -667,6 +724,18 @@ func (g *LeaseWakeGuard) logTransientObserve(reason string, epoch int64, err err
 	g.lastLogAt = mono
 	g.mu.Unlock()
 	g.logf("writer lease wake re-verification [observe] transient failure (reason=%s, epoch=%d): %v", reason, epoch, err)
+}
+
+func (g *LeaseWakeGuard) pauseAndWait() {
+	if g == nil {
+		return
+	}
+	g.mu.Lock()
+	if g.verifyCancel != nil {
+		g.verifyCancel()
+	}
+	g.mu.Unlock()
+	g.inflightWg.Wait()
 }
 
 // Stats returns a point-in-time snapshot of wake guard counters.
@@ -705,11 +774,30 @@ func renewWriterLease(ctx context.Context, renew, reclaim LeaseExtend, lease *db
 }
 
 func renewWriterLeaseHandle(ctx context.Context, renew, reclaim LeaseExtend, handle *LeaseHandle, ttl, hold time.Duration, guard *LeaseWakeGuard, onLost func(), logf func(string, ...any)) (func(), *WriterLeaseFence) {
-	stop, _, fence := renewWriterLeaseHandleCancelable(ctx, renew, reclaim, handle, ttl, hold, guard, onLost, logf)
+	stop, _, fence := renewWriterLeaseHandleControlled(ctx, renew, reclaim, handle, ttl, hold, guard, nil, nil, nil, nil, nil, nil, nil, onLost, logf)
 	return stop, fence
 }
 
 func renewWriterLeaseHandleCancelable(ctx context.Context, renew, reclaim LeaseExtend, handle *LeaseHandle, ttl, hold time.Duration, guard *LeaseWakeGuard, onLost func(), logf func(string, ...any)) (stop func(), cancelAsync func(), fence *WriterLeaseFence) {
+	return renewWriterLeaseHandleControlled(ctx, renew, reclaim, handle, ttl, hold, guard, nil, nil, nil, nil, nil, nil, nil, onLost, logf)
+}
+
+func renewWriterLeaseHandleControlled(
+	ctx context.Context,
+	renew, reclaim LeaseExtend,
+	handle *LeaseHandle,
+	ttl, hold time.Duration,
+	guard *LeaseWakeGuard,
+	preFence *WriterLeaseFence,
+	preRenewCtx context.Context,
+	preCancel context.CancelFunc,
+	paused *atomic.Bool,
+	pauseMu *sync.Mutex,
+	inFlightMu *sync.Mutex,
+	inFlightCancel *context.CancelFunc,
+	onLost func(),
+	logf func(string, ...any),
+) (stop func(), cancelAsync func(), fence *WriterLeaseFence) {
 	interval := max(ttl/3, time.Millisecond) // the fence's stretch (two thirds of the TTL) spans two renewals
 	timeout := min(interval, 5*time.Second)
 	slow := WriterLeaseSlowThreshold(ttl)
@@ -717,11 +805,29 @@ func renewWriterLeaseHandleCancelable(ctx context.Context, renew, reclaim LeaseE
 	if logf == nil {
 		logf = func(string, ...any) {}
 	}
-	fence = newWriterLeaseFence()
+	fence = preFence
+	if fence == nil {
+		fence = newWriterLeaseFence()
+	}
 	if guard != nil {
 		guard.SetFence(fence)
 	}
-	renewCtx, cancel := context.WithCancel(context.WithoutCancel(db.Control(ctx)))
+	renewCtx, cancel := preRenewCtx, preCancel
+	if renewCtx == nil || cancel == nil {
+		renewCtx, cancel = context.WithCancel(context.WithoutCancel(db.Control(ctx)))
+	}
+	setInFlight := func(c context.CancelFunc) {
+		if inFlightMu == nil || inFlightCancel == nil {
+			return
+		}
+		inFlightMu.Lock()
+		*inFlightCancel = c
+		shouldCancel := c != nil && paused != nil && paused.Load()
+		inFlightMu.Unlock()
+		if shouldCancel {
+			c()
+		}
+	}
 	done, first := make(chan struct{}), make(chan struct{})
 	go func() {
 		defer close(done)
@@ -757,8 +863,21 @@ func renewWriterLeaseHandleCancelable(ctx context.Context, renew, reclaim LeaseE
 				case <-t.C:
 				}
 			}
+			if pauseMu != nil {
+				pauseMu.Lock()
+			}
+			if paused != nil && paused.Load() {
+				if pauseMu != nil {
+					pauseMu.Unlock()
+				}
+				firstDone()
+				continue
+			}
 			lease := handle.Current()
 			if lease == nil {
+				if pauseMu != nil {
+					pauseMu.Unlock()
+				}
 				firstDone()
 				continue
 			}
@@ -768,6 +887,9 @@ func renewWriterLeaseHandleCancelable(ctx context.Context, renew, reclaim LeaseE
 					if !holdDeadline.IsZero() {
 						rem := time.Until(holdDeadline)
 						if rem <= 0 {
+							if pauseMu != nil {
+								pauseMu.Unlock()
+							}
 							logf("writer lease (epoch %d): still stopping after %s; renewal ends, sends stop and the lease lapses", handle.Epoch(), hold)
 							cause = fmt.Errorf("%w: still stopping after %s", db.ErrWriterLeaseLost, hold)
 							return
@@ -775,18 +897,29 @@ func renewWriterLeaseHandleCancelable(ctx context.Context, renew, reclaim LeaseE
 						verifyBudget = min(verifyBudget, rem)
 					}
 					vctx, vcancel := context.WithTimeout(renewCtx, verifyBudget)
+					setInFlight(vcancel)
 					guard.wakeTriggersTotal.Add(1)
-					werr := guard.verifyOnceCoalesced(vctx, "renew_tick:"+reason)
+					verified, werr := guard.verifyOnceCoalescedDetailed(vctx, "renew_tick:"+reason)
+					setInFlight(nil)
 					vcancel()
-					if werr == nil {
+					if verified || (paused != nil && paused.Load()) || !sameLeaseBinding(handle.Current(), lease) {
+						if pauseMu != nil {
+							pauseMu.Unlock()
+						}
 						firstDone()
 						continue
 					}
 					if errors.Is(werr, db.ErrWriterLeaseLost) {
+						if pauseMu != nil {
+							pauseMu.Unlock()
+						}
 						cause = werr
 						return
 					}
 					if renewCtx.Err() != nil {
+						if pauseMu != nil {
+							pauseMu.Unlock()
+						}
 						return
 					}
 				}
@@ -797,6 +930,9 @@ func renewWriterLeaseHandleCancelable(ctx context.Context, renew, reclaim LeaseE
 			if !holdDeadline.IsZero() {
 				rem := time.Until(holdDeadline)
 				if rem <= 0 {
+					if pauseMu != nil {
+						pauseMu.Unlock()
+					}
 					logf("writer lease (epoch %d): still stopping after %s; renewal ends, sends stop and the lease lapses", handle.Epoch(), hold)
 					cause = fmt.Errorf("%w: still stopping after %s", db.ErrWriterLeaseLost, hold)
 					return
@@ -804,6 +940,7 @@ func renewWriterLeaseHandleCancelable(ctx context.Context, renew, reclaim LeaseE
 				callBudget = min(callBudget, rem)
 			}
 			callCtx, callCancel := context.WithTimeout(timedCtx, callBudget)
+			setInFlight(callCancel)
 			var startMono, startWall time.Time
 			if guard != nil {
 				startMono, startWall = guard.readClocks()
@@ -811,12 +948,16 @@ func renewWriterLeaseHandleCancelable(ctx context.Context, renew, reclaim LeaseE
 			start := time.Now()
 			err := renew(callCtx, lease, ttl)
 			total := time.Since(start)
+			setInFlight(nil)
 			callCancel()
 			if err == nil && total >= slow {
 				logf("writer lease renew slow (epoch %d, %s)", lease.Epoch, WriterLeaseDiag(&timing, nil, total))
 			}
 			if errors.Is(err, db.ErrWriterLeaseLost) && renewCtx.Err() == nil {
-				if !sameLeaseBinding(handle.Current(), lease) {
+				if (paused != nil && paused.Load()) || !sameLeaseBinding(handle.Current(), lease) {
+					if pauseMu != nil {
+						pauseMu.Unlock()
+					}
 					firstDone()
 					continue
 				}
@@ -825,8 +966,15 @@ func renewWriterLeaseHandleCancelable(ctx context.Context, renew, reclaim LeaseE
 					startMono, startWall = guard.readClocks()
 				}
 				start = time.Now()
-				err = ReclaimWriterLease(timedCtx, reclaim, lease, ttl, callBudget, logf)
+				reclaimCtx, reclaimCancel := context.WithTimeout(timedCtx, callBudget)
+				setInFlight(reclaimCancel)
+				err = ReclaimWriterLease(reclaimCtx, reclaim, lease, ttl, callBudget, logf)
+				setInFlight(nil)
+				reclaimCancel()
 				total = time.Since(start)
+			}
+			if pauseMu != nil {
+				pauseMu.Unlock()
 			}
 			if err == nil {
 				fence.extend(start, sure)
@@ -839,8 +987,12 @@ func renewWriterLeaseHandleCancelable(ctx context.Context, renew, reclaim LeaseE
 			if renewCtx.Err() != nil {
 				return
 			}
+			if paused != nil && paused.Load() {
+				firstDone()
+				continue
+			}
 			if errors.Is(err, db.ErrWriterLeaseLost) {
-				if !sameLeaseBinding(handle.Current(), lease) {
+				if (paused != nil && paused.Load()) || !sameLeaseBinding(handle.Current(), lease) {
 					firstDone()
 					continue
 				}
@@ -873,7 +1025,8 @@ type WriterLeaseStore interface {
 	WriterLease() *db.ManagerWriterLease
 }
 
-// ReleaseWriterLease marks lease as released in Postgres (preserving epoch monotonicity) and clears the pool fence.
+// ReleaseWriterLease marks lease as released in Postgres (preserving epoch monotonicity). The released lease stays
+// bound on store until the pool closes so any stray post-release write fails closed with db.ErrWriterLeaseLost.
 func ReleaseWriterLease(store WriterLeaseStore, lease *db.ManagerWriterLease, timeout time.Duration, logf func(string, ...any)) {
 	if store == nil || lease == nil {
 		return
@@ -889,21 +1042,26 @@ func ReleaseWriterLease(store WriterLeaseStore, lease *db.ManagerWriterLease, ti
 	if err := store.ReleaseManagerWriterLease(relCtx, lease); err != nil && logf != nil {
 		logf("writer lease release (epoch %d, %s): %v", lease.Epoch, WriterLeaseDiag(&timing, err, time.Since(start)), err)
 	}
-	store.SetWriterLease(nil)
 }
 
 // WriterLeaseSession coordinates a manager's acquired writer lease, atomic LeaseHandle,
-// SideEffectGate, LeaseWakeGuard, and WriterLeaseFence through shutdown.
+// SideEffectGate, LeaseWakeGuard, and WriterLeaseFence through shutdown and hot handover.
 type WriterLeaseSession struct {
-	store       WriterLeaseStore
-	handle      *LeaseHandle
-	gate        *rpc.SideEffectGate
-	guard       *LeaseWakeGuard
-	fence       atomic.Pointer[WriterLeaseFence]
-	stop        func()
-	triggerLost func()
-	release     time.Duration
-	logf        func(string, ...any)
+	store          WriterLeaseStore
+	handle         *LeaseHandle
+	gate           *rpc.SideEffectGate
+	guard          *LeaseWakeGuard
+	fence          atomic.Pointer[WriterLeaseFence]
+	stop           func()
+	triggerLost    func()
+	ttl            time.Duration
+	release        time.Duration
+	logf           func(string, ...any)
+	renewPaused    atomic.Bool
+	renewMu        sync.Mutex
+	inFlightMu     sync.Mutex
+	inFlightCancel context.CancelFunc
+	skipRelease    atomic.Bool
 }
 
 // StartWriterLeaseSession acquires the writer lease, binds it to store, starts background
@@ -913,18 +1071,34 @@ func StartWriterLeaseSession(ctx context.Context, store WriterLeaseStore, holder
 	if err != nil {
 		return nil, err
 	}
+	return StartAdoptedWriterLeaseSession(ctx, store, lease, false, ttl, releaseTimeout, onLost, logf), nil
+}
+
+// StartAdoptedWriterLeaseSession builds a live WriterLeaseSession around an already-acquired,
+// adopted (probation=true), or taken-back writer lease. When probation is true, SideEffectGate
+// immediately enters ProbationEnforced mode until Confirm opens it.
+func StartAdoptedWriterLeaseSession(ctx context.Context, store WriterLeaseStore, lease *db.ManagerWriterLease, probation bool, ttl, releaseTimeout time.Duration, onLost func(), logf func(string, ...any)) *WriterLeaseSession {
 	store.SetWriterLease(lease)
 	handle := NewLeaseHandle(lease)
 	gate := rpc.NewSideEffectGate()
 	gate.SetLogf(logf)
+	if probation {
+		gate.EnterProbationEnforced()
+	}
 	sess := &WriterLeaseSession{
 		store:   store,
 		handle:  handle,
 		gate:    gate,
+		ttl:     ttl,
 		release: releaseTimeout,
 		logf:    logf,
 	}
+	preFence := newWriterLeaseFence()
+	preRenewCtx, preCancel := context.WithCancel(context.WithoutCancel(db.Control(ctx)))
+	sess.fence.Store(preFence)
 	var cancelRenew atomic.Pointer[func()]
+	cancelFn := func() { preCancel() }
+	cancelRenew.Store(&cancelFn)
 	var lostOnce sync.Once
 	triggerLost := func() {
 		lostOnce.Do(func() {
@@ -941,19 +1115,28 @@ func StartWriterLeaseSession(ctx context.Context, store WriterLeaseStore, holder
 		})
 	}
 	guard := NewLeaseWakeGuard(handle, store.ReclaimManagerWriterLease, ttl, gate, triggerLost, logf)
-	gate.SetBeforePass(guard.BeforePass)
-	stopRenew, cancelAsync, fence := renewWriterLeaseHandleCancelable(ctx, store.RenewManagerWriterLease, store.ReclaimManagerWriterLease, handle, ttl, WriterLeaseStopHold, guard, triggerLost, logf)
-	sess.fence.Store(fence)
-	cancelRenew.Store(&cancelAsync)
+	guard.SetFence(preFence)
+	guard.SetPaused(&sess.renewPaused)
 	sess.guard = guard
-	sess.stop = stopRenew
 	sess.triggerLost = triggerLost
-	return sess, nil
+	gate.SetBeforePass(guard.BeforePass)
+	stopRenew, _, _ := renewWriterLeaseHandleControlled(
+		ctx, store.RenewManagerWriterLease, store.ReclaimManagerWriterLease, handle, ttl, WriterLeaseStopHold,
+		guard, preFence, preRenewCtx, preCancel, &sess.renewPaused, &sess.renewMu, &sess.inFlightMu, &sess.inFlightCancel, triggerLost, logf,
+	)
+	sess.stop = stopRenew
+	return sess
 }
 
 func (s *WriterLeaseSession) Handle() *LeaseHandle       { return s.handle }
 func (s *WriterLeaseSession) Gate() *rpc.SideEffectGate  { return s.gate }
 func (s *WriterLeaseSession) WakeGuard() *LeaseWakeGuard { return s.guard }
+func (s *WriterLeaseSession) RenewPaused() *atomic.Bool {
+	if s == nil {
+		return nil
+	}
+	return &s.renewPaused
+}
 func (s *WriterLeaseSession) Fence() *WriterLeaseFence {
 	if s == nil {
 		return nil
@@ -970,7 +1153,86 @@ func (s *WriterLeaseSession) VerifyWake(ctx context.Context) error {
 	return s.guard.VerifyNow(ctx, "bus_wake")
 }
 
-// StopAndRelease stops renewal, drains any in-flight wake verification, and releases the bound writer lease.
+// PauseRenewal halts background lease renewals, cancels any slow in-flight renewal call without exiting
+// the renewal loop, and waits for it to settle before HandoverManagerWriterLease fences the old token.
+func (s *WriterLeaseSession) PauseRenewal() {
+	if s == nil {
+		return
+	}
+	s.renewPaused.Store(true)
+	s.inFlightMu.Lock()
+	cancel := s.inFlightCancel
+	s.inFlightMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	s.renewMu.Lock()
+	s.renewMu.Unlock()
+	if s.guard != nil {
+		s.guard.pauseAndWait()
+	}
+}
+
+// ResumeRenewal re-enables background lease renewals after an aborted handover pre-fence.
+func (s *WriterLeaseSession) ResumeRenewal() {
+	if s == nil {
+		return
+	}
+	s.renewPaused.Store(false)
+}
+
+// SwapLeaseAndRefresh binds a newly confirmed or taken-back lease to store, LeaseHandle,
+// WriterLeaseFence, and LeaseWakeGuard, and resumes background renewals without over-extending the fence.
+func (s *WriterLeaseSession) SwapLeaseAndRefresh(lease *db.ManagerWriterLease) {
+	s.SwapLeaseAndRefreshAt(lease, time.Time{}, false)
+}
+
+// SwapLeaseAndRefreshAt atomically binds lease to store, LeaseHandle, WriterLeaseFence, and LeaseWakeGuard,
+// extending the fence from pre-call renewStartedAt only when extended is true (the DB operation actually extended expires_at).
+func (s *WriterLeaseSession) SwapLeaseAndRefreshAt(lease *db.ManagerWriterLease, renewStartedAt time.Time, extended bool) {
+	if s == nil || lease == nil {
+		return
+	}
+	s.renewMu.Lock()
+	s.store.SetWriterLease(lease)
+	s.handle.UpdateLease(lease)
+	if extended && !renewStartedAt.IsZero() && s.ttl > 0 {
+		if f := s.fence.Load(); f != nil {
+			f.extend(renewStartedAt, s.ttl-s.ttl/3)
+		}
+	}
+	if s.guard != nil {
+		s.guard.NoteHealthy()
+	}
+	s.renewPaused.Store(false)
+	s.renewMu.Unlock()
+}
+
+// SetSkipRelease prevents StopAndRelease from marking the lease released in Postgres (used when
+// handing over to a successor or aborting Stage-A probation so parent TakeBack stays eligible).
+func (s *WriterLeaseSession) SetSkipRelease(skip bool) {
+	if s != nil {
+		s.skipRelease.Store(skip)
+	}
+}
+
+// StopWithoutRelease stops renewal and closes the wake guard while leaving the DB lease row unreleased.
+func (s *WriterLeaseSession) StopWithoutRelease() {
+	if s == nil {
+		return
+	}
+	s.skipRelease.Store(true)
+	if s.stop != nil {
+		s.stop()
+	}
+	if s.guard != nil {
+		s.guard.Close()
+	}
+	s.store.SetWriterLease(nil)
+}
+
+// StopAndRelease stops renewal, drains any in-flight wake verification, and releases the bound writer lease
+// unless SetSkipRelease(true) was set for a hot-handover transition.
 func (s *WriterLeaseSession) StopAndRelease() {
 	if s == nil {
 		return
@@ -980,6 +1242,10 @@ func (s *WriterLeaseSession) StopAndRelease() {
 	}
 	if s.guard != nil {
 		s.guard.Close()
+	}
+	if s.skipRelease.Load() {
+		s.store.SetWriterLease(nil)
+		return
 	}
 	ReleaseWriterLease(s.store, s.handle.Current(), s.release, s.logf)
 }
@@ -994,4 +1260,41 @@ func ReclaimWriterLease(ctx context.Context, reclaim LeaseExtend, lease *db.Mana
 		logf("writer lease reclaimed (epoch %d)", lease.Epoch)
 	}
 	return err
+}
+
+// ObserveWriteLeaseErr coalesces background reclaim checks after a fenced write reports ErrWriterLeaseLost.
+func ObserveWriteLeaseErr(ctx context.Context, store WriterLeaseStore, lease *db.ManagerWriterLease, ttl, timeout time.Duration, beginReclaim func() bool, endReclaim func(), lostOnce func(func()), onLost func(), logf func(string, ...any)) {
+	ObserveWriteLeaseErrPaused(ctx, store, lease, ttl, timeout, nil, beginReclaim, endReclaim, lostOnce, onLost, logf)
+}
+
+// ObserveWriteLeaseErrPaused is ObserveWriteLeaseErr that skips reclaim/onLost while paused is true during hot handover.
+func ObserveWriteLeaseErrPaused(ctx context.Context, store WriterLeaseStore, lease *db.ManagerWriterLease, ttl, timeout time.Duration, paused *atomic.Bool, beginReclaim func() bool, endReclaim func(), lostOnce func(func()), onLost func(), logf func(string, ...any)) {
+	if onLost == nil || store == nil || ctx.Err() != nil || lease == nil || (paused != nil && paused.Load()) || !beginReclaim() {
+		return
+	}
+	go func() {
+		defer endReclaim()
+		if paused != nil && paused.Load() {
+			return
+		}
+		err := ReclaimWriterLease(ctx, store.ReclaimManagerWriterLease, lease, ttl, timeout, logf)
+		if err == nil || ctx.Err() != nil || (paused != nil && paused.Load()) {
+			return
+		}
+		if !errors.Is(err, db.ErrWriterLeaseLost) {
+			if logf != nil {
+				logf("writer lease reclaim after state write failed (epoch %d): %v", lease.Epoch, err)
+			}
+			return
+		}
+		if !sameLeaseBinding(store.WriterLease(), lease) {
+			return
+		}
+		lostOnce(func() {
+			if logf != nil {
+				logf("writer lease lost during state write (epoch %d): stopping manager", lease.Epoch)
+			}
+			onLost()
+		})
+	}()
 }

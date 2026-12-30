@@ -3,12 +3,12 @@ import {
   boundStarredInput,
   buildStarredIndexMap,
   isMessageStarred,
-  isPositionalItemId,
   isVerifiedStarSource,
   parseStarredIndexResponse,
   parseStarredListResponse,
   parseStarredSnapshot,
   STARRED_MESSAGES_FEATURE,
+  starProof,
   starredRefId,
   StarredSnapshot,
   StarredSource,
@@ -49,7 +49,9 @@ export class StarredStore {
   private boundOffered: boolean = false;
   private boundStarredRev: number = -1;
   private indexSeq: number = 0;
+  private activeIndexSeq: number = 0;
   private pageSeq: number = 0;
+  private activePageSeq: number = 0;
   private readers: number = 0;
   private scopeEpoch: number = 0;
   private loadedIndexForScope: boolean = false;
@@ -68,7 +70,9 @@ export class StarredStore {
     if (identityChanged) {
       this.scopeEpoch++;
       this.indexSeq++;
+      this.activeIndexSeq = 0;
       this.pageSeq++;
+      this.activePageSeq = 0;
       this.boundScope = scope;
       this.boundGeneration = generation;
       this.boundOffered = offered;
@@ -93,6 +97,7 @@ export class StarredStore {
 
     if (starredRev !== this.boundStarredRev) {
       this.boundStarredRev = starredRev;
+      this.loadedIndexForScope = false;
       if (offered) {
         void this.loadIndex(model);
         if (this.readers > 0) void this.loadPage(model);
@@ -100,8 +105,7 @@ export class StarredStore {
       return true;
     }
 
-    if (offered && !this.loadedIndexForScope) {
-      this.loadedIndexForScope = true;
+    if (offered && !this.loadedIndexForScope && this.activeIndexSeq === 0) {
       void this.loadIndex(model);
     }
     return false;
@@ -121,7 +125,10 @@ export class StarredStore {
 
   private clearUnavailable(): void {
     this.indexSeq++;
+    this.activeIndexSeq = 0;
     this.pageSeq++;
+    this.activePageSeq = 0;
+    this.loadedIndexForScope = true;
     this.canWrite = false;
     this.indexMap = new Map();
     this.seqMap = new Map();
@@ -133,9 +140,9 @@ export class StarredStore {
   async loadIndex(model: ClientModel): Promise<void> {
     this.configureIfNeeded(model);
     if (!this.isOffered(model)) return;
-    this.loadedIndexForScope = true;
     const epoch = this.scopeEpoch;
     const seq = ++this.indexSeq;
+    this.activeIndexSeq = seq;
     const generation = model.connectionGeneration();
     const scope = model.scope();
     try {
@@ -148,6 +155,7 @@ export class StarredStore {
       );
       if (!this.matchesBound(model, epoch) || seq !== this.indexSeq) return;
       const parsed = parseStarredIndexResponse(result);
+      this.loadedIndexForScope = true;
       this.canWrite = parsed.canWrite;
       this.indexMap = buildStarredIndexMap(parsed.refs);
       const nextSeqs = new Map<string, number>();
@@ -164,6 +172,10 @@ export class StarredStore {
       if (this.isOldHubError(error as Object)) {
         this.clearUnavailable();
       }
+    } finally {
+      if (this.activeIndexSeq === seq) {
+        this.activeIndexSeq = 0;
+      }
     }
   }
 
@@ -175,6 +187,7 @@ export class StarredStore {
     }
     const epoch = this.scopeEpoch;
     const seq = ++this.pageSeq;
+    this.activePageSeq = seq;
     const generation = model.connectionGeneration();
     const scope = model.scope();
     if (this.snapshots.length === 0) this.state = 'loading';
@@ -198,6 +211,13 @@ export class StarredStore {
       } else {
         this.state = 'failed';
       }
+    } finally {
+      if (this.activePageSeq === seq) {
+        this.activePageSeq = 0;
+        if (epoch === this.scopeEpoch && this.state === 'loading' && !this.matchesBound(model, epoch)) {
+          this.state = this.isOffered(model) ? 'idle' : 'unsupported';
+        }
+      }
     }
   }
 
@@ -214,6 +234,7 @@ export class StarredStore {
     this.readers = Math.max(0, this.readers - 1);
     if (this.readers > 0) return;
     this.pageSeq++;
+    this.activePageSeq = 0;
     this.snapshots = [];
     this.state = this.boundOffered ? 'idle' : 'unsupported';
   }
@@ -325,6 +346,8 @@ export class StarredStore {
         toastCenter.error(tr('failed'));
         return false;
       }
+      const invalidatedIndexLoad = this.activeIndexSeq !== 0 && this.activeIndexSeq === this.indexSeq;
+      const invalidatedPageLoad = this.activePageSeq !== 0 && this.activePageSeq === this.pageSeq;
       this.indexSeq++;
       this.pageSeq++;
       const nextMap = new Map(this.indexMap);
@@ -344,6 +367,12 @@ export class StarredStore {
         this.snapshots = [saved, ...this.snapshots];
       }
       this.indexRevision++;
+      if (invalidatedIndexLoad || !this.loadedIndexForScope) {
+        void this.loadIndex(model);
+      }
+      if (this.readers > 0 && (invalidatedPageLoad || this.state === 'loading')) {
+        void this.loadPage(model);
+      }
       Haptics.success();
       toastCenter.success(tr('starred_saved_toast'));
       return true;
@@ -399,6 +428,8 @@ export class StarredStore {
         () => model.owns(generation, scope)
       );
       if (!this.matchesBound(model, epoch)) return false;
+      const invalidatedIndexLoad = this.activeIndexSeq !== 0 && this.activeIndexSeq === this.indexSeq;
+      const invalidatedPageLoad = this.activePageSeq !== 0 && this.activePageSeq === this.pageSeq;
       this.indexSeq++;
       this.pageSeq++;
       if (this.indexMap.get(key) === id) {
@@ -413,6 +444,12 @@ export class StarredStore {
       }
       this.snapshots = this.snapshots.filter((item: StarredSnapshot) => item.id !== id);
       this.indexRevision++;
+      if (invalidatedIndexLoad || !this.loadedIndexForScope) {
+        void this.loadIndex(model);
+      }
+      if (this.readers > 0 && (invalidatedPageLoad || this.state === 'loading')) {
+        void this.loadPage(model);
+      }
       Haptics.selection();
 
       const removed = parseStarredSnapshot(response['removed']);
@@ -463,9 +500,11 @@ export class StarredStore {
       if (!this.matchesBound(model, epoch)) return 'failed';
       const id = Wire.text(item, 'id');
       if (id && id !== star.item_id) return 'unavailable';
-      if (isPositionalItemId(star.item_id)) {
-        const fp = Wire.text(item, 'source_fingerprint').toLowerCase();
-        if (!fp || fp !== (star.source_fingerprint || '').toLowerCase()) return 'unavailable';
+      const expectedProof = starProof(star.item_id, star.source_fingerprint);
+      if (expectedProof === undefined) return 'unavailable';
+      if (expectedProof) {
+        const actualProof = starProof(star.item_id, Wire.text(item, 'source_fingerprint'));
+        if (!actualProof || actualProof !== expectedProof) return 'unavailable';
       }
       return 'verified';
     } catch (error) {

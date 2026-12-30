@@ -1,14 +1,15 @@
 // "Network & access": how the hub is reached (public URL, TLS, advertised addresses — restart to apply), the security settings
 // (read only), who may open this admin UI (narrow only: widening is the hub machine's call), the admin password.
-import { useEffect, useState } from "react";
-import { t } from "../../i18n";
+import { useEffect, useRef, useState } from "react";
+import { formatDate, t } from "../../i18n";
 import { tRich } from "../../i18n/rich";
 import { Button, cx, Dialog, toast } from "../../ui/atoms";
 import { adminApi, AdminError, errorText } from "../api";
 import { AdminIcon } from "../icons";
 import { ACCESS_INFO, ACCESS_ORDER, canChoose, lines, validCidr } from "../logic";
 import { share } from "../store";
-import type { Access, NetworkView } from "../types";
+import type { Access, NetworkView, WebAuthnCredentialsResponse } from "../types";
+import { registerAdminSecurityKey, webAuthnBrowserSupported } from "../webauthn";
 import { Card, ErrorBox, Field, Line, Loader, Notice, PageHeader, Tag, useLoad } from "../parts";
 import { Endpoints } from "./Overview";
 
@@ -50,6 +51,7 @@ export function Network() {
         </Line>
       </Card>
       <PasswordCard />
+      <SecurityKeysCard />
     </>
   );
 }
@@ -61,6 +63,15 @@ function AccessCard({ v, onSaved }: { v: NetworkView; onSaved: (v: NetworkView) 
   const [busy, setBusy] = useState(false);
   const [confirm, setConfirm] = useState(false);
   const [error, setError] = useState("");
+  const mountedRef = useRef(true);
+  const busyRef = useRef(false);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      busyRef.current = false;
+    };
+  }, []);
   useEffect(() => {
     setPick(v.admin.access);
     setCidrs(v.admin.cidrs.join("\n"));
@@ -74,18 +85,23 @@ function AccessCard({ v, onSaved }: { v: NetworkView; onSaved: (v: NetworkView) 
   const locked = v.admin.from_env;
 
   const save = async (force = false) => {
+    if (busyRef.current) return;
+    busyRef.current = true;
     setBusy(true);
     setError("");
     try {
       const r = await adminApi<NetworkView>("/network/access", "PUT", { access: pick, cidrs: pick === "cidrs" ? list : [], force });
+      if (!mountedRef.current) return;
       setConfirm(false);
       toast(t("admin-pages-network.access_saved"), "ok");
       onSaved(r);
     } catch (e) {
+      if (!mountedRef.current) return;
       if (e instanceof AdminError && e.code === "would_lock_you_out" && !force) setConfirm(true);
       else setError(errorText(e));
     } finally {
-      setBusy(false);
+      busyRef.current = false;
+      if (mountedRef.current) setBusy(false);
     }
   };
 
@@ -196,24 +212,48 @@ function PublicCard({ v, onSaved }: { v: NetworkView; onSaved: (v: NetworkView) 
   const [adv, setAdv] = useState(v.advertise.join("\n"));
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  const dirty = url !== v.public_url || tls !== (v.tls?.listen ?? "") || lines(adv).join(",") !== v.advertise.join(",");
+  const mountedRef = useRef(true);
+  const busyRef = useRef(false);
+  const advertiseJoined = v.advertise.join("\n");
+  const tlsListen = v.tls?.listen ?? "";
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      busyRef.current = false;
+    };
+  }, []);
+  useEffect(() => {
+    setUrl(v.public_url);
+    setTls(tlsListen);
+    setAdv(advertiseJoined);
+  }, [v.public_url, tlsListen, advertiseJoined]);
+  const dirty = url !== v.public_url || tls !== tlsListen || lines(adv).join(",") !== v.advertise.join(",");
   const reset = () => {
     setUrl(v.public_url);
-    setTls(v.tls?.listen ?? "");
-    setAdv(v.advertise.join("\n"));
+    setTls(tlsListen);
+    setAdv(advertiseJoined);
     setError("");
   };
   const save = async () => {
+    if (busyRef.current) return;
+    busyRef.current = true;
     setBusy(true);
     setError("");
     try {
       const r = await adminApi<NetworkView>("/network/public", "PUT", { public_url: url.trim(), tls_listen: tls.trim(), advertise: lines(adv) });
+      if (!mountedRef.current) return;
+      setUrl(r.public_url);
+      setTls(r.tls?.listen ?? "");
+      setAdv(r.advertise.join("\n"));
       toast(t("admin-pages-network.public_saved"), "ok");
       onSaved(r);
     } catch (e) {
+      if (!mountedRef.current) return;
       setError(errorText(e));
     } finally {
-      setBusy(false);
+      busyRef.current = false;
+      if (mountedRef.current) setBusy(false);
     }
   };
   return (
@@ -268,24 +308,37 @@ function PasswordCard() {
   const [again, setAgain] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const mountedRef = useRef(true);
+  const busyRef = useRef(false);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      busyRef.current = false;
+    };
+  }, []);
   const short = pw.length > 0 && [...pw].length < 8;
   const mismatch = again.length > 0 && again !== pw;
   const ok = cur && pw && !short && again === pw;
   const save = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!ok) return;
+    if (!ok || busyRef.current) return;
+    busyRef.current = true;
     setBusy(true);
     setError("");
     try {
       await adminApi("/password", "POST", { current: cur, new: pw });
+      if (!mountedRef.current) return;
       setCur("");
       setPw("");
       setAgain("");
       toast(t("admin-pages-network.password_saved"), "ok");
     } catch (err) {
+      if (!mountedRef.current) return;
       setError(errorText(err));
     } finally {
-      setBusy(false);
+      busyRef.current = false;
+      if (mountedRef.current) setBusy(false);
     }
   };
   return (
@@ -304,6 +357,133 @@ function PasswordCard() {
           </Button>
         </div>
       </form>
+    </Card>
+  );
+}
+
+
+function SecurityKeysCard() {
+  const { data, error, reload } = useLoad(() => adminApi<WebAuthnCredentialsResponse>("/webauthn/credentials"));
+  const [name, setName] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [removing, setRemoving] = useState<string | null>(null);
+  const [opError, setOpError] = useState("");
+  const mountedRef = useRef(true);
+  const busyRef = useRef(false);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      busyRef.current = false;
+    };
+  }, []);
+  const browserOK = webAuthnBrowserSupported();
+  const canAdd = Boolean(data?.supported && browserOK);
+
+  const addKey = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!canAdd || busyRef.current) return;
+    busyRef.current = true;
+    setBusy(true);
+    setOpError("");
+    try {
+      await registerAdminSecurityKey(name.trim());
+      if (!mountedRef.current) return;
+      setName("");
+      toast(t("admin-pages-network.webauthn_added"), "ok");
+      reload();
+    } catch (err) {
+      if (!mountedRef.current) return;
+      if (err instanceof DOMException && err.name === "NotAllowedError") {
+        setOpError(t("admin-pages-network.webauthn_cancelled"));
+      } else {
+        setOpError(errorText(err));
+      }
+    } finally {
+      busyRef.current = false;
+      if (mountedRef.current) setBusy(false);
+    }
+  };
+
+  const removeKey = async (id: string) => {
+    if (busyRef.current) return;
+    busyRef.current = true;
+    setRemoving(id);
+    setOpError("");
+    try {
+      await adminApi(`/webauthn/credentials/${encodeURIComponent(id)}`, "DELETE");
+      if (!mountedRef.current) return;
+      toast(t("admin-pages-network.webauthn_removed"), "ok");
+      reload();
+    } catch (err) {
+      if (!mountedRef.current) return;
+      setOpError(errorText(err));
+    } finally {
+      busyRef.current = false;
+      if (mountedRef.current) setRemoving(null);
+    }
+  };
+
+  return (
+    <Card title={t("admin-pages-network.webauthn_title")} footer={t("admin-pages-network.webauthn_footer")}>
+      {!data ? (
+        error ? <ErrorBox error={error} onRetry={reload} /> : <Loader />
+      ) : (
+        <>
+          <div className="space-y-3 px-4 py-3.5">
+            {!data.supported ? (
+              <p className="text-label leading-relaxed text-ink-2">{t("admin-pages-network.webauthn_need_https_domain")}</p>
+            ) : !browserOK ? (
+              <p className="text-label leading-relaxed text-ink-2">{t("admin-pages-network.webauthn_browser_unsupported")}</p>
+            ) : null}
+            {data.credentials.length === 0 ? (
+              <p className="text-label text-ink-3">{t("admin-pages-network.webauthn_empty")}</p>
+            ) : (
+              <ul className="divide-y divide-line">
+                {data.credentials.map((c) => (
+                  <li key={c.id} className="flex items-center justify-between gap-3 py-2.5 first:pt-0 last:pb-0">
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-2 text-meta font-medium text-ink">
+                        <span className="truncate">{c.name}</span>
+                        {c.clone_warning && <Tag tone="red">{t("admin-pages-network.webauthn_clone_warning")}</Tag>}
+                      </div>
+                      <div className="mt-0.5 text-submeta text-ink-3">
+                        {t("admin-pages-network.webauthn_added_at", { date: formatDate(new Date(c.created_at)) })}
+                        {c.last_used_at
+                          ? ` · ${t("admin-pages-network.webauthn_last_used", { date: formatDate(new Date(c.last_used_at)) })}`
+                          : ""}
+                      </div>
+                    </div>
+                    <Button tone="quiet" busy={removing === c.id} disabled={removing !== null || busy} onClick={() => removeKey(c.id)}>
+                      {t("admin-pages-network.webauthn_remove")}
+                    </Button>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+          <form onSubmit={addKey} className="flex flex-wrap items-end justify-between gap-3 bg-inset px-4 py-2.5">
+            <div className="min-w-[200px] flex-1">
+              <Field
+                label={t("admin-pages-network.webauthn_name_label")}
+                value={name}
+                onChange={setName}
+                placeholder={t("admin-pages-network.webauthn_name_placeholder")}
+                disabled={!canAdd || busy}
+              />
+            </div>
+            <Button type="submit" tone="primary" busy={busy} disabled={!canAdd}>
+              <AdminIcon name="key" size={13} />
+              {t("admin-pages-network.webauthn_add")}
+            </Button>
+          </form>
+          {opError && (
+            <p className="px-4 py-2 text-label text-red" role="alert">
+              {opError}
+            </p>
+          )}
+        </>
+      )}
     </Card>
   );
 }

@@ -22,7 +22,7 @@ import persona.core.designsystem.*
 import persona.core.designsystem.icons.PersonaIcons
 import persona.core.designsystem.icons.PhIcons
 import persona.core.domain.sort.resumeCommand
-import persona.core.domain.sort.canSend
+import persona.core.domain.sort.canComposeSession
 
 @Composable
 internal fun ChatStatusSheet(
@@ -38,6 +38,8 @@ internal fun ChatStatusSheet(
     val copy = rememberCopy()
     val res = LocalResources.current
     val workflowFolds = remember { WorkflowFolds() }
+    val inspectorShown = currentConversationShell().header
+        .shown(ConversationHeaderAction.ContextDetails)
     JSheet(onDismiss = onDismiss, title = stringResource(R.string.chat_status_title)) {
         LazyColumn(contentPadding = PaddingValues(bottom = Tokens.Space.m),
             verticalArrangement = Arrangement.spacedBy(Tokens.Space.m)) {
@@ -124,7 +126,8 @@ internal fun ChatStatusSheet(
                     Column(Modifier.fillMaxWidth().padding(Tokens.Space.m), verticalArrangement = Arrangement.spacedBy(Tokens.Space.s)) {
                         Text(composerMessagePreview(message.text), style = PersonaTheme.type.callout, color = PersonaTheme.palette.ink)
                         OutboxStatus(message, message.clientMessageId in busyIds,
-                            onAction = onAction?.let { action -> { choice -> action(message, choice) } }, canSend = session?.canSend != false)
+                            onAction = onAction?.let { action -> { choice -> action(message, choice) } },
+                            canSend = canComposeSession(session, machine, readOnly = readOnly))
                         if (message.state.resultUnknown) {
                             Text(stringResource(when (message.state) {
                                 DeliveryState.Verifying -> R.string.chat_status_verifying
@@ -173,7 +176,7 @@ internal fun ChatStatusSheet(
                     JRow(backgroundTitle(task, stringResource(R.string.chat_status_background_untitled)), leadingIcon = PhIcons.ListChecks)
                 }
             }
-            if (onInspectContext != null) item {
+            if (onInspectContext != null && inspectorShown) item {
                 JGroupItem(GroupPosition.Single) {
                     JRow(
                         title = stringResource(R.string.chat_context_inspector_open),

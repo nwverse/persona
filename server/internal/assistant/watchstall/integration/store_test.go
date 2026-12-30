@@ -18,6 +18,7 @@ type stallStore struct {
 
 	mu          sync.Mutex
 	todos       []db.TodoRow
+	agents      []db.TodoAgentRow
 	supervision []db.TodoSupervisionRow
 }
 
@@ -34,7 +35,9 @@ func (s *stallStore) ListAllTodoSpaces(context.Context) ([]db.TodoSpaceRow, erro
 	return nil, nil
 }
 func (s *stallStore) ListAllTodoAgents(context.Context) ([]db.TodoAgentRow, error) {
-	return nil, nil
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]db.TodoAgentRow(nil), s.agents...), nil
 }
 func (s *stallStore) ListTodoSupervision(context.Context) ([]db.TodoSupervisionRow, error) {
 	s.mu.Lock()
@@ -114,8 +117,8 @@ func (s *stallStore) UpdateTodoAgentSnapshot(context.Context, string, string, st
 func (s *stallStore) CommitTodoAnswer(context.Context, string, []db.TodoDecisionRow, map[string]any, time.Time) (*db.TodoRow, []db.TodoDecisionRow, error) {
 	return nil, nil, nil
 }
-func (s *stallStore) SetTodoDecisionSupersedes(context.Context, string, string, string, time.Time) (*db.TodoDecisionRow, error) {
-	return nil, nil
+func (s *stallStore) SetTodoDecisionSupersedes(context.Context, string, string, string, time.Time) (*db.TodoDecisionRow, time.Time, error) {
+	return nil, time.Time{}, nil
 }
 func (s *stallStore) ReportConcern(context.Context, db.TodoDecisionRow, string) (*db.TodoRow, bool, error) {
 	return nil, false, nil

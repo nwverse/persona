@@ -2,9 +2,12 @@
 // draws that menu in the assistant switcher, does not load Settings' hub list and dialogs (and SettingsParts with them,
 // #13319).
 import { useCallback, useRef, useSyncExternalStore } from "react";
+import type { DesktopBridge, DesktopSwitchHubResult } from "../../../spec/desktop-bridge";
 import { here, hubTitle, loadHubs, onHubsChange, switchURL, type SavedHub } from "../lib/hubs";
 import { sameValue } from "../lib/stable-lines";
-import type { MenuItem } from "../ui/atoms";
+import { normalizedHubURL, useDesktopSnapshot } from "../lib/desktop-hub-rosters";
+import { errorText } from "../lib/api";
+import { toast, type MenuItem } from "../ui/atoms";
 import { t } from "../i18n";
 
 export interface UseHubsDeps {
@@ -15,12 +18,15 @@ export interface UseHubsDeps {
 }
 
 export interface GoToHubDeps {
+  managerId?: string;
   /** Controlled hubs list or getter carried in `#hubs=` (defaults to `loadHubs`). */
   hubs?: readonly SavedHub[] | (() => readonly SavedHub[]);
   /** Custom switch URL builder (defaults to `lib/hubs.switchURL`). */
   buildSwitchURL?: (target: string, list: SavedHub[]) => string;
-  /** Custom navigation callback (defaults to assigning `location.href`). */
+  /** Custom navigation callback (defaults to the desktop bridge or assigning `location.href`). */
   navigateTo?: (url: string, hub: SavedHub) => void | Promise<unknown>;
+  /** Optional error handler for fire-and-forget menu callers; omitted lets callers await or catch failures. */
+  onError?: (error: unknown) => void;
 }
 
 export interface HubMenuItemsDeps extends GoToHubDeps {
@@ -28,6 +34,27 @@ export interface HubMenuItemsDeps extends GoToHubDeps {
   current?: string | (() => string);
   /** Custom switch callback (defaults to calling `goToHub(hub, deps)`). */
   onSwitch?: (hub: SavedHub) => void | Promise<unknown>;
+  badges?: Readonly<Record<string, number>>;
+}
+
+const EMPTY_HUB_BADGES: Readonly<Record<string, number>> = Object.freeze({});
+
+export function useHubBadges(deps?: {
+  readonly bridge?: Pick<DesktopBridge, "hubBadges" | "onHubBadgesChange">;
+  readonly enabled?: boolean;
+}): Readonly<Record<string, number>> {
+  const bridge = deps?.enabled === false ? undefined : deps?.bridge ?? (typeof window === "undefined" ? undefined : window.personaDesktop);
+  return useDesktopSnapshot(bridge?.hubBadges, bridge?.onHubBadgesChange, EMPTY_HUB_BADGES, cleanHubBadges);
+}
+
+function cleanHubBadges(value: Readonly<Record<string, number>> | undefined): Readonly<Record<string, number>> {
+  if (!value || typeof value !== "object") return EMPTY_HUB_BADGES;
+  const cleaned: Record<string, number> = {};
+  for (const [key, count] of Object.entries(value)) {
+    const normalized = normalizedHubURL(key);
+    if (normalized && Number.isSafeInteger(count) && count > 0) cleaned[normalized] = count;
+  }
+  return Object.keys(cleaned).length ? cleaned : EMPTY_HUB_BADGES;
 }
 
 export const noopSubscribe = () => () => {};
@@ -65,30 +92,56 @@ export function useHubs(deps?: UseHubsDeps): SavedHub[] {
   return useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
 }
 
+function reportHubSwitchError(error: unknown) {
+  toast(errorText(error) || t("lib-api.hub_unavailable", { detail: t("hubs.switch") }), "error");
+}
+
+async function containHubSwitch(run: () => void | Promise<unknown>, onError: (error: unknown) => void): Promise<void> {
+  try {
+    await run();
+  } catch (error) {
+    onError(error);
+  }
+}
+
 /** Open another hub's page, handing it the list. */
 export function goToHub(h: SavedHub, deps?: GoToHubDeps) {
-  const list = deps?.hubs !== undefined
-    ? ([...(typeof deps.hubs === "function" ? deps.hubs() : deps.hubs)] as SavedHub[])
-    : loadHubs();
-  const targetUrl = (deps?.buildSwitchURL ?? switchURL)(h.url, list);
-  if (deps?.navigateTo) return deps.navigateTo(targetUrl, h);
-  location.href = targetUrl;
+  const run = () => {
+    const list = deps?.hubs !== undefined
+      ? ([...(typeof deps.hubs === "function" ? deps.hubs() : deps.hubs)] as SavedHub[])
+      : loadHubs();
+    const targetUrl = (deps?.buildSwitchURL ?? switchURL)(h.url, list);
+    if (deps?.navigateTo) return deps.navigateTo(targetUrl, h);
+    if (typeof window !== "undefined" && window.personaDesktop?.switchHub) {
+      const switched = deps?.managerId ? window.personaDesktop.switchHub(targetUrl, { managerId: deps.managerId }) : window.personaDesktop.switchHub(targetUrl);
+      return switched.then((result: DesktopSwitchHubResult) => {
+        if (!result.ok && !result.cancelled) throw new Error(result.error?.trim() || t("lib-api.hub_unavailable", { detail: t("hubs.switch") }));
+      });
+    }
+    location.href = targetUrl;
+  };
+  return deps?.onError ? containHubSwitch(run, deps.onError) : run();
 }
 
 /** The account menu's rows for the other hubs (none when there is no other one). */
 export function hubMenuItems(list: readonly SavedHub[], deps?: HubMenuItemsDeps): MenuItem[] {
   const cur = deps?.current !== undefined ? (typeof deps.current === "function" ? deps.current() : deps.current) : here();
+  const onError = deps?.onError ?? reportHubSwitchError;
   return list
     .filter((h) => h.url !== cur)
-    .map((h, i) => ({
-      key: `hub:${h.url}`,
-      label: hubTitle(h),
-      hint: t("hubs.switch"),
-      icon: "hub" as const,
-      divider: i === 0,
-      onSelect: () => {
-        if (deps?.onSwitch) return deps.onSwitch(h);
-        return goToHub(h, deps);
-      },
-    }));
+    .map((h, i) => {
+      const count = deps?.badges?.[normalizedHubURL(h.url)] ?? 0;
+      return {
+        key: `hub:${h.url}`,
+        label: hubTitle(h),
+        hint: t("hubs.switch"),
+        ...(count > 0 ? { badge: count } : {}),
+        icon: "hub" as const,
+        divider: i === 0,
+        onSelect: () => {
+          if (deps?.onSwitch) return containHubSwitch(() => deps.onSwitch!(h), onError);
+          return goToHub(h, { ...deps, onError });
+        },
+      };
+    });
 }

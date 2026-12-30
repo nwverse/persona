@@ -12,6 +12,7 @@ import { t } from "../../i18n";
 import { credentialOwner, subscribeCredentialOwner } from "../../lib/api";
 import { useBackgroundChat, type BackgroundChat, type BackgroundPanel as BackgroundPanelObject } from "../../lib/background-panel";
 import { openPanel, type Panel } from "../../lib/panel";
+import { overlayAbove } from "../../lib/overlay-open";
 import { composing } from "../../lib/send-history";
 import { getSession, useStore } from "../../lib/store";
 import { loopCadence, loopNext } from "../../lib/tasks";
@@ -20,7 +21,8 @@ import { formatTokens } from "../../lib/tokens";
 import type { BackgroundTask, LoopInfo, Session, Workflow } from "../../lib/types";
 import { mediaMatches, NARROW } from "../../lib/viewport";
 import { workDuration, type AgentStatus } from "../../lib/work-groups";
-import { otherBackground, recentWorkflows, workflowDurationMs, workflowName, workflowProgress, workflowTaskStatus } from "../../lib/workflow-reads";
+import { otherBackground, recentWorkflows, workflowName } from "../../lib/workflow-reads";
+import { workflowDurationMs, workflowProgress, workflowTaskStatus } from "../../lib/workflow-strip";
 import { Button, copyText, cx, IconButton, Spinner, useNow } from "../../ui/atoms";
 import { Icon, type IconName } from "../../ui/icons";
 import { PanelHeader } from "../../ui/PanelHeader";
@@ -253,7 +255,7 @@ function BackgroundPanelView({
   } : undefined;
   return (
     <div ref={container} className="flex min-h-0 flex-1 flex-col" data-background-panel onKeyDown={(event) => {
-      if (!commandCurrent || event.key !== "Escape" || event.defaultPrevented || document.querySelector("[role=menu],[role=dialog]")) return;
+      if (!commandCurrent || event.key !== "Escape" || event.defaultPrevented || overlayAbove(event.currentTarget)) return;
       // Preserve IME cancellation, including Safari's 229 sentinel, without also closing the outer panel.
       if (composing(event.nativeEvent)) { event.stopPropagation(); return; }
       event.preventDefault(); event.stopPropagation(); goBack();
@@ -518,8 +520,12 @@ function RunRow({ run, onOpen }: { run: Workflow; onOpen: (task: string) => void
   );
 }
 
+const STOP_LOOP_MESSAGE =
+  // i18n-ignore: an instruction to the agent, not interface text
+  "停止当前的 /loop：调用 ScheduleWakeup(stop: true) 结束循环（如果用 CronCreate 建过定时任务，用 CronDelete 删掉），不要再安排下一次唤醒，回复一句「循环已停止」即可。";
+
 /** The /loop driving the Agent (Persona's own; cindy lists none): what it repeats, how often and when it wakes next, and
- *  a Stop that asks first (the loop ends by a message the chat sends, lib/tasks.ts STOP_LOOP_MESSAGE). */
+ *  a Stop that asks first (the loop ends by a message the chat sends). */
 function LoopRow({ loop, mid, sid, chat }: { loop: LoopInfo; mid: string; sid: string; chat?: BackgroundChat | null }) {
   if (chat !== undefined) return <LoopRowView loop={loop} chat={chat ?? undefined} />;
   return <DefaultLoopRow loop={loop} mid={mid} sid={sid} />;
@@ -561,7 +567,7 @@ function LoopRowView({ loop, chat }: { loop: LoopInfo; chat: BackgroundChat | un
               size="sm"
               onClick={() => {
                 setConfirming(false);
-                chat.stopLoop();
+                chat.stopLoop(STOP_LOOP_MESSAGE);
               }}
             >
               {t("chat-activity.stop_loop")}

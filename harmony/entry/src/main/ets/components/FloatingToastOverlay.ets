@@ -7,6 +7,17 @@ import { ToastCenter, toastCenter } from '../models/ToastCenter';
 import { NativeEnvironment, nativeEnvironment } from '../platform/NativeEnvironment';
 import { Haptics } from '../platform/Haptics';
 import { WorkingArcSpinner } from './StatusMotionMarks';
+import { AgentConsoleTabBar } from './PhoneAgentSettingsPage';
+import { PhoneChatsTrialHost } from './settings/PhoneFirstTrialViews';
+import { ClientModel } from '../models/ClientModel';
+import { DeviceLook } from '../models/DeviceLook';
+import { PhoneChatsController } from '../models/PhoneChatsController';
+import { ConversationGroupActions } from '../models/AllChatActions';
+import { SidebarTaskHistory } from '../models/AssistantRecentChats';
+import { ResourceRow } from '../models/Wire';
+import type { PhoneBarCard } from '../core/PhoneChats';
+import { resolveAgentConsoleTab, type AgentConsoleTab } from '../core/NativeTemplates';
+import { nativeTemplateStore, NativeTemplateStore } from '../platform/NativeTemplateStore';
 
 /**
  * Floating frosted-glass toast & connection status overlay matching iOS `Toasts.swift` / `Notice.swift`.
@@ -18,8 +29,38 @@ export struct FloatingToastOverlay {
   @Param topOffset: number = 12;
   @Param dockedBottom: boolean = false;
   @Param bottomOffset: number = 16;
+  @Param consoleActive: boolean = false;
+  @Param consoleSection: number = 0;
+  @Param consoleMainBadge: number = 0;
+  @Param consoleAgentsBadge: number = 0;
+  @Param phoneChatsModel: ClientModel | undefined = undefined;
+  @Param phoneChatsLook: DeviceLook | undefined = undefined;
+  @Param phoneChatsController: PhoneChatsController | undefined = undefined;
+  @Param phoneChatsTaskHistory: SidebarTaskHistory | undefined = undefined;
+  @Param phoneChatsGroupActions: ConversationGroupActions | undefined = undefined;
+  @Param phoneChatsActive: boolean = false;
+  @Param phoneChatsShowBar: boolean = false;
+  @Param phoneChatsShowHistory: boolean = false;
+  @Param phoneChatsHistoryProgress: number = 0;
+  @Param phoneChatsActiveChoiceId: string = 'assistant';
+  @Param phoneChatsSelectedKey: string = '';
+  @Param phoneChatsBottomRoomVp: number = 0;
+  @Param phoneChatsCompactInset: number = 0;
+  @Event onSelectConsoleTab: (tab: AgentConsoleTab) => void = () => {};
+  @Event onPhoneChatsSelectTab: (card: PhoneBarCard) => void = () => {};
+  @Event onPhoneChatsBeginDragFromBar: (card: PhoneBarCard) => void = () => {};
+  @Event onPhoneChatsUnpinQuick: (card: PhoneBarCard) => void = () => {};
+  @Event onPhoneChatsOpenHistory: () => void = () => {};
+  @Event onPhoneChatsCloseHistory: () => void = () => {};
+  @Event onPhoneChatsOpenChat: (row: ResourceRow) => void = () => {};
+  @Event onPhoneChatsOpenMain: () => void = () => {};
+  @Event onPhoneChatsNewChat: () => void = () => {};
+  @Event onPhoneChatsOpenSettings: () => void = () => {};
+  @Event onPhoneChatsOpenAllChats: () => void = () => {};
+  @Event onPhoneChatsConfirmEdit: () => void = () => {};
   @Local private toasts: ToastCenter = toastCenter;
   @Local private env: NativeEnvironment = nativeEnvironment;
+  @Local private templateStore: NativeTemplateStore = nativeTemplateStore;
 
   private iconFor(kind: string): Resource {
     if (kind === 'error') return $r('sys.symbol.exclamationmark_triangle');
@@ -40,6 +81,34 @@ export struct FloatingToastOverlay {
   }
 
   build() {
+    Stack({ alignContent: this.dockedBottom ? Alignment.Bottom : Alignment.Top }) {
+      if (this.phoneChatsActive && this.phoneChatsModel && this.phoneChatsLook && this.phoneChatsController && this.phoneChatsTaskHistory) {
+        PhoneChatsTrialHost({
+          model: this.phoneChatsModel,
+          look: this.phoneChatsLook,
+          controller: this.phoneChatsController,
+          taskHistory: this.phoneChatsTaskHistory,
+          groupActions: this.phoneChatsGroupActions,
+          activeChoiceId: this.phoneChatsActiveChoiceId,
+          selectedConversationKey: this.phoneChatsSelectedKey,
+          showBar: this.phoneChatsShowBar,
+          showHistory: this.phoneChatsShowHistory,
+          historyProgress: this.phoneChatsHistoryProgress,
+          bottomBarRoomVp: this.phoneChatsBottomRoomVp,
+          compactNavInset: this.phoneChatsCompactInset,
+          onSelectTab: (card: PhoneBarCard) => this.onPhoneChatsSelectTab(card),
+          onBeginDragFromBar: (card: PhoneBarCard) => this.onPhoneChatsBeginDragFromBar(card),
+          onUnpinQuick: (card: PhoneBarCard) => this.onPhoneChatsUnpinQuick(card),
+          onOpenHistory: () => this.onPhoneChatsOpenHistory(),
+          onCloseHistory: () => this.onPhoneChatsCloseHistory(),
+          onOpenChat: (row: ResourceRow) => this.onPhoneChatsOpenChat(row),
+          onOpenMain: () => this.onPhoneChatsOpenMain(),
+          onNewChat: () => this.onPhoneChatsNewChat(),
+          onOpenSettings: () => this.onPhoneChatsOpenSettings(),
+          onOpenAllChats: () => this.onPhoneChatsOpenAllChats(),
+          onConfirmEdit: () => this.onPhoneChatsConfirmEdit()
+        })
+      }
     Column({ space: Tokens.spaceS }) {
       if (this.toasts.current) {
         Row({ space: 10 }) {
@@ -115,12 +184,24 @@ export struct FloatingToastOverlay {
         .transition(Motion.slideFade(this.env.reduceMotion, this.dockedBottom ? 14 : -14))
         .id('floating.connection')
       }
+      if (this.consoleActive && this.templateStore.agentsConsole) {
+        AgentConsoleTabBar({
+          selected: resolveAgentConsoleTab(this.consoleSection),
+          mainBadge: this.consoleMainBadge,
+          agentsBadge: this.consoleAgentsBadge,
+          onSelect: (tab: AgentConsoleTab) => this.onSelectConsoleTab(tab)
+        })
+      }
     }
     .width('100%')
     .padding(this.dockedBottom
       ? { left: 20, right: 20, bottom: this.bottomOffset }
       : { left: 20, right: 20, top: this.topOffset })
     .alignItems(HorizontalAlign.Center)
+    .hitTestBehavior(HitTestMode.Transparent)
+    }
+    .width('100%')
+    .height('100%')
     .hitTestBehavior(HitTestMode.Transparent)
   }
 }

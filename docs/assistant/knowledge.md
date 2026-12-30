@@ -5,6 +5,20 @@ This doc explains how Lark and email data become a knowledge base with **files a
 (Direction decided 2026-10-30: all data ultimately settles in `.persona`; files first, database for indexing; text retained 365 days, attachments 30 days.)
 Since 2026-11-04 the knowledge base belongs to the manager (the assistant process `personad assistant`); since 2026-11-05 sources (connectors) also belong to the manager and feed the knowledge base in the same process (`server/internal/extmgr`, `docs/extensions/extensions.md` ("Who owns what")); see below.
 
+## Where to keep memories
+
+Keep lasting behavior rules, preferences and frequent constraints in the small local `MEMORY.md` startup index.
+Reading it needs no provider round trip. Store facts, project decisions, troubleshooting and history in the
+knowledge base for on-demand recall through the primary memory engine (for example, Hindsight).
+
+With worker sharing authorized, non-sensitive project summaries, log entries and accepted decisions are
+`shared` only with workers bound to that project. Approved global engineering rules published for workers
+are `shared` without a project. For a new main-session `memory_remember` write, automatic global
+sharing requires the exact text of a permanent, active, owner-authored system rule in a general main
+rulebook, without personal, machine or project scope. Explicit private visibility wins. Existing private
+revisions are never promoted by retrying them. Private conversations, mail, personal notes and sensitive material remain
+`private` or excluded. Marking a project sensitive blocks worker reads, including previously shared records.
+
 ## Who owns what
 
 As part of moving hub business logic into managers (`docs/assistant/assistant.md` ("Boundary with hub")), the entire knowledge base moved into the manager (currently there is just one, the assistant):
@@ -101,18 +115,18 @@ Transcribed text from phone recordings (and watch recordings relayed through the
   A recording with minutes is **trimmed** instead (#3780): past a finite `recording_text_days` its directory keeps only `meta.json` (with `trimmed_at`), `minutes.json`, `minutes.md`, a meeting's `meeting.json` (its private mark and its room, which the manager deletes then; never searched, [meeting-minutes.md](meeting-minutes.md) "Upload fields") and the photos the minutes cite (their files in `attachments/`, their entries in `photos.json` and `photos.md`; [meeting-minutes.md](meeting-minutes.md) "Phase 3: photos"), and everything else (`segments.json`, `transcript.md`, `summary.md`, `live.json`, the other photos, a pending undo journal, which is restored first) is deleted; its index row stays. It is deleted like any other once it started before assistant setting `minutes_days` (forever by default: unset or `0`; otherwise 1–3650 days, never below `recording_text_days`, forever while the text is). With forever, retention never deletes these minutes; the user can still delete the recording and its minutes together. A trimmed recording is still listed, read and searched by its minutes; it takes no upload (`expired`), gets no summary and no new minutes, and its attendance is off. Tombstones keep the `recording_audio_days` window: the phone never uploads anything older (`server/internal/kb/recordings_keep.go`, `PruneRecordings`).
 - `kb_list` / `kb_get` / `kb_search` and the app's Knowledge page gain the `recordings` category; `kb_get` includes summary, bookmarks and any transcription still retained (up to 12k characters). Recording content cannot be edited via `kb_update` (the phone is authoritative); only tags can change.
 - A recording that is a meeting (`kind: meeting`, overlapping a calendar item, or minutes asked for) also gets structured minutes besides the short summary ([meeting-minutes.md](./meeting-minutes.md)): `minutes.json` and `minutes.md` in the same directory, from chunked calls to the Meeting minutes model (`meeting.minutes`, which follows Information processing until it is set apart; `kb.compress` before #7980, [model-config.md](model-config.md) "Meeting minutes and the in-meeting conversation (#7980)"), removed with the recording and kept past its transcript until `minutes_days` (above), returned as `detail.minutes`. `kb_get` prints them before the transcript, followed by where each action item stands (a suggestion, or its to-do open, done, cancelled or deleted); `kb_search` and the app search find them, and `kb_search kind=recordings` searches the recordings alone (finding a meeting by its title, the phone's calendar title or the matched calendar item's name). `kb_list` shows the start time of meetings and events as it does for recordings, and `kb_get` on a meeting or event lists the recordings matched to it.
-- An all-day recording (`kind: day`, #4741, [day-recap.md](day-recap.md)) grows by appends (`POST /api/v1/recordings/{id}/segments`) and gets a daily recap instead of a summary or minutes: `recap_notes.json` (notes per hour of its clock, which go with the transcript), `recap.json` and `recap.md` (kept past the transcript like minutes), written by the knowledge base's own recap lane, pushed once a day and told to the evening routine; `kb_get` prints the recap and where its suggested to-dos stand before the transcript (`server/internal/modules/recording/writers/day_recap.go`, `server/internal/modules/recording/kb_day.go`).
+- An all-day recording (`kind: day`, #4741, [day-recap.md](day-recap.md)) grows by appends (`POST /api/v1/recordings/{id}/segments`) and gets a daily recap instead of a summary or minutes: `recap_notes.json` (notes per hour of its clock, which go with the transcript), `recap.json` and `recap.md` (kept past the transcript like minutes), written by the recording extension (`extensions/recording/internal/recording/summarywriter/day_recap.go`), pushed once a day and told to the evening routine; `kb_get` prints the recap and where its suggested to-dos stand before the transcript.
 
 ### Recordings without the recording module
 
-The recording module (`docs/architecture/core-and-modules.md` "Recording") can be switched off or left out of a build.
+The recording extension (`docs/architecture/core-and-modules.md` "Recording") can be switched off, uninstalled, or left out of a build.
 What it wrote earlier stays the user's: stored recordings are still listed, opened (`GET /api/v1/kb/recordings/{id}`,
 `kb_get`: transcript, minutes, day recap, photo texts) and found by search, and their files are not touched. Their
 tags, pinned facts and projects can still be edited, they can still be deleted (`DELETE /api/v1/kb/recordings/{id}`,
 "App API" below), and retention (`recording_text_days`, `recording_audio_days`, `minutes_days`) keeps its schedule. What stops is everything that
 makes new data: uploads, appends, transcription, minutes, titles, recaps and summaries. The writers of a
-recording's minutes, recap, title, photos, audio and hub transcript are the module's code
-(`server/internal/modules/recording/writers`); the knowledge base keeps the readers, delete, retention with the trim
+recording's minutes, recap, title, photos, audio and hub transcript live in the recording extension
+(`extensions/recording/`); the knowledge base keeps the readers, delete, retention with the trim
 and the recovery.
 
 Stored photos are read through the same routes with or without the module: `GET /api/v1/recordings/{id}/photos` lists
@@ -172,11 +186,53 @@ agent_notes:
 
 The first message for an eligible `task_plan` or `agent_start` dispatch includes one block. It carries `always` notes first, then notes matching the final workspace's Git origin (a repository path such as `example/widget` or one prefixed with its host) or directory (including ancestor directories), and then notes named by project or topic slug in the optional `agent_notes` list on the start or plan item, together with the project note of the knowledge-base project the task's to-do is filed under (`project` on the plan item, or the to-do named by `agent_start`'s `todo_id`). Within each group notes follow path order. The dispatcher can name a note without frontmatter. The full notes share a budget of 8192 bytes (8 KiB) by default, including their headings and separators. Use `assistant.agent_notes_dispatch_bytes` in `persona_settings` to read or change the budget with owner confirmation. It accepts whole numbers from 1024 to 32768 bytes inclusive. The corresponding integer field in `GET` and `PUT /api/v1/assistant` is `agent_notes_dispatch_bytes`. Other notes appear in an index by path and title, using the slug if the note has no opening title. Whole notes that exceed the remaining budget appear in the index and count toward the omission notice. Every new dispatch reads the latest published files. When the index is not empty the block also says how to call `kb_agent_read` if the Agent's tool list does not show it: under tool folding it is reached through `persona_tools_search` and `persona_tool_call` (`persona_call` where only that is offered).
 
-`assistant.agent_background_search` adds matching project and topic `summary.md` files to search. Turn it on only for Agents that should see generated summaries, which may contain details drawn from private sources. Search opens only project and topic summaries up to 16 KiB and never opens chat archives, people, mail, recordings, timelines, or source records. Each `kind: "background"` result includes its text, file modification time and a reminder that it can be outdated and ranks below the owner's rules. The read tool continues to read only published `agent-notes.md` files.
+`assistant.agent_background_search` adds matching excerpts from project and topic `summary.md` files to search. Missing, unreadable or sensitive entity metadata excludes a summary. Excerpts include up to 1 KiB each and share an 8 KiB budget per search. Turn it on only for Agents that should see generated summaries, which may contain details drawn from private sources. Search opens only project and topic summaries up to 16 KiB and never opens chat archives, people, mail, recordings, timelines, or source records. Each `kind: "background"` result includes its text, file modification time and a reminder that it can be outdated and ranks below the owner's rules. The read tool continues to read only published `agent-notes.md` files.
 
-Both switches default to false and can also be changed with the corresponding unprefixed boolean fields in `PUT /api/v1/assistant`. With either switch enabled, eligible search responses also include `results` with `kind: "rule"` for published notes. The original `paths` array continues to contain paths that can be passed to the read tool. With both switches off, the response retains its original shape and dispatch adds no notes block.
+`assistant.agent_memory_search` lets an Agent on the assistant computer query the primary memory engine through `kb_agent_search`. Review all worker-shared material before enabling it. Any eligible task can see global shared facts. Eligibility requires an open linked task in the main space and a known owner conversation. A task without a project can retrieve global shared facts. If the task names a project, the project must be live and non-sensitive. Every project linked to a shared document must also pass that check. Visitors and outward-facing conversations are excluded. Queries must pass privacy screening and fit in 256 bytes. Each task shares 20 attempts across sessions and restarts, including provider failures. The audit records time, task, returned IDs and duration.
+
+Omit `scope` for rules, shared memories and background in that order. Use `memory` for semantic search alone. The `projects` and `topics` scopes bypass memory. The host rechecks sources against live projects, topics and owner documents. The host excludes chat, person and mail sources. A shared document must still carry the owner’s sharing grant. Versioned references must match the current document content. Dispatch checks the grant again before each start attempt and deferred first message. For imported Markdown, the provider must verify current sharing and deletion state on every scoped read. Up to five whole memory results share 2 KiB of JSON. They are historical references and cannot authorize actions. An eligible lookup returns `memory_status` of `ok`, `empty` or `unavailable`. Failure leaves the rule paths intact. Disabled, denied or exhausted searches omit this field.
+
+All three switches default to false and can also be changed with the corresponding unprefixed boolean fields in `PUT /api/v1/assistant`. With extended results enabled, eligible search responses also include `results` with `kind: "rule"` for published notes. The original `paths` array continues to contain paths that can be passed to the read tool. With all three switches off, the response retains its original shape and dispatch adds no notes block.
 
 Exclusions are case-insensitive. Directory paths are relative to the configured folder with slash separators. Extension exclusions match filename suffixes. The node skips symlink entries and applies its ordinary remote-file protections. The manager keeps no index or archive of these folders. Text returned to a conversation is subject to that conversation's normal history and model processing. Restart the manager after editing this configuration, and reconnect the conversation’s tools if they were already loaded. Removing an entry and restarting revokes subsequent knowledge-folder calls. The tools are off by default and unavailable when the knowledge base is disabled.
+
+## Long-term context injection inventory
+
+Keep this table current when adding a source. The audience comes from the authenticated turn or dispatch.
+The host checks the query before sending it to a configured engine. It assembles sections in delivery order,
+sharing a deduplication set across the conversation. A failed optional read leaves the local snapshot intact.
+
+| Recipient and source | Limit | When the primary is off |
+| --- | --- | --- |
+| Direct main conversation, general rulebooks | 8,192 bytes | Available |
+| Direction and space supervisors, rulebooks | 12,288 bytes per book, hard rules may exceed it | Unchanged |
+| Standard owner conversations, standing entries | Configured cache budget up to 4,096 bytes | Legacy cache |
+| Related entries and contact styles | Main 1,536 bytes, space 2,560 bytes, two contact styles | Legacy matching |
+| Owner main and eligible direction conversations, automatic facts | No count or byte limit on engine results: the extension sets its token limit and minimum score, and the host only bounds the complete reply (128 KiB per answer, 256 KiB in all). 2 seconds total including up to 525 ms for local search. The engine decides relevance and order; the host only applies safety, visibility and project checks. Working rules and exact numbers follow the engine's results. Other local text, at most three entries, is used only when the engine fails or times out | No primary call |
+| Direction, project cache and knowledge | 1,536 bytes, five decisions and three pitfalls | Legacy cache and knowledge |
+| Direction, owner decisions | 12 decisions within 1,536 bytes | Unchanged |
+| Topic and space anchors | 1,024 and 600 bytes respectively | Unchanged |
+| Planned dispatch, shared facts | Three whole entries within 1,536 rendered bytes, 2 seconds | No primary call |
+| Planned dispatch and direct starts, local entries | 1,536 bytes for facts plus standing budget | Legacy assembly |
+| Dispatch, project background, decisions and work notes | Project and decision limits, 8 KiB default for notes | Unchanged |
+| Inbox, general entries | 1,024 bytes | Legacy cache |
+| Explicit knowledge search | 6,144 JSON bytes in 1.5 seconds, two direct results and one inference per source | Lexical search |
+| Worker search and background | Five results in 2 KiB, 1.5 seconds, 20 attempts per task, background up to 8 KiB | Rules and enabled background |
+| Explicit decision recall | 3,072 bytes | Legacy recall |
+| Runtime instructions and local memory index | Local index follows the owner setting independently of the writer | Original instructions |
+
+The Go SDK exposes `memory.entries` and optional `memory.retain`, `memory.forget` and asynchronous
+`memory.receipt`. Each version 2 read acknowledges the selected dataset. The host supplies `scope`
+as `owner`, `worker`, `space:<id>` or `guest:<id>`. A guest uses its current non-main space or an isolated
+`guest-` partition derived from the authenticated session. The installation must grant the partition.
+Guest reads never fall back to the owner's main space. A single bound knowledge project or topic supplies
+`topic` when query sharing is allowed. The main conversation has no topic filter. A topic never grants access.
+
+Without a primary, enabled memory extensions supply the usual standing, Inbox, dispatch and recall entries.
+Selecting a primary disables legacy reads, including optional recall and tension briefs. Only scoped engines
+can answer queries. If they fail, local rules and lexical search remain available. Revocation invalidates cached entries.
+Dispatch checks eligibility before and after the provider responds. Only automatic main facts skip
+conversational filler and queries over 2,048 bytes. All configured reads reject credential requests and private query text.
 
 ## Why files
 
@@ -285,6 +341,27 @@ so no two write the same files at once:
 - **index**: the search index ("Search index" below; `.search/`, which only this lane writes). A run reads the files changed since the
   last one and calls no model; its first run on an existing archive reads every file, which is why it does not share a lane.
 
+The archive, topics, organize, titles, minutes and recap lanes share a global heavy-work limit (two runs ordinarily, one while the
+foreground database pool is waiting or full, IO pressure/load is high, or a KB read is recent). A deferred lane stays due and starts at a
+later round, so no scheduled work is dropped; ordinary concurrency returns after a stable quiet window. The index lane uses the same
+signals: its periodic full stat scan is spaced further apart while restricted, a first build waits for a quiet moment, and a running update
+pauses between file batches and index merges while a search is active. Searches take at most two concurrent scan slots, honor their
+caller's cancellation between files, and honor that cancellation while waiting for the index-state lock; an interactive query returns the matches found inside
+its read budget with a partial marker instead of continuing after the caller's deadline. One-time open maintenance also runs from the
+archive lane after the engine is published, so a cold open does not hold the first search behind project and index-file housekeeping.
+
+Heavy disk work also coordinates with host tools that load the same disk, such as a scheduled backup of the data directory (#39909).
+Before it touches the disk, it takes the data directory's heavy-disk lock (`<data dir>/.heavy-disk.lock`, or the path in
+`PERSONA_HEAVY_DISK_LOCK`) with `flock(2)` `LOCK_EX | LOCK_NB`. This covers the one-time open maintenance, the archive lane's
+full-archive scan (compression, project rewrites, finished projects), recording retention, the daily prune, the index lane and the
+`kb/stats` entry-count scan and disk walk. A host tool takes the same lock on the same file. Persona never truncates, renames, recreates or removes the file,
+and never changes its mode, because both sides must lock the same inode; an existing read-only file owned by the same user is enough.
+Taking the lock never waits. When another process holds it, the step stays due, logs one
+`kb: heavy-disk: step=<step> action=yield reason=lock_held` line, and retries in a later round. The index update, count scan and disk walk give
+the lock back while they wait out pressure at a yield point. If a host tool takes the lock meanwhile, they end early as a deferral, not a
+failure. The archive-lane steps above also defer to host resource pressure, for at most 30 minutes in a row so they cannot starve.
+Holders inside the Manager share one hold, so the heavy-lane limit still decides how much runs at once. A lock file that cannot be
+opened at all does not stop the knowledge base: the step runs as before, and the log says `action=run_unlocked` once.
 Before starting lanes a round only checks, quickly, that the knowledge base is writable and the user's zone readable;
 moving the archive into the user's zone ("Time zones") is the archive lane's first step, so the loop never waits behind a
 lane's writes. The steps' backoffs (a failed source put off, `retryWait`) live with the manager's knowledge base, not the
@@ -316,10 +393,17 @@ the failure times and notice receipt in `assistant.kb_outage` so they survive a 
    The existing later-than-`#t` filter and newest-page restart still limit recovery: same-second or older messages and an oversized renumbered tail are not guaranteed to be archived.
    Connectors (`docs/plans/plan-connectors.md`, implementing `connector.Archive`) read chats with new messages "since last time" by cursor every 10 minutes,
    with cursor `cursors/<connector>.json` and chat id `<connector>-<chat>`. Older history comes in separately ("History import", step 5).
+   Failed chat and item pulls retry on the next eligible archive round after 1, 2, 4, then at most 8 minutes (#44280).
+   An earlier regular chat poll still runs. A retry reads only failed sources that are still enabled; successful sources keep their normal schedule.
+   A partially successful page resumes from its committed cursor. The first round after a restart checks all enabled sources again.
    Source subscriptions (#2039) are read the same way, one archive per subscription with "Add to knowledge base" on (`connectors.changes` with the subscription's id, a cursor on its held items; [subscriptions.md](../extensions/subscriptions.md) "Destinations").
    - **GitHub**: only PRs / issues involving me (`involves:@me`, last 30 days initially), not entire repositories.
    - One PR / issue per chat, `github-<owner>-<repo>-<number>` (`kind` is `pr` / `issue`), in this order: description (starts with `【标题】`, "[Title]"); comments; reviews (`（review）批准了`, "(review) approved"); inline comments ("(file:line)…").
    - Bots are marked `(bot)`. Each entry is at most 4000 characters. Skip the round when the request quota is low.
+   - On a later read, changed descriptions, issue comments and inline comments add marked revisions with their own
+     receipts. Previous entries stay in the archive. The description uses the thread's update time, not a confirmed
+     edit time. A pre-upgrade cursor has no description fingerprint: its first read establishes the comparison point.
+     Missing comments are not treated as deletions.
    - Every chat carries the thread's state (`open`, `merged`, `closed`), and a merge, close or reopen adds one line (`（状态）已合并`, "(state) merged"), though no one commented ("Chat state and finished projects").
 2. **Compress**: once a chat has 50 new messages or has been quiet for 10 minutes, send the old `summary.md` + new messages (up to 24,000 bytes, keeping the latest and cut at a message or line start, or inside a long line at a whole character when the next start would drop more than half of them) to a small model,
    producing a new summary (fixed sections: what this is / progress / to-dos and unresolved issues / about me), one line, tags, mentioned projects and people; write `summary.md` and `meta.json`.
@@ -328,7 +412,7 @@ the failure times and notice receipt in `assistant.kb_outage` so they survive a 
    Any other failure puts the chat off for 10 minutes, doubled with each failure in a row up to 6 hours (`compress_failures` / `compress_retry_at` in `meta.json`, cleared on success);
    a paused model connection, or no model set up for it, does not count: the chat stays due without a log line of its own, and the round's compression stops there (#10435; before, no model counted as a failure of each chat, put it off up to 6 hours and logged a line for each). Before this, a chat whose batch the model refused was sent again every round, every two minutes for days.
 3. **Evolution (evo)**: merge projects mentioned in compression into `projects/` (names or aliases equal after stripping punctuation and case are merged; otherwise create), append progress to `log.md`
-   and mark dirty. A chat the user holds to no project (`held_off_projects` in its `meta.json`, below) is not linked into any of them, nor are its people; its progress is still logged (before, it was linked again into every project it named that had not excluded it). Only aliases belonging to this project are accepted: names / aliases of other unmerged projects, single characters or two-letter abbreviations, and generic terms are rejected; at most 12 automatic aliases per project
+   and mark dirty. The progress line is dated by the messages the compression read, not by when it ran (#38893): the newest minute its window read, else the chat's last message, never later than now. A backlog compressed late (a model that failed for days, a knowledge base switched on over old history) keeps each update on its own day, so lines are appended in the order they are written, not always by date; topic distillation takes a stretch's date floor from its earliest line. A chat the user holds to no project (`held_off_projects` in its `meta.json`, below) is not linked into any of them, nor are its people; its progress is still logged (before, it was linked again into every project it named that had not excluded it). Only aliases belonging to this project are accepted: names / aliases of other unmerged projects, single characters or two-letter abbreviations, and generic terms are rejected; at most 12 automatic aliases per project
    (#2546: previously, several projects accumulated hundreds of aliases after a week and crossed into each other). Manual aliases from `kb_update` have no limit; `remove_aliases` deletes them. If several unmerged projects match a name,
    exact names outrank aliases; ties use most recently updated, not directory order.
    Aliases collected before these rules are pruned when the knowledge base opens (`PruneProjectAliases`): another unmerged project's name or slug, the project's own name, repeats, generic ones,
@@ -337,8 +421,8 @@ the failure times and notice receipt in `assistant.kb_outage` so they survive a 
    Rewrite dirty project summaries, at most 3 calls per round with failed ones counted (#4246), each from the old summary + latest 40 timeline entries + bounded `memory.jsonl` records + summaries of up to 8 related chats, the most recently summarized (`compressed_at`; before #15308 the first 8 linked, so a project with dozens of chats read where it started); a failed one waits like a chat whose compression failed. Person / chat / project associations are written into each
    `meta.json` bidirectionally. Long-term projects (`long`) never revert to short-term.
    The memory input has at most 5 outcomes, 5 effective decisions and 3 pitfalls, newest first by kind. Each decision keeps its reason, the outcome matched by its durable record ID (never the legacy turn/item tuple), source time and verification; distinct conflicting IDs stay separate, and missing fields stay unrecorded. `summary.md` has a fixed **Decisions and reasons** section. The exact memory records join the frozen-input commit guard and freshness evidence, so a change during the model call cannot commit a stale summary. For freshness, each bounded record's ID and content hash are compared with the summary's recorded cutoff; new or changed records contribute to the existing uncovered-evidence review count. A `memory.jsonl` with no usable records (missing, empty, malformed or unreadable) adds no memory block, creates no file and needs no migration; the old summary/timeline/chat input is unchanged.
-3b. **Topics** (#3783, `kb/topic_distill.go`, `kb/topic_merge.go`; "Topics" below): in the topics lane, at most 2 distill calls (new timeline lines or a changed chat summary → candidate
-   knowledge points) and 2 merges (a topic's candidates folded into its points) per run, two calls at a time, while `assistant.kb_topics` is on.
+3b. **Topics** (#3783, `kb/topic_distill.go`, `kb/topic_merge.go`; "Topics" below): always on in the topics lane, at most 2 distill calls (new timeline lines or a changed chat summary → candidate
+   knowledge points) and 2 merges (a topic's candidates folded into its points) per run, two calls at a time.
 3c. **Daily tidy of topics** (`assistant/knowledge/kb_organize.go`; "Daily tidying of topics (Labs)" below): in the organize lane, beside the topics lane, once a day after the user's day is over,
    while `kb.organizing` is on (off by default): new points under the subtopics a topic has, small subtopics folded, new topics filed under a parent.
 3d. **Rewrite pacing** (`kb/pacing.go`, `assistant.kb_rewrite_pacing`): each step that rewrites a summary also waits its own
@@ -366,7 +450,11 @@ the failure times and notice receipt in `assistant.kb_outage` so they survive a 
      for the conversation's life; while the origins cannot be read, no conversation may ask), and a
      reference-only project, which has no summary to rewrite, refuses it; their merges and unmerges (an extension's `merge_into` through `kb.extension_update` too) only mark
      the projects, and the background writers' log lines (Agents' turns, to-dos' outcomes) wait for the cooldown. Only a
-     rewrite clears `dirty` and `refresh_asked` or moves `rewritten_at`. A writer never lowers a mark (except to retire the
+     rewrite clears `refresh_asked` or moves `rewritten_at`. A background pass can also clear `dirty` without a model call
+     when the last generated summary and its effective inputs still match. The comparison ignores empty chat links,
+     adjacent identical timeline lines and changes in the global tag suggestions. The timeline itself stays intact.
+     A change in time, source, state, writing instructions or summary requires a rewrite, as does an explicit refresh.
+     Older summaries without an input fingerprint follow the usual rewrite path. A writer never lowers a mark (except to retire the
      project: ignored, merged away), and raises one it set itself, or one its copy holds when that copy was read after the
      last rewrite: a copy read before it carries marks that rewrite took in, so writing it back brings back neither a refresh
      nor a rewrite. A rewrite that finds the project changed while the model wrote leaves the marks for the next round.
@@ -437,12 +525,28 @@ Each delta sets the supplied entries. A full replacement advances `gen` before r
 
 The connector checkpoint advances only after every batch on its page succeeds, using atomic replacement so a failed replacement preserves the previous cursor.
 A failed later batch, an interrupted ingestion, or failure between ingestion and checkpoint can therefore replay a page without adding any already receipted ID.
-This transaction covers archive text, identity and chat metadata; people/document indexing and change notifications remain derived, best-effort work. A replay
+For a failed or partial connector read, the cursor also records a redacted gap reason at its last safe position. A successful committed page clears that gap.
+This transaction covers archive text, identity and chat metadata. People/document indexing and change notifications remain derived, best-effort work. A replay
 refreshes the chat's database index from its durable metadata. Compression compares both the latest timestamp and pending count before clearing work or advancing
 its coverage boundary; distinct IDs arriving during a model call can share the same timestamp or minute. A refusal uses the same snapshot gate: it settles an
 unchanged batch without a summary, but leaves concurrent work pending and eligible without adding a refusal cooldown. Ingesting a new ID in a previously
 settled minute moves coverage back to that minute so later processing can read it. Other model failures retain their backoff; paused or cancelled calls do not
 settle pending work.
+
+**Durable source events.** Only an authorized primary writer enables new receipts and the Postgres mirror.
+Live chat ingestion, source state or URL changes, and the archive repairs that use the ingest intent
+assign a source revision and an archive epoch in the intent before publishing its file replacements. The exact source/chat pair
+identifies the source. Each event references the changed retained day snapshots or source metadata using their digests, with no
+copy of the original text. Legacy files without a proved revision and other archive writers retain their existing read paths.
+The final file commit step writes the reference receipt under the knowledge root's `.source-event-receipts/` directory. Recovery
+reuses its identity and position. A separate manager lane mirrors the committed receipts to `kb_source_events` in Postgres and
+repairs missing event positions from those receipts. The directory and database records stay in the upgrade backup. A consumer's
+`kb_event_checkpoints` row belongs to its stream and consumer and advances only after the next event has been durably settled.
+An unavailable database or stopped consumer cannot hold back the raw source cursor. The internal consumer can replay the same
+event identity after an uncertain acknowledgement, while the existing `kb.changed` notifications continue unchanged.
+The reference check compares the original commit receipt, current archive epoch and retained content digest. A missing or
+superseded segment is reported as unavailable or superseded. Permission-checked source reads remain authoritative. This foundation
+keeps engine activation and external grants outside the archive transaction.
 
 New attachment filenames use a full SHA-256 digest of the raw message ID, plus the attachment index and bounded extension, under `attachments/<day>/messages/`.
 The separate subdirectory also protects old filenames that happen to resemble the new hashes.
@@ -652,35 +756,69 @@ the sent ledger and the day files, so an extension's `kb.day` with `sent.read` i
 
 A chat source that can read a conversation backwards hands its older history to the knowledge base page by page: the live archive only reads forward from each connector's cursor,
 so a chat's messages from before it began come in through this separate, read-only import (connector side: `docs/protocol/connector-protocol.md` "History"). The host writes
-the imported pages through `server/internal/kb/history.go`. It uses `server/internal/kb/history_consent.go` for both the driver's consent checks and the provider checkpoint.
+the imported pages through `server/internal/kb/history.go`. It uses `server/internal/kb/history_consent.go` for both the import's consent checks and the provider checkpoint.
 The approval, revocation and widening rules stay in `server/internal/kb/historyconsent`, and its adapter owns the plan and STOP files.
-The built-in and signed package run the same scheduling program from `server/extensions/knowledge-history`.
-The program chooses the next sources from anonymous status records. It has no KB grant.
-The manager runs the shared driver for pacing, chat selection and recovery, using the trusted adapter in
-`server/internal/knowledgeuihost/historyadapt` to back up the open archive. A replacement process must
-start a new round from the saved plan, anchor journal and chat checkpoints. Disabling or removing the
-program cancels its work and leaves the archive and sent ledger in place.
+The marketplace package in `extensions/knowledge-history` chooses each operation. The built-in registration
+keeps the installation identity, manifest and translations. It responds to step requests with an update
+requirement. With ordinary automatic upgrades enabled, an eligible installation can take over when the
+matching official package becomes available. While offline or waiting for an update, imported messages
+remain readable and searchable. A user who disabled the installation must enable it to resume.
+The manager keeps the same plan and checkpoints when the program exits or is replaced.
 The assistant's `kb_history_*` tools control the import. It is **off by default**.
+
+#### Owner approval and page verification (#45673)
+
+The installed history program requires the existing process sandbox even when its catalog is trusted.
+If the owner has opted out or the machine cannot provide isolation, the program cannot start.
+Re-enable the sandbox in the extension settings or restore sandbox support on the server and restart the extension.
+The original import engine runs inside the marketplace program. The server sends one answer and
+receives one instruction per private `POST /step` exchange (`server/internal/knowledgeuihost/historyadapt/exchange.go`).
+Each round has a fresh identifier and a sequence number. A version mismatch pauses the import until the
+programs match. The server keeps the account, names, identifiers, messages, media, cursors and paths.
+The program sees temporary references, times, positions, chat categories, owner, mention and reaction
+flags, approved read limits, time zone, load samples and progress. It can reference rows from a read.
+Only the server can resolve those references and publish them against a live grant and checkpoint.
+
+The program chooses the source, range, fill mode and page size. The server reads the original journal
+and supplies progress and per-chat hits in slices. A partial range cannot prove coverage. Before extending
+the index, the program compares unfinished periods with the cutoff fixed for this round. An expired
+period drops out. A crossing period starts again at the cutoff without its old cursor. An old annual
+cursor becomes calendar months. Saved hits survive, and cursors inside the grant remain valid. The
+cache and affected year record the new start so a later expansion can search the omitted interval.
+Earlier releases could continue from yesterday's start. The on-disk format stays the same.
+
+After binding the account, the host checks it once before each source read and once after the last grant
+lookup before committing. Preparing the next request and downloading media use local generation checks.
+An account change without a generation change is detected at the next identity check before publication.
+
+At the switch, the owner reviews delegation through the existing plan tool. For an already approved listing,
+the first confirmed resume records the handoff in that plan and leaves any stop intact. A separate resume can
+clear the stop. Listing and background work cannot approve it. The account comes from the messaging source
+served by the archive's own process. An empty account selector is valid for a single-account source. The user
+identifier must be present. A missing or changed identity, unreadable selection or stale process stops the round.
+A replacement can start with the last committed progress after its own checks. A legacy plan has no account
+evidence before that first confirmation.
 
 #### Writing
 
-- **`Engine.WriteHistory`**: messages in any order go through the same line format as the live archive (the owner as `我`, an unknown sender as `?`), then
-  `Store.MergeMessages` puts each into the day file it belongs to, in time order. A day file it touches is rewritten atomically, and every line it held stays byte for byte and in
-  its order (headers, blank lines, hand edits, lines out of order or doubled); new lines go in front of the first existing message of a later minute. Day files carry no message
-  id, so a duplicate is the same minute, sender and text, where an attachment counts the same however it was written (a saved link, `[附件]` or the placeholders below):
-  the boundary with the live archive and a page read twice after a restart add nothing. A property test over thousands of
-  random files and a fuzz target check that no existing line changes or goes missing.
+- **`Engine.WriteHistory`** uses the live archive's message receipts, day merge, retention ledger and atomic write
+  recovery. Each stable message ID is counted once within its source and chat, including when history arrives while
+  the live reader downloads an image. Distinct IDs can have the same rendered line. Older rows with no receipts
+  and messages without IDs retain the minute, sender and body comparison. Those files alone cannot establish
+  different identities for identical rows. Existing day text, including manual edits, stays in place.
+  The checkpoint follows the archive write. A crash between them can undercount new lines in the import's
+  written counter. Replaying the page reuses the archive receipts and advances the original checkpoint.
 - **Archive only**: imported lines are searchable and counted in `messages`, and their senders are noted as people, but they add nothing to `pending` (no compression, tagging
   or project linking), never move the live archive's `cursor` or `last_at`, note no documents and reach neither the Inbox nor reminders. Messages past their rule's days
   (without a selection, `text_days`) are skipped ("Selection" above).
   `meta.json` records `history_mode` (`full` for a whole read, `anchor` for a personal one).
 - **Attachments**: only images are downloaded, and only within the source's attachment days; video, files and voice become `[视频]`, `[文件]`, `[语音]` ("video", "file",
   "voice"), anything else `[附件]`. A rich-text post's media are its inline images, but a post can embed a video or a file: a reference whose file type is no picture keeps the
-  placeholder for its kind, and the driver also refuses anything the source hands back that is not `image/*`. A source whose history comes with its images needs
+  placeholder for its kind, and the archive also refuses anything the source hands back that is not `image/*`. A source whose history comes with its images needs
   `kb.attachment_days_by_source` set first, or old images are neither downloaded nor kept. Attachment days never go past `text_days` (`Engine.AttachmentDaysFor`): an
   attachment belongs to its line, a message past the text retention is never written, and its day file is deleted, so a longer attachment retention would only keep files no
   line points to. Set `text_days` as long as the attachments you want (for example 3650 days for both on imported chats).
-- **Personal reads** (`AnchorFilter`): for a chat read backwards, keep each anchor with its class's context on either side: the owner's own message with the `mine`
+- **Personal reads**: for a chat read backwards, keep each anchor with its class's context on either side: the owner's own message with the `mine`
   rule's `context` (`Span`; a negative span keeps the anchor alone), and a message that mentions the owner with the `mentions` rule's `context` (`MentionSpan`; zero
   means the mentioned message alone, in which case `Keep` picks it on its own), splitting the gap it falls in; overlapping windows merge, everything else is counted
   and dropped. The mention seed predicate is `Selection.MentionOwns` over the chat's resolved history view (the same predicate `WriteHistory` evaluates with), so
@@ -717,7 +855,8 @@ The assistant's `kb_history_*` tools control the import. It is **off by default*
 
 #### When it runs
 
-The driver runs in its own goroutine (`knowledge.Component.historyLoop` in `assistant/knowledge/kbhistory_service.go`, never inside the knowledge base's loop), looks every minute (at once after `kb_history_resume`) and reads a source only when
+At startup, every minute between rounds and on approval,
+`knowledge.Component.historyLoop` binds the active installation. A compatible program can request a read when
 **all** of these hold:
 
 1. the knowledge base is on, open and writable (not `read_only`), and the manager is connected and not a mesh member's standby;
@@ -730,10 +869,9 @@ The driver runs in its own goroutine (`knowledge.Component.historyLoop` in `assi
    archived line, which a benchmark showed is too slow at millions of lines (#1273). A source with modest history sets `needs_search_index: false` to run before it;
 6. the connector archives into the knowledge base now and declares `history` (`connectors.archives`).
 
-Sources run one at a time, in the order `kb.history.sources` lists them. Everything is on disk, so a redeploy at any time loses nothing: a restart takes the lock again, backs up,
-and goes on from each chat's state and at the pace it had (a rest or pause under way is waited out first; "Pacing"). A shutdown is no stop either: a write or save of the
-import's own that fails once the run's context has ended (whatever the error says) ends the run without saving the page's state, and the next start reads that page again,
-which adds nothing twice; one that fails while the run goes on still stops (`write_failed`, `state_save_failed`, `anchors_save_failed`, `plan_save_failed`; #10975).
+A program exit cancels the bound call. A replacement starts a new exchange after checking the
+installation, account, approval, stop and checkpoint. An uncommitted page can be read again from
+its original cursor. The archive uses message receipts to avoid duplicates.
 
 #### Plans (`history/plan-<source>.json`)
 
@@ -751,22 +889,14 @@ which adds nothing twice; one that fails while the run goes on still stops (`wri
 }
 ```
 
-The plan is the source's candidate list (`connectors.history_chats`: names, kinds, flags, estimates, refreshed by `kb_history_plan`; a chat not in the list is
-never imported) and the approval. **What is read of each chat is the selection's** ("Selection" above), per-item settings included, the same rules as daily
+The plan is the source's candidate list (`connectors.history_chats`: names, kinds, flags, estimates, refreshed by `kb_history_plan` and by authorized discovery) and the approval. **What is read of each chat is the selection's** ("Selection" above), per-item settings included, the same rules as daily
 ingestion: `Selection.ReadChat` says not read, whole, or personal (only what `mentions` and `mine` keep), and how far back: the most days of the rules that can
-store its messages, bounded by the source's `history.<source>.back_days` when set. A chat a searchable source found the owner's messages in that the list does not
-have (often one the account left) is added as `unlisted` and judged as a group, as is a kind the source made up.
-
-Approving (`kb_history_resume`) records each readable chat in `approved` and the default discovery rule in `approved_unlisted`.
-A refresh or anchor search can add a new chat under that rule when it uses the same filing source, has no per-chat override,
-and needs only an anchor read covered by the approved personal rule. The host saves the new per-chat read with the listing,
-preserves the original approval time and records `plan_expanded` in the import log. Previously excluded chats cannot inherit this rule.
-
-Before every call the driver checks the listed reads and the discovery rule against their approvals. A new whole-chat read,
-a longer effective horizon, a wider anchor window or including previously filtered senders requires another approval.
-The driver also requires confirmation when a readable discovery lacks a stored rule. Narrower reads apply from the next page.
-When approval is withdrawn the source stops, the owner receives a push request and the notification log keeps the request
-even if delivery fails. Scheduled checks suppress repeat reminders for the same blocked state.
+store its messages, bounded by the source's `history.<source>.back_days` when set.
+Approving through `kb_history_resume` saves the permitted reads and the existing discovery rule.
+The owner can refresh a listing within those bounds. Discovery can include an unlisted chat only
+within the approved discovery rule and the current selection. A wider horizon, a new whole-chat read, additional context or previously excluded senders
+require a fresh approval. The host verifies this scope before releasing a page or publishing it.
+A changed account cannot inherit another account's delegation.
 
 #### What is read
 
@@ -778,171 +908,46 @@ even if delivery fails. Scheduled checks suppress repeat reminders for the same 
   kept by `Keep`). Both mention seed predicates are the selection's unified `MentionOwns`, so `ignore_bot_senders` filters bot/agent senders before any window opens.
   For such chats the import pages through the whole conversation to find
   them; the plan shows the estimate so the owner can exclude big chats per item.
-- **personal**, from a source with `history_anchors`, whose positions are consecutive numbers:
-  1. The owner's messages are gathered for the whole account, one calendar year at a time from this year back as far as a personal read goes
-     (`connectors.history_anchors`, paged), into `history/anchors-<source>.json` (resumable; identity hints never written; a selection that goes further back
-     later adds the years before), then grouped by chat. Search hits carry the mine/mention flags and position but no `sender_type`. A year is the fallback
-     unit but its search is split into newest-first natural-month periods in the store zone, clipped to the year's exact bounds; each period keeps its own
-     cursor, hits and partial flag while the year keeps its old aggregate fields. A file from before periods is read without migration: a completed year
-     stays done, an unfinished year without a cursor expands into months, and one with a cursor continues as a single inherited window.
-     Each window records its page count, peak cursor size and earliest and latest hit times. At 256 KiB of cursor data or after a window splits,
-     the driver divides unopened windows longer than ten days into roughly ten-day sections. The adjacent older year starts with sections of up to
-     15 days. Preventive subdivision alone does not trigger subdivision in further years. Boundaries cover every second exactly once.
-     A cursor over 512 KiB is never sent. An oversized cursor or a rejected window splits the search by month or bisection and restarts the children
-     from their first page. When every page certifies `monotonic_order: "desc"` and all hit times are valid and nonincreasing,
-     the importer keeps the newer prefix as complete. It searches through one second past the oldest hit again to protect ties.
-     Missing declarations, rewinds, unknown times and legacy cursors without a proof retain the full window.
-     A rejected period at most 24 hours wide becomes partial. The year
-     aggregates that into the same fallback as before. Authorization, unreadable, timeout and rate-limit outcomes keep their existing handling. Repeated hits
-     from overlapping windows merge by chat and position. The journal writes only new or enriched hits alongside search progress.
-     Search logs count new keys (`new`), merges that add information (`upgraded`) and the returned cursor length (`cursor_bytes`).
-     Zero counts are omitted. Logs exclude the cursor itself and message content.
-  2. In each chat, the window around every anchor is read: the `mine` context positions on each side of the owner's own message and the `mentions` context
-     positions on each side of one that only mentions the owner (zero leaves that anchor at its own position). Around the anchor first (`around`), then `before` or `after` until covered. Windows that overlap or touch merge, and positions already
-     kept are never asked for again (the state keeps the ranges covered). A message read that is the owner's or mentions the owner becomes an anchor too, since a
-     search can miss one. Because the around page returns the full `SourceMessage`, it is also the first place a search mention anchor's `sender_type` is known:
-     when `ignore_bot_senders` is on and the page proves a mention-class anchor is a `bot`/`agent` sender, that anchor is removed before the windows are rebuilt, so
-     it opens no `NearMention` window and is not written as a mention; a same-page human mention or owner window is unaffected, and bot messages inside a `mine`
-     window still keep their context. A page that omits `sender_type` leaves the search anchor in place (fail open). A mention the search finds only after
-     its position was covered (or a window whose only missing position is its center) is read again for its full message; that read reaches the other
-     unchecked mentions of the chat whose positions are covered within 24 positions of it (`around` it, `limit` up to 49), so one page checks them all
-     with the same exclusions and coverage rules instead of one one-message read each; with nothing pending nearby it stays a one-message read. Covered means kept: a position a page returned outside every window is not covered, so when a later anchor widens a window over it, it
-     is read again there (otherwise it would be missing with no omission line for it).
-  3. Once every window is read, each gap between two windows gets one omission line with the number of positions it leaves out, stamped with the older window's newest
-     message (its time is all that is known of the gap); the gap below the oldest window gets one stamped a minute before it. None is written above the newest window: those
-     messages may be in the live archive.
-  4. A year whose search found nothing is taken as not covered (an index may not reach back that far), and so is a year whose search did not finish (a later page
-     refused, or `more` with no new cursor), whatever its first pages found: in that year only, the chat is read backwards through
-     `AnchorFilter`, starting below the oldest window already read in a newer year when there is one. Years before the conversation began are skipped: unless a window
-     reached position 0 or the start of the conversation (`HistoryPage.AtStart`, its oldest message), one page `around` position 0 says when it began. Without it, a long `text_days` would make every empty year stream the whole chat below its
-     windows, the cost a personal read is there to avoid.
-  5. A legacy `unreadable` page can keep only hits returned again by one paced search for that chat at known positions.
-     Cached bodies, prior deferrals and error responses cannot supply this fallback.
-  A chat whose positions are not numbers is read backwards through the filter.
-- **not read**: never asked for.
-
-Either way `WriteHistory` judges every message again by the selection; the read only bounds what it is handed. A chat's state records the read plan it ran under
-(`history/state/<chat id>.json` `plan`, the narrowest one it went on under): a finished chat is read again only when the selection reads more of it, and a read
-under way starts over when the selection widens it (what was written stays; a page read twice adds nothing).
+- **personal**, for a source with `history_anchors`: the program requests source-wide calendar ranges,
+  then reads windows around matching positions in approved chats. The engine uses the saved search
+  coverage and the connector's capabilities to decide when to split a range or read backwards.
+  A chat with nonnumeric positions can fall back to a sequential filter after the search finishes.
+- **excluded** chats are omitted from the exchange. A previously excluded mention needs an explicit
+  requeue after visibility changes.
 
 #### Pacing
 
-One request is in flight at any time, the driver's and the tools' alike (a shared mutex); a stop never cancels it (its context ends only on its own timeout). Every wait is
-drawn afresh, and the chat order is shuffled each run; after 20–200 pages (drawn) the driver moves to another chat. Which ready chat
-goes next is ranked, not just rotated: direct messages, and the chat a stopped or restarted run left in the middle of its turn
-(a `paused` checkpoint with `stopped` or `source_stop`, or the hashed `turn` reference in `status.json`), come first; the rest by
-messages per page, observed in this run once a chat has had a page, before that what is left of its listed estimate (one page at
-most; a personal read that only visits anchor windows starts at one message per page because the whole-chat estimate does not
-describe those windows), and nothing while it waits out deferred answers. The turn note survives only a gate or authorization
-refusal, an ended context and a source-requested stop; any other halt clears it before the run exits. Yields are grouped by powers of two (a full page of 32 or more is one
-group), and chats in the same group take turns in the shuffled order. The chat whose turn just ended goes again only when no
-other is ready, `run_last` chats still come after every other ready chat, and a turn that gives under two messages a page ends
-early once a better ranked chat is ready. Ranking does not age a low-yield chat: while higher-ranked chats keep becoming ready it can be
-postponed, but it still runs when they finish or wait, and a later run starts again from its checkpoint seed rather than carrying
-this run's observed average. A pace pause, source stop, call stop or other failed outcome is not a page and does not change the
-chat's observed yield; only a committed page or a deferred answer does. No pace, quiet period, night pause, threshold or approval changes. Each source keeps two independent pacing tracks:
-
-- **Remote track** (`profile`, defaulting to `careful`): governs remote calendar-year `connectors.history_anchors`, `connectors.archive_media`, `connectors.history_chats`, and admission for every `connectors.history` read that might contact the source. It is never accelerated by `history_fill: "local"`.
-- **Local track** (`local`): accounts for successful pages marked `local_only: true` without a pace hint. It also governs all page reads while the connector's active fill mode is confirmed `"local"` (from `history_fill: "local"` or a page's `fill`), even when `profile` is set to `careful`, `standard` or `steady` to protect remote calls. When the connector also declares `history_local_anchors` and the anchor cache is not yet done, the local track first runs a fast local-only anchor seed (`connectors.history_anchors` with `fill: "local"`, omitting `chat`/`since`/`until`) persisted under `local_seed` in `history/anchors-<source>.json`, immediately feeding newly discovered hits into incremental personal chat scheduling while the remote track continues completing the calendar-year anchor search. If a local-seed response without error or `pace` omits `fill: "local"`, its duration observation is charged immediately to the remote track and local seeding is disabled for the remainder of the run (without marking `local_seed.done`). Any `connectors.history` response reporting a non-local `fill` immediately routes subsequent `connectors.history` calls back to the remote track.
-
-The importer waits for the first remote interval and starts a new cooldown after each remote call. A certified cache hit
-keeps the paid interval available. Consecutive hits observe local pacing and leave remote batches and latency samples alone.
-Quiet periods, rests and pauses still block requests that might contact the source. During discovery, a mixed-source turn
-yields after three remote pages or 50 local pages, whichever comes first, subject to the chat switch limit.
-The call log records the charged `track` as `local` or `remote`.
-
-Choose a pacing profile for each source. The default stays `careful`. For a large backlog on a source that supports larger pages, opt into `steady`.
-
-| | `standard` | `careful` (remote default) | `steady` | `local` |
-| --- | --- | --- | --- | --- |
-| Between calls | 3–8 s, uniform | 2–6 s, usually short, 5% at 10–20 s | 1.5–3.5 s, usually short, 3% at 6–12 s | 0.08–0.22 s, usually short |
-| Batch, then a rest | 50–150 calls, 2–10 min | 40–120 calls, 3–15 min | 100–200 calls, 1.5–4.5 min | 500–1000 calls, 3–9 s |
-| Long rest | none | 30–90 min every 2–4 h | none | none |
-| Quiet periods | none | 1–2 a day of 1–3 h, drawn daily in the user's zone | none | none |
-| Default page limit | 50 | 50 | 90 | 200 |
-| Between images | 3–8 s | 6–15 s | 3–8 s | 1–3 s |
-| Slow floor / very slow | 2 s / 5 s | 2 s / 5 s | 4 s / 10 s | 5 s / 15 s |
-| Interval cap | 60 s | 60 s | 60 s | 2 s |
-| Rest after repeated slow calls | 10–20 min | 10–20 min | 5–10 min | 10–30 s |
-| Rest after a very slow call | 30 min | 30 min | 15 min | 30 s |
-
-A first page or directional read uses the full page limit. An automatic remote `around` read asks for at most 50 messages because a source may
-fetch additional context on both sides. A positive connector `history_page_limit` supplies the remote default for history pages
-and bounds both tracks, including explicit requests. One-message probes stay at one. Anchor search keeps its own profile limit. The next call picks up changes to
-`page_limit` (maximum 200). The implicit local track keeps 200 even with a smaller remote setting. It shares `switch_chat_pages` and `slow_factor`.
-An explicit `profile: "local"` shares all overrides across both tracks and is intended for local-only sources.
-
-STOP, `pace.stop`, source `retry_after` pauses, slowness backoff and the source's disk gate keep their highest priority in every profile. Every value can be overridden per source (`kb.history` in `docs/operations/config.md`). Images are each a call of their own (`connectors.archive_media`) on the remote track; a source that hands an image over in chunks paces those itself (the hub returns the whole image). Set `media: false` on a source to skip history attachment fetches entirely; omitted or `true` keeps downloading them when the connector offers media.
-
-**Slowness** follows the median of each method's first 20 successful calls each day on each track. One-message probes still count toward batches
-and backoff but stay out of the baseline. A call is slow above the greater of three times the baseline and the slow floor. Images also use three
-times their own baseline as a lower bound on the very slow threshold. The next call picks up overrides to `slow_floor_ms` and `very_slow_ms`.
-
-Only successful history pages returning more than 50 messages scale both thresholds by `min(returned / 50, 2.5)`. The scaled very slow threshold
-is capped at the greater of 30 seconds and the configured very slow threshold. Divide the sample duration by the same factor before computing the median. Empty, small, deferred and failed pages,
-source pacing responses and other methods keep their original thresholds.
-
-One slow call doubles the interval up to the profile cap unless the drawn base interval is already longer. Three slow calls among the last 20
-trigger a rest and the slowest pace. On `steady`, the third slow call instead doubles the multiplier with a minimum of 4 and the same cap.
-Each run of 25 normal calls on `careful` or `standard`, or 15 on `steady`, reduces the multiplier by 20%. Ten normal local calls halve it.
-Restoring after two hours without calls applies one recovery step while respecting the slow-start floor. Snapshots without a call time retain
-their multiplier. Another very slow call within 30 minutes after the very slow rest stops remote imports (`very_slow_twice`). The one exception is a connector's coded read timeout: a page answered `deferred` with `retry` and reason `read_timeout`, or an anchor search answered with no anchors and a pace (not a stop) with reason `read_timeout`. That chat backs off on its own retry schedule, or the anchor search goes again from the same cursor, and the source rests once more for the longest very slow rest (30 minutes) with a new watch window, instead of stopping. A timed-out anchor search that was very slow rests for the very slow rest rather than only the pace's shorter wait. Local reads
-disable this watch and still back off. `kb_history_resume` with
-`slow` holds the slowest pace for two hours from the first call after it on both tracks (not from the approval: a quiet period or a rest may come first). After a stop the import itself
-caused, doubling every interval and rest is `slow_factor: 2` on the source (`docs/operations/config.md`).
-
-**Across restarts**: each track keeps its own state in `history/status.json` — `pace` for the remote track (backward-compatible with existing files) and optional `local_pace` for the local track: a rest or pause under way and when it ends, the multiplier, the very-slow watch, the recent
-slow calls, the batch and long rest, today's quiet periods and baseline, and how long the source has been paused. Track-local rests and quiet periods stay isolated to their own track (so a carried-over remote quiet period or long rest does not stall local `connectors.history` reads, and vice versa), while a source-level `paused` wait (such as `retry_after`) still holds back both tracks before the first call and preserves the two-hour pause limit. `kb_history_resume` resets only that limit (a person looked); a rest or pause a source asked for still holds.
+The host serializes connector reads with owner listing requests. The program uses the source profile,
+configured limits, current load and local time zone to schedule work and waits. Without a page override
+the ordinary remote read uses the declared limit, or 90 if absent. Nearby reads request 50.
+A two-hour rate limit plus jitter exceeds the cumulative wait budget and stops the import.
+The owner's `slow` request remains in the existing status file. Its two hours start on the first
+authorized connector read. The program applies the slow variant of the configured profile.
+Set `media: false` to skip attachment downloads for the source.
 
 #### Errors and stops
 
-| What came back | What happens |
-| --- | --- |
-| `pace.retry_after_ms`, or the codes `busy`, `not_ready`, `rate_limited`, `too_many_requests` | Pause (that long plus 5–30 s; for a code 5–10 min), chat `paused`, then the same read again |
-| `not_ready` right after a call of ours went through (nothing but the interval between) | Stop (`not_ready_after_call`): the call may have caused it |
-| A pause that would pass 2 hours since the last call that went through | Stop |
-| `unreadable`, or `not_found` / `gone` | Chat `unreadable`, skipped; not a failure |
-| `deferred` / `deferred_reason` | Chat `deferred`, cursor and position state kept, not done and out of the active queue; retried after a read-mode change or `requeue_deferred` |
-| A refused query (`connectorwire.ErrQuery`), `forbidden`, `permission_denied`, `not_member` | Chat `error`, never retried |
-| `pace.stop`, a timeout of any kind, a closed connection, any other code, an error without one | Stop |
-| Two very slow calls within 30 minutes | Stop |
-
-Images follow the same table, one image at a time: a pause asks for the same image again; a gone or refused image keeps its placeholder. When a stop, a pause that ran out or
-the gate cuts a page's images short, nothing of the page is written and its cursor stays (`kb.ErrDownloadAborted`): after the resume the page is read again and its images
-downloaded then, the ones already saved not asked for twice. Writing it with placeholders would lose those images for good, since a line with its image is not the same line
-as one without and a later read could only add a duplicate.
-
-A **stop** writes `history/STOP` (`{at, code, args, text, by: "driver", source}`), marks the chat `paused`, logs the reason and pushes "History import stopped" with it;
-nothing is retried by itself. Reasons are kept as a code with arguments (`call_timeout {method, code, chat}`, `very_slow_twice`, `pause_too_long`, `source_stop`,
-`not_ready_after_call`, `write_failed`…) and put into words in the reader's language only when shown (`assistant-kb_history.reason_<code>`); a source's own error code is
-kept lowercased with `-` as `_` (`MAIN_QUEUE_TIMEOUT` reads `main_queue_timeout`). `text` holds words that came from a person or from the source (`pace.reason`): kept in
-STOP and the status, never in the log. Any of these stops the import before its next call: `kb_history_stop`, a `history/STOP` made by hand (empty is fine), `kb.history.enabled: false` (or the
-source removed from the list), the plan's approval taken back, the connector's own switch (a source may refuse history requests), or turning the connector off. Only a person
-resumes: `kb_history_resume`, or deleting `STOP` (the plan stays approved). Look at `kb_history_status` and the log first. The design's "pause switch in the
-configuration" is `kb.history.enabled: false`: it stops the run before its next call and keeps everything, and `true` again goes on (with the plan still approved).
+A chat-specific refusal ends that chat. A missing conversation becomes unreadable. A deferred chat
+keeps its checkpoint for requeue. The program can defer one chat or ask for a source-wide wait.
+A source stop is stored in that source's status and leaves other authorized sources available.
+Unusable account bindings and unreadable plans are reported without handing out references.
+An owner stop writes `history/STOP`. It blocks every source until an explicit resume.
+A stop before local publication discards the pending page. Publication already in progress can finish.
+If even the stop file cannot be written, the block lasts within the process until explicit recovery.
+A restart loses that in-memory block.
+Removing or disabling the package cancels active work. To continue after rolling back to the built-in
+registration, install a matching marketplace version or restore the earlier host and plugin together.
 
 #### Lock, log and status
 
-- `history/run.lock`: an exclusive file lock plus a lease `{pid, instance, source, started_at, heartbeat}` (no host name), renewed at least every minute while running,
-  including during rests. Another process's fresh lease is respected even where file locks do not work; one whose heartbeat is older than 10 minutes is taken over, and the
-  log says so.
-- `history/log-YYYY-MM-DD.jsonl` (the user's zone): one line per call `{at, source, method, chat, ms, result, n, pace}` and per event (`start`, `backup`, `takeover`, `rest`,
-  `slow`, `pause`, `stop`, `resume`, `done`, `end`) with its reason's `code` and `args`. `chat` is the first 12 hex digits of HMAC-SHA256 over source and chat id with
-  `history/log.key`; never a message's text, a name or a chat id. Errors are logged by code only, and the owner's words given to `kb_history_stop` are not logged at all.
-- `history/status.json`: per source, the state (`running`, `resting`, `quiet`, `paused`, `stopped`, `deferred`, `done`, `idle`, `unavailable`), when a rest ends, the last call (with
-  its chat hash), the last slowdown, pause and stop with their reasons, the slow start (`slow_pending`, then `slow_until`), the last reported `history_fill`, source totals
-  (`read`, `written`, `deferred`, `deferred_chats`) and a `chats` map keyed by the same 12-hex HMAC chat reference as the call log (never the raw source chat id) with each conversation's state, `read`, `written`, `deferred` count and
-  deferral reason, and the remote and optional local pacer states (`pace`, `local_pace`).
-  For operators, `kb_history_status` pairs `pace.mult` with `remote_last_slow` and `local_pace.mult` with `local_last_slow`.
-  A multiplier of 1 means the interval has returned to its base value. The last slow request remains visible after recovery.
-  A slow list refresh can precede the first remote interval. Unused tracks are omitted. The source-wide `last_slow` stays
-  available to older readers. If it is the only event recorded, the tool shows it without guessing the track.
-  `kb_history_status` reads it with the plans and chat states and prints the same totals; by default it names the deferred
-  conversations with their counts, and `chats: true` lists every conversation.
+The import holds `history/run.lock` for a round. It honors a prior manager's lease for ten minutes.
+The log records call counts, timings, result codes and control events in `history/log-YYYY-MM-DD.jsonl`.
+The status tool and supervised jobs read the same plan, STOP and per-chat checkpoints. Source pauses
+and historical pace records remain in `history/status.json`. Unknown fields survive updates.
 
 #### Backups
 
-The import rewrites day files, so before every run (every time it takes the lock) the data directory is archived to `<parent of the data directory>/kb-backups/kb-YYYYMMDDHHMMSS.tar.gz`
+The import rewrites day files, so once per active import round before the first authorized read the data directory is archived to `<parent of the data directory>/kb-backups/kb-YYYYMMDDHHMMSS.tar.gz`
 (UTC; written to a temporary name and renamed; the file 0600, the directory 0700). Every `attachments/` directory is left out (never rewritten by the import, and possibly tens
 of gigabytes), and so are the search index (`.search/`: built again from the files wherever they are restored), the lock files and anything that is not a regular file or a directory. A data directory that is a link is archived where it leads, and a
 backup that would hold no file fails (the import's own plan is there at least), so an empty archive never counts as one of the three. If the backup fails, the run does not
@@ -952,10 +957,10 @@ start. Then only the newest three are kept: the oldest by the time in the name a
 
 | Tool | What it does |
 | --- | --- |
-| `kb_history_plan` | Without `set` or `back_days`: refreshes the plan from the source's list (not while the import runs, is stopped, or is in a rest or pause) and lists it by what the selection reads (whole / only the owner's messages and mentions / not read), largest first, compact for a phone, with ids and per-item settings. The list call is treated as the driver's: the chat turn ending does not cancel it, and a timeout, a closed connection or an unknown code stops the whole import (STOP, a push). With `{"source", "set": [{"chat": "<id or exact name>", "read", "store", "days"} \| {"chat", "reset": true}], "back_days": <days or null>}`: changes the selection's per-item settings and the source's `back_days`, all or nothing (a name two chats share is refused with their ids, one no chat has gets close names); a change that reads more takes the approval back |
+| `kb_history_plan` | Without `set` or `back_days`: refreshes the plan from the source's list (not while the import runs, is stopped, or is in a rest or pause) and lists it by what the selection reads (whole / only the owner's messages and mentions / not read), largest first, compact for a phone, with ids and per-item settings. An uncancelled list request that times out, loses its connection or has no error code stops the import. With `{"source", "set": [{"chat": "<id or exact name>", "read", "store", "days"} \| {"chat", "reset": true}], "back_days": <days or null>}`: changes the selection's per-item settings and the source's `back_days`, all or nothing (a name two chats share is refused with their ids, one no chat has gets close names); a change that reads more takes the approval back |
 | `kb_history_status` | Per source: state, approval, chats done / to go / paused / deferred / retrying / in error / unreadable with messages read and written and deferred page counts, calls and messages in the last hour, last slowdown, pause and stop, last call; deferred chat counts by default, every chat's counts with `chats: true` |
 | `kb_history_stop` | Writes `STOP` (with a reason) and logs it |
-| `kb_history_resume` | `{"source", "slow", "requeue_deferred"}`: approves the plan as the selection reads it now (the fingerprint), removes `STOP`, with `slow` holds the slowest pace for the first two hours, and with `requeue_deferred` resumes deferred chats at their preserved cursors except for visibility exclusions, which require a fresh read |
+| `kb_history_resume` | `{"source", "slow", "requeue_deferred"}`: confirms delegation for a previously approved plan without removing `STOP`. A separate explicit resume approves the current plan and removes `STOP`, with `slow` holds the slowest pace for the first two hours, and with `requeue_deferred` resumes deferred chats at their preserved cursors after visibility is restored |
 
 The flow the tool descriptions ask for: list the plan, show it, apply the owner's exceptions, show the result, and call `kb_history_resume` only when the owner says to start.
 Replies go through `server/internal/i18n/locales/*/assistant-kb_history.json`; with `kb.history` off the tools say so and ask no connector anything. In the health space only
@@ -988,6 +993,18 @@ De-duplication and user edits: a minute's id is its token, so a re-import update
 What the source does not send (tags, projects, first seen) is kept, the item is tagged again, and a note already there
 — the owner's or an earlier run's — is never overwritten. A note the import writes is locked (`locked_fields: note`),
 so item tagging does not replace it; `kb_update` still can.
+
+Legacy item metadata reconciliation runs once on startup in the archive lane. For stored `docs`, `meetings` and
+`events` records it streams each file to fill a missing `body_state: complete` only when non-blank stored content
+proves a body is present and no explicit state (such as `truncated` or `denied_permission`) exists, and adds the
+`authored` signal in canonical signal order when the store's owner writer (`writer.by: "user"`), the `user` source, or
+connector personal document sources (`drive`/`wiki`) prove ownership. When `authored` is added to an unlocked item,
+its stale `tagged_at` is cleared so tagging re-evaluates with owner evidence; locked items, existing signals, locked
+fields, provenance, content and newer source metadata are preserved, each write rereads the current file under the
+metadata lock and drops the in-process item metadata cache entry. A record that cannot be read or written is reported
+and leaves the completion marker `/.item-metadata-reconciled` unwritten, so the next start retries without duplicating
+writes. The versioned marker `.item-metadata-reconciled` at the knowledge data directory root ensures a successful pass
+is not scanned again on later starts, while a newer marker version reruns it once.
 
 Scheduling and failures: `interval_minutes` (default 60) is the least time between two runs. A missing or failing
 `lark-cli` (not installed, not signed in, no permission, timeout) is logged and the round goes on; nothing else waits
@@ -1050,6 +1067,10 @@ The same work often has different names in different groups. Previously the mode
 
 - **At the source**: "known projects" during compression includes each project's one-line description (`kb/known_projects`); prompts require recognizing the same work by that description, using its original name,
   and adding this group's name to aliases.
+- **Which aliases these prompts list** (#39846): the names of merged projects stay aliases beyond the bound of 12, so a project merged many times would make every known-projects list and duplicate check longer.
+  Both list all of a project's aliases up to 12; past that, every alias the prompt's text mentions (compared without case, spaces or punctuation; in a duplicate check, the other project's side is the text)
+  and then the ones added last, up to 12 (`promptAliases`). Nothing stored changes, and a name the model writes is looked up among all of them, so an old name still finds its project.
+  The prompts about one project (`kb/project`, `kb/moments_link`) list all of its aliases.
 - **The shown form is not a name** (#5824): known projects are listed as 「名字（别名、…）：一句话」 and models sometimes copied the whole line as the name, so lookups
   found nothing and a new project 「X（a、b）」 appeared; dedupe then merged the real X into it, and the copy's name was shown and copied again (2026-11-06: about 15 such projects in a day).
   The compression prompt now says the name is only the name; `FindProject` retries without the one line and trailing bracket groups (not when what is left is too generic, like 「无」);
@@ -1250,8 +1271,7 @@ chat's progress, each Agent's last words, to-do conclusions) and chat summaries,
 - **Pinned facts and hand edits**: `pinned` on a topic is read-only input to the merge, which drops points contradicting it. By hand (`kb_update`, `PUT /api/v1/kb/topics/<id>`) a topic's
   name, `note` (its one line), aliases, tags and pinned facts change and lock as for other kinds; its summary cannot be replaced (it is written from the points).
 - **Failures** wait like a project rewrite's (`retryWait`, in memory) per source and per topic. Both steps use the model use `kb.topics`.
-- **Switch**: `assistant.kb_topics`, on by default (Settings › Knowledge on the web, Settings › Knowledge Selection on the iPhone and iPad, and Persona's settings tool after the user confirms). Off, neither step calls the model; the topics
-  already written stay readable, and turning it back on continues from the marks.
+- **Always on**: topic curation is always enabled (no toggle in Web Settings or `persona_settings`; `GET /api/v1/assistant` still returns `kb_topics: true` and `PUT /api/v1/assistant` tolerates legacy `kb_topics` payloads for rolling-upgrade compatibility).
 - **Reading**: topics list (the most points first), open (`points` in the detail, `links` to the projects and chats they came from), search (`summary.md` and `meta.json`) and change
   events (`kb.changed` with kind `topics`) like the other kinds, through the app API, the assistant's `kb_list` / `kb_get` / `kb_search` and the extension `kb.*` RPC. `kb.recent`
   does not include them by default (it is what came in, and topics are derived). The web shows them under Knowledge › Topics and in the knowledge map (`docs/web/web.md`); the iPhone
@@ -1393,7 +1413,7 @@ day it keeps the topics' subtopics and tree in order, through the edits above an
   and an optional `expected_enabled`, the value the caller read, answered with 409 when the switch is not that any more. The weekly
   pass will add `weekly` (a boolean; absent follows `enabled`), `machine`, `launcher` and `model` to this same document, so
   a document saved now reads on as it is. The assistant's root package has no field for it.
-- **Off means stopped, and nothing is lost.** With the switch off, or the topics off (`assistant.kb_topics`), the lane returns before it
+- **Off means stopped, and nothing is lost.** With the organizing switch off, the lane returns before it
   reads a topic or calls a model, and a run in progress stops before its next model call and its next topic. Turning it off keeps
   `kb.organizing_daily` and every batch: what was applied can still be undone, and turning it on again goes on from where it was.
 - **When it runs.** All of: the switch is on; the user's local time (the saved zone) is 03:00 or later; today was not tidied
@@ -1598,6 +1618,15 @@ recording gap intervals with `kb_get`.
   unknown cutoff. A previously saved `one_line` keeps its own cutoff and shows `summary_edited` until refreshed.
   The existing pipeline can refresh an unlocked one-line field. A locked line retains its text, cutoff and maintainer.
 
+To maintain the summary yourself, set `summary_policy` to `"off"` through the owner's project HTTP PUT or
+`kb_update` with `kind="projects"`. Background refreshes still extract structured fields, but leave `summary.md`,
+`one_line` and their evidence records untouched. While `summary_policy` is `"off"`, `freshness` reports
+`needs_review: false` (`review_reason: "summary_off"`) without collecting uncovered evidence or cutoffs; switching
+back to `"auto"` restores coverage tracking. Project matching, links, milestones, worker memory and
+`retire_memory` keep working. You can still edit the summary directly. The project detail and `kb_get` show
+the override. Send `"auto"` or `""` to restore the default for future refreshes. Omitting the field leaves
+the setting unchanged. Existing field locks still apply.
+
 When the authoritative knowledge lives elsewhere, set `project_mode: "reference-only"` through the owner's HTTP PUT
 or `kb_update`. Add external HTTP(S) pointers with `source_urls`, alongside a name, aliases or routing fields.
 `source_urls` replaces the list, an empty list clears it, and omitting it preserves it. The list accepts up to 30
@@ -1643,7 +1672,7 @@ Every write path (`kb.update`, HTTP `PUT`, the assistant's `kb_update`) takes on
 | recordings | `projects` / `remove_projects` |
 
 The user's paths (HTTP `PUT`, `kb_update`) also take `lock_lists` and the kind's `allow_*` lists ("Removed links" above).
-For projects the owner can also send `project_mode` and `source_urls` ("Project freshness and reference-only sources").
+For projects the owner can also send `project_mode`, `summary_policy` and `source_urls` ("Project freshness and reference-only sources").
 These settings are unavailable to extensions. `one_line` has no public write field. Unknown keys are rejected.
 
 A person's `summary` and `log` used to be dropped without a word (and `summary` was even locked, for nothing): summary.md is written from what is known of the person. What an extension knows of them goes in its `profile`.
@@ -1668,13 +1697,14 @@ A person's summary.md (`WritePersonSummary`) is written from what is known: the 
 
 #### Who reads the private parts
 
-`views` and `inferences` are the user's private view of someone. A conversation that writes to other people on the user's behalf never reads them; the hub enforces this by the conversation's origin, without relying on the heading's instruction (`assistant/outward_reader.go`):
+`views` and `inferences` are the user's private view of someone. A conversation that writes to other people on the user's behalf never reads them; the hub enforces this by the conversation's origin, without relying on the heading's instruction (`assistant/guest.go`):
 
 | Conversation | Origin | Reads |
 | --- | --- | --- |
 | The inbox's AI twin (drafts and sends replies) | `inbox` | Facts and commitments only |
 | Lark `/agent` (answers in chats other people read) | `lark_agent` | Facts and commitments only |
 | Any conversation an extension opens (its answers go to the extension, which may send them on) | `extension`, or any origin with `opened_by` | Facts and commitments only |
+| A private-DM visitor's: the larkx guest, its opt-in full session, and every conversation, scheduled run or Agent that session's tree opens, schedules or starts (told by where it came from: noted `dm` before its start, the conversation that opened it, the start's own record kept before it is made, an Agent's custody and to-do, so a restart keeps it) | `channel` + `dm`, a `larkx_dm` guest | Facts and commitments only |
 | The main conversation, the user's other conversations, a channel's (the owner's private chat) | `user`, `channel`, … | Everything |
 | An extension with `kb.read` (`kb.get`, `kb.search`) | — | Everything, as before |
 
@@ -1687,7 +1717,7 @@ A person's summary.md (`WritePersonSummary`) is written from what is known: the 
 An extension that curates (a daily and weekly pass: triage, sourced summaries, deterministic checks, proposals for review, merges and splits) runs **on top of** the built-in pipeline, not instead of it:
 
 - **Raw data stays with the built-in pipeline.** Archiving, the per-day message files, compression (`compress`), documents / meetings / events (`items`), project evolution and timelines (`project_commit`), deduplication (`dedupe`) keep running every round, installed extension or not.
-  Every source (Lark, mail, WeChat, iMessage, GitHub, calendar, documents, recordings…) lands in the same entities, so an extension reads all of them the same way: `kb.recent {since, until}` is one feed of what came in across kinds and sources (chats carry `source`), `kb.day` a chat's text with line numbers, `kb.get` anything else.
+  Every source (Lark, mail, WeChat, iMessage, GitHub, calendar, documents, recordings…) lands in the same entities, so an extension reads all of them the same way: `kb.recent {since, until}` is one feed of what came in across kinds and sources (chats carry `source`), `kb.day` a chat's text with line numbers, `kb.get` anything else. `by_observed: true` filters and orders by first-discovery time (`max(updated, seen)`) to catch documents stored after their own date; it cannot be combined with `by_modified`.
   Extensions never write raw messages.
 - **Extension results go in through `kb.update`** (summaries, notes, goals, tags, pinned facts, links and their removal, aliases, timeline lines with `source`, merges), with evidence pointing at the day file and line they rest on.
 - **The pipeline yields per field, by holder, not by a global switch.** A summary the extension holds is not rewritten by compression; held links are not restored; deduplication skips protected projects. Everything the extension doesn't hold keeps being maintained.
@@ -1730,7 +1760,8 @@ The hub does not decide placements and makes no model call for them. They are ke
 ### Owner information and change notifications
 
 `kb.owner` returns `{name, aliases, handles:[{kind,value}]}`. Name comes from `assistant.owner`; aliases are edited by fully authorized users through existing
-`PUT /api/v1/assistant` field `owner_aliases` (omitted keeps, `[]` clears). An extension with only `kb.write` cannot change the global owner identity.
+`PUT /api/v1/assistant` field `owner_aliases` (omitted keeps, `[]` clears), or through `persona_settings` key `assistant.owner_aliases` (the whole list, at most 8 names, no
+addresses, @ handles or phone numbers), which always needs the owner's own approval. The name and these aliases, never the handles below, are also given to Inbox triage and grouping. An extension with only `kb.write` cannot change the global owner identity.
 Handles combine configured email addresses whose knowledge archiving remains enabled and sender identities explicitly marked `Mine` in later archives; they are neither reverse-engineered from other people's identity hashes nor guessed from historical "me" messages.
 
 Ordinary people's raw identity hints still never touch disk. Owner identity uses a separate private encrypted record isolated from ordinary entities, full-text search and profile snapshots; its key comes from the manager's
@@ -1797,25 +1828,64 @@ and a disabled knowledge base (`kb.enabled: false`) returns 503 as before.
 | `GET /api/v1/kb/chats/{id}/days/{day}` | All messages for a chat day (`messages[].n` is the file line number), and neighboring days with messages (`prev` / `next`) |
 | `GET /api/v1/kb/stats` | The knowledge base at a glance, for the Overview (hub feature `kb_stats`, full credentials only, `assistant/knowledge/kb_stats.go`): see "Stats" below |
 
+Search responses carry an additive `stop_reason` (`complete`, `queue_timeout`, `scan_truncated`, `partial_results`,
+`result_limit`, `canceled`, or `incomplete`) and usually `stop_cause` (`none`, `deadline`, `canceled`,
+`result_limit`, or `unknown`). Only `complete` may be rendered as "no matches". If an interrupted search has no
+displayable result, the HTTP route answers `503` with code `kb_search_incomplete`, `retryable: true` and the same
+stop fields instead of `{"results":[]}` or `{"hits":[]}`. A partial search with displayable results keeps them and
+sets `partial: true`. Scope and permission filtering still produces an ordinary `complete` empty response, so it
+does not reveal that out-of-scope material exists. The `kb_search` tool puts the same fields in its JSON header and
+does not use its ordinary no-match sentence for an incomplete stop. Slow-search logs contain only phase
+milliseconds, file/read/hit counters and the two enums, never the query, paths or document text.
+
 ### Stats
 
-`GET /api/v1/kb/stats` answers `{entries, disk, search_index}` (`assistantwire.KBStats`), worked out in the manager so
-every client shows the same numbers:
+`GET /api/v1/kb/stats` answers `{entries, counts_ready, counts_pending, disk, search_index}` (`assistantwire.KBStats`),
+worked out in the manager so every client shows the same numbers:
 
-- **`entries`**: how many entries each kind's list shows (`Engine.List`, as `GET /api/v1/kb/{kind}`: a person marked
-  ignored, a document, meeting or event without a title and a merged project are in none), one field per kind, and
-  `total`, their sum. A recording counts under `recordings` whether or not an imported meeting is its too.
+- **`entries`**: how many entries each kind's list shows (`Engine.EntryCounts`, the same count as
+  `len(Engine.List(kind, ""))`: a person marked ignored, a document, meeting or event without a title and a merged
+  project are in none), one field per kind, and `total`, their sum. A recording counts under `recordings` whether or
+  not an imported meeting is its too. The scan runs in the background at most once a minute; requests return the last
+  completed snapshot. Until the first scan finishes, `counts_ready` is false, `counts_pending` is true and `entries`
+  holds zeros that mean "still counting", not a real empty knowledge base. The web Overview shows a counting state
+  until ready; older hubs omit these two fields and computed `entries` synchronously.
 - **`disk`**: the size of the files in the data directory in bytes (`kb.Store.DiskUse`: what the files hold, not the
   blocks they take; links are not followed). `bytes` leaves the search index out, since `.search/` is a cache worked
   out from the files that can be removed at any time, and `index_bytes` is the index's own, so the two add up to the
   directory. Notes directories outside it (`kb.extra_dirs`) and the history import's backups beside it
   (`kb-backups/`) are not counted. The walk stats every file, about a second at a few hundred thousand files, so the
   manager keeps a measure for 10 minutes (`kbStatsDiskEvery`) and says when it took it (`measured_at`); requests
-  during a walk wait for its answer.
+  return the last completed snapshot immediately and omit `disk` until the first walk finishes.
 - **`search_index`**: `ready` once the index's first build finished (`kb.Store.SearchIndexReady`), and `updated_at`
   when it last took in a change: the time its manifest was written, which an update does whenever it read, dropped
   or merged anything (`kb.Store.SearchIndexUpdated`; "Search index" below). Absent while there is no index; an index
   that is up to date with files that have not changed keeps the time of its last change.
+
+## Command line: `personad kb search` / `list` / `get`
+
+External Agents, Skills and local scripts can read the knowledge base without a hub token through the resident node on
+the same computer:
+
+```bash
+personad kb search --query "release plan" --limit 20
+personad kb list --kind docs --tag reading --limit 30 --offset 0
+personad kb get --kind docs --id release-plan --recent-chars 12000
+```
+
+`search` accepts `--messages=false`; `list` also accepts `--include-untitled`; `get --recent-chars 0` omits recent
+messages. Each successful command prints the existing `kb.search`, `kb.list` or `kb.get` RPC JSON object as one line:
+`hits`, `items` plus `tags` and pagination, or `detail`. These are the same hit, entry and detail shapes as the
+corresponding `kb.read` HTTP routes; `list` keeps the RPC's `total` and optional `next_offset` fields for paging.
+Failures go to stderr. Exit codes are `0` success, `1` rejected or a malformed reply, `2` bad flags or manager
+`invalid_params`, `3` the local node, hub link or knowledge base unavailable, and `130` interrupted. The commands do
+not write an output file or keep a local cache.
+
+The socket file is `0600` in the user's data directory, and the node applies the same local-owner check as
+`personad notify` and `personad kb put-doc`. The node has a closed whitelist for the three existing read RPCs and
+cannot turn one into `kb.update`, `kb.put_doc` or another write. No command reads `hub.json`, no extension scope is
+added, and the manager keeps applying its existing reader grants. An older node that does not know these kinds
+returns `unknown kind`, which the CLI reports as unavailable rather than retrying another path.
 
 ## Command line: `personad kb put-doc`
 
@@ -1940,14 +2010,38 @@ Project rewrite prompts name the owner in the third person and can return an opt
 
 ## Search
 
+For Assistant tool callers, `kb_search` defaults to a JSON coverage line followed by text.
+Set `format=structured` for one JSON object with the same coverage fields and a `hits` array
+(empty on no matches). Each hit gives `path`, `snippet`, `layer` (original or derived),
+`kind` and `id` when available for `kb_get`, and inclusive one-based `start_line` and `end_line`.
+Lines refer to the searched file as visible to the caller, including blank lines. A nearby match
+joins contributing lines with ` | `. Check `fallback`, `hybrid`, `skipped_extra_dirs` and the stop
+fields before treating results as exact or exhaustive. Semantic results remain separate.
+
+Both tools combine exact `tag`, connector `source`, project `status` (active, paused, done or ignored)
+and RFC3339 `since` (inclusive) and `until` (exclusive) before limiting rows. The window uses the
+list entry's updated time, such as a chat's last activity or an event's start. For example,
+`since=2026-01-02T00:00:00+08:00` includes an entry at `2026-01-01T16:00:00Z`. Missing times
+cannot match a window. Empty strings omit these filters. Scoped guests cannot filter by hidden
+connector identity. For docs, meetings and events, `body_state` accepts a list of alternatives,
+including the empty string for unspecified state. Entry filters restrict search to listed entries
+with matching metadata, excluding extra notes and semantic recall.
+
 Reworked after feedback on 2026-10-31: "I find results but can't locate them after opening; going back errors too" (`kb/find.go`):
 
 - Results are entries, not lines: find every line containing all keywords (profiles, timelines, records and all chats, ~420k lines / 25 MB; first check the whole file for all keywords, with 8 concurrent readers, ~150 ms on real data),
   group by entry, name matches first, then importance, relevance, hit count and updated time. Previously the first 60 lines in directory traversal order were often filled by a few group profiles.
 - Matching ignores case and Unicode normalization (`fold`: lowercase, then NFC), so a precomposed "café" finds the decomposed `cafe` + U+0301 that macOS text and file names often carry, and the other way round; `Find`, `Matches` and `Search` all compare folded text, while hits show the line as written. Already composed text passes norm's quick check uncopied: warm search is unchanged, cold ~+15% (one quick-check pass per file read).
-- Search as you type (#2632): the Engine remembers data read by the previous search, then only `stat`s and rereads changes: directory listings (directory mtime),
-  original and lowercase file content (mtime + size, up to 64 MB total; excess is read every time), and entries of each kind (mtime + size of all JSON files).
-  Files and directories changed within 2 seconds are not cached, avoiding invisible same-timestamp rewrites with unchanged size. On synthetic ~33 MB archives (37k files), median warm search ~360 ms → 85 ms, cold ~350 ms → 270 ms (`go test -bench BenchmarkFind ./internal/kb`, median of 5); cache ~35 MB, results identical to uncached (`find_test.go`). 35 MB is a lower bound: the synthetic data has almost no uppercase, so original and lowercase are the same string stored once; files with uppercase (English names, Build, etc.) need both, roughly 2× text size. With uppercase on every line, the same archive reaches the 64 MB cap (36k of 37k files cached, others reread); warm search remains ~85 ms.
+- Search as you type (#2632) reuses directory listings by directory mtime, file text by mtime and size, and known entries by
+  the metadata file stamps. Files and directories changed within two seconds bypass retention. The byte LRU holds the
+  original text for snippets and folds on demand. Text and known entries expire after 20 minutes without use.
+  Active directory listings stay warm with the assembled walk and scratch arrays until 30 minutes of inactivity.
+- For operators, the six existing byte limits for metadata, item metadata, entry indexes, known entries, text and directories
+  remain individual ceilings. They share a process budget of 384 MiB by default. Set `KB_TOTAL_CACHE_BYTES` to a positive
+  byte count before startup to override it. Each cache evicts locally or skips admission when space runs out. The budget
+  covers estimated retained bytes across stores and engines. In-flight results and allocator overhead can add to live heap.
+  Extension reads have a separate five-second, 8 MiB cache. Receipt estimates include map growth and the keys and hashes
+  in both the baseline and the overlay.
 - Find keeps of each file only what a result can show: its first 3 distinct matching lines and a count up to 99 (`hitsPerResult`, `foundCap`); a file whose text folds to itself has its lines matched as written instead of folded one by one. Legacy line search (`Search`) takes the data dir's files from the same cached walk instead of walking the whole directory on every call, so all of `history/` is skipped (its `messages/` too) and a data dir that is a symlink is searched. Results are otherwise identical to the previous code (`find_hits_test.go`, `search_walk_test.go`; `BenchmarkFind/every`, `BenchmarkSearch`).
 - The assistant's `kb_search` ranks strict same-line matches by field weight times exponential decay with a 30-day half-life.
   Titles and names weigh 4, summaries and minutes 2, and body text and messages 1. Chat days, recording start times

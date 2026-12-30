@@ -90,6 +90,83 @@ func TestBotsReadsRosterChatsAndItems(t *testing.T) {
 	}
 }
 
+// bots.list answers every bot in one call: its Home Chat for its owner, its home folder as worktree.ps names it, and how
+// many items wait on the owner, unless Orca cannot count them just now. An Orca without it says so.
+func TestBotsAtOnce(t *testing.T) {
+	f := orcarttest.New(t)
+	c := &orcart.Client{MetaPath: f.MetaPath, ReadOnly: true}
+	if _, _, _, err := c.BotsAtOnce(t.Context()); !orcart.IsCode(err, "method_not_found") {
+		t.Fatalf("an Orca without bots.list: %v", err)
+	}
+	counts := map[string]any{"needsYou": map[string]any{"bot-1": 2}}
+	f.Handle("bots.list", func(map[string]any) any {
+		answer := map[string]any{"botsEnabled": true, "bots": []any{
+			map[string]any{"id": "bot-1", "name": "Helper", "agent": "claude", "paused": false, "chatSessionId": "chat-home",
+				"folder": "helper", "folderWorkspaceId": "ws-1", "hostId": "local", "createdAt": 1795750000000},
+			map[string]any{"id": "bot-2", "name": "Fresh", "agent": "codex", "paused": true, "chatSessionId": nil,
+				"folder": "fresh", "folderWorkspaceId": "ws-2", "hostId": "local", "createdAt": 1795751000000},
+			map[string]any{"id": "", "name": "no id"}}}
+		for k, v := range counts {
+			answer[k] = v
+		}
+		return answer
+	})
+	bots, homes, counted, err := c.BotsAtOnce(t.Context())
+	if err != nil || !counted || len(bots) != 2 || homes["bot-1"] != "folder:ws-1" || homes["bot-2"] != "folder:ws-2" {
+		t.Fatalf("bots %+v %v %v %v", bots, homes, counted, err)
+	}
+	if b := bots[0]; b != (proto.OrcaBot{BotID: "bot-1", Name: "Helper", Agent: "claude", HomeSessionID: "chat-home", LastActiveMs: 1795750000000, NeedsYou: 2}) {
+		t.Errorf("a bot at work %+v", b)
+	}
+	if b := bots[1]; b != (proto.OrcaBot{BotID: "bot-2", Name: "Fresh", Agent: "codex", Paused: true, LastActiveMs: 1795751000000}) {
+		t.Errorf("a bot never opened %+v", b)
+	}
+	counts = nil
+	if _, _, counted, err = c.BotsAtOnce(t.Context()); err != nil || counted {
+		t.Errorf("without counts: counted %v %v", counted, err)
+	}
+	if bad := f.Invalid(); len(bad) > 0 {
+		t.Errorf("Orca's schema refused %v", bad)
+	}
+}
+
+// How many of a bot's items are open comes from Orca's counts, which cover what the page and the statuses leave out; an
+// answer without counts is counted itself. An item its owner put off says until when.
+func TestBotItemsOpenCount(t *testing.T) {
+	f := orcarttest.New(t)
+	answer := map[string]any{"botId": "bot-1", "botName": "Helper", "counts": map[string]any{"needs_you": 1, "waiting": 2, "planned": 1, "done": 9, "canceled": 3},
+		"items": []any{
+			map[string]any{"uid": "item-1", "status": "needs_you", "snoozedUntil": nil},
+			map[string]any{"uid": "item-2", "status": "needs_you", "snoozedUntil": 1795760000000},
+			map[string]any{"uid": "item-3", "status": "done"}}}
+	f.Handle("bots.items.list", func(map[string]any) any { return answer })
+	c := &orcart.Client{MetaPath: f.MetaPath}
+	items, err := c.BotItems(t.Context(), "bot-1")
+	if err != nil || items.Open != 4 || len(items.Items) != 3 || items.Items[0].SnoozedUntilMs != 0 || items.Items[1].SnoozedUntilMs != 1795760000000 {
+		t.Fatalf("items %+v %v", items, err)
+	}
+	delete(answer, "counts")
+	if items, err = c.BotItems(t.Context(), "bot-1"); err != nil || items.Open != 2 {
+		t.Fatalf("without counts: %+v %v", items, err)
+	}
+}
+
+// A bot shared with somebody has a Home Chat for them too, which may have been used last: the owner's is the bot's.
+func TestBotHomeIsItsOwners(t *testing.T) {
+	f := orcarttest.New(t)
+	f.Handle("bots.chats", func(map[string]any) any {
+		return map[string]any{"bot": "Helper", "chats": []any{
+			map[string]any{"id": "chat-shared", "title": "Alex's Home", "lastActivityAt": 300, "home": true,
+				"homeOf": map[string]any{"accountId": "account-1"}, "closed": false},
+			map[string]any{"id": "chat-home", "title": "Home", "lastActivityAt": 200, "home": true, "homeOf": "owner", "closed": false},
+		}}
+	})
+	home, title, _, err := (&orcart.Client{MetaPath: f.MetaPath}).BotHome(t.Context(), "bot-1")
+	if err != nil || home != "chat-home" || title != "Home" {
+		t.Fatalf("home chat %q %q %v", home, title, err)
+	}
+}
+
 // An answer goes to the item as its owner, naming the question it answers, with a request id that makes a retry land
 // once; nothing is sent for an empty answer.
 func TestAnswerBotItemPostsTheOwnersComment(t *testing.T) {
@@ -121,5 +198,67 @@ func TestReadOnlyClientReadsBotsButNeverAnswers(t *testing.T) {
 	}
 	if f.Count("bots.items.owner.comment") != 0 {
 		t.Fatal("a read-only client wrote to Orca")
+	}
+}
+
+func TestBotChatTitlesAndChatTabsWithTitles(t *testing.T) {
+	f := orcarttest.New(t)
+	f.Handle("bots.chats", func(map[string]any) any {
+		return map[string]any{"bot": "mybot", "chats": []any{
+			map[string]any{"id": "chat-closed", "title": "Home", "lastActivityAt": 100, "home": true, "closed": true},
+			map[string]any{"id": "chat-home", "title": "  Home  ", "lastActivityAt": 200, "home": true, "closed": false},
+			map[string]any{"id": "chat-side", "title": "  Fix login bug  ", "lastActivityAt": 250, "home": false, "closed": false},
+			map[string]any{"id": "chat-blank", "title": "   ", "lastActivityAt": 260, "home": false, "closed": false},
+		}}
+	})
+	f.Handle("session.tabs.listAll", func(map[string]any) any {
+		return map[string]any{"snapshots": []any{
+			map[string]any{"worktree": "wt-1", "tabs": []any{
+				map[string]any{"type": "agent-session", "sessionId": "chat-home", "agent": "claude", "title": "  Home  "},
+				map[string]any{"type": "agent-session", "sessionId": "chat-side", "agent": "claude", "title": "Fix login bug", "customTitle": "  Renamed task  "},
+				map[string]any{"type": "agent-session", "sessionId": "chat-blank", "agent": "claude", "title": "Refactor parser", "customTitle": "   "},
+				map[string]any{"type": "terminal", "sessionId": "term-1", "agent": "claude", "title": "Ignored"},
+			}},
+		}}
+	})
+	c := &orcart.Client{MetaPath: f.MetaPath}
+	ctx := context.Background()
+
+	bot := proto.OrcaBot{BotID: "bot-1", Name: "mybot"}
+	open, titles, err := c.BotChatTitles(ctx, &bot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(open) != 3 || open[0] != "chat-home" || open[1] != "chat-side" || open[2] != "chat-blank" {
+		t.Fatalf("open %v", open)
+	}
+	if titles["chat-home"] != "Home" || titles["chat-side"] != "Fix login bug" {
+		t.Fatalf("titles %v", titles)
+	}
+	if _, ok := titles["chat-closed"]; ok {
+		t.Fatalf("closed chat leaked into titles: %v", titles)
+	}
+	if _, ok := titles["chat-blank"]; ok {
+		t.Fatalf("blank title stored: %v", titles)
+	}
+
+	trees, tabTitles, customTitles, err := c.ChatTabsWithTitles(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(trees) != 1 || len(trees[0].Agents) != 3 {
+		t.Fatalf("trees %+v", trees)
+	}
+	if tabTitles["chat-home"] != "Home" || tabTitles["chat-side"] != "Fix login bug" || tabTitles["chat-blank"] != "Refactor parser" {
+		t.Fatalf("tabTitles %v", tabTitles)
+	}
+	if customTitles["chat-side"] != "Renamed task" {
+		t.Fatalf("customTitles %v", customTitles)
+	}
+	if _, ok := customTitles["chat-blank"]; ok {
+		t.Fatalf("blank customTitle stored: %v", customTitles)
+	}
+	if trees[0].Agents[0].ConversationName != "Home" || trees[0].Agents[1].ConversationName != "Renamed task" || trees[0].Agents[2].ConversationName != "Refactor parser" {
+		t.Fatalf("agents %+v", trees[0].Agents)
 	}
 }

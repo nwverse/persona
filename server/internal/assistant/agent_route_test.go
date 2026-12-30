@@ -150,7 +150,7 @@ func TestHandStartedAgentUnderALeaderGetsItsSignals(t *testing.T) {
 	if v := todoNow(s, todo.ID).Supervision; v == nil || v.Supervisor != "conv1" {
 		t.Fatalf("moved: %+v", v)
 	}
-	if items, _, err := s.feed(context.Background(), "conv1", time.Time{}); err != nil || !slices.ContainsFunc(items, func(it FeedItem) bool { return it.Ref == todo.ID }) {
+	if items, _, err := s.feed(context.Background(), "conv1", time.Time{}); err != nil || !slices.ContainsFunc(items, func(it assistantwire.FeedItem) bool { return it.Ref == todo.ID }) {
 		t.Fatalf("the card did not follow the task: %+v %v", items, err)
 	}
 	if code, _ := doRoute(t, s, http.MethodPost, "/api/v1/assistant/agents/box/nope/supervisor", `{}`, ""); code != http.StatusNotFound {
@@ -176,8 +176,8 @@ func TestTaskPlanSupervisor(t *testing.T) {
 	if _, err := plan("side2", "lead1"); err == nil || !strings.Contains(err.Error(), "only the main conversation") {
 		t.Fatalf("a side conversation handed work to a leader: %v", err)
 	}
-	if _, err := plan("conv1", "side2"); err == nil || !strings.Contains(err.Error(), "not a leader") {
-		t.Fatalf("handed to a conversation that is no leader: %v", err)
+	if _, err := plan("conv1", "gone9"); err == nil || !strings.Contains(err.Error(), "not an active supervisor") {
+		t.Fatalf("handed to an unknown conversation: %v", err)
 	}
 	res, err := plan("conv1", "lead1")
 	if err != nil || !strings.Contains(res, "Leader conversation lead1 supervises them") {
@@ -214,9 +214,7 @@ func TestLeaderPlanWaitingIsADecision(t *testing.T) {
 		if err := e.s.savePlan(ctx, p); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := e.s.appendFeed(ctx, conv, feedPlan, p.ID, map[string]any{"plan": p}); err != nil {
-			t.Fatal(err)
-		}
+		keepFeed(t, e.s, conv, feedPlan, p.ID, map[string]any{"plan": p}, time.Now())
 		return p
 	}
 	own := put("conv_lead_a", "", planOpen, "Android sidebar groups", "Tablet layout")
@@ -227,7 +225,7 @@ func TestLeaderPlanWaitingIsADecision(t *testing.T) {
 	if got := e.reports(time.Now(), false); len(got) != 0 {
 		t.Fatalf("a change's sync read the plans unasked: %+v", got)
 	}
-	e.s.lreports.plansDue.Store(true) // as task_plan sets it
+	e.s.directions().PlanMade() // as task_plan sets it
 	got := e.reports(time.Now(), false)
 	if len(got) != 2 {
 		t.Fatalf("reports: %+v", got)
@@ -252,7 +250,7 @@ func TestLeaderPlanWaitingIsADecision(t *testing.T) {
 	on := true
 	e.s.setQuietForTest(&on)
 	late := put("conv_lead_a", "", planOpen, "Settings search")
-	e.s.lreports.plansDue.Store(true)
+	e.s.directions().PlanMade()
 	tiered := e.reports(time.Now(), false)
 	if len(tiered) != 1 || tiered[0].Plan != late.ID || tiered[0].Kind != assistantwire.LeaderDecision || tiered[0].Level != assistantwire.LevelP1 {
 		t.Fatalf("a waiting plan with push tiering on: %+v", tiered)
@@ -262,8 +260,4 @@ func TestLeaderPlanWaitingIsADecision(t *testing.T) {
 	if again := e2.reports(time.Now(), false); len(again) != 0 {
 		t.Fatalf("told again after a restart: %+v", again)
 	}
-}
-
-func TestGoldenRouteAgent(t *testing.T) {
-	golden(t, "route_agent", prompts.RenderRouteAgent())
 }

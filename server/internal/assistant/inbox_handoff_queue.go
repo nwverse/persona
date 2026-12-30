@@ -8,24 +8,17 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/inboxcontext"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
 
-// queuedInboxHandoff holds the context visible to the owner at Send. The
-// version binds it to that Inbox item and also guards the optional filing.
-type queuedInboxHandoff struct {
-	Item     string        `json:"item"`
-	Version  string        `json:"version,omitempty"`
-	Text     string        `json:"text"`
-	Images   []proto.Image `json:"images,omitempty"`
-	Main     bool          `json:"main,omitempty"`
-	Session  *SessionRef   `json:"session,omitempty"`
-	Title    string        `json:"title,omitempty"`
-	MarkDone bool          `json:"mark_done,omitempty"`
-}
+type queuedInboxHandoff = assistantwire.QueuedHandoff
 
 func (s *Service) queueInboxHandoff(w http.ResponseWriter, r *http.Request) {
 	if !fullRole(r) {
@@ -44,6 +37,13 @@ func (s *Service) queueInboxHandoff(w http.ResponseWriter, r *http.Request) {
 		apierr.Write(w, http.StatusBadRequest, i18n.Err("http-status.bad_request"))
 		return
 	}
+	if err := s.inboxReady(r.Context()); err != nil {
+		apierr.WriteCode(w, http.StatusServiceUnavailable, assistantwire.CodeInboxUnavailable, err)
+		return
+	}
+	if generation, ok := s.inbox.ReviewGeneration(in.Item); ok {
+		in.ReviewGeneration = &generation
+	}
 	if !s.admitInteractiveTurn(w, r, in.ClientID, interactiveTurnInput{Handoff: &in.queuedInboxHandoff}) {
 		apierr.Write(w, http.StatusServiceUnavailable, i18n.Err("http-status.unavailable"))
 	}
@@ -53,33 +53,20 @@ func (s *Service) validateQueuedHandoff(ctx context.Context, in queuedInboxHando
 	if err := s.inboxReady(ctx); err != nil {
 		return err
 	}
-	b := &s.inbox
-	b.mu.Lock()
-	it := b.items[in.Item]
-	b.mu.Unlock()
-	if it == nil {
-		return errNoInboxItem
+	it, ok := s.inbox.Live(in.Item)
+	if !ok {
+		return ledger.ErrNoItem
 	}
-	if !in.Main { // the main handoff applies the same check while it owns the item lock
+	if !in.Main {
 		allowed, err := s.inboxVisibilityModelAllowed(ctx, it)
 		if err != nil {
 			return err
 		}
 		if !allowed {
-			return errCannotReply
+			return record.ErrCannotReply
 		}
 	}
-	b.mu.Lock()
-	current := b.items[in.Item] == it && it.MergedInto == "" && (in.Version == "" || in.Version == inboxVersion(it))
-	processing := in.Session != nil && it.Agent != nil && in.Session.SessionID == it.Agent.SessionID && s.sameMachine(in.Session.MachineID, it.Agent.MachineID)
-	b.mu.Unlock()
-	if processing {
-		return errCannotReply
-	}
-	if !current {
-		return errSuggestionStale
-	}
-	return nil
+	return handoffErr(s.inbox.QueuedHandoffRefusal(it, in.Session, in.ReviewGeneration, in.Version))
 }
 
 func (s *Service) deliverQueuedInboxHandoff(ctx context.Context, in queuedInboxHandoff, id string, device wireids.DeviceID) (interactiveTurnResult, error) {
@@ -91,11 +78,11 @@ func (s *Service) deliverQueuedInboxHandoff(ctx context.Context, in queuedInboxH
 	}
 	if in.Main {
 		ctx = context.WithValue(ctx, appStartTimingKey{}, true)
-		_, target, err := s.handOff(ctx, in.Item, handoffReq{Text: in.Text, Images: in.Images, ClientID: id, version: in.Version})
+		_, target, err := s.handOff(ctx, in.Item, handoffReq{Text: in.Text, Images: in.Images, ClientID: id, version: in.Version, reviewGeneration: in.ReviewGeneration})
 		return interactiveTurnResult{Session: &proto.Session{MachineID: target.MachineID, SessionID: target.SessionID}}, err
 	}
 	if in.Session == nil {
-		started, err := s.launchAppConversation(ctx, appConversationStart{Start: StartParams{Text: in.Text, Images: in.Images, Origin: OriginUser, ClientMsgID: id}, Device: device})
+		started, err := s.launchAppConversation(ctx, appConversationStart{Start: StartParams{Text: in.Text, Images: in.Images, Origin: conversationhistory.OriginUser, ClientMsgID: id}, Device: device})
 		return interactiveTurnResult{Session: &started.Session, LauncherNote: started.LauncherNote}, err
 	}
 	to := *in.Session
@@ -120,8 +107,8 @@ func (s *Service) completeQueuedInboxHandoff(ctx context.Context, in queuedInbox
 		return err
 	}
 	to := SessionRef{MachineID: sess.MachineID, SessionID: sess.SessionID}
-	_, _, err := s.recordHandoff(ctx, in.Item, handoffReq{Session: &to, ClientID: id, Kind: "conversation", Title: firstNonEmpty(sess.Title, in.Title), durable: true, markDone: in.MarkDone, targetSess: sess})
-	if errors.Is(err, errNoInboxItem) {
+	_, _, err := s.recordHandoff(ctx, in.Item, handoffReq{Session: &to, ClientID: id, Kind: "conversation", Title: firstNonEmpty(sess.Title, in.Title), durable: true, markDone: in.MarkDone, targetSess: sess, reviewGeneration: in.ReviewGeneration})
+	if errors.Is(err, ledger.ErrNoItem) {
 		return nil // the user may have removed the source while the turn was going in
 	}
 	if err != nil {
@@ -130,7 +117,7 @@ func (s *Service) completeQueuedInboxHandoff(ctx context.Context, in queuedInbox
 	if in.MarkDone && in.Version != "" {
 		filed := s.setInboxBulk(ctx, bulkDone, []inboxBulkTarget{{ID: in.Item, Version: in.Version}}, nil, time.Time{}, time.Now())
 		if len(filed.Failed) > 0 {
-			return errInboxNotPersisted
+			return ledger.ErrNotPersisted
 		}
 	}
 	return nil

@@ -226,6 +226,7 @@ internal fun SpatialSessionFilesPane(
                 when (row) {
                     is TranscriptRow.MessageRow -> row.optimisticStatus == null &&
                         (row.text.isNotBlank() || row.imageCount > 0 || row.imageItemIds.isNotEmpty())
+                    is TranscriptRow.SupervisionRow -> true
                     is TranscriptRow.ToolGroupRow -> row.steps.isNotEmpty()
                 }
             }
@@ -368,6 +369,10 @@ internal fun SpatialSessionFilesPane(
                                     transcriptExportCopied = true
                                     transcriptExportNonce++
                                 }
+                            } catch (ce: kotlinx.coroutines.CancellationException) {
+                                throw ce
+                            } catch (_: Throwable) {
+                                // Best-effort clipboard export: never crash the pane coroutine scope on malformed content.
                             } finally {
                                 if (latestSessionKey == capturedSessionKey && latestHubGen == capturedHubGen) {
                                     transcriptExportBusy = false

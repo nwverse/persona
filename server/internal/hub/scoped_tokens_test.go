@@ -13,6 +13,7 @@ import (
 	"github.com/coder/websocket"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -73,12 +74,10 @@ func TestScopedDeviceToken(t *testing.T) {
 			t.Fatalf("scoped message requires a permission grant: %d %v", code, out)
 		}
 	}
-	h.reported.mu.Lock()
-	h.reported.interactions = map[string]proto.Interaction{
-		"permission": {ID: "permission", MachineID: "m1", SessionID: "s1", Kind: proto.IxPermission},
-		"question":   {ID: "question", MachineID: "m1", SessionID: "s1", Kind: proto.IxQuestion},
-	}
-	h.reported.mu.Unlock()
+	replacePending(h, "", []proto.Interaction{
+		{ID: "permission", MachineID: "m1", SessionID: "s1", Kind: proto.IxPermission},
+		{ID: "question", MachineID: "m1", SessionID: "s1", Kind: proto.IxQuestion},
+	})
 	for _, test := range []struct{ action, card, body string }{
 		{"choose", "permission", `{"option":0,"rev":"example"}`},
 		{"resolve", "permission", `{"allow":true}`},
@@ -157,7 +156,7 @@ func TestScopedDeviceToken(t *testing.T) {
 				ID string `json:"id"`
 			} `json:"items"`
 		}
-		if json.Unmarshal(raw, &event) != nil || !scopedSocketEvent(event.Type) || strings.Contains(string(raw), "owner push") ||
+		if json.Unmarshal(raw, &event) != nil || !httpauth.ScopedSocketEvent(event.Type) || strings.Contains(string(raw), "owner push") ||
 			strings.Contains(string(raw), `"health"`) || strings.Contains(string(raw), "/private-dir") {
 			t.Fatalf("unexpected event: %s", raw)
 		}

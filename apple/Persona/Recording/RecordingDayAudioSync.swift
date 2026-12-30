@@ -11,34 +11,34 @@ import PersonaWire
 
 nonisolated enum RecordingDayAudioDefaults {
     /// Opt-in switch mirroring hub setting `assistant.recording_day_audio_upload`. Off by default.
-    static let uploadEnabledKey = "recording.day.audioUpload"
+    static let uploadEnabledKey = PrefKey.recordingDayAudioUpload.name
     /// Local device network preference: upload all-day audio on Wi-Fi only. On by default.
-    static let wifiOnlyKey = "recording.day.audioWiFiOnly"
+    static let wifiOnlyKey = PrefKey.recordingDayAudioWiFiOnly.name
     /// Cached hub capability advertised via `GET /api/v1/recordings` (`day_audio_staging`).
-    static let stagingSupportedKey = "recording.day.audioStagingSupported"
+    static let stagingSupportedKey = PrefKey.recordingDayAudioStagingSupported.name
 
     static func uploadEnabled(_ defaults: UserDefaults = .standard) -> Bool {
-        defaults.bool(forKey: uploadEnabledKey)
+        defaults.pref(.recordingDayAudioUpload)
     }
 
     static func setUploadEnabled(_ on: Bool, _ defaults: UserDefaults = .standard) {
-        defaults.set(on, forKey: uploadEnabledKey)
+        defaults.setPref(on, for: .recordingDayAudioUpload)
     }
 
     static func wifiOnly(_ defaults: UserDefaults = .standard) -> Bool {
-        (defaults.object(forKey: wifiOnlyKey) as? Bool) ?? true
+        defaults.pref(.recordingDayAudioWiFiOnly)
     }
 
     static func setWiFiOnly(_ on: Bool, _ defaults: UserDefaults = .standard) {
-        defaults.set(on, forKey: wifiOnlyKey)
+        defaults.setPref(on, for: .recordingDayAudioWiFiOnly)
     }
 
     static func stagingSupported(_ defaults: UserDefaults = .standard) -> Bool {
-        defaults.bool(forKey: stagingSupportedKey)
+        defaults.pref(.recordingDayAudioStagingSupported)
     }
 
     static func setStagingSupported(_ on: Bool, _ defaults: UserDefaults = .standard) {
-        defaults.set(on, forKey: stagingSupportedKey)
+        defaults.setPref(on, for: .recordingDayAudioStagingSupported)
     }
 }
 
@@ -88,14 +88,16 @@ nonisolated enum RecordingDayAudioPlan {
         var shouldSeal: Bool
     }
 
-    /// Whether a chunk holds audio eligible for staging upload. Erased, lost, silent (`.skipped`), and pending
-    /// transcription (`.waiting`) chunks are never uploaded; failed transcription chunks are uploaded unless silent.
+    /// Pending speech uses the transcriber's silence rule. Erased, lost and skipped chunks stay local.
+    /// Already transcribed audio retains its existing eligibility.
     static func isEligible(_ chunk: RecordingDayChunk) -> Bool {
         guard !chunk.isErasedOrLost, chunk.hasAudio else { return false }
         switch chunk.state {
         case .transcribed:
             return true
-        case .skipped, .waiting:
+        case .waiting:
+            return !RecordingDayRuns.isSilent(chunk)
+        case .skipped:
             return false
         case .failed:
             if let level = chunk.level, level.isFinite, level < RecordingDayContract.silenceDBFS {
@@ -128,30 +130,33 @@ nonisolated enum RecordingDayAudioPlan {
             return true
         }
         // Chunks still waiting to be transcribed or parts not yet created on the hub still have audio to send.
-        if record.chunks.values.contains(where: { !$0.isErasedOrLost && $0.hasAudio && $0.state == .waiting }) {
+        if record.chunks.values.contains(where: { $0.needsTranscription && isEligible($0) && $0.wholeAudioHubID == nil }) {
             return true
         }
         let uncreated = activeParts.contains { !$0.created || $0.needsRepair || $0.pendingPut != nil }
-        if uncreated, record.chunks.values.contains(where: { isEligible($0) }) {
+        if uncreated, record.chunks.values.contains(where: { isEligible($0) && $0.wholeAudioHubID == nil }) {
             return true
         }
         return false
     }
 
-    /// Computes ordered upload and seal plans for all ready parts of `record`, routing every chunk authoritatively by
-    /// `chunk.positions` (splitting boundary chunks at the first sentence placed into the next part).
+    /// A confirmed whole chunk keeps its original part. Otherwise use sentence positions for boundary
+    /// trims and the part taking new text for pending speech without positions.
     static func partPlans(for record: RecordingDayRecord) -> [PartPlan] {
+        // The stable sort keeps equal part numbers in stored order, so the first live copy wins.
+        var seen = Set<Int>()
         let liveParts = record.parts
             .filter { !$0.expired && !$0.deleted }
             .sorted { $0.part < $1.part }
+            .filter { seen.insert($0.part).inserted }
         guard !liveParts.isEmpty else { return [] }
-        let partByNumber = Dictionary(uniqueKeysWithValues: liveParts.map { ($0.part, $0) })
+        let partByNumber = Dictionary(liveParts.map { ($0.part, $0) }, uniquingKeysWith: { first, _ in first })
         let maxLivePartNumber = liveParts.last?.part ?? 1
 
         var pendingByPart: [Int: [ChunkSlice]] = [:]
         var minPlacedSeqByPart: [Int: Int] = [:]
         var maxPlacedSeqByPart: [Int: Int] = [:]
-        var waitingSeqsByPart: [Int: [Int]] = [:]
+        var waitingParts = Set<Int>()
         var lastPlacedPart: Int?
 
         let sortedChunks = record.chunks.values.sorted { $0.seq < $1.seq }
@@ -166,15 +171,24 @@ nonisolated enum RecordingDayAudioPlan {
                 }
                 lastPlacedPart = runs.last?.part
             } else {
-                let fallbackPart = lastPlacedPart ?? liveParts[0].part
+                let fallbackPart = chunk.needsTranscription ? maxLivePartNumber : (lastPlacedPart ?? liveParts[0].part)
                 assignedRuns = [(fallbackPart, nil, nil)]
             }
 
-            if chunk.needsTranscription {
-                for run in assignedRuns {
-                    waitingSeqsByPart[run.part, default: []].append(chunk.seq)
+            if let owner = chunk.wholeAudioHubID {
+                let textPending = chunk.hasUnplacedText || (chunk.positions ?? []).contains { position in
+                    guard let part = partByNumber[position.part] else { return false }
+                    return position.pos >= part.next && position.pos < part.count
+                }
+                if RecordingDayRuns.isWaiting(chunk) || textPending, let part = liveParts.first(where: { $0.hubID == owner }) {
+                    waitingParts.insert(part.part)
                 }
                 continue
+            }
+            if RecordingDayRuns.isWaiting(chunk) {
+                for run in assignedRuns {
+                    waitingParts.insert(run.part)
+                }
             }
 
             guard isEligible(chunk) else { continue }
@@ -195,17 +209,17 @@ nonisolated enum RecordingDayAudioPlan {
         }
 
         let missingSeqs = record.missingSeqs
-        let anyWaiting = record.chunks.values.contains(where: \.needsTranscription)
+        let anyWaiting = record.chunks.values.contains(where: RecordingDayRuns.isWaiting)
 
         var plans: [PartPlan] = []
         for part in liveParts where isReadyPart(part) {
             let pending = pendingByPart[part.part] ?? []
             let isNonFinalPart = part.endedAt != nil && part.part < maxLivePartNumber
             let shouldSeal: Bool
-            if !pending.isEmpty || part.audioStartedAt == nil {
+            if !pending.isEmpty || part.audioStartedAt == nil || part.next < part.count {
                 shouldSeal = false
             } else if isNonFinalPart {
-                let hasWaitingForPart = !(waitingSeqsByPart[part.part] ?? []).isEmpty
+                let hasWaitingForPart = waitingParts.contains(part.part)
                 // Wait if any missing seq precedes the next part's first known seq (or this part's last known seq).
                 let nextPartMinSeq = liveParts
                     .filter { $0.part > part.part }
@@ -220,7 +234,7 @@ nonisolated enum RecordingDayAudioPlan {
                 shouldSeal = record.closedAt != nil
                     && record.seqCount != nil
                     && missingSeqs.isEmpty
-                    && !anyWaiting
+                    && !anyWaiting && !record.hasUnsentText
             }
             plans.append(PartPlan(part: part, pendingSlices: pending, shouldSeal: shouldSeal))
         }
@@ -289,6 +303,35 @@ nonisolated enum RecordingDayAudioPlan {
 
 private nonisolated struct RecordingDayAudioPutAnswer: Decodable, Sendable {
     var held: [[Double]]?
+    /// The part's staging deadline (RFC 3339, nanoseconds on newer hubs); absent on older hubs, and a value of another
+    /// shape reads as absent, so `held` still counts.
+    var audioUntil: String?
+
+    private nonisolated enum CodingKeys: String, CodingKey {
+        case held
+        case audioUntil = "audio_until"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        held = try? c.decodeIfPresent([[Double]].self, forKey: .held)
+        audioUntil = try? c.decodeIfPresent(String.self, forKey: .audioUntil)
+    }
+}
+
+/// The hub's `audio_until`: RFC 3339 with any number of fractional digits (Go's `RFC3339Nano` writes up to nine and
+/// drops trailing zeros), read to the millisecond. Nil for anything else.
+nonisolated enum RecordingDayAudioDeadline {
+    static func parse(_ text: String) -> Date? {
+        if let date = RecordingDayWire.date(text) { return date }
+        // Cut the fraction to milliseconds and read it again; a text with no fraction was already read above.
+        guard let dot = text.firstIndex(of: "."),
+              let end = text[text.index(after: dot)...].firstIndex(where: { !$0.isNumber }) else { return nil }
+        let digits = text[text.index(after: dot)..<end]
+        guard !digits.isEmpty, digits.allSatisfy(\.isASCII) else { return nil }
+        let millis = String(digits.prefix(3)).padding(toLength: 3, withPad: "0", startingAt: 0)
+        return RecordingDayWire.date(String(text[..<dot]) + "." + millis + String(text[end...]))
+    }
 }
 
 private nonisolated struct RecordingDayAudioCompleteAnswer: Decodable, Sendable {
@@ -374,7 +417,18 @@ nonisolated enum RecordingDayAudioReaction: Equatable, Sendable {
 
 @MainActor @Observable
 final class RecordingDayAudioSync {
-    static let shared = RecordingDayAudioSync()
+    /// Uploads what the phone already holds with the live grant, or before this launch's hello with the one this hub
+    /// last gave (`RecordingBacklog`; the hub's HTTP answer decides from there). Turning the upload on or off is a
+    /// change, so it keeps the live grant (`RecordingAllowance`).
+    static let shared = RecordingDayAudioSync(
+        allowsRecording: {
+            // An existing capture keeps the agreement it started with across a consent version bump.
+            RecordingModule.backlog.offersCatchUp && RecordingDayConsent.shared.agreedVersion != nil
+        },
+        allowsChanges: { RecordingModule.allowance.offersWrites }
+    )
+    @ObservationIgnored private let allowsRecording: () -> Bool
+    @ObservationIgnored private let allowsChanges: () -> Bool
 
     nonisolated enum Outcome: Equatable, Sendable {
         case done
@@ -442,6 +496,8 @@ final class RecordingDayAudioSync {
         store: RecordingDayStore = .shared,
         library: RecordingLibrary = .shared,
         defaults: UserDefaults = .standard,
+        allowsRecording: @escaping () -> Bool = { true },
+        allowsChanges: @escaping () -> Bool = { true },
         api: @escaping () -> APIClient? = { AppModel.shared.api },
         now: @escaping () -> Date = { .now },
         audioDays: @escaping () -> Int = { RecordingSync.shared.audioRetentionDays },
@@ -481,6 +537,8 @@ final class RecordingDayAudioSync {
         self.store = store
         self.library = library
         self.defaults = defaults
+        self.allowsRecording = allowsRecording
+        self.allowsChanges = allowsChanges
         self.api = api
         self.now = now
         self.audioDays = audioDays
@@ -566,7 +624,7 @@ final class RecordingDayAudioSync {
     /// Falls back cleanly when the hub supports staging without the remote toggle route (`404`).
     @discardableResult
     func setUploadEnabled(_ enabled: Bool) async -> Bool {
-        guard !savingUploadSetting else { return false }
+        guard allowsChanges(), !savingUploadSetting else { return false }
         let previous = uploadEnabled
         settingFailure = nil
         uploadEnabled = enabled
@@ -706,7 +764,7 @@ final class RecordingDayAudioSync {
     /// Background catch-up entry point (`RecordingDayCatchUp`): drains all eligible days and returns true when audio
     /// work remains for a later run.
     func drain() async -> Bool {
-        guard stagingSupported, uploadEnabled else { return false }
+        guard allowsRecording(), stagingSupported, uploadEnabled else { return false }
         guard !notHubPaused, !forbiddenPaused else { return false }
         let ids = await store.ids()
         guard !ids.isEmpty else { return false }
@@ -741,6 +799,7 @@ final class RecordingDayAudioSync {
         networkOverride: MeetingNetworkKind? = nil,
         constrainedOverride: Bool? = nil
     ) -> Bool {
+        guard allowsRecording() else { return false }
         if wifiOnly, (constrainedOverride ?? constrained()) {
             return false
         }
@@ -750,6 +809,10 @@ final class RecordingDayAudioSync {
             tunnel: tunnel(),
             meteredUntil: meteredUntil()
         )
+    }
+
+    func suspendUploads() {
+        cancelInFlightTransfer()
     }
 
     private func cancelInFlightTransfer() {
@@ -901,15 +964,20 @@ final class RecordingDayAudioSync {
 
     // MARK: One day
 
+    private func withinRetention(_ record: RecordingDayRecord) -> Bool {
+        let at = now(), days = audioDays()
+        guard !RecordingDayRetention.isExpired(start: record.startedAt, now: at, days: days),
+              let hard = record.hardAudioDeadline(audioDays: days), at < hard else { return false }
+        guard let soft = record.audioDeadline(audioDays: days) else { return true }
+        return at < soft.addingTimeInterval(RecordingDayRetention.audioUploadGrace)
+    }
+
     private func visit(_ id: UUID) async -> Outcome {
         guard stagingSupported, uploadEnabled, !notHubPaused, !forbiddenPaused else { return .blocked }
         guard mayUpload() else { return .waitingForWiFi }
         guard let client = api(), !client.config.isDemo else { return .blocked }
         guard let initial = await store.record(id) else { return .done }
-        let days = audioDays()
-        if days > 0, initial.startedAt < now().addingTimeInterval(-Double(days) * RecordingDayRecord.secondsPerDay) {
-            return .done
-        }
+        guard withinRetention(initial) else { return .done }
 
         inFlightDayIDs.insert(id)
         uploading = id
@@ -925,6 +993,7 @@ final class RecordingDayAudioSync {
             guard stagingSupported, uploadEnabled, !notHubPaused, !forbiddenPaused else { return .blocked }
             guard mayUpload() else { return .waitingForWiFi }
             guard let record = await store.record(id) else { return .done }
+            guard withinRetention(record) else { return .done }
             let skippedBad = unrecoverableSeqs[id] ?? []
             let plans = RecordingDayAudioPlan.partPlans(for: record)
 
@@ -1041,7 +1110,7 @@ final class RecordingDayAudioSync {
         }
 
         if !outOfBoundsSeqs.isEmpty {
-            await markUploaded(id: id, partNumber: part.part, seqs: outOfBoundsSeqs, startedAt: nil)
+            await markUploaded(id: id, partNumber: part.part, hubID: part.hubID, seqs: outOfBoundsSeqs, startedAt: nil)
         }
 
         guard !pieces.isEmpty else {
@@ -1052,13 +1121,17 @@ final class RecordingDayAudioSync {
         let batches = await Task.detached(priority: .utility) {
             RecordingDayAudioDecoder.packBatches(capturedPieces)
         }.value
-        guard !batches.isEmpty else { return .progressed }
+        guard !batches.isEmpty else { return .stop(.failed) }
 
         let uploadPath = Self.audioPath(part.hubID)
-        var latestHeldSpans: [RecordingDayAudioDecoder.SampleSpan]?
-        var sentWithoutHeldSeqs: Set<Int> = []
+        let whole = Set(slices.lazy.filter { $0.trimStartSeconds == nil && $0.trimEndSeconds == nil }.map(\.seq))
+        var confirmedSeqs: Set<Int> = []
+        // The part's staging deadline from the latest answer that carried one (newer hubs), kept with the confirmed
+        // chunks so the parts closest to it go first (`RecordingDayAudioPlan.partPlans`).
+        var latestUntil: Date?
 
         for batch in batches {
+            if batch.seqs.allSatisfy(confirmedSeqs.contains) { continue }
             guard !Task.isCancelled, mayWork else { return .stop(.cancelled) }
             guard mayUpload() else { return .stop(.waitingForWiFi) }
 
@@ -1069,9 +1142,12 @@ final class RecordingDayAudioSync {
                   freshPart.startedAt == part.startedAt else {
                 return .progressed
             }
+            guard stagingSupported, uploadEnabled, !notHubPaused, !forbiddenPaused else { return .stop(.blocked) }
+            guard mayUpload() else { return .stop(.waitingForWiFi) }
+            guard withinRetention(fresh) else { return .stop(.done) }
             let allIntact = batch.seqs.allSatisfy { seq in
                 guard let c = fresh.chunks[seq] else { return false }
-                return !c.isErasedOrLost && c.hasAudio
+                return RecordingDayAudioPlan.isEligible(c) && c.wholeAudioHubID == nil
             }
             guard allIntact else {
                 // Concurrent erasure happened during decoding: discard buffer without sending and re-plan.
@@ -1092,38 +1168,43 @@ final class RecordingDayAudioSync {
                     )
                 }
             } catch {
-                return await handleUploadError(error, id: id, partNumber: part.part, seqs: batch.seqs)
+                return await handleUploadError(error, id: id, partNumber: part.part, hubID: part.hubID, seqs: batch.seqs)
             }
 
-            if let answer = try? JSONDecoder().decode(RecordingDayAudioPutAnswer.self, from: data),
-               let held = answer.held {
-                latestHeldSpans = RecordingDayAudioDecoder.sampleSpans(fromHeldSeconds: held)
+            let answer = try? JSONDecoder().decode(RecordingDayAudioPutAnswer.self, from: data)
+            if let until = answer?.audioUntil.flatMap({ RecordingDayAudioDeadline.parse($0) }) {
+                latestUntil = until
+            }
+
+            // Reconcile confirmed chunks against server `held` spans (covering both current pieces and any earlier pending
+            // slices already held by the hub after a lost response or restart).
+            let previous = confirmedSeqs
+            if let held = answer?.held {
+                let spans = RecordingDayAudioDecoder.sampleSpans(fromHeldSeconds: held)
+                for (seq, span) in pieceSpansBySeq {
+                    if RecordingDayAudioDecoder.isCovered(fromSample: span.start, sampleCount: Int(span.count), by: spans) {
+                        confirmedSeqs.insert(seq)
+                    }
+                }
+                for slice in slices where pieceSpansBySeq[slice.seq] == nil {
+                    if let expected = slice.expectedRange,
+                       RecordingDayAudioDecoder.isCovered(fromSample: expected.fromSample, sampleCount: expected.sampleCount, by: spans) {
+                        confirmedSeqs.insert(slice.seq)
+                    }
+                }
             } else {
-                sentWithoutHeldSeqs.formUnion(batch.seqs)
-            }
-        }
-
-        // Reconcile confirmed chunks against server `held` spans (covering both current pieces and any earlier pending
-        // slices already held by the hub after a lost response or restart).
-        var confirmedSeqs: Set<Int> = []
-        if let heldSpans = latestHeldSpans {
-            for (seq, span) in pieceSpansBySeq {
-                if RecordingDayAudioDecoder.isCovered(fromSample: span.start, sampleCount: Int(span.count), by: heldSpans) {
-                    confirmedSeqs.insert(seq)
+                // A legacy success acknowledges only bytes sent so far. A split piece needs its final batch.
+                for seq in batch.seqs {
+                    if let span = pieceSpansBySeq[seq], span.end <= batch.endSample { confirmedSeqs.insert(seq) }
                 }
             }
-            for slice in slices where !confirmedSeqs.contains(slice.seq) {
-                if let expected = slice.expectedRange,
-                   RecordingDayAudioDecoder.isCovered(fromSample: expected.fromSample, sampleCount: expected.sampleCount, by: heldSpans) {
-                    confirmedSeqs.insert(slice.seq)
-                }
-            }
-        } else {
-            confirmedSeqs = sentWithoutHeldSeqs
+            let added = confirmedSeqs.subtracting(previous)
+            await markUploaded(id: id, partNumber: part.part, hubID: part.hubID, seqs: Array(added), startedAt: now(),
+                               until: latestUntil, whole: whole)
+            guard await store.flushSyncState(id) else { return .stop(.failed) }
         }
 
-        let uploadedAt = now()
-        await markUploaded(id: id, partNumber: part.part, seqs: Array(confirmedSeqs), startedAt: uploadedAt)
+        guard !confirmedSeqs.isEmpty else { return .stop(.failed) }
         return .progressed
     }
 
@@ -1136,13 +1217,13 @@ final class RecordingDayAudioSync {
                 try await api.post(completePath, timeout: 60)
             }
             let answer = try? JSONDecoder().decode(RecordingDayAudioCompleteAnswer.self, from: data)
-            let until = answer?.audioUntil.flatMap { RecordingDayWire.date($0) }
+            let until = answer?.audioUntil.flatMap { RecordingDayAudioDeadline.parse($0) }
             await store.update(id) { record in
                 guard let i = record.parts.firstIndex(where: { $0.part == part.part && $0.hubID == part.hubID }) else { return }
                 record.parts[i].audioSealed = true
                 if let until { record.parts[i].audioUntil = until }
             }
-            _ = await store.flush(id)
+            _ = await store.flushSyncState(id)
             return .progressed
         } catch {
             let reaction = RecordingDayAudioReaction(error)
@@ -1153,7 +1234,7 @@ final class RecordingDayAudioSync {
                     guard let i = record.parts.firstIndex(where: { $0.part == part.part && $0.hubID == part.hubID }) else { return }
                     record.parts[i].audioSealed = true
                 }
-                _ = await store.flush(id)
+                _ = await store.flushSyncState(id)
                 return .progressed
             case .noDayAudio:
                 // Hub recognizes `/audio/complete` but has no staged audio for this part (e.g. lost or pruned): never
@@ -1163,11 +1244,12 @@ final class RecordingDayAudioSync {
                     record.parts[i].audioStartedAt = nil
                     for seq in Array(record.chunks.keys) {
                         guard var uploaded = record.chunks[seq]?.audioUploadedParts else { continue }
+                        if record.chunks[seq]?.wholeAudioHubID == part.hubID { record.chunks[seq]?.wholeAudioHubID = nil }
                         uploaded.removeAll { $0 == part.part }
                         record.chunks[seq]?.audioUploadedParts = uploaded.isEmpty ? nil : uploaded
                     }
                 }
-                _ = await store.flush(id)
+                _ = await store.flushSyncState(id)
                 return .stop(.failed)
             case .closed:
                 await markPartClosed(id: id, partNumber: part.part, hubID: part.hubID)
@@ -1192,6 +1274,7 @@ final class RecordingDayAudioSync {
         _ error: Error,
         id: UUID,
         partNumber: Int,
+        hubID: UUID,
         seqs: [Int]
     ) async -> StepResult {
         let reaction = RecordingDayAudioReaction(error)
@@ -1200,7 +1283,7 @@ final class RecordingDayAudioSync {
             notHubPaused = true
             return .stop(.blocked)
         case .closed:
-            await markPartClosed(id: id, partNumber: partNumber, hubID: nil)
+            await markPartClosed(id: id, partNumber: partNumber, hubID: hubID)
             return .progressed
         case .forbidden:
             forbiddenPaused = true
@@ -1208,7 +1291,7 @@ final class RecordingDayAudioSync {
         case .notFound, .noDayAudio, .unsupported:
             return .stop(.done)
         case .audioFull:
-            await markUploaded(id: id, partNumber: partNumber, seqs: seqs, startedAt: nil)
+            await markUploaded(id: id, partNumber: partNumber, hubID: hubID, seqs: seqs, startedAt: nil)
             return .progressed
         case .cancelled:
             return .stop(.cancelled)
@@ -1217,8 +1300,12 @@ final class RecordingDayAudioSync {
         }
     }
 
-    private func markUploaded(id: UUID, partNumber: Int, seqs: [Int], startedAt: Date?) async {
-        guard !seqs.isEmpty || startedAt != nil else { return }
+    /// Persists a hub-supplied staging deadline as soon as its `PUT` succeeds so cancellation, failure, or background
+    /// time expiry on a later batch never loses the part's priority on the next pass.
+    /// Save ownership in the same checkpoint so the next pass also skips the acknowledged samples.
+    private func markUploaded(id: UUID, partNumber: Int, hubID: UUID, seqs: [Int], startedAt: Date?,
+                              until: Date? = nil, whole: Set<Int> = []) async {
+        guard !seqs.isEmpty || startedAt != nil || until != nil else { return }
         await store.update(id) { record in
             for seq in seqs {
                 guard var chunk = record.chunks[seq] else { continue }
@@ -1227,25 +1314,27 @@ final class RecordingDayAudioSync {
                     parts.append(partNumber)
                     parts.sort()
                     chunk.audioUploadedParts = parts
+                    if whole.contains(seq) { chunk.wholeAudioHubID = hubID }
                     record.chunks[seq] = chunk
                 }
             }
-            if let startedAt, let i = record.parts.firstIndex(where: { $0.part == partNumber }) {
+            if let startedAt, let i = record.parts.firstIndex(where: { $0.part == partNumber && $0.hubID == hubID }) {
                 if record.parts[i].audioStartedAt == nil {
                     record.parts[i].audioStartedAt = startedAt
                 }
             }
+            if let until, let i = record.parts.firstIndex(where: { $0.part == partNumber && $0.hubID == hubID }) {
+                record.parts[i].audioUntil = until
+            }
         }
     }
 
-    private func markPartClosed(id: UUID, partNumber: Int, hubID: UUID?) async {
+    private func markPartClosed(id: UUID, partNumber: Int, hubID: UUID) async {
         await store.update(id) { record in
-            guard let i = record.parts.firstIndex(where: {
-                $0.part == partNumber && (hubID == nil || $0.hubID == hubID)
-            }) else { return }
+            guard let i = record.parts.firstIndex(where: { $0.part == partNumber && $0.hubID == hubID }) else { return }
             record.parts[i].audioClosed = true
         }
-        _ = await store.flush(id)
+        _ = await store.flushSyncState(id)
     }
 
     /// Runs one network request inside a cancellable detached task tracked by `cancelActiveTransfer`, so network

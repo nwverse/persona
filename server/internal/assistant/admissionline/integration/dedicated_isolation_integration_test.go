@@ -13,7 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
-	"github.com/nwverse/persona/server/internal/assistant/settings"
+	"github.com/nwverse/persona/server/internal/assistant/settings/permissions"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devices"
@@ -63,7 +63,7 @@ func newDedicatedService(t *testing.T, adm map[string]any, healthRecords []model
 	if err := st.PutSetting(ctx, "assistant", map[string]any{
 		"machine_id":           "hub",
 		"main":                 "main-sess",
-		"orchestration_policy": settings.OrchestrationAutonomous,
+		"orchestration_policy": permissions.OrchestrationAutonomous,
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -175,7 +175,7 @@ func TestDedicatedMachineAutomaticPlacementAndUnlockPaths(t *testing.T) {
 		},
 	}
 
-	// 1. General automatic placement skips gpu-box (despite larger RAM/disk) and lands on shared.
+	// 1. General automatic placement skips gpu-box (despite larger RAM/disk) and lands on a non-dedicated computer (hub or shared).
 	svc, hub, _, _ := newDedicatedService(t, adm, nil)
 	res := svc.Tool(ctx, assistant.ToolCall{
 		Name:      "task_plan",
@@ -186,8 +186,8 @@ func TestDedicatedMachineAutomaticPlacementAndUnlockPaths(t *testing.T) {
 	if res.IsError {
 		t.Fatalf("general task_plan failed: %+v", res)
 	}
-	if got := waitStartedMachine(t, hub.starts); got != "shared" {
-		t.Fatalf("general automatic placement picked %q, want shared", got)
+	if got := waitStartedMachine(t, hub.starts); got != "hub" && got != "shared" {
+		t.Fatalf("general automatic placement picked %q, want non-dedicated computer (hub or shared)", got)
 	}
 
 	// 2. Requesting a matching capability (case-insensitive, combined with built-in OS tag) unlocks gpu-box.

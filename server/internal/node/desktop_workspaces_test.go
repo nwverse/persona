@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	claudedesktop "github.com/nwverse/persona/server/internal/node/agentexec/claude/desktop"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/appdb"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -39,9 +41,9 @@ func TestDesktopWorkspacesWithoutTerminalOrSessions(t *testing.T) {
 	}
 	desktopCatalogJSON(t, filepath.Join(home, ".codex", ".codex-global-state.json"), map[string]any{
 		"local-projects": map[string]codexAppProject{
-			"first": newCodexAppProject("Renamed project", []string{root}),
-			"multi": newCodexAppProject("Two directories", []string{other, root, other}),
-			"empty": newCodexAppProject("No directory yet", nil),
+			"first": appdb.NewCodexAppProject("Renamed project", []string{root}),
+			"multi": appdb.NewCodexAppProject("Two directories", []string{other, root, other}),
+			"empty": appdb.NewCodexAppProject("No directory yet", nil),
 		},
 		"project-order": []string{"empty", "first", "multi"},
 	})
@@ -70,7 +72,7 @@ func TestDesktopWorkspacesKeepRuntimeCatalog(t *testing.T) {
 	}
 	dir := resolved(t, t.TempDir())
 	desktopCatalogJSON(t, filepath.Join(n.codexHome(), ".codex-global-state.json"), map[string]any{
-		"local-projects": map[string]codexAppProject{"desktop": newCodexAppProject("Desktop project", []string{dir})},
+		"local-projects": map[string]codexAppProject{"desktop": appdb.NewCodexAppProject("Desktop project", []string{dir})},
 	})
 	if got := catalog(t, n); len(got) != 1 {
 		t.Fatalf("desktop catalog while the runtime is away: %+v", got)
@@ -117,7 +119,7 @@ func TestDesktopWorkspacesRespectScopeAndBlockedDirectories(t *testing.T) {
 	home := t.TempDir()
 	root := filepath.Join(home, "private")
 	desktopCatalogJSON(t, filepath.Join(home, ".codex", ".codex-global-state.json"), map[string]any{
-		"local-projects": map[string]codexAppProject{"p": newCodexAppProject("Project", []string{root})},
+		"local-projects": map[string]codexAppProject{"p": appdb.NewCodexAppProject("Project", []string{root})},
 	})
 	n := &Node{home: home, sessionScope: &nodeSessionScope{dir: root}}
 	if projects, sources, errs := n.desktopWorkspaces(); len(projects) != 0 || sources != 0 || len(errs) != 0 {
@@ -153,7 +155,7 @@ func TestClaudeDesktopCatalogAndRowsShareOriginalProject(t *testing.T) {
 		`{"type":"custom-title","customTitle":"Transcript title"}`,
 		`{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"Ready"}]}}`)
 
-	index := readClaudeDesktopIndex(home)
+	index := claudedesktop.ReadIndex(home)
 	projects, sources, errs := n.desktopWorkspaces()
 	if sources != 1 || len(projects) != 1 || len(errs) != 0 {
 		t.Fatalf("Claude catalog = %+v, %d, %+v", projects, sources, errs)
@@ -168,7 +170,7 @@ func TestClaudeDesktopCatalogAndRowsShareOriginalProject(t *testing.T) {
 		t.Fatalf("offline desktop identity = %+v", offline)
 	}
 	n.state.put(sidA, sessionState{Launcher: "claude", Cwd: running})
-	liveRows := n.claudeSessions([]claudeProc{{SessionID: sidA, Kind: "interactive", Entrypoint: "claude-desktop", Cwd: running, Status: "busy"}}, nil, nil)
+	liveRows := n.claudeSessions([]claudeProc{{SessionID: sidA, Kind: "interactive", Entrypoint: "claude-desktop", Cwd: running, Status: "busy"}}, nil, nil, nil, nil)
 	if len(liveRows) != 1 {
 		t.Fatalf("live desktop rows = %+v", liveRows)
 	}
@@ -199,7 +201,7 @@ func TestClaudeDesktopProjectRootUsesGitSharedDirectory(t *testing.T) {
 	run("init")
 	run("-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "--allow-empty", "-m", "Initial")
 	run("worktree", "add", "--detach", linked)
-	index := claudeDesktopIndex{About: map[string]claudeDesktopAbout{sidA: {Cwd: linked}}}
+	index := claudedesktop.ClaudeDesktopIndex{About: map[string]claudedesktop.ClaudeDesktopAbout{sidA: {Cwd: linked}}}
 	n := &Node{home: home}
 	s := proto.Session{SessionID: sidA, Agent: "claude", Cwd: linked}
 	n.decorateClaudeDesktop(&s, index, map[string]string{})
@@ -215,11 +217,11 @@ func TestClaudeDesktopDirectoryProjectsExcludeHomeAndAncestors(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, desktop := useDesktopDirs(t)
-	index := claudeDesktopIndex{About: map[string]claudeDesktopAbout{}}
+	index := claudedesktop.ClaudeDesktopIndex{About: map[string]claudedesktop.ClaudeDesktopAbout{}}
 	n := &Node{home: home}
 	for _, cwd := range []string{home, filepath.Dir(home), root} {
 		id := newUUID()
-		index.About[id] = claudeDesktopAbout{Cwd: cwd}
+		index.About[id] = claudedesktop.ClaudeDesktopAbout{Cwd: cwd}
 		desktopCatalogJSON(t, filepath.Join(desktop, "claude-code-sessions", "account", "org", "local_"+id+".json"),
 			map[string]any{"cliSessionId": id, "cwd": cwd})
 		s := proto.Session{SessionID: id, Agent: "claude", Cwd: cwd}
@@ -240,10 +242,10 @@ func TestClaudeDesktopDirectoryProjectsExcludeHomeAndAncestors(t *testing.T) {
 
 func TestClaudeDesktopDecorationPreservesOwnedSpaces(t *testing.T) {
 	home := physicalTempDir(t)
-	environment := claudeDesktopEnvironmentID("profile", "account", "saved")
-	index := claudeDesktopIndex{
-		About:        map[string]claudeDesktopAbout{sidA: {Cwd: home, Environment: environment}},
-		Environments: map[string]claudeDesktopEnvironment{environment: {Name: "Saved environment", Cwd: home}},
+	environment := claudedesktop.EnvironmentID("profile", "account", "saved")
+	index := claudedesktop.ClaudeDesktopIndex{
+		About:        map[string]claudedesktop.ClaudeDesktopAbout{sidA: {Cwd: home, Environment: environment}},
+		Environments: map[string]claudedesktop.ClaudeDesktopEnvironment{environment: {Name: "Saved environment", Cwd: home}},
 	}
 	n := &Node{home: home}
 	for _, row := range []proto.Session{

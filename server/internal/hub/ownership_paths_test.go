@@ -86,6 +86,12 @@ func TestExecutionChecksGoToTheMachinesManager(t *testing.T) {
 		Default: assistantwire.AssistantID, DefaultMachine: "ma", Other: "m-0b0b0b", OtherMachine: "mb"})
 }
 
+func TestExtensionAPIMethodPathDelegation(t *testing.T) {
+	h, receipts, _ := newReceiptHub(t)
+	routeownertest.MethodPathChecks(t, routeownertest.MethodPathFixture{Token: h.cfg.Token,
+		ExtensionAPIs: h.extensionAPIs, Report: h.keepExtReport, Store: receipts})
+}
+
 // notify.request is only about the caller's own: a card's push for a pending card it reported (the hub pushes its own
 // copy: what the request claims of the card is not used), a turn's push for a session of its own. The extensions'
 // agent.needs_you and agent.finished go to that manager only.
@@ -124,12 +130,8 @@ func TestAPushOnlyAboutItsOwn(t *testing.T) {
 		t.Fatalf("B's push of its own session: %v", err)
 	}
 	// A: its own card and its own session's turn.
-	if err := push(a, assistantwire.Notification{ID: "n8", Kind: assistantwire.NotifyInput, Interaction: &proto.Interaction{ID: "ix_a"}}); err != nil {
-		t.Fatal(err)
-	}
-	if err := push(a, assistantwire.Notification{ID: "n9", Kind: assistantwire.NotifyDone, DeviceID: "ma", SessionID: "s3", Title: "A's title"}); err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, push(a, assistantwire.Notification{ID: "n8", Kind: assistantwire.NotifyInput, Interaction: &proto.Interaction{ID: "ix_a"}}))
+	requireNoError(t, push(a, assistantwire.Notification{ID: "n9", Kind: assistantwire.NotifyDone, DeviceID: "ma", SessionID: "s3", Title: "A's title"}))
 	eventually(t, 5*time.Second, "the extensions' events", func() bool {
 		return strings.Contains(aHeard(), "A's title") && strings.Contains(bHeard(), "B's title")
 	})
@@ -287,9 +289,7 @@ func TestAppCallOnlyOnItsOwn(t *testing.T) {
 	var list struct {
 		Settings []assistantwire.Setting `json:"settings"`
 	}
-	if err := b.call(t, assistantwire.MethodApp, assistantwire.AppCall{AppID: assistantwire.AppSettings, Method: assistantwire.SettingsList}, &list); err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, b.call(t, assistantwire.MethodApp, assistantwire.AppCall{AppID: assistantwire.AppSettings, Method: assistantwire.SettingsList}, &list))
 	if !slices.ContainsFunc(list.Settings, func(s assistantwire.Setting) bool { return s.Title == "B's mail" }) ||
 		slices.ContainsFunc(list.Settings, func(s assistantwire.Setting) bool { return s.Title == "A's mail" }) {
 		t.Fatalf("B's settings list: %+v", list.Settings)
@@ -391,9 +391,7 @@ func TestOwnershipRacesAndLeftovers(t *testing.T) {
 		t.Fatal("A's request_end did not end its request")
 	}
 
-	h.devices.mu.Lock()
-	h.devices.assign["gone"] = "m-0b0b0b"
-	h.devices.mu.Unlock()
+	_ = h.devices.owners.Transfer(context.Background(), nil, "gone", "m-0b0b0b", "")
 	if o := h.machineOwner("gone"); o != devicesOwner {
 		t.Fatalf("a machine hub.json no longer has is %s's", o)
 	}
@@ -469,7 +467,7 @@ func TestEachManagersHelloPlacesItOnItsOwnMachines(t *testing.T) {
 }
 
 // ownsRef and every path gated by it must still reject the built-in manager referencing another manager's
-// kept-machine session or conversation (with an empty machine_id) even when hub.json has no d.assign entries.
+// kept-machine session or conversation (with an empty machine_id) even when hub.json has no explicit owners.
 func TestOwnsRefRejectsOtherManagersKeptMachineAndConversationWithoutAssign(t *testing.T) {
 	h := newTestHub(t)
 	h.bus.idents = &memIdents{}
@@ -490,24 +488,22 @@ func TestOwnsRefRejectsOtherManagersKeptMachineAndConversationWithoutAssign(t *t
 	h.takeFleetSessions(assistantwire.FleetSessions{MachineID: "mb", Sessions: []proto.Session{{MachineID: "mb", SessionID: "b1", Title: "B's work"}}})
 
 	// Register a conversation owned by B on its kept machine mb (not listed in mb.sessions) so both the
-	// conversation lookup and the machine-session scan are exercised with len(d.assign) == 0.
+	// conversation lookup and the machine-session scan are exercised with no explicit owners.
 	bState := h.assistantOf("m-0b0b0b")
 	bState.mu.Lock()
 	bState.sessions = map[string]assistantwire.SessionView{"conv-b": {MachineID: "mb"}}
 	bState.mu.Unlock()
 
-	h.devices.mu.Lock()
-	assignLen := len(h.devices.assign)
-	h.devices.mu.Unlock()
+	assignLen := len(h.devices.owners.MachineIDs())
 	if assignLen != 0 {
-		t.Fatalf("expected empty d.assign, got %d entries", assignLen)
+		t.Fatalf("expected empty owners book, got %d entries", assignLen)
 	}
 
 	if h.ownsRef(devicesOwner, "", "b1") {
-		t.Fatal("ownsRef allowed built-in manager to reference another manager's kept-machine session without d.assign")
+		t.Fatal("ownsRef allowed built-in manager to reference another manager's kept-machine session without owners")
 	}
 	if h.ownsRef(devicesOwner, "", "conv-b") {
-		t.Fatal("ownsRef allowed built-in manager to reference another manager's conversation without d.assign")
+		t.Fatal("ownsRef allowed built-in manager to reference another manager's conversation without owners")
 	}
 	if h.cardAllowed(devicesOwner, proto.Interaction{ID: "ix_forged", SessionID: "b1", Kind: proto.IxPermission}) {
 		t.Fatal("cardAllowed accepted a built-in manager card naming another manager's kept-machine session")

@@ -136,6 +136,8 @@ export interface TasksKernelItemSummary {
   readonly project?: string;
   readonly effective_direction_id?: string;
   readonly effective_direction_name?: string;
+  readonly origin?: string;
+  readonly supervisor?: string;
   readonly ask_pending?: boolean;
   readonly quiet?: boolean;
   readonly priority?: TasksKernelPriority;
@@ -233,7 +235,28 @@ export interface TasksKernelLinkItem {
 export interface TasksKernelAskOption {
   readonly label: string;
   readonly leads_to: string;
+  readonly drops_findings?: string[];
+  readonly finding_drop_notice?: string;
   readonly execution_permission?: Record<string, Object>;
+}
+
+export function taskOptionEffect(option: TasksKernelAskOption): string {
+  const notice = option.finding_drop_notice;
+  if (!option.drops_findings?.length || !notice) return option.leads_to;
+  if (option.leads_to === notice) return ''; // The parser trims an empty effect's trailing newline.
+  const prefix = notice + '\n';
+  return option.leads_to.startsWith(prefix) ? option.leads_to.slice(prefix.length) : option.leads_to;
+}
+
+export function taskStructuredQuestion(ask: TasksKernelAskInfo): string {
+  let text = ask.question;
+  for (let i = ask.options.length - 1; i >= 0; i--) {
+    const opt = ask.options[i];
+    if (!opt.drops_findings?.length || !opt.finding_drop_notice) continue;
+    const suffix = '\n\n' + opt.finding_drop_notice;
+    if (text.endsWith(suffix)) text = text.slice(0, -suffix.length);
+  }
+  return text || ask.verdict || ask.summary;
 }
 
 export interface TasksKernelAskInfo {
@@ -314,6 +337,8 @@ export interface TasksKernelDetailRecord {
   readonly project?: string;
   readonly effective_direction_id?: string;
   readonly effective_direction_name?: string;
+  readonly origin?: string;
+  readonly supervisor?: string;
   readonly ask_pending?: boolean;
   readonly priority?: TasksKernelPriority;
   readonly rawPriority?: string;
@@ -449,6 +474,28 @@ export function resolveTasksCapability(input: TasksKernelCapabilityInput): Tasks
     ? input.features?.includes(CAPABILITY_TASKS_CONTRACTS) === true
     : online.length > 0 && online.every((m: TasksKernelManagerEntry) => m.tasks_contracts_v1 === true);
   return { canRead, canWrite: false };
+}
+
+/**
+ * Whether the target's Task contract cannot be proven from the hello features or roster.
+ * A missing roster entry, an offline/unknown peer, or capabilities not yet received are
+ * unknown, not proof of an old server: writes must try the canonical /tasks route first and
+ * let the strict pre-handler absence retry the legacy twin. An online entry that explicitly
+ * omits the contract is a known older server and keeps the direct legacy prefix.
+ */
+export function tasksCapabilityUnknown(input: TasksKernelCapabilityInput): boolean {
+  const roster = input.roster || [];
+  const defaultMgr = (input.defaultManager || '').trim();
+  const target = (input.targetManager || defaultMgr).trim();
+  if (!target) return false;
+  const entry = roster.find((m: TasksKernelManagerEntry): boolean => m.id === target);
+  if (entry) {
+    // An offline/unknown-state peer cannot be proven old; an online entry's contract flag is authoritative.
+    return entry.online !== true;
+  }
+  // A missing declaration for a non-default target is unknown. The default manager is governed
+  // by the hub hello features already folded into the source, so keep its direct legacy path.
+  return target !== defaultMgr;
 }
 
 export function isTaskNotFound(status: number, code: string = ''): boolean {
@@ -640,6 +687,80 @@ export function buildCoreTaskPipelineRequest(todoId: string, manager?: string): 
     path: rolePipelinePath(todoId),
     method: 'GET',
     headers: buildTasksManagerHeaders(manager)
+  };
+}
+
+export function buildCoreTaskPipelineRecoverRequest(
+  todoId: string,
+  manager: string | undefined,
+  action: string,
+  expectedRevision?: number,
+  idempotencyKey?: string,
+  note?: string
+): TasksKernelHttpRequest {
+  const body: Record<string, Object> = {};
+  body['action'] = action;
+  if (expectedRevision !== undefined && Number.isFinite(expectedRevision)) {
+    body['expected_revision'] = Math.trunc(expectedRevision);
+  }
+  if (idempotencyKey && idempotencyKey.trim()) body['idempotency_key'] = idempotencyKey.trim();
+  if (note && note.trim()) body['note'] = note.trim();
+  return {
+    path: rolePipelinePath(todoId) + '/recover',
+    method: 'POST',
+    headers: buildTasksManagerHeaders(manager),
+    body
+  };
+}
+
+export function buildCoreTaskPipelineCancelRequest(
+  todoId: string,
+  manager: string | undefined,
+  expectedRevision?: number,
+  idempotencyKey?: string
+): TasksKernelHttpRequest {
+  const body: Record<string, Object> = {};
+  if (expectedRevision !== undefined && Number.isFinite(expectedRevision)) {
+    body['expected_revision'] = Math.trunc(expectedRevision);
+  }
+  if (idempotencyKey && idempotencyKey.trim()) body['idempotency_key'] = idempotencyKey.trim();
+  return {
+    path: rolePipelinePath(todoId) + '/cancel',
+    method: 'POST',
+    headers: buildTasksManagerHeaders(manager),
+    body
+  };
+}
+
+export function buildCoreTaskPipelineHotSwapRequest(
+  todoId: string,
+  manager: string | undefined,
+  role: string,
+  reason?: string,
+  expectedRevision?: number,
+  idempotencyKey?: string
+): TasksKernelHttpRequest {
+  const body: Record<string, Object> = {};
+  body['role'] = role;
+  if (reason && reason.trim()) body['reason'] = reason.trim();
+  if (expectedRevision !== undefined && Number.isFinite(expectedRevision)) {
+    body['expected_revision'] = Math.trunc(expectedRevision);
+  }
+  if (idempotencyKey && idempotencyKey.trim()) body['idempotency_key'] = idempotencyKey.trim();
+  return {
+    path: rolePipelinePath(todoId) + '/hot-swap',
+    method: 'POST',
+    headers: buildTasksManagerHeaders(manager),
+    body
+  };
+}
+
+export function buildCoreTaskPipelineResumeRequest(todoId: string, manager?: string): TasksKernelHttpRequest {
+  return {
+    path: rolePipelinePath(todoId) + '/resume',
+    method: 'POST',
+    headers: buildTasksManagerHeaders(manager),
+    body: {}
   };
 }
 
@@ -888,6 +1009,8 @@ export function parseCoreTaskSummary(raw: Object | undefined): TasksKernelItemSu
     project: nullableTrimmedString(obj, 'project') || undefined,
     effective_direction_id: nullableTrimmedString(obj, 'effective_direction_id') || undefined,
     effective_direction_name: nullableTrimmedString(obj, 'effective_direction_name') || undefined,
+    origin: nullableTrimmedString(obj, 'origin') || undefined,
+    supervisor: nullableTrimmedString(obj, 'supervisor') || undefined,
     ask_pending: obj['ask_pending'] === true ? true : (obj['ask_pending'] === false ? false : undefined),
     quiet: obj['quiet'] === true ? true : (obj['quiet'] === false ? false : undefined),
     priority: prio.priority,
@@ -962,6 +1085,8 @@ export function applyTaskWrittenToSummary(
     project: written.project !== undefined ? (written.project || undefined) : row.project,
     effective_direction_id: row.effective_direction_id,
     effective_direction_name: row.effective_direction_name,
+    origin: row.origin,
+    supervisor: row.supervisor,
     ask_pending: row.ask_pending,
     quiet: written.quiet !== undefined ? written.quiet : row.quiet,
     priority: written.priority !== undefined ? written.priority : (written.rawPriority !== undefined ? undefined : row.priority),
@@ -1009,9 +1134,12 @@ export function parseCoreTasksListResponse(
 }
 
 export function parseCoreTaskDetailResponse(
-  raw: Record<string, Object> | undefined
+  raw: Record<string, Object> | undefined,
+  requestManager: string = ''
 ): TasksKernelDetailResponse | undefined {
-  const taskObj = asObj(raw ? raw['task'] : undefined);
+  // Canonical Core detail answers {task}; the strict N-1 /tasks/{id} absence retry answers the wide
+  // legacy {todo} envelope (#38498 MA P2 #7). Decode both so the kernel detail view keeps working on N-1 Hubs.
+  const taskObj = asObj(raw ? raw['task'] : undefined) || asObj(raw ? raw['todo'] : undefined);
   if (!taskObj) return undefined;
   const id = asStr(taskObj, 'id').trim();
   if (!id) return undefined;
@@ -1046,7 +1174,10 @@ export function parseCoreTaskDetailResponse(
     const label = asStr(optObj, 'label').trim();
     if (label) {
       const execRaw = asObj(optObj?.['execution_permission']);
+      const ids = optObj?.['drops_findings'];
       askOptions.push({
+        drops_findings: Array.isArray(ids) ? (ids as string[]).filter((id: string) => typeof id === 'string' && id.length > 0) : undefined,
+        finding_drop_notice: asStr(optObj, 'finding_drop_notice') || undefined,
         label,
         leads_to: asStr(optObj, 'leads_to').trim(),
         execution_permission: execRaw ? execRaw : undefined
@@ -1225,7 +1356,7 @@ export function parseCoreTaskDetailResponse(
   return {
     task: {
       id,
-      manager: asStr(taskObj, 'manager').trim(),
+      manager: asStr(taskObj, 'manager').trim() || requestManager,
       title: asStr(taskObj, 'title'),
       notes: asStr(taskObj, 'notes'),
       phase: detailPhase,
@@ -1238,6 +1369,8 @@ export function parseCoreTaskDetailResponse(
       project: nullableTrimmedString(taskObj, 'project') || undefined,
       effective_direction_id: nullableTrimmedString(taskObj, 'effective_direction_id') || undefined,
       effective_direction_name: nullableTrimmedString(taskObj, 'effective_direction_name') || undefined,
+      origin: nullableTrimmedString(taskObj, 'origin') || undefined,
+      supervisor: nullableTrimmedString(taskObj, 'supervisor') || undefined,
       ask_pending: taskObj['ask_pending'] === true ? true : (taskObj['ask_pending'] === false ? false : undefined),
       priority: detailPrio.priority,
       rawPriority: detailPrio.rawPriority,
@@ -1276,7 +1409,7 @@ export function matchesCoreTaskFilter(
 ): boolean {
   const terminal = isTerminalCoreTaskPhase(task.phase);
   if (filter === 'active' && terminal) return false;
-  if (filter === 'needs_you' && task.phase !== 'needs_you') return false;
+  if (filter === 'needs_you' && task.phase !== 'needs_you' && task.phase !== 'pending_review') return false;
   if (filter === 'closed' && !terminal) return false;
 
   const q = query.trim().toLocaleLowerCase();
@@ -1327,13 +1460,13 @@ export function shouldContinueCoreTaskPaging(opts: {
   nextCursor?: string;
 }): boolean {
   if (!opts.nextCursor || !opts.nextCursor.trim()) return false;
-  if (opts.filter === 'active') {
-    return opts.tasks.filter((t: TasksKernelItemSummary) => !isTerminalCoreTaskPhase(t.phase)).length < opts.counts.open;
-  }
+  const matched = filterCoreTaskSummaries(opts.tasks, opts.filter).length;
+  // Only mixed pages prove the manager ignored the filter. Otherwise trust its cursor, even on an empty page.
+  if (matched === opts.tasks.length) return true;
   if (opts.filter === 'needs_you') {
-    return opts.tasks.filter((t: TasksKernelItemSummary) => t.phase === 'needs_you').length < opts.counts.needs_you;
+    return filterCoreTaskSummaries(opts.tasks, 'active').length < opts.counts.open;
   }
-  return opts.tasks.filter((t: TasksKernelItemSummary) => isTerminalCoreTaskPhase(t.phase)).length < opts.counts.closed;
+  return matched < (opts.filter === 'active' ? opts.counts.open : opts.counts.closed);
 }
 
 // ── Inbox linked-task progress projection, follow targets & TaskInboxRoutes (#23350 Stage 1/2/3) ──

@@ -7,12 +7,12 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
-	"reflect"
 	"slices"
 	"strings"
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/assistantskills"
+	"github.com/nwverse/persona/server/internal/node/localext/program"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -24,8 +24,8 @@ func withClaudeVersion(t *testing.T, v string) {
 	t.Cleanup(func() { claudeVersionOf = func(context.Context) string { return "" } })
 }
 
-// The node writes each set of hooks twice: in its settings file and as a plugin, the same hooks in both. The Agents'
-// MessageDisplay is a plugin of its own (TestLiveRepliesPlugin).
+// The node writes settings files in shell form and hooks plugins in native command+args form with matching events,
+// matchers and timeouts. The Agents' MessageDisplay is a plugin of its own (TestLiveRepliesPlugin).
 func TestHooksPluginsCarryTheSettingsHooks(t *testing.T) {
 	home := t.TempDir()
 	n := &Node{home: home, dir: mkdir(t, filepath.Join(home, ".persona")), bin: "/x/personad"}
@@ -41,9 +41,9 @@ func TestHooksPluginsCarryTheSettingsHooks(t *testing.T) {
 		}
 		v, _ := manifest["version"].(string)
 		inPlugin, _ := readSettings(t, filepath.Join(plugin, "hooks", "hooks.json"))["hooks"].(map[string]any)
-		inSettings := readSettings(t, filepath.Join(n.dir, kind+"-settings.json"))["hooks"]
-		if inPlugin == nil || !reflect.DeepEqual(inPlugin, inSettings) {
-			t.Errorf("%s: the plugin's hooks %v, the settings' %v", kind, inPlugin, inSettings)
+		inSettings, _ := readSettings(t, filepath.Join(n.dir, kind+"-settings.json"))["hooks"].(map[string]any)
+		if inPlugin == nil || len(inPlugin) != len(inSettings) {
+			t.Fatalf("%s: plugin events %d, settings %d", kind, len(inPlugin), len(inSettings))
 		}
 		raw, err := json.Marshal(inPlugin)
 		if err != nil {
@@ -58,9 +58,9 @@ func TestHooksPluginsCarryTheSettingsHooks(t *testing.T) {
 			if matcher := m.(map[string]any)["matcher"]; matcher != "Bash" && matcher != "Bash|PowerShell" {
 				continue
 			}
-			cmd, _ := m.(map[string]any)["hooks"].([]any)[0].(map[string]any)["command"].(string)
-			gated = gated || strings.Contains(cmd, " "+nodeclient.GateWordsFlag+" ")
-			all = all || !strings.Contains(cmd, " "+nodeclient.GateWordsFlag+" ")
+			h := m.(map[string]any)["hooks"].([]any)[0].(map[string]any)
+			hasGate := strings.Contains(h["command"].(string), " "+nodeclient.GateWordsFlag+" ") || slices.Contains(h["args"].([]any), any(nodeclient.GateWordsFlag))
+			gated, all = gated || hasGate, all || !hasGate
 		}
 		return all, gated
 	}
@@ -80,10 +80,26 @@ func TestClaudeStartSettings(t *testing.T) {
 	}
 	writeFile(t, filepath.Join(home, ".claude/settings.work.json"), `{"env":{"ANTHROPIC_AUTH_TOKEN":"tok","ANTHROPIC_BASE_URL":"https://gw.example.com"}}`)
 	withLauncherSettings(t, map[string]string{"work": "~/.claude/settings.work.json"})
-	n.setManaged([]proto.ManagedLauncher{{Name: "m", BaseURL: "https://managed.example.com", Model: "m1", APIKey: "k"}})
+	n.setManaged([]proto.ManagedLauncher{{Name: "m", BaseURL: "https://managed.example.com", Model: "m1", APIKey: "k"}, {Name: "mycc", Local: true, Args: []string{"--settings=~/.claude/settings.work.json"}}}) // its own --settings
 	ctx, merged := context.Background(), func(name string) string { return filepath.Join(n.dir, "launcher-settings", name) }
 	for _, kind := range []string{"claude", "assistant"} {
 		ours, plugin := filepath.Join(n.dir, kind+"-settings.json"), filepath.Join(n.dir, kind+"-hooks")
+		n.claudeV = claudeVersionCache{}
+		for _, v := range []string{"", "2.0.9"} { // unknown first: a known version is kept over ""
+			n.claudeV.set(v)
+			if s, h := n.claudeStartSettings(ctx, "claude", kind, cwd); s != ours || h != "" {
+				t.Errorf("%s claude %q: --settings %q --plugin-dir %q", kind, v, s, h)
+			}
+			if s, h := n.claudeStartSettings(ctx, "work", kind, cwd); s != merged("work-"+kind+"-settings.json") || h != "" {
+				t.Errorf("%s alias %q: --settings %q --plugin-dir %q", kind, v, s, h)
+			}
+			if s, h := n.claudeStartSettings(ctx, "m", kind, cwd); s != merged("m-"+kind+"-settings.json") || h != "" || len(hookCommands(t, readSettings(t, s), "Stop")) != 1 {
+				t.Errorf("%s managed %q: --settings %q --plugin-dir %q", kind, v, s, h)
+			}
+			if s, _ := n.claudeStartSettings(ctx, "mycc", kind, cwd); s != merged("mycc-"+kind+"-settings.json") || len(hookCommands(t, readSettings(t, s), "Stop")) != 1 || readSettings(t, s)["env"] == nil {
+				t.Errorf("%s local %q: --settings %q does not merge its own with ours", kind, v, s)
+			}
+		}
 		n.claudeV.set("2.1.318")
 		for _, launcher := range []string{"claude", "work", "a_function"} {
 			if s, h := n.claudeStartSettings(ctx, launcher, kind, cwd); s != "" || h != plugin {
@@ -101,23 +117,10 @@ func TestClaudeStartSettings(t *testing.T) {
 		if _, ok := got["hooks"]; ok {
 			t.Errorf("%s managed: hooks in --settings beside the plugin would run twice: %v", kind, got)
 		}
-		for _, v := range []string{"2.0.9", ""} {
-			n.claudeV.set(v)
-			if s, h := n.claudeStartSettings(ctx, "claude", kind, cwd); s != ours || h != "" {
-				t.Errorf("%s claude %q: --settings %q --plugin-dir %q", kind, v, s, h)
-			}
-			if s, h := n.claudeStartSettings(ctx, "work", kind, cwd); s != merged("work-"+kind+"-settings.json") || h != "" {
-				t.Errorf("%s alias %q: --settings %q --plugin-dir %q", kind, v, s, h)
-			}
-			if s, h := n.claudeStartSettings(ctx, "m", kind, cwd); s != merged("m-"+kind+"-settings.json") || h != "" || len(hookCommands(t, readSettings(t, s), "Stop")) != 1 {
-				t.Errorf("%s managed %q: --settings %q --plugin-dir %q", kind, v, s, h)
-			}
-		}
 	}
-	if err := os.RemoveAll(filepath.Join(n.dir, "claude-hooks")); err != nil {
+	if err := os.RemoveAll(filepath.Join(n.dir, "claude-hooks")); err != nil { // the version is still 2.1.318
 		t.Fatal(err)
 	}
-	n.claudeV.set("2.1.318")
 	if s, h := n.claudeStartSettings(ctx, "claude", "claude", cwd); s != filepath.Join(n.dir, "claude-settings.json") || h != "" {
 		t.Errorf("no plugin written: --settings %q --plugin-dir %q", s, h)
 	}
@@ -132,11 +135,11 @@ func TestClaudePluginWorktreeStartSettingsWithHooksPlugin(t *testing.T) {
 	n.claudeV.set("2.1.318")
 	n.setManaged([]proto.ManagedLauncher{
 		{Name: "gateway", BaseURL: "https://gateway.example.com"},
-		{Name: "gateway-plugin-worktree", BaseURL: "https://other.example.com"},
+		{Name: "gateway-plugin-worktree", BaseURL: "https://other.example.com"}, {Name: "mycc", Local: true},
 	})
 	withLauncherSettings(t, map[string]string{"work": "project-settings.json"})
 	ctx := context.Background()
-	cwd := mkdir(t, filepath.Join(n.dir, nodePluginsDir, "plugin", "worktree"))
+	cwd := mkdir(t, filepath.Join(n.dir, program.DirName, "plugin", "worktree"))
 	writeFile(t, filepath.Join(cwd, "project-settings.json"), `{"model":"custom-model"}`)
 	repo := mkdir(t, filepath.Join(home, "project"))
 	wantExcludes := pluginWorktreeHomeExcludes(t, home)
@@ -166,6 +169,7 @@ func TestClaudePluginWorktreeStartSettingsWithHooksPlugin(t *testing.T) {
 		{"gateway", "claude", true},
 		{"work", "claude", false},
 		{"a_function", "claude", false},
+		{"mycc", "claude", false}, // its script may pass --settings of its own, as a shell launcher may
 		{"claude", "assistant", false},
 		{"gateway", "assistant", true},
 	} {

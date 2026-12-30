@@ -5,12 +5,14 @@ import (
 	"errors"
 	"math"
 	"net/http"
+	"net/url"
 	"slices"
 	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/deeplink"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/kbwire"
@@ -56,14 +58,18 @@ func (s *Component) routes() {
 		}
 		return hidden, false
 	}
-	s.host.RecordingRoutes(engine)
+	s.recordingResidentRoutes(engine)
 	s.kbSelectionRoutes()
 	s.kbOrganizingRoutes()
 	s.host.TaskLessonRoutes(engine)
+	s.kbMemoryRoutes(engine)
 	s.kbRecordingRoutes(engine)
 	s.kbRecordingMediaRoutes(engine)
 	s.kbStatsRoutes(engine)
+	s.kbRecentRoutes(engine, kinds, extHide)
+	s.kbTagsRoutes(engine, kinds, extHide)
 	s.route("GET /api/v1/kb/{kind}", func(w http.ResponseWriter, r *http.Request) {
+		s.kbPressure.noteInteraction(time.Now())
 		e := engine(w, r)
 		kind := r.PathValue("kind")
 		if e == nil {
@@ -103,6 +109,15 @@ func (s *Component) routes() {
 			apierr.WriteJSON(w, map[string]any{"items": topicItems(e, list, hidden), "tags": kb.KindTags(all, 30)})
 			return
 		}
+		if kind == kb.KindEvent { // each event with its linked recordings for bidirectional calendar views
+			recs, recErr := e.ListContext(r.Context(), kb.KindRecording, "")
+			if recErr != nil && !kb.IsCanceled(recErr) {
+				recs = nil
+			}
+			recs = kb.FilterVisibleSensitive(recs, hideEntry)
+			apierr.WriteJSON(w, map[string]any{"items": eventItems(recs, list, hidden), "tags": kb.KindTags(all, 30)})
+			return
+		}
 		apierr.WriteJSON(w, map[string]any{"items": list, "tags": kb.KindTags(all, 30)})
 	})
 	// One archived Moments post (a project's related Moments): what the crawler kept, text and comments as Markdown.
@@ -119,6 +134,7 @@ func (s *Component) routes() {
 		apierr.WriteJSON(w, map[string]any{"post": p, "markdown": md})
 	})
 	s.route("GET /api/v1/kb/{kind}/{id}", func(w http.ResponseWriter, r *http.Request) {
+		s.kbPressure.noteInteraction(time.Now())
 		e := engine(w, r)
 		if e == nil {
 			return
@@ -136,7 +152,27 @@ func (s *Component) routes() {
 			return
 		}
 		kb.FilterDetail(d, hidden)
-		out := map[string]any{"detail": d}
+		var detailPayload any = d
+		if d.Kind == kb.KindProject && s.full(r) && r.Header.Get(assistantwire.ExtensionHeader) == "" {
+			if rows := projectContext(r.Context(), s.workspaces, d.ID); len(rows) > 0 {
+				detailPayload = kbwire.ProjectDetail{Detail: d, WorkspaceContext: rows}
+			}
+		}
+		if d.Kind == kb.KindRecording && s.full(r) {
+			explanations, privateAsks := e.Store.ReadPrivateLive(d.ID)
+			if len(explanations) > 0 || len(privateAsks) > 0 {
+				detailPayload = struct {
+					*kb.Detail
+					Explanations json.RawMessage `json:"explanations,omitempty"`
+					PrivateAsks  json.RawMessage `json:"private_asks,omitempty"`
+				}{
+					Detail:       d,
+					Explanations: explanations,
+					PrivateAsks:  privateAsks,
+				}
+			}
+		}
+		out := map[string]any{"detail": detailPayload}
 		if d.Kind == kb.KindRecording {
 			out["supports_expected_pinned"] = true
 		}
@@ -210,6 +246,7 @@ func (s *Component) routes() {
 	})
 	// One day of a chat's archive, for reading a found message in place.
 	s.route("GET /api/v1/kb/chats/{id}/days/{day}", func(w http.ResponseWriter, r *http.Request) {
+		s.kbPressure.noteInteraction(time.Now())
 		e := engine(w, r)
 		if e == nil {
 			return
@@ -244,7 +281,7 @@ func (s *Component) routes() {
 			apierr.Write(w, http.StatusBadRequest, err)
 			return
 		}
-		if err := kb.ValidateTimelineAckPayload(payload); err != nil {
+		if err := kb.ValidateUserUpdatePayload(payload); err != nil {
 			apierr.Write(w, http.StatusBadRequest, err)
 			return
 		}
@@ -268,7 +305,7 @@ func (s *Component) routes() {
 			apierr.WriteJSON(w, map[string]any{"id": kb.AgentPlacementID(machine, session), "projects": slugs})
 			return
 		}
-		if (u.ProjectMode != nil || u.SourceURLs != nil) && !s.full(r) {
+		if (u.ProjectMode != nil || u.SummaryPolicy != nil || u.SourceURLs != nil) && !s.full(r) {
 			apierr.Write(w, http.StatusForbidden, i18n.Err("assistant-kb_routes.source_settings_forbidden"))
 			return
 		}
@@ -278,15 +315,38 @@ func (s *Component) routes() {
 		}
 		// Anyone but the owner (an extension's token): a merge or unmerge it makes waits for the rewrite cooldown.
 		u.NotOwner = !s.full(r)
+		projectCreate := r.PathValue("kind") == kb.KindProject && u.Create != nil && *u.Create
 		ignored := kb.UserUnsupported(r.PathValue("kind"), u) // not applied: said, not dropped silently
 		var undo *kb.UserUpdate
-		if r.PathValue("kind") == kb.KindProject {
+		if r.PathValue("kind") == kb.KindProject && !projectCreate {
 			undo = e.TreeUndo(r.PathValue("id"), u)
 		}
 		id, err := e.ApplyUser(r.PathValue("kind"), r.PathValue("id"), u)
 		var treeErr *kb.TreeError
 		if errors.As(err, &treeErr) {
 			apierr.WriteCode(w, http.StatusBadRequest, treeErr.Code, i18n.Err("assistant-kb_routes."+treeErr.Code))
+			return
+		}
+		var existsErr *kb.ProjectExistsError
+		if errors.As(err, &existsErr) {
+			if e.ArchiveHidden(kb.KindProject, existsErr.Slug()) ||
+				((!s.full(r) || strings.TrimSpace(r.Header.Get(assistantwire.ExtensionHeader)) != "") &&
+					kbEntityHiddenForGrant(e, s.host.ExtensionGrant(r.Context(), r.Header.Get(assistantwire.ExtensionHeader)), kb.KindProject, existsErr.Slug())) {
+				apierr.Write(w, http.StatusNotFound, kb.ErrNotFound)
+				return
+			}
+			body := apierr.CodeBody(w, http.StatusConflict, "kb_project_exists", kb.ErrProjectExists)
+			body["existing"] = map[string]any{
+				"kind": kb.KindProject,
+				"id":   existsErr.Slug(),
+				"name": existsErr.Name(),
+				"href": deeplink.KnowledgeEntry(kb.KindProject, existsErr.Slug()),
+			}
+			apierr.WriteBody(w, http.StatusConflict, body)
+			return
+		}
+		if errors.Is(err, kb.ErrReplayPayloadConflict) {
+			apierr.WriteCode(w, http.StatusConflict, "kb_op_id_reused", err)
 			return
 		}
 		if errors.Is(err, kb.ErrNotFound) {
@@ -297,6 +357,13 @@ func (s *Component) routes() {
 			return
 		} else if err != nil {
 			apierr.Write(w, http.StatusBadRequest, err)
+			return
+		}
+		if projectCreate {
+			w.Header().Set("Location", "/api/v1/kb/projects/"+url.PathEscape(id))
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": id})
 			return
 		}
 		out := map[string]any{"id": id}
@@ -465,6 +532,7 @@ func (s *Component) routes() {
 		}
 	})
 	s.route("GET /api/v1/kb-search", func(w http.ResponseWriter, r *http.Request) {
+		s.kbPressure.noteInteraction(time.Now())
 		e := engine(w, r)
 		if e == nil {
 			return
@@ -485,49 +553,56 @@ func (s *Component) routes() {
 				return kbDocHiddenForGrant(searchGrant, sensitive, category)
 			})
 		}
+		messages := r.URL.Query().Get("messages") != "0"
 		if r.URL.Query().Get("results") == "1" {
 			type kbSearchResultsResponse struct {
 				Results          []kb.Result `json:"results"`
 				MeetingNoMatched bool        `json:"meeting_no_matched,omitempty"`
+				Partial          bool        `json:"partial,omitempty"`
+				StopReason       string      `json:"stop_reason"`
+				StopCause        string      `json:"stop_cause,omitempty"`
 			}
 			filterMeetingNo := func(res []kb.Result) ([]kb.Result, bool) {
-				if kind != kb.KindRecording {
-					return res, false
-				}
-				want := strings.TrimSpace(r.URL.Query().Get("meeting_no"))
-				if want == "" {
-					return res, false
-				}
-				var matched, unlinked []kb.Result
-				for _, item := range res {
-					ok, conflict := e.Store.RecordingMeetingNoMatch(item.Entry.ID, want)
-					switch {
-					case ok:
-						matched = append(matched, item)
-					case !conflict:
-						unlinked = append(unlinked, item)
-					}
-				}
-				if len(matched) > 0 {
-					return matched, true
-				}
-				return unlinked, false
+				return filterKBMeetingNo(e, kind, r.URL.Query().Get("meeting_no"), res)
 			}
 			if r.URL.Query().Get("tiered") == "1" {
-				messages := r.URL.Query().Get("messages") != "0"
-				res := e.SearchTieredResults(q, kind, messages, 80, skipPath)
+				searchCtx := s.searchContext(r.Context())
+				res, stopReason, stopCause, searchErr := e.SearchTieredResultsContextOutcome(searchCtx, q, kind, messages, 80, skipPath)
+				stopReason = kbwire.NormalizeSearchStop(stopReason)
+				if stopCause != "" {
+					stopCause = kbwire.NormalizeSearchCause(stopCause)
+				}
+				if r.Context().Err() != nil {
+					return
+				}
+				if searchErr != nil {
+					writeKBSearchIncomplete(w, stopReason, stopCause)
+					return
+				}
 				res, matched := filterMeetingNo(res)
+				// Judge only displayable results: a partial search whose hits were all removed by the meeting-number
+				// filter is still an interrupted zero and must not become a confident empty/non-match response.
+				if kbSearchInterruptedZero(len(res), stopReason) {
+					writeKBSearchIncomplete(w, stopReason, stopCause)
+					return
+				}
 				if res == nil {
 					res = []kb.Result{}
 				}
-				apierr.WriteJSON(w, kbSearchResultsResponse{Results: res, MeetingNoMatched: matched})
+				apierr.WriteJSON(w, kbSearchResultsResponse{
+					Results: res, MeetingNoMatched: matched,
+					Partial:    kbwire.SearchStopIsIncomplete(stopReason),
+					StopReason: stopReason, StopCause: stopCause,
+				})
 				return
 			}
 			var res []kb.Result
+			var stopReason, stopCause string
+			searchCtx := s.searchContext(r.Context())
 			if kind == "" && !isExt {
-				res = e.Find(q, 80)
+				res, stopReason, stopCause = e.FindContextOutcome(searchCtx, q, 80)
 			} else { // ranked over every kind (Find's order does not depend on its limit), then filtered
-				res = e.Find(q, math.MaxInt)
+				res, stopReason, stopCause = e.FindContextOutcome(searchCtx, q, math.MaxInt)
 				if kind != "" {
 					res = slices.DeleteFunc(res, func(x kb.Result) bool { return x.Entry.Kind != kind })
 				}
@@ -538,25 +613,122 @@ func (s *Component) routes() {
 				}
 				res = res[:min(len(res), 80)]
 			}
+			stopReason = kbwire.NormalizeSearchStop(stopReason)
+			if stopCause != "" {
+				stopCause = kbwire.NormalizeSearchCause(stopCause)
+			}
+			if r.Context().Err() != nil {
+				return
+			}
 			res, matched := filterMeetingNo(res)
+			if kbSearchInterruptedZero(len(res), stopReason) {
+				writeKBSearchIncomplete(w, stopReason, stopCause)
+				return
+			}
 			if res == nil {
 				res = []kb.Result{}
 			}
-			apierr.WriteJSON(w, kbSearchResultsResponse{Results: res, MeetingNoMatched: matched})
+			apierr.WriteJSON(w, kbSearchResultsResponse{
+				Results: res, MeetingNoMatched: matched,
+				Partial:    kbwire.SearchStopIsIncomplete(stopReason),
+				StopReason: stopReason, StopCause: stopCause,
+			})
 			return
 		}
-		messages := r.URL.Query().Get("messages") != "0"
 		var hits []kb.Hit
+		var searchErr error
+		var stopReason, stopCause string
+		searchCtx := s.searchContext(r.Context())
 		if kind == "" {
-			hits = e.SearchFiltered(q, messages, 60, skipPath)
+			hits, stopReason, stopCause, searchErr = e.SearchFilteredContextOutcome(searchCtx, q, messages, 60, skipPath)
 		} else {
-			hits = e.SearchKindFiltered(q, kind, messages, 60, skipPath)
+			hits, stopReason, stopCause, searchErr = e.SearchKindFilteredContextOutcome(searchCtx, q, kind, messages, 60, skipPath)
+		}
+		stopReason = kbwire.NormalizeSearchStop(stopReason)
+		if stopCause != "" {
+			stopCause = kbwire.NormalizeSearchCause(stopCause)
+		}
+		if r.Context().Err() != nil {
+			return
+		}
+		if searchErr != nil || kbSearchInterruptedZero(len(hits), stopReason) {
+			writeKBSearchIncomplete(w, stopReason, stopCause)
+			return
 		}
 		if hits == nil {
 			hits = []kb.Hit{}
 		}
-		apierr.WriteJSON(w, map[string]any{"hits": hits})
+		body := map[string]any{"hits": hits, "stop_reason": stopReason}
+		if stopCause != "" {
+			body["stop_cause"] = stopCause
+		}
+		if kbwire.SearchStopIsIncomplete(stopReason) {
+			body["partial"] = true
+		}
+		apierr.WriteJSON(w, body)
 	})
+}
+
+// kbSearchInterruptedZero reports whether an HTTP result list would otherwise look like a completed empty search.
+// Cancellation after the caller disconnected is handled before this; queue, scan and unknown stops are errors.
+// filterKBMeetingNo applies the optional recording meeting-number condition to already-ranked display results.
+// A conflicting linked recording is removed; when at least one matches, only matches are returned.
+func filterKBMeetingNo(e *kb.Engine, kind, rawWant string, res []kb.Result) ([]kb.Result, bool) {
+	if kind != kb.KindRecording {
+		return res, false
+	}
+	want := strings.TrimSpace(rawWant)
+	if want == "" {
+		return res, false
+	}
+	var matched, unlinked []kb.Result
+	for _, item := range res {
+		ok, conflict := e.Store.RecordingMeetingNoMatch(item.Entry.ID, want)
+		switch {
+		case ok:
+			matched = append(matched, item)
+		case !conflict:
+			unlinked = append(unlinked, item)
+		}
+	}
+	if len(matched) > 0 {
+		return matched, true
+	}
+	return unlinked, false
+}
+
+func kbSearchInterruptedZero(hits int, reason string) bool {
+	// Only a completed search may return a successful empty list. A partial outcome with no displayable result is
+	// still an interrupted zero, as is a result-limit anomaly or an empty/unknown reason. In particular, a meeting-
+	// number filter that removes every candidate after a capped search must become a retryable 503, not a confident
+	// "no match" response.
+	return hits == 0 && reason != kbwire.SearchStopComplete
+}
+
+// writeKBSearchIncomplete is a retryable read failure, not a successful empty array. The stop reason is a closed enum;
+// no query, path or document text is included.
+func writeKBSearchIncomplete(w http.ResponseWriter, reason, cause string) {
+	if reason == "" {
+		reason = kbwire.SearchStopIncomplete
+	}
+	if cause == "" {
+		if reason == kbwire.SearchStopQueueTimeout {
+			cause = kbwire.SearchCauseDeadline
+		} else {
+			cause = kbwire.SearchCauseUnknown
+		}
+	}
+	reason = kbwire.NormalizeSearchStop(reason)
+	cause = kbwire.NormalizeSearchCause(cause)
+	message := i18n.Err("assistant-kb_tools.search_incomplete_empty")
+	if reason == kbwire.SearchStopQueueTimeout {
+		message = i18n.Err("assistant-kb_tools.search_queue_timeout")
+	}
+	body := apierr.CodeBody(w, http.StatusServiceUnavailable, "kb_search_incomplete", message)
+	body["retryable"] = true
+	body["stop_reason"] = reason
+	body["stop_cause"] = cause
+	apierr.WriteBody(w, http.StatusServiceUnavailable, body)
 }
 
 // kbProjectItem is a project row of GET /api/v1/kb/projects: the entry, the parent it shows under (a merged parent
@@ -579,6 +751,63 @@ func topicItems(e *kb.Engine, list []kb.Entry, hidden func(string, string) bool)
 	out := make([]kbTopicItem, 0, len(list))
 	for _, x := range list {
 		out = append(out, kbTopicItem{Entry: x, Parent: kb.VisibleParent(parents[x.ID], kb.KindTopic, hidden)})
+	}
+	return out
+}
+
+// kbEventRecording is a compact recording reference attached to an event row of GET /api/v1/kb/events.
+type kbEventRecording struct {
+	ID             kbwire.EntryRefID   `json:"id"`
+	Name           string              `json:"name"`
+	RecordingKind  string              `json:"recording_kind,omitempty"`
+	StartAt        time.Time           `json:"start_at,omitzero"`
+	EndAt          time.Time           `json:"end_at,omitzero"`
+	Duration       float64             `json:"duration,omitempty"`
+	MinutesVersion int                 `json:"minutes_version,omitempty"`
+	MinutesState   kbwire.MinutesState `json:"minutes_state,omitempty"`
+}
+
+// kbEventItem is an event row of GET /api/v1/kb/events with any linked recordings attached.
+type kbEventItem struct {
+	kb.Entry
+	Recordings []kbEventRecording `json:"recordings,omitempty"`
+}
+
+func eventItems(recs, list []kb.Entry, hidden func(string, string) bool) []kbEventItem {
+	byEvent := map[string][]kbEventRecording{}
+	for _, rec := range recs {
+		if hidden != nil && hidden(kb.KindRecording, rec.ID) {
+			continue
+		}
+		if rec.MeetingRef == nil || rec.MeetingRef.Kind != kbwire.EntryRefKind(kb.KindEvent) {
+			continue
+		}
+		key := kb.SafeID(string(rec.MeetingRef.ID))
+		if key == "" {
+			continue
+		}
+		byEvent[key] = append(byEvent[key], kbEventRecording{
+			ID:             kbwire.EntryRefID(rec.ID),
+			Name:           rec.Name,
+			RecordingKind:  rec.RecordingKind,
+			StartAt:        rec.StartAt,
+			EndAt:          rec.EndAt,
+			Duration:       rec.Duration,
+			MinutesVersion: rec.MinutesVersion,
+			MinutesState:   rec.MinutesState,
+		})
+	}
+	for key := range byEvent {
+		slices.SortFunc(byEvent[key], func(a, b kbEventRecording) int {
+			if c := a.StartAt.Compare(b.StartAt); c != 0 {
+				return c
+			}
+			return strings.Compare(string(a.ID), string(b.ID))
+		})
+	}
+	out := make([]kbEventItem, 0, len(list))
+	for _, x := range list {
+		out = append(out, kbEventItem{Entry: x, Recordings: byEvent[kb.SafeID(x.ID)]})
 	}
 	return out
 }

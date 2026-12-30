@@ -33,17 +33,24 @@ func (s *sotaDispatchStore) CreateTaskPlan(_ context.Context, plan db.TaskPlanRo
 	s.plans <- plan
 	return nil
 }
-
-func (s *sotaDispatchStore) TaskPlan(_ context.Context, id string) (*db.TaskPlanRow, error) {
+func (s *sotaDispatchStore) TaskPlan(ctx context.Context, id string) (*db.TaskPlanRow, error) {
+	if rows, _ := s.TaskPlansByID(ctx, []string{id}); len(rows) > 0 {
+		return &rows[0], nil
+	}
+	return nil, db.ErrTaskPlanNotFound
+}
+func (s *sotaDispatchStore) TaskPlansByID(_ context.Context, ids []string) (out []db.TaskPlanRow, err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	row, ok := s.rows[id]
-	if !ok {
-		return nil, db.ErrTaskPlanNotFound
+	seen := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		if row, ok := s.rows[id]; ok && !seen[id] {
+			seen[id], row.Tasks = true, slices.Clone(row.Tasks)
+			out = append(out, row)
+		}
 	}
-	return &row, nil
+	return out, nil
 }
-
 func (s *sotaDispatchStore) UpdateTaskPlan(_ context.Context, id, from, to string, tasks json.RawMessage, at time.Time) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -55,12 +62,13 @@ func (s *sotaDispatchStore) UpdateTaskPlan(_ context.Context, id, from, to strin
 	s.rows[id] = row
 	return true, nil
 }
-
 func (*sotaDispatchStore) PutModelRouting(context.Context, db.ModelRoutingRow) error { return nil }
 func (*sotaDispatchStore) PutPlacement(context.Context, db.PlacementRow) error       { return nil }
-
 func (*sotaDispatchStore) StartedTaskPlansForTodo(context.Context, string) ([]db.TaskPlanRow, error) {
-	return nil, nil // The fixture's to-dos have no execution history.
+	return nil, nil
+} // The fixture's to-dos have no execution history.
+func (*sotaDispatchStore) StartedTaskPlansForTodos(context.Context, []string) ([]db.TaskPlanRow, error) {
+	return nil, nil
 }
 
 func TestMCPAssistantSurfacesDispatchAndRollback(t *testing.T) {
@@ -69,34 +77,29 @@ func TestMCPAssistantSurfacesDispatchAndRollback(t *testing.T) {
 	connectTaskNode(t, h, "box")
 	const mainID, leaderID = "main-session", "direction-session"
 	store := &sotaDispatchStore{meshStore: newMeshStore(), plans: make(chan db.TaskPlanRow, 4), rows: make(map[string]db.TaskPlanRow)}
-	if err := store.PutSetting(ctx, "assistant", assistant.Settings{Main: mainID, MachineID: "box", Leaders: []string{leaderID}}); err != nil {
-		t.Fatal(err)
-	}
-	visibility := assistantwire.ToolVisibilityPolicies{Roles: map[assistantwire.ToolVisibilityRole]assistantwire.ToolVisibilityRule{
-		assistantwire.ToolRoleMain: {Denylist: []string{toolfold.AdvancedSendTool}},
-	}}
-	if err := store.PutSetting(ctx, "assistant.tool_visibility", visibility); err != nil {
-		t.Fatal(err)
-	}
-	if err := store.PutSetting(ctx, schedule.TasksKey, []schedule.Task{{
-		ID: "fu_example", Title: "Review", Prompt: "Review progress", Repeat: schedule.RepeatOnce, SessionID: mainID,
-	}}); err != nil {
-		t.Fatal(err)
-	}
-	if err := store.PutSetting(ctx, schedule.RunsKey, []schedule.ScheduleRun{{
-		ID: "run-example", RefID: "fu_example", SessionID: mainID, At: time.Now(), Status: "ok",
-	}}); err != nil {
-		t.Fatal(err)
+	for key, val := range map[string]any{
+		"assistant":                 assistant.Settings{Main: mainID, MachineID: "box", Leaders: []string{leaderID}},
+		"assistant.tool_visibility": assistantwire.ToolVisibilityPolicies{Roles: map[assistantwire.ToolVisibilityRole]assistantwire.ToolVisibilityRule{assistantwire.ToolRoleMain: {Denylist: []string{toolfold.AdvancedSendTool}}}},
+		schedule.TasksKey:           []schedule.Task{{ID: "fu_example", Title: "Review", Prompt: "Review progress", Repeat: schedule.RepeatOnce, SessionID: mainID}},
+		schedule.RunsKey:            []schedule.ScheduleRun{{ID: "run-example", RefID: "fu_example", SessionID: mainID, At: time.Now(), Status: "ok"}},
+	} {
+		if err := store.PutSetting(ctx, key, val); err != nil {
+			t.Fatal(err)
+		}
 	}
 	setManagerJSON(t, h, "assistant.sota_tool_surface", true)
 	svc := connectAssistant(t, h, store).svc
-	request := func(method string, params any) any {
+	marshal := func(v any) json.RawMessage {
 		t.Helper()
-		raw, err := json.Marshal(params)
+		b, err := json.Marshal(v)
 		if err != nil {
 			t.Fatal(err)
 		}
-		out, handled, err := svc.NodeRequest(ctx, "box", method, raw)
+		return b
+	}
+	request := func(method string, params any) any {
+		t.Helper()
+		out, handled, err := svc.NodeRequest(ctx, "box", method, marshal(params))
 		if err != nil || !handled {
 			t.Fatalf("%s handled=%v: %v", method, handled, err)
 		}
@@ -104,13 +107,9 @@ func TestMCPAssistantSurfacesDispatchAndRollback(t *testing.T) {
 	}
 	list := func(session string, supportsSOTA, supportsScene bool) assistantwire.MCPToolsReply {
 		t.Helper()
-		out := request(assistantwire.NodeMCPTools, map[string]any{
+		raw := marshal(request(assistantwire.NodeMCPTools, map[string]any{
 			"session_id": session, "assistant": true, "with_sota_surface": supportsSOTA, "with_sota_surface_scene": supportsScene,
-		})
-		raw, err := json.Marshal(out)
-		if err != nil {
-			t.Fatal(err)
-		}
+		}))
 		var reply assistantwire.MCPToolsReply
 		if err := json.Unmarshal(raw, &reply); err != nil || reply.Error != "" || len(reply.Tools) == 0 {
 			t.Fatalf("discovery: %s (%v)", raw, err)
@@ -150,9 +149,9 @@ func TestMCPAssistantSurfacesDispatchAndRollback(t *testing.T) {
 		!hasTool(leader, toolfold.AdvancedSendTool, true) || !dispatchOffersTodo(leader) {
 		t.Fatal("direction discovery did not advertise its compact core")
 	}
-	for _, legacy := range []string{"todo_get", "todo_list", "todo_create", "todo_update"} {
-		if slices.ContainsFunc(leader.Tools, func(tool proto.Tool) bool { return tool.Name == legacy }) {
-			t.Fatalf("direction discovery still lists the legacy alias %s", legacy)
+	for name, folded := range map[string]bool{"todo_get": true, "todo_update": true, "todo_list": false, "todo_create": false} {
+		if hasTool(leader, name, false) || hasTool(leader, name, true) != folded {
+			t.Fatalf("direction discovery: %s must be absent from startup, folded=%t", name, folded)
 		}
 	}
 	if reply := list(mainID, true, false); !reply.SOTASurface || reply.SOTAScene != "" ||
@@ -164,7 +163,7 @@ func TestMCPAssistantSurfacesDispatchAndRollback(t *testing.T) {
 			t.Fatal("legacy main client or ordinary conversation changed its tool surface")
 		}
 	}
-	args := json.RawMessage(`{"title":"Fix example","prompt":"Update the example","machine":"box","cwd":"/code/app","readonly":false,"workspace":"none","done_when":["example builds"],"user_requested":false}`)
+	args := json.RawMessage(`{"title":"Fix example","prompt":"Update the example","machine":"box","cwd":"/code/app","readonly":false,"workspace":"none","done_when":["example builds"],"goal":"Make the example runnable","started_why":"The sample failed to build","user_requested":false}`)
 	if res := call("ordinary", toolfold.DispatchTool, args); !res.IsError {
 		t.Fatalf("ordinary conversation accepted task_dispatch: %+v", res)
 	}
@@ -196,16 +195,16 @@ func TestMCPAssistantSurfacesDispatchAndRollback(t *testing.T) {
 		if err := json.Unmarshal(row.Tasks, &tasks); err != nil || len(tasks) != 1 || tasks[0].Role != "worker" || tasks[0].Title != "Fix example" || tasks[0].UserRequested {
 			t.Fatalf("persisted task plan: %s (%v)", row.Tasks, err)
 		}
+		if b := tasks[0].Brief; b == nil || b.Reason != "The sample failed to build" || b.Goal != "Make the example runnable" ||
+			!slices.Equal(b.Criteria, []string{"example builds"}) || b.Request != nil || b.Result != nil {
+			t.Fatalf("compact dispatch lost its brief or invented an owner request or result: %+v", b)
+		}
 	default:
 		t.Fatal("no task plan was persisted")
 	}
 	createTodo := func(session, title string) string {
 		t.Helper()
-		input, err := json.Marshal(map[string]string{"title": title})
-		if err != nil {
-			t.Fatal(err)
-		}
-		res := call(session, "todo_create", input)
+		res := call(session, "todo_create", marshal(map[string]string{"title": title}))
 		if res.IsError || len(res.Content) == 0 {
 			t.Fatalf("create an existing to-do: %+v", res)
 		}

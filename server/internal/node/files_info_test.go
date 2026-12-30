@@ -7,7 +7,28 @@ import (
 	"path/filepath"
 	"runtime"
 	"testing"
+
+	filelocal "github.com/nwverse/persona/server/internal/node/machineops/local"
 )
+
+// listNames lists dir with a test node and returns the entries and the truncated flag.
+func listNames(t *testing.T, n *Node, dir string) ([]DirEntry, bool) {
+	t.Helper()
+	res, err := n.filesService().ListDir(dir, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return res["entries"].([]DirEntry), res["truncated"].(bool)
+}
+
+func writeEmpty(t *testing.T, dir string, names ...string) {
+	t.Helper()
+	for _, name := range names {
+		if err := os.WriteFile(filepath.Join(dir, name), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
 
 // linkFixture makes a folder with a file, a subfolder and links: relative to the file, absolute to the subfolder, to
 // nothing, a loop, and into ~/.ssh. Returns the folder.
@@ -80,8 +101,8 @@ func TestListDirShowsLinkTargets(t *testing.T) {
 func TestStatDetail(t *testing.T) {
 	n, home := testNode(t)
 	dir := linkFixture(t, home)
-	stats := n.statPaths([]string{"a.txt", "sub", ".", "rel", "abs", "gone", "l1", "key", "~/.ssh/id_ed25519", "nope"}, dir, true)
-	by := map[string]PathStat{}
+	stats := n.filesService().StatPaths([]string{"a.txt", "sub", ".", "rel", "abs", "gone", "l1", "key", "~/.ssh/id_ed25519", "nope"}, dir, true)
+	by := map[string]filelocal.PathStat{}
 	for _, s := range stats {
 		by[s.Path] = s
 	}
@@ -136,7 +157,7 @@ func TestStatDetail(t *testing.T) {
 	}
 
 	// Without detail, as before: no Info fields.
-	plain := n.statPaths([]string{"a.txt", "rel"}, dir)
+	plain := n.filesService().StatPaths([]string{"a.txt", "rel"}, dir, false)
 	if plain[0].Mode != nil || plain[0].ModTime != nil || plain[1].Symlink {
 		t.Fatalf("fs.stat without detail grew fields: %+v", plain)
 	}

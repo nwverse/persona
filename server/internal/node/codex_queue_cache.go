@@ -2,10 +2,10 @@ package node
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node/codexqueue"
-	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // codexQueueCacheTTL bounds how long a projected app-server queue is shown without a
@@ -32,14 +32,6 @@ func (n *Node) codexQueuedTexts(threadID string) []string {
 
 func (n *Node) codexTerminalQueueDispatch(ctx context.Context, id, kind string) (bool, error) {
 	return n.cdxDriver().CodexTerminalQueueDispatch(ctx, id, kind)
-}
-
-func (n *Node) codexBusyAppServerRoute(id string) bool {
-	c, t, err := n.codexOwner(id)
-	if err != nil || c == nil || c.wire == nil || t.id == "" {
-		return false
-	}
-	return t.status == proto.StatusWorking || t.status == proto.StatusBlocked || t.turn != ""
 }
 
 // refreshCodexQueueFromWire lists every queue page for one live remote and replaces the
@@ -70,7 +62,10 @@ func listCodexQueueSnapshot(c *codexRemote, threadID string) ([]string, []string
 	}
 	ctx, cancel := context.WithTimeout(baseCtx, 8*time.Second)
 	defer cancel()
-	entries, err := codexQueueListAll(ctx, c, threadID)
+	entries, err := codexqueue.ListAll(ctx, c.wire.Call, threadID)
+	if errors.Is(err, codexqueue.ErrQueueTooManyPages) {
+		return nil, nil, refusal("send_now_unrecognized", "Codex's queue has too many pages to check for a unique message.", nil)
+	}
 	if err != nil {
 		return nil, nil, err
 	}

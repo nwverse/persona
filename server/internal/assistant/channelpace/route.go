@@ -100,19 +100,16 @@ func (b Binding) ChannelGeneration() uint64 { return b.channelGeneration }
 // Generation is the binding entity generation.
 func (b Binding) Generation() uint64 { return b.generation }
 
+// At is b at generation of its topic.
+func (b Binding) At(generation uint64) Binding {
+	b.generation = generation
+	return b
+}
+
 // IdleTTL is the binding's idle lifetime.
 func (b Binding) IdleTTL() time.Duration { return b.idleTTL }
 
-// TargetFor resolves the channel's configured target for a non-thread message (moved body of channelTargetFor minus
-// the locked preference read, which the port performs).
-func TargetFor(ctx context.Context, p RoutePort, id string, v channel.View, m channel.Message) (Target, error) {
-	t := channel.Target{Kind: channel.TargetMain}
-	if v.Kind == channel.KindMention {
-		t.Kind = channel.TargetNew
-	}
-	if pref, ok := p.PrefTarget(ctx, id); ok {
-		t = pref
-	}
+func resolveTarget(ctx context.Context, p RoutePort, id string, t channel.Target, m channel.Message) (Target, error) {
 	l := p.BotLang(ctx)
 	switch t.Kind {
 	case channel.TargetNew:
@@ -133,15 +130,32 @@ func TargetFor(ctx context.Context, p RoutePort, id string, v channel.View, m ch
 	return p.MainTarget(ctx)
 }
 
-// Route resolves where an accepted message goes: its thread's conversation when the channel keeps one per thread (a
-// new one for the thread's first message, or when the thread's is gone), else the channel's target. Moved body of
-// channelRoute.
+// TargetFor resolves the channel's configured target for a non-thread message (moved body of channelTargetFor minus
+// the locked preference read, which the port performs).
+func TargetFor(ctx context.Context, p RoutePort, id string, v channel.View, m channel.Message) (Target, error) {
+	t := channel.Target{Kind: channel.TargetMain}
+	if v.Kind == channel.KindMention {
+		t.Kind = channel.TargetNew
+	}
+	if pref, ok := p.PrefTarget(ctx, id); ok {
+		t = pref
+	}
+	return resolveTarget(ctx, p, id, t, m)
+}
+
+// Route resolves where an accepted message goes: an explicit per-message target override wins first, then its
+// thread's conversation when the channel keeps one per thread (a new one for the thread's first message, or when the
+// thread's is gone), else the channel's target.
 func Route(ctx context.Context, p RoutePort, b Binding, v channel.View, m channel.Message) (Target, error) {
+	if m.TargetOverride != nil {
+		return resolveTarget(ctx, p, b.Channel(), *m.TargetOverride, m)
+	}
 	if !b.IsThread() {
 		return TargetFor(ctx, p, b.Channel(), v, m)
 	}
 	if machine, session, ok := p.ThreadBinding(b); ok {
 		if dID, dName, dok := p.DeviceName(ctx, machine); dok {
+			watchContext(ctx, dID)
 			sess, ok, err := p.ThreadSessionGet(ctx, dID, session)
 			if err != nil {
 				return Target{}, err
@@ -154,27 +168,4 @@ func Route(ctx context.Context, p RoutePort, b Binding, v channel.View, m channe
 		}
 	}
 	return p.NewTarget(ctx, b.Channel(), m)
-}
-
-// StatusText renders the /status reply for a channel (moved body of channelStatusText).
-func StatusText(ctx context.Context, p RoutePort, b Binding, v channel.View) string {
-	l := p.BotLang(ctx)
-	where := i18n.T(l, "assistant-channels_plugin.main_chat")
-	if rt, err := Route(ctx, p, b, v, channel.Message{}); err == nil {
-		switch {
-		case rt.IsNew() && !rt.Main():
-			where = i18n.T(l, "assistant-channels_plugin.next_new_chat")
-		case !rt.Main():
-			where = rt.Label()
-		}
-	}
-	w := p.Waiting(b.Channel())
-	out := i18n.T(l, "assistant-channels_plugin.status_to", i18n.Args{"target": where})
-	if w.Answers > 0 {
-		out += i18n.T(l, "assistant-channels_plugin.status_answers", i18n.Args{"count": w.Answers})
-	}
-	if w.Asks > 0 {
-		out += i18n.T(l, "assistant-channels_plugin.status_asks", i18n.Args{"count": w.Asks})
-	}
-	return out
 }

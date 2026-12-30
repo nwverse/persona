@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/assistant/settings"
+	_ "github.com/nwverse/persona/server/internal/assistant/settingsmeta" // links every package that describes a setting
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -110,7 +111,7 @@ assistant.promise_check assistant.approval_mirror_main assistant.approval_plain_
 assistant.idle_auto_compact_main_leads_only
 assistant.idle_auto_compact_minutes assistant.idle_auto_compact_tokens assistant.main_auto_compact_tokens
 assistant.idle_release_minutes assistant.orchestration_policy assistant.max_rework_rounds assistant.task_workspace_preference
-assistant.recording_audio_days assistant.recording_text_days assistant.minutes_days assistant.kb_topics
+assistant.recording_audio_days assistant.recording_text_days assistant.minutes_days
 assistant.conversation_topics_context assistant.conversation_topics_auto assistant.main_background_folded
 assistant.fold_routine_relay_replies assistant.main_background_to_notifications assistant.meeting_attendance_default assistant.meeting_transcription_default
 assistant.weekly_review assistant.interject_background assistant.tool_folding assistant.inbox_signals
@@ -118,7 +119,7 @@ assistant.review_sample_percent assistant.question_timeout_minutes assistant.tod
 assistant.todos_v2_fold_children assistant.todos_v2_digest_window_minutes assistant.memory_applicability`)
 
 var layoutKeys = strings.Fields(`navigation look workspace_board.settings modules agents.prefs agents.grouping agents.sort agents.row_style
-agents.sort_by_activity agents.show_filter agents.keep_seen_unread agents.hide_agent_introduced_unread agents.hide_background_unread
+agents.sort_by_activity agents.show_filter agents.keep_seen_unread agents.hide_agent_introduced_unread agents.hide_dispatched_agents agents.hide_background_unread
 agents.hide_routine_task_unread agents.unread_quiet_origins agents.unread_quiet_prefixes agents.unread_settle_hours agents.show_botmux
 agents.use_herdr_tab_name agents.persona_started_sessions_only agents.triage`)
 

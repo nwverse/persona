@@ -10,33 +10,35 @@ import (
 	"testing"
 	"time"
 
+	titlebook "github.com/nwverse/persona/server/internal/assistant/conversation/titles"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
+	"github.com/nwverse/persona/server/internal/assistant/settings/timezone"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-func TestParseTitle(t *testing.T) {
-	for _, c := range []struct {
-		out, kind, topic string
-		ok               bool
-	}{
-		{"修复 | 搜索框和顶栏重叠", "修复", "搜索框和顶栏重叠", true},
-		{"  \n「研究｜竞品定价」\n", "研究", "竞品定价", true},
-		{"1101 | 发布 | 周五灰度安排。", "发布", "周五灰度安排", true}, // a date it added anyway, a full stop
-		{"闲聊 | 周末去哪", "", "周末去哪", false},              // not a kind
-		{"修复 | 搜索框在搜索时和顶栏重叠而且键盘弹起后错位", "修复", "搜索框在搜索时和顶栏重叠而且键盘弹起后错位", false},
-		{"修复搜索框", "", "", false},
-		{"", "", "", false},
+// A Chinese topic is measured as it shows, so one naming an identifier is taken as given. One that is too long is told
+// so (a wrong kind or format is not), and cut between words when the second answer is no shorter (#40500).
+func TestMakeTitleTopicLength(t *testing.T) {
+	for _, c := range []struct{ locale, reply, want, retry, not string }{
+		{"zh-Hans", "探索 | 飞书 order_sync 报警", "探索 | 飞书 order_sync 报警", "", ""},
+		{"zh-Hans", "修复 | 飞书通知漏收 order_sync_worker 报警", "修复 | 飞书通知漏收…", "主题太长：算 18 个字，最多 14 个字", "不合格式"},
+		{"ja", "修复 | 検索欄と上部バーが重なって入力できない不具合", "修复 | 検索欄と上部バーが重なって入力できない…", "22文字、上限20文字", "形式に"},
+		{"en", "修复 | Search bar overlaps the top navigation bar", "修复 | Search bar overlaps the top…", "42 characters, limit 32", "format"},
+		{"zh-Hans", "闲聊 | order_sync_worker_gateway 报警", "探索 | 搜索的时候搜索框和顶栏叠在…", "不合格式", "太长"},
 	} {
-		kind, topic, ok := parseTitle(c.out)
-		if kind != c.kind || topic != c.topic || ok != c.ok {
-			t.Errorf("parseTitle(%q) = %q %q %v", c.out, kind, topic, ok)
+		s, f := titleService(t, []string{c.reply})
+		f.hello.Locale = c.locale
+		got, _, _ := s.makeTitle(t.Context(), time.Date(2026, 11, 1, 16, 30, 0, 0, time.UTC), titleInputForTest(searchAsk, searchReply, ""))
+		calls := f.modelCalls()
+		if last := calls[len(calls)-1].User; got != "1102 | "+c.want || (len(calls) == 1) != (c.retry == "") || !strings.Contains(last, c.retry) || c.not != "" && strings.Contains(last, c.not) {
+			t.Errorf("%s: %q after %d calls: %s", c.reply, got, len(calls), last)
 		}
 	}
 }
 
 // MMDD is the day in the user's time zone though the hub runs in UTC; a broken answer is asked for once more, then
-// cut or replaced by "explore | the first 14 characters".
+// cut or replaced by "explore | the start of the first message".
 func TestMakeTitle(t *testing.T) {
 	started := time.Date(2026, 11, 1, 16, 30, 0, 0, time.UTC) // 00:30 on 11-02 in Shanghai
 	ctx := context.Background()
@@ -62,15 +64,15 @@ func TestMakeTitle(t *testing.T) {
 	}
 
 	s, _ = model("修复 | 搜索框在搜索时和顶栏重叠而且键盘弹起后错位")
-	if got, _, _ := s.makeTitle(ctx, started, titleInputForTest(first, reply, "")); got != "1102 | 修复 | 搜索框在搜索时和顶栏重叠而且" {
+	if got, _, _ := s.makeTitle(ctx, started, titleInputForTest(first, reply, "")); got != "1102 | 修复 | 搜索框在搜索时和顶栏重叠而…" {
 		t.Fatalf("a topic still too long is cut: %q", got)
 	}
 
 	s, _ = model("随便聊聊")
-	if got, _, _ := s.makeTitle(ctx, started, titleInputForTest("<persona-context>\n今天\n</persona-context>\n**帮我** 看看明天的会议安排和要准备的材料", "", "")); got != "1102 | 探索 | 帮我 看看明天的会议安排和要" {
+	if got, _, _ := s.makeTitle(ctx, started, titleInputForTest("<persona-context>\n今天\n</persona-context>\n**帮我** 看看明天的会议安排和要准备的材料", "", "")); got != "1102 | 探索 | 帮我 看看明天的会议安排和要…" {
 		t.Fatalf("the fallback: %q", got)
 	}
-	if got, _, _ := s.makeTitle(ctx, started, titleInputForTest("<persona-context>\n今天\n</persona-context>\n**帮我** 看看明天的会议安排和要准备的材料", "", "")); got != "1102 | 探索 | 帮我 看看明天的会议安排和要" {
+	if got, _, _ := s.makeTitle(ctx, started, titleInputForTest("<persona-context>\n今天\n</persona-context>\n**帮我** 看看明天的会议安排和要准备的材料", "", "")); got != "1102 | 探索 | 帮我 看看明天的会议安排和要…" {
 		t.Fatalf("the fallback past a <persona-context>: %q", got)
 	}
 	s, f = model()
@@ -92,7 +94,7 @@ func shortTitleCalls(t *testing.T, d time.Duration) {
 func titleService(t *testing.T, replies []string, answers ...fakeAnswer) (*Service, *fakeHub) {
 	t.Helper()
 	f := newFakeHub().withMachine()
-	f.settings = &Settings{Timezone: "Asia/Shanghai"}
+	f.settings = &Settings{Zone: timezone.Named("Asia/Shanghai")}
 	f.replies, f.answers = replies, answers
 	return newTestService(t, f), f
 }
@@ -151,7 +153,7 @@ func TestMakeTitleRetriesDontCrowdEachOtherOut(t *testing.T) {
 	}
 	// An empty answer is a broken format like any other: asked once more, then the fallback.
 	s, f := titleService(t, []string{""})
-	if got, final, _ := s.makeTitle(context.Background(), started, titleInputForTest(searchAsk, searchReply, "")); got != "1102 | 探索 | 搜索的时候搜索框和顶栏叠在一" || !final || len(f.modelCalls()) != 2 {
+	if got, final, _ := s.makeTitle(context.Background(), started, titleInputForTest(searchAsk, searchReply, "")); got != "1102 | 探索 | 搜索的时候搜索框和顶栏叠在…" || !final || len(f.modelCalls()) != 2 {
 		t.Fatalf("empty answers: %q %v after %d calls", got, final, len(f.modelCalls()))
 	}
 }
@@ -167,8 +169,8 @@ func TestTitleNamedAgainAfterTheModelWasOutOfReach(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	day := titleDay(started, shanghai)
-	standIn := day + " | 探索 | 搜索的时候搜索框和顶栏叠在一"
+	day := titlebook.Day(started, shanghai)
+	standIn := day + " | 探索 | 搜索的时候搜索框和顶栏叠在…"
 	s, f := titleService(t, nil)
 	f.pageTurns = true
 	f.setItems(proto.Item{Role: "user", Kind: proto.KindText, Text: searchAsk},
@@ -181,11 +183,11 @@ func TestTitleNamedAgainAfterTheModelWasOutOfReach(t *testing.T) {
 		f.mu.Unlock()
 	}
 	title := func(id string) string {
-		got, ok := s.conversationTitles()
+		got, ok := s.titles.Snapshot()
 		if !ok {
 			t.Fatal("titles unread")
 		}
-		return got[id].title
+		return got[id].Title()
 	}
 
 	model(true, "")
@@ -251,7 +253,7 @@ func TestAnExtensionsRenameIsAHint(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	day := titleDay(started, shanghai)
+	day := titlebook.Day(started, shanghai)
 	s, f := titleService(t, []string{searchTitle})
 	f.setSessions("server", proto.Session{SessionID: "ext", Assistant: true}, proto.Session{SessionID: "old", Assistant: true},
 		proto.Session{SessionID: "mine", Assistant: true})
@@ -264,12 +266,12 @@ func TestAnExtensionsRenameIsAHint(t *testing.T) {
 	}
 	shown := func(id string) (string, bool) {
 		t.Helper()
-		got, ok := s.conversationTitles()
+		got, ok := s.titles.Snapshot()
 		if !ok {
 			t.Fatal("titles unread")
 		}
 		v, ok := got[id]
-		return v.title, ok
+		return v.Title(), ok
 	}
 	sends := f.sent()
 
@@ -356,8 +358,20 @@ func TestCodexConversationTitles(t *testing.T) {
 		}
 	}
 	s.agentNaming().NamingPasses().Wait()
-	titles, _ := s.conversationTitles()
-	if !slices.Equal(names, []string{titleTopic(searchAsk), titles[sess.SessionID].title, task.Title, "Persona"}) || !strings.HasSuffix(names[1], searchTitle) {
+	titles, _ := s.titles.Snapshot()
+	if !slices.Equal(names, []string{titleTopic(searchAsk), titles[sess.SessionID].Title(), task.Title, "Persona"}) || !strings.HasSuffix(names[1], searchTitle) {
 		t.Fatalf("unexpected names: %q", names)
+	}
+}
+
+// A fixed title publishes even when the conversation already has a record: the old insert path published for any
+// non-pending title, existing or not (#43445).
+func TestTitleFixedRepublishesWhenRecordExists(t *testing.T) {
+	ft := newFleetTest(t)
+	ft.s.titleFixed("mac", "c1", time.Now(), "scheduled", "t")
+	n := len(ft.f.snaps)
+	ft.s.titleFixed("mac", "c1", time.Now(), "scheduled", "t")
+	if len(ft.f.snaps) <= n {
+		t.Fatalf("fixed title must republish for an existing record: %d -> %d", n, len(ft.f.snaps))
 	}
 }

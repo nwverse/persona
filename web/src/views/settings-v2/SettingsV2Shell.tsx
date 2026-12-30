@@ -9,6 +9,7 @@
 import "./settings-v2.css";
 import {
   Suspense,
+  useCallback,
   useEffect,
   useId,
   useLayoutEffect,
@@ -20,13 +21,16 @@ import {
 import { moduleOn, useModuleStates } from "../../core/module-host";
 import { readModuleSwitches, subscribeModuleSwitches } from "../../core/module-switch";
 import { t } from "../../i18n";
+import { api, credentialOwner, subscribeCredentialOwner } from "../../lib/api";
 import { backPastOverlays, navigateOverlay } from "../../lib/back-close";
 import { BASE, stripBase } from "../../lib/base";
 import { settingsTarget } from "../../lib/channels";
 import { lazyPage } from "../../lib/lazy-page";
-import { otherManager, pinManagerAt, useChosenManager, useShownManager } from "../../lib/manager-choice";
+import { useShortSettings } from "../../lib/looks";
+import { MANAGER_HEADER, otherManager, pinManagerAt, sameManager, useChosenManager, useShownManager } from "../../lib/manager-choice";
 import { useHasUnseenLabs } from "../../lib/labs-seen";
 import { href, navigate, subscribeRoute } from "../../lib/router";
+import { navStateForInPage } from "../../lib/nav-stack";
 import { useScrollMemory } from "../../lib/scroll-memory";
 import { composing } from "../../lib/send-history";
 import { isShortcutsHeld } from "../../lib/shortcuts";
@@ -37,6 +41,7 @@ import {
   writeSettingsFocusMode,
 } from "../../lib/settings/focus-mode";
 import { isSafeUiMode, preserveSafeUi } from "../../lib/settings/safe-ui";
+import { useKeepPanelComposerOpen } from "../../lib/settings/panel-composer";
 import {
   readSettingsScrollMode,
   subscribeSettingsScrollMode,
@@ -51,6 +56,7 @@ import {
   type IntegrationsRoute,
 } from "../../lib/settings-href";
 import { useStore } from "../../lib/store";
+import { useManagerTaskContracts } from "../../lib/todos-split";
 import { useInboxSourcesShown } from "../../lib/subscriptions";
 import { subscribeLocalUILab } from "../../lib/ui-lab-preferences";
 import { localUILabChoice } from "../../lib/labs-catalog";
@@ -71,7 +77,7 @@ import {
   type SettingsSection,
 } from "../settings/nav";
 import { CompactRowHints, Group, Row, SettingsHint } from "../settings/SettingsParts";
-import { SettingsTocLayout } from "../settings/SettingsToc";
+import { SETTINGS_TOC_REVEAL_EVENT, SettingsTocLayout } from "../settings/SettingsToc";
 import { useWebShells } from "../settings/WebShellPicker";
 import { AssistantScopeBar } from "./AssistantScopeBar";
 import { CategoryContent, type CategoryNavigationOptions } from "./CategoryContent";
@@ -89,6 +95,17 @@ import {
   type V2CategoryId,
   type V2SearchResult,
 } from "./registry";
+
+/** Settings v2 category ids kept visible in Short Settings (#16898). General holds Templates so users can always
+ *  restore Default from the list. */
+const SHORT_SETTINGS_IDS: ReadonlySet<string> = new Set([
+  "general",
+  "assistant",
+  "models",
+  "agents",
+  "integrations",
+  "hub",
+]);
 
 const ContinuousScrollStream = lazyPage(() =>
   import("./ContinuousScrollStream").then((m) => m.ContinuousScrollStream),
@@ -126,28 +143,46 @@ function buildV2Href(
 export function SettingsV2Shell({ onToggleSidebar }: { onToggleSidebar: () => void }) {
   const moduleStates = useModuleStates();
   const phone = useMedia(SHEET_QUERY);
+  const owner = useSyncExternalStore(subscribeCredentialOwner, credentialOwner);
   const picked = useChosenManager();
   const targetManager = useShownManager();
   const assistantStore = useStore((s) => s.assistant);
+  const [verifiedProfile, setVerifiedProfile] = useState<{
+    manager: string;
+    owner: string;
+    route: V2CategoryId;
+    profile: Record<string, unknown>;
+  } | null>(null);
   const hasInboxSources = useInboxSourcesShown() === true;
-  const taskWorkspace = assistantStore?.tasks_kernel === true && moduleOn("task-workspace");
+  const taskContracts = useManagerTaskContracts(targetManager);
+  const taskWorkspace = taskContracts && moduleOn("task-workspace");
+  const keepPanelOpen = useKeepPanelComposerOpen();
   const scrollMode = useSyncExternalStore(subscribeSettingsScrollMode, readSettingsScrollMode, () => false);
   const focusMode = useSyncExternalStore(subscribeSettingsFocusMode, readSettingsFocusMode, () => false);
 
   const [loc, setLoc] = useState(() => readLoc(restoredSettingsPage(location, picked)));
   useLayoutEffect(() => {
-    if (loc.restored) history.replaceState(loc.state, "", loc.restored);
+    if (loc.restored) history.replaceState(navStateForInPage(loc.state, loc.restored.href, false), "", loc.restored);
   }, [loc]);
   const queryParams = useMemo(() => new URLSearchParams(loc.search), [loc.search]);
   const linkedManager = queryParams.get("manager") ?? undefined;
   const [query, setQuery] = useState("");
   const [modifiedOnly, setModifiedOnly] = useState(false);
+  const short = useShortSettings();
+  const [expanded, setExpanded] = useState(false);
+  // Reset expansion whenever `short` toggles so re-applying a short-settings template from
+  // Settings › General › Templates collapses the navigation immediately without remounting.
+  useEffect(() => {
+    setExpanded(false);
+  }, [short]);
   const [extensionPageWide, setExtensionPageWide] = useState(false);
   const [wideIntegrations, setWideIntegrations] = useState(false);
   const [spiedCategory, setSpiedCategory] = useState<V2CategoryId | null>(null);
   const [layoutReturn, setLayoutReturn] = useState<{ sourceLabel: string } | null>(null);
   const resolvedRoute = useMemo(() => {
-    return resolveSettingsV2Route(new URL(loc.path + loc.search + loc.hash, "https://example.invalid"), { taskWorkspace });
+    return resolveSettingsV2Route(new URL(loc.path + loc.search + loc.hash, "https://example.invalid"), {
+      taskWorkspace,
+    });
   }, [loc.path, loc.search, loc.hash, taskWorkspace]);
   const integrationAddress = useMemo(
     () => readIntegrationsAddress(loc.search, loc.path, loc.hash),
@@ -160,10 +195,6 @@ export function SettingsV2Shell({ onToggleSidebar }: { onToggleSidebar: () => vo
   const integrationUnavailable = integration?.view.kind === "unavailable";
   const namedManager = integration && integrationManager(integration.scope);
   const hasWebShells = useWebShells(integrationUnavailable).length > 0;
-  const searchResults = useMemo(
-    () => searchV2Settings(query, hasInboxSources, hasWebShells, taskWorkspace, assistantStore?.features),
-    [query, hasInboxSources, hasWebShells, taskWorkspace, moduleStates, assistantStore?.features],
-  );
   const scroller = useRef<HTMLDivElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
   const streamApiRef = useRef<ContinuousScrollApi>(null);
@@ -240,13 +271,13 @@ export function SettingsV2Shell({ onToggleSidebar }: { onToggleSidebar: () => vo
     previousPick.current = picked;
     if (integrationUnavailable) return;
     if (changed && routeCategory === "integrations") {
-      history.replaceState(categoryState(history.state), "", BASE + buildV2Href("integrations"));
+      history.replaceState(navStateForInPage(categoryState(history.state), BASE + buildV2Href("integrations"), false), "", BASE + buildV2Href("integrations"));
       setLoc(readLoc());
       return;
     }
     const redirect = integrationAddress && redirectIntegrationAddress(loc.search, loc.hash, loc.path, integrationAddress);
     if (redirect) {
-      history.replaceState(history.state, "", BASE + redirect);
+      history.replaceState(navStateForInPage(history.state, BASE + redirect, false), "", BASE + redirect);
       setLoc(readLoc());
       return;
     }
@@ -299,8 +330,13 @@ export function SettingsV2Shell({ onToggleSidebar }: { onToggleSidebar: () => vo
     let resize: ResizeObserver | undefined;
 
     const highlight = (el: HTMLElement) => {
+      // Late-mounted rows and repeated same-anchor picks must reveal their group before it is measured.
+      el.closest("[data-settings-advanced]")?.dispatchEvent(new Event(SETTINGS_TOC_REVEAL_EVENT));
       const row = el.hasAttribute("data-settings-row");
-      const align = () => el.scrollIntoView?.({ block: row ? "center" : "start", behavior: scrollBehavior() });
+      const align = () => {
+        if (streamActive) streamApiRef.current?.lockSpy();
+        el.scrollIntoView?.({ block: row ? "center" : "start", behavior: scrollBehavior() });
+      };
       align();
       // A row can arrive before the settings above it, which move it after the first scroll.
       if (typeof ResizeObserver !== "undefined") {
@@ -342,6 +378,17 @@ export function SettingsV2Shell({ onToggleSidebar }: { onToggleSidebar: () => vo
   }, [loc, routeCategory, resolvedRoute?.anchor, listed, streamActive, integrationUnavailable]);
 
   const navigateCategory = (cat: V2CategoryId, opts?: CategoryNavigationOptions) => {
+    // An explicit anchored pick overrides a manual fold even when the URL is unchanged.
+    // A different paginated category reveals from its hash after it mounts.
+    if (opts?.anchor && (streamActive || cat === routeCategory)) {
+      const page = streamActive
+        ? scroller.current?.querySelector(`[data-settings-v2-stream-section="${cat}"]`)
+        : scroller.current;
+      const target = page?.querySelector<HTMLElement>(
+        `[data-settings-group="${opts.anchor}"], [data-settings-row="${opts.anchor}"], [data-settings-chapter="${opts.anchor}"], [id="${opts.anchor}"]`,
+      );
+      target?.closest<HTMLElement>("[data-settings-advanced]")?.dispatchEvent(new Event(SETTINGS_TOC_REVEAL_EVENT));
+    }
     setLayoutReturn(cat === "interface-layout" ? null : (opts?.returnToLayout ?? null));
     const to = buildV2Href(cat, opts);
     const fullTo = BASE + to;
@@ -351,7 +398,7 @@ export function SettingsV2Shell({ onToggleSidebar }: { onToggleSidebar: () => vo
         setSpiedCategory(cat);
         streamApiRef.current?.jumpTo(cat, opts?.anchor ? () => setLoc(readLoc()) : undefined);
       };
-      const nextState = categoryState(history.state);
+      const nextState = navStateForInPage(categoryState(history.state), fullTo, false);
       if (!navigateOverlay(fullTo, nextState, true, finish)) {
         history.replaceState(nextState, "", fullTo);
         finish();
@@ -361,8 +408,9 @@ export function SettingsV2Shell({ onToggleSidebar }: { onToggleSidebar: () => vo
 
     const syncLoc = () => setLoc(readLoc());
     if (listed) {
-      if (!navigateOverlay(fullTo, { [FROM_LIST]: true }, false, syncLoc)) {
-        history.pushState({ [FROM_LIST]: true }, "", fullTo);
+      const nextState = navStateForInPage({ [FROM_LIST]: true }, fullTo, true);
+      if (!navigateOverlay(fullTo, nextState, false, syncLoc)) {
+        history.pushState(nextState, "", fullTo);
         syncLoc();
       }
     } else {
@@ -379,18 +427,19 @@ export function SettingsV2Shell({ onToggleSidebar }: { onToggleSidebar: () => vo
     const fullTo = BASE + to;
     const syncLoc = () => setLoc(readLoc());
     if (listed) {
-      if (!navigateOverlay(fullTo, { [FROM_LIST]: true }, false, syncLoc)) {
-        history.pushState({ [FROM_LIST]: true }, "", fullTo);
+      const nextState = navStateForInPage({ [FROM_LIST]: true }, fullTo, true);
+      if (!navigateOverlay(fullTo, nextState, false, syncLoc)) {
+        history.pushState(nextState, "", fullTo);
         syncLoc();
       }
     } else if (action === "push" && integration && !integrationUnavailable) {
-      const child = integrationChildState(history.state, integration);
+      const child = navStateForInPage(integrationChildState(history.state, integration), fullTo, true);
       if (!navigateOverlay(fullTo, child, false, syncLoc)) {
         history.pushState(child, "", fullTo);
         syncLoc();
       }
     } else {
-      const nextState = action === "replace" ? history.state : categoryState(history.state);
+      const nextState = navStateForInPage(action === "replace" ? history.state : categoryState(history.state), fullTo, false);
       if (!navigateOverlay(fullTo, nextState, true, syncLoc)) {
         history.replaceState(nextState, "", fullTo);
         syncLoc();
@@ -422,8 +471,11 @@ export function SettingsV2Shell({ onToggleSidebar }: { onToggleSidebar: () => vo
     }
     const target = settingsTarget(url);
     if (target) {
+      const targetQuery = new URLSearchParams({ tab: target.tab });
+      const subParam = SUB[target.tab];
+      if (target.sub && subParam) targetQuery.set(subParam, target.sub);
       const parsed = resolveSettingsV2Route(
-        new URL(`/settings?tab=${encodeURIComponent(target.tab)}${target.anchor ? `#${encodeURIComponent(target.anchor)}` : ""}`, "https://example.invalid"),
+        new URL(`/settings?${targetQuery.toString()}${target.anchor ? `#${encodeURIComponent(target.anchor)}` : ""}`, "https://example.invalid"),
         { taskWorkspace },
       );
       if (parsed) {
@@ -444,8 +496,9 @@ export function SettingsV2Shell({ onToggleSidebar }: { onToggleSidebar: () => vo
     if (steps) return backPastOverlays(steps);
     const fullTo = BASE + preserveSafeUi(href({ name: "settings" }), location);
     const syncLoc = () => setLoc(readLoc());
-    if (!navigateOverlay(fullTo, null, true, syncLoc)) {
-      history.replaceState(null, "", fullTo);
+    const nextState = navStateForInPage(null, fullTo, false);
+    if (!navigateOverlay(fullTo, nextState, true, syncLoc)) {
+      history.replaceState(nextState, "", fullTo);
       syncLoc();
     }
   };
@@ -470,6 +523,61 @@ export function SettingsV2Shell({ onToggleSidebar }: { onToggleSidebar: () => vo
     toMobileList();
   };
 
+  const handleAssistantProfile = useCallback((mgr: string, profile: Record<string, unknown>) => {
+    if (!mgr || !profile || typeof profile !== "object" || Array.isArray(profile)) return;
+    if (profile.manager !== mgr || owner !== credentialOwner()) return;
+    setVerifiedProfile({ manager: mgr, owner, route: routeCategory, profile });
+  }, [owner, routeCategory]);
+
+  const storeMatchesExplicit = !explicitManager
+    || (Boolean(assistantStore) && sameManager(assistantStore?.manager, explicitManager));
+  const verifiedForExplicit =
+    explicitManager
+    && verifiedProfile
+    && verifiedProfile.owner === owner
+    && verifiedProfile.manager === explicitManager
+    && verifiedProfile.route === routeCategory
+      ? verifiedProfile.profile
+      : null;
+  const modifiedAssistant = storeMatchesExplicit
+    ? (assistantStore as unknown as Record<string, unknown> | null)
+    : verifiedForExplicit;
+
+  // The row is drawn only for a hub that has the setting, so the search finds it only then. What a page read of the
+  // assistant shown is newer than the store. The store speaks only for its own assistant: one named in the address
+  // whose profile no page has read yet is taken to lack the setting.
+  const shownManager = explicitManager ?? targetManager;
+  const shownAssistant = verifiedProfile?.owner === owner && verifiedProfile.manager === shownManager
+    ? verifiedProfile.profile
+    : sameManager(assistantStore?.manager, shownManager)
+      ? (assistantStore as unknown as Record<string, unknown> | null)
+      : null;
+  const hasDirectionDecisionsWait = typeof shownAssistant?.direction_decisions_wait === "boolean";
+  const searchResults = useMemo(
+    () => searchV2Settings(query, hasInboxSources, hasWebShells, taskWorkspace, assistantStore?.features, hasDirectionDecisionsWait),
+    [query, hasInboxSources, hasWebShells, taskWorkspace, moduleStates, assistantStore?.features, hasDirectionDecisionsWait],
+  );
+
+  // When "Modified only" is active on an explicit ?manager= that differs from the global assistant store
+  // and the current page has not reported its verified profile yet, fetch and verify that target assistant lazily.
+  useEffect(() => {
+    if (!modifiedOnly || !explicitManager || storeMatchesExplicit || verifiedForExplicit) return;
+    const controller = new AbortController();
+    const fetchOwner = owner;
+    const fetchRoute = routeCategory;
+    api<Record<string, unknown>>("/assistant", {
+      headers: { [MANAGER_HEADER]: explicitManager },
+      signal: controller.signal,
+    })
+      .then((res) => {
+        if (controller.signal.aborted || fetchOwner !== credentialOwner()) return;
+        if (!res || typeof res !== "object" || Array.isArray(res) || res.manager !== explicitManager) return;
+        setVerifiedProfile({ manager: explicitManager, owner: fetchOwner, route: fetchRoute, profile: res });
+      })
+      .catch(() => {});
+    return () => controller.abort();
+  }, [modifiedOnly, explicitManager, storeMatchesExplicit, verifiedForExplicit, owner, routeCategory]);
+
   // Lazy computation: only scan localStorage / assistant fields when the "Modified only" filter is turned ON.
   const hasHiddenModules = useSyncExternalStore(subscribeModuleSwitches, () => modifiedOnly && readModuleSwitches().some(Boolean));
   const sidebarKeepPlaceLocal = useSyncExternalStore(
@@ -478,9 +586,23 @@ export function SettingsV2Shell({ onToggleSidebar }: { onToggleSidebar: () => vo
     () => null,
   );
   const modifiedSet = useMemo(
-    () => (modifiedOnly ? detectModifiedCategories(assistantStore as unknown as Record<string, unknown> | null, hasHiddenModules) : null),
-    [modifiedOnly, assistantStore, hasHiddenModules, sidebarKeepPlaceLocal, loc.search, scrollMode],
+    () => (modifiedOnly
+      ? detectModifiedCategories(modifiedAssistant, hasHiddenModules)
+      : null),
+    [modifiedOnly, modifiedAssistant, hasHiddenModules, sidebarKeepPlaceLocal, loc.search, scrollMode, keepPanelOpen],
   );
+  const inSidebarNav = (id: V2CategoryId) =>
+    (!modifiedOnly || (modifiedSet?.has(id) ?? false)) &&
+    (!short || expanded || SHORT_SETTINGS_IDS.has(id) || activeId === id);
+  const inMobileNav = (id: V2CategoryId) =>
+    !short || expanded || SHORT_SETTINGS_IDS.has(id) || (!listed && activeId === id);
+  const expand = () => setExpanded(true);
+  const hiddenSidebarCount = short && !expanded
+    ? V2_CATEGORIES.filter((c) => (!modifiedOnly || (modifiedSet?.has(c.id) ?? false)) && !inSidebarNav(c.id)).length
+    : 0;
+  const hiddenMobileCount = short && !expanded
+    ? V2_CATEGORIES.filter((c) => !inMobileNav(c.id)).length
+    : 0;
 
   // Integrations owns its detail routes and keeps their shared host mounted as the address changes.
   const page = routeCategory === "integrations" ? routeCategory : `${routeCategory}/${sub ?? ""}`;
@@ -507,18 +629,21 @@ export function SettingsV2Shell({ onToggleSidebar }: { onToggleSidebar: () => vo
     ? <AssistantScopeBar assistantScoped={effectiveAssistantScoped} />
     : null;
 
+  const hideDuplicateLayoutControls = routeCategory === "interface-layout" && !streamActive && !modifiedOnly && !focusMode;
   const headerControls = !phone ? (
     <>
-      <button
-        type="button"
-        data-settings-modified-filter=""
-        aria-pressed={modifiedOnly}
-        onClick={() => setModifiedOnly((v) => !v)}
-        className="sv2-header-chip"
-      >
-        <Icon name="filter" size={11} />
-        <span>{t("settings-v2.filter_modified")}</span>
-      </button>
+      {!hideDuplicateLayoutControls && (
+        <button
+          type="button"
+          data-settings-modified-filter=""
+          aria-pressed={modifiedOnly}
+          onClick={() => setModifiedOnly((v) => !v)}
+          className="sv2-header-chip"
+        >
+          <Icon name="filter" size={11} />
+          <span>{t("settings-v2.filter_modified")}</span>
+        </button>
+      )}
       {!isSubpage && !isIntegrationDetail && (
         <button
           type="button"
@@ -532,17 +657,19 @@ export function SettingsV2Shell({ onToggleSidebar }: { onToggleSidebar: () => vo
           <span>{t(scrollMode ? "settings-v2.view_continuous" : "settings-v2.view_paginated")}</span>
         </button>
       )}
-      <button
-        type="button"
-        data-settings-focus-mode-toggle=""
-        aria-pressed={focusMode}
-        onClick={() => writeSettingsFocusMode(!focusMode)}
-        className="sv2-header-chip"
-        title={t(focusMode ? "settings-v2.focus_mode_exit_hint" : "settings-v2.focus_mode_enter_hint")}
-      >
-        <Icon name={focusMode ? "collapse" : "expand"} size={11} />
-        <span>{t(focusMode ? "settings-v2.focus_mode_exit" : "settings-v2.focus_mode_enter")}</span>
-      </button>
+      {!hideDuplicateLayoutControls && (
+        <button
+          type="button"
+          data-settings-focus-mode-toggle=""
+          aria-pressed={focusMode}
+          onClick={() => writeSettingsFocusMode(!focusMode)}
+          className="sv2-header-chip"
+          title={t(focusMode ? "settings-v2.focus_mode_exit_hint" : "settings-v2.focus_mode_enter_hint")}
+        >
+          <Icon name={focusMode ? "collapse" : "expand"} size={11} />
+          <span>{t(focusMode ? "settings-v2.focus_mode_exit" : "settings-v2.focus_mode_enter")}</span>
+        </button>
+      )}
     </>
   ) : null;
 
@@ -632,6 +759,7 @@ export function SettingsV2Shell({ onToggleSidebar }: { onToggleSidebar: () => vo
       manager={manager}
       linkedManager={isCurrentRoute ? linkedManager : undefined}
       search={isCurrentRoute ? loc.search : ""}
+      revealAdvanced={modifiedOnly && (modifiedSet?.has(cat) ?? false)}
       phone={phone}
       integration={isCurrentRoute ? integration : undefined}
       integrationsSplit={isCurrentRoute ? integrationsSplit : false}
@@ -641,14 +769,16 @@ export function SettingsV2Shell({ onToggleSidebar }: { onToggleSidebar: () => vo
       onGoBack={goBack}
       onPageWide={setExtensionPageWide}
       onOpenSettingsUrl={openSettingsUrl}
+      onAssistantProfile={isCurrentRoute ? handleAssistantProfile : undefined}
     />
   );
 
   const handleSpyCategory = (cat: V2CategoryId) => {
     setSpiedCategory(cat);
-    const to = buildV2Href(cat);
-    if (stripBase(location.pathname) + location.search !== to) {
-      history.replaceState(categoryState(history.state), "", BASE + to);
+    const keepAnchor = cat === routeCategory ? resolvedRoute?.anchor : undefined;
+    const to = buildV2Href(cat, keepAnchor ? { anchor: keepAnchor } : undefined);
+    if (stripBase(location.pathname) + location.search + location.hash !== to) {
+      history.replaceState(navStateForInPage(categoryState(history.state), BASE + to, false), "", BASE + to);
       setLoc(readLoc());
     }
   };
@@ -699,6 +829,9 @@ export function SettingsV2Shell({ onToggleSidebar }: { onToggleSidebar: () => vo
               focusMode={focusMode}
               modifiedOnly={modifiedOnly}
               modifiedSet={modifiedSet}
+              inNav={inSidebarNav}
+              hiddenCount={hiddenSidebarCount}
+              onExpand={expand}
               search={search}
               searchInputRef={searchInputRef}
               contentId={contentId}
@@ -725,7 +858,7 @@ export function SettingsV2Shell({ onToggleSidebar }: { onToggleSidebar: () => vo
                     <SettingsSearchResults {...search} contentId={contentId} />
                   </nav>
                 ) : (
-                  <V2MobileList onPick={search.onPick} />
+                  <V2MobileList inNav={inMobileNav} hiddenCount={hiddenMobileCount} onExpand={expand} onPick={search.onPick} />
                 )}
               </div>
             ) : streamActive ? (
@@ -734,6 +867,7 @@ export function SettingsV2Shell({ onToggleSidebar }: { onToggleSidebar: () => vo
                   api={streamApiRef}
                   scrollerRef={scroller}
                   initialCategory={routeCategory}
+                  initialAnchor={resolvedRoute?.anchor}
                   modifiedOnly={modifiedOnly}
                   modifiedSet={modifiedSet}
                   headerControls={headerControls}
@@ -767,11 +901,14 @@ export function SettingsV2Shell({ onToggleSidebar }: { onToggleSidebar: () => vo
                     ? "true"
                     : undefined
                 }
+                data-interface-layout-wrap={routeCategory === "interface-layout" ? "true" : undefined}
                 className={integrationsSplit ? "flex h-full min-h-0 min-w-0 flex-1 overflow-hidden" : "sv2-wide-wrap"}
                 style={pageAnimation}
               >
                 <div className="min-w-0 flex-1">
-                  {!integrationsSplit && pageHeader && <div className="mb-5">{pageHeader}</div>}
+                  {!integrationsSplit && pageHeader && (
+                    <div className={routeCategory === "interface-layout" ? "mb-3" : "mb-5"}>{pageHeader}</div>
+                  )}
                   {!integrationsSplit && layoutReturnBanner}
                   {integrationUnavailable ? (
                     <Group>
@@ -815,6 +952,9 @@ function V2Sidebar({
   focusMode,
   modifiedOnly,
   modifiedSet,
+  inNav,
+  hiddenCount = 0,
+  onExpand,
   search,
   searchInputRef,
   contentId,
@@ -823,6 +963,9 @@ function V2Sidebar({
   focusMode: boolean;
   modifiedOnly: boolean;
   modifiedSet: Set<V2CategoryId> | null;
+  inNav: (id: V2CategoryId) => boolean;
+  hiddenCount?: number;
+  onExpand?: () => void;
   search: SearchProps;
   searchInputRef: React.RefObject<HTMLInputElement | null>;
   contentId: string;
@@ -864,9 +1007,7 @@ function V2Sidebar({
         ) : (
           <div className="sv2-nav-groups">
             {V2_GROUPS.map((group) => {
-              const items = V2_CATEGORIES.filter(
-                (c) => c.group === group.id && (!modifiedOnly || (modifiedSet?.has(c.id) ?? false)),
-              );
+              const items = V2_CATEGORIES.filter((c) => c.group === group.id && inNav(c.id));
               if (!items.length) return null;
               return (
                 <div key={group.id} data-settings-nav-group={group.id}>
@@ -892,6 +1033,18 @@ function V2Sidebar({
                 </div>
               );
             })}
+            {hiddenCount > 0 && onExpand && (
+              <button
+                type="button"
+                data-settings-more=""
+                onClick={onExpand}
+                className="sv2-nav-item max-sm:min-h-11"
+              >
+                <Icon name="more" size={14} className="shrink-0" />
+                <span className="min-w-0 flex-1 truncate">{t("settings.more_settings")}</span>
+                <span className="shrink-0 tabular-nums text-submeta text-ink-3">{hiddenCount}</span>
+              </button>
+            )}
           </div>
         )}
       </nav>
@@ -1035,12 +1188,22 @@ function SidebarItemRow({
   );
 }
 
-function V2MobileList({ onPick }: { onPick: (id: V2CategoryId) => void }) {
+function V2MobileList({
+  inNav,
+  hiddenCount = 0,
+  onExpand,
+  onPick,
+}: {
+  inNav: (id: V2CategoryId) => boolean;
+  hiddenCount?: number;
+  onExpand?: () => void;
+  onPick: (id: V2CategoryId) => void;
+}) {
   const labsUnseen = useHasUnseenLabs();
   return (
     <nav aria-label={t("settings.categories")} data-settings-v2-mobile-list="">
       {V2_GROUPS.map((group) => {
-        const items = V2_CATEGORIES.filter((c) => c.group === group.id);
+        const items = V2_CATEGORIES.filter((c) => c.group === group.id && inNav(c.id));
         if (!items.length) return null;
         return (
           <Group key={group.id} anchor={`nav-${group.id}`} title={groupLabel(group)}>
@@ -1058,6 +1221,25 @@ function V2MobileList({ onPick }: { onPick: (id: V2CategoryId) => void }) {
           </Group>
         );
       })}
+      {hiddenCount > 0 && onExpand && (
+        <div className="mb-5">
+          <div className="overflow-hidden rounded-card bg-surface shadow-card">
+            <button
+              type="button"
+              data-settings-more=""
+              onClick={onExpand}
+              className="flex w-full items-center gap-3 px-4 py-3 text-left transition-colors hover:bg-hover"
+            >
+              <Icon name="more" size={16} className="shrink-0 text-ink-2" />
+              <div className="min-w-0 flex-1">
+                <div className="text-body-sm font-medium text-ink">{t("settings.more_settings")}</div>
+                <div className="text-label text-ink-3">{t("settings.more_settings_hint", { count: hiddenCount })}</div>
+              </div>
+              <Icon name="chevronRight" size={14} className="shrink-0 text-ink-3" />
+            </button>
+          </div>
+        </div>
+      )}
     </nav>
   );
 }

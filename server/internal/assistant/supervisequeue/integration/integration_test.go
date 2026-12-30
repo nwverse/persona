@@ -202,8 +202,8 @@ func (s *backlogStore) InsertTodoDecision(context.Context, db.TodoDecisionRow) (
 func (s *backlogStore) CommitTodoAnswer(context.Context, string, []db.TodoDecisionRow, map[string]any, time.Time) (*db.TodoRow, []db.TodoDecisionRow, error) {
 	return nil, nil, nil
 }
-func (s *backlogStore) SetTodoDecisionSupersedes(context.Context, string, string, string, time.Time) (*db.TodoDecisionRow, error) {
-	return nil, nil
+func (s *backlogStore) SetTodoDecisionSupersedes(context.Context, string, string, string, time.Time) (*db.TodoDecisionRow, time.Time, error) {
+	return nil, time.Time{}, nil
 }
 func (s *backlogStore) ReportConcern(context.Context, db.TodoDecisionRow, string) (*db.TodoRow, bool, error) {
 	return nil, false, nil
@@ -380,9 +380,12 @@ type recordedSend struct {
 	OnceID    string
 	Text      string
 	Source    string
+	Model     string // the send's model, where the hub records it (setupTestHub)
 }
 
 type backlogHub struct {
+	sendError  func(string) error
+	readPage   func(json.RawMessage) (json.RawMessage, error)
 	mu         sync.Mutex
 	sessions   []proto.Session
 	sends      []recordedSend
@@ -417,6 +420,9 @@ func (h *backlogHub) DeviceCall(_ context.Context, call assistant.DeviceCall) (j
 		}
 		return json.Marshal(map[string]any{"ok": false})
 	case assistant.DeviceSessionItems:
+		if h.readPage != nil {
+			return h.readPage(call.Params)
+		}
 		var in struct {
 			SessionID string `json:"session_id"`
 		}
@@ -447,6 +453,12 @@ func (h *backlogHub) DeviceCall(_ context.Context, call assistant.DeviceCall) (j
 			Text:      in.Text,
 			Source:    srcKind,
 		})
+		if h.sendError != nil {
+			if err := h.sendError(in.OnceID); err != nil {
+				h.mu.Unlock()
+				return nil, err
+			}
+		}
 		h.transcript[in.SessionID] = append(h.transcript[in.SessionID], proto.Item{
 			Role: "user",
 			Kind: proto.KindText,

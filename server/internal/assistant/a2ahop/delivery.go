@@ -14,11 +14,14 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/callerror"
 	"github.com/nwverse/persona/server/internal/assistant/launch/launchadapt"
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/quotaroute"
 	"github.com/nwverse/persona/server/internal/assistant/relaypriority"
+	"github.com/nwverse/persona/server/internal/assistant/safetyrefusal"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/textfmt"
 )
 
 const a2aConfirmFor = 10 * time.Minute
@@ -105,8 +108,15 @@ func (s *Engine) CollabLease(ctx context.Context, t *a2aTask) bool {
 		s.a2aWakes.groups.Live(ctx, t.Owner, t.ID, t.Request, t.Target(), t.Events[0].Text)
 }
 
+// CollabListening says whether t's message already went out when the owner took the turn back, so its answer may still
+// be read for a while. Every send checks CollabLease again.
+func (s *Engine) CollabListening(ctx context.Context, t *a2aTask) bool {
+	return t.State != a2aQueued && len(t.Events) > 0 && t.Events[0].Delivery != a2aQueued &&
+		s.a2aWakes.groups.Listening(ctx, t.Owner, t.ID, t.Request, t.Target(), t.Events[0].Text)
+}
+
 func (s *Engine) A2AProcess(ctx context.Context, st a2aStore, cfg assistantwire.A2AConfig, t *a2aTask) error {
-	if !relaypriority.A2ATerminal(t.State) && !s.CollabLease(ctx, t) {
+	if !relaypriority.A2ATerminal(t.State) && !s.CollabLease(ctx, t) && !s.CollabListening(ctx, t) {
 		t.Fail("The collaboration turn is no longer authorized.", false)
 		return s.A2ASave(ctx, st, t)
 	}
@@ -163,9 +173,12 @@ func (s *Engine) A2AProcess(ctx context.Context, st a2aStore, cfg assistantwire.
 			continue
 		}
 		// Start the bounded delivery wait only when the task is active, not
-		// while it is behind another task in the recipient's FIFO.
-		if e.Kind == "message" && e.Delivery == a2aQueued && e.WaitingSince.IsZero() {
-			t.Events[i].WaitingSince = time.Now().UTC()
+		// while it is behind another task in the recipient's FIFO or outside a refused conversation (safetyrefusal).
+		if e.Kind == "message" && e.Delivery == a2aQueued && e.WaitingSince.IsZero() == !s.d.RefusalStops(ctx, t.Target().Machine, t.Target().Session) {
+			t.Events[i].WaitingSince = time.Time{}
+			if e.WaitingSince.IsZero() {
+				t.Events[i].WaitingSince = time.Now().UTC()
+			}
 			if err := s.A2ASave(ctx, st, t); err != nil {
 				return err
 			}
@@ -357,7 +370,7 @@ func (s *Engine) A2ACheckQueueAlert(ctx context.Context, st a2aStore, cfg assist
 	if row, ok := s.A2ASessionRow(ctx, t.Target()); ok && strings.TrimSpace(row.Title) != "" {
 		label = strings.TrimSpace(row.Title) + " (" + label + ")"
 	}
-	text := relaypriority.FormatA2AQueueAlert(s.lang(ctx), t.ID, label, now.Sub(msgEv.At), msgEv.DeliveryReason, queuedBehindTask)
+	text := relaypriority.FormatA2AQueueAlert(s.lang(ctx), t.ID, label, now.Round(0).Sub(msgEv.At.Round(0)), msgEv.DeliveryReason, queuedBehindTask)
 	t.QueueAlerted = true
 	t.Append(a2aEvent{ID: "persona-queue-alert-" + t.ID, Kind: "progress", Text: text, Delivery: a2aQueued})
 	t.QueueAlertSeq = t.Events[len(t.Events)-1].Seq
@@ -478,6 +491,9 @@ func (s *Engine) A2ADeliver(ctx context.Context, st a2aStore, cfg assistantwire.
 	now := s.a2aWakes.clock()
 	urgent := relaypriority.IsUrgent(t.Priority, t.OwnerAuthorized)
 	allowBusy, canInterrupt := relaypriority.A2ABusyEligible(e.Kind == "message", cfg.PriorityQueueEnabled(), cfg.UrgentInterruptEnabled(), t.Interrupt, urgent, sess.Assistant, sess.Agent, sess.Status, sess.Starting)
+	if s.d.RefusalStops(ctx, to.Machine, to.Session) {
+		return deferOrExpire() // its latest turn was refused for safety (safetyrefusal)
+	}
 	if sess.Assistant && s.A2AOwnerTurnActive(to.Session, now) && !(canInterrupt && relaypriority.OwnerTurnPreemptAllowed(relaypriority.BoolPtrOn(s.settings(ctx).RelayNoInterruptOwnerTurn), true, t.OwnerAuthorized)) {
 		s.A2AHoldInTurn(ctx, t, i, to, from, sess) // the parent sees a child's report at its next tool call (a2a_inturn.go)
 		if _, err := s.A2ASetWaitingReason(ctx, st, t, i, a2aOwnerTurnWaitingReason); err != nil {
@@ -563,6 +579,10 @@ func (s *Engine) A2ADeliver(ctx context.Context, st a2aStore, cfg assistantwire.
 			defer cancel()
 			if !s.CollabLease(wakeCtx, t) {
 				s.a2aWakes.abort(to, senderKey, now)
+				// Nothing went out: say so, or the task would hold the recipient's queue as if it might have.
+				if err := s.A2AReceipt(wakeCtx, st, taskID, seq, a2aQueued, ""); err != nil {
+					s.logf("A2A withdraw %s: %v", taskID, err)
+				}
 				s.A2ASignal()
 				return
 			}
@@ -632,7 +652,7 @@ func (s *Engine) A2ASendNode(ctx context.Context, st a2aStore, taskID string, se
 
 func (s *Engine) A2ASendNodeWithOutcome(ctx context.Context, st a2aStore, taskID string, seq int, to a2aRef, method string, params map[string]any, assistantWake bool) (receipt, reason string, noDelivery bool, err error) {
 	var out relaypriority.A2AReply
-	callErr := s.call(ctx, to.Machine, method, params, &out)
+	callErr := s.call(safetyrefusal.Automatic(ctx), to.Machine, method, params, &out)
 	receipt, reason = out.Receipt(method, to.Session, callErr, assistantWake)
 	if assistantWake && reason == relaypriority.NodeBusyWaitingReason && s.A2AOwnerTurnActive(to.Session, s.a2aWakes.clock()) {
 		reason = a2aOwnerTurnWaitingReason
@@ -676,6 +696,12 @@ func (s *Engine) BudgetA2AReceipt(ctx context.Context, t *a2aTask, e *a2aEvent, 
 	if e.Kind == "progress" {
 		budget = eventFYIBytes
 	}
+	if len(e.Text) <= budget {
+		return e.Text, nil
+	}
+	if !s.relayCanExpandEvent(ctx, to.Machine, to.Session) {
+		return textfmt.ClipBytes(e.Text, budget), nil
+	}
 	return s.budgetSystemEvent(ctx, to.Machine, to.Session, systemEvent{
 		budget: budget, key: DeliveryID(t.ID, e.Seq), title: "A2A task " + t.ID, source: MessageSource(from).Title,
 		status: firstNonEmpty(e.State, e.Kind), payload: e.Text,
@@ -709,7 +735,7 @@ func (s *Engine) A2ALaunchExecutable(ctx context.Context, dev Device, params map
 	if launcher == "" || launcher == "claude" || proto.IsExternalLauncher(launcher) {
 		return ""
 	}
-	if m, ok := s.models().ManagedNamed(ctx, launcher); ok {
+	if m, ok := s.models().ManagedOn(ctx, dev.ID, launcher); ok {
 		if m.AgentType() == "claude" || m.AgentType() == "agy" {
 			return ""
 		}
@@ -811,9 +837,13 @@ func (s *Engine) A2ALaunch(ctx context.Context, st a2aStore, t *a2aTask) error {
 		ctx, cancel := context.WithTimeout(s.runCtx(), agentStartTimeout)
 		defer cancel()
 		var resolved assistantwire.ResolvedLaunchWire
+		var fit models.StartAgent
 		var err error
 		if launchCopy.Resolved != nil {
 			resolved = *launchCopy.Resolved
+			if block := s.models().ResolvedGuardrailBlock(models.WithGuardrailWorkload(ctx, quotaroute.WorkloadSubagentBatch), resolved); block != nil {
+				err = errors.New(block.QuotaNote)
+			}
 		} else {
 			ceiling, ceilingSource := launchCopy.CallerCeiling, launchCopy.CallerCeilingSource
 			if ceiling == "" {
@@ -826,6 +856,7 @@ func (s *Engine) A2ALaunch(ctx context.Context, st a2aStore, t *a2aTask) error {
 					Effort: launchCopy.Effort, Speed: launchCopy.Speed, Capability: launchCopy.Capability, LegacyPermissionMode: permMode,
 				},
 				DraftFn: launchadapt.DraftFromA2ASend, EntryPoint: "a2a_send", Target: &dev,
+				OutAgent:               &fit,
 				IgnorePresetPermission: true, AllowUnlistedExplicitLauncher: true, AllowManagedAgyReadonly: true, FailClosedReadonly: true,
 				Caller: assistantwire.LaunchCallerInput{Ceiling: ceiling, CeilingSource: ceilingSource, ParentMachine: from.Machine, ParentSession: from.Session, Outbound: "allowed"},
 			})
@@ -833,15 +864,13 @@ func (s *Engine) A2ALaunch(ctx context.Context, st a2aStore, t *a2aTask) error {
 		var started proto.Session
 		definite := err != nil
 		if err == nil {
-			s.models().ApplyResolvedToParams(ctx, resolved, request)
+			s.models().ApplyResolvedToParams(ctx, resolved, request, fit)
 			request["prompt"] = Prompt(&taskSnap, &first, from, lang, s.A2ALaunchExecutable(ctx, dev, request))
 			started, err = s.startResolved(assistantwire.WithPlacementTask(ctx, taskID), resolved, request, launchCustodyMeta{
 				ParentMachine: from.Machine, ParentSession: from.Session, Origin: proto.SubagentOriginA2A, A2ATaskID: taskID,
 			})
 			if err == nil && started.SessionID != "" && taintCopy.Active() {
-				if tp, ok := s.d.(contentTaintPropagator); ok {
-					tp.RecordSessionContentTaint(cmp.Or(started.MachineID, mid), started.SessionID, taintCopy)
-				}
+				s.d.RecordSessionContentTaint(cmp.Or(started.MachineID, mid), started.SessionID, taintCopy)
 			}
 			definite = err != nil && !s.startResultUnknown(err) && !s.sendUnknown(err)
 		}
@@ -902,6 +931,41 @@ func (s *Engine) A2ALaunched(ctx context.Context, st a2aStore, t *a2aTask, sessi
 		}
 	}
 	return nil
+}
+
+// FinishDispatch settles a direct dispatch_start launch after the synchronous start attempt ends:
+// an unknown outcome transitions the reserved row to uncertain so reconciliation never starts a
+// second session, while a definite success or failure records the outcome through A2ALaunched.
+func (s *Engine) FinishDispatch(ctx context.Context, start *dispatchStart, session proto.Session, attempted bool, launchErr error) {
+	if start == nil {
+		return
+	}
+	defer s.A2ASignal()
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	if attempted && (s.startResultUnknown(launchErr) || s.sendUnknown(launchErr) || launchErr == nil && session.SessionID == "") {
+		if err := s.A2AReceipt(ctx, start.Store, start.Task.ID, 1, a2aUncertain); err != nil {
+			s.logf("dispatch A2A %s: %v", start.Task.ID, err)
+		}
+		return
+	}
+	why := session.StartError // a definite failure's reason, on the A2A task as the caller was told it
+	if launchErr != nil {
+		why = launchErr.Error()
+	}
+	for range 5 {
+		task, err := DecodeA2A(start.Store.A2AGet(ctx, start.Task.ID))
+		if err == nil && task != nil && task.Launch.Pending {
+			err = s.A2ALaunched(ctx, start.Store, task, session, launchErr != nil || session.StartError != "", why)
+		}
+		if errors.Is(err, errA2AConflict) {
+			continue
+		}
+		if err != nil {
+			s.logf("dispatch A2A %s: %v", start.Task.ID, err)
+		}
+		return
+	}
 }
 
 func NoDelivery(err error) bool { return callerror.A2ANoDelivery(err) }

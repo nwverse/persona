@@ -133,7 +133,7 @@ func (s *Service) replyTick(now time.Time, after time.Duration) {
 	}
 	var looks []look
 	b := &s.reply
-	for _, m := range s.strictFleetMachines() {
+	for _, m := range s.listFleetMachines(false) {
 		asks := false // whether one may ask, read in place: the list is not copied
 		if _, listed := s.nodeSessionsWhere(m.ID, func(c *proto.Session) bool {
 			asks = asks || fleetstate.MayAsk(c, triage)
@@ -194,7 +194,7 @@ func (s *Service) replyTick(now time.Time, after time.Duration) {
 // replyWaits: sess is an agent the user looked at that still waits on their answer, and one to remind of: not muted,
 // not one whose news goes elsewhere (an inbox draft, a Feishu thread, a quiet task's conversation), not too old.
 func (s *Service) replyWaits(machine string, sess proto.Session, now time.Time) bool {
-	if sess.HiddenByDirectory() || !sess.AwaitsReply || sess.State != proto.StateIdle || now.Sub(sess.UpdatedAt) > replyOldest ||
+	if sess.IsHidden() || !sess.AwaitsReply || sess.State != proto.StateIdle || now.Sub(sess.UpdatedAt) > replyOldest ||
 		spaceOf(sess) != "" { // a space's questions are not for the lock screen (doneAlert); no ctx here, so any space
 		return false
 	}
@@ -237,9 +237,10 @@ func (s *Service) remindReply(machine string, sess proto.Session) error {
 	n := Notification{ID: "ntf_" + randomHex(8),
 		Kind: assistantwire.NotifyReply, DeviceID: machine, SessionID: sess.SessionID, Subtitle: s.pushPlace(machine, sess),
 		Title: head, Body: body, RelatedKey: fleetstate.ReplyRelatedKey(sess)}
-	res, err := s.hub.NotifyRequest(ctx, NotifyRequest{Notification: n})
+	notifyCtx := withCardLedger(ctx, cardAgentReply, n.SessionID)
+	res, err := s.hub.NotifyRequest(notifyCtx, NotifyRequest{Notification: n})
 	if err == nil {
-		s.noteCardResult(ctx, cardAgentReply, n, res)
+		s.noteCardResult(notifyCtx, cardAgentReply, n, res)
 	}
 	return err
 }

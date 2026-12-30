@@ -1,9 +1,13 @@
 package permconfirm
 
 import (
+	"cmp"
+	"errors"
 	"slices"
+	"strings"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -15,10 +19,94 @@ import (
 // Nothing else starts such a row: an automatic start and a start without the confirmation still defer it.
 const OwnerConfirmedSource = "owner_confirmed"
 
+// Unverified is p blocked as unverified for cause.
+func Unverified(p assistantwire.TaskPermissionPreview, cause assistantwire.PlanUnverifiedCause) assistantwire.TaskPermissionPreview {
+	p.Reason, p.UnverifiedCause = "unverified", cause
+	if cause != assistantwire.PlanUnverifiedCauseLaunchFailed {
+		p.UnverifiedDetail = ""
+	}
+	return p
+}
+
+var (
+	unverifiedURLPattern   = lazyre.New(`https?://\S+`)
+	unverifiedEmailPattern = lazyre.New(`[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}`)
+	unverifiedTokenPattern = lazyre.New(`(?i)\b(?:bearer\s+\S+|sk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9]{12,})\b`)
+	unverifiedIPv4Pattern  = lazyre.New(`\b(?:\d{1,3}\.){3}\d{1,3}(?::\d+)?\b`)
+	unverifiedPathPattern  = lazyre.New(`(^|[\s"'(\[])(?:[A-Za-z]:\\[^\s"')\]]+|/(?:Users|home|var|tmp|etc|opt|data\d*|root|mnt|srv|Volumes)/[^\s"')\]]+)`)
+)
+
+// UnverifiedLaunchFailure records a launch resolution failure or target drift during permission preview.
+// It logs the raw failure on the server, classifies the row as launch_failed (never target_unresolved),
+// and attaches a short sanitized diagnostic suitable for cards and plan-submission refusals.
+func UnverifiedLaunchFailure(p assistantwire.TaskPermissionPreview, machineID, taskMachine, resolvedMachine string, err error, logf func(string, ...any)) assistantwire.TaskPermissionPreview {
+	p.Machine = cmp.Or(machineID, p.Machine)
+	if logf != nil {
+		if err != nil {
+			logf("preview task permission: machine %s launch resolution failed: %v", p.Machine, err)
+		} else {
+			logf("preview task permission: machine %s resolved to unexpected target (task=%s resolved=%s)", p.Machine, taskMachine, resolvedMachine)
+		}
+	}
+	p = Unverified(p, assistantwire.PlanUnverifiedCauseLaunchFailed)
+	p.UnverifiedDetail = sanitizeUnverifiedDetail(err)
+	return p
+}
+
+func sanitizeUnverifiedDetail(err error) string {
+	if err == nil {
+		return "Launch target drifted to another computer."
+	}
+	if errors.Is(err, ErrExecutionPermissionChanged) {
+		return "Execution permissions changed."
+	}
+	if strings.Contains(err.Error(), "resolved launch drifted from explicit preflight choices") {
+		return "Launch settings drifted from preflight choices."
+	}
+	raw := err.Error()
+	var refusal *assistantwire.LaunchRefusalError
+	if errors.As(err, &refusal) && strings.TrimSpace(refusal.Message) != "" {
+		raw = refusal.Message
+	}
+	return cleanUnverifiedDetail(raw)
+}
+
+func cleanUnverifiedDetail(raw string) string {
+	s := strings.Join(strings.Fields(raw), " ")
+	if s == "" {
+		return ""
+	}
+	s = unverifiedURLPattern.ReplaceAllString(s, "<url>")
+	s = unverifiedEmailPattern.ReplaceAllString(s, "<redacted>")
+	s = unverifiedTokenPattern.ReplaceAllString(s, "<redacted>")
+	s = unverifiedIPv4Pattern.ReplaceAllString(s, "<ip>")
+	s = unverifiedPathPattern.ReplaceAllString(s, "${1}<path>")
+	const maxRunes = 160
+	runes := []rune(s)
+	if len(runes) > maxRunes {
+		s = strings.TrimSpace(string(runes[:maxRunes-1])) + "…"
+	}
+	return s
+}
+
+// unverifiedCause is the cause p's card shows: none unless p is unverified, target_unresolved where the review that
+// blocked it named none.
+func unverifiedCause(p assistantwire.TaskPermissionPreview) assistantwire.PlanUnverifiedCause {
+	if p.Reason != "unverified" {
+		return ""
+	}
+	return cmp.Or(p.UnverifiedCause, assistantwire.PlanUnverifiedCauseTargetUnresolved)
+}
+
+// offerCause is a plan row's cause as a decision card's offer says it: every cause of a row is one of an offer too.
+func offerCause(c assistantwire.PlanUnverifiedCause) assistantwire.OfferUnverifiedCause {
+	return assistantwire.OfferUnverifiedCause(c)
+}
+
 // OwnerConfirmable says the owner may confirm p, a fresh preview, at its requested mode: its permission is unverified
 // only because the launcher's agent is unproven, while the target itself resolved.
 func OwnerConfirmable(p assistantwire.TaskPermissionPreview) bool {
-	return p.Reason == "unverified" && p.Requested != "" && p.Requested != proto.ModePlan &&
+	return p.Reason == "unverified" && p.UnverifiedCause == assistantwire.PlanUnverifiedCauseAgentUnknown && p.Requested != "" && p.Requested != proto.ModePlan &&
 		p.Machine != "" && p.Launcher != "" && p.Agent != "" && p.Host != "" && proto.NodeAbs(p.Workspace)
 }
 

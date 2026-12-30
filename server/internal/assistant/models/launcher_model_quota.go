@@ -46,11 +46,33 @@ func (c *Component) FallbackRestoreBlocked(ctx context.Context, machine, launche
 	if model != "" && (h.AgyQuota() || !found || !h.Unusable() || (h.Kind == ErrKindUsageLimit && c.IsMultiModelQuotaLauncher(ctx, machine, launcher, h.Agent))) {
 		return c.ModelQuotaUnavailable(ctx, machine, launcher, model)
 	}
+	if found && h.AgyQuota() {
+		return h, c.AgyDefaultModelExhausted(ctx, machine, launcher, h.Agent)
+	}
 	return h, found && h.Unusable()
 }
 
 func (c *Component) ModelQuotaUnavailable(ctx context.Context, machine, launcher, model string) (LauncherHealth, bool) {
 	return c.modelQuotaUnavailable(ctx, machine, launcher, model, true)
+}
+
+// ModelQuotaUnavailableNow is ModelQuotaUnavailable after one single-flight on-demand probe for an active
+// Antigravity per-model usage limit whose per-model evidence is at least HealthRecheckThrottle old.
+// Estimated resets never clear a limit on their own; only a passing probe for that model clears it.
+func (c *Component) ModelQuotaUnavailableNow(ctx context.Context, machine, launcher, model string) (LauncherHealth, bool) {
+	h, blocked := c.ModelQuotaUnavailable(ctx, machine, launcher, model)
+	if !blocked || !h.AgyQuota() {
+		return h, blocked
+	}
+	matchedKey, probeModel, matched := c.agyModelQuotaMatch(ctx, machine, launcher, model, h, true)
+	if !matched {
+		return h, true
+	}
+	if time.Since(h.agyModelCooldown(matchedKey).CheckedAt) < HealthRecheckThrottle {
+		return h, true
+	}
+	c.recheckAgyModelQuotaNow(ctx, machine, launcher, matchedKey, probeModel)
+	return c.ModelQuotaUnavailable(ctx, machine, launcher, model)
 }
 
 func (c *Component) modelQuotaUnavailable(ctx context.Context, machine, launcher, model string, allowFetch bool) (LauncherHealth, bool) {
@@ -154,11 +176,20 @@ func (c *Component) agyModelQuotaUnavailable(ctx context.Context, machine, launc
 }
 
 func (c *Component) agyModelQuotaUnavailableWithFetch(ctx context.Context, machine, launcher, model string, h LauncherHealth, allowFetch bool) (LauncherHealth, bool) {
-	if _, blocked := h.AgyModelQuota(model); blocked {
-		return h, true
+	_, _, blocked := c.agyModelQuotaMatch(ctx, machine, launcher, model, h, allowFetch)
+	return h, blocked
+}
+
+func (c *Component) agyModelQuotaMatch(ctx context.Context, machine, launcher, model string, h LauncherHealth, allowFetch bool) (matchedKey, probeModel string, blocked bool) {
+	model = strings.TrimSpace(model)
+	if !h.AgyQuota() || h.State == HealthOK || model == "" {
+		return "", "", false
 	}
-	if !h.AgyQuota() || h.State == HealthOK || model == "" || len(h.LimitFamilies()) == 0 {
-		return h, false
+	if _, ok := h.AgyModelQuota(model); ok {
+		return "model:" + strings.ToLower(model), model, true
+	}
+	if len(h.LimitFamilies()) == 0 {
+		return "", "", false
 	}
 	rows := c.cachedLauncherModelRows(ctx, machine, launcher)
 	if allowFetch && len(rows) == 0 {
@@ -172,12 +203,40 @@ func (c *Component) agyModelQuotaUnavailableWithFetch(ctx context.Context, machi
 			continue
 		}
 		for _, id := range ids {
-			if _, blocked := h.AgyModelQuota(id); blocked {
-				return h, true
+			if _, ok := h.AgyModelQuota(id); ok {
+				return "model:" + strings.ToLower(id), id, true
 			}
 		}
 	}
-	return h, false
+	return "", "", false
+}
+
+// agyModelCatalogAliases returns the cached catalog spellings (ID, Resolved, Aliases) for model on
+// (machine, launcher) without performing a node RPC.
+func (c *Component) agyModelCatalogAliases(ctx context.Context, machine, launcher, model string) []string {
+	model = strings.TrimSpace(model)
+	if model == "" || machine == "" || launcher == "" {
+		return nil
+	}
+	rows := c.cachedLauncherModelRows(ctx, machine, launcher)
+	if len(rows) == 0 {
+		if canon := c.host.Canonical(machine); canon != "" && canon != machine {
+			rows = c.cachedLauncherModelRows(ctx, canon, launcher)
+		}
+	}
+	var out []string
+	for _, m := range rows {
+		ids := append([]string{m.ID, m.Resolved}, m.Aliases...)
+		if !slices.ContainsFunc(ids, func(id string) bool { return id != "" && strings.EqualFold(id, model) }) {
+			continue
+		}
+		for _, id := range ids {
+			if id != "" && !slices.ContainsFunc(out, func(cur string) bool { return strings.EqualFold(cur, id) }) {
+				out = append(out, id)
+			}
+		}
+	}
+	return out
 }
 
 // AgyDefaultModelExhausted: launcher, an Antigravity launcher on machine, has a live quota record naming the model it
@@ -286,7 +345,7 @@ func (c *Component) forgetPreviousAgyAccountQuota(ctx context.Context, machine s
 		}
 		rec.State, rec.Kind, rec.Error, rec.Fails, rec.BlockedReason = HealthOK, "", "", 0, ""
 		rec.LimitModels, rec.LimitResets, rec.ResetsAt, rec.ModelCooldowns = nil, nil, nil, nil
-		rec.CheckedAt = now
+		rec.Source, rec.CheckedAt = "", now
 		changes = append(changes, change{out: *rec, before: before, models: models})
 	}
 	if save {
@@ -415,22 +474,64 @@ func (r LauncherHealth) agyModelCooldown(key string) modelQuotaCooldown {
 	return modelQuotaCooldown{Failures: 1, CheckedAt: r.CheckedAt}
 }
 
-// A reset is only an estimate. Only a real successful call clears a model's quota failure.
+func (r LauncherHealth) agyModelReset(key string, checkedAt time.Time) (time.Time, bool) {
+	if r.Kind != ErrKindUsageLimit || r.State == HealthOK {
+		return time.Time{}, false
+	}
+	reset, ok := r.limitResets()[key]
+	if !ok || reset.IsZero() {
+		return time.Time{}, false
+	}
+	base := checkedAt
+	if base.IsZero() {
+		base = r.CheckedAt
+	}
+	if !base.IsZero() && reset.Sub(base) > HealthLimitMax {
+		return time.Time{}, false
+	}
+	return reset, true
+}
+
+func (r LauncherHealth) agyModelRetryAt(key string) time.Time {
+	cooldown := r.agyModelCooldown(key)
+	next := cooldown.retryAt()
+	if reset, ok := r.agyModelReset(key, cooldown.CheckedAt); ok {
+		if resetAt := reset.Add(LimitContinueAfter); resetAt.After(next) {
+			next = resetAt
+		}
+	}
+	return next
+}
+
+func (r LauncherHealth) agyFallbackRetryAt() time.Time {
+	next := r.CheckedAt.Add((modelQuotaCooldown{Failures: r.Fails}).Delay())
+	if reset, ok := r.LimitReset(); ok {
+		if resetAt := reset.Add(LimitContinueAfter); resetAt.After(next) {
+			next = resetAt
+		}
+	}
+	return next
+}
+
+// AgyQuotaProbe picks the earliest AGY model to probe and reports whether a periodic check is due.
+// Explicit future reset timestamps defer background probes until reset + LimitContinueAfter so
+// multi-day limits do not repeatedly cold-start probes every 30 minutes, while missing or elapsed
+// resets fall back to the bounded 5/10/20/30-minute cooldown. Only a real successful call clears
+// the limit itself; manual, reconnect, and on-demand paths remain immediate.
 func (r LauncherHealth) AgyQuotaProbe(now time.Time) (model string, due bool) {
 	var earliest time.Time
 	for _, key := range r.LimitFamilies() {
 		if !strings.HasPrefix(key, "model:") {
 			continue
 		}
-		cooldown := r.agyModelCooldown(key)
-		next := cooldown.retryAt()
+		next := r.agyModelRetryAt(key)
 		if model == "" || next.Before(earliest) {
 			model = strings.TrimPrefix(key, "model:")
 			earliest = next
 		}
 	}
 	if model == "" {
-		earliest = r.CheckedAt.Add((modelQuotaCooldown{Failures: r.Fails}).Delay())
+		earliest = r.agyFallbackRetryAt()
 	}
 	return model, !now.Before(earliest)
 }
@@ -504,11 +605,10 @@ func (s *Component) HealthRoundDelay(now time.Time, interval time.Duration) time
 				continue
 			}
 			hasModel = true
-			cooldown := h.agyModelCooldown(key)
-			consider(cooldown.retryAt())
+			consider(h.agyModelRetryAt(key))
 		}
 		if !hasModel {
-			consider(h.CheckedAt.Add((modelQuotaCooldown{Failures: h.Fails}).Delay()))
+			consider(h.agyFallbackRetryAt())
 		}
 	}
 	return delay

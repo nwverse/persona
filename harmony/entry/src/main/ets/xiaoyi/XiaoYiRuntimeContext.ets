@@ -1,5 +1,6 @@
 import { common } from '@kit.AbilityKit';
 import { formatXiaoYiError } from '../core/XiaoYiActions';
+import type { XiaoYiDelivery } from '../core/XiaoYiDelivery';
 import { tr } from '../design/Strings';
 import { HeadlessHubFailure, HeadlessHubService } from './HeadlessHubService';
 
@@ -30,7 +31,17 @@ export class XiaoYiRuntimeContext {
     return new HeadlessHubService(ctx);
   }
 
-  static formatError(error: Error): string {
+  static deliveryText(state: XiaoYiDelivery | 'draft' | 'answer_pending'): string {
+    if (state === 'waiting') return tr('xiaoyi_delivery_waiting');
+    if (state === 'failed') return tr('xiaoyi_delivery_failed');
+    if (state === 'unknown') return tr('xiaoyi_delivery_unknown');
+    if (state === 'pending') return tr('xiaoyi_delivery_pending');
+    if (state === 'draft') return tr('xiaoyi_delivery_draft');
+    if (state === 'answer_pending') return tr('xiaoyi_delivery_answer_pending');
+    return '';
+  }
+
+  static formatError(error: Error | HeadlessHubFailure): string {
     const code = error instanceof HeadlessHubFailure ? error.code : (error.message || 'xiaoyi_failed');
     const host = error instanceof HeadlessHubFailure ? error.host : '';
     const target = error instanceof HeadlessHubFailure ? error.target : '';
@@ -51,7 +62,8 @@ function fallbackErrorText(key: string): string {
     case 'xiaoyi_auth_expired': return 'The pairing has expired. Open Persona to pair again.';
     case 'xiaoyi_already_handled': return 'This request was already handled.';
     case 'xiaoyi_ssh_open_app': return 'This Hub connects over an SSH tunnel. Open Persona to run this action.';
-    case 'xiaoyi_unlock_required': return 'Unlock your phone before approving requests.';
+    case 'xiaoyi_unlock_required': return 'Unlock your phone to continue.';
+    case 'xiaoyi_ambiguous': return 'More than one match. Choose the one you want in Persona.';
     case 'xiaoyi_offline': return 'Cannot reach the Hub right now. Check your network connection.';
     case 'xiaoyi_machine_offline': return '{target} is offline. Check that your computer is awake and Persona Link is running.';
     case 'xiaoyi_machine_not_found': return 'Could not find a computer named {target}.';
@@ -64,6 +76,7 @@ function fallbackErrorText(key: string): string {
     case 'xiaoyi_nothing_to_send': return 'Nothing to send.';
     case 'xiaoyi_water_not_enabled': return 'First add Water tracking in Health inside Persona.';
     case 'xiaoyi_recording_module_off': return 'Meeting recording is off on this hub.';
+    case 'personal_todos_module_off': return 'Personal To-dos is turned off on this server.';
     case 'xiaoyi_timeout': return 'The Hub is taking longer than expected. Open Persona to view progress.';
     case 'xiaoyi_rate_limited': return 'Too many items pushed recently. Try again later.';
     case 'xy2_watch_not_found': return 'Could not find a matching watch rule.';

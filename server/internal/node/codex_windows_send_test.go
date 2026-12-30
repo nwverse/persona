@@ -1,3 +1,5 @@
+//go:build !node_shard || node_codex
+
 package node
 
 import (
@@ -9,6 +11,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orca"
 	"github.com/nwverse/persona/server/internal/orcart/orcarttest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -35,13 +39,13 @@ func cxWinTall() string {
 	return strings.Join(all, "\n")
 }
 
-// withCodexWindowsPaste makes the node send to Codex as it does on Windows (on) or elsewhere (off), with short waits.
-func withCodexWindowsPaste(t *testing.T, on bool) {
+// withCodexWindowsPaste makes n send to Codex as it does on Windows (on) or elsewhere (off), with short waits.
+func withCodexWindowsPaste(t *testing.T, n *Node, on bool) {
 	t.Helper()
-	oldOn, oldShow, oldGap := codexWaitsForPaste, codexPasteShowBase, orcaSubmitGap
-	codexWaitsForPaste = func() bool { return on }
-	codexPasteShowBase, orcaSubmitGap = 300*time.Millisecond, time.Millisecond
-	t.Cleanup(func() { codexWaitsForPaste, codexPasteShowBase, orcaSubmitGap = oldOn, oldShow, oldGap })
+	oldGap := orcaSubmitGap
+	orcaSubmitGap = time.Millisecond
+	n.codexPaste = codexstart.PasteTiming{Waits: on, ShowBase: 300 * time.Millisecond, PerRune: 2 * time.Millisecond}
+	t.Cleanup(func() { orcaSubmitGap = oldGap })
 }
 
 func TestCodexWindowsSendEntersOnceTheBoxShowsThePaste(t *testing.T) {
@@ -84,7 +88,6 @@ func TestCodexWindowsSendEntersOnceTheBoxShowsThePaste(t *testing.T) {
 			if tc.enter {
 				want = append(want, "\r")
 			}
-			withCodexWindowsPaste(t, tc.windows)
 			oldStep, oldPoll, oldConfirm := codexStep, codexPoll, codexConfirm
 			codexStep, codexPoll, codexConfirm = 5*time.Millisecond, 10*time.Millisecond, 300*time.Millisecond
 			if tc.submitted {
@@ -93,13 +96,14 @@ func TestCodexWindowsSendEntersOnceTheBoxShowsThePaste(t *testing.T) {
 			t.Cleanup(func() { codexStep, codexPoll, codexConfirm = oldStep, oldPoll, oldConfirm })
 
 			n, _, o, procs, home := orcaNode(t)
+			withCodexWindowsPaste(t, n, tc.windows)
 			writeOrcaCodexRollout(t, home, orcaCwd)
 			o.SetTerminals(orcaTerm("term_1", "tab1", "leaf1", "codex"))
 			o.SetWorktrees(orcarttest.Worktree("repo::"+orcaCwd, orcaCwd, "refs/heads/feature-x",
 				orcarttest.Agent("tab1:leaf1", "codex", "done")))
-			procs.set("tab1:leaf1", orcaProc{pid: 5154, agent: "codex"})
+			procs.set("tab1:leaf1", orca.NewProc(5154, "codex", "", time.Time{}, ""))
 			n.mu.Lock()
-			n.panes["orca:tab1:leaf1"] = cxID
+			n.panes.Bind(n.paneGrants(), "orca:tab1:leaf1", cxID)
 			n.mu.Unlock()
 			if err := n.refreshHosts(context.Background()); err != nil {
 				t.Fatalf("refreshHosts: %v", err)
@@ -171,8 +175,8 @@ func TestCodexWindowsSendEntersOnceTheBoxShowsThePaste(t *testing.T) {
 // The same on herdr on Windows: the paste goes in as text and enter is pressed once the box shows it, not through
 // agent.prompt or a timed enter.
 func TestCodexWindowsSendOnHerdr(t *testing.T) {
-	withCodexWindowsPaste(t, true)
 	n, f, _ := codexNode(t, proto.StatusIdle)
+	withCodexWindowsPaste(t, n, true)
 	f.setScreen(cxPane, cxEmpty)
 	var mu sync.Mutex
 	pasted, submitted, swallowed, looks := false, false, false, 0
@@ -217,55 +221,5 @@ func TestCodexWindowsSendOnHerdr(t *testing.T) {
 	}
 	if got := f.trace("pane.send_keys"); len(got) != 1 {
 		t.Fatalf("keys %v, want one enter", got)
-	}
-}
-
-// codexBoxShows: the whole message is in the box, as the first message's check reads it, with at most Codex's status
-// row under it (Orca without blank rows, Codex without its shortcuts hint while the box holds text).
-func TestCodexBoxShows(t *testing.T) {
-	chip := fmt.Sprintf("[Pasted Content %d chars]", len([]rune(cxWinText)))
-	first2 := strings.Join(strings.Split(cxWinText, "\n")[:2], "\n")
-	for _, tc := range []struct {
-		draft string
-		want  bool
-	}{
-		{cxWinText, true},
-		{strings.ReplaceAll(cxWinText, " ", "\n "), true}, // rows the pane wrapped
-		{cxWinText + "\ngpt-6 low · ~\\project", true},
-		{cxWinText + "\ngpt-6 low · /work/project", true},
-		{cxWinText + "\ngpt-6 low · C:\\Users\\me\\project", true},
-		{cxWinText + "\ngpt-6 low ·\n~\\a\\long\\project\\path", true}, // the status row wrapped
-		{chip, true},
-		{chip + "\ngpt-6 low · ~\\project", true},
-		{"", false},
-		{"Ask Codex to do anything\ngpt-6 low · ~\\project", false},
-		{first2, false},
-		{first2 + "\ngpt-6 low · ~\\project", false},
-		{cxWinText + "\nsomething else typed in the box", false},
-		{cxWinText + "\nsomething else typed in the box\ngpt-6 low · ~\\project", false}, // not part of the status row
-		{"[Pasted Content 12 chars]\ngpt-6 low · ~\\project", false},
-	} {
-		if got := codexBoxShows(tc.draft, cxWinText); got != tc.want {
-			t.Errorf("codexBoxShows(%q) = %v, want %v", tc.draft, got, tc.want)
-		}
-	}
-	// A box too short for the message shows its end, which is enough once it shows that end over enough rows.
-	tall := cxWinTall()
-	rows := strings.Split(tall, "\n")
-	status := "\ngpt-6 low · ~\\project"
-	for _, tc := range []struct {
-		draft string
-		want  bool
-	}{
-		{strings.Join(rows[4:], "\n") + status, true},                                  // lines 5 to 40
-		{"short lines.\n" + strings.Join(rows[1:], "\n"), true},                        // its top row a wrapped line's end
-		{strings.Join(rows[37:], "\n") + status, false},                                // three rows: too few to tell
-		{strings.Join(rows[4:30], "\n") + status, false},                               // not the end
-		{strings.Join(rows[4:], "\n") + "\nline 41" + status, false},                   // more than the message
-		{strings.Join(rows[4:20], "\n") + "\n" + strings.Join(rows[30:], "\n"), false}, // a part left out
-	} {
-		if got := codexBoxShows(tc.draft, tall); got != tc.want {
-			t.Errorf("codexBoxShows(%q) = %v, want %v", tc.draft, got, tc.want)
-		}
 	}
 }

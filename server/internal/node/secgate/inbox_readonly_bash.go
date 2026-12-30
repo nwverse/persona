@@ -2,8 +2,8 @@
 // (W8-2b-1, Refs #33387). The four fail-closed layers moved here from the node root's
 // inbox_readonly_bash.go; the node root keeps a thin *Node adapter that supplies the
 // strongly typed InboxBashHost port and the pre-judged InboxGateVerdict. secgate never
-// imports internal/node or internal/larkgate, so the Lark verdict is precomputed by the
-// root and handed in as values.
+// imports the internal/node root package or larkgate, so the Lark verdict is precomputed
+// by the root and handed in as values.
 package secgate
 
 import (
@@ -213,7 +213,7 @@ func firstNonEmpty(v ...string) string {
 }
 
 // pathWithin reports whether p is dir or inside dir using the same lexical separator
-// rule as the node root's taskworkspace/local.Within.
+// rule as the node root's node/taskworkspace/local.Within.
 func pathWithin(p, dir string) bool {
 	return p == dir || strings.HasPrefix(p, dir+string(filepath.Separator))
 }
@@ -1566,7 +1566,7 @@ func (b *inboxBash) inboxReadOnlyPathAllowed(arg, baseCwd string, recursive bool
 		return false
 	}
 	// Reject @response-file operands (e.g. GNU binutils strings @list) and file: URIs fail-closed.
-	if strings.HasPrefix(arg, "@") || strings.HasPrefix(strings.ToLower(arg), "file:") {
+	if strings.HasPrefix(arg, "@") || strings.HasPrefix(identity.FoldName(arg), "file:") {
 		return false
 	}
 	// Reject ~otheruser syntax; allow "~" and "~/..." only when home is known.
@@ -1757,7 +1757,7 @@ var inboxHomeForbiddenFiles = map[string]bool{
 
 func (b *inboxBash) isInboxExtraForbiddenReadPath(cand, home string, recursive bool) bool {
 	clean := filepath.Clean(cand)
-	lowerSlash := strings.ToLower(filepath.ToSlash(clean))
+	lowerSlash := identity.FoldName(filepath.ToSlash(clean))
 	if lowerSlash == "/proc" || strings.HasPrefix(lowerSlash, "/proc/") {
 		return true
 	}
@@ -1778,17 +1778,19 @@ func (b *inboxBash) isInboxExtraForbiddenReadPath(cand, home string, recursive b
 	if realHome := b.h.resolveExisting(homeClean); realHome != "" && realHome != homeClean {
 		homes = append(homes, realHome)
 	}
+	fc := identity.FoldName(clean) // names as the file system compares them, on both sides
 	for _, h := range homes {
-		if !pathWithin(clean, h) {
+		fh := identity.FoldName(h)
+		if !pathWithin(fc, fh) {
 			continue
 		}
-		if clean == h {
+		if fc == fh {
 			if recursive {
 				return true
 			}
 			continue
 		}
-		rel, err := filepath.Rel(h, clean)
+		rel, err := filepath.Rel(fh, fc)
 		if err != nil || rel == "." {
 			return recursive
 		}
@@ -1798,7 +1800,7 @@ func (b *inboxBash) isInboxExtraForbiddenReadPath(cand, home string, recursive b
 			// Block ~/.config as a recursive root and direct access under ~/.config.
 			return true
 		}
-		if !hasRest && rest == "" && inboxHomeForbiddenFiles[strings.ToLower(top)] {
+		if !hasRest && rest == "" && inboxHomeForbiddenFiles[top] {
 			return true
 		}
 	}

@@ -9,8 +9,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/modules/computer-use/internal/formfill"
 	"github.com/nwverse/persona/server/internal/proto"
+	"pgregory.net/rapid"
 )
 
 const (
@@ -26,7 +27,7 @@ const (
 func computerFillTest(t *testing.T, mode string, values ...string) (string, proto.ComputerSecretFill) {
 	t.Helper()
 	mem := computerFillMemory
-	computerFillMemory = nodekit.NewFillMemory()
+	computerFillMemory = formfill.NewFillMemory()
 	t.Cleanup(func() { computerFillMemory = mem })
 	// Stage the synthetic values through the injected ticket taker (the core secret stage's role), one use like the
 	// real stage: startComputerFill takes the ticket once and stop zeroes the returned bytes.
@@ -58,7 +59,10 @@ call) tool="$4"; input=$(cat); printf '%s\n%s\n' "$tool" "$input" >> "$d/calls.l
   case "$tool" in
   get_window_state)
     n=$(cat "$d/reads" 2>/dev/null || echo 0); n=$((n+1)); echo $n > "$d/reads"; mode=$(cat "$d/mode")
-    if [ "$mode" = secure ] || { [ "$mode" = flip ] && [ $n -eq 1 ]; }; then
+    if [ "$mode" = read-fail ] && [ $n -gt 1 ]; then
+      printf 'window state unavailable\n' >&2; exit 2
+    fi
+    if [ "$mode" = secure ] || { { [ "$mode" = flip ] || [ "$mode" = read-fail ]; } && [ $n -eq 1 ]; }; then
       el='{"element_index": 2, "element_token": "s00000001:2", "role": "AXTextField", "value": "", "value_description": "contains secure text"}'
     else
       el='{"element_index": 2, "element_token": "s00000001:2", "role": "AXTextField", "value": "x"}'
@@ -156,7 +160,7 @@ func TestComputerFillPutsValuesOnlyIntoCuaDriversInput(t *testing.T) {
 	if strings.Join(tools, " ") != "run_steps run_steps get_window_state run_steps run_steps get_window_state run_steps" {
 		t.Fatalf("calls: %v", tools)
 	}
-	code, _ := nodekit.CurrentCode([]byte(fillTestOTP), time.Now())
+	code, _ := formfill.CurrentCode([]byte(fillTestOTP), time.Now())
 	if a := stepArgs(calls[0], 0, "type_text"); a["text"] != computerFillUser || calls[0].args["app"] != computerFillApp || calls[0].args["session"] != "persona-c1" || calls[0].args["observe"] != nil {
 		t.Fatalf("the user name's run: %s", calls[0].input)
 	}
@@ -256,6 +260,27 @@ func TestComputerFillEmptiesAFieldThatShowsThePassword(t *testing.T) {
 	}
 }
 
+// When the post-fill get_window_state read fails, Persona still empties the probed password field using its known token.
+func TestComputerFillEmptiesFieldWhenPostFillReadFails(t *testing.T) {
+	dir, sec := computerFillTest(t, "read-fail", computerFillUser, fillTestPassword)
+	_, err := computerCall(context.Background(), computerFillParams(t, sec, `{"app": "com.example.signin", "steps": [
+		{"set_value": {"role": "textfield", "name": "Password", "secret": "op://Personal/Example Login/password"}},
+		{"click": {"role": "button", "name": "Sign In"}}]}`))
+	if err == nil || !strings.Contains(err.Error(), "emptied the field") {
+		t.Fatalf("want the stop after the fill: %v", err)
+	}
+	calls := fakeCuaCalls(t, dir)
+	last := calls[len(calls)-1]
+	if a := stepArgs(last, 0, "set_value"); last.tool != "run_steps" || a["element_token"] != "s00000001:2" || a["value"] != "" {
+		t.Fatalf("expected password field to be emptied via fallback token, got last call %s: %s", last.tool, last.input)
+	}
+	for _, c := range calls {
+		if stepArgs(c, 0, "click") != nil {
+			t.Fatal("the steps after the password ran")
+		}
+	}
+}
+
 func TestComputerFillHidesValuesInAFailure(t *testing.T) {
 	_, sec := computerFillTest(t, "secure", computerFillUser, fillTestPassword)
 	_, err := computerCall(context.Background(), computerFillParams(t, sec, `{"app": "com.example.signin", "steps": [
@@ -335,4 +360,181 @@ func TestFillJSONStringWritesWhatEncodingJSONReads(t *testing.T) {
 			t.Errorf("%q: %q %v", v, back, err)
 		}
 	}
+}
+
+func TestComputerFillRejectsCrossSessionOverrideAndKeepsScrubbingBound(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		args string
+	}{
+		{
+			name: "different_session_string",
+			args: `{"session": "other-session", "app": "com.example.signin", "steps": [{"type_text": {"role": "textfield", "name": "Username", "secret": "op://Personal/Example Login/username"}}]}`,
+		},
+		{
+			name: "empty_session_string",
+			args: `{"session": "", "app": "com.example.signin", "steps": [{"type_text": {"role": "textfield", "name": "Username", "secret": "op://Personal/Example Login/username"}}]}`,
+		},
+		{
+			name: "null_session",
+			args: `{"session": null, "app": "com.example.signin", "steps": [{"type_text": {"role": "textfield", "name": "Username", "secret": "op://Personal/Example Login/username"}}]}`,
+		},
+		{
+			name: "numeric_session",
+			args: `{"session": 42, "app": "com.example.signin", "steps": [{"type_text": {"role": "textfield", "name": "Username", "secret": "op://Personal/Example Login/username"}}]}`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir, sec := computerFillTest(t, "secure", computerFillUser, fillTestPassword)
+			_, err := computerCall(context.Background(), computerFillParams(t, sec, tc.args))
+			if err == nil || !strings.HasPrefix(err.Error(), "Nothing was filled") {
+				t.Fatalf("expected secret fill refusal for %s, got err=%v", tc.name, err)
+			}
+			if calls := fakeCuaCalls(t, dir); len(calls) != 0 {
+				t.Fatalf("Cua Driver must not be invoked on session override: %v", calls)
+			}
+		})
+	}
+
+	// Explicitly repeating the conversation's own session remains allowed.
+	dir, sec := computerFillTest(t, "secure", computerFillUser)
+	res, err := computerCall(context.Background(), computerFillParams(t, sec,
+		`{"session": "persona-c1", "app": "com.example.signin", "steps": [{"type_text": {"role": "textfield", "name": "Username", "secret": "op://Personal/Example Login/username"}}]}`))
+	if err != nil {
+		t.Fatalf("same-session secret fill failed: %v", err)
+	}
+	if strings.Contains(string(res.Output)+res.Text, "synthetic-user") {
+		t.Fatalf("secret leaked in response: %s", res.Output)
+	}
+	if calls := fakeCuaCalls(t, dir); len(calls) != 1 || calls[0].args["session"] != "persona-c1" {
+		t.Fatalf("unexpected calls: %v", calls)
+	}
+}
+
+func TestComputerFillRejectsPressKeyModifierChordsAndBareModifiers(t *testing.T) {
+	badKeys := []string{
+		`"cmd+c"`,
+		`"cmd+a"`,
+		`"command+v"`,
+		`"ctrl+c"`,
+		`"Control+A"`,
+		`"shift+tab"`,
+		`"alt+f4"`,
+		`"cmd+shift+c"`,
+		`"cmd-c"`,
+		`"ctrl-a"`,
+		`"cmd c"`,
+		`"⌘c"`,
+		`"cmd"`,
+		`"control"`,
+		`"shift"`,
+		`""`,
+		`["cmd", "c"]`,
+	}
+	for _, keyJSON := range badKeys {
+		t.Run(keyJSON, func(t *testing.T) {
+			dir, sec := computerFillTest(t, "secure", computerFillUser)
+			args := `{"app": "com.example.signin", "steps": [{"type_text": {"role": "textfield", "name": "Username", "secret": "op://Personal/Example Login/username"}}, {"press_key": {"key": ` + keyJSON + `}}]}`
+			_, err := computerCall(context.Background(), computerFillParams(t, sec, args))
+			if err == nil || !strings.HasPrefix(err.Error(), "Nothing was filled") {
+				t.Fatalf("expected refusal for press_key key=%s, got err=%v", keyJSON, err)
+			}
+			if calls := fakeCuaCalls(t, dir); len(calls) != 0 {
+				t.Fatalf("Cua Driver must not be invoked for press_key key=%s: %v", keyJSON, calls)
+			}
+		})
+	}
+
+	// Single unmodified keys still work.
+	for _, okKey := range []string{"return", "tab", "escape", "delete", "page_down", "page-down", "a"} {
+		t.Run("allow_"+okKey, func(t *testing.T) {
+			_, sec := computerFillTest(t, "secure", computerFillUser)
+			keyRaw, _ := json.Marshal(okKey)
+			args := `{"app": "com.example.signin", "steps": [{"type_text": {"role": "textfield", "name": "Username", "secret": "op://Personal/Example Login/username"}}, {"press_key": {"key": ` + string(keyRaw) + `}}]}`
+			if _, err := computerCall(context.Background(), computerFillParams(t, sec, args)); err != nil {
+				t.Fatalf("expected press_key %q to succeed, got %v", okKey, err)
+			}
+		})
+	}
+}
+
+func TestFillElementHidesRejectsNegatedOrSubstringSecureDescriptions(t *testing.T) {
+	negated := []string{
+		"insecure",
+		"insecure text field",
+		"unsecure",
+		"unsecure input",
+		"nonsecure text",
+		"non-secure text",
+		"non_secure",
+		"not secure",
+		"not a secure text field",
+		"contains no secure text",
+		"without secure text",
+		"",
+	}
+	for _, desc := range negated {
+		el := fillElement{Role: "AXTextField", Value: "", Description: desc}
+		if el.hides([]byte(fillProbe)) {
+			t.Errorf("fillElement{Description: %q}.hides(probe) = true, want false", desc)
+		}
+	}
+
+	accepted := []string{
+		"contains secure text",
+		"secure text",
+		"Secure Text Field",
+		"secure",
+		"not empty, contains secure text",
+	}
+	for _, desc := range accepted {
+		el := fillElement{Role: "AXTextField", Value: "", Description: desc}
+		if !el.hides([]byte(fillProbe)) {
+			t.Errorf("fillElement{Description: %q}.hides(probe) = false, want true", desc)
+		}
+		elEcho := fillElement{Role: "AXTextField", Value: fillProbe, Description: desc}
+		if elEcho.hides([]byte(fillProbe)) {
+			t.Errorf("fillElement{Description: %q, Value: %q}.hides(probe) = true, want false", desc, fillProbe)
+		}
+	}
+}
+
+func TestRapidComputerFillKeyAndSecureDescriptionInvariants(t *testing.T) {
+	rapid.Check(t, func(rt *rapid.T) {
+		mod := rapid.SampledFrom([]string{"cmd", "command", "ctrl", "control", "alt", "opt", "option", "shift", "meta", "super", "fn"}).Draw(rt, "mod")
+		if rapid.Bool().Draw(rt, "upperMod") {
+			mod = strings.ToUpper(mod)
+		}
+		sep := rapid.SampledFrom([]string{"+", "-", "_", " ", ","}).Draw(rt, "sep")
+		target := rapid.SampledFrom([]string{"a", "c", "v", "x", "tab", "return", "f4"}).Draw(rt, "target")
+		chord := mod + sep + target
+		if validFillPressKey(chord) {
+			rt.Fatalf("validFillPressKey(%q) = true, want false", chord)
+		}
+		if validFillPressKey(mod) {
+			rt.Fatalf("validFillPressKey(%q) = true for bare modifier, want false", mod)
+		}
+		sym := rapid.SampledFrom([]string{"⌘", "⌃", "⌥", "⇧"}).Draw(rt, "sym")
+		if validFillPressKey(sym + target) {
+			rt.Fatalf("validFillPressKey(%q) = true, want false", sym+target)
+		}
+
+		// Prefixed or negated secure descriptions must never be treated as password fields.
+		badPrefix := rapid.SampledFrom([]string{"in", "un", "non"}).Draw(rt, "badPrefix")
+		suffix := rapid.SampledFrom([]string{"", " text", " field", " input"}).Draw(rt, "suffix")
+		if isSecureFieldDescription(badPrefix + "secure" + suffix) {
+			rt.Fatalf("isSecureFieldDescription(%q) = true, want false", badPrefix+"secure"+suffix)
+		}
+		negWord := rapid.SampledFrom([]string{"not", "non", "no", "without", "never"}).Draw(rt, "negWord")
+		negSep := rapid.SampledFrom([]string{" ", "-", "_", "/"}).Draw(rt, "negSep")
+		if isSecureFieldDescription(negWord + negSep + "secure" + suffix) {
+			rt.Fatalf("isSecureFieldDescription(%q) = true, want false", negWord+negSep+"secure"+suffix)
+		}
+
+		// Positive standalone "secure" without negation must be recognized.
+		posPrefix := rapid.SampledFrom([]string{"", "contains ", "holds ", "field "}).Draw(rt, "posPrefix")
+		if !isSecureFieldDescription(posPrefix + "secure" + suffix) {
+			rt.Fatalf("isSecureFieldDescription(%q) = false, want true", posPrefix+"secure"+suffix)
+		}
+	})
 }

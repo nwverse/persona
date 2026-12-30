@@ -1,3 +1,5 @@
+//go:build !node_shard || node_assistant
+
 package node
 
 import (
@@ -5,17 +7,16 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/i18n"
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/prompts"
 )
-
-// testToneCard stands for the manager's rendered tone card block (style_instructions); the node treats it as opaque.
-const testToneCard = "<tone-card name=\"Short\">\nKey points first, no greetings.\n</tone-card>"
 
 // The system layer is the policy, then the card after one blank line; without a card it is the policy byte for byte,
 // and an empty card leaves the execution fingerprint exactly as it was before the field existed.
@@ -61,9 +62,9 @@ func TestStyleInstructionsJoinAfterPolicyAndKeepFingerprints(t *testing.T) {
 }
 
 // Exercise the RPC decoder, the real process start, state persistence and resume: absent keeps the stored card, ""
-// clears it, a value sets it, and Claude gets one --append-system-prompt with the policy first.
+// clears it, a value sets it, and Claude gets one appended prompt with the policy first.
 func TestAssistantStyleInstructionsStartupResumeAndClear(t *testing.T) {
-	f := cliTestBash(t)
+	f := cliPromptTest(t)
 	cwd := t.TempDir()
 	policy := prompts.RenderSupervisionInstructions()
 	send := func(id, text string, extra map[string]any) string {
@@ -85,12 +86,6 @@ func TestAssistantStyleInstructionsStartupResumeAndClear(t *testing.T) {
 		f.idle(t, result.ID)
 		return result.ID
 	}
-	argv := func() string {
-		t.Helper()
-		b, _ := os.ReadFile(filepath.Join(f.dir, "cli-argv"))
-		_ = os.Remove(filepath.Join(f.dir, "cli-argv"))
-		return string(b)
-	}
 	resumable := func(id string) {
 		t.Helper()
 		path := filepath.Join(t.TempDir(), id+".jsonl")
@@ -102,11 +97,9 @@ func TestAssistantStyleInstructionsStartupResumeAndClear(t *testing.T) {
 		f.n.mu.Unlock()
 	}
 
-	// No card: the argv is what it was before cards existed.
+	// No card: Claude gets the supervision policy alone.
 	plain := send("", "Ordinary chat", map[string]any{"supervision_instructions": policy})
-	if args := argv(); !strings.Contains(args, "--append-system-prompt "+policy+" ") || strings.Count(args, "--append-system-prompt") != 1 || strings.Contains(args, "tone-card") {
-		t.Fatalf("a conversation without a card did not start on the policy alone: %q", args)
-	}
+	f.checkClaudeSystemPrompt(t, runtime.GOOS, policy)
 	if st, _ := f.n.state.get(plain); st.StyleInstructions != "" {
 		t.Fatal("a conversation without a card stored one")
 	}
@@ -114,37 +107,41 @@ func TestAssistantStyleInstructionsStartupResumeAndClear(t *testing.T) {
 	// A card with a policy: one flag, the policy first.
 	id := send("", "Toned chat", map[string]any{"supervision_instructions": policy, "style_instructions": testToneCard})
 	first := f.proc(id)
-	args := argv()
-	if strings.Count(args, "--append-system-prompt") != 1 || !strings.Contains(args, "--append-system-prompt "+joinInstructionRemainderAndPolicy(policy, testToneCard)) {
-		t.Fatalf("Claude did not get the policy and the card as one system-layer text: %q", args)
-	}
+	f.checkClaudeSystemPrompt(t, runtime.GOOS, nodeassistant.JoinInstructionRemainderAndPolicy(policy, testToneCard))
 	if st, _ := f.n.state.get(id); st.StyleInstructions != testToneCard || st.SupervisionInstructions != policy {
 		t.Fatal("state did not keep the card apart from the policy")
 	}
 
 	// The key absent (an A2A delivery, a node-local send): the stored card stays and nothing restarts.
 	send(id, "Absent key", map[string]any{"supervision_instructions": policy})
-	if f.proc(id) != first || f.proc(id).model.StyleInstructions != testToneCard {
+	if f.proc(id) != first || nowOf(f.proc(id)).Model.StyleInstructions != testToneCard {
 		t.Fatal("an absent style_instructions dropped or restarted the card")
 	}
 	if _, err := f.n.assistantSend(context.Background(), id, cwd, "", "Local resend", nil, "", ""); err != nil {
 		t.Fatal(err)
 	}
 	f.idle(t, id)
-	if f.proc(id) != first || f.proc(id).model.StyleInstructions != testToneCard {
+	if f.proc(id) != first || nowOf(f.proc(id)).Model.StyleInstructions != testToneCard {
 		t.Fatal("a node-local send lost the stored card")
 	}
 
-	// "" clears it: an idle conversation resumes in a new process on the policy alone.
+	// Before compaction, "" keeps the frozen card without restarting.
+	send(id, "Card removed before compaction", map[string]any{"supervision_instructions": policy, "style_instructions": ""})
+	if f.proc(id) != first || nowOf(f.proc(id)).Model.StyleInstructions != testToneCard {
+		t.Fatal("frozen conversation altered or restarted its tone card before compaction")
+	}
+	// After compaction, "" clears it: an idle conversation resumes in a new process on the policy alone.
 	resumable(id)
-	_ = argv()
+	f.n.contextCompacted(id)
+	_ = os.Remove(filepath.Join(f.dir, "cli-argv"))
 	send(id, "Card removed", map[string]any{"supervision_instructions": policy, "style_instructions": ""})
 	cleared := f.proc(id)
-	if cleared == first || cleared.model.StyleInstructions != "" {
+	if cleared == first || nowOf(cleared).Model.StyleInstructions != "" {
 		t.Fatal("an explicit empty card did not clear it")
 	}
-	if args := argv(); !strings.Contains(args, "--resume "+id) || !strings.Contains(args, "--append-system-prompt "+policy+" ") || strings.Contains(args, "tone-card") {
-		t.Fatalf("the cleared conversation did not resume on the policy alone: %q", args)
+	f.checkClaudeSystemPrompt(t, runtime.GOOS, policy)
+	if args := f.file("cli-argv"); !strings.Contains(args, "--resume "+id) {
+		t.Fatalf("the cleared conversation did not resume: %q", args)
 	}
 	if st, _ := f.n.state.get(id); st.StyleInstructions != "" {
 		t.Fatal("state kept a cleared card")
@@ -152,10 +149,8 @@ func TestAssistantStyleInstructionsStartupResumeAndClear(t *testing.T) {
 
 	// A card alone (an ordinary chat, no role): the card is the whole system layer.
 	alone := send("", "Card only", map[string]any{"style_instructions": testToneCard})
-	if args := argv(); strings.Count(args, "--append-system-prompt") != 1 || !strings.Contains(args, "--append-system-prompt "+testToneCard) {
-		t.Fatalf("a card without a policy did not start alone: %q", args)
-	}
-	if f.proc(plain).model.StyleInstructions != "" || f.proc(alone).model.SupervisionInstructions != "" {
+	f.checkClaudeSystemPrompt(t, runtime.GOOS, testToneCard)
+	if nowOf(f.proc(plain)).Model.StyleInstructions != "" || nowOf(f.proc(alone)).Model.SupervisionInstructions != "" {
 		t.Fatal("a card or a policy leaked between conversations")
 	}
 }
@@ -172,7 +167,7 @@ func TestStyleInstructionsNeverReachAGuest(t *testing.T) {
 	if args := f.file("cli-argv"); strings.Contains(args, "--append-system-prompt") || strings.Contains(args, "tone-card") {
 		t.Fatalf("a guest got a system layer: %q", args)
 	}
-	if f.proc(id).model.StyleInstructions != "" {
+	if nowOf(f.proc(id)).Model.StyleInstructions != "" {
 		t.Fatal("a guest's process holds a card")
 	}
 	if st, _ := f.n.state.get(id); st.StyleInstructions != "" {
@@ -196,84 +191,73 @@ func TestStyleOnlyChangeWhileBusyDeliversAndRecycles(t *testing.T) {
 	f.idle(t, id)
 	p1 := f.proc(id)
 	// An ordinary chat (no role) at work in the background: a role change here would be refused.
-	p1.mu.Lock()
-	p1.tasks = []string{"watch deployment"}
-	p1.tasksObserved = true
-	p1.written = nil
-	p1.mu.Unlock()
+	feedAssistant(f.n, p1, tasksLine("watch deployment"))
 	if _, err := f.n.assistantSend(ctx, id, cwd, "claude", "new card while busy", nil, "", "", cliExec().withStyle(&cardV2)); err != nil {
 		t.Fatalf("a card change was refused while the conversation worked: %v", err)
 	}
 	f.idle(t, id)
-	if f.proc(id) != p1 || !p1.alive() {
+	if f.proc(id) != p1 || !p1.Alive() {
 		t.Fatal("a card change killed the working process")
 	}
-	p1.mu.Lock()
-	retire, held := p1.retire, p1.model.StyleInstructions
-	p1.mu.Unlock()
-	if !retire || !p1.retiring.Load() || held != cardV1 {
+	retire, held := p1.Retiring(), nowOf(p1).Model.StyleInstructions
+	if !retire || !p1.Retiring() || held != cardV1 {
 		t.Fatalf("the busy process was not kept on its card and armed to recycle (retire=%v card=%q)", retire, held)
 	}
-	if _, _, err := p1.recordBackgroundTasksChanged(json.RawMessage(`[]`)); err != nil {
+	if _, _, err := f.n.recordBackgroundTasksChanged(p1, json.RawMessage(`[]`)); err != nil {
 		t.Fatal(err)
 	}
-	p1.mu.Lock()
-	p1.written = nil
-	p1.mu.Unlock()
 	f.n.settleSoon(p1)
 	cliWait(t, "the retiring process recycled once it settled", func() bool { return f.proc(id) == nil })
 	if _, err := f.n.assistantSend(ctx, id, cwd, "claude", "after recycle", nil, "", "", cliExec().withStyle(&cardV2)); err != nil {
 		t.Fatal(err)
 	}
 	f.idle(t, id)
-	if p2 := f.proc(id); p2 == nil || p2 == p1 || p2.model.StyleInstructions != cardV2 {
+	if p2 := f.proc(id); p2 == nil || p2 == p1 || nowOf(p2).Model.StyleInstructions != cardV2 {
 		t.Fatal("the next message did not start on the new card")
 	}
 }
 
-// A compaction keeps the card the conversation ran with, and takes the manager's current one when it says one.
+// A cold compaction keeps the frozen card until a previous compaction has allowed a refresh.
 func TestStyleInstructionsSurviveCompaction(t *testing.T) {
-	for _, refreshed := range []bool{false, true} {
-		t.Run("refreshed="+strconv.FormatBool(refreshed), func(t *testing.T) {
-			f := cliTestBash(t)
-			ctx, cwd := context.Background(), t.TempDir()
-			id, err := f.n.assistantSend(ctx, "", cwd, "claude", "Facts", nil, "", "", modelExecution{StyleInstructions: testToneCard})
+	updated := strings.Replace(testToneCard, "Short", "Formal", 1)
+	for _, tc := range []struct {
+		name, current, want string
+		compacted           bool
+	}{
+		{"absent", "", testToneCard, false},
+		{"frozen", updated, testToneCard, false},
+		{"refreshed", updated, updated, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := cliPromptTest(t)
+			id, err := f.n.assistantSend(t.Context(), "", t.TempDir(), "claude", "Facts", nil, "", "", modelExecution{StyleInstructions: testToneCard})
 			if err != nil {
 				t.Fatal(err)
 			}
 			f.idle(t, id)
-			path := filepath.Join(t.TempDir(), id+".jsonl")
-			if err := os.WriteFile(path, []byte("{}\n"), 0o600); err != nil {
-				t.Fatal(err)
-			}
-			f.n.mu.Lock()
-			f.n.paths[id] = path
-			f.n.mu.Unlock()
+			controlTranscript(t, f, id)
 			f.n.stopAssistant(id)
-			want := testToneCard
+			if tc.compacted {
+				f.n.contextCompacted(id)
+			}
 			f.fh.mu.Lock()
 			f.fh.model = map[string]any{"launcher": "claude"}
-			if refreshed {
-				want = strings.Replace(testToneCard, "Short", "Formal", 1)
-				f.fh.model["style_instructions"] = want
+			if tc.current != "" {
+				f.fh.model["style_instructions"] = tc.current
 			}
 			f.fh.mu.Unlock()
 			_ = os.Remove(filepath.Join(f.dir, "cli-argv"))
-			if err := f.n.assistantCompact(ctx, id, false); err != nil {
+			if err := f.n.assistantCompact(t.Context(), id, false); err != nil {
 				t.Fatal(err)
 			}
 			f.idle(t, id)
-			if f.proc(id).model.StyleInstructions != want {
-				t.Fatalf("the compacted conversation runs on %q, want %q", f.proc(id).model.StyleInstructions, want)
-			}
-			if st, _ := f.n.state.get(id); st.StyleInstructions != want {
-				t.Fatal("the compaction did not keep the card in state")
+			st, _ := f.n.state.get(id)
+			if got := nowOf(f.proc(id)).Model.StyleInstructions; got != tc.want || st.StyleInstructions != tc.want {
+				t.Fatalf("card in process %q, state %q, want %q", got, st.StyleInstructions, tc.want)
 			}
 			// The runner starts the CLI on its own time: wait for its arguments before reading them.
 			cliWait(t, "the compacted process's arguments", func() bool { return f.file("cli-argv") != "" })
-			if args := f.file("cli-argv"); !strings.Contains(args, "--append-system-prompt "+want) {
-				t.Fatalf("the compacted process started without the card: %q", args)
-			}
+			f.checkClaudeSystemPrompt(t, runtime.GOOS, tc.want)
 		})
 	}
 }
@@ -289,12 +273,12 @@ func TestStyleInstructionsWarmSpareIsolation(t *testing.T) {
 		t.Fatal(err)
 	}
 	n.mu.Lock()
-	spare := n.spare
+	spare := n.processes.Spare()
 	n.mu.Unlock()
-	if spare == nil || spare.model.StyleInstructions != testToneCard {
+	if spare == nil || nowOf(spare).Model.StyleInstructions != testToneCard {
 		t.Fatal("the warm RPC lost the card")
 	}
-	t.Cleanup(spare.stop)
+	t.Cleanup(spare.Stop)
 	if n.adoptSpare(cwd, "claude", modelExecution{}) != nil {
 		t.Fatal("a spare with a card was adopted by a conversation without one")
 	}
@@ -307,24 +291,23 @@ func TestCodexStyleInstructionsJoinDeveloperInstructions(t *testing.T) {
 			t.Run("resume="+strconv.FormatBool(resume)+"/card="+strconv.FormatBool(card != ""), func(t *testing.T) {
 				n := codexTestNode(t)
 				cwd := t.TempDir()
-				p, c, f := newFakeCodex(t, n, cwd)
+				policy := prompts.RenderSupervisionInstructions()
+				_, c, f := newFakeCodex(t, n, cwd, func(v *procNow) { v.Model.SupervisionInstructions, v.Model.StyleInstructions = policy, card })
 				method := "thread/start"
 				if resume {
 					method = "thread/resume"
 				}
 				f.results[method] = map[string]any{"thread": map[string]any{"id": testThread}}
-				policy := prompts.RenderSupervisionInstructions()
-				p.model.SupervisionInstructions, p.model.StyleInstructions = policy, card
-				if err := c.start(context.Background(), testThread, cwd, resume); err != nil {
+				if err := n.openAssistantCodex(context.Background(), c, testThread, cwd, resume); err != nil {
 					t.Fatal(err)
 				}
 				var params map[string]any
 				if err := json.Unmarshal(f.sent(method)[0].Params, &params); err != nil {
 					t.Fatal(err)
 				}
-				want := prompts.RenderCodexInstructions(codexMemoryPrompt(c.memDir), policy)
+				want := prompts.RenderCodexInstructions(codexMemoryPrompt(c.StartedWith().MemDir), policy)
 				if card != "" {
-					want = prompts.RenderCodexInstructions(codexMemoryPrompt(c.memDir), joinInstructionRemainderAndPolicy(policy, card))
+					want = prompts.RenderCodexInstructions(codexMemoryPrompt(c.StartedWith().MemDir), nodeassistant.JoinInstructionRemainderAndPolicy(policy, card))
 					if !strings.HasSuffix(want, card) || strings.Index(want, policy) > strings.Index(want, card) {
 						t.Fatal("the card does not follow the policy")
 					}
@@ -397,7 +380,7 @@ func TestRuntimeStyleInstructionsJoinPolicyAndNeverRefuse(t *testing.T) {
 		"supervision_instructions": policy, "style_instructions": testToneCard}); err != nil {
 		t.Fatal(err)
 	}
-	joined := joinInstructionRemainderAndPolicy(policy, testToneCard)
+	joined := nodeassistant.JoinInstructionRemainderAndPolicy(policy, testToneCard)
 	if got := carried(host.got("session.start")[0]); got != joined {
 		t.Fatalf("session.start carried %q", got)
 	}
@@ -407,6 +390,8 @@ func TestRuntimeStyleInstructionsJoinPolicyAndNeverRefuse(t *testing.T) {
 	if st, _ := n.state.get(sid); st.SupervisionInstructions != policy || st.StyleInstructions != testToneCard {
 		t.Fatalf("state mixed the policy and the card: %+v", st)
 	}
+	// The card can change only at an opening refresh.
+	n.contextCompacted(sid)
 	_ = host.peer.Notify("runtime.sessions", map[string]any{"sessions": []map[string]any{{"session_id": sid, "cwd": dir, "status": "working"}}})
 	waitFor(t, "session working", func() bool { return listed(t, n)[sid].Status == "working" })
 	if err := send("New card while working", ""); err != nil {

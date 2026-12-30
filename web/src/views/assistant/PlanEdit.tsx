@@ -32,7 +32,7 @@ export function permissionLabel(mode: string, inherited = false): string {
     case "plan": return t("assistant-tasks.perm_plan");
     case "auto": return t("assistant-tasks.perm_auto");
     case "bypassPermissions": return t("assistant-tasks.perm_bypass");
-    case "default": return inherited ? t("assistant-tasks.perm_default") : agentApprovalModeTitle(mode);
+    case "default": return inherited ? t("assistant-tasks.perm_inherited") : agentApprovalModeTitle(mode);
     default: return mode;
   }
 }
@@ -152,7 +152,7 @@ export function PlanEditDialog({ plan, original, manager, coveredIndices, ultrac
             ? recData.recommendations.find((r) => r.machine_id === recData.auto_machine_id)
             : undefined;
           const autoDetail = recData
-            ? (recData.auto_reason.trim() || formatRecommendationSummary(autoRec) || (recData.hub_fallback ? t("assistant-taskeditor.plan_edit_machine_hub_fallback_note") : ""))
+            ? (recData.auto_reason.trim() || formatRecommendationSummary(autoRec))
             : "";
           const pinnedText = recData?.pinned_local
             ? (!recData.pinned_reason || recData.pinned_reason === "require_hub"
@@ -181,7 +181,7 @@ export function PlanEditDialog({ plan, original, manager, coveredIndices, ultrac
             <div>
               <label htmlFor={`${id}-permission`} className={LABEL}>{t("assistant-taskeditor.plan_edit_permission")}</label>
               <select id={`${id}-permission`} value={task.permission} onChange={(e) => set(i, { permission: e.target.value })} className={FIELD}>
-                {(!origTask.permission ? ["", ...PLAN_PERMISSIONS] : PLAN_PERMISSIONS).map((p) => <option key={p} value={p}>{p === "" ? t("assistant-tasks.perm_default") : permissionLabel(p)}</option>)}
+                {(!origTask.permission ? ["", ...PLAN_PERMISSIONS] : PLAN_PERMISSIONS).map((p) => <option key={p} value={p}>{p === "" ? t("assistant-tasks.perm_inherited") : permissionLabel(p)}</option>)}
               </select>
               {permissionBlocked && <p className="mt-1 text-label text-ink-3">{t("assistant-tasks.plan_permission_edit_hint")}</p>}
             </div>
@@ -231,16 +231,11 @@ export function PlanEditDialog({ plan, original, manager, coveredIndices, ultrac
                   {recState?.status === "ready" && recData && autoSelected && (
                     recData.auto_machine_id ? (
                       <div className="flex flex-wrap items-center gap-1.5">
-                        <Pill tone={recData.hub_fallback ? "orange" : "accent"} size="sm">
-                          {t(
-                            recData.hub_fallback
-                              ? "assistant-taskeditor.plan_edit_machine_fallback_badge"
-                              : "assistant-taskeditor.plan_edit_machine_recommended_badge",
-                            { name: autoName },
-                          )}
+                        <Pill tone="accent" size="sm">
+                          {t("assistant-taskeditor.plan_edit_machine_recommended_badge", { name: autoName })}
                         </Pill>
                         {autoDetail && (
-                          <span className={cx("min-w-0 leading-snug [overflow-wrap:anywhere]", recData.hub_fallback ? "text-orange" : "text-ink-2")}>
+                          <span className="min-w-0 leading-snug text-ink-2 [overflow-wrap:anywhere]">
                             {autoDetail}
                           </span>
                         )}

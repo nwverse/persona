@@ -1,16 +1,18 @@
-import { useEffect, useMemo, useRef, useState, type Dispatch, type SetStateAction } from "react";
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type Dispatch, type SetStateAction } from "react";
 
 // 能力注册表先放在前端，下一步收敛为服务端注册表与聚合接口。
 
 import { t } from "../../i18n";
 import { tRich } from "../../i18n/rich";
-import { api, credentialOwner, errorText } from "../../lib/api";
-import { modelSummary, type ModelProvider, type ModelPurpose } from "../../lib/model-config";
+import { api, credentialOwner, errorText, subscribeCredentialOwner } from "../../lib/api";
+import { modelSummary, switchModelPurpose, type ModelProvider, type ModelPurpose } from "../../lib/model-config";
 import { draftFor, modelPatch, providersFor, resetPatch, saveModelPurpose, supportsField } from "../../lib/model-config-execution";
 import { MANAGER_HEADER, useShownManager } from "../../lib/manager-choice";
 import { getAssistantModules, isAssistantModulesUnsupported, isModuleSavedEnabled, setAssistantModuleState, type AssistantModulesView } from "../../lib/settings/manager-modules";
 import { patchAssistant } from "../../lib/store";
+import { noteTranslationOff } from "../../lib/translation-switch";
 import { Switch } from "../../ui/atoms";
+import { SettingsSelect, type SettingsSelectOption } from "../../views/settings/SettingsSelect";
 
 type AssistantProfile = Record<string, unknown> & {
   auto_supervision_mode?: string;
@@ -26,11 +28,14 @@ type Cap = {
   group: GroupId;
   purposes: string[];
   switchKey?: string;
+  alwaysOn?: boolean;
   invert?: boolean;
   switchKind?: "bool" | "supervision";
   noMaster?: boolean;
   source?: string;
   usageNote?: boolean;
+  /** The model purpose whose own switch is the master switch here; an older hub without it keeps `switchKey` as the switch. */
+  masterPurpose?: string;
 };
 
 // 这些能力的调用没有可靠归到独立用途，不借用共享用途的数字。
@@ -43,7 +48,6 @@ const USAGE_PURPOSES: Record<string, string[]> = {
 const PROFILE_SWITCH_KEYS = new Set([
   "agent_auto_naming",
   "idle_auto_compact",
-  "kb_topics",
   "memory_dreaming",
   "timeline_highlights",
   "auto_supervision_mode",
@@ -52,7 +56,6 @@ const PROFILE_SWITCH_KEYS = new Set([
   "agent_auto_naming_max",
   "idle_auto_compact_minutes",
   "idle_auto_compact_tokens",
-  "agy_idle_auto_compact",
   "owner_words_triage_enabled",
   "inbox_triage_enabled",
   "inbox_translate_enabled",
@@ -73,7 +76,6 @@ const BOOLEAN_CONTROLS: Record<string, BoolControl[]> = {
     { key: "auto_supervision_messages" },
     { key: "supervision_digest_enabled" },
   ],
-  auto_compact: [{ key: "agy_idle_auto_compact" }],
   inbox_triage: [{ key: "owner_words_triage_enabled" }],
 };
 
@@ -97,12 +99,12 @@ const CAPS: Cap[] = [
   { id: "auto_naming", group: "supervision", purposes: ["agent.naming", "assistant.title"], switchKey: "agent_auto_naming" },
   { id: "auto_compact", group: "supervision", purposes: [], switchKey: "idle_auto_compact", usageNote: true },
   { id: "memory_dreaming", group: "memory", purposes: ["kb"], switchKey: "memory_dreaming", usageNote: true },
-  { id: "kb_topics", group: "memory", purposes: ["kb.topics", "kb"], switchKey: "kb_topics" },
+  { id: "kb_topics", group: "memory", purposes: ["kb.topics", "kb"], alwaysOn: true },
   { id: "weekly_review", group: "review", purposes: [], source: "weekly_review", usageNote: true },
   { id: "project_review", group: "review", purposes: [], switchKey: "project_review_enabled", source: "manager_readonly", usageNote: true },
   { id: "fleet_autonomy", group: "other", purposes: [], switchKey: "internal_fleet_autonomy", source: "manager_owner", usageNote: true },
   { id: "timeline_highlights", group: "other", purposes: ["timeline.importance", "inbox.triage"], switchKey: "timeline_highlights" },
-  { id: "translate", group: "other", purposes: ["translate"], switchKey: "inbox_translate_enabled" },
+  { id: "translate", group: "other", purposes: ["translate"], switchKey: "inbox_translate_enabled", masterPurpose: "translate" },
   { id: "meeting_minutes", group: "other", purposes: ["meeting.minutes", "meeting.room"], noMaster: true, usageNote: true },
   { id: "schedules", group: "review", purposes: ["task"], switchKey: "schedules_paused", invert: true, usageNote: true },
 ];
@@ -143,13 +145,19 @@ function supervisionModeOf(profile: AssistantProfile): string {
 }
 
 function capEnabled(cap: Cap, profile: AssistantProfile): boolean {
+  if (cap.alwaysOn) return true;
   if (!cap.switchKey || EXTERNAL_SWITCH_KEYS.has(cap.switchKey)) return false;
   if (cap.switchKind === "supervision") {
     const mode = supervisionModeOf(profile);
     return mode === "all" || mode === "outcomes";
   }
-  if (cap.switchKey === "kb_topics") return profile.kb_topics !== false;
   return profile[cap.switchKey] === true;
+}
+
+/** The purpose behind a capability's master switch, when this hub lets the owner switch it off. */
+function masterOf(cap: Cap, purposes: Map<string, ModelPurpose>): ModelPurpose | undefined {
+  const purpose = cap.masterPurpose ? purposes.get(cap.masterPurpose) : undefined;
+  return purpose?.can_disable ? purpose : undefined;
 }
 
 function writableModelPurpose(p: ModelPurpose): boolean {
@@ -191,16 +199,26 @@ function PurposeModelSelect({ p, providers, disabled, ariaLabel, onPick }: {
   }
   const inherited = modelSummary(p, providers);
   const noRevision = !Number.isFinite(p.revision);
+  const selectOptions: SettingsSelectOption[] = [
+    {
+      value: "",
+      label: inherited
+        ? t("background-ai.model_follow_inherited", { model: inherited })
+        : t("background-ai.model_follow_default"),
+    },
+    ...options,
+  ];
 
   return (
-    <select
-      aria-label={ariaLabel}
+    <SettingsSelect
+      ariaLabel={ariaLabel}
       value={value}
+      options={selectOptions}
       disabled={disabled || noRevision}
       title={noRevision ? t("background-ai.model_revision_readonly") : undefined}
-      className="h-9 max-w-full min-w-0 flex-1 rounded-control border border-line bg-inset px-2 text-meta text-ink outline-none disabled:opacity-50 sm:w-60 sm:flex-none"
-      onChange={(event) => {
-        const raw = event.target.value;
+      align="left"
+      className="min-w-0 max-w-full flex-1 sm:w-60 sm:flex-none"
+      onChange={(raw) => {
         if (!raw) {
           onPick(null);
           return;
@@ -208,12 +226,7 @@ function PurposeModelSelect({ p, providers, disabled, ariaLabel, onPick }: {
         const [nextProvider, nextModel] = JSON.parse(raw) as [string, string];
         onPick({ provider: nextProvider, model: nextModel });
       }}
-    >
-      <option value="">{inherited
-        ? t("background-ai.model_follow_inherited", { model: inherited })
-        : t("background-ai.model_follow_default")}</option>
-      {options.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
-    </select>
+    />
   );
 }
 
@@ -287,6 +300,7 @@ type LoadState = {
 
 export function BackgroundAiPage() {
   const manager = useShownManager();
+  const owner = useSyncExternalStore(subscribeCredentialOwner, credentialOwner, credentialOwner);
   const [state, setState] = useState<LoadState>({ loading: true, error: "", profileLoaded: false, purposes: new Map(), providers: [], profile: {} });
   const [switchBusy, setSwitchBusy] = useState<Set<string>>(new Set());
   const [switchErrors, setSwitchErrors] = useState<Record<string, string>>({});
@@ -299,6 +313,8 @@ export function BackgroundAiPage() {
   const managerRef = useRef(manager);
   managerRef.current = manager;
   const contextEpochRef = useRef(0);
+  const switchInFlightRef = useRef(new Set<string>());
+  const modelInFlightRef = useRef(new Set<string>());
 
   useEffect(() => {
     mounted.current = true;
@@ -309,13 +325,17 @@ export function BackgroundAiPage() {
     const ac = new AbortController();
     const epoch = ++contextEpochRef.current;
     const targetManager = manager;
-    const startOwner = credentialOwner();
+    const startOwner = owner;
     const headers = targetManager ? { [MANAGER_HEADER]: targetManager } : undefined;
     let alive = true;
     let assistantJson = true;
+    switchInFlightRef.current.clear();
+    modelInFlightRef.current.clear();
     setState({ loading: true, error: "", profileLoaded: false, purposes: new Map(), providers: [], profile: {} });
     setSwitchBusy(new Set());
     setSwitchErrors({});
+    setModelBusy(new Set());
+    setModelErrors({});
     (async () => {
       try {
         const [mc, as] = await Promise.all([
@@ -352,10 +372,11 @@ export function BackgroundAiPage() {
       }
     })();
     return () => { alive = false; ac.abort(); };
-  }, [manager]);
+  }, [manager, owner]);
 
   useEffect(() => {
     const ac = new AbortController();
+    const startOwner = owner;
     let alive = true;
     if (!manager) {
       setModules(null);
@@ -367,14 +388,14 @@ export function BackgroundAiPage() {
     setModulesLoading(true);
     setModuleLoadError("");
     getAssistantModules(manager, { signal: ac.signal, dedupe: false })
-      .then((view) => { if (alive) setModules(view); })
+      .then((view) => { if (alive && !ac.signal.aborted && credentialOwner() === startOwner) setModules(view); })
       .catch((err) => {
-        if (!alive || ac.signal.aborted) return;
+        if (!alive || ac.signal.aborted || credentialOwner() !== startOwner) return;
         if (!isAssistantModulesUnsupported(err)) setModuleLoadError(errorText(err) || t("background-ai.error_read_failed"));
       })
-      .finally(() => { if (alive) setModulesLoading(false); });
+      .finally(() => { if (alive && !ac.signal.aborted && credentialOwner() === startOwner) setModulesLoading(false); });
     return () => { alive = false; ac.abort(); };
-  }, [manager]);
+  }, [manager, owner]);
 
   const totalCalls7d = useMemo(() => {
     const seen = new Set<string>();
@@ -387,7 +408,10 @@ export function BackgroundAiPage() {
     return total;
   }, [state.purposes]);
 
-  const enabledCount = CAPS.filter((cap) => capEnabled(cap, state.profile)).length;
+  const enabledCount = CAPS.filter((cap) => {
+    const master = masterOf(cap, state.purposes);
+    return master ? !master.disabled : capEnabled(cap, state.profile);
+  }).length;
 
   const setBusy = (setter: Dispatch<SetStateAction<Set<string>>>, id: string, busy: boolean) => {
     setter((previous) => {
@@ -399,7 +423,7 @@ export function BackgroundAiPage() {
   };
 
   const saveSetting = async (cap: Cap, key: string | undefined, next: boolean | string | number): Promise<boolean> => {
-    if (!key || !PROFILE_SWITCH_KEYS.has(key) || !state.profileLoaded || switchBusy.has(cap.id)) return false;
+    if (!key || !PROFILE_SWITCH_KEYS.has(key) || !state.profileLoaded || switchBusy.has(cap.id) || switchInFlightRef.current.has(cap.id)) return false;
     const startEpoch = contextEpochRef.current;
     const targetManager = manager;
     const startOwner = credentialOwner();
@@ -420,6 +444,7 @@ export function BackgroundAiPage() {
           ? { auto_supervision_messages: next !== "off" }
           : { [key]: next };
 
+    switchInFlightRef.current.add(cap.id);
     setBusy(setSwitchBusy, cap.id, true);
     setSwitchErrors((errors) => ({ ...errors, [cap.id]: "" }));
     try {
@@ -467,27 +492,67 @@ export function BackgroundAiPage() {
       if (isCurrentContext()) setSwitchErrors((errors) => ({ ...errors, [cap.id]: errorText(err) || t("background-ai.error_save_failed") }));
       return false;
     } finally {
-      if (isCurrentContext()) setBusy(setSwitchBusy, cap.id, false);
+      if (isCurrentContext()) {
+        switchInFlightRef.current.delete(cap.id);
+        setBusy(setSwitchBusy, cap.id, false);
+      }
+    }
+  };
+
+  const saveMaster = async (cap: Cap, p: ModelPurpose, on: boolean) => {
+    if (switchBusy.has(cap.id) || switchInFlightRef.current.has(cap.id)) return;
+    const startEpoch = contextEpochRef.current;
+    const targetManager = manager;
+    const startOwner = credentialOwner();
+    const isCurrentContext = () => mounted.current && contextEpochRef.current === startEpoch && managerRef.current === targetManager && credentialOwner() === startOwner;
+    switchInFlightRef.current.add(cap.id);
+    setBusy(setSwitchBusy, cap.id, true);
+    setSwitchErrors((errors) => ({ ...errors, [cap.id]: "" }));
+    try {
+      const { purpose } = await switchModelPurpose(p, !on, targetManager || undefined);
+      if (!isCurrentContext()) return;
+      noteTranslationOff(targetManager, purpose.disabled === true);
+      setState((current) => ({ ...current, purposes: new Map(current.purposes).set(purpose.id, { ...current.purposes.get(purpose.id), ...purpose, disabled: purpose.disabled === true }) }));
+    } catch (err) {
+      if (isCurrentContext()) setSwitchErrors((errors) => ({ ...errors, [cap.id]: errorText(err) || t("background-ai.error_save_failed") }));
+    } finally {
+      if (isCurrentContext()) {
+        switchInFlightRef.current.delete(cap.id);
+        setBusy(setSwitchBusy, cap.id, false);
+      }
     }
   };
 
   const saveRecording = async (on: boolean) => {
     const cardId = "meeting_minutes";
-    if (!modules || switchBusy.has(cardId)) return;
+    if (!modules || !manager || switchBusy.has(cardId) || switchInFlightRef.current.has(cardId)) return;
+    const startEpoch = contextEpochRef.current;
+    const targetManager = manager;
+    const startOwner = credentialOwner();
+    const isCurrentContext = () => mounted.current && contextEpochRef.current === startEpoch && managerRef.current === targetManager && credentialOwner() === startOwner;
+    switchInFlightRef.current.add(cardId);
     setBusy(setSwitchBusy, cardId, true);
     setSwitchErrors((errors) => ({ ...errors, [cardId]: "" }));
     try {
-      const view = await setAssistantModuleState(manager, "recording", on ? "enabled" : "disabled");
-      if (mounted.current) setModules(view);
+      const view = await setAssistantModuleState(targetManager, "recording", on ? "enabled" : "disabled");
+      if (isCurrentContext()) setModules(view);
     } catch (err) {
-      if (mounted.current) setSwitchErrors((errors) => ({ ...errors, [cardId]: errorText(err) || t("background-ai.error_save_failed") }));
+      if (isCurrentContext()) setSwitchErrors((errors) => ({ ...errors, [cardId]: errorText(err) || t("background-ai.error_save_failed") }));
     } finally {
-      if (mounted.current) setBusy(setSwitchBusy, cardId, false);
+      if (isCurrentContext()) {
+        switchInFlightRef.current.delete(cardId);
+        setBusy(setSwitchBusy, cardId, false);
+      }
     }
   };
 
   const saveModel = async (p: ModelPurpose, pick: { provider: string; model: string } | null) => {
-    if (modelBusy.has(p.id) || !Number.isFinite(p.revision)) return;
+    if (modelBusy.has(p.id) || modelInFlightRef.current.has(p.id) || !Number.isFinite(p.revision)) return;
+    const startEpoch = contextEpochRef.current;
+    const targetManager = manager;
+    const startOwner = credentialOwner();
+    const isCurrentContext = () => mounted.current && contextEpochRef.current === startEpoch && managerRef.current === targetManager && credentialOwner() === startOwner;
+    modelInFlightRef.current.add(p.id);
     setBusy(setModelBusy, p.id, true);
     setModelErrors((errors) => ({ ...errors, [p.id]: "" }));
     try {
@@ -501,8 +566,8 @@ export function BackgroundAiPage() {
             orchestrator: pick.provider === draft.provider ? draft.orchestrator : undefined,
           })
         : resetPatch(p, draft.runtime, draft.config_dir);
-      const result = await saveModelPurpose(p, patch);
-      if (mounted.current) {
+      const result = await saveModelPurpose(p, patch, targetManager || undefined);
+      if (isCurrentContext()) {
         setState((current) => {
           const purposes = new Map(current.purposes);
           purposes.set(result.purpose.id, result.purpose);
@@ -510,9 +575,12 @@ export function BackgroundAiPage() {
         });
       }
     } catch (err) {
-      if (mounted.current) setModelErrors((errors) => ({ ...errors, [p.id]: errorText(err) || t("background-ai.error_save_failed") }));
+      if (isCurrentContext()) setModelErrors((errors) => ({ ...errors, [p.id]: errorText(err) || t("background-ai.error_save_failed") }));
     } finally {
-      if (mounted.current) setBusy(setModelBusy, p.id, false);
+      if (isCurrentContext()) {
+        modelInFlightRef.current.delete(p.id);
+        setBusy(setModelBusy, p.id, false);
+      }
     }
   };
 
@@ -557,16 +625,14 @@ export function BackgroundAiPage() {
                       const profileManaged = !!cap.switchKey && PROFILE_SWITCH_KEYS.has(cap.switchKey);
                       const supervisionMode = cap.switchKind === "supervision" ? supervisionModeOf(state.profile) : "";
                       const legacySupervision = cap.switchKey === "auto_supervision_mode" && typeof state.profile.auto_supervision_mode !== "string";
-                      const known = !state.profileLoaded
+                      const master = masterOf(cap, state.purposes);
+                      const known = cap.alwaysOn ? true : master ? true : !state.profileLoaded
                         ? false
-                        : cap.switchKey === "kb_topics"
-                          ? true
-                          : cap.switchKind === "supervision"
-                            ? SUPERVISION_MODES.includes(supervisionMode as (typeof SUPERVISION_MODES)[number])
-                            : typeof raw === "boolean";
-                      const on = cap.switchKind === "supervision"
+                        : cap.switchKind === "supervision"
+                          ? SUPERVISION_MODES.includes(supervisionMode as (typeof SUPERVISION_MODES)[number])
+                          : typeof raw === "boolean";
+                      const on = cap.alwaysOn ? true : master ? !master.disabled : cap.switchKind === "supervision"
                         ? supervisionMode === "all" || supervisionMode === "outcomes"
-                        : cap.switchKey === "kb_topics" ? raw !== false
                         : cap.invert ? raw !== true : raw === true;
                       const targetIds = UNCONFIRMED_MODEL_CAPS.has(cap.id) ? [] : cap.purposes;
                       const modelPurposes = targetIds
@@ -592,13 +658,15 @@ export function BackgroundAiPage() {
                                 <span className="text-card-title font-medium text-ink">{capTitle}</span>
                                 <span className={
                                   "rounded-chip px-2 py-0.5 text-submeta " +
-                                  (!cap.switchKey
-                                    ? "bg-inset text-ink-3"
-                                    : externalManaged
+                                  (cap.alwaysOn
+                                    ? "bg-green-tint text-green"
+                                    : !cap.switchKey
                                       ? "bg-inset text-ink-3"
-                                      : known && on ? "bg-green-tint text-green" : known ? "bg-inset text-ink-3" : "bg-orange-tint text-orange")
+                                      : externalManaged
+                                        ? "bg-inset text-ink-3"
+                                        : known && on ? "bg-green-tint text-green" : known ? "bg-inset text-ink-3" : "bg-orange-tint text-orange")
                                 }>
-                                  {!cap.switchKey ? t("background-ai.badge_no_master") : externalManaged ? t("background-ai.badge_external") : known ? (on ? t("background-ai.badge_on") : t("background-ai.badge_off")) : NEW_GATE_KEYS.has(cap.switchKey ?? "") ? t("background-ai.badge_needs_hub_update") : t("background-ai.badge_pending")}
+                                  {cap.alwaysOn ? t("background-ai.badge_on") : !cap.switchKey ? t("background-ai.badge_no_master") : externalManaged ? t("background-ai.badge_external") : known ? (on ? t("background-ai.badge_on") : t("background-ai.badge_off")) : NEW_GATE_KEYS.has(cap.switchKey ?? "") ? t("background-ai.badge_needs_hub_update") : t("background-ai.badge_pending")}
                                 </span>
                                 {cap.source ? <span className="text-submeta text-ink-3">{t(`background-ai.source_${cap.source}`)}</span> : null}
                               </div>
@@ -624,17 +692,17 @@ export function BackgroundAiPage() {
                               {externalManaged ? <span className="text-submeta text-ink-3">{t("background-ai.external_managed")}</span> : null}
                               {profileManaged && !known ? <span className="text-submeta text-ink-3">{t("background-ai.no_editable_switch")}</span> : null}
                               {profileManaged && known && cap.switchKind === "supervision" ? (
-                                <label className="flex items-center gap-2 text-submeta text-ink-3">
-                                  <span>{t("background-ai.supervision_mode")}</span>
-                                  <select
-                                    aria-label={t("background-ai.supervision_mode_aria", { title: capTitle })}
+                                <label className="flex min-w-0 flex-1 items-center gap-2 text-submeta text-ink-3 sm:flex-none">
+                                  <span className="shrink-0">{t("background-ai.supervision_mode")}</span>
+                                  <SettingsSelect
+                                    ariaLabel={t("background-ai.supervision_mode_aria", { title: capTitle })}
                                     value={supervisionMode}
+                                    options={visibleModes.map((mode) => ({ value: mode, label: t(`background-ai.supervision_mode_${mode}`) }))}
                                     disabled={saving}
-                                    onChange={(event) => void saveSetting(cap, cap.switchKey, event.target.value)}
-                                    className="h-9 rounded-control border border-line bg-inset px-2 text-meta text-ink outline-none disabled:opacity-50"
-                                  >
-                                    {visibleModes.map((mode) => <option key={mode} value={mode}>{t(`background-ai.supervision_mode_${mode}`)}</option>)}
-                                  </select>
+                                    align="left"
+                                    className="min-w-0 max-w-full flex-1 sm:w-44 sm:flex-none"
+                                    onChange={(nextMode) => void saveSetting(cap, cap.switchKey, nextMode)}
+                                  />
                                 </label>
                               ) : null}
                               {profileManaged && known && cap.switchKind !== "supervision" ? (
@@ -644,8 +712,21 @@ export function BackgroundAiPage() {
                                     on={on}
                                     disabled={saving}
                                     label={t("background-ai.cap_switch_aria", { title: capTitle })}
+                                    onChange={(next) => void (master ? saveMaster(cap, master, next) : saveSetting(cap, cap.switchKey, next))}
+                                  />
+                                </div>
+                              ) : null}
+
+                              {master && cap.switchKey && typeof raw === "boolean" ? (
+                                <div className="flex items-center gap-2 text-submeta text-ink-3">
+                                  <span>{t(`background-ai.bool_${cap.switchKey}_label`)}</span>
+                                  <Switch
+                                    on={on && raw}
+                                    disabled={saving || !on}
+                                    label={t(`background-ai.bool_${cap.switchKey}_label`)}
                                     onChange={(next) => void saveSetting(cap, cap.switchKey, next)}
                                   />
+                                  {!on ? <span>{t("background-ai.needs_master", { title: capTitle })}</span> : null}
                                 </div>
                               ) : null}
 

@@ -29,6 +29,7 @@ vi.mock("../../ui/atoms", async (original) => ({
 }));
 
 import { initI18n } from "../../i18n";
+import { EXTENSIONS_CHANGED } from "../../lib/extension-prompts";
 import { loadPages } from "../../lib/lazy-page";
 import { MANAGER_HEADER, setRosterDefault } from "../../lib/manager-choice";
 import { resetSavedPrompts } from "../../lib/saved-prompts";
@@ -36,7 +37,9 @@ import { writeSettingsFocusMode } from "../../lib/settings/focus-mode";
 import { writeSettingsScrollMode } from "../../lib/settings/scroll-mode";
 import { getState, reset } from "../../lib/store";
 import { toast } from "../../ui/atoms";
+import { SettingsAdvancedReveal } from "../settings/SettingsParts";
 import { SettingsV2Shell } from "./SettingsV2Shell";
+import { SkillsPage } from "./SkillsPage";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -97,17 +100,21 @@ function installHubFetch(opts?: {
   onLaunchers?: (count: number, machineId: string) => Promise<Response> | Response | undefined;
   onSkills?: (launcher: string | null, machineId: string | null) => Promise<Response> | Response | undefined;
   onUsage?: (window: string | null, scene: string | null) => Promise<Response> | Response | undefined;
+  onMcpGet?: (callCount: number) => Promise<Response> | Response | undefined;
   onToolSurface?: (body?: Record<string, unknown>) => Response;
   onPinningPut?: (body: Record<string, unknown>) => Promise<Response> | Response | undefined;
   onVisibilityPut?: (body: Record<string, unknown>) => Promise<Response> | Response | undefined;
   onMcpPut?: (body: Record<string, unknown>) => Promise<Response> | Response | undefined;
   onCliCapabilities?: (launcher: string | null, machineId: string | null) => Promise<Response> | Response | undefined;
   onInspect?: (params: URLSearchParams) => Promise<Response> | Response | undefined;
+  onExtensions?: (manager: string | null) => Promise<Response> | Response | undefined;
   extPinOverride?: string;
+  extMcpEnabled?: boolean;
 }) {
   const requests: { method: string; path: string; manager: string | null; body?: Record<string, unknown> }[] = [];
   let assistantCalls = 0;
   let launcherCalls = 0;
+  let mcpGets = 0;
 
   let mcpServers = [
     {
@@ -126,7 +133,7 @@ function installHubFetch(opts?: {
       extension_id: "search-pack",
       transport: "stdio",
       command: "search-mcp",
-      enabled: true,
+      enabled: opts?.extMcpEnabled ?? true,
       pin_mode: "default",
       ...(opts?.extPinOverride ? { pin_override: opts.extPinOverride } : {}),
       env_keys: [],
@@ -146,6 +153,11 @@ function installHubFetch(opts?: {
           : undefined;
       requests.push({ method, path: url.pathname + url.search, manager, body: parsedBody });
 
+      if (url.pathname.endsWith("/extensions") || url.pathname.endsWith("/plugins")) {
+        const custom = await opts?.onExtensions?.(manager);
+        if (custom) return custom;
+        return json({ extensions: [] });
+      }
       if (url.pathname.endsWith("/assistant/capabilities/inspect")) {
         if (opts?.legacy404) return json({ error: "not found" }, 404);
         const custom = await opts?.onInspect?.(url.searchParams);
@@ -438,6 +450,9 @@ function installHubFetch(opts?: {
           }
           return json({ mcp_servers: mcpServers, extensions_available: true });
         }
+        mcpGets += 1;
+        const customMcp = await opts?.onMcpGet?.(mcpGets);
+        if (customMcp) return customMcp;
         return json({ mcp_servers: mcpServers, extensions_available: true });
       }
       if (url.pathname.endsWith("/assistant/cli-capabilities")) {
@@ -530,7 +545,7 @@ function installHubFetch(opts?: {
         }
         if (launcher === "codex") {
           if (opts?.failCodex) {
-            return json({ error: "codex runtime offline" }, 503);
+            return json({ user_message: "codex runtime offline" }, 503);
           }
           return json({
             catalog_version: 1,
@@ -600,6 +615,46 @@ function installHubFetch(opts?: {
   );
 
   return { requests };
+}
+
+function cliCapabilitiesGroup() {
+  const group = host.querySelector<HTMLElement>('[data-settings-group="cli-skills"]');
+  expect(group).not.toBeNull();
+  return group!;
+}
+
+function cliCapabilitiesToggle() {
+  const toggle = cliCapabilitiesGroup().querySelector<HTMLButtonElement>('[data-group-title] button[aria-expanded]');
+  expect(toggle).not.toBeNull();
+  return toggle!;
+}
+
+function expectCliCapabilitiesOpen(open: boolean) {
+  expect(cliCapabilitiesToggle().getAttribute("aria-expanded")).toBe(String(open));
+  const body = cliCapabilitiesGroup().querySelector(".rounded-card");
+  expect(body).not.toBeNull();
+  expect(body!.closest("[inert]") !== null).toBe(!open);
+}
+
+async function expandCliCapabilities() {
+  const toggle = cliCapabilitiesToggle();
+  if (toggle.getAttribute("aria-expanded") !== "true") {
+    await act(async () => toggle.click());
+    await flush();
+  }
+  expectCliCapabilitiesOpen(true);
+}
+
+async function foldCliCapabilities() {
+  const toggle = cliCapabilitiesToggle();
+  if (toggle.getAttribute("aria-expanded") === "true") {
+    await act(async () => toggle.click());
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 500));
+    });
+    await flush();
+  }
+  expectCliCapabilitiesOpen(false);
 }
 
 beforeAll(async () => {
@@ -710,6 +765,27 @@ describe("Settings v2 SkillsPage", () => {
     );
     expect(anchors).toEqual(["context-budget", "tools-mcp", "skills", "saved-prompts", "cli-skills"]);
 
+    // tools/MCP and shared skills keep their plain Group headings; the context budget and saved prompts are the
+    // single-layer subtraction folds with a disclosure toggle in the heading.
+    for (const anchor of ["tools-mcp", "skills"]) {
+      const group = host.querySelector<HTMLElement>(`[data-settings-group="${anchor}"]`)!;
+      expect(group.querySelector('[data-group-title] button[aria-expanded]'), anchor).toBeNull();
+    }
+    const budgetGroup = host.querySelector<HTMLElement>('[data-settings-group="context-budget"]')!;
+    const budgetToggle = budgetGroup.querySelector<HTMLButtonElement>('[data-group-title] button[aria-expanded]')!;
+    expect(budgetToggle).not.toBeNull();
+    // The fixture pins manual_pinned_tool, a non-default override, so the budget reveals rather than staying folded.
+    expect(budgetToggle.getAttribute("aria-expanded")).toBe("true");
+    expect(budgetGroup.querySelector(".rounded-card")?.closest("[inert]"), "context-budget").toBeNull();
+    const promptsGroup = host.querySelector<HTMLElement>('[data-settings-group="saved-prompts"]')!;
+    const promptsToggle = promptsGroup.querySelector<HTMLButtonElement>('[data-group-title] button[aria-expanded]')!;
+    expect(promptsToggle).not.toBeNull();
+    // The fixture stores one template, so saved prompts reveal by default instead of hiding the list.
+    expect(promptsToggle.getAttribute("aria-expanded")).toBe("true");
+    expect(promptsGroup.querySelector(".rounded-card")?.closest("[inert]"), "saved-prompts").toBeNull();
+    expectCliCapabilitiesOpen(false);
+    await expandCliCapabilities();
+
     // Default launcher (agy) selected and fetched via /assistant/skills?machine_id=mac-studio&launcher=agy
     const tabs = [...host.querySelectorAll<HTMLButtonElement>("[data-testid^=\"skills-cli-tab-\"]")];
     expect(tabs.map((b) => b.dataset.tab)).toEqual(["agy", "claude", "codex"]);
@@ -772,6 +848,128 @@ describe("Settings v2 SkillsPage", () => {
     expect(host.querySelector('[data-settings-group="saved-prompts"]')?.textContent).toContain("/review");
   });
 
+  it("reveals Active CLI Capabilities for a direct #cli-skills link", async () => {
+    installHubFetch();
+    history.replaceState(null, "", "/settings?tab=skills#cli-skills");
+    await act(async () => {
+      root.render(<Suspense fallback={null}><SettingsV2Shell onToggleSidebar={() => {}} /></Suspense>);
+    });
+    await act(async () => vi.dynamicImportSettled());
+    await flush();
+
+    expectCliCapabilitiesOpen(true);
+    expect(host.querySelector('[data-cli-skill="frontend-motion"]')!.closest("[inert]")).toBeNull();
+  });
+
+  it("reveals Active CLI Capabilities from a Settings search result", async () => {
+    installHubFetch();
+    history.replaceState(null, "", "/settings");
+    await act(async () => {
+      root.render(<Suspense fallback={null}><SettingsV2Shell onToggleSidebar={() => {}} /></Suspense>);
+    });
+    await flush();
+
+    const search = host.querySelector<HTMLInputElement>("[data-settings-search-input]")!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(search, "Active CLI Capabilities");
+      search.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await flush();
+    const result = [...host.querySelectorAll<HTMLButtonElement>(".sv2-search-result")]
+      .find((button) => button.textContent?.includes("Active CLI Capabilities"));
+    expect(result).not.toBeUndefined();
+    await act(async () => result!.click());
+    await act(async () => vi.dynamicImportSettled());
+    await flush();
+
+    expect(location.search + location.hash).toBe("?tab=skills#cli-skills");
+    expectCliCapabilitiesOpen(true);
+  });
+
+  it("opens the Tools sub-view and outer group for #cli-write-boundary without trapping later tab switches", async () => {
+    installHubFetch({
+      onCliCapabilities: () => json({
+        launcher: "agy",
+        engine: "agy",
+        status: "ready",
+        tools: [],
+        mcp_servers: [],
+        config_files: [],
+        write_boundary: { mode: "off", os_sandbox: false },
+      }),
+    });
+    history.replaceState(null, "", "/settings?tab=skills#cli-write-boundary");
+    await act(async () => {
+      root.render(<Suspense fallback={null}><SettingsV2Shell onToggleSidebar={() => {}} /></Suspense>);
+    });
+    await act(async () => vi.dynamicImportSettled());
+    await flush();
+
+    expectCliCapabilitiesOpen(true);
+    expect(host.querySelector('[data-testid="cli-subtab-tools"]')?.getAttribute("aria-selected")).toBe("true");
+    expect(host.querySelector('[data-settings-row="cli-write-boundary"]')!.closest("[inert]")).toBeNull();
+
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-testid="cli-subtab-skills"]')!.click());
+    await flush();
+    expect(location.hash).toBe("#cli-write-boundary");
+    expect(host.querySelector('[data-testid="cli-subtab-skills"]')?.getAttribute("aria-selected")).toBe("true");
+    expectCliCapabilitiesOpen(true);
+  });
+
+  it("reveals Active CLI Capabilities through the Modified only disclosure context", async () => {
+    installHubFetch();
+    history.replaceState(null, "", "/settings?tab=skills");
+    await act(async () => {
+      root.render(
+        <SettingsAdvancedReveal.Provider value={true}>
+          <SkillsPage manager="assistant" onOpenWriteBoundary={() => {}} />
+        </SettingsAdvancedReveal.Provider>,
+      );
+    });
+    await flush();
+
+    expectCliCapabilitiesOpen(true);
+  });
+
+  it("reveals a customized write boundary without reopening a manual fold during refresh", async () => {
+    const refreshed = deferred<Response>();
+    let capabilityCalls = 0;
+    const capabilities = () => json({
+      launcher: "agy",
+      engine: "agy",
+      status: "ready",
+      tools: [],
+      mcp_servers: [],
+      config_files: [],
+      write_boundary: { mode: "off", os_sandbox: true },
+    });
+    installHubFetch({
+      onCliCapabilities: () => {
+        capabilityCalls++;
+        return capabilityCalls === 1 ? capabilities() : refreshed.promise;
+      },
+    });
+    history.replaceState(null, "", "/settings?tab=skills");
+    await act(async () => {
+      root.render(<Suspense fallback={null}><SettingsV2Shell onToggleSidebar={() => {}} /></Suspense>);
+    });
+    await flush();
+
+    expectCliCapabilitiesOpen(true);
+    await foldCliCapabilities();
+
+    const refreshButton = [...cliCapabilitiesGroup().querySelectorAll<HTMLButtonElement>("button")]
+      .find((button) => button.textContent === "Refresh")!;
+    await act(async () => refreshButton.click());
+    await flush(3);
+    expect(capabilityCalls).toBe(2);
+    expectCliCapabilitiesOpen(false);
+
+    refreshed.resolve(capabilities());
+    await flush();
+    expectCliCapabilitiesOpen(false);
+  });
+
   it("shows recoverable retry state when a CLI engine fails to return its skill catalog", async () => {
     installHubFetch({ failCodex: true });
     history.replaceState(null, "", "/settings?tab=skills");
@@ -784,6 +982,7 @@ describe("Settings v2 SkillsPage", () => {
       );
     });
     await flush();
+    await expandCliCapabilities();
 
     await act(async () => host.querySelector<HTMLButtonElement>('[data-testid="skills-cli-tab-codex"]')!.click());
     await flush();
@@ -868,7 +1067,7 @@ describe("Settings v2 SkillsPage", () => {
     const retryFetch = deferred<Response>();
     installHubFetch({
       onAssistant: (count) => {
-        if (count === 1) return json({ error: "assistant unavailable" }, 503);
+        if (count === 1) return json({ user_message: "assistant unavailable" }, 503);
         return retryFetch.promise;
       },
     });
@@ -885,13 +1084,18 @@ describe("Settings v2 SkillsPage", () => {
 
     const group = host.querySelector('[data-settings-group="cli-skills"]')!;
     expect(group.textContent).toContain("assistant unavailable");
+    expectCliCapabilitiesOpen(true);
     expect(group.querySelectorAll('[data-testid^="skills-cli-tab-"]')).toHaveLength(0);
 
     const retryBtn = [...group.querySelectorAll("button")].find((b) => b.textContent?.includes("Try again"))!;
     await act(async () => retryBtn.click());
     await flush();
 
-    expect(group.querySelector('[role="status"]')).not.toBeNull();
+    // The error row stays mounted and its Retry button carries the busy state while the slow read is pending.
+    expect(group.querySelector('[role="alert"]')?.textContent).toContain("assistant unavailable");
+    const busyRetry = [...group.querySelectorAll("button")].find((b) => b.textContent?.includes("Try again"))!;
+    expect(busyRetry.disabled).toBe(true);
+    expect(busyRetry.getAttribute("aria-busy")).toBe("true");
     expect(group.textContent).not.toContain("No computer is assigned");
 
     retryFetch.resolve(
@@ -937,6 +1141,7 @@ describe("Settings v2 SkillsPage", () => {
 
     const group = host.querySelector('[data-settings-group="cli-skills"]')!;
     expect(group.textContent).toContain("Mac Studio is offline");
+    expectCliCapabilitiesOpen(true);
 
     const retryBtn = [...group.querySelectorAll("button")].find((b) => b.textContent?.includes("Try again"))!;
     await act(async () => retryBtn.click());
@@ -1237,6 +1442,262 @@ describe("Settings v2 SkillsPage", () => {
     );
   });
 
+  it("shows a custom MCP dialog save failure as one plain inline error without a duplicate toast", async () => {
+    vi.mocked(toast).mockClear();
+    let fail!: (response: Response) => void;
+    installHubFetch({
+      onMcpPut: () => new Promise<Response>((resolve) => { fail = resolve; }),
+    });
+    history.replaceState(null, "", "/settings?tab=skills");
+    await act(async () => {
+      root.render(<Suspense fallback={null}><SettingsV2Shell onToggleSidebar={() => {}} /></Suspense>);
+    });
+    await flush();
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-testid="cap-tab-mcp"]')!.click());
+    await flush();
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-testid="cap-mcp-edit-figma-mcp"]')!.click());
+    await flush();
+    const saveBtn = document.body.querySelector<HTMLButtonElement>('[data-testid="cap-mcp-dialog-save"]')!;
+    await act(async () => saveBtn.click());
+    await flush();
+    // The request is held: the dialog stays open and nothing raw is shown while it runs.
+    expect(document.body.querySelector('[data-testid="cap-mcp-dialog-save"]')).not.toBeNull();
+    fail(json({ code: "internal", error: "panic: nil pointer" }, 500));
+    await flush();
+    const alert = document.body.querySelector<HTMLElement>('[role="dialog"] [role="alert"]')!;
+    expect(alert).not.toBeNull();
+    expect(alert.textContent).toContain("The service ran into a problem");
+    expect(alert.textContent).not.toContain("HTTP 500");
+    expect(alert.textContent).not.toContain("panic");
+    expect(vi.mocked(toast).mock.calls.filter((call) => call[1] === "error")).toHaveLength(0);
+  });
+
+  it("serializes concurrent MCP row saves and keeps each row busy until its own save settles", async () => {
+    const pending: Array<{ body: Record<string, unknown>; resolve: (response: Response) => void }> = [];
+    installHubFetch({
+      onMcpPut: (body) => new Promise<Response>((resolve) => { pending.push({ body, resolve }); }),
+    });
+    history.replaceState(null, "", "/settings?tab=skills");
+    await act(async () => {
+      root.render(<Suspense fallback={null}><SettingsV2Shell onToggleSidebar={() => {}} /></Suspense>);
+    });
+    await flush();
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-testid="cap-tab-mcp"]')!.click());
+    await flush();
+    const figmaRow = () => host.querySelector<HTMLElement>('[data-cap-mcp-row="figma-mcp"]')!;
+    const extRow = () => host.querySelector<HTMLElement>('[data-cap-mcp-row="ext-search"]')!;
+    const figmaSwitch = () => figmaRow().querySelector<HTMLButtonElement>('button[role="switch"]')!;
+    const extPin = () => extRow().querySelector<HTMLButtonElement>('[data-cap-pin-opt="ext-search:folded"]')!;
+
+    await act(async () => figmaSwitch().click());
+    await flush();
+    expect(pending).toHaveLength(1);
+    expect(figmaSwitch().disabled).toBe(true);
+    // A second row clicked while the first is still saving queues behind it and both rows stay busy.
+    await act(async () => extPin().click());
+    await flush();
+    expect(pending).toHaveLength(1);
+    expect(figmaSwitch().disabled).toBe(true);
+    expect(extPin().disabled).toBe(true);
+
+    const listResponse = json({
+      extensions_available: true,
+      mcp_servers: [
+        { name: "figma-mcp", source: "custom", transport: "stdio", command: "npx", enabled: false, pin_mode: "default", env_keys: [], has_secrets: true },
+        { name: "ext-search", source: "extension", extension_id: "search-pack", transport: "stdio", command: "search-mcp", enabled: true, pin_mode: "folded", env_keys: [], has_secrets: false },
+      ],
+    });
+    await act(async () => pending[0]!.resolve(listResponse));
+    await flush();
+    expect(pending).toHaveLength(2);
+    expect(figmaSwitch().disabled).toBe(false);
+    expect(extPin().disabled).toBe(true);
+
+    await act(async () => pending[1]!.resolve(listResponse));
+    await flush();
+    expect(extPin().disabled).toBe(false);
+  });
+
+  it("finishes queued MCP writes after leaving the Skills page", async () => {
+    const pending: Array<{ body: Record<string, unknown>; resolve: (response: Response) => void }> = [];
+    installHubFetch({
+      onMcpPut: (body) => new Promise<Response>((resolve) => { pending.push({ body, resolve }); }),
+    });
+    history.replaceState(null, "", "/settings?tab=skills");
+    await act(async () => {
+      root.render(<Suspense fallback={null}><SettingsV2Shell onToggleSidebar={() => {}} /></Suspense>);
+    });
+    await flush();
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-testid="cap-tab-mcp"]')!.click());
+    await flush();
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-cap-mcp-row="figma-mcp"] button[role="switch"]')!.click());
+    await flush();
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-cap-pin-opt="ext-search:folded"]')!.click());
+    await flush();
+    expect(pending).toHaveLength(1);
+    await act(async () => root.unmount());
+    root = createRoot(host);
+    const listResponse = json({
+      extensions_available: true,
+      mcp_servers: [
+        { name: "figma-mcp", source: "custom", transport: "stdio", command: "npx", enabled: false, pin_mode: "default", env_keys: [], has_secrets: true },
+        { name: "ext-search", source: "extension", extension_id: "search-pack", transport: "stdio", command: "search-mcp", enabled: true, pin_mode: "folded", env_keys: [], has_secrets: false },
+      ],
+    });
+    await act(async () => pending[0]!.resolve(listResponse));
+    await flush();
+    expect(pending).toHaveLength(2);
+    expect(pending[1]!.body).toEqual({ name: "ext-search", source: "extension", extension_id: "search-pack", pin_mode: "folded" });
+    await act(async () => pending[1]!.resolve(listResponse));
+    await flush();
+  });
+
+  it("keeps a completed MCP save visible when an older reset refresh returns old data and a follow-up read fails", async () => {
+    const pendingPuts: Array<{ body: Record<string, unknown>; resolve: (response: Response) => void }> = [];
+    let resolveReset!: (response: Response) => void;
+    let resolveOldRead!: (response: Response) => void;
+    let oldReadStarted = false;
+    let mcpGets = 0;
+    installHubFetch({
+      onPinningPut: (body) => body.reset_all
+        ? new Promise<Response>((resolve) => { resolveReset = resolve; })
+        : undefined,
+      onMcpPut: (body) => new Promise<Response>((resolve) => { pendingPuts.push({ body, resolve }); }),
+      onMcpGet: () => {
+        mcpGets += 1;
+        if (mcpGets === 1) return undefined;
+        if (mcpGets === 2) {
+          oldReadStarted = true;
+          return new Promise<Response>((resolve) => { resolveOldRead = resolve; });
+        }
+        return json({ user_message: "MCP servers could not be loaded." }, 503);
+      },
+    });
+    history.replaceState(null, "", "/settings?tab=skills");
+    await act(async () => {
+      root.render(<Suspense fallback={null}><SettingsV2Shell onToggleSidebar={() => {}} /></Suspense>);
+    });
+    await flush();
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-testid="cap-tab-mcp"]')!.click());
+    await flush();
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-testid="cap-reset-defaults"]')!.click());
+    await flush();
+    const confirmReset = [...document.body.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent?.trim() === "Reset all")!;
+    await act(async () => confirmReset.click());
+    await flush();
+    // Queue the MCP save behind the reset write, then let reset finish so its refresh read starts.
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-cap-mcp-row="figma-mcp"] button[role="switch"]')!.click());
+    await flush();
+    expect(pendingPuts).toHaveLength(0);
+    await act(async () => resolveReset(json({ overrides: [] })));
+    await flush();
+    expect(pendingPuts).toHaveLength(1);
+    expect(oldReadStarted).toBe(true);
+
+    const newList = json({
+      extensions_available: true,
+      mcp_servers: [
+        { name: "figma-mcp", source: "custom", transport: "stdio", command: "npx", enabled: false, pin_mode: "default", env_keys: [], has_secrets: true },
+        { name: "ext-search", source: "extension", extension_id: "search-pack", transport: "stdio", command: "search-mcp", enabled: true, pin_mode: "default", env_keys: [], has_secrets: false },
+      ],
+    });
+    await act(async () => pendingPuts[0]!.resolve(newList));
+    await flush();
+    expect(host.querySelector('[data-cap-mcp-row="figma-mcp"] button[role="switch"]')?.getAttribute("aria-checked")).toBe("false");
+
+    // The refresh read started before the save finishes, and returns the old enabled list; it must not win.
+    await act(async () => resolveOldRead(json({
+      extensions_available: true,
+      mcp_servers: [
+        { name: "figma-mcp", source: "custom", transport: "stdio", command: "npx", enabled: true, pin_mode: "default", env_keys: [], has_secrets: true },
+        { name: "ext-search", source: "extension", extension_id: "search-pack", transport: "stdio", command: "search-mcp", enabled: true, pin_mode: "default", env_keys: [], has_secrets: false },
+      ],
+    })));
+    await flush();
+    expect(host.querySelector('[data-cap-mcp-row="figma-mcp"] button[role="switch"]')?.getAttribute("aria-checked")).toBe("false");
+    expect(host.textContent).not.toContain("MCP servers could not be loaded.");
+  });
+
+  it("waits for an in-flight MCP save before resetting defaults", async () => {
+    const events: string[] = [];
+    let resolveSave!: (response: Response) => void;
+    installHubFetch({
+      onMcpPut: () => {
+        events.push("mcp-start");
+        return new Promise<Response>((resolve) => { resolveSave = resolve; });
+      },
+      onPinningPut: (body) => {
+        if (body.reset_all) {
+          events.push("reset");
+          return json({ overrides: [] });
+        }
+        return undefined;
+      },
+    });
+    history.replaceState(null, "", "/settings?tab=skills");
+    await act(async () => {
+      root.render(<Suspense fallback={null}><SettingsV2Shell onToggleSidebar={() => {}} /></Suspense>);
+    });
+    await flush();
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-testid="cap-tab-mcp"]')!.click());
+    await flush();
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-cap-mcp-row="figma-mcp"] button[role="switch"]')!.click());
+    await flush();
+    expect(events).toEqual(["mcp-start"]);
+    const resetTrigger = host.querySelector<HTMLButtonElement>('[data-testid="cap-reset-defaults"]')!;
+    await act(async () => resetTrigger.click());
+    await flush();
+    const confirm = [...document.body.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent?.trim() === "Reset all")!;
+    await act(async () => confirm.click());
+    await flush();
+    expect(events).toEqual(["mcp-start"]);
+    await act(async () => resolveSave(json({
+      extensions_available: true,
+      mcp_servers: [{ name: "figma-mcp", source: "custom", transport: "stdio", command: "npx", enabled: false, pin_mode: "default", env_keys: [], has_secrets: true }],
+    })));
+    await flush();
+    expect(events).toEqual(["mcp-start", "reset"]);
+  });
+
+  it("catches rejected MCP switch and delete saves without unhandled rejections and strips the HTTP tail", async () => {
+    const unhandled: Event[] = [];
+    const onUnhandled = (event: Event) => {
+      unhandled.push(event);
+      event.preventDefault();
+    };
+    window.addEventListener("unhandledrejection", onUnhandled);
+    vi.mocked(toast).mockClear();
+    try {
+      installHubFetch({
+        onMcpPut: () => json({ user_message: "MCP server could not be saved." }, 500),
+      });
+      history.replaceState(null, "", "/settings?tab=skills");
+      await act(async () => {
+        root.render(<Suspense fallback={null}><SettingsV2Shell onToggleSidebar={() => {}} /></Suspense>);
+      });
+      await flush();
+      await act(async () => host.querySelector<HTMLButtonElement>('[data-testid="cap-tab-mcp"]')!.click());
+      await flush();
+      const figmaRow = () => host.querySelector<HTMLElement>('[data-cap-mcp-row="figma-mcp"]')!;
+      await act(async () => figmaRow().querySelector<HTMLButtonElement>('button[role="switch"]')!.click());
+      await flush();
+      expect(unhandled).toEqual([]);
+      const errorCalls = vi.mocked(toast).mock.calls.filter((call) => call[1] === "error");
+      expect(errorCalls.length).toBeGreaterThan(0);
+      expect(String(errorCalls[0][0])).toContain("MCP server could not be saved.");
+      expect(String(errorCalls[0][0])).not.toMatch(/HTTP\s*\d{3}/);
+
+      await act(async () => figmaRow().querySelector<HTMLButtonElement>('[data-testid="cap-mcp-delete-figma-mcp"]')!.click());
+      await flush();
+      const confirm = [...figmaRow().querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent?.trim() === "Delete" && b.getAttribute("data-testid") !== "cap-mcp-delete-figma-mcp")!;
+      await act(async () => confirm.click());
+      await flush();
+      expect(unhandled).toEqual([]);
+    } finally {
+      window.removeEventListener("unhandledrejection", onUnhandled);
+    }
+  });
+
   it("reports a failed MCP pin-clear PUT and skips the success-only usage refresh", async () => {
     const unhandled: Event[] = [];
     const onUnhandled = (event: Event) => {
@@ -1247,7 +1708,7 @@ describe("Settings v2 SkillsPage", () => {
     try {
       const { requests } = installHubFetch({
         extPinOverride: "pinned",
-        onPinningPut: (body) => body.kind === "mcp_server" ? json({ error: "pin clear failed" }, 500) : undefined,
+        onPinningPut: (body) => body.kind === "mcp_server" ? json({ user_message: "pin clear failed" }, 500) : undefined,
       });
       history.replaceState(null, "", "/settings?tab=skills");
       await act(async () => {
@@ -1274,6 +1735,82 @@ describe("Settings v2 SkillsPage", () => {
     }
   });
 
+  it("strips the half-width HTTP status tail from the capability usage error", async () => {
+    installHubFetch({
+      onUsage: () => json({ user_message: "Usage could not be loaded" }, 500),
+    });
+    history.replaceState(null, "", "/settings?tab=skills");
+    await act(async () => {
+      root.render(<Suspense fallback={null}><SettingsV2Shell onToggleSidebar={() => {}} /></Suspense>);
+    });
+    await flush();
+
+    const alert = [...host.querySelectorAll<HTMLElement>('[role="alert"]')].find((node) =>
+      node.textContent?.includes("Usage could not be loaded"),
+    );
+    expect(alert).not.toBeUndefined();
+    expect(alert!.textContent).not.toMatch(/HTTP\s*\d{3}/);
+  });
+
+  it("strips the HTTP status tail from the external MCP load error", async () => {
+    installHubFetch({
+      onMcpGet: () => json({ user_message: "MCP servers could not be loaded" }, 500),
+    });
+    history.replaceState(null, "", "/settings?tab=skills");
+    await act(async () => {
+      root.render(<Suspense fallback={null}><SettingsV2Shell onToggleSidebar={() => {}} /></Suspense>);
+    });
+    await flush();
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-testid="cap-tab-mcp"]')!.click());
+    await flush();
+
+    const alert = host.querySelector<HTMLElement>('[data-cap-panel="mcp"] [role="alert"]');
+    expect(alert).not.toBeNull();
+    expect(alert!.textContent).toContain("MCP servers could not be loaded");
+    expect(alert!.textContent).not.toMatch(/HTTP\s*\d{3}/);
+  });
+
+  it("strips the full-width HTTP status tail from the assistant info error in zh-Hans", async () => {
+    await initI18n("zh-Hans");
+    installHubFetch({ onAssistant: () => json({}, 500) });
+    history.replaceState(null, "", "/settings?tab=skills");
+    await act(async () => {
+      root.render(<Suspense fallback={null}><SettingsV2Shell onToggleSidebar={() => {}} /></Suspense>);
+    });
+    await flush();
+    const group = host.querySelector('[data-settings-group="cli-skills"]')!;
+    await expandCliCapabilities();
+
+    const alert = [...group.querySelectorAll<HTMLElement>('[role="alert"]')].find((node) =>
+      node.textContent?.includes("服务出现异常"),
+    );
+    expect(alert).not.toBeUndefined();
+    expect(alert!.textContent).not.toMatch(/HTTP\s*\d{3}/);
+  });
+
+  it("strips the HTTP status tail from a failed capability pin toast", async () => {
+    installHubFetch({
+      extPinOverride: "pinned",
+      onPinningPut: (body) =>
+        body.kind === "mcp_server" ? json({ user_message: "Pin could not be saved" }, 500) : undefined,
+    });
+    history.replaceState(null, "", "/settings?tab=skills");
+    await act(async () => {
+      root.render(<Suspense fallback={null}><SettingsV2Shell onToggleSidebar={() => {}} /></Suspense>);
+    });
+    await flush();
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-testid="cap-tab-mcp"]')!.click());
+    await flush();
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-cap-pin-opt="ext-search:folded"]')!.click());
+    await flush();
+
+    const errorCalls = vi.mocked(toast).mock.calls.filter((call) => call[1] === "error");
+    expect(errorCalls.length).toBeGreaterThan(0);
+    const message = String(errorCalls[0][0]);
+    expect(message).toContain("Pin could not be saved");
+    expect(message).not.toMatch(/HTTP\s*\d{3}/);
+  });
+
   it("renders shared skill pinned summaries and CLI 3 sub-views (Skills / Built-in Tools / Local MCP) with search", async () => {
     installHubFetch();
     history.replaceState(null, "", "/settings?tab=skills");
@@ -1292,6 +1829,8 @@ describe("Settings v2 SkillsPage", () => {
     expect(host.querySelector("[data-pinned-skill-bytes]")?.textContent).toContain("8.0 KB");
     expect(host.querySelector('[data-shared-skill-summary-status="persona-builtin"]')?.textContent).toBe("Truncated");
     expect(host.querySelector('[data-shared-skill-state="persona-builtin"]')?.textContent).toBe("Default · On demand");
+
+    await expandCliCapabilities();
 
     // CLI Built-in Tools sub-view shows tool description and cli_tool call count
     const cliToolsTab = host.querySelector<HTMLButtonElement>('[data-testid="cli-subtab-tools"]')!;
@@ -1446,6 +1985,7 @@ describe("Settings v2 SkillsPage", () => {
       root.render(<Suspense fallback={null}><SettingsV2Shell onToggleSidebar={() => {}} /></Suspense>);
     });
     await flush();
+    expectCliCapabilitiesOpen(true);
     expect(host.querySelector('[data-settings-row="cli-write-boundary"]')).toBeNull();
     await act(async () => host.querySelector<HTMLButtonElement>('[data-testid="cli-subtab-tools"]')!.click());
     await flush();
@@ -1482,6 +2022,7 @@ describe("Settings v2 SkillsPage", () => {
     // Shared skills, Saved prompts, and CLI skills still work seamlessly
     expect(host.querySelector('[data-settings-group="skills"]')?.textContent).toContain("persona-builtin");
     expect(host.querySelector('[data-settings-group="saved-prompts"]')?.textContent).toContain("/review");
+    await expandCliCapabilities();
     expect(host.querySelector('[data-cli-skill="frontend-motion"]')).not.toBeNull();
     expect(host.querySelector('[data-settings-row="main-tool-surface"]')).toBeNull();
   });
@@ -1669,6 +2210,7 @@ describe("Settings v2 SkillsPage", () => {
     await act(async () => document.body.querySelector<HTMLButtonElement>('[data-testid="cap-inspect-close"]')!.click());
     await flush();
 
+    await expandCliCapabilities();
     const cliInspectBtn = host.querySelector<HTMLButtonElement>('[data-testid="cli-skill-inspect-frontend-motion"]')!;
     await act(async () => cliInspectBtn.click());
     await flush();
@@ -1703,5 +2245,322 @@ describe("Settings v2 SkillsPage", () => {
     const unsupported = document.body.querySelector("[data-inspect-unsupported]");
     expect(unsupported).not.toBeNull();
     expect(unsupported?.textContent).toContain("does not support viewing full content yet");
+  });
+
+  it("jumps from extension MCP rows to each manager's own five-section detail page without cross-manager leakage", async () => {
+    const extByManager: Record<string, Array<{ id: string; manager: string; enabled: boolean; status: string }>> = {
+      assistant: [{ id: "search-pack", manager: "assistant", enabled: true, status: "running" }],
+      work: [{ id: "search-pack", manager: "work", enabled: true, status: "running" }],
+    };
+    const { requests } = installHubFetch({
+      onExtensions: (mgr) => json({ extensions: extByManager[mgr ?? "assistant"] ?? [] }),
+    });
+
+    for (const mgr of ["assistant", "work"] as const) {
+      history.replaceState(null, "", `/settings?tab=skills&manager=${mgr}`);
+      await act(async () => {
+        root.render(
+          <Suspense fallback={null}>
+            <SettingsV2Shell key={mgr} onToggleSidebar={() => {}} />
+          </Suspense>,
+        );
+      });
+      await flush();
+
+      await act(async () => host.querySelector<HTMLButtonElement>('[data-testid="cap-tab-mcp"]')!.click());
+      await flush();
+
+      const jumpBtn = host.querySelector<HTMLButtonElement>('[data-testid="cap-mcp-open-ext-ext-search"]');
+      expect(jumpBtn).not.toBeNull();
+      expect(jumpBtn?.getAttribute("data-extension-jump-manager")).toBe(mgr);
+      expect(jumpBtn?.getAttribute("data-extension-jump-id")).toBe("search-pack");
+      expect(jumpBtn?.textContent).toContain("Manage in extension");
+
+      await act(async () => jumpBtn!.click());
+      await flush();
+
+      const q = new URLSearchParams(location.search);
+      expect(q.get("tab")).toBe("integrations");
+      expect(q.get("manager")).toBe(mgr);
+      expect(q.get("integration")).toBe(`ext:search-pack@${mgr}`);
+    }
+
+    expect(requests).toContainEqual(expect.objectContaining({ method: "GET", manager: "assistant", path: expect.stringMatching(/\/(extensions|plugins)$/) }));
+    expect(requests).toContainEqual(expect.objectContaining({ method: "GET", manager: "work", path: expect.stringMatching(/\/(extensions|plugins)$/) }));
+  });
+
+  it("retracts extension MCP jump entries on disable, uninstall, srv.enabled=false, or unavailable catalog while preserving row state", async () => {
+    let extRows: Array<{ id: string; manager: string; enabled: boolean; status: string }> = [
+      { id: "search-pack", manager: "assistant", enabled: true, status: "running" },
+    ];
+    let extStatus = 200;
+    installHubFetch({
+      onExtensions: () => (extStatus === 200 ? json({ extensions: extRows }) : json({ error: "not found" }, extStatus)),
+    });
+
+    history.replaceState(null, "", "/settings?tab=skills");
+    await act(async () => {
+      root.render(
+        <Suspense fallback={null}>
+          <SettingsV2Shell onToggleSidebar={() => {}} />
+        </Suspense>,
+      );
+    });
+    await flush();
+
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-testid="cap-tab-mcp"]')!.click());
+    await flush();
+    expect(host.querySelector('[data-testid="cap-mcp-open-ext-ext-search"]')).not.toBeNull();
+
+    // Disable extension -> jump entry auto-retracts while MCP row & pin controls stay intact
+    extRows = [{ id: "search-pack", manager: "assistant", enabled: false, status: "disabled" }];
+    await act(async () => {
+      window.dispatchEvent(new Event(EXTENSIONS_CHANGED));
+    });
+    await flush();
+    expect(host.querySelector('[data-testid="cap-mcp-open-ext-ext-search"]')).toBeNull();
+    expect(host.querySelector('[data-cap-mcp-row="ext-search"]')).not.toBeNull();
+    expect(host.querySelector('[data-cap-pin-control="ext-search"]')).not.toBeNull();
+
+    // Uninstall extension -> still retracted, row stays readable
+    extRows = [];
+    await act(async () => {
+      window.dispatchEvent(new Event(EXTENSIONS_CHANGED));
+    });
+    await flush();
+    expect(host.querySelector('[data-testid="cap-mcp-open-ext-ext-search"]')).toBeNull();
+    expect(host.querySelector('[data-cap-mcp-row="ext-search"]')).not.toBeNull();
+
+    // Older hub returning 404 on extensions catalog -> degrades cleanly without dead button
+    extStatus = 404;
+    await act(async () => {
+      window.dispatchEvent(new Event(EXTENSIONS_CHANGED));
+    });
+    await flush();
+    expect(host.querySelector('[data-testid="cap-mcp-open-ext-ext-search"]')).toBeNull();
+    expect(host.querySelector('[data-cap-mcp-row="ext-search"]')).not.toBeNull();
+
+    // srv.enabled === false hides jump entry even when extension catalog still reports enabled
+    extStatus = 200;
+    extRows = [{ id: "search-pack", manager: "assistant", enabled: true, status: "running" }];
+    installHubFetch({
+      extMcpEnabled: false,
+      onExtensions: () => json({ extensions: extRows }),
+    });
+    await act(async () => {
+      root.render(
+        <Suspense fallback={null}>
+          <SettingsV2Shell key="disabled-srv" onToggleSidebar={() => {}} />
+        </Suspense>,
+      );
+    });
+    await flush();
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-testid="cap-tab-mcp"]')!.click());
+    await flush();
+    expect(host.querySelector('[data-cap-mcp-row="ext-search"]')?.getAttribute("data-disabled")).toBe("true");
+    expect(host.querySelector('[data-testid="cap-mcp-open-ext-ext-search"]')).toBeNull();
+  });
+
+  it("displays Claude Code instead of a custom provider display_name while querying the representative launcher", async () => {
+    const { requests } = installHubFetch({
+      onAssistant: () =>
+        json({
+          manager: "assistant",
+          machine_id: "mac-studio",
+          launcher: "volc",
+          cwd: "/workspace/persona",
+        }),
+      onLaunchers: () =>
+        json({
+          default: { provider: "launcher.volc" },
+          launchers: [
+            {
+              name: "volc",
+              display_name: "Volcengine Ark",
+              agent_type: "claude",
+              assistant: true,
+              source: "persona",
+            },
+          ],
+        }),
+      onSkills: (launcher) =>
+        launcher === "volc"
+          ? json({
+              catalog_version: 1,
+              complete: true,
+              skills: [{ id: "v1", name: "review-pr", description: "Review pull requests.", source: "user" }],
+            })
+          : undefined,
+    });
+    history.replaceState(null, "", "/settings?tab=skills");
+
+    await act(async () => {
+      root.render(
+        <Suspense fallback={null}>
+          <SettingsV2Shell onToggleSidebar={() => {}} />
+        </Suspense>,
+      );
+    });
+    await flush();
+    await expandCliCapabilities();
+
+    const tabs = [...host.querySelectorAll<HTMLButtonElement>('[data-testid^="skills-cli-tab-"]')];
+    expect(tabs).toHaveLength(1);
+    expect(tabs[0]!.dataset.tab).toBe("claude");
+    expect(tabs[0]!.textContent).toBe("Claude Code");
+    expect(tabs[0]!.textContent).not.toContain("Volcengine Ark");
+
+    expect(requests).toContainEqual(
+      expect.objectContaining({
+        method: "GET",
+        path: "/api/v1/assistant/skills?machine_id=mac-studio&launcher=volc",
+        manager: "assistant",
+      }),
+    );
+    expect(requests).toContainEqual(
+      expect.objectContaining({
+        method: "GET",
+        path: "/api/v1/assistant/cli-capabilities?machine_id=mac-studio&launcher=volc",
+        manager: "assistant",
+      }),
+    );
+
+    // Inline skill detail panel shows the agent engine name ("Claude Code"), not the provider name.
+    const skillBtn = host.querySelector<HTMLButtonElement>('[data-cli-skill="review-pr"]')!;
+    await act(async () => skillBtn.click());
+    await flush();
+    const detail = host.querySelector('[data-cli-skill-detail="review-pr"]')!;
+    expect(detail.textContent).toContain("Claude Code");
+    expect(detail.textContent).not.toContain("Volcengine Ark");
+
+    // Inspect drawer also displays the agent engine name while querying with launcher=volc.
+    const inspectBtn = host.querySelector<HTMLButtonElement>('[data-testid="cli-skill-inspect-review-pr"]')!;
+    await act(async () => inspectBtn.click());
+    await flush();
+    expect(requests).toContainEqual(
+      expect.objectContaining({
+        method: "GET",
+        path: "/api/v1/assistant/capabilities/inspect?kind=skill&name=review-pr&scope=cli&machine_id=mac-studio&launcher=volc",
+        manager: "assistant",
+      }),
+    );
+    const drawer = document.body.querySelector('[data-cap-inspect-drawer="skill"]')!;
+    const meta = drawer.querySelector("[data-inspect-skill-meta]")!;
+    expect(meta.textContent).toContain("CLI · Claude Code");
+    expect(meta.textContent).not.toContain("Volcengine Ark");
+  });
+
+  it("deduplicates multiple launchers sharing the same CLI agent engine, selects the default engine, and prefers native launcher for non-default groups", async () => {
+    const { requests } = installHubFetch({
+      onAssistant: () =>
+        json({
+          manager: "assistant",
+          machine_id: "mac-studio",
+          launcher: "deepseek-claude",
+          cwd: "/workspace/persona",
+        }),
+      onLaunchers: () =>
+        json({
+          default: { provider: "launcher.deepseek-claude" },
+          launchers: [
+            { name: "volc-claude", display_name: "Ark Gateway", agent_type: "claude", assistant: true, source: "persona" },
+            { name: "deepseek-claude", display_name: "DeepSeek Gateway", agent_type: "claude", assistant: true, source: "persona" },
+            { name: "claude", agent_type: "claude", source: "builtin" },
+            { name: "relay-codex", display_name: "Relay Codex", agent_type: "codex", assistant: true, source: "persona" },
+            { name: "codex", agent_type: "codex", source: "builtin" },
+            { name: "agy", display_name: "Antigravity Custom", agent_type: "agy", assistant: true },
+          ],
+        }),
+      onSkills: (launcher) => {
+        if (launcher === "deepseek-claude") {
+          return json({
+            catalog_version: 1,
+            complete: true,
+            skills: [{ id: "c-ds", name: "claude-dedup-skill", description: "Claude skill.", source: "user" }],
+          });
+        }
+        if (launcher === "codex") {
+          return json({
+            catalog_version: 1,
+            complete: true,
+            skills: [{ id: "x-native", name: "codex-native-skill", description: "Codex skill.", source: "user" }],
+          });
+        }
+        if (launcher === "agy") {
+          return json({
+            catalog_version: 1,
+            complete: true,
+            skills: [{ id: "a-native", name: "agy-skill", description: "Antigravity skill.", source: "user" }],
+          });
+        }
+        return undefined;
+      },
+    });
+    history.replaceState(null, "", "/settings?tab=skills");
+
+    await act(async () => {
+      root.render(
+        <Suspense fallback={null}>
+          <SettingsV2Shell onToggleSidebar={() => {}} />
+        </Suspense>,
+      );
+    });
+    await flush();
+    await expandCliCapabilities();
+
+    const tabs = [...host.querySelectorAll<HTMLButtonElement>('[data-testid^="skills-cli-tab-"]')];
+    expect(tabs.map((b) => b.dataset.tab)).toEqual(["claude", "codex", "agy"]);
+    expect(tabs[0]!.textContent).toContain("Claude Code");
+    expect(tabs[0]!.textContent).toContain("Default");
+    expect(tabs[0]!.getAttribute("aria-selected")).toBe("true");
+    expect(tabs[1]!.textContent).toBe("Codex");
+    expect(tabs[2]!.textContent).toBe("Antigravity");
+
+    // Claude group uses the resolved default launcher ("deepseek-claude") for both endpoints.
+    expect(requests).toContainEqual(
+      expect.objectContaining({
+        method: "GET",
+        path: "/api/v1/assistant/skills?machine_id=mac-studio&launcher=deepseek-claude",
+      }),
+    );
+    expect(requests).toContainEqual(
+      expect.objectContaining({
+        method: "GET",
+        path: "/api/v1/assistant/cli-capabilities?machine_id=mac-studio&launcher=deepseek-claude",
+      }),
+    );
+    expect(host.querySelector('[data-cli-skill="claude-dedup-skill"]')).not.toBeNull();
+
+    // Switching to Codex prefers the native built-in launcher ("codex") over "relay-codex".
+    const codexTab = host.querySelector<HTMLButtonElement>('[data-testid="skills-cli-tab-codex"]')!;
+    await act(async () => codexTab.click());
+    await flush();
+    expect(codexTab.getAttribute("aria-selected")).toBe("true");
+    expect(requests).toContainEqual(
+      expect.objectContaining({
+        method: "GET",
+        path: "/api/v1/assistant/skills?machine_id=mac-studio&launcher=codex",
+      }),
+    );
+    expect(requests).toContainEqual(
+      expect.objectContaining({
+        method: "GET",
+        path: "/api/v1/assistant/cli-capabilities?machine_id=mac-studio&launcher=codex",
+      }),
+    );
+    expect(host.querySelector('[data-cli-skill="codex-native-skill"]')).not.toBeNull();
+
+    // Switching to Antigravity queries launcher=agy and labels the tab "Antigravity".
+    const agyTab = host.querySelector<HTMLButtonElement>('[data-testid="skills-cli-tab-agy"]')!;
+    await act(async () => agyTab.click());
+    await flush();
+    expect(agyTab.getAttribute("aria-selected")).toBe("true");
+    expect(requests).toContainEqual(
+      expect.objectContaining({
+        method: "GET",
+        path: "/api/v1/assistant/skills?machine_id=mac-studio&launcher=agy",
+      }),
+    );
+    expect(host.querySelector('[data-cli-skill="agy-skill"]')).not.toBeNull();
   });
 });

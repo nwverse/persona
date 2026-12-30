@@ -36,15 +36,6 @@ var residentHandoverGap = func(attempts int) time.Duration {
 // residentHandoverNow is the clock for the receipt throttle. Tests replace it.
 var residentHandoverNow = time.Now
 
-// Keep one receipt per installed program. An alias unit can report the same
-// PID, and an active node can keep draining after the first caller returns.
-// The file's first line is the inode pair. The second line is how many times
-// that pair has been signaled. One-shot sync compares the first line only.
-func reconcileResident(root, target string, proc *os.Process, drift func() (string, error)) error {
-	_, err := signalResident(root, target, proc, drift, false)
-	return err
-}
-
 func signalResident(root, target string, proc *os.Process, drift func() (string, error), repeat bool) (residentHandover, error) {
 	runDir := filepath.Join(root, "run")
 	if err := os.MkdirAll(runDir, 0o700); err != nil {
@@ -158,15 +149,14 @@ func residentHandoverLine(st residentHandover) string {
 	return "resident node handover was not taken; the node is still the previous executable; next idle restart request at " + when
 }
 
-func startResidentHandoverWatchLoop(ctx context.Context, version string, build int64, logf func(string, ...any)) {
+func startResidentHandoverWatchLoop(ctx context.Context, want update.Build, logf func(string, ...any)) {
 	root := identity.HomeDir()
-	want := &update.Manifest{Version: version, Build: build}
 	go watchResidentHandover(ctx, root, want, logf)
 }
 
 // watchResidentHandover asks again while the managed resident is still the
 // previous executable. The first wait leaves room for the deploy's one-shot signal.
-func watchResidentHandover(ctx context.Context, root string, want *update.Manifest, logf func(string, ...any)) {
+func watchResidentHandover(ctx context.Context, root string, want update.Build, logf func(string, ...any)) {
 	if logf == nil {
 		logf = func(string, ...any) {}
 	}

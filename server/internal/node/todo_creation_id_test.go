@@ -1,21 +1,10 @@
 package node
 
 import (
-	"slices"
 	"testing"
 
-	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
 )
-
-func TestTodoCreationIDCapabilityAnnounced(t *testing.T) {
-	if !slices.Contains(nodeproto.Announced, nodeproto.TodoCreationID) {
-		t.Fatalf("nodeproto.Announced does not contain %q", nodeproto.TodoCreationID)
-	}
-	if slices.Contains(nodeproto.Required, nodeproto.TodoCreationID) {
-		t.Fatalf("%q must be optional, not in nodeproto.Required", nodeproto.TodoCreationID)
-	}
-}
 
 func TestDecorateStateSeparatesTodoCreationIDFromShareCreationID(t *testing.T) {
 	n := &Node{state: newState()}
@@ -82,14 +71,5 @@ func TestDecorateStateSeparatesTodoCreationIDFromShareCreationID(t *testing.T) {
 	n.decorateState(decLegacy, false)
 	if decLegacy.CreationID() != "todo_legacy1" {
 		t.Fatalf("legacy decorateState CreationID = %q, want %q", decLegacy.CreationID(), "todo_legacy1")
-	}
-
-	// 5. Resume must never record TodoCreationID or sharing CreationID.
-	sResume := &proto.Session{SessionID: "sess-resume", Launcher: "claude", Cwd: "/workspace"}
-	if _, err := n.creationResultWithTodo(sResume, nil, "old-session", "SHARERESUME", "INC", "todo_resume1"); err != nil {
-		t.Fatalf("creationResultWithTodo resume: %v", err)
-	}
-	if _, exists := n.state.get("sess-resume"); exists {
-		t.Fatal("resume must not record creation or todo_creation_id state")
 	}
 }

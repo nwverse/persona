@@ -1,10 +1,11 @@
+//go:build !node_shard || node_session
+
 package node
 
 import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"flag"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -14,28 +15,9 @@ import (
 	"unsafe"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/proto"
 )
-
-var updateGolden = flag.Bool("update", false, "rewrite the golden files in testdata")
-
-// listT0 is when the fixtures' sessions were last used, give or take a few minutes: fixed, so their lists are too.
-var listT0 = time.Date(2026, 11, 1, 8, 0, 0, 0, time.UTC)
-
-// listID is the fixtures' session id number i.
-func listID(i int) string { return fmt.Sprintf("0e000000-0000-4000-8000-%012d", i) }
-
-// listNode is a node with one connected runtime and nothing else to list: no engine, no running Claude, no Codex.
-func listNode(tb testing.TB) (*Node, *runtimeConn) {
-	tb.Helper()
-	n, _ := testNode(tb)
-	n.runtimes = newRuntimeRegistry()
-	n.cdirs = newClaudeDirs()
-	n.cdirs.scan = func() map[int]procEnv { return nil }
-	n.metas, n.bgScans = map[string]quickMeta{}, map[string]*bgScan{}
-	n.modes = map[string]sessionModes{}
-	return n, n.runtimes.add(nil)
-}
 
 // runtimeListNode is a node whose list is rows sessions of one runtime, the fleet soak's machines (10 x 50 sessions,
 // one item and a busy toggle per machine every 2 s): rows tie on UpdatedAt in sevens, and none is filtered out.
@@ -125,7 +107,7 @@ func keepFixture(t *testing.T, scoped bool) *Node {
 	}
 	at := func(m int) time.Time { return listT0.Add(time.Duration(m) * time.Minute) }
 	for i := 3; i >= 1; i-- { // live panes with no transcript yet: tied at zero
-		n.agents[listID(i)] = host.Agent{Agent: "claude", AgentStatus: proto.StatusWorking, Cwd: "/work/repo", PaneID: fmt.Sprintf("p%d", i)}
+		seedLiveAgent(n, listID(i), host.Agent{Agent: "claude", AgentStatus: proto.StatusWorking, Cwd: "/work/repo", PaneID: fmt.Sprintf("p%d", i)})
 	}
 	n.runtimes.setSessions(h, []proto.Session{
 		{SessionID: listID(10), Agent: "pi", Status: proto.StatusIdle, Title: "tied a", Cwd: "/work/app", UpdatedAt: at(5), Rev: 10},
@@ -146,7 +128,7 @@ func keepFixture(t *testing.T, scoped bool) *Node {
 	n.runtimes.setSessions(other, []proto.Session{
 		{SessionID: listID(19), Agent: "pi", Status: proto.StatusWorking, Title: "listed twice, running here", Cwd: "/work/app", UpdatedAt: at(6)},
 	})
-	n.processes.Register(listID(20), "", &assistantProc{id: listID(20), cwd: "/work/blocked/assistant", lastActive: at(8)})
+	n.processes.Register(listID(20), "", testProc(agentexec.ProcessStart{ID: agentexec.SessionID(listID(20)), Cwd: "/work/blocked/assistant", LastActive: at(8)}))
 	writeTranscript(t, n.home, "/work/app", listID(30), at(5), `{"type":"custom-title","customTitle":"transcript, tied"}`)
 	n.setKept([]string{listID(13), listID(30)})
 	return n

@@ -4,6 +4,7 @@
 // label; with an Agent there it is one group holding the Agent and the shells, not two; it is never renamed from here;
 // herdr's own "~" workspace stays an ordinary one; and its shell lights up as the open row on the Terminal page.
 import { act } from "react";
+import { writeSidebarDerivedNav } from "../lib/labs";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { t } from "../i18n";
@@ -11,6 +12,7 @@ import { seedAgentsDisplay } from "../lib/agents-display";
 import { loadPages } from "../lib/lazy-page";
 import { resetAgentListFilters } from "../lib/agent-list-filters";
 import { setSidebarTerminals } from "../lib/sidebar-terminals";
+import { setShellEntry } from "../lib/shell-entry";
 import { resetHomeSpaces } from "../lib/space-name";
 import { connect, reset } from "../lib/store";
 import type { PanesResponse } from "../lib/terminals";
@@ -101,6 +103,7 @@ const flush = async () => {
 
 beforeEach(() => {
   localStorage.clear();
+  writeSidebarDerivedNav(false);
   sessionStorage.clear();
   setSidebarTerminals(true);
   reset();
@@ -186,6 +189,7 @@ describe("My terminals in the Agents sidebar", () => {
   });
 
   it("lights the shell on screen on the Terminal page, with the Terminal row", async () => {
+    setShellEntry(true);
     await mountSidebar("machine", { name: "shell", mid: "mac", id: "pane:w9:p1" });
     expect(shellRow().getAttribute("aria-current")).toBe("page");
     const terminal = host.querySelector<HTMLAnchorElement>('a[href="/shell"]')!;
@@ -193,6 +197,7 @@ describe("My terminals in the Agents sidebar", () => {
   });
 
   it("the Terminal row takes the shell's place on the Terminal page instead of adding an entry", async () => {
+    setShellEntry(true);
     history.replaceState(null, "", "/shell/mac/pane%3Aw9%3Ap1");
     await mountSidebar("machine", { name: "shell", mid: "mac", id: "pane:w9:p1" });
     const entries = history.length;

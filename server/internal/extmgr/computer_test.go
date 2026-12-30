@@ -3,7 +3,6 @@ package extmgr
 import (
 	"context"
 	"encoding/json"
-	"io"
 	"strings"
 	"sync"
 	"testing"
@@ -25,6 +24,9 @@ var (
 	// given how many run_steps calls that Mac has had, so a window can come up partway through a call.
 	fakeWindows = map[string]func(runs int) string{}
 	fakeApps    = map[string]string{}
+	// fakeScreen answers list_apps and list_windows on a fake Mac when set (computer_reads_test.go), by how many
+	// list_apps and list_windows that Mac was asked before; it comes before fakeWindows and fakeApps.
+	fakeScreen = map[string]func(tool string, reads int) string{}
 	// fakeEnded are the session labels Cua Driver ended on a fake Mac (#7590): every call under one is refused as Cua
 	// Driver refuses it, until start_session.
 	fakeEnded = map[string]map[string]bool{}
@@ -50,15 +52,12 @@ type computerCallSeen struct {
 func computerMac(t *testing.T, h *Manager, id string) (*Machine, func() (statuses int, calls []computerCallSeen)) {
 	t.Helper()
 	builtin := fakeNodesBuiltin
-	ctx, cancel := context.WithCancel(context.Background())
-	h2nR, h2nW := io.Pipe()
-	n2hR, n2hW := io.Pipe()
-	hubSide, nodeSide := rpc.New("h", h2nW), rpc.New("n", n2hW)
 	var mu sync.Mutex
 	statuses, calls := 0, []computerCallSeen{}
 	var job *proto.ComputerJob // the node's install or grant, as computer.status says it
 	board := ""                // its clipboard
-	nodeSide.OnRequest = func(_ context.Context, method string, params json.RawMessage) (any, error) {
+	info := proto.NodeInfo{Protocol: nodeproto.Version, Capabilities: []string{nodeproto.MCPWait}, OS: "darwin", BuiltinPrograms: fakeBuiltinPrograms(builtin)}
+	m := attachFakeNode(t, h, id, info, func(_ context.Context, method string, params json.RawMessage) (any, error) {
 		method, params = fakeBuiltinRoute(t, builtin, method, params) // either way the hub asks, the same answers (#1830 step 5)
 		mu.Lock()
 		defer mu.Unlock()
@@ -135,7 +134,7 @@ func computerMac(t *testing.T, h *Manager, id string) (*Machine, func() (statuse
 			_ = json.Unmarshal(params, &c)
 			calls = append(calls, c)
 			fakeNoLockMu.Lock()
-			windows, apps := fakeWindows[id], fakeApps[id]
+			windows, apps, screen := fakeWindows[id], fakeApps[id], fakeScreen[id]
 			ended := fakeEnded[id][c.Session]
 			if ended && c.Tool == "start_session" {
 				delete(fakeEnded[id], c.Session)
@@ -147,6 +146,15 @@ func computerMac(t *testing.T, h *Manager, id string) (*Machine, func() (statuse
 			case ended:
 				return nil, &rpc.Error{Message: "cua-driver " + c.Tool + ": session has ended; tool call '" + c.Tool + "' was rejected. " +
 					"Call start_session with session '" + c.Session + "' to start it again, or use a new session label."}
+			}
+			if screen != nil && (c.Tool == "list_apps" || c.Tool == "list_windows") {
+				reads := 0
+				for _, seen := range calls[:len(calls)-1] {
+					if seen.Tool == c.Tool {
+						reads++
+					}
+				}
+				return proto.ComputerResult{Output: json.RawMessage(screen(c.Tool, reads))}, nil
 			}
 			switch c.Tool {
 			case "list_apps":
@@ -181,15 +189,7 @@ func computerMac(t *testing.T, h *Manager, id string) (*Machine, func() (statuse
 			return proto.ComputerResult{Output: json.RawMessage(`{"ok": true, "executed": 1}`)}, nil
 		}
 		return nil, &rpc.Error{Message: "unknown method " + method}
-	}
-	go func() { _ = hubSide.Serve(ctx, n2hR) }()
-	go func() { _ = nodeSide.Serve(ctx, h2nR) }()
-	t.Cleanup(func() { cancel(); _ = h2nW.Close(); _ = n2hW.Close() })
-	m := newMachine(h, MachineConfig{ID: id, Name: id})
-	m.peer, m.online, m.info = hubSide, true, proto.NodeInfo{Protocol: nodeproto.Version, Capabilities: []string{nodeproto.MCPWait}, OS: "darwin", BuiltinPrograms: fakeBuiltinPrograms(builtin)}
-	h.fleetMu.Lock()
-	h.machines, h.byID[id] = append(h.machines, m), m
-	h.fleetMu.Unlock()
+	})
 	return m, func() (int, []computerCallSeen) {
 		mu.Lock()
 		defer mu.Unlock()

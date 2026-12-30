@@ -19,7 +19,7 @@ struct SendRefusal: Identifiable {
 }
 
 /// The same operation can have a check-only Retry first and a send-anyway Retry later.
-nonisolated struct HeldActionTarget: Hashable, Codable {
+nonisolated struct HeldActionTarget: Hashable, Codable, Sendable {
     let session: SessionKey
     let id: String
     let manager: String?
@@ -27,7 +27,7 @@ nonisolated struct HeldActionTarget: Hashable, Codable {
     let credential: String
 }
 
-nonisolated struct HeldRetryOffer: Hashable, Codable {
+nonisolated struct HeldRetryOffer: Hashable, Codable, Sendable {
     let target: HeldActionTarget
     let instruction: String
 
@@ -38,24 +38,50 @@ nonisolated struct HeldRetryOffer: Hashable, Codable {
         self.instruction = DeviceCredentialTrade.fingerprint(message.error ?? "")
     }
 
-    private static let name = "held-retry-receipts"
+    static let name = "held-retry-receipts"
 
-    static func read(in folder: URL?) -> Set<Self> {
-        let data: Data?
-        if let folder { data = try? Data(contentsOf: folder.appending(path: name)) }
-        else { data = UserDefaults.standard.data(forKey: name) }
-        return data.flatMap { try? JSONDecoder().decode(Set<Self>.self, from: $0) } ?? []
+    static func read(
+        in folder: URL?,
+        defaults: UserDefaults = .standard,
+        legacyCacheFolder: URL? = nil
+    ) -> Set<Self> {
+        LocalStateStore.loadOrMigrate(
+            name: name,
+            as: Set<Self>.self,
+            legacyKeys: folder == nil ? [name] : [],
+            defaults: defaults,
+            folder: folder,
+            legacyCacheFolder: legacyCacheFolder,
+            legacyDecoder: JSON.plainDecoder
+        ) ?? []
     }
 
-    static func save(_ receipts: Set<Self>, in folder: URL?) {
-        guard let data = try? JSONEncoder().encode(receipts) else { return }
-        if let folder {
-            try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-            try? data.write(to: folder.appending(path: name), options: .atomic)
-        } else if receipts.isEmpty {
-            UserDefaults.standard.removeObject(forKey: name)
+    static func save(
+        _ receipts: Set<Self>,
+        in folder: URL?,
+        defaults: UserDefaults = .standard,
+        legacyCacheFolder: URL? = nil
+    ) {
+        let legacy = folder == nil ? [name] : []
+        if receipts.isEmpty {
+            LocalStateStore.remove(
+                name: name,
+                legacyKeys: legacy,
+                defaults: defaults,
+                folder: folder,
+                legacyCacheFolder: legacyCacheFolder,
+                synchronous: folder != nil
+            )
         } else {
-            UserDefaults.standard.set(data, forKey: name)
+            LocalStateStore.save(
+                receipts,
+                name: name,
+                legacyKeys: legacy,
+                defaults: defaults,
+                folder: folder,
+                legacyCacheFolder: legacyCacheFolder,
+                synchronous: folder != nil
+            )
         }
     }
 }
@@ -167,17 +193,24 @@ extension AppModel {
         #endif
     }
 
-    /// A card can arrive while offline. Check it once, then persist the exact decision before the hub can claim the ID.
+    /// A card can arrive while offline. Check it once, then persist the exact decision before the hub can claim the ID, and
+    /// that the message is about to leave (`PendingMessage.dispatched`): an app killed while the request is out must not take
+    /// it for one that never went.
     private func pendingDelivery(_ key: SessionKey, _ msg: PendingMessage) async -> FollowUpDelivery {
         let store = chat(key)
         let index = store.pending.firstIndex { $0.id == msg.id }
         if let index, let saved = store.pending[index].delivery { return saved }
         let delivery = FollowUpDelivery(steer: msg.steer.flatMap { followUpSteer(key, text: msg.text, choice: $0) },
                                         launcher: assistantLaunchers[key], model: assistantModels[key])
-        if let index, msg.steer != nil {
-            store.pending[index].delivery = delivery
-            writeOutbox()
-            await CacheWrites.drain()
+        if let index {
+            let news = msg.steer != nil || store.pending[index].dispatched != true
+            if msg.steer != nil { store.pending[index].delivery = delivery }
+            store.pending[index].dispatched = true
+            if news {
+                writeOutbox()
+                CacheWrites.hurry() // the request waits for it
+                await CacheWrites.drain()
+            }
         }
         return delivery
     }
@@ -189,7 +222,7 @@ extension AppModel {
     func sendPending(_ key: SessionKey, _ msg: PendingMessage, clearDraft: String? = nil) async -> SendOutcome {
         noteFailure(key, msg.id, nil)
         // Restored outbox entries wait for metadata; opaque IDs do not identify a writable source.
-        guard let session = latest(key) else { return .waiting }
+        guard let session = latest(key), !session.unlisted else { return .waiting }
         if let effort = effortRequests[key] ?? session.pendingEffort {
             holdForEffort(key, msg.id, effort: effort)
             return .effortWaiting
@@ -223,6 +256,7 @@ extension AppModel {
         let receiptKey = SendReceipt.Key(group: key.group, kind: .message, id: msg.id.uuidString)
         sendReceipts.expect(receiptKey, target: .session(machineID: key.machineID, sessionID: key.sessionID))
         defer { sendReceipts.forget(receiptKey) }
+        var tries = msg.dispatched == false ? 0 : 1
         do {
             // The message's id is its op id too (docs/protocol/protocol.md「Operation receipts」): however often it arrives, the hub
             // types it once. Through a short drop (a hub restart) it keeps trying with that id instead of going to
@@ -235,7 +269,8 @@ extension AppModel {
             #endif
             let effectiveClearDraft = clearDraft ?? msg.editClearDraft
             let reply = try await OpRetry.untilDelivered(keepTrying: { socket?.takesWrites == true }) {
-                try await api.sendReply(key, text: msg.text, images: msg.images, launcher: delivery.launcher, model: delivery.model,
+                tries += 1
+                return try await api.sendReply(key, text: msg.text, images: msg.images, launcher: delivery.launcher, model: delivery.model,
                                         clientMsgID: msg.id.uuidString, clearDraft: effectiveClearDraft, via: msg.via, opID: msg.id,
                                         holdsAgentMessages: holds, waitForEffort: session.agent == "claude", steer: delivery.steer,
                                         editGroupID: msg.editGroupID, reuseImagesFromItemID: msg.reuseImagesFromItemID)
@@ -273,7 +308,7 @@ extension AppModel {
             let reason = String(localized: "It may have reached the computer already. Check the chat before sending it again.")
             noteFailure(key, msg.id, reason)
             toast = Toast(reason, style: .error)
-            if let i = chat(key).pending.firstIndex(where: { $0.id == msg.id }) { chat(key).pending[i].mayHaveArrived = true }
+            changeSending(key, msg.id) { $0.mayHaveArrived = true }
             return .failed
         } catch where error.isOffline || error.isTimeout || error.isGap {
             return .waiting
@@ -290,8 +325,11 @@ extension AppModel {
             })
             return .failed
         } catch {
-            if (error as? APIError)?.fields["delivered"] == "none" { markRefused(key, msg.id, code: (error as? APIError)?.code) } // a dialog open, say
-            noteFailure(key, msg.id, error.shown ?? error.localizedDescription)
+            // A dialog open, say. Without a word of delivery only on the first try: an earlier one without an answer may have gone.
+            let refused = (error as? APIError)?.fields["delivered"] == "none"
+            if refused || tries == 1 && error.typedNothing { markRefused(key, msg.id, code: (error as? APIError)?.code) }
+            let mayHaveGone = InboxHandOffModel.mayHaveGone(error) || tries > 1 && !refused
+            noteFailure(key, msg.id, mayHaveGone ? Self.mayHaveArrived : error.shown ?? error.localizedDescription)
             show(error)
             return .failed
         }
@@ -301,6 +339,8 @@ extension AppModel {
     func keptUndelivered(_ key: SessionKey, _ id: UUID, _ kept: UndeliveredMessage?) {
         chat(key).settleSendFeedback(id, state: SendOutcome.kept.state) // no Processing left hanging (`settleSend` finds no bubble)
         chat(key).pending.removeAll { $0.id == id }
+        forgetEchoed(key, id)
+        keptSends.insert(id)
         saveOutbox()
         guard let kept else { return }
         patchListedSession(key) { row in
@@ -448,21 +488,21 @@ extension AppModel {
     }
 
     private func holdForEffort(_ key: SessionKey, _ id: UUID, effort: String) {
-        guard let i = chat(key).pending.firstIndex(where: { $0.id == id }) else { return }
-        chat(key).pending[i].requiredEffort = effort
+        changeSending(key, id) { $0.requiredEffort = effort }
     }
 
     func noteFailure(_ key: SessionKey, _ id: UUID, _ reason: String?) {
-        guard let i = chat(key).pending.firstIndex(where: { $0.id == id }) else { return }
-        chat(key).pending[i].failure = reason
-        if reason == nil { chat(key).pending[i].failureCode = nil }
+        changeSending(key, id) {
+            $0.failure = reason
+            if reason == nil { $0.failureCode = nil }
+        }
     }
 
     /// The hub answered this message's id with a refusal it keeps: the next try goes with a new id (`retry`).
     private func markRefused(_ key: SessionKey, _ id: UUID, code: String? = nil) {
-        if let i = chat(key).pending.firstIndex(where: { $0.id == id }) {
-            chat(key).pending[i].refused = true
-            chat(key).pending[i].failureCode = code
+        changeSending(key, id) {
+            $0.refused = true
+            $0.failureCode = code
         }
     }
 
@@ -472,20 +512,30 @@ extension AppModel {
         retry(r.key, msg, clearDraft: r.clearable)
     }
 
-    private static let draftsName = "drafts"
+    nonisolated private static let draftsName = "drafts"
 
-    static func savedDrafts(in folder: URL? = nil) -> [SessionKey: String] {
+    nonisolated static func savedDrafts(in folder: URL? = nil) -> [SessionKey: String] {
         let list = StateCache.load(draftsName, as: [SavedDraft].self, in: folder) ?? []
         return Dictionary(list.map { ($0.key, $0.text) }, uniquingKeysWith: { a, _ in a })
     }
 
+    /// Writes drafts synchronously on the caller's background queue (`CacheWrites` only; never call on `@MainActor`).
+    nonisolated static func saveDraftsNow(_ drafts: [SessionKey: String], in folder: URL? = nil) {
+        let list = drafts.filter { !$0.value.isEmpty }.map { SavedDraft(key: $0.key, text: $0.value) }
+        StateCache.saveNow(draftsName, list, in: folder)
+    }
+
     func saveDrafts() {
+        if !bootDraftsLoaded {
+            pendingBootDraftsSave = true
+            return
+        }
         draftWriter.run { [weak self] in
             guard let self else { return }
             let name = Self.draftsName
             let list = self.drafts.filter { !$0.value.isEmpty }.map { SavedDraft(key: $0.key, text: $0.value) }
             let folder = self.stateFolder
-            CacheWrites.enqueue { StateCache.saveNow(name, list, in: folder) }
+            StateCache.saveIfChanged(name, list, in: folder)
         }
     }
 }
@@ -502,6 +552,7 @@ extension AppModel {
     private(set) var hasMentionTrigger: Bool
     private(set) var isLoopDraft: Bool
     private(set) var isMainClearDraft: Bool
+    @ObservationIgnored private(set) var editGeneration: UInt64 = 0
 
     init(_ initial: String = "") {
         self.text = initial
@@ -517,6 +568,7 @@ extension AppModel {
     func sync(_ updated: String) {
         guard updated != text else { return }
         text = updated
+        editGeneration &+= 1
         let nextEmpty = updated.isEmpty
         if isEmpty != nextEmpty { isEmpty = nextEmpty }
         let nextHasText = Self.hasSendableText(updated)
@@ -544,42 +596,72 @@ extension AppModel {
 }
 
 extension AppModel {
-    private static let contextsName = "composer-contexts"
+    nonisolated private static let contextsName = "composer-contexts"
 
-    static func savedContexts(in folder: URL? = nil) -> [SessionKey: [ContextRef]] {
+    nonisolated static func savedContexts(in folder: URL? = nil) -> [SessionKey: [ContextRef]] {
         let list = StateCache.load(contextsName, as: [SavedContexts].self, in: folder) ?? []
         return Dictionary(list.map { ($0.key, $0.refs) }, uniquingKeysWith: { a, _ in a })
     }
 
+    /// Writes contexts synchronously on the caller's background queue (`CacheWrites` only; never call on `@MainActor`).
+    nonisolated static func saveContextsNow(_ contexts: [SessionKey: [ContextRef]], in folder: URL? = nil) {
+        let list = contexts.filter { !$0.value.isEmpty }.map { SavedContexts(key: $0.key, refs: $0.value) }
+        StateCache.saveNow(contextsName, list, in: folder)
+    }
+
     func saveContexts() {
+        if !bootDraftsLoaded {
+            pendingBootContextsSave = true
+            return
+        }
         contextWriter.run { [weak self] in
             guard let self else { return }
             let name = Self.contextsName
             let list = self.composerContexts.filter { !$0.value.isEmpty }.map { SavedContexts(key: $0.key, refs: $0.value) }
             let folder = self.stateFolder
-            CacheWrites.enqueue { StateCache.saveNow(name, list, in: folder) }
+            StateCache.saveIfChanged(name, list, in: folder)
         }
     }
 
-    private static let commentsName = "composer-comments"
+    nonisolated private static let commentsName = "composer-comments"
 
-    static func savedComments(in folder: URL? = nil) -> [SessionKey: [MessageComment]] {
+    nonisolated static func savedComments(in folder: URL? = nil) -> [SessionKey: [MessageComment]] {
         let list = StateCache.load(commentsName, as: [SavedComments].self, in: folder) ?? []
         return Dictionary(list.map { ($0.key, $0.comments) }, uniquingKeysWith: { a, _ in a })
     }
 
+    /// Writes comments synchronously on the caller's background queue (`CacheWrites` only; never call on `@MainActor`).
+    nonisolated static func saveCommentsNow(_ comments: [SessionKey: [MessageComment]], in folder: URL? = nil) {
+        let list = comments.filter { !$0.value.isEmpty }.map { SavedComments(key: $0.key, comments: $0.value) }
+        StateCache.saveNow(commentsName, list, in: folder)
+    }
+
     func saveComments() {
+        if !bootDraftsLoaded {
+            pendingBootCommentsSave = true
+            return
+        }
         commentWriter.run { [weak self] in
             guard let self else { return }
             let name = Self.commentsName
             let list = self.composerComments.filter { !$0.value.isEmpty }.map { SavedComments(key: $0.key, comments: $0.value) }
             let folder = self.stateFolder
-            CacheWrites.enqueue { StateCache.saveNow(name, list, in: folder) }
+            StateCache.saveIfChanged(name, list, in: folder)
         }
     }
 
     /// Flushes any coalesced draft, quote, or comment persistence before leaving the foreground or terminating.
+    /// If early edits/clears occurred before async boot draft load completed, snapshots the dirty state and dispatches
+    /// the disk read, merge, and atomic write onto the serial `CacheWrites` queue (zero `@MainActor` disk I/O).
     func flushDraftCaches() {
+        #if os(iOS)
+        phoneChats.starterWriter.flush()
+        #endif
+        if !bootDraftsLoaded {
+            guard pendingBootDraftsSave || pendingBootContextsSave || pendingBootCommentsSave else { return }
+            enqueueEarlyBootComposerFlush()
+            return
+        }
         draftWriter.flush()
         contextWriter.flush()
         commentWriter.flush()
@@ -646,5 +728,19 @@ extension View {
                  ? String(localized: "“\(shown)”\\nYour message wasn’t sent so it wouldn’t merge with this text. Clear it on the computer and send?")
                  : String(localized: "“\(shown)”\\nYour message wasn’t sent so it wouldn’t merge with this text. Deal with it on the computer, then tap the exclamation mark next to your message to resend."))
         }
+    }
+}
+
+private extension Error {
+    /// A send that ended so typed nothing, though it says nothing of delivery: a 4xx, by the hub's own rule (`ConvergeSendResult`;
+    /// 408 is no answer), or a certificate this phone did not take, when nothing left it.
+    var typedNothing: Bool {
+        if let api = self as? APIError {
+            return api.fields["delivered"] == nil && (400..<500).contains(api.status) && api.status != 408
+        }
+        let error = self as NSError
+        return error.domain == NSURLErrorDomain
+            && [NSURLErrorServerCertificateUntrusted, NSURLErrorServerCertificateHasBadDate, NSURLErrorServerCertificateHasUnknownRoot,
+                NSURLErrorServerCertificateNotYetValid].contains(error.code)
     }
 }

@@ -2,7 +2,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { resolveTargetTasksCapability } from "../features/tasks/target-capability";
 import { api, ApiError } from "./api";
 import { parse, routePath } from "./router";
-import { isPersonalTodosAddress, probeTodosTarget, readPersonalItem, todosSplitTarget } from "./todos-split";
+import { isPersonalTodosAddress } from "./todos-split";
+import { probeTodosTarget, readPersonalItem, todosSplitTarget } from "./todos-split-target";
 
 vi.mock("./api", async (original) => ({ ...await original<typeof import("./api")>(), api: vi.fn() }));
 const answer = vi.mocked(api);
@@ -19,6 +20,8 @@ describe("todosSplitTarget", () => {
     ["/todos?manager=work", "/tasks?manager=work"],
     ["/todos?conversation=side&manager=work", "/tasks?conversation=side&manager=work"],
     ["/todos?id=goal&direction=design&manager=work", "/tasks/goal?direction=design&manager=work"],
+    ["/todos?id=goal&standalone=1", "/tasks/goal?standalone=1"],
+    ["/todos?id=goal&manager=work&standalone=1", "/tasks/goal?manager=work&standalone=1"],
     ["/todos?view=board&direction=design", "/tasks?direction=design"],
     ["/todos?view=calendar&mode=week&date=2026-12-09&manager=work", "/personal-todos/calendar/week/2026-12-09?manager=work"],
     ["/todos?view=calendar&date=2026-12-09", "/personal-todos/calendar/default/2026-12-09"],
@@ -45,6 +48,8 @@ describe("todosSplitTarget", () => {
     expect(todosSplitTarget(route, supported, true)).toEqual({ kind: "read-item", manager: "work", id: "one" });
     expect(todosSplitTarget(route, supported, true, true)).toMatchObject({ kind: "replace", route: { name: "module", path: ["items", "one"], manager: "work" } });
     expect(todosSplitTarget(route, supported, true, false)).toEqual({ kind: "replace", route: { name: "tasks", id: "one", manager: "work" } });
+    const standalone = { name: "todos", id: "one", manager: "work", standalone: true } as const;
+    expect(todosSplitTarget(standalone, supported, true, false)).toEqual({ kind: "replace", route: { name: "tasks", id: "one", manager: "work", standalone: true } });
   });
 
   it("only picks the read-only legacy adapter for a confirmed legacy target", () => {
@@ -63,14 +68,25 @@ describe("todosSplitTarget", () => {
 });
 
 describe("addressed reads", () => {
-  it.each([true, false, undefined])("checks the target profile after a refusal (tasks_kernel %s)", async (tasksKernel) => {
-    answer.mockRejectedValueOnce(refused()).mockResolvedValueOnce({ tasks_kernel: tasksKernel });
+  it("keeps a scoped refusal retryable without a roster entry and never reads the retired profile", async () => {
+    answer.mockRejectedValueOnce(refused());
     const readError = await probeTodosTarget("work", signal);
-    expect(resolveTargetTasksCapability({ linkManager: "work", readError }).status).toBe(tasksKernel ? "unknown" : "confirmed_legacy");
+    // No roster entry yet: the pre-registration window stays unknown/retryable, not a confirmed legacy target.
+    expect(resolveTargetTasksCapability({ linkManager: "work", readError }).status).toBe("unknown");
     expect(answer.mock.calls.map(([path, init]) => [path, new Headers(init?.headers).get("X-Persona-Manager")])).toEqual([
       ["/tasks/revision", "work"],
-      ["/assistant", "work"],
     ]);
+  });
+
+  it("confirms legacy once the roster knows the manager and its contract flag is omitted", async () => {
+    answer.mockRejectedValueOnce(refused());
+    const readError = await probeTodosTarget("work", signal);
+    // The real server omits the flag for older managers and the roster entry is present.
+    expect(resolveTargetTasksCapability({
+      roster: { default: "work", managers: [{ id: "work", name: "work", online: true }] },
+      linkManager: "work",
+      readError,
+    }).status).toBe("confirmed_legacy");
   });
 
   it("reports a refusal of access without trying the legacy read", async () => {

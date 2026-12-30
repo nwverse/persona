@@ -3,8 +3,10 @@
 
 scripts/ci/guards.sh fails when a Go test file has more fixed time.Sleep calls than scripts/ci/sleep_baseline.json
 allows (sleep_ratchet.py), a web/src file more hard-coded px font sizes than scripts/ci/web_font_baseline.json
-allows (web_font_ratchet.py), more everyday-copy violations than scripts/ci/everyday_copy_baseline.json allows, or a doc
-more lines in Chinese, Japanese or Korean than scripts/ci/docs_english_baseline.json allows (docs_english_ratchet.py). Those scan the whole tree: seconds, and a failure in any file. This reads only the files
+allows (web_font_ratchet.py), more everyday-copy violations than scripts/ci/everyday_copy_baseline.json allows, a doc
+more lines in Chinese, Japanese or Korean than scripts/ci/docs_english_baseline.json allows (docs_english_ratchet.py),
+or when a prompt or built-in skill has such text and scripts/ci/prompt_english_baseline.json does not list it
+(prompt_english_ratchet.py). Those scan the whole tree: seconds, and a failure in any file. This reads only the files
 the change touches and the baseline entries it edits, from Git objects, as the merge leaves them: the change's version,
 merged three ways (git merge-file) with the base's where the base changed the file too. No checkout is needed. Each
 ratchet's own counting and messages apply, and only what the merge adds is reported. A count ratchet fails only when a
@@ -65,10 +67,12 @@ import sys
 import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import _proc  # noqa: E402
 import sleep_ratchet  # noqa: E402
 import web_font_ratchet  # noqa: E402
 import everyday_copy_ratchet  # noqa: E402
 import docs_english_ratchet  # noqa: E402
+import prompt_english_ratchet  # noqa: E402
 import wire_types_ratchet  # noqa: E402
 import ui_placement_ratchet as placement
 from ui_governance import (budgets, discovery, gates, integrity, native_host_guard, pages, policy,
@@ -89,6 +93,12 @@ UI_GUARDS = {
     "spec/ui-governance/slots.json", "spec/ui-governance/page-exemptions.json",
     "spec/ui-governance/parent-gates.json", "spec/ui-governance/region-budgets.json",
 }
+# Forward-only retirement seam (#45641): scripts/ci/ui_governance/loom.py is disconnected here and deleted once
+# this checker is the trusted merge base, because the frozen base checker refuses deleting any file under
+# scripts/ci/ui_governance/ in the same PR.
+RETIRED_GUARD_PATHS = frozenset({
+    "scripts/ci/ui_governance/loom.py",
+})
 
 
 class CheckError(Exception):
@@ -151,6 +161,11 @@ RATCHETS = (
     Ratchet("docs English only", docs_english_ratchet.BASELINE_REL, _docs_covers, docs_english_ratchet.count_lines,
             docs_english_ratchet.parse_baseline, docs_english_ratchet.violations, docs_english_ratchet.DocsEnglishError,
             lambda data: data.decode("utf-8", "replace")),
+    # Prompts and built-in skills are English only (#31001): a file the change gives CJK text is refused unless the
+    # baseline lists it. A listed file counts as 1 however much CJK it has, as in the full-tree guard.
+    Ratchet("prompt English", prompt_english_ratchet.BASELINE, prompt_english_ratchet.covers,
+            prompt_english_ratchet.count_text, prompt_english_ratchet.parse_baseline, prompt_english_ratchet.violations,
+            ValueError, lambda data: data.decode("utf-8", "replace")),
 )
 
 
@@ -161,11 +176,17 @@ class Repository:
         self.root = str(root)
         self.cache = {}
         self.symlinks = set()
+        # None: not checked yet; False: a full clone; a string: the promisor remote's name.
+        self._promisor_remote = None
+        # None until the local object set is read once; fetched OIDs are added so later batches need no rescan.
+        self._local_oids = None
+        # Detect at construction so every later read path (including mocked cat-file tests) sees a fixed answer.
+        self.promisor_remote()
 
-    def run(self, args, data=None):
+    def run(self, args, data=None, env=None):
         try:
             result = subprocess.run(["git", "-C", self.root] + args, input=data, capture_output=True,
-                                    timeout=GIT_TIMEOUT)
+                                    timeout=GIT_TIMEOUT, env=env)
         except subprocess.TimeoutExpired:
             raise CheckError("changed ratchets: git {0} timed out".format(" ".join(args[:3])))
         if result.returncode:
@@ -173,6 +194,62 @@ class Repository:
             raise CheckError("changed ratchets: git {0} failed{1}".format(" ".join(args[:3]),
                                                                            ": " + detail if detail else ""))
         return result.stdout
+
+    def promisor_remote(self):
+        """The promisor remote's name in a partial clone, or None in a full clone.
+
+        A blob:none checkout (actions/checkout ``filter: blob:none``) sets ``remote.<name>.promisor``; the
+        checker fetches missing blobs from that remote by name and never a hard-coded URL.
+        """
+        if self._promisor_remote is None:
+            try:
+                out = self.run(["config", "--get-regexp", r"^remote\..*\.promisor$"])
+            except CheckError:
+                out = b""
+            name = None
+            for line in out.decode("utf-8", "surrogateescape").splitlines():
+                key, _, value = line.partition(" ")
+                match = re.match(r"^remote\.(.+)\.promisor$", key)
+                if match and value.strip() == "true":
+                    name = match.group(1)
+                    break
+            self._promisor_remote = name or False
+        return self._promisor_remote or None
+
+    def local_oids(self):
+        """Every object ID stored locally, without a promisor fetch.
+
+        ``cat-file --batch-all-objects`` reads the object index only; GIT_NO_LAZY_FETCH keeps a partial clone
+        from downloading anything while the set of available blobs is computed. The set is read once and extended
+        by each successful fetch.
+        """
+        if self._local_oids is None:
+            env = dict(os.environ)
+            env["GIT_NO_LAZY_FETCH"] = "1"
+            out = self.run(["cat-file", "--batch-all-objects", "--batch-check"], env=env)
+            self._local_oids = {line.split(b" ", 1)[0].decode("ascii") for line in out.splitlines() if line}
+        return self._local_oids
+
+    def prefetch_blobs(self, oids):
+        """Fetch every listed blob the clone is missing in one fetch, when this is a partial clone.
+
+        ``write_carry_trees`` reads a whole package's Go files at the base (thousands for internal/assistant on
+        a package move). Reading them through ``cat-file --batch`` makes the promisor fetch each missing blob in
+        its own round trip and hit the per-command timeout; fetching them here once keeps the read local. A full
+        clone does no extra work. A fetch failure is the same CheckError as any other git failure.
+        """
+        remote = self.promisor_remote()
+        unique = list(dict.fromkeys(oids))
+        if not unique or not remote:
+            return
+        local = self.local_oids()
+        missing = [oid for oid in unique if oid not in local]
+        if not missing:
+            return
+        self.run(["-c", "fetch.negotiationAlgorithm=noop", "fetch", "--no-tags", "--no-write-fetch-head",
+                  "--recurse-submodules=no", "--no-auto-gc", "--stdin", remote],
+                 data=("\n".join(missing) + "\n").encode("ascii"))
+        local.update(missing)
 
     def commit(self, rev):
         return self.run(["rev-parse", "--verify", "--quiet", "--end-of-options", rev + "^{commit}"]).decode().strip()
@@ -279,6 +356,11 @@ class Repository:
     def _cat(self, oids):
         """{oid: bytes} through git cat-file --batch calls in fixed-size chunks."""
         unique = list(dict.fromkeys(oids))
+        if not unique:
+            return {}
+        # One fetch for the whole batch, before chunking cat-file calls, so a package move's thousands of
+        # untouched base files arrive together instead of one promisor round trip per blob.
+        self.prefetch_blobs(unique)
         contents = {}
         for start in range(0, len(unique), CAT_FILE_CHUNK):
             chunk = unique[start:start + CAT_FILE_CHUNK]
@@ -448,10 +530,12 @@ def ui_registry_failures(change, before, changed):
             registry.categories({path: placement.source_without_comments(data.decode()) for path, data in files.items()})
         if placement.parity.WEB in changed:
             registry.navigation(changed[placement.parity.WEB].decode())
-        if registry.PROJECTIONS in change.touched or any(placement.parity.catalog_source(p) for p in change.touched):
+        projections = {registry.PROJECTIONS, registry.NEW_PROJECTIONS}
+        if projections.intersection(change.touched) or any(placement.parity.catalog_source(p) for p in change.touched):
             catalog = change.repo.files_in(change.base, [placement.parity.CATALOG.rstrip("/")])
             paths = {p for p in catalog + change.touched if placement.parity.catalog_source(p)}
-            files = ui_merged(change, paths | {registry.PROJECTIONS})
+            paths.add(placement.parity.CATALOG_GEN)
+            files = ui_merged(change, paths | projections)
             registry.placements({path: data.decode() for path, data in files.items() if data is not None})
     except (ValueError, re.error) as error:
         failures.append(f"UI governance registry: {error}")
@@ -469,10 +553,9 @@ def ui_move_failures(change, moves, owners):
         if owners.internal(old) != owners.internal(new):
             failures.append(f"{slots.PATH}: migration changes ownership of {old} at {new}")
         # These guards select special behavior by literal path even after a move record expires.
-        if old in (native_host_guard.STATUS_MENU, native_host_guard.INDEX, native_host_guard.CONVERSATION,
+        if old in (native_host_guard.INDEX, native_host_guard.CONVERSATION,
                    native_host_guard.COMPOSER, native_host_guard.AGENT_MENU, "browser-extension/popup.js",
-                   "browser-extension/lib/storage.js", "desktop/src/main.ts") or (
-                old.startswith("apple/Mac/") != new.startswith("apple/Mac/")):
+                   "browser-extension/lib/storage.js", "desktop/src/main.ts"):
             failures.append(f"{old}: update the path-specific host guard before moving this source")
     return failures
 
@@ -681,6 +764,11 @@ def ui_governance_failures(change):
         placement_errors, notes = ui_placement_failures(change, migrating=bool(moves))
         failures.extend(placement_errors)
 
+        # Newly ledger-retired source paths are skipped by the base-catalog host comparison below:
+        # the trusted base catalog still pins their slots, while the merge tree has deleted the source
+        # and the retirement record (validated by Catalog.losses) accounts for every locked slot.
+        retired_paths = set()
+
         # Only new registrations and edited hosts need a lookup in the merged tree.
         touched = set(change.touched)
         paths = catalogs[-1].source_paths
@@ -706,6 +794,12 @@ def ui_governance_failures(change):
             if retired_paths:
                 before.update(change.repo.blobs(change.base, sorted(retired_paths)))
                 changed.update(ui_merged(change, sorted(retired_paths)))
+            removed_paths = {entry[3] for entry in catalogs[0].entries - catalogs[1].entries
+                             if len(entry) == 6 and entry[4] in slots.ROLES}
+            missing_snapshots = removed_paths - before.keys()
+            if missing_snapshots:
+                before.update(change.repo.blobs(change.base, sorted(missing_snapshots)))
+                changed.update(ui_merged(change, sorted(missing_snapshots)))
             failures.extend(catalogs[0].losses(catalogs[1], before=before, after=changed))
             failures.extend(ui_move_failures(change, moves, owners))
             if moves and failures:
@@ -728,7 +822,7 @@ def ui_governance_failures(change):
             moved = {new if i else old: (before[old], live[new]) for old, new in moves.items()}
             covered = (catalog.roles.keys() & touched) | moved.keys()
             targets = covered | (core if i == len(catalogs) - 1 else set())
-            native = {p for p in targets if slots.native_source(p) or discovery.loom_screen(p)}
+            native = {p for p in targets if slots.native_source(p)}
             if native or catalog.native_paths.intersection(change.touched):
                 failures.extend(native_host_guard.check(change, catalog, native, moved=moved))
             # The two category tables are compared structurally by ui_registry_failures.
@@ -740,8 +834,12 @@ def ui_governance_failures(change):
                 scripts.update(p for p in exempt & web if p in clients)
             exact = catalog.web and web_host_guard.relevant(before, changed, catalog.web)
             if scripts or exact:
+                # Only the trusted base catalog still pins a ledger-retired path; the candidate
+                # catalog has already dropped its slots, so pass the ledger to the base pass alone.
+                pass_retired = retired_paths if i == 0 else set()
                 failures.extend(web_host_guard.check(change, catalog.web or {}, scripts, owners, catalog,
-                                                     exact=exact, extended=bool(i), moves=moves, canon=canon))
+                                                     exact=exact, extended=bool(i), moves=moves, canon=canon,
+                                                     retired_paths=pass_retired))
         for path in sorted(core):
             if path.endswith((".html", ".xml", ".json")):
                 source = moved[path][0] if path in moved else before.get(path, b"")
@@ -761,7 +859,7 @@ def ui_parity_failures(change, migrating):
     tree = change.repo.run(["ls-tree", "-r", "--name-only", "-z", change.base, "--", parity.WEB_VIEWS, parity.CATALOG])
     candidates = tree.decode("utf-8", "surrogateescape").split("\0") + change.touched
     bindings = {path for path in candidates if parity.web_binding(path) or parity.catalog_source(path)}
-    paths = parity.SOURCES | bindings | {budgets.PATH}
+    paths = parity.SOURCES | bindings | {parity.CATALOG_GEN, budgets.PATH}
     merged = ui_merged(change, paths)
     base = change.repo.blobs(change.base, paths)
     missing = parity.SOURCES - base.keys()
@@ -769,6 +867,8 @@ def ui_parity_failures(change, migrating):
         raise CheckError(f"{min(missing)}: missing base UI placement registry; restore it and retry")
     removed = [f"{path}: the merge removes a required UI placement registry" for path in sorted(parity.SOURCES)
                if merged[path] is None]
+    if parity.CATALOG_GEN in base and merged[parity.CATALOG_GEN] is None:
+        removed.append(f"{parity.CATALOG_GEN}: the merge removes the generated UI placement catalog")
     if removed:
         return removed
 
@@ -785,8 +885,10 @@ def ui_parity_failures(change, migrating):
     # trusted base features.yaml / opt-in module list (gates.py). A graduation transition is reported separately.
     gate_context = gates.context_from_change(change)
     gate_evaluation = gates.evaluate(*gate_context)
-    failures = list(problems.elements()) + policy.failures(before.defaults, after.defaults, gate_evaluation,
-                                                           base_budgets)
+    failures = (list(problems.elements())
+                + policy.failures(before.defaults, after.defaults, gate_evaluation, base_budgets)
+                + policy.released_failures(before.released, after.released, gate_evaluation, base_budgets,
+                                           before.released_meta, after.released_meta))
     failures.extend(gate_evaluation.problems)
     # Graduation is exempt only by a fitting trusted-base pinned budget; the caller passes the base copy.
     failures.extend(gates.graduation_failures(gate_evaluation.graduations, after.defaults, base_budgets))
@@ -799,6 +901,10 @@ def ui_parity_failures(change, migrating):
         for key in sorted(before.defaults.keys() | after.defaults.keys()):
             if before.defaults.get(key) != after.defaults.get(key):
                 failures.append(f"{key}: migration changes placement support, default or protection")
+        if before.released is not None and after.released is not None:
+            for key in sorted(before.released.keys() | after.released.keys()):
+                if before.released.get(key) != after.released.get(key):
+                    failures.append(f"{key}: migration changes released placement support, default or protection")
     return failures
 
 
@@ -822,8 +928,9 @@ def ui_placement_failures(change, *, migrating=False):
         raise CheckError(f"{baseline}: missing base UI placement configuration; restore it and retry")
     config = ui_merged(change, {baseline} | guards)
     missing = [path for path, data in config.items()
-               if data is None or not data.strip()
-               or (change.head, path) in change.repo.symlinks]
+               if path not in RETIRED_GUARD_PATHS
+               and (data is None or not data.strip()
+                    or (change.head, path) in change.repo.symlinks)]
     if missing:
         return [f"{path}: the merge removes UI placement configuration or a guard" for path in missing], []
     try:
@@ -836,7 +943,8 @@ def ui_placement_failures(change, *, migrating=False):
             candidate_budget_rows = budgets.parse(config[budgets.PATH])
             for line in budgets.changes(base_budget_rows, candidate_budget_rows):
                 print("Core UI Governance: " + line)
-        failures = [error for path in sorted(guards)
+        active_guards = guards - RETIRED_GUARD_PATHS
+        failures = [error for path in sorted(active_guards)
                     for error in integrity.failures(path, config[path], UI_GUARDS)]
         before = placement.parse_baseline(original[baseline])
         allowed = placement.parse_baseline(config[baseline])
@@ -1234,8 +1342,8 @@ def run_domain_carry(server, work):
         raise CheckError("changed ratchets: go is not on PATH, so the records the moves carried in the domain counts "
                          "cannot be counted; run merge-pr.sh where Go is installed")
     try:
-        result = subprocess.run(DOMAIN_CARRY + [work], cwd=server, capture_output=True, encoding="utf-8", errors="replace",
-                                timeout=GO_TIMEOUT)
+        result = _proc.run(DOMAIN_CARRY + [work], cwd=server, capture_output=True, encoding="utf-8", errors="replace",
+                          timeout=GO_TIMEOUT)
     except subprocess.TimeoutExpired:
         raise CheckError("changed ratchets: TestDomainCarry ran over {0} s".format(GO_TIMEOUT))
     except OSError as error:
@@ -1410,8 +1518,8 @@ def main(argv=None):
     if args.ui_only:
         print("Core UI Governance: no new violations")
         return 0
-    print("changed ratchets: {0} changed file(s) under the fixed-sleep, web font, everyday-copy and docs English "
-          "ratchets; the "
+    print("changed ratchets: {0} changed file(s) under the fixed-sleep, web font, everyday-copy, docs English and "
+          "prompt English ratchets; the "
           "merge adds no failure and raises no baseline".format(checked))
     return 0
 

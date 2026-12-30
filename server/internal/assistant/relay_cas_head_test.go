@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
 	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -18,26 +19,20 @@ import (
 func TestRelayHeadValueSurvivesJSON(t *testing.T) {
 	now := time.Now()
 	msg := relayMsg{From: "source", Text: "payload", At: now, QueuedAt: now, DecisionAt: now, Due: now, LookBy: now,
-		Quote: &relayRequest{BriefRequest: BriefRequest{Text: "quoted", At: now, Via: []string{"source"}}},
+		Quote: &relayRequest{BriefRequest: briefs.BriefRequest{Text: "quoted", At: now, Via: []string{"source"}}},
 		Chat:  &chatReply{Sent: now, IDs: []string{"message"}}}
 	clone := cloneViaJSON(msg)
-	if !sameRelayValue(msg, clone) || !sameRelayHeadContent(msg, clone) {
-		t.Fatal("JSON clone changed value identity")
-	}
+	failSupervisionIf(t, !sameRelayValue(msg, clone) || !sameRelayHeadContent(msg, clone), "JSON clone changed value identity")
 	clone.At = clone.At.In(time.FixedZone("other", 3600))
 	clone.LookBy = clone.LookBy.In(time.FixedZone("look-by-zone", -3600))
-	if !sameRelayValue(msg, clone) {
-		t.Fatal("equivalent instant changed identity")
-	}
+	failSupervisionIf(t, !sameRelayValue(msg, clone), "equivalent instant changed identity")
 	clone.TriedAt = now
 	clone.Looks = 2
 	clone.LookAfter = now
 	clone.DoubtedAt = now
 	clone.ConfirmFails = 1
-	clone.DeliveryQueued = true
-	if sameRelayValue(msg, clone) || !sameRelayHeadContent(msg, clone) {
-		t.Fatal("attempt comparison contract changed")
-	}
+	clone.DeliveryQueued, clone.InterruptAttempted = true, true
+	failSupervisionIf(t, sameRelayValue(msg, clone) || !sameRelayHeadContent(msg, clone), "attempt comparison contract changed")
 	for _, change := range []struct {
 		name  string
 		apply func(*relayMsg)
@@ -53,17 +48,11 @@ func TestRelayHeadValueSurvivesJSON(t *testing.T) {
 		t.Run(change.name, func(t *testing.T) {
 			other := cloneViaJSON(msg)
 			change.apply(&other)
-			if sameRelayHeadContent(msg, other) {
-				t.Fatal("changed payload matched")
-			}
+			failSupervisionIf(t, sameRelayHeadContent(msg, other), "changed payload matched")
 		})
 	}
-	if !sameRelayValue(relayMsg{}, cloneViaJSON(relayMsg{})) {
-		t.Fatal("zero value changed")
-	}
-	if sameRelayValue(relayMsg{}, relayMsg{Quote: &relayRequest{}}) {
-		t.Fatal("nil quote matched empty quote")
-	}
+	failSupervisionIf(t, !sameRelayValue(relayMsg{}, cloneViaJSON(relayMsg{})), "zero value changed")
+	failSupervisionIf(t, sameRelayValue(relayMsg{}, relayMsg{Quote: &relayRequest{}}), "nil quote matched empty quote")
 }
 
 // Uses the production commitRelayLocked path, including its successful-CAS JSON clone, not PutSetting-only fakes.
@@ -76,7 +65,7 @@ func TestRelayCASQuotedHeadRetiresAndTenMessageReplay(t *testing.T) {
 	for i := range 10 {
 		msg := relayMsg{From: fmt.Sprintf("source-%d", i), Tool: "conversation_send", Text: fmt.Sprintf("synthetic report %d", i), At: at.Add(time.Duration(i) * time.Millisecond)}
 		if i == 0 {
-			msg.Quote = &relayRequest{BriefRequest: BriefRequest{Text: "synthetic owner request", At: at}}
+			msg.Quote = &relayRequest{BriefRequest: briefs.BriefRequest{Text: "synthetic owner request", At: at}}
 		}
 		if i == 3 {
 			msg.Tool = "task_notice"
@@ -99,19 +88,13 @@ func TestRelayCASQuotedHeadRetiresAndTenMessageReplay(t *testing.T) {
 			t.Fatalf("durable queued=%d want %d", got, remaining)
 		}
 	}
-	if got := len(triesOf(f, tries)); got != 10 {
-		t.Fatalf("RPC sends=%d want 10", got)
-	}
+	requireSupervisionEqual(t, len(triesOf(f, tries)), 10, "RPC sends=%d want 10")
 	puts := st.Puts()
-	if puts > 100 {
-		t.Fatalf("unbounded CAS writes: %d", puts)
-	}
+	failSupervisionIf(t, puts > 100, "unbounded CAS writes: %d", puts)
 	f.mu.Lock()
 	reads := f.itemReads
 	f.mu.Unlock()
-	if reads > 40 {
-		t.Fatalf("unbounded transcript RPCs: %d", reads)
-	}
+	failSupervisionIf(t, reads > 40, "unbounded transcript RPCs: %d", reads)
 	t.Logf("10 synthetic messages retired, durable queue=0, sends=10, transcript RPCs=%d, CAS writes=%d", reads, puts)
 }
 
@@ -156,9 +139,7 @@ func TestRelayCASRetirementSaveFailureRecoversWithoutResend(t *testing.T) {
 				queued = s.saveRelayLocked() == nil
 			}
 			s.relays.mu.Unlock()
-			if !queued {
-				t.Fatal("could not queue the relay")
-			}
+			failSupervisionIf(t, !queued, "could not queue the relay")
 			tries := relayTries(f, "conv1")
 			echoLostReplies(f, 1)
 			failRemoval = true
@@ -167,9 +148,7 @@ func TestRelayCASRetirementSaveFailureRecoversWithoutResend(t *testing.T) {
 			s.relays.mu.Lock()
 			invalidated, retained := !s.relays.loaded, len(s.relays.st.Queue["conv1"])
 			s.relays.mu.Unlock()
-			if !invalidated || retained != 1 {
-				t.Fatal("uncertain removal announced success or kept a valid cache")
-			}
+			failSupervisionIf(t, !invalidated || retained != 1, "uncertain removal announced success or kept a valid cache")
 			var durable relayState
 			_, _ = st.Setting(t.Context(), relayKey, &durable)
 			want := 1
@@ -181,12 +160,8 @@ func TestRelayCASRetirementSaveFailureRecoversWithoutResend(t *testing.T) {
 			}
 			failRemoval = false
 			drainRelayTest(t, s, idle)
-			if s.queuedFor("conv1") != 0 {
-				t.Fatal("recovery did not retire head")
-			}
-			if len(triesOf(f, tries)) != 1 {
-				t.Fatal("already delivered message resent")
-			}
+			failSupervisionIf(t, s.queuedFor("conv1") != 0, "recovery did not retire head")
+			failSupervisionIf(t, len(triesOf(f, tries)) != 1, "already delivered message resent")
 		})
 	}
 }
@@ -218,17 +193,11 @@ func TestRelayCASChangedHeadBacksOff(t *testing.T) {
 	timer := s.relays.holds["conv1"]
 	replacement := cloneViaJSON(s.relays.st.Queue["conv1"])
 	s.relays.mu.Unlock()
-	if len(replacement) != 1 || replacement[0].Quote.Text != "replacement" {
-		t.Fatal("replacement head lost")
-	}
-	if timer == nil {
-		t.Fatal("replacement retry has no backoff")
-	}
+	failSupervisionIf(t, len(replacement) != 1 || replacement[0].Quote.Text != "replacement", "replacement head lost")
+	failSupervisionIf(t, timer == nil, "replacement retry has no backoff")
 	// Give an immediate callback enough time to fire; a bounded retry must still be cancellable.
 	<-time.After(75 * time.Millisecond)
-	if !timer.Stop() {
-		t.Fatal("replacement retry fired immediately")
-	}
+	failSupervisionIf(t, !timer.Stop(), "replacement retry fired immediately")
 	f.mu.Lock()
 	lists := 0
 	for _, call := range f.calls {
@@ -237,13 +206,9 @@ func TestRelayCASChangedHeadBacksOff(t *testing.T) {
 		}
 	}
 	f.mu.Unlock()
-	if lists != 0 {
-		t.Fatalf("replacement immediately reselected through %d session-list RPCs", lists)
-	}
+	failSupervisionIf(t, lists != 0, "replacement immediately reselected through %d session-list RPCs", lists)
 	// A single completed RPC must not immediately select the replacement again.
-	if relayWriteBackoff <= 0 {
-		t.Fatal("replacement retry is immediate")
-	}
+	failSupervisionIf(t, relayWriteBackoff <= 0, "replacement retry is immediate")
 }
 
 func TestRelayCASConfirmationFailureRetainsHead(t *testing.T) {
@@ -259,9 +224,7 @@ func TestRelayCASConfirmationFailureRetainsHead(t *testing.T) {
 	key := todoruntime.NewKey("synthetic-todo", "round", todoruntime.PRStatusWake())
 	box := todoruntime.NewOutbox(st)
 	e, _, err := box.Enqueue(t.Context(), key, "synthetic wake")
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireSupervisionOK(t, err)
 	if _, _, err = box.Dispatch(t.Context(), e, todoRelayTransport("delivery")); err != nil {
 		t.Fatal(err)
 	}
@@ -275,21 +238,15 @@ func TestRelayCASConfirmationFailureRetainsHead(t *testing.T) {
 	stopRelayTimer(s, "conv1")
 	var durable relayState
 	_, _ = st.Setting(t.Context(), relayKey, &durable)
-	if len(durable.Queue["conv1"]) != 1 || s.queuedFor("conv1") != 1 {
-		t.Fatal("failed confirmation deleted head")
-	}
+	failSupervisionIf(t, len(durable.Queue["conv1"]) != 1 || s.queuedFor("conv1") != 1, "failed confirmation deleted head")
 	failReceipt = false
 	s.relays.mu.Lock()
 	s.relays.st.Queue["conv1"][0].LookAfter = time.Time{}
 	s.relays.mu.Unlock()
 	drainRelayTest(t, s, idle)
-	if s.queuedFor("conv1") != 0 || len(triesOf(f, tries)) != 1 {
-		t.Fatal("confirmation recovery lost or resent message")
-	}
+	failSupervisionIf(t, s.queuedFor("conv1") != 0 || len(triesOf(f, tries)) != 1, "confirmation recovery lost or resent message")
 	e, _, err = box.Lookup(t.Context(), key)
-	if err != nil || e.State() != todoruntime.Acked() {
-		t.Fatalf("receipt not acked: %v", err)
-	}
+	failSupervisionIf(t, err != nil || e.State() != todoruntime.Acked(), "receipt not acked: %v", err)
 }
 
 func TestRelayCASConflictPreservesChangedGeneration(t *testing.T) {
@@ -317,12 +274,8 @@ func TestRelayCASConflictPreservesChangedGeneration(t *testing.T) {
 	stopRelayTimer(s, "conv1")
 	var durable relayState
 	_, _ = st.Setting(t.Context(), relayKey, &durable)
-	if len(durable.Queue["conv1"]) != 1 || durable.Queue["conv1"][0].Quote.Text != "changed by competing writer" {
-		t.Fatal("CAS replay removed a new content generation")
-	}
-	if len(triesOf(f, tries)) != 1 {
-		t.Fatal("replacement spun immediately")
-	}
+	failSupervisionIf(t, len(durable.Queue["conv1"]) != 1 || durable.Queue["conv1"][0].Quote.Text != "changed by competing writer", "CAS replay removed a new content generation")
+	failSupervisionIf(t, len(triesOf(f, tries)) != 1, "replacement spun immediately")
 }
 
 // Replays the incident's ordering shape with synthetic content: a confirmed quoted head, a newly prepended
@@ -336,7 +289,7 @@ func TestRelayCASPreemptedTenMessageReplay(t *testing.T) {
 	for i := range 9 {
 		m := relayMsg{From: fmt.Sprintf("source-%d", i), Tool: "conversation_send", Text: fmt.Sprintf("synthetic report %d", i), At: at.Add(time.Duration(i) * time.Millisecond)}
 		if i == 0 {
-			m.Quote = &relayRequest{BriefRequest: BriefRequest{Text: "synthetic request", At: at}}
+			m.Quote = &relayRequest{BriefRequest: briefs.BriefRequest{Text: "synthetic request", At: at}}
 		}
 		s.queueRelay("conv1", m)
 	}
@@ -373,26 +326,18 @@ func TestRelayCASPreemptedTenMessageReplay(t *testing.T) {
 		t.Fatalf("ten-message replay stuck: %d", len(durable.Queue["conv1"]))
 	}
 	ids := triesOf(f, tries)
-	if len(ids) != 9 {
-		t.Fatalf("expected 9 unique sends and stale supervision retirement, got %d", len(ids))
-	}
+	failSupervisionIf(t, len(ids) != 9, "expected 9 unique sends and stale supervision retirement, got %d", len(ids))
 	seen := map[string]bool{}
 	for _, id := range ids {
-		if seen[id] {
-			t.Fatal("confirmed quoted head resent")
-		}
+		failSupervisionIf(t, seen[id], "confirmed quoted head resent")
 		seen[id] = true
 	}
 	puts := st.Puts()
-	if puts > 100 {
-		t.Fatalf("unbounded replay writes: %d", puts)
-	}
+	failSupervisionIf(t, puts > 100, "unbounded replay writes: %d", puts)
 	f.mu.Lock()
 	reads := f.itemReads
 	f.mu.Unlock()
-	if reads > 40 {
-		t.Fatalf("unbounded transcript RPCs: %d", reads)
-	}
+	failSupervisionIf(t, reads > 40, "unbounded transcript RPCs: %d", reads)
 	t.Logf("10-message preemption replay: durable queue=0, unique sends=9, stale supervision=1, transcript RPCs=%d, CAS writes=%d", reads, puts)
 }
 
@@ -402,25 +347,15 @@ func TestRelayCASLaterSettlementUsesValues(t *testing.T) {
 	msg := relayMsg{From: "source", Tool: "conversation_send", Text: "quiet report", At: time.Now(), QueuedAt: time.Now(), Quote: &relayRequest{}}
 	s.relays.mu.Lock()
 	defer s.relays.mu.Unlock()
-	if !s.relayLocked(t.Context()) {
-		t.Fatal("load relay")
-	}
+	failSupervisionIf(t, !s.relayLocked(t.Context()), "load relay")
 	s.relays.st.Later = map[string][]relayMsg{"conv1": {msg}}
-	if err := s.saveRelayLocked(); err != nil {
-		t.Fatal(err)
-	}
+	requireSupervisionOK(t, s.saveRelayLocked())
 	// A look-by notice may be saved while the carried copy is in flight. It does not create a new kept message.
 	s.relays.st.Later["conv1"][0].LookByTold = true
-	if err := s.saveRelayLocked(); err != nil {
-		t.Fatal(err)
-	}
+	requireSupervisionOK(t, s.saveRelayLocked())
 	changed, _ := s.settleRelayLaterLocked("conv1", "", []relayMsg{msg})
-	if !changed {
-		t.Fatal("CAS-cloned quiet message did not settle")
-	}
+	failSupervisionIf(t, !changed, "CAS-cloned quiet message did not settle")
 	var durable relayState
 	_, _ = st.Setting(t.Context(), relayKey, &durable)
-	if len(durable.Later["conv1"]) != 0 {
-		t.Fatal("settled quiet message retained after reload")
-	}
+	failSupervisionIf(t, len(durable.Later["conv1"]) != 0, "settled quiet message retained after reload")
 }

@@ -8,23 +8,23 @@ package builtinext
 // RegisterBuiltinProgramModule, exactly as they populate the program and standard-extension registries above.
 //
 // Ownership and build presence are two facts. The program->module ownership is a stable product fact and is registered
-// from a build-tag-free composition file, so a trimmed hub (persona_core_only / persona_without_computer_use) still
-// knows that ego/cua belong to computer-use. The provider itself registers presence through
-// RegisterBuiltinProgramModulePresent only from the tagged file that links it; a trimmed build excludes that file, so
-// the owner is known but reads as absent and Core withdraws the surfaces instead of falling back to "no owner, always
-// on".
+// from a build-tag-free composition file, so a trimmed hub (persona_core_only / persona_without_computer_use /
+// persona_without_phone_extra) still knows that ego/cua belong to computer-use and iphone to phone-extra. The provider
+// itself registers presence through RegisterBuiltinProgramModulePresent only from the tagged file that links it; a
+// trimmed build excludes that file, so the owner is known but reads as absent and Core withdraws the surfaces instead
+// of falling back to "no owner, always on".
 //
 // It lives in this neutral package rather than in internal/extmgr so the composition root can register without
 // importing extmgr. That edge would reverse package initialization in extmgr's re-executed connector fixture: the
 // fixture child runs its registration init from the extmgr test package, which would then initialize before
 // modules/all and therefore before the GitHub program was registered.
 //
-// The "iphone" -> "phone-extra" and "imessage" -> "imessage" pairings predate this seam and remain defaults until
-// their own composition roots move onto RegisterBuiltinProgramModule; their behavior is unchanged. They are not
-// presence-tracked here because extmgr's module gate (programModuleOn) only consults this registry for the
-// seam-migrated ego/cua programs.
+// The "imessage" -> "imessage" pairing predates this seam and remains a default until its own composition root moves
+// onto RegisterBuiltinProgramModule; its behavior is unchanged. It is not presence-tracked here because extmgr's module
+// gate (programModuleOn) only consults this registry for the seam-migrated ego, cua and iphone programs.
 
 import (
+	"io/fs"
 	"sync"
 
 	"github.com/nwverse/persona/server/internal/moduleswitch"
@@ -33,12 +33,12 @@ import (
 var (
 	builtinProgramModuleMu sync.RWMutex
 	builtinProgramModules  = map[string]string{
-		"iphone":   "phone-extra",
 		"imessage": "imessage",
 	}
-	// builtinProgramModulePresent names the owner modules whose provider is compiled into this binary. A module absent
-	// from the map is not present in the build (or is a legacy default that does not use the presence gate).
-	builtinProgramModulePresent = map[string]bool{}
+	// builtinProgramModulePresent holds the owner modules whose provider is compiled into this binary, with their
+	// programs' definitions. A module absent from the map is not present in the build (or is a legacy default that does
+	// not use the presence gate).
+	builtinProgramModulePresent = map[string]fs.FS{}
 )
 
 // RegisterBuiltinProgramModule records that the built-in node program programID is provided by moduleID. Composition
@@ -65,26 +65,32 @@ func BuiltinProgramModule(programID string) (string, bool) {
 // composition file for a module calls this only in builds that include the module; a trimmed build omits the call.
 // Idempotent, so the composition root and a test harness may both register the full-build state.
 //
+// programs are the module's own definitions of the programs it owns, a directory for each named by the program id: its
+// manifest.json, in English and without a version (the host's is used), and its text in the other languages in
+// l10n/<language>.json, the layout of an extension package. The extension host lists the programs from them.
+//
 // The first registration also records the module's seam (moduleswitch.Provided): the programs it owns are available
 // while it is present and switched on, and withdrawn once it is switched off, the rule extmgr's programModuleOn
 // applies. internal/moduleswitch/switchtest checks the composition root against it.
-func RegisterBuiltinProgramModulePresent(moduleID string) {
+func RegisterBuiltinProgramModulePresent(moduleID string, programs fs.FS) {
 	builtinProgramModuleMu.Lock()
 	defer builtinProgramModuleMu.Unlock()
-	if builtinProgramModulePresent[moduleID] {
+	if _, ok := builtinProgramModulePresent[moduleID]; ok {
 		return
 	}
-	builtinProgramModulePresent[moduleID] = true
+	builtinProgramModulePresent[moduleID] = programs
 	moduleswitch.Provided("builtinext.RegisterBuiltinProgramModulePresent", moduleID, func(s moduleswitch.Set) bool {
-		return BuiltinProgramModulePresent(moduleID) && s.On(moduleID)
+		_, present := BuiltinProgramModulePresent(moduleID)
+		return present && s.On(moduleID)
 	})
 }
 
-// BuiltinProgramModulePresent reports whether moduleID's provider is compiled into this binary. It returns false for
-// a module the build trimmed away and for one that never registered presence; callers that still serve legacy
-// ownership defaults must not use it as a build gate.
-func BuiltinProgramModulePresent(moduleID string) bool {
+// BuiltinProgramModulePresent reports whether moduleID's provider is compiled into this binary, with the definitions of
+// its programs (RegisterBuiltinProgramModulePresent). It returns false for a module the build trimmed away and for one
+// that never registered presence; callers that still serve legacy ownership defaults must not use it as a build gate.
+func BuiltinProgramModulePresent(moduleID string) (programs fs.FS, present bool) {
 	builtinProgramModuleMu.RLock()
 	defer builtinProgramModuleMu.RUnlock()
-	return builtinProgramModulePresent[moduleID]
+	programs, present = builtinProgramModulePresent[moduleID]
+	return programs, present
 }

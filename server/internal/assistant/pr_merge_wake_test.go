@@ -10,63 +10,9 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/repository"
+	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
-	"github.com/nwverse/persona/server/internal/prompts"
 )
-
-func TestGoldenPRMergedWakeLanguages(t *testing.T) {
-	const pr1 = "https://github.com/example/app/pull/42"
-	const pr2 = "https://github.com/example/app/pull/41"
-	for _, locale := range []string{"zh-Hans", "en", "ja"} {
-		single := prompts.RenderPRMergedWake(prompts.PRMergedWake{
-			Language: answerLanguage(locale),
-			PRURL:    pr1,
-		})
-		if !strings.Contains(single, pr1) || !strings.Contains(single, "done_when") || !strings.Contains(single, "task_review(accepted)") {
-			t.Fatalf("%s single PR wake lost key guidance: %s", locale, single)
-		}
-		golden(t, "pr_merged_wake.single."+locale, single)
-
-		multi := prompts.RenderPRMergedWake(prompts.PRMergedWake{
-			Language: answerLanguage(locale),
-			PRURL:    pr1,
-			OtherPRs: []string{pr2},
-		})
-		if !strings.Contains(multi, pr1) || !strings.Contains(multi, pr2) {
-			t.Fatalf("%s multi PR wake lost PR URLs: %s", locale, multi)
-		}
-		golden(t, "pr_merged_wake.multi."+locale, multi)
-
-		concernSingle := prompts.RenderPRMergedWake(prompts.PRMergedWake{
-			Language: answerLanguage(locale),
-			PRURL:    pr1,
-			Concern:  true,
-		})
-		if !strings.Contains(concernSingle, pr1) || !strings.Contains(concernSingle, "concern_report") {
-			t.Fatalf("%s concern single PR wake lost key guidance: %s", locale, concernSingle)
-		}
-		for _, forbidden := range []string{"task_review(accepted)", "todo_complete", "done_when"} {
-			if strings.Contains(concernSingle, forbidden) {
-				t.Fatalf("%s concern PR wake must not mention %q: %s", locale, forbidden, concernSingle)
-			}
-		}
-		golden(t, "pr_merged_wake.concern."+locale, concernSingle)
-
-		concernMulti := prompts.RenderPRMergedWake(prompts.PRMergedWake{
-			Language: answerLanguage(locale),
-			PRURL:    pr1,
-			OtherPRs: []string{pr2},
-			Concern:  true,
-			Children: []prompts.ParentCloseoutChild{{
-				ID: "todo_child_1", Title: "Verify the API", PRs: []string{"https://github.com/example/app/pull/43"},
-			}},
-		})
-		if !strings.Contains(concernMulti, pr1) || !strings.Contains(concernMulti, pr2) || !strings.Contains(concernMulti, "concern_report") {
-			t.Fatalf("%s concern multi PR wake lost PR URLs or concern_report: %s", locale, concernMulti)
-		}
-		golden(t, "pr_merged_wake.concern_multi."+locale, concernMulti)
-	}
-}
 
 func TestPRMergedWakeUnparkedOpenTaskTransition(t *testing.T) {
 	st := &memStore{}
@@ -75,7 +21,7 @@ func TestPRMergedWakeUnparkedOpenTaskTransition(t *testing.T) {
 	now := time.Now()
 
 	// Observe open first, then transition to merged.
-	forge := &statusForge{status: TodoPRStatus{State: "open", HeadOID: "head-a", Checks: "success"}}
+	forge := &statusForge{status: stages.TodoPRStatus{State: "open", HeadOID: "head-a", Checks: "success"}}
 	s.deploy.forge = forge
 	s.sweepPRStatuses(ctx, now)
 	if _, ok := pendingPRMerged(s, task.ID, task.PRURL); ok {
@@ -137,7 +83,7 @@ func TestPRMergedWakeUnparkedStageMergeAndNeedsUser(t *testing.T) {
 				}
 			}
 			beforeState := todoNow(s, task.ID).Supervision.State
-			s.deploy.forge = &statusForge{status: TodoPRStatus{State: "merged", HeadOID: "head-a"}}
+			s.deploy.forge = &statusForge{status: stages.TodoPRStatus{State: "merged", HeadOID: "head-a"}}
 			s.sweepPRStatuses(ctx, time.Now())
 
 			got := todoNow(s, task.ID)
@@ -180,7 +126,7 @@ func TestPRMergedWakeMultiPRWaitsUntilAllDeliveryPRsTerminal(t *testing.T) {
 		}},
 	})
 
-	forge := &prsForge{byNumber: map[int]TodoPRStatus{
+	forge := &prsForge{byNumber: map[int]stages.TodoPRStatus{
 		11: {State: "open", HeadOID: "h11"},
 		12: {State: "open", HeadOID: "h12"},
 	}}
@@ -188,14 +134,14 @@ func TestPRMergedWakeMultiPRWaitsUntilAllDeliveryPRsTerminal(t *testing.T) {
 	s.sweepPRStatuses(ctx, now)
 
 	// PR 11 merges while delivery PR 12 is still open -> must NOT wake yet.
-	forge.byNumber[11] = TodoPRStatus{State: "merged", HeadOID: "h11"}
+	forge.byNumber[11] = stages.TodoPRStatus{State: "merged", HeadOID: "h11"}
 	s.sweepPRStatuses(ctx, now.Add(deployRecheck))
 	if _, ok := pendingPRMerged(s, task.ID, pr1); ok {
 		t.Fatal("woke on PR 11 merge while delivery PR 12 was still open")
 	}
 
 	// PR 12 now merges (even though reference PR 99 is unobserved/open) -> wakes once naming both delivery PRs.
-	forge.byNumber[12] = TodoPRStatus{State: "merged", HeadOID: "h12"}
+	forge.byNumber[12] = stages.TodoPRStatus{State: "merged", HeadOID: "h12"}
 	s.sweepPRStatuses(ctx, now.Add(2*deployRecheck))
 	if _, ok := pendingPRMerged(s, task.ID, pr2); !ok {
 		t.Fatal("did not queue sigPRMerged after last open delivery PR merged")
@@ -212,7 +158,7 @@ func TestPRMergedWakeReferenceOnlyPRDoesNotWake(t *testing.T) {
 	s, _, task := newPRConflictTask(t, st)
 	ctx := context.Background()
 	now := time.Now()
-	forge := &statusForge{status: TodoPRStatus{State: "open", HeadOID: "h1"}}
+	forge := &statusForge{status: stages.TodoPRStatus{State: "open", HeadOID: "h1"}}
 	s.deploy.forge = forge
 	s.sweepPRStatuses(ctx, now)
 	polled := forge.statusCalls
@@ -233,7 +179,7 @@ func TestPRMergedWakeReferenceOnlyPRDoesNotWake(t *testing.T) {
 		t.Errorf("reference-role PR was still polled after its role changed")
 	}
 	// An already running poll can finish after the role edit.
-	if err := s.applyPRStatus(ctx, task, TodoPRStatus{URL: task.PRURL, State: "merged", CheckedAt: now.Add(deployRecheck)}); err != nil {
+	if err := s.applyPRStatus(ctx, task, stages.TodoPRStatus{URL: task.PRURL, State: "merged", CheckedAt: now.Add(deployRecheck)}); err != nil {
 		t.Fatal(err)
 	}
 	if cur := todoNow(s, task.ID); cur.Stage != "review" || cur.PRStatus == nil || cur.PRStatus.State != "open" {
@@ -255,7 +201,7 @@ func TestPRMergedWakePreservesParkedTasksAndUnrelatedParks(t *testing.T) {
 			t.Fatal(err)
 		}
 		now := time.Now()
-		forge := &statusForge{status: TodoPRStatus{State: "open", HeadOID: "h1"}}
+		forge := &statusForge{status: stages.TodoPRStatus{State: "open", HeadOID: "h1"}}
 		s.deploy.forge = forge
 		s.sweepPRStatuses(ctx, now)
 		forge.status.State = "merged"
@@ -272,7 +218,7 @@ func TestPRMergedWakePreservesParkedTasksAndUnrelatedParks(t *testing.T) {
 		if _, err := reviewErr(s, task.ID, waitingPark()); err != nil {
 			t.Fatal(err)
 		}
-		forge := &statusForge{status: TodoPRStatus{State: "open", HeadOID: "h1"}}
+		forge := &statusForge{status: stages.TodoPRStatus{State: "open", HeadOID: "h1"}}
 		s.deploy.forge = forge
 		s.sweepPRStatuses(ctx, now)
 		forge.status.State = "merged"
@@ -295,7 +241,7 @@ func TestPRMergedWakePreservesParkedTasksAndUnrelatedParks(t *testing.T) {
 		}); err != nil {
 			t.Fatal(err)
 		}
-		forge := &statusForge{status: TodoPRStatus{State: "open", HeadOID: "h1"}}
+		forge := &statusForge{status: stages.TodoPRStatus{State: "open", HeadOID: "h1"}}
 		s.deploy.forge = forge
 		s.sweepPRStatuses(ctx, now)
 		forge.status.State = "merged"
@@ -314,7 +260,7 @@ func TestPRMergedWakeIdempotentAcrossSweepsAndRestart(t *testing.T) {
 	const prURL = "https://github.com/example/app/pull/55"
 	s1.setTaskStage(ctx, task.ID, "review", prURL)
 
-	forge := &statusForge{status: TodoPRStatus{State: "open", HeadOID: "h55"}}
+	forge := &statusForge{status: stages.TodoPRStatus{State: "open", HeadOID: "h55"}}
 	s1.deploy.forge = forge
 	s1.sweepPRStatuses(ctx, now)
 	forge.status.State = "merged"
@@ -325,8 +271,8 @@ func TestPRMergedWakeIdempotentAcrossSweepsAndRestart(t *testing.T) {
 	}
 
 	setDeliveryGate(t, s1, deliveryGateLive)
-	s1.watchDeploy(ctx, task.ID, deployWatch{PR: prURL, State: deployOut, Since: now, Merged: true})
-	s1.writeTaskDelivery(ctx, task.ID, s1.heldDelivery(ctx, task.ID, deployResult{State: deployOut}, true), true)
+	s1.stages().WatchDeploy(ctx, task.ID, stages.DeployWatch{PR: prURL, State: stages.DeployOut, Since: now, Merged: true})
+	s1.writeTaskDelivery(ctx, task.ID, s1.heldDelivery(ctx, task.ID, deployResult{State: stages.DeployOut}, true), true)
 	setDeliveryGate(t, s1, deliveryGateMerged)
 	s1.sweepPRStatuses(ctx, now.Add(2*deployRecheck))
 	sendPendingPRConflicts(t, s1)
@@ -342,7 +288,7 @@ func TestPRMergedWakeIdempotentAcrossSweepsAndRestart(t *testing.T) {
 	s2.todos.loaded = true
 	s2.todos.todos = map[string]*Todo{task.ID: &reloaded}
 	s2.todos.mu.Unlock()
-	s2.deploy.forge = &statusForge{status: TodoPRStatus{State: "merged", HeadOID: "h55"}}
+	s2.deploy.forge = &statusForge{status: stages.TodoPRStatus{State: "merged", HeadOID: "h55"}}
 	s2.sweepPRStatuses(ctx, now.Add(3*deployRecheck))
 	sendPendingPRConflicts(t, s2)
 	if len(f2.notices()) != 0 {

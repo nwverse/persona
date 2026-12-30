@@ -2,6 +2,7 @@ package transcript
 
 import (
 	"crypto/sha256"
+	"fmt"
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -29,6 +30,18 @@ func TestAssessTurnResumePureModelRequest(t *testing.T) {
 	boundary, reason := AssessTurnResume(items, false, "owner-1")
 	if reason != TurnResumeEligible || boundary.ToolCalls() != 0 || boundary.LastSeq() != 10 {
 		t.Fatalf("pure model interruption: reason=%q boundary=%+v", reason, boundary)
+	}
+}
+
+func TestAssessTurnResumeProgressBeforeToolsIsNotFinal(t *testing.T) {
+	items := append(resumeOwnerItems(), proto.Item{ID: "progress#0", Seq: 11, Role: "assistant", Kind: proto.KindText, Text: "I am checking."})
+	items = append(items,
+		proto.Item{ID: "call#0", Seq: 12, Role: "assistant", Kind: proto.KindToolUse, ToolUseID: "read", ToolName: "Read"},
+		proto.Item{ID: "result#0", Seq: 13, Role: "user", Kind: proto.KindToolResult, ToolUseID: "read", Text: "result"},
+		proto.Item{ID: "placeholder#0", Seq: 14, Role: "assistant", Kind: proto.KindThinking, Text: "No response requested."},
+	)
+	if _, reason := AssessTurnResume(items, false, "owner-1"); reason != TurnResumeEligible {
+		t.Fatalf("progress followed by tools and a placeholder: %q, want eligible", reason)
 	}
 }
 
@@ -119,6 +132,52 @@ func TestAssessTurnResumeOwnerTextHashAfterRestart(t *testing.T) {
 	}
 }
 
+func TestAssessTurnResumeAbsorbedOwnerInput(t *testing.T) {
+	const text = "check these results"
+	hash := sha256.Sum256([]byte(text))
+	owner := proto.Item{ID: "u1#0", Seq: 10, Role: "user", Kind: proto.KindText, Text: text, Queued: true}
+	image := proto.Item{ID: "u1#1", Seq: 10, Role: "user", Kind: proto.KindImage, Queued: true}
+	answer := proto.Item{ID: "a1#0", Seq: 11, Role: "assistant", Kind: proto.KindText, Text: "Results checked."}
+	stop := proto.Item{ID: "stop#0", Seq: 11, Role: "system", Kind: proto.KindNotice, Text: InterruptedNotice}
+	newer := proto.Item{ID: "u2#0", Seq: 11, Role: "user", Kind: proto.KindText, ClientMsgID: "owner-2", Queued: true}
+	withdrawn := owner
+	withdrawn.Withdrawn = true
+	unrelated := owner
+	unrelated.ClientMsgID = "owner-2"
+	relay := owner
+	relay.Source = &proto.MessageSource{Kind: proto.SourceConversation}
+
+	for _, tc := range []struct {
+		name  string
+		items []proto.Item
+		want  TurnResumeReason
+	}{
+		{"unanswered multipart", []proto.Item{owner, image}, TurnResumeEligible},
+		{"answered multipart", []proto.Item{owner, image, answer}, TurnResumeAlreadyAnswered},
+		{"stopped", []proto.Item{owner, image, stop}, TurnResumeStopped},
+		{"newer owner input", []proto.Item{owner, newer}, TurnResumeNewInput},
+		{"withdrawn", []proto.Item{withdrawn}, TurnResumeStopped},
+		{"belongs to another delivery", []proto.Item{unrelated}, TurnResumeNoOwner},
+		{"relay with the same text", []proto.Item{relay}, TurnResumeNoOwner},
+		{"only visible outside the transcript", []proto.Item{answer}, TurnResumeNoOwner},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			boundary, reason := AssessTurnResume(tc.items, false, "owner-1", hash[:])
+			if reason != tc.want {
+				t.Fatalf("resume reason = %q, want %q", reason, tc.want)
+			}
+			if reason == TurnResumeEligible && (boundary.OwnerItemID() != owner.ID || boundary.LastItemID() != image.ID) {
+				t.Fatalf("multipart checkpoint = %q / %q, want %q / %q", boundary.OwnerItemID(), boundary.LastItemID(), owner.ID, image.ID)
+			}
+		})
+	}
+	t.Run("absorbed system input", func(t *testing.T) {
+		if _, reason := AssessTurnResume([]proto.Item{owner}, false, SystemTurnClientIDPrefix+"schedule-1", hash[:]); reason != TurnResumeNoOwner {
+			t.Fatalf("system input reason = %q, want %q", reason, TurnResumeNoOwner)
+		}
+	})
+}
+
 func TestAssessTurnResumeSettledAcceptsOneContinuationThenAnswer(t *testing.T) {
 	items := resumeToolBatch(resumeOwnerItems(), "mcp__persona__kb_search")
 	checkpoint := items[len(items)-1].Seq
@@ -130,7 +189,7 @@ func TestAssessTurnResumeSettledAcceptsOneContinuationThenAnswer(t *testing.T) {
 		proto.Item{ID: "prompt#0", Seq: checkpoint + 1, Role: "user", Kind: proto.KindText, Text: prompt},
 		proto.Item{ID: "answer#0", Seq: checkpoint + 2, Role: "assistant", Kind: proto.KindText, Text: "Final answer."},
 	)
-	boundary, reason := AssessTurnResumeSettled(items, "owner-1", checkpoint, nil)
+	boundary, reason := AssessTurnResumeSettled(items, "owner-1", checkpoint, nil, "")
 	if reason != TurnResumeAlreadyAnswered || !boundary.HasFinalAnswer() {
 		t.Fatalf("settled continuation: reason=%q boundary=%+v", reason, boundary)
 	}
@@ -160,7 +219,7 @@ func TestAssessTurnResumeTooledContinuationSettles(t *testing.T) {
 		proto.Item{ID: "tool-bash-r#0", Seq: checkpoint + 3, Role: "user", Kind: proto.KindToolResult, ToolUseID: "bash-1", Text: "fresh data"},
 		proto.Item{ID: "answer#0", Seq: checkpoint + 4, Role: "assistant", Kind: proto.KindText, Text: "Here is the answer."},
 	)
-	boundary, reason := AssessTurnResumeSettled(items, "owner-1", checkpoint, nil)
+	boundary, reason := AssessTurnResumeSettled(items, "owner-1", checkpoint, nil, contID)
 	if reason != TurnResumeAlreadyAnswered || !boundary.HasFinalAnswer() {
 		t.Fatalf("tooled continuation: reason=%q boundary=%+v", reason, boundary)
 	}
@@ -203,7 +262,7 @@ func TestAssessTurnResumeClippedFinalAnswer(t *testing.T) {
 			proto.Item{ID: "answer#0", Seq: checkpoint + 2, Role: "assistant", Kind: proto.KindText,
 				Text: "Long continuation report clipped for page display...", FullSize: 65536},
 		)
-		boundary, reason := AssessTurnResumeSettled(items, "owner-1", checkpoint, nil)
+		boundary, reason := AssessTurnResumeSettled(items, "owner-1", checkpoint, nil, "")
 		if reason != TurnResumeAlreadyAnswered || !boundary.HasFinalAnswer() {
 			t.Fatalf("clipped continuation reply: reason=%q hasFinal=%v, want AlreadyAnswered/true", reason, boundary.HasFinalAnswer())
 		}
@@ -333,7 +392,7 @@ func TestAssessTurnResumeIgnoresErrorCutoffRefusalAndQuietHeartbeatAnswers(t *te
 				proto.Item{ID: "prompt#0", Seq: checkpoint + 1, Role: "user", Kind: proto.KindText, Text: prompt},
 				contItem,
 			)
-			boundary, reason := AssessTurnResumeSettled(items, "owner-1", checkpoint, nil)
+			boundary, reason := AssessTurnResumeSettled(items, "owner-1", checkpoint, nil, "")
 			if reason != TurnResumeEligible || boundary.HasFinalAnswer() {
 				t.Fatalf("settled continuation %s: reason=%q hasFinal=%v, want Eligible/false", tc.name, reason, boundary.HasFinalAnswer())
 			}
@@ -350,6 +409,67 @@ func TestAssessTurnResumeIgnoresErrorCutoffRefusalAndQuietHeartbeatAnswers(t *te
 			t.Fatalf("prose quoting API error: reason=%q hasFinal=%v, want AlreadyAnswered/true", reason, boundary.HasFinalAnswer())
 		}
 	})
+}
+
+// A reply that broke off is recorded with stop_reason end_turn as well, and Claude Code may add a hidden
+// line that asks for the rest. Only the end of its round tells a whole answer from it.
+func TestAssessTurnResumeTellsFailedRoundFromCutAnswer(t *testing.T) {
+	claude := func(id, stop, block string) string {
+		return `{"type":"assistant","uuid":"` + id + `","timestamp":"2026-01-01T12:00:02Z","message":{"id":"m-` + id + `","model":"sample-model","role":"assistant","stop_reason":"` + stop + `","content":[` + block + `]}}`
+	}
+	apiError := func(id, text string) string {
+		return `{"type":"assistant","uuid":"` + id + `","timestamp":"2026-01-01T12:00:05Z","isApiErrorMessage":true,"message":{"id":"m-` + id + `","model":"<synthetic>","role":"assistant","stop_reason":"stop_sequence","content":[{"type":"text","text":"` + text + `"}]}}`
+	}
+	answer := claude("answer", "end_turn", `{"type":"text","text":"The sample service is healthy."}`)
+	more := claude("more", "end_turn", `{"type":"text","text":"The background command also"}`)
+	narration := claude("words", "tool_use", `{"type":"text","text":"Checking the sample service."}`)
+	call := claude("call", "tool_use", `{"type":"tool_use","id":"t1","name":"Read","input":{"file_path":"sample.log"}}`)
+	const (
+		turnEnd   = `{"type":"system","subtype":"turn_duration","uuid":"end","parentUuid":"answer","timestamp":"2026-01-01T12:00:03Z","durationMs":3000}`
+		taskNote  = `{"type":"user","uuid":"note","timestamp":"2026-01-01T12:00:04Z","origin":{"kind":"task-notification"},"message":{"role":"user","content":"<task-notification>\n<task-id>t1</task-id>\n<status>completed</status>\n<summary>Background command completed</summary>\n</task-notification>"}}`
+		goOn      = `{"type":"user","uuid":"go-on","timestamp":"2026-01-01T12:00:04Z","isMeta":true,"message":{"role":"user","content":"Your response above was cut off mid-stream. Resume directly."}}`
+		fallback  = `{"type":"system","subtype":"model_refusal_fallback","uuid":"r1","parentUuid":"answer","timestamp":"2026-01-01T12:00:03Z","trigger":"refusal","originalModel":"sample-model","fallbackModel":"other-model","scope":"session"}`
+		codexMeta = `{"timestamp":"2026-01-01T12:00:00Z","type":"session_meta","payload":{"id":"01a19300-7e92-7073-9bb8-d2ad3126f328","cwd":"/work"}}`
+		codexSaid = `{"timestamp":"2026-01-01T12:00:02Z","type":"event_msg","payload":{"type":"item_completed","item":{"type":"AgentMessage","id":"m1","phase":"final_answer","content":[{"type":"Text","text":"The sample service is healthy."}]}}}`
+		codexFail = `{"timestamp":"2026-01-01T12:00:03Z","type":"event_msg","payload":{"type":"task_complete","turn_id":"t","duration_ms":1200,"error":{"message":"stream disconnected before completion","codex_error_info":"other"}}}`
+	)
+	refused, again := apiError("refused", "API Error: 503 Service Unavailable"), apiError("again", "API Error: 503 Service Unavailable")
+	stalled := apiError("stalled", "API Error: The response stopped arriving. The response above may be incomplete.")
+	limit := apiError("limit", "API Error: The model has reached its context window limit.")
+	for _, tc := range []struct {
+		name   string
+		lines  []string
+		failed bool
+	}{
+		{"a background task's round was refused", []string{answer, turnEnd, taskNote, refused}, true},
+		{"a background task's round broke off before any words", []string{answer, turnEnd, taskNote, stalled}, true},
+		{"refused twice", []string{answer, turnEnd, taskNote, refused, again}, true},
+		{"the answer broke off", []string{answer, stalled}, false},
+		{"the answer broke off and the request for the rest was refused", []string{answer, goOn, refused}, false},
+		{"the answer broke off before its round ended", []string{answer, stalled, turnEnd, taskNote, refused}, false},
+		{"the answer hit a limit", []string{answer, limit}, false},
+		{"the answer was cut by a refusal and the other model failed", []string{answer, fallback, refused}, false},
+		{"codex failed after some words", []string{codexMeta, codexSaid, codexFail}, false},
+		{"a background task's round broke off", []string{answer, turnEnd, taskNote, more, stalled}, false},
+		{"new words after a refusal broke off", []string{answer, turnEnd, taskNote, refused, more, stalled}, false},
+		{"words before a call that never came", []string{narration, turnEnd, taskNote, refused}, false},
+		{"more work followed the refusal", []string{answer, turnEnd, taskNote, refused, call, again}, false},
+		{"no answer", []string{refused}, false},
+	} {
+		for _, owner := range []string{"owner-1", SystemTurnClientIDPrefix + "owner-1"} {
+			t.Run(tc.name+"/"+owner, func(t *testing.T) {
+				items, meta := resumeOwnerItems(), Meta{}
+				for i, line := range tc.lines {
+					items = append(items, ParseLine(items[0].Seq+i+1, []byte(line), &meta)...)
+				}
+				boundary, reason := AssessTurnResume(items, false, owner)
+				if reason != TurnResumeEligible || boundary.HasFinalAnswer() || boundary.FailedAfterAnswer() != tc.failed {
+					t.Fatalf("reason=%q hasFinal=%v failedAfterAnswer=%v, want Eligible/false/%v",
+						reason, boundary.HasFinalAnswer(), boundary.FailedAfterAnswer(), tc.failed)
+				}
+			})
+		}
+	}
 }
 
 func TestAssessTurnResumeSystemTurnsAndExclusions(t *testing.T) {
@@ -372,6 +492,7 @@ func TestAssessTurnResumeSystemTurnsAndExclusions(t *testing.T) {
 			{ID: "u1#0", Seq: 10, Role: "user", Kind: proto.KindText, Text: relayText},
 			{ID: "a1#0", Seq: 11, Role: "assistant", Kind: proto.KindToolUse, ToolUseID: "fin-1", ToolName: "mcp__persona__supervision_finish"},
 			{ID: "u2#0", Seq: 12, Role: "user", Kind: proto.KindToolResult, ToolUseID: "fin-1", Text: `{"visibility":"silent"}`},
+			{ID: "a3#0", Seq: 13, Role: "assistant", Kind: proto.KindThinking, Text: "No response requested."},
 		}
 		boundary, reason := AssessTurnResume(items, false, SystemTurnClientIDPrefix+"sup-once-2")
 		if reason != TurnResumeAlreadyAnswered || !boundary.HasFinalAnswer() {
@@ -424,4 +545,107 @@ func TestAssessTurnResumeSystemTurnsAndExclusions(t *testing.T) {
 			t.Fatalf("trimmed hash match reason=%q, want Eligible", reason)
 		}
 	})
+}
+
+func TestCodexRestartNoticeBoundary(t *testing.T) {
+	abort := parseCodexLine(11, []byte(`{"type":"event_msg","payload":{"type":"turn_aborted","reason":"interrupted"}}`), &Meta{})
+	if len(abort) != 1 || abort[0].Text != InterruptedNotice {
+		t.Fatalf("abort: %+v", abort)
+	}
+	items := append(resumeOwnerItems(), abort...)
+	if _, why := AssessTurnResume(items, false, "owner-1"); why != TurnResumeStopped {
+		t.Fatalf("without restart: %q", why)
+	}
+	for _, settled := range []bool{false, true} {
+		b, why := AssessTurnResumeWithCause(items, "owner-1", nil, proto.StopRestart, settled)
+		if why != TurnResumeEligible || b.LastSeq() != 11 || b.LastItemID() != abort[0].ID {
+			t.Fatalf("restart: %+v %q", b, why)
+		}
+	}
+	id := AutoResumeClientIDPrefix + "claim"
+	prompt := prompts.RenderAssistantAnswerAgain(prompts.AssistantAnswerAgain{Language: "English", Interrupted: true})
+	items = append(items, proto.Item{Seq: 12, Role: "user", Kind: proto.KindText, Text: prompt, ClientMsgID: id})
+	if _, why := AssessTurnResumeWithCause(items, "owner-1", nil, proto.StopRestart, true); why != TurnResumeStopped {
+		t.Fatalf("historical interrupt: %q", why)
+	}
+	answer := proto.Item{Seq: 13, Role: "assistant", Kind: proto.KindText, Text: "Final answer."}
+	if _, why := AssessTurnResumeSettled(append(items, answer), "owner-1", 11, nil, id); why != TurnResumeAlreadyAnswered {
+		t.Fatalf("claimed answer: %q", why)
+	}
+	stop := abort[0]
+	stop.Seq = 13
+	// #45678: with no stop cause the settled observer cannot tell a restart from a user
+	// stop after the continuation, so the boundary is unverifiable rather than stopped.
+	if _, why := AssessTurnResumeSettled(append(items, stop), "owner-1", 11, nil, id); why != TurnResumeBadBoundary {
+		t.Fatalf("continuation stop: %q", why)
+	}
+}
+
+func TestRestartNoticeMaintenanceTail(t *testing.T) {
+	items := append(resumeOwnerItems(), proto.Item{ID: "abort", Seq: 11, Role: "system", Kind: proto.KindNotice, Text: InterruptedNotice})
+	for _, tc := range []struct {
+		tail proto.Item
+		want TurnResumeReason
+	}{
+		{proto.Item{Kind: proto.KindNotice, Role: "system", Text: CompactedNotice}, TurnResumeEligible},
+		{proto.Item{Kind: proto.KindNotice, Role: "system", Text: serverRestartFullPrefix}, TurnResumeEligible},
+		{proto.Item{Kind: proto.KindNotice, Role: "system", Text: InterruptedNotice}, TurnResumeStopped},
+		{proto.Item{Kind: proto.KindNotice, Role: "system", Text: CompactedNotice, Wake: true}, TurnResumeStopped},
+		{proto.Item{Kind: proto.KindText, Role: "assistant", Text: "Done."}, TurnResumeStopped},
+		{proto.Item{Kind: proto.KindToolUse, Role: "assistant", ToolUseID: "x"}, TurnResumeStopped},
+		{proto.Item{Kind: proto.KindText, Role: "user", ClientMsgID: "next"}, TurnResumeStopped},
+	} {
+		tc.tail.ID, tc.tail.Seq = "after", 12
+		b, why := AssessTurnResumeWithCause(append(items, tc.tail), "owner-1", nil, proto.StopRestart, false)
+		if why != tc.want || why == TurnResumeEligible && b.LastItemID() != "abort" {
+			t.Fatalf("tail=%+v reason=%q checkpoint=%q", tc.tail, why, b.LastItemID())
+		}
+	}
+}
+
+// Codex records the end of a command it kills on shutdown behind the interruption.
+func TestRestartNoticeCommandTail(t *testing.T) {
+	const abort = `{"timestamp":"2026-01-01T00:00:10.027Z","type":"event_msg","payload":{"type":"turn_aborted","turn_id":"t1","reason":"interrupted"}}`
+	command := func(status string, exit, secs int) string {
+		return fmt.Sprintf(`{"timestamp":"2026-01-01T00:00:10.031Z","type":"event_msg","payload":{"type":"item_completed","turn_id":"t1","item":{"type":"CommandExecution","id":"exec-1","command":["/bin/sh","-lc","make report"],"status":%q,"aggregated_output":"part","exit_code":%d,"duration":{"secs":%d,"nanos":0}}}}`, status, exit, secs)
+	}
+	const backgrounded = `{"timestamp":"2026-01-01T00:00:05Z","type":"event_msg","payload":{"type":"item_completed","turn_id":"t1","item":{"type":"CommandExecution","id":"exec-1","command":["/bin/sh","-lc","make report"],"status":"backgrounded"}}}`
+	for _, tc := range []struct {
+		name     string
+		lines    []string
+		want     TurnResumeReason
+		dangling int
+	}{
+		{"killed", []string{abort, command("failed", -1, 9)}, TurnResumeEligible, 1},
+		{"finished", []string{abort, command("completed", 0, 9)}, TurnResumeEligible, 0},
+		{"backgrounded, then killed", []string{backgrounded, abort, command("failed", -1, 5)}, TurnResumeEligible, 1},
+		{"started after the interruption", []string{abort, command("completed", 0, 0)}, TurnResumeStopped, 0},
+		{"second stop", []string{abort, command("failed", -1, 9), abort}, TurnResumeStopped, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			items, notice, meta := resumeOwnerItems(), "", &Meta{Codex: true}
+			for i, line := range tc.lines {
+				parsed := parseCodexLine(11+i, []byte(line), meta)
+				if line == abort && notice == "" {
+					notice = parsed[0].ID
+				}
+				items = append(items, parsed...)
+			}
+			if _, why := AssessTurnResume(items, false, "owner-1"); why != TurnResumeStopped {
+				t.Fatalf("without restart: %q", why)
+			}
+			b, why := AssessTurnResumeWithCause(items, "owner-1", nil, proto.StopRestart, false)
+			if why != tc.want {
+				t.Fatalf("reason=%q, want %q", why, tc.want)
+			}
+			if why == TurnResumeEligible && (b.LastItemID() != notice || len(b.DanglingCalls()) != tc.dangling) {
+				t.Fatalf("checkpoint=%q dangling=%+v", b.LastItemID(), b.DanglingCalls())
+			}
+			for _, call := range b.DanglingCalls() {
+				if !call.EndedAtRestart() || call.Summary() == "" {
+					t.Fatalf("killed command: %+v", call)
+				}
+			}
+		})
+	}
 }

@@ -5,10 +5,17 @@ package routes
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"net/http"
+	"sync"
+	"unsafe"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/task/records"
+	"github.com/nwverse/persona/server/internal/assistant/todolist"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
@@ -16,7 +23,7 @@ import (
 // Register installs the read routes at their Manager boundary. The roster uses
 // the same setting when it advertises tasks_contracts_v1 to the Hub.
 func Register(handle func(string, http.HandlerFunc), enabled func(context.Context) bool,
-	list, revision, detail, timeline, rounds, image http.HandlerFunc,
+	list, revision, detail, timeline, rounds, image http.HandlerFunc, item func(http.HandlerFunc) http.HandlerFunc,
 ) {
 	for _, route := range []struct {
 		pattern string
@@ -24,10 +31,10 @@ func Register(handle func(string, http.HandlerFunc), enabled func(context.Contex
 	}{
 		{assistantwire.RouteTaskList, list},
 		{assistantwire.RouteTaskRevision, revision},
-		{assistantwire.RouteTaskDetail, detail},
-		{assistantwire.RouteTaskTimeline, timeline},
-		{assistantwire.RouteTaskRounds, rounds},
-		{assistantwire.RouteTaskImage, image},
+		{assistantwire.RouteTaskDetail, item(detail)},
+		{assistantwire.RouteTaskTimeline, item(timeline)},
+		{assistantwire.RouteTaskRounds, item(rounds)},
+		{assistantwire.RouteTaskImage, item(image)},
 	} {
 		handle(route.pattern, WithKernel(enabled, route.read))
 	}
@@ -48,50 +55,290 @@ type listRow struct {
 	summary assistantwire.TaskSummary
 	title   string
 	notes   string
+	card    *assistantwire.WaitingCard
+}
+
+type lazyCards struct {
+	once  sync.Once
+	build func() []assistantwire.WaitingCard
+	cards []assistantwire.WaitingCard
 }
 
 // ListSnapshot holds an immutable projected Core task list shared across filter, search, and cursor reads.
 type ListSnapshot struct {
-	rows     []listRow
-	counts   assistantwire.TaskListCounts
-	revision string
+	rows         []listRow
+	counts       assistantwire.TaskListCounts
+	revision     string
+	hasCards     bool
+	hasFullNotes bool
+	lazy         *lazyCards
+	snapToken    string
+	approxBytes  int
 }
 
 // NewListSnapshot projects rows through count and returns an immutable snapshot for ServeListPage.
 func NewListSnapshot(capacity int, revision string) ListSnapshot {
-	return ListSnapshot{rows: make([]listRow, 0, capacity), revision: revision}
+	return ListSnapshot{
+		rows:        make([]listRow, 0, capacity),
+		revision:    revision,
+		approxBytes: int(unsafe.Sizeof(ListSnapshot{})) + len(revision),
+	}
+}
+
+// BuildSnapshot constructs a ListSnapshot from projected rows, building waiting cards immediately when
+// wantCards is true or deferring them via sync.Once when cardsAllowed && !wantCards so non-card reads
+// never invoke buildCard while subsequent cards=waiting reads reuse the same snapshot without rebuilding.
+func BuildSnapshot[R any](
+	rows []R,
+	revision string,
+	fullNotes, cardsAllowed, wantCards bool,
+	keep func(R) bool,
+	project func(R) (assistantwire.TaskSummary, string, string),
+	count func(*assistantwire.TaskListCounts, assistantwire.CoreTaskPhase),
+	buildCard func(R) (any, any),
+) ListSnapshot {
+	snap := NewListSnapshot(len(rows), revision)
+	snap.hasCards = cardsAllowed
+	snap.hasFullNotes = fullNotes
+	var deferred []R
+	var deferredSummaries []assistantwire.TaskSummary
+	for _, row := range rows {
+		if keep != nil && !keep(row) {
+			continue
+		}
+		summary, title, notes := project(row)
+		snap.Add(summary, title, notes, count)
+		if !cardsAllowed || !summary.WaitsOnOwner() {
+			continue
+		}
+		if wantCards {
+			snap.AddCard(buildCard(row))
+		} else {
+			deferred = append(deferred, row)
+			deferredSummaries = append(deferredSummaries, summary)
+		}
+	}
+	if len(deferred) > 0 {
+		snap.lazy = &lazyCards{
+			build: func() []assistantwire.WaitingCard {
+				out := make([]assistantwire.WaitingCard, 0, len(deferred))
+				for i, row := range deferred {
+					detail, card := buildCard(row)
+					if built, ok := encodeWaitingCard(deferredSummaries[i], detail, card); ok {
+						out = append(out, built)
+					}
+				}
+				return out
+			},
+		}
+	}
+	return snap
+}
+
+func encodeWaitingCard(summary assistantwire.TaskSummary, detail, card any) (assistantwire.WaitingCard, bool) {
+	whole, err := json.Marshal(detail)
+	short, errShort := json.Marshal(card)
+	if err != nil || errShort != nil {
+		return assistantwire.WaitingCard{}, false
+	}
+	sum := sha256.Sum256(whole)
+	return assistantwire.WaitingCard{
+		ID:      summary.ID,
+		Manager: summary.Manager,
+		Version: assistantwire.WaitingCardVersion(hex.EncodeToString(sum[:8])),
+		Task:    short,
+	}, true
+}
+
+// SetHasCards records whether waiting cards were built into this snapshot.
+func (s *ListSnapshot) SetHasCards(on bool) { s.hasCards = on }
+
+// HasCards reports whether waiting cards were built into this snapshot.
+func (s ListSnapshot) HasCards() bool { return s.hasCards }
+
+// HasFullNotes reports whether cold closed notes are present in this snapshot for ?q= search.
+func (s ListSnapshot) HasFullNotes() bool { return s.hasFullNotes }
+
+// Revision returns the snapshot's Core task list revision token.
+func (s ListSnapshot) Revision() string { return s.revision }
+
+// SetSnapshotToken attaches the opaque cursor snapshot token emitted into continuation cursors.
+func (s *ListSnapshot) SetSnapshotToken(token string) { s.snapToken = token }
+
+// SizeBytes returns the estimated retained memory footprint of the snapshot in bytes.
+func (s ListSnapshot) SizeBytes() int { return s.approxBytes }
+
+// DedupKey identifies the snapshot's content and card flavor for cursor snapshot deduplication.
+func (s ListSnapshot) DedupKey() string {
+	if s.revision == "" {
+		return ""
+	}
+	key := s.revision
+	if s.hasCards {
+		key += "|cards"
+	}
+	if s.hasFullNotes {
+		key += "|notes"
+	}
+	return key
 }
 
 // Add appends one projected task summary and updates the snapshot counts.
 func (s *ListSnapshot) Add(summary assistantwire.TaskSummary, title, notes string, count func(*assistantwire.TaskListCounts, assistantwire.CoreTaskPhase)) {
 	count(&s.counts, summary.Phase)
 	s.rows = append(s.rows, listRow{summary: summary, title: title, notes: notes})
+	s.approxBytes += rowApproxBytes(summary, title, notes)
+}
+
+func rowApproxBytes(summary assistantwire.TaskSummary, title, notes string) int {
+	n := int(unsafe.Sizeof(listRow{})) + len(summary.ID) + len(summary.Manager) + len(summary.Title) +
+		len(summary.Project) + len(summary.PartOf) + len(summary.EffectiveDirectionID) + len(summary.EffectiveDirectionName) +
+		len(title) + len(notes)
+	if p := summary.Planning; p != nil {
+		n += int(unsafe.Sizeof(*p)) + len(p.After)*int(unsafe.Sizeof(assistantwire.TaskID(""))) +
+			len(p.Lineage)*int(unsafe.Sizeof(assistantwire.TaskPlanningLink{})) + len(p.PrerequisiteBlockers)*int(unsafe.Sizeof(assistantwire.TaskPrerequisiteID("")))
+		for _, a := range p.Agents {
+			n += int(unsafe.Sizeof(a)) + len(a.Title) + len(a.Cwd) + len(a.MachineID) + len(a.SessionID) + len(a.StartError)
+		}
+	}
+	if summary.Wait != nil {
+		n += int(unsafe.Sizeof(*summary.Wait)) + len(summary.Wait.Reason)
+	}
+	if summary.Idle != nil {
+		n += int(unsafe.Sizeof(*summary.Idle))
+	}
+	if summary.Working != nil {
+		n += int(unsafe.Sizeof(*summary.Working))
+	}
+	if summary.Needs != nil {
+		n += int(unsafe.Sizeof(*summary.Needs))
+	}
+	if summary.RolePipeline != nil {
+		n += int(unsafe.Sizeof(*summary.RolePipeline)) + len(summary.RolePipeline.HumanReason) + len(summary.RolePipeline.LastFinding) +
+			len(summary.RolePipeline.Stages)*int(unsafe.Sizeof(assistantwire.RolePipelineSummaryStage{}))
+	}
+	return n
+}
+
+// AddCard gives the last task added its card: detail is its whole detail row, whose digest is the card's version, and
+// card the shorter one the card carries. A row that cannot be written gets none: its reader asks for its detail.
+func (s *ListSnapshot) AddCard(detail, card any) {
+	whole, err := json.Marshal(detail)
+	short, errShort := json.Marshal(card)
+	if err != nil || errShort != nil {
+		return
+	}
+	row, sum := &s.rows[len(s.rows)-1], sha256.Sum256(whole)
+	row.card = &assistantwire.WaitingCard{ID: row.summary.ID, Manager: row.summary.Manager,
+		Version: assistantwire.WaitingCardVersion(hex.EncodeToString(sum[:8])), Task: short}
+	s.approxBytes += int(unsafe.Sizeof(assistantwire.WaitingCard{})) + len(short) + len(row.card.Version)
+}
+
+// ReadListPage rejects unknown includes and mismatched cursors before building a snapshot.
+func ReadListPage(w http.ResponseWriter, r *http.Request) (assistantwire.TaskPage, bool) {
+	page, err := assistantwire.ReadTaskPage(r.URL.Query())
+	if err != nil {
+		apierr.WriteCode(w, http.StatusBadRequest, assistantwire.TaskPageErrorCode(err), err)
+	}
+	return page, err == nil
+}
+
+// ListContext keeps the header-only fast path for reads that need no historical details.
+func ListContext(ctx context.Context, page assistantwire.TaskPage) context.Context {
+	ctx = todolist.WithTaskListDigest(assistantwire.WithOwnerRows(ctx, page.OwnerRows()))
+	if !page.NeedsColdDetails() {
+		ctx = records.WithHeaderOnly(ctx)
+	}
+	return ctx
+}
+
+// ReadListSnapshot shares and pins list snapshots only for full-access requests.
+func ReadListSnapshot(ctx context.Context, page assistantwire.TaskPage, full bool, cache *todolist.Projection[ListSnapshot],
+	source todolist.Source, build func(context.Context) (ListSnapshot, error),
+) (ListSnapshot, string, func(ListSnapshot) string, error) {
+	if !full {
+		snapshot, err := build(ctx)
+		return snapshot, "", nil, err
+	}
+	return cache.ReadOrCursor(ctx, source, page.CursorSnapshot(), page.BaseCacheKey(),
+		func(snap ListSnapshot) bool { return !page.NeedsColdDetails() || snap.HasFullNotes() },
+		ListSnapshot.DedupKey, ListSnapshot.SizeBytes, build)
 }
 
 // ServeListPage filters, paginates, and writes one HTTP page from a projected snapshot.
 func ServeListPage(w http.ResponseWriter, r *http.Request, page assistantwire.TaskPage, snapshot ListSnapshot) {
+	ServeListPageWithPin(w, r, page, snapshot, "", nil)
+}
+
+// ServeListPageWithPin is ServeListPage that embeds pinnedToken when continuing from a pinned snapshot,
+// or invokes pin when emitting a NextCursor from an unpinned snapshot.
+func ServeListPageWithPin(w http.ResponseWriter, r *http.Request, page assistantwire.TaskPage, snapshot ListSnapshot, pinnedToken string, pin func(ListSnapshot) string) {
+	_ = ServeListPageTagged(w, r, page, snapshot, pinnedToken, pin)
+}
+
+// ServeListPageTagged behaves like ServeListPageWithPin and returns the emitted weak ETag
+// (empty when paging or marshaling fails) so callers can populate a lightweight early-304 validator cache.
+func ServeListPageTagged(w http.ResponseWriter, r *http.Request, page assistantwire.TaskPage, snapshot ListSnapshot, pinnedToken string, pin func(ListSnapshot) string) string {
+	if pinnedToken != "" {
+		snapshot.snapToken = pinnedToken
+	}
 	if page.OwnerRows() {
 		// Prove the opt-in was honored even for a peer that ignores unknown query parameters.
 		w.Header().Set(assistantwire.TaskOwnerRowsHeader, "1")
 	}
+	w.Header().Set(assistantwire.TaskCloseGuardHeader, "1")
 	tasks := make([]assistantwire.TaskSummary, 0, len(snapshot.rows))
+	var cards []assistantwire.WaitingCard
 	for _, row := range snapshot.rows {
 		if page.Shows(row.summary.Phase, row.title, row.notes) {
 			tasks = append(tasks, row.summary)
+			if row.card != nil && page.Cards() {
+				cards = append(cards, *row.card)
+			}
 		}
 	}
-	tasks, next := page.Slice(tasks, false)
-	List(w, r, assistantwire.TaskList{Tasks: tasks, Counts: snapshot.counts, NextCursor: next}, snapshot.revision)
+	if page.Cards() && snapshot.lazy != nil {
+		snapshot.lazy.once.Do(func() {
+			snapshot.lazy.cards = snapshot.lazy.build()
+			snapshot.lazy.build = nil
+		})
+		cards = snapshot.lazy.cards
+	}
+	if snapshot.snapToken != "" {
+		page = page.WithSnapshot(snapshot.snapToken)
+	}
+	tasks, next, err := page.ListPage(tasks, false)
+	if err != nil {
+		if errors.Is(err, assistantwire.ErrTaskPlanningTooLarge) {
+			apierr.Write(w, http.StatusRequestEntityTooLarge, err)
+		} else {
+			apierr.Write(w, http.StatusInternalServerError, err)
+		}
+		return ""
+	}
+	if next != "" && snapshot.snapToken == "" && pin != nil {
+		if token := pin(snapshot); token != "" {
+			next = assistantwire.AttachCursorSnapshot(next, token)
+		}
+	}
+	return listTagged(w, r, assistantwire.WaitingCardList{TaskList: assistantwire.TaskList{Tasks: tasks, Counts: snapshot.counts, NextCursor: next},
+		Cards: assistantwire.CardsOf(tasks, cards)}, snapshot.revision)
 }
 
 // List writes the generated flat envelope and its page-specific validator.
-func List(w http.ResponseWriter, r *http.Request, result assistantwire.TaskList, revision string) {
+func List(w http.ResponseWriter, r *http.Request, result assistantwire.WaitingCardList, revision string) {
+	_ = listTagged(w, r, result, revision)
+}
+
+func listTagged(w http.ResponseWriter, r *http.Request, result assistantwire.WaitingCardList, revision string) string {
 	raw, err := json.Marshal(result)
 	if err != nil {
 		apierr.Write(w, http.StatusInternalServerError, err)
-		return
+		return ""
 	}
-	writeTagged(w, r, raw, assistantwire.TaskListETag(raw), revision)
+	tag := assistantwire.TaskListETag(raw)
+	writeTagged(w, r, raw, tag, revision)
+	return tag
 }
 
 // Revision returns the manager's lightweight validator without reading a page.

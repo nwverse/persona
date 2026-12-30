@@ -28,8 +28,8 @@ func TestNodeRequestLarkSent(t *testing.T) {
 	if err != nil || !handled || out == nil {
 		t.Fatalf("handled %v, out %v, err %v", handled, out, err)
 	}
-	if len(ext.sent) != 1 || !strings.HasPrefix(ext.sent[0], "mac {") || !strings.Contains(ext.sent[0], `"path":"/conversations/oc_1/messages"`) {
-		t.Fatalf("the ledger was told %q", ext.sent)
+	if len(ext.Sent) != 1 || !strings.HasPrefix(ext.Sent[0], "mac {") || !strings.Contains(ext.Sent[0], `"path":"/conversations/oc_1/messages"`) {
+		t.Fatalf("the ledger was told %q", ext.Sent)
 	}
 	setSettings(t, s, func(v *Settings) {
 		v.Main, v.MainMachineID, v.MachineID, v.Leaders = "s_main", "mac", "mac", []string{"s_lead"}
@@ -37,7 +37,7 @@ func TestNodeRequestLarkSent(t *testing.T) {
 	if meta, ok := connectorwire.NodeSentContextFrom(nodeSentCtx(s, ctx, "mac", params)); !ok || meta.OriginKind != connectorwire.SentOriginMain || !meta.SkipVoiceLint {
 		t.Fatalf("main default-off nodeSentCtx = %+v ok=%v", meta, ok)
 	}
-	setSettings(t, s, func(v *Settings) { m := proto.OutboundVoiceGateModeAdvisory; v.OutboundVoiceGate = &m })
+	setSettings(t, s, func(v *Settings) { v.OutboundVoice.SetMode(proto.OutboundVoiceGateModeAdvisory) })
 	if meta, ok := connectorwire.NodeSentContextFrom(nodeSentCtx(s, ctx, "mac", json.RawMessage(`{"session_id":"s_lead"}`))); !ok || meta.OriginKind != connectorwire.SentOriginLeader || meta.SkipVoiceLint {
 		t.Fatalf("leader advisory nodeSentCtx = %+v ok=%v", meta, ok)
 	}

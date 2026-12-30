@@ -5,42 +5,46 @@ import Foundation
 ///
 /// `folder`: another place for the files than Caches/state, for a test's model to keep its own (`AppModel.stateFolder`).
 public nonisolated enum StateCache {
-    private static func url(_ name: String, in folder: URL? = nil) -> URL? {
-        guard let dir = folder ?? FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first?.appending(path: "state")
-        else { return nil }
+    /// Default cache directory (`Library/Caches/state/`).
+    public static func defaultDirectory(fileManager: FileManager = .default) -> URL? {
+        fileManager.urls(for: .cachesDirectory, in: .userDomainMask)
+            .first?
+            .appending(path: "state", directoryHint: .isDirectory)
+    }
+
+    /// Resolves the JSON file URL for `name` inside `folder` (or `defaultDirectory()` when `folder` is `nil`).
+    public static func fileURL(_ name: String, in folder: URL? = nil) -> URL? {
+        guard let dir = folder ?? defaultDirectory() else { return nil }
         let safe = String(name.map { $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" ? $0 : "_" })
         return dir.appending(path: safe + ".json")
     }
 
     public static func load<T: Decodable>(_ name: String, as type: T.Type = T.self, in folder: URL? = nil) -> T? {
-        guard let url = url(name, in: folder), let data = try? Data(contentsOf: url) else { return nil }
+        guard let url = fileURL(name, in: folder), let data = try? Data(contentsOf: url) else { return nil }
         return try? JSON.decoder.decode(T.self, from: data)
     }
 
     public static func remove(_ name: String, in folder: URL? = nil) {
-        Task.detached(priority: .utility) {
-            guard let url = url(name, in: folder) else { return }
-            try? FileManager.default.removeItem(at: url)
-        }
+        removeInWriteOrder(name, in: folder)
     }
 
-    /// Removes an entry after earlier `saveIfChanged` writes and before any later ones.
+    /// Removes an entry in submission order with queued writes.
     public static func removeInWriteOrder(_ name: String, in folder: URL? = nil) {
         CacheWrites.enqueue {
-            guard let url = url(name, in: folder) else { return }
+            guard let url = fileURL(name, in: folder) else { return }
             try? FileManager.default.removeItem(at: url)
         }
     }
 
     /// Removes every entry whose name starts with `prefix`, before returning (a save made after it stays).
     public static func removeAll(prefix: String) {
-        guard let dir = url(prefix)?.deletingLastPathComponent(), let leaf = url(prefix)?.deletingPathExtension().lastPathComponent,
+        guard let dir = fileURL(prefix)?.deletingLastPathComponent(), let leaf = fileURL(prefix)?.deletingPathExtension().lastPathComponent,
               let names = try? FileManager.default.contentsOfDirectory(atPath: dir.path) else { return }
         for name in names where name.hasPrefix(leaf) { try? FileManager.default.removeItem(at: dir.appending(path: name)) }
     }
 
     public static func save<T: Encodable & Sendable>(_ name: String, _ value: T, in folder: URL? = nil) {
-        Task.detached(priority: .utility) {
+        CacheWrites.enqueue {
             saveNow(name, value, in: folder)
         }
     }
@@ -48,20 +52,41 @@ public nonisolated enum StateCache {
     /// Queues a cache snapshot in submission order and leaves identical JSON on disk alone.
     public static func saveIfChanged<T: Encodable & Sendable>(_ name: String, _ value: T, in folder: URL? = nil) {
         CacheWrites.enqueue {
-            guard let url = url(name, in: folder), let data = try? CacheWrites.encoder.encode(value) else { return }
+            guard let url = fileURL(name, in: folder), let data = try? CacheWrites.encoder.encode(value) else { return }
+            CacheWrites.writeIfChanged(data, to: url)
+        }
+    }
+
+    /// Queues pre-encoded JSON bytes in submission order and leaves identical JSON on disk alone.
+    public static func saveEncodedIfChanged(_ name: String, data: Data, in folder: URL? = nil) {
+        CacheWrites.enqueue {
+            guard let url = fileURL(name, in: folder) else { return }
             CacheWrites.writeIfChanged(data, to: url)
         }
     }
 
     /// Writes before returning, for a background actor which serializes its own writes. Never call this on the main actor.
     public static func saveNow<T: Encodable & Sendable>(_ name: String, _ value: T, in folder: URL? = nil) {
-        guard let url = url(name, in: folder), let data = try? JSON.encoder.encode(value) else { return }
-        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try? data.write(to: url, options: .atomic)
+        guard let data = try? JSON.encoder.encode(value) else { return }
+        saveEncodedNow(name, data: data, in: folder)
+    }
+
+    /// Writes pre-encoded JSON bytes before returning, for a background actor which serializes its own writes.
+    /// Never call this on the main actor.
+    @discardableResult
+    public static func saveEncodedNow(_ name: String, data: Data, in folder: URL? = nil) -> Bool {
+        guard let url = fileURL(name, in: folder) else { return false }
+        do {
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try data.write(to: url, options: .atomic)
+            return true
+        } catch {
+            return false
+        }
     }
 }
 
-/// Serial disk work for the large todo and transcript caches. Submit directly from the snapshot owner so an older
+/// Serial disk work for state and transcript caches. Submit directly from the snapshot owner so an older
 /// encode cannot overtake a newer save. The app can await the queue before giving up its background time.
 public nonisolated enum CacheWrites {
     private static let queue = DispatchQueue(label: "persona.cache-writes", qos: .utility)
@@ -77,6 +102,12 @@ public nonisolated enum CacheWrites {
         queue.async { work() }
     }
 
+    /// Everything queued so far goes to the disk at the priority of something the person waits for. The queue's own priority
+    /// is low, and on a busy phone a message just sent stood behind other work for a tenth of a second and more.
+    public static func hurry() {
+        queue.async(qos: .userInitiated, flags: .enforceQoS) {}
+    }
+
     public static func drain() async {
         await withCheckedContinuation { continuation in
             queue.async { continuation.resume() }
@@ -84,10 +115,17 @@ public nonisolated enum CacheWrites {
     }
 
     /// Call off the main actor. Reading the current file also handles cache eviction and retries after write errors.
-    public static func writeIfChanged(_ data: Data, to url: URL) {
-        guard (try? Data(contentsOf: url, options: .mappedIfSafe)) != data else { return }
-        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try? data.write(to: url, options: .atomic)
+    /// Returns `true` when the file on disk matches `data` (already identical or newly written).
+    @discardableResult
+    public static func writeIfChanged(_ data: Data, to url: URL) -> Bool {
+        if (try? Data(contentsOf: url, options: .mappedIfSafe)) == data { return true }
+        do {
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try data.write(to: url, options: .atomic)
+            return true
+        } catch {
+            return false
+        }
     }
 }
 

@@ -35,6 +35,46 @@ const tokenUsage = await import('../entry/src/main/ets/core/TokenUsage.ts');
 const resourcesCore = await import('../entry/src/main/ets/core/ResourcesCore.ts');
 const overviewCore = await import('../entry/src/main/ets/core/OverviewCore.ts');
 
+test('quota expiry pauses off screen, catches up on return and discards replaced rows', t => {
+  const data = JSON.parse(readFileSync(new URL('../../spec/fixtures/usage-windows/visibility.json', import.meta.url), 'utf8'));
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.parse(data.now) - 1000 });
+  const accounts = resourcesCore.parseResourcesQuotaAccounts(data);
+  const expiry = new resourcesCore.QuotaTileExpiry();
+  const updates = [];
+  const changed = tile => updates.push(tile?.accountId ?? null);
+  expiry.setActive(true);
+  expiry.watch([accounts[1]], Date.now(), changed);
+  expiry.setActive(false);
+  t.mock.timers.tick(1000);
+  assert.deepEqual(updates, []);
+  expiry.setActive(true);
+  assert.deepEqual(updates, [null]);
+  expiry.watch([accounts[0]], Date.now(), changed);
+  expiry.watch([accounts[3]], Date.now(), changed);
+  t.mock.timers.tick(30 * 60 * 1000);
+  assert.deepEqual(updates, [null]);
+  expiry.watch([{ ...accounts[0], staleAtMs: Date.now() + 1000 }], Date.now(), changed);
+  expiry.clear();
+  t.mock.timers.tick(1000);
+  assert.deepEqual(updates, [null]);
+});
+
+test('Resources and Overview omit retired quotas even when no current account remains', () => {
+  const fixture = JSON.parse(readFileSync(new URL('../../spec/fixtures/usage-windows/visibility.json', import.meta.url), 'utf8'));
+  const now = Date.parse(fixture.now);
+  const accounts = resourcesCore.parseResourcesQuotaAccounts(fixture);
+  const expired = accounts.filter(a => a.id === 'expired' || a.id === 'flagged');
+  assert.equal(expired.length, 2);
+  assert.equal(resourcesCore.selectTightestQuotaSummary(expired, now - 1).remainingPercent, 63);
+  assert.equal(resourcesCore.selectTightestQuotaSummary(expired, now), null);
+  assert.equal(overviewCore.buildOverviewTokensSummary(null, { todayTokensTotal: 0 }, expired, now).tightestQuota, null);
+  const current = resourcesCore.selectTightestQuotaSummary(accounts, now);
+  assert.equal(current.accountCount, fixture.visible.length);
+  assert.equal(current.remainingPercent, 0);
+  const legacy = resourcesCore.parseResourcesQuotaAccounts({ accounts: [{ ...fixture.accounts[1], hide_stale_windows: undefined }] });
+  assert.equal(resourcesCore.selectTightestQuotaSummary(legacy, now).remainingPercent, 63);
+});
+
 const ETS_ROOT = new URL('../entry/src/main/ets/', import.meta.url);
 const RES_ROOT = new URL('../entry/src/main/resources/', import.meta.url);
 
@@ -59,10 +99,7 @@ test('SidebarNavigation: overview and resources canonical keys, aliases, validat
   assert.equal(sidebarNav.DEFAULT_HARMONY_SIDEBAR_KEYS.includes('token_usage'), false);
   assert.equal(sidebarNav.DEFAULT_HARMONY_SIDEBAR_KEYS.includes('notifications'), false);
 
-  assert.equal(sidebarNav.TOP_SIDEBAR_KEYS.has('home'), true);
-  assert.equal(sidebarNav.TOP_SIDEBAR_KEYS.has('overview'), true);
-  assert.equal(sidebarNav.TOP_SIDEBAR_KEYS.has('inbox'), true);
-  assert.equal(sidebarNav.TOP_SIDEBAR_KEYS.has('todos'), true);
+  assert.equal(sidebarNav.TOP_SIDEBAR_KEYS.size, 0);
 
   // Server navigation.go pattern parity: every default Harmony sidebar key must be wire-valid
   for (const k of sidebarNav.DEFAULT_HARMONY_SIDEBAR_KEYS) {
@@ -105,19 +142,24 @@ test('SidebarNavigation: overview and resources canonical keys, aliases, validat
 
   // Hub order/hidden using Web/iOS `'home'` & `'machines'` aligns cleanly with Harmony `'overview'` & `'resources'`
   // without duplicates and inserts unmentioned defaults (`todos`) immediately before `'machines'`.
+  const allEnabled = ['home', 'inbox', 'todos', 'machines', 'settings'];
   const arranged = sidebarNav.arrangeHarmonyNavigationPages(
     ['overview', 'inbox', 'todo', 'resources', 'settings'],
     { order: ['machines', 'home', 'inbox'], shown: [], hidden: ['machines', 'settings'] },
-    new Set()
+    new Set(),
+    [],
+    allEnabled
   );
-  assert.deepEqual(arranged.shownSpaces, ['todo', 'overview', 'inbox', 'settings']);
-  assert.deepEqual(arranged.hiddenSpaces, ['resources']);
+  assert.deepEqual(arranged.shownSpaces, ['todo', 'overview', 'inbox']);
+  assert.deepEqual(arranged.hiddenSpaces, ['resources', 'settings']);
 
   // Hiding Web `'home'` (Overview) hides `'overview'` on Harmony without touching Main Chat `'persona'`
   const hiddenOverview = sidebarNav.arrangeHarmonyNavigationPages(
     ['overview', 'inbox', 'settings'],
     { order: ['home', 'inbox'], shown: [], hidden: ['home'] },
-    new Set()
+    new Set(),
+    [],
+    allEnabled
   );
   assert.deepEqual(hiddenOverview.shownSpaces, ['inbox', 'settings']);
   assert.deepEqual(hiddenOverview.hiddenSpaces, ['overview']);
@@ -126,7 +168,9 @@ test('SidebarNavigation: overview and resources canonical keys, aliases, validat
   const deduped = sidebarNav.arrangeHarmonyNavigationPages(
     ['overview', 'resources', 'devices', 'settings'],
     { order: ['machines', 'devices', 'overview'], shown: [], hidden: [] },
-    new Set(['devices'])
+    new Set(['devices']),
+    [],
+    allEnabled
   );
   assert.deepEqual(deduped.shownSpaces, ['overview', 'settings']);
   assert.deepEqual(deduped.hiddenSpaces, ['resources']);
@@ -509,6 +553,11 @@ test('ResourcesCore & TokenUsage: tightest quota calculation and By model parsin
   });
   assert.equal(tokenUsage.hasUsageModels(modernProjects), true);
   assert.equal(tokenUsage.formatModelDisplayName('anthropic/claude-sonnet-4-6-20260101'), 'claude-sonnet-4-6');
+  assert.equal(tokenUsage.formatModelDisplayName('vendor/gemini-4-neon-261118'), 'gemini-4-neon');
+  assert.equal(tokenUsage.formatModelDisplayName('vendor/seed-lite-261124-1'), 'seed-lite');
+  assert.equal(tokenUsage.formatModelDisplayName('model-999999'), 'model-999999');
+  assert.equal(tokenUsage.formatModelDisplayName('model-261301'), 'model-261301');
+  assert.equal(tokenUsage.formatModelDisplayName('-261118'), '-261118');
   assert.equal(tokenUsage.formatModelDisplayName(''), '');
   assert.equal(tokenUsage.formatModelDisplayName('', '未知模型'), '未知模型');
 

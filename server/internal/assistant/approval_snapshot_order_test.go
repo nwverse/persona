@@ -67,14 +67,7 @@ func startPreparedInteractionAtSnapshotGate(t *testing.T, ft *fleetTest, ix prot
 		}
 		runtime.Gosched()
 	}
-	t.Cleanup(func() {
-		ft.s.fleet.mu.Lock()
-		p := ft.s.fleet.interactions[ix.ID]
-		ft.s.fleet.mu.Unlock()
-		if p != nil {
-			ft.s.endPrepared(p, "cancelled", "test cleanup")
-		}
-	})
+	t.Cleanup(func() { cancelPrepared(ft.s, ix.ID) })
 	return done
 }
 

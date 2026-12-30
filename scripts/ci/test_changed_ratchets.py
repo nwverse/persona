@@ -8,6 +8,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -20,6 +21,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import changed_ratchets  # noqa: E402
 import docs_english_ratchet  # noqa: E402
 import everyday_copy_ratchet  # noqa: E402
+import prompt_english_ratchet  # noqa: E402
 import sleep_ratchet  # noqa: E402
 import ui_placement_ratchet as placement
 import web_font_ratchet  # noqa: E402
@@ -66,25 +68,34 @@ DEMO_BANNER_CONST = "CONVERSATION_DEMO_BANNER"
 DEMO_BANNER_SWITCH = "showDemoBanner"
 
 
+def _insert_once(text, anchor, replacement):
+    # Every anchor must still match the real file, so the fixture never silently stops adding the banner.
+    if text.count(anchor) != 1:
+        raise AssertionError(f"demo banner anchor not found exactly once: {anchor!r}")
+    return text.replace(anchor, replacement)
+
+
 def inject_hidden_demo_banner(chrome_text, registry_text):
-    chrome_text = chrome_text.replace(
+    chrome_text = _insert_once(chrome_text,
         'export const CONVERSATION_QUEUE_STRIP = "core/conversation.queue-strip" satisfies Banner["id"];',
         'export const CONVERSATION_QUEUE_STRIP = "core/conversation.queue-strip" satisfies Banner["id"];\n'
         f'export const {DEMO_BANNER_CONST} = "{DEMO_BANNER_ID}" satisfies Banner["id"];')
-    chrome_text = chrome_text.replace(
+    chrome_text = _insert_once(chrome_text,
         '[CONVERSATION_QUEUE_STRIP]: { defaultVisibility: "pinned" as UIPlacementVisibility },',
         '[CONVERSATION_QUEUE_STRIP]: { defaultVisibility: "pinned" as UIPlacementVisibility },\n'
         f'    [{DEMO_BANNER_CONST}]: {{ defaultVisibility: "hidden" as UIPlacementVisibility }},')
-    chrome_text = chrome_text.replace("  showQueueStrip: boolean;",
-                                      f"  showQueueStrip: boolean;\n  {DEMO_BANNER_SWITCH}: boolean;")
-    chrome_text = chrome_text.replace("  showQueueStrip: true,\n}",
-                                      f"  showQueueStrip: true,\n  {DEMO_BANNER_SWITCH}: false,\n}}")
-    chrome_text = chrome_text.replace("    showQueueStrip: shown(CONVERSATION_QUEUE_STRIP),",
-                                      "    showQueueStrip: shown(CONVERSATION_QUEUE_STRIP),\n"
-                                      f"    {DEMO_BANNER_SWITCH}: shown({DEMO_BANNER_CONST}),")
-    registry_text = registry_text.replace('      "core/conversation.queue-strip",\n    ),',
-                                          '      "core/conversation.queue-strip",\n'
-                                          f'      "{DEMO_BANNER_ID}",\n    ),')
+    chrome_text = _insert_once(chrome_text, "  showQueueStrip: boolean;",
+                               f"  showQueueStrip: boolean;\n  {DEMO_BANNER_SWITCH}: boolean;")
+    chrome_text = _insert_once(chrome_text, "  showQueueStrip: true,\n}",
+                               f"  showQueueStrip: true,\n  {DEMO_BANNER_SWITCH}: false,\n}}")
+    chrome_text = _insert_once(chrome_text, "    showQueueStrip: shown(CONVERSATION_QUEUE_STRIP),",
+                               "    showQueueStrip: shown(CONVERSATION_QUEUE_STRIP),\n"
+                               f"    {DEMO_BANNER_SWITCH}: shown({DEMO_BANNER_CONST}),")
+    # The chrome region's entry list, at whatever indentation its declaration has.
+    queue = re.search(r'\n( +)"core/conversation\.queue-strip",\n', registry_text)
+    if queue is None:
+        raise AssertionError("demo banner anchor not found: the chrome region's queue-strip entry")
+    registry_text = _insert_once(registry_text, queue.group(0), queue.group(0) + queue.group(1) + f'"{DEMO_BANNER_ID}",\n')
     return chrome_text, registry_text
 
 
@@ -329,6 +340,32 @@ class CheckTests(RepositoryCase):
         self.write(doc, "Intro\n\u4e2d\u6587\n")
         self.commit("back to its baseline")
         self.assertEqual(self.check(), ([], []))
+
+    def test_a_prompt_or_built_in_skill_with_new_cjk_text_is_refused(self):
+        prompts, skills = prompt_english_ratchet.PROMPTS, prompt_english_ratchet.SKILLS
+        listed, clean = prompts + "/agents/listed.md", prompts + "/agents/clean.md"
+        new, skill = prompts + "/agents/new.md", skills + "/demo/SKILL.md"
+        baseline = {"agents": {"count": 1, "files": ["agents/listed.md"]}}
+        self.on_main(lambda: (self.write(prompt_english_ratchet.BASELINE, json.dumps(baseline)),
+                              self.write(listed, "\u4e2d\u6587\n"), self.write(clean, "English\n")))
+        self.git("merge", "-q", "--no-edit", "main")
+        self.write(listed, "\u4e2d\u6587\n\u53e6\u4e00\u884c\n")
+        self.write(new, "English\n")
+        self.write(skill, "English\n")
+        self.commit("a listed prompt changes; a new prompt and skill are English")
+        self.assertEqual(self.check(), ([], []))
+        for path in (clean, new, skill):
+            self.write(path, "\u4e2d\u6587\n")
+        self.commit("CJK text in three files the baseline does not list")
+        failures, notes = self.check()
+        self.assertEqual((failures, notes),
+                         (prompt_english_ratchet.violations({clean: 1, new: 1, skill: 1}, {listed: 1}), []))
+        self.assertEqual([line.split(":")[0] for line in failures], [skill, clean, new])
+        baseline["agents"] = {"count": 3, "files": ["agents/clean.md", "agents/listed.md", "agents/new.md"]}
+        self.write(prompt_english_ratchet.BASELINE, json.dumps(baseline))
+        self.write(skill, "English\n")
+        self.commit("attempt to list the new files instead")
+        self.assertTrue(any(prompt_english_ratchet.BASELINE in line for line in self.check()[0]))
 
     def test_font_sizes_that_move_to_a_new_file_with_the_baseline_pass(self):
         self.write(WEB, tsx(0))
@@ -1202,6 +1239,10 @@ class CoreUIGovernanceTests(CommandCase):
             "StoppedAgentLine.tsx": ("busy={resume.phase", "hidden={hideTools} busy={resume.phase"),
             "MessageStream.tsx": ("<PendingCards {...props} />", "{optional && <PendingCards {...props} />}"),
         }
+        # #40706 deletes StoppedAgentLine.tsx with its slots in the product change; the retirement
+        # ledger tests cover that deletion, so drop the case on trees where the file is already gone.
+        edits = {file: pair for file, pair in edits.items()
+                 if (ROOT / chat_host_path(file)).is_file()}
 
         def seed():
             self.seed_header()
@@ -1212,9 +1253,10 @@ class CoreUIGovernanceTests(CommandCase):
         self.on_main(seed)
         self.git("merge", "-q", "main")
         self.edit(chat_host_path("ComposerPinnedTool.tsx"), "title={label}", 'title="Attach"')
-        self.edit(chat_host_path("AgentStatusLine.tsx"), "gap-1 whitespace-nowrap", "gap-2 whitespace-nowrap")
+        self.edit(chat_host_path("AgentStatusLine.tsx"), "gap-2 whitespace-nowrap", "gap-3 whitespace-nowrap")
         self.edit(chat_host_path("RunningStatusBar.tsx"), "<span>{stopLabel}</span>", "<strong>{stopLabel}</strong>")
-        self.edit(chat_host_path("StoppedAgentLine.tsx"), 'icon="terminal"', 'title="Open" icon="terminal"')
+        if "StoppedAgentLine.tsx" in edits:
+            self.edit(chat_host_path("StoppedAgentLine.tsx"), 'icon="terminal"', 'title="Open" icon="terminal"')
         self.commit("Keep projected tools and change only copy and styling")
         code, _, error = self.ui()
         self.assertEqual(code, 0, error)
@@ -1536,6 +1578,166 @@ class CoreUIGovernanceTests(CommandCase):
                 self.assertEqual(code, 1, error)
                 self.assertIn(path + ":", error)
 
+    ROWS = "web/src/views/shell/navigation/SidebarRows.tsx"
+    ROW_LIST = "web/src/views/shell/navigation/AllChatsPopover.tsx"
+    ROW_FILE = """import { cx } from "../../../ui/atoms";
+        function RowNote({ line, className = "truncate" }) {
+          return <span data-note className={cx(className)}>{line.lead && <span>{line.lead}</span>}{line.text}</span>; }
+        function RowTools({ s }) { return <span><button onClick={() => archive(s)}>Archive</button></span>; }
+        function Unused({ line }) { return <span>{line.text}</span>; }
+        export const SessionRow = memo(function SessionRow({ s, to, go, line }) {
+          const link = <RowTag>{title}<RowNote line={line} /><RowTools s={s} /></RowTag>; return link; });
+        """
+
+    def reuse_base(self):
+        """A registered row and its list as they are on main: the list draws a copy of the row by hand."""
+        def seed():
+            for file in (web.SIDEBAR, placement.parity.WEB):
+                self.write(file, (ROOT / file).read_text(encoding="utf-8"))
+            self.write(self.ROWS, self.ROW_FILE)
+            self.write(self.ROW_LIST, 'export function AllChatsPopover() { return <div role="listbox">'
+                                      '{chats.map((s) => <a key={s.id} role="option" href={to(s)}>{s.title}</a>)}</div>; }')
+            self.write("web/src/views/Other.tsx", "export function Other() { return <p>{title}</p>; }")
+
+        self.on_main(seed)
+        self.git("merge", "-q", "main")
+
+    def reuse_verdicts(self, accepted, refused):
+        """Each case is its files, and for a refused one the file and the entry its failure names.
+
+        Files left out go back to the base's.
+        """
+        base = {path: (self.repo / path).read_text(encoding="utf-8")
+                for path in (self.ROWS, self.ROW_LIST, "web/src/views/Other.tsx")}
+        for want, cases in ((0, accepted), (1, refused)):
+            for name, (files, *finding) in cases.items():
+                with self.subTest(case=name, refused=bool(want)):
+                    for path, text in {**base, **files}.items():
+                        self.write(path, text)
+                    self.commit("Reuse a row: " + name)
+                    code, _, error = self.ui()
+                    self.assertEqual(code, want, error)
+                    if want:
+                        where, entry = finding
+                        self.assertRegex(error, rf"(?m)^{re.escape(where)}:\d+: .*\b{entry}\b")
+
+    @unittest.skipUnless(WEB_TS.is_file(), "requires the trusted Web TypeScript install")
+    def test_a_registered_row_drawn_by_a_registered_list_is_not_a_new_mark(self):
+        # #39098: the list draws the row the sidebar has instead of a copy of it. Every near miss is still an entry.
+        self.reuse_base()
+        call = "<SessionRow s={s} to={to(s)} go={go} active={s.id === at} />"
+        option = '<div key={s.id} role="option" aria-selected={s.id === at} onMouseMove={() => setAt(s)}>%s</div>'
+        head = 'import { SessionRow } from "./SidebarRows";\n'
+
+        def listed(option_text, extra="", head=head, name="AllChatsPopover"):
+            return {self.ROW_LIST: head + "export function " + name + '() { return <div role="listbox">{chats.map((s) => '
+                    + option_text + ")}" + extra + "</div>; }"}
+
+        plain = option % call
+        here = self.ROW_LIST
+        self.reuse_verdicts({
+            "the list's option holds the row": (listed(plain),),
+            "under another local name": (listed(option % call.replace("SessionRow", "Row"),
+                                                head='import { SessionRow as Row } from "./SidebarRows";\n'),),
+        }, {
+            "an icon beside the row": (listed(option % (call + '<Icon name="target" />')), here, "Icon"),
+            "a button beside the row": (listed(option % (call + "<button onClick={() => archive(s)}>Archive</button>")), here, "button"),
+            "a button after the list": (listed(plain, "<button onClick={exportAll}>Export</button>"), here, "button"),
+            "the row given a menu": (listed(option % call.replace(" />", " onMenu={openMenu} />")), here, "SessionRow"),
+            "the row given a click": (listed(option % call.replace(" />", " onRowClick={openTasks} />")), here, "SessionRow"),
+            "the row given an action": (listed(option % call.replace(" />", " hintAction={tasks} />")), here, "SessionRow"),
+            "the row given an element": (listed(option % call.replace(" />", " prefix={<PrioritySignal />} />")), here, "SessionRow"),
+            "the row given an inline handler": (listed(option % call.replace("go={go}", "go={() => exportAll}")), here, "SessionRow"),
+            "the row given spread props": (listed(option % call.replace(" />", " {...tools} />")), here, "SessionRow"),
+            "the row given children": (listed(option % call.replace(" />", ">{extra}</SessionRow>")), here, "SessionRow"),
+            "the row under a placement of its own": (
+                listed(option % call.replace(" />", ' data-ui-placement="core/navigation.conversation-row-new" />')), here, "conversation-row-new"),
+            "an option that is itself a control": (listed(plain.replace("onMouseMove", "onDoubleClick")), here, "SessionRow"),
+            "a second list of the row": (listed(plain, "{pinned.map((s) => " + plain + ")}"), here, "SessionRow"),
+            "one row outside the list": (listed(plain, call.replace("s={s} to={to(s)}", "s={main} to={home}")), here, "SessionRow"),
+            "a fixed option": (listed('<a key={s.id} role="option" href={to(s)}>{s.title}</a>',
+                                      option.replace("key={s.id}", 'key="main"') % call), here, "SessionRow"),
+            "options that share one written key": (listed(plain.replace("key={s.id}", 'key="chat"')), here, "SessionRow"),
+            "options keyed by their place": (listed(plain.replace("key={s.id}", "key={i}").replace("(s)", "(s, i)", 1)), here, "SessionRow"),
+            "a component of the same name from elsewhere": (listed(plain, head='import { SessionRow } from "./Copy";\n'), here, "SessionRow"),
+            "a component of the same name in the list's file": (
+                listed(plain, head="function SessionRow({ s }) { return <a onClick={exportAll}>{s.title}</a>; }\n"), here, "SessionRow"),
+            "a row this change invents": ({**listed(option % call.replace("SessionRow", "NewRow"),
+                                                   head='import { NewRow } from "./SidebarRows";\n'),
+                                           self.ROWS: self.ROW_FILE + "export function NewRow({ s }) { return <a>{s.title}</a>; }"}, here, "NewRow"),
+            "the row's name given to another component": ({**listed(plain), self.ROWS: self.ROW_FILE.replace(
+                "export const SessionRow", "const SessionRow") + "export { RowTools as SessionRow };"}, here, "SessionRow"),
+            "another of the row file's components": (listed(option % "<RowTools s={s} />",
+                                                            head='import { RowTools } from "./SidebarRows";\n'), here, "RowTools"),
+            "a list that is not registered": ({"web/src/views/Other.tsx": listed(
+                plain, head='import { SessionRow } from "./shell/navigation/SidebarRows";\n', name="Other")[self.ROW_LIST]},
+                "web/src/views/Other.tsx", "SessionRow"),
+            "a control added to the row itself": ({**listed(plain), self.ROWS: self.ROW_FILE.replace(
+                "{title}<RowNote", "{title}<button onClick={exportAll}>Export</button><RowNote")}, self.ROWS, "button"),
+        })
+
+    @unittest.skipUnless(WEB_TS.is_file(), "requires the trusted Web TypeScript install")
+    def test_a_registration_in_the_same_change_does_not_make_a_row_reusable(self):
+        # #39098: rows and lists are the base's. Registering one here cannot pay for mounting it here.
+        self.reuse_base()
+        catalog = json.loads((self.repo / slots.PATH).read_text(encoding="utf-8"))
+        rows = next(row for row in catalog["slots"] if row["surface"] == "conversation-row" and row["client"] == "web")
+        rows["binding"][self.ROWS]["bindings"].append("RowTools")
+        rows["binding"]["web/src/views/Other.tsx"] = {"containers": ["Other"]}
+        self.write(slots.PATH, json.dumps(catalog))
+        body = ('import {{ {0} }} from "{1}";\nexport function {2}() {{ return <div>{{chats.map((s) => '
+                '<div key={{s.id}} role="option"><{0} s={{s}} /></div>)}}</div>; }}')
+        self.write(self.ROW_LIST, body.format("RowTools", "./SidebarRows", "AllChatsPopover"))
+        self.write("web/src/views/Other.tsx", body.format("SessionRow", "./shell/navigation/SidebarRows", "Other"))
+        self.commit("Register a row and a list beside their first use")
+        code, _, error = self.ui()
+        self.assertEqual(code, 1, error)
+        self.assertIn(self.ROW_LIST + ":", error)
+        self.assertIn("web/src/views/Other.tsx:", error)
+
+    @unittest.skipUnless(WEB_TS.is_file(), "requires the trusted Web TypeScript install")
+    def test_a_rows_own_words_shown_elsewhere_are_not_a_new_slot(self):
+        # #39098: a part of the row that is only text, already drawn by the row on main.
+        self.reuse_base()
+        other = "web/src/views/Other.tsx"
+        call = '<RowNote line={note} className="detail" />'
+
+        # the list draws the row too, so the row's file has two callers and its own entries are not charged to one
+        rows = {self.ROW_LIST: 'import { SessionRow } from "./SidebarRows";\nexport function AllChatsPopover() { return '
+                               '<div role="listbox">{chats.map((s) => <div key={s.id} role="option"><SessionRow s={s} />'
+                               '</div>)}</div>; }'}
+
+        def shown(content, name="RowNote"):
+            return {**rows, other: "import { " + name + ' } from "./shell/navigation/SidebarRows";\n'
+                    "export function Other() { return <p>{note ? " + content + " : title}</p>; }"}
+
+        def note(old, new):
+            changed = self.ROW_FILE.replace(old, new, 1)
+            self.assertNotEqual(changed, self.ROW_FILE)
+            return {self.ROWS: changed}
+
+        self.reuse_verdicts({
+            "the row's note in another list": (shown(call),),
+            "with the note's own text restyled": ({**shown(call), **note("data-note", 'data-note title="note"')},),
+        }, {
+            "a new button beside the note": (shown("<>" + call + "<button onClick={exportAll}>Export</button></>"), other, "button"),
+            "the note given a click": (shown(call.replace(" />", " onClick={exportAll} />")), other, "RowNote"),
+            "the note given an element": (shown(call.replace("line={note}", "line={{ text: <PrioritySignal /> }}")), other, "RowNote"),
+            "the note given spread props": (shown(call.replace(" />", " {...tools} />")), other, "RowNote"),
+            "the note given children": (shown(call.replace(" />", ">{tools}</RowNote>")), other, "RowNote"),
+            "a button put into the note": ({**shown(call), **note("{line.text}", "{line.text}<button onClick={open}>Open</button>")}, other, "RowNote"),
+            "a click put on the note": ({**shown(call), **note("data-note", "data-note onClick={open}")}, other, "RowNote"),
+            "a mark put into the note": ({**shown(call), **note("{line.text}", '{line.text}<Icon name="target" />')}, other, "RowNote"),
+            "a call that could draw anything in the note": ({**shown(call), **note("{line.text}", "{tools(line)}")}, other, "RowNote"),
+            "a part of the row with a control": (shown("<RowTools s={s} />", "RowTools"), other, "RowTools"),
+            "words the row does not draw": (shown("<Unused line={note} />", "Unused"), other, "Unused"),
+            "the whole row, outside a list": (shown("<SessionRow s={s} to={to} go={go} />", "SessionRow"), other, "SessionRow"),
+            "the note as one more mark on a conversation row": ({self.ROW_LIST:
+                'import { RowNote } from "./SidebarRows";\nexport function AllChatsPopover() { return <div role="listbox">'
+                '{chats.map((s) => <a key={s.id} role="option" href={to(s)}>{s.title}<RowNote line={s.note} /></a>)}</div>; }'},
+                self.ROW_LIST, "RowNote"),
+        })
+
     @unittest.skipUnless(WEB_TS.is_file(), "requires the trusted Web TypeScript install")
     def test_registered_text_marks_keep_their_binding_and_visibility(self):
         path = "web/src/views/shell/navigation/SidebarRows.tsx"
@@ -1692,6 +1894,47 @@ class CoreUIGovernanceTests(CommandCase):
         self.assertIn("SidebarPeek:root loader", error)
 
     @unittest.skipUnless(WEB_TS.is_file(), "requires the trusted Web TypeScript install")
+    def test_moving_a_filter_line_for_line_requires_the_caller_to_use_it(self):
+        app = "web/src/App.tsx"
+        old = "web/src/lib/turns.ts"
+        new = "web/src/lib/tool-chips.ts"
+        kept = "export const humanize = (name) => name.replace(/_/g, \" \");\n"
+        # `.push(` is a parser signal (the real tool-chips.ts has one too), so the guard reads the new file as well
+        # and compares the filter it gained there with the one lost here.
+        moved = (
+            "export function chipPaths(pick) {\n"
+            "  const paths = [];\n"
+            "  if (pick(\"path\")) paths.push(pick(\"path\"));\n"
+            "  return paths;\n"
+            "}\n"
+            "export const CHIP = {\n"
+            "  RemoteTrigger: (_, pick) => [humanize(pick(\"action\")), pick(\"trigger_id\")].filter(Boolean).join(\" \"),\n"
+            "};\n"
+        )
+        app_before = (
+            'import { CHIP } from "./lib/turns";\n'
+            "export default function App() { return <p>{CHIP.RemoteTrigger(0, String)}</p>; }\n"
+        )
+
+        def seed():
+            self.write(app, app_before)
+            self.write(old, kept + moved)
+
+        self.on_main(seed)
+        self.git("merge", "-q", "main")
+        self.write(old, kept)
+        self.write(new, 'import { humanize } from "./turns";\n' + moved)
+        self.write(app, app_before.replace('"./lib/turns"', '"./lib/tool-chips"'))
+        self.commit("Move the chip names line for line into a new file")
+        code, _, error = self.ui()
+        self.assertEqual(code, 0, error)
+        self.write(app, 'import { chipPaths } from "./lib/tool-chips"; chipPaths(String);')
+        self.commit("Keep only the sibling export")
+        code, _, error = self.ui()
+        self.assertEqual(code, 1, error)
+        self.assertIn(f"{old}: lost action visibility filter .filter:Boolean", error)
+
+    @unittest.skipUnless(WEB_TS.is_file(), "requires the trusted Web TypeScript install")
     def test_renaming_shell_source_into_a_trusted_page_root_is_still_smuggling(self):
         panel = "web/src/views/PlainWidget.tsx"
         destination = "web/src/views/smugglezone/PlainWidget.tsx"
@@ -1721,16 +1964,15 @@ class CoreUIGovernanceTests(CommandCase):
     @unittest.skipUnless(WEB_TS.is_file(), "requires the trusted Web TypeScript install")
     def test_live_conversation_rows_accept_style_edits_but_reject_visibility_bypasses(self):
         swift = native.VIEWS + "Assistant/"
-        call = "{renderConversationRowDecorations("
         cases = {
             "web/src/views/shell/navigation/ConversationRowDecorations.tsx": ("rowDisplay.directionBadge && ", ""),
-            "web/src/views/shell/navigation/SidebarRows.tsx": (call, "<PrioritySignal />" + call),
-            "web/src/views/shell/navigation/AllChatsPopover.tsx": (call, "<PrioritySignal />" + call),
+            "web/src/views/shell/navigation/SidebarRows.tsx":
+                ("{host && <span", "<PrioritySignal />{host && <span"),
+            "web/src/views/shell/navigation/AllChatsPopover.tsx":
+                ("<SessionRow\n", "<PrioritySignal /><SessionRow\n"),
             swift + "AssistantSidebar.swift": ("if directionMarkVisible {", "if isDirection {"),
             swift + "AutoConversationsView.swift":
                 ("DirectionRowIndicator.isVisible(in: model, isDirection: isDirection)", "isDirection"),
-            "apple/Mac/Sources/PersonaMacLoom/Screens/sidebar.loom":
-                ('displaySymbol(row, "pin")', 'row.isDirection == true ? "compass" : "pin"'),
             "android/feature/assistant/src/main/kotlin/persona/feature/assistant/AssistantScreen.kt":
                 ("if (showDirectionMark) {", "if (leader) {"),
             "harmony/entry/src/main/ets/components/AssistantChatMarks.ets": ("this.showDirectionBadges && ", ""),
@@ -2051,17 +2293,18 @@ class CoreUIGovernanceTests(CommandCase):
                 self.assertTrue(any(line.startswith(path + ':') and '1 new ' + kind in line
                                     for line in error.splitlines()), error)
 
-    def test_loom_screen_discovery_in_git_delta(self):
-        path = "apple/Mac/Sources/PersonaMacLoom/Screens/new.loom"
-        self.write(path.replace(".loom", ".test.loom"), 'Button("Fixture") { emit("mock") }')
-        self.commit("Add a Loom fixture")
-        self.assertEqual(self.ui()[0], 0)
-        self.write(path, 'slot actions { Button(title) { emit("export") } }')
-        self.commit("Introduce a Loom screen")
+    def test_retired_loom_guard_path_can_be_deleted_in_followup(self):
+        path = "scripts/ci/ui_governance/loom.py"
+        self.on_main(lambda: (
+            self.seed_parity(),
+            self.seed_header(),
+            self.write(path, (ROOT / path).read_text(encoding="utf-8")),
+        ))
+        self.git("merge", "-q", "main")
+        (self.repo / path).unlink()
+        self.commit("Delete retired Loom guard helper")
         code, _, error = self.ui()
-        self.assertEqual(code, 1, error)
-        self.assertIn(path, error)
-        self.assertIn("export", error)
+        self.assertEqual(code, 0, error)
 
     def check_single_native_action(self, path, anchor):
         source = (ROOT / path).read_text(encoding="utf-8")
@@ -2134,7 +2377,7 @@ class CoreUIGovernanceTests(CommandCase):
         source = (ROOT / path).read_text(encoding="utf-8")
         self.on_main(lambda: self.write(path, source))
         self.git("merge", "-q", "main")
-        self.edit(path, "badge(TERMINAL_LABS_ID,", 'badge("new_trial",')
+        self.edit(path, "badge(TERMINAL_LOCAL_OUTPUT_LABS_ID,", 'badge("new_trial",')
         self.commit("Edit the experiment identifier on an existing page")
         self.assertEqual(self.ui()[0], 0)
 
@@ -2235,13 +2478,35 @@ class CoreUIGovernanceTests(CommandCase):
                 rows[index] += f" {entry}={visibility}"
         self.write(registry.PROJECTIONS, "\n".join(rows) + "\n")
 
+    def add_catalog_entry(self, entry, visibility, scopes, region="core/conversation.header",
+                          released_visibility="hidden"):
+        """Add a synthetic placement to the generated catalog without rewriting production declarations."""
+        path = placement.parity.CATALOG_GEN
+        text = (self.repo / path).read_text(encoding="utf-8")
+        data = json.loads(text)
+        target_region = next(row for row in data["regions"] if row["region_id"] == region)
+        target_entry = next((row for row in target_region["entries"] if row["id"] == entry), None)
+        if target_entry is None:
+            target_entry = {"id": entry, "scopes": {}}
+            target_region["entries"].append(target_entry)
+        for scope in scopes:
+            target_entry["scopes"][scope] = {
+                "released": {"visibility": released_visibility},
+                "recommended": {"visibility": visibility},
+            }
+            region_scope = target_region["scopes"][scope]
+            for bucket in ("released", "recommended"):
+                order = region_scope[bucket].setdefault("order", [])
+                if entry not in order:
+                    order.append(entry)
+        self.write(path, json.dumps(data, indent=2) + "\n")
+
     @unittest.skipUnless(WEB_TS.is_file(), "requires the trusted Web TypeScript install")
     def test_hidden_composer_registration_cannot_downgrade_protected_surfaces(self):
         self.on_main(lambda: (self.seed_parity(), self.seed_header()))
         self.git("merge", "-q", "main")
         entry = "core/composer.example"
-        self.edit(placement.parity.CATALOG + "recommendation_chat.go", 'web("core/composer.follow-up-mode", hidden),',
-                  f'web("core/composer.follow-up-mode", hidden), web("{entry}", hidden),')
+        self.add_catalog_entry(entry, "hidden", ["web:compact", "web:regular"], "core/composer.actions")
         self.edit(web.parity.WEB, '"core/composer.follow-up-mode")', f'"core/composer.follow-up-mode", "{entry}")')
         self.edit("web/src/views/chat/composer-actions-placements.ts", '"core/composer.follow-up-mode": "hidden",',
                   f'"core/composer.follow-up-mode": "hidden", "{entry}": "hidden",')
@@ -2267,16 +2532,16 @@ class CoreUIGovernanceTests(CommandCase):
     def test_default_policy_uses_git_blobs_even_when_registries_agree_and_checkout_is_sparse(self):
         self.on_main(self.seed_parity)
         self.git("merge", "-q", "main")
-        chat = placement.parity.CATALOG + "recommendation_chat.go"
+        chat = placement.parity.CATALOG_GEN
         header = placement.parity.ANDROID_HEADER
-        catalog, android = ((self.repo / path).read_text(encoding="utf-8") for path in (chat, header))
+        android = (self.repo / header).read_text(encoding="utf-8")
         guard = "scripts/ci/ui_governance/policy.py"
         for default in ("hidden", "more", "pinned"):
             with self.subTest(default=default):
                 if default != "hidden":
                     self.write(guard, "raise SystemExit(0)\n")
-                self.write(chat, catalog.replace('web(ConversationTasks, pinned),',
-                           f'web(ConversationTasks, pinned),\n hostedPlacement("core/conversation.example", {default}, "android"),'))
+                self.add_catalog_entry("core/conversation.example", default, ["android:compact", "android:regular"],
+                                       released_visibility=default)
                 self.write(header, android.replace('Find("find",', 'Example("example", R.string.example, PersonaIcons.info, '
                            f'UIPlacementVisibility.{default.title()}),\n Find("find",'))
                 self.project(["android:compact", "android:regular"], "core/conversation.example", default)
@@ -2288,22 +2553,21 @@ class CoreUIGovernanceTests(CommandCase):
                 self.assertEqual(code, 0 if default == "hidden" else 1, error)
                 if default != "hidden":
                     self.assertIn(guard, error)
-                    self.assertEqual(len(error.splitlines()), 4, error)
+                    self.assertEqual(len(error.splitlines()), 6, error)
                     self.assertIn(f"{header}: default must be hidden", error)
                     for size in ("compact", "regular"):
                         self.assertIn(f"android:{size} core/conversation.header: core/conversation.example", error)
                     self.assertIn(f"must be hidden, not {default}", error)
+                    self.assertIn(f"android:{size} core/conversation.header: core/conversation.example "
+                                  f"is newly supported: released default must be hidden, not {default}", error)
 
     def test_new_size_must_be_hidden_even_when_the_other_size_already_is(self):
         self.on_main(lambda: (self.seed_parity(), self.seed_header()))
         self.git("merge", "-q", "main")
-        catalog = placement.parity.CATALOG + "recommendation_chat.go"
         header = "web/src/views/chat/conversation-header-placements.ts"
-        go_source = (self.repo / catalog).read_text(encoding="utf-8")
         web_source = (self.repo / header).read_text(encoding="utf-8").replace('if (compact && item.id === CONVERSATION_CHAT_WIDTH) continue;', '')
         for value in ("hidden", "more"):
-            self.write(catalog, go_source.replace('web(ConversationTasks, pinned),',
-                       f'web(ConversationTasks, pinned), web("core/conversation.chat-width", {value}),'))
+            self.add_catalog_entry("core/conversation.chat-width", value, ["web:compact"])
             self.write(header, web_source.replace('return "hidden";', f'return formFactor === "compact" ? "{value}" : "hidden";'))
             self.project(["web:compact"], "core/conversation.chat-width", value)
             self.commit("Offer chat width on compact Web too")
@@ -2333,11 +2597,9 @@ class CoreUIGovernanceTests(CommandCase):
             found, _ = changed_ratchets.ui_placement_failures(change)
         return "\n".join(found), out.getvalue()
 
-    def chat_width(self, visibility):
+    def chat_width(self, visibility, *, client_visibility=None, released_visibility=None):
         """Declare core/conversation.chat-width at one visibility on compact Web in all three contracts."""
-        catalog = placement.parity.CATALOG + "recommendation_chat.go"
         header = "web/src/views/chat/conversation-header-placements.ts"
-        go_source = (self.repo / catalog).read_text(encoding="utf-8")
         web_source = (self.repo / header).read_text(encoding="utf-8")
         # Stop filtering chat-width out of the compact toolbar, and give its own case the target visibility while
         # leaving the sibling direction-handoff/auto-rename cases hidden (a blanket return replacement would drift them).
@@ -2345,17 +2607,19 @@ class CoreUIGovernanceTests(CommandCase):
             'if (compact && item.id === CONVERSATION_CHAT_WIDTH) continue;', '')
         shared = ('    case CONVERSATION_DIRECTION_HANDOFF:\n'
                   '    case CONVERSATION_CHAT_WIDTH:\n'
+                  '    case CONVERSATION_GROUP:\n'
                   '    case CONVERSATION_AUTO_RENAME:\n'
                   '      return "hidden";')
         separate = ('    case CONVERSATION_DIRECTION_HANDOFF:\n'
+                    '    case CONVERSATION_GROUP:\n'
                     '    case CONVERSATION_AUTO_RENAME:\n'
                     '      return "hidden";\n'
                     '    case CONVERSATION_CHAT_WIDTH:\n'
-                    f'      return formFactor === "compact" ? "{visibility}" : "hidden";')
+                    f'      return formFactor === "compact" ? "{client_visibility or visibility}" : "hidden";')
         self.assertIn(shared, web_source)
         web_source = web_source.replace(shared, separate, 1)
-        self.write(catalog, go_source.replace('web(ConversationTasks, pinned),',
-                   f'web(ConversationTasks, pinned), web("core/conversation.chat-width", {visibility}),'))
+        self.add_catalog_entry("core/conversation.chat-width", visibility, ["web:compact"],
+                               released_visibility=visibility if released_visibility is None else released_visibility)
         self.write(header, web_source)
         self.project(["web:compact"], "core/conversation.chat-width", visibility)
 
@@ -2551,11 +2815,10 @@ class CoreUIGovernanceTests(CommandCase):
 
         self.on_main(seed)
         self.git("merge", "-q", "main")
-        self.chat_width("pinned")
+        self.chat_width("pinned", client_visibility="hidden", released_visibility="hidden")
         self.commit("Pin chat-width within the trusted region budget")
         found, _ = self.placement_failures_direct()
-        self.assertNotIn("exceed the trusted-base pinned_budget", found, found)
-        self.assertNotIn("core/conversation.chat-width is newly supported", found, found)
+        self.assertFalse(found, found)
 
     def test_high_density_net_pinned_increase_is_blocked_by_the_budget(self):
         def seed():
@@ -2726,9 +2989,20 @@ class CoreUIGovernanceTests(CommandCase):
     def test_existing_defaults_survive_formatting_and_can_be_lowered_but_not_raised(self):
         self.on_main(self.seed_parity)
         self.git("merge", "-q", "main")
-        catalog = placement.parity.CATALOG + "recommendation_navigation.go"
+        catalog = placement.parity.CATALOG_GEN
         sidebar = "web/src/views/sidebar-placements.ts"
-        go_source, web_source = ((self.repo / path).read_text(encoding="utf-8") for path in (catalog, sidebar))
+        catalog_source, web_source = ((self.repo / path).read_text(encoding="utf-8") for path in (catalog, sidebar))
+
+        def set_recommended(text, entry, visibility):
+            data = json.loads(text)
+            for region in data["regions"]:
+                for item in region["entries"]:
+                    if item["id"] == entry:
+                        for state in item["scopes"].values():
+                            state["recommended"]["visibility"] = visibility
+                        return json.dumps(data, indent=2) + "\n"
+            raise AssertionError(f"catalog entry not found: {entry}")
+
         def run_check():
             if WEB_TS.is_file():
                 code, _, error = self.ui()
@@ -2737,19 +3011,18 @@ class CoreUIGovernanceTests(CommandCase):
             failures, notes = changed_ratchets.ui_placement_failures(change)
             self.assertFalse(notes)
             return (1 if failures else 0), "\n".join(failures)
-        self.write(catalog, go_source.replace('"core/navigation.theme", pinned', '"core/navigation.theme", /* unchanged */  pinned'))
+        self.write(catalog, catalog_source + "\n")
         self.write(sidebar, web_source + '\nexport const unrelated = "more";\n')
         self.commit("Reformat the catalog and edit unrelated client logic")
         self.assertEqual(run_check()[0], 0)
-        self.write(catalog, go_source.replace('"core/navigation.theme", pinned', '"core/navigation.theme", hidden'))
-        self.write(sidebar, web_source.replace('[NAV_THEME]: { defaultVisibility: "pinned"', '[NAV_THEME]: { defaultVisibility: "hidden"'))
-        self.write(registry.PROJECTIONS, (ROOT / registry.PROJECTIONS).read_text(encoding="utf-8").replace(
-            "core/navigation.theme=pinned", "core/navigation.theme=hidden"))
+        self.write(catalog, set_recommended(catalog_source, "core/navigation.theme", "hidden"))
+        self.write(registry.PROJECTIONS, (self.repo / registry.PROJECTIONS).read_text(encoding="utf-8").replace(
+            "core/navigation.theme=more", "core/navigation.theme=hidden"))
         self.commit("Remove an optional shortcut by default")
         self.assertEqual(run_check()[0], 0)
-        self.write(catalog, go_source.replace('"core/navigation.fullscreen", hidden', '"core/navigation.fullscreen", more'))
+        self.write(catalog, set_recommended(catalog_source, "core/navigation.fullscreen", "more"))
         self.write(sidebar, web_source.replace('[NAV_FULLSCREEN]: { defaultVisibility: "hidden"', '[NAV_FULLSCREEN]: { defaultVisibility: "more"'))
-        self.write(registry.PROJECTIONS, (ROOT / registry.PROJECTIONS).read_text(encoding="utf-8").replace(
+        self.write(registry.PROJECTIONS, (self.repo / registry.PROJECTIONS).read_text(encoding="utf-8").replace(
             "core/navigation.fullscreen=hidden", "core/navigation.fullscreen=more"))
         self.commit("Expose a hidden shortcut in More on both sides")
         code, error = run_check()
@@ -3059,9 +3332,146 @@ class SlotRetirementLedgerTests(CommandCase):
         self.assertIn("source still exists in the merge", error)
 
 
+class WebSlotRetirementTests(CommandCase):
+    """A ledger-retired web host is skipped by the trusted base-catalog pass (#40706).
+
+    The base catalog still pins the deleted component until the same change removes its entries;
+    without the retirement path plumbing the base host comparison reports the lost essential
+    filters even though the candidate catalog and ledger agree.
+    """
+
+    RET_PATH = "web/src/views/shell/chat/StoppedAgentLine.tsx"
+
+    def ui(self):
+        return self.run_main("--head", "change", "--ui-only")
+
+    def _source(self):
+        return '''
+export function StoppedAgentLine({ mid, sid, onTerminal, session }) {
+  return (
+    <div role="status" data-stopped-agent>
+      <Button tone="quiet" onClick={onTerminal}>Terminal</Button>
+      <Button tone="secondary" onClick={resumeInTerminal}>Resume</Button>
+    </div>
+  );
+}
+export default StoppedAgentLine;
+'''
+
+    def _record(self):
+        return {
+            "path": self.RET_PATH,
+            "slots": [
+                {"client": "web", "surface": "composer", "adapter": "react",
+                 "role": "containers", "symbol": "StoppedAgentLine"},
+                {"client": "web", "surface": "composer-essential", "adapter": "react",
+                 "role": "bindings", "symbol": "onTerminal"},
+                {"client": "web", "surface": "composer-essential", "adapter": "react",
+                 "role": "bindings", "symbol": "resumeInTerminal"},
+            ],
+            "reason": "Stopped resumable Agents render the standard Composer and resume on send (#40706).",
+            "issue": "#40706",
+        }
+
+    def _normalized_base_catalog(self):
+        # The product PR drops these entries and adds the ledger record. Normalize the checked-in
+        # catalog back to the pre-retirement shape so this test exercises the same base->candidate
+        # transition on both the guard-prep branch and the later product branch.
+        data = json.loads((ROOT / slots.PATH).read_text(encoding="utf-8"))
+        data["retirements"] = [record for record in data.get("retirements", [])
+                               if record.get("path") != self.RET_PATH]
+        for row in data.get("slots", []):
+            binding = row.get("binding")
+            if not isinstance(binding, dict):
+                continue
+            if row.get("surface") == "composer":
+                binding.setdefault(self.RET_PATH, {"containers": ["StoppedAgentLine"]})
+            elif row.get("surface") == "composer-essential":
+                binding.setdefault(self.RET_PATH,
+                                   {"bindings": ["onTerminal", "resumeInTerminal"]})
+        return json.dumps(data)
+
+    def _install_base(self):
+        def install():
+            self.write(slots.PATH, self._normalized_base_catalog())
+            self.write(self.RET_PATH, self._source())
+        self.on_main(install)
+        self.git("merge", "-q", "main")
+
+    def _retire_catalog(self, *, with_record):
+        # Read the merged base catalog from the throwaway repository, not the checkout's own spec:
+        # on the product branch that spec already contains the retirement.
+        data = json.loads((self.repo / slots.PATH).read_text(encoding="utf-8"))
+        for row in data.get("slots", []):
+            binding = row.get("binding")
+            if isinstance(binding, dict):
+                binding.pop(self.RET_PATH, None)
+        data["migrations"] = [entry for entry in data.get("migrations", [])
+                              if entry.get("from") != self.RET_PATH and entry.get("to") != self.RET_PATH]
+        if with_record:
+            data.setdefault("retirements", []).append(self._record())
+        self.write(slots.PATH, json.dumps(data))
+        (self.repo / self.RET_PATH).unlink()
+        self.commit("Retire the stopped-agent line with its slots")
+
+    @unittest.skipUnless(WEB_TS.is_file(), "requires the trusted Web TypeScript install")
+    def test_deleted_web_host_with_valid_ledger_passes_the_base_catalog_pass(self):
+        self._install_base()
+        self._retire_catalog(with_record=True)
+        code, _, error = self.ui()
+        self.assertEqual(code, 0, error)
+        self.assertNotIn(self.RET_PATH, error)
+
+    @unittest.skipUnless(WEB_TS.is_file(), "requires the trusted Web TypeScript install")
+    def test_removing_web_slots_without_a_ledger_is_still_rejected(self):
+        self._install_base()
+        self._retire_catalog(with_record=False)
+        code, _, error = self.ui()
+        self.assertEqual(code, 1, error)
+        self.assertIn(self.RET_PATH, error)
+
+    @unittest.skipUnless(WEB_TS.is_file(), "requires the trusted Web TypeScript install")
+    def test_deleted_web_header_caller_with_valid_ledger_passes(self):
+        caller = "web/src/modules/health/Health.tsx"
+        data = json.loads((ROOT / slots.PATH).read_text(encoding="utf-8"))
+        header = next(row["binding"] for row in data["slots"] if row["client"] == "web" and "container" in row["binding"])
+        if caller not in header["builders"]["callers"]:
+            header["builders"]["callers"].append(caller)
+        data["retirements"] = [record for record in data.get("retirements", []) if record.get("path") != caller]
+
+        def install():
+            self.write(slots.PATH, json.dumps(data))
+            self.write(HEADER_PATH, 'import { ChatHeaderActions } from "./ChatHeaderActions";\n'
+                       'export function Header() { return <header><ChatHeaderActions actions={offeredHeaderActions} /></header>; }\n'
+                       'export function ChatView() { return <Header />; }\n')
+            self.write(header["bindings"]["placements"], "export const HEADER_PLACEMENTS = {};\n")
+            self.write(caller, 'import { ChatView } from "../../views/shell/chat/ChatView";\nexport function Health() { return <ChatView />; }\n')
+        self.on_main(install)
+        self.git("merge", "-q", "main")
+
+        cand = json.loads((self.repo / slots.PATH).read_text(encoding="utf-8"))
+        cand_header = next(row["binding"] for row in cand["slots"] if row["client"] == "web" and "container" in row["binding"])
+        cand_header["builders"]["callers"] = [p for p in cand_header["builders"]["callers"] if p != caller]
+        cand.setdefault("retirements", []).append({
+            "path": caller,
+            "slots": [{"client": "web", "surface": "conversation-header", "adapter": "react",
+                       "role": "builders", "symbol": "callers"}],
+            "reason": "Legacy Health module page retired in favor of the standalone Health extension (#41609).",
+            "issue": "#41609",
+        })
+        self.write(slots.PATH, json.dumps(cand))
+        (self.repo / caller).unlink()
+        self.commit("Retire a web conversation-header caller with its ledger entry")
+        code, _, error = self.ui()
+        self.assertEqual(code, 0, error)
+        self.assertNotIn(caller, error)
+
+
 class RenamesCommandTests(unittest.TestCase):
     def repo(self):
-        return changed_ratchets.Repository(tempfile.mkdtemp(prefix="renames-"))
+        root = tempfile.mkdtemp(prefix="renames-")
+        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
+        return changed_ratchets.Repository(root)
 
     def test_every_rename_call_passes_l0_to_avoid_limit_truncation(self):
         # #34353 left -l0 only on the under= branch; the global move-smuggling scan needs it too.

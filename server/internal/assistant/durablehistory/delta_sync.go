@@ -162,7 +162,7 @@ func (c *Component) runHistoryDelta(ctx context.Context, st PageStore, machine, 
 	kept, capThrough, fullyCommitted := committedPersistPrefix(items, commit, through)
 	commitPending := commit != nil && !fullyCommitted
 	fromSeq, toSeq := tail, capThrough
-	if commit != nil && (len(kept) == 0 || capThrough <= tail) {
+	if commit != nil && !fullyCommitted && (len(kept) == 0 || capThrough <= tail) {
 		// Nothing newly committed in this catch-up: do not write, and leave the conversation pending.
 		return deltaResult{kind: deltaPersisted, end: tail, commitPending: true}
 	}
@@ -216,6 +216,7 @@ func (c *Component) persistHistoryDelta(ctx context.Context, st PageStore, machi
 	if latest.TailSeq != nil && *latest.TailSeq > through {
 		return nil, deltaFallback, false, nil // a concurrent writer already moved further; never lower the stored tail
 	}
+	items = proto.WithoutMemoryInjections(items)
 	err = st.PutConversationPage(persistCtx, db.ConversationPage{
 		MachineID: machine, SessionID: sid, History: h.History, ExpectedHistory: h.History,
 		Revision: revision, FromSeq: from, ThroughSeq: through, Tail: tail, Items: items,
@@ -504,11 +505,7 @@ func (c *Component) syncActiveConversationDelta(k searchKey) {
 			return
 		}
 		c.startDeltaUpgrade(ctx, st, k.machine, k.session, res.updated, res)
-		if hook, ok := c.host.(interface {
-			AfterHistorySync(context.Context, PageStore, string, proto.Session)
-		}); ok {
-			hook.AfterHistorySync(ctx, st, k.machine, listed)
-		}
+		c.notifyAfterHistorySync(ctx, st, k.machine, listed)
 		if res.commitPending {
 			// Only the committed prefix landed; the live projection tail is not yet exported. Do not clear the
 			// change as synced: wake the sweep so a later pass settles the replacement.

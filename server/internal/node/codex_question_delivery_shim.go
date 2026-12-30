@@ -6,7 +6,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/agentexec/codex/codexask"
+	"github.com/nwverse/persona/server/internal/node/agentexec"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexask"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/screen"
@@ -77,18 +79,7 @@ func (n *Node) deliverCodexQuestion(ctx context.Context, session string, card *c
 		}
 	}
 	if working && !native {
-		reason := "native_unavailable"
-		switch {
-		case !allowNative:
-			reason = "older_peer"
-		case s.Compacting:
-			reason = "compacting"
-		case openCount != 1:
-			reason = "multiple_questions"
-		case s.Draft != "":
-			reason = "draft"
-		}
-		return codexAnswerWaiting("Safe in-turn delivery is unavailable.", reason)
+		return codexAnswerWaiting("Safe in-turn delivery is unavailable.", codexask.DeliveryWaitReason(allowNative, s.Compacting, openCount, s.Draft))
 	}
 	if !native {
 		if busy || s.Working || s.Compacting || s.View == screen.CodexApproval || s.View == screen.CodexQuestion {
@@ -127,7 +118,7 @@ func (n *Node) deliverCodexQuestion(ctx context.Context, session string, card *c
 	} else if joined {
 		err = n.sendCodex(ctx, session, msg, nil)
 	} else {
-		err = n.codexType(ctx, card.pane, msg, codexBoxShows)
+		err = n.submitCodexQuestionReply(ctx, card.pane, msg)
 	}
 	if err != nil {
 		if interrupt {
@@ -208,13 +199,9 @@ func (n *Node) interruptCodexAnswer(ctx context.Context, session, pane string, j
 		if err != nil {
 			return err
 		}
-		if t.turn == "" {
-			t.turn = c.activeTurn(ctx, t.id)
-		}
-		if t.turn != "" {
-			if err := c.wire.call(ctx, "turn/interrupt", map[string]any{"threadId": t.id, "turnId": t.turn}, nil); err != nil {
-				return refusal(proto.AnswerUnconfirmed, "The interrupt was not confirmed. Check the Agent before trying again.", nil)
-			}
+		_, err = c.turns.Interrupt(ctx, agentexec.SessionBinding(t.id), agentexec.InterruptRequest{})
+		if err != nil && !errors.Is(err, codexdaemon.ErrNoTurn) {
+			return refusal(proto.AnswerUnconfirmed, "The interrupt was not confirmed. Check the Agent before trying again.", nil)
 		}
 	} else {
 		s, err := n.codexScreen(ctx, pane)
@@ -291,34 +278,19 @@ func (n *Node) deliverNativeCodexQuestion(ctx context.Context, card *codexCard, 
 		s, err = n.codexScreen(ctx, card.pane)
 	}
 	q := card.ask.Questions[0]
-	// The native picker renders inline code in the question. Keep its original
-	// wording in the reply and compare all option labels in their original order.
 	displayed := textfmt.InlineCodeParagraph(q.Question)
 	matchesQuestion := func(o *screen.CodexQuestionDialog) bool {
 		return o != nil && (sameText(o.Question, q.Question) || sameText(o.Question, displayed))
 	}
-	o := s.Question
-	if err != nil || s.View != screen.CodexAsyncPane || !matchesQuestion(o) || len(o.Options) != len(q.Options)+1 {
+	if err != nil {
 		return codexAnswerWaiting("The native question could not be identified safely.", "native_unavailable")
 	}
-	for i, opt := range q.Options {
-		if !sameText(o.Options[i].Label, opt.Label) {
-			return codexAnswerWaiting("The native options changed.", "native_changed")
-		}
-	}
-	if o.Options[len(o.Options)-1].Label != "Other" {
-		return codexAnswerWaiting("The native answer editor already has a draft.", "draft")
-	}
 	answer := strings.TrimSpace(r.Answers[q.Question])
-	target := matchOption(o.Options[:len(q.Options)], answer)
-	custom := target == nil
-	if custom {
-		last := &o.Options[len(o.Options)-1]
-		target = last
+	target, custom, err := codexask.MatchNativePicker(s, q.Question, displayed, q.Options, answer)
+	if err != nil {
+		return err
 	}
-	if o.Selected() == nil {
-		return codexAnswerWaiting("The native answer editor is not supported.", "native_layout")
-	}
+	o := s.Question
 	for step := 0; step < len(o.Options); step++ {
 		// Re-read before every key: another local user can move the cursor.
 		s, err = n.codexScreen(ctx, card.pane)

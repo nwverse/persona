@@ -10,31 +10,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/hooks"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 )
-
-func TestInteractionIDStableAcrossAttempts(t *testing.T) {
-	in := hookInput{SessionID: "s1", HookEventName: "PermissionRequest", ToolName: "Bash", ToolUseID: "toolu_1"}
-	if a, b := hooks.InteractionID(in, "x"), hooks.InteractionID(in, "y"); a != b {
-		t.Fatalf("a tool call keeps its id: %s %s", a, b)
-	}
-	pre := in
-	pre.HookEventName = "PreToolUse"
-	if hooks.InteractionID(pre, "x") == hooks.InteractionID(in, "x") {
-		t.Fatal("two hook events of one tool call are two interactions")
-	}
-	in.ToolUseID = ""
-	if a, b := hooks.InteractionID(in, "x"), hooks.InteractionID(in, "x"); a != b {
-		t.Fatalf("without a tool use id the attempt decides: %s %s", a, b)
-	}
-	if hooks.InteractionID(in, "x") == hooks.InteractionID(in, "y") {
-		t.Fatal("two hook processes are two interactions")
-	}
-	if hooks.InteractionID(in, "") == hooks.InteractionID(in, "") {
-		t.Fatal("an older hook (no attempt) gets a random id")
-	}
-}
 
 // fakeNodes serves the node socket: each connection gets the next behaviour (nil: close without answering, as a
 // node killed mid-wait does).
@@ -108,20 +85,6 @@ func TestHookResumesOnNextNode(t *testing.T) {
 	}
 	if _, err := time.Parse(time.RFC3339Nano, firstAt); err != nil {
 		t.Fatalf("occurrence timestamp %q: %v", firstAt, err)
-	}
-}
-
-func TestHookWithoutNodeLeavesItToTheTUI(t *testing.T) {
-	home := t.TempDir()
-	t.Setenv("PERSONA_HOME", "")
-	t.Setenv("HOME", home)
-	t.Setenv("USERPROFILE", home) // os.UserHomeDir on Windows
-	start := time.Now()
-	if out := nodeclient.Hook(context.Background(), json.RawMessage(`{}`), ""); out != nil {
-		t.Fatalf("output %s", out)
-	}
-	if time.Since(start) > time.Second {
-		t.Fatal("no node: no waiting")
 	}
 }
 

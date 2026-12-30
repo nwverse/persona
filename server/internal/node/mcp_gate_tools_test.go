@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"maps"
 	"net"
 	"net/http"
 	"os"
@@ -17,40 +18,44 @@ import (
 
 	approvalops "github.com/nwverse/persona/server/internal/approval"
 	"github.com/nwverse/persona/server/internal/compaction"
+	"github.com/nwverse/persona/server/internal/node/agentexec"
+	"github.com/nwverse/persona/server/internal/node/larkgate"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/nodecmd/localrpc"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
 
-func hookSocketPath(t *testing.T, n *Node) string {
+func hookSocketPath(t *testing.T, n *Node) (string, func()) {
 	t.Helper()
 	ln, err := net.Listen("unix", filepath.Join(shortTempDir(t), "s"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = ln.Close() })
+	mustErr(t, err)
 	ctx := t.Context()
-	go func() {
+	// Count the accept loop too, so it cannot start a handler after Wait returns.
+	var wg sync.WaitGroup
+	wg.Go(func() {
 		for {
 			c, err := ln.Accept()
 			if err != nil {
 				return
 			}
-			go n.serveSock(ctx, c)
+			wg.Go(func() { n.serveSock(ctx, c) })
 		}
-	}()
-	return ln.Addr().String()
+	})
+	stop := sync.OnceFunc(func() {
+		_ = ln.Close()
+		wg.Wait()
+	})
+	t.Cleanup(stop)
+	return ln.Addr().String(), stop
 }
 
 func hookSock(t *testing.T, n *Node) func(req map[string]any) map[string]any {
-	path := hookSocketPath(t, n)
+	path, _ := hookSocketPath(t, n)
 	return func(req map[string]any) map[string]any {
 		t.Helper()
 		line, err := nodeclient.DialAt(t.Context(), path, req)
-		if err != nil {
-			t.Fatal(err)
-		}
+		mustErr(t, err)
 		var out map[string]any
 		if err := json.Unmarshal(line, &out); err != nil {
 			t.Fatalf("%s: %v", line, err)
@@ -62,9 +67,10 @@ func hookSock(t *testing.T, n *Node) func(req map[string]any) map[string]any {
 func TestCompactDiscussionSocketOwnership(t *testing.T) {
 	n, sid := assistantNode(t), reportSession
 	n.dir = t.TempDir()
-	events, path := hookHub(t, n), hookSocketPath(t, n)
+	events := hookHub(t, n)
+	path, stop := hookSocketPath(t, n)
 	proc, _ := reapTestProc(sid, 0)
-	proc.cmd.Process = &os.Process{Pid: os.Getpid()}
+	nowOf(proc).Cmd.Process = &os.Process{Pid: os.Getpid()}
 	n.processes.Register(sid, "", proc)
 	n.state.put(sid, sessionState{Launcher: "claude", CompactProfile: compaction.Discussion(), CompactInstructions: "discussion"})
 	n.setPath(sid, writeRefusalTranscript(t, n, sid, `{"type":"user","sessionId":"`+sid+`","message":{"content":"Scope?"}}`))
@@ -81,7 +87,11 @@ func TestCompactDiscussionSocketOwnership(t *testing.T) {
 	if text, _ := call("PreCompact", 0).(string); !strings.Contains(text, "Scope?") {
 		t.Fatal("verified socket lost evidence", text)
 	}
+	// Join the verified handler before swapping the peer lookup. Register the
+	// second listener after swap so cleanup joins its handlers before restoring it.
+	stop()
 	swap(t, &hookPeerPID, func(net.Conn) (int, error) { return 0, localrpc.ErrNoPeer })
+	path, _ = hookSocketPath(t, n)
 	n.receipts.Save(proto.Interaction{ID: "card", SessionID: sid, CanAttachReceipt: true}, proto.Resolution{AttachReceipt: true, AnsweredBy: proto.AnsweredByAssistant, ReceiptMessage: "receipt"}, sid, "key")
 	if call("PreCompact", os.Getpid()) != nil || call("SessionStart", os.Getpid()) != nil {
 		t.Fatal("unverified caller received recovery")
@@ -124,9 +134,7 @@ func TestMCPGateToolsOnTheHookSocketForARuntimesAssistant(t *testing.T) {
 		t.Skip("no peer process here")
 	}
 	// This test is the runtime's process and its MCP server's (TestMCPAssistantFromARuntime).
-	lineageWas := nodeLineage
-	t.Cleanup(func() { nodeLineage = lineageWas })
-	nodeLineage = func() []int { return nil }
+	swap(t, &nodeLineage, func() []int { return nil })
 	n, hub := runtimeNode(t)
 	calls := assistantHub(hub)
 	skills := filepath.Join(n.home, ".persona", "skills")
@@ -164,16 +172,12 @@ func TestMCPGateToolsOnTheHookSocketForARuntimesAssistant(t *testing.T) {
 	}
 	tools := func(extra map[string]any) map[string]any {
 		req := map[string]any{"kind": "mcp.tools", "assistant": true, "session_id": sid}
-		for k, v := range extra {
-			req[k] = v
-		}
+		maps.Copy(req, extra)
 		return ask(req)
 	}
 	call := func(extra map[string]any, args ...string) map[string]any {
 		req := map[string]any{"kind": "mcp.call", "name": gated, "args": map[string]any{"args": args}, "assistant": true, "session_id": sid}
-		for k, v := range extra {
-			req[k] = v
-		}
+		maps.Copy(req, extra)
 		return ask(req)
 	}
 
@@ -281,7 +285,7 @@ func TestMCPGateToolsOnTheHookSocketForARuntimesAssistant(t *testing.T) {
 
 	// Claude Code's assistant, a process this node runs: it runs the gated command with Bash, not as a tool.
 	n.mu.Lock()
-	n.processes.Register("s1", "", &assistantProc{id: "s1", cmd: &exec.Cmd{Process: &os.Process{Pid: os.Getpid()}}})
+	n.processes.Register("s1", "", testProc(agentexec.ProcessStart{ID: "s1", Cmd: &exec.Cmd{Process: &os.Process{Pid: os.Getpid()}}}))
 	n.mu.Unlock()
 	res = tools(map[string]any{"session_id": "s1"})
 	if res["session"] != "s1" || strings.Contains(strings.Join(toolNames(res), ","), gated) {
@@ -324,9 +328,7 @@ func newMCPGateProxyRig(t *testing.T, pathPrefix string, rules ...proto.LarkRule
 	}
 	t.Cleanup(func() { larkContextFromCLI = oldCtx })
 
-	lineageWas := nodeLineage
-	t.Cleanup(func() { nodeLineage = lineageWas })
-	nodeLineage = func() []int { return nil }
+	swap(t, &nodeLineage, func() []int { return nil })
 
 	api := newFakeAPI(t)
 	n, hub := runtimeNode(t)
@@ -542,11 +544,11 @@ func TestMCPGateToolEditableApprovalRewritesViaGateProxy(t *testing.T) {
 			reqs[0].Query != query || reqs[0].Auth != "Bearer test-token" {
 			t.Fatalf("upstream requests = %+v", reqs)
 		}
-		oldFields, _, ok := editableTextFields(body)
+		oldFields, _, ok := larkgate.EditableTextFields(body)
 		if !ok {
 			t.Fatal("original test body must be editable")
 		}
-		gotFields, gotText, ok := editableTextFields(reqs[0].Body)
+		gotFields, gotText, ok := larkgate.EditableTextFields(reqs[0].Body)
 		if !ok || gotText != edited {
 			t.Fatalf("upstream body text = %q (ok=%v), want %q; raw=%s", gotText, ok, edited, reqs[0].Body)
 		}
@@ -579,7 +581,7 @@ func TestMCPGateToolEditableApprovalRewritesViaGateProxy(t *testing.T) {
 			t.Fatalf("reply card = %+v", cards)
 		}
 		reqs := r.api.requests()
-		fields, gotText, ok := editableTextFields(reqs[len(reqs)-1].Body)
+		fields, gotText, ok := larkgate.EditableTextFields(reqs[len(reqs)-1].Body)
 		if !ok || gotText != "edited reply" || string(fields["replyMode"]) != `"thread"` {
 			t.Fatalf("reply upstream body = %s", reqs[len(reqs)-1].Body)
 		}
@@ -596,7 +598,7 @@ func TestMCPGateToolEditableApprovalRewritesViaGateProxy(t *testing.T) {
 			t.Fatalf("-d card = %+v", cards)
 		}
 		reqs = r.api.requests()
-		if _, gotText, ok := editableTextFields(reqs[len(reqs)-1].Body); !ok || gotText != "edited via -d" {
+		if _, gotText, ok := larkgate.EditableTextFields(reqs[len(reqs)-1].Body); !ok || gotText != "edited via -d" {
 			t.Fatalf("-d upstream body = %s", reqs[len(reqs)-1].Body)
 		}
 
@@ -644,7 +646,7 @@ func TestMCPGateToolEditableApprovalRewritesViaGateProxy(t *testing.T) {
 			t.Fatalf("runtime socket card = %+v", cards)
 		}
 		reqs = r.api.requests()
-		if _, gotText, ok := editableTextFields(reqs[len(reqs)-1].Body); !ok || gotText != "runtime socket edited" {
+		if _, gotText, ok := larkgate.EditableTextFields(reqs[len(reqs)-1].Body); !ok || gotText != "runtime socket edited" {
 			t.Fatalf("runtime socket upstream body = %s", reqs[len(reqs)-1].Body)
 		}
 	})
@@ -682,7 +684,7 @@ func TestMCPGateToolEditableApprovalRewritesViaGateProxy(t *testing.T) {
 			if len(reqs) != i+1 || (tc.wantQuery != "" && reqs[i].Query != tc.wantQuery) || (tc.wantQuery == "" && reqs[i].Account != tc.wantAccount) {
 				t.Fatalf("%s upstream = %+v", tc.name, reqs)
 			}
-			if _, gotText, ok := editableTextFields(reqs[i].Body); !ok || gotText != tc.edited {
+			if _, gotText, ok := larkgate.EditableTextFields(reqs[i].Body); !ok || gotText != tc.edited {
 				t.Fatalf("%s upstream body = %s", tc.name, reqs[i].Body)
 			}
 			waitFor(t, tc.name+" LarkSent report", func() bool { return r.sentCount() == i+1 })
@@ -935,7 +937,7 @@ func TestMCPGateToolFailClosedEditDenyNotesAndDetachedStates(t *testing.T) {
 		if len(reqs) != 1 {
 			t.Fatalf("remembered allow upstream count = %d, want 1", len(reqs))
 		}
-		if _, gotText, ok := editableTextFields(reqs[0].Body); !ok || gotText != "original remembered" {
+		if _, gotText, ok := larkgate.EditableTextFields(reqs[0].Body); !ok || gotText != "original remembered" {
 			t.Fatalf("remembered allow upstream body = %s, want original unedited text", reqs[0].Body)
 		}
 		waitFor(t, "remembered LarkSent report", func() bool { return r2.sentCount() == 1 })
@@ -1084,7 +1086,7 @@ func TestMCPGateToolEditedExecutionErrorAndSubstitutedDetachedRetry(t *testing.T
 		if len(reqs) != 1 {
 			t.Fatalf("upstream requests = %d, want 1", len(reqs))
 		}
-		if _, gotText, ok := editableTextFields(reqs[0].Body); !ok || gotText != edited {
+		if _, gotText, ok := larkgate.EditableTextFields(reqs[0].Body); !ok || gotText != edited {
 			t.Fatalf("upstream body = %s, want %q", reqs[0].Body, edited)
 		}
 		waitFor(t, "detached substituted MCP LarkSent report", func() bool { return r.sentCount() == 1 })

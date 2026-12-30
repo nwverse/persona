@@ -53,7 +53,7 @@ runtime budget enforcing every notification.
 
 | Capability | Source |
 | --- | --- |
-| Assistant / directions | [`assistant/service.go`](../../server/internal/assistant/service.go), [`directions.go`](../../server/internal/assistant/directions.go), [`direction_tree.go`](../../server/internal/assistant/direction_tree.go), [`direction_progress.go`](../../server/internal/assistant/direction_progress.go) |
+| Assistant / directions | [`assistant/service.go`](../../server/internal/assistant/service.go), [`conversation/direction`](../../server/internal/assistant/conversation/direction/doc.go) (records, roles and reports), [`directions.go`](../../server/internal/assistant/directions.go), [`direction_tree.go`](../../server/internal/assistant/direction_tree.go), [`direction_progress.go`](../../server/internal/assistant/direction_progress.go) |
 | Work / supervision | [`tasks.go`](../../server/internal/assistant/tasks.go), [`delegate.go`](../../server/internal/assistant/delegate.go), [`supervise.go`](../../server/internal/assistant/supervise.go) |
 | Memory | [`kb/`](../../server/internal/kb/), [knowledge guide](../assistant/knowledge.md) |
 | Inputs | [`assistant/`](../../server/internal/assistant/), [`connector/`](../../server/internal/connector/), [feature map](../feature-map.md) |
@@ -157,7 +157,7 @@ owning manager's caller/task checks. A tool result is evidence, never a grant.
 
 | Authorization boundary | Source |
 | --- | --- |
-| Standing grants / revocation | [`standing_authorizations.go`](../../server/internal/assistant/standing_authorizations.go), [`standing_authorization_route.go`](../../server/internal/assistant/standing_authorization_route.go) |
+| Standing grants / revocation | [`standing_authorizations.go`](../../server/internal/assistant/settings/standing/standing_authorizations.go), [`standing_authorization_route.go`](../../server/internal/assistant/standing_authorization_route.go) |
 | Outbound message scope | [`outbound_settings_approval.go`](../../server/internal/assistant/outbound_settings_approval.go) |
 | Owner / supervisor / Agent decisions | [`decision.go`](../../server/internal/assistant/decision.go), [`decision_supervisor_reply.go`](../../server/internal/assistant/decision_supervisor_reply.go), [`decision_agent_reply.go`](../../server/internal/assistant/decision_agent_reply.go) |
 | External input and write gates | [connector protocol](../protocol/connector-protocol.md), [feature map](../feature-map.md) |
@@ -323,7 +323,7 @@ Persona supervisors/workers: separate sessions, via managers.
 | Node and session identities | [`node/node.go`](../../server/internal/node/node.go), [`node/runtimes.go`](../../server/internal/node/runtimes.go) |
 | Terminal sessions | [`host/`](../../server/internal/host/), [`node/hostherdr.go`](../../server/internal/node/hostherdr.go) |
 | Headless runtime sessions | [`node/runtimehost.go`](../../server/internal/node/runtimehost.go), [`integrations/`](../../integrations/) |
-| Local history and workspaces | [`transcript/`](../../server/internal/transcript/), [`taskworkspace/local/task_workspace.go`](../../server/internal/taskworkspace/local/task_workspace.go), [`taskworkspace/local/task_workspace_session.go`](../../server/internal/taskworkspace/local/task_workspace_session.go) |
+| Local history and workspaces | [`transcript/`](../../server/internal/transcript/), [`node/taskworkspace/local/task_workspace.go`](../../server/internal/node/taskworkspace/local/task_workspace.go), [`node/taskworkspace/local/task_workspace_session.go`](../../server/internal/node/taskworkspace/local/task_workspace_session.go) |
 | Manager scheduling | [`assistant/admission.go`](../../server/internal/assistant/admission.go), [`assistant/placement_queue.go`](../../server/internal/assistant/placement_queue.go), [`assistant/sharedresources/`](../../server/internal/assistant/sharedresources/) |
 
 A resident node normally serves one machine. Sessions can share a host/runtime,
@@ -354,22 +354,22 @@ Implementation: [Agent states](../protocol/agent-states.md),
 [agent view](../../server/internal/assistant/agentview/),
 [admission](../../server/internal/assistant/admission.go),
 [shared resources](../../server/internal/assistant/sharedresources/),
-[workspace locks](../../server/internal/taskworkspace/local/task_workspace_session.go),
+[workspace locks](../../server/internal/node/taskworkspace/local/task_workspace_session.go),
 [scoped workers](../../server/internal/assistant/task_spawn.go),
 [usage](../../server/internal/proto/usage.go),
 [terminal send guards](../../server/internal/node/sendsafe.go) and
-[workspace stop evidence](../../server/internal/node/workspace_inventory.go).
+[workspace stop evidence](../../server/internal/node/workspace_local.go).
 
 </details>
 
 ### Local workspaces and preview execution
 
 For people running tasks on their own computers, a terminal disconnect must preserve their checkout and browser profile.
-The node supplies live session, terminal and path policy to [local workspace operations](../../server/internal/taskworkspace/local/).
+The node supplies live session, terminal and path policy to [local workspace operations](../../server/internal/node/taskworkspace/local/).
 One node shares its fetch queue and mirror coordination across preparation, inventory and cleanup. Reclaim checks the
 receipt, physical identity, live uses and shared store locks before deleting anything. The assistant uses the parent
 workspace package for contracts. The hub reads [preview frames](../../server/internal/preview/frame.go) while
-[the local browser host](../../server/internal/preview/local/) owns the browser process, streams and idle timer.
+[the local browser host](../../server/internal/node/preview/local/) owns the browser process, streams and idle timer.
 Disconnecting retires the host and leaves the profile in place.
 
 ### Sandboxes and capability profiles
@@ -565,7 +565,7 @@ because history is replayed. Sources:
 [native/history listing](../../server/internal/sessionhistory/sessionhistory.go),
 [manager history](../../server/internal/assistant/durablehistory/conversation_history.go),
 [history persistence](../../server/internal/db/conversation_history.go),
-[hub history merge](../../server/internal/hub/sessions_history.go),
+[hub history merge](../../server/internal/hub/sessions_read.go),
 [relay retries](../../server/internal/assistant/relay_once.go) and
 [backup scope](../operations/runtime-layout.md).
 

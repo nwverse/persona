@@ -4,95 +4,21 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"github.com/nwverse/persona/server/internal/agentexec/modelpool"
 	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/node/agentexec"
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/proto"
 )
-
-func TestCurrentModesPrefersNewer(t *testing.T) {
-	n := &Node{modes: map[string]sessionModes{}}
-	old := time.Now().Add(-time.Minute)
-	m := quickMeta{mode: "default", modeAt: old, effort: "high", effortAt: old}
-	if mode, effort := n.currentModes("s", m); mode != "default" || effort != "high" {
-		t.Fatalf("transcript only: %s %s", mode, effort)
-	}
-	n.noteModes("s", "plan", "") // set from the app after the transcript's last word
-	if mode, effort := n.currentModes("s", m); mode != "plan" || effort != "high" {
-		t.Fatalf("app wins: %s %s", mode, effort)
-	}
-	m.mode, m.modeAt = "auto", time.Now().Add(time.Second) // then the terminal changed it again
-	if mode, _ := n.currentModes("s", m); mode != "auto" {
-		t.Fatalf("newer transcript wins: %s", mode)
-	}
-}
-
-// Claude Code 2.1.206's /effort is a slider (←/→, Enter), not the list with "for this session only".
-
-// effortSlider330 is Claude Code 2.1.330's /effort slider with `footer` as its key hints.
-func effortSlider330(footer string) string {
-	return "❯ /effort\n\n  Effort\n  ──────────▲\n  low     medium     high     xhigh      max     ultracode\n  " + effortPickerDefault +
-		"\n\n" + footer + "\n"
-}
-
-// tuiSetEffort confirms with "s" where 2.1.330's slider offers it (Enter would save the level as the default for new
-// sessions, #13534), and with Enter on the 2.1.2xx slider.
-func TestTuiSetEffortConfirmsForThisSession(t *testing.T) {
-	empty := screenFixture(t, "claude-2.1.312-empty-162.ansi")
-	done := "❯ /effort\n  ⎿  Set effort level to medium (this session only)\n\n❯ \n"
-	for name, c := range map[string]struct{ footer, confirm string }{
-		"2.1.330 with s": {"  ←/→ to adjust · s to use this session only · Enter to save · Esc to cancel", "s"},
-		"2.1.330 Enter":  {"  ←/→ to adjust · Enter to use this session only · Esc to cancel", "enter"},
-		"2.1.2xx":        {"  ←/→ to adjust · Enter to confirm · Esc to cancel", "enter"},
-	} {
-		picker := effortSlider330(c.footer)
-		// The empty prompt; /effort and Enter open the picker; the level's keys leave it open; the confirm closes it.
-		f := &fakePane{screens: []string{empty, picker, picker, done}}
-		n := &Node{hosts: herdrHosts(f.serve(t))}
-		if err := n.tuiSetEffort(context.Background(), "w1:p1", "medium"); err != nil {
-			t.Fatalf("%s: %v", name, err)
-		}
-		if len(f.keys) != 3 || !slices.Equal(f.keys[0], []string{"enter"}) || !slices.Equal(f.keys[1], modelpool.EffortPickerKeys("medium")) ||
-			!slices.Equal(f.keys[2], []string{c.confirm}) {
-			t.Fatalf("%s: keys %v, want the confirm %q", name, f.keys, c.confirm)
-		}
-	}
-}
-
-func TestTuiPickDefaultEffort(t *testing.T) {
-	picker := func(marker int) string {
-		hint := "~1.5x the estimated cost of medium (the default)"
-		if marker == 1 {
-			hint = effortPickerDefault
-		}
-		return "  Effort\n  " + strings.Repeat("─", marker*10) + "▲\n  low     medium     high     xhigh      max\n  " + hint +
-			"\n  ←/→ to adjust · Enter to confirm · s for this session only · Esc to cancel"
-	}
-	// Opened on xhigh; lefts land on low, one right reaches medium, the model's default.
-	f := &fakePane{screens: []string{picker(3), picker(0), picker(1), picker(2)}}
-	n := &Node{hosts: herdrHosts(f.serve(t))}
-	if err := modelpool.PickDefaultEffort(context.Background(), modesPaneDriver{n}, "w1:p1"); err != nil {
-		t.Fatal(err)
-	}
-	if len(f.keys) != 2 || len(f.keys[0]) != 6 || f.keys[0][0] != "left" || !slices.Equal(f.keys[1], []string{"right"}) {
-		t.Fatalf("keys %v", f.keys)
-	}
-	// No slot marked as the default (an organization's setting): give up instead of guessing.
-	f = &fakePane{screens: []string{picker(0), picker(0), picker(2), picker(2), picker(2), picker(2)}}
-	n = &Node{hosts: herdrHosts(f.serve(t))}
-	if err := modelpool.PickDefaultEffort(context.Background(), modesPaneDriver{n}, "w1:p1"); err == nil {
-		t.Fatal("no default found but no error")
-	}
-}
 
 func TestTuiSetEffortReturnsDeliveryRefusalOnHerdrCore(t *testing.T) {
 	n, hc := hcSession(t)
@@ -260,8 +186,9 @@ func TestSyncAssistantModesAuto(t *testing.T) {
 	n := &Node{modes: map[string]sessionModes{}, paths: map[string]string{"s": path},
 		metas: map[string]quickMeta{path: {size: st.Size(), mtime: st.ModTime()}}} // no reply yet
 	out := &nopWriteCloser{}
-	p := &assistantProc{id: "s"}
-	p.stdin = &ackControlWriter{WriteCloser: out, p: p}
+	in := &ackControlWriter{WriteCloser: out}
+	p := testProc(agentexec.ProcessStart{ID: "s", Stdin: in})
+	in.p = p
 	sent := func() []any {
 		var got []any
 		for _, l := range strings.Split(strings.TrimSpace(out.String()), "\n") {
@@ -327,11 +254,12 @@ func (s *lineSink) String() string {
 }
 
 // fakeAssistant puts a running Claude process (no real one) in the node's table.
-func fakeAssistant(n *Node, id, startMode string) (*assistantProc, *lineSink) {
+func fakeAssistant(n *Node, id, startMode string, started ...func(*procNow)) (*nodeassistant.Process, *lineSink) {
 	sink := &lineSink{}
-	p := &assistantProc{id: id, agent: "claude", launcher: "claude", cmd: &exec.Cmd{}, stdin: sink, exited: make(chan struct{}),
-		ready: make(chan struct{}), mode: startMode, canBypass: startMode == proto.ModeBypass}
-	p.stdin = &ackControlWriter{WriteCloser: sink, p: p}
+	in := &ackControlWriter{WriteCloser: sink}
+	p := procNow{ProcessStart: agentexec.ProcessStart{ID: agentexec.SessionID(id), Agent: "claude", Launcher: "claude", Cmd: &exec.Cmd{}, Stdin: in, Mode: startMode, CanBypass: startMode == proto.ModeBypass}}.proc(started...)
+	p.WatchedOn(nil, nil, false)
+	in.p = p
 	n.mu.Lock()
 	n.processes.Register(id, "", p)
 	n.mu.Unlock()
@@ -386,9 +314,7 @@ func TestSetModesBypassOnAssistant(t *testing.T) {
 	}
 
 	// Busy: kept, and nothing sent for bypassPermissions.
-	p.mu.Lock()
-	p.busy = true
-	p.mu.Unlock()
+	p.HoldTurn()
 	before := sink.String()
 	if err := n.setModes(context.Background(), id, proto.ModeBypass, ""); err != nil {
 		t.Fatal(err)
@@ -399,7 +325,7 @@ func TestSetModesBypassOnAssistant(t *testing.T) {
 	if !kept || sink.String() != before {
 		t.Fatalf("busy process: kept %v, sent %q", kept, strings.TrimPrefix(sink.String(), before))
 	}
-	if !p.needsRestartFor(proto.ModeBypass) {
+	if !p.NeedsRestartFor(proto.ModeBypass) {
 		t.Fatal("the switch should wait for a new process")
 	}
 	if mode, _ := n.modesOf(id); mode != proto.ModeBypass {
@@ -408,9 +334,7 @@ func TestSetModesBypassOnAssistant(t *testing.T) {
 
 	// Idle: the process ends; the next message starts one with --permission-mode bypassPermissions (spawnClaude reads
 	// modesOf).
-	p.mu.Lock()
-	p.busy = false
-	p.mu.Unlock()
+	p.ReleaseTurn()
 	if err := n.setModes(context.Background(), id, proto.ModeBypass, ""); err != nil {
 		t.Fatal(err)
 	}
@@ -432,7 +356,7 @@ func TestSetModesBypassOnAssistant(t *testing.T) {
 	if err := n.setModes(context.Background(), id, proto.ModeBypass, ""); err != nil {
 		t.Fatal(err)
 	}
-	if got := strings.Count(sink2.String(), "set_permission_mode"); got != 2 || q.needsRestartFor(proto.ModeBypass) {
+	if got := strings.Count(sink2.String(), "set_permission_mode"); got != 2 || q.NeedsRestartFor(proto.ModeBypass) {
 		t.Fatalf("started in bypass: %d control requests %q", got, sink2.String())
 	}
 }
@@ -440,7 +364,8 @@ func TestSetModesBypassOnAssistant(t *testing.T) {
 // ackControlWriter makes in-memory assistant fakes acknowledge the settings they accept.
 type ackControlWriter struct {
 	io.WriteCloser
-	p *assistantProc
+	p      *nodeassistant.Process
+	silent atomic.Bool // control requests get no answer
 }
 
 func (w *ackControlWriter) Write(b []byte) (int, error) {
@@ -449,8 +374,8 @@ func (w *ackControlWriter) Write(b []byte) (int, error) {
 		Type      string `json:"type"`
 		RequestID string `json:"request_id"`
 	}
-	if err == nil && json.Unmarshal(b, &request) == nil && request.Type == "control_request" {
-		w.p.controlResponse(assistantControlResponse{RequestID: request.RequestID, Subtype: "success"})
+	if err == nil && json.Unmarshal(b, &request) == nil && request.Type == "control_request" && !w.silent.Load() {
+		w.p.ControlResponse(agentexec.ControlResponse{RequestID: agentexec.ControlRequestID(request.RequestID), Subtype: "success"})
 	}
 	return n, err
 }
@@ -463,39 +388,40 @@ func TestSetModesRestartGuardsActiveAndReplacedProcess(t *testing.T) {
 
 	activeCases := []struct {
 		name string
-		set  func(n *Node, p *assistantProc) func()
+		set  func(n *Node, p *nodeassistant.Process) func()
 	}{
-		{name: "idle compaction", set: func(_ *Node, p *assistantProc) func() {
-			p.compacting = true
+		{name: "idle compaction", set: func(_ *Node, p *nodeassistant.Process) func() {
+			beginsIdleCompaction(t, p)
 			return func() {}
 		}},
-		{name: "manual compaction", set: func(_ *Node, p *assistantProc) func() {
-			p.manual = true
+		{name: "manual compaction", set: func(_ *Node, p *nodeassistant.Process) func() {
+			p.CompactionAsked("", time.Now())
 			return func() {}
 		}},
-		{name: "queued input", set: func(_ *Node, p *assistantProc) func() {
-			p.written = []assistantInput{{at: time.Now(), queued: true}}
+		{name: "queued input", set: func(_ *Node, p *nodeassistant.Process) func() {
+			holdsInput(t, p, true, agentexec.ProcessInput{})
 			return func() {}
 		}},
-		{name: "unacknowledged input", set: func(_ *Node, p *assistantProc) func() {
-			p.lifecycle = true
-			p.written = []assistantInput{{at: time.Now()}}
+		{name: "unacknowledged input", set: func(_ *Node, p *nodeassistant.Process) func() {
+			holdsInput(t, p, false, agentexec.ProcessInput{})
 			return func() {}
 		}},
-		{name: "pending control", set: func(_ *Node, p *assistantProc) func() {
-			p.controls = map[string]chan assistantControlResponse{"req-1": make(chan assistantControlResponse, 1)}
-			return func() {}
+		{name: "pending control", set: func(_ *Node, p *nodeassistant.Process) func() {
+			in := nowOf(p).Stdin.(*ackControlWriter)
+			in.silent.Store(true)
+			defer in.silent.Store(false) // only this one stays unanswered
+			return pendingControl(t, p)
 		}},
-		{name: "active recovery", set: func(n *Node, p *assistantProc) func() {
+		{name: "active recovery", set: func(n *Node, p *nodeassistant.Process) func() {
 			n.mu.Lock()
 			n.recoveryReg().Replace(map[string]*assistantTurnRecovery{id: {proc: p}})
 			n.mu.Unlock()
 			return func() {}
 		}},
-		{name: "active hook flight", set: func(n *Node, _ *assistantProc) func() {
+		{name: "active hook flight", set: func(n *Node, _ *nodeassistant.Process) func() {
 			return n.hookFlights.enter(id)
 		}},
-		{name: "assistantLife held", set: func(n *Node, _ *assistantProc) func() {
+		{name: "assistantLife held", set: func(n *Node, _ *nodeassistant.Process) func() {
 			return n.assistantExec().Life().Take(id)
 		}},
 	}
@@ -529,9 +455,7 @@ func TestSetModesRestartGuardsActiveAndReplacedProcess(t *testing.T) {
 			n := assistantNode(t)
 			n.modes = map[string]sessionModes{}
 			n.state.put(id, sessionState{Launcher: "claude", Cwd: identity.AssistantDir(n.home)})
-			p, sink := fakeAssistant(n, id, proto.ModeBypass)
-			p.tui = true
-			p.effort = "low"
+			p, sink := fakeAssistant(n, id, proto.ModeBypass, func(v *procNow) { v.TUI = true; v.Effort = "low" })
 			cleanup := tc.set(n, p)
 			defer cleanup()
 
@@ -594,9 +518,7 @@ func TestSetModesRestartGuardsActiveAndReplacedProcess(t *testing.T) {
 		n := assistantNode(t)
 		n.modes = map[string]sessionModes{}
 		n.state.put(id, sessionState{Launcher: "claude", Cwd: identity.AssistantDir(n.home)})
-		oldProc, oldSink := fakeAssistant(n, id, proto.ModeBypass)
-		oldProc.tui = true
-		oldProc.effort = "low"
+		oldProc, oldSink := fakeAssistant(n, id, proto.ModeBypass, func(v *procNow) { v.TUI = true; v.Effort = "low" })
 		replacement, replSink := fakeAssistant(n, id, proto.ModeBypass)
 		n.mu.Lock()
 		n.processes.Register(id, "", oldProc)

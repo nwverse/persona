@@ -33,11 +33,11 @@ type SessionTurnOutcome struct {
 
 // SessionTurnOutcomeOf keeps the raw turn status before fleet bookkeeping can mark a reconnecting row unknown.
 func SessionTurnOutcomeOf(sess *proto.Session) SessionTurnOutcome {
-	if sess.Launcher == "" || (sess.Status != proto.StatusDone && sess.Status != proto.StatusIdle) {
+	if sess == nil || sess.Launcher == "" || (sess.Status != proto.StatusDone && sess.Status != proto.StatusIdle) {
 		return SessionTurnOutcome{}
 	}
 	return SessionTurnOutcome{
-		status: sess.Status, launcher: sess.Launcher, model: sess.Model, scope: sess.QuotaScope(),
+		status: sess.Status, launcher: sess.Launcher, model: sessionObservedModel(sess), scope: sess.QuotaScope(),
 		lastText: sess.LastText, errorText: sess.TurnError, errorKind: sess.TurnErrorKind, errorCode: sess.TurnErrorCode,
 		updatedAt: sess.UpdatedAt.UTC(), resumes: sess.TurnErrorResumes, hasReset: sess.TurnErrorResetsAt != nil,
 	}
@@ -70,10 +70,37 @@ func (c *Component) ChannelPaceKey(ctx context.Context, machine, launcher, scope
 		return assistantwire.ChannelPaceKey{}
 	}
 	if c.host != nil && launcher != "" {
-		if pool, ok := c.GatewayPoolFor(ctx, machine, launcher); ok && pool.Valid() {
+		pool, ok := c.host.GatewayPool(ctx, launcher)
+		var (
+			view        managedLaunchersView
+			haveView    bool
+			zshrc       zshrcLookupCache
+			baseURL     string
+			endpoint    string
+			haveBaseURL bool
+		)
+		loadView := func() managedLaunchersView {
+			if !haveView {
+				view, _ = c.managedLaunchersView(ctx)
+				haveView = true
+			}
+			return view
+		}
+		if !ok {
+			v := loadView()
+			baseURL, endpoint = c.launcherBaseURLWith(ctx, v, &zshrc, machine, launcher)
+			if baseURL != "" && !proto.AnthropicAPI(baseURL) && endpoint == "" {
+				endpoint = NormalGatewayEndpoint(baseURL)
+			}
+			haveBaseURL = true
+			pool, ok = c.gatewayPoolForBaseURL(ctx, v, &zshrc, machine, baseURL, endpoint)
+		}
+		if ok && pool.Valid() {
 			provider := strings.ToLower(strings.TrimSpace(pool.Provider))
 			if provider == "" || provider == "auto" {
-				if p := strings.ToLower(strings.TrimSpace(c.LauncherProvider(ctx, machine, launcher))); p != "" {
+				if r, rok := c.LauncherHealth(ctx, machine, launcher); rok && strings.TrimSpace(r.Agent) != "" {
+					provider = strings.ToLower(strings.TrimSpace(r.Agent))
+				} else if p := strings.ToLower(strings.TrimSpace(c.launcherProviderWith(ctx, loadView(), &zshrc, machine, launcher))); p != "" {
 					provider = p
 				} else {
 					provider = "auto"
@@ -84,18 +111,23 @@ func (c *Component) ChannelPaceKey(ctx context.Context, machine, launcher, scope
 				Model:   normModel,
 			}
 		}
-		for _, l := range c.StoredLaunchers(ctx) {
-			if l.Name == launcher && strings.TrimSpace(l.Channel) != "" {
-				return assistantwire.ChannelPaceKey{
-					Channel: "channel:" + strings.ToLower(strings.TrimSpace(l.Channel)),
-					Model:   normModel,
-				}
+		v := loadView()
+		if ch := v.findChannel(launcher); ch != "" {
+			return assistantwire.ChannelPaceKey{
+				Channel: "channel:" + strings.ToLower(ch),
+				Model:   normModel,
 			}
 		}
-		if baseURL := c.launcherBaseURL(ctx, machine, launcher); baseURL != "" && !proto.AnthropicAPI(baseURL) {
-			if ep := NormalGatewayEndpoint(baseURL); ep != "" {
+		if !haveBaseURL {
+			baseURL, endpoint = c.launcherBaseURLWith(ctx, v, &zshrc, machine, launcher)
+		}
+		if baseURL != "" && !proto.AnthropicAPI(baseURL) {
+			if endpoint == "" {
+				endpoint = NormalGatewayEndpoint(baseURL)
+			}
+			if endpoint != "" {
 				return assistantwire.ChannelPaceKey{
-					Channel: "endpoint:" + ep,
+					Channel: "endpoint:" + endpoint,
 					Model:   normModel,
 				}
 			}
@@ -113,7 +145,7 @@ func (c *Component) ChannelPaceKey(ctx context.Context, machine, launcher, scope
 	}
 }
 
-// ObserveSessionTurn updates short-lived per-model HTTP 503 capacity cooldowns and shared
+// ObserveSessionTurn updates short-lived per-model capacity/upstream cooldowns and shared
 // channel HTTP 429 pacing/cooldown state from stopped session rows, and advances recovery
 // after clean completed replies without mutating hard launcher health.
 func (c *Component) ObserveSessionTurn(ctx context.Context, machine string, sess proto.Session, errText string, cfg assistantwire.TriageConfig, now time.Time) {
@@ -126,19 +158,39 @@ func (c *Component) ObserveSessionTurn(ctx context.Context, machine string, sess
 	if now.IsZero() {
 		now = time.Now()
 	}
-	key := c.ChannelPaceKey(ctx, machine, sess.Launcher, sess.QuotaScope(), sess.Model)
+	observedModel := sessionObservedModel(&sess)
 	if errText == "" && sess.LastText != "" {
-		if sess.Model != "" {
-			c.ClearModelCapacityCooldown(ctx, machine, sess.Launcher, sess.QuotaScope(), sess.Model, sess.UpdatedAt)
+		successAt := sess.UpdatedAt
+		if successAt.IsZero() {
+			successAt = now
 		}
+		if observedModel != "" {
+			c.ClearModelCapacityCooldown(ctx, machine, sess.Launcher, sess.QuotaScope(), observedModel, successAt)
+		}
+		if sess.RequestedModel != nil {
+			if reqModel := cleanObservedModel(*sess.RequestedModel); reqModel != "" && reqModel != observedModel {
+				c.ClearModelCapacityCooldown(ctx, machine, sess.Launcher, sess.QuotaScope(), reqModel, successAt)
+			}
+		}
+		paceModel := cmp.Or(observedModel, sess.Model)
+		key := c.ChannelPaceKey(ctx, machine, sess.Launcher, sess.QuotaScope(), paceModel)
 		c.ratePace.RecordSuccess(key, sess.UpdatedAt, cfg.Channel429, now)
+		c.purposeHealth.RecordObservedProviderSuccess(LauncherProvider(sess.Launcher), paceModel, successAt, c.hostLogf())
+		if sess.RequestedModel != nil {
+			if reqModel := strings.TrimSpace(*sess.RequestedModel); reqModel != "" && !launcherModelMatches(reqModel, paceModel) {
+				c.purposeHealth.RecordObservedProviderSuccess(LauncherProvider(sess.Launcher), reqModel, successAt, c.hostLogf())
+			}
+		}
 		return
 	}
-	if errText != "" && sess.Model != "" && IsCapacityUnavailableSession(sess, errText) {
-		c.RecordModelCapacityCooldownAt(ctx, machine, sess.Launcher, sess.QuotaScope(), sess.Model, sess.SessionID, errText, sess.UpdatedAt, now)
-		return
+	if observedModel != "" {
+		if kind, detail, ok := shortCooldownSessionFailure(sess, errText); ok {
+			c.recordModelCapacityCooldownAtWithKind(ctx, machine, sess.Launcher, sess.QuotaScope(), observedModel, sess.SessionID, kind, detail, sess.UpdatedAt, now)
+			return
+		}
 	}
 	if TransientRateLimited(sess) {
+		key := c.ChannelPaceKey(ctx, machine, sess.Launcher, sess.QuotaScope(), cmp.Or(observedModel, sess.Model))
 		hint := transcript.ProviderRetryAfter(cmp.Or(errText, sess.TurnError), now)
 		c.ratePace.RecordRateLimit(key, sess.SessionID, sess.UpdatedAt, hint, cfg.Channel429, now)
 	}
@@ -171,7 +223,7 @@ func (c *Component) TransientWakeDelay(
 	if !TransientRateLimited(sess) {
 		return after
 	}
-	key := c.ChannelPaceKey(ctx, machine, sess.Launcher, sess.QuotaScope(), sess.Model)
+	key := c.ChannelPaceKey(ctx, machine, sess.Launcher, sess.QuotaScope(), cmp.Or(sessionObservedModel(&sess), sess.Model))
 	c.ratePace.RecordRateLimit(key, sess.SessionID, sess.UpdatedAt, retryAfter, cfg.Channel429, now)
 	if until, cooling := c.ratePace.CooldownUntil(key, cfg.Channel429, now); cooling {
 		if wait := until.Sub(now); wait > after {
@@ -199,7 +251,7 @@ func (c *Component) AcquireWorkerWake(
 			Reason: assistantwire.ChannelPaceReasonOK,
 		}
 	}
-	key := c.ChannelPaceKey(ctx, machine, sess.Launcher, sess.QuotaScope(), sess.Model)
+	key := c.ChannelPaceKey(ctx, machine, sess.Launcher, sess.QuotaScope(), cmp.Or(sessionObservedModel(&sess), sess.Model))
 	return c.ratePace.Acquire(key, cfg.Channel429, now)
 }
 
@@ -209,7 +261,7 @@ func (c *Component) ReleaseChannelProbe(ctx context.Context, machine string, ses
 	if token == 0 {
 		return
 	}
-	key := c.ChannelPaceKey(ctx, machine, sess.Launcher, sess.QuotaScope(), sess.Model)
+	key := c.ChannelPaceKey(ctx, machine, sess.Launcher, sess.QuotaScope(), cmp.Or(sessionObservedModel(&sess), sess.Model))
 	c.ratePace.ReleaseProbe(key, token)
 }
 

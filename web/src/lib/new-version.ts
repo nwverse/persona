@@ -6,7 +6,7 @@
 // own version (hello `server_version`, /api/v1/health) unchanged.
 //
 // When a new build is found, the page asks the service worker to cache its shell and startup files. The page reloads
-// by itself once preparation finishes or 20 seconds pass, and when nothing would be lost. The page must be idle
+// after continuous list readiness and a staggered tab reservation. The page must be idle
 // (no key or pointer for a while, or hidden), with no draft or open dialog or menu. A busy page shows a toast right
 // away and keeps looking for a quiet moment. Its Reload button skips the preparation wait.
 //
@@ -16,8 +16,13 @@
 // and the page is quiet.
 import { BASE } from "./base";
 import { clientCompatRefusal, onClientCompatRefusal, type ClientCompatRefusal } from "./api";
-import { reloadClearingShell } from "./chunk-recovery";
+import { recordReloadReason } from "./reload-reasons";
+import { trackReloads, reloadClearingShell, setBuildWaiting } from "./chunk-recovery";
+import { readinessGate } from "./restart-readiness";
+import { reloadHeld } from "./reload-holds";
 import { onHello } from "./store";
+
+export { holdReload, reloadHeld } from "./reload-holds";
 
 /** How long the page has to be left alone before it reloads by itself. */
 export const QUIET_MS = 60_000;
@@ -25,6 +30,8 @@ export const QUIET_MS = 60_000;
 export const CHECK_EVERY_MS = 5 * 60_000;
 /** A check asked for within this long of the last one is skipped (focus flapping, several reconnects). */
 export const CHECK_GAP_MS = 20_000;
+/** A stalled shell read must not hold up other work after reconnecting. */
+export const SHELL_CHECK_MAX_MS = 4_000;
 /** While a new build waits for a quiet moment, how often the page looks again. */
 export const WAIT_TICK_MS = 15_000;
 /** How long automatic reload waits for the worker to prepare the new shell. */
@@ -146,22 +153,6 @@ export function quietMs(): number {
   return Date.now() - lastInput;
 }
 
-const holds = new Map<symbol, () => string>();
-
-/** Holds this page's own reloads (a new build's, a language another tab picked) while something live would be lost,
- *  `why` saying so in the update's toast; returns the release. The newest hold's words are shown. */
-export function holdReload(why: () => string): () => void {
-  const key = Symbol("hold");
-  holds.set(key, why);
-  return () => void holds.delete(key);
-}
-
-/** The newest hold's words, none without a hold. */
-export function reloadHeld(): string | undefined {
-  const last = [...holds.values()].at(-1);
-  return last?.();
-}
-
 /** This page's calm now: whether it may reload itself (mayReload) for a new build or a language another tab picked
  *  (lib/language-sync.ts). */
 export function pageCalm(): Calm {
@@ -171,75 +162,108 @@ export function pageCalm(): Calm {
 /** What the checker needs from the world; tests swap it. */
 export interface NewVersionDeps {
   running: () => string | null;
-  fetchShell: () => Promise<string>;
+  fetchShell: (signal: AbortSignal) => Promise<string>;
   prepare?: () => Promise<unknown>;
   calm: () => Calm;
   reload: () => void;
   /** Says a new build waits, with the reload at hand; `held`: what holds it (holdReload), in the holder's words. */
   notify: (reloadNow: () => void, held?: string) => void;
   now: () => number;
+  gate?: (calm: Calm, reload: () => void, version: number) => void;
 }
 
-/** One page's checker: `check` asks for the shell, `tick` reloads once preparation is done and the page is calm. */
+/** Only an uninterrupted series of checks for the same shell may release its automatic reload. */
 export function newVersionChecker(deps: NewVersionDeps) {
   let last = -Infinity;
+  const checks = new Set<Promise<void>>();
   // the shell of this page's own build as the hub first served it: what a later shell is compared with in full
   let baseline = "";
-  let waiting = false;
-  let prepared = !deps.prepare;
+  let target = "";
+  let version = 0;
+  let request = 0;
+  let checking = false;
+  let prepared = false;
   let told = false;
   let gone = false;
-  const reloadNow = () => {
+  const reloadNow = (manual = false) => {
     if (gone) return;
     gone = true;
-    deps.reload();
+    const reload = () => {
+      setBuildWaiting(false);
+      deps.reload();
+    };
+    // The button bypasses preparation, so the worker may still have the previous build.
+    if (manual) reloadClearingShell(reload, "new-build-ready");
+    else reload();
   };
   const tick = () => {
-    if (!waiting || gone) return;
+    if (!target || target === "unavailable" || gone || checking || clientCompatRefusal()) return;
     const calm = deps.calm();
-    if (mayReload(calm)) {
-      if (prepared) reloadNow();
+    if (!told && (deps.gate || !mayReload(calm))) {
+      told = true;
+      deps.notify(() => reloadNow(true), calm.held);
+    }
+    if (!prepared || gone) return;
+    if (!deps.gate) {
+      if (mayReload(calm)) reloadNow();
       return;
     }
-    if (!told) {
-      told = true;
-      deps.notify(reloadNow, calm.held);
-    }
+    const attempt = request;
+    deps.gate(calm, () => {
+      const current = deps.calm();
+      if (!clientCompatRefusal() && attempt === request && current.hidden === calm.hidden && mayReload(current)) reloadNow();
+    }, version);
   };
-  const startWaiting = () => {
-    if (waiting) return;
-    waiting = true;
+  const select = (print: string) => {
+    if (target === print) return;
+    target = print;
+    const generation = ++version;
+    setBuildWaiting(!!target);
     const { prepare } = deps;
-    if (!prepare) return;
+    prepared = !prepare;
+    if (!prepare || !target || target === "unavailable") return;
     const finish = () => {
-      if (prepared) return;
-      prepared = true;
       clearTimeout(timer);
+      if (generation !== version || prepared) return;
+      prepared = true;
       tick();
     };
     const timer = setTimeout(finish, PREPARE_MAX_MS);
     void Promise.resolve().then(prepare).then(finish, finish);
   };
-  const check = async (force = false) => {
-    const now = deps.now();
-    if (waiting || gone || (!force && now - last < CHECK_GAP_MS)) return tick();
-    last = now;
-    let html: string;
-    try {
-      html = await deps.fetchShell();
-    } catch {
-      return; // the hub out of reach: the next check asks again
-    }
+  async function checkShell() {
+    const attempt = ++request;
+    checking = true;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), SHELL_CHECK_MAX_MS);
+    const html = await deps.fetchShell(controller.signal).catch(() => "").finally(() => clearTimeout(timer));
+    if (attempt !== request || gone) return; // only the latest check decides
+    checking = false;
     const entry = shellEntry(html);
     const print = shellFingerprint(html);
-    if (isNewBuild(deps.running(), entry)) startWaiting();
-    else if (entry && entry === deps.running()) {
-      if (!baseline) baseline = print;
-      else if (print !== baseline) startWaiting();
+    if (!print) {
+      // Keep the notice and chunk protection, but invalidate preparation and all prior probe successes.
+      if (target) select("unavailable");
+      return;
     }
+    if (entry === deps.running() && !baseline) baseline = print;
+    select(isNewBuild(deps.running(), entry) || (baseline && print !== baseline) ? print : "");
     tick();
-  };
-  return { check, tick, waiting: () => waiting };
+  }
+  async function check(force = false) {
+    const now = deps.now();
+    if (gone || (target && !deps.gate) || (!force && now - last < CHECK_GAP_MS)) return tick();
+    last = now;
+    const result = checkShell();
+    checks.add(result);
+    try {
+      await result;
+    } finally {
+      checks.delete(result);
+    }
+  }
+  // still waiting once the reload has started: the page about to go must not open the release notes (webReloadPending)
+  return { check, tick, waiting: () => !!target, whenChecked: () => checks.size ? Promise.allSettled(checks) : undefined };
 }
 
 /** The entry script this page runs. */
@@ -278,33 +302,46 @@ export async function prepareShell(): Promise<void> {
   }
 }
 
+let webVersion: ReturnType<typeof newVersionChecker> | undefined;
+let compatReload: ReturnType<typeof appTooOldCoordinator> | undefined;
+
+/** The shell reads already in flight, including the one started by this hello. */
+export function pendingShellCheck() {
+  return webVersion?.whenChecked();
+}
+
+/** True while this page owes a Web build or compatibility refresh. */
+export function webReloadPending(): boolean {
+  return webVersion?.waiting() === true || compatReload?.pending() === true;
+}
+
 function begin(notify: (reloadNow: () => void, held?: string) => void) {
   if (!import.meta.env.PROD || typeof document === "undefined") return;
   const running = runningEntry(document);
   if (!running) return;
+  trackReloads(recordReloadReason);
   quietMs(); // the page's quiet counts from here
   const checker = newVersionChecker({
     running: () => running,
-    fetchShell: async () => {
-      const r = await fetch(`${BASE}/`, { cache: "no-store", credentials: "same-origin", headers: { Accept: "text/html" } });
+    fetchShell: async (signal) => {
+      const r = await fetch(`${BASE}/`, { cache: "no-store", credentials: "same-origin", headers: { Accept: "text/html" }, signal });
       if (!r.ok || r.redirected) throw new Error(String(r.status));
       return r.text();
     },
     prepare: prepareShell,
+    gate: readinessGate,
     calm: pageCalm,
     reload: () => {
-      // Give the browser up to three seconds to check for a newer service worker before navigating.
-      const sw = navigator.serviceWorker;
-      const update = sw ? sw.getRegistration().then((reg) => reg?.update()).catch(() => {}) : Promise.resolve();
-      void Promise.race([update, new Promise((r) => setTimeout(r, 3000))]).then(() => location.reload());
+      recordReloadReason("new-build-ready", `entry=${running}`);
+      location.reload();
     },
     notify,
     now: () => Date.now(),
   });
-  document.addEventListener("visibilitychange", () => void (document.visibilityState === "hidden" ? checker.tick() : checker.check()));
+  document.addEventListener("visibilitychange", () => void checker.check(checker.waiting()));
   addEventListener("online", () => void checker.check());
   setInterval(() => void checker.check(), CHECK_EVERY_MS);
-  setInterval(() => checker.waiting() && checker.tick(), WAIT_TICK_MS);
+  setInterval(() => checker.waiting() && void checker.check(true), WAIT_TICK_MS);
   // at once too: a hello that came before this module loaded would otherwise leave the first check to the interval
   void checker.check(true);
   return checker;
@@ -313,6 +350,7 @@ function begin(notify: (reloadNow: () => void, held?: string) => void) {
 /** From main.tsx: starts checking in a built page (never under Vite's dev server, whose modules aren't a build). */
 export function startNewVersion(notify: (reloadNow: () => void, held?: string) => void) {
   const checker = begin(notify);
+  webVersion = checker;
   // a hub that came back (a restart, a deploy) is asked at once
   if (checker) onHello(() => void checker.check(true));
 }
@@ -362,12 +400,13 @@ export function appTooOldCoordinator(deps: AppTooOldDeps) {
       deps.notify(reloadNow, { draftSaved: calm.draft && deps.draftSaved(), held: calm.held });
     }
   };
+  const pending = () => active || told || gone;
   const trigger = () => {
-    if (active || told || gone) return;
+    if (pending()) return;
     active = true;
     tick();
   };
-  return { trigger, tick, active: () => active };
+  return { trigger, tick, active: () => active, pending };
 }
 
 /** Watches runtime compatibility refusals (WS or HTTP 409 app_too_old / hub_too_old) in both dev and prod builds. */
@@ -377,13 +416,14 @@ export function startCompatGuard(handlers: {
 }): () => void {
   if (typeof document === "undefined") return () => {};
   quietMs();
-  const reload = () => reloadClearingShell();
+  const reload = () => reloadClearingShell(undefined, "app-too-old");
   const coordinator = appTooOldCoordinator({
     calm: pageCalm,
     draftSaved: () => hasVerifiedSavedDraft(document),
     reload,
     notify: handlers.onAppTooOld,
   });
+  compatReload = coordinator;
   let toldHubTooOld = false;
   const handle = (refusal: ClientCompatRefusal) => {
     if (refusal.code === "app_too_old") {
@@ -404,6 +444,7 @@ export function startCompatGuard(handlers: {
   const current = clientCompatRefusal();
   if (current) handle(current);
   return () => {
+    if (compatReload === coordinator) compatReload = undefined;
     off();
     document.removeEventListener("visibilitychange", onVisibility);
     clearInterval(interval);

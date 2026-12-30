@@ -459,8 +459,15 @@ test('missing setting acknowledgements cannot inherit the requested model and ef
   const f = await fixture(t)
   f.acp.config = () => ({ models: { availableModels: CATALOG } })
   await assert.rejects(f.start(), /did not apply the selected model/)
-  assert.equal(f.runtime.sessions.get(ID).model, '')
-  assert.equal(f.runtime.sessions.get(ID).effort, '')
+  assert.equal(f.runtime.sessions.has(ID), false)
+
+  const f2 = await fixture(t)
+  await f2.start()
+  f2.acp.config = () => ({ models: { availableModels: CATALOG } })
+  await assert.rejects(f2.node.peer.call('session.modes', { session_id: ID, model: 'other-model' }), /did not apply the selected model/)
+  assert.equal(f2.runtime.sessions.get(ID).model, 'fast-model')
+  await assert.rejects(f2.node.peer.call('session.modes', { session_id: ID, effort: 'low' }), /did not apply the selected reasoning effort/)
+  assert.equal(f2.runtime.sessions.get(ID).effort, 'xhigh')
 })
 
 test('manual check runs an isolated acknowledged model with no tools, and removes only its native record', async (t) => {
@@ -1402,4 +1409,649 @@ test('listHistory preserves fresher live updated_at over stale disk active_at an
   const rowB = recent.rows[1]
   assert.equal(rowB.active_at, fiveMinAgo)
   assert.equal(rowB.updated_at, fiveMinAgo, 'fresher disk summary timestamp must also advance merged updated_at')
+})
+
+test('stop() aborts active turns, drops queued turns, and drains metadata writes without persisting synthetic failures', async (t) => {
+  const f = await fixture(t)
+  // Mirror real GrokAcp.stop(), which rejects pending RPCs and subsequent calls with a stop error.
+  let acpStopped = false
+  const origReady = f.acp.ready.bind(f.acp)
+  const origCall = f.acp.call.bind(f.acp)
+  f.acp.ready = async () => {
+    if (acpStopped) throw new Error('Grok runtime is stopped')
+    return origReady()
+  }
+  f.acp.call = async (method, params, timeout) => {
+    if (acpStopped) throw new Error('Grok runtime is stopped')
+    return origCall(method, params, timeout)
+  }
+  f.acp.stop = async () => {
+    acpStopped = true
+    for (const p of f.acp.prompts.splice(0)) p.reject(new Error('Grok runtime stopped'))
+  }
+
+  await f.start()
+  await f.send('Active turn')
+  await until('active prompt dispatched', () => f.acp.prompts.length === 1)
+  const queued = await f.send('Queued turn')
+  assert.equal(queued.queued, true)
+
+  await f.runtime.stop()
+
+  const s = f.runtime.sessions.get(ID)
+  assert.equal(s.running, false)
+  assert.equal(s.queued, 0)
+  assert.equal(s.failure, null, 'stopping cleanly must not record a synthetic failure on the active turn')
+  assert.equal(f.acp.calls.filter((c) => c.method === 'session/prompt').length, 1, 'queued turns must not start after stop()')
+  const dir = join(f.home, '.grok', 'sessions', encodeURIComponent(f.cwd), RAW)
+  const meta = JSON.parse(await readFile(join(dir, 'persona-runtime.json'), 'utf8'))
+  assert.equal(meta.failure, undefined, 'stop() must not persist a synthetic shutdown failure to persona-runtime.json')
+})
+
+test('session.start forwards image-only initial prompts and permission prompts fall back to stored tool details', async (t) => {
+  const f = await fixture(t)
+  await f.node.peer.call('session.start', {
+    cwd: f.cwd,
+    assistant: true,
+    permission_mode: 'default',
+    prompt: '',
+    images: [{ data: 'aGVsbG8=', mime: 'image/png' }],
+    client_msg_id: 'start-img-only',
+  })
+  await until('image-only start prompt sent', () => f.acp.prompts.length === 1)
+  assert.deepEqual(
+    f.acp.prompts[0].params.prompt.find((b) => b.type === 'image'),
+    { type: 'image', data: 'aGVsbG8=', mimeType: 'image/png' },
+  )
+
+  // Grok ACP emits tool details in tool_call and may omit title/rawInput on session/request_permission.
+  f.acp.update({
+    sessionUpdate: 'tool_call',
+    toolCallId: 'perm-stored',
+    _meta: { 'x.ai/tool': { name: 'run_terminal_command' } },
+    title: 'Run command',
+    rawInput: { command: 'ls -la /tmp' },
+  })
+  f.node.resolve = () => ({ allow: true })
+  const perm = await f.acp.request('session/request_permission', {
+    sessionId: RAW,
+    toolCall: { toolCallId: 'perm-stored' },
+    options: [{ kind: 'allow_once', optionId: 'yes' }],
+  })
+  assert.deepEqual(perm, { outcome: { outcome: 'selected', optionId: 'yes' } })
+  assert.equal(f.node.asked.length, 1)
+  assert.equal(f.node.asked[0].tool_name, 'Bash')
+  assert.deepEqual(f.node.asked[0].tool_input, { command: 'ls -la /tmp' })
+  await f.done()
+})
+
+test('watch/cursor, item, image, modes, and send discover on-disk conversations lazily without a prior listSessions scan', async (t) => {
+  const logs = []
+  const f = await fixture(t, { log: (m) => logs.push(m) })
+  const { dir } = await nativeSummary(f)
+  const transcript = [
+    { method: 'session/update', params: { update: { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: 'hello from disk' } } } },
+    { method: 'session/update', params: { update: { sessionUpdate: 'user_message_chunk', content: { type: 'image', mimeType: 'image/png', data: 'aGVsbG8=' } } } },
+  ].map((line) => JSON.stringify(line)).join('\n') + '\n'
+  await writeFile(join(dir, 'updates.jsonl'), transcript)
+
+  // Each RPC must independently discover the on-disk session when the in-memory map is cold.
+  f.runtime.sessions.clear()
+  await f.node.peer.call('session.watch', { session_id: ID, since_seq: 0 })
+  assert.equal(f.runtime.sessions.has(ID), true, 'session.watch cursor lookup must discover on-disk session')
+  assert.equal(logs.some((m) => m.includes('catch up')), false, `unexpected watch catch-up error: ${logs.join('; ')}`)
+  await f.node.peer.call('session.unwatch', { session_id: ID })
+
+  f.runtime.sessions.clear()
+  const it = await f.node.peer.call('session.item', { session_id: ID, item_id: '1#0' })
+  assert.equal(it.text, 'hello from disk')
+
+  f.runtime.sessions.clear()
+  const img = await f.node.peer.call('session.image', { session_id: ID, item_id: '2#0' })
+  assert.equal(img.mime, 'image/png')
+  assert.equal(img.data, 'aGVsbG8=')
+
+  f.runtime.sessions.clear()
+  await f.node.peer.call('session.modes', { session_id: ID, permission_mode: 'acceptEdits' })
+  assert.equal(f.runtime.sessions.get(ID)?.mode, 'acceptEdits')
+
+  f.runtime.sessions.clear()
+  await f.send('follow up after restart')
+  await until('lazy-discovered send prompt dispatched', () => f.acp.prompts.length === 1)
+  assert.equal(f.acp.prompts[0].params.sessionId, RAW)
+  await f.done()
+
+  await assert.rejects(
+    f.node.peer.call('session.send', { session_id: 'grok-chat-00000000-0000-4000-8000-000000000000', text: 'missing' }),
+    /unavailable|not_found/,
+  )
+})
+
+test('whitespace-padded prompts deduplicate live user echo and keep client_msg_id on transcript reload', async (t) => {
+  const f = await fixture(t)
+  await f.start()
+  const dir = join(f.home, '.grok', 'sessions', encodeURIComponent(f.cwd), RAW)
+  await mkdir(dir, { recursive: true })
+  await f.send('  Check this  \n', { client_msg_id: 'msg-padded', context: '<persona-context>ctx</persona-context>' })
+  await until('padded prompt dispatched', () => f.acp.prompts.length === 1)
+
+  const rawPrompt = f.acp.prompts[0].params.prompt[0].text
+  f.acp.update({ sessionUpdate: 'user_message_chunk', content: { type: 'text', text: rawPrompt } })
+  const liveUsers = f.runtime.sessions.get(ID).items.filter((i) => i.role === 'user' && i.kind === 'text')
+  assert.equal(liveUsers.length, 1, 'live user_message_chunk must not duplicate a whitespace-padded prompt')
+
+  await writeFile(join(dir, 'updates.jsonl'), [
+    JSON.stringify({ method: 'session/update', params: { update: { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: rawPrompt } } } }),
+    JSON.stringify({ method: 'session/update', params: { update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Done' } } } }),
+  ].join('\n') + '\n')
+  await f.done('Done')
+
+  const reloadedUsers = f.runtime.sessions.get(ID).items.filter((i) => i.role === 'user' && i.kind === 'text')
+  assert.equal(reloadedUsers.length, 1)
+  assert.equal(reloadedUsers[0].text, 'Check this')
+  assert.equal(reloadedUsers[0].client_msg_id, 'msg-padded', 'client_msg_id must survive transcript reload')
+})
+
+test('streaming ends when thought or tool_call_update closes a text segment and ignores non-text chunks or null params', async (t) => {
+  const f = await fixture(t)
+  await f.start()
+  await f.node.peer.call('session.watch', { session_id: ID })
+  await f.send('Explain')
+  await until('prompt dispatched', () => f.acp.prompts.length === 1)
+
+  // Null/missing notification params must not crash the ACP listener.
+  assert.doesNotThrow(() => f.acp.emit('notification', 'session/update', null))
+
+  // Non-text agent_message_chunk before any text must not emit an empty stream delta.
+  const deltasBefore = f.node.all('session.delta').length
+  f.acp.update({ sessionUpdate: 'agent_message_chunk', content: { type: 'image', data: '' } })
+  f.acp.update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Drafting' } })
+  await until('text stream emitted', () => f.node.last('session.delta')?.text === 'Drafting')
+  assert.equal(f.node.all('session.delta').slice(deltasBefore).some((d) => d.text === ''), false)
+
+  // Transitioning from assistant text to thinking must end the live text stream.
+  f.acp.update({ sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'Let me verify' } })
+  await until('stream ended on agent_thought_chunk', () => f.node.last('session.delta')?.text === '')
+
+  // A subsequent text segment followed by tool_call_update must also end the stream.
+  f.acp.update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Checking' } })
+  await until('second stream emitted', () => f.node.last('session.delta')?.text === 'Checking')
+  f.acp.update({ sessionUpdate: 'tool_call_update', toolCallId: 'tc-1', status: 'in_progress' })
+  await until('stream ended on tool_call_update', () => f.node.last('session.delta')?.text === '')
+
+  await f.done('Final')
+})
+
+test('listHistory handles out-of-range numeric summary timestamps without dropping sessions or throwing RangeError', async (t) => {
+  const logs = []
+  const f = await fixture(t, { log: (m) => logs.push(m) })
+  const dir = join(f.home, '.grok', 'sessions', encodeURIComponent(f.cwd), RAW)
+  await mkdir(dir, { recursive: true })
+  await writeFile(join(dir, 'summary.json'), JSON.stringify({
+    info: { id: RAW, cwd: f.cwd },
+    generated_title: 'Corrupt timestamps',
+    updated_at: 1.7e16,
+    created_at: '99999999999999999',
+  }))
+
+  const page = await f.runtime.driver.listHistory({ since: '2020-01-01T00:00:00.000Z', until: '2099-01-01T00:00:00.000Z' })
+  assert.equal(page.rows.length, 1, 'session with out-of-range numeric timestamps must fall back to file mtime instead of being dropped')
+  assert.equal(page.rows[0].session_id, ID)
+  assert.equal(page.rows[0].started_at, undefined)
+  assert.equal(logs.some((m) => m.includes('RangeError')), false, `unexpected RangeError log: ${logs.join('; ')}`)
+})
+
+test('concurrent close while mcp.forSession is starting releases the MCP proxy route', async (t) => {
+  const f = await fixture(t)
+  const origReady = f.acp.ready.bind(f.acp)
+  let armed = false
+  f.acp.ready = async () => {
+    const res = await origReady()
+    if (armed) {
+      armed = false
+      // After await acp.ready() resumes, loaded(s) synchronously enters mcp.forSession(s) and starts server.listen.
+      queueMicrotask(() => queueMicrotask(() => {
+        const s = f.runtime.sessions.get(ID)
+        if (s) s.closed = true
+      }))
+    }
+    return res
+  }
+  const origCall = f.acp.call.bind(f.acp)
+  f.acp.call = async (method, params, timeout) => {
+    const res = await origCall(method, params, timeout)
+    if (method === 'session/new') armed = true
+    return res
+  }
+
+  await f.start()
+  assert.equal(f.acp.calls.some((c) => c.method === 'session/load'), false, 'closed session must exit loaded(s) before session/load')
+
+  // Start a second session to read the shared MCP proxy port and bearer token.
+  const RAW2 = '22222222-2222-4333-8444-555555555555'
+  f.acp.call = async (method, params, timeout) => {
+    if (method === 'session/new') return { sessionId: RAW2, ...f.acp.config() }
+    return origCall(method, params, timeout)
+  }
+  await f.start()
+  const [server2] = f.acp.calls.findLast((c) => c.method === 'session/load').params.mcpServers
+  const closedUrl = server2.url.replace(encodeURIComponent(`grok-chat-${RAW2}`), encodeURIComponent(ID))
+  const authHeaders = Object.fromEntries(server2.headers.map((h) => [h.name, h.value]))
+  const res = await fetch(closedUrl, {
+    method: 'POST',
+    headers: authHeaders,
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'ping' }),
+  })
+  assert.equal(res.status, 404, 'closed session must not retain an active MCP route after concurrent mcp.forSession resolves')
+})
+
+test('readTranscript assigns pending client_msg_id to latest unmatched duplicate and preserves earlier confirmed IDs', async (t) => {
+  const f = await fixture(t)
+  const dir = join(f.home, '.grok', 'sessions', encodeURIComponent(f.cwd), RAW)
+  await mkdir(dir, { recursive: true })
+  const olderPrompt = JSON.stringify({
+    method: 'session/update',
+    params: { update: { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: 'Hello' } } },
+  })
+  const olderReply = JSON.stringify({
+    method: 'session/update',
+    params: { update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'First reply' } } },
+  })
+  await writeFile(join(dir, 'summary.json'), JSON.stringify({ info: { id: RAW, cwd: f.cwd }, updated_at: '2026-06-01T10:00:00.000Z' }))
+  await writeFile(join(dir, 'updates.jsonl'), [olderPrompt, olderReply].join('\n') + '\n')
+  await writeFile(join(dir, 'persona-runtime.json'), JSON.stringify({ version: 1, session_id: RAW, assistant: false, terminal: true }))
+
+  // Send a new whitespace-padded duplicate with a client_msg_id after an older untagged "Hello" exists on disk.
+  await f.send('  Hello  ', { client_msg_id: 'msg-dup-2' })
+  await until('second Hello dispatched', () => f.acp.prompts.length === 1)
+  const rawPrompt2 = f.acp.prompts[0].params.prompt[0].text
+  await writeFile(join(dir, 'updates.jsonl'), [
+    olderPrompt,
+    olderReply,
+    JSON.stringify({ method: 'session/update', params: { update: { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: rawPrompt2 } } } }),
+    JSON.stringify({ method: 'session/update', params: { update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Second reply' } } } }),
+  ].join('\n') + '\n')
+  await f.done('Second reply')
+
+  const usersAfterSecond = f.runtime.sessions.get(ID).items.filter((i) => i.role === 'user' && i.kind === 'text')
+  assert.equal(usersAfterSecond.length, 2)
+  assert.equal(usersAfterSecond[0].client_msg_id, undefined, 'older untagged Hello must not receive the new send client_msg_id')
+  assert.equal(usersAfterSecond[1].client_msg_id, 'msg-dup-2', 'latest unmatched Hello must receive the pending client_msg_id')
+
+  // After msg-dup-2 is confirmed on occurrence 1, a later external/terminal Hello appended to disk must not steal msg-dup-2.
+  await writeFile(join(dir, 'updates.jsonl'), [
+    olderPrompt,
+    olderReply,
+    JSON.stringify({ method: 'session/update', params: { update: { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: rawPrompt2 } } } }),
+    JSON.stringify({ method: 'session/update', params: { update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Second reply' } } } }),
+    olderPrompt,
+    olderReply,
+  ].join('\n') + '\n')
+  await f.runtime.driver.listSessions()
+  const usersAfterExternal = f.runtime.sessions.get(ID).items.filter((i) => i.role === 'user' && i.kind === 'text')
+  assert.equal(usersAfterExternal.length, 3)
+  assert.equal(usersAfterExternal[0].client_msg_id, undefined)
+  assert.equal(usersAfterExternal[1].client_msg_id, 'msg-dup-2', 'confirmed client_msg_id must stay anchored to its original row')
+  assert.equal(usersAfterExternal[2].client_msg_id, undefined, 'later external duplicate must remain untagged')
+
+  // If an unseen external Hello lands on disk before a new local send of Hello, the pending ID still attaches to the latest occurrence.
+  await writeFile(join(dir, 'updates.jsonl'), [
+    olderPrompt,
+    olderReply,
+    JSON.stringify({ method: 'session/update', params: { update: { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: rawPrompt2 } } } }),
+    JSON.stringify({ method: 'session/update', params: { update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Second reply' } } } }),
+    olderPrompt,
+    olderReply,
+    olderPrompt,
+  ].join('\n') + '\n')
+  await f.send('Hello', { client_msg_id: 'msg-dup-5' })
+  await until('third local Hello dispatched', () => f.acp.prompts.length === 2)
+  await writeFile(join(dir, 'updates.jsonl'), [
+    olderPrompt,
+    olderReply,
+    JSON.stringify({ method: 'session/update', params: { update: { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: rawPrompt2 } } } }),
+    JSON.stringify({ method: 'session/update', params: { update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Second reply' } } } }),
+    olderPrompt,
+    olderReply,
+    olderPrompt,
+    JSON.stringify({ method: 'session/update', params: { update: { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: 'Hello' } } } }),
+    JSON.stringify({ method: 'session/update', params: { update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Fifth reply' } } } }),
+  ].join('\n') + '\n')
+  await f.done('Fifth reply')
+
+  const usersFinal = f.runtime.sessions.get(ID).items.filter((i) => i.role === 'user' && i.kind === 'text')
+  assert.equal(usersFinal.length, 5)
+  assert.deepEqual(
+    usersFinal.map((u) => u.client_msg_id ?? null),
+    [null, 'msg-dup-2', null, null, 'msg-dup-5'],
+  )
+})
+
+test('bounded seeded state-machine verification of concurrent close and session/load interleavings', async (t) => {
+  // Deterministic PRNG (Mulberry32) so every interleaving seed is reproducible.
+  const prng = (seed) => {
+    let a = seed >>> 0
+    return () => {
+      a = (a + 0x6d2b79f5) >>> 0
+      let r = Math.imul(a ^ (a >>> 15), 1 | a)
+      r = (r + Math.imul(r ^ (r >>> 7), 61 | r)) ^ r
+      return ((r ^ (r >>> 14)) >>> 0) / 4294967296
+    }
+  }
+  const deferred = () => {
+    let resolve, reject
+    const promise = new Promise((res, rej) => { resolve = res; reject = rej })
+    return { promise, resolve, reject }
+  }
+
+  const coverage = {
+    closeDuringReady: 0,
+    closeDuringForSession: 0,
+    closeDuringLoad: 0,
+    closeAfterLoad: 0,
+    loadError: 0,
+    genBump: 0,
+    modesRaced: 0,
+    sendRaced: 0,
+  }
+
+  const f = await fixture(t)
+  // Establish a healthy baseline session once to capture the shared loopback MCP proxy URL and auth headers.
+  const PROBE_RAW = '99999999-9999-4999-8999-999999999999'
+  const origReady = f.acp.ready.bind(f.acp)
+  const origCall = f.acp.call.bind(f.acp)
+  f.acp.call = async (method, params, timeout) => {
+    if (method === 'session/new') return { sessionId: PROBE_RAW, ...f.acp.config() }
+    return origCall(method, params, timeout)
+  }
+  await f.start()
+  const probeMcp = f.acp.calls.findLast((c) => c.method === 'session/load').params.mcpServers[0]
+  const authHeaders = Object.fromEntries(probeMcp.headers.map((h) => [h.name, h.value]))
+  const mcpUrlFor = (sessionId) => probeMcp.url.replace(encodeURIComponent(`grok-chat-${PROBE_RAW}`), encodeURIComponent(sessionId))
+
+  const SEEDS = 48
+  for (let seed = 1; seed <= SEEDS; seed++) {
+    const rand = prng(seed * 7919)
+    const raw = `10000000-0000-4000-8000-${String(seed).padStart(12, '0')}`
+    const id = `grok-chat-${raw}`
+    const dir = join(f.home, '.grok', 'sessions', encodeURIComponent(f.cwd), raw)
+    await mkdir(dir, { recursive: true })
+    await writeFile(join(dir, 'summary.json'), JSON.stringify({ info: { id: raw, cwd: f.cwd }, updated_at: '2026-06-01T10:00:00.000Z' }))
+    await writeFile(join(dir, 'updates.jsonl'), JSON.stringify({
+      method: 'session/update',
+      params: { update: { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: `seed-${seed}` } } },
+    }) + '\n')
+    await writeFile(join(dir, 'persona-runtime.json'), JSON.stringify({ version: 1, session_id: raw, assistant: false, terminal: true }))
+
+    const phase = seed % 4 // 0: during ready, 1: during forSession, 2: during session/load, 3: after load
+    const failLoad = rand() < 0.25
+    const bumpGen = rand() < 0.35
+    const raceModes = rand() < 0.5 || seed % 2 === 0
+    const raceSend = rand() < 0.5 || seed % 2 === 1
+    f.acp.state = { model: 'fast-model', reasoning_effort: 'high' }
+
+    const readyGate = deferred()
+    const loadGate = deferred()
+    const loadReached = deferred()
+    let readyCount = 0
+    let bumped = false
+    let failedOnce = false
+    let closedAtMs = 0
+    const illegalCallsAfterClose = []
+
+    f.acp.ready = async () => {
+      readyCount++
+      if (phase === 0 && readyCount === 1) {
+        await readyGate.promise
+      }
+      return origReady()
+    }
+    f.acp.call = async (method, params, timeout) => {
+      if (params?.sessionId === raw && closedAtMs && (method === 'session/set_config_option' || method === 'session/prompt')) {
+        illegalCallsAfterClose.push(method)
+      }
+      if (method === 'session/load' && params?.sessionId === raw) {
+        loadReached.resolve()
+        if (bumpGen && !bumped) {
+          bumped = true
+          coverage.genBump++
+          f.acp.generation++
+        }
+        if (phase === 2) await loadGate.promise
+        if (failLoad && !failedOnce) {
+          failedOnce = true
+          coverage.loadError++
+          throw new Error('simulated session/load failure')
+        }
+      }
+      if (method === 'session/prompt' && params?.sessionId === raw) {
+        return { stopReason: 'end_turn' }
+      }
+      return origCall(method, params, timeout)
+    }
+
+    await f.runtime.driver.listSessions()
+    const s = f.runtime.sessions.get(id)
+    assert.ok(s, `seed ${seed}: session must be discovered`)
+
+    const ops = []
+    if (raceModes) {
+      coverage.modesRaced++
+      ops.push(f.node.peer.call('session.modes', { session_id: id, permission_mode: 'acceptEdits', effort: 'low' }).catch((e) => ({ err: e })))
+    }
+    if (raceSend) {
+      coverage.sendRaced++
+      ops.push(f.node.peer.call('session.send', { session_id: id, text: `msg-${seed}`, client_msg_id: `cm-${seed}` }).catch((e) => ({ err: e })))
+    }
+
+    if (phase === 0) {
+      coverage.closeDuringReady++
+      const closeOp = f.node.peer.call('session.close', { session_id: id }).then(() => { closedAtMs = Date.now() })
+      readyGate.resolve()
+      ops.push(closeOp)
+    } else if (phase === 1) {
+      coverage.closeDuringForSession++
+      // Trigger close on the microtask tick while loaded(s) enters mcp.forSession(s).
+      const closeOp = Promise.resolve().then(() => f.node.peer.call('session.close', { session_id: id })).then(() => { closedAtMs = Date.now() })
+      ops.push(closeOp)
+    } else if (phase === 2) {
+      coverage.closeDuringLoad++
+      await loadReached.promise
+      const closeOp = f.node.peer.call('session.close', { session_id: id }).then(() => {
+        closedAtMs = Date.now()
+        loadGate.resolve()
+      })
+      ops.push(closeOp)
+    } else {
+      coverage.closeAfterLoad++
+      await Promise.all(ops.splice(0))
+      await f.node.peer.call('session.close', { session_id: id })
+      closedAtMs = Date.now()
+    }
+
+    await Promise.all(ops)
+    await s.tail.catch(() => {})
+    if (s.loadingPromise) await s.loadingPromise.catch(() => {})
+
+    // Verify all close/load lifecycle invariants on every seed.
+    assert.equal(s.closed, true, `seed ${seed}: session must remain closed`)
+    assert.equal(s.loaded, 0, `seed ${seed}: closed session must never retain loaded generation`)
+    assert.equal(s.loading, false, `seed ${seed}: loading flag must reset after settling`)
+    assert.equal(s.loadingPromise, null, `seed ${seed}: loadingPromise must clear after settling`)
+    assert.deepEqual(illegalCallsAfterClose, [], `seed ${seed}: no config/prompt RPC may fire after close`)
+
+    const res = await fetch(mcpUrlFor(id), {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ jsonrpc: '2.0', id: seed, method: 'ping' }),
+    })
+    assert.equal(res.status, 404, `seed ${seed}: closed session must not leak an active MCP proxy route`)
+  }
+
+  // Restore hooks and assert anti-vacuity across all modeled interleaving phases.
+  f.acp.ready = origReady
+  f.acp.call = origCall
+  assert.ok(coverage.closeDuringReady >= 10)
+  assert.ok(coverage.closeDuringForSession >= 10)
+  assert.ok(coverage.closeDuringLoad >= 10)
+  assert.ok(coverage.closeAfterLoad >= 10)
+  assert.ok(coverage.loadError > 0)
+  assert.ok(coverage.genBump > 0)
+  assert.ok(coverage.modesRaced >= 24)
+  assert.ok(coverage.sendRaced >= 24)
+})
+
+test('interrupt during pre-prompt apply() does not dispatch session/prompt or echo a cancelled turn', async (t) => {
+  const f = await fixture(t)
+  await f.start()
+  const s = f.runtime.sessions.get(ID)
+  const origCall = f.acp.call.bind(f.acp)
+  const configReached = Promise.withResolvers()
+  const releaseConfig = Promise.withResolvers()
+  f.acp.call = async (method, params, timeout) => {
+    if (method === 'session/set_config_option') {
+      configReached.resolve()
+      await releaseConfig.promise
+    }
+    return origCall(method, params, timeout)
+  }
+
+  await f.send('Cancelled during config', { effort: 'low', client_msg_id: 'pre-prompt-cancel' })
+  await configReached.promise
+
+  const interrupting = f.node.peer.call('session.interrupt', { session_id: ID })
+  await until('turn abort signal triggered', () => s.abort?.signal.aborted === true)
+  releaseConfig.resolve()
+
+  let timedOut = false
+  let res
+  try {
+    res = await Promise.race([
+      interrupting,
+      new Promise((resolve) => setTimeout(() => { timedOut = true; resolve(null) }, 1000)),
+    ])
+  } finally {
+    for (const p of f.acp.prompts) p.resolve({ stopReason: 'cancelled' })
+    await interrupting.catch(() => {})
+  }
+
+  assert.equal(timedOut, false, 'session.interrupt must settle promptly instead of hanging on a post-cancel session/prompt')
+  assert.equal(res?.settled, true)
+  assert.equal(f.acp.prompts.length, 0, 'session/prompt must not be dispatched after interrupt aborted during apply()')
+  assert.equal(s.items.length, 0, 'cancelled pre-dispatch turn must not leave a phantom user echo')
+  assert.equal(s.seen.has('pre-prompt-cancel'), false, 'cancelled pre-dispatch client_msg_id must be cleared for retry')
+
+  f.acp.call = origCall
+  await f.runtime.driver.send({ session_id: ID, text: 'Retry after cancel', client_msg_id: 'pre-prompt-cancel' })
+  await until('retry dispatched', () => f.acp.prompts.length === 1)
+  await f.done('Recovered')
+})
+
+test('interrupt during pre-prompt rt.tools() aborts the tools RPC immediately and skips session/prompt', async (t) => {
+  const f = await fixture(t)
+  await f.start()
+  const s = f.runtime.sessions.get(ID)
+  const toolsReached = Promise.withResolvers()
+  const releaseTools = Promise.withResolvers()
+  const origOnRequest = f.node.peer.onRequest
+  f.node.peer.onRequest = async (method, params, signal) => {
+    if (method === 'mcp.tools') {
+      toolsReached.resolve()
+      await releaseTools.promise
+    }
+    return origOnRequest(method, params, signal)
+  }
+  t.after(() => releaseTools.resolve())
+
+  await f.send('Cancelled during tools', { client_msg_id: 'pre-prompt-tools-cancel' })
+  await toolsReached.promise
+
+  const interrupting = f.node.peer.call('session.interrupt', { session_id: ID })
+  let timedOut = false
+  let res
+  try {
+    res = await Promise.race([
+      interrupting,
+      new Promise((resolve) => setTimeout(() => { timedOut = true; resolve(null) }, 1000)),
+    ])
+  } finally {
+    releaseTools.resolve()
+    for (const p of f.acp.prompts) p.resolve({ stopReason: 'cancelled' })
+    await interrupting.catch(() => {})
+  }
+
+  assert.equal(timedOut, false, 'session.interrupt must abort in-flight rt.tools() instead of blocking until timeout')
+  assert.equal(res?.settled, true)
+  assert.equal(f.acp.prompts.length, 0, 'session/prompt must not be dispatched after interrupt aborted during rt.tools()')
+  assert.equal(s.items.length, 0, 'cancelled pre-dispatch turn must not leave a phantom user echo')
+  assert.equal(s.seen.has('pre-prompt-tools-cancel'), false, 'cancelled pre-dispatch client_msg_id must be cleared for retry')
+})
+
+test('session.start validates permission_mode before opening a native session', async (t) => {
+  const f = await fixture(t)
+  const priorCalls = f.acp.calls.length
+  await assert.rejects(
+    f.node.peer.call('session.start', { cwd: f.cwd, assistant: true, permission_mode: 'bogusMode' }),
+    (error) => error.code === 'invalid_params',
+  )
+  assert.equal(f.acp.calls.length, priorCalls, 'invalid permission_mode must reject before calling session/new')
+  assert.equal(f.runtime.sessions.size, 0)
+  assert.deepEqual(await f.runtime.driver.listSessions(), [])
+})
+
+test('session.start rolls back session state, MCP proxy route, and native session when setup fails', async (t) => {
+  // Case 1: apply() rejects (unsupported reasoning effort) after session/new + session/load.
+  {
+    const f = await fixture(t)
+    await assert.rejects(
+      f.node.peer.call('session.start', { cwd: f.cwd, assistant: true, effort: 'unsupported-effort' }),
+      /reasoning effort/,
+    )
+    assert.equal(f.runtime.sessions.has(ID), false, 'failed start must remove session from runtime state')
+    assert.deepEqual(await f.runtime.driver.listSessions(), [])
+    assert.ok(
+      f.acp.calls.some((c) => c.method === 'session/close' && c.params?.sessionId === RAW),
+      'failed start must close the newly opened native session',
+    )
+    const loadCall = f.acp.calls.find((c) => c.method === 'session/load')
+    const server = loadCall?.params?.mcpServers?.[0]
+    assert.ok(server?.url, 'session/load should have received an MCP server route')
+    const res = await fetch(server.url, {
+      method: 'POST',
+      headers: Object.fromEntries(server.headers.map((h) => [h.name, h.value])),
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'ping' }),
+    })
+    assert.equal(res.status, 404, 'failed start must release the MCP proxy route')
+  }
+
+  // Case 2: loaded() rejects during session/load after mcp.forSession() registered a route.
+  {
+    const f = await fixture(t)
+    const origCall = f.acp.call.bind(f.acp)
+    let capturedServer
+    f.acp.call = async (method, params, timeout) => {
+      if (method === 'session/load') {
+        capturedServer = params?.mcpServers?.[0]
+        throw new Error('simulated session/load failure')
+      }
+      return origCall(method, params, timeout)
+    }
+    await assert.rejects(
+      f.node.peer.call('session.start', { cwd: f.cwd, assistant: true }),
+      /simulated session\/load failure/,
+    )
+    assert.equal(f.runtime.sessions.has(ID), false, 'failed session/load must remove session from runtime state')
+    assert.deepEqual(await f.runtime.driver.listSessions(), [])
+    assert.ok(
+      f.acp.calls.some((c) => c.method === 'session/close' && c.params?.sessionId === RAW),
+      'failed session/load must close the newly opened native session',
+    )
+    assert.ok(capturedServer?.url)
+    const res = await fetch(capturedServer.url, {
+      method: 'POST',
+      headers: Object.fromEntries(capturedServer.headers.map((h) => [h.name, h.value])),
+      body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'ping' }),
+    })
+    assert.equal(res.status, 404, 'failed session/load must release the MCP proxy route')
+  }
 })

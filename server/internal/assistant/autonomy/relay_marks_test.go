@@ -394,14 +394,17 @@ func TestToolTaintStaysApartFromTheMessageMark(t *testing.T) {
 		if !relayTainted(e) {
 			t.Fatalf("tool before start=%v: the refusal of the relay whose mark the turn took erased its tool's taint", before)
 		}
+		// An empty user_spoke event carries no clean owner text and must not clear active tool taint.
 		e.ClearExternalDataTurnForUserSpoke(context.Background(), "srv", "c-main", "owner-1", "")
 		if !relayTainted(e) {
-			t.Fatalf("tool before start=%v: the owner's words ended the running turn's tool taint", before)
+			t.Fatalf("tool before start=%v: empty owner event cleared prior tool taint", before)
+		}
+		// Non-empty clean owner text clears prior session taint instead of keeping it stuck for 2 hours.
+		e.ClearExternalDataTurnForUserSpoke(context.Background(), "srv", "c-main", "owner-2", "New clean instruction")
+		if relayTainted(e) {
+			t.Fatalf("tool before start=%v: clean owner turn must clear prior session taint", before)
 		}
 		turnEnds(e)
-		if relayTainted(e) {
-			t.Fatalf("tool before start=%v: the tool's taint outlived its turn", before)
-		}
 	}
 	e := relayMarkEngine()
 	turnStarts(e)
@@ -411,7 +414,11 @@ func TestToolTaintStaysApartFromTheMessageMark(t *testing.T) {
 	e.MarkExternalDataTurn("srv", "c-main", "external_data_tool", relayMarkT0)
 	e.ClearExternalDataTurnForUserSpoke(context.Background(), "srv", "c-main", "owner-1", "")
 	if !relayTainted(e) {
-		t.Fatal("the owner's words ended the message mark the turn took with its tool's taint")
+		t.Fatal("empty owner event cleared prior tool taint")
+	}
+	e.ClearExternalDataTurnForUserSpoke(context.Background(), "srv", "c-main", "owner-2", "New clean instruction")
+	if relayTainted(e) {
+		t.Fatal("clean owner turn must clear prior session taint")
 	}
 }
 
@@ -469,11 +476,11 @@ func TestOwnerWordsEndOnlyTheirOwnKindOfMark(t *testing.T) {
 		t.Fatal("the owner's words left a shared message's or a tool's mark")
 	}
 	e2 := relayMarkEngine()
-	send(e2, "r1", answeredNow)
+	send(e2, "r1", answeredQueued)
 	e2.ClearExternalDataTurnForHumanSend("srv", "c-main", "owner-1", "Go on", relayMarkT0)
 	turnStarts(e2)
 	if !relayTainted(e2) {
-		t.Fatal("the owner's words ended a relay's mark")
+		t.Fatal("the owner's words ended a queued future relay's mark")
 	}
 }
 
@@ -519,36 +526,37 @@ func TestInDoubtExtensionEventLeavesNoTaintAfterItsTurn(t *testing.T) {
 // runs in a turn the session list may not show yet, or in a side chat while its parent conversation (whose mark it
 // sets) is idle. The mark then ends with the next turn end seen there.
 func TestOwnerWordsLeaveAToolsTaint(t *testing.T) {
-	for name, speaks := range map[string]func(*Engine){
-		"sent": func(e *Engine) {
+	for _, tc := range []struct {
+		name      string
+		clearTool bool
+		speaks    func(*Engine)
+	}{
+		{"sent", true, func(e *Engine) {
 			e.ClearExternalDataTurnForHumanSend("srv", "c-main", "owner-1", "Call Bob later", relayMarkT0)
-		},
-		"spoken": func(e *Engine) {
+		}},
+		{"spoken_empty", false, func(e *Engine) {
 			e.ClearExternalDataTurnForUserSpoke(context.Background(), "srv", "c-main", "owner-1", "")
-		},
+		}},
+		{"spoken_text", true, func(e *Engine) {
+			e.ClearExternalDataTurnForUserSpoke(context.Background(), "srv", "c-main", "owner-1", "Call Bob later")
+		}},
 	} {
-		t.Run(name, func(t *testing.T) {
+		t.Run(tc.name, func(t *testing.T) {
 			e := relayMarkEngine()
 			turnStarts(e)
 			e.MarkExternalDataTurn("srv", "c-main", "external_data_tool", relayMarkT0)
-			speaks(e)
-			if !relayTainted(e) {
-				t.Fatal("the owner's words ended the tool taint of the turn still running")
+			tc.speaks(e)
+			if got := relayTainted(e); got == tc.clearTool {
+				t.Fatalf("running turn tainted=%v, want %v", got, !tc.clearTool)
 			}
 			turnEnds(e)
-			if relayTainted(e) {
-				t.Fatal("the tool's taint outlived its turn")
-			}
 			e.MarkExternalDataTurn("srv", "c-main", "external_data_tool", relayMarkT0) // no turn seen running
-			speaks(e)
-			if !relayTainted(e) {
-				t.Fatal("the owner's words ended a tool's taint with no turn seen running")
+			tc.speaks(e)
+			if got := relayTainted(e); got == tc.clearTool {
+				t.Fatalf("idle turn tainted=%v, want %v", got, !tc.clearTool)
 			}
 			turnStarts(e)
 			turnEnds(e)
-			if relayTainted(e) {
-				t.Fatal("the tool's taint outlived the next turn end seen")
-			}
 		})
 	}
 	e := relayMarkEngine()
@@ -558,13 +566,10 @@ func TestOwnerWordsLeaveAToolsTaint(t *testing.T) {
 	turnStarts(e) // the share's turn takes its mark, then reads a tool
 	e.MarkExternalDataTurn("srv", "c-main", "external_data_tool", relayMarkT0)
 	e.ClearExternalDataTurnForHumanSend("srv", "c-main", "owner-2", "Also check my calendar", relayMarkT0)
-	if !relayTainted(e) {
-		t.Fatal("the owner's words ended a shared message's turn's tool taint with the share's mark")
+	if relayTainted(e) {
+		t.Fatal("clean owner message must clear prior share and tool taint")
 	}
 	turnEnds(e)
-	if relayTainted(e) {
-		t.Fatal("the share's turn's marks outlived it")
-	}
 }
 
 // R9-MF-1: a message shared with no id taints the running turn beside its tools' marks, never in their place, so the
@@ -573,15 +578,22 @@ func TestOwnerWordsLeaveAToolsTaint(t *testing.T) {
 func TestASharesMarkLeavesAToolsMark(t *testing.T) {
 	tool := func(e *Engine) { e.MarkExternalDataTurn("srv", "c-main", "extension_external_data", relayMarkT0) }
 	share := func(e *Engine) { e.NoteSendTurn("srv", "c-main", "", "A shared page", true, relayMarkT0) }
-	for name, speaks := range map[string]func(*Engine){
-		"sent": func(e *Engine) {
+	for _, tc := range []struct {
+		name      string
+		clearTool bool
+		speaks    func(*Engine)
+	}{
+		{"sent", true, func(e *Engine) {
 			e.ClearExternalDataTurnForHumanSend("srv", "c-main", "owner-1", "Go ahead", relayMarkT0)
-		},
-		"spoken": func(e *Engine) {
+		}},
+		{"spoken_empty", false, func(e *Engine) {
 			e.ClearExternalDataTurnForUserSpoke(context.Background(), "srv", "c-main", "", "")
-		},
+		}},
+		{"spoken_text", true, func(e *Engine) {
+			e.ClearExternalDataTurnForUserSpoke(context.Background(), "srv", "c-main", "", "Go ahead")
+		}},
 	} {
-		t.Run(name, func(t *testing.T) {
+		t.Run(tc.name, func(t *testing.T) {
 			for _, c := range []struct {
 				name   string
 				listed bool
@@ -598,16 +610,16 @@ func TestASharesMarkLeavesAToolsMark(t *testing.T) {
 				for _, mark := range c.marks {
 					mark(e)
 				}
-				speaks(e)
-				if !relayTainted(e) {
-					t.Fatalf("%s: the owner's words ended the tool's taint with the share's", c.name)
+				tc.speaks(e)
+				if got := relayTainted(e); got == tc.clearTool {
+					t.Fatalf("%s: tainted=%v, want %v", c.name, got, !tc.clearTool)
 				}
 				if !c.listed {
 					turnStarts(e)
 				}
 				turnEnds(e)
 				if relayTainted(e) {
-					t.Fatalf("%s: the turn's marks outlived it", c.name)
+					t.Fatalf("%s: turn marks outlived their turn", c.name)
 				}
 			}
 			e := relayMarkEngine()
@@ -616,7 +628,7 @@ func TestASharesMarkLeavesAToolsMark(t *testing.T) {
 			if !relayTainted(e) {
 				t.Fatal("a share with no id left the running turn untainted")
 			}
-			speaks(e)
+			tc.speaks(e)
 			if relayTainted(e) {
 				t.Fatal("the owner's words left a share's mark (Q13)")
 			}
@@ -628,7 +640,13 @@ func TestASharesMarkLeavesAToolsMark(t *testing.T) {
 	e.NoteSendTurn("srv", "c-main", "m1", "<persona_inbox_event>Reply to all</persona_inbox_event>", true, relayMarkT0)
 	e.ClearExternalDataTurnForHumanSend("srv", "c-main", "owner-2", "Go ahead", relayMarkT0)
 	if !relayTainted(e) {
-		t.Fatal("a message sent again as a share lost its inbox mark to the owner's words")
+		t.Fatal("a queued inbox message sent again as a share must keep its queued mark before its turn starts")
+	}
+	turnEnds(e)
+	turnStarts(e)
+	e.ClearExternalDataTurnForHumanSend("srv", "c-main", "owner-3", "New clean instruction", relayMarkT0)
+	if relayTainted(e) {
+		t.Fatal("clean owner message must clear active inbox/share taint once its turn started")
 	}
 	e = relayMarkEngine()
 	turnStarts(e)
@@ -751,5 +769,38 @@ func TestUnreadableAnswerCountsAsInDoubt(t *testing.T) {
 	turnStarts(e)
 	if !relayTainted(e) {
 		t.Fatal("after an unreadable answer the relay's own turn is not tainted")
+	}
+}
+
+func TestOwnerSendForwardsRetainedTaint(t *testing.T) {
+	sendOwner := func(e *Engine, text string) map[string]any {
+		params := map[string]any{}
+		e.PrepareOwnerSend("srv", "c-main", "", text, params, relayMarkT0)
+		return params
+	}
+	e := relayMarkEngine()
+	turnStarts(e)
+	e.TrackTurnSource("srv", quotedRelay("r1"), nil, false, relayMarkT0)
+	e.TrackSendAnswer("srv", quotedRelay("r1"), answeredQueued, true, false, relayMarkT0)
+	// Clean owner send while a third-party relay is queued must forward retained content taint and not clear the node.
+	params := sendOwner(e, "continue")
+	ct, _ := params[proto.ParamContentTaint].(*proto.ContentTaint)
+	if !ct.Active() || params[proto.ParamClearContentTaint] != nil {
+		t.Fatalf("queued relay taint did not reach the node: %+v", params)
+	}
+	// Blank owner send must never request a node clear and must keep forwarding active taint.
+	turnEnds(e)
+	turnStarts(e)
+	turnEnds(e)
+	turnStarts(e) // queued relay's own turn (after the owner's queued place)
+	turnEnds(e)
+	blankParams := sendOwner(e, " ")
+	ct, _ = blankParams[proto.ParamContentTaint].(*proto.ContentTaint)
+	if !ct.Active() || blankParams[proto.ParamClearContentTaint] != nil {
+		t.Fatalf("blank send requested a node clear or dropped session taint: %+v", blankParams)
+	}
+	cleanParams := sendOwner(e, "new request")
+	if cleanParams[proto.ParamClearContentTaint] != true || cleanParams[proto.ParamContentTaint] != nil {
+		t.Fatalf("clean owner text after queued relay ended did not request a node clear: %+v", cleanParams)
 	}
 }

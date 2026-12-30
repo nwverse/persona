@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -49,7 +50,7 @@ func (pl *Plugin) serveTranscriptionInfo(w http.ResponseWriter, r *http.Request)
 	if !pl.transcriptionCaller(w, r) {
 		return
 	}
-	endpoint, err := pl.form.sttEndpoint()
+	endpoint, err := pl.snapshot().form.sttEndpoint()
 	info := wire.TranscriptionInfo{
 		Protocol: wire.TranscriptionProtocol,
 		Features: []string{wire.TranscriptionLive, wire.TranscriptionReplay, wire.TranscriptionExactTimes},
@@ -64,12 +65,16 @@ func (pl *Plugin) serveTranscriptionWS(w http.ResponseWriter, r *http.Request) {
 	if !pl.transcriptionCaller(w, r) {
 		return
 	}
-	c, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
+	c, err := websocket.Accept(w, r, nil)
 	if err != nil {
 		return
 	}
 	c.SetReadLimit(1 << 20)
 	ctx, cancel := context.WithCancel(context.WithoutCancel(r.Context()))
+	if lifeCtx := pl.snapshot().lifeCtx; lifeCtx != nil {
+		stop := context.AfterFunc(lifeCtx, cancel)
+		defer stop()
+	}
 	j := &transcriptionJob{
 		pl:     pl,
 		id:     pl.jobs.Add(1),
@@ -85,7 +90,6 @@ func (pl *Plugin) serveTranscriptionWS(w http.ResponseWriter, r *http.Request) {
 type inMsg struct {
 	text []byte
 	bin  []byte
-	err  error
 }
 
 type refSegment struct {
@@ -123,6 +127,10 @@ type transcriptionJob struct {
 	writeMu  sync.Mutex
 
 	endpoint string
+	key      string
+	print    string
+	gen      uint64
+	client   *http.Client
 	model    string
 	langHint string
 	prompt   string
@@ -165,6 +173,10 @@ func (j *transcriptionJob) sendFatal(code, msg string) {
 		return
 	}
 	j.logf("ends: %s %s", code, msg)
+	if j.c == nil {
+		j.cancel()
+		return
+	}
 	_ = j.send(wire.TranscriptionFrame{Type: wire.TFError, Code: code, Message: msg, Fatal: true})
 	_ = j.c.Close(websocket.StatusNormalClosure, "")
 	j.cancel()
@@ -174,10 +186,10 @@ func (j *transcriptionJob) readLoop() {
 	for {
 		typ, b, err := j.c.Read(j.ctx)
 		if err != nil {
-			select {
-			case j.in <- inMsg{err: err}:
-			case <-j.ctx.Done():
+			if j.ctx.Err() == nil && !j.fatalSent.Load() {
+				j.logf("the manager closed the job (%s)", closeWhy(err))
 			}
+			j.cancel()
 			return
 		}
 		m := inMsg{text: b}
@@ -202,17 +214,15 @@ func (j *transcriptionJob) run() {
 			close(j.work)
 			<-j.workDone
 		}
-		_ = j.c.Close(websocket.StatusNormalClosure, "")
+		if j.c != nil {
+			_ = j.c.Close(websocket.StatusNormalClosure, "")
+		}
 	}()
 	go j.readLoop()
 
 	for {
 		select {
 		case m := <-j.in:
-			if m.err != nil {
-				j.logf("the manager closed the job (%s)", closeWhy(m.err))
-				return
-			}
 			if m.bin != nil {
 				if j.started && !j.ended {
 					j.onAudio(m.bin)
@@ -246,6 +256,14 @@ func closeWhy(err error) string {
 }
 
 func (j *transcriptionJob) onFrame(raw []byte) {
+	if err := checkStrictJSONObject(raw, maxFrameBytes); err != nil {
+		j.sendFatal(wire.TEBadFrame, "a text frame that is not valid JSON")
+		return
+	}
+	if err := validateSchemaKeys(raw, reflect.TypeOf(wire.TranscriptionFrame{})); err != nil {
+		j.sendFatal(wire.TEBadFrame, "a text frame with an unsupported key spelling")
+		return
+	}
 	var f wire.TranscriptionFrame
 	if err := json.Unmarshal(raw, &f); err != nil {
 		j.sendFatal(wire.TEBadFrame, "a text frame that is not JSON")
@@ -261,7 +279,7 @@ func (j *transcriptionJob) onFrame(raw []byte) {
 		if !j.started || j.ended {
 			return
 		}
-		if f.At == nil || *f.At < 0 {
+		if f.At == nil || *f.At < 0 || !validRecordingTime(*f.At) {
 			j.sendFatal(wire.TEBadFrame, "a seek without at")
 			return
 		}
@@ -297,22 +315,33 @@ func (j *transcriptionJob) onStart(f wire.TranscriptionFrame) {
 	if f.Mode == wire.TranscriptionReplay {
 		j.mode = wire.TranscriptionReplay
 	}
-	endpoint, err := j.pl.form.sttEndpoint()
+	cfg := j.pl.snapshot()
+	endpoint, err := cfg.form.sttEndpoint()
 	if err != nil || endpoint == "" {
 		j.sendFatal(wire.TENoUpstream, "no transcription server URL is configured")
 		return
 	}
 	j.endpoint = endpoint
-	j.model = j.pl.form.sttModel()
-	j.langHint = j.pl.form.languageHint()
+	j.key = cfg.key
+	j.print = fingerprint(cfg.key, cfg.form)
+	j.gen = cfg.gen
+	j.client = cfg.client
+	j.model = cfg.form.sttModel()
+	j.langHint = cfg.form.languageHint()
 	j.prompt = glossaryPrompt(f.Glossary)
-	j.vadSilenceSamples = durationToSamples(j.pl.form.vadSilence())
-	j.liveWindowSamples = durationToSamples(j.pl.form.liveWindow())
+	j.vadSilenceSamples = durationToSamples(cfg.form.vadSilence())
+	j.liveWindowSamples = durationToSamples(cfg.form.liveWindow())
 	j.preRollBytes = int(durationToSamples(preRollDuration)) * 2
 
 	at := 0.0
-	if f.At != nil && *f.At > 0 {
-		at = *f.At
+	if f.At != nil {
+		if !validRecordingTime(*f.At) {
+			j.sendFatal(wire.TEBadFrame, "an invalid start time")
+			return
+		}
+		if *f.At > 0 {
+			at = *f.At
+		}
 	}
 	j.inPos = secToSamples(at)
 	j.bufStart = j.inPos
@@ -382,24 +411,36 @@ func (j *transcriptionJob) onAudio(raw []byte) {
 	}
 }
 
+func (j *transcriptionJob) trimLiveSilence() {
+	if len(j.buf) > j.preRollBytes {
+		drop := (len(j.buf) - j.preRollBytes) &^ 1
+		j.buf = append(j.buf[:0:0], j.buf[drop:]...)
+		j.bufStart += int64(drop / 2)
+	}
+	if j.inPos-j.lastAck >= ackEverySamples {
+		j.lastAck = j.inPos
+		j.enqueue(workItem{kind: workAck, at: samplesToSec(j.inPos)})
+	}
+}
+
 func (j *transcriptionJob) stepLive(quietSamples int64) {
 	if j.vad.utterSpeech == 0 {
 		// Pure silence before speech onset: retain only preRollBytes so Whisper never
 		// receives long silent stretches and live ack keeps advancing.
-		if len(j.buf) > j.preRollBytes {
-			drop := (len(j.buf) - j.preRollBytes) &^ 1
-			j.buf = append(j.buf[:0:0], j.buf[drop:]...)
-			j.bufStart += int64(drop / 2)
-		}
-		if j.inPos-j.lastAck >= ackEverySamples {
-			j.lastAck = j.inPos
-			j.enqueue(workItem{kind: workAck, at: samplesToSec(j.inPos)})
-		}
+		j.trimLiveSilence()
+		return
+	}
+
+	minSpeechSamples := durationToSamples(minLiveSpeech)
+	if j.vad.utterSpeech < minSpeechSamples && quietSamples >= j.vadSilenceSamples {
+		// Brief non-speech transient (click/tap/cough) followed by a full pause:
+		// discard it instead of buffering silence until live_window_s expires.
+		j.vad.clearUtterance()
+		j.trimLiveSilence()
 		return
 	}
 
 	bufSamples := int64(len(j.buf) / 2)
-	minSpeechSamples := durationToSamples(minLiveSpeech)
 	shouldSplit := bufSamples >= j.liveWindowSamples ||
 		(j.vad.utterSpeech >= minSpeechSamples && quietSamples >= j.vadSilenceSamples)
 	if shouldSplit {
@@ -531,7 +572,10 @@ func (j *transcriptionJob) worker() {
 			hasRefs := len(item.refs) > 0
 			res, lat, err := j.transcribeWithRetries(item.pcm, item.from, hasRefs)
 			if err != nil {
-				j.pl.board.set(serviceASR, err, 0, sourceUse)
+				if j.ctx.Err() != nil {
+					return
+				}
+				j.pl.recordIfCurrent(j.gen, j.print, serviceASR, err, 0, sourceUse)
 				consecFails++
 				code := transcriptionCode(err)
 				if !isTransient(err) || consecFails >= maxConsecFails {
@@ -563,12 +607,13 @@ func (j *transcriptionJob) worker() {
 				continue
 			}
 
+			wasFailing := consecFails > 0
 			consecFails = 0
 			succeeded++
 			sessions++
 			totalSeconds += res.duration
-			if sessions == 1 {
-				j.pl.board.set(serviceASR, nil, lat, sourceUse)
+			if sessions == 1 || wasFailing {
+				j.pl.recordIfCurrent(j.gen, j.print, serviceASR, nil, lat, sourceUse)
 			}
 			for _, seg := range res.sentences {
 				_ = j.send(wire.TranscriptionFrame{
@@ -625,7 +670,7 @@ func (j *transcriptionJob) transcribeWithRetries(pcm []byte, chunkStart float64,
 		}
 		began := time.Now()
 		callCtx, cancel := context.WithTimeout(j.ctx, chunkTimeout)
-		res, err := transcribeWAV(callCtx, j.pl.client, j.endpoint, j.pl.key, j.model, j.langHint, j.prompt, pcm, chunkStart)
+		res, err := transcribeWAV(callCtx, j.client, j.endpoint, j.key, j.model, j.langHint, j.prompt, pcm, chunkStart)
 		cancel()
 		if err == nil {
 			return res, time.Since(began), nil

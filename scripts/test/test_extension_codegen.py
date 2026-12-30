@@ -134,6 +134,18 @@ class ExtensionCodegenTests(unittest.TestCase):
         with self.assertRaisesRegex(GEN.SchemaError, "cyclic validation alias"):
             self.definitions({"First": {"$ref": "#/$defs/Second"}, "Second": {"$ref": "#/$defs/First"}})
 
+    def test_payload_choice_preserves_required_groups(self):
+        fields = {k: {"type": "string"} for k in ("id", "body", "receipt", "target")}
+        schema = {"type": "object", "properties": fields, "required": ["target"],
+                  "oneOf": [{"required": ["id", "body"]}, {"required": ["receipt"]}]}
+        ts = GEN.gen_ts(self.definitions({"Change": schema}))
+        self.assertIn("target: string;", ts)
+        self.assertIn("{ id: string; body: string; receipt?: never }", ts)
+        self.assertIn("{ id?: never; body?: never; receipt: string }", ts)
+        for invalid in ([], ["id"], ["target"], ["unknown"], ["receipt", "receipt"]):
+            with self.subTest(invalid=invalid), self.assertRaises(GEN.SchemaError):
+                self.definitions({"Change": dict(schema, oneOf=[schema["oneOf"][0], {"required": invalid}])})
+
     def test_invalid_payload_choice_is_not_guessed(self):
         with self.assertRaisesRegex(GEN.SchemaError, "single required payload"):
             self.definitions({"Bad": {"type": "object", "properties": {"payload": {"type": "string"}},
@@ -205,6 +217,58 @@ class ExtensionCodegenTests(unittest.TestCase):
             r"public init\(`extension`: String = \"\", ui: String\? = nil, state: String\? = nil, "
             r"actions: \[ExtensionNotifyAction\]\? = nil, category: ExtensionNotificationCategoryID\? = nil\)",
         )
+
+    def test_swift_union_splits_equality_and_hashing_into_never_inlined_helpers(self):
+        # #38731: compiler-synthesized Equatable / Hashable on large tagged unions allocates stack slots for every
+        # variant simultaneously in -Onone builds. Generated Swift unions must dispatch == and hash(into:) through
+        # one indirect function value into @inline(never) per-variant helpers.
+        swift = GEN.gen_swift(GEN.for_apps(GEN.load()))
+        self.assertIn("public static func == (lhs: Self, rhs: Self) -> Bool {", swift)
+        self.assertIn("private static func equalText(_ lhs: Self, _ rhs: Self) -> Bool {", swift)
+        self.assertIn("public func hash(into hasher: inout Hasher) {", swift)
+        self.assertIn("private static func hashText(_ value: Self, into hasher: inout Hasher) {", swift)
+
+    def test_for_apple_prunes_unreferenced_definitions_and_keeps_transitive_dependencies(self):
+        apps = GEN.for_apps(GEN.load())
+        apple_apps = GEN.for_apple(apps, GEN.APPLE_EXTENSION_ROOTS)
+        # Every root is retained, transitive dependencies like View/Component stay intact, and Hub/Web-only schemas are dropped.
+        for kept in ("View", "Component", "Manifest", "SurfaceStreamEnvelope", "MessagingPart"):
+            self.assertIn(kept, apple_apps)
+        for pruned in ("CodeIntelMachineID", "OffloadState", "OffloadItemKind"):
+            self.assertIn(pruned, apps)
+            self.assertNotIn(pruned, apple_apps)
+        self.assertLess(len(apple_apps), len(apps))
+        with self.assertRaises(GEN.SchemaError):
+            GEN.for_apple(apps, ("DoesNotExist",))
+
+    def test_swift_compact_decoders_use_property_wrappers_and_preserve_strict_stream_decoders(self):
+        definitions = self.definitions({
+            "Child": {"type": "object", "properties": {"label": {"type": "string"}}, "required": ["label"]},
+            "Card": {"type": "object", "properties": {
+                "title": {"type": "string"},
+                "subtitle": {"type": "string"},
+                "count": {"type": "integer"},
+                "active": {"type": "boolean"},
+                "child": {"$ref": "#/$defs/Child"},
+                "snake_key": {"type": "string"},
+            }, "required": ["title", "count", "active", "child"]},
+            "StrictEnvelope": {"type": "object", "properties": {"op": {"const": "ping"}, "seq": {"type": "integer"}},
+                               "required": ["op", "seq"], "x-preserve-required": True},
+        })
+        swift = GEN.gen_swift(definitions, imports=["PersonaWire"], compact_decoders=True)
+        self.assertIn("import PersonaWire", swift)
+        self.assertIn("public struct ExtensionChild: Codable, Hashable, Sendable, LossyDefaultValue {", swift)
+        self.assertIn("public static var lossyDefault: Self { Self() }", swift)
+        self.assertIn("@DefaultEmpty public var title: String", swift)
+        self.assertIn("@LossyOptional public var subtitle: String?", swift)
+        self.assertIn("@LossyDefault public var count: Int", swift)
+        self.assertIn("@DefaultFalse public var active: Bool", swift)
+        self.assertIn("@LossyDefault public var child: ExtensionChild", swift)
+        self.assertIn("self._title = DefaultEmpty(wrappedValue: title)", swift)
+        self.assertIn('case snakeKey = "snake_key"', swift)
+        # Compact legacy structs omit manual init(from:); preserve_required stream envelopes keep strict decoding.
+        self.assertEqual(swift.count("public init(from decoder: Decoder) throws {"), 1)
+        self.assertIn("self.seq = try c.decode(Int.self, forKey: .seq)", swift)
 
 
 if __name__ == "__main__":

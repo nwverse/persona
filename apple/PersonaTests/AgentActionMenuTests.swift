@@ -133,6 +133,45 @@ import PersonaWire
         #expect(edited.items.map(\.id) == original.items.map(\.id).filter { !removed.contains($0) })
     }
 
+    @Test func screenPlacementHidesOnlyInTheConversationHeader() throws {
+        let s = try session()
+        let region = try #require(SecondaryPlacementRegion.registrations(on: .iPhone).first {
+            $0.id == HeaderActionPlacement.region.id
+        })
+        let released = UIPlacementBucket(
+            scope: UIPlacementScope("global"),
+            regionId: region.id,
+            entries: [UIPlacementEntry(id: HeaderActionPlacement.screen.id,
+                                       binding: .init(hosts: ["ios"]),
+                                       visibility: .hidden)]
+        )
+        let hiddenBucket = UIPlacementBucket(
+            scope: UIPlacementScope(AppleUIPlacementScope.iPhone.rawValue),
+            regionId: region.id,
+            entries: [UIPlacementEntry(id: HeaderActionPlacement.screen.id, visibility: .hidden)]
+        )
+        let hiddenProjection = UIPlacementProjection(
+            layout: .init(baseline: [released], overrides: [hiddenBucket]),
+            recommendation: .init(baseline: [released]),
+            scope: .iPhone,
+            region: region
+        )
+        let restoredProjection = UIPlacementProjection(
+            layout: .init(baseline: [released], overrides: []),
+            recommendation: .init(baseline: [released]),
+            scope: .iPhone,
+            region: region
+        )
+
+        let rowMenu = AgentActionFacts(session: s, screen: true)
+        let headerHidden = AgentActionFacts(session: s, screen: true, headerActionProjection: hiddenProjection)
+        let headerRestored = AgentActionFacts(session: s, screen: true, headerActionProjection: restoredProjection)
+
+        #expect(rowMenu.items.contains { $0.id == .screen })
+        #expect(!headerHidden.items.contains { $0.id == .screen })
+        #expect(headerRestored.items.contains { $0.id == .screen })
+    }
+
     @Test func shareAppearsFirstInMoreMenuForAgentSessionsOnly() throws {
         let agent = try session()
         let withShare = AgentActionFacts(session: agent, canShare: true)
@@ -183,22 +222,15 @@ import PersonaWire
         #expect(requested.first?.value?.split(separator: ",").contains(Substring(UIPlacementHello.feature)) == true)
     }
 
-    /// Move To… (#11516): with the hub's `direction_sessions` and a session the owner may file, the session group
-    /// gains it after the to-do's own entries, so it reads apart from Move to Another To-do…; without its choices
-    /// (no feature, another manager's page, an Agent that follows its supervised task) the inventory is as before.
-    @Test func moveToIsOfferedOnlyWithItsChoices() throws {
+    /// Manual direction filing (`Move To…`) is retired (#44826): the Agent menu never offers `.moveTo`.
+    @Test func moveToIsRetiredFromAgentMenu() throws {
         let s = try session()
-        let without = AgentActionFacts(session: s, todoHub: true)
-        #expect(!without.items.contains { $0.id == .moveTo })
-        let choices = [DirectionFilings.Choice(id: "lead-a", name: "Product"), DirectionFilings.Choice(id: "lead-b", name: "Ops")]
-        let with = AgentActionFacts(session: s, todoHub: true, moveChoices: choices)
-        let ids = with.items.map(\.id)
-        #expect(ids.filter { $0 != .moveTo } == without.items.map(\.id), "nothing else moves")
-        let move = try #require(ids.firstIndex(of: .moveTo))
-        #expect(ids[move - 1] == .unlinkTodo && ids[move + 1] == .stopLoop)
-        #expect(with.items[move].group == .session)
-        #expect(with != without, "a change of the choices rebuilds the menu")
-        #expect(with == AgentActionFacts(session: s, todoHub: true, moveChoices: choices))
+        let facts = AgentActionFacts(session: s, todoHub: true)
+        let ids = facts.items.map(\.id)
+        #expect(ids.contains(.unlinkTodo))
+        #expect(ids.contains(.stopLoop))
+        let unlinkIndex = try #require(ids.firstIndex(of: .unlinkTodo))
+        #expect(ids[unlinkIndex + 1] == .stopLoop)
     }
 
     @Test func hostedTaskKeepsOneDetailsEntryAndItsOtherTodoActions() throws {

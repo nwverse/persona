@@ -77,6 +77,7 @@ DOMAINS = [
     "page_counts_mock",  # A paged session read with its counts, MOCK_PAGE_COUNTS
     "space_order_mock",  # the Agents list's space order from the hub (#19276), MOCK_SPACE_ORDER
     "orca_workers_mock",  # Orca workers folded into their coordinator's chat as side sessions (#4575), MOCK_ORCA_WORKERS
+    "orca_bots_mock",  # Orca bots in Agents > Bots with their state, question and Home Chat (#41197), MOCK_ORCA_BOTS
     "task_skip_mock",  # One scheduled occurrence, MOCK_SKIP_OCCURRENCE
     "outside_directions_mock",  # conversationless reporting directions (#8236), MOCK_OUTSIDE_DIRECTIONS
     "direction_sessions_mock",  # Move To… and one direction's page (#11516), MOCK_DIRECTION_SESSIONS
@@ -84,6 +85,7 @@ DOMAINS = [
     "unconfirmed_read_mock",  # a read-only command card its computer did not confirm (read_paths_unconfirmed), MOCK_UNCONFIRMED_READ
     "meeting_finishing_mock",  # a meeting's final pass in progress for shots of the minutes line (#13461), MOCK_MEETING_FINISHING
     "recordings_now_mock",  # meetings recorded now (GET /api/v1/recordings?now=1, #21156), MOCK_RECORDING_NOW
+    "meeting_actions_mock",  # MOCK_MEETING_ACTIONS: rules and bot attendance; observe writes before both join domains
     "lark_meeting_join_mock",  # the Feishu meeting bot joins a meeting the owner picks (/api/v1/meetings/lark/…), MOCK_LARK_MEETING_JOIN; before recording_stop_mock, whose stop it hands a recording
     "meetings_mock",  # the assistant joins and books online meetings at any provider (/api/v1/meetings/…), MOCK_MEETINGS
     "recording_stop_mock",  # stopping a meeting from any device (…/stop, #22551) and its reminders (…/keep, #22603), MOCK_STOP_GRACE
@@ -111,7 +113,6 @@ DOMAINS = [
     "orca_chat_starts_mock",  # the server's "Start new Agents as Orca chats" switch (#17650), MOCK_ORCA_CHAT_STARTS
     "signed_out_launcher_mock",  # the Mac Studio's default claude signed out, in New Agent (#24277), MOCK_SIGNED_OUT_LAUNCHER
     "own_service_signed_in_mock",  # which computers are signed in for MOCK_OWN_SERVICE_SKIP, MOCK_OWN_SERVICE_SIGNED_IN
-    "prompt_cache_mock",  # an idle Agent whose prompt cache expired, for the line over its composer (#18249), MOCK_PROMPT_CACHE
     "plan_start_mock",  # open plan start presentation reason and legacy variant (#17853, #18546), MOCK_PLAN_START_REASON
     "feishu_group_access_mock",  # Lark bot group access policy and fixtures (#16848, #18546), MOCK_BOT_GROUP
     "sent_shapes_mock",  # sent photo hit-area fixtures (#18234, #18546), MOCK_SENT_SHAPES
@@ -126,7 +127,9 @@ DOMAINS = [
     "reply_translation_mock",  # a reply translated block by block, POST /api/v1/translate/message (#20662), MOCK_REPLY_TRANSLATE
     "reply_table_mock",  # a long reply with a table mid-reply whose cells wrap on a phone (#21184), MOCK_REPLY_TABLE
     "reply_files_mock",  # answers naming files on the computer: pictures as thumbnails, the rest folded (#25541), MOCK_REPLY_FILES
+    "reply_pages_mock",  # answers showing HTML pages, one tall, one gone, one whose computer is away (#41216), MOCK_REPLY_PAGES
     "direction_clear_mock",  # iOS direction /clear and its earlier transcript (#20862)
+    "direction_okr_mock",  # a direction's OKR board and the task board it is a card on (#42208), MOCK_DIRECTION_OKR
     "agent_autoname_mock",  # Auto Rename on request (POST …/autoname, GET /mock/agent-autoname), MOCK_AGENT_AUTONAME (#32843)
     "schedule_outcomes_mock",  # scheduled runs in every phase from the start (#31885, #32067), MOCK_SCHEDULE_OUTCOMES
     "quiet_run_mock",  # a scheduled run that ended as nothing to report (#20495), MOCK_QUIET_RUN
@@ -141,6 +144,7 @@ DOMAINS = [
     "turn_changes_mock",  # the Changed files card's switch, GET / PUT /api/v1/agents/turn-changes/settings (#23287), MOCK_TURN_CHANGES
     "message_pictures_mock",  # a message of yours with n pictures, drawn as one block (#23286), MOCK_MESSAGE_PICTURES
     "conversation_order_mock",  # the Assistant's own conversation order on GET / PUT /api/v1/assistant (#23285), MOCK_CONVERSATION_ORDER
+    "conversation_groups_mock",  # chats with tags, conversation groups and tag filters (#25987), MOCK_CONVERSATION_GROUPS
     "feature_channels_mock",  # the feature channel and each lab's decision on GET / PUT /api/v1/assistant (#35374), MOCK_FEATURE_CHANNELS
     "refusal_answering_mock",  # after an upstream refusal the fallback model answers (#24276), MOCK_MODEL_FALLBACK=answering
     "home_terminal_mock",  # each computer's home space, My terminals (POST …/panes {home}, #24421), MOCK_HOME_TERMINAL
@@ -156,7 +160,9 @@ DOMAINS = [
     "today_times_mock",  # the Today card's task rows with the hub's times (#25119, #25225), MOCK_TODAY_AT
     "row_steps_mock",  # In Progress rows' step counts, checklists, summaries and subtasks (#25668), MOCK_ROW_STEPS
     "card_again_mock",  # a pending card pushed again with a later created_at (#24527), GET /mock/ask-again
+    "card_churn_mock",  # a pending card withdrawn, made again or changed under an open terminal (#38698), GET /mock/card-churn
     "screen_held_mock",  # Claude Code's held message from another session as a card (#25941), MOCK_SCREEN_HELD
+    "screen_plugin_ask_mock",  # Claude Code's question about turning on a plugin, before and after #38023, MOCK_SCREEN_PLUGIN
     "still_running_mock",  # a closed task's Agent still running something: still_running on close (#25811), MOCK_STILL_RUNNING
     "link_press_mock",  # links to press and hold at the end of the main conversation (#26211), MOCK_LINK_PRESS
     "assistant_archived_mock",  # n archived Persona chats for the drawer's and All Chats' Archived (#25970), MOCK_ASSISTANT_ARCHIVED
@@ -175,8 +181,14 @@ DOMAINS = [
     "sent_ledger_mock",  # the MOCK_AUTO_ALLOW main-chat card (#30587); its MOCK_SENT ledger and auto-allow-rules routes stay wired from mock_hub.py
     "agent_communication_mock",  # default-off Agent outbound communication switch + scoped grant (#31885), MOCK_AGENT_COMMUNICATION
     "telemetry_sdk_mock",  # Sentry SDK envelopes and the telemetry_sdk feature (#35649, #35954), MOCK_TELEMETRY_SDK
+    "model_queue_mock",  # an Antigravity Agent that takes a model picked while it works for after its turn (#38181), MOCK_MODEL_QUEUE
     "math_inline_mock",  # an Agents chat with inline formulas in its reply (#36057), MOCK_MATH_INLINE
     "plan_unverified_mock",  # an unverified plan task and the owner's own confirmation (#35900 follow-up), MOCK_PLAN_UNVERIFIED
+    "approvals_mock",  # card submission counts and a blocked task decision, MOCK_APPROVALS
+    "sharing_mock",  # first-use conversation links and document reviews, MOCK_SHARING
+    "swarm_mock",  # main Assistant and widget worker Live Swarm Board, MOCK_SWARM
+    "big_download_mock",  # downloads of hundreds of MB from disk, Range / If-Range and their faults (#37542), MOCK_BIG_DOWNLOAD
+    "skill_catalog_mock",  # a chat's skills for its / and @ lists (#6171), MOCK_SKILL_CATALOG
 ]
 
 METHODS = ("GET", "POST", "PUT", "PATCH", "DELETE")

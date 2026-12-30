@@ -55,12 +55,14 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
@@ -94,6 +96,7 @@ import persona.spacepro.state.SpatialTypographyScale
  * - Micro-OLED typography: >= 17 sp Medium+ body, >= 14 sp Medium metadata.
  */
 object SpatialTokens {
+    const val InterfaceFontScaleCap = 1.35f
     val HitMin = 60.dp
     val CompactHitMin = 56.dp
     val GapMin = 16.dp
@@ -103,11 +106,29 @@ object SpatialTokens {
     val WindowRadius = 28.dp
     val CardInset = 12.dp
     val CardRadius = 16.dp
+    val OrnamentClearance = HitMin - CardInset
+    val OverviewColumnsWidth = 740.dp
+    val OverviewTilesWidth = 840.dp
+    val OverviewTileHeight = 122.dp
+    val OverviewChartWidth = 62.dp
+    val OverviewChartHeight = 27.dp
+    val CompactThreadWidth = 380.dp
+    val WideThreadWidth = 640.dp
     val ControlRadius = 14.dp
     val PillRadius = 999.dp
     val MarkSize = 38.dp
     val ComposerInset = 8.dp
     val ReadingWidth = 780.dp
+    val UserMessageWidth = 660.dp
+    val AnswerWidth = 760.dp
+    val SidebarWidth = 292.dp
+    val WelcomeWidth = 640.dp
+    val WelcomeMark = 100.dp
+    val WelcomeRadius = 26.dp
+    val BrandMark = 44.dp
+    val SmallIcon = 20.dp
+    val ControlElevation = 4.dp
+    val TerminalToolbarMaxHeight = 220.dp
     val BodyFontSize = 17.sp
     val MetaFontSize = 14.sp
     val Heading5FontSize = 15.sp
@@ -121,6 +142,21 @@ object SpatialTokens {
     val OrbStage = 160.dp
     val SummaryBadgeMaxWidth = 180.dp
     val PhotoTileMaxWidth = 560.dp
+    val Hairline = 1.dp
+    val MicroGap = 2.dp
+    val ProgressTrackHeight = 3.dp
+    val TightGap = 4.dp
+    val CompactGap = 6.dp
+    val StatusDotSize = 10.dp
+    val InlineBannerPaddingVertical = 10.dp
+    val PanelPaddingVertical = 14.dp
+    val PanelPaddingHorizontal = 18.dp
+    val FieldPaddingHorizontal = 14.dp
+    val FieldPaddingVertical = 14.dp
+    val PreviewPortFieldWidth = 204.dp
+    val PreviewPathFieldWidth = 228.dp
+    val PreviewViewportCompactHeight = 280.dp
+    val PreviewViewportHeight = 400.dp
 }
 
 /** Calm spatial motion specs matching Apple visionOS & PICO OS 6 spring physics. */
@@ -486,6 +522,18 @@ internal object SpatialTerminalAnsiTokens {
     fun forTheme(isDark: Boolean): LongArray = if (isDark) Dark else Light
 }
 
+/** Match the Android control scale without importing its incompatible phone Compose UI runtime. */
+internal fun Density.spatialInterfaceDensity(): Density =
+    if (fontScale <= SpatialTokens.InterfaceFontScaleCap) this else Density(density, SpatialTokens.InterfaceFontScaleCap)
+
+/** Apply only to navigation and controls. The transcript and editor keep the system reading scale. */
+@Composable
+internal fun SpatialInterface(content: @Composable () -> Unit) {
+    val density = LocalDensity.current
+    val controls = remember(density) { density.spatialInterfaceDensity() }
+    CompositionLocalProvider(LocalDensity provides controls, content = content)
+}
+
 val LocalSpatialPalette = staticCompositionLocalOf { SpatialPalettes.Light }
 
 /** Reflects system Reduce Motion (`Settings.Global.ANIMATOR_DURATION_SCALE == 0f`) across all spatial windows. */
@@ -771,6 +819,19 @@ fun StatusDot(color: Color, size: Dp = 10.dp) {
     Box(modifier = Modifier.size(size).clip(CircleShape).background(color))
 }
 
+/** The launcher artwork gives people the same point of recognition on entry and in the sidebar. */
+@Composable
+internal fun SpatialBrandMark(large: Boolean = false) {
+    val radius = if (large) SpatialTokens.WelcomeRadius else SpatialTokens.CardInset
+    androidx.compose.foundation.Image(
+        painter = painterResource(R.mipmap.ic_spatial_launcher),
+        contentDescription = null,
+        modifier = Modifier
+            .size(if (large) SpatialTokens.WelcomeMark else SpatialTokens.BrandMark)
+            .clip(RoundedCornerShape(radius)),
+    )
+}
+
 @Composable
 fun SessionMark(@DrawableRes icon: Int, modifier: Modifier = Modifier) {
     val palette = LocalSpatialPalette.current
@@ -917,6 +978,7 @@ fun localizedNotice(raw: String): String {
 
 @StringRes
 internal fun coreOrHubErrorRes(lower: String): Int? = when (lower) {
+    persona.spacepro.state.ORB_REVIEW_PENDING_NOTICE -> R.string.spacepro_orb_review_pending
     "core_err_start_rejected" -> R.string.spacepro_err_core_start_rejected
     "core_err_api_no_gpu" -> R.string.spacepro_err_core_api_no_gpu
     "core_err_api_overloaded" -> R.string.spacepro_err_core_api_overloaded
@@ -978,6 +1040,7 @@ fun localizedPairingError(rawCode: String): String {
         lower == "invalid_https_address" -> stringResource(R.string.spacepro_pair_error_https_required)
         lower == "invalid_hub_endpoint" -> stringResource(R.string.spacepro_pair_error_invalid_endpoint)
         lower == "secure_storage_unavailable" -> stringResource(R.string.spacepro_pair_error_storage_unavailable)
+        lower == "too_many_routes" -> stringResource(R.string.spacepro_pair_error_too_many_routes)
         lower == "password_login_in_progress" -> stringResource(R.string.spacepro_pair_error_password_in_progress)
         lower == "password_login_unavailable" -> stringResource(R.string.spacepro_pair_error_password_unavailable)
         lower == "password_login_disabled" -> stringResource(R.string.spacepro_pair_error_password_disabled)
@@ -1000,13 +1063,9 @@ fun localizedPairingError(rawCode: String): String {
 
 @Composable
 fun localizedVoiceError(rawCode: String?): String = when (rawCode) {
-    "record_audio_permission_required" -> stringResource(R.string.spacepro_voice_error_permission_required)
-    "record_audio_permission_denied" -> stringResource(R.string.spacepro_voice_error_permission_denied)
-    "audio_record_init_failed" -> stringResource(R.string.spacepro_voice_error_mic_init)
-    "audio_record_failed" -> stringResource(R.string.spacepro_voice_error_mic_read)
     null, "" -> stringResource(R.string.spacepro_voice_error_generic)
     else -> if (rawCode.all { it.isLowerCase() || it.isDigit() || it == '_' }) {
-        stringResource(R.string.spacepro_voice_error_generic)
+        stringResource(persona.spacepro.voice.voiceErrorTextRes(rawCode))
     } else {
         rawCode
     }

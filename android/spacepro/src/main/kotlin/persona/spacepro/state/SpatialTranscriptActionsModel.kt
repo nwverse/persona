@@ -13,6 +13,7 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
 import persona.core.contracts.Item
+import persona.core.contracts.ProtocolCompatibility
 import persona.core.domain.ShareRedact
 
 /** Redacted quote excerpt staged from a committed transcript row for insertion into a session draft (Wave 38). */
@@ -88,13 +89,13 @@ object SpatialTranscriptActionsModel {
     private val MULTISPACE_REGEX = Regex("""\s+""")
     private val NEWLINE_REGEX = Regex("""[\r\n]+""")
     private val BACKTICK_RUN_REGEX = Regex("""`+""")
-    private val PERSONA_CONTEXT_BLOCK_REGEX = Regex("""<persona-context\b([^>]*)>([\s\S]*?)</persona-context>""")
+    private val PERSONA_CONTEXT_BLOCK_REGEX = Regex("""<(persona|jarvis)-context\b((?:[^>"']|"[^"]*"|'[^']*')*)(?<!/)>([\s\S]*?)</\1-context>""")
     private val TAG_ATTR_REGEX = Regex("""(\w+)\s*=\s*(?:"([^"]*)"|'([^']*)')""")
     private val HTML_ENTITY_REGEX = Regex("""&(quot|apos|lt|gt|amp|#\d+|#[xX][0-9a-fA-F]+);""")
     private val LEGACY_COMPACTION_RECOVERY_TITLES = setOf(
         "Compaction recovery",
-        "压缩恢复块",
-        "圧縮後の復元",
+        "压缩恢复块", // i18n-ignore: legacy hub title to match
+        "圧縮後の復元", // i18n-ignore: legacy hub title to match
     )
     private val SUMMARY_FIELDS = listOf(
         "command",
@@ -113,7 +114,7 @@ object SpatialTranscriptActionsModel {
     }
     private val EXPORT_REDACT_OPTIONS = ShareRedact.Options(preservePairingLinks = false)
     private val DISPLAY_TIME_FORMATTER: DateTimeFormatter = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm")
-    private const val HUB_CUT_MARK = "\n…（已截断"
+    private const val HUB_CUT_MARK = "\n…（已截断" // i18n-ignore: hub cut marker to match
     private const val EXPORT_INPUT_MAX_CODEPOINTS = 4000
     private const val EXPORT_RESULT_MAX_CODEPOINTS = 4000
     internal const val DEFAULT_TRUNCATED_NOTICE = "_Some text was not included._"
@@ -272,6 +273,9 @@ object SpatialTranscriptActionsModel {
                         SpatialSearchableSlice(rowIndex = idx, stableId = row.stableId, searchableText = it)
                     }
                 }
+                is TranscriptRow.SupervisionRow -> redactForClipboard(row.line).takeIf(String::isNotBlank)?.let {
+                    SpatialSearchableSlice(rowIndex = idx, stableId = row.stableId, searchableText = it)
+                }
                 is TranscriptRow.ToolGroupRow -> {
                     val text = row.steps.joinToString(" ") { "${it.name} ${it.detail}" }.trim()
                     val safe = redactForClipboard(text)
@@ -427,7 +431,11 @@ object SpatialTranscriptActionsModel {
                     } else {
                         entity.substring(1).toIntOrNull(10)
                     }
-                    if (code != null && code in 1..0x10FFFF) String(Character.toChars(code)) else match.value
+                    if (code != null && code in 1..0x10FFFF && code !in 0xD800..0xDFFF) {
+                        String(Character.toChars(code))
+                    } else {
+                        match.value
+                    }
                 } else {
                     match.value
                 }
@@ -458,11 +466,11 @@ object SpatialTranscriptActionsModel {
             (title == null || title in LEGACY_COMPACTION_RECOVERY_TITLES)
     }
 
-    /** Strips canonical and legacy `<persona-context>` compaction-recovery blocks while preserving user quotes. */
+    /** Strips canonical and legacy compaction-recovery context blocks while preserving user quotes. */
     internal fun stripCompactionRecoveryContexts(raw: String): String {
-        if (!raw.contains("<persona-context")) return raw
+        if (!raw.contains("-context")) return raw
         return PERSONA_CONTEXT_BLOCK_REGEX.replace(raw) { match ->
-            val attrs = parseTagAttrs(match.groupValues[1])
+            val attrs = parseTagAttrs(match.groupValues[2])
             if (isCompactionRecoveryContext(attrs)) "" else match.value
         }
     }
@@ -605,18 +613,30 @@ object SpatialTranscriptActionsModel {
             if (item.kind == "fold" || item.kind == "recap" || item.kind == "turn_duration") continue
 
             if (item.role == "user" && (item.kind == "text" || (item.kind == "image" && item.toolUseId.isNullOrEmpty()))) {
+                val explicitSupervision = item.isSpatialSupervisionNotice()
+                val legacySupervision = if (!explicitSupervision) legacySupervisionNoticeOf(item) else null
+                val isSupervision = explicitSupervision || legacySupervision != null
+                val effectiveInjected = item.effectiveSpatialInjected()?.takeUnless { it.isSupervisionNotice() }
                 val label = when {
-                    item.injected != null -> words.persona
+                    isSupervision || effectiveInjected != null -> words.persona
                     !item.from.isNullOrBlank() -> words.from(collapseSingleLine(redactForClipboard(item.from.orEmpty())))
                     else -> words.you
                 }
                 val serverCut = (item.fullSize ?: 0) > 0
                 val body = when {
                     item.kind == "image" -> "_[${words.image}]_"
-                    item.injected != null -> {
+                    isSupervision -> {
+                        val line = if (explicitSupervision) {
+                            item.spatialSupervisionDisplayLine()
+                        } else {
+                            legacySupervision?.line?.let(ProtocolCompatibility::stripSupervisionTags)?.trim().orEmpty()
+                        }
+                        redactForClipboard(line).trim()
+                    }
+                    effectiveInjected != null -> {
                         val parts = listOfNotNull(
-                            item.injected?.line?.let(::redactForClipboard)?.trim()?.takeIf(String::isNotEmpty),
-                            item.injected?.detail?.let(::redactForClipboard)?.trim()?.takeIf(String::isNotEmpty),
+                            effectiveInjected.line.let(::redactForClipboard).trim().takeIf(String::isNotEmpty),
+                            effectiveInjected.detail?.let(::redactForClipboard)?.trim()?.takeIf(String::isNotEmpty),
                         )
                         parts.joinToString("\n\n")
                     }

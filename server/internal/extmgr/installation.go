@@ -2,6 +2,7 @@ package extmgr
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -62,14 +63,9 @@ func ResolveInstallation(ctx context.Context, source any, id string) (Installati
 // running process. A restart can change the process without changing the package.
 func BindInstallation(ctx context.Context, source any, id string) (Installation, bool) {
 	slot, ok := ResolveInstallation(ctx, source, id)
-	if !ok || ctx.Err() != nil {
+	if !ok || ctx.Err() != nil || slot.pin() != nil {
 		return Installation{}, false
 	}
-	slot.runtime = slot.currentRuntime()
-	if slot.runtime == nil {
-		return Installation{}, false
-	}
-	slot.generation = slot.runtime.proc.Generation()
 	return slot, true
 }
 
@@ -82,20 +78,24 @@ func (slot Installation) Current(ctx context.Context) bool {
 	return err == nil && live.Enabled() && slot.SamePackage(live) && slot.epoch == live.epoch && slot.activeRuntime() != nil
 }
 
-// currentRuntime also admits a starting or lazy program. Readiness and
+// pin also admits a starting or lazy program. Readiness and
 // the process generation matter once the caller needs a serving run.
-func (slot Installation) currentRuntime() *hubExtension {
+func (slot *Installation) pin() error {
 	if !slot.Enabled() {
-		return nil
+		return storage.ErrUnavailable
 	}
 	row, programs := slot.provider.Record, slot.host.extensions
 	runtime := programs.runtimeAt(row.ID)
-	if runtime == nil || runtime.proc == nil || !runtime.recallNotBefore.Equal(row.InstalledAt) ||
+	if runtime == nil || !runtime.recallNotBefore.Equal(row.InstalledAt) ||
 		runtime.settingsEpoch != nil && *runtime.settingsEpoch != slot.epoch ||
 		!runtime.matchesSettings(programs.reg, slot.provider, slot.epoch) {
-		return nil
+		return storage.ErrUnavailable
 	}
-	return runtime
+	if runtime.proc == nil {
+		return cmp.Or(runtime.err, storage.ErrUnavailable)
+	}
+	slot.runtime, slot.generation = runtime, runtime.proc.Generation()
+	return nil
 }
 
 // Check the committed revision and reject an in-progress or superseded
@@ -105,11 +105,11 @@ func (runtime *hubExtension) matchesSettings(reg *extension.Registry, provider *
 }
 
 func (slot Installation) activeRuntime() *hubExtension {
-	runtime := slot.currentRuntime()
-	if runtime == nil || !runtime.proc.Ready() || !slot.matchesRun(runtime) {
+	live := slot
+	if live.pin() != nil || !live.runtime.proc.Ready() || !slot.matchesRun(live.runtime) {
 		return nil
 	}
-	return runtime
+	return live.runtime
 }
 
 // Ordinary installation requests may start a lazy program. Bound requests
@@ -121,12 +121,22 @@ func (slot Installation) matchesRun(runtime *hubExtension) bool {
 // The caller checks manager availability. Keep the reason tied to the same
 // snapshot as the switch, without exposing a raw bootstrap error to clients.
 func (manager *Manager) verifiedInstallation(ctx context.Context, provider *extension.Extension, epoch uint64) (Installation, assistantwire.CapabilityReasonCode) {
+	approved := provider != nil && manager.extensions.reg.ContributionProvider(ctx, provider)
+	if !approved && provider != nil {
+		if policy := manager.claimedModuleFor(provider.Record.ID); policy != nil {
+			// A claimed module is not a generic alias. Its exact enabled target is admitted here so the existing
+			// Resolve/Bind/Current generation checks can serve runtime takeover without joining ExtensionAliases.
+			status, err := manager.moduleProviderStatus(ctx, policy)
+			approved = err == nil && status.Matched && status.Enabled && status.Provider != nil &&
+				status.Provider.InstallationGeneration == provider.Record.InstalledAt.UnixMicro()
+		}
+	}
 	switch {
 	case epoch%2 != 0 || provider == nil:
 		return Installation{}, assistantwire.CapabilityReasonCodeReadFailed
 	case provider.Problem != "":
 		return Installation{}, assistantwire.CapabilityReasonCodeModuleLoadFailed
-	case !manager.extensions.reg.ContributionProvider(ctx, provider):
+	case !approved:
 		return Installation{}, assistantwire.CapabilityReasonCodeOwnerUnverified
 	}
 	return Installation{host: manager, provider: provider, epoch: epoch}, ""
@@ -192,15 +202,18 @@ func (slot Installation) OffersAPI(id string) bool {
 }
 
 // BindAPI scopes work using an active API contribution to its current process.
-func (slot Installation) BindAPI(ctx context.Context, id string) (context.Context, context.CancelFunc, bool) {
-	if !slot.OffersAPI(id) {
-		return nil, nil, false
+func (slot *Installation) BindAPI(ctx context.Context, id string) (context.Context, context.CancelFunc, error) {
+	if !slot.OffersAPI(id) || ctx.Err() != nil {
+		return nil, nil, ErrNoProvider
 	}
-	runtime := slot.activeRuntime()
-	if runtime == nil {
-		return nil, nil, false
+	if err := slot.pin(); err != nil || slot.generation == 0 {
+		return nil, nil, cmp.Or(err, host.ErrNotRunning)
 	}
-	return runtime.proc.BindRun(ctx)
+	work, cancel, ok := slot.runtime.proc.BindRun(ctx)
+	if !ok {
+		return nil, nil, host.ErrNotRunning
+	}
+	return work, cancel, nil
 }
 
 func (slot Installation) SetEnabled(ctx context.Context, enabled bool, actor string) error {
@@ -240,7 +253,7 @@ func (slot Installation) Archive(ctx context.Context, key string, reference func
 	if err != nil || raw == nil {
 		return nil, err
 	}
-	state, err := loadBusinessStorage(raw)
+	state, err := storage.Load(raw)
 	if err != nil {
 		return nil, err
 	}
@@ -252,17 +265,22 @@ func (slot Installation) Dispatch(out http.ResponseWriter, req *http.Request, pa
 }
 
 func (slot *Installation) dispatch(out http.ResponseWriter, req *http.Request, path string) error {
+	if req.Method != http.MethodGet && req.Method != http.MethodHead &&
+		!slot.host.moduleCallAllowed(req.Context(), slot.provider, false) {
+		return storage.ErrDenied
+	}
 	forward, err := slot.host.installationRequest(req, path)
 	if err != nil {
 		return err
 	}
 	row, programs := slot.provider.Record, slot.host.extensions
 	unlock := programs.lockRuntime(row.ID)
-	runtime := slot.currentRuntime()
-	if runtime == nil || runtime.proxy == nil {
+	live := *slot
+	if live.pin() != nil || live.runtime.proxy == nil {
 		unlock()
 		return storage.ErrStale
 	}
+	runtime := live.runtime
 	lazy := runtime.proc.Spec().OnHTTP
 	if lazy {
 		unlock()
@@ -288,7 +306,10 @@ func (slot *Installation) dispatch(out http.ResponseWriter, req *http.Request, p
 	if programs.runtimeAt(row.ID) != runtime || programs.reg.SettingsMoved(row.ID, slot.epoch) || !slot.matchesRun(runtime) {
 		return storage.ErrStale
 	}
-	slot.host.setCallerHeaders(forward)
+	if forward.Context().Value(internalHTTPKey{}) == nil {
+		// Ordinary extension requests retain the authenticated caller; the trusted internal bridge supplies none.
+		slot.host.setCallerHeaders(forward)
+	}
 	runtime.serveExtensionHTTP(out, forward)
 	return nil
 }
@@ -313,13 +334,27 @@ func (manager *Manager) installationRequest(req *http.Request, path string) (*ht
 	}
 	ctx := context.WithValue(withPrincipal(req.Context(), caller), installationHTTP{}, true)
 	forward := req.Clone(ctx)
+	internalRequest, internal := ctx.Value(internalHTTPKey{}).(internalHTTP)
 	forward.URL = &url.URL{Path: path}
+	if internal {
+		// A trusted internal route table has already rebuilt its allowlisted query keys. Ordinary extension dispatch
+		// keeps its previous path handling.
+		forward.URL.RawQuery = req.URL.RawQuery
+	}
 	forward.RequestURI = path
 	lang := manager.requestLang(forward)
 	forward.Header = make(http.Header)
 	forward.Header.Set("Content-Type", "application/json")
 	forward.Header.Set("Accept-Language", string(lang))
-	if condition := req.Header.Get("If-Match"); condition != "" {
+	if internal {
+		// The trusted bridge supplied this explicit protocol header set in its context. Raw request headers, including
+		// client identity, are never copied in internal mode.
+		for key, values := range internalRequest.header {
+			if len(values) > 0 {
+				forward.Header[key] = slices.Clone(values)
+			}
+		}
+	} else if condition := req.Header.Get("If-Match"); condition != "" {
 		forward.Header.Set("If-Match", condition)
 	}
 	forward.Trailer = nil
@@ -372,4 +407,44 @@ func (slot Installation) CallJSON(ctx context.Context, method, path string, data
 		return "", extension.ErrSettingsMoved
 	}
 	return answer.header.Get("ETag"), err
+}
+
+// BindMessaging pins the installed caller and the connector serving GET me.
+// A nil publication only checks ownership, including after a remote read.
+func (slot Installation) BindMessaging(ctx context.Context, id string) (string, func(func() error) error, error) {
+	if !slot.Current(ctx) || slot.runtime.proc.Spec().Wrap == nil || slot.host.connectors == nil {
+		return "", nil, storage.ErrDenied
+	}
+	h, ps := slot.host, slot.host.extensions
+	hp := ps.messagingSource(id)
+	if hp == nil || hp == slot.runtime || hp != ps.ownerOf(h.connectorByID(id)) {
+		return "", nil, storage.ErrDenied
+	}
+	rev, gen := h.connectors.ArchiveRevision(id), hp.proc.Generation()
+	me := messagingIdentity(ctx, hp, id)
+	if strings.TrimSpace(me.UserID) == "" || strings.ContainsAny(me.UserID+me.Account, "\x00") {
+		return "", nil, storage.ErrDenied
+	}
+	return me.Account + "\x00" + me.UserID, func(publish func() error) error {
+		if publish == nil {
+			current := messagingIdentity(ctx, hp, id)
+			if current.UserID != me.UserID || current.Account != me.Account {
+				return storage.ErrStale
+			}
+		}
+		return ps.reg.WithOperationFence(func() error {
+			defer ps.lockRuntime(slot.provider.Record.ID)()
+			if !slot.Current(ctx) || ps.runtimeAt(hp.id) != hp {
+				return storage.ErrStale
+			}
+			return h.connectors.WithArchiveRevision(id, rev, func() error {
+				return hp.proc.WithGeneration(ctx, gen, func() error {
+					if publish == nil {
+						return nil
+					}
+					return slot.runtime.proc.WithGeneration(ctx, slot.generation, publish)
+				})
+			})
+		})
+	}, nil
 }

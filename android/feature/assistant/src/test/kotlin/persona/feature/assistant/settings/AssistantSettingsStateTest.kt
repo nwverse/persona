@@ -1,14 +1,19 @@
 package persona.feature.assistant.settings
 
+import android.content.Context
 import persona.core.contracts.Machine
 import persona.core.contracts.api.AssistantConfig
 import persona.core.contracts.api.AssistantConfigUpdate
+import persona.core.contracts.api.AssistantManagerChoice
 import persona.core.contracts.api.AutoSupervisionMode
 import persona.core.contracts.api.OrchestrationPolicy
 import persona.core.contracts.api.StandingMemoryBytes
 import persona.core.contracts.api.AgentSkill
 import persona.core.contracts.api.AssistantRefused
 import persona.core.contracts.api.AssistantSkills
+import persona.core.hub.HubError
+import persona.core.hub.HubFailure
+import persona.core.designsystem.R as DesignSystemR
 import persona.core.contracts.api.MemoryCard
 import persona.core.contracts.api.MemoryEdit
 import persona.core.contracts.api.MemoryFile
@@ -17,6 +22,7 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
+import org.junit.After
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -35,6 +41,15 @@ class AssistantSettingsStateTest {
     private val SettingsNotice.shown get() = text.resolve(res)
     private val MemoryEntry.typeLabel get() = typeLabel(res)
 
+    @After fun resetTimezoneScopeState() {
+        AssistantManagerChoice.reset()
+        RuntimeEnvironment.getApplication()
+            .getSharedPreferences("persona-assistant", Context.MODE_PRIVATE)
+            .edit()
+            .clear()
+            .commit()
+    }
+
     private class FakeApi : AssistantSettingsApi {
         var config = AssistantConfig(machineId = "server", launcher = "claude", cwd = "/home/me/.persona/assistant",
             timezone = "Asia/Shanghai", notesEffective = "from hub.json", main = "main-id")
@@ -48,6 +63,7 @@ class AssistantSettingsStateTest {
         val saved = mutableListOf<Pair<String, MemoryEdit>>()
         val deleted = mutableListOf<String>()
         var fail = false
+        var updateFailure: Throwable? = null
         var updateAnswer: ((AssistantConfigUpdate) -> AssistantConfig)? = null
         var configAnswer: suspend () -> AssistantConfig = { config }
         var beforeUpdate: suspend () -> Unit = {}
@@ -56,6 +72,7 @@ class AssistantSettingsStateTest {
         override suspend fun config(): AssistantConfig { check(!fail) { "hub unreachable" }; return configAnswer() }
         override suspend fun updateConfig(update: AssistantConfigUpdate): AssistantConfig {
             beforeUpdate()
+            updateFailure?.let { throw it }
             check(!fail) { "hub refused" }
             updates += update
             config = config.copy(
@@ -166,6 +183,33 @@ class AssistantSettingsStateTest {
         state.setMainTasksQuiet(true)
         assertEquals(false, state.state.value.config?.mainTasksQuiet)
         assertTrue(state.state.value.notice?.error == true)
+    }
+
+    /** A failed write must never hand a raw HTTP status or transport enum name to a non-technical user. */
+    @Test fun saveFailuresReplaceSyntheticHubAndNetworkMessagesWithPlainWords() = runTest {
+        val api = FakeApi().apply { config = config.copy(interjectBackground = true) }
+        val state = AssistantSettingsState(api, Zone())
+        state.load()
+
+        // A hub 5xx with no display body surfaces as the synthetic "HTTP 500" in the failure layer.
+        api.updateFailure = HubFailure(HubError.Server, message = "HTTP 500", status = 500)
+        state.setInterjectBackground(false)
+        var notice = state.state.value.notice
+        assertTrue(notice!!.error)
+        assertFalse("HTTP status code leaked: ${notice.shown}", notice.shown.startsWith("HTTP"))
+
+        // A dropped connection surfaces as the transport enum name "Timeout".
+        api.updateFailure = HubFailure(HubError.Timeout, message = "Timeout")
+        state.setInterjectBackground(false)
+        assertEquals(
+            res.getString(DesignSystemR.string.designsystem_reason_unreachable),
+            state.state.value.notice!!.shown,
+        )
+
+        // The hub's own plain-language refusal (e.g. a duplicate name) is still shown verbatim.
+        api.updateFailure = AssistantRefused("name_taken", "这个名称已被占用")
+        state.setInterjectBackground(false)
+        assertEquals("这个名称已被占用", state.state.value.notice?.shown)
     }
 
     /** Dashboards (#15017): off when the hub leaves the field out; only `dashboards` is written; a failure puts it back. */
@@ -1147,5 +1191,169 @@ class AssistantSettingsStateTest {
             assertTrue("Expected '$assistantWord' in ${locale.language} caption: $caption", caption.contains(assistantWord))
             assertTrue("Expected '$agentWord' in ${locale.language} caption: $caption", caption.contains(agentWord))
         }
+    }
+
+    @Test fun storedTimezoneChoiceIsolatesHubsAndAvoidsLockingNewHub() = runTest {
+        val app = RuntimeEnvironment.getApplication()
+        val prefs = app.getSharedPreferences("persona-assistant", Context.MODE_PRIVATE)
+        prefs.edit().clear().commit()
+
+        AssistantManagerChoice.choose("hub-alpha", null, "assistant")
+        val hubAlphaApi = FakeApi().apply {
+            config = config.copy(timezone = "Asia/Shanghai", timezonePicked = null)
+        }
+        val hubAlphaState = AssistantSettingsState(hubAlphaApi, StoredTimezoneChoice(app))
+        hubAlphaState.load()
+        hubAlphaState.setFollowPhone(false)
+        assertFalse(hubAlphaState.state.value.followPhone)
+        assertFalse(StoredTimezoneChoice(app).followPhone)
+        assertFalse("must not write legacy global key", prefs.contains("timezone.follow_phone"))
+
+        // Reopening the same hub and manager stably preserves the saved choice.
+        val reopenedAlpha = AssistantSettingsState(hubAlphaApi, StoredTimezoneChoice(app))
+        reopenedAlpha.load()
+        assertFalse(reopenedAlpha.state.value.followPhone)
+
+        // Switching to a second hub whose timezonePicked is null must not inherit hub-alpha's false
+        // or silently write timezonePicked = true.
+        AssistantManagerChoice.choose("hub-beta", null, "assistant")
+        val hubBetaApi = FakeApi().apply {
+            config = config.copy(timezone = "Europe/Berlin", timezonePicked = null)
+        }
+        assertTrue(StoredTimezoneChoice(app).followPhone)
+        followPhoneZone(hubBetaApi, StoredTimezoneChoice(app))
+        assertTrue("new hub must never be locked by another hub's preference",
+            hubBetaApi.updates.none { it.timezonePicked == true })
+        assertNull(hubBetaApi.config.timezonePicked)
+
+        val hubBetaState = AssistantSettingsState(hubBetaApi, StoredTimezoneChoice(app))
+        hubBetaState.load()
+        assertTrue(hubBetaState.state.value.followPhone)
+        assertTrue(hubBetaApi.updates.none { it.timezonePicked == true })
+        assertNull(hubBetaApi.config.timezonePicked)
+
+        // Returning to hub-alpha still preserves its own false choice.
+        AssistantManagerChoice.choose("hub-alpha", null, "assistant")
+        assertFalse(StoredTimezoneChoice(app).followPhone)
+    }
+
+    @Test fun storedTimezoneChoiceIsolatesManagersAndTracksDefaultManager() = runTest {
+        val app = RuntimeEnvironment.getApplication()
+        val liveChoice = StoredTimezoneChoice(app)
+
+        AssistantManagerChoice.choose("hub-alpha", "mgr-one", "assistant")
+        liveChoice.followPhone = false
+        assertFalse(liveChoice.followPhone)
+        assertFalse(StoredTimezoneChoice(app).followPhone)
+
+        // Switching manager on the same hub isolates both live and fresh instances.
+        AssistantManagerChoice.pick("mgr-two")
+        assertTrue("live instance must resolve current manager scope", liveChoice.followPhone)
+        assertTrue(StoredTimezoneChoice(app).followPhone)
+        val mgrTwoApi = FakeApi().apply {
+            config = config.copy(timezone = "Europe/Berlin", timezonePicked = null)
+        }
+        followPhoneZone(mgrTwoApi, liveChoice)
+        assertTrue(mgrTwoApi.updates.none { it.timezonePicked == true })
+        assertNull(mgrTwoApi.config.timezonePicked)
+
+        // Switching to the default manager on the same hub is also isolated.
+        AssistantManagerChoice.pick(null)
+        assertTrue(liveChoice.followPhone)
+
+        // Promoting mgr-one to defaultId keeps mgr-one's saved choice attached to mgr-one.
+        AssistantManagerChoice.choose("hub-alpha", null, "mgr-one")
+        assertFalse(liveChoice.followPhone)
+
+        // Switching defaultId with manager=null to mgr-two resolves a distinct scope.
+        AssistantManagerChoice.choose("hub-alpha", null, "mgr-two")
+        assertTrue(liveChoice.followPhone)
+
+        // Same manager id on a different hub stays isolated.
+        AssistantManagerChoice.choose("hub-beta", "mgr-one", "assistant")
+        assertTrue(liveChoice.followPhone)
+
+        // Returning to hub-alpha + mgr-one preserves false.
+        AssistantManagerChoice.choose("hub-alpha", "mgr-one", "assistant")
+        assertFalse(liveChoice.followPhone)
+    }
+
+    @Test fun storedTimezoneChoiceIgnoresLegacyKeyAndIsolatesUnselectedState() = runTest {
+        val app = RuntimeEnvironment.getApplication()
+        val prefs = app.getSharedPreferences("persona-assistant", Context.MODE_PRIVATE)
+        prefs.edit().clear().putBoolean("timezone.follow_phone", false).commit()
+
+        // Unselected hubId (null) never reads or falls back to the legacy global key.
+        AssistantManagerChoice.reset()
+        val unselectedChoice = StoredTimezoneChoice(app)
+        assertTrue(unselectedChoice.followPhone)
+        val unselectedApi = FakeApi().apply {
+            config = config.copy(timezone = "Europe/Berlin", timezonePicked = null)
+        }
+        followPhoneZone(unselectedApi, unselectedChoice)
+        assertTrue(unselectedApi.updates.none { it.timezonePicked == true })
+        assertNull(unselectedApi.config.timezonePicked)
+
+        // Writing in unselected state stays instance-local for the same unselected scope and never persists.
+        unselectedChoice.followPhone = false
+        assertFalse(unselectedChoice.followPhone)
+        assertEquals(setOf("timezone.follow_phone"), prefs.all.keys)
+        assertTrue("fresh unselected instance must not inherit previous unselected write",
+            StoredTimezoneChoice(app).followPhone)
+
+        // Blank whitespace hubId is also treated as unselected and never persists or leaks.
+        AssistantManagerChoice.atHub("   ")
+        assertTrue(unselectedChoice.followPhone)
+        unselectedChoice.followPhone = false
+        assertFalse(unselectedChoice.followPhone)
+        assertEquals(setOf("timezone.follow_phone"), prefs.all.keys)
+        assertTrue(StoredTimezoneChoice(app).followPhone)
+
+        // Active hub scope also ignores the legacy global key.
+        AssistantManagerChoice.choose("hub-beta", null, "assistant")
+        assertTrue(unselectedChoice.followPhone)
+        val hubBetaApi = FakeApi().apply {
+            config = config.copy(timezone = "Europe/Berlin", timezonePicked = null)
+        }
+        followPhoneZone(hubBetaApi, StoredTimezoneChoice(app))
+        assertTrue(hubBetaApi.updates.none { it.timezonePicked == true })
+        assertNull(hubBetaApi.config.timezonePicked)
+
+        // Returning to reset() after visiting a hub starts clean on the same instance.
+        AssistantManagerChoice.reset()
+        assertTrue(unselectedChoice.followPhone)
+    }
+
+    @Test fun storedTimezoneChoicePreventsDelimiterCollisionsAndTrimsScopeIds() {
+        val app = RuntimeEnvironment.getApplication()
+        val choice = StoredTimezoneChoice(app)
+
+        AssistantManagerChoice.choose("hub.a", "b", "assistant")
+        choice.followPhone = false
+        AssistantManagerChoice.choose("hub", "a.b", "assistant")
+        assertTrue("dot delimiter must not collide across hub and manager", choice.followPhone)
+
+        AssistantManagerChoice.choose("hub:a", "b", "assistant")
+        choice.followPhone = false
+        AssistantManagerChoice.choose("hub", "a:b", "assistant")
+        assertTrue("colon delimiter must not collide across hub and manager", choice.followPhone)
+
+        AssistantManagerChoice.choose("  hub-alpha  ", "  mgr-one  ", "assistant")
+        choice.followPhone = false
+        AssistantManagerChoice.choose("hub-alpha", "mgr-one", "assistant")
+        assertFalse("trimmed hub and manager must resolve the same stable key", choice.followPhone)
+
+        // Blank manager falls back to defaultId; blank defaultId falls back to built-in assistant;
+        // null or blank hubId produces no persistent preference key.
+        assertEquals(
+            timezoneFollowPhoneKey(AssistantManagerChoice.Choice(hubId = "hub-alpha", manager = null, defaultId = "mgr-default")),
+            timezoneFollowPhoneKey(AssistantManagerChoice.Choice(hubId = "hub-alpha", manager = "   ", defaultId = "mgr-default")),
+        )
+        assertEquals(
+            timezoneFollowPhoneKey(AssistantManagerChoice.Choice(hubId = "hub-alpha", manager = null, defaultId = "assistant")),
+            timezoneFollowPhoneKey(AssistantManagerChoice.Choice(hubId = "hub-alpha", manager = "", defaultId = "   ")),
+        )
+        assertNull(timezoneFollowPhoneKey(AssistantManagerChoice.Choice(hubId = null, manager = "mgr-one", defaultId = "assistant")))
+        assertNull(timezoneFollowPhoneKey(AssistantManagerChoice.Choice(hubId = "   ", manager = "mgr-one", defaultId = "assistant")))
     }
 }

@@ -24,6 +24,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/settings/timezone"
 	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -77,6 +78,7 @@ func newMeetingFixtureWithOpts(t *testing.T, opts Options) *meetingFixture {
 	t.Helper()
 	needsRecordingModule(t)
 	f := newFakeHub().withMachine()
+	f.notifyResult = NotifyResult{OK: true, Devices: new(1)}
 	// Background answers may log after a test returns: they log nowhere.
 	s := kbServiceOnOpts(t, f, newKBStore(), t.TempDir(), func(string, ...any) {}, opts)
 	applyShortRec(t, s)
@@ -251,7 +253,7 @@ func newDayFixture(t *testing.T) *dayFixture {
 	m := newMeetingFixture(t)
 	offset := 12 - time.Now().UTC().Hour() // -11 … 12: local time is 12:xx
 	d := &dayFixture{meetingFixture: m, model: &dayModel{}, offset: offset, owner: etcZone(t, offset)}
-	setSettings(t, m.s, func(v *Settings) { v.Timezone = d.owner.String() }) // before the knowledge base opens in it
+	setSettings(t, m.s, func(v *Settings) { v.Zone = timezone.Named(d.owner.String()) }) // before the knowledge base opens in it
 	e := m.engine()
 	e.Model, e.ModelFor = d.model, func(string) kb.Model { return d.model }
 	// The hub's Lark bot (not paired) and channels (none), which the day's push asks of: it waits for them (kb_day.go).

@@ -30,14 +30,16 @@ func ParseSupervisionPolicyVersion(policy string) (string, bool) {
 type SupervisionParts struct {
 	// Direct: the main conversation under the direct prompt profile, whose system prompt carries
 	// RenderSupervisionPointer in place of this policy (RenderSupervisionReference renders the policy itself).
-	Direct           bool
-	Main             bool
-	Leader           bool
-	Background       bool
-	StartRemedies    bool
-	ModelLed         bool
-	Autonomous       bool
-	TasksKernel      bool
+	Direct        bool
+	Main          bool
+	Leader        bool
+	Background    bool
+	StartRemedies bool
+	ModelLed      bool
+	Autonomous    bool
+	TasksKernel   bool
+	// OwnerWaits: the owner keeps priority and acceptance decisions waiting (assistant.direction_decisions_wait).
+	OwnerWaits       bool
 	LeaderAcceptance string
 }
 
@@ -47,10 +49,12 @@ type supervisionInstructionData struct {
 	Background       bool
 	StartRemedies    bool
 	TasksKernel      bool
+	OwnerWaits       bool
 	LeaderAcceptance string
 }
 
-// RenderSupervisionInstructions returns the full policy union for its golden and size budget.
+// RenderSupervisionInstructions returns the full policy union for its golden and size budget, with the settings at
+// their defaults: the sentence OwnerWaits adds is not in it.
 // Conversations use RenderSupervisionInstructionsFor instead.
 func RenderSupervisionInstructions() string {
 	return render("assistant/supervision_instructions", supervisionInstructionData{Main: true, Leader: true, Background: true, StartRemedies: true})
@@ -77,8 +81,17 @@ func RenderSupervisionReference(p SupervisionParts) string {
 		Background:       p.Background,
 		StartRemedies:    p.StartRemedies,
 		TasksKernel:      p.TasksKernel,
+		OwnerWaits:       p.OwnerWaits,
 		LeaderAcceptance: p.LeaderAcceptance,
 	})
+}
+
+// RenderSupervisionSafety is the short, fixed trusted instruction mounted on every capable
+// Assistant conversation that may receive a supervision delegation. It carries no task facts and
+// its bytes never change when tasks open, close or transfer: live task state arrives through the
+// dynamic context and each operation is authorized by the server in real time (#41245).
+func RenderSupervisionSafety() string {
+	return render("assistant/supervision_safety", nil)
 }
 
 // RenderGuidedSupervisionPointer keeps the authority boundary inline when the

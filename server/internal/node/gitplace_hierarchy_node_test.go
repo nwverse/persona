@@ -1,43 +1,11 @@
 package node
 
 import (
-	"os"
 	"path/filepath"
-	"runtime"
 	"sync"
 	"testing"
 	"time"
 )
-
-func TestCodexRepositoryMarkerSkipsUnreadableAndNonDirPaths(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("POSIX chmod permissions")
-	}
-	if os.Geteuid() == 0 {
-		t.Skip("root bypasses chmod 0000")
-	}
-	root := t.TempDir()
-	locked := filepath.Join(root, "locked")
-	if err := os.Mkdir(locked, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chmod(locked, 0o000); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.Chmod(locked, 0o700) })
-
-	if codexRepositoryMarker(locked) {
-		t.Fatal("unreadable directory must not trigger Git repository probe")
-	}
-
-	filePath := filepath.Join(root, "plain-file")
-	if err := os.WriteFile(filePath, []byte("x"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if codexRepositoryMarker(filePath) {
-		t.Fatal("non-directory path must not trigger Git repository probe")
-	}
-}
 
 func TestCodexProjectRootBoundsBlockedCwd(t *testing.T) {
 	blockedDir := filepath.Join(t.TempDir(), "blocked-mount")
@@ -96,23 +64,5 @@ func TestCodexProjectRootBoundsBlockedCwd(t *testing.T) {
 	}
 	if got := codexProjectRoot(healthyDir, map[string]string{}); got != realPath(healthyDir) {
 		t.Fatalf("healthy dir = %q, want %q", got, realPath(healthyDir))
-	}
-}
-
-func TestPendingWatchDelayBacksOffForLongLivedDBHistory(t *testing.T) {
-	if got := pendingWatchDelay(0); got != 500*time.Millisecond {
-		t.Fatalf("attempt 0 = %v, want 500ms", got)
-	}
-	if got := pendingWatchDelay(119); got != 500*time.Millisecond {
-		t.Fatalf("attempt 119 = %v, want 500ms", got)
-	}
-	if got := pendingWatchDelay(120); got != 2*time.Second {
-		t.Fatalf("attempt 120 = %v, want 2s", got)
-	}
-	if got := pendingWatchDelay(150); got != 5*time.Second {
-		t.Fatalf("attempt 150 = %v, want 5s", got)
-	}
-	if got := pendingWatchDelay(200); got != 15*time.Second {
-		t.Fatalf("attempt 200 = %v, want 15s", got)
 	}
 }

@@ -4,6 +4,7 @@ import { Colors } from '../design/Colors';
 import { ButtonStyles } from '../design/Controls';
 import { PersonaSectionLabel, PersonaSheetHeader, PersonaStatusPill } from '../design/NormalizedPrimitives';
 import { PhoneStyle } from '../design/PhoneStyle';
+import { formatCount } from '../core/LocalePluralize';
 import { tr, trError } from '../design/Strings';
 import { Symbols } from '../design/Symbols';
 import { Tokens } from '../design/Tokens';
@@ -43,16 +44,48 @@ export struct StandingAuthSheet {
   @Local private revokedIds: string[] = [];
   @Local private expandedIds: string[] = [];
   @Local private selectedConversationId: string = '';
+  private mounted: boolean = false;
+  private boundScope: string = '';
   private readRevision: number = 0;
 
   aboutToAppear(): void {
+    this.mounted = true;
+    this.boundScope = this.model.scope();
     this.tab = this.initialTab;
     this.syncDefaultConversation();
     void this.loadStanding();
   }
 
+  aboutToDisappear(): void {
+    this.mounted = false;
+    this.readRevision++;
+    this.loading = false;
+    this.pullRefreshing = false;
+    this.busyKeys = [];
+  }
+
+  private resetScopeState(): void {
+    this.readRevision++;
+    this.grants = undefined;
+    this.revokedIds = [];
+    this.expandedIds = [];
+    this.busyKeys = [];
+    this.failureKind = '';
+    this.failureMessage = '';
+    this.loading = false;
+    this.pullRefreshing = false;
+  }
+
   @Monitor('model', 'model.connected', 'model.profile')
   onModelChanged(): void {
+    const nextScope = this.model.scope();
+    if (nextScope !== this.boundScope) {
+      this.boundScope = nextScope;
+      this.resetScopeState();
+    }
+    if (!this.mounted) {
+      return;
+    }
     this.syncDefaultConversation();
     void this.loadStanding();
   }
@@ -96,23 +129,27 @@ export struct StandingAuthSheet {
   }
 
   private async loadStanding(): Promise<void> {
+    if (!this.mounted) return;
     const owner = this.model;
     const rev = ++this.readRevision;
     if (!owner.connected) {
       this.grants = undefined;
       this.loading = false;
+      this.pullRefreshing = false;
       this.failureKind = 'unavailable';
       this.failureMessage = tr('offline');
       return;
     }
     const generation = owner.connectionGeneration();
     const scope = owner.scope();
+    const isCurrent = (): boolean =>
+      this.mounted && rev === this.readRevision && owner === this.model && owner.owns(generation, scope);
     this.loading = true;
     this.failureKind = '';
     this.failureMessage = '';
     try {
-      const res = await owner.repo().call(standingAuthorizationsPath());
-      if (rev !== this.readRevision || owner !== this.model || !owner.owns(generation, scope)) return;
+      const res = await owner.repo().call(standingAuthorizationsPath(), 'GET', {}, '', isCurrent);
+      if (!isCurrent()) return;
       const parsed = parseStandingAuthorizationsResponse(res);
       const revokingIds = parsed.authorizations
         .filter((item: StandingAuthorization) => this.isRevoking(item.id))
@@ -121,7 +158,7 @@ export struct StandingAuthSheet {
       this.failureKind = '';
       this.failureMessage = '';
     } catch (err) {
-      if (rev !== this.readRevision || owner !== this.model || !owner.owns(generation, scope)) return;
+      if (!isCurrent()) return;
       const errRec = err as Object as Record<string, Object>;
       const status = typeof errRec['status'] === 'number' ? Number(errRec['status']) : 0;
       if (status === 403) {
@@ -138,8 +175,9 @@ export struct StandingAuthSheet {
         this.failureMessage = message;
       }
     } finally {
-      if (rev === this.readRevision && owner === this.model && owner.owns(generation, scope)) {
+      if (rev === this.readRevision) {
         this.loading = false;
+        this.pullRefreshing = false;
       }
     }
   }
@@ -162,7 +200,7 @@ export struct StandingAuthSheet {
   private sourceText(source: string): string {
     const parsed = normalizeStandingSource(source);
     if (parsed.kind === 'suggested_rule') {
-      return tr('standing_source_suggested_rule').replace('{count}', String(parsed.count));
+      return formatCount(tr, 'standing_source_suggested_rule_one', 'standing_source_suggested_rule', parsed.count);
     }
     if (parsed.kind === 'main_chat') return tr('main_chat');
     if (parsed.kind === 'a_chat') return tr('standing_source_chat');
@@ -197,6 +235,7 @@ export struct StandingAuthSheet {
   }
 
   private confirmRevoke(grant: StandingAuthorization): void {
+    if (!this.mounted || !this.model.connected) return;
     const owner = this.model;
     const generation = owner.connectionGeneration();
     const scope = owner.scope();
@@ -218,7 +257,7 @@ export struct StandingAuthSheet {
         value: tr('standing_revoke_action'),
         fontColor: Colors.danger,
         action: () => {
-          if (owner !== this.model || !owner.owns(generation, scope)) return;
+          if (!this.mounted || owner !== this.model || !owner.owns(generation, scope)) return;
           void this.revoke(grant);
         }
       }
@@ -226,6 +265,7 @@ export struct StandingAuthSheet {
   }
 
   private async revoke(grant: StandingAuthorization): Promise<void> {
+    if (!this.mounted) return;
     const owner = this.model;
     const list = this.grants;
     if (!owner.connected || !list) return;
@@ -240,6 +280,7 @@ export struct StandingAuthSheet {
     }
     const generation = owner.connectionGeneration();
     const scope = owner.scope();
+    const isCurrent = (): boolean => this.mounted && owner === this.model && owner.owns(generation, scope);
     this.grants = list.filter((item: StandingAuthorization) => item.id !== grant.id);
     this.busyKeys = this.busyKeys.concat([busyKey]);
     try {
@@ -248,16 +289,16 @@ export struct StandingAuthSheet {
         'DELETE',
         {},
         '',
-        () => owner === this.model && owner.owns(generation, scope)
+        isCurrent
       );
-      if (owner !== this.model || !owner.owns(generation, scope)) return;
+      if (!isCurrent()) return;
       if (!this.revokedIds.includes(grant.id)) {
         this.revokedIds = this.revokedIds.concat([grant.id]);
       }
       Haptics.success();
       toastCenter.success(tr('standing_revoked_toast'));
     } catch (err) {
-      if (owner !== this.model || !owner.owns(generation, scope)) return;
+      if (!isCurrent()) return;
       const errRec = err as Object as Record<string, Object>;
       const status = typeof errRec['status'] === 'number' ? Number(errRec['status']) : 0;
       if (status === 404) {
@@ -276,7 +317,9 @@ export struct StandingAuthSheet {
       Haptics.error();
       toastCenter.error(status === 403 ? tr('standing_forbidden_title') : tr('standing_revoke_failed_toast'));
     } finally {
-      this.busyKeys = this.busyKeys.filter((entry: string) => entry !== busyKey);
+      if (this.mounted) {
+        this.busyKeys = this.busyKeys.filter((entry: string) => entry !== busyKey);
+      }
     }
   }
 
@@ -611,8 +654,9 @@ export struct StandingAuthSheet {
       .layoutWeight(1)
       .width('100%')
       .onRefreshing(() => {
+        if (!this.mounted) return;
         this.pullRefreshing = true;
-        this.loadStanding().finally(() => { this.pullRefreshing = false; });
+        void this.loadStanding();
       })
     }
   }

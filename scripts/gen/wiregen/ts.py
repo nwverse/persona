@@ -9,6 +9,11 @@ from .model import DEFAULT_HEADER, Call, Def, Field, SchemaError, TypeRef
 from .names import comment, plural, sentence, upper_snake
 
 
+# The built-in types each flavor's output names. A definition is declared (or imported) under its own name in the same
+# module, so one with such a name would replace the built-in type everywhere in that file.
+BUILT_INS = {"ts": ("Record",), "arkts": ("Record", "Object")}
+
+
 def lower_camel_id(name: str) -> str:
     """An ID type's constructor: SessionID → sessionID."""
     return name[:1].lower() + name[1:]
@@ -52,6 +57,10 @@ def gen_ts(defs: dict[str, Def], calls: list[Call] | None = None, header: list[s
     """TypeScript, or with flavor "arkts" the subset HarmonyOS's ArkTS accepts (an ID is a plain string alias there:
     ArkTS has no intersection types to brand it with). defects names the class whose unknownEnum hook closed enums
     with x-unknown "count" call. modules: the module each shared file's IDs (Def.external) are imported from."""
+    for name in BUILT_INS[flavor]:
+        if name in defs:
+            raise SchemaError(f"{name}: the generated TypeScript would shadow the built-in {name} it uses itself: "
+                              "rename the definition")
     out = [*(header or DEFAULT_HEADER), ""]
     out += external_imports(defs, modules)
     if any(d.count_unknown for d in defs.values()):
@@ -151,16 +160,17 @@ def gen_ts(defs: dict[str, Def], calls: list[Call] | None = None, header: list[s
             out.append(f"export type {d.name} = {{" if d.exclusive else f"export interface {d.name} {{")
             if d.union:
                 out.append(f"  {defs[d.union].discriminator}: {json.dumps(d.tag)};")
-            out += fields([f for f in d.fields if f.name not in d.exclusive])
+            payloads = {name for group in d.exclusive for name in group}
+            out += fields([f for f in d.fields if f.name not in payloads])
             if d.extra:
                 out += ["  /** Extra keys are opaque JSON; declared properties keep their own types. */",
                         f"  [key: string]: {any_type};"]
             if d.exclusive:
                 out += ["} & ("]
-                for payload in d.exclusive:
-                    parts = [f"{f.name}{'' if f.name == payload else '?'}: "
-                             + (ttype(f.type) if f.name == payload else "never")
-                             for f in d.fields if f.name in d.exclusive]
+                for group in d.exclusive:
+                    parts = [f"{f.name}{'' if f.name in group else '?'}: "
+                             + (ttype(f.type) if f.name in group else "never")
+                             for f in d.fields if f.name in payloads]
                     out.append("  | { " + "; ".join(parts) + " }")
                 out += [");", ""]
             else:

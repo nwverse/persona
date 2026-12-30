@@ -88,6 +88,7 @@ func (svc *service) detail(ctx context.Context, id reviewID) (reviewData, error)
 		review.Meeting = &meeting
 		return review, nil
 	}
+	svc = svc.inZone(available.Timezone)
 	booking := available.Booking
 	if booking.State == wire.AppointmentStateBooked {
 		meeting.Reference = booking.ExternalRef
@@ -96,7 +97,8 @@ func (svc *service) detail(ctx context.Context, id reviewID) (reviewData, error)
 	} else if meeting.State == reviewMeetingStateBooked {
 		if booking.State == wire.AppointmentStateDone {
 			var clock meetingRecord
-			if _, err := svc.read(ctx, meetingKey, &clock); err == nil && clock.Week == id && clock.At == meeting.At {
+			if _, err := svc.read(ctx, meetingKey, &clock); err == nil {
+				clock = clock.forBooking(id, meeting.At)
 				meeting.Call = clock.State
 				if clock.on() {
 					meeting.Call = reviewMeetingCallEnded
@@ -126,15 +128,31 @@ func (svc *service) usualHours(ctx context.Context) []int {
 		return usualHours
 	}
 	now := svc.now().In(svc.loc)
-	activity, err := svc.activity(ctx, wire.ActivityReadParamsOwnerActivity, now.AddDate(0, 0, -28), now)
-	if err != nil || activity.Truncated || messageCount(activity.Hours) < activeMin {
+	from := now.AddDate(0, 0, -28)
+	if delta := now.Sub(from.AddDate(0, 0, 28)); delta > 0 {
+		from = from.Add(delta)
+	}
+	activity, err := svc.activity(ctx, wire.ActivityReadParamsOwnerActivity, from, now)
+	if err != nil || activity.Truncated {
+		return usualHours
+	}
+	return rankActiveHours(activity.Hours)
+}
+
+func rankActiveHours(activity []wire.ActivityHour) []int {
+	if messageCount(activity) < activeMin {
 		return usualHours
 	}
 	var counts [24]int
-	for _, hour := range activity.Hours {
-		counts[hour.Hour] += hour.Count
+	for _, hour := range activity {
+		if hour.Hour >= 0 && hour.Hour < 24 && hour.Count > 0 {
+			counts[hour.Hour] += hour.Count
+		}
 	}
 	peak := slices.Max(counts[:])
+	if peak <= 0 {
+		return usualHours
+	}
 	var hours []int
 	for hour, count := range counts {
 		if float64(count) >= activeShare*float64(peak) {
@@ -172,11 +190,15 @@ func (svc *service) slots(ctx context.Context, available wire.AppointmentAvailab
 		return !slices.ContainsFunc(available.Conflicts, func(due time.Time) bool { return due.Sub(at).Abs() < meetingMinutes*time.Minute })
 	}
 	var picked, rest []time.Time
+	startDay := civilDate(now)
 	for offset := range slotDays {
-		day := now.AddDate(0, 0, offset)
+		day := startDay.AddDate(0, 0, offset)
 		first := true
 		for _, hour := range hours {
 			at := time.Date(day.Year(), day.Month(), day.Day(), hour, 0, 0, 0, svc.loc)
+			if at.Year() != day.Year() || at.Month() != day.Month() || at.Day() != day.Day() || at.Hour() != hour {
+				continue
+			}
 			if !free(at) {
 				continue
 			}
@@ -218,6 +240,7 @@ func (svc *service) pick(ctx context.Context, id reviewID, pick reviewMeetingPic
 	if err != nil {
 		return reviewData{}, err
 	}
+	svc = svc.inZone(available.Timezone)
 	booking := available.Booking
 	booked := booking.State == wire.AppointmentStateBooked
 	if !newest && !booked {
@@ -239,19 +262,7 @@ func (svc *service) pick(ctx context.Context, id reviewID, pick reviewMeetingPic
 				Brief: brief(svc.lang, svc.assistantName(ctx), svc.loc, record.reviewData)}
 			return reviewData{ID: id, Ring: &request}, nil
 		}
-		if pick.Approval != "" {
-			if clock.on() {
-				if err := svc.follow(ctx, record.reviewData, booking, clock, rev); err != nil {
-					return reviewData{}, err
-				}
-				rev, err = svc.read(ctx, meetingKey, &clock)
-				if err != nil || clock.on() {
-					return reviewData{}, cmp.Or(err, errCallOn)
-				}
-			}
-			clock.Manual = pick.Approval
-		}
-		err = svc.callNow(ctx, record.reviewData, available, clock, rev)
+		err = svc.callNow(ctx, record.reviewData, available, clock, rev, pick.Approval)
 	case reviewMeetingChoiceSlot:
 		if !newest {
 			return reviewData{}, errMeetingNotReady

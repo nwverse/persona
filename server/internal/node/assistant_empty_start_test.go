@@ -1,3 +1,5 @@
+//go:build !node_shard || node_assistant
+
 package node
 
 import (
@@ -12,36 +14,9 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/db"
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/proto"
 )
-
-type emptyStartInput struct {
-	Type    string `json:"type"`
-	Message struct {
-		Content []struct {
-			Type string `json:"type"`
-			Text string `json:"text"`
-		} `json:"content"`
-	} `json:"message"`
-}
-
-func emptyStartUserInputs(t *testing.T, stdin string) []emptyStartInput {
-	t.Helper()
-	var inputs []emptyStartInput
-	for line := range strings.SplitSeq(strings.TrimSpace(stdin), "\n") {
-		if line == "" {
-			continue
-		}
-		var input emptyStartInput
-		if err := json.Unmarshal([]byte(line), &input); err != nil {
-			t.Fatal(err)
-		}
-		if input.Type == "user" {
-			inputs = append(inputs, input)
-		}
-	}
-	return inputs
-}
 
 // Android allocates a conversation before draining its outbox. Allocation must not
 // consume a snapshot, acknowledge view errors, or send a context-only model turn.
@@ -165,7 +140,7 @@ func TestAssistantEmptyStartSurvivesNodeRestart(t *testing.T) {
 	if err := json.Unmarshal(wire, &restored); err != nil {
 		t.Fatal(err)
 	}
-	if left := stopAndWait([]*assistantProc{f.n.takeAssistant(id)}); left != 0 {
+	if left := stopAndWait([]*nodeassistant.Process{f.n.takeAssistant(id)}); left != 0 {
 		t.Fatal("the first node's empty process did not stop")
 	}
 	next := codexTestNode(t)
@@ -175,7 +150,7 @@ func TestAssistantEmptyStartSurvivesNodeRestart(t *testing.T) {
 	next.state.merge(map[string]sessionState{id: restored})
 	t.Cleanup(func() {
 		if p := next.takeAssistant(id); p != nil {
-			stopAndWait([]*assistantProc{p})
+			stopAndWait([]*nodeassistant.Process{p})
 		}
 	})
 	if !next.isAssistantSession(id) || next.transcriptPath(id) != "" {
@@ -207,15 +182,16 @@ func TestAssistantEmptyCodexStartWaitsForFirstMessage(t *testing.T) {
 		probeCache.Unlock()
 	})
 	cwd := t.TempDir()
-	p, c, f := newFakeCodex(t, n, cwd)
-	p.launcher = launcher
-	p.fingerprint = n.executionFingerprint(launcher, modelExecution{})
+	p, c, f := newFakeCodex(t, n, cwd, func(v *procNow) {
+		v.Launcher = launcher
+		v.Fingerprint = n.executionFingerprint(launcher, modelExecution{})
+	})
 	f.results["thread/start"] = map[string]any{"thread": map[string]any{"id": testThread}}
 	f.results["turn/start"] = map[string]any{"turn": map[string]any{"id": "first-turn", "status": "inProgress"}}
-	if err := c.start(context.Background(), "", cwd, false); err != nil {
+	if err := n.openAssistantCodex(context.Background(), c, "", cwd, false); err != nil {
 		t.Fatal(err)
 	}
-	n.spare = p
+	n.processes.KeepSpare(p)
 	var snapshots atomic.Int32
 	fh.mu.Lock()
 	fh.onContext = func(context.Context) { snapshots.Add(1) }
@@ -270,7 +246,7 @@ func TestAssistantEmptyRuntimeStartWaitsForFirstMessage(t *testing.T) {
 			const remainder = "The generic runtime must retain this split instruction section.\n"
 			// The remainder in both loaders' rule files, as assistant.prepare writes it: a non-Claude runtime such as dsh
 			// reads the .agents copy (#24135).
-			for runtimeDir, header := range map[string]string{".claude": "", ".agents": antigravityInstructionHeader} {
+			for runtimeDir, header := range map[string]string{".claude": "", ".agents": nodeassistant.AntigravityInstructionHeader} {
 				rules := filepath.Join(cwd, runtimeDir, "rules")
 				if err := os.MkdirAll(rules, 0o700); err != nil {
 					t.Fatal(err)

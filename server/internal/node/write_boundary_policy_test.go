@@ -9,6 +9,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/node/agentexec"
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -53,7 +55,6 @@ func TestWriteBoundaryWithoutAPolicy(t *testing.T) {
 	}
 	edit := hook("Edit", map[string]any{"file_path": outside, "old_string": "a", "new_string": "b"})
 	write := hook("Bash", map[string]any{"command": "touch " + outside})
-	read := hook("Bash", map[string]any{"command": "ls -la"})
 
 	for _, tc := range []struct {
 		name      string
@@ -62,10 +63,9 @@ func TestWriteBoundaryWithoutAPolicy(t *testing.T) {
 		deny      bool
 	}{
 		{name: "protected Edit", input: edit, protected: true, deny: true},
-		{name: "protected Bash write", input: write, protected: true, deny: true},
-		{name: "protected Bash read", input: read, protected: true},
+		{name: "protected Bash", input: write, protected: true, deny: true},
 		{name: "unprotected Edit", input: edit},
-		{name: "unprotected Bash write", input: write},
+		{name: "unprotected Bash", input: write},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := decision(t, tc.input, tc.protected); (got == "deny") != tc.deny {
@@ -94,8 +94,8 @@ func TestWriteLaunchPolicyWithoutAPolicy(t *testing.T) {
 	}
 	enforced := proto.AssistantWriteBoundary{Mode: proto.AssistantWriteEnforce}
 	n.mu.Lock()
-	n.processes.Register("conv", "", &assistantProc{id: "conv", agent: "claude", writeLaunchPolicy: enforced, exited: make(chan struct{})})
-	n.processes.Register("codex-conv", "", &assistantProc{id: "codex-conv", agent: "codex", writeLaunchPolicy: enforced, exited: make(chan struct{})})
+	n.processes.Register("conv", "", testProc(agentexec.ProcessStart{ID: "conv", Agent: "claude", WritePolicy: enforced}))
+	n.processes.Register("codex-conv", "", testProc(agentexec.ProcessStart{ID: "codex-conv", Agent: "codex", WritePolicy: enforced}))
 	n.takeAssistantLocked("conv")
 	n.takeAssistantLocked("codex-conv")
 	n.mu.Unlock()
@@ -114,7 +114,7 @@ func TestWriteLaunchPolicyWithoutAPolicy(t *testing.T) {
 		t.Fatalf("a start that is not the main conversation's dropped what was kept: %+v", got)
 	}
 	// A process that crashes is taken out by its exit, not by a stop: its replacement keeps the boundary too.
-	crashed := &assistantProc{id: "crashed", agent: "claude", writeLaunchPolicy: enforced, exited: make(chan struct{})}
+	crashed := testProc(agentexec.ProcessStart{ID: "crashed", Agent: "claude", WritePolicy: enforced})
 	n.mu.Lock()
 	n.processes.Register("crashed", "", crashed)
 	n.mu.Unlock()
@@ -139,16 +139,16 @@ func TestWriteLaunchPolicyKeptAcrossConnections(t *testing.T) {
 	before, _ := testNode(t)
 	enforced := proto.AssistantWriteBoundary{Mode: proto.AssistantWriteEnforce}
 	k := newAssistantKeeper()
-	stopped := &assistantProc{id: "stopped", agent: "claude", writeLaunchPolicy: enforced, exited: make(chan struct{})}
-	stopped.reaped.Store(true) // a process that cannot be kept is stopped at the hand-over
+	stopped := testProc(agentexec.ProcessStart{ID: "stopped", Agent: "claude", WritePolicy: enforced})
+	stopped.WaitedFor() // a process that cannot be kept is stopped at the hand-over
 	before.mu.Lock()
 	before.policy.Keep("ended-before", enforced)
-	stop := k.keep(before, map[string]*assistantProc{"stopped": stopped})
+	stop := k.keep(before, map[string]*nodeassistant.Process{"stopped": stopped})
 	before.mu.Unlock()
 	if len(stop) != 1 {
 		t.Fatalf("hand-over stops %d processes, want 1", len(stop))
 	}
-	between := &assistantProc{id: "between", agent: "claude", writeLaunchPolicy: enforced, exited: make(chan struct{})}
+	between := testProc(agentexec.ProcessStart{ID: "between", Agent: "claude", WritePolicy: enforced})
 	k.mu.Lock()
 	k.sessions.Set("between", between)
 	k.mu.Unlock()

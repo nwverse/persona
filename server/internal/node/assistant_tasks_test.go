@@ -1,3 +1,5 @@
+//go:build !node_shard || node_assistant
+
 package node
 
 import (
@@ -5,8 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
-	"log"
 	"os"
 	"path/filepath"
 	"slices"
@@ -15,12 +15,14 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/hooks"
-	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/node/agentexec"
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	"github.com/nwverse/persona/server/internal/node/codexapptest"
+	"github.com/nwverse/persona/server/internal/node/hooks"
+	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/rpc"
-	"github.com/nwverse/persona/server/internal/transcript"
+	"pgregory.net/rapid"
 )
 
 func TestOfflineCodexAssistantRestartDiscoveryAndRecovery(t *testing.T) {
@@ -181,20 +183,14 @@ func TestRecoverAssistantTasksAfterConfigCanceled(t *testing.T) {
 	}
 }
 
-func assistantNode(t *testing.T) *Node {
-	t.Helper()
-	return &Node{home: t.TempDir(), paths: map[string]string{}, files: map[string]*transcript.File{},
-		agents: map[string]host.Agent{}, state: &stateFile{Sessions: map[string]sessionState{}}, logger: log.New(io.Discard, "", 0),
-		metas: map[string]quickMeta{}, bgScans: map[string]*bgScan{}} // a model recovery reads the transcript's meta (#10277)
-}
-
 // claude -p reports its running background tasks and monitors (background_tasks_changed); the process waiting on
 // them must outlive the idle timeout, and the list goes into the session state for after a restart.
 func TestAssistantWithBackgroundTasksIsNotReaped(t *testing.T) {
 	n := assistantNode(t)
 	const id = "11111111-2222-3333-4444-555555555555"
 	n.state.put(id, sessionState{Launcher: "claude", Cwd: "/home/u/.persona/assistant"})
-	p := &assistantProc{id: id}
+	p := testProc(agentexec.ProcessStart{ID: id})
+	n.publishSession(p)
 	stream := func(lines ...string) { n.readAssistant(p, strings.NewReader(strings.Join(lines, "\n")+"\n")) }
 
 	stream(`{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"b1","task_type":"local_bash","description":"Sleep 23 minutes"}]}`,
@@ -202,22 +198,18 @@ func TestAssistantWithBackgroundTasksIsNotReaped(t *testing.T) {
 	if st, _ := n.state.get(id); len(st.Tasks) != 1 || st.Tasks[0] != "Sleep 23 minutes" {
 		t.Fatalf("remembered tasks %v", st.Tasks)
 	}
-	later := time.Now().Add(assistantIdleTimeout + time.Minute)
-	p.mu.Lock()
-	reap := p.reapable(later)
-	forgotten := p.reapable(time.Now().Add(assistantTaskMaxIdle + time.Minute))
-	p.mu.Unlock()
+	later := time.Now().Add(nodeassistant.IdleTimeout + time.Minute)
+	reap := p.Reapable(later)
+	forgotten := p.Reapable(time.Now().Add(nodeassistant.TaskMaxIdle + time.Minute))
 	if reap {
 		t.Fatal("an idle process with a background task running was reaped")
 	}
 	if !forgotten {
-		t.Fatal("a process idle past assistantTaskMaxIdle should go even with tasks")
+		t.Fatal("a process idle past nodeassistant.TaskMaxIdle should go even with tasks")
 	}
 
 	stream(`{"type":"system","subtype":"background_tasks_changed","tasks":[]}`)
-	p.mu.Lock()
-	reap = p.reapable(time.Now().Add(assistantIdleTimeout + time.Minute))
-	p.mu.Unlock()
+	reap = p.Reapable(time.Now().Add(nodeassistant.IdleTimeout + time.Minute))
 	if !reap {
 		t.Fatal("with its tasks done the process is reaped after the idle timeout again")
 	}
@@ -240,7 +232,7 @@ func TestAssistantTaskStateKeepsCodexVisibleAfterRestart(t *testing.T) {
 	n.state.merge(map[string]sessionState{id: legacy})
 	n.state.put(id, sessionState{})
 	tasks := []string{"watch a build"}
-	n.rememberTasks(id, tasks)
+	n.state.update(id, func(st *sessionState) bool { st.Tasks = tasks; return true })
 	saved, err := json.Marshal(hub)
 	if err != nil {
 		t.Fatal(err)
@@ -264,25 +256,39 @@ func TestAssistantTaskStateKeepsCodexVisibleAfterRestart(t *testing.T) {
 	if err := os.WriteFile(rollout, []byte(`{"type":"session_meta","payload":{"originator":"codex_sdk_ts"}}`+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	rows := next.codexAssistantsAtRest(nil)
+	rows := next.codexAssistantsAtRestIn(nil, nil)
 	if len(rows) != 1 || rows[0].SessionID != id || rows[0].Cwd != cwd || rows[0].Status != proto.StatusOffline ||
 		!next.isAssistantSession(id) {
 		t.Fatalf("restarted node did not recognize the resting assistant: %+v", rows)
 	}
 }
 
-func TestRememberTasksFillsMissingLaunchMetadataFromProcess(t *testing.T) {
+func TestUpdateClaudeBackgroundEventWithoutListKeepsActiveWork(t *testing.T) {
+	n := assistantNode(t)
+	p := testProc(agentexec.ProcessStart{ID: "11111111-2222-3333-4444-555555555555"})
+	stream := strings.NewReader("{\"type\":\"system\",\"subtype\":\"background_tasks_changed\",\"tasks\":[{\"description\":\"synthetic work\"}]}\n" +
+		"{\"type\":\"system\",\"subtype\":\"background_tasks_changed\"}\n")
+	n.readAssistant(p, stream)
+	if _, _, err := p.ObservedTasks(); err == nil {
+		t.Fatal("omitted event list became complete empty evidence")
+	}
+	if len(nowOf(p).Tasks) != 1 {
+		t.Fatal("omitted event list erased active work")
+	}
+}
+
+func TestCommitTasksFillsMissingLaunchMetadataFromProcess(t *testing.T) {
 	n := assistantNode(t)
 	const id = "conv-1"
 	cwd := identity.AssistantDir(n.home)
-	n.processes.Register(id, "", &assistantProc{cwd: cwd, launcher: "codex"})
-	tasks := []string{"watch a build"}
-	n.state.put(id, sessionState{Tasks: tasks})
+	p := testProcAt(agentexec.ProcessStart{ID: id, Cwd: cwd, Launcher: "codex"}, agentexec.ProcessRun{Tasks: []string{"watch a build"}}, modelExecution{})
+	n.processes.Register(id, "", p)
+	n.state.put(id, sessionState{Tasks: nowOf(p).Tasks})
 	hub := map[string]sessionState{}
 	tasksHub(t, n, hub)
 
-	n.rememberTasks(id, tasks)
-	if row := hub[id]; row.Cwd != cwd || row.Launcher != "codex" || !slices.Equal(row.Tasks, tasks) {
+	n.commitAssistantTasks(p, adoptedTasks{n: n})
+	if row := hub[id]; row.Cwd != cwd || row.Launcher != "codex" || !slices.Equal(row.Tasks, nowOf(p).Tasks) {
 		t.Fatalf("task sync did not restore missing launch metadata: %+v", row)
 	}
 }
@@ -295,7 +301,7 @@ func TestRecoverAssistantTasksAfterRestart(t *testing.T) {
 	n.state.put(lost, sessionState{Cwd: cwd, Tasks: []string{"tail the deploy log", "Sleep 23 minutes"}})
 	n.state.put(alive, sessionState{Cwd: cwd, Tasks: []string{"still mine"}})
 	n.state.put(herdrOne, sessionState{Cwd: filepath.Join(n.home, "src"), Tasks: []string{"not an assistant"}})
-	n.processes.Register(alive, "", &assistantProc{id: alive})
+	n.processes.Register(alive, "", testProc(agentexec.ProcessStart{ID: alive}))
 	sent := map[string]string{}
 	n.recoverAssistantTasks(func(id, text string) error { sent[id] = text; return nil })
 	if len(sent) != 1 || !strings.Contains(sent[lost], "tail the deploy log") || !strings.Contains(sent[lost], "Sleep 23 minutes") {
@@ -307,140 +313,66 @@ func TestRecoverAssistantTasksAfterRestart(t *testing.T) {
 	n.recoverAssistantTasks(func(id, text string) error { t.Fatalf("told %s twice", id); return nil })
 }
 
-// tasksHub stands in for the hub's copy of the session state: what a node writes (state.put) is what the next
-// connection's node loads (state.load).
-func tasksHub(t *testing.T, n *Node, hub map[string]sessionState) {
-	t.Helper()
-	n.state.persist = func(id string, v sessionState) { hub[id] = v }
-}
-
-func installCodexTaskFixture(t *testing.T, n *Node) (*assistantProc, *codexConn, *fakeAppServer, map[string]sessionState) {
-	t.Helper()
-	cwd := identity.AssistantDir(n.home)
-	p, conn, server := newFakeCodex(t, n, cwd)
-	p.id, conn.threadID = testThread, testThread
-	p.tasks, p.tasksObserved = []string{"watch CI"}, true
-	n.processes.Register(p.id, "", p)
-	hub := map[string]sessionState{}
-	tasksHub(t, n, hub)
-	n.state.put(p.id, sessionState{Cwd: cwd, Launcher: p.launcher, Tasks: p.tasks})
-	return p, conn, server, hub
-}
-
-func codexTaskProcess(n *Node, id string) *assistantProc {
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	return n.processes.Session(id)
-}
-
-func captureCodexTaskRequests(conn *codexConn) <-chan codexMessage {
-	requests := make(chan codexMessage, 8)
-	conn.writeMessage = func(frame []byte) error {
-		var message codexMessage
-		if err := json.Unmarshal(frame, &message); err != nil {
-			return err
-		}
-		requests <- message
-		return nil
-	}
-	return requests
-}
-
-func nextCodexTaskRequest(t *testing.T, requests <-chan codexMessage, method string) codexMessage {
-	t.Helper()
-	select {
-	case m := <-requests:
-		if m.Method != method {
-			t.Fatalf("request method = %q, want %q", m.Method, method)
-		}
-		return m
-	case <-time.After(3 * time.Second):
-		t.Fatalf("no %s request", method)
-		return codexMessage{}
-	}
-}
-
-func awaitCodexTaskSync(t *testing.T, done <-chan struct{}) {
-	t.Helper()
-	select {
-	case <-done:
-	case <-time.After(3 * time.Second):
-		t.Fatal("Codex task sync did not finish")
-	}
-}
-
 func TestCodexTaskSyncCannotReviveCleanedTasks(t *testing.T) {
 	for _, name := range []string{"late list", "late error", "while clean pending"} {
 		t.Run(name, func(t *testing.T) {
 			n := assistantNode(t)
 			p, conn, _, hub := installCodexTaskFixture(t, n)
-			requests := captureCodexTaskRequests(conn)
-			syncDone := conn.requestTaskSync()
+			requests := captureCodexTaskRequests(p)
+			syncDone := requestTaskSync(conn.Process())
 			list := nextCodexTaskRequest(t, requests, "thread/backgroundTerminals/list")
 			cleaned := make(chan error, 1)
-			go func() { cleaned <- conn.cleanBackgroundTerminals(t.Context()) }()
+			go func() { cleaned <- conn.CleanBackgroundTerminals(t.Context()) }()
 			clean := nextCodexTaskRequest(t, requests, "thread/backgroundTerminals/clean")
 			if name == "while clean pending" {
-				conn.receive(codexMessage{ID: list.ID, Result: json.RawMessage(`{"data":[]}`)})
+				conn.Receive(agentexec.CodexMessage{ID: list.ID, Result: agentexec.CodexPayload(json.RawMessage(`{"data":[]}`))})
 				awaitCodexTaskSync(t, syncDone)
 				assertCodexTaskInventory(t, n, p, hub, []string{"watch CI"}, false, 1)
 
-				syncDone = conn.requestTaskSync()
+				syncDone = requestTaskSync(conn.Process())
 				duringClean := nextCodexTaskRequest(t, requests, "thread/backgroundTerminals/list")
-				conn.receive(codexMessage{ID: duringClean.ID, Result: json.RawMessage(`{"data":[]}`)})
+				conn.Receive(agentexec.CodexMessage{ID: duringClean.ID, Result: agentexec.CodexPayload(json.RawMessage(`{"data":[]}`))})
 				awaitCodexTaskSync(t, syncDone)
 				assertCodexTaskInventory(t, n, p, hub, []string{"watch CI"}, false, 1)
 			}
-			conn.receive(codexMessage{ID: clean.ID, Result: json.RawMessage(`{}`)})
+			conn.Receive(agentexec.CodexMessage{ID: clean.ID, Result: agentexec.CodexPayload(json.RawMessage(`{}`))})
 			if err := <-cleaned; err != nil {
 				t.Fatal(err)
 			}
 			assertCodexTaskInventory(t, n, p, hub, []string{"watch CI"}, false, 2)
 			if name != "while clean pending" {
-				reply := codexMessage{ID: list.ID, Result: json.RawMessage(`{"data":[{"command":"stale inventory"}]}`)}
+				reply := agentexec.CodexMessage{ID: list.ID, Result: agentexec.CodexPayload(json.RawMessage(`{"data":[{"command":"stale inventory"}]}`))}
 				if name == "late error" {
-					reply.Error = &codexError{Code: -32000, Message: "old inventory request failed"}
+					reply.Error = &nodeproto.CodexError{Code: -32000, Message: "old inventory request failed"}
 				}
-				conn.receive(reply)
+				conn.Receive(reply)
 				awaitCodexTaskSync(t, syncDone)
 				assertCodexTaskInventory(t, n, p, hub, []string{"watch CI"}, false, 2)
 			}
 
-			syncDone = conn.requestTaskSync()
+			syncDone = requestTaskSync(conn.Process())
 			list = nextCodexTaskRequest(t, requests, "thread/backgroundTerminals/list")
-			conn.receive(codexMessage{ID: list.ID, Result: json.RawMessage(`{"data":[]}`)})
+			conn.Receive(agentexec.CodexMessage{ID: list.ID, Result: agentexec.CodexPayload(json.RawMessage(`{"data":[]}`))})
 			awaitCodexTaskSync(t, syncDone)
 			assertCodexTaskInventory(t, n, p, hub, nil, true, 3)
 		})
 	}
 }
 
-func assertCodexTaskInventory(t *testing.T, n *Node, p *assistantProc, hub map[string]sessionState, want []string, observed bool, revision uint64) {
-	t.Helper()
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	state, _ := n.state.get(p.id)
-	if p.tasksObserved != observed || p.tasksRevision != revision || !slices.Equal(p.tasks, want) ||
-		!slices.Equal(state.Tasks, want) || !slices.Equal(hub[p.id].Tasks, want) {
-		t.Fatalf("observed=%t (want %t) revision=%d (want %d), memory=%v state=%v hub=%v (want %v)",
-			p.tasksObserved, observed, p.tasksRevision, revision, p.tasks, state.Tasks, hub[p.id].Tasks, want)
-	}
-}
-
 func TestCodexStopCannotReviveForgottenTasks(t *testing.T) {
 	n := assistantNode(t)
 	p, conn, _, hub := installCodexTaskFixture(t, n)
-	requests := captureCodexTaskRequests(conn)
-	syncDone := conn.requestTaskSync()
+	requests := captureCodexTaskRequests(p)
+	syncDone := requestTaskSync(conn.Process())
 	list := nextCodexTaskRequest(t, requests, "thread/backgroundTerminals/list")
 	stopped := make(chan error, 1)
-	go func() { stopped <- n.assistantInterrupt(p.id) }()
+	go func() { stopped <- interruptAssistantEntry(n, p.ID()) }()
 	clean := nextCodexTaskRequest(t, requests, "thread/backgroundTerminals/clean")
-	conn.receive(codexMessage{ID: clean.ID, Result: json.RawMessage(`{}`)})
+	conn.Receive(agentexec.CodexMessage{ID: clean.ID, Result: agentexec.CodexPayload(json.RawMessage(`{}`))})
 	if err := <-stopped; err != nil {
 		t.Fatal(err)
 	}
-	conn.receive(codexMessage{ID: list.ID, Result: json.RawMessage(`{"data":[{"command":"stale inventory"}]}`)})
+	conn.Receive(agentexec.CodexMessage{ID: list.ID, Result: agentexec.CodexPayload(json.RawMessage(`{"data":[{"command":"stale inventory"}]}`))})
 	awaitCodexTaskSync(t, syncDone)
 	assertCodexTaskInventory(t, n, p, hub, nil, false, 3)
 }
@@ -448,19 +380,17 @@ func TestCodexStopCannotReviveForgottenTasks(t *testing.T) {
 func TestCodexSyncTasksReportsObservedNonemptyInventory(t *testing.T) {
 	n := assistantNode(t)
 	p, conn, _, hub := installCodexTaskFixture(t, n)
-	requests := captureCodexTaskRequests(conn)
+	requests := captureCodexTaskRequests(p)
 	synced := make(chan bool, 1)
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 	defer cancel()
-	go func() { synced <- conn.syncTasks(ctx) }()
+	go func() { synced <- syncTasks(ctx, conn.Process()) }()
 	list := nextCodexTaskRequest(t, requests, "thread/backgroundTerminals/list")
-	conn.receive(codexMessage{ID: list.ID, Result: json.RawMessage(`{"data":[{"command":"watch another run"}]}`)})
+	conn.Receive(agentexec.CodexMessage{ID: list.ID, Result: agentexec.CodexPayload(json.RawMessage(`{"data":[{"command":"watch another run"}]}`))})
 	if !<-synced {
 		t.Fatal("syncTasks rejected a fresh nonempty inventory")
 	}
-	p.mu.Lock()
-	worker := p.tasksSyncDone
-	p.mu.Unlock()
+	worker := taskReader(p)
 	if worker != nil {
 		t.Fatal("syncTasks returned with a worker still in flight")
 	}
@@ -477,19 +407,19 @@ func TestCodexTaskSyncFollowsKeeperOwner(t *testing.T) {
 			p, conn, _, firstHub := installCodexTaskFixture(t, first)
 			nextHub := map[string]sessionState{}
 			tasksHub(t, next, nextHub)
-			next.state.put(p.id, firstHub[p.id])
-			requests := captureCodexTaskRequests(conn)
-			done := conn.requestTaskSync()
+			next.state.put(p.ID(), firstHub[p.ID()])
+			requests := captureCodexTaskRequests(p)
+			done := requestTaskSync(conn.Process())
 			list := nextCodexTaskRequest(t, requests, "thread/backgroundTerminals/list")
-			reply := codexMessage{ID: list.ID, Result: json.RawMessage(`{"data":[{"command":"new CI command"}]}`)}
+			reply := agentexec.CodexMessage{ID: list.ID, Result: agentexec.CodexPayload(json.RawMessage(`{"data":[{"command":"new CI command"}]}`))}
 			want := []string{"后台命令：new CI command"}
 
 			first.handOverAssistants()
 			gap := timing == "during handover gap"
 			if gap {
-				conn.receive(reply)
+				conn.Receive(reply)
 				awaitCodexTaskSync(t, done)
-				tasks, revision, err := p.observedUpdateTasks()
+				tasks, revision, err := p.ObservedTasks()
 				if err != nil || revision != 1 || !slices.Equal(tasks, want) {
 					t.Fatalf("keeper did not accept the list: %v at revision %d (%v)", tasks, revision, err)
 				}
@@ -500,26 +430,24 @@ func TestCodexTaskSyncFollowsKeeperOwner(t *testing.T) {
 			}
 			next.resumeAssistants(adopted)
 			if !gap {
-				conn.receive(reply)
+				conn.Receive(reply)
 			}
 			refresh := nextCodexTaskRequest(t, requests, "thread/backgroundTerminals/list")
 			revision := uint64(2)
 			if gap {
 				assertCodexTaskInventory(t, next, p, nextHub, want, true, 1)
 			}
-			p.mu.Lock()
-			done = p.tasksSyncDone
-			p.mu.Unlock()
+			done = taskReader(p)
 			if gap {
-				conn.receive(codexMessage{ID: refresh.ID, Error: &codexError{Code: -32000, Message: "inventory unavailable after adoption"}})
+				conn.Receive(agentexec.CodexMessage{ID: refresh.ID, Error: &nodeproto.CodexError{Code: -32000, Message: "inventory unavailable after adoption"}})
 			} else {
 				reply.ID = refresh.ID
-				conn.receive(reply)
+				conn.Receive(reply)
 			}
 			awaitCodexTaskSync(t, done)
 			assertCodexTaskInventory(t, next, p, nextHub, want, !gap, revision)
-			if !slices.Equal(firstHub[p.id].Tasks, []string{"watch CI"}) {
-				t.Fatalf("task reply wrote to the old owner: %v", firstHub[p.id].Tasks)
+			if !slices.Equal(firstHub[p.ID()].Tasks, []string{"watch CI"}) {
+				t.Fatalf("task reply wrote to the old owner: %v", firstHub[p.ID()].Tasks)
 			}
 			if gap {
 				restarted := assistantNode(t)
@@ -527,7 +455,7 @@ func TestCodexTaskSyncFollowsKeeperOwner(t *testing.T) {
 				restarted.state.merge(nextHub)
 				var recovered []string
 				restarted.recoverAssistantTasks(func(id, text string) error {
-					if id != p.id {
+					if id != p.ID() {
 						t.Fatalf("unexpected recovered session %s", id)
 					}
 					recovered = append(recovered, text)
@@ -541,6 +469,86 @@ func TestCodexTaskSyncFollowsKeeperOwner(t *testing.T) {
 	}
 }
 
+// checkTaskOwner has a conversation on real nodes take steps, comparing it with the model after each.
+func checkTaskOwner(t *testing.T, tb rapid.TB, w codexapptest.TaskOwner, steps []codexapptest.TaskStep) {
+	nodes, hubs, procs := []*Node{}, []map[string]sessionState{}, []*nodeassistant.Process{}
+	keeper, answers := map[bool]*assistantKeeper{false: newAssistantKeeper()}[w.Standalone], make(chan string, 1)
+	node := func() *Node { return nodes[len(nodes)-1] }
+	w.Check(tb, codexapptest.TaskNodes{
+		Connect: func() {
+			n, hub, record := assistantNode(t), map[string]sessionState{}, sessionState{Launcher: "claude", Cwd: "/home/u/.persona/assistant"}
+			if len(nodes) > 0 {
+				record, _ = node().state.get(testThread)
+			}
+			n.keeperState = keeper
+			tasksHub(t, n, hub)
+			n.state.put(testThread, record)
+			if nodes, hubs = append(nodes, n), append(hubs, hub); keeper != nil {
+				n.resumeAssistants(keeper.adopt(n))
+			}
+		},
+		Leave: func() { node().handOverAssistants() },
+		Start: func() {
+			p := testProc(agentexec.ProcessStart{ID: testThread, Agent: map[bool]string{true: "codex", false: "claude"}[w.Codex], Stdin: &frameSink{}})
+			if w.Codex {
+				node().bindOwner(p)
+				nodeassistant.NewCodexConn(p, agentexec.CodexLink{Key: fmt.Sprint("codex-", len(procs)), Thread: testThread}, nil, nil, nil)
+				redirectFrames(p, func(request []byte) error {
+					var m agentexec.CodexMessage
+					if json.Unmarshal(request, &m) != nil || len(answers) == 0 {
+						return errors.New("a list is read once: no later read makes up for one that was lost")
+					}
+					go p.Codex().Receive(agentexec.CodexMessage{ID: m.ID, Result: agentexec.CodexPayload(json.RawMessage(<-answers))})
+					return nil
+				})
+			}
+			node().publishSession(p)
+			procs = append(procs, p)
+		},
+		LetGo: func() { node().takeAssistant(testThread) },
+		Clear: func() { node().clearTasks(testThread) },
+		Report: func(process int, line string) <-chan struct{} {
+			if w.Codex {
+				answers <- line
+				return requestTaskSync(procs[process])
+			}
+			done, first, p := make(chan struct{}), nodes[0], procs[process]
+			go func() { defer close(done); first.readAssistant(p, strings.NewReader(line+"\n")) }()
+			return done
+		},
+		Hold:  func() func() { n := node(); n.state.persistMu.Lock(); return n.state.persistMu.Unlock },
+		Held:  func() { waitForTaskGoroutine(t, "sync.Mutex.Lock", "node.(*Node).commitAssistantTasks(") },
+		Await: func(done <-chan struct{}) { awaitCodexTaskSync(t, done) },
+		Tasks: func(process int) []string {
+			p := procs[process]
+			reading := taskReader(p)
+			if reading != nil { // a takeover reads a Codex list again
+				awaitCodexTaskSync(t, reading)
+			}
+			return nowOf(p).Tasks
+		},
+		Record: func(connection int) (here, hub []string) {
+			st, _ := nodes[connection].state.get(testThread)
+			return st.Tasks, hubs[connection][testThread].Tasks
+		},
+	}, steps)
+}
+
+// Whatever order processes, connections and task lists come in, only the current process's list reaches a record, that of the node owning it now, and none of its lists is lost (#33387).
+func TestTaskWritesFollowTheProcessOwner(t *testing.T) {
+	for _, w := range []codexapptest.TaskOwner{{}, {Standalone: true}, {Codex: true}, {Codex: true, Standalone: true}} {
+		t.Run(fmt.Sprintf("codex=%t standalone=%t", w.Codex, w.Standalone), func(t *testing.T) {
+			for name, steps := range w.Examples() {
+				t.Run(name, func(t *testing.T) { checkTaskOwner(t, t, w, steps) })
+			}
+			steps := rapid.SliceOfN(rapid.SampledFrom(w.Steps()), 1, 12)
+			t.Run("any order", func(t *testing.T) {
+				rapid.Check(t, func(rt *rapid.T) { checkTaskOwner(t, rt, w, steps.Draw(rt, "steps")) })
+			})
+		})
+	}
+}
+
 func TestCodexFailedStopFollowsExactKeeperProcess(t *testing.T) {
 	for _, timing := range []string{"kept", "adopted", "replaced after adoption"} {
 		t.Run(timing, func(t *testing.T) {
@@ -548,28 +556,28 @@ func TestCodexFailedStopFollowsExactKeeperProcess(t *testing.T) {
 			old.keeperState = newAssistantKeeper()
 			next.keeperState = old.keeper()
 			p, conn, _, oldHub := installCodexTaskFixture(t, old)
-			oldState := oldHub[p.id]
+			oldState := oldHub[p.ID()]
 			nextHub := map[string]sessionState{}
 			tasksHub(t, next, nextHub)
-			requests := captureCodexTaskRequests(conn)
+			requests := captureCodexTaskRequests(p)
 			done := make(chan error, 1)
-			go func() { done <- old.assistantInterrupt(p.id) }()
+			go func() { done <- interruptAssistantEntry(old, p.ID()) }()
 			clean := nextCodexTaskRequest(t, requests, "thread/backgroundTerminals/clean")
 			old.handOverAssistants()
-			var replacement *assistantProc
+			var replacement *nodeassistant.Process
 			if timing != "kept" {
-				next.state.put(p.id, oldState)
+				next.state.put(p.ID(), oldState)
 				if adopted := next.keeper().adopt(next); len(adopted) != 1 || adopted[0] != p {
 					t.Fatalf("adopted %v, want original process", adopted)
 				}
 				if timing == "replaced after adoption" {
-					replacement = &assistantProc{id: p.id}
-					next.processes.Register(p.id, "", replacement)
+					replacement = testProc(agentexec.ProcessStart{ID: agentexec.SessionID(p.ID())})
+					next.processes.Register(p.ID(), "", replacement)
 					next.keeper().registerSession(replacement) // replacement generation owns the authority
-					next.state.update(p.id, backgroundTaskState(nil, []string{"replacement task"}))
+					next.state.update(p.ID(), func(st *sessionState) bool { st.Tasks = []string{"replacement task"}; return true })
 				}
 			}
-			conn.receive(codexMessage{ID: clean.ID, Error: &codexError{Code: -32000, Message: "cleanup refused"}})
+			conn.Receive(agentexec.CodexMessage{ID: clean.ID, Error: &nodeproto.CodexError{Code: -32000, Message: "cleanup refused"}})
 			if err := <-done; err != nil {
 				t.Fatal(err)
 			}
@@ -577,18 +585,18 @@ func TestCodexFailedStopFollowsExactKeeperProcess(t *testing.T) {
 				if adopted := next.keeper().adopt(next); len(adopted) != 0 {
 					t.Fatalf("failed Stop left the keeper able to adopt %v", adopted)
 				}
-				next.state.merge(map[string]sessionState{p.id: oldState})
-				next.clearKeptStopTaskInventories()
+				next.state.merge(map[string]sessionState{p.ID(): oldState})
+				next.clearStoppedTasks()
 			}
-			if !p.stopped.Load() || codexTaskProcess(next, p.id) != replacement {
+			if !p.Stopped() || codexTaskProcess(next, p.ID()) != replacement {
 				t.Fatal("failed Stop did not stop and detach the exact process")
 			}
 			var want []string
 			if replacement != nil {
 				want = []string{"replacement task"}
 			}
-			st, exists := next.state.get(p.id)
-			saved, persisted := nextHub[p.id]
+			st, exists := next.state.get(p.ID())
+			saved, persisted := nextHub[p.ID()]
 			if !exists || !persisted || !slices.Equal(st.Tasks, want) || !slices.Equal(saved.Tasks, want) {
 				t.Fatalf("failed Stop ledger: state=%v hub=%v, want %v", st.Tasks, saved.Tasks, want)
 			}
@@ -596,122 +604,63 @@ func TestCodexFailedStopFollowsExactKeeperProcess(t *testing.T) {
 	}
 }
 
-func TestCodexAdoptedTasksPersistAfterStateReload(t *testing.T) {
-	t.Run("observed list replaces hub ledger", func(t *testing.T) {
-		testCodexAdoptedTasksReload(t, true)
-	})
-	t.Run("failed list preserves hub ledger", func(t *testing.T) {
-		testCodexAdoptedTasksReload(t, false)
-	})
-}
-
-func testCodexAdoptedTasksReload(t *testing.T, observe bool) {
-	t.Helper()
-	previousWait := hooks.ReplayRetryAfter
-	hooks.ReplayRetryAfter = []time.Duration{time.Millisecond}
-	t.Cleanup(func() { hooks.ReplayRetryAfter = previousWait })
-	old, next := codexTestNode(t), codexTestNode(t)
-	old.keeperState = newAssistantKeeper()
-	next.keeperState = old.keeper()
-	p, conn, _, oldHub := installCodexTaskFixture(t, old)
-	p.mu.Lock()
-	p.tasks, p.tasksObserved = nil, false
-	p.mu.Unlock()
-	old.handOverAssistants()
-	adopted := next.keeper().adopt(next)
-	if len(adopted) != 1 || adopted[0] != p {
-		t.Fatalf("adopted %v, want original process", adopted)
-	}
-	requests := captureCodexTaskRequests(conn)
-	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
-	defer cancel()
-	toHub, fromNode := io.Pipe()
-	toNode, fromHub := io.Pipe()
-	defer fromNode.Close()
-	defer fromHub.Close()
-	next.peer = rpc.New("node", fromNode)
-	hub := rpc.New("hub", fromHub)
-	retry := make(chan struct{})
-	writes := make(chan sessionState, 8)
-	first := true
-	hub.OnRequest = func(ctx context.Context, method string, _ json.RawMessage) (any, error) {
-		if method != "state.load" {
-			return map[string]any{}, nil
-		}
-		if first {
-			first = false
-			return nil, errors.New("state temporarily unavailable")
-		}
-		select {
-		case <-retry:
-			return map[string]any{"sessions": oldHub}, nil
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		}
-	}
-	hub.OnEvent = func(event string, payload json.RawMessage) {
-		if event == "state.put" {
-			var update struct {
-				ID    string       `json:"session_id"`
-				State sessionState `json:"state"`
+func TestAdoptedTasksPersistAfterStateReload(t *testing.T) {
+	t.Cleanup(hooks.OverrideReplayRetryAfterForTest(time.Millisecond))
+	for _, name := range []string{"observed list replaces hub ledger", "failed list preserves hub ledger", "Claude list replaces hub ledger", "silent Claude preserves hub ledger"} {
+		t.Run(name, func(t *testing.T) {
+			old, next := codexTestNode(t), codexTestNode(t)
+			old.keeperState = newAssistantKeeper()
+			next.keeperState = old.keeper()
+			next.bgWait.ps = func() map[int]psRow { return map[int]psRow{} } // the session list's real ps can outlast the waits below
+			p, conn, _, oldHub := installCodexTaskFixture(t, old, func(v *procNow) { v.Tasks, v.TasksObserved = nil, false })
+			codex := p
+			claude, observe := strings.Contains(name, "Claude"), strings.Contains(name, "replaces")
+			if claude {
+				p = testProc(agentexec.ProcessStart{ID: agentexec.SessionID(p.ID()), Agent: "claude"})
+				old.processes.Register(p.ID(), "", p)
 			}
-			if json.Unmarshal(payload, &update) == nil && update.ID == p.id {
-				writes <- update.State
+			old.handOverAssistants()
+			adopted := next.keeper().adopt(next)
+			if len(adopted) != 1 || adopted[0] != p {
+				t.Fatalf("adopted %v, want original process", adopted)
 			}
-		}
+			requests := captureCodexTaskRequests(codex)
+			fh := withFakeHub(t, next)
+			fh.state = "temporarily unavailable" // no session map: state.load fails until the test puts one here
+			next.startState(t.Context(), adopted)
+			want := map[bool][]string{true: {"后台命令：current after adoption"}, false: oldHub[p.ID()].Tasks}[observe]
+			awaitCodexTaskSync(t, next.stateMissed)
+			if claude && observe {
+				next.readAssistant(p, strings.NewReader(`{"type":"system","subtype":"background_tasks_changed","tasks":[{"description":"`+want[0]+`"}]}`+"\n"))
+			} else if !claude {
+				list := nextCodexTaskRequest(t, requests, "thread/backgroundTerminals/list")
+				done := taskReader(p)
+				reply := agentexec.CodexMessage{ID: list.ID, Result: agentexec.CodexPayload(json.RawMessage(`{"data":[{"command":"current after adoption"}]}`))}
+				if !observe {
+					reply = agentexec.CodexMessage{ID: list.ID, Error: &nodeproto.CodexError{Code: -32000, Message: "inventory unavailable"}}
+				}
+				conn.Receive(reply)
+				awaitCodexTaskSync(t, done)
+			}
+			if _, exists := next.state.get(p.ID()); exists {
+				t.Fatal("fixture loaded a session before the retry")
+			}
+			fh.mu.Lock()
+			fh.state = oldHub
+			fh.mu.Unlock()
+			awaitCodexTaskSync(t, next.stateReady)
+			if st, exists := next.state.get(p.ID()); !exists || !slices.Equal(st.Tasks, want) {
+				t.Fatalf("reloaded session tasks: %v, want %v", st.Tasks, want)
+			}
+			if observe {
+				waitFor(t, "the adopted inventory to reach the hub", func() bool {
+					fh.mu.Lock()
+					defer fh.mu.Unlock()
+					return slices.ContainsFunc(fh.byEvent["state.put"], func(put string) bool { return strings.Contains(put, want[0]) })
+				})
+			}
+		})
 	}
-	go hub.Serve(ctx, toHub)
-	go next.peer.Serve(ctx, toNode)
-	next.startState(ctx, adopted)
-	list := nextCodexTaskRequest(t, requests, "thread/backgroundTerminals/list")
-	p.mu.Lock()
-	done := p.tasksSyncDone
-	p.mu.Unlock()
-	if observe {
-		conn.receive(codexMessage{ID: list.ID, Result: json.RawMessage(`{"data":[{"command":"current after adoption"}]}`)})
-	} else {
-		conn.receive(codexMessage{ID: list.ID, Error: &codexError{Code: -32000, Message: "inventory unavailable"}})
-	}
-	awaitCodexTaskSync(t, done)
-	if _, exists := next.state.get(p.id); exists {
-		t.Fatal("fixture loaded a session before the retry")
-	}
-	close(retry)
-	select {
-	case <-next.stateReady:
-	case <-ctx.Done():
-		t.Fatal("session state did not reload")
-	}
-	want := []string{"后台命令：current after adoption"}
-	if !observe {
-		want = oldHub[p.id].Tasks
-	}
-	st, exists := next.state.get(p.id)
-	if !exists || !slices.Equal(st.Tasks, want) {
-		t.Fatalf("reloaded session tasks: %v, want %v", st.Tasks, want)
-	}
-	if !observe {
-		return
-	}
-	select {
-	case saved := <-writes:
-		if !slices.Equal(saved.Tasks, want) {
-			t.Fatalf("reloaded hub tasks: %v, want %v", saved.Tasks, want)
-		}
-	case <-ctx.Done():
-		t.Fatal("reload did not persist the adopted inventory")
-	}
-}
-
-type taskInventoryWaitContext struct {
-	context.Context
-	entered chan struct{}
-	once    sync.Once
-}
-
-func (c *taskInventoryWaitContext) Done() <-chan struct{} {
-	c.once.Do(func() { close(c.entered) })
-	return c.Context.Done()
 }
 
 func TestCodexSegmentRetireWaitsForPhaseOneInventory(t *testing.T) {
@@ -725,24 +674,16 @@ func TestCodexSegmentRetireWaitsForPhaseOneInventory(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			n := codexTestNode(t)
-			p, conn, _, hub := installCodexTaskFixture(t, n)
-			p.mu.Lock()
-			p.busy = true
-			p.tasks = nil
-			p.lastOut.Store(int64(-5 * time.Minute))
-			p.mu.Unlock()
-			conn.mu.Lock()
-			conn.turnID = "missed"
-			conn.mu.Unlock()
-			requests := captureCodexTaskRequests(conn)
-			n.reconcileQuietCodexTurn(p, staleCodexTurn{id: "missed", out: p.lastOut.Load()})
+			p, conn, _, hub := installCodexTaskFixtureOn(t, n, agentexec.CodexLink{Thread: testThread, Turn: "missed"}, func(v *procNow) { v.Busy, v.Tasks, v.Born = true, nil, time.Now().Add(-5*time.Minute) }) // quiet since
+			requests := captureCodexTaskRequests(p)
+			n.reconcileQuietCodexTurn(p, agentexec.QuietTurn{ID: "missed", Out: p.LastOut()})
 			list := nextCodexTaskRequest(t, requests, "thread/backgroundTerminals/list")
 			ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
 			defer cancel()
 			waiting := &taskInventoryWaitContext{Context: ctx, entered: make(chan struct{})}
 			result := make(chan error, 1)
 			go func() {
-				_, err := n.assistantSegmentRetire(waiting, p.id, 4, 0)
+				_, err := n.assistantSegmentRetire(waiting, p.ID(), 4, 0)
 				result <- err
 			}()
 			select {
@@ -752,12 +693,12 @@ func TestCodexSegmentRetireWaitsForPhaseOneInventory(t *testing.T) {
 			case <-ctx.Done():
 				t.Fatal("retire did not join Phase 1 inventory")
 			}
-			conn.receive(codexMessage{ID: list.ID, Result: json.RawMessage(test.data)})
+			conn.Receive(agentexec.CodexMessage{ID: list.ID, Result: agentexec.CodexPayload(json.RawMessage(test.data))})
 			if err := <-result; test.retired && err != nil || !test.retired && rpcCode(err) != "busy" {
 				t.Fatalf("retire with %s inventory: %v", test.name, err)
 			}
-			st, ok := n.state.get(p.id)
-			if !ok || st.SegmentRetired != test.retired || hub[p.id].SegmentRetired != test.retired || codexTaskProcess(n, p.id) != p {
+			st, ok := n.state.get(p.ID())
+			if !ok || st.SegmentRetired != test.retired || hub[p.ID()].SegmentRetired != test.retired || codexTaskProcess(n, p.ID()) != p {
 				t.Fatalf("retire with %s inventory: state=%+v", test.name, st)
 			}
 			select {
@@ -769,18 +710,12 @@ func TestCodexSegmentRetireWaitsForPhaseOneInventory(t *testing.T) {
 	}
 	t.Run("new turn arrived before busy was set", func(t *testing.T) {
 		n := codexTestNode(t)
-		p, conn, _, hub := installCodexTaskFixture(t, n)
-		p.mu.Lock()
-		p.busy, p.tasks, p.tasksObserved = false, nil, true
-		p.mu.Unlock()
-		conn.mu.Lock()
-		conn.turnID = "new-turn"
-		conn.mu.Unlock()
-		if err := n.markAssistantSegmentRetired(t.Context(), p.id, 4, p); rpcCode(err) != "busy" {
+		p, _, _, hub := installCodexTaskFixtureOn(t, n, agentexec.CodexLink{Thread: testThread, Turn: "new-turn"}, func(v *procNow) { v.Busy, v.Tasks, v.TasksObserved = false, nil, true })
+		if err := n.markAssistantSegmentRetired(t.Context(), p.ID(), 4, p); rpcCode(err) != "busy" {
 			t.Fatalf("retire allowed the new turn: %v", err)
 		}
-		st, exists := n.state.get(p.id)
-		saved, persisted := hub[p.id]
+		st, exists := n.state.get(p.ID())
+		saved, persisted := hub[p.ID()]
 		if !exists || !persisted || st.SegmentRetired || saved.SegmentRetired {
 			t.Fatal("retire changed the node or hub ledger during the new turn")
 		}
@@ -792,19 +727,18 @@ func TestCodexRecoveryRechecksInventoryAtDetach(t *testing.T) {
 		t.Run(change, func(t *testing.T) {
 			n := codexTestNode(t)
 			hub := withFakeHub(t, n)
-			p, conn, _, ledger := installCodexTaskFixture(t, n)
-			n.state.update(p.id, func(st *sessionState) bool { st.Launcher = "codex"; return true })
-			p.launcher = "codex"
-			p.busy = true
-			requests := captureCodexTaskRequests(conn)
+			p, conn, _, ledger := installCodexTaskFixture(t, n, func(s *procNow) { s.Launcher = "codex" })
+			n.state.update(p.ID(), func(st *sessionState) bool { st.Launcher = "codex"; return true })
+			p.HoldTurn()
+			requests := captureCodexTaskRequests(p)
 			preflight := make(chan struct{})
 			var once sync.Once
 			hub.mu.Lock()
 			hub.onContext = func(context.Context) { once.Do(func() { close(preflight) }) }
 			hub.mu.Unlock()
 			recovery := &assistantTurnRecovery{}
-			n.recoveryReg().Replace(map[string]*assistantTurnRecovery{p.id: recovery})
-			unlock := n.assistantExec().Life().Take(p.id)
+			n.recoveryReg().Replace(map[string]*assistantTurnRecovery{p.ID(): recovery})
+			unlock := n.assistantExec().Life().Take(p.ID())
 			var releaseOnce sync.Once
 			release := func() { releaseOnce.Do(unlock) }
 			defer release()
@@ -812,12 +746,12 @@ func TestCodexRecoveryRechecksInventoryAtDetach(t *testing.T) {
 			defer cancel()
 			result := make(chan error, 1)
 			go func() {
-				_, err := n.assistantSend(withAssistantRecovery(ctx, recovery, true), p.id, p.cwd, "codex", "retry", nil, "", "",
+				_, err := n.assistantSend(withAssistantRecovery(ctx, recovery, true), p.ID(), p.StartedWith().Cwd, "codex", "retry", nil, "", "",
 					modelExecution{SupervisionInstructions: "recovery policy"})
 				result <- err
 			}()
 			list := nextCodexTaskRequest(t, requests, "thread/backgroundTerminals/list")
-			conn.receive(codexMessage{ID: list.ID, Result: json.RawMessage(`{"data":[]}`)})
+			conn.Receive(agentexec.CodexMessage{ID: list.ID, Result: agentexec.CodexPayload(json.RawMessage(`{"data":[]}`))})
 			select {
 			case <-preflight:
 			case err := <-result:
@@ -826,26 +760,26 @@ func TestCodexRecoveryRechecksInventoryAtDetach(t *testing.T) {
 				t.Fatal("retry did not reach restart preflight")
 			}
 			want := p
-			var lateList codexMessage
+			var lateList agentexec.CodexMessage
 			var syncDone <-chan struct{}
 			switch change {
 			case "new task", "new empty revision", "sync in flight":
-				syncDone = conn.requestTaskSync()
+				syncDone = requestTaskSync(conn.Process())
 				lateList = nextCodexTaskRequest(t, requests, "thread/backgroundTerminals/list")
 				if change != "sync in flight" {
 					reply := json.RawMessage(`{"data":[]}`)
 					if change == "new task" {
 						reply = json.RawMessage(`{"data":[{"command":"new work"}]}`)
 					}
-					conn.receive(codexMessage{ID: lateList.ID, Result: reply})
+					conn.Receive(agentexec.CodexMessage{ID: lateList.ID, Result: agentexec.CodexPayload(reply)})
 					awaitCodexTaskSync(t, syncDone)
 				}
 			case "unobserved":
-				p.invalidateUpdateTasks()
+				p.InvalidateUpdateTasks()
 			case "replacement":
-				want = &assistantProc{id: p.id, agent: "codex", launcher: "codex", cwd: p.cwd, tasksObserved: true}
+				want = testProcAt(agentexec.ProcessStart{ID: agentexec.SessionID(p.ID()), Agent: "codex", Launcher: "codex", Cwd: p.StartedWith().Cwd}, agentexec.ProcessRun{TasksObserved: true}, modelExecution{})
 				n.mu.Lock()
-				n.processes.Register(p.id, "", want)
+				n.processes.Register(p.ID(), "", want)
 				n.mu.Unlock()
 			}
 			release()
@@ -857,14 +791,14 @@ func TestCodexRecoveryRechecksInventoryAtDetach(t *testing.T) {
 			case <-ctx.Done():
 				t.Fatal("retry failed to finish after the inventory changed")
 			}
-			if codexTaskProcess(n, p.id) != want || p.stopped.Load() || want.stopped.Load() {
+			if codexTaskProcess(n, p.ID()) != want || p.Stopped() || want.Stopped() {
 				t.Fatal("retry detached a process after its preflight evidence changed")
 			}
-			if change == "new task" && !slices.Equal(ledger[p.id].Tasks, []string{"后台命令：new work"}) {
-				t.Fatalf("retry changed the fresh task ledger: %v", ledger[p.id].Tasks)
+			if change == "new task" && !slices.Equal(ledger[p.ID()].Tasks, []string{"后台命令：new work"}) {
+				t.Fatalf("retry changed the fresh task ledger: %v", ledger[p.ID()].Tasks)
 			}
 			if change == "sync in flight" {
-				conn.receive(codexMessage{ID: lateList.ID, Result: json.RawMessage(`{"data":[]}`)})
+				conn.Receive(agentexec.CodexMessage{ID: lateList.ID, Result: agentexec.CodexPayload(json.RawMessage(`{"data":[]}`))})
 				awaitCodexTaskSync(t, syncDone)
 			}
 		})
@@ -889,10 +823,9 @@ func TestCodexOrdinarySendPreservesConcurrentTaskInventory(t *testing.T) {
 	n := codexTestNode(t)
 	n.machineID = "fixture"
 	hub := withFakeHub(t, n)
-	p, conn, _, ledger := installCodexTaskFixture(t, n)
 	cwd := resolved(t, t.TempDir())
-	p.cwd, p.launcher = cwd, "codex"
-	n.state.update(p.id, func(st *sessionState) bool {
+	p, _, _, ledger := installCodexTaskFixture(t, n, func(s *procNow) { s.Cwd, s.Launcher = cwd, "codex" })
+	n.state.update(p.ID(), func(st *sessionState) bool {
 		st.Cwd, st.Launcher = cwd, "codex"
 		return true
 	})
@@ -907,15 +840,15 @@ func TestCodexOrdinarySendPreservesConcurrentTaskInventory(t *testing.T) {
 	defer cancel()
 	want := []string{"newly observed terminal"}
 	selected := &taskSelectionHookContext{Context: ctx, onSelection: func() {
-		conn.commitTaskSync(0, want, nil)
+		commitTaskRead(p, 0, want, nil)
 	}}
-	unlock := n.assistantExec().Life().Take(p.id)
+	unlock := n.assistantExec().Life().Take(p.ID())
 	var releaseOnce sync.Once
 	release := func() { releaseOnce.Do(unlock) }
 	defer release()
 	sent := make(chan error, 1)
 	go func() {
-		_, err := n.assistantSend(selected, p.id, cwd, "codex", text, nil, "", "", modelExecution{OriginKnown: true})
+		_, err := n.assistantSend(selected, p.ID(), cwd, "codex", text, nil, "", "", modelExecution{OriginKnown: true})
 		sent <- err
 	}()
 	select {
@@ -925,8 +858,8 @@ func TestCodexOrdinarySendPreservesConcurrentTaskInventory(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal("send did not reach metadata persistence")
 	}
-	state, exists := n.state.get(p.id)
-	saved, persisted := ledger[p.id]
+	state, exists := n.state.get(p.ID())
+	saved, persisted := ledger[p.ID()]
 	cancel()
 	release()
 	<-sent
@@ -941,31 +874,32 @@ func TestCodexCloseAndDisconnectHaveDifferentTaskRecovery(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			n := codexTestNode(t)
 			p, conn, server, hub := installCodexTaskFixture(t, n)
-			requests := captureCodexTaskRequests(conn)
-			done := conn.requestTaskSync()
+			requests := captureCodexTaskRequests(p)
+			done := requestTaskSync(conn.Process())
 			list := nextCodexTaskRequest(t, requests, "thread/backgroundTerminals/list")
 			if name == "disconnect after clean ACK" {
 				cleaned := make(chan error, 1)
-				go func() { cleaned <- conn.cleanBackgroundTerminals(t.Context()) }()
+				go func() { cleaned <- conn.CleanBackgroundTerminals(t.Context()) }()
 				clean := nextCodexTaskRequest(t, requests, "thread/backgroundTerminals/clean")
-				conn.receive(codexMessage{ID: clean.ID, Result: json.RawMessage(`{}`)})
+				conn.Receive(agentexec.CodexMessage{ID: clean.ID, Result: agentexec.CodexPayload(json.RawMessage(`{}`))})
 				if err := <-cleaned; err != nil {
 					t.Fatal(err)
 				}
 			}
 			explicit := name == "explicit close"
 			if explicit {
-				if _, err := nodeCall(t, n, "session.close", map[string]any{"session_id": p.id}); err != nil {
+				if _, err := nodeCall(t, n, "session.close", map[string]any{"session_id": p.ID()}); err != nil {
 					t.Fatal(err)
 				}
 			} else {
+				exitWatched(p)
 				go func() {
 					<-server.ended
-					close(p.exited)
+					exits(p)
 				}()
-				n.stopAtConnectionEnd([]string{p.id}, nil)
+				n.stopAtConnectionEnd([]string{p.ID()}, nil)
 			}
-			conn.receive(codexMessage{ID: list.ID, Result: json.RawMessage(`{"data":[{"command":"late task"}]}`)})
+			conn.Receive(agentexec.CodexMessage{ID: list.ID, Result: agentexec.CodexPayload(json.RawMessage(`{"data":[{"command":"late task"}]}`))})
 			awaitCodexTaskSync(t, done)
 			want := []string{"watch CI"}
 			if explicit {
@@ -976,7 +910,7 @@ func TestCodexCloseAndDisconnectHaveDifferentTaskRecovery(t *testing.T) {
 				revision += 2
 			}
 			assertCodexTaskInventory(t, n, p, hub, want, false, revision)
-			if !p.stopped.Load() {
+			if !p.Stopped() {
 				t.Fatal("process was not stopped")
 			}
 			next := assistantNode(t)
@@ -984,7 +918,7 @@ func TestCodexCloseAndDisconnectHaveDifferentTaskRecovery(t *testing.T) {
 			next.state.merge(hub)
 			var woken []string
 			next.recoverAssistantTasks(func(id, text string) error {
-				if id != p.id || !strings.Contains(text, "watch CI") {
+				if id != p.ID() || !strings.Contains(text, "watch CI") {
 					t.Errorf("unexpected recovery wakeup for %s: %q", id, text)
 				}
 				woken = append(woken, id)
@@ -1057,10 +991,9 @@ func TestRecoverAssistantTasksClearedOnceTold(t *testing.T) {
 	n.recoverAssistantTasks(func(id, text string) error {
 		told[id]++
 		if id == rearmed { // the send started its process, which re-armed the watch before the send returned
-			n.mu.Lock()
-			n.processes.Register(id, "", &assistantProc{id: id})
-			n.mu.Unlock()
-			n.rememberTasks(id, []string{"watch CI again"}) // its background_tasks_changed
+			p := testProcAt(agentexec.ProcessStart{ID: agentexec.SessionID(id)}, agentexec.ProcessRun{Tasks: []string{"watch CI again"}}, modelExecution{})
+			n.publishSession(p)
+			n.commitAssistantTasks(p, adoptedTasks{n: n}) // its background_tasks_changed
 		}
 		return nil
 	})

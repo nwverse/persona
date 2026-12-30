@@ -1,6 +1,8 @@
 package knowledge
 
 import (
+	"github.com/nwverse/persona/server/internal/knowledgeuihost"
+
 	"context"
 	"encoding/json"
 	"errors"
@@ -19,9 +21,9 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/domainkit/defect"
+	"github.com/nwverse/persona/server/internal/extmgr"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/kb"
-	"github.com/nwverse/persona/server/internal/knowledgeuihost"
 	"github.com/nwverse/persona/server/internal/moduleswitch"
 )
 
@@ -304,7 +306,7 @@ func (f *fakeHub) MinutesDaysNow() int                                          
 func (f *fakeHub) RecordingAudioDaysNow() int                                           { return 0 }
 func (f *fakeHub) RecordingHook(*kb.Engine)                                             {}
 func (f *fakeHub) RecordingOn() bool                                                    { return false }
-func (f *fakeHub) RecordingRoutes(func(http.ResponseWriter, *http.Request) *kb.Engine)  {}
+func (f *fakeHub) RecordingModuleOn() bool                                              { return false }
 func (f *fakeHub) RecordingTextDaysNow() int                                            { return 0 }
 func (f *fakeHub) RecordingWait(time.Duration)                                          {}
 func (f *fakeHub) TranscriptionReadyCached() bool                                       { return false }
@@ -312,7 +314,13 @@ func (f *fakeHub) TaskLessonRoutes(func(http.ResponseWriter, *http.Request) *kb.
 
 // HistoryNotice pushes the notice through the fake base (Pushes), as the root pushes it with the import's card.
 func (f *fakeHub) HistoryNotice(ctx context.Context, title, body string) {
-	f.Push(ctx, assistantwire.Notification{Subtitle: "Persona", Title: title, Body: body})
+	id, _ := ctx.Value(knowledgeuihost.NoticeKey{}).(string)
+	for _, n := range f.Pushes() {
+		if id != "" && n.ID == id {
+			return
+		}
+	}
+	f.Push(ctx, assistantwire.Notification{ID: id, Subtitle: "Persona", Title: title, Body: body})
 }
 
 func (f *fakeHub) OutageNotice(ctx context.Context, id, title, body string) error {
@@ -349,9 +357,9 @@ func (g docGrant) Hides(sensitive bool, category string) bool {
 	return DocSensitive(sensitive, category) && !g.owner && (category == "" || !slices.Contains(g.categories, category))
 }
 
-// stubUI is the knowledge-history module's layer present, answering nothing: the handlers that only ask whether the
-// module is there.
-type stubUI struct{ knowledgeuihost.Layer }
+func activeHistory(ctx context.Context) (context.Context, context.CancelFunc, knowledgeuihost.Installation, error) {
+	return ctx, func() {}, extmgr.Installation{}, nil
+}
 
 // runRound does what a round of the loop starts, every lane once, one after another on this goroutine (the loop runs
 // each in its own).
@@ -447,6 +455,8 @@ func newComponent(t *testing.T, h interface {
 	}
 	f.mu.Unlock()
 	c := New(h, o)
+	// Unit tests decide pressure explicitly; a loaded shared CI host must not defer the lane under test.
+	c.kbPressure.sample = func() kbResourceSample { return kbResourceSample{} }
 	reg := seam.NewRegistry(f, f, f, f)
 	reg.Register(NewModule(c)) // the routes, as the assistant registers them (module.go)
 	reg.Seal()

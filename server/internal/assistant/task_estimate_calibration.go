@@ -3,10 +3,12 @@ package assistant
 import (
 	"context"
 	"fmt"
+	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"slices"
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 )
@@ -52,20 +54,20 @@ func (s *Service) taskEstimateDB() taskEstimateStore {
 
 func (s *Service) taskEstimateCohort(t PlanTask) db.TaskEstimateCohort {
 	return db.TaskEstimateCohort{
-		Kind: taskStageKind(t.Readonly, firstNonEmpty(t.Goal, t.Title), t.DoneWhen, false), Readonly: t.Readonly,
+		Kind: taskapp.TaskStageKind(t.Readonly, firstNonEmpty(t.Goal, t.Title), t.DoneWhen, false), Readonly: t.Readonly,
 		Role: t.Role, Tier: t.Tier, Machine: s.canonical(t.Machine), Repository: t.Repo,
 	}
 }
 
 func (s *Service) estimateNewPlanTask(ctx context.Context, conversation string, t *PlanTask) {
-	t.ExpectMinutes, t.EstimateSource = automaticEstimate(t.ExpectMinutes, t.EstimateSource)
-	if t.EstimateSource != briefEstimateSystemDefault {
+	t.ExpectMinutes, t.EstimateSource = briefs.AutomaticEstimate(t.ExpectMinutes, t.EstimateSource)
+	if t.EstimateSource != briefs.EstimateSystemDefault {
 		return
 	}
-	evidence := TaskEstimateEvidence{Minutes: defaultTaskEstimateMinutes, Cohort: estimateUnavailable}
+	evidence := TaskEstimateEvidence{Minutes: briefs.DefaultEstimateMinutes, Cohort: estimateUnavailable}
 	t.EstimateEvidence = &evidence
 	store := s.taskEstimateDB()
-	if store == nil || s.selfPolicy(ctx, conversation).NoKBWrite {
+	if store == nil || s.selfPolicy(ctx, conversation).DeniesKBWrite() {
 		return
 	}
 	cohort := s.taskEstimateCohort(*t)
@@ -131,14 +133,14 @@ func chooseTaskEstimate(cohort db.TaskEstimateCohort, samples []db.TaskEstimateS
 		middle := (int64(group.durations[(n-1)/2]) + int64(group.durations[n/2]) + 1) / 2
 		return TaskEstimateEvidence{Minutes: int(min(middle, 24*60)), Cohort: group.cohort, SampleCount: n}, true
 	}
-	return TaskEstimateEvidence{Minutes: defaultTaskEstimateMinutes, Cohort: estimateDefault, SampleCount: len(comparable)}, false
+	return TaskEstimateEvidence{Minutes: briefs.DefaultEstimateMinutes, Cohort: estimateDefault, SampleCount: len(comparable)}, false
 }
 
 // estimateDispatch freezes a new eligible cohort after its original dispatch
 // event reached the brief store. There is no reconstruction for legacy rounds.
 func (s *Service) estimateDispatch(ctx context.Context, p *TaskPlan, t *PlanTask, todo, brief, round string, at time.Time) {
 	store := s.taskEstimateDB()
-	if store == nil || s.selfPolicy(ctx, p.Conversation).NoKBWrite {
+	if store == nil || s.selfPolicy(ctx, p.Conversation).DeniesKBWrite() {
 		return
 	}
 	if err := store.CreateTaskEstimateRound(ctx, db.TaskEstimateRound{
@@ -155,12 +157,12 @@ func (s *Service) estimateAdmitted(ctx context.Context, t PlanTask, machine, ses
 	if store == nil || !t.EstimateCalibration || t.planID == "" {
 		return
 	}
-	brief, ok := s.briefOfTodo(t.TodoID)
+	brief, ok := s.tbriefs.OfTodo(s, t.TodoID)
 	if !ok {
 		return
 	}
 	for _, event := range slices.Backward(brief.Log) {
-		if event.Kind != briefEventDispatch || event.Todo != t.TodoID {
+		if event.Kind != briefs.EventDispatch || event.Todo != t.TodoID {
 			continue
 		}
 		if event.PlanID != t.planID || event.RoundID == "" {
@@ -190,11 +192,11 @@ func (s *Service) learnAcceptedEstimate(ctx context.Context, todoID string) {
 	if !ok || todo.DoneAt == nil || todo.DoneBy != db.DoneByReview || todo.Cancelled() || todo.StartError != "" || todo.Supervision == nil {
 		return
 	}
-	view, ok := s.briefOfTodo(todoID)
+	view, ok := s.tbriefs.OfTodo(s, todoID)
 	if !ok {
 		return
 	}
-	brief := briefFromView(view)
+	brief := view
 	round, _, ok := brief.RoundFor(todo.ID, todo.ReopenedAt)
 	if !ok {
 		return

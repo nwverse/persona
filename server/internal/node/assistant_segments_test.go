@@ -1,12 +1,11 @@
+//go:build !node_shard || node_assistant
+
 package node
 
 import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/rpc"
 	"os"
 	"path/filepath"
 	"slices"
@@ -14,6 +13,11 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordwire"
+	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 func TestSegmentPreparationIsEmptyAndReceiptedAndRetirementIsReversible(t *testing.T) {
@@ -95,7 +99,7 @@ func TestCodexSegmentRequiresDurableThreadBeforeReceipt(t *testing.T) {
 			t.Cleanup(func() { n.stopAssistantProcess(testThread) })
 			request := map[string]any{"operation_id": "prepare-codex", "launcher": "codex", "cwd": t.TempDir(), "title": tc.title}
 			_, err := nodeCall(t, n, "assistant.segment.prepare", request)
-			id, received := n.segmentReceipt("prepare-codex")
+			id, received := n.state.bySegmentOperation("prepare-codex")
 			if tc.refused {
 				var refusal *rpc.Error
 				if !errors.As(err, &refusal) || refusal.Code != "missing_generation" || received {
@@ -142,6 +146,31 @@ func TestSegmentRetirementWaitsForRuntimeApprovalToSettle(t *testing.T) {
 		} else if err != nil {
 			t.Fatal(err)
 		}
+	}
+}
+
+// Kiro's companion runs the assistant (caps.assistant) and names its own agent "kiro": a new conversation, a model change
+// and a switch away from one need an execution identity for it, never unknown_engine (0.27 conversation segments).
+func TestSegmentCheckNamesTheKiroRuntime(t *testing.T) {
+	n, _ := runtimeNode(t)
+	runtime := dialRuntime(t, n, map[string]any{"runtime": "kiro", "name": "Kiro CLI", "launcher": "kiro",
+		"caps":      map[string]any{"start": true, "send": true, "interrupt": true, "assistant": true, "supervision_policy": true},
+		"launchers": []map[string]any{{"name": "kiro", "agent": "kiro", "assistant": true}}})
+	raw, err := nodeCall(t, n, "assistant.segment.check", map[string]any{"launcher": "kiro"})
+	if err != nil {
+		t.Fatalf("assistant.segment.check(kiro): %v", err)
+	}
+	var target struct {
+		Engine      string `json:"engine"`
+		Registered  bool   `json:"registered"`
+		Supervision bool   `json:"supervision_policy"`
+		Prepare     bool   `json:"prepare"`
+	}
+	if json.Unmarshal(raw, &target) != nil || target.Engine != "kiro|runtime:kiro" || !target.Registered || !target.Supervision || !target.Prepare {
+		t.Fatalf("kiro runtime target: %s", raw)
+	}
+	if len(runtime.got("session.start")) != 0 || len(runtime.got("session.send")) != 0 {
+		t.Fatal("checking execution identity started or sent a turn")
 	}
 }
 
@@ -528,7 +557,8 @@ func TestPreLoadSegmentInputFlushesOnFetchState(t *testing.T) {
 		if method == "state.load" {
 			return map[string]any{
 				"sessions": map[string]sessionState{
-					sid: {Launcher: "agy", Cwd: t.TempDir(), SegmentInputs: []string{"segment-once:from-hub"}},
+					sid:  {Launcher: "agy", Cwd: t.TempDir(), SegmentInputs: []string{"segment-once:from-hub"}},
+					sidA: {Pane: "w1:p1"}, sidB: {Pane: "w1:p2"},
 				},
 			}, nil, true
 		}
@@ -545,8 +575,12 @@ func TestPreLoadSegmentInputFlushesOnFetchState(t *testing.T) {
 
 	// Receipt accepted before state.load returns has no state record yet.
 	n.recordSegmentInput(sid, "segment-input:pre-load")
+	token := bindReadonlyReport(t, n, "w1:p1", sidC) // a hook came first: the hub's older binding of its pane loses
 	if !n.fetchState(t.Context()) {
 		t.Fatal("fetchState returned false")
+	}
+	if boundTo(n, "w1:p1") != sidC || boundTo(n, "w1:p2") != sidB || !n.readonlyReports.Make().Has(token) {
+		t.Fatal("the restore took a live pane, missed a free one, or ended a grant")
 	}
 	if !segmentInputAcceptedRPC(t, n, sid, "segment-once:from-hub") || !segmentInputAcceptedRPC(t, n, sid, "segment-input:pre-load") {
 		t.Fatal("fetchState did not keep both hub and pre-load receipts")
@@ -571,7 +605,7 @@ func TestSyntheticSegmentIDDoesNotResetIdleCompaction(t *testing.T) {
 	oldTime := time.Now().Add(-2 * time.Hour).UTC().Truncate(time.Second)
 	n.state.update(sid, func(st *sessionState) bool {
 		st.IsMain = true
-		st.IdleCompaction = &idleCompactionState{Since: oldTime}
+		st.IdleCompaction = &recordwire.IdleCompactionState{Since: oldTime}
 		return true
 	})
 

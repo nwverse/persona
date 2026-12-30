@@ -9,6 +9,8 @@ import subprocess
 import tempfile
 import unittest
 
+from test_hub_switch_deploy import hub_environment
+
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / 'scripts/deploy/hub-systemd.sh'
 
@@ -58,11 +60,8 @@ class HubRestartOnMac(unittest.TestCase):
         fake.mkdir(exist_ok=True)
         (fake / 'launchctl').write_text('#!/bin/sh\necho "launchctl $*" >> "$HOME/calls"\n')
         (fake / 'launchctl').chmod(0o755)
-        env = {**os.environ, 'HOME': str(home), 'PATH': f'{fake}:{os.environ["PATH"]}',
-               '_PERSONA_STATE_DIR': str(home / '.persona')}
-        env.pop('PERSONA_DEPLOY_ALLOW_CLIENT_INCOMPAT', None)
-        env.update(extra)
-        return subprocess.run(['/bin/bash', str(SCRIPT)], capture_output=True, text=True, env=env)
+        return subprocess.run(['/bin/bash', str(SCRIPT)], capture_output=True, text=True,
+                              env=hub_environment(home, home / '.persona', **extra))
 
     def test_restarts_the_agent_running_this_roots_hub(self):
         with tempfile.TemporaryDirectory() as d:

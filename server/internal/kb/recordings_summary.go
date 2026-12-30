@@ -49,12 +49,12 @@ func clipAtMost(s string, n int) string {
 
 // recordingSummary is the model's answer for a recording (kb/recording).
 type recordingSummary struct {
-	Title      string     `json:"title"`
-	Summary    string     `json:"summary"`
-	OneLine    string     `json:"one_line"`
-	Importance string     `json:"importance"`
-	Relevance  modelScore `json:"relevance"`
-	Tags       []string   `json:"tags"`
+	Title      string          `json:"title"`
+	Summary    string          `json:"summary"`
+	OneLine    string          `json:"one_line"`
+	Importance modelImportance `json:"importance"`
+	Relevance  modelScore      `json:"relevance"`
+	Tags       []string        `json:"tags"`
 	Projects   []struct {
 		Name   string `json:"name"`
 		Update string `json:"update"`
@@ -166,9 +166,10 @@ func (e *Engine) summarizeRecording(ctx context.Context, r *Recording) (called b
 	segs := TranscriptOfRecord(hubMode(meeting), device, hub.Segments) // in hub mode the hub's sentences too
 	called = true
 	zone := e.Store.Zone()
+	transcript := clipMiddle(e.Store.renderTranscript(r, MeetingLines(segs)), recordingPromptChars)
 	in := prompts.KBRecordingInput{Pinned: r.Pinned, Title: r.Title, Device: r.Device, Language: r.Language,
-		Start: r.StartedAt.In(zone), Minutes: int(r.Duration / 60), Projects: e.knownProjects(), Tags: e.TopTags(40),
-		Transcript: clipMiddle(e.Store.renderTranscript(r, MeetingLines(segs)), recordingPromptChars)}
+		Start: r.StartedAt.In(zone), Minutes: int(r.Duration / 60), Projects: e.knownProjects(r.Title + "\n" + r.Pinned + "\n" + transcript),
+		Tags: e.TopTags(40), Transcript: transcript}
 	var out recordingSummary
 	cctx, cancel := context.WithTimeout(ctx, 3*time.Minute)
 	owner := e.writingOwner(e.outputLang(r))
@@ -191,7 +192,7 @@ func (e *Engine) summarizeRecording(ctx context.Context, r *Recording) (called b
 			return true, err
 		}
 	}
-	applyTags(&cur.Tagging, out.Importance, int(out.Relevance), out.Tags, now)
+	applyTags(&cur.Tagging, out.Importance.String(), int(out.Relevance), out.Tags, now)
 	cur.OneLine = oneLine(out.OneLine)
 	if t := titleLine(out.Title); t != "" && cur.AITitleFrom != AITitleMinutes { // the minutes' title settles it
 		cur.AITitle, cur.AITitleFrom = t, AITitleSummary
@@ -211,7 +212,7 @@ func (e *Engine) summarizeRecording(ctx context.Context, r *Recording) (called b
 		cur.Projects = addUnique(cur.Projects, pr.Slug)
 		pr.Items = addUnique(pr.Items, KindRecording+"/"+string(cur.ID))
 		if u := oneLine(p.Update); u != "" {
-			if err := st.AppendLog(pr.Slug, now, "录音 · "+cur.Name, u); err != nil {
+			if err := st.AppendLog(pr.Slug, now, "录音 · "+LogSourcePart(cur.Name), u); err != nil {
 				e.logf("project %s: %v", pr.Slug, err)
 			} else {
 				pr.markDirty()

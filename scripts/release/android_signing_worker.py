@@ -12,7 +12,7 @@ import tempfile
 import uuid
 
 from android_apk_atomic import digest_file
-from publish_android_apk import parse_signer_certificate, tool
+from publish_android_apk import find_sdk_tool, parse_signer_certificate, tool
 
 HEX_SHA256 = r"[0-9a-f]{64}"
 
@@ -70,10 +70,9 @@ def validate_request(request, config):
 
 def sdk_tool(config, name):
     if config.get("sdk_dir"):
-        candidates = sorted(Path(config["sdk_dir"]).expanduser().glob(f"build-tools/*/{name}"), reverse=True)
-        for candidate in candidates:
-            if os.access(candidate, os.X_OK):
-                return str(candidate)
+        found = find_sdk_tool(Path(config["sdk_dir"]).expanduser(), name)
+        if found:
+            return found
         raise ValueError(f"SDK tool missing: {name}")
     return tool(name)
 
@@ -102,29 +101,35 @@ def sign(apk, output, config, request):
         raise ValueError("unsigned APK hash differs from signing request")
     metadata(apk, config, request)
     aligned = output.parent / "aligned.apk"
-    execute([sdk_tool(config, "zipalign"), "-P", "16", "-f", "4", str(apk), str(aligned)])
-    password = _clean_password(execute(config["password_command"]))
-    key_password = (_clean_password(execute(config["key_password_command"]))
-                    if config.get("key_password_command") else password)
-    environment = dict(os.environ, PERSONA_APK_STORE_PASSWORD=password, PERSONA_APK_KEY_PASSWORD=key_password)
     try:
-        execute([sdk_tool(config, "apksigner"), "sign", "--ks", str(Path(config["keystore"]).expanduser()),
-                 "--ks-key-alias", config["alias"], "--ks-pass", "env:PERSONA_APK_STORE_PASSWORD",
-                 "--key-pass", "env:PERSONA_APK_KEY_PASSWORD", "--out", str(output), str(aligned)],
-                environment=environment)
+        execute([sdk_tool(config, "zipalign"), "-P", "16", "-f", "4", str(apk), str(aligned)])
+        password = _clean_password(execute(config["password_command"]))
+        key_password = (_clean_password(execute(config["key_password_command"]))
+                        if config.get("key_password_command") else password)
+        environment = dict(os.environ, PERSONA_APK_STORE_PASSWORD=password, PERSONA_APK_KEY_PASSWORD=key_password)
+        try:
+            execute([sdk_tool(config, "apksigner"), "sign", "--ks", str(Path(config["keystore"]).expanduser()),
+                     "--ks-key-alias", config["alias"], "--ks-pass", "env:PERSONA_APK_STORE_PASSWORD",
+                     "--key-pass", "env:PERSONA_APK_KEY_PASSWORD", "--out", str(output), str(aligned)],
+                    environment=environment)
+        finally:
+            environment.pop("PERSONA_APK_STORE_PASSWORD")
+            environment.pop("PERSONA_APK_KEY_PASSWORD")
+            password = key_password = None
+        verification = execute([sdk_tool(config, "apksigner"), "verify", "--verbose", "--print-certs", str(output)])
+        certificate = parse_signer_certificate(verification)
+        if certificate != config["expected_cert_sha256"]:
+            raise ValueError("signed APK certificate differs from configured certificate")
+        execute([sdk_tool(config, "zipalign"), "-c", "-P", "16", "4", str(output)])
+        metadata(output, config, request)
+        digest = digest_file(output)
+        return dict(request, signed_sha256=digest, sha256=digest, certificate_sha256=certificate,
+                    size=output.stat().st_size)
+    except BaseException:
+        output.unlink(missing_ok=True)
+        raise
     finally:
-        environment.pop("PERSONA_APK_STORE_PASSWORD")
-        environment.pop("PERSONA_APK_KEY_PASSWORD")
-        password = key_password = None
-    verification = execute([sdk_tool(config, "apksigner"), "verify", "--verbose", "--print-certs", str(output)])
-    certificate = parse_signer_certificate(verification)
-    if certificate != config["expected_cert_sha256"]:
-        raise ValueError("signed APK certificate differs from configured certificate")
-    execute([sdk_tool(config, "zipalign"), "-c", "-P", "16", "4", str(output)])
-    metadata(output, config, request)
-    digest = digest_file(output)
-    return dict(request, signed_sha256=digest, sha256=digest, certificate_sha256=certificate,
-                size=output.stat().st_size)
+        aligned.unlink(missing_ok=True)
 
 
 def ssh(config, command):
@@ -181,6 +186,7 @@ def poll(config):
         receipt_file.write_text(json.dumps(receipt, sort_keys=True) + "\n")
         suffix = ".pending-" + uuid.uuid4().hex
         pending_apk, pending_receipt = queue + "/signed.apk" + suffix, queue + "/receipt.json" + suffix
+        committed = False
         try:
             scp(config, str(signed), config["ssh_target"] + ":" + pending_apk)
             scp(config, str(receipt_file), config["ssh_target"] + ":" + pending_receipt)
@@ -200,8 +206,13 @@ def poll(config):
                     "if digest.hexdigest()!=data['signed_sha256']: raise ValueError('upload hash mismatch')\n"
                     "os.replace(apk,q/'signed.apk')\nos.replace(receipt,q/'receipt.json')\n")
             ssh(config, "python3 -c " + shlex.quote(code))
+            committed = True
         finally:
-            ssh(config, "rm -f -- " + shlex.quote(pending_apk) + " " + shlex.quote(pending_receipt))
+            if not committed:
+                try:
+                    ssh(config, "rm -f -- " + shlex.quote(pending_apk) + " " + shlex.quote(pending_receipt))
+                except ValueError:
+                    pass
     return "signed " + request["source_sha"]
 
 

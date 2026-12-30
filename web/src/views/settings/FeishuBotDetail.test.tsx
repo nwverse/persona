@@ -183,6 +183,43 @@ describe("Feishu Bot integration", () => {
     expect(document.body.textContent).toContain("ABC123");
   });
 
+  it("lets users opt into im:message:send_as_user before first lark-cli sign-in and directly once signed in", async () => {
+    const larkcliOff: HubConnector = { id: "larkcli", name: "Lark via lark-cli", status: "not_signed_in", capabilities: ["login"] };
+    connectorLogin.mockResolvedValue({ step: "device", kind: "device_code", user_code: "SEND-1", url: "https://example.test/authorize" });
+    await open(saved({ owner: { name: "owner", paired_at: 1 } }), larkcliOff);
+
+    const readCard = host.querySelector("[data-feishu-read-card]")!;
+    const optIn = readCard.querySelector<HTMLInputElement>('input[type="checkbox"]')!;
+    expect(optIn).not.toBeNull();
+    expect(optIn.checked).toBe(false);
+    await act(async () => optIn.click());
+    await clickText(t("settings-feishubot.read_authorize"), readCard);
+    expect(connectorLogin).toHaveBeenLastCalledWith(
+      "larkcli",
+      "",
+      { extra_scopes: "im:message:send_as_user" },
+      expect.objectContaining({ managerId: "assistant" }),
+    );
+
+    // Once already signed in, a direct button starts incremental send-as-user authorization.
+    connectorLogin.mockReset();
+    connectorLogin.mockResolvedValue({ step: "device", kind: "device_code", user_code: "SEND-2", url: "https://example.test/authorize" });
+    await act(async () => root.render(null));
+    calls.status.length = 0;
+    const larkcliOn: HubConnector = { id: "larkcli", name: "Lark via lark-cli", status: "ok", account: "owner", capabilities: ["login"] };
+    await open(saved({ owner: { name: "owner", paired_at: 1 } }), larkcliOn);
+
+    const signedInCard = host.querySelector("[data-feishu-read-card]")!;
+    await clickText(t("settings-hubconnector.larkcli_send_as_user_button"), signedInCard);
+    expect(connectorLogin).toHaveBeenLastCalledWith(
+      "larkcli",
+      "",
+      { extra_scopes: "im:message:send_as_user" },
+      expect.objectContaining({ managerId: "assistant" }),
+    );
+    expect(signedInCard.textContent).toContain("SEND-2");
+  });
+
   it("draws the device-code step's QR code when the hub sends one, the link kept as the secondary way (#5818)", async () => {
     const larkcli: HubConnector = { id: "larkcli", name: "Lark via lark-cli", status: "not_signed_in", capabilities: ["login"] };
     connectorLogin.mockResolvedValue({
@@ -392,10 +429,51 @@ describe("Feishu Bot integration", () => {
     expect(calls.update[1].body).toEqual({ features: { sync: true } });
   });
 
-  it("names both of the card switches when turning questions and approvals off", async () => {
+  it("names both of the card switches when turning questions and approvals off on a hub before persona_cards", async () => {
     await open(saved());
+    await tuning();
+    expect(document.body.querySelector(`[role="switch"][aria-label="${t("settings-feishubot.feature_persona_cards_title")}"]`)).toBeNull();
     await act(async () => namedSwitch("settings-feishubot.feature_cards_title").click());
     expect(calls.update[0].body).toEqual({ features: { cards: false, all_cards: false } });
+  });
+
+  it("renders localized persona_cards when supported, couples it with cards, and dims it while cards is off", async () => {
+    const personaCards = () =>
+      document.body.querySelector<HTMLButtonElement>(`[role="switch"][aria-label="${t("settings-feishubot.feature_persona_cards_title")}"]`)!;
+    await open(saved({ features: { ...saved().features, cards: true, persona_cards: false } }));
+    await tuning();
+    expect(personaCards()).not.toBeNull();
+    expect(personaCards().getAttribute("aria-checked")).toBe("false");
+    expect(personaCards().disabled).toBe(false);
+
+    // Turning persona_cards on also sends cards: true, matching all_cards.
+    await act(async () => personaCards().click());
+    expect(calls.update[0].body).toEqual({ features: { persona_cards: true, cards: true } });
+    await act(async () => calls.update[0].resolve(saved({ features: { ...saved().features, cards: true, persona_cards: true } })));
+    expect(personaCards().getAttribute("aria-checked")).toBe("true");
+
+    // Turning persona_cards off leaves cards unchanged.
+    await act(async () => personaCards().click());
+    expect(calls.update[1].body).toEqual({ features: { persona_cards: false } });
+    await act(async () => calls.update[1].resolve(saved({ features: { ...saved().features, cards: true, persona_cards: false } })));
+    expect(personaCards().getAttribute("aria-checked")).toBe("false");
+
+    // Re-enable persona_cards, then turn cards off: clears cards, all_cards, and persona_cards together and disables persona_cards.
+    await act(async () => personaCards().click());
+    await act(async () => calls.update[2].resolve(saved({ features: { ...saved().features, cards: true, persona_cards: true } })));
+    await act(async () => namedSwitch("settings-feishubot.feature_cards_title").click());
+    expect(calls.update[3].body).toEqual({ features: { cards: false, all_cards: false, persona_cards: false } });
+    await act(async () => calls.update[3].resolve(saved({ features: { ...saved().features, cards: false, all_cards: false, persona_cards: false } })));
+    expect(personaCards().getAttribute("aria-checked")).toBe("false");
+    expect(personaCards().disabled).toBe(true);
+
+    // All three locales carry localized title and detail copy for persona_cards.
+    expect(enFeishuBotLocale.feature_persona_cards_title).toMatch(/Persona/i);
+    expect(enFeishuBotLocale.feature_persona_cards_detail).toMatch(/Lark/);
+    expect(zhHansFeishuBotLocale.feature_persona_cards_title).toMatch(/Persona/);
+    expect(zhHansFeishuBotLocale.feature_persona_cards_detail).toMatch(/飞书/);
+    expect(jaFeishuBotLocale.feature_persona_cards_title).toMatch(/Persona/);
+    expect(jaFeishuBotLocale.feature_persona_cards_detail).toMatch(/Lark/);
   });
 
   it("greys out only conclusions while task progress is off: the hub then sends neither progress nor conclusions", async () => {

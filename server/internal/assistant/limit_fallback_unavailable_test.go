@@ -22,17 +22,10 @@ const (
 
 func TestLimitFallbackAgyQuota(t *testing.T) {
 	at := time.Now().Add(-time.Minute)
-	t.Run("classification and relative reset", func(t *testing.T) {
-		got := limitOfTurn(proto.Session{TurnError: agyQuotaFailure, UpdatedAt: at})
-		if got.TurnErrorKind != proto.TurnErrorUsageLimit || got.TurnErrorResetsAt == nil || !got.TurnErrorResetsAt.Equal(at.Add(2*time.Hour+30*time.Minute)) {
-			t.Fatalf("agy quota was not decorated: %+v", got)
-		}
-	})
-
 	t.Run("configured order and continuation", func(t *testing.T) {
 		r, sends := newLimitFallbackRig(t)
 		ctx := context.Background()
-		setSettings(t, r.s, func(cfg *Settings) { cfg.LimitFallbacks = []string{"unusable", "limited", "sub", "backup"} })
+		setSettings(t, r.s, func(cfg *Settings) { cfg.Fallbacks.SetLaunchers([]string{"unusable", "limited", "sub", "backup"}) })
 		setGatewayHealth(r.s, "server", "unusable")
 		setLimitHealth(r.s, "limited", time.Now().Add(3*time.Hour))
 		limitRow(r, "main-chat", gatewayFailureTurn(at, agyQuotaFailure))
@@ -58,33 +51,10 @@ func TestLimitFallbackAgyQuota(t *testing.T) {
 			t.Fatalf("the same failed turn started another fallback: %+v", fallbacks)
 		}
 		after := r.s.settings(ctx)
-		if after.Launcher != before.Launcher || !slices.Equal(after.LimitFallbacks, before.LimitFallbacks) {
+		if after.Launcher != before.Launcher || !slices.Equal(after.Fallbacks.SavedLaunchers(), before.Fallbacks.SavedLaunchers()) {
 			t.Fatalf("fallback changed global settings: before=%+v after=%+v", before, after)
 		}
 	})
-}
-
-func TestLimitFallbackAgyRateLimitStaysTransient(t *testing.T) {
-	row := proto.Session{TurnError: "⚠ UNAVAILABLE (code 503): Slow down.", UpdatedAt: time.Now()}
-	decorateLimit(&row)
-	if row.TurnErrorKind == proto.TurnErrorUsageLimit || !turnErrorTransient(row) {
-		t.Fatalf("non-quota throttling became a permanent usage wait: %q", row.TurnErrorKind)
-	}
-}
-
-func TestLimitFallbackAgyQuotaWithoutLiteralWord(t *testing.T) {
-	row := proto.Session{TurnError: "⚠ RESOURCE_EXHAUSTED (code 429): Account budget exhausted. Resets in 30m.", UpdatedAt: time.Now()}
-	decorateLimit(&row)
-	if row.TurnErrorKind != proto.TurnErrorUsageLimit || row.TurnErrorResetsAt == nil {
-		t.Fatalf("agy CLI quota was not decorated consistently with health: %+v", row)
-	}
-}
-
-func TestLimitFallbackUnknownModelIsNotTransient(t *testing.T) {
-	row := proto.Session{TurnError: unknownModelError, TurnErrorKind: proto.TurnErrorTransient}
-	if turnErrorTransient(row) {
-		t.Fatal("an unknown model must not be retried on the same launcher")
-	}
 }
 
 func TestLimitFallbackUnknownModelScopes(t *testing.T) {
@@ -148,7 +118,7 @@ func TestLimitFallbackUnknownModelFailureStaysVisible(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			r, sends := newLimitFallbackRig(t)
 			ctx := context.Background()
-			setSettings(t, r.s, func(cfg *Settings) { cfg.LimitFallbacks = tc.fallbacks })
+			setSettings(t, r.s, func(cfg *Settings) { cfg.Fallbacks.SetLaunchers(tc.fallbacks) })
 			setGatewayHealth(r.s, "server", "unusable")
 			setLimitHealth(r.s, "limited", time.Now().Add(3*time.Hour))
 			limitRow(r, "main-chat", gatewayFailureTurn(time.Now().Add(-time.Minute), unknownModelError))

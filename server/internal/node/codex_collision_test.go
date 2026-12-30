@@ -1,3 +1,5 @@
+//go:build !node_shard || node_codex
+
 package node
 
 import (
@@ -12,9 +14,7 @@ func TestCodexLegacyCollisionDoesNotTargetClaudeOrServer(t *testing.T) {
 	n := remoteTestNode(t)
 	home := n.codexHome()
 	f, _ := connectRemoteFixture(t, n, home, "one", remoteRaw)
-	n.mu.Lock()
-	n.agents[remoteRaw] = host.Agent{Agent: "claude"}
-	n.mu.Unlock()
+	seedLiveAgent(n, remoteRaw, host.Agent{Agent: "claude"})
 	if !n.codexBlocked(remoteRaw) {
 		t.Fatal("cross-product UUID collision not detected")
 	}

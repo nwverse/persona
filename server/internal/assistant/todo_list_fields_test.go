@@ -14,6 +14,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance/acceptancetest"
+	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
+	"github.com/nwverse/persona/server/internal/assistant/task/briefs/briefstest"
+	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 )
@@ -157,20 +162,18 @@ func TestTodosListFieldsProjectsRowsAfterRead(t *testing.T) {
 	plain := s.todos.todos[plainID]
 	plain.Supervision, plain.Notes = nil, " \r\n\t"
 	s.todos.mu.Unlock()
-	s.tbriefs.mu.Lock()
-	brief := s.tbriefs.briefs[s.tbriefs.links[parkedID].Brief]
-	brief.rec.Request = &BriefRequest{Text: long, At: at, Conversation: "conv1", MessageID: "message_fixture"}
-	brief.st.Log = []BriefEvent{{Kind: briefEventScope, At: at, Why: long, DoneWhen: []string{"PR merged to main"}}}
-	brief.st.Result = &BriefResult{At: at, AlsoDone: []string{long}}
-	decisionBrief := s.tbriefs.briefs[s.tbriefs.links[decisionID].Brief]
-	decisionBrief.rec.Goal, decisionBrief.rec.DoneWhen, decisionBrief.rec.Request = "Deliver the report", nil, nil
-	delete(s.tbriefs.links, plainID)
-	s.tbriefs.mu.Unlock()
-	s.accept.mu.Lock()
-	s.accept.loaded = true
-	s.accept.asks = map[string]*acceptAsk{decisionID: {AskedAt: at, Conclusion: true, Outcome: outcomeDecide,
-		Reason: "Where should the report go?", Recommend: "Inbox", Options: []DecisionOption{{Label: "Inbox"}, {Label: "Archive"}}}}
-	s.accept.mu.Unlock()
+	briefstest.ReplaceRecord(t, &s.tbriefs, s, parkedID, func(rec *briefs.BriefRecord) {
+		rec.Request = &briefs.BriefRequest{Text: long, At: at, Conversation: "conv1", MessageID: "message_fixture"}
+	})
+	parkedBrief := briefstest.IDOf(&s.tbriefs, s, parkedID)
+	briefstest.AppendEvent(t, &s.tbriefs, s, parkedBrief, briefs.BriefEvent{Kind: briefs.EventScope, At: at, Why: long, DoneWhen: []string{"PR merged to main"}})
+	briefstest.SetResult(t, &s.tbriefs, s, parkedBrief, briefs.BriefResult{At: at, AlsoDone: []string{long}})
+	briefstest.ReplaceRecord(t, &s.tbriefs, s, decisionID, func(rec *briefs.BriefRecord) {
+		rec.Goal, rec.DoneWhen, rec.Request = "Deliver the report", nil, nil
+	})
+	briefstest.Unlink(t, &s.tbriefs, s, plainID)
+	acceptancetest.PutAll(s.accept, map[string]*acceptance.Ask{decisionID: {AskedAt: at, Conclusion: true, Outcome: acceptance.OutcomeDecide,
+		Reason: "Where should the report go?", Recommend: "Inbox", Options: []DecisionOption{{Label: "Inbox"}, {Label: "Archive"}}}})
 
 	full, fullEnvelope := readTodoListJSON(t, s, "")
 	projected, projectedEnvelope := readTodoListJSON(t, s, "?fields=list")
@@ -330,7 +333,7 @@ func TestTodosListFieldsKeepsChecklistCounts(t *testing.T) {
 	s.todos.mu.Lock()
 	current, legacy := s.todos.todos[currentID], s.todos.todos[legacyID]
 	at := current.UpdatedAt
-	current.PRStatus = &TodoPRStatus{URL: current.PRURL, HeadOID: "current", State: "open", CheckedAt: at}
+	current.PRStatus = &stages.TodoPRStatus{URL: current.PRURL, HeadOID: "current", State: "open", CheckedAt: at}
 	current.Supervision.DoneWhen = []string{passed, stale, missing}
 	current.Supervision.Criteria = []db.TodoCriterion{
 		{Criterion: passed, State: "met", Evidence: "Tests passed",
@@ -442,10 +445,8 @@ func TestTodosListFieldsKeepsExtensionScope(t *testing.T) {
 		{MachineID: "box", SessionID: "conv1"},
 		{MachineID: "box", SessionID: "h0", Space: SpaceHealth},
 	})
-	s.tbriefs.mu.Lock()
-	brief := s.tbriefs.briefs[s.tbriefs.links[hidden].Brief]
-	brief.st.Log = []BriefEvent{{Kind: briefEventScope, By: "h0", Todo: hidden}}
-	s.tbriefs.mu.Unlock()
+	briefstest.AppendEvent(t, &s.tbriefs, s, briefstest.IDOf(&s.tbriefs, s, hidden),
+		briefs.BriefEvent{Kind: briefs.EventScope, By: "h0", Todo: hidden})
 	for _, query := range []string{"?fields=list", "?closed_limit=1&fields=list", "?limit=2&fields=list", "?fields=notes"} {
 		w := serveAs(s, roleExtension, http.MethodGet, "/api/v1/todos"+query, "")
 		if w.Code != http.StatusOK {

@@ -1,3 +1,5 @@
+//go:build !node_shard || node_assistant
+
 package node
 
 import (
@@ -40,6 +42,7 @@ func TestAssistantResumeStaysInAWrapperProfileWithAnOlderCopy(t *testing.T) {
 	os.Unsetenv("CLAUDE_CONFIG_DIR")
 	profile := filepath.Join(n.home, ".config", "claude-code", "profiles", "work")
 	writeFile(t, filepath.Join(n.home, ".zshrc"), `function work { CLAUDE_CONFIG_DIR=`+shellQuote(profile)+` command claude "$@"; }`+"\n")
+	settleFile(t, filepath.Join(n.home, ".zshrc"))
 	cwd := filepath.Join(n.dir, "assistant")
 	id := "a5500000-0000-4000-8000-000000000301"
 	writeProfileTranscript(t, profile, cwd, id)
@@ -50,7 +53,7 @@ func TestAssistantResumeStaysInAWrapperProfileWithAnOlderCopy(t *testing.T) {
 	if _, err := nodeCall(t, n, "assistant.send", params); err != nil {
 		t.Fatalf("resume refused: %v", err)
 	}
-	if got := envValue(f.proc(id).cmd.Environ(), "CLAUDE_CONFIG_DIR"); got != profile {
+	if got := envValue(nowOf(f.proc(id)).Cmd.Environ(), "CLAUDE_CONFIG_DIR"); got != profile {
 		t.Fatalf("process profile %q, want %q", got, profile)
 	}
 	if st, _ := n.state.get(id); st.ConfigDir != profile {
@@ -89,7 +92,7 @@ func TestAssistantResumeKeepsARunningProcessProfile(t *testing.T) {
 	if p != first {
 		t.Fatal("the second message started another process")
 	}
-	if got := envValue(p.cmd.Environ(), "CLAUDE_CONFIG_DIR"); !sameScopePath(got, private) {
+	if got := envValue(nowOf(p).Cmd.Environ(), "CLAUDE_CONFIG_DIR"); !sameScopePath(got, private) {
 		t.Fatalf("process profile %q, want %q", got, private)
 	}
 	if st, _ := n.state.get(id); !sameScopePath(st.ConfigDir, private) {

@@ -1,3 +1,5 @@
+//go:build !node_shard || node_assistant
+
 package node
 
 import (
@@ -7,11 +9,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // Empty assistant starts (e.g. clients that create the conversation before sending turn 1) have no transcript file
-// yet. assistantSessions must still publish their persisted/acknowledged permission mode and effort so follow-up
+// yet. assistantSessionsIn must still publish their persisted/acknowledged permission mode and effort so follow-up
 // sends do not see an empty effort and clear it.
 func TestAssistantSessionsPublishesEffortBeforeTranscriptExists(t *testing.T) {
 	const id = "21747000-aaaa-4bbb-8ccc-000000021747"
@@ -28,15 +31,7 @@ func TestAssistantSessionsPublishesEffortBeforeTranscriptExists(t *testing.T) {
 	}, false, false, false)
 
 	n.mu.Lock()
-	n.processes.Register(id, "", &assistantProc{
-		id:         id,
-		cwd:        cwd,
-		launcher:   "gw",
-		agent:      "claude",
-		cmd:        &exec.Cmd{},
-		exited:     make(chan struct{}),
-		lastActive: time.Now(),
-	})
+	n.processes.Register(id, "", testProc(agentexec.ProcessStart{ID: id, Cwd: cwd, Launcher: "gw", Agent: "claude", Cmd: &exec.Cmd{}, LastActive: time.Now()}))
 	n.mu.Unlock()
 
 	if path := n.transcriptPath(id); path != "" {
@@ -45,14 +40,14 @@ func TestAssistantSessionsPublishesEffortBeforeTranscriptExists(t *testing.T) {
 
 	var got proto.Session
 	found := false
-	for _, s := range n.assistantSessions() {
+	for _, s := range n.assistantSessionsIn(nil) {
 		if s.SessionID == id {
 			got, found = s, true
 			break
 		}
 	}
 	if !found {
-		t.Fatalf("session %s missing from assistantSessions()", id)
+		t.Fatalf("session %s missing from assistantSessionsIn(nil)", id)
 	}
 	if got.Status != proto.StatusIdle {
 		t.Fatalf("assistantSessions before transcript: status=%q, want %q", got.Status, proto.StatusIdle)
@@ -64,13 +59,13 @@ func TestAssistantSessionsPublishesEffortBeforeTranscriptExists(t *testing.T) {
 		t.Fatalf("assistantSessions before transcript: permission_mode=%q, want %q", got.PermissionMode, proto.ModeBypass)
 	}
 
-	// Once the transcript exists, assistantSessions still combines transcript metadata with currentModes.
+	// Once the transcript exists, assistantSessionsIn still combines transcript metadata with currentModes.
 	path := writeAssistantTranscript(t, n.home, id)
 	if err := os.WriteFile(path, []byte(`{"type":"user","uuid":"u1","message":{"role":"user","content":[{"type":"text","text":"hi"}]}}`+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	found = false
-	for _, s := range n.assistantSessions() {
+	for _, s := range n.assistantSessionsIn(nil) {
 		if s.SessionID == id {
 			got, found = s, true
 			break

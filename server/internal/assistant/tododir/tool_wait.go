@@ -1,11 +1,14 @@
 package tododir
 
 import (
+	"cmp"
 	"encoding/json"
+	"errors"
 	"reflect"
 	"slices"
 	"strings"
 
+	"github.com/nwverse/persona/server/internal/assistant/reqbody"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/db"
@@ -45,6 +48,56 @@ func ExternalWait(on *string) (db.TodoEdit, error) {
 		return db.TodoEdit{}, err
 	}
 	return db.TodoEdit{WaitingKind: &kind, WaitingOn: &text}, nil
+}
+
+// DecodeTaskCreate validates task_create arguments, including optional waiting_on and direction_id.
+func DecodeTaskCreate(args json.RawMessage, isLeader func(string) bool) (title, notes, directionID string, wait db.TodoEdit, err error) {
+	var in struct {
+		Title       string  `json:"title"`
+		Notes       string  `json:"notes"`
+		WaitingOn   *string `json:"waiting_on"`
+		DirectionID string  `json:"direction_id"`
+	}
+	if err = reqbody.DecodeTaskArgs(args, &in, "title*, notes, waiting_on, direction_id"); err != nil {
+		return "", "", "", db.TodoEdit{}, err
+	}
+	title = strings.TrimSpace(in.Title)
+	wait, err = ExternalWait(in.WaitingOn)
+	if err != nil || title == "" {
+		return "", "", "", db.TodoEdit{}, cmp.Or(err, errors.New("title is required"))
+	}
+	directionID = strings.TrimSpace(in.DirectionID)
+	if err = CheckDirectionLabel(directionID, isLeader); err != nil {
+		return "", "", "", db.TodoEdit{}, err
+	}
+	return title, in.Notes, directionID, wait, nil
+}
+
+// DecodeTaskUpdate validates the arguments shared by direct and planned task_update calls.
+func DecodeTaskUpdate(args json.RawMessage) (assistantwire.TaskID, db.TodoEdit, error) {
+	var in struct {
+		ID        assistantwire.TaskID `json:"id"`
+		Title     *string              `json:"title"`
+		Notes     *string              `json:"notes"`
+		Quiet     *bool                `json:"quiet"`
+		WaitingOn *string              `json:"waiting_on"`
+	}
+	if err := reqbody.DecodeTaskArgsWithAlias(args, &in, "id", "todo_id", "id*, title, notes, quiet, waiting_on"); err != nil {
+		return "", db.TodoEdit{}, err
+	}
+	edit, err := ExternalWait(in.WaitingOn)
+	if err != nil || in.Title == nil && in.Notes == nil && in.Quiet == nil && in.WaitingOn == nil {
+		return "", db.TodoEdit{}, cmp.Or(err, errors.New("provide title, notes, quiet or waiting_on to update"))
+	}
+	if in.Title != nil {
+		title := strings.TrimSpace(*in.Title)
+		if title == "" {
+			return "", db.TodoEdit{}, errors.New("title cannot be empty")
+		}
+		in.Title = &title
+	}
+	edit.Title, edit.Notes, edit.Quiet = in.Title, in.Notes, in.Quiet
+	return in.ID, edit, nil
 }
 
 func nonEmpty(s string) *string {

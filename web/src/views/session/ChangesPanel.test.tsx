@@ -9,6 +9,7 @@ const CWD = "/work/demo";
 const holder = vi.hoisted(() => ({
   transcript: null as any,
   features: [] as string[],
+  cwd: "/work/demo",
 }));
 vi.mock("../chat/transcript-share", () => ({ useSharedTranscript: () => holder.transcript }));
 vi.mock("../../lib/store", async (importOriginal) => {
@@ -17,7 +18,7 @@ vi.mock("../../lib/store", async (importOriginal) => {
     ...actual,
     useStore: (selector: (state: any) => unknown) => selector({
       features: holder.features,
-      sessions: { m: [{ machine_id: "m", session_id: "s", cwd: CWD }] },
+      sessions: { m: [{ machine_id: "m", session_id: "s", cwd: holder.cwd }] },
       sessionSummaries: [],
     }),
   };
@@ -42,6 +43,12 @@ function edit(id: string, path: string, before: string, after: string): Item[] {
   return [
     item({ id: `${id}#0`, kind: "tool_use", tool_name: "Edit", tool_use_id: `call-${id}`, tool_input: { file_path: path, old_string: before, new_string: after } }),
     item({ id: `${id}-result#0`, role: "user", kind: "tool_result", tool_use_id: `call-${id}`, text: "ok" }),
+  ];
+}
+function read(id: string, path: string): Item[] {
+  return [
+    item({ id: `${id}#0`, kind: "tool_use", tool_name: "Read", tool_use_id: `call-${id}`, tool_input: { file_path: path } }),
+    item({ id: `${id}-result#0`, role: "user", kind: "tool_result", tool_use_id: `call-${id}`, text: "contents" }),
   ];
 }
 function folded(path: string): Item {
@@ -93,6 +100,7 @@ async function click(selector: string) {
 beforeEach(() => {
   sequence = 0;
   holder.features = [];
+  holder.cwd = CWD;
   localStorage.removeItem("persona.changesTreeWidth");
   host = document.createElement("div");
   document.body.append(host);
@@ -169,6 +177,19 @@ describe("ChangesPanel", () => {
 
     await click("[data-open-file]");
     expect(getPanel()).toEqual({ kind: "file", mid: "m", sid: "s", path: `${CWD}/b.ts`, cwd: CWD });
+  });
+
+  it("shows read-only files with the read tint and filters to touched files", async () => {
+    transcript([user("u1"), ...read("r1", `${CWD}/notes.md`), ...edit("e1", `${CWD}/a.ts`, "old", "new")]);
+    render();
+    await until(() => host.querySelectorAll("[data-change-file]").length === 2);
+    const readRow = host.querySelector<HTMLElement>(`[data-change-file="${CWD}/notes.md"]`);
+    expect(readRow?.dataset.activity).toBe("read");
+    expect(host.querySelector<HTMLElement>(`[data-change-file="${CWD}/a.ts"]`)?.dataset.activity).toBe("write");
+
+    // A read-only row has no diff in this panel: clicking it opens the file preview.
+    await click(`[data-change-file="${CWD}/notes.md"]`);
+    expect(getPanel()).toEqual({ kind: "file", mid: "m", sid: "s", path: `${CWD}/notes.md`, cwd: CWD });
   });
 
   it("loads earlier pages for the whole-session scope", async () => {
@@ -412,5 +433,26 @@ describe("ChangesPanel", () => {
     const unselected = host.querySelector<HTMLButtonElement>(`[data-change-file="${CWD}/src/b.ts"]`)!;
     expect(unselected.className.split(" ")).toEqual(expect.arrayContaining(["h-7", "rounded-md", "text-tree-row", "hover:bg-hover"]));
     expect(unselected.className.split(" ")).not.toContain("bg-hover-2");
+  });
+
+  it("merges edited files and activity tints without duplicate rows on forward-slash UNC roots", async () => {
+    holder.cwd = "//host/share";
+    transcript([
+      user("u1"),
+      ...edit("e1", "docs/intro.md", "old", "new"),
+      ...edit("e2", "docs\\mixed.md", "old", "new"),
+      ...edit("e3", "../../escaped.ts", "old", "new"),
+      ...read("r1", "notes.md"),
+    ]);
+    render(opened("/host/share/docs/intro.md", "call-e1"));
+
+    const fileRows = [...host.querySelectorAll<HTMLButtonElement>("[data-change-file]")];
+    expect(fileRows).toHaveLength(4);
+    for (const label of ["intro.md", "mixed.md", "escaped.ts"]) {
+      const row = fileRows.find((el) => el.textContent?.includes(label));
+      expect(row?.querySelector('[data-activity="write"]'), label).not.toBeNull();
+    }
+    const readRow = fileRows.find((el) => el.dataset.changeFile === "//host/share/notes.md");
+    expect(readRow?.querySelector('[data-activity="read"]')).not.toBeNull();
   });
 });

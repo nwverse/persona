@@ -12,6 +12,15 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 )
 
+func northStarWeeklyDB(t *testing.T) (*Service, *db.DB, *db.DB, string) {
+	t.Helper()
+	s, manager, dsn := northStarDBOn(t, newMigratedDatabase(t, db.AllSets))
+	hub, err := db.Open(context.Background(), dsn, db.HubSet)
+	mustDo(t, err)
+	t.Cleanup(hub.Close)
+	return s, manager, hub, dsn
+}
+
 func TestNorthStarWeeklyInterruptionsPerFinishedTodo(t *testing.T) {
 	ctx := context.Background()
 	_, database, hub, _ := northStarWeeklyDB(t)

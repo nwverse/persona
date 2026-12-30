@@ -8,6 +8,7 @@ import (
 	"runtime"
 	"unsafe"
 
+	"github.com/nwverse/persona/server/internal/osproc"
 	"golang.org/x/sys/unix"
 )
 
@@ -20,13 +21,16 @@ type landlockPath struct {
 	fd      int32
 }
 
-// Supported reports whether the host kernel supports Landlock ABI 3 or newer.
-func Supported() bool {
+// supportedOS reports whether the host kernel supports Landlock ABI 3 or newer.
+func supportedOS() bool {
 	abi, err := landlockABI()
 	return err == nil && abi >= 3
 }
 
 func landlockABI() (uintptr, error) {
+	if osproc.IsHarmonyOS() {
+		return 0, errors.New("HarmonyOS does not support Landlock")
+	}
 	abi, _, errno := unix.Syscall(unix.SYS_LANDLOCK_CREATE_RULESET, 0, 0, unix.LANDLOCK_CREATE_RULESET_VERSION)
 	if errno != 0 {
 		return 0, fmt.Errorf("query Landlock: %w", errno)

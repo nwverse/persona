@@ -12,10 +12,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/modelhttp"
-	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/pelletier/go-toml/v2"
 	"golang.org/x/sys/windows"
+
+	"github.com/nwverse/persona/server/internal/modelhttp"
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelpool"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 func TestModelRunCodexWindowsNative(t *testing.T) {
@@ -63,7 +65,10 @@ func TestModelRunCodexWindowsNative(t *testing.T) {
 	}
 	n := &Node{}
 	params := proto.ModelRunParams{Launcher: "codex", Prompt: "prompt bytes\r\n\u4e2d\u6587", System: "system bytes\n\u4e2d\u6587"}
-	answer, err := n.RunCodexModel(t.Context(), params, dir, context.DeadlineExceeded)
+	run := func(ctx context.Context) (proto.ModelRunAnswer, error) {
+		return modelpool.RunCodexModel(withAgyModelSource(ctx, modelRunSource(params.Purpose)), params, dir, context.DeadlineExceeded, n.codexRunDeps())
+	}
+	answer, err := run(t.Context())
 	if err != nil || answer.Text != "ok" || answer.Usage.OutputTokens != 1 {
 		t.Fatalf("answer=%+v err=%v", answer, err)
 	}
@@ -99,7 +104,7 @@ func TestModelRunCodexWindowsNative(t *testing.T) {
 	}
 	for _, tc := range []struct{ mode, want string }{{"quiet", "exit status 17"}, {"error", "native CLI refused the request"}} {
 		t.Setenv("PERSONA_TEST_MODEL_NATIVE", tc.mode)
-		_, err := n.RunCodexModel(t.Context(), params, dir, context.DeadlineExceeded)
+		_, err := run(t.Context())
 		if err == nil || !strings.Contains(err.Error(), tc.want) {
 			t.Fatalf("mode=%s err=%v", tc.mode, err)
 		}
@@ -107,7 +112,7 @@ func TestModelRunCodexWindowsNative(t *testing.T) {
 	t.Setenv("PERSONA_TEST_MODEL_NATIVE", "wait")
 	ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
 	defer cancel()
-	_, err = n.RunCodexModel(ctx, params, dir, context.DeadlineExceeded)
+	_, err = run(ctx)
 	if err != context.DeadlineExceeded {
 		t.Fatalf("cancel=%v", err)
 	}
@@ -123,11 +128,11 @@ func TestModelRunCodexWindowsManagedCommand(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer input.Close()
-	cmd, err := n.modelRunCodexCommand(t.Context(), "managed", []string{"exec", "--json", "-"}, t.TempDir(), input)
+	cmd, managed, err := n.modelRunCodexCommand(t.Context(), "managed", []string{"exec", "--json", "-"}, t.TempDir(), input)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cmd.Path != program || !slices.Equal(cmd.Args[1:], []string{"exec", "--json", "-"}) || cmd.Stdin != input || envValue(cmd.Env, modelSourceEnv) != `{"role":"background"}` {
+	if !managed || cmd.Path != program || !slices.Equal(cmd.Args[1:], []string{"exec", "--json", "-"}) || cmd.Stdin != input || envValue(cmd.Env, modelSourceEnv) != `{"role":"background"}` {
 		t.Fatalf("managed command lost native launch semantics: %v", cmd.Args)
 	}
 	killGroupOnCancel(cmd)
@@ -177,8 +182,8 @@ func TestModelRunCodexWindowsManagedEmptyBin(t *testing.T) {
 	program := powerShell7FakeProgram(t, "codex.exe")
 	t.Setenv("PATH", filepath.Dir(program))
 	n.setManaged([]proto.ManagedLauncher{{Name: "managed", Agent: "codex", Model: "fixture"}})
-	cmd, err := n.modelRunCodexCommand(t.Context(), "managed", []string{"exec", "-"}, t.TempDir(), nil)
-	if err != nil || cmd == nil || cmd.Path != program || !slices.Equal(cmd.Args[1:], []string{"-m", "fixture", "exec", "-"}) {
+	cmd, managed, err := n.modelRunCodexCommand(t.Context(), "managed", []string{"exec", "-"}, t.TempDir(), nil)
+	if err != nil || !managed || cmd == nil || cmd.Path != program || !slices.Equal(cmd.Args[1:], []string{"-m", "fixture", "exec", "-"}) {
 		t.Fatalf("command=%v err=%v", cmd, err)
 	}
 }
@@ -223,7 +228,7 @@ func TestModelRunCodexWindowsSourceAndShim(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer input.Close()
-	if _, err := (&Node{}).modelRunCodexCommand(t.Context(), "codex", []string{"exec", "-"}, root, input); err == nil || !strings.Contains(err.Error(), "batch file") {
+	if _, _, err := (&Node{}).modelRunCodexCommand(t.Context(), "codex", []string{"exec", "-"}, root, input); err == nil || !strings.Contains(err.Error(), "batch file") {
 		t.Fatalf("arbitrary batch shim=%v", err)
 	}
 	// The npm native shim resolver has its own layout tests; this boundary must reject an unknown batch file.
@@ -233,7 +238,7 @@ func TestModelRunCodexWindowsSourceAndShim(t *testing.T) {
 	}
 	t.Setenv(modelhttp.SourceHostsEnv, "*.example.com")
 	args := []string{"exec", "-c", "model_provider=custom", "-c", `model_providers.custom={name="fixture",base_url="https://gw.example.com/v1",wire_api="responses"}`, "-"}
-	cmd, err := (&Node{}).modelRunCodexCommand(t.Context(), "codex", args, root, input)
+	cmd, _, err := (&Node{}).modelRunCodexCommand(t.Context(), "codex", args, root, input)
 	if err != nil {
 		t.Fatal(err)
 	}

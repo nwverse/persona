@@ -10,6 +10,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/settings/permissions"
+	"github.com/nwverse/persona/server/internal/assistant/settings/savedtest"
+	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -53,12 +56,14 @@ func TestReadonlyOwnerApprovedContinuation(t *testing.T) {
 	for _, tc := range []struct {
 		name, source, question, choice, reason string
 		createdAt                              time.Time
+		grants                                 bool
 		want                                   bool
 	}{
-		{name: "owner chooses writable agent", source: db.DecisionManual, question: "Continue?", choice: "Approve and use a writable Agent", createdAt: dispatchedAt.Add(time.Minute), want: true},
-		{name: "owner says implement directly", source: db.DecisionCard, question: "Investigation is done", choice: "Do it directly", reason: "直接修复并提交", createdAt: dispatchedAt.Add(time.Minute), want: true},
+		{name: "owner chooses writable agent without explicit grant", source: db.DecisionManual, question: "Continue?", choice: "Approve and use a writable Agent", createdAt: dispatchedAt.Add(time.Minute)},
+		{name: "owner card without explicit grant", source: db.DecisionCard, question: "Investigation is done", choice: "Do it directly", reason: "直接修复并提交", createdAt: dispatchedAt.Add(time.Minute)},
+		{name: "owner card with explicit execute grant", source: db.DecisionCard, question: "Investigation is done", choice: "Do it directly", grants: true, createdAt: dispatchedAt.Add(time.Minute), want: true},
 		{name: "agent note is not owner approval", source: db.DecisionAgent, question: "Scope", choice: "Writable", reason: "The owner probably agrees", createdAt: dispatchedAt.Add(time.Minute)},
-		{name: "any current owner decision after readonly start", source: db.DecisionManual, question: "Which target?", choice: "Production", createdAt: dispatchedAt.Add(time.Minute), want: true},
+		{name: "ordinary owner decision after readonly start", source: db.DecisionManual, question: "Which target?", choice: "Production", createdAt: dispatchedAt.Add(time.Minute)},
 		{name: "decision predates readonly start", source: db.DecisionManual, question: "Continue?", choice: "Approve and use a writable Agent", createdAt: dispatchedAt.Add(-time.Second)},
 		{name: "outcome is not owner approval", source: db.DecisionOutcome, question: "Result", choice: "Approve writable implementation", createdAt: dispatchedAt.Add(time.Minute)},
 	} {
@@ -72,11 +77,11 @@ func TestReadonlyOwnerApprovedContinuation(t *testing.T) {
 			if err := e.s.linkTodoAgent(ctx, todo.ID, "box", "agent01", todo.Title, "/code/app", "claude"); err != nil {
 				t.Fatal(err)
 			}
-			e.s.restage(ctx, todo.ID, func(stage *todoStage) {
+			changeStage(t, e.s, todo.ID, func(stage *stages.TodoStage) {
 				stage.Readonly, stage.ReadonlyAt = true, dispatchedAt
 			})
 			st.rows = []db.TodoDecisionRow{{ID: "dec_1", TodoID: todo.ID, Question: tc.question, Choice: tc.choice,
-				Reason: tc.reason, Source: tc.source, CreatedAt: tc.createdAt}}
+				Reason: tc.reason, Source: tc.source, GrantsExecute: tc.grants, CreatedAt: tc.createdAt}}
 			mode := "bypassPermissions"
 			task := PlanTask{Continues: todo.ID, ContinuesWhy: "Implement the diagnosed fix", Permission: mode, CallerPermission: &mode}
 			err = e.s.takeOver(ctx, "m1", &task, false)
@@ -104,13 +109,13 @@ func TestUnstartedWritablePlanDoesNotClearReadonlyGate(t *testing.T) {
 		t.Fatal(err)
 	}
 	dispatchedAt := time.Now().UTC().Add(-time.Minute)
-	e.s.restage(ctx, todo.ID, func(stage *todoStage) { stage.Readonly, stage.ReadonlyAt = true, dispatchedAt })
+	changeStage(t, e.s, todo.ID, func(stage *stages.TodoStage) { stage.Readonly, stage.ReadonlyAt = true, dispatchedAt })
 	mode := "bypassPermissions"
 	first := PlanTask{Continues: todo.ID, ContinuesWhy: "implement the fix", Permission: mode, CallerPermission: &mode}
 	if err := e.s.takeOver(ctx, "m1", &first, true); err != nil || !first.ReadonlyScopeChange {
 		t.Fatalf("first writable plan: err=%v gate=%v", err, first.ReadonlyScopeChange)
 	}
-	if stage := e.s.todoStages(ctx)[todo.ID]; !stage.Readonly || stage.ReadonlyAt.IsZero() {
+	if stage := e.s.taskStage(ctx, todo.ID); !stage.Readonly || stage.ReadonlyAt.IsZero() {
 		t.Fatalf("planning changed the predecessor stage: %+v", stage)
 	}
 	first.Title, first.Prompt, first.Machine, first.Cwd = "Implement", "Try the fix", "box", "/code/app"
@@ -124,7 +129,7 @@ func TestUnstartedWritablePlanDoesNotClearReadonlyGate(t *testing.T) {
 		t.Fatalf("owner-started plan admission: %v", err)
 	}
 	waitFor(t, "failed launch to finish", func() bool { return e.s.taskStarting.Load() == 0 })
-	if stage := e.s.todoStages(ctx)[todo.ID]; !stage.Readonly || stage.ReadonlyAt.IsZero() {
+	if stage := e.s.taskStage(ctx, todo.ID); !stage.Readonly || stage.ReadonlyAt.IsZero() {
 		t.Fatalf("failed or unstarted launch cleared readonly scope: %+v", stage)
 	}
 	second := PlanTask{Continues: todo.ID, ContinuesWhy: "implement it again", Permission: mode, CallerPermission: &mode}
@@ -165,9 +170,9 @@ func TestReadonlyOwnerApprovedPlanStartsOnSameTodo(t *testing.T) {
 		t.Fatal(err)
 	}
 	dispatchedAt := time.Now().UTC().Add(-time.Minute)
-	e.s.restage(ctx, todo.ID, func(stage *todoStage) { stage.Readonly, stage.ReadonlyAt = true, dispatchedAt })
+	changeStage(t, e.s, todo.ID, func(stage *stages.TodoStage) { stage.Readonly, stage.ReadonlyAt = true, dispatchedAt })
 	st.rows = []db.TodoDecisionRow{{ID: "dec_owner", TodoID: todo.ID, Question: "Continue?",
-		Choice: "Approve and use a writable Agent", Source: db.DecisionManual, CreatedAt: dispatchedAt.Add(time.Second)}}
+		Choice: "Approve and use a writable Agent", Source: db.DecisionCard, GrantsExecute: true, CreatedAt: dispatchedAt.Add(time.Second)}}
 	mode := "bypassPermissions"
 	plan := &TaskPlan{ID: "plan_readonly_approved", Conversation: "m1", State: planOpen, CreatedAt: time.Now().UTC(), UpdatedAt: time.Now().UTC(),
 		Tasks: []PlanTask{{Title: "Implement the fix", Prompt: "Implement and test the diagnosed fix", Role: "worker",
@@ -196,7 +201,7 @@ func TestReadonlyOverlapExplainsScopeInsteadOfDuplicateDispatch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	e.s.restage(context.Background(), todo.ID, func(stage *todoStage) { stage.Readonly = true })
+	changeStage(t, e.s, todo.ID, func(stage *stages.TodoStage) { stage.Readonly = true })
 	match := e.s.makeOverlapMatch(t.Context(), 0, assistantwire.PlanOverlapCertaintyConfirmed, false, todo)
 	err = e.s.overlapErrorForMatch(t.Context(), "m1", PlanTask{}, match)
 	if err == nil || !strings.Contains(err.Error(), "needs_user") || !strings.Contains(err.Error(), "continues=") {
@@ -227,19 +232,19 @@ func TestReadonlyContinuationPermissionCeiling(t *testing.T) {
 		{name: "agy_to_claude_preserves_bypass", source: "agy", sourceAgent: "agy", sourcePermission: "bypassPermissions", target: "claude", wantPermission: "bypassPermissions"},
 		{name: "plan_predecessor_does_not_escalate", source: "codex", sourceAgent: "codex", sourcePermission: "plan", target: "agy", wantPermission: "plan"},
 		{name: "bypass_predecessor_on_codex_keeps_plan", source: "claude", sourceAgent: "claude", sourcePermission: "bypassPermissions", target: "codex", wantPermission: "plan"},
-		{name: "bypass_predecessor_on_agy_prompt_mode", source: "claude", sourceAgent: "claude", sourcePermission: "bypassPermissions", target: "agy", readonlyMode: readonlyPrompt, wantPermission: "bypassPermissions"},
-		{name: "plan_predecessor_on_agy_prompt_mode", source: "codex", sourceAgent: "codex", sourcePermission: "plan", target: "agy", readonlyMode: readonlyPrompt, wantPermission: "plan"},
-		{name: "plan_predecessor_with_explicit_plan_in_prompt_mode", source: "codex", sourceAgent: "codex", sourcePermission: "plan", target: "agy", readonlyMode: readonlyPrompt, permission: "plan", explicitPermission: true, wantPermission: "plan"},
-		{name: "plan_predecessor_with_explicit_default_in_prompt_mode", source: "codex", sourceAgent: "codex", sourcePermission: "plan", target: "agy", readonlyMode: readonlyPrompt, permission: "default", explicitPermission: true, wantPermission: "plan"},
-		{name: "plan_predecessor_with_explicit_bypass_in_prompt_mode", source: "codex", sourceAgent: "codex", sourcePermission: "plan", target: "agy", readonlyMode: readonlyPrompt, permission: "bypassPermissions", explicitPermission: true, wantPermission: "plan"},
-		{name: "plan_predecessor_claude_to_codex_with_explicit_default_in_prompt_mode", source: "claude", sourceAgent: "claude", sourcePermission: "plan", target: "codex", readonlyMode: readonlyPrompt, permission: "default", explicitPermission: true, wantPermission: "plan"},
+		{name: "bypass_predecessor_on_agy_prompt_mode", source: "claude", sourceAgent: "claude", sourcePermission: "bypassPermissions", target: "agy", readonlyMode: permissions.ReadonlyPrompt, wantPermission: "bypassPermissions"},
+		{name: "plan_predecessor_on_agy_prompt_mode", source: "codex", sourceAgent: "codex", sourcePermission: "plan", target: "agy", readonlyMode: permissions.ReadonlyPrompt, wantPermission: "plan"},
+		{name: "plan_predecessor_with_explicit_plan_in_prompt_mode", source: "codex", sourceAgent: "codex", sourcePermission: "plan", target: "agy", readonlyMode: permissions.ReadonlyPrompt, permission: "plan", explicitPermission: true, wantPermission: "plan"},
+		{name: "plan_predecessor_with_explicit_default_in_prompt_mode", source: "codex", sourceAgent: "codex", sourcePermission: "plan", target: "agy", readonlyMode: permissions.ReadonlyPrompt, permission: "default", explicitPermission: true, wantPermission: "plan"},
+		{name: "plan_predecessor_with_explicit_bypass_in_prompt_mode", source: "codex", sourceAgent: "codex", sourcePermission: "plan", target: "agy", readonlyMode: permissions.ReadonlyPrompt, permission: "bypassPermissions", explicitPermission: true, wantPermission: "plan"},
+		{name: "plan_predecessor_claude_to_codex_with_explicit_default_in_prompt_mode", source: "claude", sourceAgent: "claude", sourcePermission: "plan", target: "codex", readonlyMode: permissions.ReadonlyPrompt, permission: "default", explicitPermission: true, wantPermission: "plan"},
 		{name: "default_predecessor_does_not_escalate", source: "claude", sourceAgent: "claude", sourcePermission: "default", target: "agy", wantPermission: "plan"},
-		{name: "default_predecessor_prompt_mode_does_not_escalate", source: "claude", sourceAgent: "claude", sourcePermission: "default", target: "agy", readonlyMode: readonlyPrompt, wantPermission: "default"},
+		{name: "default_predecessor_prompt_mode_does_not_escalate", source: "claude", sourceAgent: "claude", sourcePermission: "default", target: "agy", readonlyMode: permissions.ReadonlyPrompt, wantPermission: "default"},
 		{name: "accept_edits_predecessor_does_not_escalate", source: "claude", sourceAgent: "claude", sourcePermission: "acceptEdits", target: "agy", wantPermission: "plan"},
-		{name: "accept_edits_predecessor_prompt_mode_does_not_escalate", source: "claude", sourceAgent: "claude", sourcePermission: "acceptEdits", target: "agy", readonlyMode: readonlyPrompt, wantPermission: "default"},
+		{name: "accept_edits_predecessor_prompt_mode_does_not_escalate", source: "claude", sourceAgent: "claude", sourcePermission: "acceptEdits", target: "agy", readonlyMode: permissions.ReadonlyPrompt, wantPermission: "default"},
 		{name: "explicit_plan_is_not_replaced", source: "claude", sourceAgent: "claude", sourcePermission: "bypassPermissions", target: "agy", permission: "plan", explicitPermission: true, wantPermission: "plan"},
-		{name: "explicit_default_in_prompt_mode_is_not_replaced", source: "claude", sourceAgent: "claude", sourcePermission: "bypassPermissions", target: "agy", readonlyMode: readonlyPrompt, permission: "default", explicitPermission: true, wantPermission: "default"},
-		{name: "bypass_predecessor_on_codex_prompt_mode", source: "claude", sourceAgent: "claude", sourcePermission: "bypassPermissions", target: "codex", readonlyMode: readonlyPrompt, wantPermission: "default"},
+		{name: "explicit_default_in_prompt_mode_is_not_replaced", source: "claude", sourceAgent: "claude", sourcePermission: "bypassPermissions", target: "agy", readonlyMode: permissions.ReadonlyPrompt, permission: "default", explicitPermission: true, wantPermission: "default"},
+		{name: "bypass_predecessor_on_codex_prompt_mode", source: "claude", sourceAgent: "claude", sourcePermission: "bypassPermissions", target: "codex", readonlyMode: permissions.ReadonlyPrompt, wantPermission: "default"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			e, todo, _ := setupHandoffFixture(t, nil, tc.source, tc.sourceAgent, tc.sourcePermission, proto.Session{
@@ -248,7 +253,7 @@ func TestReadonlyContinuationPermissionCeiling(t *testing.T) {
 			e.s.mainPlansWait = false
 			e.f.launcherList = append(e.f.launcherList, proto.Launcher{Name: "agy", Agent: "agy", Source: proto.HostAgy})
 			if tc.readonlyMode != "" {
-				setSettings(t, e.s, func(v *Settings) { v.ReadonlyMode = tc.readonlyMode })
+				setSettings(t, e.s, func(v *Settings) { v.Permissions = savedtest.With(v.Permissions, "readonly_mode", tc.readonlyMode) })
 			}
 			continued := map[string]any{
 				"title": "Continue read-only inspection", "prompt": "Inspect the remaining paths without editing.",
@@ -313,9 +318,9 @@ func TestReadonlyContinuationPermissionCeiling(t *testing.T) {
 			readonlyMode     string
 			permission       string
 		}{
-			{name: "plan_to_default_in_prompt_mode", source: "codex", sourceAgent: "codex", sourcePermission: "plan", target: "agy", readonlyMode: readonlyPrompt, permission: "default"},
+			{name: "plan_to_default_in_prompt_mode", source: "codex", sourceAgent: "codex", sourcePermission: "plan", target: "agy", readonlyMode: permissions.ReadonlyPrompt, permission: "default"},
 			{name: "plan_to_bypass_in_sandbox_mode", source: "codex", sourceAgent: "codex", sourcePermission: "plan", target: "agy", permission: "bypassPermissions"},
-			{name: "default_to_bypass_in_prompt_mode", source: "claude", sourceAgent: "claude", sourcePermission: "default", target: "agy", readonlyMode: readonlyPrompt, permission: "bypassPermissions"},
+			{name: "default_to_bypass_in_prompt_mode", source: "claude", sourceAgent: "claude", sourcePermission: "default", target: "agy", readonlyMode: permissions.ReadonlyPrompt, permission: "bypassPermissions"},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				e, todo, _ := setupHandoffFixture(t, nil, tc.source, tc.sourceAgent, tc.sourcePermission, proto.Session{
@@ -324,7 +329,7 @@ func TestReadonlyContinuationPermissionCeiling(t *testing.T) {
 				e.s.mainPlansWait = false
 				e.f.launcherList = append(e.f.launcherList, proto.Launcher{Name: "agy", Agent: "agy", Source: proto.HostAgy})
 				if tc.readonlyMode != "" {
-					setSettings(t, e.s, func(v *Settings) { v.ReadonlyMode = tc.readonlyMode })
+					setSettings(t, e.s, func(v *Settings) { v.Permissions = savedtest.With(v.Permissions, "readonly_mode", tc.readonlyMode) })
 				}
 				raw, err := json.Marshal(map[string]any{
 					"tasks": []map[string]any{{

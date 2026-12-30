@@ -6,6 +6,7 @@
 import { useEffect, useSyncExternalStore } from "react";
 import { onCredentialChange } from "./api";
 import { feedCacheScope, scopedKey } from "./feed-cache";
+import { isSessionHidden } from "./hidden-sessions";
 import type { selectSidebarMachines } from "./sidebar-machines";
 import { useStore } from "./store";
 import type { Session } from "./types";
@@ -40,7 +41,7 @@ export function readAgentsSnapshot(): AgentsSnapshot | null {
     if (!object(value) || value.version !== VERSION || typeof value.at !== "number") return null;
     if (!rows(value.machines, (m) => typeof m.id === "string")) return null;
     if (!rows(value.sessions, (s) => typeof s.machine_id === "string" && typeof s.session_id === "string")) return null;
-    const sessions = value.sessions as Session[];
+    const sessions = (value.sessions as Session[]).filter((s) => !isSessionHidden(s));
     return sessions.length ? { at: value.at, machines: value.machines as SnapshotMachine[], sessions } : null;
   } catch {
     return null; // storage off, malformed, signed out or another sign-in
@@ -57,20 +58,23 @@ export function snapshotJSON(snap: AgentsSnapshot): string | null {
   return null;
 }
 
-let next: AgentsSnapshot | undefined;
+let next: { scope: string; snap: AgentsSnapshot } | undefined;
 let timer: ReturnType<typeof setTimeout> | undefined;
 let lastWrite = 0;
-function flush() {
+function clearPending() {
   clearTimeout(timer);
   timer = undefined;
-  const snap = next;
   next = undefined;
-  if (!snap) return;
-  lastWrite = Date.now();
+}
+function flush() {
+  const pending = next;
+  clearPending();
+  if (!pending) return;
   try {
-    const k = key();
+    const k = scopedKey(pending.scope, NAME);
     if (!k) return;
-    const raw = snapshotJSON(snap);
+    lastWrite = Date.now();
+    const raw = snapshotJSON(pending.snap);
     if (raw) localStorage.setItem(k, raw);
     else localStorage.removeItem(k);
   } catch { /* full or disabled storage: the next reload waits for the hub, as before */ }
@@ -78,8 +82,10 @@ function flush() {
 
 /** Keeps the list as the hub has it now, written within a few seconds (and when the page is hidden or closed). */
 export function keepAgentsSnapshot(machines: SnapshotMachine[], sessions: Session[], now = Date.now()) {
-  if (!sessions.length) return;
-  next = { at: now, machines, sessions };
+  const scope = feedCacheScope();
+  const visible = sessions.some((s) => isSessionHidden(s)) ? sessions.filter((s) => !isSessionHidden(s)) : sessions;
+  if (!visible.length || !scope) return;
+  next = { scope, snap: { at: now, machines, sessions: visible } };
   timer ??= setTimeout(flush, Math.max(0, lastWrite + WRITE_EVERY_MS - Date.now()));
 }
 
@@ -102,9 +108,13 @@ function drop() {
   changed();
 }
 onCredentialChange(() => {
-  if (feedCacheScope() === shownScope) return;
-  next = undefined;
+  const scope = feedCacheScope();
+  if (next && next.scope !== scope) clearPending();
+  if (scope === shownScope) return;
+  clearPending();
   shown = undefined;
+  shownScope = null;
+  answered = false;
   changed();
 });
 const subscribe = (l: () => void) => {

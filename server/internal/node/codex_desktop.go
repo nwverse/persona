@@ -1,25 +1,23 @@
 package node
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
-	"io"
-	"net"
 	"os"
 	"sync"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/agentexec/codex/appdb"
-	"github.com/nwverse/persona/server/internal/agentexec/codex/codexdesktop"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/appdb"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdesktop"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexlivetools"
 	"github.com/nwverse/persona/server/internal/node/codexqueue"
+	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/sessionexec"
 	"github.com/nwverse/persona/server/internal/transcript"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
@@ -47,104 +45,31 @@ func codexDesktopUnavailable(ctx context.Context) error {
 	return refusal("codex_read_only", i18n.T(i18n.From(ctx), codexDesktopUnavailableKey), nil)
 }
 
-func codexDesktopQueuePausedError(ctx context.Context) error {
-	return refusal("codex_read_only", i18n.T(i18n.From(ctx), codexDesktopQueuePausedKey), nil)
-}
-
 // codexDesktopLoadWait: how long a thread the App has not loaded (one a thread just created, one not opened since the
 // App started) is given to load after the App is asked to open it.
 var codexDesktopLoadWait = 30 * time.Second
 
-var codexDesktopVersions = map[string]int{
-	"thread-owner-discovery":                 1,
-	"thread-follower-start-turn":             2,
-	"thread-follower-interrupt-turn":         4,
-	"thread-follower-update-thread-settings": 2, // codex_desktop_effort.go
-	"thread-follower-read-model-settings":    1,
-}
-
 var errCodexDesktopNotLoaded = errors.New("Codex App 没能打开这个对话：在电脑的 Codex App 里打开它一次再发")
 
-type codexDesktopFrame struct {
-	Type            string          `json:"type"`
-	RequestID       string          `json:"requestId,omitempty"`
-	Method          string          `json:"method,omitempty"`
-	ResultType      string          `json:"resultType,omitempty"`
-	Error           string          `json:"error,omitempty"`
-	HandledByClient string          `json:"handledByClientId,omitempty"`
-	Result          json.RawMessage `json:"result,omitempty"`
-	Params          any             `json:"params,omitempty"`
-	Version         int             `json:"version,omitempty"`
-	TargetClientID  string          `json:"targetClientId,omitempty"`
-	Response        any             `json:"response,omitempty"`
-}
-
-type codexDesktop struct{ conn net.Conn }
+// codexDesktop is the node handle to the engine's node-free IPC protocol
+// client (codexdesktop.Bus). The platform dial/socket seams stay in the root
+// package because white-box tests reassign them; framing and the request loop
+// live in the engine package.
+type codexDesktop struct{ bus *codexdesktop.Bus }
 
 func dialCodexDesktop(ctx context.Context, home string) (*codexDesktop, error) {
 	conn, err := dialCodexDesktopBus(ctx, home)
 	if err != nil {
 		return nil, err
 	}
-	if dl, ok := ctx.Deadline(); ok {
-		_ = conn.SetDeadline(dl)
-	}
-	c := &codexDesktop{conn: conn}
-	if _, err := c.request("initialize", map[string]any{"clientType": "persona"}, ""); err != nil {
-		conn.Close()
+	bus, err := codexdesktop.NewBus(ctx, conn)
+	if err != nil {
 		return nil, err
 	}
-	return c, nil
+	return &codexDesktop{bus: bus}, nil
 }
 
-func (c *codexDesktop) close() { c.conn.Close() }
-
-func (c *codexDesktop) write(f codexDesktopFrame) error {
-	b, err := json.Marshal(f)
-	if err != nil {
-		return err
-	}
-	_, err = c.conn.Write(codexdesktop.EncodeFrame(b))
-	return err
-}
-
-func (c *codexDesktop) read() (codexDesktopFrame, error) {
-	var f codexDesktopFrame
-	payload, err := codexdesktop.ReadFramePayload(c.conn)
-	if err != nil {
-		return f, err
-	}
-	return f, json.Unmarshal(payload, &f)
-}
-
-// request sends one request and waits for its response; broadcasts are skipped, and the bus asking whether Persona
-// handles someone else's request is told no at once (it would otherwise wait out its timeout for every request).
-func (c *codexDesktop) request(method string, params any, target string) (codexDesktopFrame, error) {
-	id := newUUID()
-	if err := c.write(codexDesktopFrame{Type: "request", RequestID: id, Method: method, Params: params, Version: codexDesktopVersions[method], TargetClientID: target}); err != nil {
-		return codexDesktopFrame{}, err
-	}
-	for {
-		f, err := c.read()
-		if err != nil {
-			return f, err
-		}
-		switch f.Type {
-		case "client-discovery-request":
-			if err := c.write(codexDesktopFrame{Type: "client-discovery-response", RequestID: f.RequestID, Response: map[string]any{"canHandle": false}}); err != nil {
-				return f, err
-			}
-		case "response":
-			if f.RequestID != id {
-				continue
-			}
-			if f.ResultType != "success" {
-				return f, fmt.Errorf("codex app ipc %s: %s", method, f.Error)
-			}
-			return f, nil
-		}
-	}
-}
+func (c *codexDesktop) close() { _ = c.bus.Close() }
 
 // A desktop follower can only start a turn. Starting over a live turn can
 // deliver twice, so wait for the App's own turn record after its interrupt.
@@ -175,6 +100,7 @@ func (n *Node) sendCodexDesktop(ctx context.Context, src codexSource, text strin
 	if err != nil {
 		return refusal("bad_image", err.Error(), nil)
 	}
+	text = n.attachOriginalImageNotes(text, images)
 	clientID, _ := ctx.Value(sendTraceKey{}).(string)
 	if clientID == "" {
 		clientID = newUUID()
@@ -304,14 +230,8 @@ func (a *codexAppState) listed(thread string) bool {
 	return a != nil && (a.assigned[thread] != "" || a.projectless[thread])
 }
 
-// placeCodexDesktop puts an App thread in its sidebar project — a subagent in its parent's (`group`) — and, for recent
-// ones, gives it its state. A subagent's finished turn is not something to read on its own: it is idle.
-func (n *Node) placeCodexDesktop(s *proto.Session, src codexSource, group string, subagent bool) {
-	n.placeCodexDesktopIn(s, src, group, subagent, nil)
-}
-
-// placeCodexDesktopIn is placeCodexDesktop with the App's state looked up once per home in a list pass (codexListPass).
-func (n *Node) placeCodexDesktopIn(s *proto.Session, src codexSource, group string, subagent bool, pass *codexListPass) {
+// placeCodexDesktopIn places a Codex App thread, with the App's state looked up once per home in a list pass (listRound).
+func (n *Node) placeCodexDesktopIn(s *proto.Session, src codexSource, group string, subagent bool, pass *codexRound) {
 	app := pass.appState(src.home)
 	s.SpaceKind = "codex_app"
 	if pid, name := app.project(group, s.Cwd); pid != "" && name != "" && (app == nil || !app.projectless[group]) {
@@ -367,7 +287,7 @@ func (n *Node) codexDesktopTurnInfo(path string) (string, bool) {
 	status, interrupted, off, size, mtime, store := codexdesktop.ScanRolloutTurn(
 		path, ok, c.size, c.mtime, c.status, c.interrupted, c.offset,
 		proto.StatusWorking, proto.StatusDone, proto.StatusUnknown,
-		codexDesktopTurnLineMax, codexDesktopTurnZstMax, eachLineBack, codexRolloutReader,
+		codexDesktopTurnLineMax, codexDesktopTurnZstMax, codexlivetools.BackwardLines, codexRolloutReader,
 	)
 	if store {
 		codexTurnMarks.Store(path, codexTurnMark{size: size, status: status, interrupted: interrupted, offset: off, mtime: mtime})
@@ -446,111 +366,29 @@ func (o codexOrigin) interactive() bool {
 	return codexdesktop.InteractiveClass(o.exec, o.sub, o.guardian, o.parent, o.cli, o.desktop, o.originator, o.source)
 }
 
-const codexOriginsMax = 32768
-
-type codexOriginEntry struct {
-	origin codexOrigin
-	valid  bool // true once session_meta parsed; the first line never changes
-	size   int64
-	mtime  time.Time
-}
-
-var codexOrigins = struct {
-	sync.Mutex
-	m *lru[string, codexOriginEntry]
-}{m: newLRU[string, codexOriginEntry](codexOriginsMax)}
-
-// codexOriginOpen is how readCodexOrigin opens a rollout (tests wrap it to count opens).
+// codexOriginOpen is how the shared origin reader opens a rollout (tests wrap
+// it to count opens). The engine reader's open seam is wired to this var in
+// init so test reassignment is observed at call time.
 var codexOriginOpen = os.Open
 
-func readCodexOrigin(path string) codexOrigin {
-	return readCodexOriginIn(path, nil)
-}
-
-func readCodexOriginIn(path string, pass *codexListPass) codexOrigin {
+func readCodexOriginIn(path string, pass *codexRound) codexOrigin {
 	return readCodexOriginHeader(path, pass, true)
 }
 
-func readCodexOriginHeader(path string, pass *codexListPass, useCache bool) codexOrigin {
+func readCodexOriginHeader(path string, pass *codexRound, useCache bool) codexOrigin {
 	if path == "" {
 		return codexOrigin{}
 	}
-	var entry codexOriginEntry
-	var ok bool
-	if useCache {
-		codexOrigins.Lock()
-		entry, ok = codexOrigins.m.get(path)
-		codexOrigins.Unlock()
-		if ok && entry.valid {
-			return entry.origin
-		}
+	// The cached first-line reader, its negative-cache policy and the rollout
+	// decompression seam live once in codexdesktop; the node keeps the pinned
+	// codexOrigin value type and the test-overridable codexOriginOpen seam.
+	o := codexdesktop.ReadCodexOriginHeader(path, wrapCdxPass(pass), useCache)
+	return codexOrigin{
+		desktop: o.Desktop(), persona: o.Persona(), cli: o.CLI(), exec: o.Exec(),
+		sub: o.Sub(), userChat: o.UserChat(), agentCreated: o.AgentCreated(), guardian: o.Guardian(),
+		originator: o.Originator(), source: o.Source(), parent: o.Parent(), root: o.Root(),
+		started: o.Started(),
 	}
-	var st os.FileInfo
-	if ok {
-		var err error
-		st, err = pass.stat(path)
-		if err != nil {
-			if errors.Is(err, os.ErrNotExist) {
-				codexOrigins.Lock()
-				if cur, exists := codexOrigins.m.peek(path); exists && !cur.valid {
-					codexOrigins.m.delete(path)
-				}
-				codexOrigins.Unlock()
-			}
-			return codexOrigin{}
-		}
-		if st.Size() == entry.size && st.ModTime().Equal(entry.mtime) {
-			return codexOrigin{}
-		}
-	}
-	f, err := codexOriginOpen(path)
-	if err != nil {
-		return codexOrigin{}
-	}
-	defer f.Close()
-	// Stat before reading so a write that lands after a partial/empty read cannot be negative-cached.
-	if info, statErr := f.Stat(); statErr == nil {
-		st = info
-	}
-	storeNegative := func() codexOrigin {
-		if useCache && st != nil {
-			codexOrigins.Lock()
-			if cur, exists := codexOrigins.m.peek(path); !exists || !cur.valid {
-				codexOrigins.m.put(path, codexOriginEntry{size: st.Size(), mtime: st.ModTime()})
-			}
-			codexOrigins.Unlock()
-		}
-		return codexOrigin{}
-	}
-	reader, closeReader, err := codexRolloutReader(f)
-	if err != nil {
-		return storeNegative()
-	}
-	defer closeReader()
-	br := codexLineReaders.Get().(*bufio.Reader)
-	br.Reset(io.LimitReader(reader, codexHeaderLineMax))
-	line, readErr := br.ReadBytes('\n')
-	br.Reset(nil)
-	codexLineReaders.Put(br)
-	if readErr != nil && len(line) == 0 {
-		return storeNegative()
-	}
-	h, ok := codexdesktop.ParseOriginHeader(line, codexAppClient, codexSourceObject)
-	if !ok {
-		return storeNegative()
-	}
-	o := codexOrigin{
-		desktop: h.Desktop(), persona: h.Persona(), cli: h.CLI(), exec: h.Exec(),
-		sub: h.Sub(), userChat: h.UserChat(), agentCreated: h.AgentCreated(), guardian: h.Guardian(),
-		originator: h.Originator(), source: h.Source(), parent: h.Parent(), root: h.Root(),
-		started: h.Started(),
-	}
-	if useCache {
-		codexOrigins.Lock()
-		codexOrigins.m.put(path, codexOriginEntry{origin: o, valid: true})
-		codexOrigins.Unlock()
-	}
-	return o
 }
 
 // codexSourceObject reads a thread's source when it is an object, a subagent's ({"subagent": …}): the thread that
@@ -560,29 +398,18 @@ func codexSourceObject(raw json.RawMessage) (parent string, guardian, sub bool) 
 	return codexdesktop.ParseCodexSourceObject(raw)
 }
 
-// codexThreadOrigin is where src's thread came from: its rollout's first line, or, once the App moved the rollout into
-// its database and deleted it, the database row (codexAppThread.origin, #8191). Without either it says nothing.
-func codexThreadOrigin(src codexSource) codexOrigin {
-	return codexThreadOriginIn(src, nil)
-}
-
-func codexThreadOriginIn(src codexSource, pass *codexListPass) codexOrigin {
-	if t, ok := codexAppThreadOfIn(src, pass); ok {
+func codexThreadOriginIn(src codexSource, pass *codexRound) codexOrigin {
+	if t, ok := codexAppThreadOfIn(src, pass.rolloutFacts()); ok {
 		return t.origin()
 	}
 	return readCodexOriginIn(src.path, pass)
-}
-
-// codexAppOrigin reports whether src is a user-facing Codex App thread (not exec, subagent, or guardian review).
-func codexAppOrigin(src codexSource) bool {
-	return codexAppOriginIn(src, nil)
 }
 
 func (o codexOrigin) isAppOrigin() bool {
 	return codexdesktop.AppOriginClass(o.desktop, o.exec, o.sub, o.guardian, o.parent)
 }
 
-func codexAppOriginIn(src codexSource, pass *codexListPass) bool {
+func codexAppOriginIn(src codexSource, pass *codexRound) bool {
 	return codexThreadOriginIn(src, pass).isAppOrigin()
 }
 
@@ -593,7 +420,7 @@ func (o codexOrigin) sharedAppStamp() bool {
 
 // Use the usual desktop safeguards for a desktop origin or an ambiguous stamp
 // corroborated by the same home's sidebar.
-func (o codexOrigin) desktopThread(src codexSource, pass *codexListPass) bool {
+func (o codexOrigin) desktopThread(src codexSource, pass *codexRound) bool {
 	return o.desktop || o.sharedAppStamp() && pass.appState(src.home).listed(src.thread)
 }
 
@@ -655,15 +482,15 @@ func (n *Node) codexTurnRunning(src codexSource, m quickMeta) bool {
 // An unavailable bus must not turn an App chat into a CLI session or invite a second writer.
 func codexDesktopChat(src codexSource) bool { return codexDesktopChatIn(src, nil) }
 
-// codexDesktopChatIn is codexDesktopChat with sidebar state read once per home in a list pass (codexListPass).
-func codexDesktopChatIn(src codexSource, pass *codexListPass) bool {
+// codexDesktopChatIn is codexDesktopChat with sidebar state read once per home in a list pass (listRound).
+func codexDesktopChatIn(src codexSource, pass *codexRound) bool {
 	if src.path == "" { // its rollout is gone: one the App's sidebar lists and its database has (codex_appdb.go), not a subagent
-		t, ok := codexAppThreadOfIn(src, pass)
+		t, ok := codexAppThreadOfIn(src, pass.rolloutFacts())
 		return codexdesktop.NewChatFacts(true, ok, ok && t.origin().sub, false, false, false,
 			false, false, false, false, false, false, false, false, false, "", "").Eligible()
 	}
 	o := readCodexOriginIn(src.path, pass)
-	db, dbOK := pass.appThreads(src.home)[src.thread]
+	db, dbOK := pass.rolloutFacts().appThreads(src.home)[src.thread]
 	facts := codexdesktop.NewChatFacts(
 		false, false, false,
 		o.exec, o.sub, o.parent != "",
@@ -674,8 +501,8 @@ func codexDesktopChatIn(src codexSource, pass *codexListPass) bool {
 }
 
 // owner: the App window that owns the thread.
-func (c *codexDesktop) owner(thread string) (codexDesktopFrame, error) {
-	f, err := c.request("thread-owner-discovery", map[string]any{"hostId": "local", "conversationId": thread}, "")
+func (c *codexDesktop) owner(thread string) (codexdesktop.BusFrame, error) {
+	f, err := c.bus.OwnerDiscovery(thread)
 	if err == nil && f.HandledByClient == "" {
 		err = errCodexDesktopNotLoaded
 	}
@@ -685,28 +512,21 @@ func (c *codexDesktop) owner(thread string) (codexDesktopFrame, error) {
 // codexdesktop host bridge: adapters that bind the codexdesktop Driver to the
 // live Node collaborators and redirect the engine's node-bound leaf seams.
 
-// cdxDriverStore keeps one engine Driver per live Node without touching
-// node.go. Entries live for the process lifetime; Nodes are long-lived and
-// white-box tests create only a bounded number.
-var cdxDriverStore sync.Map // map[*Node]*codexdesktop.Driver
-
-// cdxDriver returns the engine driver bound to this Node's collaborators.
+// cdxDriver returns the engine driver bound to this Node's collaborators, made on first use and owned by the Node.
+// Making it takes no lock, so a caller may hold n.mu.
 func (n *Node) cdxDriver() *codexdesktop.Driver {
-	if v, ok := cdxDriverStore.Load(n); ok {
-		return v.(*codexdesktop.Driver)
-	}
-	h := &codexDesktopHost{n: n}
-	d := codexdesktop.NewDriver(codexdesktop.NewDeps(
-		h, &n.mu, n.home,
-		&cdxQueueCache{n: n},
-		&cdxWithdrawals{w: &n.codexWithdrawals},
-		&cdxEchoLog{l: &n.echoes},
-		&cdxCardStore{n: n},
-		&cdxRegistry{r: n.codices},
-		&cdxState{s: n.state},
-	))
-	actual, _ := cdxDriverStore.LoadOrStore(n, d)
-	return actual.(*codexdesktop.Driver)
+	n.cdxOnce.Do(func() {
+		n.cdx = codexdesktop.NewDriver(codexdesktop.NewDeps(
+			&codexDesktopHost{n: n}, &n.mu, n.home,
+			&cdxQueueCache{n: n},
+			&cdxWithdrawals{w: &n.codexWithdrawals},
+			&cdxEchoLog{l: &n.echoes},
+			&cdxCardStore{n: n},
+			&cdxRegistry{r: n.codices},
+			&cdxState{s: n.state},
+		))
+	})
+	return n.cdx
 }
 
 // installCdxSeams redirects the engine's node-bound leaf seams at the node
@@ -734,7 +554,7 @@ func init() {
 		}
 		out := make(map[string]codexdesktop.CodexModelEfforts, len(raw))
 		for model, e := range raw {
-			out[model] = codexdesktop.NewCodexModelEfforts(e.levels, e.def, e.tiers)
+			out[model] = codexdesktop.NewCodexModelEfforts(e.Levels, e.Def, e.Tiers)
 		}
 		return out, true
 	}
@@ -742,10 +562,10 @@ func init() {
 		return mapCdxAppThreads(codexAppThreads(home))
 	}
 	codexdesktop.CodexAppThreadOf = func(src codexdesktop.Source) (codexdesktop.AppThread, bool) {
-		return mapCdxAppThread(codexAppThreadOf(toNodeSource(src)))
+		return mapCdxAppThread(codexAppThreadOfIn(toNodeSource(src), nil))
 	}
 	codexdesktop.CodexAppThreadOfIn = func(src codexdesktop.Source, pass *codexdesktop.CodexListPass) (codexdesktop.AppThread, bool) {
-		return mapCdxAppThread(codexAppThreadOfIn(toNodeSource(src), cdxNodePass(pass)))
+		return mapCdxAppThread(codexAppThreadOfIn(toNodeSource(src), cdxNodePass(pass).rolloutFacts()))
 	}
 	codexdesktop.CodexPaginatedThreadOf = func(src codexdesktop.Source) (codexdesktop.AppThread, bool) {
 		return mapCdxAppThread(codexPaginatedThreadOf(toNodeSource(src)))
@@ -757,11 +577,10 @@ func init() {
 	codexdesktop.ProcessExecPath = processExecPath
 	codexdesktop.PrepareDesktopChild = prepareDesktopChild
 	codexdesktop.KillGroupOnCancel = killGroupOnCancel
-	codexdesktop.CodexStartProgram = codexStartProgram
 	codexdesktop.AgentExecutableOnDisk = agentExecutableOnDisk
 	codexdesktop.DesktopSeedEnv = desktopSeedEnv
 	codexdesktop.WithoutGoneRollout = func(src codexdesktop.Source, pass *codexdesktop.CodexListPass) codexdesktop.Source {
-		return toCdxSource(withoutGoneRollout(toNodeSource(src), cdxNodePass(pass)))
+		return toCdxSource(withoutGoneRollout(toNodeSource(src), cdxNodePass(pass).rolloutFacts().files()))
 	}
 	codexdesktop.InterruptForSteer = interruptForSteer
 
@@ -883,6 +702,7 @@ func (h *codexDesktopHost) NotifyEcho(sessionID, clientID string, rec codexdeskt
 		ClientMsgID: clientID,
 		Line:        rec.Line(),
 		Withdrawn:   rec.Withdrawn(),
+		Consumed:    rec.Consumed(),
 	})
 }
 
@@ -1046,7 +866,7 @@ func (h *codexDesktopHost) AppModelMeta(home, model string) (codexdesktop.CodexM
 	if !ok {
 		return codexdesktop.CodexModelEfforts{}, false
 	}
-	return codexdesktop.NewCodexModelEfforts(e.levels, e.def, e.tiers), true
+	return codexdesktop.NewCodexModelEfforts(e.Levels, e.Def, e.Tiers), true
 }
 
 func (h *codexDesktopHost) AppThreads(home string) map[string]codexdesktop.AppThread {
@@ -1054,31 +874,26 @@ func (h *codexDesktopHost) AppThreads(home string) map[string]codexdesktop.AppTh
 }
 
 func (h *codexDesktopHost) AppThreadOf(src codexdesktop.Source, pass codexdesktop.ListPass) (codexdesktop.AppThread, bool) {
-	return mapCdxAppThread(codexAppThreadOfIn(toNodeSource(src), cdxNodePass(pass)))
+	return mapCdxAppThread(codexAppThreadOfIn(toNodeSource(src), cdxNodePass(pass).rolloutFacts()))
 }
 
 // ---- pass adapter ----
 
-type cdxListPass struct{ p *codexListPass }
+type cdxListPass struct{ p *codexRound }
 
 func (a *cdxListPass) AppThreads(home string) map[string]codexdesktop.AppThread {
-	if a == nil || a.p == nil {
-		// A nil node pass reads the global App database/cache, exactly as
-		// (*codexListPass).appThreads does.
-		return mapCdxAppThreads(codexAppThreads(home))
-	}
-	return mapCdxAppThreads(a.p.appThreads(home))
+	return mapCdxAppThreads(a.p.rolloutFacts().appThreads(home))
 }
 
 func (a *cdxListPass) DirNames(home string) ([]string, error) {
-	if a == nil || a.p == nil {
+	if a.p == nil {
 		return nil, nil
 	}
-	return a.p.dirNames(home)
+	return a.p.rolloutFacts().files().dirNames(home)
 }
 
 func (a *cdxListPass) AppState(home string) *codexdesktop.AppStateView {
-	if a == nil || a.p == nil {
+	if a.p == nil {
 		return nil
 	}
 	st := a.p.appState(home)
@@ -1089,43 +904,34 @@ func (a *cdxListPass) AppState(home string) *codexdesktop.AppStateView {
 }
 
 func (a *cdxListPass) Stat(path string) (os.FileInfo, error) {
-	if a == nil || a.p == nil {
-		return os.Stat(path)
-	}
-	return a.p.stat(path)
+	return a.p.rolloutFacts().files().stat(path)
 }
 
 func (a *cdxListPass) PaginatedThreadOf(src codexdesktop.Source) (codexdesktop.AppThread, bool) {
-	if a == nil || a.p == nil {
+	if a.p == nil {
 		return codexdesktop.AppThread{}, false
 	}
-	return mapCdxAppThread(a.p.paginatedThreadOf(toNodeSource(src)))
+	return mapCdxAppThread(a.p.rolloutFacts().paginatedThreadOf(toNodeSource(src)))
 }
 
 func (a *cdxListPass) HistoryLastTurns(home string) map[string]string {
-	if a == nil || a.p == nil {
+	if a.p == nil {
 		return nil
 	}
 	return a.p.historyLastTurns(home)
 }
 
-func (a *cdxListPass) DesktopQueueCLI(home string) string {
-	if a == nil || a.p == nil {
-		return codexDesktopQueueCLI(home)
-	}
-	return a.p.desktopQueueCLI(home)
-}
+func (a *cdxListPass) DesktopQueueCLI(home string) string { return a.p.desktopQueueCLI(home) }
 
 // wrapCdxPass wraps a node pass for the engine. A nil node pass still gets an
-// adapter: its methods reproduce the nil-receiver fallbacks (global App DB /
-// disk state) the node pass has.
-func wrapCdxPass(p *codexListPass) *codexdesktop.CodexListPass {
+// adapter: its methods look up as a nil pass does.
+func wrapCdxPass(p *codexRound) *codexdesktop.CodexListPass {
 	return codexdesktop.NewListPass(&cdxListPass{p: p})
 }
 
 // cdxNodePass recovers the node pass from an engine-wrapped pass. It accepts
 // both the concrete wrapper and the interface form.
-func cdxNodePass(p codexdesktop.ListPass) *codexListPass {
+func cdxNodePass(p codexdesktop.ListPass) *codexRound {
 	if p == nil {
 		return nil
 	}
@@ -1161,7 +967,7 @@ func (c *cdxRemote) WireCall(ctx context.Context, method string, params any, out
 	if c == nil || c.inner == nil || c.inner.wire == nil {
 		return errors.New("codexdesktop: no app-server wire")
 	}
-	return cdxRPCError(c.inner.wire.call(ctx, method, params, out))
+	return cdxRPCError(c.inner.wire.Call(ctx, method, params, out))
 }
 
 // cdxRPCError translates the node JSON-RPC error shapes into the engine's
@@ -1174,7 +980,7 @@ func cdxRPCError(err error) error {
 	if errors.As(err, &appErr) {
 		return codexdesktop.NewRPCError(appErr.Code, appErr.Message)
 	}
-	var wireErr *codexError
+	var wireErr *nodekit.CodexError
 	if errors.As(err, &wireErr) {
 		return codexdesktop.NewRPCError(wireErr.Code, wireErr.Message)
 	}
@@ -1303,7 +1109,7 @@ func (a *cdxWithdrawals) ObserveSnapshot(sessionID, home, threadID string, clien
 func (a *cdxWithdrawals) VerifyDeparture(cand codexdesktop.Candidate, looks []time.Duration,
 	checkTranscript func(string, string) (bool, bool, bool),
 	checkQueue func(codexdesktop.Candidate) (bool, bool),
-	matchedLine func(string, string) bool, onWithdraw func(string, string)) {
+	matchedLine func(string, string) bool, onWithdraw func(string, string, func(time.Time) bool)) {
 	nc, _ := cand.(codexqueue.Candidate)
 	a.w.VerifyDeparture(nc, looks, checkTranscript,
 		func(c codexqueue.Candidate) (bool, bool) { return checkQueue(c) },
@@ -1320,12 +1126,12 @@ type cdxEchoLog struct{ l *echoLog }
 
 func (a *cdxEchoLog) Record(sessionID, clientID string) (codexdesktop.EchoRecord, bool) {
 	r, ok := a.l.record(sessionID, clientID)
-	return codexdesktop.NewEchoRecord(r.Line, r.Withdrawn), ok
+	return codexdesktop.NewEchoRecord(r.Line, r.Withdrawn, r.Consumed), ok
 }
 func (a *cdxEchoLog) Forget(sessionID, clientID string) { a.l.forget(sessionID, clientID) }
-func (a *cdxEchoLog) MarkQueuedWithdrawn(sessionID, clientID string, now time.Time) (codexdesktop.EchoRecord, bool, bool) {
-	r, marked, matched := a.l.markQueuedWithdrawn(sessionID, clientID, now)
-	return codexdesktop.NewEchoRecord(r.Line, r.Withdrawn), marked, matched
+func (a *cdxEchoLog) MarkQueuedStatus(sessionID, clientID string, consumed bool, now time.Time) (codexdesktop.EchoRecord, bool, bool) {
+	r, changed, matched := a.l.markQueuedStatus(sessionID, clientID, consumed, now)
+	return codexdesktop.NewEchoRecord(r.Line, r.Withdrawn, r.Consumed), changed, matched
 }
 func (a *cdxEchoLog) HasExpected(sessionID, clientID string) bool {
 	return a.l.hasExpected(sessionID, clientID)
@@ -1432,17 +1238,12 @@ func (a *cdxState) Get(id string) (codexdesktop.DesktopPending, bool) {
 	return codexdesktop.NewDesktopPending(v.DesktopPendingModel, v.DesktopPendingEffort), true
 }
 
-func (a *cdxState) Update(id string, fn func(*codexdesktop.DesktopPending) bool) {
+// ConfirmSettings clears the pending model/effort pair after the window read
+// it back, only while the record still holds the pair the driver read before
+// applying the settings; a newer selection wins over a late confirmation.
+func (a *cdxState) ConfirmSettings(id, model, effort string) {
 	if a.s == nil {
 		return
 	}
-	a.s.update(id, func(v *sessionState) bool {
-		p := codexdesktop.NewDesktopPending(v.DesktopPendingModel, v.DesktopPendingEffort)
-		if !fn(&p) {
-			return false
-		}
-		v.DesktopPendingModel = p.DesktopPendingModel()
-		v.DesktopPendingEffort = p.DesktopPendingEffort()
-		return true
-	})
+	a.s.confirmDesktopPending(id, model, effort)
 }

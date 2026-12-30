@@ -20,6 +20,7 @@ import persona.core.contracts.generated.UIPlacementRecommendation
 import persona.core.contracts.generated.UIPlacementRevision
 import persona.core.contracts.generated.UIPlacementScope
 import persona.core.contracts.generated.UIPlacementSetVisibility
+import persona.core.contracts.generated.UIPlacementVisibility
 import persona.core.contracts.generated.UIPlacementVisibility.Hidden
 import persona.core.contracts.generated.UIPlacementVisibility.More
 import persona.core.contracts.generated.UIPlacementVisibility.Pinned
@@ -28,6 +29,8 @@ class SecondaryPlacementTest {
     // Android-specific defaults in the Hub's Phase 6-0 recommendation.
     private val defaults = listOf(
         "navigation.sidebar-conversations" to "|| conversation-row-direction-badge",
+        "navigation.sidebar-header" to "|| search-chats",
+        "navigation.sidebar-conversation-menu" to "|| main-edit-tags",
         "inbox.list-toolbar" to "filters search source-scopes selection-actions || collaboration-groups",
         "inbox.detail-toolbar" to "hand-off detail-status reply-quote",
         "messages.workspace-toolbar" to "|| new-collaboration collaboration-mentions",
@@ -35,13 +38,13 @@ class SecondaryPlacementTest {
         "tasks.detail-toolbar" to "done-check | quiet delete",
         "agents.directory-actions" to """
             directory-filters directory-grouping directory-new-agent directory-new-in-group |
-            directory-search directory-sort directory-style directory-terminal-history directory-group-actions | directory-include-hidden
+            directory-search directory-sort directory-style directory-terminal-history directory-group-actions | directory-include-hidden directory-bots
         """,
         "agents.row-menu" to """
             | row-seen row-attach row-pin row-rename row-mute row-hand-off row-link-todo row-unlink-todo
             row-copy-folder row-copy-resume row-archive row-close row-delete | row-share row-fork
         """,
-        "agents.worktree-actions" to "| worktree-new-child worktree-rename worktree-copy-name worktree-copy-path worktree-delete",
+        "agents.worktree-actions" to "| worktree-new-child worktree-rename worktree-copy-name worktree-copy-path worktree-delete | worktree-project-groups",
         "agents.history-actions" to "history-filter history-resume history-refresh history-restore | history-compare-runs",
         "agents.workspace-board-toolbar" to "board-select | board-move board-pin board-rename board-reorder",
         "terminal.history-and-pane-actions" to "new settings | wrap | find line-input shortcuts",
@@ -53,6 +56,8 @@ class SecondaryPlacementTest {
         "todos.calendar-options" to "|| device-events",
         "published.card-actions" to "|| manage-data permanent-delete",
         "conversation.delivery-actions" to "|| stop-background-and-send",
+        "conversation.header-overflow" to "|| todo-detail take-over continue-takeover review-session review-session-with attach-live side-sessions resume-terminal peers fork-session",
+        "projects.spaces-actions" to "|| space-edit-readme space-archive",
     )
 
     private val host = UIPlacementBinding(hosts = listOf("web", "android"))
@@ -81,6 +86,11 @@ class SecondaryPlacementTest {
         SecondaryAction.FileTerminalHere, SecondaryAction.FileFolderZip, SecondaryAction.FileCompress,
         SecondaryAction.FileBrowserShare, SecondaryAction.FilePreviewShare,
         SecondaryAction.LinkOpenApp, SecondaryAction.LinkShare,
+        SecondaryAction.OverflowTodo, SecondaryAction.TakeOver, SecondaryAction.ContinueTakeover,
+        SecondaryAction.ReviewSession, SecondaryAction.ReviewSessionWith, SecondaryAction.AttachLive,
+        SecondaryAction.SideSessionsMenu, SecondaryAction.ResumeTerminal, SecondaryAction.Peers,
+        SecondaryAction.ForkSession, SecondaryAction.SpaceEditReadme, SecondaryAction.SpaceArchive,
+        SecondaryAction.SidebarSearch, SecondaryAction.MainEditTags,
     )
 
     @Test fun directionBadgeRequiresAnAcceptedPinInTheCurrentWindow() {
@@ -104,21 +114,31 @@ class SecondaryPlacementTest {
         for (action in existingMenuActions) for (form in UIPlacementFormFactor.entries) {
             val surface = action.surface
             val region = surface.region
-            val peer = surface.actions.first()
+            val peer = surface.actions.firstOrNull { it != action } ?: continue
             val legacy = snapshot(baseline = emptyList())
             val native = SecondaryPlacement(legacy, form, surface)
             val menu = listOf(native.bind(action, "tool"), null to "back", peer to "peer")
             assertEquals(Hidden, action.defaultVisibility)
             assertEquals(listOf("tool", "back", "peer"), native.menu(menu))
             val move = requireNotNull(legacy.moveBefore(region, form, peer.id, action.id)).patch(legacy)
-            val keep = move.operations.filterIsInstance<UIPlacementSetVisibility>().single()
+            val keep = move.operations.filterIsInstance<UIPlacementSetVisibility>()
+                .first { it.target.id == action.id }
             assertEquals(action.id, keep.target.id)
             assertEquals(form.clientScope, keep.target.scope)
             assertEquals(More, keep.visibility)
             val selected = snapshot(overrides = listOf(UIPlacementBucket(form.clientScope, region.id,
-                entries = listOf(UIPlacementEntry(action.id, visibility = More)), order = listOf(peer.id, action.id))))
+                entries = listOf(
+                    UIPlacementEntry(action.id, UIPlacementBinding(hosts = listOf("android")), More),
+                    UIPlacementEntry(peer.id, UIPlacementBinding(hosts = listOf("android")), More),
+                ), order = listOf(peer.id, action.id))))
             assertEquals(listOf("peer", "back", "tool"), SecondaryPlacement(selected, form, surface).menu(menu))
-            assertEquals(listOf("back", "peer"), SecondaryPlacement(snapshot(), form, surface).menu(menu))
+            val fixtureVisibility = catalog.first { it.regionId == region.id }.entries.orEmpty()
+                .associate { it.id to it.visibility }
+            val expectedFull = buildList {
+                add("back")
+                if (fixtureVisibility[peer.id] != Hidden) add("peer")
+            }
+            assertEquals(expectedFull, SecondaryPlacement(snapshot(), form, surface).menu(menu))
         }
     }
 
@@ -136,8 +156,10 @@ class SecondaryPlacementTest {
             for (form in UIPlacementFormFactor.entries) {
                 for (input in listOf(null, snapshot(baseline = emptyList()), snapshot())) {
                     val layout = SecondaryPlacement(input, form, surface)
-                    val choices = if (input?.layout?.baseline.isNullOrEmpty()) expected + existingMenuActions
-                        .filter { it.surface == surface }.associate { it.id to More } else expected
+                    val nativeOverrides = surface.actions
+                        .associate { it.id to it.nativeVisibility }
+                        .filterValues { it != Hidden }
+                    val choices = if (input?.layout?.baseline.isNullOrEmpty()) expected + nativeOverrides else expected
                     assertEquals(surface.region.id.raw, choices, surface.actions.associate { it.id to layout.choice(it) })
                     assertEquals(surface.actions, layout.order(surface.actions))
                 }
@@ -169,11 +191,90 @@ class SecondaryPlacementTest {
         }
     }
 
+    @Test fun shippedHeaderOverflowActionsKeepPreAdoptionVisibilityUntilAccepted() {
+        val menuActions = listOf(
+            SecondaryAction.OverflowTodo, SecondaryAction.TakeOver, SecondaryAction.ContinueTakeover,
+            SecondaryAction.ReviewSession, SecondaryAction.ReviewSessionWith, SecondaryAction.AttachLive,
+            SecondaryAction.SideSessionsMenu, SecondaryAction.ResumeTerminal, SecondaryAction.Peers,
+            SecondaryAction.ForkSession, SecondaryAction.SpaceEditReadme, SecondaryAction.SpaceArchive,
+        )
+        val region = SecondaryPlacementRegion.HeaderOverflow
+        val form = UIPlacementFormFactor.Compact
+
+        // No layout data and an old Hub that never recommends the ids keep the shipped positions.
+        for (input in listOf<UIPlacementSnapshot?>(null, UIPlacementSnapshot(
+            UIPlacementLayout(revision = UIPlacementRevision("old")),
+            UIPlacementRecommendation("old", emptyList()),
+        ))) {
+            val placement = SecondaryPlacement(input, form, region)
+            for (action in menuActions) assertEquals(More, placement.choice(action))
+        }
+
+        // Adopting a different entry does not activate or hide the untouched ones.
+        val adoptedOther = UIPlacementBucket(form.clientScope, region.region.id, entries = listOf(
+            UIPlacementEntry(SecondaryAction.OverflowTodo.id, UIPlacementBinding(hosts = listOf("android")), Hidden),
+        ))
+        val afterOther = SecondaryPlacement(snapshot(baseline = listOf(adoptedOther)), form, region)
+        assertEquals(Hidden, afterOther.choice(SecondaryAction.OverflowTodo))
+        assertEquals(More, afterOther.choice(SecondaryAction.AttachLive))
+
+        // Explicit hide removes the entry; restoring the empty layout brings the native value back.
+        val hidden = UIPlacementBucket(form.clientScope, region.region.id, entries = listOf(
+            UIPlacementEntry(SecondaryAction.AttachLive.id, UIPlacementBinding(hosts = listOf("android")), Hidden),
+        ))
+        val hiddenPlacement = SecondaryPlacement(snapshot(baseline = listOf(hidden)), form, region)
+        assertFalse(hiddenPlacement.shown(SecondaryAction.AttachLive))
+        assertEquals(listOf("todo"), hiddenPlacement.menu(listOf(
+            SecondaryAction.AttachLive to "live", SecondaryAction.OverflowTodo to "todo",
+        )))
+        val restored = SecondaryPlacement(snapshot(baseline = emptyList()), form, region)
+        assertTrue(restored.shown(SecondaryAction.AttachLive))
+        assertEquals(More, restored.choice(SecondaryAction.AttachLive))
+
+        // Menu order stays the native declaration order before adoption.
+        val nativeMenu = SecondaryPlacement(null, form, region).menu(menuActions.map { it to it.name })
+        assertEquals(menuActions.map { it.name }, nativeMenu)
+    }
+
+    @Test fun newNavigationLeavesKeepShippedPlacementsUntilAccepted() {
+        data class Leaf(val action: SecondaryAction, val native: UIPlacementVisibility)
+        val leaves = listOf(
+            Leaf(SecondaryAction.SidebarSearch, More),
+            Leaf(SecondaryAction.MainEditTags, More),
+        )
+        for (leaf in leaves) for (form in UIPlacementFormFactor.entries) {
+            val region = leaf.action.surface.region
+
+            // No layout data and an old Hub that never recommends the id keep the shipped position.
+            for (input in listOf<UIPlacementSnapshot?>(null, UIPlacementSnapshot(
+                UIPlacementLayout(revision = UIPlacementRevision("old")),
+                UIPlacementRecommendation("old", emptyList()),
+            ))) {
+                val placement = SecondaryPlacement(input, form, leaf.action.surface)
+                assertEquals(leaf.native, placement.choice(leaf.action))
+                assertTrue(placement.shown(leaf.action))
+            }
+
+            // Explicit hidden removes the entry.
+            val hidden = UIPlacementBucket(form.clientScope, region.id, entries = listOf(
+                UIPlacementEntry(leaf.action.id, UIPlacementBinding(hosts = listOf("android")), Hidden),
+            ))
+            assertFalse(SecondaryPlacement(snapshot(baseline = listOf(hidden)), form, leaf.action.surface)
+                .shown(leaf.action))
+
+            // Restoring the empty layout brings the native value back.
+            val restored = SecondaryPlacement(snapshot(baseline = emptyList()), form, leaf.action.surface)
+            assertEquals(leaf.native, restored.choice(leaf.action))
+            assertTrue(restored.shown(leaf.action))
+        }
+    }
+
     @Test fun newAndroidActionsAreOptInForEachWindowEvenWithAnExistingWebLayout() {
         val actions = listOf(
             SecondaryAction.InboxCollaboration, SecondaryAction.NewCollaboration, SecondaryAction.CollaborationMentions,
             SecondaryAction.WorkspaceReview, SecondaryAction.SelectMessages, SecondaryAction.ExportImage,
-            SecondaryAction.TaskWorkspace, SecondaryAction.DirectoryIncludeHidden, SecondaryAction.CalendarDeviceEvents,
+            SecondaryAction.WorktreeProjectGroups,
+            SecondaryAction.TaskWorkspace, SecondaryAction.DirectoryIncludeHidden, SecondaryAction.DirectoryBots, SecondaryAction.CalendarDeviceEvents,
             SecondaryAction.PageData, SecondaryAction.PageDelete, SecondaryAction.StopBackgroundAndSend,
         )
         for (action in actions) {
@@ -197,6 +298,34 @@ class SecondaryPlacementTest {
                     assertEquals(window == form, placement.shown(action))
                 }
             }
+        }
+    }
+
+    /** The hub shows Bots by default while a computer lists a bot's chat (#42489). Only its answer says so, no choice is stored. */
+    @Test fun botsTheHubShowsByDefaultAreShownAndCanBeHidden() {
+        val bots = SecondaryAction.DirectoryBots
+        val region = bots.surface.region
+        for (form in UIPlacementFormFactor.entries) {
+            val untouched = snapshot(baseline = emptyList()).copy(effective = emptyList())
+            assertFalse(SecondaryPlacement(untouched, form, bots.surface).shown(bots))
+
+            val answer = UIPlacementBucket(form.clientScope, region.id, entries = listOf(
+                UIPlacementEntry(bots.id, UIPlacementBinding(hosts = listOf("android")), Pinned),
+            ))
+            val shown = untouched.copy(effective = listOf(answer))
+            for (window in UIPlacementFormFactor.entries) {
+                val placement = SecondaryPlacement(shown, window, bots.surface)
+                assertEquals(window == form, placement.pinned(bots))
+                for (action in bots.surface.actions - bots) assertEquals(action.id.raw, action.nativeVisibility, placement.choice(action))
+            }
+
+            // Hide has to accept the entry first: the layout does not have it, whatever the answer shows.
+            val target = requireNotNull(shown.visibilityTarget(region, form, bots.id))
+            assertFalse(target.hasOverride)
+            val (adopt, hide) = target.change(Hidden).patch(shown).operations
+            assertEquals(listOf(UIPlacementLeaf.Binding), (adopt as UIPlacementAdoptRecommendation).confirmed.map { it.leaf })
+            assertEquals(Hidden, (hide as UIPlacementSetVisibility).visibility)
+            assertEquals(form.clientScope, hide.target.scope)
         }
     }
 

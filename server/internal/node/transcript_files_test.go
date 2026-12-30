@@ -5,6 +5,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/nwverse/persona/server/internal/node/agentexec"
 )
 
 // TestEvictFilesKeepsLiveAssistantProcs verifies that running headless assistant
@@ -28,15 +30,12 @@ func TestEvictFilesKeepsLiveAssistantProcs(t *testing.T) {
 		writeCodexToolLines(t, filepath.Join(dir, id(i)+".jsonl"), 0, 1)
 	}
 
-	exited := make(chan struct{})
-	close(exited)
-
 	n.mu.Lock()
 	for i := 0; i < liveCount; i++ {
-		n.processes.Register(id(i), "", &assistantProc{id: id(i), agent: "claude", exited: make(chan struct{})})
+		n.processes.Register(id(i), "", testProc(agentexec.ProcessStart{ID: agentexec.SessionID(id(i)), Agent: "claude"}))
 	}
 	// An exited process still present in the process directory is not live and must remain evictable.
-	n.processes.Register(id(liveCount), "", &assistantProc{id: id(liveCount), agent: "claude", exited: exited})
+	n.processes.Register(id(liveCount), "", testProc(agentexec.ProcessStart{ID: agentexec.SessionID(id(liveCount)), Agent: "claude"}, alreadyEnded))
 	n.mu.Unlock()
 
 	for i := 0; i < total; i++ {
@@ -82,16 +81,16 @@ func TestEvictFilesKeepsLiveAssistantProcs(t *testing.T) {
 			sid := id(1000 + i)
 			writeCodexToolLines(t, filepath.Join(dir2, sid+".jsonl"), 0, 1)
 			n2.mu.Lock()
-			n2.processes.Register(sid, "", &assistantProc{id: sid, agent: "claude", exited: make(chan struct{})})
+			n2.processes.Register(sid, "", testProc(agentexec.ProcessStart{ID: agentexec.SessionID(sid), Agent: "claude"}))
 			n2.mu.Unlock()
 			if _, err := n2.file(sid); err != nil {
 				t.Fatalf("open live %d: %v", i, err)
 			}
 		}
-		n2.mu.Lock()
-		defer n2.mu.Unlock()
-		if len(n2.files) != liveTotal {
-			t.Fatalf("kept %d live assistant transcripts, want %d", len(n2.files), liveTotal)
+		writeCodexToolLines(t, filepath.Join(dir2, id(2000)+".jsonl"), 0, 1) // one at rest stays beside them
+		rest, _ := n2.file(id(2000))
+		if again, _ := n2.file(id(2000)); len(n2.files) != liveTotal+1 || rest == nil || again != rest {
+			t.Fatalf("kept %d transcripts, want %d live and the one at rest", len(n2.files), liveTotal)
 		}
 	})
 }

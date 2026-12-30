@@ -19,6 +19,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
@@ -72,6 +73,10 @@ internal fun LazyListScope.meetingRecorderSection(
     larkJoinAvailable: Boolean = false,
     larkState: LarkMeetingUiState? = null,
     larkCallbacks: LarkMeetingCallbacks? = null,
+    meetingsFeatureOn: Boolean = false,
+    meetingsState: MeetingsUiState? = null,
+    meetingsCallbacks: MeetingsCallbacks? = null,
+    onStartLocalRecording: (() -> Unit)? = null,
 ) {
     if (showIdleEntry && larkState != null && larkCallbacks != null) {
         recordingsElsewhereSection(
@@ -126,12 +131,31 @@ internal fun LazyListScope.meetingRecorderSection(
         MeetingRecordingPhase.Idle -> {
             if (showIdleEntry) {
                 val activeLarkJoin = larkState?.join
+                val activeMeetingsJoin = meetingsState?.join
                 when {
+                    activeMeetingsJoin != null && meetingsCallbacks != null -> {
+                        item("lark-meeting-join-status", contentType = "lark-join-status") {
+                            MeetingsJoinStatusCard(
+                                join = activeMeetingsJoin,
+                                callbacks = meetingsCallbacks,
+                            )
+                        }
+                    }
                     activeLarkJoin != null && larkCallbacks != null -> {
                         item("lark-meeting-join-status", contentType = "lark-join-status") {
                             LarkJoinStatusCard(
                                 join = activeLarkJoin,
                                 callbacks = larkCallbacks,
+                            )
+                        }
+                    }
+                    meetingsFeatureOn && meetingsState != null && meetingsCallbacks != null -> {
+                        item("meeting-recording-start", contentType = "recording-start") {
+                            MeetingsSourceCard(
+                                recordingOn = recordingOn,
+                                state = meetingsState,
+                                callbacks = meetingsCallbacks,
+                                onStartLocalRecording = { onStartLocalRecording?.invoke() ?: callbacks.onStart },
                             )
                         }
                     }
@@ -331,7 +355,7 @@ private fun LiveMeetingRecordingCard(
                 )
                 if (state.bookmarkCount > 0) {
                     JTag(
-                        text = stringResource(R.string.knowledge_ui_record_bookmarks_count, state.bookmarkCount),
+                        text = pluralStringResource(R.plurals.knowledge_ui_record_bookmarks_count, state.bookmarkCount, state.bookmarkCount),
                     )
                 }
             }
@@ -582,7 +606,7 @@ private fun PendingLocalRecordingRow(
             append(stringResource(R.string.knowledge_ui_record_recovered_note))
         } else {
             append(" · ")
-            append(stringResource(R.string.knowledge_ui_record_sync_waiting, record.finalizedSegments.size))
+            append(pluralStringResource(R.plurals.knowledge_ui_record_sync_waiting, record.finalizedSegments.size, record.finalizedSegments.size))
         }
     }
     JRow(modifier = Modifier.testTag("local-recording-row-${record.id}")) {
@@ -646,12 +670,13 @@ private fun syncStatusLabel(state: MeetingRecordingUiState): String = when (stat
         maxOf(state.finalizedSegmentCount, 1),
     )
     RecordingSyncStatus.Synced -> if (state.uploadedSegmentCount > 0) {
-        stringResource(R.string.knowledge_ui_record_sync_uploaded, state.uploadedSegmentCount)
+        pluralStringResource(R.plurals.knowledge_ui_record_sync_uploaded, state.uploadedSegmentCount, state.uploadedSegmentCount)
     } else {
         stringResource(R.string.knowledge_ui_record_live_status)
     }
-    RecordingSyncStatus.WaitingRetry -> stringResource(
-        R.string.knowledge_ui_record_sync_waiting,
+    RecordingSyncStatus.WaitingRetry -> pluralStringResource(
+        R.plurals.knowledge_ui_record_sync_waiting,
+        state.finalizedSegmentCount,
         state.finalizedSegmentCount,
     )
     RecordingSyncStatus.HubTranscriptionUnavailable -> stringResource(R.string.knowledge_ui_record_sync_hub_unavailable)

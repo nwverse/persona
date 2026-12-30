@@ -1,212 +1,35 @@
+//go:build !hub_shard || hub_push
+
 package hub
 
 import (
 	"context"
-	"crypto/ecdsa"
-	"crypto/elliptic"
-	"crypto/rand"
 	"encoding/json"
-	"errors"
 	"net/http"
 	"net/http/httptest"
-	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/apns"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connectorwire"
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// gradingStore is the in-memory settings store plus the device-table methods newPusher and setPrefs touch, and the
-// delivered-push table (pushSentStore) kept as a slice with the same rules as internal/db/push_sent.go.
-type gradingStore struct {
-	settingsStore
-	sentMu   sync.Mutex
-	sentRows []db.PushSent
-	// sentAdds counts AddPushSent calls and sentAddBytes the JSON size of the rows they carried: what one push writes.
-	sentAdds     int
-	sentAddBytes int
-	// landThenFail makes that many AddPushSent calls keep their rows and still return an error, as a write the
-	// database committed reports a timeout or a dropped connection.
-	landThenFail int
-}
-
-func newGradingStore() *gradingStore {
-	return &gradingStore{settingsStore: settingsStore{vals: map[string][]byte{}}}
-}
-
-func (s *gradingStore) AddPushSent(_ context.Context, entries []db.PushSent) error {
-	b, err := json.Marshal(entries)
-	if err != nil {
-		return err
-	}
-	s.sentMu.Lock()
-	defer s.sentMu.Unlock()
-	s.addRowsLocked(entries)
-	s.sentAdds++
-	s.sentAddBytes += len(b)
-	if s.landThenFail > 0 {
-		s.landThenFail--
-		return errors.New("timeout after commit")
-	}
-	return nil
-}
-
-// addRowsLocked appends the entries whose ID is not there yet, as the table's UNIQUE push_id with ON CONFLICT DO
-// NOTHING does, and returns how many it added. sentMu is held.
-func (s *gradingStore) addRowsLocked(entries []db.PushSent) int {
-	have := map[string]bool{}
-	for _, e := range s.sentRows {
-		have[e.ID] = true
-	}
-	added := 0
-	for _, e := range entries {
-		if e.ID == "" {
-			panic("push sent entry without an id")
-		}
-		if !have[e.ID] {
-			have[e.ID] = true
-			s.sentRows = append(s.sentRows, e)
-			added++
-		}
-	}
-	return added
-}
-
-func (s *gradingStore) UpdatePushSentOutcome(_ context.Context, out db.PushSentOutcome) error {
-	if out.PushID == "" {
-		return errors.New("push sent outcome has no push id")
-	}
-	s.sentMu.Lock()
-	defer s.sentMu.Unlock()
-	for i := range s.sentRows {
-		if s.sentRows[i].ID == out.PushID {
-			s.sentRows[i].Outcome = out.Outcome
-			s.sentRows[i].AcceptedCount = out.AcceptedCount
-			s.sentRows[i].RefusedCount = out.RefusedCount
-			s.sentRows[i].UnknownCount = out.UnknownCount
-			s.sentRows[i].LastErrorSummary = out.LastErrorSummary
-			break
-		}
-	}
-	return nil
-}
-
-func (s *gradingStore) PushSentAfter(_ context.Context, after time.Time, limit int) ([]db.PushSent, error) {
-	s.sentMu.Lock()
-	defer s.sentMu.Unlock()
-	out := []db.PushSent{}
-	for i := len(s.sentRows) - 1; i >= 0 && len(out) < limit; i-- {
-		if s.sentRows[i].At.After(after) {
-			out = append(out, s.sentRows[i])
-		}
-	}
-	slices.Reverse(out)
-	return out, nil
-}
-
-func (s *gradingStore) PrunePushSent(_ context.Context, before time.Time, keep int) (int64, error) {
-	s.sentMu.Lock()
-	defer s.sentMu.Unlock()
-	first := max(len(s.sentRows)-keep, 0)
-	kept := []db.PushSent{}
-	for i, e := range s.sentRows {
-		if i >= first && e.At.After(before) {
-			kept = append(kept, e)
-		}
-	}
-	gone := len(s.sentRows) - len(kept)
-	s.sentRows = kept
-	return int64(gone), nil
-}
-
-func (s *gradingStore) AdoptPushSentSetting(_ context.Context, key string, after time.Time, keep int) (int, bool, error) {
-	s.mu.Lock()
-	raw, ok := s.vals[key] // left where it is, like the database's row
-	s.mu.Unlock()
-	var entries []db.PushSent
-	if ok {
-		if err := json.Unmarshal(raw, &entries); err != nil {
-			return 0, false, err
-		}
-	}
-	s.sentMu.Lock()
-	defer s.sentMu.Unlock()
-	missing, behind := db.MergePushSentSetting(entries, s.sentRows, after, keep)
-	return s.addRowsLocked(missing), behind, nil
-}
-
-// sentTable is a copy of the delivered-push rows.
-func (s *gradingStore) sentTable() []db.PushSent {
-	s.sentMu.Lock()
-	defer s.sentMu.Unlock()
-	return slices.Clone(s.sentRows)
-}
-
-func (s *gradingStore) ReconcilePushDevices(context.Context, time.Time, time.Duration) (ret []db.PushDeviceRetirement, err error) {
-	return nil, nil
-}
-func (s *gradingStore) Devices(context.Context) ([]db.Device, error)  { return nil, nil }
-func (s *gradingStore) UpsertDevice(context.Context, db.Device) error { return nil }
-func (s *gradingStore) DeleteDeviceIfCurrent(context.Context, db.Device) (bool, error) {
-	return true, nil
-}
-func (s *gradingStore) SetDevicePrefs(context.Context, string, string, json.RawMessage) error {
-	return nil
-}
-
 // The device-focused test stores embed the Store interface without implementing its settings methods; newPusher now
-// reads the ln-mode state at startup, so give them no-op settings rows (they never test settings).
+// reads the grading settings at startup, so give them no-op settings rows (they never test settings).
 func (s *forgetStore) Setting(context.Context, string, any) (bool, error) { return false, nil }
 func (s *forgetStore) PutSetting(context.Context, string, any) error      { return nil }
-func (s *deviceRows) Setting(context.Context, string, any) (bool, error)  { return false, nil }
-func (s *deviceRows) PutSetting(context.Context, string, any) error       { return nil }
+
 func (s *stuckPrefsStore) Setting(context.Context, string, any) (bool, error) {
 	return false, nil
 }
 func (s *stuckPrefsStore) PutSetting(context.Context, string, any) error { return nil }
 
-// gradingHub is a pusher with one directly-pushed device and an in-memory settings store, so the ln mode switch and the
-// held-push list persist like hub_settings. The pusher is built with no store (device registration needs no
-// database in tests); the settings store is attached before the ln-mode state loads.
-func gradingHub(t *testing.T) (*Hub, *fakeAPNs) {
-	t.Helper()
-	f := &fakeAPNs{gone: map[string]bool{}}
-	srv := httptest.NewServer(f)
-	t.Cleanup(srv.Close)
-	store := newGradingStore()
-	p := newPusher(t.TempDir(), nil, t.Logf)
-	t.Cleanup(p.sends.Wait) // before srv.Close (cleanups run last first): a post still on its way logs to this test
-	p.store = store
-	key, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	p.direct = apns.NewWithKey(apnsConfig{KeyID: "K", TeamID: "T", Topic: "app.example"}, key)
-	p.direct.Base = srv.URL
-	p.register(Device{DeviceID: "phone", Name: "phone", APNSToken: "tok-phone", Topic: "app.example"})
-	if err := p.setPrefs("phone", NotifyPrefs{Input: true, Done: DoneAlways}); err != nil {
-		t.Fatal(err)
-	}
-	h := &Hub{push: p}
-	h.push.quiesce = &h.quiesce
-	setGradingClock(h, time.Date(2026, 11, 14, 10, 0, 0, 0, time.UTC))
-	return h, f
-}
-
-// setGradingClock points the pusher's clock at a fixed time behind an atomic: the background refresh reads it while the
-// test moves it.
-func setGradingClock(h *Hub, at time.Time) {
-	var clock atomic.Int64
-	clock.Store(at.UnixNano())
-	h.push.now = func() time.Time { return time.Unix(0, clock.Load()).UTC() }
-	gradingClocks.Store(h.push, &clock)
-}
-
-var gradingClocks sync.Map // *Pusher → *atomic.Int64
+// *Pusher → *atomic.Int64
 
 // restartPusher is h's hub started again on store at h's moment: a new Pusher that reads h's clock and gets the store
 // only then, so its startup load (the grading switch, the held pushes, the delivered pushes) runs on the fixture's
@@ -220,30 +43,6 @@ func restartPusher(t *testing.T, h *Hub, store Store) *Pusher {
 	p.store = store
 	p.loadPushGradingState()
 	return p
-}
-
-// moveGradingClock sets the clock setGradingClock made.
-func moveGradingClock(h *Hub, at time.Time) {
-	c, _ := gradingClocks.Load(h.push)
-	c.(*atomic.Int64).Store(at.UnixNano())
-}
-
-// gradingAttempts counts APNs alert attempts (Live Activity pushes use a different type).
-func gradingAttempts(h *Hub) *int {
-	n := 0
-	h.push.traffic = func(key trafficKey, _ int64, _ time.Duration) {
-		if key.route == "apns" && key.action == "attempt" {
-			n++
-		}
-	}
-	return &n
-}
-
-func gradingNotification(level, key, title string) assistantwire.Notification {
-	return assistantwire.Notification{
-		ID: "ntf_" + randomHex(8), Kind: assistantwire.NotifyPush, Subtitle: "Persona",
-		Title: title, Body: "body of " + title, Level: level, RelatedKey: key,
-	}
 }
 
 // The briefing's notify_user and its finished push (NotifyDone, no level) pass grading; other pushes are held as before.
@@ -286,30 +85,6 @@ func TestPushGradingScheduledBriefingDelivery(t *testing.T) {
 			}
 		})
 	}
-}
-
-// disablePushGradingForTest explicitly turns push grading off for unit tests that exercise
-// non-graded push delivery (e.g. NotifyDone, P1 health reminders, or default-level POST /api/v1/notify)
-// on hubs with or without a backing store.
-func disablePushGradingForTest(t *testing.T, p *Pusher) {
-	t.Helper()
-	if p == nil {
-		return
-	}
-	if p.store != nil {
-		if err := p.setPushGrading(context.Background(), false); err != nil {
-			t.Fatal(err)
-		}
-		return
-	}
-	v := false
-	p.gradingMu.Lock()
-	p.gradingCached = &v
-	p.gradingExplicit = true
-	p.gradingCachedAt = p.now()
-	p.gradingVersion++
-	p.gradingMu.Unlock()
-	p.effectiveCache().invalidate()
 }
 
 // With the switch off every push goes out, whatever level it carries: existing behavior is unchanged.
@@ -432,26 +207,6 @@ func TestPushGradingP1HeldAndMergedWithinMinute(t *testing.T) {
 	}
 	if len(view[0].Also) != 2 || view[0].Reason != interceptReasonP1 {
 		t.Fatalf("merged entry = %+v, want the first card plus two also titles", view[0])
-	}
-}
-
-// A push without an explicit level is derived from its kind: cards and decisions P0, finished turns P2, other
-// assistant alerts P1.
-func TestPushGradingLevelDerivedFromKind(t *testing.T) {
-	cases := map[string]string{
-		assistantwire.NotifyInput:  assistantwire.LevelP0,
-		assistantwire.NotifyDecide: assistantwire.LevelP0,
-		assistantwire.NotifyReply:  assistantwire.LevelP0,
-		assistantwire.NotifyDone:   assistantwire.LevelP2,
-		assistantwire.NotifyPush:   assistantwire.LevelP1,
-	}
-	for kind, want := range cases {
-		if got := levelFor(kind, ""); got != want {
-			t.Errorf("levelFor(%q) = %q, want %q", kind, got, want)
-		}
-		if got := levelFor(kind, assistantwire.LevelP0); got != assistantwire.LevelP0 {
-			t.Errorf("an explicit level was overridden for kind %q: %q", kind, got)
-		}
 	}
 }
 
@@ -668,27 +423,6 @@ func TestPushGradingDedupIsAtomic(t *testing.T) {
 	}
 }
 
-// Review fix: a background refresh that read the old value before a PUT does not undo the PUT.
-func TestPushGradingStaleRefreshDoesNotUndoSet(t *testing.T) {
-	h, _ := gradingHub(t)
-	p := h.push
-	p.gradingMu.Lock()
-	started := p.gradingVersion // a refresh starts and reads "off"
-	p.gradingRefreshing = true
-	p.gradingMu.Unlock()
-	if err := p.setPushGrading(context.Background(), true); err != nil {
-		t.Fatal(err)
-	}
-	st := p.store.(*gradingStore)
-	st.mu.Lock()
-	st.vals[gradingSwitchSettingKey] = []byte("false") // what the slow read saw
-	st.mu.Unlock()
-	p.refreshPushGrading(started)
-	if !p.pushGradingOn() {
-		t.Fatal("a stale refresh turned the switch back off")
-	}
-}
-
 func TestSourceSyncP1HeldAndCriticalP0PassesNotifyRequest(t *testing.T) {
 	h, apns := gradingHub(t)
 	if err := h.push.setPushGrading(t.Context(), true); err != nil {
@@ -715,10 +449,8 @@ func TestSourceSyncP1HeldAndCriticalP0PassesNotifyRequest(t *testing.T) {
 	apns.calls(t, 1)
 }
 
-// Push grading defaults to ON when hub.ln_mode is absent in hub_settings, while explicit saved
-// true/false rows are preserved without rewriting stored values. GET /api/v1/push/ln-mode,
-// GET /api/v1/push/grading, wsHello.PushGrading, Hello.QuietPush, effectiveGradingFor, snapshots,
-// and attention-mode restoration all stay consistent.
+// The owner switch, both routes, both hellos and delivery must agree even
+// when a rollback mirror is missing, stale or present on its own.
 func TestPushGradingDefaultEnabledAndExplicitPreserved(t *testing.T) {
 	ctx := context.Background()
 
@@ -740,95 +472,74 @@ func TestPushGradingDefaultEnabledAndExplicitPreserved(t *testing.T) {
 		return out.Enabled
 	}
 
-	// 1. No hub.ln_mode row -> default ON (and must not fabricate a hub.ln_mode row).
-	t.Run("no row defaults to on", func(t *testing.T) {
-		store := newGradingStore()
-		p := newPusher(t.TempDir(), store, t.Logf)
-		h := &Hub{push: p}
-		h.push.quiesce = &h.quiesce
-
-		if !p.pushGradingOn() {
-			t.Fatal("pushGradingOn() = false with absent hub.ln_mode row, want true")
-		}
-		for _, path := range []string{"/api/v1/push/ln-mode", "/api/v1/push/grading"} {
-			if got := getRoute(t, h, path); !got {
-				t.Fatalf("GET %s = %v with absent hub.ln_mode row, want true", path, got)
+	for _, tc := range []struct {
+		name, base, mirror string
+		on, explicit       bool
+	}{
+		{"untouched", "", "", true, false},
+		{"mirror alone", "", "false", true, false},
+		{"version only", `{"version":1}`, "", true, false},
+		{"omitted", `{"version":1}`, "false", true, false},
+		{"null", `{"version":1,"enabled":null}`, "false", true, false},
+		{"off", `{"version":1,"enabled":false}`, "true", false, true},
+		{"on", `{"version":1,"enabled":true}`, "false", true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := newGradingStore()
+			for key, raw := range map[string]string{pushGradingBaseSettingKey: tc.base, gradingSwitchMirrorKey: tc.mirror} {
+				if raw != "" {
+					store.vals[key] = []byte(raw)
+				}
 			}
-		}
-		if !h.hello().PushGrading {
-			t.Fatal("wsHello.PushGrading = false with absent hub.ln_mode row, want true")
-		}
-		if hello, _ := (assistantLink{h}).Hello(ctx); !hello.QuietPush || hello.PushGradingCards == nil {
-			t.Fatalf("manager Hello = {QuietPush:%v Cards:%+v}, want true with default cards", hello.QuietPush, hello.PushGradingCards)
-		}
-		cfg, baseCfg := p.effectiveGradingFor(ctx, assistantwire.AssistantID)
-		if !cfg.Enabled || cfg.By["enabled"] != "default" || !baseCfg.Enabled || baseCfg.By["enabled"] != "default" {
-			t.Fatalf("effectiveGradingFor absent row = cfg(%+v) base(%+v), want Enabled=true By=default", cfg, baseCfg)
-		}
-		if def := resolvePushGrading(nil, nil, ""); !def.Enabled || def.By["enabled"] != "default" {
-			t.Fatalf("resolvePushGrading(nil,nil) = %+v, want Enabled=true By=default", def)
-		}
-		// Must not write hub.ln_mode merely by reading the default.
-		store.mu.Lock()
-		_, wrote := store.vals[gradingSwitchSettingKey]
-		store.mu.Unlock()
-		if wrote {
-			t.Fatal("reading default push grading fabricated a hub.ln_mode row")
-		}
-	})
+			p := newPusher(t.TempDir(), store, t.Logf)
+			h := &Hub{push: p}
+			p.quiesce = &h.quiesce
+			if on, explicit := p.pushGradingState(); on != tc.on || explicit != tc.explicit {
+				t.Fatalf("switch = (%v, %v), want (%v, %v)", on, explicit, tc.on, tc.explicit)
+			}
+			for _, path := range []string{"/api/v1/push/ln-mode", "/api/v1/push/grading"} {
+				if got := getRoute(t, h, path); got != tc.on {
+					t.Fatalf("GET %s = %v, want %v", path, got, tc.on)
+				}
+			}
+			if h.hello().PushGrading != tc.on {
+				t.Fatal("client hello disagrees with the switch")
+			}
+			if hello, _ := (assistantLink{h}).Hello(ctx); hello.QuietPush != tc.on || (hello.PushGradingCards != nil) != tc.on {
+				t.Fatalf("manager Hello = {QuietPush:%v Cards:%+v}, want grading %v", hello.QuietPush, hello.PushGradingCards, tc.on)
+			}
+			source := "default"
+			if tc.explicit {
+				source = "base"
+			}
+			// A good snapshot must stand on its own, even if the switch cache is stale.
+			sw, _ := p.gradingRuntimes()
+			sw.Override(!tc.on, true)
+			cfg, base := p.effectiveGradingFor(ctx, assistantwire.AssistantID)
+			if cfg.Enabled != tc.on || base.Enabled != tc.on || cfg.By["enabled"] != source || base.By["enabled"] != source {
+				t.Fatalf("effective = %+v, base = %+v, want enabled %v by %s", cfg, base, tc.on, source)
+			}
+			preview, err := p.previewPushGrading(ctx, pushPolicy{level: assistantwire.LevelP1}, nil, false)
+			if err != nil || preview.OwnerEnabled != tc.on || preview.EffectiveGrading != tc.on || preview.Allow == tc.on {
+				t.Fatalf("preview = %+v, err=%v, want grading %v", preview, err, tc.on)
+			}
+			sw.Refresh()
+			if on, explicit := sw.State(); on != tc.on || explicit != tc.explicit {
+				t.Fatalf("refreshed switch = (%v, %v), want (%v, %v)", on, explicit, tc.on, tc.explicit)
+			}
+			store.mu.Lock()
+			defer store.mu.Unlock()
+			if string(store.vals[pushGradingBaseSettingKey]) != tc.base || string(store.vals[gradingSwitchMirrorKey]) != tc.mirror {
+				t.Fatal("reading grading settings changed the base or rollback mirror")
+			}
+		})
+	}
 
-	// 2. Explicit false row -> stays OFF across startup/restart and overrides extension layers.
-	t.Run("explicit false stays off", func(t *testing.T) {
-		store := newGradingStore()
-		if err := store.PutSetting(ctx, gradingSwitchSettingKey, false); err != nil {
-			t.Fatal(err)
-		}
-		p := newPusher(t.TempDir(), store, t.Logf)
-		h := &Hub{push: p}
-		h.push.quiesce = &h.quiesce
+	if def := resolvePushGrading(nil, nil, ""); !def.Enabled || def.By["enabled"] != "default" {
+		t.Fatalf("resolvePushGrading(nil,nil) = %+v, want Enabled=true By=default", def)
+	}
 
-		if p.pushGradingOn() {
-			t.Fatal("pushGradingOn() = true with explicit hub.ln_mode=false, want false")
-		}
-		if got := getRoute(t, h, "/api/v1/push/ln-mode"); got {
-			t.Fatal("GET /api/v1/push/ln-mode = true with explicit false, want false")
-		}
-		if h.hello().PushGrading {
-			t.Fatal("wsHello.PushGrading = true with explicit false, want false")
-		}
-		if hello, _ := (assistantLink{h}).Hello(ctx); hello.QuietPush || hello.PushGradingCards != nil {
-			t.Fatalf("manager Hello with explicit false = {QuietPush:%v Cards:%+v}, want false nil", hello.QuietPush, hello.PushGradingCards)
-		}
-		cfg, baseCfg := p.effectiveGradingFor(ctx, assistantwire.AssistantID)
-		if cfg.Enabled || cfg.By["enabled"] != "base" || baseCfg.Enabled || baseCfg.By["enabled"] != "base" {
-			t.Fatalf("effectiveGradingFor explicit false = cfg(%+v) base(%+v), want Enabled=false By=base", cfg, baseCfg)
-		}
-	})
-
-	// 3. Explicit true row -> stays ON with base attribution.
-	t.Run("explicit true stays on", func(t *testing.T) {
-		store := newGradingStore()
-		if err := store.PutSetting(ctx, gradingSwitchSettingKey, true); err != nil {
-			t.Fatal(err)
-		}
-		p := newPusher(t.TempDir(), store, t.Logf)
-		h := &Hub{push: p}
-		h.push.quiesce = &h.quiesce
-
-		if !p.pushGradingOn() {
-			t.Fatal("pushGradingOn() = false with explicit hub.ln_mode=true, want true")
-		}
-		if got := getRoute(t, h, "/api/v1/push/ln-mode"); !got {
-			t.Fatal("GET /api/v1/push/ln-mode = false with explicit true, want true")
-		}
-		cfg, _ := p.effectiveGradingFor(ctx, assistantwire.AssistantID)
-		if !cfg.Enabled || cfg.By["enabled"] != "base" {
-			t.Fatalf("effectiveGradingFor explicit true = %+v, want Enabled=true By=base", cfg)
-		}
-	})
-
-	// 4. Attention mode ending with absent hub.ln_mode keeps default ON without mutating hub_settings.
-	t.Run("attention mode end keeps default on without writing hub.ln_mode", func(t *testing.T) {
+	t.Run("attention mode end keeps the default implicit", func(t *testing.T) {
 		h, _ := gradingHub(t)
 		attempts := gradingAttempts(h)
 		setAttention(h, assistantwire.AttentionImmersive, 10*time.Minute, nil)
@@ -847,10 +558,62 @@ func TestPushGradingDefaultEnabledAndExplicitPreserved(t *testing.T) {
 		}
 		st := h.push.store.(*gradingStore)
 		st.mu.Lock()
-		_, wrote := st.vals[gradingSwitchSettingKey]
+		_, base := st.vals[pushGradingBaseSettingKey]
+		_, mirror := st.vals[gradingSwitchMirrorKey]
 		st.mu.Unlock()
-		if wrote {
-			t.Fatal("attention mode wrote hub.ln_mode")
+		if base || mirror {
+			t.Fatal("attention mode wrote a grading setting")
 		}
 	})
+}
+
+// A P1 card is held while grading is on but still delivered while grading is off; P0 cards always interrupt.
+func TestCardPushLevelHonoursGradingSwitch(t *testing.T) {
+	for _, gradingOn := range []bool{false, true} {
+		t.Run(map[bool]string{false: "off", true: "on"}[gradingOn], func(t *testing.T) {
+			h, _ := gradingHub(t)
+			if err := h.push.setPushGrading(context.Background(), gradingOn); err != nil {
+				t.Fatal(err)
+			}
+			attempts := gradingAttempts(h)
+			card := func(id string) proto.Interaction {
+				return proto.Interaction{ID: id, MachineID: "m1", SessionID: "s1", Kind: proto.IxQuestion,
+					Questions: []proto.Question{{Question: "Continue?"}}}
+			}
+			h.notifyInteractionAt("", card("ix_p1"), "box", false, assistantwire.LevelP1, "")
+			wantP1 := 1
+			if gradingOn {
+				wantP1 = 0
+			}
+			if *attempts != wantP1 {
+				t.Fatalf("P1 alert attempts = %d, want %d", *attempts, wantP1)
+			}
+			h.notifyInteractionAt("", card("ix_p0"), "box", false, assistantwire.LevelP0, "")
+			if *attempts != wantP1+1 {
+				t.Fatalf("P0 alert attempts = %d, want %d", *attempts, wantP1+1)
+			}
+			held := h.push.heldPushesView("", 0)
+			if gradingOn {
+				if len(held) != 1 || held[0].RelatedKey != "ix:ix_p1" || held[0].Reason != interceptReasonP1 {
+					t.Fatalf("held pushes = %+v, want P1 only", held)
+				}
+			} else if len(held) != 0 {
+				t.Fatalf("grading off held pushes = %+v", held)
+			}
+		})
+	}
+}
+
+// parseGradingTestConfig parses and validates a push-grading config for the hub-root integration
+// tests. The pure parse/merge/serialization cases live in hub/pushburst/grading_config_test.go.
+func parseGradingTestConfig(t *testing.T, raw string, extension bool) pushGradingConfig {
+	t.Helper()
+	cfg, err := parsePushGradingConfig([]byte(raw))
+	if err != nil {
+		t.Fatalf("parse config: %v", err)
+	}
+	if err := cfg.Validate(extension); err != nil {
+		t.Fatalf("validate config: %v", err)
+	}
+	return cfg
 }

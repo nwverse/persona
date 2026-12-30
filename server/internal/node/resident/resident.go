@@ -29,8 +29,9 @@ import (
 	"path/filepath"
 	"sync/atomic"
 
-	"github.com/nwverse/persona/server/internal/hooks"
-	"github.com/nwverse/persona/server/internal/sessionexec"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexask"
+	"github.com/nwverse/persona/server/internal/node/hooks"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 )
 
 // Resident is the process-long kernel aggregate. Its fields are unexported: the
@@ -52,6 +53,9 @@ type Resident struct {
 	// one explicitly for the shared kernel.
 	activeAsks hooks.ActiveAsks
 
+	// keptAnswers has the approvals of owners that Codex has not confirmed yet, across Node generations.
+	keptAnswers codexask.KeptAnswers
+
 	// metricsEpoch issues a process-monotonic connection epoch for node metrics samples.
 	metricsEpoch atomic.Uint64
 
@@ -60,6 +64,9 @@ type Resident struct {
 
 	// managerEpochs fences incoming non-read-only RPCs from stale manager epochs across reconnects.
 	managerEpochs *ManagerEpochFence
+
+	// handoverHold buffers outbound node events and marks planned manager handover disconnects.
+	handoverHold *HandoverHold
 }
 
 // New builds the kernel with its process-long execution directory. The
@@ -77,6 +84,7 @@ func New(permOccurrencesPath string) *Resident {
 		approvals:     NewPermLedgerWithOccurrences(permOccurrencesPath),
 		stateDirty:    NewStateDirty(),
 		managerEpochs: NewManagerEpochFence(managerEpochsPath),
+		handoverHold:  NewHandoverHold(),
 	}
 }
 
@@ -108,6 +116,14 @@ func (r *Resident) ActiveAsks() *hooks.ActiveAsks {
 	return &r.activeAsks
 }
 
+// KeptAnswers returns the process-long answers that Codex has not confirmed yet; an empty table for a nil kernel.
+func (r *Resident) KeptAnswers() *codexask.KeptAnswers {
+	if r == nil {
+		return &codexask.KeptAnswers{}
+	}
+	return &r.keptAnswers
+}
+
 // NextMetricsEpoch advances and returns the process-monotonic connection epoch for metrics samples.
 func (r *Resident) NextMetricsEpoch() uint64 {
 	if r == nil {
@@ -130,4 +146,12 @@ func (r *Resident) ManagerEpochs() *ManagerEpochFence {
 		return nil
 	}
 	return r.managerEpochs
+}
+
+// HandoverHold returns the process-long manager handover hold controller, or nil on a standalone/nil kernel.
+func (r *Resident) HandoverHold() *HandoverHold {
+	if r == nil {
+		return nil
+	}
+	return r.handoverHold
 }

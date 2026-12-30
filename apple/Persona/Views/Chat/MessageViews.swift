@@ -26,6 +26,7 @@ extension MarkdownUI.Theme {
                 // (`runFonts`); its ink is `InlineCodeInk`'s. A thin space where it meets a CJK letter (`InlineCodeGap`).
                 FontFamilyVariant(.monospaced)
                 FontSize(.em(ReplyMetrics.inlineCode))
+                MarkdownTracking(points: 0) // monospace keeps neutral tracking, not the prose negative tracking
                 InlineCodeInk()
             }
             .strong { FontWeight(.semibold) }
@@ -63,7 +64,7 @@ extension MarkdownUI.Theme {
                 ReplyQuote(config: config)
             }
             .table { config in FittedTable(config: config).oneBlockInLift() } // fits the width it gets; scrolls only when it cannot
-            .tableCell { config in FittedTableCell(config: config).runFonts().formulaBaselines() }
+            .tableCell { config in FittedTableCell(config: config).runFonts() }
     }
 }
 
@@ -113,23 +114,43 @@ extension MarkdownUI.Theme {
     /// The reply's paragraph (also `personaBilingual`'s, with a block's translation under it). Its words and headings',
     /// cells' and list items' (paragraphs too) are drawn with their inline formulas on the baseline (`formulaBaselines`).
     @MainActor static func personaParagraph(_ config: BlockConfiguration) -> some View {
-        // Words a reading surface makes tappable for lookup (#10977, `textLookupSurface`); as they were elsewhere.
-        config.label.lookUpWords(config.content).pressableLinks(config.content).runFonts().formulaBaselines().fixedSize(horizontal: false, vertical: true).relativeLineSpacing(.em(ReplyMetrics.lineSpacing))
+        let markdown = config.content.renderMarkdown()
+        // Wide screens cap plain prose at `MarkdownProse.measure`; image-bearing paragraphs opt out inside the helper.
+        return config.label
+            .inlineFormulaSizing(markdown: markdown)
+            .markdownMeasure(markdown)
+            .markdownTracking(.body)
+            .lookUpWords(config.content).pressableLinks(config.content).runFonts().formulaBaselines(config.content).fixedSize(horizontal: false, vertical: true).relativeLineSpacing(.em(ReplyMetrics.lineSpacing))
             .markdownMargin(top: 0, bottom: ReplyMetrics.paragraphBottom)
     }
 
     @MainActor static func personaHeading1(_ config: BlockConfiguration) -> some View {
-        config.label.lookUpWords(config.content).pressableLinks(config.content).runFonts().formulaBaselines().markdownMargin(top: ReplyMetrics.heading1.top, bottom: ReplyMetrics.heading1.bottom)
+        let markdown = config.content.renderMarkdown()
+        return config.label
+            .inlineFormulaSizing(markdown: markdown)
+            .markdownMeasure(markdown)
+            .markdownTracking(.title)
+            .lookUpWords(config.content).pressableLinks(config.content).runFonts().formulaBaselines(config.content).markdownMargin(top: ReplyMetrics.heading1.top, bottom: ReplyMetrics.heading1.bottom)
             .markdownTextStyle { FontWeight(.bold); FontSize(.em(ReplyMetrics.heading1.size)) }
     }
 
     @MainActor static func personaHeading2(_ config: BlockConfiguration) -> some View {
-        config.label.lookUpWords(config.content).pressableLinks(config.content).runFonts().formulaBaselines().markdownMargin(top: ReplyMetrics.heading2.top, bottom: ReplyMetrics.heading2.bottom)
+        let markdown = config.content.renderMarkdown()
+        return config.label
+            .inlineFormulaSizing(markdown: markdown)
+            .markdownMeasure(markdown)
+            .markdownTracking(.heading)
+            .lookUpWords(config.content).pressableLinks(config.content).runFonts().formulaBaselines(config.content).markdownMargin(top: ReplyMetrics.heading2.top, bottom: ReplyMetrics.heading2.bottom)
             .markdownTextStyle { FontWeight(.semibold); FontSize(.em(1)) }
     }
 
     @MainActor static func personaHeading3(_ config: BlockConfiguration) -> some View {
-        config.label.lookUpWords(config.content).pressableLinks(config.content).runFonts().formulaBaselines().markdownMargin(top: ReplyMetrics.heading3.top, bottom: ReplyMetrics.heading3.bottom)
+        let markdown = config.content.renderMarkdown()
+        return config.label
+            .inlineFormulaSizing(markdown: markdown)
+            .markdownMeasure(markdown)
+            .markdownTracking(.heading)
+            .lookUpWords(config.content).pressableLinks(config.content).runFonts().formulaBaselines(config.content).markdownMargin(top: ReplyMetrics.heading3.top, bottom: ReplyMetrics.heading3.bottom)
             .markdownTextStyle { FontWeight(.semibold); FontSize(.em(1)) }
     }
 
@@ -137,7 +158,12 @@ extension MarkdownUI.Theme {
     /// below the third level (the secondary level's size), semibold in the quieter ink, more space above than below.
     /// Its label is built as heading1–3's are: a modifier theirs gains (the style's run fonts, say) belongs here too.
     @MainActor static func minorHeading(_ config: BlockConfiguration) -> some View {
-        config.label.lookUpWords(config.content).pressableLinks(config.content).runFonts().formulaBaselines().markdownMargin(top: ReplyMetrics.heading4.top, bottom: ReplyMetrics.heading4.bottom)
+        let markdown = config.content.renderMarkdown()
+        return config.label
+            .inlineFormulaSizing(markdown: markdown)
+            .markdownMeasure(markdown)
+            .markdownTracking(.secondary)
+            .lookUpWords(config.content).pressableLinks(config.content).runFonts().formulaBaselines(config.content).markdownMargin(top: ReplyMetrics.heading4.top, bottom: ReplyMetrics.heading4.bottom)
             .markdownTextStyle {
                 FontWeight(.semibold)
                 FontSize(.em(ReplyMetrics.heading4.size))
@@ -176,7 +202,7 @@ struct MaxWidthLayout: Layout {
 /// leading gutter aligned to the single-line center or multi-line last line, keeping bubble width and height invariant.
 struct UserBubbleGutterLayout: Layout {
     /// The room a bubble leaves on its left at least; a message's pictures leave it too (`MessagePictureBlock`).
-    static let gutter: CGFloat = 48
+    static let gutter: CGFloat = 36
     var gutterMinWidth: CGFloat = UserBubbleGutterLayout.gutter
     var lastLineAnchor: CGFloat = Theme.Space.l + Theme.Space.s
 
@@ -508,7 +534,8 @@ private struct SendingClockTaskKey: Equatable {
 
 /// A message just sent from this phone, before the transcript has it: drawn like a sent bubble right away, with a
 /// quiet delayed clock while sending (hidden once the hub accepts the message), the clock and "Sends when connected"
-/// immediately while waiting for the network (Outbox.swift), and a red "Resend" immediately when it failed. A long
+/// immediately while waiting for the network (Outbox.swift), and a red "Resend" immediately when it failed, with why
+/// under the bubble for as long as it stays. A long
 /// press gives an action bar like a sent message's, with Copy, Select Text and Share (#6427): one that never went out
 /// can be copied rather than typed again. One only on this phone (failed or waiting) ends the bar in Delete / Don't
 /// Send, as its mark's menu does (#4626).
@@ -529,6 +556,14 @@ struct PendingBubble: View {
         phase: ChatSendFeedback.Phase?
     ) -> ChatSendFeedback.Phase? {
         feedbackID == messageID ? phase : nil
+    }
+
+    /// Why a failed one did not go, as its notice said (`PendingMessage.failure`); nil while it is going out or waits, and
+    /// for a failed edit, whose line has it beside its Retry.
+    nonisolated static func shownReason(_ msg: PendingMessage) -> String? {
+        guard msg.state == .failed, msg.editGroupID == nil,
+              let reason = msg.failure?.trimmingCharacters(in: .whitespacesAndNewlines), !reason.isEmpty else { return nil }
+        return reason
     }
 
     var msg: PendingMessage
@@ -643,6 +678,9 @@ struct PendingBubble: View {
                     .themedButton()
                     .accessibilityIdentifier("chat.editRetrySend")
                 }
+            } else if let reason = Self.shownReason(msg) {
+                Text(reason).font(Theme.Font.label).foregroundStyle(Theme.danger).multilineTextAlignment(.trailing).lineLimit(4)
+                    .accessibilityIdentifier("chat.sendFailure")
             }
             if cardSource != nil {
                 Text("From a card").font(Theme.Font.caption).foregroundStyle(.secondary).lineLimit(1)
@@ -1087,7 +1125,7 @@ struct AssistantText: View, Equatable {
     @Environment(\.assistantCardConversation) private var cardConversation
 
     /// In the new layout's box (not the words between an agent's steps).
-    private var boxed: Bool { layout.on && !quiet }
+    private var boxed: Bool { layout.on && !layout.reading && !quiet }
     /// Keep inline `persona-view` cards directly on the chat canvas instead of nesting them inside the prose box.
     private var splitsCardsOutOfBox: Bool {
         boxed && cardConversation != nil && !AssistantViewBlocks.parse(item.text ?? "").isEmpty
@@ -1137,7 +1175,7 @@ struct AssistantText: View, Equatable {
         // A single line break is one, as in the terminal and Claude's web chat (#2088): not a space.
         .markdownSoftBreakMode(.lineBreak)
         .lookUpFiles(d.asked)
-        .messageActionBar(id: item.id, text: item.text ?? "", isUser: false, date: item.ts, starItem: item)
+        .messageActionBar(id: item.id, text: item.text ?? "", isUser: false, date: item.ts, starItem: item, quiet: quiet)
     }
 
     /// Links in a fresh answer open instantly: their pages load in the background. Only for recent answers — every
@@ -1194,7 +1232,11 @@ struct ThinkingRow: View {
         #if DEBUG || PERF_SIGNPOST
         let _ = PerfTrace.body("ThinkingRow")
         #endif
-        if !AppStyle.current.usesBeautifulUI { plain } else if compact { chipRow } else { trace }
+        StyleAdaptiveView {
+            if compact { chipRow } else { trace }
+        } plain: {
+            plain
+        }
     }
 
     /// Persona' own: the memory mark, the first line, a chevron; opened, the text beside a rule.
@@ -1329,6 +1371,7 @@ nonisolated enum ModeChangeWords {
         default:
             let who = who(c)
             if c.applied == "restart" { return String(localized: "\(who) picked “\(to)”: the session restarts in it once this turn ends") }
+            if c.applied == "resume" { return String(localized: "\(who) saved “\(to)” for next start") }
             let from = mode(c.from, session: session)
             return from.isEmpty || from == to ? String(localized: "\(who) changed the permission mode to “\(to)”")
                 : String(localized: "\(who) changed the permission mode from “\(from)” to “\(to)”")
@@ -1345,10 +1388,7 @@ struct ModeChangeLine: View {
     var session: Session?
 
     private var rule: some View {
-        let beautiful = AppStyle.current.usesBeautifulUI
-        return Rectangle().fill(beautiful ? Theme.cardStroke : Color(uiColor: .separator))
-            .frame(height: beautiful ? Theme.Size.line : Theme.Size.hairline)
-            .frame(minWidth: Theme.Space.l, maxWidth: .infinity)
+        ThemedRule(minWidth: Theme.Space.l)
     }
 
     var body: some View {
@@ -1392,10 +1432,7 @@ struct CompactDivider: View {
     }
 
     private var rule: some View {
-        let beautiful = AppStyle.current.usesBeautifulUI
-        return Rectangle().fill(beautiful ? Theme.cardStroke : Color(uiColor: .separator))
-            .frame(height: beautiful ? Theme.Size.line : Theme.Size.hairline)
-            .frame(maxWidth: .infinity)
+        ThemedRule()
     }
 
     var body: some View {
@@ -1440,7 +1477,7 @@ struct CompactDivider: View {
                 .padding(.horizontal, Theme.Space.m)
                 .padding(.vertical, Theme.Space.s)
                 .background(Theme.Fill.well, in: .rect(cornerRadius: Theme.Radius.card, style: .continuous))
-                .onGeometryChange(for: CGFloat.self, of: { $0.frame(in: .global).maxY }) { notesBottom = $0 }
+                .onGeometryChange(for: CGFloat.self, of: { $0.frame(in: .named(MessageMenu.area)).maxY.rounded() }) { notesBottom = $0 }
             }
         }
         .contextMenu { CopyButton(text: notes.joined(separator: "\n")) }
@@ -1670,7 +1707,7 @@ struct RecapDrawer: View {
     var body: some View {
         NavigationStack {
             ScrollView {
-                VStack(alignment: .leading, spacing: Theme.Space.l) {
+                LazyVStack(alignment: .leading, spacing: Theme.Space.l) {
                     ForEach(Array(items.reversed().enumerated()), id: \.element.id) { n, item in
                         if n > 0 { Divider() }
                         VStack(alignment: .leading, spacing: Theme.Space.m) {
@@ -1678,7 +1715,7 @@ struct RecapDrawer: View {
                                 Text(Self.written(ts, latest: n == 0 && items.count > 1))
                                     .font(Theme.Font.caption).foregroundStyle(.secondary)
                             }
-                            Markdown(SingleTildeEscape.apply(Links.markdown(MathMarkdown.rewrite(CJKEmphasis.apply(InlineCodeGap.apply(ReplyImages.apply(ReplyBreaks.apply(item.text ?? ""))))))))
+                            Markdown(MarkdownContent(lines: Links.markdown(MathMarkdown.rewrite(CJKEmphasis.apply(InlineCodeGap.apply(ReplyImages.apply(ReplyBreaks.apply(item.text ?? ""))))))))
                                 .markdownTheme(.persona)
                                 .readingContent()
                                 .markdownSoftBreakMode(.lineBreak)
@@ -1735,15 +1772,241 @@ struct StreamingText: View {
 /// characters a frame. Parsing and laying out all of it each time cost a long reply 10–20 ms on the simulator: the
 /// blocks already finished are their own Markdown views that stay as they are (`StreamChunks`), and only the block
 /// being written is parsed and laid out again.
+/// Incremental tail chunker for `StreamingMarkdown`: commits finished blocks once and scans only the active tail on
+/// monotonic appends, producing results identical to `StreamChunks.split(AssistantCardText.replacingCards(text))` and
+/// `Self.mayHaveFormula(text)`.
+nonisolated struct IncrementalStreamChunks: Sendable {
+    struct Output: Equatable, Sendable {
+        var done: [String]
+        var tail: String
+        var hasFormula: Bool
+    }
+
+    private var lastText = ""
+    private var lastOutput = Output(done: [], tail: "", hasFormula: false)
+    private var committedRawPrefix = ""
+    private var committedDone: [String] = []
+    private var committedHasFormula = false
+    private var hasDoubleNewline = false
+    private var wholeDocument = false
+
+    #if DEBUG
+    private(set) var incrementalUpdates = 0
+    private(set) var fullRebuilds = 0
+    #endif
+
+    mutating func update(_ text: String) -> Output {
+        if text == lastText { return lastOutput }
+        if !committedRawPrefix.isEmpty,
+           text.utf8.count >= committedRawPrefix.utf8.count,
+           text.utf8.starts(with: committedRawPrefix.utf8),
+           let suffixStart = text.utf8.index(text.startIndex, offsetBy: committedRawPrefix.utf8.count).samePosition(in: text) {
+            if wholeDocument {
+                return computeFull(text)
+            }
+            if let out = advanceIncrementally(fullText: text, suffixStart: suffixStart) {
+                #if DEBUG
+                incrementalUpdates += 1
+                #endif
+                lastText = text
+                lastOutput = out
+                return out
+            }
+            return computeFull(text)
+        }
+        return computeFull(text)
+    }
+
+    private mutating func computeFull(_ text: String) -> Output {
+        #if DEBUG
+        fullRebuilds += 1
+        #endif
+        committedRawPrefix = ""
+        committedDone = []
+        committedHasFormula = false
+        hasDoubleNewline = false
+        wholeDocument = false
+
+        if let out = advanceIncrementally(fullText: text, suffixStart: text.startIndex) {
+            lastText = text
+            lastOutput = out
+            return out
+        }
+
+        wholeDocument = true
+        let replaced = AssistantCardText.replacingCards(text)
+        let parts = StreamChunks.split(replaced)
+        let out = Output(done: parts.done, tail: parts.tail, hasFormula: Self.mayHaveFormula(text))
+        lastText = text
+        lastOutput = out
+        return out
+    }
+
+    /// Scans only `fullText[suffixStart...]`, advancing `committedRawPrefix` across verified blank-line split boundaries.
+    /// Returns `nil` when card blocks or whole-document syntax (`[ref]: url`, HTML block) require full fallback.
+    private mutating func advanceIncrementally(fullText: String, suffixStart: String.Index) -> Output? {
+        let rawSuffix = fullText[suffixStart...]
+        // Delegate any stream containing assistant card fences to `StreamChunks.split(AssistantCardText.replacingCards(_:))`
+        // so cards whose `fallback` begins with `- `, `> `, `1. `, etc. always split identically.
+        if Self.hasCardMarker(rawSuffix) { return nil }
+
+        // Enforce the exact `StreamChunks.split` fast-return gate before committing any chunk: without a literal
+        // `\n\n` or `\r\n\r\n`, whitespace-only blank lines (e.g. `\n \n`) never split the document.
+        if !hasDoubleNewline {
+            if fullText.contains("\n\n") || fullText.contains("\r\n\r\n") {
+                hasDoubleNewline = true
+            } else {
+                return Output(done: [], tail: fullText, hasFormula: Self.mayHaveFormula(fullText))
+            }
+        }
+
+        // Split `rawSuffix` strictly on UTF-8 byte `0x0A` (`\n`), matching `String.components(separatedBy: "\n")`
+        // so CRLF (`\r\n`) never hides a newline inside a Swift grapheme cluster.
+        let utf8 = fullText.utf8
+        var lineStarts: [String.Index] = [suffixStart]
+        var lineEnds: [String.Index] = []
+        var cursor = suffixStart
+        while cursor < utf8.endIndex {
+            if utf8[cursor] == 0x0A {
+                lineEnds.append(cursor)
+                let next = utf8.index(after: cursor)
+                lineStarts.append(next)
+                cursor = next
+            } else {
+                cursor = utf8.index(after: cursor)
+            }
+        }
+        lineEnds.append(utf8.endIndex)
+        let lineCount = lineStarts.count
+
+        var fence: MarkdownFence?
+        var math = false
+        var blockStartLine = 0
+        var newCommittedLine = 0
+
+        for i in 0..<lineCount {
+            let b = Self.bareLine(in: fullText, from: lineStarts[i], to: lineEnds[i])
+            let t = b.trimmingCharacters(in: .whitespaces)
+            if let f = fence {
+                if f.isClosed(by: t) { fence = nil }
+                continue
+            }
+            if let f = MarkdownFence.opening(t) {
+                fence = f
+                continue
+            }
+            if t == "$$" { math.toggle(); continue }
+            if t == "\\[" { math = true; continue }
+            if t == "\\]" { math = false; continue }
+            if !math, Self.needsWholeDocument(b) { return nil }
+            guard !math, t.isEmpty, i > blockStartLine, i + 1 < lineCount else { continue }
+            let next = Self.bareLine(in: fullText, from: lineStarts[i + 1], to: lineEnds[i + 1])
+            guard !next.isEmpty, !Self.continues(next),
+                  !(i + 2 == lineCount && Self.mayBecomeListItem(next)) else { continue }
+
+            // `fullText[lineStarts[blockStartLine]..<lineEnds[i - 1]]` is a finalized raw block before blank line `i`.
+            let rawBlock = String(fullText[lineStarts[blockStartLine]..<lineEnds[i - 1]])
+            committedDone.append(rawBlock)
+            if !committedHasFormula {
+                committedHasFormula = Self.mayHaveFormula(rawBlock)
+            }
+            blockStartLine = i + 1
+            newCommittedLine = i + 1
+        }
+
+        if newCommittedLine > 0 {
+            let commitEnd = lineStarts[newCommittedLine]
+            committedRawPrefix.append(contentsOf: fullText[suffixStart..<commitEnd])
+            if !committedHasFormula {
+                committedHasFormula = Self.mayHaveFormula(fullText[suffixStart..<commitEnd])
+            }
+        }
+
+        let tailRaw = String(fullText[lineStarts[newCommittedLine]...])
+        let hasFormula = committedHasFormula || Self.mayHaveFormula(tailRaw)
+        return Output(done: committedDone, tail: tailRaw, hasFormula: hasFormula)
+    }
+
+    private static func hasCardMarker(_ text: Substring) -> Bool {
+        text.range(of: AssistantCardText.view, options: .caseInsensitive) != nil
+            || text.range(of: AssistantCardText.card, options: .caseInsensitive) != nil
+    }
+
+    private static func mayHaveFormula(_ text: some StringProtocol) -> Bool {
+        text.contains("$") || text.contains("\\(")
+    }
+
+    /// Slices `fullText[start..<end]` without a trailing `\r` (`0x0D`) byte, staying on scalar boundaries for CRLF.
+    private static func bareLine(in fullText: String, from start: String.Index, to end: String.Index) -> Substring {
+        let utf8 = fullText.utf8
+        if end > start {
+            let prev = utf8.index(before: end)
+            if utf8[prev] == 0x0D {
+                return fullText[start..<prev]
+            }
+        }
+        return fullText[start..<end]
+    }
+
+    private static func continues(_ line: Substring) -> Bool {
+        guard let first = line.first else { return false }
+        if first == " " || first == "\t" || first == ">" { return true }
+        let rest: Substring
+        if "-+*".contains(first) {
+            rest = line.dropFirst()
+        } else {
+            let digits = line.prefix(while: isDigit)
+            guard (1...9).contains(digits.count), let mark = line.dropFirst(digits.count).first, mark == "." || mark == ")" else { return false }
+            rest = line.dropFirst(digits.count + 1)
+        }
+        return rest.first.map { $0 == " " || $0 == "\t" } ?? true
+    }
+
+    private static func mayBecomeListItem(_ line: Substring) -> Bool {
+        if line.count == 1, let c = line.first, "-+*".contains(c) { return true }
+        let digits = line.prefix(while: isDigit)
+        guard (1...9).contains(digits.count) else { return false }
+        let rest = line.dropFirst(digits.count)
+        return rest.isEmpty || rest == "." || rest == ")"
+    }
+
+    private static func isDigit(_ c: Character) -> Bool { ("0"..."9").contains(c) }
+
+    private static let referenceDefinition = try! NSRegularExpression(pattern: #"^\[(?:\\[^\r\n]|[^\]\\\r\n])+\]:"#)
+    private static let htmlBlock = try! NSRegularExpression(pattern: #"^<(?:!--|\?|!\[CDATA\[|![A-Za-z]|/?[A-Za-z][A-Za-z0-9-]*(?:[\t />]|$))"#)
+
+    private static func needsWholeDocument(_ line: Substring) -> Bool {
+        let spaces = line.prefix { $0 == " " }.count
+        guard spaces <= 3, let c = line.dropFirst(spaces).first, c == "<" || c == "[" else { return false }
+        let s = String(line.dropFirst(spaces))
+        let pattern = c == "<" ? htmlBlock : referenceDefinition
+        return pattern.firstMatch(in: s, range: NSRange(s.startIndex..., in: s)) != nil
+    }
+
+}
+
+/// Non-observed per-view holder for `IncrementalStreamChunks` with trivial init (P3).
+@MainActor
+private final class StreamChunkCache {
+    var chunker: IncrementalStreamChunks?
+    func split(_ text: String) -> IncrementalStreamChunks.Output {
+        var current = chunker ?? IncrementalStreamChunks()
+        let out = current.update(text)
+        chunker = current
+        return out
+    }
+}
+
 private struct StreamingMarkdown: View {
     var text: String
     @Environment(\.rowMemoScope) private var memoScope
+    @State private var chunkCache = StreamChunkCache()
 
     var body: some View {
         #if DEBUG
         let _ = StreamCadence.shown = text.utf16.count
         #endif
-        let parts = StreamChunks.split(AssistantCardText.replacingCards(text))
+        let parts = chunkCache.split(text)
         VStack(alignment: .leading, spacing: 0) {
             ForEach(Array(parts.done.enumerated()), id: \.offset) { i, chunk in
                 StreamChunk(text: chunk, scope: memoScope).equatable()
@@ -1755,7 +2018,7 @@ private struct StreamingMarkdown: View {
         }
         .markdownSoftBreakMode(.lineBreak) // as the finished reply (`AssistantText`)
         .environment(\.replyStreaming, true) // its quotes fold once it is done
-        .environment(\.drawsFormulas, InlineFormula.mayBeIn(text)) // formulas on the baseline (#36057)
+        .environment(\.drawsFormulas, parts.hasFormula) // formulas on the baseline (#36057)
         .readingContent()
         .frame(maxWidth: .infinity, alignment: .leading)
     }
@@ -1856,7 +2119,7 @@ nonisolated enum StreamTail {
         memo(tail) { tail in
             var shown = StreamRepair.repair(StreamRepair.plainOpenFence(tail) { RenderedFence.kind($0) != nil })
             if StreamRepair.end(of: tail) == .text { shown += " ▍" }
-            return MarkdownContent(SingleTildeEscape.apply(Links.markdown(MathMarkdown.rewrite(CJKEmphasis.apply(InlineCodeGap.apply(ReplyImages.apply(ReplyBreaks.apply(shown))))))))
+            return MarkdownContent(lines: Links.markdown(MathMarkdown.rewrite(CJKEmphasis.apply(InlineCodeGap.apply(ReplyImages.apply(ReplyBreaks.apply(shown)))))))
         }
     }
 }
@@ -1870,9 +2133,9 @@ private struct StreamChunk: View, Equatable {
         // A finished block: its paths are written whole, so they are asked about and linked (the block still being
         // written is not: its last word may be half a path).
         let paths = MarkdownMemo.paths(text)
-        LinkedMarkdown(plain: MarkdownMemo.content(text), paths: paths, key: RowMemo.key(scope, text))
+        LinkedMarkdown(plain: MarkdownMemo.lines(text), paths: paths, key: RowMemo.key(scope, text))
             .markdownTheme(.persona)
-            .lookUpFiles(paths.paths)
+            .lookUpFiles(paths.asked)
     }
 }
 
@@ -1894,10 +2157,20 @@ nonisolated enum WebLinks {
 }
 
 
+extension MarkdownContent {
+    /// Markdown for a page that draws a line break as one (`markdownSoftBreakMode(.lineBreak)`), every chat and what reads
+    /// like one: the space behind what starts a line stays (`LineStartSpaces`).
+    nonisolated init(lines source: String) { self.init(LineStartSpaces.apply(SingleTildeEscape.apply(source))) }
+}
+
 /// Parsed Markdown per text: MarkdownUI parses (cmark) in `Markdown.init`, on every redraw of the row.
 nonisolated enum MarkdownMemo {
     private static let memo = TextMemo<MarkdownContent>(limit: 128)
     static func content(_ text: String) -> MarkdownContent { memo(text) { MarkdownContent(SingleTildeEscape.apply(Links.markdown(MathMarkdown.rewrite(CJKEmphasis.apply(InlineCodeGap.apply(ReplyImages.apply(ReplyBreaks.apply($0)))))))) } }
+
+    private static let linesMemo = TextMemo<MarkdownContent>(limit: 128)
+    /// The same for a page that draws a line break as one.
+    static func lines(_ text: String) -> MarkdownContent { linesMemo(text) { MarkdownContent(lines: Links.markdown(MathMarkdown.rewrite(CJKEmphasis.apply(InlineCodeGap.apply(ReplyImages.apply(ReplyBreaks.apply($0))))))) } }
 
     private static let pathsMemo = TextMemo<PathMarkdown>(limit: 128)
     /// Where the paths are in the same Markdown (`content`).
@@ -1906,11 +2179,14 @@ nonisolated enum MarkdownMemo {
 
 /// Markdown with the paths that are there on the conversation's machine as links (docs/apple/ios.md「File viewer」), the code
 /// spans that are a whole path too; tapping one opens it in the file viewer at its line (`PathLinkURL`, the chat's
-/// `openURL`). Until the machine answers, and outside a chat, the plain Markdown: the same words in the same place, only
-/// their color changes when the answer comes (a link is the text's size, so the row does not grow).
+/// `openURL`), a file as its name with its icon (#40074). Until the machine answers, and outside a chat, the plain
+/// Markdown; when it does while the reader is above the chat's newest end, only the words' color changes
+/// (`FilePresence.settled`).
 struct LinkedMarkdown: View {
     @Environment(AppModel.self) private var model: AppModel?
     @Environment(\.fileScope) private var scope
+    @Environment(\.chatPin) private var pin
+    @Environment(\.answerFiles) private var answerFiles
     var plain: MarkdownContent
     var paths: PathMarkdown
     /// The message's memo key: with the paths linked, the key of the linked Markdown.
@@ -1922,18 +2198,44 @@ struct LinkedMarkdown: View {
     /// reads the presence (and is drawn again when an answer comes). Also how its words are laid out to select them
     /// in place (`SelectableInLift`): a path written as code that is linked is drawn as words.
     static func linkable(_ paths: PathMarkdown, model: AppModel?, scope: FileScope?) -> [String] {
-        guard !paths.paths.isEmpty, let model, let scope else { return [] }
-        return paths.paths.filter { model.filePresence.linkable($0, in: scope) }
+        let all = paths.asked
+        guard !all.isEmpty, let model, let scope else { return [] }
+        return all.filter { model.filePresence.linkable($0, in: scope) }
+    }
+
+    /// The ones of them drawn as their names with an icon; the others are links as they were written, until that moves no
+    /// line the reader looks at (`FilePresence.settled`).
+    static func settled(_ there: [String], model: AppModel?, scope: FileScope?, pin: ChatPin?) -> Set<String> {
+        guard !there.isEmpty, let model, let scope else { return [] }
+        return Set(there.filter { model.filePresence.settled($0, in: scope, on: pin) })
+    }
+
+    private static let namesMemo = TextMemo<[String: String]>(limit: 256)
+
+    /// What each file reads as: its name, with the folders that tell it from the other paths of the answer that end alike
+    /// (`among`: those of its other parts). Whether those are there does not count, so that a name never changes when an
+    /// answer comes.
+    static func names(_ paths: PathMarkdown, among: [String]) -> [String: String] {
+        let all = PathRefs.unique(paths.nameable + among, limit: 80)
+        return all.isEmpty ? [:] : namesMemo(all.joined(separator: "\n")) { _ in PathMarkdown.names(of: all) }
     }
 
     var body: some View {
         #if DEBUG || PERF_SIGNPOST
         let _ = PerfTrace.body("LinkedMarkdown")
         #endif
-        Markdown(content)
+        let there = Self.linkable(paths, model: model, scope: scope)
+        let drawn = Self.settled(there, model: model, scope: scope, pin: pin)
+        Markdown(content(there, drawn: drawn))
+            .environment(\.fileIconFolders, drawn.isEmpty ? nil : folders(in: drawn))
+            .transformEnvironment(\.pressesLinks) { $0 = $0 || !paths.asked.isEmpty } // a long press on one shows its whole path
     }
 
-    private var content: MarkdownContent {
+    private func kind(_ path: String) -> FilePresence.Kind? { scope.flatMap { model?.filePresence.kind(path, in: $0) } }
+
+    private func folders(in drawn: Set<String>) -> Set<String> { drawn.filter { kind($0) == .dir } }
+
+    private func content(_ there: [String], drawn: Set<String>) -> MarkdownContent {
         // In a chat on the iPhone and iPad a tap on inline code copies it (#2984): its spans are links the chat's
         // `openURL` answers (`CodeCopyMarkdown`), the ones linked to a file first.
         #if os(iOS)
@@ -1942,13 +2244,16 @@ struct LinkedMarkdown: View {
         let copies = false
         #endif
         let paths = paths
-        let there = Self.linkable(paths, model: model, scope: scope)
         guard !there.isEmpty else {
-            return copies ? Self.memo(key + "\u{1}") { _ in MarkdownContent(SingleTildeEscape.apply(CodeCopyMarkdown.linked(paths.source))) } : plain
+            return copies ? Self.memo(key + "\u{1}") { _ in MarkdownContent(lines: CodeCopyMarkdown.linked(paths.source)) } : plain
         }
-        return Self.memo(key + "\u{0}" + there.joined(separator: "\n")) { _ in
-            let linked = paths.linked(plainCode: copies) { there.contains($0) }.markdown
-            return MarkdownContent(SingleTildeEscape.apply(copies ? CodeCopyMarkdown.linked(linked) : linked))
+        // A file reads as its name with its icon (#40074); a folder keeps its path. What each reads as is part of the key: the
+        // answers may change.
+        let names = Self.names(paths, among: answerFiles).filter { drawn.contains($0.key) && kind($0.key) == .file }
+        let reads = there.map { $0 + "\u{1}" + (drawn.contains($0) ? "+" : "") + (names[$0] ?? "") }
+        return Self.memo(key + "\u{0}" + reads.joined(separator: "\n")) { _ in
+            let linked = paths.linked(plainCode: copies, names: names, marks: drawn.contains, asCode: { !drawn.contains($0) }) { there.contains($0) }.markdown
+            return MarkdownContent(lines: copies ? CodeCopyMarkdown.linked(linked) : linked)
         }
     }
 }
@@ -2009,6 +2314,19 @@ nonisolated enum RowMemo {
             if it.role == "user" { _ = user(message) { _ in UserRowText(text) } }
         }
     }
+
+    /// The paths the messages of `items` ask about, the newest message's first, from what `prewarm` kept (`askAhead`).
+    static func asked(_ items: [Item], scope: String, limit: Int) -> [String] {
+        var seen: Set<String> = [], out: [String] = []
+        for it in items.reversed() where it.kind == .text && !it.isWithdrawn {
+            if Task.isCancelled || out.count >= limit { break }
+            guard let text = it.text, !text.isEmpty else { continue }
+            let key = renderKey(scope, it)
+            let paths = it.role == "user" ? user(key) { _ in UserRowText(text) }.asked : assistant(key) { _ in AssistantRowText(text) }.asked
+            for path in paths where seen.insert(path).inserted { out.append(path) }
+        }
+        return Array(out.prefix(limit))
+    }
 }
 
 extension EnvironmentValues {
@@ -2036,12 +2354,12 @@ nonisolated struct AssistantRowText {
         // closes (`CJKEmphasis`, #3863); links end where `Links` says, not at the next space; formulas as pictures.
         let source = Links.markdown(MathMarkdown.rewrite(CJKEmphasis.apply(InlineCodeGap.apply(ReplyImages.apply(ReplyBreaks.apply(text))))))
         drawsFormulas = source.contains("](\(MathMarkdown.scheme):")
-        markdown = MarkdownContent(SingleTildeEscape.apply(source))
+        markdown = MarkdownContent(lines: source)
         let paths = PathMarkdown(source)
         self.paths = paths
         let files = FilePaths.find(in: text)
         self.files = files
-        asked = PathRefs.unique(paths.paths + files, limit: 40)
+        asked = PathRefs.unique(paths.asked + files, limit: 40)
         let inline = Set(paths.paths)
         // A picture the reply draws (`ReplyImages`, #9474) is not a chip too: a path found inside its address is its.
         let pictures = ReplyImages.all(in: text).map(\.url)

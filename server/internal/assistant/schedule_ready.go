@@ -133,10 +133,10 @@ func (s *Service) noteReady(ctx context.Context, t schedule.Task) {
 	}
 	l := s.lang(ctx)
 	text := i18n.T(l, "assistant-schedule.ready_again", i18n.Args{"name": t.LabelIn(l)})
-	if s.trackPolicy(ctx, t.Space).Redact { // the main conversation does not name a task of a space that redacts either (health.go)
+	if s.trackPolicy(ctx, t.Space).Redacts() { // the main conversation does not name a task of a space that redacts either (redactedNotice)
 		text = i18n.T(l, "assistant-schedule.ready_again_unnamed")
 	}
-	if _, err := s.appendFeed(ctx, main, feedNotice, "", noticeBody{Text: text}); err != nil {
+	if _, err := s.appendFeedAt(ctx, main, feedNotice, "", noticeBody{Text: text}, time.Now()); err != nil {
 		s.logf("assistant: ready notice: %v", err)
 	}
 }

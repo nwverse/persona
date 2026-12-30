@@ -46,7 +46,6 @@ var hardcodedDirs = []string{
 	"internal/update",
 	"internal/modules/voice",
 	"internal/workspaceboard",
-	"plugins",
 }
 
 // hardcodedSkip are files in those packages that only write for a terminal or must keep the original, with why.
@@ -207,11 +206,10 @@ var terminalSources = []string{
 	"internal/hub/doctor.go",
 	"internal/hub/setup.go",
 	"internal/hub/setup_config.go",
-	"internal/hub/setup_database.go",
 	"internal/hub/setup_finish.go",
 	"internal/hub/setup_service.go",
 	"internal/hub/setup_manager.go",
-	"internal/machineops/doctor/doctor.go",
+	"internal/node/machineops/doctor/doctor.go",
 	"internal/node/preflight.go",
 	"internal/manager/join.go",
 	"internal/manager/run.go",

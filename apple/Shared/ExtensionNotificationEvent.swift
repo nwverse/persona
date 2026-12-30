@@ -1,6 +1,7 @@
 import Foundation
 import UserNotifications
 import PersonaWire
+import PersonaExtensionWire
 
 /// Takes a value-type snapshot on the delegate callback thread so the system's mutable userInfo never reaches the MainActor.
 nonisolated struct ExtensionNotificationEvent: Sendable {
@@ -24,7 +25,8 @@ nonisolated struct ExtensionNotificationEvent: Sendable {
         values = action?.input != nil ? ["text": text ?? ""] : [:]
         valid = dismissed || actionID == UNNotificationDefaultActionIdentifier
             || (action != nil && ExtensionNotificationActions.category(identifier: category, payload: payload) != nil)
-        if action != nil && payload.ui == nil { valid = false }
+        if action != nil && payload.ui == nil && action?.quick == nil { valid = false }
+        if action?.quick != nil && (action?.input != nil || payload.state?.isEmpty == false) { valid = false }
         if (text?.utf8.count ?? 0) > 16_384 || (payload.state?.utf8.count ?? 0) > 16_384 { valid = false }
     }
 

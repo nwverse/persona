@@ -1,8 +1,11 @@
+//go:build !hub_shard || hub_update
+
 package hub
 
 import (
 	"context"
 	"encoding/json"
+	"github.com/nwverse/persona/server/internal/hub/updateprogram"
 	"io"
 	"net/http"
 	"strings"
@@ -29,24 +32,25 @@ func TestUpdateCheckLoopPreservesInstall(t *testing.T) {
 					h.version = h.build.Version
 					h.build.Commit = strings.Repeat("a", 40)
 					u := h.upd
-					u.services = serviceFinder{}
-					u.target = func() (string, error) { return h.cfg.dir + "/personad", nil }
-					u.self = u.target
-					u.state, u.progress, u.errText = state, "hub", "existing update detail"
-					u.running, u.confirmed = state == "waiting_idle", state != "confirming"
-					u.busy = []busyItem{{MachineID: "box", SessionID: "session", Title: "Working"}}
-					u.lastCheck = time.Now().Add(-time.Hour)
-					u.release = &update.Published{Manifest: &update.Manifest{Version: "previous", Build: 202611021400}}
+					u.Services = serviceFinder{}
+					u.Target = func() (string, error) { return h.cfg.dir + "/personad", nil }
+					u.Self = u.Target
+					u.State, u.Progress, u.ErrText = state, "hub", "existing update detail"
+					u.Running = state == "waiting_idle"
+					u.Confirmed.Store(state != "confirming")
+					u.Busy = []busyItem{{MachineID: "box", SessionID: "session", Title: "Working"}}
+					u.LastCheck = time.Now().Add(-time.Hour)
+					u.Release = &update.Published{Manifest: &update.Manifest{Version: "previous", Build: 202611021400}}
 					if state == "confirming" {
 						m := newMachine(h, MachineConfig{ID: "box", Name: "Box"})
 						h.machines, h.byID[m.cfg.ID] = []*Machine{m}, m
 						// Keep confirmation pending across both checks while the machine is offline.
-						u.confirmIn = 2 * time.Hour
-						go u.confirm(ctx, update.Pending{Online: []string{"box"}, ToBuild: h.build.Number})
+						u.ConfirmIn = 2 * time.Hour
+						go u.Confirm(ctx, update.Pending{Online: []string{"box"}, ToBuild: h.build.Number})
 						synctest.Wait()
 					}
-					before := u.view()
-					publicBefore := publicUpdateView(before, h.userLang())
+					before := u.View()
+					publicBefore := updateprogram.PublicUpdateView(before, h.userLang())
 					app := appClient(h)
 					manifest := update.Manifest{Version: "v2-202611021700", Build: 202611021700, Commit: h.build.Commit,
 						Edition: update.ThisEdition.Marker(),
@@ -59,7 +63,7 @@ func TestUpdateCheckLoopPreservesInstall(t *testing.T) {
 						t.Fatal(err)
 					}
 					checks := make(chan time.Time, 4)
-					u.client = &http.Client{Transport: updateLoopTransport(func(r *http.Request) (*http.Response, error) {
+					u.Client = &http.Client{Transport: updateLoopTransport(func(r *http.Request) (*http.Response, error) {
 						if r.URL.Path == "/dl/android.json" { // each check first looks for the release's Android app: none here
 							return &http.Response{StatusCode: http.StatusNotFound, Header: make(http.Header), Body: io.NopCloser(strings.NewReader("")), Request: r}, nil
 						}
@@ -74,7 +78,7 @@ func TestUpdateCheckLoopPreservesInstall(t *testing.T) {
 						return &http.Response{StatusCode: status, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(string(data))), Request: r}, nil
 					})}
 					wantCheck := time.Now()
-					go u.loop(ctx)
+					go u.Loop(ctx)
 					synctest.Wait()
 					for i, wait := range []time.Duration{updateFirstCheck, updateCheckEvery} {
 						wantCheck = wantCheck.Add(wait)
@@ -93,7 +97,7 @@ func TestUpdateCheckLoopPreservesInstall(t *testing.T) {
 							t.Fatalf("unexpected extra check at %v", at)
 						default:
 						}
-						v := u.view()
+						v := u.View()
 						assertUpdateInstallView(t, v, before)
 						if v.LastCheck == nil || !v.LastCheck.Equal(time.Now()) {
 							t.Fatalf("check %d did not refresh last_check: %v", i+1, v.LastCheck)
@@ -105,7 +109,7 @@ func TestUpdateCheckLoopPreservesInstall(t *testing.T) {
 						if v.Latest == nil || v.Latest.Build != wantBuild {
 							t.Fatalf("check %d latest: %+v, want build %d", i+1, v.Latest, wantBuild)
 						}
-						if u.running != (state == "waiting_idle") || len(u.settings.History) != 0 {
+						if u.Running != (state == "waiting_idle") || len(u.Settings.History) != 0 {
 							t.Fatal("check started or recorded another install")
 						}
 						var last *updateView

@@ -30,21 +30,26 @@ import (
 const testGiB = int64(1) << 30
 
 type intTestHub struct {
-	mu           sync.Mutex
-	devices      []assistant.Device
-	sessions     map[string][]proto.Session
-	launchers    map[string][]proto.Launcher
-	starts       chan string
-	lastStart    json.RawMessage
-	statHook     func(context.Context, json.RawMessage) (json.RawMessage, error)
-	statCalls    int
-	statDuration time.Duration
-	repoOrigin   string
-	dispatchOn   bool
+	mu             sync.Mutex
+	devices        []assistant.Device
+	sessions       map[string][]proto.Session
+	launchers      map[string][]proto.Launcher
+	starts         chan string
+	lastStart      json.RawMessage
+	startCalls     []json.RawMessage
+	sessionStarts  []json.RawMessage
+	sessionStartCh chan struct{}
+	methods        []string
+	statHook       func(context.Context, json.RawMessage) (json.RawMessage, error)
+	statCalls      int
+	statDuration   time.Duration
+	repoOrigin     string
+	dispatchOn     bool
 }
 
 func newIntTestHub() *intTestHub {
 	return &intTestHub{
+		sessionStartCh: make(chan struct{}, 16),
 		devices: []assistant.Device{
 			{ID: "hub-box", Name: "Hub", Kind: "local", Home: "/home/dev", Online: true, Reachable: true, ClaudeVersion: "2.1.0"},
 			{ID: "low-disk", Name: "Low Disk", Kind: "remote", Home: "/home/dev", Online: true, Reachable: true, ClaudeVersion: "2.1.0"},
@@ -105,10 +110,21 @@ func (h *intTestHub) DeviceCall(ctx context.Context, call assistant.DeviceCall) 
 		}
 		_ = json.Unmarshal(call.Params, &req)
 		return json.Marshal(proto.RepositoryIdentity{Version: 1, IsRepo: true, Cwd: req.Cwd, Origin: h.repoOrigin})
-	case "session.create", "session.start":
+	case "session.create":
 		h.lastStart = call.Params
+		h.startCalls = append(h.startCalls, call.Params)
 		h.starts <- call.Device
-		return json.RawMessage(`{"session_id":"worker-1","ok":true}`), nil
+		return json.RawMessage(`{"session_id":"worker-1","session":{"session_id":"worker-1"},"ok":true}`), nil
+	case "session.start":
+		h.lastStart = call.Params
+		h.startCalls = append(h.startCalls, call.Params)
+		h.sessionStarts = append(h.sessionStarts, call.Params)
+		if h.sessionStartCh == nil {
+			h.sessionStartCh = make(chan struct{}, 16)
+		}
+		h.sessionStartCh <- struct{}{}
+		h.starts <- call.Device
+		return json.RawMessage(`{"session_id":"worker-1","session":{"session_id":"worker-1"},"ok":true}`), nil
 	case "fs.stat":
 		h.statCalls++
 		if h.statHook != nil {
@@ -155,6 +171,7 @@ type intTestDevices struct {
 	machines  map[string]*proto.Machine
 	samples   map[string]*proto.MetricSample
 	manifests map[string]*proto.MachineCapabilityManifest
+	extraIDs  []string
 }
 
 var _ assistant.Devices = (*intTestDevices)(nil)
@@ -199,8 +216,9 @@ func (d *intTestDevices) Has(id string) bool {
 	return ok
 }
 func (*intTestDevices) Canonical(id string) string { return id }
-func (*intTestDevices) ConnectedNodeIDs() []string {
-	return []string{"hub-box", "low-disk", "healthy-disk"}
+func (d *intTestDevices) ConnectedNodeIDs() []string {
+	ids := []string{"hub-box", "low-disk", "healthy-disk"}
+	return append(ids, d.extraIDs...)
 }
 func (*intTestDevices) ConnectedAt(string) time.Time      { return time.Time{} }
 func (*intTestDevices) Watched(string, string) bool       { return false }
@@ -287,6 +305,20 @@ func (d *intTestDevices) List() []devices.Summary {
 			out = append(out, devices.Summary{ID: m.ID, Name: m.Name, Home: "/home/dev", Online: m.Online, Reachable: m.Online})
 		}
 	}
+	for _, id := range d.extraIDs {
+		m := d.machines[id]
+		if m == nil {
+			continue
+		}
+		home := "/home/dev"
+		for _, dev := range d.hub.devices {
+			if dev.ID == id && dev.Home != "" {
+				home = dev.Home
+				break
+			}
+		}
+		out = append(out, devices.Summary{ID: m.ID, Name: m.Name, Home: home, Online: m.Online, Reachable: m.Online})
+	}
 	return out
 }
 func (d *intTestDevices) Summary(id string) (devices.Summary, bool) {
@@ -349,6 +381,12 @@ type intMemStore struct {
 	placements     []db.PlacementRow
 	planUpdated    chan db.TaskPlanRow
 	placementAdded chan struct{}
+}
+
+// This fixture stores no feed history. An unavailable feed would hide even a
+// public task from the scheduler and race its lease with immediate fallback.
+func (*intMemStore) FeedConversations(context.Context, []string, []string) (map[string][]string, error) {
+	return map[string][]string{}, nil
 }
 
 func (st *intMemStore) CreateTaskPlan(_ context.Context, p db.TaskPlanRow) error {
@@ -442,6 +480,11 @@ func (st *intMemStore) PutPlacement(_ context.Context, row db.PlacementRow) erro
 
 func newIntegrationService(t *testing.T, adm map[string]any, health ...models.LauncherHealth) (*assistant.Service, *intTestHub, *intTestDevices, *intMemStore) {
 	t.Helper()
+	return newIntegrationServiceSeeded(t, adm, nil, health...)
+}
+
+func newIntegrationServiceSeeded(t *testing.T, adm map[string]any, seed func(*intMemStore), health ...models.LauncherHealth) (*assistant.Service, *intTestHub, *intTestDevices, *intMemStore) {
+	t.Helper()
 	ctx := context.Background()
 	st := &intMemStore{
 		MemStore:       &platformtest.MemStore{},
@@ -466,6 +509,9 @@ func newIntegrationService(t *testing.T, adm map[string]any, health ...models.La
 		if err := st.PutSetting(ctx, "assistant.admission", adm); err != nil {
 			t.Fatal(err)
 		}
+	}
+	if seed != nil {
+		seed(st)
 	}
 	hub := newIntTestHub()
 	devs := newIntTestDevices(hub)
@@ -842,6 +888,114 @@ func TestDispatchStartAutoPlacementContracts(t *testing.T) {
 			}
 		case <-time.After(10 * time.Second):
 			t.Fatal("timed out waiting for hub dispatch")
+		}
+	})
+
+	t.Run("auto selects hub without require_hub", func(t *testing.T) {
+		svc, hub, devs, _ := newIntegrationService(t, nil)
+		hub.dispatchOn = true
+		devs.samples["hub-box"] = makeSample(0.2, 64, 8, 0, proto.DiskSpace{Mount: "/", Free: 400 * testGiB, Total: 500 * testGiB})
+		res := dispatchNodeResult(t, svc, "low-disk", "caller-1", `{"machine":"auto","cwd":"/home/dev/repo","prompt":"choose"}`)
+		if res.IsError {
+			t.Fatalf("auto dispatch to hub failed: %+v", res)
+		}
+		select {
+		case picked := <-hub.starts:
+			if picked != "hub-box" {
+				t.Fatalf("auto dispatch picked %q, want hub-box", picked)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatal("timed out waiting for hub auto dispatch")
+		}
+	})
+}
+
+func TestAutomaticPlacementTreatsHubAsOrdinaryCandidateAndKeepsRequireHub(t *testing.T) {
+	t.Run("overloaded non-hub workers select healthy hub", func(t *testing.T) {
+		svc, hub, devs, _ := newIntegrationService(t, map[string]any{"enabled": true})
+		devs.mu.Lock()
+		devs.samples["healthy-disk"] = makeSample(99.0, 32, 12, 1, proto.DiskSpace{Mount: "/", Free: 240 * testGiB, Total: 500 * testGiB})
+		devs.samples["low-disk"] = makeSample(99.0, 64, 16, 0, proto.DiskSpace{Mount: "/workspace", Free: 6 * testGiB, Total: 200 * testGiB})
+		devs.mu.Unlock()
+
+		res := svc.Tool(t.Context(), assistant.ToolCall{
+			MachineID: "hub-box",
+			SessionID: "main-sess",
+			Name:      "task_plan",
+			Arguments: json.RawMessage(`{"tasks":[{"title":"Hub ordinary candidate","prompt":"Run on healthy hub","cwd":"/home/dev/repo","role":"worker","readonly":true,"goal":"Use healthy hub","user_requested":true,"why":"Workers overloaded","placement_constraints":{"os":"linux"}}]}`),
+		})
+		if res.IsError {
+			t.Fatalf("task_plan failed: %+v", res)
+		}
+		select {
+		case picked := <-hub.starts:
+			if picked != "hub-box" {
+				t.Fatalf("auto placement picked %q, want hub-box", picked)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatal("timed out waiting for hub-box start")
+		}
+	})
+
+	t.Run("require_hub true still rejects non-hub and selects hub", func(t *testing.T) {
+		svc, hub, devs, _ := newIntegrationService(t, map[string]any{"enabled": true})
+		// Give healthy-disk far more free RAM so only require_hub=true keeps hub-box chosen, and put hub-box over
+		// its process limit briefly if needed. First check extension assign with an owner-visible pending task:
+		devs.mu.Lock()
+		devs.samples["healthy-disk"] = makeSample(0.1, 128, 8, 0, proto.DiskSpace{Mount: "/", Free: 500 * testGiB, Total: 1000 * testGiB})
+		devs.mu.Unlock()
+
+		// Acquire an extension lease via GET /placement/pending (owner role sees all tasks; extension role sets lease).
+		pendingRec := httptest.NewRecorder()
+		pendingReq := httptest.NewRequest(http.MethodGet, "/api/v1/assistant/placement/pending", nil)
+		pendingReq.Header.Set(assistant.RoleHeader, "extension")
+		pendingReq.Header.Set(assistant.ExtensionHeader, "sched-ext")
+		svc.ServeHTTP(pendingRec, pendingReq)
+		if pendingRec.Code != http.StatusOK {
+			t.Fatalf("pending = %d %s", pendingRec.Code, pendingRec.Body.String())
+		}
+
+		res := svc.Tool(t.Context(), assistant.ToolCall{
+			MachineID: "hub-box",
+			SessionID: "main-sess",
+			Name:      "task_plan",
+			Arguments: json.RawMessage(`{"tasks":[{"title":"Require hub","prompt":"Run only on hub","cwd":"/home/dev/repo","role":"worker","readonly":true,"goal":"Verify require_hub","user_requested":true,"why":"Needs hub","placement_constraints":{"require_hub":true}}]}`),
+		})
+		if res.IsError {
+			t.Fatalf("task_plan failed: %+v", res)
+		}
+
+		listRec := httptest.NewRecorder()
+		listReq := httptest.NewRequest(http.MethodGet, "/api/v1/assistant/placement/pending", nil)
+		svc.ServeHTTP(listRec, listReq)
+		var listed struct {
+			Tasks []assistantwire.PlacementPendingTask `json:"tasks"`
+		}
+		if err := json.Unmarshal(listRec.Body.Bytes(), &listed); err != nil || len(listed.Tasks) != 1 {
+			t.Fatalf("pending tasks = %d %s (err=%v)", listRec.Code, listRec.Body.String(), err)
+		}
+		todoID := string(listed.Tasks[0].TodoID)
+
+		badRec := httptest.NewRecorder()
+		badReq := httptest.NewRequest(http.MethodPost, "/api/v1/assistant/placement/"+todoID+"/assign", strings.NewReader(`{"machine":"healthy-disk","reason":"try non-hub","version":1}`))
+		svc.ServeHTTP(badRec, badReq)
+		if badRec.Code != http.StatusUnprocessableEntity || !strings.Contains(badRec.Body.String(), "hub_required") {
+			t.Fatalf("non-hub assign = %d %s, want 422 hub_required", badRec.Code, badRec.Body.String())
+		}
+
+		okRec := httptest.NewRecorder()
+		okReq := httptest.NewRequest(http.MethodPost, "/api/v1/assistant/placement/"+todoID+"/assign", strings.NewReader(`{"machine":"hub-box","reason":"hub required","version":1}`))
+		svc.ServeHTTP(okRec, okReq)
+		if okRec.Code != http.StatusOK {
+			t.Fatalf("hub assign = %d %s, want 200", okRec.Code, okRec.Body.String())
+		}
+		select {
+		case picked := <-hub.starts:
+			if picked != "hub-box" {
+				t.Fatalf("require_hub picked %q, want hub-box", picked)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatal("timed out waiting for require_hub start")
 		}
 	})
 }

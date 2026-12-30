@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/inboxreconcile"
 	w "github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/modapi"
@@ -55,11 +56,53 @@ func TestInboxReadToolsPromptDefinitions(t *testing.T) {
 	}
 }
 
+// Exercise the assistant root adapter as well as the component formatter so a
+// merged mail/chat row keeps the exact separator at the public tool boundary.
+func TestInboxReadToolsMergedMailContextBoundary(t *testing.T) {
+	ctx := context.Background()
+	chatContext := "chat quote\n--=_chat Content-Type: text/chat Content-Transfer-Encoding: base64 Qm9keQ=="
+	mailContext := "mail header\n--=_mail Content-Type: text/mail Content-Transfer-Encoding: base64 Qm9keQ=="
+	mail := record.InboxItem{ID: "mail:survivor", Source: "mail", Kind: record.KindMail, Title: "Notice", Mail: &record.InboxMail{},
+		MergedFrom: []assistant.InboxMergeRef{{ID: "chat:member", Source: "chat"}}, Context: mailContext + "\n\n" + chatContext,
+		StartedAt: time.Now().UTC(), UpdatedAt: time.Now().UTC(), Last: "2"}
+	chat := record.InboxItem{ID: "chat:member", Source: "chat", Kind: assistant.KindDM, Title: "Chat", Context: chatContext, MergedInto: mail.ID,
+		StartedAt: mail.StartedAt, UpdatedAt: mail.UpdatedAt, Last: "1"}
+	mailRaw, err := json.Marshal(mail)
+	if err != nil {
+		t.Fatal(err)
+	}
+	chatRaw, err := json.Marshal(chat)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := &failingReconcileStore{items: map[string][]byte{mail.ID: mailRaw, chat.ID: chatRaw}, settings: map[string][]byte{
+		"assistant": []byte(`{"machine_id":"server"}`),
+	}}
+	svc := assistant.New(assistant.Options{Hub: &inboxReadTestHub{}, Store: func() assistant.Store { return st }, Devices: mcpTestDevices{machine: "server"}, Modules: []modapi.Module{}})
+	raw, err := json.Marshal(map[string]any{"session_id": "agy-w1-p1", "assistant": false, "name": inboxreconcile.GetToolName, "args": json.RawMessage(`{"id":"mail:survivor"}`)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, handled, err := svc.NodeRequest(ctx, "server", "mcp.call", raw)
+	if err != nil || !handled {
+		t.Fatalf("mcp.call: handled=%v err=%v", handled, err)
+	}
+	res, ok := out.(proto.ToolResult)
+	if !ok || res.IsError || len(res.Content) == 0 {
+		t.Fatalf("mcp.call result: %+v", out)
+	}
+	_, body, ok := strings.Cut(res.Content[0].Text, "\nbody:\n")
+	want := "mail header\n\n" + chatContext
+	if !ok || body != want {
+		t.Fatalf("root read tool body = %q, want %q", body, want)
+	}
+}
+
 func TestInboxReadToolsEndToEndAgentAndVisibility(t *testing.T) {
 	ctx := context.Background()
 	now := time.Now().UTC().Truncate(time.Second)
 
-	visible := assistant.InboxItem{
+	visible := record.InboxItem{
 		ID:        "visible-1",
 		Source:    "github",
 		Kind:      "mention",
@@ -67,14 +110,14 @@ func TestInboxReadToolsEndToEndAgentAndVisibility(t *testing.T) {
 		Sender:    "Alice",
 		Preview:   "Please take a look at the AGY MCP fix",
 		Summary:   "PR review requested",
-		Tier:      assistant.TierAction,
+		Tier:      record.TierAction,
 		Urgent:    true,
 		Folder:    "work/reviews",
 		Recap:     "Waiting on final check",
 		UpdatedAt: now.Add(-5 * time.Minute),
 		Last:      "msg-1",
 	}
-	excludedDM := assistant.InboxItem{
+	excludedDM := record.InboxItem{
 		ID:        "excluded-dm",
 		Source:    "lark",
 		Kind:      assistant.KindDM,

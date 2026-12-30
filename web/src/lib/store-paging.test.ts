@@ -2,7 +2,7 @@ import { createElement } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { renderToStaticMarkup } from "react-dom/server";
 import { boundedCounts, useCounts } from "./sessions";
-import { applyCompleteSessions, connect, getSession, getState, rememberSessionRow, reset, upsertSession } from "./store";
+import { applyCompleteSessions, connect, getSession, getState, patchAssistant, putTodo, refreshTodos, rememberSessionRow, reset, taskSessionLookup, upsertSession } from "./store";
 import { archiveAgent, appArchiveDeps } from "./agent-archives";
 import { runtimeAgents, runtimeSessions } from "./runtime-list";
 import { isWaiting } from "./agent-groups";
@@ -76,7 +76,7 @@ const settle = () => vi.advanceTimersByTimeAsync(0);
 const settleThrottled = () => vi.advanceTimersByTimeAsync(2_100);
 function hello(features: string[]) {
   connect();
-  Socket.last.push({ type: "hello", features });
+  Socket.last.push({ type: "hello", event_stream: "s1", event_seq: 1, features });
 }
 
 function countsShown() {
@@ -184,7 +184,7 @@ describe("negotiated bounded runtime lists", () => {
     hello(["sessions_list", "sessions_lookup"]);
     await settle();
     expired = true;
-    Socket.last.push({ type: "hello", features: ["sessions_list", "sessions_lookup"], resumed: true });
+    Socket.last.push({ type: "hello", event_stream: "s1", event_seq: 2, features: ["sessions_list", "sessions_lookup"], resumed: true });
     Socket.last.push({ type: "sessions_list", revision: "new-epoch" });
     await settle();
     expect(requests.filter((r) => r.pathname === "/api/v1/sessions" && r.searchParams.has("limit") && !r.searchParams.has("since"))).toHaveLength(2);
@@ -227,6 +227,11 @@ describe("negotiated bounded runtime lists", () => {
     expect(getSession("demo", "s0")?.queued).toBeUndefined();
     expect(getSession("demo", "s0")?.queued_relayed).toBeUndefined();
     expect(getSession("demo", "s0")?.withdrawn_queued_ids).toBeUndefined();
+    // Even if a complete row carries orphan queued_unconfirmed or queued_relayed without queued, drop them.
+    upsertSession(session("s0", { waiting: undefined, title: "Orphan unconfirmed without queued", queued_unconfirmed: [0], queued_relayed: 1 }));
+    expect(getSession("demo", "s0")?.queued).toBeUndefined();
+    expect(getSession("demo", "s0")?.queued_unconfirmed).toBeUndefined();
+    expect(getSession("demo", "s0")?.queued_relayed).toBeUndefined();
   });
   it("retains a clicked filtered-row hint without treating it as complete detail", async () => {
     hello(["sessions_list", "sessions_lookup"]);
@@ -367,5 +372,215 @@ describe("archive failure rollback with negotiated lists", () => {
 
     Socket.last.push({ type: "push_grading", enabled: false });
     expect(countsShown().badge).toBe(3);
+  });
+
+  it("clears stale blocking background tasks on summary upsert while preserving daemons and queued rows (#33727)", async () => {
+    hello(["sessions_list", "sessions_lookup"]);
+    await settle();
+    upsertSession(session("s0", {
+      waiting: undefined,
+      state: "working",
+      status: "working",
+      background_working: true,
+      queued: ["Follow-up"],
+      background: [
+        { id: "bg-shell", kind: "shell", command: "make check", started_at: "2026-12-18T00:00:00Z" },
+        { id: "bg-wf", kind: "workflow", description: "Review" },
+        { id: "bg-daemon", kind: "shell", command: "dev-server", daemon: true },
+      ],
+    }));
+
+    // Summary says shell tasks ended (background_tasks_count: 0) while a workflow is still running: drop only the shell task.
+    upsertSession(session("s0", {
+      waiting: true,
+      state: "working",
+      status: "working",
+      background_working: true,
+      background_count: 1,
+      background_tasks_count: 0,
+      running_workflows: 1,
+    }));
+    expect(getSession("demo", "s0")?.background).toEqual([
+      { id: "bg-wf", kind: "workflow", description: "Review" },
+      { id: "bg-daemon", kind: "shell", command: "dev-server", daemon: true },
+    ]);
+    expect(getSession("demo", "s0")?.queued).toEqual(["Follow-up"]);
+
+    // Summary transitions to idle with zero active background tasks: drop remaining blocking entries, keep non-blocking daemons.
+    upsertSession(session("s0", {
+      waiting: false,
+      state: "idle",
+      status: "done",
+      background_tasks_count: 0,
+    }));
+    expect(getSession("demo", "s0")?.background).toEqual([
+      { id: "bg-daemon", kind: "shell", command: "dev-server", daemon: true },
+    ]);
+    expect(getSession("demo", "s0")?.background_working).toBeUndefined();
+    expect(getSession("demo", "s0")?.queued).toEqual(["Follow-up"]);
+  });
+
+  it("clears stale blocking background tasks and omitted summary scalars on assistant conversation updates (#33727)", async () => {
+    hello(["sessions_list", "sessions_lookup"]);
+    await settle();
+    const initial = session("conv-1", {
+      waiting: undefined,
+      assistant: true,
+      state: "working",
+      status: "working",
+      background_working: true,
+      background_count: 1,
+      running_workflows: 1,
+      background_tasks_count: 1,
+      workflow_progress: { task_id: "wf-1", status: "running", running: true },
+      background: [{ id: "bg-1", kind: "shell", command: "npm test", started_at: "2026-12-18T00:00:00Z" }],
+    });
+    patchAssistant({
+      configured: true,
+      machine_id: "demo",
+      conversations: [initial],
+    } as NonNullable<ReturnType<typeof getState>["assistant"]>);
+    upsertSession(initial);
+
+    // Summary delta reports idle with zero background tasks (omitting background_count/running_workflows/workflow_progress).
+    changed = [session("conv-1", {
+      assistant: true,
+      waiting: false,
+      state: "idle",
+      status: "done",
+      background_tasks_count: 0,
+    })];
+    Socket.last.push({ type: "sessions_list", revision: "r2" });
+    await settleThrottled();
+
+    const conv = getState().assistant?.conversations.find((c) => c.session_id === "conv-1");
+    expect(conv?.state).toBe("idle");
+    expect(conv?.background).toBeUndefined();
+    expect(conv?.background_working).toBeUndefined();
+    expect(conv?.background_count).toBeUndefined();
+    expect(conv?.running_workflows).toBeUndefined();
+    expect(conv?.workflow_progress).toBeUndefined();
+    expect(getSession("demo", "conv-1")?.background).toBeUndefined();
+
+    // Complete row upserted later also clears stale background fields on assistant.conversations.
+    upsertSession({ ...initial, background: [{ id: "bg-2", kind: "shell", command: "sleep 60" }], background_working: true });
+    expect(getState().assistant?.conversations.find((c) => c.session_id === "conv-1")?.background).toHaveLength(1);
+    upsertSession(session("conv-1", { waiting: undefined, assistant: true, state: "idle", status: "done" }));
+    const reconciled = getState().assistant?.conversations.find((c) => c.session_id === "conv-1");
+    expect(reconciled?.background).toBeUndefined();
+    expect(reconciled?.background_working).toBeUndefined();
+  });
+
+  it("links narrow Core task agents from runtimeAgents, refreshes taskRows on baseline, and retries empty exact lookups", async () => {
+    const agentOnlyRow = session("agent-deep", {
+      state: "working",
+      status: "working",
+      rev: 3,
+      updated_at: "2026-01-01T00:10:00Z",
+      todo: { id: "t_deep", title: "Deep task" },
+    });
+    const baselineTaskRow = session("s_base", {
+      state: "working",
+      status: "working",
+      rev: 2,
+      updated_at: "2026-01-01T00:05:00Z",
+    });
+    let lateLookupCount = 0;
+    let lateReady = false;
+    const lateAgent = session("s_late", {
+      state: "working",
+      status: "working",
+      rev: 1,
+      updated_at: "2026-01-01T00:12:00Z",
+    });
+
+    vi.stubGlobal("fetch", vi.fn(async (path: string) => {
+      const url = new URL(path, "http://demo");
+      requests.push(url);
+      if (url.pathname === "/api/v1/sessions") {
+        if (url.searchParams.has("counts")) {
+          return Response.json({
+            total: 100, machine: { demo: 100 }, project: { "/demo": 100 }, group: {},
+            state: { needs_you: 0, working: 2, unread: 0 }, revision: "r1",
+          } satisfies Partial<ListCounts> as ListCounts);
+        }
+        if (url.searchParams.get("session_id") === "s_late") {
+          lateLookupCount++;
+          // Empty while session is not listed yet; returns the row once it appears.
+          return Response.json({ sessions: lateReady ? [lateAgent] : [] });
+        }
+        if (url.searchParams.get("agents_only") === "1") {
+          if (url.searchParams.has("since")) {
+            return Response.json({
+              sessions: [{ ...agentOnlyRow, rev: 4, state: "unread", status: "done", updated_at: "2026-01-01T00:15:00Z" }],
+              remove: [], total: 100, has_more: false, revision: "r2",
+            });
+          }
+          return Response.json({ sessions: [agentOnlyRow], remove: [], total: 100, has_more: false, revision: "r1" });
+        }
+        if (url.searchParams.has("since")) {
+          return Response.json({ sessions: [], remove: [], total: 100, has_more: false, revision: "r2" });
+        }
+        return Response.json({ sessions: [baselineTaskRow], remove: [], total: 100, has_more: false, revision: "r1" });
+      }
+      if (url.pathname === "/api/v1/todos") {
+        return Response.json({
+          todos: [
+            { id: "t_deep", title: "Deep task", created_at: "2026-01-01T00:00:00Z", updated_at: "2026-01-01T00:00:00Z", phase: "working" },
+            {
+              id: "t_base", title: "Baseline task", created_at: "2026-01-01T00:00:00Z", updated_at: "2026-01-01T00:00:00Z",
+              agents: [{ machine_id: "demo", session_id: "s_base", linked_at: "2026-01-01T00:00:00Z" }],
+            },
+            {
+              id: "t_late", title: "Late task", created_at: "2026-01-01T00:00:00Z", updated_at: "2026-01-01T00:00:00Z",
+              agents: [{ machine_id: "demo", session_id: "s_late", linked_at: "2026-01-01T00:00:00Z" }],
+            },
+          ],
+        });
+      }
+      return Response.json({});
+    }));
+
+    putTodo({
+      id: "t_deep", title: "Deep task", created_at: "2026-01-01T00:00:00Z", updated_at: "2026-01-01T00:00:00Z", phase: "working",
+    }, true);
+    putTodo({
+      id: "t_base", title: "Baseline task", created_at: "2026-01-01T00:00:00Z", updated_at: "2026-01-01T00:00:00Z",
+      agents: [{ machine_id: "demo", session_id: "s_base", linked_at: "2026-01-01T00:00:00Z" }],
+    }, true);
+    putTodo({
+      id: "t_late", title: "Late task", created_at: "2026-01-01T00:00:00Z", updated_at: "2026-01-01T00:00:00Z",
+      agents: [{ machine_id: "demo", session_id: "s_late", linked_at: "2026-01-01T00:00:00Z" }],
+    }, true);
+
+    hello(["sessions_list", "sessions_lookup", "sessions_hierarchy", "sessions_agents_only"]);
+    await settle();
+
+    // 1. runtimeAgents links narrow task t_deep and exposes its session in taskSessionLookup.
+    const deepTodo = getState().todos.find((x) => x.id === "t_deep");
+    expect(deepTodo?.agents?.map((a) => a.session_id)).toEqual(["agent-deep"]);
+    expect(taskSessionLookup(getState())("demo", "agent-deep")?.state).toBe("working");
+
+    // 2. runtimeSessions baseline populated taskRows for open task t_base.
+    const baseKey = JSON.stringify(["demo", "s_base"]);
+    expect(getState().taskRows[baseKey]?.session_id).toBe("s_base");
+
+    // 3. Initial exact lookup(s) for s_late returned empty, so it was not permanently blacklisted.
+    const lookupsBeforeReady = lateLookupCount;
+    expect(lookupsBeforeReady).toBeGreaterThanOrEqual(1);
+    expect(taskSessionLookup(getState())("demo", "s_late")).toBeUndefined();
+
+    // Once the session appears on the hub, the next todo refresh retries the lookup and populates taskRows.
+    lateReady = true;
+    await refreshTodos({ invalidate: true });
+    await settle();
+    expect(lateLookupCount).toBeGreaterThan(lookupsBeforeReady);
+    expect(taskSessionLookup(getState())("demo", "s_late")?.state).toBe("working");
+
+    // 4. runtimeAgents delta updates both agentSummaries and taskRows.
+    Socket.last.push({ type: "sessions_list", revision: "r2" });
+    await settleThrottled();
+    expect(taskSessionLookup(getState())("demo", "agent-deep")?.state).toBe("unread");
+    expect(getState().taskRows[JSON.stringify(["demo", "agent-deep"])]?.state).toBe("unread");
   });
 });

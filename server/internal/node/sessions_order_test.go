@@ -1,3 +1,5 @@
+//go:build !node_shard || node_session
+
 package node
 
 import (
@@ -18,7 +20,7 @@ func TestSessionListTiedRowsKeepIDOrder(t *testing.T) {
 	var want []string
 	for i := 8; i >= 1; i-- {
 		id := fmt.Sprintf("0d000000-0000-4000-8000-%012d", i)
-		n.agents[id] = host.Agent{Agent: "claude", AgentStatus: proto.StatusWorking, Cwd: "/work/repo"}
+		seedLiveAgent(n, id, host.Agent{Agent: "claude", AgentStatus: proto.StatusWorking, Cwd: "/work/repo"})
 		want = append(want, id)
 	}
 	slices.Sort(want)

@@ -60,7 +60,7 @@ on the Mac, ssh machines go offline for 2–8 s, and their sessions disappear fr
   the Lark bot is `botSend` in `modules/lark/message.go`; channel extensions are `channelForward` in `assistant/channels_plugin.go`) all goes through `assistant.send` (bots and channel extensions now use it only to open new chats; continuing uses `session.send_once` via `sendOnce`), and **the node on the assistant's machine** starts a headless claude:
   `zsh -ic "<launcher> \"$@\"" … -p --input-format stream-json --output-format stream-json --include-partial-messages` (`spawnClaude` in `node/assistant_start.go`),
   in its own process group (`Setpgid`), with pipes for stdin / stdout.
-- Streaming output: `readAssistant` accumulates `text_delta` in memory in `p.partial` and sends a `session.delta` every 80 ms (`readAssistant`, `emitDelta` in `node/assistant.go`); the hub forwards it to subscribers
+- Streaming output: `readAssistant` accumulates `text_delta` in memory in `p.partial` and sends a `session.delta` every 80 ms (`readAssistant`, `emitLive` in `node/assistant.go`); the hub forwards it to subscribers
   (`onEvent` in `hub/machine.go`, the `session.delta` branch). Text being generated exists only in memory; finished messages are in Claude Code's own transcript.
 - When the hub restarts: the node's connection drops → `Node.Serve` returns → `reapAssistants` stops all assistant processes (`reapAssistants` in `node/assistant_reap.go`); the local node is killed with the hub by the cgroup anyway.
   **A resident node (`node --attach`) is no different**: one `Node` per hub connection, and a new connection stops the old one (`Attach` in `node/attach.go`), taking its assistant processes with it.
@@ -115,7 +115,10 @@ One switch (self-update, `personad hub switch`, deploy.sh), in order:
    That holds however many switches fail in a row: a new slot takes the name (a or b) the slot that served last is not using, so a standby never shares the serving slot's sockets,
    and when a slot exits the edge removes only socket files that slot left, never one that was already there when it started (#6024).
 2. The edge starts to **hold**: new connections queue at the edge instead of being refused. Then it tells the old slot to **release**, and it stops through the planned-shutdown flow: `hub_restarting`, hand over machines and the event log, 1001.
+   The hold only covers new connections: a connection a client already has (HTTP keep-alive, HTTP/2) stays on the slot it was made to. So the released slot first drains its HTTP servers (`hubedge.Slot.Drain`, #36386): it stops listening, sends HTTP/2 GOAWAY, closes idle HTTP/1 connections and closes an answering one after its answer, so a client's next request opens a new connection that the edge holds for the next slot.
+   It waits up to 2 seconds (`hubedge.DrainWait`) for the requests already under way to be answered while its manager is still up, then goes on with the stop. A request that still reaches it after that is answered 503 "restarting".
 3. It tells the new slot to **activate**: migrate the database, take over machines, start listening, report ready. The edge switches routing over and releases the queued connections to it.
+   The built-in manager dials the hub through the edge's port, so it can only connect after this step. Until its first bus connection, the new slot's client requests wait for it, up to 5 seconds after the first one waited (`hubedge.Slot.AwaitManager`), instead of getting `assistant_offline`. The app's event WebSocket, the bus, nodes, Persona Link, peers and extensions do not wait, and neither does a hub that listens itself (no edge).
 4. If the new slot fails to take over (migration failure, exit, timeout), it switches back to the previous version: `--prev`, or during self-update the edge swaps back the files recorded in the pending marker.
 
 Other points:
@@ -151,7 +154,7 @@ SIGTERM no longer cancels the hub's ctx directly; it runs `beginStop` first:
 
 1. Mark `stopping`;
 2. Send every client `{"type":"hub_restarting","back_in_ms":3000}`, waiting up to 300 ms for it to go out;
-3. Hand the `NodeInfo` and session lists of the machines online at this moment, as the managers reported them, to the next hub (its own settings, `hub_settings` `hub.devices_warm`), and write what each manager has (`hub.machine_entries`; a machine connected at this moment is last seen now);
+3. Hand the `NodeInfo` and session lists of the machines online at this moment, as the managers reported them, to the next hub (its own settings, `hub_settings` `hub.devices_warm`), with what every computer's workspaces are called (`spaces`, of the ones that are away too), and write what each manager has (`hub.machine_entries`; a machine connected at this moment is last seen now);
 4. Then cancel the ctx and stop in the original order: close the listener → close WebSockets with 1001 (reason changed to "hub restarting") → drain HTTP → wait for node connections → **hand over the event log** → close the database.
 
 The two machine writes form one bounded shutdown step. A stalled Store call or a wait for `reportedSave` cannot hold `beginStop` past the step and total shutdown budgets; the stop caller advances while an already-started Store call finishes with its context. If the handover was waiting for `reportedSave` when its context expired, it returns after acquiring the lock without starting another write. An already-running background machine-entries write keeps its own timeout and is not joined after the handover deadline.
@@ -182,7 +185,20 @@ When the hub shuts down it waits for the manager to exit (as it used to wait for
 The new hub first **takes** its own `hub.devices_warm` (what the stopping hub saw the managers report, if handed over within 2 minutes; the hub never reads the manager's settings) and shows the machines in hub.json accordingly; until the manager's first report, calls to these machines (subscription replay, sending messages…)
 wait for it (up to 30 s) instead of returning "offline" immediately. The new manager **takes** this record on startup, restores `NodeInfo` and session lists for the machines online at the time, shows them online as usual **for 30 s**, and reconnects the nodes in the meantime:
 clients that reconnect do not see the Mac go offline and come back. If a node has not connected after 30 s, it is shown offline the old way (sessions marked unknown) and broadcast.
-This warm start is display only: when the hub's self-update confirms "everything that was online has reconnected" before updating each node, it waits for the node to really connect (`connected` reported by the manager), the same as the hub's own warm start used to.
+
+**Ordinary Hub updates** count a computer as reconnected only when its manager reports `connected` with a zero
+`warm_until`. During warm start, `reachable()` can return true while calls wait for the node (#5356). The manager
+clears `warm_until` when the node connects or the grace period ends. The Hub checks for zero because the timestamp
+uses the manager's clock. Until the first report, the Hub's own warm start provides no evidence of a connection.
+
+Once the database and any required built-in manager handover are ready, the Hub confirms as soon as all computers
+that were online before the update are back. It ignores removed computers. At two minutes, one live computer from
+that list per connection type is enough. For example, one Persona Link computer can be late if another is back.
+A local computer alone cannot establish that Persona Link works. The Hub logs the late computers on success.
+If an entire type is still offline or a required health check fails, the Hub rolls back. Controlled cutovers have
+their own confirmation rules.
+
+What the workspaces are called is used however old the record is: one that got another name at its computer meanwhile keeps its pins, mutes and to-do links ([protocol.md](../protocol/protocol.md) ("Renamed workspaces"), #41280). The record of a hub from before that says it in the session lists only.
 On the restart that upgrades to the split settings (#5457), the stopping hub has not written `hub.devices_warm` yet: for those seconds the hub shows the machines offline until the manager reports, while the manager's own warm start works as before.
 The 30 seconds end for every manager's machines alike: those no manager reported by then show offline (sessions unknown) even when another manager is back.
 
@@ -222,10 +238,39 @@ The assistant's claude no longer belongs to a single hub connection:
   able to suspend a still-live manager. A reply already published before closure is returned as its known result, not an ambiguous dropped write.
 
 Machines without a resident node (where the hub starts `node --stdio` directly over ssh and it handles everything itself) behave as before: a hub restart still interrupts chats, and background tasks still get "just restarted".
-  The node stops them itself: when its connection ends, `Serve` returns only once every assistant process (and the warm spare) has exited, those ignoring SIGTERM killed after 5 s (`stopAtConnectionEnd`, `stopAndWait`).
+  The node stops them itself: when its connection ends, `Serve` returns only once every assistant process (and the warm spare) has exited, those ignoring SIGTERM killed after 5 s (`stopAtConnectionEnd`, `stopAndWait`), and their runners are done with their files, within the same bounds.
   On the hub machine the manager ends that node by closing its stdin, not with a kill, and kills it only after 10 s (`localNodeStopGrace` in `server/internal/devices/machine.go`).
   Before #4259 a blue-green switch SIGKILLed it: its Claude processes, each leading its own process group, went on beside the ones the next node resumed for the same conversations,
   and that node refused them the assistant's tools. `scripts/deploy/hub-systemd.sh` says so after a switch on a machine with no resident node (no `node-attach.sock`).
+
+### Local companion transfer during a slot switch
+
+On the hub computer a standalone node can keep the built-in Antigravity companion running across a blue-green switch.
+The checked standby offers its process identity before announcing readiness. The outgoing slot confirms only on an
+explicit release while the edge still holds traffic for that slot. The control listener closes before service shutdown.
+The node captures the outgoing slot identity at startup. The slot verifies both processes at confirmation.
+Its manager can finish draining after slot exit or successor activation, so the confirmation survives exit and
+activation keeps the standby proof. At shutdown the node requires the same confirmed offer, its original slot
+identity and the live successor. Abandonment or successor shutdown withdraws the proof. A new offer supersedes
+the old one. Offers expire one minute after publication, even during a slow drain.
+
+The next standalone node owns the local sockets before it attaches at the recorded output cursor. It recovers the
+original package hash and executable identity, and waits for the companion's session list before checking for upgrades.
+Failed adoption requires reclaim before replacement. A detached local companion runner starts shutdown after one
+minute even while busy, allowing three default edge release intervals for activation or rollback. An older slot
+without a compatible offer gets the previous stop behavior. Remote nodes, external adapters and other headless
+conversations retain their existing lifecycles.
+
+A rollback can own the local sockets without a slot ancestor. Once generation recovery settles, the bridge
+checks receipts, runner metadata and occupied endpoints before launching a replacement. A live launcher
+does not invalidate a completed transfer. Withdrawal, a standby crash or another offer after detach does
+not erase the receipt. Both runner and child identities must match for adoption. If a live process named
+by the receipt is missing from the inventory, the bridge waits. It retries after one, two and four seconds,
+then checks for exit every ten seconds.
+
+A rollback binary predating these checks can still skip the receipt while the launcher PID is visible and
+start a second companion until the detached runner expires (60 seconds, up to one second to check, then
+up to five seconds before kill).
 
 ### Clients tolerate short disconnects
 
@@ -274,7 +319,7 @@ A manager that is not the hub's child keeps running when the hub stops: one made
 - **What is not kept.** What the hub shows of the manager is reported whole on every connection anyway: the snapshot, the machines' sessions, the cards, the Live Activity.
 - **Handing over.** On every connection the manager first reports its state, its extensions (once they started, at most a minute) and its cards: a card's push needs the card, and an extension's update the extension. Only then does it send the outbox, oldest first, in batches (100 items, 4 MiB), with `manager.outbox {items:[{id, at, notification | message}]}` → `{done:[id…]}`, and it forgets what the hub took.
 - **Each item once.** The hub delivers each item as it would have then, only about the manager's own machines, sessions and cards, as live. It delivers each id once per manager:
-  - It records what it took in its database (`handed_over`, kept for two hours), so neither it nor the next hub process delivers an item again. That covers an answer that was lost, and a push sent live that also comes from the outbox. `notify.request` checks the same records.
+  - It records what it took in its database (`handed_over`, kept for 25 hours to cover the manager's 24-hour replay window). This covers a lost answer and a live push that also comes from the outbox. `notify.request` checks the same records. A batch answer includes notification outcomes by ID; a duplicate gets the cached outcome or `unknown` if the hub restarted or the result expired. An older hub's acknowledgment without an outcome does not update the notification log.
   - An item the hub refused, such as a card's push whose card was resolved, is answered done like the rest (the manager forgets it) but not recorded: if a manager sends it again, it is looked at again.
   - A hub from before `manager.outbox` answers `unknown_method`. The manager then sends the items one by one, as `notify.request` and `ws.broadcast`, without the hub's check for repeats.
 - **When the outbox is used.** A manager the hub starts as its child stops with the hub. Its outbox only matters when the hub's connection drops while both run, or when the database still has items from an earlier run; those are handed over at its next start.

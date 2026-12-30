@@ -288,14 +288,80 @@ func SharedLimit(violation *i18n.Message) bool {
 		violation.Key == "assistant-tasks.admission_direction_full")
 }
 
+// ResourceLockBusyKey is the admission refusal key when an exclusive host-scoped resource_lock is held.
+const ResourceLockBusyKey = "assistant-tasks.admission_resource_lock_busy"
+
+// IsMemoryPressureRefusal reports whether key is a memory or swap pressure refusal eligible for active idle reclamation.
+func IsMemoryPressureRefusal(key string) bool {
+	switch key {
+	case "assistant-tasks.admission_memory",
+		"assistant-tasks.admission_memory_reserve",
+		"assistant-tasks.admission_host_memory",
+		"assistant-tasks.admission_swap",
+		"assistant-tasks.admission_swap_memory":
+		return true
+	}
+	return false
+}
+
 // ResourceRefusal reports whether key is a machine resource line whose reading can change while
 // the task waits, so the queue may re-evaluate it before the normal retry time.
 func ResourceRefusal(key string) bool {
 	switch key {
-	case "assistant-tasks.admission_memory", "assistant-tasks.admission_memory_reserve", "assistant-tasks.admission_host_memory", "assistant-tasks.admission_slots",
+	case "assistant-tasks.admission_memory", "assistant-tasks.admission_memory_total", "assistant-tasks.admission_memory_reserve", "assistant-tasks.admission_host_memory", "assistant-tasks.admission_slots",
 		"assistant-tasks.admission_swap", "assistant-tasks.admission_swap_memory",
-		"assistant-tasks.admission_load", FreeDiskKey, FreeDiskUnknownKey:
+		"assistant-tasks.admission_load", FreeDiskKey, FreeDiskUnknownKey, ResourceLockBusyKey:
 		return true
+	}
+	return false
+}
+
+// CapacityRefusal reports whether key is a capacity line that is temporarily full and can free up while the task
+// waits: load, memory, swap, a known low-disk reading, slots, process counts, direction concurrency, the launcher
+// group pool or a held resource lock. Such waits are not bounded by the admission queue's attempt/time cap.
+// Total physical memory (admission_memory_total) is also excluded: it is a fixed machine floor, not a reading that
+// frees up while waiting. Unknown-state lines (stale or missing metrics, unreadable disk, missing cores or memory
+// judgement) are deliberately excluded too: the hub cannot tell whether capacity will return, so those waits keep
+// the ordinary bounds.
+func CapacityRefusal(key string) bool {
+	switch key {
+	case "assistant-tasks.admission_load",
+		"assistant-tasks.admission_memory",
+		"assistant-tasks.admission_memory_reserve", "assistant-tasks.admission_host_memory",
+		"assistant-tasks.admission_swap", "assistant-tasks.admission_swap_memory",
+		FreeDiskKey, "assistant-tasks.admission_disk_full",
+		"assistant-tasks.admission_slots",
+		"assistant-tasks.admission_procs", "assistant-tasks.admission_out_of_processes",
+		"assistant-tasks.admission_direction_full",
+		"assistant-tasks.admission_launcher_group_full",
+		ResourceLockBusyKey:
+		return true
+	}
+	return false
+}
+
+// PlacementCapacityOnly classifies an automatic-placement selection from its recorded candidate reason keys (the
+// same audit the built-in and slow-candidate paths write). It reports whether some candidate has at least one hit and
+// every hit is a capacity line, or the typed admission refusal of a chosen assignment was capacity. Hard-miss, launcher,
+// unknown-state and connectivity keys make a candidate ineligible; callers must not parse display text.
+func PlacementCapacityOnly(candidateKeys map[string][]string, assignKey string) bool {
+	if assignKey != "" {
+		return CapacityRefusal(assignKey)
+	}
+	for _, keys := range candidateKeys {
+		if len(keys) == 0 {
+			continue
+		}
+		onlyCapacity := true
+		for _, key := range keys {
+			if !CapacityRefusal(key) {
+				onlyCapacity = false
+				break
+			}
+		}
+		if onlyCapacity {
+			return true
+		}
 	}
 	return false
 }

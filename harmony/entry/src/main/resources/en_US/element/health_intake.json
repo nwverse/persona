@@ -30,11 +30,11 @@
     },
     {
       "name": "intake_cup",
-      "value": "Drank a Glass"
+      "value": "+ 1 Glass"
     },
     {
       "name": "intake_other",
-      "value": "Other Amount"
+      "value": "Other"
     },
     {
       "name": "intake_log_grams",

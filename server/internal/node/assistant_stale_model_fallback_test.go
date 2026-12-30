@@ -1,3 +1,5 @@
+//go:build !node_shard || node_assistant
+
 package node
 
 import (
@@ -9,20 +11,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/testkit"
 )
-
-func writeFakeClaudeTranscript(t *testing.T, n *Node, id string) {
-	t.Helper()
-	dir := filepath.Join(n.home, ".claude", "projects", "-assistant")
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(dir, id+".jsonl"), []byte(`{"type":"user"}`+"\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-}
 
 func TestAssistantCrossEngineResumeKeepsCompatibleSettingFollowingModel(t *testing.T) {
 	t.Setenv("CLAUDE_CONFIG_DIR", "")
@@ -450,9 +442,9 @@ while IFS= read -r line; do
         count=$(cat "$CLI_FAKE_DIR/primary-calls" 2>/dev/null || echo 0)
         count=$((count+1))
         echo "$count" > "$CLI_FAKE_DIR/primary-calls"
-        if [ "$count" -eq 1 ]; then
+        if [ "$count" -le 2 ]; then
           echo '{"type":"stream_event","event":{"type":"message_start","message":{"model":"primary-model","usage":{"input_tokens":5}}},"parent_tool_use_id":null}'
-          echo '{"type":"result","subtype":"error_during_execution","is_error":true,"result":"API Error: safeguards flagged this message"}'
+          echo '{"type":"result","subtype":"error_during_execution","is_error":true,"result":"There is an issue with the selected model (primary-model). It may not exist or you may not have access to it."}'
         else
           echo '{"type":"stream_event","event":{"type":"message_start","message":{"model":"primary-model","usage":{"input_tokens":5}}},"parent_tool_use_id":null}'
           echo '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"recovered ok"}},"parent_tool_use_id":null}'
@@ -462,9 +454,7 @@ while IFS= read -r line; do
   esac
 done
 `
-	if err := os.WriteFile(filepath.Join(os.Getenv("HOME"), "bin", "claude"), []byte("#!/bin/sh\n"+script), 0o700); err != nil {
-		t.Fatal(err)
-	}
+	replaceFakeClaude(t, script)
 
 	id, err := f.n.assistantSend(context.Background(), "", t.TempDir(), "claude", "first turn", nil, "", "", modelExecution{Fingerprint: "fp-default"})
 	if err != nil {
@@ -505,9 +495,7 @@ done
 	if p == nil {
 		t.Fatal("missing process after follow-up turn")
 	}
-	p.mu.Lock()
-	turnErr, replyModel := p.turnError, p.replyModel
-	p.mu.Unlock()
+	turnErr, replyModel := p.LastState().TurnErr.Text, nowOf(p).ReplyModel
 	if turnErr != "" || replyModel != "primary-model" {
 		t.Fatalf("cross-engine resume did not recover cleanly: turnErr=%q replyModel=%q", turnErr, replyModel)
 	}
@@ -557,9 +545,7 @@ while IFS= read -r line; do
   esac
 done
 `
-			if err := os.WriteFile(filepath.Join(os.Getenv("HOME"), "bin", "claude"), []byte("#!/bin/sh\n"+script), 0o700); err != nil {
-				t.Fatal(err)
-			}
+			replaceFakeClaude(t, script)
 
 			writeFakeClaudeTranscript(t, f.n, claudeConversation)
 			f.n.state.put(claudeConversation, sessionState{
@@ -600,9 +586,7 @@ done
 			if p == nil {
 				t.Fatal("missing process after turn 2")
 			}
-			p.mu.Lock()
-			turnErr, replyModel := p.turnError, p.replyModel
-			p.mu.Unlock()
+			turnErr, replyModel := p.LastState().TurnErr.Text, nowOf(p).ReplyModel
 			if turnErr != "" || replyModel != "default-model" {
 				t.Fatalf("turn 2 did not recover on launcher default: turnErr=%q replyModel=%q", turnErr, replyModel)
 			}
@@ -613,15 +597,14 @@ done
 func TestAssistantCodexPersistedModelNotFoundClearsSessionState(t *testing.T) {
 	t.Run("persisted codex model cleared on model_not_found", func(t *testing.T) {
 		n := codexTestNode(t)
-		p, c, _ := newFakeCodex(t, n, t.TempDir())
-		p.id, c.threadID = testThread, testThread
-		p.launcher = "codex"
-		p.model = modelExecution{Model: "stale-codex", PersistedModel: true}
-		p.busy = true
+		p, c, _ := newFakeCodexOn(t, n, t.TempDir(), agentexec.CodexLink{Thread: testThread}, func(s *procNow) { s.ID = testThread }, func(v *procNow) {
+			v.Launcher = "codex"
+			v.Model, v.Busy = modelExecution{Model: "stale-codex", PersistedModel: true}, true
+		})
 		n.processes.Register(testThread, "", p)
 		n.state.put(testThread, sessionState{
 			Launcher:         "codex",
-			Cwd:              p.cwd,
+			Cwd:              p.StartedWith().Cwd,
 			Model:            "stale-codex",
 			ModelFingerprint: "fp-old",
 		})
@@ -637,7 +620,7 @@ func TestAssistantCodexPersistedModelNotFoundClearsSessionState(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		c.notification("turn/completed", params)
+		n.codexNotified(c, "turn/completed", params)
 
 		st, _ := n.state.get(testThread)
 		if st.Model != "" || st.ModelFingerprint != "launcher-default" {
@@ -650,15 +633,13 @@ func TestAssistantCodexPersistedModelNotFoundClearsSessionState(t *testing.T) {
 
 	t.Run("explicit codex model pick is not cleared on model_not_found", func(t *testing.T) {
 		n := codexTestNode(t)
-		p, c, _ := newFakeCodex(t, n, t.TempDir())
-		p.id, c.threadID = testThread, testThread
-		p.launcher = "codex"
-		p.model = modelExecution{Model: "explicit-codex", Fingerprint: "fp-pick", PersistedModel: false, FromRecovery: false}
-		p.busy = true
+		p, c, _ := newFakeCodexOn(t, n, t.TempDir(), agentexec.CodexLink{Thread: testThread}, func(s *procNow) { s.ID = testThread }, func(s *procNow) { s.Launcher = "codex" }, func(v *procNow) {
+			v.Model, v.Busy = modelExecution{Model: "explicit-codex", Fingerprint: "fp-pick", PersistedModel: false, FromRecovery: false}, true
+		})
 		n.processes.Register(testThread, "", p)
 		n.state.put(testThread, sessionState{
 			Launcher:         "codex",
-			Cwd:              p.cwd,
+			Cwd:              p.StartedWith().Cwd,
 			Model:            "explicit-codex",
 			ModelFingerprint: "fp-pick",
 		})
@@ -674,7 +655,7 @@ func TestAssistantCodexPersistedModelNotFoundClearsSessionState(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		c.notification("turn/completed", params)
+		n.codexNotified(c, "turn/completed", params)
 
 		st, _ := n.state.get(testThread)
 		if st.Model != "explicit-codex" {
@@ -736,9 +717,7 @@ while IFS= read -r line; do
   esac
 done
 `
-		if err := os.WriteFile(filepath.Join(os.Getenv("HOME"), "bin", "claude"), []byte("#!/bin/sh\n"+script), 0o700); err != nil {
-			t.Fatal(err)
-		}
+		replaceFakeClaude(t, script)
 
 		id, err := f.n.assistantSend(context.Background(), "", t.TempDir(), "claude", "explicit pick", nil, "", "",
 			modelExecution{Model: "explicit-missing", Fingerprint: "fp-pick"})
@@ -771,12 +750,7 @@ done
 				Model:            "kept-model",
 				ModelFingerprint: "fp-kept",
 			})
-			p := &assistantProc{
-				id:       id,
-				agent:    "claude",
-				launcher: "claude",
-				model:    modelExecution{Model: "kept-model", PersistedModel: true},
-			}
+			p := testProcAt(agentexec.ProcessStart{ID: id, Agent: "claude", Launcher: "claude"}, agentexec.ProcessRun{}, modelExecution{Model: "kept-model", PersistedModel: true})
 			n.handleModelRouteFailure(p, errText)
 			if st, _ := n.state.get(id); st.Model != "kept-model" {
 				t.Fatalf("%q unexpectedly cleared persisted model: %+v", errText, st)
@@ -878,9 +852,7 @@ done
 				if p == nil {
 					t.Fatal("missing process after same-engine resume")
 				}
-				p.mu.Lock()
-				gotExec := p.model
-				p.mu.Unlock()
+				gotExec := nowOf(p).Model
 				if gotExec.Model != "primary-model" || gotExec.Effort != "high" || !gotExec.UseEffort || gotExec.Fingerprint != "fp-primary" {
 					t.Fatalf("unexpected process execution after same-engine resume: %+v", gotExec)
 				}
@@ -1007,12 +979,7 @@ done
 				Tried:          []string{"fallback-model", "primary-model"},
 			},
 		})
-		p := &assistantProc{
-			id:       id,
-			agent:    "claude",
-			launcher: "claude",
-			model:    modelExecution{Model: "primary-model", PersistedModel: false, FromRecovery: false},
-		}
+		p := testProcAt(agentexec.ProcessStart{ID: id, Agent: "claude", Launcher: "claude"}, agentexec.ProcessRun{}, modelExecution{Model: "primary-model", PersistedModel: false, FromRecovery: false})
 		n.handleModelRouteFailure(p, "API Error: 404 model_not_found: primary-model")
 		if st, _ := n.state.get(id); st.Model != "primary-model" {
 			t.Fatalf("explicit pick matching r.From == r.To was unexpectedly cleared: %+v", st)

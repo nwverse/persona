@@ -11,8 +11,10 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/modules/computer-use/internal/formfill"
 	"github.com/nwverse/persona/server/internal/proto"
+	secretscrub "github.com/nwverse/persona/server/internal/secretref/scrub"
+	"github.com/nwverse/persona/server/internal/textfmt"
 )
 
 // Secret fills in computer_run (docs/extensions/secret-providers.md "Filling an app", #20352): run_steps whose
@@ -37,7 +39,7 @@ import (
 
 // computerFillMemory is each conversation's computer fills on this node, by Cua Driver session label, as
 // browserFillMemory is its browser fills'.
-var computerFillMemory = nodekit.NewFillMemory()
+var computerFillMemory = formfill.NewFillMemory()
 
 // fillStepArgs are the tools a step of a call that fills may use, and the arguments each may take.
 var fillStepArgs = map[string][]string{
@@ -88,10 +90,16 @@ type fillStep struct {
 
 // steps checks run_steps' args (session label added) against the rules above and puts placeholders where values go:
 // an error for the model, never a value, when a step breaks one.
-func (f *computerFill) steps(args map[string]any, nonce string, now time.Time) ([]fillStep, error) {
+func (f *computerFill) steps(args map[string]any, session, nonce string, now time.Time) ([]fillStep, error) {
 	for _, k := range slices.Sorted(maps.Keys(args)) {
 		if !slices.Contains(fillBatchKeys, k) {
 			return nil, fmt.Errorf("a call that fills a secret runs steps in the one app approved: %q is not allowed (name targets by role and name)", k)
+		}
+	}
+	if rawSession, ok := args["session"]; ok {
+		got, isStr := rawSession.(string)
+		if !isStr || got == "" || (session != "" && got != session) {
+			return nil, errors.New(`"session" must match the conversation's session in a call that fills a secret`)
 		}
 	}
 	if app, _ := args["app"].(string); app == "" || app != string(f.sec.App) {
@@ -123,6 +131,12 @@ func (f *computerFill) steps(args map[string]any, nonce string, now time.Time) (
 		for _, k := range slices.Sorted(maps.Keys(a)) {
 			if !slices.Contains(allowed, k) {
 				return nil, fmt.Errorf("step %d (%s): %q is not allowed in a call that fills a secret (name the target by role and name, in the approved app)", i+1, tool, k)
+			}
+		}
+		if tool == "press_key" {
+			key, ok := a["key"].(string)
+			if !ok || !validFillPressKey(key) {
+				return nil, fmt.Errorf("step %d (press_key): only a single unmodified key is allowed in a call that fills a secret", i+1)
 			}
 		}
 		ref, has := a["secret"]
@@ -175,7 +189,7 @@ func (f *computerFill) value(i int, tool string, a map[string]any, ref any, now 
 	if !otp {
 		return f.values[at], kind != proto.SecretKindText, nil
 	}
-	code, err := nodekit.CurrentCode(f.values[at], now)
+	code, err := formfill.CurrentCode(f.values[at], now)
 	if err != nil {
 		return nil, false, fmt.Errorf("step %d (%s): %v", i+1, tool, err)
 	}
@@ -341,7 +355,7 @@ func (f *computerFill) stop() {
 
 // scrubComputer hides scrub's values in what a computer call returns: its JSON (inside its strings, escaped forms
 // too) and its text, never its image.
-func scrubComputer(scrub *nodekit.SecretScrubber, res *proto.ComputerResult) {
+func scrubComputer(scrub *secretscrub.SecretScrubber, res *proto.ComputerResult) {
 	if scrub == nil || res == nil {
 		return
 	}
@@ -353,7 +367,7 @@ func scrubComputer(scrub *nodekit.SecretScrubber, res *proto.ComputerResult) {
 			res.Output, res.Text = nil, string(out)
 		}
 	}
-	res.Text = nodekit.String(scrub, res.Text)
+	res.Text = secretscrub.String(scrub, res.Text)
 }
 
 // ---- running a call that fills ----
@@ -376,9 +390,67 @@ type fillElement struct {
 	Description string `json:"value_description"`
 }
 
+var fillModifierKeys = map[string]bool{
+	"cmd": true, "command": true, "lcmd": true, "rcmd": true, "left_command": true, "right_command": true,
+	"ctrl": true, "control": true, "lctrl": true, "rctrl": true, "left_control": true, "right_control": true,
+	"alt": true, "opt": true, "option": true, "lalt": true, "ralt": true, "left_alt": true, "right_alt": true, "left_option": true, "right_option": true,
+	"meta": true, "super": true, "win": true, "windows": true, "lmeta": true, "rmeta": true,
+	"shift": true, "lshift": true, "rshift": true, "left_shift": true, "right_shift": true,
+	"fn": true,
+}
+
+// validFillPressKey reports whether key names a single unmodified key (no modifier chords, symbols, or bare modifiers).
+func validFillPressKey(key string) bool {
+	if key == "" {
+		return false
+	}
+	for _, r := range key {
+		if r < 0x20 || r == 0x7f || r == ' ' || r == '\t' || r == '⌘' || r == '⌃' || r == '⌥' || r == '⇧' {
+			return false
+		}
+	}
+	if utf8.RuneCountInString(key) == 1 {
+		return true
+	}
+	if strings.ContainsAny(key, "+,") {
+		return false
+	}
+	lower := strings.ToLower(key)
+	if fillModifierKeys[lower] {
+		return false
+	}
+	for _, part := range strings.FieldsFunc(lower, func(r rune) bool { return r == '-' || r == '_' }) {
+		if fillModifierKeys[part] {
+			return false
+		}
+	}
+	return true
+}
+
+// isSecureFieldDescription reports whether an accessibility value_description positively identifies a secure field,
+// rejecting substring false positives such as "insecure", "unsecure", "non-secure", or "not secure".
+func isSecureFieldDescription(desc string) bool {
+	tokens := strings.FieldsFunc(strings.ToLower(desc), func(r rune) bool {
+		return !(r >= 'a' && r <= 'z' || r >= '0' && r <= '9')
+	})
+	for i, tok := range tokens {
+		if tok != "secure" {
+			continue
+		}
+		if i > 0 && (tokens[i-1] == "not" || tokens[i-1] == "non" || tokens[i-1] == "no" || tokens[i-1] == "without" || tokens[i-1] == "never") {
+			continue
+		}
+		if i > 1 && (tokens[i-2] == "not" || tokens[i-2] == "no") && (tokens[i-1] == "a" || tokens[i-1] == "an" || tokens[i-1] == "very") {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
 // hides: the element is a field that does not let v be read back and says it holds secure text (a password field).
 func (e fillElement) hides(v []byte) bool {
-	return strings.Contains(strings.ToLower(e.Description), "secure") && !strings.Contains(e.Value, string(v))
+	return isSecureFieldDescription(e.Description) && !strings.Contains(e.Value, string(v))
 }
 
 // run carries out a call's steps (fills, as steps placed them): the steps between passwords in one run_steps each, and
@@ -520,8 +592,12 @@ func (f *computerFill) password(s map[string]any, fs fillStep, runSteps func([]a
 	filled, err := runSteps([]any{step}, false, map[int][]byte{fs.ph: fs.value})
 	after, readErr := read()
 	if readErr != nil || !after.hides(fs.value) {
-		if after.Token != "" {
-			_, _ = runSteps([]any{map[string]any{"set_value": map[string]any{"element_token": after.Token, "value": ""}}}, false, nil)
+		token := after.Token
+		if token == "" {
+			token = el.Token
+		}
+		if token != "" {
+			_, _ = runSteps([]any{map[string]any{"set_value": map[string]any{"element_token": token, "value": ""}}}, false, nil)
 		}
 		return filled, &errFillStopped{why: "the password did not stay hidden in its field (it could be read back or not checked), so Persona emptied the field and stopped"}
 	}
@@ -540,7 +616,7 @@ func (f *computerFill) stopped(outs []json.RawMessage, last *proto.ComputerResul
 	ran := ""
 	if len(outs) > 0 {
 		done, _ := json.Marshal(outs)
-		ran = " Before it: " + nodekit.ClipText(string(done), 4000)
+		ran = " Before it: " + textfmt.ClipText(string(done), 4000)
 	}
 	return nil, errors.New("Stopped at a password: " + why.why + "; nothing after it ran." + ran)
 }

@@ -6,6 +6,7 @@ import type { SettingsV2Route } from "../../lib/settings/compat-routes";
 import type { IntegrationsRoute, IntegrationView } from "../../lib/settings-href";
 import { Loading } from "../../ui/atoms";
 import { PageBoundary } from "../PageBoundary";
+import { SettingsAdvancedReveal } from "../settings/SettingsParts";
 import type { ModelsPage } from "../settings/models-pages";
 import type { SettingsSection } from "../settings/nav";
 import {
@@ -59,6 +60,7 @@ export interface CategoryContentProps {
   manager: string | undefined;
   linkedManager: string | undefined;
   search: string;
+  revealAdvanced?: boolean;
   phone: boolean;
   integration: IntegrationsRoute | undefined;
   integrationsSplit: boolean;
@@ -68,6 +70,7 @@ export interface CategoryContentProps {
   onGoBack: () => void;
   onPageWide: (wide: boolean) => void;
   onOpenSettingsUrl: (url: string, owner?: string) => void;
+  onAssistantProfile?: (manager: string, profile: Record<string, unknown>) => void;
 }
 
 function CategoryPage({
@@ -89,6 +92,7 @@ function CategoryPage({
   onGoBack,
   onPageWide,
   onOpenSettingsUrl,
+  onAssistantProfile,
 }: CategoryContentProps) {
   const navigateForAssistant: CategoryContentProps["onNavigate"] = (cat, opts) =>
     onNavigate(cat, { ...opts, manager: linkedManager });
@@ -115,7 +119,18 @@ function CategoryPage({
     case "shortcuts":
       return <ShortcutSettings />;
     case "assistant":
-      return <AssistantPage manager={linkedManager} onIntegrations={() => navigateForAssistant("integrations")} />;
+      return (
+        <AssistantPage
+          manager={linkedManager}
+          phone={phone}
+          onIntegrations={() => navigateForAssistant("integrations")}
+          onNavigate={(cat, opts) =>
+            cat === "models" || cat === "integrations" || cat === "safety" || cat === "automation"
+              ? navigateForAssistant(cat, opts)
+              : onNavigate(cat, opts)
+          }
+        />
+      );
     case "memory":
       return (
         <MemoryPage
@@ -132,6 +147,7 @@ function CategoryPage({
           manager={linkedManager}
           onTriageModel={() => navigateForAssistant("models", { sub: "agent.triage", view: "uses" })}
           onOpenAdmission={() => navigateForAssistant("automation", { sub: "admission" })}
+          onAssistantProfile={onAssistantProfile}
         />
       );
     case "safety":
@@ -146,6 +162,7 @@ function CategoryPage({
           linkedManager={linkedManager}
           purpose={sub}
           onNavigate={navigateForAssistant}
+          onOpenIntegration={onOpenIntegration}
         />
       );
     case "agents":
@@ -157,6 +174,7 @@ function CategoryPage({
         <SkillsPage
           manager={linkedManager}
           onOpenWriteBoundary={() => navigateForAssistant("safety", { anchor: "assistant-write-boundary" })}
+          onOpenIntegration={onOpenIntegration}
         />
       );
     case "integrations":
@@ -193,8 +211,10 @@ function CategoryPage({
 export function CategoryContent(props: CategoryContentProps) {
   const page = props.category === "automation" && props.isAdmissionSubpage ? "admission" : props.category;
   return (
-    <Lazy page={`settings-${page}`}>
-      <CategoryPage {...props} />
-    </Lazy>
+    <SettingsAdvancedReveal.Provider value={props.revealAdvanced ?? false}>
+      <Lazy page={`settings-${page}`}>
+        <CategoryPage {...props} />
+      </Lazy>
+    </SettingsAdvancedReveal.Provider>
   );
 }

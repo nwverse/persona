@@ -19,10 +19,17 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import persona.core.contracts.JsonCodec
 import persona.core.contracts.TodoDecisionBatchItem
+import persona.core.contracts.TodoDue
 import persona.core.contracts.generated.TodoDecisionCauseKind
 import persona.core.hub.ProtocolCompatibilityMockServer as MockWebServer
+import java.time.LocalDate
+import java.time.ZoneOffset
 
 class HttpTasksApiTodoBulkAndDecisionBatchTest {
+    private fun taskDetail(id: String) = MockResponse().setBody(
+        """{"task":{"id":"$id","title":"Task $id","item_type":"task"}}""",
+    )
+
     private fun apiFor(server: MockWebServer): HttpTasksApi {
         val http = OkHttpClient.Builder().retryOnConnectionFailure(false).build()
         return HttpTasksApi({ path, method, body, options ->
@@ -35,20 +42,171 @@ class HttpTasksApiTodoBulkAndDecisionBatchTest {
     }
 
     @Test
+    fun taskDayDueSendsLastSecondOfDayInZoneWithoutDueDate() = runBlocking {
+        MockWebServer().use { server ->
+            val api = apiFor(server)
+            server.enqueue(taskDetail("t1"))
+            server.enqueue(
+                MockResponse().setBody("""{"task":{"id":"t1","title":"Ship build","due_at":"2026-12-22T23:59:59Z"}}"""),
+            )
+            val updated = api.setTodoDueChecked(
+                "t1",
+                TodoDue.Day(LocalDate.of(2026, 12, 22)),
+                ZoneOffset.UTC,
+            ).todo
+            assertEquals("2026-12-22T23:59:59Z", updated.dueAt)
+            assertNull(updated.dueDate)
+
+            val resolve = server.takeRequest()
+            assertEquals("GET", resolve.method)
+            assertEquals("/api/v1/tasks/t1", resolve.path)
+            val recorded = server.takeRequest()
+            assertEquals("PATCH", recorded.method)
+            assertEquals("/api/v1/tasks/t1", recorded.path)
+            val body = JsonCodec.parseToJsonElement(recorded.body.readUtf8()).jsonObject
+            assertEquals("2026-12-22T23:59:59Z", body["due_at"]?.jsonPrimitive?.content)
+            assertTrue(body.containsKey("due_at"))
+            assertFalse(body.containsKey("due_date"))
+        }
+    }
+
+    @Test
+    fun taskDayDueUsesLastWallSecondAcrossDst() = runBlocking {
+        MockWebServer().use { server ->
+            val api = apiFor(server)
+            server.enqueue(taskDetail("t1"))
+            server.enqueue(
+                MockResponse().setBody("""{"task":{"id":"t1","title":"Ship build","due_at":"2026-03-09T03:59:59Z"}}"""),
+            )
+            // 2026-03-08 is the US spring-forward day (02:00 -> 03:00); adding 24h would give 00:59:59 -04:00.
+            val zone = java.time.ZoneId.of("America/New_York")
+            val updated = api.setTodoDueChecked(
+                "t1",
+                TodoDue.Day(LocalDate.of(2026, 3, 8)),
+                zone,
+            ).todo
+            assertEquals("2026-03-09T03:59:59Z", updated.dueAt)
+            val resolve = server.takeRequest()
+            assertEquals("GET", resolve.method)
+            assertEquals("/api/v1/tasks/t1", resolve.path)
+            val recorded = server.takeRequest()
+            assertEquals("PATCH", recorded.method)
+            assertEquals("/api/v1/tasks/t1", recorded.path)
+            val body = JsonCodec.parseToJsonElement(recorded.body.readUtf8()).jsonObject
+            assertEquals("2026-03-09T03:59:59Z", body["due_at"]?.jsonPrimitive?.content)
+            assertFalse(body.containsKey("due_date"))
+        }
+    }
+
+    @Test
+    fun taskClearDueSendsOnlyDueAtNullAndClearsLegacyAllDayDate() = runBlocking {
+        MockWebServer().use { server ->
+            val api = apiFor(server)
+            // The detail read can still carry the legacy all-day date written through /todos. The narrow task
+            // receipt omits both due fields; the server nevertheless cleared the stored due_date with due_at=null.
+            server.enqueue(
+                MockResponse().setBody(
+                    """{"task":{"id":"t1","title":"Ship build","item_type":"task","due_date":"2026-12-20"}}""",
+                ),
+            )
+            server.enqueue(
+                MockResponse().setBody("""{"task":{"id":"t1","title":"Ship build"}}"""),
+            )
+            val updated = api.clearTodoDueChecked("t1").todo
+            assertNull(updated.dueDate)
+            assertNull(updated.dueAt)
+
+            val resolve = server.takeRequest()
+            assertEquals("GET", resolve.method)
+            assertEquals("/api/v1/tasks/t1", resolve.path)
+            val recorded = server.takeRequest()
+            assertEquals("PATCH", recorded.method)
+            assertEquals("/api/v1/tasks/t1", recorded.path)
+            val body = JsonCodec.parseToJsonElement(recorded.body.readUtf8()).jsonObject
+            assertEquals(JsonNull, body["due_at"])
+            assertFalse(body.containsKey("due_date"))
+        }
+    }
+
+    @Test
+    fun personalModuleDayDueKeepsDueDateBody() = runBlocking {
+        MockWebServer().use { server ->
+            val api = apiFor(server)
+            // Unknown id: resolveWriteDomain probes Core detail first; a business 404 (not the router's standard
+            // "Not Found") is a handler miss, so it continues to the personal module.
+            server.enqueue(
+                MockResponse().setResponseCode(404)
+                    .setBody("""{"error":"not a task","code":"task_not_found"}"""),
+            )
+            server.enqueue(
+                MockResponse().setBody("""{"item":{"id":"p1","title":"Milk","due_date":"2026-12-24"}}"""),
+            )
+            server.enqueue(
+                MockResponse().setBody("""{"item":{"id":"p1","title":"Milk","due_date":"2026-12-24"}}"""),
+            )
+            val updated = api.setTodoDueChecked(
+                "p1",
+                TodoDue.Day(LocalDate.of(2026, 12, 24)),
+                ZoneOffset.UTC,
+            ).todo
+            assertEquals("2026-12-24", updated.dueDate)
+            assertEquals("/api/v1/tasks/p1", server.takeRequest().path)
+            assertEquals("/api/v1/modules/personal-todos/items/p1", server.takeRequest().path)
+            val recorded = server.takeRequest()
+            assertEquals("PATCH", recorded.method)
+            assertEquals("/api/v1/modules/personal-todos/items/p1", recorded.path)
+            val body = JsonCodec.parseToJsonElement(recorded.body.readUtf8()).jsonObject
+            assertEquals("2026-12-24", body["due_date"]?.jsonPrimitive?.content)
+            assertFalse(body.containsKey("due_at"))
+        }
+    }
+
+    @Test
+    fun legacyServerDayDueKeepsDueDateOnTodosRoute() = runBlocking {
+        val features = MutableStateFlow(emptySet<String>())
+        MockWebServer().use { server ->
+            val api = apiFor(server)
+            // No Core task contract: the detail probe is a router miss, so the write resolves to /todos.
+            server.enqueue(MockResponse().setResponseCode(404).setBody("Not Found"))
+            server.enqueue(
+                MockResponse().setBody("""{"todo":{"id":"old1","title":"Old","due_date":"2026-12-24"}}"""),
+            )
+            val updated = api.setTodoDueChecked(
+                "old1",
+                TodoDue.Day(LocalDate.of(2026, 12, 24)),
+                ZoneOffset.UTC,
+            ).todo
+            assertEquals("2026-12-24", updated.dueDate)
+            val resolve = server.takeRequest()
+            assertEquals("/api/v1/tasks/old1", resolve.path)
+            val recorded = server.takeRequest()
+            assertEquals("PATCH", recorded.method)
+            assertEquals("/api/v1/todos/old1", recorded.path)
+            val body = JsonCodec.parseToJsonElement(recorded.body.readUtf8()).jsonObject
+            assertEquals("2026-12-24", body["due_date"]?.jsonPrimitive?.content)
+            assertFalse(body.containsKey("due_at"))
+        }
+    }
+
+    @Test
     fun clearTodoDueSendsDueAtNullAndDecodesUpdatedTodo() = runBlocking {
         MockWebServer().use { server ->
             val api = apiFor(server)
+            server.enqueue(taskDetail("t1"))
             server.enqueue(
-                MockResponse().setBody("""{"todo":{"id":"t1","title":"Ship build","due_at":null,"due_date":null}}"""),
+                MockResponse().setBody("""{"task":{"id":"t1","title":"Ship build","due_at":null,"due_date":null}}"""),
             )
             val updated = api.clearTodoDue("t1")
             assertEquals("t1", updated.id)
             assertNull(updated.dueAt)
             assertNull(updated.dueDate)
 
+            val resolve = server.takeRequest()
+            assertEquals("GET", resolve.method)
+            assertEquals("/api/v1/tasks/t1", resolve.path)
             val recorded = server.takeRequest()
             assertEquals("PATCH", recorded.method)
-            assertEquals("/api/v1/todos/t1", recorded.path)
+            assertEquals("/api/v1/tasks/t1", recorded.path)
             val body = JsonCodec.parseToJsonElement(recorded.body.readUtf8()).jsonObject
             assertEquals(JsonNull, body["due_at"])
         }
@@ -58,15 +216,17 @@ class HttpTasksApiTodoBulkAndDecisionBatchTest {
     fun setTodoPrioritySendsPriorityPatch() = runBlocking {
         MockWebServer().use { server ->
             val api = apiFor(server)
+            server.enqueue(taskDetail("t2"))
             server.enqueue(
-                MockResponse().setBody("""{"todo":{"id":"t2","title":"Triage CI","priority":"high"}}"""),
+                MockResponse().setBody("""{"task":{"id":"t2","title":"Triage CI","priority":"high"}}"""),
             )
             val updated = api.setTodoPriority("t2", "high")
             assertEquals("high", updated.priority)
 
+            assertEquals("GET", server.takeRequest().method)
             val recorded = server.takeRequest()
             assertEquals("PATCH", recorded.method)
-            assertEquals("/api/v1/todos/t2", recorded.path)
+            assertEquals("/api/v1/tasks/t2", recorded.path)
             val body = JsonCodec.parseToJsonElement(recorded.body.readUtf8()).jsonObject
             assertEquals("high", body["priority"]?.jsonPrimitive?.content)
         }
@@ -74,15 +234,22 @@ class HttpTasksApiTodoBulkAndDecisionBatchTest {
 
     @Test
     fun submitTodoDecisionsBatchPostsRoundBoundPayloadAndDecodesPartialResults() = runBlocking {
+        // One manager group is expected for t1 and t2, independent of stamps left by other test classes.
+        persona.core.contracts.api.AssistantManagerChoice.reset()
+        persona.core.contracts.api.AssistantManagerChoice.forgetItems()
         MockWebServer().use { server ->
             val api = apiFor(server)
+            // Both unknown ids are resolved read-only; neither is written through the Personal or legacy route.
+            server.enqueue(taskDetail("t1"))
+            server.enqueue(taskDetail("t2"))
             server.enqueue(
                 MockResponse().setBody(
                     """
                     {
                       "results": [
-                        {"todo_id": "t1", "ok": true},
-                        {"todo_id": "t2", "ok": false, "status": 409, "error": "decision round is stale"}
+                        {"task_id": "t1", "ok": true},
+                        {"task_id": "t2", "ok": false, "status": 409,
+                         "error": {"status": 409, "code": "decision_round_stale", "message": "decision round is stale"}}
                       ],
                       "succeeded": 1,
                       "failed": 1
@@ -114,14 +281,21 @@ class HttpTasksApiTodoBulkAndDecisionBatchTest {
             assertEquals(409, response.results[1].status)
             assertEquals("decision round is stale", response.results[1].error)
 
+            val resolveFirst = server.takeRequest()
+            assertEquals("GET", resolveFirst.method)
+            assertEquals("/api/v1/tasks/t1", resolveFirst.path)
+            val resolveSecond = server.takeRequest()
+            assertEquals("GET", resolveSecond.method)
+            assertEquals("/api/v1/tasks/t2", resolveSecond.path)
             val recorded = server.takeRequest()
             assertEquals("POST", recorded.method)
-            assertEquals("/api/v1/todos/decisions/batch", recorded.path)
+            assertEquals("/api/v1/modules/task-workspace/decisions/batch", recorded.path)
             val payload = JsonCodec.parseToJsonElement(recorded.body.readUtf8()).jsonObject
             val items = payload["items"]!!.jsonArray
             assertEquals(2, items.size)
             val first = items[0] as JsonObject
-            assertEquals("t1", first["todo_id"]?.jsonPrimitive?.content)
+            assertEquals("t1", first["task_id"]?.jsonPrimitive?.content)
+            assertNull(first["todo_id"])
             assertEquals("Merge now", first["option"]?.jsonPrimitive?.content)
             assertNull(first["reply"])
             assertEquals("todo:decision@2026-12-03T08:00:00Z", first["expected_ask_id"]?.jsonPrimitive?.content)
@@ -146,7 +320,7 @@ class HttpTasksApiTodoBulkAndDecisionBatchTest {
                           "cause_kind": "shared_pr",
                           "label": "PR #42",
                           "url": "https://github.com/org/repo/pull/42",
-                          "todo_ids": ["t1", "t2"],
+                          "items": [{"task_id": "t1"}, {"task_id": "t2"}],
                           "count": 2
                         }
                       ],
@@ -160,12 +334,19 @@ class HttpTasksApiTodoBulkAndDecisionBatchTest {
             assertEquals(1, groups?.groups?.size)
             assertEquals(TodoDecisionCauseKind.SharedPr, groups?.groups?.first()?.causeKind)
             assertEquals(listOf("t1", "t2"), groups?.groups?.first()?.todoIds?.map { it.raw })
+            assertEquals("/api/v1/modules/task-workspace/decisions/groups", server.takeRequest().path)
 
             server.enqueue(MockResponse().setResponseCode(409).setBody("""{"code":"todos_v2_disabled","error":"disabled"}"""))
             assertNull(api.todoDecisionGroups())
+            assertEquals("/api/v1/modules/task-workspace/decisions/groups", server.takeRequest().path)
 
+            // A provable router miss on the workspace route permits the one legacy GET twin; its 404 then maps to null.
+            server.enqueue(MockResponse().setResponseCode(404).setBody("""{"error":"not found"}"""))
             server.enqueue(MockResponse().setResponseCode(404).setBody("""{"error":"not found"}"""))
             assertNull(api.todoDecisionGroups())
+            assertEquals("/api/v1/modules/task-workspace/decisions/groups", server.takeRequest().path)
+            assertEquals("/api/v1/todos/decisions/groups", server.takeRequest().path)
+            assertEquals(4, server.requestCount)
         }
     }
 }

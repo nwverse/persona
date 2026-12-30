@@ -7,11 +7,16 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/channelpace"
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance/acceptancetest"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/db"
@@ -58,7 +63,7 @@ func TestTopicReplyBecomesADecisionForTheAgent(t *testing.T) {
 	if got := e.f.appParams(AppFeishu, FeishuMessages); len(got) != 0 {
 		t.Fatalf("the quoted message was read: %v", got)
 	}
-	runs := e.s.channelRuns(channel.Feishu)
+	runs := e.s.channels().Runs(channel.Feishu)
 	if len(runs) != 1 || runs[0].SessionID != "agent01" || runs[0].Ext["chat"] != testChat || runs[0].Ext["thread"] != testThread {
 		t.Fatalf("runs %+v", runs)
 	}
@@ -107,7 +112,7 @@ func TestTopicReplyRoutes(t *testing.T) {
 			if strings.Contains(h.text, "已记进") { // no database here: nothing was recorded, and it must not say so
 				t.Fatalf("it says it was recorded: %q", h.text)
 			}
-			if runs := e.s.channelRuns(channel.Feishu); len(runs) != 1 || runs[0].Ext["thread"] != testThread {
+			if runs := e.s.channels().Runs(channel.Feishu); len(runs) != 1 || runs[0].Ext["thread"] != testThread {
 				t.Fatalf("runs %+v", runs)
 			}
 		})
@@ -206,7 +211,7 @@ func TestTopicWithoutAnOpenTodoIsToldOnce(t *testing.T) {
 	if got := handoffs(e.f); len(got) != 0 {
 		t.Fatalf("sent on: %+v", got)
 	}
-	if got := e.s.channelRuns(channel.Feishu); len(got) != 0 {
+	if got := e.s.channels().Runs(channel.Feishu); len(got) != 0 {
 		t.Fatalf("runs: %+v", got)
 	}
 }
@@ -232,7 +237,7 @@ func TestRunAnswersGoBackIntoTheTopic(t *testing.T) {
 		}
 		// The answer on a run with no card of its own (one that had it gone) is a post of its own: the other way in is an update of the card.
 		ans := *r
-		ans.Ext = cloneExt(r.Ext)
+		ans.Ext = maps.Clone(r.Ext)
 		delete(ans.Ext, "card")
 		if err := sink.answer(ctx, &ans, "已经改好", "", time.Second, true, false, channel.EndDone); err != nil {
 			t.Fatal(err)
@@ -262,10 +267,10 @@ func TestRunAnswersGoBackIntoTheTopic(t *testing.T) {
 	}
 	// Loading either run permits an existing agent message; creation for a new topic run is gated by topic_cot and
 	// the first process item (covered in internal/modules/lark/topic_cot_test.go).
-	if tp, pp := e.s.runExt(&topicRun, "cot_off") != "", e.s.runExt(&privateRun, "cot_off") != ""; tp || pp {
+	if tp, pp := topicRun.Ext["cot_off"] != "", privateRun.Ext["cot_off"] != ""; tp || pp {
 		t.Fatalf("agent messages: off for the topic's run %v, for the private run %v; want both usable", tp, pp)
 	}
-	if remembered := e.s.larkModule().Route("", "om_post"); remembered != botTargetOf(&privateRun) { // the private run's cards are bound to its conversation as ever
+	if remembered := e.s.larkModule().Route("", "om_post"); remembered != channelpace.BotTargetOf(&privateRun) { // the private run's cards are bound to its conversation as ever
 		t.Fatal("the private chat's cards are no longer bound to their conversation")
 	}
 }
@@ -305,10 +310,7 @@ func TestTopicMessageNeverTakesThePrivateChatsRoad(t *testing.T) {
 	// A reply or a message in the thread of a card the bot is waiting on is not its answer either: the "Please verify"
 	// card of a todo (one word that would accept it), and a card bound to an agent (the private chat's route).
 	s := e.s
-	s.accept.mu.Lock()
-	s.accept.loaded = true
-	s.accept.asks = map[string]*acceptAsk{"todo_other": {MessageID: "om_accept", Messages: []string{"om_accept"}, AskedAt: time.Now()}}
-	s.accept.mu.Unlock()
+	acceptancetest.PutAll(s.accept, map[string]*acceptance.Ask{"todo_other": {MessageID: "om_accept", Messages: []string{"om_accept"}, AskedAt: time.Now()}})
 	s.larkModule().RememberThread("om_agent_card", elsewhere, "Agent")
 	for i, parent := range []string{"om_accept", "om_agent_card"} {
 		ev := topicEvent("om_k"+string(rune('1'+i)), "通过")
@@ -353,7 +355,7 @@ func TestTopicRunDoesNotFoldIntoThePrivateChatsRun(t *testing.T) {
 	e.deliver(topicEvent("om_t1", "话题里的话"))
 	e.deliver(topicEvent("om_t2", "话题里又一句"))
 
-	runs := e.s.channelRuns(channel.Feishu)
+	runs := e.s.channels().Runs(channel.Feishu)
 	if len(runs) != 2 {
 		t.Fatalf("%d runs, want the private one and the topic's: %+v", len(runs), runs)
 	}
@@ -369,17 +371,6 @@ func TestTopicRunDoesNotFoldIntoThePrivateChatsRun(t *testing.T) {
 }
 
 // What was said in a topic is already there: a decision from it is not posted back (the post step asks postable).
-func TestThreadDecisionsAreNotPostable(t *testing.T) {
-	needsLarkLayer(t) // the chat is the lark module's
-	for source, want := range map[string]bool{
-		db.DecisionManual: true, db.DecisionCard: true, db.DecisionOutcome: true, db.DecisionAgent: true, db.DecisionThread: false,
-	} {
-		if got := postable(db.TodoDecisionRow{Source: source}); got != want {
-			t.Errorf("postable(%s) = %v, want %v", source, got, want)
-		}
-	}
-}
-
 // Only the owner's own words count: a group message from anyone else (or from an app) is dropped without a word, with
 // nothing recorded, sent on or said back.
 func TestTopicMessageOnlyFromTheOwner(t *testing.T) {
@@ -402,7 +393,7 @@ func TestTopicMessageOnlyFromTheOwner(t *testing.T) {
 	if got := decisionsOf(t, database, id); len(got) != 0 {
 		t.Fatalf("decisions %+v", got)
 	}
-	if got := handoffs(e.f); len(got) != 0 || len(topicNotes(e.f)) != 0 || len(e.s.channelRuns(channel.Feishu)) != 0 {
+	if got := handoffs(e.f); len(got) != 0 || len(topicNotes(e.f)) != 0 || len(e.s.channels().Runs(channel.Feishu)) != 0 {
 		t.Fatalf("something was done with a stranger's message: %+v %v", got, topicNotes(e.f))
 	}
 	e.deliver(topicEvent("om_o10", "先发安卓")) // the owner's still works
@@ -426,7 +417,7 @@ func TestTopicReplyFallsBackWhenASendFails(t *testing.T) {
 	if n := topicNotes(e.f); len(n) != 0 {
 		t.Fatalf("the user was told something went wrong although it was delivered: %v", n)
 	}
-	if runs := e.s.channelRuns(channel.Feishu); len(runs) != 1 || runs[0].SessionID != "c1x1x1" || runs[0].Ext["thread"] != testThread {
+	if runs := e.s.channels().Runs(channel.Feishu); len(runs) != 1 || runs[0].SessionID != "c1x1x1" || runs[0].Ext["thread"] != testThread {
 		t.Fatalf("runs %+v", runs)
 	}
 }
@@ -459,7 +450,7 @@ func TestTopicReplyWithNoOneToGiveItTo(t *testing.T) {
 			if text, _ := notes[0]["text"].(string); !strings.HasPrefix(text, prefix) {
 				t.Fatalf("note %q does not start %q", text, prefix)
 			}
-			if runs := e.s.channelRuns(channel.Feishu); len(runs) != 0 {
+			if runs := e.s.channels().Runs(channel.Feishu); len(runs) != 0 {
 				t.Fatalf("runs %+v", runs)
 			}
 		})
@@ -646,19 +637,19 @@ func TestStopButtonOnATopicsProgressCard(t *testing.T) {
 	e.topicTodo("发版")
 	e.deliver(topicEvent("om_t1", "开始"))
 	ctx := context.Background()
-	runID := e.s.channelRuns(channel.Feishu)[0].ID
+	runID := e.s.channels().Runs(channel.Feishu)[0].ID
 	// Production posts progress from the registered watcher under its progress lock. Use the same ownership here instead
 	// of racing the watcher's initial devices.list or a lifecycle change while calling the sink directly.
-	waitFor(t, "topic run watcher", func() bool { _, prog := e.s.channelRunByID(runID); return prog != nil })
-	_, prog := e.s.channelRunByID(runID)
-	prog.mu.Lock()
-	r, live := e.s.channelRunByID(runID)
-	if r == nil || live != prog {
-		prog.mu.Unlock()
+	waitFor(t, "topic run watcher", func() bool { _, ok := e.s.channels().Turn(runID); return ok })
+	turn, _ := e.s.channels().Turn(runID)
+	release, open := turn.HoldProgress()
+	r := turn.Run()
+	if !open || !runWaits(e.s, runID) {
+		release()
 		t.Fatal("topic run changed before its progress post")
 	}
-	feishuSink{e.s}.progress(ctx, r, time.Second, []string{"读文件"}, "")
-	prog.mu.Unlock()
+	feishuSink{e.s}.progress(ctx, &r, time.Second, []string{"读文件"}, "")
+	release()
 	var card string
 	for _, p := range e.f.appParams(AppFeishu, FeishuPost) {
 		if c, _ := p["card"].(string); strings.Contains(c, `"a":"stop"`) && p["chat_id"] == testChat {
@@ -669,7 +660,7 @@ func TestStopButtonOnATopicsProgressCard(t *testing.T) {
 		t.Fatalf("no progress card with a Stop button went into the topic: %v", e.f.appParams(AppFeishu, FeishuPost))
 	}
 	// Stop acts only from the run's current progress card (#12710): press it on that card's own message.
-	mid := e.s.channelRuns(channel.Feishu)[0].Ext["card"]
+	mid := e.s.channels().Runs(channel.Feishu)[0].Ext["card"]
 	if mid == "" {
 		t.Fatal("the run does not record its progress card")
 	}
@@ -837,4 +828,115 @@ func TestRequestFromAnotherChatKeepsItsOpeningWords(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestOrdinaryGroupMentionAnchorsThreadAndFollowUpRoutesBack(t *testing.T) {
+	needsLarkLayer(t)
+	deliverFrom := func(e *threadEnv, ev botcard.MessageEvent, from string) {
+		t.Helper()
+		raw, err := json.Marshal(ev)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := e.s.FeishuMessage(context.Background(), FeishuMessage{Event: raw, From: from}); err != nil {
+			t.Fatalf("feishu.message %s: %v", ev.Message.MessageID, err)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := e.s.larkModule().Wait(ctx); err != nil {
+			t.Fatalf("wait %s: %v", ev.Message.MessageID, err)
+		}
+		e.s.todos.titling.Wait()
+	}
+
+	t.Run("answer_only routes top-level mention to main with message anchor", func(t *testing.T) {
+		e := newThreadEnv(t, nil)
+		e.topicModes[testChat] = assistantwire.TopicAnswerOnly
+		ev := rootEvent("om_top1", "@_user_1 帮我看下方案")
+		ev.Message.ThreadID = ""
+		ev.Message.Mentions = []botcard.Mention{{Key: "@_user_1", ID: botcard.UserID{OpenID: "ou_bot"}, Name: "Persona"}}
+		deliverFrom(e, ev, FeishuFromGroupMention)
+
+		h := onlyHandoff(t, e.f)
+		if h.machine != "server" || h.session != "m1" || !strings.Contains(h.text, "帮我看下方案") {
+			t.Fatalf("handed over: %+v", h)
+		}
+		runs := e.s.channels().Runs(channel.Feishu)
+		if len(runs) != 1 || runs[0].ReplyTo != "om_top1" || runs[0].Ext["chat"] != testChat || runs[0].Ext["thread"] != "om_top1" {
+			t.Fatalf("runs %+v", runs)
+		}
+	})
+
+	t.Run("always_todo opens todo on top-level mention and follow-up in created thread matches root", func(t *testing.T) {
+		e := newThreadEnv(t, nil)
+		e.topicModes[testChat] = assistantwire.TopicAlwaysTodo
+		ev := rootEvent("om_top2", "@_user_1 整理发布清单")
+		ev.Message.ThreadID = ""
+		ev.Message.Mentions = []botcard.Mention{{Key: "@_user_1", ID: botcard.UserID{OpenID: "ou_bot"}, Name: "Persona"}}
+		deliverFrom(e, ev, FeishuFromGroupMention)
+
+		todo := onlyTodo(e.s)
+		if todo.Thread == nil || todo.Thread.ChatID != testChat || todo.Thread.ThreadID != "om_top2" {
+			t.Fatalf("todo thread = %+v", todo.Thread)
+		}
+		// Attach an agent to the to-do, then send a follow-up reply carrying Feishu's newly created thread_id + root_id.
+		e.must("PUT", "/api/v1/todos/"+todo.ID+"/agents/box/agent01", "")
+		follow := topicEvent("om_follow2", "补上回滚步骤")
+		follow.Message.ThreadID = "omt_created"
+		follow.Message.RootID = "om_top2"
+		follow.Message.ParentID = "om_top2"
+		deliverFrom(e, follow, "")
+
+		got := handoffs(e.f)
+		if len(got) != 2 || got[1].machine != "box" || got[1].session != "agent01" || !strings.Contains(got[1].text, "补上回滚步骤") {
+			t.Fatalf("follow-up did not route to bound todo agent: %+v", got)
+		}
+	})
+
+	t.Run("space-bound ordinary group promotes root session binding to created thread", func(t *testing.T) {
+		e, fd := newSpaceThreadEnv(t, "research")
+		ev := rootEvent("om_space1", "@_user_1 按模板整理笔记")
+		ev.Message.ThreadID = ""
+		ev.Message.Mentions = []botcard.Mention{{Key: "@_user_1", ID: botcard.UserID{OpenID: "ou_bot"}, Name: "Persona"}}
+		deliverFrom(e, ev, FeishuFromGroupMention)
+
+		runs := e.s.channels().Runs(channel.Feishu)
+		if len(runs) != 1 || runs[0].SessionID == "" || runs[0].SessionID == "m1" || runs[0].Ext["thread"] != "om_space1" {
+			t.Fatalf("expected isolated space run anchored on om_space1, got %+v", runs)
+		}
+		sess1 := runs[0].SessionID
+		sessList := []proto.Session{
+			{SessionID: "m1", MachineID: "server", Cwd: "/home/me/.persona/assistant", Assistant: true},
+			{SessionID: sess1, MachineID: "server", Cwd: "/home/me/.persona/tracks/research", Assistant: true, Space: "research"},
+		}
+		fd.setSessions("server", sessList)
+		e.sessions("server", sessList...)
+
+		follow := topicEvent("om_space2", "补充第二轮结论")
+		follow.Message.ThreadID = "omt_space_created"
+		follow.Message.RootID = "om_space1"
+		follow.Message.ParentID = "om_space1"
+		deliverFrom(e, follow, "")
+
+		got := handoffs(e.f)
+		if len(got) != 1 || got[0].session != sess1 || !strings.Contains(got[0].text, "补充第二轮结论") {
+			t.Fatalf("follow-up did not route to bound space session %q: %+v", sess1, got)
+		}
+		if e.f.sent() != 1 {
+			t.Fatalf("follow-up unexpectedly started a second conversation (sends=%d)", e.f.sent())
+		}
+	})
+
+	t.Run("unflagged empty thread_id stays dropped", func(t *testing.T) {
+		e := newThreadEnv(t, nil)
+		e.topicModes[testChat] = assistantwire.TopicAnswerOnly
+		ev := rootEvent("om_top3", "@_user_1 没带标记")
+		ev.Message.ThreadID = ""
+		ev.Message.Mentions = []botcard.Mention{{Key: "@_user_1", ID: botcard.UserID{OpenID: "ou_bot"}, Name: "Persona"}}
+		deliverFrom(e, ev, "")
+
+		if got := handoffs(e.f); len(got) != 0 {
+			t.Fatalf("unflagged empty thread_id was handed over: %+v", got)
+		}
+	})
 }

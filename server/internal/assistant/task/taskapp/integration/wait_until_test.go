@@ -11,7 +11,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant"
-	"github.com/nwverse/persona/server/internal/assistant/settings"
+	"github.com/nwverse/persona/server/internal/assistant/settings/permissions"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devices"
@@ -61,6 +61,11 @@ func (d *waitUntilDevices) Canonical(id string) string { return id }
 
 func (d *waitUntilDevices) CallNode(ctx context.Context, device, method string, params json.RawMessage) (json.RawMessage, error) {
 	return d.hub.DeviceCall(ctx, assistant.DeviceCall{Device: device, Method: method, Params: params})
+}
+
+func (d *waitUntilDevices) Session(id, sid string) (proto.Session, bool) {
+	rows, ok := d.Sessions(id)
+	return sessionIn(rows, ok, sid)
 }
 
 func (d *waitUntilDevices) Sessions(id string) ([]proto.Session, bool) {
@@ -274,7 +279,7 @@ func setupWaitUntilEnv(t *testing.T) (*assistant.Service, *waitUntilIntegrationH
 		"main":                    "main0001",
 		"leaders":                 []string{"lead0001"},
 		"wait_until":              true,
-		"orchestration_policy":    settings.OrchestrationAutonomous,
+		"orchestration_policy":    permissions.OrchestrationAutonomous,
 		"park_watch_auto_approve": false,
 	}); err != nil {
 		t.Fatal(err)
@@ -287,7 +292,7 @@ func setupWaitUntilEnv(t *testing.T) (*assistant.Service, *waitUntilIntegrationH
 		proto.Session{SessionID: "wrk00001", MachineID: "box", Agent: "claude", Status: proto.StatusIdle, State: proto.StateIdle, PaneID: "%1", Cwd: "/code/app"},
 		proto.Session{SessionID: "wrk00002", MachineID: "box", Agent: "claude", Status: proto.StatusIdle, State: proto.StateIdle, PaneID: "%2", Cwd: "/code/app"},
 	)
-	svc := assistant.New(assistant.Options{Hub: hub, Devices: newWaitUntilDevices(hub), Store: func() assistant.Store { return st }, Logf: func(string, ...any) {}})
+	svc := newService(assistant.Options{Hub: hub, Devices: newWaitUntilDevices(hub), Store: func() assistant.Store { return st }, Logf: func(string, ...any) {}})
 	res, err := runToolJSON(t, svc, "lead0001", "agent_send", map[string]any{
 		"machine": "box", "session_id": "wrk00001", "text": "Finish PR checks",
 		"task": map[string]any{"title": "Finish PR checks", "done_when": []string{"PR merged"}},
@@ -330,7 +335,7 @@ func TestWaitUntilExpiredBeforeSweepRegistersNewRound(t *testing.T) {
 	st.sups[todoID] = row
 	st.mu.Unlock()
 
-	reloaded := assistant.New(assistant.Options{Hub: hub, Devices: newWaitUntilDevices(hub), Store: func() assistant.Store { return st }, Logf: func(string, ...any) {}})
+	reloaded := newService(assistant.Options{Hub: hub, Devices: newWaitUntilDevices(hub), Store: func() assistant.Store { return st }, Logf: func(string, ...any) {}})
 	nextArgs := json.RawMessage(`{"reason":"Hub deploys target commit (round 2)","until":"2h","deploy_contains":{"environment":"local_hub","repository":"nwverse/persona","commit":"0123456789abcdef0123456789abcdef01234567"}}`)
 	res = callAgentTool(t, reloaded, "box", "wrk00001", "wait_until", nextArgs)
 	if res.IsError {
@@ -509,7 +514,7 @@ func TestWaitUntilSupervisorParkWithoutLiveAgentStaysSupervisorOwned(t *testing.
 	}); err != nil {
 		t.Fatal(err)
 	}
-	svc := assistant.New(assistant.Options{Hub: hub, Devices: newWaitUntilDevices(hub), Store: func() assistant.Store { return st }, Logf: func(string, ...any) {}})
+	svc := newService(assistant.Options{Hub: hub, Devices: newWaitUntilDevices(hub), Store: func() assistant.Store { return st }, Logf: func(string, ...any) {}})
 	parkArgs, _ := json.Marshal(map[string]any{
 		"todo_id":    todoID,
 		"verdict":    "parked",

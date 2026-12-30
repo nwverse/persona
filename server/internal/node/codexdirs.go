@@ -5,7 +5,7 @@ import (
 	"encoding/json"
 	"slices"
 
-	"github.com/nwverse/persona/server/internal/agentexec/codex/codexhome"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -14,7 +14,7 @@ import (
 // installation, SQLite/rollout indexing, remote attachment and session listing. The node's own default home
 // (~/.codex / LegacyHome) is never blocked.
 
-func (n *Node) defaultCodexHomesLocked(pass *codexListPass) (def, legacy string) {
+func (n *Node) defaultCodexHomesLocked(pass *listFS) (def, legacy string) {
 	def = canonicalCodexHomeIn(n.codexHome(), n.home, pass)
 	if n.codices != nil {
 		legacy = n.codices.config.LegacyHome
@@ -22,59 +22,40 @@ func (n *Node) defaultCodexHomesLocked(pass *codexListPass) (def, legacy string)
 	return def, legacy
 }
 
-func isDefaultCodexHome(canon, def, legacy string) bool {
-	return codexhome.IsDefaultHome(canon, def, legacy)
-}
-
-func (n *Node) codexDirBlockedBy(raw, canon, def, legacy string, patterns []string, pass *codexListPass) bool {
-	if len(patterns) == 0 || (raw == "" && canon == "") {
-		return false
-	}
-	if canon == "" {
-		canon = canonicalCodexHomeIn(raw, n.home, pass)
-	}
-	if isDefaultCodexHome(canon, def, legacy) {
-		return false
-	}
-	if raw != "" && isDefaultCodexHome(canonicalCodexHomeIn(raw, n.home, pass), def, legacy) {
-		return false
-	}
-	homeReal := realHome(n.home)
-	if raw != "" && proto.DirPatternMatchedOn(raw, n.home, homeReal, patterns) != "" {
-		return true
-	}
-	return canon != "" && proto.DirPatternMatchedOn(canon, n.home, homeReal, patterns) != ""
+func (n *Node) codexDirBlockedBy(raw, canon, def, legacy string, patterns []string, pass *listFS) bool {
+	return codexhome.NewHomeBlocker(n.home, func() string {
+		return realHome(n.home)
+	}, func(raw string) string {
+		return canonicalCodexHomeIn(raw, n.home, pass)
+	}).Blocked(raw, canon, def, legacy, patterns)
 }
 
 // codexDirBlockedLocked checks whether home matches the active blocklist. Caller holds n.codices.mu.
 func (n *Node) codexDirBlockedLocked(home string) bool {
-	if n == nil || n.codices == nil || len(n.codices.blockedDirs) == 0 {
+	if n == nil || n.codices == nil {
 		return false
 	}
-	def, legacy := n.defaultCodexHomesLocked(nil)
-	return n.codexDirBlockedBy(home, canonicalCodexHome(home, n.home), def, legacy, n.codices.blockedDirs, nil)
+	return n.codexDirBlockedWith(home, n.codices.config.LegacyHome, n.codices.blockedDirs, nil)
 }
 
-// codexDirBlocked reports whether home matches any blocked Codex directory pattern. The default home is never blocked.
-func (n *Node) codexDirBlocked(home string) bool {
-	return n.codexDirBlockedIn(home, nil)
+func (n *Node) codexDirBlockedWith(home, legacy string, patterns []string, pass *listFS) bool {
+	if len(patterns) == 0 {
+		return false
+	}
+	def := canonicalCodexHomeIn(n.codexHome(), n.home, pass)
+	return n.codexDirBlockedBy(home, canonicalCodexHomeIn(home, n.home, pass), def, legacy, patterns, pass)
 }
 
 // The default home's canonical path is shared with the pass's other path lookups. The blocklist and legacy home
 // are still read from the registry so a configuration update is visible during a rebuild.
-func (n *Node) codexDirBlockedIn(home string, pass *codexListPass) bool {
+func (n *Node) codexDirBlockedIn(home string, pass *listFS) bool {
 	if n == nil || n.codices == nil {
 		return false
 	}
 	n.codices.mu.Lock()
-	if len(n.codices.blockedDirs) == 0 {
-		n.codices.mu.Unlock()
-		return false
-	}
-	patterns := slices.Clone(n.codices.blockedDirs)
-	def, legacy := n.defaultCodexHomesLocked(pass)
+	legacy, patterns := n.codices.config.LegacyHome, slices.Clone(n.codices.blockedDirs)
 	n.codices.mu.Unlock()
-	return n.codexDirBlockedBy(home, canonicalCodexHomeIn(home, n.home, pass), def, legacy, patterns, pass)
+	return n.codexDirBlockedWith(home, legacy, patterns, pass)
 }
 
 // setBlockedCodexDirs applies the hub's blocked Codex directory patterns (node.configure codex_dirs_blocked),
@@ -148,6 +129,7 @@ func (n *Node) removeCodexHomesLocked(shouldRemove func(string) bool) ([]string,
 		delete(r.unknownDesktopAsks, id)
 		delete(r.config.Joined, id)
 	}
+	codexhome.DropHomeKeys(r.listedHomes, shouldRemove)
 	codexhome.DropHomeKeys(r.appThreadsGen, shouldRemove)
 	codexhome.DropHomeKeys(r.rolloutSnaps, shouldRemove)
 	codexhome.DropHomeKeys(r.stdioHomes, shouldRemove)
@@ -248,7 +230,7 @@ func (n *Node) listCodexDirs() []proto.CodexDir {
 		if !blocked {
 			sessions = threadCounts[canon]
 			if sessions == 0 {
-				sessions = countCodexRolloutFiles(canon)
+				sessions = codexhome.CountRolloutFiles(canon)
 			}
 		}
 		out = append(out, proto.CodexDir{
@@ -264,15 +246,13 @@ func (n *Node) listCodexDirs() []proto.CodexDir {
 		add(defaultHome, "default", true)
 	}
 	for _, h := range homes {
-		add(h, "found", isDefaultCodexHome(canonicalCodexHome(h, n.home), def, legacy))
+		add(h, "found", codexhome.IsDefaultHome(canonicalCodexHome(h, n.home), def, legacy))
 	}
 	for _, h := range found {
-		add(h, "found", isDefaultCodexHome(canonicalCodexHome(h, n.home), def, legacy))
+		add(h, "found", codexhome.IsDefaultHome(canonicalCodexHome(h, n.home), def, legacy))
 	}
 	if out == nil {
 		return []proto.CodexDir{}
 	}
 	return out
 }
-
-func countCodexRolloutFiles(home string) int { return codexhome.CountRolloutFiles(home) }

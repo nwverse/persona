@@ -188,18 +188,19 @@ describe("live Settings previews", () => {
     expect(value("reply-motion")).toBe("static");
 
     expect(preview("translation").querySelector("[data-preview-original]")).not.toBeNull();
-    const select = find<HTMLSelectElement>('[data-settings-row="translate-reply-display"] select');
-    act(() => {
-      select.value = "translation";
-      select.dispatchEvent(new Event("change", { bubbles: true }));
-    });
+    const select = find<HTMLButtonElement>('[data-settings-row="translate-reply-display"] [data-settings-select]');
+    act(() => select.click());
+    const translationOnly = [...document.querySelectorAll<HTMLButtonElement>('[role="menuitemradio"]')]
+      .find((el) => el.textContent?.trim() === t("chat-messageactions.translation_only"));
+    if (!translationOnly) throw new Error("Missing translation_only menu item");
+    act(() => translationOnly.click());
     expect(value("translation")).toBe("translation");
     expect(defaultReplyMode()).toBe("translation");
     expect(preview("translation").querySelector("[data-preview-original]")).toBeNull();
   });
 
-  it("shows six examples controlled by the main check-in switch and one independent reminder", async () => {
-    let saved = { enabled: false, decide: true, auto_continue: true, wake: true, tool_loop: true, closeout: true, closeout_ask: true, reply_reminder_minutes: 45 };
+  it("shows six examples controlled by the main check-in switch and two independent rules", async () => {
+    let saved = { enabled: false, decide: true, auto_continue: true, wake: true, tool_loop: true, closeout: true, closeout_ask: true, transient_retry: false, reply_reminder_minutes: 45 };
     request.mockImplementation(async (_path, init) => {
       if (init?.method === "PUT") saved = init.json as typeof saved;
       return saved;
@@ -207,21 +208,24 @@ describe("live Settings previews", () => {
     await render(<TriageSettings />);
     const group = (id: string) => find(`[role="group"][aria-labelledby]:has([data-triage-preview="${id}"])`);
     const followUp = group("auto_continue");
-    const reminder = group("reply_reminder");
     const dependent = [...followUp.querySelectorAll<HTMLButtonElement>('[role="switch"]')];
     expect(dependent).toHaveLength(6);
     expect(dependent.every((item) => item.disabled && item.getAttribute("aria-checked") === "true")).toBe(true);
     expect([...followUp.querySelectorAll<HTMLElement>("[data-triage-preview]")].every((item) => item.dataset.previewValue === "false")).toBe(true);
+    expect(triageExample("transient_retry").dataset.previewValue).toBe("false");
     expect(triageExample("reply_reminder").dataset.previewValue).toBe("true");
     expect(triageExample("reply_reminder").textContent).toContain("45");
 
-    await click('[role="switch"]', reminder);
+    await click('[data-settings-row="triage-transient-retry"] [role="switch"]');
+    expect(triageExample("transient_retry").dataset.previewValue).toBe("true");
+    await click('[data-settings-row="triage-reply-reminder"] [role="switch"]');
     expect(triageExample("reply_reminder").dataset.previewValue).toBe("false");
     const master = find<HTMLButtonElement>(`[role="switch"][aria-label="${t("settings-triagesettings.title")}"]`);
     await act(async () => master.click());
     expect(dependent.every((item) => !item.disabled)).toBe(true);
     expect(triageExample("enabled").textContent).toContain(t("settings-triage.waiting_for_checks"));
     expect(triageExample("wake").dataset.previewValue).toBe("true");
+    expect(triageExample("transient_retry").dataset.previewValue).toBe("true");
     expect(triageExample("reply_reminder").dataset.previewValue).toBe("false");
     await click('[data-settings-row="triage-wake"] [role="switch"]');
     expect(triageExample("wake").dataset.previewValue).toBe("false");

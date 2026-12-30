@@ -1,3 +1,5 @@
+//go:build !node_shard || node_assistant
+
 package node
 
 import (
@@ -9,11 +11,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec"
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/osproc"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // keptProc starts cat as a conversation's process: what is written to it comes back as its output.
-func keptProc(t *testing.T, n *Node, id, agent string) *assistantProc {
+func keptProc(t *testing.T, n *Node, id, agent string, started ...func(*procNow)) *nodeassistant.Process {
 	t.Helper()
 	cmd := exec.Command("cat")
 	cmd.SysProcAttr = osproc.GroupAttr()
@@ -28,11 +33,12 @@ func keptProc(t *testing.T, n *Node, id, agent string) *assistantProc {
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
-	p := &assistantProc{id: id, agent: agent, cmd: cmd, stdin: stdin, exited: make(chan struct{}), born: time.Now()}
-	liveAssistants.Store(p, struct{}{}) // as spawnClaude does
+	p := procNow{ProcessStart: agentexec.ProcessStart{ID: agentexec.SessionID(id), Agent: agent, Cmd: cmd, Stdin: stdin, Born: time.Now()}}.proc(started...)
+	exitWatched(p)
+	p.Lives() // as spawnClaude does
 	go n.readAssistant(p, stdout)
-	go func() { _ = cmd.Wait(); liveAssistants.Delete(p); close(p.exited) }()
-	t.Cleanup(func() { p.stop() })
+	go func() { _ = cmd.Wait(); p.Ended(); p.ExitHandled() }()
+	t.Cleanup(func() { p.Stop() })
 	n.processes.Register(id, "", p)
 	return p
 }
@@ -45,29 +51,20 @@ func TestResidentNodeKeepsConversations(t *testing.T) {
 	a.keeperState, b.keeperState = k, k
 	p := keptProc(t, a, id, "claude")
 	cx := keptProc(t, a, codexID, "codex")
-	cx.cx = &codexConn{n: a, p: cx, key: "codex-key"}
+	a.bindOwner(cx)
+	nodeassistant.NewCodexConn(cx, agentexec.CodexLink{Key: "codex-key"}, nil, nil, nil)
 	a.processes.Register("", "codex-key", cx)
+	time.AfterFunc(50*time.Millisecond, a.execution().Held().Take(id)) // a message held for a rewind is on its way
 	a.handOverAssistants()
-	if a.processes.Count() != 0 {
-		t.Fatal("the ended connection's Node still has conversations")
-	}
-	if !cx.alive() {
-		t.Fatal("the Codex conversation was stopped with the connection")
-	}
-
-	if !p.alive() {
-		t.Fatal("the claude conversation was stopped with the connection")
-	}
-
+	_, sent := a.execution().Held().TryTake(id)
+	w63Check(t, sent, "handover raced a held message")
+	w63Check(t, a.processes.Count() == 0, "ended connection retained conversations")
+	w63Check(t, cx.Alive() && p.Alive(), "handover stopped a conversation")
 	b.state.put(id, sessionState{Launcher: "claude", Cwd: "/home/u/.persona/assistant"})
 	adopted := k.adopt(b)
-	if len(adopted) != 2 || b.processes.Session(id) != p || b.processes.Session(codexID) != cx {
-		t.Fatalf("not taken over: %v", adopted)
-	}
-	if b.processes.Provisional("codex-key") != cx || a.processes.Count() != 0 || cx.ownerOr(a) != b {
-		t.Fatal("Codex MCP identity did not move to the new connection")
-	}
-	if _, err := p.stdin.Write([]byte(`{"type":"system","subtype":"background_tasks_changed","tasks":[{"description":"watch the deploy"}]}` + "\n")); err != nil {
+	w63Check(t, len(adopted) == 2 && b.processes.Session(id) == p && b.processes.Session(codexID) == cx && p.Adopted(), "adoption or runner marker missing")
+	w63Check(t, b.processes.Provisional("codex-key") == cx && a.processes.Count() == 0 && ownerOf(cx, a) == b, "Codex identity did not move")
+	if _, err := nowOf(p).Stdin.Write([]byte(`{"type":"system","subtype":"background_tasks_changed","tasks":[{"description":"watch the deploy"}]}` + "\n")); err != nil {
 		t.Fatal(err)
 	}
 	deadline := time.Now().Add(5 * time.Second)
@@ -80,19 +77,29 @@ func TestResidentNodeKeepsConversations(t *testing.T) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	if !AssistantsBusy() {
-		t.Fatal("a conversation waiting on a background task is busy: a restart of the node waits for it")
-	}
+	w63Check(t, AssistantsBusy(), "background work must count as busy")
+	b.dir = t.TempDir()
+	b.state.put(codexID, sessionState{Launcher: "codex"})
+	cx.HoldTurn()
 	b.handOverAssistants()
 	k.stopAll() // the resident node itself ends
 	select {
-	case <-p.exited:
+	case <-p.Exited():
 	case <-time.After(5 * time.Second):
 		t.Fatal("stopAll left the process running")
 	}
-	if AssistantsBusy() {
-		t.Fatal("an exited conversation is still counted")
-	}
+	w63Check(t, !AssistantsBusy(), "an exited conversation is still counted")
+	w63Check(t, b.StopCause(id) == proto.StopUnknown && b.StopCause(codexID) == proto.StopRestart, "only a busy turn was interrupted")
+	c := assistantNode(t)
+	c.dir = b.dir
+	c.state.put(codexID, sessionState{Launcher: "codex"})
+	hub := map[string]sessionState{}
+	tasksHub(t, c, hub)
+	c.replayAssistantRestarts()
+	w63Check(t, c.StopCause(codexID) == proto.StopRestart && hub[codexID].StopCause == proto.StopRestart, "lost restart after disconnected shutdown")
+	c.inputAccepted(t.Context(), codexID, hub[codexID].StopCauseAt, false)
+	c.replayAssistantRestarts()
+	w63Check(t, c.StopCause(codexID) == proto.StopUnknown, "replayed a consumed restart")
 }
 
 // A relay waits for a restarting resident node (socket refused) once it is back, even while the stale socket is removed and the new one not yet listening; with no resident node at all it does not wait.
@@ -148,22 +155,22 @@ func TestW63RestartDetachKeepsRecoveryChain(t *testing.T) {
 	n, k := assistantNode(t), newAssistantKeeper()
 	n.keeperState = k
 	id := "w63-restart"
-	p := &assistantProc{id: id, agent: "claude", exited: make(chan struct{})}
+	p := testProc(agentexec.ProcessStart{ID: agentexec.SessionID(id), Agent: "claude"})
 	n.processes.Register(id, "", p)
 	k.registerSession(p)
 	r := &assistantTurnRecovery{proc: p, switched: true}
 	k.recovery.Set(id, r)
 	w63Check(t, n.detachAssistantForRestart(p, nil, true), "restart detach refused the active process")
 	w63Check(t, k.recovery.Lookup(id) == r && !k.sessions.Has(id, p), "detach lost the chain or kept the authority")
-	q := &assistantProc{id: id, agent: "claude", exited: make(chan struct{})}
+	q := testProc(agentexec.ProcessStart{ID: agentexec.SessionID(id), Agent: "claude"})
 	n.noteAssistantRecoveryProcess(withAssistantRecovery(context.Background(), r, true), q)
 	w63Check(t, r.proc == q && r.switched, "rebind did not move the retained chain to the successor")
-	p2 := &assistantProc{id: "w63-stop", agent: "claude", exited: make(chan struct{})}
-	n.processes.Register(p2.id, "", p2)
+	p2 := testProc(agentexec.ProcessStart{ID: "w63-stop", Agent: "claude"})
+	n.processes.Register(p2.ID(), "", p2)
 	k.registerSession(p2)
-	k.recovery.Set(p2.id, &assistantTurnRecovery{proc: p2})
+	k.recovery.Set(p2.ID(), &assistantTurnRecovery{proc: p2})
 	n.retireAuthority(true, p2, false)
-	w63Check(t, k.recovery.Lookup(p2.id) == nil && !k.sessions.Has(p2.id, p2), "terminal retire did not clear the chain")
+	w63Check(t, k.recovery.Lookup(p2.ID()) == nil && !k.sessions.Has(p2.ID(), p2), "terminal retire did not clear the chain")
 }
 
 // keep discarding a stopped-but-unreaped proc deletes exactly its own chain, so adoption never leaves the next Node
@@ -172,19 +179,19 @@ func TestW63KeepStoppedProcClearsExactRecovery(t *testing.T) {
 	n, k := assistantNode(t), newAssistantKeeper()
 	n.keeperState = k
 	id := "w63-keep"
-	p := &assistantProc{id: id, agent: "claude", exited: make(chan struct{})}
-	p.stopped.Store(true)
+	p := testProc(agentexec.ProcessStart{ID: agentexec.SessionID(id), Agent: "claude"})
+	p.Stop()
 	k.registerSession(p)
 	k.recovery.Set(id, &assistantTurnRecovery{proc: p})
-	stop := k.keep(n, map[string]*assistantProc{id: p})
+	stop := k.keep(n, map[string]*nodeassistant.Process{id: p})
 	w63Check(t, len(stop) == 1 && stop[0] == p && k.recovery.Lookup(id) == nil, "keep did not clear the stopped proc chain")
 	next := assistantNode(t)
 	next.keeperState = k
 	w63Check(t, len(k.adopt(next)) == 0 && next.recoveryReg().Lookup(id) == nil, "adopt left the new Node falsely recovering")
-	q := &assistantProc{id: id, agent: "claude", exited: make(chan struct{})}
+	q := testProc(agentexec.ProcessStart{ID: agentexec.SessionID(id), Agent: "claude"})
 	r2 := &assistantTurnRecovery{proc: q}
 	k.recovery.Set(id, r2)
-	k.keep(n, map[string]*assistantProc{id: p})
+	k.keep(n, map[string]*nodeassistant.Process{id: p})
 	w63Check(t, k.recovery.Lookup(id) == r2 && r2.proc == q, "stale discard deleted the replacement's rebound row")
 }
 
@@ -194,7 +201,7 @@ func TestW63aDirectRestoreBirthAndAdoptIsStable(t *testing.T) {
 	k, n := newAssistantKeeper(), assistantNode(t)
 	n.keeperState = k
 	p := fakeAssistantProc(id, 5301, "", false, false)
-	p.cx = &codexConn{p: p, key: key}
+	nodeassistant.NewCodexConn(p, agentexec.CodexLink{Key: key}, nil, nil, nil)
 	n.publishSession(p)
 	w63Check(t, n.processes.Session(id) == p && n.processes.Provisional(key) == p && k.sessions.Has(id, p), "direct birth missed a table")
 	gen := k.router.Snapshot().Generation()
@@ -210,8 +217,34 @@ func TestW63aDirectRestoreDeadBeforeAdoptEvicted(t *testing.T) {
 	k, n := newAssistantKeeper(), assistantNode(t)
 	n.keeperState = k
 	p := fakeAssistantProc(id, 5302, "", false, false)
-	p.cx = &codexConn{p: p, key: key}
+	exitWatched(p)
+	nodeassistant.NewCodexConn(p, agentexec.CodexLink{Key: key}, nil, nil, nil)
 	n.publishSession(p)
-	close(p.exited)
+	exits(p)
 	w63Check(t, len(k.adopt(n)) == 0 && n.processes.Session(id) == nil && n.processes.Provisional(key) == nil && !k.sessions.Present(id), "dead direct proc leaked a table")
+}
+
+func TestShutdownKeepsExplicitStops(t *testing.T) {
+	n := assistantNode(t)
+	for _, cause := range []proto.StopCause{proto.StopUser, proto.StopExit, proto.StopIdle, proto.StopTaskCompleted} {
+		id := cause.String()
+		n.state.put(id, sessionState{StopCause: cause})
+		n.publishSession(testProcAt(agentexec.ProcessStart{ID: agentexec.SessionID(id)}, agentexec.ProcessRun{Busy: true}, modelExecution{}))
+		n.stopAllAssistants()
+		w63Check(t, n.StopCause(id) == cause, "shutdown replaced "+id)
+	}
+}
+
+// fakeAssistantProc is a conversation's process-table entry for pid without a
+// real process: dead closes exited (exit handled), reaped marks only that Wait
+// returned (its group is being swept).
+func fakeAssistantProc(id string, pid int, start string, dead, reaped bool) *nodeassistant.Process {
+	p := testProc(agentexec.ProcessStart{ID: agentexec.SessionID(id), Agent: "claude", Cmd: &exec.Cmd{Process: &os.Process{Pid: pid}}, PIDStart: start})
+	if dead {
+		alreadyEnded(p)
+	}
+	if reaped {
+		p.WaitedFor()
+	}
+	return p
 }

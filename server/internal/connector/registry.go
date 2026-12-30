@@ -56,6 +56,8 @@ type Registry struct {
 	workers   sync.WaitGroup
 	// sent is told of every gated write that went out (SetSent).
 	sent func(ctx context.Context, s Sent)
+	// callerRoleAudit persists safe attribution when a caller_roles rule lets a write through without a card.
+	callerRoleAudit CallerRoleAuditSink
 	// ledgerGuard authorizes writes of declared ledger policies (SetLedgerGuard); batches are the write batches the
 	// user allowed with one card (write_policy_gate.go).
 	ledgerGuard LedgerGuard
@@ -110,10 +112,24 @@ func (r *Registry) SetAutoAllowed(f func(ctx context.Context, ruleID, connector,
 	r.mu.Unlock()
 }
 
+// SetBatchGrantStore binds s for WritePolicy batch grant persistence and immediately loads valid unexpired grants.
+func (r *Registry) SetBatchGrantStore(s BatchGrantStore) {
+	if r == nil {
+		return
+	}
+	r.batches.setStore(s, batchNow())
+}
+
 func (r *Registry) autoAllowedHook() func(ctx context.Context, ruleID, connector, action string) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	return r.autoAllowed
+}
+
+func (r *Registry) callerRoleAuditHook() CallerRoleAuditSink {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.callerRoleAudit
 }
 
 func (r *Registry) userRuleUsed() func(ctx context.Context, id string, used int) {
@@ -321,6 +337,17 @@ func (r *Registry) ArchiveRevision(id string) uint64 {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	return r.archiveRevision[id]
+}
+
+// WithArchiveRevision drains a local write before the feed or its owner
+// can change. The caller resolves identity before entering this section.
+func (r *Registry) WithArchiveRevision(id string, revision uint64, publish func() error) error {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if r.archiveRevision[id] != revision || r.off[id] || r.feedsOff[id][FeedArchive] || r.currentLocked(id) == nil {
+		return errors.New("archive source changed")
+	}
+	return publish()
 }
 
 // Feeds says whether a connector's feed is on (every one is, until SetFeed says otherwise).
@@ -586,6 +613,7 @@ type PreparedAction struct {
 	connectorID         string
 	action              string
 	summary             string
+	preview             *proto.ApprovalMessagePreview
 	format              string
 	input               json.RawMessage
 	approvedPayloadHash string
@@ -606,6 +634,9 @@ func (p *PreparedAction) Action() string { return p.action }
 
 // Summary returns the card summary prepared by the connector and gate.
 func (p *PreparedAction) Summary() string { return p.summary }
+
+// Preview returns the optional canonical outbound message preview prepared by the connector.
+func (p *PreparedAction) Preview() *proto.ApprovalMessagePreview { return p.preview }
 
 // Format returns how the card draws Summary: connectorwire.FormatMarkdown, or "" for literal text.
 func (p *PreparedAction) Format() string { return p.format }
@@ -839,7 +870,7 @@ func (r *Registry) PrepareCall(ctx context.Context, name string, args json.RawMe
 		res := proto.TextResult("unknown tool "+name, true)
 		return nil, &res
 	}
-	plan := prepareGate(ctx, r.gateRules(), r.autoConfirmPolicies(), gatePolicy{ledger: r.ledger(), batches: &r.batches, autoAllowed: r.autoAllowedHook()}, c, a, name, args, r.userRuleUsed())
+	plan := prepareGate(ctx, r.gateRules(), r.autoConfirmPolicies(), gatePolicy{ledger: r.ledger(), batches: &r.batches, autoAllowed: r.autoAllowedHook(), callerRoleAudit: r.callerRoleAuditHook()}, c, a, name, args, r.userRuleUsed())
 	if plan.result != nil {
 		return nil, plan.result
 	}
@@ -849,6 +880,7 @@ func (r *Registry) PrepareCall(ctx context.Context, name string, args json.RawMe
 			connectorID:         c.ID(),
 			action:              name,
 			summary:             plan.summary,
+			preview:             plan.preview,
 			format:              plan.format,
 			input:               frozenInput,
 			approvedPayloadHash: PayloadHash(c.ID(), name, frozenInput),

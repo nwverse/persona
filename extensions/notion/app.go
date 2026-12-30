@@ -1,0 +1,187 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"log"
+	"sync"
+	"time"
+
+	"github.com/nwverse/persona/sdk/go/ext"
+)
+
+const connectorID = "notion"
+const pageUI = "pages"
+
+type app struct {
+	mu       sync.RWMutex
+	base     string
+	client   *client
+	hub      hubNotifier
+	receipts *writeStore
+	lastOK   time.Time
+	lastErr  error
+	now      func() time.Time
+}
+
+type hubNotifier interface{ Invalidate(string) error }
+
+func newApp() *app {
+	return &app{base: apiBase, client: newClient(apiBase, ""), receipts: newWriteStore("")}
+}
+
+func (a *app) init(_ context.Context, in *ext.Init, hub *ext.Hub) (map[string]any, error) {
+	if in == nil {
+		return nil, errors.New("missing init parameters")
+	}
+	store, err := openWriteStore(in.Info().DataDir)
+	if err != nil {
+		return nil, err
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	base := a.base
+	if base == "" {
+		base = apiBase
+	}
+	a.client, a.hub, a.receipts = newClient(base, in.Secrets["integration_secret"]), hub, store
+	a.lastOK, a.lastErr = time.Time{}, nil
+	return nil, nil
+}
+
+func (a *app) snapshot() (*client, hubNotifier, *writeStore) {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return a.client, a.hub, a.receipts
+}
+
+// nowUTC returns the current time in UTC. Tests inject a fixed clock through
+// app.now so time-window filters stay deterministic under TZ=UTC.
+func (a *app) nowUTC() time.Time {
+	if a != nil && a.now != nil {
+		return a.now().UTC()
+	}
+	return time.Now().UTC()
+}
+
+func (a *app) record(err error) {
+	a.recordFor(nil, err)
+}
+
+func (a *app) recordFor(cl *client, err error) {
+	if errors.Is(err, context.Canceled) || errors.Is(err, errNotFound) {
+		return
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if cl != nil && a.client != cl {
+		return
+	}
+	if err == nil {
+		a.lastOK, a.lastErr = time.Now(), nil
+	} else {
+		a.lastErr = err
+	}
+}
+
+func (a *app) status() map[string]any {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	state := "ok"
+	if a.client == nil || a.client.token == "" {
+		state = "not_configured"
+	} else if !validToken(a.client.token) {
+		state = "not_signed_in"
+	}
+	out := map[string]any{"state": state, "account": "Notion 共享页面"}
+	if a.lastErr != nil {
+		out["error"] = clipText(a.lastErr.Error(), 200)
+		switch {
+		case errors.Is(a.lastErr, errToken):
+			out["state"] = "not_signed_in"
+		case errors.Is(a.lastErr, errRateLimited):
+			out["state"] = "rate_limited"
+		case state == "ok":
+			out["state"] = "error"
+		}
+	} else if state == "not_signed_in" {
+		out["error"] = errToken.Error()
+	}
+	if !a.lastOK.IsZero() {
+		out["last_sync"] = a.lastOK
+	}
+	return out
+}
+
+func (a *app) connector(ctx context.Context, method string, raw json.RawMessage) (any, error) {
+	var in struct {
+		Contribution string          `json:"contribution"`
+		Name         string          `json:"name"`
+		Args         json.RawMessage `json:"args"`
+		RequestID    string          `json:"request_id"`
+	}
+	if len(raw) > maxConnectorParamBytes {
+		return nil, &ext.Error{Code: "invalid", Message: "connector parameters exceed limit"}
+	}
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) {
+		if err := checkStrictJSONObject(trimmed, maxConnectorParamBytes, false); err != nil {
+			return nil, &ext.Error{Code: "invalid", Message: "invalid connector parameters"}
+		}
+		if err := json.Unmarshal(trimmed, &in); err != nil {
+			return nil, &ext.Error{Code: "invalid", Message: "invalid connector parameters"}
+		}
+	}
+	if in.Contribution != "" && in.Contribution != connectorID {
+		return nil, ext.NoContribution(in.Contribution)
+	}
+	switch method {
+	case "status":
+		return a.status(), nil
+	case "tools.list":
+		return map[string]any{"tools": readTools}, nil
+	case "tools.call":
+		ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		defer cancel()
+		text, err := a.callTool(ctx, in.Name, in.Args)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"text": text}, nil
+	case "actions.list":
+		return map[string]any{"tools": actionTools}, nil
+	case "actions.describe":
+		return describeAction(in.Name, in.Args)
+	case "actions.do":
+		if err := validRequestID(in.RequestID); err != nil {
+			return nil, errors.New("actions.do needs a nonempty request_id of at most 128 characters")
+		}
+		ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		defer cancel()
+		return a.doAction(ctx, in.RequestID, in.Name, in.Args)
+	}
+	return nil, ext.UnknownMethod("connector." + method)
+}
+
+func main() {
+	log.SetFlags(0)
+	ext.Main(program(newApp()))
+}
+
+var about = func() (out struct{ ID, Version string }) {
+	if err := json.Unmarshal(manifest, &out); err != nil {
+		panic(err)
+	}
+	if out.ID == "" || out.Version == "" {
+		panic("invalid embedded extension manifest: missing id or version")
+	}
+	return out
+}()
+
+func program(a *app) ext.Program {
+	return ext.Program{ID: about.ID, Version: about.Version, Manifest: manifest, Init: a.init,
+		UI:         map[string]ext.Page{pageUI: {Render: a.render, Action: a.action}},
+		Namespaces: map[string]ext.Handler{"connector": a.connector}}
+}

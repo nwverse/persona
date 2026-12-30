@@ -7,11 +7,11 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"net/url"
 	"slices"
 	"strings"
-	"unicode/utf8"
 
+	"github.com/nwverse/persona/server/internal/assistant/decisionformat"
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
 	"github.com/nwverse/persona/server/internal/assistant/visualevidence"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -22,7 +22,7 @@ import (
 // Feishu / Lark grouped batch decision cards: surfaces pending decisions grouped by shared cause
 // (pendingDecisionGroups) on a mobile-first card using M2's decisionHeadlineAndDetail and
 // botcard.Panel, with two-step botcard.Confirm one-click confirmation ONLY for reversible,
-// non-P0 decisions that have a concrete recommended option. Every P0, neverDefault (irreversible or
+// non-P0 decisions that have a concrete recommended option. Every P0, acceptance.NeverDefault (irreversible or
 // visible_to_others), only_owner_knows, acceptance, non-reversible, or unrecommended decision is
 // strictly excluded from batch payloads (both at render time and server-side under the action lock)
 // and shown separately for individual review.
@@ -57,12 +57,12 @@ const (
 //   - Open, unanswered needs_user decision on an open to-do (not paused on an agent reply,
 //     explain_first response, recheck, or supervisor hand-back).
 //   - Concrete non-empty recommended option matching one of the decision's option labels.
-//   - Not neverDefault (irreversible / visible_to_others), not only_owner_knows, not P0
+//   - Not acceptance.NeverDefault (irreversible / visible_to_others), not only_owner_knows, not P0
 //     (decisionPushLevel != P0, failing closed on empty/unknown/acceptance/owner_action).
 //   - Reversible (a.Reversible == true), safe askRisk, not a manual terminal resume, and not
 //     an investigation finding-drop decision.
-func batchRecommendEligible(t Todo, a *acceptAsk) bool {
-	if a == nil || t.DoneAt != nil || !decideAsk(a) || !a.AcceptedAt.IsZero() {
+func batchRecommendEligible(t Todo, a *acceptance.Ask) bool {
+	if a == nil || t.DoneAt != nil || !a.IsDecision() || !a.AcceptedAt.IsZero() {
 		return false
 	}
 	if a.AgentReply != nil || a.Response != "" || !a.RecheckAt.IsZero() || ownerDecisionReturned(t.Supervision) {
@@ -76,13 +76,13 @@ func batchRecommendEligible(t Todo, a *acceptAsk) bool {
 		return false
 	}
 	why := strings.TrimSpace(a.WhyOwner)
-	if neverDefault(why) || why == whyOnlyOwnerKnow || decisionPushLevel(why) == assistantwire.LevelP0 {
+	if acceptance.NeverDefault(why) || why == whyOnlyOwnerKnow || decisionPushLevel(why) == assistantwire.LevelP0 {
 		return false
 	}
-	if !a.Reversible || a.manualTerminalRecommendation(t.Agents) {
+	if !a.Reversible || manualTerminalRecommendation(a, t.Agents) {
 		return false
 	}
-	if _, findingDrop := findingDropID(a.Reason); findingDrop {
+	if a.IsFindingDrop() {
 		return false
 	}
 	if a.VisualEvidence.HasAny() || len(a.Links) > 1 {
@@ -93,7 +93,7 @@ func batchRecommendEligible(t Todo, a *acceptAsk) bool {
 
 // batchIneligibleReasonKey returns the localized explanation key for why an open decision is
 // excluded from one-click batch confirmation and shown for individual review instead.
-func batchIneligibleReasonKey(t Todo, a *acceptAsk) string {
+func batchIneligibleReasonKey(t Todo, a *acceptance.Ask) string {
 	if a == nil {
 		return "assistant-reports.batch_reason_manual"
 	}
@@ -103,7 +103,7 @@ func batchIneligibleReasonKey(t Todo, a *acceptAsk) string {
 		return "assistant-reports.batch_reason_irreversible"
 	case why == whyVisible:
 		return "assistant-reports.batch_reason_visible"
-	case why == whyOnlyOwnerKnow:
+	case why == whyOnlyOwnerKnow, grantsByPress(a.Options, a.Recommend):
 		return "assistant-reports.batch_reason_owner_knows"
 	case why == whyAcceptance:
 		return "assistant-reports.batch_reason_acceptance"
@@ -113,7 +113,7 @@ func batchIneligibleReasonKey(t Todo, a *acceptAsk) string {
 		return "assistant-reports.batch_reason_not_reversible"
 	case a.VisualEvidence.HasAny():
 		return "assistant-reports.batch_reason_visual_evidence"
-	case a.manualTerminalRecommendation(t.Agents):
+	case manualTerminalRecommendation(a, t.Agents):
 		return "assistant-reports.batch_reason_manual"
 	default:
 		return "assistant-reports.batch_reason_manual"
@@ -122,7 +122,7 @@ func batchIneligibleReasonKey(t Todo, a *acceptAsk) string {
 
 type batchDecisionEntry struct {
 	todo         Todo
-	ask          acceptAsk
+	ask          acceptance.Ask
 	headline     string
 	detail       string
 	askID        string
@@ -147,7 +147,7 @@ type batchDecisionSection struct {
 // batchTodoPolicyBlocked reports whether task t (and optionally its pending ask a) is blocked
 // or redacted from Feishu batch decision cards under track/space isolation, private ("Just me")
 // turns, or content-level exitPolicy inspection (matching visual_evidence.go / todo_ask.go / briefing.go).
-func (s *Service) batchTodoPolicyBlocked(ctx context.Context, t Todo, a *acceptAsk) bool {
+func (s *Service) batchTodoPolicyBlocked(ctx context.Context, t Todo, a *acceptance.Ask) bool {
 	return s.askPolicyBlocked(ctx, t, a)
 }
 
@@ -255,40 +255,12 @@ func (s *Service) collectLarkDecisionGroups(ctx context.Context) (batchable []ba
 	return batchable, individual, total, nil
 }
 
-func clipCallbackLabel(label string, maxBytes int) string {
-	s := strings.TrimSpace(oneLine(label))
-	if s == "" || maxBytes <= 0 {
-		return ""
-	}
-	if len(s) <= maxBytes {
-		return s
-	}
-	const ellipsis = "…"
-	budget := maxBytes - len(ellipsis)
-	if budget <= 0 {
-		return ""
-	}
-	end := 0
-	for i, r := range s {
-		next := i + utf8.RuneLen(r)
-		if next > budget {
-			break
-		}
-		end = next
-	}
-	trimmed := strings.TrimSpace(s[:end])
-	if trimmed == "" {
-		return ""
-	}
-	return trimmed + ellipsis
-}
-
 // selectBatchButtonItems chooses the largest prefix of eligible items such that the ENTIRE
 // marshaled CardKit callback value map (including "a", "label", and JSON-escaped "items") fits
 // within both batchDecisionMaxButtonItems and batchDecisionCallbackMaxBytes (< 2048 B).
 func selectBatchButtonItems(entries []batchDecisionEntry, groupLabel string) ([]batchDecisionItem, map[string]any) {
 	limit := min(len(entries), batchDecisionMaxButtonItems)
-	callbackLabel := clipCallbackLabel(groupLabel, batchDecisionCallbackLabelMaxBytes)
+	callbackLabel := decisionformat.ClipCallbackLabel(groupLabel, batchDecisionCallbackLabelMaxBytes)
 	buildValue := func(itemsJSON, lbl string) (map[string]any, int, bool) {
 		val := map[string]any{
 			"a":     "batch_decide",
@@ -453,58 +425,15 @@ func (s *Service) packBatchDecisionCards(l i18n.Lang, batchable []batchDecisionS
 				fbLines = append(fbLines, blk.fallback)
 			}
 		}
-		appendBoundedCollapsible(c, l, detailSections)
+		decisionformat.AppendBoundedCollapsible(c, l, detailSections)
 		cards = append(cards, c)
 		fallbacks = append(fallbacks, clip(strings.Join(fbLines, "\n"), reportFallbackMax))
 	}
 	return cards, fallbacks
 }
 
-// formatBatchGroupLabel turns a raw group label (often a full PR/MR URL from pendingDecisionGroups)
-// into a concise mobile-friendly heading without mid-URL slicing.
-func formatBatchGroupLabel(raw string) string {
-	s := strings.TrimSpace(oneLine(raw))
-	if s == "" {
-		return ""
-	}
-	prefix := ""
-	if i := strings.Index(s, ": http"); i > 0 {
-		prefix = strings.TrimSpace(s[:i]) + ": "
-		s = strings.TrimSpace(s[i+2:])
-	}
-	if isHTTPURL(s) {
-		if u, err := url.Parse(s); err == nil && u.Host != "" {
-			segs := strings.FieldsFunc(u.Path, func(r rune) bool { return r == '/' })
-			n := len(segs)
-			switch {
-			case n >= 4 && segs[n-2] == "merge_requests":
-				repoSegs := segs[:n-2]
-				if len(repoSegs) > 0 && repoSegs[len(repoSegs)-1] == "-" {
-					repoSegs = repoSegs[:len(repoSegs)-1]
-				}
-				if len(repoSegs) >= 2 {
-					return clipWordSafe(prefix+repoSegs[len(repoSegs)-2]+"/"+repoSegs[len(repoSegs)-1]+" !"+segs[n-1], 60)
-				}
-			case n >= 4 && (segs[n-2] == "pull" || segs[n-2] == "issues"):
-				repoSegs := segs[:n-2]
-				if len(repoSegs) > 0 && repoSegs[len(repoSegs)-1] == "-" {
-					repoSegs = repoSegs[:len(repoSegs)-1]
-				}
-				if len(repoSegs) >= 2 {
-					return clipWordSafe(prefix+repoSegs[len(repoSegs)-2]+"/"+repoSegs[len(repoSegs)-1]+" #"+segs[n-1], 60)
-				}
-			case n > 0:
-				return clipWordSafe(prefix+u.Host+"/…/"+segs[n-1], 60)
-			default:
-				return clipWordSafe(prefix+u.Host, 60)
-			}
-		}
-	}
-	return clipWordSafe(prefix+s, 60)
-}
-
 func buildBatchGroupBlock(l i18n.Lang, g batchDecisionSection) renderedBatchBlock {
-	groupLabel := formatBatchGroupLabel(g.label)
+	groupLabel := decisionformat.FormatBatchGroupLabel(g.label)
 	heading := i18n.T(l, "assistant-reports.batch_group_heading", i18n.Args{
 		"label": botcard.EscapeMarkdown(groupLabel),
 		"count": len(g.items),
@@ -692,90 +621,6 @@ func safeBatchLinkButton(label, rawURL string, appPage bool) botcard.Button {
 	return botcard.LinkBtn(label, rawURL)
 }
 
-// appendBoundedCollapsible attaches a collapsed detail panel only when detailSections is non-empty,
-// dropping trailing sections at whole-section boundaries first and only trimming a single remaining
-// section safely at line/tag boundaries so CardKit Markdown and <text_tag> stay valid within MaxBytes.
-func appendBoundedCollapsible(c *botcard.Card, l i18n.Lang, detailSections []string) {
-	if len(detailSections) == 0 || len(c.Body.Elements) >= botcard.MaxElements {
-		return
-	}
-	title := i18n.T(l, "assistant-reports.batch_details_title")
-	baseBytes := len(c.JSON())
-	minPanelBytes := botcard.ElementBytes(func(tmp *botcard.Card) { tmp.Panel(title, false, "x") })
-	if baseBytes+minPanelBytes > botcard.MaxBytes {
-		return
-	}
-	fits := func(md string) bool {
-		if strings.TrimSpace(md) == "" {
-			return false
-		}
-		return baseBytes+botcard.ElementBytes(func(tmp *botcard.Card) { tmp.Panel(title, false, md) }) <= botcard.MaxBytes
-	}
-	kept := slices.Clone(detailSections)
-	for len(kept) > 0 {
-		joined := strings.Join(kept, "\n\n")
-		if fits(joined) {
-			c.Panel(title, false, joined)
-			return
-		}
-		if len(kept) == 1 {
-			break
-		}
-		kept = kept[:len(kept)-1]
-	}
-	if len(kept) == 1 {
-		if trimmed := trimCollapsibleSectionSafe(kept[0], fits); trimmed != "" {
-			c.Panel(title, false, trimmed)
-		}
-	}
-}
-
-func trimCollapsibleSectionSafe(section string, fits func(string) bool) string {
-	if fits(section) {
-		return section
-	}
-	lines := strings.Split(section, "\n")
-	for len(lines) > 1 {
-		lines = lines[:len(lines)-1]
-		cand := closeOpenMarkdown(strings.Join(lines, "\n"))
-		if fits(cand) {
-			return cand
-		}
-	}
-	line := lines[0]
-	for maxRunes := min(utf8.RuneCountInString(line)-1, 400); maxRunes >= 24; maxRunes = maxRunes * 3 / 4 {
-		cand := sanitizeTruncatedMarkdown(clipWordSafe(line, maxRunes))
-		if strings.TrimSpace(cand) != "" && fits(cand) {
-			return cand
-		}
-		if maxRunes <= 24 {
-			break
-		}
-	}
-	return ""
-}
-
-func sanitizeTruncatedMarkdown(s string) string {
-	if openIdx := strings.LastIndex(s, "<text_tag"); openIdx >= 0 {
-		if !strings.Contains(s[openIdx:], "</text_tag>") {
-			s = strings.TrimRight(s[:openIdx], " ·—-\t")
-		}
-	}
-	if lt := strings.LastIndex(s, "<"); lt >= 0 && strings.LastIndex(s, ">") < lt {
-		s = strings.TrimRight(s[:lt], " ·—-\t")
-	}
-	if lb := strings.LastIndex(s, "["); lb >= 0 {
-		tail := s[lb:]
-		rb := strings.Index(tail, "]")
-		if rb < 0 {
-			s = strings.TrimRight(s[:lb], " ·—-\t")
-		} else if rest := tail[rb+1:]; strings.HasPrefix(rest, "(") && !strings.Contains(rest, ")") {
-			s = strings.TrimRight(s[:lb], " ·—-\t")
-		}
-	}
-	return closeOpenMarkdown(strings.TrimSpace(s))
-}
-
 // parseLarkBatchDecisionAction extracts and validates a Feishu "batch_decide" callback payload.
 // Unlike the HTTP batch endpoint, Feishu batch-confirm callbacks strictly enforce:
 //   - at most batchDecisionMaxButtonItems items (fail-closed on oversized tampered payloads),
@@ -857,15 +702,15 @@ func (s *Service) batchDecisionAction(ctx context.Context, a *botcard.CardAction
 		titles[it.TodoID] = it.TodoID
 	}
 
-	guard := func(ctx context.Context, t Todo, ask *acceptAsk, item batchDecisionItem) error {
+	guard := func(ctx context.Context, t Todo, ask *acceptance.Ask, item batchDecisionItem) error {
 		if s.batchTodoPolicyBlocked(ctx, t, ask) {
 			titles[item.TodoID] = redactedLabel
 			return errBatchDecisionIneligible
 		}
-		if dismissed, err := s.decisionDismissed(ctx, t); err != nil {
+		if dismissed, err := s.dismissals.Dismissed(ctx, t.ID, currentDecisionReview(t)); err != nil {
 			return err
 		} else if dismissed {
-			return errAskStale
+			return acceptance.ErrRoundOver
 		}
 		if !batchRecommendEligible(t, ask) {
 			return errBatchDecisionIneligible
@@ -1008,13 +853,13 @@ func (s *Service) renderBatchDecisionResultCard(ctx context.Context, l i18n.Lang
 	}
 
 	if loadErr != nil {
-		appendBoundedCollapsible(c, l, detailSections)
+		decisionformat.AppendBoundedCollapsible(c, l, detailSections)
 		c.Note(i18n.T(l, "assistant-reports.batch_reload_failed_note"))
 		return c
 	}
 
 	if totalRemaining == 0 {
-		appendBoundedCollapsible(c, l, detailSections)
+		decisionformat.AppendBoundedCollapsible(c, l, detailSections)
 		if resp.Failed == 0 {
 			c.Note(i18n.T(l, "assistant-reports.batch_all_clear"))
 		}
@@ -1056,6 +901,6 @@ func (s *Service) renderBatchDecisionResultCard(ctx context.Context, l i18n.Lang
 	if truncated {
 		c.Note(i18n.T(l, "assistant-reports.batch_more_cards_note"))
 	}
-	appendBoundedCollapsible(c, l, detailSections)
+	decisionformat.AppendBoundedCollapsible(c, l, detailSections)
 	return c
 }

@@ -155,7 +155,7 @@ the file is there from the tree (`git ls-tree <base> -- <path>`, which needs no 
 counting a failed read as "not at the base" would skip a never-raise comparison and pass. The migration freeze, the sleep and
 prompt-language ratchets and the counts table's base read work this way.
 
-The `guards` job (**Manual repository guards**) runs `scripts/ci/guards.sh`: repository/commit privacy and path safety, migration freeze, the sleep, web font, prompt-language, prompt-English and wire types ratchets ("Count ratchets" below; the wire types ratchet uses the runner's Go, which fetches the toolchain `server/go.mod` names, so every run counts it whatever lanes were selected) and the no-CallKit source guard (`docs/operations/release.md`, "No CallKit").
+The `guards` job (**Manual repository guards**) runs `scripts/ci/guards.sh`, which runs every guard and lists the ones that failed at the end: repository/commit privacy and path safety, migration freeze, the sleep, web font, prompt-language, prompt-English, Core extension-name and wire types ratchets ("Count ratchets" below; the wire types ratchet uses the runner's Go, which fetches the toolchain `server/go.mod` names, so every run counts it whatever lanes were selected) and the no-CallKit source guard (`docs/operations/release.md`, "No CallKit").
 It checks against the base the `changes` job (**Manual path selection**) resolved, so one run has one base. No platform lane needs it:
 a failing guard says nothing about the platforms, so their results still come out, and **CI required**, which needs both
 jobs, fails and names the guards. Before #12725 the guards ran inside `changes` and a guard failure skipped every lane.
@@ -183,31 +183,46 @@ workflow uses metadata-only write permissions and runs only from the default bra
 pending/running work, while different selections stay independent. Reusable workflows retain their file-specific lane groups: deriving
 a caller and callee's group only from `github.workflow` would let a called workflow cancel its caller.
 
-Manual server and Android matrices allow at most **two** simultaneous shards each; the full scripts matrix allows **one**. All shards
+Manual server (its test shards and its checks, one matrix each) and Android matrices allow at most **two** simultaneous jobs each; the full scripts matrix allows **one**. All shards
 still execute with `fail-fast: false`; these caps trade wall-clock latency for available runner slots. Hosted queue time is outside
 repository control and must be reported separately from test execution. Do not change repository settings/rulesets or procure paid or
 self-hosted capacity as part of these controls.
 
-Server keeps four independent shards (at most two concurrent runners): browser/node, hub/voice/assistant, all other packages, and
-formatting/vet/build/Windows/SDK checks. Every package from `go list ./...` belongs to exactly one test shard, including future packages.
-Browser tests remain isolated from other packages. `internal/node` runs its roughly 4,300 serial tests in concurrent `go test -run '^(…)$'` partitions, split round-robin from `go test -list`: six on CI's runners, and as many as the usable CPUs up to twelve elsewhere (`internal/assistant` eight up to sixteen; `GO_PARTITION_CPUS` overrides the CPU count, and `scripts/test/test-server.sh` sets 4 so the hub keeps eight and six against its live Postgres, #26368). Every test runs in exactly one, and each partition keeps the shard's `-p` and `-timeout=10m`. Its two partitions reached about 569 and 572 seconds of test time before the unchanged 600-second lane stopped them with subtests still advancing (#12256); its tests mostly wait (about 1,060 s of test time on under a core and a half), and on the CI machine three partitions took 360 s where six take 186 s, without removing a test or lengthening a timeout. `internal/assistant` (about 4,100 serial tests, 570 s in one process on the hub machine, #7644; about 7,300 by 2026-11-22) runs the same way in eight partitions in the managers shard beside `internal/hub` and `internal/modules/voice`: its tests wait on timers and Postgres, not the CPU, and with the test database's `fsync` off eight finished within 165 s where three took up to 500 s. `internal/hub` (about 2,000 tests, 283 s in one process beside them) runs in three (112 s). In the other shard `internal/devices` (about 580 tests, 260 s in one process) and `internal/extmgr` (about 1,040 tests, 145 s) run in three partitions each (106 s and 59 s), beside the shard's other packages at `-p 4`. `scripts/test/go_partitions.py` holds the packages and their split for the shards, the release build (`scripts/release/build_hub_release.py`) and `scripts/test/test-server.sh` on the hub machine and `scripts/test/check-fast.sh`'s Go checks (through `scripts/test/go_test_partitioned.py`, which runs the partitions beside the other packages with the caller's flags and prints each partition's output whole when it ends; it also expands a `./<dir>/...` that covers `internal/assistant` with `go list`, leaving `internal/node` found there to its own split, #12765), so they cannot drift; each serial run had outgrown the ten-minute limits (#5328, #5594, #7644). A plain `go test ./internal/node`, as a PR verifier runs it (no `-run`, `-list`, `-bench`, `-fuzz`, `-v`, `-json`, coverage or profiles), splits itself the same way: its `TestMain` lists the tests and runs them round-robin in concurrent processes of the test binary, half the CPUs, at least three and at most six by default, prints each one's output whole when it ends, keeps go test's cache log, and fails when any partition does (`server/internal/node/partition_test.go`, #5734). A run with `-run` (the partitions above, a helper process) or with `NODE_TEST_PARTITIONS=1` runs in one process; `NODE_TEST_PARTITIONS=n` sets how many share the tests. Go module/build caches are keyed by exact Go version, shard, dependency sums and
-source inputs, with same-shard fallback keys; `-count=1` keeps test execution uncached. Test-event summaries report the slowest real
+With tests enabled (the default for a direct dispatch), `.github/workflows/server-test.yml` runs two matrices
+side by side, so that a check that fails or runs out of time does not keep any test from running:
+
+- **Test shards** ("Server \<shard>", `CI_SERVER_TESTS=only`): `node`, `managers`, `managers-large` and `other`, and
+  `core-node`, `core-managers`, `core-managers-large` and `core-other`, the same four with `persona_core_only`. Each
+  package belongs to one shard per configuration. `managers-large` has the partitioned `internal/assistant`,
+  `internal/hub` and `internal/modules/voice`; `managers` has the packages under them.
+- **Checks** ("Server \<lane> (no tests)", `CI_SERVER_TESTS=0`): what `scripts/ci/server.sh` runs in the `build`, `node`,
+  `managers`, `other`, `core-node` and `core-other` lanes before the test fixture. `build` covers formatting, builds,
+  vet, SDK checks and smoke tests; the others the builds without a module, the extension container and the core-only
+  install.
+
+By default `.github/workflows/ci.yml` passes `server_tests: false`. Then only the `build` and `core-other` checks run.
+The core-only hub smoke test and package install check still use their own disposable Postgres databases.
+Locally, `scripts/ci/server.sh all` runs the groups in sequence. The narrower `compile` check exits before any database setup.
+
+Browser tests remain isolated from other packages. `internal/node` runs its roughly 4,300 serial tests in concurrent `go test -run '^(…)$'` partitions, split round-robin from `go test -list`: six on CI's runners, and as many as the usable CPUs up to twelve elsewhere (`internal/assistant` eight up to sixteen; `GO_PARTITION_CPUS` overrides the CPU count, and `scripts/test/test-server.sh` sets 4 so the hub keeps eight and six against its live Postgres, #26368). Every test runs in exactly one, and each partition keeps the shard's `-p` and `-timeout=10m`. Its two partitions reached about 569 and 572 seconds of test time before the unchanged 600-second lane stopped them with subtests still advancing (#12256); its tests mostly wait (about 1,060 s of test time on under a core and a half), and on the CI machine three partitions took 360 s where six take 186 s, without removing a test or lengthening a timeout. `internal/assistant` (about 4,100 serial tests, 570 s in one process on the hub machine, #7644; about 7,300 by 2026-11-22) runs the same way in eight partitions in the managers-large shard beside `internal/hub` and `internal/modules/voice`: its tests wait on timers and Postgres, not the CPU, and with the test database's `fsync` off eight finished within 165 s where three took up to 500 s. `internal/hub` (about 2,000 tests, 283 s in one process beside them) runs in three (112 s). In the other shard `internal/devices` (about 580 tests, 260 s in one process) and `internal/extmgr` (about 1,040 tests, 145 s) run in three partitions each (106 s and 59 s), beside the shard's other packages at `-p 4`. `scripts/test/go_partitions.py` holds the packages and their split for the shards, the release build (`scripts/release/build_hub_release.py`) and `scripts/test/test-server.sh` on the hub machine and `scripts/test/check-fast.sh`'s Go checks (through `scripts/test/go_test_partitioned.py`, which runs the partitions beside the other packages with the caller's flags and prints each partition's output whole when it ends; it also expands a `./<dir>/...` that covers `internal/assistant` with `go list`, leaving `internal/node` found there to its own split, #12765), so they cannot drift; each serial run had outgrown the ten-minute limits (#5328, #5594, #7644). A plain `go test ./internal/node`, as a PR verifier runs it (no `-run`, `-list`, `-bench`, `-fuzz`, `-v`, `-json`, coverage or profiles), splits itself the same way: its `TestMain` lists the tests and runs them round-robin in concurrent processes of the test binary, half the CPUs, at least three and at most six by default, prints each one's output whole when it ends, keeps go test's cache log, and fails when any partition does (`server/internal/node/partition_test.go`, #5734). A run with `-run` (the partitions above, a helper process) or with `NODE_TEST_PARTITIONS=1` runs in one process; `NODE_TEST_PARTITIONS=n` sets how many share the tests. Go module/build caches are keyed by exact Go version, the lane that saves them, dependency sums and
+source inputs, with fallback keys to that lane's last one ("Server Go cache" below); `-count=1` keeps test execution uncached. Test-event summaries report the slowest real
 tests, rather than inferring runtime from `Sleep` inside fake-clock tests, and end by repeating each failed test with its first lines
 (from its panic, if any; a timeout's names the test still running) so an excerpt that keeps only a log's head and tail, like the
 PR watcher's report, still says what failed (`scripts/ci/server-shards.py`). The full scripts suite splits complete sorted discovery
 across two independently isolated jobs, scheduled one at a time; each has its own synthetic HOME and mock ports.
 
-The shard's pre-compile warms only the non-partitioned packages (`go test -list ^$` over the `rest` set): the partitioned giant
+The shard's pre-compile warms only the non-partitioned packages (`go list -export -test` over the `rest` set, which compiles the
+packages and their tests and links nothing: Go never caches a test binary, so the test runs link it again): the partitioned giant
 packages (`internal/assistant`, `internal/hub`, `internal/modules/voice`, `internal/node`, `internal/devices`, `internal/extmgr`,
-`internal/db`) are compiled by their own concurrent `go test -list .*` listing calls through the same `server_test_env.py` wrapper
+`internal/db`) are compiled by their own serial `go test -list .*` listing calls through the same `server_test_env.py` wrapper
 and flags, so each giant test binary is compiled once in the warm/listing phase instead of once by the warm mega-process and again
 by listing. The warm and listing budgets default to 1200 s and 900 s (`WARM_TIMEOUT_SECONDS` / `LISTING_TIMEOUT_SECONDS` in
 `scripts/ci/server-shards.py`) and accept validated positive-integer overrides `PERSONA_SERVER_WARM_TIMEOUT_SECONDS` and
 `PERSONA_SERVER_LISTING_TIMEOUT_SECONDS`; a timeout reaps the whole process group and prints a redacted, length-bounded tail of the
 phase output (and the package whose listing timed out), so a kill at 124 names the stuck package instead of ending bare. The outer
-`ci_run` budgets in `scripts/ci/server.sh` are 600 s for node and other and 3300 s for managers, raised from 1800 s to measure them under the hosted 60-minute job limit (#28119) (the managers shard held 169 packages
-on 2026-12-07 and was killed at the old 900 s outer bound around 903–917 s after clearing the warm phase); the inner per-partition
-Go `-timeout=10m` and the hosted workflow job-level `timeout-minutes: 20` are unchanged. The core-only sample gate
+`ci_run` limit in `scripts/ci/server.sh` is 3300 s for each shard in both configurations. The Go test timeout is
+10 minutes per partition. The hosted job limit is 60 minutes.
+The first applicable deadline wins. The core-only sample gate
 (`scripts/ci/core-sample.py`) derives its expected `dist/<id>-<version>.tar.gz` name from `sdk/examples/quicknotes/persona-extension.json`
 rather than pinning a version, matching `personad extension pack`'s manifest-derived filename.
 
@@ -281,8 +296,18 @@ not by a plain docs/web/server edit. The default `full=true` always includes it.
 caches on dispatched branches are read-only except for the cache-writing paths explicitly restricted to `main`, and no credentials
 are stored. Server Go and Robolectric caches restore with `actions/cache/restore` and save only on a `workflow_dispatch` of `main`
 (`scripts/ci/test_shards.py`, `scripts/ci/test_android_shards.py`), so branch runs cannot push main's entries out of the
-repository's 10 GB cache. The initial SPM/runtime download makes a cold Apple run materially slower. Cache and parallelization work remains
-tracked in #1214; cache-based test substitution is not allowed.
+repository's 10 GB cache.
+
+**Server Go cache.** Two of the checks jobs save one, on `main`: `build`, which every test shard, the other checks and the Go
+guard job of `pr-fast-guards.yml` restore, and `core-other`, whose release programs share little with the rest. They save
+whatever their checks said, a timeout included: Go names each entry after its inputs, so what a failed run compiled is
+as good as any. Until 2026-12-28 they saved after a pass only. From nothing, `build`'s vet outlasts its 600 s, so no cache was
+ever saved and every run started from nothing again. Before it saves, a job drops the entries it did not use
+(`scripts/ci/trim-go-cache.sh`), or its cache would grow by about 0.5 GB with every run; one that compiled nothing keeps them all.
+`build` checks formatting after it compiles, so that an unformatted file does not leave it with nothing to save.
+
+ The initial SPM/runtime download makes a cold Apple run materially slower.
+Cache and parallelization work remains tracked in #1214; cache-based test substitution is not allowed.
 
 To check the iOS deployment floor (#10261), dispatch **Apple CI** with lane **ios18**
 (`gh workflow run apple-test.yml -f lane=ios18`). The regular CI workflow continues to select `ios`.
@@ -417,6 +442,9 @@ A hung test stops at a limit of its own, not at the binary's `-timeout`: `intern
 
 ## Affected checks
 
+This is the PR's gate. On your own machine use `scripts/check-fast.sh` ("Fast local checks" below): the gate needs Docker,
+reads committed changes only, tests every importer and takes no build slot.
+
 A PR does not need every lane: `scripts/ci/affected.sh` runs only what its diff against the merge base with
 `origin/main` reaches, and `scripts/ci/full.sh` runs every portable Linux lane for `main` after a merge and the
 nightly run. Each lane keeps about eight CPUs busy, so full.sh runs one lane per eight CPUs it may use at a time
@@ -429,9 +457,11 @@ elsewhere (the gate runs web on a second slot when one is free).
   every package whose tests import any of those (`go list` in `server/`, under a second). check-fast's plan adds the
   packages whose tests read a changed fixture, schema, doc or client source, and the repo-wide guard tests. They run
   against a disposable Postgres the way a server shard does (`scripts/ci/server-shards.py affected`, the partitioned
-  packages in their partitions), with `go vet` for Linux and Windows. A change in an assistant component package
-  reaches `internal/assistant` this way, so this gate runs the root package's tests that check-fast's assistant
-  component rule leaves out ("Fast local checks" below, #22548).
+  packages in their partitions), with `go vet` for the current Go target. The step labeled Linux inherits
+  `GOOS` and `GOARCH` (Linux on the hosted Ubuntu runners). A second pass selects packages with buildable Go files
+  for `windows/amd64` and vets them for that target. A change in an assistant or node component
+  package reaches its root this way, so this gate runs the root package's tests that check-fast's component rules
+  leave out ("Fast local checks" below, #22548 and #33387).
 - **Everything else** is check-fast's own plan for the same diff (`scripts/test/check-fast.sh --base <ref> --no-server-go`):
   the privacy scan, the scripts suites a path selects, the web tests `vitest related` picks, site, sdk/ts, integrations,
   the ratchets.
@@ -451,7 +481,7 @@ bash scripts/ci/affected.sh                             # run it (Docker for Pos
 bash scripts/ci/full.sh [server-node web ...]           # every lane, or some, one per eight CPUs at a time
 ```
 
-`gates` names the existing lanes (`server-build`, `server-managers`, `server-node`, `server-other`, `web`, `scripts`,
+`gates` names the existing lanes (`server-build`, `server-managers`, `server-managers-large`, `server-node`, `server-other`, `web`, `scripts`,
 `runtimes`) for a runner that takes whole lanes: the server shards holding an affected package, `web` and `runtimes`
 when the lane selection picks them, and `scripts` when check-fast plans more than the server's Go checks; `all` for a
 full run. The test Postgres runs with `max_connections=500` and with `fsync`, `synchronous_commit` and
@@ -461,6 +491,33 @@ package set and 1800 s when the run reaches a partitioned package, the large-res
 tests; vet gets 300 s or 600 s respectively, and a heavy run caps vet at two package builds while the shard warms and
 lists its large test binaries. `scripts/ci/server-shards.py` owns those thresholds from the same partition data as the
 test run; the inner Go test timeout remains 10 m.
+
+### Opt-in scale benchmarks for four read paths
+
+The to-do projection/filter, conversation index/catalog projection, tray poll and KB scan/cache/stat paths have
+deterministic synthetic benchmarks under their owning packages (`BenchmarkHotPathScale*`, #40352). They use only
+in-memory rows or files under `t.TempDir()`, with English-only generated text. Ordinary `go test` runs the small
+`TestHotPathScaleSmoke` cases and never constructs the large fixtures; `-short` makes those smoke cases smaller. The
+benchmarks report allocations and do not assert an absolute wall-clock threshold.
+
+They are deliberately **not** part of `full.sh`, `all`, the affected Go shards or an unrelated PR's checks. Run them
+explicitly, through the same bounded Go runner used for other targeted verification, after changing one of the paths:
+
+```sh
+python3 scripts/test/hot_path_benchmarks.py plan                 # groups selected by this branch's diff
+python3 scripts/test/hot_path_benchmarks.py plan --group kb      # one group, without running Go
+python3 scripts/test/hot_path_benchmarks.py run --scale small    # selected groups at the small benchmark scale
+python3 scripts/test/hot_path_benchmarks.py run --group todo --benchtime=10x
+python3 scripts/test/hot_path_benchmarks.py run --group kb --kb-entries=200000 --benchtime=1x
+```
+
+The default benchmark scale is 10,000 rows or documents (KB also has a 1,000-row small scale). Per-path overrides are
+`PERSONA_TODO_BENCH_ITEMS`, `PERSONA_CATALOG_BENCH_SESSIONS`, `PERSONA_TRAY_BENCH_TODOS` and
+`PERSONA_KB_BENCH_ENTRIES`; each accepts 1–200,000. The KB upper bound is explicit because creating and scanning that
+many files costs time and disk; use the small scale for a quick before/after comparison. `plan` prints the exact
+`go test -run '^TestHotPathScaleSmoke$' -bench '^BenchmarkHotPathScale' -benchmem` command for the selected packages.
+A changed adapter in a controlled root package can name the group explicitly when its owning subpackage benchmark is
+the useful comparison.
 
 ## Count ratchets
 
@@ -473,12 +530,13 @@ repair worker may not edit baselines (`docs/operations/main-verification.md`), s
 | Ratchet | Counts | Baseline | Check | Lowered by |
 | --- | --- | --- | --- | --- |
 | Fixed sleeps | `time.Sleep` calls per Go test file under `server/` and `sdk/go/` | `scripts/ci/sleep_baseline.json` | `scripts/ci/sleep_ratchet.py` (guards, check-fast, merge) | `--update` |
+| Core extension names | how often non-test Go code under `server/internal` names an official extension id as an exact string literal, per id over all of Core; ids are the `extensions/<id>/` directories (minus the ordinary-word exclusions listed in the script), and only `server/internal` is in scope (`extensions/`, `server/cmd`, `sdk/go` are not), with `modules/all`, `testdata`, `_test.go` and generated files excluded; a Go lexer skips comments and runes | none: the merge base and the change are counted with the same ids and each id's total may only fall (#45033) | `scripts/ci/extension_name_ratchet.py` (PR gate `pr-fast-guards.yml` archguard-checks, guards, check-fast) | remove the mention; an ordinary-word exclusion must be added in a **separate PR that merges first**, because CI runs the merge-base copy of the checker and an edit in the blocked PR does not take effect for that PR |
 | Web font sizes | hard-coded px font sizes per `web/src` file | `scripts/ci/web_font_baseline.json` | `scripts/ci/web_font_ratchet.py` (guards, merge) | `--update` |
 | Core UI placements | Legacy sidebar, Overview and manifest defaults | `scripts/ci/ui_placement_baseline.json` | `scripts/ci/ui_placement_ratchet.py` (guards, merge) | `--update` |
 | Web design tokens | per `web/src` file and kind (token files exempt): hex colors, `rounded-[…]`, `shadow-[…]`, `duration-` / `delay-` / `ease-` / `animate-[…]`, and `sticky` beside `overflow-hidden` in one class list | `scripts/ci/web_token_baseline.json` | `scripts/ci/web_token_ratchet.py` (guards) | `--update` |
 | Web e2e waits | `networkidle` per browser end-to-end script (`scripts/test/*_e2e.py`, `web/e2e/`) | `scripts/ci/web_e2e_wait_baseline.json` | `scripts/ci/web_e2e_wait_ratchet.py` (guards) | `--update` |
 | Prompt language | CJK prompt templates without language handling | `scripts/ci/prompt_language_baseline.json` | `scripts/ci/prompt_language_ratchet.py` (guards) | `--update` |
-| Prompt English | CJK-bearing prompt templates (localized or not) per directory, and CJK in built-in skill Markdown (zero allowed) | `scripts/ci/prompt_english_baseline.json` | `scripts/ci/prompt_english_ratchet.py` (guards) | `--update` |
+| Prompt English | CJK-bearing prompt templates (localized or not) per directory, and CJK in built-in skill Markdown (zero allowed) | `scripts/ci/prompt_english_baseline.json` | `scripts/ci/prompt_english_ratchet.py` (guards, merge) | `--update` |
 | Migration enums | columns the migrations leave unchecked, named `table.column` per set: a text column named `*status`, `*kind`, `*state`, `*role`, `*phase` or `*outcome` with no CHECK on it (one a later migration adds, `NOT VALID` included, counts), and a `json` / `jsonb` column with neither a CHECK on it nor an `opaque: <reason>` comment on its line, the lines just before it or `COMMENT ON COLUMN`; replayed from the SQL with no database, generated columns left out, no ignore marker (`docs/plans/plan-typed-core.md`, step P9) | `scripts/ci/migration_enum_baseline.json` | `scripts/ci/migration_enum_check.py` (guards) | `--update` |
 | Docs English only | lines with Chinese, Japanese or Korean text per Markdown file under `docs/` (`docs/archive/` excluded; a quoted string that must match real data carries `<!-- i18n-ignore -->` on its line) | `scripts/ci/docs_english_baseline.json` | `scripts/ci/docs_english_ratchet.py` (guards, merge) | `--update` |
 | CLAUDE.md size | CLAUDE.md's lines and the bullets in `docs/lessons/common.md` "Most common pitfalls" | `scripts/ci/claude_md_size_baseline.json` | `scripts/ci/claude_md_size_ratchet.py` (guards) | `--update` |
@@ -490,6 +548,7 @@ repair worker may not edit baselines (`docs/operations/main-verification.md`), s
 | Wire types | weak types in the contract packages (`server/internal/archguard/testdata/contracts.txt`) and the hub's handlers: bare `string` enum and `*ID` fields, `map[string]any`, `json.RawMessage`, `*time.Time` / `*bool` / `*string` `*Error` fields, inline `map[string]any{"type": ...}` events, `writeJSON(map...)` calls, `.Call(ctx, "literal", ...)`; counted with `go/parser` by `server/internal/archguard/wirecount`, as names with an occurrence count and no package, so a type that moves between packages is neutral; the baseline's `wide` counts (the same field names over every non-test package under `server/internal`, modules included) also make a field lifted into a contract package from a Core package or a module neutral, while a field written anew raises both and fails; a rename is a new name (lower the old, add an exception) | `scripts/ci/wire_types_baseline.json` | `scripts/ci/wire_types_ratchet.py` (guards job); `scripts/hooks/merge-pr.sh` counts the merge result with `scripts/ci/merge_wire_types.py` and refuses a weak name the base does not already fail; with a base, both refuse an exception that adds room (an exception may only replace a name the change removed). The default count backend runs the Go counter with `go test -run ^TestEmit$`; `--counts-file` (or the `WIRE_COUNTS_FILE` environment variable) instead reads the JSON document `wirecount.TestEmit` writes to `WIRE_COUNTS_OUT`, validates it and runs the same comparison without spawning Go, so the count can be produced on a Go-capable gate runner and consumed on a machine that never compiles Go; CI, `guards.sh` and the merge gate keep the Go default (#23480) | `--update`; an exception that must stay goes in the baseline's `exceptions` with a PR reference and a reason; `--counts-file <counts.json>` for the artifact backend |
 | Apple design rules | per Swift file: `SecureField(` outside `SecretEntry.swift`, `AppStyle.current` outside `apple/Shared/Design` and `apple/Persona/DesignSystem`, `.launchPersona(` in the UI tests; the same file holds the zero-count rules (no direct glass, no branch on `AppStyle`, every UI-test launch pins a style) | `scripts/test/apple_design_rules_baseline.json` | `scripts/test/test_apple_design_rules.py` (scripts lane) | `--update` |
 | Assistant root package | source files, test files, the fields declared in `Service`, and source and test lines of the root package `server/internal/assistant` (hard; the lines since the platform base and the knowledge component landed, #22547), and its `Service` methods (printed only), counted from the source; the files and fields open PRs were adding the day it landed have a row each in `assistant_root_pending.txt` beside the baseline (`docs/server/architecture.md` "The assistant root package") | `server/internal/archguard/testdata/assistant_root.txt` | `TestAssistantRootOnlyShrinks` (server lane; check-fast, with its merge base; `scripts/hooks/merge-pr.sh` on the merge result through `scripts/ci/merge_assistant_root.py`, with the base's copy, `TestAssistantRootMerge`) | `ASSISTANT_ROOT_UPDATE=1`; `scripts/test/assistant_root_pending.py fold --write`, on a checkout of `main`, takes a landed row into the baseline and drops a closed one |
+| Relay state access | the functions of the assistant root package that touch a field of `relayState` or `relayBook`, resolved by type (exact; the number of accesses only falls, from the merge base's list) | `server/internal/archguard/testdata/relay_access.txt` | `TestRelayStateAccess` (server lane; check-fast, with its merge base) | `RELAY_ACCESS_UPDATE=1` takes accesses that are gone off the list |
 | Assistant component `Host` width | methods each `type Host interface` under `server/internal/assistant` declares itself, and `platform.Base` and every exported interface the `platform` package declares; the interfaces a `Host` embeds are named beside its number, not folded in, and one no line caps fails; a component no line knows takes at most 30, `knowledge`'s width (`docs/server/architecture.md` "The assistant root package") | `server/internal/archguard/testdata/assistant_host_width.txt` | `TestAssistantHostWidthOnlyShrinks` (server lane; check-fast, with its merge base) | `ASSISTANT_HOST_WIDTH_UPDATE=1`, which also drops the line of an interface that is gone |
 | Android text | hard-coded Chinese / Japanese and English UI text per Kotlin file | each module's `i18n-baseline.json` and `i18n-english-baseline.json` | `scripts/app/android_i18n_check.py` (Android lane, check-fast) | `--update` |
 | Android tokens | hard-coded values and Material 3 components per file | `android/core/designsystem/tools/token-baseline.json` | `scripts/app/android_token_baseline.py` (Android lane, check-fast) | `--update-baseline` |
@@ -718,6 +777,93 @@ its POSIX shell constants and `externalAssistantFixture` are shared by the unive
 and the `!windows` external tests (a shard clause would drop them from the other clusters and break the
 Windows build of testkit). None of these needs a baseline edit.
 
+W10-1e3 adds the `assistant` cluster for the `assistant*_test.go` and `guest*_test.go` globs: 173 candidate
+files (168 `assistant*`, five `guest*`), of which 169 carry the `node_assistant` clause. Four stay untagged.
+`assistant_codex_test.go`, `assistant_context_rows_test.go` and `assistant_send_list_test.go` are left for the
+in-flight change that edits them (#36051); `assistant_runtime_env_test.go` is a pinned hand-written fake-tool
+fixture (four `#!` scripts in `testdata/node_hand_written_fakes.txt`) whose environment helpers
+(`prepareRuntimeAssistantEnvironment`, `runtimeAssistantEnvironment`) are consumed by universal tests, so it
+stays universal like the W10-1e2 fixture files and keeps every `#!` literal in its pinned file name; this needs
+no baseline edit and puts no `#!` in testkit. The 169 tagged files hold 52,221 lines at the assignment base and
+846 top-level `Test*` functions (plus one benchmark); after the shared helpers below move out they hold 51,371
+lines. Across every cluster the shard-tagged share rises from 301/1,361 files (93,555 lines, 23.1% of test lines)
+to 470/1,362 files (144,926 lines, 35.7%).
+
+W10-1e4 adds the `session` cluster for the `session*_test.go`, `sessions*_test.go`, `task*_test.go` and
+`inbox*_test.go` globs (74 distinct files after the `session*`/`sessions*` prefix overlap; 72 carry the
+`node_session` clause) and the `launcher` cluster for the `launcher*_test.go` prefix (which also matches the
+`launchers*_test.go` files), `usagewindows*_test.go` and `engine*_test.go` globs (54 distinct files; 50 carry
+the `node_launcher` clause). Two session-glob files stay universal because they are `-test.run=` child entries
+(re-exec section below): `task_terminal_test.go` (`TestTaskTerminalFixtureProcess`, launched by the universal
+`idleTerminalTestProcess` helper) and `inbox_agy_attestation_test.go` (`TestAgyInboxWorkerHelper`, launched by the
+universal `spawnTestWorkerChild` helper and by parent tests in the same file). In the launcher set,
+`launcher_models_test.go` stays universal: it defines `fakeCLIHome`/`claudeInitAnswer` with the pinned hand-written
+`#!` fake CLI scripts (`launcher_models_test.go 2` in `testdata/node_hand_written_fakes.txt`) and those helpers are
+consumed by untagged tests (`agent_dispatch_guard_test.go`, `omp_start_model_test.go`) and by the Windows-only
+universal `desktop_seed_windows_test.go`; moving the helpers would both drop them from the empty shard and move
+the pinned `#!` literals out of their baseline file name. `usagewindows_test.go` stays untagged because it has a
+package-level `init()` and two pinned `#!` scripts, and both `usagewindows_test.go` and
+`usagewindows_agy_cli_test.go` are left byte-for-byte untouched for the in-flight external change that edits the
+usage-windows suite (#36051). `usagewindows_agy_afteruse_test.go` already carries `node_agy` from W10-1e1 and is
+not retagged. At the W10-1e4 assignment base the prior nine clusters cover 470/1,363 files (145,357 lines, 35.7%
+of test lines); after this wave the eleven clusters cover 592/1,363 files (179,467 lines, 44.1% of test lines,
+43.4% of files). The small line-count difference from the W10-1e3 figure above is upstream node-test growth
+between the two merge bases; the node test tree is unchanged between the W10-1e4 branch point and the current
+`main`.
+
+Ninety-three shared declarations referenced from untagged or other-cluster tests move, not copied, into the
+universal helper-only testkit (roughly 1.16k lines of helper blocks; the 157 header-less tagged files gain the
+two-line shard header, so the tagged files' net total falls from 52,221 to 51,371). Eighty-seven go to
+`testkit_node_shard_test.go`; six Unix-only
+helpers (`connectionEndProcs`, `allExited`, `resultText`, `killPidFileAtCleanup`, `keptShell`,
+`shortenKeeperStop`), moved from `!windows` origin files, go to a new sibling
+`testkit_node_shard_unix_test.go` carrying `//go:build !windows`, so the Windows build never sees Unix process
+helpers while every Unix shard still links them. Both testkit files hold no `Test`/`Benchmark`/`Fuzz`/`Example`
+function and remain inside the root-size exemption.
+
+W10-1e4 moves another 107 top-level declaration nodes (functions, methods, types and grouped var/const blocks;
+about 1.57k lines, taking `testkit_node_shard_test.go` from 6,465 to 8,033 lines) out of 35 session/launcher
+source files into the same universal testkit, so the workspace fixtures (`workspaceCall`/`workspaceGit`/
+`workspacePlan`/`workspaceJournal`, `reclaimWorkspace`, `seedLegacyWorkspace` and the local-workspace plan/source
+helpers), the `setHost`/`renameHost` test hosts with all their methods, the `manualDeadlineContext` and
+`lockedLogBuffer` types with their methods, and the launcher/engine switch and inbox-attestation helpers are
+linked into every shard. The declarations move rather than copy (an AST diff of the testkit shows exactly these
+107 nodes added and none removed), and the testkit stays helper-only with no `Test`/`Benchmark`/`Fuzz`/`Example`.
+None of the W10-1e4 helpers is Unix-only, so the Windows cross-compiles of the empty, session and launcher
+shards pass without adding anything to `testkit_node_shard_unix_test.go`.
+
+W10-1e5 adds the `codex` cluster for the `codex*_test.go` prefix: 134 files / 40,616 lines at the W10-1e5
+merge base, of which 129 carry the `node_codex` clause (36,814 lines in the tagged files after the shared
+declarations below move out). Five stay untagged. Three are left byte-for-byte untouched for in-flight changes
+that edit them (#36489: `codex_desktop_test.go`, `codex_desktop_windows_test.go`; #36051:
+`codex_global_state_sqlite_test.go`). `codex_start_test.go` stays universal because it defines
+`TestCodexStartHelper`, the `-test.run=^TestCodexStartHelper$` child entry reached from the launcher
+(`engine_switch_test.go`), runtime (`model_source_codex_test.go`) and untagged Windows
+(`readonly_launch_windows_test.go`) tests plus its own re-exec parents. `codex_start_effort_cli_test.go` stays
+universal as a pinned hand-written fake-tool fixture: it defines the cross-cluster `writeExecutable` writer
+(used by the assistant, larkgate, launcher, managed and usage-windows clusters) whose `strings.HasPrefix(body,
+"#!")` detection token is one of the six `#!` scripts the baseline pins to that exact file name, so the writer
+and its token cannot move into the zero-`#!` universal testkit. The other cross-cluster codex-app fixture,
+`codexAppNode`, is consumed by the untagged `desktop_start_test.go`, so it moves whole into
+`testkit_node_shard_test.go`; its one inline `#!/bin/sh` CLI stub now goes through the sanctioned
+`writeExecutable` writer instead of a hand-written `os.WriteFile`, which routes the literal through
+`fakeexe.Write` and lowers the `codexapp_new_test.go` baseline from 4 to 3 (the ratchet only goes down). At the
+W10-1e5 merge base the prior eleven clusters cover 592/1,362 files (179,467 lines, 44.1% of test lines); after
+this wave the twelve clusters cover 721/1,363 files (216,281 lines, 53.1% of test lines).
+
+The codex wave adds 102 top-level declaration nodes (functions, methods, types and grouped constants; 121
+named symbols once grouped blocks are expanded) to the universal `testkit_node_shard_test.go`, which grows from
+8,033 to 9,276 lines, including the `remoteFixture` remote-server harness with its methods, the codex app/bus and
+catalog fixtures, and the rollout/seed helpers the other clusters and the empty shard link. The Unix-only
+`listenFakeCodexBus`/`noFakeCodexBus` pair (32 lines with imports) joins
+`testkit_node_shard_unix_test.go` (`!windows`, 112 to 144 lines), and the Windows-only live-console rig
+(`liveConsole` with `openLiveArgv` and its `screen`/`keys`/`wait`/`alive`/`close` methods, plus `envBlock` and
+`liveKeys`) moves to a new `testkit_node_shard_windows_test.go` (`//go:build windows`, 171 lines) so the
+Windows build never sees the Unix bus twins and vice versa. As in the earlier waves, the declarations move, not
+copy; an AST reconciliation of every `Test*`/`Benchmark*`/`Fuzz*` function against the merge base reports the
+same 7,220 functions with zero added, missing or body-modified. Both the empty and the codex shard cross-compile
+for `GOOS=windows GOARCH=amd64 CGO_ENABLED=0`.
+
 Four pure platform-variant helper files, `herdrcorefake_{other,windows}_test.go` and
 `claudepeer_fake_{other,windows}_test.go`, keep their native `!windows` / `_windows` platform constraint and no
 shard clause: they define the platform-specific `listenHCTest` / `listenFakeInbox` socket implementations that
@@ -739,7 +885,7 @@ isolation and child-mode handling; `hostorca_test.go` therefore carries no shard
 shard. The same rule applies to package-level `init()` defaults that must hold in every binary: the no-real-herdr
 `launchHerdr` stub and `herdr.ReportSeq` default (formerly `herdrstart_test.go`) and the no-probe
 `claudeStartAuthOf` unknown-answer stub (formerly `claude_start_signin_test.go`) live in the untagged
-`testkit_node_shard_test.go`, which every shard compiles. W10-1e2 moves two more package-level hooks
+testkit (now `testkit_shard_boot_test.go`), which every shard compiles. W10-1e2 moves two more package-level hooks
 there: the `codex.exe` child-process dispatcher from `modelrun_native_windows_test.go` (a no-op unless
 the test binary is renamed `codex.exe`) and the Windows-only `makePrivateDir = EnsurePrivateDir` wiring
 from `runtimepipe_windows_test.go`, expressed through the cross-platform `prepareNodeSocketDir` helper so
@@ -766,21 +912,31 @@ go test -tags node_shard,node_larkgate -run 'TestLarkGate' ./internal/node
 go test -tags node_shard,node_host -run 'TestHerdr' ./internal/node
 go test -tags node_shard,node_runtime -run 'TestModel' ./internal/node
 go test -tags node_shard,node_extgate -run 'TestGateProxy' ./internal/node
+go test -tags node_shard,node_assistant -run 'Test(Assistant|Guest)' ./internal/node
+go test -tags node_shard,node_session -run 'Test(Session|Sessions|Task|Inbox)' ./internal/node
+go test -tags node_shard,node_launcher -run 'Test(Launcher|Launchers|UsageWindows|Engine)' ./internal/node
+go test -tags node_shard,node_codex -run 'TestCodex' ./internal/node
 ```
 
 Every shard is compile-checked together with the empty shard (`-tags node_shard`) and the default build:
 
 ```sh
-for s in node_cursoracp node_t3codebridge node_agy node_claude node_larkgate node_host node_runtime node_extgate; do
+for s in node_cursoracp node_t3codebridge node_agy node_claude node_larkgate node_host node_runtime node_extgate node_assistant node_session node_launcher node_codex; do
   go test -tags "node_shard,$s" -c -o /dev/null ./internal/node
 done
 ```
 
 Helpers shared by a cluster and an untagged test (the fake cursor ACP server and its trace/queue/peer helpers;
 the herdr/orca and Claude peer fakes and their closures; the agy clock/scale fixtures; the larkgate policy
-helpers) live in the single untagged `testkit_node_shard_test.go`, which every shard compiles and which must hold
-no Test, Benchmark, Fuzz or Example function. W10-1e2 adds the runtime dial and call helpers and the extgate/gate
-proxy fixtures to the same file: the `fakeRuntime` dial/tap family (`dialRuntime`, `dialRuntimeAt`, `runtimeOn`,
+helpers) live in untagged `testkit_shard_<domain>_test.go` files, which every shard compiles and which must hold
+no Test, Benchmark, Fuzz or Example function. Phase 0 (#33387) split the former 9,276-line
+`testkit_node_shard_test.go` mechanically into domain-owned files (`cursor`, `herdr`, `orca`, `host`, `agy`,
+`claude`, `desktop`, `inbox`, `policy`, `assistant`, `launcher`, `runtime`, `workspace`, `history`, `codex`,
+`codexapp`, `remote`, `node`, `misc`, and `boot` for the process-wide `init` hooks and package variables); the
+largest is 1,006 lines and the old filename is only a pointer comment. New shared helpers belong in the real
+consuming domain's file or a secondary domain's `//persona:layer testkit` subpackage, not in a new catch-all
+monolith. W10-1e2 adds the runtime dial and call helpers and the extgate/gate
+proxy fixtures to their owning domain files: the `fakeRuntime` dial/tap family (`dialRuntime`, `dialRuntimeAt`, `runtimeOn`,
 `dshHello`, `nodeCall`/`nodeCallRaw`/`nodeCallWithoutAttestation`, `listed`) and the test runtime host/listener
 rigs, the `fakeAPI`/`ledgerNode` gate fixtures, the `worktreeFixture`
 repository helpers and the cross-cluster model-run helpers (`runModelWithNode`, `mustAgyWarmRun`,
@@ -796,9 +952,188 @@ not copied, so no symbol is duplicated;
 `TestNodeShardRefs` is the authoritative work list for that move. `TestNodeShardTags` and `TestNodeShardRefs`
 (`server/internal/archguard/node_shard_test.go`, `node_shard_refs_test.go`), with planted self-tests, enforce the
 clause form/cluster list, the helper-only testkit, the source-level cross-shard reference rule and the ban on
-`TestMain`/`init` in shard-tagged files. The root-package
-size ratchet does not count the gofmt-mandated shard header/blank separator or a helper-only `testkit_*` file. The
-tags are temporary, like the assistant ones.
+`TestMain`/`init` in shard-tagged files. The root-package size ratchet does not count the gofmt-mandated shard
+header/blank separator in the historical totals. It also excludes a helper-only `testkit_*_test.go` file from
+`test_files`/`test_lines`, but records those files' raw total independently as `testkit_lines` in
+`node_root.txt` and `hub_root.txt`, so the exemption can no longer hide unbounded fixture growth. The tags are
+temporary, like the assistant ones.
+
+#### Re-exec -test.run child helpers must be untagged
+
+A harness that re-runs the current test binary as a fake child passes `-test.run=^TestFoo$`; that names `TestFoo`
+inside a string literal, so the symbol-level `TestNodeShardRefs` guard cannot see the reference. The child entry
+must be linked into every shard binary that can launch it. Keep the `TestFoo` declaration in a shard-untagged file
+(remove its `!node_shard || node_<cluster>` clause while preserving any pre-existing platform constraint), or move
+the entry and the small shared helper closure it needs into an untagged file. An entry hidden behind one cluster
+tag is absent from every other shard's binary, so the parent re-exec test fails or times out: this is the P2 review
+note on #36390 (`TestAgyWarmFakeACPHelper` under `node_agy`, and `TestCursorACPHelperProcess` reached from the
+untagged cursor launcher check). W10-1e4 hits the same rule for two session-cluster entries:
+`TestTaskTerminalFixtureProcess` in `task_terminal_test.go` (reached via `-test.run=^TestTaskTerminalFixtureProcess$`
+from the universal `idleTerminalTestProcess` helper) and `TestAgyInboxWorkerHelper` in
+`inbox_agy_attestation_test.go` (reached via `-test.run=^TestAgyInboxWorkerHelper$` from the universal
+`spawnTestWorkerChild` helper and from parent tests in the same file). Both files therefore keep no shard clause
+and carry a one-line `Universal re-exec child entry ...` comment above `package node`. W10-1e5 hits the same rule
+for the codex cluster: `TestCodexStartHelper` in `codex_start_test.go` is reached by `-test.run=^TestCodexStartHelper$`
+from codex parents in the same universal file, from the launcher `engine_switch_test.go` and the runtime
+`model_source_codex_test.go`, and from the untagged Windows `readonly_launch_windows_test.go`, so
+`codex_start_test.go` keeps no shard clause and stays linked into every shard binary. `TestNodeShardTags` scans every string literal for `-test.run=^?Test...` and
+reports when an untagged or different-cluster caller points at a shard-tagged entry; `TestNodeShardReexecRunPlanted`
+and the `TestNodeShardTagsPlanted` re-exec cases pin the red (cross-shard/testkit reference) and green (universal
+helper) shapes (Refs #33387).
+
+#### Feedback-time baseline and the migration gate (#33387)
+
+`node_shard` is a transitional facility, not the default direction for every slow node test. Mechanical addition
+of clusters is paused: propose another cluster only when a same-host measurement shows at least a **20%** reduction
+in the target feedback command's wall time (compile or focused test), and prefer extracting a single-domain package
+that compiles without constructing `*Node` first. The measurements below show why. A first shard-variant build
+avoids much of the default test-file compilation, but a warm `go test -c` still spends about eight seconds linking
+each of these binaries, so tagging alone does not shorten the warm edit-test loop.
+
+Conditions: AMD EPYC 9Y24 (32 logical CPUs), 123 GiB RAM, Linux 6.8, Go 1.27.3, `GOMAXPROCS=8`,
+`GOMEMLIMIT=12GiB`, `nice -n 10`, the machine's inherited `GOFLAGS=-p=4`, and GNU `time -v`. This was a shared
+development host with light other activity; the numbers are single-run indications, not controlled benchmarks.
+"First" means a new empty `GOCACHE`: the leaf ran first, then default and the shard variants, so shared
+dependencies were already partly built. "Warm" repeats the same command with that cache. Roots use
+`go test -c -o /dev/null`; the leaf uses `go test -count=1 -run '^$' ./internal/node/agentexec/codex/codexhistory`.
+Entries are wall seconds and GNU time Maximum RSS in MiB.
+
+| Target | First normal compile s / MiB | Warm normal compile s / MiB | First race build s / MiB | Focused `-race` go test s / MiB |
+| --- | ---: | ---: | ---: | ---: |
+| `codexhistory` leaf | 23.54 / 331 | 0.64 / 301 | 51.75 / 1725 (full package race run) | 1.86 / 335 |
+| node default root | 173.69 / 6689 | 8.36 / 3219 | 261.53 / 6086 | 9.89 / 3034 |
+| node empty shard | 32.46 / 4515 | 7.91 / 3108 | 78.04 / 4212 | 9.12 / 2875 |
+| `node_codex` | 34.60 / 4773 | 8.41 / 3101 | 77.26 / 4445 | 9.48 / 2898 |
+| `node_assistant` | 36.02 / 5019 | 7.88 / 3127 | 74.12 / 4649 | 21.69 / 2905 |
+
+The race column is `go test -race -c -o /dev/null` for the roots; for the leaf it is the first
+`go test -race -count=1 ./internal/node/agentexec/codex/codexhistory`, including its initial race dependency build and
+all 13 tests. Focused runs use `-race -count=1 -run '^TestOpaqueTranscriptCacheOracleEqualMtimeTieBreak$'` for the
+leaf, `^TestShellFirstWord$` for default and the empty shard, `^TestCodexCatalogLogNamesOnlyThePath$` for
+`node_codex`, and `^TestAssistantBypassShellNames$` for `node_assistant`. Their wall time includes the cached go
+build/link and the test process, not the test body alone.
+
+Every A/B test-migration slice must explicitly list:
+
+1. the original scenario: file, test and user-visible behavior;
+2. the production entry point exercised after the move, never a copied parallel production state machine;
+3. the assertion mapping from old to new, including negative and error paths;
+4. platform coverage: Linux, macOS and Windows where applicable, build constraints, and universal `-test.run`
+   re-exec child entries.
+
+A semantic migration also supplies one directed counterexample or mutation self-proof: temporarily break the
+targeted production condition (or restore the old bug), show that the migrated test fails for that reason, then
+revert the mutation. Function-name totals, tag coverage and root line counts are supporting inventory checks, not
+acceptance by themselves. A pure move uses a stronger and cheaper check: AST declaration bodies and the
+package-wide `Test`/`Benchmark`/`Fuzz`/`Example` multiset (names and body hashes) match the base exactly. This
+Phase 0 split moved all 679 testkit declarations and preserved all 7,218 matching test functions unchanged.
+
+### Node test placement and fixture layering (#33387)
+
+Prefer unit tests beside the domain code they exercise. A test that needs a shared production fixture moves with its
+consumer into a second-level domain package, `server/internal/node/<domain>/<pkg>test`, declaring
+`//persona:layer testkit`, or into `server/internal/testkit/*`. Do not add another first-level `internal/node/*test`
+package containing production Go: `codexapptest` is the only registered historical exception and that list may only
+shrink. `TestNodeTestLayerGuard` and its planted cases enforce this.
+
+A first-level directory containing only `*_test.go` is a black-box test cluster, not a production package. Such
+directories, for example `internal/node/agytranscripttest`, and zero-production
+`internal/node/integration/<cluster>` suites stay outside the package admission inventory and do not consume the 45
+canonical domain-group ceiling. Keep those clusters free of non-test `.go` files; reusable production helpers belong
+in a domain testkit package instead.
+
+The node root's white-box export surface is bounded: `export_test.go` and `export_*_test.go` under
+`server/internal/node` may total at most 150 lines across all such files (`TestNodeExportTestLineLimit`). When a
+cross-package test needs internal diagnostic state, prefer a production read-only snapshot and RPC type in
+`internal/nodeproto` over widening that export surface. The `agytranscripttest` harness is the local lifecycle
+pattern: each fixture gets a throw-away `HOME` and a controlled `PATH`, and cleanup cancels the RPC context, closes both
+pipe ends and waits for the node and manager Serve goroutines before the environment is restored.
+
+### Shard tags for the hub root package's tests (#34788)
+
+The `server/internal/hub` root package uses the same opt-in mechanism for its first three clusters. At the first
+cut, 46 `push*_test.go` files carry `hub_push`, 36 update files (34 `selfupdate*` files plus
+`update_failure_delivery_test.go` and `hello_shutdown_test.go`, whose controlled-shutdown test uses the update
+recovery fixture) carry `hub_update`, and nine artifact files (`artifacts*` and
+`config_artifacts_test.go`) carry `hub_artifacts`. A tagged file starts with `!hub_shard || hub_<cluster>` or keeps
+its existing platform constraint as `<constraint> && (!hub_shard || hub_<cluster>)`. The default build still compiles
+every test; `-tags hub_shard` compiles only the untagged universal tests, and `-tags hub_shard,hub_<cluster>` adds
+one cluster.
+
+Shared fixtures move (not copied) into the untagged, helper-only `hub_shard_helpers_test.go`. Its name deliberately
+does not start with `testkit_`: the hub's `testkit_lines` budget is already at its 191-line cap, so this pure move
+stays in the ordinary `test_lines` total where those declarations were counted before; deleting the emptied
+`push_helpers_test.go` offsets the added file in `test_files`. The Hub shard guard still requires this file to be
+untagged and helper-only. `push_relay_test.go` and `push_mac_test.go` stay untagged because their shared wait helpers
+contain `time.Sleep` calls pinned to those file names by `scripts/ci/sleep_baseline.json`, and
+`selfupdate_cutover_reference_test.go` stays untagged because `TestMain` calls `runCutoverFixture`.
+Helpers that import `internal/upgrade` stay in a `selfupdate_*` update file: the upgrade-import guard does not
+exempt the shared helper file, and an untagged caller of such a helper (such as `hello_shutdown_test.go`) joins
+`hub_update`.
+`TestHubShardTags` and `TestHubShardRefs` (`server/internal/archguard/hub_shard_test.go`,
+`hub_shard_refs_test.go`), including planted red/green cases, enforce the clause form and cluster list, the
+helper-only shared file, process-wide hooks, exported methods on shared types, `-test.run=` child entries and
+cross-shard symbol references. CI does not run the three shards separately yet; the default suite remains the
+authoritative full run while the clusters and universal-test share are being measured.
+
+### Assistant and Hub test placement and fixture layering (#34788)
+
+Plan F applies to the assistant and hub roots as well as the node root: **mechanical growth of the
+`assistant_shard` and `hub_shard` clusters is frozen**. New tests go to the layer that owns the behavior instead of
+adding another root-package cluster or file-name prefix. The target has four layers:
+
+1. A business or component domain owns its implementation and the fast unit tests beside it.
+2. When several implementations share one contract, the owning domain keeps a small contract suite that each
+   implementation runs, rather than copying the scenarios into every root test file.
+3. Cross-domain black-box suites live in subpackages with **zero production `.go` files**, for example
+   `internal/assistant/<domain>/integration`, `internal/hub/integration/<cluster>`, `internal/hub/swarmhttptest`
+   and `internal/hub/storeguard`. Such directories are ordinary test clusters and need no exception.
+4. The root package keeps white-box composition and wiring plus only its narrow assembly tests. Shared fixtures
+   move with their consumers into a second-level domain testkit or `server/internal/testkit/*`, not into a new
+   root-level catch-all.
+
+Do not add a first-level `internal/assistant/*test` or `internal/hub/*test` package containing production Go, and
+do not add one whose production files declare `//persona:layer testkit` under another name. The historical exception
+list is now empty: `modeleval` lives under `assistant/models/`, `upgradetest` under `hub/updateprogram/`,
+`tunneltest` under `hub/federation/` and `setuproutestest` under `hub/routeowner/`. The allowlist may only shrink,
+and a new entry does not help because the guard compares it with the merge-base inventory.
+`TestAssistantHubTestLayerGuard` and its planted cases enforce this.
+
+The root white-box export surface is bounded separately: `export_test.go` and `export_*_test.go` directly under
+`internal/assistant` and under `internal/hub` may each total at most 150 lines across all matching files
+(`TestAssistantHubExportTestLineLimit`). Prefer a domain testkit or a typed production read-only snapshot over
+widening that surface.
+
+`testdata/assistant_hub_globals.txt` locks the remaining root-package bulk with the same AST rule as
+`node_globals.txt`: `hub_fields` (the fields of `type Hub`), `hub_mutable_globals`,
+`assistant_mutable_globals` (non-test package-level `var` names; `Service` fields stay in `assistant_root.txt`) and
+`assistant_testkit_lines` (the raw total of helper-only `testkit_*_test.go` files). All four only shrink and are
+compared with the merge base. Lower them with:
+
+```sh
+cd server
+ASSISTANT_HUB_GLOBALS_UPDATE=1 go test -count=1 -run '^TestAssistantHubGlobalsOnlyShrinks$' ./internal/archguard
+# or: python3 scripts/ci/lower_baselines.py --only assistant-hub-globals
+```
+
+An A/B test extraction or split has four acceptance red lines:
+
+1. **No assertion loss and a mutation proof.** Map every original assertion, including negative and error paths,
+   to the migrated test. For a semantic move, temporarily break the exact production condition under test (a
+   one-line mutation is enough), show that the migrated test fails for that reason, then revert the mutation and
+   rerun; name the mutation and the observed failure in the PR. A pure move may instead prove exact preservation by
+   comparing declaration bodies and the package-wide `Test`/`Benchmark`/`Fuzz`/`Example` multiset with the base.
+2. **No copied state machine.** Exercise the real production entry point and state transitions. A parallel fake
+   implementation of the logic under test does not count as a migration.
+3. **Re-exec helpers stay untagged.** A child entry named by `-test.run=^Test...$` in a string literal must be
+   linked into every shard binary that can launch it; keep its declaration (and the closure it needs) free of the
+   cluster tag, preserving any platform constraint.
+4. **Isolated, joined fixtures.** Give each fixture a throw-away `HOME` and controlled `PATH`, restore changed
+   environment and settings, cancel contexts, close pipes and listeners, and wait for spawned goroutines and
+   servers before cleanup returns.
+
+See `server/internal/archguard/assistant_hub_test_layer_guard_test.go` and
+`assistant_hub_globals_ratchet_test.go` for the exact diagnostics and planted red/green cases.
 
 ## Go build cache across worktrees
 
@@ -898,23 +1233,23 @@ give it a `GOFLAGS` with its own `-gcflags` or `-ldflags` (`-ldflags=`, for exam
 the package has compiled, and the package's tests wait for it. For `internal/assistant` that is on the test build's
 critical path. The runs below also run a full `go vet` over the same packages, and no such run passes unless that vet
 passed. There, `scripts/ci/server-shards.py --vetted` adds `-vet=off` to the `go test` commands of those packages:
-the warm, listing and test runs.
+the listing and test runs.
 
 Where it applies:
 
 - `scripts/ci/affected.sh`: the affected Go tests. 'Go vet (affected packages, Linux)' vets the same `packages.txt`
   beside them, and its failure fails the script. The repo-wide guard packages outside `packages.txt` keep go test's
   vet.
-- `scripts/ci/server.sh` with every lane (no argument, or `all`): the node, managers and other shards. 'Server vet'
+- `scripts/ci/server.sh` with every lane (no argument, or `all`): the plain shards. 'Server vet'
   (`go vet ./...` in `server/`) runs before them in the same run, and its failure ends the run.
-- `scripts/ci/full.sh`: the same three shards, when the server-build lane is in the same run. That lane runs
+- `scripts/ci/full.sh`: the same shards, when the server-build lane is in the same run. That lane runs
   'Server vet', and its failure fails the run. full.sh tells the shard lanes with `PERSONA_CI_SERVER_VETTED=1`.
+- `.github/workflows/server-test.yml`: the same shards. The `build` checks job of the same run runs 'Server vet', and the
+  workflow sets `PERSONA_CI_SERVER_VETTED=1` for the shards.
 
 Where it does not:
 
-- Each hosted server job (`.github/workflows/server-test.yml`) runs one lane, and only the build lane runs
-  'Server vet'. A `full.sh` run without server-build (`PERSONA_CI_FULL_INCLUDE`, `PERSONA_CI_FULL_EXCLUDE`) is the
-  same.
+- A shard lane run alone, and a `full.sh` run without server-build (`PERSONA_CI_FULL_INCLUDE`, `PERSONA_CI_FULL_EXCLUDE`).
 - The core-only shards and the steps with a build tag (`persona_core_only`, `persona_without_*`, `build-tags.txt`)
   compile files their tag selects, which the untagged vet has not read. `--race` keeps it for the same reason: the
   race tag adds the `race_test.go` files.
@@ -964,17 +1299,24 @@ instead (#10714):
 
 ```sh
 python3 scripts/heavy_slot.py run --kind xcode|gradle|go|web -- <command> [<argument>...]
-python3 scripts/heavy_slot.py status    # every kind's slots and who holds them
+python3 scripts/heavy_slot.py status    # every kind's slots, who holds them and who waits, for how long
+python3 scripts/heavy_slot.py count --kind go    # that kind's slot count (0: no limit)
 ```
 
 - **Who takes one**: `scripts/app/sim.sh` for its xcodebuild (`xcode`), `scripts/app/android.sh` for every Gradle build
   (`gradle`), and `scripts/check-fast.sh` for each `go test` / `go build` / `go vet` (`go`) and vitest (`web`) step; its
-  gofmt step compiles nothing and takes none. check-fast takes the slot outside the step's timeout, so time in the queue
-  is not a hung check; a wait past the slot timeout is a TIMEOUT that says the check never ran. While a step waits,
-  check-fast prints the helper's waiting line on stderr at once, and its line when the slot comes free (`check-fast: go
-  test ./...: waiting for a go slot (3 busy, up to 45m)`); the summary counts the wait apart from the check's own time
-  (`PASS     server go test ./... (95s, plus 140s waiting for a go slot)`). With `PERSONA_HEAVY_SLOTS=0`, or without
-  `python3`, check-fast and `android.sh` run the command directly, without the helper.
+  gofmt step compiles nothing and takes none. `scripts/test/test-server.sh` takes a `go` slot of the machine it runs
+  the tests on, for the whole run; a local `PERSONA_HEAVY_SLOTS` travels with it, so `0` skips that queue. check-fast
+  takes the slot outside the step's timeout, so time in the queue is not a hung check; a wait past the slot timeout is
+  a TIMEOUT that says the check never ran. While a step waits, check-fast prints the helper's waiting line on stderr at
+  once, and its line when the slot comes free (`check-fast: go test ./...: waiting for a go slot (3 busy, up to 45m)`);
+  the summary counts the wait apart from the check's own time (`PASS     server go test ./... (95s, plus 140s waiting
+  for a go slot)`). With `PERSONA_HEAVY_SLOTS=0`, or without `python3`, check-fast and `android.sh` run the command directly,
+  without the helper.
+- **check-fast keeps its queue short**: at most as many of its go checks run or queue at a time as there are go slots
+  when it starts. The rest wait inside check-fast and start as those end, so a change with hundreds of packages does not
+  put hundreds of calls ahead of the next command. The summary's times leave that wait out. It also means that one
+  check-fast run by itself does not go above the go count in load mode; several together do.
 - **A slot** is an exclusive `fcntl.flock` on a lock file in a per-user cache directory
   (`~/Library/Caches/persona/slots` on macOS, else `$XDG_CACHE_HOME/persona/slots` or `~/.cache/persona/slots`;
   `PERSONA_HEAVY_SLOT_DIR` moves it). The helper holds the lock and runs the command as its child. The lock is not
@@ -982,11 +1324,55 @@ python3 scripts/heavy_slot.py status    # every kind's slots and who holds them
   that dies, even by SIGKILL, frees its own.
 - **How many**: the core count divided by 7 for `xcode` and `gradle` and by 4 for `go` and `web`, at least 1 (14 cores:
   2, 2, 3, 3). `PERSONA_HEAVY_SLOTS_<KIND>=<n>` sets one kind's count (`PERSONA_HEAVY_SLOTS_GO=1`; `0` is no limit).
+  `PERSONA_HEAVY_SLOTS_TOTAL=<n>` also limits all kinds together (default `0`, no limit). A build then takes a slot of
+  its kind and one of the total, both or neither; a kind without a limit of its own still counts towards the total.
+- **By load beyond the counts** (`PERSONA_HEAVY_SLOTS_LOAD=1`, off by default): `go` and `web` commands start when the
+  machine has room, however many run. They share one queue, and only its first call looks at the machine. It never
+  starts while available memory is under `PERSONA_HEAVY_SLOTS_LOAD_MEMORY` GiB (default a quarter of the machine's
+  memory). With enough memory it starts at once where the fixed counts would let it: fewer of its kind run than its
+  count, and fewer of all kinds than the total, if there is one. A batch of short commands is therefore no slower than
+  with the counts, and other programs keeping the CPU busy cannot hold up every test. Above the counts it starts when:
+  - the last heavy build still running started at least 20 seconds ago. A Go test compiles first and takes its memory
+    after that, so a shorter gap would let several in before the first one shows;
+  - the CPU, measured over two seconds from `/proc/stat`, is at most `PERSONA_HEAVY_SLOTS_LOAD_CPU` percent busy
+    (default 75). The load average is not used: it lags by a minute.
+
+  The waiting line ends in the reason (`…, up to 45m): CPU 91% busy, over the 75% ceiling`), and `status` shows the
+  readings and limits. Nothing that runs is paused or ended, so a test that grows later can still pass a limit.
+  A count of 0 (no limit) leaves only the memory to hold that kind up. `xcode` and `gradle` keep their counts, and
+  `PERSONA_HEAVY_SLOTS=0` still turns everything off. A worktree whose script is older, or a caller without the setting,
+  goes by its count on top of what runs by load, so set the variables where every shell and Agent on the machine gets
+  them. Without `/proc` (macOS) the counts apply.
+- **This machine's defaults**: `config.json` in the slot directory holds the counts for callers whose `PERSONA_*`
+  variables were stripped on the way. Every field is optional, and a variable that is set wins. A file that is not
+  valid stops the helper with exit 125. The first call in line reads the file again before each try, so a changed count
+  applies to calls that already wait. After a lowered one, what already runs finishes, and new calls take only the
+  slots below it. A call that reads the file while it is being written goes on with the counts it had.
+
+  ```json
+  {"total": 4, "go": 2, "web": 2, "gradle": 1, "xcode": 1, "go_partitions_max": 6}
+  ```
+
+- **Go partitions**: `PERSONA_GO_TEST_PARTITIONS_MAX=<n>` caps how many processes one large package's tests split into
+  (`scripts/test/go_partitions.py`, with `-race` too, and `internal/node`'s own split unless `NODE_TEST_PARTITIONS` is
+  set). A command in a `go` slot gets `go_partitions_max` as that variable. A package whose test names do not fit in
+  that many `-run` arguments keeps the fewest partitions that hold them. A lower cap makes
+  each process run longer, and matching a longer `-run` list costs CPU for every test, so keep each partition well
+  inside Go's ten-minute timeout.
 - **Waiting**: one line on stderr when it starts to wait and one when it gets a slot. After `PERSONA_HEAVY_SLOT_TIMEOUT`
   seconds (default 2700, 45 minutes) it gives up with one line and exit 124, without running the command.
-- **Nested calls never wait**: the command's environment names the slot it holds (`PERSONA_HEAVY_SLOT_HELD`). A call
-  of the same kind inside it runs at once; one of another kind takes a free slot or runs without one. Nothing waits
-  for a slot while it holds one, so slots cannot deadlock.
+- **Order**: calls of one kind get their slots first come, first served. A call takes the kind's next number, a
+  `<kind>.ticket.<n>` file in the slot directory that it keeps locked until it has a slot or gives up, and tries for a
+  slot only when no lower number is locked. A waiter that dies, even by SIGKILL, loses its lock and so its place. A
+  suspended one (Ctrl-Z) keeps it and holds up those behind it. With a total, the first in line of each kind compete for
+  it. A worktree whose script is older than the tickets still takes any slot it finds free, ahead of the queue; the slot
+  counts hold for both, the order only among newer ones, so merge `main` into a worktree that builds often.
+  Callers whose variables set different counts share the queue too: a first call with a lower count waits until one of
+  its own slots comes free, and those behind it wait with it even when their higher count has room. Set the counts in
+  `config.json`, which every caller reads, and not in some shells only.
+- **Nested calls never wait or queue**: the command's environment names the slot it holds (`PERSONA_HEAVY_SLOT_HELD`).
+  A call of the same kind inside it runs at once; one of another kind takes a free slot or runs without one, and never
+  counts towards the total again. Nothing waits for a slot while it holds one, so slots cannot deadlock.
 - **Signals and exit status**: TERM, HUP, INT, QUIT, USR1 and USR2 sent to the helper reach the command, a signal the
   caller ignores stays ignored, and the helper exits with the command's status (dying by the same signal when it did).
 - **Off**: `PERSONA_HEAVY_SLOTS=0` makes the helper exec the command, which then runs exactly as without it: the same
@@ -1004,11 +1390,39 @@ example configs and services) and both watcher skills under `.claude/skills/`. T
 
 ## Development builds
 
-`scripts/app/sim.sh` builds for a development loop, not for shipping (#10713). Nothing it changes reaches CI
+### Shared Xcode compilation cache
+
+For developers moving between worktrees, `scripts/app/xcode_cache.py` reuses compiled Swift and Clang outputs without
+sharing DerivedData. `sim.sh`, `ui-test.sh`, `share-from-apps.sh`, `island_peer.sh`, the watch check below, the build
+step of `perf-test.sh` and local `mac-link.sh` menu app builds use it. It never changes the project or Xcode preferences.
+The CI and archive scripts, Link release signing and `test-without-building` keep their existing commands.
+
+- The helper checks `xcodebuild -version` with the build's `DEVELOPER_DIR`. Only Xcode 27 and later get compilation
+  caching and prefix mapping. The mapping covers the worktree's real path and any external `-derivedDataPath` and
+  `-clonedSourcePackagesDirPath`. Keep separate build directories: the cache shares compiler results, not writable
+  build state. Only these cached commands turn off the index store; `SWIFT_EMIT_LOC_STRINGS=YES` still produces the
+  `.stringsdata` that `python3 scripts/i18n/apple_l10n.py sync <DerivedData>` reads.
+- Set `PERSONA_XCODE_CAS=0` for one invocation to use the original settings, including indexing. The same fallback
+  applies on older Xcodes, on CI, if the version probe fails or if the cache directory cannot be prepared.
+- The per-user cache defaults to `~/Library/Caches/persona/xcode-cas.noindex`. Set `PERSONA_XCODE_CAS_PATH` to a
+  dedicated directory to move it or isolate an experiment. Allow a few GB per clean build (about 2.4 GB in one
+  measurement); toolchain and source changes can grow it further. Check `du -sh ~/Library/Caches/persona/xcode-cas.noindex`
+  or your override. When **no builds using it are running**, move just that cache directory to the Trash. The next
+  build recreates it. No size scan or cleanup runs on the build path.
+
+To measure reuse, run `python3 scripts/app/xcode_cache.py xcodebuild … build COMPILATION_CACHE_ENABLE_DIAGNOSTIC_REMARKS=YES`
+under an `xcode` slot in two worktrees of the same revision with the same SDK, architecture, configuration and cache,
+but fresh DerivedData in each. Compare the cache remarks and elapsed times, not incremental builds in one directory.
+The wrapper uses `PERSONA_XCODE_RUNNER` (default `~/.local/bin/xcode-slot`) when installed; the performance script
+already holds that lock outside its timeout.
+
+### Lean simulator builds
+
+`scripts/app/sim.sh` builds for a development loop, not for shipping (#10713). The lean switch does not reach CI
 (`scripts/ci/apple.sh`), release (`scripts/release/release.sh`) or the UI tests (`scripts/app/ui-test.sh`):
 
 - **No watch app or share extension.** It generates the project with `PERSONA_LEAN_DEV_BUILD=YES`, so
-  `apple/lean-dev-build.yml` takes the watch app (with its widgets and the watchOS `PersonaWire`) and the share extension
+  `apple/lean-dev-build.yml` takes the watch app (with its widgets and watchOS packages) and the share extension
   out of the iPhone app's dependencies, which `apple/watch-and-share.yml` adds; `Shared/` is then compiled for the iPhone
   app and its other extensions only. The app needs neither: WatchConnectivity finds no watch app, and Share › Persona is
   not offered. `--with-watch` builds and embeds both, for anything on the watch or in the share sheet
@@ -1035,16 +1449,16 @@ example configs and services) and both watcher skills under `.claude/skills/`. T
   their SDK, signing, graph and testability settings differ. `scripts/test/test_apple_offline_project.py` checks both
   profiles and generates and inspects the full project when `xcodegen` is installed; the ordinary project still
   embeds all four targets.
-- **A lean build says when it skipped what the branch changed.** The watch app compiles all of `apple/Shared/` and the
-  `PersonaWire` package (`apple/Packages/PersonaWire/`) for watchOS 10, the share extension compiles them as an app
-  extension, and no hosted CI runs on a PR, so with lean builds alone a change that breaks either would first fail on
-  `main`. When the branch, against its merge base with `origin/main` and with uncommitted and new files counted, changes
-  `apple/Shared/`, `apple/Packages/PersonaWire/`, `apple/PersonaWatch/`, `apple/PersonaWatchWidgets/` or
-  `apple/PersonaShare/`, `sim.sh` prints one line naming the check (`scripts/app/lean-build-note.sh`):
-  `./scripts/app/sim.sh --with-watch` when `Shared/`, `PersonaWire` or the share extension changed (the extension has
+- **A lean build says when it skipped what the branch changed.** The watch app compiles `apple/Shared/`, `PersonaWire`
+  and `PersonaClientInfo` for watchOS 10. The share extension builds them as an app extension. A lean build alone
+  cannot catch an unavailable watch API or an extension-unsafe call. When the branch, against its merge base with
+  `origin/main` and with uncommitted and new files counted, changes `apple/Shared/`, `apple/Packages/PersonaWire/`,
+  `apple/Packages/PersonaClientInfo/`, `apple/PersonaWatch/`, `apple/PersonaWatchWidgets/` or `apple/PersonaShare/`,
+  `sim.sh` prints one line naming the check (`scripts/app/lean-build-note.sh`):
+  `./scripts/app/sim.sh --with-watch` when `Shared/`, either shared package or the share extension changed (the extension has
   no scheme of its own), and for the watch alone the cheaper build of its scheme, which works on the lean project too,
   with the config's Xcode and in an `xcode` slot as `sim.sh` builds:
-  `(eval "$(python3 scripts/persona_config.py env)" && python3 scripts/heavy_slot.py run --kind xcode -- xcodebuild -project apple/Persona.xcodeproj -scheme PersonaWatch -destination 'generic/platform=watchOS Simulator' -derivedDataPath build/DerivedData build)`.
+  `(eval "$(python3 scripts/persona_config.py env)" && python3 scripts/heavy_slot.py run --kind xcode -- python3 scripts/app/xcode_cache.py xcodebuild -project apple/Persona.xcodeproj -scheme PersonaWatch -destination 'generic/platform=watchOS Simulator' -derivedDataPath build/DerivedData build)`.
 - **The commit stamp is Release only.** "Stamp the commit" (`apple/project.yml`, the iPhone and Vision apps) does nothing
   in Debug. A Debug iPhone build gets "Stamp the debug build info" instead (#12926, `scripts/app/stamp_debug_build_info.sh`):
   the `PersonaBuildInfo` dictionary (commit, branch, dirty, build time, build machine, Xcode, Swift, configuration) that
@@ -1082,7 +1496,9 @@ example configs and services) and both watcher skills under `.claude/skills/`. T
 
 ## Fast local checks (`scripts/check-fast.sh`, #2849)
 
-Runs only relevant second-scale checks based on git changes, with independent checks in parallel; useful before committing:
+The one local entry for the tests a change affects: run it once before pushing (#42752). It picks checks from the git
+changes, uncommitted ones included, and runs independent checks in parallel. Script checks take seconds. Go steps take
+minutes when `main` has moved since the last run, because they compile first.
 
 ```sh
 ./scripts/check-fast.sh                  # compare changes from git merge-base HEAD <default branch> to worktree, select by path
@@ -1100,7 +1516,7 @@ After the plan, an `INFO` line names the CI lanes the change selects that check-
 
 Without `--base`, the base is the clone's default branch, read from local refs only (it works offline): `origin/HEAD` if it points at a commit, else `origin/main`, else `origin/master`. With none of them it stops with exit 2 and says how to fix it (`git fetch origin` then `git remote set-head origin --auto`, or `--base <ref>`).
 
-`--all` also runs all `scripts/**/test_*.py` like CI’s Scripts tests job (the same `find`; it skips only tests already covered by dedicated checks: `test_external_service_refs.py`, `test_sdk_bundle.py`, `test_extension_schema.py`, and the four `scripts/app/test_android_*` suites the Android check runs (`test_android_i18n_check.py`, `test_android_token_baseline.py`, `test_android_motion_baseline.py`, `test_android_slot_order.py`), see `script_test_add`; update this skip list when renaming or removing dedicated checks). They run sequentially in one check, each suite from its own directory with its own `CHECK_FAST_TIMEOUT_OTHER`. One failure does not stop the rest; the final summary lists failed and timed-out files. A `test_*.py` that never mentions `unittest` is a verification script, not a suite: like CI (`scripts/ci/python-tests.py`), check-fast prints `SKIP <path> (not a unittest suite)` for it instead of running it, in diff mode too (`python -m unittest` runs no tests there and exits 5, "NO TESTS RAN", from Python 3.12); `scripts/test/test_check_fast.py` compares the `--all` selection with CI's.
+`--all` also runs all `scripts/**/test_*.py` like CI’s Scripts tests job (the same `find`; it skips only tests already covered by dedicated checks: `test_external_service_refs.py`, `test_sdk_bundle.py`, `test_extension_schema.py`, and the four `scripts/app/test_android_*` suites the Android check runs (`test_android_i18n_check.py`, `test_android_token_baseline.py`, `test_android_motion_baseline.py`, `test_android_slot_order.py`), see `script_test_add`; update this skip list when renaming or removing dedicated checks). They run sequentially in one check, each suite from its own directory with its own `CHECK_FAST_TIMEOUT_OTHER`. One failure does not stop the rest; the final summary lists failed and timed-out files. A `test_*.py` that never mentions `unittest`, or mentions it without `TestCase` or `unittest.main` (a helper that only imports `unittest.mock`), is a verification script or helper, not a suite: like CI (`scripts/ci/python-tests.py`), check-fast prints `SKIP <path> (not a unittest suite)` for it instead of running it, in diff mode too (`python -m unittest` runs no tests there and exits 5, "NO TESTS RAN", from Python 3.12); `scripts/test/test_check_fast.py` compares the `--all` selection with CI's.
 
 Path mapping (a new mapping is a rule in check-fast's per-path table, `scripts/ci/check_fast_map.py`; `scripts/test/check-fast.sh` adds only what it finds at run time, such as the Go tests that read a changed fixture, and the frozen-migration and fixed-sleep checks, which also follow a rename):
 
@@ -1113,10 +1529,11 @@ Path mapping (a new mapping is a rule in check-fast's per-path table, `scripts/c
 | `sdk/ts/**` | `bun test` (skip with reason if bun absent) |
 | `sdk/ts/src/**` | In addition to the `sdk/ts/**` check, `go test ./internal/extension/denohost/...`: the trusted Deno adapter `server/internal/extension/denohost/adapter.mjs` bundles these sources, and `TestTrustedAdapterMatchesOfficialSDK` fails while the committed one is stale (#4221; regenerate it with `scripts/gen/deno_adapter.sh` and the Bun version `.github/workflows/server-test.yml` pins). Skipped with a reason when bun is absent; `pre-push` is not (see "Trusted Deno adapter" below). CI's server lane runs on these paths too (`scripts/ci/paths.py`) |
 | `sdk/go/**` | `go test ./...` in sdk/go module |
-| `server/internal/foo/**`, `server/cmd/bar/**`, `server/plugins/baz/**`, `server/scripts/tool/**` | Affected packages, e.g. `go test ./internal/foo/...`, through `scripts/test/go_test_partitioned.py` (#12765): `./internal/assistant/...` runs `internal/assistant` in its partitions beside its subpackages, inside the same 300 s, since its serial run alone takes longer; `internal/node/...` and every other group run exactly as given (`internal/node`'s `TestMain` splits itself). Unmappable server changes fall back to `go build ./...` |
+| `server/internal/foo/**`, `server/cmd/bar/**`, `server/scripts/tool/**` | Affected packages, e.g. `go test ./internal/foo/...`, through `scripts/test/go_test_partitioned.py` (#12765): `./internal/assistant/...` runs `internal/assistant` in its partitions beside its subpackages, inside the same 300 s, since its serial run alone takes longer; `internal/node/...` and every other group run exactly as given (`internal/node`'s `TestMain` splits itself). Unmappable server changes fall back to `go build ./...` |
 | `server/internal/assistant/<component>/**`, and no other `server/` or `sdk/go/` path (no path in the root package `server/internal/assistant` itself) | The assistant component rule (#22548), in place of `./internal/assistant/...`: `go test` on the subtree of each changed component package and of each package under `internal/assistant` whose tests link one: it imports one directly or through other packages of the server module, inside `internal/assistant` or not (`kblark`'s tests reach `assistant/kernel` through `internal/modules/all`), never through the root package, which imports them all. The importers are found at run time with one `git grep` of the module's import path over `server/`, `//` comment lines, `testdata/`, `.*` and `_*` left out; a package only a `_test.go` imports it from runs, but its own importers are not followed. A component directory the diff deleted or moved away is not tested (its importers are). Then `go build ./internal/assistant` (about 12 s and 4 GiB against about 50 s and 17 GiB to compile the root package's test binary; a build failure fails check-fast). The root package's tests, the named guard and contract tests the repo-wide guard job runs there included, are left to `scripts/ci/affected.sh` (local/dedicated-runner affected verification, whose Go packages are every importer of a changed package, the root package among them; "Affected checks" above), the hosted cross-cutting guard delta lane in `PR Fast Guards` (for the shard-tagged prompt size, budget and golden guards), and CI on `main`; packages outside `internal/assistant` that import the component are not run here, as before. The whole subtree runs as before when any changed path counts for the root package (a file directly in `server/internal/assistant/`, its `testdata/`, or a directory without Go files there, such as one the root package embeds), when the diff also changes a `server/` or `sdk/go/` path outside `internal/assistant` (the root package's guard and contract tests check such a change; its own rows apply too), when a root package test reads a changed input (the `spec/fixtures/**` row below), when `server/go.mod` names no module, or with `CHECK_FAST_ASSISTANT_ROOT_TESTS=1` or `--assistant-root-tests`. An `INFO  assistant:` line names the rule that applied. Changed inputs outside `server/` and `sdk/go/` keep their own rows |
-| `server/**`, `sdk/go/**` | In addition to other checks in this table, the server's repo-wide guards (`job_go_guards` in `scripts/test/check-fast.sh`): `go test` on `internal/lazyre`, `internal/archguard`, `internal/tzguard`, `plugins`, `internal/i18n` and `internal/prompts`, and named tests of `internal/hub`, `internal/assistant` (left out under the assistant component rule above), `internal/update`, `cmd/persona-hub`, `cmd/persona-manager` and `cmd/persona-node`: the hub's and the assistant's architecture guards, `TestOneBuild`, each program's link guard, and the cross-package contract tests (the prompt and MCP tool goldens `TestGolden.*`, `TestNoWholeListMCPToolGoldens`, `TestWireSamples`, `TestRouteScopes`, `TestEveryExtensionRouteIsBounded`, the prompt and instruction size budgets, and the model purpose and repository guidance contracts; the start path contract is an `internal/archguard` test since #28601, so it runs with that package). They read other packages' source, `go list` output, the migrations or `sdk/go`, or pin what other packages render, so they fail on code outside their own package (#1936); a change otherwise tests only its own group's subtree, and the Go breakages that reached `main` past a correct check-fast run were, besides gofmt and Windows vet (the next two rows), failures of tests like these outside the touched group (#12842, #10615). All run with `-count=1`. The list is curated: not every `*guard*_test.go` is repo-wide. `scripts/test/test_check_fast_guards.py` fails when an entry of `GO_GUARD_TESTS` names no `func Test…` of the listed packages, since `go test -run` silently matches nothing after a rename. `--all` runs them within `go test ./...` |
-| `server/**`, `sdk/go/**` (vet) | Also `go vet` in a job of its own (`job_go_vet`, #12894): `go vet -ldflags= ./...` over the whole server module, then `GOOS=windows GOARCH=amd64 go vet -ldflags=` on each changed package group (`./internal/foo/...`), or on `./...` for a change outside every group (`server/go.mod`, a file directly in `server/plugins/`, `sdk/go/**`, which the server module imports). CI's server lane vets the module for both (`scripts/ci/server.sh`: "Server vet", "Windows node build and vet"), and Windows vet failures were among the breakages check-fast missed (#10615). The Windows step runs also when the first one failed, and its rerun line keeps its environment (`env GOOS=windows GOARCH=amd64 go vet …`). A group with no package that builds for Windows (every file of `server/scripts/fleetsoak` is `//go:build unix`, `server/cmd/password-wasm` is `js && wasm`), or whose directory is gone, is left out of the Windows step: given only such groups `go vet` says `no packages to vet` and exits 1, where CI's `./...` passes over them. It is left out only when `GOOS=windows go list` says its pattern matched no packages; any other answer, an error included, keeps it in. The PASS line names it (`PASS     server go vet (52s; windows vet left out ./scripts/fleetsoak/...: no package there builds for windows)`), and with no group left the Windows step does not run. Being a separate job, a vet that runs past its timeout on a cold build cache is a `TIMEOUT` of this job alone: in the guard job it would have made that job a `TIMEOUT` and hidden a contract test's `FAIL`. `--all` vets the whole module on both platforms |
+| `server/internal/node/<component>/**`, and no other `server/` or `sdk/go/` path (no path in the root package `server/internal/node` itself) | The node component rule (#33387), using the assistant rule's package and importer graph: in place of `./internal/node/...`, `go test` each changed component's subtree and each package under `internal/node` whose tests link it, following non-test importers through packages outside the root but not testing those outside packages, then `go build ./internal/node`. The repo-wide guards and `go vet` still run. A root-package path (including `testdata/` and a directory without Go files), another `server/` or `sdk/go/` path, or a root test reading a changed input keeps the whole subtree; the root package's tests are otherwise left to affected verification and CI. An `INFO  node:` line names the decision |
+| `server/**`, `sdk/go/**` | In addition to other checks in this table, the server's repo-wide guards (`job_go_guards` in `scripts/test/check-fast.sh`): `go test` on `internal/lazyre`, `internal/archguard`, `internal/tzguard`, `internal/i18n`, `internal/prompts` and `internal/hub/storeguard` (left out when this plan already tests it with the hub group, where it runs the same tests), and named tests of `internal/hub`, `internal/assistant` (left out under the assistant component rule above), `internal/update`, `cmd/persona-hub`, `cmd/persona-manager` and `cmd/persona-node`: the hub's and the assistant's architecture guards, `TestOneBuild`, each program's link guard, and the cross-package contract tests (the prompt and MCP tool goldens `TestGolden.*`, `TestNoWholeListMCPToolGoldens`, `TestWireSamples`, `TestRouteScopes`, `TestEveryExtensionRouteIsBounded`, the prompt and instruction size budgets, and the model purpose and repository guidance contracts; the start path contract is an `internal/archguard` test since #28601, so it runs with that package). They read other packages' source, `go list` output, the migrations or `sdk/go`, or pin what other packages render, so they fail on code outside their own package (#1936); a change otherwise tests only its own group's subtree, and the Go breakages that reached `main` past a correct check-fast run were, besides gofmt and Windows vet (the next two rows), failures of tests like these outside the touched group (#12842, #10615). All run with `-count=1`. The list is curated: not every `*guard*_test.go` is repo-wide. `scripts/test/test_check_fast_guards.py` fails when an entry of `GO_GUARD_TESTS` names no `func Test…` of the listed packages, since `go test -run` silently matches nothing after a rename. `--all` runs them within `go test ./...` |
+| `server/**`, `sdk/go/**` (vet) | Also `go vet` in a job of its own (`job_go_vet`, #12894): `go vet -ldflags= ./...` over the whole server module, then `GOOS=windows GOARCH=amd64 go vet -ldflags=` on each changed package group (`./internal/foo/...`), or on `./...` for a change outside every group (`server/go.mod`, `sdk/go/**`, which the server module imports). CI's server lane vets the module for both (`scripts/ci/server.sh`: "Server vet", "Windows node build and vet"), and Windows vet failures were among the breakages check-fast missed (#10615). The Windows step runs also when the first one failed, and its rerun line keeps its environment (`env GOOS=windows GOARCH=amd64 go vet …`). A group with no package that builds for Windows (every file of `server/scripts/fleetsoak` is `//go:build unix`, `server/cmd/password-wasm` is `js && wasm`), or whose directory is gone, is left out of the Windows step: given only such groups `go vet` says `no packages to vet` and exits 1, where CI's `./...` passes over them. It is left out only when `GOOS=windows go list` says its pattern matched no packages; any other answer, an error included, keeps it in. The PASS line names it (`PASS     server go vet (52s; windows vet left out ./scripts/fleetsoak/...: no package there builds for windows)`), and with no group left the Windows step does not run. Being a separate job, a vet that runs past its timeout on a cold build cache is a `TIMEOUT` of this job alone: in the guard job it would have made that job a `TIMEOUT` and hidden a contract test's `FAIL`. `--all` vets the whole module on both platforms |
 | `server/**/*.go`, `sdk/go/**/*.go` | `python3 scripts/ci/gofmt.py` on the changed `.go` files that still exist (`job_go_fmt`, #12894): the trees CI's Go formatting step covers, `testdata/` included; other `.go` files (`web/e2e/`, `sdk/templates/go/`) are not checked, as in CI. It takes no go slot, since gofmt compiles nothing, so it reports in seconds while the go slots are busy; without `gofmt` on `PATH` it is a `SKIP` line. `--all` checks both trees whole, as CI does |
 | `server/internal/db/migrations/**`, `scripts/ci/migration_freeze.py` | `python3 scripts/ci/migration_freeze.py`: a migration already on the base cannot be edited, deleted or renamed (comment-only and whitespace-only edits pass; a new file may be added, named `YYYYMMDDHHMMSS_<name>.sql` by the UTC second it is written, from 2026-11-18 to a day ahead; a numbered file outside the frozen ones up to `0561` fails). A rename out of the directory counts. `--all` runs it when the script is present |
 | `server/**/*_test.go`, `sdk/go/**/*_test.go`, `scripts/ci/sleep_ratchet.py`, `scripts/ci/sleep_baseline.json` | `python3 scripts/ci/sleep_ratchet.py`: the number of `time.Sleep` calls in each Go test file may stay or fall, never rise (comments, string literals and a `// sleep-ok: <reason>` line do not count; a new file starts at zero). `--update` only lowers the baseline. A rename out of those trees counts; a file git sees as moved within them keeps its entry under its new path, so moving a package is no raise (#13431). `--all` runs it when the script is present |
@@ -1145,7 +1562,7 @@ Path mapping (a new mapping is a rule in check-fast's per-path table, `scripts/c
 
 A search the plan depends on (the `git grep` runs above) that fails, rather than finding nothing, stops check-fast with exit 2 before anything runs: the checks it would have found would otherwise be left out without a word (#11250). So does a diff without `python3` or the table, or a table that fails or names a check the script does not know (#11535).
 
-Any changes always run `scripts/privacy_check.py` first: local-only, no network, a few seconds. Every check has a timeout (npm ci 600 s, vitest 300 s, one go test group or go vet step 300 s, others 120 s; override with `CHECK_FAST_TIMEOUT_NPM_CI` / `CHECK_FAST_TIMEOUT_WEB_TEST` / `CHECK_FAST_TIMEOUT_GO_TEST` / `CHECK_FAST_TIMEOUT_OTHER`). The go and vitest steps first wait for a heavy build slot, outside their timeout ("Heavy build slots" above); gofmt takes none. Success/failure/timeout each prints a result and duration; the final summary lists passed/skipped (with reasons)/failed/timed-out checks and log directory. Exit: 0 if all pass or none needed; 1 for failure; 124 for timeout without failures (timeouts aren't passes; run full checks to confirm). Ctrl-C, SIGTERM and SIGHUP, sent to the script or to its whole process group (a closed terminal or tmux pane), stop every running check (and its child processes) before exiting with 130, 143 or 129, and keep the log directory. Missing toolchains skip relevant checks with reasons by default; under `--all`, missing core tools (node ≥ 22, go, python3) fail; bun is always optional. Requires GNU `timeout` (coreutils on macOS).
+Any changes always run `scripts/privacy_check.py`: local-only, no network, but it reads every tracked file. Every check has a timeout (npm ci 600 s, vitest 300 s, one go test group or go vet step 1200 s, the privacy scan 600 s, others 120 s; override with `CHECK_FAST_TIMEOUT_NPM_CI` / `CHECK_FAST_TIMEOUT_WEB_TEST` / `CHECK_FAST_TIMEOUT_GO_TEST` / `CHECK_FAST_TIMEOUT_PRIVACY` / `CHECK_FAST_TIMEOUT_OTHER`). Without `PERSONA_TEST_DATABASE_URL` the Go tests that need Postgres skip, and an `INFO` line says so. The go and vitest steps first wait for a heavy build slot, outside their timeout ("Heavy build slots" above); gofmt takes none. Success/failure/timeout each prints a result and duration; the final summary lists passed/skipped (with reasons)/failed/timed-out checks and log directory. Exit: 0 if all pass or none needed; 1 for failure; 124 for timeout without failures (timeouts aren't passes; run full checks to confirm). Ctrl-C, SIGTERM and SIGHUP, sent to the script or to its whole process group (a closed terminal or tmux pane), stop every running check (and its child processes) before exiting with 130, 143 or 129, and keep the log directory. Missing toolchains skip relevant checks with reasons by default; under `--all`, missing core tools (node ≥ 22, go, python3) fail; bun is always optional. Requires GNU `timeout` (coreutils on macOS).
 
 **Rerun lines and `--compare-main`** (#12733). Each failed or timed-out check in the summary ends with a `rerun:` line per failure, the command that reruns just that: the failing Go tests of each package (`(cd server && go test -count=1 -run '^(TestA|TestB)$' ./internal/assistant)`), the failing unittest ids (`(cd scripts/test && python3 -B -m unittest -q test_x.T.test_y)`), or the step's own command for anything else, such as the privacy scan or a ratchet. A timed-out check reruns whole.
 
@@ -1158,6 +1575,29 @@ With `--compare-main`, a run that failed then reruns only those failures at the 
 - `UNKNOWN`: not compared, and why: no named test failed (a build failure), a web step needs its own `npm ci` at the base, the rerun timed out, the base has no such test, or the base has none of the packages a go command checks (packages the change adds).
 
 `--compare-tip` also reruns the `ALREADY` ones at the base ref's tip: `TIP-PASS` means main fixed it after the merge base (merge it), `TIP-FAIL` that it still fails, `TIP-?` that the tip gave no answer (a timeout, no such test there). The rules are the PR watcher's (only named tests are compared; no attribution when the change edits the test), kept in `scripts/ci/check_fast_compare.py`, which does not import the watcher. A guard command is compared by its exit code, and its line names the output lines the base's run does not have, since a change can add to a failure main already has. A go command's package patterns whose directory the base does not have (`./internal/<new>/...`) are left out of its rerun there, since go fails on such a pattern before it checks anything: the Windows vet of a new package and an existing group compares the existing group alone. Go tests rerun with `-count=1` in a go slot, each rerun under its check's timeout. Nothing is decided from hosted CI, whose main runs are hours old. The exit code stays the run's: a failure main already has is still a failure, and the verdict is what to say about it in the PR. `--all --compare-main` finds the merge base and the changed files as diff mode does.
+
+**Answers at a commit are shared between worktrees** (#42752, `scripts/ci/base_results.py`). A commit never changes, so the
+worktrees of one machine run the same named Go tests at the same commit once. To ask about tests you ran by hand, without
+a check-fast run:
+
+```sh
+python3 scripts/ci/check_fast_compare.py tests ./internal/hub TestName [TestOther...]   # same verdicts as --compare-main
+```
+
+- **Where**: one file per answer in `base-results`, beside the heavy-build slots' directory (`~/.cache/persona/base-results`
+  on Linux). It holds the result lines, not the test's output. The newest 500 stay, and the directory can be deleted at any time.
+- **What must match**: the full commit, the whole command (`-race`, `-tags` and `-timeout` included), the Go version and
+  build settings, and the environment variables tests read from their caller, among them the database address,
+  `CI_BASE_SHA`, any name with `UPDATE` in it (such a switch writes the golden file and passes) and the ones that turn
+  on live tests. Any difference is a new run. A test that reads a new switch without `PERSONA_` or `UPDATE` in its name
+  adds it to `NAMES` or `PREFIXES` there.
+- **What is kept**: a pass, or a failure that repeats at once in a second run. A timeout, an interruption, a build
+  failure, a panic or a skip is never kept.
+- **Flaky tests**: a failure that does not repeat is not kept, and every answer expires after 24 hours. A pass at the base
+  still needs the failure to repeat in your worktree before it is called `NEW`. `CHECK_FAST_BASE_RESULTS=0` asks again
+  without reading or keeping answers.
+- **At the same time**: the first caller runs the command and the others wait for its answer. If it dies, the next one runs it.
+- Only named Go tests are shared. Python suites and guards rerun, because they also read local configuration and refs.
 
 **Web tests a change reaches** (#10619). In diff mode the web check runs `npx vitest related --run` from the changed files, so a change to one view runs the tests whose imports reach it (about 56 for `web/src/views/shell/chat/ChatView.tsx`) instead of all ~1,360 test files. `python3 scripts/ci/paths.py --web-plan` makes the plan from one scan of `web/src` and every web test, done at run time, nothing listed by hand:
 
@@ -1188,6 +1628,11 @@ widgets and extensions included. Its tests run with `xcrun swift test --package-
 applies to a package's dependencies, so PersonaWire must build without warnings for any package that depends on it to pass
 the same flag; a file inside the package never imports `PersonaWire` itself.
 
+**PersonaAppCore** (`apple/Packages/PersonaAppCore`, #49263): the iOS and Vision apps share refresh scheduling. The lean
+build includes it; the watch and extensions do not. Run `swift test --package-path apple/Packages/PersonaAppCore -Xswiftc
+-warnings-as-errors` for the pure tests. Run `SessionRefreshTests` and `SessionHintsInSightTests` in `PersonaTests` for
+list integration and `TodoCacheTests` for publication after writes and hub changes.
+
 **PersonaCore** (`apple/Packages/PersonaCore`, #6871): the iOS-only binding of the shared Rust continuity core. Run
 `native/app-core/scripts/build-apple.sh` before XcodeGen / package resolution, then `xcrun swift test --package-path
 apple/Packages/PersonaCore -Xswiftc -warnings-as-errors` (after `sim.sh`, whose `--simulator` build has no macOS slice,
@@ -1211,7 +1656,9 @@ python3 scripts/diag/transcript_stats.py --compare before-upgrade.json
 The versioned JSON snapshot contains file and line totals and counts by record kind and runtime version. It omits
 sample paths and message bodies. The comparison marks kinds and versions as added (`+`), missing (`-`) or changed
 (`~`). An added kind is newly observed in the selected transcripts. Check its local sample before deciding whether
-the parser needs a new fixture or handling. Pass transcript directories to either command to limit the scan.
+the parser needs a new fixture or handling. By default the Codex scan reads `$CODEX_HOME/sessions`, falling back
+to `~/.codex/sessions` when `CODEX_HOME` is unset or empty. Pass transcript directories to either command to
+override discovery.
 
 To compare scans saved on different machines or review them later, create both snapshots with `--json`. Compare the
 saved counts without copying the transcripts or passing transcript directories:
@@ -1246,7 +1693,7 @@ unit tests and the core-only smoke test show each half alone, this shows the swi
 real web app.
 
 ```bash
-DOCKER=<docker client> python3 scripts/ci/module-e2e.py --modules voice,health,recording \
+DOCKER=<docker client> python3 scripts/ci/module-e2e.py --modules voice,recording \
     [--checkout <dir>] [--shots ~/persona-pr-shots/<pr>] [--evidence <file>] [--strict-before-hello]
 
 # The core alone against a client: build with -tags persona_core_only and check every module is off (#16243).
@@ -1313,6 +1760,23 @@ DOCKER=<docker client> python3 scripts/ci/module-e2e.py --core-only [--no-build-
   module's entry, address or chunk is there, and stored recordings stay readable. `--modules` is optional (every module
   by default). It has no `on`/`off`/`back-on` and no mock phases; the full gate above covers those.
 
+## Relay crash drill
+
+Run this drill when a change touches how the assistant's manager queues, sends or retires messages. It needs a local
+PostgreSQL server (`initdb`, `postgres`) and nothing of a running Persona. The cases that kill the real program run on
+Linux only and are skipped elsewhere.
+
+```sh
+python3 scripts/test/relay_crash_drill.py            # every drill, about 20 minutes
+python3 scripts/test/relay_crash_drill.py --short    # the part the ordinary Go tests run, about a minute
+python3 scripts/test/relay_crash_drill.py --prove    # takes safeguards out of a compiled copy; the drill must notice
+```
+
+It stops managers at chosen moments of a delivery and counts what each conversation received. The table `today` in
+`server/internal/assistant/relayfold/integration/judge_test.go` holds the counts of the current code, known faults
+included. A `CHANGED` line means that a count is no longer the recorded one: fix the code, or correct the table in the
+pull request that changes the behavior on purpose.
+
 ## Controlled upgrade cutover drill
 
 Run this drill when a pull request introduces a controlled breaking migration unit. Run it by hand from the
@@ -1334,10 +1798,19 @@ private filesystem, network and process tree. The checkout's Go caches are reuse
 The separate history gate needs curl, awk, the complete Git history and the stable tags in
 `HISTORY`. It builds each tag, checks the release rows and legacy ledgers, tests the official installer and
 compares each upgraded schema to a fresh one. It refuses binary overrides and skipped Go tests.
+A node older than v0.23.0 rejects a `> 256 MiB` program with the size-cliff card; after the Hub upgrade the drill
+stops that node, replaces its program with the candidate and restarts it once, then verifies the same data. A node at
+v0.23.0 or newer that is still refused fails the drill. `history` covers only v0.16.0–v0.18.0; check later releases one at
+a time with `--scenario normal --from-bin <release binary>`.
 Run both commands for [Bridge Stable acceptance](hub-update.md#bridge-stable-release-readiness-checklist).
-Choose a short, executable `TMPDIR` with room for the binaries, snapshots and databases.
+Choose a short, executable `TMPDIR` with room for the binaries, snapshots and databases. Before building, the drill
+refuses a folder that would push a Persona socket path over Linux's 107-byte limit, and prints the path and its length.
+A herdr installed on the computer is hidden from the sandbox, so the Node runs without a terminal host.
 
-The scenarios verify ordinary upgrade and rollback without controlled backups, empty-database startup using the
+The scenarios verify ordinary upgrade and rollback without controlled backups. `edge-rollback` freezes a candidate
+that serves but has not confirmed, and the Edge goes back. `watchdog-rollback` runs without an
+Edge and the watchdog goes back from a candidate that cannot start. Both wait for the real three-minute limit. The other
+scenarios verify empty-database startup using the
 same target schema as a `1→4` cutover, controlled cutover and redacted `hub_update` events, automatic rollback
 on a snapshot failure, and recovery after a failed migration assertion beyond `may_commit`. The controlled case
 also installs a same-generation release that replaces `.prev`, then recovers the old programs and databases from
@@ -1353,7 +1826,9 @@ live Persona home. A supplied controlled candidate must include the drill fixtur
 standalone Manager origin routing used by `plain-packages`. With `--scenario all`,
 the supplied candidate is used for the controlled scenarios and the normal candidate is built from the checkout.
 
-Client admission is opt-in, separate from `all`. Fetch `v0.16.0`, run `npm ci` in `web/`, and install Playwright
+Client admission is opt-in, separate from `all`. It needs a checkout whose Hub accepts every client
+(`MinClientProtocol` 0) and says so at once on any other: since #34356 main refuses clients below protocol 2, so the
+scenario has no bridge there. On such a checkout, fetch `v0.16.0`, run `npm ci` in `web/`, and install Playwright
 Chromium or point `CHROME_BIN` at its executable in a dedicated browser installation. Run:
 
 ```sh
@@ -1366,6 +1841,33 @@ The offline Web development build uses cached binaries and Web assets instead of
 the Hub's publisher, candidate export, admission and required backup still run. A Chromium tab stays open across
 the switch. The drill waits for the real 15-minute confirmation expiry and a separate Watchdog timeout. Allow
 about half an hour in addition to uncached builds. Do not pass `--to-bin` for this scenario.
+
+### Raising the client minimum from 2 to 3
+
+`client-protocol-3` is also opt-in and separate from `all`. It has the same `npm ci` and Chromium needs and takes
+about ten minutes with cached builds. It changes only `MinClientProtocol`, in a candidate built through a Go overlay.
+The checkout's own floor and release policy stay as they are.
+
+```sh
+python3 scripts/test/upgrade_cutover_drill.py --scenario client-protocol-3 --from-bin "$STABLE_PERSONAD"
+python3 scripts/test/upgrade_cutover_drill.py --scenario client-protocol-3 \
+  --from-bin "$STABLE_PERSONAD" --bridge-bin "$BRIDGE_PERSONAD"
+```
+
+| Part | What it proves |
+| --- | --- |
+| `bridge` | Stable release, then bridge, then floor 3. An outdated app pauses automatic updates. After the confirmed switch its reads, writes and socket are refused, and an open Web tab keeps its draft and offers a reload. The kept predecessor then serves the same databases again. |
+| `skip` | Stable release straight to floor 3. The stable Hub names every outdated native app and waits for confirmation. Afterwards each app reaches only its recovery routes, cannot steer the Hub's update, and works again under the same credential at protocol 3. Going back readmits protocol 2, and raising the floor again needs a new confirmation. |
+| `watchdog` | Floor 3 fails to start, and the Watchdog restores the bridge without help. |
+
+`--from-bin` is the starting release and `--bridge-bin` the bridge. Each must be a stable release built from its own
+tag, so fetch tags first. A newer stable release needs no code change. Without `--from-bin` the drill builds the tag
+in `STABLE`. Without `--bridge-bin` this checkout stands in for the bridge, which rehearses the procedure but is not
+evidence about a published bridge. The `provenance` records say which was used.
+
+The iOS, Mac, Android and HarmonyOS apps are simulated: the drill sends their platform and protocol numbers over
+real HTTP and WebSocket connections and runs none of their code. The Web tab runs this checkout's client code in
+Chromium with its protocol header lowered to 2. Neither replaces checking the released apps on real devices.
 
 Record the JSON phase timings, assertions and final `PASS` in the PR's Verification section. `FAIL` exits with a
 nonzero status. Files and processes are cleaned up at exit, including on interruption and timeout. With
@@ -1538,17 +2040,10 @@ xcrun simctl launch --terminate-running-process $SIM <bundle id> \
   uninstall/reinstall to photograph the chat tab (the fresh-install default).
 - Home greeting follows the simulator's actual time ("Good evening"); status-bar time should be current too, not fixed at 9:41.
 - For the shared Inbox showcase, start the mock with `MOCK_INBOX_SHOWCASE=1` and launch with `SIMCTL_CHILD_TZ=UTC xcrun simctl launch … -showClockAt 2026-01-01T12:00:00Z` (DEBUG only) to pin the Inbox display clock to the fixture's `now_clock`.
-- Held-push screenshots (#7782): `MOCK_LN`, `/mock/ln`, and `/api/v1/push/ln-mode` are compatibility identifiers for push grading. Start the mock with `MOCK_LN=1` so `GET /api/v1/push/ln-mode` returns enabled and `GET /api/v1/push/intercepts` returns synthetic rows: two P1 and one P2 of the local day (the first P1 links the /orders investigation to-do through `todo_id`, a source the clients follow; the others have no source) and one P1 of yesterday that clients leave out. Today's rows are hours before the request, or just after midnight when that was another day (wall-clock time, so a DST transition keeps them today), so a mock left running still has them. `GET /mock/ln?on=0|1` switches push grading while the mock runs and `/mock/reset` puts back how it started; the rows are there with push grading off too, as on the hub, and clients don't read them then. Then add `-openPushIntercepts YES` to the launch command. The switch opens the held-push tray once and is removed from `UserDefaults`; no real push content is used.
+- Held-push screenshots (#7782): `MOCK_LN` and `/mock/ln` are compatibility identifiers for push grading; the apps read `GET /api/v1/push/grading` (the mock also accepts the legacy `/api/v1/push/ln-mode`). Start the mock with `MOCK_LN=1` so the grading route returns enabled and `GET /api/v1/push/intercepts` returns synthetic rows: two P1 and one P2 of the local day (the first P1 links the /orders investigation to-do through `todo_id`, a source the clients follow; the others have no source) and one P1 of yesterday that clients leave out. Today's rows are hours before the request, or just after midnight when that was another day (wall-clock time, so a DST transition keeps them today), so a mock left running still has them. `GET /mock/ln?on=0|1` switches push grading while the mock runs and `/mock/reset` puts back how it started; the rows are there with push grading off too, as on the hub, and clients don't read them then. Then add `-openPushIntercepts YES` to the launch command. The switch opens the held-push tray once and is removed from `UserDefaults`; no real push content is used.
   UI suite `PushInterceptsUITests` (`TEST_RUNNER_PERSONA_MOCK_HUB`; it switches push grading itself and puts it back) taps the entry, checks P1's rows with P2 folded, checks the tray opens above the action bar's row at the bar's width with Needs You and In Progress on the entry's row (`midY` within 0.5 pt) and that Needs You's tray takes its place, one at a time (#8223), opens P2, follows the linked row to its to-do, and checks there is no entry with push grading off, light and dark; `TEST_RUNNER_PERSONA_SHOTS=<dir>` keeps `held-pushes-<light|dark>-<entry|tray|p2-folded|p2-open|source|ln-off>.png` (`p2-folded` when the folded P2 header is below the tray's fold).
 - Main-chat model choice screenshots (#6542, #7857): start the mock with `MOCK_MODEL_PICK=1` so `features` carries `assistant_model_pick` and the main conversation's launchers (`?purpose=assistant`) list Claude Code (Opus on the Main Chat default, with Fable, Sonnet 5.5 and Haiku 5.5 among its models), a launcher that fixes its own model, a direct API and Codex, plus unavailable entries; `PUT`/`DELETE /api/v1/assistant/conversations/<id>/model` keep or drop the conversation's own pick; `GET /mock/model_pick` lists every PUT and DELETE since the mock started, and `?reset=1` also drops every conversation's pick (the list is kept). UI suite `AssistantModelPickerUITests` (`TEST_RUNNER_PERSONA_MOCK_HUB`, `TEST_RUNNER_PERSONA_SHOTS=<dir>`) opens the main conversation, opens the composer menu's Change Model… sheet, picks Haiku and checks the button renames and the hub records the PUT, light and dark; it keeps `model-picker-<1-entry|2-menu|3-sheet|4-picked>-<light|dark>.png`. Without `MOCK_MODEL_PICK` (or `PERSONA_MOCK_HUB`) it skips rather than fails.
 - Main-chat Codex Speed (#10244): with the same `MOCK_MODEL_PICK=1`, `GET /mock/model_pick?reset=1&speed=idle|working|no-tier|ack|pending|refusal|timeout` makes the main conversation a Codex chat with its own model pick. Every case except `no-tier` advertises Standard and Fast and starts acknowledged at Standard. `ack` answers a speed POST without changing the session until `GET /mock/model_pick?speed_ack=1`; `pending` holds the POST itself for up to 15 seconds so the menu can show why its actions are disabled, and the same acknowledgment releases it. `refusal` returns 409 and `timeout` an immediate 504 with `code: "timeout"`, neither changing the acknowledged tier. `speed_requests` in the same response records each fixture `/modes` call as `{method, path, body}`, including an effort change; a reset without `speed` restores the ordinary Claude model-picker fixture and clears that log. Summary rows omit both speed fields as the hub's do, exercising detail preservation. `AssistantModelPickerUITests` covers Standard → Fast → Standard, working/effort independence, no tiers, pending and delayed acknowledgment and both failures; `TEST_RUNNER_PERSONA_SHOTS=<dir>` keeps `model-picker-speed-<idle|working>-<light|dark>.png` and, at the largest accessibility text size, `model-picker-speed-<idle|working>-largest-<light|dark>.png`.
-- Expired prompt cache line (#18249): `MOCK_PROMPT_CACHE=1` makes MacBook's PR review Agent
-  (`macbook/a1f3c2d4-0000-4000-8000-000000000006`) idle on Opus 5.5 with a 320k context whose hour's cache expired
-  twenty minutes ago, so its chat shows the line with the extra cost; `=noprice` puts it on a model the catalog has no
-  price for (tokens only), `=five` and `=unreported` change the lifetime (`scripts/mock/prompt_cache_mock.py`).
-  `=soon` keeps the cache warm until `MOCK_PROMPT_CACHE_IN` seconds (default 120) after the mock starts: the open chat
-  shows no line first and the line by itself at that time. `PersonaTests/PromptCacheNoteTests` hosts the note and checks
-  the same timing (nothing before the expiry, the line at it, a newer reply hiding it until the new expiry).
 - Dark: `xcrun simctl ui $SIM appearance dark`.
 - A background task that reports back after a newer answer (#9140): `MOCK_WAKE_AFTER_ANSWER=1` makes Persona's main conversation one where three background checks were started, another question was asked and answered in full, and each check's notification then woke the assistant (three `wake` notices with no message of the user's). The answer to the second question stays on screen and each woken turn follows under its notice, with its own work line.
 - `MOCK_TOPBAR=1|3|long`: sub-Agents of the weather-widget session for the chat header's status line (`docs/archive/apple/plan-chat-topbar.md`): `1` one running and one ended (`-openAgent tb1` reads it, with a conversation); `3` three running (`tb3` newest); `long` a sub-Agent title of about 40 characters and a very long tab name (truncation). Add `-holdChromeOpen YES` so the header does not fold before the screenshot.
@@ -1565,7 +2060,7 @@ xcrun simctl launch --terminate-running-process $SIM <bundle id> \
 - A run with nothing to report (#20495, `docs/assistant/assistant.md` "Nothing to report (#20495)"): `MOCK_QUIET_RUN=1` (`scripts/mock/quiet_run_mock.py`) marks the second-latest 项目巡检 run quiet with a summary; the task's run history shows "Nothing to report · <summary>".
 - Inbox channels and scopes (#21259, `docs/assistant/inbox.md` "Channels and scopes"): `MOCK_INBOX_SCOPES=1` (`scripts/mock/inbox_scopes_mock.py`) adds a made-up connector, Example chat, whose items come from a group (Release room), a second group, a direct chat, a webhook without a name and no channel at all, and a second one, Other chat, that reuses Release room's id and name; and an extension's scopes from two providers, Agents (Reviewer, which stands for a made-up Agent session, and Release bot) and Projects (all of Example chat). `=one` lists Agents only, `=empty` no scopes (no switcher), `=channels` the items without scopes (By channel only), `=old` a hub from before scopes (404 on `/api/v1/inbox/scopes`, `?scope=` ignored). `GET /mock/inbox_scopes?state=down|gone|ok&scope=<id>` takes a scope's provider down (every one without `scope`: its scopes answer 503 `scope_unavailable`, and `/api/v1/inbox/scopes` leaves them out and names it under `unavailable`), or makes a scope answer 404 and leave the list, or puts it back, then pushes `inbox`. Web: the switcher beside the Inbox title, a scope's notice and its dimmed pick in the menu (`state=down`) and its empty state; `/inbox?session=macbook/example-reviewer` picks Reviewer. Mock tests: `scripts/mock/test_inbox_scopes_mock.py`.
 - Cron scheduled tasks (#4399, `docs/assistant/assistant.md` "Scheduled tasks"): `MOCK_CRON=1` adds the `task_cron` feature and a cron task (every 30 minutes in work hours on weekdays, `rt_cron`), and answers `GET /api/v1/assistant/tasks/cron` for the web editor's examples (anything else gets the hub's kind of refusal). iOS: `-tab assistant -openAssistantPage routines` shows it in the list, `-openAssistantPage cronTask` opens it. Web: `node web/e2e/task-cron.mjs` (`docs/web/web.md`).
-- Sentry SDK envelopes (#35649, `docs/apple/ios.md` "Sentry SDK"): `MOCK_TELEMETRY_SDK=<directory>` (`scripts/mock/telemetry_sdk_mock.py`) adds the `telemetry_sdk` feature and answers `POST /api/v1/telemetry/envelope` with `{"enabled": true}`, keeping each envelope the app sends as `<n>.envelope` in that directory (any other non-empty value keeps none), so what the iPhone app's SDK sends can be read (`MOCK_TELEMETRY_RUM=<directory>` adds `telemetry_rum` and answers `POST /api/v1/telemetry/web` with a `trace_ratio` of 1, keeping each batch of the web app's own spans as `<n>.json`; the web app's SDK samples its traces at that ratio, so it sends spans only with both switches on); a DEBUG build launched with `-telemetrySDKCheck YES` also sends one check message when the SDK starts. Without it the route answers `{"enabled": false}`.
+- Sentry SDK envelopes (#35649, `docs/apple/ios.md` "Sentry SDK"): `MOCK_TELEMETRY_SDK=<directory>` (`scripts/mock/telemetry_sdk_mock.py`) adds the `telemetry_sdk` feature and answers `POST /api/v1/telemetry/envelope` with `{"enabled": true}`, keeping each envelope the app sends as `<n>.envelope` in that directory (any other non-empty value keeps none), so what the iPhone app's SDK sends can be read (`MOCK_TELEMETRY_RUM=<directory>` adds `telemetry_rum` and answers `POST /api/v1/telemetry/web` with a `trace_ratio` of 1, keeping each batch of the web app's own spans as `<n>.json`; the web app's SDK samples its traces at that ratio, so it sends spans only with both switches on); a DEBUG build launched with `-telemetrySDKCheck YES` also sends one check message when the SDK starts. Without it the route answers `{"enabled": false}`. `GET /mock/telemetry-fail?s=20&wait=10` refuses every envelope for the next 20 seconds with 502 (`status=` for another), each after 10 seconds, as the hub does when it cannot reach its backend (#36531); `s=0` or `/mock/reset` ends it.
 - Notification settings that can't load (#1860): `MOCK_PREFS_FAIL=1` makes `GET /api/v1/devices/<id>/prefs` answer 503; `-openNotificationSettings YES` shows "Couldn't load: …" with Retry while the system-settings buttons stay enabled. `GET /mock/prefs_fail?on=0` lets the next read through (Retry, or switching back to the app).
 - herdr stopped (#1916): `MOCK_HERDR_STOPPED=macbook` stops classic herdr for mock MacBook; Agents shows "MacBook's herdr isn't running" and "Start" at the top.
   `MOCK_HERDR_START=slow|fail|stale`: startup takes 6 seconds / fails (node's reason) / starts but `GET` still reports stopped (old hub). `GET /mock/herdr?stopped=…&start=…` changes it live,
@@ -1676,7 +2171,7 @@ xcrun simctl launch --terminate-running-process $SIM <bundle id> \
   streams that reply into every open chat only to its first n characters and leaves it open there (no transcript line), so a moment can be
   photographed for as long as needed; the same without `upto` writes it. With the preset as written, `upto` 175 is inside a numbered list
   item's code fence, 277 a table's header row just ended, 333 a half-written row, 443 an open `**` with half a link in it, 524 inside a
-  ```` ```mermaid ```` fence. A short Persona chat shows it best: `-tab assistant -openAssistant server/b2e4d6f8-0000-4000-8000-000000000002`.
+  Mermaid code block. Try it in a short Assistant chat with `-tab assistant -openAssistant server/b2e4d6f8-0000-4000-8000-000000000002`.
 - Terminal stream: `MOCK_TERMINAL_STREAM=1` (hello `terminal_stream`) sends a fake Claude full frame after subscription, then one frame/second advancing spinner;
   `MOCK_TERMINAL_FIXTURE=apple/PersonaTests/Fixtures/terminal-observe.jsonl` replays real herdr frames (colors, boxed Chinese, emoji, links, 200-character line).
   `-openPane terminal`, `-terminalWrap NO` disables wrapping, `-terminalPages 1` loads one page (mock `/screen/before` gives colored history).
@@ -1764,6 +2259,7 @@ xcrun simctl launch --terminate-running-process $SIM <bundle id> \
   another test opens computer-only card, downloading first. `TEST_RUNNER_PERSONA_VIDEO_SEND_HUB`, style via `TEST_RUNNER_PERSONA_UI_STYLE=beautiful`,
   `TEST_RUNNER_PERSONA_SHOTS=<directory>`; `MOCK_UPLOAD_KBPS=640` makes progress visible. `VideoAttachTests` synthesizes one-second video, checks passthrough, H.264 MP4 conversion preserving duration, rejection when too large.
   Final video-fix verification (2026-11-03): 544 iOS unit tests + 4 targeted file/video UI cases per style passed; foreground chat-file video open, close/reopen across four actual light/dark × style combinations, screenshots inspected. Synthetic 4,116,551-byte video fully downloaded, playback advanced, seek to 8 seconds and cleanup passed. Full server suite passed against isolated real Postgres; iOS (including watch/extension dependencies) and Mac built with Xcode 27.1. Exact Xcode 26.0, devices, original user video unverified—not evidence of release or fixing original case. Initial unsigned keychain failure, hidden-shell assistant executing `openFile` breaking old file UI (recorded in #412), merged fixtures displacing file block, and appearance labels disagreeing with screenshots remain invalid/failed records; assertions weren't weakened.
+- Large downloads (#37542, docs/apple/ios.md "Large downloads"): `MOCK_BIG_DOWNLOAD=<video>,<another video>` (or `gen:<MB>` for two made-up files of random bytes) puts nine video cards in the widget chat and the file in `~/Movies`, streamed from disk with Range and If-Range as the hub's `ServeContent` answers. `GET /mock/bigdl?rate=<bytes/s>&cut=<bytes>&change=1&down=<s>&reset=1` slows the next answers, cuts the next one, changes the file, or drops answers on the way and refuses connections for a while (a hub restarting); it answers with every answer sent so far. `BigDownloadUITests` (`TEST_RUNNER_PERSONA_MOCK_HUB`) runs a normal download, a cut, a hub restart, a long outage, the app in the background, a killed app, a slow network and a changed file, each printing a `BIGDL` line.
 - Avatars (`docs/apple/persona.md`): `MOCK_PERSONAS=demo` uses `scripts/assets/make_persona.py demo` to draw original demo avatar "Mint" on startup;
   `MOCK_PERSONAS=<directory>` lists its packs (other avatars, packs not committed). `PersonaPickerTests` needs `MOCK_PERSONAS=demo,builtin` for custom Mint and Milk Frog alongside Mochi; it checks selection across relaunch. Run in light and dark with `TEST_RUNNER_PERSONA_LOOK_APPEARANCE=light|dark` and the matching simulator appearance; `TEST_RUNNER_PERSONA_LOOK_SHOTS=<directory>` saves captures.
   `LookPickerTests` (independent avatar/theme/style choices) needs directory mock containing a colored pack id `doudou`;
@@ -2123,6 +2619,8 @@ To-dos view (#10465, `scripts/mock/todo_view_mock.py`): `MOCK_TODO_VIEW=1` repla
 
 Move To… and a direction's page (#11516, `scripts/mock/direction_sessions_mock.py`, a mock domain): with `MOCK_LEADERS=1`, `MOCK_DIRECTION_SESSIONS=1` lists `direction_sessions`, answers `PUT /api/v1/assistant/sessions/{mid}/{sid}/direction` (with its refusals in the request's language and Undo's `null`) and `GET /api/v1/assistant/directions/{id}`, and adds the live filed sessions to the tree. The first leader starts with a session of every standing (two chats, an Agent the owner filed, one its leader opened, one stopped, and `computer_offline`, `list_unknown`, `not_listed`, `computer_removed`), nine in all. It answers as the hub does: placed sessions by computer, then session id; refusals with the hub's own sentences in the request's language (read from `server/internal/i18n/locales`); a null write decided before any check; Undo putting back the replaced entry with its title and filing time; On Its Own without the row for a session already filed, every other write but an Undo needing its row; the background supervisor refused (with `MOCK_BACKGROUND_SUPERVISOR=1`); a listed session filed with its row's title; an ended direction refused with 409 `direction_ended` (an Undo into it excepted); `directions` pushed when a write changed the book, as the hub publishes. With it on, the mock gives the second manager (工作) one conversation of its own in `GET /api/v1/assistant`, which the app does not show on 工作's page, before #11516 and after it, so that page's one conversation row is its Main Chat. `DirectionScreensUITests`' "manager" off case (`PERSONA_OFF_CASE=manager`) compares that page's sidebar, its Main Chat row (whose long press opens the chat; it has no menu), the title menu and an Agent's ⋯ menu. It runs on a second mock started with `MOCK_LEADERS=1 MOCK_DIRECTION_SESSIONS=1 MOCK_SESSIONS_LIST=1`, named by `PERSONA_OFF_MANAGER_HUB`, and fails saying so without it. The paged list brings nothing to that page; the second mock keeps the case on the setup its main-vs-branch pairs were taken with (#12603), so a later run compares like with like. `PERSONA_SHOT_NAV` pins the layout of its runs (`sidebar`, `separate`; `auto` leaves the app's default, Merged on an iPad). An unpin made in the app (`POST …/directions/{id}/end`) ends the direction for the mock's writes and reads as `ended=<id>` does; `…/make` takes it back. `MOCK_DIRECTION_SESSIONS=missing` lists the feature but answers the routes 404 without their codes; unset, the hub has neither route. `GET /mock/direction_sessions?routes=missing|on&feature=off|on&refuse=<code>&read=fail|gone|ok&delay=<s>&put_delay=<s>&sessions_unavailable=1&ended=<id>` changes how it answers until `/mock/reset` (`ended` unpins: out of the leaders and the tree, `directions` pushed, the single read with `ended_at`, writes into it 409 `direction_ended` but an Undo); a lost answer is `POST /mock/fault {"fault":"lost_receipt"}`. `DirectionRowsUITests` turns the feature on and off this way (`PERSONA_LEADERS_HUB`); `python3 -m unittest scripts/mock/test_direction_tree_mock.py` checks the mock.
 
+A direction's OKR board (#42208): `MOCK_LEADERS=1 MOCK_DIRECTION_SESSIONS=1 MOCK_CORE_TASKS=1 MOCK_MANAGERS=1 MOCK_DIRECTION_OKR=1 PORT=<dedicated port> python3 scripts/mock/mock_hub.py`, `TEST_RUNNER_PERSONA_LEADERS_HUB=http://127.0.0.1:<port>`. `DirectionRowsUITests/testTheOKRBoardLoadsOnThePageAndOnTheTaskBoard` opens the direction's page, then the task board with that direction picked, and checks on each that the app read the board (`GET /mock/direction_okr` counts the reads) and that a metric is on screen under its own identifier. It also checks a value just short of its target, the spoken percentage of one past it, and that Custom Details takes taps above and below its line, 44 pt apart. A view that never asks for its data looks like a direction without OKRs, so the count is part of the check. The answers are `scripts/mock/direction_okr_mock.py`'s.
+
 Port forwarding (`PortForwardTests`, `docs/operations/ports.md`): `:<port>` badges in chat header/replies include page titles; stopped gray. Open loads mock's page through
 `…/ports/{port}/connect` (`GET /mock/ports` records connections); gray says No longer listening:
 `MOCK_PORTS=1 PORT=18791 python3 scripts/mock/mock_hub.py &`, `TEST_RUNNER_PERSONA_MOCK_HUB=http://127.0.0.1:18791 xcodebuild test … -only-testing:PersonaUITests/PortForwardTests`;
@@ -2194,6 +2692,14 @@ and that review at the largest accessibility text size, its stacked buttons and 
 `GET /mock/screen-steps` shows where the dialog is, the answers and every resolution; `TEST_RUNNER_PERSONA_SHOTS=<dir>` writes `steps-<style>-*.png`.
 Hook cards of several questions (#2970) are checked on Codex's two questions (`MOCK_CODEX=1`, `TEST_RUNNER_PERSONA_CODEX_HUB`): `CodexCardsTests/testApprovalThenQuestion` reads the
 capsules and answers through the review; `testBeautifulUIReviewsASkippedQuestion` skips one with ↓, finds it Not answered in the review, goes back to it and submits.
+
+A terminal question's View Terminal outlasting its card (`CardTerminalStaysOpenTests`, #38698): `GET /mock/card-churn?id=<card>&how=withdraw|swap|rev|nodialog|blink`
+(`scripts/mock/card_churn_mock.py`, every mock) changes a pending card as the hub does while its terminal is open on a phone: withdrawn, back under
+another id, the same id with another revision, its dialog not read, gone and back after `ms`; `/mock/reset` takes the cards it made away. Against
+`MOCK_SCREEN_PLUGIN=after` (`TEST_RUNNER_PERSONA_CARD_TERMINAL_HUB`) the review agent's card opens its terminal, each change in turn, in the default
+style and Beautiful UI, and the terminal stays until its ✕; the chat's own terminal (`-openTerminalPane YES`) too. Against `MOCK_AGENTS=1 MOCK_TASKS=1
+MOCK_DOCK=1` (`TEST_RUNNER_PERSONA_CARD_TERMINAL_DOCK_HUB`) the blog task's terminal question in the assistant's pager does the same while the pager
+moves on. `TEST_RUNNER_PERSONA_SHOTS=<dir>` keeps `card-terminal-<step>-<light|dark>.png` from `testShots`.
 
 New Persona chat from elsewhere (`NewConversationEntryTests`, #527): Inbox Hand to AI immediately shows sent message, not No messages yet;
 late transcript shows it once. `PORT=18927 MOCK_SOURCES=1 MOCK_TODO_OFFLINE=1 MOCK_ASSISTANT_TRANSCRIPT_SECONDS=8 python3 scripts/mock/mock_hub.py &`,
@@ -2670,6 +3176,35 @@ profile and loopback port, and drives Persona's own Orca host and client against
   as agy (`exec -a agy cat`, holding the same lock) gets one in a second terminal: it shows on the screen, and the
   send is confirmed once the conversation records it. Skipped without `agy` (`PERSONA_ORCA_ISO_AGY`, else `PATH`) or
   `flock`.
+- **A chat's waiting messages** (#41192, `TestOrcaIsolatedChatQueue` in
+  `server/internal/node/agentexec/termhost/orcahost/bridge_queue_iso_test.go`): a chat whose agent is a stand-in the test
+  binary plays (`orcaisotest.ChatAgent`: no model, no account, no network), once as an agent that takes a message into its
+  running turn and once as one that does not. Through the Orca bridge, messages sent while it works wait and are listed;
+  one is taken back with its picture, two change places, the next is sent now, one is sent for the running turn, and a
+  queue held by a stop goes on. Each message reaches the agent once, also one sent again, and shows once. Run it with the
+  command below and `./internal/node/agentexec/termhost/orcahost/` for the package.
+- **Inline visuals** (#41194, `TestOrcaIsolatedVisual` in
+  `server/internal/node/agentexec/termhost/orcahost/visual_iso_test.go`): a chat made without an agent, a page and
+  pictures written into its folder. Orca gives the page and the pictures of that folder, for the chat closed too, and
+  refuses a picture elsewhere, a link to one, a page that is gone and a chat it does not have. Run it with the command
+  below and `./internal/node/agentexec/termhost/orcahost/` for the package.
+- **Real bots** (#41200, `TestOrcaIsolatedBots` in
+  `server/internal/node/agentexec/termhost/orcahost/bots_iso_test.go`): seeds two bots with non-Latin names (folders
+  `bot` and `bot-2`, both Home Chats titled `"Home"`, one paused) into the throwaway profile before Orca's first start
+  (`orcaisotest.WithBots`), with a stand-in playing each bot's agent (`orcaisotest.ChatAgent`: no model, no account, no
+  network). Through the Orca bridge it proves: Home Chats and folder workspaces take each bot's name, the roster
+  reports states and needs, a turn's tool call and output appear in the journal, a chunked `NO_REPLY` written while the
+  chat is watched (`session.watch`) leaves neither `"NO"` nor `"NO_REPLY"` in the open chat, row or roster once the
+  turn ends, and a bot question raises one card whose answer leaves the bot's row at once (while Orca still lists the
+  item as `needs-you`), reaches the bot's chat once, and lets the next question raise its own card. Run it with the
+  command below and `./internal/node/agentexec/termhost/orcahost/` for the package.
+- **Rewinding with files** (#41573, `TestOrcaIsolatedRewindFiles` in
+  `server/internal/node/agentexec/termhost/orcahost/bridge_rewind_iso_test.go`): a chat running `orcaisotest.ChatAgent`
+  edits files across turns in the throwaway Git repository. Through the bridge, `session.rewind` with
+  `code_and_conversation` restores both the conversation and the files (removing a file added in a later turn); while a
+  second chat works in the same folder, a file rewind is refused as `rewind_busy` while a `conversation`-only rewind
+  succeeds and leaves the files untouched. Run it with the command below and
+  `./internal/node/agentexec/termhost/orcahost/` for the package.
 - **Refusal**: metadata of another profile, a socket outside the temporary root, no local socket, or a process with
   another HOME is refused before anything is written (needs no server).
 - **Claude's box probe** (#17042, `server/internal/node/hostorca_iso_claude_test.go`), only with
@@ -2684,10 +3219,11 @@ profile and loopback port, and drives Persona's own Orca host and client against
   suggestion.
 
 Run them, Linux only, with an Orca server install (the directory holding `orcad/orcad-server.js` and
-`runtimes/node-*/bin/node`; Orca 1.4.277 and 1.4.284 checked), from `server/`:
+`runtimes/node-*/bin/node`; Orca 1.4.277, 1.4.284 and 1.4.322 checked, the `orcahost` bridge tests on 1.4.322), from
+`server/`:
 
 ```sh
-PERSONA_ORCA_ISO_SERVER=<Orca server install> go test -tags orcaiso -run OrcaIsolated ./internal/node/ -v -timeout 10m
+PERSONA_ORCA_ISO_SERVER=<Orca server install> go test -tags orcaiso -run OrcaIsolated ./internal/node/ ./internal/node/agentexec/termhost/orcahost/... -v -timeout 10m
 ```
 
 Without the variable the tests skip. Safety:

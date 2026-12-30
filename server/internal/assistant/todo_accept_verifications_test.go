@@ -10,6 +10,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 )
 
 func postAcceptVerifications(s *Service, role, body string) *httptest.ResponseRecorder {
@@ -114,7 +116,7 @@ func TestAcceptVerificationsNeverAnswersADecision(t *testing.T) {
 	raiseDecision(t, s, f, td, todos, releaseDecision())
 	setSettings(t, s, func(v *Settings) { v.Main = "main_chat" })
 	a := askOf(s, td.ID)
-	if a == nil || !decideAsk(a) {
+	if a == nil || !a.IsDecision() {
 		t.Fatalf("no decision raised: %+v", a)
 	}
 	got := decodeAcceptVerifications(t, postAcceptVerifications(s, "", acceptVerificationsBody("main_chat",
@@ -163,16 +165,16 @@ func TestAcceptVerificationsValidation(t *testing.T) {
 func TestAcceptVerificationsLeavesOwnerApprovalsAlone(t *testing.T) {
 	s, todo, _ := userCheckInMain(t)
 	held := todoNow(s, todo.ID)
-	for _, d := range []*TodoDelivery{
-		{State: deliveryPR, Unblock: unblockUser, At: time.Now()},
-		{State: deliveryOff, Unblock: unblockUser, At: time.Now()},
+	for _, d := range []*stages.TodoDelivery{
+		{State: stages.DeliveryPR, Unblock: stages.UnblockUser, At: time.Now()},
+		{State: stages.DeliveryOff, Unblock: stages.UnblockUser, At: time.Now()},
 	} {
 		held.Delivery = d
 		if got := verificationIneligible(held); got != skipOwnerApproval {
 			t.Fatalf("delivery %+v: %q, want owner_approval", d, got)
 		}
 	}
-	held.Delivery = &TodoDelivery{State: deliveryPR, Unblock: unblockOther, At: time.Now()}
+	held.Delivery = &stages.TodoDelivery{State: stages.DeliveryPR, Unblock: stages.UnblockOther, At: time.Now()}
 	if got := verificationIneligible(held); got != "" {
 		t.Fatalf("a PR waiting on someone else is still a plain verification: %q", got)
 	}

@@ -1,3 +1,5 @@
+//go:build !node_shard || node_codex
+
 package node
 
 import (
@@ -9,6 +11,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -26,9 +29,7 @@ func TestCodexSessionEffortDoesNotFollowComputerDefault(t *testing.T) {
 			rollout := filepath.Join(n.home, ".codex", "sessions", now.Format("2006/01/02"), "rollout-"+now.Format("2006-01-02T15-04-05")+"-"+id+".jsonl")
 			n.registerCodex(filepath.Join(n.home, ".codex"), id, rollout)
 			if terminal {
-				n.mu.Lock()
-				n.agents[id] = host.Agent{Agent: "codex", PaneID: "w1:p1", AgentStatus: proto.StatusIdle}
-				n.mu.Unlock()
+				seedLiveAgent(n, id, host.Agent{Agent: "codex", PaneID: "w1:p1", AgentStatus: proto.StatusIdle})
 			}
 			s := paneRow(t, n, id)
 			if s.Effort != "max" || len(s.Efforts) != 0 {
@@ -49,7 +50,7 @@ func TestCodexSessionEffortDoesNotFollowComputerDefault(t *testing.T) {
 
 func TestCodexRecordedEffortPrecedesModelDefault(t *testing.T) {
 	n := remoteTestNode(t)
-	c := &codexRemote{models: map[string]codexModelEfforts{"gpt-test": {def: "low"}}}
+	c := &codexRemote{models: map[string]agentexec.CodexModelEfforts{"gpt-test": {Def: "low"}}}
 	thread := remoteThread{model: "gpt-test"}
 	if got := n.codexEffortNow("session", c, thread, "max"); got != "max" {
 		t.Fatalf("recorded session effort replaced by model default: %q", got)

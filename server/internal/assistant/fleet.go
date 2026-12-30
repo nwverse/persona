@@ -10,6 +10,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/actionbatchhost"
 	"github.com/nwverse/persona/server/internal/assistant/agentprefs"
 	"github.com/nwverse/persona/server/internal/assistant/cardburst"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook"
 	"github.com/nwverse/persona/server/internal/assistant/donealert"
 	"github.com/nwverse/persona/server/internal/assistant/fleetcount/fleetcountadapt"
 	"github.com/nwverse/persona/server/internal/assistant/fleetinventory"
@@ -20,6 +21,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/sessionspatch"
 	"github.com/nwverse/persona/server/internal/assistant/sidebar"
 	"github.com/nwverse/persona/server/internal/assistant/spaceorder/spaceorderadapt"
+	"github.com/nwverse/persona/server/internal/assistant/supervisors/supervisionstore"
 	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
 	"github.com/nwverse/persona/server/internal/assistant/tooltelemetry"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -42,51 +44,28 @@ import (
 // pushes to deliver) and keeps the last of them while the manager is away; it relays the apps' answers here
 // (fleetRoutes) and delivers the pushes (APNs, the relay, its apps' notify events).
 
-// interactionAdmission serializes first-create history checks and registration
-// for one interaction ID without keeping fleet.mu held across database reads.
-// refs includes both the holder and waiters, so an idle gate can be removed.
-type interactionAdmission struct {
-	mu   sync.Mutex
-	refs int
-}
-
 // fleetBook is what the manager keeps of it.
 type fleetBook struct {
 	batchDelivery actionbatchhost.Deliveries
+	custodyGate   supervisionstore.CustodyReadGate
 	mu            sync.Mutex
-	// cardOwnershipGen monotonic card supervisor/route-ownership changes (transfer, reviewer replacement); migrations
-	// resolve ownership off-lock and re-read it in the commit section to abort a destination that moved meanwhile.
-	cardOwnershipGen atomic.Uint64
-	interactions     map[string]*pending
-	admissions       map[string]*interactionAdmission
+	// cards is the pending cards with their lock, which comes before mu: whoever holds mu asks nothing of cards.
+	cards            cardbook.Book
+	admissions       cardbook.Admissions
 	cardBurst        *cardburst.Tracker
 	seen             map[[2]string]time.Time            // (machine, session) -> when the user last looked at it
+	seenRev          atomic.Uint64                      // bumped whenever seen is updated
 	seenLoaded       bool                               // seen holds the table's times (loadSeen succeeded once)
 	engagement       map[[2]string]db.SessionEngagement // (machine, session) -> user opens & messages (#18806)
 	engagementLoaded bool                               // engagement holds the table's rows (loadEngagement succeeded once)
 	stateMarks       fleetstate.Book                    // the published state and when each session entered it
 	upstream         map[[2]string]upstreamStreak       // (machine, session) -> consecutive no-work upstream 5xx turns (fleet_upstream.go)
-	notified         map[string]time.Time               // assistant conversation -> when it last pushed with notify_user
-	// reportSent: assistant conversation -> when a scheduled run or a task notice was sent into it (noteReportTurn):
-	// the turn it starts is pushed however short it is.
-	reportSent map[string]time.Time
+	codexTurn        fleetstate.Turn                    // the first saves of new Codex cards and the session-over pass take turns (fleet_ix_codex.go)
 	// cardTell serializes telling the hub a card with checking it is still held (fleet_ix.go tellCard).
 	cardTell sync.Mutex
 	// A card can be withdrawn while it is being told. Reconnect takes both locks to order its
 	// complete inventory with new cards and withdrawals on the same connection.
-	cardEnd        sync.Mutex
-	codexAnnounced map[string]time.Time // Codex card id -> when it was announced (fleet_ix_codex.go)
-	codexEnded     map[string]time.Time // Codex card id -> when the node stopped listing it (fleet_ix_codex.go)
-	// An exact occurrence can still be in an in-flight node inventory after its receipt.
-	codexAnswered map[string]time.Time
-	// screenAnswered: screen card id -> when it was answered (fleet_ix_screen.go screenJustAnsweredLocked)
-	screenAnswered map[string]answeredScreen
-	// screenDetached: screen card id -> the card its node's connection ended while it was open (fleet_ix_screen.go
-	// screenBackLocked): read again off the same dialog once the node is back, it is that card, not a new question.
-	screenDetached map[string]screenGone
-	// screenHandedBack: screen card id -> the card handed back to the computer (fleet_ix_screen.go screenHandedBackLocked):
-	// the same dialog still on screen gets no new card until the agent moves on (#4867).
-	screenHandedBack map[string]screenGone
+	cardEnd sync.Mutex
 	// handoffBy: hand-off card id -> the approval that claimed it, with the device the hub vouched for (secret_handoff.go:
 	// only such an approval counts).
 	handoffBy map[string]handoffClaim
@@ -98,19 +77,17 @@ type fleetBook struct {
 	upgradeEvery, upgradeFor time.Duration  // override screenUpgradeEvery / screenUpgradeFor (0: those; upgradeScreenCard)
 	proposalRetry, judgeWait time.Duration  // override reconcileOwnerProposalClaim's 200 ms between tries and approveStandingInteraction's 5 s (0: those)
 	upgrades                 sync.WaitGroup // active screen-upgrade loops; database-backed fixtures wait during teardown
-	completionRuns           sync.WaitGroup // delayed turn completions already running when a fixture tears down
 	resolvedRuns             sync.WaitGroup // answered cards' hooks still running (interactionResolvedSoon)
-	followUps                atomic.Int32   // publish's fleet follow-ups still running: tests wait for none, nothing else reads it
-	completionTimers         map[*time.Timer]struct{}
-	completionStopped        bool // test teardown only: no new delayed completion after the drain starts
+	followUps                atomic.Int32   // outstanding snapshot and conversation start work
+	// done owns the finished-turn state and verdict (turn generations, Stop signatures, the own-push and report
+	// marks); its groups have their own locks, independent of fleet.mu.
+	done donealert.Book
+	// delayer schedules the delayed turn-end callbacks shared by finished pushes and Agents triage.
+	delayer turnDelayer
 	// hooked: Persona's hooks run in the session (a hook event came since the manager started).
-	hooked map[[2]string]bool
-	// stopSig: the signature of the reply each session's latest Stop ended its turn with; pushedSig: the one a
-	// "finished" push was already sent for, cleared when the next prompt comes (stopDuplicate).
-	stopSig, pushedSig map[[2]string]string
-	turns              *donealert.Turns // "machine/session" -> the turn in progress, for the finished push
-	clients            assistantwire.Clients
-	prev               map[string]map[string]turnPrev // each machine's list setSessions saw last, by session id
+	hooked  map[[2]string]bool
+	clients assistantwire.Clients
+	prev    map[string]map[string]turnPrev // each machine's list setSessions saw last, by session id
 	// prevConn: the node connection (devices' ConnectedAt) each machine's prev list came on.
 	// heldRows: the last listed row of each Agent with a held message, by machine and session. These display-only
 	// copies recreate a missing row; the devices' inventory stays authoritative for delivery.
@@ -122,9 +99,9 @@ type fleetBook struct {
 	// the lists reach the hub in order.
 	sentMu  sync.Mutex
 	sent    sessionspatch.History
+	dirty   fleetinventory.DirtyBook
+	told    fleetinventory.ToldBook // the to-dos extensions may be told of by name (toldHost)
 	sidebar sidebar.Publisher
-	// archived is what was told of each machine's archived rows (fleet.archived, tellArchived), under sentMu.
-	archived map[string]archivedSent
 	// views and archViews: the arrays the views of each list and of its archived rows told apart are decided in
 	// (fleet_views.go), under sentMu.
 	views, archViews fleetcountadapt.Views
@@ -138,7 +115,7 @@ type fleetBook struct {
 	// of its window (#9751), under shownMu. Nothing else tells a list again when only time passes (republishFinished).
 	finishedDue map[string]time.Time
 	// asks: what each session's last words ask, while they stay the same (fleet_asks.go).
-	asks asksMemo
+	asks fleetstate.AsksMemo
 	// folds: what each machine's last complete list folded its children under (fleet_fold.go), for the rows and
 	// cards sent without the rest of the list. foldMeta / crossParents / crossChildren track only machines
 	// participating in cross-machine subagent hierarchies so unrelated machines stay on the local fast path.
@@ -149,12 +126,9 @@ type fleetBook struct {
 	crossChildren map[string]map[string]bool // parentMachine -> referencing childMachines
 
 	// subagents: durable child (machine, session) -> parent/task provenance restored on demand by visible
-	// target identity from a2a_tasks, legacy dispatches, and task_spawn todo agents (subagent_index.go).
-	subagentsMu           sync.RWMutex
-	subagentsLegacyLoaded bool
-	subagents             map[[2]string]subagentLink
-	subagentsChecked      map[string]map[string]struct{} // machine -> checked sessionIDs
-	subagentsByTask       map[string][2]string
+	// target identity from a2a_tasks, legacy dispatches, and task_spawn todo agents (subagent_index.go). It has its
+	// own lock.
+	subagents fleetinventory.SubagentIndex
 	// prefs: the Agents display settings with the hub's pins and deleted-session notes, made on first use
 	// (agents_display.go).
 	prefs atomic.Pointer[agentprefs.Component]
@@ -168,17 +142,12 @@ type fleetBook struct {
 
 	askMu sync.Mutex
 	asked map[string]*askedOne // the assistant's own questions and cards on the phone (by interaction id)
-	// preparedEnded: when each prepared approval's card last left the pending map (under mu). A snapshot taken before
-	// the owner answered can still list the card; within askAgainAfter it must not put the answered card back
-	// (reconcilePhoneAsks, #21671).
-	preparedEnded map[string]time.Time
-
 	// reanswered: "Change answer" deliveries reserved or sent, by interaction and answers (fleet_delegate.go): each goes once.
 	reanswered reanswerReservations
 
 	undelivered heldActs // answers the manager's own Action did not take yet
 
-	live liveState // the Live Activity's content as last told, the counts view's and the trays' (fleetlive_wire.go)
+	live liveState // the Live Activity's content as last told, the counts view's and the trays' (counts_view.go)
 
 	started  sync.Once
 	loops    sync.WaitGroup // expireLoop and the live loop (fleetStart)
@@ -195,6 +164,7 @@ type fleetBook struct {
 // fleetReport is what the session lists are decorated with from the assistant's snapshot.
 type fleetReport struct {
 	mu           sync.RWMutex
+	rev          atomic.Uint64 // bumped on every fleetKeepSnapshot mutation
 	got          bool
 	stalePartial bool
 	seedComplete bool
@@ -206,11 +176,12 @@ type fleetReport struct {
 	completed    map[[2]string]TodoLink
 	originWork   map[string]proto.WorkState // origin conversation -> its todo-only work counts
 	quiet        map[[2]string]bool
-	marks        map[[2]string][]string  // conversation → the channels its messages came from, newest first
-	turns        map[[2]string]time.Time // conversation → when a channel's turn in it was answered (zero: followed now)
-	inbox        map[string]bool         // the inbox agents' conversations
-	tasks        []TaskView              // the scheduled tasks (nil: not read yet)
-	profile      *Profile                // its settings as the hub's features need them (nil: not read yet)
+	marks        map[[2]string][]string            // conversation → the channels its messages came from, newest first
+	turns        map[[2]string]time.Time           // conversation → when a channel's turn in it was answered (zero: followed now)
+	inbox        map[string]bool                   // the inbox agents' conversations
+	tasks        []TaskView                        // the scheduled tasks (nil: not read yet)
+	profile      *Profile                          // its settings as the hub's features need them (nil: not read yet)
+	unknownTags  fleetinventory.UnknownTagMachines // machines needing authoritative tag republish (#38511)
 }
 
 // fleetStore is what of the store the fleet keeps (db.DB); a store without it keeps nothing.
@@ -404,6 +375,13 @@ func (g guardedStore) SessionEngagements(ctx context.Context) (out map[[2]string
 // fleetOn: the manager carries the machines (its process has the devices; unit tests without them have no fleet).
 func (s *Service) fleetOn() bool { return s.devs != nil }
 
+func (f *fleetBook) followUp(run func()) {
+	if run != nil {
+		f.followUps.Add(1)
+		go func() { defer f.followUps.Add(-1); run() }()
+	}
+}
+
 // fleetStart starts the fleet's loops, once. The seen times are read again on each call until they could be: a
 // database that failed while the manager started does not leave every session the user had looked at unread.
 // restoreInteractions stays once: expiring the stale rows later would cancel the ones created since.
@@ -432,16 +410,14 @@ func (s *Service) fleetStart(ctx context.Context) {
 // The state projections live in fleetstate; the root reads them under their old
 // names (the same alias pattern as the limitwait block below).
 var (
-	agentState                 = fleetstate.AgentState
-	seenFinishedTurn           = fleetstate.SeenFinishedTurn
-	stateWithBackground        = fleetstate.StateWithBackground
-	stalledAfterTurn           = fleetstate.StalledAfterTurn
-	backgroundWaiting          = fleetstate.BackgroundWaiting
-	backgroundStalledShellOnly = fleetstate.BackgroundStalledShellOnly
-	backgroundIsWork           = fleetstate.BackgroundIsWork
-	awaitsReply                = fleetstate.AwaitsReply
-	workState                  = fleetstate.WorkState
-	managerWaits               = fleetstate.ManagerWaits
+	agentState          = fleetstate.AgentState
+	stateWithBackground = fleetstate.StateWithBackground
+	stalledAfterTurn    = fleetstate.StalledAfterTurn
+	backgroundWaiting   = fleetstate.BackgroundWaiting
+	backgroundIsWork    = fleetstate.BackgroundIsWork
+	awaitsReply         = fleetstate.AwaitsReply
+	workState           = fleetstate.WorkState
+	managerWaits        = fleetstate.ManagerWaits
 )
 
 // supersededCutoffs maps the to-do book to fleetstate's cutoff rule (read-only,
@@ -450,23 +426,20 @@ var (
 func (s *Service) supersededCutoffs(opts ...inventoryOption) map[[2]string]time.Time {
 	for _, opt := range opts {
 		if opt.round != nil {
-			return opt.round.cutoffs
+			return opt.round.m
 		}
 	}
-	s.todos.mu.RLock()
-	tasks := make([]fleetstate.OwnedTask, 0, len(s.todos.todos))
-	for _, t := range s.todos.todos {
-		if t == nil {
-			continue
+	return s.todos.cutoffs.Read(s.todos.gen.Load(), time.Now(), func(read func(uint64, map[string]*Todo)) {
+		s.todos.mu.RLock()
+		defer s.todos.mu.RUnlock()
+		read(s.todos.gen.Load(), s.todos.todos)
+	}, func(t *Todo) fleetstate.OwnedTask {
+		agents := make([]fleetstate.OwnedAgent, len(t.Agents))
+		for i, a := range t.Agents {
+			agents[i] = fleetstate.NewOwnedAgentAt(a.MachineID, a.SessionID, a.ReleasedAt, a.DismissedAt)
 		}
-		agents := make([]fleetstate.OwnedAgent, 0, len(t.Agents))
-		for _, a := range t.Agents {
-			agents = append(agents, fleetstate.NewOwnedAgentAt(a.MachineID, a.SessionID, a.ReleasedAt, a.DismissedAt))
-		}
-		tasks = append(tasks, fleetstate.NewOwnedTaskAt(t.closedForGood(), t.DoneAt, agents))
-	}
-	s.todos.mu.RUnlock()
-	return fleetstate.SupersededCutoffs(tasks)
+		return fleetstate.NewOwnedTaskAt(t.closedForGood(), t.DoneAt, agents)
+	})
 }
 
 func (s *Service) supervisedWorkerLauncherFailure(ctx context.Context, sess proto.Session) bool {
@@ -512,7 +485,6 @@ var (
 	limitLookAgain                 = limitwait.LimitLookAgain
 	limitContinueAt                = limitwait.LimitContinueAt
 	providerRecoveryEligible       = limitwait.ProviderRecoveryEligible
-	providerRecoveryAt             = limitwait.ProviderRecoveryAt
 )
 
 const (

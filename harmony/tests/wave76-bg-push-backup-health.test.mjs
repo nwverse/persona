@@ -62,17 +62,20 @@ const moduleMap = new Map([
         if (s.liveStartErr) throw s.liveStartErr;
         s.liveStarted.push(structuredClone(view));
         s.liveViews.set(view.id, structuredClone(view));
+        return { resultCode: 0 };
       },
       async updateLiveView(view) {
         if (s.liveUpdateHook) await s.liveUpdateHook(view);
         if (s.liveUpdateErr) throw s.liveUpdateErr;
         s.liveUpdated.push(structuredClone(view));
         s.liveViews.set(view.id, structuredClone(view));
+        return { resultCode: 0 };
       },
       async stopLiveView(view) {
         if (s.liveStopErr) throw s.liveStopErr;
         s.liveStopped.push(structuredClone(view));
         s.liveViews.delete(view.id);
+        return { resultCode: 0 };
       }
     };
   `],
@@ -98,9 +101,11 @@ const moduleMap = new Map([
     const s = globalThis.__w76;
     export class WorkSchedulerExtensionAbility {}
     export const workScheduler = {
-      NetworkType: { NETWORK_TYPE_ANY: 0 },
+      NetworkType: { NETWORK_TYPE_ANY: 0, NETWORK_TYPE_WIFI: 2 },
+      ChargingType: { CHARGING_PLUGGED_ANY: 0 },
       BatteryStatus: { BATTERY_STATUS_LOW: 0, BATTERY_STATUS_OKAY: 1, BATTERY_STATUS_LOW_OR_OKAY: 2 },
       StorageRequest: { STORAGE_LEVEL_LOW: 0, STORAGE_LEVEL_OKAY: 1, STORAGE_LEVEL_LOW_OR_OKAY: 2 },
+      async obtainAllWorks() { return s.workStarted; },
       startWork(info) { s.workStarted.push(structuredClone(info)); },
       stopWork(info, cancel) { s.workStopped.push({ info: structuredClone(info), cancel }); },
       stopAndClearWorks() { s.workStopped.push({ clearAll: true }); }
@@ -134,21 +139,35 @@ const moduleMap = new Map([
     export const util = {
       TextEncoder: class {
         encodeInto(str) { return new TextEncoder().encode(str); }
+      },
+      TextDecoder: {
+        create() {
+          return {
+            decodeToString(view) { return new TextDecoder('utf-8', { fatal: true }).decode(view); }
+          };
+        }
       }
     };
   `],
+  ['@kit.BasicServicesKit', 'export class BusinessError extends Error {}'],
   ['@kit.CoreFileKit', `
     const s = globalThis.__w76;
     export class BackupExtensionAbility {}
     export class BundleVersion {}
     export const fileIo = {
-      OpenMode: { CREATE: 1, READ_WRITE: 2, TRUNC: 4 },
-      openSync(path, _mode) {
+      OpenMode: { READ_ONLY: 0, CREATE: 1, READ_WRITE: 2, TRUNC: 4 },
+      async open(path, mode) {
+        if (mode === 0) {
+          if (!s.fsFiles.has(path)) throw Object.assign(new Error('ENOENT'), { code: 13900002 });
+          const fd = s.fsOpenSeq++;
+          s.fsOpenMap.set(fd, { path, readOnly: true });
+          return { fd };
+        }
         const fd = s.fsOpenSeq++;
         s.fsOpenMap.set(fd, { path, chunks: [] });
         return { fd };
       },
-      writeSync(fd, content) {
+      async write(fd, content) {
         const h = s.fsOpenMap.get(fd);
         if (!h) throw new Error('bad_fd');
         const bytes = content instanceof ArrayBuffer
@@ -161,35 +180,44 @@ const moduleMap = new Map([
         h.chunks.push(bytes.slice(0, take));
         return take;
       },
-      fsyncSync(_fd) {
+      async fsync(_fd) {
         if (s.fsFsyncErr) throw new Error('fsync_failed');
       },
-      closeSync(file) {
-        const h = s.fsOpenMap.get(file.fd);
+      async close(file) {
+        const fd = typeof file === 'number' ? file : file.fd;
+        const h = s.fsOpenMap.get(fd);
         if (h) {
-          const total = h.chunks.reduce((acc, c) => acc + c.byteLength, 0);
-          const merged = new Uint8Array(total);
-          let off = 0;
-          for (const c of h.chunks) { merged.set(c, off); off += c.byteLength; }
-          s.fsFiles.set(h.path, new TextDecoder().decode(merged));
-          s.fsOpenMap.delete(file.fd);
+          if (!h.readOnly) {
+            const total = h.chunks.reduce((acc, c) => acc + c.byteLength, 0);
+            const merged = new Uint8Array(total);
+            let off = 0;
+            for (const c of h.chunks) { merged.set(c, off); off += c.byteLength; }
+            s.fsFiles.set(h.path, new TextDecoder().decode(merged));
+          }
+          s.fsOpenMap.delete(fd);
         }
       },
-      renameSync(src, dst) {
+      async rename(src, dst) {
         if (!s.fsFiles.has(src)) throw new Error('ENOENT');
         s.fsFiles.set(dst, s.fsFiles.get(src));
         s.fsFiles.delete(src);
       },
-      accessSync(path) { return s.fsFiles.has(path); },
-      statSync(path) {
-        if (!s.fsFiles.has(path)) throw new Error('ENOENT');
+      async access(path) { return s.fsFiles.has(path); },
+      async stat(file) {
+        const path = typeof file === 'string' ? file : s.fsOpenMap.get(file)?.path;
+        if (!path || !s.fsFiles.has(path)) throw new Error('ENOENT');
         return { size: Buffer.byteLength(s.fsFiles.get(path), 'utf8') };
       },
-      readTextSync(path) {
-        if (!s.fsFiles.has(path)) throw new Error('ENOENT');
-        return s.fsFiles.get(path);
+      async read(fd, buf) {
+        const h = s.fsOpenMap.get(fd);
+        if (!h || !s.fsFiles.has(h.path)) throw new Error('ENOENT');
+        const bytes = new TextEncoder().encode(s.fsFiles.get(h.path));
+        const view = new Uint8Array(buf);
+        const len = Math.min(bytes.byteLength, view.byteLength);
+        view.set(bytes.subarray(0, len));
+        return len;
       },
-      unlinkSync(path) { s.fsFiles.delete(path); }
+      async unlink(path) { s.fsFiles.delete(path); }
     };
   `],
   ['@kit.ArkData', `
@@ -202,8 +230,14 @@ const moduleMap = new Map([
       async getPreferences(_ctx, name) {
         const m = getMap(name);
         return {
+          getSync(k, def) { return m.has(k) ? m.get(k) : def; },
           async get(k, def) { return m.has(k) ? m.get(k) : def; },
+          putSync(k, v) { m.set(k, v); },
           async put(k, v) { m.set(k, v); },
+          getAllSync() {
+            if (s.prefGetAllErrStores.has(name)) throw new Error('pref_read_err');
+            return Object.fromEntries(m.entries());
+          },
           async getAll() {
             if (s.prefGetAllErrStores.has(name)) throw new Error('pref_read_err');
             return Object.fromEntries(m.entries());
@@ -294,6 +328,7 @@ const moduleMap = new Map([
     }
   `],
   ['w76:wire', `
+    export class Decision {}
     export class ResourceRow { data() { return {}; } }
     export const Wire = {
       text: (o, k) => (o && typeof o[k] === 'string' ? o[k] : ''),
@@ -361,6 +396,7 @@ const {
 } = await import('../entry/src/main/ets/core/FleetLiveState.ts');
 const { NativeLiveView } = await import('../entry/src/main/ets/platform/NativeLiveView.ets');
 const {
+  WIDGET_FORM_LIMIT,
   WIDGET_MAX_UPCOMING_MEETINGS,
   WIDGET_STORE_CARDS_KEY,
   WIDGET_STORE_FORM_DIMS_KEY,
@@ -419,6 +455,8 @@ const {
 } = await import('../entry/src/main/ets/core/BackupMigrationPolicy.ts');
 const { default: EntryBackupAbility } =
   await import('../entry/src/main/ets/entrybackupability/EntryBackupAbility.ets');
+const { resetBundleInfoCacheForTest } =
+  await import('../entry/src/main/ets/platform/BundleInfoCache.ts');
 const {
   MAX_DAILY_ACTIVE_MINUTES,
   MAX_DAILY_CALORIES_KCAL,
@@ -488,7 +526,7 @@ function withFakeTimers(startMs, fn) {
 }
 
 function resetW76() {
-  w76.bundleVersionCode = 100;
+  resetBundleInfoCacheForTest();
   w76.bundleVersionCode = 100;
   w76.bundleInfoErr = null;
   w76.bundleInfoOverride = undefined;
@@ -858,6 +896,39 @@ test('WidgetCards suppresses secrets, reserves nearest future meeting, and rolls
 // ---------------------------------------------------------------------------
 // 2. WorkScheduler 2.0
 // ---------------------------------------------------------------------------
+test('WorkScheduler bounds form metadata on delivery and permanent-error pruning', async () => {
+  resetW76();
+  const ctx = { applicationInfo: { name: 'com.example.persona.harmony' } };
+  const dims = { gone: '2*2', 'bad key': '4*4', invalid: 'bogus' };
+  const names = { gone: 'QuickRecordWidget', 'bad key': 'QuickRecordWidget', invalid: 'bogus' };
+  for (let i = 0; i < WIDGET_FORM_LIMIT; i++) {
+    dims[`form${i}`] = '4*4';
+    names[`form${i}`] = 'QuickRecordWidget';
+  }
+  const overflow = `form${WIDGET_FORM_LIMIT - 1}`;
+  await widgetSharedStore.putMany(ctx, {
+    [WIDGET_STORE_CARDS_KEY]: serializeWidgetCardsSnapshot(buildWidgetCardsSnapshot({ profileId: 'hub' })),
+    [WIDGET_STORE_FORM_IDS_KEY]: JSON.stringify(['gone', overflow]),
+    [WIDGET_STORE_FORM_DIMS_KEY]: JSON.stringify(dims),
+    [WIDGET_STORE_FORM_NAMES_KEY]: JSON.stringify(names)
+  });
+  w76.formErrorsById.set('gone', { code: 16501001 });
+  const ability = new PersonaWorkSchedulerAbility();
+  ability.context = ctx;
+  assert.equal(await ability.runBackgroundMaintenance(), 1);
+  assert.equal(w76.formUpdates[0].data.dimension, '2*4');
+  assert.equal(w76.formUpdates[0].data.recordingElapsedMs, undefined);
+  const wal = w76.walTables.get(WIDGET_SHARED_DB_NAME);
+  for (const key of [WIDGET_STORE_FORM_DIMS_KEY, WIDGET_STORE_FORM_NAMES_KEY]) {
+    const record = JSON.parse(wal.get(key));
+    assert.ok(Object.keys(record).length <= WIDGET_FORM_LIMIT);
+    for (const id of ['gone', 'bad key', overflow]) assert.equal(record[id], undefined);
+    assert.ok(record.form0);
+  }
+  assert.equal(JSON.parse(wal.get(WIDGET_STORE_FORM_DIMS_KEY)).invalid, undefined);
+  assert.equal(JSON.parse(wal.get(WIDGET_STORE_FORM_NAMES_KEY)).invalid, 'PersonaWidgetCard');
+});
+
 test('WorkScheduler 2.0 enforces truncated scan safety, occurrence rollover, cancel-safe adaptive scheduling & real stop/restart race', async () => {
   resetW76();
   const ctx = { applicationInfo: { name: 'com.example.persona.harmony' } };
@@ -1411,6 +1482,7 @@ test('BackupMigrationPolicy & EntryBackupAbility verify config, real versionCode
 
   // Finite short write (16 bytes/call) reconstructs multibyte manifest accurately (Astra P3-R2-03)
   w76.bundleVersionCode = 150;
+  resetBundleInfoCacheForTest();
   w76.prefStores.set('persona_dictation', new Map([['choice', 'auto'], ['lastLocale', '中文-简体']]));
   w76.prefStores.set('persona_health_kit_sync', new Map([['opt_in', true]]));
   w76.fsWriteLimit = 16;
@@ -1449,6 +1521,7 @@ test('BackupMigrationPolicy & EntryBackupAbility verify config, real versionCode
     () => { w76.bundleInfoErr = null; w76.bundleInfoOverride = { name: 'com.example.persona.harmony', versionCode: -1 }; }
   ]) {
     setup();
+    resetBundleInfoCacheForTest();
     const expRes = JSON.parse(await backupAbility.onBackupEx(''))[0];
     assert.equal(expRes.errorCode, '-1');
     assert.equal(expRes.errorInfo, 'installed_version_unavailable');
@@ -1464,16 +1537,18 @@ test('BackupMigrationPolicy & EntryBackupAbility verify config, real versionCode
 
   // Downgrade guard rejects restore when installed version (100) < manifest version (150)
   w76.bundleVersionCode = 100;
+  resetBundleInfoCacheForTest();
   assert.equal(JSON.parse(await backupAbility.onRestoreEx({ code: 100 }, ''))[0].errorInfo, 'newer_app_version');
 
   // Successful restore round trip into fresh preferences
   w76.bundleVersionCode = 150;
+  resetBundleInfoCacheForTest();
   w76.prefStores.clear();
   assert.equal(JSON.parse(await backupAbility.onRestoreEx({ code: 150 }, ''))[0].errorCode, '0');
   assert.equal(w76.prefStores.get('persona_dictation')?.get('lastLocale'), '中文-简体');
   assert.equal(w76.prefStores.has('persona_health_kit_sync'), false);
 
-  // Oversized manifest reports manifest_too_large; partial flush reports partial_restore
+  // Oversized manifest reports manifest_too_large; persistent flush failure prevents durable rollback
   w76.fsFiles.set(manifestPath, 'x'.repeat(BACKUP_MANIFEST_MAX_BYTES + 10));
   assert.equal(JSON.parse(await backupAbility.onRestoreEx({ code: 150 }, ''))[0].errorInfo, 'manifest_too_large');
   w76.fsFiles.set(manifestPath, JSON.stringify({
@@ -1481,7 +1556,7 @@ test('BackupMigrationPolicy & EntryBackupAbility verify config, real versionCode
     stores: { persona_phone_text_size: { choice: 'large' }, persona_inbox: { grouping: 'time' } }
   }));
   w76.prefFlushErrStores.add('persona_inbox');
-  assert.equal(JSON.parse(await backupAbility.onRestoreEx({ code: 150 }, ''))[0].errorInfo, 'partial_restore');
+  assert.equal(JSON.parse(await backupAbility.onRestoreEx({ code: 150 }, ''))[0].errorInfo, 'restore_rollback_failed');
   await backupAbility.onRelease(1);
 });
 
@@ -1695,4 +1770,108 @@ test('HealthKitBridge & NativeHealthSync enforce deletion fence, cold-restart sk
   await nativeHealthSync.clearScopeData(backing, 'hub-w');
   assert.deepEqual(await nativeHealthSync.loadWatchedTypes(backing, 'hub-w'), []);
   assert.equal(await nativeHealthSync.loadWatchedSampleSnapshot(backing, 'hr', 'hub-w'), undefined);
+});
+
+test('PushInvalidationCoordinator fences dispose/clearOwner races and containsSensitivePushSecret decodes around literal percent signs', async () => {
+  // 1. Literal '%' in notification text must not abort percent-decoding of secrets in the same string
+  assert.equal(
+    containsSensitivePushSecret('Upload 95% complete: https://hub.example/dl?token%3Dsecret_tok_987654321'),
+    true,
+    'percent-encoded query token after literal percent must still be detected'
+  );
+  assert.equal(
+    sanitizePushDisplayText('100% done: %42%65%61%72%65%72%20supersecret12345', 'Safe Body', 120),
+    'Safe Body',
+    'percent-encoded Bearer token after literal percent must be redacted'
+  );
+  assert.equal(
+    containsSensitivePushSecret('Progress 95% complete: ?token%253Ddouble_encoded_secret_9876'),
+    true,
+    'double-encoded token after literal percent must still be detected'
+  );
+
+  // 2. dispose() before queued microtask runs must suppress host.runRefresh()
+  await withFakeTimers(100_000, async ({ getNow, advanceBy }) => {
+    const ownerA = { profile: 'hub-a', manager: 'mgr-a' };
+    let active = true;
+    const calls = [];
+    const coord = new PushInvalidationCoordinator(3_000);
+    const host = {
+      isActive: () => active,
+      isReady: () => true,
+      currentOwner: () => ownerA,
+      nowMs: () => getNow(),
+      scheduleTimer: (cb, d) => globalThis.setTimeout(cb, d),
+      cancelTimer: (h) => globalThis.clearTimeout(h),
+      runRefresh: async (scope, owner) => {
+        calls.push({ scope, owner });
+        return true;
+      }
+    };
+    coord.enqueue('meetings', host, ownerA);
+    active = false;
+    coord.dispose(host);
+    await advanceBy(0);
+    assert.equal(calls.length, 0, 'dispose() before microtask must not dispatch runRefresh');
+
+    // 3. clearOwner() before queued microtask runs must suppress runRefresh even if currentOwner() has not switched yet
+    active = true;
+    await advanceBy(3_000);
+    coord.enqueue('inbox', host, ownerA);
+    coord.clearOwner('hub-a');
+    await advanceBy(0);
+    assert.equal(calls.length, 0, 'clearOwner() before microtask must not dispatch runRefresh for forgotten hub');
+  });
+
+  // 4. Stale pre-dispose in-flight settlement must not clobber single-flight lock or trigger concurrent runRefresh
+  await withFakeTimers(200_000, async ({ getNow, advanceBy }) => {
+    const ownerA = { profile: 'hub-a', manager: 'mgr-a' };
+    const coord = new PushInvalidationCoordinator(3_000);
+    const resolvers = [];
+    let activeCount = 0;
+    let maxConcurrent = 0;
+    const host = {
+      isActive: () => true,
+      isReady: () => true,
+      currentOwner: () => ownerA,
+      nowMs: () => getNow(),
+      scheduleTimer: (cb, d) => globalThis.setTimeout(cb, d),
+      cancelTimer: (h) => globalThis.clearTimeout(h),
+      runRefresh: async () => {
+        activeCount++;
+        if (activeCount > maxConcurrent) maxConcurrent = activeCount;
+        await new Promise((resolve) => { resolvers.push(resolve); });
+        activeCount--;
+        return true;
+      }
+    };
+    // Run 1 starts and blocks in-flight
+    coord.enqueue('meetings', host, ownerA);
+    await advanceBy(0);
+    assert.equal(resolvers.length, 1);
+
+    // dispose() tears down epoch 0, then coordinator is reused after throttle window
+    coord.dispose(host);
+    await advanceBy(3_000);
+    coord.enqueue('inbox', host, ownerA);
+    await advanceBy(0);
+    assert.equal(resolvers.length, 2, 'new post-dispose refresh should start');
+
+    // Settle stale pre-dispose run 1 while run 2 is still in-flight
+    resolvers[0]();
+    await advanceBy(3_000);
+    // Enqueue another invalidation while run 2 is STILL in-flight -> must NOT start a concurrent run 3
+    coord.enqueue('todos', host, ownerA);
+    await advanceBy(0);
+    assert.equal(resolvers.length, 2, 'stale pre-dispose resolution must not release run 2 inFlight lock');
+    assert.equal(maxConcurrent, 2); // run 1 (orphaned pre-dispose) + run 2; no run 3 concurrently with run 2
+
+    // Finish run 2 -> now queued 'todos' drains cleanly as run 3
+    resolvers[1]();
+    await advanceBy(3_000);
+    assert.equal(resolvers.length, 3, 'queued invalidation should drain after run 2 completes');
+    resolvers[2]();
+    await advanceBy(0);
+    assert.equal(coord.hasPendingFor(ownerA), false);
+  });
 });

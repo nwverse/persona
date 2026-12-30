@@ -9,7 +9,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant"
-	"github.com/nwverse/persona/server/internal/assistant/settings"
+	"github.com/nwverse/persona/server/internal/assistant/settings/permissions"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -108,7 +108,7 @@ func TestAutonomousTodoManageCardlessAuditedOnlyForTrustedCallers(t *testing.T) 
 	ctx := context.Background()
 
 	// 1. guided and model_led: todo_delete from the main conversation still asks on the phone, nothing is audited.
-	for _, tier := range []string{settings.OrchestrationGuided, settings.LegacyOrchestrationModelLed} {
+	for _, tier := range []string{permissions.OrchestrationGuided, permissions.LegacyOrchestrationModelLed} {
 		t.Run("card_in_"+tier, func(t *testing.T) {
 			svc, hub, st := seedTrustedService(t, tier)
 			seedOwnerConversations(t, hub, st)
@@ -127,7 +127,7 @@ func TestAutonomousTodoManageCardlessAuditedOnlyForTrustedCallers(t *testing.T) 
 	}
 
 	// 2. autonomous: the main conversation and a clean owner conversation delete, reopen and complete cardless.
-	svc, hub, st := seedTrustedService(t, settings.OrchestrationAutonomous)
+	svc, hub, st := seedTrustedService(t, permissions.OrchestrationAutonomous)
 	seedOwnerConversations(t, hub, st)
 	first, second := createTodo(t, svc, "Water the plants"), createTodo(t, svc, "Book the dentist")
 	for _, step := range []struct{ session, tool, input string }{
@@ -148,7 +148,7 @@ func TestAutonomousTodoManageCardlessAuditedOnlyForTrustedCallers(t *testing.T) 
 	roles := map[assistantwire.AutonomousCallerRole]string{}
 	for _, e := range list.Entries {
 		roles[e.CallerRole] = e.Target
-		if e.ActionKind != assistantwire.AutonomousActionTodoManage || e.ToolName != "todo_delete" || e.Tier != settings.OrchestrationAutonomous ||
+		if e.ActionKind != assistantwire.AutonomousActionTodoManage || e.ToolName != "todo_delete" || e.Tier != permissions.OrchestrationAutonomous ||
 			e.Reversible || e.AfterSummary != "executed_cardless (irreversible)" {
 			t.Fatalf("unexpected audit entry %+v", e)
 		}
@@ -178,13 +178,13 @@ func TestAutonomousTodoManageCardlessAuditedOnlyForTrustedCallers(t *testing.T) 
 
 func TestAutonomousOwnerConversationTrustForCoreTools(t *testing.T) {
 	ctx := context.Background()
-	svc, hub, st := seedTrustedService(t, settings.OrchestrationAutonomous)
+	svc, hub, st := seedTrustedService(t, permissions.OrchestrationAutonomous)
 	seedOwnerConversations(t, hub, st)
 
-	res := svc.Tool(ctx, assistant.ToolCall{Name: "schedule_followup", MachineID: "server", SessionID: "owner-sess",
-		Arguments: json.RawMessage(`{"title":"Owner chat check","prompt":"Check status","every":"60m"}`)})
+	res := svc.Tool(ctx, assistant.ToolCall{Name: "repository_add", MachineID: "server", SessionID: "owner-sess",
+		Arguments: json.RawMessage(`{"url":"https://github.com/example/owner-repo","name":"owner-repo","save_mode":"reference"}`)})
 	if res.IsError || hub.cardCount() != 0 {
-		t.Fatalf("owner conversation schedule_followup: res=%+v cards=%d", res, hub.cardCount())
+		t.Fatalf("owner conversation repository_add: res=%+v cards=%d", res, hub.cardCount())
 	}
 	rec := doHTTP(t, svc, http.MethodGet, "/api/v1/assistant/autonomy/audit?caller_role=owner_conversation", "full", "")
 	var list assistantwire.AutonomousAuditList
@@ -194,7 +194,7 @@ func TestAutonomousOwnerConversationTrustForCoreTools(t *testing.T) {
 
 	// The same call from a backfilled or extension-opened conversation keeps its card.
 	for _, session := range []string{"backfill-sess", "ext-sess"} {
-		toolWantsCard(t, svc, hub, assistant.ToolCall{Name: "schedule_followup", MachineID: "server", SessionID: session,
-			Arguments: json.RawMessage(`{"title":"Untrusted check","prompt":"Check status","every":"60m"}`)})
+		toolWantsCard(t, svc, hub, assistant.ToolCall{Name: "repository_add", MachineID: "server", SessionID: session,
+			Arguments: json.RawMessage(`{"url":"https://github.com/example/` + session + `","name":"` + session + `","save_mode":"reference"}`)})
 	}
 }

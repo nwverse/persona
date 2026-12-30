@@ -71,6 +71,7 @@ internal fun settingsHomeGroupOf(page: SettingsPage): SettingsHomeGroup = when (
     SettingsPage.ModelConfig,
     SettingsPage.Providers,
     SettingsPage.AgentSettings,
+    SettingsPage.Templates,
     SettingsPage.ClaudeCode,
     SettingsPage.Codex,
     SettingsPage.Agy,
@@ -119,6 +120,7 @@ internal val agentChildPages = setOf(
     SettingsPage.ClaudeCode,
     SettingsPage.Codex,
     SettingsPage.Agy,
+    SettingsPage.Templates,
 )
 
 internal val advancedChildPages = setOf(
@@ -153,7 +155,7 @@ internal fun settingsHomeEntrySelected(rowKey: NavKey?, selected: NavKey?, searc
         return when (selected) {
             is SettingsPageRoute -> selected.page in integrationsChildPages
             is ChannelRoute, is ConnectorRoute, is CapabilityDetailRoute, is ExtensionRoute, is ExtensionUiRoute,
-            ExtensionMarketRoute, ExtensionMarketsRoute, is ExtensionCatalogRoute -> true
+            is ExtensionMarketRoute, ExtensionMarketsRoute, is ExtensionCatalogRoute -> true
             else -> false
         }
     }

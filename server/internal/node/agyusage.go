@@ -6,12 +6,14 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/agentexec/agy/agyinput"
-	"github.com/nwverse/persona/server/internal/agentexec/agy/promptnotice"
-	agytranscript "github.com/nwverse/persona/server/internal/agentexec/agy/transcript"
+	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
+	"github.com/nwverse/persona/server/internal/node/agentexec/agy/agyinput"
+	"github.com/nwverse/persona/server/internal/node/agentexec/agy/promptnotice"
+	agytranscript "github.com/nwverse/persona/server/internal/node/agentexec/agy/transcript"
 	"github.com/nwverse/persona/server/internal/node/agysubagent"
 	"github.com/nwverse/persona/server/internal/node/agyswarm"
 	"github.com/nwverse/persona/server/internal/node/transcriptindex"
@@ -43,6 +45,9 @@ type agyMetaEntry struct {
 	path    string
 	meta    agySessionMeta
 	dirs    agyMetaDirs
+
+	needsFull bool // The turn depends on the full export even if it was missing.
+	full      os.FileInfo
 }
 
 type (
@@ -59,13 +64,9 @@ func probeAgyMetaFiles(dir, conversation, preferred string) agyMetaFiles {
 	return transcriptindex.ProbeAgyMetaFiles(dir, conversation, preferred, agyTranscriptPath, agyFullTranscriptPath, fileChangeTime)
 }
 
-func agyOtherTranscriptPath(path string) string {
-	return transcriptindex.AgyOtherTranscriptPath(path, agyTranscriptPath, agyFullTranscriptPath)
-}
-
 type agySessionMeta struct {
 	agyTranscriptUsage
-	background   agyBackgroundTasks
+	background   agy.BackgroundTasks
 	subagents    []proto.Subagent
 	completeRead bool
 }
@@ -75,20 +76,17 @@ type agyMetaResult struct {
 	readable bool
 }
 
-func firstPositiveInt(vals ...int) int { return transcriptindex.FirstPositiveInt(vals...) }
-
 // extractAgyUsage forwards the pure token/usage summary to the execution domain.
 func extractAgyUsage(steps []agyStep) agyTranscriptUsage { return agytranscript.ExtractUsage(steps) }
 
-func parseAgyModelWindow(raw string) int { return transcriptindex.ParseAgyModelWindow(raw) }
-
-func recordAgyModelWindows(windows map[string]int) {
+func recordAgyModelWindows(windows map[string]int) bool {
 	if len(windows) == 0 {
-		return
+		return false
 	}
 	agyModelWindowCache.Lock()
-	transcriptindex.MergeAgyModelWindows(agyModelWindowCache.byID, windows)
+	changed := transcriptindex.MergeAgyModelWindows(agyModelWindowCache.byID, windows)
 	agyModelWindowCache.Unlock()
+	return changed
 }
 
 func lookupAgyModelWindow(model string) int {
@@ -109,35 +107,44 @@ func agyContextWindow(l *proto.ManagedLauncher, model string, recorded, used int
 	return transcriptindex.AgyContextWindow(l, model, recorded, used, launcherContextWindow, catalogLookup, contextWindowOf, fallbackModels...)
 }
 
-func (n *Node) agyContextWindowFor(s *proto.Session, transcriptModel string, recorded, used int) int {
-	if recorded > 0 {
-		return recorded
-	}
-	var lPtr *proto.ManagedLauncher
-	var fallbacks []string
-	if s != nil {
-		if l, ok := n.sessionManagedLauncher(s.SessionID, s.Launcher); ok {
-			lPtr = &l
-		}
-		var requested string
-		if s.RequestedModel != nil && *s.RequestedModel != "" {
-			requested = *s.RequestedModel
-		} else if n != nil && n.state != nil && s.SessionID != "" {
-			if st, ok := n.state.get(s.SessionID); ok {
-				requested = st.Model
+// usageMetaDeps binds the list pass, Node state and transcript-index rules
+// the usage orchestration reads.
+func (n *Node) usageMetaDeps(pass *agyRound) agy.UsageMetaDeps {
+	return agy.UsageMetaDeps{
+		Window: agyContextWindow,
+		ManagedLauncher: func(sessionID, launcher string) (proto.ManagedLauncher, bool) {
+			if n == nil {
+				return proto.ManagedLauncher{}, false
 			}
-		}
-		fallbacks = transcriptindex.AgyFallbackModels(s.Model, transcriptModel, requested)
+			return n.sessionManagedLauncher(sessionID, launcher)
+		},
+		StateModel: func(sessionID string) string {
+			if n == nil || n.state == nil || sessionID == "" {
+				return ""
+			}
+			if st, ok := n.state.get(sessionID); ok {
+				return st.Model
+			}
+			return ""
+		},
+		FallbackModels: transcriptindex.AgyFallbackModels,
+		CatalogLookup:  lookupAgyModelWindow,
+		MetaForList: func(conversation string) (agytranscript.AgyTranscriptUsage, bool) {
+			u, ok := n.agyTranscriptMetaForList(conversation, pass)
+			return u.agyTranscriptUsage, ok
+		},
+		SetBreakdown: setAgyContextBreakdown,
+		FillDerived: func(row *proto.Session, bd *proto.ContextBreakdown) {
+			fillBreakdownDerived(row, bd, 0)
+		},
 	}
-	return agyContextWindow(lPtr, transcriptModel, recorded, used, lookupAgyModelWindow, fallbacks...)
 }
 
-// resolveAgyContextWindow fills missing context metadata for a companion-supplied row.
-func (n *Node) resolveAgyContextWindow(s *proto.Session) {
-	n.resolveAgyContextWindowIn(s, nil)
+func (n *Node) agyContextWindowFor(s *proto.Session, transcriptModel string, recorded, used int) int {
+	return agy.UsageMetaContextWindowFor(n.usageMetaDeps(nil), s, transcriptModel, recorded, used)
 }
 
-func (n *Node) resolveAgyContextWindowIn(s *proto.Session, pass *codexListPass) {
+func (n *Node) resolveAgyContextWindowIn(s *proto.Session, pass *agyRound) {
 	if s == nil {
 		return
 	}
@@ -148,33 +155,8 @@ func (n *Node) resolveAgyContextWindowIn(s *proto.Session, pass *codexListPass) 
 	n.resolveAgyContextIn(s, conversation, pass)
 }
 
-func (n *Node) resolveAgyContext(s *proto.Session, conversation string) {
-	n.resolveAgyContextIn(s, conversation, nil)
-}
-
-func (n *Node) resolveAgyContextIn(s *proto.Session, conversation string, pass *codexListPass) {
-	if s.ContextTokens > 0 && s.ContextWindow <= 0 {
-		s.ContextWindow = proto.Tokens32(n.agyContextWindowFor(s, s.Model, 0, int(s.ContextTokens)))
-	}
-	if s.UpdatedAt.IsZero() && conversation != "" {
-		if u, ok := n.agyTranscriptMetaForList(conversation, pass); ok && !u.ModTime().IsZero() {
-			s.UpdatedAt = u.ModTime()
-		}
-	}
-	if bd := s.ContextBreakdown(); bd != nil && (bd.Source == proto.ContextBreakdownExact || s.ContextTokens > 0) {
-		fillBreakdownDerived(s, bd, 0)
-		return
-	}
-	s.SetContextBreakdown(nil)
-	if s.ContextTokens <= 0 {
-		return
-	}
-	// The companion may have filtered out a rewound tail that is still on disk. Pair the
-	// local category weights with companion counts only when their observed usage agrees.
-	if u, ok := n.agyTranscriptMetaForList(conversation, pass); ok && proto.Tokens32(u.ContextTokens()) == s.ContextTokens &&
-		(s.OutputTokensValue() == 0 || int32(u.OutputTokens()) == s.OutputTokensValue()) {
-		setAgyContextBreakdown(s, u.ContextStats())
-	}
+func (n *Node) resolveAgyContextIn(s *proto.Session, conversation string, pass *agyRound) {
+	agy.UsageMetaResolveContextIn(n.usageMetaDeps(pass), s, conversation)
 }
 
 func setAgyContextBreakdown(s *proto.Session, stats transcript.ContextStats) {
@@ -187,11 +169,19 @@ func (n *Node) agyTranscriptMeta(conversation string) (agySessionMeta, bool) {
 }
 
 // agyTranscriptMetaForList shares the CLI root selection and compact-first lookup among the readers of a list row.
-func (n *Node) agyTranscriptMetaForList(conversation string, pass *codexListPass) (agySessionMeta, bool) {
+func (n *Node) agyTranscriptMetaForList(conversation string, pass *agyRound) (agySessionMeta, bool) {
 	return pass.agyMetaOf(conversation, n.agyTranscriptMeta)
 }
 
-func (p *codexListPass) agyMetaOf(conversation string, read func(string) (agySessionMeta, bool)) (agySessionMeta, bool) {
+// agyRound is what one list rebuild knows of Antigravity conversations.
+type agyRound struct {
+	// agyMetas holds compact-first CLI metadata by conversation, including misses.
+	agyMetas map[string]agyMetaResult
+	// agyTitleBooks are the parsed conversation_metadata.json books by path, read once however many panes are untitled.
+	agyTitleBooks map[string]*agyTitleBook
+}
+
+func (p *agyRound) agyMetaOf(conversation string, read func(string) (agySessionMeta, bool)) (agySessionMeta, bool) {
 	if p == nil || conversation == "" {
 		return read(conversation)
 	}
@@ -203,7 +193,7 @@ func (p *codexListPass) agyMetaOf(conversation string, read func(string) (agySes
 	return meta, readable
 }
 
-func (p *codexListPass) rememberAgyMeta(conversation string, meta agySessionMeta, readable bool) {
+func (p *agyRound) rememberAgyMeta(conversation string, meta agySessionMeta, readable bool) {
 	if p == nil {
 		return
 	}
@@ -233,22 +223,19 @@ func (n *Node) agyDesktopTranscriptMeta(conversation string) (agySessionMeta, bo
 	return agySessionMeta{}, false
 }
 
-func agyMetaKey(dir, conversation, rel string) string {
-	return transcriptindex.AgyMetaKey(dir, conversation, rel, agyFullTranscriptPath)
-}
-
 func (n *Node) agyTranscriptMetaIn(dir, conversation string, now time.Time, rel string) (agySessionMeta, bool) {
 	if n == nil || dir == "" || conversation == "" || !uuidRe.MatchString(conversation) {
 		return agySessionMeta{}, false
 	}
-	key := agyMetaKey(dir, conversation, rel)
+	key := transcriptindex.AgyMetaKey(dir, conversation, rel, agyFullTranscriptPath)
 	cached := n.cachedAgyMeta(key)
 	files := probeAgyMetaFiles(dir, conversation, rel)
 	if files.ConversationMissing() {
 		n.forgetMissingAgyMeta(key, cached, os.ErrNotExist)
 		return agySessionMeta{}, false
 	}
-	if cached.reusable(files.Path(), files.File(), now) && files.Dirs().Matches(cached.dirs, fileChangeTime) && sameAgyExport(cached.notices, files.Notices()) && sameAgyExport(cached.steered, files.Steered()) && sameAgyExport(cached.retries, files.Retries()) {
+	if cached.reusable(files.Path(), files.File(), now) && !cached.needsFull && files.Dirs().Matches(cached.dirs, fileChangeTime) &&
+		sameAgyExport(cached.notices, files.Notices()) && sameAgyExport(cached.steered, files.Steered()) && sameAgyExport(cached.retries, files.Retries()) {
 		return cached.meta, true
 	}
 	return n.readAgyTranscriptMeta(dir, conversation, now, rel, key, cached, files)
@@ -292,6 +279,28 @@ func (n *Node) agyVerifiedSnapshot(snapKey, rel string) *agyParsed {
 	return nil
 }
 
+func (e *agyMetaEntry) fullUnchanged(root *os.Root, now time.Time) bool {
+	if !e.needsFull {
+		return true
+	}
+	info, _ := root.Lstat(agyFullTranscriptPath)
+	return sameAgyExport(info, e.full) && agyExportReusable(info, now)
+}
+
+func (n *Node) agyFullInputSteps(root *os.Root, key, conversation string, now time.Time, entry *agyMetaEntry) []agyStep {
+	entry.full, _ = root.Lstat(agyFullTranscriptPath)
+	if entry.full == nil || !entry.full.Mode().IsRegular() {
+		return nil
+	}
+	last := n.agyVerifiedSnapshot(key, agyFullTranscriptPath)
+	full, _, _, err := agytranscript.ReadExport(root, agyFullTranscriptPath, entry.full, conversation, last, *newAgyRevision(), now, false)
+	if err != nil {
+		entry.full = nil // Retry a failed read even if the file is unchanged.
+		return nil
+	}
+	return full.Fold().Steps()
+}
+
 func (n *Node) readAgyTranscriptMeta(dir, conversation string, now time.Time, rel, key string, cached *agyMetaEntry, files agyMetaFiles) (agySessionMeta, bool) {
 	root, err := agyBrain(dir, conversation)
 	if err != nil {
@@ -302,7 +311,7 @@ func (n *Node) readAgyTranscriptMeta(dir, conversation string, now time.Time, re
 	noticesFile, steeredFile, retriesFile := promptnotice.Stat(root), agyinput.StatSteered(root), agyinput.StatRetries(root)
 	info, err := root.Stat(rel)
 	if errors.Is(err, os.ErrNotExist) {
-		rel = agyOtherTranscriptPath(rel)
+		rel = transcriptindex.AgyOtherTranscriptPath(rel, agyTranscriptPath, agyFullTranscriptPath)
 		info, err = root.Stat(rel)
 	}
 	if err != nil || !info.Mode().IsRegular() {
@@ -314,9 +323,11 @@ func (n *Node) readAgyTranscriptMeta(dir, conversation string, now time.Time, re
 		dirs = files.Dirs()
 	}
 	if cached.reusable(rel, info, now) && sameAgyExport(cached.notices, noticesFile) && sameAgyExport(cached.steered, steeredFile) &&
-		sameAgyExport(cached.retries, retriesFile) {
+		sameAgyExport(cached.retries, retriesFile) && cached.fullUnchanged(root, now) {
 		if dirs[0] != nil {
-			n.storeAgyMeta(key, &agyMetaEntry{file: info, notices: noticesFile, steered: steeredFile, retries: retriesFile, path: rel, meta: cached.meta, dirs: dirs})
+			updated := *cached
+			updated.dirs = dirs
+			n.storeAgyMeta(key, &updated)
 		}
 		return cached.meta, true
 	}
@@ -340,13 +351,28 @@ func (n *Node) readAgyTranscriptMeta(dir, conversation string, now time.Time, re
 	}
 	steps = withAgyPromptNotices(root, agyPrepareInputs(steps, agyinput.ReadSteered(root), agyinput.ReadRetries(root)))
 	usage := extractAgyUsage(steps)
-	usage.SetTurn(summarizeAgyTurn(steps))
+	entry := &agyMetaEntry{file: info, notices: noticesFile, steered: steeredFile, retries: retriesFile, path: rel, dirs: dirs}
+	turnSteps := steps
+	if rel != agyFullTranscriptPath {
+		if i := agytranscript.TruncatedTurnInput(steps); i >= 0 {
+			entry.needsFull = true
+			// The compact steps may belong to a shared pane snapshot.
+			turnSteps = slices.Clone(steps)
+			turnSteps[i].SetTruncatedFields([]string{"content"})
+			full := n.agyFullInputSteps(root, filepath.Join(dir, conversation), conversation, now, entry)
+			if !agytranscript.RestoreFullText(turnSteps[i:i+1], full, nil) {
+				turnSteps[i].SetContent("") // Never verify a digest of the preview.
+			}
+		}
+	}
+	usage.SetTurn(agytranscript.SummarizeTurn(turnSteps))
 	usage.SetModTime(info.ModTime().UTC())
 	usage.SetSize(info.Size())
 	subs := agysubagent.Extract(conversation, agySubagentSteps(steps), agysubagent.ExternalReader(root), now).Subagents()
-	meta := agySessionMeta{agyTranscriptUsage: usage, background: agyBackgroundAt(steps, conversation, dir, root, now), subagents: subs, completeRead: completeRead}
+	meta := agySessionMeta{agyTranscriptUsage: usage, background: agy.BackgroundAt(steps, conversation, dir, root, now), subagents: subs, completeRead: completeRead}
 	meta.ownStrings()
-	n.storeAgyMeta(key, &agyMetaEntry{file: info, notices: noticesFile, steered: steeredFile, retries: retriesFile, path: rel, meta: meta, dirs: dirs})
+	entry.meta = meta
+	n.storeAgyMeta(key, entry)
 	return meta, true
 }
 
@@ -361,18 +387,13 @@ func (n *Node) storeAgyMeta(key string, entry *agyMetaEntry) {
 
 func (m *agySessionMeta) ownStrings() { transcriptindex.OwnAgyUsageStrings(&m.agyTranscriptUsage) }
 
-// mergeAgyTranscript populates a standalone agy pane row from its local transcript.
-func (n *Node) mergeAgyTranscript(s *proto.Session, conversation string) {
-	n.mergeAgyTranscriptIn(s, conversation, nil)
-}
-
-func (n *Node) mergeAgyTranscriptIn(s *proto.Session, conversation string, pass *codexListPass) {
+func (n *Node) mergeAgyTranscriptIn(s *proto.Session, conversation string, pass *agyRound) {
 	if s == nil {
 		return
 	}
 	if u, ok := n.agyTranscriptMetaForList(conversation, pass); ok {
 		u.background.Apply(s)
-		n.applyAgyActivity(s, u.Turn()) // the newest landed step, as a transcript row's activity (#26900)
+		agytranscript.ApplyActivity(s, u.Turn(), n.live.agyOff.Load()) // the newest landed step, as a transcript row's activity (#26900)
 		if s.Model == "" && u.Model() != "" {
 			s.Model = u.Model()
 		}
@@ -391,20 +412,20 @@ func (n *Node) mergeAgyTranscriptIn(s *proto.Session, conversation string, pass 
 		n.setAgyTranscriptContext(s, u.agyTranscriptUsage)
 		return
 	}
-	n.resolveAgyContext(s, "")
+	n.resolveAgyContextIn(s, "", nil)
 }
 
 func (n *Node) setAgyTranscriptContext(s *proto.Session, u agyTranscriptUsage) {
 	switch {
 	case u.ContextTokens() > 0:
 		s.ContextTokens = proto.Tokens32(u.ContextTokens())
-		recorded := firstPositiveInt(u.ContextWindow(), int(s.ContextWindow))
+		recorded := transcriptindex.FirstPositiveInt(u.ContextWindow(), int(s.ContextWindow))
 		model := firstNonEmpty(u.Model(), s.Model)
 		s.ContextWindow = proto.Tokens32(n.agyContextWindowFor(s, model, recorded, u.ContextTokens()))
 	case u.Compacted():
 		s.ContextTokens, s.ContextWindow = 0, 0
 	default:
-		n.resolveAgyContext(s, "")
+		n.resolveAgyContextIn(s, "", nil)
 		return
 	}
 	setAgyContextBreakdown(s, u.ContextStats())

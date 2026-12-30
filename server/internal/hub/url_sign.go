@@ -30,9 +30,7 @@ const (
 	urlSignVersion      = httpauth.URLSignVersion
 	urlSignDomain       = "persona-url-sign-v1"
 	urlSignTTL          = 5 * time.Minute
-	urlSignMaxBatch     = 64
 	urlSignMaxURLLen    = 4096
-	urlSignMaxBody      = 64 << 10
 	urlSignCacheFor     = 15 * time.Second
 	signedNoStoreHeader = httpauth.SignedNoStoreHeader
 	wsAuthSubprotocol   = httpauth.WSAuthSubprotocol
@@ -70,12 +68,26 @@ type cachedDeviceActive struct {
 }
 
 // signedClient travels only with this resource, never with a cached device token.
+// Web predates Platform: it stays for a linked or restored Hub that reads only it.
 type signedClient struct {
-	Exp            int64 `json:"e"`
-	ClientProtocol int   `json:"client_protocol,omitempty"`
-	MinHubProtocol int   `json:"min_hub_protocol,omitempty"`
-	Build          int   `json:"app_build,omitempty"`
-	Web            bool  `json:"web,omitempty"`
+	Exp            int64  `json:"e"`
+	Platform       string `json:"platform,omitempty"`
+	Channel        string `json:"channel,omitempty"`
+	ClientProtocol int    `json:"client_protocol,omitempty"`
+	MinHubProtocol int    `json:"min_hub_protocol,omitempty"`
+	Build          int64  `json:"app_build,omitempty"`
+	Web            bool   `json:"web,omitempty"`
+}
+
+// client is the whole declaration the URL was signed with. A URL signed before Platform existed names none unless it
+// is Web's. It stays unknown: neither a platform's floor nor the request's own headers fill it in.
+func (s signedClient) client() requestClient {
+	c := requestClient{Platform: s.Platform, Channel: s.Channel, ClientProtocol: s.ClientProtocol,
+		MinHubProtocol: s.MinHubProtocol, Build: s.Build}
+	if s.Web {
+		c.Platform = "web"
+	}
+	return c
 }
 
 type signedURLClaims struct {
@@ -121,7 +133,7 @@ func (h *Hub) isSignedDeviceActive(ctx context.Context, id string) (bool, error)
 	if id == "" {
 		return true, nil
 	}
-	if h.isDeviceRevoked(id) {
+	if h.devtok.devices.Revoked(id) {
 		return false, nil
 	}
 	if h.store == nil {
@@ -147,7 +159,7 @@ func (h *Hub) isSignedDeviceActive(ctx context.Context, id string) (bool, error)
 			break
 		}
 	}
-	if active && h.isDeviceRevoked(id) {
+	if active && h.devtok.devices.Revoked(id) {
 		active = false
 	}
 	h.urlSign.mu.Lock()
@@ -290,6 +302,7 @@ func (h *Hub) signURLForPrincipal(p principal, client requestClient, raw string,
 	}
 	claims := signedURLClaims{ID: p.ID, Reg: p.registeredDevice, R: p.Role, K: p.Kind, S: p.Scopes}
 	claims.Exp, claims.Web = exp.Unix(), strings.EqualFold(client.Platform, "web")
+	claims.Platform, claims.Channel = client.Platform, client.Channel
 	claims.ClientProtocol, claims.MinHubProtocol = client.ClientProtocol, client.MinHubProtocol
 	if !claims.Web {
 		claims.Build = client.Build
@@ -358,7 +371,7 @@ func (h *Hub) verifySignedURL(r *http.Request) (principal, bool, error) {
 	if claims.R == roleReadOnly && claims.CE == 0 {
 		return principal{}, false, nil
 	}
-	if claims.K == tokenKindViewLink && !h.hasViewLinkID(claims.ID) {
+	if claims.K == httpauth.ViewLinkKind && !h.hasViewLinkID(claims.ID) {
 		return principal{}, false, nil
 	}
 	if claims.Reg && claims.ID != "" {
@@ -382,57 +395,4 @@ func (h *Hub) verifySignedURL(r *http.Request) (principal, bool, error) {
 		p.ExpiresAt = time.Unix(claims.CE, 0).UTC()
 	}
 	return p, true, nil
-}
-
-type urlSignRequest struct {
-	URLs []string `json:"urls"`
-}
-
-type urlSignResponse struct {
-	URLs      []string  `json:"urls"`
-	ExpiresAt time.Time `json:"expires_at"`
-}
-
-func (h *Hub) handleURLSign(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Cache-Control", "no-store")
-	if signedURLOf(r.Context()) {
-		writeErrCode(w, http.StatusForbidden, "signed_url_cannot_resign", errors.New("a signed URL cannot mint new signed URLs"))
-		return
-	}
-	p := principalOf(r.Context())
-	if p.PairHash != "" || (p.Role != roleFull && p.Role != roleReadOnly && p.Role != roleScoped && p.Role != roleAnswer) {
-		writeErrCode(w, http.StatusForbidden, "forbidden", errURLSignForbidden)
-		return
-	}
-	var req urlSignRequest
-	if err := decodeJSONBody(w, r, &req, urlSignMaxBody); err != nil {
-		writeBodyErr(w, err, err)
-		return
-	}
-	if len(req.URLs) == 0 || len(req.URLs) > urlSignMaxBatch {
-		writeErrCode(w, http.StatusBadRequest, "bad_request", errors.New("urls must contain between 1 and 64 entries"))
-		return
-	}
-	now := time.Now().UTC()
-	out := make([]string, len(req.URLs))
-	var minExp time.Time
-	for i, raw := range req.URLs {
-		signed, exp, err := h.signURLForPrincipal(p, requestClientOf(r.Context()), raw, now)
-		if err != nil {
-			if errors.Is(err, errURLSignForbidden) {
-				writeErrCode(w, http.StatusForbidden, "forbidden", err)
-			} else {
-				writeErrCode(w, http.StatusBadRequest, "bad_request", err)
-			}
-			return
-		}
-		out[i] = signed
-		if minExp.IsZero() || exp.Before(minExp) {
-			minExp = exp
-		}
-	}
-	writeJSON(w, urlSignResponse{
-		URLs:      out,
-		ExpiresAt: minExp.UTC().Truncate(time.Second),
-	})
 }

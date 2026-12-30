@@ -3,9 +3,11 @@ package node
 import (
 	"os"
 	"path/filepath"
-	"runtime"
 	"strconv"
 	"strings"
+
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/hostproc"
 )
 
 // A Claude session already open in another client — Claude's desktop app, a terminal Persona does not drive — is not
@@ -56,16 +58,6 @@ func (n *Node) claudeOpenElsewhereExcept(id string, excludePids ...int) (pid int
 	return 0, "", false
 }
 
-// warmAssistantOwnedPids returns the process identities the warm compaction path owns and may stop: the launched
-// process group leader behind p.cmd. Records written by wrapper children are matched to this leader by process
-// group in claudeSessionPidOwned. Bare test procs with no command yield none.
-func warmAssistantOwnedPids(p *assistantProc) []int {
-	if p != nil && p.cmd != nil && p.cmd.Process != nil {
-		return []int{p.cmd.Process.Pid}
-	}
-	return nil
-}
-
 // claudeProc is a running claude's sessions/<pid>.json: the session it has open and how it runs it.
 type claudeProc struct {
 	pid        int
@@ -99,25 +91,6 @@ type claudeProc struct {
 	dir  string // the sessions directory the file is in (its key file is next to it)
 }
 
-// literalGlobPath quotes every glob metacharacter in a literal directory. Windows does not support backslash escaping
-// in filepath patterns, so use character classes there. The caller appends the active *.json suffix separately.
-func literalGlobPath(path string) string {
-	return literalGlobPathForOS(path, runtime.GOOS)
-}
-
-func literalGlobPathForOS(path, goos string) string {
-	if goos == "windows" {
-		return windowsGlobEscapes.Replace(path)
-	}
-	return globEscapes.Replace(path)
-}
-
-// Made once: a Replacer builds its table anew each time it is made (#2826's allocation bound).
-var (
-	windowsGlobEscapes = strings.NewReplacer("[", "[[]", "*", "[*]", "?", "[?]")
-	globEscapes        = strings.NewReplacer(`\`, `\\`, "[", `\[`, "*", `\*`, "?", `\?`)
-)
-
 // runningPIDsFrom is how many sessions/<pid>.json make liveClaudes read the running pids first: about where a read of
 // /proc (0.9 ms with 450 processes) costs what checking that many files one by one does.
 var runningPIDsFrom = 200 // a variable so tests can take the list for a few files
@@ -131,72 +104,53 @@ func (n *Node) liveClaudes() []claudeProc {
 }
 
 func (n *Node) liveClaudesInDirs(configDirs []string) []claudeProc {
+	procs, _ := n.liveClaudesInDirsChecked(configDirs)
+	return procs
+}
+
+// liveClaudesInDirsChecked scans configDirs for running Claude sessions and reports whether every
+// sessions directory and candidate session file was read completely without errors (fail-closed).
+func (n *Node) liveClaudesInDirsChecked(configDirs []string) ([]claudeProc, bool) {
 	n.liveClaudeScans.Add(1)
 	var out []claudeProc
-	seen := map[int]bool{}
-	var dirs []string
-	for _, dir := range configDirs {
-		dirs = append(dirs, filepath.Join(dir, "sessions"))
-	}
-	names := make([][]string, len(dirs))
-	files := 0
-	for i, sessions := range dirs {
-		names[i] = n.cfiles.jsonNames(sessions)
-		files += len(names[i])
-	}
-	// Read after the directories: a file listed above was written by a process already started then, so this has its pid
-	// for as long as it runs. nil where processes are not listed this way, and for a few files, which cost less checked
-	// one by one than a read of /proc: every file is checked as before.
-	var running map[int]bool
-	if files >= runningPIDsFrom {
-		running = runningPIDs()
-	}
-	listed := map[string]bool{}
-	for i, sessions := range dirs {
-		for _, name := range names[i] {
-			p, err := strconv.Atoi(strings.TrimSuffix(name, ".json"))
-			if err != nil || p <= 0 || seen[p] {
-				continue
-			}
-			if running != nil && !running[p] {
-				continue // no process has that pid: a claude that exited left it (sameProcess would say so)
-			}
-			f := filepath.Join(sessions, name)
-			st, err := os.Stat(f)
-			if err != nil || st.Size() > claudeFileMaxBytes {
-				continue
-			}
-			listed[f] = true
-			c, ok := n.cfiles.parse(f, st)
+	dirs, listed, complete := claude.ScanSessionFiles(&n.cfiles.dirs, configDirs, runningPIDsFrom, runningPIDs,
+		func(p int, sessions, f string, st os.FileInfo) (matched, failed bool) {
+			c, ok, gone := n.cfiles.parseChecked(f, st)
 			if !ok {
-				continue
+				return false, !gone
 			}
 			c.pid, c.dir = p, sessions
 			if !sameProcess(p, claudeFileStart(c.ProcStart)) {
-				continue // a file left by a claude that exited (its pid may have been reused)
+				return false, false
 			}
-			seen[p] = true
 			out = append(out, c)
-		}
-	}
+			return true, false
+		})
 	n.cfiles.keep(dirs, listed)
-	return out
+	return out, complete
 }
 
 // liveClaudesIn returns liveClaudes() at most once per list pass when pass is non-nil.
-func (n *Node) liveClaudesIn(pass *codexListPass) []claudeProc {
+func (n *Node) liveClaudesIn(pass *claudeRound) []claudeProc {
+	procs, _ := n.liveClaudesCheckedIn(pass)
+	return procs
+}
+
+// liveClaudesCheckedIn returns liveClaudesIn together with whether the process scan completed
+// without directory or session-file errors.
+func (n *Node) liveClaudesCheckedIn(pass *claudeRound) ([]claudeProc, bool) {
 	if pass == nil {
-		return n.liveClaudes()
+		return n.liveClaudesInDirsChecked(n.existingClaudeDirs())
 	}
 	if !pass.liveClaudesSet {
-		pass.liveClaudes = n.liveClaudesInDirs(n.existingClaudeDirsIn(pass))
+		pass.liveClaudes, pass.liveClaudesComplete = n.liveClaudesInDirsChecked(n.existingClaudeDirsIn(pass))
 		pass.liveClaudesSet = true
 	}
-	return pass.liveClaudes
+	return pass.liveClaudes, pass.liveClaudesComplete
 }
 
 // liveClaudeByIDIn looks up session id in the pass's cached liveClaudes() scan, indexing by session id on first lookup.
-func (n *Node) liveClaudeByIDIn(id string, pass *codexListPass) (claudeProc, bool) {
+func (n *Node) liveClaudeByIDIn(id string, pass *claudeRound) (claudeProc, bool) {
 	if pass == nil {
 		for _, c := range n.liveClaudes() {
 			if c.SessionID == id {
@@ -229,7 +183,7 @@ func (n *Node) liveClaudeForPID(pid int) (claudeProc, bool) {
 	// A process in a child Linux PID namespace writes sessions/<inner-pid>.json using its container PID,
 	// never sessions/<host-pid>.json. Checking only the inner PID avoids reading a stale host-PID file.
 	filePID := pid
-	if inner := procInnerNSPID(pid); inner > 0 {
+	if inner := hostproc.ProcInnerNSPID(pid); inner > 0 {
 		filePID = inner
 	}
 	var dirs []string
@@ -253,7 +207,7 @@ func (n *Node) liveClaudeForPID(pid int) (claudeProc, bool) {
 		}
 		seen[f] = true
 		st, err := os.Stat(f)
-		if err != nil || st.Size() > claudeFileMaxBytes {
+		if err != nil || st.Size() > claude.FileMaxBytes {
 			continue
 		}
 		c, ok := n.cfiles.parse(f, st)
@@ -306,10 +260,10 @@ func desktopEntrypoint(entrypoint string) bool {
 	return strings.HasPrefix(entrypoint, "claude-desktop")
 }
 
-// openElsewhereRefusal is the refusal for a resume of a session open in another client, nil when none has it open.
-// Its words name no device: the send may have come from the phone, the web or a computer.
-func (n *Node) openElsewhereRefusal(id string) error {
-	pid, where, ok := n.claudeOpenElsewhere(id)
+// openElsewhereRefusal is the refusal for a resume of a session open in another client, nil when none has it open,
+// passing over the processes in excludePids (claudeOpenElsewhereExcept). Its words name no device.
+func (n *Node) openElsewhereRefusal(id string, excludePids ...int) error {
+	pid, where, ok := n.claudeOpenElsewhereExcept(id, excludePids...)
 	if !ok {
 		return nil
 	}

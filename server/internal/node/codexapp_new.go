@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"cmp"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -17,11 +16,12 @@ import (
 	"sync"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/agentexec/codex/codexdesktop"
-	"github.com/nwverse/persona/server/internal/agentexec/codex/codexstart"
 	"github.com/nwverse/persona/server/internal/assistantskills"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdesktop"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
+	localws "github.com/nwverse/persona/server/internal/node/taskworkspace/local"
 	"github.com/nwverse/persona/server/internal/proto"
-	localws "github.com/nwverse/persona/server/internal/taskworkspace/local"
 )
 
 // A new chat in the Codex App, started from the phone (docs/integrations/codex.md "New chats in the Codex App", #5726). The
@@ -92,7 +92,7 @@ var (
 // Find the chat creation CLI without running shell startup files.
 func codexAppCLIOnDisk() string {
 	if runtime.GOOS == "windows" {
-		if p := bundledCodexAppCLI(); p != "" {
+		if p := codexstart.BundledAppCLI(); p != "" {
 			return p
 		}
 	}
@@ -220,26 +220,27 @@ func (n *Node) newCodexAppChat(ctx context.Context, p runtimeStartParams, nameHi
 	}
 	s := &proto.Session{SessionID: n.codexPublicID(home, thread), Cwd: dir, Title: title, Agent: "codex",
 		Launcher: codexAppLauncher, Status: proto.StatusIdle, StartedByPersona: true, UpdatedAt: time.Now().UTC()}
-	initial := sessionState{Launcher: codexAppLauncher, Cwd: dir, StartedAt: s.UpdatedAt}
+	pendingModel, pendingEffort := "", ""
+	var seedRetryValue *bool
 	if !winQueue || err != nil {
-		initial.DesktopPendingModel, initial.DesktopPendingEffort = model, effort
-		initial.DesktopSeedRetry = seedRetry
+		pendingModel, pendingEffort = model, effort
+		seedRetryValue = seedRetry
 	}
-	n.state.put(s.SessionID, initial)
+	n.state.recordCodexAppStart(s.SessionID, dir, s.UpdatedAt, pendingModel, pendingEffort, seedRetryValue)
 	if backend != nil {
 		if receiptErr := backend.RecordLaunchSession(s.SessionID); receiptErr != nil {
 			return nil, receiptErr
 		}
 	}
 	if err != nil {
-		return s, desktopCreatedError(s, err, false)
+		return s, sessionexec.DesktopCreatedError(s, err, false)
 	}
 	log.Printf("new Codex App chat %s in %s", thread, dir)
 	publicID := n.codexPublicID(home, thread)
 	src := codexSource{home: home, thread: thread, path: rolloutPath(home, thread)}
 	if err := n.finishCreatedCodexAppSettings(ctx, publicID, src); err != nil {
 		log.Printf("new Codex App chat %s: initial settings (%q, %q) did not take: %v", thread, model, effort, err)
-		return s, desktopCreatedError(s, err, false)
+		return s, sessionexec.DesktopCreatedError(s, err, false)
 	}
 	s.Model, s.Effort = model, effort
 	if pick := n.codexAppPickOf(publicID); pick != nil {
@@ -247,7 +248,7 @@ func (n *Node) newCodexAppChat(ctx context.Context, p runtimeStartParams, nameHi
 	}
 	if err := n.sendCodexDesktop(ctx, src, p.Prompt, nil); err != nil {
 		log.Printf("new Codex App chat %s: the first message did not go in: %v", thread, err)
-		return s, desktopCreatedError(s, err, true)
+		return s, sessionexec.DesktopCreatedError(s, err, true)
 	}
 	n.notifyCodex()
 	s.Status = proto.StatusWorking
@@ -311,7 +312,7 @@ func (n *Node) finishCreatedCodexAppSettings(ctx context.Context, id string, src
 				return err
 			}
 			// An acknowledged update must never be repeated for a delayed readback.
-			n.recordCodexSeed(id, model, effort, false)
+			n.state.noteDesktopSeed(id, model, effort, false)
 			if err := verifyCodexSeedSettings(ctx, src.home, src.thread, model, effort); err != nil {
 				return err
 			}
@@ -319,22 +320,8 @@ func (n *Node) finishCreatedCodexAppSettings(ctx context.Context, id string, src
 	} else if err := n.setCodexDesktopSettings(ctx, id, src, model, effort); err != nil {
 		return err
 	}
-	n.recordCodexSeed(id, model, effort, true)
+	n.state.noteDesktopSeed(id, model, effort, true)
 	return nil
-}
-
-func (n *Node) recordCodexSeed(id, model, effort string, confirmed bool) {
-	n.state.update(id, func(cur *sessionState) bool {
-		if cur.DesktopPendingModel != model || cur.DesktopPendingEffort != effort {
-			return false
-		}
-		cur.DesktopSeedRetry = new(false)
-		if confirmed {
-			cur.DesktopSeedRetry = nil
-			cur.DesktopPendingModel, cur.DesktopPendingEffort = "", ""
-		}
-		return true
-	})
 }
 
 // codexAppStartDir is where a new chat of the App runs: dir as for the desktop app's (desktopStartDir: there, or a new
@@ -346,10 +333,6 @@ func (n *Node) codexAppStartDir(dir, first string) (string, error) {
 	}
 	return codexstart.NewChatHomeDir(n.home, first)
 }
-
-// codexAppSlug is a folder name from a line of text, as the App names one: its ASCII words, lower case, joined by "-",
-// whole words up to 40 characters; "chat" when it has none.
-func codexAppSlug(title string) string { return codexstart.Slug(title) }
 
 // startCodexAppChat runs `codex app-server` (stdio, JSON lines) in dir for home, starts a thread there and names it
 // title, which writes it, then ends the app-server. It never starts a turn.
@@ -383,14 +366,14 @@ func seedCodexAppWithSettings(ctx context.Context, cli, home, dir, title, projec
 			return err
 		}
 		params := map[string]any{"cwd": dir}
-		projects, err := listCodexDesktopProjects(call)
+		projects, err := codexdesktop.ListProjects(codexdesktop.ProjectCall(call))
 		if err != nil {
 			var rpcErr *codexAppServerError
 			if projectID != "" || !errors.As(err, &rpcErr) || rpcErr.Code != -32601 {
 				return err
 			}
 		} else {
-			project, err := selectCodexDesktopProject(projects, dir, projectID)
+			project, err := codexdesktop.SelectProject(projects, dir, projectID, realPath)
 			if err != nil {
 				return err
 			}
@@ -437,7 +420,7 @@ func startCodexStdio(ctx context.Context, cli, home, dir string) (*codexStdio, e
 func startCodexStdioWithEnv(ctx context.Context, cli, home, dir string, extraEnv []string) (*codexStdio, error) {
 	ctx, cancel := context.WithTimeout(ctx, codexAppSeedWait)
 	seedEnv := codexstart.ComposeSeedEnv(desktopSeedEnv(os.Environ()), extraEnv, home)
-	program, env, err := codexStartProgram(cli, true, seedEnv)
+	program, env, err := codexstart.StartProgram(cli, true, seedEnv)
 	if err != nil {
 		cancel()
 		return nil, err
@@ -509,26 +492,13 @@ func (s *codexStdio) call(ctx context.Context, method string, params, into any) 
 	stop := context.AfterFunc(ctx, s.cancel)
 	defer stop()
 	s.next++
-	id := s.next
-	b, err := json.Marshal(map[string]any{"id": id, "method": method, "params": params})
+	reply, matched, err := codexstart.Request(s.in, s.lines, s.next, method, params, into)
 	if err != nil {
 		return err
 	}
-	if _, err := s.in.Write(append(b, '\n')); err != nil {
-		return err
-	}
-	for s.lines.Scan() {
-		reply, ok := codexstart.ParseReply(s.lines.Bytes(), id)
-		if !ok {
-			continue
-		}
+	if matched {
 		if reply.IsError() {
 			return &codexAppServerError{Method: method, Code: reply.Code(), Message: reply.Message()}
-		}
-		if into != nil {
-			if err := reply.DecodeResult(into); err != nil {
-				return fmt.Errorf("%s: invalid response: %w", method, err)
-			}
 		}
 		return nil
 	}

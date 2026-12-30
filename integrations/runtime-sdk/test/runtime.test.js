@@ -116,7 +116,7 @@ test('hello names the runtime and declares only the caps whose driver methods ex
   assert.equal(n.hello.name, 'Toy')
   assert.equal(n.hello.agent, 'claude')
   assert.deepEqual(n.hello.caps, { start: false, send: true, interrupt: false, rename: false, close: false, assistant: false,
-    queue_edit: false, queue_send_now: false })
+    queue_edit: false, queue_send_now: false, check_idle: true })
   assert.equal(n.hello.launcher, undefined, 'no launcher without start')
   await until('list', () => n.last('runtime.sessions'))
   await n.peer.call('session.send', { session_id: 's1', text: 'x' })
@@ -225,6 +225,24 @@ test('assistant worker PID snapshots report updates and replay only live workers
   assert.deepEqual(node.last('runtime.assistant_pids'), { pids: { s2: 220 } })
   rt.assistantPid('s2', 0)
   await until('empty snapshot', () => Object.keys(node.last('runtime.assistant_pids').pids).length === 0)
+})
+
+test('assistantPid reports write_sandboxed and write_profiles snapshot when assistantWriteBoundary is enabled', async (t) => {
+  const node = await startFakeNode(t, { features: ['assistant_pids'] })
+  const rt = createRuntime(minimal({ start: async () => ({}), send: async () => {} }), { runtime: 'toy', assistant: true, assistantEnvironment: true, assistantWriteBoundary: true, socketPath: node.path, refreshMs: 0 })
+  t.after(() => rt.stop())
+  await rt.start()
+  rt.assistantPid('s1', 110, { writeSandboxed: true, writeProfile: 'prof-1' })
+  await until('sandboxed worker', () => node.last('runtime.assistant_pids')?.write_profiles?.s1 === 'prof-1')
+  assert.deepEqual(node.last('runtime.assistant_pids'), { pids: { s1: 110 }, write_sandboxed: { s1: true }, write_profiles: { s1: 'prof-1' } })
+  rt.assistantPid('s1', 110, { writeSandboxed: true, writeProfile: 'prof-2' })
+  await until('updated profile', () => node.last('runtime.assistant_pids')?.write_profiles?.s1 === 'prof-2')
+  assert.deepEqual(node.last('runtime.assistant_pids'), { pids: { s1: 110 }, write_sandboxed: { s1: true }, write_profiles: { s1: 'prof-2' } })
+  rt.assistantPid('s1', 110, { writeSandboxed: false })
+  await until('unsandboxed clears', () => node.last('runtime.assistant_pids')?.write_sandboxed?.s1 === undefined && node.last('runtime.assistant_pids')?.write_profiles?.s1 === undefined)
+  rt.assistantPid('s1', 0)
+  await until('exit clears both', () => Object.keys(node.last('runtime.assistant_pids').pids).length === 0)
+  assert.deepEqual(node.last('runtime.assistant_pids'), { pids: {}, write_sandboxed: {}, write_profiles: {} })
 })
 
 test('the last assistant worker exiting while the hub is down replays an empty snapshot when it returns', async (t) => {
@@ -850,6 +868,40 @@ for (const loss of ['hub', 'node']) {
   })
 }
 
+// The node may have no card up when a request is cancelled: it still checks the call, or the owner has answered the
+// first of its two cards. The notice that takes a card down then finds none, so the request itself has to end.
+for (const [gap, firstCard] of [['before its first card is up', false], ['between its two cards', true]]) {
+  test(`an ask aborted ${gap} puts no card up afterwards`, async (t) => {
+    const n = await startFakeNode(t)
+    const rt = createRuntime(minimal(), { runtime: 'toy-cancel-gap', socketPath: n.path, retryMs: 20, pushDelayMs: 5 })
+    t.after(() => rt.stop())
+    rt.start()
+    await n.ready
+    await until('listed', () => n.last('runtime.sessions'))
+    const cards = [] // that went up, in order
+    const inGap = Promise.withResolvers()
+    const goOn = Promise.withResolvers()
+    const ended = Promise.withResolvers()
+    n.resolve = async (ix, signal) => {
+      if (firstCard) cards.push('first') // answered at once
+      inGap.resolve()
+      await goOn.promise
+      if (!signal.aborted) cards.push('late')
+      ended.resolve()
+      return { dismiss: true }
+    }
+    const ac = new AbortController()
+    const asking = rt.ask({ id: 'cancel-in-gap', kind: 'permission', session_id: 's1', tool_name: 'Bash' }, { signal: ac.signal })
+    await inGap.promise
+    ac.abort(new Error('turn stopped'))
+    await assert.rejects(asking, /turn stopped/)
+    await until('the notice for nodes that go by it alone', () => n.last('interaction.cancel')?.id === 'cancel-in-gap')
+    goOn.resolve()
+    await ended.promise
+    assert.deepEqual(cards, firstCard ? ['first'] : [])
+  })
+}
+
 test('an aborted ask retains its cancel when the peer has just closed', async (t) => {
   const n = await startFakeNode(t)
   const rt = createRuntime(minimal(), { runtime: 'toy-cancel-closing', socketPath: n.path, retryMs: 200, pushDelayMs: 5, resumeWaitMs: 5000 })
@@ -975,6 +1027,45 @@ test('live text is throttled to the latest whole text, and ends empty', async (t
   assert.ok(!n.all('session.delta').some((d) => d.text.startsWith('ignored')), 'unwatched sessions get no deltas')
   rt.streamEnd('s1')
   await until('end', () => n.last('session.delta')?.text === '')
+})
+
+test('a hub switch restores the live preview once across repeated watches', async (t) => {
+  const n = await startFakeNode(t)
+  const rt = createRuntime(minimal(), { runtime: 'toy', socketPath: n.path })
+  t.after(() => rt.stop())
+  rt.start()
+  await n.ready
+  const session = { session_id: 's1' }
+  await n.peer.call('session.watch', session)
+  rt.stream('s1', 'Checking')
+  await until('first preview', () => n.last('session.delta')?.text === 'Checking')
+
+  n.peer.notify('runtime.hub', { connected: false })
+  n.peer.notify('runtime.hub', { connected: true })
+  await n.peer.call('session.watch', session)
+  assert.deepEqual(n.all('session.delta').map(d => d.text), ['Checking', 'Checking'])
+  await n.peer.call('session.watch', session)
+  assert.equal(n.all('session.delta').length, 2)
+})
+
+test('a replacement node gets the active stream once, even before another token', async (t) => {
+  const n = await startFakeNode(t)
+  const rt = createRuntime(minimal({ close: async () => {} }), { runtime: 'toy', socketPath: n.path, retryMs: 20 })
+  t.after(() => rt.stop())
+  rt.start()
+  await n.ready
+  const session = { session_id: 's1' }
+  await n.peer.call('session.watch', session)
+  rt.stream('s1', 'first')
+  await until('first snapshot', () => n.last('session.delta')?.text === 'first')
+  n.peer.close(new Error('node restarting'))
+  await until('runtime reconnects', () => n.hellos === 2)
+  rt.stream('s1', 'first part')
+  await n.peer.call('session.watch', { ...session, transcript: true })
+  await n.peer.call('session.watch', session)
+  await n.peer.call('session.close', session)
+  await n.peer.call('session.watch', session)
+  assert.deepEqual(n.all('session.delta').map(d => d.text), ['first', 'first part', 'first part', ''])
 })
 
 test('a stream ending after unwatch clears the published text and cancels its pending batch', async (t) => {
@@ -1323,6 +1414,55 @@ test('an in-doubt send expires after ten minutes', async (t) => {
   assert.equal(calls, 2, 'an expired in-doubt outcome no longer blocks a resend')
 })
 
+test('send dedup TTL starts at settlement for slow sends (success and in-doubt)', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'] })
+  const n = await startFakeNode(t)
+  const calls = { ok: 0, unknown: 0 }
+  const rt = createRuntime({ ...minimal(), send: async ({ client_msg_id: id }) => {
+    if (id === 'm-slow-ok') {
+      calls.ok++
+      if (calls.ok === 1) {
+        await new Promise((resolve) => setImmediate(resolve))
+        t.mock.timers.tick(12 * 60 * 1000)
+        return { queued: false }
+      }
+      return { queued: true }
+    }
+    if (id === 'm-slow-unknown') {
+      calls.unknown++
+      if (calls.unknown === 1) {
+        await new Promise((resolve) => setImmediate(resolve))
+        t.mock.timers.tick(12 * 60 * 1000)
+        throw new RpcError('send outcome is unknown', 'send_failed', { delivered: 'unknown' })
+      }
+      return { queued: true }
+    }
+  } }, { runtime: 'toy', socketPath: n.path, retryMs: 20, pushDelayMs: 5 })
+  t.after(() => rt.stop())
+  await rt.start()
+  await n.ready
+
+  const okParams = { session_id: 's1', text: 'slow-ok', client_msg_id: 'm-slow-ok' }
+  assert.deepEqual(await n.peer.call('session.send', okParams), { ok: true })
+  // Immediately after settlement (5m < 10m post-settlement TTL), retry must deduplicate.
+  t.mock.timers.tick(5 * 60 * 1000)
+  assert.deepEqual(await n.peer.call('session.send', okParams), { ok: true })
+  assert.equal(calls.ok, 1, 'slow send retry within post-settlement TTL must not re-execute')
+  // Past 10m after settlement, retry expires and executes again.
+  t.mock.timers.tick(5 * 60 * 1000 + 1)
+  assert.deepEqual(await n.peer.call('session.send', okParams), { ok: true, queued: true })
+  assert.equal(calls.ok, 2)
+
+  const unknownParams = { session_id: 's1', text: 'slow-unknown', client_msg_id: 'm-slow-unknown' }
+  await assert.rejects(n.peer.call('session.send', unknownParams), (err) => err.data?.delivered === 'unknown')
+  t.mock.timers.tick(5 * 60 * 1000)
+  await assert.rejects(n.peer.call('session.send', unknownParams), (err) => err.data?.delivered === 'unknown')
+  assert.equal(calls.unknown, 1, 'slow in-doubt retry within post-settlement TTL must stay cached')
+  t.mock.timers.tick(5 * 60 * 1000 + 1)
+  assert.deepEqual(await n.peer.call('session.send', unknownParams), { ok: true, queued: true })
+  assert.equal(calls.unknown, 2)
+})
+
 test('recent: pinned and phone-touched sessions always, the rest by age up to the limit, newest first', async (t) => {
   const n = await startFakeNode(t)
   const rt = createRuntime(minimal({ send: async () => {} }), { runtime: 'toy', socketPath: n.path, retryMs: 20, pushDelayMs: 5 })
@@ -1445,6 +1585,24 @@ test('session.modes forwards optional settled permission_mode returned by the dr
   await n.ready
   assert.deepEqual(await n.peer.call('session.modes', { session_id: 's1', permission_mode: 'auto' }), { ok: true, permission_mode: 'bypassPermissions' })
   assert.deepEqual(await n.peer.call('session.modes', { session_id: 's1', permission_mode: 'plan' }), { ok: true })
+})
+
+test('session.modes forwards what the driver says of a queued model change, and nothing else (#38181)', async (t) => {
+  const n = await startFakeNode(t)
+  const replies = {
+    a: { queued: true, extra: 'x' },
+    b: { cancelled: true, permission_mode: 'plan' },
+    c: { applied: true },
+    d: { queued: 'yes', applied: 'now' },
+  }
+  const rt = createRuntime(minimal({ modes: async (p) => replies[p.model] }), { runtime: 'agy', socketPath: n.path, retryMs: 20 })
+  t.after(() => rt.stop())
+  rt.start()
+  await n.ready
+  assert.deepEqual(await n.peer.call('session.modes', { session_id: 's1', model: 'a' }), { ok: true, queued: true })
+  assert.deepEqual(await n.peer.call('session.modes', { session_id: 's1', model: 'b' }), { ok: true, permission_mode: 'plan', cancelled: true })
+  assert.deepEqual(await n.peer.call('session.modes', { session_id: 's1', model: 'c' }), { ok: true, applied: true })
+  assert.deepEqual(await n.peer.call('session.modes', { session_id: 's1', model: 'd' }), { ok: true })
 })
 
 test('archive: caps.archive only with both ways, calls reach the driver, one way alone is not offered', async (t) => {
@@ -1772,12 +1930,13 @@ test('supervision_policy and assistant_environment are explicit assistant-only c
   const full = await startFakeNode(t)
   const capable = createRuntime(
     minimal({ start: async () => ({ session: { session_id: 's1', status: 'idle' } }), send: async () => {} }),
-    { runtime: 'agy-like', socketPath: full.path, retryMs: 20, assistant: true, supervisionPolicy: true, assistantEnvironment: true },
+    { runtime: 'agy-like', socketPath: full.path, retryMs: 20, assistant: true, supervisionPolicy: true, standingMemory: true, assistantEnvironment: true },
   )
   t.after(() => capable.stop())
   capable.start()
   await full.ready
   assert.equal(full.hello.caps.assistant, true)
+  assert.equal(full.hello.caps.standing_memory, true)
   assert.equal(full.hello.caps.supervision_policy, true)
   assert.equal(full.hello.caps.assistant_environment, true)
 
@@ -1790,32 +1949,50 @@ test('supervision_policy and assistant_environment are explicit assistant-only c
   plainAsst.start()
   await legacy.ready
   assert.equal(legacy.hello.caps.assistant, true)
+  assert.equal(legacy.hello.caps.standing_memory, undefined)
   assert.equal(legacy.hello.caps.supervision_policy, undefined, 'absent unless explicitly opted in')
   assert.equal(legacy.hello.caps.assistant_environment, undefined, 'environment is absent unless explicitly opted in')
 
   const noAsst = await startFakeNode(t)
   const nonAsst = createRuntime(
     minimal({ start: async () => ({ session: { session_id: 's1', status: 'idle' } }), send: async () => {} }),
-    { runtime: 'plain', socketPath: noAsst.path, retryMs: 20, assistant: false, supervisionPolicy: true, assistantEnvironment: true },
+    { runtime: 'plain', socketPath: noAsst.path, retryMs: 20, assistant: false, supervisionPolicy: true, standingMemory: true, assistantEnvironment: true },
   )
   t.after(() => nonAsst.stop())
   nonAsst.start()
   await noAsst.ready
   assert.equal(noAsst.hello.caps.assistant, false)
+  assert.equal(noAsst.hello.caps.standing_memory, undefined)
   assert.equal(noAsst.hello.caps.supervision_policy, undefined, 'never advertised without assistant')
   assert.equal(noAsst.hello.caps.assistant_environment, undefined)
 
   const noSend = await startFakeNode(t)
   const incomplete = createRuntime(
     minimal({ start: async () => ({ session: { session_id: 's1', status: 'idle' } }) }),
-    { runtime: 'half-asst', socketPath: noSend.path, retryMs: 20, assistant: true, supervisionPolicy: true, assistantEnvironment: true },
+    { runtime: 'half-asst', socketPath: noSend.path, retryMs: 20, assistant: true, supervisionPolicy: true, standingMemory: true, assistantEnvironment: true },
   )
   t.after(() => incomplete.stop())
   incomplete.start()
   await noSend.ready
   assert.equal(noSend.hello.caps.assistant, false)
+  assert.equal(noSend.hello.caps.standing_memory, undefined)
   assert.equal(noSend.hello.caps.supervision_policy, undefined, 'never advertised when start/send are incomplete')
   assert.equal(noSend.hello.caps.assistant_environment, undefined)
+})
+
+test('opening_record is advertised only beside supervision_policy', async (t) => {
+  const hello = async (options) => {
+    const node = await startFakeNode(t)
+    const rt = createRuntime(minimal({ start: async () => ({ session: { session_id: 's1', status: 'idle' } }), send: async () => {} }),
+      { runtime: 'opening', socketPath: node.path, retryMs: 20, ...options })
+    t.after(() => rt.stop())
+    rt.start()
+    await node.ready
+    return node.hello.caps
+  }
+  assert.equal((await hello({ assistant: true, supervisionPolicy: true, openingRecord: true })).opening_record, true)
+  assert.equal((await hello({ assistant: true, supervisionPolicy: true })).opening_record, undefined, 'absent unless opted in')
+  assert.equal((await hello({ assistant: true, openingRecord: true })).opening_record, undefined, 'never without a policy channel')
 })
 
 test('session.send passes on context_reset, queued and the timing marks, and nothing else the driver returns', async (t) => {
@@ -2236,6 +2413,40 @@ test('hello advertises guest_isolation only with assistant and attestGuest calls
   await noAsst.start()
   await noAsstNode.ready
   assert.equal(noAsstNode.hello.caps.guest_isolation, undefined)
+})
+
+test('what goes in front of a program is known once the node has answered hello, or not at all', { timeout: 30_000 }, async (t) => {
+  const n = await startFakeNode(t, { features: ['visitor_run'] }), asked = []
+  n.visitorRun = (id) => { asked.push(id); return ['front', id] }
+  const rt = createRuntime(minimal(), { runtime: 'toy', socketPath: n.path, retryMs: 20, refreshMs: 0 })
+  t.after(() => rt.stop())
+  const again = async () => {
+    const hello = Promise.withResolvers(), { hellos } = n
+    n.holdHello = hello.promise
+    for (const p of n.peers) p.close()
+    await until('its hello', () => n.hellos > hellos)
+    return hello
+  }
+  const refused = { code: 'closed', data: { delivered: 'none' } }
+  await assert.rejects(rt.visitorRun('s1'), refused)
+  await rt.start()
+  await n.ready
+  const held = await again(), front = rt.visitorRun('s1')
+  assert.deepEqual(await rt.visitorRun(undefined), [])
+  assert.deepEqual(asked, [])
+  held.resolve()
+  assert.deepEqual(await front, ['front', 's1'])
+
+  const gone = await again(), lost = assert.rejects(rt.visitorRun('s2'), refused)
+  for (const p of n.peers) p.close()
+  await lost
+  gone.resolve()
+
+  await again() // never answered
+  const since = Date.now()
+  await assert.rejects(rt.visitorRun('s3'), refused)
+  assert.ok(Date.now() - since < 15_000)
+  assert.deepEqual(asked, ['s1'])
 })
 
 test('append reports whether items were accepted and unwatched append does not postpone urgent session pushes', async (t) => {
@@ -2766,3 +2977,165 @@ test('session.archive_guarded rejects without fallback and sendGuard fences sync
   assert.equal(sendCalls, 0, 'invalidated sendGuard during syncProfile must cancel before driver.send')
   rt2.stop()
 })
+
+test('launchers.check passes RPC cancellation to the opted-in driver', { timeout: 5000 }, async t => {
+  const n = await startFakeNode(t)
+  const entered = Promise.withResolvers()
+  const rt = createRuntime(minimal({
+    check(params, signal) {
+      entered.resolve({ params, signal })
+      return new Promise(resolve => signal.addEventListener('abort', () => resolve({ ok: false }), { once: true }))
+    },
+  }), { runtime: 'toy', socketPath: n.path })
+  t.after(() => rt.stop())
+  rt.start()
+  await n.ready
+  assert.equal(n.hello.caps.check, true)
+  const ac = new AbortController()
+  const request = n.peer.call('launchers.check', { launcher: 'toy' }, { signal: ac.signal, cancel: true })
+  const { params, signal } = await entered.promise
+  assert.deepEqual(params, { launcher: 'toy' })
+  ac.abort()
+  await assert.rejects(request)
+  await until('driver check cancelled', () => signal.aborted)
+})
+
+test('an idle probe reads the driver again and checks native activity even when the visible list is empty', async t => {
+  const n = await startFakeNode(t)
+  let rows = [{ session_id: 's', status: 'idle' }]
+  let busy = false
+  const rt = createRuntime(minimal({ listSessions: async () => rows, checkIdle: () => !busy }),
+    { runtime: 'toy', name: 'Toy', agent: 'claude', socketPath: n.path, retryMs: 20 })
+  t.after(() => rt.stop())
+  rt.start()
+  await n.ready
+  await until('list', () => n.last('runtime.sessions'))
+  const check = () => n.peer.call('runtime.check_idle', {})
+  assert.deepEqual(await check(), { idle: true })
+  for (const patch of [{ status: 'working' }, { status: 'unknown' }, { status: undefined }, { state: 'unknown' },
+    { compaction: {} }, { compaction: { state: 'future' } }, { compaction: null },
+    { state: null }, { state: false }, { queued: {} }, { subagents: [null] }, { workflows: [null] },
+    { workflows: [{ status: 'stalled' }] }, { workflows: [{ status: 'failed', phase_stats: [{ running: 1 }] }] },
+    { workflows: [{ status: 'completed', agents: [{ status: 'running' }] }] },
+    { background_working: true }, { background_waiting: true }, { pending_switch: {} }, { compaction: { state: 'running' } },
+    { workflows: [{ running: true, status: 'completed' }] }, { workflows: [{ status: 'running' }] },
+    { workflows: [{ status: 'completed', agents_running: 1 }] }, { workflows: [{ status: 'future' }] },
+    { pending_interactions: 1 }, { queued: ['queued'] }, { background: [{}] }, { subagents: [{ running: true }] }]) {
+    rows = [{ session_id: 's', status: 'idle', ...patch }]
+    assert.deepEqual(await check(), { idle: false })
+  }
+  rows = [{ session_id: 's', status: 'interrupted', state: '', workflows: [{ status: 'completed', agents: [{ status: 'done' }] }] }]
+  assert.deepEqual(await check(), { idle: true })
+  for (const state of ['done', 'failed']) {
+    rows[0].compaction = { state }
+    assert.deepEqual(await check(), { idle: true })
+  }
+  rows[0].workflows[0].running = true
+  assert.deepEqual(await check(), { idle: false })
+  rows = null
+  assert.deepEqual(await check(), { idle: false })
+  rows = []
+  busy = true
+  assert.deepEqual(await check(), { idle: false })
+  busy = false
+  assert.deepEqual(await check(), { idle: true })
+})
+
+test('an observed working turn needs fresh native confirmation and cannot hide other work', async t => {
+  const n = await startFakeNode(t)
+  const observed = { session_id: 'external', status: 'working', capabilities: { independent_turn: true } }
+  let rows = [observed]
+  let native = true
+  const driver = minimal({ listSessions: async () => rows, checkIdle: snapshot => native && snapshot === rows })
+  const rt = createRuntime(driver, { runtime: 'observer', name: 'Observer', agent: 'claude', socketPath: n.path })
+  t.after(() => rt.stop())
+  rt.start()
+  await n.ready
+  const idle = async () => (await n.peer.call('runtime.check_idle', {})).idle
+  assert.equal(await idle(), true)
+  native = false
+  assert.equal(await idle(), false)
+  native = true
+  for (const patch of [{ started_by_persona: true }, { assistant: true }, { pending_interactions: 1 },
+    { starting: true }, { queued: ['next'] }, { background_working: true }, { capabilities: {} }]) {
+    rows = [{ ...observed, ...patch }]
+    assert.equal(await idle(), false)
+  }
+  rows = [observed, { session_id: 'another', status: 'working' }]
+  assert.equal(await idle(), false)
+  rows = [observed]
+  delete driver.checkIdle
+  assert.equal(await idle(), false)
+})
+
+test('the processes sessions run in are told when they change, and again to a node that comes back', async (t) => {
+  const n = await startFakeNode(t)
+  const rt = createRuntime({ listSessions: () => [] }, { runtime: 'fake', socketPath: n.path, retryMs: 20, pushDelayMs: 5, refreshMs: 0 })
+  t.after(() => rt.stop())
+  rt.sessionPid('early', 5000)
+  rt.start()
+  await n.ready
+  await until('runtime ready', () => rt.ready)
+  await until('told on connecting', () => n.last('runtime.session_pids')?.pids?.early === 5000)
+  rt.sessionPid('late', 5001)
+  rt.sessionPid('early', 0)
+  await until('told as they change', () => JSON.stringify(n.last('runtime.session_pids')?.pids) === '{"late":5001}')
+  const hellos = n.hellos
+  n.peer.close(new Error('drop for reconnect'))
+  await until('told again', () => n.hellos > hellos && n.last('runtime.session_pids')?.pids?.late === 5001)
+  await rt.stop()
+  n.events.length = 0
+  rt.start()
+  await until('ready after a stop', () => rt.ready)
+  assert.equal(n.last('runtime.session_pids'), undefined, 'none run after a stop')
+})
+
+for (const retryMs of [undefined, 750]) {
+  test(`local socket replacement after a hello respects ${retryMs ?? 'bounded fast'} retry`,
+    { skip: process.platform === 'win32', timeout: 5000 }, async t => {
+      const node = await startFakeNode(t)
+      const hello = Promise.withResolvers()
+      const closed = Promise.withResolvers()
+      let socket, attempts = 0, now = 0
+      t.mock.method(performance, 'now', () => now)
+      t.mock.timers.enable({ apis: ['setTimeout'] })
+      const rt = createRuntime(minimal(), {
+        runtime: 'toy', socketPath: node.path, retryMs, refreshMs: 0, onHello: hello.resolve,
+        log(line) { if (line.includes('node connection closed')) closed.resolve() },
+        connect(path) {
+          attempts++
+          if (attempts === 1) return (socket = createConnection(path))
+          if (attempts === 2) throw Object.assign(new Error('replacing socket'), { code: 'ENOENT' })
+          const refused = new EventEmitter()
+          queueMicrotask(() => {
+            refused.emit('error', Object.assign(new Error('not listening'), { code: 'ECONNREFUSED' }))
+            refused.emit('close')
+          })
+          return refused
+        },
+      })
+      t.after(() => rt.stop())
+      await rt.start()
+      await hello.promise
+      socket.destroy()
+      await closed.promise
+      const step = retryMs ?? 100
+      for (let n = 1; n <= 3; n++) {
+        now += step
+        t.mock.timers.tick(step - 1)
+        assert.equal(attempts, n)
+        t.mock.timers.tick(1)
+        await Promise.resolve()
+        assert.equal(attempts, n + 1)
+      }
+      now += 5000
+      t.mock.timers.tick(step)
+      await Promise.resolve()
+      assert.equal(attempts, 5)
+      t.mock.timers.tick(step - 1)
+      assert.equal(attempts, 5, 'ordinary backoff resumes')
+      await rt.stop()
+      t.mock.timers.tick(10_000)
+      assert.equal(attempts, 5, 'stop cancels reconnect')
+    })
+}

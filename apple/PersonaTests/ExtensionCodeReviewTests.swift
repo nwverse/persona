@@ -2,6 +2,7 @@ import Foundation
 import Testing
 @testable import Persona
 import PersonaWire
+import PersonaExtensionWire
 
 /// UI version 5's code review on Apple (docs/extensions/extensions.md "UI version 5: code review", #3136, #827): the
 /// words that changed, whitespace ignored, generated and big files folded at first, viewed marks (the extension's,
@@ -11,7 +12,7 @@ import PersonaWire
 struct ExtensionCodeReviewTests {
     private static let snapshot = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
         .deletingLastPathComponent().appending(path: "schema/extension/examples/showcase/code-review-v5.json")
-    private static let path = "/api/v1/plugins/forge/-/ui/review"
+    private static let path = "/api/v1/extensions/forge/-/ui/review"
 
     private static func view() throws -> ExtensionView {
         try JSONDecoder().decode(ExtensionView.self, from: Data(contentsOf: snapshot))

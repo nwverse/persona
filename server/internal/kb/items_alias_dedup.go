@@ -8,6 +8,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -25,6 +26,12 @@ const itemAliasReconcileInterval = 6 * time.Hour
 
 const itemAliasLookupTTL = 5 * time.Minute
 
+const (
+	defaultItemAliasCacheBytes = int64(4 << 20)
+	itemAliasCacheEnvBytes     = "KB_ITEM_ALIAS_CACHE_BYTES"
+	itemAliasEntryFixedBytes   = int64(96)
+)
+
 // itemAliasIndex maps every name of a stored canonical item to its ID. An empty target means that name is
 // ambiguous (several canonical records); callers then do not suppress a legacy write. Snapshots are built outside
 // every index and store lock and published atomically: invalidation never waits for a scan and a scan never blocks
@@ -32,12 +39,68 @@ const itemAliasLookupTTL = 5 * time.Minute
 type itemAliasIndex struct {
 	generation [3]atomic.Uint64
 	snapshot   [3]atomic.Pointer[itemAliasSnapshot]
+	// mu serializes publication and invalidation so the three kinds share one byte budget. maxBytes is read under
+	// it and configured before use; zero uses defaultItemAliasCacheBytes.
+	mu       sync.Mutex
+	maxBytes int64
 }
 
 type itemAliasSnapshot struct {
 	at         time.Time
 	generation uint64
 	names      map[string]string
+	bytes      int64
+}
+
+func (a *itemAliasIndex) configureFromEnv() {
+	a.mu.Lock()
+	a.maxBytes = itemMetaEnvLimit(itemAliasCacheEnvBytes, defaultItemAliasCacheBytes)
+	a.mu.Unlock()
+}
+
+func itemAliasNamesBytes(names map[string]string) int64 {
+	n := int64(0)
+	for name, target := range names {
+		n += itemAliasEntryFixedBytes + int64(len(name)+len(target))
+	}
+	return n
+}
+
+// publish retains names only while all three kinds' snapshots fit their shared byte budget. An oversized or stale
+// result is still returned to the current caller but is not kept, so a large corpus cannot pin it in memory.
+func (a *itemAliasIndex) publish(kind int, generation uint64, names map[string]string) {
+	size := itemAliasNamesBytes(names)
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.generation[kind].Load() != generation {
+		return
+	}
+	limit := a.maxBytes
+	if limit <= 0 {
+		limit = defaultItemAliasCacheBytes
+	}
+	now := time.Now()
+	var total int64
+	for i := range a.snapshot {
+		if i == kind {
+			continue
+		}
+		snap := a.snapshot[i].Load()
+		if snap == nil {
+			continue
+		}
+		if now.Sub(snap.at) >= itemAliasLookupTTL {
+			// Invalidation and publication share a.mu, so clearing under it cannot race a newer build's publish.
+			a.snapshot[i].Store(nil)
+			continue
+		}
+		total += snap.bytes
+	}
+	if total+size > limit {
+		a.snapshot[kind].Store(nil)
+		return
+	}
+	a.snapshot[kind].Store(&itemAliasSnapshot{at: time.Now(), generation: generation, names: names, bytes: size})
 }
 
 func itemAliasKindIndex(kind string) int {
@@ -58,8 +121,10 @@ func (s *Store) invalidateItemAliases(kind string) {
 		return
 	}
 	if i := itemAliasKindIndex(kind); i >= 0 {
+		s.itemAliases.mu.Lock()
 		s.itemAliases.generation[i].Add(1)
 		s.itemAliases.snapshot[i].Store(nil)
+		s.itemAliases.mu.Unlock()
 	}
 }
 
@@ -89,8 +154,7 @@ func (s *Store) canonicalAliasTargets(kind string) map[string]string {
 		}
 	}
 	if s.itemAliases.generation[i].Load() == generation {
-		// A canonical write invalidated this kind while the scan was running; do not publish its stale snapshot.
-		s.itemAliases.snapshot[i].Store(&itemAliasSnapshot{at: time.Now(), generation: generation, names: idx})
+		s.itemAliases.publish(i, generation, idx)
 	}
 	return idx
 }
@@ -182,6 +246,16 @@ func preferCanonicalSurvivor(a, b *Item) bool {
 
 func differentNonEmpty(a, b string) bool { return a != "" && b != "" && a != b }
 
+// extraHollowAliases returns the lookup names from src that dst must retain in Aliases so
+// removing src never loses an ID, alias, or distinct URL link token.
+func extraHollowAliases(dst, src *Item) []string {
+	add := append(slices.Clone(src.Aliases), src.ID)
+	if tok := linkToken(src.URL); tok != "" && SafeID(tok) != SafeID(linkToken(dst.URL)) {
+		add = append(add, tok)
+	}
+	return add
+}
+
 // mergeHollowMetadata unions everything a stub can carry into the survivor. It returns safe=false without mutating
 // dst when the two records hold different user-authored single-value fields that cannot both fit. Callers then
 // leave both files alone.
@@ -200,7 +274,7 @@ func (e *Engine) mergeHollowMetadata(dst, src *Item, full bool) (changed, safe b
 		// A sighting that has no stored stub behind it may add only what canonical merging allows from another
 		// source: where the content was seen, its other names, signals and monotonic sensitivity. Tags, projects,
 		// importance, notes, links and ownership annotations stay with the item's owner.
-		dst.Aliases = mergeAliases(dst.ID, dst.Aliases, append(slices.Clone(src.Aliases), src.ID))
+		dst.Aliases = mergeAliases(dst.ID, dst.Aliases, extraHollowAliases(dst, src))
 		dst.Signals = kbwire.CanonicalSignals(append(slices.Clone(dst.Signals), src.Signals...))
 		dst.Sources = larksyncwire.MergeSources(dst.Sources, e.hollowItemSources(src))
 		mergeItemSensitivity(dst, src)
@@ -271,7 +345,7 @@ func (e *Engine) mergeHollowMetadata(dst, src *Item, full bool) (changed, safe b
 	dst.Projects = addUnique(dst.Projects, src.Projects...)
 	dst.Tags = addUnique(dst.Tags, src.Tags...)
 	dst.LockedFields = addUnique(dst.LockedFields, src.LockedFields...)
-	dst.Aliases = mergeAliases(dst.ID, dst.Aliases, append(slices.Clone(src.Aliases), src.ID))
+	dst.Aliases = mergeAliases(dst.ID, dst.Aliases, extraHollowAliases(dst, src))
 	dst.Signals = kbwire.CanonicalSignals(append(slices.Clone(dst.Signals), src.Signals...))
 	dst.Sources = larksyncwire.MergeSources(dst.Sources, e.hollowItemSources(src))
 	if len(src.Provenance) > 0 {
@@ -535,9 +609,15 @@ func (e *Engine) convergeHollowPair(kind, canonicalID, hollowID string, extra ..
 				return commit{}, err
 			}
 			st.itemMeta.drop(path)
+			if entityUpdateAffectsCounts(next.Kind, current, incoming) {
+				st.bumpCountsVersion()
+			}
 			st.invalidateItemAliases(next.Kind)
 		}
 		restoreWrittenEntity(after, &next)
+		if err := st.publishPrivateSummaryLocked(next.Kind, next.ID); err != nil {
+			return commit{}, err
+		}
 		removed := false
 		if hollow != nil {
 			pathHollow := st.entityPath(hollow.Kind, hollow.ID)
@@ -545,6 +625,14 @@ func (e *Engine) convergeHollowPair(kind, canonicalID, hollowID string, extra ..
 				return commit{}, err
 			}
 			st.itemMeta.drop(pathHollow)
+			if err := st.withdrawPrivateSummaryLocked(hollow.Kind, hollow.ID); err != nil {
+				return commit{}, err
+			}
+			st.bumpCountsVersion()
+			// Always invalidate after removing the hollow file, even when wrote is true:
+			// a concurrent canonicalAliasTargets scan runs without metaMu and may have
+			// observed both files between writeJSON and os.Remove at the post-write generation.
+			st.invalidateItemAliases(next.Kind)
 			removed = true
 		}
 		return commit{next: &next, wrote: wrote, removed: removed || hollow != nil}, nil
@@ -618,9 +706,11 @@ func (e *Engine) ReconcileItemAliases() (int, error) {
 	defer func() { e.finishItemMerges(merges) }()
 	for _, kind := range []string{KindDoc, KindMeeting, KindEvent} {
 		items := st.Items(kind)
+		byID := map[string]*Item{}
 		byKey := map[string][]*Item{}
 		byName := map[string][]*Item{}
 		for _, it := range items {
+			byID[it.ID] = it
 			if it.CanonicalKey == "" {
 				continue
 			}
@@ -629,9 +719,40 @@ func (e *Engine) ReconcileItemAliases() (int, error) {
 				byName[name] = append(byName[name], it)
 			}
 		}
-		for _, hollow := range items {
-			if !itemIsHollow(hollow) {
+		removedIDs := map[string]bool{}
+		redirectedTo := map[string]string{}
+		resolveTarget := func(id string) *Item {
+			seen := map[string]bool{}
+			for {
+				next, ok := redirectedTo[id]
+				if !ok || seen[next] {
+					break
+				}
+				seen[id] = true
+				id = next
+			}
+			if removedIDs[id] {
+				return nil
+			}
+			return byID[id]
+		}
+
+		// Converge hollow canonical duplicates first so legacy stubs resolve directly to the live survivor.
+		var hollowCanon, hollowLegacy []*Item
+		for _, it := range items {
+			if !itemIsHollow(it) {
 				continue
+			}
+			if it.CanonicalKey != "" {
+				hollowCanon = append(hollowCanon, it)
+			} else {
+				hollowLegacy = append(hollowLegacy, it)
+			}
+		}
+
+		reconcileOne := func(hollow *Item) error {
+			if removedIDs[hollow.ID] {
+				return nil
 			}
 			var matches []*Item
 			if hollow.CanonicalKey != "" {
@@ -640,25 +761,37 @@ func (e *Engine) ReconcileItemAliases() (int, error) {
 				seen := map[string]bool{}
 				for name := range itemNameSet(hollow) {
 					for _, canonical := range byName[name] {
-						if !seen[canonical.ID] {
-							seen[canonical.ID] = true
-							matches = append(matches, canonical)
+						if seen[canonical.ID] {
+							continue
 						}
+						seen[canonical.ID] = true
+						matches = append(matches, canonical)
 					}
 				}
 			}
 			var candidates []*Item
+			seenCand := map[string]bool{}
 			keys := map[string]bool{}
 			for _, canonical := range matches {
-				if canonical.ID == hollow.ID || canonical.CanonicalKey == "" ||
-					!canonicalPairCompatible(canonical, hollow) {
+				if canonical.ID == hollow.ID || canonical.CanonicalKey == "" {
 					continue
 				}
-				candidates = append(candidates, canonical)
+				live := resolveTarget(canonical.ID)
+				if live == nil || live.ID == hollow.ID || live.CanonicalKey == "" {
+					continue
+				}
+				if !canonicalPairCompatible(live, hollow) && !canonicalPairCompatible(canonical, hollow) {
+					continue
+				}
+				keys[live.CanonicalKey] = true
 				keys[canonical.CanonicalKey] = true
+				if !seenCand[live.ID] {
+					seenCand[live.ID] = true
+					candidates = append(candidates, live)
+				}
 			}
 			if len(candidates) == 0 || len(keys) != 1 {
-				continue // no match, or an ambiguous alias pointing at different canonical entities
+				return nil // no match, or an ambiguous alias pointing at different canonical entities
 			}
 			slices.SortStableFunc(candidates, func(a, b *Item) int {
 				if preferCanonicalSurvivor(a, b) {
@@ -669,13 +802,37 @@ func (e *Engine) ReconcileItemAliases() (int, error) {
 				}
 				return 0
 			})
-			merged, didRemove, err := e.convergeHollowPair(hollow.Kind, candidates[0].ID, hollow.ID)
+			target := candidates[0]
+			if hollow.CanonicalKey != "" && !preferCanonicalSurvivor(target, hollow) {
+				return nil // hollow is itself the preferred survivor for this canonical key
+			}
+			merged, didRemove, err := e.convergeHollowPair(hollow.Kind, target.ID, hollow.ID)
 			if err != nil {
-				return removed, err
+				return err
 			}
 			if didRemove {
 				removed++
-				merges = append(merges, itemRedirect{kind: hollow.Kind, from: hollow.ID, to: candidates[0].ID, survivor: merged})
+				removedIDs[hollow.ID] = true
+				redirectedTo[hollow.ID] = target.ID
+				if merged != nil {
+					byID[target.ID] = merged
+					for name := range itemNameSet(merged) {
+						byName[name] = append(byName[name], merged)
+					}
+				}
+				merges = append(merges, itemRedirect{kind: hollow.Kind, from: hollow.ID, to: target.ID, survivor: merged})
+			}
+			return nil
+		}
+
+		for _, hollow := range hollowCanon {
+			if err := reconcileOne(hollow); err != nil {
+				return removed, err
+			}
+		}
+		for _, hollow := range hollowLegacy {
+			if err := reconcileOne(hollow); err != nil {
+				return removed, err
 			}
 		}
 	}
@@ -711,15 +868,52 @@ type itemRedirect struct {
 	survivor       *Item
 }
 
+// flattenItemRedirects collapses chained redirects (a -> b, b -> c) into direct links to the final survivor
+// so project retargeting and link restoration never point at a removed intermediate ID.
+func flattenItemRedirects(merges []itemRedirect) []itemRedirect {
+	if len(merges) == 0 {
+		return nil
+	}
+	nextOf := make(map[string]itemRedirect, len(merges))
+	for _, m := range merges {
+		nextOf[m.kind+"/"+SafeID(m.from)] = m
+	}
+	out := make([]itemRedirect, 0, len(merges))
+	for _, m := range merges {
+		cur := m
+		seen := map[string]bool{cur.kind + "/" + SafeID(cur.from): true}
+		for {
+			toKey := cur.kind + "/" + SafeID(cur.to)
+			if seen[toKey] {
+				break
+			}
+			nxt, ok := nextOf[toKey]
+			if !ok {
+				break
+			}
+			seen[toKey] = true
+			cur.to = nxt.to
+			if nxt.survivor != nil {
+				cur.survivor = nxt.survivor
+			}
+		}
+		if SafeID(cur.from) != SafeID(cur.to) {
+			out = append(out, cur)
+		}
+	}
+	return out
+}
+
 // finishItemMerges migrates all project references in one pass and only then restores missing project links.
 // The order matters: a migrated exclusion must be visible before ensureProjectItemLinks can add the survivor.
 func (e *Engine) finishItemMerges(merges []itemRedirect) {
-	if len(merges) == 0 {
+	flat := flattenItemRedirects(merges)
+	if len(flat) == 0 {
 		return
 	}
-	e.retargetMergedItemReferencesBatch(merges)
+	e.retargetMergedItemReferencesBatch(flat)
 	latest := map[string]*Item{}
-	for _, merge := range merges {
+	for _, merge := range flat {
 		if merge.survivor != nil {
 			latest[merge.kind+"/"+merge.to] = merge.survivor
 		}

@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -58,7 +60,7 @@ func TestCardLinksReviewPropagation(t *testing.T) {
 				}
 				// Reload the JSON persistence shape, including the durable review used for recovery.
 				raw, _ := json.Marshal(a)
-				var restored acceptAsk
+				var restored acceptance.Ask
 				_ = json.Unmarshal(raw, &restored)
 				if !reflect.DeepEqual(restored.Links, want) {
 					t.Fatalf("persistence lost links: %s", raw)
@@ -76,7 +78,7 @@ func TestCardLinksReviewPropagation(t *testing.T) {
 func TestCardLinksEscalatePropagation(t *testing.T) {
 	for _, legacy := range []bool{false, true} {
 		t.Run(map[bool]string{true: "legacy", false: "multiple"}[legacy], func(t *testing.T) {
-			e, ix := unattendedPermissionEnv(t, OriginTask)
+			e, ix := unattendedPermissionEnv(t, conversationhistory.OriginTask)
 			e.raise(ix)
 			t.Cleanup(func() { _ = e.s.resolve(ix.ID, proto.Resolution{Dismiss: true}) })
 			args := map[string]any{"interaction_id": ix.ID, "reason": "Owner must decide", "recommend": "Allow", "prior_decision": "none", "new_context": "new case"}
@@ -101,16 +103,6 @@ func TestCardLinksEscalatePropagation(t *testing.T) {
 				t.Fatalf("wire lost links: %s", raw)
 			}
 		})
-	}
-}
-
-func TestCardLinksReuseVisualPolicy(t *testing.T) {
-	links := normalizedCardLinks("https://example.com/old", []visualLink{{Label: " Labeled ", URL: "https://example.com/new"}, {Label: "Duplicate", URL: "https://example.com/new"}, {Label: "Bad", URL: "javascript:alert(1)"}})
-	if len(links) != 2 || links[0].Label != "Labeled" || links[1].URL != "https://example.com/old" {
-		t.Fatalf("unsafe or duplicate links: %+v", links)
-	}
-	if len(normalizedCardLinks("", nil)) != 0 {
-		t.Fatal("empty legacy card gained links")
 	}
 }
 

@@ -2,16 +2,15 @@ package node
 
 import (
 	"context"
-	"encoding/json"
 	"io"
 	"path/filepath"
 	"strings"
 	"sync"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/agentexec/codex/appdb"
-	cdxdesktop "github.com/nwverse/persona/server/internal/agentexec/codex/codexdesktop"
-	"github.com/nwverse/persona/server/internal/node/codexdesktop"
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude/desktop"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/appdb"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdesktop"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/sqlitecli"
 )
@@ -48,8 +47,9 @@ type codexAppThread struct {
 	// history in the App's database says neither. Empty in a schema without them.
 	Model  string `json:"model"`
 	Effort string `json:"effort"`
-	// Terminal CLIs have no app-server stream: include the stored items of their running turn too.
-	includeRunning bool
+	// includeRunning projects completed items of a trailing inProgress turn; rebuildOnChange keeps TRAE's full-revision rebuilds.
+	includeRunning  bool
+	rebuildOnChange bool
 	// Pre-parsed origin computed once when read from SQLite so 1s list passes avoid repeating json.Unmarshal.
 	parsedOrigin codexOrigin
 	originParsed bool
@@ -62,7 +62,7 @@ func (t codexAppThread) updated() time.Time {
 	return time.UnixMilli(t.UpdatedAtMs).UTC()
 }
 
-// origin is where the thread came from as its database row says, for a row whose rollout is gone (codexThreadOrigin):
+// origin is where the thread came from as its database row says, for a row whose rollout is gone (codexThreadOriginIn):
 // its source is the rollout's session_meta source, a plain string ("vscode", "exec") or a subagent's object
 // (codexSourceObject), and every row read is the App's (readCodexAppThreads). It names no root and no start time.
 func (t codexAppThread) origin() codexOrigin {
@@ -73,22 +73,15 @@ func (t codexAppThread) origin() codexOrigin {
 }
 
 func (t codexAppThread) computeOrigin() codexOrigin {
-	ts := strings.TrimSpace(t.ThreadSource)
-	source := strings.TrimSpace(t.Source)
-	o := codexOrigin{
-		desktop:      true,
-		agentCreated: ts == "agent_created_thread",
-		exec:         source == "exec" || t.Originator == "codex_exec" || strings.HasPrefix(t.Originator, "codex_sdk"),
-		sub:          ts == "subagent",
+	o := codexdesktop.AppThreadOriginParts(t.ThreadSource, t.Source, t.Originator)
+	return codexOrigin{
+		desktop:      o.Desktop(),
+		agentCreated: o.AgentCreated(),
+		exec:         o.Exec(),
+		sub:          o.Sub(),
+		parent:       o.Parent(),
+		guardian:     o.Guardian(),
 	}
-	if !strings.HasPrefix(source, "{") {
-		o.sub = o.sub || source == "subagent"
-		return o
-	}
-	var sub bool
-	o.parent, o.guardian, sub = codexSourceObject(json.RawMessage(source))
-	o.sub = o.sub || sub
-	return o
 }
 
 type codexAppDB struct {
@@ -209,25 +202,14 @@ func cachedCodexArchivedInDBMaps(home string) [2]map[string]bool {
 			real = realPath(home)
 			realResolved = true
 		}
-		var merged map[string]bool
+		entries := make([]appdb.ArchivedEntry, 0, len(byHome))
 		for _, c := range byHome {
-			if c == nil || c.realHome != real || len(c.archived) == 0 {
+			if c == nil {
 				continue
 			}
-			if merged == nil {
-				merged = c.archived
-				continue
-			}
-			cp := make(map[string]bool, len(merged)+len(c.archived))
-			for k, v := range merged {
-				cp[k] = v
-			}
-			for k, v := range c.archived {
-				cp[k] = v
-			}
-			merged = cp
+			entries = append(entries, appdb.NewArchivedEntry(c.realHome, c.archived))
 		}
-		return merged
+		return appdb.MergeArchivedForRealHome(real, entries)
 	}
 	codexAppDBs.Lock()
 	appArch := lookup(codexAppDBs.byHome)
@@ -247,8 +229,6 @@ func cachedCodexArchivedInDB(home, thread string) bool {
 	return maps[0][thread] || maps[1][thread]
 }
 
-func codexDBTarget(db string) string { return sqlitecli.Target(db) }
-
 func fileStamp(path string) string { return codexdesktop.FileStamp(path) }
 
 // readCodexAppThreads reads the unarchived rows of ids (validID only: they are put in the query as they are), plus
@@ -261,7 +241,7 @@ func readCodexAppThreads(ctx context.Context, db string, ids []string) (map[stri
 	// The discovery filter and source classification live in
 	// codexdesktop.ReadDiscoverableAppThreads (W10-1a2); the node keeps its
 	// registry DTO and the injectable sqlite program seam.
-	rows, err := cdxdesktop.ReadDiscoverableAppThreads(ctx, db, ids, codexSQLiteProgram)
+	rows, err := codexdesktop.ReadDiscoverableAppThreads(ctx, db, ids, codexSQLiteProgram)
 	if err != nil {
 		return nil, err
 	}
@@ -325,12 +305,7 @@ func readCodexThreads(ctx context.Context, db, where string) (map[string]codexAp
 	return byID, nil
 }
 
-// linkCodexSides maps the App's explicit attachment edge into the same public session namespace as subagents.
-func (n *Node) linkCodexSides(list []proto.Session) {
-	n.linkCodexSidesIn(list, nil)
-}
-
-func (n *Node) linkCodexSidesIn(list []proto.Session, pass *codexListPass) {
+func (n *Node) linkCodexSidesIn(list []proto.Session, pass *rolloutRound) {
 	if n.codices == nil || len(list) == 0 {
 		return
 	}
@@ -359,47 +334,8 @@ func (n *Node) linkCodexSidesIn(list []proto.Session, pass *codexListPass) {
 			parents[codexSourceID(home, id, cfg.LegacyHome)] = codexSourceID(home, row.AttachedParent, cfg.LegacyHome)
 		}
 	}
-	linkSideSessions(list, parents)
-}
-
-// readCodexAppProjects reads the migrated App's projects and their roots from its state database (#6388): the
-// projects the App moved out of local-projects, so a chat's project is still found by its cwd (codexAppState.project).
-// A database without these tables or columns answers nothing and leaves the json's projects alone.
-func readCodexAppProjects(home string) map[string]codexAppProject {
-	db := codexAppDBPath(home)
-	if db == "" {
-		return nil
-	}
-	var rows []struct {
-		ID   string `json:"id"`
-		Name string `json:"name"`
-		Root string `json:"root"`
-	}
-	if err := querySQLite(context.Background(), db,
-		`SELECT p.id AS id, p.name AS name, r.root AS root FROM projects p LEFT JOIN project_roots r ON r.project_id = p.id`, &rows); err != nil {
-		return nil
-	}
-	out := map[string]codexAppProject{}
-	type builtProject struct {
-		name  string
-		roots []string
-	}
-	built := map[string]*builtProject{}
-	for _, r := range rows {
-		p := built[r.ID]
-		if p == nil {
-			p = &builtProject{}
-			built[r.ID] = p
-		}
-		p.name = r.Name
-		if root := stripWinExtendedPath(r.Root); root != "" {
-			p.roots = append(p.roots, root)
-		}
-	}
-	for id, p := range built {
-		out[id] = appdb.NewCodexAppProject(p.name, p.roots)
-	}
-	return out
+	desktop.LinkSideSessions(list, parents)
+	n.codexPendingRows(list)
 }
 
 // querySQLite runs q against a SQLite database with the system sqlite3 and decodes the json rows into into
@@ -418,12 +354,7 @@ func readSQLiteJSON(ctx context.Context, db string, input io.Reader, into any, q
 	return sqlitecli.ReadJSON(ctx, sqlite, db, input, into, query...)
 }
 
-// codexAppThreadOf: src is a chat the Codex App's sidebar lists that has no rollout, and its row in the App's database.
-func codexAppThreadOf(src codexSource) (codexAppThread, bool) {
-	return codexAppThreadOfIn(src, nil)
-}
-
-func codexAppThreadOfIn(src codexSource, pass *codexListPass) (codexAppThread, bool) {
+func codexAppThreadOfIn(src codexSource, pass *rolloutRound) (codexAppThread, bool) {
 	if src.path != "" {
 		return codexAppThread{}, false
 	}
@@ -431,14 +362,10 @@ func codexAppThreadOfIn(src codexSource, pass *codexListPass) (codexAppThread, b
 	return t, ok
 }
 
-func sameOrCompressedRolloutPath(existingPath, rawPath, home, canonical string) bool {
-	return appdb.SameOrCompressedRolloutPath(existingPath, rawPath, home, canonical)
-}
-
 // registerCodexAppThreads registers the chats the Codex App's sidebar lists, which rollouts misses when their rollout is
 // older than its two weeks or gone: with the rollout the App's database names while it exists (including .jsonl.zst
 // when Codex compressed a rollout whose SQLite row still points to .jsonl), else with none.
-func (n *Node) registerCodexAppThreads(home string, pass *codexListPass) {
+func (n *Node) registerCodexAppThreads(home string, pass *listFS) {
 	threads, cursor := codexAppThreadsWithCursor(home)
 	if len(threads) == 0 || n.codices == nil {
 		return
@@ -471,7 +398,7 @@ func (n *Node) registerCodexAppThreads(home string, pass *codexListPass) {
 		}
 		if cur, known := existing[t.ID]; known {
 			if cur.path == stripWinExtendedPath(cur.path) &&
-				(t.RolloutPath == "" || sameOrCompressedRolloutPath(cur.path, t.RolloutPath, home, canonical)) {
+				(t.RolloutPath == "" || appdb.SameOrCompressedRolloutPath(cur.path, t.RolloutPath, home, canonical)) {
 				continue
 			}
 		}

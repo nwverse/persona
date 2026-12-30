@@ -12,6 +12,7 @@ import (
 	"io"
 	"os"
 
+	"github.com/nwverse/persona/server/internal/causaltrace"
 	"github.com/nwverse/persona/server/internal/clitext"
 	"github.com/nwverse/persona/server/internal/hub"
 	"github.com/nwverse/persona/server/internal/hubedge"
@@ -50,11 +51,19 @@ const Usage = `  personad hub [run]        run the hub (config ~/.persona/hub.js
   personad hub peer remove <hub_id>
                            unpair a hub (its credential is revoked on both sides)
   personad hub peer center [<hub_id>] [--confirm]   make that hub (this one by default) the group's center
-  personad hub doctor       check the hub's configuration, network and certificates (read only)
+  personad hub doctor       check the hub's configuration, network, certificates and Linux memory protection (read only)
+  personad hub protect [--yes] [--undo] [--dry-run]
+                           Linux: install or remove (--undo) systemd cgroup/OOM memory protection drop-ins
+                           (90-persona-protect.conf) for user slices and Persona control-plane services; --dry-run
+                           prints the planned drop-ins and sudo script without modifying files
   personad hub tls status [--json] | rotate --prepare [--cert <path> --key <path>] | --commit | --abort [--json]
                            inspect or smoothly rotate the hub's pinned TLS SPKI key pair (fp_next dual-key flow)
-  personad hub trace [<id> | --recent] [--nodes] [--limit N] [--json]
+  personad hub node revoke <machine-id> [--reason <text>] [--json] | unrevoke <machine-id> [--json] | revoked [--json]
+                           immediately revoke or unrevoke a compromised node (old credentials stay permanently revoked)
+  personad hub trace [<id> | --recent] [--errors] [--slow duration] [--include-health] [--nodes] [--limit N] [--json]
                            inspect causal trace spans across the hub, connected managers, and optionally nodes (read only)
+  personad hub provenance list|history|rollback|staged|approve|reject ...
+                           inspect artifact provenance versions, review staged automated overwrites, and roll back snapshots
   personad hub admin …      the admin UI on this machine: access <scope>, reset-password, setup-code (docs/operations/admin.md)
   personad hub manager-mode [child|service]
                            the built-in manager: started by the hub (child, the default) or a service of its own;
@@ -102,11 +111,15 @@ func Hub(ctx context.Context, build update.Build, args []string) error {
 		fmt.Println(helpText())
 		return nil
 	}
+	if sub == "run" || sub == "slot" {
+		defer causaltrace.StartSampleLog(identity.HomeDir(), causaltrace.ProcessHub)()
+	}
 	switch sub {
 	case "run":
 		if len(rest) > 0 { // a flag such as --listen would otherwise be dropped and a hub started on hub.json's port
 			return clitext.UsageError("usage: " + clitext.CommandName() + " " + Word + "[run]")
 		}
+		logHubMemoryProtection(ctx)
 		return hub.Serve(ctx, build)
 	case "edge": // standalone external-slots edge container (deploy/docker/compose.yaml)
 		edgeUsage := "usage: " + clitext.CommandName() + " " + Word + "edge --external-slots"
@@ -173,7 +186,7 @@ func Hub(ctx context.Context, build update.Build, args []string) error {
 		}
 		return upgrade.ServeHubPreflight(ctx, os.Stdin, os.Stdout, build.Number)
 	case "switch":
-		return runHubSwitch(rest)
+		return runHubSwitch(rest, build)
 	case "publish-packages": // deploy.sh passes its verified build directory
 		if len(rest) != 1 {
 			return usageError("hub publish-packages requires one staging directory")
@@ -187,16 +200,22 @@ func Hub(ctx context.Context, build update.Build, args []string) error {
 		if len(rest) != 0 {
 			return noArguments(sub)
 		}
-		return hub.SyncLocalNode(ctx, build.Version, build.Number)
+		return hub.SyncLocalNode(ctx, build)
 	case "doctor":
 		if len(rest) != 0 {
 			return noArguments("doctor")
 		}
 		return doctor(ctx, os.Stdout)
+	case "protect":
+		return runHubProtect(ctx, rest)
 	case "tls":
 		return TLS(ctx, rest, os.Stdout)
+	case "node":
+		return Node(ctx, rest, os.Stdout)
 	case "trace":
 		return Trace(ctx, rest, os.Stdout)
+	case "provenance":
+		return Provenance(ctx, rest, os.Stdout)
 	case "pair":
 		return pair(ctx, rest)
 	case "setup": // docs/assistant/onboarding.md 4.1

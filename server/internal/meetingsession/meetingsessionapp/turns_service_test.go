@@ -11,6 +11,7 @@ import (
 	"github.com/nwverse/persona/server/internal/meetingsession"
 	"github.com/nwverse/persona/server/internal/meetingsession/meetingsessionapp"
 	"github.com/nwverse/persona/server/internal/meetingsessionwire"
+	"pgregory.net/rapid"
 )
 
 var appBase = time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
@@ -347,4 +348,326 @@ func itoa(n int) string {
 		n /= 10
 	}
 	return string(b)
+}
+
+func TestServiceTurnsSurviveMachineAbsorption(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("live absorption keeps turn running, agent running, lifecycle and snapshot", func(t *testing.T) {
+		store, clock := newFakeStore(), newFakeClock(appBase)
+		absorbed := false
+		canon := func(m string) string {
+			if absorbed && m == "m-old" {
+				return "m-new"
+			}
+			return m
+		}
+		s := meetingsessionapp.NewService(store,
+			meetingsessionapp.WithClock(clock),
+			meetingsessionapp.WithCanonicalMachine(canon),
+		)
+
+		if _, err := s.TurnSent(ctx, "m-old", "s1", "rec-1", false); err != nil {
+			t.Fatal(err)
+		}
+		unsentAt, err := s.TurnSent(ctx, "m-old", "s-unsent", "rec-2", false)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Machine m-old is absorbed into m-new while turns are active in memory.
+		absorbed = true
+
+		// TurnUnsent must undo the absorbed unstarted mark without needing a store reload.
+		s.TurnUnsent("m-old", "s-unsent", unsentAt)
+		if running, err := s.TurnRunning(ctx, "m-new", "s-unsent"); err != nil || running {
+			t.Fatalf("TurnRunning after TurnUnsent = %v, %v; want false, nil", running, err)
+		}
+
+		for _, m := range []string{"m-new", "m-old"} {
+			if running, err := s.TurnRunning(ctx, m, "s1"); err != nil || !running {
+				t.Fatalf("TurnRunning(%q, s1) after absorption = %v, %v; want true, nil", m, running, err)
+			}
+			if running, err := s.TurnAgentRunning(ctx, m); err != nil || !running {
+				t.Fatalf("TurnAgentRunning(%q) after absorption = %v, %v; want true, nil", m, running, err)
+			}
+		}
+
+		if running, err := s.TurnAgentRunning(ctx, ""); err != nil || running {
+			t.Fatalf("TurnAgentRunning(%q) with an active meeting on another machine = %v, %v; want false, nil", "", running, err)
+		}
+
+		snap, err := s.Snapshot(ctx, "m-new", "s1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if snap.Turn == nil || snap.DomainID != "rec-1" {
+			t.Fatalf("Snapshot after absorption lost turn: %+v", snap)
+		}
+
+		if !s.TurnStarted("m-new", "s1", false) {
+			t.Fatal("TurnStarted on canonical machine after absorption must succeed")
+		}
+		if !s.TurnNow("m-new", "s1") || !s.TurnNow("m-old", "s1") {
+			t.Fatal("TurnNow must be true for both canonical and absorbed machine ids")
+		}
+		if !s.TurnEnded("m-new", "s1") {
+			t.Fatal("TurnEnded on canonical machine after absorption must succeed")
+		}
+		if running, err := s.TurnRunning(ctx, "m-new", "s1"); err != nil || running {
+			t.Fatalf("TurnRunning after TurnEnded = %v, %v; want false, nil", running, err)
+		}
+		if running, err := s.TurnAgentRunning(ctx, "m-new"); err != nil || running {
+			t.Fatalf("TurnAgentRunning after TurnEnded = %v, %v; want false, nil", running, err)
+		}
+	})
+
+	t.Run("restart loads persisted pre-absorption keys and resolves collisions by newest SentAt", func(t *testing.T) {
+		store, clock := newFakeStore(), newFakeClock(appBase)
+		store.seed(meetingsessionapp.TurnsKey, `{
+			"m-old/s-stop": {"machine_id":"m-old","session_id":"s-stop","recording":"rec-stop","sent_at":"2026-12-18T11:55:00Z","started":true},
+			"m-old/s-spoke": {"machine_id":"m-old","session_id":"s-spoke","recording":"rec-spoke","sent_at":"2026-12-18T11:55:00Z","started":true},
+			"m-old/s-prompt": {"machine_id":"m-old","session_id":"s-prompt","recording":"rec-prompt","sent_at":"2026-12-18T11:55:00Z","started":true},
+			"m-old/s-dup-new": {"machine_id":"m-old","session_id":"s-dup-new","recording":"rec-newer","sent_at":"2026-12-18T11:59:00Z","started":true},
+			"m-new/s-dup-new": {"machine_id":"m-new","session_id":"s-dup-new","recording":"rec-older","sent_at":"2026-12-18T11:50:00Z","started":true},
+			"m-old/s-dup-old": {"machine_id":"m-old","session_id":"s-dup-old","recording":"rec-older","sent_at":"2026-12-18T11:50:00Z","started":true},
+			"m-new/s-dup-old": {"machine_id":"m-new","session_id":"s-dup-old","recording":"rec-newer","sent_at":"2026-12-18T11:59:00Z","started":true}
+		}`)
+		canon := func(m string) string {
+			if m == "m-old" {
+				return "m-new"
+			}
+			return m
+		}
+		s := meetingsessionapp.NewService(store,
+			meetingsessionapp.WithClock(clock),
+			meetingsessionapp.WithCanonicalMachine(canon),
+		)
+
+		if !s.TurnStopped("m-new", "s-stop", meetingsession.StopStatusDone(), appBase, false) {
+			t.Fatal("TurnStopped must find persisted pre-absorption turn")
+		}
+		if running, _ := s.TurnRunning(ctx, "m-new", "s-stop"); running {
+			t.Fatal("TurnStopped must close persisted pre-absorption turn")
+		}
+
+		s.TurnUserSpoke("m-new", "s-spoke")
+		if s.TurnNow("m-new", "s-spoke") {
+			t.Fatal("TurnUserSpoke must clear persisted pre-absorption turn")
+		}
+
+		s.TurnPrompt("m-new", "s-prompt", appBase, true)
+		if s.TurnNow("m-new", "s-prompt") {
+			t.Fatal("TurnPrompt must clear persisted pre-absorption turn")
+		}
+
+		snapNew, err := s.Snapshot(ctx, "m-new", "s-dup-new")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if snapNew.DomainID != "rec-newer" {
+			t.Fatalf("collision must keep newer absorbed record, got domain %q", snapNew.DomainID)
+		}
+		snapOld, err := s.Snapshot(ctx, "m-new", "s-dup-old")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if snapOld.DomainID != "rec-newer" {
+			t.Fatalf("collision must keep newer canonical record, got domain %q", snapOld.DomainID)
+		}
+	})
+}
+
+func TestServiceJustMeSurvivesMachineAbsorption(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("live absorption keeps JustMeNow, lifecycle, snapshot and undo working", func(t *testing.T) {
+		store, clock := newFakeStore(), newFakeClock(appBase)
+		absorbed := false
+		canon := func(m string) string {
+			if absorbed && m == "m-old" {
+				return "m-new"
+			}
+			return m
+		}
+		s := meetingsessionapp.NewService(store,
+			meetingsessionapp.WithClock(clock),
+			meetingsessionapp.WithCanonicalMachine(canon),
+		)
+
+		s.JustMeSent("m-old", "s1")
+		undoRemove := s.JustMeMark("m-old", "s-undo")
+
+		// Seed a started mark and overwrite provisionally before absorption to test undo restoration.
+		s.JustMeSent("m-old", "s-restore")
+		s.JustMeStarted("m-old", "s-restore", false, false)
+		clock.Advance(time.Minute)
+		undoRestore := s.JustMeMark("m-old", "s-restore")
+
+		absorbed = true
+
+		if !s.JustMeNow("m-new", "s1") || !s.JustMeNow("m-old", "s1") {
+			t.Fatal("JustMeNow must stay true after machine absorption for both ids")
+		}
+		snap, err := s.Snapshot(ctx, "m-new", "s1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if snap.JustMe == nil {
+			t.Fatal("Snapshot after absorption lost Just-me mark")
+		}
+
+		// Undo after absorption must remove the unstarted provisional mark.
+		undoRemove()
+		if s.JustMeNow("m-new", "s-undo") || s.JustMeNow("m-old", "s-undo") {
+			t.Fatal("JustMeMark undo after absorption must remove unstarted mark")
+		}
+
+		// Undo after absorption must restore the previous started mark under the canonical key.
+		undoRestore()
+		if !s.JustMeNow("m-new", "s-restore") {
+			t.Fatal("JustMeMark undo after absorption must restore previous mark")
+		}
+		var persisted map[string]meetingsessionwire.JustMeRecord
+		if err := json.Unmarshal(store.raw(meetingsessionapp.JustMeKey), &persisted); err != nil {
+			t.Fatal(err)
+		}
+		if !persisted["m-new/s-restore"].Started {
+			t.Fatalf("restored mark under canonical key must keep Started=true, got %+v", persisted)
+		}
+
+		// Lifecycle transitions after absorption must operate on the canonicalized entry.
+		s.JustMeStarted("m-new", "s1", false, false)
+		s.JustMeEnded("m-new", "s1", false)
+		s.JustMeStarted("m-new", "s1", true, false)
+		if s.JustMeNow("m-new", "s1") || s.JustMeNow("m-old", "s1") {
+			t.Fatal("JustMeStarted new un-woken turn after end must drop absorbed mark")
+		}
+	})
+
+	t.Run("restart loads persisted pre-absorption Just-me keys and resolves collisions by newest SentAt", func(t *testing.T) {
+		store, clock := newFakeStore(), newFakeClock(appBase)
+		store.seed(meetingsessionapp.JustMeKey, `{
+			"m-old/s-persisted": {"machine_id":"m-old","session_id":"s-persisted","sent_at":"2026-12-18T11:55:00Z","started":true},
+			"m-old/s-dup": {"machine_id":"m-old","session_id":"s-dup","sent_at":"2026-12-18T11:59:00Z","started":true},
+			"m-new/s-dup": {"machine_id":"m-new","session_id":"s-dup","sent_at":"2026-12-18T11:50:00Z","started":false}
+		}`)
+		canon := func(m string) string {
+			if m == "m-old" {
+				return "m-new"
+			}
+			return m
+		}
+		s := meetingsessionapp.NewService(store,
+			meetingsessionapp.WithClock(clock),
+			meetingsessionapp.WithCanonicalMachine(canon),
+		)
+
+		if !s.JustMeNow("m-new", "s-persisted") || !s.JustMeNow("m-old", "s-persisted") {
+			t.Fatal("persisted pre-absorption Just-me mark must be visible after restart")
+		}
+		snap, err := s.Snapshot(ctx, "m-new", "s-dup")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if snap.JustMe == nil || !snap.JustMe.Started {
+			t.Fatalf("collision must keep newer absorbed Just-me mark, got %+v", snap.JustMe)
+		}
+	})
+}
+
+func TestTurnAgentRunningIgnoresMalformedPersistedRows(t *testing.T) {
+	ctx := context.Background()
+	store := newFakeStore()
+	// Missing session_id fails decodeTurn; sweepTurnsLocked preserves malformed rows untouched.
+	store.seed(meetingsessionapp.TurnsKey, `{
+		"m1/bad-row": {"machine_id":"m1","started":true}
+	}`)
+	s := newTestService(t, store, newFakeClock(appBase))
+
+	if running, err := s.TurnRunning(ctx, "m1", "bad-row"); err != nil || running {
+		t.Fatalf("TurnRunning(m1, bad-row) = %v, %v; want false, nil", running, err)
+	}
+	if running, err := s.TurnAgentRunning(ctx, "m1"); err != nil || running {
+		t.Fatalf("TurnAgentRunning(m1) on malformed row = %v, %v; want false, nil", running, err)
+	}
+
+	// A valid open non-Persona turn on the same machine must still report true.
+	if _, err := s.TurnSent(ctx, "m1", "good-row", "rec-1", false); err != nil {
+		t.Fatal(err)
+	}
+	if running, err := s.TurnAgentRunning(ctx, "m1"); err != nil || !running {
+		t.Fatalf("TurnAgentRunning(m1) with valid open turn = %v, %v; want true, nil", running, err)
+	}
+}
+
+func TestTurnAgentRunningProperty(t *testing.T) {
+	t.Parallel()
+	rapid.Check(t, func(rt *rapid.T) {
+		ctx := context.Background()
+		store := newFakeStore()
+		clock := newFakeClock(appBase)
+		canon := func(m string) string {
+			if m == "m1-old" {
+				return "m1"
+			}
+			return m
+		}
+		rows := map[string]any{}
+		wantOpen := map[string]bool{}
+		count := rapid.IntRange(1, 12).Draw(rt, "rows")
+		for i := range count {
+			m := rapid.SampledFrom([]string{"m1", "m1-old", "m2"}).Draw(rt, "machine")
+			sid := "s-" + itoa(i)
+			key := m + "/" + sid
+			kind := rapid.IntRange(0, 5).Draw(rt, "kind")
+			switch kind {
+			case 0: // valid open non-Persona turn (within RunMax)
+				rows[key] = map[string]any{
+					"machine_id": m, "session_id": sid, "recording": "rec-" + itoa(i),
+					"sent_at": appBase.Add(-time.Minute).Format(time.RFC3339), "started": true,
+				}
+				wantOpen[canon(m)] = true
+			case 1: // valid ended non-Persona turn
+				rows[key] = map[string]any{
+					"machine_id": m, "session_id": sid, "recording": "rec-" + itoa(i),
+					"sent_at":  appBase.Add(-5 * time.Minute).Format(time.RFC3339),
+					"started":  true,
+					"ended_at": appBase.Add(-time.Minute).Format(time.RFC3339),
+				}
+			case 2: // valid open Persona turn (excluded from TurnAgentRunning)
+				rows[key] = map[string]any{
+					"machine_id": m, "session_id": sid, "recording": "rec-" + itoa(i),
+					"sent_at": appBase.Add(-time.Minute).Format(time.RFC3339), "started": true, "persona": true,
+				}
+			case 3: // malformed: missing session_id
+				rows[key] = map[string]any{"machine_id": m, "started": true}
+			case 4: // malformed: missing machine_id
+				rows[key] = map[string]any{
+					"session_id": sid, "recording": "rec-" + itoa(i),
+					"sent_at": appBase.Add(-time.Minute).Format(time.RFC3339), "started": true,
+				}
+			case 5: // persisted JSON null entry
+				rows[key] = nil
+			}
+		}
+		raw, err := json.Marshal(rows)
+		if err != nil {
+			rt.Fatal(err)
+		}
+		store.seed(meetingsessionapp.TurnsKey, string(raw))
+		s := meetingsessionapp.NewService(store,
+			meetingsessionapp.WithClock(clock),
+			meetingsessionapp.WithCanonicalMachine(canon),
+		)
+		for _, target := range []string{"m1", "m1-old", "m2", "m3"} {
+			got, err := s.TurnAgentRunning(ctx, target)
+			if err != nil {
+				rt.Fatalf("TurnAgentRunning(%q) error: %v", target, err)
+			}
+			if got != wantOpen[canon(target)] {
+				rt.Fatalf("TurnAgentRunning(%q) = %v, want %v (rows=%s)", target, got, wantOpen[canon(target)], raw)
+			}
+		}
+	})
 }

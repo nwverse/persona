@@ -310,6 +310,20 @@ The answers of `POST /api/v1/managers` and `POST /api/v1/managers/{id}/code` car
 - `personad manager install [--dir D]`: first sets up its database (its own container, see "Database"; a database it was given is just used), then on Linux writes the systemd user unit `persona-manager-<id>.service` (`Restart=always`, `RestartPreventExitStatus=2`, with a reminder about linger); on a Mac the launchd agent `com.persona.manager.<id>` (its log is `manager.log` in its directory). The binary it runs is the hub machine's `~/.persona/bin/personad` when there is one (so it upgrades with the hub), else the current one. On other systems, or without a systemd user instance, it says how to keep it running yourself.
 - `personad manager uninstall [--dir D] [--purge]`: stops and removes the service and says what happens to the data. Its database container is stopped and **its volume, with all the data, stays**; `install` again picks it up. **`--purge` removes the container and the volume**, so the data is gone and the next install starts with an empty database. A database given with `--database-url` is never touched. The directory stays either way (deleting the manager in the app is what makes the hub stop accepting its token).
 - `personad manager status [--dir D]`: this computer's managers, with directory, hub, database (and whether its container runs; Docker not running or missing is said as such) and service state.
+- `personad manager node install|uninstall|status [--builtin | --dir D]`: the resident node (`personad node --attach`) of this computer's `local` entry, as a service of its own. The manager otherwise starts `node --stdio` for each connection, which cannot keep secret values hidden after the connection ends, so `secret_env` and secret fills on this computer need the resident node ([secret-providers.md](../extensions/secret-providers.md)). Nothing installs it by default. Once it runs, the manager's connection moves to it by itself when nothing is busy; the manager needs no restart.
+
+  | | `--builtin` (the hub's built-in manager) | `--dir D` (a manager with its own directory) |
+  | --- | --- | --- |
+  | Linux systemd user unit | `personad-node.service` | `persona-manager-node-<id>.service` |
+  | macOS launchd agent | `com.persona.node` | `com.persona.manager-node.<id>` |
+  | `PERSONA_HOME` | `~/.persona` | `D` |
+  | Program | `~/.persona/bin/personad` | `D/bin/node/personad`, copied from the program that runs the install |
+
+  - **`install`** leaves a service that is already there as it is, including one that `persona-link` or `node-launchd.sh` installed and the one inside Persona Link.app (`com.persona.link.node`). It refuses a service file that belongs to another manager, and a directory whose `node-attach.sock` path is over 103 bytes (macOS counts the closing NUL in its 104). When a step fails, it stops the service and removes the files and directories it made. It says so when linger is off, and when the manager's configuration has no computer of kind `local`, since the manager would not use the node.
+  - **The program copy is separate** because a node update keeps its pending record, backup and lock beside the executable. Two resident nodes on one file would take over each other's update. It is not `D/bin/personad` either, which is the manager's own program where the manager is updated on its own (`manager update`, below). The node updates its copy as any resident node does (the Machines page). Without automatic updates, `node uninstall` and then `node install` with the new program replaces the copy.
+  - **`uninstall`** stops the service and removes its file and `node-attach.sock`; the program it ran stays, and the output names it. On Linux it also removes the file of a service that systemd has not loaded, and of any service when there is no systemd user instance to ask, so `manager uninstall --purge` goes on to the database. On a Mac `launchctl bootout` can return while the node is still ending its conversations, which takes it up to 7 seconds, so `uninstall` waits up to 10 seconds for the service to go and for the socket to stop answering. A node that still answers on the socket after that, for example one run by hand, is left running with its socket, and the output says so. With `--builtin` it also removes what the other installers left for this service: `node-launchd.sh`'s drop-in (`90-persona-compat.conf`) and the backup of an unfinished `persona-link node switch` (`node-switch.backup`), which would put the old service back; it does so even when the service file itself is already gone. `install --builtin` removes the same leftovers before it writes the service. Both are refused while such a switch runs. Running `uninstall` again is fine.
+  - `personad manager uninstall` removes that manager's resident node too, and `personad manager status` shows its state. `personad manager uninstall --builtin` keeps the resident node: the hub's child manager uses the same one after a switch back.
+  - Windows is not supported. In a container, or without a systemd user instance, `install` says how to keep the node running yourself.
 - `personad manager search-reindex [--dir D]`: empties the manager's chat search index in its database (its `manager.json`'s, never the hub's), and it reads its chats again from the start: at its next sweep when it runs, else when it starts (`docs/assistant/assistant.md` ("Chat search (#6282)"); the built-in manager's is `personad assistant search-reindex`).
 
 ### Containers
@@ -417,6 +431,21 @@ On a shared Hub state root the service watcher uses the inode of the running exe
 checks which build the Hub serves. It waits through a Hub self-update trial. Built-in child
 managers start with the Hub, while independent services wait for their own active work to finish.
 
+### Keeping a build of your own
+
+A manager you compiled yourself is replaced by the Hub's build like any other: its version, commit and build differ
+from the ones the Hub offers. To keep it, set `"keep_own_build": true` at the top level of that manager's
+`manager.json` and restart the manager. It is off by default, and then nothing here changes.
+
+While it is on, the manager downloads and stages nothing, starts the installed program even when an earlier follow had
+staged another one, and logs once per offered version which build it stays on. You update it yourself, by installing a
+newer build. The Hub, the computers' node updates and other managers are unaffected. Remove the key, or set it to
+`false`, and restart to follow the Hub again.
+
+A manager whose database was already migrated for a followed build, or whose cutover is being recovered, still starts
+that build: the installed one may not read the database. The manager says so at start. The Hub may also stop working
+with a manager that is too old for it, which this switch does not prevent.
+
 ### Following a Web development commit
 
 When a Linux or macOS Hub with a built-in child assistant confirms a Web development
@@ -450,13 +479,25 @@ The release's `manager_from_generation` declaration opts matching standalone dat
 Use the Manager migration registry and write range described in [Hub updates](../operations/hub-update.md#stopped-database-backup-and-recovery).
 Package follow uses the verified private image even when the installed launcher belongs to the Hub. The Hub
 confirms its own update before independent Managers follow the package. While the Manager is still serving,
-it checks the PostgreSQL tools, restore permissions, backup space, and logical subscriptions. A failed online
-check or a failure after stopping writers and before commit keeps the package eligible and defers another
-attempt for the same executable's SHA-256 for 20 seconds.
+it checks the PostgreSQL tools, restore permissions, backup space, and logical subscriptions. If a check fails
+while the Manager is serving, it waits 20 seconds before retrying and keeps the count of failures after shutdown.
+If the update fails after writers stop but before commit, the previous program resumes. For the same executable
+SHA-256, the wait grows from 20 seconds to 2 minutes, 12 minutes, 72 minutes, then 6 hours for each further
+failure. The count survives restarts and starts over for a different digest. The log gives the next retry time.
+Both kinds of failure leave the package eligible for a later attempt.
 The external Manager's supervisor waits for its previous worker to exit and records that its database writers
 stopped. The formal Darwin guardian also checks the prerequisites before it
 unloads the original launchd job and waits for that same durable acknowledgement before installing the candidate.
 An older launcher that cannot acknowledge a stop needs an ordinary update first.
+
+The standalone launcher tells each worker how long it will wait for a controlled candidate to become ready
+through `PERSONA_MANAGER_LAUNCHER_WAIT`. The candidate caps that wait at 10 minutes and reserves 30 seconds
+for startup, leaving up to 9 minutes 30 seconds for backup and migration. Older candidates still use
+4 minutes 30 seconds. A new candidate uses the same limit if the wait is missing or invalid.
+This keeps a launcher that waits only 5 minutes from giving up after the candidate crosses the commit boundary.
+
+On macOS the launchd guardian installs a copy of its own executable and waits up to 10 minutes for that copy
+to become ready. The candidate therefore allows 9 minutes 30 seconds without needing the environment variable.
 
 The candidate takes a stopped backup and runs the declared migration in one transaction with its generation
 receipt. Before `may_commit`, the local supervisor can claim rollback and restore the previous program. At or
@@ -674,7 +715,7 @@ There is no gate on the bus by method: every manager may call every method and p
 The other ways a manager reaches the apps and the hub follow the same rule (#5923); what names a session without its machine goes by where the session is (the computers listing it, the manager whose conversation it is: `ownsRef`):
 
 - `ws.broadcast` carries only a manager's own types: the ones the managers send (`managerMessageTypes`: the assistant's feed, views, plans, schedule, todos…, its extensions' manager's inbox, mail accounts, extension events…) and the ones its own running extensions declare for `api.broadcast` (their `events`, in its extensions' report, marked `events_declared`); a manager from before that (its report without `events_declared`, or the old report the hub kept from before a restart) may send any type but the hub's, since its extensions' types are not known; never one of the hub's own (`interaction`, `interaction_resolved`, `machines`, `sessions`, `items`, `error`, `fleet`, `look`, `personas`, `hub_update`… `hubMessageTypes`). `TestBroadcastTypes` reads both from the code (`go/ast`). Every object in the message, at any depth, that has a `machine_id`, `session_id` or `conversation` must name the caller's (strings or null). The hub reads the message with exact keys, as the apps do: a key twice in one object, or a key that differs from `type`, `machine_id`, `session_id` or `conversation` only by case, drops it, and the apps get the message as the hub read it (marshalled again), not the manager's bytes, with top-level `manager` set to the sender's id when it is not the assistant the hub starts (a `manager` the message carried is replaced, or taken out of the assistant's: "Clients" below), and without a top-level `event_seq` of its own: only the hub's event log numbers a message, and an `extension_operation`, which the log does not keep, goes without one. Anything else is dropped.
-- `notify.request`: a card's push (`input`) only for a pending card the caller reported, and the hub pushes its own copy of the card, not what the request says of it; any other push (`assistant`, `done`, `reply`, `decide`) only about a computer and session of its own, or none. An extension's push (`hub.push_localized`, `hub.push_background`) likewise names only its own computer and session, and only a pending card of its own (an `interaction_id` nobody has pending is refused too). The rest is refused `no_device`. What goes skips the devices that turned the caller's pushes off ("Clients" below, Push switches).
+- `notify.request`: a card's push (`input`) only for a pending card the caller reported, and the hub pushes its own copy of the card, not what the request says of it; a push in a card's place (`for_card`) only for such a card too; any other push (`assistant`, `done`, `reply`, `decide`) only about a computer and session of its own, or none. An extension's push (`hub.push_localized`, `hub.push_background`) likewise names only its own computer and session, and only a pending card of its own (an `interaction_id` nobody has pending is refused too). The rest is refused `no_device`. What goes skips the devices that turned the caller's pushes off ("Clients" below, Push switches).
 - `app.call` naming a `machine_id` only on a computer of the caller's; the settings it reads or changes through its extensions (`settings.list`, `persona_settings`) are the caller's, not the default manager's.
 - `devices.request` keys are each manager's own: one manager's `devices.request_end` never ends another's request. A card is checked again once kept, so one reported while its computer moved does not stay.
 
@@ -791,9 +832,9 @@ only after the complete live sources have answered. Snapshot data includes no
 prompts, task commands, transcript content or credentials.
 
 Each configured host needs an audited fresh read for this (`SnapshotForUpdate`,
-`server/internal/node/update_inventory_hosts.go`); a host without one fails the
+`server/internal/node/machineops/doctor/update_inventory.go`); a host without one fails the
 inventory. herdr, the Herdr App and Orca have one. Orca's
-(`server/internal/agentexec/termhost/orcahost/update.go`) reads `terminal.list` with its
+(`server/internal/node/agentexec/termhost/orcahost/update.go`) reads `terminal.list` with its
 layouts, a full `worktree.ps` outside the listing's snapshot series and a new
 process scan, none from the listing's caches; either list cut short at Orca's limit,
 a failed `worktree.ps` or an unreadable process table fails it, and Orca not running

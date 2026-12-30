@@ -47,6 +47,7 @@ import persona.core.contracts.generated.TodoAskAnswer
 import persona.core.contracts.generated.TodoAskAnswered
 import persona.core.contracts.generated.TodoAskOutcome
 import persona.core.contracts.generated.TodoBlockerID
+import persona.core.contracts.parseTime
 import persona.core.domain.tasks.CoreTasksStore
 import persona.core.domain.tasks.TodoAnswerDeliveryTracker
 import persona.core.domain.tasks.isRecordedDeliveryRefusal
@@ -225,7 +226,22 @@ class CoreTasksController(
 
     suspend fun patchTask(address: TaskAddress, patch: CoreTaskPatch): Result<Unit> =
         guardedWrite {
-            api.patch(address, patch)
+            val written = api.patch(address, patch).task
+            // A person closing a task in detail has already seen that completion. A failed receipt
+            // leaves the reminder available in Overview and must never prompt a second completion.
+            if (patch.done == true && written.address == address && canWrite) {
+                val done = parseTime(written.doneAt)
+                val seen = parseTime(written.seenAt)
+                if (done != null && (seen == null || seen.isBefore(done))) {
+                    try {
+                        api.setSeen(address, true)
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (_: Exception) {
+                        // Refresh from the hub below even if only the completion succeeded.
+                    }
+                }
+            }
             refreshDetailAndList(address)
         }
 

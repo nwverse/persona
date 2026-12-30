@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/conversationlog/logwire"
@@ -34,10 +35,10 @@ func TestExtensionConversationsListOnlyTheAssistantsOwn(t *testing.T) {
 	if got := strings.Join(ids, ","); got != "main-0000-0000,work-0000-0000" || res.Total != 2 || res.NextOffset != nil {
 		t.Fatalf("%s %+v", got, res)
 	}
-	if m := res.Items[0]; !m.Main || m.Title != "Persona" || m.Origin != OriginUser {
+	if m := res.Items[0]; !m.Main || m.Title != "Persona" || m.Origin != conversationhistory.OriginUser {
 		t.Fatalf("main %+v", m)
 	}
-	if w := res.Items[1]; w.Main || w.Origin != OriginTask {
+	if w := res.Items[1]; w.Main || w.Origin != conversationhistory.OriginTask {
 		t.Fatalf("work %+v", w)
 	}
 	res = assistantwire.AssistantConversationsResult{}
@@ -48,7 +49,7 @@ func TestExtensionConversationsListOnlyTheAssistantsOwn(t *testing.T) {
 		t.Fatalf("page %+v", res)
 	}
 	// With until, a conversation known to have started at or after it is left out (work started at 11:00).
-	s.noteTitle("server", "work-0000-0000", convDay.Add(2*time.Hour), "研究", "一件事")
+	s.titleFixed("server", "work-0000-0000", convDay.Add(2*time.Hour), "研究", "一件事")
 	for until, want := range map[string]string{"2026-01-02T10:59:00Z": "main-0000-0000", "2026-01-02T11:00:00Z": "main-0000-0000",
 		"2026-01-02T11:00:01Z": "main-0000-0000,work-0000-0000"} {
 		var r assistantwire.AssistantConversationsResult
@@ -340,7 +341,7 @@ func TestDurableHistoryCopiesQuietConversations(t *testing.T) {
 	// Claude Code deleted the transcript: no scan lists it, and the node answers not_found for it.
 	f.answerNode("sessions.history", func(string, json.RawMessage) (any, error) { return map[string]any{"rows": []proto.Session{}}, nil })
 	f.answerNode(DeviceSessionItems, func(string, json.RawMessage) (any, error) { return nil, &rpc.Error{Code: "not_found"} })
-	s.originSet(t.Context(), "server", "quiet-chat", OriginUser, "", "")
+	s.originSet(t.Context(), "server", "quiet-chat", conversationhistory.OriginUser, "", "")
 	var res assistantwire.AssistantMessagesResult
 	if err := askConversations(t, s, assistantwire.MethodAssistantMessages, `{"id":"quiet-chat"}`, &res); err != nil || len(res.Messages) != 6 {
 		t.Fatalf("messages of the copy %+v, %v", res, err)

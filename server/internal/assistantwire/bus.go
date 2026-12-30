@@ -12,10 +12,17 @@ import (
 // AssistantID is the bus identity the assistant connects as (a manager's token, hub/bustokens.go).
 const AssistantID = "assistant"
 
+// ConversationStartTimeout is the original budget for preparing and dispatching
+// a conversation. A hub that waits for a late receipt bounds the caller separately.
+const ConversationStartTimeout = 110 * time.Second
+
 // Capabilities a manager names in manager.hello's capabilities (stable names: never renamed or reused).
 const (
 	// CapabilitySessionHandoff prepares a side conversation from its source on the owning manager.
 	CapabilitySessionHandoff = "session_handoff"
+	// CapabilityAgentForks: the manager answers agents.forks, which the hub asks before it carries a session's
+	// conversation into a new session (a branch, a side chat or its promotion, Continue in new chat).
+	CapabilityAgentForks = "agent_forks"
 	// CapabilityBusLanes: the manager can switch the bus to RPC lanes after the hub confirms it.
 	CapabilityBusLanes = "bus_lanes"
 	// CapabilityConfigOwn: the manager reads its own sections of the configuration from its manager.json (owner,
@@ -113,6 +120,9 @@ const (
 	CapabilityAssistantNewSegment = "assistant_new_segment"
 	// CapabilityAssistantDirectionClear promises the direction clear action and history boundary.
 	CapabilityAssistantDirectionClear = "assistant_direction_clear"
+	// CapabilityAssistantTimelineV1 promises optional, source-authoritative timeline display metadata on negotiated
+	// history, feed, segment and mode-change reads. It does not change legacy responses or layout ownership.
+	CapabilityAssistantTimelineV1 = "assistant_timeline_v1"
 	// CapabilityDirectionSessions: the manager files sessions under a direction and reads one direction
 	// (PUT /api/v1/assistant/sessions/{mid}/{sid}/direction, GET /api/v1/assistant/directions/{id}, and the tree's
 	// additive sessions; #11391). The hub lists direction_sessions only while the default manager names it.
@@ -131,6 +141,10 @@ const (
 	CapabilityHTTPBodyStream = "http_body_stream"
 	// CapabilityExtensionInfoAccessScoped: the manager includes its own trust verdict with recognized extension tokens.
 	CapabilityExtensionInfoAccessScoped = "extension_info_access_scoped"
+	// CapabilityQuickActions: the manager accepts typed quick-action discovery and calls (`?quick=1`,
+	// prepare/execute/receipt) and binds tickets and occurrences. The hub forwards it only from the live default
+	// manager, so an older manager keeps explicitly negotiating the legacy client flow.
+	CapabilityQuickActions = "quick_actions"
 	// CapabilityMCPWait: the manager accepts enum-only mcp.wait updates through devices.notify for an explicitly
 	// opted-in MCP call. The hub sends them only when this capability and the call's opaque id are both present.
 	CapabilityMCPWait = "mcp_wait_v1"
@@ -139,8 +153,10 @@ const (
 	// rows). The hub lists the todo_view feature only while every manager whose to-dos it merges names it; until then
 	// clients keep their own rules, and draw a row without `view` as before.
 	CapabilityTodoView = "todo_view"
-	// CapabilityTaskContracts names support for the Core Task wire contract. The manager reports its current
-	// experiment setting separately in Snapshot.TasksKernel.
+	// CapabilityTaskKernelReady seeds Snapshot.TasksKernel on a new connection.
+	// Managers with a conditional kernel must still wait for their first snapshot.
+	CapabilityTaskKernelReady = "tasks_kernel_ready_v1"
+	// CapabilityTaskContracts names support for the Core Task wire contract.
 	CapabilityTaskContracts = "tasks_contracts_v1"
 	// CapabilityTodoRevision: the manager answers GET /api/v1/todos/revision with a cheap validator for the full list's
 	// to-do writes and stable view classes (#13804). The hub lists todo_revision only while every manager whose to-dos it
@@ -179,6 +195,16 @@ const (
 	// /handoff/queue). The hub lists inbox_handoff_images only while every manager whose inbox it merges names it, and
 	// fails closed with 501 if a request carries images for an older manager so they are never silently dropped.
 	CapabilityHandoffImages = "inbox_handoff_images"
+	// CapabilityAssistantAsideImages: the manager accepts images (with or without text) on assistant side chats
+	// (POST /api/v1/assistant/conversations/{id}/aside, #42300). The hub lists assistant_aside_images only while every
+	// manager names it, and fails closed with 501 if a request carries images for an older manager so they are never
+	// silently dropped.
+	CapabilityAssistantAsideImages = "assistant_aside_images"
+	// CapabilityDecisionReplyImages: the manager accepts image attachments (alone or with text) on Needs-you decision
+	// custom replies (POST /api/v1/todos/{id}/asks/{ask}/answer, /tasks/{id}/asks/{ask}/answer and
+	// /assistant/conversations/{id}/route, #45841). The hub lists decision_reply_images only while every connected
+	// manager names it, and fails closed with 501 if a request carries images for an older manager.
+	CapabilityDecisionReplyImages = "decision_reply_images"
 )
 
 // BusLanesHello is the hub's matching opt-in, returned only to a manager that offered lanes.
@@ -338,6 +364,10 @@ const (
 	// the hub sent it (the north star's availability, docs/assistant/north-star.md). An older manager ignores it.
 	EventConversationSent = "session.assistant_sent"
 
+	// EventInputQueued (InputQueued): a send the hub delivered that the node answered queued, told to the machine's
+	// manager (the one session.user_spoke goes to), never to the node.
+	EventInputQueued = "session.input_queued"
+
 	// EventPushDeliveryFailed (PushDeliveryFailed): an alert push targeted at least one APNs/relay device, finished
 	// with zero devices accepting (every device refused or unknown), and no live WebSocket or Web Push delivery took it.
 	// An older manager ignores it.
@@ -381,10 +411,15 @@ const (
 	CodeConversationCompacting = "compacting"
 	// CodeAssistantStartFailed means the assistant could not start before its input was sent.
 	CodeAssistantStartFailed = "assistant_start_failed"
+	// Keep the retryable start code for older managers. The reason distinguishes an unattested resume.
+	ReasonOriginUnavailable  = "origin_attestation_unavailable"
+	OriginUnavailableMessage = "manager origin attestation unavailable; resume refused"
 	// CodeCodexWriterBusy means Codex refused to open a thread that has a writer. No input was delivered.
 	CodeCodexWriterBusy = "codex_writer_busy"
 	// CodeTaskDirectoryMissing distinguishes a missing directory from permission and validation failures.
 	CodeTaskDirectoryMissing = "task_directory_missing"
+	// CodeSupervisionModelIncompatible means the dedicated model cannot run in the receiving conversation.
+	CodeSupervisionModelIncompatible = "supervision_model_incompatible"
 	// CodeSupervisionRuntime means the runtime cannot receive separate supervision instructions. Nothing was sent.
 	CodeSupervisionRuntime = "assistant_supervision_runtime"
 	// CodeSupervisionAccount means the engine supports the channel but this account has not enabled it.
@@ -407,8 +442,12 @@ type HTTPRequest struct {
 	ModeActor *devicewire.Actor `json:"mode_actor,omitempty"`
 	// OwnerAnswer is the hub's verified full-device provenance for a relayed card answer.
 	// It never comes from HTTP headers or the resolution body.
-	OwnerAnswer             bool                                `json:"owner_answer,omitempty"`
-	Caller                  *devicewire.Caller                  `json:"caller,omitempty"`
+	OwnerAnswer bool               `json:"owner_answer,omitempty"`
+	Caller      *devicewire.Caller `json:"caller,omitempty"`
+	// RouteScopes are the hub-authenticated scopes for a scoped device or extension credential, never client headers.
+	// RouteScopesKnown distinguishes an older hub that authorized the route but did not forward its scope inventory.
+	RouteScopes             []string                            `json:"route_scopes,omitempty"`
+	RouteScopesKnown        bool                                `json:"route_scopes_known,omitempty"`
 	ShareAuthority          *devicewire.ShareAuthority          `json:"share_authority,omitempty"`
 	AssistantShareAuthority *devicewire.AssistantShareAuthority `json:"assistant_share_authority,omitempty"`
 	SessionHandoff          *SessionHandoff                     `json:"session_handoff,omitempty"`
@@ -427,11 +466,14 @@ type HTTPRequest struct {
 	// (WithHumanStart). Set by the hub on that route only, never from the request; an older hub never sends it.
 	Human bool `json:"human,omitempty"`
 	// ReplyInput marks a legacy authenticated app start for missing-reply recovery, as in SendParams.
-	ReplyInput bool                `json:"reply_input,omitempty"`
-	Method     string              `json:"method"`
-	Path       string              `json:"path"`
-	Query      string              `json:"query,omitempty"`
-	Header     map[string][]string `json:"header,omitempty"`
+	ReplyInput bool `json:"reply_input,omitempty"`
+	// WaitForStartReceipt tells the manager the hub owns the caller's deadline
+	// and can still record a late answer on this same relay. Older hubs omit it.
+	WaitForStartReceipt bool                `json:"wait_for_start_receipt,omitempty"`
+	Method              string              `json:"method"`
+	Path                string              `json:"path"`
+	Query               string              `json:"query,omitempty"`
+	Header              map[string][]string `json:"header,omitempty"`
 	// AcceptBodyGzip is set by the hub for buffered replies it can pass through to a gzip-capable app.
 	AcceptBodyGzip bool `json:"accept_body_gzip,omitempty"`
 	// BodyStream is set on MethodHTTPStreamed only, in place of Body: where the body comes from.
@@ -442,6 +484,10 @@ type HTTPRequest struct {
 
 // WithContext applies the trusted hub-authenticated fields of p onto ctx.
 func (p HTTPRequest) WithContext(ctx context.Context) context.Context {
+	ctx = WithHTTPRelayPrincipal(ctx, HTTPRelayPrincipal{Scopes: p.RouteScopes, ScopesKnown: p.RouteScopesKnown})
+	if p.WaitForStartReceipt {
+		ctx = WithStartReceiptWait(ctx)
+	}
 	if p.Caller != nil {
 		ctx = devicewire.WithCaller(ctx, *p.Caller)
 	}
@@ -491,10 +537,9 @@ type HTTPResponse struct {
 }
 
 const (
-	StarredImportPath            = "/api/v1/assistant/starred/import"
-	StarredImportPreviewPath     = StarredImportPath + "/preview"
-	StarredImportBodyMax         = 8 << 20
-	RouteBackendWorkspacePrepare = "POST /api/v1/todos/{id}/backend-workspace/prepare"
+	StarredImportPath        = "/api/v1/assistant/starred/import"
+	StarredImportPreviewPath = StarredImportPath + "/preview"
+	StarredImportBodyMax     = 8 << 20
 )
 
 // Routes are the routes the assistant answers (net/http patterns): the hub relays the apps' requests on them as
@@ -598,7 +643,6 @@ var Routes = []string{
 	"POST /api/v1/task-plans/{id}/start",
 	"POST /api/v1/task-plans/{id}/workspace-preview",
 	"POST /api/v1/task-plans/{id}/dismiss",
-	"DELETE /api/v1/todos/{id}/terminal-cleanup",
 	"GET /api/v1/task-trust",
 	"DELETE /api/v1/task-trust",
 	// The todos (the assistant's todos.go, docs/assistant/todos.md).
@@ -608,12 +652,6 @@ var Routes = []string{
 	"GET /api/v1/todos/{id}/images/{image}",   // one attached picture's exact bytes (todo_images.go, #11084)
 	"GET /api/v1/todos/{id}/reports/{report}", // one card report's exact Markdown/text bytes (todo_reports_http.go, #32747)
 	"GET /api/v1/todos/{id}/repositories",
-	"GET /api/v1/todos/{id}/backend-workspace",
-	"GET /api/v1/todos/{id}/backend-workspace/operations/{operation_id}",
-	"POST /api/v1/todos/{id}/backend-workspace/prepare", // RouteBackendWorkspacePrepare; the central list takes no new name
-	"POST /api/v1/todos/{id}/backend-workspace/start",
-	"POST /api/v1/todos/{id}/backend-workspace/cancel",
-	"POST /api/v1/todos/{id}/backend-workspace/cleanup",
 	"GET /api/v1/todos/{id}/workspace-rules",
 	"PUT /api/v1/todos/{id}/workspace-rules",
 	"POST /api/v1/todos/{id}/workspace-naming/preview",
@@ -654,7 +692,6 @@ var Routes = []string{
 	"POST /api/v1/todos/{id}/done-check",
 	"POST /api/v1/todos/{id}/retry",
 	"POST /api/v1/todos/{id}/start/answer", // the startup question a task's start stopped on, answered (start_answer.go, #10365)
-	"POST /api/v1/todos/retitle",
 	"POST /api/v1/todos/import/reminders",
 	// Its settings and its main conversation (profile.go, start.go).
 	"GET /api/v1/assistant",
@@ -719,32 +756,6 @@ var Routes = []string{
 	"GET /api/v1/kb/selection",
 	"PUT /api/v1/kb/selection",
 	"GET /api/v1/kb/selection/candidates",
-	// The phone's recordings (kb_recordings.go there, docs/protocol/protocol.md "Recording sync").
-	"PUT /api/v1/recordings/{id}",
-	"DELETE /api/v1/recordings/{id}",
-	"GET /api/v1/recordings",
-	"POST /api/v1/recordings/{id}/minutes",
-	"POST /api/v1/recordings/{id}/minutes/todos",
-	// The owner's name from the web (#8877).
-	"PUT /api/v1/recordings/{id}/title",
-	// All-day recordings' appends (kb_day.go there, #4741).
-	"POST /api/v1/recordings/{id}/segments",
-	// Attending a meeting (meeting_live.go there, docs/assistant/meeting-minutes.md "Attending a meeting").
-	"POST /api/v1/recordings/{id}/live",
-	"GET /api/v1/recordings/{id}/live",
-	"POST /api/v1/recordings/{id}/ask",
-	// The meeting conversation (meeting_room.go there, docs/assistant/meeting-minutes.md "Meeting conversation (#3862)").
-	"PUT /api/v1/recordings/{id}/private",
-	"POST /api/v1/recordings/{id}/just-me",
-	"POST /api/v1/recordings/{id}/followup",
-	// A meeting handed to an Agent after it (meeting_handoff.go there, #8852).
-	"POST /api/v1/recordings/{id}/handoff",
-	// Its photo writes (the read-only GETs are the knowledge base's own, kb_recordings.go).
-	"POST /api/v1/recordings/{id}/photos",
-	"DELETE /api/v1/recordings/{id}/photos/{n}",
-	// Hub transcription's gap uploads (meeting_transcribe.go there, "Phase 5: hub transcription"); its audio socket is
-	// one of SocketRoutes.
-	"PUT /api/v1/recordings/{id}/audio",
 }
 
 // SocketRoutes are the assistant's routes that upgrade to a WebSocket. The hub relays them over a relay stream
@@ -757,4 +768,4 @@ const (
 	A2ACard         = "GET /api/v1/a2a/{mid}/{sid}/.well-known/agent-card.json"
 )
 
-var SocketRoutes = []string{"GET /api/v1/recordings/{id}/audio", DictationSocket, A2ARPC, A2ACard}
+var SocketRoutes = []string{RecordingAudioSocketRoute, DictationSocket, A2ARPC, A2ACard}

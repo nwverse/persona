@@ -1,3 +1,5 @@
+//go:build !node_shard || node_codex
+
 package node
 
 import (
@@ -9,6 +11,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/proto"
+	usagemeterlocal "github.com/nwverse/persona/server/internal/usagemeter/local"
 )
 
 func TestOldCodexOpaqueTranscriptReadableWithoutInventory(t *testing.T) {
@@ -16,7 +19,7 @@ func TestOldCodexOpaqueTranscriptReadableWithoutInventory(t *testing.T) {
 		t.Run(map[bool]string{false: "history", true: "native_archive"}[archived], func(t *testing.T) {
 			n := remoteTestNode(t) // Empty registry models a restarted node.
 			base := t.TempDir()
-			old := time.Now().Add(-2 * codexWindow)
+			old := time.Now().Add(-2 * usagemeterlocal.CodexWindow)
 			writeRollout(t, base, remoteRaw, "/wanted", old, old,
 				`{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"UserMessage","id":"u1","content":[{"type":"text","text":"retained old transcript"}]}}}`)
 			home := canonicalCodexHome(filepath.Join(base, ".codex"), n.home)
@@ -74,7 +77,7 @@ func TestOldCodexOpaqueTranscriptReadableWithoutInventory(t *testing.T) {
 func TestOldCodexOpaqueTranscriptRejectsOtherHomesAndEscapingSymlinks(t *testing.T) {
 	n := remoteTestNode(t)
 	base := t.TempDir()
-	old := time.Now().Add(-2 * codexWindow)
+	old := time.Now().Add(-2 * usagemeterlocal.CodexWindow)
 	writeRollout(t, base, remoteRaw, "/private", old, old)
 	home := canonicalCodexHome(filepath.Join(base, ".codex"), n.home)
 	id := codexSourceID(home, remoteRaw, n.codexInventory().LegacyHome)
@@ -93,5 +96,24 @@ func TestOldCodexOpaqueTranscriptRejectsOtherHomesAndEscapingSymlinks(t *testing
 	allowedID := codexSourceID(allowed, remoteRaw, n.codexInventory().LegacyHome)
 	if got := n.transcriptPath(allowedID); got != "" {
 		t.Fatalf("escaped home via symlink: %s", got)
+	}
+}
+
+// TestOldCodexLookupConcurrentInitSharesMap guards the locked first-use oldCache init against a race and split maps.
+func TestOldCodexLookupConcurrentInitSharesMap(t *testing.T) {
+	n := remoteTestNode(t)
+	start, done := make(chan struct{}), make(chan struct{}, 32)
+	write := func(i int) { n.opaqueTranscriptLookup().Resolve(string(rune('a'+i)), "", nil, nil, true) }
+	for i := range 32 {
+		go func(i int) { <-start; write(i); done <- struct{}{} }(i)
+	}
+	close(start)
+	for range 32 {
+		<-done
+	}
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if len(n.oldCache) != 32 {
+		t.Fatalf("concurrent first-use lookups split oldCache: len=%d, want 32", len(n.oldCache))
 	}
 }

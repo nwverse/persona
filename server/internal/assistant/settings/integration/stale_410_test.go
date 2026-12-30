@@ -13,18 +13,35 @@ import (
 	"github.com/coder/websocket"
 
 	"github.com/nwverse/persona/server/internal/assistant"
+	"github.com/nwverse/persona/server/internal/assistant/convpins/pintest"
 	g "github.com/nwverse/persona/server/internal/assistant/convtags/grouptest"
 	"github.com/nwverse/persona/server/internal/assistant/fleetview"
+	"github.com/nwverse/persona/server/internal/assistant/ports"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
+	"github.com/nwverse/persona/server/internal/assistant/settings/featurechoice/choicetest"
+	"github.com/nwverse/persona/server/internal/assistant/settings/permissions"
+	"github.com/nwverse/persona/server/internal/assistant/settings/savedtest"
 	w "github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/larkhost"
 	"github.com/nwverse/persona/server/internal/modapi"
+	"github.com/nwverse/persona/server/internal/moduleswitch"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
+
+// skipWithoutLarkLayer guards the Feishu card-callback assertions: in the persona_core_only build the lark module is
+// compiled out and the assistant serves larkhost.None, so those callbacks cannot exist. The same cases run fully in
+// the normal build.
+func skipWithoutLarkLayer(t *testing.T) {
+	t.Helper()
+	if !larkhost.InBuild(moduleswitch.Set{}) {
+		t.Skip("lark module is not in this build")
+	}
+}
 
 type stale410Outcome struct {
 	status string
@@ -45,7 +62,7 @@ func newStale410Store(t *testing.T) *stale410Store {
 		outcomes:     map[string]stale410Outcome{},
 	}
 	auto := false
-	g.Put(t, st, settings.ProfileKey, assistant.Settings{PinnedDirectionsMigrated: true, AutoApproveReversibleSettings: &auto})
+	g.Put(t, st, settings.ProfileKey, assistant.Settings{Permissions: savedtest.With(permissions.Settings{}, "auto_approve_reversible_settings", &auto), Lists: pintest.Migrated()})
 	return st
 }
 
@@ -117,6 +134,11 @@ type stale410Env struct {
 
 func newStale410BusEnv(t *testing.T, st *stale410Store) *stale410Env {
 	t.Helper()
+	return newStale410BusEnvOn(t, st, func(d stale410Devices) ports.Devices { return d })
+}
+
+func newStale410BusEnvOn(t *testing.T, st *stale410Store, on func(stale410Devices) ports.Devices) *stale410Env {
+	t.Helper()
 	ctx, cancel := context.WithCancel(t.Context())
 	cards := make(chan proto.Interaction, 16)
 	var seenMu sync.Mutex
@@ -124,8 +146,8 @@ func newStale410BusEnv(t *testing.T, st *stale410Store) *stale410Env {
 	peerReady := make(chan *rpc.Peer, 1)
 
 	fleetHub := newFleetTestHub(false, assistant.Device{ID: "server", Online: true, Reachable: true})
-	fleetHub.sessions["server"] = []proto.Session{{MachineID: "server", SessionID: "conv1", Assistant: true}}
-	devs := stale410Devices{menuDevices{&fleetTestDevices{hub: fleetHub}}}
+	fleetHub.sessions["server"] = []proto.Session{{MachineID: "server", SessionID: "conv1", Assistant: true}, {MachineID: "server", SessionID: "codex-terminal", Agent: "codex"}}
+	devs := on(stale410Devices{menuDevices{&fleetTestDevices{hub: fleetHub}}})
 
 	wsSrv := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
 		ws, err := websocket.Accept(rw, r, nil)
@@ -305,7 +327,7 @@ func TestStaleResolveHTTP410ConcurrentDoubleClickAndPostFinish(t *testing.T) {
 		close(enteredApply)
 		<-releaseApply
 		// Mutate profile while Click 1 is inside op.Apply so CAS loses with ErrStale.
-		g.Put(t, st, settings.ProfileKey, assistant.Settings{PinnedDirectionsMigrated: true, UILabs: w.UILabs{MainContextMenu: w.LabOff}})
+		g.Put(t, st, settings.ProfileKey, assistant.Settings{Features: choicetest.Labs(w.UILabs{MainContextMenu: w.LabOff}), Lists: pintest.Migrated()})
 	}
 
 	type httpRes struct {
@@ -362,12 +384,13 @@ func TestStaleResolveHTTP410ConcurrentDoubleClickAndPostFinish(t *testing.T) {
 }
 
 func TestStaleResolveChannelCallbackAndPostFinishSecondClick(t *testing.T) {
+	skipWithoutLarkLayer(t)
 	st := newStale410Store(t)
 	env := newStale410BusEnv(t, st)
 	card, done := env.pendingMenu(t, t.Context(), menuSet)
 
 	// Make the pending approval stale before the channel callback runs.
-	g.Put(t, st, settings.ProfileKey, assistant.Settings{PinnedDirectionsMigrated: true, UILabs: w.UILabs{MainContextMenu: w.LabOff}})
+	g.Put(t, st, settings.ProfileKey, assistant.Settings{Features: choicetest.Labs(w.UILabs{MainContextMenu: w.LabOff}), Lists: pintest.Migrated()})
 
 	ev, err := json.Marshal(map[string]any{
 		"action":  map[string]any{"value": map[string]any{"a": "ix", "id": card.ID, "allow": "1"}},
@@ -437,22 +460,25 @@ func TestCallerGoneOutcomePreservesReasonAndNoCheckmark(t *testing.T) {
 	code, body := env.httpResolve(t, card.ID, "zh-Hans", `{"allow":true}`)
 	assertGone410Body(t, "late caller_gone HTTP", code, body, "approval_cancelled", "caller_gone", "未执行（发起方已停止等待）")
 
-	// A late channel callback also surfaces caller_gone warning without checkmark.
-	ev, _ := json.Marshal(map[string]any{
-		"action":  map[string]any{"value": map[string]any{"a": "ix", "id": card.ID, "allow": "1"}},
-		"context": map[string]any{"open_message_id": "om_cg_cb", "open_chat_id": "oc_cg"},
+	t.Run("late channel callback after caller gone", func(t *testing.T) {
+		skipWithoutLarkLayer(t)
+		// A late channel callback also surfaces caller_gone warning without checkmark.
+		ev, _ := json.Marshal(map[string]any{
+			"action":  map[string]any{"value": map[string]any{"a": "ix", "id": card.ID, "allow": "1"}},
+			"context": map[string]any{"open_message_id": "om_cg_cb", "open_chat_id": "oc_cg"},
+		})
+		resp, err := env.svc.FeishuAction(t.Context(), assistant.FeishuAction{Event: ev, Action: "owner_cg"})
+		if err != nil || resp == nil || resp.Toast == nil || resp.Card == nil {
+			t.Fatalf("FeishuAction caller_gone = (%+v, %v)", resp, err)
+		}
+		if resp.Toast.Type != "warning" || resp.Toast.Content != "Not applied (caller stopped waiting)" {
+			t.Fatalf("caller_gone toast = %+v", resp.Toast)
+		}
+		rawCard, _ := json.Marshal(resp.Card.Data)
+		if cs := string(rawCard); strings.Contains(cs, "✓") || strings.Contains(cs, "Dismissed") || !strings.Contains(cs, "Not applied (caller stopped waiting)") {
+			t.Fatalf("caller_gone card = %s", cs)
+		}
 	})
-	resp, err := env.svc.FeishuAction(t.Context(), assistant.FeishuAction{Event: ev, Action: "owner_cg"})
-	if err != nil || resp == nil || resp.Toast == nil || resp.Card == nil {
-		t.Fatalf("FeishuAction caller_gone = (%+v, %v)", resp, err)
-	}
-	if resp.Toast.Type != "warning" || resp.Toast.Content != "Not applied (caller stopped waiting)" {
-		t.Fatalf("caller_gone toast = %+v", resp.Toast)
-	}
-	rawCard, _ := json.Marshal(resp.Card.Data)
-	if cs := string(rawCard); strings.Contains(cs, "✓") || strings.Contains(cs, "Dismissed") || !strings.Contains(cs, "Not applied (caller stopped waiting)") {
-		t.Fatalf("caller_gone card = %s", cs)
-	}
 }
 
 func TestConcurrentDoubleClickSuccessReturnsIdempotent200(t *testing.T) {
@@ -511,4 +537,119 @@ func TestConcurrentDoubleClickSuccessReturnsIdempotent200(t *testing.T) {
 	if got := st.answererCount(); got != 1 {
 		t.Fatalf("cardanswer.Record count = %d, want 1", got)
 	}
+}
+
+func (e *stale410Env) pendingMenuFor(t *testing.T, ctx context.Context, session, args string) (proto.Interaction, <-chan proto.ToolResult) {
+	t.Helper()
+	done := make(chan proto.ToolResult, 1)
+	go func() { done <- callSettingsTool(ctx, e.svc, session, json.RawMessage(args)) }()
+	timer := time.NewTimer(5 * time.Second)
+	defer timer.Stop()
+	select {
+	case card := <-e.cards:
+		return card, done
+	case got := <-done:
+		t.Fatalf("expected approval card for %s, got %s", session, labResultText(got))
+	case <-timer.C:
+		t.Fatalf("timed out waiting for approval card for %s", session)
+	}
+	return proto.Interaction{}, nil
+}
+
+func TestOneShotPreparedApprovalRefusesStaleAndExpiredAllow(t *testing.T) {
+	t.Run("stale_allow_matches_online_410", func(t *testing.T) {
+		runStaleCase := func(t *testing.T, session string, wantClarify bool) (int, map[string]any) {
+			t.Helper()
+			st := newStale410Store(t)
+			env := newStale410BusEnv(t, st)
+			card, done := env.pendingMenuFor(t, t.Context(), session, menuSet)
+			if card.CanClarify != wantClarify {
+				t.Fatalf("session %q card.CanClarify = %v, want %v", session, card.CanClarify, wantClarify)
+			}
+			// Mutate profile while the card is pending so Apply fails with ErrStale.
+			g.Put(t, st, settings.ProfileKey, assistant.Settings{Features: choicetest.Labs(w.UILabs{MainContextMenu: w.LabOff}), Lists: pintest.Migrated()})
+
+			code, body := env.httpResolve(t, card.ID, "en", `{"allow":true}`)
+			assertGone410Body(t, session+" stale allow", code, body, "approval_stale", "stale", "Not applied (request is no longer current)")
+
+			toolRes := <-done
+			if !strings.Contains(labResultText(toolRes), "fresh approval") {
+				t.Fatalf("%s tool result = %s", session, labResultText(toolRes))
+			}
+			if got := st.answererCount(); got != 0 {
+				t.Fatalf("%s cardanswer.Record = %d, want 0", session, got)
+			}
+			code2, body2 := env.httpResolve(t, card.ID, "en", `{"allow":true}`)
+			assertGone410Body(t, session+" repeat stale allow", code2, body2, "approval_stale", "stale", "Not applied (request is no longer current)")
+			return code, body
+		}
+
+		onlineCode, onlineBody := runStaleCase(t, "conv1", true)
+		offlineCode, offlineBody := runStaleCase(t, "offline-conv", false)
+		if offlineCode != onlineCode || offlineBody["code"] != onlineBody["code"] || offlineBody["reason"] != onlineBody["reason"] ||
+			offlineBody["status"] != onlineBody["status"] || offlineBody["error"] != onlineBody["error"] {
+			t.Fatalf("one-shot stale response (%d, %v) differs from online (%d, %v)", offlineCode, offlineBody, onlineCode, onlineBody)
+		}
+	})
+
+	t.Run("caller_gone_matches_online_410", func(t *testing.T) {
+		st := newStale410Store(t)
+		env := newStale410BusEnv(t, st)
+		callerCtx, cancelCaller := context.WithCancel(t.Context())
+		card, done := env.pendingMenuFor(t, callerCtx, "offline-conv", menuSet)
+		if card.CanClarify {
+			t.Fatal("offline session card must use one-shot non-clarifiable path")
+		}
+		cancelCaller()
+		<-done
+
+		code, body := env.httpResolve(t, card.ID, "en", `{"allow":true}`)
+		assertGone410Body(t, "offline caller_gone", code, body, "approval_cancelled", "caller_gone", "Not applied (caller stopped waiting)")
+	})
+
+	t.Run("deny_and_unexpired_allow_unchanged", func(t *testing.T) {
+		for _, tc := range []struct {
+			name        string
+			session     string
+			wantClarify bool
+		}{
+			{name: "offline_oneshot", session: "offline-conv", wantClarify: false},
+			{name: "online", session: "conv1", wantClarify: true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				// Deny leaves the setting unchanged and returns 200.
+				stDeny := newStale410Store(t)
+				envDeny := newStale410BusEnv(t, stDeny)
+				denyCard, denyDone := envDeny.pendingMenuFor(t, t.Context(), tc.session, menuSet)
+				if denyCard.CanClarify != tc.wantClarify {
+					t.Fatalf("CanClarify = %v, want %v", denyCard.CanClarify, tc.wantClarify)
+				}
+				code, body := envDeny.httpResolve(t, denyCard.ID, "en", `{"allow":false}`)
+				if code != http.StatusOK || body["ok"] != true {
+					t.Fatalf("deny = (%d, %v), want 200 ok", code, body)
+				}
+				if res := <-denyDone; res.IsError || !strings.Contains(labResultText(res), "declined") {
+					t.Fatalf("deny tool result = %+v", res)
+				}
+
+				// Unexpired Allow applies the setting and returns 200.
+				stAllow := newStale410Store(t)
+				envAllow := newStale410BusEnv(t, stAllow)
+				allowCard, allowDone := envAllow.pendingMenuFor(t, t.Context(), tc.session, menuSet)
+				if allowCard.CanClarify != tc.wantClarify {
+					t.Fatalf("CanClarify = %v, want %v", allowCard.CanClarify, tc.wantClarify)
+				}
+				code, body = envAllow.httpResolve(t, allowCard.ID, "en", `{"allow":true}`)
+				if code != http.StatusOK || body["ok"] != true {
+					t.Fatalf("unexpired allow = (%d, %v), want 200 ok", code, body)
+				}
+				if res := <-allowDone; res.IsError || !strings.Contains(labResultText(res), "Saved "+menuKey) {
+					t.Fatalf("unexpired allow tool result = %+v", res)
+				}
+				if got := stAllow.answererCount(); got != 1 {
+					t.Fatalf("cardanswer.Record = %d, want 1", got)
+				}
+			})
+		}
+	})
 }

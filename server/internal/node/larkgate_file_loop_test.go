@@ -9,13 +9,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // Sanitized shapes of the two commands in #15860 that raised a whole-command card in bypass mode although neither
 // writes to Lark, and the shapes around them that must still ask. Only the classifier and the approval adapters see
 // these strings; nothing runs them. The helper's lark-cli knows `docs +fetch` (read) and `docs +create` (write);
-// `im +threads-messages-list` and `im +chat-messages-list` are known reads without metadata (larkCLIKnownReads).
+// `im +threads-messages-list` and `im +chat-messages-list` are known reads without metadata (LarkCLIKnownReads).
 
 // The two commands of #15860 outside an assistant conversation in bypass mode (default, plan, a space, another agent)
 // are read as before the change: the same decision and the same whole-command card.
@@ -57,7 +58,7 @@ func TestLarkFileLoopAndVariableNoteOtherModes(t *testing.T) {
 			n.mu.Lock()
 			n.setPolicy(cfg, time.Now().Add(time.Hour))
 			if tc.assistant {
-				n.processes.Register(sid, "", &assistantProc{id: sid, agent: "claude", exited: make(chan struct{})})
+				n.processes.Register(sid, "", testProc(agentexec.ProcessStart{ID: sid, Agent: "claude"}))
 			}
 			n.mu.Unlock()
 			n.persistModes(sid, tc.mode, "")

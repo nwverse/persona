@@ -3,9 +3,11 @@ package checkpointrewind
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -33,8 +35,6 @@ func (p repoPort) Git(ctx context.Context, dir string, env []string, args ...str
 func (p repoPort) GitDir(cwd string) (string, error) { return cwd, nil }
 
 func (p repoPort) SessionCwd(string) string { return "" }
-
-func (p repoPort) Lock(string) func() { return func() {} }
 
 func (p repoPort) WorktreeBase(root string) string {
 	if p.rootBase {
@@ -131,6 +131,56 @@ func TestListOutsideGitIsTypedNotGit(t *testing.T) {
 	_, err := List(context.Background(), repoPort{t: t}, "session-1", t.TempDir())
 	if re, ok := errors.AsType[*rpc.Error](err); !ok || re.Code != proto.CodeNotGit {
 		t.Fatalf("List outside Git = %v, want rpc code %q", err, proto.CodeNotGit)
+	}
+}
+
+// failingGit is repoPort whose Git refuses one subcommand, as a damaged repository or a held lock would.
+type failingGit struct {
+	repoPort
+	fail string
+}
+
+func (p failingGit) Git(ctx context.Context, dir string, env []string, args ...string) (string, error) {
+	if len(args) > 0 && args[0] == p.fail {
+		return "", errors.New(p.fail + " failed")
+	}
+	return p.repoPort.Git(ctx, dir, env, args...)
+}
+
+// A folder that is gone or that the node does not know is no_folder, which the caller also answers as "no
+// checkpoints"; a Git command that cannot read them is checkpoints_unreadable with its reason (#36558).
+func TestListAndRestoreRefusalsAreTyped(t *testing.T) {
+	ctx := context.Background()
+	coded := func(err error, code string) *rpc.Error {
+		t.Helper()
+		re, ok := errors.AsType[*rpc.Error](err)
+		if !ok || re.Code != code {
+			t.Fatalf("refusal = %v, want rpc code %q", err, code)
+		}
+		return re
+	}
+	_, err := List(ctx, repoPort{t: t}, "session-1", "")
+	coded(err, proto.CodeNoFolder)
+	gone := filepath.Join(t.TempDir(), "removed-worktree")
+	_, err = List(ctx, repoPort{t: t}, "session-1", gone)
+	coded(err, proto.CodeNoFolder)
+	_, err = RestoreTurn(ctx, repoPort{t: t}, "session-1", 1, gone)
+	coded(err, proto.CodeNoFolder)
+
+	dir, p := newRepo(t)
+	p.write("a.txt", "one")
+	p.snapshot(1)
+	_, err = List(ctx, failingGit{repoPort: p, fail: "for-each-ref"}, "session-1", dir)
+	if re := coded(err, proto.CodeCheckpointsUnreadable); !strings.Contains(re.Message, "for-each-ref failed") {
+		t.Fatalf("message = %q, want the Git failure named", re.Message)
+	}
+	_, err = RestoreTurn(ctx, failingGit{repoPort: p, fail: "for-each-ref"}, "session-1", 1, dir)
+	coded(err, proto.CodeCheckpointsUnreadable)
+	_, err = List(ctx, failingGit{repoPort: p, fail: "rev-parse"}, "session-1", dir)
+	coded(err, proto.CodeNotGit)
+	points, err := List(ctx, p, "session-1", dir)
+	if err != nil || len(points) != 1 {
+		t.Fatalf("List = %v, %v; want the one checkpoint", points, err)
 	}
 }
 
@@ -360,6 +410,286 @@ func TestRestoreTurnHandlesRenamesUnchangedUntrackedAndStagedState(t *testing.T)
 		files := res["files"].([]string)
 		if res["restored"].(int) != 1 || res["removed"].(int) != 1 || strings.Join(files, ",") != "+p/x,-p/extra" {
 			t.Fatalf("restore summary = restored:%v removed:%v files:%v, want 1/1 [+p/x -p/extra]", res["restored"], res["removed"], files)
+		}
+	})
+}
+
+func TestPreviewTurnIsReadOnlyAndBounded(t *testing.T) {
+	t.Run("lists restored and removed files without touching HEAD, index, or working tree", func(t *testing.T) {
+		dir, port := newRepo(t)
+		port.write("a.txt", "base\n")
+		port.write(".gitignore", "ignored.txt\n")
+		mustGit(t, port, "add", "-A")
+		mustGit(t, port, "commit", "-q", "-m", "base")
+		port.write("a.txt", "turn one\n")
+		port.write("kept.txt", "at turn one\n")
+		port.write("ignored.txt", "ignored\n")
+		first := port.snapshot(1)
+
+		// Mutate workspace after turn 1.
+		port.write("a.txt", "edited after\n")
+		if err := os.Remove(filepath.Join(dir, "kept.txt")); err != nil {
+			t.Fatal(err)
+		}
+		port.write("extra.txt", "created later\n")
+		gitDir := filepath.Join(dir, ".git")
+		indexBefore, err := os.ReadFile(filepath.Join(gitDir, "index"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		headBefore := strings.TrimSpace(mustGit(t, port, "rev-parse", "HEAD"))
+		refsBefore := mustGit(t, port, "for-each-ref", "refs/persona/checkpoints/")
+
+		preview, err := PreviewTurn(context.Background(), port, "session-1", 1, dir)
+		if err != nil {
+			t.Fatalf("PreviewTurn: %v", err)
+		}
+		if preview.Turn != 1 || preview.Hash != first || preview.Ref != RefName("session-1", 1) {
+			t.Fatalf("preview identity = %+v", preview)
+		}
+		if preview.RestoreCount != 2 || preview.RemoveCount != 1 || preview.Truncated || preview.Limit != PreviewFileLimit {
+			t.Fatalf("preview counts = %+v", preview)
+		}
+		if !slices.Equal(preview.RestoreFiles, []string{"a.txt", "kept.txt"}) || !slices.Equal(preview.RemoveFiles, []string{"extra.txt"}) {
+			t.Fatalf("preview files = restore:%v remove:%v", preview.RestoreFiles, preview.RemoveFiles)
+		}
+
+		// Strictly read-only: working tree, real index, HEAD, and checkpoint refs are unchanged.
+		if got := read(t, dir, "a.txt"); got != "edited after\n" {
+			t.Fatalf("a.txt mutated during preview: %q", got)
+		}
+		if _, err := os.Stat(filepath.Join(dir, "kept.txt")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("kept.txt recreated during preview: %v", err)
+		}
+		if got := read(t, dir, "extra.txt"); got != "created later\n" {
+			t.Fatalf("extra.txt mutated during preview: %q", got)
+		}
+		indexAfter, err := os.ReadFile(filepath.Join(gitDir, "index"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(indexAfter) != string(indexBefore) {
+			t.Fatal("real index changed during PreviewTurn")
+		}
+		if got := strings.TrimSpace(mustGit(t, port, "rev-parse", "HEAD")); got != headBefore {
+			t.Fatalf("HEAD changed during PreviewTurn: %s vs %s", got, headBefore)
+		}
+		if refsAfter := mustGit(t, port, "for-each-ref", "refs/persona/checkpoints/"); refsAfter != refsBefore {
+			t.Fatalf("checkpoint refs changed during PreviewTurn:\n%s\nvs\n%s", refsAfter, refsBefore)
+		}
+	})
+
+	t.Run("truncates samples at PreviewFileLimit while preserving exact totals", func(t *testing.T) {
+		dir, port := newRepo(t)
+		port.write("base.txt", "base\n")
+		mustGit(t, port, "add", "-A")
+		mustGit(t, port, "commit", "-q", "-m", "base")
+		for i := range PreviewFileLimit + 7 {
+			port.write(fmt.Sprintf("r-%03d.txt", i), "v1\n")
+		}
+		port.snapshot(1)
+		for i := range PreviewFileLimit + 7 {
+			port.write(fmt.Sprintf("r-%03d.txt", i), "v2\n")
+		}
+		for i := range PreviewFileLimit + 4 {
+			port.write(fmt.Sprintf("d-%03d.txt", i), "added\n")
+		}
+
+		preview, err := PreviewTurn(context.Background(), port, "session-1", 1, dir)
+		if err != nil {
+			t.Fatalf("PreviewTurn: %v", err)
+		}
+		if preview.RestoreCount != PreviewFileLimit+7 || preview.RemoveCount != PreviewFileLimit+4 {
+			t.Fatalf("totals = restore:%d remove:%d", preview.RestoreCount, preview.RemoveCount)
+		}
+		if len(preview.RestoreFiles) != PreviewFileLimit || len(preview.RemoveFiles) != PreviewFileLimit || !preview.Truncated {
+			t.Fatalf("samples = restore:%d remove:%d truncated:%v", len(preview.RestoreFiles), len(preview.RemoveFiles), preview.Truncated)
+		}
+		if preview.RestoreFiles[0] != "r-000.txt" || preview.RemoveFiles[0] != "d-000.txt" {
+			t.Fatalf("samples not sorted: restore[0]=%q remove[0]=%q", preview.RestoreFiles[0], preview.RemoveFiles[0])
+		}
+	})
+
+	t.Run("returns typed errors for missing turn, non-git, and gone folder", func(t *testing.T) {
+		ctx := context.Background()
+		_, err := PreviewTurn(ctx, repoPort{t: t}, "session-1", 1, t.TempDir())
+		if re, ok := errors.AsType[*rpc.Error](err); !ok || re.Code != proto.CodeNotGit {
+			t.Fatalf("outside Git = %v, want %q", err, proto.CodeNotGit)
+		}
+		_, err = PreviewTurn(ctx, repoPort{t: t}, "session-1", 1, filepath.Join(t.TempDir(), "gone"))
+		if re, ok := errors.AsType[*rpc.Error](err); !ok || re.Code != proto.CodeNoFolder {
+			t.Fatalf("gone folder = %v, want %q", err, proto.CodeNoFolder)
+		}
+		dir, port := newRepo(t)
+		port.write("a.txt", "v1\n")
+		port.snapshot(1)
+		_, err = PreviewTurn(ctx, port, "session-1", 99, dir)
+		if re, ok := errors.AsType[*rpc.Error](err); !ok || re.Code != "checkpoint_not_found" {
+			t.Fatalf("missing turn = %v, want checkpoint_not_found", err)
+		}
+	})
+}
+
+func TestRestoreAndPreviewPreservePersonaIgnoredPaths(t *testing.T) {
+	t.Run("restore and preview never delete or overwrite tracked, untracked, or staged ignored files", func(t *testing.T) {
+		dir, port := newRepo(t)
+		if err := os.MkdirAll(filepath.Join(dir, "assets"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(dir, "src"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		port.write(IgnoreFileName, "assets/*\n!assets/manifest.json\n")
+		port.write("assets/big.png", "asset-v1\n")
+		port.write("assets/del.png", "asset-del-v1\n")
+		port.write("assets/manifest.json", `{"v":1}`+"\n")
+		port.write("src/app.go", "package src // v1\n")
+		mustGit(t, port, "add", "-A")
+		mustGit(t, port, "commit", "-q", "-m", "base")
+
+		// Turn 1: modify non-excluded code and negated manifest, capture via real PlanCapture + StageCapture.
+		port.write("src/app.go", "package src // turn1\n")
+		port.write("assets/manifest.json", `{"v":2}`+"\n")
+		commit1, skip := captureWithPlan(t, port, dir, 1024, 1024)
+		if skip != "" || commit1 == "" {
+			t.Fatalf("turn 1 capture failed: commit=%q skip=%q", commit1, skip)
+		}
+		mustGit(t, port, "update-ref", RefName("session-1", 1), commit1)
+
+		// Turn 2: mutate non-excluded code AND mutate excluded assets in every state (edit, delete, untracked, staged-new).
+		port.write("src/app.go", "package src // turn2\n")
+		port.write("src/extra.go", "package src // extra\n")
+		port.write("assets/manifest.json", `{"v":3}`+"\n")
+		port.write("assets/big.png", "asset-v2-user-edit\n")
+		if err := os.Remove(filepath.Join(dir, "assets", "del.png")); err != nil {
+			t.Fatal(err)
+		}
+		port.write("assets/new_untracked.png", "untracked-asset\n")
+		port.write("assets/new_staged.png", "staged-asset\n")
+		mustGit(t, port, "add", "assets/new_staged.png")
+
+		// PreviewTurn must not list any excluded asset for restore or removal.
+		preview, err := PreviewTurn(context.Background(), port, "session-1", 1, dir)
+		if err != nil {
+			t.Fatalf("PreviewTurn: %v", err)
+		}
+		if !slices.Equal(preview.RestoreFiles, []string{"assets/manifest.json", "src/app.go"}) {
+			t.Fatalf("PreviewTurn RestoreFiles = %v, want [assets/manifest.json src/app.go]", preview.RestoreFiles)
+		}
+		if !slices.Equal(preview.RemoveFiles, []string{"src/extra.go"}) {
+			t.Fatalf("PreviewTurn RemoveFiles = %v, want [src/extra.go]", preview.RemoveFiles)
+		}
+
+		// RestoreTurn must revert non-excluded files and leave every excluded asset untouched.
+		indexBefore, err := os.ReadFile(filepath.Join(dir, ".git", "index"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		headBefore := strings.TrimSpace(mustGit(t, port, "rev-parse", "HEAD"))
+
+		res, err := RestoreTurn(context.Background(), port, "session-1", 1, dir)
+		if err != nil {
+			t.Fatalf("RestoreTurn: %v", err)
+		}
+		if res["restored"].(int) != 2 || res["removed"].(int) != 1 {
+			t.Fatalf("restore counts = restored:%v removed:%v files:%v, want 2/1", res["restored"], res["removed"], res["files"])
+		}
+		if got := read(t, dir, "src/app.go"); got != "package src // turn1\n" {
+			t.Fatalf("src/app.go = %q, want turn1", got)
+		}
+		if got := read(t, dir, "assets/manifest.json"); got != "{\"v\":2}\n" {
+			t.Fatalf("negated assets/manifest.json = %q, want v2", got)
+		}
+		if _, err := os.Stat(filepath.Join(dir, "src", "extra.go")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("src/extra.go still exists: %v", err)
+		}
+		// Excluded files: never overwritten, never deleted, never resurrected.
+		if got := read(t, dir, "assets/big.png"); got != "asset-v2-user-edit\n" {
+			t.Fatalf("excluded assets/big.png was overwritten: %q", got)
+		}
+		if got := read(t, dir, "assets/new_untracked.png"); got != "untracked-asset\n" {
+			t.Fatalf("excluded untracked assets/new_untracked.png was deleted or altered: %q", got)
+		}
+		if got := read(t, dir, "assets/new_staged.png"); got != "staged-asset\n" {
+			t.Fatalf("excluded staged assets/new_staged.png was deleted or altered: %q", got)
+		}
+		if _, err := os.Stat(filepath.Join(dir, "assets", "del.png")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("excluded deleted assets/del.png was resurrected: %v", err)
+		}
+		if got := strings.TrimSpace(mustGit(t, port, "rev-parse", "HEAD")); got != headBefore {
+			t.Fatalf("HEAD moved: %s -> %s", headBefore, got)
+		}
+		indexAfter, err := os.ReadFile(filepath.Join(dir, ".git", "index"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(indexAfter) != string(indexBefore) {
+			t.Fatal("real index changed during restore with .personaignore")
+		}
+	})
+
+	t.Run("adding .personaignore after an earlier checkpoint protects excluded files on restore", func(t *testing.T) {
+		dir, port := newRepo(t)
+		if err := os.MkdirAll(filepath.Join(dir, "assets"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		port.write("assets/big.png", "v1\n")
+		port.write("a.txt", "v1\n")
+		mustGit(t, port, "add", "-A")
+		mustGit(t, port, "commit", "-q", "-m", "base")
+		// Turn 1 captured before .personaignore existed (snapshot tree holds assets/big.png v1).
+		port.snapshot(1)
+
+		// Later, user adds .personaignore and updates assets/big.png + a.txt.
+		port.write(IgnoreFileName, "assets/\n")
+		port.write("assets/big.png", "v2-must-stay\n")
+		port.write("a.txt", "v2\n")
+
+		if _, err := RestoreTurn(context.Background(), port, "session-1", 1, dir); err != nil {
+			t.Fatalf("RestoreTurn: %v", err)
+		}
+		if got := read(t, dir, "a.txt"); got != "v1\n" {
+			t.Fatalf("a.txt = %q, want v1", got)
+		}
+		if got := read(t, dir, "assets/big.png"); got != "v2-must-stay\n" {
+			t.Fatalf("assets/big.png = %q, want v2-must-stay (not overwritten by old checkpoint)", got)
+		}
+	})
+
+	t.Run("deleting .personaignore after a checkpoint does not delete excluded files on restore", func(t *testing.T) {
+		dir, port := newRepo(t)
+		if err := os.MkdirAll(filepath.Join(dir, "assets"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		// Unborn HEAD so assets/big.png is completely absent from Turn 1's checkpoint tree.
+		port.write(IgnoreFileName, "assets/\n")
+		port.write("assets/big.png", "keep-me\n")
+		port.write("a.txt", "turn1\n")
+		mustGit(t, port, "add", "assets/big.png", "a.txt", IgnoreFileName)
+
+		commit1, skip := captureWithPlan(t, port, dir, 1024, 1024)
+		if skip != "" || commit1 == "" {
+			t.Fatalf("unborn turn 1 capture failed: commit=%q skip=%q", commit1, skip)
+		}
+		mustGit(t, port, "update-ref", RefName("session-1", 1), commit1)
+
+		// Turn 2 removes .personaignore and edits a.txt.
+		if err := os.Remove(filepath.Join(dir, IgnoreFileName)); err != nil {
+			t.Fatal(err)
+		}
+		port.write("a.txt", "turn2\n")
+
+		if _, err := RestoreTurn(context.Background(), port, "session-1", 1, dir); err != nil {
+			t.Fatalf("RestoreTurn: %v", err)
+		}
+		if got := read(t, dir, "a.txt"); got != "turn1\n" {
+			t.Fatalf("a.txt = %q, want turn1", got)
+		}
+		if got := read(t, dir, IgnoreFileName); got != "assets/\n" {
+			t.Fatalf(".personaignore = %q, want restored assets/\\n", got)
+		}
+		if got := read(t, dir, "assets/big.png"); got != "keep-me\n" {
+			t.Fatalf("assets/big.png was deleted or changed after .personaignore removal: %q", got)
 		}
 	})
 }

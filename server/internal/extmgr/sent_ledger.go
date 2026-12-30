@@ -68,6 +68,8 @@ type sentTrace struct {
 	answeredBy string // proto.Resolution.AnsweredBy of its answer: empty when the user answered in the app
 }
 
+func (h *Manager) NeedsCallerRoles() bool { return h.connectors.NeedsCallerRoles() }
+
 // newConnectors is the connectors' registry for the gate's rules, with the ledger listening to what goes out.
 func (h *Manager) newConnectors(rules []connector.Rule) *connector.Registry {
 	r := connector.NewRegistry(rules)
@@ -76,10 +78,14 @@ func (h *Manager) newConnectors(rules []connector.Rule) *connector.Registry {
 			h.logf("connector_auto_confirm: %v", err)
 		}
 	}
-	r.SetSent(h.recordSent)
+	r.SetSent(h.recordSent, func(ctx context.Context, a connector.CallerRoleAudit) bool {
+		st, _ := h.store.(auditStore)
+		return st != nil && st.AddExtensionAudit(ctx, a.Text("connector"), connector.CallerRoleAuditAction, "conversation:"+a.Text("conversation_id"), mustJSON(a.Detail())) == nil
+	})
 	r.SetUserRuleUsed(h.recordUserRuleUsed)
 	r.SetAutoAllowed(h.recordAutoAllowed)
 	r.SetLedgerGuard(h.ledgerGuard)
+	r.SetBatchGrantStore(&settingBatchGrantStore{h: h})
 	return r
 }
 
@@ -574,8 +580,9 @@ func (h *Manager) RecordNodeSent(ctx context.Context, machineID string, raw json
 	}
 	if p.LetThrough.Kind == proto.LarkThroughObserve {
 		if (method != http.MethodPost && method != http.MethodPut && method != http.MethodPatch) ||
-			len(p.Path) > maxNodeDocObservePathBytes || !isNodeDocObservePath(p.Path) {
-			return nil, &rpc.Error{Code: "invalid_params", Message: "lark.sent: observe-only report requires a document route"}
+			len(p.Path) > maxNodeDocObservePathBytes || p.MessageRef != "" ||
+			!isNodeObserveWritePath(p.Command, method, p.Path, p.Text) {
+			return nil, &rpc.Error{Code: "invalid_params", Message: "lark.sent: observe-only report requires an allowed anonymous lark-cli write route"}
 		}
 		return struct{}{}, nil
 	}

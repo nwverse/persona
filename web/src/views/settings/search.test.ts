@@ -19,9 +19,11 @@ const PAGES = [
   "./AccountLanguageRow.tsx",
   "./TranslationSettings.tsx",
   "./AgentOpenSetting.tsx",
+  "./AgentDefaultViewSetting.tsx",
   "./TerminalModeSetting.tsx",
-  "./SidebarPages.tsx",
+  "../settings-v2/AppearancePagesCard.tsx",
   "./AssistantSettings.tsx",
+  "./AssistantTimezone.tsx",
   "./PromptSlimSwitches.tsx",
   "./WorkspaceCleanupRetention.tsx",
   "./InboxTwinSettings.tsx",
@@ -33,9 +35,10 @@ const PAGES = [
   "./TriageSettings.tsx",
   "./NotificationSettings.tsx",
   "./WebPushSettings.tsx",
+  "./ReadGroup.tsx",
   "./ShortcutSettings.tsx",
   "./HubSettings.tsx",
-  "./AgentGroup.tsx",
+  "./WorkflowBoardRow.tsx",
   "./ExtensionDownloadMirrors.tsx",
   "./KnowledgeTopics.tsx",
   "./KnowledgeSelection.tsx",
@@ -118,7 +121,6 @@ it.each(languages)("finds the ongoing Health conversation in $lang", ({ searchSe
 
 const { SHORTCUTS } = await import("../../lib/shortcuts");
 const { LOCAL_SHORTCUTS } = await import("../../lib/shortcuts-edit");
-const { TERMINAL_LABS_ID } = await import("../../lib/labs-terminal");
 const terminalLocalOutputAnchor = "configuration-terminal-local-output-local_output";
 // PromptSlimRows draws one row per field of PROMPT_SLIM_FIELDS, anchored from its own table. Each field's anchors are read
 // from what it draws with only that switch reported, not listed here: a hand list here missed new switches (#30661, #30660).
@@ -153,10 +155,17 @@ describe("the settings search's index", () => {
     }
   });
 
+  it.each(languages)("finds Reply highlighting by its name and by each palette's in $lang", ({ t, searchSettings }) => {
+    for (const key of ["", "_off", "_auto", "_soft", "_warm", "_cool", "_accent"]) {
+      const query = t(`ui-look.reply_highlight${key}`);
+      expect(searchSettings(query).groups, query).toContainEqual(expect.objectContaining({ tab: "appearance", anchor: "reply-highlight" }));
+    }
+  });
+
   it("reads the pages' row labels (the scan finds what it should)", () => {
     expect(labels).toEqual(expect.arrayContaining([
       "settings-assistantsettings.timezone", "settings-triagesettings.auto_continue", "settings-notifications.quiet",
-      "settings-hubsettings.auto_update", "settings-knowledge.topics_switch", "settings-knowledge.include_all",
+      "settings-hubsettings.auto_update", "settings-knowledge.include_all",
       "settings-assistantsettings.trust_title", "settings-translationsettings.auto", "settings-hubsettings.registry_mirror",
     ]));
     expect(labels.length).toBeGreaterThan(60);
@@ -177,8 +186,10 @@ describe("the settings search's index", () => {
     finds(t("lib-agent-settings.setting_model_reasoning_effort"), "agents", "settings-codex");
     finds(t("settings-modelconfiguration.effort"), "models", "settings-model-config");
     finds(t("settings-assistantsettings.timezone"), "persona", "runs-on");
+    finds(t("settings-assistantsettings.timezone_follow"), "persona", "runs-on");
     finds(t("settings-assistantsettings.recent_task_chats"), "persona", "recent-task-chats");
     finds(t("settings-assistantsettings.workspace_preference"), "persona", "workspace-preference");
+    finds(t("settings-assistantsettings.reply_wake_default"), "persona", "reply-wake-default");
     finds(t("settings-assistantsettings.workspace_cleanup_retention"), "persona", "workspace-cleanup-retention");
     finds(t("workspace-naming.title"), "persona", "workspace-naming");
     finds(t("settings-assistantsettings.default_permissions"), "persona", "default-permissions");
@@ -188,34 +199,38 @@ describe("the settings search's index", () => {
     finds(t("settings-notifications.system_always"), "notifications", "notify-system-always");
     finds(t("settings-notifications.input"), "notifications", "notify-input");
     finds(t("settings-hubsettings.auto_update"), "hub", "hub-auto-update");
+    finds(t("settings-hubsettings.computer_auto"), "hub", "hub-computer-auto-update");
     finds(t("settings-hubsettings.hide_update_notice"), "hub", "hub-hide-update-notice");
     finds(t("settings-hubsettings.channel"), "hub", "hub-channel");
+    finds(t("settings-hubsettings.check_interval"), "hub", "hub-check-interval");
     finds(t("approval-impact.setting"), "general", "outward-confirmation");
     for (const key of ["mirrors", "registry_mirror", "catalog_mirror"]) {
       const result = searchSettings(t(`settings-hubsettings.${key}`)).groups;
       expect(result).toContainEqual(expect.objectContaining({ tab: "integrations", sub: "-markets", anchor: "mirrors" }));
       expect(result.some((group) => group.tab === "hub" && group.anchor === "mirrors")).toBe(false);
     }
-    finds(t("settings-knowledge.topics_switch"), "knowledge", "knowledge-topics-switch");
+    finds(t("settings-knowledge.topics_title"), "knowledge", "knowledge-topics");
     finds(t("settings-extensions.secrets_title"), "integrations", "integrations");
     finds(t("settings.revoke"), "devices", "devices");
     finds(t("lib-shortcuts.cmd_jump"), "shortcuts", "shortcut-jump");
     finds(t("settings.device_tokens"), "devices", "devices");
     finds("API Key", "models", "settings-providers");
+    finds(t("execution.channels_title"), "models", "settings-providers");
+    finds(t("execution.rollback"), "models", "settings-providers");
     if (lang !== "ja") finds("token", "devices", "devices");
   });
 
-  it.each(languages)("finds the assistant compaction chapter and its four groups in $lang", ({ t, searchSettings }) => {
+  it.each(languages)("finds the assistant compaction chapter and its three groups in $lang", ({ t, searchSettings }) => {
     for (const [key, anchor] of [
       ["title", "main-compact-window"],
       ["main_title", "main-compact-window"],
       ["idle_title", "idle-auto-compact"],
-      ["agy_title", "agy-idle-auto-compact"],
       ["release_title", "idle-release"],
     ]) {
       const label = t(`settings-autocompact.${key}`);
       expect(searchSettings(label).groups, label).toContainEqual(expect.objectContaining({ tab: "persona", anchor }));
     }
+    expect(searchSettings("Antigravity").groups.some((g) => g.anchor === "agy-idle-auto-compact")).toBe(false);
   });
 
   it.each(languages)("finds the AI twin by name and related words in $lang", ({ lang, t, searchSettings }) => {
@@ -290,6 +305,14 @@ describe("the settings search's index", () => {
     }
   });
 
+  it.each(languages)("finds realtime voice setup without requiring a module route in $lang", ({ t, searchSettings }) => {
+    for (const query of ["voice", t("settings-modelconfiguration.voice_extension"), t("settings-modelconfiguration.voice_model")]) {
+      const match = searchSettings(query).groups.find(({ anchor }) => anchor === "settings-voice-model");
+      expect(match?.tab).toBe("models");
+      expect(match?.sub).toBeUndefined();
+    }
+  });
+
   it.each(languages)("finds each integration setting at its own destination in $lang", ({ t, searchSettings }) => {
     for (const [key, sub] of [
       ["settings-connectors.lark", "builtin:lark"], ["settings-larksync.title", "builtin:feishu-bot"],
@@ -300,7 +323,7 @@ describe("the settings search's index", () => {
     ]) {
       expect(searchSettings(t(key), true).groups, key).toContainEqual(expect.objectContaining({ tab: "integrations", sub }));
     }
-    for (const field of ["thread_mode", "thread_idle_hours"]) {
+    for (const field of ["thread_mode", "private_policy", "group_policy", "thread_idle_hours"]) {
       expect(searchSettings(field, true).groups).toEqual([
         expect.objectContaining({ sub: "builtin:feishu-bot", anchor: `configuration-channel-routing-feishu-${field}` }),
       ]);
@@ -308,6 +331,16 @@ describe("the settings search's index", () => {
     expect(searchSettings(t("settings-extensions.title"), true).groups).toContainEqual(expect.objectContaining({
       tab: "integrations", anchor: "integrations", group: t("settings-integrations.group_extensions"),
     }));
+  });
+
+  it("hides the priority and acceptance decision switch on a hub without the setting", () => {
+    const { t, searchSettings } = english;
+    const label = t("settings-assistantsettings.direction_decisions_wait");
+    const found = (supported?: boolean) => searchSettings(label, false, false, null, supported).groups.some((g) => g.anchor === "direction-decisions-wait");
+    expect([found(false), found(true), found()]).toEqual([false, true, true]);
+    // Only that entry goes.
+    expect(searchSettings(t("settings-assistantsettings.stale_todo_enabled"), false, false, null, false).groups)
+      .toContainEqual(expect.objectContaining({ anchor: "stale-todo-enabled" }));
   });
 
   it("hides the Web Shell search entry until at least one web_shells extension is installed", () => {
@@ -338,11 +371,9 @@ describe("the settings search's index", () => {
     }));
   });
 
-  it.each(languages)("finds the strength muscle maps trial in Labs in $lang", ({ t, searchSettings }) => {
-    expect(searchSettings(t("settings-labs.health_strength_atlas_title")).groups).toContainEqual(expect.objectContaining({
-      tab: "labs",
-      anchor: "configuration-assistant-health-strength-atlas-health_strength_atlas",
-    }));
+  it.each(languages)("drops the graduated strength muscle maps Labs entry from search in $lang", ({ searchSettings }) => {
+    expect(searchSettings("strength muscle maps").groups.some((g) => g.anchor === "configuration-assistant-health-strength-atlas-health_strength_atlas")).toBe(false);
+    expect(searchSettings("力量训练肌群图").groups.some((g) => g.anchor === "configuration-assistant-health-strength-atlas-health_strength_atlas")).toBe(false);
   });
 
   it.each(languages)("finds the combined orchestration card by any of its switches in $lang", ({ t, searchSettings }) => {
@@ -370,13 +401,9 @@ describe("the settings search's index", () => {
     expect(attention.some((g) => g.anchor === "configuration-assistant-todos-v2-todos_v2")).toBe(false);
   });
 
-  it.each(languages)("finds the terminal renderer opt-out in Labs in $lang", ({ t, searchSettings }) => {
-    const title = t("settings-labs.terminal_renderer");
-    expect(searchSettings(title).groups).toContainEqual(expect.objectContaining({
-      tab: "labs",
-      anchor: `configuration-${TERMINAL_LABS_ID}-renderer`,
-      group: `${t("settings-labs.area_agents")} › ${title}`,
-    }));
+  it.each(languages)("no longer finds the graduated terminal renderer choice in $lang (#36568)", ({ t, searchSettings }) => {
+    expect(searchSettings(t("settings-labs.terminal_local_output_title")).groups.map((g) => g.anchor))
+      .not.toContain("configuration-terminal-renderer");
   });
 
   it.each(languages)("finds the local terminal output trial in Labs in $lang", ({ t, searchSettings }) => {
@@ -388,29 +415,16 @@ describe("the settings search's index", () => {
     }));
   });
 
-  it.each(languages)("finds the Health layout trial in Labs in $lang", ({ t, searchSettings }) => {
-    const title = t("settings-labs.health_workspace_title");
-    expect(searchSettings(title).groups).toContainEqual(expect.objectContaining({
-      tab: "labs", anchor: "health-workspace-lab",
-      group: `${t("settings-labs.health_workspace_area")} › ${title}`,
-    }));
+  it.each(languages)("omits the withdrawn Health workspace and dashboard trials from Labs search in $lang", ({ t, searchSettings }) => {
+    const anchors = searchSettings(t("settings-labs.health_workspace_area")).groups.map((g) => g.anchor);
+    expect(anchors).not.toContain("health-workspace-lab");
+    expect(anchors).not.toContain("health-dashboard-lab");
   });
 
-  it.each(languages)("finds both the to-do detail and verification drawer trials in $lang", ({ t, searchSettings }) => {
-    expect(searchSettings(t("settings-labs.todo_detail_title")).groups).toContainEqual(expect.objectContaining({
-      tab: "labs", anchor: "todo-detail-layout-lab",
-    }));
+  it.each(languages)("finds the verification drawer trial, and not the withdrawn to-do detail one, in $lang", ({ t, searchSettings }) => {
+    expect(searchSettings(t("settings-labs.verify_drawer_title")).groups.map((g) => g.anchor)).not.toContain("todo-detail-layout-lab");
     expect(searchSettings(t("settings-labs.verify_drawer_title")).groups).toContainEqual(expect.objectContaining({
       tab: "labs", anchor: "verify-drawer-lab",
-    }));
-  });
-
-  it.each(languages)("finds the 3-tab derived sidebar switch in Labs in $lang", ({ t, searchSettings }) => {
-    const title = t("settings-labs.sidebar_derived_nav_title");
-    expect(searchSettings(title).groups).toContainEqual(expect.objectContaining({
-      tab: "labs",
-      anchor: "configuration-sidebar-derived-nav-derived_nav",
-      group: `${t("settings-labs.area_sidebar")} › ${title}`,
     }));
   });
 
@@ -465,7 +479,7 @@ describe("the settings search's index", () => {
       [/^coding-agent-role-permissions$/, "anchor={ROLE_PERMISSIONS_ANCHOR}", () => true],
       // Labs' anchored(group, child) draws its first argument as the card's data-settings-group.
       [/^(.+-lab)$/, "data-settings-group={group}", (group) => sources.includes(`anchored("${group}",`)],
-      [/^configuration-(.+)$/, "data-settings-row={`configuration-${doc.id}-${field.id}`}", (id) => id === `${TERMINAL_LABS_ID}-renderer` || `configuration-${id}` === terminalLocalOutputAnchor || id === "sidebar-derived-nav-derived_nav" || id === "sidebar-keep-place-keep_place" || /^channel-routing-feishu-thread_(mode|idle_hours)$/.test(id) || id === "assistant-main-context-menu-main_context_menu" || id === "assistant-timeline-highlights-timeline_highlights" || id === "assistant-agents-highlights-agents_highlights" || id === "kb-topic-tree-topic_tree" || id === "assistant-health-strength-atlas-health_strength_atlas"],
+      [/^configuration-(.+)$/, "data-settings-row={`configuration-${doc.id}-${field.id}`}", (id) => `configuration-${id}` === terminalLocalOutputAnchor || id === "sidebar-keep-place-keep_place" || /^channel-routing-feishu-(thread_(mode|idle_hours)|private_policy|group_policy)$/.test(id) || id === "assistant-main-context-menu-main_context_menu" || id === "assistant-timeline-highlights-timeline_highlights" || id === "assistant-agents-highlights-agents_highlights" || id === "kb-topic-tree-topic_tree"],
     ];
     const drawn = (anchor: string) =>
       literals.has(anchor) ||

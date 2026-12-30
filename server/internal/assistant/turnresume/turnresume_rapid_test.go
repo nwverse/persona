@@ -10,6 +10,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/conversationlog/logwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -182,9 +183,9 @@ func (l *rapidFenceLedger) ClaimTurnResume(ctx context.Context, f db.TurnResumeF
 	if r == nil {
 		return &db.TurnResumeClaim{Reason: db.TurnClaimNotReady}, nil
 	}
-	if r.State == db.TurnResuming || r.AutoResumeCount >= 1 {
-		r.State = db.TurnNeedsManual
-		return &db.TurnResumeClaim{Turn: r, Reason: db.TurnClaimBudget, Permanent: true}, nil
+	replace := f.PreviousClaimToken != "" && r.State == db.TurnResuming && r.ClaimToken == f.PreviousClaimToken && r.ResumeClaims() < db.MaxResumeClaims
+	if !replace && (r.State == db.TurnResuming || r.ResumeSpent()) {
+		return &db.TurnResumeClaim{Turn: r, Reason: db.TurnClaimBudget}, nil
 	}
 	if r.State == db.TurnCancelled || r.State == db.TurnDone || r.State == db.TurnNeedsManual {
 		return &db.TurnResumeClaim{Turn: r, Reason: r.Reason, Permanent: true}, nil
@@ -195,12 +196,10 @@ func (l *rapidFenceLedger) ClaimTurnResume(ctx context.Context, f db.TurnResumeF
 	if l.stopGen != f.StopGeneration {
 		return &db.TurnResumeClaim{Turn: r, Reason: db.TurnClaimStop, Permanent: true}, nil
 	}
-	if r.State != db.TurnRecoverable {
+	if !replace && r.State != db.TurnRecoverable {
 		return &db.TurnResumeClaim{Turn: r, Reason: db.TurnClaimNotReady}, nil
 	}
-	r.State = db.TurnResuming
-	r.AutoResumeCount++
-	r.ClaimToken = token
+	claimRow(r, token)
 	return &db.TurnResumeClaim{Turn: r}, nil
 }
 
@@ -249,8 +248,9 @@ func newResumeHarness() *resumeHarness {
 	}
 	led := &rapidFenceLedger{fakeTurnStore: fs}
 	host := &rapidFenceHost{fakeTurnHost: fh, led: led}
-	h := &resumeHarness{conv: conv, fs: fs, fh: fh, led: led, host: host, comp: New(host)}
+	h := &resumeHarness{conv: conv, fs: fs, fh: fh, led: led, host: host, comp: New(host, WithFinishRestart(fh.FinishRestart))}
 	h.comp.RecordOwner(context.Background(), "m1", "s1", rapidOwnerID, "check logs", nil)
+	h.fs.rows[rapidOwnerID].CreatedAt = time.Now().Add(-time.Minute)
 	return h
 }
 
@@ -498,7 +498,7 @@ func TestRapidSweepTimeFences(t *testing.T) {
 		updatedOld := rapid.Bool().Draw(t, "updatedOld")
 		row := h.fs.rows[rapidOwnerID]
 		if createdBeforeStart {
-			row.CreatedAt = started.Add(-time.Hour)
+			row.CreatedAt = started.Add(-time.Minute)
 		} else {
 			row.CreatedAt = started.Add(time.Minute)
 		}
@@ -569,36 +569,64 @@ func TestRapidCheckAllowedContract(t *testing.T) {
 func TestRapidInterruptedNoticeDecision(t *testing.T) {
 	rapid.Check(t, func(t *rapid.T) {
 		h := newResumeHarness()
+		contribution := rapid.SampledFrom([]string{"larkx", "feishu", "chat"}).Draw(t, "contribution")
+		replyTo := rapid.SampledFrom([]string{"r1", "r2", "r3"}).Draw(t, "replyTo")
+		usePrevious := rapid.Bool().Draw(t, "previous")
 		runLive := rapid.Bool().Draw(t, "liveRun")
 		runRecalled := rapid.Bool().Draw(t, "recalled")
+		runOtherMachine := rapid.Bool().Draw(t, "otherMachine")
+		runOtherMessage := rapid.Bool().Draw(t, "otherMessage")
+		turnKind := rapid.IntRange(0, 3).Draw(t, "turnKind")
 		hasAnchor := rapid.Bool().Draw(t, "anchor")
 		anchorComplete := rapid.Bool().Draw(t, "anchorComplete")
 		state := channelState{ChannelAnchor: map[string]channelAnchor{}}
-		if runLive {
-			state.Runs = []channelRun{{MachineID: "m1", SessionID: "s1", Recalled: runRecalled}}
-		}
 		if hasAnchor {
-			a := channelAnchor{Contribution: "c1", ReplyTo: "r1"}
+			a := channelAnchor{Contribution: contribution, ReplyTo: replyTo}
 			if !anchorComplete {
 				a.ReplyTo = ""
 			}
-			state.ChannelAnchor[anchorKey("m1", "s1")] = a
+			if usePrevious {
+				state.ChannelAnchor[anchorKey("m1", "s1")] = channelAnchor{Contribution: "other", ReplyTo: "other-reply", Sequence: 2, Previous: []channelAnchor{a}}
+			} else {
+				state.ChannelAnchor[anchorKey("m1", "s1")] = a
+			}
+		}
+		if runLive {
+			r := channelRun{MachineID: "m1", SessionID: "s1", Channel: contribution, ReplyTo: replyTo, Recalled: runRecalled}
+			if runOtherMachine {
+				r.MachineID = "m2"
+			}
+			if runOtherMessage {
+				r.ReplyTo, r.MsgIDs = "other-message", []string{channel.ClientMsgID(contribution, "other-message")}
+			}
+			state.Runs = []channelRun{r}
 		}
 		raw, err := json.Marshal(state)
 		if err != nil {
 			t.Fatal(err)
 		}
 		h.led.channelRaw = raw
-		h.comp.notifyInterruptedChannel(context.Background(), db.TurnExecution{Machine: "m1", Session: "s1"})
+		te := db.TurnExecution{Machine: "m1", Session: "s1"}
+		switch turnKind {
+		case 0:
+			te.ClientMsgID = channel.ClientMsgID(contribution, replyTo)
+		case 1:
+			te.ClientMsgID = "3f2a9c1e-1111-4222-8333-444455556666"
+		case 2:
+			te.ClientMsgID = ""
+		case 3:
+			te.ClientMsgID = transcript.SystemTurnClientIDPrefix + channel.ClientMsgID(contribution, replyTo)
+		}
+		h.comp.notifyInterruptedChannel(context.Background(), te)
 
-		liveRunBlocks := runLive && !runRecalled
-		wantCall := !liveRunBlocks && hasAnchor && anchorComplete
+		liveRunBlocks := runLive && !runRecalled && !runOtherMachine && !runOtherMessage
+		wantCall := turnKind == 0 && !liveRunBlocks && hasAnchor && anchorComplete
 		if wantCall && h.fh.appCalls != 1 {
-			t.Fatalf("valid anchor with no live run must post one notice, appCalls=%d", h.fh.appCalls)
+			t.Fatalf("valid channel anchor with no owning live run must post one notice, appCalls=%d", h.fh.appCalls)
 		}
 		if !wantCall && h.fh.appCalls != 0 {
-			t.Fatalf("notice must be suppressed (liveRun=%v recalled=%v anchor=%v complete=%v), appCalls=%d",
-				runLive, runRecalled, hasAnchor, anchorComplete, h.fh.appCalls)
+			t.Fatalf("notice must be suppressed (turnKind=%d live=%v recalled=%v otherMachine=%v otherMessage=%v anchor=%v complete=%v), appCalls=%d",
+				turnKind, runLive, runRecalled, runOtherMachine, runOtherMessage, hasAnchor, anchorComplete, h.fh.appCalls)
 		}
 	})
 }

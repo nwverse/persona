@@ -20,8 +20,8 @@ reads it, and the user gets one push.
 Decided for the first version (#4741); each changes only with a new decision there.
 
 1. **Transcription stays on the phone**, offline (`SpeechAnalyzer` / `SpeechTranscriber`, as recordings do today).
-   The phone sends only text to the hub. Optional staging requires a separate uploader.
-2. **Raw audio lives only on the user's devices**: on the phone it is deleted 3 days after the day's final recap; on
+   The phone sends text to the hub. A separate opt-in uploader handles temporary audio staging.
+2. **Raw audio stays on the user's devices by default**. Phone retention normally ends 3 days after the final recap. On
    every device it is gone at most 7 days after the day (or `recording_audio_days`, when shorter). The watch keeps only
    audio the phone has not acknowledged yet ("Retention and privacy").
 3. **The transcript follows `recording_text_days`** on the hub (forever by default, #16412) and the phone's audio window (`recording_audio_days`, formerly `recording_days`, 14 days by default) on the phone; **the recap follows `minutes_days`** (forever by
@@ -129,9 +129,13 @@ and the phone; the hub never sees it.
   them together, never more than 5 minutes behind for audio recorded while the phone is reachable (a backlog from
   while it was out of reach drains as fast as the system delivers files). The whole day is never sent at the end.
 - At most one outstanding `transferFile` per `(recording, seq)`; a chunk with one outstanding is not sent again until
-  that transfer fails, or completes without an acknowledgement within 60 s. When the phone becomes reachable the watch
+  that transfer fails, is cancelled after a stall, or finishes without an acknowledgement within 60 s. On reconnect the watch
   cancels the outstanding transfers of chunks that fit the live envelope (`WCSessionFileTransfer.cancel()`) and sends
-  them live, oldest first; larger ones (the 60-second chunks recorded while out of reach) stay with `transferFile`.
+  them live, oldest first. Larger chunks keep using `transferFile`. While reachable and running, five minutes
+  without progress triggers cancellation of up to three files per minute (one per five minutes in Low Power Mode).
+  A replacement waits for the old transfer to leave the queue and backs off. The stall interval doubles up to
+  one hour. Transfer metadata carries the attempt time across launches and distinguishes late callbacks.
+  A cancellation never deletes the original or counts as a receipt.
 
 ### Control events
 
@@ -229,6 +233,12 @@ refuses `kind: "day"` with `400`. Without the flag the phone keeps day recording
 them and tries again when the hub lists it.
 
 ### The recording
+
+The optional `coverage.watch` snapshot on creation, repair and append belongs to the matching recording and day.
+It carries capture `state`, numeric app `build` and the watch-wide unacknowledged chunk count `pending` when known,
+plus `transfer_error` and `stop_source`. A held queue with no reported error differs from a stall or a failed
+transfer. A stop without an observed cause reports `unknown`. The last received snapshot can be stale when offline.
+An older sender can omit it, and an older reader ignores it. It never advances text coverage.
 
 The first part of a day recording has the watch's `recording` id on the hub. It is created with the ordinary
 full-state `PUT /api/v1/recordings/{id}` and then grows by appends:
@@ -452,11 +462,20 @@ The minutes' routes serve a day recording too, so no route is added for them:
 
 ## How the hub writes the recap
 
-The recap's writer is the recording module's (`server/internal/modules/recording/writers`: `day_recap_write.go` the
-round, the notes and the push, `day_recap.go` what an upload and a confirmation do to a recap). It reaches the
-knowledge base only through the storage port (`recordingwire.Core`); reading a recap that exists (`ReadDayRecap`, the
-detail, the evening briefing) is the knowledge base's own and works without the module
-(`docs/architecture/core-and-modules.md` "Recording").
+The recap's writer lives in the recording extension (`extensions/recording/internal/recording/summarywriter` and
+`server/extensions/recording/summarywriter`: `day_recap.go` the round, the recap and the push, `day_due.go` when it is
+due, `day_notes.go` the notes, `calendar.go` the day's known
+meetings, `day_repair.go` what an upload does to a recap), reading and writing through the `kbdoc`
+host seam (`recap_notes.json`, `recap.json`, and companion `recap.md`). Reading a recap that exists (`ReadDayRecap`,
+the detail, the evening briefing) is the knowledge base's own and works without the extension
+(`docs/architecture/core-and-modules.md` "Recording"). With a host that keeps no `recap_notes.json`, the notes last as
+long as the extension's process. `server/internal/modules/all/recording_parts_test.go` verifies that no answer is paid
+for twice across restarts and write failures. Note:
+
+- It does not name speakers, and reads no notes made with them.
+- After a call that failed on the way it waits 2, 4, 8 minutes and so on up to 6 hours, and goes on with the other
+  recordings.
+- It has no limit for all the calls of one recap together.
 
 ### Reading as it arrives
 
@@ -518,7 +537,7 @@ asked for with `POST …/minutes` before the recap time never makes the push due
 
 The push says "Your day recap is ready" with the number of meetings and suggested to-dos in the day's recaps (every
 part's; a meeting is counted only when the hub knows of it, once however many parts it is in: an entry judged a
-meeting with nothing matching is not counted, #5051), has a stable id per `day`, and a tap opens the main chat. It goes to the phone and to each channel (the Lark
+meeting with nothing matching is not counted, #5051), has a stable id per `day`, and names the page of the recording it is told for (`link`), which a tap opens. It goes to the phone and to each channel (the Lark
 bot and channels with pushes on, which get the same text with the recording's web link, as minutes do), and is marked
 done only once the phone and every channel took it (or refused it for good: the hub refusing the notification, a
 channel with no conversation to send to, a channel answering with a refusal of its own). Until then it stays pending,
@@ -562,13 +581,15 @@ the user either way.
   version, and a new version asks again. The watch shows a short version and points to the phone.
 - **Indication.** The watch's microphone indicator, the app's state and the complication show it is on; pause and
   "Erase the last 10 minutes" are one tap away.
-- **Audio** never reaches the hub. On the phone it is deleted at the earliest of: 3 days after the day's first final
+- **Audio** stays local unless the user enables staging. The phone normally deletes it at the earliest of 3 days after the day's first final
   recap (`recap_final_at` in reconciliation), 7 days after its `day`,
   and `recording_audio_days` after its `day`. On the watch an acknowledged chunk is deleted at once, and an unacknowledged
   one `recordingDayKeepDays` after its `day` (reported `lost`): the only age-based loss. A chunk that arrives
   after the phone's own deadline for that day's audio (the earliest of the three above) is acknowledged, discarded
   and settled as `lost`; one that arrives before it is transcribed and appended even after a final recap (the next
-  final recap includes it).
+  final recap includes it). Only unfinished opt-in uploads of eligible audio already on the phone get up to
+  24 extra hours after the recap deadline. This grace never extends intake, the seven-day limit or the
+  configured audio retention window.
 - **Transcript** (`segments.json`, `transcript.md`, `recap_notes.json`) follows `recording_text_days` on the hub and
   the audio window (reconciliation's `audio_days`, `recording_audio_days`) on the phone, counted from `started_at` as for every
   recording; the text of a day
@@ -617,6 +638,11 @@ Every other value disables new uploads. Unset the variable and restart to disabl
 The standard phone upload, transcript and recap work unchanged. Enabling staging neither
 starts audio capture nor authorizes an extension.
 
+With the user's opt-in and a permitted network, the phone can stage speech while local transcription waits.
+A whole chunk stays at its confirmed part and sample offset even if its text later goes into another part.
+Existing sentence boundaries still split chunks that have yet to upload. Missing chunks and pending text
+hold back completion. Recognition runs alongside background delivery within the time the system grants.
+
 After creating a day recording, a fully authenticated uploader can send
 `PUT /api/v1/recordings/{id}/audio?from_sample=0`. Send a nonempty binary body of at most
 10 MiB of mono 16 kHz `pcm_s16le`. Count samples from the recording start, including pauses.
@@ -625,8 +651,15 @@ The hub stores missing samples only, in any order, and returns the current union
 half-open intervals as `held` in seconds. Keep the same origin for retries. The meeting
 socket and the meeting gap uploader do not stage day audio.
 
-The first accepted upload starts one 36-hour window per recording. Further uploads never
-extend it. A consumer reads through `kb.read_recording_audio` and, after consuming all
+The first accepted upload starts one staging window per recording. It lasts 36 hours by default. Set
+`PERSONA_DAY_AUDIO_TTL` on the assistant manager to a Go duration such as `72h` and restart the manager to choose
+another length. Values from 1h through 168h are accepted; a shorter or longer syntactically valid duration is clamped
+to that range, and an unset, empty or invalid value uses the 36-hour default. Further uploads never extend the window.
+A successful upload returns the current `held` spans and `audio_until`, the window's UTC deadline in RFC3339Nano
+format; later uploads return the same deadline and older clients can ignore the added field. Each upload outcome logs
+only the recording-ID prefix, `from_sample`, body size, held-span count, HTTP status, stable error code and
+`audio_until`; audio bytes, transcript text, filesystem paths and raw error text are not logged. A consumer reads
+through `kb.read_recording_audio` and, after consuming all
 intervals, closes the recording's audio with `kb.ack_recording_audio` and the last complete
 `held` list. A changed list requires a fresh read. Acknowledgement deletes all PCM and its
 index immediately. At expiry reads stop and the next writable retention pass removes the

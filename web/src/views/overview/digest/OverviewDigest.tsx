@@ -15,6 +15,7 @@ import type { DigestAxis, DigestPriorityItem, DigestReason, OverviewDigest } fro
 import { DIGEST_AXES, clustersOf, topNOf } from "./digest-types";
 import {
   CLUSTER_UNGROUPED,
+  bucketKey,
   durationPart,
   digestRoute,
   kindKey,
@@ -121,11 +122,15 @@ export function OverviewDigest() {
     };
   }, []);
 
-  const topN = topNOf(digest);
-  const allClusters = clustersOf(digest);
+  const ranked = topNOf(digest);
+  const topN = ranked.filter((item) => !item.recheck);
+  const rechecks = ranked.filter((item) => item.recheck);
+  const axisClusters = clustersOf(digest);
+  // Older managers only report the selected axis. Keep the switch until every axis is known to be ungrouped.
+  const showClusterSection = axisClusters.length > 0 && digest?.named_clusters !== "none";
+  const allClusters = axisClusters.some((c) => c.key !== CLUSTER_UNGROUPED) ? axisClusters : [];
   const historical = axis === "project" ? allClusters.filter((cluster) => (cluster.open ?? cluster.total) === 0) : [];
   const clusters = axis === "project" && !showHistory ? allClusters.filter((cluster) => (cluster.open ?? cluster.total) > 0) : allClusters;
-  const chartsSuppressed = axis !== "project" && clusters.length === 1 && clusters[0]?.key === CLUSTER_UNGROUPED;
   const selected = useMemo(
     () => clusters.find((c) => c.key === selectedKey) ?? clusters[0] ?? null,
     [clusters, selectedKey],
@@ -170,7 +175,7 @@ export function OverviewDigest() {
     <section data-overview-digest className="mt-10" aria-labelledby="overview-digest-title">
       <Rule
         title={t("overview-digest.title")}
-        count={digest?.totals?.top_n ?? topN.length}
+        count={topN.length}
         tone="text-status-needs-ink"
       />
       <h2 id="overview-digest-title" className="sr-only">
@@ -217,7 +222,16 @@ export function OverviewDigest() {
             </ol>
           )}
 
-          {allClusters.length > 0 && (
+          {rechecks.length > 0 && (
+            <div className="mt-4" data-digest-rechecks>
+              <Rule title={t("overview-morning.decision_recheck_title")} count={rechecks.length} tone="text-ink-3" />
+              <ul className="flex flex-col">
+                {rechecks.map((item) => <TopNRow key={item.id} item={item} />)}
+              </ul>
+            </div>
+          )}
+
+          {showClusterSection && (
             <div className="mt-8">
               <div className="mb-3 flex flex-wrap items-center gap-3">
                 <h3 className="text-meta font-semibold text-ink-2">{t("overview-digest.clusters_title")}</h3>
@@ -273,7 +287,7 @@ export function OverviewDigest() {
                   );
                 })}
               </div>
-              {selected && !chartsSuppressed && <div className="mt-4"><DigestClusterCharts cluster={selected} labels={chartLabels} /></div>}
+              {selected && <div className="mt-4"><DigestClusterCharts cluster={selected} labels={chartLabels} /></div>}
             </div>
           )}
         </>
@@ -303,34 +317,75 @@ function AxisSwitch({ axis, onChange }: { axis: DigestAxis; onChange: (a: Digest
   );
 }
 
-function TopNRow({ item, rank }: { item: DigestPriorityItem; rank: number }) {
+function decisionReview(item: DigestPriorityItem) {
+  const params = item.reasons?.find((r) => r.code === "owner_decision_waiting_age")?.params;
+  const at = params?.review_at;
+  if (typeof at !== "string" || !Number.isFinite(Date.parse(at))) return;
+  switch (params?.source) {
+    case "source_valid": return { at, label: t("assistant-decisionrow.still_needed") };
+    case "source_unknown": return { at, label: t("assistant-decisionrow.could_not_verify") };
+    case "source_superseded": return { at, label: t("assistant-decisionrow.newer_outcome") };
+    case "source_check_due": return { at, label: t("assistant-decisionrow.check_due") };
+  }
+}
+
+function TopNRow({ item, rank }: { item: DigestPriorityItem; rank?: number }) {
   const route = digestRoute(item);
-  const waiting = item.waiting_seconds ? durationPart(item.waiting_seconds) : null;
-  const observedAt = item.observed_at && Number.isFinite(Date.parse(item.observed_at)) ? item.observed_at : undefined;
+  const recheck = Boolean(item.recheck);
+  const review = decisionReview(item);
+  // Where the item stands now (its board section: who acts next) and which direction chat owns it, shown apart
+  // from the reasons it ranks (overdue, waiting age, ...).
+  const status = item.board_bucket && !recheck && !review ? bucketKey(item.board_bucket) : null;
+  const owner = item.direction_label?.trim();
+  const waiting = !review && item.waiting_seconds ? durationPart(item.waiting_seconds) : null;
+  const timestamp = review?.at ?? item.observed_at;
   const body = (
     <>
-      <span className="mt-0.5 w-5 shrink-0 text-right text-meta tabular-nums text-ink-3" aria-hidden>
+      {rank !== undefined && <span className="mt-0.5 w-5 shrink-0 text-right text-meta tabular-nums text-ink-3" aria-hidden>
         {rank}
-      </span>
+      </span>}
       <div className="min-w-0 flex-1">
         <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
           <span className="shrink-0 rounded bg-field px-1.5 py-0.5 text-submeta font-medium text-ink-3">
             {t(kindKey(item.kind))}
           </span>
-          <span className="min-w-0 truncate text-meta font-medium text-ink">{item.title || item.id}</span>
+          <span className={cx("min-w-0 truncate text-meta font-medium", recheck ? "text-ink-2" : "text-ink")}>{item.title || item.id}</span>
           {item.blocked_children ? (
             <span className="shrink-0 text-submeta text-ink-3">
               {t("overview-digest.blocked_badge", { count: item.blocked_children })}
             </span>
           ) : null}
         </div>
+        {(status || owner || recheck || review) && (
+          <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-submeta text-ink-3">
+            {review ? (
+              <span className="font-medium text-ink-2">{review.label}</span>
+            ) : recheck ? (
+              <span data-digest-recheck className="shrink-0 rounded-full border border-line px-1.5 font-medium text-ink-2">
+                {t("overview-digest.recheck_badge")}
+              </span>
+            ) : null}
+            {status ? (
+              <span data-digest-status={item.board_bucket} className="shrink-0">
+                {t("overview-digest.status_label", { status: t(status) })}
+              </span>
+            ) : null}
+            {owner ? (
+              <span data-digest-owner className="min-w-0 truncate" title={owner}>
+                {t("overview-digest.owner_label", { name: owner })}
+              </span>
+            ) : null}
+          </div>
+        )}
         <div className="mt-1 flex flex-wrap items-center gap-1.5">
-          {(item.reasons ?? []).map((r) => (
+          {!recheck && (item.reasons ?? []).map((r) => review && r.code === "owner_decision_waiting_age" ? null : (
             <ReasonChip key={r.code} reason={r} />
           ))}
-          {observedAt ? (
-            <time dateTime={observedAt} className="text-submeta text-ink-3">
-              {t("overview-digest.observed_at", { time: formatDate(observedAt, { dateStyle: "short", timeStyle: "short" }) })}
+          {timestamp && Number.isFinite(Date.parse(timestamp)) ? (
+            <time dateTime={timestamp} className="text-submeta text-ink-3">
+              {t(review ? "assistant-decisionrow.checked_at" : "overview-digest.observed_at", {
+                time: formatDate(timestamp, { dateStyle: "short", timeStyle: "short" }),
+              })}
             </time>
           ) : null}
           {waiting ? (
@@ -344,7 +399,7 @@ function TopNRow({ item, rank }: { item: DigestPriorityItem; rank: number }) {
   const rowClass = "flex items-start gap-3 rounded-card px-2 py-2 transition-colors";
   if (!route) {
     return (
-      <li className={rowClass} data-digest-item={item.id}>
+      <li className={rowClass} data-digest-item={item.id} data-digest-recheck-row={recheck || undefined}>
         {body}
       </li>
     );
@@ -356,6 +411,7 @@ function TopNRow({ item, rank }: { item: DigestPriorityItem; rank: number }) {
         onClick={(e) => onLinkClick(e, route)}
         className={cx(rowClass, "hover:bg-hover")}
         data-digest-item={item.id}
+        data-digest-recheck-row={recheck || undefined}
       >
         {body}
       </a>

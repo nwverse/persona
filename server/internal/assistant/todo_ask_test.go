@@ -13,13 +13,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance/acceptancetest"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// The to-do waiting for the owner carries its open ask (#2056): what the briefing's `accept[]` row says of it, so the apps
-// can show the recommendation and take it with POST /api/v1/todos/{id}/accept.
+// The to-do waiting for the owner carries its open ask (#2056): what the briefing's `accept[]` row says of it, so the apps can show the recommendation and take it with POST /api/v1/todos/{id}/accept.
 
 // acceptAt presses OK for to-do id with asked_at as a client read it.
 func acceptAt(s *Service, id, askedAt string) *httptest.ResponseRecorder {
@@ -29,8 +30,7 @@ func acceptAt(s *Service, id, askedAt string) *httptest.ResponseRecorder {
 	return rec
 }
 
-// A decision with a recommended option is on its to-do while it waits: the verdict line, the option and the round, the
-// same as the briefing's row; OK with that asked_at takes it, and from then on the to-do has no ask.
+// A decision with a recommended option is on its to-do while it waits: the verdict line, the option and the round, the same as the briefing's row; OK with that asked_at takes it, and from then on the to-do has no ask.
 func TestTodoListCarriesTheDecisionWaiting(t *testing.T) {
 	s, f, todo, _, _ := conclusionService(t, false)
 	waitsForReview(t, s, f, todo.ID, "两种走法：A 先灰度，B 直接全量。")
@@ -98,8 +98,7 @@ func TestTodoGetReportsTheCurrentPendingDecision(t *testing.T) {
 	}
 }
 
-// A conclusion that only tells (done, cannot be done) is an ask too, without a recommendation; the to-dos nobody waits on
-// have none.
+// A conclusion that only tells (done, cannot be done) is an ask too, without a recommendation; the to-dos nobody waits on have none.
 func TestTodoListCarriesAConclusionWithoutRecommendation(t *testing.T) {
 	s, f, todo, _, _ := conclusionService(t, false)
 	other, err := s.createPlainTodo(t.Context(), "买牛奶", "", db.TodoEdit{})
@@ -134,8 +133,7 @@ func TestTodoAskEndsWhenTheReviewMovesOn(t *testing.T) {
 	}
 }
 
-// Direct completion is the existing user PATCH, not acceptance of the recommendation.
-// It ends a decision even when its agent is already closed, and keeps normal idle cleanup.
+// Direct completion is the existing user PATCH, not acceptance of the recommendation. It ends a decision even when its agent is already closed, and keeps normal idle cleanup.
 func TestDirectCompletionEndsDecisionWithoutSending(t *testing.T) {
 	for _, tc := range []struct {
 		name, recommend string
@@ -168,7 +166,7 @@ func TestDirectCompletionEndsDecisionWithoutSending(t *testing.T) {
 					legacyDecision(t, e.s, todo.ID, "Choose a rollout")
 				}
 				ask := listedAsk(t, e.s, todo.ID)
-				if ask == nil || ask["outcome"] != outcomeDecide {
+				if ask == nil || ask["outcome"] != acceptance.OutcomeDecide {
 					t.Fatalf("no decision waiting: %v", ask)
 				}
 				at := ask["asked_at"].(string)
@@ -241,14 +239,13 @@ func TestDirectCompletionEndsDecisionWithoutSending(t *testing.T) {
 	}
 }
 
-// The apps are told to read the to-dos again when an ask comes up and when it is taken, also when nothing else of the
-// to-do changes with it (a review's own change of the ledger is told before its ask is kept).
+// The apps are told to read the to-dos again when an ask comes up and when it is taken, also when nothing else of the to-do changes with it (a review's own change of the ledger is told before its ask is kept).
 func TestTodoAskChangesTellTheApps(t *testing.T) {
 	s, f, todo, _, _ := conclusionService(t, false)
 	waitsForReview(t, s, f, todo.ID, "查了，做不了")
 	e := &todoEnv{t: t, s: s, f: f}
 	before := todosEvents(e)
-	s.askConclusion(t.Context(), todoNow(s, todo.ID), conclusionInput{Outcome: outcomeCannot, Reason: "对方接口不对外开放"})
+	s.askConclusion(t.Context(), todoNow(s, todo.ID), conclusionInput{Outcome: acceptance.OutcomeCannot, Reason: "对方接口不对外开放"})
 	if todosEvents(e) == before {
 		t.Fatal("no todos event once the ask is kept")
 	}
@@ -262,8 +259,7 @@ func TestTodoAskChangesTellTheApps(t *testing.T) {
 	}
 }
 
-// A decision with a recommendation is pushed once as a "decide" push: the to-do, the round's asked_at (what OK sends to
-// the accept route) and the option, with the card's words; it opens the conversation the task came from.
+// A decision with a recommendation is pushed once as a "decide" push: the to-do, the round's asked_at (what OK sends to the accept route) and the option, with the card's words; it opens the conversation the task came from.
 func TestDecisionPushCarriesTheTodoAndItsRound(t *testing.T) {
 	s, f, todo, _, _ := conclusionService(t, false)
 	waitsForReview(t, s, f, todo.ID, "两种走法：A 先灰度，B 直接全量。")
@@ -292,9 +288,7 @@ func TestDecisionPushCarriesTheTodoAndItsRound(t *testing.T) {
 	}
 }
 
-// A decision's push says how it may be answered, as the to-do's view says it (#10465): its ask is the view's own
-// decision, and its lock-screen rule the same, open_only for a step that cannot be undone, answer for a call on
-// priority, with the options the recommended first.
+// A decision's push says how it may be answered, as the to-do's view says it (#10465): its ask is the view's own decision, and its lock-screen rule the same, open_only for a step that cannot be undone, answer for a call on priority, with the options the recommended first.
 func TestDecisionPushSaysItsLockscreen(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
@@ -337,8 +331,7 @@ func TestDecisionPushSaysItsLockscreen(t *testing.T) {
 	}
 }
 
-// legacyDecision leaves task id as a hub from before #3804 could: waiting for the owner (needs_user) on a decision that
-// recommends nothing. task_review refuses to make one now; the ones in the store are still listed and can be ended.
+// legacyDecision leaves task id as a hub from before #3804 could: waiting for the owner (needs_user) on a decision that recommends nothing. task_review refuses to make one now; the ones in the store are still listed and can be ended.
 func legacyDecision(t *testing.T, s *Service, id, reason string) {
 	t.Helper()
 	ctx := context.Background()
@@ -349,7 +342,7 @@ func legacyDecision(t *testing.T, s *Service, id, reason string) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	s.askConclusion(ctx, todoNow(s, id), conclusionInput{Outcome: outcomeDecide, Reason: reason})
+	s.askConclusion(ctx, todoNow(s, id), conclusionInput{Outcome: acceptance.OutcomeDecide, Reason: reason})
 }
 
 // A decision without a recommended option (one from before #3804) gets no decide push: there is nothing for OK to take.
@@ -357,7 +350,7 @@ func TestDecisionWithoutRecommendationIsNotPushedForOK(t *testing.T) {
 	s, f, todo, _, _ := conclusionService(t, false)
 	waitsForReview(t, s, f, todo.ID, "两种走法：A 先灰度，B 直接全量。")
 	legacyDecision(t, s, todo.ID, "先灰度还是直接全量")
-	if s.pushDecision(context.Background(), todo.ID) {
+	if receipt, _ := s.pushDecisionErr(context.Background(), todo.ID); receipt != nil {
 		t.Fatal("a decision that recommends nothing was pushed")
 	}
 	if pushes := decidePushes(t, f); len(pushes) != 0 {
@@ -365,8 +358,7 @@ func TestDecisionWithoutRecommendationIsNotPushedForOK(t *testing.T) {
 	}
 }
 
-// An OK from an earlier round (the decision was asked again since) takes nothing: 409, and the agent hears nothing; the
-// current round's OK takes the current recommendation.
+// An OK from an earlier round (the decision was asked again since) takes nothing: 409, and the agent hears nothing; the current round's OK takes the current recommendation.
 func TestOKOfAnEarlierRoundTakesNothing(t *testing.T) {
 	s, f, todo, _, _ := conclusionService(t, false)
 	waitsForReview(t, s, f, todo.ID, "两种走法：A 先灰度，B 直接全量。")
@@ -404,23 +396,20 @@ func TestOKOfAnEarlierRoundTakesNothing(t *testing.T) {
 	}
 }
 
-// With the Lark bot off the decision is pushed all the same, with no card. The hub taking a push does not say any phone
-// shows its OK, so the supervisor still asks them as before, and is told OK on the push may take it first
-// (testdata/prompts/tool_results/task_review.golden).
+// Without a card, even an accepted request can leave the supervisor as the only way to reach the owner.
 func TestDecisionWithoutTheBotIsPushedAndTheSupervisorStillAsks(t *testing.T) {
 	s, f, todo := newSupervisedService(t)
 	waitsForReview(t, s, f, todo.ID, "两种走法：A 先灰度，B 直接全量。")
-	reviewTask(t, s, todo.ID, map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context", "verdict": "needs_user", "reason": "先灰度还是直接全量", "recommend": "先灰度 10%"})
-	if len(decidePushes(t, f)) != 1 {
-		t.Fatalf("no decide push with the bot off: %v", f.pushed())
-	}
-	if a := askOf(s, todo.ID); a == nil || a.MessageID != "" {
-		t.Fatalf("ask %+v, want one without a card", a)
+	f.mu.Lock()
+	f.notifyResult = NotifyResult{OK: true, Devices: new(0)}
+	f.mu.Unlock()
+	reply := reviewTask(t, s, todo.ID, rolloutDecision())
+	if ask := askOf(s, todo.ID); ask == nil || ask.MessageID != "" || ask.Unpushed || len(decidePushes(t, f)) != 1 || !strings.Contains(reply, "No device was available") {
+		t.Fatalf("ask %+v, requests %v, reply %q", ask, f.pushed(), reply)
 	}
 }
 
-// With the bot on, the card and the push both go, once each, and the supervisor hears of both
-// (testdata/prompts/tool_results/task_review.golden).
+// With the bot on, the card and the push both go, once each, and the supervisor hears of both (testdata/prompts/tool_results/task_review.golden).
 func TestDecisionWithTheBotIsCardedAndPushedOnce(t *testing.T) {
 	needsLarkLayer(t)
 	s, f, todo, posts, _ := conclusionService(t, false)
@@ -434,42 +423,50 @@ func TestDecisionWithTheBotIsCardedAndPushedOnce(t *testing.T) {
 	}
 }
 
-// A task from a muted conversation gets no decision push (its ask is still on the to-do).
+// A task from a muted conversation gets no decision push (its ask is still on the to-do), and none when its supervisor let the decision lie and it is the owner's again; it is pushed once the conversation is no longer muted.
 func TestDecisionOfAMutedConversationIsNotPushed(t *testing.T) {
 	s, f, todo, _, _ := conclusionService(t, false)
 	setMutes(s, Pins{Sessions: []string{"server/" + todo.Origin}})
 	waitsForReview(t, s, f, todo.ID, "两种走法：A 先灰度，B 直接全量。")
-	reviewTask(t, s, todo.ID, map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context", "verdict": "needs_user", "reason": "先灰度还是直接全量", "recommend": "先灰度 10%"})
+	reviewTask(t, s, todo.ID, map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context", "verdict": "needs_user", "reason": "先灰度还是直接全量", "recommend": "先灰度 10%", "deadline": "96h", "reversible": true})
+	raised := askOf(s, todo.ID).AskedAt
+	for h := range 50 {
+		s.sweepDecisionDeadlines(raised.Add(time.Duration(h) * time.Hour))
+	}
 	if pushes := decidePushes(t, f); len(pushes) != 0 {
 		t.Fatalf("decide pushes for a muted conversation: %v", pushes)
 	}
-	if listedAsk(t, s, todo.ID) == nil {
+	if listedAsk(t, s, todo.ID) == nil || askOf(s, todo.ID).RaisedAt.IsZero() {
 		t.Fatal("no ask on the to-do")
+	}
+	setMutes(s, Pins{})
+	s.sweepDecisionDeadlines(raised.Add(50 * time.Hour))
+	if n := len(decidePushes(t, f)); n != 1 {
+		t.Fatalf("%d pushes after the mute, want 1", n)
 	}
 }
 
-// How risky answering an ask is (askRisk): open when it cannot be undone or other people will see it, or when Persona
-// would take it at a deadline it cannot undo, also once that deadline was handled; else safe, a Please verify too.
+// How risky answering an ask is (askRisk): open when it cannot be undone or other people will see it, or when Persona would take it at a deadline it cannot undo, also once that deadline was handled; else safe, a Please verify too.
 func TestAskRisk(t *testing.T) {
 	deadline := time.Date(2026, 11, 11, 9, 0, 0, 0, time.UTC)
 	for _, tc := range []struct {
 		name string
-		a    acceptAsk
+		a    acceptance.Ask
 		want string
 	}{
-		{"a call on priority", acceptAsk{Outcome: outcomeDecide, WhyOwner: whyPriority}, assistantwire.OwnerAskRiskSafe},
-		{"taken at a deadline it can undo", acceptAsk{Outcome: outcomeDecide, WhyOwner: whyAcceptance, Deadline: deadline,
+		{"a call on priority", acceptance.Ask{Outcome: acceptance.OutcomeDecide, WhyOwner: whyPriority}, assistantwire.OwnerAskRiskSafe},
+		{"taken at a deadline it can undo", acceptance.Ask{Outcome: acceptance.OutcomeDecide, WhyOwner: whyAcceptance, Deadline: deadline,
 			Reversible: true}, assistantwire.OwnerAskRiskSafe},
-		{"cannot be undone", acceptAsk{Outcome: outcomeDecide, WhyOwner: whyIrreversible}, assistantwire.OwnerAskRiskOpen},
-		{"others will see it", acceptAsk{Outcome: outcomeDecide, WhyOwner: whyVisible, Deadline: deadline, Reversible: true},
+		{"cannot be undone", acceptance.Ask{Outcome: acceptance.OutcomeDecide, WhyOwner: whyIrreversible}, assistantwire.OwnerAskRiskOpen},
+		{"others will see it", acceptance.Ask{Outcome: acceptance.OutcomeDecide, WhyOwner: whyVisible, Deadline: deadline, Reversible: true},
 			assistantwire.OwnerAskRiskOpen},
-		{"taken at a deadline it cannot undo", acceptAsk{Outcome: outcomeDecide, WhyOwner: whyPriority, Deadline: deadline},
+		{"taken at a deadline it cannot undo", acceptance.Ask{Outcome: acceptance.OutcomeDecide, WhyOwner: whyPriority, Deadline: deadline},
 			assistantwire.OwnerAskRiskOpen},
-		{"that deadline handled", acceptAsk{Outcome: outcomeDecide, WhyOwner: whyPriority, Deadline: deadline,
+		{"that deadline handled", acceptance.Ask{Outcome: acceptance.OutcomeDecide, WhyOwner: whyPriority, Deadline: deadline,
 			DueAt: deadline}, assistantwire.OwnerAskRiskOpen},
-		{"outside source can take its own recommendation", acceptAsk{OutsideID: "source", Conclusion: true, Outcome: outcomeDecide,
+		{"outside source can take its own recommendation", acceptance.Ask{OutsideID: "source", Conclusion: true, Outcome: acceptance.OutcomeDecide,
 			Recommend: legacyTerminalOption, Reversible: true}, assistantwire.OwnerAskRiskSafe},
-		{"a Please verify", acceptAsk{}, assistantwire.OwnerAskRiskSafe},
+		{"a Please verify", acceptance.Ask{}, assistantwire.OwnerAskRiskSafe},
 	} {
 		if got := askRisk(&tc.a, nil); got != tc.want {
 			t.Errorf("%s: %s, want %s", tc.name, got, tc.want)
@@ -477,9 +474,7 @@ func TestAskRisk(t *testing.T) {
 	}
 }
 
-// The list's ask carries its risk, and the view's own decision reads it, with the lock-screen action that follows: a
-// call on priority is safe, a step that cannot be undone open, and so is one Persona would take at a deadline it
-// cannot undo, also once that deadline was handled and the list no longer shows it.
+// The list's ask carries its risk, and the view's own decision reads it, with the lock-screen action that follows: a call on priority is safe, a step that cannot be undone open, and so is one Persona would take at a deadline it cannot undo, also once that deadline was handled and the list no longer shows it.
 func TestTodoListCarriesTheAskRisk(t *testing.T) {
 	atDeadline := func() map[string]any {
 		a := rolloutDecision()
@@ -504,9 +499,7 @@ func TestTodoListCarriesTheAskRisk(t *testing.T) {
 				t.Fatal(err)
 			}
 			if tc.handled {
-				s.accept.mu.Lock()
-				s.accept.asks[todo.ID].DueAt = time.Now()
-				s.accept.mu.Unlock()
+				acceptancetest.Edit(s.accept, todo.ID, func(a *acceptance.Ask) { a.DueAt = time.Now() })
 			}
 			row := listedTodos(t, s)[todo.ID]
 			ask, _ := row["ask"].(map[string]any)
@@ -532,9 +525,7 @@ func TestTodoListCarriesTheAskRisk(t *testing.T) {
 	}
 }
 
-// The shared To-dos fixtures (spec/fixtures/todo-view, spec/fixtures/todo-counts) list each ask's risk as the manager
-// would (askRisk): the view reads it as listed, so a case could otherwise state a risk the manager never gives and
-// still pass. Every ask a case's input lists, steps included, is checked wherever what it lists tells the answer.
+// The shared To-dos fixtures (spec/fixtures/todo-view, spec/fixtures/todo-counts) list each ask's risk as the manager would (askRisk): the view reads it as listed, so a case could otherwise state a risk the manager never gives and still pass. Every ask a case's input lists, steps included, is checked wherever what it lists tells the answer.
 func TestTodoFixturesListTheManagersRisk(t *testing.T) {
 	type listed struct {
 		Outcome   string     `json:"outcome"`
@@ -548,10 +539,10 @@ func TestTodoFixturesListTheManagersRisk(t *testing.T) {
 	// decision with a deadline and a recommendation is open when the manager says its default is never taken.
 	// With neither a deadline nor a default it had none. A deadline listed without its default (a
 	// fixture's shorthand), or a default of never alone (a handled deadline, or no recommendation), could be either.
-	fixtureAsk := func(l listed) (acceptAsk, bool) {
-		a := acceptAsk{Outcome: l.Outcome, WhyOwner: l.WhyOwner}
+	fixtureAsk := func(l listed) (acceptance.Ask, bool) {
+		a := acceptance.Ask{Outcome: l.Outcome, WhyOwner: l.WhyOwner}
 		switch {
-		case neverDefault(l.WhyOwner):
+		case acceptance.NeverDefault(l.WhyOwner):
 		case l.Deadline != nil && l.Default == defaultTaken:
 			a.Deadline, a.Reversible = *l.Deadline, true
 		case l.Deadline != nil && l.Default == defaultNever && l.Recommend != "":
@@ -616,8 +607,7 @@ func TestTodoFixturesListTheManagersRisk(t *testing.T) {
 	}
 }
 
-// GET /api/v1/todos exposes ask.link for valid http(s) evidence links (PRs, MRs, docs, sessions), while omitting
-// invalid schemes and redundant self-links to the to-do's own /todos/<id> page (#14659).
+// GET /api/v1/todos exposes ask.link for valid http(s) evidence links (PRs, MRs, docs, sessions), while omitting invalid schemes and redundant self-links to the to-do's own /todos/<id> page (#14659).
 func TestTodoListExposesValidAskLinkAndFiltersSelfAndUnsafeLinks(t *testing.T) {
 	s, f, todo, _, _ := conclusionService(t, false)
 	waitsForReview(t, s, f, todo.ID, "Ready for MR review.")
@@ -651,9 +641,7 @@ func TestTodoListExposesValidAskLinkAndFiltersSelfAndUnsafeLinks(t *testing.T) {
 		{"plain text rejected", "not a url", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			s.accept.mu.Lock()
-			s.accept.asks[todo.ID].Link = tc.raw
-			s.accept.mu.Unlock()
+			acceptancetest.Edit(s.accept, todo.ID, func(a *acceptance.Ask) { a.Link = tc.raw })
 			gotAsk := listedAsk(t, s, todo.ID)
 			got, present := gotAsk["link"]
 			if tc.want == "" {
@@ -688,27 +676,9 @@ func TestUserCheckSummaryAndEvidenceOnListAndBrief(t *testing.T) {
 }
 
 func TestVerificationDetailsFromOlderAsks(t *testing.T) {
-	const web = "https://hub.example.com"
-	const verdict = "Done: please verify the result"
-	w := awaitingAccept{todo: "trip", machine: "node", session: "worker",
-		review: &TaskReview{Verdict: reviewAccepted, Note: "  The route is ready. "}}
-	for _, tc := range []struct {
-		reason, link, wantSummary, wantLink string
-	}{
-		{"", web + "/s/node/worker?tab=chat", "The route is ready.", ""},
-		{" Checked both routes. ", web + "/todos/trip", "Checked both routes.", ""},
-		{verdict, "https://example.com/team/trips/pull/7", "", "https://example.com/team/trips/pull/7"},
-	} {
-		w.ask = acceptAsk{Reason: tc.reason, Link: tc.link}
-		if summary, link := w.verificationDetails(web, verdict); summary != tc.wantSummary || link != tc.wantLink {
-			t.Errorf("details = %q, %q; want %q, %q", summary, link, tc.wantSummary, tc.wantLink)
-		}
-	}
 	s, _, todo := acceptedForUserCheck(t)
 	before := listedAsk(t, s, todo.ID)
-	s.accept.mu.Lock()
-	s.accept.asks[todo.ID].Reason = before["verdict"].(string)
-	s.accept.mu.Unlock()
+	acceptancetest.Edit(s.accept, todo.ID, func(a *acceptance.Ask) { a.Reason = before["verdict"].(string) })
 	ask := listedAsk(t, s, todo.ID)
 	if ask["summary"] != nil || ask["link"] != nil || ask["asked_at"] != before["asked_at"] {
 		t.Errorf("legacy ask with duplicate verdict: %+v", ask)

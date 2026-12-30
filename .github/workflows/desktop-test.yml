@@ -12,8 +12,9 @@ permissions:
 jobs:
   linux:
     name: Linux tests
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
+    runs-on: persona-linux-heavy
+    # desktop.sh now allows the full-tree privacy scan up to 900s (issue #39447).
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
         with:
@@ -158,7 +159,7 @@ jobs:
           - name: macOS
             os: macos-latest
           - name: Linux
-            os: ubuntu-latest
+            os: persona-linux-heavy
     runs-on: ${{ matrix.os }}
     timeout-minutes: 80
     steps:

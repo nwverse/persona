@@ -3,12 +3,16 @@ package persona.core.contracts
 import kotlinx.coroutines.flow.StateFlow
 import persona.core.contracts.api.AssistantManagerChoice
 import persona.core.contracts.generated.UIPlacementAdoptRecommendation
+import persona.core.contracts.generated.UIPlacementApplyPlan
 import persona.core.contracts.generated.UIPlacementClearOverride
 import persona.core.contracts.generated.UIPlacementConfirmation
 import persona.core.contracts.generated.UIPlacementLeaf
 import persona.core.contracts.generated.UIPlacementOp
 import persona.core.contracts.generated.UIPlacementPatch
+import persona.core.contracts.generated.UIPlacementPlan
+import persona.core.contracts.generated.UIPlacementPlanSource
 import persona.core.contracts.generated.UIPlacementRevision
+import persona.core.contracts.generated.UIPlacementScope
 import persona.core.contracts.generated.UIPlacementSetVisibility
 import persona.core.contracts.generated.UIPlacementTarget
 import persona.core.contracts.generated.UIPlacementUndoGroupedAdoption
@@ -22,12 +26,18 @@ data class UIPlacementEditorState(
     val assistant: AssistantManagerChoice.Choice? = null,
 )
 
-enum class UIPlacementEditResult { Saved, Conflict, Unavailable, Failed }
+enum class UIPlacementEditResult { Saved, Conflict, TooLarge, Unavailable, Failed }
 
 interface UIPlacementEditor {
     val state: StateFlow<UIPlacementEditorState>
     fun refresh()
     suspend fun edit(preview: UIPlacementSnapshot, change: UIPlacementEdit): UIPlacementEditResult
+
+    /**
+     * Fetch a stateless server-computed diff plan for [scope] and [source] when the Hub advertises
+     * [UIPlacementPlanFeature]. Returns null when unsupported, unavailable or invalid.
+     */
+    suspend fun fetchPlan(scope: UIPlacementScope, source: UIPlacementPlanSource): UIPlacementPlan? = null
 }
 
 sealed interface UIPlacementEdit {
@@ -37,7 +47,11 @@ sealed interface UIPlacementEdit {
 /** Operations that belong to one confirmed edit, sent under the same preview revision. */
 data class UIPlacementBatchEdit(private val operations: List<UIPlacementOp>) : UIPlacementEdit {
     override fun patch(preview: UIPlacementSnapshot): UIPlacementPatch =
-        UIPlacementPatch(preview.layout.owner, preview.layout.revision, operations)
+        UIPlacementPatch(
+            owner = preview.layout.owner,
+            revision = preview.layout.revision,
+            operations = operations,
+        )
 }
 
 /** One visibility choice, or a reset when [visibility] is null. A choice may also confirm a new native binding. */
@@ -77,7 +91,11 @@ data class UIPlacementVisibilityEdit(
                 addAll(extraClears)
             }
         }
-        return UIPlacementPatch(preview.layout.owner, preview.layout.revision, operations)
+        return UIPlacementPatch(
+            owner = preview.layout.owner,
+            revision = preview.layout.revision,
+            operations = operations,
+        )
     }
 }
 
@@ -95,5 +113,28 @@ data class UIPlacementGroupedUndoEdit(val revision: UIPlacementRevision) : UIPla
         owner = preview.layout.owner,
         revision = preview.layout.revision,
         operations = listOf(UIPlacementUndoGroupedAdoption(revision = revision)),
+    )
+}
+
+/**
+ * Apply selected opaque keys from a server-computed diff plan (`changes` and/or `timeline_changes`) as the sole
+ * operation in one atomic PATCH. Keys are forwarded verbatim without parsing or re-synthesizing.
+ */
+data class UIPlacementApplyPlanEdit(
+    val plan: UIPlacementPlan,
+    val selectedKeys: List<String>,
+) : UIPlacementEdit {
+    override fun patch(preview: UIPlacementSnapshot): UIPlacementPatch = UIPlacementPatch(
+        owner = plan.owner,
+        revision = plan.revision,
+        operations = listOf(
+            UIPlacementApplyPlan(
+                revision = plan.revision,
+                planDigest = plan.planDigest,
+                scope = plan.scope,
+                source = plan.source,
+                selected = selectedKeys,
+            ),
+        ),
     )
 }

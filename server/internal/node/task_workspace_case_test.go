@@ -1,7 +1,8 @@
+//go:build !node_shard || node_session
+
 package node
 
 import (
-	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -9,10 +10,10 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/localpath"
+	localws "github.com/nwverse/persona/server/internal/node/taskworkspace/local"
+	"github.com/nwverse/persona/server/internal/node/taskworkspace/local/managedworkspace"
 	repository "github.com/nwverse/persona/server/internal/repositorywire"
 	"github.com/nwverse/persona/server/internal/taskworkspace"
-	localws "github.com/nwverse/persona/server/internal/taskworkspace/local"
-	"github.com/nwverse/persona/server/internal/taskworkspace/local/managedworkspace"
 	"github.com/nwverse/persona/server/internal/workspacenaming"
 )
 
@@ -36,20 +37,6 @@ func requireCaseInsensitive(t *testing.T, dir string) {
 	}
 }
 
-func workspaceJournalAt(t *testing.T, n *Node, workspaceID string) (string, workspaceJournal) {
-	t.Helper()
-	path := filepath.Join(n.dir, "task-workspaces", taskworkspace.Hash(workspaceID), "receipt.json")
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var journal workspaceJournal
-	if err := json.Unmarshal(raw, &journal); err != nil {
-		t.Fatal(err)
-	}
-	return path, journal
-}
-
 func workspaceBranchExists(t *testing.T, common, branch string) bool {
 	t.Helper()
 	tip, err := managedworkspace.RefTip(t.Context(), common, "refs/heads/"+branch)
@@ -62,7 +49,7 @@ func workspaceBranchExists(t *testing.T, common, branch string) bool {
 func TestWorkspaceDiskCaseSpellsStoredComponents(t *testing.T) {
 	dir := workspaceTemp(t)
 	exact := mkdir(t, filepath.Join(dir, "Workspace", "Project"))
-	pass := newCodexListPass()
+	pass := newListRound()
 	nilPassResults := make(map[string]string)
 	check := func(path, want string) {
 		t.Helper()
@@ -71,7 +58,7 @@ func TestWorkspaceDiskCaseSpellsStoredComponents(t *testing.T) {
 		if withoutPass != want {
 			t.Errorf("localpath.DiskCase(%q) = %q, want %q", path, withoutPass, want)
 		}
-		if withPass := workspaceDiskCaseIn(path, pass); withPass != withoutPass {
+		if withPass := workspaceDiskCaseIn(path, pass.files()); withPass != withoutPass {
 			t.Errorf("workspaceDiskCaseIn(%q) = %q, without pass = %q", path, withPass, withoutPass)
 		}
 	}
@@ -95,7 +82,7 @@ func TestWorkspaceDiskCaseSpellsStoredComponents(t *testing.T) {
 
 	// Every component lookup now hits the memo, including cached misses.
 	for path, withoutPass := range nilPassResults {
-		if withPass := workspaceDiskCaseIn(path, pass); withPass != withoutPass {
+		if withPass := workspaceDiskCaseIn(path, pass.files()); withPass != withoutPass {
 			t.Errorf("workspaceDiskCaseIn(%q) on replay = %q, without pass = %q", path, withPass, withoutPass)
 		}
 	}

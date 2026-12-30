@@ -22,7 +22,7 @@ import SwiftUI
 
     /// Starts selecting with `id` picked.
     func start(_ id: String) {
-        include = UserDefaults.standard.object(forKey: Self.includeKey) as? Bool ?? true
+        include = UserDefaults.standard.pref(.messagePickIncludeQuestions)
         questions = readQuestions()
         ids = [id]
         on = true
@@ -58,7 +58,7 @@ import SwiftUI
     func setInclude(_ on: Bool) -> Bool {
         if on, ids.union(PickQuestions.brought(ids, questions: questions)).count > ForwardMessage.most { return false }
         include = on
-        UserDefaults.standard.set(on, forKey: Self.includeKey)
+        UserDefaults.standard.setPref(on, for: .messagePickIncludeQuestions)
         return true
     }
 }
@@ -76,7 +76,9 @@ extension ChatRow {
             if let from = i.from { return MessageBarInfo(id: i.id, text: i.text ?? "", isUser: false, date: i.ts, pending: false, from: from) }
             return MessageBarInfo(id: i.id, text: i.text ?? "", isUser: true, date: i.ts, pending: false)
         case .assistant(let i):
-            return MessageBarInfo(id: i.id, text: i.text ?? "", isUser: false, date: i.ts, pending: false)
+            return MessageBarInfo(id: i.id, text: i.text ?? "", isUser: false, date: i.ts, pending: false, starItem: i)
+        case .page(let i):
+            return MessageBarInfo(id: i.id, text: i.pageLabel, isUser: false, date: i.ts, pending: false, starItem: i)
         default:
             return nil
         }

@@ -149,6 +149,18 @@ func ClarificationProofOf(ctx context.Context) string {
 	return token
 }
 
+type startReceiptWaitKey struct{}
+
+// WithStartReceiptWait marks a relay whose original hub receipt remains open
+// after the caller's wait. Only the trusted relay envelope carries this mark.
+func WithStartReceiptWait(ctx context.Context) context.Context {
+	return context.WithValue(ctx, startReceiptWaitKey{}, true)
+}
+
+func WaitsForStartReceipt(ctx context.Context) bool {
+	return ctx.Value(startReceiptWaitKey{}) == true
+}
+
 type replyInputKey struct{}
 
 // WithReplyInput marks a conversation start as a direct legacy app start for missing-reply recovery.
@@ -273,15 +285,16 @@ const (
 // empty-id Codex start). With Ack the call only confirms that a message carrying those view errors
 // (ContextResult.ViewErrors) was delivered, and answers nothing.
 type ContextParams struct {
-	RecoveryID      string             `json:"recovery_id,omitempty"`
-	Checkpoint      string             `json:"checkpoint,omitempty"`
-	RecoveryOnly    bool               `json:"recovery_only,omitempty"`
-	PrepareRecovery bool               `json:"prepare_recovery,omitempty"`
-	SessionID       string             `json:"session_id"`
-	MachineID       string             `json:"machine_id,omitempty"`
-	Cwd             string             `json:"cwd,omitempty"`
-	Query           string             `json:"query,omitempty"`
-	Ack             []ViewErrorReceipt `json:"ack,omitempty"`
+	RecoveryID      string              `json:"recovery_id,omitempty"`
+	Checkpoint      string              `json:"checkpoint,omitempty"`
+	RecoveryOnly    bool                `json:"recovery_only,omitempty"`
+	PrepareRecovery bool                `json:"prepare_recovery,omitempty"`
+	SessionID       string              `json:"session_id"`
+	MachineID       string              `json:"machine_id,omitempty"`
+	Cwd             string              `json:"cwd,omitempty"`
+	Query           string              `json:"query,omitempty"`
+	ClientMsgID     wireids.ClientMsgID `json:"client_msg_id,omitempty"`
+	Ack             []ViewErrorReceipt  `json:"ack,omitempty"`
 }
 
 // ContextResult is assistant.context's answer: the <persona-context> text, and the <persona-view-errors> block of the
@@ -293,13 +306,14 @@ type ContextResult struct {
 	RecoveryID string `json:"recovery_id,omitempty"`
 	Recovery   string `json:"recovery,omitempty"`
 	// CompactInstructions is non-nil whenever the hub intentionally supplies an instruction, including the empty
-	// string of "none" mode. Recovery-only answers leave it nil so an older node keeps its cached instruction (#32648).
-	CompactProfile      CompactionProfile  `json:"compact_profile,omitzero"`
-	CompactInstructions *string            `json:"compact_instructions,omitempty"`
-	Text                string             `json:"text"`
-	Revision            int64              `json:"revision,omitempty"` // orders one conversation's snapshots: the node asks again rather than send an older one that came late
-	ViewErrors          string             `json:"view_errors,omitempty"`
-	Receipts            []ViewErrorReceipt `json:"view_error_receipts,omitempty"`
+	// string of "default" and "none" modes. Recovery-only answers leave it nil so an older node keeps its cached instruction (#32648, #42266).
+	CompactProfile      CompactionProfile          `json:"compact_profile,omitzero"`
+	CompactInstructions *string                    `json:"compact_instructions,omitempty"`
+	Text                string                     `json:"text"`
+	Revision            int64                      `json:"revision,omitempty"` // orders one conversation's snapshots: the node asks again rather than send an older one that came late
+	ViewErrors          string                     `json:"view_errors,omitempty"`
+	Receipts            []ViewErrorReceipt         `json:"view_error_receipts,omitempty"`
+	MemoryInjections    proto.TurnMemoryInjections `json:"memory_injections,omitempty"`
 }
 
 // ViewErrorReceipt names the reported errors of one reply as they were read: an ack whose digest no longer matches
@@ -396,6 +410,17 @@ var unsupportedAccountModel = sync.OnceValue(func() *regexp.Regexp {
 // conclusion, #1516): an interrupted task's receipt, the push.
 const InterruptedSummary = "模型服务出错，中断了"
 
+// BareNotFound matches only the complete upstream status. A model name, reason
+// or second error must keep a 404 permanent.
+func BareNotFound(text string) bool {
+	const status = "NOT_FOUND (code 404): Requested entity was not found"
+	switch strings.TrimSuffix(strings.TrimSpace(text), ".") {
+	case status, "⚠ " + status, "API Error: " + status:
+		return true
+	}
+	return false
+}
+
 // CutOff: an agent's answer is the model API error that ended its turn (it starts with one, APIErrorMarkers or
 // refusalMarkers, is Claude Code's usage-limit line, or is the anchored canonical "Prompt is too long" line with
 // its optional compaction-failed suffix).
@@ -407,8 +432,9 @@ func CutOff(answer string) bool {
 		return true
 	}
 	return startsWithAny(answer, APIErrorMarkers) || startsWithAny(answer, refusalMarkers) ||
+		strings.HasPrefix(answer, "⚠ ") && BareNotFound(answer) ||
 		UsageLimitText(answer) || ContextTooLongCanonicalLine(answer) || InlineMediaBudgetCanonicalLine(answer) ||
-		unsupportedAccountModel().MatchString(answer)
+		strings.HasPrefix(answer, "The '") && unsupportedAccountModel().MatchString(answer)
 }
 
 func startsWithAny(s string, prefixes []string) bool {
@@ -435,6 +461,7 @@ type StartEnded struct {
 	Code      string            `json:"code,omitempty"`
 	Data      json.RawMessage   `json:"data,omitempty"`
 	Started   *StartedSession   `json:"started,omitempty"`
+	Start     StartKey          `json:"start,omitempty"`
 }
 
 // AgentStartResultID identifies one node dispatch, including a refusal with no session.

@@ -1,12 +1,12 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type RefObject } from "react";
 import { createPortal } from "react-dom";
 import { t } from "../i18n";
-import { api, enc, errorText, isAbort } from "../lib/api";
+import { api, credentialOwner, enc, errorText, isAbort, subscribeCredentialOwner } from "../lib/api";
 import { dirName, fileName, type FileContent } from "../lib/files";
 import type { ReviewDraftInput } from "../sharing/ReviewShareDialog";
 import { lazyOverlay } from "../views/LazyOverlay";
 import { Button, EASE, toast } from "./atoms";
-import { Icon } from "./icons";
+import { FileGlyph } from "../views/session/files/file-glyph";
 import { placeBeside } from "./place-beside";
 
 const ReviewShareDialog = lazyOverlay(() => import("../sharing/ReviewShareDialog").then((m) => m.default));
@@ -73,31 +73,58 @@ export function MarkdownReviewPopover({
   onLeaveSoon: () => void;
   onClose: () => void;
 }) {
-  const [busy, setBusy] = useState(false);
-  const [draft, setDraft] = useState<ReviewDraftInput | null>(null);
+  const owner = useSyncExternalStore(subscribeCredentialOwner, credentialOwner, credentialOwner);
+  const scopeKey = JSON.stringify([owner, mid, cwd ?? "", path, sourceSession ?? ""]);
+  const [busyState, setBusyState] = useState<{ scope: string; active: boolean } | null>(null);
+  const [draftState, setDraftState] = useState<{ scope: string; value: ReviewDraftInput } | null>(null);
+  const busy = busyState?.scope === scopeKey && busyState.active;
+  const draft = draftState?.scope === scopeKey ? draftState.value : null;
   const [place, setPlace] = useState<ReturnType<typeof placeBeside> | null>(null);
   const popRef = useRef<HTMLDivElement>(null);
   const acRef = useRef<AbortController | null>(null);
+  const mountedRef = useRef(true);
+  const openRef = useRef(open);
+  const scopeEpochRef = useRef(0);
+  const pubSeqRef = useRef(0);
+  const busyRef = useRef(false);
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
 
+  const cancelInFlight = useCallback(() => {
+    pubSeqRef.current += 1;
+    busyRef.current = false;
+    acRef.current?.abort();
+    acRef.current = null;
+  }, []);
+
   const dismiss = useCallback(() => {
-    acRef.current?.abort();
-    acRef.current = null;
-    setBusy(false);
+    cancelInFlight();
+    setBusyState(null);
     onCloseRef.current();
-  }, []);
+  }, [cancelInFlight]);
 
-  useEffect(() => {
-    acRef.current?.abort();
-    acRef.current = null;
-    setBusy(false);
-  }, [mid, path]);
+  useLayoutEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      cancelInFlight();
+    };
+  }, [cancelInFlight]);
 
-  useEffect(() => () => {
-    acRef.current?.abort();
-    acRef.current = null;
-  }, []);
+  useLayoutEffect(() => {
+    scopeEpochRef.current += 1;
+    cancelInFlight();
+    setBusyState(null);
+    setDraftState(null);
+  }, [scopeKey, cancelInFlight]);
+
+  useLayoutEffect(() => {
+    openRef.current = open;
+    if (!open) {
+      cancelInFlight();
+      setBusyState(null);
+    }
+  }, [open, cancelInFlight]);
 
   useEffect(() => {
     if (!open || draft) return;
@@ -148,30 +175,48 @@ export function MarkdownReviewPopover({
   }, [open, draft, anchorRef, dismiss]);
 
   const handlePublish = async () => {
-    if (busy) return;
+    const reqOwner = credentialOwner();
+    if (!mountedRef.current || !openRef.current || busyRef.current || reqOwner !== owner) return;
+    const reqEpoch = scopeEpochRef.current;
+    const reqSeq = ++pubSeqRef.current;
+    const reqScope = scopeKey;
+    busyRef.current = true;
     acRef.current?.abort();
     const ac = new AbortController();
     acRef.current = ac;
-    setBusy(true);
+    setBusyState({ scope: reqScope, active: true });
+    const isCurrent = () =>
+      mountedRef.current &&
+      openRef.current &&
+      !ac.signal.aborted &&
+      scopeEpochRef.current === reqEpoch &&
+      pubSeqRef.current === reqSeq &&
+      credentialOwner() === reqOwner;
     try {
       const markdown = await readMachineMarkdown(mid, path, cwd, ac.signal);
-      if (ac.signal.aborted) return;
-      setDraft({
-        markdown,
-        mid,
-        sid: sourceSession,
-        cwd: dirName(path) || cwd,
-        itemId: path,
-        defaultTitle: fileName(path),
+      if (!isCurrent()) return;
+      setDraftState({
+        scope: reqScope,
+        value: {
+          markdown,
+          mid,
+          sid: sourceSession,
+          cwd: dirName(path) || cwd,
+          itemId: path,
+          defaultTitle: fileName(path),
+        },
       });
       onCloseRef.current();
     } catch (e) {
-      if (!isAbort(e) && !ac.signal.aborted) {
+      if (isCurrent() && !isAbort(e)) {
         toast(errorText(e), "error");
       }
     } finally {
       if (acRef.current === ac) acRef.current = null;
-      setBusy(false);
+      if (scopeEpochRef.current === reqEpoch && pubSeqRef.current === reqSeq) {
+        busyRef.current = false;
+        if (mountedRef.current) setBusyState((cur) => (cur?.scope === reqScope ? null : cur));
+      }
     }
   };
 
@@ -188,11 +233,11 @@ export function MarkdownReviewPopover({
             if (e.pointerType !== "touch") onKeepOpen();
           }}
           onPointerLeave={(e) => {
-            if (e.pointerType !== "touch" && !busy) onLeaveSoon();
+            if (e.pointerType !== "touch" && !busy && !busyRef.current) onLeaveSoon();
           }}
           onFocus={onKeepOpen}
           onBlur={(e) => {
-            if (busy) return;
+            if (busy || busyRef.current) return;
             const next = e.relatedTarget;
             if (next instanceof Node && (popRef.current?.contains(next) || anchorRef.current?.contains(next))) return;
             onLeaveSoon();
@@ -209,7 +254,7 @@ export function MarkdownReviewPopover({
           }}
         >
           <div className="flex min-w-0 items-start gap-2">
-            <Icon name="file" size={14} className="mt-0.5 shrink-0 text-ink-3" />
+            <FileGlyph name={path} size={14} className="mt-0.5 shrink-0 text-ink-3" />
             <span
               data-markdown-review-path=""
               className="min-w-0 flex-1 font-mono text-submeta leading-[1.45] text-ink-2 [overflow-wrap:anywhere] select-text"
@@ -233,9 +278,9 @@ export function MarkdownReviewPopover({
       )}
       {draft && (
         <ReviewShareDialog
-          key={`${mid}/${path}`}
+          key={`${owner}/${mid}/${path}`}
           draft={draft}
-          onClose={() => setDraft(null)}
+          onClose={() => setDraftState(null)}
         />
       )}
     </>

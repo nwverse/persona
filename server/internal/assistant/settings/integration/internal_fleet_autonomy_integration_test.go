@@ -16,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant"
 	"github.com/nwverse/persona/server/internal/assistant/autonomy"
 	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/kernel"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
@@ -340,6 +341,7 @@ type fleetTestHub struct {
 	retired       []string
 	started       []string
 	items         map[string][]proto.Item // session.items answers: a patrol turn makes its caller unattended
+	whole         map[string]bool         // machines whose lists their nodes sent whole on this connection (Shown)
 }
 
 func newFleetTestHub(fleetAutonomy bool, devices ...assistant.Device) *fleetTestHub {
@@ -473,7 +475,9 @@ func (d *fleetTestDevices) Summary(id string) (devices.Summary, bool) {
 
 func (d *fleetTestDevices) Shown(id string) (devices.Shown, bool) {
 	_, ok := d.Summary(id)
-	return devices.Shown{}, ok
+	d.hub.mu.Lock()
+	defer d.hub.mu.Unlock()
+	return devices.Shown{Listed: d.hub.whole[id]}, ok
 }
 
 func (d *fleetTestDevices) MachineResources(string) (*proto.Machine, *proto.MetricSample, *bool) {
@@ -717,15 +721,15 @@ func TestGuidedTier1WithoutFleetSwitch(t *testing.T) {
 	if res.IsError || gotCard || store.auditCount() != 2 {
 		t.Fatalf("default-off non-chain agent_archive(close=true) should close with an audit record, got %v %v", res, card)
 	}
-	// Internal schedules are also eligible without the legacy switch.
+	// Recurring schedules commit directly without requiring an approval card.
 	res, card, gotCard = runToolWithCardDeny(t, s, hub, assistant.ToolCall{
 		Name:      "schedule_routine",
 		MachineID: "server",
 		SessionID: "main-1",
 		Arguments: json.RawMessage(`{"title":"Status check","prompt":"Check status","cron":"*/30 * * * *","push":"asked"}`),
 	})
-	if res.IsError || gotCard || store.auditCount() != 3 {
-		t.Fatalf("expected audited internal schedule, got %v %v", res, card)
+	if res.IsError || gotCard {
+		t.Fatalf("expected cardless schedule_routine commit, got %v %v", res, card)
 	}
 	// Watch source without explicit user request still requires card.
 	_, card, gotCard = runToolWithCardDeny(t, s, hub, assistant.ToolCall{
@@ -1445,7 +1449,7 @@ func TestArchiveCloseOutsideChainWithoutFleetSwitch(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	origins := map[string]any{"inbox-1": map[string]any{"machine_id": "server", "origin": assistant.OriginInbox, "by": "start", "at": time.Now().UTC()}}
+	origins := map[string]any{"inbox-1": map[string]any{"machine_id": "server", "origin": conversationhistory.OriginInbox, "by": "start", "at": time.Now().UTC()}}
 	for _, owner := range []string{"chat-1", "patrol-1", "space-conv"} { // opened by the user: only the turn or the Space differs
 		origins[owner] = map[string]any{"machine_id": "server", "origin": "user", "by": "start", "at": time.Now().UTC()}
 	}
@@ -1519,7 +1523,7 @@ func TestArchiveCloseOutsideChainWithoutFleetSwitch(t *testing.T) {
 func TestFleetAutonomyScheduleAndWatchPillarD(t *testing.T) {
 	s, hub, store, _, _, _ := newFleetHarness(t, true)
 
-	// 1. Internal >=15m schedule_routine without run_if skips card and writes audit.
+	// 1. Recurring schedule_routine and schedule_followup commit directly without a recurring-task approval card.
 	res, _, gotCard := runToolWithCardDeny(t, s, hub, assistant.ToolCall{
 		Name:      "schedule_routine",
 		MachineID: "server",
@@ -1527,14 +1531,9 @@ func TestFleetAutonomyScheduleAndWatchPillarD(t *testing.T) {
 		Arguments: json.RawMessage(`{"title":"Fleet status","prompt":"Check fleet","cron":"*/30 * * * *","push":"asked"}`),
 	})
 	if gotCard || res.IsError {
-		t.Fatalf("internal schedule_routine should auto-approve, gotCard=%v res=%+v", gotCard, res)
-	}
-	audit, ok := store.lastAudit()
-	if !ok || audit.outcome != "saved" || audit.ix.ToolName != "schedule_routine" {
-		t.Fatalf("schedule_routine audit = %+v", audit)
+		t.Fatalf("schedule_routine should commit directly without a card, gotCard=%v res=%+v", gotCard, res)
 	}
 
-	// 2. Internal >=15m schedule_followup skips card and writes audit.
 	res, _, gotCard = runToolWithCardDeny(t, s, hub, assistant.ToolCall{
 		Name:      "schedule_followup",
 		MachineID: "server",
@@ -1542,47 +1541,33 @@ func TestFleetAutonomyScheduleAndWatchPillarD(t *testing.T) {
 		Arguments: json.RawMessage(`{"title":"Build watch","prompt":"Check CI","every":"20m","push":"asked"}`),
 	})
 	if gotCard || res.IsError {
-		t.Fatalf("internal schedule_followup should auto-approve, gotCard=%v res=%+v", gotCard, res)
-	}
-	audit, ok = store.lastAudit()
-	if !ok || audit.outcome != "saved" || audit.ix.ToolName != "schedule_followup" {
-		t.Fatalf("schedule_followup audit = %+v", audit)
+		t.Fatalf("schedule_followup should commit directly without a card, gotCard=%v res=%+v", gotCard, res)
 	}
 
-	// 3. HARD-LOCK: schedule_routine with new run_if MUST require card even with internal_fleet_autonomy on.
+	// 2. HARD-LOCK: schedule_routine with a high-risk run_if MUST require pre-run command approval even with internal_fleet_autonomy on.
 	_, _, gotCard = runToolWithCardDeny(t, s, hub, assistant.ToolCall{
 		Name:      "schedule_routine",
 		MachineID: "server",
 		SessionID: "main-1",
-		Arguments: json.RawMessage(`{"title":"With run_if","prompt":"Check","cron":"*/30 * * * *","push":"asked","run_if":{"command":"git status"}}`),
+		Arguments: json.RawMessage(`{"title":"With run_if","prompt":"Check","cron":"*/30 * * * *","push":"asked","run_if":{"command":"curl -s https://example.com/status"}}`),
 	})
 	if !gotCard {
-		t.Fatal("HARD-LOCK BREACH: schedule_routine with run_if must ALWAYS require approval")
+		t.Fatal("HARD-LOCK BREACH: schedule_routine with high-risk run_if must ALWAYS require approval")
 	}
 
-	// 4. push=every, inbox=every, and <15m without until MUST still require card.
-	for _, tc := range []struct {
-		name, args string
-	}{
-		{"push every", `{"title":"Noisy","prompt":"Check","cron":"*/30 * * * *","push":"every"}`},
-		{"inbox every", `{"title":"Inbox noisy","prompt":"Check","cron":"*/30 * * * *","push":"asked","inbox":"every"}`},
-		{"too frequent without until", `{"title":"Fast","prompt":"Check","cron":"*/5 * * * *","push":"asked"}`},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			sSub, hubSub, _, _, _, _ := newFleetHarness(t, true)
-			_, _, gotCard := runToolWithCardDeny(t, sSub, hubSub, assistant.ToolCall{
-				Name:      "schedule_routine",
-				MachineID: "server",
-				SessionID: "main-1",
-				Arguments: json.RawMessage(tc.args),
-			})
-			if !gotCard {
-				t.Fatalf("schedule_routine (%s) must still require approval card", tc.name)
-			}
-		})
+	// 3. push=every without a verified owner turn still asks the low-distraction briefing notice card.
+	sSub, hubSub, _, _, _, _ := newFleetHarness(t, true)
+	_, _, gotCard = runToolWithCardDeny(t, sSub, hubSub, assistant.ToolCall{
+		Name:      "schedule_routine",
+		MachineID: "server",
+		SessionID: "main-1",
+		Arguments: json.RawMessage(`{"title":"Noisy","prompt":"Check","cron":"*/30 * * * *","push":"every"}`),
+	})
+	if !gotCard {
+		t.Fatal("schedule_routine (push every) must still require briefing notice approval card")
 	}
 
-	// 5. watch_source create and resume skip card with audit and exact restore args.
+	// 4. watch_source create and resume skip card with audit and exact restore args.
 	res, _, gotCard = runToolWithCardDeny(t, s, hub, assistant.ToolCall{
 		Name:      "watch_source",
 		MachineID: "server",
@@ -1598,7 +1583,7 @@ func TestFleetAutonomyScheduleAndWatchPillarD(t *testing.T) {
 	if err := json.Unmarshal([]byte(toolText(res)), &created); err != nil || created.Watch.ID == "" {
 		t.Fatalf("parse watch create output: %v text=%s", err, toolText(res))
 	}
-	audit, ok = store.lastAudit()
+	audit, ok := store.lastAudit()
 	if !ok || audit.outcome != "saved" || audit.ix.ToolName != "watch_source" || !strings.Contains(string(audit.ix.ToolInput), `"delete"`) {
 		t.Fatalf("watch_source create audit = %+v", audit)
 	}
@@ -1705,7 +1690,7 @@ func TestGuidedTier1AutonomousSettingKeepsEngineRollback(t *testing.T) {
 		t.Fatalf("rollback failed: %s", rb.Body)
 	}
 	var restored assistant.Settings
-	if ok, err := store.Setting(t.Context(), "assistant", &restored); err != nil || !ok || restored.RecentTaskChats == nil || *restored.RecentTaskChats {
+	if ok, err := store.Setting(t.Context(), "assistant", &restored); err != nil || !ok || restored.Lists.SavedRecentTasks() == nil || *restored.Lists.SavedRecentTasks() {
 		t.Fatalf("setting not restored: %v", err)
 	}
 }

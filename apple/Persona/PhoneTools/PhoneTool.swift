@@ -19,7 +19,7 @@ enum PhoneDataSource: String, CaseIterable, Identifiable, Codable {
     var id: String { rawValue }
 
     /// Sources that act outside Persona (an alarm, a call, a Home accessory): iPhone only.
-    static let iPhoneOnly: Set<PhoneDataSource> = [.alarms, .messages, .calls, .shortcuts, .media, .home]
+    nonisolated static let iPhoneOnly: Set<PhoneDataSource> = [.alarms, .messages, .calls, .shortcuts, .media, .home]
 
     /// The sources this device has tools for, in order (Settings › Phone Data).
     static var onThisDevice: [PhoneDataSource] {
@@ -104,7 +104,7 @@ enum PhoneDataSource: String, CaseIterable, Identifiable, Codable {
         }
     }
 
-    private var defaultsKey: String { "phoneSource.\(rawValue)" }
+    nonisolated private var defaultsKey: String { "phoneSource.\(rawValue)" }
 
     /// On and offered: what the switch in Settings shows and what is declared to the hub (2026-11-01: the switch says both,
     /// no separate Allowed label). One turned on but refused stays off until it is allowed in iOS Settings.
@@ -131,27 +131,19 @@ enum PhoneDataSource: String, CaseIterable, Identifiable, Codable {
         status.isUsable || (status == .notDetermined && asksWhenUsed)
     }
 
-    var isEnabled: Bool {
+    nonisolated var enabledPref: PrefKey<Bool> {
+        PrefKey(defaultsKey, default: !Self.iPhoneOnly.contains(self))
+    }
+
+    nonisolated var isEnabled: Bool {
         // The iPhone integrations act outside Persona: off until the user turns them on (#2276–#2286).
-        get { UserDefaults.standard.object(forKey: defaultsKey) as? Bool ?? !Self.iPhoneOnly.contains(self) }
-        nonmutating set { UserDefaults.standard.set(newValue, forKey: defaultsKey) }
+        get { UserDefaults.standard.pref(enabledPref) }
+        nonmutating set { UserDefaults.standard.setPref(newValue, for: enabledPref) }
     }
 }
 
-enum PhoneToolError: LocalizedError {
-    case denied(String)
-    case invalidArgument(String)
-    case unavailable(String)
-
+enum PhoneToolError {
     /// Where the user turns a source on. iOS shows its prompt only once, so a source refused before can only be
     /// allowed in the iOS Settings app.
     nonisolated static let grantHint = "请在 iPhone 的 Persona › 设置 › 设备与 Persona 服务器 › 这台 iPhone 里打开；以前拒绝过的，到 iOS 设置 › Persona 里允许。" // i18n-ignore
-
-    var errorDescription: String? {
-        switch self {
-        case .denied(let s): "没有权限：\(s)。\(Self.grantHint)" // i18n-ignore
-        case .invalidArgument(let s): "参数错误：\(s)" // i18n-ignore
-        case .unavailable(let s): s
-        }
-    }
 }

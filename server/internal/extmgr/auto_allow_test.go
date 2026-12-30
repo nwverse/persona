@@ -99,26 +99,11 @@ func (e *autoEnv) lastCard(t *testing.T) proto.Interaction {
 }
 
 func (e *autoEnv) autoRules(t *testing.T) []map[string]any {
-	t.Helper()
-	code, out := call(t, e.mux, "GET", "/api/v1/connectors/sent/auto-allow-rules", e.master(), "")
-	if code != 200 {
-		t.Fatalf("list: %d %v", code, out)
-	}
-	var list []map[string]any
-	for _, r := range out["rules"].([]any) {
-		list = append(list, r.(map[string]any))
-	}
-	return list
+	return e.rulesAt(t, "/api/v1/connectors/sent/auto-allow-rules")
 }
 
 func auditOf(rows []auditRow, action string) []auditRow {
-	var out []auditRow
-	for _, r := range rows {
-		if r.Action == action {
-			out = append(out, r)
-		}
-	}
-	return out
+	return slices.DeleteFunc(slices.Clone(rows), func(r auditRow) bool { return r.Action != action })
 }
 
 // "Always allow in this conversation" on a card: the write runs, a rule is kept and audited, the next write of the
@@ -333,5 +318,167 @@ func TestAutoAllowRuleFromARow(t *testing.T) {
 	}
 	if e.write(t, "conv1", "ext_update", `{"account_id":"acc_2"}`) {
 		t.Fatal("the rule from the row did not hold")
+	}
+}
+
+type namedAutoConn struct {
+	autoExt
+	id      string
+	actions []string
+}
+
+func (c *namedAutoConn) ID() string   { return c.id }
+func (c *namedAutoConn) Name() string { return c.id }
+func (c *namedAutoConn) Actions() []proto.Tool {
+	out := make([]proto.Tool, len(c.actions))
+	for i, name := range c.actions {
+		out[i] = c.autoExt.Actions()[0]
+		out[i].Name = name
+	}
+	return out
+}
+
+func TestSentLedgerCallerRolesAndAutoAllow(t *testing.T) {
+	CheckCallerRoleWrites(t, nil)
+}
+
+func CheckCallerRoleWrites(t *testing.T, write func(*testing.T, *Manager)) {
+	h, st, c := newTestManager(t), newAuditingStore(), &autoExt{}
+	h.store = st
+	h.cfg.ConnectorGate = []connector.Rule{{Connector: c.ID(), Action: "ext_update", Decision: connector.Allow, CallerRoles: []string{"main"}}}
+	h.connectors = h.newConnectors(h.cfg.ConnectorGate)
+	if err := h.addConnector(c); err != nil {
+		t.Fatal(err)
+	}
+	ctx := connector.WithCallContext(connector.WithOwnerCaller(t.Context()), connector.CallContext{ConversationID: "conv1", CallerRoles: []string{"main"}})
+	args := json.RawMessage(`{"text":"private sample"}`)
+	if write == nil {
+		write = func(t *testing.T, h *Manager) {
+			if !h.NeedsCallerRoles() || h.connectors.Call(ctx, "ext_update", args, nil).IsError {
+				t.Fatal("role write did not run")
+			}
+		}
+	}
+	write(t, h)
+	if rows := st.take(); len(c.did) != 1 || len(rows) != 1 || rows[0].Action != connector.CallerRoleAuditAction || rows[0].ID != c.ID() || rows[0].Actor != "conversation:conv1" || rows[0].Detail["matched_role"] != "main" || strings.Contains(string(mustJSON(rows)), "private sample") {
+		t.Fatalf("unexpected role audit: %+v", rows)
+	}
+	st.fail = true
+	if !h.connectors.Call(ctx, "ext_update", args, nil).IsError || len(c.did) != 1 || len(st.take()) != 0 {
+		t.Fatal("failed audit allowed another write")
+	}
+	t.Run("Postgres", func(t *testing.T) {
+		database := storagePostgres(t)
+		h.store = database
+		write(t, h)
+		if rows, err := database.ExtensionAudits(ctx, c.ID(), 1); err != nil || len(rows) != 1 || rows[0].Action != connector.CallerRoleAuditAction || objectOf(t, rows[0].Detail)["matched_role"] != "main" {
+			t.Fatalf("missing role audit: %v", err)
+		}
+	})
+	h.store = st
+	h.cfg.ConnectorGate[0].Decision = connector.Confirm
+	if len(h.autoAllowOptions(ctx, asker{}, "ext_update", args, false)) != 0 || len(h.autoAllowOptions(connector.WithCallContext(ctx, connector.CallContext{ConversationID: "conv1"}), asker{}, "ext_update", args, false)) == 0 {
+		t.Fatal("role confirmation offered auto-allow")
+	}
+}
+
+func TestAutoAllowLarkMailClubAndRedLines(t *testing.T) {
+	e := autoAllowEnv(t)
+	for _, c := range []*namedAutoConn{
+		{id: "lark", actions: []string{"lark_doc_update", "lark_secret_set"}},
+		{id: "mail", actions: []string{"mail_label", "mail_archive"}},
+		{id: "club", actions: []string{"club_follow", "club_pay"}},
+	} {
+		if err := e.h.addConnector(c); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Non-high-risk lark/mail/club writes offer auto-allow and let subsequent owner calls through.
+	for _, action := range []string{"lark_doc_update", "mail_label", "club_follow"} {
+		e.pick = &proto.AutoAllowChoice{Scope: connector.AutoAllowConversation, Duration: connector.AutoAllowWhileConversation}
+		if !e.write(t, "conv1", action, `{"account_id":"acc_1","text":"hi"}`) {
+			t.Fatalf("%s first write did not ask", action)
+		}
+		if len(e.lastCard(t).AutoAllowOptions) == 0 {
+			t.Fatalf("%s offered no auto-allow options", action)
+		}
+		e.pick = nil
+		if e.write(t, "conv1", action, `{"account_id":"acc_1","text":"second"}`) {
+			t.Fatalf("%s second write in same conversation asked again", action)
+		}
+	}
+
+	// High-risk verbs on lark/mail/club remain hard-blocked and never offer auto-allow.
+	for _, action := range []string{"lark_secret_set", "mail_archive", "club_pay"} {
+		e.pick = &proto.AutoAllowChoice{Scope: connector.AutoAllowConversation, Duration: connector.AutoAllowWhileConversation}
+		if !e.write(t, "conv1", action, `{"account_id":"acc_1"}`) {
+			t.Fatalf("%s did not ask", action)
+		}
+		if len(e.lastCard(t).AutoAllowOptions) != 0 {
+			t.Fatalf("high-risk %s offered auto-allow options: %+v", action, e.lastCard(t).AutoAllowOptions)
+		}
+	}
+
+	// Lark auto-allow rules must NEVER be exported to the node's Lark gate.
+	lk, err := e.h.assistantLark(t.Context())
+	if err != nil {
+		t.Fatalf("assistantLark: %v", err)
+	}
+	if len(lk.Rules) != 0 {
+		t.Fatalf("lark auto-allow rule leaked into node LarkRules: %+v", lk.Rules)
+	}
+
+	// Private space (inSpace) never offers auto-allow and never uses existing rules.
+	keepSessions(t, e.h)
+	m := newMachine(e.h, MachineConfig{ID: "box", Name: "box"})
+	e.h.fleetMu.Lock()
+	e.h.machines = append(e.h.machines, m)
+	e.h.byID["box"] = m
+	e.h.fleetMu.Unlock()
+	listSessions(e.h, "box", []proto.Session{{SessionID: "space_conv", Cwd: "/home/tester/.persona/health"}})
+
+	e.pick = &proto.AutoAllowChoice{Scope: connector.AutoAllowToolTarget, Duration: connector.AutoAllowDay}
+	// First establish a tool_target rule from a normal conversation.
+	e.write(t, "conv2", "mail_label", `{"account_id":"acc_space"}`)
+	e.pick = nil
+	// Now call from the private space session: must still card and offer zero auto-allow options!
+	if !e.write(t, "space_conv", "mail_label", `{"account_id":"acc_space"}`) {
+		t.Fatal("private space call bypassed confirmation via tool_target auto-allow rule")
+	}
+	if len(e.lastCard(t).AutoAllowOptions) != 0 {
+		t.Fatalf("private space call offered auto-allow options: %+v", e.lastCard(t).AutoAllowOptions)
+	}
+
+	// Outbound privacy review clamps an active auto-allow rule back to a card and offers no auto-allow options.
+	if err := e.h.addConnector(&namedAutoConn{id: "msgext", actions: []string{"msgext_send"}}); err != nil {
+		t.Fatal(err)
+	}
+	e.pick = &proto.AutoAllowChoice{Scope: connector.AutoAllowConversation, Duration: connector.AutoAllowWhileConversation}
+	if !e.write(t, "conv1", "msgext_send", `{"account_id":"acc_1","text":"safe first note"}`) {
+		t.Fatal("initial msgext_send did not ask")
+	}
+	e.pick = nil
+	e.h.opts.Assistant = func(_ context.Context, method string, _ json.RawMessage) (json.RawMessage, error) {
+		if method == "outbound.privacy" {
+			return json.RawMessage(`{"clear":false}`), nil
+		}
+		return json.RawMessage(`{}`), nil
+	}
+	if !e.write(t, "conv1", "msgext_send", `{"account_id":"acc_1","text":"private note"}`) {
+		t.Fatal("privacy-reviewed write bypassed confirmation via auto-allow rule")
+	}
+	if len(e.lastCard(t).AutoAllowOptions) != 0 {
+		t.Fatalf("privacy-reviewed write offered auto-allow options: %+v", e.lastCard(t).AutoAllowOptions)
+	}
+	e.h.opts.Assistant = nil
+
+	// External / guest caller (without OwnerCallerOf) never uses existing rules and gets no options.
+	before := len(e.cards)
+	if r := e.h.callConnector(context.Background(), asker{machine: "box", session: "conv1"}, "lark_doc_update", json.RawMessage(`{"account_id":"acc_space"}`)); r.IsError {
+		t.Fatalf("guest callConnector: %+v", r)
+	}
+	if len(e.cards) != before+1 || len(e.lastCard(t).AutoAllowOptions) != 0 {
+		t.Fatalf("guest caller bypassed or received auto-allow options: cards=%d opts=%+v", len(e.cards)-before, e.lastCard(t).AutoAllowOptions)
 	}
 }

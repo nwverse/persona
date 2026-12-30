@@ -6,7 +6,7 @@ Route: Claude calls a `phone_*` tool → `personad mcp` → node.sock → hub �
 the app queries/writes locally → `tool_result` returns along the same route.
 
 Device tool descriptions and schemas are registered by the app (iOS `apple/Persona/PhoneTools/`, Android `android/platform/phonetools/` (`PhoneToolCatalog.kt`)). The hub adds an optional `queue_if_offline` parameter to confirmed writes and supplies its own queue management tools from `server/internal/prompts/mcp/phone/` (`docs/assistant/prompts.md`, "MCP tools"). `personad mcp` adds `file` and `trim` to `phone_clipboard_set` (see "Copying a file to the clipboard").
-A conversation lists its tools once (`personad mcp` says `listChanged: false`): when the manager can't reach the hub for the phone's tools then, it asks again briefly, then lists the ones the hub last gave, so a hub restart does not leave a conversation without them (#6422).
+A conversation lists its tools once (`personad mcp` says `listChanged: false`): when the manager can't reach the hub for the phone's tools then, it asks again briefly, then lists the ones the hub last gave, so a hub restart does not leave a conversation without them (#6422). Before a message to an idle conversation the node only checks whether the list changed. For that check the manager takes the tools the hub listed at most 45 seconds ago on the current connection, so a tool switched on or off can show up in the conversation that much later (#40169); a call is still checked live.
 Descriptions and parameters for tools with the same name must match exactly on both platforms (the hub merges tools from all phones by name; `PhoneToolCatalogTest` compares against the catalog exported by iOS).
 
 Mail tools `mail_*` use the same `personad mcp`, but execute on the hub without going through the phone; see "Mail tools (mail_*)" below.
@@ -52,9 +52,15 @@ Each call goes to one of them (`callPhoneWithWait` in `server/internal/hub/hub.g
   replaces the older ones under the same credential (a reinstall keeps the credential and starts a new push id), so
   tools no app offers any more are not listed to the model or woken for (`dropReplacedPhoneToolsLocked`,
   `ReplacePhoneTools`).
+- **Health and workout tools follow the owner's Health switch**: while it is off, or while the default manager is not
+  connected, the hub neither lists nor calls them. Installing or claiming the Health extension is not required
+  (`docs/architecture/core-and-modules.md`, "Health"). The hub advertises the manager-only `phone_health` feature while
+  the switch is on, and iOS gates the Apple Health toggle and `phone_health_*` / `phone_workout*` / `phone_medications`
+  registration on `allowsPhoneHealth` (`modules` plus either `phone_health` or `module.health` for older hubs), keeping
+  Health extension pages and routes gated on `loadsHealth` (`module.health`).
 - **Health and workout tools prefer iOS and skip iPadOS**: HealthKit tools (`phone_health_*`, `phone_workouts_*`,
-  `phone_workout_*`) skip `iPadOS` devices (identified from `client_hello.os.name`, saved `hub.client_apps`, or push
-  device kind) and prefer `iOS` (iPhone) devices for both live routing and silent-push wake (`phone_health_route.go`).
+  `phone_workout_*`, `phone_medications`) skip `iPadOS` devices (identified from `client_hello.os.name`, saved `hub.client_apps`, or push
+  device kind) and prefer `iOS` (iPhone) devices for both live routing and silent-push wake (`server/internal/hub/phone_tool_policy.go`, `server/internal/hub/phone_primary.go`).
   When a paired iPhone is offline or fails to wake while an iPad stays connected, the hub reports the iPhone's
   offline/wake failure instead of falling back to the connected iPad's `tools/phone_tool_not_offered.md`. When only an
   iPad is connected and no paired HealthKit-capable phone exists, the hub returns `tools/phone_health_no_ios_device.md`.
@@ -134,8 +140,18 @@ See `docs/android/android.md` ("App shell and direct page entry," the Integratio
 | `phone_health_sources {type?, days?}` | Health (read) | No | The apps (bundle id / package) and, for one type, the devices that saved health data |
 | `phone_health_request_access {types}` | Health (asks) | No (system sheet) | Asks read access for the types not asked yet; needs Persona on screen, else `status: needs_foreground` |
 | `phone_health_watch {types, stop?}` | Health (read) | No | iPhone only. Keeps an on-device snapshot of these types current (observer queries, background delivery), so locked-phone calls still answer |
-| `phone_photos_recent {limit?, days?, screenshots_only?}` | Photos (read) | No | Recent photo/video metadata: local id, time, type, dimensions, screenshot/favorite flags, duration, latitude/longitude |
-| `phone_photo_get {id, max_size?}` | Photos (read) | No | Returns the JPEG image itself (default longest edge 1280, quality 0.7) + metadata |
+| `phone_medications {days?, include_skipped?}` | Health (read), plus the medications the user shares | No | iPhone with iOS 26 or later only. The medications shared with Persona (id, name, form, has_schedule, archived) and the doses logged in the last `days` days (default 30, max 365, today counts as one), newest first. Only taken doses unless `include_skipped`; at most the 200 newest. See "Medications" below |
+| `phone_photos_recent {limit?, offset?, days?, screenshots_only?, album_id?, media_type?, favorites_only?, from?, to?, include_size?}` | Photos (read) | No | Recent photo/video metadata (newest first) with date window (`from`/`to`), media type, screenshot/favorite, and album filters, optional `include_size` (`file_bytes`), and offset pagination: local id, time, type, dimensions, screenshot/favorite flags, duration, latitude/longitude |
+| `phone_photo_get {id, max_size?}` | Photos (read) | No | Returns the JPEG image itself (default longest edge 1280, quality 0.7) + metadata; for videos, extracts a JPEG poster frame |
+| `phone_photos_albums {}` | Photos (read) | No | Lists user Photo Library albums and key smart albums (Favorites, Screenshots, Videos, Recently Added) with id, title, kind, and asset count |
+| `phone_photos_contact_sheet {ids, tile_size?, columns?}` | Photos (read) | No | Renders a numbered JPEG contact sheet grid for 1–25 photo/video ids plus JSON mapping each tile to its asset id and metadata |
+| `phone_photos_favorite {ids, favorite?}` | Photos (read/write) | **Yes** | Sets or clears the favorite flag on 1–50 assets after owner confirmation on the phone (never autonomous) |
+| `phone_photos_album_create {title}` | Photos (read/write) | **Yes** | Creates a new user album in the Photo Library after owner confirmation on the phone (never autonomous) |
+| `phone_photos_album_add {album_id, ids}` | Photos (read/write) | **Yes** | Adds 1–100 assets to an existing user album after owner confirmation on the phone (never autonomous) |
+| `phone_photos_album_remove {album_id, ids}` | Photos (read/write) | **Yes** | Removes 1–100 assets from a user album (without deleting them from the library) after owner confirmation on the phone (never autonomous) |
+| `phone_photos_delete {ids}` | Photos (read/write) | **Yes** | Moves 1–50 assets to Recently Deleted in Photos after owner confirmation on the phone and iOS's system deletion prompt (never autonomous) |
+| `phone_photos_review_create {title?, summary?, groups}` | Photos (read) | No (local draft only) | Creates an on-device visual review draft grouping candidate photos for owner inspection inside Persona (`persona://open/photos-review/<id>`); performs no PhotoKit mutation or deletion, and stays blocked from Inbox direct calls and autonomous bypass |
+| `phone_photos_review_status {review_id?, limit?}` | Photos (read) | No | Reads the status and owner decisions of an on-device photo review draft (or lists recent review drafts when `review_id` is omitted) |
 | `phone_device_info {}` | None | No | Model identifier, iOS version, battery and charging state, Low Power Mode, storage, network type, time zone, language, thermal state, the app's `app_version`, `app_build` and `app_channel` (`debug` / `release`); on iOS also `build` (`commit`, `dirty`, `branch`, `built_at`, `builder`, `xcode`, `swift`, `configuration`, `bundle_id`: a Debug build has them all, a Release build the commit) and `runtime` (`hub_host`, `hub_version`, `hub_connection`, `launched_at`). `build` and `runtime` are `AppDebugInfo` (`apple/Persona/App/BuildInfo.swift`), the same value Settings › About › Debug Info shows and copies (#12926); any field may be missing (older apps, Android), and the hub relays the result as it is |
 | `phone_clipboard_get {}` | None (foreground; system paste prompt) | No | Reads clipboard text |
 | `phone_clipboard_set {text}` or `{file, trim?}` | None (foreground) | No | Replaces clipboard text; `file` copies a text file from the agent's computer without the model reading it (see "Copying a file to the clipboard") |
@@ -210,6 +226,35 @@ reports share.
 
 For the iPhone acceptance steps using 薄荷健康, see `docs/assistant/health.md` ("How to verify").
 
+### Medications
+
+`phone_medications` (#70, `MedicationTool.swift`) reads the medications kept in the Health app's Medications and the doses logged
+there. It needs an iPhone with iOS 26. On an older system, an iPad or Vision Pro the tool is not offered and Settings shows no button:
+medications have to be picked on the iPhone's Settings › Health page, which Vision Pro does not have, and the hub never sends Health calls to an iPad.
+
+- **Fields**: a dose has medication_id, name, time, status (`taken`, and with `include_skipped` also `skipped`, `no_response`
+  and `reminder_not_sent`), kind (`scheduled` / `as_needed`), scheduled_time, dose, scheduled_dose and unit. `doses_total` says how many doses there were
+  and `truncated` marks a list cut at 200. Snoozed and cleared entries are never reported.
+- **Statuses**: `no_response` is a reminder nobody answered. `reminder_not_sent` is a reminder the system did not deliver, because of the
+  user's notification restrictions or a delivery problem: the user was not reminded, and it does not say whether the dose was taken.
+- **Permission**: medications are shared one by one. Settings › General & Features › Health (`WorkoutReportSettingsView.swift`)
+  shows **Choose Medications to Share** while Apple Health is on in Settings › Devices & Persona Server › This iPhone. It calls `requestPerObjectReadAuthorization(for: .userAnnotatedMedicationType(), predicate: nil)`,
+  and iOS shows its list of the user's medications. The doses of a shared medication come with it. The list
+  needs the app on screen, so a tool call cannot open it: with nothing shared the tool returns empty lists and a `note` that says where to share.
+- **Changing the choice**: Apple documents the list as shown on every request, but on iOS 27.2 it comes up only until the user has tapped
+  Allow or Don't Allow. After that the request succeeds within milliseconds and shows nothing, even when every medication was turned
+  off again. For a medication added later, the last step of adding it in Health asks whether to share it with Persona. Everything else is
+  changed in iOS Settings › Privacy & Security › Health › Persona › Medications, which the button's footer says. A success that comes back in
+  under a second is taken as "no list was shown" (`MedicationAccess.answer`), and the page then points to that path. Someone who closes the
+  list that fast sees the same message, so it says "If you didn't see the list".
+- **Who reads them**: any chat or Agent that has the phone tools, and Inbox investigations (`inboxReadOnlyPhoneTools`), so no text may promise that
+  they are read only when the user asks.
+- **Never in a batch request**: `HKUserAnnotatedMedicationType` and `HKMedicationDoseEventType` must stay out of `HealthTool.readTypes`,
+  `HealthCatalog` and every `requestAuthorization(toShare:read:)`. HealthKit raises an Objective-C exception there, which Swift cannot
+  catch, and the app exits (`PhoneToolsTests.medicationTypesNeverGoInTheBatchAuthorization`).
+- **Read only**: an app cannot create these objects, and iOS never says which medications were refused.
+- **Locked phone**: there is no on-device snapshot of doses, so the tool answers a `device_locked` error.
+
 ### Every health type, sample by sample (#13740)
 
 `phone_health_summary` stays for daily totals of twelve metrics. Five more tools reach every type the phone's health store has:
@@ -257,6 +302,16 @@ For the iPhone acceptance steps using 薄荷健康, see `docs/assistant/health.m
   only HealthKit's own error text). The tools sit in the Health source, which the owner can switch off, and the inbox treats the three
   reads as read-only (`inboxReadOnlyPhoneTools`).
 
+### Photos and on-device visual review (#42945)
+
+Photos tools support browsing, batch visual inspection, owner-confirmed library organization, and an on-device visual review workflow:
+
+- **Extended browsing and video frames**: `phone_photos_recent` supports date-window, media-type, screenshot/favorite, and album filters plus offset pagination; `phone_photos_albums` lists albums; `phone_photo_get` returns a JPEG image for photos or an extracted JPEG frame for videos.
+- **Batch visual inspection**: `phone_photos_contact_sheet` renders a numbered JPEG contact sheet grid alongside JSON tile-to-asset mappings (`ToolContent.image` + `ToolContent.text`). In Code Mode (`server/internal/toolfold/code_primary.go`), `phone_photos_contact_sheet` stays directly callable alongside `phone_photo_get`.
+- **Confirmed library writes (never autonomous)**: `phone_photos_favorite`, `phone_photos_album_create`, `phone_photos_album_add`, `phone_photos_album_remove`, and `phone_photos_delete` are registered in `phonefallback.ConfirmedTools` (`server/internal/hub/taskcaps/phonefallback/fallback.go`) so the hub grants them the 30-minute `phoneConfirmWait` window and `queue_if_offline` semantics. Both `EvaluatePhoneWrite` (`server/internal/assistant/autonomy/redact.go`) and `AutonomousEligible` (`server/internal/hub/taskcaps/phonefallback/fallback.go`) explicitly deny autonomous approval for every `phone_photos_*` write/delete tool, so photo mutations and deletions always stay owner-confirmed.
+- **On-device visual review flow**: `phone_photos_review_create` creates a local review draft on the phone (grouping candidate items for visual review in Persona) without mutating or deleting anything in PhotoKit, and `phone_photos_review_status` reads back the draft's state and owner decisions.
+- **Inbox and autonomy read-only boundaries**: `phone_photos_albums`, `phone_photos_contact_sheet`, and `phone_photos_review_status` join `phone_photos_recent` and `phone_photo_get` in `inboxReadOnlyPhoneTools` (`server/internal/assistant/inbox_policy.go`) and `phoneReadOnlyTools` (`server/internal/assistant/autonomy/redact.go`). All photo write/delete tools and `phone_photos_review_create` stay fail-closed behind owner confirmation / `inbox_suggest` and never bypass confirmation under autonomous mode.
+
 ### Reminders by place (#6564)
 
 "Remind me to buy milk on the way home": the assistant writes a reminder with a location alarm (`EKAlarm.structuredLocation` and `proximity`), and iOS watches the circle itself, like a reminder made in the Reminders app. Persona needs no background location and no "Always" permission; the alarm goes off on the phone and the watch even when Persona is closed. A location alarm goes off once.
@@ -284,9 +339,9 @@ The circle on the map follows the reminder's radius. Delete from the list (swipe
 Tools by platform:
 
 - **iOS**: everything above except `phone_notifications_list`. The Home tools only in a build with the HomeKit capability ("iPhone system integrations" below).
-- **Mac** (`PersonaMac`): no health tools (Mac has no health data, `PhoneToolRegistry.healthTools`) and none of the iPhone system integrations
-  (alarms, messages, calls, shortcuts, media, home, Maps' nearby search and navigation); otherwise the same as iOS. Vision Pro: the same as the Mac plus health.
-- **Android**: adds `phone_notifications_list`; supports the calendar / contact write tools, `phone_call_start`, `phone_location_search`, `phone_maps_search_nearby`, `phone_maps_navigate`, `phone_messages_compose`, `phone_alarm_create`, `phone_timer_start`, `phone_alarm_cancel`, `phone_media_play`, `phone_media_control` and `phone_media_open`, but no reminder tools, `phone_health_write_sample`, `phone_health_watch`, `phone_maps_route`, `phone_alarms_list`, `phone_alarm_pause`, `phone_alarm_resume`, `phone_music_create_playlist`, `phone_music_snapshot`, shortcuts or home tools. Calls accept only `kind: phone`, use a foreground `ACTION_DIAL` handoff and return `handed_to_android`; FaceTime kinds fail as unsupported. The maps tools use the Location switch and permission, ask nothing first (as on iOS), and only `phone_maps_navigate` needs Persona on screen (`phone_maps_search_nearby` too when it searches around the current fix). Messages has its own switch (off by default) and opens the messages app with `ACTION_SENDTO` while Persona is on screen; the user sends there. Alarms and timers have their own switch (off by default), ask on Persona's card and then hand the alarm or timer to the clock app with `AlarmClock` intents while Persona is on screen; Android cannot read the clock's alarms back, so there is nothing to list, pause or resume. Music has its own switch (off by default): play and control go to the app holding the active media session and need notification access (the listener remote screen control declares), the Spotify / YouTube links need Persona on screen, and none asks first.
+- **Mac** (`PersonaMac`): no health tools, medications included (Mac has no health data, `PhoneToolRegistry.healthTools`) and none of the iPhone system integrations
+  (alarms, messages, calls, shortcuts, media, home, Maps' nearby search and navigation); otherwise the same as iOS. Vision Pro: the same as the Mac plus health, without `phone_medications`.
+- **Android**: adds `phone_notifications_list`; supports the calendar / contact write tools, `phone_call_start`, `phone_location_search`, `phone_maps_search_nearby`, `phone_maps_navigate`, `phone_messages_compose`, `phone_alarm_create`, `phone_timer_start`, `phone_alarm_cancel`, `phone_media_play`, `phone_media_control` and `phone_media_open`, but no reminder tools, `phone_health_write_sample`, `phone_health_watch`, `phone_medications`, `phone_maps_route`, `phone_alarms_list`, `phone_alarm_pause`, `phone_alarm_resume`, `phone_music_create_playlist`, `phone_music_snapshot`, shortcuts or home tools. Calls accept only `kind: phone`, use a foreground `ACTION_DIAL` handoff and return `handed_to_android`; FaceTime kinds fail as unsupported. The maps tools use the Location switch and permission, ask nothing first (as on iOS), and only `phone_maps_navigate` needs Persona on screen (`phone_maps_search_nearby` too when it searches around the current fix). Messages has its own switch (off by default) and opens the messages app with `ACTION_SENDTO` while Persona is on screen; the user sends there. Alarms and timers have their own switch (off by default), ask on Persona's card and then hand the alarm or timer to the clock app with `AlarmClock` intents while Persona is on screen; Android cannot read the clock's alarms back, so there is nothing to list, pause or resume. Music has its own switch (off by default): play and control go to the app holding the active media session and need notification access (the listener remote screen control declares), the Spotify / YouTube links need Persona on screen, and none asks first.
   `phone_location_current` is available only while the app is in the foreground. `scripts/assets/export_ios_phone_tools.py` leaves the unsupported tools out of the Android fixture
   (`IOS_ONLY`, `IOS_ONLY_TOOLS`).
 
@@ -301,7 +356,7 @@ Code: `CalendarTool`, `RemindersTool`, `ContactsTool` (changes), `MapsTool`, `Al
   (without `replace`), a shortcut the user did not allow and an id that is not one of Persona's alarms are refused with a sentence the model can act on.
 - **Foreground**: messages, calls, Maps, Shortcuts and Spotify / YouTube need Persona on screen (`Foreground.require`): iOS only opens another app, or
   shows a sheet, for the app in front. In the background they fail and ask the user to open Persona.
-- **The hub waits for the user** on every tool with a card and on `phone_messages_compose` (`phoneConfirmedTools`, 30 minutes).
+- **The hub waits for the user** on every tool with a card and on `phone_messages_compose` (`phoneConfirmedTools`, and the playlist tool, which is not one of them: it is never autonomous nor queued, #38337; 30 minutes).
 - **Alarms** need `NSAlarmKitUsageDescription` and iOS 26+ (absent on iOS 18). A timer's countdown is drawn on the Lock Screen and in the
   Dynamic Island by `AlarmLiveActivity` in the widget extension (`docs/apple/live-activity.md`, "Alarms and timers (AlarmKit)"); the alert rings as the Clock app's.
 - **Apple Music** needs `NSAppleMusicUsageDescription` and the MusicKit app service on the App ID (developer account); without the service catalog
@@ -314,7 +369,7 @@ Code: `CalendarTool`, `RemindersTool`, `ContactsTool` (changes), `MapsTool`, `Al
 - **Share Extension** (#2282): Share › Persona from any app (Safari pages as title and link, Photos pictures, Files and other apps' files, text) is a separate path from these tools and from the composer's photo, camera and file pickers; it is described in `docs/apple/ios.md` ("Share to Persona (#4586, #1460)").
 
 Results are consistently pretty-printed JSON text (`ToolContent.text`), with all timestamps in ISO 8601 including the local time-zone offset; date fields use
-`yyyy-MM-dd`. `phone_photo_get` also includes a `ToolContent.image`.
+`yyyy-MM-dd`. `phone_photo_get` and `phone_photos_contact_sheet` also include a `ToolContent.image`.
 
 ### Alarms and timers page
 
@@ -341,14 +396,15 @@ anyone who asked the assistant for one.
 
 ## Confirmation flow
 
-Writes (create / change / delete event, create / change / complete / delete reminder, write health data, create / change contact, alarms and timers,
-calls, allowing a shortcut, Home changes and scenes) carry a `confirmation` closure; before execution, the app shows a confirmation card with a summary such as "Create event ‘…’ 14:00 → 15:00"
+Writes (create / change / delete event, create / change / complete / delete reminder, write health data, create / change contact, photo library
+favorite / album / delete changes, alarms and timers, calls, allowing a shortcut, Home changes and scenes) carry a `confirmation` closure; before execution, the app shows a confirmation card with a summary such as "Create event ‘…’ 14:00 → 15:00"
 or "Write health: weight 72.5 kg". Android uses the same per-call confirmation for its calendar / contact writes and calls. If the user denies, the tool returns `isError=true` with `The user declined on the phone.`. Confirmation covers only one call;
 if Claude calls again, it asks again.
 
 - **One at a time** (#4456, `PhoneConfirmations`): a write that comes while another is on screen waits behind it and shows once that one is answered.
   Each answer goes to the confirmation it names: dismissing the dialog denies only the one it showed, and an answer counts once.
 - **How long the hub waits** (`phoneConfirmWait` in `server/internal/hub/hub.go`, #4427): a confirmed write waits up to 30 minutes, other phone calls 2 minutes.
+  Past the 2 minutes a call that changes what plays (`phone_media_play`, `phone_media_control` but `status`) is told it may have been done, to check `status` first (#38337).
   The clock starts when the hub sends the `tool_call` to the phone (after waking it, if it had to), not when the dialog shows: a write queued behind another
   has less of its 30 minutes left when its turn comes, and the hub may have stopped waiting already. An approval after that is still carried out on the phone,
   and the agent was told to check before calling again. Claude Code's own limit for a silent MCP call is also 30 minutes; `personad mcp` sends progress
@@ -362,7 +418,7 @@ if Claude calls again, it asks again.
   permission, foreground and same-`call_id` checks still apply. On iOS the call queues no card in `phoneConfirmations`, so it never
   waits behind another write's card, and iOS's own permission dialog still shows on a source's first use; iOS also asks for a home
   control with no readable `control`. Health access requests, clipboard writes with a `file`,
-  and lock, door, garage door or security system controls always ask. Without the flag (or with any value but a JSON `true`) the card
+  lock, door, garage door or security system controls, and photo library mutations/cleanup (`phone_photos_*`) always ask. Without the flag (or with any value but a JSON `true`) the card
   is shown as before.
 - **A result while the socket is down** (#4456, `ToolResultOutbox`): Allow tapped just as the app comes back from the background can land before the socket
   has reconnected. The result is kept (only tool results, at most 16 per hub group) and sent once that group connects again; the hub matches it to the call
@@ -374,9 +430,9 @@ Reads do not interrupt the user, but every call leaves a `tool_call` / `tool_res
 
 ## Offline write queue
 
-A caller can opt into hub storage by adding `"queue_if_offline": true` to one of the six confirmed writes:
-`phone_calendar_create_event`, `phone_reminders_create`, `phone_reminders_update`, `phone_reminders_complete`,
-`phone_reminders_delete`, or `phone_health_write_sample`. The hub adds the optional boolean and its description to the
+A caller can opt into hub storage by adding `"queue_if_offline": true` to any confirmed write in `phonefallback.ConfirmedTools`
+(including calendar, reminder, health, contact, alarm, home, shortcut, call, message, and photo library writes: `phone_photos_favorite`,
+`phone_photos_album_create`, `phone_photos_album_add`, `phone_photos_album_remove`, and `phone_photos_delete`). The hub adds the optional boolean and its description to the
 registered schema, then removes it before forwarding arguments to the app, so existing apps need no update.
 Read tools, `phone_clipboard_set`, and `phone_notify` cannot be queued. A write must also appear in a retained phone
 registration; the hub refuses tools that no registered phone offers.
@@ -496,7 +552,7 @@ actual use of a tool (#7659).
 | Calendar | `NSCalendarsFullAccessUsageDescription` | iOS 17+ `requestFullAccessToEvents()` |
 | Reminders | `NSRemindersFullAccessUsageDescription` | iOS 17+ `requestFullAccessToReminders()` |
 | Location | `NSLocationWhenInUseUsageDescription`, `NSLocationAlwaysAndWhenInUseUsageDescription` | `requestWhenInUseAuthorization()`; Always with `requestAlwaysAuthorization()`, only after the owner taps Allow (below) |
-| Health | `NSHealthShareUsageDescription`, `NSHealthUpdateUsageDescription` (+ entitlement) | `requestAuthorization(toShare: five write types, read: …)` |
+| Health | `NSHealthShareUsageDescription`, `NSHealthUpdateUsageDescription` (+ entitlement) | `requestAuthorization(toShare: five write types, read: …)`; medications one by one with `requestPerObjectReadAuthorization` (see "Medications") |
 | Photos | `NSPhotoLibraryUsageDescription` | `.readWrite`, possibly limited (only user-selected photos are readable) |
 | Notifications | None (runtime authorization) | `requestAuthorization([.alert, .sound, .badge])` |
 | Alarms | `NSAlarmKitUsageDescription` | `AlarmManager.shared.requestAuthorization()` |
@@ -570,7 +626,7 @@ push-woken read usually fails. With Always it works (#13200, `apple/Persona/Phon
 - **Location outside the foreground needs Always**: with While Using, a push-woken `phone_location_current` usually gets no fix. Always is asked only after the owner agrees ("Location when Persona isn't open").
 - **Clipboard reads trigger a system prompt**: when reading content copied in another app, iOS asks "Allow Paste?" and the user must allow it.
 - **`phone_health_summary` aggregates by day**: steps/energy are totals, heart rate is daily average/minimum/maximum, and sleep is daily time asleep
-  (the `asleep` types, excluding "In Bed"). Individual samples come from `phone_health_samples` (#13740).
+  (the `asleep` types, excluding "In Bed"). Individual samples come from `phone_health_samples` (#13740), each logged dose from `phone_medications`.
 - **Photos access may be limited**: if the user grants only selected photos, `phone_photos_recent` returns only those.
 - **Notifications can be sent only when the app has execution time**: delayed notifications are scheduled by the system and arrive on time, but the call itself must succeed, meaning the app is connected to the hub or can be woken.
 - Returned content (including mail/photo metadata) enters Claude's context and is therefore given to the model for processing.

@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/convswitch"
+	"github.com/nwverse/persona/server/internal/assistant/durablehistory"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
@@ -17,6 +18,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/conversationlog/logwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -29,7 +31,10 @@ func failedSession(at time.Time, message string) proto.Session {
 }
 
 func TestFailedCompactionRefusal(t *testing.T) {
-	for _, text := range []string{invalidArgument, "INVALID_ARGUMENT (code 400)", "Prompt is too long",
+	for _, text := range []string{invalidArgument, "INVALID_ARGUMENT (code 400)",
+		"transport error (InvalidArgument, HTTP 400): Request contains an invalid argument.",
+		"transport error (InvalidArgument, HTTP 400): Request contains an invalid argument.: INVALID_ARGUMENT (code 400): Request contains an invalid argument.",
+		"Prompt is too long",
 		"context_length_exceeded", "prompt length 1202961 exceeds max length 1040384",
 		"API Error: 413 payload too large", "413 Request Entity Too Large", "request_too_large",
 		"INVALID_ARGUMENT (code 400): Request payload size exceeds the limit"} {
@@ -38,6 +43,8 @@ func TestFailedCompactionRefusal(t *testing.T) {
 		}
 	}
 	for _, text := range []string{"", "400 Bad Request", "INVALID_ARGUMENT (code 400): model not found",
+		"transport error (InvalidArgument, HTTP 400): model not found",
+		"transport error (FailedPrecondition, HTTP 400): Request contains an invalid argument.",
 		"permission denied", "connection reset by peer", "429 rate limited", "503 Service Unavailable",
 		"context canceled", "cancelled by user", "timeout", "compaction failed", "not enough messages to compact",
 		"'max_tokens' is too large: 8192. This model's maximum context length is 4096"} {
@@ -50,11 +57,21 @@ func TestFailedCompactionRefusal(t *testing.T) {
 type recoveryStore struct {
 	*platformtest.MemStore
 	ports.LogicalSwitchStore
+	durablehistory.PageStore
 	pending      bool
 	unresolved   *db.ConversationInput
 	conversation *db.LogicalConversation
+	history      *db.ConversationHistory
+	items        []logwire.Item
 	// beforeSubmit runs at the last read a rotation makes before it submits its intent.
 	beforeSubmit func()
+}
+
+func (s *recoveryStore) ConversationHistory(context.Context, string, string) (*db.ConversationHistory, error) {
+	return s.history, nil
+}
+func (s *recoveryStore) ConversationItems(_ context.Context, _, _, _ string, _, _, _ int, _ bool) ([]logwire.Item, error) {
+	return s.items, nil
 }
 
 func (s *recoveryStore) LogicalConversation(context.Context, string, string) (*db.LogicalConversation, error) {
@@ -89,6 +106,13 @@ func (recoveryModels) AdmissionLauncherGroups(context.Context) ([]models.Launche
 }
 func (recoveryModels) SavedLauncher(context.Context) (string, bool)      { return "", false }
 func (recoveryModels) DeviceList(context.Context) []assistantwire.Device { return nil }
+func (recoveryModels) Lang(context.Context) i18n.Lang                    { return i18n.Lang("en") }
+func (recoveryModels) Settings(context.Context) models.SettingsView      { return models.SettingsView{} }
+func (recoveryModels) Logf(string, ...any)                               {}
+func (recoveryModels) SameConversationMachine(_, a, b string) bool       { return a == b }
+func (m recoveryModels) LogicalPickConversation(context.Context, string, string) (*db.LogicalConversation, error) {
+	return m.store.conversation, nil
+}
 
 func (h *fakeHost) Convswitch() *convswitch.Component                         { return h.switches }
 func (h *fakeHost) Models() *models.Component                                 { return h.models }

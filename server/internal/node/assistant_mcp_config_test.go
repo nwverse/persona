@@ -1,3 +1,5 @@
+//go:build !node_shard || node_assistant
+
 package node
 
 import (
@@ -7,11 +9,9 @@ import (
 	"testing"
 	"time"
 
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/proto"
 )
-
-// Deliberately contains JSON escapes, whitespace, spaces and non-ASCII path components.
-const windowsMCPJSON = "{\n" + `  "mcpServers": {"persona": {"command": "C:\\Program Files\\café\\personad.exe", "args": ["mcp"], "env": {"PERSONA_HOME": "C:\\Users\\café user\\.persona", "EXAMPLE_SECRET": "test-only-credential", "PATTERN": "\\w+\\d"}}}` + "\n}"
 
 // HOME must already be isolated (cliTest does this for launch tests).
 func assistantMCPTestCache(t *testing.T) string {
@@ -28,10 +28,10 @@ func assistantMCPTestCache(t *testing.T) string {
 
 func windowsAssistantMCPTest(t *testing.T) {
 	t.Helper()
-	original := assistantCLIMCPFlags
-	t.Cleanup(func() { assistantCLIMCPFlags = original })
-	assistantCLIMCPFlags = func(flags []string) ([]string, func(), error) {
-		return assistantCLIMCPFlagsForOS("windows", flags)
+	original := nodeassistant.CLIMCPFlags
+	t.Cleanup(func() { nodeassistant.CLIMCPFlags = original })
+	nodeassistant.CLIMCPFlags = func(flags []string) ([]string, func(), error) {
+		return nodeassistant.CLIMCPFlagsForOS("windows", flags)
 	}
 }
 
@@ -41,8 +41,8 @@ func TestAssistantMCPFileStartFailure(t *testing.T) {
 	windowsAssistantMCPTest(t)
 	cwd := t.TempDir()
 	var path string
-	assistantCLIMCPFlags = func(flags []string) ([]string, func(), error) {
-		args, cleanup, err := assistantCLIMCPFlagsForOS("windows", flags)
+	nodeassistant.CLIMCPFlags = func(flags []string) ([]string, func(), error) {
+		args, cleanup, err := nodeassistant.CLIMCPFlagsForOS("windows", flags)
 		if err == nil {
 			path = mcpFlag(t, args, "--mcp-config")
 			// The file exists, but cmd.Start must fail: its cwd vanished after preparation.
@@ -54,7 +54,7 @@ func TestAssistantMCPFileStartFailure(t *testing.T) {
 	}
 	p, err := f.n.spawnClaude("11111111-2222-3333-4444-555555555555", cwd, "claude", false, false)
 	if p != nil {
-		p.stop()
+		p.Stop()
 	}
 	if err == nil || !strings.Contains(err.Error(), "start claude:") || path == "" {
 		t.Fatalf("did not reach the process start failure: %v", err)
@@ -80,30 +80,27 @@ func TestAssistantMCPFileProcessExit(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			t.Cleanup(p.stop)
-			path := mcpFlag(t, p.cmd.Args, "--mcp-config")
+			t.Cleanup(p.Stop)
+			path := mcpFlag(t, nowOf(p).Cmd.Args, "--mcp-config")
 			if !filepath.IsAbs(path) {
 				t.Fatal("CLI did not receive a config file")
 			}
 			if end != "launcher-failure" {
-				select {
-				case <-p.ready:
-				case <-p.exited:
+				waitFor(t, "the fake CLI to initialize", func() bool { return p.HasStarted() || !p.Alive() })
+				if !p.HasStarted() {
 					t.Fatal("fake CLI exited before initialization")
-				case <-time.After(5 * time.Second):
-					t.Fatal("fake CLI did not initialize")
 				}
 				if _, err := os.Stat(path); err != nil {
 					t.Fatalf("config removed before process exit: %v", err)
 				}
 				if end == "stop" {
-					p.stop()
+					p.Stop()
 				} else {
-					_ = p.stdin.Close()
+					_ = nowOf(p).Stdin.Close()
 				}
 			}
 			select {
-			case <-p.exited:
+			case <-p.Exited():
 			case <-time.After(5 * time.Second):
 				t.Fatal("fake CLI did not exit")
 			}

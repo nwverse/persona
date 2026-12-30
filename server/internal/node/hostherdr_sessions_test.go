@@ -5,7 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"github.com/nwverse/persona/server/internal/agentexec/termhost/herdr/classic"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr/classic"
 	"io"
 	"log"
 	"os"
@@ -20,8 +20,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/herdr"
-	"github.com/nwverse/persona/server/internal/hooks"
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/hooks"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/osproc/osproctest"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -708,27 +708,6 @@ func TestCodexProcessKnowsItsHerdrSession(t *testing.T) {
 	}
 }
 
-// The named sessions are asked about only from the default server at its usual socket.
-func TestNamedSessionsOnlyBesideTheDefaultServer(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("no named sessions on Windows")
-	}
-	cfg := t.TempDir()
-	t.Setenv("XDG_CONFIG_HOME", cfg)
-	def := filepath.Join(cfg, "herdr", "herdr.sock")
-	if newHerdrSessions(&herdr.Client{Bin: "herdr", Socket: def}, nil) == nil {
-		t.Error("the default server drives the named sessions")
-	}
-	for _, c := range []*herdr.Client{
-		{Bin: "herdr", Socket: filepath.Join(cfg, "herdr", "sessions", "persona-1a2b3c4d", "herdr.sock"), Session: "persona-1a2b3c4d"},
-		{Bin: "herdr", Socket: "/tmp/elsewhere.sock"},
-	} {
-		if newHerdrSessions(c, nil) != nil {
-			t.Errorf("%+v drives named sessions", c)
-		}
-	}
-}
-
 // A session that starts after the list was taken is found when one of its ids comes in; a stopped one is dropped.
 func TestNamedSessionsFollowHerdr(t *testing.T) {
 	own, bld := newFakeHerdr(t), newFakeHerdr(t)
@@ -845,16 +824,6 @@ func TestWatchFollowsASessionTheListMissed(t *testing.T) {
 // A runtime in a named session's pane (pi's extension) names it qualified; its row joins the herdr pane's, and a
 // pane in the node's own session is taken without the session.
 func TestRuntimePanesOfNamedSessions(t *testing.T) {
-	for _, p := range []string{"w4:p1", "@build:w4:p1"} {
-		if !validPane(p) {
-			t.Errorf("%q should be a valid pane", p)
-		}
-	}
-	for _, p := range []string{"@build", "@a b:w4:p1", "@build:-x", "@:w4:p1"} {
-		if validPane(p) {
-			t.Errorf("%q should not be a valid pane", p)
-		}
-	}
 	reg := &runtimeRegistry{conns: map[int]*runtimeConn{1: {
 		sessions: []proto.Session{{SessionID: "s1", Status: proto.StatusIdle}, {SessionID: "s2", Status: proto.StatusIdle}},
 		panes:    map[string]string{"s1": "@build:w4:p1", "s2": "@work:w4:p1"},
@@ -947,7 +916,7 @@ func TestReplayedNotifyNamesTheSessionOfAnOwnSessionPane(t *testing.T) {
 	n, _ := testNode(t)
 	n.logger = log.New(io.Discard, "", 0)
 	n.hosts = herdrHosts(&herdr.Client{Socket: "/tmp/x/h.sock", Session: "work"})
-	n.panes = map[string]string{"w1:p1": sidA}
+	n.panes = boundPanes(map[string]string{"w1:p1": sidA})
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	n2hR, n2hW := io.Pipe()

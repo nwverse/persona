@@ -208,6 +208,8 @@ def local_slice(body, name, opening):
     name (a second :=, `name = nil`, an append to another slice, a spread, an element written) cannot be read and
     fails."""
     values, declared = [], 0
+    ranged = {variable: split_arguments(elements) for variable, elements in re.findall(
+        r"\bfor\s+(?:\w+\s*,\s*)?(\w+)\s*:?=\s*range\s+\[\]string\{([^\n]*)\}", body)}
     left = r"(?<![\w.])" + re.escape(name)
     if re.search(left + r"\s*\[[^\n]*?\]\s*=(?!=)|" + left + r"\s*,[^\n]*?:?=(?!=)|,\s*" + re.escape(name) +
                  r"\s*:?=(?!=)", body):
@@ -227,7 +229,8 @@ def local_slice(body, name, opening):
         if not arguments or arguments[0] != name or any(a.endswith("...") for a in arguments):
             raise AssertionError(f"{opening!r}: {name} = append({', '.join(arguments)}) cannot be read: append each "
                                  f"value to {name} as a constant or a string")
-        values += arguments[1:]
+        for argument in arguments[1:]:
+            values += ranged.get(argument, [argument])
     if declared != 1:
         raise AssertionError(f"{opening!r} returns {name}, declared {declared} times as := []string{{…}}: it cannot "
                              "be read")
@@ -270,13 +273,36 @@ def returned(package, method):
     raise AssertionError(f"no {opening!r} in {INTERNAL}/{package}")
 
 
+def manager_feature_decl_features(directory):
+    """Feature expressions declared in managerFeatureDecls, or None when the table is absent."""
+    for source in sorted(directory.glob("*.go")):
+        if source.name.endswith("_test.go"):
+            continue
+        code = source.read_text()
+        match = re.search(r"var\s+managerFeatureDecls\s*=\s*\[\]ManagerFeatureDecl\s*\{", code)
+        if not match:
+            continue
+        table = block(code, match.group(0))
+        return re.findall(r"\bFeature\s*:\s*([A-Za-z_]\w*)", strip_comments(table))
+    return None
+
+
 def returned_subpackage(package, qualifier, function):
     """The values of a free `func function(...) []string` in internal/<package>/<qualifier>/*.go that returns a
     local slice built from `[]string{…}` with append (or a literal / nil). This follows feature assembly the hub root
     moved into a focused subpackage (e.g. taskcaps.Features) so the doc coverage still reads every capability name."""
     directory = ROOT / INTERNAL / package / qualifier
     if not directory.is_dir():
-        raise AssertionError(f"no subpackage {package}/{qualifier} for {qualifier}.{function}")
+        directory = ROOT / INTERNAL / imported_package(package, qualifier)
+    if not directory.is_dir():
+        raise AssertionError(f"no subpackage {package}/{qualifier} or {imported_package(package, qualifier)} "
+                             f"for {qualifier}.{function}")
+    # assistantwire.ManagerFeatures derives the list from the ManagerFeatureDecl table; read the declared
+    # Feature constants directly so doc coverage follows the declaration instead of the derivation body.
+    if function == "ManagerFeatures":
+        declared = manager_feature_decl_features(directory)
+        if declared is not None:
+            return {resolve(element, qualifier) for element in declared}
     signature = re.compile(r"func\s+" + re.escape(function) + r"\([^)]*\)\s*\[\]string\s*\{")
     for source in sorted(directory.glob("*.go")):
         if source.name.endswith("_test.go"):
@@ -315,10 +341,22 @@ def appended(code, function, package):
         for argument in arguments[1:]:
             spread = re.fullmatch(r"h\.(\w+)\(\)\.\.\.", argument)
             all_mgrs = re.fullmatch(r"h\.allManagersFeature\((.+)\)\.\.\.", argument)
+            concat = re.fullmatch(r"slices\.Concat\((.+)\)\.\.\.", argument)
+            qualified = re.fullmatch(r"([A-Za-z_]\w*)\.([A-Za-z_]\w*)\([^()]*\)\.\.\.", argument)
             if spread:
                 found |= returned(package, spread.group(1))
             elif all_mgrs:
                 found |= {resolve(el, package) for el in split_arguments(all_mgrs.group(1))}
+            elif concat:
+                for element in split_arguments(concat.group(1)):
+                    method = re.fullmatch(r"h\.(\w+)\(\)", element)
+                    found |= returned(package, method.group(1)) if method else {resolve(element, package)}
+            elif qualified:
+                # The generic ManagerFeatures rule derives its catalog from the assistantwire declaration table,
+                # which manager_feature_declarations() reads directly; its runtime body is not a static name list.
+                if qualified.group(1) == "assistantwire" and qualified.group(2) == "ManagerFeatures":
+                    continue
+                found |= returned_subpackage(package, qualified.group(1), qualified.group(2))
             elif argument not in ranged:
                 found.add(resolve(argument, package))
     return found
@@ -442,13 +480,27 @@ def documented_features():
     return documented
 
 
+def manager_feature_declarations():
+    """The Feature names in assistantwire's manager-feature declaration table. The Hub derives these at run time,
+    so the static flag catalog the protocol docs describe is read from the table rather than the derivation body."""
+    path = ROOT / INTERNAL / "assistantwire" / "manager_features.go"
+    if not path.exists():
+        return set()
+    code = path.read_text()
+    found = set()
+    for match in re.finditer(r"\bFeature\s*:\s*([A-Za-z_]\w*)", code):
+        found.add(resolve(match.group(1), "assistantwire"))
+    return found
+
+
 def features():
     """proto.Features (its literal, and the flags the domains' files append to it) and every feature the hub's
     features() appends to them (those the managers report at run time aside)."""
     proto = {p.name: p.read_text() for p in (ROOT / INTERNAL / "proto").glob("*.go") if not p.name.endswith("_test.go")}
     written = slice_elements(proto["proto.go"], "Features") + feature_appends(proto)
     found = {resolve(element, "proto") for element in written}
-    return found | appended(read(f"{INTERNAL}/hub/extensions_link.go"), "func (h *Hub) features() []string {", "hub")
+    return (found | appended(read(f"{INTERNAL}/hub/extensions_link.go"), "func (h *Hub) features() []string {", "hub")
+            | manager_feature_declarations())
 
 
 def points():

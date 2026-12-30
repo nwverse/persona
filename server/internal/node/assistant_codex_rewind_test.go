@@ -1,3 +1,5 @@
+//go:build !node_shard || node_assistant
+
 package node
 
 import (
@@ -17,35 +19,28 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/modelhttp"
+	"github.com/nwverse/persona/server/internal/node/agentexec"
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
-	"github.com/nwverse/persona/server/internal/transcript"
 )
 
-func newDynamicFakeCodex(t *testing.T, n *Node, id, cwd string, handler func(method string, params map[string]any) (any, *codexError)) (*assistantProc, *codexConn) {
+func newDynamicFakeCodex(t *testing.T, n *Node, id, cwd string, source codexSource, handler func(method string, params map[string]any) (any, *nodekit.CodexError)) (*nodeassistant.Process, *nodeassistant.CodexConn) {
 	t.Helper()
 	inR, inW := io.Pipe()
 	outR, outW := io.Pipe()
-	p := &assistantProc{
-		id: id, agent: "codex", launcher: "codex", cwd: cwd,
-		stdin: inW, exited: make(chan struct{}),
-		born: time.Now(), lastActive: time.Now(),
-	}
-	c := &codexConn{
-		n: n, p: p, key: "proc-rewind", threadID: id,
-		pending: map[int64]chan codexReply{},
-		asks:    map[string]context.CancelFunc{},
-		files:   map[string][]string{},
-	}
-	p.cx = c
+	p := testProc(agentexec.ProcessStart{ID: agentexec.SessionID(id), Agent: "codex", Launcher: "codex", Cwd: cwd, Stdin: inW, Born: time.Now(), LastActive: time.Now()})
+	n.bindOwner(p)
+	c := nodeassistant.NewCodexConn(p, agentexec.CodexLink{Key: "proc-rewind", Thread: id, ResumeHome: source.home, ResumeThread: source.thread, ResumePath: source.path}, nil, nil, nil)
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
 		sc := bufio.NewScanner(inR)
 		sc.Buffer(make([]byte, 64*1024), 4<<20)
 		for sc.Scan() {
-			var m codexMessage
+			var m agentexec.CodexMessage
 			if json.Unmarshal(sc.Bytes(), &m) != nil || m.Method == "" || len(m.ID) == 0 {
 				continue
 			}
@@ -65,7 +60,7 @@ func newDynamicFakeCodex(t *testing.T, n *Node, id, cwd string, handler func(met
 			_, _ = outW.Write(append(b, '\n'))
 		}
 	}()
-	go c.read(outR)
+	go n.readCodex(c, outR)
 	t.Cleanup(func() {
 		_ = inW.Close()
 		_ = outW.Close()
@@ -132,7 +127,7 @@ func TestCodexAssistantRewindRevertAndRollbackFallback(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			n := codexTestNode(t)
 			n.codices = newCodexRegistry()
-			home := sessionScopePath(t.TempDir())
+			home := sessionScopePathIn(t.TempDir(), nil)
 			n.configureCodex(proto.CodexConfig{Homes: []string{home}})
 			asstDir := identity.AssistantDir(n.home)
 			if err := os.MkdirAll(asstDir, 0o700); err != nil {
@@ -159,7 +154,7 @@ func TestCodexAssistantRewindRevertAndRollbackFallback(t *testing.T) {
 			}
 			methods := map[string]int{}
 			var fullReads int
-			p, cx := newDynamicFakeCodex(t, n, sid, asstDir, func(method string, params map[string]any) (any, *codexError) {
+			p, cx := newDynamicFakeCodex(t, n, sid, asstDir, source, func(method string, params map[string]any) (any, *nodekit.CodexError) {
 				mu.Lock()
 				defer mu.Unlock()
 				methods[method]++
@@ -167,7 +162,7 @@ func TestCodexAssistantRewindRevertAndRollbackFallback(t *testing.T) {
 				case "thread/resume", "thread/read", "thread/turns/list", "thread/revert", "thread/rollback":
 					if params["threadId"] != rawID {
 						t.Errorf("%s used thread ID %v, want %q", method, params["threadId"], rawID)
-						return nil, &codexError{Code: -32602, Message: "wrong thread ID"}
+						return nil, &nodekit.CodexError{Code: -32602, Message: "wrong thread ID"}
 					}
 				}
 				switch method {
@@ -184,12 +179,12 @@ func TestCodexAssistantRewindRevertAndRollbackFallback(t *testing.T) {
 					return map[string]any{"thread": thread}, nil
 				case "thread/turns/list":
 					if legacy {
-						return nil, &codexError{Code: -32601, Message: "method not found"}
+						return nil, &nodekit.CodexError{Code: -32601, Message: "method not found"}
 					}
 					return map[string]any{"data": turns}, nil
 				case "thread/revert":
 					if legacy {
-						return nil, &codexError{Code: -32601, Message: "method not found"}
+						return nil, &nodekit.CodexError{Code: -32601, Message: "method not found"}
 					}
 					beforeID, _ := params["beforeTurnId"].(string)
 					for i, tr := range turns {
@@ -211,12 +206,11 @@ func TestCodexAssistantRewindRevertAndRollbackFallback(t *testing.T) {
 				}
 				return map[string]any{}, nil
 			})
-			cx.resumeSource = source
-			if err := cx.start(t.Context(), sid, asstDir, true); err != nil {
+			if err := n.openAssistantCodex(t.Context(), cx, sid, asstDir, true); err != nil {
 				t.Fatal(err)
 			}
 			n.mu.Lock()
-			if p.id != sid || n.paths[sid] != rollout || n.paths[rawID] != "" {
+			if p.ID() != sid || n.paths[sid] != rollout || n.paths[rawID] != "" {
 				n.mu.Unlock()
 				t.Fatal("resuming an alternate home lost the public session ID")
 			}
@@ -315,7 +309,7 @@ func TestCodexAssistantRewindRefusalsAndLauncherCapabilities(t *testing.T) {
 
 	// Codex assistant row advertises rewind=true, rewind_code=false, edit_in_place=true.
 	codexRow := proto.Session{SessionID: codexSID, Cwd: asstDir, Agent: "codex"}
-	n.decorate(&codexRow)
+	n.decorateIn(&codexRow, nil)
 	if codexRow.Capabilities == nil || codexRow.Capabilities.Rewind == nil || !*codexRow.Capabilities.Rewind ||
 		codexRow.Capabilities.RewindCode == nil || *codexRow.Capabilities.RewindCode || !codexRow.Capabilities.EditInPlace {
 		t.Fatalf("expected codex assistant rewind=true edit_in_place=true, got %+v", codexRow.Capabilities)
@@ -323,12 +317,12 @@ func TestCodexAssistantRewindRefusalsAndLauncherCapabilities(t *testing.T) {
 
 	// TRAE CLI assistant row advertises rewind=false, edit_in_place=false and refuses rewind.
 	traexRow := proto.Session{SessionID: traexSID, Cwd: asstDir, Agent: traexAgent}
-	n.decorate(&traexRow)
+	n.decorateIn(&traexRow, nil)
 	if traexRow.Capabilities == nil || traexRow.Capabilities.Rewind == nil || *traexRow.Capabilities.Rewind || traexRow.Capabilities.EditInPlace {
 		t.Fatalf("expected traex assistant rewind=false edit_in_place=false, got %+v", traexRow.Capabilities)
 	}
 	n.mu.Lock()
-	n.processes.Register(traexSID, "", &assistantProc{id: traexSID, agent: traexAgent, cwd: asstDir, exited: make(chan struct{}), born: time.Now()})
+	n.processes.Register(traexSID, "", testProc(agentexec.ProcessStart{ID: traexSID, Agent: traexAgent, Cwd: asstDir, Born: time.Now()}))
 	n.mu.Unlock()
 	_, err := n.rewind(context.Background(), traexSID, rewindOpts{Prompt: "hi", Occurrence: 1, Restore: RestoreConversation})
 	if code := rewindRPCErrorCode(t, err); code != rewindUnsupported {
@@ -336,7 +330,7 @@ func TestCodexAssistantRewindRefusalsAndLauncherCapabilities(t *testing.T) {
 	}
 
 	// Busy Codex assistant is refused with rewind_busy.
-	busyCodex := &assistantProc{id: codexSID, agent: "codex", cwd: asstDir, busy: true, exited: make(chan struct{}), born: time.Now()}
+	busyCodex := testProcAt(agentexec.ProcessStart{ID: codexSID, Agent: "codex", Cwd: asstDir, Born: time.Now()}, agentexec.ProcessRun{Busy: true}, modelExecution{})
 	n.mu.Lock()
 	n.processes.Register(codexSID, "", busyCodex)
 	n.mu.Unlock()
@@ -618,68 +612,10 @@ func TestCodexRewindAfterNonAuthoredInputs(t *testing.T) {
 		{turnID: "t6", users: [][2]string{{"u-t6", "<persona-context>live snapshot</persona-context>\nsecond ask"}}},
 	}
 
-	t.Run("resolveCodexTargetItem aligns with Codex turns and rejects non-authored targets", func(t *testing.T) {
-		path := filepath.Join(t.TempDir(), "rollout.jsonl")
-		writeRollout(t, path, "thr-1", t.TempDir(), rawSpec)
-		f := transcript.NewFile(path)
-		if _, _, err := f.RefreshSpan(); err != nil {
-			t.Fatal(err)
-		}
-
-		prompt, occ, after, canonicalID, err := resolveCodexTargetItem(f, "u-t1#0")
-		if err != nil {
-			t.Fatalf("resolveCodexTargetItem(u-t1#0) error = %v", err)
-		}
-		if prompt != "first ask" || occ != 2 || after != 6 || canonicalID != "u-t1#0" {
-			t.Fatalf("resolveCodexTargetItem(u-t1#0) = (%q, occ=%d, after=%d, id=%q), want (%q, occ=2, after=6, id=%q)",
-				prompt, occ, after, canonicalID, "first ask", "u-t1#0")
-		}
-
-		turns := []codexRewindTurn{
-			rewindTurn("t1", "<persona-context>live snapshot</persona-context>\nfirst ask", "first ask"),
-			rewindTurn("t2", heartbeat),
-			rewindTurn("t3", peerRelay),
-			rewindTurn("t4", wakeNotice),
-			rewindTurn("t5", superviseRound),
-			rewindTurn("t6", "<persona-context>live snapshot</persona-context>\nsecond ask"),
-		}
-		idx, matched, err := codexAssistantRewindTarget(turns, rewindOpts{Prompt: prompt, Occurrence: occ, PromptsAfter: &after})
-		if err != nil || idx != 0 || matched != "first ask" {
-			t.Fatalf("codexAssistantRewindTarget = (idx=%d, %q, err=%v), want (0, %q, nil)", idx, matched, err, "first ask")
-		}
-
-		// Native Codex target matching (without <persona-context> wrappers) also aligns.
-		nativeTurns := []codexRewindTurn{
-			rewindTurn("t1", "first ask", "first ask"),
-			rewindTurn("t2", heartbeat),
-			rewindTurn("t3", peerRelay),
-			rewindTurn("t4", wakeNotice),
-			rewindTurn("t5", superviseRound),
-			rewindTurn("t6", "second ask"),
-		}
-		idx, matched, err = codexRewindTarget(nativeTurns, rewindOpts{Prompt: prompt, Occurrence: occ, PromptsAfter: &after})
-		if err != nil || idx != 0 || matched != "first ask" {
-			t.Fatalf("codexRewindTarget = (idx=%d, %q, err=%v), want (0, %q, nil)", idx, matched, err, "first ask")
-		}
-
-		// Direct targeting of non-authored messages stays refused with rewindUnsupported.
-		for _, nonAuthoredID := range []string{"u-t1-steer#0", "u-t2#0", "u-t3#0", "u-t4#0", "u-t5#0"} {
-			if _, _, _, _, rerr := resolveCodexTargetItem(f, nonAuthoredID); rewindRPCErrorCode(t, rerr) != rewindUnsupported {
-				t.Fatalf("resolveCodexTargetItem(%s) code = %q (%v), want %q", nonAuthoredID, rewindRPCErrorCode(t, rerr), rerr, rewindUnsupported)
-			}
-		}
-
-		// A concurrently appended turn still triggers rewindMismatch.
-		turnsWithExtra := append(append([]codexRewindTurn(nil), turns...), rewindTurn("t7", "concurrent ask"))
-		if _, _, rerr := codexAssistantRewindTarget(turnsWithExtra, rewindOpts{Prompt: prompt, Occurrence: occ, PromptsAfter: &after}); rewindRPCErrorCode(t, rerr) != rewindMismatch {
-			t.Fatalf("concurrent extra turn code = %q (%v), want %q", rewindRPCErrorCode(t, rerr), rerr, rewindMismatch)
-		}
-	})
-
 	t.Run("end-to-end rewindCodexAssistant succeeds after trailing non-authored turns", func(t *testing.T) {
 		n := codexTestNode(t)
 		n.codices = newCodexRegistry()
-		home := sessionScopePath(t.TempDir())
+		home := sessionScopePathIn(t.TempDir(), nil)
 		n.configureCodex(proto.CodexConfig{Homes: []string{home}})
 		asstDir := identity.AssistantDir(n.home)
 		if err := os.MkdirAll(asstDir, 0o700); err != nil {
@@ -700,7 +636,8 @@ func TestCodexRewindAfterNonAuthoredInputs(t *testing.T) {
 			rewindTurn("t5", superviseRound),
 			rewindTurn("t6", "<persona-context>live snapshot</persona-context>\nsecond ask"),
 		}
-		p, cx := newDynamicFakeCodex(t, n, sid, asstDir, func(method string, params map[string]any) (any, *codexError) {
+		source, _ := n.codexAssistantResumeSource(sid, nil)
+		p, cx := newDynamicFakeCodex(t, n, sid, asstDir, source, func(method string, params map[string]any) (any, *nodekit.CodexError) {
 			mu.Lock()
 			defer mu.Unlock()
 			switch method {
@@ -726,9 +663,7 @@ func TestCodexRewindAfterNonAuthoredInputs(t *testing.T) {
 			}
 			return map[string]any{}, nil
 		})
-		source, _ := n.codexAssistantResumeSource(sid, nil)
-		cx.resumeSource = source
-		if err := cx.start(t.Context(), sid, asstDir, true); err != nil {
+		if err := n.openAssistantCodex(t.Context(), cx, sid, asstDir, true); err != nil {
 			t.Fatal(err)
 		}
 		n.mu.Lock()
@@ -806,7 +741,7 @@ func TestFakeCodexRewindAppServer(t *testing.T) {
 		b, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": m.ID, "result": result})
 		fmt.Println(string(b))
 	}
-	os.Exit(0)
+	exitNodeTest(0)
 }
 
 func setupFakeCodexRewindBin(t *testing.T, thread, rollout, resumeOut, envOut string) {
@@ -841,7 +776,7 @@ func setupFakeCodexRewindBin(t *testing.T, thread, rollout, resumeOut, envOut st
 func TestCodexAssistantRewindResumesIdleWithPersistedExecution(t *testing.T) {
 	t.Run("preserves_execution_and_pulls_withheld_managed_secrets", func(t *testing.T) {
 		const rawID = "11111111-2222-4333-8444-555555555521"
-		codexHome := sessionScopePath(t.TempDir())
+		codexHome := sessionScopePathIn(t.TempDir(), nil)
 		rollout := filepath.Join(codexHome, "sessions", "2026", "12", "09", "rollout-2026-12-09T00-00-00-"+rawID+".jsonl")
 		traceDir := t.TempDir()
 		resumeFile := filepath.Join(traceDir, "resume.json")
@@ -901,7 +836,7 @@ func TestCodexAssistantRewindResumesIdleWithPersistedExecution(t *testing.T) {
 		p := n.processes.Session(sid)
 		n.mu.Unlock()
 		if p != nil {
-			t.Cleanup(p.stop)
+			t.Cleanup(p.Stop)
 		}
 		if out["prompt"] != "second ask" {
 			t.Fatalf("unexpected rewind result: %+v", out)
@@ -935,25 +870,25 @@ func TestCodexAssistantRewindResumesIdleWithPersistedExecution(t *testing.T) {
 		if p == nil {
 			t.Fatal("expected resumed process to be registered in the process directory")
 		}
-		if p.model.Model != "gpt-5.4" || p.model.Effort != "ultra" || !p.model.UseEffort || p.model.Fingerprint != "fp-codex-rewind" ||
-			!p.model.IsMain || p.model.MainCompactWindow != 200000 || p.model.ConfigDir != "profile-a" ||
-			p.model.SupervisionInstructions != "Preserve rewind supervision policy." ||
-			p.model.SupervisionRole != assistantwire.SupervisionRoleMain ||
-			p.model.Origin != "user" || !p.model.OriginKnown || !p.model.FollowsSetting || !p.model.PersistedModel ||
-			p.model.Source != src {
-			t.Fatalf("resumed p.model lost persisted execution: %+v", p.model)
+		if nowOf(p).Model.Model != "gpt-5.4" || nowOf(p).Model.Effort != "ultra" || !nowOf(p).Model.UseEffort || nowOf(p).Model.Fingerprint != "fp-codex-rewind" ||
+			!nowOf(p).Model.IsMain || nowOf(p).Model.MainCompactWindow != 200000 || nowOf(p).Model.ConfigDir != "profile-a" ||
+			nowOf(p).Model.SupervisionInstructions != "Preserve rewind supervision policy." ||
+			nowOf(p).Model.SupervisionRole != assistantwire.SupervisionRoleMain ||
+			nowOf(p).Model.Origin != "user" || !nowOf(p).Model.OriginKnown || !nowOf(p).Model.FollowsSetting || !nowOf(p).Model.PersistedModel ||
+			nowOf(p).Model.Source != src {
+			t.Fatalf("resumed p.model lost persisted execution: %+v", nowOf(p).Model)
 		}
-		if wantFP := n.executionFingerprint("codex-gw", p.model); p.fingerprint != wantFP {
-			t.Fatalf("p.fingerprint = %q, want %q", p.fingerprint, wantFP)
+		if wantFP := n.executionFingerprint("codex-gw", nowOf(p).Model); nowOf(p).Fingerprint != wantFP {
+			t.Fatalf("p.fingerprint = %q, want %q", nowOf(p).Fingerprint, wantFP)
 		}
-		if wantKey := n.processKey("codex-gw", p.model); p.procKey != wantKey {
-			t.Fatalf("p.procKey = %q, want %q", p.procKey, wantKey)
+		if wantKey := n.processKey("codex-gw", nowOf(p).Model); p.StartedWith().ProcKey != wantKey {
+			t.Fatalf("p.procKey = %q, want %q", p.StartedWith().ProcKey, wantKey)
 		}
 	})
 
 	t.Run("sanitizes_malformed_legacy_model_and_effort", func(t *testing.T) {
 		const rawID = "11111111-2222-4333-8444-555555555522"
-		codexHome := sessionScopePath(t.TempDir())
+		codexHome := sessionScopePathIn(t.TempDir(), nil)
 		rollout := filepath.Join(codexHome, "sessions", "2026", "12", "09", "rollout-2026-12-09T00-00-00-"+rawID+".jsonl")
 		traceDir := t.TempDir()
 		setupFakeCodexRewindBin(t, rawID, rollout, filepath.Join(traceDir, "resume.json"), filepath.Join(traceDir, "api_key.txt"))
@@ -984,9 +919,9 @@ func TestCodexAssistantRewindResumesIdleWithPersistedExecution(t *testing.T) {
 		p := n.processes.Session(sid)
 		n.mu.Unlock()
 		if p != nil {
-			t.Cleanup(p.stop)
+			t.Cleanup(p.Stop)
 		}
-		if p == nil || p.model.Model != "" || p.model.Effort != "" || p.model.PersistedModel {
+		if p == nil || nowOf(p).Model.Model != "" || nowOf(p).Model.Effort != "" || nowOf(p).Model.PersistedModel {
 			t.Fatalf("expected sanitized execution on resumed process, got %+v", p)
 		}
 	})

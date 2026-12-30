@@ -1,35 +1,54 @@
 // Settings v2 › Interface Layout Workbench (#28869 Phase 10-5 / 12-2 / 12-3 / 12-6).
 // Thin lazy-loaded composition shell backed by layout-workbench controller hooks, modular views,
 // scene-lazy preview canvas, unified canvas drag context, single-edit undo toast, and modular stylesheets.
-import { Suspense, useCallback } from "react";
+import { Suspense, useCallback, useState } from "react";
 import { createPortal } from "react-dom";
-import { t } from "../../i18n";
 import { lazyPage } from "../../lib/lazy-page";
-import { Icon } from "../../ui/icons";
 import { useTheme } from "../theme";
 import { ControlFloatBar } from "./layout-workbench/ControlFloatBar";
+import type { LayoutTransferMode } from "./layout-workbench/LayoutTransferDialog";
 import { RegionQuickPopover } from "./layout-workbench/RegionQuickPopover";
 import { UndoToast } from "./layout-workbench/UndoToast";
 import { useStageScale } from "./layout-workbench/useStageScale";
 import { useWorkbenchController } from "./layout-workbench/useWorkbenchController";
-import { scopeLabelFor, type InterfaceLayoutPageProps } from "./layout-workbench/useWorkbenchNavigation";
+import type { InterfaceLayoutPageProps } from "./layout-workbench/useWorkbenchNavigation";
 import { HistoryRestoreContext } from "./layout-workbench/useWorkbenchRestore";
 import { WorkbenchFeed } from "./layout-workbench/WorkbenchFeed";
 import { WorkbenchInspector } from "./layout-workbench/WorkbenchInspector";
 import { WorkbenchStage } from "./layout-workbench/WorkbenchStage";
-import { WorkbenchStatusBanner } from "./layout-workbench/WorkbenchStatusBanner";
 import { WorkbenchToolbar } from "./layout-workbench/WorkbenchToolbar";
 import "./interface-layout.css";
 
-const RegionAdoptionDialog = lazyPage(() =>
-  import("./layout-workbench/RegionAdoptionDialog").then((m) => m.RegionAdoptionDialog),
+const ServerRegionAdoptionDialog = lazyPage(() =>
+  import("./layout-workbench/ServerPlanDialogs").then((m) => m.ServerRegionAdoptionDialog),
+);
+
+const ServerOverallAdoptionDialog = lazyPage(() =>
+  import("./layout-workbench/ServerPlanDialogs").then((m) => m.ServerOverallAdoptionDialog),
+);
+
+const TemplateDiffDialog = lazyPage(() =>
+  import("./layout-workbench/TemplateDiffDialog").then((m) => m.TemplateDiffDialog),
+);
+const LayoutTransferDialog = lazyPage(() =>
+  import("./layout-workbench/LayoutTransferDialog").then((m) => m.LayoutTransferDialog),
+);
+
+const TimelineWorkbenchScene = lazyPage(() =>
+  import("./layout-workbench/BackgroundScene").then((m) => m.TimelineWorkbenchScene),
+);
+
+const BackgroundTakeoverDialog = lazyPage(() =>
+  import("./layout-workbench/BackgroundTakeoverDialog").then((m) => m.TimelineTakeoverDialog),
 );
 
 export type { InterfaceLayoutPageProps } from "./layout-workbench/useWorkbenchNavigation";
 
 export function InterfaceLayoutPage({ onNavigate }: InterfaceLayoutPageProps) {
   const controller = useWorkbenchController({ onNavigate });
-  const { navigation, layout, sidebar, restore, status, undo, protectedUndo, adoption, edits } = controller;
+  const [transferMode, setTransferMode] = useState<LayoutTransferMode | null>(null);
+  const [templateDiffOpen, setTemplateDiffOpen] = useState(false);
+  const { navigation, layout, sidebar, restore, status, undo, adoption, overallAdoption, timelineTakeover, edits } = controller;
   const {
     formFactor,
     scene,
@@ -44,9 +63,9 @@ export function InterfaceLayoutPage({ onNavigate }: InterfaceLayoutPageProps) {
     handleSelectZone,
     handleSelectItem,
   } = navigation;
-  const { assistantName, readOnlyReason, regionsById, previewPinnedSavedPrompts } = layout;
+  const { assistantName, regionsById, shownRegionsById, previewPinnedSavedPrompts } = layout;
   const { navArrangement } = sidebar;
-  const { canWritePlacements, conflictNotice, dismissConflict } = status;
+  const { canWritePlacements } = status;
 
   const liveTheme = useTheme();
   const previewDark =
@@ -83,65 +102,18 @@ export function InterfaceLayoutPage({ onNavigate }: InterfaceLayoutPageProps) {
     onInteractStart: handleCanvasInteractStart,
   });
 
-  const handleRestore = useCallback(() => {
-    void protectedUndo.execute();
-  }, [protectedUndo]);
-
+  const { setScene } = navigation;
   const handleStageSelectItem = useCallback(
     (regionId: string, itemId: string, anchor: HTMLElement | null) => {
       if (regionId === "core/message.process-blocks" && itemId === "core/message.background-activity") {
-        edits.handleToggleBackgroundActivity(anchor);
+        setFloatBar(null);
+        setRegionPopover(null);
+        setScene("timeline");
         return;
       }
       handleSelectItem(regionId, itemId, anchor);
     },
-    [edits, handleSelectItem],
-  );
-
-  const statusBannerEl = (
-    <>
-      <WorkbenchStatusBanner
-        readOnlyReason={readOnlyReason}
-        conflictNotice={conflictNotice}
-        onDismissConflict={dismissConflict}
-      />
-      {!readOnlyReason && protectedUndo.available && (
-        <div
-          className="uil-status-banner uil-protected-undo-banner"
-          role="status"
-          data-testid="uil-protected-undo-banner"
-          data-protected-undo-revision={protectedUndo.available.revision}
-        >
-          <Icon name="undo" size={14} className="shrink-0 text-accent-ink" />
-          <span className="uil-protected-undo-copy">
-            <span>{t("settings-ui-layout.protected_undo_hint")}</span>
-            {protectedUndo.available.scopes && protectedUndo.available.scopes.length > 0 && (
-              <span className="uil-protected-undo-scopes">
-                {protectedUndo.available.scopes.map((scope) => (
-                  <span key={scope} className="uil-pop-scope-pill" data-protected-undo-scope={scope}>
-                    {scopeLabelFor(scope)}
-                  </span>
-                ))}
-              </span>
-            )}
-          </span>
-          <button
-            type="button"
-            className="uil-protected-undo-btn ml-auto"
-            data-testid="uil-protected-undo-btn"
-            disabled={!canWritePlacements || protectedUndo.undoing}
-            onClick={handleRestore}
-          >
-            <Icon name="undo" size={12} stroke={2} />
-            <span>
-              {protectedUndo.undoing
-                ? t("settings-ui-layout.undo_in_progress")
-                : t("settings-ui-layout.protected_undo_btn")}
-            </span>
-          </button>
-        </div>
-      )}
-    </>
+    [handleSelectItem, setFloatBar, setRegionPopover, setScene],
   );
 
   const topbarEl = (
@@ -153,6 +125,8 @@ export function InterfaceLayoutPage({ onNavigate }: InterfaceLayoutPageProps) {
       isViewModified={isViewModified}
       onStepZoom={stepZoom}
       onResetView={resetView}
+      onOpenTransfer={setTransferMode}
+      onOpenTemplateDiff={() => setTemplateDiffOpen(true)}
     />
   );
 
@@ -170,7 +144,7 @@ export function InterfaceLayoutPage({ onNavigate }: InterfaceLayoutPageProps) {
       assistantName={assistantName}
       formFactor={formFactor}
       scene={scene}
-      regionsById={regionsById}
+      regionsById={shownRegionsById}
       navArrangement={navArrangement}
       activeRegionId={activeRegionId}
       focusedItemId={focusedItemId}
@@ -201,24 +175,41 @@ export function InterfaceLayoutPage({ onNavigate }: InterfaceLayoutPageProps) {
         {fullscreen ? (
           <div className="uil-fs-shell">
             {topbarEl}
-            {statusBannerEl}
-            <div className="uil-fs-body">
-              <div className="uil-fs-stage-col">{stageEl}</div>
-              {inspectorOpen && (
-                <aside className="uil-fs-inspector-col">
-                  <WorkbenchInspector controller={controller} />
-                </aside>
-              )}
-            </div>
+            {scene === "timeline" ? (
+              <div className="uil-fs-body">
+                <Suspense fallback={null}>
+                  <TimelineWorkbenchScene
+                    controller={controller}
+                    previewDark={previewDark}
+                    fullscreen
+                    inspectorOpen={inspectorOpen}
+                  />
+                </Suspense>
+              </div>
+            ) : (
+              <div className="uil-fs-body">
+                <div className="uil-fs-stage-col">{stageEl}</div>
+                {inspectorOpen && (
+                  <aside className="uil-fs-inspector-col">
+                    <WorkbenchInspector controller={controller} />
+                  </aside>
+                )}
+              </div>
+            )}
           </div>
         ) : (
           <>
-            {statusBannerEl}
             <div className="uil-workbench">
               {topbarEl}
-              {stageEl}
+              {scene === "timeline" ? (
+                <Suspense fallback={null}>
+                  <TimelineWorkbenchScene controller={controller} previewDark={previewDark} />
+                </Suspense>
+              ) : (
+                stageEl
+              )}
             </div>
-            <WorkbenchFeed controller={controller} />
+            {scene !== "timeline" && <WorkbenchFeed controller={controller} />}
           </>
         )}
       </div>
@@ -235,18 +226,74 @@ export function InterfaceLayoutPage({ onNavigate }: InterfaceLayoutPageProps) {
         onUndo={() => void undo.execute()}
         onDismiss={undo.dismiss}
       />
-      {adoption.activePlan && adoption.activeResolved && (
-        <Suspense fallback={null}>
-          <RegionAdoptionDialog
-            plan={adoption.activePlan}
-            resolved={adoption.activeResolved}
-            canWrite={canWritePlacements}
-            busy={status.busy}
-            onConfirm={(plan, selectedKeys) => void adoption.confirmAdoption(plan, selectedKeys)}
-            onCancel={adoption.closePreview}
-          />
-        </Suspense>
-      )}
+      {adoption.activeServerPlan && adoption.activeResolved && typeof document !== "undefined" &&
+        createPortal(
+          <Suspense fallback={null}>
+            <ServerRegionAdoptionDialog
+              serverPlan={adoption.activeServerPlan}
+              resolved={adoption.activeResolved}
+              canWrite={canWritePlacements}
+              busy={status.busy}
+              conflictNotice={adoption.conflictNotice}
+              onConfirmServerPlan={(plan, selectedKeys) => void adoption.confirmServerPlan(plan, selectedKeys)}
+              onCancel={adoption.closePreview}
+              onDismiss={overallAdoption.dismiss}
+            />
+          </Suspense>,
+          document.body,
+        )}
+      {overallAdoption.open && typeof document !== "undefined" &&
+        createPortal(
+          <Suspense fallback={null}>
+            <ServerOverallAdoptionDialog
+              serverPlan={overallAdoption.serverPlan}
+              loading={overallAdoption.loading}
+              loadError={overallAdoption.loadError}
+              regionsById={regionsById}
+              canWrite={canWritePlacements}
+              busy={status.busy}
+              conflictNotice={overallAdoption.conflictNotice}
+              onConfirmServerPlan={(plan, selectedKeys) => void overallAdoption.confirmServerPlan(plan, selectedKeys)}
+              onRetryLoad={overallAdoption.retryLoad}
+              onCancel={overallAdoption.closePreview}
+            />
+          </Suspense>,
+          document.body,
+        )}
+      {timelineTakeover.pending && layout.snapshot && typeof document !== "undefined" &&
+        createPortal(
+          <Suspense fallback={null}>
+            <BackgroundTakeoverDialog
+              snapshot={layout.snapshot}
+              scope={timelineTakeover.pending.scope}
+              pendingOps={timelineTakeover.pending.followUpOps}
+              canWrite={canWritePlacements}
+              busy={status.busy}
+              conflictNotice={timelineTakeover.conflictNotice}
+              onConfirm={(keepInactive) => void timelineTakeover.confirm(keepInactive)}
+              onCancel={timelineTakeover.cancel}
+            />
+          </Suspense>,
+          document.body,
+        )}
+      {templateDiffOpen && controller.template.available && typeof document !== "undefined" &&
+        createPortal(
+          <Suspense fallback={null}>
+            <TemplateDiffDialog scope={navigation.effectiveScope} onClose={() => setTemplateDiffOpen(false)} />
+          </Suspense>,
+          document.body,
+        )}
+      {transferMode && typeof document !== "undefined" &&
+        createPortal(
+          <Suspense fallback={null}>
+            <LayoutTransferDialog
+              mode={transferMode}
+              controller={controller}
+              onClose={() => setTransferMode(null)}
+            />
+          </Suspense>,
+          document.body,
+        )}
     </>
   );
 

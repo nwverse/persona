@@ -13,7 +13,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/i18n"
-	"github.com/nwverse/persona/server/internal/modelretry"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -118,26 +117,6 @@ func boundOutageRecovery(anchor, recovery time.Time) time.Time {
 	return recovery
 }
 
-// outageCausedText reports whether an error text describes an upstream/provider availability failure
-// rather than an unrelated client, auth, configuration, routing, or context error.
-func outageCausedText(text string) bool {
-	text = strings.TrimSpace(text)
-	if text == "" || proto.UnrecoverableTurnErrorCode(text) != "" {
-		return false
-	}
-	code := turnErrorCode(text)
-	if userTurnError(code) || code == proto.TurnErrorToolSearchUnsupported {
-		return false
-	}
-	if code == proto.TurnErrorUpstreamUnavailable || code == proto.TurnErrorCapacityUnavailable {
-		return true
-	}
-	if modelretry.AccountExhausted(text) || modelretry.UpstreamServerError(text) {
-		return true
-	}
-	return models.RateLimitTurnText(text)
-}
-
 func sessionOutageCaused(c proto.Session) bool {
 	if proto.SilentTurnKind(c.TurnErrorKind) || c.TurnErrorKind == proto.TurnErrorUnrecoverable {
 		return false
@@ -150,7 +129,7 @@ func sessionOutageCaused(c proto.Session) bool {
 		return true
 	}
 	text, _ := latestTurnError(c)
-	return outageCausedText(text)
+	return models.OutageCausedText(text)
 }
 
 func (s *Service) isOutageCausedInterrupted(ctx context.Context, t Todo, g superviseSignal) bool {
@@ -158,9 +137,12 @@ func (s *Service) isOutageCausedInterrupted(ctx context.Context, t Todo, g super
 		return false
 	}
 	if strings.TrimSpace(g.Detail) != "" {
-		return outageCausedText(g.Detail)
+		return models.OutageCausedText(g.Detail)
 	}
 	agents := s.taskAgents(ctx, t)
+	if g.Session != "" {
+		return sessionOutageCaused(supervisequeue.SessionForNotice(agents, g.Machine, g.Session, s.canonical, true))
+	}
 	for _, c := range currentTaskAgents(agents, supersededAgents(t, agents)) {
 		if sessionOutageCaused(c) {
 			return true
@@ -171,13 +153,7 @@ func (s *Service) isOutageCausedInterrupted(ctx context.Context, t Todo, g super
 
 func (s *Service) isOutageCausedUnjudged(ctx context.Context, t Todo, c taskDoneCheck, err error) bool {
 	if err != nil {
-		if ai.IsNotConfigured(err) || ai.IsModelUnavailable(err) || ai.IsContextTooLong(err) {
-			return false
-		}
-		if ai.IsPaused(err) || ai.Transient(err) {
-			return true
-		}
-		return outageCausedText(err.Error())
+		return models.OutageCaused(err)
 	}
 	if c.Verdict != verdictUnsure {
 		return false
@@ -378,13 +354,17 @@ func (s *Service) signalOutageAware(ctx context.Context, t Todo, g superviseSign
 		g.At = now
 	}
 	s.restoreSupervisePending(ctx)
-	if turnSignalKind(g) && s.turnSignalled(g) {
-		b := &s.supervise
-		b.mu.Lock()
-		b.init()
-		b.sent[g.id()] = g.Key
-		b.mu.Unlock()
-		return
+	if turnSignalKind(g) {
+		if told, held := s.turnSignalled(g); told {
+			b := &s.supervise
+			b.mu.Lock()
+			b.init()
+			b.sent[g.id()] = g.Key
+			b.mu.Unlock()
+			return
+		} else if held {
+			return // still owed: told once the ledger has it
+		}
 	}
 	meta := &superviseOutage{
 		Provider:     outage.Provider,
@@ -496,15 +476,14 @@ func absorbPendingOutageSiblingLocked(b *superviseBook, held superviseSignal) (s
 		return held, nil
 	}
 	var removed []string
-	for _, kind := range []string{sigInterrupted, sigUnjudged} {
-		id := held.Todo + "|" + kind
-		sibling, ok := b.pending[id]
-		if !ok || strings.HasPrefix(sibling.Key, "start-unknown@") {
+	for id, sibling := range b.pending {
+		if sibling.Todo != held.Todo || (sibling.Kind != sigInterrupted && sibling.Kind != sigUnjudged) || strings.HasPrefix(sibling.Key, "start-unknown@") {
 			continue
 		}
-		if !outageCausedText(sibling.Detail) {
+		if !models.OutageCausedText(sibling.Detail) {
 			continue
 		}
+		kind := sibling.Kind
 		meta := &superviseOutage{
 			Suppressed:   1,
 			LatestKind:   kind,

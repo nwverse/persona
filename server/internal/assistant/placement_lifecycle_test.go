@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
 func newPlacementLifecycleEnv(t *testing.T) *placementTestEnv {
@@ -396,9 +397,9 @@ func TestPlacementLifecycleRetryAndReroute(t *testing.T) {
 		if rec.Code != http.StatusOK {
 			t.Fatalf("first assign = %d %s, want 200", rec.Code, rec.Body.String())
 		}
-		waitFor(t, "first attempt fails", func() bool {
+		waitFor(t, "first failed start to finish", func() bool {
 			pl, err := e.s.loadPlan(ctx, planID)
-			return err == nil && pl.Tasks[0].Placement != nil && pl.Tasks[0].Placement.Status == placementStatusFailed
+			return err == nil && pl.Tasks[0].Placement != nil && pl.Tasks[0].Placement.Status == placementStatusFailed && e.s.taskStarting.Load() == 0
 		})
 
 		e.f.Hub.(*fakeHub).setFailStart(nil)
@@ -560,7 +561,7 @@ func TestPlacementLifecycleReadersAndLegacyView(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		cards, err := e.s.taskCards(ctx, []FeedItem{{Kind: feedPlan, Ref: plan.ID}}, map[string]*TaskPlan{plan.ID: plan})
+		cards, err := e.s.taskCards(ctx, []assistantwire.FeedItem{{Kind: feedPlan, Ref: plan.ID}}, map[string]*TaskPlan{plan.ID: plan})
 		if err != nil {
 			t.Fatalf("taskCards: %v", err)
 		}

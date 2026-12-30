@@ -22,12 +22,14 @@ import (
 // main session, only a live main session. A sub-agent never stands for an interrupted main session, and an end the hub
 // cannot tell closed within the round stands for nothing in it (RoundStart).
 type RoundProofs struct {
-	liveMain, liveSub, clean bool
-	link                     RoundLink
-	listed                   []proto.Session
-	proofs                   map[[2]string]rowProof // what was proven of each session's last turn
-	aborted                  map[[2]string]string   // such children; a sub-agent's label, for the receipt
-	rank                     map[[2]string]int
+	liveMain, liveSub, clean, cleanMain bool
+	link                                RoundLink
+	listed                              []proto.Session
+	proofs                              map[[2]string]rowProof // what was proven of each session's last turn
+	aborted                             map[[2]string]string   // such children; a sub-agent's label, for the receipt
+	interruptedLive                     map[[2]string]bool     // non-stopped sessions proven interrupted on their latest turn
+	rank                                map[[2]string]int
+	asked                               map[[2]string]bool // open sessions whose last turn EarlierEndYields read
 }
 
 // rowProof is what was proven of a session's last turn on its computer's current connection: that it closed cleanly,
@@ -107,15 +109,43 @@ func NewRoundProofs(listed []proto.Session, link RoundLink, proven func(proto.Se
 // Relink is p with where its task's round starts read again (link): the same proofs, for the round as it is now.
 func (p RoundProofs) Relink(link RoundLink) RoundProofs {
 	out := RoundProofs{link: link, listed: p.listed, proofs: p.proofs, aborted: map[[2]string]string{}, rank: map[[2]string]int{}}
+	var liveMainCur, liveSubCur bool
 	for _, c := range p.listed {
 		key := [2]string{c.MachineID, c.SessionID}
 		proof := p.proofs[key]
 		sub, round := link(c, proof.end)
 		stopped := taskapp.ProvenStoppedRow(c)
-		out.liveMain, out.liveSub = out.liveMain || !stopped && !sub, out.liveSub || !stopped && sub
-		out.clean = out.clean || proof.clean && round.Counts()
+		if !stopped && !proof.interrupted {
+			out.liveMain = out.liveMain || !sub
+			out.liveSub = out.liveSub || sub
+			if !(proof.clean && round.Earlier()) {
+				liveMainCur = liveMainCur || !sub
+				liveSubCur = liveSubCur || sub
+			}
+		}
+		if proof.clean && round.Counts() {
+			out.clean = true
+			out.cleanMain = out.cleanMain || !sub
+		}
+	}
+	for _, c := range p.listed {
+		key := [2]string{c.MachineID, c.SessionID}
+		proof := p.proofs[key]
+		sub, round := link(c, proof.end)
+		stopped := taskapp.ProvenStoppedRow(c)
 		switch {
 		case !stopped:
+			if proof.interrupted {
+				if out.interruptedLive == nil {
+					out.interruptedLive = map[[2]string]bool{}
+				}
+				out.interruptedLive[key] = true
+				if liveMainCur || out.cleanMain || sub && (liveSubCur || out.clean) {
+					out.rank[key] = 4
+				}
+			} else if proof.clean && round.Earlier() {
+				out.rank[key] = 2
+			}
 		case proof.interrupted && taskapp.NonRunnableStoppedChild(c):
 			out.aborted[key], out.rank[key] = "", 4
 			if sub {
@@ -160,6 +190,125 @@ func (p RoundProofs) Released(c proto.Session) bool { return p.released(c, p.cle
 func (p RoundProofs) released(c proto.Session, clean bool) bool {
 	sub, _ := p.link(c, "")
 	return taskapp.NonRunnableStoppedChild(c) && (p.liveMain || sub && (p.liveSub || clean))
+}
+
+// CleanFor reports whether c's last turn was proven to close cleanly within the round.
+func (p RoundProofs) CleanFor(c proto.Session) bool {
+	proof := p.proofs[[2]string{c.MachineID, c.SessionID}]
+	if !proof.clean || p.link == nil {
+		return false
+	}
+	_, round := p.link(c, proof.end)
+	return round.Counts()
+}
+
+// EarlierFor reports whether end is known to close an earlier round's turn on c.
+func (p RoundProofs) EarlierFor(c proto.Session, end string) bool {
+	if end == "" || p.link == nil {
+		return false
+	}
+	_, round := p.link(c, end)
+	return round.Earlier()
+}
+
+// InterruptedInRound is the session of listed, other than target, that was proven interrupted on a last turn that
+// counts for the round (RoundStart.Counts): it worked in the round and did not finish it. Which round an end belongs
+// to is told from the ends the hub read alone, so no computer's clock is compared with another's. The most recently
+// updated such session when there are several; false: none.
+func (p RoundProofs) InterruptedInRound(listed []proto.Session, target proto.Session) (proto.Session, bool) {
+	if p.link == nil {
+		return proto.Session{}, false
+	}
+	var found []proto.Session
+	for _, c := range listed {
+		key := [2]string{c.MachineID, c.SessionID}
+		proof := p.proofs[key]
+		if key == [2]string{target.MachineID, target.SessionID} || !proof.interrupted {
+			continue
+		}
+		if _, round := p.link(c, proof.end); round.Counts() {
+			found = append(found, c)
+		}
+	}
+	return taskapp.SelectRepresentativeSession(found, nil)
+}
+
+// EarlierEndYieldsTo is the session target's last turn, closed with end, yields the round to (#42817): target's turn
+// closed an earlier round (RoundStart.Earlier, or earlier: the turn ledger took it up before the round began), and
+// another session of listed was interrupted within the round (InterruptedInRound). A turn from before a round says
+// nothing about it: that interruption is the round's last word. False: target's turn stands as before, also when
+// nothing tells which round it closed in and when target ended a turn of its own within the round.
+func (p RoundProofs) EarlierEndYieldsTo(listed []proto.Session, target proto.Session, end string, earlier bool) (proto.Session, bool) {
+	if !earlier && !p.EarlierFor(target, end) {
+		return proto.Session{}, false
+	}
+	return p.InterruptedInRound(listed, target)
+}
+
+// EarlierEndYields is RoundProofs.EarlierEndYieldsTo once the open sessions beside target were asked. The session
+// that stands for a task is the one whose row was updated last (SelectRankedSession), by its own computer's clock:
+// a session interrupted within the round on a computer whose clock is behind is then never the one that is read,
+// and nothing is proven of it. So when target's turn is from before the round, the last turn of each session of
+// listed that rests with its runtime open and has nothing proven of it is read, once for these proofs, and one that
+// ended with an interruption within the round is noted as such (#42817). A session readItems does not read (its
+// computer does not answer, or its next read is not due) is left as it is: nothing is known of it.
+func EarlierEndYields(
+	listed []proto.Session,
+	proofs *RoundProofs,
+	target proto.Session,
+	end string,
+	earlier bool,
+	proofEpoch func(string) (uint64, time.Time),
+	noteProof func(proto.Session, time.Time, uint64, bool, string),
+	readItems func(proto.Session) ([]proto.Item, bool),
+) (proto.Session, bool) {
+	if proofs.link == nil || !earlier && !proofs.EarlierFor(target, end) {
+		return proto.Session{}, false
+	}
+	for _, c := range listed {
+		key := [2]string{c.MachineID, c.SessionID}
+		if proof := proofs.proofs[key]; key == [2]string{target.MachineID, target.SessionID} || taskapp.ProvenStoppedRow(c) || proof.clean || proof.interrupted || proofs.asked[key] {
+			continue
+		}
+		if proofs.asked == nil {
+			proofs.asked = map[[2]string]bool{}
+		}
+		proofs.asked[key] = true
+		gen, conn := proofEpoch(c.MachineID)
+		items, read := readItems(c)
+		if !read || !taskapp.TurnEndInterrupted(items) {
+			continue
+		}
+		if _, round := proofs.link(c, RoundEnd(items)); round.Counts() {
+			noteProof(c, conn, gen, true, RoundEnd(items))
+			proofs.Saw(c, true, RoundEnd(items))
+		}
+	}
+	return proofs.EarlierEndYieldsTo(listed, target, end, earlier)
+}
+
+// IsSubagent reports whether c is a sub-agent of the task according to p's link metadata.
+func (p RoundProofs) IsSubagent(c proto.Session) bool {
+	if p.link == nil {
+		return c.IsSubagent
+	}
+	sub, _ := p.link(c, "")
+	return sub
+}
+
+// InterruptedKey reports whether (machine, sid) was proven interrupted on its latest turn,
+// either as a stopped child or as a non-stopped idle session.
+func (p RoundProofs) InterruptedKey(machine, sid string) bool {
+	key := [2]string{machine, sid}
+	if _, ok := p.aborted[key]; ok {
+		return true
+	}
+	return p.interruptedLive[key]
+}
+
+// Interrupted reports whether c was proven interrupted on its latest turn.
+func (p RoundProofs) Interrupted(c proto.Session) bool {
+	return p.InterruptedKey(c.MachineID, c.SessionID)
 }
 
 // Aborted reports whether c is a stopped child proven stopped only through an interrupted last turn.
@@ -298,7 +447,7 @@ func (p RoundProofs) Clean() bool { return p.clean }
 // Rank orders a task's sessions for the one whose turn stands for the round, lowest first (SelectRankedSession): one
 // not proven stopped; one whose last turn was proven to close cleanly; one whose last turn closed in an earlier round
 // (RoundStart.Earlier); a stopped one with nothing proven of its last turn; a stopped child proven only through an
-// interrupted last turn.
+// interrupted last turn (or an interrupted non-stopped session once another permitted link can stand for the round).
 func (p RoundProofs) Rank(c proto.Session) int { return p.rank[[2]string{c.MachineID, c.SessionID}] }
 
 // AbortedLabels names the stopped sub-agents proven only through an interrupted last turn, other than rep.

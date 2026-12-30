@@ -198,7 +198,7 @@ struct ToVerifyPresentationTests {
 
     // MARK: - Return Routing & Reason Normalization
 
-    @Test func returnRouteSelectsCriterionReviewBeforeVerificationAndTaskFeedback() {
+    @Test func returnRouteSelectsVerificationFeedbackAndTaskFeedback() {
         let returnable = TaskSupervision.Criterion(
             criterion: "Dark mode contrast passes",
             state: "met",
@@ -208,33 +208,25 @@ struct ToVerifyPresentationTests {
         let ask = TodoAsk(verdict: "Ready", askedAt: "2026-12-07T04:00:00Z")
         let todo = TodoItem(id: "t-ret", title: "Verify UI", origin: "main", supervision: supervision, ask: ask)
 
-        // With feature enabled and no goal_review -> criterion review route.
-        let critRoute = ToVerifyPresentation.returnRoute(
-            todo: todo,
-            ask: ask,
-            features: [ToVerifyPresentation.criterionReviewFeature]
-        )
-        #expect(critRoute == .criteria([.init(criterion: "Dark mode contrast passes", revision: "rev-1")]))
-
-        // Without feature -> verification feedback route bound to ask round.
+        // Criteria evidence is read-only: Return always goes through verification feedback.
         let feedbackRoute = ToVerifyPresentation.returnRoute(todo: todo, ask: ask, features: [])
         #expect(feedbackRoute == .verificationFeedback(conversation: "main", askedAt: "2026-12-07T04:00:00Z"))
 
-        // With goal_review -> task-level verification feedback, never criterion review.
+        // Legacy capability flag no longer changes the route.
+        let legacyRoute = ToVerifyPresentation.returnRoute(todo: todo, ask: ask, features: ["todo_criterion_review"])
+        #expect(legacyRoute == .verificationFeedback(conversation: "main", askedAt: "2026-12-07T04:00:00Z"))
+
+        // With goal_review -> task-level verification feedback.
         var goalTodo = todo
         goalTodo.goalReview = TodoGoalReview(text: "Ship polished layout")
-        let goalRoute = ToVerifyPresentation.returnRoute(
-            todo: goalTodo,
-            ask: ask,
-            features: [ToVerifyPresentation.criterionReviewFeature]
-        )
+        let goalRoute = ToVerifyPresentation.returnRoute(todo: goalTodo, ask: ask, features: ["todo_criterion_review"])
         #expect(goalRoute == .verificationFeedback(conversation: "main", askedAt: "2026-12-07T04:00:00Z"))
 
         // Without ask (recovered/legacy user_check) -> task feedback route.
         let taskOnlyRoute = ToVerifyPresentation.returnRoute(todo: todo, ask: nil, features: [])
         #expect(taskOnlyRoute == .taskFeedback(conversation: "main"))
 
-        // Without origin or criteria -> nil.
+        // Without origin -> nil.
         let orphan = TodoItem(id: "t-orphan", title: "Manual", origin: nil, supervision: TaskSupervision(state: "user_check"))
         #expect(ToVerifyPresentation.returnRoute(todo: orphan, ask: nil, features: []) == nil)
     }
@@ -250,7 +242,6 @@ struct ToVerifyPresentationTests {
     // MARK: - Return Flow State Transitions
 
     private final class Recorder {
-        var criterionCalls: [(todoID: String, criterion: String, revision: String, reason: String)] = []
         var verificationCalls: [(conversation: String, todoID: String, askedAt: String, text: String)] = []
         var taskCalls: [(conversation: String, todoID: String, text: String)] = []
         var reloads = 0
@@ -259,7 +250,6 @@ struct ToVerifyPresentationTests {
     @Test func returnWithBlankOptionalReasonSendsDefaultAndSettles() async {
         let rec = Recorder()
         let model = ToVerifyReturnActions(
-            returnCriterion: { _, _, _, _, _ in true },
             sendVerificationFeedback: { conv, id, askedAt, text, _ in
                 rec.verificationCalls.append((conv, id, askedAt, text))
             },
@@ -293,50 +283,29 @@ struct ToVerifyPresentationTests {
         #expect(rec.verificationCalls.count == 1)
     }
 
-    @Test func criterionReturnHandlesDeliveryFailureAnd409StalePreservingDraft() async {
+    @Test func feedbackReturnHandles409AsAlreadyHandledAndPreservesDraftOnFailure() async {
         let rec = Recorder()
-        let staleModel = ToVerifyReturnActions(
-            returnCriterion: { todoID, criterion, revision, reason, _ in
-                rec.criterionCalls.append((todoID, criterion, revision, reason))
-                throw APIError(status: 409, message: "Criterion changed")
+        let conflictModel = ToVerifyReturnActions(
+            sendVerificationFeedback: { _, _, _, _, _ in
+                throw APIError(status: 409, message: "Already handled")
             },
-            sendVerificationFeedback: { _, _, _, _, _ in },
             sendTaskFeedback: { _, _, _, _ in },
             reloadTodos: { rec.reloads += 1 }
         )
         let key = ToVerifyReturnActions.key(todoID: "t2", round: "r2", group: "")
-        let route = ToVerifyPresentation.ReturnRoute.criteria([
-            .init(criterion: "Criterion A", revision: "rev-a"),
-            .init(criterion: "Criterion B", revision: "rev-b"),
-        ])
-        staleModel.open(key, defaultCriterion: "Criterion A")
-        staleModel.selectCriterion("Criterion B", for: key)
-        staleModel.setDraft("Needs darker contrast", for: key)
+        conflictModel.open(key)
+        conflictModel.setDraft("Needs darker contrast", for: key)
 
-        await staleModel.submit(key: key, todoID: "t2", group: "", route: route)
-        #expect(rec.criterionCalls.count == 1)
-        #expect(rec.criterionCalls[0].criterion == "Criterion B")
-        #expect(rec.criterionCalls[0].revision == "rev-b")
-        #expect(rec.criterionCalls[0].reason == "Needs darker contrast")
-        if case .stale? = staleModel.outcome(key) {
-            // expected
-        } else {
-            Issue.record("expected .stale outcome, got \(String(describing: staleModel.outcome(key)))")
-        }
-        #expect(staleModel.draft(key) == "Needs darker contrast", "draft preserved on 409 conflict")
-        #expect(rec.reloads == 1)
-
-        // Delivery-failed criterion return still records .returned(delivered: false).
-        let partialModel = ToVerifyReturnActions(
-            returnCriterion: { _, _, _, _, _ in false },
-            sendVerificationFeedback: { _, _, _, _, _ in },
-            sendTaskFeedback: { _, _, _, _ in },
-            reloadTodos: { rec.reloads += 1 }
+        await conflictModel.submit(
+            key: key,
+            todoID: "t2",
+            group: "",
+            route: .verificationFeedback(conversation: "main", askedAt: "r2")
         )
-        let key2 = ToVerifyReturnActions.key(todoID: "t3", round: "r3", group: "")
-        partialModel.open(key2, defaultCriterion: "Criterion A")
-        await partialModel.submit(key: key2, todoID: "t3", group: "", route: route)
-        #expect(partialModel.outcome(key2) == .returned(delivered: false))
+        #expect(conflictModel.outcome(key) == .alreadyHandled)
+        #expect(conflictModel.draft(key).isEmpty)
+        #expect(!conflictModel.isOpen(key))
+        #expect(rec.reloads == 1)
     }
 
     @Test func transientErrorPreservesDraftAndAllowsRetry() async {
@@ -344,7 +313,6 @@ struct ToVerifyPresentationTests {
         let attempts = Attempts()
         let rec = Recorder()
         let model = ToVerifyReturnActions(
-            returnCriterion: { _, _, _, _, _ in true },
             sendVerificationFeedback: { _, _, _, _, _ in },
             sendTaskFeedback: { conv, id, text, _ in
                 attempts.count += 1
@@ -496,5 +464,136 @@ struct ToVerifyPresentationTests {
         #expect(actions.inlineError(accepting: "todo_err", askedAt: errRow.askedAt, group: "") != nil)
         actions.clearInlineError(accepting: "todo_err", askedAt: errRow.askedAt, group: "")
         #expect(actions.inlineError(accepting: "todo_err", askedAt: errRow.askedAt, group: "") == nil)
+    }
+
+    @Test func visualEvidenceDecodesHubImageURLUnavailableRejectedAndMetrics() throws {
+        let todo: TodoItem = try decode([
+            "id": "todo_vis",
+            "title": "Check new card layout",
+            "manager": "work",
+            "ask": [
+                "outcome": "decide",
+                "asked_at": "2026-12-22T08:15:30.123Z",
+                "question": "Approve updated header?",
+                "options": [["label": "Approve"], ["label": "Revise"]],
+                "visual_evidence": [
+                    "screenshots": [
+                        [
+                            "label": "After",
+                            "caption": "Aligned title",
+                            "image_url": "/api/v1/todos/todo_vis/images/decision-2026-12-22T08:15:30.123Z-0",
+                        ],
+                        [
+                            "label": "Too large",
+                            "unavailable": true,
+                            "rejected_reason": "file_too_large",
+                        ],
+                        [
+                            "label": "Unavailable without reason",
+                            "unavailable": true,
+                        ],
+                    ],
+                    "metrics": [
+                        [
+                            "metric": "First paint",
+                            "before": "420ms",
+                            "after": "280ms",
+                            "delta": "-33%",
+                            "status": "improved",
+                        ],
+                    ],
+                    "links": [
+                        [
+                            "label": "Preview build",
+                            "url": "https://example.com/preview/42",
+                            "kind": "preview",
+                        ],
+                    ],
+                ],
+            ],
+        ])
+
+        let summary = try #require(ToVerifyPresentation.visualEvidence(todo: todo, ask: todo.ask))
+        #expect(summary.screenshots.count == 3)
+        #expect(summary.screenshots[0].unavailable == false)
+        #expect(summary.screenshots[0].image?.source == .hubPath("/api/v1/todos/todo_vis/images/decision-2026-12-22T08:15:30.123Z-0?manager=work"))
+        #expect(summary.screenshots[1].unavailable == true)
+        #expect(summary.screenshots[1].rejectedReason == "file_too_large")
+        #expect(summary.screenshots[2].unavailable == true)
+        #expect(summary.screenshots[2].rejectedReason == nil)
+        #expect(summary.readyImages.count == 1)
+
+        #expect(summary.metrics.count == 1)
+        #expect(summary.metrics[0].metric == "First paint")
+        #expect(summary.metrics[0].comparison == "420ms → 280ms")
+        #expect(summary.metrics[0].delta == "-33%")
+        #expect(summary.metrics[0].tone == .positive)
+
+        #expect(summary.links.count == 1)
+        #expect(summary.links[0].label == "Preview build")
+
+        let viewer = ToVerifyCardView.viewerItems(for: summary.readyImages, group: "hub-b")
+        #expect(viewer.count == 1)
+        #expect(viewer[0].url == "/api/v1/todos/todo_vis/images/decision-2026-12-22T08:15:30.123Z-0?manager=work")
+        #expect(viewer[0].group == "hub-b")
+        #expect(viewer[0].title == "After")
+        #expect(viewer[0].detail == "Aligned title")
+        let viewerDefault = ToVerifyCardView.viewerItems(for: summary.readyImages, group: "")
+        #expect(viewer[0].id != viewerDefault[0].id)
+    }
+
+    @Test func visualEvidenceCapsAtFourAndRejectsForeignOrMalformedHubPaths() {
+        let validShots = (0..<6).map { idx in
+            TodoAsk.VisualEvidence.Screenshot(
+                label: "Shot \(idx)",
+                imageURL: "/api/v1/todos/todo_cap/images/decision-2026-12-22T08:00:00Z-\(idx)"
+            )
+        }
+        let todo = TodoItem(
+            id: "todo_cap",
+            title: "Cap check",
+            ask: TodoAsk(
+                askedAt: "2026-12-22T08:00:00Z",
+                visualEvidence: TodoAsk.VisualEvidence(screenshots: validShots)
+            )
+        )
+        let summary = ToVerifyPresentation.visualEvidence(todo: todo, ask: todo.ask)
+        #expect(summary?.screenshots.count == 4)
+        #expect(summary?.readyImages.count == 4)
+
+        // Foreign todo ID, traversal, absolute URL, invalid date, empty segments, Unicode digits, leading zeros, trailing ?, whitespace, or unexpected query param must be rejected.
+        #expect(ToVerifyPresentation.decisionImagePath("/api/v1/todos/other/images/decision-2026-12-22T08:00:00Z-0", todoID: "todo_cap", fallbackManager: nil) == nil)
+        #expect(ToVerifyPresentation.decisionImagePath("https://hub.example/api/v1/todos/todo_cap/images/decision-2026-12-22T08:00:00Z-0", todoID: "todo_cap", fallbackManager: nil) == nil)
+        #expect(ToVerifyPresentation.decisionImagePath("/api/v1/todos/todo_cap/images/decision-2026-02-30T08:00:00Z-0", todoID: "todo_cap", fallbackManager: nil) == nil)
+        #expect(ToVerifyPresentation.decisionImagePath("/api/v1/todos/todo_cap/images/decision-1969-12-31T23:59:59Z-0", todoID: "todo_cap", fallbackManager: nil) == nil)
+        #expect(ToVerifyPresentation.decisionImagePath("/api/v1/todos/todo_cap/images/decision-2026-12-22T08:00:00Z-0?manager=%61lpha", todoID: "todo_cap", fallbackManager: nil) == nil)
+        #expect(ToVerifyPresentation.decisionImagePath("/api/v1/todos/todo_cap/images/decision-2026--12-22T08:00:00Z-0", todoID: "todo_cap", fallbackManager: nil) == nil)
+        #expect(ToVerifyPresentation.decisionImagePath("/api/v1/todos/todo_cap/images/decision-2026-12-22T08:00:00Z-00", todoID: "todo_cap", fallbackManager: nil) == nil)
+        #expect(ToVerifyPresentation.decisionImagePath("/api/v1/todos/todo_cap/images/decision-2026-12-22T08:00:00Z-01", todoID: "todo_cap", fallbackManager: nil) == nil)
+        #expect(ToVerifyPresentation.decisionImagePath("/api/v1/todos/todo_cap/images/decision-2026-12-22T08:00:00Z-0?", todoID: "todo_cap", fallbackManager: nil) == nil)
+        #expect(ToVerifyPresentation.decisionImagePath(" /api/v1/todos/todo_cap/images/decision-2026-12-22T08:00:00Z-0", todoID: "todo_cap", fallbackManager: nil) == nil)
+        #expect(ToVerifyPresentation.decisionImagePath("/api/v1/todos/todo_cap/images/decision-2026-12-22T08:00:00Z-0 ", todoID: "todo_cap", fallbackManager: nil) == nil)
+        #expect(ToVerifyPresentation.decisionImagePath("/api/v1/todos/todo_cap/images/decision-2026-12-22T08:00:00Z-٢", todoID: "todo_cap", fallbackManager: nil) == nil)
+        #expect(ToVerifyPresentation.decisionImagePath("/api/v1/todos/todo.bad/images/decision-2026-12-22T08:00:00Z-0", todoID: "todo.bad", fallbackManager: nil) == nil)
+        let overlongID = "t" + String(repeating: "a", count: 64)
+        #expect(ToVerifyPresentation.decisionImagePath("/api/v1/todos/\(overlongID)/images/decision-2026-12-22T08:00:00Z-0", todoID: overlongID, fallbackManager: nil) == nil)
+        #expect(ToVerifyPresentation.decisionImagePath("/api/v1/todos/todo_cap/images/decision-2026-12-22T08:00:00Z-0?token=leak", todoID: "todo_cap", fallbackManager: nil) == nil)
+        #expect(ToVerifyPresentation.decisionImagePath("/api/v1/tasks/todo_cap/images/decision-2026-12-22T08:00:00Z-0?manager=alpha", todoID: "todo_cap", fallbackManager: "fallback") == "/api/v1/tasks/todo_cap/images/decision-2026-12-22T08:00:00Z-0?manager=alpha")
+    }
+
+    @Test func briefRoundMatchingRejectsMissingAskedAtAndPreservesNanosecondPrecision() {
+        #expect(!ToVerifyPresentation.matchesBriefRound(rowAskedAt: nil, liveAskedAt: "2026-12-22T08:00:00Z"))
+        #expect(!ToVerifyPresentation.matchesBriefRound(rowAskedAt: "", liveAskedAt: "2026-12-22T08:00:00Z"))
+        #expect(!ToVerifyPresentation.matchesBriefRound(rowAskedAt: "2026-12-22T08:00:00Z", liveAskedAt: "2026-12-22T09:00:00Z"))
+        #expect(!ToVerifyPresentation.matchesBriefRound(rowAskedAt: "2026-12-22T08:00:00.000000001Z", liveAskedAt: "2026-12-22T08:00:00.000000002Z"))
+        #expect(ToVerifyPresentation.matchesBriefRound(rowAskedAt: "2026-12-22T08:00:00Z", liveAskedAt: "2026-12-22T08:00:00.000000000Z"))
+    }
+
+    @Test func larkMediaImageCacheKeySeparatesThumbnailAndFullscreenMaxPixel() {
+        let path = "/api/v1/todos/todo_vis/images/decision-2026-12-22T08:15:30Z-0"
+        let thumbKey = LarkMedia.imageCacheKey(path, size: nil, maxPixel: 192)
+        let fullKey = LarkMedia.imageCacheKey(path, size: nil, maxPixel: 4096)
+        #expect(thumbKey != fullKey)
+        #expect(LarkMedia.cacheKey(path, size: nil) == LarkMedia.cacheKey(path, size: nil))
     }
 }

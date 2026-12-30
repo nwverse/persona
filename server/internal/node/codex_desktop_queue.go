@@ -7,11 +7,12 @@ import (
 	"strings"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/agentexec/codex/codexdesktop"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdesktop"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/sessionexec"
+	"github.com/nwverse/persona/server/internal/sqlitecli"
 )
 
 // The hold queue's authoritative state lives in the engine package
@@ -86,7 +87,7 @@ var (
 	codexHistoryLastTurnsQuery = querySQLite
 )
 
-func codexHistoryLastTurnsIn(home string, pass *codexListPass) map[string]string {
+func codexHistoryLastTurnsIn(home string, pass *listFS) map[string]string {
 	var names []string
 	var hasNames bool
 	if pass != nil {
@@ -97,12 +98,12 @@ func codexHistoryLastTurnsIn(home string, pass *codexListPass) map[string]string
 	return codexHistoryLastTurnsCache.ReadHome(home, names, hasNames, codexNumberedDBGlob, codexSQLiteStamp(), codexAppDBRefresh, codexHistoryLastTurnsQuery)
 }
 
-func codexHistoryTurnKey(src codexSource, pass *codexListPass) string {
+func codexHistoryTurnKey(src codexSource, pass *rolloutRound) string {
 	if pass != nil {
 		if app, ok := pass.appThreads(src.home)[src.thread]; ok {
 			return codexdesktop.HistoryThreadKey(src.thread, app.RolloutPath)
 		}
-	} else if app, ok := codexAppThreadOf(src); ok {
+	} else if app, ok := codexAppThreadOfIn(src, nil); ok {
 		return codexdesktop.HistoryThreadKey(src.thread, app.RolloutPath)
 	}
 	return src.thread
@@ -110,17 +111,17 @@ func codexHistoryTurnKey(src codexSource, pass *codexListPass) string {
 
 // codexDesktopQueuePausedIn reports whether src's latest turn ended as interrupted, which causes
 // Codex's native queue dispatcher to pause automatic draining until a new turn starts in the App.
-func (n *Node) codexDesktopQueuePausedIn(src codexSource, pass *codexListPass) bool {
-	if t, ok := pass.paginatedThreadOf(src); ok {
+func (n *Node) codexDesktopQueuePausedIn(src codexSource, pass *codexRound) bool {
+	if t, ok := pass.rolloutFacts().paginatedThreadOf(src); ok {
 		if status := pass.historyLastTurns(src.home)[codexdesktop.HistoryThreadKey(src.thread, t.RolloutPath)]; status != "" {
 			return status == "interrupted"
 		}
 	}
-	if s := withoutGoneRollout(src, pass); s.path != "" {
+	if s := withoutGoneRollout(src, pass.rolloutFacts().files()); s.path != "" {
 		_, interrupted := n.codexDesktopTurnInfo(s.path)
 		return interrupted
 	}
-	return pass.historyLastTurns(src.home)[codexHistoryTurnKey(src, pass)] == "interrupted"
+	return pass.historyLastTurns(src.home)[codexHistoryTurnKey(src, pass.rolloutFacts())] == "interrupted"
 }
 
 func (n *Node) codexDesktopQueuePaused(ctx context.Context, src codexSource) bool {
@@ -176,7 +177,7 @@ var codexHistoryLastTurn = func(ctx context.Context, src codexSource) (id, statu
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	q := fmt.Sprintf("SELECT turn_id, status FROM thread_turns WHERE thread_id = '%s' ORDER BY rollout_ordinal DESC LIMIT 1", src.thread)
-	out, err := exec.CommandContext(ctx, sqlite, "-readonly", "-bail", "-noheader", "-list", "-separator", "\x1f", "-cmd", ".timeout 2000", codexDBTarget(db), q).Output()
+	out, err := exec.CommandContext(ctx, sqlite, "-readonly", "-bail", "-noheader", "-list", "-separator", "\x1f", "-cmd", ".timeout 2000", sqlitecli.Target(db), q).Output()
 	if err != nil {
 		return "", "", false
 	}

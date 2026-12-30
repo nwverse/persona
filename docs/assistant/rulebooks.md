@@ -85,13 +85,28 @@ ids expiring within a week or due for review. The same entries render the same b
 A rulebook whose `audience.inject_snapshot` is on and whose `audience.roles` name a leader (`leader`, or
 `leader:<conversation id or direction project>`), with `audience.project`, when set, equal to the direction's project,
 goes into that leader's `<persona-context>` snapshot (`assistant/rulebooks/leader_rulebooks.go`, called from
-`withLeaderMemory` through the root's `leader_rulebooks.go`; template `prompts/assistant/snapshot_rulebooks.md`). Each
+`withLeaderMemoryWith` through the root's `leader_rulebooks.go`; template `prompts/assistant/snapshot_rulebooks.md`). Each
 rulebook is one top-level snapshot line whose heading never changes, its active rules indented under it, so the node's
 section diff (`node/assistant_context.go`) sends nothing for an unchanged rulebook and only the changed one otherwise,
 without restarting the leader or breaking its cached prefix. Past `snapshot_max_bytes` (default 12288) every rule with
 priority 90 or more stays, even past the size; the others join by priority while they fit, and a line under the rules
 says how many were left out and that `rulebook_read` has them all. Personal rules go in only where the owner's personal
 memory may.
+
+## In the direct main conversation
+
+Under the direct prompt profile (`docs/assistant/assistant.md` "Prompt profiles"), a rulebook whose
+`audience.inject_snapshot` is on, whose `audience.roles` name `main` and that has no `audience.project` goes into the
+main conversation's `<persona-context>` snapshot (`assistant/rulebooks/main_rulebooks.go`), rendered like a leader's.
+The ledger remains available even when the memory extension is unavailable.
+
+- **Who**: the main conversation on the owner's own computer. A guest's, outward-writing, side or space conversation,
+  a clean scheduled round and the standard profile do not get it.
+- **Which rules**: active general rules. A rule of another space, of a project or of another computer, or with a
+  sensitive category, stays out; `rulebook_read` still reads it.
+- **Size**: the whole section is at most 8192 bytes. Rules go in by priority across the rulebooks, so hard lines
+  (priority 90 or more) come first, and each rulebook also keeps to its `snapshot_max_bytes`. Unlike in a leader's
+  context, hard lines cannot go past the size. A line says how many rules were left out.
 
 ## A read-only copy on a computer
 

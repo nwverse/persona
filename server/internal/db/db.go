@@ -28,6 +28,12 @@ import (
 //go:embed migrations/hub/*.sql migrations/manager/*.sql
 var migrations embed.FS
 
+// controlledMigrations are the SQL files of the controlled steps. They stay out of migrations, which every start runs;
+// the table lists (tablesOfSet) read both.
+//
+//go:embed migrations/*/controlled/*.sql
+var controlledMigrations embed.FS
+
 // Sets says which migrations a database gets (and so which side's tables it has).
 type Sets uint8
 
@@ -49,23 +55,29 @@ var setDirs = []struct {
 }{{HubSet, "hub"}, {ManagerSet, "manager"}}
 
 type DB struct {
-	pool          *guardedPool // the pools and their guards (guardedpool.go)
-	sets          Sets
-	compatibility CompatibilityPolicy
-	stepCatalog   func(MigrationTrack) []ControlledMigration
-	todoStateOnce sync.Once
-	todoState     TodoStateMachine
-	// olderHub: the hub's database is shared with the default manager's settings table, which a hub build from before
-	// hub_settings reads (followOlderHub): the hub's keys are kept there too.
-	olderHub  atomic.Bool
-	olderMu   sync.Mutex // one syncOlderHub at a time
-	closeOnce sync.Once
-	closeDone chan struct{}
+	renewals        backgroundRenewals
+	hubSettings     hubSettingCache
+	managerSettings managerSettingCache
+	pool            *guardedPool // the pools and their guards (guardedpool.go)
+	sets            Sets
+	compatibility   CompatibilityPolicy
+	stepCatalog     func(MigrationTrack) []ControlledMigration
+	todoStateOnce   sync.Once
+	todoState       TodoStateMachine
+	closeOnce       sync.Once
+	closeDone       chan struct{}
 	// pids are the server processes of this pool's connections (OtherManagers tells them from another process's).
 	pids *pidSet
 	// writerLease, when set on a manager pool, fences all setting writes against the active epoch (writer_lease.go).
-	writerLease atomic.Pointer[ManagerWriterLease]
-	writerFence writerFenceState
+	writerLease      atomic.Pointer[ManagerWriterLease]
+	writerRenewed    atomic.Pointer[chan struct{}]
+	healthAuthority  healthAuthorityRuntime
+	healthSettings   healthSettingsGuard
+	writerFence      writerFenceState
+	probationOverlay settingsOverlay
+	// Throttled timestamps (unix nanos) for piggybacked bounded expiry cleanup on write paths.
+	spoolDedupePruneAt atomic.Int64
+	poolResPruneAt     atomic.Int64
 	// modelUsage batches concurrent finished calls into one upsert (model_usage_batcher.go).
 	modelUsageMu       sync.Mutex
 	modelUsagePending  []modelUsageQueueBatch
@@ -78,6 +90,9 @@ type DB struct {
 	reconcileDecisionDial reconcileDecisionDialFunc
 	// nowFn overrides Go's time.Now() for clock-skew tests (nil in production).
 	nowFn func() time.Time
+	// projectTodoNotesKey is the notes HMAC key of project-todo evidence (project_todo_admin.go); nil: none, and
+	// whatever needs a notes HMAC fails closed rather than falling back to a public digest.
+	projectTodoNotesKey atomic.Pointer[[]byte]
 }
 
 // QueryRow runs one ordinary read on the existing pool. It carries no manager-owned types.
@@ -166,8 +181,12 @@ func Open(ctx context.Context, url string, sets Sets, opts ...OpenOption) (*DB, 
 		pool.Close()
 		return nil, err
 	}
-	if sets == HubSet {
-		if err := d.followOlderHub(ctx); err != nil {
+	if sets&ManagerSet != 0 {
+		if err := d.repairDetachedHealthMigrationRuns(ctx); err != nil {
+			pool.Close()
+			return nil, err
+		}
+		if err := d.installTodoListSeqTriggers(WithAcquireWait(ctx, 0)); err != nil {
 			pool.Close()
 			return nil, err
 		}
@@ -175,7 +194,7 @@ func Open(ctx context.Context, url string, sets Sets, opts ...OpenOption) (*DB, 
 	return d, nil
 }
 
-// Attach connects the way Open does for sets, migrating nothing and taking up nothing (a tool that looks at a database
+// Attach connects the way Open does for sets, without running migrations (a tool that looks at a database
 // another build owns: assistant drop-shared-tables).
 func Attach(ctx context.Context, url string, sets Sets, opts ...OpenOption) (*DB, error) {
 	return attach(ctx, url, sets, opts)
@@ -191,7 +210,7 @@ func AttachReadOnly(ctx context.Context, raw string, sets Sets) (*DB, error) {
 	q := u.Query()
 	q.Set("default_transaction_read_only", "on")
 	u.RawQuery = q.Encode()
-	return attach(ctx, u.String(), sets, nil)
+	return attach(ctx, u.String(), sets, []OpenOption{WithMaxConns(1)})
 }
 
 func attach(ctx context.Context, url string, sets Sets, opts []OpenOption) (*DB, error) {
@@ -202,7 +221,17 @@ func attach(ctx context.Context, url string, sets Sets, opts []OpenOption) (*DB,
 	if err != nil {
 		return nil, err
 	}
-	return &DB{pool: pool, sets: sets, pids: pids, compatibility: cfg.compatibility, stepCatalog: cfg.stepCatalog}, nil
+	d := &DB{pool: pool, sets: sets, pids: pids, compatibility: cfg.compatibility, stepCatalog: cfg.stepCatalog}
+	attachManagerHealthSettings(d)
+	return d, nil
+}
+
+// attachManagerHealthSettings wires the Manager-only settings guard after attach. It is a separate constructor so
+// HubSet DB handles keep a nil guard and their static store boundary never follows Health authority SQL.
+func attachManagerHealthSettings(d *DB) {
+	if d.sets != HubSet {
+		d.healthSettings = healthSettingsGuardFunc(d.checkHealthSettingsTx)
+	}
 }
 
 // Check connects the way Open does and lets go again, migrating nothing: a new hub binary waiting to take over
@@ -293,7 +322,7 @@ func connect(ctx context.Context, url, app string) (*pgxpool.Pool, error) {
 
 // connectTracked is connect, keeping the server process id of each connection in pids while it is open (nil: none).
 func connectTracked(ctx context.Context, url, app string, pids *pidSet) (*pgxpool.Pool, error) {
-	return connectPool(ctx, url, app, PoolPrimary, 8, pids, nil, nil)
+	return connectPool(ctx, url, app, PoolPrimary, 1, pids, nil, nil)
 }
 
 // connectPool connects one pool of maxConns connections named app with role's suffix (an application_name the
@@ -316,9 +345,8 @@ func connectPool(ctx context.Context, url, app string, role PoolRole, maxConns i
 	}
 	applySessionTimeouts(cfg.ConnConfig.RuntimeParams, role, openCfg)
 	cfg.MaxConns = maxConns
-	if rp != nil {
-		cfg.ConnConfig.Tracer = releaseTracer{rp: rp}
-	}
+	cfg.MaxConnIdleTime = 5 * time.Minute
+	cfg.ConnConfig.Tracer = poolTracer{rp: rp}
 	cfg.AfterConnect = func(_ context.Context, c *pgx.Conn) error {
 		utcTimes(c.TypeMap())
 		if pids != nil {
@@ -470,6 +498,10 @@ func (d *DB) migrateFrom(ctx context.Context, fsys fs.FS) error {
 		explicitPolicy := d.compatibility.Track == track
 		if explicitPolicy {
 			policy = d.compatibility
+		} else if track == ManagerMigrationTrack() && healthAuthorityClaimed(candidate) {
+			// Health CLAIMED is the sole supported generation-3 Manager receipt here. Keep the published policy at
+			// 1..1 for unrelated cutovers; N-1 still rejects this database on rollback.
+			policy = HealthAuthorityCompatibility(policy)
 		}
 		result, err := candidate.ClassifyAt(policy, candidate.Generation(track))
 		if err != nil {
@@ -481,20 +513,20 @@ func (d *DB) migrateFrom(ctx context.Context, fsys fs.FS) error {
 		if !result.Writable && !initializeTrack {
 			return incompatibleMigration(policy, result)
 		}
-		if fresh && policy.Write.Min > BaselineGeneration {
-			steps := d.stepCatalog(track)
-			n := policy.Write.Min - BaselineGeneration
-			if n > int64(len(steps)) {
-				return fmt.Errorf("%w: bootstrap %s to generation %d: missing step from generation %d",
-					ErrMigrationPrerequisite, track, policy.Write.Min, BaselineGeneration+len(steps))
+		if track == ManagerMigrationTrack() {
+			if err := candidate.RequireKnownManagerLayout(d.stepCatalog(track)); err != nil {
+				return err
 			}
-			if err := validateMigrationSteps(track, steps[:n]); err != nil {
-				return fmt.Errorf("%w: bootstrap %s: %v", ErrMigrationPrerequisite, track, err)
+		}
+		if fresh && policy.Write.Min > BaselineGeneration {
+			steps, err := stepsToGeneration(track, d.stepCatalog(track), policy.Write.Min)
+			if err != nil {
+				return fmt.Errorf("%w: bootstrap %s to generation %d: %v", ErrMigrationPrerequisite, track, policy.Write.Min, err)
 			}
 			if bootstrapSteps == nil {
 				bootstrapSteps = make(map[string][]ControlledMigration)
 			}
-			bootstrapSteps[part] = steps[:n]
+			bootstrapSteps[part] = steps
 		}
 	}
 	// Publish a high-generation layout and its receipts atomically. If startup is interrupted,
@@ -533,6 +565,26 @@ func (d *DB) migrateFrom(ctx context.Context, fsys fs.FS) error {
 		return bootstrapTx.Commit(ctx)
 	}
 	return nil
+}
+
+// stepsToGeneration is the catalog prefix that takes an empty database to target. A joining step counts once.
+func stepsToGeneration(track MigrationTrack, catalog []ControlledMigration, target int64) ([]ControlledMigration, error) {
+	reached := int64(BaselineGeneration)
+	n := 0
+	for ; n < len(catalog) && reached < target; n++ {
+		reached = catalog[n].TargetGeneration()
+	}
+	steps := catalog[:n]
+	if err := validateMigrationSteps(track, steps); err != nil {
+		return nil, err
+	}
+	if reached < target {
+		return nil, fmt.Errorf("missing step from generation %d", reached)
+	}
+	if reached > target {
+		return nil, fmt.Errorf("%s ends at generation %d", steps[n-1].ID, reached)
+	}
+	return steps, nil
 }
 
 type migrationConn interface {
@@ -671,8 +723,11 @@ func migrateSet(ctx context.Context, conn migrationConn, layout migrationLayout,
 }
 
 // applyMigration records a migration in the same transaction as its changes and assertions.
+// SET CONSTRAINTS ALL IMMEDIATE fires any deferred constraint triggers (such as todo_list_seq_*
+// installed on existing tables at startup) at statement end so a later ALTER TABLE in the same
+// migration cannot fail with SQLSTATE 55006 (pending trigger events).
 func applyMigration(ctx context.Context, tx pgx.Tx, relation, part string, f migrationFile, change func() error) error {
-	if _, err := tx.Exec(ctx, `SET LOCAL statement_timeout = '0'; SET LOCAL lock_timeout = '0'; SET LOCAL idle_in_transaction_session_timeout = '0'`); err != nil {
+	if _, err := tx.Exec(ctx, `SET LOCAL statement_timeout = '0'; SET LOCAL lock_timeout = '0'; SET LOCAL idle_in_transaction_session_timeout = '0'; SET CONSTRAINTS ALL IMMEDIATE`); err != nil {
 		return err
 	}
 	if err := change(); err != nil {
@@ -754,6 +809,8 @@ func renumberMigration(ctx context.Context, conn migrationConn, relation, from, 
 
 // TruncateForTest clears business tables in a test database and preserves its migration ledger.
 func (d *DB) TruncateForTest(ctx context.Context) error {
+	defer d.hubSettings.invalidate()
+	defer d.managerSettings.invalidate()
 	tables, err := d.tablesToTruncateForTest(ctx, false)
 	if err != nil {
 		return fmt.Errorf("discover test tables: %w", err)
@@ -808,6 +865,34 @@ func (d *DB) truncateNonEmpty(ctx context.Context, tables []string) error {
 	if len(names) == 0 {
 		return nil
 	}
-	_, err := d.pool.Exec(ctx, `TRUNCATE `+strings.Join(names, ", ")+` CASCADE`)
-	return err
+	// This helper exists only for tests. Temporarily disable the Health TRUNCATE guards in one transaction; any error
+	// rolls the ALTERs back. Production SQL never takes this path.
+	const disableHealthTruncateGuards = `DO $$
+DECLARE t record;
+BEGIN
+	FOR t IN SELECT c.oid AS relid, g.tgname FROM pg_trigger g
+		JOIN pg_class c ON c.oid = g.tgrelid JOIN pg_namespace n ON n.oid = c.relnamespace
+		WHERE n.nspname = current_schema() AND NOT g.tgisinternal
+		  AND (g.tgname = 'health_authority_no_truncate' OR g.tgname LIKE 'health_authority_%_truncate_guard'
+			OR g.tgname LIKE 'health_%_authority_truncate_guard')
+	LOOP
+		EXECUTE format('ALTER TABLE %s DISABLE TRIGGER %I', t.relid::regclass, t.tgname);
+	END LOOP;
+END $$`
+	statements := []string{disableHealthTruncateGuards, `TRUNCATE ` + strings.Join(names, ", ") + ` CASCADE`,
+		strings.Replace(disableHealthTruncateGuards, "DISABLE TRIGGER", "ENABLE TRIGGER", 1)}
+	for _, name := range names {
+		if strings.HasSuffix(name, ".health_authority") || strings.HasSuffix(name, ".todo_list_seq") {
+			// A migration seeds these singleton rows: put back the state of a new database.
+			statements = append(statements, `INSERT INTO `+name+` DEFAULT VALUES`)
+		}
+	}
+	return pgx.BeginFunc(ctx, d.pool, func(tx pgx.Tx) error {
+		for _, statement := range statements {
+			if _, err := tx.Exec(ctx, statement); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }

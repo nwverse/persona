@@ -8,8 +8,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/agentexec/codex/codexdaemon"
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
@@ -26,17 +26,10 @@ import (
 // Background join throttling and retry backoff (#13578): cap concurrent joins per app-server so an app-server restart
 // with hundreds of resumable panes never stampedes the daemon, and space retries with capped exponential backoff + jitter.
 var (
-	codexJoinConcurrency = codexdaemon.JoinConcurrency
-	codexJoinRetry       = 30 * time.Second
-	codexJoinRetryMax    = 5 * time.Minute
-	codexJoinJitter      = defaultCodexJoinJitter
+	codexJoinRetry    = 30 * time.Second
+	codexJoinRetryMax = 5 * time.Minute
+	codexJoinJitter   = codexdaemon.DefaultJitter
 )
-
-func defaultCodexJoinJitter(base time.Duration) time.Duration { return codexdaemon.DefaultJitter(base) }
-
-func codexJoinBackoff(fails int) time.Duration {
-	return codexdaemon.Backoff(fails, codexJoinRetry, codexJoinRetryMax, codexJoinJitter)
-}
 
 // Routes of a live Codex pane (proto.Session.CodexRoute).
 const (
@@ -59,15 +52,13 @@ func (n *Node) joinCodexPanes(ctx context.Context) {
 	if n == nil || ctx.Err() != nil || n.codices == nil {
 		return
 	}
-	n.mu.Lock()
 	var ids []string
-	for id, a := range n.agents {
+	for id, a := range n.panes.View().Agents() {
 		// A botmux pane alone does not trigger a join because botmux delivers its own messages.
 		if a.Agent == "codex" && a.PaneID != "" && host.ParsePane(a.PaneID).Kind != host.Botmux {
 			ids = append(ids, id)
 		}
 	}
-	n.mu.Unlock()
 	n.codices.mu.Lock()
 	remotes := slices.Collect(maps.Values(n.codices.remotes))
 	n.codices.mu.Unlock()
@@ -102,13 +93,7 @@ func (c *codexCards) joinDue(id string) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	s := c.joins[id]
-	if s.busy {
-		return false
-	}
-	if !s.nextAt.IsZero() {
-		return !time.Now().Before(s.nextAt)
-	}
-	return s.failedAt.IsZero() || time.Since(s.failedAt) >= codexJoinRetry
+	return codexdaemon.JoinDue(s.busy, s.nextAt, s.failedAt, time.Now(), codexJoinRetry)
 }
 
 func (c *codexCards) startJoin(id string) bool {
@@ -118,14 +103,8 @@ func (c *codexCards) startJoin(id string) bool {
 		c.joins = map[string]codexJoinState{}
 	}
 	s := c.joins[id]
-	if s.busy {
-		return false
-	}
 	now := time.Now()
-	if !s.nextAt.IsZero() && now.Before(s.nextAt) {
-		return false
-	}
-	if s.nextAt.IsZero() && !s.failedAt.IsZero() && now.Sub(s.failedAt) < codexJoinRetry {
+	if !codexdaemon.JoinDue(s.busy, s.nextAt, s.failedAt, now, codexJoinRetry) {
 		return false
 	}
 	s.busy = true
@@ -145,7 +124,7 @@ func (c *codexCards) endJoin(id string, err error) {
 	}
 	now := time.Now()
 	fails := c.joins[id].fails + 1
-	wait := codexJoinBackoff(fails)
+	wait := codexdaemon.Backoff(fails, codexJoinRetry, codexJoinRetryMax, codexJoinJitter)
 	c.joins[id] = codexJoinState{
 		fails:    fails,
 		failedAt: now,

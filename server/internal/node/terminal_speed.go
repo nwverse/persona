@@ -8,16 +8,13 @@ import (
 	"slices"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/agentexec/termhost"
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost"
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
-
-func claudeFastModel(model, version string, env procEnv) bool {
-	return termhost.FastModel(model, version, env.FastUnavailable, env.Vertex)
-}
 
 func (n *Node) terminalSpeedPane(id, pane string) bool {
 	if pane == "" || host.ParsePane(pane).Kind == host.Botmux || n.codexBlocked(id) || len(n.alsoOpenIn(id)) != 0 {
@@ -29,7 +26,7 @@ func (n *Node) terminalSpeedPane(id, pane string) bool {
 
 func (n *Node) claudeTerminalSpeedChoices(id string, m quickMeta) []proto.ServiceTier {
 	env, _ := n.sessionEnv(id)
-	if m.surface != transcript.SurfaceDesktop && claudeFastModel(n.shownModel(id, m.model), m.version, env) {
+	if m.surface != transcript.SurfaceDesktop && termhost.FastModel(n.shownModel(id, m.model), m.version, env.FastUnavailable, env.Vertex) {
 		return []proto.ServiceTier{{ID: "default", Name: "Standard"}, {ID: "priority", Name: "Fast"}}
 	}
 	return nil
@@ -63,9 +60,7 @@ func terminalSpeedUnconfirmed() error {
 
 func (n *Node) setTerminalSpeed(ctx context.Context, id, tier string) error {
 	a, live := n.agent(id)
-	n.mu.Lock()
-	parked := n.onAgentsList[id]
-	n.mu.Unlock()
+	parked := n.panes.View().OnAgentsList(id)
 	if parked || !live || n.isAssistantSession(id) || a.AgentStatus == proto.StatusOffline || a.AgentStatus == proto.StatusInterrupted {
 		return speedUnsupported()
 	}
@@ -143,5 +138,5 @@ func (d claudeSpeedDeps) Uncertain(err error) error               { return uncer
 func (d claudeSpeedDeps) Typed(pane, cmd string)                  { d.n.execution().Input().Typed(pane, cmd) }
 func (d claudeSpeedDeps) RefreshMeta(path string, st os.FileInfo) { d.n.metaNow(path, st) }
 func (d claudeSpeedDeps) NotifySessionsSoon()                     { d.n.notifySessionsSoon() }
-func (d claudeSpeedDeps) WaitTimeout() time.Duration              { return codexEffortTimeout }
+func (d claudeSpeedDeps) WaitTimeout() time.Duration              { return nodeassistant.CodexEffortTimeout }
 func (d claudeSpeedDeps) PollInterval() time.Duration             { return modelLook }

@@ -13,6 +13,8 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
+	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
+	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -76,7 +78,7 @@ func TestAcceptanceRejectsPersistedDeliveryChangesDuringVerification(t *testing.
 			s, todo, forge := linkRoleTask(t)
 			st := s.store().(*repositorystore.Store)
 			s.setTaskStage(ctx, todo.ID, "review", ownDeliveryPR)
-			brief, ok := s.committedBriefOfTodo(todo.ID)
+			brief, ok := s.tbriefs.CommittedOfTodo(s, todo.ID)
 			if !ok {
 				t.Fatal("the task has no saved brief")
 			}
@@ -85,15 +87,15 @@ func TestAcceptanceRejectsPersistedDeliveryChangesDuringVerification(t *testing.
 			s.deploy.forge = scopeChangeForge{forge, func() {
 				var err error
 				if strings.HasPrefix(change, "floor") {
-					err = st.PutSetting(ctx, settingsKey, Settings{DeliveryGate: new(deliveryGateLive)})
+					err = st.PutSetting(ctx, settingsKey, liveDelivery())
 					changed = err == nil
 				} else if change == "legacy stage" {
-					err = st.PutSetting(ctx, reportStagesKey, map[string]todoStage{todo.ID: {PR: foreignPR, PRs: []string{ownDeliveryPR}}})
+					err = st.PutSetting(ctx, stages.Key, map[string]stages.TodoStage{todo.ID: {PR: foreignPR, PRs: []string{ownDeliveryPR}}})
 					changed = err == nil
 				} else {
 					at := time.Now().UTC()
-					log := append(brief.Log, BriefEvent{Kind: briefEventScope, At: at, taskContract: taskContract{CompletionMode: assistantwire.CompletionModeVerified}})
-					raw, _ := json.Marshal(briefState{Log: log})
+					log := append(brief.Log, briefs.BriefEvent{Kind: briefs.EventScope, At: at, TaskContract: briefs.TaskContract{CompletionMode: assistantwire.CompletionModeVerified}})
+					raw, _ := json.Marshal(briefs.BriefState{Log: log})
 					changed, err = st.PutTaskBriefState(ctx, brief.ID, raw, at)
 				}
 				if err != nil {
@@ -105,9 +107,9 @@ func TestAcceptanceRejectsPersistedDeliveryChangesDuringVerification(t *testing.
 			}
 			if change == "legacy stage" {
 				// The review's delivery evidence is not kept over the stage book the closure checks (#18538).
-				var stages map[string]todoStage
-				if _, err := st.Setting(ctx, reportStagesKey, &stages); err != nil || stages[todo.ID].PR != foreignPR {
-					t.Fatalf("the review wrote over the changed legacy stage: %+v, %v", stages[todo.ID], err)
+				var saved map[string]stages.TodoStage
+				if _, err := st.Setting(ctx, stages.Key, &saved); err != nil || saved[todo.ID].PR != foreignPR {
+					t.Fatalf("the review wrote over the changed legacy stage: %+v, %v", saved[todo.ID], err)
 				}
 			}
 			if row, err := st.GetTodo(ctx, todo.ID); err != nil || row.DoneAt != nil {
@@ -221,7 +223,7 @@ func TestDeliveryRolePRStillBlocksAcceptance(t *testing.T) {
 }
 
 func TestBoundDeliveryRoleSurvivesDifferentForgeAuthor(t *testing.T) {
-	s, todo, forge := linkRoleTask(t)
+	s, todo, _ := linkRoleTask(t)
 	ctx := context.Background()
 	if _, err := s.importReportedLinksWithRoles(ctx, todo.ID, []string{foreignPR}, "pull_request", nil,
 		map[string]string{foreignPR: repository.LinkRoleDelivery}, nil); err != nil {
@@ -231,7 +233,6 @@ func TestBoundDeliveryRoleSurvivesDifferentForgeAuthor(t *testing.T) {
 	if got := todoNow(s, todo.ID).PRURL; got != foreignPR {
 		t.Fatalf("stage PR = %q, want foreign PR %q", got, foreignPR)
 	}
-	forge.ownedPRs = map[string]bool{"o/r#6206": false} // known, opened by another author
 	if _, err := acceptReview(s, todo.ID, nil); err == nil || !strings.Contains(err.Error(), "not merged yet") {
 		t.Fatalf("bound delivery PR should block acceptance before merge: %v", err)
 	}
@@ -291,7 +292,7 @@ func TestForgetReportedPRLinksKeepsBindingInStageHistory(t *testing.T) {
 	}}}
 	s, _ := newQuietServiceOn(t, st)
 	// A binding can be saved after acceptance started checking a stage mirror.
-	if err := s.forgetReportedPRLinks(t.Context(), id, todoStage{PR: foreignPR, PRs: []string{ownDeliveryPR}}); err == nil {
+	if err := s.forgetReportedPRLinks(t.Context(), id, stages.TodoStage{PR: foreignPR, PRs: []string{ownDeliveryPR}}); err == nil {
 		t.Fatal("non-PR cleanup deleted a delivery binding in stage history")
 	}
 	if roles := linkRoles(t, s, id); len(roles) != 2 || roles[ownDeliveryPR] != repository.LinkRoleDelivery {
@@ -324,7 +325,6 @@ func TestBoundMultiRepoDeliveryPrecedesSinglePRRecovery(t *testing.T) {
 	s.hub.(*fakeHub).setItems(proto.Item{Role: "assistant", Kind: proto.KindText, Text: "<closeout status=\"done\" merged=\"yes\" deployed=\"n/a\">\n" +
 		"artifact: pr " + ownDeliveryPR + "\nartifact: pr " + secondPR + "\n</closeout>"})
 	s.deploy.forge = multiRepoDeliveryForge{forge}
-	forge.ownedPRs = map[string]bool{"o/r#21": false, "o/client#32": false}
 	if _, err := acceptReview(s, todo.ID, nil); err == nil || !strings.Contains(err.Error(), secondPR) {
 		t.Fatalf("unmerged PR in the second repository should block acceptance: %v", err)
 	}
@@ -346,12 +346,11 @@ func TestBoundMultiRepoDeliveryPrecedesSinglePRRecovery(t *testing.T) {
 
 // A previously verified delivery remains required when the forge cannot confirm its owner again.
 func TestUnknownOwnershipKeepsDeliveryGate(t *testing.T) {
-	s, todo, forge := linkRoleTask(t)
+	s, todo, _ := linkRoleTask(t)
 	ctx := context.Background()
 	if err := s.importTodoRepositoryLinks(ctx, todo.ID, []string{foreignPR}, repositorystore.VerifiedReportSource); err != nil {
 		t.Fatal(err)
 	}
-	forge.ownedPRs = map[string]bool{} // no key: unknown ownership
 	if _, err := acceptReview(s, todo.ID, nil); err == nil ||
 		!strings.Contains(err.Error(), "not merged yet") {
 		t.Fatalf("unknown-ownership PR lost the delivery gate: %v", err)
@@ -379,8 +378,8 @@ type releaseStateForge struct {
 	states map[string]string
 }
 
-func (f releaseStateForge) PRStatus(_ context.Context, repo string, number int) (TodoPRStatus, error) {
-	return TodoPRStatus{State: f.states[repo+"#"+strconv.Itoa(number)]}, nil
+func (f releaseStateForge) PRStatus(_ context.Context, repo string, number int) (stages.TodoPRStatus, error) {
+	return stages.TodoPRStatus{State: f.states[repo+"#"+strconv.Itoa(number)]}, nil
 }
 
 func (f releaseStateForge) PRMerge(_ context.Context, repo string, number int) (bool, string, error) {
@@ -464,4 +463,9 @@ func TestAdvanceTaskReplyClassifiesReferenceProse(t *testing.T) {
 	if got := todoNow(s, todo.ID).PRURL; got != ownDeliveryPR {
 		t.Fatalf("legacy delivery PR = %q, want %q", got, ownDeliveryPR)
 	}
+}
+
+func liveDelivery() (v Settings) {
+	v.Delivery.SetGate(deliveryGateLive)
+	return v
 }

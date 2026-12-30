@@ -12,8 +12,10 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/hub/machineid"
+	"github.com/nwverse/persona/server/internal/hub/machinecards"
+	"github.com/nwverse/persona/server/internal/hub/pushburst"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // Adding a computer (docs/assistant/onboarding.md 4.2 "Your computers ↔ hub", 5.3). The admin page adds one (admin_machines.go), and so
@@ -64,13 +66,13 @@ func writeAddMachineErr(w http.ResponseWriter, err error) {
 // moves into the carrier's own list when that one reports). by is who added it, for the log. A machine with its id
 // already there is 409 exists; for a new id, the Persona Link left under it is revoked first (revokeComputer).
 func (h *Hub) addMachine(mc *MachineConfig, by string) error {
+	if h.isMachineRevoked(wireids.MachineID(mc.ID), "") {
+		return refuseAdd(http.StatusForbidden, "machine_revoked", errors.New("machine is revoked"))
+	}
 	h.devices.moving.Lock()
 	defer h.devices.moving.Unlock()
 	if h.cfgEntry(mc.ID) == nil {
-		h.devices.mu.Lock()
-		owner := h.devices.assign[mc.ID]
-		h.devices.mu.Unlock()
-		if owner != "" {
+		if owner := h.devices.owners.Reservation(mc.ID); owner != "" {
 			return refuseAdd(http.StatusConflict, "ownership_reserved", errors.New("machine ID has a pending manager ownership reservation; retry dedicated local creation or choose another ID"))
 		}
 	}
@@ -104,10 +106,7 @@ func (h *Hub) addMachineMoving(mc *MachineConfig, by string) error {
 			return err
 		}
 	}
-	d := &h.devices
-	d.mu.Lock()
-	target := cmp.Or(d.assign[mc.ID], h.devicesOwner()) // a dedicated machine's reserved owner (machines_owned_local.go)
-	d.mu.Unlock()
+	target := cmp.Or(h.devices.owners.Reservation(mc.ID), h.devicesOwner()) // a dedicated machine's reserved owner (machines_owned_local.go)
 	if !exists && h.keepsList(target) {
 		entry, err := marshalNoEscape(*mc)
 		if err != nil {
@@ -271,6 +270,9 @@ func (h *Hub) computerFor(ctx context.Context, machine string, add *machineAddRe
 // extension requests cannot inspect, re-issue, reuse, or overwrite entries owned by another manager.
 func (h *Hub) computerForScoped(ctx context.Context, machine string, add *machineAddRequest, fromDevice bool, actor, ownerScope string) (id string, added bool, err error) {
 	if add == nil {
+		if h.isMachineRevoked(wireids.MachineID(machine), "") {
+			return "", false, refuseAdd(http.StatusForbidden, "machine_revoked", errors.New("machine is revoked"))
+		}
 		mc := h.knownEntry(machine)
 		if mc != nil && ownerScope != "" && h.entryOwner(machine) != ownerScope {
 			return "", false, refuseAdd(http.StatusForbidden, codeOtherManager, errOtherManager)
@@ -312,6 +314,9 @@ func (h *Hub) computerForScoped(ctx context.Context, machine string, add *machin
 	// reuse is the code for a computer there is already: a device's revokes what an earlier code of it gave. Asked
 	// for another manager's, it moves there first.
 	reuse := func(id string) (string, bool, error) {
+		if h.isMachineRevoked(wireids.MachineID(id), "") {
+			return "", false, refuseAdd(http.StatusForbidden, "machine_revoked", errors.New("machine is revoked"))
+		}
 		if ownerScope != "" && h.entryOwner(id) != ownerScope {
 			return "", false, refuseAdd(http.StatusForbidden, codeOtherManager, errOtherManager)
 		}
@@ -328,6 +333,9 @@ func (h *Hub) computerForScoped(ctx context.Context, machine string, add *machin
 		return id, false, nil
 	}
 	if id = strings.TrimSpace(add.ID); id != "" {
+		if h.isMachineRevoked(wireids.MachineID(id), "") {
+			return "", false, refuseAdd(http.StatusForbidden, "machine_revoked", errors.New("machine is revoked"))
+		}
 		if !adminMachineID.MatchString(id) {
 			return "", false, refuseAdd(http.StatusBadRequest, "invalid_id", i18n.Err("hub-admin_machines.invalid_id"))
 		}
@@ -346,7 +354,7 @@ func (h *Hub) computerForScoped(ctx context.Context, machine string, add *machin
 		if name == "" {
 			return "", false, refuseAdd(http.StatusBadRequest, "invalid_name", i18n.Err("hub-pairing.name_required"))
 		}
-		base := machineid.Slug(name, osName)
+		base := machinecards.Slug(name, osName)
 		for n := 1; ; n++ {
 			id = base
 			if n > 1 {
@@ -362,6 +370,9 @@ func (h *Hub) computerForScoped(ctx context.Context, machine string, add *machin
 				break
 			}
 		}
+	}
+	if h.isMachineRevoked(wireids.MachineID(id), "") {
+		return "", false, refuseAdd(http.StatusForbidden, "machine_revoked", errors.New("machine is revoked"))
 	}
 	mc := MachineConfig{ID: id, Name: name, Kind: kindLink, Icon: add.Icon}
 	if !fromDevice {
@@ -463,52 +474,8 @@ func (h *Hub) notifyComputerCode(by principal, machine string) {
 		if device == "" { // never the credential id: ids only go in `pair`
 			device = i18n.T(l, "hub-pairing.some_device")
 		}
-		return computerCodePayload(l, device, name, by.ID, machine)
+		return pushburst.ComputerCodePayload(l, device, name, by.ID, machine)
 	}, "", "alert", "10", func(d Device) bool { return d.Credential != by.ID && d.CredentialID != by.ID }, nil)
-}
-
-// Pairing receipts (docs/protocol/protocol.md "Computer pairing codes"): aps.category picks the notification's buttons
-// ("Not you? Revoke", "My computer" / "Not mine"), and the ids those buttons act on are only in `pair`, never in the alert text.
-const (
-	pairCategoryReceipt = "pair_receipt"
-	pairCategoryJoining = "computer_joining"
-)
-
-// computerCodePayload is the receipt for a code a device made for a computer: device_id is the issuing device's
-// credential id (DELETE /api/v1/auth/tokens/{id}), machine the computer's id (POST /api/v1/machines/{id}/reject).
-func computerCodePayload(l i18n.Lang, device, name, credential, machine string) map[string]any {
-	return map[string]any{
-		"aps": map[string]any{
-			"alert":    map[string]any{"title": "Persona", "body": i18n.T(l, "hub-pairing.computer_code", i18n.Args{"device": device, "name": name})},
-			"sound":    "default",
-			"category": pairCategoryReceipt,
-		},
-		"pair": map[string]any{"kind": "computer_code", "device_id": credential, "machine": machine},
-	}
-}
-
-// computerJoiningPayload asks whether a pending computer that just traded its code is the user's (confirm / reject).
-func computerJoiningPayload(l i18n.Lang, name, machine string) map[string]any {
-	return map[string]any{
-		"aps": map[string]any{
-			"alert":    map[string]any{"title": "Persona", "body": i18n.T(l, "hub-pairing.computer_joining", i18n.Args{"name": name})},
-			"sound":    "default",
-			"category": pairCategoryJoining,
-		},
-		"pair": map[string]any{"kind": "computer_joining", "machine": machine},
-	}
-}
-
-// devicePairedPayload is the receipt for a new credential: device_id is its id, the one to revoke.
-func devicePairedPayload(l i18n.Lang, name, credential string) map[string]any {
-	return map[string]any{
-		"aps": map[string]any{
-			"alert":    map[string]any{"title": "Persona", "body": i18n.T(l, "hub-pairing.new_device", i18n.Args{"name": name})},
-			"sound":    "default",
-			"category": pairCategoryReceipt,
-		},
-		"pair": map[string]any{"kind": "device", "device_id": credential},
-	}
 }
 
 // notifyComputerJoining tells the devices a pending computer's Persona Link just traded its code: it is the one to
@@ -523,6 +490,6 @@ func (h *Hub) notifyComputerJoining(machine string) {
 		return
 	}
 	h.push.sendLocalized(func(l i18n.Lang) map[string]any {
-		return computerJoiningPayload(l, name, machine)
+		return pushburst.ComputerJoiningPayload(l, name, machine)
 	}, "", nil)
 }

@@ -90,6 +90,8 @@ class AppleOfflineProjectTests(unittest.TestCase):
         self.assertIn({'target': 'PersonaWidgets'}, dependencies)
         self.assertIn({'target': 'PersonaNotify'}, dependencies)
         self.assertIn({'package': 'PersonaTerminalVT'}, dependencies)
+        for target in ('Persona', 'PersonaTests', 'PersonaWidgets'):
+            self.assertIn({'package': 'PersonaClientInfo'}, self.result['targets'][target]['dependencies'])
         self.assertEqual(set(self.result['targets']), {
             'Persona', 'PersonaTests', 'PersonaWidgets', 'PersonaNotify',
         })
@@ -99,6 +101,14 @@ class AppleOfflineProjectTests(unittest.TestCase):
         for name in ('PersonaWatch', 'PersonaWatchWidgets', 'PersonaShare', 'PersonaUITests'):
             self.assertNotIn(name, self.result['targets'])
             self.assertNotIn(name, dependencies)
+
+    def test_app_core_is_linked_only_by_the_hosts_and_hosted_tests(self):
+        for project, expected in ((self.base, {'Persona', 'PersonaVision', 'PersonaTests'}),
+                                  (self.result, {'Persona', 'PersonaTests'})):
+            self.assertEqual(project['packages']['PersonaAppCore'], {'path': 'Packages/PersonaAppCore'})
+            linked = {name for name, target in project['targets'].items()
+                      if any(d.get('package') == 'PersonaAppCore' for d in target.get('dependencies', []))}
+            self.assertEqual(linked, expected)
 
     def test_test_host_and_loader_are_canonical(self):
         tests = self.result['targets']['PersonaTests']

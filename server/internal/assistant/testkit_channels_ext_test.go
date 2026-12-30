@@ -1,6 +1,7 @@
 package assistant
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -15,9 +16,15 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/channelpace"
 	"github.com/nwverse/persona/server/internal/assistant/channelroute"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
+	channelbook "github.com/nwverse/persona/server/internal/assistant/conversation/channels"
+	directionowner "github.com/nwverse/persona/server/internal/assistant/conversation/direction"
+	"github.com/nwverse/persona/server/internal/assistant/infoaccess"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
+	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/channel"
@@ -29,7 +36,7 @@ import (
 )
 
 func (s *Service) claimChannelMessage(id, msg string) (bool, error) {
-	admission, err := s.admitChannelMessage(context.Background(), id, channel.Message{ID: msg}, "")
+	admission, err := s.channels().Admit(context.Background(), id, channel.Message{ID: msg}, "")
 	return admission != nil, err
 }
 
@@ -54,7 +61,7 @@ func receiveDBAdmission(t *testing.T, service *Service, m channel.Message) {
 	}
 }
 
-func channelReceipt(t *testing.T, store channelAdmissionStore, seq int64) db.ChannelAdmission {
+func channelReceipt(t *testing.T, store channelbook.AdmissionStore, seq int64) db.ChannelAdmission {
 	t.Helper()
 	row, err := store.ChannelAdmission(t.Context(), seq)
 	if err != nil {
@@ -89,25 +96,15 @@ func endedRunHub(t *testing.T) (*Service, *pagedHub, *[]map[string]any, *channel
 		{ID: "r3", Seq: 3, Role: "user", Kind: proto.KindToolResult, ToolUseID: "tu1", Text: "ok"},
 	}}
 	sent := exampleChannelSink(f, 2000)
-	s := withSettings(t, f, New(Options{Hub: h, Store: func() Store { return &memStore{} }, Logf: testLogf(t)}))
+	st := &memStore{}
+	s := withSettings(t, f, New(Options{Hub: h, Store: func() Store { return st }, Logf: testLogf(t)}))
 	now := time.Date(2026, 11, 6, 10, 0, 0, 0, time.UTC)
-	s.chans.now = func() time.Time { return now }
+	driveChannels(s, func() time.Time { return now })
 	f.setSessions("server", proto.Session{SessionID: "s1", MachineID: "server", Assistant: true})
 	r := &channel.Run{ID: "examplechat_m9", Channel: "examplechat", MachineID: "server", SessionID: "s1", ReplyTo: "m9",
 		MsgIDs: []string{"examplechat-m9"}, Started: now.Add(-time.Minute), Seen: true}
-	liveRun(s, r, &chanLive{})
+	s.channels().Start(r, nil)
 	return s, h, sent, r, func(d time.Duration) { now = now.Add(d) }
-}
-
-// liveRun keeps r among the channels' runs with prog as its live state, as a watched run has.
-func liveRun(s *Service, r *channel.Run, prog *chanLive) *chanLive {
-	prog.mu, prog.checking, prog.done = newChanMutex(), newChanMutex(), make(chan struct{})
-	s.chans.mu.Lock()
-	defer s.chans.mu.Unlock()
-	s.loadChannelStateLocked(context.Background())
-	s.chans.st.Runs = append(s.chans.st.Runs, r)
-	s.chans.live = map[string]*chanLive{r.ID: prog}
-	return prog
 }
 
 func sentText(sent []map[string]any) string {
@@ -192,26 +189,24 @@ func newTextAskServiceWithResolve(t *testing.T, resolve appAnswer, ixs ...proto.
 	f.sessions["server"] = []proto.Session{{SessionID: "m1", MachineID: "server"}}
 	f.mu.Unlock()
 	s := newTestService(t, f)
-	ctx := context.Background()
 	now := time.Now()
-	s.chans.mu.Lock()
-	s.loadChannelStateLocked(ctx)
+	var asks []*channel.Ask
 	for _, ix := range ixs {
-		s.chans.st.Asks = append(s.chans.st.Asks, channel.NewAsk("examplechat", ix, now))
+		asks = append(asks, channel.NewAsk("examplechat", ix, now))
 	}
-	s.saveChannelStateLocked()
-	s.chans.mu.Unlock()
+	keepAsks(t, s, asks...)
 	return s, f, &notes, &resolves
 }
 
 // askInState is the channel's pending ask with id ixID as stored now (nil when it was deleted).
 func askInState(s *Service, ixID string) *channel.Ask {
-	s.chans.mu.Lock()
-	defer s.chans.mu.Unlock()
-	for _, a := range s.chans.st.Asks {
+	var st struct {
+		Asks []*channel.Ask `json:"asks"`
+	}
+	_, _ = s.store().Setting(context.Background(), channelbook.StateKey, &st)
+	for _, a := range st.Asks {
 		if a.ID == ixID {
-			cp := *a
-			return &cp
+			return a
 		}
 	}
 	return nil
@@ -293,16 +288,20 @@ func channelPushService(t *testing.T, main bool) (*Service, *fakeHub) {
 	f.answerApp(AppChannels, ChannelsSend, func(json.RawMessage) (any, error) { return map[string]any{}, nil })
 	f.answerApp(AppFeishu, FeishuStatusGet, func(json.RawMessage) (any, error) { return FeishuStatus{}, nil })
 	s := newTestService(t, f)
-	s.chans.mu.Lock()
-	s.loadChannelsLocked(context.Background())
 	for _, id := range []string{"examplechat", "otherchat"} {
-		s.channelPrefLocked(id).Features = map[string]bool{channel.FeaturePushes: true, channel.FeatureSync: true}
+		setChannelFeatures(t, s, id, map[string]bool{channel.FeaturePushes: true, channel.FeatureSync: true})
 	}
-	s.chans.mu.Unlock()
 	if !main {
 		setTasks(s, schedule.Task{ID: "task1", Title: "Status report", RunMachineID: "server", RunSessionID: "s1"})
 	}
 	return s, f
+}
+
+func setChannelFeatures(t *testing.T, s *Service, id string, on map[string]bool) {
+	t.Helper()
+	if err := s.channels().Update(t.Context(), channel.View{ID: id}, channelbook.NewChange(nil, on)); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func enableChannelPushFeishu(f *fakeHub) {
@@ -313,16 +312,6 @@ func enableChannelPushFeishu(f *fakeHub) {
 	f.answerApp(AppFeishu, FeishuPost, func(json.RawMessage) (any, error) {
 		return map[string]any{"message_id": "om_push"}, nil
 	})
-}
-
-func assertChannelUpdateStatus(t *testing.T, rec *httptest.ResponseRecorder, status int, code string) {
-	t.Helper()
-	var out struct {
-		Code string `json:"code"`
-	}
-	if err := json.Unmarshal(rec.Body.Bytes(), &out); rec.Code != status || err != nil || out.Code != code {
-		t.Fatalf("PUT = %d %s (decode: %v), want %d %s", rec.Code, rec.Body, err, status, code)
-	}
 }
 
 func channelUpdateDetail(t *testing.T, rec *httptest.ResponseRecorder) channel.Detail {
@@ -342,8 +331,10 @@ func queuedRunHub(t *testing.T, status string) (*Service, *[]map[string]any, *ch
 		{ID: "u1", Seq: 1, Role: "user", Kind: proto.KindText, Text: "上一轮的问题"},
 		{ID: "a2", Seq: 2, Role: "assistant", Kind: proto.KindText, Text: "上一轮的收尾话"},
 	}
+	now := s.channels().Now()
 	r.MsgIDs, r.Probe = []string{"wechat-9"}, "全新的排队问题"
-	r.Started = s.chans.now().Add(-channel.QueuedMost - time.Minute)
+	r.Started = now.Add(-channel.QueuedMost - time.Minute)
+	keepRuns(s, func() time.Time { return now }, r)
 	h.Hub.(*fakeHub).setSessions("server", proto.Session{SessionID: "s1", MachineID: "server", Status: status})
 	return s, sent, r
 }
@@ -505,7 +496,12 @@ func newThreadAdmissionHub(threads bool) (*fakeHub, *threadAdmissionHub) {
 
 func waitAdmissionDrained(t *testing.T, s *Service) {
 	t.Helper()
-	waitUntil(t, func() bool { s.chans.mu.Lock(); defer s.chans.mu.Unlock(); return len(s.chans.bindings.pending) == 0 })
+	waitUntil(t, func() bool {
+		st := s.store().(channelbook.AdmissionStore)
+		rows, err := st.PendingChannelAdmissions(t.Context())
+		notices, noticeErr := st.ChannelAdmissionNotices(t.Context())
+		return err == nil && noticeErr == nil && len(rows)+len(notices) == 0
+	})
 }
 
 const (
@@ -539,85 +535,78 @@ func boundThread(s *Service, thread string) string {
 	return boundThreadFor(s, "examplechat", thread)
 }
 
-func (s *Service) threadBindingForTest(ctx context.Context, id string, m channel.Message) (threadBindingRef, channel.View, error) {
-	v, _ := s.pluginChannel(ctx, id)
-	s.chans.mu.Lock()
-	defer s.chans.mu.Unlock()
-	binding, err := s.resolveThreadBindingLocked(ctx, id, m, v, s.saveChannelsLocked)
-	return binding, v, err
+// threadBindingForTest is the place of a message that comes in now: it is taken, and called off before it is delivered.
+func (s *Service) threadBindingForTest(ctx context.Context, id string, m channel.Message) (channelpace.Binding, error) {
+	m.ID = cmp.Or(m.ID, fmt.Sprint("probe-", time.Now().UnixNano()))
+	a, err := s.channels().Admit(ctx, id, m, "")
+	if err != nil {
+		return channelpace.Binding{}, err
+	}
+	st := s.store().(channelbook.AdmissionStore)
+	row, err := st.ChannelAdmission(ctx, lastAdmission(ctx, st))
+	if err == nil {
+		err = st.CancelChannelAdmissions(ctx, id, nil)
+	}
+	a.Deliver() // it finds the message called off, and lets the next one in its thread go
+	return channelpace.NewBinding(id, row.Topic, s.channelGeneration(id), row.Generation, row.IdleTTL), err
+}
+
+// lastAdmission is the receipt of the message taken last that waits for its delivery.
+func lastAdmission(ctx context.Context, st channelbook.AdmissionStore) int64 {
+	rows, err := st.PendingChannelAdmissions(ctx)
+	if err != nil || len(rows) == 0 {
+		panic(fmt.Sprintf("no message waits for its delivery: %v", err))
+	}
+	return rows[len(rows)-1].Seq
+}
+
+func (s *Service) channelGeneration(id string) uint64 {
+	return s.channels().GuestThread(id, channel.View{ID: id}, channel.Message{}).Generation()
+}
+
+// storedThreadBindingForTest is the thread key of channel id names now.
+func (s *Service) storedThreadBindingForTest(id, key string) channelpace.Binding {
+	var all map[string]storedChannelPrefs
+	_, _ = s.store().Setting(context.Background(), channelbook.Key, &all)
+	var topic assistantwire.ChannelTopicID
+	var generation uint64
+	if topics := all[id].ThreadTopics; topics != nil {
+		topic = topics.Aliases[key]
+		generation = topics.Entities[topic].Generation
+	}
+	settings, _ := s.channels().Settings(context.Background(), id)
+	idle := settings.Threads(channel.View{}).ThreadIdleHours
+	return channelpace.NewBinding(id, string(topic), s.channelGeneration(id), generation, channelroute.ThreadIdleTTL(idle))
+}
+
+// seedThreadBinding binds the thread key of channel id to a conversation.
+func (s *Service) seedThreadBinding(id, key, machine, session string) bool {
+	ref, err := s.threadBindingForTest(context.Background(), id, channel.Message{Thread: key})
+	if err != nil {
+		return false
+	}
+	_, err = s.channels().Route(context.Background(), ref, nil, channel.Target{Kind: channel.TargetConversation, MachineID: machine, SessionID: session})
+	return err == nil
 }
 
 func (s *Service) channelReceive(id string, m channel.Message, action string) {
-	binding, _, err := s.threadBindingForTest(context.Background(), id, m)
-	if err != nil {
+	m.Owner = new(true) // Simulate the paired owner for command and card reply fixtures.
+	if err := s.channelDeliver(context.Background(), id, m, action); err != nil {
 		panic(err)
 	}
-	ctx := context.Background()
-	run, err := s.receiveChannelMessage(ctx, binding, m, action, nil)
-	if err != nil && s.threadBindingCurrent(binding) {
-		_ = s.channelTell(ctx, id, m.ID, channelFailureNotice(s.botLang(ctx), err), channel.OutNote)
-	}
-	s.followTestChannelTurn(ctx, binding, run)
 }
 
 func (s *Service) channelForward(ctx context.Context, id string, m channel.Message) error {
-	binding, v, err := s.threadBindingForTest(ctx, id, m)
-	if err != nil {
-		return err
+	return s.channelDeliver(ctx, id, m, "")
+}
+
+// channelDeliver takes m and delivers it as ChannelReceive does, but waits until it is.
+func (s *Service) channelDeliver(ctx context.Context, id string, m channel.Message, action string) error {
+	a, err := s.channels().Admit(ctx, id, m, action)
+	if a != nil {
+		a.Deliver()
 	}
-	run, err := s.forwardChannelMessage(ctx, binding, v, m, nil)
-	s.followTestChannelTurn(ctx, binding, run)
 	return err
-}
-
-func (s *Service) followTestChannelTurn(ctx context.Context, binding threadBindingRef, run *channel.Run) {
-	if run == nil {
-		return
-	}
-	if binding.isThread() {
-		if topic := s.storedThreadBindingByIDForTest(binding); !s.refreshThreadBinding(topic, run.MachineID, run.SessionID) {
-			return
-		} else {
-			binding = topic
-		}
-	} else if target, _ := s.channelTarget(ctx, binding.channel); target.isNew && !target.main {
-		_ = s.setChannelTarget(ctx, binding, channel.Target{
-			Kind: channel.TargetConversation, MachineID: run.MachineID, SessionID: run.SessionID,
-		})
-	}
-	s.startChannelRunForBinding(run, &binding)
-}
-
-func (s *Service) storedThreadBindingByIDForTest(binding threadBindingRef) threadBindingRef {
-	s.chans.mu.Lock()
-	defer s.chans.mu.Unlock()
-	if topic, ok := s.chans.threadTopic(binding); ok {
-		binding.generation = topic.Generation
-	}
-	return binding
-}
-
-func (s *Service) storedThreadBindingForTest(id, key string) threadBindingRef {
-	s.chans.mu.Lock()
-	defer s.chans.mu.Unlock()
-	s.loadChannelsLocked(context.Background())
-	p := s.chans.prefsForUpdate(id)
-	ref := threadBindingRef{channel: id, channelGeneration: s.chans.bindings.generation(id), idleTTL: channelroute.ThreadIdleTTL(p.ThreadIdleHours)}
-	if p.ThreadTopics != nil {
-		ref.topic = p.ThreadTopics.Aliases[key]
-		ref.generation = p.ThreadTopics.Entities[ref.topic].Generation
-	}
-	return ref
-}
-
-func (s *Service) seedThreadBinding(id, key, machine, session string) bool {
-	s.chans.mu.Lock()
-	s.loadChannelsLocked(context.Background())
-	p := s.chans.prefsForUpdate(id)
-	keys := channelroute.For(channel.View{Capabilities: channel.Capabilities{Threads: true}}, "").Keys(channel.Message{Thread: key})
-	ref, err := s.resolveThreadTopicLocked(threadBindingRef{channel: id, channelGeneration: s.chans.bindings.generation(id), idleTTL: channelThreadsKeepFor}, p, keys, s.saveChannelsLocked)
-	s.chans.mu.Unlock()
-	return err == nil && s.refreshThreadBinding(ref, machine, session)
 }
 
 // event asks the assistant for extension id's event the way the manager does, params being the extension's own.
@@ -636,9 +625,10 @@ func event(s *Service, id, params string) (assistantwire.AssistantEventResult, e
 // trustMemStore keeps extension trusts and grants, information categories and the track registry in memory.
 type trustMemStore struct {
 	*infoCategoryMemStore
-	tmu    sync.Mutex
-	trusts map[string]db.ExtensionTrust
-	next   int
+	tmu     sync.Mutex
+	trusts  map[string]db.ExtensionTrust
+	readErr error
+	next    int
 }
 
 func (st *trustMemStore) ExtensionTrustOf(_ context.Context, extension string) (string, error) {
@@ -655,19 +645,16 @@ func (st *trustMemStore) ExtensionTrusts(context.Context) (map[string]db.Extensi
 		v.Categories = slices.Clone(v.Categories)
 		out[k] = v
 	}
-	return out, nil
+	return out, st.readErr
 }
 
-func setTestExtensionTrust(t *testing.T, ctx context.Context, st extensionTrustStore, ext, trust string, cats []string) {
+func setTestExtensionTrust(t *testing.T, ctx context.Context, st infoaccess.Store, ext, trust string, cats []string) {
 	t.Helper()
 	all, err := st.ExtensionTrusts(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	revision := db.DefaultExtensionTrustRevision
-	if current, ok := all[ext]; ok {
-		revision = current.Revision
-	}
+	revision := cmp.Or(all[ext].Revision, db.DefaultExtensionTrustRevision)
 	if _, err := st.ReplaceExtensionTrust(ctx, ext, trust, cats, "user", &revision); err != nil {
 		t.Fatal(err)
 	}
@@ -694,10 +681,7 @@ func (st *trustMemStore) SetExtensionGrant(_ context.Context, ext, category stri
 	if granted {
 		cats = append(cats, category)
 	}
-	if current.Trust == "" {
-		current.Trust = assistantwire.ExtensionTrustThirdParty
-	}
-	return st.keepExtensionTrust(ext, current.Trust, cats), nil
+	return st.keepExtensionTrust(ext, cmp.Or(current.Trust, assistantwire.ExtensionTrustThirdParty), cats), nil
 }
 
 func (st *trustMemStore) keepExtensionTrust(ext, trust string, cats []string) db.ExtensionTrust {
@@ -725,7 +709,7 @@ func externalSourceHTTPFixture(t *testing.T) (*Service, *repositorystore.Store) 
 	if err := store.CreateTodo(t.Context(), db.TodoRow{ID: "todo_source", Title: "Work", CreatedAt: now, UpdatedAt: now}); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.PutSetting(t.Context(), directionsKey, map[string]*direction{"dir_source": {At: now, By: directionByUser}}); err != nil {
+	if err := store.PutSetting(t.Context(), settings.DirectionsKey, map[string]*directionowner.Direction{"dir_source": {At: now, By: directionowner.ByUser}}); err != nil {
 		t.Fatal(err)
 	}
 	s := New(Options{Hub: newFakeHub().withMachine(), Store: func() Store { return store }, Logf: testLogf(t)})
@@ -847,7 +831,6 @@ func newBoardEnvOn(t *testing.T, st *memStore) *boardEnv {
 	e.d.setSessions("server", []proto.Session{{SessionID: "asm", Cwd: "/home/u/.persona/assistant"}})
 	e.d.setSessions("box", []proto.Session{{SessionID: "ag1", Cwd: "/code", PaneID: "%1", Title: "登录修复"}, {SessionID: "ag2", Cwd: "/code2", PaneID: "%2"}})
 	e.s = withSettings(t, e.f, New(Options{Hub: e.f, Store: func() Store { return e.st }, Logf: testLogf(t), Devices: e.d}))
-	e.s.fleet.interactions = map[string]*pending{}
 	e.s.todos.loaded, e.s.todos.todos, e.s.todos.activeBySession = true, map[string]*Todo{}, map[[2]string]string{}
 	e.s.setBoardTimer(t, e.clk.Now, e.clk.After)
 	e.s.fleetUp.Store(true) // the fleet is up; the tests of a start before it say otherwise
@@ -892,15 +875,11 @@ func (e *boardEnv) card(id, machine, session, question string, age time.Duration
 }
 
 func (e *boardEnv) add(ix proto.Interaction) {
-	e.s.fleet.mu.Lock()
-	e.s.fleet.interactions[ix.ID] = &pending{ix: ix}
-	e.s.fleet.mu.Unlock()
+	pendCard(e.s, cardbooktest.Card{Ix: ix})
 }
 
 func (e *boardEnv) answer(ix proto.Interaction) {
-	e.s.fleet.mu.Lock()
-	delete(e.s.fleet.interactions, ix.ID)
-	e.s.fleet.mu.Unlock()
+	e.s.fleet.cards.TakeID(ix.ID)
 }
 
 func (e *boardEnv) announce(ix proto.Interaction) {
@@ -984,14 +963,10 @@ func cotHub(t *testing.T, refuse bool) (*Service, *[]map[string]any, *[]string) 
 	f.answerApp(AppFeishu, FeishuReact, func(json.RawMessage) (any, error) { return map[string]any{}, nil })
 	f.answerApp(AppFeishu, FeishuUnreact, func(json.RawMessage) (any, error) { return map[string]any{}, nil })
 	s := newTestService(t, f)
+	driveChannels(s, time.Now)
 	t.Cleanup(func() {
-		s.chans.mu.Lock()
-		var states []any
-		for _, p := range s.chans.live {
-			states = append(states, p.sink)
-		}
-		s.chans.mu.Unlock()
-		for _, st := range states {
+		for _, r := range s.channels().Runs("") {
+			st, _, _ := s.channels().SinkState(r.ID, false, func() any { return nil })
 			if a, ok := st.(interface{ Abort() }); ok {
 				a.Abort()
 			}
@@ -1005,13 +980,25 @@ func cotHub(t *testing.T, refuse bool) (*Service, *[]map[string]any, *[]string) 
 	return s, posts, &calls
 }
 
-func cotRun(s *Service) (*channel.Run, *chanLive) {
+// cotRun has the channels wait for a run whose conversation thought and called a tool for it; the run is a copy.
+func cotRun(s *Service, edit ...func(*channel.Run)) *channel.Run {
+	r := bareCotRun(s, edit...)
+	s.channels().Arrived("", r.MachineID, r.SessionID, []proto.Item{
+		{ID: "a", Seq: 1, Role: "assistant", Kind: proto.KindThinking, Text: "想一想"},
+		{ID: "b", Seq: 2, Role: "assistant", Kind: proto.KindToolUse, ToolUseID: "tu1", ToolName: "Bash", ToolInput: json.RawMessage(`{"command":"ls"}`)},
+		{ID: "c", Seq: 3, Role: "user", Kind: proto.KindToolResult, ToolUseID: "tu1"},
+	})
+	return r
+}
+
+// bareCotRun is cotRun with nothing seen of its turn; edit changes the run before it is waited for.
+func bareCotRun(s *Service, edit ...func(*channel.Run)) *channel.Run {
 	r := &channel.Run{ID: "fb_m1", Channel: channel.Feishu, MachineID: "server", SessionID: "c1", ReplyTo: "om_m1", Label: "Persona", Started: time.Now()}
-	return r, liveRun(s, r, &chanLive{items: []proto.Item{
-		{ID: "a", Role: "assistant", Kind: proto.KindThinking, Text: "想一想"},
-		{ID: "b", Role: "assistant", Kind: proto.KindToolUse, ToolUseID: "tu1", ToolName: "Bash", ToolInput: json.RawMessage(`{"command":"ls"}`)},
-		{ID: "c", Role: "user", Kind: proto.KindToolResult, ToolUseID: "tu1"},
-	}, steps: []string{"运行 `ls`"}})
+	for _, f := range edit {
+		f(r)
+	}
+	s.channels().Start(r, nil)
+	return r
 }
 
 const (
@@ -1295,7 +1282,7 @@ type nudgeRig struct {
 	d   *fleetDevs
 	st  *memStore
 	s   *Service
-	now time.Time // the bot's clock
+	now atomic.Pointer[time.Time] // the bot's clock, which goroutines of the manager read too
 
 	mu         sync.Mutex
 	after      *int // nudge_after as the hub's status says (nil: it says none)
@@ -1303,13 +1290,14 @@ type nudgeRig struct {
 	sendErr    error // what feishu.text fails with
 	failures   int   // how many sends fail with sendErr before they go through (0: every one, while sendErr is set)
 	texts      []map[string]any
-	onSessions func() // see hookDevs
-	keys       []any  // the uuid of every send tried, failed or not
+	onSessions atomic.Pointer[func()] // see hookDevs
+	keys       []any                  // the uuid of every send tried, failed or not
 }
 
 func newNudgeRig(t *testing.T) *nudgeRig {
 	t.Helper()
-	r := &nudgeRig{t: t, f: newFakeHub(), d: newFleetDevs(), st: &memStore{}, now: time.Unix(1_800_000_000, 0).UTC()}
+	r := &nudgeRig{t: t, f: newFakeHub(), d: newFleetDevs(), st: &memStore{}}
+	r.now.Store(new(time.Unix(1_800_000_000, 0).UTC()))
 	r.d.add("mac", "Mac")
 	r.d.setSessions("mac", []proto.Session{{SessionID: "s1", Title: "release"}})
 	r.f.answerApp(AppFeishu, FeishuStatusGet, func(json.RawMessage) (any, error) {
@@ -1351,9 +1339,8 @@ func newNudgeRig(t *testing.T) *nudgeRig {
 func hookDevs(d *fleetDevs, r *nudgeRig) *devsOver {
 	o := overDevs(d)
 	o.sessions = func(id string) ([]proto.Session, bool) {
-		if f := r.onSessions; f != nil {
-			r.onSessions = nil
-			f()
+		if f := r.onSessions.Swap(nil); f != nil {
+			(*f)()
 		}
 		return d.Sessions(id)
 	}
@@ -1367,8 +1354,7 @@ func hookDevs(d *fleetDevs, r *nudgeRig) *devsOver {
 // service is a manager on r's hub, database and computer.
 func (r *nudgeRig) service() *Service {
 	s := withSettings(r.t, r.f, New(Options{Hub: r.f, Store: func() Store { return r.st }, Logf: testLogf(r.t), Devices: hookDevs(r.d, r)}))
-	s.fleet.interactions = map[string]*pending{}
-	s.setLarkNow(func() time.Time { return r.now })
+	s.setLarkNow(func() time.Time { return *r.now.Load() })
 	return s
 }
 
@@ -1401,24 +1387,22 @@ func (r *nudgeRig) ask(s *Service, id, chat string) proto.Interaction {
 
 func (r *nudgeRig) askWith(s *Service, ix proto.Interaction, chat string) proto.Interaction {
 	r.t.Helper()
-	s.fleet.mu.Lock()
-	s.fleet.interactions[ix.ID] = &pending{ix: ix}
-	s.fleet.mu.Unlock()
+	pendCard(s, cardbooktest.Card{Ix: ix})
 	thread := "om_run"
-	keepChatCard(s, ix.ID, &botCard{MessageID: "om_" + ix.ID, Thread: thread, ChatID: chat, Ix: ix, At: r.now})
+	keepChatCard(s, ix.ID, &botCard{MessageID: "om_" + ix.ID, Thread: thread, ChatID: chat, Ix: ix, At: *r.now.Load()})
 	return ix
 }
 
 func (r *nudgeRig) askExpiring(s *Service, id string, lifetime time.Duration) proto.Interaction {
 	r.t.Helper()
 	return r.askWith(s, proto.Interaction{ID: id, MachineID: "mac", SessionID: "s1", Kind: proto.IxPermission,
-		ToolName: "persona_settings", Summary: "Change the example setting", ExpiresAt: r.now.Add(lifetime)}, "")
+		ToolName: "persona_settings", Summary: "Change the example setting", ExpiresAt: r.now.Load().Add(lifetime)}, "")
 }
 
 // tick moves the clock on by d and runs the sweep of s.
 func (r *nudgeRig) tick(s *Service, d time.Duration) {
 	r.t.Helper()
-	r.now = r.now.Add(d)
+	r.now.Store(new(r.now.Load().Add(d)))
 	s.larkModule().ForgetStatus() // the status is kept a few seconds of real time
 	s.larkModule().NudgeTick(context.Background())
 }
@@ -1436,9 +1420,7 @@ func wantNudges(t *testing.T, r *nudgeRig, want int, when string) []map[string]a
 
 // askWithoutCard puts ix back among the pending ones of s, whose card is only in the database (a restart).
 func (r *nudgeRig) askWithoutCard(s *Service, ix proto.Interaction) {
-	s.fleet.mu.Lock()
-	s.fleet.interactions[ix.ID] = &pending{ix: ix}
-	s.fleet.mu.Unlock()
+	pendCard(s, cardbooktest.Card{Ix: ix})
 }
 
 // serviceWithLarkOff is a manager whose `modules` setting switched the lark module off; in a build without it (-tags
@@ -1476,23 +1458,17 @@ func feishuPushHub(t *testing.T, fail error) (s *Service, entered, release chan 
 	return newTestService(t, f), entered, release
 }
 
-// readLive gives the run id what a followed run has, with a tool call among its steps.
+// readLive has run id, which is followed, see its own message and a tool call in the conversation.
 func (e *threadEnv) readLive(id string) *channel.Run {
 	e.t.Helper()
-	r, _ := e.s.channelRunByID(id)
-	if r == nil {
-		e.t.Fatalf("no run %s", id)
-	}
-	e.s.chans.mu.Lock()
-	if e.s.chans.live == nil {
-		e.s.chans.live = map[string]*chanLive{}
-	}
-	e.s.chans.live[id] = &chanLive{mu: newChanMutex(), checking: newChanMutex(), done: make(chan struct{}), items: []proto.Item{
-		{ID: "b", Role: "assistant", Kind: proto.KindToolUse, ToolUseID: "tu1", ToolName: "Bash", ToolInput: json.RawMessage(`{"command":"lark-cli im +chat-messages-list"}`)},
-		{ID: "c", Role: "user", Kind: proto.KindToolResult, ToolUseID: "tu1"},
-	}, steps: []string{"运行 `lark-cli im +chat-messages-list`"}}
-	e.s.chans.mu.Unlock()
-	return r
+	waitFor(e.t, "run "+id+" followed", func() bool { _, ok := e.s.channels().Turn(id); return ok })
+	r := liveTurn(e.s, &channel.Run{ID: id}).Run()
+	e.s.channels().Arrived("", r.MachineID, r.SessionID, []proto.Item{
+		{ID: "m", Seq: r.Base + 1, Role: "user", Kind: proto.KindText, ClientMsgID: r.MsgIDs[0]},
+		{ID: "b", Seq: r.Base + 2, Role: "assistant", Kind: proto.KindToolUse, ToolUseID: "tu1", ToolName: "Bash", ToolInput: json.RawMessage(`{"command":"lark-cli im +chat-messages-list"}`)},
+		{ID: "c", Seq: r.Base + 3, Role: "user", Kind: proto.KindToolResult, ToolUseID: "tu1"},
+	})
+	return &r
 }
 
 // read hands ev over the way FeishuMessage does for a message marked FeishuFromRead.

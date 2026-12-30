@@ -22,7 +22,7 @@ The table below is for Orca; where the herdr engine differs is in the table in t
 | Claude in the desktop app or in a terminal Persona does not drive | ✅ | Listed as running with its own state, transcript streamed; owner input uses Persona's plugin when available, with the session's peer inbox (a named pipe) as the fallback. Stop and AskUserQuestion answers use the inbox; permission approvals and other dialogs stay on the computer. Stop and a question card's answer through the inbox were checked on a real Windows 11 machine with a `claude` in another terminal (2026-12-04, #23155); in a desktop app session they remain unchecked. See "Claude outside Persona's terminals" below |
 | Persona plugin for Claude Code (desktop app sessions, other terminals) | ✅ | The resident node installs and updates it at the user scope of `%USERPROFILE%\.claude` with Claude Code's own CLI (the one on `PATH`, or the desktop app's copy under `%LOCALAPPDATA%\Claude-3p\claude-code`); `persona-link plugin status\|install\|uninstall\|on\|off` ([link.md](link.md) "Claude Code plugin") |
 | Machine monitoring (CPU, memory, swap, network, disk, system info) | ✅ | Win32 calls, no processes spawned; the metrics follow the Windows column of [machines.md](../server/machines.md) ("Collection definitions") (#1943) |
-| Files: delete with Undo, Replace in move and copy | ✅ | Deleted files and folders go to the user's Recycle Bin through the shell (`IFileOperation`), so Explorer lists them and can restore them too; Undo from the phone or the web puts them back by their `trash_id`, after a restart as well. What the shell would delete for good instead (a network folder, a drive without a Recycle Bin, the Recycle Bin turned off or too small, a path over 259 characters) and a file open in another program are refused and stay where they are. `server/internal/node/trash_windows.go` (#9933) |
+| Files: delete with Undo, Replace in move and copy | ✅ | Deleted files and folders go to the user's Recycle Bin through the shell (`IFileOperation`), so Explorer lists them and can restore them too; Undo from the phone or the web puts them back by their `trash_id`, after a restart as well. What the shell would delete for good instead (a network folder, a drive without a Recycle Bin, the Recycle Bin turned off or too small, a path over 259 characters) and a file open in another program are refused and stay where they are. `server/internal/node/machineops/local/trash_windows.go` (#9933) |
 | Port forwarding | ✅ | Win32 calls, no processes spawned: the process tree from a Toolhelp snapshot, listeners from `GetExtendedTcpTable` (#2114, [ports.md](ports.md)). A server whose tree Git Bash broke (`cd x && npm run dev` from Claude Code's Bash tool) is found by the pane its environment names (#9815) |
 | Codex discovery (processes, homes, `--listen` endpoints, which rollouts a process holds open) | ✅ | Win32 calls, no processes spawned: Toolhelp32 and the PEB for `codex.exe`, each one's handle table for its open rollouts ("Codex" below). Compatible Codex forks are still not discovered |
 | Codex desktop App chats: list, state, send text and images | ✅ | Through the native queue for text on supported builds, or the App's named pipe `\\.\pipe\codex-ipc` ("Codex" below) |
@@ -61,8 +61,35 @@ the desktop has no DXGI output), scales and converts it to NV12 on the GPU, and 
 Foundation hardware encoder; the phone and the browser decode it with theirs. Input, clipboard and the fallback
 picture stay on VNC, so nothing changes for a viewer when the helper is absent.
 
-- **Where the node looks for it.** `persona-screen.exe` next to the node's own executable, then `~/.persona/bin`;
-  `PERSONA_SCREEN_HELPER` names one explicitly. Without it `screen.dial` answers `video_unavailable`.
+- **The hub installs it.** The release publishes `persona-screen-windows-amd64.exe.gz` and lists it under `helpers`
+  in the manifest (`helpers.persona-screen["windows-amd64"]`: the archive's size and sha256, and the unpacked
+  binary's sha256). A Windows computer that is online with the `screen-share` module on needs no copy by hand: the
+  hub resolves that build with the same `HelperDownload` the iPhone bridge uses and hands the node the addresses and
+  hashes (`screen.helper_install`, `server/internal/extmgr/desktop_helper.go`). The node downloads it, checks the
+  archive's size and sha256, unpacks it, checks the unpacked binary's sha256, runs the staged binary's `version` and
+  requires `persona-screen <version> (wire <n>)` with the wire number this node speaks, swaps it into `~/.persona/bin`
+  with one rename and records a sidecar next to it
+  (`server/internal/modules/screen-share/nodescreen/screenhelper_install.go`). The node still looks next to its own
+  executable first and in `~/.persona/bin` second; without a helper `screen.dial` answers `video_unavailable`. A
+  `persona-screen.exe` next to the node's own executable is the user's own as well: the node resolves it ahead of the
+  hub's copy and reports no helper identity for it, so the hub sees no helper and its install is refused with
+  `externally_managed`. The computer then shows `external` with that error until that file is removed.
+- **`PERSONA_SCREEN_HELPER`.** It names a helper explicitly, for a build kept elsewhere. Such a helper is the user's
+  own: the node answers `externally_managed` and the hub never replaces it.
+- **What the hub checks.** `desktop.status` reports `screen_video.helper` with the installed `version`, its `sha256`
+  and `managed` (`hub` or `external`); the hub compares that sha256 with the release's `binary_sha256` and installs
+  when the node reports no helper or another build. While those facts are unchanged it looks the release up again at
+  most every 10 minutes. A failed install waits 10 minutes before the next try, and three consecutive failures stop
+  the automatic retries until the user asks again or the computer reconnects.
+- **The state and the manual install.** `GET /api/v1/machines/{mid}/desktop/helper` returns this computer's state:
+  `installing`, `installed`, `failed` with the reason, `unavailable` when the hub has no release source for helpers,
+  the release has no build for this computer, the node answers `video_unavailable` (its screen-share module is off or
+  it has no helper support) or the node is too old to know `screen.helper_install`, and `external` when the helper is
+  managed elsewhere; a version is shown only for a helper that is there and only when the node reported one. It
+  answers 404 while the `screen-share` module is off or the computer is not a Linux or Windows computer. `POST` to the
+  same address installs or reinstalls the release's helper now, clearing the backoff and the give-up; it answers 409
+  while the module is off, the computer is not a Windows computer, the computer is offline or an install is already
+  running.
 - **How the node starts it.** One loopback TCP connection per stream and a one-time token as the helper's first
   line (`server/internal/modules/screen-share/nodescreen/screenhelper_stream.go`); the helper carries the video
   wire (`spec/fixtures/screen-video`) and the node joins it to the pair's screen session. `--preflight` answers
@@ -71,7 +98,11 @@ picture stay on VNC, so nothing changes for a viewer when the helper is absent.
 - **Building it.** `native/persona-screen` is a Rust crate: `cargo build --release --target
   x86_64-pc-windows-msvc` for the binary (it needs the Windows SDK linker; `cargo check` needs only the target's
   standard library). Its portable core (wire, capture plan, rate control, idle refinement, timing, the frame
-  loop) has no Windows dependency and is tested on any host with `cargo test`.
+  loop) has no Windows dependency and is tested on any host with `cargo test`. The release builds it with
+  `native/persona-screen/release.sh <out dir> [windows/amd64]`, which writes `persona-screen-windows-amd64.exe` for
+  `x86_64-pc-windows-gnu` and needs Rust, that target and the mingw-w64 linker (`x86_64-w64-mingw32-gcc`); a release
+  machine without them prints a `note:` line, skips the helper and goes on, so that release carries no Windows helper
+  and the hub reports `unavailable` for those computers.
 - **Checking a machine.** Run the helper from the signed-in user's interactive session: `--diagnose` prints the
   adapters, outputs, monitors and capture items; `--preflight` prints `screen_recording` and the codecs;
   `--bench 10` captures, converts and encodes for ten seconds and prints the codec, size, frame count and the

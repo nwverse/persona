@@ -1,103 +1,16 @@
+//go:build !node_shard || node_assistant
+
 package node
 
 import (
 	"context"
-	"os"
 	"os/exec"
-	"path/filepath"
-	"runtime"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/testkit/fakeexe"
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 )
-
-// fakeClaudeHome puts a fake claude on PATH, run through the interactive zsh the assistant starts in.
-func fakeClaudeHome(t *testing.T, script string) {
-	t.Helper()
-	if _, err := exec.LookPath("zsh"); err != nil {
-		t.Skip("no zsh")
-	}
-	fakeClaudeHomeFiles(t, script)
-}
-
-// fakeClaudeSignedIn, put before a fake claude's script, answers the sign-in check (`claude auth status --json`,
-// claudeauth.go) as a signed-in Claude Code. A cold start in a new private profile and the launcher check ask it
-// first; a script that does not answer it keeps the check waiting out claudeAuthTimeout (20 s), after which the start
-// or the check goes on just as it does for a signed-in profile.
-const fakeClaudeSignedIn = `case " $* " in *" auth status "*) echo '{"loggedIn":true}'; exit 0 ;; esac
-`
-
-// fakeClaudeHomeBash uses the assistant's production bash fallback for a regression that must execute without zsh.
-func fakeClaudeHomeBash(t *testing.T, script string) {
-	t.Helper()
-	// bash is the login shell where zsh is missing; a Windows node runs PowerShell, and a bare bash there is WSL's.
-	if _, err := exec.LookPath("bash"); err != nil && runtime.GOOS != "windows" {
-		t.Fatalf("no bash: %v", err)
-	}
-	fakeClaudeHomeFiles(t, script)
-	// Only here: the launcher profile probe dates every shell file it reads (assistant_profile_probe.go), and the
-	// zsh fixtures settle only ~/.zshrc, so a fresh ~/.bashrc beside it would read as a profile still being edited.
-	bashrc := filepath.Join(os.Getenv("HOME"), ".bashrc")
-	_ = os.WriteFile(bashrc, nil, 0o600)
-	settleFile(t, bashrc)
-}
-
-func fakeClaudeHomeFiles(t *testing.T, script string) {
-	t.Helper()
-	// Short: tests put the node's data directory at $HOME/.persona, and the runner's socket mirror lives under
-	// $HOME/.cache when a data directory is too long for its sockets.
-	home := shortTempDir(t)
-	bin := filepath.Join(home, "bin")
-	if err := os.MkdirAll(bin, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	fakeexe.WriteMode(t, filepath.Join(bin, "claude"), "#!/bin/sh\n"+script, 0o700) // claude.exe on Windows (#32726)
-	_ = os.WriteFile(filepath.Join(home, ".zshrc"), nil, 0o600)
-	// The launcher's zsh is a login shell on macOS (shellFlagFor), and /etc/zprofile's path_helper puts /etc/paths and
-	// /etc/paths.d ahead of the PATH below: Homebrew's /opt/homebrew/bin among them, so a claude installed there would
-	// answer instead of the fake. The shell keeps the PATH it started with, as on Linux, where it is no login shell:
-	// ~/.zshenv, read before /etc/zprofile, keeps it, and ~/.zprofile, read after, puts it back. Both are dated back
-	// (settleFile), as a profile nobody is editing.
-	for name, text := range map[string]string{
-		".zshenv":   "persona_test_path=$PATH\n",
-		".zprofile": "[[ -n $persona_test_path ]] && PATH=$persona_test_path\n",
-	} {
-		path := filepath.Join(home, name)
-		if err := os.WriteFile(path, []byte(text), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		settleFile(t, path)
-	}
-	// The fake claude is meant to work, so mark its first-run setup finished: the launcher check's onboarding gate
-	// (claudeonboarding.go) otherwise stops before it ever runs.
-	if err := os.WriteFile(filepath.Join(home, ".claude.json"), []byte(`{"hasCompletedOnboarding":true}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("HOME", home)
-	t.Setenv("ZDOTDIR", home)
-	path := bin + string(os.PathListSeparator) + "/usr/bin" + string(os.PathListSeparator) + "/bin"
-	if runtime.GOOS == "windows" {
-		path = bin // PowerShell starts claude.exe from here; Windows has no /usr/bin
-	}
-	t.Setenv("PATH", path)
-	// The launcher assertions are about what the launcher declares, not what the developer's own shell exports (a
-	// gateway of its own included: tool search follows it, #10365, and resumeModelOf follows claudeModelVars).
-	for _, k := range append([]string{"CLAUDE_CODE_AUTO_COMPACT_WINDOW", "CLAUDE_CODE_MAX_CONTEXT_TOKENS", "ENABLE_TOOL_SEARCH", "ANTHROPIC_BASE_URL"}, claudeModelVars...) {
-		t.Setenv(k, "")
-		os.Unsetenv(k)
-	}
-	// Nor the machine's managed Claude Code policy (claudeEndpoint and resumeModelOf read it first).
-	managed := claudeManagedSettingsFiles
-	managedPaths, managedDirs := claudeManagedSettings, claudeManagedSettingsDirs
-	claudeManagedSettingsFiles = func() []string { return nil }
-	claudeManagedSettings, claudeManagedSettingsDirs = nil, nil
-	t.Cleanup(func() {
-		claudeManagedSettingsFiles = managed
-		claudeManagedSettings, claudeManagedSettingsDirs = managedPaths, managedDirs
-	})
-}
 
 // A launcher that exits before reading the message (its node socket gone: "no persona node") lost it: the send says
 // so with what it printed, instead of answering ok and leaving the message at "Delivering" for good.
@@ -115,9 +28,7 @@ func TestAssistantSendFailsWhenTheLauncherDoesNotStart(t *testing.T) {
 	n.mu.Lock()
 	left := n.processes.Count()
 	n.mu.Unlock()
-	if left != 0 {
-		t.Fatal("the dead process is still kept")
-	}
+	w63Check(t, left == 0, "the dead process is still kept")
 }
 
 // One that starts answers as before, as soon as its first line comes out.
@@ -131,61 +42,61 @@ sleep 30
 	withFakeHub(t, n)
 	start := time.Now()
 	id, err := n.assistantSend(context.Background(), "", t.TempDir(), "claude", "hello", nil, "", "")
-	if err != nil {
-		t.Fatal(err)
-	}
+	mustErr(t, err)
 	if time.Since(start) >= assistantStartWait {
 		t.Fatalf("waited the whole start wait (%v) for a process that started", time.Since(start))
 	}
 	n.stopAssistant(id)
 }
 
-// A conversation's process read its directory's CLAUDE.md when it started: once the hub writes a new one (new prompts
-// after an upgrade), the next message resumes it in a fresh process; while it is unchanged the process is kept.
-func TestAssistantSendRestartsForNewInstructions(t *testing.T) {
+// A conversation freezes its opening instructions at creation: updating prepared instructions or CLAUDE.md
+// never restarts the open process until context compaction completes, after which it adopts the current version.
+func TestAssistantSendKeepsFrozenInstructionsUntilCompaction(t *testing.T) {
 	fakeClaudeHome(t, "echo '{\"type\":\"system\",\"subtype\":\"init\"}'\nwhile read line; do echo '{\"type\":\"result\",\"subtype\":\"success\",\"result\":\"ok\"}'; done\n")
 	n := codexTestNode(t)
 	withFakeHub(t, n)
 	cwd := t.TempDir()
-	md := filepath.Join(cwd, "CLAUDE.md")
-	if err := os.WriteFile(md, []byte("stacked_bar"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	mustErr(t, nodeassistant.WriteAssistantInstructionFiles(cwd, "stacked_bar", "stacked_bar"))
 	ctx := context.Background()
 	id, err := n.assistantSend(ctx, "", cwd, "claude", "hello", nil, "", "")
-	if err != nil {
-		t.Fatal(err)
-	}
+	mustErr(t, err)
 	defer func() { n.stopAssistant(id) }()
-	proc := func() *assistantProc {
-		n.mu.Lock()
-		defer n.mu.Unlock()
-		return n.processes.Session(id)
-	}
-	idle := func(p *assistantProc) {
-		t.Helper()
-		waitFor(t, "the turn to end", func() bool {
-			p.mu.Lock()
-			defer p.mu.Unlock()
-			return !p.busy
-		})
-	}
-	first := proc()
-	idle(first)
-	if _, err := n.assistantSend(ctx, id, "", "", "again", nil, "", ""); err != nil {
-		t.Fatal(err)
-	}
-	if proc() != first {
-		t.Fatal("restarted with the same CLAUDE.md")
-	}
-	idle(first)
-	if err := os.WriteFile(md, []byte("ring"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := n.assistantSend(ctx, id, "", "", "today's calories", nil, "", ""); err != nil {
-		t.Fatal(err)
-	}
-	if p := proc(); p == first || p == nil || p.instructions != instructionsDigest(cwd) {
-		t.Fatal("kept the process that read the old CLAUDE.md")
-	}
+	f := &cliFixture{n: n}
+	first := f.proc(id)
+	waitFor(t, "the turn to end", func() bool { return f.turnOver(id) })
+	mustErr(t, nodeassistant.WriteAssistantInstructionFiles(cwd, "ring", "ring"))
+	_, err = n.assistantSend(ctx, id, "", "", "before compaction", nil, "", "")
+	mustErr(t, err)
+	w63Check(t, f.proc(id) == first && nowOf(first).Model.FixedInstructions == "stacked_bar", "restarted or altered frozen instructions before compaction")
+	waitFor(t, "the turn to end", func() bool { return f.turnOver(id) })
+	n.contextCompacted(id)
+	_, err = n.assistantSend(ctx, id, "", "", "after compaction", nil, "", "")
+	mustErr(t, err)
+	p := f.proc(id)
+	w63Check(t, p != first && p != nil && nowOf(p).Model.FixedInstructions == "ring", "did not adopt updated instructions after compaction")
+}
+
+// A process that exited while another took its conversation leaves the tables and the new answer alone; the last one clears its own.
+func TestReplacedProcessLeavesItsSuccessorAlone(t *testing.T) {
+	n, p, q := assistantNode(t), startedLike(fakeAssistantProc("conv", 1, "", false, false), func(v *procNow) { v.Cmd, v.Partial = &exec.Cmd{}, "old answer" }), startedLike(fakeAssistantProc("conv", 2, "", false, false), func(v *procNow) { v.Stdin, v.Partial = &stdinBuf{}, "new answer" })
+	n.keeperState = newAssistantKeeper()
+	p.WatchedOn(nil, nil, false)
+	q.WatchedOn(nil, nil, false)
+	n.watchClaudeExit(p, &exec.Cmd{}, nil, func() {}, func() {}, func() { // p's cleanup is still running
+		n.publishSession(q)
+		n.flushPartial(q)
+	})
+	n.flushPartial(p)
+	n.publishSession(p)
+	shown := n.execution().Output().Delta("conv")
+	w63Check(t, shown == "new answer" && n.processes.Session("conv") == q && n.keeperState.sessions.Has("conv", q), "the exited process took over: "+shown)
+	p.Stop() // nothing of it runs
+	p.CompactionAsked("", time.Now())
+	n.exitErrors = map[string]assistantExitError{"conv": {text: "a later failure"}}
+	mustErr(t, n.compactAssistantProc(context.Background(), q, time.Now()))
+	n.readAssistant(p, strings.NewReader(`{"type":"result","subtype":"success"}`))
+	st, _ := n.state.get("conv")
+	w63Check(t, st.Compaction.Running() && n.exitErrors["conv"].text != "", "the replaced process's late result ended its successor's compaction or cleared its error")
+	n.watchCodexExit(q, &nodeassistant.CodexConn{}, "", func() error { return nil }, func() {})
+	w63Check(t, n.execution().Output().Delta("conv") == "" && !n.keeperState.sessions.Present("conv"), "the last process left something behind")
 }

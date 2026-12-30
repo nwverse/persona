@@ -39,6 +39,7 @@ type CodexScreen struct {
 	Working    bool // the active turn or compaction indicator near the composer
 	Compacting bool // the terminal is compacting context
 	AsyncReady bool // the native queued-question footer offers Shift+Left
+	TabToQueue bool // the recognized composer footer advertises "tab to queue message"
 }
 
 // CodexApprovalDialog is "Would you like to …?" with the command, edits or permissions it is about and its options.
@@ -289,7 +290,10 @@ func readCodex(screen string, dialogRows int) CodexScreen {
 			}
 		}
 		for _, l := range plain[footerStart:] {
-			if strings.Contains(strings.ToLower(l), "tab to queue message") || traexFooterAction(l, "esc to interrupt") {
+			if codexTabToQueueHint(l) {
+				s.Working = true
+				s.TabToQueue = true
+			} else if traexFooterAction(l, "esc to interrupt") {
 				s.Working = true
 			}
 		}
@@ -460,12 +464,23 @@ func traexFooterAction(line string, actions ...string) bool {
 	return false
 }
 
+// codexTabToQueueHint reports whether a composer footer line carries Codex's
+// "tab to queue message" action segment without matching arbitrary draft prose.
+func codexTabToQueueHint(line string) bool {
+	for seg := range strings.SplitSeq(strings.ToLower(strings.TrimSpace(line)), " · ") {
+		seg = strings.TrimSpace(seg)
+		if seg == "tab to queue message" || strings.HasPrefix(seg, "tab to queue message  ") {
+			return true
+		}
+	}
+	return false
+}
+
 func codexFooterHint(line string) bool {
 	last := strings.ToLower(strings.TrimSpace(line))
 	return strings.HasPrefix(last, "? for shortcuts") ||
 		strings.HasPrefix(last, "← for agents · ? for shortcuts") ||
-		strings.HasPrefix(last, "tab to queue message") ||
-		strings.HasPrefix(last, "← for agents · tab to queue message") ||
+		codexTabToQueueHint(last) ||
 		traexFooterAction(last, "? for shortcuts", "← for agents", "tab to queue message", "esc to interrupt") ||
 		codexGoalHintRE.MatchString(last) ||
 		codexWarningRE.MatchString(line)
@@ -475,7 +490,7 @@ func codexSingleRowFooter(line string) bool {
 	if !codexStatusRE.MatchString(line) {
 		return false
 	}
-	return codexWarningRE.MatchString(line) || strings.Contains(strings.ToLower(line), " · tab to queue message")
+	return codexWarningRE.MatchString(line) || codexTabToQueueHint(line)
 }
 
 // codexFooterStart returns the index where the composer's recognized footer begins, or len(plain) if none.
@@ -496,6 +511,9 @@ func codexFooterStart(plain []string, i, draftEnd int) int {
 		// inside a multiline draft. Real text above the footer remains protected from remote input.
 		if s := codexStatusStart(plain, i, end-1); s >= 0 {
 			return s
+		}
+		if !strings.HasPrefix(plain[i], "❯") && strings.TrimSpace(plain[end-2]) == "" && strings.HasPrefix(plain[end-1], "  ") {
+			return end - 1
 		}
 	}
 	return end
@@ -839,9 +857,12 @@ func codexAsyncQuestion(plain []string) *CodexQuestionDialog {
 // CodexHooksReview recognizes the native trust prompt only when its footer and
 // all three choices are visible. Historical mentions in the transcript do not qualify.
 func CodexHooksReview(text string) bool {
-	if !strings.Contains(text, "Hooks need review") || ReadCodex(text).View != CodexDialog {
+	if ReadCodex(text).View != CodexDialog {
 		return false
 	}
 	d := ParseDialog(text)
-	return d != nil && len(d.Options) == 3 && d.Options[0].Label == "Review hooks" && d.Options[1].Label == "Trust all and continue" && strings.HasPrefix(d.Options[2].Label, "Continue without trusting")
+	if d == nil || len(d.Options) != 3 || d.Options[0].Label != "Review hooks" || d.Options[1].Label != "Trust all and continue" || !strings.HasPrefix(d.Options[2].Label, "Continue without trusting") {
+		return false
+	}
+	return strings.Join(strings.Fields(d.Question), " ") == "Hooks need review"
 }

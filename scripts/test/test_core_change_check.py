@@ -44,15 +44,40 @@ class RuleTests(unittest.TestCase):
             ok, message = self.ok(files)
             self.assertTrue(ok, (files, message))
 
-    def test_core_change_no_longer_blocked_without_label(self):
-        # #17195: a core change merges without the label; evaluate is advisory and always returns True.
+    def test_colocated_review_standard_alone_is_not_a_core_change(self):
+        # #39657: changing only a REVIEW.md (root or any depth) touches no tier-core path.
+        for f in ("REVIEW.md", "server/REVIEW.md", "native/app-core/REVIEW.md",
+                  "server/internal/assistant/rolepipeline/REVIEW.md", "web/REVIEW.md"):
+            ok, message = self.ok([f])
+            self.assertTrue(ok, (f, message))
+            self.assertIn("no tier-core path changed", message)
+            self.assertNotIn("tier-core file", message)
+            self.assertNotIn("`core-change`", message)
+            self.assertNotIn("## Why this must change the core", message)
+
+    def test_review_standard_with_a_core_file_still_counts(self):
+        ok, message = self.ok(["server/REVIEW.md", "server/main.go"])
+        self.assertTrue(ok)
+        self.assertIn("1 tier-core file changed", message)
+        self.assertIn("server/main.go", message)
+        self.assertNotIn("server/REVIEW.md", message)
+        self.assertIn("`core-change`", message)
+        self.assertIn("## Why this must change the core", message)
+        # Near-miss names are not exempt: each is a core change on its own.
+        for near in ("server/REVIEW.md.bak", "server/myREVIEW.md", "server/REVIEW.md.go", "server/REVIEW.md/foo.go"):
+            ok, message = self.ok([near])
+            self.assertIn("1 tier-core file changed", message, near)
+            self.assertIn(near, message)
+            self.assertIn("`core-change`", message)
+
+    def test_local_check_is_advisory(self):
+        # #17195: evaluate reports missing metadata without blocking the local check.
         for labels, body in (((), ""), ((), WHY), (("core-change",), "Fixes #1"), (("other",), WHY), (("core-change",), WHY)):
             ok, message = self.ok([CORE], labels, body)
             self.assertTrue(ok, (labels, body))
             self.assertIn(CORE, message)
 
-    def test_message_mentions_label_and_reason_as_optional(self):
-        # #17195: the label and section are now optional (advisory), named for visibility only.
+    def test_message_mentions_label_and_reason(self):
         ok, message = self.ok([CORE])
         self.assertTrue(ok)
         self.assertIn("`core-change`", message)
@@ -70,6 +95,7 @@ class RuleTests(unittest.TestCase):
             ok, message = self.ok([CORE], labels, body)
             self.assertTrue(ok)
             self.assertTrue(message.splitlines()[0].startswith(first_prefix), message.splitlines()[0])
+            self.assertIn("extensions/<id>/", message)
             self.assertIn("nwverse/persona-extensions", message)
             self.assertIn("experimental", message)
             self.assertIn("builtin_standard", message)
@@ -151,13 +177,33 @@ class CliTests(unittest.TestCase):
                                   capture_output=True, encoding="utf-8", timeout=60)
 
     def test_cli_verdicts(self):
-        r = self.run_cli({"labels": [], "body": "", "files": rows(CORE)}, "9")
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)  # advisory: no label needed to merge (#17195)
-        self.assertIn(CORE, r.stdout)
-        r = self.run_cli({"labels": [{"name": "core-change"}], "body": WHY, "files": rows(CORE)}, "9")
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        guard = "web/src/core/module-boundary.lint.test.ts"
+        label = "the label `core-change`"
+        reason = "a `## Why this must change the core` section"
+        for path, labels, body, missing in (
+            (CORE, [], WHY, [label]),
+            (CORE, [{"name": "core-change"}], "", [reason]),
+            (CORE, [], "", [label, reason]),
+            (guard, [], "", [label, reason]),
+            (CORE, [{"name": "core-change"}], WHY, []),
+        ):
+            with self.subTest(path=path, missing=missing):
+                r = self.run_cli({"labels": labels, "body": body, "files": rows(path)}, "9")
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertIn(path, r.stdout)
+                first = r.stdout.splitlines()[0]
+                if missing:
+                    self.assertTrue(first.startswith("core-change-check: this PR changes Persona Core"))
+                    self.assertEqual(first.partition("Missing: ")[2], "; ".join(missing) + ".")
+                else:
+                    self.assertEqual(first, "core-change-check: core change with label and reason.")
+                self.assertIn("local check is advisory", r.stdout)
+                self.assertIn("Managed review requires the `core-change` label", r.stdout)
+                self.assertIn("substantive answers", r.stdout)
+                self.assertIn("explicit guard entries", r.stdout)
         r = self.run_cli({"labels": [], "body": "", "files": rows("docs/a.md")}, "9")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertTrue(r.stdout.startswith("core-change-check: no tier-core path changed"))
 
     def test_the_jq_projection_reads_both_names_of_a_rename(self):
         # The fake runs the real jq program per page: a rename out of a core path is found through `previous_filename`.

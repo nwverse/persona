@@ -3,13 +3,13 @@ package hub
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"net/http"
 	"slices"
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/db"
-	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
+	"github.com/nwverse/persona/server/internal/hub/taskcaps"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -19,6 +19,71 @@ import (
 // whichever connected device was active last. It is a choice about the hub's own phone transport (where a tool call
 // is sent, which device a silent push wakes), so it lives in the hub's settings, one value for all clients. With none
 // chosen (Automatic) every call goes where it went before.
+
+// phoneDeviceHints snapshots per-device OS and push kind hints outside h.mu so routing and wake helpers never acquire
+// h.apps.mu or h.push.mu while holding h.mu (h.push callbacks may take h.mu).
+type phoneDeviceHints struct {
+	appsOS  map[string]string
+	pushPad map[string]bool
+}
+
+func (h *Hub) phoneDeviceHints() (hints phoneDeviceHints) {
+	h.apps.mu.Lock()
+	if !h.apps.loaded {
+		ctx, cancel := context.WithTimeout(context.Background(), helloStoreTimeout)
+		h.loadClientAppsLocked(ctx)
+		cancel()
+	}
+	hints.appsOS = taskcaps.AppsOS(h.apps.byCred)
+	h.apps.mu.Unlock()
+	if h.push != nil {
+		h.push.mu.Lock()
+		hints.pushPad = taskcaps.PushIPads(h.push.devices)
+		h.push.mu.Unlock()
+	}
+	return hints
+}
+
+// clientOSLocked is c's best known OS name. The caller holds h.mu, here and in the three below.
+func (h *Hub) clientOSLocked(c *client, hints phoneDeviceHints) string {
+	return taskcaps.DeviceOS(c.osName(), c.device, h.clientOS, hints.appsOS)
+}
+
+// isClientIPadLocked reports whether a connected client is an iPadOS device.
+func (h *Hub) isClientIPadLocked(c *client, hints phoneDeviceHints) bool {
+	return taskcaps.IsIPad(h.clientOSLocked(c, hints), hints.pushPad, c.phoneID, c.pushDevice, c.device)
+}
+
+// isRegIPadLocked reports whether a stored phone tool registration belongs to an iPadOS device.
+func (h *Hub) isRegIPadLocked(r db.PhoneToolRegistration, hints phoneDeviceHints) bool {
+	return taskcaps.IsIPad(taskcaps.DeviceOS("", r.CredentialID, h.clientOS, hints.appsOS), hints.pushPad, r.DeviceID, r.CredentialID)
+}
+
+// isRegIOSPhoneLocked reports whether a stored phone tool registration belongs to an iOS (iPhone) device.
+func (h *Hub) isRegIOSPhoneLocked(r db.PhoneToolRegistration, hints phoneDeviceHints) bool {
+	return !h.isRegIPadLocked(r, hints) && taskcaps.IsIOSPhoneOSName(taskcaps.DeviceOS("", r.CredentialID, h.clientOS, hints.appsOS))
+}
+
+// onlyIPadConnected is the connected iPad's name when an iPad is connected and the hub knows of no other phone (iPhone
+// or Android), connected or not.
+func (h *Hub) onlyIPadConnected() (string, bool) {
+	hints := h.phoneDeviceHints()
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	ipad := h.phoneClientMatchingLocked("", "", hints, false, false)
+	if ipad == nil || h.phoneClientMatchingLocked("", "", hints, true, false) != nil {
+		return "", false
+	}
+	for _, r := range h.phoneTools {
+		if !h.isRegIPadLocked(r, hints) {
+			return "", false
+		}
+	}
+	if taskcaps.KnowsPhone(h.clientOS, h.devtok.devices.Revoked) || taskcaps.KnowsPhone(hints.appsOS, h.devtok.devices.Revoked) {
+		return "", false
+	}
+	return ipad.name, true
+}
 
 // phonePrimaryKey is the hub's setting that holds the chosen primary device.
 const phonePrimaryKey = "phone.primary"
@@ -30,13 +95,10 @@ type phonePrimary struct {
 	Name         string `json:"name,omitempty"`
 }
 
-// phonePrimaryView is the phone object of GET /api/v1/auth/tokens and the answer of PUT /api/v1/phone/primary.
-type phonePrimaryView struct {
-	// Primary is the chosen device's credential; "" is Automatic, also when the chosen credential was revoked.
-	Primary string `json:"primary"`
-	// Candidates are the active credentials whose device offers phone tools: the ones that can be chosen.
-	Candidates []string `json:"candidates"`
-}
+// phonePrimaryView is the phone object of GET /api/v1/auth/tokens and the answer of PUT /api/v1/phone/primary. The
+// wire record moved to hub/httpauth with the token list route (H11, #34788); this alias keeps the root phone
+// routes and their white-box tests on the old name.
+type phonePrimaryView = httpauth.PhonePrimaryView
 
 // loadPhonePrimary reads the chosen primary device at start.
 func (h *Hub) loadPhonePrimary(ctx context.Context) {
@@ -58,16 +120,16 @@ func (h *Hub) loadPhonePrimary(ctx context.Context) {
 // is what its app offers now: a registration is written after the connection learns the tools, and a failed write
 // leaves it behind. Away, it is its latest registration (an older app's, kept under the credential itself, may be left
 // beside it). A primary device that does not offer the tool (that data source is off there, or the tool is another
-// platform's, or it is an iPadOS device asked for a Health/workout tool) leaves the call to the automatic order. The
+// platform's, or it is an iPad and the tool skips those) leaves the call to the automatic order. The
 // caller holds h.mu.
 func (h *Hub) primaryPhoneLocked(tool string, hints phoneDeviceHints) (credential string, offers bool) {
 	id := h.primaryPhone.CredentialID
 	if id == "" {
 		return "", false
 	}
-	health := isPhoneHealthTool(tool)
+	skipIPad := taskcaps.PhoneToolSkipsIPad(tool)
 	if c := h.phoneClientMatchingLocked("", id, hints, false, false); c != nil {
-		if health && h.isClientIPadLocked(c, hints) {
+		if skipIPad && h.isClientIPadLocked(c, hints) {
 			return id, false
 		}
 		return id, tool == "" || c.phoneToolNames[tool]
@@ -81,7 +143,7 @@ func (h *Hub) primaryPhoneLocked(tool string, hints phoneDeviceHints) (credentia
 	if latest == nil {
 		return "", false
 	}
-	if health && h.isRegIPadLocked(*latest, hints) {
+	if skipIPad && h.isRegIPadLocked(*latest, hints) {
 		return id, false
 	}
 	for _, t := range latest.Tools {
@@ -105,7 +167,7 @@ func (h *Hub) primaryPhoneForWithHints(tool string, hints phoneDeviceHints) (cre
 }
 
 // phoneClientMatchingLocked is the connected phone that takes tool ("" any): only credential's connections when it is
-// not empty; real devices before simulators, optionally skipping iPadOS and preferring iOS (for Health/workout tools),
+// not empty; real devices before simulators, optionally skipping iPadOS and preferring iOS,
 // then the one that sent a message last. The caller holds h.mu.
 func (h *Hub) phoneClientMatchingLocked(tool, credential string, hints phoneDeviceHints, skipIPad, preferIOS bool) *client {
 	var best *client
@@ -122,7 +184,7 @@ func (h *Hub) phoneClientMatchingLocked(tool, credential string, hints phoneDevi
 		if skipIPad && h.isClientIPadLocked(c, hints) {
 			continue
 		}
-		ios := preferIOS && h.isClientIOSPhoneLocked(c, hints)
+		ios := preferIOS && !h.isClientIPadLocked(c, hints) && taskcaps.IsIOSPhoneOSName(h.clientOSLocked(c, hints))
 		if best == nil ||
 			(best.sim && !c.sim) ||
 			(best.sim == c.sim && preferIOS && ios != bestIOS && ios) ||
@@ -136,11 +198,11 @@ func (h *Hub) phoneClientMatchingLocked(tool, credential string, hints phoneDevi
 }
 
 // phoneClientLocked is the connected phone that takes tool ("" any): only credential's connections when it is not
-// empty; Health/workout tools skip iPadOS and prefer iOS; real devices before simulators, then the one active last.
+// empty; tools that skip iPads prefer iOS; real devices before simulators, then the one active last.
 // The caller holds h.mu.
 func (h *Hub) phoneClientLocked(tool, credential string, hints phoneDeviceHints) *client {
-	health := isPhoneHealthTool(tool)
-	return h.phoneClientMatchingLocked(tool, credential, hints, health, health)
+	skipIPad := taskcaps.PhoneToolSkipsIPad(tool)
+	return h.phoneClientMatchingLocked(tool, credential, hints, skipIPad, skipIPad)
 }
 
 // phoneClientOf is phoneClientLocked under h.mu: credential's connection, or with credential "" the automatic order.
@@ -204,50 +266,48 @@ func (h *Hub) phonePrimaryView(tokens []db.DeviceToken) phonePrimaryView {
 	return view
 }
 
-// phonePrimaryRoutes: choosing the primary device (full credentials only: an answer-only device puts nothing but its
-// widgets, allowed()).
+// phonePrimaryRoutes mounts PUT /api/v1/phone/primary in httpauth at the same register point in
+// registerAPIRoutes as before (full credentials only: an answer-only device puts nothing but its
+// widgets, allowed()). The root keeps the setting, candidate view and queued-write wake.
 func (h *Hub) phonePrimaryRoutes(api *http.ServeMux) {
-	// The device that takes phone calls first, or Automatic with credential_id "": Settings › Devices on iPhone and iPad.
-	api.HandleFunc("PUT /api/v1/phone/primary", func(w http.ResponseWriter, r *http.Request) {
-		var body struct {
-			CredentialID *string `json:"credential_id"`
+	httpauth.RegisterPhonePrimaryRoutes(api, h.phonePrimaryDeps())
+}
+
+func (h *Hub) phonePrimaryDeps() httpauth.PhonePrimaryDeps {
+	return httpauth.PhonePrimaryDeps{Choose: h.choosePhonePrimary}
+}
+
+// choosePhonePrimary validates the already-trimmed credential against the active phone-offering
+// devices, persists it and returns the view to answer. The HTTP decoding and status mapping live in
+// httpauth.
+func (h *Hub) choosePhonePrimary(ctx context.Context, id string) (phonePrimaryView, error) {
+	if h.store == nil {
+		return phonePrimaryView{}, httpauth.ErrNoDatabase
+	}
+	// One choice written at a time, so the setting and what calls read agree on the last one. Not under h.mu:
+	// the hub's global lock never waits on the database (#5358).
+	h.primaryPhoneMu.Lock()
+	defer h.primaryPhoneMu.Unlock()
+	tokens, err := h.store.DeviceTokens(ctx)
+	if err != nil {
+		return phonePrimaryView{}, err
+	}
+	var next phonePrimary
+	if id != "" {
+		i := slices.IndexFunc(tokens, func(t db.DeviceToken) bool { return t.ID == id && t.RevokedAt == nil })
+		if i < 0 || !slices.Contains(h.phonePrimaryView(tokens).Candidates, id) {
+			return phonePrimaryView{}, httpauth.ErrPhonePrimaryNotCandidate
 		}
-		if err := decodeJSONBody(w, r, &body, 4<<10); err != nil || body.CredentialID == nil {
-			writeBodyErr(w, err, errors.New("credential_id is required"))
-			return
-		}
-		if h.store == nil {
-			writeErr(w, http.StatusServiceUnavailable, errors.New("no database"))
-			return
-		}
-		// One choice written at a time, so the setting and what calls read agree on the last one. Not under h.mu:
-		// the hub's global lock never waits on the database (#5358).
-		h.primaryPhoneMu.Lock()
-		defer h.primaryPhoneMu.Unlock()
-		tokens, err := h.store.DeviceTokens(r.Context())
-		if err != nil {
-			writeErr(w, http.StatusInternalServerError, err)
-			return
-		}
-		var next phonePrimary
-		if id := strings.TrimSpace(*body.CredentialID); id != "" {
-			i := slices.IndexFunc(tokens, func(t db.DeviceToken) bool { return t.ID == id && t.RevokedAt == nil })
-			if i < 0 || !slices.Contains(h.phonePrimaryView(tokens).Candidates, id) {
-				writeErrCode(w, http.StatusConflict, "not_a_phone", i18n.Err("hub-phone_primary.not_candidate"))
-				return
-			}
-			next = phonePrimary{CredentialID: id, Name: tokens[i].Name}
-		}
-		if err := h.store.PutSetting(r.Context(), phonePrimaryKey, next); err != nil {
-			writeErr(w, http.StatusInternalServerError, err)
-			return
-		}
-		h.mu.Lock()
-		h.primaryPhone = next
-		h.mu.Unlock()
-		h.wakePhoneWrites() // writes queued for the previous choice may go now
-		writeJSON(w, h.phonePrimaryView(tokens))
-	})
+		next = phonePrimary{CredentialID: id, Name: tokens[i].Name}
+	}
+	if err := h.store.PutSetting(ctx, phonePrimaryKey, next); err != nil {
+		return phonePrimaryView{}, err
+	}
+	h.mu.Lock()
+	h.primaryPhone = next
+	h.mu.Unlock()
+	h.wakePhoneWrites() // writes queued for the previous choice may go now
+	return h.phonePrimaryView(tokens), nil
 }
 
 // withStandInNote tells the model which device answered when a primary device is chosen and another one took the
@@ -277,7 +337,7 @@ func withStandInNote(r proto.ToolResult, device, primary string) proto.ToolResul
 			}
 		}
 	}
-	// TextResult builds the block in the proto package (see compat.AnnotateHealthSnapshot).
+	// TextResult builds the block in the proto package (see compat.AnnotatePhoneToolResult).
 	r.Content = append(r.Content, proto.TextResult(note, false).Content...)
 	return r
 }

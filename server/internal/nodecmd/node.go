@@ -14,14 +14,14 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/agentexec/builtin"
-	"github.com/nwverse/persona/server/internal/agentexec/terminaldetectors"
 	"github.com/nwverse/persona/server/internal/clitext"
 	"github.com/nwverse/persona/server/internal/errreport/nodeerrors"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/node"
-	"github.com/nwverse/persona/server/internal/node/modelrunreg"
+	"github.com/nwverse/persona/server/internal/node/agentexec"
+	"github.com/nwverse/persona/server/internal/node/agentexec/terminaldetectors"
+	machinelocal "github.com/nwverse/persona/server/internal/node/machineops/local"
 	"github.com/nwverse/persona/server/internal/node/netdiag"
 	"github.com/nwverse/persona/server/internal/nodeupdate"
 	"github.com/nwverse/persona/server/internal/osproc"
@@ -50,9 +50,13 @@ const NodeUsage = `  personad node --stdio     run the node protocol on stdin/st
   personad node doctor [--json] [--fix]
                            read-only check of this machine's node: node.sock / runtime.sock answer, the generated hook,
                            MCP and plugin files match this binary, the programs they run exist, claude's version, the
-                           Mac LaunchAgent's ProcessType, and whether what claude reads at start can be read;
-                           --fix rewrites Persona's own generated files, and on a Mac writes ProcessType=Interactive
-                           into the LaunchAgent and reloads it (docs/integrations/claude-integration.md "Self-check")
+                           Mac LaunchAgent's ProcessType, Linux systemd memory protection, and whether what claude reads
+                           at start can be read; --fix rewrites Persona's own generated files, and on a Mac writes
+                           ProcessType=Interactive into the LaunchAgent and reloads it (docs/integrations/claude-integration.md "Self-check")
+  personad node protect [--yes] [--undo] [--dry-run]
+                           Linux: install or remove (--undo) systemd cgroup/OOM memory protection drop-ins
+                           (90-persona-protect.conf) for user slices and Persona control-plane services; --dry-run
+                           prints the planned drop-ins and sudo script without modifying files
   personad node reset-uid   give this computer a new machine uid (~/.persona/machine-uid): for a virtual machine cloned
                            with another's home directory, which hubs would take for that one (docs/server/mesh.md)
 ` + agyProfileUsage
@@ -192,8 +196,16 @@ func runResident(ctx context.Context, b Build, supervised, macService bool) erro
 	// up on this Mac: signed now, and run again before serving, as a rollback is (docs/operations/mac-node-signing.md).
 	signed := !updater.RestartRequired() && updater.SignInstalled(ctx)
 	if updater.RestartRequired() || signed {
-		check, err := residentReplacementInfo(ctx, updater.Executable(), b.Program)
+		image, err := openResidentImage(updater.Executable())
 		if err != nil {
+			return err
+		}
+		defer image.file.Close()
+		check, err := residentReplacementInfo(ctx, image.path, b.Program)
+		if err != nil {
+			return err
+		}
+		if err := image.validate(); err != nil {
 			return err
 		}
 		files, err := prepareResidentRecovery(transport, check)
@@ -201,13 +213,18 @@ func runResident(ctx context.Context, b Build, supervised, macService bool) erro
 			return err
 		}
 		if files == nil {
+			if node.ResidentHandoverSupported {
+				markRestart(log.Default())
+				return (&residentExec{image: image}).exec()
+			}
 			return spawnResidentReplacement(updater.Executable(), dataDir, transport, nil, log.Default())
 		}
 		defer files.Close()
-		return files.Exec(updater.Executable(), os.Args, os.Environ())
+		return (&residentExec{files: files, image: image}).exec()
 	}
 	node.SetResident(b.Program, b.Version)
 	logger := residentLogger()
+	initLinuxMemoryProtection(ctx, "node", logger.Printf)
 	stopIdleSleepHold := node.StartIdleSleepHold(ctx, logger)
 	defer stopIdleSleepHold()
 	// Before anything is served: runners an earlier node process handed over are kept for the first connection to take
@@ -224,7 +241,7 @@ func runResident(ctx context.Context, b Build, supervised, macService bool) erro
 	}
 	reload.SetLogger(logger)
 	type residentHandover struct {
-		files    *node.ResidentFiles
+		files    *residentExec
 		updateID string
 	}
 	handover := make(chan residentHandover, 1)
@@ -268,11 +285,9 @@ func runResident(ctx context.Context, b Build, supervised, macService bool) erro
 			return
 		}
 	}()
-	// Process-level capability registry: register the claude/codex/agy model.run
-	// adapters once, before any connection is served. It is read-only afterwards and
-	// shared by every connection's Node; the adapters stay stateless and receive the
-	// per-connection Node on each request.
-	driverRegistry := modelrunreg.NewRegistry()
+	// Process-level capability registry: what every connection's Node shares, and where connected drivers join. The CLIs
+	// a node runs itself read that node's launchers and accounts, so they are in its own table (node/model_adapters.go).
+	driverRegistry := &agentexec.Registry{}
 	// The four built-in terminal family detectors share the same process-level
 	// registry. Registration is fixed and unique, so a failure is a programming
 	// error; the arbitrator reads this Detectors table at scan time.
@@ -282,7 +297,7 @@ func runResident(ctx context.Context, b Build, supervised, macService bool) erro
 	// The four built-in driver descriptors own their canonical keys as
 	// built-in slots, so a relay runtime claiming the same family is arbitrated
 	// to the built-in instead of overwriting it (W7-2c).
-	if err := builtin.Register(driverRegistry); err != nil {
+	if err := agentexec.RegisterBuiltins(driverRegistry); err != nil {
 		return fmt.Errorf("register builtin driver descriptors: %w", err)
 	}
 	runtimeHost := node.NewRuntimeHost(b.Version, dataDir, local.RuntimePath)
@@ -292,11 +307,10 @@ func runResident(ctx context.Context, b Build, supervised, macService bool) erro
 	configureResidentRuntimeHost(runtimeHost, handoverPipe)
 	runtimeHost.EnableAutoCompanions()
 	err = node.AttachWithTransport(ctx, func() (*node.Node, error) {
-		n, err := node.New(b.Version, bindMachineProbes, bindTelemetryRelay)
+		n, err := node.New(b.Version, node.WithCodexUsageCLI(node.SystemCodexUsageCLI), node.WithDriverRegistry(driverRegistry), bindMachineProbes, bindTelemetryRelay, bindStopLoss)
 		if err == nil {
 			n.SetUpdater(updater)
 			n.SetResidentReload(reload)
-			n.SetDriverRegistry(driverRegistry)
 			n.Program = b.Program
 			n.Edition = b.Edition
 		}
@@ -332,7 +346,7 @@ func runResident(ctx context.Context, b Build, supervised, macService bool) erro
 			return restartErr
 		}
 		logger.Printf("restarting on %s with the retained attach listener", updater.Executable())
-		execErr := ho.files.Exec(updater.Executable(), os.Args, os.Environ())
+		execErr := ho.files.exec()
 		if execErr != nil && ho.updateID != "" {
 			_ = updater.RollbackKeepCurrent(ho.updateID)
 		}
@@ -375,7 +389,7 @@ var residentHandoverUpdateAttempts = 2
 // residentHandoverUpdateAttempts attempts for a fast closed connection; an acknowledgement deadline is terminal on the
 // first attempt so the reported failure stays inside the manager confirmation window. Every terminal outcome rolls the
 // update back and reports the real reason.
-func (p residentHandoverPlan) attempt(ctx context.Context, reason, updateID string) (files *node.ResidentFiles, handover, stop bool) {
+func (p residentHandoverPlan) attempt(ctx context.Context, reason, updateID string) (files *residentExec, handover, stop bool) {
 	gen := uint64(0)
 	if p.reload != nil {
 		gen = p.reload.ServingGen()
@@ -445,7 +459,7 @@ func (p residentHandoverPlan) abortHandover(ctx context.Context, updateID string
 	}
 }
 
-func (p residentHandoverPlan) run(ctx context.Context, reason, updateID string, final bool) (files *node.ResidentFiles, handover, stop bool, announceErr error) {
+func (p residentHandoverPlan) run(ctx context.Context, reason, updateID string, final bool) (files *residentExec, handover, stop bool, announceErr error) {
 	if updateID != "" {
 		target := p.updater.PendingTarget(updateID)
 		if err := p.updater.BeginDrain(updateID); err != nil {
@@ -462,7 +476,24 @@ func (p residentHandoverPlan) run(ctx context.Context, reason, updateID string, 
 	if preflightFn == nil {
 		preflightFn = preflightResidentReplacement
 	}
-	check, err := preflightFn(ctx, p.logger, p.updater.Executable(), p.program)
+	path := p.updater.Executable()
+	var image *residentImage
+	if node.ResidentHandoverSupported {
+		var err error
+		image, err = openResidentImage(path)
+		if err != nil {
+			p.logger.Printf("resident reload: cannot open replacement: %v", err)
+			abortKeepCurrent(err)
+			return nil, false, false, nil
+		}
+		defer func() {
+			if !handover {
+				image.file.Close()
+			}
+		}()
+		path = image.path
+	}
+	check, err := preflightFn(ctx, p.logger, path, p.program)
 	if err != nil {
 		abortKeepCurrent(err)
 		return nil, false, false, nil
@@ -484,13 +515,14 @@ func (p residentHandoverPlan) run(ctx context.Context, reason, updateID string, 
 		if prepareExecFn == nil {
 			prepareExecFn = p.transport.PrepareExec
 		}
-		var err error
-		if files, err = prepareExecFn(*check); err != nil {
+		retained, err := prepareExecFn(*check)
+		if err != nil {
 			p.reload.Resume()
 			abortKeepCurrent(err)
 			p.logger.Printf("resident reload: cannot retain the attach listener; keeping the current node: %v", err)
 			return nil, false, false, nil
 		}
+		files = &residentExec{files: retained}
 	}
 	if ctx.Err() != nil {
 		files.Close()
@@ -523,6 +555,17 @@ func (p residentHandoverPlan) run(ctx context.Context, reason, updateID string, 
 			abortKeepCurrent(handoverErr)
 		}
 		return nil, false, false, err
+	}
+	if image != nil {
+		if err := image.validate(); err != nil {
+			files.Close()
+			p.reload.Resume()
+			p.reload.CancelAnnouncement()
+			p.logger.Printf("resident reload: keeping the current node: %v", err)
+			abortKeepCurrent(err)
+			return nil, false, false, nil
+		}
+		files.image = image
 	}
 	return files, true, false, nil
 }
@@ -665,7 +708,7 @@ func resetMachineUID() error {
 	if err != nil {
 		return err
 	}
-	uid, err := node.ResetMachineUID(identity.DataDir(home))
+	uid, err := machinelocal.ResetMachineUID(identity.DataDir(home))
 	if err != nil {
 		return err
 	}

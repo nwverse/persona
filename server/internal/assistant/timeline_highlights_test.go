@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
 	"github.com/nwverse/persona/server/internal/assistant/saved"
 	"github.com/nwverse/persona/server/internal/assistant/views"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -302,19 +303,14 @@ func TestTimelineHighlightsBusOverlayDurableAndOldNodeCompat(t *testing.T) {
 	}
 
 	// Live pending interaction on turn 4 (supervision ask_user) + a folded child card that must be ignored!
-	s.fleet.mu.Lock()
-	if s.fleet.interactions == nil {
-		s.fleet.interactions = map[string]*pending{}
-	}
-	s.fleet.interactions["ix_live_sup"] = &pending{ix: proto.Interaction{
+	pendCard(s, cardbooktest.Card{Ix: proto.Interaction{
 		ID: "ix_live_sup", MachineID: "server", SessionID: "main-chat", Kind: proto.IxQuestion,
 		ToolName: "ask_user", ToolUseID: "call_sup_live", CreatedAt: t0.Add(31 * time.Minute),
-	}}
-	s.fleet.interactions["ix_folded_child"] = &pending{ix: proto.Interaction{
+	}})
+	pendCard(s, cardbooktest.Card{Ix: proto.Interaction{
 		ID: "ix_folded_child", MachineID: "server", SessionID: "child-sub", Kind: proto.IxPermission,
 		FoldedUnder: "main-chat", CreatedAt: t0.Add(time.Minute),
-	}}
-	s.fleet.mu.Unlock()
+	}})
 
 	b := NewBusHub(BusOptions{Hub: "http://127.0.0.1:1", Token: "test-only", Devices: &fakeDevices{}})
 	b.helloOnce.Do(func() { close(b.helloed) })
@@ -782,45 +778,41 @@ func TestTimelineHighlightsStrictDecisionAndNeedsYouRules(t *testing.T) {
 	// - Turn 21: claimed=true (resolution already in flight) -> must NOT mark needs_you.
 	// - Turn 25: MirrorOf != "" (display copy of another conversation's card) -> must NOT mark needs_you.
 	// - Turn 26: route != nil (still climbing supervisor ladder) -> must NOT mark needs_you.
-	s.fleet.mu.Lock()
-	s.fleet.interactions = map[string]*pending{
-		"ix_owner_live": {ix: proto.Interaction{
-			ID: "ix_owner_live", MachineID: "server", SessionID: "main-sup", Kind: proto.IxQuestion,
-			ToolName: "ask_user", ToolUseID: "call_live_owner",
-			ToolInput: json.RawMessage(`{"why_owner":"priority"}`),
-			CreatedAt: t0.Add(180*time.Minute + 5*time.Second),
-		}},
-		"ix_delegating": {ix: proto.Interaction{
-			ID: "ix_delegating", MachineID: "server", SessionID: "main-sup", Kind: proto.IxQuestion,
-			ToolName: "ask_user", ToolUseID: "call_delegating", Delegating: true,
-			CreatedAt: t0.Add(190*time.Minute + 5*time.Second),
-		}},
-		"ix_internal": {ix: proto.Interaction{
-			ID: "ix_internal", MachineID: "server", SessionID: "main-sup", Kind: proto.IxQuestion,
-			ToolName: "ask_user", ToolUseID: "call_internal",
-			ToolInput: json.RawMessage(`{"decision_scope":"internal"}`),
-			CreatedAt: t0.Add(200*time.Minute + 5*time.Second),
-		}},
-		"ix_claimed": {
-			claimed: true,
-			ix: proto.Interaction{
-				ID: "ix_claimed", MachineID: "server", SessionID: "main-sup", Kind: proto.IxQuestion,
-				ToolName: "ask_user", CreatedAt: t0.Add(210*time.Minute + 5*time.Second),
-			},
+	pendCard(s, cardbooktest.Card{Ix: proto.Interaction{
+		ID: "ix_owner_live", MachineID: "server", SessionID: "main-sup", Kind: proto.IxQuestion,
+		ToolName: "ask_user", ToolUseID: "call_live_owner",
+		ToolInput: json.RawMessage(`{"why_owner":"priority"}`),
+		CreatedAt: t0.Add(180*time.Minute + 5*time.Second),
+	}})
+	pendCard(s, cardbooktest.Card{Ix: proto.Interaction{
+		ID: "ix_delegating", MachineID: "server", SessionID: "main-sup", Kind: proto.IxQuestion,
+		ToolName: "ask_user", ToolUseID: "call_delegating", Delegating: true,
+		CreatedAt: t0.Add(190*time.Minute + 5*time.Second),
+	}})
+	pendCard(s, cardbooktest.Card{Ix: proto.Interaction{
+		ID: "ix_internal", MachineID: "server", SessionID: "main-sup", Kind: proto.IxQuestion,
+		ToolName: "ask_user", ToolUseID: "call_internal",
+		ToolInput: json.RawMessage(`{"decision_scope":"internal"}`),
+		CreatedAt: t0.Add(200*time.Minute + 5*time.Second),
+	}})
+	pendCard(s, cardbooktest.Card{
+		Claimed: true,
+		Ix: proto.Interaction{
+			ID: "ix_claimed", MachineID: "server", SessionID: "main-sup", Kind: proto.IxQuestion,
+			ToolName: "ask_user", CreatedAt: t0.Add(210*time.Minute + 5*time.Second),
 		},
-		"ix_mirror": {ix: proto.Interaction{
-			ID: "ix_mirror", MachineID: "server", SessionID: "main-sup", Kind: proto.IxQuestion,
-			MirrorOf: "ix_child_orig", CreatedAt: t0.Add(250*time.Minute + 5*time.Second),
-		}},
-		"ix_routed": {
-			route: &askRoute{},
-			ix: proto.Interaction{
-				ID: "ix_routed", MachineID: "server", SessionID: "main-sup", Kind: proto.IxQuestion,
-				ToolName: "ask_user", CreatedAt: t0.Add(260*time.Minute + 5*time.Second),
-			},
+	})
+	pendCard(s, cardbooktest.Card{Ix: proto.Interaction{
+		ID: "ix_mirror", MachineID: "server", SessionID: "main-sup", Kind: proto.IxQuestion,
+		MirrorOf: "ix_child_orig", CreatedAt: t0.Add(250*time.Minute + 5*time.Second),
+	}})
+	pendCard(s, cardbooktest.Card{
+		Route: cardbooktest.HeldBy("", "", nil, nil, time.Time{}),
+		Ix: proto.Interaction{
+			ID: "ix_routed", MachineID: "server", SessionID: "main-sup", Kind: proto.IxQuestion,
+			ToolName: "ask_user", CreatedAt: t0.Add(260*time.Minute + 5*time.Second),
 		},
-	}
-	s.fleet.mu.Unlock()
+	})
 
 	b := NewBusHub(BusOptions{Hub: "http://127.0.0.1:1", Token: "test-only", Devices: &fakeDevices{}})
 	b.helloOnce.Do(func() { close(b.helloed) })
@@ -988,19 +980,15 @@ func TestTimelineHighlightsDensityCap120TurnSupervisorFixture(t *testing.T) {
 		CreatedAt: t0.Add(118*5*time.Minute + 15*time.Second),
 		Tasks:     marshalPlanTasks([]PlanTask{{Title: "Publish release", OwnerStep: "outward", ConfirmOutbound: &noOutbound}}),
 	})
-	s.fleet.mu.Lock()
-	s.fleet.interactions = map[string]*pending{
-		"ix_del_119": {ix: proto.Interaction{
-			ID: "ix_del_119", MachineID: "server", SessionID: "sup-120", Kind: proto.IxQuestion,
-			ToolName: "ask_user", Delegating: true, CreatedAt: t0.Add(119*5*time.Minute + 15*time.Second),
-		}},
-		"ix_live_120": {ix: proto.Interaction{
-			ID: "ix_live_120", MachineID: "server", SessionID: "sup-120", Kind: proto.IxQuestion,
-			ToolName: "ask_user", ToolInput: json.RawMessage(`{"why_owner":"priority"}`),
-			CreatedAt: t0.Add(120*5*time.Minute + 15*time.Second),
-		}},
-	}
-	s.fleet.mu.Unlock()
+	pendCard(s, cardbooktest.Card{Ix: proto.Interaction{
+		ID: "ix_del_119", MachineID: "server", SessionID: "sup-120", Kind: proto.IxQuestion,
+		ToolName: "ask_user", Delegating: true, CreatedAt: t0.Add(119*5*time.Minute + 15*time.Second),
+	}})
+	pendCard(s, cardbooktest.Card{Ix: proto.Interaction{
+		ID: "ix_live_120", MachineID: "server", SessionID: "sup-120", Kind: proto.IxQuestion,
+		ToolName: "ask_user", ToolInput: json.RawMessage(`{"why_owner":"priority"}`),
+		CreatedAt: t0.Add(120*5*time.Minute + 15*time.Second),
+	}})
 
 	// Add 8 supervisor pending_review to-dos: none may mark needs_you.
 	s.todos.mu.Lock()
@@ -1083,27 +1071,4 @@ func TestTimelineHighlightsDensityCap120TurnSupervisorFixture(t *testing.T) {
 		t.Fatalf("needs_you count = %d (u118=%v u119=%v u120=%v), want exactly 2 on u118 and u120",
 			needsYouCount, byID["u118#0"], byID["u119#0"], byID["u120#0"])
 	}
-
-	// Short conversation (<10 turns): keeps at least 1 decision/conclusion turn, exempting stars and needs_you.
-	t.Run("short_conversation_keeps_at_least_one", func(t *testing.T) {
-		shortInputs := []proto.UserInputPosition{
-			{ID: "s1#0", Seq: 1, Marks: []string{proto.MarkStarred}},
-			{ID: "s2#0", Seq: 3, Marks: []string{proto.MarkConclusion}},
-			{ID: "s3#0", Seq: 5, Marks: []string{proto.MarkDecision}},
-			{ID: "s4#0", Seq: 7, Marks: []string{proto.MarkNeedsYou}},
-		}
-		views.CapTimelineImportanceDensity(shortInputs, nil)
-		if !slices.Equal(shortInputs[0].Marks, []string{proto.MarkStarred}) {
-			t.Fatalf("star lost on short chat: %v", shortInputs[0].Marks)
-		}
-		if len(shortInputs[1].Marks) != 0 {
-			t.Fatalf("lower-priority conclusion should be capped on 4-turn chat: %v", shortInputs[1].Marks)
-		}
-		if !slices.Equal(shortInputs[2].Marks, []string{proto.MarkDecision}) {
-			t.Fatalf("short chat must keep at least 1 decision/conclusion turn: %v", shortInputs[2].Marks)
-		}
-		if !slices.Equal(shortInputs[3].Marks, []string{proto.MarkNeedsYou}) {
-			t.Fatalf("needs_you lost on short chat: %v", shortInputs[3].Marks)
-		}
-	})
 }

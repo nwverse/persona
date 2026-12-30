@@ -38,15 +38,15 @@ func (h *Hub) publicUIPlacementOwner() assistantwire.UIPlacementOwnerRef {
 	}
 }
 
-// Read both capabilities on the same live connection. The public owner need not be the default assistant.
-func (h *Hub) placementManager(id string) (*busConn, bool) {
+// Read capabilities on the same live connection. The public owner need not be the default assistant.
+func (h *Hub) placementManager(id string) (*busConn, []string) {
 	h.bus.mu.Lock()
 	defer h.bus.mu.Unlock()
 	conn := h.bus.current[id]
 	if conn == nil || conn.ident.Role != bus.RoleManager || !slices.Contains(conn.presence.Capabilities, assistantwire.CapabilityUIPlacementsV1) {
-		return nil, false
+		return nil, nil
 	}
-	return conn, slices.Contains(conn.presence.Capabilities, assistantwire.CapabilityUIPlacementsEntryPresentationV1)
+	return conn, conn.presence.Capabilities
 }
 
 func (h *Hub) forwardUIPlacements(w http.ResponseWriter, r *http.Request) {
@@ -63,8 +63,13 @@ func (h *Hub) forwardUIPlacements(w http.ResponseWriter, r *http.Request) {
 		}
 		id = target
 	}
-	c, presentation := h.placementManager(id)
-	if c == nil || (r.URL.Query().Has("view") && !presentation) {
+	if !assistantwire.ValidUIPlacementQueries(r.URL.Query()) {
+		w.WriteHeader(http.StatusBadRequest)
+		writeJSON(w, assistantwire.UIPlacementRejection{Code: assistantwire.UIPlacementRejectCodeInvalidOperation})
+		return
+	}
+	c, capabilities := h.placementManager(id)
+	if c == nil || !assistantwire.UIPlacementCapabilitiesMet(r.Pattern, r.URL.Query(), capabilities) {
 		if h.busConnOf(id) == nil {
 			writeErrCode(w, http.StatusServiceUnavailable, assistantwire.CodeAssistantOffline, errAssistantOffline)
 		} else {
@@ -77,8 +82,7 @@ func (h *Hub) forwardUIPlacements(w http.ResponseWriter, r *http.Request) {
 }
 
 func isUIPlacementsRoute(pattern string) bool {
-	return pattern == assistantwire.RouteUIPlacementsGet || pattern == assistantwire.RouteUIPlacementsPatch ||
-		pattern == assistantwire.RoutePrivatePlacementsGet || pattern == assistantwire.RoutePrivatePlacementsPatch
+	return assistantwire.IsUIPlacementRoute(pattern)
 }
 
 // A public invalidation is only ever accepted from the same Manager that serves the public routes.

@@ -11,6 +11,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/parkconsent"
 	"github.com/nwverse/persona/server/internal/assistant/parkwaitguard"
 	"github.com/nwverse/persona/server/internal/assistant/parkwatch"
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
 	"github.com/nwverse/persona/server/internal/db"
@@ -142,7 +143,7 @@ func committedDue(t Todo, plan *TaskPlan, loc *time.Location) time.Time {
 // autonomousParkDelay reports whether self's internal date park p of supervised task t parks with no owner card (under
 // autonomous, for a trusted supervisor, within parkconsent.Autonomous's limits), rewording a consent wake the hub filled in.
 func (s *Service) autonomousParkDelay(ctx context.Context, self string, t Todo, p *Parked) bool {
-	if eff := s.settings(ctx); t.Supervision == nil || !eff.autonomousOn() || !s.isTrustedSupervisorID(ctx, eff, self) {
+	if eff := s.settings(ctx); t.Supervision == nil || !eff.Permissions.Autonomous() || !s.isTrustedSupervisorID(ctx, eff, self) {
 		return false // an unsupervised task takes the guided path, which refuses its park
 	}
 	if plan, _ := s.loadPlan(ctx, t.PlanID); !parkconsent.Autonomous(p.Until, time.Now(), committedDue(t, plan, s.location(ctx)), internalParkChain(t.Supervision)) {
@@ -177,7 +178,7 @@ func pendingParkDelay(v *Supervision) (*TaskReview, *parkDelayState) {
 }
 
 // parkDelayOptionID maps the label chosen on this ask to its stable option id.
-func parkDelayOptionID(a *acceptAsk, label string) string {
+func parkDelayOptionID(a *acceptance.Ask, label string) string {
 	for i := 0; a != nil && i < len(a.Options); i++ {
 		if a.Options[i].Label == label {
 			return string(a.Options[i].ID)
@@ -189,7 +190,7 @@ func parkDelayOptionID(a *acceptAsk, label string) string {
 // decideParkDelay handles an explicit answer to the internal-delay consent. The decision row and answered ask are
 // already committed by the ordinary option/text path. Unlike an ordinary needs_user answer, nothing is relayed to
 // the worker: agreeing appends the requested park, and every other answer returns the task to its supervisor now.
-func (s *Service) decideParkDelay(ctx context.Context, t Todo, a *acceptAsk, label string, told bool) error {
+func (s *Service) decideParkDelay(ctx context.Context, t Todo, a *acceptance.Ask, label string, told bool) error {
 	r, pending := pendingParkDelay(t.Supervision)
 	if r == nil || !r.At.Equal(a.AskedAt) {
 		return errParkDelayNotPending
@@ -225,10 +226,6 @@ func (s *Service) decideParkDelay(ctx context.Context, t Todo, a *acceptAsk, lab
 				}
 			}
 			v.Reviews = append(v.Reviews, pr)
-			if len(v.Reviews) > 20 {
-				copy(v.Reviews, v.Reviews[len(v.Reviews)-20:])
-				v.Reviews = v.Reviews[:20]
-			}
 			v.State = reviewParked
 			cr = &v.Reviews[len(v.Reviews)-2]
 		} else {
@@ -262,6 +259,9 @@ func (s *Service) decideParkDelay(ctx context.Context, t Todo, a *acceptAsk, lab
 	g := superviseSignal{Todo: t.ID, Kind: sigCheck, Report: checkDecidedReport,
 		Key: checkDecidedReport + "@" + a.AskedAt.UTC().Format(time.RFC3339Nano), Detail: choice,
 		Decision: s.signalDecision(ctx, a), Told: told}
+	if imgs, _, _ := taskapp.DecisionReplyImagesFromContext(ctx); len(imgs) > 0 {
+		g.DecisionImageAskKey = taskapp.DecisionReplyAskKey(a.AskedAt)
+	}
 	if ag := scheduleAgent(t); ag.SessionID != "" {
 		g.Machine, g.Session = ag.MachineID, ag.SessionID
 	}

@@ -17,32 +17,6 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-func memoryDreamMessages(items []proto.Item, after int) ([]string, int) {
-	messages, _, seq := memorydream.Messages(items, after, memoryDreamUserText)
-	return messages, seq
-}
-
-func TestMemoryDreamUsesOnlyNewUserText(t *testing.T) {
-	const legacyWake = "⏰（Persona 叫醒你，第 1 次）你上一轮停下时说在等「检查完成」" // i18n-ignore: legacy injected prompt
-	items := []proto.Item{
-		{Seq: 1, Role: "user", Kind: proto.KindText, Text: "older"},
-		{Seq: 2, Role: "user", Kind: proto.KindText, Text: "first"},
-		{Seq: 3, Role: "user", Kind: proto.KindText, Text: "automation", Source: &proto.MessageSource{Kind: proto.SourceConversation}},
-		{Seq: 4, Role: "assistant", Kind: proto.KindText, Text: "reply"},
-		{Seq: 5, Role: "user", Kind: proto.KindText, Text: "tool result", ToolUseID: "tool"},
-		{Seq: 6, Role: "user", Kind: proto.KindText, Text: "second"},
-		{Seq: 7, Role: "user", Kind: proto.KindText, Text: "truncated", FullSize: 42},
-		{Seq: 8, Role: "user", Kind: proto.KindText, Text: legacyWake, ClientMsgID: "typed-by-user"},
-		{Seq: 9, Role: "user", Kind: proto.KindText, Text: "new wake-up text", Injected: &proto.Injected{Kind: proto.InjectedFollowup, State: "wake"}},
-		{Seq: 10, Role: "user", Kind: proto.KindText, Text: legacyWake},
-		{Seq: 11, Role: "user", Kind: proto.KindText, Text: "relayed from another chat", From: "worker"},
-	}
-	messages, seq := memoryDreamMessages(items, 1)
-	if !reflect.DeepEqual(messages, []string{"first", "second", legacyWake}) || seq != 8 {
-		t.Fatalf("messages = %q, seq = %d", messages, seq)
-	}
-}
-
 type dreamTestHub struct {
 	Hub        Hub
 	reads      int
@@ -93,13 +67,12 @@ func TestMemoryDreamProcessesIdleMainOnce(t *testing.T) {
 	setSettings(t, s, func(v *Settings) {
 		v.Main, v.MainMachineID, v.MachineID = "main", "server", "server"
 	})
+	f.setHello(func(h *Hello) { h.Assistant.MemoryDreamingOff = true })
 	s.memoryDreams().DreamPreferencesNow(ctx)
 	if f.judged != 0 {
 		t.Fatal("disabled dreaming called the model")
 	}
-	f.mu.Lock()
-	f.hello.Assistant.MemoryDreaming = true
-	f.mu.Unlock()
+	f.setHello(func(h *Hello) { h.Assistant.MemoryDreamingOff = false })
 	s.memoryDreams().DreamPreferencesNow(ctx)
 	if f.judged != 0 || len(h.writes) != 0 {
 		t.Fatal("a transcript with only injected text triggered memory dreaming")
@@ -228,14 +201,17 @@ func TestMemoryDreamSettingHTTP(t *testing.T) {
 		}
 		return v
 	}
-	if get().MemoryDreaming {
-		t.Fatal("default memory_dreaming = true, want false")
+	if !get().MemoryDreaming {
+		t.Fatal("default memory_dreaming = false, want true")
 	}
 
-	// manager.json fallback applies while Settings.MemoryDreaming is nil.
-	f.setHello(func(h *Hello) { h.Assistant.MemoryDreaming = true })
+	f.setHello(func(h *Hello) { h.Assistant.MemoryDreamingOff = true })
+	if get().MemoryDreaming {
+		t.Fatal("manager.json false fallback did not surface in GET")
+	}
+	f.setHello(func(h *Hello) { h.Assistant.MemoryDreamingOff = false })
 	if !get().MemoryDreaming {
-		t.Fatal("manager.json fallback did not surface in GET")
+		t.Fatal("manager.json default-on fallback did not surface in GET")
 	}
 
 	// Explicit manager target required and read-only rejected.
@@ -255,21 +231,15 @@ func TestMemoryDreamSettingHTTP(t *testing.T) {
 		t.Fatal("rejected PUT mutated memory_dreaming")
 	}
 
-	// Saved false overrides manager.json true, and saved true overrides manager.json false.
+	// Saved false overrides manager.json default/true, and saved true overrides manager.json false.
 	for _, want := range []bool{false, true} {
-		if !want {
-			f.mu.Lock()
-			f.hello.Assistant.MemoryDreaming = true
-			f.mu.Unlock()
-		} else {
-			f.mu.Lock()
-			f.hello.Assistant.MemoryDreaming = false
-			f.mu.Unlock()
-		}
+		f.mu.Lock()
+		f.hello.Assistant.MemoryDreamingOff = want
+		f.mu.Unlock()
 		w, view := permissionSettingsRequest(t, s, http.MethodPut, "/api/v1/assistant", s.managerIdentity(), "full",
 			map[bool]string{false: `{"memory_dreaming":false}`, true: `{"memory_dreaming":true}`}[want])
-		if w.Code != http.StatusOK || view.MemoryDreaming != want || get().MemoryDreaming != want || s.memoryDreaming(ctx) != want {
-			t.Fatalf("PUT %v: code=%d view=%v get=%v effective=%v", want, w.Code, view.MemoryDreaming, get().MemoryDreaming, s.memoryDreaming(ctx))
+		if w.Code != http.StatusOK || view.MemoryDreaming != want || get().MemoryDreaming != want || s.memoryDreamingOn(ctx, s.settings(ctx)) != want {
+			t.Fatalf("PUT %v: code=%d view=%v get=%v effective=%v", want, w.Code, view.MemoryDreaming, get().MemoryDreaming, s.memoryDreamingOn(ctx, s.settings(ctx)))
 		}
 	}
 
@@ -331,7 +301,7 @@ func TestMemoryDreamApprovalTitleLocalized(t *testing.T) {
 			}
 			done := make(chan result, 1)
 			go func() {
-				out, err := s.ownSettingAction(ctx, ToolCall{MachineID: "server", SessionID: "c1"}, setting, "set", json.RawMessage(`true`))
+				out, err := s.ownSettingAction(ctx, ToolCall{MachineID: "server", SessionID: "c1"}, setting, "set", json.RawMessage(`false`))
 				done <- result{out, err}
 			}()
 			card, ok := awaitCard(s)
@@ -343,7 +313,7 @@ func TestMemoryDreamApprovalTitleLocalized(t *testing.T) {
 				t.Fatal(err)
 			}
 			wantTitle := i18n.T(lang, "assistant-settings_tool.title_memory_dreaming")
-			wantChange := i18n.T(lang, "assistant-settings_tool.change_memory_dreaming", i18n.Args{"before": i18n.T(lang, "assistant-settings_tool.off"), "after": i18n.T(lang, "assistant-settings_tool.on")})
+			wantChange := i18n.T(lang, "assistant-settings_tool.change_memory_dreaming", i18n.Args{"before": i18n.T(lang, "assistant-settings_tool.on"), "after": i18n.T(lang, "assistant-settings_tool.off")})
 			if shown.Setting != wantTitle || cardChange(card.Summary) != wantChange {
 				t.Fatalf("title = %q (want %q), summary = %q (want %q)", shown.Setting, wantTitle, cardChange(card.Summary), wantChange)
 			}
@@ -374,7 +344,7 @@ func TestMemoryDreamReviewRouteRecoversLostApplyAndUndoReplies(t *testing.T) {
 	st := &memStore{}
 	h := &dreamTestHub{Hub: f}
 	s := newServiceOnOpts(t, f, st, Options{Hub: &hubOver{Hub: f, deviceCall: h.deviceCall}})
-	setSettings(t, s, func(v *Settings) { v.Main, v.MainMachineID, v.MachineID = "main", "server", "server" })
+	setSettings(t, s, func(v *Settings) { off := false; v.Main, v.MainMachineID, v.MachineID, v.MemoryDreaming = "main", "server", "server", &off })
 	read := func() map[string]any {
 		t.Helper()
 		code, body := serveJSON(t, s, http.MethodGet, "/api/v1/assistant/memory/dreams", "", "")

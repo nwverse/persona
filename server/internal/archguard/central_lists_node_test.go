@@ -239,6 +239,7 @@ func (r nodeRefusals) tableMayHold(v string) bool {
 // fails and names nodeRPC; a session-bound one, a delivery alias and one under a reserved prefix pass, since they stay
 // in the switch; the same method registered through nodeRPC from its own file passes; a pending one passes.
 func TestNodeHandleMethodFreeze(t *testing.T) {
+	t.Parallel()
 	i := slices.IndexFunc(centralLists, func(l centralList) bool { return l.id == "node_handle_method" })
 	if i < 0 {
 		t.Fatal("centralLists has no node_handle_method row")
@@ -334,6 +335,7 @@ func parseGo(t *testing.T, src string) *ast.File {
 // registrations excluded from the current build. The legacy nodeRPC adapter
 // validates its dynamic names at init before it calls Bind.
 func TestNodeRPCBindings(t *testing.T) {
+	t.Parallel()
 	tree := newSourceTree(nil)
 	for _, file := range serverGoFiles(t) {
 		if file.test || file.pkg != "internal/node" && !slices.Contains(file.imports, modulePath+"internal/node") {
@@ -348,6 +350,11 @@ func TestNodeRPCBindings(t *testing.T) {
 		}
 	}
 }
+
+// nodeDispatchCallers are the functions that may call Node.handleMethod: handle, and those that still send a call through
+// the dispatch a second time (#33387). Take a name off once it calls the typed operation; never add one.
+var nodeDispatchCallers = []string{"handle", "assistantSegment", "startChannelTurn", "sideSend", "sideStart", "sideRecord",
+	"handleSessionImage", "resumeSessionOnce", "GitCall"}
 
 func nodeBindingProblems(tree *sourceTree, dir string, f *ast.File) []string {
 	r := nodeRefusalsOnce()
@@ -368,6 +375,8 @@ func nodeBindingProblems(tree *sourceTree, dir string, f *ast.File) []string {
 			case "handleMethod":
 				if fn != nil && fn.Name.Name == "handleMethod" && fn.Name != id {
 					problems = append(problems, pos(tree.fset, id)+": dispatch typed operations without recurring into handleMethod")
+				} else if fn != nil && fn.Name != id && !slices.Contains(nodeDispatchCallers, fn.Name.Name) {
+					problems = append(problems, pos(tree.fset, id)+": "+fn.Name.Name+" goes back into handleMethod: call the typed operation")
 				}
 			case "Node":
 				if serverPath(tree.fset.Position(id.Pos()).Filename) == nodeMethodsFile {
@@ -375,7 +384,7 @@ func nodeBindingProblems(tree *sourceTree, dir string, f *ast.File) []string {
 				}
 			}
 		}
-		if id.Name != "Bind" && id.Name != "BindSession" && id.Name != "nodeRPC" {
+		if id.Name != "Bind" && id.Name != "BindSession" && id.Name != "nodeRPC" && id.Name != "nodeRequest" {
 			return true
 		}
 		if sel, ok := parent.(*ast.SelectorExpr); ok {
@@ -402,7 +411,7 @@ func nodeBindingProblems(tree *sourceTree, dir string, f *ast.File) []string {
 			return true
 		}
 		arg := 1
-		if id.Name == "nodeRPC" {
+		if id.Name == "nodeRPC" || id.Name == "nodeRequest" {
 			arg = 0
 		}
 		pkg, err := tree.pkg(dir)
@@ -411,7 +420,7 @@ func nodeBindingProblems(tree *sourceTree, dir string, f *ast.File) []string {
 			return true
 		}
 		method, known := tree.value(pkg, f, call.Args[arg])
-		if !known && (id.Name == "nodeRPC" || dir == "internal/node" && fn != nil && fn.Name.Name == "nodeRPC" && id.Name == "Bind") {
+		if !known && (id.Name == "nodeRPC" || id.Name == "nodeRequest" || dir == "internal/node" && fn != nil && fn.Name.Name == "nodeRPC" && id.Name == "Bind") {
 			return true // the legacy adapter validates these names during init
 		}
 		allowed := r.tableMayHold(method)
@@ -432,9 +441,11 @@ func TestPlantedNodeRPCBindings(t *testing.T) {
 	tree := newSourceTree(nil)
 	const invalid = `package node
 func bypass() { _ = Admission{} }
-func (n *Node) handleMethod() { n.handleMethod() }`
-	if problems := nodeBindingProblems(tree, "internal/node", parseGo(t, invalid)); len(problems) != 2 {
-		t.Errorf("fabricated admission and recursive dispatch: %v", problems)
+func (n *Node) handleMethod() { n.handleMethod() }
+func (h localWorkspaceHost) StartSession() { h.n.handleMethod() }
+func (h localWorkspaceHost) GitCall() { h.n.handleMethod() }`
+	if problems := nodeBindingProblems(tree, "internal/node", parseGo(t, invalid)); len(problems) != 3 {
+		t.Errorf("fabricated admission, recursive dispatch and a start that dispatches again: %v", problems)
 	}
 	for _, call := range []string{
 		`rpcnode.Bind(t, "session."+"send", send)`,

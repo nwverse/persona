@@ -74,6 +74,7 @@ type PlacementConstraints struct {
 	RequiredRepoOrigin       string   `json:"required_repo_origin,omitempty"`
 	RequiredEgressClass      string   `json:"required_egress_class,omitempty"`
 	RequiredSkillFingerprint string   `json:"required_skill_fingerprint,omitempty"`
+	ResourceLock             string   `json:"resource_lock,omitempty"`
 }
 
 // PlacementPendingTask is the sanitized scheduling view of one task awaiting machine assignment.
@@ -120,6 +121,7 @@ type MachineResourceSummary struct {
 	SampleAgeSeconds     *float64             `json:"sample_age_seconds"`
 	WorkingAgents        *int                 `json:"working_agents"`
 	FailingLaunchers     []string             `json:"failing_launchers"`
+	NotLoggedInLaunchers []string             `json:"not_logged_in_launchers,omitempty"`
 	IsHub                bool                 `json:"is_hub"`
 }
 
@@ -208,10 +210,12 @@ type PlacementRecommendRequest struct {
 	RequiredRepoOrigin       string   `json:"required_repo_origin,omitempty"`
 	RequiredEgressClass      string   `json:"required_egress_class,omitempty"`
 	RequiredSkillFingerprint string   `json:"required_skill_fingerprint,omitempty"`
+	ResourceLock             string   `json:"resource_lock,omitempty"`
 }
 
 // PlacementRecommendResponse is the ranked, read-only recommendation answer. AutoMachineID is empty when no computer
-// satisfies every constraint. PinnedLocal reports an explicit hub pin rather than an automatic hub fallback.
+// satisfies every constraint. HubFallback is kept false for wire compatibility with older clients; PinnedLocal reports
+// an explicit hub pin (require_hub=true).
 type PlacementRecommendResponse struct {
 	AutoMachineID   wireids.MachineID                `json:"auto_machine_id"`
 	AutoMachineName string                           `json:"auto_machine_name"`

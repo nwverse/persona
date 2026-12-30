@@ -45,6 +45,7 @@ import persona.spacepro.state.InboxItemSummary
 import persona.spacepro.state.OverviewGlance
 import persona.spacepro.state.SpatialUiState
 import persona.spacepro.state.WorkspaceMode
+import persona.spacepro.state.currentOverviewLink
 
 /** High-frequency daily destinations rendered natively in Cloud Crystal instead of embedded WebViews. */
 val NativeSpatialWorkbenchDestinations: Set<HubWebDestination> = setOf(
@@ -218,6 +219,9 @@ fun SpatialWorkbenchPane(
     onRequestSecondOpinion: (targetKey: String, request: SecondOpinionRequest) -> Unit = { _, _ -> },
     terminalPaneCallbacks: TerminalPaneCallbacks = TerminalPaneCallbacks(),
     worktreeCallbacks: WorktreeManagerCallbacks = WorktreeManagerCallbacks(),
+    machineManagementCallbacks: MachineManagementCallbacks = MachineManagementCallbacks(),
+    computerPairingCallbacks: ComputerPairingCallbacks = ComputerPairingCallbacks(),
+    portPreviewCallbacks: PortPreviewCallbacks = PortPreviewCallbacks(),
     knowledgeCallbacks: KnowledgeWorkbenchCallbacks = KnowledgeWorkbenchCallbacks(),
     extensionsCallbacks: ExtensionsWorkbenchCallbacks = ExtensionsWorkbenchCallbacks(),
     extensionMarketsCallbacks: ExtensionMarketsCallbacks = ExtensionMarketsCallbacks(),
@@ -241,6 +245,7 @@ fun SpatialWorkbenchPane(
         when (destination) {
             HubWebDestination.Inbox -> SpatialInboxWorkbench(
                 items = state.hubParity.inboxItems,
+                focusItemId = state.currentOverviewLink?.itemId,
                 doneHistory = state.inboxDoneHistory,
                 doneHistoryLoading = state.inboxDoneHistoryLoading,
                 threadsByItemId = state.inboxThreads,
@@ -261,6 +266,8 @@ fun SpatialWorkbenchPane(
             )
             HubWebDestination.Todos -> SpatialTodosWorkbench(
                 todos = state.hubParity.todos,
+                focusTodoId = state.currentOverviewLink?.itemId,
+                focusToday = state.currentOverviewLink?.todayOnly == true,
                 sessions = state.sessions,
                 secondOpinions = state.secondOpinions,
                 mutatingIds = state.mutatingTodoIds,
@@ -296,6 +303,9 @@ fun SpatialWorkbenchPane(
                 onStartQuickAgentOnMachine = onStartQuickAgentOnMachine,
                 terminalPaneCallbacks = terminalPaneCallbacks,
                 worktreeCallbacks = worktreeCallbacks,
+                machineManagementCallbacks = machineManagementCallbacks,
+                computerPairingCallbacks = computerPairingCallbacks,
+                portPreviewCallbacks = portPreviewCallbacks,
                 onLoadMachineHistory = onLoadMachineHistory,
                 onAttachHistoryTrend = onAttachHistoryTrend,
                 onDetachHistoryTrend = onDetachHistoryTrend,
@@ -315,6 +325,9 @@ fun SpatialWorkbenchPane(
             HubWebDestination.Extensions -> SpatialExtensionsWorkbench(
                 extensions = state.hubParity.extensions,
                 subscriptions = state.hubParity.subscriptions,
+                subscriptionsOwner = state.hubParity.subscriptionsOwner,
+                subscriptionsByManager = state.hubParity.subscriptionsByManager,
+                observedDefaultManagerId = state.observedDefaultManagerId,
                 extensionsState = state.extensions,
                 marketsState = state.extensionMarkets,
                 canInstall = state.hubParity.extensionsCanInstall,
@@ -332,6 +345,7 @@ fun SpatialWorkbenchPane(
             )
             HubWebDestination.Knowledge -> SpatialKnowledgeWorkbench(
                 knowledge = state.knowledge,
+                assistantMemory = state.assistantMemory,
                 badge = badge,
                 canOpenWeb = canOpenWeb,
                 callbacks = knowledgeCallbacks,

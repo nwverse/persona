@@ -13,7 +13,6 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/outboundcompose"
-	"github.com/nwverse/persona/server/internal/outboundhook"
 	"github.com/nwverse/persona/server/internal/outboundhookwire"
 	"github.com/nwverse/persona/server/internal/visiblewrite"
 )
@@ -58,7 +57,7 @@ func (c *Component) composeDocBriefViaHook(
 		Purpose:      hookDocPurpose(req),
 		Channel:      outboundhookwire.ChannelDocument,
 		Origin:       hookEnforceOrigin(req.origin),
-		Audience:     hookEnforceAudience(env.AudienceRegister()),
+		Audience:     hookEnforceAudience(outboundcompose.MergeAudienceRegister(env.AudienceRegister(), pack.AudienceRegister())),
 		PrivacyScope: hookPrivacyScope(scope),
 		// The document provider needs the real body to run its link/precheck
 		// analysis; Core re-validates and re-assembles afterward.
@@ -71,6 +70,7 @@ func (c *Component) composeDocBriefViaHook(
 	results := c.hook.enforcePrepareWithTimeout(ctx, wireReq, hookDocEnforceBudget)
 	providerCodes := make([]string, 0)
 	var candidate *outboundhookwire.PrepareResult
+	nonEmpty := 0
 	for i := range results {
 		// The doc result carries one body-free signal channel: both legal
 		// annotations (the document provider's stale-reference hint) and guard
@@ -81,25 +81,25 @@ func (c *Component) composeDocBriefViaHook(
 			providerCodes = append(providerCodes, ann.Code())
 		}
 		providerCodes = append(providerCodes, codes...)
-		if candidate == nil && strings.TrimSpace(results[i].Text) != "" {
-			r := results[i]
-			candidate = &r
+		if strings.TrimSpace(results[i].Text) != "" {
+			nonEmpty++
+			if candidate == nil {
+				r := results[i]
+				candidate = &r
+			}
 		}
 	}
 	providerCodes = dedupStrings(providerCodes)
 
+	providerCount := 0
 	if len(results) == 0 {
-		if c.hook.ProviderCount() == 0 {
-			c.logHookClassification("document", "no_provider")
-		} else {
-			c.logHookClassification("document", "provider_unavailable")
-		}
+		providerCount = c.hook.ProviderCount()
+	}
+	if logCode := airlockDocLogCode(true, providerCount, len(results), nonEmpty); logCode != "" {
+		c.logHookClassification("document", logCode)
 	}
 
 	if candidate == nil {
-		if len(results) > 0 {
-			c.logHookClassification("document", "empty_candidate")
-		}
 		return outboundcompose.AdoptHookBrief(
 			c.now, env, req.operation, req.rawBody, req.docTitle, pack,
 			outboundcompose.NewHookCandidate("", "", ""), mode, providerCodes,
@@ -111,10 +111,10 @@ func (c *Component) composeDocBriefViaHook(
 		outboundcompose.NewHookCandidate(candidate.Text, candidate.Model, string(candidate.ProviderID)),
 		mode, providerCodes,
 	)
-	if !adoption.Inserted() && mode == outboundcompose.ModeEnforce {
+	if logCode := airlockDocScreenLogCode(mode, adoption.Inserted(), adoption.Outcome().GuardCodes()); logCode != "" {
 		// The candidate failed the Core doc airlock; AdoptHookBrief already
 		// returned the untouched body and emitted anonymous telemetry.
-		c.logHookClassification("document", firstDocGuardCode(adoption.Outcome().GuardCodes()))
+		c.logHookClassification("document", logCode)
 	}
 	return adoption
 }
@@ -133,18 +133,19 @@ func hookDocPurpose(req DocBriefRequest) outboundhookwire.Purpose {
 	return outboundhookwire.PurposeReview
 }
 
-// hookReferencesStaleDoc reports whether any provider annotation flags a
-// referenced stale document. The provider-specific code is bound to the neutral
-// AnnotationHintReferencedDocStale value by the composition root, so this is a
-// neutral classification rather than a module literal.
+// hookReferencesStaleDoc reports whether any provider annotation carries the
+// manifest-bound neutral referenced-document-stale hint. The provider code is
+// never compared here: the extmgr provider binds it from the document item's
+// annotation_hints declaration.
 func hookReferencesStaleDoc(results []outboundhookwire.PrepareResult) bool {
-	codes := make([]string, 0)
 	for _, res := range results {
 		for _, ann := range res.Annotations {
-			codes = append(codes, sanitizeHookCode(ann.Code))
+			if ann.Hint == outboundhookwire.AnnotationHintReferencedDocStale {
+				return true
+			}
 		}
 	}
-	return outboundhook.ClassifyAnnotationCodes(codes).ReferencedDocStale()
+	return false
 }
 
 // prepareDocStaleAnnotations runs a bounded shadow-budget document prepare for

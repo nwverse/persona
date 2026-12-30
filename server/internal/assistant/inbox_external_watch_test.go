@@ -11,6 +11,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/source"
 	w "github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
 )
@@ -122,14 +124,14 @@ func TestExternalWatchDirectPushMatchesDeterministicallyWithZeroModelCalls(t *te
 	}
 
 	// Watch-only mail source must not hijack ExternalRouteOf on unrelated items.
-	f.Service.inbox.mu.Lock()
-	for _, it := range f.Service.inbox.items {
+	f.Service.inbox.Hold()
+	for _, it := range f.Service.inbox.look().Items() {
 		if it.Mail != nil && it.Mail.MessageID == "<bob1@example.com>" && it.ExternalRouteOf != "" {
-			f.Service.inbox.mu.Unlock()
+			f.Service.inbox.Release()
 			t.Fatalf("watch-only rule hijacked ExternalRouteOf on unrelated mail item: %q", it.ExternalRouteOf)
 		}
 	}
-	f.Service.inbox.mu.Unlock()
+	f.Service.inbox.Release()
 
 	// Matching events across all four providers: 4 direct pushes, zero model calls, zero wakes.
 	if err := f.Service.InboxCollected(ctx, w.InboxRound{Mail: &w.InboxMailRead{Accounts: []w.InboxMailAccount{{
@@ -197,14 +199,13 @@ func TestExternalWatchDirectPushMatchesDeterministicallyWithZeroModelCalls(t *te
 	if c := cardsToday(t, f.Service)[cardExternalWatch]; c.Category != cardCatSubscribed || c.N != 4 {
 		t.Fatalf("card ledger for %s = %+v, want category=%d n=4", cardExternalWatch, c, cardCatSubscribed)
 	}
-	f.Service.notifs.mu.Lock()
+	items, _ := f.Service.notifyLog().View()
 	var watchNotifs int
-	for _, rec := range f.Service.notifs.items {
+	for _, rec := range items {
 		if rec.Source == cardExternalWatch {
 			watchNotifs++
 		}
 	}
-	f.Service.notifs.mu.Unlock()
 	if watchNotifs != 4 {
 		t.Fatalf("recorded %d watch notifications in assistant.notifications, want 4", watchNotifs)
 	}
@@ -281,9 +282,9 @@ func TestExternalWatchWakeDeliversToOriginatingOrNewConversation(t *testing.T) {
 	if !wokeNew {
 		t.Fatalf("expected wake delivery into a new conversation, got sends: %+v", sends)
 	}
-	origins, _ := f.Service.conversationOrigins() // the conversation the wake started is the watch's
-	if mark, live := f.Service.activeExternalWatchWake("server", newWakeSession, now); !live || mark.watchID != gotNew.ID || mark.machine != "server" || origins[newWakeSession].ref != string(gotNew.ID) {
-		t.Fatalf("new conversation %s (origin %+v) wake = %+v/live=%v, want %q/live=true on server", newWakeSession, origins[newWakeSession], mark, live, gotNew.ID)
+	started, _ := f.Service.origins().Of(t.Context(), newWakeSession) // the conversation the wake started is the watch's
+	if mark, live := f.Service.activeExternalWatchWake("server", newWakeSession, now); !live || mark.watchID != gotNew.ID || mark.machine != "server" || started.Ref() != string(gotNew.ID) {
+		t.Fatalf("new conversation %s (origin %+v) wake = %+v/live=%v, want %q/live=true on server", newWakeSession, started, mark, live, gotNew.ID)
 	}
 
 	// When the originating conversation is gone, wake falls back to starting a new conversation.
@@ -501,17 +502,17 @@ func TestInboxConnectorEventCarriesTheNewestMessageFullTextOnce(t *testing.T) {
 	long := strings.Repeat("status update, nothing to do yet. ", 8) + "Please review https://git.example.com/group/repo/-/merge_requests/1"
 	for _, lastText := range []string{long, ""} {
 		h := newInboxHub(t)
-		h.Service.inbox.externalCapture = true
+		h.Service.inbox.sources.Capture(true, source.EntityStates{})
 		thing := connector.InboxThing{Thread: "oc_example", Kind: KindGroup, Title: "Ops chat", Preview: clipRunesTo(long, 200),
 			LastText: lastText, Mentioned: true, Last: "om_1", At: time.Now(), Tags: []connector.Tag{{Key: connector.TagChat, Value: "oc_example"}}}
-		h.Service.inbox.mu.Lock()
-		h.Service.inbox.applyConnector("larkx", "LarkX", []connector.InboxThing{thing}, time.Now())
-		it := h.Service.inbox.items[connectorInboxItemID("larkx", thing.Thread, thing.Last)]
-		h.Service.inbox.mu.Unlock()
-		if it == nil || len(it.externalMoves) != 1 || it.externalMoves[0].Body != lastText || it.externalMoves[0].Summary != thing.Preview || !slices.Equal(it.externalMoves[0].Mentions, []string{w.ExternalMentionMe}) {
+		h.Service.inbox.Hold()
+		h.Service.inbox.bare().ApplyConnector("larkx", "LarkX", []connector.InboxThing{thing}, time.Now(), false)
+		it := h.Service.inbox.look().Items()[source.ItemID("larkx", thing.Thread, thing.Last)]
+		h.Service.inbox.Release()
+		if it == nil || len(it.CapturedMoves()) != 1 || it.CapturedMoves()[0].Body != lastText || it.CapturedMoves()[0].Summary != thing.Preview || !slices.Equal(it.CapturedMoves()[0].Mentions, []string{w.ExternalMentionMe}) {
 			t.Fatalf("item %+v; want one event with body %q, the preview as summary and the owner's mention", it, lastText)
 		}
-		if it.lastText != "" || it.lastTextOf != "" || it.lastMentioned {
+		if it.NewestText() != "" || it.NewestMentionsOwner() {
 			t.Fatal("the item still holds the full text or the mention flag after its message's event was built")
 		}
 	}
@@ -520,21 +521,21 @@ func TestInboxConnectorEventCarriesTheNewestMessageFullTextOnce(t *testing.T) {
 // Kept full text never goes with another message's event or outlives a thing without last_text, for connector and
 // migrated things; it is folded to one line before it is cut, so blank lines do not push its words out.
 func TestInboxExternalUpdateSendsFullTextOnlyForItsOwnMessage(t *testing.T) {
-	fills := map[string]func(*InboxItem, connector.InboxThing){"connector": fillConnectorItem, "migrated": fillMigrated}
+	fills := map[string]func(*record.InboxItem, connector.InboxThing){"connector": source.FillConnector, "migrated": source.FillMigrated}
 	for name, fill := range fills {
-		it, extra := &InboxItem{ID: "larkx:oc_example:om_1", Source: "larkx"}, &connector.ThingExtra{}
+		it, extra := &record.InboxItem{ID: "larkx:oc_example:om_1", Source: "larkx"}, &connector.ThingExtra{}
 		fill(it, connector.InboxThing{Thread: "oc_example", Kind: KindGroup, Last: "om_2", Extra: extra, Mentioned: true,
-			LastText: strings.Repeat("\n", inboxLastTextMax) + "Please review it"})
-		if ev := inboxExternalUpdate(it); ev.Body != "Please review it" || ev.Kind != KindGroup || !slices.Equal(ev.Mentions, []string{w.ExternalMentionMe}) {
+			LastText: strings.Repeat("\n", source.LastTextMost) + "Please review it"})
+		if ev := source.Update(it); ev.Body != "Please review it" || ev.Kind != KindGroup || !slices.Equal(ev.Mentions, []string{w.ExternalMentionMe}) {
 			t.Fatalf("%s: event body %q, kind %q and mentions %q, want the newest message's full text, kind %q and the owner's mention", name, ev.Body, ev.Kind, ev.Mentions, KindGroup)
 		}
 		it.Last = "om_1"
-		if ev := inboxExternalUpdate(it); ev.Body != "" || len(ev.Mentions) != 0 {
+		if ev := source.Update(it); ev.Body != "" || len(ev.Mentions) != 0 {
 			t.Fatalf("%s: an event of the earlier message carried the newer message's text %q or mentions %q", name, ev.Body, ev.Mentions)
 		}
 		fill(it, connector.InboxThing{Thread: "oc_example", Kind: KindGroup, Last: "om_3", Extra: extra})
-		if ev := inboxExternalUpdate(it); it.lastText != "" || it.lastMentioned || ev.Body != "" || len(ev.Mentions) != 0 {
-			t.Fatalf("%s: a thing without last_text or mentioned kept %q and sent %q with mentions %q", name, it.lastText, ev.Body, ev.Mentions)
+		if ev := source.Update(it); it.NewestText() != "" || it.NewestMentionsOwner() || ev.Body != "" || len(ev.Mentions) != 0 {
+			t.Fatalf("%s: a thing without last_text or mentioned kept %q and sent %q with mentions %q", name, it.NewestText(), ev.Body, ev.Mentions)
 		}
 	}
 }

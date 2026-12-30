@@ -1,5 +1,43 @@
 # Lessons: testing and validation
 
+- One package-level map keyed by the assistant's Service kept every service the root package's tests made, and a full run
+  grew to 30.9 GB (#44525). A constructor that needs one component per service stores it on the service. The rest were
+  timers hours away and channel run watchers, which `endLoops` (`fake_test.go`) ends with each test.
+  `TestServicesGoWithTheirTests` fails when services stay again. To find what holds an object, write a heap dump
+  (`debug.WriteHeapDump`) after the tests and walk back from it to a root: a heap profile names only who allocated it, and a
+  goroutine count says nothing about a global or a timer.
+
+- A local check's time limit must cover a cold start on a busy machine, or its timeouts say nothing about the change
+  (#42752). With three changed files, check-fast timed out in the privacy scan, `go vet ./...` and the hub's tests, so
+  Agents stopped using it. The scan read 66,000 files one at a time from a disk: a new worktree is never in the page
+  cache. Reading them first from several threads fixed most of that. Time a check in a new worktree, not only in a warm one.
+
+- A test that runs a deploy, switch or service-install script builds that script's environment from an allow list
+  (#42438): `environment()` in `scripts/test/test_persona_script_identity.py`, or `hub_environment()` in
+  `test_hub_switch_deploy.py` for `hub-systemd.sh`. Starting from `os.environ` and removing names misses some:
+  `PERSONA_HOME`, its former spelling, `_PERSONA_HUB_UNIT` and `XDG_CONFIG_HOME` each choose the program or the unit
+  directory the script uses, and the CI runner clears most of them, so only a developer's shell shows the leak.
+  Test the isolation with a decoy root whose program records that it was called.
+
+- When an upgrade drill goes back to an older release, compare the owner's settings, not the whole assistant profile
+  (#42316). Each Manager rewrites `feature_seen_stage` and `feature_kept_previous` for its own version when it starts,
+  so a whole-row comparison fails between releases even though nothing was lost. A recovery route can also answer 409
+  for a business reason. Check for the `app_too_old` code before calling it an admission refusal.
+
+- When a fixture writer moves packages, check the regeneration command as well as the file link (#42222).
+  A Go test filter can match no tests in the old package and still exit successfully. Check the test name
+  against the fixture's recorded source and the package that declares it.
+
+- In a `rapid` state machine (`t.Repeat`), make every action total: one that cannot be done does nothing (#41280). With
+  `t.Skip` in the actions a seed failed every time, but the shrunk case passed when it was replayed, and its output ended
+  before the failure. Give the model's types a `GoString`, or a case prints addresses. A property that states what the
+  code cannot know (here which workspace really is which) found six faults that fixed cases had missed, one of them only
+  after 15,000 rounds: search once with `-rapid.checks=100000`, then keep what it finds as named cases.
+- `t.Repeat` draws the actions whose names sort first more often: there "close" came three times as often as "rename",
+  so a default run of 100 rounds saw about ten renames and could miss that the pins do not follow. With the renames
+  first it sees 35, and the sixth fault turned up. Count once how often a default run gets to what the property is about,
+  and give those actions the first names (#41280).
+
 - In AGY functional tests, allow for the fake ACP process to start before asserting the contents of a native
   error page (#34392). Keep short waits explicit in latency tests and check that a late result reaches watchers.
   A Swarm progress log can precede delivery of the first session snapshot. Wait for the working row before
@@ -158,8 +196,6 @@
 
 - Run standalone release-worker tests on the oldest supported Python, including receipt verification and verified-artifact retries (#1077). Python 3.9 has no `hashlib.file_digest`; bounded reads into `hashlib.sha256` keep hashing portable without loading an APK into memory. Cover empty files and binary inputs spanning multiple chunks.
 
-Pitfalls, odd behavior, and the tradeoffs made at the time (originally in `CLAUDE.md`; index in `docs/lessons/README.md`). Add new lessons to the relevant section, or start a section if none fits.
-
 - Fixed `time.Sleep` calls in `_test.go` files under `server/` and `sdk/go/` are ratcheted by `scripts/ci/sleep_ratchet.py` (baseline `scripts/ci/sleep_baseline.json`): a file's count may stay or fall, never rise, a new file starts at zero (a file git sees as moved keeps its entry under the new path), and `// sleep-ok: <reason>` on the call's line is the only escape. Prefer `testing/synctest`, a polling helper or a channel. Taking a sleep out does not need the baseline lowered in the same change: only a rise fails, and with a base a changed file may not rise above its count at the merge base either (`docs/operations/testing.md`, "Count ratchets"). When the strict direction failed a fall too, a forgotten lowering broke `main` again and again (#2761, #5635), and baseline edits were the commonest conflict between parallel PRs.
 
 - To keep a fake hub answer out (a press past `cardAnswerWait`), block it on a channel the test closes, not a fixed sleep (2026-11-11, #4274). The assistant's `fakeHub` runs app answers under its lock, so a held answer blocks every other fake call: close the channel before the test touches the hub again, and register the close with `t.Cleanup` so a failed assertion cannot leave it blocked (`heldAnswer` in `server/internal/assistant/feishu_answer_ended_test.go`). Then wait for the last effect of the late path (its note), not for a fixed time.
@@ -294,7 +330,6 @@ Pitfalls, odd behavior, and the tradeoffs made at the time (originally in `CLAUD
 
 - Network-isolation regression listeners can also be probed by Agent port discovery (2026-11-06, #2025). `server/internal/node/ports.go` finds listeners in Agent process trees and sends `GET /`, `User-Agent: persona-ports` to actual bind addresses; another loopback address does not guarantee isolation. Attribute the noise only after an independent listener without WebView receives the same requests. Isolate only this task's test processes, retaining reachable-network controls and zero-new-connection assertions. Do not filter by UA or stop/change real node; preserve original failures.
 - JVM loopback mocks have the same port-discovery exposure (#6181): an independent listener received a resident probe while unrelated MockWebServer tests timed out or counted an extra request. Run offline JVM-only suites in a private user/network namespace with its own loopback; keep test servers and clients together, without filtering requests or changing the resident node. Set `GRADLE_USER_HOME` and Java's `user.home` explicitly to the existing development directories: mapping the namespace UID to root otherwise makes the JVM choose an inaccessible root home even when the shell's `HOME` is unchanged. Database-backed native UI fixtures still need their real routed connectivity and are verified separately.
-- Security acceptance covers only the source actually tested (2026-11-06, #2025). The normal Mac matrix verified #2778's exact sandbox. A candidate adding only `loaded != nil` duplicate protection in the content-process-exit callback still cannot inherit that matrix as tested evidence for its branch. Record source hash and diff; untested platforms retain fallback. A normal matrix is not infinite-loop or real OS-termination acceptance.
 
 - Queued HTTP mocks need a private network when resident port discovery is active (2026-11-07, #5837). A probe can consume a MockWebServer response before the test's request, causing different tests to wait until their original read timeout. On Linux, run the same tests under `unshare -rn`, bring loopback up, and retain their assertions and deadlines; separate JVMs or lower worker counts do not isolate sockets. A mapped-root namespace also changes Java's default home, so set `-Duser.home` and `ANDROID_USER_HOME` to private temporary directories. Give it a private `GRADLE_USER_HOME` seeded with dependency caches but without lock files or daemon configuration: shared cache-lock coordination sockets are outside its network namespace. Inspect the current Gradle failure stage before reading test XML, which may be left over from a previous run. For offline Robolectric tests, provide cached public runtime jars through `robolectric.offline` and `robolectric.dependency.dir`; Gradle's `--offline` does not configure Robolectric's own resolver. Do not change production timeouts, filter away probe requests, or stop someone else's resident node.
 - Security acceptance covers only the source actually tested (2026-11-06, #2025). The normal Mac matrix verified #2778's exact sandbox. A candidate adding only `loaded != nil` duplicate protection in the content-process-exit callback still cannot inherit that matrix as tested evidence for its branch. Record source hash and diff; untested platforms retain fallback. A normal matrix is not infinite-loop or real OS-termination acceptance.
@@ -548,7 +583,7 @@ What a hit would save, measured the same day with the build already cached (110 
 guard packages check-fast runs on every server change took 12 s uncached and 1 s cached, and its guard tests 10 to
 14 s uncached. Only packages the change did not reach can hit at all: the edited package and every package that imports
 it get a new test binary and run again. Caching also changes the run itself: `go test` passes `-test.testlogfile` only
-when the result may be cached, and `internal/modules/office/office` failed only in that mode, because a test that lowered the file size
+when the result may be cached, and the Office generator tests (now in `server/extensions/office`) failed only in that mode, because a test that lowered the file size
 limit also cut off that log (#8962, fixed by #8968).
 
 - Keep `-count=1` in every command whose result is reported as verification, and in any new entry point. A plain
@@ -628,6 +663,20 @@ The `scripts/ci/` lanes are written for the hosted runners; on a Mac developer m
 - `scripts/ci/apple.sh` refuses anything but Xcode 26.0.x (`DEVELOPER_DIR` defaults to `/Applications/Xcode_26.0.1.app`) and creates its own stock 26.0 simulator. On a Mac with only a newer Xcode, run a copy kept outside the repository that changes only those two things (drops the version check, picks the simulator runtime matching the selected Xcode's SDK) and sources the worktree's `common.sh`; every other step runs as written. Say in the PR which Xcode ran it.
 - The wire-types ratchet (`scripts/ci/wire_types_ratchet.py`) used to spawn `go test -count=1 -run ^TestEmit$ ./internal/archguard/wirecount/` from inside the Python comparison. Every local `merge-pr.sh` run (`merge_wire_types.py` counts the merge result and the base), every direct ratchet or `--update` run and every Python suite run on a Mac with Go on `PATH` therefore compiled the counter and rewrote the shared `go-build` cache (a cold rebuild is about 100 MiB for this package; after a cache cleanup the regeneration was visible several times a day). The Go counter already emitted its JSON document to `WIRE_COUNTS_OUT`; #23480 added the matching Python backend: `--counts-file` or `WIRE_COUNTS_FILE` reads that document and runs the identical comparison with no Go process. The Go backend stays the default for `guards.sh`, the scripts lane and the merge gate, so CI strictness is unchanged; a machine that must not compile Go produces the artifact on a Go-capable gate runner and points the ratchet at it. The Go-backed `CounterTests`/`MergeGateTests` still enable themselves when `go` is on `PATH`; on a Mac, check the no-Go path with `scripts/test/test_wire_ratchet_backend.py` and the `RatchetTests` under a `PATH` that has no Go.
 
+## "The module never becomes ready" in a switch test: read the extension host's log first (2026-12-28, #45504)
+
+A module view with an empty `loaded` and `restart_required: true` looks like one product bug. Here it was three fixture
+faults, and the host's log named two of them at once, but the fixtures passed no `Logf`.
+
+- `restart_required` compares the saved choices with those the service started with. Give the service (`ModulesOff`) and
+  the extension host (`Modules`) the same startup choices, as `assistant/main.go` does.
+- A test market signs with a throwaway key, so its packages are not trusted and get a sandbox. Without bubblewrap they
+  never start. Save `on: {<id>: false}` in `extension_sandbox`, but not `seeded`: that reads as an older installation
+  and keeps upgrade-only modules on.
+- Do not stand a market binary in for a compiled built-in with `BuiltinExecutable`. The version check refuses it when
+  the two versions differ, and every other built-in gets the wrong program too. Install the package instead.
+- An opt-in module is turned on by naming it in `enabled`. Leaving it out of `disabled` keeps it off.
+
 ## Test database setup (2026-11-10, #2786)
 
 - To prove a batch settings write rolls back after its first update (#29754), advance a sequence from the first
@@ -664,7 +713,7 @@ The `scripts/ci/` lanes are written for the hosted runners; on a Mac developer m
   `kbEnd` closes for good, and test fixtures register `t.Cleanup(s.kbEnd)`, not `kbClose` (which stays reopenable,
   for the disconnected case and restart tests). A timer that already holds the engine still writes: the meeting
   fixture runs the attending feed on real timers, so its cleanup waits for the looks already running and lets none
-  start after (`trackAttendFeed` in `server/internal/modules/recording/fixtures_test.go`).
+  start after (`trackAttendFeed` in `server/internal/assistant/recording_fixture_test.go`).
 - It shows only under load (one in four shuffled package runs on a busy Mac; six processes of `-run '^TestMeeting'
   -count=20 -cpu=1` reproduce it every time). To find such a writer, give the fixture a directory whose cleanup, when
   `os.RemoveAll` fails, lists what is left (with modification times against the cleanup's start) and dumps every
@@ -1426,12 +1475,12 @@ Debian container, not only on the Mac.
 
 `go list -deps` resolves imports for the host's GOOS / GOARCH and no build tags, so a `server/internal` import in a `_darwin.go` file, a `//go:build public` file (release builds use the tags of `server/build-tags.txt`, `public` among them) or a `//go:build ignore` generator passed the plugin guard on Linux. A guard that must hold for every build parses each `.go` file's imports with `go/parser` (`parser.ImportsOnly`), whatever its constraints, and keeps `go list` as a second view of indirect dependencies, run for every GOOS / GOARCH pair the server ships and every set of build tags it is built with (with `CGO_ENABLED=0`, as the builds are made): an `_arm64.go` file is as invisible to an amd64 host as a `_darwin.go` file is to Linux, and a `// +build !public` line still counts.
 
-Walking files has pitfalls of its own. Reviews of `server/plugins/guard_test.go` found each of these: the first six let plugin or internal code into a binary unseen, the last two failed on code that is fine.
+Walking files has pitfalls of its own. Reviews of the former server/plugins/guard_test.go (now migrated to `server/internal/archguard/sdk_extension_guard_test.go`) found each of these: the first six let plugin or internal code into a binary unseen, the last two failed on code that is fine.
 
 - The go tool leaves `testdata`, `_x` and `.x` directories out of `./...` patterns, but a package there can still be imported by its explicit path: scan them too.
 - `filepath.WalkDir` does not follow a linked directory: a link to a plugin from `internal/` builds the plugin into the hub unseen. Check where every link to code leads, including into a nested module the walk skips (the go tool builds it as the server's through the link).
 - A module prefix written with a trailing slash (`…/server/`) never matches the module's root package.
-- A package in the directory that holds the plugins (`server/plugins` itself) is a way around "only programs import a plugin".
+- A package in the directory that held the plugins (the former server/plugins directory itself) was a way around "only programs import a plugin".
 - Go's `internal` rule limits only who imports the internal package itself: a package next to it can re-export it to anyone. Hold a program's whole tree to itself instead: no package outside `cmd/<x>` imports one of `cmd/<x>`'s, and no link from outside leads into it.
 - A package the guard lets through by its path (the SDK) must be read the same way: a link or a tagged file in it reaches past the guard. Likewise a local `replace` or a `go.work` module is this repository's code under another path: judge `go list` results by `.Dir` as well as by import path, for local code only (the main module and directory replacements: a module cache may sit inside a checkout). A `replace` by a published version of this repository's own module has no local directory to judge: refuse it in go.mod and go.work. And since a published module could import a plugin by its path, the programs that run no plugin are held to `go list -deps` too.
 - Decide what a directory is (a plugin's program or not) from its non-test files: a test importing a plugin is not linked into a program.
@@ -1782,6 +1831,12 @@ that comparison lie:
   `run` without `pass`/`fail`/`skip`, and a goroutine leaked by an earlier test panics inside the next test. Check
   unfinished tests (and a `panic:` printed outside any test, as by `TestMain`) as well as failed ones; a `-skip` of
   the base-red test that started it hides all of these.
+- **A test that really execs a program that exits 0 ends its package as `ok`, with no unfinished test.** The program's
+  exit status becomes the test binary's, and test2json gives the final `pass` to the test that was running. The only
+  sign is that the package has no result of its own. One such test in `internal/hub` stopped the package at 319 of
+  3,121 tests and hid an earlier failure. `h.slot, h.upd = slot, newUpdater(h)` caused it: `newUpdater` runs before `h.slot` is set,
+  so it kept the real exec. `scripts/ci/server-shards.py` now fails such a run. Go itself panics on `os.Exit(0)` inside
+  a test, but has no guard for an exec.
 - **A `go` command can leave a process behind that recreates its `HOME`.** With telemetry in its default local mode,
   every `go` command starts a detached telemetry child (output to `/dev/null`, so it does not hold the caller's pipe)
   that nothing waits for; if it runs after the caller removed a temporary `HOME`, its `os.MkdirAll` creates
@@ -1804,3 +1859,47 @@ is a full compile in every test build of `server/internal`. Keep those tests in 
 test-only package next to the subpackage; the compiler then resolves the root once for all of them. `briefingadapt`
 still needs its in-package test scaffolding (`NewInstalledTestRunner` and the fakes behind it) extracted before its
 tests can move.
+
+## A guard that reads the whole server: measure before sharing its syntax trees (2026-12-27, #44270)
+
+`internal/archguard` took four and a half minutes, and type checking was not the main reason. More than half was one test
+running the nested extensions' own tests one after another, and most of that was one extension waiting for its files to reach
+the disk: the same test binary took 58 s on disk and 12 s in memory. A CPU profile shows none of this, since a
+process that waits uses no CPU; compare each test's elapsed time with the CPU time the run used first.
+
+- The server is 6.5 million lines, so keeping every file's syntax tree for all guards costs gigabytes. `sourceScan`
+  (`source_scan_test.go`) instead reads and parses a few files at a time and hands them over in the walk's order, so
+  findings keep their order.
+- Give `sourceScan` a text filter (`mentions`) only when the guard looks for identifiers, which Go writes one way only. A
+  string can be joined from several literals, so the to-do table's guard parses every file.
+- A regular expression over the whole tree can cost more than parsing it. Look for its fixed text first.
+- Ask `go list` once (`serverImportGraph`) and follow the imports in the process; one run per package adds up.
+- `TestDomainLayers` stays serial: it and `TestDomainTyped` hold the most memory, and side by side they took the package
+  from 2.9 GB to 5.3 GB.
+- A panic ends the run early and makes it look fast. Compare the list of tests that ran, not only the time.
+
+## An exit report is not the end of the runner (#44195)
+
+A runner reports its CLI's exit first, then writes its exit evidence and removes its files. Since #43165 the node passes
+that report on at once, and a stop that returned on it left the runner writing under `run/runners` while the test
+removed its home: `shortTempDir cleanup: … directory not empty`. How often depends on the disk, since the evidence is
+synced: none in 150 runs with `/tmp` in memory, one in ten on ext4. A stop that promises the process is gone therefore
+waits for two signals, `exited` and then `cleaned` (`ReportExit`, `StopAndWait`), and a process stays among
+the live ones (`EachLive`) until the second. To hold a real runner between the two in a test, connect to its control socket and
+say nothing: it waits for that controller before it cleans up (`end_runner_test.go` in
+`server/internal/node/integration/sessionops`). A longer run on a fast disk proves nothing.
+
+## A cache saved only after a pass can never start (2026-12-28)
+
+The hosted server jobs saved their Go build cache under `if: success()`. From nothing, `go vet` alone outlasted its 600 s
+and the test shards their limits, so no job passed, none saved, and the next run started from nothing again: all 28 server
+jobs of four daily runs restored no cache. Raising limits (#28111, #28119) did not end it, since the tree kept growing.
+
+- Go's build cache is addressed by content, so a failed or stopped run's entries are safe to keep: save under `always()`.
+  A `go vet` stopped after 60 s left 657 of about 1,140 compiled packages, and the next run compiled only the other 484.
+- A cache nobody hits is silent. Look for `Cache not found` in the restore step before tuning anything after it.
+- Go caches compiled packages, never a linked test binary. A `go test -list '^$'` to warm up links every binary and the test
+  run links it again; `go list -export -test` compiles the same and links nothing.
+- Checks and tests in one job hide each other: `node` and `other` ran no shard at all in those four runs, because a check
+  before it failed or timed out each time. In the same way one unformatted file ended the build lane before it compiled
+  anything, so the lane checks formatting last.

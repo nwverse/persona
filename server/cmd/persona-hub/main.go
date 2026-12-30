@@ -20,17 +20,20 @@ import (
 
 // What the build wrote in (-X), as personad's (the hub's update checks a program by `version -v`).
 var (
-	version   = "dev"
-	channel   = ""
-	build     = ""
-	updateURL = ""
-	commit    = ""
-	image     = ""
+	version    = "dev"
+	channel    = ""
+	build      = ""
+	updateURL  = ""
+	commit     = ""
+	commitTime = ""
+	image      = ""
 )
 
 func buildInfo() update.Build {
 	b := update.Make(version, channel, build, updateURL)
-	b.Commit, b.Image = commit, image
+	b.Commit = commit
+	b.CommitTime = commitTime
+	b.Image = image
 	return b
 }
 
@@ -48,10 +51,14 @@ const usage = `usage:
   persona-hub pair [--legacy | --android] | --machine <id> [--add [--name <name>]] | --peer
                            pairing codes for phones, a computer's persona-link, another hub
   persona-hub peer add|list|remove|center …    linked hubs (docs/server/mesh.md)
-  persona-hub doctor        check the hub's configuration, network and certificates (read only)
+  persona-hub doctor        check the hub's configuration, network, certificates and Linux memory protection (read only)
+  persona-hub protect [--yes] [--undo] [--dry-run]
+                           Linux: install or remove (--undo) systemd cgroup/OOM memory protection drop-ins
   persona-hub tls status [--json] | rotate --prepare [--cert <path> --key <path>] | --commit | --abort [--json]
                            inspect or smoothly rotate the hub's pinned TLS SPKI key pair (fp_next dual-key flow)
-  persona-hub trace [<id> | --recent] [--nodes] [--limit N] [--json]
+  persona-hub node revoke <machine-id> [--reason <text>] [--json] | unrevoke <machine-id> [--json] | revoked [--json]
+                           immediately revoke or unrevoke a compromised node (old credentials stay permanently revoked)
+  persona-hub trace [<id> | --recent] [--errors] [--slow duration] [--include-health] [--nodes] [--limit N] [--json]
                            inspect causal trace spans across the hub, connected managers, and optionally nodes (read only)
   persona-hub admin …       the admin UI on this machine (docs/operations/admin.md)
   persona-hub manager-mode [child|service]

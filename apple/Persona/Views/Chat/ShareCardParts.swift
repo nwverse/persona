@@ -1,5 +1,6 @@
 import Foundation
 import PersonaWire
+import PersonaExtensionWire
 
 /// One piece of a message drawn into its picture (Share as Image, #7261): words as Markdown, or a card the assistant drew.
 nonisolated enum ShareCardPart: Equatable, Sendable {
@@ -86,15 +87,11 @@ enum ShareCardParts {
     }
 
     /// Produces a static export snapshot of a UI v14 `ExtensionView` with the live `View.model` baked in and
-    /// preserves its extracted `$expr` bindings in `ExtensionV14BindingCache`.
+    /// preserves its extracted `$expr` bindings.
     static func snapshot(view: ExtensionView, liveModel: ExtensionDataModel?) -> ExtensionView {
         guard let liveModel, !liveModel.additionalProperties.isEmpty else { return view }
-        let existingBindings = ExtensionV14BindingCache.shared.bindings(for: view)
         var copy = view
         copy.model = liveModel
-        if !existingBindings.isEmpty {
-            ExtensionV14BindingCache.shared.store(existingBindings, for: copy)
-        }
         return copy
     }
 

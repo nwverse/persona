@@ -126,6 +126,7 @@ object SessionModes {
      */
     fun bypassRestarts(session: Session): Boolean = !session.assistant && !session.stoppedClaudeModes &&
         !isCompanionDriver(session) && session.canChangeModes &&
+        (session.capabilities?.permissionModes?.takeIf { it.isNotEmpty() }?.let { BYPASS in it } != false) &&
         session.isClaude && !session.hasSource && !session.paneId.isNullOrBlank() && session.canSend && session.canTerminal &&
         !session.bypassAvailable && session.permissionMode != BYPASS
 
@@ -212,7 +213,7 @@ object SessionModes {
         if (session.listedModes != null) return false
         val allowed = session.capabilities?.permissionModes?.takeIf { it.isNotEmpty() } ?: return false
         if ("auto" in allowed) return false
-        return session.capabilities?.modes == true || session.assistant || isCompanionDriver(session)
+        return session.autoDegraded || isCompanionDriver(session)
     }
 
     /** Localized notice for mode menus when `Auto` was degraded or omitted by the runtime/server (#17279). */
@@ -241,7 +242,9 @@ object SessionModes {
     /** Allow Everything shown but not offered, saying why, where the agent cannot take it while it runs (iOS `bypassUnavailable`). */
     fun bypassUnavailable(session: Session): Option? =
         permissionModes.first { it.id == BYPASS }.takeIf {
-            !session.assistant && !isCompanionDriver(session) && session.canChangeModes && !session.bypassAvailable && session.permissionMode != BYPASS &&
+            val allowed = session.capabilities?.permissionModes?.takeIf { list -> list.isNotEmpty() }
+            (allowed == null || BYPASS in allowed) &&
+                !session.assistant && !isCompanionDriver(session) && session.canChangeModes && !session.bypassAvailable && session.permissionMode != BYPASS &&
                 !bypassRestarts(session)
         }
 
@@ -270,6 +273,7 @@ object SessionModes {
         val isDefaultModel = model?.equals(AgentModelPanel.LAUNCHER_DEFAULT_MODEL_ID, ignoreCase = true) == true
         return session.copy(
             permissionMode = action.permissionMode ?: session.permissionMode,
+            pendingPermissionMode = if (action.permissionMode != null) null else session.pendingPermissionMode,
             model = when {
                 model == null -> session.model
                 isDefaultModel -> ""
@@ -400,7 +404,8 @@ internal data class ReconciledModes(
             session.model == base.model &&
             session.requestedModel == base.requestedModel &&
             session.effort == base.effort &&
-            session.bypassPending == base.bypassPending
+            session.bypassPending == base.bypassPending &&
+            session.pendingPermissionMode == base.pendingPermissionMode
 
     fun merge(nextPatch: ChatAction.Modes): ReconciledModes = copy(
         patch = ChatAction.Modes(
@@ -810,6 +815,9 @@ internal fun HeaderModeButton(
     val words = stringResource(R.string.chat_modes_header, SessionModes.currentLabel(session, resources) ?: stringResource(R.string.chat_modes_unknown))
     val switchable = session.canChangeModes || session.canConfigureStoppedClaudeModes || session.canSwitchListedModes
     val editable = state.available && online && switchable
+    // The placement hides only the button entry; the `/permissions` command still opens the menu below via
+    // openRequested, so the menu state and effect stay mounted (#45619).
+    val modeButtonShown = currentConversationShell().composer.shown(ComposerFixedSlot.PermissionMode)
     // A restart into Allow Everything that waits for the turn (#6513): the button keeps the mode the agent runs in and says it.
     val pending = SessionModes.pendingNote(session, resources)
     val options = SessionModes.switchable(session)
@@ -818,8 +826,8 @@ internal fun HeaderModeButton(
         changing = true
         state.run(session, ChatAction.Modes(permissionMode = to)) { changing = false }
     }
-    Box {
-        JModeButton(
+    if (modeButtonShown || open) Box {
+        if (modeButtonShown) JModeButton(
             SessionModes.headerIcon(session),
             SessionModes.headerTone(session),
             pending?.let { words + resources.getString(R.string.chat_modes_hint_separator) + it } ?: words,

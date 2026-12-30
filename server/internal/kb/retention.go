@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io/fs"
 	"maps"
@@ -49,7 +50,7 @@ type retentionLedger struct {
 }
 
 // lineKey is a line's key in the ledger: a hash of its minute, sender and text as Line.Format writes them (with its
-// continuation lines, without the last "\n"), its attachments folded as MergeMessages compares them (dupKey).
+// continuation lines, without the last "\n"), its attachments folded by dupKey.
 func lineKey(msg string) string {
 	sum := sha256.Sum256([]byte(dupKey(msg)))
 	return hex.EncodeToString(sum[:12])
@@ -99,6 +100,7 @@ func marshalLedgerBaseline(l retentionLedger) ([]byte, error) {
 }
 
 func (s *Store) replaceLedgerBaseline(id string, raw []byte, write func(string, []byte) error) error {
+	defer s.ledgerCache.drop(id)
 	return replaceArchiveBaseline(s.ledgerPath(id), s.path(KindChat, id, retentionLog), raw, write)
 }
 
@@ -119,7 +121,7 @@ func (l *retentionLedger) ruleOf(day, key string) string {
 }
 
 // note records that the line with key was written on day by rule. existed: a line with the same key was in the day
-// already (an identical message, or a duplicate MergeMessages dropped): the entry becomes the union of both rules, so
+// already (an identical message or a replay): the entry becomes the union of both rules, so
 // neither line is kept shorter than its own rule says. It reports whether the ledger changed.
 func (l *retentionLedger) note(day, key, rule string, existed bool) bool {
 	cur, has := l.Lines[day][key]
@@ -175,39 +177,57 @@ type ledgerNote struct {
 }
 
 type ledgerUpdate struct {
-	ledger retentionLedger
+	rule   string
 	delta  archiveDelta[map[string]map[string]string]
 	create bool
 }
 
-// applyLedger computes the merged ledger and the final assignments made by this batch. On a read error,
-// pruning uses the longest applicable retention and ingestion leaves the unreadable ledger alone.
+// applyLedger computes the final retention assignments made by this batch using the cached ledger view.
+// On a read error, pruning uses the longest applicable retention and ingestion leaves the unreadable ledger alone.
 func (s *Store) applyLedger(id, usual string, notes []ledgerNote) *ledgerUpdate {
 	if len(notes) == 0 {
 		return nil
 	}
-	l, ok, err := s.readLedger(id)
+	lv, ok, err := s.readLedgerView(id)
 	if err != nil {
 		return nil
 	}
-	if !ok {
-		l = retentionLedger{Version: 1, Rule: usual}
+	baseRule := usual
+	if ok {
+		baseRule = lv.rule
 	}
 	entries := map[string]map[string]string{}
 	for _, n := range notes {
-		if l.note(n.day, n.key, n.rule, n.existed) {
-			if entries[n.day] == nil {
-				entries[n.day] = map[string]string{}
-			}
-			entries[n.day][n.key] = l.Lines[n.day][n.key]
+		cur, has := entries[n.day][n.key]
+		if !has && ok {
+			cur, has = lv.lookup(n.day, n.key)
 		}
+		rule := n.rule
+		switch {
+		case has:
+			rule = unionRules(cur, rule)
+			if rule == cur {
+				continue
+			}
+		case n.existed:
+			rule = unionRules(baseRule, rule)
+			if rule == baseRule {
+				continue
+			}
+		case rule == baseRule:
+			continue
+		}
+		if entries[n.day] == nil {
+			entries[n.day] = map[string]string{}
+		}
+		entries[n.day][n.key] = rule
 	}
 	if ok && len(entries) == 0 {
 		return nil
 	}
 	return &ledgerUpdate{
-		ledger: l,
-		delta:  archiveDelta[map[string]map[string]string]{Gen: l.Gen, Entries: entries},
+		rule:   baseRule,
+		delta:  archiveDelta[map[string]map[string]string]{Gen: lv.gen, Entries: entries},
 		create: !ok,
 	}
 }
@@ -262,6 +282,9 @@ func (s *Store) PruneSelected(now time.Time, sel *Selection, ret Retention) (rem
 	}
 	refsPruned := false
 	defer func() {
+		if removed > 0 || refsPruned {
+			s.bumpMutationVersion()
+		}
 		if refsPruned {
 			s.syncIndexIfExists()
 		}
@@ -275,17 +298,24 @@ func (s *Store) PruneSelected(now time.Time, sel *Selection, ret Retention) (rem
 	}
 	zone := s.zoneLocked()
 	cut := func(days int) string { return now.AddDate(0, 0, -days).In(zone).Format("2006-01-02") }
+	chatIDs, listErr := s.entityIDs(KindChat)
+	poolIncomplete := listErr != nil
 	livePool := map[string]bool{}
-	for _, id := range s.IDs(KindChat) {
-		n, rp := s.pruneChatLocked(id, sel, ret, cut, livePool)
+	for _, id := range chatIDs {
+		n, rp, incomplete := s.pruneChatLocked(id, sel, ret, cut, livePool)
 		removed += n
 		refsPruned = refsPruned || rp
+		poolIncomplete = poolIncomplete || incomplete
 	}
-	removed += s.sweepAttachmentPoolLocked(livePool)
+	if poolIncomplete {
+		s.sweepStaleAttachmentTemps()
+	} else {
+		removed += s.sweepAttachmentPoolLocked(livePool)
+	}
 	return removed
 }
 
-func (s *Store) pruneChatLocked(id string, sel *Selection, ret Retention, cut func(int) string, livePool map[string]bool) (removed int, refsPruned bool) {
+func (s *Store) pruneChatLocked(id string, sel *Selection, ret Retention, cut func(int) string, livePool map[string]bool) (removed int, refsPruned bool, poolIncomplete bool) {
 	var source, sourceID, rule string
 	selected := true
 	if c, ok := s.Chat(id); ok {
@@ -403,19 +433,33 @@ func (s *Store) pruneChatLocked(id string, sel *Selection, ret Retention, cut fu
 	refsPruned = s.pruneChatReactionRefsLocked(id, zone)
 
 	// Mark content-addressed pool blobs still referenced by any retained message line within attachment retention.
-	for _, d := range s.Days(id) {
+	// Any non-ErrNotExist error listing days or reading a day file makes livePool incomplete; fail closed so
+	// sweepAttachmentPoolLocked never deletes live blobs.
+	attDays, daysErr := s.messageDays(id)
+	if daysErr != nil {
+		poolIncomplete = true
+	}
+	for _, d := range attDays {
 		switch {
 		case d < cut(maxAtt):
 			continue
 		case d >= cut(minAtt):
-			if raw, err := os.ReadFile(s.path(KindChat, id, "messages", d+".md")); err == nil {
-				collectPoolRefs(string(raw), livePool)
+			raw, err := os.ReadFile(s.path(KindChat, id, "messages", d+".md"))
+			if err != nil {
+				if !errors.Is(err, fs.ErrNotExist) {
+					poolIncomplete = true
+				}
+				continue
 			}
+			collectPoolRefs(string(raw), livePool)
 		default:
 			byLine, ok := linked[d]
 			if !ok {
 				raw, err := os.ReadFile(s.path(KindChat, id, "messages", d+".md"))
 				if err != nil {
+					if !errors.Is(err, fs.ErrNotExist) {
+						poolIncomplete = true
+					}
 					continue
 				}
 				byLine = links(d, string(raw))
@@ -447,7 +491,11 @@ func (s *Store) pruneChatLocked(id string, sel *Selection, ret Retention, cut fu
 		// Mixed: each file the most days of the lines (of this day, which link their own day's files) linking it.
 		byLine, ok := linked[d]
 		if !ok {
-			raw, _ := os.ReadFile(s.path(KindChat, id, "messages", d+".md"))
+			raw, err := os.ReadFile(s.path(KindChat, id, "messages", d+".md"))
+			if err != nil && !errors.Is(err, fs.ErrNotExist) {
+				// Unreadable day file: fail closed rather than falling back to the shorter default retention.
+				continue
+			}
 			byLine = links(d, string(raw))
 		}
 		_, att0 := days("") // a file no line links: the source's attachment days, as before the ledger
@@ -478,7 +526,7 @@ func (s *Store) pruneChatLocked(id string, sel *Selection, ret Retention, cut fu
 			removed++
 		}
 	}
-	return removed, refsPruned
+	return removed, refsPruned, poolIncomplete
 }
 
 // pruneDay is a day file's text without the message lines keep refuses: every other row (headers, blank rows, kept

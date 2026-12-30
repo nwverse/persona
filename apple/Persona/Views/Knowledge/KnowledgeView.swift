@@ -13,6 +13,9 @@ import PersonaWire
 struct KnowledgeView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.shell) private var shell
+    #if os(iOS)
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    #endif
     @State private var kind: KBKind = .projects
     @State private var tag: String?
     @State private var lists: [KBKind: KBList] = [:]
@@ -34,6 +37,8 @@ struct KnowledgeView: View {
     /// A recording row's recording while Rename is open (#8873).
     @State private var renamingRecording: UUID?
     @State private var recordingFailure: String?
+    /// Active selection for `DuoMasterDetail` two-column Knowledge layout on Duo/wide screens.
+    @State private var selectedEntry: KBSplitSelection?
     /// Projects taken off the list while their deletion is sent.
     @State private var hiddenProjects: Set<String> = []
     #if DEBUG
@@ -59,8 +64,71 @@ struct KnowledgeView: View {
             .unclippedListRow() // the first pills reach the cell's rounded corners (#7735)
     }
 
+    private var defaultSplitSelection: KBSplitSelection? {
+        if searching {
+            return results?.first.map { KBSplitSelection(entry: $0.entry, query: resultsFor) }
+        }
+        guard let items = list?.items else { return nil }
+        let visible = items.filter { (!hiddenProjects.contains($0.id) || $0.kind != KBKind.projects.rawValue) && !deletedHere($0) }
+        if kind == .projects {
+            let active = visible.filter { !$0.projectDone && !$0.projectIgnored }
+            let focus = active.filter { $0.importance == "P0" || $0.importance == "P1" }
+            if let first = focus.first ?? active.first ?? visible.first {
+                return KBSplitSelection(entry: first, query: nil)
+            }
+            return nil
+        }
+        if kind == .topics {
+            return KBTopics.ordered(visible).first.map { KBSplitSelection(entry: $0, query: nil) }
+        }
+        if kind == .meetings {
+            return KBList.newestFirst(visible).first.map { KBSplitSelection(entry: $0, query: nil) }
+        }
+        return visible.first.map { KBSplitSelection(entry: $0, query: nil) }
+    }
+
     var body: some View {
-        List {
+        #if os(iOS)
+        if horizontalSizeClass == .regular {
+            DuoMasterDetail(selection: $selectedEntry,
+                            minSplitWidth: Theme.Size.knowledgeMapTwoColumns,
+                            firstSelection: defaultSplitSelection,
+                            onDismissDetail: {
+                                selectedEntry = nil
+                                Task { await load() }
+                            }) {
+                masterList
+                    .environment(\.kbSplitSelect) { selectedEntry = $0 }
+                    .environment(\.kbSplitSelectedKey, selectedEntry.map { "\($0.entry.kind)/\($0.entry.id)" })
+            } detail: { chosen in
+                KnowledgeDetailView(entry: chosen.entry, query: chosen.query)
+                    .id("\(chosen.entry.kind)/\(chosen.entry.id)|\(chosen.query ?? "")")
+                    .environment(\.knowledgeSettingsAPI, listContext)
+            } placeholder: {
+                SplitPlaceholder(symbol: Theme.Icon.knowledge,
+                                 title: String(localized: "Pick an Entry"),
+                                 message: String(localized: "Tap a project, person, chat, or document on the left to inspect it here."))
+            }
+        } else {
+            masterList
+        }
+        #else
+        masterList
+        #endif
+    }
+
+    private var masterList: some View {
+        #if os(iOS)
+        DuoSplitChromeReader { chromeActive in
+            masterListBody(chromeActive: chromeActive)
+        }
+        #else
+        masterListBody(chromeActive: false)
+        #endif
+    }
+
+    private func masterListBody(chromeActive: Bool) -> some View {
+        let baseList = List {
             // Search covers every kind: the chips (one of them lit) would say otherwise.
             if !searching {
                 Section { kindBar }
@@ -68,12 +136,16 @@ struct KnowledgeView: View {
             }
             if searching {
                 searchResults
-            } else if let list {
-                content(list)
-            } else if let error {
-                Section { Label(error, systemImage: Theme.Icon.error).foregroundStyle(Theme.danger).font(Theme.Font.caption) }
             } else {
-                Section { ProgressView().frame(maxWidth: .infinity).padding(.vertical, Theme.Space.xl) }.listRowBackground(Color.clear)
+                KBLoadableListSections(
+                    state: kbLoadable(list, error: error),
+                    retry: {
+                        error = nil
+                        Task { await load() }
+                    }
+                ) { loaded in
+                    content(loaded)
+                }
             }
         }
         .listStyle(.insetGrouped)
@@ -83,6 +155,52 @@ struct KnowledgeView: View {
         } message: { Text(recordingFailure ?? "") }
         .recordingRename($renamingRecording)
         .themedPage()
+
+        return Group {
+            #if os(iOS)
+            if chromeActive {
+                DuoSearchableMasterColumn(
+                    title: String(localized: "Knowledge"),
+                    surfaceColor: Theme.groupedPage,
+                    searchPrompt: String(localized: "Search profiles and chat history"),
+                    query: $query
+                ) { search in
+                    DuoGlassCircleButton(
+                        symbol: Theme.Icon.search,
+                        label: String(localized: "Search"),
+                        id: "kb.split.search",
+                        tint: search.tint
+                    ) {
+                        search.toggle()
+                    }
+                    Menu {
+                        tagChoices
+                    } label: {
+                        DuoGlassCircleLabel(
+                            symbol: tag == nil ? Theme.Icon.filter : Theme.Icon.filterActive,
+                            tint: tag == nil ? nil : Theme.accent
+                        )
+                    }
+                    .accessibilityLabel(tag.map { String(localized: "Filter by tag, currently #\($0)") } ?? String(localized: "Filter by tag"))
+                    DuoGlassCircleButton(
+                        symbol: Theme.Icon.knowledgeMap,
+                        label: String(localized: "Knowledge Map"),
+                        id: "kb.map"
+                    ) {
+                        showMap = true
+                    }
+                } content: {
+                    baseList
+                }
+            } else {
+                baseList
+                    .pageSearchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: String(localized: "Search profiles and chat history"))
+            }
+            #else
+            baseList
+                .pageSearchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: String(localized: "Search profiles and chat history"))
+            #endif
+        }
         .detailTitle(String(localized: "Knowledge"))
         .navigationBarTitleDisplayMode(.inline)
         .pageToolbar {
@@ -107,7 +225,6 @@ struct KnowledgeView: View {
         .navigationDestination(isPresented: $showMap) { KnowledgeMapView() }
         // Always shown: the drawer that hides on scroll folded away as soon as results replaced the list (the chips
         // row goes), taking the typed text out of sight (2026-10-31).
-        .pageSearchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: String(localized: "Search profiles and chat history"))
         .task(id: "\(query)|\(model.assistantManagerID ?? "")|\(model.config?.url.absoluteString ?? "")") { await search() }
         .task(id: "\(kind.rawValue)|\(tag ?? "")|\(model.assistantManagerID ?? "")|\(model.config?.url.absoluteString ?? "")") { await load() }
         .environment(\.knowledgeSettingsAPI, listContext)
@@ -420,28 +537,32 @@ struct KnowledgeView: View {
     // MARK: Search
 
     @ViewBuilder private var searchResults: some View {
-        if let results, !results.isEmpty {
-            // By kind, the kinds in the order of their best result (the hub ranks across kinds).
-            let kinds = results.reduce(into: [String]()) { if !$0.contains($1.entry.kind) { $0.append($1.entry.kind) } }
-            ForEach(kinds, id: \.self) { k in
-                let these = results.filter { $0.entry.kind == k }
-                Section {
-                    ForEach(these) { r in
-                        KBEntryLink(entry: r.entry, query: resultsFor) {
-                            KBHitRow(result: r, query: resultsFor)
+        KBLoadableListSections(
+            state: kbLoadable(results, error: searchError),
+            retry: {
+                searchError = nil
+                Task { await search() }
+            }
+        ) { found in
+            if !found.isEmpty {
+                // By kind, the kinds in the order of their best result (the hub ranks across kinds).
+                let kinds = found.reduce(into: [String]()) { if !$0.contains($1.entry.kind) { $0.append($1.entry.kind) } }
+                ForEach(kinds, id: \.self) { k in
+                    let these = found.filter { $0.entry.kind == k }
+                    Section {
+                        ForEach(these) { r in
+                            KBEntryLink(entry: r.entry, query: resultsFor) {
+                                KBHitRow(result: r, query: resultsFor)
+                            }
+                            .accessibilityIdentifier("kb.hit")
                         }
-                        .accessibilityIdentifier("kb.hit")
-                    }
-                } header: { header(KBKind(rawValue: k)?.title ?? k, these.count) }
+                    } header: { header(KBKind(rawValue: k)?.title ?? k, these.count) }
+                }
+            } else {
+                Section {
+                    ContentUnavailableView.search(text: resultsFor).listRowBackground(Color.clear)
+                }
             }
-        } else if results != nil {
-            Section {
-                ContentUnavailableView.search(text: resultsFor).listRowBackground(Color.clear)
-            }
-        } else if let searchError {
-            Section { Label(searchError, systemImage: Theme.Icon.error).foregroundStyle(Theme.danger).font(Theme.Font.caption) }
-        } else {
-            Section { ProgressView().frame(maxWidth: .infinity).padding(.vertical, Theme.Space.xl) }.listRowBackground(Color.clear)
         }
     }
 
@@ -512,16 +633,71 @@ struct KnowledgeView: View {
 }
 extension EnvironmentValues {
     @Entry var knowledgeSettingsAPI: APIClient?
+    @Entry var kbSplitSelect: ((KBSplitSelection) -> Void)? = nil
+    @Entry var kbSplitSelectedKey: String? = nil
 }
 
-/// A row that opens its entry: pushed on the page's stack.
+/// Master-detail selection value for `KnowledgeView` on Duo/wide screens.
+nonisolated struct KBSplitSelection: Hashable, Sendable {
+    var entry: KBEntry
+    var query: String?
+}
+
+/// Maps an optional loaded value + optional error message to `Loadable<Value>` for `LoadableContent`.
+private func kbLoadable<Value>(_ value: Value?, error: String?) -> Loadable<Value> {
+    if let value { return .loaded(value) }
+    if let error { return .failed(error) }
+    return .loading
+}
+
+/// Adapts `LoadableContent` for `List` views whose loaded state emits `Section`s while keeping
+/// `.loading` and `.failed` inside a borderless `Section`.
+private struct KBLoadableListSections<Value, Content: View>: View {
+    var state: Loadable<Value>
+    var retry: (() -> Void)? = nil
+    @ViewBuilder var content: (Value) -> Content
+
+    var body: some View {
+        switch state {
+        case .loaded(let value):
+            content(value)
+        case .loading, .failed:
+            Section {
+                LoadableContent(state: state, retry: retry) { _ in EmptyView() }
+                    .padding(.vertical, Theme.Space.xl)
+            }
+            .listRowBackground(Color.clear)
+        }
+    }
+}
+
+/// A row that opens its entry: selects into the trailing split column when `DuoMasterDetail` is active,
+/// or pushes on the page's stack on compact/folded screens.
 struct KBEntryLink<Label: View>: View {
+    @Environment(\.inDuoSplitMaster) private var inSplit
+    @Environment(\.kbSplitSelect) private var splitSelect
+    @Environment(\.kbSplitSelectedKey) private var selectedKey
     var entry: KBEntry
     var query: String? = nil
     @ViewBuilder var label: Label
 
     var body: some View {
-        NavigationLink { KnowledgeDetailView(entry: entry, query: query) } label: { label }
+        if inSplit, let splitSelect {
+            DuoSplitRowLink(
+                isSelected: selectedKey == "\(entry.kind)/\(entry.id)",
+                highlight: .listRow
+            ) {
+                Button {
+                    DuoSplitRowStyle.select { splitSelect(KBSplitSelection(entry: entry, query: query)) }
+                } label: {
+                    label
+                }
+            } compact: {
+                EmptyView()
+            }
+        } else {
+            NavigationLink { KnowledgeDetailView(entry: entry, query: query) } label: { label }
+        }
     }
 }
 
@@ -536,14 +712,14 @@ struct KBKindBar: View {
     @Binding var kind: KBKind
 
     var body: some View {
-        if AppStyle.current.usesBeautifulUI { filterChips } else { plain }
+        StyleAdaptiveView { filterChips } plain: { plain }
     }
 
     /// The BeautifulUI style: its filter chips, wrapping to a second row instead of scrolling sideways. No count either: a
     /// kind's count is known only once its list is read, when it is first picked, so its chip grew then and pushed the
     /// chips after it along or onto another row.
     private var filterChips: some View {
-        LarkFlowLayout(spacing: Theme.Space.xs, lineSpacing: Theme.Space.sm) {
+        FlowLayoutRow(spacing: Theme.Space.xs, lineSpacing: Theme.Space.sm) {
             ForEach(KBKind.listed) { k in
                 BUIFilterChip(k.title, isActive: k == kind) {
                     Haptics.tap()
@@ -560,7 +736,7 @@ struct KBKindBar: View {
             HStack(spacing: Theme.Space.s) { chips(icons: true, padding: Theme.Space.m) }
             HStack(spacing: Theme.Space.sm) { chips(icons: false, padding: Theme.Space.m) }
             HStack(spacing: Theme.Space.xs) { chips(icons: false, padding: Theme.Space.s) }
-            LarkFlowLayout(spacing: Theme.Space.sm, lineSpacing: Theme.Space.s) { chips(icons: true, padding: Theme.Space.m) }
+            FlowLayoutRow(spacing: Theme.Space.sm, lineSpacing: Theme.Space.s) { chips(icons: true, padding: Theme.Space.m) }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
@@ -622,7 +798,7 @@ struct KBRow: View {
                     badges(tags: 1)
                     badges(tags: 0)
                 }
-                .padding(.top, 1)
+                .padding(.top, Theme.Size.line)
             }
         }
         .padding(.vertical, Theme.Space.xs)
@@ -762,6 +938,15 @@ struct KBHitRow: View {
     }
 }
 
+#if os(iOS)
+nonisolated enum KBProjectSectionMount {
+    static func shows(kind: String, horizontalSizeClass: UserInterfaceSizeClass?) -> Bool {
+        guard kind == KBKind.projects.rawValue else { return false }
+        return horizontalSizeClass == .compact || horizontalSizeClass == .regular || horizontalSizeClass == nil
+    }
+}
+#endif
+
 struct KnowledgeDetailView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.shownAsSheet) private var shownAsSheet
@@ -770,6 +955,8 @@ struct KnowledgeDetailView: View {
     @State private var pushedAgent: SessionKey?
     @Environment(\.knowledgeSettingsAPI) private var inheritedAPI
     @State private var capturedAPI: APIClient?
+    @State private var projectMemoryRefreshToken = 0
+    @State private var projectPageMounted = false
     @Environment(\.openURL) private var openURL
     var entry: KBEntry
     /// Opened from a search: the places it was found come first.
@@ -791,6 +978,10 @@ struct KnowledgeDetailView: View {
     /// The meeting whose Persona role this page follows (`HubMeetingAttendance`, #28480).
     @State private var watchedAttendance: UUID?
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.tabIsActive) private var tabIsActive
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.inDuoSplitDetail) private var inSplitDetail
+    @Environment(\.dismissDuoSplitDetail) private var dismissSplitDetail
     #endif
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var error: String?
@@ -813,6 +1004,7 @@ struct KnowledgeDetailView: View {
     @State private var removedLinks: [KBRemovedLink] = []
     @State private var changingLink: String?
     @State private var relationshipRevision = 0
+    @State private var confirmingDeleteRecording = false
     #if DEBUG
     @State private var debugDay: KBMatch?
     @State private var debugOpened = false
@@ -850,7 +1042,13 @@ struct KnowledgeDetailView: View {
                     .listRowBackground(Color.clear)
                     .listRowInsets(EdgeInsets(top: 4, leading: 4, bottom: 8, trailing: 4))
             }
-            if let d = detail?.detail {
+            KBLoadableListSections(
+                state: kbLoadable(detail?.detail, error: error),
+                retry: {
+                    error = nil
+                    Task { await load() }
+                }
+            ) { d in
                 if let query, let matches = detail?.matches { found(matches, query: query, chat: d.kind == KBKind.chats.rawValue ? d.id : nil) }
                 if let facts = ItemFacts(kind: d.kind, meta: d.meta), !facts.isEmpty { factsSection(facts) }
                 // A recording the hub holds back while its recording module is off (#15214): said, with nothing to tap.
@@ -906,6 +1104,24 @@ struct KnowledgeDetailView: View {
                 if let inbox = chatInbox, opensInbox { KBChatInboxSection(page: inbox, open: openInboxItem) }
                 if let log = d.log, !log.isEmpty { timeline(log) }
                 KBFactsSection(facts: KBFacts.text(d.meta), edit: { factsEditor = true }, delete: { Task { await deleteFacts() } })
+                #if os(iOS)
+                if KBProjectSectionMount.shows(kind: d.kind, horizontalSizeClass: horizontalSizeClass) {
+                    KBProjectLessonsSection(
+                        projectID: d.id,
+                        refreshToken: projectMemoryRefreshToken,
+                        pageMounted: projectPageMounted,
+                        tabActive: tabIsActive,
+                        sceneActive: VisibleScenePolicy.permits(scenePhase)
+                    )
+                    KBProjectMemorySection(
+                        projectID: d.id,
+                        refreshToken: projectMemoryRefreshToken,
+                        pageMounted: projectPageMounted,
+                        tabActive: tabIsActive,
+                        sceneActive: VisibleScenePolicy.permits(scenePhase)
+                    )
+                }
+                #endif
                 // Empty once the header's parts are taken out (a summary that is just the one line): no blank card.
                 // A topic's summary is written from its points (docs/assistant/knowledge.md "Topics"): the points instead.
                 if d.kind == KBKind.topics.rawValue {
@@ -936,28 +1152,95 @@ struct KnowledgeDetailView: View {
                     }
                 }
                 Section {
-                    Text(d.path).font(Theme.Font.code).foregroundStyle(.secondary).textSelection(.enabled)
+                    HStack(alignment: .center, spacing: Theme.Space.s) {
+                        Text(d.path).font(Theme.Font.code).foregroundStyle(.secondary).textSelection(.enabled)
+                        Spacer(minLength: Theme.Space.xs)
+                        #if os(iOS)
+                        if horizontalSizeClass == .regular {
+                            Button {
+                                UIPasteboard.general.string = d.path
+                                Haptics.success()
+                                model.toast = Toast(String(localized: "Copied folder path"), style: .success)
+                            } label: {
+                                ThemedIcon(Theme.Icon.copy)
+                                    .font(Theme.Font.secondary)
+                                    .foregroundStyle(Theme.accent)
+                                    .tapTargetFrame()
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("Copy Folder Path")
+                            .accessibilityIdentifier("kb.copyPath")
+                        }
+                        #endif
+                    }
                 } header: {
                     Text("Folder [Task Views 52daa7]")
                 } footer: {
                     Text("Persona, the AI twin and the agents on your computers can all read this folder directly.")
                 }
-            } else if let error {
-                Section { Label(error, systemImage: Theme.Icon.error).foregroundStyle(Theme.danger).font(Theme.Font.caption) }
-            } else {
-                Section { ProgressView().frame(maxWidth: .infinity).padding(.vertical, Theme.Space.xl) }.listRowBackground(Color.clear)
             }
         }
         .listStyle(.insetGrouped)
         .themedPage()
+        #if os(iOS)
+        .duoSplitDetailChrome(
+            active: inSplitDetail,
+            title: KBKind(rawValue: entry.kind)?.title ?? "",
+            surfaceColor: Theme.groupedPage,
+            reservesTopInset: false
+        ) {
+            if inSplitDetail {
+                DuoGlassCircleButton(
+                    symbol: Theme.Icon.label,
+                    label: String(localized: "Tag"),
+                    id: "kb.detail.tag"
+                ) {
+                    editing = true
+                }
+                if horizontalSizeClass == .regular {
+                    kbDetailMoreMenu(glass: true)
+                }
+            }
+        }
+        #else
         .detailTitle(KBKind(rawValue: entry.kind)?.title ?? "")
         .navigationBarTitleDisplayMode(.inline)
+        #endif
         .pageToolbar {
+            #if os(iOS)
+            if !inSplitDetail {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button { editing = true } label: { Label("Tag", systemImage: Theme.Icon.label) }
+                        .accessibilityLabel("Tag")
+                }
+                if horizontalSizeClass == .regular {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        kbDetailMoreMenu
+                    }
+                }
+            }
+            #else
             ToolbarItem(placement: .topBarTrailing) {
                 Button { editing = true } label: { Label("Tag", systemImage: Theme.Icon.label) }
                     .accessibilityLabel("Tag")
             }
+            #endif
         }
+        #if os(iOS)
+        .accessibleConfirmationDialog(
+            String(localized: "Delete This Recording?"),
+            isPresented: $confirmingDeleteRecording,
+            titleVisibility: .visible,
+            hasCancel: true
+        ) {
+            Button(String(localized: "Delete"), role: .destructive) {
+                Task { await deleteRecording() }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("This recording and its transcript will be removed from Knowledge.")
+        }
+        #endif
         .sheet(item: $link) { t in
             if let key = model.assistantMain ?? model.assistantCurrent { LinkSheet(target: t, key: key) }
         }
@@ -1014,13 +1297,27 @@ struct KnowledgeDetailView: View {
                 MeetingPhotoViewer(recording: recID, item: item, api: recordingMediaAPI)
             }
         }
-        .onDisappear { stopWatchingRecording() }
+        .onAppear { projectPageMounted = true }
+        .onDisappear {
+            projectPageMounted = false
+            stopWatchingRecording()
+        }
         // Back in front: a switch made meanwhile on the web page or the Feishu card shows (the socket's hello does too).
+        // The project sections gate this by visibility: a hidden page only records the refresh for its next visit.
         .onChange(of: scenePhase) { _, phase in
-            if phase == .active, let id = watchedAttendance { Task { await HubMeetingAttendance.shared.refresh(id) } }
+            if phase == .active {
+                // Foreground reads come from the sections' sceneActive visibility transition.
+                if let id = watchedAttendance { Task { await HubMeetingAttendance.shared.refresh(id) } }
+            }
+        }
+        .onChange(of: model.hubHellos) { _, _ in
+            projectMemoryRefreshToken += 1
         }
         #endif
-        .refreshable { await load() }
+        .refreshable {
+            projectMemoryRefreshToken += 1
+            await load()
+        }
     }
 
     // MARK: Header
@@ -1041,11 +1338,14 @@ struct KnowledgeDetailView: View {
                     }
                 }
             }
+            #if os(iOS)
+            .padding(.trailing, inSplitDetail ? Theme.Size.box80 + Theme.Space.m : 0)
+            #endif
             if let line = e.oneLine, !line.isEmpty {
                 Text(line).font(Theme.Font.body).foregroundStyle(.primary.opacity(0.85)).fixedSize(horizontal: false, vertical: true)
             }
             if let tags = e.tags, !tags.isEmpty {
-                LarkFlowLayout(spacing: 6, lineSpacing: 6) {
+                FlowLayoutRow(spacing: 6, lineSpacing: 6) {
                     ForEach(tags, id: \.self) { t in KBPill(text: "#" + t) }
                 }
             }
@@ -1300,6 +1600,73 @@ struct KnowledgeDetailView: View {
         do { try await api.kbCorrect(entry.kind, id: entry.id, KBCorrection(pinned: old)) } catch { model.show(error) }
         await load()
     }
+
+    #if os(iOS)
+    private var kbDetailMoreMenu: some View { kbDetailMoreMenu(glass: false) }
+
+    private func kbDetailMoreMenu(glass: Bool) -> some View {
+        Menu {
+            Button {
+                UIPasteboard.general.string = KBEntry.deepLinkURL(kind: entry.kind, id: entry.id)
+                Haptics.success()
+                model.toast = Toast(String(localized: "Copied link"), style: .success)
+            } label: {
+                Label("Copy Link", systemImage: Theme.Icon.link)
+            }
+            .accessibilityIdentifier("kb.copyLink")
+            if let folderPath = detail?.detail.path, !folderPath.isEmpty {
+                Button {
+                    UIPasteboard.general.string = folderPath
+                    Haptics.success()
+                    model.toast = Toast(String(localized: "Copied folder path"), style: .success)
+                } label: {
+                    Label("Copy Folder Path", systemImage: Theme.Icon.copy)
+                }
+            }
+            if entry.kind == KBKind.recordings.rawValue, RecordingModule.allowance.offersWrites {
+                Divider()
+                Button(role: .destructive) {
+                    confirmingDeleteRecording = true
+                } label: {
+                    Label("Delete Recording", systemImage: Theme.Icon.delete)
+                }
+                .accessibilityIdentifier("kb.detail.deleteRecording")
+            }
+        } label: {
+            if glass {
+                DuoGlassCircleLabel(symbol: Theme.Icon.more)
+            } else {
+                ToolbarIcon(Theme.Icon.more)
+            }
+        }
+        .accessibilityLabel("More")
+        .accessibilityIdentifier("kb.detail.more")
+    }
+
+    private func deleteRecording() async {
+        if let recID = recordingUUID, RecordingLibrary.shared.entry(recID) != nil {
+            if let message = RecordingDeletion.run(recID) {
+                Haptics.error()
+                model.toast = Toast(message, style: .error)
+            } else {
+                Haptics.success()
+                model.toast = Toast(String(localized: "Recording deleted"), style: .success)
+                if inSplitDetail { dismissSplitDetail?() } else { dismiss() }
+            }
+            return
+        }
+        guard let api = recordingMediaAPI ?? capturedAPI else { return }
+        do {
+            _ = try await api.request("DELETE", "/api/v1/kb/recordings/\(APIClient.kbID(entry.id))")
+            Haptics.success()
+            model.toast = Toast(String(localized: "Recording deleted"), style: .success)
+            if inSplitDetail { dismissSplitDetail?() } else { dismiss() }
+        } catch {
+            Haptics.error()
+            model.toast = Toast(error.shown ?? error.localizedDescription, style: .error)
+        }
+    }
+    #endif
 
     /// Hide the row immediately. Both readbacks decide the outcome, even if the write reported an error.
     /// Check Again keeps the original choice and only reads.
@@ -1639,14 +2006,16 @@ struct KBMomentView: View {
                 if let note = ref.note, !note.isEmpty {
                     Label(note, systemImage: Theme.Icon.link).font(Theme.Font.secondaryMedium).foregroundStyle(Theme.accent)
                 }
-                if let chunks {
-                    ForEach(Array(chunks.enumerated()), id: \.offset) { _, c in
+                LoadableContent(
+                    state: kbLoadable(chunks, error: error),
+                    retry: {
+                        error = nil
+                        Task { await load() }
+                    }
+                ) { loaded in
+                    ForEach(Array(loaded.enumerated()), id: \.offset) { _, c in
                         Markdown(c).markdownTheme(.persona).readingContent().textLookupSurface("knowledge")
                     }
-                } else if let error {
-                    Label(error, systemImage: Theme.Icon.error).foregroundStyle(Theme.danger).font(Theme.Font.caption)
-                } else {
-                    ProgressView().frame(maxWidth: .infinity).padding(.vertical, Theme.Space.xl)
                 }
             }
             .padding(.horizontal, Theme.Space.l)
@@ -1695,20 +2064,35 @@ struct ItemFacts {
 
     /// "Fri, Oct 30, 14:00" (24-hour: SwiftUI's hour style is 12-hour in Chinese, docs/lessons/ios.md), the year when not this one.
     static func format(_ d: Date, now: Date = .now) -> String {
-        let f = DateFormatter()
-        f.locale = .current
         let sameYear = Calendar.current.component(.year, from: d) == Calendar.current.component(.year, from: now)
-        // Templates with HH keep the 24-hour clock; zh-Hans renders 「M月d日 EEE HH:mm」 / 「y年M月d日 HH:mm」.
-        f.setLocalizedDateFormatFromTemplate(sameYear ? "MMMdEEEHHmm" : "yMMMdHHmm")
+        let f = sameYear ? sameYearFormat : otherYearFormat
+        let locale = Locale.current
+        if f.locale != locale {
+            f.locale = locale
+            f.setLocalizedDateFormatFromTemplate(sameYear ? "MMMdEEEHHmm" : "yMMMdHHmm")
+        }
         return f.string(from: d)
     }
 
-    /// RFC 3339 with or without fractions (Go writes nanoseconds).
-    /// The fraction is dropped (ISO8601DateFormatter does not take nine digits); Go's zero time counts as none.
+    private static let sameYearFormat: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = .current
+        // Templates with HH keep the 24-hour clock; zh-Hans renders 「M月d日 EEE HH:mm」.
+        f.setLocalizedDateFormatFromTemplate("MMMdEEEHHmm")
+        return f
+    }()
+
+    private static let otherYearFormat: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = .current
+        // Templates with HH keep the 24-hour clock; zh-Hans renders 「y年M月d日 HH:mm」.
+        f.setLocalizedDateFormatFromTemplate("yMMMdHHmm")
+        return f
+    }()
+
+    /// RFC 3339 with or without fractions (Go writes nanoseconds); Go's zero time counts as none.
     static func parse(_ s: String) -> Date? {
-        let whole = s.replacingOccurrences(of: #"\.\d+"#, with: "", options: .regularExpression)
-        let d = ISO8601DateFormatter().date(from: whole)
-        return d.flatMap { $0.timeIntervalSince1970 > 0 ? $0 : nil }
+        JSON.parseDate(s).flatMap { $0.timeIntervalSince1970 > 0 ? $0 : nil }
     }
 }
 
@@ -1778,7 +2162,13 @@ struct KBDayView: View {
     var body: some View {
         ScrollViewReader { proxy in
             List {
-                if let page {
+                KBLoadableListSections(
+                    state: kbLoadable(page, error: error),
+                    retry: {
+                        error = nil
+                        Task { await load() }
+                    }
+                ) { page in
                     Section {
                         ForEach(page.messages) { m in
                             let on = m.n == target(page)
@@ -1806,10 +2196,6 @@ struct KBDayView: View {
                         .buttonStyle(.borderless)
                         .font(Theme.Font.secondaryMedium)
                     }
-                } else if let error {
-                    Section { Label(error, systemImage: Theme.Icon.error).foregroundStyle(Theme.danger).font(Theme.Font.caption) }
-                } else {
-                    Section { ProgressView().frame(maxWidth: .infinity).padding(.vertical, Theme.Space.xl) }.listRowBackground(Color.clear)
                 }
             }
             .listStyle(.insetGrouped)
@@ -1984,7 +2370,7 @@ struct KBTagEditor: View {
                     }
                 }
                 if let error {
-                    Section { Label(error, systemImage: Theme.Icon.error).foregroundStyle(Theme.danger).font(Theme.Font.caption) }
+                    Section { LoadProblem(text: error) }
                 }
             }
             .navigationTitle(entry.name)

@@ -151,7 +151,7 @@ func TestPromptFileRefusalKeepsWarmSpareAndConversationState(t *testing.T) {
 		t.Fatal(err)
 	}
 	n.mu.Lock()
-	spare := n.spare
+	spare := n.processes.Spare()
 	n.mu.Unlock()
 	if spare == nil {
 		t.Fatal("missing warm spare")
@@ -165,12 +165,12 @@ func TestPromptFileRefusalKeepsWarmSpareAndConversationState(t *testing.T) {
 	_, err := nodeCall(t, n, "assistant.send", send)
 	assertFileRefusalDelivery(t, err)
 	n.mu.Lock()
-	stillSpare := n.spare == spare
+	stillSpare := n.processes.Spare() == spare
 	n.mu.Unlock()
-	if !stillSpare || !spare.alive() || f.proc(spare.id) != nil {
+	if !stillSpare || !spare.Alive() || f.proc(spare.ID()) != nil {
 		t.Fatal("rejected send moved the warmed process into the conversation registry")
 	}
-	if _, ok := n.state.get(spare.id); ok {
+	if _, ok := n.state.get(spare.ID()); ok {
 		t.Fatal("rejected send persisted the spare as a conversation")
 	}
 
@@ -192,7 +192,7 @@ func TestPromptFileRefusalKeepsWarmSpareAndConversationState(t *testing.T) {
 	var started struct {
 		ID string `json:"session_id"`
 	}
-	if err := json.Unmarshal(reply, &started); err != nil || started.ID != spare.id || f.proc(spare.id) != spare {
+	if err := json.Unmarshal(reply, &started); err != nil || started.ID != spare.ID() || f.proc(spare.ID()) != spare {
 		t.Fatalf("valid selection did not reuse the spare: %s (%v)", reply, err)
 	}
 	f.idle(t, started.ID)
@@ -411,7 +411,7 @@ func TestPromptFilesLocalBuiltinAgyValidationAndDelivery(t *testing.T) {
 	// 7. Existing guest, service_tier, and config_dir rejections stay untouched on built-in agy.
 	if _, err := nodeCall(t, n, "assistant.send", map[string]any{
 		"cwd": cwd, "launcher": "agy", "text": "hello", "guest": map[string]any{"tools": []string{"lark_agent_reply"}},
-	}); err == nil || !strings.Contains(err.Error(), errGuestAgent.Error()) {
+	}); err == nil || !strings.Contains(err.Error(), errGuestAgent.Error()) || refusalCode(err) != "visitor_unsupported" {
 		t.Fatalf("guest on built-in agy: got %v, want %v", err, errGuestAgent)
 	}
 	if _, err := nodeCall(t, n, "assistant.send", map[string]any{

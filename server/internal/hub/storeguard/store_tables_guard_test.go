@@ -195,9 +195,8 @@ func tablesTouchedSkipping(funcs map[string]dbFunc, m string, all []string, skip
 	var out []string
 	var walk func(key string)
 	walk = func(key string) {
-		// The side's own settings table, by how the database was opened; and the copy of the hub's keys kept for a hub
-		// build from before hub_settings on a database shared with the default manager (db.go keepForOlderHub).
-		if seen[key] || skip[key] || key == "DB.settingsTable" || key == "DB.keepForOlderHub" || key == "DB.sharedWithOlderHub" {
+		// settingsTable selects the side's own table based on how the database was opened.
+		if seen[key] || skip[key] || key == "DB.settingsTable" {
 			return
 		}
 		seen[key] = true
@@ -206,6 +205,12 @@ func tablesTouchedSkipping(funcs map[string]dbFunc, m string, all []string, skip
 			return
 		}
 		for _, s := range fn.strs {
+			// Only these two statements may touch a shared handover on rollback.
+			// Keep scanning the helper for any other access to manager tables.
+			if key == "discardSharedEventLog" && (s == `SELECT to_regclass('settings') IS NOT NULL` ||
+				s == `DELETE FROM settings WHERE key = 'hub.event_log'`) {
+				continue
+			}
 			for _, tb := range all {
 				if regexp.MustCompile(`\b`+tb+`\b`).MatchString(s) && !slices.Contains(out, tb) {
 					out = append(out, tb)
@@ -227,7 +232,7 @@ func tablesTouchedSkipping(funcs map[string]dbFunc, m string, all []string, skip
 	return out
 }
 
-// assertPutSettingGuardsWriterLeaseForHub verifies PutSetting still excludes HubSet before calling checkWriterLeaseTx.
+// assertPutSettingGuardsWriterLeaseForHub verifies PutSetting and TakeSetting exclude HubSet before calling checkWriterLeaseTx.
 func assertPutSettingGuardsWriterLeaseForHub(t *testing.T) {
 	t.Helper()
 	src, err := os.ReadFile(filepath.Join("..", "..", "db", "settings.go"))
@@ -239,20 +244,25 @@ func assertPutSettingGuardsWriterLeaseForHub(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	found := map[string]bool{}
 	for _, decl := range f.Decls {
 		fd, ok := decl.(*ast.FuncDecl)
-		if !ok || fd.Recv == nil || fd.Name.Name != "PutSetting" || fd.Body == nil {
+		if !ok || fd.Recv == nil || (fd.Name.Name != "PutSetting" && fd.Name.Name != "TakeSetting") || fd.Body == nil {
 			continue
 		}
+		found[fd.Name.Name] = true
 		body := string(src[fset.Position(fd.Body.Pos()).Offset:fset.Position(fd.Body.End()).Offset])
 		guardIdx := strings.Index(body, "d.sets != HubSet")
 		callIdx := strings.Index(body, "checkWriterLeaseTx")
 		if callIdx >= 0 && (guardIdx < 0 || guardIdx > callIdx) {
-			t.Fatalf("DB.PutSetting calls checkWriterLeaseTx without gating on d.sets != HubSet")
+			t.Fatalf("DB.%s calls checkWriterLeaseTx without gating on d.sets != HubSet", fd.Name.Name)
 		}
-		return
 	}
-	t.Fatal("DB.PutSetting not found in internal/db/settings.go")
+	for _, name := range []string{"PutSetting", "TakeSetting"} {
+		if !found[name] {
+			t.Fatalf("DB.%s not found in internal/db/settings.go", name)
+		}
+	}
 }
 
 // assertWriterFenceGuardsHubSet verifies fencedWrite, fencedWriteTx, and fenceWriterTx in internal/db/writer_fence.go
@@ -578,7 +588,7 @@ func TestStoresTouchTheirOwnTables(t *testing.T) {
 				var skip map[string]bool
 				if side.set == "hub" {
 					switch m {
-					case "PutSetting":
+					case "PutSetting", "TakeSetting":
 						skip = map[string]bool{"DB.checkWriterLeaseTx": true}
 					case "ClaimSend", "RecordEcho", "SettleProjectReviewOwner", "SettleSend":
 						skip = map[string]bool{"DB.fenceWriterTx": true}

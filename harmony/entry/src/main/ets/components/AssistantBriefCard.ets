@@ -16,6 +16,7 @@ import { Colors } from '../design/Colors';
 import { PhoneStyle } from '../design/PhoneStyle';
 import { Symbols } from '../design/Symbols';
 import { Tokens } from '../design/Tokens';
+import { formatCount, formatCountWith } from '../core/LocalePluralize';
 import { tr } from '../design/Strings';
 import { AssistantFeedModel } from '../models/AssistantFeed';
 import { BriefOpenButton, BriefRowActions } from './BriefRowActions';
@@ -24,6 +25,7 @@ import type { CardDeliverableLink } from '../core/CardLinks';
 import { extractBriefRowDeliverables } from '../core/CardLinks';
 import { ClientModel } from '../models/ClientModel';
 import { toastCenter } from '../models/ToastCenter';
+import { sharedMinuteTicker } from '../core/SharedMinuteTicker';
 import { ResourceRow, Wire } from '../models/Wire';
 import { Haptics } from '../platform/Haptics';
 import { NativeEnvironment, nativeEnvironment } from '../platform/NativeEnvironment';
@@ -73,13 +75,16 @@ export struct AssistantBriefCard {
   @Local private verifyDrawerOpen: boolean = false;
   @Local private verifyDrawerRow: Record<string, Object> | undefined = undefined;
   private lastItemId: string = '';
-  private needsTickTimer: number = -1;
+  private stopNeedsTicker: (() => void) | undefined = undefined;
   private unsubscribeVerifyDrawer: (() => void) | undefined;
 
   aboutToAppear(): void {
     this.lastItemId = Wire.text(this.item, 'id');
     this.needsTimeNow = Date.now();
-    this.needsTickTimer = setInterval(() => { this.needsTimeNow = Date.now(); }, 60000);
+    this.stopNeedsTicker?.();
+    this.stopNeedsTicker = sharedMinuteTicker.subscribe((nowMs: number): void => {
+      this.needsTimeNow = nowMs;
+    });
     this.unsubscribeVerifyDrawer = subscribeVerifyDrawerChange((enabled: boolean) => {
       this.verifyDrawerEnabled = enabled;
     });
@@ -87,10 +92,8 @@ export struct AssistantBriefCard {
   }
 
   aboutToDisappear(): void {
-    if (this.needsTickTimer !== -1) {
-      clearInterval(this.needsTickTimer);
-      this.needsTickTimer = -1;
-    }
+    this.stopNeedsTicker?.();
+    this.stopNeedsTicker = undefined;
     if (this.unsubscribeVerifyDrawer) {
       this.unsubscribeVerifyDrawer();
       this.unsubscribeVerifyDrawer = undefined;
@@ -903,7 +906,7 @@ export struct AssistantBriefCard {
                 Colors.working,
                 undefined,
                 Colors.working,
-                tr('card_action_today_tasks_in_progress').replace('{count}', String(Wire.number(this.body, 'working', 0))),
+                formatCount(tr, 'card_action_today_tasks_in_progress_one', 'card_action_today_tasks_in_progress', Wire.number(this.body, 'working', 0)),
                 '',
                 '',
                 true,
@@ -966,10 +969,9 @@ export struct AssistantBriefCard {
               Column({ space: 2 }) {
                 Text(
                   Wire.number(this.body, 'unread', 0) > 0
-                    ? tr('card_action_today_at_me_unread')
-                        .replace('{count}', String(this.rows('at_me').length))
-                        .replace('{unread}', String(Wire.number(this.body, 'unread', 0)))
-                    : tr('card_action_today_at_me').replace('{count}', String(this.rows('at_me').length))
+                    ? formatCountWith(tr, 'card_action_today_at_me_unread_one', 'card_action_today_at_me_unread',
+                      this.rows('at_me').length, ['unread'], [String(Wire.number(this.body, 'unread', 0))])
+                    : formatCount(tr, 'card_action_today_at_me_one', 'card_action_today_at_me', this.rows('at_me').length)
                 )
                   .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
                   .minFontScale(Tokens.typeMinScale('secondary'))
