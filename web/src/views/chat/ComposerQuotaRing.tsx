@@ -101,9 +101,9 @@ interface QuotaChip {
   tone?: RemainingTone;
 }
 
-const poolSummary = ({ available, total, headroom, reported }: Extract<ComposerQuotaTarget, { kind: "pool" }>) => [
+const poolSummary = ({ available, total, average, reported }: Extract<ComposerQuotaTarget, { kind: "pool" }>) => [
   reported ? t("usage.composer_pool_available", { available, total }) : t("usage.composer_pool_with_quota", { available, total }),
-  headroom !== undefined && t("usage.composer_pool_average", { percent: percent(headroom) }),
+  average !== undefined && (reported ? t("usage.composer_pool_average", { percent: percent(average) }) : t("usage.composer_pool_average_left", { percent: percent(average) })),
 ].filter(Boolean).join(" · ");
 
 function quotaChip(target: ComposerQuotaTarget, alertAt: number): QuotaChip {
@@ -111,12 +111,12 @@ function quotaChip(target: ComposerQuotaTarget, alertAt: number): QuotaChip {
     return { label: `${t("usage.remaining_quota")} · ${age(target.sampledAt)}`, text: [t("usage.composer_stale")] };
   }
   if (target.kind === "pool") {
-    const { available, total, headroom } = target;
+    const { available, total, average } = target;
     return {
       label: `${target.gateway || t("usage.remaining_quota")} · ${poolSummary(target)}`,
-      text: [`${available}/${total}`, ...(headroom === undefined ? [] : [` · ${percent(headroom)}`])],
-      value: headroom,
-      tone: headroom === undefined ? undefined : remainingTone(headroom, 0, alertAt),
+      text: [`${available}/${total}`, ...(average === undefined ? [] : [` · ${percent(average)}`])],
+      value: average,
+      tone: average === undefined ? undefined : remainingTone(average, 0, alertAt),
     };
   }
   const { account, window } = target;
@@ -237,7 +237,7 @@ function PoolSeats({ pool, alertAt }: { pool: Extract<ComposerQuotaTarget, { kin
         {pool.seats.map((seat) => seat.account && (
           <li key={seat.key} data-quota-seat={seat.state} className={cx("space-y-1 px-2 py-1.5", !inPlay(seat) && "text-ink-3")}>
             <div className="break-words font-medium">{seat.account.name} {seat.account.account_label}</div>
-            {seat.window && <WindowRow window={seat.window} alertAt={alertAt} seat={seat} />}
+            {seat.window && <WindowRow window={seat.window} alertAt={alertAt} seat={seat} schedulable={pool.reported} />}
             <SeatStatus seat={seat} />
           </li>
         ))}
@@ -305,10 +305,10 @@ function StaleReadings({ stale: { accounts, sampledAt, refresh }, machineId, lau
   );
 }
 
-/** A pool's `seat` draws what the gateway can still schedule, so that its rows add up to the pool's average. */
-function WindowRow({ window: w, alertAt, active = false, seat }: { window: UsageWindow; alertAt: number; active?: boolean; seat?: QuotaSeat }) {
+/** A pool's `seat` draws what its average is made of, `schedulable` or simply left, so that the rows add up to it. */
+function WindowRow({ window: w, alertAt, active = false, seat, schedulable = false }: { window: UsageWindow; alertAt: number; active?: boolean; seat?: QuotaSeat; schedulable?: boolean }) {
   const reading = windowReading(w, alertAt);
-  const remaining = seat?.headroom ?? reading.remaining;
+  const remaining = (schedulable ? seat?.headroom : undefined) ?? reading.remaining;
   const tone = seat?.state === "cooling" ? "red" : reading.tone;
   const color = seat && !inPlay(seat) ? undefined : TONE_TEXT[tone];
   return (

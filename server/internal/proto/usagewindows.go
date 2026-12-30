@@ -190,7 +190,7 @@ const (
 // UsageSeat is one account of a usage source, for a client that shows an account pool. It is display-only: dispatch
 // reads GatewayAccount.
 type UsageSeat struct {
-	// Source is the opaque ID of the usage source.
+	// Source is the usage source's token (PublicUsageSource).
 	Source string `json:"source"`
 	// State is empty when the source does not list its accounts' scheduling state (only a relay does): the account's
 	// windows are then all that is known.
@@ -205,7 +205,7 @@ type UsageSeat struct {
 
 // UsageSeatModel is the gateway's answer for one model on a seat.
 type UsageSeatModel struct {
-	Names      []string       `json:"names"` // the model's ID, then the public IDs that route to it
+	Names      []string       `json:"names"` // the model's ID, then the public IDs that route to it (PublicModelName)
 	State      UsageSeatState `json:"state"`
 	RecoversAt time.Time      `json:"recovers_at,omitzero"`
 }

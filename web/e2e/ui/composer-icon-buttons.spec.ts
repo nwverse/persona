@@ -145,15 +145,23 @@ for (const theme of ["light", "dark"] as const) {
           const ring = toolbar.locator(`[data-ui-placement="${RING}"]`);
           await expect(ring).toHaveText("2/3 · 60%"); // loaded, shown or not
           for (const id of ["composer-stop", "composer-send"]) {
-            const { missed, outside } = await toolbar.getByTestId(id).evaluate((button) => {
+            const button = toolbar.getByTestId(id);
+            await expect(button).toBeVisible();
+            const { size, missed, outside } = await button.evaluate((button) => {
               const box = button.getBoundingClientRect(), y = box.y + box.height / 2;
               return {
+                size: Math.min(box.width, box.height),
                 missed: Array.from({ length: Math.floor(box.width) }, (_, i) => box.x + i + 0.5).filter((x) => !button.contains(document.elementFromPoint(x, y))).length,
                 outside: Math.max(0, -box.left, box.right - innerWidth),
               };
             });
+            // A button squeezed to nothing has no pixel to miss: its size comes first.
+            expect(size, `${id}: its shorter side`).toBeGreaterThanOrEqual(28);
             expect({ missed, outside }, id).toEqual({ missed: 0, outside: 0 });
+            await button.click({ trial: true });
           }
+          const { needed, given } = await toolbar.evaluate((row) => ({ needed: row.scrollWidth, given: row.clientWidth }));
+          expect(needed, "the row's own width").toBeLessThanOrEqual(given);
           // What is left of it is a whole ring and whole words, or nothing.
           const cut = await ring.evaluate((button) => {
             const row = button.firstElementChild!, shown = row.getBoundingClientRect();

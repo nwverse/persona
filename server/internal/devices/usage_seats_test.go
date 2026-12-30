@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -105,20 +106,75 @@ func TestUsageAnswerPlacesGatewaySeats(t *testing.T) {
 			t.Errorf("%s: windows %+v, want scope %q", a.Name, a.Windows, want)
 		}
 	}
-	if s := seats["acct-paused"]; s.Source != "src-1" || s.State != proto.UsageSeatPaused {
+	if s := seats["acct-paused"]; s.Source != proto.PublicUsageSource("src-1") || s.State != proto.UsageSeatPaused {
 		t.Errorf("a paused seat with quota left: %+v", s)
 	}
 	if s := seats["acct-resting"]; s.State != proto.UsageSeatCooling || !s.RecoversAt.Equal(cooldown) {
 		t.Errorf("a resting seat: %+v", s)
 	}
-	if s := seats["acct-feed"]; s.Source != "src-2" || s.State != "" {
+	if s := seats["acct-feed"]; s.Source != proto.PublicUsageSource("src-2") || s.State != "" {
 		t.Errorf("a source without a list says nothing of scheduling: %+v", s)
 	}
-	if len(answer.Unread) != 1 || answer.Unread[0].Provider != "claude" || answer.Unread[0].Source != "src-1" || answer.Unread[0].State != proto.UsageSeatAvailable {
+	if len(answer.Unread) != 1 || answer.Unread[0].Provider != "claude" || answer.Unread[0].Source != proto.PublicUsageSource("src-1") || answer.Unread[0].State != proto.UsageSeatAvailable {
 		t.Errorf("seats without a row: %+v", answer.Unread)
 	}
 	if body := w.Body.String(); strings.Contains(body, "0001-01-01") || strings.Contains(body, "acct-unread") || strings.Contains(body, "private-") || strings.Contains(body, "acct-hidden") {
 		t.Errorf("the answer names an unread or hidden seat: %s", body)
+	}
+}
+
+// The answer names a source by its token only, and a model by nothing but a name: neither the extension behind a source
+// nor what a gateway's own configuration says gets out.
+func TestUsageAnswerGivesNoPrivateNamesAway(t *testing.T) {
+	d := newTestDevices(t)
+	now := time.Now()
+	const direct = "extension:example-usage/team_pool"
+	d.usageGW.setConfig(UsageConfig{Sources: []UsageSourceConfig{{ID: "src-1", Name: "Relay", Type: "relay"}}})
+	sample := func(ref string, used float64, pass bool) proto.UsageAccount {
+		reset := now.Add(3*time.Hour + time.Duration(used)*time.Minute)
+		return proto.UsageAccount{Provider: "claude", Name: "Seat", Ref: ref, Pass: pass, SampledAt: now, Windows: []proto.UsageWindow{uw("5h", 300, used, reset)}}
+	}
+	models := func(id string, public ...string) []proto.GatewayModelAvailability {
+		return []proto.GatewayModelAvailability{{Model: id, PublicModels: public, Selectable: "yes", State: "available"}}
+	}
+	d.usageGW.mu.Lock()
+	d.usageGW.direct = []UsageSourceConfig{{ID: direct, Name: "Team usage", Type: "extension", Extension: "example-usage",
+		direct: &DirectUsageSource{extension: "example-usage", contribution: "team_pool", name: "Team usage"}}}
+	d.usageGW.state[direct] = &gatewayState{okAt: now, samples: []proto.UsageAccount{sample("acct-direct", 10, true)}}
+	d.usageGW.state["src-1"] = &gatewayState{okAt: now, samples: []proto.UsageAccount{sample("acct-1", 20, false)}, inventory: []proto.GatewayAccount{
+		{AccountID: "acct-1", Provider: "claude", Status: "active", Schedulable: true, ModelAvailability: models("gateway.example.com/claude-opus-5-6", "opus", "claude-opus-5-6", direct, "me@example.com")},
+		{AccountID: "acct-2", Provider: "claude", Status: "active", Schedulable: true, ModelAvailability: models("https://gateway.example.com/claude-opus-5-6")},
+	}}
+	d.usageGW.mu.Unlock()
+
+	for _, path := range []string{"/api/v1/usage/windows", "/api/v1/usage/windows/details"} {
+		w := httptest.NewRecorder()
+		d.Handler(http.NotFoundHandler()).ServeHTTP(w, httptest.NewRequest("GET", path, nil))
+		body := w.Body.String()
+		for _, private := range []string{"extension:", "example-usage", "team_pool", "src-1", "acct-", "gateway.example.com", "me@example.com"} {
+			if strings.Contains(body, private) {
+				t.Errorf("%s gives %q away: %s", path, private, body)
+			}
+		}
+		var answer struct {
+			Accounts []proto.UsageAccount    `json:"accounts"`
+			Unread   []proto.UnreadUsageSeat `json:"unread_seats"`
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &answer); err != nil || len(answer.Accounts) != 2 || len(answer.Unread) != 1 {
+			t.Fatalf("%s: %+v (%v)", path, answer, err)
+		}
+		sources := map[string][]proto.UsageSeatModel{}
+		for _, a := range answer.Accounts {
+			sources[a.Seats[0].Source] = a.Seats[0].Models
+		}
+		listed := sources[proto.PublicUsageSource("src-1")]
+		if _, ok := sources[proto.PublicUsageSource(direct)]; !ok || len(listed) != 1 || !slices.Equal(listed[0].Names, []string{"claude-opus-5-6", "opus"}) {
+			t.Errorf("%s: sources %+v", path, sources)
+		}
+		// A model without a name to send stays in the roster, or the seat would pass for one that offers every model.
+		if m := answer.Unread[0].Models; len(m) != 1 || m[0].Names == nil || len(m[0].Names) != 0 {
+			t.Errorf("%s: a roster of private names: %+v", path, m)
+		}
 	}
 }
 

@@ -1752,6 +1752,7 @@ a.path-link { text-decoration-color: transparent; }
       [data-ui-placement="core/composer.model"] > :last-child > * { height: 100%; align-items: center; }
       [data-ui-placement="core/composer.model"] [data-pill-engine] { order: -1; }
     }
+    @container composer (width < 297px) { [data-ui-placement="core/composer.model"] { padding-inline: 0; } }
   }
   &:not([data-dictating]):has(> :nth-child(14)) { --tools: 12; }
   /* The quota ring gives way first (ComposerQuotaRing.tsx wraps its words away), and leaves a row that has no room for
@@ -1761,6 +1762,8 @@ a.path-link { text-decoration-color: transparent; }
   @container composer (width < 359px) { &:has(> :nth-child(13)) > [data-ui-placement="core/composer.quota-ring"] { display: none; } }
   @container composer (width < 390px) { &:has(> :nth-child(14)) > [data-ui-placement="core/composer.quota-ring"] { display: none; } }
   @container composer (width < 421px) { &:has(> :nth-child(15)) > [data-ui-placement="core/composer.quota-ring"] { display: none; } }
+  /* Send's area for a finger then ends with the row. */
+  &:not([data-dictating]):has(> :nth-child(9)):has(> [data-ui-placement="core/composer.quota-ring"]) > :last-child::before { inset-inline-end: 0; }
 }
 /* The same for a ✕ in a tile's top-right corner (an attachment's remove): the area grows out of the corner instead, up
    through the 6 px gap above a row of tiles (no further) and right as far as touch-hit reaches, and only --hit-in-x /

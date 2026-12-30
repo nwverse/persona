@@ -408,7 +408,7 @@ func (g *usageGateways) accounts(now time.Time) []proto.UsageAccount {
 			a.Sources = []string{s.Name}
 			seat, listed := seats[a.Ref]
 			if !listed || a.Ref == "" {
-				seat = proto.UsageSeat{Source: s.ID}
+				seat = proto.UsageSeat{Source: proto.PublicUsageSource(s.ID)}
 			}
 			a.Seats = []proto.UsageSeat{seat}
 			if a.Pass {

@@ -6,9 +6,9 @@
 // work, follow the manager's rules too (server/internal/assistant/models/headroom).
 import { matchesComposerQuotaWindow, pickComposerQuotaWindow, type ComposerQuotaWindow } from "./composer-quota-window";
 import { sameLauncherModel } from "./model-switch";
-import { antigravityPoolFamily, canonicalLocalProvider, localSubscriptionAccount, localSubscriptionCandidates } from "./panel-quotas";
+import { antigravityPoolFamily, canonicalLocalProvider } from "./panel-quotas";
 import type { LauncherQuotaRoute } from "./types";
-import { liveAccounts, protectReserve, remainingPercent, SAMPLE_MAX_AGE_MS, type UnreadUsageSeat, type UsageAccount, type UsageSeat, type UsageWindow } from "./usage-windows";
+import { protectReserve, remainingPercent, SAMPLE_MAX_AGE_MS, type UnreadUsageSeat, type UsageAccount, type UsageSeat, type UsageWindow } from "./usage-windows";
 
 export interface ComposerQuotaSession {
   machineId: string;
@@ -66,9 +66,10 @@ export type ComposerQuotaTarget =
       /** How many are in the pool: all but the ones that are off. */
       total: number;
       available: number;
-      /** Equal-weight mean of what the available seats can still schedule: 0 once every seat is known to rest, undefined
-       *  while the readings do not say. */
-      headroom?: number;
+      /** Equal-weight mean over the available seats of what they can still schedule, or of what they have left when not
+       *  `reported`: 0 once every seat is known to rest, undefined while the readings do not say. */
+      average?: number;
+      /** The gateway says of every seat whether it can use it. */
       reported: boolean;
     }
   | { kind: "stale"; accounts: UsageAccount[]; /** Absent when no sample has a valid time. */ sampledAt?: string; refresh: QuotaRefresh };
@@ -138,14 +139,22 @@ function localWindows(provider: string, account: UsageAccount, models: readonly 
   return family ? windows.filter((w) => antigravityPoolFamily(w.model) === family) : [];
 }
 
+/** What the account's reading still says, once its windows are the model's: whether it is out of date, and the windows
+ *  that have not started over. The manager can retire an old reading's windows, and then nothing derived from them counts. */
+function reading(a: UsageAccount, windows: readonly UsageWindow[], now: number): { stale: boolean; windows: UsageWindow[] } {
+  const tooOld = now - (time(a.sampled_at) ?? now) > SAMPLE_MAX_AGE_MS;
+  const stale = Boolean(a.stale) || tooOld || now >= (time(a.stale_at) ?? Infinity);
+  return { stale, windows: tooOld || (stale && a.hide_stale_windows) ? [] : windows.filter((w) => (time(w.resets_at) ?? Infinity) > now) };
+}
+
 const headroomOf = (w: UsageWindow) => remainingPercent(w.used_percent) - (protectReserve(w.protect_percent) ?? 0);
 
 /** What the gateway says of using the seat for the model; `until` holds the end of each hold it named. */
 function gatewayWord(seat: UsageSeat, modelIds: readonly string[]): { state?: UsageSeat["state"]; until: (string | undefined)[] } {
   if (!seat.state || seat.state === "disabled") return { state: seat.state, until: [] };
   const words: Pick<UsageSeat, "state" | "recovers_at">[] = [seat];
-  // An alias ("opus") names no roster entry, so its absence says nothing; a full ID's does.
-  if (seat.models?.length && modelIds.some((id) => /\d/.test(id))) {
+  // A roster has the model under its ID or a public alias. One that has it under neither does not offer it.
+  if (seat.models?.length) {
     words.push(seat.models.find((m) => m.names.some((name) => modelIds.some((id) => sameLauncherModel(name, id)))) ?? { state: "paused" });
   }
   const state = ["paused", "unknown", "cooling"].find((s) => words.some((w) => w.state === s));
@@ -153,8 +162,8 @@ function gatewayWord(seat: UsageSeat, modelIds: readonly string[]): { state?: Us
 }
 
 function quotaSeat(
-  key: string, seat: UsageSeat, account: UsageAccount | undefined, windows: readonly UsageWindow[],
-  modelIds: readonly string[], mode: ComposerQuotaWindow, now: number,
+  key: string, seat: UsageSeat, account: UsageAccount | undefined, { stale, windows }: { stale: boolean; windows: UsageWindow[] },
+  modelIds: readonly string[], mode: ComposerQuotaWindow,
 ): QuotaSeat {
   const word = gatewayWord(seat, modelIds);
   const out: QuotaSeat = { key, account, state: "available", reported: Boolean(seat.state) };
@@ -167,16 +176,15 @@ function quotaSeat(
   if (out.window) out.remaining = remainingPercent(out.window.used_percent);
 
   const resting = account?.use?.state === "cooling";
-  const staleAt = time(account?.stale_at);
   if (word.state === "paused") out.state = "paused";
   else if (word.state === "cooling") out.state = "cooling";
-  else if (word.state === "unknown" || account?.stale || (staleAt !== undefined && now >= staleAt)) out.state = "stale";
+  else if (word.state === "unknown" || stale) out.state = "stale";
   else if (exhausted.length || resting) out.state = "cooling";
   else if (!windows.length && !word.state) out.state = "unread";
   if (out.state === "cooling") {
-    // The seat is back when its last hold ends. An Antigravity account's own time is the earliest over all its model
-    // groups, so it only stands in when this model's windows say nothing.
-    const ends = [...word.until.filter((at) => at || !exhausted.length), ...exhausted.map((w) => w.resets_at)];
+    // The seat is back when its last hold ends: one without a time leaves the known ones a lower bound. An Antigravity
+    // account's own time is the earliest over all its model groups, so it only stands in when nothing else holds the seat.
+    const ends = [...word.until, ...exhausted.map((w) => w.resets_at)];
     const at = latest(ends.length ? ends : [account?.use?.cooling_until]);
     out.recovery = { at, ...(at && (!ends.length || ends.some((end) => time(end) === undefined)) ? { atLeast: true } : {}) };
   }
@@ -203,13 +211,16 @@ function poolTarget(
     .find(([model]) => s.modelIds.some((id) => sameLauncherModel(id, model) || sameLauncherModel(id.replace(EFFORT_SUFFIX, ""), model)))?.[1];
   const bridged = ["claude", "codex", "antigravity"].find((p) => p === canonicalLocalProvider(counted ?? ""));
   const provider = !route.provider || route.provider === "auto" ? bridged ?? own : canonicalLocalProvider(route.provider);
-  if (provider !== (bridged ?? own)) return undefined;
+  // An empty name is one the manager does not send out: whose windows the model counts against is then not known.
+  if (provider !== (bridged ?? own) || counted === "") return undefined;
   const known = s.modelIds.length ? s.modelIds : s.model ? [s.model] : [];
   const models = counted && !bridged ? [counted] : known;
 
   const seatIn = (a: UsageAccount) => a.seats?.find((seat) => seat.source === route.source);
   const rows = accounts.filter((a) => seatIn(a) && canonicalLocalProvider(a.provider) === provider);
   const listed = unread.filter((seat) => seat.source === route.source && canonicalLocalProvider(seat.provider) === provider);
+  // A roster answers for a model's ID. Without one, nothing says which seats offer the model.
+  if (!s.modelIds.length && [...rows.map(seatIn), ...listed].some((seat) => seat?.models?.length)) return undefined;
   const offers = (seat?: UsageSeat) => seat?.models?.some((m) => m.names.some((name) => known.some((id) => sameLauncherModel(name, id))));
   if (known.length && !counted && !known.some((m) => PROVIDER_MODELS[provider]?.test(m) ?? true) && ![...rows.map(seatIn), ...listed].some(offers)) return undefined;
 
@@ -218,10 +229,8 @@ function poolTarget(
     const applicable = applicableWindows(provider, a.windows, models);
     const seat = seatIn(a)!;
     if (a.windows.length ? !applicable.length : !seat.state) return [];
-    const sampled = time(a.sampled_at);
-    const live = sampled !== undefined && now - sampled > SAMPLE_MAX_AGE_MS ? [] : applicable.filter((w) => !((time(w.resets_at) ?? Infinity) <= now));
-    return [quotaSeat(a.id, seat, a, live, s.modelIds, mode, now)];
-  }).concat(listed.map((seat, i) => quotaSeat(`unread:${i}`, seat, undefined, [], s.modelIds, mode, now))).sort(seatOrder);
+    return [quotaSeat(a.id, seat, a, reading(a, applicable, now), s.modelIds, mode)];
+  }).concat(listed.map((seat, i) => quotaSeat(`unread:${i}`, seat, undefined, { stale: false, windows: [] }, s.modelIds, mode))).sort(seatOrder);
 
   const pool = seats.filter((seat) => seat.state !== "off");
   if (pool.every((seat) => seat.state === "stale" || seat.state === "unread")) {
@@ -229,36 +238,46 @@ function poolTarget(
     return old.length ? staleTarget(old, "gateway") : undefined;
   }
   const available = pool.filter((seat) => seat.state === "available");
-  const read = available.flatMap((seat) => seat.headroom ?? []);
+  const reported = pool.every((seat) => seat.reported);
+  const read = available.flatMap((seat) => (reported ? seat.headroom : seat.remaining) ?? []);
   const [only] = pool;
   if (pool.length === 1 && only.account && only.window && available.length) return { kind: "account", account: only.account, window: only.window, seat: only };
   return {
     kind: "pool",
     gateway: rows.find((a) => a.sources?.length === 1 && a.seats?.length === 1)?.sources?.[0] ?? "",
     seats, total: pool.length, available: available.length,
-    headroom: read.length ? read.reduce((sum, h) => sum + h, 0) / read.length : pool.every((seat) => seat.state === "cooling" || seat.state === "paused") ? 0 : undefined,
-    reported: pool.every((seat) => seat.reported),
+    average: read.length ? read.reduce((sum, h) => sum + h, 0) / read.length : pool.every((seat) => seat.state === "cooling" || seat.state === "paused") ? 0 : undefined,
+    reported,
   };
+}
+
+/** The local accounts the launcher can run on, however old their readings are. One the hub bound to it leaves no room for
+ *  another. Otherwise only the computer's own sign-in is taken, and only where it is known to be read on this computer. */
+function ownAccounts(accounts: readonly UsageAccount[], s: ComposerQuotaSession, provider: string): UsageAccount[] {
+  if (!["claude", "codex", "antigravity"].includes(provider)) return [];
+  const local = accounts.filter((a) => a.local && canonicalLocalProvider(a.provider) === provider);
+  const boundHere = (a: UsageAccount) => a.machine_launchers?.[s.machineId] ?? [];
+  const bound = local.filter((a) => boundHere(a).includes(s.launcher));
+  const profiles = provider === "antigravity" && (s.launcher.startsWith("agy@") || s.launcher === "agy" && local.some((a) => boundHere(a).some((name) => name.startsWith("agy@"))));
+  if (bound.length || profiles || !s.route?.local) return bound;
+  // An older hub names no computer: the account may then be this one's, unless its bindings are another computer's.
+  const readHere = (a: UsageAccount) => (a.machines?.length ? a.machines.includes(s.machineName ?? "") : !Object.keys(a.machine_launchers ?? {}).length);
+  return local.filter((a) => !boundHere(a).length && readHere(a));
 }
 
 function localTarget(accounts: readonly UsageAccount[], s: ComposerQuotaSession, mode: ComposerQuotaWindow, now: number): ComposerQuotaTarget | undefined {
   const provider = canonicalLocalProvider(s.engine);
-  const options = { machineId: s.machineId, launcherName: s.launcher };
-  const bindings = (a: UsageAccount) => a.machine_launchers?.[s.machineId] ?? [];
-  // An account bound on other computers only is this one's as well when its node, an older one, read it here.
-  const readHere = (a: UsageAccount) => !Object.keys(a.machine_launchers ?? {}).length || Boolean(s.machineName && a.machines?.includes(s.machineName));
-  const mayUse = (a: UsageAccount) => (bindings(a).length ? bindings(a).includes(s.launcher) : s.route?.local === true && readHere(a));
-  const live = liveAccounts([...accounts], now);
-  const models = s.modelIds.length ? [...s.modelIds, ...(s.model ? [s.model] : [])] : s.model ? [s.model] : [];
-
-  const account = localSubscriptionAccount(live.filter((a) => a.windows.length), s.engine, s.machineName, options);
-  if (account && mayUse(account)) {
-    const window = pickComposerQuotaWindow(localWindows(provider, account, models), mode);
-    return window && { kind: "account", account, window };
-  }
-  const old = localSubscriptionCandidates(live, s.engine, s.machineName, options).filter(mayUse);
-  if (!old.length || !old.every((a) => a.stale)) return undefined;
-  const native = provider === "antigravity" && old.every((a) => bindings(a).includes(s.launcher));
+  const models = [...s.modelIds, ...(s.model ? [s.model] : [])];
+  // The model comes before the choice of account and its age, as in a pool.
+  const readings = ownAccounts(accounts, s, provider).flatMap((account) => {
+    const windows = localWindows(provider, account, models);
+    return windows.length ? [{ account, ...reading(account, windows, now) }] : [];
+  });
+  const live = readings.filter((r) => !r.stale && r.windows.length);
+  if (live.length === 1) return { kind: "account", account: live[0].account, window: pickComposerQuotaWindow(live[0].windows, mode)! };
+  if (live.length || !readings.length || !readings.every((r) => r.stale)) return undefined;
+  const old = readings.map((r) => r.account);
+  const native = provider === "antigravity" && old.every((a) => a.machine_launchers?.[s.machineId]?.includes(s.launcher));
   return staleTarget(old, native ? "native" : "computers");
 }
 

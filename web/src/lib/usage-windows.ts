@@ -704,16 +704,16 @@ export interface UsageRefresh {
 
 // The poll and Refresh now share one sequence: the newest request decides, whichever kind it is.
 let sequence = 0;
-let answer: UsageRefresh | undefined;
+let extras: Pick<UsageRefresh, "can_refresh" | "unread_seats"> | undefined;
 /** The hub's manager answers Refresh now: its last answer said `can_refresh` (an older one does not). */
-export const usageCanRefresh = () => answer?.can_refresh === true;
+export const usageCanRefresh = () => extras?.can_refresh === true;
 /** The pool seats the last answer lists without an account; a view drawing them subscribes with useUsageWindows. */
-export const usageUnreadSeats = () => answer?.unread_seats;
+export const usageUnreadSeats = () => extras?.unread_seats;
 /** The Refresh now in flight, for the credential it was made with: the poll leaves the windows to it meanwhile. */
 let refreshing: { owner: string } | undefined;
 
 function take(r: UsageRefresh) {
-  answer = r;
+  extras = { can_refresh: r.can_refresh, unread_seats: r.unread_seats };
   if (listeners.size) publishUsage(r.accounts ?? emptyAccounts, true, r.hidden_providers?.map(canonicalUsageProvider) ?? noProviders);
 }
 
@@ -748,7 +748,7 @@ function pollUsage() {
       .catch((e: unknown) => {
         if (!current()) return;
         const missing = e instanceof ApiError && e.status === 404;
-        if (missing) answer = undefined;
+        if (missing) extras = undefined;
         publishUsage(missing ? emptyAccounts : usageAccounts.slice(), missing ? false : usageReady, missing ? noProviders : usageHidden);
       });
   };
@@ -759,7 +759,7 @@ function pollUsage() {
     activeOwner = next;
     sequence++;
     refreshing = undefined;
-    answer = undefined;
+    extras = undefined;
     publishUsage(emptyAccounts, false, noProviders);
     if (getToken()) load();
   };
@@ -788,7 +788,7 @@ function subscribeUsage(listener: () => void) {
       expiryTimer = undefined;
       sequence++;
       refreshing = undefined;
-      answer = undefined;
+      extras = undefined;
       usageAccounts = emptyAccounts;
       usageHidden = noProviders;
       usageReady = false;

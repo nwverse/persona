@@ -34,8 +34,8 @@ func TestLauncherQuotaRouteIsTheDispatchBinding(t *testing.T) {
 	}})
 
 	for _, tc := range []struct{ machine, launcher, want string }{
-		{"m1", "channel-claude", `{"source":"src-a","provider":"auto","model_pools":{"claude-opus-5-5":"claude-quota-group"}}`},
-		{"m1", "gateway-b", `{"source":"src-b","provider":"auto"}`},
+		{"m1", "channel-claude", `{"source":"` + proto.PublicUsageSource("src-a") + `","provider":"auto","model_pools":{"claude-opus-5-5":"claude-quota-group"}}`},
+		{"m1", "gateway-b", `{"source":"` + proto.PublicUsageSource("src-b") + `","provider":"auto"}`},
 		{"m1", "src-b", `{}`},
 		{"m1", "official", `{}`},
 		{"m1", "claude", `{"local":true}`},
@@ -62,5 +62,30 @@ func TestLauncherQuotaRouteOfAKeyedProvider(t *testing.T) {
 		if got := s.launcherQuotaRoute(context.Background(), "m1", proto.Launcher{Name: name}); got.Local != local || got.Source != "" {
 			t.Errorf("%s: %+v, want local %v", name, got, local)
 		}
+	}
+}
+
+// The route of a pool that an extension reads names neither the extension nor its contribution, but the token that the
+// pool's seats carry, and a pool's private name is only said to be one.
+func TestLauncherQuotaRouteGivesNoPrivateNamesAway(t *testing.T) {
+	s, _ := routingRigL2(t)
+	ctx := context.Background()
+	const direct = "extension:example-usage/team_pool"
+	if err := s.SaveChannel(ctx, proto.ChannelConfig{
+		Name: "gateway-a", BaseURL: "https://gateway-a.example.com",
+		Endpoints: []proto.ChannelEndpoint{{Protocol: proto.ProtocolAnthropicMessages}},
+		Quota:     &proto.ChannelQuota{Source: direct, Provider: "claude"},
+		Models: []proto.ChannelModel{
+			{Canonical: "claude-opus-5-5", QuotaPool: direct},
+			{Canonical: "gateway-a.example.com/claude-sonnet-5-5", QuotaPool: "claude-quota-group"},
+		},
+		LegacyBindings: []proto.LegacyChannelBinding{{Runtime: "claude", Alias: "channel-claude"}},
+	}, nil); err != nil {
+		t.Fatal(err)
+	}
+	got, err := json.Marshal(s.launcherQuotaRoute(ctx, "m1", proto.Launcher{Name: "channel-claude"}))
+	want := `{"source":"` + proto.PublicUsageSource(direct) + `","provider":"claude","model_pools":{"claude-opus-5-5":"","claude-sonnet-5-5":"claude-quota-group"}}`
+	if err != nil || string(got) != want {
+		t.Errorf("%s (%v), want %s", got, err, want)
 	}
 }

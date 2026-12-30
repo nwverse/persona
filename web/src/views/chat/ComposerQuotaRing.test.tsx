@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
+import { initI18n } from "../../i18n";
 import { COMPOSER_QUOTA_WINDOW_KEY, setComposerQuotaWindow } from "../../lib/composer-quota-window";
 import { SIDEBAR_USAGE_ALERT_KEY, usageAlertAt } from "../../lib/sidebar-usage";
 import { ComposerQuotaWindowRow } from "../settings/LookSettings";
@@ -382,10 +383,31 @@ describe("behind an account-pool gateway", () => {
     half.windows.push({ label: "5h", window_minutes: 300, used_percent: 100 });
     vi.mocked(usage.useUsageWindows).mockReturnValue([seat("A", 60, 0, { state: undefined }), half]);
     relaySession();
-    expect(button().getAttribute("aria-label")).toBe("Relay · 有剩余额度的席位 1/2 · 平均可调度 60%");
+    expect(button().getAttribute("aria-label")).toBe("Relay · 有剩余额度的席位 1/2 · 平均剩余 60%");
     act(() => button().click());
     expect(dialog()!.textContent).toContain("网关没有说明哪些席位可以调度，这里只是额度读数。");
     expect(rows()[1].textContent).toContain(`冷却中 · 最早 ${usage.resetLabel(half.windows[0].resets_at)}`);
+  });
+
+  it("averages what is left, and says so in every language, where nothing tells what can be scheduled", async () => {
+    vi.mocked(usage.useUsageWindows).mockReturnValue([seat("A", 60, 20, { state: undefined }), seat("B", 40, 0, { state: undefined })]);
+    for (const [language, words] of [["en", "average left 50%"], ["ja", "平均残り 50%"], ["zh-Hans", "平均剩余 50%"]] as const) {
+      await initI18n(language);
+      relaySession();
+      expect(button().getAttribute("aria-label")).toContain(words);
+      expect(button().getAttribute("aria-label")).not.toMatch(/schedul|可调度|割り当て可能/);
+    }
+    act(() => button().click());
+    expect(rows().map((row) => row.textContent)).toEqual([expect.stringContaining("60%"), expect.stringContaining("40%")]);
+  });
+
+  it("keeps an out-of-date seat's name and age, but not the windows the manager retired with it", () => {
+    const old = { ...seat("Old", 35), stale: true, hide_stale_windows: true, sampled_at: new Date(Date.now() - 9 * 3_600_000).toISOString() };
+    vi.mocked(usage.useUsageWindows).mockReturnValue([seat("Open", 60), old]);
+    relaySession();
+    expect(button().textContent).toBe("1/2 · 60%");
+    act(() => button().click());
+    expect(rows()[1].textContent).toBe("Old 已过期 · 9小时前");
   });
 
   it("turns red with no seat available", () => {

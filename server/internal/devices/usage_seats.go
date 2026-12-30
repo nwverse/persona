@@ -23,7 +23,7 @@ func (st *gatewayState) seats(source string, now time.Time) map[string]proto.Usa
 	out := make(map[string]proto.UsageSeat, len(st.inventory))
 	for _, a := range st.inventory {
 		seat := usageSeat(a, old, now)
-		seat.Source, seat.Ref = source, source+":"+a.AccountID
+		seat.Source, seat.Ref = proto.PublicUsageSource(source), source+":"+a.AccountID
 		out[a.AccountID] = seat
 	}
 	return out
@@ -55,7 +55,13 @@ func usageSeat(a proto.GatewayAccount, old bool, now time.Time) proto.UsageSeat 
 }
 
 func usageSeatModel(m proto.GatewayModelAvailability, old bool, now time.Time) proto.UsageSeatModel {
-	out := proto.UsageSeatModel{Names: append([]string{m.Model}, m.PublicModels...), State: proto.UsageSeatPaused}
+	// A model whose names are all unfit for a client stays in the roster without one: it still says the rest is all.
+	out := proto.UsageSeatModel{Names: []string{}, State: proto.UsageSeatPaused}
+	for _, name := range append([]string{m.Model}, m.PublicModels...) {
+		if public := proto.PublicModelName(name); public != "" && !slices.Contains(out.Names, public) {
+			out.Names = append(out.Names, public)
+		}
+	}
 	switch {
 	case old || m.Stale:
 		out.State = proto.UsageSeatUnknown

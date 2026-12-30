@@ -77,6 +77,39 @@ describe("a local account", () => {
     expect(single(resolve([bound("work")], { route: undefined })).account.id).toBe("mine");
   });
 
+  it("binds before it looks at the age: a bound account's old reading leaves no room for an unbound one", () => {
+    const bound = (more: Partial<UsageAccount> = {}) => local("bound", [win("5h", 58)], { ...old(9), machine_launchers: { m1: ["claude"] }, ...more });
+    const loose = local("loose", [win("5h", 20)]);
+    for (const accounts of [[bound(), loose], [loose, bound()]]) expect(stale(resolve(accounts, plain)).accounts.map((a) => a.id)).toEqual(["bound"]);
+    // Older than any account is kept for, or started over since: still not the other account's quota.
+    expect(stale(resolve([bound(old(24 * 5)), loose], plain)).accounts.map((a) => a.id)).toEqual(["bound"]);
+    expect(resolve([bound({ stale: false, sampled_at: later(0), windows: [win("5h", 58, { resets_at: later(-1) })] }), loose], plain)).toBeUndefined();
+    expect(single(resolve([local("old", [win("5h", 58)], old(9)), loose], plain)).account.id).toBe("loose");
+  });
+
+  it("is never another computer's, even while this one's name is not loaded", () => {
+    const theirs = local("theirs", [win("5h", 58)], { machines: ["Laptop"] });
+    for (const machineName of ["Desk", "", undefined]) {
+      expect(resolve([theirs], { ...plain, machineName })).toBeUndefined();
+      expect(resolve([{ ...theirs, ...old(9) }], { ...plain, machineName })).toBeUndefined();
+      expect(resolve([{ ...theirs, machines: undefined, machine_launchers: { m2: ["claude"] } }], { ...plain, machineName })).toBeUndefined();
+    }
+    expect(single(resolve([{ ...theirs, machines: ["Laptop", "Desk"] }], plain)).account.id).toBe("theirs");
+    expect(single(resolve([{ ...theirs, machines: ["Laptop"], machine_launchers: { m1: ["claude"] } }], { ...plain, machineName: undefined })).account.id).toBe("theirs");
+  });
+
+  it("is the one that measures the session's model, before its age counts", () => {
+    const agy = (id: string, scope: string, more: Partial<UsageAccount> = {}) => local(id, [win("7d", id === "g" ? 80 : 30, { model_scope: scope })], { provider: "antigravity", ...more });
+    const s = (model: string) => ({ engine: "agy", launcher: "antigravity", route: { local: true }, modelIds: [model] });
+    const both = [agy("g", "gemini"), agy("c", "claude/gpt")];
+    expect(single(resolve(both, s("gemini-3.5-pro"))).account.id).toBe("g");
+    expect(single(resolve(both, s("claude-opus-5-6"))).account.id).toBe("c");
+    // An old reading of the other group says nothing of this model.
+    expect(resolve([agy("g", "gemini", old(9))], s("claude-opus-5-6"))).toBeUndefined();
+    expect(stale(resolve([agy("g", "gemini", old(9)), agy("c", "claude/gpt", old(8))], s("claude-opus-5-6"))).accounts.map((a) => a.id)).toEqual(["c"]);
+    expect(single(resolve([agy("g", "gemini", old(9)), agy("c", "claude/gpt")], s("claude-opus-5-6"))).account.id).toBe("c");
+  });
+
   it("counts a model's exclusive window instead of the plan's of the same length", () => {
     const mine = local("mine", [win("5h", 80), win("7d", 60), win("7d", 5, { model: "Opus", exclusive: true })]);
     expect(single(resolve([mine], plain)).window).toBe(mine.windows[2]);
@@ -105,6 +138,12 @@ describe("which quota a session draws on", () => {
     expect(resolve([mine], {})).toBeUndefined();
     expect(resolve([mine, relay], { route: undefined })).toBeUndefined();
     expect(resolve([mine, relay], { route: undefined, launcher: "claude" })).toBeUndefined();
+  });
+
+  it("stays blank for a model whose pool has a name the manager does not send out", () => {
+    const route = { source: POOL, provider: "claude", model_pools: { "claude-opus-5-6": "" } };
+    expect(resolve([relay], { route })).toBeUndefined();
+    expect(single(resolve([relay], { route, modelIds: ["claude-sonnet-5-6"] })).account).toBe(relay);
   });
 
   it("follows the provider the binding or the model's own pool names, and stays blank when they conflict", () => {
@@ -176,7 +215,7 @@ describe("which seats are available", () => {
       seat("off", [win("5h", 99)], { state: "disabled" }),
     ]);
     expect(states(target)).toEqual({ open: "available", resting: "cooling", paused: "paused", off: "off" });
-    expect(pool(target)).toMatchObject({ gateway: "Relay", total: 3, available: 1, headroom: 60, reported: true });
+    expect(pool(target)).toMatchObject({ gateway: "Relay", total: 3, available: 1, average: 60, reported: true });
   });
 
   it("asks for the model: held, not offered and usable ones", () => {
@@ -185,14 +224,22 @@ describe("which seats are available", () => {
     const accounts = [roster("yes", "available"), roster("held", "cooling"), roster("other", "available", "claude-haiku-5-5")];
     expect(states(resolve(accounts))).toEqual({ yes: "available", held: "cooling", other: "paused" });
     expect(pool(resolve(accounts)).seats[1].recovery?.at).toBe(accounts[1].seats![0].models![0].recovers_at);
-    // An alias alone does not say which model it stands for.
-    expect(states(resolve(accounts, { modelIds: ["opus"] })).other).toBe("available");
+  });
+
+  it("finds a model in the roster under a public alias, and never counts a seat whose roster lacks it", () => {
+    const roster = (id: string, ...names: string[]) => seat(id, [win("5h", 80)], { models: [{ names, state: "available" }] });
+    const accounts = [roster("alias", "claude-opus-5-6", "opus"), roster("full", "claude-opus-5-6"), roster("private")];
+    expect(states(resolve(accounts, { modelIds: ["opus"] }))).toEqual({ alias: "available", full: "paused", private: "paused" });
+    expect(states(resolve(accounts, { modelIds: ["example/claude-opus-5-6[1m]"] }))).toEqual({ alias: "available", full: "available", private: "paused" });
+    expect(pool(resolve([roster("other", "sonnet")], { modelIds: ["opus"] }))).toMatchObject({ available: 0, average: 0 });
+    // With no ID there is nothing to look up.
+    expect(resolve(accounts, { modelIds: [], model: "Opus 5.6" })).toBeUndefined();
   });
 
   it("needs quota left too", () => {
     const target = resolve([seat("a", [win("5h", 60)]), seat("spent", [win("5h", 0)]), seat("reserve", [win("5h", 10, { protect_percent: 90 })])]);
     expect(states(target)).toEqual({ a: "available", spent: "cooling", reserve: "cooling" });
-    expect(pool(target).headroom).toBe(60);
+    expect(pool(target).average).toBe(60);
   });
 
   it("counts out-of-date and unlisted seats in the total, apart from the available ones", () => {
@@ -201,18 +248,22 @@ describe("which seats are available", () => {
       {}, "tightest", [unread("available"), unread("paused"), unread("available", { source: "src-2" }), unread("available", { provider: "codex" })],
     );
     expect(states(target)).toEqual({ a: "available", "unread:0": "available", "unread:1": "paused", old: "stale", lost: "stale" });
-    expect(pool(target)).toMatchObject({ total: 5, available: 2, headroom: 60 });
+    expect(pool(target)).toMatchObject({ total: 5, available: 2, average: 60 });
   });
 
   it("is told apart from mere quota readings when a source says nothing of scheduling", () => {
     const target = pool(resolve([seat("a", [win("5h", 60)], { state: undefined }), seat("b", [win("5h", 20)], { state: undefined }), seat("c", [], { state: undefined })]));
-    expect(target).toMatchObject({ reported: false, total: 2, available: 2, headroom: 40 });
+    expect(target).toMatchObject({ reported: false, total: 2, available: 2, average: 40 });
     expect(pool(resolve([seat("a", [win("5h", 60)]), seat("b", [win("5h", 20)], { state: undefined })])).reported).toBe(false);
+    // The average is then of what is left, not of what the reserve leaves to schedule.
+    const reserve = [win("5h", 60, { protect_percent: 80 })];
+    expect(pool(resolve([seat("a", reserve, { state: undefined }), seat("b", [win("5h", 20)], { state: undefined })])).average).toBe(40);
+    expect(pool(resolve([seat("a", reserve), seat("b", [win("5h", 20)])])).average).toBe(30);
   });
 
   it("does not claim an empty pool while some readings are too old to say", () => {
-    expect(pool(resolve([seat("a", [win("5h", 0)]), seat("b", [win("5h", 90)], {}, old(9))])).headroom).toBeUndefined();
-    expect(pool(resolve([seat("a", [win("5h", 0)]), seat("b", [win("5h", 90)], { state: "paused" })])).headroom).toBe(0);
+    expect(pool(resolve([seat("a", [win("5h", 0)]), seat("b", [win("5h", 90)], {}, old(9))])).average).toBeUndefined();
+    expect(pool(resolve([seat("a", [win("5h", 0)]), seat("b", [win("5h", 90)], { state: "paused" })])).average).toBe(0);
   });
 
   it("draws one available account as itself, and one that rests as an empty pool", () => {
@@ -220,7 +271,7 @@ describe("which seats are available", () => {
     const target = single(resolve([one]));
     expect([target.window, target.seat?.headroom, target.seat?.remaining]).toEqual([one.windows[1], 20, 50]);
     expect(single(resolve([one], {}, "5h")).window).toBe(one.windows[0]);
-    expect(pool(resolve([seat("a", [win("5h", 0)])]))).toMatchObject({ total: 1, available: 0, headroom: 0 });
+    expect(pool(resolve([seat("a", [win("5h", 0)])]))).toMatchObject({ total: 1, available: 0, average: 0 });
   });
 });
 
@@ -241,7 +292,16 @@ describe("when a seat is back", () => {
     expect(recovery([short], { state: "cooling", recovers_at: until })).toEqual({ at: until });
     expect(recovery([win("5h", 80)], { state: "cooling", recovers_at: until })).toEqual({ at: until });
     expect(recovery([win("5h", 80)], { state: "cooling" })).toEqual({ at: undefined });
-    expect(recovery([short], { state: "cooling" })).toEqual({ at: short.resets_at });
+    expect(recovery([short], { state: "cooling" })).toEqual({ at: short.resets_at, atLeast: true });
+  });
+
+  it("is only a lower bound while a hold of its own on the model gives no time", () => {
+    const held = (recovers_at?: string): Partial<UsageSeat> => ({ models: [{ names: ["claude-opus-5-6"], state: "cooling", recovers_at }] });
+    const short = win("5h", 0), until = later(5);
+    expect(recovery([short], held())).toEqual({ at: short.resets_at, atLeast: true });
+    expect(recovery([short], held(until))).toEqual({ at: until });
+    expect(recovery([win("5h", 80)], { ...held(), state: "cooling", recovers_at: until })).toEqual({ at: until, atLeast: true });
+    expect(recovery([win("5h", 80)], held())).toEqual({ at: undefined });
   });
 
   it("does not take the account's earliest recovery for this model's", () => {
@@ -253,6 +313,39 @@ describe("when a seat is back", () => {
     expect(recovery([mine, other], {}, agy, s)).toEqual({ at: mine.resets_at });
     // With no word of this model's window, the account's own time is only the earliest it can be.
     expect(recovery([other, win("7d", 30, { model_scope: "claude/gpt" })], {}, agy, s)).toEqual({ at: other.resets_at, atLeast: true });
+  });
+});
+
+describe("an out-of-date seat next to live ones", () => {
+  const agy = { engine: "agy", route: { source: POOL }, modelIds: ["gemini-3.5-pro"] };
+  const old5 = (place: Partial<UsageSeat>, more: Partial<UsageAccount> = {}) =>
+    seat("old", [win("7d", 0, { model_scope: "gemini" })], place, { ...old(9), provider: "antigravity", hide_stale_windows: true, use: { state: "cooling", cooling_until: later(1) }, ...more });
+  const live = seat("live", [win("7d", 70, { model_scope: "gemini" })], {}, { provider: "antigravity" });
+
+  it("keeps its name and age, but neither the retired windows nor what they say of its recovery", () => {
+    const gone = old5({});
+    const target = pool(resolve([gone, live], agy));
+    expect(target).toMatchObject({ total: 2, available: 1, average: 70 });
+    expect(target.seats[1]).toEqual({ key: "old", account: gone, state: "stale", reported: true });
+    const due = { ...old5({}, { stale: false, stale_at: later(-1), sampled_at: later(-7) }) };
+    expect(pool(resolve([due, live], agy)).seats[1]).toEqual({ key: "old", account: due, state: "stale", reported: true });
+  });
+
+  it("still has the gateway's own word on it", () => {
+    const until = later(3);
+    for (const recovers_at of [until, undefined]) {
+      const held = old5({ state: "cooling", recovers_at });
+      expect(pool(resolve([held, live], agy)).seats[1]).toEqual({ key: "old", account: held, state: "cooling", reported: true, recovery: { at: recovers_at } });
+    }
+    expect(states(resolve([old5({ state: "paused" }), live], agy))).toEqual({ live: "available", old: "paused" });
+  });
+
+  it("belongs to the model by the windows it had", () => {
+    expect(states(resolve([old5({}, { windows: [win("7d", 40, { model_scope: "claude/gpt" })] }), live, { ...live, id: "live2" }], agy))).toEqual({ live: "available", live2: "available" });
+  });
+
+  it("keeps its faded windows when the manager does not retire them", () => {
+    expect(pool(resolve([old5({}, { hide_stale_windows: undefined }), live], agy)).seats[1]).toMatchObject({ state: "stale", remaining: 0 });
   });
 });
 
