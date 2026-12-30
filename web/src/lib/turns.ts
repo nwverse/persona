@@ -1954,8 +1954,9 @@ export function projectChatLines(items: Item[], input: ChatLinesOptions) {
       if (fold) {
         const effectiveClass = opts.foldClasses
           ? (roundClass(round.ordered, opts.roundClasses) ?? backgroundRoundTimelineClass(
-            { items: round.ordered, results: roundResults },
+            { items: round.ordered, source: round.source, results: roundResults },
             fold,
+            leaderFold ? { leaderFocused: true } : undefined,
           ))
           : undefined;
         if (!opts.foldClasses || (effectiveClass !== undefined && opts.foldClasses.has(effectiveClass))) {

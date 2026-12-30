@@ -586,4 +586,81 @@ describe("per-class timeline outside placement (#45548)", () => {
     expect(groups()).toHaveLength(1);
     expect(groups()[0]!.getAttribute("data-background-fold-count")).toBe("1");
   });
+
+  it("keeps a task_plan-only patrol round in patrol_followup across after_seq catch-up without timeline_entries", async () => {
+    const base = owner(10, 10, "First");
+    const patrolTaskPlan: Item[] = [
+      { id: "tp1#0", seq: 20, ts: "2026-12-21T08:20:00Z", role: "user", kind: "text", text: "Plan nightly job", source: { kind: "patrol", title: "Nightly plan" }, injected: { kind: "followup", state: "daily", title: "Nightly plan", line: "Nightly plan" } },
+      { id: "tp2#0", seq: 21, ts: "2026-12-21T08:20:10Z", role: "assistant", kind: "tool_use", tool_use_id: "tp-call", tool_name: "mcp__persona__task_plan", tool_input: { tasks: [{ title: "Run backup" }] } },
+      { id: "tp3#0", seq: 22, ts: "2026-12-21T08:20:15Z", role: "user", kind: "tool_result", tool_use_id: "tp-call", text: '{"plan_id":"plan-started-1","state":"started"}' },
+    ];
+    // patrol_followup=outside + settled_approval=inside: after_seq catch-up keeps task_plan patrol round outside.
+    placements.value = layoutWithOutside("patrol_followup");
+    answer.items = base;
+    await open();
+    answer.items = [...base, ...patrolTaskPlan];
+    await act(async () => { for (const push of live) push({ machine_id: MID, session_id: MAIN, history: "h1", items: [], from_seq: 22, to_seq: 22 }); });
+    await act(async () => { await vi.waitFor(() => expect(reads.at(-1)!.get("after_seq")).toBe("11"), { timeout: 5_000 }); });
+    await settle();
+    expect(groups()).toHaveLength(0);
+    expect(host.querySelector('[data-message-source="patrol"]')).not.toBeNull();
+
+    // Reverse: patrol_followup=inside + settled_approval=outside: after_seq catch-up folds the task_plan patrol round.
+    await act(async () => root.unmount());
+    root = createRoot(host);
+    reads = [];
+    placements.value = layoutWithOutside("settled_approval");
+    answer.items = base;
+    await open();
+    answer.items = [...base, ...patrolTaskPlan];
+    await act(async () => { for (const push of live) push({ machine_id: MID, session_id: MAIN, history: "h1", items: [], from_seq: 22, to_seq: 22 }); });
+    await act(async () => { await vi.waitFor(() => expect(reads.at(-1)!.get("after_seq")).toBe("11"), { timeout: 5_000 }); });
+    await settle();
+    expect(groups()).toHaveLength(1);
+    expect(groups()[0]!.getAttribute("data-background-fold-count")).toBe("1");
+  });
+
+  it("keeps missing/unknown-verdict task_review visible on after_seq catch-up while folding accepted review as settled_approval", async () => {
+    const base = owner(10, 10, "First");
+    const unknownReview: Item[] = [
+      { id: "ur1#0", seq: 20, ts: "2026-12-21T08:20:00Z", role: "user", kind: "text", text: "Review with empty input", source: { kind: "patrol", title: "Empty verdict review" }, injected: { kind: "followup", state: "daily", title: "Empty verdict review", line: "Empty verdict review" } },
+      { id: "ur2#0", seq: 21, ts: "2026-12-21T08:20:10Z", role: "assistant", kind: "tool_use", tool_use_id: "ur-call", tool_name: "mcp__persona__task_review", tool_input: {} },
+      { id: "ur3#0", seq: 22, ts: "2026-12-21T08:20:15Z", role: "user", kind: "tool_result", tool_use_id: "ur-call", text: '{"ok":true}' },
+    ];
+    const futureReview: Item[] = [
+      { id: "fr1#0", seq: 23, ts: "2026-12-21T08:21:00Z", role: "user", kind: "text", text: "Review with unknown verdict", source: { kind: "patrol", title: "Unknown verdict review" }, injected: { kind: "followup", state: "daily", title: "Unknown verdict review", line: "Unknown verdict review" } },
+      { id: "fr2#0", seq: 24, ts: "2026-12-21T08:21:10Z", role: "assistant", kind: "tool_use", tool_use_id: "fr-call", tool_name: "mcp__persona__task_review", tool_input: { verdict: "future_verdict" } },
+      { id: "fr3#0", seq: 25, ts: "2026-12-21T08:21:15Z", role: "user", kind: "tool_result", tool_use_id: "fr-call", text: '{"ok":true}' },
+    ];
+    const acceptedReview: Item[] = [
+      { id: "ar1#0", seq: 26, ts: "2026-12-21T08:22:00Z", role: "user", kind: "text", text: "Review accepted", source: { kind: "patrol", title: "Accepted review" }, injected: { kind: "followup", state: "daily", title: "Accepted review", line: "Accepted review" } },
+      { id: "ar2#0", seq: 27, ts: "2026-12-21T08:22:10Z", role: "assistant", kind: "tool_use", tool_use_id: "ar-call", tool_name: "mcp__persona__task_review", tool_input: { verdict: "accepted" } },
+      { id: "ar3#0", seq: 28, ts: "2026-12-21T08:22:15Z", role: "user", kind: "tool_result", tool_use_id: "ar-call", text: '{"ok":true}' },
+    ];
+
+    // Even with every class inside, missing/unknown-verdict task_review stays fail-visible on after_seq catch-up.
+    placements.value = everyClassInside;
+    answer.items = base;
+    await open();
+    answer.items = [...base, ...unknownReview, ...futureReview];
+    await act(async () => { for (const push of live) push({ machine_id: MID, session_id: MAIN, history: "h1", items: [], from_seq: 25, to_seq: 25 }); });
+    await act(async () => { await vi.waitFor(() => expect(reads.at(-1)!.get("after_seq")).toBe("11"), { timeout: 5_000 }); });
+    await settle();
+    expect(groups()).toHaveLength(0);
+    expect(host.querySelectorAll('[data-message-source="patrol"]')).toHaveLength(2);
+
+    // Positive control: settled accepted task_review folds as settled_approval even with patrol_followup=outside.
+    await act(async () => root.unmount());
+    root = createRoot(host);
+    reads = [];
+    placements.value = layoutWithOutside("patrol_followup");
+    answer.items = base;
+    await open();
+    answer.items = [...base, ...acceptedReview];
+    await act(async () => { for (const push of live) push({ machine_id: MID, session_id: MAIN, history: "h1", items: [], from_seq: 28, to_seq: 28 }); });
+    await act(async () => { await vi.waitFor(() => expect(reads.at(-1)!.get("after_seq")).toBe("11"), { timeout: 5_000 }); });
+    await settle();
+    expect(groups()).toHaveLength(1);
+    expect(groups()[0]!.getAttribute("data-background-fold-count")).toBe("1");
+  });
 });

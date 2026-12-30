@@ -268,4 +268,34 @@ describe("adopted timeline foldClasses filtering (#45548)", () => {
     expect(folded.lines).toHaveLength(1);
     expect(folded.lines[0]).toMatchObject({ kind: "supervision", foldCategory: "settled_approval" });
   });
+
+  it("keeps a task_plan-only patrol round in patrol_followup (not settled_approval) without hub metadata", () => {
+    const patrolTaskPlan: Item[] = [
+      { id: "tp1#0", seq: 1, ts: "2026-12-21T08:01:00Z", role: "user", kind: "text", text: "Plan nightly job", source: { kind: "patrol", title: "Nightly plan" }, injected: { kind: "followup", state: "daily", title: "Nightly plan", line: "Nightly plan" } },
+      { id: "tp2#0", seq: 2, ts: "2026-12-21T08:02:00Z", role: "assistant", kind: "tool_use", tool_use_id: "tp-call", tool_name: "mcp__persona__task_plan", tool_input: { tasks: [{ title: "Run backup" }] } },
+      { id: "tp3#0", seq: 3, ts: "2026-12-21T08:03:00Z", role: "user", kind: "tool_result", tool_use_id: "tp-call", text: '{"plan_id":"plan-started-1","state":"started"}' },
+    ];
+    // patrol_followup=outside + settled_approval=inside -> stays outside on the timeline.
+    expect(hidden(projectChatLines(patrolTaskPlan, { ...DEFAULT, foldClasses: new Set(["settled_approval"]) }).lines)).toEqual([]);
+
+    // patrol_followup=inside + settled_approval=outside -> folds under patrol_followup.
+    const folded = projectChatLines(patrolTaskPlan, { ...DEFAULT, foldClasses: new Set(["patrol_followup"]) });
+    expect(folded.lines).toHaveLength(1);
+    expect(folded.lines[0]).toMatchObject({ kind: "supervision", foldCategory: "patrol" });
+  });
+
+  it("keeps task_review with missing, empty, or unknown verdict fail-visible without hub metadata while folding accepted", () => {
+    const reviewWith = (tool_input: Record<string, unknown>): Item[] => [
+      { id: "rv1#0", seq: 1, ts: "2026-12-21T08:01:00Z", role: "user", kind: "text", text: "Review task", source: { kind: "patrol", title: "Nightly review" }, injected: { kind: "followup", state: "daily", title: "Nightly review", line: "Nightly review" } },
+      { id: "rv2#0", seq: 2, ts: "2026-12-21T08:02:00Z", role: "assistant", kind: "tool_use", tool_use_id: "rv-call", tool_name: "mcp__persona__task_review", tool_input },
+      { id: "rv3#0", seq: 3, ts: "2026-12-21T08:03:00Z", role: "user", kind: "tool_result", tool_use_id: "rv-call", text: '{"ok":true}' },
+    ];
+    const allInside = new Set(allTranscriptClasses);
+    for (const badInput of [{}, { verdict: "" }, { verdict: "future_verdict" }]) {
+      expect(hidden(projectChatLines(reviewWith(badInput), { ...DEFAULT, foldClasses: allInside }).lines)).toEqual([]);
+    }
+    const accepted = projectChatLines(reviewWith({ verdict: "accepted" }), { ...DEFAULT, foldClasses: new Set(["settled_approval"]) });
+    expect(accepted.lines).toHaveLength(1);
+    expect(accepted.lines[0]).toMatchObject({ kind: "supervision", foldCategory: "settled_approval" });
+  });
 });
