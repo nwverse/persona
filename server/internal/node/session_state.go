@@ -3,6 +3,7 @@ package node
 import (
 	"cmp"
 	"context"
+	"encoding/json"
 	"maps"
 	"slices"
 	"strings"
@@ -18,6 +19,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude/desktop"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex"
 	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelpool"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
@@ -45,7 +47,7 @@ type stateFile struct {
 	Sessions              map[string]sessionState `json:"sessions"`
 	olderStarts           map[string]bool
 	startAliases          map[string]string
-	provisionalGuestRooms map[string]string
+	provisionalGuestRooms record.GuestRoomClaims
 	revokedGuests         map[string]revokedGuest
 	revokedGuestRooms     map[string]revokedGuest
 	// guestRooms indexes Sessions by non-empty GuestRoomID (room id -> session id) for hasGuestRoomID, which the session
@@ -417,30 +419,14 @@ func (s *stateFile) merge(m map[string]sessionState) {
 }
 
 func (v *sessionState) keepLaunchMetadata(previous sessionState) {
-	if !v.CompactProfile.Known() {
-		v.CompactProfile, v.CompactInstructions = previous.CompactProfile, previous.CompactInstructions
+	fields := func(s *sessionState) *record.MetadataFieldSet {
+		return record.NewMetadataFieldSet(
+			&s.CompactProfile, &s.CompactInstructions, &s.RetiredAtEpoch, &s.MinSegmentEpoch,
+			&s.Cwd, &s.Launcher, &s.VisitorProcess, &s.InheritedTitle, &s.Visitor, &s.StartedAt,
+			&s.MCPPolicy, &s.ContentTaint, &s.contentTaintCleared, &s.Guest, &s.Opening,
+			&s.SessionProfile, &s.SystemPrompt, &s.RouterPreassignedID, &s.StartOpID)
 	}
-	v.RetiredAtEpoch = max(v.RetiredAtEpoch, previous.RetiredAtEpoch)
-	v.MinSegmentEpoch = max(v.MinSegmentEpoch, previous.MinSegmentEpoch)
-	v.Cwd = cmp.Or(v.Cwd, previous.Cwd)
-	v.Launcher = cmp.Or(v.Launcher, previous.Launcher)
-	v.Visitor, v.VisitorProcess = v.Visitor || previous.Visitor, cmp.Or(v.VisitorProcess, previous.VisitorProcess)
-	v.InheritedTitle = cmp.Or(v.InheritedTitle, previous.InheritedTitle)
-	if v.StartedAt.IsZero() {
-		v.StartedAt = previous.StartedAt
-	}
-	if v.MCPPolicy == nil {
-		v.MCPPolicy = recordwire.CloneMCPPolicy(previous.MCPPolicy)
-	}
-	if !v.contentTaintCleared {
-		v.ContentTaint = proto.MergeContentTaint(v.ContentTaint, previous.ContentTaint)
-	}
-	if v.Guest == nil && !v.Visitor {
-		v.Opening = record.MergeOpening(previous.Opening, v.Opening)
-	} else {
-		v.Opening = nil
-	}
-	record.PreserveRouterState(&v.SessionProfile, &v.SystemPrompt, &v.RouterPreassignedID, &v.StartOpID, previous.SessionProfile, previous.SystemPrompt, previous.RouterPreassignedID, previous.StartOpID)
+	record.KeepLaunchMetadata(fields(v), fields(&previous))
 }
 
 func (s *stateFile) boundaryConstraints(id string) *proto.BoundaryConstraints {
@@ -615,11 +601,30 @@ type startPlace struct {
 
 // startTerminal records v, a start that has its pane, under the id its session has now (current), which it returns. The
 // record before, of which at keeps what stays, and the write are of that one id, with no move between them (handOverStart).
-func (s *stateFile) startTerminal(ctx context.Context, id string, current func(string) string, at startPlace, v sessionState) string {
+// resume is non-nil for a resumed Claude start: the fields that belong to a later writer are inherited from the row as
+// read under P, and only the pre-tab pick still current is marked failed. The second return reports that the failed pick
+// was committed and may be settled out of the switch book.
+func (s *stateFile) startTerminal(ctx context.Context, id string, current func(string) string, at startPlace, v sessionState, resume *resumePick) (string, bool) {
 	s.persistMu.Lock()
 	defer s.persistMu.Unlock()
 	id = current(id)
 	previous, had := s.get(id)
+	var failed *recordwire.QueuedModel
+	if resume != nil {
+		// Inherit the current row's values at write time, not the snapshot read before the tab opened.
+		vFields := record.NewResumeFieldSet(&v.StartedAt, &v.Cwd, &v.PendingSwitch, &v.PendingHandoff,
+			&v.EngineHistory, &v.FreshFork, &v.PendingModel)
+		prevFields := record.NewResumeFieldSet(&previous.StartedAt, &previous.Cwd, &previous.PendingSwitch,
+			&previous.PendingHandoff, &previous.EngineHistory, &previous.FreshFork, &previous.PendingModel)
+		memoryPick := resume.memoryCurrent != nil
+		memoryCurrent := false
+		if memoryPick {
+			memoryCurrent = resume.memoryCurrent(id)
+		}
+		failed = record.ResumeInherit(vFields, prevFields, resume.pick, memoryPick, memoryCurrent, modelpool.ErrQueuedModelGone.Error())
+		v.Ultracode = previous.Ultracode
+	}
+
 	v.Pane, v.OrcaTerminal, v.OrcaBackendWorkspace = at.pane, at.owner, at.backend
 	if ts := at.task; ts != nil {
 		v.TaskID, v.WorkspaceHost = ts.task, at.taskHost
@@ -634,7 +639,14 @@ func (s *stateFile) startTerminal(ctx context.Context, id string, current func(s
 	}
 	v.inheritCleared(at.cleared)
 	s.putPersistLocked(id, v)
-	return id
+
+	clear := false
+	if failed != nil {
+		if cur, ok := s.get(id); ok && cur.PendingModel == failed {
+			clear = true
+		}
+	}
+	return id, clear
 }
 
 // inheritCleared keeps the Agent's identity in Persona without copying conversational state or history.
@@ -650,33 +662,25 @@ func (v *sessionState) inheritCleared(p *sessionClearLaunch) {
 	v.ParentSessionID, v.ParentMachineID, v.SubagentOrigin = old.ParentSessionID, old.ParentMachineID, old.SubagentOrigin
 }
 
-// claudeStartFacts is what a Claude start settled before it had a tab. prev is the record a resume goes on from, zero for none;
-// queued is the model pick the stop ended.
+// claudeStartFacts is what a Claude start settled before it had a tab. resume is the pre-tab pick a resume goes on; nil
+// for an ordinary new start.
 type claudeStartFacts struct {
 	effort, mode, planThen, instructionFile, instructionChannel string
-	explicitMode, readonly, visitor, resumed, skipLiveReplies   bool
+	explicitMode, readonly, visitor, skipLiveReplies            bool
 	policy                                                      *recordwire.MCPPolicy
-	queued                                                      *recordwire.QueuedModel
-	prev                                                        sessionState
+	resume                                                      *resumePick
 }
 
-func (s *stateFile) startClaude(ctx context.Context, id string, current func(string) string, at startPlace, launcher, cwd string, e modelExecution, c claudeStartFacts) {
+// startClaude records a Claude start and reports whether its captured pick was committed as failed and may be settled
+// in the switch book.
+func (s *stateFile) startClaude(ctx context.Context, id string, current func(string) string, at startPlace, launcher, cwd string, e modelExecution, c claudeStartFacts) bool {
 	v := sessionState{ModelSource: e.Source, Launcher: launcher, ConfigDir: e.ConfigDir, Cwd: cwd, MCPPolicy: recordwire.CloneMCPPolicy(c.policy), StartedAt: time.Now().UTC(), Model: e.Model, ModelEffort: c.effort, ModelFingerprint: e.Fingerprint,
 		PlanThen: c.planThen, DispatchReadonly: c.readonly, SkipLiveReplies: c.skipLiveReplies, Visitor: c.visitor, AppMode: c.mode, AppModeExplicit: c.explicitMode, TaskInstructions: e.TaskInstructions, TaskInstructionFile: c.instructionFile, TaskInstructionChannel: c.instructionChannel}
-	if prev := c.prev; c.resumed {
+	if c.resume != nil {
 		v.ExternalResume = !s.ownsLaunch(id)
-		if !prev.StartedAt.IsZero() { // a branch (fork.go) has none: it starts now
-			v.StartedAt = prev.StartedAt
-		}
-		v.Cwd, v.Ultracode, v.PendingModel = keepSpaceCwd(prev.Cwd, cwd), prev.Ultracode, c.queued
-		// A switch to another launcher still waits for the next message (launcher_switch.go): a Resume on the launcher
-		// the agent ran on keeps it; the switch's own start leaves it for the switch to clear.
-		v.PendingSwitch = prev.PendingSwitch
-		v.EngineHistory = prev.EngineHistory   // the conversation's earlier stretches (engine_switch.go)
-		v.PendingHandoff = prev.PendingHandoff // still waiting for a message to go in front of (send.go)
-		v.FreshFork = prev.FreshFork           // a branch stays one until it has run (forkStarted), a failed start included
 	}
-	s.startTerminal(ctx, id, current, at, v)
+	_, clear := s.startTerminal(ctx, id, current, at, v, c.resume)
+	return clear
 }
 
 // codexStarted is what a Codex start and its waiting row say alike.
@@ -693,7 +697,7 @@ func (s *stateFile) startCodex(ctx context.Context, id string, current func(stri
 	if dedicated {
 		v.TaskInstructionChannel = "codex"
 	}
-	s.startTerminal(ctx, id, current, at, v)
+	s.startTerminal(ctx, id, current, at, v, nil)
 }
 
 // startCodexWait records the waiting row of a Codex opened with no message, for its thread to take.
@@ -707,16 +711,18 @@ func (s *stateFile) startCodexWait(id string, at startPlace, launcher, cwd, mode
 // startWorkAgent records a pi, Cursor or Antigravity start; mode is the one its flags started it in.
 func (s *stateFile) startWorkAgent(ctx context.Context, id string, current func(string) string, at startPlace, launcher, cwd, model, effort, mode, title string, src modelhttp.Source) string {
 	v := sessionState{ModelSource: src, Launcher: launcher, Cwd: cwd, Model: model, ModelEffort: effort, AppMode: mode, StartTitle: title, StartedAt: time.Now().UTC()}
-	return s.startTerminal(ctx, id, current, at, v)
+	id, _ = s.startTerminal(ctx, id, current, at, v, nil)
+	return id
 }
 
 // startOtherAgent records a start the host found by itself. A resume stays in the space it was recorded in.
 func (s *stateFile) startOtherAgent(ctx context.Context, id string, current func(string) string, at startPlace, launcher, cwd, model, effort string, resumed bool) string {
 	v := sessionState{Launcher: launcher, Cwd: cwd, Model: model, ModelEffort: effort, StartedAt: time.Now().UTC(), ExternalResume: resumed && !s.ownsLaunch(id)}
 	if previous, _ := s.get(id); resumed {
-		v.Cwd = keepSpaceCwd(previous.Cwd, cwd)
+		v.Cwd = record.KeepSpaceCwd(previous.Cwd, cwd)
 	}
-	return s.startTerminal(ctx, id, current, at, v)
+	id, _ = s.startTerminal(ctx, id, current, at, v, nil)
+	return id
 }
 
 // resumeCodex records what a Codex thread was resumed with, also when the start was not confirmed: it may be up by now.
@@ -985,12 +991,26 @@ func (s *stateFile) noteCodexGoalPause(id string, released bool, generation, dig
 	})
 }
 
-// restoreLaunch puts back what a start that failed to carry out a launcher switch wrote over (start writes a whole new
-// record before the agent is up): the launcher, model, directory (and whose start it is), start time and plan mode of
-// prev, the record as it was, with the rest as it is now (an ultracode observation made since stays), and no pending
-// switch: a failed switch is dropped (launcher_switch.go). launcher is the one to put back when there was no record
-// before (the start made one).
-func (s *stateFile) restoreLaunch(id string, prev sessionState, had bool, launcher string) {
+// launchRestoreOf captures the launch fields restored after a failed launcher or mode-restart switch. The MCP policy
+// and boundary constraints are copied here so later writes to the row's pointers cannot reach the captured credential.
+func launchRestoreOf(v sessionState) *record.LaunchRestore {
+	var policy *recordwire.MCPPolicy
+	if v.MCPPolicy != nil {
+		policy = recordwire.CloneMCPPolicy(v.MCPPolicy)
+	}
+	var boundaries *proto.BoundaryConstraints
+	if v.BoundaryConstraints != nil {
+		boundaries = v.BoundaryConstraints.Clone()
+	}
+	return record.NewLaunchRestore(v.Launcher, v.Cwd, v.StartedAt, v.Model, v.ModelFingerprint, v.ModelEffort, v.ModelSource,
+		v.PlanThen, v.EngineRuntime, policy, v.DispatchReadonly, boundaries, v.EnforceReadonlyRuntime, v.EnforceReadonlyOSSandbox)
+}
+
+// undoLaunchSwitch rolls back a failed launcher/mode-restart switch: the start overwrote the record and did not come up
+// on the requested launcher, so the listed launch fields of restore (the credential captured for this same id) are put
+// back onto the row as it is now, restrictions merge, and a failed switch is dropped (PendingSwitch nil). With no record
+// before the start, only the original launcher and cleared model/fingerprint are restored.
+func (s *stateFile) undoLaunchSwitch(id string, restore *record.LaunchRestore, had bool, launcher string) {
 	s.persistMu.Lock()
 	defer s.persistMu.Unlock()
 	s.mu.Lock()
@@ -999,27 +1019,21 @@ func (s *stateFile) restoreLaunch(id string, prev sessionState, had bool, launch
 		s.mu.Unlock()
 		return
 	}
-	if had {
-		prev.keepLaunchMetadata(v)
-		v.Launcher, v.Model, v.ModelFingerprint, v.ModelEffort = prev.Launcher, prev.Model, prev.ModelFingerprint, prev.ModelEffort
-		v.Cwd, v.StartedAt, v.PlanThen, v.EngineRuntime = prev.Cwd, prev.StartedAt, prev.PlanThen, prev.EngineRuntime
-		v.DispatchReadonly = v.DispatchReadonly || prev.DispatchReadonly
-		v.BoundaryConstraints = proto.MergeBoundaryConstraints(v.BoundaryConstraints, prev.BoundaryConstraints)
-		record.MergeReadonlyBinding(&v.EnforceReadonlyRuntime, &v.EnforceReadonlyOSSandbox, prev.EnforceReadonlyRuntime, prev.EnforceReadonlyOSSandbox)
-		v.MCPPolicy = recordwire.CloneMCPPolicy(prev.MCPPolicy)
-	} else {
-		v.Launcher, v.Model, v.ModelFingerprint, v.ModelEffort = launcher, "", "", ""
-	}
-	v.PendingSwitch = nil
+	record.RestoreLaunchFields(restore, had, launcher,
+		&v.Launcher, &v.Cwd, &v.StartedAt, &v.Model, &v.ModelFingerprint, &v.ModelEffort,
+		&v.PlanThen, &v.EngineRuntime, &v.MCPPolicy, &v.DispatchReadonly, &v.BoundaryConstraints,
+		&v.EnforceReadonlyRuntime, &v.EnforceReadonlyOSSandbox, &v.PendingSwitch)
 	s.storeAndUnlock(id, v)
 }
 
-// adoptSwitch takes v, what a launcher switch carried out on another Node wrote of session id (switch_share.go), and
-// writes it through this Node's hub: the fields the switch owns (launcher, model, directory and the engine runtime whose
-// start it is, start time, plan mode, pane, pending switch, the conversation's earlier stretches and a handoff waiting
-// for the next message) over this Node's record, the rest of it as this Node has it (an ultracode observation the new
-// claude's hooks made on this connection); v whole when there is no record.
-func (s *stateFile) adoptSwitch(id string, v sessionState) {
+// adoptSwitch takes the immutable handoff of what a launcher switch carried out on another connection wrote of session
+// id (switch_share.go), and writes it through this connection's hub: the fields the switch owns (launcher, model,
+// directory and the engine runtime whose start it is, start time, plan mode, pane, pending switch, the conversation's
+// earlier stretches and a handoff waiting for the next message) over this connection's record, the rest of it as this
+// connection has it (an ultracode observation the new claude's hooks made on this connection); the whole copy when there
+// is no record.
+func (s *stateFile) adoptSwitch(id string, handoff switchHandoff) {
+	v := handoff.record
 	s.persistMu.Lock()
 	defer s.persistMu.Unlock()
 	s.mu.Lock()
@@ -1029,21 +1043,21 @@ func (s *stateFile) adoptSwitch(id string, v sessionState) {
 	}
 	if cur, ok := s.Sessions[id]; ok {
 		v.keepLaunchMetadata(cur)
-		cur.ModelSource = v.ModelSource
-		cur.Launcher, cur.Model, cur.ModelFingerprint, cur.ModelEffort = v.Launcher, v.Model, v.ModelFingerprint, v.ModelEffort
-		cur.Cwd, cur.StartedAt, cur.PlanThen, cur.Pane, cur.PendingSwitch = v.Cwd, v.StartedAt, v.PlanThen, v.Pane, v.PendingSwitch
-		cur.DispatchReadonly, cur.BoundaryConstraints = cur.DispatchReadonly || v.DispatchReadonly, proto.MergeBoundaryConstraints(cur.BoundaryConstraints, v.BoundaryConstraints)
-		record.MergeReadonlyBinding(&cur.EnforceReadonlyRuntime, &cur.EnforceReadonlyOSSandbox, v.EnforceReadonlyRuntime, v.EnforceReadonlyOSSandbox)
-		cur.PendingModel = v.PendingModel
-		cur.EngineHistory, cur.PendingHandoff = v.EngineHistory, v.PendingHandoff // a switch to another engine (engine_switch.go)
-		cur.MCPPolicy = recordwire.CloneMCPPolicy(v.MCPPolicy)
-		cur.EngineRuntime = v.EngineRuntime
-		cur.RemoteAgent, cur.Visitor = cur.RemoteAgent || v.RemoteAgent, cur.Visitor || v.Visitor
+		curFields := record.NewSwitchFieldSet(
+			&cur.ModelSource, &cur.Launcher, &cur.Model, &cur.ModelFingerprint, &cur.ModelEffort,
+			&cur.Cwd, &cur.PlanThen, &cur.Pane, &cur.EngineRuntime, &cur.StartedAt, &cur.PendingSwitch,
+			&cur.DispatchReadonly, &cur.BoundaryConstraints, &cur.EnforceReadonlyRuntime,
+			&cur.EnforceReadonlyOSSandbox, &cur.PendingModel, &cur.EngineHistory, &cur.PendingHandoff,
+			&cur.MCPPolicy, &cur.RemoteAgent, &cur.Visitor, &cur.ContentTaint, &cur.contentTaintCleared)
+		inFields := record.NewSwitchFieldSet(
+			&v.ModelSource, &v.Launcher, &v.Model, &v.ModelFingerprint, &v.ModelEffort,
+			&v.Cwd, &v.PlanThen, &v.Pane, &v.EngineRuntime, &v.StartedAt, &v.PendingSwitch,
+			&v.DispatchReadonly, &v.BoundaryConstraints, &v.EnforceReadonlyRuntime,
+			&v.EnforceReadonlyOSSandbox, &v.PendingModel, &v.EngineHistory, &v.PendingHandoff,
+			&v.MCPPolicy, &v.RemoteAgent, &v.Visitor, &v.ContentTaint, &v.contentTaintCleared)
+		record.MergeSwitchFields(curFields, inFields)
 		if len(v.SegmentInputs) > 0 {
 			cur.SegmentInputs = assistant.Merge(cur.SegmentInputs, v.SegmentInputs)
-		}
-		if v.ContentTaint.Active() {
-			cur.ContentTaint, cur.contentTaintCleared = proto.MergeContentTaint(cur.ContentTaint, v.ContentTaint), false
 		}
 		v = cur
 	}
@@ -1116,18 +1130,13 @@ func (n *Node) clearStoppedTasks() {
 }
 
 // claimVisitorThread installs the sticky mark before publishing a fresh
-// Codex thread. Never rewrite a record that appeared during startup.
+// Codex thread. Never rewrite a record that appeared during startup. It keeps
+// the Codex-specific empty-id rejection and records only cwd and launcher.
 func (s *stateFile) claimVisitorThread(id, cwd, launcher string) bool {
 	if s == nil || id == "" {
 		return false
 	}
-	s.persistMu.Lock()
-	defer s.persistMu.Unlock()
-	if _, exists := s.get(id); exists {
-		return false
-	}
-	initial := sessionState{Visitor: true, Cwd: cwd, Launcher: launcher}
-	return s.updateRecordPersistLocked(id, &initial, func(*sessionState) bool { return true })
+	return s.reserveVisitor(id, launcher, cwd, "", "", time.Time{})
 }
 
 func (s *stateFile) updateOrCreate(id string, initial sessionState, change func(v *sessionState) bool) {
@@ -1172,20 +1181,16 @@ func (s *stateFile) updateRecordLocked(id string, initial *sessionState, change 
 	return s.storeLocked(id, v), s.persist, true
 }
 
-// putBack puts session id's record back as it was (prev) before a start that did not come up wrote over it: a switch
-// to the other engine resuming the conversation's earlier session (engine_switch.go). Without a record before (had
-// false), the one the start made keeps no history and no switch: it names nothing the list would leave out.
-func (s *stateFile) putBack(id string, prev sessionState, had bool) {
+// undoEngineSwitch rolls back an engine-switch or Clear Context failure. With a record before the start (had), the
+// original row copy is put back through the startup-replacement path; without one, history and pending switch are
+// cleared. The put-back window can cover a task, queued model or ultracode write made meanwhile; pre-existing behavior.
+func (s *stateFile) undoEngineSwitch(id string, restore switchHandoff, had bool) {
 	if had {
-		s.put(id, prev)
+		s.put(id, restore.record)
 		return
 	}
 	s.update(id, func(v *sessionState) bool {
-		if v.EngineHistory == nil && v.PendingSwitch == nil {
-			return false
-		}
-		v.EngineHistory, v.PendingSwitch = nil, nil
-		return true
+		return record.ClearEngineSwitchHistory(&v.EngineHistory, &v.PendingSwitch)
 	})
 }
 
@@ -1193,11 +1198,7 @@ func (s *stateFile) putBack(id string, prev sessionState, had bool) {
 // after a certainly failed start); unchanged stretches are skipped.
 func (s *stateFile) transferEngineHistory(id string, legs []proto.EngineLeg) {
 	s.update(id, func(v *sessionState) bool {
-		if proto.SameEngineHistory(v.EngineHistory, legs) {
-			return false
-		}
-		v.EngineHistory = slices.Clone(legs)
-		return true
+		return record.SetEngineHistory(&v.EngineHistory, legs)
 	})
 }
 
@@ -1205,17 +1206,9 @@ func (s *stateFile) transferEngineHistory(id string, legs []proto.EngineLeg) {
 func (s *stateFile) settleEngineSwitchTarget(c *engineCarry, id string) bool {
 	p := c.plan
 	return s.update(id, func(v *sessionState) bool {
-		v.EngineHistory, v.PendingSwitch = slices.Clone(c.legs), nil
-		v.DispatchReadonly = v.DispatchReadonly || c.prev.DispatchReadonly
-		v.BoundaryConstraints = proto.MergeBoundaryConstraints(v.BoundaryConstraints, c.prev.BoundaryConstraints)
-		if p.to == "codex" {
-			if c.ps.Model != "" && v.Model == "" {
-				v.Model = c.ps.Model // what a Resume of it runs (resumeOtherWith)
-			}
-			if v.ModelEffort == "" {
-				v.ModelEffort = p.fresh.Effort
-			}
-		}
+		record.SettleEngineSwitchTarget(&v.EngineHistory, &v.PendingSwitch, &v.DispatchReadonly,
+			&v.BoundaryConstraints, c.legs, c.prev.DispatchReadonly, c.prev.BoundaryConstraints)
+		v.Model, v.ModelEffort = modelswitch.CodexStartResumeModel(p.to, c.ps.Model, v.Model, v.ModelEffort, p.fresh.Effort)
 		return true
 	})
 }
@@ -1223,12 +1216,11 @@ func (s *stateFile) settleEngineSwitchTarget(c *engineCarry, id string) bool {
 // recordSwitchStart stores the switch-start row: directory/time, observed model pair/mode, and a parked resume's instructions/start time.
 func (s *stateFile) recordSwitchStart(c *engineCarry, id, cwd, model, effort, mode string, boundaries *proto.BoundaryConstraints, prev sessionState, hadPrev bool) {
 	p := c.plan
-	st := sessionState{Pane: p.a.PaneID, Launcher: c.ps.Launcher, Cwd: cwd, StartedAt: time.Now().UTC(), Model: model, ModelEffort: effort, EngineHistory: slices.Clone(c.legs), DispatchReadonly: c.prev.DispatchReadonly || prev.DispatchReadonly, BoundaryConstraints: boundaries, TaskInstructions: prev.TaskInstructions, TaskInstructionChannel: prev.TaskInstructionChannel}
-	if hadPrev && !prev.StartedAt.IsZero() {
-		st.StartedAt = prev.StartedAt
-	}
-	if mode == proto.ModePlan || mode == proto.ModeBypass {
-		st.AppMode = mode
+	startedAt := record.SwitchStartStartedAt(prev.StartedAt, hadPrev, time.Now().UTC())
+	appMode, explicit := record.SwitchStartAppMode(mode)
+	st := sessionState{Pane: p.a.PaneID, Launcher: c.ps.Launcher, Cwd: cwd, StartedAt: startedAt, Model: model, ModelEffort: effort, EngineHistory: slices.Clone(c.legs), DispatchReadonly: c.prev.DispatchReadonly || prev.DispatchReadonly, BoundaryConstraints: boundaries, TaskInstructions: prev.TaskInstructions, TaskInstructionChannel: prev.TaskInstructionChannel}
+	if explicit {
+		st.AppMode = appMode
 	}
 	s.put(id, st)
 }
@@ -1237,10 +1229,7 @@ func (s *stateFile) recordSwitchStart(c *engineCarry, id, cwd, model, effort, mo
 // while it still names the switch pane; the caller decides the session is still being yielded.
 func (s *stateFile) releaseEngineSession(id, pane string) {
 	s.update(id, func(v *sessionState) bool {
-		v.EngineHistory, v.PendingSwitch, v.PendingHandoff = nil, nil, nil
-		if v.Pane == pane {
-			v.Pane = "" // the pane is the new session's: a reload binds it to that one only
-		}
+		record.ReleaseEngineSession(&v.EngineHistory, &v.PendingSwitch, &v.PendingHandoff, &v.Pane, pane)
 		return true
 	})
 }
@@ -1277,15 +1266,12 @@ func (s *stateFile) holdHandoff(id string, h recordwire.Handoff) {
 // a nil claim clears whichever handoff is current. The pointer is the one stored at read time, so a record restored
 // from storage keeps the same identity within the loaded state.
 func (s *stateFile) consumeHandoff(id string, claim *handoffClaim) bool {
+	var claimed *recordwire.Handoff
+	if claim != nil {
+		claimed = claim.h
+	}
 	return s.update(id, func(v *sessionState) bool {
-		if v.PendingHandoff == nil {
-			return false
-		}
-		if claim != nil && v.PendingHandoff != claim.h {
-			return false
-		}
-		v.PendingHandoff = nil
-		return true
+		return record.ConsumeHandoff(&v.PendingHandoff, claimed)
 	})
 }
 
@@ -1549,10 +1535,8 @@ func (s *stateFile) hasGuestRoomID(roomID string) (sessionState, bool) {
 	if id, ok := s.guestRooms[roomID]; ok {
 		return s.Sessions[id], true
 	}
-	for _, rid := range s.provisionalGuestRooms {
-		if rid == roomID {
-			return sessionState{GuestKind: guestMeeting, GuestRoomID: roomID}, true
-		}
+	if _, ok := s.provisionalGuestRooms.FindRoom(roomID); ok {
+		return sessionState{GuestKind: guestMeeting, GuestRoomID: roomID}, true
 	}
 	if rev, ok := s.revokedGuestRooms[roomID]; ok {
 		return sessionState{Guest: []string{}, GuestKind: cmp.Or(rev.kind, guestMeeting), Cwd: rev.cwd, GuestRoomID: roomID}, true
@@ -1867,34 +1851,14 @@ func (s *stateFile) putPersistLocked(id string, v sessionState) bool {
 	return s.storeAndUnlock(id, v)
 }
 
-// setProvisionalGuestRoom remembers runtime session id -> deterministic room id in memory only during an in-flight
-// guest session.start (before post-start verification promotes it into persisted GuestRoomID).
-func (s *stateFile) setProvisionalGuestRoom(id, roomID string) {
-	if s == nil || id == "" {
-		return
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if roomID == "" {
-		delete(s.provisionalGuestRooms, id)
-		return
-	}
-	if _, revoked := s.revokedGuests[id]; revoked {
-		return
-	}
-	if s.provisionalGuestRooms == nil {
-		s.provisionalGuestRooms = map[string]string{}
-	}
-	s.provisionalGuestRooms[id] = roomID
-}
-
+// provisionalGuestRoom reports the in-flight deterministic room id for session id, if any.
 func (s *stateFile) provisionalGuestRoom(id string) string {
 	if s == nil || id == "" {
 		return ""
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.provisionalGuestRooms[id]
+	return s.provisionalGuestRooms.Get(id)
 }
 
 // revokeGuest permanently revokes guest session id in memory and persists a fail-closed empty-tools record
@@ -1912,9 +1876,8 @@ func (s *stateFile) revokeGuestWithCwd(id, kind, cwd string) {
 	s.mu.Lock()
 	old := s.Sessions[id]
 	prevRev := s.revokedGuests[id]
-	roomID := cmp.Or(strings.TrimSpace(old.GuestRoomID), strings.TrimSpace(s.provisionalGuestRooms[id]))
+	roomID := cmp.Or(strings.TrimSpace(old.GuestRoomID), strings.TrimSpace(s.provisionalGuestRooms.Take(id)))
 	old = s.dropLocked(id)
-	delete(s.provisionalGuestRooms, id)
 	effectiveKind := record.SpecificGuestKind(kind, old.GuestKind, prevRev.kind)
 	tombstoneKind := cmp.Or(effectiveKind, "revoked")
 	effectiveCwd := cmp.Or(strings.TrimSpace(cwd), strings.TrimSpace(old.Cwd), strings.TrimSpace(prevRev.cwd))
@@ -1954,9 +1917,8 @@ func (s *stateFile) delete(id string) {
 	s.mu.Lock()
 	old, had := s.Sessions[id]
 	prevRev := s.revokedGuests[id]
-	roomID := cmp.Or(strings.TrimSpace(old.GuestRoomID), strings.TrimSpace(s.provisionalGuestRooms[id]))
+	roomID := cmp.Or(strings.TrimSpace(old.GuestRoomID), strings.TrimSpace(s.provisionalGuestRooms.Take(id)))
 	old = s.dropLocked(id)
-	delete(s.provisionalGuestRooms, id)
 	wasGuest := (had && (old.Guest != nil || old.GuestKind != "" || old.GuestRoomID != "")) || roomID != ""
 	effKind := record.SpecificGuestKind(old.GuestKind, prevRev.kind)
 	tombstoneKind := cmp.Or(effKind, "revoked")
@@ -2246,4 +2208,709 @@ func (s *stateFile) recordDiscussion(ctx context.Context, id, prior, next, incar
 		return true
 	})
 	return
+}
+
+// attestInbox renews an existing inbox-origin record from a consumed origin token. When allowTransition is set it also
+// moves a record that left inbox back to inbox and writes even when nothing changed. The room and extension probes are
+// only-read functions evaluated against the live row under the record lock. found reports the row; valid reports that
+// it passed every inbox boundary check. A missing or revoked row is never created here.
+func (s *stateFile) attestInbox(id, launcher, cwd string, allowTransition bool,
+	room func(kind, cwd string) bool, extension func(cwd string) bool) (found, valid bool) {
+	found = s.update(id, func(st *sessionState) bool {
+		if !allowTransition && st.Origin != originInbox {
+			return false
+		}
+		if record.InboxAttestationExcluded(st.Guest, st.GuestKind, func() bool {
+			return room(st.GuestKind, st.Cwd) || extension(st.Cwd)
+		}) {
+			return false
+		}
+		valid = true
+		changed := record.FillAttestedStart(&st.Launcher, &st.Cwd, &st.StartedAt, launcher, cwd, time.Now().UTC())
+		if !st.RuntimeAssistant {
+			st.RuntimeAssistant = true
+			changed = true
+		}
+		if !st.OriginKnown {
+			st.OriginKnown = true
+			changed = true
+		}
+		if allowTransition {
+			st.Origin = originInbox
+			changed = true
+		}
+		return changed
+	})
+	return found, valid
+}
+
+// startInbox creates the inbox record for a fresh start or a transition whose row is missing. put rejects a revoked id
+// and merges every field an existing row already keeps.
+func (s *stateFile) startInbox(id, launcher, cwd string) {
+	s.put(id, sessionState{
+		Launcher:         launcher,
+		Cwd:              cwd,
+		StartedAt:        time.Now().UTC(),
+		RuntimeAssistant: true,
+		Origin:           originInbox,
+		OriginKnown:      true,
+	})
+}
+
+// renewGuest updates an existing guest or visitor row from a consumed guest token. A visitor row must already be marked
+// Visitor; an ordinary guest row must name either its room directory or live tools. Valid rows are still reported valid
+// when nothing changes and then no write is sent. The room probe is evaluated against the live row under the lock.
+func (s *stateFile) renewGuest(id, launcher, cwd, kind, roomSession string, tools []string,
+	room func(kind, cwd string) bool) (found, valid bool) {
+	found = s.update(id, func(st *sessionState) bool {
+		if record.GuestRenewalExcluded(kind == guestVisitor, st.Visitor, st.Guest, st.GuestKind,
+			func() bool { return room(st.GuestKind, st.Cwd) }) {
+			return false
+		}
+		valid = true
+		changed := record.FillAttestedStart(&st.Launcher, &st.Cwd, &st.StartedAt, launcher, cwd, time.Now().UTC())
+		if (!isVisitorKind(kind) || roomSession != guestVisitorAgentRoom) && !st.RuntimeAssistant {
+			st.RuntimeAssistant = true
+			changed = true
+		}
+		if !isVisitorKind(kind) {
+			if !slices.Equal(st.Guest, tools) {
+				st.Guest = slices.Clone(tools)
+				changed = true
+			}
+			if st.GuestKind != kind {
+				st.GuestKind = kind
+				changed = true
+			}
+		}
+		return changed
+	})
+	return found, valid
+}
+
+func isVisitorKind(kind string) bool { return kind == guestVisitor }
+
+// attestVisitor creates or re-affirms a visitor row for a fresh visitor token. An existing non-visitor row is a conflict
+// and is left untouched; an existing visitor row is written once even when its values are unchanged. A revoked id never
+// runs the change and therefore never reports a conflict.
+func (s *stateFile) attestVisitor(id, launcher, cwd, room string) (conflict bool) {
+	initial := sessionState{
+		Launcher:         launcher,
+		Cwd:              cwd,
+		StartedAt:        time.Now().UTC(),
+		RuntimeAssistant: room != guestVisitorAgentRoom,
+		Visitor:          true,
+	}
+	s.updateOrCreate(id, initial, func(st *sessionState) bool {
+		if !st.Visitor {
+			conflict = true
+			return false
+		}
+		return true
+	})
+	return conflict
+}
+
+// startGuest creates the ordinary guest record for a fresh guest token. It never writes GuestRoomID: the deterministic
+// room mapping stays provisional until the start reply is verified and confirmGuestRoom promotes it.
+func (s *stateFile) startGuest(id, launcher, cwd, kind string, tools []string) {
+	s.put(id, sessionState{
+		Launcher:         launcher,
+		Cwd:              cwd,
+		StartedAt:        time.Now().UTC(),
+		RuntimeAssistant: true,
+		Guest:            slices.Clone(tools),
+		GuestKind:        kind,
+	})
+}
+
+// reserveGuestRoom remembers the deterministic room id for an in-flight guest start in memory only. An empty id or room,
+// or a revoked session, creates nothing. It does not notify the hub.
+func (s *stateFile) reserveGuestRoom(id, roomID string) {
+	if id == "" || roomID == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, revoked := s.revokedGuests[id]; revoked {
+		return
+	}
+	s.provisionalGuestRooms.Reserve(id, roomID)
+}
+
+// discardGuestRoom drops the provisional room mapping for id, regardless of revocation; the caller performs it after a
+// failed or revoked start. It does not notify the hub.
+func (s *stateFile) discardGuestRoom(id string) {
+	if id == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.provisionalGuestRooms.Discard(id)
+}
+
+// confirmGuestRoom promotes the room id of a successful guest start onto the record. It fills Cwd only when missing,
+// keeps Launcher for a newly created row, and writes once even when the stored values are unchanged.
+func (s *stateFile) confirmGuestRoom(id, roomID, cwd, launcher string) {
+	if id == "" || roomID == "" {
+		return
+	}
+	s.updateOrCreate(id, sessionState{Cwd: cwd, Launcher: launcher}, func(st *sessionState) bool {
+		st.GuestRoomID = roomID
+		if st.Cwd == "" {
+			st.Cwd = cwd
+		}
+		return true
+	})
+}
+
+// reserveVisitor installs a fresh visitor row from start. It reports whether the id was reserved: an existing row or a
+// revoked tombstone fails it. The existence check releases the record lock but keeps persistMu, so a concurrent claim
+// waits for the first write to be sent and then fails on the row it sees. Callers reject a nil store or empty id.
+func (s *stateFile) reserveVisitor(id, launcher, cwd, engine, process string, began time.Time) bool {
+	s.persistMu.Lock()
+	defer s.persistMu.Unlock()
+	if _, exists := s.get(id); exists {
+		return false
+	}
+	initial := sessionState{
+		Visitor:        true,
+		Launcher:       launcher,
+		Cwd:            cwd,
+		EngineRuntime:  engine,
+		VisitorProcess: process,
+		StartedAt:      began,
+	}
+	return s.updateRecordPersistLocked(id, &initial, func(*sessionState) bool { return true })
+}
+
+// claimVisitor reserves id for a Pi visitor start against the caller's read-only before snapshot.
+func (s *stateFile) claimVisitor(id string, before map[string]bool, launcher, cwd, engine, process string, began time.Time) error {
+	if s == nil || before == nil || before[id] || !runtimeIDRe.MatchString(id) {
+		return nodekit.ErrVisitorMismatch
+	}
+	if !s.reserveVisitor(id, launcher, cwd, engine, process, began) {
+		return nodekit.ErrVisitorMismatch
+	}
+	return nil
+}
+
+// noteVisitorStart marks the resolved session id(s) of an unisolated visitor start. Pane resolution may map the asked
+// id to a live placeholder, so WriteCurrent writes the current id and, when resolution changed meanwhile, the new id too.
+// A row the before snapshot held as non-visitor conflicts; the conflict accumulates across both writes instead of
+// stopping the second one. Revocation rejects the updateOrCreate writes inside the store.
+func (s *stateFile) noteVisitorStart(id, cwd, launcher string, before map[string]bool, resolve func(string) string) (conflict bool) {
+	if id == "" {
+		return false
+	}
+	panes.WriteCurrent(id, resolve, func(current string) {
+		s.updateOrCreate(current, sessionState{Cwd: cwd, Launcher: launcher, Visitor: true}, func(st *sessionState) bool {
+			known := !st.Visitor && before[current]
+			conflict, st.Visitor = conflict || known, true
+			return !known
+		})
+	})
+	return conflict
+}
+
+// visitorPresence is the copy of a visitor row the process observer needs: its id, kept process and last stop cause.
+type visitorPresence struct {
+	id, process string
+	cause       proto.StopCause
+}
+
+// visitorPresences copies the current visitor rows under the record lock, in map iteration order.
+func (s *stateFile) visitorPresences() []visitorPresence {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []visitorPresence
+	for id, st := range s.Sessions {
+		if st.Visitor {
+			out = append(out, visitorPresence{id: id, process: st.VisitorProcess, cause: st.StopCause})
+		}
+	}
+	return out
+}
+
+// noteVisitorProcesses refreshes where each visitor session runs. visitorNotes serializes whole rounds; the record lock
+// is held only to copy the values and again for each write. runsIn runs outside the record locks. A process string that
+// changed since the copy is not overwritten, and a missing, replaced or revoked row writes nothing.
+func (s *stateFile) noteVisitorProcesses(runsIn func(id, kept string) string) {
+	if s == nil || runsIn == nil {
+		return
+	}
+	s.visitorNotes.Lock()
+	defer s.visitorNotes.Unlock()
+	for _, presence := range s.visitorPresences() {
+		now := runsIn(presence.id, presence.process)
+		if now == presence.process {
+			continue
+		}
+		s.update(presence.id, func(st *sessionState) bool {
+			if st.VisitorProcess != presence.process {
+				return false
+			}
+			st.VisitorProcess = now
+			return true
+		})
+	}
+}
+
+// permission mode, plan, fork, run/stop and clear-context writes. Only these named
+// operations change the fields below; callers hand in this call's facts and never
+// a row, field pointer, lock or update closure.
+
+// confirmCodexDefault applies a confirmed Codex default permission after the
+// settings update, but only while the record still carries the bypass mode the
+// confirmation started from: a newer mode wins, and a late confirmation writes nothing.
+func (s *stateFile) confirmCodexDefault(id string) {
+	if s == nil || id == "" {
+		return
+	}
+	s.update(id, func(st *sessionState) bool {
+		if st.AppMode != proto.ModeBypass {
+			return false
+		}
+		st.AppMode = proto.ModeDefault
+		return true
+	})
+}
+
+// leaveCodexReadonly records the mode a Codex turn took after leaving read-only,
+// judged against the current stored mode rather than the request-time mode.
+func (s *stateFile) leaveCodexReadonly(id, after string) {
+	if s == nil || id == "" {
+		return
+	}
+	s.update(id, func(st *sessionState) bool {
+		if !codex.ModeIsReadOnly(st.AppMode) {
+			return false
+		}
+		st.AppMode = after
+		return true
+	})
+}
+
+// setAutoDegraded records the auto mode's degradation flag, writing only on change.
+func (s *stateFile) setAutoDegraded(id string, degraded bool) {
+	if s == nil || id == "" {
+		return
+	}
+	s.update(id, func(st *sessionState) bool {
+		if st.AutoDegraded == degraded {
+			return false
+		}
+		st.AutoDegraded = degraded
+		return true
+	})
+}
+
+// confirmRuntimeMode commits the mode and degradation a runtime reply confirmed.
+// Either read-only flag blocks the write; a missing record stays unblocked.
+func (s *stateFile) confirmRuntimeMode(id, mode string, degraded bool) (blocked bool) {
+	if s == nil || id == "" {
+		return false
+	}
+	s.update(id, func(st *sessionState) bool {
+		if st.DispatchReadonly || st.EnforceReadonlyRuntime != "" {
+			blocked = true
+			return false
+		}
+		if st.AppMode == mode && st.AutoDegraded == degraded {
+			return false
+		}
+		st.AppMode, st.AutoDegraded = mode, degraded
+		return true
+	})
+	return blocked
+}
+
+// saveModes records a requested mode/effort pair on the row, creating it with cwd
+// when missing. The read-only filter and plan transition are evaluated on the
+// current row inside the write; the explicit flag is set only for a non-empty mode.
+func (s *stateFile) saveModes(id, cwd, mode, effort, prevMode string, explicit, modelEffort bool) {
+	if s == nil || id == "" || (mode == "" && effort == "") {
+		return
+	}
+	s.updateOrCreate(id, sessionState{Cwd: cwd}, func(st *sessionState) bool {
+		return record.ApplyModeWrite(&st.AppMode, &st.AppModeExplicit, &st.AppEffort, &st.ModelEffort,
+			&st.PlanThen, &st.PlanSelfEntered, st.DispatchReadonly, st.EnforceReadonlyRuntime, &st.Cwd,
+			mode, effort, prevMode, cwd, explicit, modelEffort)
+	})
+}
+
+// preservePlan applies the plan-then transition for a mode write. It returns whether the stored plan fields changed.
+func (v *sessionState) preservePlan(fallbackPrev, newMode string, keepSelf bool) bool {
+	return record.ApplyPlanThen(&v.AppMode, &v.PlanThen, &v.PlanSelfEntered, fallbackPrev, newMode, v.DispatchReadonly, keepSelf)
+}
+
+// PreservePlanThen records the plan transition for a mode change without setting
+// the explicit mode flag.
+func (s *stateFile) PreservePlanThen(id, prevMode, newMode string) {
+	if s == nil || id == "" || newMode == "" {
+		return
+	}
+	s.update(id, func(st *sessionState) bool {
+		return st.preservePlan(prevMode, newMode, false)
+	})
+}
+
+// enterPlanMode records the EnterPlanMode transition, creating an empty row only
+// when the session has none.
+func (s *stateFile) enterPlanMode(id, prevMode string) {
+	if s == nil || id == "" {
+		return
+	}
+	s.updateOrCreate(id, sessionState{}, func(st *sessionState) bool {
+		nextThen, nextSelf, changed := record.EnterPlanState(st.AppMode, st.PlanThen, prevMode, st.PlanSelfEntered, st.DispatchReadonly)
+		if changed {
+			st.PlanThen, st.PlanSelfEntered = nextThen, nextSelf
+		}
+		return changed
+	})
+}
+
+// clearPlanSelfEntered clears the self-entered plan mark, writing only when it was set.
+func (s *stateFile) clearPlanSelfEntered(id string) {
+	if s == nil || id == "" {
+		return
+	}
+	s.update(id, func(st *sessionState) bool {
+		changed := st.PlanSelfEntered
+		st.PlanSelfEntered = false
+		return changed
+	})
+}
+
+// FollowStoredMode follows a Claude resume's mode: a row without a launcher is not
+// Persona's and stays untouched. Plan state transitions before the mode is synced.
+func (s *stateFile) FollowStoredMode(id, storedMode string) {
+	if s == nil || id == "" {
+		return
+	}
+	s.update(id, func(st *sessionState) bool {
+		if st.Launcher == "" {
+			return false
+		}
+		changed := st.preservePlan("", storedMode, storedMode == proto.ModePlan)
+		if st.AppMode != storedMode || !st.AppModeExplicit {
+			st.AppMode, st.AppModeExplicit, changed = storedMode, true, true
+		}
+		return changed
+	})
+}
+
+// SaveStoppedChoice commits the one stopped-Claude settings write. An existing
+// row is updated only while it still exists (false when it vanished); a missing
+// row is created with ExternalResume and the requested cwd, and returns true so
+// the caller's follow-up continues even when revocation blocked the create.
+func (s *stateFile) SaveStoppedChoice(id, cwd string, had bool, mode, prevMode, effort, requestedModel, storedModel string, modeAt int64) bool {
+	apply := func(st *sessionState) bool {
+		if mode != "" {
+			st.preservePlan(prevMode, mode, false)
+			st.AppMode, st.AppModeExplicit, st.AppModeAt = mode, true, modeAt
+		}
+		if effort != "" {
+			st.AppEffort, st.ModelEffort = effort, effort
+		}
+		if requestedModel != "" {
+			st.Model, st.ModelFingerprint = storedModel, ""
+		}
+		return true
+	}
+	if had {
+		return s.update(id, apply)
+	}
+	s.updateOrCreate(id, sessionState{Cwd: cwd, ExternalResume: true}, apply)
+	return true
+}
+
+// Fork evidence is the source row's immutable facts a fork copies. It is sampled once at the call and is not attached
+// to the Node or the store.
+type forkSource struct {
+	launcher, cwd, model, fingerprint, effort, config, origin string
+	appMode, appEffort, supervision, style                    string
+	role                                                      assistantwire.SupervisionRole
+	known, follows, explicit, dispatch                        bool
+}
+
+type forkLimits struct {
+	boundary *proto.BoundaryConstraints
+	policy   *recordwire.MCPPolicy
+}
+
+// forkSource samples the immutable fork evidence from the row.
+func (v sessionState) forkSource() forkSource {
+	return forkSource{
+		launcher: v.Launcher, cwd: v.Cwd, model: v.Model, fingerprint: v.ModelFingerprint,
+		effort: v.ModelEffort, config: v.ConfigDir, origin: v.Origin,
+		appMode: v.AppMode, appEffort: v.AppEffort, supervision: v.SupervisionInstructions,
+		style: v.StyleInstructions, role: v.SupervisionRole,
+		known: v.OriginKnown, follows: v.FollowsSetting, explicit: v.AppModeExplicit,
+		dispatch: v.DispatchReadonly,
+	}
+}
+
+// forkBase is the source facts every fork row shares, with the caller-resolved limits.
+func forkBase(from forkSource, limits forkLimits) sessionState {
+	return sessionState{
+		Launcher: from.launcher, Cwd: from.cwd, Model: from.model,
+		ModelFingerprint: from.fingerprint, ModelEffort: from.effort,
+		DispatchReadonly: from.dispatch, BoundaryConstraints: limits.boundary, MCPPolicy: limits.policy,
+	}
+}
+
+// forkAside creates an assistant side-chat branch row with the source execution settings but no conversation roles.
+func (s *stateFile) forkAside(id, parent string, from forkSource, mode, effort string, limits forkLimits, at time.Time) {
+	v := forkBase(from, limits)
+	v.ConfigDir = from.config
+	v.Origin, v.OriginKnown, v.SideOf = originAside, true, parent
+	v.AppMode, v.AppModeExplicit, v.AppEffort, v.StartedAt = mode, mode != "", effort, at
+	s.put(id, v)
+}
+
+// forkLocal creates a local (Claude transcript) branch row. assistant rows carry the source supervision identity;
+// StartedAt is set only for an ordinary branch without a recorded source row.
+func (s *stateFile) forkLocal(id string, from forkSource, assistant bool, guest []string, limits forkLimits, at time.Time) {
+	v := forkBase(from, limits)
+	v.Guest, v.ConfigDir, v.StartedAt = guest, from.config, at
+	if assistant {
+		v.Origin, v.OriginKnown = from.origin, from.known
+		v.SupervisionInstructions, v.SupervisionRole, v.StyleInstructions, v.FollowsSetting =
+			from.supervision, from.role, from.style, from.follows
+	}
+	s.put(id, v)
+}
+
+// forkProfile creates a terminal-profile branch row whose launcher and profile the caller resolved from the source.
+func (s *stateFile) forkProfile(id string, from forkSource, launcher, cwd, config, model, mode, effort string, guest []string, limits forkLimits) {
+	v := forkBase(from, limits)
+	v.Guest = guest
+	v.Launcher, v.Cwd, v.ConfigDir, v.Model = launcher, cwd, config, model
+	v.AppMode, v.AppModeExplicit, v.AppEffort = mode, mode != "", effort
+	s.put(id, v)
+}
+
+// forkTranscript creates the offline transcript-copy row for a runtime session that cannot fork itself.
+func (s *stateFile) forkTranscript(id, launcher, cwd, model string, dispatch bool, limits forkLimits) {
+	s.put(id, sessionState{
+		Launcher: launcher, Cwd: cwd, Model: model, DispatchReadonly: dispatch,
+		BoundaryConstraints: limits.boundary, MCPPolicy: limits.policy,
+	})
+}
+
+// forkRuntimeAssistant records a runtime-native fork whose conversation is an assistant session.
+func (s *stateFile) forkRuntimeAssistant(id string, from forkSource, launcher, cwd, model, binding string,
+	enforced, sandbox, remote bool, limits forkLimits, at time.Time) {
+	v := forkBase(from, limits)
+	v.Launcher, v.Cwd, v.Model = launcher, cwd, model
+	v.AppMode, v.AppModeExplicit, v.AppEffort = from.appMode, from.explicit, from.appEffort
+	v.DispatchReadonly = from.dispatch || enforced
+	v.EnforceReadonlyRuntime, v.EnforceReadonlyOSSandbox = binding, sandbox
+	v.RuntimeAssistant, v.RemoteAgent = true, remote
+	v.Origin, v.OriginKnown, v.StartedAt = from.origin, true, at
+	s.put(id, v)
+}
+
+// markFreshFork marks an existing branch row as not yet started; it never creates a record.
+func (s *stateFile) markFreshFork(id string) {
+	s.update(id, func(v *sessionState) bool {
+		v.FreshFork = true
+		return true
+	})
+}
+
+// startFreshFork clears a branch's not-yet-started mark once its first run began; a missing row writes nothing.
+func (s *stateFile) startFreshFork(id string) {
+	s.update(id, func(v *sessionState) bool {
+		if !v.FreshFork {
+			return false
+		}
+		v.FreshFork = false
+		return true
+	})
+}
+
+// observeRunning records a run at the sampled time, clearing a stale stop and the fresh-fork mark.
+func (s *stateFile) observeRunning(id string, now time.Time) {
+	s.update(id, func(v *sessionState) bool {
+		changed := v.FreshFork
+		v.FreshFork = false
+		if v.StopCause != proto.StopUnknown {
+			v.advanceStop(proto.StopUnknown, now)
+			changed = true
+		}
+		if now.Unix()-v.RanAt >= int64(ranAtEvery/time.Second) {
+			v.RanAt = now.Unix()
+			changed = true
+		}
+		return changed
+	})
+}
+
+// observeGatewayRun records a gateway error's later run on the same pane, even outside the ranAt frequency window.
+func (s *stateFile) observeGatewayRun(id, pane string, updated time.Time) {
+	s.update(id, func(st *sessionState) bool {
+		if !record.GatewayRunAllowed(string(st.StopCause), st.Pane, pane, st.StopCauseAt, st.RanAt,
+			updated.UnixNano(), updated.Unix()) {
+			return false
+		}
+		st.RanAt = time.Now().Unix()
+		return true
+	})
+}
+
+// stopAfterGateway records a gateway stop only while the original pane and the observed run still match the error.
+func (s *stateFile) stopAfterGateway(id, pane string, updated time.Time, cause proto.StopCause) {
+	s.update(id, func(st *sessionState) bool {
+		if !record.GatewayStopAllowed(string(st.StopCause), st.Pane, pane, st.StopCauseAt, st.RanAt,
+			updated.UnixNano(), updated.Unix()) {
+			return false
+		}
+		st.advanceStop(cause, time.Now())
+		return true
+	})
+}
+
+// advanceStop writes the next monotonic stop version inside the record lock and returns it.
+func (v *sessionState) advanceStop(cause proto.StopCause, now time.Time) int64 {
+	nextCause, at := record.AdvanceStop(string(cause), now.UnixNano(), v.StopCauseAt)
+	v.StopCause, v.StopCauseAt = proto.StopCause(nextCause), at
+	return at
+}
+
+// stopped records cause and returns its version and the replaced cause; the version never moves backwards. The clock
+// is read inside the write, after the lock wait, so an input queued while waiting lands before the stop version.
+func (s *stateFile) stopped(id string, cause proto.StopCause) (at int64, was proto.StopCause) {
+	s.update(id, func(v *sessionState) bool {
+		was = v.StopCause
+		at = v.advanceStop(cause, time.Now())
+		return true
+	})
+	return at, was
+}
+
+// restoreStopCause puts cause back over the stop written at the version @at, unless the record moved on; the version
+// still advances so the hub keeps the newer value. The clock is read after the match, inside the write.
+func (s *stateFile) restoreStopCause(id string, cause, written proto.StopCause, at int64) {
+	s.update(id, func(v *sessionState) bool {
+		if v.StopCause != written || v.StopCauseAt != at {
+			return false
+		}
+		v.advanceStop(cause, time.Now())
+		return true
+	})
+}
+
+// stopStamp returns only the stop cause, version and existence from the record lock.
+func (s *stateFile) stopStamp(id string) (cause proto.StopCause, at int64, found bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	v, ok := s.Sessions[id]
+	if !ok {
+		return "", 0, false
+	}
+	return v.StopCause, v.StopCauseAt, true
+}
+
+// stopReadback is the hub's state.load answer for one stop session: only the id's existence, cause and version are
+// retained for the duration of the call.
+type stopReadback struct {
+	id    string
+	cause proto.StopCause
+	at    int64
+	found bool
+}
+
+func (r *stopReadback) UnmarshalJSON(data []byte) error {
+	var loaded stateFile
+	if err := json.Unmarshal(data, &loaded); err != nil {
+		return err
+	}
+	if v, ok := loaded.Sessions[r.id]; ok {
+		r.found = true
+		r.cause = v.StopCause
+		r.at = v.StopCauseAt
+	}
+	return nil
+}
+
+// linkSide records that id is a side chat of parent, creating the row only when it is missing. Existing side link,
+// dispatch-readonly and boundary restrictions are combined only when they add something.
+func (s *stateFile) linkSide(id, parent, cwd string, ro bool, bc *proto.BoundaryConstraints, at time.Time) {
+	s.updateOrCreate(id, sessionState{Cwd: cwd, DispatchReadonly: ro, BoundaryConstraints: bc, StartedAt: at}, func(st *sessionState) bool {
+		if st.SideOf == parent && (!ro || st.DispatchReadonly) &&
+			(!bc.Active() || st.BoundaryConstraints.Equal(proto.MergeBoundaryConstraints(st.BoundaryConstraints, bc))) {
+			return false
+		}
+		st.SideOf, st.DispatchReadonly, st.BoundaryConstraints =
+			parent, st.DispatchReadonly || ro, proto.MergeBoundaryConstraints(st.BoundaryConstraints, bc)
+		return true
+	})
+}
+
+// promoteSide commits a side-chat promotion in one write: detach the parent and mark promoted; an assistant side also
+// becomes a user-origin conversation. It never creates a missing row.
+func (s *stateFile) promoteSide(id string, assistant bool) {
+	s.update(id, func(st *sessionState) bool {
+		st.SideOf, st.SidePromoted = "", true
+		if assistant {
+			st.Origin, st.OriginKnown = "user", true
+		}
+		return true
+	})
+}
+
+// sideLinks returns the non-empty SideOf links by session id, or nil when there are none.
+func (s *stateFile) sideLinks() map[string]string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out map[string]string
+	for id, v := range s.Sessions {
+		if v.SideOf == "" {
+			continue
+		}
+		if out == nil {
+			out = map[string]string{}
+		}
+		out[id] = v.SideOf
+	}
+	return out
+}
+
+// stopForRestart writes the planned Restart revision only when the row still has an unknown stop at the previous
+// version and the same incarnation start. A newer explicit stop or generation change is not overwritten.
+func (s *stateFile) stopForRestart(id string, started time.Time, previous, at int64) {
+	s.update(id, func(v *sessionState) bool {
+		if v.StopCause != proto.StopUnknown || v.StopCauseAt != previous || !v.StartedAt.Equal(started) {
+			return false
+		}
+		v.StopCause, v.StopCauseAt = proto.StopRestart, at
+		return true
+	})
+}
+
+// replayRestart applies a restart receipt by its incarnation start (microseconds) and previous revision. It reports
+// whether the row was actually written, so a missing/superseded row does not keep the receipt.
+func (s *stateFile) replayRestart(id string, startedMicros, previous, at int64) bool {
+	applied := false
+	s.update(id, func(v *sessionState) bool {
+		if v.StopCause != proto.StopUnknown || v.StopCauseAt != previous || v.StartedAt.UnixMicro() != startedMicros {
+			return false
+		}
+		v.StopCause, v.StopCauseAt = proto.StopRestart, at
+		applied = true
+		return true
+	})
+	return applied
+}
+
+// clearContext clears the compaction marks of a same-id Clear Context success in one write. An all-empty row still
+// writes once; a missing row writes nothing.
+func (s *stateFile) clearContext(id string) {
+	s.update(id, func(v *sessionState) bool {
+		v.AutomaticCompacts, v.Compaction, v.IdleCompaction = nil, nil, nil
+		v.AgyIdleUncompactable, v.AgyIdleCompacted = nil, nil
+		return true
+	})
 }
