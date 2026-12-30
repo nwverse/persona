@@ -1,0 +1,8 @@
+{
+  "private": true,
+  "dependencies": {
+    "@persona/extension": "file:../../../sdk/ts",
+    "@modelcontextprotocol/sdk": "1.32.3",
+    "@vectorize-io/hindsight-coding-agents": "0.10.1"
+  }
+}

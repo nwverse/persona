@@ -1,0 +1,14 @@
+{
+  "name": "Hindsight 编程助手",
+  "description": "选择一个项目中的单人对话，试用 Hindsight 官方接入。",
+  "configuration": {
+    "enabled": {"title": "开启隔离回放"},
+    "endpoint": {"title": "本机 Hindsight 地址"},
+    "trial": {"title": "隔离试验标识"},
+    "shared_project": {"title": "获准共享的项目标识"},
+    "owner_conversation": {"title": "仅本人参与的对话标识"},
+    "since": {"title": "允许读取的历史起点"},
+    "model": {"title": "开场固定页标识"}
+  },
+  "mcp_tools": {"hindsightmemory_reflect": {"description": "向 Hindsight 查询项目过去的决定。"}}
+}

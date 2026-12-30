@@ -1,0 +1,32 @@
+{
+  "manifest_version": 1,
+  "id": "hindsight-memory",
+  "name": "Hindsight Coding Agents",
+  "version": "0.1.0",
+  "description": "Try official Hindsight hooks for one explicitly selected project conversation.",
+  "publisher": "nwverse",
+  "engines": {"extension_protocol": 1},
+  "runtime": {"command": "main.mjs"},
+  "activation_events": ["on_startup"],
+  "permissions": {"hub": ["assistant.read"], "network": ["config:endpoint:http"]},
+  "configuration": {
+    "type": "object",
+    "properties": {
+      "enabled": {"type": "boolean", "default": false, "title": "Enable isolated replay"},
+      "endpoint": {"type": "string", "format": "uri", "title": "Local Hindsight endpoint"},
+      "trial": {"type": "string", "title": "Isolated trial ID"},
+      "shared_project": {"type": "string", "title": "Shared project slug"},
+      "owner_conversation": {"type": "string", "title": "Single-owner conversation ID"},
+      "since": {"type": "string", "title": "Start time for authorized history"},
+      "model": {"type": "string", "title": "Opening mental model ID"}
+    }
+  },
+  "contributes": {
+    "memory_sources": [{"id": "hindsight-memory", "name": "Hindsight Coding Agents"}],
+    "mcp_tools": [{
+      "id": "hindsightmemory_reflect", "access": "read",
+      "description": "Ask Hindsight about prior project decisions.",
+      "input_schema": {"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]}
+    }]
+  }
+}

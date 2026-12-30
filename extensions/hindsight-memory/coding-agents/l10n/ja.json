@@ -1,0 +1,14 @@
+{
+  "name": "Hindsight コーディングエージェント",
+  "description": "プロジェクト内の本人専用の会話を一つ選び、Hindsight の公式連携を試します。",
+  "configuration": {
+    "enabled": {"title": "隔離した環境で再生する"},
+    "endpoint": {"title": "ローカルの Hindsight アドレス"},
+    "trial": {"title": "検証環境の ID"},
+    "shared_project": {"title": "共有を許可したプロジェクトの ID"},
+    "owner_conversation": {"title": "本人専用の会話 ID"},
+    "since": {"title": "読み取りを許可する開始日時"},
+    "model": {"title": "開始時に読み込むメンタルモデルの ID"}
+  },
+  "mcp_tools": {"hindsightmemory_reflect": {"description": "プロジェクトの過去の決定を Hindsight に問い合わせます。"}}
+}
