@@ -87,8 +87,8 @@ func (h *Manager) PRChecks(ctx context.Context, repo string, number int) (github
 	if !ok || number <= 0 || !githubwire.ValidRepo(repo) {
 		return githubwire.PRCheckSnapshot{}, time.Time{}, false, nil
 	}
-	if reader.status.State == connector.StateRateLimited {
-		return githubwire.PRCheckSnapshot{}, cmp.Or(reader.status.RateLimitReset, time.Now().Add(time.Hour)), true, nil
+	if reader.status.State == connector.StateRateLimited && !reader.status.RateLimitReset.IsZero() { // known reset time; otherwise ask the snapshot tool for retry_after
+		return githubwire.PRCheckSnapshot{}, reader.status.RateLimitReset, true, nil
 	}
 	tools, ok := connector.As[connector.ReadTools](reader.conn)
 	if !ok || !slices.ContainsFunc(tools.Tools(), func(t proto.Tool) bool { return t.Name == githubSnapshotTool }) {
