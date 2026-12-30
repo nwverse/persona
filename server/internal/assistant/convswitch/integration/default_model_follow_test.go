@@ -95,6 +95,25 @@ func setFollowDefault(t *testing.T, r *relayRig, revision int64, model, effort s
 	r.ProfileChanged(ctx)
 }
 
+// pollUntil checks ok on a ticker until it reports true or timeout elapses.
+func pollUntil(t *testing.T, timeout time.Duration, ok func() bool) bool {
+	t.Helper()
+	ticker := time.NewTicker(20 * time.Millisecond)
+	defer ticker.Stop()
+	deadline := time.NewTimer(timeout)
+	defer deadline.Stop()
+	for {
+		if ok() {
+			return true
+		}
+		select {
+		case <-ticker.C:
+		case <-deadline.C:
+			return false
+		}
+	}
+}
+
 // waitForOwnerLedger waits until the owner turn row for clientMsgID is durable.
 // The row is written only after turn recording has run, so waiting on it avoids
 // observing the conversation before capture/record finishes.
@@ -105,55 +124,59 @@ func waitForOwnerLedger(t *testing.T, r *relayRig, clientMsgID string) {
 
 func waitForOwnerLedgerSession(t *testing.T, r *relayRig, session, clientMsgID string) {
 	t.Helper()
-	deadline := time.Now().Add(20 * time.Second)
-	for time.Now().Before(deadline) {
+	ready := pollUntil(t, 20*time.Second, func() bool {
 		exists, err := r.st.TurnExecutionExists(t.Context(), "server", session, clientMsgID)
 		if err != nil {
 			t.Fatalf("check owner ledger: %v", err)
 		}
-		if exists {
-			return
-		}
-		time.Sleep(20 * time.Millisecond)
+		return exists
+	})
+	if !ready {
+		t.Fatalf("owner ledger row for %q never appeared", clientMsgID)
 	}
-	t.Fatalf("owner ledger row for %q never appeared", clientMsgID)
 }
 
 // waitForSystemLedger waits for a manager/system turn row on chat, used by relays.
 func waitForSystemLedger(t *testing.T, r *relayRig) db.TurnExecution {
 	t.Helper()
-	deadline := time.Now().Add(20 * time.Second)
-	for time.Now().Before(deadline) {
+	var row db.TurnExecution
+	ready := pollUntil(t, 20*time.Second, func() bool {
 		rows, err := r.st.RecoverableTurns(t.Context(), "server", "chat", 100)
 		if err != nil {
 			t.Fatalf("list ledger rows: %v", err)
 		}
-		for _, row := range rows {
-			if strings.HasPrefix(row.ClientMsgID, "sys-turn:") {
-				return row
+		for _, candidate := range rows {
+			if strings.HasPrefix(candidate.ClientMsgID, "sys-turn:") {
+				row = candidate
+				return true
 			}
 		}
-		time.Sleep(20 * time.Millisecond)
+		return false
+	})
+	if !ready {
+		t.Fatalf("system ledger row for chat never appeared")
 	}
-	t.Fatalf("system ledger row for chat never appeared")
-	return db.TurnExecution{}
+	return row
 }
 
 func waitForSent(t *testing.T, r *relayRig, text string) sentRelay {
 	t.Helper()
-	deadline := time.Now().Add(20 * time.Second)
-	for time.Now().Before(deadline) {
+	var found sentRelay
+	ready := pollUntil(t, 20*time.Second, func() bool {
 		sent, _ := r.hub.sentTo("active")
 		for _, s := range sent {
 			if strings.Contains(s.Text, text) {
-				return s
+				found = s
+				return true
 			}
 		}
-		time.Sleep(20 * time.Millisecond)
+		return false
+	})
+	if !ready {
+		sent, _ := r.hub.sentTo("active")
+		t.Fatalf("message %q was not delivered to active: %+v", text, sent)
 	}
-	sent, _ := r.hub.sentTo("active")
-	t.Fatalf("message %q was not delivered to active: %+v", text, sent)
-	return sentRelay{}
+	return found
 }
 
 func countSent(t *testing.T, r *relayRig, text string) int {
@@ -172,15 +195,12 @@ func countSent(t *testing.T, r *relayRig, text string) int {
 // until until reports true or the timeout elapses.
 func observeSwitch(t *testing.T, r *relayRig, batchID string, timeout time.Duration, until func(switchItemReport) bool) switchItemReport {
 	t.Helper()
-	deadline := time.Now().Add(timeout)
 	var item switchItemReport
-	for {
+	pollUntil(t, timeout, func() bool {
 		item = pollSwitchItem(t, r, batchID)
-		if until(item) || time.Now().After(deadline) {
-			return item
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
+		return until(item)
+	})
+	return item
 }
 
 // The two traffic paths (relay from another conversation, owner typing) must
@@ -406,16 +426,23 @@ type modelEffort struct{ model, effort string }
 // conflict a concurrent switch advance can hold.
 func setPickRetry(t *testing.T, r *relayRig, pick db.ConversationPick) {
 	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
+	ticker := time.NewTicker(20 * time.Millisecond)
+	defer ticker.Stop()
+	deadline := time.NewTimer(5 * time.Second)
+	defer deadline.Stop()
 	for {
 		err := r.st.SetConversationPick(t.Context(), "server", "chat", 2, pick)
 		if err == nil {
 			return
 		}
-		if !errors.Is(err, db.ErrConversationRowLocked) || time.Now().After(deadline) {
+		if !errors.Is(err, db.ErrConversationRowLocked) {
 			t.Fatalf("set conversation pick: %v", err)
 		}
-		time.Sleep(20 * time.Millisecond)
+		select {
+		case <-ticker.C:
+		case <-deadline.C:
+			t.Fatalf("set conversation pick: %v", err)
+		}
 	}
 }
 
