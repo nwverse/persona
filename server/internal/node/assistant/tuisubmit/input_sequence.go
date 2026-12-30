@@ -69,6 +69,37 @@ func latestInputOrder(path string) time.Time {
 	return last
 }
 
+// heldInput is the accepted record of line's own attempt. It is zero when there is none.
+func heldInput(path string, line []byte) tuiPendingInput {
+	in, ok := ownedInput(line)
+	if !ok || path == "" {
+		return tuiPendingInput{}
+	}
+	if held, ok := readAccepted(path, in.ID); ok && held.Token == in.Token {
+		return held
+	}
+	return tuiPendingInput{}
+}
+
+// reacceptInput puts back the record held before line was released, when nothing took it after all. Accepting the line
+// anew would give it a place behind the messages sent after it. A new attempt accepted meanwhile stays.
+func reacceptInput(path string, line []byte, held tuiPendingInput) error {
+	if held.ID == "" {
+		return AcceptInput(path, line)
+	}
+	if now, ok := readAccepted(path, held.ID); ok && !now.olderThan(held) {
+		return nil
+	}
+	raw, err := json.Marshal(held)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(acceptedDir(path), 0o700); err != nil {
+		return err
+	}
+	return writeTUIInputFile(acceptedFile(path, held.ID), raw)
+}
+
 // Start with acceptance order. Reorder only the slots with hub times so
 // mixed receipts never require a pairwise choice between different clocks.
 func orderInputs(inputs []tuiPendingInput) {
