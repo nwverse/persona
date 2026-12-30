@@ -6,8 +6,8 @@ source "$(dirname "$0")/common.sh"
 if [ -z "${PRIVACY_CHECK_RANGE:-}" ] && [ -z "${PRIVACY_GATE_RANGE:-}" ] && [ -n "${CI_BASE_SHA:-}" ]; then
   export PRIVACY_CHECK_RANGE="${CI_BASE_SHA}..HEAD"
 fi
-# Dedicated build-only mode used by the hosted `Web typecheck and build` job so typecheck + full build + core-only
-# build run with 100% dedicated CPU (zero contention against Vitest workers) in parallel with the 12 test shards.
+# Dedicated build-only mode used by the hosted `Web typecheck and build` job so lint + typecheck + full build +
+# core-only build run with 100% dedicated CPU (zero contention against Vitest workers) in parallel with the 12 test shards.
 if [ "${PERSONA_WEB_MODE:-}" = "build-only" ]; then
   if [ "${CI_WEB_NODE_MODULES_READY:-}" = "1" ] && [ -d web/node_modules/.bin ] && [ -f web/node_modules/vitest/vitest.mjs ]; then
     echo "Web install: reusing pre-installed web/node_modules"
@@ -15,12 +15,18 @@ if [ "${PERSONA_WEB_MODE:-}" = "build-only" ]; then
     ci_run 'Web install' 600 bash -c 'cd web && npm ci --no-audit --no-fund'
   fi
   core_log="$(mktemp "${TMPDIR:-/tmp}/persona-web-core-build.XXXXXX")"
-  trap 'rm -f "$core_log"' EXIT
+  lint_log="$(mktemp "${TMPDIR:-/tmp}/persona-web-lint.XXXXXX")"
+  trap 'rm -f "$core_log" "$lint_log"' EXIT
   (
     set -e
     ci_run 'Web core-only build' 600 bash -c 'cd web && npm run build:core-only'
   ) > "$core_log" 2>&1 &
   core_pid=$!
+  (
+    set -e
+    ci_run 'Web lint' 300 bash -c 'cd web && npm run lint'
+  ) > "$lint_log" 2>&1 &
+  lint_pid=$!
   typecheck_rc=0
   ci_run 'Web typecheck' 300 bash -c 'cd web && PERSONA_TYPECHECK_JOBS="${PERSONA_TYPECHECK_JOBS:-4}" npm run typecheck' || typecheck_rc=$?
   build_rc=0
@@ -29,7 +35,11 @@ if [ "${PERSONA_WEB_MODE:-}" = "build-only" ]; then
   fi
   core_rc=0
   wait "$core_pid" || core_rc=$?
+  lint_rc=0
+  wait "$lint_pid" || lint_rc=$?
+  cat "$lint_log"
   cat "$core_log"
+  if [ "$lint_rc" -ne 0 ]; then exit "$lint_rc"; fi
   if [ "$typecheck_rc" -ne 0 ]; then exit "$typecheck_rc"; fi
   if [ "$build_rc" -ne 0 ]; then exit "$build_rc"; fi
   exit "$core_rc"
@@ -80,6 +90,7 @@ if [ -n "${PERSONA_WEB_TEST_SHARD:-}" ]; then
       ;;
   esac
   if [ "${PERSONA_WEB_SKIP_BUILD_ON_SHARD:-}" = "1" ]; then
+    RUN_LINT=0
     RUN_BUILD=0
     RUN_CORE_ONLY_BUILD=0
   fi

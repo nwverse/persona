@@ -47,7 +47,7 @@ jobs:
         run: scripts/ci/web.sh
   web:
     name: Web lint, tests and build (${{ matrix.shard }})
-    runs-on: ${{ matrix.shard == '3/12' && 'persona-linux-heavy' || 'persona-linux-fast' }}
+    runs-on: persona-linux-fast
     timeout-minutes: 40
     strategy:
       fail-fast: false

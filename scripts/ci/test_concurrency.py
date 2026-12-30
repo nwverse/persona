@@ -337,6 +337,7 @@ class ConcurrencyTests(unittest.TestCase):
             )
             self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
             build_calls = log.read_text().splitlines()
+            self.assertIn('run lint', build_calls)
             self.assertIn('run typecheck', build_calls)
             self.assertIn('run prebuild', build_calls)
             self.assertIn('node scripts/heap.mjs vite build', build_calls)
