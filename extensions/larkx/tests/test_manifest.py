@@ -63,6 +63,7 @@ class ManifestTest(unittest.TestCase):
             "agent_reply_suffix": "channel",
             "agent_mention": "channel",
             "agent_trusted_rules": "channel",
+            "reaction_triggers": "channel",
             "guest_dm_plain": "advanced",
             "guest_group_scope": "advanced",
             "guest_groups": "advanced",
@@ -256,6 +257,35 @@ class ManifestTest(unittest.TestCase):
             sys.path.insert(0, str(scripts_dir))
         import config_form
         config_form.check(self.manifest)
+
+    def test_reaction_triggers_are_off_by_default_and_never_offer_the_original_chat(self):
+        import sys
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+        from larkx_persona import reaction_triggers as rt
+        rules = self.manifest["configuration"]["properties"]["reaction_triggers"]
+        self.assertEqual((rules["type"], rules["default"], rules["maxItems"]), ("array", [], rt.RULES_MOST))
+        self.assertEqual(rules["items"]["required"], ["emoji"])
+        props = rules["items"]["properties"]
+        self.assertEqual(set(props), rt.RULE_FIELDS)
+        self.assertEqual([c["const"] for c in props["scope"]["oneOf"]], list(rt.SCOPES))
+        self.assertEqual([c["const"] for c in props["reply_target"]["oneOf"]], ["private", "self_chat"])
+        self.assertEqual((props["context_messages"]["minimum"], props["context_messages"]["maximum"]), (0, rt.CONTEXT_MOST))
+        self.assertEqual(props["prompt"]["maxLength"], rt.PROMPT_MOST)
+        for language in ("en", "zh-Hans", "ja"):
+            with self.subTest(language=language):
+                path = Path(__file__).resolve().parents[1] / "l10n" / (language + ".json")
+                labels = json.loads(path.read_text(encoding="utf-8"))["configuration"]["reaction_triggers"]
+                self.assertTrue(labels["title"] and labels["description"])
+                self.assertEqual(set(labels["properties"]), set(props))
+                for name in ("scope", "reply_target"):
+                    self.assertEqual(set(labels["properties"][name]["choices"]), {c["const"] for c in props[name]["oneOf"]})
+
+    def test_the_reaction_channel_takes_no_pushes_and_no_threads(self):
+        channels = {c["id"]: c for c in self.manifest["contributes"]["channel"]}
+        self.assertEqual(set(channels), {"larkx", "larkx_reaction"})
+        channel = channels["larkx_reaction"]
+        self.assertEqual((channel["kind"], channel["connector"]), ("im", "larkx"))
+        self.assertEqual(channel["capabilities"], {"format": "markdown", "max_text": 4000, "asks": "none"})
 
     def test_guest_rules_are_optional_localized_scalar_rows(self):
         for key, identity in (("guest_sender_rules", "sender_id"), ("guest_group_rules", "chat_id")):

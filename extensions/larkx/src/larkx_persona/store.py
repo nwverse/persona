@@ -4,6 +4,7 @@ import json
 import os
 import sqlite3
 import threading
+import time
 
 from .real import owner_reaction_keys
 
@@ -33,6 +34,9 @@ CREATE TABLE IF NOT EXISTS guest_pace (
 CREATE TABLE IF NOT EXISTS trusted_requests (
   id TEXT PRIMARY KEY, chat TEXT NOT NULL, sender TEXT NOT NULL, scope TEXT NOT NULL DEFAULT '',
   trigger TEXT NOT NULL DEFAULT '', created_at REAL NOT NULL DEFAULT 0, account TEXT NOT NULL DEFAULT '');
+CREATE TABLE IF NOT EXISTS reaction_triggers (
+  account TEXT NOT NULL, message TEXT NOT NULL, emoji TEXT NOT NULL, request TEXT NOT NULL UNIQUE,
+  reply_target TEXT NOT NULL, state TEXT NOT NULL, created_at REAL NOT NULL, PRIMARY KEY (account, message, emoji));
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL DEFAULT '');
 CREATE TABLE IF NOT EXISTS command_threads (
   command_group TEXT NOT NULL, chat TEXT NOT NULL, thread TEXT NOT NULL, created_at REAL NOT NULL,
@@ -40,6 +44,11 @@ CREATE TABLE IF NOT EXISTS command_threads (
 CREATE TABLE IF NOT EXISTS reactions (
   id TEXT PRIMARY KEY, mine TEXT NOT NULL DEFAULT '[]', checked_at REAL NOT NULL DEFAULT 0);
 """
+
+
+# How long a reaction that already handed its message over is remembered. Longer than any message is kept, so taking
+# the reaction off and putting it back on does not hand the message over again once the message itself is pruned.
+REACTION_TRIGGER_KEEP_SECONDS = 400 * 86400
 
 
 _UPSERT_FEED_CHAT_SQL = """
@@ -551,6 +560,8 @@ class Store:
             self._db.execute("DELETE FROM guest_requests WHERE id NOT IN (SELECT id FROM messages)")
             self._db.execute("DELETE FROM trusted_requests WHERE id NOT IN (SELECT id FROM messages)")
             self._db.execute("DELETE FROM guest_pace WHERE updated_at < ?", (before_at,))
+            self._db.execute("DELETE FROM reaction_triggers WHERE created_at < ?",
+                             (min(before_at, time.time() - REACTION_TRIGGER_KEEP_SECONDS),))
             self._db.execute("DELETE FROM meta WHERE key GLOB 'route:*' AND substr(key, 7) NOT IN (SELECT id FROM messages)")
             self._db.commit()
             if gone > 0:
@@ -639,6 +650,39 @@ class Store:
 
     def clear_reaction(self, account, request):
         self._do("DELETE FROM pending_reactions WHERE account = ? AND request = ?", account, request)
+
+    def claim_reaction_trigger(self, account, message, emoji, request, reply_target, now):
+        """Takes one (account, message, emoji) for a hand-over; False when it was taken before, by an earlier run too.
+        Only one whose hand-over failed can be taken again."""
+        with self._lock, self._db:
+            cur = self._db.execute(
+                "INSERT INTO reaction_triggers (account, message, emoji, request, reply_target, state, created_at)"
+                " VALUES (?, ?, ?, ?, ?, 'claimed', ?)"
+                " ON CONFLICT (account, message, emoji) DO UPDATE SET state = 'claimed',"
+                " reply_target = excluded.reply_target, created_at = excluded.created_at"
+                " WHERE reaction_triggers.state = 'failed'",
+                (account, message, emoji, request, reply_target, now))
+            return cur.rowcount > 0
+
+    def finish_reaction_trigger(self, request, handed):
+        self._do("UPDATE reaction_triggers SET state = ? WHERE request = ?", "handed" if handed else "failed", request)
+
+    def reaction_triggered(self, account, message, emoji):
+        return self._one("SELECT 1 FROM reaction_triggers WHERE account = ? AND message = ? AND emoji = ?"
+                         " AND state != 'failed'", account, message, emoji) is not None
+
+    def reaction_request(self, request):
+        """The trigger a hub answer belongs to, by the request id it was handed over under."""
+        row = self._one("SELECT * FROM reaction_triggers WHERE request = ?", request)
+        return dict(row) if row else None
+
+    def newest_messages(self, since, limit):
+        """(id, chat, at) of the latest stored messages sent since then, newest first. Bounded by row number, so a large
+        store is not scanned."""
+        return self._all(
+            "SELECT id, chat, at FROM (SELECT * FROM messages ORDER BY seq DESC LIMIT ?)"
+            " WHERE at >= ? AND type != 'SYSTEM' AND recalled = 0 AND deleted = 0 ORDER BY at DESC, seq DESC LIMIT ?",
+            limit * 5, since, limit)
 
     def register_guest_request(self, msg_id, chat, sender, created_at, account=""):
         """Records a request handed to the hub. The row is durable so a later answer can be checked after a restart."""

@@ -1172,6 +1172,7 @@ class AgentTopicTest(unittest.TestCase):
                 "agent_reply_suffix",
                 "agent_mention",
                 "agent_trusted_rules",
+                "reaction_triggers",
                 "guest_dm_enabled",
                 "guest_dm_allowed_senders",
                 "guest_dm_allowed_chats",

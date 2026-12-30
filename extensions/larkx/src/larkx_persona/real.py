@@ -41,9 +41,81 @@ EMOJI_KEY = re.compile(r"[a-zA-Z0-9_+-]{1,64}")
 TYPING_REACTION = "Typing"
 
 
+# The long connection's frames that say who reacted to what: reactions.PushReactions (a message's reactions as they are
+# now) and reactions.PushReactionStatus (one user's reaction put on or taken off).
+PUSH_REACTIONS = 27
+PUSH_REACTION_STATUS = 137
+
+
 def owner_reaction_keys(types):
     """The signed-in user's own reaction keys, without Feishu's Typing pseudo-reaction."""
     return [str(t) for t in types or [] if t and str(t) != TYPING_REACTION]
+
+
+def reaction_seconds(value):
+    """A reaction's time in seconds, whatever unit the field carries (nanoUpdateTime and the misspelt udpateTimes differ);
+    0 when there is none."""
+    try:
+        value = int(value or 0)
+    except (TypeError, ValueError):
+        return 0.0
+    if value <= 0:
+        return 0.0
+    for floor, unit in ((10 ** 17, 1e9), (10 ** 14, 1e6), (10 ** 11, 1e3)):
+        if value >= floor:
+            return value / unit
+    return float(value)
+
+
+def _reaction_event(message, key, at, user):
+    message, key = str(message or ""), str(key or "")
+    if message in ("", "0") or not key or key == TYPING_REACTION:
+        return None
+    return {"message": message, "key": key, "at": reaction_seconds(at), "user": user}
+
+
+def _own_time(times, me):
+    """One user's entry in a per-user time map: a protobuf map (pushed) or a dict (pulled)."""
+    for user, value in (times.items() if hasattr(times, "items") else ()):
+        if str(user) == me:
+            return value
+    return 0
+
+
+def own_reaction_events(message_reactions, me):
+    """The reactions user me has on now in MessageReaction items, as {message, key, at, user}. Everybody else's are left out
+    here already; at is 0 when Feishu did not say when this user reacted."""
+    out = []
+    for item in message_reactions or ():
+        for reaction in _proto_value(item, "reactions", None) or ():
+            users = {str(u) for field in ("userIds", "chatterIds") for u in _proto_value(reaction, field, None) or ()}
+            if not me or me not in users:
+                continue
+            at = (_own_time(_proto_value(reaction, "nanoUpdateTimes", None), me)
+                  or _own_time(_proto_value(reaction, "udpateTimes", None), me))
+            event = _reaction_event(_proto_value(item, "messageId", ""), _proto_value(reaction, "type", ""), at, me)
+            if event:
+                out.append(event)
+    return out
+
+
+def own_reaction_status_events(push, me):
+    """The reactions a PushReactionStatus says user me just put on; one taken off is left out."""
+    statuses = list(_proto_value(push, "userReactionStatus", None) or ())
+    with_users = _proto_value(push, "reactionStatusWithUsers", None)
+    if with_users is not None:
+        statuses.append(_proto_value(with_users, "reactionStatus", None))
+    out = []
+    for status in statuses:
+        if status is None or not me or str(_proto_value(status, "userId", "") or "") != me:
+            continue
+        if _proto_value(status, "isCancelled", False):
+            continue
+        event = _reaction_event(_proto_value(status, "messageId", ""), _proto_value(status, "reactionType", ""),
+                                _proto_value(status, "nanoUpdateTime", 0), me)
+        if event and event not in out:
+            out.append(event)
+    return out
 
 
 class Expired(Exception):
@@ -1881,9 +1953,14 @@ class RealBackend:
         self._save = None
         self._clear_emoji_caches()
 
-    def listen(self, on_message, on_link, stop):
-        """Holds the long connection until stop, reconnecting with a growing wait."""
+    def listen(self, on_message, on_link, stop, on_reaction=None):
+        """Holds the long connection until stop, reconnecting with a growing wait. on_reaction, when given, gets each
+        reaction of the signed-in user the connection pushes; without it reaction frames are skipped undecoded."""
         wait = 1
+        reacted = None
+        if on_reaction is not None:
+            async def reacted(event):
+                await asyncio.to_thread(on_reaction, event)
 
         async def received(message):
             await asyncio.to_thread(on_message, message)
@@ -1894,7 +1971,7 @@ class RealBackend:
                 return
             try:
                 on_link("up")
-                self._run(client, received, stop)
+                self._run(client, received, stop, reacted)
             except self._lark.AuthExpired:
                 on_link("expired")
                 return
@@ -1906,9 +1983,9 @@ class RealBackend:
             stop.wait(wait)
             wait = min(wait * 2, BACKOFF_MOST)
 
-    def _run(self, client, received, stop):
+    def _run(self, client, received, stop, reacted=None):
         async def until_stopped():
-            task = asyncio.ensure_future(self._receive_ws(client, received, stop))
+            task = asyncio.ensure_future(self._receive_ws(client, received, stop, reacted))
             try:
                 while not task.done():
                     if stop.is_set():
@@ -1931,7 +2008,7 @@ class RealBackend:
 
         asyncio.run(until_stopped())
 
-    async def _receive_ws(self, client, received, stop):
+    async def _receive_ws(self, client, received, stop, reacted=None):
         import websockets
         from larkx.proto import lark_all_pb2 as L
         from larkx.proto import proto_pb2 as P
@@ -1939,7 +2016,7 @@ class RealBackend:
         url = client.build_ws_url()
         async with websockets.connect(url) as ws:
             heartbeat = asyncio.create_task(client.heartbeat_loop(ws))
-            receive = asyncio.create_task(self._receive_frames(ws, client, received, P, L, stop))
+            receive = asyncio.create_task(self._receive_frames(ws, client, received, P, L, stop, reacted))
             try:
                 done, _ = await asyncio.wait({receive, heartbeat}, return_when=asyncio.FIRST_COMPLETED)
                 error = None
@@ -1965,11 +2042,11 @@ class RealBackend:
                     except Exception:
                         pass
 
-    async def _receive_frames(self, ws, client, received, P, L, stop):
+    async def _receive_frames(self, ws, client, received, P, L, stop, reacted=None):
         async for raw in ws:
             if stop.is_set():
                 return
-            await self._handle_ws_raw(raw, ws, client, received, P, L)
+            await self._handle_ws_raw(raw, ws, client, received, P, L, reacted)
 
     def _auth_expired(self, error):
         cls = getattr(self._lark, "AuthExpired", None)
@@ -1996,7 +2073,7 @@ class RealBackend:
             counts = self._ws_warning_counts
             counts[key] = counts.get(key, 0) + 1
 
-    async def _handle_ws_raw(self, raw, ws, client, received, P, L):
+    async def _handle_ws_raw(self, raw, ws, client, received, P, L, reacted=None):
         try:
             frame = P.Frame()
             frame.ParseFromString(raw)
@@ -2043,13 +2120,15 @@ class RealBackend:
             if cmd == 6:
                 await self._handle_push_messages(payload, client, received, L)
             elif cmd == 6000:
-                await self._handle_push_sid(payload, client, received, L)
+                await self._handle_push_sid(payload, client, received, L, reacted)
             elif cmd == 134:
                 await self._handle_batch_copy(payload, client, received, L)
+            elif reacted is not None and cmd in (PUSH_REACTIONS, PUSH_REACTION_STATUS):
+                await self._handle_push_reactions(cmd, payload, L, reacted)
         except Exception as error:
             if self._auth_expired(error):
                 raise
-            stage = {6: "push_messages", 6000: "push_sid", 134: "batch_copy"}[cmd]
+            stage = {6: "push_messages", 6000: "push_sid", 134: "batch_copy"}.get(cmd, "push_reactions")
             self._warn_ws(stage, error)
 
     async def _emit_live(self, norm, received):
@@ -2081,7 +2160,21 @@ class RealBackend:
                     raise
                 self._warn_ws("message", error)
 
-    async def _handle_push_sid(self, payload, client, received, L):
+    async def _handle_push_reactions(self, cmd, payload, L, reacted):
+        """Hands on the signed-in user's own reactions of one push. Other people's never leave this function."""
+        me = str((self._auth and self._auth.user_id) or "")
+        if cmd == PUSH_REACTIONS:
+            push = L.reactions.PushReactions()
+            push.ParseFromString(payload)
+            events = own_reaction_events(push.messageReactions, me)
+        else:
+            push = L.reactions.PushReactionStatus()
+            push.ParseFromString(payload)
+            events = own_reaction_status_events(push, me)
+        for event in events:
+            await self._emit_live(event, reacted)
+
+    async def _handle_push_sid(self, payload, client, received, L, reacted=None):
         inner = L.improto.Packet()
         inner.ParseFromString(payload)
         sids = _unique_ids([getattr(inner, "sid", "")] + list(getattr(inner, "compactedSids", []) or []))
@@ -2106,10 +2199,12 @@ class RealBackend:
                 ordered.append(packet)
         for packet in ordered:
             try:
-                if int(_proto_value(packet, "cmd", 0) or 0) != 6:
-                    continue
+                cmd = int(_proto_value(packet, "cmd", 0) or 0)
                 body = _proto_value(packet, "payload", b"") or b""
-                await self._handle_push_messages(body, client, received, L)
+                if cmd == 6:
+                    await self._handle_push_messages(body, client, received, L)
+                elif reacted is not None and cmd in (PUSH_REACTIONS, PUSH_REACTION_STATUS):
+                    await self._handle_push_reactions(cmd, body, L, reacted)
             except Exception as error:
                 if self._auth_expired(error):
                     raise
@@ -2431,6 +2526,15 @@ class RealBackend:
                         and kind not in out[msg_id]):
                     out[msg_id].append(kind)
         return out
+
+    def own_reaction_times(self, msg_ids):
+        """The user's own reactions on messages with when each was put on ([{message, key, at, user}], PULL_REACTIONS)."""
+        ids = {str(i) for i in msg_ids}
+        if not ids:
+            return []
+        resp = self._api_call("reactions.PullReactionsRequest", {"messageIds": [str(i) for i in msg_ids], "fetchUsers": True})
+        return [e for e in own_reaction_events((resp or {}).get("messageReactions"), str(self._auth.user_id))
+                if e["message"] in ids]
 
     def _reaction(self, cmd, request, msg_id, key):
         from larkx.proto import builders
@@ -3097,6 +3201,18 @@ class RealBackend:
                 continue
             out.append(self._decode_raw_message(v, chat, thread_chat))
         return out
+
+    def message_by_id(self, msg_id):
+        """One message whose chat is not known yet, decoded the way history decodes it, or None. A reaction names only
+        the message."""
+        msg_id = str(msg_id or "").strip()
+        if msg_id in ("", "0"):
+            return None
+        for v in _pulled_messages(self._api_call("messages.PullMessagesByIdsRequest", {"messageIds": [msg_id]})):
+            chat = str(v.get("chatId") or v.get("channelId") or "") if isinstance(v, dict) else ""
+            if chat and str(v.get("id") or "") == msg_id:
+                return self._decode_raw_message(v, chat, self._client.is_thread_chat(chat))
+        return None
 
     def pins(self, chat, limit=20):
         """A chat's pinned messages, newest first (pin.PullChatPinsRequest), with sender names and decoded text."""

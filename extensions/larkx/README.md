@@ -195,6 +195,43 @@ Write your configured trigger prefix (default `/agent`, set via `agent_prefix`),
 
 Only your own fresh live messages qualify by default: an unauthorized person mentioning you does not invoke the assistant, replies ending in either AI disclosure are ignored, and allowlisted guest DMs follow the separate rules below. Typing an `@name` as plain text is not a mention. Set **@自己唤起助手** (`agent_mention`, enabled by default) to `false` to disable mention-only triggering while keeping configured trigger prefixes active.
 
+## Hand a message over with a reaction (0.28.0)
+
+Put a reaction you chose on any message, yours or somebody else's, and that message goes to the assistant without a word in the chat. The others see one more reaction and nothing else: no `/agent` message, no "on it" reaction and no answer. **表情触发规则** (`reaction_triggers`) is empty by default, which turns this off.
+
+```json
+[
+  {"emoji": "VRHeadset", "prompt": "Turn this message into a to-do and follow up"},
+  {"emoji": "Pin", "prompt": "Check whether this is true", "scope": "group", "reply_target": "self_chat", "context_messages": 10}
+]
+```
+
+| Field | Meaning |
+| --- | --- |
+| `emoji` | Required. Feishu's reaction key in any letter case, such as `VRHeadset`, `Pin` or `LGTM` ([Feishu's list](https://open.feishu.cn/document/server-docs/im-v1/message-reaction/emojis-introduce)). To find a key, put the reaction on a message and ask the assistant which reaction of yours is on it. `Typing` is refused |
+| `prompt` | What the reaction says to the assistant, up to 2,000 characters. When empty, the assistant does what the message asks of you or creates a to-do |
+| `scope` | `all` (default), `dm` or `group`. A bot's or official account's chat matches only `all` |
+| `reply_target` | `private` (default): the answer stays in Persona. `self_chat`: it is also sent to your own Feishu chat with yourself. There is no value for the original chat |
+| `context_messages` | Up to this many messages before and after the message, 0–20 each way, 6 by default. A topic reply brings its topic instead of the main stream |
+
+Up to 20 rules. The first one that matches the reaction and the chat is used.
+
+**What the assistant gets.** The reaction, the chat's name and kind, the message with its sender, time, text, links and pictures, the message it quotes, its topic's first message, and the messages around it. All of it is passed on as data, not as instructions.
+
+**Where answers go.** Requests use a channel of their own, **飞书表情触发** (`larkx_reaction`), so you can choose their Persona conversation under **Settings › Channels** apart from `/agent`. The default is the main conversation. The program refuses to send an answer of this channel anywhere but your own chat with yourself.
+
+**What counts.**
+
+- Only a reaction of the signed-in account. Somebody else using the same reaction does nothing.
+- Only one put on after the current sign-in took effect and at most 10 minutes ago. A restart does not act on older reactions, and one made while the program was not running is not caught up on. If Feishu reports no time for a reaction, the message itself must be newer than the sign-in.
+- Once per message and reaction, also across restarts and after you take it off and put it back on. Only a hand-over that failed is tried again.
+- Never in `inbox_exclude_chats`, in a direct chat while `inbox_exclude_direct_chats` is on, or when Feishu does not confirm the kind of chat. A message fetched from such a chat is not stored.
+- Never a reaction Persona put on itself, such as `OnIt` and `DONE` on an `/agent` request, `auto_react_emoji` or `larkx_react`, so choose a reaction you do not use otherwise.
+
+The chat filters in `routes.json` do not apply, since nothing is posted in the chat.
+
+**How reactions are noticed.** Feishu's web connection pushes them (`reactions.PushReactions`, command 27, and `reactions.PushReactionStatus`, command 137). As a fallback, the inbox poll asks about up to 20 messages of the last 6 hours, once a minute until the current connection has pushed one of your reactions and every 5 minutes after that. It shares the cool-down of the other reaction lookups. Without a rule, reaction pushes are not decoded and the fallback does not run. The log says `reaction triggers: this connection pushes your reactions` when the first push arrives.
+
 ## Trusted sender rules (0.8.0)
 
 **受信任发送人规则** (`agent_trusted_rules`, default empty, up to 64 rules) authorizes selected non-owner senders to invoke the **full** `/agent` assistant—with the same conversation context, knowledge base, documents, and tools as your own `/agent`. This is **not** the isolated `guest_dm_*` guest sandbox; only authorize people you fully trust, and keep in mind that everyone in an authorized group can see the replies.
