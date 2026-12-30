@@ -25,6 +25,9 @@ type peer struct {
 	// dr is the disaster-recovery quarantine/self-fence state owned by federation.
 	dr DRBook
 
+	// meshHandlers are the method handlers registered by their feature owners.
+	meshHandlers meshHandlerRegistry
+
 	// decodeCfg normalizes a remote machine cfg through the root's concrete
 	// MachineConfig type so it is never retained as map[string]any.
 	decodeCfg MachineCfgDecoder

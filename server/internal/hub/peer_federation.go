@@ -182,6 +182,7 @@ func (p federationPort) MachineUnrevoke(ctx context.Context, from string, params
 func (h *Hub) peerComponent() *federation.Peer {
 	h.peerFedOnce.Do(func() {
 		h.peerFed = federation.NewPeer(federationPort{h}, &h.tunnel, federation.DecodeMachineCfg[MachineConfig], &h.admin.dr)
+		h.registerArtifactMeshHandlers(h.peerFed)
 	})
 	return h.peerFed
 }
@@ -201,22 +202,6 @@ func (p federationPort) TLSPin() (int, string)            { return p.Hub.tlsPin(
 func (p federationPort) TLSPins() (int, string, string)   { return p.Hub.tlsPins() }
 func (p federationPort) UserLang() i18n.Lang              { return p.Hub.userLang() }
 func (p federationPort) Logf(format string, args ...any)  { p.Hub.logf(format, args...) }
-
-func (p federationPort) MeshHandleArtifactsBus(ctx context.Context, from string, params json.RawMessage) (any, error) {
-	return p.Hub.meshHandleArtifactsBus(ctx, from, params)
-}
-func (p federationPort) MeshHandleArtifactsCardRaise(ctx context.Context, from string, params json.RawMessage) (any, error) {
-	return p.Hub.meshHandleArtifactsCardRaise(ctx, from, params)
-}
-func (p federationPort) MeshHandleArtifactsCardResolve(ctx context.Context, from string, params json.RawMessage) (any, error) {
-	return p.Hub.meshHandleArtifactsCardResolve(ctx, from, params)
-}
-func (p federationPort) MeshHandleArtifactsDraftSettled(ctx context.Context, from string, params json.RawMessage) (any, error) {
-	return p.Hub.meshHandleArtifactsDraftSettled(ctx, from, params)
-}
-func (p federationPort) MeshHandleArtifactsStateSettled(ctx context.Context, from string, params json.RawMessage) (any, error) {
-	return p.Hub.meshHandleArtifactsStateSettled(ctx, from, params)
-}
 
 func (p federationPort) SetupPeerHTTP(l *federation.Link) { p.Hub.setupPeerHTTP(l) }
 

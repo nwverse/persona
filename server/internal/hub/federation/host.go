@@ -123,12 +123,6 @@ type Host interface {
 	MachineRevoke(ctx context.Context, from string, params json.RawMessage) (any, error)
 	MachineUnrevoke(ctx context.Context, from string, params json.RawMessage) (any, error)
 
-	MeshHandleArtifactsBus(ctx context.Context, from string, params json.RawMessage) (any, error)
-	MeshHandleArtifactsCardRaise(ctx context.Context, from string, params json.RawMessage) (any, error)
-	MeshHandleArtifactsCardResolve(ctx context.Context, from string, params json.RawMessage) (any, error)
-	MeshHandleArtifactsDraftSettled(ctx context.Context, from string, params json.RawMessage) (any, error)
-	MeshHandleArtifactsStateSettled(ctx context.Context, from string, params json.RawMessage) (any, error)
-
 	// AdmitFallback authenticates a request this member may answer in the center's stead and returns the
 	// admitted request, whether the credential was local and whether it was signed. A nil request means the
 	// fallback replay already answered.
