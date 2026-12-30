@@ -9,7 +9,6 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/testkit"
 	"github.com/nwverse/persona/server/internal/testkit/fakeexe"
-	"github.com/nwverse/persona/server/internal/transcript"
 	"io"
 	"log"
 	"os"
@@ -228,7 +227,7 @@ func controlTranscript(t *testing.T, f *cliFixture, id string) {
 		t.Fatal(err)
 	}
 	f.n.mu.Lock()
-	f.n.paths[id] = path
+	f.n.localTranscripts.Paths().SetNow(id, path)
 	f.n.mu.Unlock()
 }
 
@@ -521,11 +520,11 @@ func queueTestProcAs(t *testing.T, started func(*procNow), texts ...string) (*No
 	return n, p, f
 }
 
-// writeQueued writes text as assistantSend does and has claude queue it, through its stdout.
+// writeQueued writes text as admitAssistant does and has claude queue it, through its stdout.
 func writeQueued(t *testing.T, n *Node, p *nodeassistant.Process, f *fakeClaudeIn, text string) {
 	t.Helper()
 	in := agentexec.ProcessInput{Text: text, Content: contentOf([]map[string]any{{"type": "text", "text": "<snapshot>"}, {"type": "text", "text": text}})}
-	if err := p.WriteInput(in); err != nil {
+	if err := tellClaude(p, in); err != nil {
 		t.Fatal(err)
 	}
 	lines := f.userLines()
@@ -576,7 +575,7 @@ func reapTestProc(id string, idleFor time.Duration, started ...func(*procNow)) (
 // holdsInput has Claude Code hold a message written to p: one it said it queued, or one it has said nothing of yet.
 func holdsInput(t *testing.T, p *nodeassistant.Process, queued bool, in agentexec.ProcessInput) (id string) {
 	t.Helper()
-	if err := p.WriteInput(in); err != nil {
+	if err := tellClaude(p, in); err != nil {
 		t.Fatal(err)
 	}
 	held := unanswered(p)
@@ -739,7 +738,7 @@ func writeRefusalTranscript(t *testing.T, n *Node, id string, lines ...string) s
 	if err := os.WriteFile(path, []byte(strings.Join(lines, "\n")+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	n.paths[id] = path
+	n.localTranscripts.Paths().SetNow(id, path)
 	return path
 }
 
@@ -823,9 +822,7 @@ const testToneCard = "<tone-card name=\"Short\">\nKey points first, no greetings
 
 func assistantNode(t *testing.T) *Node {
 	t.Helper()
-	return &Node{home: t.TempDir(), paths: map[string]string{}, files: map[string]*transcript.File{},
-		panes: boundPanes(nil), state: &stateFile{Sessions: map[string]sessionState{}}, logger: log.New(io.Discard, "", 0),
-		metas: map[string]quickMeta{}, bgScans: map[string]*bgScan{}} // a model recovery reads the transcript's meta (#10277)
+	return &Node{home: t.TempDir(), panes: boundPanes(nil), state: &stateFile{Sessions: map[string]sessionState{}}, logger: log.New(io.Discard, "", 0)} // a model recovery reads the transcript's meta (#10277)
 }
 
 // tasksHub stands in for the hub's copy of the session state: what a node writes (state.put) is what the next
@@ -906,7 +903,7 @@ func scopedTestNode(t *testing.T) *Node {
 	n, home := testNode(t)
 	n.dir = filepath.Join(home, "work-node")
 	n.logger = log.New(io.Discard, "", 0)
-	n.metas, n.bgScans = map[string]quickMeta{}, map[string]*bgScan{}
+	n.transcriptMetaCache.ClearMetaAndScans()
 	scope := filepath.Join(n.dir, "assistant-m-work")
 	claude, codex := filepath.Join(n.dir, "claude"), filepath.Join(n.dir, "codex")
 	for _, p := range []string{scope, claude, codex} {

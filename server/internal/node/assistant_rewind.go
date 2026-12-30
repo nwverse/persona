@@ -343,10 +343,9 @@ func (n *Node) prepareClaudePendingRewind(ctx context.Context, id string, p *nod
 				}
 			}
 			n.mu.Lock()
-			delete(n.paths, id)
-			delete(n.pathsAt, id)
-			delete(n.metas, origPath)
-			delete(n.files, id)
+			n.localTranscripts.Paths().Delete(id)
+			n.transcriptMetaCache.Metas().Delete(origPath)
+			n.localTranscripts.Files().Delete(id)
 			n.mu.Unlock()
 			forgetOfflineScan()
 		}
@@ -362,9 +361,8 @@ func (n *Node) restorePendingRewindReset(id, origPath, backupPath string) {
 	}
 	if err := os.Rename(backupPath, origPath); err == nil {
 		n.mu.Lock()
-		delete(n.paths, id)
-		delete(n.pathsAt, id)
-		delete(n.files, id)
+		n.localTranscripts.Paths().Delete(id)
+		n.localTranscripts.Files().Delete(id)
 		n.mu.Unlock()
 	}
 }
@@ -383,11 +381,11 @@ func (n *Node) applyPersistedRewind(id string, f *transcript.File) {
 	if st.restoreRewound(f) {
 		path := f.Where()
 		n.mu.Lock()
-		m := n.metas[path]
+		m := n.transcriptMetaCache.Metas().Value(path)
 		m.rewound = f.RewoundLines()
 		m.mtime = time.Time{}
 		m.readAt = time.Time{}
-		n.metas[path] = m
+		n.transcriptMetaCache.Metas().Put(path, m)
 		n.mu.Unlock()
 	}
 }
@@ -427,7 +425,7 @@ func (n *Node) claudeAssistantRewindSupported(id, cwd string, st sessionState, p
 	if version == "" {
 		if path := n.transcriptPathIn(id, pass); path != "" {
 			n.mu.Lock()
-			version = n.metas[path].version
+			version = n.transcriptMetaCache.Metas().Value(path).version
 			n.mu.Unlock()
 		}
 	}
@@ -577,9 +575,7 @@ func (n *Node) stopForRewind(ctx context.Context, id string, p *nodeassistant.Pr
 	n.seat().Forget(current, false)
 	if left := stopAndWait([]*nodeassistant.Process{p}); left > 0 {
 		n.mu.Lock()
-		if !n.processes.Has(id) {
-			n.processes.Register(id, "", p)
-		}
+		n.processes.StaysAfterRewind(id, p)
 		n.mu.Unlock()
 		waiting = slices.DeleteFunc(waiting, func(w agentexec.ProcessInput) bool { return !w.Back })
 		n.state.holdInputs(id, heldInputs(waiting))
@@ -600,7 +596,7 @@ func heldInputs(back []agentexec.ProcessInput) (held []assistantwire.RewindHeld)
 }
 
 // sendHeld gives conversation id the messages a rewind took back, in order: the first starts it again from the rewind point, the
-// others wait in Claude Code's queue as before. Every send comes through here first (assistantSend), so a newer message waits for
+// others wait in Claude Code's queue as before. Every send comes through here first (admitAssistant), so a newer message waits for
 // them. It ends with n's connection, whatever ctx is. While any is left to send it says so, and tries them again by itself.
 func (n *Node) sendHeld(ctx context.Context, id string) error {
 	if st, _ := n.state.get(id); len(st.RewindHeld) == 0 || sessionassistant.HeldID(ctx) != "" {
@@ -619,7 +615,7 @@ func (n *Node) sendHeld(ctx context.Context, id string) error {
 		if m.Supervision {
 			ctx = sessionassistant.WithSupervision(ctx)
 		}
-		_, err = n.assistantSend(withSkillOwner(ctx, m.SkillOwner), id, "", launcher, m.Text, m.Images, "", "", execution)
+		_, err = n.admitAssistant(withSkillOwner(ctx, m.SkillOwner), assistantMessage{id: id, launcher: launcher, text: m.Text, images: m.Images}, execution)
 		return err
 	})
 }

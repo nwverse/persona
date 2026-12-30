@@ -65,7 +65,7 @@ func (n *Node) assistantCompact(ctx context.Context, id string, onlyRunning bool
 		defer finish()
 	}
 	defer n.assistantExec().Life().Take(id)() // not while a send or a restore has this conversation's process (model_restore.go)
-	// As in assistantSend, a start after pruning the only, refused turn counts as starting only while it can still come up.
+	// As in admitAssistant, a start after pruning the only, refused turn counts as starting only while it can still come up.
 	drop := func() {}
 	defer func() {
 		if compactErr != nil {
@@ -198,7 +198,7 @@ func (n *Node) assistantCompact(ctx context.Context, id string, onlyRunning bool
 			execution.Origin, execution.OriginKnown = current.Origin, true
 		}
 		if !isGuest && !execution.Visitor && !execution.OriginKnown {
-			// Cold compaction spawns directly rather than passing through assistantSend. Apply the same fail-closed
+			// Cold compaction spawns directly rather than passing through admitAssistant. Apply the same fail-closed
 			// boundary: a successful empty model answer and an older hub are not ordinary-origin attestations.
 			return errAssistantOriginUnknown
 		}
@@ -446,7 +446,7 @@ func (n *Node) compactionEnded(id, failure string) {
 
 // sweepCompactions forwards the orphaned/lost-compaction sweep core.
 func (n *Node) sweepCompactions() {
-	nodeassistant.W122CompactSweepCompactions(w122CompactDeps{n: n})
+	nodeassistant.W122CompactSweepCompactions(w122CompactDeps{n: n}, n.state.compactingIDs)
 }
 
 // claudeCompactionCanceled is the local command source emitted in stream-json by Claude Code 2.1.326 and 2.1.329.
@@ -547,9 +547,6 @@ func (d w122CompactDeps) RuntimeForItems(ctx context.Context, id string) (nodeas
 		return nil, nil
 	}
 	return w122CompactRuntimeConn{h: h}, nil
-}
-func (d w122CompactDeps) RunningCompactionIDs() []string {
-	return d.n.state.compactingIDs()
 }
 func (d w122CompactDeps) RunningCompactionStart(id string) (time.Time, bool) {
 	st, ok := d.n.state.get(id)

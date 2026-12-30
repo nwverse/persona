@@ -78,15 +78,15 @@ func (h *supervisionPolicyHost) SupervisionRoleOf(ctx context.Context, id string
 	return h.s.supervisionRoleOf(ctx, id)
 }
 
-func (h *supervisionPolicyHost) SideEligible(ctx context.Context, _ string, id string) (bool, error) {
+func (h *supervisionPolicyHost) SideFacts(ctx context.Context, _ string, id string) (bool, bool, error) {
 	s := h.s
 	if err := s.ensureTodosLoaded(ctx); err != nil {
-		return false, err
+		return false, false, err
 	}
 	if s.todos.hasOpenSupervised(id) {
-		return true, nil
+		return true, false, nil
 	}
-	return s.hasActiveConversationNotes(ctx, id), nil
+	return false, s.hasActiveConversationNotes(ctx, id), nil
 }
 
 func (h *supervisionPolicyHost) SameMachine(a, b string) bool { return h.s.sameMachine(a, b) }
@@ -121,7 +121,7 @@ func (h *supervisionPolicyHost) AgentCallTarget(ctx context.Context, cm, cs, m, 
 	if err != nil {
 		return supervisionpolicy.AgentCallTarget{}, false, nil
 	}
-	t, open := h.s.openTodoOfAgent(am.ID, c.SessionID)
+	t, open := h.s.todos.activeTodo([2]string{am.ID, c.SessionID})
 	if !open {
 		t, open = h.s.closedTodoOfAgent(am.ID, c.SessionID) // its bool means "found"; Open below reads the ledger
 	}

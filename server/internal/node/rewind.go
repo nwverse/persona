@@ -307,13 +307,13 @@ func (n *Node) forgetRewoundAt(id string, o rewindOpts, targetUUID string) {
 // caller holds the session's push lock.
 func (n *Node) applyRewound(id string, f *transcript.File, span transcript.Span) {
 	n.mu.Lock()
-	_, watched := n.watches[id]
+	_, watched := n.watchBook.Active(id)
 	// The session list's quick read is told too, and reads the file again at once: its last words, and an API error
 	// in them, may be the rewound turn's.
 	path := f.Where()
-	m := n.metas[path]
+	m := n.transcriptMetaCache.Metas().Value(path)
 	m.rewound, m.mtime, m.readAt = f.RewoundLines(), time.Time{}, time.Time{}
-	n.metas[path] = m
+	n.transcriptMetaCache.Metas().Put(path, m)
 	n.mu.Unlock()
 	if watched {
 		n.pushItems(id, nil, span)

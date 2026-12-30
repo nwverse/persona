@@ -160,7 +160,7 @@ func (s *Service) inboxTriage() InboxTriage {
 	for id, f := range mailErrs {
 		code := inboxcontext.KnownReadError(f.ReadError)
 		out.Sources = append(out.Sources, InboxTriageSource{Source: "mail:" + id, Name: f.Email, State: "ok", ReadError: code,
-			ReadReason: i18n.T(l, "assistant-inbox_admit.read_"+code)})
+			ReadReason: i18n.T(l, inboxcontext.MailReadReasonKey(code))})
 	}
 	sort.Slice(out.Sources, func(i, j int) bool { return out.Sources[i].Source < out.Sources[j].Source })
 	return out

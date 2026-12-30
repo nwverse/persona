@@ -726,8 +726,8 @@ func (h *Hub) formatHTTPItems(r *http.Request, rows []proto.Item) []proto.Item {
 	return transcripttext.ClientItems(lang, h.requestDraws(r), transcripttext.Items(lang, h.toldTo(r).Items(h.withInjected(rows))))
 }
 
-// markSettledReplyPlaceholders asks the owning manager's existing feed for the recovery notice. The manager remains
-// the source of the recovery state; the hub only changes the client projection after recovery has settled.
+// markSettledReplyPlaceholders asks the owning manager's feed for the recovery notice while no kept answer holds
+// (transcripttext.Notices). The manager stays the source of recovery; the hub only changes the client projection.
 func (h *Hub) markSettledReplyPlaceholders(ctx context.Context, m *Machine, sid string, rows []proto.Item) []proto.Item {
 	if m == nil || sid == "" || len(rows) == 0 {
 		return rows
@@ -736,11 +736,9 @@ func (h *Hub) markSettledReplyPlaceholders(ctx context.Context, m *Machine, sid 
 	if !listed || !m.isAssistant(row) {
 		return rows
 	}
-	owner := h.sessionOwner(m.cfg.ID, sid)
-	call := transcripttext.Caller(h.managerCaller(owner))
 	callCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
-	return transcripttext.MarkPage(callCtx, m.cfg.ID, sid, rows, m.call, call)
+	return h.assistant.replyNotices.MarkPage(callCtx, m.cfg.ID, sid, rows, m.call, transcripttext.Caller(h.managerCaller(h.sessionOwner(m.cfg.ID, sid))))
 }
 
 // refreshSettledReplyProjection publishes only the changed item after the manager's missing-reply notice settles a
@@ -2146,7 +2144,7 @@ func (h *Hub) toSubscribersWith(machineID, sessionID, feature string, v any) {
 	defer h.mu.Unlock()
 	// The node remembers a delta before publishing it. A disconnect may have
 	// cleared that text even before this publisher obtained the session lock.
-	if d, ok := v.(deltaPush); ok && h.deltas != nil && d.Text != h.deltas[key] {
+	if d, ok := v.(deltaPush); ok && h.deltas != nil && (d.Text != h.deltas[key] || d.ItemID != h.deltaItems[key]) {
 		return
 	}
 	for _, to := range targets {
@@ -2216,6 +2214,7 @@ func (h *Hub) toSubscribersLocked(machineID, sessionID, feature string, v any) {
 // Sorted fields preserve legacy frame bytes without map allocation.
 type (
 	deltaPush struct {
+		ItemID    string `json:"item_id,omitempty"`
 		MachineID string `json:"machine_id"`
 		SessionID string `json:"session_id"`
 		Text      string `json:"text"`

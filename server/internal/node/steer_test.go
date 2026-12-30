@@ -261,7 +261,7 @@ func TestSteerClaudeAgent(t *testing.T) {
 	}
 	t.Run("outside", func(t *testing.T) {
 		env := newOwnerTmuxTestNode(t, "busy", empty, empty, false, false)
-		if !env.n.canSteerClaude(sidA) {
+		if !canSteerClaude(env.n, sidA) {
 			t.Fatal("expected an open turn with a reply before the screen check")
 		}
 		env.pane.unconfirmed = "new unanswered prompt" // arrives while checking the screen
@@ -306,7 +306,7 @@ func TestSteerAssistantCodex(t *testing.T) {
 			if choice, ok := tc.choice.(bool); ok {
 				ctx = sessionassistant.WithInterject(ctx, choice)
 			}
-			err := n.deliverCodex(ctx, c, "", "next", nil)
+			err := askCodex(ctx, n, c, "", "next", nil)
 			if (err != nil) != tc.rejected || (tc.rejected && !maybeDelivered(err)) {
 				t.Fatalf("delivery error = %v", err)
 			}

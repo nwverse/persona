@@ -3,6 +3,8 @@
 package node
 
 import (
+	"github.com/nwverse/persona/server/internal/node/transcriptindex"
+
 	"bytes"
 	"context"
 	"encoding/json"
@@ -55,7 +57,7 @@ func TestTUIQueuedOwnerMessagesSurviveReplacement(t *testing.T) {
 		resetTUICooldown(t)
 		fakeTUIBridge(t, n)
 		origin, _ := params["origin"].(string)
-		id, err := n.assistantSend(t.Context(), "", t.TempDir(), "claude", "hello", nil, "", "", modelExecution{Interactive: true, Origin: origin,
+		id, err := n.admitAssistant(t.Context(), assistantMessage{cwd: t.TempDir(), launcher: "claude", text: "hello"}, modelExecution{Interactive: true, Origin: origin,
 			OriginKnown: true, Strict: origin == "task", SupervisionInstructions: policy, SupervisionRole: assistantwire.SupervisionRole(role)})
 		if err != nil {
 			t.Fatal(err)
@@ -112,7 +114,7 @@ func TestTUIOwnerInputsAcrossStopExitAndFallback(t *testing.T) {
 		in := &struct{ io.WriteCloser }{} // the session gives every message a sink of its own
 		p := testProc(agentexec.ProcessStart{ID: sidA, Agent: "claude", Stdin: in, InputJournal: n.tuiInputPath(sidA)})
 		s.CheckNodeWrites(&in.WriteCloser, func(id string, content ...map[string]any) error {
-			return p.WriteInput(agentexec.ProcessInput{RecoverID: wireids.ClientMsgID(id), Content: contentOf(content)})
+			return tellClaude(p, agentexec.ProcessInput{RecoverID: wireids.ClientMsgID(id), Content: contentOf(content)})
 		}, func() { _ = interruptAssistantEntry(n, sidA) }, submit)
 	})
 }
@@ -159,7 +161,7 @@ func TestInteractiveStartGoesThroughTheBridgeAndItsFallbackIsVisible(t *testing.
 	n := codexTestNode(t)
 	withFakeHub(t, n)
 	specFile := fakeTUIBridge(t, n)
-	id, err := n.assistantSend(context.Background(), "", t.TempDir(), "claude", "hello", nil, "", "", modelExecution{Interactive: true})
+	id, err := n.admitAssistant(context.Background(), assistantMessage{cwd: t.TempDir(), launcher: "claude", text: "hello"}, modelExecution{Interactive: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -202,7 +204,7 @@ func TestPrintModeStartNeverRunsTheBridge(t *testing.T) {
 	n := codexTestNode(t)
 	withFakeHub(t, n)
 	specFile := fakeTUIBridge(t, n)
-	id, err := n.assistantSend(context.Background(), "", t.TempDir(), "claude", "hello", nil, "", "")
+	id, err := n.admitAssistant(context.Background(), assistantMessage{cwd: t.TempDir(), launcher: "claude", text: "hello"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -222,17 +224,7 @@ func TestBridgeFallsBackToPrintModeVisibly(t *testing.T) {
 }
 
 func testBridgePrintFallback(t *testing.T, unavailableJournal bool) {
-	dir := t.TempDir()
-	printer := filepath.Join(dir, "print")
-	// claude -p stand-in: echoes each line back and exits 7 when stdin ends
-	if err := os.WriteFile(printer, []byte("#!/bin/sh\nwhile IFS= read -r l; do printf 'got %s\\n' \"$l\"; done\nexit 7\n"), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("PATH", dir) // no tmux
-	var journal string
-	if unavailableJournal {
-		journal = filepath.Join(printer, "inputs.json") // The parent is a file.
-	}
+	dir, printer, journal := tuisubmittest.PrintCommand(t, unavailableJournal)
 	spec, _ := json.Marshal(tuiSpec{Session: "s1", Cwd: dir, TUI: []string{"claude"}, Print: []string{printer}, InputJournal: journal})
 	tuisubmittest.CheckPrintFallback(t, unavailableJournal, tuiFallbackSubtype, spec, AssistantTUI)
 }
@@ -271,8 +263,11 @@ func TestInteractiveQueueWithdrawsOneMessageByID(t *testing.T) {
 			Read: func(printed io.Reader) { n.readAssistant(p, printed) },
 			Row:  func() proto.Session { return n.assistantSessionsIn(nil)[0] },
 			Write: func(id, text string, midTurn bool, images ...proto.Image) error {
-				n.echoes.recs = map[string][]*echoRecord{p.ID(): append(n.echoes.recs[p.ID()], &echoRecord{ClientMsgID: id})}
-				return p.WriteInput(agentexec.ProcessInput{Text: text, RecoverID: wireids.ClientMsgID(id), MidTurn: midTurn, Images: images, Content: contentOf([]map[string]any{{"type": "text", "text": text}})})
+				n.echoes.AppendRecordForTest(p.ID(), &transcriptindex.EchoRecord{ClientMsgID: id})
+				if !midTurn {
+					p.ReleaseTurn() // so this message starts one
+				}
+				return tellClaude(p, agentexec.ProcessInput{Text: text, RecoverID: wireids.ClientMsgID(id), Images: images, Content: contentOf([]map[string]any{{"type": "text", "text": text}})})
 			},
 			Call: func(method string, params map[string]any) (proto.QueueEdit, string, error) {
 				params["session_id"] = p.ID()
@@ -293,16 +288,11 @@ func TestInteractiveQueueWithdrawsOneMessageByID(t *testing.T) {
 
 // Control requests during startup are answered by the bridge; only queued messages reach the print-mode fallback.
 func TestFallbackForwardsOnlyMessages(t *testing.T) {
-	dir := t.TempDir()
-	printer := filepath.Join(dir, "print")
-	if err := os.WriteFile(printer, []byte("#!/bin/sh\nwhile IFS= read -r l; do printf 'got %s\\n' \"$l\"; done\nexit 7\n"), 0o700); err != nil {
-		t.Fatal(err)
-	}
+	dir, printer, _ := tuisubmittest.PrintCommand(t, false)
 	// This tmux -D exits after 1s and other commands fail at once; slower failures made retries race the 10s wait.
 	if err := os.WriteFile(filepath.Join(dir, "tmux"), []byte("#!/bin/sh\n[ \"$1\" = -D ] && /bin/sleep 1\nexit 1\n"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("PATH", dir)
 	spec, _ := json.Marshal(tuiSpec{Session: "s1", Cwd: dir, TUI: []string{"claude"}, Print: []string{printer}})
 	control := `{"type":"control_request","request_id":"r1","request":{"subtype":"set_permission_mode","mode":"acceptEdits"}}`
 	message := `{"type":"user","message":{"content":[{"type":"text","text":"hi"}]}}`
@@ -327,7 +317,7 @@ func TestCompactingAStoppedConversationKeepsInteractive(t *testing.T) {
 	n := codexTestNode(t)
 	fh := withFakeHub(t, n)
 	cwd := t.TempDir()
-	id, err := n.assistantSend(context.Background(), "", cwd, "claude", "hello", nil, "", "")
+	id, err := n.admitAssistant(context.Background(), assistantMessage{cwd: cwd, launcher: "claude", text: "hello"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -340,7 +330,7 @@ func TestCompactingAStoppedConversationKeepsInteractive(t *testing.T) {
 	if err := os.WriteFile(transcript, []byte(`{"type":"user","message":{"role":"user","content":"hello"}}`+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	n.setPath(id, transcript)
+	n.localTranscripts.Paths().SetNow(id, transcript)
 	n.stopAssistant(id)
 	specFile := fakeTUIBridge(t, n)
 	fh.mu.Lock()
@@ -374,7 +364,7 @@ func TestFallbackThatDiesIsAFailedStart(t *testing.T) {
 		t.Fatal(err)
 	}
 	n.bin = bin
-	if id, err := n.assistantSend(context.Background(), "", t.TempDir(), "claude", "hello", nil, "", "", modelExecution{Interactive: true}); err == nil {
+	if id, err := n.admitAssistant(context.Background(), assistantMessage{cwd: t.TempDir(), launcher: "claude", text: "hello"}, modelExecution{Interactive: true}); err == nil {
 		n.stopAssistant(id)
 		t.Fatal("a fallback that exited at once was taken as a start")
 	} else if !strings.Contains(err.Error(), "the launcher refused to start") {
@@ -447,13 +437,13 @@ func TestAMessageWithNoModelPickKeepsInteractive(t *testing.T) {
 	n := codexTestNode(t)
 	withFakeHub(t, n)
 	cwd := t.TempDir()
-	id, err := n.assistantSend(context.Background(), "", cwd, "claude", "hello", nil, "", "")
+	id, err := n.admitAssistant(context.Background(), assistantMessage{cwd: cwd, launcher: "claude", text: "hello"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	n.stopAssistant(id)
 	specFile := fakeTUIBridge(t, n)
-	if _, err := n.assistantSend(context.Background(), id, cwd, "", "a supervision message", nil, "", "", modelExecution{Interactive: true}); err != nil {
+	if _, err := n.admitAssistant(context.Background(), assistantMessage{id: id, cwd: cwd, text: "a supervision message"}, modelExecution{Interactive: true}); err != nil {
 		t.Fatal(err)
 	}
 	defer n.stopAssistant(id)
@@ -595,7 +585,7 @@ func checkStopBeforeWrite(t *testing.T, cooldown bool) {
 	n := codexTestNode(t)
 	withFakeHub(t, n)
 	fakeTUIBridge(t, n)
-	id, err := n.assistantSend(t.Context(), "", t.TempDir(), "claude", "hello", nil, "", "", modelExecution{Interactive: true, OriginKnown: true})
+	id, err := n.admitAssistant(t.Context(), assistantMessage{cwd: t.TempDir(), launcher: "claude", text: "hello"}, modelExecution{Interactive: true, OriginKnown: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -633,6 +623,21 @@ func checkStopBeforeWrite(t *testing.T, cooldown bool) {
 			return os.ErrProcessDone
 		}
 		held := unanswered(p)
-		return (testProc(agentexec.ProcessStart{InputJournal: n.tuiInputPath(id), Stdin: w})).WriteInput(held[len(held)-1])
+		return tellClaude(testProc(agentexec.ProcessStart{InputJournal: n.tuiInputPath(id), Stdin: w}), held[len(held)-1])
 	})
+}
+
+func TestRunnerInputLaunchHandover(t *testing.T) {
+	tuisubmittest.CheckRunnerInput(t, func(s agentexec.ProcessStart) *nodeassistant.Process {
+		p := testProc(s)
+		p.WatchedOn(&nodeassistant.Runner{}, nil, false)
+		raw, err := json.Marshal(recordOf(p, 0))
+		var rec runnerRecord
+		if err != nil || json.Unmarshal(raw, &rec) != nil {
+			t.Fatalf("runner record: %s, %v", raw, err)
+		}
+		start := rec.start("claude", false, nil, s.Stdin, "")
+		start.TUI = rec.TUI
+		return testProc(start)
+	}, func(p *nodeassistant.Process, in agentexec.ProcessInput) error { return tellClaude(p, in) })
 }
