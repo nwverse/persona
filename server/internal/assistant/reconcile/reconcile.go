@@ -422,7 +422,7 @@ func ListProposals(ctx context.Context, store Store, todoID string) ([]Proposal,
 	if err != nil {
 		return nil, err
 	}
-	byID := make(map[wireids.ReconcileProposalID]Proposal, len(proposedRows))
+	byID := make(map[assistantwire.ReconcileProposalID]Proposal, len(proposedRows))
 	for i := range proposedRows {
 		p, err := proposalFromRow(&proposedRows[i])
 		if err != nil {
