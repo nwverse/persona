@@ -210,9 +210,27 @@ function persistHubDirectory(): void {
   void store().update({ recentHubs, hubLabels: Object.fromEntries(hubLabels) });
 }
 
+function routeMemberAddresses(route: SavedHubRoute | undefined): readonly string[] {
+  if (!route) return [];
+  const members = new Set<string>();
+  for (const candidate of [...(route.alt ?? []), ...(route.via ?? [])]) {
+    const value = candidate.trim();
+    if (value && value !== route.primary) members.add(value);
+  }
+  return [...members];
+}
+
+function routeMatchesAddress(route: SavedHubRoute | undefined, address: string): boolean {
+  return Boolean(route && (route.primary === address || routeMemberAddresses(route).includes(address)));
+}
+
+function findSavedHubRoute(address: string): SavedHubRoute | undefined {
+  return hubRoutes[address] ?? Object.values(hubRoutes).find(route => routeMatchesAddress(route, address));
+}
+
 function retainedHub(address: string): KeptHub | undefined {
   return hubViews.get(address) ?? hubViews.views.find(kept =>
-    kept.owner.url.href === address || kept.route?.alt?.includes(address));
+    kept.owner.url.href === address || routeMatchesAddress(kept.route, address));
 }
 
 function syncKnownHubs(entries: readonly HubHandoffEntry[]): void {
@@ -223,7 +241,7 @@ function syncKnownHubs(entries: readonly HubHandoffEntry[]): void {
     limit: hubViews.limit,
     replacedInSetup,
     activeKey: hubViews.active?.key,
-    resolvePrimary: address => retainedHub(address)?.key ?? Object.values(hubRoutes).find(route => route.alt?.includes(address))?.primary,
+    resolvePrimary: address => retainedHub(address)?.key ?? findSavedHubRoute(address)?.primary,
     isRetained: address => Boolean(retainedHub(address)),
     onRemoved: address => {
       const kept = retainedHub(address);
@@ -455,7 +473,7 @@ const hubSwitcher = new HubSwitcher({
   resolve: async target => {
     const cached = retainedHub(target.url.href);
     if (cached?.usable()) return { hub: cached.owner, route: cached.route };
-    const targetRoute = hubRoutes[target.url.href] ?? Object.values(hubRoutes).find(route => route.alt?.includes(target.url.href));
+    const targetRoute = findSavedHubRoute(target.url.href);
     const next = targetRoute ? await pickSavedRoute(targetRoute) ?? target : target;
     return { hub: next, route: targetRoute };
   },
@@ -535,7 +553,13 @@ async function rerouteTo(target: HubAddress, signal: AbortSignal, reason: "laten
     if (reason === "latency") {
       const owner = mainWindow;
       if (owner !== hubViews.active?.window) return false;
-      if (!await confirmRouteSession(target, signal, applySessionPin).catch(() => false)) return false;
+      if (!await confirmRouteSession(target, signal, applySessionPin, {
+        hasLiveSession: session => sessionOwners.has(session),
+        trackProbe: contents => {
+          probeContents.add(contents);
+          return () => { probeContents.delete(contents); };
+        },
+      }).catch(() => false)) return false;
       if (signal.aborted || quitting || hubRoute !== route || mainWindow !== owner || hubViews.active?.window !== owner || owner.isDestroyed() ||
           !owner.isVisible() || screenLocked || Boolean(hubViews.active && multiHub.hubBusy(hubViews.active.key)) || (setupWindow && !setupWindow.isDestroyed()) ||
           routeNetwork() !== network) return false;
@@ -634,6 +658,7 @@ function navigateFromDeepLink(raw: string): void {
 }
 
 const previewContents = new WeakSet<WebContents>();
+const probeContents = new WeakSet<WebContents>();
 
 /** The Assistant view can delegate new-window links to its two auxiliary windows. */
 function secureHubWindow(window: BrowserWindow, openAdmin?: (url: string) => void, owner: HubAddress | undefined = hub, openPreview?: (url: string) => void): void {
@@ -647,10 +672,13 @@ function secureHubWindow(window: BrowserWindow, openAdmin?: (url: string) => voi
   });
   secureHubNavigation(contents, owner, targets);
   contents.session.setPermissionRequestHandler((sender, permission, callback, details) => {
+    if (probeContents.has(sender)) { callback(false); return; }
     callback(!previewContents.has(sender) && allowHubPermission(owner, permission, details.isMainFrame, details.requestingUrl));
   });
-  contents.session.setPermissionCheckHandler((sender, permission, _origin, details) =>
-    !(sender && previewContents.has(sender)) && allowHubPermission(owner, permission, details.isMainFrame, details.requestingUrl));
+  contents.session.setPermissionCheckHandler((sender, permission, _origin, details) => {
+    if (sender && probeContents.has(sender)) return false;
+    return !(sender && previewContents.has(sender)) && allowHubPermission(owner, permission, details.isMainFrame, details.requestingUrl);
+  });
   // Sharing the screen (display-capture.ts, #21411): the hub's own top document, inside a click, gets the primary
   // screen (with the system's sound on Windows); macOS 15+ asks with the system's picker instead.
   contents.session.setDisplayMediaRequestHandler((request, callback) => {
@@ -980,11 +1008,11 @@ async function prewarmRecentHubs(): Promise<void> {
       if (quitting || switchingHub || hubViews.views.length >= hubViews.limit) break;
       const primary = parseHubAddress(key);
       if (retainedHub(primary.url.href) || !recentHubs.includes(key)) continue;
-      const route = hubRoutes[primary.url.href];
+      const route = findSavedHubRoute(primary.url.href);
       const signal = AbortSignal.timeout(10_000);
       try {
         const owner = route ? await pickSavedRoute(route, signal) ?? primary : primary;
-        if (signal.aborted || quitting || switchingHub || retainedHub(owner.url.href) || !recentHubs.includes(key)) continue;
+        if (signal.aborted || quitting || switchingHub || retainedHub(owner.url.href) || (route && retainedHub(route.primary)) || !recentHubs.includes(key)) continue;
         const candidate = await createHubView(owner, route, undefined, true, signal);
         const kept = candidate && keptWindows.get(candidate);
         if (!kept) continue;
@@ -1169,7 +1197,7 @@ async function createHubView(owner: HubAddress, route: SavedHubRoute | undefined
     if (shellOwners.has(kept.key)) multiHub.removeHub(kept.key);
     shellOwners.set(kept.key, kept);
     multiHub.setHubLabel(kept.key, deriveHubLabel(owner, hubLabels, undefined, kept.key));
-    multiHub.setHubAliases(kept.key, [kept.key, kept.owner.url.href, ...(kept.route?.alt ?? [])]);
+    multiHub.setHubAliases(kept.key, [kept.key, kept.owner.url.href, ...routeMemberAddresses(kept.route)]);
     multiHub.setBadge(kept.key, initialBadge);
     multiHub.setIsland(kept.key, initialIsland);
     if (initialRoster) multiHub.setRoster(kept.key, initialRoster);

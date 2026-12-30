@@ -209377,6 +209377,52 @@
       },
       "extractionState": "manual"
     },
+    "Run History & Details": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Run History & Details"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "実行履歴と詳細"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "运行记录与详细信息"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
+    "Run History & More": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Run History & More"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "実行履歴など"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "运行记录及更多"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
     "Run Now": {
       "localizations": {
         "en": {
@@ -352398,29 +352444,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "在紧凑单屏下将顶栏与输入框收起为角落悬浮胶囊，获得全屏阅读视野"
-          }
-        }
-      }
-    },
-    "Context %lld%% used, %lld%% left [Compact Floating]": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Context %1$lld%% used, %2$lld%% left"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "コンテキスト使用率 %1$lld%%、残り %2$lld%%"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "上下文已用 %1$lld%%，剩余 %2$lld%%"
           }
         }
       }

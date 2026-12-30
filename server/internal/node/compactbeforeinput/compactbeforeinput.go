@@ -4,7 +4,7 @@
 // compaction decision and its bounded wait. Antigravity pre-input, idle and manager-triggered
 // compactions share the same account cooldown and recovery probe.
 //
-// The package is deliberately free of node internals: the root node adapts *Node and *assistantProc to Gate, so the
+// The package is deliberately free of node internals: the root node adapts *Node and its assistant process to Gate, so the
 // decision, waiting and retry classification can be tested with fakes and moved without touching the runtime.
 //
 //persona:layer application
@@ -18,7 +18,6 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
-	"github.com/nwverse/persona/server/internal/modelretry/httpstatus"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -28,16 +27,7 @@ const (
 	PollInterval = 25 * time.Millisecond
 	// DeliveryWait bounds the unattended idle-compaction wait; it must fit the manager's relay budget.
 	DeliveryWait = 30 * time.Second
-	// RetryDelay is how long after a transient failure a retryable generation stays eligible.
-	RetryDelay = 5 * time.Minute
 )
-
-// transientFailureMarkers are provider/runtime errors worth one later retry. The match is case-insensitive against
-// the recorded compaction error.
-var transientFailureMarkers = []string{
-	"summarization produced empty response", "upstream", "timeout", "deadline exceeded",
-	"overloaded", "connection reset", "eof", "bad gateway",
-}
 
 type explicitKey struct{}
 
@@ -128,7 +118,7 @@ func NewIdleInput(policy *assistantwire.IdleCompaction, source *proto.MessageSou
 }
 
 // Gate is the node capability port the gate runs against. The root node implements it with *Node and
-// *assistantProc; tests implement it with fakes.
+// an assistant process; tests implement it with fakes.
 type Gate interface {
 	// View snapshots the process facts under the process locks.
 	View() View
@@ -150,28 +140,13 @@ type Gate interface {
 	CompactionTimeout() time.Duration
 	// IdleWait is the test-shortened idle delivery wait (zero uses DeliveryWait).
 	IdleWait() time.Duration
+}
+
+// IdleRecords is the persisted idle clock and attempt latch the idle path writes through.
+type IdleRecords interface {
 	RecordIdleContext(id string, tokens int)
 	// ClaimIdleAttempt atomically applies the idle attempt latch and reports whether this call owns the start.
 	ClaimIdleAttempt(id string, policy *assistantwire.IdleCompaction, now time.Time) bool
-}
-
-// RetryEligible reports whether a failed compaction generation is a transient failure worth one later retry. It is a
-// pure classification so the persistence state and the gate share one rule.
-func RetryEligible(retried bool, attemptStartedAt time.Time, run *proto.Compaction, now time.Time) bool {
-	if retried || attemptStartedAt.IsZero() || run == nil || run.State != proto.CompactionFailed ||
-		!run.StartedAt.Equal(attemptStartedAt) || run.FinishedAt == nil || now.Sub(*run.FinishedAt) < RetryDelay {
-		return false
-	}
-	failure := strings.ToLower(run.Error)
-	if httpstatus.Has(failure, "502", "503", "504", "529") {
-		return true
-	}
-	for _, marker := range transientFailureMarkers {
-		if strings.Contains(failure, marker) {
-			return true
-		}
-	}
-	return false
 }
 
 // RunExplicit honors compact_if_full on the managed-assistant send route. When the conversation is demonstrably
@@ -286,7 +261,7 @@ func waitExplicit(ctx context.Context, g Gate, id string, startedAt time.Time) e
 
 // RunIdle runs the unattended idle-compaction decision for one delivery. The A2A short-deadline branch stays in the
 // root wrapper because it owns the A2A context marker and busy error.
-func RunIdle(ctx context.Context, g Gate, id string, in IdleInput) error {
+func RunIdle(ctx context.Context, g Gate, rows IdleRecords, id string, in IdleInput) error {
 	c := in.policy
 	v := g.View()
 	if c == nil || !c.Enabled || c.IdleMinutes < 1 || c.IdleMinutes > 1440 ||
@@ -298,7 +273,7 @@ func RunIdle(ctx context.Context, g Gate, id string, in IdleInput) error {
 		return nil
 	}
 	if v.contextTokens > 0 {
-		g.RecordIdleContext(id, v.contextTokens)
+		rows.RecordIdleContext(id, v.contextTokens)
 	}
 	if compacting {
 		return g.Refusal(assistantwire.CodeConversationCompacting, i18n.T(i18n.From(ctx), "assistant-start.compacting"), nil)
@@ -307,7 +282,7 @@ func RunIdle(ctx context.Context, g Gate, id string, in IdleInput) error {
 		return err
 	}
 	now := time.Now().UTC()
-	if !g.ClaimIdleAttempt(id, c, now) {
+	if !rows.ClaimIdleAttempt(id, c, now) {
 		return nil
 	}
 	if err := g.StartCompaction(ctx, now, "auto"); err != nil {

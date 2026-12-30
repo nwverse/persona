@@ -25,7 +25,9 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
+	"github.com/nwverse/persona/server/internal/assistant/settings/timezone"
 	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
+	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -139,7 +141,7 @@ func newAutopullFixtureWithKB(t *testing.T, baseNow time.Time, replenish bool, l
 	}
 	yes := true
 	setSettings(t, s, func(v *Settings) {
-		v.MachineID, v.Main, v.Launcher, v.Timezone = "server", "main1", "claude", "UTC"
+		v.MachineID, v.Main, v.Launcher, v.Zone = "server", "main1", "claude", timezone.Named("UTC")
 		v.Leaders = slices.Clone(leaders)
 		v.OrchestrationPolicy = orchestrationAutonomous
 		v.AutoSupervisionMode = supervisionModeAll
@@ -875,7 +877,7 @@ func TestAutopullQuietHoursSilentAndZeroP0Bypass(t *testing.T) {
 	// 23:30 UTC is inside overnight quiet hours 22:00-08:00 UTC.
 	night := time.Date(2026, 12, 4, 23, 30, 0, 0, time.UTC)
 	s, f, _, _ := newAutopullFixture(t, night, "lead1")
-	setSettings(t, s, func(v *Settings) { v.TodosV2QuietHours, v.Timezone = "22:00-08:00", "UTC" })
+	setSettings(t, s, func(v *Settings) { v.TodosV2QuietHours, v.Zone = "22:00-08:00", timezone.Named("UTC") })
 	putTestTodo(s, &Todo{ID: "t_night", Title: "Run nightly lint cleanup", DirectionID: "lead1", CreatedAt: night.Add(-time.Hour)})
 
 	if got := s.autopullIdleDirectionsTick(ctx); got != 1 {
@@ -1952,9 +1954,7 @@ func TestRecoveryGuardSources(t *testing.T) {
 				pred := todoPredecessorInfo{planPerm: "plan", planReadonly: true}
 				err = s.checkContinuationPermission(ctx, todo, pred, "server", "bypassPermissions", false, false)
 			} else {
-				s.reports.mu.Lock()
-				s.reports.loaded, s.reports.stages = true, map[string]todoStage{todo.ID: {Readonly: true}}
-				s.reports.mu.Unlock()
+				setStage(s, todo.ID, stages.TodoStage{Readonly: true})
 				err = s.checkDispatchReuseForStart(ctx, "lead1", PlanTask{InboxItem: todo.InboxItem}, nil)
 			}
 			if err == nil {

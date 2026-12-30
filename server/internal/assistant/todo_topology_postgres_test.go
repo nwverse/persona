@@ -16,8 +16,10 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
+	"github.com/nwverse/persona/server/internal/assistant/settings/promptprofile"
 	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
 	"github.com/nwverse/persona/server/internal/assistant/todo/topology"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -786,11 +788,12 @@ func TestMatterContextPostgres(t *testing.T) {
 	setSettings(t, s, func(v *Settings) {
 		v.Main = "main"
 		v.MachineID = "server"
-		v.OrchestrationPolicy, v.PromptDirect = orchestrationAutonomous, ptr(true)
+		v.OrchestrationPolicy = orchestrationAutonomous
+		v.Prompt.Turn(promptprofile.DirectKey, true)
 		v.AutoSupervisionMode = supervisionModeAll
 	})
 	e.f.setSessions("server", proto.Session{SessionID: "main", MachineID: "server", Assistant: true}, proto.Session{SessionID: "lead", MachineID: "server", Assistant: true, Space: "space-alpha"})
-	s.originSet(ctx, "server", "lead", OriginUser, "", "")
+	s.originSet(ctx, "server", "lead", conversationhistory.OriginUser, "", "")
 	mustDo(t, st.InsertTrack(ctx, db.Track{Slug: "space-alpha", Title: "Alpha", Kind: trackKindSpace, Template: trackTemplateSpace}))
 	mustDo(t, st.NoteConversationSpaces(ctx, []db.ConversationSpace{{MachineID: "server", SessionID: "lead", Space: "space-alpha"}}))
 	mustDo(t, s.supervisors(ctx).SetSpaceSupervisor(ctx, "space-alpha", "lead", nil))

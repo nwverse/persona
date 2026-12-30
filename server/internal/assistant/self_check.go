@@ -3,6 +3,7 @@ package assistant
 import (
 	"cmp"
 	"context"
+	"github.com/nwverse/persona/server/internal/assistant/settings/standing"
 	"net/http"
 	"slices"
 	"strconv"
@@ -459,7 +460,7 @@ func (s *Service) collectSelfCheckBotCandidates(ctx context.Context, since, unti
 		if n < selfCheckBotRepeatMin {
 			continue
 		}
-		grant, err := s.messageGrant(ctx, selfCheckBotArchive, k.target, k.scenario, "bot")
+		grant, err := standing.MatchMessage(ctx, s, selfCheckBotArchive, k.target, k.scenario, "bot")
 		if err != nil || grant != nil {
 			continue
 		}
@@ -637,7 +638,7 @@ func (s *Service) selfCheckRoutes() {
 		if lang == "" && s.hub != nil {
 			lang = s.models().RequestCtxLang(r.Context())
 		}
-		rep := s.selfCheckAt(r.Context(), time.Now(), zoneOf(selfCheckSettings(r.Context(), s).Timezone), lang, hours)
+		rep := s.selfCheckAt(r.Context(), time.Now(), selfCheckSettings(r.Context(), s).Zone.Location(), lang, hours)
 		apierr.WriteJSON(w, rep)
 	})
 }

@@ -13,6 +13,11 @@ struct ChatViewModularizationTests {
 
     private static let splitFiles = [
         "ChatView.swift",
+        "ChatHeaderBar.swift",
+        "ChatNavigationLinks.swift",
+        "ChatFooterStack.swift",
+        "ChatTranscriptScroll.swift",
+        "ChatWorkspacePanes.swift",
         "ChatModalPresenter.swift",
         "ChatLifecycleDriver.swift",
         "ChatChromeModifiers.swift",
@@ -38,7 +43,8 @@ struct ChatViewModularizationTests {
         #expect(chat.contains("let stage7 = applyChatSheetModals(stage6)"))
         #expect(chat.contains("let stage8 = applyChatModeConfirmAlert(stage7)"))
         #expect(chat.contains("return applyChatPageShell(stage9)"))
-        #expect(chat.contains("applyChatMessageSheets("))
+        let scroll = try Self.read("ChatTranscriptScroll.swift")
+        #expect(scroll.contains("applyChatMessageSheets("))
 
         let modals = try Self.read("ChatModalPresenter.swift")
         #expect(modals.contains("func applyChatSessionModals("))
@@ -112,6 +118,21 @@ struct ChatViewModularizationTests {
                 "lineView/turnErrorCard must receive lastLineID from parent list instead of re-calling currentLines()")
     }
 
+    @Test func chatViewDelegatesHeaderAndNavigationHelpers() throws {
+        let header = try Self.read("ChatHeaderBar.swift")
+        let navigation = try Self.read("ChatNavigationLinks.swift")
+        #expect(!header.contains("AnyView(") && !header.contains("-> AnyView"))
+        #expect(!navigation.contains("AnyView(") && !navigation.contains("-> AnyView"))
+        #expect(header.contains("struct ChatDevCapsuleSubtitle: View"))
+        #expect(header.contains("struct ChatAgentCapsuleTitleLabel"))
+        #expect(header.contains("struct ChatTurnSourcesStrip: View"))
+        #expect(header.contains("struct ChatSideSessionsHost"))
+        #expect(navigation.contains("func openHubPage("))
+        #expect(navigation.contains("func jumpToInput("))
+        #expect(navigation.contains("func jumpToCall("))
+        #expect(navigation.contains("var agentMenuHandlers:"))
+    }
+
     @Test func chatComposerHostDelegatesToExtractedModulesWithoutAnyView() throws {
         let host = try Self.read("ChatComposerHost.swift")
         let menus = try Self.read("ComposerMenusAndPrompts.swift")
@@ -135,5 +156,29 @@ struct ChatViewModularizationTests {
         #expect(modifiers.contains("struct ComposerStateObserversModifier: ViewModifier"))
         #expect(modifiers.contains("struct ComposerPickersModifier: ViewModifier"))
         #expect(modifiers.contains("struct ComposerSheetsAndSyncModifier: ViewModifier"))
+    }
+
+    @Test func chatViewDelegatesFooterStackToFlatChildViewsWithoutAnyView() throws {
+        let footer = try Self.read("ChatFooterStack.swift")
+        #expect(!footer.contains("AnyView(") && !footer.contains("-> AnyView"))
+        #expect(footer.contains("struct ChatFooterStack"))
+        #expect(footer.contains("private struct ChatMainFooterView"))
+        #expect(footer.contains("private struct ChatAssistantTaskFooterView: View"))
+        #expect(footer.contains("private struct ChatFooterPendingCardsView: View"))
+        #expect(footer.contains("private struct ChatFooterComposerView: View"))
+    }
+
+    @Test func chatViewDelegatesTranscriptScrollAndWorkspacePanes() throws {
+        let scroll = try Self.read("ChatTranscriptScroll.swift")
+        let workspace = try Self.read("ChatWorkspacePanes.swift")
+        #expect(!workspace.contains("AnyView(") && !workspace.contains("-> AnyView"))
+        #expect(workspace.contains("func workspaceSplitPane() -> some View"))
+        #expect(workspace.contains("func gitWorkspacePane(inSplit: Bool = false) -> some View"))
+        #expect(workspace.contains("func fileWorkspacePane(inSplit: Bool = false) -> some View"))
+        #expect(workspace.contains("struct TerminalCover: View"))
+        #expect(scroll.contains("func chatRows("))
+        #expect(scroll.contains("func landEntry("))
+        #expect(scroll.contains("func handleScrollPhaseChange("))
+        #expect(scroll.contains("struct ChatSkeleton: View"))
     }
 }

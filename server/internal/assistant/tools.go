@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/nwverse/persona/server/internal/assistant/settings/standing"
 	"os"
 	"slices"
 	"sort"
@@ -30,6 +31,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
 	"github.com/nwverse/persona/server/internal/assistant/channelroute"
 	"github.com/nwverse/persona/server/internal/assistant/checkpointfork"
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/custody"
 	"github.com/nwverse/persona/server/internal/assistant/custody/custodyadapt"
 	"github.com/nwverse/persona/server/internal/assistant/decisionbrief"
@@ -37,6 +39,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/dispatchguard"
 	"github.com/nwverse/persona/server/internal/assistant/duphints"
 	"github.com/nwverse/persona/server/internal/assistant/exttools"
+	"github.com/nwverse/persona/server/internal/assistant/featurechannel"
 	"github.com/nwverse/persona/server/internal/assistant/fleetcount/fleetcountadapt"
 	"github.com/nwverse/persona/server/internal/assistant/kbtools"
 	"github.com/nwverse/persona/server/internal/assistant/kernel/assembly"
@@ -71,6 +74,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/task/inboxlink"
 	"github.com/nwverse/persona/server/internal/assistant/task/permconfirm"
 	"github.com/nwverse/persona/server/internal/assistant/task/recovery"
+	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
 	"github.com/nwverse/persona/server/internal/assistant/toolnodewait"
@@ -118,9 +122,9 @@ func (s *Service) Tools(ctx context.Context) []proto.Tool {
 		cfg = s.settings(ctx)
 	}
 	tools := prompts.WireAssistantTools(assembly.ToolNames(toolNames), prompts.AssistantWireToolOptions{
-		Lang: s.toolLanguage(ctx), CollaborationRoles: cfg.collaborationRolesOn(),
-		WorkspaceFork: cfg.workspaceCheckpointRewindOn(), ExecutionPools: s.poolsOn(),
-		CoveredByTask: coveredByTaskOn(cfg), ActiveMemoryRecall: memrecall.ActiveRecallEnabled(os.Getenv),
+		Lang: s.toolLanguage(ctx), CollaborationRoles: cfg.Features.On(featurechannel.FeatureCollaborationRoles()),
+		WorkspaceFork: cfg.Features.On(featurechannel.FeatureWorkspaceCheckpointRewind()), ExecutionPools: s.poolsOn(),
+		CoveredByTask: cfg.Features.On(featurechannel.FeatureCoveredByTask()), ActiveMemoryRecall: memrecall.ActiveRecallEnabled(os.Getenv),
 	})
 	if s.knowledge.MemoryRetainConfigured() {
 		tools = append(tools, toolsNamed([]string{"memory_remember"})...)
@@ -577,7 +581,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			return "", waitErr
 		}
 		var a struct {
-			CommunicationScope *MessageAuthorization `json:"communication_scope"`
+			CommunicationScope *standing.MessageAuthorization `json:"communication_scope"`
 			assistantwire.AgentSendInput
 			ReplyWake json.RawMessage     `json:"reply_wake"`
 			Message   json.RawMessage     `json:"message"`
@@ -617,11 +621,11 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			if d == nil || d.MachineID != am.ID || d.SessionID != c.SessionID {
 				return "", errors.New("communication scope must bind this exact Agent")
 			}
-			before, err := s.standingAuthorizations(ctx)
+			before, err := standing.Read(ctx, s)
 			if err != nil {
 				return "", err
 			}
-			ix, err := s.createOutboundSettingsCard(ctx, outboundSettingsProposal{Revision: before.Revision, Scope: a.CommunicationScope})
+			ix, err := s.standing.CreateCard(ctx, s, s, outboundPrivacyKey, nil, "", "", before.Revision, a.CommunicationScope)
 			if err != nil {
 				return "", err
 			}
@@ -630,9 +634,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			return string(b), err
 		}
 		if a.CommunicationAuthorizationID != "" {
-			s.standingMu.Lock()
-			_, err := s.agentCommunicationGrant(ctx, am.ID, c.SessionID, string(a.CommunicationAuthorizationID), "", time.Now())
-			s.standingMu.Unlock()
+			_, err := messageSendPortFor(s).Sender.LookupDelegated(ctx, am.ID, c.SessionID, string(a.CommunicationAuthorizationID), "")
 			if err != nil {
 				return "", err
 			}
@@ -1052,7 +1054,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		sentAt := time.Now()
 		sendOrigin := ""
 		if s.isInboxOrigin(ctx, machine, self, false) {
-			sendOrigin = OriginInbox
+			sendOrigin = conversationhistory.OriginInbox
 		}
 		sendTaint := s.autonomyEngine().PropagateAndAttachTaskTaint(ctx, s.canonical(machine), []string{self}, source.InboxItem, sendOrigin, sending, params, sentAt)
 		finish := func(sendCtx context.Context, receipt string) (string, error) {
@@ -1228,7 +1230,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			return "", fmt.Errorf("invalid agy_mode %q; must be empty, %q, %q or %q; no agent was started", a.AgyMode, agentprompt.AgyModeBoost, agentprompt.AgyModeGoal, agentprompt.AgyModeTeamwork)
 		}
 		if a.AgyMode != "" {
-			if orig, guest := s.conversationAgyRestriction(ctx, self); guest || orig == OriginInbox {
+			if orig, guest := s.conversationAgyRestriction(ctx, self); guest || orig == conversationhistory.OriginInbox {
 				return "", fmt.Errorf("agy_mode is not allowed in %s conversations; no agent was started", agyRestrictionLabel(orig, guest))
 			}
 		}
@@ -1648,9 +1650,8 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		// fixed when the Agent starts, and linking it to the to-do afterwards does not reach them.
 		params["model_source"] = models.PlanModelSource(task.ID, "")
 		if startRun != nil {
-			if _, err := s.updateTaskRuntime(sctx, task.ID, func(_ Todo, st *todoStage) (bool, error) {
-				st.CreationRun = startRun
-				return true, nil
+			if _, err := s.changeTaskRuntime(sctx, task.ID, func(_ *Todo, f stages.Follower) (bool, error) {
+				return s.stages().StartSent(sctx, task.ID, startRun, f)
 			}); err != nil {
 				failBeforeStart(err.Error())
 				return "", fmt.Errorf("the task start could not be recorded: %w", err)
@@ -1684,7 +1685,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		}
 		startOrigin := ""
 		if s.isInboxOrigin(ctx, machine, self, false) {
-			startOrigin = OriginInbox
+			startOrigin = conversationhistory.OriginInbox
 		}
 		startTaint := s.autonomyEngine().PropagateAndAttachTaskTaint(ctx, s.canonical(machine), []string{self}, task.InboxItem, startOrigin, a.Prompt, params, time.Now())
 		sctx = context.WithValue(sctx, placementBindKey{}, decision)
@@ -2228,7 +2229,7 @@ func (s *Service) ask(ctx context.Context, ix proto.Interaction) (proto.Resoluti
 	}
 	resume := mcpwaitreport.PushInteraction(ctx, ix)
 	defer resume()
-	ix = s.ownCard(ctx, ix)
+	ix = s.OwnCard(ctx, ix)
 	s.cardAsks.Store(ix.ID, cmp.Or(cardSourceOf(ctx), ownCardSource(ix))) // what its push is counted as (card_layers.go)
 	defer s.cardAsks.Delete(ix.ID)
 	q := &question{ix: ix, answer: make(chan proto.Resolution, 1), sourceFacts: outboundvoice.SourceFactsFromContext(ctx)}

@@ -15,6 +15,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/ai"
+	"github.com/nwverse/persona/server/internal/assistant/settings/timezone"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -241,10 +243,7 @@ func stopSignals(s *Service, id string) string {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	for _, k := range []string{sigIdle, sigUnjudged} {
-		if _, ok := b.pending[id+"|"+k]; ok {
-			return k
-		}
-		if _, ok := b.sent[id+"|"+k]; ok {
+		if supervisequeue.HasPendingSlot(b.pending, id+"|"+k) || supervisequeue.HasPendingSlot(b.sent, id+"|"+k) {
 			return k
 		}
 	}
@@ -537,7 +536,7 @@ func TestSupervisedJudgeCodexQuotaAndRateLimitShortCircuitRetries(t *testing.T) 
 			shortTurnRetries(t, 0)
 			f := newFakeHub()
 			f.sessions["box"], f.sessions["server"] = nil, nil
-			f.settings = &Settings{Timezone: "Asia/Shanghai"}
+			f.settings = &Settings{Zone: timezone.Named("Asia/Shanghai")}
 			f.pageTurns = true
 			f.hello.Models.TriageAI = &ai.Config{BaseURL: "http://unused.invalid", ViaMachine: "server", RunLauncher: "codex", Model: "gpt-6.1-terra"}
 			devs := &judgeRunDevs{outageTestDevices: outageTestDevices{hub: f}, err: tc.err}
