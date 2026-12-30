@@ -789,30 +789,39 @@ func TestMemoryDreamExplicitPorts(t *testing.T) {
 	var nonNilRoutes platform.Routes = struct{ platform.Routes }{}
 	fullPorts := func() MemoryDreamPorts {
 		return MemoryDreamPorts{
-			Binding:                 func(context.Context) memorydream.Binding { return memorydream.Binding{} },
-			ConversationAvailable:   func(context.Context, string, string) error { return nil },
-			ConversationIDAvailable: func(context.Context, string) error { return nil },
-			ConversationRowSpace:    func(context.Context, proto.Session) (string, bool) { return "", true },
-			HasBotInboxItem:         func(context.Context, ownerstyle.Target, []*kb.Chat, map[string]bool) bool { return false },
-			HistorySession:          func(context.Context, string, string) (proto.Session, bool) { return proto.Session{}, false },
-			HoldDeletes:             func() func() { return func() {} },
-			InboxConfigFresh:        func(context.Context) (assistantwire.InboxConfig, error) { return assistantwire.InboxConfig{}, nil },
-			IsAssistantRow:          func(proto.Session) bool { return false },
-			JustMeNow:               func(string, string) bool { return false },
-			KBWriteAllowed:          func(context.Context, string, string) bool { return false },
-			Knowledge:               func() *knowledge.Component { return nil },
-			LogicalIndex:            func() (map[[2]string]*db.LogicalConversation, error) { return nil, nil },
-			Models:                  func() *models.Component { return nil },
-			OriginBlocked: func(context.Context, string, string, *assistantwire.InboxVisibilityConfig, []assistantwire.Device) bool {
-				return true
+			Binding:               func(context.Context) memorydream.Binding { return memorydream.Binding{} },
+			ConversationAvailable: func(context.Context, string, string) (error, bool) { return nil, false },
+			ConversationRowSpace:  func(context.Context, proto.Session) (string, bool) { return "", true },
+			HasBotInboxItem:       func(context.Context, ownerstyle.Target, []*kb.Chat, map[string]bool) bool { return false },
+			HistorySession: func(context.Context, string, string) (proto.Session, bool, bool) {
+				return proto.Session{}, false, false
+			},
+			HoldDeletes: func() func() { return func() {} },
+			InboxConfig: func(context.Context, bool) (assistantwire.InboxConfig, error) {
+				return assistantwire.InboxConfig{}, nil
+			},
+			JustMeNow: func(string, string) bool { return false },
+			KBWriteFacts: func(context.Context, string, string) (bool, bool, bool, bool, string) {
+				return false, false, false, false, ""
+			},
+			Knowledge:    func() *knowledge.Component { return nil },
+			LogicalIndex: func() (map[[2]string]*db.LogicalConversation, error) { return nil, nil },
+			Models:       func() *models.Component { return nil },
+			OriginMachineRow: func(context.Context, string, string) (proto.Session, bool, bool, string, bool, error) {
+				return proto.Session{}, false, false, "", false, nil
+			},
+			OriginRecord: func(context.Context, string, *assistantwire.InboxVisibilityConfig) (bool, string, string, bool, bool, bool) {
+				return false, "", "", false, false, false
+			},
+			OriginSpace: func(context.Context, string, func(string) string) (string, string, string) { return "", "", "" },
+			OriginPolicy: func(context.Context, string) (bool, string, bool, error) {
+				return false, "", false, nil
 			},
 			OwnerStyle: func() *ownerstyle.Component { return nil },
 			PhysicalLogicalIndex: func(map[[2]string]*db.LogicalConversation, string, string) (*db.LogicalConversation, error) {
 				return nil, nil
 			},
-			QueryInboxConfig:  func(context.Context) (assistantwire.InboxConfig, error) { return assistantwire.InboxConfig{}, nil },
-			ReadNotedSpaces:   func(context.Context, []string) (map[string]string, error) { return nil, nil },
-			ShadowedAssistant: func(context.Context, string, string) bool { return false },
+			ReadNotedSpaces: func(context.Context, []string) (map[string]string, error) { return nil, nil },
 		}
 	}
 
@@ -828,24 +837,23 @@ func TestMemoryDreamExplicitPorts(t *testing.T) {
 	}{
 		{"Binding", func(p *MemoryDreamPorts) { p.Binding = nil }},
 		{"ConversationAvailable", func(p *MemoryDreamPorts) { p.ConversationAvailable = nil }},
-		{"ConversationIDAvailable", func(p *MemoryDreamPorts) { p.ConversationIDAvailable = nil }},
 		{"ConversationRowSpace", func(p *MemoryDreamPorts) { p.ConversationRowSpace = nil }},
 		{"HasBotInboxItem", func(p *MemoryDreamPorts) { p.HasBotInboxItem = nil }},
 		{"HistorySession", func(p *MemoryDreamPorts) { p.HistorySession = nil }},
 		{"HoldDeletes", func(p *MemoryDreamPorts) { p.HoldDeletes = nil }},
-		{"InboxConfigFresh", func(p *MemoryDreamPorts) { p.InboxConfigFresh = nil }},
-		{"IsAssistantRow", func(p *MemoryDreamPorts) { p.IsAssistantRow = nil }},
+		{"InboxConfig", func(p *MemoryDreamPorts) { p.InboxConfig = nil }},
 		{"JustMeNow", func(p *MemoryDreamPorts) { p.JustMeNow = nil }},
-		{"KBWriteAllowed", func(p *MemoryDreamPorts) { p.KBWriteAllowed = nil }},
+		{"KBWriteFacts", func(p *MemoryDreamPorts) { p.KBWriteFacts = nil }},
 		{"Knowledge", func(p *MemoryDreamPorts) { p.Knowledge = nil }},
 		{"LogicalIndex", func(p *MemoryDreamPorts) { p.LogicalIndex = nil }},
 		{"Models", func(p *MemoryDreamPorts) { p.Models = nil }},
-		{"OriginBlocked", func(p *MemoryDreamPorts) { p.OriginBlocked = nil }},
+		{"OriginMachineRow", func(p *MemoryDreamPorts) { p.OriginMachineRow = nil }},
+		{"OriginRecord", func(p *MemoryDreamPorts) { p.OriginRecord = nil }},
+		{"OriginSpace", func(p *MemoryDreamPorts) { p.OriginSpace = nil }},
+		{"OriginPolicy", func(p *MemoryDreamPorts) { p.OriginPolicy = nil }},
 		{"OwnerStyle", func(p *MemoryDreamPorts) { p.OwnerStyle = nil }},
 		{"PhysicalLogicalIndex", func(p *MemoryDreamPorts) { p.PhysicalLogicalIndex = nil }},
-		{"QueryInboxConfig", func(p *MemoryDreamPorts) { p.QueryInboxConfig = nil }},
 		{"ReadNotedSpaces", func(p *MemoryDreamPorts) { p.ReadNotedSpaces = nil }},
-		{"ShadowedAssistant", func(p *MemoryDreamPorts) { p.ShadowedAssistant = nil }},
 	} {
 		t.Run("missing_"+tc.name, func(t *testing.T) {
 			p := fullPorts()
@@ -859,7 +867,6 @@ func TestMemoryDreamExplicitPorts(t *testing.T) {
 		t.Fatal("NewMemoryDream returned nil with all required ports")
 	}
 }
-
 func assertMissingPortPanic(t *testing.T, portName string, fn func()) {
 	t.Helper()
 	defer func() {
