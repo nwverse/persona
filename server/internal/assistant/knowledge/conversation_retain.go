@@ -46,7 +46,22 @@ type conversationCheckpoint struct {
 	// Unsettled is when the oldest work still without a result began: a read
 	// that fails, or a batch without a confirmed receipt.
 	Unsettled time.Time
+	// Projection is the version of the rules that chose the delivered lines.
+	Projection int
+	// Batches are the delivered documents. Rebuild lists those an older
+	// projection wrote, oldest first, until each has been replaced in place.
+	Batches []conversationDocument
+	Rebuild []conversationDocument
+	// Replaces is the document the staged batch overwrites, if any.
+	Replaces string
 }
+
+// A document keeps its identity when its text is rebuilt. Last is its final line.
+type conversationDocument struct{ ID, Last string }
+
+// Raise conversationProjection when the same history yields other lines.
+// Version 2 keeps the turn across tool results and reads queued owner input.
+const conversationProjection = 2
 
 // A conversation replaces the project's summaries only while it delivers.
 type conversationHealth struct {
@@ -212,6 +227,7 @@ func conversationBatch(lines []conversationLine, cp conversationCheckpoint, quie
 	ids := cp.Pending
 	size, boundary := 0, 0
 	ready := len(ids) != 0
+	ended := false // the document being rebuilt has all of its old lines
 	for _, line := range lines {
 		if _, seen := byID[line.id]; seen || cp.Done[line.id] {
 			continue
@@ -221,6 +237,10 @@ func conversationBatch(lines []conversationLine, cp conversationCheckpoint, quie
 			continue
 		}
 		if line.user && line.card == "" {
+			if ended {
+				ready = true
+				break
+			}
 			boundary = len(ids)
 		}
 		size += utf8.RuneCountInString(line.text) + 1
@@ -232,6 +252,14 @@ func conversationBatch(lines []conversationLine, cp conversationCheckpoint, quie
 			break
 		}
 		ids = append(ids, line.id)
+		if len(cp.Rebuild) > 0 && line.id == cp.Rebuild[0].Last {
+			// The last one also takes the rest of its turn. An earlier one
+			// must leave the next document's lines alone.
+			if ended = len(cp.Rebuild) == 1; !ended {
+				ready = true
+				break
+			}
+		}
 	}
 	if !ready && !quiet {
 		return nil, "", time.Time{}, nil
@@ -248,6 +276,69 @@ func conversationBatch(lines []conversationLine, cp conversationCheckpoint, quie
 		stamp = line.at
 	}
 	return ids, body.String(), stamp, nil
+}
+
+// submission is the document and operation of a batch. Overwriting a document
+// needs an operation of its own and a higher revision.
+func (cp conversationCheckpoint) submission(ids []string) (document, operation string, revision kbwire.EventPosition) {
+	batch := batchIdentity(ids)
+	if cp.Replaces == "" {
+		return batch, batch, 1
+	}
+	return cp.Replaces, batchIdentity(append([]string{fmt.Sprint("projection-", conversationProjection)}, ids...)), conversationProjection
+}
+
+func conversationOperation(consumer kbwire.EventConsumer, source, document, operation string) string {
+	raw, _ := json.Marshal([]string{string(consumer), source, operation, document})
+	return fmt.Sprintf("retain-%x", sha256.Sum256(raw))
+}
+
+// deliveredDocuments finds the documents an earlier projection wrote. Its
+// checkpoint kept only line fingerprints, so group them again and accept the
+// grouping only when the engine confirms every resulting operation.
+func (c *Component) deliveredDocuments(ctx context.Context, writer conversationWriter, consumer kbwire.EventConsumer, source, project string, done map[string]bool, read func(kbwire.ConversationCursor) (kbwire.ConversationWindow, error)) ([]conversationDocument, error) {
+	var lines []conversationLine
+	seen := map[string]bool{}
+	for cursor, more := (kbwire.ConversationCursor{}), true; more; {
+		w, err := read(cursor)
+		if err != nil {
+			return nil, kbwire.ConversationStep("read", err)
+		}
+		for _, line := range conversationLines(w) {
+			if done[line.id] && !seen[line.id] {
+				seen[line.id] = true
+				lines = append(lines, line)
+			}
+		}
+		if more = w.More; more && w.End == cursor {
+			return nil, kbwire.ConversationRefused("previous_documents", "history_stalled")
+		}
+		cursor = w.End
+	}
+	slices.SortStableFunc(lines, func(a, b conversationLine) int { return a.at.Compare(b.at) })
+	var out []conversationDocument
+	for sent := (conversationCheckpoint{Done: map[string]bool{}}); ; {
+		ids, _, _, err := conversationBatch(lines, sent, true)
+		if err != nil || len(ids) == 0 {
+			break
+		}
+		doc := conversationDocument{batchIdentity(ids), ids[len(ids)-1]}
+		status, err := writer.PollMemoryRetain(ctx, consumer, kbwire.RetainSubmitted{Project: project, Operation: conversationOperation(consumer, source, doc.ID, doc.ID), Reconcile: true})
+		if err != nil {
+			return nil, kbwire.ConversationStep("previous_documents", err)
+		}
+		if status != "complete" {
+			return nil, kbwire.ConversationRefused("previous_documents", "not_found")
+		}
+		out = append(out, doc)
+		for _, id := range ids {
+			sent.Done[id] = true
+		}
+	}
+	if len(out) == 0 {
+		return nil, kbwire.ConversationRefused("previous_documents", "not_found")
+	}
+	return out, nil
 }
 
 func batchIdentity(ids []string) string {
@@ -343,6 +434,16 @@ func (c *Component) stepConversation(ctx context.Context, e *kb.Engine, reader c
 		if cp.Done == nil {
 			cp.Done = make(map[string]bool)
 		}
+		if n := len(cp.Pending); n > 0 && cp.Projection == conversationProjection {
+			document, _, _ := cp.submission(cp.Pending)
+			cp.Batches = append(cp.Batches, conversationDocument{document, cp.Pending[n-1]})
+		}
+		if len(cp.Rebuild) > 0 {
+			if cp.Rebuild[0].ID = ""; slices.Contains(cp.Pending, cp.Rebuild[0].Last) {
+				cp.Rebuild = cp.Rebuild[1:]
+			}
+		}
+		cp.Replaces = ""
 		for _, id := range cp.Pending {
 			cp.Done[id] = true
 		}
@@ -374,12 +475,37 @@ func (c *Component) stepConversation(ctx context.Context, e *kb.Engine, reader c
 	if time.Now().Before(cp.RetryAt) {
 		return nil
 	}
+	window := func(start kbwire.ConversationCursor, full func([]kbwire.ConversationLine) bool) (kbwire.ConversationWindow, error) {
+		return reader.MemoryWindow(ctx, machine, session, project, since, start, func(page []kbwire.ConversationLine) bool {
+			progress()
+			return full(page)
+		})
+	}
+	if cp.Projection < conversationProjection && len(cp.Pending) == 0 {
+		// Deliver the history again under the current rules, over the documents
+		// already written. A staged batch settles under its old identity first.
+		if len(cp.Done) > 0 {
+			docs := cp.Batches
+			if len(docs) == 0 {
+				if docs, err = c.deliveredDocuments(ctx, writer, consumer, source, project, cp.Done, func(start kbwire.ConversationCursor) (kbwire.ConversationWindow, error) {
+					return window(start, func([]kbwire.ConversationLine) bool { return false })
+				}); err != nil {
+					return err
+				}
+			}
+			cp.Rebuild, cp.Batches, cp.Done = docs, nil, nil
+			cp.Cursor, cp.Next = kbwire.ConversationCursor{}, kbwire.ConversationCursor{}
+		}
+		cp.Projection = conversationProjection
+		if err := save(); err != nil {
+			return err
+		}
+	}
 	// A reset or a partially delivered oversized message may put completed
 	// lines in this window. Only unseen text counts toward the page budget.
 	size := 0
 	seen := make(map[string]bool)
-	w, err := reader.MemoryWindow(ctx, machine, session, project, since, cp.Cursor, func(page []kbwire.ConversationLine) bool {
-		progress()
+	w, err := window(cp.Cursor, func(page []kbwire.ConversationLine) bool {
 		for _, l := range conversationLines(kbwire.ConversationWindow{Lines: page}) {
 			if !cp.Done[l.id] && !seen[l.id] {
 				size += utf8.RuneCountInString(l.text) + 1
@@ -406,9 +532,8 @@ func (c *Component) stepConversation(ctx context.Context, e *kb.Engine, reader c
 	if errors.Is(err, errRetainChanged) {
 		// The request may have committed before its acknowledgement was lost.
 		// Reconcile by the original operation before regrouping surviving lines.
-		batch := batchIdentity(cp.Pending)
-		raw, _ := json.Marshal([]string{string(consumer), source, batch, batch})
-		op := fmt.Sprintf("retain-%x", sha256.Sum256(raw))
+		document, operation, _ := cp.submission(cp.Pending)
+		op := conversationOperation(consumer, source, document, operation)
 		status, err := writer.PollMemoryRetain(ctx, consumer, kbwire.RetainSubmitted{Project: project, Operation: op, Reconcile: true})
 		if err != nil {
 			return kbwire.ConversationStep("reconcile", err)
@@ -418,10 +543,10 @@ func (c *Component) stepConversation(ctx context.Context, e *kb.Engine, reader c
 		case "complete":
 			return complete()
 		case "absent":
-			cp.Pending, cp.Cards = nil, nil
+			cp.Pending, cp.Cards, cp.Replaces = nil, nil, ""
 			return save()
 		case "failed", "cancelled":
-			cp.Pending, cp.Cards = nil, nil
+			cp.Pending, cp.Cards, cp.Replaces = nil, nil, ""
 			return backoff()
 		default:
 			again()
@@ -445,6 +570,9 @@ func (c *Component) stepConversation(ctx context.Context, e *kb.Engine, reader c
 	}
 	if len(cp.Pending) == 0 {
 		cp.Pending = ids
+		if len(cp.Rebuild) > 0 {
+			cp.Replaces = cp.Rebuild[0].ID
+		}
 		for _, line := range lines {
 			if line.card != "" && slices.Contains(ids, line.id) {
 				cp.Cards = append(cp.Cards, line.card)
@@ -456,13 +584,13 @@ func (c *Component) stepConversation(ctx context.Context, e *kb.Engine, reader c
 			return err
 		}
 	}
-	batch := batchIdentity(ids)
+	document, operation, revision := cp.submission(ids)
 	ref := kbwire.DurableSourceRef{
-		Kind: "conversation", SourceID: kbwire.SourceID(source), SourceEpoch: "conversation", Day: batch,
+		Kind: "conversation", SourceID: kbwire.SourceID(source), SourceEpoch: "conversation", Day: document,
 		ChatID: kbwire.ArchiveChatID(source), ObservedAt: stamp.UTC(), Digest: fmt.Sprintf("%x", sha256.Sum256([]byte(body))),
 	}
 	event := kbwire.DurableEvent{
-		StreamID: kbwire.EventStreamID(source), EventID: kbwire.SourceEventID(batch), Position: 1,
+		StreamID: kbwire.EventStreamID(source), EventID: kbwire.SourceEventID(operation), Position: revision,
 		Kind: kbwire.SourceUpdated, SourceRefs: []kbwire.DurableSourceRef{ref}, ObservedAt: ref.ObservedAt,
 	}
 	material := kbwire.RetainMaterial{Project: project, Ref: ref, Content: body, Categories: []string{}, Context: "Conversation in chronological order. Preserve the final choice and its time. Earlier conflicting choices are historical."}

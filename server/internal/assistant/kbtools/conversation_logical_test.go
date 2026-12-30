@@ -356,3 +356,94 @@ func TestConversationPagePartialNotice(t *testing.T) {
 		}
 	}
 }
+
+// The shape of a recorded Claude round: tool results are stored with role user,
+// and the reply the owner waits for comes after them.
+func TestConversationTurnContinuesAcrossToolResults(t *testing.T) {
+	at := func(seq int) time.Time { return time.Unix(int64(seq), 0) }
+	tool := func(seq int, name string) proto.Item {
+		return proto.Item{ID: fmt.Sprintf("t%d", seq), Seq: seq, TS: at(seq), Role: "assistant", Kind: proto.KindToolUse, ToolName: name, ToolUseID: fmt.Sprintf("call-%d", seq)}
+	}
+	result := func(seq int) proto.Item {
+		return proto.Item{ID: fmt.Sprintf("r%d", seq), Seq: seq, TS: at(seq), Role: "user", Kind: proto.KindToolResult, ToolUseID: fmt.Sprintf("call-%d", seq-1), Text: "PRIVATE OUTPUT"}
+	}
+	words := func(seq int, role, id, text string) proto.Item {
+		return proto.Item{ID: fmt.Sprintf("m%d", seq), ClientMsgID: id, Seq: seq, TS: at(seq), Role: role, Kind: proto.KindText, Text: text}
+	}
+	picture := proto.Item{ID: "p3", Seq: 3, TS: at(3), Role: "user", Kind: proto.KindImage, ToolUseID: "call-2", Image: &proto.Image{}}
+	sent := proto.Item{ID: "p1", ClientMsgID: "ask", Seq: 1, TS: at(1), Role: "user", Kind: proto.KindImage, Image: &proto.Image{}}
+	queued := words(7, "user", "more", "[Image attached: /tmp/persona-tui-1/image-1-0.png]\n\nOne more thing")
+	queued.Queued = true
+	supervision := words(10, "user", "", "Check the task")
+	supervision.Injected = &proto.Injected{Kind: proto.InjectedSystem, State: "supervise"}
+	relayed := words(13, "user", "", "From another conversation")
+	relayed.From = "peer"
+	wake := proto.Item{ID: "w16", Seq: 16, TS: at(16), Role: "system", Kind: proto.KindNotice, Wake: true, Task: &proto.TaskNote{}}
+	absorbed := proto.Item{ID: "n8", Seq: 8, TS: at(8), Role: "system", Kind: proto.KindNotice, Task: &proto.TaskNote{}}
+	items := []proto.Item{
+		words(1, "user", "", "How do we work together?"), sent, // a stored copy without its send id
+		tool(2, "Read"), result(3), picture, tool(4, "Bash"), result(5), words(6, "assistant", "", "Interim"),
+		queued, absorbed, words(9, "assistant", "", "The formal reply"),
+		supervision, tool(11, "Hidden"), words(12, "assistant", "", "Supervision reply"),
+		relayed, result(14), words(15, "assistant", "", "Relay reply"),
+		wake, words(17, "assistant", "", "Wake reply"),
+	}
+	var receipts []db.AssistantShareReceipt
+	for id, text := range map[string]string{"ask": "How do we work together?", "more": "One more thing"} {
+		_, digest, ok := assistantshare.PrepareOwnerTypedReceipt(text)
+		if !ok {
+			t.Fatal("receipt")
+		}
+		receipts = append(receipts, db.AssistantShareReceipt{ClientMsgID: id, ContentDigest: digest, CreatedAt: time.Unix(20, 0)})
+	}
+	want := []string{"User: How do we work together?", "Action: Read", "Action: Bash", "Assistant: Interim", "User: One more thing", "Assistant: The formal reply"}
+	for _, size := range []int{1, 2, 3, 100} { // a new read continues from the cursor alone
+		var cursor kbwire.ConversationCursor
+		var got []string
+		for cursor.After < 17 {
+			var page durablehistory.Page
+			end := min(17, cursor.After+size)
+			for _, it := range items {
+				if it.Seq > cursor.After && it.Seq <= end {
+					page.Items = append(page.Items, it)
+				}
+			}
+			page.ToSeq, page.MoreAfter = &end, end < 17
+			w := kbwire.ConversationWindow{End: cursor}
+			if err := appendConversationPage(&w, page, time.Time{}, conversationhistory.NewOwnerReceipts(receipts)); err != nil {
+				t.Fatal(err)
+			}
+			for _, line := range w.Lines {
+				got = append(got, line.Text)
+			}
+			cursor = w.End
+		}
+		if !slices.Equal(got, want) {
+			t.Fatalf("pages of %d: %q", size, got)
+		}
+	}
+}
+
+func TestConversationReceiptLinksOnlyTheSameSend(t *testing.T) {
+	_, digest, ok := assistantshare.PrepareOwnerTypedReceipt("Go on")
+	if !ok {
+		t.Fatal("receipt")
+	}
+	receipts := conversationhistory.NewOwnerReceipts([]db.AssistantShareReceipt{{ClientMsgID: "send", ContentDigest: digest, CreatedAt: time.Unix(1000, 0)}})
+	item := proto.Item{Seq: 1, TS: time.Unix(1005, 0), Role: "user", Kind: proto.KindText, Text: "Go on"}
+	if got := receipts.Linked(item); got.ClientMsgID != "send" {
+		t.Fatal("the stored copy was not linked")
+	}
+	for name, change := range map[string]func(*proto.Item){
+		"later":    func(it *proto.Item) { it.TS = time.Unix(1200, 0) },
+		"edited":   func(it *proto.Item) { it.Text = "Go on now" },
+		"relayed":  func(it *proto.Item) { it.From = "peer" },
+		"injected": func(it *proto.Item) { it.Injected = &proto.Injected{Kind: proto.InjectedSystem} },
+	} {
+		other := item
+		change(&other)
+		if got := receipts.Linked(other); got.ClientMsgID != "" {
+			t.Fatalf("%s input was taken for the owner's", name)
+		}
+	}
+}

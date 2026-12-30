@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -643,7 +644,7 @@ func TestConversationFailureIsNamedAndRestoresSummaries(t *testing.T) {
 		c.conversationHealth.Clear() // as after a restart
 		return c.conversationDelivers(t.Context(), key)
 	}
-	if err := store.PutSetting(t.Context(), key, conversationCheckpoint{Done: map[string]bool{"a": true}}); err != nil {
+	if err := store.PutSetting(t.Context(), key, conversationCheckpoint{Done: map[string]bool{"a": true}, Projection: conversationProjection}); err != nil {
 		t.Fatal(err)
 	}
 	c.RunLaneSteps(t.Context(), e, "conversation-retain")
@@ -669,5 +670,85 @@ func TestConversationFailureIsNamedAndRestoresSummaries(t *testing.T) {
 	c.RunLaneSteps(t.Context(), e, "conversation-retain")
 	if sent != 1 || !delivers() {
 		t.Fatalf("recovery: sent %d", sent)
+	}
+}
+
+// A checkpoint from the earlier projection has only line fingerprints. Its
+// documents are written again in place with the lines it had missed.
+func TestConversationProjectionRebuildsDeliveredDocuments(t *testing.T) {
+	at := time.Now().Add(-time.Hour)
+	line := func(id string, minute int, text string, user bool) kbwire.ConversationLine {
+		return kbwire.ConversationLine{ID: kbwire.ConversationLineID(id), At: at.Add(time.Duration(minute) * time.Minute), Text: text, User: user}
+	}
+	long := strings.Repeat("x", 7000)
+	old := []kbwire.ConversationLine{line("q1", 1, "User: one"+long, true), line("a1", 2, "Action: read", false), line("q2", 5, "User: two"+long, true), line("a2", 6, "Action: bash", false)}
+	full := []kbwire.ConversationLine{old[0], old[1], line("r1", 3, "Assistant: reply one", false), old[2], old[3], line("r2", 7, "Assistant: reply two", false), line("q3", 8, "User: three", true)}
+	lines := old
+	host := trialHost{store: &trialCheckpointStore{}, read: func(kbwire.ConversationCursor) kbwire.ConversationWindow {
+		return kbwire.ConversationWindow{Lines: lines}
+	}}
+	writer := &trialWriter{retainTestProvider: &retainTestProvider{}, selected: map[string]string{"main": ""}, status: "absent"}
+	type document struct {
+		text     string
+		revision kbwire.EventPosition
+	}
+	docs, operations, writes := map[string]document{}, map[kbwire.SourceEventID]bool{}, 0
+	writer.write = func(event kbwire.DurableEvent, m kbwire.RetainMaterial) error {
+		writes++
+		if prev, ok := docs[m.Ref.Day]; ok && prev.revision >= event.Position || operations[event.EventID] {
+			t.Fatal("a rewrite needs a higher revision and its own operation")
+		}
+		docs[m.Ref.Day], operations[event.EventID] = document{m.Content, event.Position}, true
+		return nil
+	}
+	run := func() error {
+		var err error
+		for range 6 {
+			c := &Component{host: host, memoryRetainer: writer} // each step after a restart
+			if err = c.stepConversation(t.Context(), &kb.Engine{Store: &kb.Store{}}, host, writer, "writer", "main", "", func() {}, func() {}); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	if err := run(); err != nil || writes != 2 {
+		t.Fatalf("old documents: %d %v", writes, err)
+	}
+	first := maps.Clone(docs)
+	var cp map[string]any
+	if err := json.Unmarshal(host.store.raw, &cp); err != nil {
+		t.Fatal(err)
+	}
+	delete(cp, "Projection")
+	delete(cp, "Batches")
+	host.store.raw, _ = json.Marshal(cp)
+	before := string(host.store.raw)
+	lines = full
+	if err := run(); err == nil || !strings.Contains(err.Error(), "step=previous_documents class=not_found") || string(host.store.raw) != before || writes != 2 {
+		t.Fatalf("unconfirmed documents were touched: %v", err)
+	}
+	writer.status = "complete"
+	if err := run(); err != nil {
+		t.Fatal(err)
+	}
+	var all string
+	for id, doc := range docs {
+		all += doc.text
+		if _, ok := first[id]; ok && doc.revision != 2 {
+			t.Fatalf("document %s was not replaced", id)
+		}
+	}
+	for _, l := range full {
+		if strings.Count(all, l.Text+"\n") != 1 {
+			t.Fatalf("%s: %d copies", l.ID, strings.Count(all, l.Text+"\n"))
+		}
+	}
+	settled := writes
+	if err := run(); err != nil || writes != settled {
+		t.Fatalf("sent again: %d after %d, %v", writes, settled, err)
+	}
+	var end conversationCheckpoint
+	if err := json.Unmarshal(host.store.raw, &end); err != nil || len(end.Rebuild) != 0 || len(end.Batches) != len(docs) || len(end.Done) != len(full) {
+		t.Fatalf("checkpoint: %+v %v", end, err)
 	}
 }

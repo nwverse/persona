@@ -76,13 +76,26 @@ func safeConversationText(text string) bool {
 	return safeMemoryText(text)
 }
 
+// Tool results and their attachments also have role user, but continue the
+// turn. So does a task notice that did not wake the assistant.
+func startsConversationTurn(it proto.Item) bool {
+	return it.Role == "user" && it.Kind != proto.KindToolResult && it.ToolUseID == "" ||
+		it.Wake || it.Source != nil || it.Task != nil && it.Role != "system"
+}
+
+// ownerPicture is a picture the owner sent with the words just read.
+func ownerPicture(it proto.Item, words *proto.Item) bool {
+	return words != nil && it.Kind == proto.KindImage && it.Role == "user" && it.ToolUseID == "" && it.From == "" && it.Injected == nil &&
+		(it.Seq == words.Seq || it.ClientMsgID != "" && it.ClientMsgID == words.ClientMsgID)
+}
+
 // Retain assistant turns only after a verified owner input. A scheduled or
 // injected turn breaks that chain even when its reply has role assistant.
 func conversationLine(it proto.Item, receipts conversationhistory.OwnerReceipts, first bool, ownerTurn *bool) string {
-	if it.Role == "user" || it.Wake || it.Source != nil || it.Task != nil {
+	if startsConversationTurn(it) {
 		*ownerTurn = false
 	}
-	if it.Withdrawn || it.Queued || it.RuntimePlaceholder || it.Stored != nil || it.FullSize != 0 || it.Wake || it.Source != nil || it.Injected != nil || it.From != "" || it.Task != nil || it.Compact != nil || it.NativeLoopID != "" {
+	if it.Withdrawn || it.RuntimePlaceholder || it.Stored != nil || it.FullSize != 0 || it.Wake || it.Source != nil || it.Injected != nil || it.From != "" || it.Task != nil || it.Compact != nil || it.NativeLoopID != "" {
 		return ""
 	}
 	if *ownerTurn && it.Kind == proto.KindToolUse && safeConversationText(it.ToolName) {
@@ -183,6 +196,7 @@ func appendConversationPage(w *kbwire.ConversationWindow, page durablehistory.Pa
 	}
 	c.History = page.History
 	before := c.After
+	var words *proto.Item // the owner's latest words on this page
 	// A sequence is a group of blocks. The next read starts strictly
 	// after the group, so never checkpoint just its first block.
 	for items := page.Items; len(items) > 0; {
@@ -212,7 +226,14 @@ func appendConversationPage(w *kbwire.ConversationWindow, page durablehistory.Pa
 				continue
 			}
 			w.Last = it.TS
+			if ownerPicture(it, words) {
+				continue
+			}
+			it = receipts.Linked(it)
 			if text := conversationLine(it, receipts, first, &c.OwnerTurn); text != "" {
+				if it.Role == "user" {
+					words = &it
+				}
 				id := it.ID
 				if _, physical, ok := proto.ParseSegmentItemID(id); ok {
 					id = physical
