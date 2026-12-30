@@ -885,49 +885,7 @@ func (s *Service) addTodoRowLocked(ctx context.Context, row db.TodoRow) Todo {
 	return formatOwnedTodo(copyTodoLocked(t))
 }
 
-func copyTodoLocked(t *Todo) Todo {
-	out := *t
-	out.WaitState = todobook.OwnCopy(t.WaitState)
-	if t.Phase.Valid() {
-		switch {
-		case t.DoneAt != nil:
-			out.Phase, out.WaitState = assistantwire.TaskPhaseDone, nil
-		case t.ReopenedAt != nil && t.RuntimeAt.Before(*t.ReopenedAt):
-			out.Phase, out.WaitState = assistantwire.TaskPhaseWorking, nil
-		}
-	}
-	if t.PlanPending && t.DoneAt == nil && !t.StageVerified && taskview.StageIndex(t.Stage) <= taskview.StageIndex("develop") {
-		out.Stage = "plan" // approval is current, not a rollback of the stored forward-only stage
-	}
-	out.DoneAt = todobook.OwnCopy(t.DoneAt)
-	out.ReopenedAt = todobook.OwnCopy(t.ReopenedAt)
-	out.CancelledAt = todobook.OwnCopy(t.CancelledAt)
-	out.RestoredAt = todobook.OwnCopy(t.RestoredAt)
-	out.SomedayUntil = todobook.OwnCopy(t.SomedayUntil)
-	out.Spaces = make([]TodoSpace, len(t.Spaces))
-	copy(out.Spaces, t.Spaces)
-	out.After = slices.Clone(t.After)
-	out.Images = slices.Clone(t.Images)
-	out.Agents = make([]TodoAgent, len(t.Agents))
-	for i, a := range t.Agents {
-		out.Agents[i] = a
-		out.Agents[i].ReleasedAt = todobook.OwnCopy(a.ReleasedAt)
-		out.Agents[i].DismissedAt = todobook.OwnCopy(a.DismissedAt)
-	}
-	out.CriterionObservations = slices.Clone(t.CriterionObservations)
-	out.Supervision = t.Supervision.Clone() // callers may edit their copy; never the book's ledger (#36374)
-	if t.RolePipeline != nil {
-		summary := *t.RolePipeline
-		summary.Stages = slices.Clone(t.RolePipeline.Stages)
-		summary.LastSwap = todobook.OwnCopy(t.RolePipeline.LastSwap)
-		out.RolePipeline = &summary
-	}
-	out.Thread = todobook.OwnCopy(t.Thread)
-	out.Source = todobook.OwnCopy(t.Source)
-	out.ExternalRun = cloneExternalRun(t.ExternalRun)
-	out.Responsible = todolist.CloneResponsible(t.Responsible)
-	return out
-}
+func copyTodoLocked(t *Todo) Todo { return todobook.CopyTodo(t) }
 
 // formatTodo is a todo as the apps get it: no dismissed agents, the active ones first (newest link first), then those
 // that worked for it (latest released first).

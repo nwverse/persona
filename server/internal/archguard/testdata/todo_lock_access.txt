@@ -59,8 +59,6 @@
 (*Service).copyTreeTodosLocked: mu
 (*Service).countTodosLight: mu
 (*Service).coveredBySources: mu
-(*Service).custodyOfTodo: mu
-(*Service).custodyParentKind: mu
 (*Service).decisionsChanged: mu
 (*Service).deleteConversationWithOptions: mu
 (*Service).digestEntryRecheck: mu
@@ -88,7 +86,6 @@
 (*Service).findingDoneCovered: mu
 (*Service).followLinkedDeliveryPRs: mu
 (*Service).followStagePRs: mu
-(*Service).followUpsHeld: mu
 (*Service).groupCountLocked: mu
 (*Service).handOverTask: mu
 (*Service).hasRequestGate: mu
@@ -132,7 +129,6 @@
 (*Service).overlapCandidateTodos: mu
 (*Service).overviewTodos: mu
 (*Service).ownerPromiseCovered: mu
-(*Service).parkedSession: mu
 (*Service).patrolWorkQueueLines: mu
 (*Service).pendingDecisionEntries: mu
 (*Service).planDuplicates: mu
@@ -236,7 +232,6 @@
 (*Service).todoFlush: mu
 (*Service).todoHierarchy: mu
 (*Service).todoOfAnchor: mu
-(*Service).todoOfSession: mu
 (*Service).todoOfThread: mu
 (*Service).todoReadyRound: mu
 (*Service).todoRoutes: mu
@@ -274,11 +269,15 @@
 (*supervisionPolicyHost).SideEligible: mu
 (*todoBook).activeTodoForSession: mu
 (*todoBook).closedWakeIDs: mu
+(*todoBook).followUpsHeld: mu
 (*todoBook).memoryReclaimTasks: mu
 (*todoBook).noteResumeCheck: mu
 (*todoBook).observeResumedSessions: mu
+(*todoBook).openSessionTask: mu
+(*todoBook).parkedSession: mu
 (*todoBook).resident: mu
 (*todoBook).resourceLockCount: mu
+(*todoBook).sessionTodoBinding: mu
 (*todoBook).setDispatchIsolation: mu
 (*todoBook).takeResumeTerminal: mu
 (*todoBook).unlockMutated: mu
