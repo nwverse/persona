@@ -16,4 +16,6 @@
   No direction notes are currently active; disregard any earlier direction notes in the opening instructions.
 {{else}}- 方向说明：
   当前没有方向说明；开头指令中的旧方向说明已作废。
-{{end}}{{end}}{{.Snapshot}}
+{{end}}{{end}}{{.Snapshot}}{{if .KbFirstReminder}}
+{{if eq .Language "日本語"}}- 過去の決定は KB を先に確認。{{else if .Language}}- Past decisions? Check KB.{{else}}- 旧决定、口径先查知识库。{{end}}
+{{end}}

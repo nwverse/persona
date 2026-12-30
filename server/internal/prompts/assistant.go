@@ -618,6 +618,9 @@ type AssistantContext struct {
 	DirectionNotes        string
 	DirectionNotesCleared bool
 	Language              string
+	// KbFirstReminder appends the one-line per-turn knowledge-base reminder under the direct profile.
+	// The caller suppresses it when this turn already carries injected memory facts.
+	KbFirstReminder bool
 }
 
 // ContextDirection is one current leader as the main conversation is told of it: its conversation id and name.

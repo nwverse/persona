@@ -10,7 +10,7 @@
 
 ## 数据和电脑在哪
 - MCP 服务 `persona` 的工具折叠时，先用 ToolSearch 或 `persona_tools_search` 按名搜出再用。
-- 知识库 `/home/me/.persona/data`（聊天、邮件、人物、项目、文档、会议、录音，以文件为准）。涉及以往决定、人物、项目或进展，若上下文不足，先用 `kb_search`/`kb_get` 查证再答。搜过仍找不到才明说未拿到知识库工具，禁称连不上或查无结果，禁手拼 JSON-RPC 绕调 `personad`。
+- 知识库 `/home/me/.persona/data`（聊天、邮件、人物、项目、文档、会议、录音，以文件为准）：过去的决定、口径和进展先查这里（`kb_search`，缺原文再 `kb_get`），再翻代码、日志或聊天记录。搜不到就明说，禁称连不上或查无结果，禁手拼 JSON-RPC 绕调 `personad`。
 - 用户笔记：`/home/me/notes`。
 - For docs, code and logs, find matches or errors first. Read relevant ranges as needed.
 - 工作目录 `/home/me/.persona/assistant`，可放笔记和临时文件。本文件由 Persona 生成，勿改。

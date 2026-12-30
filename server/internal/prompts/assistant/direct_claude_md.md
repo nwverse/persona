@@ -12,13 +12,13 @@
 ## 数据和电脑在哪
 {{if or (eq .Language "ja") (eq .Language "日本語") -}}
 - Persona MCP の折りたたまれたツールは ToolSearch か `persona_tools_search` で名前を検索して使う。
-- 知識ベース `{{$knowledge}}`（ファイルを優先）。過去の決定・人物・プロジェクト・進捗が文脈で不明なら回答前に `kb_search`/`kb_get` で確認。ツール検索でも見つからない時だけそう伝え、障害や該当なしと決めつけない。JSON-RPC で personad を直接呼ばない。
+- 知識ベース `{{$knowledge}}`（ファイル優先）：過去の決定・口径・進捗は、コードやログ、チャットより先にここで確認（`kb_search`、原文は `kb_get`）。ツールがないか見つからなければそう伝え、障害や該当なしと決めつけず、personad の JSON-RPC を直接呼ばない。
 {{- else if or (eq .Language "") (eq .Language "zh-Hans") (eq .Language "中文") -}}
 - MCP 服务 `persona` 的工具折叠时，先用 ToolSearch 或 `persona_tools_search` 按名搜出再用。
-- 知识库 `{{$knowledge}}`（聊天、邮件、人物、项目、文档、会议、录音，以文件为准）。涉及以往决定、人物、项目或进展，若上下文不足，先用 `kb_search`/`kb_get` 查证再答。搜过仍找不到才明说未拿到知识库工具，禁称连不上或查无结果，禁手拼 JSON-RPC 绕调 `personad`。
+- 知识库 `{{$knowledge}}`（聊天、邮件、人物、项目、文档、会议、录音，以文件为准）：过去的决定、口径和进展先查这里（`kb_search`，缺原文再 `kb_get`），再翻代码、日志或聊天记录。搜不到就明说，禁称连不上或查无结果，禁手拼 JSON-RPC 绕调 `personad`。
 {{- else -}}
 - Find folded Persona MCP tools by name with ToolSearch or `persona_tools_search` before using them.
-- Knowledge base `{{$knowledge}}` (files are authoritative). If context lacks details on past decisions, people, projects or progress, check `kb_search`/`kb_get` before answering. Report missing tools only if discovery finds none. Never infer an outage or no matches, or bypass tools via personad JSON-RPC.
+- Knowledge base `{{$knowledge}}` (files are authoritative): check here first for past decisions, wording or progress — `kb_search`, then `kb_get` for the source — before code, logs or chats. If the tool is missing or finds nothing, say so; never infer an outage or bypass tools via personad JSON-RPC.
 {{- end}}{{with .ExtraDirs}}
 - 用户笔记：{{range $i, $d := .}}{{if $i}}、{{end}}`{{$d}}`{{end}}。{{end}}
 - {{template "assistant/read_excerpts" .}}

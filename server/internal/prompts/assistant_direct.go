@@ -12,6 +12,11 @@ package prompts
 // policy under the direct profile; the node writes it from assistant.prepare's supervision_reference.
 const SupervisionReferenceFile = ".persona-supervision.md"
 
+// KbFirstReminderEnabled gates the one-line per-turn knowledge-base reminder in context_direct. The direct
+// knowledge-base line in direct_claude_md.md is the other half of the same experiment; each is toggled separately
+// for the before/after comparison.
+const KbFirstReminderEnabled = true
+
 type supervisionPointer struct {
 	File       string
 	Autonomous bool

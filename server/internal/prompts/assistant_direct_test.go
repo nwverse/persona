@@ -259,6 +259,23 @@ func TestContextDirectGoldens(t *testing.T) {
 			if strings.Contains(got, "lead-1") || strings.Contains(got, "Autonomous tier active") {
 				t.Fatalf("direct context keeps standard instructions:\n%s", got)
 			}
+			reminder := map[string]string{
+				"en":      "Past decisions? Check KB.",
+				"zh-Hans": "旧决定、口径先查知识库。",
+				"ja":      "過去の決定は KB を先に確認。",
+			}[tc.name]
+			if withReminder := RenderAssistantContext(func() AssistantContext {
+				c.KbFirstReminder = true
+				return c
+			}()); !strings.Contains(withReminder, reminder) {
+				t.Fatalf("direct context misses the KB reminder in %s:\n%s", tc.name, withReminder)
+			} else if len([]rune(strings.TrimPrefix(reminder, "- "))) > 30 {
+				t.Fatalf("reminder is over 30 runes in %s", tc.name)
+			}
+			if KbFirstReminderEnabled {
+				// The constant is the rollout switch; the caller decides per turn from injected memories.
+				_ = RenderAssistantContext(c)
+			}
 			c.Direct = false
 			if standard := RenderAssistantContext(c); !strings.Contains(standard, "lead-1") {
 				t.Fatalf("the standard context lost its directions:\n%s", standard)

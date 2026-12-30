@@ -10,7 +10,7 @@
 
 ## 数据和电脑在哪
 - Persona MCP の折りたたまれたツールは ToolSearch か `persona_tools_search` で名前を検索して使う。
-- 知識ベース `/home/me/.persona/data`（ファイルを優先）。過去の決定・人物・プロジェクト・進捗が文脈で不明なら回答前に `kb_search`/`kb_get` で確認。ツール検索でも見つからない時だけそう伝え、障害や該当なしと決めつけない。JSON-RPC で personad を直接呼ばない。
+- 知識ベース `/home/me/.persona/data`（ファイル優先）：過去の決定・口径・進捗は、コードやログ、チャットより先にここで確認（`kb_search`、原文は `kb_get`）。ツールがないか見つからなければそう伝え、障害や該当なしと決めつけず、personad の JSON-RPC を直接呼ばない。
 - 用户笔记：`/home/me/notes`。
 - For docs, code and logs, find matches or errors first. Read relevant ranges as needed.
 - 工作目录 `/home/me/.persona/assistant`，可放笔记和临时文件。本文件由 Persona 生成，勿改。

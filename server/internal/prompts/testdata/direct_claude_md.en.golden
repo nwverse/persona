@@ -10,7 +10,7 @@
 
 ## 数据和电脑在哪
 - Find folded Persona MCP tools by name with ToolSearch or `persona_tools_search` before using them.
-- Knowledge base `/home/me/.persona/data` (files are authoritative). If context lacks details on past decisions, people, projects or progress, check `kb_search`/`kb_get` before answering. Report missing tools only if discovery finds none. Never infer an outage or no matches, or bypass tools via personad JSON-RPC.
+- Knowledge base `/home/me/.persona/data` (files are authoritative): check here first for past decisions, wording or progress — `kb_search`, then `kb_get` for the source — before code, logs or chats. If the tool is missing or finds nothing, say so; never infer an outage or bypass tools via personad JSON-RPC.
 - 用户笔记：`/home/me/notes`。
 - For docs, code and logs, find matches or errors first. Read relevant ranges as needed.
 - 工作目录 `/home/me/.persona/assistant`，可放笔记和临时文件。本文件由 Persona 生成，勿改。
