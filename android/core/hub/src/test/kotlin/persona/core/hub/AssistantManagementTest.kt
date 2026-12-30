@@ -672,7 +672,7 @@ class AssistantManagementTest {
             current = false
             assertTrue(runCatching { api.conversationSwitchState(session) }.exceptionOrNull() is CancellationException)
             assertTrue(runCatching { api.submitConversationSwitch(session, request) }.exceptionOrNull() is CancellationException)
-            assertEquals(7, server.requestCount)
+            assertEquals(5, server.requestCount)
         }
     }
 

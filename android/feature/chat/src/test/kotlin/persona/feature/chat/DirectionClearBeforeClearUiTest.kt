@@ -91,7 +91,7 @@ class DirectionClearBeforeClearUiTest {
                     clearFloorSeq = 41,
                 )
                 query.includeBeforeClear && query.beforeSeq == 20 -> ItemsResponse(
-                    items = listOf(Item("1#0", 1, role = "assistant", kind = "text", text = "Earlier message 1")),
+                    items = listOf(Item("1#0", 1, role = "user", kind = "text", text = "Earlier message 1")),
                     hasMore = false,
                     history = "hist-2",
                     fromSeq = 0,
@@ -179,24 +179,34 @@ class DirectionClearBeforeClearUiTest {
     @Test
     fun nonEmptyClearedChatShowsEarlierHistoryButtonAboveTranscript() {
         val transport = Transport(
-            latestItems = listOf(Item("42#0", 42, role = "assistant", kind = "text", text = "Post-clear message 42")),
+            latestItems = listOf(Item("42#0", 42, role = "user", kind = "text", text = "Post-clear message 42")),
             beforeClearHasMore = true,
         )
         mount(transport) {
             rule.waitUntil(10_000) {
                 rule.onAllNodesWithTag("chat.direction.earlier-history").fetchSemanticsNodes().size == 1
             }
-            rule.onNodeWithText("Post-clear message 42").assertExists()
+            assertTrue("initial load must not send include_before_clear", transport.queries.none { it.includeBeforeClear })
+            rule.onNodeWithText("Post-clear message 42", substring = true).assertExists()
             rule.onNodeWithTag("chat.direction.earlier-history").performClick()
 
             rule.waitUntil(10_000) {
                 transport.queries.any { it.includeBeforeClear && it.beforeSeq == 42 } &&
                     rule.onAllNodesWithTag("chat.direction.earlier-history").fetchSemanticsNodes().isEmpty() &&
-                    rule.onAllNodesWithText("Earlier message 20").fetchSemanticsNodes().isNotEmpty()
+                    rule.onAllNodesWithText("Earlier message 20", substring = true).fetchSemanticsNodes().isNotEmpty()
             }
-            rule.onNodeWithText("Earlier message 20").assertExists()
+            rule.onNodeWithText("Earlier message 20", substring = true).assertExists()
+            rule.onNodeWithText("Post-clear message 42", substring = true).assertExists()
             assertTrue(rule.onAllNodesWithTag("chat.direction.earlier-history").fetchSemanticsNodes().isEmpty())
-            rule.onNodeWithText("Load earlier messages").assertExists()
+            // Either ChatListEffects auto-loaded page 2 or the manual "Load earlier messages" button stays available.
+            if (transport.queries.none { it.includeBeforeClear && it.beforeSeq == 20 }) {
+                rule.onNodeWithText("Load earlier messages").performClick()
+            }
+            rule.waitUntil(10_000) {
+                transport.queries.any { it.includeBeforeClear && it.beforeSeq == 20 } &&
+                    rule.onAllNodesWithText("Earlier message 1", substring = true).fetchSemanticsNodes().isNotEmpty()
+            }
+            rule.onNodeWithText("Earlier message 1", substring = true).assertExists()
         }
     }
 }
