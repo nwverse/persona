@@ -4,7 +4,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/dispatchguard"
-	"github.com/nwverse/persona/server/internal/monitorwake"
+	"github.com/nwverse/persona/server/internal/cronrule"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -95,7 +95,7 @@ func AliveBackgroundWork(c proto.Session, now time.Time) bool {
 				if !c.BackgroundWaiting {
 					return true
 				}
-				wake, _ := monitorwake.At(t, LastSessionProgress(c), now.Location())
+				wake, _ := cronrule.MonitorWake(t.Description, t.StartedAt, t.ExpiresAt, LastSessionProgress(c), now.Location())
 				if wake.After(now) {
 					return true
 				}

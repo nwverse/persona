@@ -4,7 +4,7 @@ import (
 	"slices"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/monitorwake"
+	"github.com/nwverse/persona/server/internal/cronrule"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -38,14 +38,14 @@ func waitingOnSchedule(s *proto.Session, now time.Time) bool {
 	}
 	waiting := false
 	for task := range s.BlockingBackground() {
-		if task.Command != "" || task.Status != "" || task.EndedAt != nil {
+		if task.Kind != proto.BackgroundTaskKindMonitor || task.Command != "" || task.Status != "" || task.EndedAt != nil {
 			return false
 		}
 		after := latest
 		if task.StartedAt.After(after) {
 			after = task.StartedAt
 		}
-		wake, _ := monitorwake.At(task, after, now.Location())
+		wake, _ := cronrule.MonitorWake(task.Description, task.StartedAt, task.ExpiresAt, after, now.Location())
 		if !wake.After(now) {
 			return false
 		}

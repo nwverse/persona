@@ -14,7 +14,6 @@ import (
 
 	"github.com/nwverse/persona/server/internal/cronrule"
 	"github.com/nwverse/persona/server/internal/lazyre"
-	"github.com/nwverse/persona/server/internal/monitorwake"
 	agytext "github.com/nwverse/persona/server/internal/node/agentexec/agy/agyfulltext"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy/filelinks"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -887,7 +886,7 @@ func agyHasPrefixFold(s, prefix string) bool {
 // HasValidCronDescription reports whether Hub supervision can read a recurring
 // schedule from this task description.
 func HasValidCronDescription(description string) bool {
-	return !monitorwake.Cron(description).IsZero()
+	return !cronrule.MonitorCron(description).IsZero()
 }
 
 // MergeCronDescription fills a missing schedule with a valid source schedule.
@@ -896,7 +895,7 @@ func MergeCronDescription(targetDesc, sourceCronDesc string) string {
 	if HasValidCronDescription(targetDesc) {
 		return targetDesc
 	}
-	expr := monitorwake.Cron(sourceCronDesc).Expr()
+	expr := cronrule.MonitorCron(sourceCronDesc).Expr()
 	if expr == "" {
 		return targetDesc
 	}
@@ -991,7 +990,7 @@ func agyScheduleConfig(description string, call *agyToolCall, conversation strin
 		if secs, ok := agyToolFloat(rawDur); ok && secs > 0 && secs < 1e9 {
 			duration = time.Duration(secs * float64(time.Second))
 		} else {
-			duration = monitorwake.TimerDuration(description)
+			duration = cronrule.MonitorTimerDuration(description)
 		}
 		return true, condition, duration, 0, ""
 	}

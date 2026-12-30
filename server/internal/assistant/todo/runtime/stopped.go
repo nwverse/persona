@@ -3,7 +3,7 @@ package runtime
 import (
 	"time"
 
-	"github.com/nwverse/persona/server/internal/monitorwake"
+	"github.com/nwverse/persona/server/internal/cronrule"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -92,7 +92,10 @@ func AllStoppedBackground(c proto.Session, now time.Time) (latest time.Time, wai
 	base := latest
 	var missedWake time.Time
 	for b := range c.BlockingBackground() {
-		wake, recurring := monitorwake.At(b, base, now.Location())
+		if b.Kind != proto.BackgroundTaskKindMonitor {
+			continue
+		}
+		wake, recurring := cronrule.MonitorWake(b.Description, b.StartedAt, b.ExpiresAt, base, now.Location())
 		if wake.After(now) {
 			return latest, true
 		}
