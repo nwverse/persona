@@ -1,5 +1,9 @@
 # Lessons: testing and validation
 
+- In a `synctest` bubble, a goroutine waiting for a mutex keeps virtual time from advancing (#50413).
+  If the lock holder needs a timer, even its context deadline cannot fire. For offline fleet reads, load
+  preferences as `fleetStart` does so background retries do not compete for `sentMu` during a timed store read.
+
 - One package-level map keyed by the assistant's Service kept every service the root package's tests made, and a full run
   grew to 30.9 GB (#44525). A constructor that needs one component per service stores it on the service. The rest were
   timers hours away and channel run watchers, which `endLoops` (`fake_test.go`) ends with each test.
