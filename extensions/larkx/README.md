@@ -14,6 +14,7 @@ Use Feishu as yourself through [LarkAgentX](https://github.com/cv-cat/LarkAgentX
   - `larkx_forward` forwards one known message (`chat` and `message_id`) into 1 to 5 distinct known target chats (`to`) as the signed-in user after phone confirmation. The card shows the source sender, a text excerpt and every target chat's title and id. The result lists each new message id and clearly reports rejected or uncertain targets; an uncertain target is never retried, and forwarded copies are recognized as the user's own messages so they never trigger `/agent` or command hooks.
 - **Privacy exclusions, `bot` inbox kind, local anchor seed & opt-in auto-react (0.6.0).**
   - `inbox_exclude_chats` (up to 100 chat IDs) and `inbox_exclude_direct_chats` keep private conversations out of Inbox, live snapshot, archive, history import and automatic reactions.
+  - For `inbox_triage_chats` and `inbox_exclude_chats`, copy one exact ID per entry from `larkx_chats`. Exclusion wins if an ID appears in both lists. The `connector.status` guide flags likely names, whitespace, wildcards, separators and overlaps without showing entries or looking up chats.
   - Bot/app conversations are classified under the `bot` inbox kind (default fallback tier `fyi`) instead of mixing with human DMs; `history_local_anchors` supports fast zero-RPC `fill: "local"` anchor seeding from local SQLite.
   - `auto_react_enabled` (off by default) + `auto_react_emoji` (default `OK`) adds a single acknowledgement reaction on fresh live incoming DMs and group `@`-mentions (never on history backfill or excluded chats).
 - **In-app Feishu document reader & `larkx_read_doc` (0.7.0).**
@@ -162,6 +163,50 @@ The hook runs on a channel RPC worker after claiming the ref. `channel.send` han
 - Write `{"handled":false,"fallback_text":"safe text"}` to substitute an adapter-sanitized body. Otherwise the original reply and configured suffix go through the regular sender. A timeout (default 5 seconds, maximum 30), nonzero exit or invalid output also takes this path. Keep stdout within 64 KiB.
 - Set `"fail_closed": true` on the hook (default `false`) so that a hook that cannot answer never lets the original reply out: a timeout, a nonzero exit, stdout over 64 KiB, invalid or empty output (`{}` or no `handled`), an untrusted executable, a `routes.json` that could not be reloaded, is no longer private, or changed while sending, or an unknown chat kind. The reply is then replaced by the optional one-line `fail_closed_text` (up to 500 characters, sent as plain text without the suffix) or, without it, suppressed like `{"handled":true,"suppress":true}`. A native post or image that turns out to be unsendable takes the same path unless `fallback_to_inner` applies. An explicit `{"handled":false}` still sends the original reply, and a chat outside the hook's scopes is not affected. Each closed reply is logged without its content.
 - Deduplicate deliveries by `ref` in the adapter. Set a shorter deadline for external calls. If the external service accepts a message but the adapter loses its response, local claims cannot prevent a second copy via fallback.
+
+## External outbound sender (0.30.0)
+
+A separate extension can deliver `/agent` answers itself (for example through an official API that shows a native AI mark) and claim the answer over larkx's HTTP API. There is no new setting: installing and enabling an extension that registers at the `outbound_sender` extension point turns it on; disabling or uninstalling that registration returns larkx to its regular suffix sender.
+
+larkx opens the point in its manifest (`exports.extension_points`, id `outbound_sender`, version 1). The caller's manifest declares the dependency, the contribution and the call scope:
+
+```json
+{
+  "id": "example-sender",
+  "depends": [{"id": "larkx"}],
+  "permissions": {"hub": ["extensions.call:larkx"]},
+  "contributes": {"larkx.outbound_sender": [{"id": "default"}]}
+}
+```
+
+The hub authorizes the call with the caller's own token and forwards it to larkx with `X-Persona-Role: extension` and `X-Persona-Device: extension:example-sender`. larkx accepts only that role and an id that is currently registered; `full` devices, read-only devices, other extensions and unknown ids get 403. The forwarded path has the `/api/v1/extensions/larkx` prefix removed, so the routes below are the paths larkx serves.
+
+- `GET /outbound-sender/v1/claim?wait=25` long-polls (at most 25 seconds) for one answer. `200 {"offer": null}` when nothing is available; otherwise the offer is:
+
+  ```json
+  {
+    "ref": "channel:<ref>",
+    "body": "the final Markdown answer without the AI suffix",
+    "chat_id": "…",
+    "message_id": "the original request message id",
+    "open_chat_id": "…",
+    "in_thread": true,
+    "requested_at": "2026-12-30T12:00:00Z",
+    "summary": "a short one-line summary of the request",
+    "deadline": "2026-12-30T12:00:25Z"
+  }
+  ```
+
+  `open_chat_id` is included only when larkx already has it cached; it is never fetched for this call. If the sender needs it and it is absent, report failure rather than sending to a guessed destination. `message_id` is always the request itself; with `agent_quoted_reply_target` set to `quoted`, the offer does not name the quoted message larkx would have answered under.
+- `POST /outbound-sender/v1/report` with `{"ref": "…", "ok": true, "message_id": "om_…", "text": "the text actually sent"}` confirms delivery. `message_id` is optional; `text` lets larkx match the read-back when the delivered text differs from `body`. On definite failure send `{"ref": "…", "ok": false}`. A report after the deadline, for another registration or for an unknown ref is rejected (409/404).
+
+Only a final `answer` is offered, and only when there is exactly one registration, that sender has an open claim, the matched route has no `outbound_hook`, and the body would not itself trigger `/agent`, a route or command thread, a command hook, or a self-mention. Guest replies, reaction triggers, pushes, progress edits and answers the owner asked to post top-level in the group (`--direct`) never use this point. One claim request receives at most one offer; keep two or more claim requests open concurrently so a reply is not self-sent in the gap between polls.
+
+The same reply (`ref`) is handed out at most once, also after a failed fallback send or a restart. One `channel.send` waits for its result; another call for the same `ref` meanwhile gets the usual "may already have been sent" answer and sends nothing, and a retry after completion returns the stored result. After a restart, a retry waits for the original report until its deadline and then sends the suffix message without offering the body again.
+
+larkx persists an account/chat/text fingerprint before handing the body over; a read-back without the suffix is then recognized and its message id is remembered. Before the deadline a recognized echo counts as success and finishes the request with the done reaction; the echo of a confirmed delivery is recognized even when it is read after the deadline. If nobody claims, the sender reports failure, or the deadline passes without a report or a recognized echo, larkx sends the answer itself once with the existing suffix. If the external sender actually completed the delivery just before that deadline, the fallback can rarely produce a duplicate, so report success promptly.
+
+Read-back recognition works for answers sent as a text or rich-text (`POST`) message. It ignores the message title, whitespace and Markdown syntax, and keeps every word, number and other punctuation mark, so a changed answer is a different message. A message sent before the request never counts, and one message confirms at most one delivery. Paragraphs, headings (levels 1 to 3), bullet, numbered and nested lists, bold, italic, links, inline code, code blocks, quotes, rules, mentions and native Markdown blocks (tables included) are recognized. An interactive card is not recognized by its body, and neither is an answer whose list numbers were changed, whose table was redrawn as text, or whose words were edited without passing the final `text` in the report. Report success promptly in every case; for a card it is the only confirmation larkx gets.
 
 ## Send real mentions
 
@@ -376,6 +421,8 @@ With `agent_reply_in_thread` disabled, answers outside a topic quote your own re
 
 A structured `agent_command_threads` rule can override the global switch for one command with a native boolean `"reply_in_thread"`: `"reply_in_thread": true` opens a thread under that command's request for both its `ack_text` acknowledgement and its final answer, while `"reply_in_thread": false` quotes the request in the main stream. Omit the field (or use a plain `/command` entry) to follow `agent_reply_in_thread`. The value is strict: only JSON `true`/`false` is accepted, and strings, numbers and `null` reject the rule at startup. The `agent_quoted_reply_target` root choice applies to the command-level thread as well, and a request already inside a topic always answers in that topic even when the command sets `reply_in_thread` to `false`.
 
+If a command rule sets `"reset_flag": "--direct"`, that flag remains the command's session-reset token (case-insensitive) and is not also treated as the turn-level top-level delivery marker. For another reset flag, `--direct` keeps its usual delivery meaning, whether it appears before or after the reset flag.
+
 For an individual owner request in a regular group, an explicit `--direct` immediately after the configured prefix (for example `/agent --direct …` or `/buddy --direct …`) or a narrow instruction such as `直接回复`, `直接发到群里`, `普通消息回复`, `不要开话题`, `reply directly in chat`, `top-level message`, or `not in a thread` overrides those defaults for that turn. The marker is removed from the prompt; natural-language text remains part of the request. Negated or merely explanatory mentions do not enable it. The decision is persisted by request id from the owner's original inbound text and checked again before delivery, so a restart or a later edit cannot change it. The single automatic final answer still goes through `channel.send`, with AI suffix, resolved `@name` mentions, Markdown rendering and send-once claims unchanged; it is one ordinary main-chat message with no root, parent or thread reference, never an `at_all` send. DMs keep their existing placement. Topic groups and chats whose mode cannot be verified stay in their original topic because an unanchored send would open another topic. Trusted non-owner senders and guest visitors can never enable this mode, and quoted/history text or model tool parameters are not instructions for it. In this first phase the placement change applies to the automatic text answer; image/file tool deliveries and later `channel_reply` messages retain the existing topic behaviour.
 
 ## Command hooks
@@ -392,7 +439,7 @@ Turn on the channel's "Send notifications here too" (推送也发到这里) or "
 
 The `outbound_send` connector capability integrates with the hub's owner-approved sender flow and scoped Agent communication grants ([core integration](https://github.com/nwverse/persona/pull/22499)). Adding this capability may require approving the extension upgrade. It does not enable the hub's default-off Agent communication setting or create a grant.
 
-`connector.outbound.prepare` is read-only: it verifies an **existing conversation id**, offers the signed-in user identity, and classifies the verified destination as `owner_dm` or `group`. It never searches for a substitute or guesses from cached messages. Unknown conversation ids and signed-out accounts return a disabled option. As of 0.4.21, a numeric **user id** from a scoped communication grant may instead be resolved through `chats.CheckP2PChatsExistByUser` (`chatterChatMap`), a read-only lookup that does not create a chat. The returned conversation is then independently verified as `owner_dm`; a missing mapping, group destination or changed mapping at send time is refused. Conversation ids from `larkx_chats` remain valid. Person ids from ordinary `larkx_send` flows are not automatically accepted outside this owner-authorized transport.
+`connector.outbound.prepare` is read-only: it verifies an **existing conversation id**, offers the signed-in user identity, and classifies the verified destination as `owner_dm` or `group`. It never searches for a substitute or guesses from cached messages. Unknown conversation ids and signed-out accounts return a disabled option. A sender picker lookup may omit the draft text (empty `text` and no mentions): the destination checks still apply and the option is offered, while `connector.outbound.send` still requires non-empty text. As of 0.4.21, a numeric **user id** from a scoped communication grant may instead be resolved through `chats.CheckP2PChatsExistByUser` (`chatterChatMap`), a read-only lookup that does not create a chat. The returned conversation is then independently verified as `owner_dm`; a missing mapping, group destination or changed mapping at send time is refused. Conversation ids from `larkx_chats` remain valid. Person ids from ordinary `larkx_send` flows are not automatically accepted outside this owner-authorized transport.
 
 For a regular Lark CLI Inbox reply, the picker can offer the signed-in account even when the source includes a message reference. Choosing this option posts **a new message in the same chat**, without a quote. The extension first checks up to 100 recent conversations for an exact live open chat ID match. If that fails, a supporting hub can ask the original Lark CLI source to verify the reply and convert the chat ID in both directions under the same app profile. For this second lookup LarkAgentX checks the exact numeric chat against the signed-in account, including its type and visibility, before offering the sender and again before delivery. It never treats this chat ID as a person. Older hubs and tenants without ID exchange retain the recent-chat lookup. The hub must remove the foreign reference at dispatch. Thread replies stay blocked.
 
