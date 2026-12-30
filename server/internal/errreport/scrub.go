@@ -134,7 +134,7 @@ func (s *Scrubber) Text(v string) string {
 		p := urlRe.FindStringSubmatch(m)
 		return p[1] + "://<host>" + p[3]
 	})
-	v = schemeSecret.ReplaceAllString(v, "${1}${2}"+Redacted)
+	v = MaskSchemeCredentials(v)
 	v = namedSecret.ReplaceAllString(v, "${1}${2}"+Redacted)
 	v = codeSecret.ReplaceAllString(v, "${1}${2}"+Redacted)
 	v = tokenLike.ReplaceAllString(v, Redacted)
@@ -484,4 +484,9 @@ func cut(v string, n int) string {
 		n--
 	}
 	return v[:n]
+}
+
+// MaskSchemeCredentials removes only the value after an authentication scheme.
+func MaskSchemeCredentials(v string) string {
+	return schemeSecret.ReplaceAllString(v, "${1}${2}"+Redacted)
 }

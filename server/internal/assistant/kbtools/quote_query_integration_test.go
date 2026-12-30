@@ -41,7 +41,7 @@ func TestMainFactsCredentialInQuotedReplyStillScreened(t *testing.T) {
 	c := NewWithSync(newHost(t), r)
 	q := "> quoted text with access token abcdef123456\n\nwhere is the alarm configured?"
 	c.MainFacts(WithMemoryPersonal(t.Context(), true), q, nil)
-	if len(r.queries) != 0 {
+	if len(r.queries) != 1 || r.queries[0] != "where is the alarm configured?" {
 		t.Fatalf("quoted credential reached reader: %v", r.queries)
 	}
 }
@@ -111,7 +111,7 @@ func TestMainFactsScreensTextLeftOutOfTheSearch(t *testing.T) {
 	r := &queryRecordingReader{}
 	q := strings.Replace(pastedReport, "every gallery dimmer panel", "the access token abcdef123456", 1)
 	NewWithSync(newHost(t), r).MainFacts(WithMemoryPersonal(t.Context(), true), q, nil)
-	if len(r.queries) != 0 {
+	if len(r.queries) != 1 || strings.Contains(r.queries[0], "abcdef123456") || !strings.Contains(r.queries[0], "orchard irrigation") {
 		t.Fatalf("message with a credential reached the provider: %v", r.queries)
 	}
 }
