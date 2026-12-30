@@ -38,7 +38,13 @@ type storageDecision struct {
 	request extwire.StorageRequestID
 }
 
-func (r *Registry) offerReinstall(ctx context.Context, pv *Preview) error {
+// A built-in handoff can replace a stop shell. Whether the store inserts
+// or updates the installation row says nothing about its retained data.
+func (pv *Preview) preparesReinstall() bool {
+	return !pv.Upgrade || pv.builtinHandoff
+}
+
+func (r *Registry) offerReinstall(ctx context.Context, pv *Preview, cur *Extension) error {
 	m := pv.Manifest
 	store, ok := r.store.(reconnectStore)
 	if !ok || m.Permissions.Storage == nil && m.Permissions.Secrets == nil {
@@ -53,10 +59,24 @@ func (r *Registry) offerReinstall(ctx context.Context, pv *Preview) error {
 		}
 		return err
 	}
+	// An enabled predecessor continues in place even before its first write.
+	// A persisted stop shell needs a retirement and an unused target.
+	predecessor := r.dormant[m.ID]
+	if cur != nil {
+		predecessor = cur.Record
+	}
+	if predecessor.Enabled || !predecessor.InstalledAt.IsZero() && row.ExpectedRetention.IsZero() {
+		return nil
+	}
+	row.InstalledAt = predecessor.InstalledAt
 	offer, err := store.ExtensionReconnect(ctx, row, r.storage.initial)
 	if err != nil {
 		return err
 	}
+	if offer != nil && offer.Occupied {
+		return nil
+	}
+	pv.reviewStorage = true
 	pv.offer = r.storage.bind(row, pv.ID, offer)
 	return nil
 }
@@ -125,12 +145,6 @@ func (pv *Preview) checkChoices(consent PreviewRef) error {
 		return ErrStorageChoiceChanged
 	}
 	return nil
-}
-
-func (r *Registry) planStorage(row *Record, pv *Preview, choice extwire.StorageRequestID) {
-	if _, ok := r.store.(reconnectStore); ok && (row.Granted.Storage != nil || row.Granted.Secrets != nil) {
-		row.Reconnect = &storageDecision{r.storage, pv.ID, choice}
-	}
 }
 
 func (s *storageDecision) Initial() json.RawMessage { return s.initial }

@@ -1,4 +1,4 @@
-import { useId, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { formatDate, formatNumber, t } from "../../i18n";
 import { bytes } from "../../lib/format";
 import { Button, toast } from "../../ui/atoms";
@@ -50,6 +50,11 @@ export function ReconnectExisting({ extension, offer, onChanged }: {
   const [selected, select] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
   if (offer.occupied) return <p className="rounded-control bg-inset px-3 py-2 text-label leading-relaxed text-ink-2">{t("admin-pages-extensions.reconnect_occupied")}</p>;
   const item = offer.items.find((i) => i.request_id === selected);
   const reconnect = async () => {
@@ -58,6 +63,7 @@ export function ReconnectExisting({ extension, offer, onChanged }: {
     setError("");
     try {
       await reconnectExtension(extension.id, item.source, selected, assistantId);
+      if (!mounted.current) return;
       onChanged({ ...extension, reconnect: undefined });
       toast(t("admin-pages-extensions.reconnect_done"), "ok");
     } catch (e) {

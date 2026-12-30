@@ -613,13 +613,14 @@ func (r *Registry) validatePlan(ctx context.Context, id, previewID, digest strin
 		// Overwrite on every install/upgrade, including a return to unsigned code.
 		row.MarketKey = pv.verifiedMarketKey
 		row.PackageDigest = pv.fingerprint
+		priorConfig := row.Config
 		discard := pv == main && consent.DiscardRetained
 		if discard {
 			freshHandoff := pv.builtinHandoff && old != nil && old.Record.freshBuiltinShell()
 			if !row.NewInstallation || !freshHandoff && (old != nil || pv.Upgrade || row.BuiltinPredecessor) {
 				return nil, ErrIdentity
 			}
-		} else if row.NewInstallation || pv.builtinHandoff || r.yielding(old) {
+		} else if pv.preparesReinstall() {
 			if pv.builtinHandoff && autoHandoff {
 				// The unattended handoff only continues the live installation.
 				// An uninstalled retained slot may hold another generation's
@@ -633,8 +634,8 @@ func (r *Registry) validatePlan(ctx context.Context, id, previewID, digest strin
 			if err := r.prepareReinstall(ctx, &row); err != nil {
 				return nil, err
 			}
-			if row.NewInstallation || !row.ExpectedRetention.IsZero() {
-				r.planStorage(&row, pv, consent.StorageChoices[pv.ID])
+			if pv.reviewStorage {
+				row.Reconnect = &storageDecision{r.storage, pv.ID, consent.StorageChoices[pv.ID]}
 			}
 		}
 		row.WebBundleLineage = nextWebBundleLineage(old, row.MarketKey, pv.webBundles)
@@ -672,8 +673,8 @@ func (r *Registry) validatePlan(ctx context.Context, id, previewID, digest strin
 			return nil, err
 		}
 		if !row.ExpectedRetention.IsZero() {
-			if pv.builtinHandoff && string(compactConfig(old.Record.Config)) != "{}" {
-				row.Config = old.Record.Config
+			if row.BuiltinPredecessor && string(compactConfig(priorConfig)) != "{}" {
+				row.Config = priorConfig
 			} else {
 				row.Config = candidate.Schema.preferences(row.Config)
 			}

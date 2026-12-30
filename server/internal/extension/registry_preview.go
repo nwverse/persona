@@ -63,6 +63,7 @@ type Preview struct {
 	official              bool // the market signed this package with an official key
 	marketSpec, marketKey string
 	builtinHandoff        bool
+	reviewStorage         bool         // recheck this preview's storage choices in the installation transaction
 	marketRebind          bool         // same-version upgrade rebinding a non-market install to a market
 	verifiedMarketKey     string       // verified entry and package, separate from the mutable market's pin
 	fingerprint           string       // all staged package bytes/modes as approved at preview
@@ -467,8 +468,8 @@ func (r *Registry) previewIdentity(ctx context.Context, src Source, upgrade, ren
 		pv.Permissions = ExplainWith(i18n.Default, m, pv.config)
 		pv.AddedPermissions = AddedWith(i18n.Default, cur.Full, m, pv.config)
 	}
-	if !pv.Upgrade || pv.builtinHandoff && cur.Record.freshBuiltinShell() {
-		if err := r.offerReinstall(ctx, pv); err != nil {
+	if pv.preparesReinstall() {
+		if err := r.offerReinstall(ctx, pv, cur); err != nil {
 			return fail(err)
 		}
 	}

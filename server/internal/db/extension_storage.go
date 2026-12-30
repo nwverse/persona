@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"slices"
-	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -822,6 +821,18 @@ func (d *DB) PurgeExtensionRetention(ctx context.Context, id string, install []e
 	if occupied {
 		return false, extension.ErrIdentity
 	}
+	// A pack member may reconnect while the main package discards its data.
+	// Lock the installations and take the storage budget before the purge
+	// locks any retained space or its health authority.
+	ordered := extensionLockOrder(install)
+	for _, row := range ordered {
+		if err := putExtension(ctx, tx, row); err != nil {
+			return false, err
+		}
+	}
+	if err := d.reconnectPlan(ctx, tx, ordered); err != nil {
+		return false, err
+	}
 	recordSpaces, err := tx.Query(ctx, `SELECT id FROM extension_storage_spaces WHERE retained AND extension_key=$1 FOR UPDATE`, id)
 	if err != nil {
 		return false, err
@@ -847,16 +858,6 @@ func (d *DB) PurgeExtensionRetention(ctx context.Context, id string, install []e
 		if err := stopPurgedImport(ctx, tx, id, slot); err != nil {
 			return false, err
 		}
-	}
-	ordered := slices.Clone(install)
-	slices.SortFunc(ordered, func(left, right extension.Record) int { return strings.Compare(left.StorageKey(), right.StorageKey()) })
-	for _, row := range ordered {
-		if err := putExtension(ctx, tx, row); err != nil {
-			return false, err
-		}
-	}
-	if err := d.reconnectPlan(ctx, tx, ordered); err != nil {
-		return false, err
 	}
 	return found || len(spaceIDs) != 0 || sources.RowsAffected() != 0, extensionCommitResult(tx.Commit(ctx))
 }
