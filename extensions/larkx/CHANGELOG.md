@@ -7,6 +7,16 @@
 - Persist the verified `chat_id` on `reaction_triggers` (with an idempotent SQLite `ALTER TABLE` migration) and share chat-kind consistency validation between hand-over and pre-send checks; re-verify signed-in account, bound `chat_id`, recall/delete state, chat-kind consistency, exclusions, and `/agent` chat filters before `channel.send`, right before registering an `outbound_sender` offer (after `_external_body_blocked()`), and right before uploading media in `larkx_send` (releasing the claim and returning the confirmation card with zero upload on failure). Legacy rows without a bound `chat_id` fail closed.
 - Persist active progress reactions (`active_reactions`) alongside per-request `pending_reactions` (`target` column migration) so progress survives restarts, intermediate `note`/`ask` messages keep `OnIt`, hub-folded same-thread reactions settle cleanly on the final anchor without clearing independent `work_receipt` rows, and `OnIt` swaps to `DONE` only once every active and deferred request on that message has finished. All existing safety guards remain intact.
 
+## 0.30.2 - 2026-12-30
+
+- Keep explicit top-level delivery instructions effective when the following task text contains explanatory words or a question, while still treating questions about the delivery setting itself as informational.
+- Preserve `agent_command_threads` session-reset behavior when a command rule configures `reset_flag: "--direct"`; the token is consumed by that command route instead of also changing the reply placement.
+- Require interrogative context before treating post-separator configuration or rule text as a delivery-setting question, preserve terminal question marks when no task separator follows the instruction, and recognize postposed enablement questions.
+
+## 0.30.1 - 2026-12-30
+
+- Never take an older message with the same words for the echo of an externally delivered reply. Reading history while an extension was still sending could confirm the delivery with a message from before the request, so the reply was neither sent by larkx nor accepted as reported. A message now counts only when Feishu dates it no earlier than the request, and it confirms at most one delivery.
+
 ## 0.30.0 - 2026-12-30
 
 - Open the `outbound_sender` extension point: an installed, enabled extension that registers at it can claim `/agent` answers through the extension HTTP API and deliver them externally without the AI-answer suffix. With zero or more than one registrant, no live claim, an `outbound_hook` route, or a body that would trigger `/agent`, a route, a command hook or a self-mention, larkx sends the reply itself with the existing suffix.
