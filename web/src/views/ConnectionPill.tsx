@@ -216,7 +216,7 @@ function ConnectionPillBody({ conn, link, deps }: { conn: Conn; link: ConnLink; 
 
   useEffect(() => {
     if (!allowDetails && open) setOpen(false);
-  }, [allowDetails, open]);
+  }, [allowDetails, open, setOpen]);
 
   useEffect(() => {
     if (!open) return;
@@ -230,7 +230,7 @@ function ConnectionPillBody({ conn, link, deps }: { conn: Conn; link: ConnLink; 
       removeEventListener("pointerdown", down, true);
       removeEventListener("keydown", key);
     };
-  }, [open]);
+  }, [open, setOpen]);
 
   return (
     <ConnectionPillView
