@@ -863,16 +863,18 @@ function PaletteView({
     if (!settingsSearchOn || !settingsMod) return [];
     const found = settingsMod.searchPaletteSettings(text, {
       features,
+      assistant,
+      manager,
+      controlledScope,
       hasInboxSources: features.includes("inbox_sources"),
       hasWebShells: false,
-      taskWorkspace: features.includes("task_contracts"),
       expandAll: settingsExpandedFor === text.trim(),
     });
     if (found.rows.length === 0) return [];
     if (!found.truncated) return found.rows;
     const tailScore = found.rows[found.rows.length - 1]!.score;
     return [...found.rows, { kind: "settings-more", key: "settings:more", totalCount: found.totalCount, score: tailScore }];
-  }, [settingsSearchOn, settingsMod, text, features, settingsExpandedFor, settingsRev]);
+  }, [settingsSearchOn, settingsMod, text, features, assistant, manager, controlledScope, settingsExpandedFor, settingsRev]);
 
   const hits = useMemo((): Row[] => {
     if (mode !== "jump") return EMPTY_ROWS;

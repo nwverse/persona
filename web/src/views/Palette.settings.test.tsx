@@ -3,7 +3,9 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { registerModule, resetModulesForTest } from "../core/module-host";
 import { initI18n, t } from "../i18n";
+import { taskWorkspace } from "../modules/task-workspace/module";
 import { setAgentDetails } from "../lib/context-usage";
 import { attentionSoundEnabled, setAttentionSoundEnabled } from "../lib/attention";
 import type { PaletteCommand } from "../lib/palette";
@@ -361,9 +363,9 @@ describe("Cmd+K Palette settings search & VS Code-style quick toggles", () => {
     expect(runSplit).toHaveBeenCalledTimes(1);
   });
 
-  it("caps settings hits by default and expands inline when clicking 'Show all matching settings'", async () => {
+  it("caps settings hits by default and expands inline to reveal all matches even beyond 24", async () => {
     const onClose = vi.fn();
-    await mount(makeProps({ query: "Agent", onClose }));
+    await mount(makeProps({ query: "e", onClose }));
 
     const initialCount = document.querySelectorAll("[data-setting-anchor]").length;
     expect(initialCount).toBeLessThanOrEqual(6);
@@ -373,6 +375,82 @@ describe("Cmd+K Palette settings search & VS Code-style quick toggles", () => {
     await act(async () => moreBtn!.click());
     await flush();
     expect(onClose).not.toHaveBeenCalled();
-    expect(document.querySelectorAll("[data-setting-anchor]").length).toBeGreaterThan(initialCount);
+    expect(document.querySelectorAll("[data-setting-anchor]").length).toBeGreaterThan(24);
+    expect(document.querySelector("[data-settings-show-more]")).toBeNull();
+  });
+
+  it("routes direction-notes to task-workspace when tasks_contracts_v1 is enabled and to memory otherwise", async () => {
+    registerModule(taskWorkspace);
+    try {
+      const onNavigateSetting = vi.fn();
+      await mount(makeProps({
+        query: t("settings-directionnotes.title"),
+        features: ["tasks_contracts_v1"],
+        onNavigateSetting,
+      }));
+
+      const row = document.querySelector<HTMLButtonElement>('[data-setting-anchor="direction-notes"]');
+      expect(row).not.toBeNull();
+      await act(async () => row!.click());
+      expect(onNavigateSetting).toHaveBeenCalledWith("/settings?tab=integrations&integration=builtin_module%3Atask-workspace#direction-notes");
+
+      onNavigateSetting.mockClear();
+      await mount(makeProps({
+        query: t("settings-directionnotes.title"),
+        features: [],
+        onNavigateSetting,
+      }));
+      const memoryRow = document.querySelector<HTMLButtonElement>('[data-setting-anchor="direction-notes"]');
+      expect(memoryRow).not.toBeNull();
+      await act(async () => memoryRow!.click());
+      expect(onNavigateSetting).toHaveBeenCalledWith("/settings?tab=memory#direction-notes");
+    } finally {
+      resetModulesForTest();
+    }
+  });
+
+  it("passes assistant feature placement and direction_decisions_wait availability into palette settings search", async () => {
+    const onNavigateSetting = vi.fn();
+    const promotedAssistant: AssistantInfo = {
+      ...ASSISTANT,
+      manager: "test-manager",
+      features: [
+        {
+          id: "sidebar_keep_place",
+          stage: "stable",
+          effective: true,
+          source: "channel",
+          display_placement: "advanced",
+          settings_target: "appearance.sidebar-keep-place",
+        },
+      ],
+    };
+
+    await mount(makeProps({
+      query: t("settings-labs.sidebar_keep_place_title"),
+      assistant: promotedAssistant,
+      onNavigateSetting,
+    }));
+    const promotedRow = document.querySelector<HTMLButtonElement>('[data-setting-anchor="sidebar-keep-place"]');
+    expect(promotedRow).not.toBeNull();
+    await act(async () => promotedRow!.click());
+    expect(onNavigateSetting).toHaveBeenCalledWith("/settings?tab=appearance#sidebar-keep-place");
+
+    // Older hub without direction_decisions_wait omits the row; newer hub with boolean field includes it.
+    await mount(makeProps({
+      query: t("settings-assistantsettings.direction_decisions_wait"),
+      assistant: promotedAssistant,
+    }));
+    expect(document.querySelector('[data-setting-anchor="direction-decisions-wait"]')).toBeNull();
+
+    const newerAssistant = {
+      ...promotedAssistant,
+      direction_decisions_wait: true,
+    } as NonNullable<PaletteProps["assistant"]>;
+    await mount(makeProps({
+      query: t("settings-assistantsettings.direction_decisions_wait"),
+      assistant: newerAssistant,
+    }));
+    expect(document.querySelector('[data-setting-anchor="direction-decisions-wait"]')).not.toBeNull();
   });
 });

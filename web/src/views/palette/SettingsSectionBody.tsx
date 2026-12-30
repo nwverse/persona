@@ -1,11 +1,14 @@
 // Lazy-loaded Settings search & VS Code-style quick setting toggles for the Cmd+K Palette.
 // Loaded on demand only when the user types a jump query so first-screen and idle-tier budgets stay untouched.
+import { moduleOn } from "../../core/module-host";
 import { t } from "../../i18n";
+import { sameManager } from "../../lib/manager-choice";
+import { currentRoster } from "../../lib/managers";
 import { appCommands, contextCommands, filterCommands, type PaletteCommand, type PaletteContext } from "../../lib/palette";
 import { textScore } from "../../lib/palette-search";
 import type { Bindings } from "../../lib/shortcuts";
 import { SCOPE_LABEL, SHORTCUTS } from "../../lib/shortcut-labels";
-import type { Machine } from "../../lib/types";
+import type { AssistantInfo, FeatureDecision, Machine } from "../../lib/types";
 import { agentDefaultView } from "../../lib/agent-default-view";
 import { setAgentDefaultView } from "../../lib/agent-default-view-write";
 import { agentEngineBadgeShown, agentIconBackdrop, setAgentEngineBadgeShown, setAgentIconBackdrop } from "../../lib/agent-avatar-style";
@@ -71,9 +74,14 @@ export interface SettingsMoreRow {
 
 export interface PaletteSettingsContext {
   features: readonly string[];
+  assistant?: AssistantInfo | null;
+  assistantFeatures?: readonly FeatureDecision[] | null;
+  hasDirectionDecisionsWait?: boolean;
   hasInboxSources?: boolean;
   hasWebShells?: boolean;
   taskWorkspace?: boolean;
+  manager?: string;
+  controlledScope?: boolean;
 }
 
 interface QuickSettingSpec {
@@ -219,7 +227,6 @@ const QUICK_SETTINGS: Record<string, QuickSettingSpec> = {
 export const QUICK_SETTING_ANCHORS = Object.keys(QUICK_SETTINGS);
 
 export const DEFAULT_SETTINGS_LIMIT = 6;
-export const EXPANDED_SETTINGS_LIMIT = 24;
 export const JUMP_COMMAND_LIMIT = 4;
 
 export interface PaletteCommandSearchContext {
@@ -285,6 +292,15 @@ function settingsRoute(category: V2CategoryId, sub?: string, anchor?: string): s
   return `/settings?${q.toString()}${anchor ? `#${encodeURIComponent(anchor)}` : ""}`;
 }
 
+function resolveTaskWorkspace(ctx: PaletteSettingsContext): boolean {
+  if (ctx.taskWorkspace !== undefined) return ctx.taskWorkspace;
+  const hubContracts = ctx.features.includes("tasks_contracts_v1");
+  const roster = ctx.controlledScope ? null : currentRoster();
+  const entry = roster?.managers.find((m) => sameManager(m.id, ctx.manager));
+  const taskContracts = entry ? entry.tasks_contracts_v1 === true : hubContracts;
+  return taskContracts && moduleOn("task-workspace");
+}
+
 export function searchPaletteSettings(
   query: string,
   ctx: PaletteSettingsContext & { expandAll?: boolean },
@@ -292,12 +308,26 @@ export function searchPaletteSettings(
   const trimmed = query.trim();
   if (!trimmed) return { rows: [], totalCount: 0, truncated: false };
 
+  const shownAssistant =
+    ctx.assistant && (!ctx.manager || sameManager(ctx.assistant.manager, ctx.manager))
+      ? ctx.assistant
+      : null;
+  const assistantFeatures =
+    ctx.assistantFeatures !== undefined
+      ? ctx.assistantFeatures
+      : (shownAssistant?.features ?? ctx.assistant?.features ?? null);
+  const hasDirectionDecisionsWait =
+    ctx.hasDirectionDecisionsWait !== undefined
+      ? ctx.hasDirectionDecisionsWait
+      : typeof (shownAssistant as unknown as Record<string, unknown> | null)?.direction_decisions_wait === "boolean";
+
   const found = searchV2Settings(
     trimmed,
     ctx.hasInboxSources ?? false,
     ctx.hasWebShells ?? false,
-    ctx.taskWorkspace ?? false,
-    null,
+    resolveTaskWorkspace(ctx),
+    assistantFeatures,
+    hasDirectionDecisionsWait,
   );
 
   const out: SettingRow[] = [];
@@ -349,11 +379,11 @@ export function searchPaletteSettings(
   }
 
   out.sort((a, b) => b.score - a.score);
-  const limit = ctx.expandAll ? EXPANDED_SETTINGS_LIMIT : DEFAULT_SETTINGS_LIMIT;
+  const rows = ctx.expandAll ? out : out.slice(0, DEFAULT_SETTINGS_LIMIT);
   return {
-    rows: out.slice(0, limit),
+    rows,
     totalCount: out.length,
-    truncated: out.length > limit,
+    truncated: !ctx.expandAll && out.length > DEFAULT_SETTINGS_LIMIT,
   };
 }
 
