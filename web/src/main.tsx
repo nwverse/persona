@@ -14,12 +14,6 @@ import { deferMainRestCatalog } from "./lib/first-screen-gate";
 import { startEarlyReads } from "./lib/early-reads";
 import { settleSidebarConversationTreeMigration } from "./lib/sidebar-conversation-tree";
 
-// Deliver reports persisted by an earlier page load without putting the queue in the first-screen bundle.
-void import("./lib/diagnostic-report-queue").then((m) => {
-  m.startDiagnosticReportQueue(m.sharedDiagnosticReportQueue());
-});
-void import("./views/FirstScreenStall").then((m) => m.startFirstScreenController());
-
 const boot = window as Window & {
   __personaBootProgress?: (stage: string) => void;
   __personaBootOk?: () => void;

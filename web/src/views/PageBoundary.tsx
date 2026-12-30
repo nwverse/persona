@@ -9,7 +9,7 @@ import { isChunkError, reloadClearingShell, reloadForStaleChunk, reloadIfStaleBu
 
 export { isChunkError, reloadForStaleChunk, reloadIfStaleBuild, reloadPage, reloadsFor };
 
-export class PageBoundary extends Component<{ children: ReactNode; page: string }, { error: unknown }> {
+export class PageBoundary extends Component<{ children: ReactNode; page: string; onError?: () => void }, { error: unknown }> {
   state = { error: null as unknown };
 
   static getDerivedStateFromError(error: unknown) {
@@ -17,6 +17,7 @@ export class PageBoundary extends Component<{ children: ReactNode; page: string 
   }
 
   componentDidCatch(error: unknown, info: ErrorInfo) {
+    this.props.onError?.();
     const report = () => reportBoundary(error, "page_boundary", isChunkError(error), info.componentStack);
     // shown to the user: a render crash (fatal), or a chunk that still would not load after the reload (warning). The
     // first chunk failure on a confirmed redeploy, which only reloads, is the expected cost of a redeploy and not reported.
