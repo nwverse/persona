@@ -383,5 +383,9 @@ struct AnnualReviewTests {
         #expect(presentation.months[9].isPeak)
         #expect(presentation.peakDayTokensText == "6.4M")
         #expect(presentation.agents.first?.title == "Claude Code")
+        #expect(AnnualReviewPresentation.monthIndex(atX: 0, totalWidth: 360, count: 12) == 0)
+        #expect(AnnualReviewPresentation.monthIndex(atX: 280, totalWidth: 360, count: 12) == 9)
+        #expect(AnnualReviewPresentation.monthIndex(atX: 360, totalWidth: 360, count: 12) == 11)
+        #expect(AnnualReviewPresentation.monthIndex(atX: 10, totalWidth: 0, count: 12) == nil)
     }
 }

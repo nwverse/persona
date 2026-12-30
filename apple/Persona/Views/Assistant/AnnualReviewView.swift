@@ -55,12 +55,12 @@ struct AnnualReviewPresentationDriver: View {
 /// Lightweight warm-paper re-entry banner shown in `TokenUsageContent` while inside the annual review window with usage.
 struct AnnualReviewBannerCard: View {
     let review: AnnualReview
-    let open: () -> Void
+    let expand: () -> Void
 
     var body: some View {
         let yearText = String(review.year)
         let shape = RoundedRectangle(cornerRadius: Theme.AnnualReview.innerRadius, style: .continuous)
-        Button(action: open) {
+        Button(action: expand) {
             HStack(spacing: Theme.Space.m) {
                 Image("AnnualReviewHero")
                     .resizable()
@@ -131,6 +131,7 @@ struct AnnualReviewSheet: View {
 
     @State private var presentation: AnnualReviewPresentation
     @State private var selectedMonth: Int?
+    @State private var monthChartWidth: CGFloat = 0
     @State private var promptExpanded = false
     @State private var promptText: String
 
@@ -158,6 +159,47 @@ struct AnnualReviewSheet: View {
         return presentation.months.last
     }
 
+    private func dismiss() {
+        coordinator.dismiss(in: model)
+    }
+
+    private func toggleExpanded() {
+        withAnimation(Theme.Motion.standard) {
+            promptExpanded.toggle()
+        }
+    }
+
+    private func restore() {
+        promptText = defaultPrompt
+    }
+
+    private func sendMessage() {
+        Task {
+            await coordinator.sendLetter(prompt: promptText, review: review, in: model)
+        }
+    }
+
+    private func selectMonth(atX x: CGFloat) {
+        guard let idx = AnnualReviewPresentation.monthIndex(
+            atX: Double(x),
+            totalWidth: Double(monthChartWidth),
+            count: presentation.months.count
+        ) else { return }
+        let target = presentation.months[idx].month
+        withAnimation(Theme.Motion.standard) {
+            selectedMonth = target
+        }
+    }
+
+    private func stepSelectedMonth(by delta: Int) {
+        guard !presentation.months.isEmpty else { return }
+        let current = inspectedMonth?.month ?? presentation.months.first?.month ?? 1
+        let next = min(max(current + delta, 1), presentation.months.count)
+        withAnimation(Theme.Motion.standard) {
+            selectedMonth = next
+        }
+    }
+
     var body: some View {
         NavigationStack {
             ScrollView {
@@ -183,9 +225,7 @@ struct AnnualReviewSheet: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button {
-                        coordinator.dismiss(in: model)
-                    } label: {
+                    Button(role: .cancel, action: dismiss) {
                         ThemedIcon(Theme.Icon.close)
                             .font(Theme.Font.bodyStrong)
                             .foregroundStyle(Theme.AnnualReview.inkSecondary)
@@ -461,6 +501,29 @@ struct AnnualReviewSheet: View {
                         monthBarColumn(item)
                     }
                 }
+                .contentShape(Rectangle())
+                .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width in
+                    if width.isFinite, width > 0 { monthChartWidth = width }
+                }
+                .onTapGesture(coordinateSpace: .local) { point in
+                    selectMonth(atX: point.x)
+                }
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(
+                    String(localized: "Monthly Rhythm [Annual Review]", comment: "Annual review 12-month bar chart section title")
+                )
+                .accessibilityValue(
+                    inspectedMonth.map {
+                        "\($0.fullLabel), \(String(localized: "\($0.totalText) tokens", comment: "Annual review selected month token count"))"
+                    } ?? ""
+                )
+                .accessibilityAdjustableAction { direction in
+                    switch direction {
+                    case .increment: stepSelectedMonth(by: 1)
+                    case .decrement: stepSelectedMonth(by: -1)
+                    @unknown default: break
+                    }
+                }
                 .padding(.top, Theme.Space.xs)
             }
         }
@@ -481,53 +544,41 @@ struct AnnualReviewSheet: View {
             ? Theme.AnnualReview.monthBarMinHeight + CGFloat(item.heightFraction) * usableHeight
             : Theme.AnnualReview.monthBarMinHeight
 
-        return Button {
-            withAnimation(Theme.Motion.standard) {
-                selectedMonth = item.month
-            }
-        } label: {
-            VStack(spacing: Theme.Space.sm) {
-                ZStack(alignment: .bottom) {
-                    Capsule()
-                        .fill(Theme.AnnualReview.barTrack)
-                        .frame(maxWidth: .infinity)
-                        .frame(height: Theme.AnnualReview.monthChartHeight)
+        return VStack(spacing: Theme.Space.sm) {
+            ZStack(alignment: .bottom) {
+                Capsule()
+                    .fill(Theme.AnnualReview.barTrack)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: Theme.AnnualReview.monthChartHeight)
 
-                    barShape
-                        .fill(
-                            LinearGradient(
-                                colors: [barColor, barColor.opacity(isSelected || item.isPeak ? 0.82 : 0.65)],
-                                startPoint: .top,
-                                endPoint: .bottom
-                            )
+                barShape
+                    .fill(
+                        LinearGradient(
+                            colors: [barColor, barColor.opacity(isSelected || item.isPeak ? 0.82 : 0.65)],
+                            startPoint: .top,
+                            endPoint: .bottom
                         )
-                        .frame(maxWidth: .infinity)
-                        .frame(height: barHeight)
-                }
-
-                Text(item.shortLabel)
-                    .font(isSelected || item.isPeak ? Theme.Font.labelStrong : Theme.Font.label)
-                    .foregroundStyle(
-                        item.isPeak
-                            ? Theme.AnnualReview.accentWarm
-                            : (isSelected ? Theme.AnnualReview.inkPrimary : Theme.AnnualReview.inkSecondary)
                     )
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.7)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: barHeight)
             }
-            .contentShape(Rectangle())
+
+            Text(item.shortLabel)
+                .font(isSelected || item.isPeak ? Theme.Font.labelStrong : Theme.Font.label)
+                .foregroundStyle(
+                    item.isPeak
+                        ? Theme.AnnualReview.accentWarm
+                        : (isSelected ? Theme.AnnualReview.inkPrimary : Theme.AnnualReview.inkSecondary)
+                )
+                .lineLimit(1)
+                .minimumScaleFactor(0.7)
         }
-        .buttonStyle(.plain)
+        .contentShape(Rectangle())
         .onHover { hovering in
             if hovering {
                 selectedMonth = item.month
             }
         }
-        .accessibilityLabel(item.fullLabel)
-        .accessibilityValue(
-            String(localized: "\(item.totalText) tokens", comment: "Annual review selected month token count")
-        )
-        .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 
     // MARK: 4. Multi-Dimensional Breakdowns
@@ -675,11 +726,7 @@ struct AnnualReviewSheet: View {
             }
 
             VStack(alignment: .leading, spacing: Theme.Space.s) {
-                Button {
-                    withAnimation(Theme.Motion.standard) {
-                        promptExpanded.toggle()
-                    }
-                } label: {
+                Button(action: toggleExpanded) {
                     HStack(spacing: Theme.Space.s) {
                         Text(
                             "Preview or edit letter prompt",
@@ -719,9 +766,7 @@ struct AnnualReviewSheet: View {
                         if isPromptEdited {
                             HStack {
                                 Spacer()
-                                Button {
-                                    promptText = defaultPrompt
-                                } label: {
+                                Button(action: restore) {
                                     Label {
                                         Text("Reset to default", comment: "Annual review button to restore default letter prompt")
                                             .lineLimit(1)
@@ -749,11 +794,7 @@ struct AnnualReviewSheet: View {
                 }
             }
 
-            Button {
-                Task {
-                    await coordinator.sendLetter(prompt: promptText, review: review, in: model)
-                }
-            } label: {
+            Button(action: sendMessage) {
                 HStack(spacing: Theme.Space.s) {
                     if coordinator.isSendingLetter {
                         ProgressView()

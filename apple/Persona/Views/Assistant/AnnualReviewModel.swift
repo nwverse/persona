@@ -220,6 +220,14 @@ nonisolated struct AnnualReviewPresentation: Equatable, Sendable {
                 : name
         }
     }
+
+    /// Maps a local horizontal tap coordinate across the 12-month bar chart to a 0-based month index.
+    static func monthIndex(atX x: Double, totalWidth: Double, count: Int) -> Int? {
+        guard count > 0, totalWidth.isFinite, totalWidth > 0, x.isFinite else { return nil }
+        let clamped = min(max(x, 0), max(totalWidth - 0.001, 0))
+        let idx = Int((clamped / totalWidth) * Double(count))
+        return min(max(idx, 0), count - 1)
+    }
 }
 
 // MARK: - Coordinator
