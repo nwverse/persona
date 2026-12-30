@@ -593,11 +593,9 @@ func TestHostPressureBeforeStagedSwap(t *testing.T) {
 	files := map[string]string{}
 	c.search.hostPressure.readFile = staticProcReader(files)
 	// Raise pressure only after the final page has been marked complete.
+	list, _ := c.Conversations(t.Context())
 	c.SetPressureCheck(func(context.Context) bool {
-		c.search.mu.Lock()
-		_, complete := c.search.readRev[searchKey{session: "stage"}]
-		c.search.mu.Unlock()
-		if complete {
+		if _, complete := c.caughtUpKeys(list); complete {
 			files["/proc/pressure/memory"] = "full avg10=5"
 			*now = now.Add(hostPressureSampleEvery)
 		}
