@@ -871,11 +871,7 @@ private fun ChatPage(inputs: ChatPageInputs) {
     val row = pageSession.row
     val session = pageSession.session
     val engineHistory = session?.engineHistory.orEmpty()
-    val windows = remember(key, renderStyle, engineHistory) {
-        if (renderStyle == ChatRenderStyle.Agent) persona.core.domain.lines.EngineHistoryWindows.of(key, engineHistory)
-        else emptyList()
-    }
-    val snapshot = remember(sourceSnapshot, windows) { currentEngineSnapshot(sourceSnapshot, windows) }
+    val (windows, snapshot) = rememberChatEngineWindowSnapshot(key, renderStyle, engineHistory, sourceSnapshot)
     ChatLatestItemEffect(snapshot.items, inputs.onLatestItemChanged)
     val liveItems = rememberChatLiveItems(snapshot.items, snapshot.liveText, snapshot.streamingItemIds)
     val codexThread = session?.takeIf { it.waitsAsCodex && !historyOnly }?.let {
@@ -949,10 +945,10 @@ private fun ChatPage(inputs: ChatPageInputs) {
         scope = scope,
     )
     val appContext = LocalContext.current.applicationContext
-    val decisionHost = rememberChatPageDecisionHost(key, appContext, pageRequests.decisions)
-    val decisionIds = decisionHost.ids
-    val decisionState = decisionHost.state
-    val decisionAutoShow = decisionHost.autoShow
+    val decisionBundle = rememberChatPageDecisionBundle(key, pageRequests.decisions, appContext)
+    val decisionIds = decisionBundle.ids
+    val decisionState = decisionBundle.state
+    val decisionAutoShow = decisionBundle.autoShow
     val decisionIndex = decisionState.selected(decisionIds)
     val showingDecision = decisionIndex != null && pageTrays.assistantTrays.expanded == null && !decisionState.isCollapsed(decisionIds)
     val saveables = rememberChatPageSaveables(inputs)
@@ -1161,12 +1157,7 @@ private fun ChatPage(inputs: ChatPageInputs) {
     val currentLive = rememberUpdatedState(pageAwait.live)
     val currentOpenWork = rememberUpdatedState(pageHeaderFold.openWork)
     val currentProjectedFrom = rememberUpdatedState(flags.projectedFrom.value)
-    val computer = remember(readOnly, snapshot.items, machines, key.machineId) {
-        if (!readOnly) persona.core.domain.ComputerActivity.latest(snapshot.items, key.machineId, machines) else null
-    }
-    val computerLine = remember(computer, pageLines.lines) {
-        computer?.let { a -> computerWorkLine(pageLines.lines, a.toolUseId) }
-    }
+    val (computer, computerLine) = rememberChatComputerActivity(readOnly, snapshot.items, machines, key.machineId, pageLines.lines)
     val persistModelPick = session != null &&
         persona.core.domain.models.PersonaModelPanel.MODEL_PICK in persona.core.designsystem.LocalHubFeatures.current
     val messageMenuState = remember(key) { MessageMenuState() }
@@ -2728,25 +2719,6 @@ internal const val READY_ROW = "getting-ready"
 internal const val STATUS_ROW = "send-status"
 /** The day over a first message not in the transcript yet (Glass, Persona's conversation). */
 internal const val PENDING_DAY_ROW = "pending-day"
-
-private data class ChatPageDecisionHost(
-    val ids: List<String>,
-    val state: ToDecideState,
-    val autoShow: ToDecideAutoShow,
-)
-
-@Composable
-private fun rememberChatPageDecisionHost(
-    key: SessionKey,
-    appContext: android.content.Context,
-    decisions: List<ToDecideCard>,
-): ChatPageDecisionHost {
-    val ids = remember(decisions) { decisions.map(ToDecideCard::id) }
-    val shownStore = remember(appContext) { DecisionCardShownStore(appContext) }
-    val state = rememberToDecideState(key)
-    val autoShow = remember(key, state, shownStore) { ToDecideAutoShow(key, state, shownStore) }
-    return ChatPageDecisionHost(ids = ids, state = state, autoShow = autoShow)
-}
 
 private suspend fun refreshQueueState(sessions: SessionsRepository, refreshDetail: suspend () -> Unit) {
     try { refreshDetail() }

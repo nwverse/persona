@@ -368,28 +368,41 @@ internal fun AssistantTrays(host: AssistantTaskHost, state: AssistantTrayState,
     val resources = LocalResources.current
     val feedback = LocalAppFeedback.current
     val rolesOn = host.collaborationRolesEnabled
-    val pipelineState = rememberAssistantTrayPipelineState(
+    val pipelineDock = rememberAssistantPipelineDockState(
         rolesOn = rolesOn,
-        host = host,
+        conversation = host.conversation,
+        everyTodo = everyTodo,
+        manager = host.manager?.takeIf(String::isNotBlank),
         todos = todos,
         bySession = bySession,
-        everyTodo = everyTodo,
         conversationTaskCards = conversationTaskCards,
         feed = feed,
         plans = plans,
-        expanded = state.expanded,
+        trayExpanded = state.expanded != null,
         resources = resources,
     )
-    var pipelineOpen by pipelineState::open
-    var pipelineSelectedId by pipelineState::selectedId
-    val pipelineHandoffFlash = pipelineState.handoffFlash
-    val pipelineItems = pipelineState.items
-    val pipelineActiveCount = pipelineState.activeCount
-    val pipelineNeedsCount = pipelineState.needsCount
-    val storeState = rememberAssistantTrayStores(context, resources, feedback)
-    val cleared = storeState.cleared
-    val restoredMap = storeState.restoredMap
-    val clearFinished = storeState.clearFinished
+    val pipelineItems = pipelineDock.items
+    val pipelineActiveCount = pipelineDock.activeCount
+    val pipelineNeedsCount = pipelineDock.needsCount
+    val finishedStore = remember(context) { FinishedClearedStore(context) }
+    var finishedRevision by remember(finishedStore) { mutableIntStateOf(0) }
+    DisposableEffect(finishedStore) {
+        val unregister = finishedStore.observe { finishedRevision++ }
+        onDispose { unregister() }
+    }
+    val cleared = remember(finishedStore, finishedRevision) { finishedStore.read() }
+    fun clearFinished(completions: Map<String, Long>, message: String) {
+        finishedStore.clear(completions)
+        feedback?.notice(message, FeedbackAction(resources.getString(R.string.chat_tray_finished_undo)) {
+            finishedStore.undo(completions)
+        })
+    }
+    val restores = remember(context) { TodoRestores(context) }
+    var restoredMap by remember(restores) { mutableStateOf(restores.read()) }
+    DisposableEffect(restores) {
+        val unregister = restores.observe { restoredMap = it }
+        onDispose { unregister() }
+    }
     val scope = rememberCoroutineScope()
     // a minute's tick moves tasks across the 48 h shelving line, and a usage limit across its grace, while nothing else changes
     var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
@@ -459,8 +472,8 @@ internal fun AssistantTrays(host: AssistantTaskHost, state: AssistantTrayState,
     NeedsYouAutoOpenEffect(everyTodo, state, needsCount)
     // the tray closes once its last thing is handled; tapped while empty it still opens "All caught up"
     LaunchedEffect(needsCount) { if (needsCount == 0 && state.expanded == AssistantTray.NeedsYou) state.expanded = null }
-    BackHandler(state.expanded != null || pipelineOpen) {
-        if (pipelineOpen) pipelineOpen = false else state.expanded = null
+    BackHandler(state.expanded != null || pipelineDock.open) {
+        if (pipelineDock.open) pipelineDock.open = false else state.expanded = null
     }
     // Entry pills keep 48dp touch targets through Compose clickable without inflating layout height, so keep compact
     // token margins around the bar. Measure the entry bar (and optional under-slot) first so an expanded tray card
@@ -510,7 +523,14 @@ internal fun AssistantTrays(host: AssistantTaskHost, state: AssistantTrayState,
                         TrayPanelHeader(
                             title = stringResource(tray.label),
                             countText = pluralStringResource(R.plurals.chat_tray_items, count, count),
-                            badgeText = runningPipelineBadgeText(tray, pipelineActiveCount, pipelineNeedsCount, resources),
+                            badgeText = if (tray == AssistantTray.Running && pipelineActiveCount > 0) {
+                                val pulse = pluralStringResource(R.plurals.chat_pipeline_pulse, pipelineActiveCount, pipelineActiveCount)
+                                if (pipelineNeedsCount > 0) {
+                                    pulse + resources.getString(R.string.chat_pipeline_dock_multi_needs_suffix, pipelineNeedsCount)
+                                } else {
+                                    pulse
+                                }
+                            } else null,
                             badgeAlert = tray == AssistantTray.Running && pipelineNeedsCount > 0,
                             onClose = { state.expanded = null },
                             action = trayPanelAction(
@@ -532,96 +552,28 @@ internal fun AssistantTrays(host: AssistantTaskHost, state: AssistantTrayState,
                         )
                     }
                     when (tray) {
-                        AssistantTray.NeedsYou -> {
-                            acceptVerificationsUi.feedback?.let { banner ->
-                                item(key = "needs:accept-all-feedback") {
-                                    AcceptVerificationsFeedbackStrip(banner, onDismiss = acceptVerificationsUi::clearFeedback)
-                                }
-                            }
-                            if (needsCount == 0) item { JEmptyState(stringResource(R.string.chat_tray_caught_up), "", icon = PhIcons.CheckCircle) }
-                            // #4314: one group, as before; with several supervising conversations, each under its title,
-                            // this conversation's first (its own cards, plans and drafts are in it), the rows unchanged.
-                            var shownGroupCount = 0
-                            for (group in needsGroups) {
-                                val showGroupHeader = needsGroups.size > 1 && (group.entries.isNotEmpty() || (group.conversation == host.conversation && (own.isNotEmpty() || drafts.isNotEmpty())))
-                                if (showGroupHeader) {
-                                    val firstGroup = shownGroupCount == 0
-                                    shownGroupCount++
-                                    item(key = "needs-group:${group.conversation}") {
-                                        TrayGroupHeader(
-                                            host.sessions.firstOrNull { it.sessionId == group.conversation }?.displayTitle?.takeIf(String::isNotBlank)
-                                                ?: stringResource(R.string.chat_tray_other_conversation),
-                                            first = firstGroup,
-                                            modifier = Modifier.testTag("assistant-needs-group-${group.conversation}"),
-                                        )
-                                    }
-                                }
-                                items(asking.filter(group::has), key = { it.key }) { entry ->
-                                    AskingTrayRow(entry, bySession, enabled, busy, onApprove, onReview)
-                                }
-                                items(own.takeIf { group.conversation == host.conversation }.orEmpty(), key = { "request:${it.id}" }) { request ->
-                                    val approval = trayApproval(request, bySession[GroupKeys.rawKey(request.sessionKey)])
-                                    TrayDecisionRow(request.sessionTitle ?: bySession[GroupKeys.rawKey(request.sessionKey)]?.displayTitle ?: request.headline.shown,
-                                        request.headline.shown, if (approval != null) R.string.chat_tray_approve else R.string.chat_tray_review,
-                                        "assistant-decision-${request.id}", enabled && !busy, onOpen = { onReview(request) }) {
-                                        if (approval != null) onApprove(listOf(request to approval)) else onReview(request)
-                                    }
-                                }
-                                items(plansWaiting.filter(group::has), key = { it.key }) { entry ->
-                                    val plan = entry.plan
-                                    TrayDecisionRow(plan.tasks.joinToString(stringResource(R.string.chat_tasks_list_separator)) { it.title },
-                                        stringResource(R.string.chat_tray_plan_review), R.string.chat_tray_review, "assistant-plan-${plan.id}", enabled && plan.id !in taskBusy,
-                                        onOpen = { onPlan(plan) }) { onPlan(plan) }
-                                }
-                                items(deciding.filter(group::has), key = { it.key }) { entry ->
-                                    val todo = entry.todo
-                                    val row = progressByTodo[todo.id]
-                                    val gate = todo.hold?.takeIf { it.unblock == HoldUnblock.User }?.gate
-                                    when {
-                                        todo.ask?.outcome == "decide" || todo.isBlockedDecision -> TaskDecisionCard(
-                                            todo = todo,
-                                            host = host,
-                                            enabled = enabled,
-                                            onOpen = { openTask(host, todo) },
-                                            onExpandedChange = { isExpanded ->
-                                                if (isExpanded) expandedDecisions[todo.id] = true
-                                                else expandedDecisions.remove(todo.id)
-                                            },
-                                        )
-                                        todo.reviewState == "user_check" && todo.ask?.askedAt?.isNotBlank() == true ->
-                                            TaskOwnerDecision(todo, host, enabled = enabled, onOpen = { openTask(host, todo) })
-                                        entry.status == TriageStatus.Failed || entry.status == TriageStatus.Interrupted ->
-                                            TrayOutcomeRow(entry, host, enabled, taskBusy)
-                                        else -> {
-                                            val readyToVerify = stringResource(R.string.chat_tray_ready_to_verify)
-                                            val recheck = todo.supervision?.acceptanceRecheck
-                                            val parsed = todo.ask?.verdict?.let { trayVerdictText(it, readyToVerify) }
-                                            val subtitle = recheck?.let { acceptanceRecheckHeadline(it) } ?: parsed?.text ?: gate ?: row?.text.orEmpty()
-                                            TrayDecisionRow(
-                                                todo.title,
-                                                subtitle,
-                                                R.string.chat_tray_review,
-                                                "assistant-review-${row?.id ?: "todo:${todo.id}"}",
-                                                enabled,
-                                                verdictTone = parsed?.tone,
-                                                onOpen = { openTask(host, todo) },
-                                            ) { openTask(host, todo) }
-                                        }
-                                    }
-                                }
-                                val groupDrafts = drafts.takeIf { group.conversation == host.conversation }.orEmpty()
-                                if (groupDrafts.isNotEmpty()) item {
-                                    TrayGroupHeader(stringResource(R.string.chat_tray_drafts), first = shownGroupCount == 0 && asking.isEmpty() && own.isEmpty() && plansWaiting.isEmpty() && deciding.isEmpty())
-                                }
-                                items(groupDrafts, key = { "draft:${if (it is TrayDraft.Feed) it.item.id else it.id}" }) { draft ->
-                                    if (draft is TrayDraft.Feed) {
-                                        Box(Modifier.testTag("assistant-draft-${draft.id}").padding(horizontal = Tokens.Space.s)) {
-                                            MessageCard(draft.item, host, todos, enabled && !busy)
-                                        }
-                                    } else TrayInboxDraftRow(draft as TrayDraft.Inbox, enabled && !busy && draftPlaceholder(draft.text) == null, "assistant-draft-${draft.id}") { onSend(draft) }
-                                }
-                            }
-                        }
+                        AssistantTray.NeedsYou -> needsYouTrayItems(
+                            host = host,
+                            needsCount = needsCount,
+                            needsGroups = needsGroups,
+                            asking = asking,
+                            own = own,
+                            plansWaiting = plansWaiting,
+                            deciding = deciding,
+                            drafts = drafts,
+                            todos = todos,
+                            bySession = bySession,
+                            progressByTodo = progressByTodo,
+                            taskBusy = taskBusy,
+                            enabled = enabled,
+                            busy = busy,
+                            acceptVerificationsUi = acceptVerificationsUi,
+                            expandedDecisions = expandedDecisions,
+                            onApprove = onApprove,
+                            onReview = onReview,
+                            onSend = onSend,
+                            onPlan = onPlan,
+                        )
                         // How a task ended, instead of a card in the chat (#8237): what finished in the last 24 hours,
                         // newest first, seen or not; one nobody opened yet is new (#10922). The board lists the older ones.
                         AssistantTray.Parked -> {
@@ -633,24 +585,46 @@ internal fun AssistantTrays(host: AssistantTaskHost, state: AssistantTrayState,
                                 uiState = parkedTrayState,
                             )
                         }
-                        AssistantTray.Finished -> finishedTrayItems(
-                            finished = entries.finished,
-                            host = host,
-                            feed = feed,
-                            bySession = bySession,
-                            scope = scope,
-                            resources = resources,
-                            clearFinished = clearFinished,
-                        )
-                        AssistantTray.HeldPushes -> heldPushesTrayItems(
-                            heldGroups = heldGroups,
-                            heldLoading = heldLoading,
-                            heldFailed = heldFailed,
-                            p2Open = p2Open,
-                            onToggleP2 = { p2Open = !p2Open },
-                            host = host,
-                            todos = todos,
-                        )
+                        AssistantTray.Finished -> {
+                            if (entries.finished.isEmpty()) item {
+                                JEmptyState(stringResource(R.string.chat_tray_finished_empty), "", icon = PersonaIcons.success)
+                            }
+                            items(entries.finished, key = { "finished:${it.key}" }) { entry ->
+                                FinishedRow(entry, host, feed, bySession, scope) {
+                                    clearFinished(mapOf(entry.todo.id to entry.at),
+                                        resources.getString(R.string.chat_tray_finished_removed, entry.todo.title))
+                                }
+                            }
+                        }
+                        AssistantTray.HeldPushes -> {
+                            if (heldFailed) item {
+                                JRow(stringResource(R.string.chat_tray_held_load_failed), modifier = Modifier.testTag("assistant-held-error"))
+                            }
+                            if (heldGroups.total == 0 && !heldLoading) item {
+                                JEmptyState(stringResource(R.string.chat_tray_held_empty), "", icon = PhIcons.BellSimple)
+                            }
+                            if (heldGroups.p1.isNotEmpty()) {
+                                item { JSectionHeader(stringResource(R.string.chat_tray_held_p1, heldGroups.p1.size)) }
+                                items(heldGroups.p1, key = { it.id }) { item ->
+                                    HeldPushRow(item, host, todos)
+                                }
+                            }
+                            if (heldGroups.p2.isNotEmpty()) {
+                                item(key = "held:p2-header") {
+                                    JCollapsibleSectionHeader(
+                                        title = stringResource(R.string.chat_tray_held_p2, heldGroups.p2.size),
+                                        open = p2Open,
+                                        onToggle = { p2Open = !p2Open },
+                                        modifier = Modifier.testTag("assistant-held-p2-header"),
+                                        toggleTestTag = "assistant-held-p2-toggle",
+                                        iconTestTag = "assistant-held-p2-icon",
+                                    )
+                                }
+                                if (p2Open) items(heldGroups.p2, key = { it.id }) { item ->
+                                    HeldPushRow(item, host, todos)
+                                }
+                            }
+                        }
                         AssistantTray.Running -> {
                             runningTrayItems(
                                 entries = entries,
@@ -676,17 +650,46 @@ internal fun AssistantTrays(host: AssistantTaskHost, state: AssistantTrayState,
                 AcceptVerificationsFeedbackStrip(banner, onDismiss = acceptVerificationsUi::clearFeedback)
             }
         }
-        if (pipelineOpen && state.expanded == null && pipelineItems.isNotEmpty()) {
-            AssistantTrayPipelineDockHost(
-                items = pipelineItems,
-                selectedId = pipelineSelectedId,
-                onSelect = { pipelineSelectedId = it },
-                onCollapse = { pipelineOpen = false },
-                onClearSelection = { pipelineSelectedId = null },
-                host = host,
-                resources = resources,
-                feedback = feedback,
-            )
+        if (pipelineDock.open && state.expanded == null && pipelineItems.isNotEmpty()) {
+            Box(Modifier.layoutId(AssistantTrayCardSlot).fillMaxWidth()) {
+                MainPipelineDockCard(
+                    items = pipelineItems,
+                    selectedId = pipelineDock.selectedId,
+                    onSelect = { pipelineDock.selectedId = it },
+                    onOpenTask = { todo ->
+                        pipelineDock.open = false
+                        pipelineDock.selectedId = null
+                        openTask(host, todo)
+                    },
+                    onSwapRole = { todo, role ->
+                        host.tasks.hotSwapRolePipeline(todo, role) { error ->
+                            reportPipelineError(error, host, resources, feedback)
+                        }
+                    },
+                    onRecover = { todo, action ->
+                        host.tasks.recoverRolePipeline(
+                            todo = todo,
+                            action = action,
+                            onSuccess = {
+                                feedback?.notice(resources.getString(R.string.chat_pipeline_recovery_done), FeedbackStyle.Success)
+                            },
+                        ) { error ->
+                            reportPipelineError(error, host, resources, feedback)
+                        }
+                    },
+                    onCancel = { todo ->
+                        host.tasks.cancelRolePipeline(todo) { error ->
+                            reportPipelineError(error, host, resources, feedback)
+                        }
+                    },
+                    onResume = { todo ->
+                        host.tasks.resumeRolePipeline(todo) { error ->
+                            reportPipelineError(error, host, resources, feedback)
+                        }
+                    },
+                    onCollapse = { pipelineDock.open = false },
+                )
+            }
         }
         AssistantTrayEntries(
             state = state,
@@ -697,22 +700,23 @@ internal fun AssistantTrays(host: AssistantTaskHost, state: AssistantTrayState,
             finishedCount = entries.finished.size,
             heldCount = heldGroups.total,
             leading = {
-                AssistantTrayLeadingSlot(
-                    leading = leading,
-                    rolesOn = rolesOn,
-                    pipelineItems = pipelineItems,
-                    pipelineOpen = pipelineOpen,
-                    pipelineHandoffFlash = pipelineHandoffFlash,
-                    onTogglePipeline = {
-                        if (pipelineOpen) {
-                            pipelineOpen = false
-                        } else {
-                            state.expanded = null
-                            pipelineOpen = true
-                            if (pipelineItems.size == 1) pipelineSelectedId = pipelineItems.first().todo.id
-                        }
-                    },
-                )
+                leading?.invoke()
+                if (rolesOn && pipelineItems.isNotEmpty()) {
+                    MainPipelineDockCapsule(
+                        items = pipelineItems,
+                        expanded = pipelineDock.open,
+                        handoffFlash = pipelineDock.handoffFlash,
+                        onToggle = {
+                            if (pipelineDock.open) {
+                                pipelineDock.open = false
+                            } else {
+                                state.expanded = null
+                                pipelineDock.open = true
+                                if (pipelineItems.size == 1) pipelineDock.selectedId = pipelineItems.first().todo.id
+                            }
+                        },
+                    )
+                }
             },
         )
         under?.invoke()
@@ -725,337 +729,255 @@ internal fun AssistantTrays(host: AssistantTaskHost, state: AssistantTrayState,
     )
 }
 
-private class AssistantTrayPipelineState {
-    var open by mutableStateOf(false)
-    var selectedId by mutableStateOf<String?>(null)
-    var handoffFlash by mutableStateOf<String?>(null)
-    var items by mutableStateOf<List<MainPipelineDockItem>>(emptyList())
-    var activeCount by mutableIntStateOf(0)
-    var needsCount by mutableIntStateOf(0)
-    val lingerDeadlines = mutableStateMapOf<String, Long>()
-    val seenActive = mutableSetOf<String>()
-    val prevStages = mutableMapOf<String, Pair<Int, persona.core.contracts.generated.RolePipelineStageKind>>()
+@Stable
+private class AssistantPipelineDockState(
+    val items: List<RolePipelineDockItem>,
+    val activeCount: Int,
+    val needsCount: Int,
+    private val openState: MutableState<Boolean>,
+    private val selectedIdState: MutableState<String?>,
+    private val handoffFlashState: MutableState<String?>,
+) {
+    var open by openState
+    var selectedId by selectedIdState
+    val handoffFlash by handoffFlashState
 }
 
 @Composable
-private fun rememberAssistantTrayPipelineState(
+private fun rememberAssistantPipelineDockState(
     rolesOn: Boolean,
-    host: AssistantTaskHost,
+    conversation: String,
+    everyTodo: Boolean,
+    manager: String?,
     todos: List<Todo>,
     bySession: Map<SessionKey, Session>,
-    everyTodo: Boolean,
-    conversationTaskCards: List<TaskCard>,
-    feed: List<AssistantFeedItem>,
+    conversationTaskCards: List<AssistantTaskCard>,
+    feed: List<FeedItem>,
     plans: Map<String, TaskPlan>,
-    expanded: AssistantTray?,
-    resources: android.content.res.Resources,
-): AssistantTrayPipelineState {
-    val holder = remember(host.conversation) { AssistantTrayPipelineState() }
-    val pipelineLingerIds = holder.lingerDeadlines.keys.toSet()
-    val pipelineManager = host.manager?.takeIf(String::isNotBlank)
-    val pipelineHandedOut = remember(rolesOn, host.conversation, conversationTaskCards, feed, plans) {
+    trayExpanded: Boolean,
+    resources: Resources,
+): AssistantPipelineDockState {
+    val openState = remember(conversation) { mutableStateOf(false) }
+    val selectedIdState = remember(conversation) { mutableStateOf<String?>(null) }
+    val lingerDeadlines = remember(conversation) { mutableStateMapOf<String, Long>() }
+    val lingerIds = lingerDeadlines.keys.toSet()
+    val seenActive = remember(conversation) { mutableSetOf<String>() }
+    val prevStages = remember(conversation) { mutableMapOf<String, Pair<Int, persona.core.contracts.generated.RolePipelineStageKind>>() }
+    val handoffFlashState = remember(conversation) { mutableStateOf<String?>(null) }
+    val handedOut = remember(rolesOn, conversation, conversationTaskCards, feed, plans) {
         if (!rolesOn) emptySet()
-        else MainPipelineDockLogic.conversationHandedOutIds(host.conversation, conversationTaskCards, feed, plans)
+        else MainPipelineDockLogic.conversationHandedOutIds(conversation, conversationTaskCards, feed, plans)
     }
     // Decisions the hub has deferred (`decision_later`, matching Web `activeDecisionLater`): on an older hub a
     // deferred supervisor needs_user round is not the owner's action.
-    val pipelineDeferred = remember(rolesOn, todos) {
+    val deferred = remember(rolesOn, todos) {
         if (!rolesOn) emptySet()
         else MainPipelineDockLogic.deferredDecisionIds(todos)
     }
-    val pipelineItems = remember(rolesOn, todos, bySession, host.conversation, everyTodo, pipelineManager, pipelineLingerIds, pipelineHandedOut, pipelineDeferred) {
+    val items = remember(rolesOn, todos, bySession, conversation, everyTodo, manager, lingerIds, handedOut, deferred) {
         if (!rolesOn) emptyList()
         else MainPipelineDockLogic.visiblePipelines(
             todos = todos,
-            conversation = host.conversation,
+            conversation = conversation,
             isMain = everyTodo,
-            manager = pipelineManager,
-            lingerIds = pipelineLingerIds,
-            deferredDecisions = pipelineDeferred,
-            handedOut = pipelineHandedOut,
+            manager = manager,
+            lingerIds = lingerIds,
+            deferredDecisions = deferred,
+            handedOut = handedOut,
             statusOf = { todo -> todo.triageStatus({ bySession[it] }) },
         )
     }
-    val pipelineActiveCount = remember(rolesOn, todos, host.conversation, everyTodo, pipelineManager, pipelineHandedOut) {
+    val activeCount = remember(rolesOn, todos, conversation, everyTodo, manager, handedOut) {
         if (!rolesOn) 0
-        else MainPipelineDockLogic.activeCount(todos, host.conversation, everyTodo, pipelineManager, pipelineHandedOut)
+        else MainPipelineDockLogic.activeCount(todos, conversation, everyTodo, manager, handedOut)
     }
-    val pipelineNeedsCount = remember(pipelineItems) {
-        pipelineItems.count { MainPipelineDockLogic.needsOwner(it) }
+    val needsCount = remember(items) {
+        items.count { MainPipelineDockLogic.needsOwner(it) }
     }
-    holder.items = pipelineItems
-    holder.activeCount = pipelineActiveCount
-    holder.needsCount = pipelineNeedsCount
-    val scopedPipelineTodos = remember(rolesOn, todos, host.conversation, everyTodo, pipelineManager, pipelineHandedOut) {
+    val scopedTodos = remember(rolesOn, todos, conversation, everyTodo, manager, handedOut) {
         if (!rolesOn) emptyList()
-        else todos.filter { MainPipelineDockLogic.belongsToConversation(it, host.conversation, everyTodo, pipelineManager, pipelineHandedOut) }
+        else todos.filter { MainPipelineDockLogic.belongsToConversation(it, conversation, everyTodo, manager, handedOut) }
     }
-    val pipelineTrackKey = scopedPipelineTodos.joinToString("|") {
+    val trackKey = scopedTodos.joinToString("|") {
         val rp = it.rolePipeline
         "${it.id}:${rp?.state?.raw}:${rp?.effectiveState?.raw}:${rp?.attentionState?.raw}:${rp?.current}:${rp?.revision}:${rp?.visibleInDock}:${rp?.humanReason.orEmpty()}"
     }
-    LaunchedEffect(rolesOn, host.conversation, pipelineTrackKey) {
+    LaunchedEffect(rolesOn, conversation, trackKey) {
         if (!rolesOn) return@LaunchedEffect
         val now = System.currentTimeMillis()
         var flashText: String? = null
-        for (todo in scopedPipelineTodos) {
+        for (todo in scopedTodos) {
             val rp = todo.rolePipeline ?: continue
             val state = MainPipelineDockLogic.effectiveState(rp)
             if (MainPipelineDockLogic.isOpenEffectiveState(state) && MainPipelineDockLogic.visibleInDock(todo)) {
-                holder.seenActive.add(todo.id)
+                seenActive.add(todo.id)
                 val kind = MainPipelineDockLogic.currentStage(rp)?.kind ?: persona.core.contracts.generated.RolePipelineStageKind.Unknown("")
-                val prev = holder.prevStages[todo.id]
+                val prev = prevStages[todo.id]
                 if (prev != null && prev.first != rp.current) {
                     val fromWord = resources.getString(MainPipelineDockLogic.stageKindRes(prev.second))
                     val toWord = resources.getString(MainPipelineDockLogic.stageKindRes(kind))
                     flashText = resources.getString(R.string.chat_pipeline_dock_handoff, fromWord, toWord)
                 }
-                holder.prevStages[todo.id] = rp.current to kind
+                prevStages[todo.id] = rp.current to kind
             } else if (state == persona.core.contracts.generated.RolePipelineEffectiveState.Completed &&
-                holder.seenActive.remove(todo.id) &&
-                todo.id !in holder.lingerDeadlines
+                seenActive.remove(todo.id) &&
+                todo.id !in lingerDeadlines
             ) {
-                holder.lingerDeadlines[todo.id] = now + 3_000L
+                lingerDeadlines[todo.id] = now + 3_000L
             }
         }
         if (flashText != null) {
-            holder.handoffFlash = flashText
+            handoffFlashState.value = flashText
         }
     }
-    LaunchedEffect(holder.handoffFlash) {
-        if (holder.handoffFlash == null) return@LaunchedEffect
+    LaunchedEffect(handoffFlashState.value) {
+        if (handoffFlashState.value == null) return@LaunchedEffect
         delay(1_500)
-        holder.handoffFlash = null
+        handoffFlashState.value = null
     }
-    LaunchedEffect(holder.lingerDeadlines.toMap()) {
-        if (holder.lingerDeadlines.isEmpty()) return@LaunchedEffect
-        val earliest = holder.lingerDeadlines.values.minOrNull() ?: return@LaunchedEffect
+    LaunchedEffect(lingerDeadlines.toMap()) {
+        if (lingerDeadlines.isEmpty()) return@LaunchedEffect
+        val earliest = lingerDeadlines.values.minOrNull() ?: return@LaunchedEffect
         val waitMs = (earliest - System.currentTimeMillis()).coerceAtLeast(0L)
         if (waitMs > 0L) delay(waitMs)
         val now = System.currentTimeMillis()
-        val expired = holder.lingerDeadlines.entries.filter { it.value <= now }.map { it.key }
-        for (id in expired) holder.lingerDeadlines.remove(id)
+        val expired = lingerDeadlines.entries.filter { it.value <= now }.map { it.key }
+        for (id in expired) lingerDeadlines.remove(id)
     }
-    LaunchedEffect(pipelineItems.isEmpty()) {
-        if (pipelineItems.isEmpty()) {
-            holder.open = false
-            holder.selectedId = null
+    LaunchedEffect(items.isEmpty()) {
+        if (items.isEmpty()) {
+            openState.value = false
+            selectedIdState.value = null
         }
     }
-    LaunchedEffect(expanded) {
-        if (expanded != null) holder.open = false
+    LaunchedEffect(trayExpanded) {
+        if (trayExpanded) openState.value = false
     }
-    return holder
+    return AssistantPipelineDockState(items, activeCount, needsCount, openState, selectedIdState, handoffFlashState)
 }
 
-private data class AssistantTrayStoresState(
-    val cleared: Map<String, Long>,
-    val restoredMap: Map<String, Long>,
-    val clearFinished: (Map<String, Long>, String) -> Unit,
-)
-
-@Composable
-private fun rememberAssistantTrayStores(
-    context: android.content.Context,
-    resources: android.content.res.Resources,
-    feedback: AppFeedback?,
-): AssistantTrayStoresState {
-    val finishedStore = remember(context) { FinishedClearedStore(context) }
-    var finishedRevision by remember(finishedStore) { mutableIntStateOf(0) }
-    DisposableEffect(finishedStore) {
-        val unregister = finishedStore.observe { finishedRevision++ }
-        onDispose { unregister() }
-    }
-    val cleared = remember(finishedStore, finishedRevision) { finishedStore.read() }
-    val restores = remember(context) { TodoRestores(context) }
-    var restoredMap by remember(restores) { mutableStateOf(restores.read()) }
-    DisposableEffect(restores) {
-        val unregister = restores.observe { restoredMap = it }
-        onDispose { unregister() }
-    }
-    val clearFinished: (Map<String, Long>, String) -> Unit = { completions, message ->
-        finishedStore.clear(completions)
-        feedback?.notice(message, FeedbackAction(resources.getString(R.string.chat_tray_finished_undo)) {
-            finishedStore.undo(completions)
-        })
-    }
-    return AssistantTrayStoresState(cleared = cleared, restoredMap = restoredMap, clearFinished = clearFinished)
-}
-
-@Composable
-private fun AskingTrayRow(
-    entry: NeedsYouEntry,
+private fun androidx.compose.foundation.lazy.LazyListScope.needsYouTrayItems(
+    host: AssistantTaskHost,
+    needsCount: Int,
+    needsGroups: List<NeedsYouGroup>,
+    asking: List<NeedsYouEntry>,
+    own: List<Interaction>,
+    plansWaiting: List<NeedsYouEntry.Plan>,
+    deciding: List<NeedsYouEntry.Task>,
+    drafts: List<TrayDraft>,
+    todos: List<Todo>,
     bySession: Map<SessionKey, Session>,
+    progressByTodo: Map<String, TrayProgress>,
+    taskBusy: Set<String>,
     enabled: Boolean,
     busy: Boolean,
+    acceptVerificationsUi: AcceptVerificationsUiState,
+    expandedDecisions: MutableMap<String, Boolean>,
     onApprove: (List<Pair<Interaction, Resolution>>) -> Unit,
     onReview: (Interaction) -> Unit,
+    onSend: (TrayDraft) -> Unit,
+    onPlan: (TaskPlan) -> Unit,
 ) {
-    val (title, asks, tag) = when (entry) {
-        is NeedsYouEntry.Task -> Triple(entry.todo.title, entry.asks, "assistant-needs-task-${entry.todo.id}")
-        is NeedsYouEntry.Agent -> Triple(entry.session.displayTitle, entry.asks, "assistant-needs-agent-${entry.session.sessionId}")
-        else -> return
-    }
-    // one row for the task or Agent: its oldest card, the next one once that is answered
-    val request = asks.first()
-    val approval = trayApproval(request, bySession[GroupKeys.rawKey(request.sessionKey)])
-    Box(Modifier.testTag(tag)) {
-        TrayDecisionRow(
-            title,
-            request.headline.shown,
-            if (approval != null) R.string.chat_tray_approve else R.string.chat_tray_review,
-            "assistant-decision-${request.id}",
-            enabled && !busy,
-            onOpen = { onReview(request) },
-        ) {
-            if (approval != null) onApprove(listOf(request to approval)) else onReview(request)
+    acceptVerificationsUi.feedback?.let { banner ->
+        item(key = "needs:accept-all-feedback") {
+            AcceptVerificationsFeedbackStrip(banner, onDismiss = acceptVerificationsUi::clearFeedback)
         }
     }
-}
-
-@Composable
-private fun AssistantTrayLeadingSlot(
-    leading: (@Composable () -> Unit)?,
-    rolesOn: Boolean,
-    pipelineItems: List<MainPipelineDockItem>,
-    pipelineOpen: Boolean,
-    pipelineHandoffFlash: String?,
-    onTogglePipeline: () -> Unit,
-) {
-    leading?.invoke()
-    if (rolesOn && pipelineItems.isNotEmpty()) {
-        MainPipelineDockCapsule(
-            items = pipelineItems,
-            expanded = pipelineOpen,
-            handoffFlash = pipelineHandoffFlash,
-            onToggle = onTogglePipeline,
-        )
-    }
-}
-
-@Composable
-private fun runningPipelineBadgeText(
-    tray: AssistantTray,
-    pipelineActiveCount: Int,
-    pipelineNeedsCount: Int,
-    resources: android.content.res.Resources,
-): String? {
-    if (tray != AssistantTray.Running || pipelineActiveCount <= 0) return null
-    val pulse = pluralStringResource(R.plurals.chat_pipeline_pulse, pipelineActiveCount, pipelineActiveCount)
-    return if (pipelineNeedsCount > 0) {
-        pulse + resources.getString(R.string.chat_pipeline_dock_multi_needs_suffix, pipelineNeedsCount)
-    } else pulse
-}
-
-private fun androidx.compose.foundation.lazy.LazyListScope.finishedTrayItems(
-    finished: List<persona.core.domain.tasks.FinishedEntry>,
-    host: AssistantTaskHost,
-    feed: List<AssistantFeedItem>,
-    bySession: Map<SessionKey, Session>,
-    scope: kotlinx.coroutines.CoroutineScope,
-    resources: android.content.res.Resources,
-    clearFinished: (Map<String, Long>, String) -> Unit,
-) {
-    if (finished.isEmpty()) item {
-        JEmptyState(stringResource(R.string.chat_tray_finished_empty), "", icon = PersonaIcons.success)
-    }
-    items(finished, key = { "finished:${it.key}" }) { entry ->
-        FinishedRow(entry, host, feed, bySession, scope) {
-            clearFinished(
-                mapOf(entry.todo.id to entry.at),
-                resources.getString(R.string.chat_tray_finished_removed, entry.todo.title),
-            )
+    if (needsCount == 0) item { JEmptyState(stringResource(R.string.chat_tray_caught_up), "", icon = PhIcons.CheckCircle) }
+    // #4314: one group, as before; with several supervising conversations, each under its title,
+    // this conversation's first (its own cards, plans and drafts are in it), the rows unchanged.
+    var shownGroupCount = 0
+    for (group in needsGroups) {
+        val showGroupHeader = needsGroups.size > 1 && (group.entries.isNotEmpty() || (group.conversation == host.conversation && (own.isNotEmpty() || drafts.isNotEmpty())))
+        if (showGroupHeader) {
+            val firstGroup = shownGroupCount == 0
+            shownGroupCount++
+            item(key = "needs-group:${group.conversation}") {
+                TrayGroupHeader(
+                    host.sessions.firstOrNull { it.sessionId == group.conversation }?.displayTitle?.takeIf(String::isNotBlank)
+                        ?: stringResource(R.string.chat_tray_other_conversation),
+                    first = firstGroup,
+                    modifier = Modifier.testTag("assistant-needs-group-${group.conversation}"),
+                )
+            }
         }
-    }
-}
-
-private fun androidx.compose.foundation.lazy.LazyListScope.heldPushesTrayItems(
-    heldGroups: persona.core.domain.tasks.HeldPushGroups,
-    heldLoading: Boolean,
-    heldFailed: Boolean,
-    p2Open: Boolean,
-    onToggleP2: () -> Unit,
-    host: AssistantTaskHost,
-    todos: List<Todo>,
-) {
-    if (heldFailed) item {
-        JRow(stringResource(R.string.chat_tray_held_load_failed), modifier = Modifier.testTag("assistant-held-error"))
-    }
-    if (heldGroups.total == 0 && !heldLoading) item {
-        JEmptyState(stringResource(R.string.chat_tray_held_empty), "", icon = PhIcons.BellSimple)
-    }
-    if (heldGroups.p1.isNotEmpty()) {
-        item { JSectionHeader(stringResource(R.string.chat_tray_held_p1, heldGroups.p1.size)) }
-        items(heldGroups.p1, key = { it.id }) { item ->
-            HeldPushRow(item, host, todos)
-        }
-    }
-    if (heldGroups.p2.isNotEmpty()) {
-        item(key = "held:p2-header") {
-            JCollapsibleSectionHeader(
-                title = stringResource(R.string.chat_tray_held_p2, heldGroups.p2.size),
-                open = p2Open,
-                onToggle = onToggleP2,
-                modifier = Modifier.testTag("assistant-held-p2-header"),
-                toggleTestTag = "assistant-held-p2-toggle",
-                iconTestTag = "assistant-held-p2-icon",
-            )
-        }
-        if (p2Open) items(heldGroups.p2, key = { it.id }) { item ->
-            HeldPushRow(item, host, todos)
-        }
-    }
-}
-
-@Composable
-private fun AssistantTrayPipelineDockHost(
-    items: List<MainPipelineDockItem>,
-    selectedId: String?,
-    onSelect: (String?) -> Unit,
-    onCollapse: () -> Unit,
-    onClearSelection: () -> Unit,
-    host: AssistantTaskHost,
-    resources: android.content.res.Resources,
-    feedback: AppFeedback?,
-) {
-    Box(Modifier.layoutId(AssistantTrayCardSlot).fillMaxWidth()) {
-        MainPipelineDockCard(
-            items = items,
-            selectedId = selectedId,
-            onSelect = onSelect,
-            onOpenTask = { todo ->
-                onCollapse()
-                onClearSelection()
-                openTask(host, todo)
-            },
-            onSwapRole = { todo, role ->
-                host.tasks.hotSwapRolePipeline(todo, role) { error ->
-                    reportPipelineError(error, host, resources, feedback)
+        items(asking.filter(group::has), key = { it.key }) { entry ->
+            val (title, asks, tag) = when (entry) {
+                is NeedsYouEntry.Task -> Triple(entry.todo.title, entry.asks, "assistant-needs-task-${entry.todo.id}")
+                is NeedsYouEntry.Agent -> Triple(entry.session.displayTitle, entry.asks, "assistant-needs-agent-${entry.session.sessionId}")
+                else -> return@items
+            }
+            // one row for the task or Agent: its oldest card, the next one once that is answered
+            val request = asks.first()
+            val approval = trayApproval(request, bySession[GroupKeys.rawKey(request.sessionKey)])
+            Box(Modifier.testTag(tag)) {
+                TrayDecisionRow(title, request.headline.shown, if (approval != null) R.string.chat_tray_approve else R.string.chat_tray_review,
+                    "assistant-decision-${request.id}", enabled && !busy, onOpen = { onReview(request) }) {
+                    if (approval != null) onApprove(listOf(request to approval)) else onReview(request)
                 }
-            },
-            onRecover = { todo, action ->
-                host.tasks.recoverRolePipeline(
+            }
+        }
+        items(own.takeIf { group.conversation == host.conversation }.orEmpty(), key = { "request:${it.id}" }) { request ->
+            val approval = trayApproval(request, bySession[GroupKeys.rawKey(request.sessionKey)])
+            TrayDecisionRow(request.sessionTitle ?: bySession[GroupKeys.rawKey(request.sessionKey)]?.displayTitle ?: request.headline.shown,
+                request.headline.shown, if (approval != null) R.string.chat_tray_approve else R.string.chat_tray_review,
+                "assistant-decision-${request.id}", enabled && !busy, onOpen = { onReview(request) }) {
+                if (approval != null) onApprove(listOf(request to approval)) else onReview(request)
+            }
+        }
+        items(plansWaiting.filter(group::has), key = { it.key }) { entry ->
+            val plan = entry.plan
+            TrayDecisionRow(plan.tasks.joinToString(stringResource(R.string.chat_tasks_list_separator)) { it.title },
+                stringResource(R.string.chat_tray_plan_review), R.string.chat_tray_review, "assistant-plan-${plan.id}", enabled && plan.id !in taskBusy,
+                onOpen = { onPlan(plan) }) { onPlan(plan) }
+        }
+        items(deciding.filter(group::has), key = { it.key }) { entry ->
+            val todo = entry.todo
+            val row = progressByTodo[todo.id]
+            val gate = todo.hold?.takeIf { it.unblock == HoldUnblock.User }?.gate
+            when {
+                todo.ask?.outcome == "decide" || todo.isBlockedDecision -> TaskDecisionCard(
                     todo = todo,
-                    action = action,
-                    onSuccess = {
-                        feedback?.notice(resources.getString(R.string.chat_pipeline_recovery_done), FeedbackStyle.Success)
+                    host = host,
+                    enabled = enabled,
+                    onOpen = { openTask(host, todo) },
+                    onExpandedChange = { isExpanded ->
+                        if (isExpanded) expandedDecisions[todo.id] = true
+                        else expandedDecisions.remove(todo.id)
                     },
-                ) { error ->
-                    reportPipelineError(error, host, resources, feedback)
+                )
+                todo.reviewState == "user_check" && todo.ask?.askedAt?.isNotBlank() == true ->
+                    TaskOwnerDecision(todo, host, enabled = enabled, onOpen = { openTask(host, todo) })
+                entry.status == TriageStatus.Failed || entry.status == TriageStatus.Interrupted ->
+                    TrayOutcomeRow(entry, host, enabled, taskBusy)
+                else -> {
+                    val readyToVerify = stringResource(R.string.chat_tray_ready_to_verify)
+                    val recheck = todo.supervision?.acceptanceRecheck
+                    val parsed = todo.ask?.verdict?.let { trayVerdictText(it, readyToVerify) }
+                    val subtitle = recheck?.let { acceptanceRecheckHeadline(it) } ?: parsed?.text ?: gate ?: row?.text.orEmpty()
+                    TrayDecisionRow(
+                        todo.title,
+                        subtitle,
+                        R.string.chat_tray_review,
+                        "assistant-review-${row?.id ?: "todo:${todo.id}"}",
+                        enabled,
+                        verdictTone = parsed?.tone,
+                        onOpen = { openTask(host, todo) },
+                    ) { openTask(host, todo) }
                 }
-            },
-            onCancel = { todo ->
-                host.tasks.cancelRolePipeline(todo) { error ->
-                    reportPipelineError(error, host, resources, feedback)
+            }
+        }
+        val groupDrafts = drafts.takeIf { group.conversation == host.conversation }.orEmpty()
+        if (groupDrafts.isNotEmpty()) item {
+            TrayGroupHeader(stringResource(R.string.chat_tray_drafts), first = shownGroupCount == 0 && asking.isEmpty() && own.isEmpty() && plansWaiting.isEmpty() && deciding.isEmpty())
+        }
+        items(groupDrafts, key = { "draft:${if (it is TrayDraft.Feed) it.item.id else it.id}" }) { draft ->
+            if (draft is TrayDraft.Feed) {
+                Box(Modifier.testTag("assistant-draft-${draft.id}").padding(horizontal = Tokens.Space.s)) {
+                    MessageCard(draft.item, host, todos, enabled && !busy)
                 }
-            },
-            onResume = { todo ->
-                host.tasks.resumeRolePipeline(todo) { error ->
-                    reportPipelineError(error, host, resources, feedback)
-                }
-            },
-            onCollapse = onCollapse,
-        )
+            } else TrayInboxDraftRow(draft as TrayDraft.Inbox, enabled && !busy && draftPlaceholder(draft.text) == null, "assistant-draft-${draft.id}") { onSend(draft) }
+        }
     }
 }
 

@@ -454,19 +454,142 @@ internal fun ChatHeader(
             } else state.notice = null
         })
     }
+    ChatHeaderDialogs(
+        dialog = dialog,
+        onDismiss = { dialog = null },
+        session = session,
+        machine = machine,
+        machines = machines,
+        sessions = sessions,
+        childRows = childRows,
+        state = state,
+        connection = connection,
+        linkTitle = linkTitle,
+        canAct = canAct,
+        canRename = canRename,
+        title = title,
+        onTitleChange = { title = it },
+        tabName = tabName,
+        onTabNameChange = { tabName = it },
+        hostAbilities = hostAbilities,
+        preferHerdrTabName = preferHerdrTabName,
+        worktrees = worktrees,
+        feedback = feedback,
+        overviewActions = overviewActions,
+        overviewConnection = overviewConnection,
+        scrollToSubagents = scrollToSubagents,
+        onSubagentsScrolled = { scrollToSubagents = false },
+        savedOverviewIndex = savedOverviewIndex,
+        onSavedOverviewIndexChange = { savedOverviewIndex = it },
+        savedOverviewOffset = savedOverviewOffset,
+        onSavedOverviewOffsetChange = { savedOverviewOffset = it },
+        savedOverviewEndedExpanded = savedOverviewEndedExpanded,
+        onSavedOverviewEndedExpandedChange = { savedOverviewEndedExpanded = it },
+        onReopenOverviewOnReturnChange = { reopenOverviewOnReturn = it },
+        onOpenTodo = onOpenTodo,
+        subagentOpener = subagentOpener,
+        onOpenBackgroundDestination = onOpenBackgroundDestination,
+        onStopLoop = onStopLoop,
+        effectiveTopicsState = effectiveTopicsState,
+        effectiveTopicsActions = effectiveTopicsActions,
+        onJumpToMessage = onJumpToMessage,
+        onInspectContext = onInspectContext,
+        swarmProbe = swarmProbe,
+        onOpenSwarmBoard = onOpenSwarmBoard,
+        peers = peers,
+        places = places,
+        onOpenSession = onOpenSession,
+        sides = sides,
+        sideRollup = sideRollup,
+        onOpenSide = onOpenSide,
+        onConnectionDetails = onConnectionDetails,
+    )
+}
+
+@Composable
+private fun ChatHeaderDialogs(
+    dialog: String?,
+    onDismiss: () -> Unit,
+    session: Session?,
+    machine: Machine?,
+    machines: List<Machine>,
+    sessions: List<Session>,
+    childRows: List<Session>,
+    state: ChatChromeState,
+    connection: ConnectionState?,
+    linkTitle: String?,
+    canAct: Boolean,
+    canRename: Boolean,
+    title: String,
+    onTitleChange: (String) -> Unit,
+    tabName: String,
+    onTabNameChange: (String) -> Unit,
+    hostAbilities: HostAbilitiesSnapshot,
+    preferHerdrTabName: Boolean,
+    worktrees: (() -> persona.core.contracts.api.AgentCreationService?)?,
+    feedback: AppFeedback?,
+    overviewActions: ChatActions?,
+    overviewConnection: HubConnection?,
+    scrollToSubagents: Boolean,
+    onSubagentsScrolled: () -> Unit,
+    savedOverviewIndex: Int,
+    onSavedOverviewIndexChange: (Int) -> Unit,
+    savedOverviewOffset: Int,
+    onSavedOverviewOffsetChange: (Int) -> Unit,
+    savedOverviewEndedExpanded: Boolean,
+    onSavedOverviewEndedExpandedChange: (Boolean) -> Unit,
+    onReopenOverviewOnReturnChange: (Boolean) -> Unit,
+    onOpenTodo: ((String) -> Unit)?,
+    subagentOpener: ((SessionKey) -> Unit)?,
+    onOpenBackgroundDestination: ((BackgroundDestination) -> Unit)?,
+    onStopLoop: (() -> Unit)?,
+    effectiveTopicsState: ConversationTopicsUiState,
+    effectiveTopicsActions: ConversationTopicsActions,
+    onJumpToMessage: ((String) -> Unit)?,
+    onInspectContext: (() -> Unit)?,
+    swarmProbe: SwarmProbeState,
+    onOpenSwarmBoard: ((SwarmBoardFilter) -> Unit)?,
+    peers: List<Session>,
+    places: Map<SessionKey, CompanionPlace>,
+    onOpenSession: ((SessionKey) -> Unit)?,
+    sides: List<Session>,
+    sideRollup: SideRollup,
+    onOpenSide: ((SessionKey) -> Unit)?,
+    onConnectionDetails: (() -> Unit)?,
+) {
     when (dialog) {
-        "rename" -> ChatRenameDialog(
-            session = session,
-            hostAbilities = hostAbilities,
-            preferHerdrTabName = preferHerdrTabName,
-            canRename = canRename,
-            state = state,
-            title = title,
-            onTitleChange = { title = it },
-            tabName = tabName,
-            onTabNameChange = { tabName = it },
-            onDismiss = { dialog = null },
-        )
+        "rename" -> {
+            val canRenameTab = session?.canRenameTab(hostAbilities) == true
+            val unified = canRenameTab && session?.usesUnifiedHerdrRename(preferHerdrTabName) == true
+            val engineName = session?.let(Engines::sessionEngineName) ?: Engines.DEFAULT
+            JDialog(onDismiss = onDismiss, title = stringResource(R.string.chat_chrome_rename),
+                // the engine the tab is in, by name (#17054): herdr, Orca, Herdr App
+                text = chatRenameNote(session, unified = unified, canRenameTab = canRenameTab)?.let { stringResource(it, engineName) },
+                confirm = stringResource(R.string.chat_chrome_save) to {
+                    onDismiss()
+                    if (unified) state.renameUnified(session!!, tabName, canRenameTab = canRenameTab)
+                    else state.rename(session!!, title, if (canRenameTab) tabName else null, canRenameTab = canRenameTab)
+                },
+                confirmEnabled = canRename && session?.let {
+                    if (unified) SessionRename.unifiedChanges(it, tabName, canRenameTab = canRenameTab).changed
+                    else SessionRename.changes(it, title, tabName, canRenameTab = canRenameTab).changed
+                } == true,
+                content = {
+                    Column(verticalArrangement = Arrangement.spacedBy(Tokens.Space.m)) {
+                        if (unified) {
+                            JTextField(tabName, onTabNameChange, singleLine = true, label = stringResource(R.string.chat_chrome_name))
+                        } else {
+                            if (canRenameTab) JTextField(tabName, onTabNameChange, singleLine = true,
+                                label = stringResource(when {
+                                    session?.isTern == true -> R.string.chat_chrome_tab_name_tern
+                                    session?.isRex == true -> R.string.chat_chrome_tab_name_rex
+                                    else -> R.string.chat_chrome_tab_name
+                                }, engineName))
+                            JTextField(title, onTitleChange, label = stringResource(R.string.chat_chrome_session_name), singleLine = true)
+                        }
+                    }
+                })
+        }
         // The same words as the Agents list's long press and swipe (core:domain closeConfirmation).
         // Keep or remove the worktree Persona made for it, when it worked in one (#4532); removed once it is gone.
         "close", "delete" -> session?.let { target ->
@@ -477,9 +600,9 @@ internal fun ChatHeader(
             val worktree = rememberOurWorktree(service, rawMachine, target.cwd, machine?.online == true, target.worktreeKind)
             var cleanup by remember(target.key) { mutableStateOf(WorktreeCleanup()) }
             val res = androidx.compose.ui.platform.LocalResources.current
-            JDialog(onDismiss = { dialog = null }, title = confirmation.title.text(), text = confirmation.message.text(),
+            JDialog(onDismiss = onDismiss, title = confirmation.title.text(), text = confirmation.message.text(),
                 confirm = stringResource(if (closing) R.string.chat_chrome_close_agent else R.string.chat_chrome_delete) to {
-                    dialog = null
+                    onDismiss()
                     state.run(target, if (closing) ChatAction.Close else ChatAction.Delete) { done -> if (done && service != null && worktree != null)
                         WorktreeCleanups.cleanUp(service, rawMachine, worktree, cleanup, feedback, res, target.worktreeKind) }
                 }, destructive = true, confirmEnabled = canAct && WorktreeCleanups.ready(worktree, cleanup),
@@ -499,17 +622,17 @@ internal fun ChatHeader(
                 actions = overviewActions,
                 connection = overviewConnection,
                 scrollToSubagents = scrollToSubagents,
-                onSubagentsScrolled = { scrollToSubagents = false },
+                onSubagentsScrolled = onSubagentsScrolled,
                 endedExpanded = savedOverviewEndedExpanded,
-                onEndedExpandedChange = { savedOverviewEndedExpanded = it },
+                onEndedExpandedChange = onSavedOverviewEndedExpandedChange,
                 listState = overviewListState,
                 onOpenTodo = onOpenTodo,
                 onOpenSubagent = subagentOpener?.let { open ->
                     { childKey ->
-                        savedOverviewIndex = overviewListState.firstVisibleItemIndex
-                        savedOverviewOffset = overviewListState.firstVisibleItemScrollOffset
-                        reopenOverviewOnReturn = true
-                        dialog = null
+                        onSavedOverviewIndexChange(overviewListState.firstVisibleItemIndex)
+                        onSavedOverviewOffsetChange(overviewListState.firstVisibleItemScrollOffset)
+                        onReopenOverviewOnReturnChange(true)
+                        onDismiss()
                         open(childKey)
                     }
                 },
@@ -523,132 +646,43 @@ internal fun ChatHeader(
                 swarmProbe = swarmProbe,
                 onOpenSwarmBoard = onOpenSwarmBoard,
                 onDismiss = {
-                    savedOverviewIndex = 0
-                    savedOverviewOffset = 0
-                    savedOverviewEndedExpanded = false
-                    scrollToSubagents = false
-                    reopenOverviewOnReturn = false
-                    dialog = null
+                    onSavedOverviewIndexChange(0)
+                    onSavedOverviewOffsetChange(0)
+                    onSavedOverviewEndedExpandedChange(false)
+                    onSubagentsScrolled()
+                    onReopenOverviewOnReturnChange(false)
+                    onDismiss()
                 },
             )
         }
-        "peers" -> ChatPeersSheet(
-            peers = peers,
-            places = places,
-            preferHerdrTabName = preferHerdrTabName,
-            onOpenSession = onOpenSession,
-            onDismiss = { dialog = null },
-        )
-        "sides" -> ChatSideSessionsSheet(sides, sessions, sideRollup, onDismiss = { dialog = null }) { side ->
-            dialog = null; onOpenSide?.invoke(side)
-        }
-        "connection" -> ChatConnectionDialog(
-            linkTitle = linkTitle,
-            connection = connection,
-            onConnectionDetails = onConnectionDetails,
-            onDismiss = { dialog = null },
-        )
-    }
-}
-
-@Composable
-private fun ChatRenameDialog(
-    session: Session?,
-    hostAbilities: Set<String>,
-    preferHerdrTabName: Boolean,
-    canRename: Boolean,
-    state: ChatChromeState,
-    title: String,
-    onTitleChange: (String) -> Unit,
-    tabName: String,
-    onTabNameChange: (String) -> Unit,
-    onDismiss: () -> Unit,
-) {
-    val canRenameTab = session?.canRenameTab(hostAbilities) == true
-    val unified = canRenameTab && session?.usesUnifiedHerdrRename(preferHerdrTabName) == true
-    val engineName = session?.let(Engines::sessionEngineName) ?: Engines.DEFAULT
-    JDialog(
-        onDismiss = onDismiss,
-        title = stringResource(R.string.chat_chrome_rename),
-        // the engine the tab is in, by name (#17054): herdr, Orca, Herdr App
-        text = chatRenameNote(session, unified = unified, canRenameTab = canRenameTab)?.let { stringResource(it, engineName) },
-        confirm = stringResource(R.string.chat_chrome_save) to {
-            onDismiss()
-            if (unified) state.renameUnified(session!!, tabName, canRenameTab = canRenameTab)
-            else state.rename(session!!, title, if (canRenameTab) tabName else null, canRenameTab = canRenameTab)
-        },
-        confirmEnabled = canRename && session?.let {
-            if (unified) SessionRename.unifiedChanges(it, tabName, canRenameTab = canRenameTab).changed
-            else SessionRename.changes(it, title, tabName, canRenameTab = canRenameTab).changed
-        } == true,
-        content = {
-            Column(verticalArrangement = Arrangement.spacedBy(Tokens.Space.m)) {
-                if (unified) {
-                    JTextField(tabName, onTabNameChange, singleLine = true, label = stringResource(R.string.chat_chrome_name))
-                } else {
-                    if (canRenameTab) JTextField(tabName, onTabNameChange, singleLine = true,
-                        label = stringResource(when {
-                            session?.isTern == true -> R.string.chat_chrome_tab_name_tern
-                            session?.isRex == true -> R.string.chat_chrome_tab_name_rex
-                            else -> R.string.chat_chrome_tab_name
-                        }, engineName))
-                    JTextField(title, onTitleChange, label = stringResource(R.string.chat_chrome_session_name), singleLine = true)
+        "peers" -> JSheet(onDismiss = onDismiss, title = stringResource(R.string.chat_chrome_peers_title)) {
+            if (peers.isEmpty()) JEmptyState(stringResource(R.string.chat_chrome_peers_empty_title), stringResource(R.string.chat_chrome_peers_empty_text))
+            LazyColumn(Modifier.fillMaxWidth().heightIn(max = 400.dp), contentPadding = PaddingValues(bottom = 16.dp.dense)) {
+                items(peers, key = { it.key.path }) { peer ->
+                    val place = places[peer.key]
+                    val primaryPeerTab = peer.displayTabName(preferHerdrTabName)
+                    val where = if (primaryPeerTab != null) peer.displayTitleDetail(preferHerdrTabName) ?: peer.agentLabel else peer.slotName ?: peer.agentLabel
+                    // the launcher says so; the panes it split off sit one step in, as on the Agents list (#2515)
+                    JRow(peer.displayTitle(preferHerdrTabName),
+                        modifier = if (place == CompanionPlace.Branch) Modifier.padding(start = Tokens.Space.l) else Modifier,
+                        subtitle = if (place == CompanionPlace.Launcher) stringResource(R.string.chat_tabs_launcher_subtitle, where) else where,
+                        leading = { JStatusDot(Status.entries.firstOrNull { it.name == peer.agentState.name } ?: Status.Unknown) },
+                        enabled = onOpenSession != null, onClick = { onDismiss(); onOpenSession?.invoke(peer.key) })
                 }
             }
-        },
-    )
-}
-
-@Composable
-private fun ChatPeersSheet(
-    peers: List<Session>,
-    places: Map<SessionKey, CompanionPlace>,
-    preferHerdrTabName: Boolean,
-    onOpenSession: ((SessionKey) -> Unit)?,
-    onDismiss: () -> Unit,
-) {
-    JSheet(onDismiss = onDismiss, title = stringResource(R.string.chat_chrome_peers_title)) {
-        if (peers.isEmpty()) JEmptyState(stringResource(R.string.chat_chrome_peers_empty_title), stringResource(R.string.chat_chrome_peers_empty_text))
-        LazyColumn(Modifier.fillMaxWidth().heightIn(max = 400.dp), contentPadding = PaddingValues(bottom = 16.dp.dense)) {
-            items(peers, key = { it.key.path }) { peer ->
-                val place = places[peer.key]
-                val primaryPeerTab = peer.displayTabName(preferHerdrTabName)
-                val where = if (primaryPeerTab != null) peer.displayTitleDetail(preferHerdrTabName) ?: peer.agentLabel else peer.slotName ?: peer.agentLabel
-                // the launcher says so; the panes it split off sit one step in, as on the Agents list (#2515)
-                JRow(peer.displayTitle(preferHerdrTabName),
-                    modifier = if (place == CompanionPlace.Branch) Modifier.padding(start = Tokens.Space.l) else Modifier,
-                    subtitle = if (place == CompanionPlace.Launcher) stringResource(R.string.chat_tabs_launcher_subtitle, where) else where,
-                    leading = { JStatusDot(Status.entries.firstOrNull { it.name == peer.agentState.name } ?: Status.Unknown) },
-                    enabled = onOpenSession != null, onClick = { onDismiss(); onOpenSession?.invoke(peer.key) })
-            }
         }
-    }
-}
-
-@Composable
-private fun ChatConnectionDialog(
-    linkTitle: String?,
-    connection: ConnectionState?,
-    onConnectionDetails: (() -> Unit)?,
-    onDismiss: () -> Unit,
-) {
-    JDialog(
-        onDismiss = onDismiss,
-        title = linkTitle ?: stringResource(R.string.chat_chrome_connected),
-        text = stringResource(when (connection) {
+        "sides" -> ChatSideSessionsSheet(sides, sessions, sideRollup, onDismiss = onDismiss) { side ->
+            onDismiss(); onOpenSide?.invoke(side)
+        }
+        "connection" -> JDialog(onDismiss = onDismiss, title = linkTitle ?: stringResource(R.string.chat_chrome_connected), text = stringResource(when (connection) {
             ConnectionState.CertificateMismatch -> R.string.chat_chrome_conn_cert
             ConnectionState.Revoked -> R.string.chat_chrome_conn_revoked
             ConnectionState.NeedsLocalNetworkPermission -> R.string.chat_chrome_conn_local_network
             ConnectionState.AppTooOld -> R.string.chat_chrome_conn_app_too_old
             ConnectionState.HubTooOld -> R.string.chat_chrome_conn_hub_too_old
             else -> R.string.chat_chrome_conn_other
-        }),
-        confirm = stringResource(if (onConnectionDetails != null) R.string.chat_chrome_conn_details else R.string.chat_chrome_got_it) to {
-            onDismiss()
-            onConnectionDetails?.invoke()
-        },
-        dismiss = null,
-    )
+        }), confirm = stringResource(if (onConnectionDetails != null) R.string.chat_chrome_conn_details else R.string.chat_chrome_got_it) to { onDismiss(); onConnectionDetails?.invoke() }, dismiss = null)
+    }
 }
 
 /**
