@@ -167,6 +167,9 @@ func historyStatusCmd(args []string) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	if fs.NArg() != 0 {
+		return fmt.Errorf("unexpected positional argument(s): %v", fs.Args())
+	}
 	if strings.TrimSpace(*stateDir) == "" {
 		return fmt.Errorf("-state is required (the extension data directory)")
 	}
@@ -317,6 +320,9 @@ func historyPurgeCmd(args []string) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	if fs.NArg() != 0 {
+		return fmt.Errorf("unexpected positional argument(s): %v", fs.Args())
+	}
 	if strings.TrimSpace(*stateDir) == "" {
 		return fmt.Errorf("-state is required (the extension data directory)")
 	}
@@ -327,9 +333,13 @@ func historyPurgeCmd(args []string) error {
 	return printHistoryJSON(rep)
 }
 
-func checkHistoryWriteGuards(st *store.Store, cmd string) error {
-	if pending, _ := st.LiveDelta().PendingUpTo(); len(pending) > 0 {
-		return fmt.Errorf("refusing %s: %d pending event(s) in live-delta.jsonl; drain pending live-delta events before running", cmd, len(pending))
+func checkHistoryWriteGuards(stateDir string, st *store.Store, cmd string) error {
+	pendingCount, ldErr := store.StrictCheckLiveDeltaFile(stateDir)
+	if ldErr != nil {
+		return fmt.Errorf("refusing %s: %w (fail-closed)", cmd, ldErr)
+	}
+	if pendingCount > 0 {
+		return fmt.Errorf("refusing %s: %d pending event(s) in live-delta.jsonl; drain pending live-delta events before running", cmd, pendingCount)
 	}
 	if len(st.S.ClaimsReread) > 0 || len(st.S.ClaimsRereadBackups) > 0 {
 		return fmt.Errorf("refusing %s: authoritative claims re-read state is non-empty (claims_reread=%d, claims_reread_backups=%d); complete or resume the daily pass before running", cmd, len(st.S.ClaimsReread), len(st.S.ClaimsRereadBackups))
@@ -339,11 +349,16 @@ func checkHistoryWriteGuards(st *store.Store, cmd string) error {
 
 func runHistoryPurge(stateDir string, dryRun bool) (*historyPurgeReport, error) {
 	dir := strings.TrimSpace(stateDir)
+	if pendingCount, ldErr := store.StrictCheckLiveDeltaFile(dir); ldErr != nil {
+		return nil, fmt.Errorf("refusing history-purge: %w (fail-closed)", ldErr)
+	} else if pendingCount > 0 {
+		return nil, fmt.Errorf("refusing history-purge: %d pending event(s) in live-delta.jsonl; drain pending live-delta events before running", pendingCount)
+	}
 	st, err := store.Open(dir)
 	if err != nil {
 		return nil, fmt.Errorf("open state: %w", err)
 	}
-	if err := checkHistoryWriteGuards(st, "history-purge"); err != nil {
+	if err := checkHistoryWriteGuards(dir, st, "history-purge"); err != nil {
 		return nil, err
 	}
 	rep := &historyPurgeReport{Command: "history-purge", DryRun: dryRun, StateDir: dir}
@@ -428,23 +443,26 @@ type historyReplayOptions struct {
 // historyReplayReport is the history-replay JSON document. It never includes
 // absolute filesystem paths, rule bodies, chat text, quotes, or raw answers.
 type historyReplayReport struct {
-	Command          string                     `json:"command"`
-	DryRun           bool                       `json:"dry_run"`
-	Apply            bool                       `json:"apply"`
-	Month            string                     `json:"month"`
-	AsOf             string                     `json:"as_of,omitempty"`
-	Report           *history.ReplayMonthReport `json:"report"`
-	Added            int                        `json:"added"`
-	Merged           int                        `json:"merged"`
-	Skipped          int                        `json:"skipped"`
-	SkippedUnchanged int                        `json:"skipped_unchanged"`
-	SkippedProtected int                        `json:"skipped_protected"`
-	SkippedPrivacy   int                        `json:"skipped_privacy"`
-	EntryIDsAdded    []string                   `json:"entry_ids_added"`
-	EntryIDsMerged   []string                   `json:"entry_ids_merged"`
-	OpID             string                     `json:"op_id,omitempty"`
-	JournalID        string                     `json:"journal_id,omitempty"`
-	Note             string                     `json:"note,omitempty"`
+	Command                   string                     `json:"command"`
+	DryRun                    bool                       `json:"dry_run"`
+	Apply                     bool                       `json:"apply"`
+	Month                     string                     `json:"month"`
+	AsOf                      string                     `json:"as_of,omitempty"`
+	Report                    *history.ReplayMonthReport `json:"report"`
+	Added                     int                        `json:"added"`
+	Merged                    int                        `json:"merged"`
+	Skipped                   int                        `json:"skipped"`
+	SkippedUnchanged          int                        `json:"skipped_unchanged"`
+	SkippedProtected          int                        `json:"skipped_protected"`
+	SkippedPrivacy            int                        `json:"skipped_privacy"`
+	SkippedNoEvidence         int                        `json:"skipped_no_evidence"`
+	SkippedUnverifiedIdentity int                        `json:"skipped_unverified_identity"`
+	SkippedUnverifiedCitation int                        `json:"skipped_unverified_citation"`
+	EntryIDsAdded             []string                   `json:"entry_ids_added"`
+	EntryIDsMerged            []string                   `json:"entry_ids_merged"`
+	OpID                      string                     `json:"op_id,omitempty"`
+	JournalID                 string                     `json:"journal_id,omitempty"`
+	Note                      string                     `json:"note,omitempty"`
 }
 
 // historyReplayCmd: enkeep-memory history-replay -state <data dir> -month YYYY-MM [-config <config.json>] [-dry-run] [-apply] [-as-of YYYY-MM-DD] [-undo-journal <name>]
@@ -466,6 +484,9 @@ func historyReplayCmd(args []string) error {
 	undoJournal := fs.String("undo-journal", "", "optional journal filename inside history/undo/ when -apply is set")
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+	if fs.NArg() != 0 {
+		return fmt.Errorf("unexpected positional argument(s): %v", fs.Args())
 	}
 	dryRunExplicit := false
 	fs.Visit(func(f *flag.Flag) {
@@ -576,17 +597,37 @@ func runHistoryReplayWithOptions(stateDir, month string, opts historyReplayOptio
 	if err != nil {
 		return nil, err
 	}
-	hs, err := history.Open(dir)
-	if err != nil {
-		return nil, fmt.Errorf("open history sidecar: %w", err)
-	}
-	st, err := store.Open(dir)
-	if err != nil {
-		return nil, fmt.Errorf("open state for slot population: %w", err)
-	}
+	var (
+		hs *history.Store
+		st *store.Store
+	)
 	if opts.Apply {
-		if err := checkHistoryWriteGuards(st, "history-replay"); err != nil {
+		lock, lerr := acquireServeExclusiveLock(dir)
+		if lerr != nil {
+			return nil, fmt.Errorf("refusing history-replay -apply: %w", lerr)
+		}
+		defer releaseServeLock(lock)
+		if pendingCount, ldErr := store.StrictCheckLiveDeltaFile(dir); ldErr != nil {
+			return nil, fmt.Errorf("refusing history-replay: %w (fail-closed)", ldErr)
+		} else if pendingCount > 0 {
+			return nil, fmt.Errorf("refusing history-replay: %d pending event(s) in live-delta.jsonl; drain pending live-delta events before running", pendingCount)
+		}
+		hs, err = history.Open(dir)
+		if err != nil {
+			return nil, fmt.Errorf("open history sidecar: %w", err)
+		}
+		st, err = store.Open(dir)
+		if err != nil {
+			return nil, fmt.Errorf("open state for slot population: %w", err)
+		}
+		if err := checkHistoryWriteGuards(dir, st, "history-replay"); err != nil {
 			return nil, err
+		}
+	} else {
+		hs = history.OpenReadOnly(dir)
+		st, err = store.OpenReadOnly(dir)
+		if err != nil {
+			return nil, fmt.Errorf("open state read-only: %w", err)
 		}
 	}
 	// Validate any caller-supplied journal path upfront before reading/planning.
@@ -598,28 +639,34 @@ func runHistoryReplayWithOptions(stateDir, month string, opts historyReplayOptio
 		}
 	}
 	rep, err := history.ReplayArchiveMonth(context.Background(), hs, month, history.ReplayOptions{
-		AsOf:       opts.AsOf,
-		Population: historySlotPopulation{st: st},
+		AsOf:                     opts.AsOf,
+		Population:               historySlotPopulation{st: st},
+		RequireVerifiedIdentity:  true,
+		RequireVerifiedCitations: opts.Apply,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("replay month %s: %w", month, err)
 	}
 
 	out := &historyReplayReport{
-		Command:        "history-replay",
-		DryRun:         !opts.Apply,
-		Apply:          opts.Apply,
-		Month:          month,
-		AsOf:           opts.AsOf,
-		Report:         rep,
-		EntryIDsAdded:  []string{},
-		EntryIDsMerged: []string{},
+		Command:                   "history-replay",
+		DryRun:                    !opts.Apply,
+		Apply:                     opts.Apply,
+		Month:                     month,
+		AsOf:                      opts.AsOf,
+		Report:                    rep,
+		SkippedUnverifiedIdentity: rep.SkippedUnverifiedIdentity,
+		SkippedUnverifiedCitation: rep.SkippedUnverifiedCitation,
+		EntryIDsAdded:             []string{},
+		EntryIDsMerged:            []string{},
 	}
 
 	st.Lock()
 	var pendingTombstones []entry.LineageTombstone
-	if snap := st.LiveDelta().Snapshot(); snap != nil {
-		pendingTombstones = snap.ActiveTombstones
+	if opts.Apply {
+		if snap := st.LiveDelta().Snapshot(); snap != nil {
+			pendingTombstones = snap.ActiveTombstones
+		}
 	}
 
 	overlay := make(map[string]*entry.Entry)
@@ -627,24 +674,42 @@ func runHistoryReplayWithOptions(stateDir, month string, opts historyReplayOptio
 	origMerged := make(map[string]bool)
 	finalWrites := make(map[string]*entry.Entry)
 	preSnapshots := make(map[string]history.EntrySnapshot)
+	lookupHotOrCold := func(id string) (*entry.Entry, []entry.Evidence, bool, error) {
+		if ex := st.S.Entries[id]; ex != nil {
+			fullEx, herr := st.HydrateEntryFullStrictLocked(id)
+			if herr != nil {
+				return nil, nil, false, herr
+			}
+			ev, evErr := st.S.EntryEvidenceStrict(fullEx)
+			if evErr != nil {
+				return nil, nil, false, evErr
+			}
+			return fullEx, ev, true, nil
+		}
+		if st.HasColdTier() && !st.ColdLoaded() {
+			coldEx, ok, cerr := st.LookupColdOnly(id)
+			if cerr != nil {
+				return nil, nil, false, cerr
+			}
+			if ok && coldEx != nil {
+				return coldEx, st.S.EntryEvidence(coldEx), true, nil
+			}
+		}
+		return nil, nil, false, nil
+	}
 	captureSnapshot := func(id string) error {
 		if _, ok := preSnapshots[id]; ok {
 			return nil
 		}
-		ex := st.S.Entries[id]
-		if ex == nil {
+		ex, ev, exists, err := lookupHotOrCold(id)
+		if err != nil {
+			return fmt.Errorf("read entry %s for undo snapshot: %w", id, err)
+		}
+		if !exists || ex == nil {
 			preSnapshots[id] = history.EntrySnapshot{ID: id, Existed: false}
 			return nil
 		}
-		fullEx, herr := st.HydrateEntryFullStrictLocked(id)
-		if herr != nil {
-			return fmt.Errorf("hydrate entry %s for undo snapshot: %w", id, herr)
-		}
-		ev, evErr := st.S.EntryEvidenceStrict(fullEx)
-		if evErr != nil {
-			return fmt.Errorf("read evidence for entry %s undo snapshot: %w", id, evErr)
-		}
-		cp := fullEx.Clone()
+		cp := ex.Clone()
 		cp.Evidence = slices.Clone(ev)
 		preSnapshots[id] = history.EntrySnapshot{ID: id, Existed: true, Entry: cp}
 		return nil
@@ -663,6 +728,7 @@ func runHistoryReplayWithOptions(stateDir, month string, opts historyReplayOptio
 		}
 		out.SkippedProtected += plan.SkippedProtected
 		out.SkippedUnchanged += plan.SkippedUnchanged
+		out.SkippedNoEvidence += plan.SkippedNoEvidence
 		addedSet := make(map[string]bool, len(plan.AddedIDs))
 		for _, id := range plan.AddedIDs {
 			addedSet[id] = true
@@ -676,7 +742,12 @@ func runHistoryReplayWithOptions(stateDir, month string, opts historyReplayOptio
 					e.Evidence[i].Era = entry.EraHistory
 				}
 			}
-			if _, existedInStore := st.S.Entries[e.ID]; !existedInStore {
+			_, _, existedInStore, lerr := lookupHotOrCold(e.ID)
+			if lerr != nil {
+				st.Unlock()
+				return nil, fmt.Errorf("lookup entry %s: %w", e.ID, lerr)
+			}
+			if !existedInStore {
 				origAdded[e.ID] = true
 			} else if !origAdded[e.ID] {
 				origMerged[e.ID] = true
@@ -702,7 +773,8 @@ func runHistoryReplayWithOptions(stateDir, month string, opts historyReplayOptio
 	sort.Strings(out.EntryIDsMerged)
 	out.Added = len(out.EntryIDsAdded)
 	out.Merged = len(out.EntryIDsMerged)
-	out.Skipped = out.SkippedProtected + out.SkippedUnchanged + out.SkippedPrivacy
+	out.Skipped = out.SkippedProtected + out.SkippedUnchanged + out.SkippedPrivacy +
+		out.SkippedNoEvidence + out.SkippedUnverifiedIdentity + out.SkippedUnverifiedCitation
 
 	if !opts.Apply {
 		st.Unlock()

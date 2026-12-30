@@ -35,21 +35,31 @@ type ReplayOptions struct {
 	// Population is the existing entry population (live + committed) settled
 	// alongside each archived unit's records; nil settles each unit alone.
 	Population SlotPopulationProvider
+	// RequireVerifiedIdentity fails closed when extract-done.jsonl cannot be
+	// read/parsed cleanly and skips any archived unit lacking a matching done
+	// record with a real Fingerprint instead of synthesizing "replay-"+Key.
+	RequireVerifiedIdentity bool
+	// RequireVerifiedCitations skips projected entries whose evidence lacks
+	// verified archived line attribution (LineWho) or valid positive line/quote
+	// citations so unverified archived citations are never persisted.
+	RequireVerifiedCitations bool
 }
 
 // ReplayMonthReport aggregates a month replay.
 type ReplayMonthReport struct {
-	Month          string            `json:"month"`
-	RawEntries     int               `json:"raw_entries"`
-	Projections    int               `json:"projections"`
-	Facts          int               `json:"facts,omitempty"`
-	Entries        int               `json:"entries"`
-	SlotResults    int               `json:"slot_results"`
-	CurrentValues  int               `json:"current_values"`
-	Historical     int               `json:"historical_values"`
-	Dropped        int               `json:"dropped"`
-	ModelCalls     int               `json:"model_calls"` // always 0
-	ProjectionsOut []*UnitProjection `json:"-"`
+	Month                     string            `json:"month"`
+	RawEntries                int               `json:"raw_entries"`
+	Projections               int               `json:"projections"`
+	Facts                     int               `json:"facts,omitempty"`
+	Entries                   int               `json:"entries"`
+	SlotResults               int               `json:"slot_results"`
+	CurrentValues             int               `json:"current_values"`
+	Historical                int               `json:"historical_values"`
+	Dropped                   int               `json:"dropped"`
+	SkippedUnverifiedIdentity int               `json:"skipped_unverified_identity,omitempty"`
+	SkippedUnverifiedCitation int               `json:"skipped_unverified_citation,omitempty"`
+	ModelCalls                int               `json:"model_calls"` // always 0
+	ProjectionsOut            []*UnitProjection `json:"-"`
 }
 
 // ReplayArchiveMonth re-settles every archived answer of one YYYY-MM month.
@@ -85,9 +95,12 @@ func ReplayArchiveMonth(ctx context.Context, hs *Store, month string, opts Repla
 	// byte-identical to the original RunExecute pass. Append order means the
 	// last marker for an archive key wins.
 	doneByArchiveKey := map[string]ExtractDoneRecord{}
-	_ = hs.ExtractDoneLog().Stream(func(line []byte) error {
+	doneErr := hs.ExtractDoneLog().Stream(func(line []byte) error {
 		var rec ExtractDoneRecord
 		if err := json.Unmarshal(line, &rec); err != nil {
+			if opts.RequireVerifiedIdentity {
+				return errors.New("history: corrupt record in extract-done.jsonl")
+			}
 			return nil
 		}
 		if rec.ArchiveKey != "" {
@@ -95,6 +108,9 @@ func ReplayArchiveMonth(ctx context.Context, hs *Store, month string, opts Repla
 		}
 		return nil
 	})
+	if doneErr != nil && opts.RequireVerifiedIdentity {
+		return rep, doneErr
+	}
 
 	// Collect monthly raw entries and deduplicate by unit Key (last-wins),
 	// preserving deterministic first-appearance order. When a unit was retried
@@ -122,10 +138,14 @@ func ReplayArchiveMonth(ctx context.Context, hs *Store, month string, opts Repla
 	}
 
 	popIdx := indexPopulationBySlot(population)
-	projectRaw := func(e RawEntry) (*UnitProjection, error) {
+	projectRaw := func(e RawEntry) (*UnitProjection, bool, error) {
+		rec, hasRec := doneByArchiveKey[e.Key]
+		if opts.RequireVerifiedIdentity && (!hasRec || rec.Fingerprint == "" || rec.Chat == "" || rec.Day == "") {
+			return nil, false, nil
+		}
 		item := QueueItem{Chat: e.Chat, Day: e.Day, Fingerprint: "replay-" + e.Key}
 		promptVersion := e.Prompt
-		if rec, ok := doneByArchiveKey[e.Key]; ok && rec.Fingerprint != "" {
+		if hasRec && rec.Fingerprint != "" {
 			item.Chat = rec.Chat
 			item.Day = rec.Day
 			item.Fingerprint = rec.Fingerprint
@@ -133,11 +153,12 @@ func ReplayArchiveMonth(ctx context.Context, hs *Store, month string, opts Repla
 				promptVersion = rec.Prompt
 			}
 		}
-		return ProjectUnitWithOptions(item, e.Text, nowRFC, ProjectOptions{
+		p, perr := ProjectUnitWithOptions(item, e.Text, nowRFC, ProjectOptions{
 			PromptVersion: promptVersion,
 			LineWho:       e.LineWho,
 			LineSpeaker:   e.LineSpeaker,
 		})
+		return p, true, perr
 	}
 
 	asOf := asOfDay(opts.AsOf)
@@ -146,9 +167,39 @@ func ReplayArchiveMonth(ctx context.Context, hs *Store, month string, opts Repla
 		if err != nil {
 			return rep, err
 		}
-		p, perr := projectRaw(chosen)
+		p, verifiedID, perr := projectRaw(chosen)
 		if perr != nil {
 			return rep, perr
+		}
+		if !verifiedID {
+			rep.SkippedUnverifiedIdentity++
+			continue
+		}
+		if opts.RequireVerifiedCitations && p != nil {
+			kept := make([]*entry.Entry, 0, len(p.Entries))
+			for _, ent := range p.Entries {
+				if ent == nil || len(ent.Evidence) == 0 || chosen.LineWho == nil {
+					rep.SkippedUnverifiedCitation++
+					continue
+				}
+				citOK := true
+				for _, ev := range ent.Evidence {
+					if ev.N <= 0 || ev.Quote == "" {
+						citOK = false
+						break
+					}
+					if _, hasLine := chosen.LineWho[ev.N]; !hasLine {
+						citOK = false
+						break
+					}
+				}
+				if !citOK {
+					rep.SkippedUnverifiedCitation++
+					continue
+				}
+				kept = append(kept, ent)
+			}
+			p.Entries = kept
 		}
 		settleUnitProjectionWithIndex(p, popIdx, opts.Corrections, asOf, opts.Aliases)
 		rep.Projections++

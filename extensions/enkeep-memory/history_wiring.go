@@ -267,12 +267,13 @@ func (s *historyStateSink) observeExternalSaveLocked(st *store.Store) {
 // history unit against store state (and an optional multi-unit overlay used by
 // history-replay so dry-run and pre-journal planning never mutate st.S.Entries).
 type historyCommitPlan struct {
-	ToWrite          []*entry.Entry
-	Sizes            []int64
-	AddedIDs         []string
-	MergedIDs        []string
-	SkippedProtected int
-	SkippedUnchanged int
+	ToWrite           []*entry.Entry
+	Sizes             []int64
+	AddedIDs          []string
+	MergedIDs         []string
+	SkippedProtected  int
+	SkippedUnchanged  int
+	SkippedNoEvidence int
 }
 
 // planHistoryUnitCommit applies all history persistence invariants (tombstone
@@ -302,6 +303,7 @@ func planHistoryUnitCommit(st *store.Store, p *history.UnitProjection, pendingTo
 	candFacets := make(map[entry.Facet]bool, len(p.Entries))
 	for _, e := range p.Entries {
 		if e == nil || len(e.Evidence) == 0 {
+			plan.SkippedNoEvidence++
 			continue
 		}
 		if store.IsEntrySuppressedByTombstones(e, e.ID, st.S.WrongLineages) ||
@@ -452,6 +454,11 @@ func planHistoryUnitCommit(st *store.Store, p *history.UnitProjection, pendingTo
 			}
 		}
 		merged.Evidence = mergedEv
+		// P1-12: keep Claims.Seen aligned with merged evidence so existing
+		// readable Claims never silently fall back to legacy adaptation.
+		if merged.Claims != nil && merged.Claims.V >= 1 && merged.Claims.V <= entry.ClaimsVersion {
+			merged.Claims.SetSeen(mergedEv)
+		}
 		b, merr := json.Marshal(merged)
 		if merr != nil {
 			return nil, fmt.Errorf("marshal history entry for checkpoint accounting: %w", merr)

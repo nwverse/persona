@@ -104,6 +104,13 @@ func buildReplayApplyFixture(t *testing.T) (dir string, ids map[string]string) {
 	if err := arch.Append("2025-06", history.RawEntry{
 		Key: ak, Chat: item.Chat, Day: item.Day,
 		At: "2026-12-01T00:00:00Z", Step: "daily", Text: rawAnswer,
+		LineWho: map[int]string{
+			1: entry.WhoSelf, 2: entry.WhoSelf, 3: entry.WhoSelf,
+			4: entry.WhoSelf, 5: entry.WhoSelf, 6: entry.WhoSelf,
+		},
+		LineSpeaker: map[int]string{
+			1: "Me", 2: "Me", 3: "Me", 4: "Me", 5: "Me", 6: "Me",
+		},
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -232,8 +239,8 @@ func TestHistoryReplayDryRunApplyAndUndoRoundTrip(t *testing.T) {
 	}
 	for _, k := range []string{"new_obs", "new_fact"} {
 		e := stAfter.S.Entries[ids[k]]
-		if e == nil || e.Status != entry.Candidate || e.Count != 0 {
-			t.Fatalf("entry %s invariant failed: %+v", k, e)
+		if e == nil || e.Status != entry.Candidate || e.Count != 0 || len(e.Evidence) == 0 {
+			t.Fatalf("entry %s invariant failed (must have non-empty evidence): %+v", k, e)
 		}
 		for _, ev := range e.Evidence {
 			if ev.Era != entry.EraHistory {
@@ -608,8 +615,13 @@ func TestHistoryAuditWithdrawTargetedSidecarsProtectionAndUndo(t *testing.T) {
 		t.Fatalf("truncated daily-count entry was deleted or count damaged: %+v", stAfter.S.Entries[truncatedDaily.ID])
 	}
 	gotMixed := stAfter.S.Entries[mixedMulti.ID]
-	if gotMixed == nil || len(gotMixed.Evidence) != 1 || gotMixed.Evidence[0].Ref != "chats/live-direct" || gotMixed.Count != 2 {
-		t.Fatalf("mixed entry live evidence or count damaged: %+v", gotMixed)
+	if gotMixed == nil || len(gotMixed.Evidence) != 2 || gotMixed.Count != 2 {
+		t.Fatalf("mixed entry live/self evidence or count damaged: %+v", gotMixed)
+	}
+	for _, ev := range gotMixed.Evidence {
+		if ev.Who == "person:alice" {
+			t.Fatalf("other_speaker row should have been withdrawn: %+v", gotMixed.Evidence)
+		}
 	}
 	peAfter, _ := os.ReadFile(pePath)
 	if strings.Contains(string(peAfter), "pe-audit-drop") {
@@ -640,6 +652,258 @@ func TestHistoryAuditWithdrawTargetedSidecarsProtectionAndUndo(t *testing.T) {
 	}
 	if _, err := runHistoryUndo("history-audit-undo", history.UndoOpWithdraw, dir, wApply.JournalID, false); !errors.Is(err, history.ErrUndoJournalConsumed) {
 		t.Fatalf("double audit undo error = %v, want ErrUndoJournalConsumed", err)
+	}
+}
+
+func snapshotDirTree(t *testing.T, root string) map[string]string {
+	t.Helper()
+	out := map[string]string{}
+	if err := filepath.Walk(root, func(p string, info os.FileInfo, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, _ := filepath.Rel(root, p)
+		if info.IsDir() {
+			out[rel+"/"] = "dir"
+			return nil
+		}
+		b, rerr := os.ReadFile(p)
+		if rerr != nil {
+			return rerr
+		}
+		out[rel] = history.ComputeBytesDigest(b)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+func TestHistoryOpsDryRunZeroDiskMutation(t *testing.T) {
+	dir, _ := buildReplayApplyFixture(t)
+	hs, err := history.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := hs.TypedQueue().EnqueueIfNew(history.QueueItem{
+		Chat: "chat-q", Day: "2025-06-01", Fingerprint: "fp-q", Era: history.EraHistory, Batch: "b",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := hs.Watermarks().Save(map[string]history.ChatWatermark{"chat-q": {Messages: 5, Scanned: true}}); err != nil {
+		t.Fatal(err)
+	}
+
+	before := snapshotDirTree(t, dir)
+	if _, err := runHistoryReplayWithOptions(dir, "2025-06", historyReplayOptions{AsOf: "2026-12-15", Apply: false}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runHistoryAudit(dir, historyAuditOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runHistoryQueueClean(dir, historyQueueCleanOptions{Apply: false, Compact: true, Chats: []string{"chat-q"}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runHistoryWatermarkReset(dir, historyWatermarkResetOptions{Chats: []string{"chat-q"}, Apply: false}); err != nil {
+		t.Fatal(err)
+	}
+	after := snapshotDirTree(t, dir)
+	if len(before) != len(after) {
+		t.Fatalf("dry-run changed directory file count: before=%d after=%d", len(before), len(after))
+	}
+	for k, bv := range before {
+		if after[k] != bv {
+			t.Fatalf("dry-run mutated %s", k)
+		}
+	}
+}
+
+func TestHistoryOpsLockContentionAndCorruptLiveDelta(t *testing.T) {
+	dir, _ := buildReplayApplyFixture(t)
+	// P1-09: holding the exclusive serve lock must block write commands.
+	lock, err := acquireServeExclusiveLock(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runHistoryReplayWithOptions(dir, "2025-06", historyReplayOptions{Apply: true}); err == nil || !strings.Contains(err.Error(), "running or draining") {
+		t.Fatalf("expected lock contention error on replay -apply, got %v", err)
+	}
+	if _, err := runHistoryQueueClean(dir, historyQueueCleanOptions{Apply: true, Compact: true}); err == nil || !strings.Contains(err.Error(), "running or draining") {
+		t.Fatalf("expected lock contention error on queue-clean -apply, got %v", err)
+	}
+	if _, err := runHistoryWatermarkReset(dir, historyWatermarkResetOptions{All: true, Apply: true}); err == nil || !strings.Contains(err.Error(), "running or draining") {
+		t.Fatalf("expected lock contention error on watermark-reset -apply, got %v", err)
+	}
+	if _, err := runHistoryAudit(dir, historyAuditOptions{Withdraw: true, Apply: true}); err == nil || !strings.Contains(err.Error(), "running or draining") {
+		t.Fatalf("expected lock contention error on audit -withdraw -apply, got %v", err)
+	}
+	releaseServeLock(lock)
+
+	// P1-10: corrupt live-delta.jsonl must fail closed on write guards.
+	ldPath := filepath.Join(dir, store.LiveDeltaFile)
+	if err := os.WriteFile(ldPath, []byte(`{"bad_json":`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runHistoryReplayWithOptions(dir, "2025-06", historyReplayOptions{Apply: true}); err == nil || !strings.Contains(err.Error(), "corrupt") {
+		t.Fatalf("expected corrupt live-delta fail-closed error, got %v", err)
+	}
+}
+
+func TestHistoryOpsArgValidationAndAuditPostFilterRisk(t *testing.T) {
+	dir := t.TempDir()
+	// P1-17: trailing positional args, empty -chat, invalid -era, and -undo with filter flags must fail.
+	if err := historyWatermarkResetCmd([]string{"-state", dir, "-all", "-apply", "false"}); err == nil {
+		t.Fatal("expected error on trailing positional arg")
+	}
+	if err := historyQueueCleanCmd([]string{"-state", dir, "-chat", "", "-compact"}); err == nil {
+		t.Fatal("expected error on empty -chat")
+	}
+	if err := historyQueueCleanCmd([]string{"-state", dir, "-era", "bogus"}); err == nil {
+		t.Fatal("expected error on invalid -era")
+	}
+	if err := historyAuditCmd([]string{"-state", dir, "-undo", "-chat", "chat-1"}); err == nil {
+		t.Fatal("expected error combining -undo with -chat")
+	}
+
+	// P1-20: assistant and unknown are never verified_self; risk computed post-filter.
+	st, err := store.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.S.Entries["h3-mixed-chat-risk"] = &entry.Entry{
+		ID: "h3-mixed-chat-risk", Facet: entry.World, Grain: entry.Action,
+		Text: "Synthetic", Status: entry.Candidate, Origin: entry.Behavior,
+		Evidence: []entry.Evidence{
+			{Source: entry.SrcChat, Ref: "chats/chat-good", Day: "2025-05-01", N: 1, Speaker: "Me", Who: entry.WhoSelf, Role: "user", Era: entry.EraHistory},
+			{Source: entry.SrcChat, Ref: "chats/chat-asst", Day: "2025-05-02", N: 2, Speaker: "Assistant", Role: "assistant", Era: entry.EraHistory},
+		},
+	}
+	if err := st.Save(); err != nil {
+		t.Fatal(err)
+	}
+	repGood, err := runHistoryAudit(dir, historyAuditOptions{Chats: []string{"chat-good"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if repGood.ByCategory["verified_self"] != 1 || repGood.ByCategory["assistant"] != 0 || repGood.ByCategory["multi_speaker"] != 0 {
+		t.Fatalf("post-filter risk polluted by unrelated chat: %+v", repGood.ByCategory)
+	}
+	repAsst, err := runHistoryAudit(dir, historyAuditOptions{Chats: []string{"chat-asst"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if repAsst.ByCategory["assistant"] != 1 || repAsst.ByCategory["verified_self"] != 0 {
+		t.Fatalf("assistant row misclassified as verified_self: %+v", repAsst.ByCategory)
+	}
+}
+
+func TestHistoryReplayApplyVerifiedIdentityAndCitations(t *testing.T) {
+	dir := t.TempDir()
+	hs, err := history.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw := `{"summary":[],"observations":[{"facet":"world","type":"fact","text":"Unverified fact","kind":"state","ctx":"real","evidence":[{"n":1,"quote":"hello","speaker":"Me"}]}]}`
+	arch, err := hs.RawArchive()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 1. Archive entry with NO done marker -> skipped_unverified_identity.
+	if err := arch.Append("2025-06", history.RawEntry{
+		Key: "ak-no-done", Chat: "chat-u", Day: "2025-06-01", Text: raw,
+		LineWho: map[int]string{1: entry.WhoSelf},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// 2. Archive entry WITH done marker but NO LineWho -> skipped_unverified_citation on -apply.
+	if err := hs.ExtractDone().Append(history.ExtractDoneRecord{
+		Key: history.QueueKey("chat-c", "2025-06-02", "fp-c"),
+		Chat: "chat-c", Day: "2025-06-02", Fingerprint: "fp-c",
+		Month: "2025-06", ArchiveKey: "ak-no-linewho",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := arch.Append("2025-06", history.RawEntry{
+		Key: "ak-no-linewho", Chat: "chat-c", Day: "2025-06-02", Text: raw,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Save(); err != nil {
+		t.Fatal(err)
+	}
+	rep, err := runHistoryReplayWithOptions(dir, "2025-06", historyReplayOptions{Apply: true})
+	if err != nil {
+		t.Fatalf("replay apply: %v", err)
+	}
+	if rep.SkippedUnverifiedIdentity != 1 || rep.SkippedUnverifiedCitation != 1 || rep.Added != 0 {
+		t.Fatalf("unexpected identity/citation skip counts: %+v", rep)
+	}
+}
+
+func TestHistoryAuditPartialWithdrawClaimsAndEventReplay(t *testing.T) {
+	dir := t.TempDir()
+	st, err := store.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mixed := &entry.Entry{
+		ID: "h3-partial-claims", Facet: entry.Interaction, Grain: entry.Action,
+		Text: "Synthetic partial withdraw entry", Status: entry.Stable, Origin: entry.Behavior, Count: 1,
+		Evidence: []entry.Evidence{
+			{Source: entry.SrcChat, Ref: "chats/chat-a", Day: "2025-04-01", N: 1, Who: entry.WhoSelf, Role: "user", Era: entry.EraHistory},
+			{Source: entry.SrcChat, Ref: "chats/chat-b", Day: "2025-04-02", N: 1, Who: entry.WhoSelf, Role: "user", Era: entry.EraHistory},
+			{Source: entry.SrcChat, Ref: "chats/chat-live", Day: "2026-12-01", N: 1, Who: entry.WhoSelf, Role: "user"},
+		},
+	}
+	claims, err := entry.LegacyClaimsWithEvidence(mixed, mixed.Evidence, entry.ClaimBirthChannel(mixed))
+	if err != nil {
+		t.Fatal(err)
+	}
+	mixed.Claims = claims
+	st.S.Entries[mixed.ID] = mixed
+	if err := st.AppendEvents(entry.Event{
+		V: entry.EventVersionV2, At: "2026-12-01T00:00:00Z", Kind: entry.EvCreate,
+		Entry: mixed.ID, Patch: entry.MarshalPatch(&entry.EventPatch{Entry: mixed.Clone()}),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Save(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Withdraw ONLY chat-a (leaves history chat-b + live chat-live intact).
+	if _, err := runHistoryAudit(dir, historyAuditOptions{Withdraw: true, Apply: true, Chats: []string{"chat-a"}}); err != nil {
+		t.Fatalf("partial withdraw: %v", err)
+	}
+	stAfter, err := store.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := stAfter.S.Entries[mixed.ID]
+	if got == nil || len(got.Evidence) != 2 {
+		t.Fatalf("expected 2 remaining evidence rows, got %+v", got)
+	}
+	if ok, why := got.Claims.ReadableFor(got.Evidence); !ok {
+		t.Fatalf("claims not readable after partial withdraw: %s", why)
+	}
+
+	// P1-14: Event replay must match state.json byte-for-byte including Claims!
+	evs, err := stAfter.Events()
+	if err != nil {
+		t.Fatal(err)
+	}
+	replayed, err := curate.ReplayEntries(evs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantC, _ := json.Marshal(got.Claims)
+	gotC, _ := json.Marshal(replayed[mixed.ID].Claims)
+	if string(gotC) != string(wantC) {
+		t.Fatalf("replayed Claims mismatch after partial withdraw:\ngot =%s\nwant=%s", gotC, wantC)
 	}
 }
 

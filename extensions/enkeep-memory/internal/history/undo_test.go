@@ -84,6 +84,15 @@ func TestUndoJournalLifecycleSealedAndStateMachine(t *testing.T) {
 	if _, err := CreatePreparedUndoJournal(hs, pOther, jOther, plOther); err != nil {
 		t.Fatalf("CreatePreparedUndoJournal pOther: %v", err)
 	}
+	// P1-21: Existed=true with nil Entry must be rejected.
+	pBad := DefaultUndoJournalPath(hs, "replay", "bad-nil", t2)
+	if _, err := CreatePreparedUndoJournal(hs, pBad, &UndoJournal{
+		OpID: "op-bad", Op: UndoOpReplay, StoreID: "store-a", CreatedAt: t2.Format(time.RFC3339Nano), AppliedIDs: []string{"h3-nil"},
+	}, &UndoPayload{
+		Snapshots: []EntrySnapshot{{ID: "h3-nil", Existed: true, Entry: nil}},
+	}); !errors.Is(err, ErrUndoJournalCorrupt) {
+		t.Fatalf("expected ErrUndoJournalCorrupt for existed=true with nil entry, got %v", err)
+	}
 
 	// Commit j2 and verify phase progression.
 	if err := CommitUndoJournal(hs, p2, j2, t2.Add(time.Second), []EntryDigest{{ID: "h3-2", Existed: true, Digest: "abc"}}, nil); err != nil {
@@ -236,5 +245,40 @@ func TestTypedQueueCleanDryRunApplyAndCompact(t *testing.T) {
 	counts, err := q.EventCounts()
 	if err != nil || counts.Pending != 1 || counts.EnqueuedEvents != 1 || counts.AckedEvents != 0 || counts.SkippedEvents != 0 {
 		t.Fatalf("unexpected compacted counts: %+v err=%v", counts, err)
+	}
+}
+
+func TestTypedQueueCleanNewlineRepairAndIncompleteReject(t *testing.T) {
+	dir := t.TempDir()
+	hs, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	qPath := hs.TypedQueue().Queue().Log().Path()
+	// Write a valid JSON record WITHOUT trailing newline.
+	line := `{"chat":"chat-nl","day":"2025-05-01","fingerprint":"fp-nl","era":"history","kind":"enqueued"}`
+	if err := os.WriteFile(qPath, []byte(line), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := hs.TypedQueue().Clean(CleanQueueOptions{
+		Apply: true, Reason: "operator_clean",
+		Match: func(it QueueItem) bool { return it.Chat == "chat-nl" },
+	}); err != nil {
+		t.Fatalf("Clean on missing-newline tail failed: %v", err)
+	}
+	raw, err := os.ReadFile(qPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if lines := strings.Split(strings.TrimSpace(string(raw)), "\n"); len(lines) != 2 {
+		t.Fatalf("expected 2 separate JSONL lines after missing-newline append, got %d: %s", len(lines), raw)
+	}
+
+	// Incomplete record missing chat/day must refuse rewrite.
+	if err := os.WriteFile(qPath, []byte(`{"chat":"","day":"2025-05-01","fingerprint":"fp-x","era":"history","kind":"enqueued"}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := hs.TypedQueue().Clean(CleanQueueOptions{Apply: true, Compact: true}); err == nil || !strings.Contains(err.Error(), "incomplete") {
+		t.Fatalf("expected incomplete record refusal, got %v", err)
 	}
 }

@@ -32,7 +32,7 @@ const maxReportedResetChats = 100
 
 var safeQueueReasonRe = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,47}$`)
 
-// stringListFlag accepts repeatable or comma-separated flag values.
+// stringListFlag accepts repeatable or comma-separated non-empty flag values.
 type stringListFlag []string
 
 func (f *stringListFlag) String() string {
@@ -40,11 +40,16 @@ func (f *stringListFlag) String() string {
 }
 
 func (f *stringListFlag) Set(val string) error {
-	for _, part := range strings.Split(val, ",") {
+	parts := strings.Split(val, ",")
+	if len(parts) == 0 {
+		return fmt.Errorf("chat id must not be empty")
+	}
+	for _, part := range parts {
 		p := strings.TrimSpace(part)
-		if p != "" {
-			*f = append(*f, p)
+		if p == "" {
+			return fmt.Errorf("chat id must not be empty")
 		}
+		*f = append(*f, p)
 	}
 	return nil
 }
@@ -76,10 +81,7 @@ func chatMatchesFilter(ref string, filter map[string]bool) bool {
 		return true
 	}
 	r := strings.TrimSpace(ref)
-	if filter[r] || filter[strings.TrimPrefix(r, "chats/")] {
-		return true
-	}
-	return false
+	return filter[r] || filter[strings.TrimPrefix(r, "chats/")]
 }
 
 func checkDryRunApplyConflict(fs *flag.FlagSet, dryRun, apply bool) error {
@@ -104,6 +106,16 @@ func validateQueueReason(reason string) (string, error) {
 		return "", fmt.Errorf("invalid -reason: must match %s (no free-form text)", safeQueueReasonRe.String())
 	}
 	return r, nil
+}
+
+func validateQueueEra(era string) (string, error) {
+	e := strings.TrimSpace(era)
+	switch e {
+	case "", history.EraHistory, history.EraCurrent:
+		return e, nil
+	default:
+		return "", fmt.Errorf("invalid -era %q: want %q or %q", e, history.EraHistory, history.EraCurrent)
+	}
 }
 
 func entryHasDailyOwnership(e *entry.Entry, evs []entry.Evidence) bool {
@@ -160,6 +172,32 @@ func sidecarFileDigest(dir, name string) (existed bool, digest string, err error
 	return true, history.ComputeBytesDigest(raw), nil
 }
 
+// lookupEntryHotOrCold resolves an entry across both hot st.S.Entries and cold
+// tier (strict-hydrating hot entries). Caller must hold st.Lock().
+func lookupEntryHotOrCold(st *store.Store, id string) (*entry.Entry, []entry.Evidence, bool, error) {
+	if ex := st.S.Entries[id]; ex != nil {
+		fullEx, herr := st.HydrateEntryFullStrictLocked(id)
+		if herr != nil {
+			return nil, nil, false, herr
+		}
+		ev, evErr := st.S.EntryEvidenceStrict(fullEx)
+		if evErr != nil {
+			return nil, nil, false, evErr
+		}
+		return fullEx, ev, true, nil
+	}
+	if st.HasColdTier() && !st.ColdLoaded() {
+		coldEx, ok, cerr := st.LookupColdOnly(id)
+		if cerr != nil {
+			return nil, nil, false, cerr
+		}
+		if ok && coldEx != nil {
+			return coldEx, st.S.EntryEvidence(coldEx), true, nil
+		}
+	}
+	return nil, nil, false, nil
+}
+
 // --- history-replay-undo / history-audit-undo shared restore helper ---
 
 type historyUndoReport struct {
@@ -178,12 +216,30 @@ type historyUndoReport struct {
 
 func runHistoryUndo(cmdName, expectedOp, stateDir, journalRef string, dryRun bool) (*historyUndoReport, error) {
 	dir := strings.TrimSpace(stateDir)
-	hs, err := history.Open(dir)
-	if err != nil {
-		return nil, fmt.Errorf("open history sidecar: %w", err)
+	var (
+		hs *history.Store
+		st *store.Store
+	)
+	if !dryRun {
+		lock, lerr := acquireServeExclusiveLock(dir)
+		if lerr != nil {
+			return nil, fmt.Errorf("refusing %s: %w", cmdName, lerr)
+		}
+		defer releaseServeLock(lock)
+		var err error
+		hs, err = history.Open(dir)
+		if err != nil {
+			return nil, fmt.Errorf("open history sidecar: %w", err)
+		}
+	} else {
+		hs = history.OpenReadOnly(dir)
 	}
+
 	jp := strings.TrimSpace(journalRef)
-	var j *history.UndoJournal
+	var (
+		j   *history.UndoJournal
+		err error
+	)
 	if jp == "" {
 		jp, j, err = history.LatestPendingUndoJournal(hs, expectedOp)
 		if err != nil {
@@ -214,25 +270,37 @@ func runHistoryUndo(cmdName, expectedOp, stateDir, journalRef string, dryRun boo
 		return nil, fmt.Errorf("read sealed undo payload: %w", err)
 	}
 
-	st, err := store.Open(dir)
-	if err != nil {
-		return nil, fmt.Errorf("open state: %w", err)
+	if !dryRun {
+		if pendingCount, ldErr := store.StrictCheckLiveDeltaFile(dir); ldErr != nil {
+			return nil, fmt.Errorf("refusing %s: %w (fail-closed)", cmdName, ldErr)
+		} else if pendingCount > 0 {
+			return nil, fmt.Errorf("refusing %s: %d pending event(s) in live-delta.jsonl; drain pending live-delta events before running", cmdName, pendingCount)
+		}
+		st, err = store.Open(dir)
+		if err != nil {
+			return nil, fmt.Errorf("open state: %w", err)
+		}
+		if err := checkHistoryWriteGuards(dir, st, cmdName); err != nil {
+			return nil, err
+		}
+	} else {
+		st, err = store.OpenReadOnly(dir)
+		if err != nil {
+			return nil, fmt.Errorf("open state read-only: %w", err)
+		}
 	}
 	wantStoreID := history.ComputeStoreID(st.S.Installed, dir)
 	if j.StoreID == "" || j.StoreID != wantStoreID {
 		return nil, fmt.Errorf("refusing %s: undo journal store_id does not match target state store", cmdName)
 	}
-	if !dryRun {
-		if err := checkHistoryWriteGuards(st, cmdName); err != nil {
-			return nil, err
-		}
-	}
 
-	// Whole-batch drift and conflict verification BEFORE mutating any entry or sidecar.
+	// Whole-batch drift and conflict verification across hot + cold BEFORE mutating anything.
 	st.Lock()
 	var pendingTombstones []entry.LineageTombstone
-	if snap := st.LiveDelta().Snapshot(); snap != nil {
-		pendingTombstones = snap.ActiveTombstones
+	if !dryRun {
+		if snap := st.LiveDelta().Snapshot(); snap != nil {
+			pendingTombstones = snap.ActiveTombstones
+		}
 	}
 	digestByID := make(map[string]history.EntryDigest, len(j.PostDigests))
 	for _, pd := range j.PostDigests {
@@ -248,29 +316,23 @@ func runHistoryUndo(cmdName, expectedOp, stateDir, journalRef string, dryRun boo
 			st.Unlock()
 			return nil, fmt.Errorf("refusing %s: missing post-apply digest for %s", cmdName, snap.ID)
 		}
-		cur := st.S.Entries[snap.ID]
+		cur, curEv, exists, lerr := lookupEntryHotOrCold(st, snap.ID)
+		if lerr != nil {
+			st.Unlock()
+			return nil, fmt.Errorf("refusing %s: read entry %s failed: %w", cmdName, snap.ID, lerr)
+		}
 		if !pd.Existed {
-			if cur != nil {
+			if exists {
 				st.Unlock()
 				return nil, fmt.Errorf("refusing %s: entry %s exists now but was absent post-apply", cmdName, snap.ID)
 			}
 			continue
 		}
-		if cur == nil {
+		if !exists || cur == nil {
 			st.Unlock()
 			return nil, fmt.Errorf("refusing %s: entry %s is missing now (state drifted since apply)", cmdName, snap.ID)
 		}
-		fullCur, herr := st.HydrateEntryFullStrictLocked(snap.ID)
-		if herr != nil {
-			st.Unlock()
-			return nil, fmt.Errorf("refusing %s: hydrate entry %s failed: %w", cmdName, snap.ID, herr)
-		}
-		curEv, evErr := st.S.EntryEvidenceStrict(fullCur)
-		if evErr != nil {
-			st.Unlock()
-			return nil, fmt.Errorf("refusing %s: read evidence for %s failed: %w", cmdName, snap.ID, evErr)
-		}
-		curCopy := fullCur.Clone()
+		curCopy := cur.Clone()
 		curCopy.Evidence = curEv
 		curDig, derr := history.ComputeEntryDigest(curCopy)
 		if derr != nil {
@@ -281,7 +343,6 @@ func runHistoryUndo(cmdName, expectedOp, stateDir, journalRef string, dryRun boo
 			st.Unlock()
 			return nil, fmt.Errorf("refusing %s: entry %s drifted after apply (refusing to overwrite subsequent changes)", cmdName, snap.ID)
 		}
-		// Never resurrect a tombstoned entry or overwrite a subsequently protected entry.
 		if snap.Existed && isAuditProtectedEntry(st, curCopy, pendingTombstones) {
 			st.Unlock()
 			return nil, fmt.Errorf("refusing %s: entry %s is currently protected (edited/pinned/retired/tombstoned)", cmdName, snap.ID)
@@ -357,6 +418,15 @@ func runHistoryUndo(cmdName, expectedOp, stateDir, journalRef string, dryRun boo
 		} else {
 			delete(st.S.Entries, snap.ID)
 			deletedSet[snap.ID] = true
+			evs = append(evs, entry.Event{
+				V:      entry.EventVersionV2,
+				At:     atStr,
+				Run:    cmdName,
+				Kind:   entry.EvObserve,
+				Entry:  snap.ID,
+				Detail: cmdName + " delete",
+				Patch:  entry.MarshalPatch(&entry.EventPatch{DeleteEntry: true}),
+			})
 		}
 	}
 	if len(touched) > 0 {
@@ -387,8 +457,6 @@ func runHistoryUndo(cmdName, expectedOp, stateDir, journalRef string, dryRun boo
 			return nil, fmt.Errorf("restore periodic sidecars: %w", rerr)
 		}
 	} else if expectedOp == history.UndoOpReplay && len(deletedSet) > 0 {
-		// Replay-undo: clean any periodic sidecar citations referencing entries
-		// newly added by the replay that are now being removed.
 		if _, serr := curate.ScrubPeriodicSidecarsTargeted(dir, nil, deletedSet); serr != nil {
 			return nil, fmt.Errorf("clean periodic sidecars for undone replay entries: %w", serr)
 		}
@@ -409,6 +477,9 @@ func historyReplayUndoCmd(args []string) error {
 	dryRun := fs.Bool("dry-run", false, "preview undo without writing state.json or consuming the journal")
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+	if fs.NArg() != 0 {
+		return fmt.Errorf("unexpected positional argument(s): %v", fs.Args())
 	}
 	dir := strings.TrimSpace(*stateDir)
 	if dir == "" {
@@ -451,7 +522,10 @@ type historyQueueCleanReport struct {
 
 func runHistoryQueueClean(stateDir string, opts historyQueueCleanOptions) (*historyQueueCleanReport, error) {
 	dir := strings.TrimSpace(stateDir)
-	era := strings.TrimSpace(opts.Era)
+	era, err := validateQueueEra(opts.Era)
+	if err != nil {
+		return nil, err
+	}
 	before := strings.TrimSpace(opts.Before)
 	if before != "" {
 		if _, err := time.Parse("2006-01-02", before); err != nil {
@@ -468,10 +542,21 @@ func runHistoryQueueClean(stateDir string, opts historyQueueCleanOptions) (*hist
 		return nil, err
 	}
 
-	hs, err := history.Open(dir)
-	if err != nil {
-		return nil, fmt.Errorf("open history sidecar: %w", err)
+	var hs *history.Store
+	if opts.Apply {
+		lock, lerr := acquireServeExclusiveLock(dir)
+		if lerr != nil {
+			return nil, fmt.Errorf("refusing history-queue-clean -apply: %w", lerr)
+		}
+		defer releaseServeLock(lock)
+		hs, err = history.Open(dir)
+		if err != nil {
+			return nil, fmt.Errorf("open history sidecar: %w", err)
+		}
+	} else {
+		hs = history.OpenReadOnly(dir)
 	}
+
 	var match func(history.QueueItem) bool
 	if hasFilter {
 		match = func(it history.QueueItem) bool {
@@ -533,6 +618,9 @@ func historyQueueCleanCmd(args []string) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	if fs.NArg() != 0 {
+		return fmt.Errorf("unexpected positional argument(s): %v", fs.Args())
+	}
 	if err := checkDryRunApplyConflict(fs, *dryRun, *apply); err != nil {
 		return err
 	}
@@ -582,7 +670,10 @@ func runHistoryWatermarkReset(stateDir string, opts historyWatermarkResetOptions
 	seen := make(map[string]bool)
 	for _, c := range opts.Chats {
 		c = strings.TrimSpace(c)
-		if c != "" && !seen[c] {
+		if c == "" {
+			return nil, fmt.Errorf("chat id must not be empty")
+		}
+		if !seen[c] {
 			seen[c] = true
 			cleanChats = append(cleanChats, c)
 		}
@@ -594,10 +685,22 @@ func runHistoryWatermarkReset(stateDir string, opts historyWatermarkResetOptions
 		return nil, fmt.Errorf("conflicting flags: -all and -chat cannot both be set")
 	}
 
-	hs, err := history.Open(dir)
-	if err != nil {
-		return nil, fmt.Errorf("open history sidecar: %w", err)
+	var hs *history.Store
+	var err error
+	if opts.Apply {
+		lock, lerr := acquireServeExclusiveLock(dir)
+		if lerr != nil {
+			return nil, fmt.Errorf("refusing history-watermark-reset -apply: %w", lerr)
+		}
+		defer releaseServeLock(lock)
+		hs, err = history.Open(dir)
+		if err != nil {
+			return nil, fmt.Errorf("open history sidecar: %w", err)
+		}
+	} else {
+		hs = history.OpenReadOnly(dir)
 	}
+
 	wmStore := hs.Watermarks()
 	cur, err := wmStore.Load()
 	if err != nil {
@@ -668,6 +771,9 @@ func historyWatermarkResetCmd(args []string) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	if fs.NArg() != 0 {
+		return fmt.Errorf("unexpected positional argument(s): %v", fs.Args())
+	}
 	if err := checkDryRunApplyConflict(fs, *dryRun, *apply); err != nil {
 		return err
 	}
@@ -720,36 +826,44 @@ type historyAuditReport struct {
 	Note                string         `json:"note,omitempty"`
 }
 
-func classifyHistoryEvidenceRisks(histEvs []entry.Evidence) []string {
+// classifyHistoryEvidenceRisks classifies a matched set of era=history evidence
+// rows strictly after filtering (P1-20): verified_self requires explicit verified
+// self proof on EVERY row; assistant, unknown, other_speaker, and multi_speaker
+// are categorized explicitly.
+func classifyHistoryEvidenceRisks(matchedHistEvs []entry.Evidence) (risks []string, allVerifiedSelf bool) {
 	cats := make(map[string]bool)
 	speakers := make(map[string]bool)
 	whos := make(map[string]bool)
 	sawSelf := false
 	sawOther := false
-	for _, ev := range histEvs {
+	allVerifiedSelf = len(matchedHistEvs) > 0
+
+	for _, ev := range matchedHistEvs {
 		if sp := strings.TrimSpace(ev.Speaker); sp != "" {
 			speakers[strings.ToLower(sp)] = true
 		}
-		if w := strings.TrimSpace(ev.Who); w != "" {
+		w := strings.TrimSpace(ev.Who)
+		if w != "" {
 			whos[w] = true
-			if w == entry.WhoSelf {
-				sawSelf = true
-			} else if strings.HasPrefix(w, "person:") {
-				sawOther = true
-				cats["other_speaker"] = true
-			}
-		} else if ev.Role != "assistant" {
-			cats["legacy_unverified_who"] = true
 		}
-		if ev.Reported || ev.Authority == entry.AuthReportedByOther {
+		switch {
+		case ev.Role == "assistant":
+			allVerifiedSelf = false
+			cats["assistant"] = true
+		case strings.HasPrefix(w, "person:") || ev.Role == "other" || ev.Reported || ev.Authority == entry.AuthReportedByOther:
+			allVerifiedSelf = false
 			sawOther = true
 			cats["other_speaker"] = true
-		}
-		if ev.Role == "other" {
-			sawOther = true
+		case w == entry.WhoSelf:
+			sawSelf = true
+		default:
+			allVerifiedSelf = false
+			cats["unknown"] = true
+			cats["legacy_unverified_who"] = true
 		}
 	}
 	if len(speakers) > 1 || len(whos) > 1 || (sawSelf && sawOther) {
+		allVerifiedSelf = false
 		cats["multi_speaker"] = true
 	}
 	out := make([]string, 0, len(cats))
@@ -757,7 +871,7 @@ func classifyHistoryEvidenceRisks(histEvs []entry.Evidence) []string {
 		out = append(out, k)
 	}
 	sort.Strings(out)
-	return out
+	return out, allVerifiedSelf
 }
 
 func withdrawCitationKey(entryID, ref, day string) string {
@@ -775,19 +889,31 @@ func runHistoryAudit(stateDir string, opts historyAuditOptions) (*historyAuditRe
 	chatFilter := normalizeChatFilter(opts.Chats)
 	hasFilter := len(chatFilter) > 0 || before != ""
 
-	st, err := store.Open(dir)
-	if err != nil {
-		return nil, fmt.Errorf("open state: %w", err)
-	}
-	if opts.Withdraw && opts.Apply {
-		if err := checkHistoryWriteGuards(st, "history-audit"); err != nil {
+	isWrite := opts.Withdraw && opts.Apply
+	var (
+		st                  *store.Store
+		hs                  *history.Store
+		resolvedJournalPath string
+		err                 error
+	)
+	if isWrite {
+		lock, lerr := acquireServeExclusiveLock(dir)
+		if lerr != nil {
+			return nil, fmt.Errorf("refusing history-audit -withdraw -apply: %w", lerr)
+		}
+		defer releaseServeLock(lock)
+		if pendingCount, ldErr := store.StrictCheckLiveDeltaFile(dir); ldErr != nil {
+			return nil, fmt.Errorf("refusing history-audit: %w (fail-closed)", ldErr)
+		} else if pendingCount > 0 {
+			return nil, fmt.Errorf("refusing history-audit: %d pending event(s) in live-delta.jsonl; drain pending live-delta events before running", pendingCount)
+		}
+		st, err = store.Open(dir)
+		if err != nil {
+			return nil, fmt.Errorf("open state: %w", err)
+		}
+		if err := checkHistoryWriteGuards(dir, st, "history-audit"); err != nil {
 			return nil, err
 		}
-	}
-
-	var hs *history.Store
-	var resolvedJournalPath string
-	if opts.Withdraw && opts.Apply {
 		hs, err = history.Open(dir)
 		if err != nil {
 			return nil, fmt.Errorf("open history sidecar: %w", err)
@@ -797,6 +923,11 @@ func runHistoryAudit(stateDir string, opts historyAuditOptions) (*historyAuditRe
 			if err != nil {
 				return nil, err
 			}
+		}
+	} else {
+		st, err = store.OpenReadOnly(dir)
+		if err != nil {
+			return nil, fmt.Errorf("open state read-only: %w", err)
 		}
 	}
 
@@ -824,8 +955,6 @@ func runHistoryAudit(stateDir string, opts historyAuditOptions) (*historyAuditRe
 		pureDrop   bool
 		origSnap   history.EntrySnapshot
 		updatedEnt *entry.Entry
-		frozeLeg   bool
-		evRemoved  int
 	}
 	var actions []withdrawAction
 	targetedCitations := make(map[string]bool)
@@ -833,25 +962,15 @@ func runHistoryAudit(stateDir string, opts historyAuditOptions) (*historyAuditRe
 
 	st.Lock()
 	var pendingTombstones []entry.LineageTombstone
-	if snap := st.LiveDelta().Snapshot(); snap != nil {
-		pendingTombstones = snap.ActiveTombstones
-	}
-	ids := make([]string, 0, len(st.S.Entries))
-	for id, e := range st.S.Entries {
-		if e != nil {
-			ids = append(ids, id)
+	if isWrite {
+		if snap := st.LiveDelta().Snapshot(); snap != nil {
+			pendingTombstones = snap.ActiveTombstones
 		}
 	}
-	sort.Strings(ids)
 
-	for _, id := range ids {
-		e := st.S.Entries[id]
+	processEntry := func(e *entry.Entry, evs []entry.Evidence) error {
+		id := e.ID
 		rep.ScannedEntries++
-		evs, evErr := st.S.EntryEvidenceStrict(e)
-		if evErr != nil {
-			st.Unlock()
-			return nil, fmt.Errorf("read evidence for %s: %w", id, evErr)
-		}
 		var histIdx []int
 		var histEvs []entry.Evidence
 		var nonHistCount int
@@ -864,15 +983,16 @@ func runHistoryAudit(stateDir string, opts historyAuditOptions) (*historyAuditRe
 			}
 		}
 		if len(histEvs) == 0 {
-			continue
+			return nil
 		}
 		rep.HistoryEntries++
 
 		hasDaily := entryHasDailyOwnership(e, evs)
 		isProtected := isAuditProtectedEntry(st, e, pendingTombstones)
 		isPure := nonHistCount == 0 && !hasDaily && !isProtected
-		risks := classifyHistoryEvidenceRisks(histEvs)
 
+		// Filter history evidence rows FIRST (P1-20), then compute risk strictly
+		// on the post-filter matched rows.
 		matchedIdx := make(map[int]bool)
 		var matchedHistEvs []entry.Evidence
 		for j, idx := range histIdx {
@@ -887,18 +1007,23 @@ func runHistoryAudit(stateDir string, opts historyAuditOptions) (*historyAuditRe
 				matchedIdx[idx] = true
 				matchedHistEvs = append(matchedHistEvs, ev)
 			} else {
-				if !opts.Withdraw || len(risks) > 0 {
+				if !opts.Withdraw {
+					matchedIdx[idx] = true
+					matchedHistEvs = append(matchedHistEvs, ev)
+					continue
+				}
+				rowRisks, rowSelf := classifyHistoryEvidenceRisks([]entry.Evidence{ev})
+				if !rowSelf && len(rowRisks) > 0 {
 					matchedIdx[idx] = true
 					matchedHistEvs = append(matchedHistEvs, ev)
 				}
 			}
 		}
-		if hasFilter && len(matchedHistEvs) == 0 {
-			continue
+		if len(matchedHistEvs) == 0 {
+			return nil
 		}
-		if opts.Withdraw && len(matchedHistEvs) == 0 {
-			continue
-		}
+
+		risks, allVerifiedSelf := classifyHistoryEvidenceRisks(matchedHistEvs)
 
 		rep.MatchedIDs = append(rep.MatchedIDs, id)
 		if nonHistCount == 0 && !hasDaily {
@@ -913,7 +1038,7 @@ func runHistoryAudit(stateDir string, opts historyAuditOptions) (*historyAuditRe
 		}
 		rep.ByFacet[string(e.Facet)]++
 		rep.ByStatus[string(e.Status)]++
-		if len(risks) == 0 {
+		if allVerifiedSelf {
 			rep.ByCategory["verified_self"]++
 		} else {
 			for _, cat := range risks {
@@ -922,28 +1047,22 @@ func runHistoryAudit(stateDir string, opts historyAuditOptions) (*historyAuditRe
 		}
 
 		if !opts.Withdraw {
-			continue
+			return nil
 		}
 		if isProtected {
-			// P0-04: never delete or modify protected entries (user-edited,
-			// pinned, retired/deleted, or tombstoned).
 			rep.SkippedProtected++
-			continue
+			return nil
 		}
 
 		for _, ev := range matchedHistEvs {
 			targetedCitations[withdrawCitationKey(id, ev.Ref, ev.Day)] = true
 		}
 
+		snap := e.Clone()
+		snap.Evidence = slices.Clone(evs)
+
 		pureDrop := isPure && len(matchedIdx) == len(evs)
 		if pureDrop {
-			fullEx, herr := st.HydrateEntryFullStrictLocked(id)
-			if herr != nil {
-				st.Unlock()
-				return nil, fmt.Errorf("hydrate entry %s: %w", id, herr)
-			}
-			snap := fullEx.Clone()
-			snap.Evidence = slices.Clone(evs)
 			actions = append(actions, withdrawAction{
 				id:       id,
 				pureDrop: true,
@@ -952,26 +1071,20 @@ func runHistoryAudit(stateDir string, opts historyAuditOptions) (*historyAuditRe
 			droppedIDs[id] = true
 			rep.WithdrawnIDs = append(rep.WithdrawnIDs, id)
 			rep.TrimmedEvidence += len(evs)
-			continue
+			return nil
 		}
 
-		fullEx, herr := st.HydrateEntryFullStrictLocked(id)
-		if herr != nil {
-			st.Unlock()
-			return nil, fmt.Errorf("hydrate entry %s: %w", id, herr)
-		}
-		snap := fullEx.Clone()
-		snap.Evidence = slices.Clone(evs)
-
-		updated := fullEx.Clone()
+		updated := e.Clone()
 		updated.Evidence = slices.Clone(evs)
-		frozeLeg := false
 		if updated.Claims == nil {
-			if lc, lerr := entry.LegacyClaimsWithEvidence(updated, evs, entry.ClaimBirthChannel(updated)); lerr == nil {
-				updated.Claims = lc
-				frozeLeg = true
+			// P1-13: abort on freeze error rather than trimming without frozen claims.
+			lc, lerr := entry.LegacyClaimsWithEvidence(updated, evs, entry.ClaimBirthChannel(updated))
+			if lerr != nil {
+				return fmt.Errorf("freeze legacy claims for %s before withdrawal: %w", id, lerr)
 			}
+			updated.Claims = lc
 		}
+
 		keptEv := make([]entry.Evidence, 0, len(evs)-len(matchedIdx))
 		removedHistCount := 0
 		remainingHistCount := 0
@@ -989,6 +1102,17 @@ func runHistoryAudit(stateDir string, opts historyAuditOptions) (*historyAuditRe
 		if updated.Claims != nil && updated.Claims.V >= 1 && updated.Claims.V <= entry.ClaimsVersion {
 			if remainingHistCount == 0 {
 				_, _ = updated.Claims.ForgetEra(entry.EraHistory)
+			} else {
+				// P1-13: partial withdrawal prunes only the withdrawn (ref, day) coordinates.
+				pruned := make(map[string]bool)
+				for _, ev := range matchedHistEvs {
+					k := ev.Ref + "\x00" + ev.Day
+					if ev.Ref == "" || ev.Day == "" || pruned[k] {
+						continue
+					}
+					pruned[k] = true
+					_, _ = updated.Claims.ForgetDay(ev.Ref, ev.Day)
+				}
 			}
 			updated.Claims.SetSeen(updated.Evidence)
 		}
@@ -997,11 +1121,54 @@ func runHistoryAudit(stateDir string, opts historyAuditOptions) (*historyAuditRe
 			pureDrop:   false,
 			origSnap:   history.EntrySnapshot{ID: id, Existed: true, Entry: snap},
 			updatedEnt: updated,
-			frozeLeg:   frozeLeg,
-			evRemoved:  removedHistCount,
 		})
 		rep.TrimmedMixedIDs = append(rep.TrimmedMixedIDs, id)
 		rep.TrimmedEvidence += removedHistCount
+		return nil
+	}
+
+	// Scan hot entries sorted by ID.
+	seenIDs := make(map[string]bool, len(st.S.Entries))
+	ids := make([]string, 0, len(st.S.Entries))
+	for id, e := range st.S.Entries {
+		if e != nil {
+			ids = append(ids, id)
+			seenIDs[id] = true
+		}
+	}
+	sort.Strings(ids)
+	for _, id := range ids {
+		fullEx, evs, exists, lerr := lookupEntryHotOrCold(st, id)
+		if lerr != nil {
+			st.Unlock()
+			return nil, fmt.Errorf("read entry %s: %w", id, lerr)
+		}
+		if !exists || fullEx == nil {
+			continue
+		}
+		if perr := processEntry(fullEx, evs); perr != nil {
+			st.Unlock()
+			return nil, perr
+		}
+	}
+	// P1-11: also scan cold-only entries when the cold tier is not loaded into hot map.
+	if st.HasColdTier() && !st.ColdLoaded() {
+		if serr := st.S.StreamColdEntryBatches(store.DefaultColdStreamBatchSize, true, func(batch []*entry.Entry) error {
+			for _, cold := range batch {
+				if cold == nil || seenIDs[cold.ID] {
+					continue
+				}
+				seenIDs[cold.ID] = true
+				evs := st.S.EntryEvidence(cold)
+				if perr := processEntry(cold, evs); perr != nil {
+					return perr
+				}
+			}
+			return nil
+		}); serr != nil {
+			st.Unlock()
+			return nil, fmt.Errorf("scan cold tier entries: %w", serr)
+		}
 	}
 
 	sort.Strings(rep.MatchedIDs)
@@ -1013,7 +1180,7 @@ func runHistoryAudit(stateDir string, opts historyAuditOptions) (*historyAuditRe
 	rep.WithdrawnEntries = len(rep.WithdrawnIDs)
 	rep.TrimmedMixedEntries = len(rep.TrimmedMixedIDs)
 
-	if !opts.Withdraw || !opts.Apply {
+	if !isWrite {
 		st.Unlock()
 		if opts.Withdraw {
 			rep.Note = "dry run: withdrawal preview only; state.json was not modified"
@@ -1051,7 +1218,6 @@ func runHistoryAudit(stateDir string, opts historyAuditOptions) (*historyAuditRe
 		postDigests = append(postDigests, history.EntryDigest{ID: a.id, Existed: true, Digest: dig})
 	}
 
-	// Capture targeted periodic sidecar changes inside the sealed payload BEFORE committing.
 	dropCit := func(c curate.PeriodicCitation) bool {
 		if droppedIDs[c.EntryID] {
 			return true
@@ -1107,20 +1273,22 @@ func runHistoryAudit(stateDir string, opts historyAuditOptions) (*historyAuditRe
 	for _, a := range actions {
 		if a.pureDrop {
 			delete(st.S.Entries, a.id)
+			// P1-14: emit replay-recognized deletion event.
+			evs = append(evs, entry.Event{
+				V:      entry.EventVersionV2,
+				At:     atStr,
+				Run:    "history-audit-withdraw",
+				Kind:   entry.EvObserve,
+				Entry:  a.id,
+				Detail: "history audit withdraw delete",
+				Patch:  entry.MarshalPatch(&entry.EventPatch{DeleteEntry: true}),
+			})
 			continue
 		}
 		st.PutNewEntry(a.updatedEnt)
-		p := &entry.EventPatch{KeepUpdated: true}
-		if a.frozeLeg && a.updatedEnt.Claims != nil {
-			p.ClSet = a.updatedEnt.Claims.Clone()
-		} else if a.updatedEnt.Claims != nil {
-			p.ClForget = []entry.ClaimForget{{Era: entry.EraHistory}}
-		}
-		if len(a.updatedEnt.Evidence) == 0 {
-			p.EvClear = true
-		} else {
-			p.EvSet = slices.Clone(a.updatedEnt.Evidence)
-		}
+		// P1-13 & P1-14: emit full final entry state (including exact Claims)
+		// so event replay matches state.json byte-for-byte even for partial
+		// withdrawals or entries lacking a prior baseline event.
 		evs = append(evs, entry.Event{
 			V:      entry.EventVersionV2,
 			At:     atStr,
@@ -1128,7 +1296,7 @@ func runHistoryAudit(stateDir string, opts historyAuditOptions) (*historyAuditRe
 			Kind:   entry.EvObserve,
 			Entry:  a.id,
 			Detail: "history audit withdraw",
-			Patch:  entry.MarshalPatch(p),
+			Patch:  entry.MarshalPatch(&entry.EventPatch{Entry: a.updatedEnt.Clone()}),
 		})
 	}
 	st.MarkColdDirty(appliedIDs...)
@@ -1171,6 +1339,9 @@ func historyAuditCmd(args []string) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	if fs.NArg() != 0 {
+		return fmt.Errorf("unexpected positional argument(s): %v", fs.Args())
+	}
 	if err := checkDryRunApplyConflict(fs, *dryRun, *apply); err != nil {
 		return err
 	}
@@ -1179,8 +1350,8 @@ func historyAuditCmd(args []string) error {
 		return fmt.Errorf("-state is required (the extension data directory)")
 	}
 	if *undo {
-		if *withdraw || *apply {
-			return fmt.Errorf("conflicting flags: -undo cannot be combined with -withdraw or -apply")
+		if *withdraw || *apply || len(chats) > 0 || strings.TrimSpace(*before) != "" {
+			return fmt.Errorf("conflicting flags: -undo cannot be combined with -withdraw, -apply, -chat, or -before")
 		}
 		rep, err := runHistoryUndo("history-audit-undo", history.UndoOpWithdraw, dir, *journal, *dryRun)
 		if err != nil {
@@ -1212,6 +1383,9 @@ func historyAuditUndoCmd(args []string) error {
 	dryRun := fs.Bool("dry-run", false, "preview undo without writing state.json or consuming the journal")
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+	if fs.NArg() != 0 {
+		return fmt.Errorf("unexpected positional argument(s): %v", fs.Args())
 	}
 	dir := strings.TrimSpace(*stateDir)
 	if dir == "" {

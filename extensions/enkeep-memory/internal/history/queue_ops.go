@@ -2,8 +2,12 @@ package history
 
 import (
 	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
 	"os"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 )
@@ -573,13 +577,94 @@ type CleanQueueReport struct {
 	CompactedLines int `json:"compacted_lines"`
 }
 
+// validateQueueFileStrict verifies every non-empty line in queue.jsonl is valid
+// JSON carrying non-empty chat and day fields, and reports whether the file ends
+// with a trailing newline (so appending never concatenates two JSON objects).
+func validateQueueFileStrict(path string) (needsNewline bool, err error) {
+	raw, rerr := os.ReadFile(path)
+	if errors.Is(rerr, os.ErrNotExist) {
+		return false, nil
+	}
+	if rerr != nil {
+		return false, rerr
+	}
+	if len(raw) == 0 {
+		return false, nil
+	}
+	needsNewline = raw[len(raw)-1] != '\n'
+	lines := strings.Split(string(raw), "\n")
+	for idx, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			continue
+		}
+		var it QueueItem
+		if uerr := json.Unmarshal([]byte(trimmed), &it); uerr != nil {
+			return needsNewline, fmt.Errorf("queue.jsonl line %d corrupt: %w", idx+1, uerr)
+		}
+		if strings.TrimSpace(it.Chat) == "" || strings.TrimSpace(it.Day) == "" {
+			return needsNewline, fmt.Errorf("queue.jsonl line %d incomplete: missing chat or day", idx+1)
+		}
+	}
+	return needsNewline, nil
+}
+
+func appendNewlineIfMissing(path string) error {
+	f, err := os.OpenFile(path, os.O_RDWR, 0o600)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	fi, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return err
+	}
+	if fi.Size() == 0 {
+		return f.Close()
+	}
+	if _, err := f.Seek(-1, io.SeekEnd); err != nil {
+		_ = f.Close()
+		return err
+	}
+	var last [1]byte
+	if _, err := f.Read(last[:]); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if last[0] == '\n' {
+		return f.Close()
+	}
+	if _, err := f.Seek(0, io.SeekEnd); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if _, err := f.Write([]byte{'\n'}); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return err
+	}
+	return f.Close()
+}
+
 // Clean optionally skips matching pending items (checking every durable append
 // before updating pending counts) and optionally compacts terminal events without
 // ever dropping un-matched pending items. When opts.Apply is false it is strictly
-// read-only and returns projected counts.
+// read-only and returns projected counts. It refuses to mutate or compact when
+// queue.jsonl contains corrupt or incomplete (missing chat/day) records.
 func (t *TypedQueue) Clean(opts CleanQueueOptions) (CleanQueueReport, error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	qPath := t.q.Log().Path()
+	needsNL, verr := validateQueueFileStrict(qPath)
+	if verr != nil {
+		return CleanQueueReport{}, verr
+	}
 	r, err := t.replayLocked()
 	if err != nil {
 		return CleanQueueReport{}, err
@@ -609,6 +694,12 @@ func (t *TypedQueue) Clean(opts CleanQueueOptions) (CleanQueueReport, error) {
 		return rep, nil
 	}
 	if len(targets) > 0 {
+		if needsNL {
+			if nerr := appendNewlineIfMissing(qPath); nerr != nil {
+				t.cache = nil
+				return rep, fmt.Errorf("repair queue tail newline: %w", nerr)
+			}
+		}
 		reason := opts.Reason
 		if reason == "" {
 			reason = "operator_clean"
@@ -620,7 +711,7 @@ func (t *TypedQueue) Clean(opts CleanQueueOptions) (CleanQueueReport, error) {
 			ev.Reason = reason
 			ev.EventAt = at
 			if err := t.q.Enqueue(ev); err != nil {
-				t.refreshStatLocked()
+				t.cache = nil
 				rep.PendingAfter = len(r.items)
 				return rep, err
 			}
@@ -636,6 +727,7 @@ func (t *TypedQueue) Clean(opts CleanQueueOptions) (CleanQueueReport, error) {
 	if opts.Compact {
 		kept, cerr := t.compactLocked(r)
 		if cerr != nil {
+			t.cache = nil
 			rep.PendingAfter = len(r.items)
 			return rep, cerr
 		}

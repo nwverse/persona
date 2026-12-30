@@ -999,6 +999,27 @@ func cleanupOrphanTemps(dir string) {
 	}
 }
 
+// OpenReadOnly loads the state in dir strictly read-only: it never creates
+// directories, cleans temp files, recovers/truncates logs, or replays staged
+// history writes onto disk.
+func OpenReadOnly(dir string) (*Store, error) {
+	st := &Store{Dir: dir, Now: time.Now}
+	if err := st.loadStateLocked(); err != nil {
+		return nil, err
+	}
+	st.quoteSidecar = NewQuoteSidecar(st.quotesSidecarPath())
+	st.S.quotes = st.quoteSidecar
+	st.S.ensureReadCacheLocked()
+	st.S.wireReadCacheToSidecars()
+	if err := st.openColdTier(); err != nil {
+		return nil, err
+	}
+	if st.cold == nil {
+		st.coldLoaded = true
+	}
+	return st, nil
+}
+
 // Open loads (or starts) the state in dir using streaming JSON decoding and string interning.
 func Open(dir string) (*Store, error) {
 	return OpenWithOptions(dir, OpenOptions{})

@@ -60,6 +60,9 @@ func TestNoDirectLazyEvidenceAccess(t *testing.T) {
 			"filterReplayProjectionForPrivacyAndForget": "filters freshly projected replay entries before store lookup or insertion",
 			"runHistoryPurge":                           "offline history purge CLI operates on eagerly loaded entries",
 		},
+		"internal/history/replay.go": {
+			"ReplayArchiveMonth": "verifies citations on freshly projected replay entries before store insertion",
+		},
 		// History commit stages freshly synthesized entries before they enter State.
 		"history_wiring.go": {
 			"planHistoryUnitCommit": "validates freshly produced history entries prior to store insertion",

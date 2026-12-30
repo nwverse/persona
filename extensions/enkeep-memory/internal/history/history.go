@@ -52,6 +52,19 @@ type Store struct {
 	watermarks *WatermarkStore
 }
 
+// OpenReadOnly constructs a Store handle without creating directories on disk.
+// Callers using read-only/dry-run paths must not call mutating methods.
+func OpenReadOnly(dataDir string) *Store {
+	root := filepath.Join(dataDir, DirName)
+	s := &Store{root: root}
+	s.dirtyLog = NewAppendOnlyLog(s.Path("dirty.jsonl"))
+	s.dirtySet = NewDirtySet(s.dirtyLog)
+	s.queueLog = NewQueue(s.Path("queue.jsonl"))
+	s.typedQueue = NewTypedQueue(s.queueLog)
+	s.watermarks = NewWatermarkStore(s.Path("watermark.json"))
+	return s
+}
+
 // Open creates (if needed) the history sidecar root with owner-only permissions and builds
 // the cached sidecar singletons.
 func Open(dataDir string) (*Store, error) {
