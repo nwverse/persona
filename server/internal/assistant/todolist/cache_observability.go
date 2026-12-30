@@ -173,7 +173,7 @@ func WithInputs(ctx context.Context, inputs *Inputs) context.Context {
 // InputsFromContext returns the dependency recorder attached to ctx.
 func InputsFromContext(ctx context.Context) (*Inputs, bool) {
 	inputs, ok := ctx.Value(inputsKey{}).(*Inputs)
-	return inputs, ok
+	return inputs, ok && inputs != nil
 }
 
 // ObservingInputs reports whether ctx has an active, non-validating cache observer.

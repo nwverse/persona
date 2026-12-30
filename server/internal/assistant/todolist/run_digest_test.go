@@ -36,6 +36,14 @@ func TestObservingInputs(t *testing.T) {
 		t.Fatal("ObservingInputs must be false without Inputs attached")
 	}
 
+	nilInputsCtx := todolist.WithInputs(t.Context(), nil)
+	if inputs, ok := todolist.InputsFromContext(nilInputsCtx); ok || inputs != nil {
+		t.Fatalf("InputsFromContext(WithInputs(ctx, nil)) = (%v, %t), want (nil, false)", inputs, ok)
+	}
+	if todolist.ObservingInputs(nilInputsCtx) {
+		t.Fatal("ObservingInputs must be false when WithInputs attaches nil")
+	}
+
 	validatingCtx := todolist.WithInputs(t.Context(), todolist.NewInputs(true))
 	if todolist.ObservingInputs(validatingCtx) {
 		t.Fatal("ObservingInputs must be false while validating")
@@ -47,7 +55,7 @@ func TestObservingInputs(t *testing.T) {
 	}
 }
 
-func TestRunInputsDigestSkippedWithoutActiveObserver(t *testing.T) {
+func TestObserveRunInputsSkippedWithoutActiveObserver(t *testing.T) {
 	sessions, failed, cards := sampleRunSessions(16)
 	readCalls := 0
 	read := func(context.Context) map[[2]string]proto.Session {
@@ -63,33 +71,32 @@ func TestRunInputsDigestSkippedWithoutActiveObserver(t *testing.T) {
 		ctx  context.Context
 	}{
 		{"unobserved", t.Context()},
+		{"nil_inputs", todolist.WithInputs(t.Context(), nil)},
 		{"validating", todolist.WithInputs(t.Context(), todolist.NewInputs(true))},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			digestCalls := 0
-			if todolist.ObservingInputs(tc.ctx) {
-				digestCalls++
-				todolist.ObserveInput(tc.ctx, todolist.RunInputsDigest(tc.ctx, sessions, failed, cards), todolist.RunInputsDigestOf(read, parts))
+			allocs := testing.AllocsPerRun(20, func() {
+				todolist.ObserveRunInputs(tc.ctx, sessions, failed, cards, read, parts)
+			})
+			if allocs != 0 {
+				t.Fatalf("ObserveRunInputs allocated %v times/op without an active observer, want 0", allocs)
 			}
-			if digestCalls != 0 || readCalls != 0 {
-				t.Fatalf("digestCalls=%d readCalls=%d, want 0/0", digestCalls, readCalls)
+			if readCalls != 0 {
+				t.Fatalf("readCalls=%d, want 0", readCalls)
 			}
 		})
 	}
 }
 
-func TestRunInputsDigestObservedAndCanceled(t *testing.T) {
+func TestObserveRunInputsObservedAndCanceled(t *testing.T) {
 	sessions, failed, cards := sampleRunSessions(8)
 	key := [2]string{"m-00", "s-0000"}
 	currentSessions := sessions
 
 	inputs := todolist.NewInputs(false)
 	ctx := todolist.WithInputs(t.Context(), inputs)
-	if !todolist.ObservingInputs(ctx) {
-		t.Fatal("expected active observer")
-	}
 	rechecks := 0
-	todolist.ObserveInput(ctx, todolist.RunInputsDigest(ctx, sessions, failed, cards), todolist.RunInputsDigestOf(
+	todolist.ObserveRunInputs(ctx, sessions, failed, cards,
 		func(checkCtx context.Context) map[[2]string]proto.Session {
 			rechecks++
 			if checkCtx.Err() != nil {
@@ -101,7 +108,7 @@ func TestRunInputsDigestObservedAndCanceled(t *testing.T) {
 		func(s map[[2]string]proto.Session) (map[[2]string]proto.Session, map[string]bool, map[[2]string][]proto.Interaction) {
 			return s, failed, cards
 		},
-	))
+	)
 
 	if reason := inputs.InvalidReason(t.Context()); reason != "" {
 		t.Fatalf("unchanged sessions invalidated cache: %q", reason)
@@ -150,9 +157,7 @@ func BenchmarkRunInputsDigestObserve(b *testing.B) {
 		b.ReportAllocs()
 		b.ResetTimer()
 		for b.Loop() {
-			if todolist.ObservingInputs(unobservedCtx) {
-				todolist.ObserveInput(unobservedCtx, todolist.RunInputsDigest(unobservedCtx, sessions, failed, cards), todolist.RunInputsDigestOf(read, parts))
-			}
+			todolist.ObserveRunInputs(unobservedCtx, sessions, failed, cards, read, parts)
 		}
 	})
 	b.Run("eager_validating", func(b *testing.B) {
@@ -166,9 +171,7 @@ func BenchmarkRunInputsDigestObserve(b *testing.B) {
 		b.ReportAllocs()
 		b.ResetTimer()
 		for b.Loop() {
-			if todolist.ObservingInputs(validatingCtx) {
-				todolist.ObserveInput(validatingCtx, todolist.RunInputsDigest(validatingCtx, sessions, failed, cards), todolist.RunInputsDigestOf(read, parts))
-			}
+			todolist.ObserveRunInputs(validatingCtx, sessions, failed, cards, read, parts)
 		}
 	})
 	b.Run("guarded_observed", func(b *testing.B) {
@@ -176,9 +179,7 @@ func BenchmarkRunInputsDigestObserve(b *testing.B) {
 		b.ResetTimer()
 		for b.Loop() {
 			obsCtx := todolist.WithInputs(unobservedCtx, todolist.NewInputs(false))
-			if todolist.ObservingInputs(obsCtx) {
-				todolist.ObserveInput(obsCtx, todolist.RunInputsDigest(obsCtx, sessions, failed, cards), todolist.RunInputsDigestOf(read, parts))
-			}
+			todolist.ObserveRunInputs(obsCtx, sessions, failed, cards, read, parts)
 		}
 	})
 }
