@@ -262,3 +262,28 @@ func TestClimbTaskLadderExtendsAndAdvances(t *testing.T) {
 		t.Fatal("new rung machine wrong")
 	}
 }
+
+func TestRestoreAllowsStandalonePauseOnly(t *testing.T) {
+	now := time.Now()
+	r := Internal("", "h", "a", now.Add(5*time.Minute), now)
+	r.MarkBounded()
+	before := r.Snapshot()
+	r.MoveRung("b", "h")
+	left := r.Snapshot()
+	if !r.PauseStandalone(now.Add(2*time.Minute), time.Hour, now.Add(2*time.Hour), 2*time.Minute) {
+		t.Fatal("PauseStandalone should pause a bounded standalone route")
+	}
+	if !r.Restore(before, left) {
+		t.Fatal("Restore must accept PauseStandalone clock shift")
+	}
+
+	r2 := Internal("", "h", "a", now.Add(5*time.Minute), now)
+	r2.MarkBounded()
+	before2 := r2.Snapshot()
+	r2.MoveRung("b", "h")
+	left2 := r2.Snapshot()
+	r2.BecomeStandalone(now.Add(time.Minute))
+	if r2.Restore(before2, left2) {
+		t.Fatal("Restore must reject explicit BecomeStandalone release")
+	}
+}

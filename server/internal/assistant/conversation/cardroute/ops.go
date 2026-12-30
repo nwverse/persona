@@ -29,9 +29,13 @@ func (r *Route) Snapshot() Snapshot {
 // (PauseHold), which is no new stay. It reports whether it restored. The caller additionally proves r is the same route
 // instance and the card is the same occurrence; a same-ID newer card owns a different route and must never be touched.
 func (r *Route) Restore(before, left Snapshot) bool {
+	if r == nil {
+		return false
+	}
 	now := r.Snapshot()
 	now.value.since = left.value.since
-	if r == nil || !reflect.DeepEqual(now, left) {
+	now.value.pauseShift = left.value.pauseShift
+	if !reflect.DeepEqual(now, left) {
 		return false
 	}
 	*r = before.value
@@ -87,28 +91,53 @@ func (r *Route) ResetRungClock(now time.Time) {
 // elapsed time (cardpolicy.HoldPause).
 func (r *Route) PauseHold(now time.Time) { r.since = now }
 
-// PauseStandalone restarts a standalone card's hold at now while its reviewer is busy, preserving the hold duration
-// without extending past held+busyMax or expiresAt.
-func (r *Route) PauseStandalone(now time.Time, busyMax time.Duration, expiresAt time.Time) {
-	if r == nil || r.standaloneUntil.IsZero() {
-		return
+// PauseStandalone restarts a bounded standalone card's hold at now while its reviewer is busy, preserving the hold
+// duration without extending past held+busyMax or expiresAt-safety. It never re-holds an unbounded or explicitly
+// released route, and leaves standaloneUntil itself untouched so Restore can distinguish pause ticks from real transitions.
+func (r *Route) PauseStandalone(now time.Time, busyMax time.Duration, expiresAt time.Time, safety time.Duration) bool {
+	if r == nil || !r.standaloneBounded || r.standaloneReleased || r.standaloneUntil.IsZero() {
+		return false
 	}
-	if !r.since.IsZero() && r.standaloneUntil.After(r.since) {
-		hold := r.standaloneUntil.Sub(r.since)
+	curUntil := r.StandaloneUntil()
+	if r.since.IsZero() || !curUntil.After(r.since) {
+		return false
+	}
+	if !expiresAt.IsZero() {
+		expCap := expiresAt
+		if safety > 0 {
+			expCap = expiresAt.Add(-safety)
+		}
+		if !now.Before(expCap) {
+			return false
+		}
+		hold := curUntil.Sub(r.since)
 		next := now.Add(hold)
 		if busyMax > 0 && !r.held.IsZero() {
 			if cap := r.held.Add(busyMax); next.After(cap) {
 				next = cap
 			}
 		}
-		if !expiresAt.IsZero() && next.After(expiresAt) {
-			next = expiresAt
+		if next.After(expCap) {
+			next = expCap
 		}
-		if next.After(r.standaloneUntil) {
-			r.standaloneUntil = next
+		if next.After(curUntil) {
+			r.pauseShift = next.Sub(r.standaloneUntil)
+		}
+		r.since = now
+		return true
+	}
+	hold := curUntil.Sub(r.since)
+	next := now.Add(hold)
+	if busyMax > 0 && !r.held.IsZero() {
+		if cap := r.held.Add(busyMax); next.After(cap) {
+			next = cap
 		}
 	}
+	if next.After(curUntil) {
+		r.pauseShift = next.Sub(r.standaloneUntil)
+	}
 	r.since = now
+	return true
 }
 
 // Advance moves a non-chain route one rung up its ladder, resetting the rung clock and delivery markers. It returns the
@@ -198,12 +227,18 @@ func (r *Route) ReleaseFailedUnattended(now time.Time, failed bool) bool {
 		return false
 	}
 	r.standaloneUntil = now
+	r.standaloneReleased = true
+	r.pauseShift = 0
 	return true
 }
 
 // BecomeStandalone ends the hold of a rung whose conversation takes no message: with no reviewer left the card becomes
 // answerable in the owner's app from now on, without a push.
-func (r *Route) BecomeStandalone(now time.Time) { r.standaloneUntil = now }
+func (r *Route) BecomeStandalone(now time.Time) {
+	r.standaloneUntil = now
+	r.standaloneReleased = true
+	r.pauseShift = 0
+}
 
 // SignalRung reports the rung a fresh ask signal should target for todo when the route is still at its first rung and
 // has not been delivered. It returns the rung; the caller keeps claimed/told card checks and the missing-card repair.
