@@ -2479,7 +2479,7 @@ func consolidateCanonicalLineageCarriers(
 				continue
 			}
 			sec := cands[j]
-			if sec.ID == "" || sec.FromLedger || sec.L1 || isPortraitClaimCandidate(sec) {
+			if sec.ID == "" || sec.FromLedger || sec.L1 || sec.Pending || isPortraitClaimCandidate(sec) {
 				continue
 			}
 			rawIdx := -1
