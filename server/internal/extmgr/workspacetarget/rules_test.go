@@ -1,4 +1,4 @@
-package deliveryrepo_test
+package workspacetarget_test
 
 import (
 	"testing"

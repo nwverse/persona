@@ -47,19 +47,24 @@ Changing the default sender cannot broaden a grant bound to another identity.
 A pending send card is also bound to its displayed sender, recipient, and text.
 Changing the default before that card's send begins refuses the old approval.
 
-With `assistant.orchestration_policy` on `autonomous`, a message sent as the
-owner—through a gated command or `message_send`—still waits for the owner's
-card. `assistant.outbound_user_confirm` is that rule, and it is on by default.
-With it off, a gated command that is exactly one send or reply whose whole text
-the card could show, or a `message_send` with a unique enabled personal (`user`)
-sender, goes through the same autonomous checks (trusted caller, privacy
-screening, privacy space, voice hard blocks, login links) and is listed in the
-sent-as-user ledger and autonomous audit. Everything else still asks: scripts,
-several calls in one command, text past the preview limit, mentions of everyone,
+With `assistant.orchestration_policy` on `autonomous`, a message or outward
+extension write sent as the owner—through a gated command, `message_send`, or an
+extension `mcp_tools` write declaring `audience: "human_external"`—still waits
+for the owner's card. `assistant.outbound_user_confirm` is that rule, and it is
+on by default. With it off, a gated command that is exactly one send or reply
+whose whole text the card could show, a `message_send` with a unique enabled
+personal (`user`) sender, or an `audience: "human_external"` extension write
+with a complete non-truncated preview goes through the same autonomous checks
+(trusted caller, privacy screening, privacy space, voice hard blocks, login
+links, no credential/lock tool names) and is listed in the sent-as-user ledger
+and redacted autonomous audit. Everything else still asks: scripts, several
+calls in one command, text past the preview limit, mentions of everyone,
 `bot_invite`, ambiguous multi-account senders, comments, mail, reactions, and
-other outward writes. So does every message while
-`assistant.approval_inline_preview` is off. Turning the setting on or off always
-needs the owner's own approval.
+other outward writes. So does every send while
+`assistant.approval_inline_preview` is off. Per-extension `skip_write_approval`
+never bypasses `audience: "human_external"` writes. Turning
+`assistant.outbound_user_confirm` on or off always needs the owner's own
+approval.
 
 When the lark-cli connector is absent or switched off, `message_send` can offer
 the paired bot for a group enabled under **Topic groups**. The bot must be
@@ -614,7 +619,7 @@ The assistant and the L2 read-only connector are available; Inbox, knowledge bas
 - **Instructions**: no skill copied into the assistant directory. CLAUDE.md (`prompts/assistant/claude_md.md`) adds a section directing `lark-cli skills read lark-<domain>` first for bundled,
   version-matched domain instructions, with parameters from `--help` / `lark-cli schema`. CLI-only explains no unread / Moments; when the built-in connector is signed in, its read-only `larkcli_*` tools are also available. Find actionable messages with
   `im +messages-search --is-at-me / --chat-type p2p`. With both sources, divide according to `lark.prefer` (goldens `assistant_claude_md.lark_cli`, `.both`).
-  Send / reply through the app bot (`--as bot`): user identity requires app permission `im:message:send_as_user`, absent in the default app (measured 2026-11-04); other reads / writes use user identity.
+  Send / reply through the app bot (`--as bot`): user identity requires app permissions `im:message.send_as_user` and `im:message`, absent in the default app (measured 2026-11-04); other reads / writes use user identity.
   In CLI-only setups, a leftover gateway skill (copied by old personad) doesn't count: no gateway is available, so CLAUDE.md must not mention its commands
   (encountered deploying to the hub machine 2026-11-03: instructions recommended gateway commands then said no gateway existed).
 - **Gate** (`larkgate/larkcligate.go`, integrated with the `ol` gate in the same `larkCheck`, also used by Codex): lark-cli knows write commands; each `--help` prints

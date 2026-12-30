@@ -14,8 +14,10 @@ import (
 
 // An outward extension write is a contributes.mcp_tools write whose manifest declares audience human_external: its
 // text reaches people outside the owner's own space. The extension manager (internal/extmgr) puts its card up with the
-// text the owner may edit (EditableText) and the OwnerOnly operation; the helpers below are the card's lint and the
-// card as the owner saw it, which the write's Apply checks the text it sends against (extmgr outwardSentLint).
+// text the owner may edit (EditableText) and the OwnerOnly + OutwardUserConfirmable operation (waiting for the owner
+// by default, and following assistant.outbound_user_confirm under autonomous orchestration); the helpers below are the
+// card's lint and the card as the owner saw it, which the write's Apply checks the text it sends against
+// (extmgr outwardSentLint).
 
 // LintOutwardIngress lints an outward extension write card on the extensions' prepared-card bridge, after
 // ScrubIngress has dropped whatever lint the card carried in. text is everything the write sends to people (every
@@ -25,13 +27,16 @@ import (
 // acknowledgement. op's Apply then runs with that card (OutwardCardOf), so the write checks the text it finally sends
 // against it.
 func LintOutwardIngress(ix *proto.Interaction, op *approval.Operation, mode proto.OutboundVoiceGateMode, lang i18n.Lang, text string) {
-	if ix == nil || !ix.OutwardWrite || ix.Kind != proto.IxPermission || strings.TrimSpace(text) == "" {
+	if ix == nil || !ix.OutwardWrite || ix.Kind != proto.IxPermission {
 		return
 	}
-	ix.LintReport, _, _ = outboundvoice.LintMessageSend(mode, text, "", string(connectorwire.OutboundIdentityUser), nil, nil)
 	if strings.TrimSpace(ix.EditableText) != "" {
 		ix.DraftSHA256 = voicelint.DraftSHA256(ix.EditableText)
 	}
+	if strings.TrimSpace(text) == "" {
+		return
+	}
+	ix.LintReport, _, _ = outboundvoice.LintMessageSend(mode, text, "", string(connectorwire.OutboundIdentityUser), nil, nil)
 	if ix.HasVoiceLintHardBlocks() {
 		ix.Summary = outboundvoice.PrependHardBlockSummary(lang, ix.Summary, ix.LintReport)
 	}
