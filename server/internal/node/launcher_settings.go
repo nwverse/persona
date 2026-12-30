@@ -20,9 +20,12 @@ import (
 
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/lazyre"
+	"github.com/nwverse/persona/server/internal/localpath"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude/claudemodels"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdesktop"
 	"github.com/nwverse/persona/server/internal/node/localext/program"
+	mprobe "github.com/nwverse/persona/server/internal/node/machineops/probe"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -117,7 +120,7 @@ func (n *Node) claudeModelAliasSettings(ctx context.Context, launcher, cwd, sett
 		return "", "", err
 	}
 	if settings == "" {
-		if _, managed := n.managedLauncher(launcher); managed {
+		if _, managed := n.managed.Launcher(launcher); managed {
 			return "", "", errors.New("cannot prepare managed Claude dispatch settings")
 		}
 		settings = n.launcherOwnSettings(ctx, launcher)
@@ -140,7 +143,7 @@ func (n *Node) claudeModelAliasSettings(ctx context.Context, launcher, cwd, sett
 	var launcherDefault string
 	var disableSuffix bool
 	var preserveModelClears bool
-	if managed, ok := n.managedLauncher(launcher); ok {
+	if managed, ok := n.managed.Launcher(launcher); ok {
 		disableSuffix = managed.DisableOneMillionSuffix
 		launchEnv := managedEnv(managed)
 		defaults = managedClaudeModelDefaults(managed, launchEnv)
@@ -299,7 +302,7 @@ func managedClaudeLaunchOverrideFor(args, env []string, defaultModel string, def
 	if model == "" || isDefaultAlias(model) {
 		return args, env, nil
 	}
-	path, index := settingsArgIndex(args)
+	path, index := mprobe.SettingsArgIndex(args)
 	get := func(key string) string { return envValue(env, key) }
 	// Older nodes still send the launcher Model separately from its env. The settings main model may already have
 	// been rewritten by a previous start, and the launcher's Env may independently override ANTHROPIC_MODEL.
@@ -517,7 +520,7 @@ func (n *Node) excludePluginWorktreeInstructions(s map[string]any, cwd, configDi
 		if !filepath.IsAbs(configDir) {
 			configDir = cwd + string(filepath.Separator) + configDir
 		}
-		if claudeDirHasParent(configDir) {
+		if localpath.DirHasParent(configDir) {
 			configDir = realPath(configDir)
 		}
 		configs = append(configs, configDir)
@@ -525,7 +528,7 @@ func (n *Node) excludePluginWorktreeInstructions(s map[string]any, cwd, configDi
 	var paths []string
 	for _, config := range configs {
 		resolved := realPath(config)
-		if pathWithin(resolved, worktree) {
+		if codexdesktop.PathWithin(resolved, worktree) {
 			continue
 		}
 		for _, dir := range []string{config, resolved} {
@@ -564,7 +567,7 @@ func (n *Node) claudeSettings(ctx context.Context, launcher, ours, cwd string, c
 }
 
 func (n *Node) mergeClaudeStartSettings(ctx context.Context, launcher, ours, cwd, worktreeCwd string, configDir ...string) string {
-	if m, ok := n.managedLauncher(launcher); ok && !m.Local {
+	if m, ok := n.managed.Launcher(launcher); ok && !m.Local {
 		// A managed launcher has no settings file of its own, but its gateway and key must beat the user's global
 		// settings env (another gateway): put them in ours.
 		if path, err := n.mergeManagedStartSettings(launcher, m, ours, worktreeCwd, configDir...); err != nil {
@@ -622,21 +625,16 @@ func (n *Node) launcherOwnSettings(ctx context.Context, launcher string) string 
 	if launcher == "" || launcher == "claude" {
 		return ""
 	}
-	if l, ok := n.managedLauncher(launcher); ok {
+	if l, ok := n.managed.Launcher(launcher); ok {
 		if l.Local {
 			return settingsArg(l.Args) // registered: ours would replace it unless merged (its script's is not seen)
 		}
 		return "" // personad launch sets its environment and execs claude: no settings of its own
 	}
-	launcherCache.Lock()
-	loaded := !launcherCache.at.IsZero()
-	launcherCache.Unlock()
-	if !loaded {
+	if !mprobe.DefaultDiscovery.Loaded() {
 		_, _ = n.launchers(ctx)
 	}
-	launcherCache.Lock()
-	defer launcherCache.Unlock()
-	return launcherCache.settings[launcher]
+	return mprobe.DefaultDiscovery.Settings(launcher)
 }
 
 // mergeLauncherSettings writes the launcher's settings (own: what its alias passes) merged with ours, and says where.
@@ -672,7 +670,7 @@ func (n *Node) mergeManagedSettings(launcher string, l proto.ManagedLauncher, ou
 }
 
 func (n *Node) maskUserGatewayModelSettings(mine, env map[string]any, configDir ...string) {
-	dir := n.defaultClaudeDir()
+	dir := n.claudeDirsOwner().DefaultDir()
 	if len(configDir) > 0 {
 		legacyDir := filepath.Join(n.home, ".claude")
 		selected := n.expandClaudeDir(configDir[0])

@@ -15,6 +15,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	mprobe "github.com/nwverse/persona/server/internal/node/machineops/probe"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordwire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -204,53 +206,28 @@ func TestSegmentCheckResolvesDiscoveredShellWrappersAndFailsClosed(t *testing.T)
 	n, _ := runtimeNode(t)
 	now := time.Now()
 
-	launcherCache.Lock()
-	prevAt := launcherCache.at
-	prevList := launcherCache.list
-	prevCodex := launcherCache.codex
-	launcherCache.at = now
-	launcherCache.list = []proto.Launcher{
+	useTestDiscovery(t)
+	tkSetDiscoveryLoaded(true)
+	tkSetDiscoveryList([]proto.Launcher{
 		{Name: "shell-claude-wrap", Source: "zshrc"},
 		{Name: "shell-codex-wrap", Source: "zshrc", Agent: "codex"},
 		{Name: "shell-pi-wrap", Source: "zshrc", Agent: "pi"},
-	}
-	launcherCache.codex = map[string][]string{
+	})
+	tkSetDiscoveryCodex(map[string][]string{
 		"shell-codex-wrap": {"codex", "--profile", "work"},
-	}
-	launcherCache.Unlock()
-	t.Cleanup(func() {
-		launcherCache.Lock()
-		launcherCache.at = prevAt
-		launcherCache.list = prevList
-		launcherCache.codex = prevCodex
-		launcherCache.Unlock()
 	})
 
-	probeCache.Lock()
-	prevProbeAt := map[string]time.Time{}
-	prevProbeGot := map[string]proto.LauncherDetail{}
-	for _, name := range []string{"shell-claude-wrap", "shell-codex-wrap", "shell-pi-wrap", "shell-cursor-probed", "unregistered-unknown"} {
-		if at, ok := probeCache.at[name]; ok {
-			prevProbeAt[name] = at
-			prevProbeGot[name] = probeCache.got[name]
-		}
-		probeCache.at[name] = now
-		probeCache.got[name] = proto.LauncherDetail{Error: "probe failed"}
+	probeNames := []string{"shell-claude-wrap", "shell-codex-wrap", "shell-pi-wrap", "shell-cursor-probed", "unregistered-unknown"}
+	restoreProbe := map[string]func(){}
+	for _, name := range probeNames {
+		restoreProbe[name] = mprobe.DefaultLauncherCache.ForTestSet(name, now, &proto.LauncherDetail{Error: "probe failed"})
 	}
-	probeCache.got["shell-cursor-probed"] = proto.LauncherDetail{Agent: "cursor"}
-	probeCache.Unlock()
+	restoreCursor := mprobe.DefaultLauncherCache.ForTestSet("shell-cursor-probed", now, &proto.LauncherDetail{Agent: "cursor"})
 	t.Cleanup(func() {
-		probeCache.Lock()
-		for _, name := range []string{"shell-claude-wrap", "shell-codex-wrap", "shell-pi-wrap", "shell-cursor-probed", "unregistered-unknown"} {
-			if at, ok := prevProbeAt[name]; ok {
-				probeCache.at[name] = at
-				probeCache.got[name] = prevProbeGot[name]
-			} else {
-				delete(probeCache.at, name)
-				delete(probeCache.got, name)
-			}
+		for _, restore := range restoreProbe {
+			restore()
 		}
-		probeCache.Unlock()
+		restoreCursor()
 	})
 
 	for _, tc := range []struct {
@@ -507,8 +484,8 @@ func TestSegmentInputReceiptsAreBoundedAndMergeCleanly(t *testing.T) {
 	if !ok {
 		t.Fatal("missing session state")
 	}
-	if len(st.SegmentInputs) != segmentInputReceiptCap {
-		t.Fatalf("SegmentInputs len = %d, want %d", len(st.SegmentInputs), segmentInputReceiptCap)
+	if len(st.SegmentInputs) != record.SegmentInputReceiptCap {
+		t.Fatalf("SegmentInputs len = %d, want %d", len(st.SegmentInputs), record.SegmentInputReceiptCap)
 	}
 	if segmentInputAcceptedRPC(t, n, sid, "segment-input:000") {
 		t.Fatal("oldest evicted receipt still reported accepted")
@@ -529,12 +506,12 @@ func TestSegmentInputReceiptsAreBoundedAndMergeCleanly(t *testing.T) {
 	// Stale state.put snapshot from before cap rollover must not resurrect evicted receipts or evict current ones.
 	n3, _ := runtimeNode(t)
 	n3.state.put(sid, sessionState{Launcher: "agy", Cwd: t.TempDir()})
-	for i := range segmentInputReceiptCap {
+	for i := range record.SegmentInputReceiptCap {
 		n3.recordSegmentInput(sid, fmt.Sprintf("segment-input:%03d", i))
 	}
 	stale, _ := n3.state.get(sid)
-	want := make([]string, 0, segmentInputReceiptCap)
-	for i := segmentInputReceiptCap; i < 2*segmentInputReceiptCap; i++ {
+	want := make([]string, 0, record.SegmentInputReceiptCap)
+	for i := record.SegmentInputReceiptCap; i < 2*record.SegmentInputReceiptCap; i++ {
 		id := fmt.Sprintf("segment-input:%03d", i)
 		n3.recordSegmentInput(sid, id)
 		want = append(want, id)

@@ -6,8 +6,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"net/http"
-	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -15,7 +13,9 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/externalbinding/externalbindingadapt"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/source"
+	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	w "github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
@@ -123,7 +123,9 @@ func TestReviewConflictExternalCaptureAdmission(t *testing.T) {
 			s.inbox.forwarding.Lock()
 			s.inbox.forwarding.Unlock()
 			row := storedConflict(t, f, status.HeadOID)
-			if item, ok := s.inbox.Live(row.ID); !ok || item.CheckingRoute() || tc.scoped && item.ExternalRouteOf != status.HeadOID {
+			if ref, ok := s.inbox.HandoffTarget(row.ID); !ok {
+				t.Fatalf("synthetic conflict item missing")
+			} else if item := s.inbox.liveItem(ref); item == nil || item.CheckingRoute() || tc.scoped && item.ExternalRouteOf != status.HeadOID {
 				t.Fatal("unexpected synthetic conflict admission")
 			}
 			s.forwardInboxToTodos(ctx)
@@ -240,24 +242,7 @@ func TestReviewConflictInboxScope(t *testing.T) {
 }
 
 func TestGitHubConflictObservationIncludesOwnerAndBase(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		switch r.URL.Path {
-		case "/repos/example/repo/pulls/304":
-			fmt.Fprint(w, `{"state":"open","mergeable":false,"mergeable_state":"dirty","user":{"login":"owner"},"head":{"sha":"head"},"base":{"sha":"base"}}`)
-		case "/user":
-			fmt.Fprint(w, `{"login":"owner"}`)
-		case "/repos/example/repo/pulls/304/reviews":
-			fmt.Fprint(w, `[]`)
-		case "/repos/example/repo/commits/head/status":
-			fmt.Fprint(w, `{"total_count":0}`)
-		case "/repos/example/repo/commits/head/check-runs":
-			fmt.Fprint(w, `{"check_runs":[]}`)
-		default:
-			t.Errorf("unexpected request %s", r.URL)
-			http.Error(w, "unexpected", 404)
-		}
-	}))
+	srv := platformtest.ConflictServer(t)
 	defer srv.Close()
 	st, err := (githubForge{base: srv.URL, client: srv.Client()}).PRStatus(context.Background(), "example/repo", 304)
 	mustDo(t, err)
@@ -354,13 +339,15 @@ func TestParkedTaskSkipsResolvedReviewConflict(t *testing.T) {
 	st := stages.TodoPRStatus{URL: task.PRURL, State: "open", Own: true, Conflicts: true, HeadOID: "old-head", BaseOID: "base", CheckedAt: at}
 	mustDo(t, s.applyPRStatus(ctx, task, st))
 	id := source.ItemID("github", "review-conflict:"+task.PRURL+"@"+st.HeadOID, st.HeadOID)
-	if it, ok := s.inbox.Live(id); !ok || !it.Open() || it.TodoForward != nil {
+	if ref, ok := s.inbox.HandoffTarget(id); !ok {
+		t.Fatal("expected an unsent conflict")
+	} else if it := s.inbox.liveItem(ref); it == nil || !it.Open() || it.TodoForward != nil {
 		t.Fatal("expected an unsent conflict")
 	}
 	st.HeadOID, st.Conflicts, st.CheckedAt = "new-head", false, at.Add(time.Second)
 	mustDo(t, s.applyPRStatus(ctx, todoNow(s, task.ID), st))
 	s.todos.mu.Lock()
-	s.todos.todos[task.ID].Supervision = &Supervision{Supervisor: "conv1", State: reviewParked, Reviews: []TaskReview{{At: at.Add(2 * time.Second), Verdict: reviewParked, WaitingOn: parkExternalEvent}}}
+	s.todos.todos[task.ID].Supervision = &Supervision{Supervisor: "conv1", State: todobook.ReviewParked, Reviews: []TaskReview{{At: at.Add(2 * time.Second), Verdict: todobook.ReviewParked, WaitingOn: todobook.ParkExternalEvent}}}
 	s.todos.mu.Unlock()
 	s.forwardInboxToTodos(ctx)
 	if hasFallbackDelivery(s, f, "conv1", id) {
@@ -407,8 +394,8 @@ func TestDeploymentSkipOlderThanRecordedHead(t *testing.T) {
 			if state == "unbound" {
 				td.PRStatus.State = "open"
 			} else {
-				td.Supervision.State = reviewParked
-				td.Supervision.Reviews = []TaskReview{{At: now.Add(-time.Minute), Verdict: reviewParked, WaitingOn: parkExternalEvent, Evidence: &ParkEvidence{Deploy: &parkDeployment{Environment: "local_hub", Repository: "nwverse/persona", Commit: head}}, AgentWait: &agentWaitState{ID: "wait", Machine: "box", Session: "worker"}}}
+				td.Supervision.State = todobook.ReviewParked
+				td.Supervision.Reviews = []TaskReview{{At: now.Add(-time.Minute), Verdict: todobook.ReviewParked, WaitingOn: todobook.ParkExternalEvent, Evidence: &ParkEvidence{Deploy: &parkDeployment{Environment: "local_hub", Repository: "nwverse/persona", Commit: head}}, AgentWait: &agentWaitState{ID: "wait", Machine: "box", Session: "worker"}}}
 			}
 			s.todos.mu.Unlock()
 			r := w.DeploymentFailure{Batch: "batch", Log: "example.log", Skip: &w.DeploymentSkip{CanonicalURL: url, Head: head, Reason: w.DeploymentMainConflict, ObservedAt: now.Add(-time.Second).Format(time.RFC3339Nano)}}
@@ -420,7 +407,7 @@ func TestDeploymentSkipOlderThanRecordedHead(t *testing.T) {
 			if len(sentToAgent(f)) != before {
 				t.Fatal("late skip woke the worker outside the exact wait")
 			}
-			if state != "unbound" && todoParking(todoNow(s, task.ID)).AgentWait.Outcome != agentWaitOutcomeDeploySkipped {
+			if state != "unbound" && todobook.TodoParking(todoNow(s, task.ID)).AgentWait.Outcome != agentWaitOutcomeDeploySkipped {
 				t.Fatal("exact wait missed skip")
 			}
 		})

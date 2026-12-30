@@ -19,6 +19,8 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	"github.com/nwverse/persona/server/internal/node/nodekit"
+	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -91,7 +93,7 @@ cat >/dev/null
 		}
 		roomDir := prepRaw.(map[string]any)["cwd"].(string)
 
-		sendCtx := withNewID(withGuestKind(context.Background(), []string{"meeting_lines", "meeting_earlier"}, guestMeeting), roomID)
+		sendCtx := sessionassistant.WithNewID(nodekit.WithGuestSpec(context.Background(), []string{"meeting_lines", "meeting_earlier"}, guestMeeting, nil), roomID)
 		gotID, err := n.assistantSend(sendCtx, "", roomDir, launcher, "Meeting started", nil, "", "")
 		if setupWrapper {
 			if err == nil || !strings.Contains(err.Error(), "probe did not answer") {
@@ -181,7 +183,7 @@ cat >/dev/null
 			t.Fatalf("assistantGuestPrepare: %v", err)
 		}
 		guestDir := prepRaw.(map[string]any)["cwd"].(string)
-		gotID, err := n.assistantSend(withGuest(context.Background(), []string{"lark_agent_reply"}), "", guestDir, "gw", "hello guest", nil, "", "")
+		gotID, err := n.assistantSend(nodekit.WithGuestSpec(context.Background(), []string{"lark_agent_reply"}, "", nil), "", guestDir, "gw", "hello guest", nil, "", "")
 		if err != nil {
 			t.Fatalf("extension guest start with managed launcher failed: %v", err)
 		}
@@ -347,7 +349,7 @@ func TestGuestSocketGuardsAroundLauncherBootstrap(t *testing.T) {
 	n.mu.Lock()
 	n.processes.Register(guestID, "", pRev)
 	n.mu.Unlock()
-	n.state.revokeGuest(guestID, guestMeeting)
+	n.state.RevokeGuest(guestID, guestMeeting, "")
 	revokedOut := dialRaw(fmt.Sprintf(`{"kind":"launcher.env","name":"gw","launch_key":%q}`, key))
 	if revokedOut["error"] != asideScriptRefusal || revokedOut["env"] != nil {
 		t.Fatalf("launcher.env from revoked guest = %v, want %q", revokedOut, asideScriptRefusal)
@@ -517,7 +519,7 @@ cat >/dev/null
 	const sideID = "55555555-6666-4777-8888-999999999999"
 	cwd := t.TempDir()
 	n.state.put(sideID, sessionState{Origin: originAside, OriginKnown: true, Cwd: cwd})
-	gotID, err := n.assistantSend(withNewID(context.Background(), sideID), "", cwd, "gw", "Quick side question", nil, "", "", modelExecution{
+	gotID, err := n.assistantSend(sessionassistant.WithNewID(context.Background(), sideID), "", cwd, "gw", "Quick side question", nil, "", "", modelExecution{
 		Origin:      originAside,
 		OriginKnown: true,
 	})
@@ -544,4 +546,12 @@ cat >/dev/null
 			t.Fatalf("started side chat missing %q:\n%s", want, captured)
 		}
 	}
+}
+
+// assistantPIDStart is procStartMark of cmd's process ("" without one).
+func assistantPIDStart(cmd *exec.Cmd) string {
+	if cmd == nil || cmd.Process == nil {
+		return ""
+	}
+	return procStartMark(cmd.Process.Pid)
 }

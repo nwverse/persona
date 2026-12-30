@@ -10,6 +10,7 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/archiveread"
@@ -55,6 +56,7 @@ func TestTriageRules(t *testing.T) {
 // the error, which the node reported with Codex's kind.
 func codexFailedTurn(id, errText, kind string) proto.Session {
 	c := stopped(id, "我先跑一下测试")
+	c.StartedByPersona = true
 	c.Agent, c.TurnError, c.TurnErrorKind = "codex", errText, kind
 	return c
 }
@@ -477,16 +479,19 @@ func TestBackfillTriagesUnread(t *testing.T) {
 	}
 
 	// It connects again: the next tick looks again at once, not a minute later.
+	base := time.Now()
 	later := apiErrorTurn("s6", "API Error: 503 upstream")
-	later.UpdatedAt = time.Now().Add(-time.Minute)
+	later.UpdatedAt = base.Add(-time.Minute)
 	f.setSessions("box", c, old, seen, later)
-	s.workTick(context.Background(), time.Now().Add(time.Second))
-	time.Sleep(200 * time.Millisecond)
-	if _, ok := s.workEntry([2]string{"box", "s6"}); ok {
-		t.Fatal("looked again before a minute without a reconnect")
-	}
+	synctest.Test(t, func(t *testing.T) {
+		s.workTick(context.Background(), base.Add(time.Second))
+		elapse(200 * time.Millisecond)
+		if _, ok := s.workEntry([2]string{"box", "s6"}); ok {
+			t.Fatal("looked again before a minute without a reconnect")
+		}
+	})
 	s.workReconnected()
-	s.workTick(context.Background(), time.Now().Add(2*time.Second))
+	s.workTick(context.Background(), base.Add(2*time.Second))
 	waitForTriage(t, s, "s6")
 }
 

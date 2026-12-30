@@ -71,7 +71,9 @@ type agyOutputSanitizer struct{}
 
 func (agyOutputSanitizer) SummarizeOutput(s string) string { return checkOutput(s) }
 
-func (agyOutputSanitizer) RedactAndClip(s string, n int) string { return clipText(redactCheck(s), n) }
+func (agyOutputSanitizer) RedactAndClip(s string, n int) string {
+	return textfmt.ClipText(redactCheck(s), n)
+}
 
 // agyModelRuns answers this node's Antigravity requests (agentexec.ModelInvoker) and is the only owner of its warm
 // workers.
@@ -101,7 +103,7 @@ func (r *agyModelRuns) Invoke(ctx context.Context, req agentexec.ModelInvokeRequ
 		var done func()
 		ctx, done = n.trackAgyProfileCall(ctx, id)
 		defer done()
-		defer n.noteAgyProfileUse(p.Launcher) // its quota is read again shortly (usagewindows_agy_afteruse.go)
+		defer n.quotaWindows().NoteProfileUse(p.Launcher) // its quota is read again shortly
 	} else if n.launcherRemoteAgent(p.Launcher) {
 		// Its agy runs on remote agents, in a terminal pane only; a one-shot request has no pane, and `agy -p` and
 		// `agy acp` refuse --remote-agent (proto.Launcher.RemoteAgent).
@@ -199,7 +201,7 @@ func (r *agyModelRuns) agyWarmKeyFor(ctx context.Context, p proto.ModelRunParams
 		if req.Model == "" {
 			req.Model = l.Model
 		}
-	} else if _, isManaged := n.managedLauncher(p.Launcher); isManaged {
+	} else if _, isManaged := n.managed.Launcher(p.Launcher); isManaged {
 		return modelpool.WarmKey{}, modelpool.Launch{}, p, false, nil
 	} else if builtinAgyBacked {
 		bin := n.builtinAgyExecutable()
@@ -728,7 +730,7 @@ func (r *agyModelRuns) modelRunAgyProfileCold(ctx context.Context, p proto.Model
 func runAgyModelCommandInDetailed(ctx context.Context, cancel context.CancelCauseFunc, cmd *exec.Cmd, p proto.ModelRunParams, isoHome string, timedOut error) (proto.ModelRunAnswer, bool, error) {
 	deps := modelpool.NewAgyRunDeps(
 		checkOutput,
-		func(s string) string { return clipText(redactCheck(s), 400) },
+		func(s string) string { return textfmt.ClipText(redactCheck(s), 400) },
 		agygeminidir.Refused,
 		agygeminidir.ErrRefused,
 		agyIsolatedHomeNotFoundError,
@@ -739,9 +741,9 @@ func runAgyModelCommandInDetailed(ctx context.Context, cancel context.CancelCaus
 func agyIsolatedHomeNotFoundError(launcher string, runErr error, output string) error {
 	detail := checkOutput(output)
 	if detail == "" && runErr != nil {
-		detail = clipText(redactCheck(runErr.Error()), 140)
+		detail = textfmt.ClipText(redactCheck(runErr.Error()), 140)
 	} else if detail != "" {
-		detail = clipText(detail, 140)
+		detail = textfmt.ClipText(detail, 140)
 	}
 	return modelpool.AgyIsolatedHomeNotFoundError(launcher, detail)
 }
@@ -751,7 +753,7 @@ func agyIsolatedHomeNotFoundError(launcher string, runErr error, output string) 
 // positive from an unisolated interactive probe.
 func (r *agyModelRuns) CheckRun(ctx context.Context, name, model, prompt string) proto.LauncherCheck {
 	n := r.n
-	_, managed := n.managedLauncher(name)
+	_, managed := n.managed.Launcher(name)
 	rt := n.runtimeOf(name)
 	builtinAgyBacked := false
 	quotaScope := ""
@@ -804,11 +806,11 @@ func (r *agyModelRuns) CheckRun(ctx context.Context, name, model, prompt string)
 		msg := strings.TrimPrefix(err.Error(), "model.run: ")
 		res.Error = checkOutput(msg)
 		if res.Error == "" {
-			res.Error = clipText(redactCheck(msg), 400)
+			res.Error = textfmt.ClipText(redactCheck(msg), 400)
 		}
 		return res
 	}
-	answer := clipText(textfmt.StripTerminalEscapes(ans.Text), 200)
+	answer := textfmt.ClipText(textfmt.StripTerminalEscapes(ans.Text), 200)
 	if answer == "" {
 		res.Error = "empty answer"
 		return res

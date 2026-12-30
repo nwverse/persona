@@ -8,14 +8,17 @@ import { splitInlineTrailer } from "./inline-mentions";
 import { t } from "../i18n";
 import { errorSignature, CONTEXT_STALLED_CODE, CONTEXT_TOO_LONG_CODE, IMAGE_LIMIT_CODE, MEDIA_BUDGET_CODE, isRetryText, parseAPIError, parseRetryAPIError, type APIErrorInfo } from "./api-errors";
 import { compactionNotice, foldCompactions, isCompaction, isCompactionCommand, isStandaloneCompaction } from "./compaction";
-import { roundLocked, type RoundLocks } from "./background-fold";
+import { roundClass, roundLocked, type RoundClasses, type RoundLocks } from "./background-fold";
 import { engineSwitchOf, type EngineSwitch } from "./engine-switch";
 import { IMAGE_EXTS, isImagePath } from "./files";
 import { injectedOf } from "./injected";
 import { markModelChanges, markReplyModels, type ModelChange, type ReplyModel } from "./model-change";
 import {
   backgroundFoldCategory,
+  backgroundRoundTimelineClass,
+  CLASS_BACKGROUND_FOLD,
   backgroundNewsNotice,
+  canHideBackgroundReplay,
   continuesOwnerTurn,
   foldHasOwnerAlert,
   foldHasUnrecoveredError,
@@ -179,12 +182,20 @@ export interface Segment {
   memoryInjections?: TurnMemoryInjection[];
 }
 
-function blockPart(id: string) {
-  return Number(id.split("#")[1] ?? 0);
+type FoldEnd = { seq: number; id?: string };
+
+function blockPart(id?: string) {
+  // A missing through_id covers the whole line.
+  if (!id) return Number.MAX_SAFE_INTEGER;
+  const part = id.split("#")[1];
+  // A duration closes the line after its numbered content blocks.
+  if (part === "turn_duration") return Number.MAX_SAFE_INTEGER;
+  const block = Number(part);
+  return Number.isFinite(block) ? block : 0;
 }
 
-function blockOrder(a: Pick<Item, "id" | "seq">, b: Pick<Item, "id" | "seq">) {
-  return a.seq - b.seq || (blockPart(a.id) || 0) - (blockPart(b.id) || 0);
+function blockOrder(a: FoldEnd, b: FoldEnd) {
+  return a.seq - b.seq || blockPart(a.id) - blockPart(b.id);
 }
 
 /** Server-side cross-turn background fold placeholder (`proto.KindFold` with `scope: "background"`). */
@@ -194,8 +205,7 @@ export function isBackgroundFoldItem(it: Item): boolean {
 
 /** Fold bounds are seq + numeric block, not seq alone: a final answer can share the fold's last line. */
 export function insideFold(i: Item, f: Item) {
-  if (!f.fold || blockOrder(i, f) < 0 || i.seq > f.fold.through_seq) return false;
-  return i.seq < f.fold.through_seq || !f.fold.through_id || blockPart(i.id) <= blockPart(f.fold.through_id);
+  return Boolean(f.fold && blockOrder(i, f) >= 0 && blockOrder(i, foldEndOf(f.fold)) <= 0);
 }
 
 export function sortItems(items: Item[]): Item[] {
@@ -228,55 +238,37 @@ function realUserBoundaries(items: readonly Item[]): Item[] {
 
 type OrderedItem = Pick<Item, "id" | "seq">;
 
-function lowerItem<T extends OrderedItem>(items: readonly T[], target: OrderedItem): number {
+function itemBound(items: readonly OrderedItem[], target: FoldEnd, side: "before" | "after" = "before") {
   let low = 0, high = items.length;
   while (low < high) {
     const mid = (low + high) >>> 1;
-    if (blockOrder(items[mid], target) < 0) low = mid + 1;
-    else high = mid;
-  }
-  return low;
-}
-
-function upperItem<T extends OrderedItem>(items: readonly T[], target: OrderedItem): number {
-  let low = 0, high = items.length;
-  while (low < high) {
-    const mid = (low + high) >>> 1;
-    if (blockOrder(items[mid], target) <= 0) low = mid + 1;
+    const order = blockOrder(items[mid], target);
+    if (order < 0 || order === 0 && side === "after") low = mid + 1;
     else high = mid;
   }
   return low;
 }
 
 /** A fold covers one contiguous, block-aware interval. An optional real user boundary clips its right edge. */
-function foldRange<T extends OrderedItem>(items: readonly T[], f: Item, before?: OrderedItem): [number, number] {
-  const start = lowerItem(items, f);
+function foldRange(items: readonly OrderedItem[], f: Item, before?: OrderedItem): [number, number] {
+  const start = itemBound(items, f);
   if (!f.fold) return [start, start];
-  const throughSeq = f.fold.through_seq;
-  const throughID = f.fold.through_id;
-  const throughBlock = throughID ? blockPart(throughID) : 0;
-  let low = start, high = items.length;
-  while (low < high) {
-    const mid = (low + high) >>> 1;
-    const it = items[mid];
-    const after = it.seq > throughSeq || it.seq === throughSeq && Boolean(throughID) && !(blockPart(it.id) <= throughBlock);
-    if (after) high = mid;
-    else low = mid + 1;
-  }
-  const end = before ? Math.min(low, lowerItem(items, before)) : low;
-  return [start, Math.max(start, end)];
+  const end = itemBound(items, foldEndOf(f.fold), "after");
+  const clipped = before ? Math.min(end, itemBound(items, before)) : end;
+  return [start, Math.max(start, clipped)];
 }
 
 /** Mark overlapping ranges with a difference array instead of rescanning every item for every fold. */
-function coveredByFoldRanges<T extends OrderedItem>(items: readonly T[], ranges: readonly { fold: Item; before?: OrderedItem }[]): Set<T> {
+function coveredByFoldRanges(items: readonly Item[], folds: readonly Item[], boundaries?: ReadonlyMap<string, OrderedItem | undefined>) {
+  if (!folds.length) return undefined;
   const delta = new Array<number>(items.length + 1).fill(0);
-  for (const { fold, before } of ranges) {
-    const [start, end] = foldRange(items, fold, before);
+  for (const fold of folds) {
+    const [start, end] = foldRange(items, fold, boundaries?.get(fold.id));
     if (start >= end) continue;
     delta[start]++;
     delta[end]--;
   }
-  const covered = new Set<T>();
+  const covered = new Set<Item>();
   let active = 0;
   for (let index = 0; index < items.length; index++) {
     active += delta[index];
@@ -286,7 +278,7 @@ function coveredByFoldRanges<T extends OrderedItem>(items: readonly T[], ranges:
 }
 
 function nextUserBoundary(item: OrderedItem, users: readonly Item[]): Item | undefined {
-  return users[lowerItem(users, item)];
+  return users[itemBound(users, item)];
 }
 
 /** True when a fold's recorded counts leave room for hidden non-tool, non-thinking items (such as folded narration).
@@ -357,29 +349,22 @@ export function foldsNeedingBoundaryRecovery(items: readonly Item[]): Item[] {
   return [...spanning.values(), ...trailing.reverse()];
 }
 
-type FoldEnd = { seq: number; id?: string };
 type ProtectedSpan = { from: FoldEnd; through: FoldEnd };
-const END_MAX_BLOCK = Number.MAX_SAFE_INTEGER;
-const foldBlock = (id?: string) => {
-  if (!id) return END_MAX_BLOCK;
-  const b = blockPart(id);
-  return Number.isFinite(b) ? b : 0;
-};
 const foldStartOf = (it: Item): FoldEnd => ({ seq: it.seq, id: it.id });
 const foldEndOf = (f: NonNullable<Item["fold"]>): FoldEnd => ({ seq: f.through_seq, id: f.through_id });
 const foldSpanOf = (it: Item): ProtectedSpan => ({ from: foldStartOf(it), through: foldEndOf(it.fold!) });
-const endOrder = (a: FoldEnd, b: FoldEnd) => a.seq - b.seq || foldBlock(a.id) - foldBlock(b.id);
-const minEnd = (a?: FoldEnd, b?: FoldEnd) => (!a ? b : !b ? a : endOrder(a, b) <= 0 ? a : b);
-const maxEnd = (a?: FoldEnd, b?: FoldEnd) => (!a ? b : !b ? a : endOrder(a, b) >= 0 ? a : b);
+const minEnd = (a?: FoldEnd, b?: FoldEnd) => (!a ? b : !b ? a : blockOrder(a, b) <= 0 ? a : b);
+const maxEnd = (a?: FoldEnd, b?: FoldEnd) => (!a ? b : !b ? a : blockOrder(a, b) >= 0 ? a : b);
 const unionSpan = (a?: ProtectedSpan, b?: ProtectedSpan): ProtectedSpan | undefined =>
   !a ? b : !b ? a : { from: minEnd(a.from, b.from)!, through: maxEnd(a.through, b.through)! };
 const foldCovers = (outer: Item, inner: Item) =>
-  Boolean(outer.fold && inner.fold && blockOrder(outer, inner) <= 0 && endOrder(foldEndOf(outer.fold), foldEndOf(inner.fold)) >= 0);
+  Boolean(outer.fold && inner.fold && blockOrder(outer, inner) <= 0 && blockOrder(foldEndOf(outer.fold), foldEndOf(inner.fold)) >= 0);
 const foldCoversSpan = (outer: Item, span?: ProtectedSpan) =>
-  !span || Boolean(outer.fold && endOrder(foldStartOf(outer), span.from) <= 0 && endOrder(foldEndOf(outer.fold), span.through) >= 0);
+  !span || Boolean(outer.fold && blockOrder(foldStartOf(outer), span.from) <= 0 && blockOrder(foldEndOf(outer.fold), span.through) >= 0);
 
 // Merge a batch into what we have, by id. A fold stands for a range of work: once any real step of that range
-// (within the same user segment before any subsequent real user boundary) is here, the fold goes.
+// (within the same user segment before any subsequent real user boundary) is here, the work fold goes.
+// A background fold stands for an entire round, including the opening input.
 // An item that comes out the same keeps its old object, and a batch that changes nothing returns `have` itself: a new
 // array re-renders the whole chat and re-runs every effect on its items, and in production one chat merged the same
 // items again eight to ten times a second, each time laying the page out (docs/lessons/web.md).
@@ -513,8 +498,8 @@ function mergeBatch(have: Item[], batch: Item[]): Item[] {
     if (old && oldFold && nextFold) {
       const oldSpan = unionSpan(foldSpanOf(old), old.protectedSpan)!;
       const newSpan = foldSpanOf(next);
-      const startCmp = endOrder(newSpan.from, oldSpan.from);
-      const endCmp = endOrder(newSpan.through, oldSpan.through);
+      const startCmp = blockOrder(newSpan.from, oldSpan.from);
+      const endCmp = blockOrder(newSpan.through, oldSpan.through);
       const uncovered = startCmp > 0 || endCmp < 0;
       const sameRange = startCmp === 0 && endCmp === 0;
       const keepSup = Boolean(oldFold.supervision_user && (sameRange || uncovered));
@@ -541,54 +526,46 @@ function mergeBatch(have: Item[], batch: Item[]): Item[] {
     }
     byId.set(it.id, next);
   }
-  const all = [...byId.values()];
-  const ordered = sortItems(all);
+  const ordered = [...byId.values()].sort(blockOrder);
   const folds = ordered.filter((i) => i.kind === "fold" && i.fold);
-  const users = folds.length ? realUserBoundaries(ordered) : [];
+  if (!folds.length) return ordered;
+  const users = realUserBoundaries(ordered);
   const boundaries = new Map(folds.map((fold) => [fold.id, nextUserBoundary(fold, users)]));
   const work = ordered.filter((i) => i.kind === "tool_use" || i.kind === "tool_result" || i.kind === "thinking" ||
     (i.kind === "text" && i.role === "assistant")); // text inside a fold's range is its narration; outside it is the answer
-  const nonFold = ordered.filter((i) => i.kind !== "fold");
-  const flagged = folds.filter((i) => i.fold?.supervision_user || foldHasOwnerAlert(i.fold) || legacyFoldMayHideOwnerAlert(i.fold) || foldHasUnrecoveredError(i.fold));
-  const kept = all.filter((f) => {
-    if (f.kind !== "fold" || !f.fold) return true;
-    const target = isBackgroundFoldItem(f) ? nonFold : work;
-    const [start, end] = foldRange(target, f, boundaries.get(f.id));
+  // The server names a background fold after its first input. A bare tail from
+  // live replay is not an expansion: without that input the closing sentence
+  // would become the answer to the previous question.
+  const closed = new Set(folds.filter((f) => isBackgroundFoldItem(f) &&
+    (!f.id.startsWith("fold:") || byId.get(f.id.slice("fold:".length))?.seq !== f.seq)));
+  const tails = coveredByFoldRanges(ordered, [...closed], boundaries);
+  const keep = (f: Item) => {
+    if (f.kind !== "fold" || !f.fold) return !tails?.has(f) || !canHideBackgroundReplay(f);
+    if (isBackgroundFoldItem(f)) return closed.has(f);
+    const [start, end] = foldRange(work, f, boundaries.get(f.id));
     return start === end;
-  });
+  };
   // An overlapping page may replace only part of a fold. Its authoritative promotion and full protected span
   // must survive that replacement, even if a later prefix- or suffix-shortened clean fold arrives.
-  if (!flagged.length) return sortItems(kept);
-  const promotedWork = new Set<Item>();
-  const alertWork = new Set<Item>();
-  const errWork = new Set<Item>();
-  const protectedSpanByItem = new Map<Item, ProtectedSpan>();
-  for (const fold of flagged) {
+  const promoted = new Map<Item, Item>();
+  for (const fold of folds) {
+    const alert = foldHasOwnerAlert(fold.fold) || legacyFoldMayHideOwnerAlert(fold.fold);
+    const error = foldHasUnrecoveredError(fold.fold);
+    if (!fold.fold?.supervision_user && !alert && !error) continue;
     const [start, end] = foldRange(work, fold, boundaries.get(fold.id));
-    if (start >= end) continue;
-    const isSup = Boolean(fold.fold?.supervision_user);
-    const isAlert = Boolean(foldHasOwnerAlert(fold.fold) || legacyFoldMayHideOwnerAlert(fold.fold));
-    const isErr = foldHasUnrecoveredError(fold.fold);
-    const spanMark = unionSpan(foldSpanOf(fold), fold.protectedSpan)!;
+    const span = unionSpan(foldSpanOf(fold), fold.protectedSpan);
     for (let idx = start; idx < end; idx++) {
       const item = work[idx];
-      if (isSup) promotedWork.add(item);
-      if (isAlert) alertWork.add(item);
-      if (isErr) errWork.add(item);
-      protectedSpanByItem.set(item, unionSpan(protectedSpanByItem.get(item), spanMark)!);
+      const next = promoted.get(item) ?? { ...item };
+      if (fold.fold?.supervision_user) next.supervisionUser = true;
+      if (alert) next.ownerAlertAttempt = true;
+      if (error) next.unrecoveredError = true;
+      next.protectedSpan = unionSpan(next.protectedSpan, span);
+      promoted.set(item, next);
     }
   }
-  return sortItems(kept.map((i) => {
-    const p = promotedWork.has(i), a = alertWork.has(i), e = errWork.has(i), spanMark = protectedSpanByItem.get(i);
-    if (!p && !a && !e) return i;
-    return {
-      ...i,
-      ...(p && { supervisionUser: true }),
-      ...(a && { ownerAlertAttempt: true }),
-      ...(e && { unrecoveredError: true }),
-      protectedSpan: unionSpan(i.protectedSpan, spanMark),
-    };
-  }));
+  if (!promoted.size) return ordered.filter(keep);
+  return ordered.map((item) => promoted.get(item) ?? item).filter(keep);
 }
 
 /** `have` without what a fold of this fresh page now stands for. Left in, a step kept from before the fold existed
@@ -602,25 +579,25 @@ export function withoutFolded(have: Item[], page: Item[]): Item[] {
   const replies = sortItems(have.filter(isAnswerText));
   const pageReplies = sortItems(page.filter(isAnswerText));
   const safeFolds = folds.filter((f) => {
-    const nextIndex = lowerItem(users, f);
+    const nextIndex = itemBound(users, f);
     const nextUser = users[nextIndex];
     if (!nextUser) return true;
     if (insideFold(nextUser, f)) return false;
     const prevUser = users[nextIndex - 1];
-    const last = replies[lowerItem(replies, nextUser) - 1];
+    const last = replies[itemBound(replies, nextUser) - 1];
     // Keep the first item when malformed input has equal ordering keys, matching the original forward scan.
-    const lastReply = last ? replies[lowerItem(replies, last)] : undefined;
+    const lastReply = last ? replies[itemBound(replies, last)] : undefined;
     if (lastReply && prevUser && blockOrder(lastReply, prevUser) <= 0) return true;
     if (!lastReply || !insideFold(lastReply, f)) return true;
-    const newer = pageReplies[upperItem(pageReplies, lastReply)];
+    const newer = pageReplies[itemBound(pageReplies, lastReply, "after")];
     return Boolean(newer && blockOrder(newer, nextUser) < 0);
   });
   if (!safeFolds.length) return have;
   const sortedHave = sortItems(have);
   const bgFolds = safeFolds.filter(isBackgroundFoldItem);
   const workFolds = safeFolds.filter((f) => !isBackgroundFoldItem(f));
-  const bgCovered = bgFolds.length ? coveredByFoldRanges(sortedHave, bgFolds.map((fold) => ({ fold }))) : undefined;
-  const workCovered = workFolds.length ? coveredByFoldRanges(sortedHave, workFolds.map((fold) => ({ fold }))) : undefined;
+  const bgCovered = coveredByFoldRanges(sortedHave, bgFolds);
+  const workCovered = coveredByFoldRanges(sortedHave, workFolds);
   return have.filter((i) => {
     if (bgCovered?.has(i)) return false;
     if (i.kind === "fold" && i.fold && !isBackgroundFoldItem(i)) {
@@ -1264,8 +1241,8 @@ function supervisionDisposition(
       if (strictDetach ? !strictInternalEscalate(result) : (!result || receiptOf(result)?.background !== true)) return "user";
       continue;
     }
-    if (!result || name !== "task_review" && name !== "supervision_finish") continue;
-    let receipt: { background?: boolean; visibility?: string } | undefined;
+    if (!result || name !== "task_review" && name !== "supervision_finish" && name !== "interaction_answer") continue;
+    let receipt: { background?: boolean; visibility?: string; noop?: boolean; downgraded?: boolean } | undefined;
     try { receipt = JSON.parse(stripToolResultTimestampHeaders(result.text ?? "")); } catch { /* Legacy receipts carry no flags. */ }
     if (name === "task_review") {
       // A server clip marks large arguments with zz_persona_clipped while leaving stored.complete/full_size empty
@@ -1278,7 +1255,7 @@ function supervisionDisposition(
       if ((verdict === "parked" || verdict === "rework" || strictDetach) && taskReviewEscalatedToOwner(result)) return "user";
     } else {
       if (receipt?.visibility === "user") return "user";
-      silent ||= receipt?.visibility === "silent";
+      if (receipt?.noop !== true && receipt?.downgraded !== true) silent ||= receipt?.visibility === "silent";
     }
   }
   return silent ? "silent" : undefined;
@@ -1333,7 +1310,7 @@ function lastSilentFinishSeq(ordered: readonly Item[], results: ReadonlyMap<stri
     const use = useByResultId.get(it.id);
     if (use) {
       const { bareName } = readPersonaToolCall(use);
-      if (bareName === "supervision_finish") {
+      if (bareName === "supervision_finish" || bareName === "interaction_answer") {
         try {
           const receipt = JSON.parse(stripToolResultTimestampHeaders(it.text ?? "")) as { visibility?: string; noop?: boolean; downgraded?: boolean };
           if (receipt?.noop === true || receipt?.downgraded === true) return -1;
@@ -1392,7 +1369,7 @@ function hasCompletedSilentFinishLine(line: ChatLine): boolean {
       if (step.kind !== "tool") continue;
       if (!step.result || step.result.is_error) return false;
       const { bareName } = readPersonaToolCall(step.use);
-      if (bareName === "supervision_finish") {
+      if (bareName === "supervision_finish" || bareName === "interaction_answer") {
         try {
           const receipt = JSON.parse(stripToolResultTimestampHeaders(step.result.text ?? "")) as { visibility?: string; noop?: boolean; downgraded?: boolean };
           if (receipt?.visibility === "user" || receipt?.noop === true || receipt?.downgraded === true) return false;
@@ -1689,6 +1666,13 @@ export interface ChatLinesOptions {
   /** Rounds the hub locked outside every background group (`timeline_entries`). An older hub and several reads have none,
    *  so a failure never depends on them (roundFailed). */
   roundLocks?: RoundLocks;
+  /** Authoritative movable timeline classes from the hub (`timeline_entries`). Used before local class heuristics
+   *  when `foldClasses` is supplied. */
+  roundClasses?: RoundClasses;
+  /** Adopted unified-timeline classes set to position="inside". When supplied, client-side round folding is limited
+   *  strictly to these classes (an empty set keeps every round on the timeline) and never falls back to legacy
+   *  supervision hiding for unselected classes. Undefined keeps the legacy background-fold rules. */
+  foldClasses?: ReadonlySet<string>;
   /** The model the conversation was last asked to run (Session.requested_model): which model its latest replies were
    *  picked to run on, for their footers (markReplyModels, #26534). */
   asked?: string;
@@ -1745,7 +1729,8 @@ function turnLines(t: Turn, live: boolean, results?: ReadonlyMap<string, Item>, 
         const { bareName, input } = readPersonaToolCall(step.use);
         // An in-flight silent supervision finish still owns the turn (no empty-response fallback yet). This is the
         // origin/main behavior for every turn.
-        if (!step.result) return bareName === "supervision_finish" && input?.visibility === "silent";
+        if (!step.result) return bareName === "supervision_finish" && input?.visibility === "silent" ||
+          bareName === "interaction_answer" && input?.finish_silent === true;
         // The successful silent review-tool completion exemption is limited to routed internal card-review turns so a
         // normal user question that only calls a review tool keeps its original No-response/Retry outcome. An explicit
         // no-op supervision_finish receipt records no disposition, so it must not take the exemption either.
@@ -1799,11 +1784,14 @@ function absorbedOwnerSegment(out: ChatLine[], strictDetach = false, unansweredO
 }
 
 function projectTurnDisplay(opts: ChatLinesOptions) {
-  const background = opts.background === true;
+  const hasTimelinePolicy = opts.foldClasses !== undefined;
+  const background = hasTimelinePolicy ? opts.foldClasses!.size > 0 : opts.background === true;
   const fullLog = opts.fullLog === true;
   // Full-caliber background folding (lib/main-chat-fold.ts, #7711): the main chat with the hub push-grading
-  // switch on folds every category that module names.
-  const mainFullFold = foldsMainChatBackground({ isMain: opts.main, foldBackground: background, pushGrading: opts.pushGrading });
+  // switch on folds every category that module names. An adopted timeline policy replaces the legacy switches.
+  const mainFullFold = hasTimelinePolicy
+    ? opts.main === true && background
+    : foldsMainChatBackground({ isMain: opts.main, foldBackground: background, pushGrading: opts.pushGrading });
   // Direction (leader) conversations fold routine automated rounds by default with the leader-focused
   // classification; there is no longer a legacy/focused/full mode switch.
   const directionFold = background && opts.main !== true;
@@ -1931,7 +1919,7 @@ export function projectChatLines(items: Item[], input: ChatLinesOptions) {
     const roundCut = round.lines.some((line) => line.kind === "apiError" || line.kind === "segment" && line.seg.cut);
     // An absorbed round's final reply is the owner's answer, and in non-detach full-fold a running live tail stays fail-visible until settled.
     // A formal reply is for the owner whoever started the round, so its end never takes the reply away (#38608).
-    const answersOwner = locked || (!detachMain && round.live && fullFold) || (round.absorbed && !round.live && roundAnswered) ||
+    let answersOwner = locked || (!detachMain && round.live && fullFold) || (round.absorbed && !round.live && roundAnswered) ||
       !detachMain && !round.live && hasVisibleFormalReply(round.ordered, roundResults, roundAmbiguous);
     const needsAttention = (attentionReply !== undefined && round.ordered.some((i) => i.id === attentionReply)) ||
       (detachMain && opts.latestReplyNeedsAttention === true && (round.latest === true || Boolean(tailItem && round.ordered.some((i) => i.id === tailItem.id))));
@@ -1965,15 +1953,26 @@ export function projectChatLines(items: Item[], input: ChatLinesOptions) {
         leaderFold ? { leaderFocused: true } : detachMain ? { strictDetach: true } : undefined,
       );
       if (fold) {
-        out.push({
-          kind: "supervision", id: round.lines[0].id, lines: round.lines, live: round.live, source: round.source,
-          foldCategory: fold, activity: true, ...(detachMain ? { detached: true as const } : {}), start: round.ordered.find((i) => i.ts)?.ts, until,
-        });
-        round = undefined;
-        return;
+        const effectiveClass = opts.foldClasses
+          ? (roundClass(round.ordered, opts.roundClasses) ?? backgroundRoundTimelineClass(
+            { items: round.ordered, source: round.source, results: roundResults },
+            fold,
+            leaderFold ? { leaderFocused: true } : undefined,
+          ))
+          : undefined;
+        if (!opts.foldClasses || (effectiveClass !== undefined && opts.foldClasses.has(effectiveClass))) {
+          const foldCategory = effectiveClass ? (CLASS_BACKGROUND_FOLD[effectiveClass] ?? fold) : fold;
+          out.push({
+            kind: "supervision", id: round.lines[0].id, lines: round.lines, live: round.live, source: round.source,
+            foldCategory, activity: true, ...(detachMain ? { detached: true as const } : {}), start: round.ordered.find((i) => i.ts)?.ts, until,
+          });
+          round = undefined;
+          return;
+        }
       }
     }
     if (detachMain) disposition = "user";
+    if (opts.foldClasses !== undefined) answersOwner = true;
     // The `foldRoutineRelayReplies` token is the stable identity of this visibility gate in the
     // Core UI host guard. The user-facing switch was retired into the default background fold in
     // #35466; ChatView no longer passes it, and the projector defaults it to the converged behavior.

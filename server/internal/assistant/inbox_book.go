@@ -53,15 +53,6 @@ const (
 // MailAddress is a mail's sender or recipient.
 type MailAddress = assistantwire.MailAddress
 
-// ownCopy is a copy of *p of its own; nil for nil.
-func ownCopy[T any](p *T) *T {
-	if p == nil {
-		return nil
-	}
-	c := *p
-	return &c
-}
-
 // inboxBook is the Inbox's items with what the flows around them keep. The items, their lock, the saves and the user's
 // rules are the ledger's; what is declared here is guarded as each field says ("under mu" is the ledger's hold), and
 // leaves with the flow that uses it (#43790).
@@ -116,13 +107,7 @@ type inboxBook struct {
 	// Deterministic PR/Issue to-do auto-forwarding state (inbox_forward.go).
 	forwarding         sync.Mutex
 	forwardAgain       atomic.Bool
-	forwardStoreMu     sync.Mutex // serializes ledger DB load and save (lock order: forwardStoreMu -> forwardMu)
-	forwardMu          sync.Mutex
-	forwardLoaded      bool
-	forwardGen         uint64
-	forwardLedger      map[string]inboxTodoForwardRecord
-	forwardPending     map[string]inboxTodoForwardRecord
-	forwardInFlight    map[string]bool
+	forwards           inboxlink.ForwardLedger
 	taskTerm           taskapp.TerminalQueue
 	debounceWake       inboxautoagent.WakeAlarm         // single coalesced timer waking handInbox when chat debounce elapses
 	autoStartWake      inboxautoagent.WakeAlarm         // single coalesced timer waking checkInboxAutoAgents for sub-minute delays

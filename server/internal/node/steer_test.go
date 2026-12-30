@@ -9,6 +9,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
+	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -260,7 +261,7 @@ func TestSteerClaudeAgent(t *testing.T) {
 	}
 	t.Run("outside", func(t *testing.T) {
 		env := newOwnerTmuxTestNode(t, "busy", empty, empty, false, false)
-		if !env.n.canSteerClaude(sidA) {
+		if !canSteerClaude(env.n, sidA) {
 			t.Fatal("expected an open turn with a reply before the screen check")
 		}
 		env.pane.unconfirmed = "new unanswered prompt" // arrives while checking the screen
@@ -303,7 +304,7 @@ func TestSteerAssistantCodex(t *testing.T) {
 			f.mu.Unlock()
 			ctx, queued := withSendQueued(t.Context())
 			if choice, ok := tc.choice.(bool); ok {
-				ctx = withRuntimeInterject(ctx, choice)
+				ctx = sessionassistant.WithInterject(ctx, choice)
 			}
 			err := n.deliverCodex(ctx, c, "", "next", nil)
 			if (err != nil) != tc.rejected || (tc.rejected && !maybeDelivered(err)) {

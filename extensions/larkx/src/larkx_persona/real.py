@@ -17,6 +17,7 @@ import time
 import urllib.parse
 import urllib.request
 import zlib
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 from .emoji import text as _emoji_text
@@ -37,13 +38,94 @@ EMOJI_LABEL_MOST = 80
 QUICK_REACTIONS_MOST = 12
 EMOJI_KEY = re.compile(r"[a-zA-Z0-9_+-]{1,64}")
 
-# Feishu reports a message's typing status in the reaction list under this pseudo type; it is not an emoji reaction.
-TYPING_REACTION = "Typing"
+# The long connection's frames that say who reacted to what: reactions.PushReactions (a message's reactions as they are
+# now) and reactions.PushReactionStatus (one user's reaction put on or taken off).
+PUSH_REACTIONS = 27
+PUSH_REACTION_STATUS = 137
 
 
 def owner_reaction_keys(types):
-    """The signed-in user's own reaction keys, without Feishu's Typing pseudo-reaction."""
-    return [str(t) for t in types or [] if t and str(t) != TYPING_REACTION]
+    """The signed-in user's own reaction keys."""
+    return [str(t) for t in types or [] if t]
+
+
+def reaction_seconds(value):
+    """A reaction's time in seconds, whatever unit the field carries (nanoUpdateTime and the misspelt udpateTimes differ);
+    0 when there is none, or something that is not a whole number."""
+    if isinstance(value, str) and re.fullmatch(r"[0-9]{1,20}", value):
+        value = int(value)
+    if type(value) is not int or value <= 0:
+        return 0.0
+    for floor, unit in ((10 ** 17, 1e9), (10 ** 14, 1e6), (10 ** 11, 1e3)):
+        if value >= floor:
+            return value / unit
+    return float(value)
+
+
+def _wire_id(value):
+    """An id exactly as Feishu writes it, a non-empty string that is not "0"; "" for anything else. Nothing is converted:
+    a number or a flag that would read like the user's id is not the user."""
+    return value if isinstance(value, str) and value and value != "0" and value == value.strip() else ""
+
+
+def _wire_items(value):
+    """The entries of a repeated field, pushed (protobuf) or pulled (a list); none when it is something else."""
+    return list(value) if isinstance(value, Sequence) and not isinstance(value, (str, bytes)) else []
+
+
+def _wire_users(value):
+    """The users of a reaction; none at all when one of them is not an id, since the list then cannot be trusted."""
+    users = _wire_items(value)
+    return set(users) if all(_wire_id(u) for u in users) else set()
+
+
+def _reaction_event(message, key, at, user):
+    message = _wire_id(message)
+    if not message or not isinstance(key, str) or not EMOJI_KEY.fullmatch(key):
+        return None
+    return {"message": message, "key": key, "at": reaction_seconds(at), "user": user}
+
+
+def _own_time(times, me):
+    """User me's entry in a per-user time map, a protobuf map (pushed) or a dict (pulled). Never somebody else's."""
+    return times[me] if isinstance(times, Mapping) and me in times else 0
+
+
+def own_reaction_events(message_reactions, me):
+    """The reactions user me has on now in MessageReaction items, as {message, key, at, user}. Everybody else's are left out
+    here already; at is 0 when Feishu did not say when this user reacted."""
+    out, me = [], _wire_id(me)
+    for item in _wire_items(message_reactions) if me else ():
+        for reaction in _wire_items(_proto_value(item, "reactions", None)):
+            if not any(me in _wire_users(_proto_value(reaction, field, None)) for field in ("userIds", "chatterIds")):
+                continue
+            at = (_own_time(_proto_value(reaction, "nanoUpdateTimes", None), me)
+                  or _own_time(_proto_value(reaction, "udpateTimes", None), me))
+            event = _reaction_event(_proto_value(item, "messageId", ""), _proto_value(reaction, "type", ""), at, me)
+            if event:
+                out.append(event)
+    return out
+
+
+def own_reaction_status_events(push, me):
+    """The reactions a PushReactionStatus says user me just put on, without those the same push takes off again."""
+    statuses = _wire_items(_proto_value(push, "userReactionStatus", None))
+    with_users = _proto_value(push, "reactionStatusWithUsers", None)
+    if with_users is not None:
+        statuses.append(_proto_value(with_users, "reactionStatus", None))
+    out, me = {}, _wire_id(me)
+    for status in statuses:
+        if status is None or not me or _proto_value(status, "userId", "") != me:
+            continue
+        event = _reaction_event(_proto_value(status, "messageId", ""), _proto_value(status, "reactionType", ""),
+                                _proto_value(status, "nanoUpdateTime", 0), me)
+        if event is None:
+            continue
+        if _proto_value(status, "isCancelled", False) is False:
+            out[(event["message"], event["key"])] = event
+        else:
+            out.pop((event["message"], event["key"]), None)
+    return list(out.values())
 
 
 class Expired(Exception):
@@ -1353,18 +1435,22 @@ def normalize(msg, extract_key):
     }
     if chat_type not in (1, 2, 3):
         out["chat_kind_unknown"] = True
+    if not at:
+        out["at_missing"] = True  # at is this computer's clock then, for sorting; it proves nothing about the message
     edit = (_positive_int(msg.get("edit_version")), _positive_int(msg.get("edit_time")))
     if any(edit):
         out["edit_mark"] = "%d:%d" % edit
     return out
 
 
-def own_chat_ok(info, me):
-    """Whether a chat's info (chats.PullChatsByIdsRequest) proves a direct chat with nobody but the user me in it. Pure,
-    for the tests. It fails closed: only positive evidence counts, a direct chat whose memberCount is exactly 1 and
-    whose ownerId is me (as the user's chat with themself reports both); a missing or unreadable count or owner is no
-    evidence, and so is a userCount over 1."""
+def own_chat_ok(info, me, chat):
+    """Whether a chat's info (chats.PullChatsByIdsRequest) proves that chat is a direct chat with nobody but the user me
+    in it. Pure, for the tests. It fails closed: only positive evidence counts, about this very chat id, a direct chat
+    whose memberCount is exactly 1 and whose ownerId is me (as the user's chat with themself reports both); a missing or
+    unreadable id, count or owner is no evidence, and so is a userCount over 1."""
     if not isinstance(info, dict) or info.get("type") not in (1, "P2P") or not me:
+        return False
+    if not _wire_id(chat) or _wire_id(info.get("id")) != chat:
         return False
 
     def count(name):
@@ -1691,6 +1777,37 @@ def _i18n_text(value):
     return ""
 
 
+def _install_deps(requirements, building):
+    """Return only a fixed diagnostic on failure. Both pip output and process exceptions can contain private URLs."""
+    timeout = "[PIP_TIMEOUT] pip 安装依赖超时，请检查 PyPI 连接和代理设置后重试。"
+    # PyPI itself, whatever index the machine's pip config names: the manifest's network list has only PyPI's hosts,
+    # and in the hub's sandbox (or behind its egress proxy) a mirror is refused. Every file is checked against the
+    # hashes in requirements.txt, the dependencies' dependencies too.
+    try:
+        done = subprocess.run([sys.executable, "-m", "pip", "install", "--quiet", "--disable-pip-version-check", "--no-input",
+                               "--index-url", PYPI_INDEX, "--require-hashes", "--target", building, "-r", requirements],
+                              stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=PIP_SECONDS)
+    except (subprocess.TimeoutExpired, TimeoutError):
+        return timeout
+    except (OSError, subprocess.SubprocessError):
+        return "[PIP_START] 无法启动 pip，请检查 Python 的执行权限和 pip 是否已安装后重试。"
+    if done.returncode == 0:
+        return None
+
+    stderr = (done.stderr or b"").lower()
+    if re.search(rb"no module named ['\"]?pip\b", stderr):
+        return "[PIP_MISSING] 当前 Python 缺少 pip，请用 ensurepip 或系统包管理器为该解释器安装 pip 后重试。"
+    if any(word in stderr for word in (b"do not match the hashes", b"hash mismatch", b"hashmismatch",
+                                       b"hash verification failed", b"require-hashes mode")):
+        return "[PIP_HASH] 依赖哈希校验失败，请核对扩展包和下载来源，清理 pip 缓存后重试。"
+    if b"timed out" in stderr or b"timeout" in stderr:
+        return timeout
+    if any(word in stderr for word in (b"proxy", b"connection", b"network", b"could not fetch url", b"ssl",
+                                       b"certificate verify failed", b"name resolution", b"getaddrinfo", b"name or service not known")):
+        return "[PIP_NETWORK] pip 无法访问 PyPI，请检查网络、代理和证书设置后重试。"
+    return "[PIP_INSTALL] pip 安装依赖失败，请检查 pip 版本、Python 兼容性和数据目录写权限后重试。"
+
+
 class RealBackend:
     Expired = Expired
 
@@ -1747,25 +1864,25 @@ class RealBackend:
 
     def _deps(self):
         requirements = os.path.join(self._root, "requirements.txt")
-        with open(requirements, "rb") as f:
-            digest = hashlib.sha256(f.read()).hexdigest()[:12]
-        deps = os.path.join(self._data_dir, "deps-py%d%d-%s" % (sys.version_info[0], sys.version_info[1], digest))
-        if os.path.isdir(deps):
-            return deps
-        building = deps + ".new"
-        shutil.rmtree(building, ignore_errors=True)
-        # PyPI itself, whatever index the machine's pip config names: the manifest's network list has only PyPI's hosts,
-        # and in the hub's sandbox (or behind its egress proxy) a mirror is refused. Every file is checked against the
-        # hashes in requirements.txt, the dependencies' dependencies too.
-        done = subprocess.run([sys.executable, "-m", "pip", "install", "--quiet", "--disable-pip-version-check", "--no-input",
-                               "--index-url", PYPI_INDEX, "--require-hashes", "--target", building, "-r", requirements],
-                              stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=PIP_SECONDS)
-        if done.returncode != 0:
-            tail = done.stderr.decode(errors="replace").strip().splitlines()[-1:]
-            raise RuntimeError("pip 没装上依赖：" + (tail[0][:160] if tail else "没有输出"))
-        os.rename(building, deps)
-        drop_others(self._data_dir, "deps-", deps)
-        return deps
+        try:
+            with open(requirements, "rb") as f:
+                digest = hashlib.sha256(f.read()).hexdigest()[:12]
+            deps = os.path.join(self._data_dir, "deps-py%d%d-%s" % (sys.version_info[0], sys.version_info[1], digest))
+            if os.path.isdir(deps):
+                return deps
+            building = deps + ".new"
+            if os.path.exists(building):
+                shutil.rmtree(building)
+            error = _install_deps(requirements, building)
+            if not error:
+                os.rename(building, deps)
+                drop_others(self._data_dir, "deps-", deps)
+                return deps
+            shutil.rmtree(building, ignore_errors=True)
+        except OSError:
+            error = "[DEPS_IO] 无法读写依赖文件，请检查扩展包完整性、数据目录权限和磁盘空间后重试。"
+        # Raise outside the handler so the original exception (including local paths) is not chained.
+        raise RuntimeError(error)
 
     def _hub_auth(self, saved):
         backend = self
@@ -1881,9 +1998,14 @@ class RealBackend:
         self._save = None
         self._clear_emoji_caches()
 
-    def listen(self, on_message, on_link, stop):
-        """Holds the long connection until stop, reconnecting with a growing wait."""
+    def listen(self, on_message, on_link, stop, on_reaction=None):
+        """Holds the long connection until stop, reconnecting with a growing wait. on_reaction, when given, gets each
+        reaction of the signed-in user the connection pushes; without it reaction frames are skipped undecoded."""
         wait = 1
+        reacted = None
+        if on_reaction is not None:
+            async def reacted(event):
+                await asyncio.to_thread(on_reaction, event)
 
         async def received(message):
             await asyncio.to_thread(on_message, message)
@@ -1894,7 +2016,7 @@ class RealBackend:
                 return
             try:
                 on_link("up")
-                self._run(client, received, stop)
+                self._run(client, received, stop, reacted)
             except self._lark.AuthExpired:
                 on_link("expired")
                 return
@@ -1906,9 +2028,9 @@ class RealBackend:
             stop.wait(wait)
             wait = min(wait * 2, BACKOFF_MOST)
 
-    def _run(self, client, received, stop):
+    def _run(self, client, received, stop, reacted=None):
         async def until_stopped():
-            task = asyncio.ensure_future(self._receive_ws(client, received, stop))
+            task = asyncio.ensure_future(self._receive_ws(client, received, stop, reacted))
             try:
                 while not task.done():
                     if stop.is_set():
@@ -1931,7 +2053,7 @@ class RealBackend:
 
         asyncio.run(until_stopped())
 
-    async def _receive_ws(self, client, received, stop):
+    async def _receive_ws(self, client, received, stop, reacted=None):
         import websockets
         from larkx.proto import lark_all_pb2 as L
         from larkx.proto import proto_pb2 as P
@@ -1939,7 +2061,7 @@ class RealBackend:
         url = client.build_ws_url()
         async with websockets.connect(url) as ws:
             heartbeat = asyncio.create_task(client.heartbeat_loop(ws))
-            receive = asyncio.create_task(self._receive_frames(ws, client, received, P, L, stop))
+            receive = asyncio.create_task(self._receive_frames(ws, client, received, P, L, stop, reacted))
             try:
                 done, _ = await asyncio.wait({receive, heartbeat}, return_when=asyncio.FIRST_COMPLETED)
                 error = None
@@ -1965,11 +2087,11 @@ class RealBackend:
                     except Exception:
                         pass
 
-    async def _receive_frames(self, ws, client, received, P, L, stop):
+    async def _receive_frames(self, ws, client, received, P, L, stop, reacted=None):
         async for raw in ws:
             if stop.is_set():
                 return
-            await self._handle_ws_raw(raw, ws, client, received, P, L)
+            await self._handle_ws_raw(raw, ws, client, received, P, L, reacted)
 
     def _auth_expired(self, error):
         cls = getattr(self._lark, "AuthExpired", None)
@@ -1996,7 +2118,7 @@ class RealBackend:
             counts = self._ws_warning_counts
             counts[key] = counts.get(key, 0) + 1
 
-    async def _handle_ws_raw(self, raw, ws, client, received, P, L):
+    async def _handle_ws_raw(self, raw, ws, client, received, P, L, reacted=None):
         try:
             frame = P.Frame()
             frame.ParseFromString(raw)
@@ -2043,13 +2165,15 @@ class RealBackend:
             if cmd == 6:
                 await self._handle_push_messages(payload, client, received, L)
             elif cmd == 6000:
-                await self._handle_push_sid(payload, client, received, L)
+                await self._handle_push_sid(payload, client, received, L, reacted)
             elif cmd == 134:
                 await self._handle_batch_copy(payload, client, received, L)
+            elif reacted is not None and cmd in (PUSH_REACTIONS, PUSH_REACTION_STATUS):
+                await self._handle_push_reactions(cmd, payload, L, reacted)
         except Exception as error:
             if self._auth_expired(error):
                 raise
-            stage = {6: "push_messages", 6000: "push_sid", 134: "batch_copy"}[cmd]
+            stage = {6: "push_messages", 6000: "push_sid", 134: "batch_copy"}.get(cmd, "push_reactions")
             self._warn_ws(stage, error)
 
     async def _emit_live(self, norm, received):
@@ -2081,7 +2205,21 @@ class RealBackend:
                     raise
                 self._warn_ws("message", error)
 
-    async def _handle_push_sid(self, payload, client, received, L):
+    async def _handle_push_reactions(self, cmd, payload, L, reacted):
+        """Hands on the signed-in user's own reactions of one push. Other people's never leave this function."""
+        me = getattr(self._auth, "user_id", "")
+        if cmd == PUSH_REACTIONS:
+            push = L.reactions.PushReactions()
+            push.ParseFromString(payload)
+            events = own_reaction_events(push.messageReactions, me)
+        else:
+            push = L.reactions.PushReactionStatus()
+            push.ParseFromString(payload)
+            events = own_reaction_status_events(push, me)
+        for event in events:
+            await self._emit_live(event, reacted)
+
+    async def _handle_push_sid(self, payload, client, received, L, reacted=None):
         inner = L.improto.Packet()
         inner.ParseFromString(payload)
         sids = _unique_ids([getattr(inner, "sid", "")] + list(getattr(inner, "compactedSids", []) or []))
@@ -2106,10 +2244,12 @@ class RealBackend:
                 ordered.append(packet)
         for packet in ordered:
             try:
-                if int(_proto_value(packet, "cmd", 0) or 0) != 6:
-                    continue
+                cmd = int(_proto_value(packet, "cmd", 0) or 0)
                 body = _proto_value(packet, "payload", b"") or b""
-                await self._handle_push_messages(body, client, received, L)
+                if cmd == 6:
+                    await self._handle_push_messages(body, client, received, L)
+                elif reacted is not None and cmd in (PUSH_REACTIONS, PUSH_REACTION_STATUS):
+                    await self._handle_push_reactions(cmd, body, L, reacted)
             except Exception as error:
                 if self._auth_expired(error):
                     raise
@@ -2395,42 +2535,68 @@ class RealBackend:
         """Takes the user's reaction key off a message (DELETE_REACTION)."""
         self._reaction(26, "DeleteReactionRequest", msg_id, key)
 
+    def _me_wire_id(self):
+        raw = getattr(self._auth, "user_id", None)
+        if type(raw) is int:
+            raw = str(raw)
+        return _wire_id(raw)
+
     def reaction_counts(self, msg_ids, mine=None):
         """Only request membership when the caller wants the signed-in user's own keys."""
-        me = str(self._auth.user_id) if mine is not None else None
+        me = self._me_wire_id() if mine is not None else ""
         ids = set(msg_ids)
         resp = self._client.api("reactions.PullReactionsRequest", {"messageIds": list(msg_ids), "fetchUsers": mine is not None})
         out = {}
         for item in (resp or {}).get("messageReactions") or []:
-            mid = str(item.get("messageId") or "")
+            if not isinstance(item, Mapping):
+                continue
+            mid = _wire_id(item.get("messageId"))
             if mid not in ids:
                 continue
-            for reaction in item.get("reactions") or []:
-                key = str(reaction.get("type") or "")
+            for reaction in _wire_items(item.get("reactions")):
+                if not isinstance(reaction, Mapping):
+                    continue
+                key = reaction.get("type")
                 count = reaction.get("count")
-                if (key != TYPING_REACTION and re.fullmatch(r"[a-zA-Z0-9_+-]{1,64}", key)
+                if (isinstance(key, str) and EMOJI_KEY.fullmatch(key)
                         and type(count) is int and count > 0):
                     out.setdefault(mid, {})[key] = count
-                    if me and me in (str(uid) for uid in reaction.get("userIds") or []):
+                    if me and me in _wire_users(reaction.get("userIds")):
                         mine.setdefault(mid, []).append(key)
         return out
 
     def owner_reactions(self, msg_ids):
         """The user's own reactions on messages (PULL_REACTIONS): {message id: [reaction types]}, every asked id present.
         Only reactions the user has on now count: Feishu lists a reaction's current users, a cancelled one is gone."""
-        me = str(self._auth.user_id)
+        me = self._me_wire_id()
         out = {str(i): [] for i in msg_ids}
+        if not me:
+            return out
         resp = self._client.api("reactions.PullReactionsRequest", {"messageIds": list(out), "fetchUsers": True})
         for item in (resp or {}).get("messageReactions") or []:
-            msg_id = str(item.get("messageId") or "")
+            if not isinstance(item, Mapping):
+                continue
+            msg_id = _wire_id(item.get("messageId"))
             if msg_id not in out:
                 continue
-            for r in item.get("reactions") or []:
-                kind = str(r.get("type") or "")
-                if (kind and kind != TYPING_REACTION and me in [str(u) for u in r.get("userIds") or []]
+            for r in _wire_items(item.get("reactions")):
+                if not isinstance(r, Mapping):
+                    continue
+                kind = r.get("type")
+                if (isinstance(kind, str) and EMOJI_KEY.fullmatch(kind)
+                        and me in _wire_users(r.get("userIds"))
                         and kind not in out[msg_id]):
                     out[msg_id].append(kind)
         return out
+
+    def own_reaction_times(self, msg_ids):
+        """The user's own reactions on messages with when each was put on ([{message, key, at, user}], PULL_REACTIONS)."""
+        ids = [str(i) for i in msg_ids]
+        if not ids:
+            return []
+        resp = self._api_call("reactions.PullReactionsRequest", {"messageIds": ids, "fetchUsers": True})
+        found = resp.get("messageReactions") if isinstance(resp, dict) else None
+        return [e for e in own_reaction_events(found, getattr(self._auth, "user_id", "")) if e["message"] in ids]
 
     def _reaction(self, cmd, request, msg_id, key):
         from larkx.proto import builders
@@ -2560,7 +2726,7 @@ class RealBackend:
         refused, a group or a chat with somebody in it: a push may carry what only the user should read."""
         me = str(self._auth.user_id)
         chat = self.create_chat(me)
-        return chat if own_chat_ok(self._client.get_chat_info(chat), me) else None
+        return chat if own_chat_ok(self._client.get_chat_info(chat), me, chat) else None
 
     def search(self, query):
         return self._client.search(query)
@@ -3098,6 +3264,18 @@ class RealBackend:
             out.append(self._decode_raw_message(v, chat, thread_chat))
         return out
 
+    def message_by_id(self, msg_id):
+        """One message whose chat is not known yet, decoded the way history decodes it, or None. A reaction names only
+        the message."""
+        msg_id = str(msg_id or "").strip()
+        if msg_id in ("", "0"):
+            return None
+        for v in _pulled_messages(self._api_call("messages.PullMessagesByIdsRequest", {"messageIds": [msg_id]})):
+            chat = str(v.get("chatId") or v.get("channelId") or "") if isinstance(v, dict) else ""
+            if chat and str(v.get("id") or "") == msg_id:
+                return self._decode_raw_message(v, chat, self._client.is_thread_chat(chat))
+        return None
+
     def pins(self, chat, limit=20):
         """A chat's pinned messages, newest first (pin.PullChatPinsRequest), with sender names and decoded text."""
         chat_id = _pin_id(chat, "chat_id")
@@ -3248,7 +3426,13 @@ class RealBackend:
         return True
 
     def chat_info(self, chat):
-        return _chat_info(self._client.get_chat_info(chat))
+        """One chat's metadata. id is the chat the answer is about, for a caller that must not take another one's."""
+        info = self._client.get_chat_info(chat)
+        out = _chat_info(info)
+        chat_id = _wire_id(_proto_value(info, "id", ""))
+        if chat_id:
+            out["id"] = chat_id
+        return out
 
     def outbound_chat(self, chat):
         """Read-only destination proof from the signed-in account, never inferred from cached messages."""
@@ -4022,13 +4206,8 @@ def _parsed(cls, content, what):
         raise UploadError("%s失败：飞书的回应看不懂" % what) from e
 
 
-def _remind_state(value):
-    if type(value) is not bool:
-        return None
-    return "normal" if value else "muted"
-
-
 def _chat_info(info):
+    from .feed import has_unread_counters, unread_count
     if not isinstance(info, dict):
         info = {}
     out = {
@@ -4047,6 +4226,8 @@ def _chat_info(info):
     members = _member_count(info)
     if members:
         out["members"] = members
+    if has_unread_counters(info):
+        out["unread"] = unread_count(info)
     return out
 
 
@@ -4060,19 +4241,9 @@ def _member_count(info):
 
 
 def mute_state(info):
-    """The verified whole-chat reminder state; isMuteAtAll is a different setting and is never used here."""
-    if not isinstance(info, dict):
-        return "unknown"
-    states = []
-    settings = info.get("userSetting")
-    if isinstance(settings, dict):
-        state = _remind_state(settings.get("isRemind"))
-        if state is not None:
-            states.append(state)
-    state = _remind_state(info.get("isRemind"))
-    if state is not None:
-        states.append(state)
-    return states[0] if states and len(set(states)) == 1 else "unknown"
+    """The verified whole-chat reminder state; isMuteAtAll, botAutoMutes and noticeType are different settings and are never used here."""
+    from .feed import mute_of
+    return mute_of(info)
 
 
 def _validate_mentions(mentions):

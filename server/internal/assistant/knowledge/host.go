@@ -16,7 +16,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/kernel/seam"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/extmgr"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/knowledgeuihost"
@@ -78,8 +77,8 @@ type Host interface {
 	RecordingTextDaysNow() int
 	RecordingWait(d time.Duration)
 	TranscriptionReadyCached() bool
-	// TaskLessonRoutes serves the task lessons' routes over the knowledge base (task_lessons.go).
-	TaskLessonRoutes(engine func(http.ResponseWriter, *http.Request) *kb.Engine)
+	// TaskLessonSources returns the lesson switch and, for the given source to-do ids, their titles while present.
+	TaskLessonSources(ctx context.Context, todoIDs []string) (enabled bool, titles map[string]string)
 
 	// HistoryNotice pushes the knowledge history import's notice to the owner, counted as the import's card
 	// (knowledge_ui.go; the root's card_layers.go).
@@ -135,8 +134,8 @@ type Component struct {
 	extReads       kbExtReadCache
 	outage         kbOutage
 	controls       knowledgeuihost.Controls
-	runner         knowledgeuihost.Runner
-	historyHost    func(context.Context) (context.Context, context.CancelFunc, extmgr.Installation, bool)
+	dispatch       knowledgeuihost.Dispatch
+	historyHost    func(context.Context) (context.Context, context.CancelFunc, knowledgeuihost.Installation, error)
 	memoryRetainer MemoryRetainer
 	workspaces     WorkspaceProvider
 

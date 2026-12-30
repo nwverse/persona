@@ -2,7 +2,6 @@ package node
 
 import (
 	"context"
-	"encoding/json"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec"
@@ -50,6 +49,10 @@ func (n *Node) assistantQueueProc(id string) (*nodeassistant.Process, error) {
 // ones are written again in the new order. A message taken in meanwhile can't be cancelled: it is not written again,
 // and when it was one to take out the answer is a refusal (it went to Persona).
 func (n *Node) assistantEditQueue(ctx context.Context, id string, keep []int, expected []string) (proto.QueueEdit, error) {
+	return n.assistantEditQueueRevision(ctx, id, keep, expected, "")
+}
+
+func (n *Node) assistantEditQueueRevision(ctx context.Context, id string, keep []int, expected []string, revision string) (proto.QueueEdit, error) {
 	defer n.execution().Writes().Take(id)() // not while a message is on its way in
 	// Nor while the process is taken or let go (assistantLife: a round's process retiring, assistant_round.go
 	// roundSettled): the messages cancelled would be written into a process let go (Process.EditQueue).
@@ -59,9 +62,12 @@ func (n *Node) assistantEditQueue(ctx context.Context, id string, keep []int, ex
 		return proto.QueueEdit{}, err
 	}
 	if p.StartedWith().Agent == "codex" {
-		return n.assistantCodexEditQueue(ctx, p, keep, expected)
+		return n.assistantCodexEditQueue(ctx, p, keep, expected, revision)
 	}
-	answer, edited, err := p.EditQueue(ctx, keep, expected)
+	answer, edited, err := p.EditQueue(ctx, keep, expected, tuisubmit.QueuePath(n.tuiInputPath(id)))
+	if err != nil {
+		n.scheduleTUIInputReports(id) // Even the first cancellation can leave an uncertain outcome.
+	}
 	if edited {
 		n.notifySessions()
 	}
@@ -120,50 +126,38 @@ func (n *Node) assistantCancelSupervision(ctx context.Context, id string) (int, 
 // assistantSendNow gives claude what waits in its queue now (#4342), with Claude Code's own send-now: an interrupt with
 // send_now, which ends nothing outside the turn and cancels nothing queued.
 func (n *Node) assistantSendNow(ctx context.Context, id string) error {
+	_, err := n.assistantSendNowResult(ctx, id)
+	return err
+}
+
+func (n *Node) assistantSendNowRPC(ctx context.Context, id string) error {
+	sent, err := n.assistantSendNowResult(ctx, id)
+	if err == nil && !sent {
+		return refusal("queue_reconciled", "Only the previous delivery was checked. No new message was sent.", nil)
+	}
+	return err
+}
+
+func (n *Node) assistantSendNowResult(ctx context.Context, id string) (bool, error) {
 	defer n.execution().Writes().Take(id)()
 	p, err := n.assistantQueueProc(id)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if p.StartedWith().Agent == "codex" {
 		return n.assistantCodexSendNow(ctx, p)
 	}
-	if len(p.Queued()) == 0 {
-		return refusal("nothing_queued", "nothing is queued for the conversation any more", nil)
-	}
-	raw, err := p.ControlAnswer(ctx, map[string]any{"subtype": "interrupt", "send_now": true})
-	if err != nil {
-		return err
-	}
-	var a struct {
-		SendNow string `json:"send_now"`
-	}
-	_ = json.Unmarshal(raw, &a)
-	if a.SendNow == "nothing_waiting" {
-		return refusal("nothing_queued", "nothing is queued for the conversation any more", nil)
-	}
-	return nil
+	return p.SendWaitingNow(ctx)
 }
 
 // writeUrgentInput writes an urgent message ahead of any normal queued inputs on a busy headless
 // Claude process while preserving all cancelled normal inputs in their original order behind it.
 // Caller must already hold n.execution().Writes().Take(id).
 func (n *Node) writeUrgentInput(ctx context.Context, p *nodeassistant.Process, in agentexec.ProcessInput) error {
-	requeued, err := p.WriteUrgent(ctx, in)
+	requeued, err := p.WriteUrgent(ctx, in, tuisubmit.QueuePath(n.tuiInputPath(p.ID())))
 	if requeued {
 		n.notifySessions()
+		n.scheduleTUIInputReports(p.ID()) // what the move may have lost
 	}
-	return err
-}
-
-// interruptSendNowBestEffort asks Claude Code's control channel to deliver waiting urgent input
-// immediately without marking StopUser; errors are logged because the input is already written.
-func (n *Node) interruptSendNowBestEffort(p *nodeassistant.Process) {
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		if _, err := p.ControlAnswer(ctx, map[string]any{"subtype": "interrupt", "send_now": true}); err != nil {
-			n.logf("assistant %s: urgent send_now interrupt: %v", short(p.ID()), err)
-		}
-	}()
+	return nodeassistant.UrgentRefused(err)
 }

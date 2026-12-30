@@ -9,7 +9,6 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/testkit"
 	"github.com/nwverse/persona/server/internal/testkit/fakeexe"
-	"github.com/nwverse/persona/server/internal/transcript"
 	"io"
 	"log"
 	"os"
@@ -228,7 +227,7 @@ func controlTranscript(t *testing.T, f *cliFixture, id string) {
 		t.Fatal(err)
 	}
 	f.n.mu.Lock()
-	f.n.paths[id] = path
+	f.n.localTranscripts.Paths().SetNow(id, path)
 	f.n.mu.Unlock()
 }
 
@@ -417,7 +416,7 @@ func (f *cliFixture) idle(t *testing.T, id string) {
 // turnOver: conversation id has a registered process that is not busy, and no recovery holds its turn.
 func (f *cliFixture) turnOver(id string) bool {
 	f.n.mu.Lock()
-	p, recovering := f.n.processes.Session(id), f.n.recoveryReg().Lookup(id) != nil
+	p, recovering := f.n.processes.Session(id), f.n.recoveries().Of(id) != nil
 	f.n.mu.Unlock()
 	if p == nil || recovering {
 		return false
@@ -611,8 +610,8 @@ func feedAssistant(n *Node, p *nodeassistant.Process, lines ...string) {
 	n.readAssistant(p, strings.NewReader(strings.Join(lines, "\n")+"\n"))
 }
 
-func compactsNow(p *nodeassistant.Process) bool { asked, _, _ := p.TurnAsked(); return asked.Compacts }
-func chainNow(p *nodeassistant.Process) any     { _, _, chain := p.TurnAsked(); return chain }
+func compactsNow(p *nodeassistant.Process) bool                 { asked, _, _ := p.TurnAsked(); return asked.Compacts }
+func chainNow(p *nodeassistant.Process) *nodeassistant.Recovery { _, _, r := p.TurnAsked(); return r }
 
 // beginsIdleCompaction has p compact as the sweep has it before letting it go.
 func beginsIdleCompaction(t *testing.T, p *nodeassistant.Process) {
@@ -739,7 +738,7 @@ func writeRefusalTranscript(t *testing.T, n *Node, id string, lines ...string) s
 	if err := os.WriteFile(path, []byte(strings.Join(lines, "\n")+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	n.paths[id] = path
+	n.localTranscripts.Paths().SetNow(id, path)
 	return path
 }
 
@@ -823,8 +822,7 @@ const testToneCard = "<tone-card name=\"Short\">\nKey points first, no greetings
 
 func assistantNode(t *testing.T) *Node {
 	t.Helper()
-	return &Node{home: t.TempDir(), paths: map[string]string{}, files: map[string]*transcript.File{},
-		panes: boundPanes(nil), state: &stateFile{Sessions: map[string]sessionState{}}, logger: log.New(io.Discard, "", 0),
+	return &Node{home: t.TempDir(), panes: boundPanes(nil), state: &stateFile{Sessions: map[string]sessionState{}}, logger: log.New(io.Discard, "", 0),
 		metas: map[string]quickMeta{}, bgScans: map[string]*bgScan{}} // a model recovery reads the transcript's meta (#10277)
 }
 
@@ -923,9 +921,9 @@ func scopedTestNode(t *testing.T) *Node {
 	if err != nil {
 		t.Fatal(err)
 	}
-	n.cdirs, n.codices = newClaudeDirs(), newCodexRegistry()
+	n.claudeDirs, n.codices = newTestClaudeDirs(n), newCodexRegistry()
 	n.configureCodex(proto.CodexConfig{})
-	n.cdirs.scan = func() map[int]procEnv { t.Fatal("scoped node scanned the user's Claude processes"); return nil }
+	setFatalClaudeScan(n, t)
 	n.codices.scan = func() []codexProcess { t.Fatal("scoped node scanned the user's Codex processes"); return nil }
 	return n
 }

@@ -117,7 +117,7 @@ func (n *Node) sessionStopCheck(ctx context.Context, id string) (devicewire.Sess
 // stopBaseClear checks the non-list guards shared by stopInventoryClear and workspace release.
 func (n *Node) stopBaseClear(ctx context.Context, id string, allowStartWindow bool) bool {
 	if !n.recordsLoaded() || n.isAssistantSession(id) || n.runtimeAssistant(id) || n.desktopSession(id) ||
-		n.restarting(id) || n.uncertainResumes.settling(id, time.Now()) || n.startingSessionHoldAfter(id, 0) ||
+		n.restarting(id) || n.uncertainResumes.Settling(id, time.Now()) || n.startingSessionHoldAfter(id, 0) ||
 		n.codexLoaded(id) || !allowStartWindow && n.withinStartWindowAfter(id, 0) ||
 		n.freshFork(id) || n.resolveAlias(id) != id || n.codexBlocked(id) ||
 		n.runtimes.transcriptOf(id) != "" || n.runtimes.unlistedTranscripts()[id] || n.resumePending(id) {
@@ -135,9 +135,7 @@ func (n *Node) stopInventoryClear(ctx context.Context, id string, archived bool)
 		return false
 	}
 	// Check freshness and positive evidence from the same publication.
-	n.mu.Lock()
-	list, at := n.sessionProbeList, n.sessionProbeAt
-	n.mu.Unlock()
+	list, at := n.inventory.Probe()
 	return (archived || sessionexec.FreshProbeInventory(at, time.Now())) &&
 		!sessionexec.InventoryContains(list, id) && ctx.Err() == nil
 }
@@ -300,11 +298,8 @@ func (n *Node) findOwnTranscriptPath(id string, pass *listRound) string {
 	}
 	// A migrated compatible-CLI conversation may retain its old rollout. Its paginated history is authoritative,
 	// even when a reader cached the rollout before migration.
-	n.mu.Lock()
-	p := n.paths[id]
-	at, fresh := n.pathsAt[id]
-	n.mu.Unlock()
-	known := p != "" && transcriptFileExistsIn(p, pass.files())
+	p, at, hasPath, fresh := n.localTranscripts.Paths().Get(id)
+	known := hasPath && p != "" && transcriptFileExistsIn(p, pass.files())
 	freshHit := known && fresh && time.Since(at) < pathRecheck
 	// Answer a fresh cache hit before the TRAE probe when the path is already known to be another agent's transcript:
 	// a Claude <id>.jsonl, or a list-pass row sessionListIn knows is not TRAE (Antigravity and others cache differently
@@ -316,7 +311,7 @@ func (n *Node) findOwnTranscriptPath(id string, pass *listRound) string {
 	}
 	if _, ok := n.traexThreadIn(id, pass.rolloutFacts()); ok {
 		if p := n.traexPathIn(id, pass.rolloutFacts()); p != "" {
-			n.setPath(id, p)
+			n.localTranscripts.Paths().SetNow(id, p)
 			return p
 		}
 	}
@@ -331,25 +326,26 @@ func (n *Node) findOwnTranscriptPath(id string, pass *listRound) string {
 	}
 	// Looking again is for a Claude transcript's newer copy in another projects directory. A cached non-Claude path
 	// with no live rollout agent is returned directly. A live rollout instead rechecks its continuation segments.
-	kind := n.rolloutAgent(id)
-	if known && !isClaudeTranscript(p, id) && kind == "" {
-		n.setPath(id, p)
+	// The source is selected once from the pane; Codex and TRAE answer in their own order and then the other's.
+	var readers []rolloutReader
+	if a, ok := n.panes.View().AgentOK(id); ok {
+		readers = n.rolloutReaders(a.Agent)
+	}
+	if known && !isClaudeTranscript(p, id) && len(readers) == 0 {
+		n.localTranscripts.Paths().SetNow(id, p)
 		return p
 	}
 	// A live Codex or compatible-CLI agent's conversation is its rollout: the projects directories have nothing of it.
-	if kind != "" {
+	if len(readers) > 0 {
 		found := ""
-		if kind == traexAgent {
-			found = n.traexPathIn(id, pass.rolloutFacts())
-		}
-		if found == "" {
-			found = n.codexPathIn(id, pass.rolloutFacts())
-		}
-		if found == "" && kind != traexAgent {
-			found = n.traexPathIn(id, pass.rolloutFacts())
+		for _, reader := range readers {
+			found = reader.findRollout(id, pass)
+			if found != "" {
+				break
+			}
 		}
 		if found != "" {
-			n.setPath(id, found)
+			n.localTranscripts.Paths().SetNow(id, found)
 		}
 		return found
 	}
@@ -375,7 +371,7 @@ func (n *Node) findOwnTranscriptPath(id string, pass *listRound) string {
 			return ""
 		}
 	}
-	n.setPath(id, matches[0])
+	n.localTranscripts.Paths().SetNow(id, matches[0])
 	return matches[0]
 }
 
@@ -394,27 +390,6 @@ func (n *Node) cachedPathSkipsTraex(id, p string, pass *listRound) bool {
 // than a Codex or compatible-CLI rollout (rollout-<time>-<id>.jsonl) or another agent's history.
 func isClaudeTranscript(path, id string) bool {
 	return filepath.Base(path) == id+".jsonl"
-}
-
-// rolloutAgent is the kind of a live agent whose conversation is a rollout (Codex, the compatible CLI), "" for any
-// other: such an agent never has a Claude transcript to look for.
-func (n *Node) rolloutAgent(id string) string {
-	a, ok := n.panes.View().AgentOK(id)
-	if ok && (a.Agent == "codex" || a.Agent == traexAgent) {
-		return a.Agent
-	}
-	return ""
-}
-
-// setPath remembers session id's transcript path; transcriptPath looks for a newer copy after half a minute.
-func (n *Node) setPath(id, p string) {
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	n.paths[id] = p
-	if n.pathsAt == nil {
-		n.pathsAt = map[string]time.Time{}
-	}
-	n.pathsAt[id] = time.Now()
 }
 
 func newestFirstIn(paths []string, pass *listFS) []string {
@@ -449,9 +424,9 @@ func (n *Node) exportFile(id string) (*transcript.File, error) {
 
 func (n *Node) transcriptFile(id string) (*transcript.File, error) {
 	n.mu.Lock()
-	f := n.files[id]
+	f := n.localTranscripts.Files().Get(id)
 	if f != nil {
-		n.used(id)
+		n.localTranscripts.Files().Touch(id)
 		n.evictFiles() // what was parsed since counts too
 	}
 	n.mu.Unlock()
@@ -479,13 +454,8 @@ func (n *Node) transcriptFile(id string) (*transcript.File, error) {
 	}
 	n.mu.Lock()
 	created := false
-	if existing := n.files[id]; existing != nil {
-		f = existing
-	} else {
-		n.files[id] = f
-		created = true
-	}
-	n.used(id)
+	f, created = n.localTranscripts.Files().Install(id, f)
+	n.localTranscripts.Files().Touch(id)
 	n.evictFiles()
 	n.mu.Unlock()
 	if created {
@@ -533,22 +503,14 @@ func (n *Node) followCopy(id string, f *transcript.File) (moved bool) {
 // maxFiles caps the transcripts kept parsed in memory: every session ever opened used to stay, items and all.
 const maxFiles = 48
 
-// used marks a parsed transcript as just asked for. Callers hold n.mu.
-func (n *Node) used(id string) {
-	if n.fileUse == nil {
-		n.fileUse = map[string]uint64{}
-	}
-	n.useTick++
-	n.fileUse[id] = n.useTick
-}
-
 // evictFiles drops the least recently used parsed transcripts of offline sessions nobody watches, down to maxFiles
 // with the live ones and within nodekit's bounds for idle ones. Live sessions (terminal agents and running headless
 // assistant processes) stay so the phone never waits for a cold parse. Reopening one parses the file again; its
 // history stays the same (same file, same first line). Callers hold n.mu.
 func (n *Node) evictFiles() {
+	book := n.localTranscripts.Files()
 	var idle []string
-	for id := range n.files {
+	for _, id := range book.IDs() {
 		_, watched := n.watches[id]
 		_, live := n.panes.View().AgentOK(id)
 		p := n.processes.Session(id)
@@ -556,9 +518,8 @@ func (n *Node) evictFiles() {
 			idle = append(idle, id)
 		}
 	}
-	for _, id := range nodekit.IdleTranscriptsToDrop(idle, len(n.files)-len(idle), maxFiles, func(id string) uint64 { return n.fileUse[id] },
-		func(id string) int64 { return n.files[id].ParsedBytes() }) {
-		delete(n.files, id)
-		delete(n.fileUse, id)
+	for _, id := range nodekit.IdleTranscriptsToDrop(idle, book.Count()-len(idle), maxFiles, book.Used,
+		book.ParsedBytes) {
+		book.Delete(id)
 	}
 }

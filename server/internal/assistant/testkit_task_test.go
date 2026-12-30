@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	dc "github.com/nwverse/persona/server/internal/assistant/dispatch/dispatchcontrol"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"maps"
 	"net/http"
 	"net/http/httptest"
@@ -28,6 +29,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/settings/savedtest"
 	"github.com/nwverse/persona/server/internal/assistant/settings/timezone"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance/acceptancetest"
 	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
@@ -412,15 +414,15 @@ func sideReviewFixture(t *testing.T) (*Service, *fakeHub, Todo) {
 func deliverPendingReview(t *testing.T, s *Service, f *fakeHub, todo Todo, supervisor string) Todo {
 	t.Helper()
 	v, _, err := s.updateSupervision(context.Background(), todo.ID, func(v *Supervision) bool {
-		v.Supervisor, v.State = supervisor, reviewPending
+		v.Supervisor, v.State = supervisor, todobook.ReviewPending
 		return true
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	s.signal(superviseSignal{Todo: todo.ID, Kind: sigReview, Key: reviewKey(&v), To: supervisor})
+	s.signal(superviseSignal{Todo: todo.ID, Kind: supervisequeue.SigReview, Key: reviewKey(&v), To: supervisor})
 	waitFor(t, "the initial review notice", func() bool { return reviewsTold(f, supervisor, todo.ID) == 1 })
-	if v := todoNow(s, todo.ID).Supervision; v == nil || v.Supervisor != supervisor || v.State != reviewPending {
+	if v := todoNow(s, todo.ID).Supervision; v == nil || v.Supervisor != supervisor || v.State != todobook.ReviewPending {
 		t.Fatalf("ledger = %+v, want %s waiting for review", v, supervisor)
 	}
 	return todoNow(s, todo.ID)
@@ -1173,7 +1175,7 @@ func dismissalEnv(t *testing.T, st Store, at time.Time, ask bool) *todoEnv {
 	e := newTodoEnv(t, st)
 	e.s.todos.loaded = true
 	e.s.todos.todos = map[string]*Todo{"task": {ID: "task", Title: "Example task", Supervision: &Supervision{
-		State: reviewNeedsUser, Reviews: []TaskReview{{At: at, Verdict: reviewNeedsUser, Note: "Original explanation"}},
+		State: todobook.ReviewNeedsUser, Reviews: []TaskReview{{At: at, Verdict: todobook.ReviewNeedsUser, Note: "Original explanation"}},
 	}}}
 	if ask {
 		acceptancetest.PutAll(e.s.accept, map[string]*acceptance.Ask{"task": {AskedAt: at.Add(time.Second), Conclusion: true, Outcome: acceptance.OutcomeDecide,
@@ -1395,7 +1397,7 @@ func turnStamp() time.Time {
 // whose runtime sends no hook.
 func nodeListed(s *Service, f *fakeHub, row proto.Session) {
 	f.setSessions("box", row)
-	s.setSessions("box", []proto.Session{row})
+	listRows(s, "box", []proto.Session{row})
 }
 
 // turnCounts are what completion handling did for a task: the receipts in its conversation, the done judge's calls
@@ -1496,31 +1498,16 @@ func restartedOn(t *testing.T, st Store) (*Service, *fakeHub) {
 	return restartedOnTimed(t, st, shortSuperviseTimings)
 }
 
-// restartedOnTimed is restartedOn with times as the supervision timings, set before main is listed: a restored
-// digest can go out from there on.
-func restartedOnTimed(t *testing.T, st Store, times superviseTimings) (*Service, *fakeHub) {
-	t.Helper()
-	s, f := newTaskServiceOn(t, st)
-	superviseTimed(t, s, times)
-	f.mu.Lock()
-	f.hello.Assistant.MachineID = "server"
-	f.known["conv1"] = true
-	f.mu.Unlock()
-	// Settings changes can deliver a restored digest at once, so list main before they can look it up (#13418).
-	f.setSessions("server", proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle})
-	setSettings(t, s, func(v *Settings) { v.Main = "conv1" })
-	return s, f
-}
-
 // turnsQuiet waits until manager s is in the middle of nothing for task todo: no turn end being settled or judged, no
 // sweep's look going. A restart is taken from there, so that the two managers of a test never work at once.
 func turnsQuiet(t *testing.T, s *Service, todo string) {
 	t.Helper()
 	waitFor(t, "the manager to be done with the turn", func() bool {
-		b := &s.tasks.turns
-		b.mu.Lock()
-		defer b.mu.Unlock()
-		return !b.settling(todo) && !b.recovering[todo]
+		if s.tasks.judging.Has(todo) {
+			return false
+		}
+		s.tasks.recover.Wait() // drain every sweep recovery admitted so far, then re-check the same task
+		return !s.tasks.judging.Has(todo)
 	})
 }
 
@@ -2293,7 +2280,7 @@ func taskInboxItem(t *testing.T, s *Service, id, machine, conversation string) *
 	s.inbox.look().Items()[id] = it
 	s.inbox.noteHandoff(it, SessionRef{MachineID: machine, SessionID: conversation}, namedClientID(id), time.Now())
 	s.inbox.Release()
-	if s.inbox.Save(ctx, []*record.InboxItem{it})[id] {
+	if s.inbox.Save(ctx, s.inbox.inboxRefs([]*record.InboxItem{it}))[id] {
 		t.Fatal("save handed item")
 	}
 	return it

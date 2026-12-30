@@ -95,7 +95,7 @@ func (s *Service) nodeEvent(machine, event string, params json.RawMessage) bool 
 			Sessions []proto.Session `json:"sessions"`
 		}
 		if json.Unmarshal(params, &p) == nil {
-			s.setSessions(machine, p.Sessions)
+			s.setSessionsFromNode(machine, p.Sessions, logicalhistory.FullProjection())
 		}
 		return false // the hub gets the list as the apps do (fleet.sessions)
 	case nodeproto.EventSessionTurn: // which message a turn runs: its third-party mark is that turn's (autonomy/taint)
@@ -128,15 +128,12 @@ func (s *Service) nodeEvent(machine, event string, params json.RawMessage) bool 
 				// A report-only hook (node/globalhooks.go) is not Persona's hooks running in the session: it asks for
 				// no card, so it must not hold the screen's back (hasHooks). Its Stop still counts for stopDuplicate.
 				if p["report_only"] != true {
-					s.fleet.mu.Lock()
-					if s.fleet.hooked == nil {
-						s.fleet.hooked = map[[2]string]bool{}
-					}
-					s.fleet.hooked[[2]string{machine, sid}] = true
-					s.fleet.mu.Unlock()
+					s.fleet.list.NoteHook(machine, sid)
 				}
 				s.resetIdleObservation(machine, sid)
-				s.noteStop(machine, sid, p)
+				event, _ := p["event"].(string)
+				stopSig, _ := p["stop_sig"].(string)
+				s.fleet.done.NoteHook(machine, sid, event, stopSig)
 				s.meetingHooks().Prompt(machine, sid, p) // the user's own prompt to an Agent ends its meeting turn (meeting_turns.go)
 			}
 		}
@@ -160,7 +157,7 @@ func handleCompactDeliveryEvent(s *Service, machine string, params json.RawMessa
 	for _, origin := range matchingParkedHandoffs(s, ctx, machine, sid, msgID) {
 		s.tasks.reviews.acquire(origin.ID)
 		cur, exists := s.todoNow(origin.ID)
-		p := cur.Supervision.parking()
+		p := cur.Supervision.Parking()
 		if exists && p != nil && p.Handoff != nil {
 			changed, _ := s.finishTaskHandoff(ctx, origin.ID, p.Handoff.ID, "failed", detail, now, true)
 			matched = matched || changed
@@ -358,7 +355,7 @@ func (s *Service) nodeRequest(ctx context.Context, machine, method string, param
 		if err := s.ensureTodosLoaded(ctx); err != nil {
 			return nil, true, err
 		}
-		t, ok := s.openTodoOfAgent(machine, q.SessionID.String())
+		t, ok := s.todos.activeTodo([2]string{machine, q.SessionID.String()})
 		waiting, _ := s.sessionGoalWait(t, s.canonical(machine), q.SessionID.String())
 		return assistantwire.GoalWaitReply{Waiting: ok && waiting}, true, nil
 	case "direction.create":
@@ -500,7 +497,7 @@ func (s *Service) nodeRequest(ctx context.Context, machine, method string, param
 		return out, true, err
 	case nodeproto.DeliveryConfirmed:
 		return s.fleet.batchDelivery.Confirmed(machine, params), true, nil
-	case proto.MethodLarkSent: // a write the gate proxy forwarded and the API took (node/gateproxy.go)
+	case proto.MethodLarkSent: // a write the gate proxy forwarded and the API took (node/larkgate/gate_proxy.go)
 		if s.ext == nil {
 			return nil, true, errors.New("lark.sent: no extensions, there is no ledger")
 		}
@@ -581,6 +578,12 @@ func (s *Service) nodeRequest(ctx context.Context, machine, method string, param
 		listCtx, listed, side := s.toolListingSource(ctx, machine, session, p.Assistant && !guest)
 		effectiveAssistant := p.Assistant && s.assistantDiscovery(listCtx, machine, listed)
 		compact := p.WithSOTASurface && effectiveAssistant && !guest && !side && s.sotaToolSurfaceOn(ctx)
+		var workerTask Todo
+		if !effectiveAssistant && !guest && session != "" {
+			if task, ok := s.taskOf(ctx, s.canonical(machine), session); ok {
+				workerTask, folding = task, folding || (task.Supervision != nil && task.Supervision.Supervisor != "")
+			}
+		}
 		var scene toolfold.Scene
 		if compact || folding && full {
 			scene = s.toolFoldingScene(listCtx, machine, listed, effectiveAssistant, guest, tools)
@@ -590,18 +593,16 @@ func (s *Service) nodeRequest(ctx context.Context, machine, method string, param
 		} else if compact && scene == toolfold.SceneMain {
 			s.fleet.telemetry.ApplyMainSurface(ctx, out, visibility, session, s.toolLanguage(ctx), p.SOTAClient, s.capabilitySensitivity())
 		} else if full {
-			// Legacy path defers only an assistant non-guest; with tool_folding on toolfold decides per Scene (Agents too).
+			// Legacy path defers only an assistant non-guest; with tool_folding on (or supervised task workers) toolfold decides per Scene.
 			deferring := effectiveAssistant && !guest
 			if folding {
-				marked, folded := s.withToolFolding(listCtx, listed, scene, tools, deferring)
+				marked, folded := s.withToolFolding(listCtx, machine, listed, scene, tools, deferring)
 				out["tools"] = marked
 				if folded {
 					out["folding"] = true
 					if !effectiveAssistant && !guest && session != "" {
-						mid := s.canonical(machine)
-						task, _ := s.taskOf(ctx, mid, session)
-						if policy := s.todoPolicy(ctx, task); !policy.HidesFromExtensions() && !policy.DeniesMainRead() {
-							out["read_hints"] = readAccess(s).Hints(ctx, mid, session, tools, visibility)
+						if policy := s.todoPolicy(ctx, workerTask); !policy.HidesFromExtensions() && !policy.DeniesMainRead() {
+							out["read_hints"] = readAccess(s).Hints(ctx, s.canonical(machine), session, tools, visibility)
 						}
 					}
 				}
@@ -813,15 +814,11 @@ func (s *Service) FleetEvent(ctx context.Context, name string, params json.RawMe
 	case assistantwire.EventClients:
 		var c assistantwire.Clients
 		if json.Unmarshal(params, &c) == nil {
-			s.fleet.mu.Lock()
-			before := s.fleet.clients.Viewing
-			wasOnline := s.fleet.clients.AppOnline
-			s.fleet.clients = c
-			s.fleet.mu.Unlock()
+			before, wasOnline := s.fleet.list.ObserveClients(c)
 			for _, ref := range c.Viewing {
 				s.cancelSessionRetirement(ref.MachineID, ref.SessionID)
 				if !slices.Contains(before, ref) {
-					s.recordSessionOpened(ctx, ref.MachineID, ref.SessionID)
+					s.fleet.list.Opened(ctx, activityHost{s}, ref.MachineID, ref.SessionID, time.Now().UTC())
 				}
 			}
 			if c.AppOnline && !wasOnline {
@@ -868,7 +865,7 @@ func (s *Service) FleetEvent(ctx context.Context, name string, params json.RawMe
 	case assistantwire.EventSeen:
 		var p assistantwire.FleetSeen
 		if json.Unmarshal(params, &p) == nil && p.MachineID != "" && p.SessionID != "" {
-			if m, ok := s.fleetMachine(string(p.MachineID)); ok {
+			if m, ok := s.fleetMachineByID(string(p.MachineID), false); ok {
 				s.markSeen(ctx, m.ID, string(p.SessionID), p.ObservedAtTime())
 			}
 		}

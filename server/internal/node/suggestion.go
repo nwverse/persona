@@ -5,7 +5,6 @@ import (
 	"time"
 
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
-	"github.com/nwverse/persona/server/internal/proto"
 )
 
 var suggestReads = []time.Duration{0, 2 * time.Second, 5 * time.Second, 10 * time.Second}
@@ -39,7 +38,7 @@ func (n *Node) noteStatus(id, pane, status string) string {
 	if n.events != nil {
 		poke = func() { n.events.Poke(false) }
 	}
-	return n.suggests.NoteTerminalStatus(id, pane, status, suggestReads, func(ctx context.Context, p string) (string, error) {
+	return n.listPolicy.Suggestions().NoteTerminalStatus(id, pane, status, suggestReads, func(ctx context.Context, p string) (string, error) {
 		return n.readPaneANSI(ctx, p, "visible", 60)
 	}, poke)
 }
@@ -49,7 +48,7 @@ func (n *Node) claudePromptSuggestionsWanted(ctx context.Context, launcher, orig
 	if v == "" && ctx != nil {
 		v = n.claudeV.get(ctx)
 	}
-	return nodeassistant.ClaudePromptSuggestionsWanted(n.suggests.Enabled(), launcher, origin, isolated, router, spare, tui, round.anchor != "", exec.SupervisionRole, exec.Source.Routine, v)
+	return nodeassistant.ClaudePromptSuggestionsWanted(n.listPolicy.Suggestions().Enabled(), launcher, origin, isolated, router, spare, tui, round.anchor != "", exec.SupervisionRole, exec.Source.Routine, v)
 }
 
 func (n *Node) armClaudePromptSuggestionWait(p *nodeassistant.Process) {
@@ -57,7 +56,7 @@ func (n *Node) armClaudePromptSuggestionWait(p *nodeassistant.Process) {
 		return
 	}
 	if p.ClaudePromptSuggestionEligible() {
-		n.suggests.ArmClaudeWait(p.ID(), 0, n)
+		n.listPolicy.Suggestions().ArmClaudeWait(p.ID(), 0, n)
 	}
 }
 
@@ -66,7 +65,7 @@ func (n *Node) recordClaudePromptSuggestion(p *nodeassistant.Process, raw string
 		return
 	}
 	if p.ClaudePromptSuggestionEligible() {
-		n.suggests.Set(p.ID(), raw, n)
+		n.listPolicy.Suggestions().Set(p.ID(), raw, n)
 	}
 }
 
@@ -78,31 +77,5 @@ func (n *Node) maybeSampleCodexAssistant(p *nodeassistant.Process, c *nodeassist
 	if !p.CodexAssistantSampleEligible(turnOK, threadID, turnID, unsupported, hasAsks) {
 		return
 	}
-	n.suggests.StartCodexSample(p.ID(), c, threadID, turnID, c.MarkSampleUnsupported, p.CodexSampleIdle, n)
-}
-
-func (c *codexRemote) maybeSampleThread(t remoteThread, turnID string, turnOK bool) {
-	if !turnOK || t.id == "" || t.publicID == "" || turnID == "" || t.parent != "" || t.archived || t.provisional || !t.joined || t.plan != nil {
-		return
-	}
-	c.mu.Lock()
-	wire, unsupported, hasAsk := c.wire, c.sampleUnsupported, false
-	for _, a := range c.asks {
-		if a.thread == t.id {
-			hasAsk = true
-			break
-		}
-	}
-	c.mu.Unlock()
-	if wire == nil || unsupported || hasAsk {
-		return
-	}
-	c.n.suggests.StartCodexSample(t.publicID, wire, t.id, turnID,
-		func() { c.mu.Lock(); c.sampleUnsupported = true; c.mu.Unlock() },
-		func() bool {
-			c.mu.Lock()
-			cur, ok := c.threads[t.id]
-			c.mu.Unlock()
-			return ok && cur.turn == "" && cur.ended == turnID && cur.status != proto.StatusWorking && cur.status != proto.StatusBlocked && cur.failure == "" && !cur.interrupted && cur.plan == nil
-		}, c.n)
+	n.listPolicy.Suggestions().StartCodexSample(p.ID(), c, threadID, turnID, c.MarkSampleUnsupported, p.CodexSampleIdle, n)
 }

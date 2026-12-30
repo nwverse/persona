@@ -317,7 +317,7 @@ func (s *Service) conversationExecutionViewWith(ctx context.Context, machine, id
 	if !loaded && (s.store() != nil || b.st.Queue == nil) {
 		loaded = s.relayLocked(ctx)
 	}
-	mq, known, draining, held := len(b.st.Queue[id]), loaded || b.st.Queue != nil, b.sending.Sending(id), supervisequeue.QueueYieldsToSwitch(b.holdsLocked(&b.st), id, b.st.Queue[id], b.sentByLocked(id), b.clock(), !fresh && s.convswitch().HasPendingBatch(id))
+	mq, known, draining, held := b.st.Queue.Waiting(id), loaded || b.st.Queue != nil, b.sending.Sending(id), supervisequeue.QueueYieldsToSwitch(b.holdsLocked(&b.st), id, b.st.Queue.Of(id), b.sentByLocked(id), b.clock(), !fresh && s.convswitch().HasPendingBatch(id))
 	b.mu.Unlock()
 	rec, blocker := s.relays.patrol.Load().Status(id)
 	return reconcile.DeriveConversationState(reconcile.NewConversationSignals(row, hasPending, mq, known, draining, logicalSwitchPending, false, rec, blocker).Held(held && !draining))
@@ -704,9 +704,9 @@ func (l logicalSwitches) beginWithBinding(ctx context.Context, machine, id strin
 func (s *Service) adoptLogicalSwitchSource(ctx context.Context, st logicalhistory.LogicalConversationStore, machine, id string, row proto.Session, known, offlineSource bool) (*db.LogicalConversation, error) {
 	var err error
 	var historyGen string
-	var sourceEngine string
+	var sourceEngine, sourceLauncher string
 	if known && models.AssistantKind(sessionEngineAgent(row)) != "" {
-		sourceEngine = proto.AssistantExecutionIdentity(sessionEngineAgent(row), row.SourceKind, row.SourceInstanceID, row.Launcher)
+		sourceEngine, sourceLauncher = proto.AssistantExecutionIdentity(sessionEngineAgent(row), row.SourceKind, row.SourceInstanceID, row.Launcher), row.Launcher
 	}
 	if !offlineSource {
 		if models.AssistantKind(sessionEngineAgent(row)) == "" {
@@ -740,7 +740,7 @@ func (s *Service) adoptLogicalSwitchSource(ctx context.Context, st logicalhistor
 	if known && !row.LogicalPlaceholder && s.isAssistantRow(row) {
 		s.noteConversationSpaces(ctx, []db.ConversationSpace{{MachineID: machine, SessionID: id, Space: runSpace(row)}})
 	}
-	if err := st.AdoptConversationAliases(ctx, machine, id, randomHex(16), sourceEngine, historyGen, s.physicalAliases(machine)); err != nil {
+	if err := st.AdoptConversationAliases(ctx, machine, id, randomHex(16), sourceEngine, sourceLauncher, historyGen, s.physicalAliases(machine)); err != nil {
 		return nil, err
 	}
 	return st.LogicalConversation(ctx, machine, id)
@@ -1809,22 +1809,11 @@ func (s *Service) segmentTodos(ctx context.Context, sid, machine, summary string
 	if sid == "" || s.ensureTodosLoaded(ctx) != nil {
 		return receipts
 	}
-	var todos []Todo
 	hidden := s.privateSeats(ctx, sid)
 	if hidden == nil {
 		return receipts
 	}
-	s.todos.mu.RLock()
-	for _, t := range s.todos.todos {
-		sup := ""
-		if t.Supervision != nil {
-			sup = t.Supervision.Supervisor
-		}
-		if !hidden[sup] && !hidden[t.Origin] && !hidden[t.DirectionID] && !hidden[t.ConversationID] && truth.InScope(sid, sup, t.Origin, t.DirectionID, t.ConversationID) {
-			todos = append(todos, copyTodoLocked(t))
-		}
-	}
-	s.todos.mu.RUnlock()
+	todos := s.todos.segmentTasks(sid, hidden)
 	waits := truth.Read(ctx, waitHost{s, todos, machine, sid, nil, hidden, nil})
 	waits.AuditSummary(summary, s.logf)
 	var ptrs []segmentrotate.OpenTodoPointer

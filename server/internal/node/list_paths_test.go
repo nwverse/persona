@@ -170,7 +170,7 @@ func TestListPassSharesGuestPathsAcrossSessionChecks(t *testing.T) {
 	}
 	pass := newPass()
 	for _, cwd := range []string{roomCwd, nestedCwd, roomCwd} {
-		if !n.roomStateIn(sessionState{Cwd: cwd}, pass) {
+		if !n.roomFor("", cwd, pass) {
 			t.Fatalf("%q was not recognized as a room", cwd)
 		}
 		guest, room, _, _, _ := n.guestSessionInfoLookup("", cwd, false, pass)
@@ -189,7 +189,7 @@ func TestListPassSharesGuestPathsAcrossSessionChecks(t *testing.T) {
 	if err := os.Symlink(t.TempDir(), rootLink); err != nil {
 		t.Fatal(err)
 	}
-	if n.roomStateIn(sessionState{Cwd: roomCwd}, newPass()) || calls[rootLink] != 2 {
+	if n.roomFor("", roomCwd, newPass()) || calls[rootLink] != 2 {
 		t.Fatalf("new pass did not follow the retargeted room root, resolutions: %d", calls[rootLink])
 	}
 }
@@ -267,7 +267,7 @@ func TestListPassAssistantChecks(t *testing.T) {
 	n.modes[recentID] = sessionModes{Mode: proto.ModePlan}
 	n.runtimes = newRuntimeRegistry()
 	h := n.runtimes.add(nil)
-	h.ready, h.hello.Runtime = true, agyRuntimeID
+	readyAs(h, agyRuntimeID, "")
 	n.runtimes.setSessions(h, []proto.Session{
 		{SessionID: oldID, Agent: agyAgent, SourceKind: proto.SourceRuntime, Cwd: cwd, Status: proto.StatusDone, UpdatedAt: now.Add(-2 * offlineWindow)},
 		{SessionID: recentID, Agent: agyAgent, SourceKind: proto.SourceRuntime, Cwd: cwd, Status: proto.StatusDone, UpdatedAt: now, PermissionMode: proto.ModeBypass},
@@ -331,7 +331,7 @@ func TestListPassAssistantChecksResolvePathsOnce(t *testing.T) {
 	}
 	n.runtimes = newRuntimeRegistry()
 	h := n.runtimes.add(nil)
-	h.ready, h.hello.Runtime = true, agyRuntimeID
+	readyAs(h, agyRuntimeID, "")
 	now := time.Now()
 	var runtimes, stopped []proto.Session
 	paths := []string{n.dir, filepath.Dir(legacy), legacy, filepath.Join(n.dir, "guest-meeting"), filepath.Join(before, "guest-meeting")}
@@ -398,7 +398,7 @@ func TestListPassAssistantChecksForkableRuntime(t *testing.T) {
 	const id = "paseo-" + sidA
 	now := time.Now()
 	path := writeTranscript(t, home, cwd, sidA, now, `{"type":"custom-title","customTitle":"Runtime work"}`)
-	n.setPath(sidA, path)
+	n.localTranscripts.Paths().SetNow(sidA, path)
 	n.state.put(id, sessionState{Cwd: room})
 	n.runtimes = newRuntimeRegistry()
 	h := n.runtimes.add(nil)
@@ -449,7 +449,7 @@ func TestListPassGuestDirCanFork(t *testing.T) {
 		id := "paseo-" + tc.transcriptID
 		// All transcripts are ordinary, so the guest decision comes from the session's cwd.
 		path := writeTranscript(t, home, ordinary, tc.transcriptID, now, `{"type":"custom-title","customTitle":"Runtime work"}`)
-		n.setPath(tc.transcriptID, path)
+		n.localTranscripts.Paths().SetNow(tc.transcriptID, path)
 		n.state.put(id, sessionState{Cwd: tc.cwd})
 		transcripts[id] = tc.transcriptID
 		sessions = append(sessions, proto.Session{

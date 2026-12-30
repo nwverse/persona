@@ -9,95 +9,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log"
 	"maps"
 	"path/filepath"
 	"slices"
 	"strings"
-	"time"
 
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
-	"github.com/nwverse/persona/server/internal/screen"
 )
-
-// ErrEffortPickerNotOpen reports that the /effort picker never appeared on screen.
-var ErrEffortPickerNotOpen = errors.New("没打开思考强度的选择器（这个 Claude Code 版本可能不支持 /effort）")
-
-// ErrEffortPickerStuck reports that the /effort picker stayed on screen after confirming or cancelling.
-var ErrEffortPickerStuck = errors.New("思考强度的选择器没有关闭，已取消")
-
-// Box is the typed state of Claude Code's input box as the TUI effort/mode
-// engines need it. Its fields stay unexported: node builds it through NewBox
-// and the engine reads it through accessors, so no raw box shape crosses the
-// port as an exported record.
-type Box struct {
-	text    string
-	draft   bool
-	seen    bool
-	plain   bool
-	unclear bool
-}
-
-// NewBox builds a Box from the node's box probe result.
-func NewBox(text string, draft, seen, plain, unclear bool) Box {
-	return Box{text: text, draft: draft, seen: seen, plain: plain, unclear: unclear}
-}
-
-// Text is the box's shown text.
-func (b Box) Text() string { return b.text }
-
-// Draft reports that the box holds text the command must not be typed over.
-func (b Box) Draft() bool { return b.draft }
-
-// Seen reports the box was read with colors and identified directly.
-func (b Box) Seen() bool { return b.seen }
-
-// Plain reports the box was read without colors and judged by its words.
-func (b Box) Plain() bool { return b.plain }
-
-// Unclear reports the probe could not tell a draft from a suggestion.
-func (b Box) Unclear() bool { return b.unclear }
-
-// PaneDriver is the cohesive port for driving one Claude Code TUI pane through
-// the permission-mode cycle and the /effort picker. Node implements it over
-// its pane/host calls and refusal/i18n projection; the engine owns the loop
-// and decision order. This package never imports internal/node.
-type PaneDriver interface {
-	AwaitingInput(pane string) bool
-	// ReadPane reads the visible pane text (the node adapter binds its kind/limit).
-	ReadPane(ctx context.Context, pane string) (string, error)
-	// SendKeys sends one or more key sequences to the pane.
-	SendKeys(ctx context.Context, pane string, keys ...string) error
-	// SendText types literal text into a pane that accepts typed input.
-	SendText(ctx context.Context, pane, text string) error
-	// HostPrompt submits a whole prompt on a host that types only submissions.
-	HostPrompt(ctx context.Context, pane, text string) error
-	// CanTypeText reports whether the host accepts incremental typed text.
-	CanTypeText(pane string) bool
-	// StrayPicker closes an /effort picker left open before the command; closed
-	// reports whether one was found and closed.
-	StrayPicker(ctx context.Context, pane string) (closed bool, err error)
-	// ClosePicker closes an /effort picker the engine left open on failure.
-	ClosePicker(ctx context.Context, pane string) error
-	// ReadBox reads and probes the input box before typing a command.
-	ReadBox(ctx context.Context, pane string) (Box, error)
-	// DraftRefusal projects the input-draft refusal for the box state.
-	DraftRefusal(box Box) error
-	// Wait sleeps for d (time.Sleep in production).
-	Wait(d time.Duration)
-	// PaneGone reports whether err means the pane/process finished or is not running.
-	PaneGone(err error) bool
-	// DeliveryRefusal maps a key delivery error to a refusal when it is one.
-	DeliveryRefusal(err error) error
-	// NoPaneForModes projects the no-pane refusal for a session id.
-	NoPaneForModes(id string) error
-	// Refuse builds a coded refusal with a literal message and detail data.
-	Refuse(code, message string, data json.RawMessage) error
-	// Logf records a best-effort diagnostic.
-	Logf(format string, args ...any)
-}
 
 // PartialModesErr preserves an error's code and details while marking
 // delivered="unknown", partial=true and retryable=false (with a partial-change
@@ -341,358 +261,6 @@ func ClaudeGatewayDefaultMode(ctx context.Context, launcher, cwd, configDir stri
 	return proto.ModeDefault
 }
 
-// AssistantModesPort binds the node-owned assistant process and owner-node
-// effects the mode/effort application loop needs. The process handle is opaque
-// to this package; the node adapter asserts it to an assistant process. The engine
-// owns the field loop, request shapes, restart/skip decisions and failure
-// ordering; the adapter keeps locks, owner routing and node error types.
-type AssistantModesPort interface {
-	// ProcAppServer reports an app-server launcher, whose settings arrive per turn.
-	ProcAppServer(proc any) bool
-	// HoldSettings keeps other setting changes off proc across a sync, until release.
-	HoldSettings(proc any) (release func())
-	// ModesOf reads the owner node's current mode/effort projection for the proc id.
-	ModesOf(proc any) (mode, effort string)
-	// IsGuest reports whether the proc conversation is a guest session.
-	IsGuest(proc any) bool
-	// ProcMode reads the process's current mode under its mutex.
-	ProcMode(proc any) string
-	// ProcEffort reads the process's current effort under its mutex.
-	ProcEffort(proc any) string
-	// MemoryEffortAuto reports whether the owner memory records effort auto.
-	MemoryEffortAuto(proc any) bool
-	// ProcEffortResolution reads the model-effort override fields under the
-	// process mutex: UseEffort, model.Effort, proc.effort and Exec.Spec.Effort.
-	ProcEffortResolution(proc any) (useEffort bool, modelEffort, procEffort, execSpecEffort string)
-	// ProcField returns the stored previous value for field and whether setting
-	// want would require a restart (the locked needsRestart helpers).
-	ProcField(proc any, field, want string) (previous string, restart bool)
-	// ProcControl sends one settings control request and waits for acceptance.
-	ProcControl(ctx context.Context, proc any, req json.RawMessage) error
-	// RecordAssistantMode persists one accepted/restored field through the node
-	// recordAssistantMode effect (which resolves the owner node itself).
-	RecordAssistantMode(proc any, field, value string, explicit bool)
-	// GuestAgentError is the refusal for a guest trying to leave default mode.
-	GuestAgentError() error
-	// ControlTimeout extracts the node control-timeout detail from err.
-	ControlTimeout(err error) (stage string, wait time.Duration, ok bool)
-	// ShortID returns the short log form of the proc id.
-	ShortID(proc any) string
-	// ProcBornAgeMS returns elapsed milliseconds since the process was born.
-	ProcBornAgeMS(proc any) int64
-	// Logf records a diagnostic through the owner node logger.
-	Logf(format string, args ...any)
-	// MarkStopReason records the failure reason on the process under its mutex.
-	MarkStopReason(proc any, reason string)
-	// StopProc stops the unconfirmed process so a late response cannot apply.
-	StopProc(proc any)
-	// UnconfirmedError projects an unconfirmed control failure into the node's
-	// assistantControlUnconfirmed error carrying the coded refusal and cause.
-	UnconfirmedError(err error) error
-}
-
-// SyncAssistantModes applies the settings for a new or resumed process before
-// its next message. It skips app-server launchers (they receive settings with
-// each turn) and resolves the effective mode/effort from the owner projection,
-// guest policy, memory auto marker and the process model-effort override.
-func SyncAssistantModes(ctx context.Context, proc any, p AssistantModesPort) error {
-	if p.ProcAppServer(proc) {
-		return nil // App-server launchers get their settings with each turn (codexPolicy).
-	}
-	defer p.HoldSettings(proc)()
-	mode, effort := p.ModesOf(proc)
-	if p.IsGuest(proc) {
-		curMode := p.ProcMode(proc)
-		if curMode != "" && curMode != proto.ModeDefault {
-			mode = proto.ModeDefault
-		} else {
-			mode = ""
-		}
-	}
-	if p.MemoryEffortAuto(proc) {
-		// The concrete level in the transcript is what auto resolved to, not a new choice.
-		effort = EffortAuto
-	}
-	useEffort, modelEffort, procEffort, execSpecEffort := p.ProcEffortResolution(proc)
-	if useEffort {
-		effort = modelEffort
-		if effort == "" && procEffort != "" && procEffort != EffortAuto && execSpecEffort == "" {
-			// A running Claude process keeps its prior apply_flag_settings effortLevel
-			// until cleared back to auto (effortLevel: null). Folded-suffix models carry
-			// effort in WireModel (Exec.Spec.Effort != "") and skip wire control.
-			effort = EffortAuto
-		}
-	}
-	return SetAssistantModes(ctx, proc, mode, effort, false, p)
-}
-
-// SetAssistantModes commits each field only after Claude acknowledges it. A
-// refused startup setting also restores the previously recorded choice, so the
-// next message does not silently retry it. settingsMu is held by the caller for
-// the sync path; this loop pushes no list itself.
-func SetAssistantModes(ctx context.Context, proc any, mode, effort string, explicit bool, p AssistantModesPort) error {
-	if p.IsGuest(proc) && mode != "" && mode != proto.ModeDefault {
-		return p.GuestAgentError()
-	}
-	for _, field := range []string{"mode", "effort"} {
-		want := mode
-		if field == "effort" {
-			want = effort
-		}
-		previous, restart := p.ProcField(proc, field, want)
-		if want == "" || restart {
-			continue
-		}
-		var err error
-		if want != previous {
-			req := rawJSON(procControlRequest{Subtype: "set_permission_mode", Mode: want})
-			if field == "effort" {
-				var level any = want
-				if want == EffortAuto {
-					level = nil
-				}
-				req = rawJSON(procControlRequest{Subtype: "apply_flag_settings", Settings: &flagSettings{EffortLevel: level}})
-			}
-			err = p.ProcControl(ctx, proc, req)
-		}
-		if err != nil {
-			// Startup may already have recorded both requested values. Restore every field that was not
-			// accepted, including an effort request we never reached after a refused mode.
-			p.RecordAssistantMode(proc, field, previous, false)
-			if field == "mode" && effort != "" {
-				previousEffort := p.ProcEffort(proc)
-				p.RecordAssistantMode(proc, "effort", previousEffort, false)
-			}
-			var refused *rpc.Error
-			if !errors.As(err, &refused) {
-				// An unconfirmed request might still apply later. Retire this process so a late response
-				// cannot leave the conversation running with a setting the client was told had failed.
-				if stage, wait, ok := p.ControlTimeout(err); ok {
-					p.Logf("assistant %s: control_timeout stage=%s wait_ms=%d", p.ShortID(proc), stage, wait.Milliseconds())
-				}
-				p.MarkStopReason(proc, err.Error())
-				p.Logf("assistant %s: control request %s failed after startup elapsed_ms=%d: %v; stopping process from node", p.ShortID(proc), field, p.ProcBornAgeMS(proc), err)
-				p.StopProc(proc)
-				return p.UnconfirmedError(err)
-			}
-			return err
-		}
-		p.RecordAssistantMode(proc, field, want, explicit)
-	}
-	return nil
-}
-
-// EffortPickerDefaultHint is the hint under the /effort picker's marker when it
-// sits on the model's default level.
-const EffortPickerDefaultHint = "The default effort for this model"
-
-// tuiModeLook is the wait before each look at the footer after shift+tab. Claude Code has usually redrawn it by then.
-const tuiModeLook = 350 * time.Millisecond
-
-// tuiModeUnseen is how long one change of mode waits, beyond the look after each key, for effects not on the screen yet.
-// herdr reads a full-screen program's history by scrolling it, for up to about 15 s, and until then the visible screen
-// reads as it was before, though keys arrive at once (#45688): one such read is waited out. The caller that waits the
-// shortest is planAfterTerminal, 20 s (planThenSet; the iOS app 30 s, a queued pick a minute, the hub and agent_modes
-// 90 s), and the looks after a whole cycle of keys, 2.1 s, are in that too.
-const tuiModeUnseen = 16 * time.Second
-
-// DriveTuiMode presses shift+tab until the footer shows target. A key goes in only once the effect of the one before it
-// was seen: a screen that did not change is no reason to press again. It reports whether any key was pressed and the
-// mode last shown, which after a failure need not be the terminal's. Every read, key send, delay and refusal is
-// supplied by d.
-func DriveTuiMode(ctx context.Context, d PaneDriver, id, pane, target string) (changed bool, shown string, err error) {
-	unseen := tuiModeUnseen
-	for keys := 0; ; {
-		text, err := d.ReadPane(ctx, pane)
-		if err != nil {
-			if d.PaneGone(err) {
-				return changed, shown, d.NoPaneForModes(id)
-			}
-			return changed, shown, err
-		}
-		switch step, dialogHead := decideTuiModeStep(text, target); step {
-		case tuiModeStepDone:
-			return changed, target, nil
-		case tuiModeStepDialog:
-			return changed, shown, d.Refuse(screen.DialogOpen, "终端里没看到 Claude Code 的输入框（可能有对话框挡着）", rawJSON(refusalData{Delivered: "none", Dialog: dialogHead}))
-		case tuiModeStepNoComposer:
-			return changed, shown, d.Refuse(proto.CodeModesNoComposer, "终端里没看到 Claude Code 的输入框（可能有对话框挡着）", rawJSON(refusalData{Delivered: "none", Retryable: boolPtr(true)}))
-		}
-		if cur := TuiMode(text); !changed || cur != shown {
-			shown = cur
-		} else if unseen > 0 {
-			unseen -= tuiModeLook
-			d.Wait(tuiModeLook)
-			continue
-		} else {
-			d.Logf("pane %s: still shows %s after shift+tab, no more keys", pane, shown)
-			return changed, shown, d.Refuse(proto.CodeModesTUIFailed, i18n.T(i18n.From(ctx), "rpc-errors.modes_partial_failed"), rawJSON(refusalData{Delivered: "unknown", Mode: target, Retryable: boolPtr(false)}))
-		}
-		if keys > len(tuiModeCycle) {
-			break
-		}
-		if d.AwaitingInput(pane) {
-			return changed, shown, d.Refuse(screen.DialogOpen, i18n.T(i18n.From(ctx), "model-queue.busy"), rawJSON(refusalData{Delivered: "none"}))
-		}
-		if err := d.SendKeys(ctx, pane, "shift+tab"); err != nil {
-			if d.PaneGone(err) {
-				return changed, shown, d.NoPaneForModes(id)
-			}
-			if r := d.DeliveryRefusal(err); r != nil {
-				return changed, shown, r
-			}
-			return changed, shown, err
-		}
-		changed = true
-		keys++
-		d.Wait(tuiModeLook)
-	}
-	if target == proto.ModeBypass {
-		return changed, shown, d.Refuse(proto.CodeModesBypassUnavailable, "「全部放行」只能在新开 Agent 时选，运行中切不过去", rawJSON(refusalData{Delivered: "none"}))
-	}
-	return changed, shown, d.Refuse(proto.CodeModesTUIFailed, fmt.Sprintf("切换权限模式没成功：终端里循环一圈也没出现 %s", target), rawJSON(refusalData{Mode: target, Retryable: boolPtr(true)}))
-}
-
-func effortDialog(ctx context.Context, d PaneDriver) error {
-	return d.Refuse(screen.DialogOpen, i18n.T(i18n.From(ctx), "model-queue.busy"), rawJSON(refusalData{Delivered: "none"}))
-}
-
-// DriveEffort opens /effort, moves to level and follows the picker's
-// confirmation hints. A picker left open is closed first; once /effort is
-// typed, every failure path that leaves the picker on screen closes it.
-func DriveEffort(ctx context.Context, d PaneDriver, pane, effort string) (err error) {
-	box, err := d.ReadBox(ctx, pane)
-	if err != nil || box.Draft() && !box.Seen() {
-		// No box seen with colors: a picker left open may hide it. Closed, the box is read again.
-		if closed, cerr := d.StrayPicker(ctx, pane); cerr != nil {
-			return cerr
-		} else if closed {
-			box, err = d.ReadBox(ctx, pane)
-		}
-	}
-	if err != nil {
-		return err
-	}
-	if box.Draft() {
-		return d.DraftRefusal(box)
-	}
-	if d.AwaitingInput(pane) {
-		return effortDialog(ctx, d)
-	}
-	if !d.CanTypeText(pane) { // a host that types only whole submissions (herdr-core): the command is one
-		if err := d.HostPrompt(ctx, pane, "/effort"); err != nil {
-			if r := d.DeliveryRefusal(err); r != nil {
-				return r
-			}
-			return err
-		}
-	} else {
-		if err := d.SendText(ctx, pane, "/effort"); err != nil {
-			return err
-		}
-		d.Wait(300 * time.Millisecond)
-		s, err := d.ReadPane(ctx, pane)
-		if err != nil {
-			return err
-		}
-		if d.AwaitingInput(pane) || screen.Choosing(s) || screen.ParseDialog(s) != nil {
-			return effortDialog(ctx, d)
-		}
-		if err := d.SendKeys(ctx, pane, "enter"); err != nil {
-			return err
-		}
-	}
-	// From here the picker may be on the screen, or come up late: whatever went wrong, it is not left there.
-	pickerGone := false // seen closed after the confirm: what went wrong came after it
-	defer func() {
-		if err == nil || pickerGone {
-			return
-		}
-		if cerr := d.ClosePicker(ctx, pane); cerr != nil {
-			d.Logf("pane %s: the /effort picker may still be open after %v: %v", pane, err, cerr)
-		}
-	}()
-	var picker string
-	var levels []string
-	for range 15 {
-		d.Wait(200 * time.Millisecond)
-		if s, err := d.ReadPane(ctx, pane); err == nil {
-			if picker = effortPicker(s); picker != "" {
-				levels = pickerLevels(s)
-				break
-			}
-		}
-	}
-	if picker == "" {
-		return ErrEffortPickerNotOpen
-	}
-	if d.AwaitingInput(pane) {
-		return effortDialog(ctx, d)
-	}
-	if effort == EffortAuto {
-		if err := pickDefaultEffort(ctx, d, pane); err != nil {
-			return err
-		}
-	} else if !slices.Contains(levels, effort) {
-		return d.Refuse("bad_request", i18n.T(i18n.From(ctx), "assistant-execution.refusal_effort_unsupported", i18n.Args{"runtime": "Claude Code", "effort": effort, "supported": strings.Join(levels, ", ")}), rawJSON(refusalData{Delivered: "none"}))
-	} else if err := d.SendKeys(ctx, pane, pickerKeys(levels, effort)...); err != nil {
-		return err
-	}
-	d.Wait(150 * time.Millisecond)
-	s, err := d.ReadPane(ctx, pane)
-	if err != nil {
-		return err
-	}
-	if d.AwaitingInput(pane) {
-		return effortDialog(ctx, d)
-	}
-	selected := effortPicker(s)
-	if selected == "" || selected != picker && (selected == "list" || picker == "list") {
-		return ErrEffortPickerNotOpen
-	}
-	confirm, _ := effortConfirmKey(selected, false, "")
-	if err := d.SendKeys(ctx, pane, confirm); err != nil {
-		return err
-	}
-	for range 15 {
-		d.Wait(200 * time.Millisecond)
-		s, err := d.ReadPane(ctx, pane)
-		if err == nil && effortPicker(s) == "" {
-			pickerGone = true
-			return EffortOutcome(s, effort)
-		}
-	}
-	return ErrEffortPickerStuck
-}
-
-// pickDefaultEffort walks the open /effort picker from the left until its
-// marker is on the model's default level (the picker shows
-// EffortPickerDefaultHint under it). That is auto for this session.
-func pickDefaultEffort(ctx context.Context, d PaneDriver, pane string) error {
-	if err := d.SendKeys(ctx, pane, EffortPickerKeys(effortPickerLevels[0])...); err != nil {
-		return err
-	}
-	for i := range effortPickerLevels {
-		if i > 0 {
-			if err := d.SendKeys(ctx, pane, "right"); err != nil {
-				return err
-			}
-		}
-		d.Wait(200 * time.Millisecond)
-		s, err := d.ReadPane(ctx, pane)
-		if err != nil {
-			return err
-		}
-		if d.AwaitingInput(pane) || effortPicker(s) == "" {
-			return ErrEffortPickerNotOpen
-		}
-		if strings.Contains(s, EffortPickerDefaultHint) {
-			return nil
-		}
-	}
-	return fmt.Errorf("思考强度的选择器里没找到模型的默认档位（可能被组织设置覆盖了），已取消")
-}
-
 // StoppedState is the slice of a session's persisted state the stopped-settings
 // decision reads: its launcher (for model resolution) and its current model.
 type StoppedState struct {
@@ -740,11 +308,6 @@ type StoppedSettingsPort interface {
 	ModesOf(id string) (mode, effort string)
 	PickedModel(id string) string
 	NowNano() int64
-	// UpdateExisting applies patch to an existing record; reports whether the
-	// record was present and updated.
-	UpdateExisting(id string, patch StoppedSettingsPatch) bool
-	// CreateExternal creates the external-resume record carrying patch.
-	CreateExternal(id, cwd string, patch StoppedSettingsPatch)
 	SetRestartCleared(id string)
 	NoteModes(id, mode, effort string)
 	ClearMemoryModel(id string)
@@ -755,12 +318,17 @@ type StoppedSettingsPort interface {
 	Logf(format string, args ...any)
 }
 
+// StoppedChoices is the record store seam for SaveStoppedSettings.
+type StoppedChoices interface {
+	SaveStoppedChoice(id, cwd string, had bool, mode, prevMode, effort, requestedModel, storedModel string, modeAt int64) bool
+}
+
 // SaveStoppedSettings records permission_mode, model and/or effort picks on a
 // stopped Claude Code terminal session so they take effect on its next Resume
 // or send-triggered start. It is the port-driven body of the node's
 // saveStoppedClaudeSettings; the gate order and returned (saved, changed) are
 // unchanged.
-func SaveStoppedSettings(ctx context.Context, p StoppedSettingsPort, id, model, mode, effort string) (saved, changed bool, err error) {
+func SaveStoppedSettings(ctx context.Context, p StoppedSettingsPort, rows StoppedChoices, id, model, mode, effort string) (saved, changed bool, err error) {
 	model = strings.TrimSpace(model)
 	if !p.ValidID(id) || (model == "" && mode == "" && effort == "") || p.IsAssistantSession(id) || p.IsRuntimeAssistant(id) {
 		return false, false, nil
@@ -835,19 +403,21 @@ func SaveStoppedSettings(ctx context.Context, p StoppedSettingsPort, id, model, 
 	if picked := p.PickedModel(id); picked != "" {
 		prevModel = picked
 	}
-	patch := newStoppedSettingsPatch(mode, effort, model, storedModel, p.NowNano(), prevMode, prevEffort, prevModel)
-	if had {
-		if !p.UpdateExisting(id, patch) {
-			return false, false, nil
-		}
-	} else {
-		cwd := p.SessionCwd(id)
+	modeAt := p.NowNano()
+	changedAny := (mode != "" && mode != prevMode) ||
+		(effort != "" && effort != prevEffort) ||
+		(model != "" && storedModel != prevModel)
+	cwd := ""
+	if !had {
+		cwd = p.SessionCwd(id)
 		if cwd == "" {
 			if transcript := p.TranscriptPath(id); transcript != "" {
 				cwd = p.TranscriptCwd(transcript)
 			}
 		}
-		p.CreateExternal(id, cwd, patch)
+	}
+	if !rows.SaveStoppedChoice(id, cwd, had, mode, prevMode, effort, model, storedModel, modeAt) && had {
+		return false, false, nil
 	}
 	p.SetRestartCleared(id)
 	if mode != "" || effort != "" {
@@ -865,7 +435,6 @@ func SaveStoppedSettings(ctx context.Context, p StoppedSettingsPort, id, model, 
 	}
 	p.ForgetOfflineScan()
 	p.NotifySessions()
-	changedAny := patch.ChangedAny()
 	p.Logf("session %s: not running; recorded mode=%q effort=%q model=%q to apply on next start", id, mode, effort, model)
 	return true, changedAny, nil
 }
@@ -919,6 +488,12 @@ func (s RuntimeSession) GuestRoom() string { return s.guestRoom }
 // ModesGate is the read/validation/refusal projection side of a mode update:
 // session facts, origin/agent classification, the mode/effort validators and
 // the node's coded/i18n error projection.
+// guestRevoker is the state deletion entry mode escalation uses; the node
+// state owns the revocation tombstone and its ordering.
+type guestRevoker interface {
+	RevokeGuest(id, kind, cwd string)
+}
+
 // UpdatePorts is the port the mode-update engine runs against.
 type UpdatePorts interface {
 	AwaitStateLoaded(ctx context.Context) error
@@ -943,22 +518,13 @@ type UpdatePorts interface {
 	DialogMessage() string
 	GuestAgentError() error
 	NoteModes(id, mode, effort string)
-	PersistModes(id, mode, effort string, explicit bool)
-	PersistModesWithModelEffort(id, cwd, mode, effort string, explicit bool)
+	KeepModes(id, mode, effort string, explicit bool)
 	NotifySessions()
 	SetAutoDegraded(id string, degraded bool)
 	SetRuntimeModeAck(id string, handle any, mode string)
-	SetProcModelEffort(proc any, effort string, set bool)
-	RevokeGuest(id, kind string)
-	SessionProc(id string) any
-	ProcAlive(proc any) bool
-	ProcAgent(proc any) string
-	HoldProcSettings(proc any) (release func())
-	ProcEffortRestart(proc any, effort string) bool
-	ProcNeedsRestart(proc any, mode string) bool
-	ProcTuiOnly(proc any) bool
-	StopIdleForModeRestart(id string, proc any) (stopped, replaced bool)
-	ApplyAssistantModes(ctx context.Context, proc any, mode, effort string) error
+	// EditAssistant changes the settings of a conversation this computer's own process runs, or ran last. handled is
+	// false for one a runtime runs.
+	EditAssistant(ctx context.Context, id, mode, effort string, isGuest bool) (handled bool, err error)
 	CcPluginSetSettings(ctx context.Context, id, model, effort string) (handled bool, err error)
 	CanBypassKnown(ctx context.Context, id string) (canBypass, procKnown bool)
 	Restartable(ctx context.Context, id string) error
@@ -981,8 +547,6 @@ type UpdatePorts interface {
 	SetTerminalEffort(ctx context.Context, id, pane, effort string, pending *bool, queued bool) error
 	Belongs(id string) (handle any, label string)
 	RuntimeSessionFields(id string) RuntimeSession
-	OwnerOf(id string) any
-	RuntimeSessionID(id string) bool
 	RuntimeSupportsGuest(handle any) bool
 	RuntimeSupportsInbox(handle any) bool
 	ValidateGuestRuntimePolicy(isRoom bool, kind string, tools []string, cwd string) error
@@ -1010,7 +574,7 @@ type UpdatePorts interface {
 // UpdateModes is the port-driven body of the node's updateModesWithInput. It
 // preserves the exact gate order, lock scope, call ordering and early returns;
 // every effect, lock and projection is supplied by ports.
-func UpdateModes(ctx context.Context, id, mode, effort string, pending, changed *bool, appliedKind *string, queued any, p UpdatePorts) error {
+func UpdateModes(ctx context.Context, id, mode, effort string, pending, changed *bool, appliedKind *string, queued any, p UpdatePorts, rows guestRevoker) error {
 	markChanged := func() {
 		if changed != nil {
 			*changed = true
@@ -1072,14 +636,6 @@ func UpdateModes(ctx context.Context, id, mode, effort string, pending, changed 
 				}
 			}
 		}
-		if !isGuest && !p.RuntimeAssistant(id) && p.ConversationAgent(id) == "codex" {
-			if proc := p.SessionProc(id); proc != nil && p.ProcAgent(proc) == "codex" {
-				defer p.HoldProcSettings(proc)()
-			}
-			if _, _, err := p.TryCodexEffort(ctx, id, mode, effort); err != nil {
-				return err
-			}
-		}
 		isInbox := p.AssistantOrigin(id) == "inbox" && !isGuest
 		if isInbox && mode == "plan" && p.ConversationAgent(id) == "traex" {
 			return p.Refuse("modes_unsupported", "TRAE CLI Inbox does not support plan mode", rawJSON(refusalData{Delivered: "none"}))
@@ -1087,42 +643,8 @@ func UpdateModes(ctx context.Context, id, mode, effort string, pending, changed 
 		if isInbox && (mode == "plan" || mode == "auto") && (p.RuntimeAssistant(id) || p.ConversationAgent(id) == "agy") {
 			return fmt.Errorf("Antigravity Inbox does not support %s mode", mode)
 		}
-		proc := p.SessionProc(id)
-		if proc != nil && p.ProcAlive(proc) && p.ProcAgent(proc) == "claude" {
-			defer p.HoldProcSettings(proc)()
-			effortRestart := p.ProcEffortRestart(proc, effort) // an interactive process's effort (assistant_tui.go)
-			prevMode := ""
-			if mode == proto.ModePlan {
-				prevMode, _ = p.ModesOf(id)
-			}
-			if effortRestart && !p.ProcNeedsRestart(proc, mode) {
-				p.PreservePlanThen(id, prevMode, mode)
-				p.NoteModes(id, mode, effort)
-				p.PersistModesWithModelEffort(id, "", mode, effort, true)
-				p.StopIdleForModeRestart(id, proc)
-				p.NotifySessions()
-				markChanged()
-				return nil // an active one restarts with it at the next idle message
-			}
-			if p.ProcNeedsRestart(proc, mode) {
-				// bypassPermissions requires a new process, as does any mode for interactive Claude Code. Record the
-				// choice while holding the same lock as ordinary changes, so an older ACK cannot overwrite it.
-				p.PreservePlanThen(id, prevMode, mode)
-				p.NoteModes(id, mode, "")
-				p.PersistModes(id, mode, "", true)
-				tui := p.ProcTuiOnly(proc)
-				stopped, replaced := p.StopIdleForModeRestart(id, proc)
-				if stopped || replaced || tui {
-					p.NoteModes(id, "", effort)
-					p.PersistModesWithModelEffort(id, "", "", effort, false)
-					p.NotifySessions()
-					markChanged()
-					return nil // an active or replaced process restarts with it at the next idle message
-				}
-				mode = "" // Keep the active turn; the next idle message restarts it in bypass mode.
-			}
-			p.PreservePlanThen(id, prevMode, mode)
-			if err := p.ApplyAssistantModes(ctx, proc, mode, effort); err != nil {
+		if handled, err := p.EditAssistant(ctx, id, mode, effort, isGuest); handled {
+			if err != nil {
 				return err
 			}
 			markChanged()
@@ -1134,140 +656,134 @@ func UpdateModes(ctx context.Context, id, mode, effort string, pending, changed 
 			prevMode, _ = p.ModesOf(id)
 		}
 		autoDegraded := false
-		if p.RuntimeAssistant(id) || (isGuest && (p.RuntimeSessionID(id) || p.OwnerOf(id) != nil)) {
-			h, label := p.Belongs(id)
-			if (isInbox || isGuest) && h == nil {
-				st := p.RuntimeSessionFields(id)
-				if label == "" {
-					label = st.Launcher()
-				}
-				return p.RuntimeAwayError(ctx, label)
+		h, label := p.Belongs(id)
+		if (isInbox || isGuest) && h == nil {
+			st := p.RuntimeSessionFields(id)
+			if label == "" {
+				label = st.Launcher()
 			}
-			if !isGuest && mode != "" && p.IsDispatchReadonly(id) {
-				return ReadonlyModesRefused(ctx, p)
+			return p.RuntimeAwayError(ctx, label)
+		}
+		if !isGuest && mode != "" && p.IsDispatchReadonly(id) {
+			return ReadonlyModesRefused(ctx, p)
+		}
+		if h != nil {
+			if isGuest && !p.RuntimeSupportsGuest(h) {
+				return p.GuestAgentError()
 			}
-			if h != nil {
-				if isGuest && !p.RuntimeSupportsGuest(h) {
-					return p.GuestAgentError()
+			if isInbox && !p.RuntimeSupportsInbox(h) {
+				return p.RefuseI18n(ctx, "launcher_incompatible", "rpc-errors.inbox_launcher_unsupported",
+					rawJSON(refusalData{Retryable: boolPtr(false), Reason: "inbox_launcher_unsupported"}))
+			}
+			st := p.RuntimeSessionFields(id)
+			if isGuest {
+				if err := p.ValidateGuestRuntimePolicy(isRoom, guestKind, guestTools, guestCwd); err != nil {
+					return err
 				}
-				if isInbox && !p.RuntimeSupportsInbox(h) {
-					return p.RefuseI18n(ctx, "launcher_incompatible", "rpc-errors.inbox_launcher_unsupported",
-						rawJSON(refusalData{Retryable: boolPtr(false), Reason: "inbox_launcher_unsupported"}))
-				}
-				st := p.RuntimeSessionFields(id)
-				if isGuest {
-					if err := p.ValidateGuestRuntimePolicy(isRoom, guestKind, guestTools, guestCwd); err != nil {
-						return err
-					}
-					guestKind = p.GuestRuntimeKind(guestKind)
-				}
-				cwd := guestCwd
-				if !isGuest {
-					cwd = p.RuntimeAssistantCwd(id)
-				}
-				sendMode := mode
-				if isGuest {
-					sendMode = "default"
-				}
-				params := map[string]json.RawMessage{
-					"session_id": rawJSON(id), "permission_mode": rawJSON(sendMode),
-					"effort": rawJSON(effort), "assistant": rawJSON(true),
-				}
-				if isGuest {
-					if env := p.GuestEnv(h); env != nil {
-						params["env"] = rawJSON(env)
-					}
-				} else if env := p.AssistantEnv(h, cwd, id); env != nil {
+				guestKind = p.GuestRuntimeKind(guestKind)
+			}
+			cwd := guestCwd
+			if !isGuest {
+				cwd = p.RuntimeAssistantCwd(id)
+			}
+			sendMode := mode
+			if isGuest {
+				sendMode = "default"
+			}
+			params := map[string]json.RawMessage{
+				"session_id": rawJSON(id), "permission_mode": rawJSON(sendMode),
+				"effort": rawJSON(effort), "assistant": rawJSON(true),
+			}
+			if isGuest {
+				if env := p.GuestEnv(h); env != nil {
 					params["env"] = rawJSON(env)
 				}
-				augmented, err := p.ApplyAgySessionParams(ctx, h, id, st.Launcher(), rawJSON(params))
-				if err != nil {
-					return err
-				}
-				var enriched map[string]json.RawMessage
-				_ = json.Unmarshal(augmented, &enriched)
-				maps.Copy(params, enriched)
-				if isInbox {
-					modeToken := p.RandHex(16)
-					pendingOrigin := p.BeginOrigin(h, modeToken, "inbox", st.Launcher(), cwd, id)
-					defer p.AbortOrigin(pendingOrigin)
-					params["origin"] = rawJSON("inbox")
-					params["origin_token"] = rawJSON(modeToken)
-					params["inbox_policy"] = rawJSON(p.InboxRuntimePolicy(cwd))
-				}
-				var pendingGuest any
-				if isGuest {
-					modeGuestToken := p.RandHex(16)
-					pendingGuest = p.BeginGuest(h, modeGuestToken, guestKind, guestTools, st.Launcher(), cwd, st.GuestRoom(), id)
-					defer p.AbortGuest(pendingGuest)
-					params["guest_policy"] = rawJSON(p.GuestPolicy(guestKind, slices.Clone(guestTools), cwd))
-					params["guest_token"] = rawJSON(modeGuestToken)
-				}
-				if mode != "" {
-					p.SetRuntimeModeAck(id, h, "") // a switch in flight confirms nothing until the runtime answers (#25843)
-				}
-				permMode, enforcedMode, err := p.CallSessionModes(ctx, h, rawJSON(params))
-				if err != nil && !isInbox && !isGuest && mode == "auto" && p.RuntimeAgent(h) == "agy" && p.IsAgyAutoUnavailable(err) {
-					params["permission_mode"] = rawJSON("bypassPermissions")
-					var retryErr error
-					permMode, enforcedMode, retryErr = p.CallSessionModes(ctx, h, rawJSON(params))
-					err = retryErr
-					if err == nil && permMode == "" {
-						permMode = "bypassPermissions"
-					}
-				}
-				if isGuest && err != nil {
-					if attestedID, ok := p.AbortGuestIfUnattested(pendingGuest); ok && attestedID != "" {
-						p.CloseUnattested(ctx, h, attestedID)
-					}
-					return err
-				}
-				if isInbox && err != nil {
-					return err
-				}
-				if err != nil {
-					var rpcErr *rpc.Error
-					if errors.As(err, &rpcErr) && (rpcErr.Code == "readonly_unsupported" || rpcErr.Code == proto.CodeModesUnsupported) {
-						return err
-					}
-				}
-				if err == nil && isGuest && guestModeEscalation(permMode) {
-					p.RevokeGuest(id, guestKind)
-					p.CloseUnattested(ctx, h, id)
-					return errors.New("guest runtime session escalated permission mode")
-				}
-				if !isGuest && p.IsDispatchReadonly(id) {
-					// An unchanged reply confirms the lock. Never cache it as a new mode.
-					p.ClearPendingPlan(h, id)
-					p.SetRuntimeModeAck(id, h, "")
-					if !ReadonlyModesReplyAllowed(requestedMode, permMode, enforcedMode) {
-						return ReadonlyModesRefused(ctx, p)
-					}
-					mode = ""
-				} else if err == nil {
-					mode, autoDegraded = reconcileRuntimeMode(permMode, requestedMode, mode, isInbox, isGuest)
-				}
-				if err == nil && mode != "" {
-					p.ClearPendingPlan(h, id)
-					if !isGuest {
-						p.SetRuntimeModeAck(id, h, mode) // what the runtime answered it applies (#25843)
-					}
+			} else if env := p.AssistantEnv(h, cwd, id); env != nil {
+				params["env"] = rawJSON(env)
+			}
+			augmented, err := p.ApplyAgySessionParams(ctx, h, id, st.Launcher(), rawJSON(params))
+			if err != nil {
+				return err
+			}
+			var enriched map[string]json.RawMessage
+			_ = json.Unmarshal(augmented, &enriched)
+			maps.Copy(params, enriched)
+			if isInbox {
+				modeToken := p.RandHex(16)
+				pendingOrigin := p.BeginOrigin(h, modeToken, "inbox", st.Launcher(), cwd, id)
+				defer p.AbortOrigin(pendingOrigin)
+				params["origin"] = rawJSON("inbox")
+				params["origin_token"] = rawJSON(modeToken)
+				params["inbox_policy"] = rawJSON(p.InboxRuntimePolicy(cwd))
+			}
+			var pendingGuest any
+			if isGuest {
+				modeGuestToken := p.RandHex(16)
+				pendingGuest = p.BeginGuest(h, modeGuestToken, guestKind, guestTools, st.Launcher(), cwd, st.GuestRoom(), id)
+				defer p.AbortGuest(pendingGuest)
+				params["guest_policy"] = rawJSON(p.GuestPolicy(guestKind, slices.Clone(guestTools), cwd))
+				params["guest_token"] = rawJSON(modeGuestToken)
+			}
+			if mode != "" {
+				p.SetRuntimeModeAck(id, h, "") // a switch in flight confirms nothing until the runtime answers (#25843)
+			}
+			permMode, enforcedMode, err := p.CallSessionModes(ctx, h, rawJSON(params))
+			if err != nil && !isInbox && !isGuest && mode == "auto" && p.RuntimeAgent(h) == "agy" && p.IsAgyAutoUnavailable(err) {
+				params["permission_mode"] = rawJSON("bypassPermissions")
+				var retryErr error
+				permMode, enforcedMode, retryErr = p.CallSessionModes(ctx, h, rawJSON(params))
+				err = retryErr
+				if err == nil && permMode == "" {
+					permMode = "bypassPermissions"
 				}
 			}
-			if !isGuest && (requestedMode != "" || (mode != "" && mode != proto.ModeDefault)) && p.IsDispatchReadonly(id) {
-				return ReadonlyModesRefused(ctx, p)
+			if isGuest && err != nil {
+				if attestedID, ok := p.AbortGuestIfUnattested(pendingGuest); ok && attestedID != "" {
+					p.CloseUnattested(ctx, h, attestedID)
+				}
+				return err
+			}
+			if isInbox && err != nil {
+				return err
+			}
+			if err != nil {
+				var rpcErr *rpc.Error
+				if errors.As(err, &rpcErr) && (rpcErr.Code == "readonly_unsupported" || rpcErr.Code == proto.CodeModesUnsupported) {
+					return err
+				}
+			}
+			if err == nil && isGuest && guestModeEscalation(permMode) {
+				rows.RevokeGuest(id, guestKind, "")
+				p.CloseUnattested(ctx, h, id)
+				return errors.New("guest runtime session escalated permission mode")
+			}
+			if !isGuest && p.IsDispatchReadonly(id) {
+				// An unchanged reply confirms the lock. Never cache it as a new mode.
+				p.ClearPendingPlan(h, id)
+				p.SetRuntimeModeAck(id, h, "")
+				if !ReadonlyModesReplyAllowed(requestedMode, permMode, enforcedMode) {
+					return ReadonlyModesRefused(ctx, p)
+				}
+				mode = ""
+			} else if err == nil {
+				mode, autoDegraded = reconcileRuntimeMode(permMode, requestedMode, mode, isInbox, isGuest)
+			}
+			if err == nil && mode != "" {
+				p.ClearPendingPlan(h, id)
+				if !isGuest {
+					p.SetRuntimeModeAck(id, h, mode) // what the runtime answered it applies (#25843)
+				}
 			}
 		}
+		if !isGuest && (requestedMode != "" || (mode != "" && mode != proto.ModeDefault)) && p.IsDispatchReadonly(id) {
+			return ReadonlyModesRefused(ctx, p)
+		}
 		p.PreservePlanThen(id, prevMode, mode)
-		p.NoteModes(id, mode, effort)
-		p.PersistModesWithModelEffort(id, "", mode, effort, true)
+		p.KeepModes(id, mode, effort, true)
 		if autoDegraded {
 			p.SetAutoDegraded(id, true)
 		} else if requestedMode != "" {
 			p.SetAutoDegraded(id, false)
-		}
-		if effort != "" && proc != nil && p.ProcAlive(proc) {
-			p.SetProcModelEffort(proc, effort, false)
 		}
 		p.NotifySessions()
 		markChanged()
@@ -1456,65 +972,4 @@ func UpdateModes(ctx context.Context, id, mode, effort string, pending, changed 
 		p.NotifySessions()
 	}
 	return nil
-}
-
-// PlanWatchPort supplies the node operations planAfterTerminal needs while watching a terminal plan dialog.
-type PlanWatchPort interface {
-	PaneFor(ctx context.Context, id string) (string, error)
-	ReadPane(ctx context.Context, pane string) (string, error)
-	TuiSetMode(ctx context.Context, id, pane, mode string) (bool, error)
-	NoteModes(id, mode, effort string)
-	NotifySessions()
-}
-
-// WatchPlanAfterTerminal polls the TUI footer while a plan card is open: when the terminal decides the plan
-// it calls decidedHere once and moves the session to want if the terminal picked another mode.
-func WatchPlanAfterTerminal(watchDur, every, setDur time.Duration, id, shortID, want string, decidedHere func(), p PlanWatchPort) (stop func()) {
-	ctx, cancel := context.WithTimeout(context.Background(), watchDur)
-	go func() {
-		defer cancel()
-		t := time.NewTicker(every)
-		defer t.Stop()
-		told := false
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-t.C:
-			}
-			pane, err := p.PaneFor(ctx, id)
-			if err != nil {
-				return
-			}
-			screenText, err := p.ReadPane(ctx, pane)
-			if err != nil {
-				return
-			}
-			cur := TuiMode(screenText)
-			if cur == "" {
-				continue
-			}
-			if !told && decidedHere != nil {
-				told = true
-				decidedHere()
-			}
-			switch {
-			case cur == proto.ModePlan, want == "", cur == want:
-				return
-			default:
-				sctx, done := context.WithTimeout(context.Background(), setDur)
-				_, err := p.TuiSetMode(sctx, id, pane, want)
-				done()
-				if err != nil {
-					log.Printf("plan %s: approved in the terminal in %s, could not move to %s: %v", shortID, cur, want, err)
-					return
-				}
-				p.NoteModes(id, want, "")
-				p.NotifySessions()
-				log.Printf("plan %s: approved in the terminal in %s, moved to %s as its start said", shortID, cur, want)
-				return
-			}
-		}
-	}()
-	return cancel
 }

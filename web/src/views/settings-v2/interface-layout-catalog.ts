@@ -485,6 +485,13 @@ export const WORKBENCH_REGIONS: readonly WorkbenchRegionDef[] = [
         icon: "plus",
         defaultVisibility: "hidden",
       },
+      {
+        id: "core/navigation.conversation-direction-todo-tree",
+        titleKey: "settings-ui-layout.item_sidebar_conv_direction_todo_tree",
+        descKey: "settings-ui-layout.item_sidebar_conv_direction_todo_tree_desc",
+        icon: "todo",
+        defaultVisibility: "hidden",
+      },
     ],
   },
   {
@@ -1119,6 +1126,13 @@ export const WORKBENCH_REGIONS: readonly WorkbenchRegionDef[] = [
         icon: "columns",
         defaultVisibility: "hidden",
         formFactors: ["regular"],
+      },
+      {
+        id: "core/conversation.bot-chats",
+        titleKey: "settings-ui-layout.item_header_bot_chats",
+        descKey: "settings-ui-layout.item_header_bot_chats_desc",
+        icon: "chat",
+        defaultVisibility: "hidden",
       },
       {
         id: "protected/header.more",

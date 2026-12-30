@@ -31,19 +31,6 @@ const (
 	directionSourceLeader = "leader"
 )
 
-// directionSession is one owner-filed or leader-opened session. State is its own state when its computer is connected
-// and lists it, else one of the standings above.
-type directionSession struct {
-	MachineID string     `json:"machine_id"`
-	SessionID string     `json:"session_id"`
-	Title     string     `json:"title"`
-	Agent     string     `json:"agent,omitempty"`
-	Assistant bool       `json:"assistant,omitempty"`
-	Source    string     `json:"source"`
-	At        *time.Time `json:"at"`
-	State     string     `json:"state"`
-}
-
 type directionCandidate struct {
 	direction string
 	machine   string
@@ -92,7 +79,7 @@ func (s *Service) serveDirectionRead(w http.ResponseWriter, r *http.Request) {
 	dirs := tb.resolveEffectiveDirections(all, s.directionNames(ctx, cfg, titles, true))
 	out := convpins.NewDirectionRead(id, record.ShownName(titles[id].Title(), projects, projectsOK), record.Project, record.EndedAt, record.Notes, record.NotesAt, record.AutoReviewPolicy, record.Progress, []directionSession{})
 	for _, row := range tb.todos {
-		if dirs[row.ID] == id && (row.CancelledAt != nil || row.DoneAt != nil && row.closedForGood()) {
+		if dirs[row.ID] == id && (row.CancelledAt != nil || row.DoneAt != nil && row.ClosedForGood()) {
 			out.AddEnded(row.ID, row.Title, row.DoneAt, row.CancelledAt, row.Cancelled())
 		}
 	}
@@ -184,6 +171,12 @@ func (tb *treeBuild) treeConversationNames(ctx context.Context, cfg Settings, or
 			add(cmp.Or(t.ConversationID, t.Origin))
 		}
 	}
+	for _, id := range tb.deferred {
+		t := tb.todos[id].Todo
+		if tb.directionOf(t) == "" {
+			add(cmp.Or(t.ConversationID, t.Origin))
+		}
+	}
 	for _, origin := range origins {
 		if origin.Is(conversationhistory.OriginSpawned) {
 			add(origin.Ref())
@@ -235,7 +228,7 @@ func (s *Service) directionRulesNow(ctx context.Context, cfg Settings) (directio
 	if err != nil {
 		return directionRules{}, err
 	}
-	return directionRules{cfg: cfg, special: special, known: known, followers: s.taskFollowers()}, nil
+	return directionRules{cfg: cfg, special: special, known: known, followers: s.todos.taskFollowers(s.canonical)}, nil
 }
 
 // directionPlacements places the filed and leader-opened sessions of the directions keep accepts, by the rules of
@@ -512,7 +505,7 @@ func (s *Service) toolDirectionGet(ctx context.Context, self string, args json.R
 	dirs := tb.resolveEffectiveDirections(all, names)
 	var ids []string
 	for _, t := range all {
-		if dirs[t.ID] == id && !t.closedForGood() && !t.Cancelled() {
+		if dirs[t.ID] == id && !t.ClosedForGood() && !t.Cancelled() {
 			ids = append(ids, t.ID)
 		}
 	}

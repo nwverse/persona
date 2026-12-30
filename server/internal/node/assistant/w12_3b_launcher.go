@@ -8,7 +8,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"log"
 	"strings"
 	"time"
 
@@ -16,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/secretref"
 )
 
 // AwaitLocalLauncher asks a local launcher's program to initialize. One that
@@ -24,7 +24,7 @@ import (
 // exit the send path already has words for, or starts again, is left to it:
 // of a resume (a conversation that cannot be resumed says why itself), a
 // missing command, a session id still in use.
-func (p *Process) AwaitLocalLauncher(ctx context.Context, answerWait, stopWait time.Duration, resume bool, logger *log.Logger) error {
+func (p *Process) AwaitLocalLauncher(ctx context.Context, answerWait, stopWait time.Duration, resume bool) error {
 	wait, cancel := context.WithTimeout(ctx, answerWait)
 	err := p.Control(wait, map[string]any{"subtype": "initialize"})
 	cancel()
@@ -46,14 +46,14 @@ func (p *Process) AwaitLocalLauncher(ctx context.Context, answerWait, stopWait t
 	select {
 	case <-p.exitCh:
 	case <-time.After(stopWait):
-		logger.Printf("assistant %s: stopping launcher %s's unanswering program took too long", shortID(p.ID()), p.start.Launcher)
+		p.log("assistant %s: stopping launcher %s's unanswering program took too long", shortID(p.ID()), p.start.Launcher)
 	}
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
 	text := i18n.T(i18n.From(ctx), "node-assistant-start.local_no_answer", i18n.Args{"launcher": p.start.Launcher})
 	if lines := p.stderrLines(); len(lines) > 0 {
-		text += " " + nodekit.RedactSecrets(strings.Join(lines, " | "))
+		text += " " + secretref.MaskFreeText(strings.Join(lines, " | "))
 	}
 	return localLauncherRefusal(p.start.Launcher, text)
 }
@@ -68,11 +68,10 @@ func localLauncherRefusal(launcher, message string) error {
 
 // ConfirmExternalInitialize sends an external launcher's initialize request
 // within controlTimeout, stops the process group on failure and waits for it
-// to exit up to cleanupWait. A canceled parent context takes precedence and
-// is mapped through adapterError; a timeout is reported as adapter_timeout;
+// to exit up to cleanupWait. A canceled parent context takes precedence; a timeout is reported as adapter_timeout;
 // any other failure uses the start-failure classifier. A successful answer
 // returns nil.
-func (p *Process) ConfirmExternalInitialize(ctx context.Context, controlTimeout, cleanupWait time.Duration, adapterError func(error) error, logger *log.Logger) error {
+func (p *Process) ConfirmExternalInitialize(ctx context.Context, controlTimeout, cleanupWait time.Duration) error {
 	timeout, cancel := context.WithTimeout(ctx, controlTimeout)
 	err := p.Control(timeout, map[string]any{"subtype": "initialize"})
 	cancel()
@@ -86,10 +85,10 @@ func (p *Process) ConfirmExternalInitialize(ctx context.Context, controlTimeout,
 	select {
 	case <-p.exitCh:
 	case <-time.After(cleanupWait):
-		logger.Printf("assistant %s: external initialization cleanup budget exhausted", shortID(p.ID()))
+		p.log("assistant %s: external initialization cleanup budget exhausted", shortID(p.ID()))
 	}
 	if ctx.Err() != nil {
-		return adapterError(ctx.Err())
+		return ExternalRefusal(ctx, "adapter_unavailable")
 	}
 	if errors.Is(err, context.DeadlineExceeded) {
 		return ExternalRefusal(ctx, "adapter_timeout")

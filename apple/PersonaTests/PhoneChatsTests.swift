@@ -382,8 +382,11 @@ import Testing
         let workSection = try #require(grouped.groups.first(where: { $0.group.tag == "work" }))
         let readingSection = try #require(grouped.groups.first(where: { $0.group.tag == "reading" }))
         #expect(travelSection.sessions.map(\.sessionID) == ["t2", "t1"])
+        #expect(travelSection.waitingCount == 1)
         #expect(workSection.sessions.map(\.sessionID) == ["w1"])
+        #expect(workSection.waitingCount == 0)
         #expect(readingSection.sessions.isEmpty)
+        #expect(readingSection.waitingCount == 0)
         #expect(grouped.recent.map(\.sessionID) == ["r1", "a1"])
 
         let seen = [main.sessionID] + grouped.pinned.map(\.sessionID)

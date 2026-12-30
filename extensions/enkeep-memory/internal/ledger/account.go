@@ -14,7 +14,6 @@ import (
 
 // Accounting thresholds.
 const (
-	PromoteActiveMinDays     = 2  // extracted rules auto-promote proposed -> active at >= 2 distinct days
 	RecentViolationDays      = 14 // rolling window (inclusive) for RecentViol14d
 	PromoteHardRecentViol    = 2  // RecentViol14d >= 2 triggers rule_promote_hard / rule_sharpen
 	PromoteHardTotalViol     = 3  // ViolationCount >= 3 across >= 2 days also triggers rule_promote_hard
@@ -333,6 +332,11 @@ func resolveObservationPermissionPolarity(existing, text, hint string) string {
 func recordObservationWithPolicy(s *State, st *store.State, hydrateEntry *entry.Entry, ev ObservationEvent, asOfDay string, pol Policy) AccountResult {
 	var res AccountResult
 	if s == nil {
+		return res
+	}
+	// Daily, weekly and replay callers share this boundary. A summary or dispatch
+	// can be context, but cannot register a new occurrence of a personal rule.
+	if ev.Authority == entry.AuthAutomatedDispatch || ev.Source == entry.SrcMemory || strings.HasPrefix(ev.EvidenceRef, "memory/") {
 		return res
 	}
 	s.init()

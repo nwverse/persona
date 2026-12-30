@@ -3,6 +3,8 @@ import { t } from "../../i18n";
 import { ApiError, credentialOwner, enc, errorText, isTransient } from "../../lib/api";
 import { reconcileTodoAnswerRow } from "../../lib/accept-brief";
 import { answerTaken, recordedRefusal } from "../../lib/answer-taken";
+import { canonicalAskRound, sameAskRound } from "../../lib/ask-round";
+import { dropDecisionReplyDraft, readDecisionReplyDraft, writeDecisionReplyDraft } from "../../lib/card-drafts";
 import { preloadRoutedAnswer, sendRoutedAnswer } from "../../lib/feed";
 import { useComposition } from "../../lib/ime";
 import { apiOpTaskTwin } from "../../lib/ops-task-twin";
@@ -13,6 +15,7 @@ import type { Todo, TodoAsk } from "../../lib/todos";
 import { usePublicUIPlacements } from "../../lib/ui-placements-client";
 import { PHONE, useMedia } from "../../lib/viewport";
 import { Button, Spinner, cx } from "../../ui/atoms";
+import { DEFAULT_AUTO_TEXTAREA_MAX_HEIGHT, fitAutoTextarea } from "../../ui/AutoGrowingTextarea";
 import { Icon } from "../../ui/icons";
 import { CONVERSATION_DECISION_REPLY_IMAGES, projectConversationTaskTray } from "./conversation-task-tray-placements";
 import type { ReplyImageItem } from "./decision-reply-images";
@@ -23,47 +26,9 @@ export type ReplyTarget = { askId: string } | { conversation: string };
 const DECISION_REPLY_IMAGES_FEATURE = "decision_reply_images";
 const loadReplyImages = () => import("./decision-reply-images");
 
-const RFC3339 = /^(\d{4})-(\d{2})-(\d{2})[Tt](\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?(?:([Zz])|([+-])(\d{2}):(\d{2}))$/;
-const MAX_REPLY_HEIGHT = 112;
+export { sameAskRound } from "../../lib/ask-round";
 
-function parseRFC3339(raw: string): { sec: number; frac: string } | undefined {
-  const m = RFC3339.exec(raw);
-  if (!m) return undefined;
-  const year = Number(m[1]);
-  const month = Number(m[2]);
-  const day = Number(m[3]);
-  const hour = Number(m[4]);
-  const minute = Number(m[5]);
-  const second = Number(m[6]);
-  if (month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || minute > 59 || second > 59) return undefined;
-  let offsetMin = 0;
-  if (!m[8]) {
-    const offH = Number(m[10]);
-    const offM = Number(m[11]);
-    if (offH > 23 || offM > 59) return undefined;
-    offsetMin = (m[9] === "+" ? 1 : -1) * (offH * 60 + offM);
-  }
-  const utcMs = Date.UTC(year, month - 1, day, hour, minute, second);
-  const check = new Date(utcMs);
-  if (
-    check.getUTCFullYear() !== year ||
-    check.getUTCMonth() !== month - 1 ||
-    check.getUTCDate() !== day
-  ) {
-    return undefined;
-  }
-  return { sec: utcMs / 1000 - offsetMin * 60, frac: (m[7] ?? "").replace(/0+$/, "") };
-}
-
-/** Compare two ask round timestamps by exact instant (preserving sub-millisecond precision). */
-export function sameAskRound(a?: string, b?: string): boolean {
-  if (!a || !b) return false;
-  if (a === b) return true;
-  const pa = parseRFC3339(a);
-  const pb = parseRFC3339(b);
-  if (!pa || !pb) return false;
-  return pa.sec === pb.sec && pa.frac === pb.frac;
-}
+const MAX_REPLY_HEIGHT = DEFAULT_AUTO_TEXTAREA_MAX_HEIGHT;
 
 export function decisionReplyTarget(
   todo: ReplyTodo,
@@ -137,9 +102,9 @@ export function DecisionReply({
   const phone = useMedia(PHONE);
   const publicPlacements = usePublicUIPlacements();
   const taskTrayPlacements = useMemo(() => projectConversationTaskTray(publicPlacements, phone ? "compact" : "regular"), [publicPlacements, phone]);
-  const roundKey = `${todo.id}\u0000${ask.asked_at}`;
+  const roundKey = `${todo.manager ?? ""}\u0000${todo.id}\u0000${canonicalAskRound(ask.asked_at)}`;
   const [scope, setScope] = useState<{ key: string; epoch: number }>(() => ({ key: roundKey, epoch: 1 }));
-  const [draft, setDraft] = useState("");
+  const [draft, setDraft] = useState(() => readDecisionReplyDraft(todo.id, ask.asked_at, todo.manager));
   const [images, setImages] = useState<ReplyImageItem[]>([]);
   const [loadingImages, setLoadingImages] = useState(0);
   const [dragging, setDragging] = useState(false);
@@ -150,7 +115,7 @@ export function DecisionReply({
   const [uncertain, setUncertain] = useState(false);
   if (scope.key !== roundKey) {
     setScope({ key: roundKey, epoch: scope.epoch + 1 });
-    setDraft("");
+    setDraft(readDecisionReplyDraft(todo.id, ask.asked_at, todo.manager));
     setImages([]);
     setLoadingImages(0);
     setDragging(false);
@@ -241,29 +206,13 @@ export function DecisionReply({
   }, [focused]);
 
   useLayoutEffect(() => {
+    if (receipt) return;
+    writeDecisionReplyDraft(todo.id, ask.asked_at, draft, todo.manager);
+  }, [todo.id, ask.asked_at, todo.manager, draft, receipt]);
+
+  useLayoutEffect(() => {
     const el = fieldRef.current;
-    if (!el) return;
-    if (!draft) {
-      el.style.height = "";
-      return;
-    }
-    const border = Math.max(0, el.offsetHeight - el.clientHeight);
-    if (ime.composing) {
-      if (el.scrollHeight > el.clientHeight) {
-        el.style.height = `${Math.min(el.scrollHeight + border, MAX_REPLY_HEIGHT)}px`;
-      }
-      return;
-    }
-    const holder = el.parentElement;
-    const held = holder?.style.minHeight ?? "";
-    const holderHeight = holder?.getBoundingClientRect().height ?? 0;
-    if (holder && holderHeight > 0) holder.style.minHeight = `${holderHeight}px`;
-    const top = el.scrollTop;
-    el.style.height = "0px";
-    const measured = el.scrollHeight;
-    el.style.height = measured > 0 ? `${Math.min(measured + border, MAX_REPLY_HEIGHT)}px` : "";
-    el.scrollTop = top;
-    if (holder && holderHeight > 0) holder.style.minHeight = held;
+    if (el) fitAutoTextarea(el, draft, ime.composing, MAX_REPLY_HEIGHT);
   }, [draft, ime.composing, scope.epoch]);
 
   const updateImages = (updater: (prev: ReplyImageItem[]) => ReplyImageItem[]) => {
@@ -358,6 +307,7 @@ export function DecisionReply({
         if (!isCurrent()) return;
         settled = true;
         if (ownedLock.current?.seq === runSeq) ownedLock.current.settled = true;
+        dropDecisionReplyDraft(todo.id, ask.asked_at, todo.manager);
         setReceipt(answerReceipt(answerTaken(result.delivered)));
         onAnsweredRef.current?.();
         void refreshTodos();
@@ -371,6 +321,7 @@ export function DecisionReply({
         if (!isCurrent()) return;
         settled = true;
         if (ownedLock.current?.seq === runSeq) ownedLock.current.settled = true;
+        dropDecisionReplyDraft(todo.id, ask.asked_at, todo.manager);
         setReceipt(answerReceipt(answerTaken(delivered)));
         onAnsweredRef.current?.();
       }
@@ -381,6 +332,7 @@ export function DecisionReply({
       } else if (e instanceof ApiError && e.code === "ask_stale") {
         settled = true;
         if (ownedLock.current?.seq === runSeq) ownedLock.current.settled = true;
+        dropDecisionReplyDraft(todo.id, ask.asked_at, todo.manager);
         const row = e.body?.todo as Todo | undefined;
         if (row) reconcileTodoAnswerRow(row, todo.id, todo.manager);
         setReceipt(t("assistant-brief.handled"));

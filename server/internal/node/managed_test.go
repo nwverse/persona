@@ -9,10 +9,20 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
-	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/secretref"
 )
+
+// setManagedEntries replaces the managed catalog from a map keyed by launcher name.
+func setManagedEntries(n *Node, e map[string]proto.ManagedLauncher) {
+	list := make([]proto.ManagedLauncher, 0, len(e))
+	for _, v := range e {
+		list = append(list, v)
+	}
+	n.setManaged(list)
+}
 
 func TestManagedLauncherRunsThroughPersonad(t *testing.T) {
 	n := &Node{bin: "/opt/persona bin/personad"}
@@ -145,7 +155,7 @@ func TestManagedLauncherBearerAuth(t *testing.T) {
 	if !slices.Contains(env, "ANTHROPIC_AUTH_TOKEN=k") || !slices.Contains(env, "ANTHROPIC_API_KEY=") {
 		t.Fatalf("a bearer launcher's key goes in ANTHROPIC_AUTH_TOKEN, and ANTHROPIC_API_KEY is empty: %v", env)
 	}
-	if err := approveClaudeAPIKey(append(env, "CLAUDE_CONFIG_DIR="+t.TempDir())); err != nil {
+	if err := claude.ApproveAPIKey(append(env, "CLAUDE_CONFIG_DIR="+t.TempDir())); err != nil {
 		t.Fatalf("no API key, nothing to approve: %v", err)
 	}
 	// The --settings env (launcher_settings.go) carries the same: the key, and the other variable empty, so the user's
@@ -188,7 +198,7 @@ func TestRedactSecrets(t *testing.T) {
 		`export ANTHROPIC_API_KEY="$(<"$key_file")"`,
 		`export ANTHROPIC_MODEL="m1"`,
 	}, "\n")
-	got := nodekit.RedactSecrets(def)
+	got := secretref.MaskFreeText(def)
 	if strings.Contains(got, "sk-live-123") || strings.Contains(got, "=abc") {
 		t.Fatalf("a literal secret shows: %s", got)
 	}

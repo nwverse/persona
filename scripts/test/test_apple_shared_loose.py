@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Code that moved out of the Apple host into a Swift package does not flow back (#7891, #7895, #49263).
+"""Code that moved out of the Apple host into a Swift package does not flow back (#7891, #7895, #49263, #49264, #50042).
 
 Each group of files that moves adds its names here: the file may not reappear in its original directory,
 and no Swift file in the app or extensions may define the moved types again.
@@ -8,7 +8,11 @@ and no Swift file in the app or extensions may define the moved types again.
 """
 from pathlib import Path
 import re
+import sys
 import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from test_apple_module_refs import blank  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 APPLE = ROOT / "apple"
@@ -26,6 +30,12 @@ MOVED = {
         ["AppVersion.swift", "RequestClientMetadata.swift"],
         [],
         ["AppVersion", "RequestClientMetadata"],
+    ),
+    ("PersonaSettings", "PersonaSettings"): (
+        "Persona/Views/Settings",
+        ["ExtensionFieldValues.swift", "ExtensionChartGeometry.swift"],
+        [],
+        ["ExtensionFieldValues", "ExtensionChartGeometry"],
     ),
     ("PersonaWire", "PersonaWire"): (
         "Shared",
@@ -60,6 +70,44 @@ class MovedCodeStaysMoved(unittest.TestCase):
         for (_, target), (origin, files, dirs, _) in MOVED.items():
             for name in files + dirs:
                 self.assertFalse((APPLE / origin / name).exists(), f"{name} lives in {target}")
+
+    def test_settings_field_values_are_standalone(self):
+        host = APPLE / 'Persona/Views/Settings'
+        package = APPLE / 'Packages/PersonaSettings'
+        self.assertFalse((host / 'ExtensionFieldValues.swift').exists())
+        self.assertFalse((APPLE / 'PersonaTests/ExtensionFieldValuesTests.swift').exists())
+        tests = package / 'Tests/PersonaSettingsTests/ExtensionFieldValuesTests.swift'
+        for path in (tests, host / 'ExtensionFields.swift', host / 'ExtensionViewControlling.swift'):
+            self.assertIn('import PersonaSettings', path.read_text().splitlines(), path)
+
+    def test_settings_sources_stay_headless(self):
+        # The host supplies the clock and the page's zone. Only chart geometry needs the wire product.
+        for path in (APPLE / 'Packages/PersonaSettings/Sources').rglob('*.swift'):
+            code = blank(path.read_text())
+            imports = set(re.findall(r'\bimport\s+(\w+)', code))
+            expected = 'PersonaExtensionWire' if path.name == 'ExtensionChartGeometry.swift' else 'Foundation'
+            self.assertEqual(imports, {expected}, path)
+            self.assertNotRegex(code, r'@_exported\b', path)
+            self.assertNotRegex(code, r'\.(?:current|autoupdatingCurrent|now)\b|\bDate\(\)', path)
+
+    def test_only_chart_geometry_moves_with_its_tests(self):
+        host = APPLE / 'Persona/Views/Settings'
+        package = APPLE / 'Packages/PersonaSettings'
+        tests = package / 'Tests/PersonaSettingsTests/ExtensionChartGeometryTests.swift'
+        self.assertFalse((APPLE / 'PersonaTests' / tests.name).exists())
+        geometry_tests = blank(tests.read_text())
+        self.assertIn('struct ExtensionChartGeometryTests', geometry_tests)
+        self.assertEqual(set(re.findall(r'\bimport\s+(\w+)', geometry_tests)),
+                         {'Foundation', 'PersonaExtensionWire', 'PersonaSettings', 'Testing'})
+        self.assertNotRegex(geometry_tests, r'@_exported\b')
+        for path in (tests, host / 'ExtensionChartV17.swift', host / 'ExtensionComponents.swift'):
+            self.assertIn('import PersonaSettings', blank(path.read_text()).splitlines(), path)
+        self.assertTrue((APPLE / 'Persona/DesignSystem/DataChart.swift').is_file())
+        selection = APPLE / 'PersonaTests/DataChartSelectionTests.swift'
+        selection_tests = blank(selection.read_text())
+        self.assertIn('@testable import Persona', selection_tests.splitlines())
+        self.assertIn('struct DataChartSelectionTests', selection_tests)
+        self.assertFalse((tests.parent / selection.name).exists())
 
     def test_types_are_not_defined_again(self):
         owners = {t: target for (_, target), (_, _, _, types) in MOVED.items() for t in types}

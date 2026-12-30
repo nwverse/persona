@@ -16,7 +16,6 @@ import (
 	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/screen"
-	"github.com/nwverse/persona/server/internal/transcript"
 )
 
 // Against a real claude pane: PERSONA_LIVE_PANE=<pane> PERSONA_LIVE_WANT=<code or ""> [PERSONA_LIVE_CLEAR=<draft>]
@@ -196,8 +195,9 @@ func TestLiveTerminalRewind(t *testing.T) {
 	ctx := context.Background()
 	n := &Node{hosts: herdrHosts(herdr.New()), state: newState(),
 		panes: panes.SeededForTest(nil, map[string]host.Agent{id: {PaneID: pane, Agent: "claude", AgentStatus: "done"}}, nil),
-		paths: map[string]string{id: path}, metas: map[string]quickMeta{}, bgScans: map[string]*bgScan{},
-		files: map[string]*transcript.File{}, watches: map[string]*watch{}}
+		metas: map[string]quickMeta{}, bgScans: map[string]*bgScan{},
+		watches: map[string]*watch{}}
+	n.localTranscripts.Paths().Replace(map[string]string{id: path}, nil)
 	row := func() proto.Session {
 		for _, s := range n.sessionList(ctx, false) {
 			if s.SessionID == id {

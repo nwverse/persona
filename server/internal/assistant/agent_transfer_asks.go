@@ -16,7 +16,7 @@ import (
 // Owner-held cards keep their state; in-doubt relays retain their identity and cannot be replayed to the old recipient.
 // routingMu is held by the caller.
 func (s *Service) transferPendingAsks(ctx context.Context, t Todo) error {
-	return s.retargetPendingAsksLocked(ctx, "", t.Supervision.Supervisor, map[string]bool{t.ID: true}, t.Supervision.transferID)
+	return s.retargetPendingAsksLocked(ctx, "", t.Supervision.Supervisor, map[string]bool{t.ID: true}, t.Supervision.TransferID)
 }
 
 type transferRouteSnapshot struct {
@@ -30,7 +30,7 @@ func (s *Service) transferCardBelongsToTodo(tid, machine, session string) bool {
 		return false
 	}
 	canon := s.canonical(machine)
-	if t, ok := s.openTodoOfAgent(canon, session); ok && t.ID == tid {
+	if t, ok := s.todos.activeTodo([2]string{canon, session}); ok && t.ID == tid {
 		return true // precise active session->task binding
 	}
 	t, ok := s.todoNow(tid)
@@ -74,7 +74,7 @@ func (s *Service) retargetPendingAsksLocked(ctx context.Context, oldID, target s
 			return false
 		}
 		cur, ok := s.todoNow(todoID)
-		if !ok || cur.closedForGood() || cur.Cancelled() {
+		if !ok || cur.ClosedForGood() || cur.Cancelled() {
 			return false
 		}
 		if supervisorOf(cur) == target {
@@ -105,7 +105,7 @@ func (s *Service) retargetPendingAsksLocked(ctx context.Context, oldID, target s
 		}
 		escalation := g.Kind == sigEscalated || g.Kind == sigStuckEscalated || g.Kind == sigLeaderStuck || g.Kind == sigLeaderDown
 		changed, reset := supervisequeue.Retarget(oldID, target, &g.To, &g.Recipient, &g.RaisedBy, escalation,
-			g.Kind == sigAgentSendReplies || g.TaskResultID != "", g.Kind == sigReview, func() string { return s.digestTo(ctx, cfg, g) })
+			g.Kind == sigAgentSendReplies || g.TaskResultID != "", g.Kind == supervisequeue.SigReview, func() string { return s.digestTo(ctx, cfg, g) })
 		if reset {
 			g.batchTo, g.batchUntil = "", time.Time{}
 		}
@@ -142,7 +142,7 @@ func (s *Service) retargetPendingAsksLocked(ctx context.Context, oldID, target s
 	}
 	var fresh []superviseSignal
 	now := time.Now()
-	_, history, err := supervisequeue.LoadHistory(ctx, s.store(), &s.tasks.turns.judging, superviseDedupKey, &b.dedup)
+	_, history, err := supervisequeue.LoadHistory(ctx, s.store(), &s.tasks.judging, superviseDedupKey, &b.dedup)
 	if err != nil {
 		return err
 	}
@@ -157,7 +157,7 @@ func (s *Service) retargetPendingAsksLocked(ctx context.Context, oldID, target s
 		for id := range todos {
 			if cur, ok := s.todoNow(id); ok && supervisorOf(cur) == target && cur.Supervision != nil {
 				assignments[id] = true
-				snapshot.BindTransfer(id, cur.Supervision.transferID)
+				snapshot.BindTransfer(id, cur.Supervision.TransferID)
 			}
 		}
 	}
@@ -222,9 +222,9 @@ func (s *Service) retargetPendingAsksLocked(ctx context.Context, oldID, target s
 	b.mu.Unlock()
 	reviews := map[string]bool{}
 	for _, g := range slices.Concat(requeued, retargeted) {
-		if g.Kind == sigReview && !reviews[g.Todo] {
+		if g.Kind == supervisequeue.SigReview && !reviews[g.Todo] {
 			reviews[g.Todo] = true
-			s.retargetTurnSignalRecipient(ctx, g.Todo, target)
+			s.tasks.turns.Retarget(ctx, g.Todo, target)
 		}
 	}
 	return err
@@ -237,7 +237,7 @@ func (s *Service) currentSupervisorSignal(g superviseSignal) superviseSignal {
 		return g // a send already bound to a conversation keeps its destination
 	}
 	if g.Kind != sigAsk {
-		if t, ok := s.todoNow(g.Todo); ok && t.Supervision.assigned() && g.Kind != sigEscalated && g.Kind != sigStuckEscalated {
+		if t, ok := s.todoNow(g.Todo); ok && t.Supervision.Assigned() && g.Kind != sigEscalated && g.Kind != sigStuckEscalated {
 			to := t.Supervision.Supervisor
 			if (g.todoV2Wake() || isStop(g)) && s.agentSupervised(t) {
 				to = "" // the worker signal goes through leaderRoute to the assigned Agent session
@@ -255,7 +255,7 @@ func (s *Service) currentSupervisorSignal(g superviseSignal) superviseSignal {
 		g.To = to
 		g.batchTo, g.batchUntil = "", time.Time{}
 	} else if gone && step == "0" {
-		if t, ok := s.todoNow(g.Todo); ok && t.Supervision != nil && t.Supervision.assigned() {
+		if t, ok := s.todoNow(g.Todo); ok && t.Supervision != nil && t.Supervision.Assigned() {
 			g.To = t.Supervision.Supervisor
 		}
 	}

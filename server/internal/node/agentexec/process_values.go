@@ -89,13 +89,14 @@ type EndedTurn struct {
 // ProcessInput is one user message written to claude: its id, what the user wrote and the message's content
 // (the live snapshot, any images, the words) to write it again.
 type ProcessInput struct {
-	HubAt   time.Time // Original hub receipt, unchanged across process starts and queue rewrites.
-	ID      MessageID
-	Text    string
-	Images  []proto.Image
-	Content MessageContent
-	Queued  bool      // Claude Code said it queued it, and has not started it yet
-	At      time.Time // when it was written
+	DeliveryID wireids.ClientMsgID // Stable across fresh CLI lifecycle IDs.
+	HubAt      time.Time           // Original hub receipt, unchanged across process starts and queue rewrites.
+	ID         MessageID
+	Text       string
+	Images     []proto.Image
+	Content    MessageContent
+	Queued     bool      // Claude Code said it queued it, and has not started it yet
+	At         time.Time // when it was written
 	// supervision: the message came from the manager as a supervision message (its structured message source, not its
 	// words), so the manager can take it back while it has not started (assistantCancelSupervision).
 	Supervision bool
@@ -206,6 +207,28 @@ type CodexMessage struct {
 	Params CodexPayload          `json:"params"`
 	Result CodexPayload          `json:"result"`
 	Error  *nodeproto.CodexError `json:"error"`
+}
+
+// CodexAsk is one request of the app-server's own (an approval, a question) the node has not answered yet, as a
+// handover carries it.
+type CodexAsk struct {
+	ID        CodexRequestID `json:"id"`
+	Method    string         `json:"method"`
+	Params    CodexPayload   `json:"params,omitempty"`
+	ExpiresAt time.Time      `json:"expires_at"`
+}
+
+// SpareNeed is what a conversation about to start needs of a process kept warm for it. A warm one was started for an
+// ordinary conversation, with the built-in tools and memory of one.
+type SpareNeed struct {
+	Launcher, Cwd string
+	Fingerprint   string // of its execution on the process's launcher
+	WritePolicy   proto.AssistantWriteBoundary
+	SameProfile   bool // Claude Code: the process runs in its configuration directory
+	MCPRevision   string
+	Categories    CategoriesState
+	// ToolSearchRefused: the process's endpoint refused tool search since it started (#10365).
+	ToolSearchRefused bool
 }
 
 // ControlRequestID names a control request the node sent Claude Code.

@@ -87,7 +87,7 @@ func TestCodexStartWindowsLive(t *testing.T) {
 		t.Fatal(err)
 	}
 	n := &Node{dir: root, home: home, bin: bin, panes: panes.SeededForTest(nil, map[string]host.Agent{}, nil),
-		paths: map[string]string{}, state: newState()}
+		state: newState()}
 
 	prompt := codexLivePrompt()
 	// What startCodex writes on Windows (codex_start.go): line breaks as \n, controls inert.
@@ -322,7 +322,7 @@ func startLiveCodex(t *testing.T, n *Node, bin, cwd, prompt, name string, gitBas
 		if time.Since(answered) < time.Second {
 			return false
 		}
-		if keys := codexTrustKeys(text); keys != nil {
+		if keys := codexstart.TrustKeys(text); keys != nil {
 			t.Logf("%s: answering the folder trust dialog with %v", name, keys)
 			c.keys(t, keys...)
 			answered = time.Now()

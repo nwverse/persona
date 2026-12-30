@@ -498,8 +498,8 @@ func TestRuntimeItemsAndDeltasReachTheHub(t *testing.T) {
 	if err := json.Unmarshal(hub.items[0], &pushed); err != nil || !pushed.Update {
 		t.Fatalf("in-place update flag lost: %s (%v)", hub.items[0], err)
 	}
-	if n.runtimes.watching["session-4"] != 7 {
-		t.Fatalf("watched seq %d", n.runtimes.watching["session-4"])
+	if got := n.runtimes.watches.Load().Cursor("session-4"); got != 7 {
+		t.Fatalf("watched seq %d", got)
 	}
 }
 
@@ -1462,7 +1462,7 @@ func TestAgyPlanApprovalUpdatesPersistedMode(t *testing.T) {
 	// Lightweight node with n.state == nil and n.modes == nil must never panic on plan approval or mode.set.
 	light := &Node{runtimes: newRuntimeRegistry(), home: n.home}
 	lightConn := light.runtimes.add(nil)
-	lightConn.ready, lightConn.hello.Runtime, lightConn.hello.Agent = true, agyRuntimeID, agyAgent
+	readyAs(lightConn, agyRuntimeID, agyAgent)
 	light.runtimes.setSessions(lightConn, []proto.Session{{SessionID: extID, Agent: agyAgent}})
 	lightConn.notePendingPlanMode(extID, "acceptEdits", nil)
 	if !light.applyAgyPlanApprovedMode(lightConn, extID, pendingPlanMode{requested: "acceptEdits"}, "acceptEdits") {

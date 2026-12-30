@@ -10,19 +10,20 @@ concurrency:
 jobs:
   scripts:
     name: Scripts and guards shard ${{ matrix.shard }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 12
+    runs-on: persona-linux-heavy
+    timeout-minutes: 18
     strategy:
       fail-fast: false
-      max-parallel: 1
+      max-parallel: 4
       matrix:
-        shard: [0, 1]
+        shard: [0, 1, 2, 3]
     env:
       CI_PYTHON_SHARD_INDEX: ${{ matrix.shard }}
-      CI_PYTHON_SHARD_COUNT: '2'
+      CI_PYTHON_SHARD_COUNT: '4'
+      CI_PYTHON_JOBS: '8'
       # The lockfile-pinned TypeScript activates the heavier governance/ratchet suites; give them more than the
-      # 180s default per-suite cap on a loaded four-vCPU runner (the launcher still bounds the whole shard).
-      CI_PYTHON_SUITE_SECONDS: '300'
+      # 180s default per-suite cap (the launcher still bounds the whole shard).
+      CI_PYTHON_SUITE_SECONDS: '450'
     steps:
       # Full history so a branch dispatch can merge-base origin/main (#11489); file contents only at the tip
       # (blob:none), with the few base files a suite reads fetched on demand from the public repository.
@@ -55,14 +56,31 @@ jobs:
       - name: Install pinned Web TypeScript
         working-directory: web
         run: npm ci --ignore-scripts
-      - name: Expose the Swift toolchain's plist converter
+      - name: Expose the Swift toolchain's plist converter when installed
+        shell: bash
         run: |
-          swift_bin="$(dirname "$(readlink -f "$(command -v swift)")")"
-          if [ ! -x "$swift_bin/plutil" ] && [ -x /usr/share/swift/usr/bin/plutil ]; then
+          swift_bin=""
+          if command -v swift >/dev/null 2>&1; then
+            candidate="$(dirname "$(readlink -f "$(command -v swift)")")"
+            if [ -x "$candidate/plutil" ]; then
+              swift_bin="$candidate"
+            fi
+          fi
+          if [ -z "$swift_bin" ] && [ -x /usr/share/swift/usr/bin/plutil ]; then
             swift_bin=/usr/share/swift/usr/bin
           fi
-          "$swift_bin/plutil" -help >/dev/null
-          echo "$swift_bin" >> "$GITHUB_PATH"
+          if [ -n "$swift_bin" ]; then
+            "$swift_bin/plutil" -help >/dev/null
+            echo "$swift_bin" >> "$GITHUB_PATH"
+          fi
+      - name: Ensure bubblewrap sandbox tool is installed
+        shell: bash
+        run: |
+          if ! command -v bwrap >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends bubblewrap
+          fi
+          bwrap --version
       - name: Install workflow validator
         shell: bash
         run: |
@@ -76,13 +94,17 @@ jobs:
           tar -xzf "$archive" -C actionlint-bin actionlint
           printf '%s\n' "$RUNNER_TEMP/actionlint-bin" >> "$GITHUB_PATH"
       - name: Scripts and docs checks
-        run: scripts/ci/scripts.sh
+        shell: bash
+        run: |
+          # Avoid leaking a self-hosted runner's shared Git template alternates into temp repos created by tests.
+          unset GIT_TEMPLATE_DIR
+          scripts/ci/scripts.sh
   # The sharded lane above already runs these suites with TypeScript installed; this small independent job is
   # the explicit liveness gate for the TS-gated UI governance cases. It fails on any skip so a missing compiler
   # can never quietly turn the 65 gated tests into skipped passes again.
   ui-governance-ts:
     name: UI governance TypeScript tests
-    runs-on: ubuntu-latest
+    runs-on: persona-linux-fast
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4

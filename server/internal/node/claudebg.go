@@ -142,7 +142,7 @@ func (n *Node) inBlockedHerdrSession(c claudeProc, pass *listRound) bool {
 	}
 	env := paneEnvOfPID(c.pid)
 	sess := herdr.EnvSession(func(name string) string { return env[name] })
-	if !n.herdrSessionBlocked(sess) || n.isAssistantSessionIn(c.SessionID, pass) || n.keptSessions()[c.SessionID] {
+	if !n.herdrSessionBlocked(sess) || n.isAssistantSessionIn(c.SessionID, pass) || n.listPolicy.KeepHas(c.SessionID) {
 		return false
 	}
 	n.noteHerdrSessionID(c.SessionID, sess)
@@ -306,9 +306,7 @@ func (n *Node) claudeSessions(procs []claudeProc, rows []proto.Session, seen, li
 		n.decorateIn(&s, pass)
 		out = append(out, s)
 	}
-	n.mu.Lock()
-	n.outsideListed = listed
-	n.mu.Unlock()
+	n.listPolicy.ReplaceOutside(listed)
 	return out
 }
 
@@ -588,9 +586,7 @@ func (n *Node) liveClaudePane(c claudeProc, id string) string {
 const askTool = "AskUserQuestion"
 
 func (n *Node) isOutsideListed(id string) bool {
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	return n.outsideListed[id]
+	return n.listPolicy.OutsideHas(id)
 }
 
 // pokeOutsideSessionsAsync wakes the session watcher and schedules a serialized flush.
@@ -771,13 +767,11 @@ func (c claudeCLI) contextSources(s *proto.Session, detail bool) (profile, trans
 	if detail {
 		transcriptPath = n.transcriptPath(s.SessionID)
 	}
-	if dirs := n.cdirs; dirs != nil {
-		dirs.mu.Lock()
-		profile = dirs.bySession[s.SessionID].ConfigDir
-		dirs.mu.Unlock()
+	if env, ok := n.claudeDirsOwner().SessionEnvCached(s.SessionID); ok {
+		profile = env.ConfigDir
 	}
 	if profile == "" && !s.Assistant && (n.sessionScope != nil || os.Getenv("CLAUDE_CONFIG_DIR") != "") {
-		profile = n.defaultClaudeDir()
+		profile = n.claudeDirsOwner().DefaultDir()
 	}
 	n.mu.Lock()
 	defer n.mu.Unlock()

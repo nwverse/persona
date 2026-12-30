@@ -1,5 +1,14 @@
 # Lessons: testing and validation
 
+- In a `synctest` bubble, a goroutine waiting for a mutex keeps virtual time from advancing (#50413).
+  If the lock holder needs a timer, even its context deadline cannot fire. For offline fleet reads, load
+  preferences as `fleetStart` does so background retries do not compete for `sentMu` during a timed store read.
+
+- Parallel Go tests can print their failures in different orders (#50408). Two runs with the same seven
+  `archguard` failures wrote separate cache entries because the order became part of `-run`. Sort names when
+  building the comparison command and keep the original order for reporting. For a possible regression under
+  load, wait for the other reruns to finish before confirming it.
+
 - One package-level map keyed by the assistant's Service kept every service the root package's tests made, and a full run
   grew to 30.9 GB (#44525). A constructor that needs one component per service stores it on the service. The rest were
   timers hours away and channel run watchers, which `endLoops` (`fake_test.go`) ends with each test.
@@ -834,6 +843,15 @@ the call weighs before it sends it on), then trigger what it races with. A longe
 seeded their agent (which lists the sessions, and listing scans for the pane's data directory) and only then stubbed
 the clock and the scan, so the real scan recorded the real time and the earlier stubbed time never passed the rescan
 limit; both failed on every run (#17724, fixed by #17739).
+
+## `ctx, cancel := …` can write to the variable a goroutine reads (2026-12-30, #50659)
+
+At the top level of a function `ctx, cancel := context.WithTimeout(ctx, …)` declares only `cancel` and sets the parameter
+`ctx`. A goroutine started above it that uses `ctx` reads that same variable, so it may go by the shorter context. The
+tests passed, since both contexts carry the same values, and no lane runs these packages under `-race`. Give the second
+context a name of its own, run `go test -race` for a new goroutine, and keep a test that fails without the detector: a
+context's `fmt.Sprint` names what it is derived from, and `runtime.GOMAXPROCS(1)` lets the function get to the write first
+(`TestStartBotChatGoesByTheContextOfItsRequest`).
 
 ## Take a baseline after the background work already scheduled (2026-12-01, #19497, #19483, #19484)
 

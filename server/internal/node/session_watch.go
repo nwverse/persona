@@ -76,8 +76,8 @@ func (n *Node) watchFor(parent context.Context, id string, since int) (err error
 	defer func() {
 		n.deltaMu.Lock()
 		defer n.deltaMu.Unlock()
-		if text := n.execution().Output().Delta(id); err == nil && text != "" {
-			n.sendDelta(id, text)
+		if text, itemID := n.execution().Output().DeltaWithItem(id); err == nil && text != "" {
+			n.sendDeltaItem(id, text, itemID)
 		}
 	}()
 	_, dbHistory := n.codexSource(id)
@@ -225,7 +225,7 @@ func (n *Node) pushItems(id string, items []proto.Item, span transcript.Span) er
 		return err
 	}
 	n.mu.Lock()
-	f := n.files[id]
+	f := n.localTranscripts.Files().Get(id)
 	w := n.watches[id]
 	n.mu.Unlock()
 	items = n.applyBotmuxTurnsCached(id, f, items)
@@ -294,7 +294,7 @@ func (n *Node) unwatch(id string) {
 	if pw != nil {
 		pw.cancel()
 	}
-	n.suggests.DropNative(id)
+	n.listPolicy.Suggestions().DropNative(id)
 	n.liveUnwatched(id)
 }
 

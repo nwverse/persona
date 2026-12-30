@@ -37,15 +37,37 @@ func (p *Project) summaryOff() bool    { return p.SummaryPolicy == summaryOff }
 // checkProjectDetailWrite runs under metaMu, so the write and a policy change cannot pass each other.
 func (s *Store) checkProjectDetailWrite(slug, field string) error {
 	var p struct {
-		Mode string `json:"project_mode"`
+		Status string `json:"status"`
+		Mode   string `json:"project_mode"`
 	}
 	if _, err := readJSON(s.entityPath(KindProject, slug), &p); err != nil {
 		return err
+	}
+	if p.Status == "merged" {
+		return fmt.Errorf("project %s is merged: cannot save %s: %w", slug, field, ErrNotFound)
 	}
 	if p.Mode == referenceOnly {
 		return fmt.Errorf("%w: cannot save %s", ErrReferenceOnly, field)
 	}
 	return nil
+}
+
+// projectMemoryWriteTarget follows merges for delayed memory writes. The caller holds metaMu through persistence.
+func (s *Store) projectMemoryWriteTarget(slug, field string) (string, error) {
+	target, exists, err := s.resolveLiveProjectSlug(slug)
+	if err != nil {
+		return "", err
+	}
+	if exists && target == "" {
+		return "", fmt.Errorf("project %s is merged with no live target: %w", slug, ErrNotFound)
+	}
+	if target != "" {
+		slug = target
+	}
+	if err := s.checkProjectDetailWrite(slug, field); err != nil {
+		return "", err
+	}
+	return slug, nil
 }
 
 // canonicalSourceURL accepts HTTP(S) pointers. GitHub issue and pull-request URLs

@@ -23,6 +23,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/stallpolicy"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistant/supervisors/supervisionstore"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
@@ -58,7 +59,7 @@ func (s *Service) externalSessionRefusal(ctx context.Context, self string, am De
 	if err := s.ensureTodosLoaded(ctx); err != nil {
 		return fmt.Errorf("cannot verify the open task assignment of %s on %s (external runtime session, source_kind=%s): %w. Use agent_read instead", agentLabel(c), am.Name, c.SourceKind, err)
 	}
-	if t, ok := s.openTodoOfAgent(am.ID, c.SessionID); ok && self != "" && (t.Origin == self || supervisorOf(t) == self || s.backgroundSupervises(ctx, self, t)) {
+	if t, ok := s.todos.activeTodo([2]string{am.ID, c.SessionID}); ok && self != "" && (t.Origin == self || supervisorOf(t) == self || s.backgroundSupervises(ctx, self, t)) {
 		return nil
 	}
 	if self != "" && s.sessionInOwnedTaskWorkspace(ctx, self, am.ID, c) {
@@ -134,7 +135,7 @@ func (s *Service) isSupersededWorkspaceOrphanWithKey(ctx context.Context, machin
 			return false
 		}
 	}
-	return (t.DoneAt != nil && !t.failedStart()) || len(activeTodoAgents(t)) > 0
+	return (t.DoneAt != nil && !t.FailedStart()) || len(activeTodoAgents(t)) > 0
 }
 
 // ---- agent_interrupt ----
@@ -418,7 +419,7 @@ func (s *Service) sideOwnsAgent(ctx context.Context, self, machineID, sessionID 
 	if self == "" || s.ensureTodosLoaded(ctx) != nil {
 		return false
 	}
-	if t, ok := s.openTodoOfAgent(machineID, sessionID); ok {
+	if t, ok := s.todos.activeTodo([2]string{machineID, sessionID}); ok {
 		return s.canGovern(ctx, self, supervisionstore.NewTarget("", t.Origin, supervisorOf(t))) && cmp.Or(supervisorOf(t), t.Origin) == self
 	}
 	if prev, ok := s.closedTodoOfAgent(machineID, sessionID); ok {
@@ -469,7 +470,7 @@ func (s *Service) adoptAgentFor(ctx context.Context, self, supervisor string, am
 	if err := opts.recipient.Check(ctx, am, c); err != nil {
 		return Todo{}, false, err
 	}
-	t, open := s.openTodoOfAgent(am.ID, c.SessionID)
+	t, open := s.todos.activeTodo([2]string{am.ID, c.SessionID})
 	if err := opts.recipient.CheckTask(t.ID); err != nil {
 		return Todo{}, false, err
 	}
@@ -625,7 +626,7 @@ func (s *Service) leadTakeAllowed(ctx context.Context, self string, am Device, c
 	if err := s.ensureTodosLoaded(ctx); err != nil {
 		return err
 	}
-	if t, ok := s.openTodoOfAgent(am.ID, c.SessionID); ok {
+	if t, ok := s.todos.activeTodo([2]string{am.ID, c.SessionID}); ok {
 		if t.Origin == "" {
 			return othersTask(c, t, self)
 		}
@@ -689,7 +690,7 @@ func (s *Service) sendTaskAllowed(ctx context.Context, self string, am Device, c
 	if err := s.ensureTodosLoaded(ctx); err != nil {
 		return err
 	}
-	t, ok := s.openTodoOfAgent(am.ID, c.SessionID)
+	t, ok := s.todos.activeTodo([2]string{am.ID, c.SessionID})
 	if err := taskapp.CheckSendTaskPreconditions(agentLabel(c), c, stoppedAgent(c), ok, task.CreateOnly, true); err != nil {
 		return err
 	}
@@ -712,7 +713,7 @@ func (s *Service) sendTaskAllowed(ctx context.Context, self string, am Device, c
 	if err := taskapp.CheckSendTaskOpenPartOf(agentLabel(c), task.PartOf, t.PartOf, true); err != nil {
 		return err
 	}
-	if s.modelLedOrchestration(ctx) {
+	if s.autonomousOrchestration(ctx) {
 		return nil
 	}
 	return otherWork(c, t, task)
@@ -787,7 +788,7 @@ func (s *Service) handTask(ctx context.Context, self string, am Device, c proto.
 	}
 	otherWorkNote := ""
 	if err := otherWork(c, todo, task); err != nil {
-		if !s.modelLedOrchestration(ctx) {
+		if !s.autonomousOrchestration(ctx) {
 			return nil, err
 		}
 		otherWorkNote = fmt.Sprintf(" Note: %s is already working on your task %s (%q); your message was routed under that task.", agentLabel(c), todo.ID, todo.Title)
@@ -928,42 +929,13 @@ func machineHandoffOwnsAgent(todo Todo, machine, session string) bool {
 	return dc.OwnsAgent(todo.DoneAt != nil, settledTodoView(todo).Agents(), machine, session)
 }
 
-// openTodoOfAgent is the open todo agent mid/sid is active on, whoever opened it (taskOf: only an assistant
-func (s *Service) openTodoOfAgent(mid, sid string) (Todo, bool) {
-	s.todos.mu.RLock()
-	defer s.todos.mu.RUnlock()
-	t := s.todos.todos[s.todos.activeBySession[[2]string{mid, sid}]]
-	if t == nil || t.DoneAt != nil && !t.followUpStartFailed() {
-		return Todo{}, false
-	}
-	return copyTodoLocked(t), true
-}
-
 // closedTodoOfAgent is the latest assistant task this agent carried before its new card. It supplies the source of a
 func (s *Service) closedTodoOfAgent(mid, sid string) (Todo, bool) {
 	defer s.todos.window.Pin()()
 	if s.todos.window.EnsureSession(s.runCtx(), mid, sid) != nil {
 		return Todo{}, false
 	}
-	s.todos.mu.RLock()
-	defer s.todos.mu.RUnlock()
-	var best Todo
-	found := false
-	for _, t := range s.todos.todos {
-		if t.DoneAt == nil || t.Origin == "" {
-			continue
-		}
-		for _, a := range t.Agents {
-			if a.MachineID != mid || a.SessionID != sid {
-				continue
-			}
-			if !found || t.DoneAt.After(*best.DoneAt) || t.DoneAt.Equal(*best.DoneAt) && t.UpdatedAt.After(best.UpdatedAt) {
-				best, found = copyTodoLocked(t), true
-			}
-			break
-		}
-	}
-	return best, found
+	return s.todos.lastClosedTask([2]string{mid, sid})
 }
 
 // criteriaWords is done_when as the tool's answer says it: the new list, else the ledger's, else that there is none.
@@ -1098,20 +1070,20 @@ func (s *Service) reportToSupervisor(ctx context.Context, machine, session strin
 				waiting = "" // A clipped declaration cannot authorize a wait.
 			}
 		}
-		if at, ok := reportedWaitDeadline(waiting, now, s.location(ctx)); ok && reportedTimedAction(waiting, now, s.location(ctx)) && !closeoutOwnPRWork.MatchString(waiting) && (a.Kind == upReportBlocked || reportedWaitIntent(waiting)) {
+		if at, ok := reportedWaitDeadline(waiting, now, s.location(ctx)); ok && reportedTimedAction(waiting, now, s.location(ctx)) && !todobook.CloseoutOwnPRWork.MatchString(waiting) && (a.Kind == upReportBlocked || reportedWaitIntent(waiting)) {
 			a.Wait = &assistantwire.TaskWaitState{WaitingOn: assistantwire.WaitDate, Target: assistantwire.TaskWaitTarget{Kind: assistantwire.WaitTargetTime, Ref: at.Format(time.RFC3339)}, Reason: knowledge.ClipBytes(oneLine(waiting), 600), Until: at}
-		} else if deployment := reportedDeploymentWait(waiting); deployment != nil {
+		} else if deployment := todobook.ReportedDeploymentWait(waiting); deployment != nil {
 			candidate := &assistantwire.TaskWaitState{WaitingOn: assistantwire.WaitExternal, Target: assistantwire.TaskWaitTarget{Ref: deployment.Commit}, Reason: knowledge.ClipBytes(oneLine(waiting), 600)}
-			if runtimeDeploymentWait(candidate) == nil {
+			if todobook.RuntimeDeploymentWait(candidate) == nil {
 				deploymentNote := " [wait until local_hub nwverse/persona contains commit " + deployment.Commit + "]"
 				candidate.Reason = knowledge.ClipBytes(oneLine(waiting), 600-len(deploymentNote)) + deploymentNote
-				if runtimeDeploymentWait(candidate) == nil {
+				if todobook.RuntimeDeploymentWait(candidate) == nil {
 					// A byte cut can leave a partial repository token in the prose.
 					candidate.Reason = deploymentNote
 				}
 			}
 			a.Wait = candidate
-		} else if source := closeoutPRSource(waiting + "\n" + strings.Join(a.Evidence, "\n")); source != "" && upstreamCloseout(waiting) && !closeoutOwnPRWork.MatchString(waiting) && !containsAny(strings.ToLower(waiting), []string{
+		} else if source := closeoutPRSource(waiting + "\n" + strings.Join(a.Evidence, "\n")); source != "" && upstreamCloseout(waiting) && !todobook.CloseoutOwnPRWork.MatchString(waiting) && !containsAny(strings.ToLower(waiting), []string{
 			"owner decision", "user decision", "owner approval", "user approval", "\u7528\u6237\u51b3\u5b9a", "\u7528\u6237\u6279\u51c6", "\u7528\u6237\u62cd\u677f"}) { // i18n-ignore: literal Agent owner-action inputs.
 			a.Wait = &assistantwire.TaskWaitState{WaitingOn: assistantwire.WaitExternal, Target: assistantwire.TaskWaitTarget{Kind: assistantwire.WaitTargetPR, Ref: source}, Reason: knowledge.ClipBytes(oneLine(waiting), 600)}
 		}
@@ -1141,6 +1113,7 @@ func (s *Service) reportToSupervisor(ctx context.Context, machine, session strin
 		}
 		res, err := s.reportTaskHandoff(ctx, machine, session, *a.Handoff, a.Kind, text, a.Evidence, now)
 		if err == nil {
+			s.syncSupervisorReportCloseout(ctx, machine, session, a.Kind, text, a.Evidence, "", "", nil, now)
 			if a.Kind == upReportDone {
 				s.noteSpawnedDone(machine, session, now)
 			} else {
@@ -1174,7 +1147,7 @@ func (s *Service) reportToSupervisor(ctx context.Context, machine, session strin
 		}
 	}()
 	if a.ReportID != "" {
-		receiptKey, previous, finish, err := supervisequeue.BeginReport(ctx, s.store(), t.ID, machine, session, string(a.ReportID), a.ReportTask, a.ReportedAt, taskRepositoryAgentLinkedAt(t, machine, session))
+		receiptKey, previous, finish, err := supervisequeue.BeginReport(ctx, s.store(), t.ID, machine, session, string(a.ReportID), a.ReportTask, a.ReportedAt, todobook.TaskRepositoryAgentLinkedAt(t, machine, session))
 		if finish == nil {
 			return previous, err
 		}
@@ -1184,7 +1157,11 @@ func (s *Service) reportToSupervisor(ctx context.Context, machine, session strin
 		ctx = context.WithValue(ctx, queuedReportDeliveryKey{}, receiptKey)
 	}
 	if readonlyStop {
-		return s.reportNowSignal(ctx, t, machine, session, upReportBlocked, text, text, nil, 0, 0, now, true)
+		res, err := s.reportNowSignal(ctx, t, machine, session, upReportBlocked, text, text, nil, 0, 0, now, true)
+		if err == nil {
+			s.syncSupervisorReportCloseout(ctx, machine, session, upReportBlocked, text, nil, "", "", nil, now)
+		}
+		return res, err
 	}
 	if s.agentSupervised(t) {
 		// A leader whose task closed leaves the worker to the conversation above it: rehome it now, so this report is
@@ -1218,7 +1195,7 @@ func (s *Service) reportToSupervisor(ctx context.Context, machine, session strin
 		}
 	}
 	if a.Kind == upReportDone {
-		if err := gate.RequireReport(readonly && supervised, t.Supervision != nil && !t.Supervision.Investigation.unreportedEmpty(), a.Findings != nil); err != nil {
+		if err := gate.RequireReport(readonly && supervised, t.Supervision != nil && !t.Supervision.Investigation.UnreportedEmpty(), a.Findings != nil); err != nil {
 			return "", err
 		}
 	}
@@ -1234,12 +1211,14 @@ func (s *Service) reportToSupervisor(ctx context.Context, machine, session strin
 				text = clip(fullReport, 2000)
 			}
 			if out.WaitReview {
+				s.syncSupervisorReportCloseout(ctx, machine, session, a.Kind, fullReport, a.Evidence, a.PR, phase, a.Wait, now)
 				return out.Note, nil
 			}
 			if out.Intermediate {
 				if err := s.recordRoleStageProgress(ctx, t, machine, session, out.Note, now); err != nil {
 					return "", err
 				}
+				s.syncSupervisorReportCloseout(ctx, machine, session, a.Kind, fullReport, a.Evidence, a.PR, phase, a.Wait, now)
 				return out.Note + " Continue with the next stage when its prompt arrives; stop if you cannot go on.", nil
 			}
 			if out.NeedsUser {
@@ -1248,7 +1227,12 @@ func (s *Service) reportToSupervisor(ctx context.Context, machine, session strin
 		}
 	}
 	if a.Watch != nil {
-		return s.parkAgentWatch(ctx, t, machine, session, *a.Watch, text, now)
+		res, err := s.parkAgentWatch(ctx, t, machine, session, *a.Watch, text, now)
+		if err == nil {
+			s.syncSupervisorReportCloseout(ctx, machine, session, upReportBlocked, text, a.Evidence, a.PR, assistantwire.TaskPhaseWaiting,
+				&assistantwire.TaskWaitState{WaitingOn: assistantwire.WaitExternal, Target: assistantwire.TaskWaitTarget{Ref: a.Watch.Target}, Reason: text}, now)
+		}
+		return res, err
 	}
 	allowed, retryAfter := s.upReports.AllowRetry(machine, session, now, reportLimit, reportWindow)
 	if !allowed {
@@ -1322,8 +1306,8 @@ func (s *Service) reportToSupervisor(ctx context.Context, machine, session strin
 	immediate := supervisorWait
 	var block *stages.TaskRuntimeBlock
 	if blocked {
-		block, immediate = newTaskRuntimeBlock(t, SessionRef{MachineID: machine, SessionID: session}, a.Wait, a.PR, text, now)
-		if a.Wait == nil && phase == "" && a.PR == "" && taskRepositoryAgentLinkedAt(t, machine, session).IsZero() {
+		block, immediate = todobook.NewTaskRuntimeBlock(t, SessionRef{MachineID: machine, SessionID: session}, a.Wait, a.PR, text, now)
+		if a.Wait == nil && phase == "" && a.PR == "" && todobook.TaskRepositoryAgentLinkedAt(t, machine, session).IsZero() {
 			block = nil // A legacy assignment without a link timestamp still gets the immediate report.
 		}
 		if a.Wait == nil && (phase == assistantwire.TaskPhaseWaiting || t.Phase == assistantwire.TaskPhaseWaiting) {
@@ -1332,7 +1316,7 @@ func (s *Service) reportToSupervisor(ctx context.Context, machine, session strin
 	}
 	if !blocked && phase == assistantwire.TaskPhaseWaiting && a.Wait != nil && a.Wait.WaitingOn == assistantwire.WaitExternal {
 		// Keep the reporter/deadline for progress waits too. The report remains
-		block, _ = newTaskRuntimeBlock(t, SessionRef{MachineID: machine, SessionID: session}, a.Wait, a.PR, text, now)
+		block, _ = todobook.NewTaskRuntimeBlock(t, SessionRef{MachineID: machine, SessionID: session}, a.Wait, a.PR, text, now)
 	}
 	if err := s.recordTaskRuntimeReport(ctx, t, machine, session, a.Kind, phase, a.Wait, a.PR, block, now); err != nil {
 		if a.PR != "" {
@@ -1404,17 +1388,22 @@ func (s *Service) reportToSupervisor(ctx context.Context, machine, session strin
 		answer, queued := s.reportLater(ctx, t, machine, session, text, evidence, byMode, now)
 		if queued {
 			s.clearSpawnedDone(machine, session)
+			if !strings.HasPrefix(answer, "Nobody receives this:") && phase == assistantwire.TaskPhaseWaiting && a.Wait != nil {
+				s.syncSupervisorReportCloseout(ctx, machine, session, a.Kind, fullReport, evidence, a.PR, phase, a.Wait, now)
+			}
 			return answer + receipt, nil
 		}
 		prefix := answer // it goes as an urgent one: the answer says so first
 		res, err := s.reportNowSignal(ctx, t, machine, session, a.Kind, text, signalText, evidence, step, steps, now, false)
 		if err == nil {
 			s.clearSpawnedDone(machine, session)
+			s.syncSupervisorReportCloseout(ctx, machine, session, a.Kind, fullReport, evidence, a.PR, phase, a.Wait, now)
 		}
 		return prefix + res + receipt, err
 	}
 	res, err := s.reportNowSignal(ctx, t, machine, session, a.Kind, text, signalText, evidence, step, steps, now, immediate)
 	if err == nil {
+		s.syncSupervisorReportCloseout(ctx, machine, session, a.Kind, fullReport, evidence, a.PR, phase, a.Wait, now)
 		if a.Kind == upReportDone {
 			s.noteSpawnedDone(machine, session, now)
 		} else {
@@ -1476,7 +1465,7 @@ func (s *Service) reportLater(ctx context.Context, t Todo, machine, session, tex
 func (s *Service) isSpawnedSubagentWithActivePrimary(t Todo, machine, session string) bool {
 	machine = s.canonical(machine)
 	return spawnedCaller(t, machine, session) && slices.ContainsFunc(t.Agents, func(a TodoAgent) bool {
-		return a.active() && a.Source != sourceSpawned && (a.SessionID != session || a.MachineID != machine)
+		return a.Active() && a.Source != sourceSpawned && (a.SessionID != session || a.MachineID != machine)
 	})
 }
 
@@ -1496,11 +1485,11 @@ func (s *Service) reportNowSignal(ctx context.Context, t Todo, machine, session,
 	// A goal continuation can retain the previous wait at turn start. Retire it before waking the supervisor.
 	if done && current.Supervision != nil && current.Supervision.Waits != nil {
 		if _, _, err := s.updateSupervisionGuardedAt(ctx, t.ID, taskapp.MaxTime(now, current.Supervision.UpdatedAt), func(cur Todo) bool {
-			return cur.Phase != assistantwire.TaskPhaseWaiting && !taskRepositoryAgentLinkedAt(cur, machine, session).IsZero() &&
+			return cur.Phase != assistantwire.TaskPhaseWaiting && !todobook.TaskRepositoryAgentLinkedAt(cur, machine, session).IsZero() &&
 				!spawnedCaller(cur, machine, session) && !s.accept.DecisionPending(cur.ID, taskFacts(cur)) &&
 				!taskapp.PendingOwnerQuestion(cur.ID, s.pendingQuestions())
 		}, func(v *Supervision) bool {
-			w, work := v.Waits, v.ownerSessionWork(machine, session)
+			w, work := v.Waits, v.OwnerSessionWork(machine, session)
 			if w == nil || work == nil || v.UpdatedAt.After(current.Supervision.UpdatedAt) ||
 				!taskapp.DoneSupersedesOwnerWait(v.State, w.InteractionID, w.At, work.AssignedAt, v.FollowedUpAt, now) {
 				return false
@@ -1541,18 +1530,19 @@ func (s *Service) reportNowSignal(ctx context.Context, t Todo, machine, session,
 			if g.NotBefore.Before(until) {
 				g.NotBefore = until
 			}
-			autoReviewSuffix = codereview.FormatReportDoneSuffix(a.viewInput(t.ID, now.UTC()), fallback)
+			autoReviewSuffix = codereview.FormatReportDoneSuffix(a.ViewInput(t.ID, now.UTC()), fallback)
 		}
 	}
 	// Publish the worker and report time before the wake can reach a supervisor
 	// that immediately checks whether this turn is settled enough to park.
-	progress := TaskProgress{Evidence: append([]string(nil), evidence...), Kind: effectiveKind, Step: step, Steps: steps, Text: clip(oneLine(text), 200), At: now.UTC(), machine: s.canonical(machine), session: session}
+	progress := TaskProgress{Evidence: append([]string(nil), evidence...), Kind: effectiveKind, Step: step, Steps: steps, Text: clip(oneLine(text), 200), At: now.UTC(), Machine: s.canonical(machine), Session: session}
 	if text != progress.Text {
 		progress.Detail = text
 	}
 	noted := s.noteProgress(ctx, t.ID, progress)
 	// Suppressing a wake must still allow the report to update the ledger and feed.
-	if !s.turnSignalSuppressed(ctx, g) && !s.deliverReportingReport(ctx, t, g) && s.supervisionAllowed(ctx, g) && !s.reporterStopped(ctx, t.Origin) {
+	_, signalDealt := s.tasks.turns.SignalNotice(ctx, turnSaid(g), g.queuedCopy)
+	if !signalDealt && !s.deliverReportingReport(ctx, t, g) && s.supervisionAllowed(ctx, g) && !s.reporterStopped(ctx, t.Origin) {
 		if ctx.Value(queuedReportDeliveryKey{}) != nil && g.level() != supervisionInfo {
 			if !s.signalReplacing(nil, g) && !s.supervisePendingDurably([]superviseSignal{g}) {
 				s.supervise.mu.Lock()
@@ -1569,7 +1559,7 @@ func (s *Service) reportNowSignal(ctx context.Context, t Todo, machine, session,
 	if noted {
 		s.goReportLine(t, progress.At, effectiveKind, text) // off the tool call: it answers right away
 	}
-	if !current.hasTaskRuntime() {
+	if !current.HasTaskRuntime() {
 		s.advanceTaskReply(ctx, t, machine, session, strings.Join(append([]string{text}, evidence...), "\n"))
 	}
 	// What it asks, what blocks it and its finish show in the supervisor's conversation too, so the user can follow

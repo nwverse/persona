@@ -16,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/directionwake"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance/acceptancetest"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -225,7 +226,7 @@ func TestDecisionRefreshRecheckCannotTakeDefault(t *testing.T) {
 	if a == nil || !a.AskedAt.Equal(old.AskedAt) || !a.AcceptedAt.IsZero() || a.ByDefault || !a.DueAt.IsZero() {
 		t.Errorf("the stale deadline handled the round: %+v", a)
 	}
-	if got := todoNow(s, todo.ID).Supervision.State; got != reviewNeedsUser {
+	if got := todoNow(s, todo.ID).Supervision.State; got != todobook.ReviewNeedsUser {
 		t.Errorf("the stale default ended needs_user: %q", got)
 	}
 }
@@ -291,7 +292,7 @@ func TestDecisionRefreshGraceDoesNotPushAndFreshReviewAnswers(t *testing.T) {
 func TestDecisionRefreshWaitsForTheAgentsTurn(t *testing.T) {
 	s, f, todo := newSupervisedService(t)
 	recheckPendingDecision(t, s, f, todo, dropTableDecision())
-	ageDecision(s, todo.ID, 2*decisionRecheckAfter+time.Hour) // it went back a day ago
+	ageDecision(t, s, todo.ID, 2*decisionRecheckAfter+time.Hour) // it went back a day ago
 	back := func(when string, want bool) {
 		t.Helper()
 		s.sweepDecisionDeadlines(time.Now())
@@ -302,9 +303,12 @@ func TestDecisionRefreshWaitsForTheAgentsTurn(t *testing.T) {
 	agentTurn(s, f, proto.StatusWorking, "", 0)
 	back("while its Agent works", false)
 	agentTurn(s, f, proto.StatusDone, "The export is ready.", 0)
-	waitFor(t, "the turn's end", func() bool { e, _ := s.turnOf(t.Context(), todo.ID); return time.Since(e.At) < time.Hour })
+	waitFor(t, "the turn's end", func() bool {
+		e, _, _ := s.tasks.turns.Lookup(t.Context(), todo.ID)
+		return time.Since(e.At) < time.Hour
+	})
 	back("as its turn ended", false)
-	ageDecision(s, todo.ID, decisionRecheckAfter)
+	ageDecision(t, s, todo.ID, decisionRecheckAfter)
 	back("a day after its turn", true)
 }
 
@@ -439,7 +443,7 @@ func TestDecisionRefreshLetLieIsAnsweredOnPostgres(t *testing.T) {
 	if rec := answerAsk(s, todo.ID, map[string]string{"option": "直接全量"}); rec.Code != http.StatusOK {
 		t.Fatalf("not answerable: %d %s", rec.Code, rec.Body.String())
 	}
-	if state := todoNow(s, todo.ID).Supervision.State; state == reviewNeedsUser {
+	if state := todoNow(s, todo.ID).Supervision.State; state == todobook.ReviewNeedsUser {
 		t.Fatal("still waits for the owner after the answer")
 	}
 }
@@ -457,8 +461,8 @@ func TestDecisionRefreshUndecidableLeavesOwnerQueues(t *testing.T) {
 			waitsForReview(t, s, f, todo.ID, "The work is ready, but there is no owner-only decision.")
 			old := time.Now().Add(-92 * time.Hour).UTC()
 			if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool {
-				v.State = reviewNeedsUser
-				v.Reviews = append(v.Reviews, TaskReview{At: old, Verdict: reviewNeedsUser, Note: "A prepared draft waits with no decision to take"})
+				v.State = todobook.ReviewNeedsUser
+				v.Reviews = append(v.Reviews, TaskReview{At: old, Verdict: todobook.ReviewNeedsUser, Note: "A prepared draft waits with no decision to take"})
 				return true
 			}); err != nil {
 				t.Fatal(err)

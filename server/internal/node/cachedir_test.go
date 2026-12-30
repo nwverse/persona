@@ -38,68 +38,6 @@ func cacheEnv(t *testing.T, cache bool) (cacheDir, tmp string) {
 	return cacheDir, tmp
 }
 
-func TestPrivateCacheDirIsTheUsersOwn(t *testing.T) {
-	cache, _ := cacheEnv(t, true)
-	dir, err := localpath.PrivateCacheDir("things")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if dir != filepath.Join(cache, "persona", "things") {
-		t.Fatalf("dir %s, want under %s", dir, cache)
-	}
-	if st, err := os.Stat(dir); err != nil || st.Mode().Perm() != 0o700 {
-		t.Fatalf("dir mode %v (%v), want 0700", st.Mode(), err)
-	}
-}
-
-// A folder others can write to, or a symlink to one, is refused rather than used.
-func TestPrivateCacheDirRefusesAnOpenFolder(t *testing.T) {
-	cache, _ := cacheEnv(t, true)
-	open := filepath.Join(cache, "persona", "things")
-	if err := os.MkdirAll(open, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chmod(open, 0o777); err != nil {
-		t.Fatal(err)
-	}
-	if dir, err := localpath.PrivateCacheDir("things"); err == nil {
-		t.Fatalf("used %s, which others can write to", dir)
-	}
-	elsewhere := t.TempDir()
-	if err := os.Symlink(elsewhere, filepath.Join(cache, "persona", "linked")); err != nil {
-		t.Fatal(err)
-	}
-	if dir, err := localpath.PrivateCacheDir("linked"); err == nil {
-		t.Fatalf("used %s through a symlink", dir)
-	}
-}
-
-// Without a user cache folder the files go to a folder of this process's own in the temp folder, not to a fixed name
-// another user could have made first.
-func TestPrivateCacheDirFallbackIsThisProcesss(t *testing.T) {
-	_, tmp := cacheEnv(t, false)
-	planted := filepath.Join(tmp, "persona-things")
-	if err := os.Mkdir(planted, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chmod(planted, 0o777); err != nil {
-		t.Fatal(err)
-	}
-	dir, err := localpath.PrivateCacheDir("things")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if filepath.Dir(dir) != tmp || dir == planted || !strings.HasPrefix(filepath.Base(dir), "persona-things-") {
-		t.Fatalf("fallback dir %s, want a fresh one in %s", dir, tmp)
-	}
-	if st, err := os.Stat(dir); err != nil || st.Mode().Perm() != 0o700 {
-		t.Fatalf("dir mode %v (%v), want 0700", st.Mode(), err)
-	}
-	if again, err := localpath.PrivateCacheDir("things"); err != nil || again != dir {
-		t.Fatalf("second call %s (%v), want the same %s", again, err, dir)
-	}
-}
-
 // convertFixture is a document to convert with a fake LibreOffice, which counts its runs in calls.
 func convertFixture(t *testing.T) (n *Node, req proto.FileConvertRequest, calls string) {
 	t.Helper()
@@ -146,7 +84,7 @@ func TestFileCachesWithoutUserCacheAreThisProcesss(t *testing.T) {
 		t.Fatal(err)
 	}
 	bn, breq := blobFixture(t)
-	blob, err := bn.gitBlob(context.Background(), breq)
+	blob, err := gitopsService(bn).GitBlob(context.Background(), breq)
 	if err != nil || blob.Missing {
 		t.Fatalf("blob %+v, %v", blob, err)
 	}
@@ -172,7 +110,7 @@ func TestFileCachesInTheUserCacheRefuseASymlink(t *testing.T) {
 		t.Fatal(err)
 	}
 	bn, breq := blobFixture(t)
-	blob, err := bn.gitBlob(context.Background(), breq)
+	blob, err := gitopsService(bn).GitBlob(context.Background(), breq)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -192,7 +130,7 @@ func TestFileCachesInTheUserCacheRefuseASymlink(t *testing.T) {
 	if got, err := n.filesService().ConvertFile(context.Background(), req); err == nil {
 		t.Fatalf("converted into %s through a symlink", got.Path)
 	}
-	if got, err := bn.gitBlob(context.Background(), breq); err == nil {
+	if got, err := gitopsService(bn).GitBlob(context.Background(), breq); err == nil {
 		t.Fatalf("wrote a version to %s through a symlink", got.Path)
 	}
 	if ents, err := os.ReadDir(theirs); err != nil || len(ents) != 0 {
@@ -214,7 +152,7 @@ func TestFileCacheHitsKeepADownloadGoing(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		blob, err := bn.gitBlob(context.Background(), breq)
+		blob, err := gitopsService(bn).GitBlob(context.Background(), breq)
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -1,6 +1,8 @@
 package node
 
 import (
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
+
 	"encoding/json"
 	"errors"
 	"os"
@@ -22,12 +24,16 @@ import (
 	"github.com/nwverse/persona/server/internal/transcript"
 )
 
+func asThisProcess(v *procNow) {
+	v.Born, v.Cmd = time.Now(), &exec.Cmd{Process: &os.Process{Pid: os.Getpid()}}
+}
+
 func TestSourcePermissionUsesLiveProcessAndCurrentMode(t *testing.T) {
 	n := assistantNode(t)
-	p, _ := fakeAssistant(n, sidA, proto.ModeBypass, func(v *procNow) { v.Born = time.Now(); v.Cmd = &exec.Cmd{Process: &os.Process{Pid: os.Getpid()}} })
+	p, _ := fakeAssistant(n, sidA, proto.ModeBypass, asThisProcess)
 	args := json.RawMessage(`{"text":"synthetic report"}`)
 	for _, tc := range []struct{ mode, want string }{{"default", peerModePrompting}, {"plan", ""}, {"", ""}, {"unknown", ""}, {proto.ModeBypass, peerModeBypass}} {
-		p.ModeAcknowledged(tc.mode)
+		p, _ = fakeAssistant(n, sidA, tc.mode, asThisProcess)
 		proof := n.sourcePermissionIn([]int{os.Getpid()}, sidA, "agent_send", args)
 		if proof.Class != tc.want || proof.Matches(sidA, "agent_send", args) != (tc.want != "") {
 			t.Fatalf("%s: %+v", tc.mode, proof)
@@ -186,7 +192,7 @@ func sourceSocket(t *testing.T) (*Node, *nodeassistant.Process, *runtimeHub) {
 		t.Skip("no verified peer process")
 	}
 	n, hub := runtimeNode(t)
-	p, _ := fakeAssistant(n, sidA, "default", func(v *procNow) { v.Born = time.Now(); v.Cmd = &exec.Cmd{Process: &os.Process{Pid: os.Getpid()}} })
+	p, _ := fakeAssistant(n, sidA, "default", asThisProcess)
 	return n, p, hub
 }
 
@@ -227,7 +233,7 @@ func checkSourceSocket(t *testing.T, name string, args json.RawMessage) {
 	ask := mcpRelay(t, n, hub)
 	req := map[string]any{"kind": "mcp.call", "name": name, "session_id": sidA, "args": args, "SOURCE_PERMISSION": map[string]any{"class": "bypass"}, "from_mode": "bypass"}
 	for _, tc := range []struct{ mode, session, want string }{{"default", sidA, peerModePrompting}, {proto.ModeBypass, sidA, peerModeBypass}, {"plan", sidA, ""}, {proto.ModeBypass, sidB, peerModeBypass}} {
-		p.ModeAcknowledged(tc.mode)
+		p, _ = fakeAssistant(n, sidA, tc.mode, asThisProcess)
 		req["session_id"] = tc.session
 		got := ask(req)
 		if tc.session == sidB && name == "agent_send" {
@@ -324,14 +330,13 @@ func TestSourcePermissionAliasAndConfigBypassSources(t *testing.T) {
 			t.Fatal(err)
 		}
 		// Simulate an alias/wrapper launcher whose custom CLAUDE_CONFIG_DIR was not scanned by the 30s cache.
-		n.cdirs = newClaudeDirs()
-		n.cdirs.scan = func() map[int]procEnv { return nil }
-		n.cdirs.procEnv = func(pid int) (string, error) {
+		testSetScan(n, func() map[int]claude.ProcEnv { return nil })
+		testProcEnv(n, func(pid int) (string, error) {
 			if pid == os.Getpid() {
 				return "CLAUDE_CONFIG_DIR=" + customDir + "\x00", nil
 			}
 			return "", os.ErrNotExist
-		}
+		})
 		rec, _ := json.Marshal(map[string]any{
 			"sessionId": sidA, "cwd": home, "kind": "interactive", "entrypoint": "cli",
 			"status": "busy", "startedAt": time.Now().UnixMilli(), "procStart": start,

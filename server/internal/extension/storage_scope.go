@@ -20,14 +20,34 @@ type StorageScope struct {
 	// Owner is set only from authenticated manager caller metadata for explicit
 	// retention actions, never from a source operation or HTTP request body.
 	Owner bool
+	// Review pins the installed package for a scoped admin reconnect.
+	Review *Record
+	// RestoreClaim is supplied only by the owner restore handler, after it verifies
+	// the local installation against the claimed module contract.
+	RestoreClaim *storageClaim
 	// Start is set only by the exact host initialization attempt to bind a new
 	// runtime. Ordinary calls cannot replace the active run with a stale one.
 	Start bool
-	// ModuleID and ManagerID are set only by the manager's built-in module host for structured record calls.
+	// ModuleID identifies a built-in record source. ManagerID also scopes admin reconnect confirmations.
 	// They are never populated from extension input or an HTTP body. Module spaces have no plugin installation
 	// row or runtime attempt; the database derives their stable space from both identities.
 	ModuleID  string
 	ManagerID string
+}
+
+// storageClaim binds a verified package to the ownership revision reviewed for restore.
+// The storage key, space and new installation come from the ordinary restore scope.
+type storageClaim struct {
+	Epoch              int64
+	PreviousGeneration int64
+	Package            Record
+	Actor              string
+}
+
+// AuthorizeRestore binds the verified package to this owner's storage scope.
+// The database compares it to the locked installation before changing ownership.
+func (s *StorageScope) AuthorizeRestore(epoch, previousGeneration int64, p Record, actor string) {
+	s.RestoreClaim = &storageClaim{Epoch: epoch, PreviousGeneration: previousGeneration, Package: p, Actor: actor}
 }
 
 // ModuleRecordScope is the trusted scope of one built-in module's declared record collections. The module id
@@ -65,6 +85,12 @@ type StorageRetentionStore interface {
 type RetainedSlotInspector interface {
 	RetainedSlotExists(context.Context, string) (bool, error)
 }
+
+// ErrClaimedStorage protects the only authoritative copy, including while detached.
+var ErrClaimedStorage = errors.New("claimed records must be kept")
+
+// ErrStorageOccupied prevents replacing data created since reinstallation.
+var ErrStorageOccupied = errors.New("new installation already has data")
 
 // Storage scope errors carry categories only, never data, logical key content,
 // SQL details, account credentials or a host-generated opaque handle.

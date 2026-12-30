@@ -1,8 +1,8 @@
-// Package inputbox holds what the node's box probe decides about the text in Claude Code's input box without touching a
-// terminal: whether a typed character was added to it, whether it fills one row, and which text was found typed. The
-// probe itself, its reads and its keys stay in the node (boxprobe.go).
+// Package inputbox owns what may be typed over in Claude Code's input box: the text a screen shows in it, the probe that
+// tells a typed draft from Claude's own suggestion, the clear of a draft, and which text was found typed. The terminal
+// is the caller's (Pinned).
 //
-//persona:layer library
+//persona:layer application
 package inputbox
 
 import (
@@ -71,4 +71,32 @@ func (m *DraftMemory) Forget(pane string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	delete(m.texts, pane)
+}
+
+// PromptText is the text of the last ❯ row of a plain screen, with the rows
+// under it when a rule closes them, trimmed; ok false when no row starts with ❯.
+func PromptText(screenText string) (string, bool) {
+	lines := strings.Split(screenText, "\n")
+	for i := len(lines) - 1; i >= 0; i-- {
+		rest, ok := strings.CutPrefix(strings.TrimSpace(lines[i]), "❯")
+		if !ok {
+			continue
+		}
+		rows := []string{strings.TrimSpace(rest)}
+		for j, l := range lines[i+1:] {
+			if strings.HasPrefix(strings.TrimSpace(l), "──") {
+				for _, r := range lines[i+1 : i+1+j] {
+					rows = append(rows, strings.TrimSpace(r))
+				}
+				break
+			}
+		}
+		return strings.TrimSpace(strings.Join(rows, "\n")), true
+	}
+	return "", false
+}
+
+// PromptEmpty reports an empty prompt box or the placeholder Try "…" text.
+func PromptEmpty(text string) bool {
+	return text == "" || strings.HasPrefix(text, `Try "`)
 }

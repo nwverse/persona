@@ -1393,6 +1393,12 @@ in `server/internal/nodecmd/machine_probe.go`. The probe methods share one provi
 - A2A sends carry their original parameters into the send path. A wake builds an automatic resume from the
   allowed fields only. Both continue after the same route fence. The outer reload slot stays occupied until
   `rpc.AfterReply` runs after the write, or until the handler returns for a direct call.
+- `node.browsers.list` and `node.open_url` (`open_url_v1`, bound with `nodeRPC` in
+  `server/internal/node/browser_bridge.go`) support cross-machine link routing. Discovery returns browser and
+  profile metadata only; open validates the URL through `server/internal/netaddr/linkurl.go` and launches an argv
+  array with no shell. Cloud metadata addresses are always refused; private/loopback addresses require the caller's
+  explicit consent.
+  The hub answers `node_outdated` for a node that does not announce the capability.
 
 ### Resident session execution
 
@@ -2109,10 +2115,13 @@ stop ([Control-plane evolution](../architecture/control-plane-evolution.md), "Do
   the queue is saved first and the rows are deleted after it, so a stop in between repeats a message and never loses
   one, and the wake done again finds the message queued and only deletes the rows. `Receiver.Release` moves all of them
   when the owner asks: queue, rows and wakes in one transaction. Which messages are due and how several become one is
-  `keptwatch`'s (`move.go`). The state and its lock are still the root's; `relayReceiver` in
+  `keptwatch`'s (`move.go`). A queue is a `relay.Lines`: only the package can put a message in, take one out or change one,
+  and everyone else reads copies; the load may mend what it just read (`Mended`). After a removal that could not be saved the head still waits, so the next look is at the
+  time its attempt was given, not at once; what came of it is told once, at the first of these tries that has
+  something to tell, and not after one that delivered it. The state and its lock still lie in the root; `relayReceiver` in
   `conversation_fanout.go`, `relayStock` in `state_cas.go` and `relayQueues` in `supervise_signals.go` lend them to the
-  package, and move with them last. Archguard's `TestRelayStateAccess` lists every root function
-  that touches them, by field and by type, so that an alias counts too.
+  package, and move with them last. Archguard's `TestRelayStateAccess` lists every root function that touches them, by
+  field and by type, so that an alias counts too, with the step that takes it away.
 - **The idle fresh_segment rotation** is `assistant/autofresh` (#7891): the minute loop over the main conversation and
   the direction leaders the policy names, the fences a conversation passes before it rotates (idle long enough, no
   turn, card, queued input, compaction or switch), the probe of its active segment's compactions and items, the
@@ -2196,21 +2205,14 @@ stop ([Control-plane evolution](../architecture/control-plane-evolution.md), "Do
   `Host` (the inbox commit, the repository links), which read and write the to-do book under its locks. The root's
   integration tests of the routes stay in the root; the routes' own tests are the component's, on a
   `platformtest.FakeBase`.
-- **Tell Health** is `assistant/healthtell` (#7891, #14714): the receipt route (`POST /api/v1/assistant/health/tell`),
-  the training chat's pointer, and the single worker that delivers the kept sentences in order to the day's training
-  chat or to a new Health conversation. `health_tell.go` moved with the codemod
-  (`server/scripts/assistant_extract/healthtell.map` has the replay command and the hand edits). The loop's wake and
-  the pointer's lock, once two `Service` fields, are the component's; the root reaches it through `s.healthTell()`
-  which makes it on first use in one atomic pointer field. `kernel/assembly` supplies its `Host` over `platform.Base`
-  and `platform.Routes`; the route registers through `kernel/seam` only while the Health module is on, preserving its
-  previous absence otherwise. Its `Host` asks in its own words: the settings'
-  machine as a value rather than the settings, whether a training chat is still open in the Health space (the
-  conversations and the schedule's directory check behind one answer), one send, a signed-in start, whether the
-  Health space's start runs in Claude Code, and the watch's answer-only role. The failure push is assembled with the
-  shared Health card source in `kernel/assembly`, where the root's push ledger and
-  `TestAllAssistantPushesTagCardSource` still see it. The schedule's adapter asks the component for the training chat.
-  The Health module's adapter (`health_layer.go`) and the training-chat read (`health.go`) stay in the root. The root's integration tests run the delivery
-  through a whole `Service` and reach it through `hooks.go`; the component's own tests run on a `platformtest.FakeBase`.
+- **Tell Health** is `assistant/healthtell` (#7891, #14714): the host side of the claimed Health extension's Tell
+  delivery, reached through `host.health.*` (`bridge.go`). The extension keeps the sentences, their order and their
+  attempts; this component chooses the ongoing chat, the day's training chat or a new Health conversation and sends at
+  most once per key on the manager's send ledger (`claimed.go`, `sent_messages`). It also keeps the two chat pointers
+  and the claimed tools and cards. The root reaches it through `s.healthTell()`, which makes it on first use in one
+  atomic pointer field, and `kernel/assembly` supplies its `Host` over `platform.Base`: the assistant's machine, whether
+  a training chat is still open in the Health space, one send and a signed-in start. The schedule's adapter asks the component for the training chat. The root's integration tests deliver
+  through a whole `Service`; the component's own tests run on a `platformtest.FakeBase` and on a claimed database.
 - **The development update** is the leaf package `assistant/devupdate` (#7891): the loop with which a manager that runs
   on its own follows the build its node received (a development or a published one), waits until the manager may stop
   and stages that build's manager program, which the assistant's run (`main.go`) then cuts over to.
@@ -2428,20 +2430,15 @@ stop ([Control-plane evolution](../architecture/control-plane-evolution.md), "Do
   component's `Request` as one more function `BusHub.request` hands the method to. The root's integration tests run
   the jobs through a whole `Service` on a fake contribution and reach a job's times and the jobs held through
   `hooks.go`; the calls' validation and the log's label are the component's own tests, on a `platformtest.FakeBase`.
-- **The workout uploads** are `assistant/workouts` (#7891): the phone's report of a finished workout
-  (`POST /api/v1/assistant/health/workouts`), its checks, the one-off report task in the Health space with the receipt
-  that keeps a retried or deleted report from coming back, a strength workout's window handed to the Health module
-  before the upload is acknowledged, and the strength report's prompt assembled again when the task runs.
-  `workouts.go` moved with the codemod (`server/scripts/assistant_extract/workouts.map` has the replay command and the
-  hand edits). It holds no state, so the `Service` gains no field: `s.workouts()` in `health.go` makes it at each use
-  through the function ports and `Host` adapter in `kernel/assembly/workflows.go`. Those ports ask for the Health
-  module's strength calls (`HealthWorkoutReceived`, `HealthWorkoutReport`) and the schedule's lock and write
-  (`LockedSchedule`, `SaveLocked`), rather than for the schedule component. While Health is enabled, `New` registers
-  the component's `RoutesOn` entry through `kernel/seam`; the schedule's adapter has the component keep a task's
-  receipt and assemble its prompt.
-  The Health module's adapter (`health_layer.go`) stays in the root. The root's integration tests run an upload through
-  a whole `Service` and reach its write through `hooks.go`; the validation tests, and those of the upload on a
-  `platformtest.FakeBase`, are the component's.
+- **The workout uploads** are `assistant/workouts` (#7891): the host side of the phone's report of a finished workout.
+  `POST /api/v1/assistant/health/workouts` checks who sends and how much, and hands the report to the claimed Health
+  extension without the schedule's lock. The extension checks the report, asks for its one-off task through
+  `host.health.workout.task` (`EnsureClaimedTask`) and keeps its receipt. Before the schedule deletes or prunes such a
+  task, `KeepReceipt` records the workout in the manager's send ledger (`sent_messages`); when that write fails the
+  task stays, and a recorded workout never gets a second task, whatever became of the extension's receipt. The component
+  also assembles the strength report's prompt again when the task runs. It holds no state: `s.workouts()` in `health.go`
+  makes it at each use through the function ports and `Host` adapter in `kernel/assembly/workflows.go`. The root's
+  integration tests upload through a whole `Service` and a fake extension that asks for the task as the real one does.
 - **The secret cards** are `assistant/secrets` (#7891): the password card (`secret_run`), whose commands the target
   computer's node runs with the password the user typed into it, and the 1Password store (`secret_store`), one write
   of sealed fields the user approved on a card, prepared and then committed by the Agent's CLI

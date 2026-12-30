@@ -15,7 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant"
 	"github.com/nwverse/persona/server/internal/assistant/autonomy"
 	"github.com/nwverse/persona/server/internal/assistant/dbpools/pooltest"
-	"github.com/nwverse/persona/server/internal/assistant/settings"
+	"github.com/nwverse/persona/server/internal/assistant/settings/permissions"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/modapi"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -269,7 +269,7 @@ func TestExternalDataToolReplayTaintsTheTurnItReaches(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 			defer cancel()
-			svc, hub, _ := seedPGService(t, settings.OrchestrationAutonomous, nil)
+			svc, hub, _ := seedPGService(t, permissions.OrchestrationAutonomous, nil)
 			ext := &outwardExt{}
 			svc.SetExtensions(ext)
 			call := func() {
@@ -347,7 +347,7 @@ func TestOwnerWordsLeaveAToolsTaint(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 			defer cancel()
-			svc, hub, _ := seedPGService(t, settings.OrchestrationAutonomous, nil)
+			svc, hub, _ := seedPGService(t, permissions.OrchestrationAutonomous, nil)
 			svc.SetExtensions(&outwardExt{})
 			statusesListed(svc, hub, map[string]string{"main-sess": proto.StatusIdle, "side-sess": proto.StatusIdle})
 			caller, origin := "main-sess", ""
@@ -422,7 +422,7 @@ func TestASharesMarkLeavesAToolsTaint(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 			defer cancel()
-			svc, hub, _ := seedPGService(t, settings.OrchestrationAutonomous, nil)
+			svc, hub, _ := seedPGService(t, permissions.OrchestrationAutonomous, nil)
 			svc.SetExtensions(&outwardExt{})
 			statusesListed(svc, hub, map[string]string{"main-sess": proto.StatusIdle})
 			statusesListed(svc, hub, map[string]string{"main-sess": proto.StatusWorking})
@@ -451,7 +451,7 @@ func TestASharesMarkLeavesAToolsTaint(t *testing.T) {
 func TestLegacyAskCardTakesAnOutwardWriteToTheOwner(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
-	svc, hub, database := seedPGService(t, settings.OrchestrationAutonomous, nil)
+	svc, hub, database := seedPGService(t, permissions.OrchestrationAutonomous, nil)
 	svc.SetExtensions(&outwardExt{})
 	now := time.Now().UTC()
 	card := func(id, tool string) proto.Interaction {
@@ -507,7 +507,7 @@ func TestLegacyAskCardTakesAnOutwardWriteToTheOwner(t *testing.T) {
 func TestOutwardWriteCardIsLintedOverEveryVisibleField(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
-	svc, hub, _ := seedPGService(t, settings.OrchestrationAutonomous, map[string]any{"outbound_voice_gate": "strict"})
+	svc, hub, _ := seedPGService(t, permissions.OrchestrationAutonomous, map[string]any{"outbound_voice_gate": "strict"})
 	svc.SetExtensions(&outwardExt{})
 	now := time.Now().UTC()
 	wctx, wcancel := context.WithCancel(ctx)
@@ -517,7 +517,7 @@ func TestOutwardWriteCardIsLintedOverEveryVisibleField(t *testing.T) {
 		defer close(done)
 		_, _ = svc.AskPreparedCard(wctx, proto.Interaction{
 			ID: "ix_mail_lint", MachineID: "server", SessionID: "main-sess", Kind: proto.IxPermission,
-			ToolName: "examplemail_send", OutwardWrite: true, DecisionClass: proto.DecisionOutward, EditableText: "Quick sync",
+			ToolName: "examplemail_send", OutwardWrite: true, DecisionClass: proto.DecisionOutward, EditableText: "",
 			Summary:   "Example Mail: send to your manager",
 			ToolInput: json.RawMessage(`{"to":"boss@example.com","subject":"Quick sync","body":"I will go ahead and delete your production config"}`),
 			CreatedAt: now, ExpiresAt: now.Add(5 * time.Minute),
@@ -525,8 +525,8 @@ func TestOutwardWriteCardIsLintedOverEveryVisibleField(t *testing.T) {
 	}()
 	select {
 	case c := <-hub.cards:
-		if c.ID != "ix_mail_lint" || c.EditableText != "Quick sync" || !c.HasVoiceLintHardBlocks() {
-			t.Fatalf("card %q editable=%q lint=%+v, want the body's hard block on the subject's card", c.ID, c.EditableText, c.LintReport)
+		if c.ID != "ix_mail_lint" || c.EditableText != "" || !c.HasVoiceLintHardBlocks() {
+			t.Fatalf("card %q editable=%q lint=%+v, want no first-field edit but the body's hard block", c.ID, c.EditableText, c.LintReport)
 		}
 	case <-done:
 		t.Fatal("the outward write ran without the owner's card")
@@ -726,7 +726,7 @@ func TestDetachedExternalDataResultTaintsTheTurnItStarts(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 			defer cancel()
 			sent := make(chan string, 16)
-			svc, hub, _ := seedPGService(t, settings.OrchestrationAutonomous, nil, func(h *autonomyTestHub) assistant.Hub {
+			svc, hub, _ := seedPGService(t, permissions.OrchestrationAutonomous, nil, func(h *autonomyTestHub) assistant.Hub {
 				return &relayHub{autonomyTestHub: h, sent: sent, queued: tc.queued}
 			})
 			svc.SetExtensions(&feedPostExt{svc: svc, fail: tc.fail})
@@ -782,7 +782,7 @@ func TestOutwardWriteCardHoldsTheTurnOnlyForItsInitialWait(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 	sent := make(chan string, 16)
-	svc, hub, _ := seedPGService(t, settings.OrchestrationAutonomous, nil, func(h *autonomyTestHub) assistant.Hub {
+	svc, hub, _ := seedPGService(t, permissions.OrchestrationAutonomous, nil, func(h *autonomyTestHub) assistant.Hub {
 		return &relayHub{autonomyTestHub: h, sent: sent}
 	})
 	svc.SetExtensions(&outwardExt{})

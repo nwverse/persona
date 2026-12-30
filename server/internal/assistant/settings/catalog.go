@@ -26,6 +26,7 @@ const (
 	ToolSurfaceKey             = "assistant.sota_tool_surface"
 	AgentNotesDispatchKey      = "assistant.agent_notes_dispatch"
 	AgentNotesDispatchBytesKey = "assistant.agent_notes_dispatch_bytes"
+	AgentMemoryCrossProjectKey = "assistant.agent_memory_cross_project"
 	AgentMemorySearchKey       = "assistant.agent_memory_search"
 	// CrossSpaceBorrowKey lets the main conversation read a private space (spaceborrow.Key). Its on or off value shows on
 	// the approval card, and under Autonomous the card still waits for the owner (autonomy's settings gate).
@@ -129,6 +130,7 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 		},
 		AgentNotesDispatchKey:             LocalizeAgentKnowledgeSetting(assistantwire.Setting{Key: AgentNotesDispatchKey}, i18n.En),
 		AgentNotesDispatchBytesKey:        LocalizeAgentKnowledgeSetting(assistantwire.Setting{Key: AgentNotesDispatchBytesKey}, i18n.En),
+		AgentMemoryCrossProjectKey:        LocalizeAgentKnowledgeSetting(assistantwire.Setting{Key: AgentMemoryCrossProjectKey}, i18n.En),
 		AgentMemorySearchKey:              LocalizeAgentKnowledgeSetting(assistantwire.Setting{Key: AgentMemorySearchKey}, i18n.En),
 		UrgentCallOncallEnabledKey:        LocalizeAgentKnowledgeSetting(assistantwire.Setting{Key: UrgentCallOncallEnabledKey}, i18n.En),
 		UrgentCallOncallP0BreakQuietKey:   LocalizeAgentKnowledgeSetting(assistantwire.Setting{Key: UrgentCallOncallP0BreakQuietKey}, i18n.En),
@@ -159,12 +161,14 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 		},
 		OutboundUserConfirmKey: {
 			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_outbound_user_confirm"),
-			About: "on (the default): under autonomous orchestration, every message sent as the owner (via gated commands or " +
-				"message_send) waits for the owner's card. off: a gated command that is exactly one send or reply whose whole " +
-				"text the card could show, or a message_send resolving to a unique enabled personal (user) sender, goes through " +
-				"the same autonomous checks and leaves the same audit and sent-as-user entries. Scripts, several calls in one " +
-				"command, text past the preview limit, mentions of everyone, bot_invite, ambiguous senders, comments, mail, " +
-				"reactions, privacy-reviewed sends, and every other outward write keep their card (and every message asks while " +
+			About: "on (the default): under autonomous orchestration, every message or outward extension write sent as the owner " +
+				"(via gated commands, message_send, or human_external extension mcp_tools writes) waits for the owner's card. " +
+				"off: a gated command that is exactly one send or reply whose whole text the card could show, a message_send " +
+				"resolving to a unique enabled personal (user) sender, or a human_external extension write with a complete " +
+				"non-truncated preview goes through the same autonomous checks and leaves the same redacted audit and " +
+				"sent-as-user entries. Scripts, several calls in one command, text past the preview limit, mentions of " +
+				"everyone, bot_invite, ambiguous senders, comments, mail, reactions, privacy-reviewed sends, credential/lock " +
+				"writes, and every other outward write keep their card (and every send asks while " +
 				"assistant.approval_inline_preview is off). Only the owner can change this key: even in autonomous mode " +
 				"persona_settings asks for the owner's card",
 			Value: "true or false (default true)",
@@ -234,42 +238,6 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 			About: "off (the default): supervised task sessions (agent_start / task_plan) appear in Unread as usual. " +
 				"on: treat assistant/leader-dispatched supervised task sessions as digested by their supervisor so they stay out of Unread and finished-turn pushes unless escalated (needs_you) or replied to directly by the owner",
 			Value: "true or false",
-		},
-		"assistant.readonly_mode": {
-			Title: "Read-only task protection",
-			About: "sandbox (the default) keeps current runtime protection: Codex uses a read-only sandbox, while Claude uses " +
-				"bypassPermissions and a first-message read-only instruction. prompt keeps the instruction without forcing plan " +
-				"mode or a read-only sandbox; normal launcher permissions still apply. Instructions are not a security boundary. " +
-				"Applies to new task starts and retries, not running agents. Switch back to sandbox to restore the default",
-			Value: "sandbox or prompt",
-		},
-		PermissionTierKey: {
-			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_permission_tier"),
-			About: "Persona's single four-tier global permission setting across Agents and Assistant. default (Ask per request) " +
-				"asks before editing files or running commands and confirms Assistant actions. acceptEdits (Auto accept edits) " +
-				"automatically allows file edits while still confirming commands (falling back safely to default on engines without acceptEdits) " +
-				"and keeps guided Assistant confirmations. auto (Auto) lets Agents auto-approve safe operations " +
-				"(falling back safely to default on engines without auto) and lets Assistant auto-approve low-risk internal reversible " +
-				"settings while keeping outward, irreversible, and credential confirmations. bypassPermissions (Full access) " +
-				"runs Agent file edits and commands without confirmation and enables autonomous Assistant orchestration while " +
-				"preserving all hard boundaries (passwords, login/2FA forms, physical locks, read-only tasks, guest/inbox/taint " +
-				"isolation, and anti-self-escalation). Escalating to bypassPermissions always requires explicit owner confirmation",
-			Value: "default, acceptEdits, auto, or bypassPermissions (legacy values plan, guided, model_led normalize to default; autonomous normalizes to bypassPermissions)",
-		},
-		"assistant.orchestration_policy": {
-			Title: "Task orchestration policy",
-			About: "two tiers. guided (Default) keeps step-by-step workflow instructions and strict ceremony checks. autonomous " +
-				"(full autonomy, opt-in) keeps all safety, physical password/login/2FA, privacy-space, ownership, delivery-gate, " +
-				"and anti-runaway guardrails while replacing tactical workflow scripts with concise principles, softening non-safety " +
-				"ceremony refusals into advisories, and surfacing unstarted backlog after task closeout; the owner can enable it " +
-				"via a persona_settings confirmation card (single or batch) or in App/Web Settings, and it can never be enabled " +
-				"cardlessly or self-escalated automatically. Switching back to guided takes effect anytime. autonomous also keeps " +
-				"assistant.prompt_runtime_slim, assistant.prompt_context_dedup (both on by default when unset) and " +
-				"assistant.prompt_worker_slim (off by default when unset) on whatever they store, without rewriting them; under " +
-				"guided each applies its default when unset or its stored value when set. autonomous also gives the main " +
-				"conversation the direct prompt unless assistant.prompt_direct is stored false. The retired balanced tier " +
-				"model_led is accepted on write and saved as guided",
-			Value: "guided or autonomous (enabling autonomous always requires an explicit owner confirmation card, never cardless)",
 		},
 		CapabilityPinningKey: {
 			Title: i18n.T(i18n.Default, "assistant-capabilities.pinning_title"),
@@ -605,6 +573,11 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 			About: "off (the default): a supervisor's accepted review closes the task unless it asks the owner to check (user_check). " +
 				"on: every accepted review waits for the owner's own Pass, so no task closes without the owner seeing its result. " +
 				"Applies to reviews from now on",
+			Value: "true or false (default false)",
+		},
+		InboxReconcileOverrideKey: {
+			Title: "Let the assistant close resolved Inbox items with pending replies or suggestions",
+			About: "Off by default. With evidence of resolution, the owner's assistant can close an item even if a reply appears due, a suggestion awaits confirmation or an owner response awaits review. This discards pending suggestions, responses and reminders without sending anything. Undo reopens the item only. Every setting change requires owner confirmation.",
 			Value: "true or false (default false)",
 		},
 		"inbox.todo_forward.enabled": {
@@ -1014,6 +987,7 @@ var CardTitleKeys = map[string]string{
 	"web.fonts.mono":                                "title_web_mono",
 	AgentNotesDispatchKey:                           "title_agent_notes_dispatch",
 	AgentNotesDispatchBytesKey:                      "title_agent_notes_dispatch_bytes",
+	AgentMemoryCrossProjectKey:                      "title_agent_memory_cross_project",
 	AgentMemorySearchKey:                            "title_agent_memory_search",
 	"modules":                                       "title_modules",
 	"assistant.standing_authorizations":             "title_standing_authorizations",
@@ -1021,9 +995,6 @@ var CardTitleKeys = map[string]string{
 	CompactInstructionsModeKey:                      "title_compact_instructions_mode",
 	CompactInstructionsCustomKey:                    "title_compact_instructions_custom",
 	"assistant.supervised_tasks_quiet_unread":       "title_supervised_tasks_quiet_unread",
-	"assistant.readonly_mode":                       "title_readonly_mode",
-	PermissionTierKey:                               "title_permission_tier",
-	"assistant.orchestration_policy":                "title_orchestration_policy",
 	"assistant.leader_acceptance_prompt":            "title_leader_acceptance_prompt",
 	"assistant.auto_review_focus_prompt":            "title_auto_review_focus_prompt",
 	"assistant.max_rework_rounds":                   "title_max_rework_rounds",
@@ -1065,6 +1036,7 @@ var CardTitleKeys = map[string]string{
 	"assistant.inbox_signals":                       "title_inbox_signals",
 	"assistant.auto_supervision_messages":           "title_auto_supervision_messages",
 	"assistant.auto_supervision_mode":               "title_auto_supervision_mode",
+	InboxReconcileOverrideKey:                       "title_inbox_reconcile_override",
 	"inbox.todo_forward.enabled":                    "title_inbox_todo_forward",
 	"tasks.require_owner_acceptance":                "title_require_owner_acceptance",
 	"inbox.triage_cooldown_minutes":                 "title_inbox_triage_cooldown_minutes",
@@ -1129,7 +1101,7 @@ func LocalizeAgentKnowledgeSetting(entry assistantwire.Setting, lang i18n.Lang) 
 		entry.About = i18n.T(lang, prefix+"about_agent_notes_dispatch_bytes")
 		entry.Value = i18n.T(lang, prefix+"value_agent_notes_dispatch_bytes")
 		return entry
-	case AgentMemorySearchKey:
+	case AgentMemorySearchKey, AgentMemoryCrossProjectKey:
 		suffix := strings.TrimPrefix(entry.Key, "assistant.")
 		entry.Title = i18n.T(lang, prefix+"title_"+suffix)
 		entry.About = i18n.T(lang, prefix+"about_"+suffix)

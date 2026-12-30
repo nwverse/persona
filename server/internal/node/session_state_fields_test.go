@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compaction"
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/machineops/doctor"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordwire"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -23,7 +24,8 @@ import (
 // recordFieldRules says whose value each field has after an operation made one record of two: "own" is the record this
 // node has, "in" the one that comes to it (the hub's copy, the start's, the switch's, the one from before the switch).
 // testkit.FieldRule lists the rules. Each field is in one line, tried with nothing else set but a launcher, a directory
-// and a start time; what depends on another field is in recordFieldCases. put is also putBack over an earlier record.
+// and a start time; what depends on another field is in recordFieldCases. put also covers undoEngineSwitch's
+// put-back path.
 var recordFieldRules = []struct{ load, put, adopt, restore, fields string }{
 	// Restrictions: no operation drops one.
 	{"both", "both", "both", "both", "BoundaryConstraints"},
@@ -88,11 +90,15 @@ func testOpening(revision int, text string, refresh bool) *record.OpeningRecord 
 const recordFieldID = "00000000-0000-4000-8000-000000000003"
 
 var recordOperations = map[string]func(s *stateFile, in sessionState){
-	"load":     func(s *stateFile, in sessionState) { s.merge(map[string]sessionState{recordFieldID: in}) },
-	"put":      func(s *stateFile, in sessionState) { s.put(recordFieldID, in) },
-	"put back": func(s *stateFile, in sessionState) { s.putBack(recordFieldID, in, true) },
-	"adopt":    func(s *stateFile, in sessionState) { s.adoptSwitch(recordFieldID, in) },
-	"restore":  func(s *stateFile, in sessionState) { s.restoreLaunch(recordFieldID, in, true, "other") },
+	"load": func(s *stateFile, in sessionState) { s.merge(map[string]sessionState{recordFieldID: in}) },
+	"put":  func(s *stateFile, in sessionState) { s.put(recordFieldID, in) },
+	"put back": func(s *stateFile, in sessionState) {
+		s.undoEngineSwitch(recordFieldID, switchHandoff{record: in}, true, nil)
+	},
+	"adopt": func(s *stateFile, in sessionState) { s.adoptSwitch(recordFieldID, switchHandoff{record: in}) },
+	"restore": func(s *stateFile, in sessionState) {
+		s.undoLaunchSwitch(recordFieldID, launchRestoreOf(in), true, "other")
+	},
 }
 
 func requireRecord(t *testing.T, got, want sessionState) {
@@ -232,27 +238,22 @@ func TestStateFieldsWithOneRecord(t *testing.T) {
 			requireRecord(t, got, full)
 		}
 	}
-	for op, tc := range map[string]struct {
-		write func(*stateFile)
-		want  func(*sessionState)
-	}{
-		"restore": {func(s *stateFile) { s.restoreLaunch(recordFieldID, sessionState{}, false, "back") },
-			func(v *sessionState) {
-				v.Launcher, v.Model, v.ModelFingerprint, v.ModelEffort, v.PendingSwitch = "back", "", "", "", nil
-			}},
-		"put back": {func(s *stateFile) { s.putBack(recordFieldID, sessionState{}, false) }, func(v *sessionState) { v.EngineHistory, v.PendingSwitch = nil, nil }},
-	} {
-		s, want := newState(), full
-		if tc.write(s); len(s.Sessions) != 0 {
-			t.Errorf("%s made a record", op)
-		}
-		s.Sessions[recordFieldID] = full
-		tc.write(s)
-		tc.want(&want)
-		requireRecord(t, s.Sessions[recordFieldID], want)
+	// The restore rule (credential merge and the missing-row reset) is covered with the rule in sessionexec/record.
+	s, want := newState(), full
+	s.undoLaunchSwitch(recordFieldID, &record.LaunchRestore{}, false, "back")
+	if len(s.Sessions) != 0 {
+		t.Error("restore made a record without an existing row")
 	}
+	s.undoEngineSwitch(recordFieldID, switchHandoff{}, false, nil)
+	if len(s.Sessions) != 0 {
+		t.Error("put back made a record")
+	}
+	s.Sessions[recordFieldID] = full
+	s.undoEngineSwitch(recordFieldID, switchHandoff{}, false, nil)
+	want.EngineHistory, want.PendingSwitch = nil, nil
+	requireRecord(t, s.Sessions[recordFieldID], want)
 	// A pending switch and a queued model take each other's place; a queue that failed leaves the switch.
-	s := newState()
+	s = newState()
 	s.Sessions[recordFieldID] = sessionState{PendingModel: &recordwire.QueuedModel{}}
 	s.queueSwitch(recordFieldID, &proto.PendingSwitch{Launcher: "x"})
 	requireRecord(t, s.Sessions[recordFieldID], sessionState{PendingSwitch: &proto.PendingSwitch{Launcher: "x"}})
@@ -263,7 +264,7 @@ func TestStateFieldsWithOneRecord(t *testing.T) {
 }
 
 // Which records each query answers from, and that nothing done to an answer reaches them.
-func TestRecordQueriesReturnCopies(t *testing.T) {
+func TestRecordQueriesReturnCopiesRetainedStateDigest(t *testing.T) {
 	const a, b, c, d = "00000000-0000-4000-8000-00000000000a", "00000000-0000-4000-8000-00000000000b", "00000000-0000-4000-8000-00000000000c", "00000000-0000-4000-8000-00000000000d"
 	records := func() map[string]sessionState {
 		orca := sessionState{Cwd: "/a", IsMain: true, RuntimeAssistant: true, Pane: "p", WorkspaceHost: host.Orca, WorkspaceID: "w", TaskID: "t", OrcaTerminal: &orcaTerminalOwner{Pane: "p", Workspace: "w", TaskID: "t"}}
@@ -306,15 +307,53 @@ func TestRecordQueriesReturnCopies(t *testing.T) {
 	models := s.modelSessions()
 	recovery := models[a].Recovery()
 	check("modelSessions", []any{len(models), models[a].Launcher(), recovery, models[b].Recovery()}, []any{5, "", &proto.ModelRecovery{To: "m"}, (*proto.ModelRecovery)(nil)})
-	kept, loading := s.retained()
-	check("retained", []any{kept, loading}, []any{records(), false})
+	heldMessages := s.HeldMessages(d)
+	if len(heldMessages) != 1 {
+		t.Fatalf("HeldMessages(d) = %d, want 1", len(heldMessages))
+	}
+	heldMessages[0].Images = append(heldMessages[0].Images, proto.Image{Mime: "image/png"})
+	if stored := s.Sessions[d].RewindHeld; len(stored) != 1 || len(stored[0].Images) != 0 {
+		t.Fatalf("HeldMessages leaked its Images slice: %+v", stored)
+	}
+	kept, loading, err := s.retained()
+	if err != nil {
+		t.Fatal(err)
+	}
+	keptRows := map[string]sessionState{}
+	for id, raw := range kept {
+		var row sessionState
+		if err := json.Unmarshal(raw, &row); err != nil {
+			t.Fatal(err)
+		}
+		keptRows[id] = row
+	}
+	check("retained", []any{keptRows, loading}, []any{records(), false})
+	wantDigest := doctor.UpdateDigest(struct {
+		States   map[string]sessionState
+		Children map[string]any
+	}{records(), nil})
+	gotDigest := doctor.UpdateDigest(struct {
+		States   map[string]json.RawMessage
+		Children map[string]any
+	}{kept, nil})
+	if gotDigest != wantDigest {
+		t.Fatalf("retained digest %q != %q", gotDigest, wantDigest)
+	}
 	s.beginLoad()
-	if _, loading = s.retained(); !loading {
+	if _, loading, err = s.retained(); err != nil || !loading {
 		t.Error("retained does not say that the records are loading")
 	}
 
 	targets[a].OrcaTerminal.Handle, lost[a].Tasks[0], recovery.To = "changed", "changed", "changed"
-	for _, answer := range []map[string]sessionState{kept, targets, lost} {
+	copyRow, _ := s.get(a)
+	copyRow.OrcaTerminal.Handle = "changed"
+	copyRow.Tasks[0] = "changed"
+	copyRow.PendingModel.Model = "changed"
+	copyRow.ModelRecovery.To = "changed"
+	kept[a] = json.RawMessage(`{"launcher":"changed"}`)
+	delete(kept, a)
+	kept[b] = json.RawMessage(`{"launcher":"changed"}`)
+	for _, answer := range []map[string]sessionState{targets, lost} {
 		answer[b] = sessionState{Launcher: "changed"}
 		delete(answer, a)
 	}

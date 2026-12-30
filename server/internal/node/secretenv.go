@@ -19,10 +19,11 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/compat"
-	"github.com/nwverse/persona/server/internal/node/nodekit"
+	mprobe "github.com/nwverse/persona/server/internal/node/machineops/probe"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
+	secretscrub "github.com/nwverse/persona/server/internal/secretref/scrub"
 	"github.com/nwverse/persona/server/internal/shellcmd"
 )
 
@@ -37,11 +38,11 @@ import (
 // A key and a ticket each work once and for at most proto.SecretStageKeep; the first start that names a ticket takes
 // it, and an engine's resume after a restart, a later turn or another Agent starts without the values. The process
 // (every connection's Node in it: attach makes one per manager connection) keeps the values it was handed, the last
-// nodekit.SecretScrubMost, to hide them in everything it sends: a best-effort guard, since the Agent may still write
+// secretscrub.SecretScrubMost, to hide them in everything it sends: a best-effort guard, since the Agent may still write
 // a value into its own files on this computer.
 
 // secretStageMost bounds the keys and the tickets waiting at once. The number of handed-over values the process
-// keeps hiding is nodekit.SecretScrubMost.
+// keeps hiding is secretscrub.SecretScrubMost.
 const secretStageMost = 32
 
 type stagedSecrets struct {
@@ -64,11 +65,11 @@ type secretStage struct {
 	mu     sync.Mutex
 	keys   map[string]stageKey      // by key id
 	staged map[string]stagedSecrets // by ticket
-	scrub  *nodekit.SecretScrubber
+	scrub  *secretscrub.SecretScrubber
 }
 
 func newSecretStage() *secretStage {
-	return &secretStage{keys: map[string]stageKey{}, staged: map[string]stagedSecrets{}, scrub: nodekit.NewSecretScrubber()}
+	return &secretStage{keys: map[string]stageKey{}, staged: map[string]stagedSecrets{}, scrub: secretscrub.NewSecretScrubber()}
 }
 
 var (
@@ -109,7 +110,7 @@ func (n *Node) secretStageCall(params json.RawMessage) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	if n.keeper() == nil { // capabilities: only a resident node keeps hiding them after a reconnect
+	if n.handsOn == nil { // capabilities: only a resident node keeps hiding them after a reconnect
 		return nil, errors.New("secret.stage: only a resident node (Persona Link, personad node --attach) takes hand-offs")
 	}
 	if runtime.GOOS == "windows" {
@@ -326,8 +327,8 @@ func fetchSecretEnv(ctx context.Context, ticket string) ([]string, error) {
 
 // ---- hiding them ----
 //
-// The redaction engine (the rolling-hash form index, JSON-string awareness and base64 folding) lives in the
-// node/nodekit as nodekit.SecretScrubber. The stage owns the process-wide instance; the two Node entry points
+// The redaction engine (the rolling-hash form index, JSON-string awareness and base64 folding) lives in
+// internal/secretref/scrub as secretscrub.SecretScrubber. The stage owns the process-wide instance; the two Node entry points
 // below stay as the thin root wiring the send paths call.
 
 // scrubBytes is b, raw bytes the node sends as base64 (the full herdr client's), with the handed-over values hidden.
@@ -378,7 +379,7 @@ type secretLaunch struct {
 // secretLaunchOf is how launcher takes a hand-off, false when it cannot: a Claude Code launcher this computer lists
 // (owner decision 2026-12-02: any launcher script, and shell functions and aliases), never another agent or a runtime.
 func (n *Node) secretLaunchOf(launcher string) (secretLaunch, bool) {
-	if l, managed := n.managedLauncher(launcher); managed {
+	if l, managed := n.managed.Launcher(launcher); managed {
 		return secretLaunch{managed: true}, l.AgentType() == "claude"
 	}
 	if launcher == "claude" {
@@ -387,15 +388,10 @@ func (n *Node) secretLaunchOf(launcher string) (secretLaunch, bool) {
 	if !shellcmd.NameRe.MatchString(launcher) {
 		return secretLaunch{}, false
 	}
-	launcherCache.Lock()
-	defer launcherCache.Unlock()
-	for _, l := range launcherCache.list {
-		if l.Name != launcher || l.Agent != "" || l.External != nil {
-			continue
-		}
-		switch l.Source {
+	if source, p, found := mprobe.DefaultDiscovery.SecretLaunch(launcher); found {
+		switch source {
 		case "path":
-			if p := launcherCache.scripts[launcher]; filepath.IsAbs(p) {
+			if filepath.IsAbs(p) {
 				return secretLaunch{script: p}, true
 			}
 		case "", "zshrc":
@@ -453,7 +449,7 @@ func (n *Node) withSecretTicket(line, launcher, ticket string, q func(string) st
 // one connection (--stdio) would forget them while its Agents still run.
 func (n *Node) capabilities() []string {
 	capabilities := slices.Clone(nodeproto.Announced)
-	if n.keeper() == nil {
+	if n.handsOn == nil {
 		capabilities = slices.DeleteFunc(capabilities, func(c string) bool {
 			return c == nodeproto.SecretEnv || c == nodeproto.BrowserSecretFill || c == nodeproto.SecretEnvLaunchers ||
 				c == nodeproto.ComputerSecretFill

@@ -302,6 +302,8 @@ internal fun AgentsOverlaysHost(
     requestDetail?.let { selected ->
         // Every group's requests: a notification's card may belong to a group the list is not showing (#4808).
         val current = everyRequest.firstOrNull { it.id == selected.id && it.sessionKey == selected.sessionKey }
+        // Once it has ended, the sheet shows the card as the hub last had it, not as it was when the sheet was opened.
+        LaunchedEffect(current) { if (current != null) requestDetail = current }
         val request = current ?: selected.copy(
             answerDelivery = null,
             answerQueuedAt = null,
@@ -327,6 +329,6 @@ internal fun AgentsOverlaysHost(
             }), machine = machine,
             blockedReason = session?.takeIf { !it.canAnswerInteraction(request) }?.let { approveBlocked },
             terminalHelp = session?.canTerminal != false, refusal = commandInputErrors[request.id]?.notice(resources, request),
-            onInterrupt = model::interruptQueuedAnswer)
+            onInterrupt = model::interruptQueuedAnswer, session = session, answerNote = rememberAnswerNotes(model, everySession)(request))
     }
 }

@@ -17,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/identity"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	"github.com/nwverse/persona/server/internal/node/larkgate"
 	"github.com/nwverse/persona/server/internal/node/resident"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/noderunner"
@@ -34,7 +35,7 @@ import (
 // Commit or Rollback) over the stdio session host (runnerSessionHost), with a runtime adapter per runtime
 // (runnerRuntime) for what the host does not know:
 //
-//   - A hot update's exit (ArmRunnerHandover, then assistantKeeper.stopAll) runs Coordinator.Run: the snapshot stage
+//   - A hot update's exit (ArmRunnerHandover, then residentShare.end) runs Coordinator.Run: the snapshot stage
 //     stops reading each runner at an exact applied cursor (nodeassistant.Runner.HandOff) and writes generation N+1
 //     (persona.handover/v2, run/handover); the spawn stage is the exit itself. Nothing is stopped.
 //   - A starting resident (AdoptOrReclaimRunners) keeps the sessions of the generation no node took over yet,
@@ -124,7 +125,7 @@ type runnerRecord struct {
 	InputJournal    string                        `json:"input_journal,omitempty"`
 	CacheBase       string                        `json:"cache_base,omitempty"`
 	Gate            bool                          `json:"gate,omitempty"`
-	Leases          []runnerGateLease             `json:"leases,omitempty"`
+	Leases          []larkgate.Lease              `json:"leases,omitempty"`
 }
 
 // runnerRecords serializes record writes and removals in this process, and remembers what was last written.

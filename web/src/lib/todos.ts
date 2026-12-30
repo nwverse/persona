@@ -20,9 +20,11 @@ import { activityOf, stateOf } from "./format";
 import { foldedState, homeSessionKey, isFoldedIn, rowKey, sessionKey } from "./child-sessions";
 import { foldRows } from "./folded-rows";
 import { todoSessionOrder, splitAgentSessions, type AgentGroup, type AgentMutes } from "./agent-groups";
+import { isDelegating } from "./delegate-reads";
 import { supervisorHeld } from "./supervisor-held";
 import type { AgentState, Interaction, Machine, Question, Session } from "./types";
 import type { Route } from "./router";
+import { openSidebarTodoRoute } from "./sidebar-api";
 import { byTime } from "./times";
 import { serverWaitReason, stateName, waitName } from "./state-labels";
 import { usageLimitAgent } from "./usage-limit";
@@ -744,46 +746,89 @@ export function withInteractionLookup(base: SessionLookup, interactions: readonl
   return lookup;
 }
 
+// Session arrays are replaced, never edited in place, so an index is good for as long as its array object lives.
+// The two shapes resolve duplicates differently, so each keeps its own cache.
+const sessionsByKey = new WeakMap<readonly Session[], Map<string, Session>>();
+const machineSessionsById = new WeakMap<readonly Session[], Map<string, Session>>();
+
+/** A flat list, by machine and session: the later row wins. */
+function listIndex(sessions: readonly Session[]): Map<string, Session> {
+  let index = sessionsByKey.get(sessions);
+  if (!index) {
+    index = new Map();
+    for (const s of sessions) index.set(sessionKey(s.machine_id, s.session_id), s);
+    sessionsByKey.set(sessions, index);
+  }
+  return index;
+}
+
+/** One machine's list, by session_id alone: the first row wins. */
+function machineIndex(sessions: readonly Session[]): Map<string, Session> {
+  let index = machineSessionsById.get(sessions);
+  if (!index) {
+    index = new Map();
+    for (const s of sessions) if (!index.has(s.session_id)) index.set(s.session_id, s);
+    machineSessionsById.set(sessions, index);
+  }
+  return index;
+}
+
 export function makeSessionLookup(sessions: Session[] | Record<string, Session[]>, interactions?: readonly Interaction[]): SessionLookup {
   let base: SessionLookup;
   if (Array.isArray(sessions)) {
-    const map = new Map<string, Session>();
-    for (const s of sessions) map.set(sessionKey(s.machine_id, s.session_id), s);
-    base = (mid, sid) => map.get(sessionKey(mid, sid));
+    const index = listIndex(sessions);
+    base = (mid, sid) => index.get(sessionKey(mid, sid));
   } else {
-    base = (mid, sid) => (sessions[mid] ?? []).find((s) => s.session_id === sid);
+    base = (mid, sid) => {
+      const rows = sessions[mid];
+      return rows ? machineIndex(rows).get(sid) : undefined;
+    };
   }
   return interactions ? withInteractionLookup(base, interactions) : base;
 }
 
-function cardOwner(agent: TodoAgent, lookup?: SessionLookup): "user" | "supervisor" | "assistant" | undefined {
+function cardOwner(agent: TodoAgent, lookup?: SessionLookup): "user" | "supervisor" | "assistant" | "mixed" | undefined {
   const cards = lookup?.pendingCards?.(agent.machine_id, agent.session_id);
   if (!cards?.length) return undefined;
-  if (cards.some((ix) => !ix.delegating)) return "user";
-  return cards.every(supervisorHeld) ? "supervisor" : "assistant";
+  let supervisor = false;
+  let assistant = false;
+  for (const ix of cards) {
+    if (supervisorHeld(ix)) supervisor = true;
+    else if (isDelegating(ix)) assistant = true;
+    else return "user";
+  }
+  if (supervisor && assistant) return "mixed";
+  return supervisor ? "supervisor" : "assistant";
 }
 
 /** A run as shown in its task. Pending cards can move before the run's next state update. */
 export function todoAgentState(agent: TodoAgent, session: Session | undefined, lookup?: SessionLookup): AgentState {
   const owner = cardOwner(agent, lookup);
   if (owner === "user") return "needs_you";
-  if (owner === "supervisor") return "working";
+  if (owner) return "working";
   return session ? foldedState(session) : "offline";
 }
 
-/** The more specific label for Working when every pending card on the task belongs to its supervisor. */
+/** A task can need its owner independently of the cards on its runs. */
+function taskNeedsOwner(todo: Todo): boolean {
+  return (todo.view?.section === "needs_you" && todo.view.reason !== "agent_asks") ||
+    (todo.phase === "needs_you" && !!todo.needs && !coreAgentAsks(todo)) ||
+    waitsForOwner(todo) || reviewState(todo) === "user_check" || heldDelivery(todo)?.unblock === "user";
+}
+
+/** Name the handler only when all pending cards agree. Mixed handlers keep the generic Working label. */
 export function todoSupervisorLabel(todo: Todo, status: TodoStatus, lookup?: SessionLookup): string | undefined {
-  if (status !== "working" || todo.wait != null || todo.view?.section === "needs_you" ||
-      waitsForOwner(todo) || reviewState(todo) === "user_check" || heldDelivery(todo)?.unblock === "user") return undefined;
-  let held = false;
+  if (status !== "working" || todo.wait != null || taskNeedsOwner(todo)) return undefined;
+  let handler: "supervisor" | "assistant" | undefined;
   for (const a of todo.agents ?? []) {
     if (a.released_at || a.start_error) continue;
     const owner = cardOwner(a, lookup);
     if (owner === undefined) continue;
-    if (owner !== "supervisor") return undefined;
-    held = true;
+    if (owner === "user" || owner === "mixed" || (handler && handler !== owner)) return undefined;
+    handler = owner;
   }
-  return held ? t("lib-todos.supervisor_processing") : undefined;
+  if (handler === "assistant") return t("chat-delegate.looking");
+  return handler ? t("lib-todos.supervisor_processing") : undefined;
 }
 
 /** The Agent's own asks among a Core summary's `needs` kinds (a question, its plan, a tool, a secret, a form, its terminal): the
@@ -836,7 +881,7 @@ function corePhaseStatus(todo: Todo): TodoStatus | undefined {
  * 0. Didn't start: a task agent opened from a conversation never started and the hub ended it (start_error, #1077)
  * 1. Done: the user marked it done (done_at != null)
  * 2. Needs you: an attached agent needs you (a question, an approval)
- * 2.1 Working: an attached agent has only cards held by its supervisor
+ * 2.1 Working: only the supervisor or assistant is handling pending cards
  * 2.5 Interrupted: an attached agent's turn ended on a model API error (turn_error, #1516), unfinished, waiting for you to continue it.
  *     A subscription usage limit is not this (usage_limit, below).
  * 2.6 Usage limit: an attached agent is stopped on a subscription usage limit that has not reset yet
@@ -868,7 +913,7 @@ export function todoStatus(todo: Todo, lookup?: SessionLookup): TodoStatus {
     return (!todo.view && corePhaseStatus(todo)) || (responsibleOf(todo) ? "follow_up" : "not_started");
   }
 
-  let hasSupervisorWork = false;
+  let hasHeldCards = false;
   let hasInterrupted = false;
   let hasLimit = false;
   let hasUnread = false;
@@ -883,8 +928,8 @@ export function todoStatus(todo: Todo, lookup?: SessionLookup): TodoStatus {
     const s = lookup?.(a.machine_id, a.session_id);
     const owner = cardOwner(a, lookup);
     if (owner === "user") return "needs_you";
-    if (owner === "supervisor") {
-      hasSupervisorWork = true;
+    if (owner) {
+      hasHeldCards = true;
       continue;
     }
     // its child sessions' state folded in (#5120): one waiting on the user makes the task wait, one working works
@@ -909,7 +954,10 @@ export function todoStatus(todo: Todo, lookup?: SessionLookup): TodoStatus {
     else if (st === "working" || s?.starting) hasWorking = true;
   }
 
-  if (hasSupervisorWork) return "working";
+  if (hasHeldCards) {
+    if (taskNeedsOwner(todo)) return "needs_you";
+    return todo.wait != null ? "waiting" : "working";
+  }
   if (hasInterrupted && !hasWorking && !hasWaiting && todo.supervision?.state !== "parked") return "interrupted";
   if (hasLimit) return "usage_limit";
   if (hasUnread) return "unread";
@@ -1300,7 +1348,8 @@ export function findTodoForSpace(todos: Todo[], machineId: string, spaceName: st
 }
 
 /**
- * Navigate to a todo detail view and trigger drawer close callback if provided.
+ * Navigate to a todo detail view from a sidebar tag/header without scrolling the sidebar to the top nav row,
+ * and trigger drawer close callback if provided.
  */
 export function openTodoFromTag(
   todoId: string,
@@ -1308,8 +1357,11 @@ export function openTodoFromTag(
   onNavigate?: () => void,
   standalone?: boolean,
 ) {
-  nav(standalone ? { name: "todos", id: todoId, standalone: true } : { name: "todos", id: todoId });
-  onNavigate?.();
+  openSidebarTodoRoute(
+    standalone ? { name: "todos", id: todoId, standalone: true } : { name: "todos", id: todoId },
+    nav,
+    onNavigate,
+  );
 }
 
 /**

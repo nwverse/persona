@@ -3,6 +3,8 @@ package assistant
 import (
 	"context"
 	"encoding/json"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 	"maps"
 	"slices"
 	"strings"
@@ -52,7 +54,7 @@ func goalSyncTodo(waiting bool) Todo {
 		Agents: []TodoAgent{{MachineID: "box", SessionID: "thread-1"}},
 	}
 	if waiting {
-		t.Supervision = &Supervision{State: reviewParked, Reviews: []TaskReview{{Verdict: reviewParked, At: time.Now().UTC()}}}
+		t.Supervision = &Supervision{State: todobook.ReviewParked, Reviews: []TaskReview{{Verdict: todobook.ReviewParked, At: time.Now().UTC()}}}
 	}
 	return t
 }
@@ -161,7 +163,7 @@ func TestTaskReviewParkPausesAndAgentWakeResumesGoal(t *testing.T) {
 	}
 	// A real Agent-start transition ends the park and must send the matching resume.
 	task = todoNow(s, task.ID)
-	s.taskWorking(t.Context(), machine, session, startRow{})
+	s.taskWorking(t.Context(), machine, session, turns.StartRow{})
 	waitFor(t, "wake reaches the Codex node", func() bool { return len(d.Calls()) == 2 })
 	calls = d.Calls()
 	if calls[1].Waiting || !strings.HasPrefix(calls[1].Generation, "wake:park:") || !calls[1].WakeCheck {

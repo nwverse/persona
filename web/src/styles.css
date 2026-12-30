@@ -411,11 +411,29 @@
 @theme { --breakpoint-xs: 340px; }
 /* The composer's tools and chips, one height for all (docs/design/DESIGN_SYSTEM.md "Web bottom row"). */
 @theme { --spacing-composer-tool: 30px; }
-/* The task cards' type scale by role (docs/design/task-cards.md §4.1): the card and row title, the meta line, the chip / label, and secondary meta. The sizes the cards already used, now named; iOS Theme.Font bodyStrong / caption / label. */
-@theme { --text-card-title: 14.5px; --text-card-title--letter-spacing: -.01em; --text-meta: 13px; --text-tree-row: 12.5px; --text-label: 12px; --text-submeta: 11.5px; }
+/* The task cards' type scale by role (docs/design/task-cards.md §4.1): integer steps on the 11 / 12 / 13 / 14 / 15 px
+   ladder (14 px is body prose / text-sm), with paired integer line heights (unitless ratios so --text-scale scales
+   leading proportionally) and size-tuned tracking. */
+@theme {
+  --text-card-title: 15px;
+  --text-card-title--line-height: calc(22 / 15);
+  --text-card-title--letter-spacing: -.01em;
+  --text-meta: 13px;
+  --text-meta--line-height: calc(20 / 13);
+  --text-meta--letter-spacing: -.005em;
+  --text-tree-row: 13px;
+  --text-tree-row--line-height: calc(18 / 13);
+  --text-tree-row--letter-spacing: -.005em;
+  --text-label: 12px;
+  --text-label--line-height: calc(16 / 12);
+  --text-label--letter-spacing: 0em;
+  --text-submeta: 11px;
+  --text-submeta--line-height: calc(16 / 11);
+  --text-submeta--letter-spacing: .01em;
+}
 @layer components {
-  .font-mono, code, pre, kbd, samp, .state-tally > span { letter-spacing: normal; }
-  .uppercase:is(.text-submeta, .text-\[11px\], .text-\[10\.5px\]) { letter-spacing: .06em; }
+  .font-mono, code, pre, kbd, samp, .state-tally > span, .cm-scroller { --tw-tracking: normal; letter-spacing: normal; }
+  .uppercase:is(.text-submeta, .text-\[11px\], .text-\[10\.5px\]) { --tw-tracking: .06em; letter-spacing: .06em; }
 }
 @theme inline {
   --color-page: var(--page);
@@ -501,14 +519,19 @@
 .font-system { font-family: system-ui, sans-serif; }
 .font-mono { font-family: var(--font-mono); }
 
+html, body {
+  text-autospace: normal;
+}
+
 body, .font-sans {
   font-feature-settings: "cv02", "cv03", "cv04", "cv05", "cv11";
 }
-.font-mono, code, pre, kbd, samp, .state-tally > span {
+.font-mono, code, pre, kbd, samp, .state-tally > span, .cm-scroller {
   font-feature-settings: "liga" 0, "calt" 0;
+  text-autospace: no-autospace;
 }
 /* Strict CJK breaks belong to prose, not code tokens or keyboard hints. */
-code, pre, kbd, samp { line-break: auto; }
+code, pre, kbd, samp, .cm-scroller { line-break: auto; }
 
 body {
   background: var(--page);
@@ -523,7 +546,6 @@ body {
 }
 
 /* ── Keyframes & Interactive Surfaces ──────────────────── */
-@keyframes shimmer-text{0%{background-position:150%}to{background-position:-50%}}
 /* the band is four labels wide and moves two to the right; its copy, one label wide, moves two back */
 @keyframes chat-shimmer-band{0%{transform:translateX(-87.5%)}to{transform:translateX(-37.5%)}}
 @keyframes chat-shimmer-hold{0%{transform:translateX(350%)}to{transform:translateX(150%)}}
@@ -536,7 +558,6 @@ body {
    animationiteration event, and the page a style recalc, every cycle; at 100 turns that is once a minute or so, not every
    turn. --busy-cycles tells the reduced-motion rule below how many turns one cycle is. */
 @keyframes spin-long{to{transform:rotate(100turn)}}
-@keyframes orbit-dash-long{to{stroke-dashoffset:-10000}}
 @property --busy-cycles { syntax: "<number>"; inherits: false; initial-value: 1; }
 @keyframes indeterminate{0%{transform:translateX(-100%)}to{transform:translateX(300%)}}
 @keyframes pixel-on{0%,to{opacity:.15}18%,42%{opacity:1}62%{opacity:.15}}
@@ -1117,6 +1138,9 @@ body {
 [data-conv-indent="dot"] .sidebar-direction-children { padding-inline-start: calc(var(--sidebar-disclosure) + --spacing(2)); }
 [data-conv-indent="dot"] .sidebar-conversation-children::before,
 [data-conv-indent="dot"] .sidebar-direction-children::before { inset-inline-start: calc(8px - var(--sidebar-disclosure) / 2); }
+/* When core/navigation.conversation-direction-todo-tree restores the pre-#45605 to-do tree, let TreeBranch own its own indent without a duplicate vertical guide. */
+.sidebar-direction-children:has(> [data-direction-todo-tree]) { padding-inline-start: 0; }
+.sidebar-direction-children:has(> [data-direction-todo-tree])::before { display: none; }
 /* The sidebar's top-level headings (#10637): Pages, Persona chats, Personal Agents and Agents each take a box this tall,
    whatever they carry beside their title, so they stand evenly apart, folded or not (iOS's SidebarHeadingBox, #10561).
    24px is the tallest control a heading carries, the Agents title row's fold-all button (`size-6`); a touch screen's 44
@@ -1188,12 +1212,11 @@ body {
     animation: chat-shimmer-hold 2.2s linear infinite;
   }
   .attachment-shimmer {
-    background-image: linear-gradient(105deg, transparent 22%, color-mix(in srgb, var(--surface) 68%, transparent) 50%, transparent 78%);
-    background-size: 220% 100%;
-    animation: shimmer-text 1.5s linear infinite;
+    background: linear-gradient(105deg, transparent 15%, color-mix(in srgb, var(--surface) 68%, transparent) 50%, transparent 85%);
+    animation: indeterminate 1.5s linear infinite;
   }
   .dark .attachment-shimmer {
-    background-image: linear-gradient(105deg, transparent 22%, color-mix(in srgb, var(--ink) 14%, transparent) 50%, transparent 78%);
+    background: linear-gradient(105deg, transparent 15%, color-mix(in srgb, var(--ink) 14%, transparent) 50%, transparent 85%);
   }
   .attachment-progress-fill {
     width: 34%;
@@ -1290,8 +1313,8 @@ button:disabled { cursor: default; }
   .card-interactive:active { transform: none; }
 }
 
-/* Assistant prose (react-markdown): reading first, no bubble. */
-.prose-j { min-width: 0; max-width: 100%; font-size: 14px; line-height: 1.7; letter-spacing: -.01em; color: var(--ink); overflow-wrap: anywhere; }
+/* Assistant prose (react-markdown): reading first, no bubble. Keep 400 Regular so non-variable CJK fallback fonts (such as PingFang SC) do not snap up to 500 Medium. */
+.prose-j { min-width: 0; max-width: 100%; font-size: 14px; font-weight: 400; line-height: 1.7; letter-spacing: -.01em; color: var(--ink); overflow-wrap: anywhere; }
 [data-work-detail] [data-answer] .prose-j { color: var(--ink-3); }
 [data-work-detail] [data-answer] .prose-j code { color: var(--ink-2); }
 [data-work-detail] [data-answer] .prose-j :is(a, pre) code { color: inherit; }
@@ -1308,11 +1331,9 @@ button:disabled { cursor: default; }
     line-height: 1.7 !important;
   }
 }
-[data-chat-scroll] [data-bubble-text]:not(:where([data-work-detail] *, .card-ui *, [data-export-sheet] *)):lang(zh) { line-height: 1.65; text-autospace: normal; }
+[data-chat-scroll] [data-bubble-text]:not(:where([data-work-detail] *, .card-ui *, [data-export-sheet] *)):lang(zh) { line-height: 1.65; }
 [data-chat-scroll] [data-answer]:not(:where([data-work-detail] *, .card-ui *, [data-export-sheet] *)) > .prose-j:not(.prose-compact):lang(zh) {
   letter-spacing: normal;
-  & :is(p, li, blockquote, th, td):not(:where(.card-ui *, [data-export-sheet] *)) { text-autospace: normal; }
-  & :is(code, pre, kbd, samp):not(:where(.card-ui *, [data-export-sheet] *)) { text-autospace: no-autospace; }
   & > p { margin-block: .8em; }
   & > :is(ul, ol) { margin-block: .7em; }
   & li:not(:where(.card-ui *, [data-export-sheet] *)) { margin-block: .3em; }
@@ -1862,12 +1883,21 @@ select:not([multiple], [size], .appearance-none) {
 .status-mark.sidebar-persona-orbit[data-orbit-shape="tile"] {
   --mark-spin-size: var(--sidebar-tile-orbit, 24px);
   inset: calc((100% - var(--mark-spin-size)) / 2);
+  border-radius: calc(var(--mark-spin-size) / 4 + 1px);
+  padding: 1.5px;
+  overflow: hidden;
   will-change: auto;
   animation: none;
+  mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+  mask-composite: exclude;
 }
 .sidebar-tile-orbit-track {
+  position: absolute;
+  inset: -50%;
+  background: conic-gradient(transparent 255deg, currentColor 260deg 355deg, transparent);
+  will-change: transform;
   --busy-cycles: 100;
-  animation: orbit-dash-long calc(var(--mark-spin-dur) * 100) linear infinite;
+  animation: spin-long calc(var(--mark-spin-dur) * 100) linear infinite;
 }
 /* Under reduced motion the arc carries .busy-motion (lib/busy-motion.ts): it turns at 2.4s instead of freezing. */
 /* A folded group's tally: the mark, then a monospace count (ui/StatusMark.tsx StateTally). */

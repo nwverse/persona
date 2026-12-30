@@ -16,7 +16,6 @@ type liveModeUpdateFake struct {
 	runtimeAssistant bool
 	dispatchReadonly bool
 	belongs          any
-	proc             any
 	modesReply       string
 	enforcedMode     string
 	modesErr         error
@@ -57,16 +56,14 @@ func (f *liveModeUpdateFake) RefuseI18n(_ context.Context, code, _ string, _ jso
 	f.refuseCode = code
 	return f.refuseErr
 }
-func (f *liveModeUpdateFake) PartialErr(err error) error                { return err }
-func (f *liveModeUpdateFake) NoPaneForModes(string) error               { return nil }
-func (f *liveModeUpdateFake) DialogMessage() string                     { return "" }
-func (f *liveModeUpdateFake) GuestAgentError() error                    { return nil }
-func (f *liveModeUpdateFake) NoteModes(_ string, mode, _ string)        { f.curMode = mode }
-func (f *liveModeUpdateFake) PersistModes(string, string, string, bool) {}
-func (f *liveModeUpdateFake) PersistModesWithModelEffort(string, string, string, string, bool) {
-}
-func (f *liveModeUpdateFake) NotifySessions()              {}
-func (f *liveModeUpdateFake) SetAutoDegraded(string, bool) {}
+func (f *liveModeUpdateFake) PartialErr(err error) error                 { return err }
+func (f *liveModeUpdateFake) NoPaneForModes(string) error                { return nil }
+func (f *liveModeUpdateFake) DialogMessage() string                      { return "" }
+func (f *liveModeUpdateFake) GuestAgentError() error                     { return nil }
+func (f *liveModeUpdateFake) NoteModes(_ string, mode, _ string)         { f.curMode = mode }
+func (f *liveModeUpdateFake) KeepModes(_ string, mode, _ string, _ bool) { f.curMode = mode }
+func (f *liveModeUpdateFake) NotifySessions()                            {}
+func (f *liveModeUpdateFake) SetAutoDegraded(string, bool)               {}
 func (f *liveModeUpdateFake) SetRuntimeModeAck(_ string, _ any, mode string) {
 	f.ackCalls++
 	f.lastAckMode = mode
@@ -74,20 +71,9 @@ func (f *liveModeUpdateFake) SetRuntimeModeAck(_ string, _ any, mode string) {
 		f.nonEmptyAckCalls++
 	}
 }
-func (f *liveModeUpdateFake) SetProcModelEffort(any, string, bool) {}
-func (f *liveModeUpdateFake) RevokeGuest(string, string)           {}
-func (f *liveModeUpdateFake) SessionProc(string) any               { return f.proc }
-func (f *liveModeUpdateFake) ProcAlive(any) bool                   { return false }
-func (f *liveModeUpdateFake) ProcAgent(any) string                 { return "" }
-func (f *liveModeUpdateFake) HoldProcSettings(any) func()          { return func() {} }
-func (f *liveModeUpdateFake) ProcEffortRestart(any, string) bool   { return false }
-func (f *liveModeUpdateFake) ProcNeedsRestart(any, string) bool    { return false }
-func (f *liveModeUpdateFake) ProcTuiOnly(any) bool                 { return false }
-func (f *liveModeUpdateFake) StopIdleForModeRestart(string, any) (bool, bool) {
-	return false, false
-}
-func (f *liveModeUpdateFake) ApplyAssistantModes(context.Context, any, string, string) error {
-	return nil
+func (f *liveModeUpdateFake) RevokeGuest(string, string, string) {}
+func (f *liveModeUpdateFake) EditAssistant(context.Context, string, string, string, bool) (bool, error) {
+	return !f.runtimeAssistant, nil
 }
 func (f *liveModeUpdateFake) CcPluginSetSettings(context.Context, string, string, string) (bool, error) {
 	return false, nil
@@ -137,8 +123,6 @@ func (f *liveModeUpdateFake) SetTerminalEffort(context.Context, string, string, 
 }
 func (f *liveModeUpdateFake) Belongs(string) (any, string)               { return f.belongs, "" }
 func (f *liveModeUpdateFake) RuntimeSessionFields(string) RuntimeSession { return RuntimeSession{} }
-func (f *liveModeUpdateFake) OwnerOf(string) any                         { return nil }
-func (f *liveModeUpdateFake) RuntimeSessionID(string) bool               { return false }
 func (f *liveModeUpdateFake) RuntimeSupportsGuest(any) bool              { return false }
 func (f *liveModeUpdateFake) RuntimeSupportsInbox(any) bool              { return false }
 func (f *liveModeUpdateFake) ValidateGuestRuntimePolicy(bool, string, []string, string) error {
@@ -175,7 +159,7 @@ func (f *liveModeUpdateFake) RuntimeAwayError(context.Context, string) error { r
 
 func TestUpdateModesLiveAgentCapturesPrePlanBeforeFollow(t *testing.T) {
 	f := &liveModeUpdateFake{curMode: proto.ModeBypass}
-	if err := UpdateModes(context.Background(), "s1", proto.ModePlan, "", nil, nil, nil, nil, f); err != nil {
+	if err := UpdateModes(context.Background(), "s1", proto.ModePlan, "", nil, nil, nil, nil, f, f); err != nil {
 		t.Fatalf("UpdateModes(plan): %v", err)
 	}
 	want := []string{"tui:plan", "preserve:bypassPermissions->plan", "follow:plan"}
@@ -188,8 +172,4 @@ func TestUpdateModesLiveAgentCapturesPrePlanBeforeFollow(t *testing.T) {
 		}
 	}
 
-	patch := newStoppedSettingsPatch(proto.ModePlan, "", "", "", 123, "acceptEdits", "", "")
-	if patch.PrevMode() != "acceptEdits" {
-		t.Fatalf("StoppedSettingsPatch.PrevMode() = %q, want acceptEdits", patch.PrevMode())
-	}
 }

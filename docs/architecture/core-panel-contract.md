@@ -168,7 +168,7 @@ messages; cancellation is a supervisor review verdict, not `PATCH done` or DELET
 Scope commits and their propagation are ordered so an older writer cannot overwrite newer criteria. A criteria change
 can reopen accepted or cancelled work. `scope_revision` fences continuations: when it changes, the panel or supervisor
 must re-read and re-plan rather than reuse the old brief. See `server/internal/assistant/task_brief_scope.go`,
-`server/internal/assistant/task_brief_plan.go`, and `server/internal/assistant/task_brief.go`.
+`server/internal/assistant/task_brief_plan.go`, and `server/internal/assistant/task/briefs/brief.go`.
 
 The default web consumes plans and controls through `web/src/lib/feed.ts`, `web/src/lib/supervision.ts`, and
 `web/src/lib/brief.ts`. Its current supervision and pull-request TypeScript types are narrower than Core's additive
@@ -210,7 +210,7 @@ carries a top-level `manager`; the built-in assistant's broadcasts omit it (`ser
 | Mark restored | `PUT /api/v1/todos/{id}/restored` | Changes the restored mark. This registered Core mutation is not called by the current default web. | `server/internal/assistant/todo_marks.go` |
 | Move to someday | `PUT /api/v1/todos/{id}/someday` | Sets the someday mark for legacy clients. | `server/internal/assistant/todo_marks.go` |
 | Clear someday | `DELETE /api/v1/todos/{id}/someday` | Clears the someday mark for legacy clients. | `server/internal/assistant/todo_marks.go` |
-| Retitle a batch | `POST /api/v1/modules/task-workspace/retitle` | Applies the batch retitle operation. This registered Core mutation is not called by the current default web. | `server/internal/assistant/todo_titles.go` |
+| Retitle a batch | `POST /api/v1/modules/task-workspace/retitle` | Applies the batch retitle operation. This registered Core mutation is not called by the current default web. | `server/internal/modules/task-workspace/module.json`, `server/internal/assistant/todo_titles.go` |
 | Import reminders | `POST /api/v1/todos/import/reminders` | Runs the reminders import. This registered Core mutation is not called by the current default web. | `server/internal/assistant/todo_imports.go` |
 
 ### Stable page cursor

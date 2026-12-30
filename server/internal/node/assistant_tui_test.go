@@ -333,14 +333,14 @@ func TestCompactingAStoppedConversationKeepsInteractive(t *testing.T) {
 	}
 	t.Cleanup(func() { n.stopAssistant(id) })
 	st, _ := n.state.get(id)
-	transcript := filepath.Join(n.assistantConfigPath(st.ConfigDir), "projects", claudeProjectName(cwd), id+".jsonl")
+	transcript := filepath.Join(n.assistantConfigPath(st.ConfigDir), "projects", nodeassistant.W122GuestClaudeProjectName(cwd), id+".jsonl")
 	if err := os.MkdirAll(filepath.Dir(transcript), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(transcript, []byte(`{"type":"user","message":{"role":"user","content":"hello"}}`+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	n.setPath(id, transcript)
+	n.localTranscripts.Paths().SetNow(id, transcript)
 	n.stopAssistant(id)
 	specFile := fakeTUIBridge(t, n)
 	fh.mu.Lock()

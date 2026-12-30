@@ -27,11 +27,9 @@ func doneTaskStartup(t *testing.T, done time.Time, row proto.Session, cards ...p
 		}
 		cards[i] = ix
 	}
-	s.fleet.mu.Lock()
 	for _, ix := range cards {
 		pendCard(s, cardbooktest.Card{Ix: ix})
 	}
-	s.fleet.mu.Unlock()
 	return s, f
 }
 
@@ -181,8 +179,6 @@ func TestDoneTaskStartupRefusalRetriesOnlyStop(t *testing.T) {
 func TestDoneTaskStartupStopKeepsNewPermissionCard(t *testing.T) {
 	s, f := doneTaskStartup(t, time.Now().Add(-taskCloseIdle-time.Minute), startupBlockedAgent(), proto.Interaction{Kind: proto.IxScreen})
 	f.answerNode(deviceSessionStop, func(_ string, _ json.RawMessage) (any, error) {
-		s.fleet.mu.Lock()
-		defer s.fleet.mu.Unlock()
 		pendCard(s, cardbooktest.Card{Ix: proto.Interaction{ID: "permission", MachineID: "box", SessionID: "s1", Kind: proto.IxPermission}})
 		return map[string]bool{"stopped": true}, nil
 	})
@@ -471,5 +467,40 @@ func TestFirstSightHoldsOffTheStop(t *testing.T) {
 	s.closeDoneTaskAgents(ctx, refused, seen)
 	if got := f.retires(); len(got) != 1 {
 		t.Fatalf("not stopped once still since first sight: %v", got)
+	}
+}
+
+func TestDoneAgentListAndLinkRecheckStaySeparate(t *testing.T) {
+	s, _ := doneTaskStartup(t, time.Now(), idleAgent(time.Time{}))
+	agents := s.doneTaskAgents()
+	if len(agents) != 1 {
+		t.Fatalf("done agents = %v, want one", agents)
+	}
+
+	// A new binding can appear after the list section and before the per-agent recheck.
+	s.todos.mu.Lock()
+	s.todos.activeBySession[[2]string{agents[0].machine, agents[0].session}] = "other-task"
+	s.todos.mu.Unlock()
+	if s.doneTaskAgentStillLinked(agents[0]) {
+		t.Fatal("recheck used the stale list instead of taking a fresh lock section")
+	}
+}
+
+func TestSpawnedAgentListAndEligibilityRecheckStaySeparate(t *testing.T) {
+	s, _ := newTaskService(t)
+	putTodo(s, Todo{ID: "spawn-task", Origin: "conv1", Agents: []TodoAgent{{
+		MachineID: "box", SessionID: "spawn-1", Source: "spawned",
+	}}})
+	agents := s.openSpawnedAgents()
+	if len(agents) != 1 {
+		t.Fatalf("spawned agents = %v, want one", agents)
+	}
+
+	s.todos.mu.Lock()
+	dismissed := time.Now()
+	s.todos.todos["spawn-task"].Agents[0].DismissedAt = &dismissed
+	s.todos.mu.Unlock()
+	if s.spawnedTaskAgentStillEligible(agents[0], time.Now(), true) {
+		t.Fatal("eligibility recheck used the stale list after the link was dismissed")
 	}
 }

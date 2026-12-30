@@ -4,7 +4,6 @@ import (
 	"cmp"
 	"context"
 	"maps"
-	"slices"
 	"strings"
 	"time"
 
@@ -85,7 +84,7 @@ func (s *Service) loadSupervisionHoldsLocked(ctx context.Context) error {
 	}
 	b.mu.Lock()
 	if err != nil || b.holdsLoaded {
-		return s.tasks.turns.judging.LogErr(err, s.logf, "supervise: load push holds: %v")
+		return s.tasks.judging.LogErr(err, s.logf, "supervise: load push holds: %v")
 	}
 	b.activeHolds = make(map[string]map[time.Time]supervisionHold)
 	b.pendingHolds = make(map[string]map[string]pendingSupervisionHold)
@@ -146,7 +145,7 @@ func (s *Service) saveSupervisionHoldsLocked(ctx context.Context, stage ...super
 	for _, end := range stage {
 		doc.Stage(end.hold.receipt, end.hold.RelayID, end.retained)
 	}
-	if err := s.tasks.turns.judging.LogErr(s.tasks.turns.judging.DetachPut(ctx, 5*time.Second, s.store(), supervisionHoldsKey, doc), s.logf, "supervise: save push holds: %v"); err != nil {
+	if err := s.tasks.judging.LogErr(s.tasks.judging.DetachPut(ctx, 5*time.Second, s.store(), supervisionHoldsKey, doc), s.logf, "supervise: save push holds: %v"); err != nil {
 		return err
 	}
 	doc.Committed(&b.retirements)
@@ -201,12 +200,11 @@ func (s *Service) forgetSupervisionHead(base, id string) {
 
 // The queue read owns only the relay lock. A failed read leaves recovery pending.
 func (s *Service) supervisionHead(ctx context.Context, base, id string, h supervisionHold) (present, known bool) {
-	known = s.superviseOutbox().Restore(ctx, func(q map[string][]relayMsg, _ map[string]superviseSignal) bool {
-		i := slices.IndexFunc(q[base], func(m relayMsg) bool { return relayMsgID(base, m) == id })
-		present = i >= 0
-		return present && supervisequeue.RestoreAcceptance(h.receipt, h.At, (*relayMessage)(&q[base][i]), s.relays.clock(), relayDeliveryQueuedMaxWait)
+	return s.delivery().Amend(ctx, base, func(_ int, m relayMsg) (_ relayMsg, found, changed bool) {
+		found = relayMsgID(base, m) == id
+		changed = found && supervisequeue.RestoreAcceptance(h.receipt, h.At, (*relayMessage)(&m), s.relays.clock(), relayDeliveryQueuedMaxWait)
+		return m, found, changed
 	})
-	return
 }
 
 // stallRefsOf extracts the stalled and no_progress signal stretches carried by a supervision relay message.
@@ -248,7 +246,7 @@ func (s *Service) loadStallsHandledLocked(ctx context.Context) error {
 }
 
 func (s *Service) saveStallsHandledLocked(ctx context.Context) error {
-	return s.tasks.turns.judging.LogErr(s.tasks.turns.judging.DetachPut(ctx, 5*time.Second, s.store(), supervisionStallsHandledKey, s.supervise.stallsHandled), s.logf, "supervise: save handled stalls: %v")
+	return s.tasks.judging.LogErr(s.tasks.judging.DetachPut(ctx, 5*time.Second, s.store(), supervisionStallsHandledKey, s.supervise.stallsHandled), s.logf, "supervise: save handled stalls: %v")
 }
 
 // markStalledHandledLocked durably records that the supervisor handled these stalled/no_progress stretches.

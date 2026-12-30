@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec"
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -188,7 +189,7 @@ func TestAssistantAsideClaudeTools(t *testing.T) {
 			t.Fatal("side still narrows tools")
 		}
 	}
-	if assistantOriginToolPolicy(originAside) != assistantOriginToolPolicy("") {
+	if modelswitch.AssistantOriginToolPolicy(originAside) != modelswitch.AssistantOriginToolPolicy("") {
 		t.Fatal("side uses another execution policy")
 	}
 }
@@ -281,7 +282,7 @@ func TestAssistantAsidePreservesModeEffortLauncherAndCwd(t *testing.T) {
 			t.Fatal(err)
 		}
 		n.mu.Lock()
-		n.paths[id] = rollout
+		n.localTranscripts.Paths().SetNow(id, rollout)
 		n.mu.Unlock()
 		n.state.put(id, sessionState{
 			Cwd:         "/work/codex",

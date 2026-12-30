@@ -15,10 +15,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/node/machineops/doctor"
+	"github.com/nwverse/persona/server/internal/textfmt"
 )
 
 // The resident node on a Mac is a launchd agent (scripts/deploy/node-launchd.sh, persona-link's nodesvc.go). A plist
@@ -29,36 +29,6 @@ import (
 // `node doctor` reports it, and `node doctor --fix` writes it and loads the agent again (#5944, docs/server/server.md
 // "Persistent node").
 
-// NodeLaunchdLabel is the resident node's launchd agent, as both installers name it (and write it on a new install).
-const NodeLaunchdLabel = "com.persona.node"
-
-// SMAppServiceNodeLaunchdLabel and SMAppServiceConnectorLaunchdLabel are the bundle-backed SMAppService agent labels
-// packaged inside Persona Link.app/Contents/Library/LaunchAgents/.
-const (
-	SMAppServiceNodeLaunchdLabel      = "com.persona.link.node"
-	SMAppServiceConnectorLaunchdLabel = "com.persona.link.connector"
-)
-
-// legacyNodeLaunchdLabel is the name the installers gave the agent before the rename (#277). Both leave an agent that
-// is already installed as it is, so a Mac set up before then keeps running its node under this label.
-const legacyNodeLaunchdLabel = compat.NodeLabel
-
-// legacyPlistNodeLabels are the file-backed LaunchAgent labels under ~/Library/LaunchAgents/.
-var legacyPlistNodeLabels = []string{NodeLaunchdLabel, legacyNodeLaunchdLabel}
-
-// nodeLaunchdLabels are all labels a resident node's agent can run under (SMAppService or loose plist).
-var nodeLaunchdLabels = []string{SMAppServiceNodeLaunchdLabel, NodeLaunchdLabel, legacyNodeLaunchdLabel}
-
-// isNodeLaunchdLabel says whether name is one of the resident node's labels. launchd sets XPC_SERVICE_NAME to the
-// label of the job it started, and the node's children inherit it.
-func isNodeLaunchdLabel(name string) bool { return slices.Contains(nodeLaunchdLabels, name) }
-
-func isSMAppServiceNodeLabel(label string) bool { return label == SMAppServiceNodeLaunchdLabel }
-
-func isSMAppServiceLaunchdLabel(label string) bool {
-	return label == SMAppServiceNodeLaunchdLabel || label == SMAppServiceConnectorLaunchdLabel
-}
-
 const (
 	launchdCheck = "launchd-process-type"
 	// launchdReloaded is the name --fix reports (DoctorReport.Fixed) when it loaded the agent again; launchdCheck there
@@ -66,6 +36,9 @@ const (
 	launchdReloaded    = "launchd-reload"
 	processInteractive = "Interactive"
 )
+
+// legacyPlistNodeLabels are the file-backed LaunchAgent labels under ~/Library/LaunchAgents/.
+var legacyPlistNodeLabels = []string{doctor.NodeLaunchdLabel, doctor.LegacyNodeLaunchdLabel}
 
 // NodeLaunchAgentPath is where the resident node's launchd agent called label is described.
 func NodeLaunchAgentPath(home, label string) string {
@@ -134,8 +107,8 @@ func launchdDomain() string { return "gui/" + strconv.Itoa(os.Getuid()) }
 // today's, which is what a new install writes.
 func pickNodeLaunchdLabel(ctx context.Context, home, domain, self string,
 	launchctl func(context.Context, ...string) (string, error)) string {
-	if isSMAppServiceNodeLabel(self) {
-		return SMAppServiceNodeLaunchdLabel
+	if doctor.IsSMAppServiceNodeLabel(self) {
+		return doctor.SMAppServiceNodeLaunchdLabel
 	}
 	var present []string
 	for _, label := range legacyPlistNodeLabels {
@@ -149,11 +122,11 @@ func pickNodeLaunchdLabel(ctx context.Context, home, domain, self string,
 		return present[0]
 	case len(present) == 0:
 		if launchctl != nil {
-			if _, err := launchctl(ctx, "print", domain+"/"+SMAppServiceNodeLaunchdLabel); err == nil {
-				return SMAppServiceNodeLaunchdLabel
+			if _, err := launchctl(ctx, "print", domain+"/"+doctor.SMAppServiceNodeLaunchdLabel); err == nil {
+				return doctor.SMAppServiceNodeLaunchdLabel
 			}
 		}
-		return NodeLaunchdLabel
+		return doctor.NodeLaunchdLabel
 	case slices.Contains(present, self):
 		return self
 	}
@@ -168,12 +141,12 @@ func pickNodeLaunchdLabel(ctx context.Context, home, domain, self string,
 			return loaded[0]
 		}
 		if len(loaded) == 0 {
-			if _, err := launchctl(ctx, "print", domain+"/"+SMAppServiceNodeLaunchdLabel); err == nil {
-				return SMAppServiceNodeLaunchdLabel
+			if _, err := launchctl(ctx, "print", domain+"/"+doctor.SMAppServiceNodeLaunchdLabel); err == nil {
+				return doctor.SMAppServiceNodeLaunchdLabel
 			}
 		}
 	}
-	return NodeLaunchdLabel
+	return doctor.NodeLaunchdLabel
 }
 
 // runLaunchctl is DoctorOptions.Launchctl on a Mac.
@@ -201,7 +174,7 @@ var spawnTypeLine = lazyre.New(`(?m)^\s*spawn type = ([A-Za-z]+)`)
 
 func inspectLaunchAgent(ctx context.Context, opts DoctorOptions) launchAgent {
 	var a launchAgent
-	if isSMAppServiceNodeLabel(opts.LaunchAgent) || strings.HasSuffix(opts.LaunchdTarget, "/"+SMAppServiceNodeLaunchdLabel) {
+	if doctor.IsSMAppServiceNodeLabel(opts.LaunchAgent) || strings.HasSuffix(opts.LaunchdTarget, "/"+doctor.SMAppServiceNodeLaunchdLabel) {
 		a.bundleManaged = true
 		a.exists = true
 		a.processType = processInteractive
@@ -285,7 +258,7 @@ func checkLaunchAgentFile(a launchAgent, path string, lang i18n.Lang) DoctorChec
 			c.Status = DoctorWarn
 			c.Detail = i18n.T(lang, "node-doctor.launchd_smappservice_stale", i18n.Args{"spawn": a.spawnType})
 			c.Hint = i18n.T(lang, "node-doctor.launchd_smappservice_hint")
-			c.Items = []string{SMAppServiceNodeLaunchdLabel}
+			c.Items = []string{doctor.SMAppServiceNodeLaunchdLabel}
 			return c
 		}
 		c.Status = DoctorOK
@@ -398,7 +371,7 @@ var restartSockets = map[string]func(context.Context, DoctorOptions) DoctorCheck
 // waitForRestart waits, at most opts.RestartWait (nodeRestartWait when 0), for the sockets that answered before the
 // reload (in before) to answer again, so that the report after --fix is about the restarted node rather than the gap
 // before it. It returns the ones that still do not.
-func waitForRestart(ctx context.Context, opts DoctorOptions, before DoctorReport) []string {
+func waitForRestart(ctx context.Context, opts DoctorOptions, before doctor.Report) []string {
 	var want []string
 	for _, c := range before.Checks {
 		if restartSockets[c.Name] != nil && c.Status == DoctorOK {
@@ -426,7 +399,7 @@ func waitForRestart(ctx context.Context, opts DoctorOptions, before DoctorReport
 
 // notBackYet marks the checks of the sockets the reloaded node did not bring back in time (waitForRestart): still
 // failing, but said to be right after a restart, with where the node says why.
-func notBackYet(rep *DoctorReport, names []string, wait time.Duration, logPath string, lang i18n.Lang) {
+func notBackYet(rep *doctor.Report, names []string, wait time.Duration, logPath string, lang i18n.Lang) {
 	if wait <= 0 {
 		wait = nodeRestartWait
 	}
@@ -456,7 +429,7 @@ func reloadLaunchAgent(ctx context.Context, opts DoctorOptions) error {
 		if err == nil {
 			return nil
 		}
-		last = firstLine(out)
+		last = textfmt.DiagnosticFirstLine(out)
 		if last == "" {
 			last = err.Error()
 		}
@@ -469,7 +442,7 @@ func reloadLaunchAgent(ctx context.Context, opts DoctorOptions) error {
 		}
 	}
 	if bootErr != nil {
-		if s := firstLine(bootOut); s != "" {
+		if s := textfmt.DiagnosticFirstLine(bootOut); s != "" {
 			last = i18n.T(opts.Lang, "node-doctor.launchd_bootout_detail", i18n.Args{"detail": last, "output": s})
 		}
 	}

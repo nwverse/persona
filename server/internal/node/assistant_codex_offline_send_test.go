@@ -17,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/codexapptest"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -25,8 +26,8 @@ func clearOfflineCodexSources(n *Node) {
 	clear(n.codices.threads)
 	n.codices.mu.Unlock()
 	n.mu.Lock()
-	clear(n.paths)
-	clear(n.pathsAt)
+	n.localTranscripts.Paths().Clear()
+	n.localTranscripts.Paths().Clear()
 	clear(n.oldCache)
 	n.mu.Unlock()
 }
@@ -38,7 +39,7 @@ func TestCodexAssistantStartTiming(t *testing.T) {
 		t.Setenv("CODEX_HOME", n.legacyCodexHome())
 		cwd := prepareCategoriesDir(t, n, ".persona/assistant", []string{})
 		return n.logger, trace, func(ctx context.Context) error {
-			_, err := n.assistantSend(context.WithValue(ctx, sendTraceKey{}, "timing-test"), "", cwd, "codex", "First test input.", nil, "", "")
+			_, err := n.assistantSend(sessionexec.WithSendTrace(ctx, "timing-test"), "", cwd, "codex", "First test input.", nil, "", "")
 			return err
 		}
 	})
@@ -130,7 +131,7 @@ func TestOfflineCodexAssistantSameThreadInTwoHomes(t *testing.T) {
 	requireOfflineCodexFrame(t, trace, "thread-resume", map[string]string{"threadId": raw})
 	requireOfflineCodexFrame(t, trace, "turn-start", map[string]string{"threadId": raw})
 	n.mu.Lock()
-	path := n.paths[raw]
+	path := n.localTranscripts.Paths().Path(raw)
 	n.mu.Unlock()
 	if path != sessionScopePathIn(pathA, nil) {
 		t.Fatalf("resumed path = %q, want %q", path, pathA)

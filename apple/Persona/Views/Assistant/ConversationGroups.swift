@@ -20,6 +20,8 @@ nonisolated enum ConversationGroups {
     struct Section: Equatable, Identifiable {
         var group: ConversationGroup
         var sessions: [Session]
+        /// Precomputed count of waiting (`needs_you` / asking) chats in `sessions` for history folded badges (P4).
+        var waitingCount: Int = 0
         var id: ExactText { ExactText(group.tag) }
     }
 

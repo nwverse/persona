@@ -118,7 +118,11 @@ it to another task, and a mail about no such object counts the pull and merge re
 task delivering one of them before any task waiting on it, and never reaches a task through an issue its text links (`docs/assistant/todos.md`, "Parked tasks"). A comment on a pull request
 or a change from another connector reaches the supervisor for verification while the matched task is parked.
 It does not restart the worker or end parking. Active work may receive relevant updates directly; a stopped Agent
-or failed delivery falls back to the supervisor. If neither delivery can be arranged, the item stays in Needs you. Existing Lark topic links keep their verified topic routing.
+or failed delivery falls back to the supervisor for blocking events (conflicts, failed CI, deployment skips,
+changes requested, terminal states), explicit wait hits and owner decisions. Ordinary read-only PR activity
+(discussion, review requests, assignments, "your PR moved") stays in the Inbox instead of waking the supervisor
+when no Agent can take it; unsupported hosts keep the conservative fallback. If neither delivery can be arranged,
+the item stays in Needs you. Existing Lark topic links keep their verified topic routing.
 
 After exact links, forwarding can also use a recent outbound message from a task's Agent in the same Lark chat.
 This follows the chat reply relay setting, mutes, and owner takeover. The Inbox's existing task judge comes last.
@@ -129,6 +133,12 @@ visibility, self-message and delivery-receipt guards still apply. Bare numbers w
 are insufficient. Chat background history cannot supply a new event link; only the newest source messages qualify.
 A cached older mail body is not reused for a newer mailbox event. A connector must publish the relevant event into the Inbox before matching can occur; source
 filtering is separate from task routing.
+
+When the built-in Lark connector marks background history in a message's context, a pull request or issue link there does
+not send the item to a task. The companion connector's context has no such mark, so all of it counts and an old link can
+still send the item. A mention that both Lark connectors report goes to one task once, by the evidence under
+"Duplicate group mentions from Lark connectors", even after its row was filed, renamed or hidden. Rows that match
+different tasks each go to their own.
 
 With forwarding enabled, a high-confidence match requires evidence from the task and a quote from the Inbox item.
 A lower-confidence match remains visible as a related task. The judgement belongs to that version of the event.
@@ -295,7 +305,10 @@ visible on its own, and the original is still accessible by its ID.
 Different groups or people with identical display names can send identical
 text in the same minute. Without a shared upstream ID, the manager cannot tell
 these cases apart when only one candidate per source is present. The match
-therefore affects list visibility only and keeps each original record.
+keeps each original record. Besides list visibility, it affects only automatic
+forwarding to a task: when both rows go to the same task, the text is sent there
+once. In such a collision the task gets the identical text from one of the two
+senders, and both rows' records remain.
 
 ## Docs: mentions in sheets, bases, and documents (2026-10-31)
 
@@ -1176,6 +1189,22 @@ To-dos do not store a separate tree. Code: `assistant/inbox_parent.go`.
 - A reply by me in Lark (latest chat message is mine, newer than the item) handles it (`done_by=replied`).
 - Lark collection reads messages without holding a lock. If an item is marked done during the read (manually or in bulk), newly read messages create another item rather than merge into the done one (previously swallowed and invisible, #1105).
 - What the owner handled elsewhere is filed too: see "Handled elsewhere" below.
+
+## Closing an item with evidence
+
+By default, the assistant cannot mark an Inbox item done while a reply or follow-up is due, a suggestion awaits
+confirmation, or your response awaits review. If you often finish conversations elsewhere, ask the assistant to
+turn on `inbox.reconcile_override` through the settings tool. Each change needs your confirmation, even in
+autonomous mode. Set it back to `false` to restore these checks. This setting does not send a reply, accept a
+suggestion, or change automatic filing.
+
+Only the owner's own assistant conversations can use `inbox_reconcile`. A closure still requires a reason,
+an evidence URL or reference, the current item version and a resolution time at or after the latest update.
+The item must be open and visible, with no merge, external routing, pending filing write or active handling turn.
+The ledger checks these conditions under its lock. If any of the three pending-work checks would have blocked
+closure, the done entry starts its detail with `override=true`. Closure clears pending suggestions, the pending
+response and scheduled follow-up checks. Use `action=undo` with the returned `reconcile_id` to reopen that
+exact closure. Reopening does not restore discarded drafts or reminders.
 
 ## Handled elsewhere (2026-11-15, #7986)
 

@@ -7,13 +7,13 @@ permissions:
 jobs:
   web:
     name: Web lint, tests and build (${{ matrix.shard }})
-    runs-on: ubuntu-latest
+    runs-on: persona-linux-fast
     timeout-minutes: 40
     strategy:
       fail-fast: false
-      max-parallel: 2
+      max-parallel: 8
       matrix:
-        shard: ["1/2", "2/2"]
+        shard: ["1/8", "2/8", "3/8", "4/8", "5/8", "6/8", "7/8", "8/8"]
     env:
       PERSONA_WEB_TEST_SHARD: ${{ matrix.shard }}
     steps:

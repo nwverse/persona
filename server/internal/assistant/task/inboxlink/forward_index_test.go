@@ -83,6 +83,27 @@ func TestForwardIndexNotificationMatchesExactParkedObject(t *testing.T) {
 	}
 }
 
+func TestForwardRecipientsRequireIndependentLinks(t *testing.T) {
+	const a = "https://github.com/example/repo/issues/291"
+	const b = "https://github.com/example/repo/issues/292"
+	idx := NewForwardIndex()
+	idx.Add(NewForwardTask("a").WithDelivery(a, nil), nil, nil)
+	idx.Add(NewForwardTask("b").WithDelivery(b, nil), nil, nil)
+	item := &record.InboxItem{ID: "item", Last: "one", Connector: &assistantwire.InboxConnector{URL: a, OpenURL: b}}
+	matches := idx.Recipients(SubjectOf(item), nil)
+	if len(matches) != 2 || matches[0].TaskID() != "a" || matches[1].TaskID() != "b" {
+		t.Fatalf("independent links: %+v", matches)
+	}
+	item.TodoForward = &record.InboxTodoForward{TodoID: "a", Last: "one", Status: "forwarded"}
+	if !matches[0].Delivered(SubjectOf(item)) || matches[1].Delivered(SubjectOf(item)) {
+		t.Fatal("the row mark belongs only to a")
+	}
+	idx.Add(NewForwardTask("other").WithDelivery(a, nil), nil, nil)
+	if got := idx.Recipients(SubjectOf(item), nil); len(got) != 0 {
+		t.Fatalf("shared link broadcast: %+v", got)
+	}
+}
+
 func TestForwardIndexSharedNumberKindsAndCanonicalURLs(t *testing.T) {
 	prURL := "https://github.com/example/repo/pull/321"
 	issueURL := "https://github.com/example/repo/issues/322"
@@ -169,6 +190,30 @@ func TestForwardIndexNotificationOnlyCurrentSourceContentWakes(t *testing.T) {
 			}
 			if _, ok := idx.Match(SubjectOf(item), func(string) time.Time { return task.waitAt }); ok != tc.want {
 				t.Fatalf("current source match=%v want=%v", ok, tc.want)
+			}
+		})
+	}
+}
+
+func TestForwardIndexMentionUsesCurrentLinks(t *testing.T) {
+	const pr = "https://github.com/example/repo/pull/321"
+	at := time.Unix(1800000000, 0).UTC()
+	header := larkCurrent + "[" + at.Format(time.RFC3339) + "] Sender: "
+	idx := NewForwardIndex()
+	idx.Add(ForwardTask{id: "task", prURL: pr}, nil, nil)
+	for _, tc := range []struct {
+		name, source, context string
+		want                  bool
+	}{
+		{"background", "larkcli", header + "Update" + larkBackground + pr, false},
+		{"current", "larkcli", header + pr, true},
+		{"both", "larkcli", header + pr + larkBackground + pr, true},
+		{"other connector", "connector", pr, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			it := &record.InboxItem{Source: tc.source, Kind: record.KindMention, UpdatedAt: at, Context: tc.context, Connector: assistantConnector("")}
+			if m, ok := idx.Match(SubjectOf(it), nil); ok != tc.want || ok && m.TaskID() != "task" {
+				t.Fatalf("match = %+v, ok = %t", m, ok)
 			}
 		})
 	}

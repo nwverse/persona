@@ -8,7 +8,7 @@ on:
         type: string
     outputs:
       commit:
-        description: 'The exact source commit tested by both shards'
+        description: 'The exact source commit tested by all shards'
         value: ${{ jobs.result.outputs.commit }}
   workflow_dispatch:
     inputs:
@@ -26,16 +26,23 @@ concurrency:
 jobs:
   android:
     name: Android ${{ matrix.lane }}
-    runs-on: ubuntu-latest
+    runs-on: persona-linux-heavy
     # Hosted lint, tests and evidence need more than 45 minutes; a lane that loses its runner has no receipt,
     # so the independent result job records that lane as unavailable instead of inferring a pass or a test failure.
     timeout-minutes: 90
     strategy:
       fail-fast: false
-      max-parallel: 2
+      max-parallel: 16
       matrix:
-        # Two lanes balanced by task time; each runs its share in one Gradle invocation (scripts/ci/android-shards.py).
-        lane: [lint-build-test-0, test-1]
+        # Sixteen lanes balanced by task time; each runs its share in one Gradle invocation (scripts/ci/android-shards.py).
+        lane: [lint-core-module, lint-feature-heavy, lint-feature-other, lint-app, lint-platform-spacepro, build-checks, test-feature-chat, test-feature-settings, test-feature-assistant-agents, test-feature-other, test-core-module, test-app, test-platform-spacepro, core-alone-test, core-alone-lint, hub-editions]
+    env:
+      # Heavy self-hosted runners (10–30 vCPU, 28–110 GB RAM) can safely raise Gradle workers, daemon heaps,
+      # and intra-module test forks above the 16 GB local defaults in android/gradle.properties.
+      ANDROID_CI_MAX_WORKERS: '8'
+      ANDROID_CI_TEST_FORKS: '6'
+      ANDROID_CI_GRADLE_JVMARGS: '-Xmx12g -Xss2m -Dfile.encoding=UTF-8'
+      ANDROID_CI_KOTLIN_JVMARGS: '-Xmx10g -Xss2m'
     outputs:
       commit: ${{ steps.source.outputs.commit }}
     steps:
@@ -50,15 +57,87 @@ jobs:
         with:
           ref: ${{ inputs.commit || github.sha }}
           persist-credentials: false
-      - uses: actions/setup-java@v4
+      - id: preinstalled
+        name: Detect preinstalled Android toolchain and caches
+        env:
+          LANE: ${{ matrix.lane }}
+        run: |
+          set -euo pipefail
+          has_jdk=false
+          for candidate in "${JAVA_HOME:-}" /usr/lib/jvm/temurin-21-jdk-amd64 /usr/lib/jvm/temurin-21-jdk-arm64; do
+            if [[ -n "$candidate" && -x "$candidate/bin/java" && -x "$candidate/bin/javac" ]] &&
+               "$candidate/bin/java" -version 2>&1 | grep -E 'version "21(\.|")' >/dev/null; then
+              printf 'JAVA_HOME=%s\n' "$candidate" >> "$GITHUB_ENV"
+              printf '%s/bin\n' "$candidate" >> "$GITHUB_PATH"
+              has_jdk=true
+              break
+            fi
+          done
+          printf 'jdk=%s\n' "$has_jdk" >> "$GITHUB_OUTPUT"
+
+          has_sdk=false
+          sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/opt/android-sdk}}"
+          if [[ -f "$sdk/platforms/android-37.0/android.jar" &&
+                -d "$sdk/build-tools/37.0.0" &&
+                -d "$sdk/platform-tools" &&
+                -f "$sdk/ndk/29.0.14206865/source.properties" ]]; then
+            printf 'ANDROID_HOME=%s\n' "$sdk" >> "$GITHUB_ENV"
+            printf 'ANDROID_SDK_ROOT=%s\n' "$sdk" >> "$GITHUB_ENV"
+            has_sdk=true
+          fi
+          printf 'sdk=%s\n' "$has_sdk" >> "$GITHUB_OUTPUT"
+
+          has_rust=false
+          if command -v rustup >/dev/null 2>&1; then
+            installed=$(rustup target list --installed --toolchain 1.98.0 2>/dev/null || true)
+            if printf '%s\n' "$installed" | grep -Fx aarch64-linux-android >/dev/null &&
+               printf '%s\n' "$installed" | grep -Fx x86_64-linux-android >/dev/null; then
+              has_rust=true
+            fi
+          fi
+          printf 'rust=%s\n' "$has_rust" >> "$GITHUB_OUTPUT"
+
+          # Only unit-test lanes execute Robolectric. Robolectric 4.x resolves android-all-instrumented
+          # and nativeruntime-dist-compat (not legacy android-all); require verified jars for API 35 and 36.
+          needs_robolectric=false
+          case "$LANE" in
+            test-*|core-alone-test) needs_robolectric=true ;;
+          esac
+          has_robolectric=false
+          if [[ "$needs_robolectric" != true ]]; then
+            has_robolectric=true
+          elif [[ -d "$HOME/.m2/repository/org/robolectric/android-all-instrumented" &&
+                  -d "$HOME/.m2/repository/org/robolectric/nativeruntime-dist-compat" ]] &&
+               find "$HOME/.m2/repository/org/robolectric/android-all-instrumented" -name 'android-all-instrumented-15-robolectric-*.jar' -size +1M -print -quit | grep -q . &&
+               find "$HOME/.m2/repository/org/robolectric/android-all-instrumented" -name 'android-all-instrumented-16-robolectric-*.jar' -size +1M -print -quit | grep -q . &&
+               find "$HOME/.m2/repository/org/robolectric/nativeruntime-dist-compat" -name 'nativeruntime-dist-compat-*.jar' -size +1M -print -quit | grep -q .; then
+            has_robolectric=true
+          fi
+          printf 'robolectric=%s\n' "$has_robolectric" >> "$GITHUB_OUTPUT"
+
+          # When the runner already has the Gradle 9.8.2 wrapper and remote HTTP build-cache init script,
+          # skip setup-gradle's heavy multi-minute full-home cache restore/post-save and restore only
+          # downloaded dependency JARs (~/.gradle/caches/modules-2/files-2.1).
+          has_remote_gradle_cache=false
+          if [[ -d "$HOME/.gradle/wrapper/dists" ]] &&
+             find "$HOME/.gradle/wrapper/dists" -name 'gradle-9.8.2-bin*' -print -quit | grep -q . &&
+             [[ -d "$HOME/.gradle/init.d" ]] &&
+             find "$HOME/.gradle/init.d" -name '*.gradle*' -print -quit | grep -q .; then
+            has_remote_gradle_cache=true
+          fi
+          printf 'remote_gradle_cache=%s\n' "$has_remote_gradle_cache" >> "$GITHUB_OUTPUT"
+      - if: steps.preinstalled.outputs.jdk != 'true'
+        uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '21'
-      - uses: android-actions/setup-android@v3
+      - if: steps.preinstalled.outputs.sdk != 'true'
+        uses: android-actions/setup-android@v3
         with:
           # The default also installs the legacy `tools` package, which the SDK repository no longer has.
           packages: platform-tools
       - name: Install Android SDK
+        if: steps.preinstalled.outputs.sdk != 'true'
         run: sdkmanager 'platforms;android-37.0' 'build-tools;37.0.0' 'ndk;29.0.14206865'
       - name: Pin the reviewed NDK for native builds
         run: |
@@ -70,13 +149,27 @@ jobs:
           printf 'ANDROID_NDK_HOME=%s\n' "$NDK_ROOT" >> "$GITHUB_ENV"
           printf 'ANDROID_NDK_ROOT=%s\n' "$NDK_ROOT" >> "$GITHUB_ENV"
       - name: Install Rust Android targets
+        if: steps.preinstalled.outputs.rust != 'true'
         run: rustup target add --toolchain 1.98.0 aarch64-linux-android x86_64-linux-android
+      - name: Restore lightweight Gradle dependency JAR cache
+        id: gradle-deps
+        if: steps.preinstalled.outputs.remote_gradle_cache == 'true'
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.gradle/caches/modules-2/files-2.1
+          key: ${{ runner.os }}-gradle-deps-v1-${{ hashFiles('android/**/*.gradle.kts', 'android/gradle/libs.versions.toml', 'android/gradle/wrapper/gradle-wrapper.properties') }}
+          restore-keys: |
+            ${{ runner.os }}-gradle-deps-v1-
       - uses: gradle/actions/setup-gradle@v4
         with:
-          # Only a manual main run may populate caches; PRs and other refs only restore.
+          # When cluster-internal remote HTTP Build Cache is active, disable setup-gradle's slow full-home
+          # cache packing/cleanup and rely on the remote build cache + lightweight modules-2 JAR cache.
+          cache-disabled: ${{ steps.preinstalled.outputs.remote_gradle_cache == 'true' }}
+          # Only a manual main run may populate fallback setup-gradle caches; PRs and other refs only restore.
           cache-read-only: ${{ github.event_name != 'workflow_dispatch' || github.ref != 'refs/heads/main' }}
       - name: Restore public Robolectric runtime dependencies
         id: robolectric
+        if: steps.preinstalled.outputs.robolectric != 'true'
         uses: actions/cache/restore@v4
         with:
           # Never cache Maven settings, credentials or unrelated/private artifacts.
@@ -92,8 +185,14 @@ jobs:
       - name: Android checks
         id: checks
         run: scripts/ci/android.sh --lane '${{ matrix.lane }}' --profile
+      - name: Save lightweight Gradle dependency JAR cache
+        if: success() && steps.preinstalled.outputs.remote_gradle_cache == 'true' && matrix.lane == 'build-checks' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && steps.gradle-deps.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.gradle/caches/modules-2/files-2.1
+          key: ${{ steps.gradle-deps.outputs.cache-primary-key }}
       - name: Save public Robolectric runtime dependencies
-        if: success() && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && steps.robolectric.outputs.cache-hit != 'true'
+        if: success() && steps.preinstalled.outputs.robolectric != 'true' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && steps.robolectric.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: |
@@ -111,6 +210,7 @@ jobs:
           if-no-files-found: error
           path: |
             android/build/reports/profile/
+            android/build/reports/core-only-hub/
             android/**/build/reports/lint-results*
             android/**/build/reports/tests/
             android/**/build/test-results/
@@ -144,7 +244,7 @@ jobs:
     name: Android exact-source result
     needs: android
     if: always()
-    runs-on: ubuntu-latest
+    runs-on: persona-linux-fast
     timeout-minutes: 10
     outputs:
       commit: ${{ steps.source.outputs.commit }}

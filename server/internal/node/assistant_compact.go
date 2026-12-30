@@ -41,8 +41,8 @@ func (n *Node) takeWarmOverflowHeal(id string, p *nodeassistant.Process) (taken 
 	if !n.processes.TakeWarmOverflowHeal(id, p) {
 		return nil, false
 	}
-	keepLaunch(&n.policy, p)
-	n.retireAuthority(true, p, false) // n->k (#33387)
+	p.KeepLaunch(&n.policy)
+	n.seat().Forget(p, false) // n->k (#33387)
 	return p, true
 }
 
@@ -152,7 +152,7 @@ func (n *Node) assistantCompact(ctx context.Context, id string, onlyRunning bool
 		}
 		st, _ := n.state.get(id)
 		isGuest, isRoom, guestKind, guestTools, infoCwd := n.guestSessionInfo(id, st.Cwd)
-		if isGuest && checkGuestToolsForKind(guestKind, guestTools) != nil {
+		if isGuest && assistant.CheckGuestToolsForKind(guestKind, guestTools) != nil {
 			if isRoom {
 				return errRoomRecord
 			}
@@ -446,7 +446,7 @@ func (n *Node) compactionEnded(id, failure string) {
 
 // sweepCompactions forwards the orphaned/lost-compaction sweep core.
 func (n *Node) sweepCompactions() {
-	nodeassistant.W122CompactSweepCompactions(w122CompactDeps{n: n})
+	nodeassistant.W122CompactSweepCompactions(w122CompactDeps{n: n}, n.state.compactingIDs)
 }
 
 // claudeCompactionCanceled is the local command source emitted in stream-json by Claude Code 2.1.326 and 2.1.329.
@@ -548,9 +548,6 @@ func (d w122CompactDeps) RuntimeForItems(ctx context.Context, id string) (nodeas
 	}
 	return w122CompactRuntimeConn{h: h}, nil
 }
-func (d w122CompactDeps) RunningCompactionIDs() []string {
-	return d.n.state.compactingIDs()
-}
 func (d w122CompactDeps) RunningCompactionStart(id string) (time.Time, bool) {
 	st, ok := d.n.state.get(id)
 	if !ok || st.Compaction == nil || st.Compaction.State != proto.CompactionRunning {
@@ -581,7 +578,7 @@ func (d w122CompactDeps) DeleteSnapshot(id string) {
 	delete(d.n.assistantState.compactDoneSnapshots, id)
 }
 func (d w122CompactDeps) ForgetWriteLaunchKept(id string)   { d.n.forgetWriteLaunchKept(id) }
-func (d w122CompactDeps) HasWriteLaunchKept(id string) bool { return d.n.hasWriteLaunchKept(id) }
+func (d w122CompactDeps) HasWriteLaunchKept(id string) bool { return d.n.policy.HasLaunch(id) }
 
 type w122CompactRuntimeConn struct{ h *runtimeConn }
 

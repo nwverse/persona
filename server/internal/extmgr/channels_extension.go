@@ -11,10 +11,14 @@ import (
 
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/botport"
+	"github.com/nwverse/persona/server/internal/capabilitywire"
 	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/extension"
+	"github.com/nwverse/persona/server/internal/extmgr/botguard"
 	"github.com/nwverse/persona/server/internal/extmgr/channelcall"
 	"github.com/nwverse/persona/server/internal/extmgr/guestdm"
+	"github.com/nwverse/persona/server/internal/extmgr/syncsucc"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -25,7 +29,7 @@ import (
 // to the assistant (channels.receive), and sends what the assistant gives it (channels.send → channel.send). Commands,
 // where a message goes, the turn, what is asked in text, pushes and the sync mirror are the assistant's.
 
-// extensionCall calls channel id's program.
+// extensionCall calls channel id's program; a reserved channel's only while its extension is the owner in memory.
 func (h *Manager) extensionCall(ctx context.Context, id, method string, params, out any) error {
 	if call := h.channels.call; call != nil { // tests: a program of their own
 		return channelcall.Failure(call(ctx, id, method, params, out))
@@ -33,6 +37,14 @@ func (h *Manager) extensionCall(ctx context.Context, id, method string, params, 
 	pc, ok := h.extensionChannel(id)
 	if !ok || h.extensions == nil {
 		return fmt.Errorf("no channel %s", id)
+	}
+	if rule := h.successorRule(); rule.Matches("channel", id) {
+		h.bots.mu.Lock()
+		owner := h.bots.owner
+		h.bots.mu.Unlock()
+		if !rule.MayRegister("channel", id, pc.extension.Record.ID, owner, h.extensions.reg) {
+			return syncsucc.ErrNotOwner
+		}
 	}
 	hp := h.extensions.get(pc.extension.Record.ID)
 	if hp == nil || hp.proc == nil {
@@ -91,7 +103,7 @@ func (h *Manager) channelTell(ctx context.Context, id, replyTo, text, kind strin
 }
 
 // extensionChannelCall answers a plugin's calls in the channel namespace (extensions.go): method without it.
-func (h *Manager) extensionChannelCall(extensionID, method string, params json.RawMessage) (any, error) {
+func (h *Manager) extensionChannelCall(ctx context.Context, extensionID, method string, params json.RawMessage) (any, error) {
 	id := contributionOf(params)
 	p := h.extensions.reg.Get(extensionID)
 	if p == nil {
@@ -104,6 +116,34 @@ func (h *Manager) extensionChannelCall(extensionID, method string, params json.R
 	i := slices.IndexFunc(items, func(it channel.Item) bool { return it.ID == id })
 	if i < 0 {
 		return nil, &rpc.Error{Code: extension.CodeNoContribution, Message: "no channel " + id}
+	}
+	rule, generation := h.successorRule(), int64(0)
+	reserved := rule.Matches("channel", id)
+	if reserved {
+		// Only the program running now speaks for the owner, as the owner it was started under.
+		if hp := h.extensions.runtimeAt(p.Record.ID); hp != nil && hp.proc != nil && hp.proc.OwnsInvocation(ctx) {
+			generation = hp.botOwner.Generation(ctx)
+		}
+		if generation == 0 {
+			return nil, syncsucc.ErrNotOwner
+		}
+	}
+	// own saves settings, or without any only asks, as that owner.
+	own := func(ctx context.Context, values map[string]any) error {
+		return capabilitywire.SaveAsOwner(ctx, h.store, botport.ChannelHold(id, generation), values)
+	}
+	refusal := func(err error) error {
+		if err == nil {
+			return nil
+		} else if errors.Is(err, capabilitywire.ErrNotOwner) {
+			return syncsucc.ErrNotOwner
+		}
+		return &rpc.Error{Code: assistantwire.CodeTryAgain, Message: err.Error()}
+	}
+	// One from before leaves nothing behind, also not here: no action of the owner's, no notice, no refusal. A write asks
+	// again, in its own transaction.
+	if err := own(ctx, nil); err != nil {
+		return nil, refusal(err)
 	}
 	switch method {
 	case channel.MReceive:
@@ -119,6 +159,13 @@ func (h *Manager) extensionChannelCall(extensionID, method string, params json.R
 		}
 		switch identity {
 		case guestdm.IdentityGuest:
+			if reserved { // the bot's own group rules, the built-in's
+				m, ok := botguard.VisitorMessage(envelope.Message)
+				if !ok {
+					return nil, &rpc.Error{Code: assistantwire.CodeGuestIgnored, Message: "invalid visitor identity"}
+				}
+				return struct{}{}, refusal(h.programGuest(m, own))
+			}
 			handled, err := h.guestDM.Receive(context.Background(), guestHost{h: h, extension: p, channelID: id}, id, envelope.Message)
 			if err != nil {
 				return nil, err
@@ -138,12 +185,15 @@ func (h *Manager) extensionChannelCall(extensionID, method string, params json.R
 			return nil, errors.New("a message without an id")
 		}
 		in.Message.ChatKind = in.Message.ChatKind.Known()
-		if err := h.channelReceive(id, in.Message); err != nil {
+		if err := h.channelReceive(id, in.Message, generation); err != nil {
 			return nil, err
 		}
 		return struct{}{}, nil
 	case channel.MPress:
-		return channelcall.Press(items[i], params, &h.chans.in.actions, h.handPress, h.userLang())
+		return channelcall.Press(items[i], params, &h.chans.in.actions, func(press assistantwire.ChannelPress, out *wire.ChannelPressResult) (bool, bool, error) {
+			press.OwnerGeneration = generation
+			return h.handPress(press, out)
+		}, h.userLang())
 	case channel.MStatus:
 		var in channel.StatusParams
 		if err := json.Unmarshal(params, &in); err != nil {
@@ -175,7 +225,7 @@ const channelMessageMost = 40 << 20
 
 // channelReceive waits for the assistant's admission receipt before replying to
 // the plugin. The assistant delivers the committed message in the background.
-func (h *Manager) channelReceive(id string, m channel.Message) error {
+func (h *Manager) channelReceive(id string, m channel.Message, generation int64) error {
 	total := 0
 	keep := func(kind string) func(channel.Blob) bool {
 		return func(b channel.Blob) bool {
@@ -196,9 +246,10 @@ func (h *Manager) channelReceive(id string, m channel.Message) error {
 	// The owner wrote it (the channel's program only hands over the owner's): what it answers, it answers once, in
 	// this channel, and only a card the channel takes a typed answer for.
 	action := h.chans.in.actions.Message(id, channel.TypedAnswerKinds...)
-	err = h.toAssistant(assistantwire.MethodChannelReceive, assistantwire.ChannelReceive{Channel: id, Message: raw, Action: action})
-	if err == nil {
-		return nil
+	err = h.toAssistant(assistantwire.MethodChannelReceive, assistantwire.ChannelReceive{Channel: id, Message: raw, Action: action, OwnerGeneration: generation})
+	var re *rpc.Error
+	if err == nil || errors.As(err, &re) && re.Code == assistantwire.CodeNotChannelOwner { // the owner's program hears of it again
+		return err
 	}
 	if !errors.Is(err, errAssistantOffline) {
 		h.logf("channels: %s: hand the message to the assistant: %v", id, err)

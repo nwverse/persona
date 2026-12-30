@@ -753,7 +753,7 @@ func TestInboxSettleReplyDraftSettledRepliedAndOver(t *testing.T) {
 			h.settleAndWait()
 			if tc.draftMode == "twin" {
 				// Serialize with tellSoon and drain the queued NoteClosed delivery.
-				h.Service.deliverNotes(context.Background(), it)
+				h.Service.deliverNotes(context.Background(), h.Service.inbox.inboxRef(it))
 			}
 
 			h.Service.inbox.Hold()
@@ -1272,7 +1272,7 @@ func TestInboxSettleConcurrentDraftRaceAndTellSoon(t *testing.T) {
 
 		inboxWriteFails(h.st, true)
 		h.settleAndWait()
-		h.Service.deliverNotes(context.Background(), it)
+		h.Service.deliverNotes(context.Background(), h.Service.inbox.inboxRef(it))
 		h.Service.inbox.Hold()
 		open1, sug1 := it.Open(), record.CurrentSuggestion(it)
 		h.Service.inbox.Release()
@@ -1282,7 +1282,7 @@ func TestInboxSettleConcurrentDraftRaceAndTellSoon(t *testing.T) {
 
 		inboxWriteFails(h.st, false)
 		h.settleAndWait()
-		h.Service.deliverNotes(context.Background(), it)
+		h.Service.deliverNotes(context.Background(), h.Service.inbox.inboxRef(it))
 		wantPrompt := "s1: " + inboxProcessingPrompt("", renderNote(record.InboxNote{Name: prompts.NoteClosed, Text: "self_replied"}, h.Service.owner(context.Background())))
 		h.Service.inbox.Hold()
 		open2, sug2 := it.Open(), record.CurrentSuggestion(it)
@@ -1328,30 +1328,6 @@ func TestInboxSettleNoPingPongWithOwnerResponse(t *testing.T) {
 	mu.Unlock()
 	if calls != 1 {
 		t.Fatalf("model called %d times across 3 passes, want 1 (no ping-pong)", calls)
-	}
-}
-
-// settledAtOrAfter compares decimal conversation positions numerically (unequal lengths included) and matches
-// non-numeric positions (message/reaction IDs) only on exact equality.
-func TestSettledAtOrAfterBoundaries(t *testing.T) {
-	for _, tc := range []struct {
-		settledOf, pos string
-		want           bool
-	}{
-		{"10", "9", true},
-		{"9", "10", false},
-		{"100", "99", true},
-		{"10", "10", true},
-		{"om_abc", "om_abc", true},
-		{"om_abc", "om_abd", false},
-		{"reaction:m1:OK", "reaction:m1:OK", true},
-		{"reaction:m1:OK", "reaction:m1:THUMBSUP", false},
-		{"", "10", false},
-		{"10", "", false},
-	} {
-		if got := source.SettledAtOrAfter(tc.settledOf, tc.pos); got != tc.want {
-			t.Errorf("source.SettledAtOrAfter(%q, %q) = %v, want %v", tc.settledOf, tc.pos, got, tc.want)
-		}
 	}
 }
 
