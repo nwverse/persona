@@ -22,12 +22,32 @@ import (
 
 // ConversationBinding reads the conversation's own project for ConversationDirection.
 // An unreadable book gives no binding, whatever the direction record says.
-func ConversationBinding(ctx context.Context, book *convproject.Book, st convproject.Store, d *direction.Direction, machine, session, project string) (string, time.Time, bool) {
+func ConversationBinding(ctx context.Context, book *convproject.Book, st convproject.Store, d *direction.Direction, machine, session, project string) (string, time.Time, error) {
 	bound, at, err := book.Binding(ctx, st, session)
 	if err != nil {
-		return "", time.Time{}, false
+		return "", time.Time{}, kbwire.ConversationStep("project_binding", err)
 	}
-	return ConversationDirection(d, bound, at, machine, project)
+	host, since, ok := ConversationDirection(d, bound, at, machine, project)
+	if !ok {
+		return "", time.Time{}, kbwire.ConversationRefused("project_binding", "other_project_or_ended")
+	}
+	return host, since, nil
+}
+
+// ConversationEligible names the first rule that keeps a conversation out.
+func ConversationEligible(personal, available, mainSpace, role bool, granted func() bool) error {
+	for _, rule := range []struct {
+		ok    bool
+		class string
+	}{{personal, "not_owner_on_this_computer"}, {available, "deleted"}, {mainSpace, "private_or_unknown_space"}, {role, "not_main_or_leader"}} {
+		if !rule.ok {
+			return kbwire.ConversationRefused("eligibility", rule.class)
+		}
+	}
+	if !granted() {
+		return kbwire.ConversationRefused("eligibility", "sensitive_not_granted")
+	}
+	return nil
 }
 
 // ConversationDirection takes the project from the direction record, else from
@@ -129,11 +149,33 @@ type conversationCardStore interface {
 	LogicalConversation(context.Context, string, string) (*db.LogicalConversation, error)
 }
 
+// conversationPage reads one page. Durable history reports a page as partial
+// when any range of that segment was never stored, even if this page is whole.
+// Reading the source directly tells a real gap in the page from that notice.
+func conversationPage(ctx context.Context, call conversationhistory.CallFunc, machine, session string, after int) (durablehistory.Page, error) {
+	var page durablehistory.Page
+	params := map[string]any{"session_id": session, "after_seq": after, "limit": 256, "lazy_images": true}
+	if err := call(ctx, machine, assistantwire.DeviceSessionItems, params, &page); err != nil {
+		return page, kbwire.ConversationStep("history_page", err)
+	}
+	if page.Partial && !page.Fallback {
+		page = durablehistory.Page{}
+		params["strict_read"] = true
+		if err := call(ctx, machine, assistantwire.DeviceSessionItems, params, &page); err != nil {
+			return page, kbwire.ConversationStep("history_source", err)
+		}
+	}
+	switch {
+	case page.Fallback:
+		return page, kbwire.ConversationRefused("history_page", "computer_offline")
+	case page.Partial:
+		return page, kbwire.ConversationRefused("history_source", "missing_range")
+	}
+	return page, nil
+}
+
 func appendConversationPage(w *kbwire.ConversationWindow, page durablehistory.Page, since time.Time, receipts conversationhistory.OwnerReceipts) error {
 	c := &w.End
-	if page.Partial || page.Fallback {
-		return kbwire.ErrSourceEventGap
-	}
 	if c.History != "" && page.History != c.History || page.ToSeq != nil && *page.ToSeq < c.After || page.ClearFloorSeq != nil && *page.ClearFloorSeq > c.After {
 		*w = kbwire.ConversationWindow{More: true}
 		w.End.History = page.History
@@ -203,36 +245,33 @@ func appendConversationPage(w *kbwire.ConversationWindow, page durablehistory.Pa
 	return nil
 }
 
+// MemoryWindow reads a conversation MemoryBinding already allowed. It looks the
+// root up by its own ID. The extension-facing conversation lists apply the
+// reader's grant and are empty of a conversation with sensitive categories.
 func MemoryWindow(ctx context.Context, machine, session string, since time.Time, start kbwire.ConversationCursor, full func([]kbwire.ConversationLine) bool,
-	dbStore any, book *acceptance.Book, own func(context.Context, bool) ([]proto.Session, string, error),
+	dbStore any, book *acceptance.Book, find func(context.Context, string, string) (proto.Session, bool),
 	options func(context.Context, bool) conversationhistory.Options, call conversationhistory.CallFunc, titles func(map[string]bool) (map[string]string, error)) (kbwire.ConversationWindow, error) {
 	w := kbwire.ConversationWindow{End: start}
 	store, ok := dbStore.(conversationCardStore)
 	if !ok {
-		return w, kbwire.ErrSourceEventGap
+		return w, kbwire.ConversationRefused("store", "unavailable")
 	}
-	live, _, err := own(ctx, true)
-	if err != nil {
-		return w, err
-	}
-	opts := options(ctx, true)
-	row, err := conversationhistory.Find(ctx, opts, live, session)
-	if err != nil || row == nil || row.MachineID != machine || row.SessionID != session {
-		return w, kbwire.ErrSourceEventGap
-	}
-	receipts, complete := opts.LoadOwnerReceiptsChecked(ctx, store, machine, session)
+	receipts, complete := options(ctx, true).LoadOwnerReceiptsChecked(ctx, store, machine, session)
 	if !complete {
-		return w, kbwire.ErrSourceEventGap
+		return w, kbwire.ConversationRefused("owner_receipts", "incomplete")
 	}
-	w.Working = row.Status == proto.StatusWorking
+	// A conversation no computer lists is not in a turn. Its history can still
+	// come from the durable copy, and an unreadable one fails on the page.
+	row, listed := find(ctx, machine, session)
+	w.Working = listed && row.Status == proto.StatusWorking
 	for {
-		var page durablehistory.Page
-		if err := call(ctx, machine, assistantwire.DeviceSessionItems, map[string]any{"session_id": session, "after_seq": w.End.After, "limit": 256, "lazy_images": true}, &page); err != nil {
+		page, err := conversationPage(ctx, call, machine, session, w.End.After)
+		if err != nil {
 			return w, err
 		}
 		n := len(w.Lines)
 		if err := appendConversationPage(&w, page, since, receipts); err != nil {
-			return w, err
+			return w, kbwire.ConversationStep("history_page", err)
 		}
 		if len(w.Lines) == 0 && w.More {
 			return w, nil
@@ -243,16 +282,16 @@ func MemoryWindow(ctx context.Context, machine, session string, since time.Time,
 	}
 	cards, err := conversationTaskCards(ctx, dbStore, book, titles, since)
 	if err != nil {
-		return w, err
+		return w, kbwire.ConversationStep("task_cards", err)
 	}
 	logical, err := store.LogicalConversation(ctx, machine, session)
 	if err != nil {
-		return w, err
+		return w, kbwire.ConversationStep("logical_conversation", err)
 	}
 	places := map[[2]string]bool{{machine, session}: true}
 	if logical != nil {
 		if logical.Deleted {
-			return w, kbwire.ErrSourceEventGap
+			return w, kbwire.ConversationRefused("logical_conversation", "deleted")
 		}
 		for _, seg := range logical.Segments {
 			if seg.Ordinal >= logical.ClearFloorOrdinal && seg.MachineID != "" && seg.SessionID != "" {
@@ -265,7 +304,7 @@ func MemoryWindow(ctx context.Context, machine, session string, since time.Time,
 		for {
 			page, err := store.InteractionsPage(ctx, q)
 			if err != nil {
-				return w, err
+				return w, kbwire.ConversationStep("device_cards", err)
 			}
 			for _, rec := range page.Records {
 				ix := rec.Interaction

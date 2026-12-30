@@ -60,7 +60,7 @@ func conversationTaskCards(ctx context.Context, store any, book *acceptance.Book
 		ListTodoDecisionsByTodos(context.Context, []string) (map[string][]db.TodoDecisionRow, error)
 	})
 	if !ok || !book.Ready(ctx) {
-		return nil, kbwire.ErrSourceEventGap
+		return nil, kbwire.ConversationRefused("task_cards", "not_ready")
 	}
 	asks := book.Decided(ctx, since)
 	ids := make(map[string]bool)

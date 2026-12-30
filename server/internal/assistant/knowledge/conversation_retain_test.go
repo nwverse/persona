@@ -95,11 +95,13 @@ type trialHost struct {
 
 func (h trialHost) Store() platform.Store { return h.store }
 
-func (trialHost) MemoryBinding(context.Context, string, string) (string, time.Time, bool) {
-	return "local", time.Time{}, true
+func (trialHost) MemoryBinding(context.Context, string, string) (string, time.Time, error) {
+	return "local", time.Time{}, nil
 }
 
-func (trialHost) MemoryReadable(context.Context, string, string) bool { return true }
+func (trialHost) MemoryReadable(context.Context, string, string) error { return nil }
+
+func (trialHost) Logf(string, ...any) {}
 
 func (trialHost) Hello(context.Context) assistantwire.Hello {
 	return assistantwire.Hello{KB: &assistantwire.KBSettings{}}
@@ -293,7 +295,8 @@ func TestConversationMixedProjectEvidenceLatency(t *testing.T) {
 			t.Fatal("topic")
 		}
 	}
-	c := &Component{host: trialHost{}}
+	c := &Component{host: trialHost{}, memoryRetainer: &trialWriter{retainTestProvider: &retainTestProvider{consumer: "writer"}}}
+	c.conversationHealth.Store(conversationKey("writer", "work", "leader"), conversationHealth{ready: true})
 	c.kb.dir = dir
 	c.kb.cur.Store(&Opened{eng: &kb.Engine{Store: st}})
 	selected := map[string]string{"leader": "work"}
@@ -523,18 +526,25 @@ func TestConversationFailedExtractionBacksOff(t *testing.T) {
 
 type bindingHost struct {
 	Host
-	bound bool
-	logs  []string
+	bound  bool
+	logs   []string
+	window kbwire.ConversationWindow
+	err    error
 }
 
-func (h *bindingHost) MemoryBinding(context.Context, string, string) (string, time.Time, bool) {
-	return "local", time.Time{}, h.bound
+func (h *bindingHost) MemoryBinding(ctx context.Context, session, project string) (string, time.Time, error) {
+	return "local", time.Time{}, h.MemoryReadable(ctx, session, project)
 }
 
-func (h *bindingHost) MemoryReadable(context.Context, string, string) bool { return h.bound }
+func (h *bindingHost) MemoryReadable(context.Context, string, string) error {
+	if !h.bound {
+		return kbwire.ConversationRefused("eligibility", "test")
+	}
+	return nil
+}
 
 func (h *bindingHost) MemoryWindow(context.Context, string, string, string, time.Time, kbwire.ConversationCursor, func([]kbwire.ConversationLine) bool) (kbwire.ConversationWindow, error) {
-	return kbwire.ConversationWindow{}, nil
+	return h.window, h.err
 }
 
 func (h *bindingHost) Logf(format string, args ...any) {
@@ -545,9 +555,16 @@ func (h *bindingHost) Logf(format string, args ...any) {
 
 func TestConversationInactiveBindingKeepsSummaries(t *testing.T) {
 	for _, tc := range []struct {
-		name            string
-		selected, bound bool
-	}{{"unbound", true, false}, {"bound", true, true}, {"off", false, false}} {
+		name                      string
+		selected, bound, replaced bool
+		checkpoint                *conversationCheckpoint
+	}{
+		{"unbound", true, false, false, &conversationCheckpoint{Done: map[string]bool{"a": true}}},
+		{"delivering", true, true, true, &conversationCheckpoint{Done: map[string]bool{"a": true}, Unsettled: time.Now().Add(-29 * time.Minute)}},
+		{"never delivered", true, true, false, nil},
+		{"stalled", true, true, false, &conversationCheckpoint{Done: map[string]bool{"a": true}, Unsettled: time.Now().Add(-31 * time.Minute)}},
+		{"off", false, false, false, nil},
+	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c, e, store, _ := newSourceEventHarness(t)
 			host := &bindingHost{Host: c.host, bound: tc.bound}
@@ -571,10 +588,15 @@ func TestConversationInactiveBindingKeepsSummaries(t *testing.T) {
 				p.selected = map[string]string{"leader": "work"}
 			}
 			c.BindExtensions(p)
+			if tc.checkpoint != nil {
+				if err := store.PutSetting(t.Context(), conversationKey("writer", "work", "leader"), tc.checkpoint); err != nil {
+					t.Fatal(err)
+				}
+			}
 			if _, err := consumeRetainTest(t, c, e, store, p.consumer, time.Now()); err != nil {
 				t.Fatal(err)
 			}
-			if want := !tc.selected || !tc.bound; (delivered == 1) != want {
+			if want := !tc.replaced; (delivered == 1) != want {
 				t.Fatalf("summary deliveries = %d, want sent %v", delivered, want)
 			}
 			if !tc.selected {
@@ -585,19 +607,67 @@ func TestConversationInactiveBindingKeepsSummaries(t *testing.T) {
 			}
 			for range 2 {
 				evidence, allowed := c.conversationEvidence(t.Context(), p.selected)
-				if allowed == nil || allowed("chat:"+id) == tc.bound {
+				if allowed == nil || allowed("chat:"+id) == tc.replaced {
 					t.Fatal("summary recall does not follow the binding")
 				}
 				_, dialog := evidence[ext.ExperimentalConversationSource("work", "leader")]
-				if dialog != tc.bound || slices.Contains(evidence["project:work"], "inactive") == tc.bound {
+				if dialog != tc.bound || slices.Contains(evidence["project:work"], "inactive") == tc.replaced {
 					t.Fatal(evidence)
 				}
 			}
 			// One line for each path, without repeats or content.
 			logs := strings.Join(host.logs, "\n")
-			if want := map[bool]int{true: 0, false: 2}[tc.bound]; len(host.logs) != want || want > 0 && !strings.Contains(logs, "session=leader") || strings.Contains(logs, "PRIVATE-BODY") {
+			if want := map[bool]int{true: 3, false: 2}[tc.bound]; len(host.logs) != want || !strings.Contains(logs, "session=leader") || strings.Contains(logs, "PRIVATE-BODY") {
 				t.Fatal(logs)
 			}
 		})
+	}
+}
+
+func TestConversationFailureIsNamedAndRestoresSummaries(t *testing.T) {
+	c, e, store, _ := newSourceEventHarness(t)
+	host := &bindingHost{Host: c.host, bound: true}
+	host.err = kbwire.ConversationStep("history_page", errors.New("PRIVATE-BODY"))
+	c.host = host
+	sent := 0
+	p := &trialWriter{selected: map[string]string{"leader": "work"}, retainTestProvider: &retainTestProvider{configured: true, consumer: "writer", write: func(kbwire.DurableEvent, kbwire.RetainMaterial) error {
+		sent++
+		return nil
+	}}}
+	c.BindExtensions(p)
+	if err := e.Store.PutProject(&kb.Project{Slug: "work", Name: "Work", Status: "active"}); err != nil {
+		t.Fatal(err)
+	}
+	key := conversationKey("writer", "work", "leader")
+	delivers := func() bool {
+		c.conversationHealth.Clear() // as after a restart
+		return c.conversationDelivers(t.Context(), key)
+	}
+	if err := store.PutSetting(t.Context(), key, conversationCheckpoint{Done: map[string]bool{"a": true}}); err != nil {
+		t.Fatal(err)
+	}
+	c.RunLaneSteps(t.Context(), e, "conversation-retain")
+	logs := strings.Join(host.logs, "\n")
+	if !strings.Contains(logs, "failed session=leader step=history_page class=*errors.errorString") || strings.Contains(logs, "PRIVATE-BODY") {
+		t.Fatal(logs)
+	}
+	var cp conversationCheckpoint
+	if _, err := store.Setting(t.Context(), key, &cp); err != nil || cp.Unsettled.IsZero() || len(cp.Done) != 1 || !delivers() {
+		t.Fatalf("a first failure: %+v %v", cp, err)
+	}
+	began := time.Now().Add(-31 * time.Minute).UTC()
+	cp.Unsettled = began
+	if err := store.PutSetting(t.Context(), key, cp); err != nil {
+		t.Fatal(err)
+	}
+	c.conversationFailed(t.Context(), key)
+	if _, err := store.Setting(t.Context(), key, &cp); err != nil || !cp.Unsettled.Equal(began) || delivers() {
+		t.Fatalf("a lasting failure keeps the summaries out: %+v %v", cp, err)
+	}
+	host.err = nil
+	host.window = kbwire.ConversationWindow{Lines: []kbwire.ConversationLine{{ID: "b", At: time.Unix(1, 0), Text: "User: example", User: true}}}
+	c.RunLaneSteps(t.Context(), e, "conversation-retain")
+	if sent != 1 || !delivers() {
+		t.Fatalf("recovery: sent %d", sent)
 	}
 }

@@ -187,6 +187,8 @@ func (h *Manager) MemoryLedgerFeedback(ctx context.Context, provider string, par
 	return h.memoryService().MemoryLedgerFeedback(ctx, provider, params)
 }
 
+func (h *Manager) ConversationExtension() string { return h.memoryService().ConversationExtension() }
+
 func (h *Manager) ConversationSources(consumer kbwire.EventConsumer) map[string]string {
 	return h.memoryService().ConversationSources(consumer)
 }

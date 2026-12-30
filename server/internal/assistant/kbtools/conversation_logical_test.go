@@ -218,8 +218,8 @@ func TestConversationLogicalHistoryPaginatesBeyondFiveHundredBlocks(t *testing.T
 		cards:           cards,
 	}
 	history := logicalhistory.New(pagedHistoryHost{}, nil)
-	own := func(context.Context, bool) ([]proto.Session, string, error) {
-		return []proto.Session{{MachineID: "server", SessionID: "main-chat", Assistant: true}}, "main-chat", nil
+	find := func(context.Context, string, string) (proto.Session, bool) {
+		return proto.Session{MachineID: "server", SessionID: "main-chat", Assistant: true}, true
 	}
 	options := func(context.Context, bool) conversationhistory.Options {
 		return conversationhistory.Options{}.Logical(func(string, string) (*db.LogicalConversation, error) {
@@ -253,7 +253,7 @@ func TestConversationLogicalHistoryPaginatesBeyondFiveHundredBlocks(t *testing.T
 			return len(page) >= 500
 		}
 		w, err := MemoryWindow(t.Context(), "server", "main-chat", time.Time{}, cur, full,
-			st, book, own, options, call, titles)
+			st, book, find, options, call, titles)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -321,5 +321,38 @@ func TestConversationWaitsForAllBlocksInWorkingSequence(t *testing.T) {
 	read()
 	if w.End.After != 5 || len(w.Lines) != 2 || w.Lines[0].Text != "Assistant: First" || w.Lines[1].Text != "Assistant: Second" {
 		t.Fatal(w)
+	}
+}
+
+// Durable history calls a page partial for a gap anywhere in the segment. Only
+// a page that is itself incomplete, or an outdated copy, may stop the reader.
+func TestConversationPagePartialNotice(t *testing.T) {
+	whole := durablehistory.Page{History: "h", Items: []proto.Item{{ID: "a", Seq: 1}}}
+	notice, gap, offline := whole, whole, whole
+	notice.Partial, gap.Partial = true, true
+	offline.Partial, offline.Fallback = true, true
+	for _, tc := range []struct {
+		name          string
+		first, source durablehistory.Page
+		reads         int
+		refused       string
+	}{
+		{"whole", whole, whole, 1, ""},
+		{"gap elsewhere", notice, whole, 2, ""},
+		{"gap in this page", notice, gap, 2, "step=history_source class=missing_range"},
+		{"computer offline", offline, whole, 1, "step=history_page class=computer_offline"},
+	} {
+		reads := 0
+		page, err := conversationPage(t.Context(), func(_ context.Context, _, _ string, p, out any) error {
+			reads++
+			*out.(*durablehistory.Page) = tc.first
+			if p.(map[string]any)["strict_read"] == true {
+				*out.(*durablehistory.Page) = tc.source
+			}
+			return nil
+		}, "server", "main-chat", 0)
+		if reads != tc.reads || (err == nil) != (tc.refused == "") || err != nil && err.Error() != tc.refused || err == nil && len(page.Items) != 1 {
+			t.Fatalf("%s: reads %d, %v", tc.name, reads, err)
+		}
 	}
 }

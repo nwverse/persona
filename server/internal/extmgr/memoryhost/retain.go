@@ -441,6 +441,16 @@ func (h *Service) ArchiveTarget() (assistantwire.PurgeTarget, bool) {
 	return g.target, ok
 }
 
+// ConversationExtension is the extension the conversation sources go to. The
+// host judges what it may read by the trust the owner gave that extension.
+func (h *Service) ConversationExtension() string {
+	g, ok := h.retainGrant()
+	if !ok {
+		return ""
+	}
+	return g.binding.Extension
+}
+
 // ConversationSources is restricted to the selected installation. A different
 // primary writer must never inherit access to assistant transcripts.
 func (h *Service) ConversationSources(consumer kbwire.EventConsumer) map[string]string {

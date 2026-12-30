@@ -211,15 +211,16 @@ func TestConversationBindingUsesConversationProject(t *testing.T) {
 			t.Fatal(err)
 		}
 		for _, project := range []string{"work", "other"} {
-			machine, since, ok := ConversationBinding(t.Context(), &book, bindingStore{}, d, "local", "lead", project)
+			machine, since, err := ConversationBinding(t.Context(), &book, bindingStore{}, d, "local", "lead", project)
 			want, bound := step.want[project]
+			ok := err == nil
 			if ok != bound || ok && (machine != "local" || !since.Equal(want)) {
 				t.Fatalf("bound to %q, asked %q: %v %v, want %v", step.bind, project, since, ok, want)
 			}
 		}
 	}
 	d.Project = "work"
-	if _, _, ok := ConversationBinding(t.Context(), new(convproject.Book), bindingStore{errors.New("down")}, d, "local", "lead", "work"); ok {
+	if _, _, err := ConversationBinding(t.Context(), new(convproject.Book), bindingStore{errors.New("down")}, d, "local", "lead", "work"); err == nil {
 		t.Fatal("an unreadable book was taken for no binding")
 	}
 }

@@ -162,42 +162,47 @@ func (s *Service) ownerNotice(ctx context.Context, source, id, title, body, rela
 
 // MemoryBinding is also called immediately before dispatch. Never infer a
 // destination from the text of a main conversation or from a worker's task.
-func (h knowledgeHost) MemoryBinding(ctx context.Context, session, project string) (string, time.Time, bool) {
+func (h knowledgeHost) MemoryBinding(ctx context.Context, session, project string) (string, time.Time, error) {
 	return h.memoryBinding(ctx, session, project, false)
 }
 
-func (h knowledgeHost) MemoryReadable(ctx context.Context, session, project string) bool {
-	_, _, ok := h.memoryBinding(ctx, session, project, true)
-	return ok
+func (h knowledgeHost) MemoryReadable(ctx context.Context, session, project string) error {
+	_, _, err := h.memoryBinding(ctx, session, project, true)
+	return err
 }
 
-func (h knowledgeHost) memoryBinding(ctx context.Context, session, project string, recall bool) (string, time.Time, bool) {
+// ConversationMemory is what the knowledge base reads conversations with, for the integration tests.
+func (s *Service) ConversationMemory() knowledgeHost { return knowledgeHost{s: s} }
+
+func (h knowledgeHost) memoryBinding(ctx context.Context, session, project string, recall bool) (string, time.Time, error) {
 	s := h.s
 	machine := s.directionMachine(ctx, s.settings(ctx), session)
-	if !s.canReadPersonalMemory(ctx, machine, session) || s.conversationAvailable(ctx, machine, session) != nil {
-		return "", time.Time{}, false
-	}
+	main, space := s.isMain(ctx, session), spaceTold{}
 	if recall {
-		space, known := s.notedSpaces(ctx, []string{session})[session]
-		if !known || space != "" {
-			return "", time.Time{}, false
-		}
-	} else if space := s.conversationSpaces(ctx, []string{session})[session]; !space.known || space.space != "" {
-		return "", time.Time{}, false
+		space.space, space.known = s.notedSpaces(ctx, []string{session})[session]
+	} else {
+		space = s.conversationSpaces(ctx, []string{session})[session]
 	}
-	main := s.isMain(ctx, session)
-	if !kbtools.ConversationRoleAllowed(main, s.supervisionRoleOf(ctx, session).IsLeader(), project) {
-		return "", time.Time{}, false
-	}
-	if main {
-		return machine, time.Time{}, true
+	writer, _ := s.ext.(interface{ ConversationExtension() string })
+	if err := kbtools.ConversationEligible(s.canReadPersonalMemory(ctx, machine, session), s.conversationAvailable(ctx, machine, session) == nil, space.known && space.space == "",
+		kbtools.ConversationRoleAllowed(main, s.supervisionRoleOf(ctx, session).IsLeader(), project),
+		func() bool {
+			return writer != nil && !s.memoryWriterDenied(ctx, writer.ConversationExtension(), session)
+		}); err != nil || main {
+		return machine, time.Time{}, err
 	}
 	return kbtools.ConversationBinding(ctx, &s.convProjects, s.store(), s.directions().Of(session), machine, session, project)
 }
 
+// memoryWriterDenied judges a conversation's categories by the trust the owner gave the memory extension.
+func (s *Service) memoryWriterDenied(ctx context.Context, ext, session string) bool {
+	cats, _, ok := s.categoryStateIn(ctx, session, "", true)
+	return usage(infoUse{Categories: cats, Known: ok && !s.infoTagWaiting.Has(session), Rules: s.trackRules(ctx, "")}, sceneExtension, s.extensionGrantOf(ctx, ext)) == usageDeny
+}
+
 func (h knowledgeHost) MemoryWindow(ctx context.Context, machine, session, project string, since time.Time, start kbwire.ConversationCursor, full func([]kbwire.ConversationLine) bool) (kbwire.ConversationWindow, error) {
 	s := h.s
-	return kbtools.MemoryWindow(ctx, machine, session, since, start, full, s.store(), s.accept, s.ownConversations, s.conversationHistoryOptions, s.call, func(ids map[string]bool) (map[string]string, error) {
+	return kbtools.MemoryWindow(ctx, machine, session, since, start, full, s.store(), s.accept, s.session, s.conversationHistoryOptions, s.call, func(ids map[string]bool) (map[string]string, error) {
 		if err := s.ensureTodosLoaded(ctx); err != nil {
 			return nil, err
 		}
