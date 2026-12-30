@@ -264,7 +264,7 @@ func (s *Service) toolAgentInterrupt(ctx context.Context, machine, self string, 
 	}
 	if t, ok := s.taskOf(ctx, am.ID, c.SessionID); ok && (t.Origin == self || t.Supervision != nil && t.Supervision.Supervisor == self) {
 		// The conversation shows what it told its task, as for agent_send to a task (routed); marked when it cut in, and
-		if _, err := s.appendFeed(ctx, self, feedRouted, t.ID, map[string]any{"text": then, "interrupted": working && !over, "from": routedFromAssistant, "machine_id": am.ID, "session_id": c.SessionID}); err != nil {
+		if _, err := s.appendFeedAt(ctx, self, feedRouted, t.ID, map[string]any{"text": then, "interrupted": working && !over, "from": routedFromAssistant, "machine_id": am.ID, "session_id": c.SessionID}, time.Now()); err != nil {
 			s.logf("task %s: routed feed: %v", t.ID, err)
 		}
 	}
@@ -817,7 +817,7 @@ func (h *handedTask) sent(ctx context.Context, s *Service, text string) string {
 		}
 		_ = s.reopenTodo(ctx, h.todo.ID) // #28527 new work leaves user_check; no-op otherwise
 	}
-	if _, err := s.appendFeed(ctx, h.self, feedRouted, h.todo.ID, map[string]string{"text": text, "from": routedFromAssistant, "machine_id": h.run.MachineID, "session_id": h.run.SessionID}); err != nil {
+	if _, err := s.appendFeedAt(ctx, h.self, feedRouted, h.todo.ID, map[string]string{"text": text, "from": routedFromAssistant, "machine_id": h.run.MachineID, "session_id": h.run.SessionID}, time.Now()); err != nil {
 		s.logf("task %s: routed feed: %v", h.todo.ID, err)
 	}
 	if !h.made {
@@ -841,7 +841,7 @@ func (h *handedTask) sendFailed(ctx context.Context, s *Service, err error) erro
 	}
 	if rerr := s.removeTodo(context.WithoutCancel(ctx), h.todo.ID); rerr != nil {
 		s.logf("agent_send: take back task %s: %v", h.todo.ID, rerr)
-		s.dropAdoption(ctx, h.todo.ID, err)
+		s.dropAdoption(context.WithoutCancel(ctx), h.todo.ID, err)
 		return fmt.Errorf("%w (task %s was closed again)", err, h.todo.ID)
 	}
 	return fmt.Errorf("%w (no task was made)", err)
@@ -853,7 +853,7 @@ func (s *Service) taskCard(ctx context.Context, self, id, wake string) {
 	if wake != "" {
 		body = taskCardBody{Wake: wake}
 	}
-	if _, err := s.appendFeed(ctx, self, feedTask, id, body); err != nil {
+	if _, err := s.appendFeedAt(ctx, self, feedTask, id, body, time.Now()); err != nil {
 		s.logf("task %s: feed: %v", id, err)
 	}
 }
@@ -913,10 +913,10 @@ func (s *Service) dropContinuation(ctx context.Context, id string, rollback *con
 	s.dropAdoption(ctx, id, why)
 }
 
-// dropAdoption closes the todo an adoption made when the agent could not be put on it (why), so no empty task stays.
+// dropAdoption closes the todo an adoption made when the agent could not be put on it (why): no round ran on it.
 func (s *Service) dropAdoption(ctx context.Context, id string, why error) {
 	s.logf("adopt: task %s: %v", id, why)
-	if err := s.failTodo(ctx, id, i18n.T(s.lang(ctx), "assistant-tasks.adopt_failed", i18n.Args{"reason": why.Error()})); err != nil {
+	if _, err := s.failTodoWithPlan(ctx, "", id, i18n.T(s.lang(ctx), "assistant-tasks.adopt_failed", i18n.Args{"reason": why.Error()}), nil, true, nil); err != nil {
 		s.logf("adopt: close task %s: %v", id, err)
 	}
 }
@@ -1061,7 +1061,7 @@ func (s *Service) appendReportFeed(ctx context.Context, conversation, todo strin
 		_, err := s.appendFeedOnce(ctx, supervisequeue.ReportFeedID(key), conversation, feedReport, todo, body)
 		return err
 	}
-	_, err := s.appendFeed(ctx, conversation, feedReport, todo, body)
+	_, err := s.appendFeedAt(ctx, conversation, feedReport, todo, body, time.Now())
 	return err
 }
 
@@ -1518,7 +1518,7 @@ func (s *Service) reportNowSignal(ctx context.Context, t Todo, machine, session,
 		s.recordBriefCompletion(ctx, src, briefCompletionReport, now)
 	}
 	s.progressReported(machine, session, len(evidence), step, now) // evidence or a later step is progress (supervise_progress.go)
-	g := superviseSignal{Todo: t.ID, Kind: sigReport, Key: now.UTC().Format(time.RFC3339Nano), At: now, Machine: machine, Session: session, Report: effectiveKind, Detail: signalText, Evidence: evidence, Step: step, Steps: steps, SourcePermission: devicewire.SourcePermissionFrom(ctx)}
+	g := superviseSignal{Todo: t.ID, Kind: sigReport, Key: now.UTC().Format(time.RFC3339Nano), At: now, Machine: s.canonical(machine), Session: session, Report: effectiveKind, Detail: signalText, Evidence: evidence, Step: step, Steps: steps, SourcePermission: devicewire.SourcePermissionFrom(ctx)}
 	if stop, _ := ctx.Value(readonlyStopReportKey{}).(bool); stop {
 		g.Key, g.To = supervisequeue.ReadonlyStopKey+g.Key, t.Supervision.Supervisor
 	}

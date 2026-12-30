@@ -8,6 +8,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/askround"
 	"github.com/nwverse/persona/server/internal/assistant/briefingadapt"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/routinecheck"
@@ -22,7 +23,6 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// schedule is the Service's schedule component (internal/assistant/schedule, #23799).
 func (s *Service) schedule() *schedule.Component {
 	if c := s.backgroundComponents.schedule.Load(); c != nil {
 		return c
@@ -35,8 +35,8 @@ func (s *Service) schedule() *schedule.Component {
 	s.backgroundComponents.schedule.CompareAndSwap(nil, c)
 	return s.backgroundComponents.schedule.Load()
 }
+func (s *Service) ScheduleComponent() *schedule.Component { return s.schedule() }
 
-// scheduleHost forwards the schedule component's Host to Service.
 type scheduleHost struct {
 	platform.Base
 	platform.Routes
@@ -52,6 +52,9 @@ var _ schedule.LauncherFallbackHost = scheduleHost{}
 func (h scheduleHost) ActiveExternalWatchWake(machine string, session string, now time.Time) (assistantwire.ExternalWatchID, bool) {
 	mark, ok := h.s.activeExternalWatchWake(machine, session, now)
 	return mark.watchID, ok
+}
+func (h scheduleHost) ArchiveQuietScheduledConversation(ctx context.Context, machine, sid string, rev int64, updated time.Time) (bool, error) {
+	return h.s.archive().CheckQuiet(ctx, h.s.store(), h.s.supervisors(ctx), h.s.Session, machine, sid, rev, updated)
 }
 func (h scheduleHost) ArmFanoutWake(w schedule.DelayedWait, persisted bool) {
 	h.s.armFanoutWake(w, persisted)
@@ -137,7 +140,7 @@ func (h scheduleHost) KnownMain(ctx context.Context) (string, bool) { return h.s
 
 func (h scheduleHost) SchedulesPaused(ctx context.Context) bool {
 	v, _ := h.s.settingsLastGood(ctx)
-	return schedulesPausedOf(v)
+	return v.Schedules.Paused()
 }
 
 func (h scheduleHost) LastTurnItems(ctx context.Context, machine string, sid string) ([]proto.Item, bool) {
@@ -237,13 +240,13 @@ func (h scheduleHost) HealthWorkoutsDisabled() bool {
 	return !h.s.healthClaimed(context.Background())
 }
 
-func (h scheduleHost) ScheduleConclusionRelay(ctx context.Context) (string, *bool) {
+func (h scheduleHost) ScheduleConclusionRelay(ctx context.Context) bool {
 	v, _ := h.s.settingsLastGood(ctx) // not settings: its hello would ask the nodes after every run
-	return v.OrchestrationPolicy, v.ScheduleConclusionRelay
+	return v.Schedules.ConclusionRelay(v.promptAutonomous())
 }
 func (h scheduleHost) MainBackgroundToNotifications(ctx context.Context) bool {
 	v, _ := h.s.settingsLastGood(ctx)
-	return v.mainBackgroundToNotifications()
+	return v.MainBackground.ToNotifications()
 }
 
 func (h scheduleHost) ConversationLink(ctx context.Context, machine, sid string) (string, string) {
@@ -254,9 +257,9 @@ func (h scheduleHost) KeepConclusionLater(to, src, title, text, onceID string) (
 	return h.s.keepRelayLater(to, relayMsg{From: src, FromTitle: title, Tool: src, Text: text, OnceID: onceID, At: time.Now().UTC()})
 }
 
-func (h scheduleHost) ScheduleLauncherFallback(ctx context.Context) (string, *bool) {
+func (h scheduleHost) ScheduleLauncherFallback(ctx context.Context) bool {
 	v, _ := h.s.settingsLastGood(ctx) // not settings: its hello would ask the nodes on every failed run
-	return v.OrchestrationPolicy, v.ScheduleLauncherFallback
+	return v.Schedules.LauncherFallback(v.promptAutonomous())
 }
 
 func (h scheduleHost) FallbackLaunchers(ctx context.Context, tier, machine string) []assistantwire.ModelBinding {
@@ -264,7 +267,7 @@ func (h scheduleHost) FallbackLaunchers(ctx context.Context, tier, machine strin
 }
 
 func (h scheduleHost) EscalateScheduleFailure(ctx context.Context, machine, session, title, text string) {
-	a := inboxPostArgs{Title: title, Summary: text, Tier: TierAction, Reason: title}
+	a := inboxPostArgs{Title: title, Summary: text, Tier: record.TierAction, Reason: title}
 	if _, err := h.s.postToInbox(ctx, machine, session, a, time.Now()); err != nil {
 		h.s.logf("schedule escalation: Inbox row: %v", err)
 	}
@@ -316,7 +319,6 @@ func (h scheduleHost) StartTaskConversation(ctx context.Context, t schedule.Task
 	return h.s.startTaskConversation(ctx, t, text, ex, newSessionID)
 }
 
-// PageRoutineRunRecorded finalizes a pending startup grant after the initial durable run record exists.
 func (h scheduleHost) PageRoutineRunRecorded(ctx context.Context, routine, runID, machine, session string) {
 	h.s.pageRoutineRunRecorded(ctx, routine, runID, machine, session)
 }
@@ -356,7 +358,6 @@ func (h scheduleHost) ValidateTaskSelections(ctx context.Context, machine string
 
 func (h scheduleHost) WorkEntry(k [2]string) (db.SessionWork, bool) { return h.s.workEntry(k) }
 
-// The root's rules and shared constants the schedule asks for (schedule.map's c.host ident lines).
 func (scheduleHost) AgentState(sess proto.Session, seenAt time.Time) string {
 	return agentState(sess, seenAt)
 }
@@ -503,9 +504,12 @@ func (s *Service) callDevice(ctx context.Context, call DeviceCall) (json.RawMess
 			if err = s.checkRoutedWake(ctx, call.Method); err != nil {
 				return nil, err
 			}
-			res, err = roundbind.DoSend(ctx, func(fctx context.Context) (json.RawMessage, error) {
+			res, err = roundbind.DoSend(ctx, func(fctx context.Context) (_ json.RawMessage, err error) {
 				if out, handled, derr := s.localFleetDeviceCall(fctx, call); handled {
 					return out, derr
+				}
+				if call.Params, err = devicewire.ResolveIfImmediate(fctx, s.hub, call.Method, call.Params); err != nil {
+					return nil, beforeNodeWrite(devicewire.SessionPolicyMethod(call.Method), err)
 				}
 				return s.hub.DeviceCall(fctx, call)
 			})

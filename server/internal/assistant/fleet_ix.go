@@ -349,7 +349,7 @@ func (s *Service) nodeInteraction(ctx context.Context, ix proto.Interaction) (pr
 	planSelfEntered := ix.Kind == proto.IxPlan && ix.PlanSelfEntered
 	ix = codexq.StripCardFields(ix)
 	outboundvoice.ScrubIngress(&ix)
-	if reservedCard(ix) {
+	if approvaldurable.ReservedCard(ix) {
 		return proto.Resolution{}, errReservedCard
 	}
 	// Defense behind the node hook: question-text-keyed answers could not be kept apart on a duplicate card.
@@ -786,7 +786,7 @@ func (s *Service) cardGrace() cardbook.Grace { return s.cardGraceEnding("cancell
 
 // cardGraceOf is cardGrace, but for a settings card: that one has no hook, and waits for the owner to its deadline.
 func (s *Service) cardGraceOf(ix proto.Interaction) cardbook.Grace {
-	if outboundSettingsCard(ix) {
+	if approvaldurable.OwnerCard(ix) {
 		return s.cardGraceEnding("expired").ToExpiry()
 	}
 	return s.cardGrace()
@@ -960,16 +960,13 @@ type interactionExpectation struct {
 	createdAt          *time.Time
 	occurrence         *proto.Interaction
 	supervisorDecision bool
+	handed             cardbook.Handed
 	beforeRelease      func()
 }
 
-// preparedExpectationMatches adapts a nil-safe occurrence expectation to the
-// resolve flow's matcher: nil accepts the current occurrence.
-func preparedExpectationMatches(e *interactionExpectation) func(proto.Interaction) bool {
-	if e == nil {
-		return func(proto.Interaction) bool { return true }
-	}
-	return e.matches
+// handedTo is self as the conversation a card was handed to. Which one is main is read as last published.
+func (s *Service) handedTo(self string) cardbook.Handed {
+	return cardbook.HandedTo(self, func() string { v, _ := s.cachedSettingsRead(); return v.Main })
 }
 
 func (e *interactionExpectation) matches(ix proto.Interaction) bool {
@@ -989,7 +986,7 @@ func (s *Service) resolveRememberedOccurrence(ix proto.Interaction, r proto.Reso
 }
 
 func (s *Service) resolveWithStanding(id string, r proto.Resolution, remember bool, authorization *standingResolution) error {
-	return s.resolveAnswer(context.Background(), id, r, remember, authorization, nil)
+	return s.resolveAnswerAt(context.Background(), id, r, remember, authorization, nil, nil)
 }
 
 // resolveApproved is resolve for an app's answer the hub relayed, with the device it vouched may approve a hand-off
@@ -999,7 +996,7 @@ func (s *Service) resolveApproved(ctx context.Context, id string, r proto.Resolu
 }
 
 func (s *Service) resolveApprovedAt(ctx context.Context, id string, r proto.Resolution, approver *assistantwire.HandoffApprover, expected *time.Time) error {
-	if ownerSettingsCardID(id) {
+	if approvaldurable.OwnerCardID(id) {
 		return s.resolveOutboundSettingsCard(ctx, id, r)
 	}
 	if mine, err := s.sessionReviewResolve(ctx, id, r, approver); mine {
@@ -1041,14 +1038,9 @@ func (s *Service) resolveApprovedAt(ctx context.Context, id string, r proto.Reso
 	return err
 }
 
-func (s *Service) resolveAnswer(ctx context.Context, id string, r proto.Resolution, remember bool, authorization *standingResolution,
-	approver *assistantwire.HandoffApprover) error {
-	return s.resolveAnswerAt(ctx, id, r, remember, authorization, approver, nil)
-}
-
 func (s *Service) resolveAnswerAt(ctx context.Context, id string, r proto.Resolution, remember bool, authorization *standingResolution,
 	approver *assistantwire.HandoffApprover, expected *interactionExpectation) error {
-	if ownerSettingsCardID(id) {
+	if approvaldurable.OwnerCardID(id) {
 		return cardbook.ErrOwnerOutbound
 	}
 	return s.logicalHistory().LogicalInteractionAnswer(ctx, id, r, func() error {
@@ -1079,8 +1071,10 @@ func (s *Service) resolveActiveAnswer(ctx context.Context, id string, r proto.Re
 		questionSourceFacts = q.sourceFacts
 	}
 	s.questions.mu.Unlock()
-	who := cardbook.NewAnswerer(by, expected.matches).On(approver).Knowing(questionSourceFacts).Standing(authorization != nil).
-		Supervising(expected != nil && expected.supervisorDecision).Saving(durableQuestion)
+	who := cardbook.NewAnswerer(by, expected.matches).On(approver).Knowing(questionSourceFacts).Standing(authorization != nil).Saving(durableQuestion)
+	if expected != nil {
+		who = who.Supervising(expected.supervisorDecision).Reviewing(expected.handed)
+	}
 	got := s.fleet.cards.Answer(ctx, id, r, who, cardSessions{s}, nativeCardStore{s})
 	p, ix := got.Card(), got.Interaction()
 	switch got.Outcome() {
@@ -1092,7 +1086,7 @@ func (s *Service) resolveActiveAnswer(ctx context.Context, id string, r proto.Re
 		if err := cardanswer.ValidateDecision(ix, r); err != nil {
 			return err
 		}
-		return resolveFlow.AnswerPrepared(resolvePortFor(s), ctx, p, r, remember, authorization != nil, expected.matches)
+		return resolveFlow.AnswerPrepared(resolvePortFor(s), ctx, p, r, remember, authorization != nil, who)
 	case cardbook.AnswerSaving:
 		if retry, err := got.Wait(); retry {
 			return errOwnerActionConflict
@@ -1239,9 +1233,9 @@ func (s *Service) finishTaken(card *cardbook.Card) {
 	s.finished(card)
 }
 
-// finishInteraction is for lifecycle callers that genuinely have only an ID.
+// FinishInteraction is for lifecycle callers that genuinely have only an ID.
 // Occurrence-holding waiters and finalizers use finishPending instead.
-func (s *Service) finishInteraction(id string) {
+func (s *Service) FinishInteraction(id string) {
 	s.finishLogicalInteractionRoute(id)
 	if card := s.fleet.cards.TakeID(id); card != nil {
 		s.finished(card)
@@ -1446,17 +1440,10 @@ func (s *Service) expireLocalInteractions(now time.Time) {
 var errReservedCard = errors.New("the tool names " + proto.SecretRunTool + ", " + proto.SecretHandoffTool + " and " +
 	proto.CommandInputTool + ", and approval display IDs, are reserved for manager-owned cards")
 
-// reservedCard: ix calls itself the password card, the hand-off card, a command-input card, or an
-// authoritative operation inside the display-copy ID namespace. The universal rule lives in the durable
-// approval package; the host-specific settings/tone/appointment card prefixes are composed here.
-func reservedCard(ix proto.Interaction) bool {
-	return approvaldurable.ReservedCard(ix) || ownerSettingsCardID(ix.ID)
-}
-
 // askHub is fleet.ask: a card one of the hub's own features asks (a mail send, Cua's apps, persona_settings),
 // waited for like a hook's.
 func (s *Service) askHub(ctx context.Context, ix proto.Interaction) (proto.Resolution, error) {
-	if reservedCard(ix) {
+	if approvaldurable.ReservedCard(ix) {
 		return proto.Resolution{}, errReservedCard
 	}
 	// Only the manager's own tools can attach sender options, question evidence, or voice-lint metadata.
@@ -1475,7 +1462,7 @@ func (s *Service) askHub(ctx context.Context, ix proto.Interaction) (proto.Resol
 	// A group turn always needs its own device answer. Do not consume
 	// remembered grants or run the manager's autonomous policy for it.
 	if ix.ToolName == "collab_send" && ix.Private && ix.DecisionClass == proto.DecisionInPerson && ix.SessionID == "" && ix.MachineID == "" {
-		return s.waitInteraction(ctx, s.ownCard(ctx, ix))
+		return s.waitInteraction(ctx, s.OwnCard(ctx, ix))
 	}
 	if ix.Kind == proto.IxPermission && !ix.OwnerProposal && len(ix.ToolInput) > 0 {
 		if answer, planned, err := ownercard.PlanCardAnswer(ctx, ix); planned {
@@ -1495,7 +1482,7 @@ func (s *Service) askHub(ctx context.Context, ix proto.Interaction) (proto.Resol
 	if r, ok := s.tryAutonomousHubCard(ctx, ix); ok {
 		return r, nil
 	}
-	return s.waitInteraction(ctx, s.ownCard(ctx, ix))
+	return s.waitInteraction(ctx, s.OwnCard(ctx, ix))
 }
 
 // ---- "Always allow in this session" (#2202, docs/assistant/assistant.md "Always allow in this session") ----
@@ -1553,7 +1540,7 @@ func honest(ix proto.Interaction, r proto.Resolution) proto.Resolution {
 // permission's Always is kept only where the card says what it keeps (AlwaysLabel: the apps a computer may use, LCU's own
 // scopes), nowhere else, and the tool gets its name for people when the catalog has one. No card the manager asks itself
 // has a computer terminal to hand back to, a question no more than a permission (#23250), so NoHandBack is always set.
-func (s *Service) ownCard(ctx context.Context, ix proto.Interaction) proto.Interaction {
+func (s *Service) OwnCard(ctx context.Context, ix proto.Interaction) proto.Interaction {
 	priorReview := ix.RequiresReview
 	ix = s.resolveInteractionSessionTitle(ctx, ix)
 	ix.LoopPathsVerified, ix.WorkspaceWriteVerified, ix.ReadPathsVerified, ix.ExternalReadVerified = false, false, false, false

@@ -633,7 +633,7 @@ func (s *Service) startPlanWithReleaseOptions(ctx context.Context, id string, ed
 		if t.ReuseTodo != "" {
 			continue
 		}
-		if _, err := s.appendFeed(ctx, p.Conversation, feedTask, todo.ID, nil); err != nil {
+		if _, err := s.appendFeedAt(ctx, p.Conversation, feedTask, todo.ID, nil, time.Now()); err != nil {
 			s.logf("task %s: feed: %v", todo.ID, err)
 		}
 	}
@@ -1114,7 +1114,7 @@ func (s *Service) stopContinuedTaskAgents(ctx context.Context, todo Todo) ([]Tod
 		if !a.active() {
 			continue
 		}
-		other := s.activeTodoOf(a.MachineID, a.SessionID)
+		other := s.ActiveTodoOf(a.MachineID, a.SessionID)
 		if other != "" && other != todo.ID {
 			// A historical link cannot authorize stopping an Agent that now belongs to another task.
 			// Return only this to-do's stale link for release, not the other to-do's live link.
@@ -1838,8 +1838,8 @@ func (s *Service) runPlanTaskStart(planID, conversation string, i int, t PlanTas
 	if retry && !remedied {
 		return
 	}
-	_, _ = s.appendFeed(ctx, conversation, feedReceipt, t.TodoID, receiptBody{Title: t.Title, State: "failed",
-		Summary: i18n.T(s.lang(ctx), "assistant-tasks.failed_start", i18n.Args{"reason": reason}), RetryWith: retryWith})
+	_, _ = s.appendFeedAt(ctx, conversation, feedReceipt, t.TodoID, receiptBody{Title: t.Title, State: "failed",
+		Summary: i18n.T(s.lang(ctx), "assistant-tasks.failed_start", i18n.Args{"reason": reason}), RetryWith: retryWith}, time.Now())
 	if todo, ok, err := s.todo(ctx, t.TodoID); err == nil && ok {
 		s.taskStartFailed(ctx, todo, t.Machine, t.Start, reason)
 		s.taskReport(todo, reportFailed, t.Machine, [2]string{}, reason, nil)
@@ -2085,7 +2085,7 @@ func (s *Service) retryTaskStart(ctx context.Context, todoID string, with retryW
 		view, err := s.continueTask(ctx, cur)
 		return view, false, err
 	}
-	failed := cur.failedStart()
+	failed := cur.failedStart() && !s.todoSuperseded(cur)
 	var st taskapp.StartClaim
 	busy := s.tasks.starts.TaskStartOnWay(todoID)
 	if failed {
@@ -2671,6 +2671,7 @@ func (s *Service) prepareRolePlanStart(ctx context.Context, t *PlanTask, stage a
 	t.callerPick, t.Resolved = nil, nil
 	if stage.ReadOnly {
 		t.Readonly, t.Permission, t.Capability, t.CallerPermission = true, "plan", "readonly", nil
+		_ = s.enforceReadonlyRole(ctx, t, map[string]rolePolicyLookup{}) // it refuses only writable work
 	}
 	if stage.Worktree && !t.usesPreparedWorkspace() && (t.Workspace == nil || t.Workspace.Mode != workspaceNew) {
 		t.Workspace = &TaskWorkspace{Mode: workspaceNew}

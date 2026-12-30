@@ -39,6 +39,7 @@ const (
 	maxSegmentedPresets   = 5
 	maxSearchLen          = 120
 	maxStateIDLen         = 64
+	maxVaultLedgers       = 16
 	idleLockTimeout       = 15 * time.Minute
 	expiryAlertWindowDays = 90
 )
@@ -95,16 +96,42 @@ func trimCut(s string, maxRunes int) string {
 }
 
 type vaultApp struct {
-	mu         sync.Mutex
-	dataDir    string
-	vaultKey   string
-	hub        *ext.Hub
-	locale     string
-	state      openResult
-	lastActive time.Time
-	autoLocked bool
-	now        func() time.Time
-	idleLock   time.Duration
+	mu          sync.Mutex
+	gen         uint64
+	dataDir     string
+	vaultKey    string
+	hub         *ext.Hub
+	locale      string
+	state       openResult
+	lastActive  time.Time
+	autoLocked  bool
+	now         func() time.Time
+	idleLock    time.Duration
+	ledgers     map[string]*vault.RequestLedger
+	ledgerOrder []string
+}
+
+func (app *vaultApp) ledgerForLocked(vaultID string) *vault.RequestLedger {
+	if vaultID == "" {
+		return vault.NewRequestLedger()
+	}
+	if app.ledgers == nil {
+		app.ledgers = make(map[string]*vault.RequestLedger)
+	}
+	if ledger, ok := app.ledgers[vaultID]; ok {
+		return ledger
+	}
+	if len(app.ledgerOrder) >= maxVaultLedgers {
+		evict := app.ledgerOrder[0]
+		delete(app.ledgers, evict)
+		copy(app.ledgerOrder, app.ledgerOrder[1:])
+		app.ledgerOrder[len(app.ledgerOrder)-1] = vaultID
+	} else {
+		app.ledgerOrder = append(app.ledgerOrder, vaultID)
+	}
+	ledger := vault.NewRequestLedger()
+	app.ledgers[vaultID] = ledger
+	return ledger
 }
 
 func newVaultApp() *vaultApp {
@@ -130,27 +157,52 @@ func (app *vaultApp) lockTimeout() time.Duration {
 
 func (app *vaultApp) configure(ctx context.Context, dataDir, vaultKey, locale string, hub *ext.Hub) {
 	app.mu.Lock()
-	defer app.mu.Unlock()
 	app.dataDir = dataDir
 	app.vaultKey = vaultKey
 	app.hub = hub
 	app.locale = locale
-	app.reloadLocked(ctx)
+	gen := app.beginReloadLocked()
+	app.mu.Unlock()
+	app.finishReload(ctx, gen, dataDir, vaultKey, hub)
 }
 
 func (app *vaultApp) reload(ctx context.Context) openResult {
+	if ctx.Err() != nil {
+		st, _ := app.snapshot()
+		return st
+	}
 	app.mu.Lock()
-	defer app.mu.Unlock()
-	return app.reloadLocked(ctx)
+	gen := app.beginReloadLocked()
+	dataDir, vaultKey, hub := app.dataDir, app.vaultKey, app.hub
+	app.mu.Unlock()
+	return app.finishReload(ctx, gen, dataDir, vaultKey, hub)
 }
 
-func (app *vaultApp) reloadLocked(ctx context.Context) openResult {
+func (app *vaultApp) beginReloadLocked() uint64 {
 	if app.state.store != nil {
 		app.state.store.Lock()
 	}
+	app.state = openResult{status: vaultIOError}
 	app.lastActive = time.Time{}
 	app.autoLocked = false
-	app.state = openVault(ctx, app.dataDir, app.vaultKey, app.hub)
+	app.gen++
+	return app.gen
+}
+
+func (app *vaultApp) finishReload(ctx context.Context, gen uint64, dataDir, vaultKey string, hub *ext.Hub) openResult {
+	opened := openVault(ctx, dataDir, vaultKey, hub)
+	app.mu.Lock()
+	defer app.mu.Unlock()
+	if app.gen != gen {
+		if opened.store != nil {
+			opened.store.Lock()
+		}
+		return app.state
+	}
+	if opened.status == vaultReady && opened.store != nil {
+		opened.service = vault.NewServiceWithLedger(opened.store, app.ledgerForLocked(opened.store.VaultID()))
+	}
+	app.state = opened
 	return app.state
 }
 
@@ -174,10 +226,14 @@ func (app *vaultApp) snapshot() (openResult, string) {
 func (app *vaultApp) touchActivity(open openResult) bool {
 	app.mu.Lock()
 	defer app.mu.Unlock()
-	if app.state.service != open.service || open.store != nil && open.store.IsLocked() {
+	if open.service == nil || app.state.status != vaultReady || app.state.service != open.service || (open.store != nil && open.store.IsLocked()) {
 		return false
 	}
 	if open.store != nil && open.store.KeyMode() == store.KeyModePassphrase {
+		if app.sessionExpiredLocked() {
+			app.endSessionLocked(true)
+			return false
+		}
 		app.lastActive = app.currentTime()
 	}
 	return true
@@ -204,7 +260,7 @@ func (app *vaultApp) unlock(passphrase string) (openResult, error) {
 	if err := app.state.store.Unlock(passphrase); err != nil {
 		return app.state, err
 	}
-	svc := vault.NewService(app.state.store)
+	svc := vault.NewServiceWithLedger(app.state.store, app.ledgerForLocked(app.state.store.VaultID()))
 	if _, err := svc.InspectOwner(vault.ActorOwnerUI, vault.View{Channel: vault.ChannelOwnerUI}); err != nil {
 		app.state.store.Lock()
 		return app.state, err
@@ -250,11 +306,18 @@ func (app *vaultApp) changePassphrase(curPass, newPass string) error {
 	if app.state.status != vaultReady || app.state.store == nil || app.state.store.KeyMode() != store.KeyModePassphrase || app.state.store.IsLocked() {
 		return store.ErrLocked
 	}
+	if app.sessionExpiredLocked() {
+		app.endSessionLocked(true)
+		return store.ErrLocked
+	}
 	_, err := app.state.store.ChangePassphrase(curPass, newPass)
 	return app.finishRotationLocked(err)
 }
 
 func (app *vaultApp) disablePassphrase(ctx context.Context, curPass string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	app.mu.Lock()
 	if app.state.status != vaultReady || app.state.store == nil || app.state.store.KeyMode() != store.KeyModePassphrase || app.state.store.IsLocked() {
 		app.mu.Unlock()
@@ -272,6 +335,9 @@ func (app *vaultApp) disablePassphrase(ctx context.Context, curPass string) erro
 
 	key := resolveKey(ctx, manualKey, hub, true)
 	if checkKey(key) != keyReady {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		return errVaultKeyNotConfigured
 	}
 
@@ -292,6 +358,9 @@ func (app *vaultApp) finishRotationLocked(err error) error {
 	if err != nil && !errors.Is(err, store.ErrDirSync) {
 		return err
 	}
+	if app.state.service != nil {
+		app.state.service.ClearPendingDrafts()
+	}
 	if app.state.store.KeyMode() == store.KeyModePassphrase {
 		app.lastActive = app.currentTime()
 	} else {
@@ -301,7 +370,10 @@ func (app *vaultApp) finishRotationLocked(err error) error {
 	return err
 }
 
-func (app *vaultApp) render(_ context.Context, request *ext.UIRequest) (*wire.View, error) {
+func (app *vaultApp) render(ctx context.Context, request *ext.UIRequest) (*wire.View, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	open, defaultLocale := app.snapshot()
 	l := langFor(cmp.Or(request.Locale, defaultLocale, "zh-Hans"))
 	var st pageState
@@ -313,6 +385,9 @@ func (app *vaultApp) render(_ context.Context, request *ext.UIRequest) (*wire.Vi
 }
 
 func (app *vaultApp) action(ctx context.Context, request *ext.UIRequest) (*wire.ActionResult, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	open, defaultLocale := app.snapshot()
 	l := langFor(cmp.Or(request.Locale, defaultLocale, "zh-Hans"))
 
@@ -495,10 +570,16 @@ func (app *vaultApp) action(ctx context.Context, request *ext.UIRequest) (*wire.
 	}
 
 	if request.UIVersion >= 18 && (verb == "nav" || verb == "side") && (st.Screen == screenMyCardEdit || st.Screen == screenRecordForm) {
+		if !app.touchActivity(open) {
+			return &wire.ActionResult{View: renderPassphraseUnlockView("", "", app.wasAutoLocked(), l)}, nil
+		}
 		st.Sheet = true
 		return &wire.ActionResult{Push: &wire.Push{UI: "declarative", Presentation: wire.PushPresentationSheet, State: ext.EncodeState(st)}}, nil
 	}
 	if st.Sheet && (verb == "save_record" || verb == "save_mycard") && toast != "" {
+		if !app.touchActivity(open) {
+			return &wire.ActionResult{View: renderPassphraseUnlockView("", "", app.wasAutoLocked(), l)}, nil
+		}
 		return &wire.ActionResult{Pop: true, Toast: toast}, nil
 	}
 	view := app.renderState(open, request, st, l)
@@ -1299,6 +1380,9 @@ func calmRecordSubtitle(r vault.RecordInfo, customTypes []vault.CustomType, aler
 	}
 	maskedByKey := make(map[string]string, len(r.Fields))
 	for _, f := range r.Fields {
+		if f.EffectiveSensitivity == vault.L3 && f.Type == vault.Phone {
+			continue
+		}
 		maskedByKey[f.Key] = f.MaskedValue
 	}
 	switch r.TemplateID {
@@ -2137,7 +2221,7 @@ func (app *vaultApp) renderLegacyProfileDetail(
 	}
 	fieldItems := make([]wire.Component, 0, len(revealedFields))
 	for _, f := range revealedFields {
-		val := f.MaskedValue
+		val := maskedFieldDisplay(f)
 		if st.Reveal && f.PlainValue != "" {
 			val = f.PlainValue
 		}
@@ -2310,6 +2394,22 @@ func (app *vaultApp) renderRecordDetail(
 	return r.Title, sections
 }
 
+func maskedFieldDisplay(f vault.FieldInfo) string {
+	if f.EffectiveSensitivity == vault.L3 && f.Type == vault.Phone {
+		return "****"
+	}
+	return f.MaskedValue
+}
+
+func redactMaskedCopyPreview(summary string, fields []vault.FieldInfo) string {
+	for _, f := range fields {
+		if f.EffectiveSensitivity == vault.L3 && f.Type == vault.Phone && f.MaskedValue != "" && f.MaskedValue != "****" {
+			summary = strings.ReplaceAll(summary, f.MaskedValue, "****")
+		}
+	}
+	return summary
+}
+
 func buildCleanFieldRows(templateID string, fields []vault.FieldInfo, revealed, native bool, l uiLang) []wire.Component {
 	var items []wire.Component
 	actionRows := 0
@@ -2323,7 +2423,7 @@ func buildCleanFieldRows(templateID string, fields []vault.FieldInfo, revealed, 
 	}
 	for i := 0; i < len(fields); i++ {
 		f := fields[i]
-		val := f.MaskedValue
+		val := maskedFieldDisplay(f)
 		if revealed && f.PlainValue != "" {
 			val = f.PlainValue
 		}
@@ -2743,7 +2843,7 @@ func buildCopySection(svc *vault.Service, request *ext.UIRequest, target copyTar
 					Key:      "copy-status-masked",
 					Icon:     wire.NavIconLock,
 					Title:    l.t("已掩码预览", "Masked preview"),
-					Subtitle: proj.Summary,
+					Subtitle: redactMaskedCopyPreview(proj.Summary, target.fields),
 				},
 				wire.Component{
 					Type:   wire.ComponentButton,
@@ -2834,7 +2934,7 @@ func renderSensitivityView(r vault.RecordInfo, st *pageState, l uiLang) (string,
 			Key:      "sens-f-cur-" + f.Key,
 			Title:    label,
 			Subtitle: statusDesc,
-			Value:    f.MaskedValue,
+			Value:    maskedFieldDisplay(f),
 			Badge:    &b,
 		}}
 		for _, opt := range []struct {

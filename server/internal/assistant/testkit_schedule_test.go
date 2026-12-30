@@ -17,11 +17,12 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/briefingadapt"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
-	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/ownconfig"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/schedule/scheduletest"
+	"github.com/nwverse/persona/server/internal/assistant/settings/timezone"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance/acceptancetest"
 	"github.com/nwverse/persona/server/internal/assistant/todo/statestore"
@@ -206,13 +207,13 @@ func initBriefFallbackState(s *Service) {
 	s.fleetUp.Store(true)
 }
 
-func (e *briefRunEnv) briefItems() []FeedItem {
+func (e *briefRunEnv) briefItems() []assistantwire.FeedItem {
 	e.t.Helper()
 	items, _, err := e.s.feed(context.Background(), e.sess.SessionID, time.Time{})
 	if err != nil {
 		e.t.Fatal(err)
 	}
-	var out []FeedItem
+	var out []assistantwire.FeedItem
 	for _, it := range items {
 		if it.Kind == feedBrief {
 			out = append(out, it)
@@ -233,8 +234,8 @@ func briefFollowingTestTitles(rows []prompts.BriefFollow) []string {
 }
 
 // briefFollowingTestCopy copies every field these tests can ask the pure function to read, including pointed-to state.
-func briefFollowingTestCopy(items []InboxItem) []InboxItem {
-	out := append([]InboxItem(nil), items...)
+func briefFollowingTestCopy(items []record.InboxItem) []record.InboxItem {
+	out := append([]record.InboxItem(nil), items...)
 	for i := range out {
 		if items[i].DoneAt != nil {
 			at := *items[i].DoneAt
@@ -358,7 +359,7 @@ func briefRunnerForTest(t *testing.T) *briefingadapt.Runner {
 	return newTestService(t, newFakeHub().withMachine()).backgroundComponents.briefing
 }
 
-func briefFollowing(t *testing.T, items []InboxItem, now time.Time, loc *time.Location) (waiting, due []prompts.BriefFollow) {
+func briefFollowing(t *testing.T, items []record.InboxItem, now time.Time, loc *time.Location) (waiting, due []prompts.BriefFollow) {
 	t.Helper()
 	return briefRunnerForTest(t).Following(toBriefInboxSignals(items), now, loc)
 }
@@ -636,7 +637,7 @@ func newGrantFixture(t *testing.T, tasks ...schedule.Task) *grantFixture {
 	st := &profileTaskStore{memStore: &memStore{}, plans: map[string]db.TaskPlanRow{}}
 	f := newFakeHub().withMachine() // the assistant's own machine, where a round's conversation starts
 	f.sessions["box"] = nil
-	f.settings = &Settings{Timezone: "Asia/Shanghai"}
+	f.settings = &Settings{Zone: timezone.Named("Asia/Shanghai")}
 	s := newServiceOn(t, f, st)
 	repoMachine(f, nil)
 	if len(tasks) == 0 {
@@ -884,30 +885,6 @@ func waitRuns(t *testing.T, s *Service, n int) []schedule.ScheduleRun {
 		}
 		time.Sleep(10 * time.Millisecond) // sleep-ok: poll interval of a deadline loop; moved unchanged from schedule_test.go (#22704)
 	}
-}
-
-// routineTierFixture: one computer with launchers alpha and beta, Main chat on alpha, and two profiles. Economy (in
-// use) has only core, on alpha; performance has core on beta and deep.
-func routineTierFixture(t *testing.T) (*Service, *fakeHub) {
-	t.Helper()
-	f := newFakeHub().withMachine()
-	f.ownModels = true
-	f.launcherList = []proto.Launcher{{Name: "alpha", Source: "zshrc", Agent: "claude"}, {Name: "beta", Source: "zshrc", Agent: "claude"}}
-	s := newTestService(t, f)
-	setTasks(s)
-	efforts := []string{"low", "medium", "high", "xhigh", "max"}
-	f.answerNode(assistantwire.DeviceLaunchersModels, func(string, json.RawMessage) (any, error) {
-		return proto.LauncherModels{Agent: "claude", Models: []proto.AgentModel{
-			{ID: "default", Resolved: "m-default", Default: true, Efforts: efforts},
-			{ID: "m-fast", Efforts: efforts},
-			{ID: "m-deep", Efforts: efforts},
-		}}, nil
-	})
-	setModel(t, s, "assistant", ModelBinding{Provider: "launcher.alpha", Model: "m-fast", Effort: "low"})
-	putTierProfiles(t, s, "economy",
-		map[string]models.ModelTier{"core": {Launcher: "alpha", Model: "m-fast", Effort: "medium"}},
-		map[string]models.ModelTier{"core": {Launcher: "beta", Model: "m-deep", Effort: "high"}, "deep": {Launcher: "beta", Effort: "xhigh"}})
-	return s, f
 }
 
 func pendingFor(s *Service, todo string) []superviseSignal {

@@ -13,7 +13,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
+	"github.com/nwverse/persona/server/internal/assistant/settings/timezone"
 	"github.com/nwverse/persona/server/internal/assistant/webpublishadapt"
 	"github.com/nwverse/persona/server/internal/assistant/webpublishadapt/integration"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -45,7 +47,7 @@ func titleIn(f *fakeHub, id string) string {
 func TestOriginNotedAtStart(t *testing.T) {
 	ctx := context.Background()
 	f := newFakeHub().withMachine()
-	f.settings = &Settings{MachineID: "server", Timezone: "Asia/Shanghai"}
+	f.settings = &Settings{MachineID: "server", Zone: timezone.Named("Asia/Shanghai")}
 	s := newTestService(t, f)
 
 	app, err := s.Start(ctx, StartParams{Text: "帮我看看明天的会"})
@@ -153,7 +155,7 @@ func TestInboxAgentOriginAndTitle(t *testing.T) {
 	h.enableTwin()
 	it := actionItem("lark:f1:11", time.Now())
 	it.Title = "张三问 1013 合了吗"
-	it.Agent = &InboxAgent{State: AgentQueued, Task: "查 1013 是否合入"}
+	it.Agent = &record.InboxAgent{State: record.AgentQueued, Task: "查 1013 是否合入"}
 	h.Service.inbox.look().Items()[it.ID] = it
 	h.Service.startInboxAgents(context.Background(), InboxAgentConfig{Enabled: true})
 	id := it.Agent.SessionID
@@ -179,7 +181,7 @@ func TestBackfillOrigins(t *testing.T) {
 	setSettings(t, h.Service, func(v *Settings) { v.MachineID, v.Main = "server", "main" })
 	dir := "/home/me/.persona/assistant"
 	it := actionItem("mail:1", time.Now())
-	it.Title, it.Agent = "李四的周报", &InboxAgent{State: AgentDrafted, SessionID: "old-inbox"}
+	it.Title, it.Agent = "李四的周报", &record.InboxAgent{State: record.AgentDrafted, SessionID: "old-inbox"}
 	h.Service.inbox.look().Items()[it.ID] = it
 	setTasks(h.Service, schedule.Task{ID: "r", Title: "早报", Repeat: schedule.RepeatDaily, Time: "09:00", Enabled: true, RunSessionID: "old-task"})
 
@@ -612,7 +614,7 @@ func TestAgentWebPublishDiscoveryAndExternalOriginRefusal(t *testing.T) {
 		t.Fatal(err)
 	}
 	s.inbox.Hold()
-	s.inbox.look().Items()["lark:c1:1"] = &InboxItem{ID: "lark:c1:1", Source: "lark", Chain: []InboxChainEntry{{Kind: ChainAgent, Link: &InboxChainLink{Type: LinkSession, MachineID: "server", SessionID: "ag-inbox"}}}}
+	s.inbox.look().Items()["lark:c1:1"] = &record.InboxItem{ID: "lark:c1:1", Source: "lark", Chain: []record.InboxChainEntry{{Kind: ChainAgent, Link: &record.InboxChainLink{Type: LinkSession, MachineID: "server", SessionID: "ag-inbox"}}}}
 	s.inbox.look().SetLoaded(true)
 	s.inbox.Release()
 	s.originSet(ctx, "server", "conv-lark", OriginLarkAgent, "chat1", "")

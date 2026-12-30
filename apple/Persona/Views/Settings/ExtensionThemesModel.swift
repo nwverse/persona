@@ -3,6 +3,7 @@ import Observation
 import SwiftUI
 import UIKit
 import PersonaWire
+import PersonaExtensionWire
 
 /// The API's theme entries reuse the generated manifest type, adding only the owning extension and the server's validation result.
 nonisolated struct ExtensionThemeOffer: Codable, Hashable, Sendable, Identifiable {
@@ -95,25 +96,44 @@ extension APIClient {
     @ObservationIgnored private var generation = 0
     @ObservationIgnored private let cache: URL?
     @ObservationIgnored private let deps: Deps
+    @ObservationIgnored private var hydrateTask: Task<Void, Never>?
+    @ObservationIgnored private var mutated = false
 
-    private struct Saved: Codable { var source: String; var offer: ExtensionThemeOffer }
+    private nonisolated struct Saved: Codable, Sendable { var source: String; var offer: ExtensionThemeOffer }
 
     init(cache: URL? = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first?
         .appending(path: "extension-theme-selection.json"), deps: Deps = .live) {
         self.cache = cache
         self.deps = deps
-        if let cache, let data = try? Data(contentsOf: cache), let saved = try? JSON.decoder.decode(Saved.self, from: data),
-           let palette = ExtensionThemeContrast.palette(saved.offer) {
-            source = saved.source
-            selected = saved.offer
-            offers = [saved.offer]
-            self.palette = palette
-            ExtensionThemePalette.current = palette
+        if let cache {
+            hydrateTask = Task { [weak self] in
+                let saved = await Task.detached(priority: .userInitiated) {
+                    Self.loadSaved(from: cache)
+                }.value
+                guard let self, !self.mutated, let saved,
+                      let palette = ExtensionThemeContrast.palette(saved.offer) else { return }
+                self.source = saved.source
+                self.selected = saved.offer
+                self.offers = [saved.offer]
+                self.palette = palette
+                ExtensionThemePalette.current = palette
+            }
         }
     }
 
+    func waitForHydration() async {
+        await hydrateTask?.value
+    }
+
+    private nonisolated static func loadSaved(from cache: URL) -> Saved? {
+        guard let data = try? Data(contentsOf: cache) else { return nil }
+        return try? JSON.decoder.decode(Saved.self, from: data)
+    }
+
     func refresh(api: APIClient?) async {
+        await waitForHydration()
         guard let api else { return }
+        mutated = true
         generation += 1
         let mine = generation
         let nextSource = api.group.isEmpty ? api.config.url.absoluteString : api.group
@@ -138,12 +158,14 @@ extension APIClient {
 
     func select(_ offer: ExtensionThemeOffer) {
         guard offers.contains(offer) else { return }
+        mutated = true
         apply(offer)
         deps.setColor(.extensionTheme)
     }
 
     private func apply(_ offer: ExtensionThemeOffer) {
         guard let next = ExtensionThemeContrast.palette(offer) else { return }
+        mutated = true
         let changed = selected != offer || palette != next
         selected = offer
         if palette != next { palette = next; ExtensionThemePalette.current = next }
@@ -155,6 +177,7 @@ extension APIClient {
     }
 
     private func clearSelection() {
+        mutated = true
         selected = nil
         if palette != nil { palette = nil; ExtensionThemePalette.current = nil }
         if let cache { try? FileManager.default.removeItem(at: cache) }

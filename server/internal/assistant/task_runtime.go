@@ -121,7 +121,7 @@ func (s *Service) recordTaskRuntimeReport(ctx context.Context, t Todo, machine, 
 		wasStructured := st.hasTaskRuntime()
 		if block != nil || phase != "" {
 			if old := st.BlockedReport; block != nil && old != nil && block.sameWait(*old) {
-				block.Since = old.Since
+				block.Since, block.Rev = old.Since, old.Rev
 				if !block.Due.IsZero() && !old.Due.IsZero() && (wait == nil || wait.Until.IsZero()) {
 					block.Due = old.Due
 				}
@@ -197,7 +197,7 @@ func (s *Service) runtimeInputs(ctx context.Context, id string) (runtimeInputs, 
 	in.gate = func() string {
 		brief, _ := s.tbriefs.CommittedOfTodo(s, id)
 		settings, _ := s.cachedSettingsRead()
-		return taskapp.EffectiveDeliveryGate(deliveryGateOf(settings), brief.CompletionModeNow)
+		return taskapp.EffectiveDeliveryGate(settings.Delivery.Gate(), brief.CompletionModeNow)
 	}
 	var err error
 	in.bound, err = s.todoRepositoryBindings(ctx, id)

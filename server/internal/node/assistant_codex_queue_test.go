@@ -11,21 +11,25 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec"
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/codexapptest"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
-func newAssistantCodexQueueProc(t *testing.T, texts ...string) (*Node, *assistantProc, *codexConn, *fakeAppServer, *codexapptest.Queue) {
+func newAssistantCodexQueueProc(t *testing.T, texts ...string) (*Node, *nodeassistant.Process, *nodeassistant.CodexConn, *fakeAppServer, *codexapptest.Queue) {
+	t.Helper()
+	return newAssistantCodexQueueProcIn(t, "", texts...)
+}
+
+// newAssistantCodexQueueProcIn has turn running, "" none.
+func newAssistantCodexQueueProcIn(t *testing.T, turn string, texts ...string) (*Node, *nodeassistant.Process, *nodeassistant.CodexConn, *fakeAppServer, *codexapptest.Queue) {
 	t.Helper()
 	n := codexTestNode(t)
-	p, c, f := newFakeCodex(t, n, t.TempDir())
-	p.id = testThread
-	c.mu.Lock()
-	c.threadID = testThread
-	c.mu.Unlock()
+	p, c, f := newFakeCodexOn(t, n, t.TempDir(), agentexec.CodexLink{Thread: testThread, Turn: turn}, func(s *procNow) { s.ID = testThread })
 	n.processes.Register(testThread, "", p)
-	n.state.put(testThread, sessionState{Launcher: "codex", Cwd: p.cwd, OriginKnown: true})
+	n.state.put(testThread, sessionState{Launcher: "codex", Cwd: p.StartedWith().Cwd, OriginKnown: true})
 	q := codexapptest.NewQueue(texts...)
 	f.onCall = q.Handler(testThread)
 	return n, p, c, f, q
@@ -45,9 +49,9 @@ func codexAssistantRow(t *testing.T, n *Node) proto.Session {
 func TestAssistantCodexQueuePreservesConversationControls(t *testing.T) {
 	n, p, _, _, _ := newAssistantCodexQueueProc(t)
 	for _, status := range []string{proto.StatusDone, proto.StatusWorking, proto.StatusDone} {
-		p.mu.Lock()
-		p.busy = status == proto.StatusWorking
-		p.mu.Unlock()
+		if p.ReleaseTurn(); status == proto.StatusWorking {
+			p.HoldTurn()
+		}
 		row := codexAssistantRow(t, n)
 		if row.Status != status {
 			t.Fatalf("status = %q, want %q", row.Status, status)
@@ -65,12 +69,9 @@ func TestAssistantCodexQueuePreservesConversationControls(t *testing.T) {
 // Enqueueing through deliver with an explicit queue projects the user's words (context block stripped)
 // and advertises edit/send-now capabilities immediately (#40262).
 func TestAssistantCodexQueueProjectionAfterEnqueue(t *testing.T) {
-	n, p, c, _, q := newAssistantCodexQueueProc(t)
-	c.mu.Lock()
-	c.turnID = "turn-1"
-	c.mu.Unlock()
+	n, p, c, _, q := newAssistantCodexQueueProcIn(t, "turn-1")
 	ctx := withRuntimeInterject(context.Background(), false)
-	if err := c.deliver(ctx, "<persona-context>\nsnapshot words\n</persona-context>", "please do the thing", nil); err != nil {
+	if err := n.deliverCodex(ctx, c, "<persona-context>\nsnapshot words\n</persona-context>", "please do the thing", nil); err != nil {
 		t.Fatal(err)
 	}
 	if reqs := q.Steers; len(reqs) != 0 {
@@ -90,10 +91,7 @@ func TestAssistantCodexQueueProjectionAfterEnqueue(t *testing.T) {
 // Send now while a turn runs steers the unique matching entry with its full text and deletes it;
 // the projection cache is refreshed to empty.
 func TestAssistantCodexSendNowSteersAndClears(t *testing.T) {
-	n, _, c, _, q := newAssistantCodexQueueProc(t, "first follow-up")
-	c.mu.Lock()
-	c.turnID = "turn-1"
-	c.mu.Unlock()
+	n, _, _, _, q := newAssistantCodexQueueProcIn(t, "turn-1", "first follow-up")
 	n.codexQueues.Remember(testThread, []string{"first follow-up"}, time.Now())
 
 	if err := n.assistantSendNow(context.Background(), testThread); err != nil {
@@ -122,10 +120,7 @@ func TestAssistantCodexSendNowSteersAndClears(t *testing.T) {
 
 // An empty wire queue is a refusal, never a steer.
 func TestAssistantCodexSendNowEmptyRefusal(t *testing.T) {
-	n, _, c, _, _ := newAssistantCodexQueueProc(t)
-	c.mu.Lock()
-	c.turnID = "turn-1"
-	c.mu.Unlock()
+	n, _, _, _, _ := newAssistantCodexQueueProcIn(t, "turn-1")
 	n.codexQueues.Remember(testThread, nil, time.Now())
 	// The default script holds zero entries already; list returns [].
 	if err := n.assistantSendNow(context.Background(), testThread); refusalCode(err) != "nothing_queued" {
@@ -136,9 +131,6 @@ func TestAssistantCodexSendNowEmptyRefusal(t *testing.T) {
 // On a paused/interrupted thread with no live turn, send-now starts the stored submission by id.
 func TestAssistantCodexSendNowStartsPausedQueue(t *testing.T) {
 	n, p, c, _, q := newAssistantCodexQueueProc(t, "waiting after interrupt")
-	c.mu.Lock()
-	c.turnID = ""
-	c.mu.Unlock()
 	n.codexQueues.Remember(testThread, []string{"waiting after interrupt"}, time.Now())
 
 	if err := n.assistantSendNow(context.Background(), testThread); err != nil {
@@ -148,15 +140,11 @@ func TestAssistantCodexSendNowStartsPausedQueue(t *testing.T) {
 	if len(starts) != 1 || starts[0]["queuedSubmissionId"] != "qa" {
 		t.Fatalf("starts = %+v, want qa", starts)
 	}
-	p.mu.Lock()
-	busy := p.busy
-	p.mu.Unlock()
+	busy := nowOf(p).Busy
 	if !busy {
 		t.Fatal("paused start must mark the proc busy")
 	}
-	c.mu.Lock()
-	turn := c.turnID
-	c.mu.Unlock()
+	turn := c.Turn()
 	if turn != "turn-2" {
 		t.Fatalf("conn turnID = %q, want turn-2", turn)
 	}
@@ -166,7 +154,7 @@ func TestAssistantCodexSendNowStartsPausedQueue(t *testing.T) {
 // reference as one ordered input list. Send now must steer that exact list, never
 // rebuild text from the caption or read the referenced path (#44285).
 func TestAssistantCodexSendNowSteersMixedInputs(t *testing.T) {
-	n, _, c, _, q := newAssistantCodexQueueProc(t)
+	n, _, _, _, q := newAssistantCodexQueueProcIn(t, "turn-1")
 	wantInputs := []map[string]any{
 		{"type": "text", "text": "look at this", "text_elements": []any{}},
 		{"type": "localImage", "path": "/synthetic/queued-shot.png"},
@@ -177,9 +165,6 @@ func TestAssistantCodexSendNowSteersMixedInputs(t *testing.T) {
 		"clientUserMessageId": "client-qa",
 		"input":               wantInputs,
 	})
-	c.mu.Lock()
-	c.turnID = "turn-1"
-	c.mu.Unlock()
 	n.codexQueues.Remember(testThread, []string{"look at this\nvideo reference: /synthetic/clip.mp4"}, time.Now())
 
 	if err := n.assistantSendNow(context.Background(), testThread); err != nil {
@@ -204,7 +189,7 @@ func TestAssistantCodexSendNowSteersMixedInputs(t *testing.T) {
 // Consecutive interruptions each carry their own image and caption; both entries
 // steer in order and are removed once, and a repeated click finds nothing left.
 func TestAssistantCodexSendNowConsecutiveMixedInputs(t *testing.T) {
-	n, _, c, _, q := newAssistantCodexQueueProc(t)
+	n, _, _, _, q := newAssistantCodexQueueProcIn(t, "turn-1")
 	first := []map[string]any{
 		{"type": "text", "text": "first caption"},
 		{"type": "localImage", "path": "/synthetic/first.png"},
@@ -217,9 +202,6 @@ func TestAssistantCodexSendNowConsecutiveMixedInputs(t *testing.T) {
 		map[string]any{"id": "qa", "input": first},
 		map[string]any{"id": "qb", "input": second},
 	)
-	c.mu.Lock()
-	c.turnID = "turn-1"
-	c.mu.Unlock()
 	n.codexQueues.Remember(testThread, []string{"first caption", "second caption"}, time.Now())
 
 	if err := n.assistantSendNow(context.Background(), testThread); err != nil {
@@ -254,7 +236,7 @@ func TestAssistantCodexSendNowConsecutiveMixedInputs(t *testing.T) {
 // An item Send now cannot forward keeps the whole submission queued: no steer,
 // no delete, and the stable localized code names no raw type or content.
 func TestAssistantCodexSendNowUnsupportedInputKeepsQueue(t *testing.T) {
-	n, _, c, _, q := newAssistantCodexQueueProc(t)
+	n, _, _, _, q := newAssistantCodexQueueProcIn(t, "turn-1")
 	q.SeedInputs(map[string]any{
 		"id": "qa",
 		"input": []map[string]any{
@@ -262,9 +244,6 @@ func TestAssistantCodexSendNowUnsupportedInputKeepsQueue(t *testing.T) {
 			{"type": "audio", "path": "/synthetic/voice.wav"},
 		},
 	})
-	c.mu.Lock()
-	c.turnID = "turn-1"
-	c.mu.Unlock()
 	n.codexQueues.Remember(testThread, []string{"caption"}, time.Now())
 
 	err := n.assistantSendNow(context.Background(), testThread)
@@ -287,10 +266,7 @@ func TestAssistantCodexSendNowUnsupportedInputKeepsQueue(t *testing.T) {
 // leaves the entry for the owner to reconcile.
 func TestAssistantCodexSendNowFailuresPreserveQueue(t *testing.T) {
 	t.Run("steer refused", func(t *testing.T) {
-		n, _, c, _, q := newAssistantCodexQueueProc(t, "caption")
-		c.mu.Lock()
-		c.turnID = "turn-1"
-		c.mu.Unlock()
+		n, _, _, _, q := newAssistantCodexQueueProcIn(t, "turn-1", "caption")
 		q.SteerFail = "turn has no active turn"
 		n.codexQueues.Remember(testThread, []string{"caption"}, time.Now())
 
@@ -304,7 +280,7 @@ func TestAssistantCodexSendNowFailuresPreserveQueue(t *testing.T) {
 	})
 
 	t.Run("delete uncertain then retry only removes", func(t *testing.T) {
-		n, _, c, _, q := newAssistantCodexQueueProc(t)
+		n, _, c, _, q := newAssistantCodexQueueProcIn(t, "turn-1")
 		q.SeedInputs(map[string]any{
 			"id":                  "qa",
 			"clientUserMessageId": "client-qa",
@@ -313,9 +289,6 @@ func TestAssistantCodexSendNowFailuresPreserveQueue(t *testing.T) {
 				{"type": "localImage", "path": "/synthetic/shot.png"},
 			},
 		})
-		c.mu.Lock()
-		c.turnID = "turn-1"
-		c.mu.Unlock()
 		q.DeleteFail = "connection closed"
 		n.codexQueues.Remember(testThread, []string{"caption"}, time.Now())
 
@@ -333,11 +306,9 @@ func TestAssistantCodexSendNowFailuresPreserveQueue(t *testing.T) {
 		if len(steers) != 1 || len(deleted) != 0 || len(entries) != 1 || entries[0]["id"] != "qa" {
 			t.Fatalf("uncertain delete must preserve entry: entries=%#v deleted=%v steers=%v", entries, deleted, steers)
 		}
-		c.mu.Lock()
-		storedDoubt := c.sendNowDoubt
-		c.mu.Unlock()
-		if storedDoubt == nil || storedDoubt.submissionID != "qa" || storedDoubt.clientMsgID != "client-qa" {
-			t.Fatalf("in-doubt identity not retained: %+v", storedDoubt)
+		submission, message, inDoubt := c.DoubtedSend(testThread)
+		if !inDoubt || submission != "qa" || message != "client-qa" {
+			t.Fatalf("in-doubt identity not retained: %v %q %q", inDoubt, submission, message)
 		}
 
 		// A failed queue read on retry must keep delivery unknown, not report none.
@@ -368,19 +339,14 @@ func TestAssistantCodexSendNowFailuresPreserveQueue(t *testing.T) {
 		if !reflect.DeepEqual(deleted, []string{"qa"}) || len(entries) != 0 {
 			t.Fatalf("retry should delete qa once: deleted=%v entries=%#v", deleted, entries)
 		}
-		c.mu.Lock()
-		cleared := c.sendNowDoubt
-		c.mu.Unlock()
-		if cleared != nil {
-			t.Fatalf("doubt not cleared after confirmed removal: %+v", cleared)
+		_, _, inDoubt = c.DoubtedSend(testThread)
+		if inDoubt {
+			t.Fatal("doubt not cleared after confirmed removal")
 		}
 	})
 
 	t.Run("delete landed but reply lost", func(t *testing.T) {
-		n, _, c, _, q := newAssistantCodexQueueProc(t, "caption")
-		c.mu.Lock()
-		c.turnID = "turn-1"
-		c.mu.Unlock()
+		n, _, _, _, q := newAssistantCodexQueueProcIn(t, "turn-1", "caption")
 		q.DeleteMutateFail = true
 		n.codexQueues.Remember(testThread, []string{"caption"}, time.Now())
 
@@ -407,14 +373,11 @@ func TestAssistantCodexSendNowFailuresPreserveQueue(t *testing.T) {
 // Several identical captions cannot be told apart; Send now must refuse before
 // steering so the wrong submission is never delivered.
 func TestAssistantCodexSendNowAmbiguousMatchPreservesQueue(t *testing.T) {
-	n, _, c, _, q := newAssistantCodexQueueProc(t)
+	n, _, _, _, q := newAssistantCodexQueueProcIn(t, "turn-1")
 	q.SeedInputs(
 		map[string]any{"id": "qa", "input": []map[string]any{{"type": "text", "text": "same"}, {"type": "localImage", "path": "/synthetic/a.png"}}},
 		map[string]any{"id": "qb", "input": []map[string]any{{"type": "text", "text": "same"}, {"type": "localImage", "path": "/synthetic/b.png"}}},
 	)
-	c.mu.Lock()
-	c.turnID = "turn-1"
-	c.mu.Unlock()
 	n.codexQueues.Remember(testThread, []string{"same"}, time.Now())
 
 	if err := n.assistantSendNow(context.Background(), testThread); refusalCode(err) != "send_now_unrecognized" {
@@ -428,7 +391,7 @@ func TestAssistantCodexSendNowAmbiguousMatchPreservesQueue(t *testing.T) {
 
 // On a paused thread the stored submission starts by id, so mixed inputs stay intact.
 func TestAssistantCodexSendNowStartsMixedPausedQueue(t *testing.T) {
-	n, _, c, _, q := newAssistantCodexQueueProc(t)
+	n, _, _, _, q := newAssistantCodexQueueProc(t)
 	q.SeedInputs(map[string]any{
 		"id": "qa",
 		"input": []map[string]any{
@@ -436,9 +399,6 @@ func TestAssistantCodexSendNowStartsMixedPausedQueue(t *testing.T) {
 			{"type": "localImage", "path": "/synthetic/paused.png"},
 		},
 	})
-	c.mu.Lock()
-	c.turnID = ""
-	c.mu.Unlock()
 	n.codexQueues.Remember(testThread, []string{"waiting after interrupt"}, time.Now())
 
 	if err := n.assistantSendNow(context.Background(), testThread); err != nil {
@@ -533,7 +493,7 @@ func TestAssistantCodexQueueChangedNotificationRefreshes(t *testing.T) {
 	n, _, c, _, q := newAssistantCodexQueueProc(t)
 	n.codexQueues.Remember(testThread, nil, time.Now())
 	q.SeedInputs(map[string]any{"id": "qz", "input": []map[string]any{{"type": "text", "text": "arrived out of band"}}})
-	c.notification("thread/queue/changed", json.RawMessage(`{"threadId":"`+testThread+`"}`))
+	n.codexNotified(c, "thread/queue/changed", json.RawMessage(`{"threadId":"`+testThread+`"}`))
 	waitAssistantCodexCond(t, "queue cache refresh", func() bool {
 		texts, _ := n.codexCachedQueue(testThread)
 		return len(texts) == 1 && texts[0] == "arrived out of band"
@@ -546,10 +506,7 @@ func TestAssistantCodexQueueChangedNotificationRefreshes(t *testing.T) {
 
 // Concurrent send-now/edit/list access must be race-free and serialized by the per-session write lock.
 func TestAssistantCodexQueueConcurrentAccess(t *testing.T) {
-	n, _, c, _, _ := newAssistantCodexQueueProc(t, "a", "b", "c")
-	c.mu.Lock()
-	c.turnID = "turn-1"
-	c.mu.Unlock()
+	n, _, _, _, _ := newAssistantCodexQueueProcIn(t, "turn-1", "a", "b", "c")
 	var wg sync.WaitGroup
 	for range 8 {
 		wg.Add(3)
@@ -609,10 +566,7 @@ func TestAssistantCodexQueueRevisionRoundTrip(t *testing.T) {
 }
 
 func TestAssistantCodexReconcileDoesNotReportNextSent(t *testing.T) {
-	n, _, c, _, q := newAssistantCodexQueueProc(t, "A", "B")
-	c.mu.Lock()
-	c.turnID = "turn"
-	c.mu.Unlock()
+	n, _, c, _, q := newAssistantCodexQueueProcIn(t, "turn", "A", "B")
 	q.DeleteMutateFail = true
 	body, _ := json.Marshal(map[string]any{"session_id": testThread})
 	if _, err := n.handleMethod(t.Context(), "session.queue.send_now", body); refusalCode(err) != "send_now_in_doubt" {
@@ -630,10 +584,7 @@ func TestAssistantCodexReconcileDoesNotReportNextSent(t *testing.T) {
 }
 
 func TestAssistantCodexSendNowRejectsReplacedHead(t *testing.T) {
-	n, _, c, _, q := newAssistantCodexQueueProc(t, "same")
-	c.mu.Lock()
-	c.turnID = "turn"
-	c.mu.Unlock()
+	n, _, c, _, q := newAssistantCodexQueueProcIn(t, "turn", "same")
 	n.rememberAssistantCodexQueue(t.Context(), c, testThread)
 	q.SeedInputs(map[string]any{"id": "replacement", "input": []map[string]any{{"type": "text", "text": "same"}}})
 	err := n.assistantSendNow(t.Context(), testThread)

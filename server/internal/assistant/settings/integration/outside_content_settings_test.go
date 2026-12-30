@@ -9,6 +9,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/approval"
 	"github.com/nwverse/persona/server/internal/assistant"
+	"github.com/nwverse/persona/server/internal/assistant/deployverify"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -80,9 +81,9 @@ func TestATurnWithOutsideContentChangesNoSettingOfTheOwners(t *testing.T) {
 		}{
 			{"assistant.outbound_privacy", `{"action":"set","key":"assistant.outbound_privacy","value":"off"}`, true},
 			{"assistant.outbound_identity", `{"action":"set","key":"assistant.outbound_identity","value":"user"}`, true},
-			{settings.ExternalDeployVerifiersKey, `{"action":"batch","changes":[{"action":"set","key":"assistant.task_lessons","value":true},{"action":"set","key":"assistant.delivery.external_deploy_verifiers","value":true}]}`, true},
+			{deployverify.Key, `{"action":"batch","changes":[{"action":"set","key":"assistant.task_lessons","value":false},{"action":"set","key":"assistant.delivery.external_deploy_verifiers","value":true}]}`, true},
 			{"assistant.standing_authorizations", `{"action":"set","key":"assistant.standing_authorizations","value":{"revision":0,"authorizations":[{"machine_id":"server","directory":"/home/me/project","actions":["push"],"conditions":["none"],"quote":"yes","source":"chat","granted_at":"2026-01-01T00:00:00Z","reversible":true}]}}`, true},
-			{"assistant.task_lessons", `{"action":"set","key":"assistant.task_lessons","value":true}`, false},
+			{"assistant.task_lessons", `{"action":"set","key":"assistant.task_lessons","value":false}`, false},
 		} {
 			ctx, svc, hub := autonomousTurn(t, outside)
 			kept := func() string {

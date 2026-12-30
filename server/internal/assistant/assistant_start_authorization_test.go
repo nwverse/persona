@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -80,9 +81,9 @@ func TestAssistantStartAuthorizesRuntimeDiscovery(t *testing.T) {
 			var err error
 			if origin == OriginInbox {
 				f.inbox = newFakeInbox()
-				f.inbox.cfg.Agent.Enabled = true
-				it := &InboxItem{ID: "event", Title: "Message", Agent: &InboxAgent{State: AgentRunning, ProcessingTurn: "runtime-discovery"}}
-				s.inbox.look().SetItems(map[string]*InboxItem{it.ID: it})
+				f.inbox.cfg.Agent = InboxAgentConfig{Enabled: true, Machine: "other"}
+				it := &record.InboxItem{ID: "event", Title: "Message", Agent: &record.InboxAgent{State: record.AgentRunning, ProcessingTurn: "runtime-discovery"}}
+				s.inbox.look().SetItems(map[string]*record.InboxItem{it.ID: it})
 				session.MachineID, session.SessionID, err = s.startInboxAgent(context.Background(),
 					InboxAgentConfig{Enabled: true, Machine: "other"}, it, "Handle this message")
 			} else {

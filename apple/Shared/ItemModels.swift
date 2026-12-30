@@ -1,5 +1,6 @@
 import Foundation
 import PersonaWire
+import PersonaExtensionWire
 
 // Transcript item, fold, token usage, and media attachment wire models split from Models.swift.
 
@@ -35,6 +36,8 @@ nonisolated struct ImagePayload: Codable, Hashable, Sendable {
     /// Where a lazy image lives: "<machine>/<session>/<item id>", "<group>|…" for another group of hubs (`ImageRef`,
     /// filled in by ChatStore).
     var ref: String? = nil
+    /// Optional content version token from the hub (`proto.Image.Version`), forwarded as `?v=` on `?preview=` requests.
+    var version: String? = nil
 
     init(mime: String, data: String) {
         self.mime = mime

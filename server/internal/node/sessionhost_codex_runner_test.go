@@ -3,8 +3,6 @@
 package node
 
 import (
-	"bufio"
-	"bytes"
 	"context"
 	"encoding/json"
 	"log"
@@ -13,161 +11,23 @@ import (
 	"testing"
 	"time"
 
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/noderunner"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/sessionhost"
 	"github.com/nwverse/persona/server/internal/sessionhost/handover"
+	"github.com/nwverse/persona/server/internal/sessionhost/handover/handovertest"
 )
 
 const codexHandoverTestThread = "01a10000-0000-7000-8000-000000000340"
 
-// codexHandoverWire is one JSON-RPC line the fake app-server read from the node, in the order it read them.
-type codexHandoverWire struct {
-	ID     json.RawMessage `json:"id"`
-	Method string          `json:"method"`
-	Result json.RawMessage `json:"result"`
-}
+var (
+	codexHandoverWires   = handovertest.CodexHandoverWires
+	codexHandoverAnswers = handovertest.CodexHandoverAnswers
+)
 
-// codexHandoverWires is every line the fake app-server read so far.
-func codexHandoverWires(dir string) []codexHandoverWire {
-	b, _ := os.ReadFile(filepath.Join(dir, "in.jsonl"))
-	var out []codexHandoverWire
-	for _, line := range bytes.Split(b, []byte("\n")) {
-		var w codexHandoverWire
-		if json.Unmarshal(line, &w) == nil {
-			out = append(out, w)
-		}
-	}
-	return out
-}
-
-// codexHandoverAnswers is how many answers to the app-server's own request id the node wrote.
-func codexHandoverAnswers(dir, id string) int {
-	count := 0
-	for _, w := range codexHandoverWires(dir) {
-		if w.Method == "" && string(w.ID) == id {
-			count++
-		}
-	}
-	return count
-}
-
-// TestFakeCodexHandoverAppServer is the program TestCodexRunnerHandoverAcrossNodes runs as `codex app-server`, not a
-// test: it logs every line the node writes, answers the handshake, thread/start and turn/start, and after turn/start
-// starts the turn and asks a command approval of its own (id "ask-1"), completing the turn once that is answered.
 func TestFakeCodexHandoverAppServer(t *testing.T) {
-	dir, thread := os.Getenv("PERSONA_FAKE_CODEX_HANDOVER"), os.Getenv("PERSONA_FAKE_CODEX_HANDOVER_THREAD")
-	if dir == "" || thread == "" {
-		return
-	}
-	// Visitor handover tests need the read-only thread attestation and a
-	// sequence of the three approval requests a visitor conversation can hit.
-	visitorAsks := os.Getenv("PERSONA_FAKE_CODEX_VISITOR_ASKS") == "1"
-	in, err := os.OpenFile(filepath.Join(dir, "in.jsonl"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
-	if err != nil {
-		exitNodeTest(2)
-	}
-	// Synthetic persistent queue for Send-now handover tests; delete fails once
-	// per process so the first removal can be uncertain and a retry succeeds.
-	var queue []map[string]any
-	if raw := os.Getenv("PERSONA_FAKE_CODEX_QUEUE"); raw != "" {
-		if err := json.Unmarshal([]byte(raw), &queue); err != nil {
-			exitNodeTest(2)
-		}
-	}
-	deleteAttempts := 0
-	say := func(m map[string]any) {
-		m["jsonrpc"] = "2.0"
-		b, _ := json.Marshal(m)
-		_, _ = os.Stdout.Write(append(b, '\n'))
-	}
-	sc := bufio.NewScanner(os.Stdin)
-	sc.Buffer(make([]byte, 64*1024), 1<<20)
-	for sc.Scan() {
-		line := append([]byte(nil), sc.Bytes()...)
-		_, _ = in.Write(append(append([]byte(nil), line...), '\n'))
-		var m struct {
-			ID     json.RawMessage `json:"id"`
-			Method string          `json:"method"`
-			Params json.RawMessage `json:"params"`
-		}
-		if json.Unmarshal(line, &m) != nil || len(m.ID) == 0 {
-			continue // a notification of the node's
-		}
-		if m.Method == "" { // the node answering a request of ours
-			if visitorAsks {
-				switch string(m.ID) {
-				case `"ask-1"`:
-					say(map[string]any{"id": "ask-2", "method": "item/fileChange/requestApproval", "params": map[string]any{
-						"threadId": thread, "turnId": "turn-1", "itemId": "item-2", "cwd": ".",
-						"grantRoot": "", "filePaths": []string{"visitor-edit.txt"}}})
-				case `"ask-2"`:
-					say(map[string]any{"id": "ask-3", "method": "item/permissions/requestApproval", "params": map[string]any{
-						"threadId": thread, "turnId": "turn-1", "itemId": "item-3",
-						"permissions": map[string]any{"network": true}}})
-				case `"ask-3"`:
-					say(map[string]any{"method": "turn/completed", "params": map[string]any{
-						"threadId": thread, "turn": map[string]any{"id": "turn-1", "status": "completed"}}})
-				}
-				continue
-			}
-			if string(m.ID) == `"ask-1"` {
-				say(map[string]any{"method": "turn/completed", "params": map[string]any{
-					"threadId": thread, "turn": map[string]any{"id": "turn-1", "status": "completed"}}})
-			}
-			continue
-		}
-		result := map[string]any{"data": []any{map[string]any{"name": "persona", "tools": map[string]any{"kb_search": 1, "kb_get": 1, "decisions_query": 1}}}}
-		switch m.Method {
-		case "thread/start":
-			result["thread"] = map[string]any{"id": thread}
-			if visitorAsks {
-				// The visitor policy attests a read-only thread and names no inherited MCP server.
-				result["approvalPolicy"] = "never"
-				result["sandbox"] = map[string]any{"type": "readOnly"}
-			}
-		case "config/read":
-			result = map[string]any{"config": map[string]any{"mcp_servers": map[string]any{"persona": map[string]any{}}}}
-		case "turn/start":
-			result["turn"] = map[string]any{"id": "turn-1", "status": "inProgress"}
-		case "thread/queue/list":
-			result["data"] = queue
-		case "thread/queue/delete":
-			var p struct {
-				ID string `json:"queuedSubmissionId"`
-			}
-			_ = json.Unmarshal(m.Params, &p)
-			deleteAttempts++
-			if deleteAttempts == 1 {
-				say(map[string]any{"id": m.ID, "error": map[string]any{"code": -32000, "message": "connection closed before delete"}})
-				continue
-			}
-			for i, e := range queue {
-				if e["id"] == p.ID {
-					queue = append(queue[:i], queue[i+1:]...)
-					break
-				}
-			}
-			result["deleted"] = true
-		case "turn/steer":
-			result["turnId"] = "turn-1"
-		case "persona/test/visitor-asks":
-			// Only the node that took the visitor conversation over triggers
-			// the chain of approval requests.
-			say(map[string]any{"id": "ask-1", "method": "item/commandExecution/requestApproval", "params": map[string]any{
-				"threadId": thread, "turnId": "turn-2", "itemId": "item-1", "command": "touch handed-over"}})
-		}
-		say(map[string]any{"id": m.ID, "result": result})
-		if m.Method == "turn/start" && !visitorAsks {
-			say(map[string]any{"method": "turn/started", "params": map[string]any{
-				"threadId": thread, "turn": map[string]any{"id": "turn-1", "status": "inProgress"}}})
-			say(map[string]any{"method": "item/agentMessage/delta", "params": map[string]any{
-				"threadId": thread, "turnId": "turn-1", "itemId": "reply", "delta": "parent text"}})
-			say(map[string]any{"id": "ask-1", "method": "item/commandExecution/requestApproval", "params": map[string]any{
-				"threadId": thread, "turnId": "turn-1", "itemId": "item-1", "command": "touch handed-over"}})
-		}
-	}
-	exitNodeTest(0)
+	handovertest.FakeCodexHandoverAppServer(exitNodeTest)
 }
 
 // A runner-hosted Codex conversation, end to end with real processes: node A starts it through the real
@@ -176,19 +36,18 @@ func TestFakeCodexHandoverAppServer(t *testing.T) {
 // directory, attaches to the runner by its listed entry and restores the conversation. B asks the same approval again
 // under the same interaction id, its answer reaches the app-server exactly once, the turn the app-server completes then
 // ends on B, and B's own requests are numbered above every id A used.
+func TestCodexRunnerConsecutiveHandover(t *testing.T) {
+	resetRunnerHandover(t)
+	codexRunnerAcrossNodes(t, 2)
+}
+
 func TestCodexRunnerHandoverAcrossNodes(t *testing.T) {
+	codexRunnerAcrossNodes(t, 0)
+}
+
+func codexRunnerAcrossNodes(t *testing.T, extra int) {
 	fakeCodexHome(t, codexHandoverTestThread)
-	wire := t.TempDir()
-	t.Setenv("PERSONA_FAKE_CODEX_HANDOVER", wire)
-	t.Setenv("PERSONA_FAKE_CODEX_HANDOVER_THREAD", codexHandoverTestThread)
-	exe, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
-	script := "#!/bin/sh\nexec " + shellQuote(exe) + " -test.run='^TestFakeCodexHandoverAppServer$'\n"
-	if err := os.WriteFile(filepath.Join(os.Getenv("HOME"), "bin", "codex"), []byte(script), 0o700); err != nil {
-		t.Fatal(err)
-	}
+	wire := handovertest.InstallCodex(t, codexHandoverTestThread, shellQuote, false)
 	dir := shortTempDir(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
@@ -217,19 +76,19 @@ func TestCodexRunnerHandoverAcrossNodes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if p.model.StartupContext != nil {
+	if func() any { _, _, ex := p.Stands(); return ex.StartupContext }() != nil {
 		t.Fatal("resident app-server process model retained StartupContext")
 	}
-	if p.runner == nil || p.runner.runtime != runnerRuntimeCodex {
-		t.Fatalf("not runner-hosted: %+v", p.runner)
+	if p.RunnerProc() == nil || p.RunnerProc().Runtime() != runnerRuntimeCodex {
+		t.Fatalf("not runner-hosted: %+v", p.RunnerProc())
 	}
-	c := p.cx
-	key := c.key
+	c := p.Codex()
+	key := c.StartedWith().Key
 	t.Cleanup(func() { _, _ = noderunner.Reclaim(context.Background(), dir, key) }) // whatever is left of the runner
-	if p.id != codexHandoverTestThread || p.runner.conv != key {
-		t.Fatalf("session %q in runner %q, want %q in %q", p.id, p.runner.conv, codexHandoverTestThread, key)
+	if p.ID() != codexHandoverTestThread || p.RunnerProc().Conv() != key {
+		t.Fatalf("session %q in runner %q, want %q in %q", p.ID(), p.RunnerProc().Conv(), codexHandoverTestThread, key)
 	}
-	if err := c.call(ctx, "turn/start", map[string]any{"threadId": codexHandoverTestThread, "input": []any{}}, nil); err != nil {
+	if err := c.Call(ctx, "turn/start", map[string]any{"threadId": codexHandoverTestThread, "input": []any{}}, nil); err != nil {
 		t.Fatal(err)
 	}
 	waitWithin(t, 20*time.Second, "A asked the approval", func() bool {
@@ -237,15 +96,13 @@ func TestCodexRunnerHandoverAcrossNodes(t *testing.T) {
 		return len(fhA.interactions()) == 1 && l != nil && len(l.pending()) == 1
 	})
 	askedA := fhA.interactions()[0]
-	c.mu.Lock()
-	turnA := c.turnID
-	c.mu.Unlock()
+	_, turnA, _ := c.Turns()
 	if turnA != "turn-1" {
 		t.Fatalf("A's turn = %q, want turn-1", turnA)
 	}
 
 	// A's hot exit: the runner's reader stops at its applied cursor, then the adapter hands the protocol state over.
-	cursor, ok := p.runner.handOff(runnerHandoverWithin)
+	cursor, ok := p.RunnerProc().HandOff(runnerHandoverWithin)
 	if !ok {
 		t.Fatal("the runner was not handed over")
 	}
@@ -254,10 +111,10 @@ func TestCodexRunnerHandoverAcrossNodes(t *testing.T) {
 		t.Fatal(err)
 	}
 	a.mu.Lock()
-	a.processes.Forget(p.id, "", a.processes.Session(p.id))
+	a.processes.Forget(p.ID(), "", a.processes.Session(p.ID()))
 	a.processes.Forget(key, "", a.processes.Session(key))
 	a.mu.Unlock()
-	liveAssistants.Delete(p) // nothing of A speaks for it any more, as runnerExitHost.List leaves it
+	p.Gone() // nothing of A speaks for it any more, as runnerExitHost.List leaves it
 	var h codexHandover
 	if err := json.Unmarshal(blob, &h); err != nil {
 		t.Fatal(err)
@@ -265,21 +122,7 @@ func TestCodexRunnerHandoverAcrossNodes(t *testing.T) {
 	if h.ThreadID != codexHandoverTestThread || h.TurnID != "turn-1" || !h.Proc.Busy || len(h.Asks) != 1 || string(h.Asks[0].ID) != `"ask-1"` {
 		t.Fatalf("adapter state = %+v", h)
 	}
-	before := codexHandoverWires(wire)
-	var usedByA int64
-	for _, w := range before {
-		var id int64
-		if w.Method != "" && json.Unmarshal(w.ID, &id) == nil {
-			usedByA = max(usedByA, id)
-		}
-	}
-	if usedByA == 0 || usedByA > h.NextID {
-		t.Fatalf("A used request ids up to %d, handed over next id %d", usedByA, h.NextID)
-	}
-	if n := codexHandoverAnswers(wire, `"ask-1"`); n != 0 {
-		t.Fatalf("A answered the approval %d times before the handover", n)
-	}
-
+	handovertest.CheckCodexBefore(t, wire, h.NextID)
 	// B: the next node process, with only the data directory in common.
 	b := codexTestNode(t)
 	b.dir = dir
@@ -299,7 +142,10 @@ func TestCodexRunnerHandoverAcrossNodes(t *testing.T) {
 	if entry.Conv == "" || entry.Runtime != runnerRuntimeCodex {
 		t.Fatalf("runner of %s not listed as a Codex one: %+v", key, listed)
 	}
-	entry.AdapterBlob, entry.OutSeq, entry.InSeq = blob, cursor, runnerInputs.Written(entry.Conv)
+	entry.AdapterBlob, entry.OutSeq, entry.InSeq = blob, cursor, nodeassistant.InputsWritten(entry.Conv)
+	if extra > 0 {
+		entry = replayResident.Codex(t, dir, entry, extra)
+	}
 	if got := runnerEntrySession(entry); got != codexHandoverTestThread {
 		t.Fatalf("runnerEntrySession = %q, want the session %q", got, codexHandoverTestThread)
 	}
@@ -314,20 +160,23 @@ func TestCodexRunnerHandoverAcrossNodes(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		q.stop()
+		q.Stop()
 		select {
-		case <-q.exited:
+		case <-q.Exited():
 		case <-time.After(15 * time.Second):
 		}
 	})
-	if got := q.snapshot(0, nil).ParentTextAt; got.IsZero() || !got.Equal(h.Proc.ParentTextAt) {
+	if extra > 0 && !registeredAssistant(q) {
+		t.Fatal("restored reader exposed before registration")
+	}
+	if got := recordOf(q, 0, nil).ParentTextAt; got.IsZero() || !got.Equal(h.Proc.ParentTextAt) {
 		t.Fatalf("adopted parent text time %v, handed over %v", got, h.Proc.ParentTextAt)
 	}
-	if q.codexRoutine != "job" || !q.needsRestartFor("workspace") || q.needsRestartFor("readonly") {
+	if q.StartedWith().CodexRoutine != "job" || !q.NeedsRestartFor("workspace") || q.NeedsRestartFor("readonly") {
 		t.Fatal("lost read-only routine scope during Codex handover")
 	}
-	if q.startupCatalog() != "launch" || q.id != codexHandoverTestThread || q.cx.key != key || q.runner.conv != key {
-		t.Fatalf("restored session %q key %q runner %q", q.id, q.cx.key, q.runner.conv)
+	if q.StartupCatalog() != "launch" || q.ID() != codexHandoverTestThread || q.Codex().StartedWith().Key != key || q.RunnerProc().Conv() != key {
+		t.Fatalf("restored session %q key %q runner %q", q.ID(), q.Codex().StartedWith().Key, q.RunnerProc().Conv())
 	}
 
 	// The approval A left goes to the phone again under the same interaction, and B's answer reaches the app-server once.
@@ -337,44 +186,13 @@ func TestCodexRunnerHandoverAcrossNodes(t *testing.T) {
 		t.Fatalf("B asked %+v, want the interaction %q A asked", asked, askedA.ID)
 	}
 	waitWithin(t, 20*time.Second, "the turn completed on B", func() bool {
-		q.cx.mu.Lock()
-		defer q.cx.mu.Unlock()
-		return q.cx.endedTurnID == "turn-1" && q.cx.turnID == ""
+		_, turn, ended := q.Codex().Turns()
+		return ended == "turn-1" && turn == ""
 	})
-	if l := codexLedgerOf(q.cx); l == nil || len(l.pending()) != 0 {
+	if l := codexLedgerOf(q.Codex()); l == nil || len(l.pending()) != 0 {
 		t.Fatal("the answered approval is still pending on B")
 	}
-	for _, w := range codexHandoverWires(wire) {
-		if w.Method == "" && string(w.ID) == `"ask-1"` && !bytes.Contains(w.Result, []byte(`"accept"`)) {
-			t.Fatalf("B's answer = %s, want accept", w.Result)
-		}
-	}
-
-	// B's own requests are numbered above every id A used.
-	if err := q.cx.call(ctx, "persona/test/ping", map[string]any{}, nil); err != nil {
-		t.Fatal(err)
-	}
-	seen := map[int64]bool{}
-	var ping int64
-	for _, w := range codexHandoverWires(wire) {
-		var id int64
-		if w.Method == "" || json.Unmarshal(w.ID, &id) != nil {
-			continue
-		}
-		if seen[id] {
-			t.Fatalf("request id %d reached the app-server twice", id)
-		}
-		seen[id] = true
-		if w.Method == "persona/test/ping" {
-			ping = id
-		}
-	}
-	if ping <= h.NextID {
-		t.Fatalf("B numbered its request %d, not above the %d A used", ping, h.NextID)
-	}
-	if n := codexHandoverAnswers(wire, `"ask-1"`); n != 1 {
-		t.Fatalf("the approval was answered %d times", n)
-	}
+	handovertest.CheckCodexAnswers(t, wire, h.NextID, func() error { return q.Codex().Call(ctx, "persona/test/ping", map[string]any{}, nil) })
 }
 
 // A visitor conversation keeps its limits across a real runner handover: the
@@ -383,18 +201,7 @@ func TestCodexRunnerHandoverAcrossNodes(t *testing.T) {
 // request is declined without ever reaching a phone card.
 func TestCodexVisitorLimitsSurviveHandover(t *testing.T) {
 	fakeCodexHome(t, codexHandoverTestThread)
-	wire := t.TempDir()
-	t.Setenv("PERSONA_FAKE_CODEX_HANDOVER", wire)
-	t.Setenv("PERSONA_FAKE_CODEX_HANDOVER_THREAD", codexHandoverTestThread)
-	t.Setenv("PERSONA_FAKE_CODEX_VISITOR_ASKS", "1")
-	exe, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
-	script := "#!/bin/sh\nexec " + shellQuote(exe) + " -test.run='^TestFakeCodexHandoverAppServer$'\n"
-	if err := os.WriteFile(filepath.Join(os.Getenv("HOME"), "bin", "codex"), []byte(script), 0o700); err != nil {
-		t.Fatal(err)
-	}
+	wire := handovertest.InstallCodex(t, codexHandoverTestThread, shellQuote, true)
 	dir := shortTempDir(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
@@ -418,27 +225,26 @@ func TestCodexVisitorLimitsSurviveHandover(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !p.visitor {
+	if !p.StartedWith().Visitor {
 		t.Fatal("visitor session was not marked on spawn")
 	}
-	if p.runner == nil || p.runner.runtime != runnerRuntimeCodex {
-		t.Fatalf("not runner-hosted: %+v", p.runner)
+	if p.RunnerProc() == nil || p.RunnerProc().Runtime() != runnerRuntimeCodex {
+		t.Fatalf("not runner-hosted: %+v", p.RunnerProc())
 	}
-	c := p.cx
-	key := c.key
+	c := p.Codex()
+	key := c.StartedWith().Key
 	t.Cleanup(func() { _, _ = noderunner.Reclaim(context.Background(), dir, key) })
-	if err := c.call(ctx, "turn/start", map[string]any{"threadId": codexHandoverTestThread, "input": []any{}}, nil); err != nil {
+	if err := c.Call(ctx, "turn/start", map[string]any{"threadId": codexHandoverTestThread, "input": []any{}}, nil); err != nil {
 		t.Fatal(err)
 	}
 	waitWithin(t, 20*time.Second, "visitor thread started", func() bool {
-		c.mu.Lock()
-		defer c.mu.Unlock()
-		return c.threadID == codexHandoverTestThread
+		thread, _, _ := c.Turns()
+		return thread == codexHandoverTestThread
 	})
 
 	// Real handover persistence: the adapter blob goes into a generation
 	// snapshot under the data directory and is read back from disk.
-	cursor, ok := p.runner.handOff(runnerHandoverWithin)
+	cursor, ok := p.RunnerProc().HandOff(runnerHandoverWithin)
 	if !ok {
 		t.Fatal("the runner was not handed over")
 	}
@@ -451,7 +257,7 @@ func TestCodexVisitorLimitsSurviveHandover(t *testing.T) {
 		Generation: 1, FromInstance: "v1", CreatedAt: time.Now(),
 		Entries: []sessionhost.Hosted{{
 			Conv: sessionhost.ConvID(key), Runtime: runnerRuntimeCodex, HostImpl: sessionhost.ImplNodeRunner,
-			OutSeq: cursor, InSeq: runnerInputs.Written(sessionhost.ConvID(key)), Phase: sessionhost.PhaseRunning,
+			OutSeq: cursor, InSeq: nodeassistant.InputsWritten(sessionhost.ConvID(key)), Phase: sessionhost.PhaseRunning,
 			AdapterBlob: blob,
 		}},
 	})
@@ -468,10 +274,10 @@ func TestCodexVisitorLimitsSurviveHandover(t *testing.T) {
 	entry := loaded.Entries[0]
 
 	a.mu.Lock()
-	a.processes.Forget(p.id, "", a.processes.Session(p.id))
+	a.processes.Forget(p.ID(), "", a.processes.Session(p.ID()))
 	a.processes.Forget(key, "", a.processes.Session(key))
 	a.mu.Unlock()
-	liveAssistants.Delete(p)
+	p.Gone()
 
 	b := codexTestNode(t)
 	b.dir = dir
@@ -509,55 +315,25 @@ func TestCodexVisitorLimitsSurviveHandover(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		q.stop()
+		q.Stop()
 		select {
-		case <-q.exited:
+		case <-q.Exited():
 		case <-time.After(15 * time.Second):
 		}
 	})
 	// Trigger the three request kinds on B. Every one must be declined before
 	// the node creates a phone interaction.
-	if err := q.cx.call(ctx, "persona/test/visitor-asks", map[string]any{}, nil); err != nil {
+	if err := q.Codex().Call(ctx, "persona/test/visitor-asks", map[string]any{}, nil); err != nil {
 		t.Fatal(err)
 	}
 	waitWithin(t, 20*time.Second, "visitor chain finished", func() bool {
-		q.cx.mu.Lock()
-		defer q.cx.mu.Unlock()
-		return q.cx.endedTurnID == "turn-1"
+		_, _, ended := q.Codex().Turns()
+		return ended == "turn-1"
 	})
 	if asked := fhB.interactions(); len(asked) != 0 {
 		t.Fatalf("visitor requests reached the phone: %+v", asked)
 	}
-	// The fake asks command (ask-1), file change (ask-2) and permission
-	// escalation (ask-3) in order; each must be answered with a refusal.
-	answers := map[string]json.RawMessage{}
-	for _, w := range codexHandoverWires(wire) {
-		if w.Method == "" && len(w.Result) > 0 {
-			answers[string(w.ID)] = w.Result
-		}
-	}
-	for id, want := range map[string]string{
-		`"ask-1"`: `"decision":"decline"`,
-		`"ask-2"`: `"decision":"decline"`,
-	} {
-		result, ok := answers[id]
-		if !ok {
-			t.Fatalf("B did not answer %s", id)
-		}
-		if !bytes.Contains(result, []byte(want)) {
-			t.Fatalf("B answered %s with %s, want %s", id, result, want)
-		}
-	}
-	perm, ok := answers[`"ask-3"`]
-	if !ok {
-		t.Fatal("B did not answer ask-3")
-	}
-	var permReply struct {
-		Permissions map[string]any `json:"permissions"`
-	}
-	if err := json.Unmarshal(perm, &permReply); err != nil || permReply.Permissions == nil || len(permReply.Permissions) != 0 {
-		t.Fatalf("B answered the permission request with %s, want an empty grant", perm)
-	}
+	handovertest.CheckVisitorAnswers(t, wire)
 }
 
 func readFileOrEmpty(path string) string {

@@ -573,10 +573,10 @@ func (n *Node) readonlyCallGate(ctx context.Context, h *runtimeConn, id string, 
 	if enforce {
 		err = n.verifyRuntimeEnforcedReadonlyCall(h, roIDs, state, expectGen, expectCapGen)
 		if err == nil && mode != "" && !modelpool.ReadonlyModeAllowed(mode, h.enforcedReadonlyMode(state.Launcher), modesCall) {
-			err = runtimeModesUnsupported(ctx)
+			err = modelpool.ReadonlyModesRefused(ctx, updateDeps{n})
 		}
 	} else if modesCall && runtimeextras.DirectModesReadonlyPrecheckBlocked(n.usesGuestModesPolicy(h, id), boundDispatch, mode) {
-		err = runtimeModesUnsupported(ctx)
+		err = modelpool.ReadonlyModesRefused(ctx, updateDeps{n})
 	}
 	return roIDs, enforce, state, err
 }
@@ -907,7 +907,7 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 					rowPerm, savedMode = n.runtimePermissionMode(h, p.SessionID), n.agyRuntimeMode(p.SessionID)
 				}
 				wireText := n.attachOriginalImageNotes(p.Text, p.Images)
-				input, err := runtimeextras.RuntimeSendBase(wireText, p.Model, p.PermissionMode, p.Images, opts.ClientMsgID, syntheticSegment, h.agent() == agyAgent, caps.Model, enforcedMode, n.runtimeAssistant(p.SessionID), rowPerm, savedMode, func() error { return runtimeModesUnsupported(ctx) })
+				input, err := runtimeextras.RuntimeSendBase(wireText, p.Model, p.PermissionMode, p.Images, opts.ClientMsgID, syntheticSegment, h.agent() == agyAgent, caps.Model, enforcedMode, n.runtimeAssistant(p.SessionID), rowPerm, savedMode, func() error { return modelpool.ReadonlyModesRefused(ctx, updateDeps{n}) })
 				if err != nil {
 					return err
 				}
@@ -1299,7 +1299,8 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 			fallbackParams["permission_mode"] = proto.ModeBypass
 			out, err = call("session.modes", fallbackParams)
 			if err == nil {
-				resMode = proto.ModeBypass
+				resMode, resModel, resEffort = runtimeextras.DecodeRuntimeModesResponse(out, err)
+				resMode = cmp.Or(resMode, proto.ModeBypass)
 			}
 		}
 		if err == nil && useGuestPolicy && resMode != "" && resMode != proto.ModeDefault {
@@ -1326,7 +1327,7 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 				effectiveMode = ""
 			}
 			if refuseRO {
-				return nil, runtimeModesUnsupported(ctx), true
+				return nil, modelpool.ReadonlyModesRefused(ctx, updateDeps{n}), true
 			}
 		}
 		if err == nil && (h.agent() == agyAgent || h.agent() == cursorAgent) && p.PermissionMode != "" {
@@ -1345,11 +1346,8 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 				})
 			}
 		}
-		if err == nil && h.agent() == cursorAgent && (p.Model != "" || p.Effort != "") && n.state != nil {
-			effModel, effEffort := strings.TrimSpace(resModel), strings.TrimSpace(resEffort)
-			if effModel != "" || effEffort != "" {
-				n.state.recordCursorModelEffort(p.SessionID, effModel, effEffort)
-			}
+		if err == nil && (p.Model != "" || p.Effort != "") && n.state != nil {
+			n.state.recordRuntimeModelEffort(p.SessionID, h.agent(), sendModel, sendEffort, resModel, resEffort)
 		}
 		if err != nil {
 			return nil, err, true
@@ -1523,7 +1521,7 @@ func unexpectedRuntimeSendErr(err error) bool { return runtimeextras.UnexpectedR
 
 func (n *Node) logRuntimeSendErr(h *runtimeConn, method, sessionID string, err error) {
 	if h != nil {
-		runtimeextras.LogRuntimeSendErr(n.logf, h.id(), method, sessionID, err, redactSecrets)
+		runtimeextras.LogRuntimeSendErr(n.logf, h.id(), method, sessionID, err, nodekit.RedactSecrets)
 	}
 }
 

@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/reviews"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
+	"github.com/nwverse/persona/server/internal/assistant/settings/modulevalues"
 	"github.com/nwverse/persona/server/internal/assistant/toolscope"
 	"github.com/nwverse/persona/server/internal/assistant/webpublishadapt"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -76,6 +77,7 @@ func (s *Service) loadModules(mods []modapi.Module, off []string) {
 				ext.SyncModules(s.moduleRuntime.Current().Switch())
 			}
 			if toolsChanged {
+				s.phoneKept.Invalidate()
 				s.mcpChanges.Notify()
 			}
 			if !slices.Equal(before.Kernel().Modules(), s.moduleRuntime.Current().Kernel().Modules()) {
@@ -140,40 +142,16 @@ func (s *Service) moduleFeatures() []string {
 }
 
 func (s *Service) moduleTools(ctx context.Context) []proto.Tool {
-	out := toolscope.ModuleTools(ctx, s.moduleKernel(ctx), false)
+	out := toolscope.ModuleTools(ctx, s.moduleKernel(ctx))
 	return append(out, s.origins.publishing.Tools(ctx)...)
 }
 
 func (s *Service) runModuleTool(ctx context.Context, machine, self, name string, args json.RawMessage) (string, error, bool) {
-	return toolscope.RunModuleTool(ctx, s.moduleKernel(ctx), s.origins.publishing, false, machine, self, name, args, s.reactions().Tool)
+	return toolscope.RunModuleTool(ctx, s.moduleKernel(ctx), s.origins.publishing, machine, self, name, args, s.reactions().Tool)
 }
-
-type moduleValue = settings.ModuleValue
 
 func (host settingsHost) BriefingSetting(ctx context.Context) (modapi.Setting, bool) {
 	return briefingadapt.Setting(briefPromptPort{}), host.s.backgroundComponents.briefing.Enabled(ctx)
-}
-
-// moduleField locates the stored value shared by reads and writes, including while its module is off.
-func moduleField(v *Settings, key string) *moduleValue {
-	switch key {
-	case settings.BriefingWaitsKey:
-		return &v.BriefingWaits
-	case modapi.OwnerWordsProgressAwayKey:
-		return &v.ProgressAway
-	case modapi.OwnerWordsTriageEnabledKey:
-		return &v.OwnerWordsTriageEnabled
-	case modapi.OwnerWordsTriageEveryKey:
-		return &v.OwnerWordsTriageEvery
-	}
-	return nil
-}
-
-func moduleStored(v Settings, key string) json.RawMessage {
-	if field := moduleField(&v, key); field != nil {
-		return json.RawMessage(*field)
-	}
-	return nil
 }
 
 func (host settingsHost) ReversibleSettingsEnabled(ctx context.Context) bool {
@@ -181,12 +159,12 @@ func (host settingsHost) ReversibleSettingsEnabled(ctx context.Context) bool {
 }
 
 func (host settingsHost) ReadModuleValue(ctx context.Context, key string) json.RawMessage {
-	return moduleStored(host.s.settings(ctx), key)
+	return host.s.settings(ctx).Modules.Of(key)
 }
 
-func (host settingsHost) UpdateModuleValue(ctx context.Context, key string, assign func(*moduleValue) error) error {
+func (host settingsHost) UpdateModuleValue(ctx context.Context, key string, assign func(*modulevalues.Value) error) error {
 	_, err := host.s.updateSettings(ctx, func(profile *Settings) error {
-		return assign(moduleField(profile, key))
+		return profile.Modules.Edit(key, assign)
 	})
 	if err == nil {
 		host.s.settingsChanged(ctx)
@@ -196,15 +174,13 @@ func (host settingsHost) UpdateModuleValue(ctx context.Context, key string, assi
 
 func (host settingsHost) SettingsChanged(ctx context.Context) { host.s.settingsChanged(ctx) }
 
-func unavailableModuleSetting(key string) error { return settings.UnavailableModuleSetting(key) }
-
 // briefingWaits are the wait rules of the routine facts' module for the settings v; false when no module gives the
 // routine facts (no verified provider is enabled).
 func (s *Service) briefingWaits(ctx context.Context, v Settings) (briefingadapt.WaitRules, bool) {
 	if !s.backgroundComponents.briefing.Enabled(ctx) {
 		return nil, false
 	}
-	return briefingadapt.WaitsOf(moduleStored(v, briefingadapt.SettingKey)), true
+	return briefingadapt.WaitsOf(v.Modules.Of(briefingadapt.SettingKey)), true
 }
 
 // briefingOn says whether the program supplies routine facts: without one a routine with facts on opens with none, and

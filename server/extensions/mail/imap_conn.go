@@ -104,6 +104,9 @@ func (s *IMAP) GetConn(ctx context.Context, a *MailAccount) (*imapclient.Client,
 }
 
 func (s *IMAP) getConnGrant(ctx context.Context, a *MailAccount) (*imapclient.Client, *Grant, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
 	g, err := s.host.Grant(a)
 	if err != nil {
 		return nil, g, err
@@ -148,6 +151,9 @@ func (s *IMAP) getConnGrant(ctx context.Context, a *MailAccount) (*imapclient.Cl
 		if err := g.Check(); err != nil {
 			return nil, g, err
 		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, g, err
 	}
 	type result struct {
 		c   *imapclient.Client
@@ -328,7 +334,7 @@ func (s *IMAP) withConnTimeoutRetry(ctx context.Context, a *MailAccount, op stri
 				// and deterministic UIDVALIDITY conflicts also must not retry or mask the error as UnreachableError.
 				var fallback *reconnectForFallback
 				isFallback := errors.As(err, &fallback)
-				if errors.Is(err, ErrUIDValidityChanged) || errors.Is(err, ErrUnexpectedFetchResponse) {
+				if errors.Is(err, ErrUIDValidityChanged) || errors.Is(err, ErrUnexpectedFetchResponse) || errors.Is(err, ErrMissingFetchUID) {
 					if ConnEnded(c, err) {
 						why = s.Discard(a.ID.String(), c)
 					}
@@ -466,7 +472,10 @@ func IsConnError(err error) bool {
 		// A tagged NO/BAD is a protocol answer, not a broken connection.
 		return false
 	}
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrRetired) {
+		return false
+	}
+	if LoginRefused(err) || IsUserError(err) {
 		return false
 	}
 	return true

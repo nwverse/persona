@@ -93,7 +93,7 @@ func (s *Service) projectTodoReads(ctx context.Context, list []listedTodo, now t
 	if err := s.populateTodoStartWaits(ctx, list, states, now, bounded, queueIDs); err != nil {
 		return todoProjection{err: err}
 	}
-	facts, err := s.todoFactsOf(ctx, list, zoneOf(cfg.Timezone), now)
+	facts, err := s.todoFactsOf(ctx, list, cfg.Zone.Location(), now)
 	if err != nil {
 		return todoProjection{err: err}
 	}
@@ -120,6 +120,7 @@ func (s *Service) projectTodoReads(ctx context.Context, list []listedTodo, now t
 		applyTodoProjectionSettings(f, cfg)
 		if canonical, ok := states[f.ID]; ok {
 			f.Canonical = &canonical
+			f.StateRevision = max(f.StateRevision, canonical.StateRevision)
 			if target, ok := targets[projection.WaitTodoTarget(canonical)]; ok {
 				f.CanonicalWaitTodo = &target
 			}
@@ -144,7 +145,7 @@ func (s *Service) projectTodoReads(ctx context.Context, list []listedTodo, now t
 		work := row.classifyTask(bf.HasCriteria() || len(reposByTodo[row.ID]) > 0)
 		p.tasks[i].listed = assistantwire.ListedTaskRow(row.hasChildren, work, checklist, row.isConcern(), isAskTodo(row.ID), assistantwire.OwnerRowsEnabled(ctx))
 		p.tasks[i].own = row.isConcern() || isAskTodo(row.ID)
-		f.RequiresDeployment = taskapp.EffectiveDeliveryGate(deliveryGateOf(cfg), mode) == deliveryGateLive
+		f.RequiresDeployment = taskapp.EffectiveDeliveryGate(cfg.Delivery.Gate(), mode) == deliveryGateLive
 	}
 	manager, lang := s.taskManagerID(), string(i18n.From(ctx).Or(s.lang(ctx)))
 	visitTask := func(i int, view assistantwire.TodoSummary, wait *assistantwire.TodoWait, _ string, blocker assistantwire.TodoBlockerID) {
@@ -261,7 +262,7 @@ func (s *Service) populateTodoReadiness(ctx context.Context, list []listedTodo, 
 		for i := range list {
 			row := &list[i]
 			row.ActiveBlockers, row.readinessWaits, row.Prerequisites = []assistantwire.TodoActiveBlocker{}, nil, nil
-			row.blockerReadFailed = false
+			row.planningAfter, row.blockerReadFailed = row.After, false
 			if row.DoneAt != nil && row.StartError == "" {
 				continue
 			}
@@ -291,10 +292,9 @@ func (s *Service) populateTodoReadiness(ctx context.Context, list []listedTodo, 
 			s.resolveBlockerTodos(ctx, targets)
 			return targets
 		}
-		active := make(map[string][]db.TodoBlockerRow)
-		for _, edge := range edges {
-			if edge.State == db.TodoBlockerStateActive {
-				active[edge.TodoID] = append(active[edge.TodoID], edge)
+		active, after := taskapp.IndexPrerequisites(edges)
+		for _, blockers := range active {
+			for _, edge := range blockers {
 				if id := taskview.BlockerTodoID(edge.Kind, edge.TargetRef); id != "" {
 					targets[id] = projection.BlockerTodo{}
 				}
@@ -313,6 +313,7 @@ func (s *Service) populateTodoReadiness(ctx context.Context, list []listedTodo, 
 		for i := range list {
 			row := &list[i]
 			if row.DoneAt == nil || row.StartError != "" {
+				row.planningAfter = after[row.ID]
 				applyTodoReadiness(row, todoReadiness{active: active[row.ID]}, targets, true)
 				if len(prereqIDs) > i {
 					row.Prerequisites = s.projectTodoPrerequisites(ctx, row.Todo, prereqIDs[i], targets, edgeStates[row.ID], row.PrerequisiteBlockers, nil, "")
@@ -343,7 +344,7 @@ func (s *Service) populateTodoReadiness(ctx context.Context, list []listedTodo, 
 	for i := range list {
 		row := &list[i]
 		row.ActiveBlockers, row.readinessWaits, row.Prerequisites = nil, nil, nil
-		row.blockerReadFailed = false
+		row.planningAfter, row.blockerReadFailed = row.After, false
 		if row.DoneAt != nil && row.StartError == "" {
 			continue
 		}
@@ -728,11 +729,15 @@ func (s *Service) todoFactsWithRuns(ctx context.Context, list []listedTodo, loc 
 	facts := make([]projection.Facts, len(list))
 	guardCtx, received := s.closeGuardInputs(ctx, list)
 	inFlight := todolist.ObserveInFlight(ctx, list, func(r listedTodo) (string, bool) { return r.ID, r.DoneAt == nil && !r.Cancelled() }, s.taskStartInFlight)
+	dismissed := todolist.LookupDismissedAgents(list, func(r listedTodo) string { return r.ID }, func(r listedTodo) bool { return r.hasDismissedAgents }, func(r listedTodo) bool { return r.DoneAt == nil && len(r.Agents) == 0 }, func(id string) bool {
+		t, ok := s.todos.resident(id)
+		return ok && slices.ContainsFunc(t.Agents, func(a TodoAgent) bool { return a.DismissedAt != nil })
+	})
 	for i := range list {
 		t := &list[i]
 		linked := hasParkInteractionLink(t.Supervision)
 		facts[i] = projectionFacts(*t, runs.sessions, loc)
-		facts[i].StartInFlight = inFlight[t.ID]
+		facts[i].StartInFlight, facts[i].HasDismissedAgents = inFlight[t.ID], dismissed[i]
 		s.markCloseBlockers(guardCtx, &facts[i], t.Todo, received)
 		if t.DoneAt != nil && t.StartError == "" {
 			continue
@@ -930,7 +935,7 @@ func projectionFacts(t listedTodo, sessions map[[2]string]proto.Session, loc *ti
 	linked := hasParkInteractionLink(t.Supervision)
 	f := projection.Facts{ID: t.ID, Title: t.Title, DoneAt: t.DoneAt, CreatedAt: t.CreatedAt, UpdatedAt: t.UpdatedAt,
 		Origin: t.Origin, DirectionID: t.DirectionID, EffectiveDirectionID: t.EffectiveDirectionID, EffectiveDirectionName: t.EffectiveDirectionName, PlanID: t.PlanID, StartError: t.StartError, DoneBy: t.DoneBy, ReopenedAt: t.ReopenedAt,
-		CancelledAt: t.CancelledAt, CancelledReason: t.CancelledReason, DirectCancel: t.directCancel, Quiet: t.Quiet, PRURL: t.PRURL, WaitingKind: t.WaitingKind,
+		CancelledAt: t.CancelledAt, CancelledReason: t.CancelledReason, DirectCancel: t.directCancel, HasDismissedAgents: t.hasDismissedAgents, Quiet: t.Quiet, PRURL: t.PRURL, WaitingKind: t.WaitingKind,
 		Phase: t.Phase, WaitState: t.WaitState, RuntimeAt: t.runtimeAt, ObservedDeploymentWait: t.observedDeploymentWait(),
 		DueAt: t.DueAt, DueDate: t.DueDate, Priority: t.Priority, OwnerRequested: t.OwnerRequested, OwnerPriorityOverride: t.OwnerPriorityOverride, Project: t.Project, Kind: t.Kind, SeenAt: t.SeenAt,
 		PartOf: t.PartOf, After: slices.Clone(t.After), InboxItem: t.InboxItem, SplitFrom: t.SplitFrom, MergedInto: t.MergedInto, ExternalRun: cloneExternalRun(t.ExternalRun), StateRevision: t.StateRevision, Loc: loc, WaitingOn: t.WaitingOn, LifecycleState: t.LifecycleState, Freshness: t.Freshness, ExpiresAt: t.ExpiresAt, AskTodo: isAskTodo(t.ID)}

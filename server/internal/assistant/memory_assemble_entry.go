@@ -5,6 +5,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/infotag"
 	"github.com/nwverse/persona/server/internal/assistant/memoryapp"
+	"github.com/nwverse/persona/server/internal/assistant/memrecall"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -79,6 +80,7 @@ type memoryExtensionEntry = memoryapp.Entry
 // memoryExtensionBatch joins validated rows with per-source cache diagnostics.
 type memoryExtensionBatch struct {
 	Entries          []memoryapp.Entry
+	Trusted          *memoryapp.RecallTodoIndex
 	Tagged           bool
 	Names            []string
 	StandingBytes    int
@@ -87,7 +89,7 @@ type memoryExtensionBatch struct {
 }
 
 func extensionBatch(m memoryapp.Merged) memoryExtensionBatch {
-	return memoryExtensionBatch{Entries: m.Entries(), Tagged: m.Tagged(), Names: m.Names(), StandingBytes: m.Budget(), Drops: m.Drops(), SourceGeneration: m.Generation()}
+	return memoryExtensionBatch{Entries: m.Entries(), Trusted: m.RecallTodoIndex(), Tagged: m.Tagged(), Names: m.Names(), StandingBytes: m.Budget(), Drops: m.Drops(), SourceGeneration: m.Generation()}
 }
 
 // standingBudget applies the pure memoryapp budget rule with this manager's choices (#15312).
@@ -108,6 +110,7 @@ func (s *Service) memoryExtensionEntries(ctx context.Context, personal bool) mem
 	}
 	b, err := s.memoryExtension.MemoryExtensionEntries(ctx, personal)
 	if err != nil {
+		memrecall.RecordStandingReadFailure(ctx)
 		s.logf("memory: extension entries: %v", err)
 		return memoryExtensionBatch{}
 	}

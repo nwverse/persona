@@ -99,13 +99,16 @@ func (f feishuSink) progress(ctx context.Context, r *channel.Run, took time.Dura
 	case f.cotProgressNow(ctx, r):
 		return
 	}
-	c := progressCard(s.botLang(ctx), r.Label, took, steps, live, v)
-	if v.Waiting == "checking" {
-		c.AppendToLinks(s.openButton(ctx, r.MachineID, r.SessionID))
-	}
 	prog := s.live(r.ID)
 	if prog == nil {
 		prog = &runLive{} // a run not followed any more: nothing to remember
+	}
+	if prog.progressNonCard {
+		return
+	}
+	c := progressCard(s.botLang(ctx), r.Label, took, steps, live, v)
+	if v.Waiting == "checking" {
+		c.AppendToLinks(s.openButton(ctx, r.MachineID, r.SessionID))
 	}
 	sum := sha256.Sum256([]byte(c.JSON()))
 	if card := s.runExt(r, "card"); card != "" {
@@ -124,6 +127,7 @@ func (f feishuSink) progress(ctx context.Context, r *channel.Run, took time.Dura
 		if f.kitProgress(ctx, r, prog, c) { // a card entity: written into, its words streamed (stream.go)
 			if !now.Before(prog.quietUntil) {
 				prog.sentCard = sum
+				prog.notCardReplacements = 0
 			}
 			return
 		}
@@ -133,13 +137,25 @@ func (f feishuSink) progress(ctx context.Context, r *channel.Run, took time.Dura
 		err := s.botUpdateCard(ctx, card, c)
 		switch {
 		case err == nil:
-			prog.sentCard, prog.backoff = sum, 0
+			prog.sentCard, prog.backoff, prog.notCardReplacements = sum, 0, 0
 		case botcard.RateLimited(err):
 			prog.backoff = min(max(2*prog.backoff, cardBackoffFirst), cardBackoffMost)
 			prog.quietUntil = now.Add(prog.backoff)
 			s.logf("bots: progress update: %v; quiet for %s", err, prog.backoff)
-		case botcard.MessageGone(err) || botcard.NotCard(err) || botcodec.CardUpdateUneditableCode(kitErrCode(err)):
-			// Withdrawn, deleted, non-card fallback, or past its edit window: the next tick posts a new card,
+		case botcard.NotCard(err):
+			// Non-card fallback (e.g. a downgraded rich-text/plain-text message): clear r.Ext["card"] so
+			// answer() replies cleanly, allow at most one replacement attempt in case of a one-off downgrade,
+			// then suppress further progress cards for the remainder of the turn.
+			s.forgetProgressCard(r, prog)
+			if prog.notCardReplacements < 1 {
+				prog.notCardReplacements++
+				s.logf("bots: progress card is not a card: %v; allowing one replacement", err)
+			} else {
+				prog.progressNonCard = true
+				s.logf("bots: progress card repeatedly not a card: %v; suppressing progress cards for this turn", err)
+			}
+		case botcard.MessageGone(err) || botcodec.CardUpdateUneditableCode(kitErrCode(err)):
+			// Withdrawn, deleted, or past its edit window: the next tick posts a new card,
 			// and the answer does not go into this one.
 			s.forgetProgressCard(r, prog)
 			s.logf("bots: progress card gone: %v", err)
@@ -268,11 +284,16 @@ func (f feishuSink) answer(ctx context.Context, r *channel.Run, answer, note str
 	scope := s.cotScope(r)
 	read := readRun(r.Ext)
 	images := botcard.FeishuDiagramImageUploaderForOwnerDM(s.h.Call, r.Ext, read)
+	var answerImgs botcard.AnswerImageResolver
+	if !read {
+		allowLocal := r.Ext["chat"] == "" && r.Ext["thread"] == "" && r.TargetKind != targetAgent
+		answerImgs = s.answerImageResolver(r.MachineID, allowLocal)
+	}
 	card := r.Ext["card"]
 	fin := &cotFinal{end: end}
 	worked := f.cotWorked(ctx, r, scope)
 	if worked && end == channel.EndDone && !quiet && !read && card == "" && f.cotUnified(ctx, scope) {
-		if plain := answerCards(ctx, l, s.linkNamer(ctx), answer, false, nil, foot, botcard.PVactScopeFor(s.h.PVactKey(ctx), botTargetOf(r), r.Ext, read), images); len(plain) == 1 && plain[0].fallback != "" {
+		if plain := answerCardsWithImages(ctx, l, s.linkNamer(ctx), answer, false, nil, foot, botcard.PVactScopeFor(s.h.PVactKey(ctx), botTargetOf(r), r.Ext, read), images, answerImgs); len(plain) == 1 && plain[0].fallback != "" && !plain[0].card.HasImages() {
 			fin.answer = plain[0].fallback // answerCards already appends the foot tail; do not add foot twice in unified mode
 		}
 	}
@@ -324,10 +345,10 @@ func (f feishuSink) answer(ctx context.Context, r *channel.Run, answer, note str
 	if newCard {
 		answerSteps = nil // they go into the folded progress card
 	}
-	cards := answerCards(ctx, l, s.linkNamer(ctx), answer, quiet, answerSteps, foot, botcard.PVactScopeFor(s.h.PVactKey(ctx), botTargetOf(r), r.Ext, read), images)
+	cards := answerCardsWithImages(ctx, l, s.linkNamer(ctx), answer, quiet, answerSteps, foot, botcard.PVactScopeFor(s.h.PVactKey(ctx), botTargetOf(r), r.Ext, read), images, answerImgs)
 	var fallbackCards []botAnswerCard
 	if worker != nil && native && !read {
-		fallbackCards = answerCards(ctx, l, s.linkNamer(ctx), answer, quiet, all, foot, botcard.PVactScopeFor(s.h.PVactKey(ctx), botTargetOf(r), r.Ext, read), images)
+		fallbackCards = answerCardsWithImages(ctx, l, s.linkNamer(ctx), answer, quiet, all, foot, botcard.PVactScopeFor(s.h.PVactKey(ctx), botTargetOf(r), r.Ext, read), images, answerImgs)
 	}
 	if quiet {
 		c := botcard.NewCard("", "", foot)

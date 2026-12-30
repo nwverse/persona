@@ -439,7 +439,7 @@ func retryUnsettledStart(ctx context.Context, s *Service, todo Todo, p *TaskPlan
 
 // remedyStep writes a start_remedy item into conversation's feed for todo.
 func (s *Service) remedyStep(ctx context.Context, conversation, todo string, b startRemedyBody) {
-	if _, err := s.appendFeed(ctx, conversation, feedStartRemedy, todo, b); err != nil {
+	if _, err := s.appendFeedAt(ctx, conversation, feedStartRemedy, todo, b, time.Now()); err != nil {
 		s.logf("task %s: remedy step: %v", todo, err)
 	}
 }
@@ -491,8 +491,8 @@ func (s *Service) giveUpStart(ctx context.Context, id, by string, told bool) str
 	s.tasks.receipted[id] = time.Now()
 	s.tasks.mu.Unlock()
 	s.remedyStep(ctx, p.Conversation, id, startRemedyBody{Action: "gave_up", By: by, Attempt: pt.Start.Attempt, Reason: reason})
-	_, _ = s.appendFeed(ctx, p.Conversation, feedReceipt, id, receiptBody{Title: pt.Title, State: "failed",
-		Summary: i18n.T(s.lang(ctx), "assistant-tasks.failed_start", i18n.Args{"reason": reason})})
+	_, _ = s.appendFeedAt(ctx, p.Conversation, feedReceipt, id, receiptBody{Title: pt.Title, State: "failed",
+		Summary: i18n.T(s.lang(ctx), "assistant-tasks.failed_start", i18n.Args{"reason": reason})}, time.Now())
 	if t, ok := s.todoNow(id); ok {
 		todo = t
 	}
@@ -571,16 +571,15 @@ func (s *Service) remedyGoesTo(to string, list []superviseSignal) {
 // Only a matching turn can finish a remedy. A reviewer without terminal access leaves it for the owner.
 func (s *Service) remedyTurnEnded(ctx context.Context, id string) supervisionEnd {
 	end := s.endSupervisionTurn(ctx, id, time.Now(), false)
-	if s.endedSupervisionMatches(ctx, id, end) {
-		s.remedyFinishedStarts(ctx, end)
-	} else {
+	if end.hold.receipt == nil && !s.endedSupervisionMatches(ctx, id, end) {
 		end.hold = supervisionHold{}
 	}
+	end.resolved(func(done supervisionEnd) { s.remedyFinishedStarts(ctx, done) })
 	return end
 }
 
 func (s *Service) remedyFinishedStarts(ctx context.Context, end supervisionEnd) {
-	if end.hold.At.IsZero() {
+	if end.interrupted || end.hold.At.IsZero() {
 		return
 	}
 	b := &s.supervise

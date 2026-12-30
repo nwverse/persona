@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"fmt"
-	"github.com/nwverse/persona/server/internal/assistantskills"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -79,10 +78,6 @@ func sendKeys(pane string, keys ...string) string {
 	return call("pane.send_keys", map[string]any{"pane_id": pane, "keys": keys})
 }
 
-func paneGet(pane string) string { return call("pane.get", map[string]any{"pane_id": pane}) }
-
-func agentGet(pane string) string { return call("agent.get", map[string]any{"target": pane}) }
-
 func readANSI(pane string) string {
 	return call("pane.read", map[string]any{"pane_id": pane, "source": "visible", "lines": 60, "format": "ansi", "strip_ansi": false})
 }
@@ -92,7 +87,7 @@ func readVisible(pane string) string {
 }
 
 func pluginToolsRule(dir string) string {
-	return ownToolsRule + ",Bash(sh " + filepath.Join(assistantskills.PluginPath(filepath.Join(dir, "agent-plugin")), "skills", "persona-office", "scripts", "office.sh") + " *)"
+	return ownToolsRule
 }
 
 const startID = "0e000000-0000-4000-8000-0000000000aa"

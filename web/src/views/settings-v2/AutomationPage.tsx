@@ -136,6 +136,7 @@ interface AutomationProfile extends AgentAutoNamingState, AutoCompactProfile, To
   stale_todo_after_minutes?: number;
   stale_todo_brief_after_minutes?: number;
   stale_todo_owner_after_minutes?: number;
+  direction_decisions_wait?: boolean;
   delivery_gate?: string;
   github_auth_status?: GitHubAuthStatus;
   orchestration_policy?: string;
@@ -684,6 +685,7 @@ function AutomationPageInner({
       || typeof info.supervision_triage === "boolean"
       || supportsSupervisionDigest(info)
       || typeof info.stale_todo_enabled === "boolean"
+      || typeof info.direction_decisions_wait === "boolean"
       || typeof info.delivery_gate === "string"
       || typeof info.orchestration_policy === "string"
       || hasPromptSlim(info)
@@ -1441,6 +1443,27 @@ function AutomationPageInner({
               </Row>
             );
           })}
+          {typeof info.direction_decisions_wait === "boolean" && (
+            <Row
+              anchor="direction-decisions-wait"
+              label={t("settings-assistantsettings.direction_decisions_wait")}
+              hint={t("settings-assistantsettings.direction_decisions_wait_hint")}
+              wrapHint
+              stackOnNarrow
+            >
+              <Switch
+                on={info.direction_decisions_wait}
+                disabled={readOnly || busyField === "direction_decisions_wait"}
+                onChange={(on) => void patchConfirmed(
+                  "direction_decisions_wait",
+                  { direction_decisions_wait: on },
+                  (r) => r.direction_decisions_wait === on,
+                  "settings-assistantsettings.supervision_triage_unconfirmed",
+                )}
+                label={t("settings-assistantsettings.direction_decisions_wait")}
+              />
+            </Row>
+          )}
           {typeof info.delivery_gate === "string" && (
             <>
               <Row
@@ -1978,38 +2001,6 @@ function SessionCompactionGroup({
           disabled={!canEditNumber("idle_auto_compact_tokens") || localSaving}
           muted={!toggleOn("idle_auto_compact")}
           onChange={(v) => edit({ idle_auto_compact_tokens: v })}
-        />
-        <Row
-          anchor="agy-idle-auto-compact"
-          label={t("settings-autocompact.agy_enabled")}
-          hint={t("settings-autocompact.agy_hint")}
-          wrapHint
-          wrapLabel
-        >
-          <Switch
-            on={toggleOn("agy_idle_auto_compact")}
-            onChange={(on) => edit({ agy_idle_auto_compact: on })}
-            label={t("settings-autocompact.agy_enabled")}
-            disabled={effectiveReadOnly || !hasToggle("agy_idle_auto_compact") || localSaving}
-          />
-        </Row>
-        <CompactNumberRow
-          field="agy_idle_auto_compact_minutes"
-          label={t("settings-autocompact.idle_minutes")}
-          value={displayedNumber("agy_idle_auto_compact_minutes")}
-          invalid={invalid.has("agy_idle_auto_compact_minutes")}
-          disabled={!canEditNumber("agy_idle_auto_compact_minutes") || localSaving}
-          muted={!toggleOn("agy_idle_auto_compact")}
-          onChange={(v) => edit({ agy_idle_auto_compact_minutes: v })}
-        />
-        <CompactNumberRow
-          field="agy_idle_auto_compact_tokens"
-          label={t("settings-autocompact.context_tokens")}
-          value={displayedNumber("agy_idle_auto_compact_tokens")}
-          invalid={invalid.has("agy_idle_auto_compact_tokens")}
-          disabled={!canEditNumber("agy_idle_auto_compact_tokens") || localSaving}
-          muted={!toggleOn("agy_idle_auto_compact")}
-          onChange={(v) => edit({ agy_idle_auto_compact_tokens: v })}
         />
         <CompactNumberRow
           anchor="idle-release"

@@ -128,18 +128,20 @@ type directionTreeBook struct {
 }
 
 type directionTreeResult struct {
-	gen       uint64
-	body      []byte
-	legacy    []byte
-	digest    [sha256.Size]byte
-	until     time.Time
-	computers map[string]directionComputer
-	projects  []string
-	names     map[string]string
-	namesOK   bool
-	partial   bool
-	sessions  map[string][]directionSession
-	machines  map[string]bool
+	gen        uint64
+	body       []byte
+	legacy     []byte
+	etag       string
+	legacyETag string
+	digest     [sha256.Size]byte
+	until      time.Time
+	computers  map[string]directionComputer
+	projects   []string
+	names      map[string]string
+	namesOK    bool
+	partial    bool
+	sessions   map[string][]directionSession
+	machines   map[string]bool
 }
 
 // directionTreeRoutes: GET /api/v1/assistant/directions/tree is the tree as it is now.
@@ -187,12 +189,11 @@ func (s *Service) directionTreeRoutes() {
 			apierr.Write(w, status, err)
 			return
 		}
-		w.Header().Set("Content-Type", "application/json; charset=utf-8")
-		body := result.legacy
+		body, tag := result.legacy, result.legacyETag
 		if r.URL.Query().Get("conversation_homes") == "1" {
-			body = result.body
+			body, tag = result.body, result.etag
 		}
-		_, _ = w.Write(body)
+		sidebar.WriteDirectionTree(w, r, body, tag)
 	})
 }
 
@@ -453,6 +454,11 @@ func (s *Service) buildDirectionTreeResult(ctx context.Context, now time.Time, g
 	}
 	result.gen, result.digest, result.body, result.legacy = gen, digest, body, legacy
 	result.sessions, result.machines, result.partial = sessions, machines, result.partial || !complete
+	if !result.partial {
+		inst := s.revision.Instance()
+		result.etag = sidebar.DirectionTreeETag(inst, gen, digest, true)
+		result.legacyETag = sidebar.DirectionTreeETag(inst, gen, digest, false)
+	}
 	return &result
 }
 
@@ -806,7 +812,7 @@ func (s *Service) directionTreeParts(ctx context.Context, now time.Time) (*treeB
 	lists, reached := s.agentSessionLists(ctx, undone)
 	cards := s.todoRunCards(wantCards)
 	heldOnly := s.heldOnlySessions()
-	loc := zoneOf(cfg.Timezone)
+	loc := cfg.Zone.Location()
 	tb, pipelineErr := newTreeBuild(ctx, s, cfg.Main, leads, all, lists, cards, heldOnly, reached, now, loc, cfg, states)
 	if pipelineErr != nil {
 		s.logf("direction tree role pipelines: %v", pipelineErr)
@@ -1058,6 +1064,7 @@ func newTreeBuild(ctx context.Context, s *Service, main string, leads []string, 
 	facts := make([]projection.Facts, len(all))
 	for i := range all {
 		f := projectionFacts(all[i], tb.sessions, loc)
+		f.StartInFlight = all[i].DoneAt == nil && !all[i].Cancelled() && s.taskStartInFlight(all[i].ID)
 		applyTodoProjectionSettings(&f, cfg)
 		if canonical, ok := states[f.ID]; ok {
 			f.Canonical = &canonical

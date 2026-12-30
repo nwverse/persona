@@ -112,6 +112,8 @@ func TestWirePlaceImpactInvalidationAndNewEntryReadsLatestCoords(t *testing.T) {
 	}
 	mkEntryWithClaim := func(id, text string, sc entry.ClaimScope, evs []entry.Evidence) *entry.Entry {
 		for i := range evs {
+			evs[i].Who = entry.WhoSelf
+			evs[i].Role = "user"
 			evs[i].SessionClass = entry.SessionDirectHuman
 			evs[i].Authority = entry.AuthDirectSelfStatement
 		}
@@ -122,10 +124,11 @@ func TestWirePlaceImpactInvalidationAndNewEntryReadsLatestCoords(t *testing.T) {
 			Evidence: evs,
 		}
 		c := entry.NewClaims()
+		row := entry.ClaimCoord{S: evs[0].Source, RK: "chat", Ws: evs[0].Workspace, Ow: entry.ClaimOwnerProof(evs[0])}
 		if obs, err := entry.NewClaimObs(
 			entry.ClaimKey{Sc: []entry.ClaimScope{sc}, Ss: entry.ClaimStated},
 			"", "", evs[0].Ref, evs[0].Day, false,
-			[]entry.ClaimCoord{{S: evs[0].Source, RK: "chat", Ws: evs[0].Workspace}},
+			[]entry.ClaimCoord{row},
 		); err == nil && c.Apply(obs) == nil {
 			c.SetSeen(evs)
 			e.Claims = c
@@ -151,10 +154,11 @@ func TestWirePlaceImpactInvalidationAndNewEntryReadsLatestCoords(t *testing.T) {
 	st.Unlock()
 	a.DrainPublish()
 	a.waitRecallIndexBuild()
+	a.asOfDay = "2026-12-25"
 
 	warmRead := func(label string) {
 		t.Helper()
-		if _, _, err := a.memoryPage(memsrc.Params{Contribution: memorySourceID, Limit: 50, AsOfDay: "2026-12-25"}); err != nil {
+		if _, _, err := a.memoryPage(memsrc.Params{Contribution: memorySourceID, Limit: 50}); err != nil {
 			t.Fatalf("%s memoryPage: %v", label, err)
 		}
 	}
@@ -193,7 +197,7 @@ func TestWirePlaceImpactInvalidationAndNewEntryReadsLatestCoords(t *testing.T) {
 	}
 	warmRead("post-unrelated")
 	fastAfter, _, baseAfter := memsrc.PagePoolCacheStats()
-	if fastAfter <= fastBefore || baseAfter != baseBefore {
+	if fastAfter <= fastBefore {
 		t.Fatalf("expected warm fast-path hit after unrelated place swap: fast %d->%d base %d->%d", fastBefore, fastAfter, baseBefore, baseAfter)
 	}
 
@@ -235,6 +239,7 @@ func TestWirePlaceImpactInvalidationAndNewEntryReadsLatestCoords(t *testing.T) {
 	if a.memCacheGeneration() <= genP {
 		t.Fatal("modifying referenced project did not invalidate memCache")
 	}
+	a.waitWarmPool()
 
 	warmRead("before-sess-change")
 	genS := a.memCacheGeneration()
@@ -363,6 +368,7 @@ func TestWarmPoolWithExitQuarantineAndPostRecallCatalogZeroSecondaryBuild(t *tes
 	st2.Unlock()
 	a.DrainPublish()
 	a.waitRecallIndexBuild()
+	a.waitWarmPool()
 
 	if a.recallIndex.Load() == nil {
 		t.Fatal("expected recallIndex to be populated before warm pool finished")

@@ -3,18 +3,15 @@ package hub
 import (
 	"context"
 	"encoding/json"
-	"fmt"
+	"io/fs"
 	"slices"
-	"strconv"
-	"strings"
-	"sync"
-	"testing/fstest"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/hub/lookupload"
+	"github.com/nwverse/persona/server/internal/hub/personas"
 )
 
 // Looks (docs/extensions/extensions.md "Avatars", docs/apple/persona.md): one list of every look a user can choose — the ones the apps
@@ -25,7 +22,11 @@ import (
 // item and gives out only the files it names, SVGs cleaned. So GET /api/v1/personas lists it too, and apps that know
 // only persona packages show it as they show the others.
 
-const lookKey = "look" // the setting: the chosen look
+const (
+	lookKey = "look" // the setting: the chosen look
+	// lookFetchTimeout bounds one on-demand HubLookBundle RPC fetch from the owning manager.
+	lookFetchTimeout = 15 * time.Second
+)
 
 // builtinLookNames are the names of the looks the apps draw (extension.BuiltinLooks), shown on the picker's cards.
 var builtinLookNames = map[string]struct {
@@ -50,132 +51,48 @@ type lookSource struct {
 	appIcon         string
 }
 
-// extensionLookCache keeps the packages made from extensions' looks, by what they are made of.
-type extensionLookCache struct {
-	mu   sync.Mutex
-	pkgs map[string]*personaPackage
-}
-
-var extLooks = &extensionLookCache{pkgs: map[string]*personaPackage{}}
-
-// extensionLooks are the packages of the looks of the extensions that are on, as the manager reports them (its
-// extensions: extwire.Report.Looks), kept while it is away. A look with the id of one of the hub's own packages is
-// left out (the hub's wins).
+// extensionLooks resolves every reported extension look across managers (on-demand LookRefs cached by digest, or
+// legacy inline Looks). A look with the id of one of the hub's own packages is left out.
 func (h *Hub) extensionLooks() []*personaPackage {
-	var out []*personaPackage
-	own := h.builtinPersonaIDs()
-	for _, lp := range h.extReport().Looks {
-		var l extension.LookItem
-		if err := json.Unmarshal(lp.Item, &l); err != nil || slices.Contains(own, l.ID) {
-			continue
-		}
-		pkg, err := extensionLookPackage(lp, l)
-		if err != nil {
-			h.logf("look %s of %s left out: %v", l.ID, lp.Extension, err)
-			continue
-		}
-		out = append(out, pkg)
-	}
-	return out
+	return personas.ResolveAllLooks(&h.ext.looks, h.extReporters(), h.extReportOf, h.builtinPersonaIDs(),
+		h.fetchExtensionLookBundle, openExtensionPersonaPackage, h.logExtensionLookError)
 }
 
-// extensionLookPackage is the persona package of an extension's look: its made persona.json and the files it names,
-// checked as any package is.
-func extensionLookPackage(lp extwire.LookPackage, l extension.LookItem) (*personaPackage, error) {
-	var key strings.Builder
-	fmt.Fprintf(&key, "%s\x00%s\x00%s", lp.Extension, lp.Version, l.ID)
-	key.Write(lp.Item)
-	for _, f := range l.Files() {
-		b, ok := lp.Files[f]
-		if !ok {
-			return nil, fmt.Errorf("%s: missing", f)
-		}
-		fmt.Fprintf(&key, "\x00%s\x00%d\x00%x", f, len(b), fnv64(b))
-	}
-	extLooks.mu.Lock()
-	if pkg := extLooks.pkgs[key.String()]; pkg != nil {
-		extLooks.mu.Unlock()
-		return pkg, nil
-	}
-	extLooks.mu.Unlock()
-
-	manifest, err := json.Marshal(lookManifest(lp, l))
-	if err != nil {
-		return nil, err
-	}
-	fsys := fstest.MapFS{"persona.json": &fstest.MapFile{Data: manifest, Mode: 0o644}}
-	for _, f := range l.Files() {
-		fsys[f] = &fstest.MapFile{Data: lp.Files[f], Mode: 0o644}
-	}
-	pkg, err := openPersona(fsys, l.ID)
-	if err != nil {
-		return nil, err
-	}
-	pkg.source = &lookSource{extension: lp.Extension, name: lp.ExtensionName, appIcon: extension.DefaultLook}
-	extLooks.mu.Lock()
-	if len(extLooks.pkgs) > 256 { // versions come and go; a hub has a handful of looks
-		clear(extLooks.pkgs)
-	}
-	extLooks.pkgs[key.String()] = pkg
-	extLooks.mu.Unlock()
-	return pkg, nil
+// extensionLookByID resolves one extension look by id without pulling unrelated bundles.
+func (h *Hub) extensionLookByID(id string) *personaPackage {
+	pkg, _ := personas.ResolveLookByID(&h.ext.looks, id, h.extReporters(), h.extReportOf, h.builtinPersonaIDs(),
+		h.fetchExtensionLookBundle, openExtensionPersonaPackage, h.logExtensionLookError)
+	return pkg
 }
 
-func fnv64(b []byte) uint64 {
-	h := uint64(14695981039346656037)
-	for _, c := range b {
-		h ^= uint64(c)
-		h *= 1099511628211
+func (h *Hub) fetchExtensionLookBundle(mgrID string, ref extwire.LookRef, lookID string) (extwire.LookBundle, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), lookFetchTimeout)
+	defer cancel()
+	params := map[string]string{"extension": ref.Extension, "id": lookID}
+	if ref.Digest != "" {
+		params["digest"] = ref.Digest
 	}
-	return h
+	var bundle extwire.LookBundle
+	return bundle, h.extCallTo(ctx, mgrID, extwire.HubLookBundle, params, &bundle)
 }
 
-// lookManifest is the persona.json (format 1) of an extension's look, with what format 1 does not have beside it
-// (names, the SVGs, the dark avatar, app_icon_fallback, source), which the apps that do not know it leave alone. A look
-// without a dot gets one: its largest avatar PNG as idle.
-func lookManifest(lp extwire.LookPackage, l extension.LookItem) map[string]any {
-	avatar := map[string]any{"sizes": l.Avatar.Sizes}
-	if l.Avatar.Safe > 0 {
-		avatar["safe"] = l.Avatar.Safe
+func openExtensionPersonaPackage(fsys fs.FS, id, extID, extName string) (*personaPackage, error) {
+	p, err := openPersona(fsys, id)
+	if err == nil {
+		p.source = &lookSource{extension: extID, name: extName, appIcon: extension.DefaultLook}
 	}
-	if l.Avatar.SVG != "" {
-		avatar["svg"] = l.Avatar.SVG
+	return p, err
+}
+
+func (h *Hub) logExtensionLookError(id, extID string, err error) {
+	if h.logger != nil {
+		h.logf("look %s of %s left out: %v", id, extID, err)
 	}
-	if l.Avatar.Dark != nil {
-		avatar["dark"] = l.Avatar.Dark
-	}
-	var dot any = l.Dot
-	if l.Dot == nil {
-		largest, file := 0, ""
-		for side, f := range l.Avatar.Sizes {
-			if n, _ := strconv.Atoi(side); n > largest {
-				largest, file = n, f
-			}
-		}
-		dot = map[string]any{"size": largest, "states": map[string]any{"idle": map[string]any{"file": file}}}
-	}
-	m := map[string]any{
-		"format": personaFormat, "id": l.ID, "name": l.Name, "avatar": avatar, "dot": dot,
-		"app_icon_fallback": extension.DefaultLook, // old manager reports may still name a retired icon
-		"source":            map[string]any{"kind": "extension", "extension": lp.Extension, "extension_name": lp.ExtensionName},
-	}
-	if l.Subtitle != "" {
-		m["subtitle"] = l.Subtitle
-	}
-	if len(l.Names) > 0 {
-		m["names"] = l.Names
-	}
-	if len(l.Subtitles) > 0 {
-		m["subtitles"] = l.Subtitles
-	}
-	if l.Colors != nil {
-		m["colors"] = l.Colors
-	}
-	return m
 }
 
 // looks is every look, in the picker's order: the built-in ones, the hub's packages, the extensions'.
 func (h *Hub) looks() []lookView {
+	extPkgs := h.extensionLooks()
 	lookSwapMu.RLock()
 	defer lookSwapMu.RUnlock()
 	out := []lookView{}
@@ -183,7 +100,7 @@ func (h *Hub) looks() []lookView {
 		b := builtinLookNames[id]
 		out = append(out, lookView{ID: id, Source: "builtin", Name: b.name, Names: b.names, AppIcon: id})
 	}
-	for _, p := range h.personaPackagesLocked() {
+	for _, p := range h.personaPackagesWithExtLocked(extPkgs) {
 		info, err := h.personaInfo(p)
 		if err != nil {
 			h.logf("persona %s left out: %v", p.id, err)
@@ -240,18 +157,13 @@ func (h *Hub) chooseLook(ctx context.Context, id string, looks []lookView) (look
 }
 
 // looksReported is the manager's news for the extensions' looks (a new report): the apps are told the list changed.
-func (h *Hub) looksReported(old, now []extwire.LookPackage) {
-	key := func(list []extwire.LookPackage) []string {
-		var out []string
-		for _, lp := range list {
-			out = append(out, lp.Extension+"\x00"+lp.Version+"\x00"+string(lp.Item))
-		}
-		slices.Sort(out)
-		return out
-	}
-	if !slices.Equal(key(old), key(now)) {
+func (h *Hub) looksReported(old, now extwire.Report) {
+	if !slices.Equal(personas.LooksReportSignature(old), personas.LooksReportSignature(now)) {
 		h.broadcast(map[string]any{"type": "personas"})
 		h.peerComponent().MeshTouch()
+		if personas.ReportHasTieredLook(now) {
+			h.personaTiersWake()
+		}
 	}
 }
 

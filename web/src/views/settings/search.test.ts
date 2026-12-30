@@ -165,7 +165,7 @@ describe("the settings search's index", () => {
   it("reads the pages' row labels (the scan finds what it should)", () => {
     expect(labels).toEqual(expect.arrayContaining([
       "settings-assistantsettings.timezone", "settings-triagesettings.auto_continue", "settings-notifications.quiet",
-      "settings-hubsettings.auto_update", "settings-knowledge.topics_switch", "settings-knowledge.include_all",
+      "settings-hubsettings.auto_update", "settings-knowledge.include_all",
       "settings-assistantsettings.trust_title", "settings-translationsettings.auto", "settings-hubsettings.registry_mirror",
     ]));
     expect(labels.length).toBeGreaterThan(60);
@@ -209,26 +209,28 @@ describe("the settings search's index", () => {
       expect(result).toContainEqual(expect.objectContaining({ tab: "integrations", sub: "-markets", anchor: "mirrors" }));
       expect(result.some((group) => group.tab === "hub" && group.anchor === "mirrors")).toBe(false);
     }
-    finds(t("settings-knowledge.topics_switch"), "knowledge", "knowledge-topics-switch");
+    finds(t("settings-knowledge.topics_title"), "knowledge", "knowledge-topics");
     finds(t("settings-extensions.secrets_title"), "integrations", "integrations");
     finds(t("settings.revoke"), "devices", "devices");
     finds(t("lib-shortcuts.cmd_jump"), "shortcuts", "shortcut-jump");
     finds(t("settings.device_tokens"), "devices", "devices");
     finds("API Key", "models", "settings-providers");
+    finds(t("execution.channels_title"), "models", "settings-providers");
+    finds(t("execution.rollback"), "models", "settings-providers");
     if (lang !== "ja") finds("token", "devices", "devices");
   });
 
-  it.each(languages)("finds the assistant compaction chapter and its four groups in $lang", ({ t, searchSettings }) => {
+  it.each(languages)("finds the assistant compaction chapter and its three groups in $lang", ({ t, searchSettings }) => {
     for (const [key, anchor] of [
       ["title", "main-compact-window"],
       ["main_title", "main-compact-window"],
       ["idle_title", "idle-auto-compact"],
-      ["agy_title", "agy-idle-auto-compact"],
       ["release_title", "idle-release"],
     ]) {
       const label = t(`settings-autocompact.${key}`);
       expect(searchSettings(label).groups, label).toContainEqual(expect.objectContaining({ tab: "persona", anchor }));
     }
+    expect(searchSettings("Antigravity").groups.some((g) => g.anchor === "agy-idle-auto-compact")).toBe(false);
   });
 
   it.each(languages)("finds the AI twin by name and related words in $lang", ({ lang, t, searchSettings }) => {
@@ -329,6 +331,16 @@ describe("the settings search's index", () => {
     expect(searchSettings(t("settings-extensions.title"), true).groups).toContainEqual(expect.objectContaining({
       tab: "integrations", anchor: "integrations", group: t("settings-integrations.group_extensions"),
     }));
+  });
+
+  it("hides the priority and acceptance decision switch on a hub without the setting", () => {
+    const { t, searchSettings } = english;
+    const label = t("settings-assistantsettings.direction_decisions_wait");
+    const found = (supported?: boolean) => searchSettings(label, false, false, null, supported).groups.some((g) => g.anchor === "direction-decisions-wait");
+    expect([found(false), found(true), found()]).toEqual([false, true, true]);
+    // Only that entry goes.
+    expect(searchSettings(t("settings-assistantsettings.stale_todo_enabled"), false, false, null, false).groups)
+      .toContainEqual(expect.objectContaining({ anchor: "stale-todo-enabled" }));
   });
 
   it("hides the Web Shell search entry until at least one web_shells extension is installed", () => {

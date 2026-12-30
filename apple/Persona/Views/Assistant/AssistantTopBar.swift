@@ -1,8 +1,6 @@
 import SwiftUI
 import PersonaWire
-#if os(iOS)
 import PersonaModuleAPI
-#endif
 
 /// The listed row for a saved pick: exact IDs before the hub's folded aliases, without adding an "Other Model" row.
 nonisolated func assistantModelOption(_ id: String?, in models: [AgentModelOption]) -> AgentModelOption? {
@@ -328,21 +326,27 @@ struct AssistantTopBar: View {
     }
 
     /// Minimalist top-left floating Liquid Glass capsule for compact single-screen Persona conversations:
-    /// 1) Sidebar drawer button with waiting badge (+ long-press session actions),
-    /// 2) Context progress ring (taps open Session Info / Context details; offline shows status icon),
+    /// 1) Sidebar drawer button (two-stroke `HistoryMark` when `usesPhoneChatHeader` is active, else sidebar menu)
+    ///    with waiting badge (+ long-press session actions),
+    /// 2) Offline-only connection status icon button (when `link != .online`, taps open Connection Details),
     /// 3) `•••` More menu mounting full `AssistantTopBarMenuView`.
     /// No `BarFog` and no full-width container so trailing empty space passes touches straight to the transcript.
     @inline(never) private func compactFloatingTopBar() -> AnyView {
         let link = model.connection.shown
+        let usesHistoryMark = usesPhoneChatHeader
         let capsule = CompactFloatingTopCapsule {
             Button {
                 Haptics.tap()
                 openSidebar()
             } label: {
-                CompactFloatingTopIconLabel(
-                    symbol: Theme.Icon.sidebarMenu,
-                    font: Theme.Font.secondaryStrong
-                )
+                if usesHistoryMark {
+                    CompactFloatingHistoryMarkLabel()
+                } else {
+                    CompactFloatingTopIconLabel(
+                        symbol: Theme.Icon.sidebarMenu,
+                        font: Theme.Font.secondaryStrong
+                    )
+                }
             }
             .buttonStyle(.plain)
             .contextMenu {
@@ -353,16 +357,11 @@ struct AssistantTopBar: View {
             .accessibilityHint(key == nil ? "" : String(localized: "Touch and hold for conversation actions."))
             .accessibilityIdentifier("assistant-sidebar-button")
 
-            CompactFloatingSessionContextRing(
-                key: key,
+            CompactFloatingOfflineStatus(
                 connection: link,
-                id: "assistant-top-context"
+                id: "assistant-top-connection"
             ) {
-                if link != .online {
-                    showLink = true
-                } else {
-                    showInfo = true
-                }
+                showLink = true
             }
 
             Menu { AssistantTopBarMenuView(bar: self, link: link) } label: {
@@ -1347,7 +1346,9 @@ struct AssistantTopBar: View {
                     }
                     .accessibilityIdentifier("background-activity-menu")
                 }
-                ModuleViews(place: .chatMenu) // a Mac's live screen, whether or not the model is operating it (#1343)
+                if SecondaryLayout<HeaderActionPlacement>(key.map { model.link($0.group) } ?? model.hub).isVisible(.screen) {
+                    ModuleViews(place: .chatMenu) // a Mac's live screen, whether or not the model is operating it (#1343)
+                }
                 if let main = model.assistantMain, key != main {
                     Button {
                         withAnimation(Theme.Motion.standard) { model.assistantCurrent = main }
