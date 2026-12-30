@@ -619,11 +619,11 @@ def verify_ipa_gates(
     if ensure_xcodeproj and not xcodeproj.is_dir():
         _run_gate(runner, [sys.executable, str(root / "scripts/persona_config.py"), "xcconfig"], cwd=root)
         gen_env = {k: v for k, v in os.environ.items() if k != "PERSONA_LEAN_DEV_BUILD"}
-        if "PERSONA_META_WEARABLES" not in gen_env and os.path.exists(persona_config.path()):
+        if os.path.exists(persona_config.path()):
             cfg = persona_config.load()
-            gen_env["PERSONA_META_WEARABLES"] = (
-                "YES" if persona_config.get(cfg, "app.meta_wearables.enabled", False) is True else "NO"
-            )
+            for key, value in persona_config.env(cfg).items():
+                if key.startswith("PERSONA_") and key not in gen_env:
+                    gen_env[key] = value
         _run_gate(runner, ["xcodegen", "generate", "-q"], cwd=root / "apple", env=gen_env)
 
     with tempfile.TemporaryDirectory(prefix="persona-ipa-verify-") as tmp:

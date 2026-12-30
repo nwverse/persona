@@ -23,7 +23,7 @@
 
 ## Persisted IPA artifacts before upload
 
-- Both `.github/workflows/ios-release.yml` and `.github/workflows/release-pr.yml` run `NO_UPLOAD=1 scripts/release/release.sh <build>` first, stage the signed `Persona.ipa` together with `ipa-export.json` (`build`, `marketing_version`, `bundle_id`, `checkout_sha`, `ipa_bytes`, `sha256`), and upload that artifact **before** calling ASC:
+- Both `.github/workflows/ios-release.yml` and `.github/workflows/release-pr.yml` run `NO_ASC_UPLOAD=1 scripts/release/release.sh <build>` first (keeping dSYM upload enabled while skipping ASC upload), stage the signed `Persona.ipa` together with `ipa-export.json` (`build`, `marketing_version`, `bundle_id`, `checkout_sha`, `ipa_bytes`, `sha256`), and upload that artifact with `overwrite: true` (safe on reruns) **before** calling ASC:
   - `ios-release.yml`: `ios-exported-ipa-<build>-<run-id>` (14-day retention)
   - `release-pr.yml`: `release-pr-apple-ipa-<pr>-<commit>` (7-day retention)
 - If the ASC upload step fails after retries, the signed IPA remains downloadable on the failed run, and `ios-release.yml` also preserves `release-evidence/asc-upload.log` in `ios-testflight-failure-log-<run-id>` without altering the success-path `ios-testflight-evidence-<run-id>` artifact contract.

@@ -532,6 +532,58 @@ class IpaMetadataAndRecoveryTests(unittest.TestCase):
         ):
             self.assertTrue(any(expected in line for line in joined), f"missing gate {expected!r} in {joined}")
 
+    def test_verify_ipa_gates_propagates_all_config_feature_flags_to_xcodegen(self):
+        cfg_path = self.tmp / "feature-config.json"
+        cfg_path.write_text(
+            json.dumps({
+                "app": {
+                    "bundle_id": "com.example.persona",
+                    "team_id": "TEAM123456",
+                    "push_relay": "https://relay.example.invalid",
+                    "carplay_voice": True,
+                    "health_background_delivery": True,
+                    "homekit": True,
+                    "siri_calls": True,
+                    "meta_wearables": {"enabled": True, "callback_url": "https://meta.example.invalid/callback"},
+                },
+                "app_store": {"key_id": "KEYID", "issuer_id": "ISSUERID", "key_path": ""},
+            }),
+            encoding="utf-8",
+        )
+        repo = self.tmp / "repo-features"
+        (repo / "apple").mkdir(parents=True)
+        (repo / "scripts/release").mkdir(parents=True)
+        prod_plist = plistlib.dumps({"aps-environment": "production"}, fmt=plistlib.FMT_XML)
+        xcodegen_envs = []
+
+        def fake_runner(cmd, **kwargs):
+            if cmd[0] == "xcodegen":
+                xcodegen_envs.append(kwargs.get("env") or {})
+            if cmd[0] == "codesign":
+                return subprocess.CompletedProcess(cmd, 0, prod_plist, b"")
+            return subprocess.CompletedProcess(cmd, 0, b"", b"")
+
+        clean_env = {k: v for k, v in os.environ.items() if not k.startswith("PERSONA_")}
+        clean_env["PERSONA_CONFIG"] = str(cfg_path)
+        with mock.patch.dict(os.environ, clean_env, clear=True):
+            asc_cli.verify_ipa_gates(
+                self.ipa,
+                repo_root=repo,
+                ensure_xcodeproj=True,
+                runner=fake_runner,
+            )
+        self.assertEqual(len(xcodegen_envs), 1)
+        got = xcodegen_envs[0]
+        for flag in (
+            "PERSONA_CARPLAY_VOICE",
+            "PERSONA_HEALTH_BACKGROUND_DELIVERY",
+            "PERSONA_HOMEKIT",
+            "PERSONA_META_WEARABLES",
+            "PERSONA_META_UNIVERSAL_LINK",
+            "PERSONA_SIRI_CALLS",
+        ):
+            self.assertEqual(got.get(flag), "YES", f"expected {flag}=YES in xcodegen env")
+
     def test_verify_ipa_gates_blocks_non_production_aps_or_wrong_bundle_id(self):
         repo = self.tmp / "repo"
         (repo / "apple/Persona.xcodeproj").mkdir(parents=True)
@@ -698,12 +750,14 @@ class AppleReleaseWorkflowStructureTests(unittest.TestCase):
         self.assertLess(steps.index(download), steps.index(verify))
         self.assertLess(steps.index(verify), steps.index(upload))
 
-        self.assertEqual(archive["env"]["NO_UPLOAD"], "1")
+        self.assertEqual(archive["env"]["NO_ASC_UPLOAD"], "1")
+        self.assertNotIn("NO_UPLOAD", archive["env"])
         self.assertIn("asc_cli.py export-metadata", archive["run"])
         self.assertEqual(persist["uses"], "actions/upload-artifact@v4")
         self.assertIn("always()", persist["if"])
         self.assertIn("env.PERSONA_IPA_READY == '1'", persist["if"])
         self.assertEqual(persist["with"]["if-no-files-found"], "error")
+        self.assertIn(persist["with"]["overwrite"], (True, "true"))
         self.assertIn("Persona.ipa", persist["with"]["path"])
         self.assertIn("ipa-export.json", persist["with"]["path"])
 
@@ -734,9 +788,11 @@ class AppleReleaseWorkflowStructureTests(unittest.TestCase):
         self.assertLess(steps.index(archive), steps.index(persist))
         self.assertLess(steps.index(persist), steps.index(upload))
         self.assertLess(steps.index(upload), steps.index(store_artifact))
-        self.assertEqual(archive["env"]["NO_UPLOAD"], "1")
+        self.assertEqual(archive["env"]["NO_ASC_UPLOAD"], "1")
+        self.assertNotIn("NO_UPLOAD", archive["env"])
         self.assertEqual(persist["uses"], "actions/upload-artifact@v4")
         self.assertEqual(persist["with"]["if-no-files-found"], "error")
+        self.assertIn(persist["with"]["overwrite"], (True, "true"))
         self.assertTrue(persist["with"]["name"].startswith("release-pr-apple-ipa-"))
         self.assertEqual(upload["env"]["ASC_TIMEOUT"], "180s")
         self.assertIn("asc_cli.py upload-ipa", upload["run"])

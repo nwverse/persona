@@ -289,7 +289,7 @@ jobs:
         env:
           RUSTUP_TOOLCHAIN: '1.98.0'
           NO_PUBLISH: '1'
-          NO_UPLOAD: '1'
+          NO_ASC_UPLOAD: '1'
           INPUT_SOURCE_REF: ${{ inputs.source_ref }}
         run: |
           set -euo pipefail
@@ -323,6 +323,7 @@ jobs:
             ${{ runner.temp }}/ios-exported-ipa/Persona.ipa
             ${{ runner.temp }}/ios-exported-ipa/ipa-export.json
           if-no-files-found: error
+          overwrite: true
           retention-days: 14
 
       - name: Resolve and authorize the persisted IPA artifact for recovery

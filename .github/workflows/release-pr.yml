@@ -513,7 +513,7 @@ jobs:
         env:
           RUSTUP_TOOLCHAIN: '1.98.0'
           NO_PUBLISH: '1'
-          NO_UPLOAD: '1'
+          NO_ASC_UPLOAD: '1'
           PLAN_COMMIT: ${{ needs.plan.outputs.commit }}
         run: |
           set -euo pipefail
@@ -548,6 +548,7 @@ jobs:
             ${{ runner.temp }}/ios-exported-ipa/Persona.ipa
             ${{ runner.temp }}/ios-exported-ipa/ipa-export.json
           if-no-files-found: error
+          overwrite: true
           retention-days: 7
       - name: Upload the formal iPhone/Watch IPA to TestFlight
         env:
