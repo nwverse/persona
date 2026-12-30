@@ -129,10 +129,25 @@ def normalize_reaction_triggers(values):
     return parse_reaction_triggers(values)[0]
 
 
-def legacy_reaction_trigger_hint(legacy_count):
-    """Connector status guidance when legacy private/self_chat/unconfirmed rules are paused after upgrade."""
+def legacy_reaction_trigger_hint(legacy_count, locale="zh-Hans"):
+    """Localized connector status guidance when legacy private/self_chat/unconfirmed rules are paused after upgrade."""
     if legacy_count <= 0:
         return ""
+    if locale == "en":
+        return (
+            "%d reaction trigger rule(s) do not have \"Where the answer goes\" set to "
+            "\"Reply in original chat (same as /agent)\" (legacy 0.28–0.30 blank, private, or self_chat rules "
+            "are automatically paused after upgrade so they never silently reply in the original chat). "
+            "To enable them, set \"Where the answer goes\" to \"Reply in original chat (same as /agent)\" "
+            "in extension settings." % legacy_count
+        )
+    if locale == "ja":
+        return (
+            "%d 件のリアクション起動ルールで「回答の送り先」が「元のチャットに返信（/agent と同じ）」に設定されていません"
+            "（旧版 0.28–0.30 の空欄・private・self_chat ルールはアップグレード後に自動停止され、確認なしに元のチャットへ"
+            "返信しません）。有効にするには、拡張機能設定で「回答の送り先」を「元のチャットに返信（/agent と同じ）」へ"
+            "変更してください。" % legacy_count
+        )
     return (
         "有 %d 条表情触发规则未设为「回复到原会话（与 /agent 一致）」（旧版 0.28–0.30 留空、private 或 self_chat 规则"
         "升级后已自动停用，不会未经确认向原会话发送回复）；如需启用，请在插件设置中将对应规则的「回答去向」显式改为"
@@ -166,6 +181,30 @@ def _clip(text, most):
 def _plain(kind):
     """The kind a message or Feishu's lookup gives: to them the chat with a bot or an official account is a direct chat."""
     return SCOPE_DM if kind in OTHER_KINDS else kind
+
+
+def resolve_consistent_chat_kind(stored_chat_kind, msg_said_kind, said_otherwise, *, confirmed_kind="", expected_kind=""):
+    """Returns the verified chat kind ("dm", "group", "bot", "official", "system"), or "" when unknown or
+    contradictory. Shared between hand-over and pre-send verification so any unknown or conflicting chat-kind
+    evidence across Feishu chat_info, stored chat row, target message, or other stored messages fails closed."""
+    plain_kinds = set()
+    for raw in (confirmed_kind, expected_kind, stored_chat_kind, msg_said_kind):
+        val = str(raw or "").strip().lower()
+        if not val:
+            continue
+        p = _plain(val)
+        if p not in (SCOPE_DM, SCOPE_GROUP):
+            return ""
+        plain_kinds.add(p)
+    if len(plain_kinds) != 1:
+        return ""
+    plain = next(iter(plain_kinds))
+    if said_otherwise(plain):
+        return ""
+    stored = str(stored_chat_kind or "").strip().lower()
+    if stored in OTHER_KINDS and plain == SCOPE_DM:
+        return stored
+    return plain
 
 
 def _fresh(at, since, now):
@@ -292,7 +331,7 @@ class ReactionTriggers:
                     self._working.discard(work)
 
     def _hand_over(self, work, key, at, generation):
-        from .connector import ID, _channel_routing
+        from .connector import ID, _channel_routing, _reaction_fold_key
         c, (account, message, emoji) = self._c, work
         target, kind = self._target(message, at, generation, account)
         if target is None:
@@ -318,10 +357,14 @@ class ReactionTriggers:
         }
         if extra_fields:
             body.update(extra_fields)
-        body.update(_channel_routing(routed_target, topics=c.topics))
+        routing = _channel_routing(routed_target, topics=c.topics)
+        body.update(routing)
         thread = c._thread(routed_target)
         if thread:
             body["thread"] = thread
+        fold_key = _reaction_fold_key(
+            request, routing.get("chat_id"), routing.get("chat_kind"), routing.get("topic_id"), thread
+        )
         if not c._generation_active(generation, account):
             return
         members = c._chat_member_count(routed_target) if body.get("chat_id") else 0
@@ -350,12 +393,23 @@ class ReactionTriggers:
         with c._session_lock:
             if c._close_event.is_set() or not c._generation_active(generation, account):
                 return
-            if c.store.said_otherwise(target["chat"], _plain(kind)):  # one may have come in since the chat was checked
+            fresh = c.store.message(target["id"])
+            if (fresh is None or str(fresh.get("chat") or "") != target["chat"]
+                    or fresh.get("recalled") or fresh.get("deleted") or fresh.get("type") == "SYSTEM"):
+                return
+            fresh_kind = c._verify_reaction_chat_kind(fresh, expected_kind=kind)
+            if not fresh_kind:
                 self._skipped(message, "the kind of chat is contradictory")
+                return
+            if c._is_excluded(target["chat"], _plain(fresh_kind)):
+                return
+            c._refresh_routes_if_changed()
+            if not c._chat_filter_allows(dict(fresh, chat_kind=_plain(fresh_kind)), "agent"):
+                self._skipped(message, "the chat is blocked by chat filters")
                 return
             if not c.store.claim_reaction_trigger(account, message, emoji, request, target["chat"], time.time()):
                 return
-            reacted = c._start_progress_reaction(account, target["id"], request)
+            reacted = c._start_progress_reaction(account, target["id"], request, fold_key=fold_key)
         handed = False
         try:
             handed = c._channel_receive(ID, body, "a reaction", generation, account, stop=c._close_event)
@@ -416,19 +470,20 @@ class ReactionTriggers:
             self._skipped(message, "Feishu did not confirm the chat")
             return ""
         stored = (c.store.chat(chat) or {}).get("kind") or ""
-        kinds = {said, _plain(stored) or said}
-        if fetched:
-            kinds.add(said_kind(found))
-        else:
-            kinds.add(found["said_kind"] or said)  # one stored by an older version did not keep it
+        msg_said = said_kind(found) if fetched else (found["said_kind"] or "")
+        # Direct-chat exclusion checks every source before reporting contradiction.
+        seen_plain = {said, _plain(stored) or said, msg_said or said}
         if c.store.said_otherwise(chat, said):
-            kinds.update((SCOPE_DM, SCOPE_GROUP))
-        if SCOPE_DM in kinds and c._is_excluded(chat, SCOPE_DM):
+            seen_plain.update((SCOPE_DM, SCOPE_GROUP))
+        if SCOPE_DM in seen_plain and c._is_excluded(chat, SCOPE_DM):
             return ""
-        if len(kinds) > 1:
+        resolved = resolve_consistent_chat_kind(
+            stored, msg_said, lambda plain: c.store.said_otherwise(chat, plain), confirmed_kind=said
+        )
+        if not resolved:
             self._skipped(message, "the kind of chat is contradictory")
             return ""
-        return stored if stored in OTHER_KINDS else said
+        return resolved
 
     def _line(self, m):
         from .connector import _line

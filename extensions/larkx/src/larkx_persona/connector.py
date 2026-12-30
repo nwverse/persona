@@ -28,7 +28,10 @@ from .guest_pace import HOLD_NOTICE_REF, GuestPace
 from .guest_rules import GuestRules
 from .hooks import delivery_id
 from .perspective import PerspectiveConfig, build_perspective_section
-from .reaction_triggers import REACTION_REQUEST_PREFIX, ChatKindConflict, ReactionTriggers, refuse_other_kind
+from .reaction_triggers import (
+    REACTION_REQUEST_PREFIX, ChatKindConflict, ReactionTriggers, _plain, refuse_other_kind,
+    resolve_consistent_chat_kind,
+)
 from .real import (
     PinPreparationError, TYPING_REACTION, HistoryUnreadableError, RateLimitedError, SendPreparationError,
     SendRejectedError, UploadError, AT_ALL_NAME, _post_blocks, normalize_at_all_text, owner_reaction_keys,
@@ -763,9 +766,6 @@ class Connector:
         self.quoted_reply_target = REPLY_TARGET_REQUEST
         # Requests whose "on it" reaction was already swapped for "done" (several answers may go under one).
         self._reacted_done = set()
-        # In-flight progress reactions keyed by (account, target_msg_id) -> set of request ids, so overlapping
-        # reaction triggers on the same message keep OnIt until every active/pending request finishes.
-        self._active_reactions = {}
         # The user's own /commands that go to their own address instead of the assistant (hooks.Hooks), or None.
         self.hooks = None
         # Opt-in Owner Perspective guidance (disabled by default; zero change when off).
@@ -945,7 +945,6 @@ class Connector:
             self._account_gen += 1
             generation = self._account_gen
             self._reaction_failure = None
-            self._active_reactions = {}
         self._clear_guest_progress()
         if self.messaging and not self.store.get_meta("messaging_owner"):
             self.store.set_meta("messaging_owner", self._account_id)
@@ -2134,58 +2133,69 @@ class Connector:
             self._send_command_ack(m, ack, account=me, command_reply_in_thread=command_reply_in_thread)
         if not self._generation_active(generation, me):
             return False
-        self._start_progress_reaction(me, m["id"], m["id"])
-        message = {"id": m["id"], "text": request or (AGENT_EMPTY % trigger)}
-        message.update(fields or {})
-        if custom_thread:
-            chat_id = str(m.get("chat") or "").strip()
-            if chat_id:
-                message["chat_id"] = chat_id
-            thread = custom_thread
-        else:
-            message.update(_channel_routing(m, topics=self.topics))
-            thread = self._thread(m)
-        if thread:
-            message["thread"] = thread
-        if not self._generation_active(generation, me):
-            return False
-        members = self._chat_member_count(m) if message.get("chat_id") else 0
-        if members:
-            message["chat_members"] = members
-        if include_context:
-            context = self._agent_context(m, trigger, trusted_scope=trusted_scope, generation=generation)
-        elif trusted_scope:
-            context = self._trusted_requester_notice(m, trusted_scope)
-        else:
-            context = None
-        if self.perspective.enabled:
-            perspective_block = build_perspective_section(
-                self.perspective,
-                surface="agent",
-                reply_suffix=self.suffix,
-                log=self._log,
+        reacted = self._start_progress_reaction(me, m["id"], m["id"])
+        handed = False
+        try:
+            message = {"id": m["id"], "text": request or (AGENT_EMPTY % trigger)}
+            message.update(fields or {})
+            if custom_thread:
+                chat_id = str(m.get("chat") or "").strip()
+                if chat_id:
+                    message["chat_id"] = chat_id
+                thread = custom_thread
+            else:
+                message.update(_channel_routing(m, topics=self.topics))
+                thread = self._thread(m)
+            if thread:
+                message["thread"] = thread
+            fold_key = _reaction_fold_key(
+                m["id"], message.get("chat_id"), message.get("chat_kind"), message.get("topic_id"), thread
             )
-            if perspective_block:
-                context = (context.rstrip() + "\n\n" + perspective_block) if context else perspective_block
-        if context:
-            message["forward"] = context
-        parent_id = str(m.get("parent") or "").strip()
-        if parent_id == "0":
-            parent_id = ""
-        parent = self._same_chat_message(m["chat"], parent_id)
-        if parent:
-            message["quote"] = _line(parent)
-        topic_root = _topic_root(m) if _channel_routing(m).get("topic_id") else ""
-        root = (
-            self._same_chat_message(m["chat"], topic_root)
-            if topic_root and topic_root not in (m["id"], parent_id) else None
-        )
-        if not self._generation_active(generation, me):
-            return False
-        images = self._agent_images(m, parent if parent and parent["id"] != m["id"] else None, root)
-        if images:
-            message["images"] = images
-        return self._channel_receive(ID, message, trigger, generation, me)
+            if fold_key:
+                self.store.set_active_reaction_fold_key(me, m["id"], fold_key)
+            if not self._generation_active(generation, me):
+                return False
+            members = self._chat_member_count(m) if message.get("chat_id") else 0
+            if members:
+                message["chat_members"] = members
+            if include_context:
+                context = self._agent_context(m, trigger, trusted_scope=trusted_scope, generation=generation)
+            elif trusted_scope:
+                context = self._trusted_requester_notice(m, trusted_scope)
+            else:
+                context = None
+            if self.perspective.enabled:
+                perspective_block = build_perspective_section(
+                    self.perspective,
+                    surface="agent",
+                    reply_suffix=self.suffix,
+                    log=self._log,
+                )
+                if perspective_block:
+                    context = (context.rstrip() + "\n\n" + perspective_block) if context else perspective_block
+            if context:
+                message["forward"] = context
+            parent_id = str(m.get("parent") or "").strip()
+            if parent_id == "0":
+                parent_id = ""
+            parent = self._same_chat_message(m["chat"], parent_id)
+            if parent:
+                message["quote"] = _line(parent)
+            topic_root = _topic_root(m) if _channel_routing(m).get("topic_id") else ""
+            root = (
+                self._same_chat_message(m["chat"], topic_root)
+                if topic_root and topic_root not in (m["id"], parent_id) else None
+            )
+            if not self._generation_active(generation, me):
+                return False
+            images = self._agent_images(m, parent if parent and parent["id"] != m["id"] else None, root)
+            if images:
+                message["images"] = images
+            handed = self._channel_receive(ID, message, trigger, generation, me)
+            return handed
+        finally:
+            if not handed:
+                self._abort_progress_reaction(me, m["id"], m["id"], generation, reacted)
 
     def _channel_receive(self, contribution, message, what, generation, account, stop=None):
         """Hands message to the hub on one of the extension's channels, trying again when the call fails, until stop is
@@ -2736,11 +2746,13 @@ class Connector:
         self.store.reclaim_send(key, account, owner)
         return True, result
 
-    def _external_deliver(self, key, account, request, body, in_thread):
+    def _external_deliver(self, key, account, request, body, in_thread, verify_before_offer=None):
         """Offer one answer to the registered sender, once per ref, and wait for its report or echo.
 
         Returns the confirmed send result, or None when larkx must send the regular suffix message. The trigger
-        check may consult member state, so it runs outside the outbound lock.
+        check may consult member state, so it runs outside the outbound lock; verify_before_offer runs after that
+        check and immediately before persisting the offer and waking the external sender, while awaiting the report
+        stays outside _session_lock and _outbound_lock.
         """
         fingerprints = echo_fingerprints(body)
         if not fingerprints:
@@ -2762,6 +2774,8 @@ class Connector:
             waiter = next((w for w in self._outbound_waiters if [w["extension"]] == self._outbound_senders), None)
             if waiter is None or self.store.outbound_delivery(key) is not None:
                 return None
+            if verify_before_offer is not None:
+                verify_before_offer()
             self.store.create_outbound_delivery({
                 "ref": key, "account": account, "chat": request["chat"], "fingerprint": fingerprints.pop(),
                 "extension": waiter["extension"], "created_at": now, "deadline": deadline})
@@ -2845,11 +2859,12 @@ class Connector:
             })
 
         def external():
-            if reaction is not None:
-                self._verify_reaction_reply_target(reaction, me)
             if route:
                 route.invalidate(self.store, request, raw)
-            return self._external_deliver("channel:" + ref, me, request, raw, reply_in_thread)
+            verify_offer = (lambda: self._verify_reaction_reply_target(reaction, me)) if reaction is not None else None
+            return self._external_deliver(
+                "channel:" + ref, me, request, raw, reply_in_thread, verify_before_offer=verify_offer
+            )
 
         verify_send = None
         if reaction is not None:
@@ -2858,7 +2873,8 @@ class Connector:
             verify_send = lambda: self._verify_top_level_delivery(request["id"], request["chat"], me)
 
         # An offer places the answer by the request it replies to, which a top-level group message has not.
-        offered = p.get("kind", "answer") == "answer" and getattr(route, "hook", None) is None and not top_level
+        kind = p.get("kind", "answer") or "answer"
+        offered = kind == "answer" and getattr(route, "hook", None) is None and not top_level
         out = self._channel_out(
             "channel:" + ref, request["chat"], text, target_root,
             lambda: self._context_mentions(request, text), reply_in_thread=reply_in_thread, account=me,
@@ -2867,8 +2883,8 @@ class Connector:
             verify_top_level=verify_send,
         )
         with self._session_lock:
-            if self._signed_in and self._account_id == me:
-                if p.get("work_pending") is True and p.get("kind") == "answer":
+            if self._signed_in and self._account_id == me and kind == "answer":
+                if p.get("work_pending") is True:
                     out["work_receipt"] = self._finish_progress_reaction(
                         me, request["id"], reaction_key, defer_receipt=True
                     )
@@ -2876,8 +2892,20 @@ class Connector:
                     self._finish_progress_reaction(me, request["id"], reaction_key, defer_receipt=False)
         return out
 
+    def _verify_reaction_chat_kind(self, request, *, expected_kind=""):
+        """Shared chat-kind consistency check for hand-over and pre-send verification."""
+        chat = str(request.get("chat") or "").strip()
+        if not chat:
+            return ""
+        stored = (self.store.chat(chat) or {}).get("kind") or ""
+        msg_said = request.get("said_kind") or ""
+        return resolve_consistent_chat_kind(
+            stored, msg_said, lambda plain: self.store.said_otherwise(chat, plain), expected_kind=expected_kind
+        )
+
     def _verify_reaction_reply_target(self, reaction, me):
-        """Recheck signed-in account, bound chat_id, target liveness, exclusions and /agent chat filters."""
+        """Recheck signed-in account, bound chat_id, target liveness, chat-kind consistency, exclusions and /agent
+        chat filters before delivering a reaction-triggered reply."""
         with self._lock:
             if not self._signed_in or not me or self._account_id != me or (reaction.get("account") or "") != me:
                 raise RpcError(SIGNED_OUT_ERROR, CANNOT_SEND)
@@ -2888,17 +2916,14 @@ class Connector:
         if (request is None or str(request.get("chat") or "") != stored_chat
                 or request.get("recalled") or request.get("deleted") or request.get("type") == "SYSTEM"):
             raise RpcError("没有可以回复的表情请求", CANNOT_SEND)
-        chat_row = self.store.chat(stored_chat) or {}
-        stored_kind = str(chat_row.get("kind") or "").strip().lower()
-        said_kind = str(request.get("said_kind") or "").strip().lower()
-        effective_kind = said_kind or stored_kind
-        if self._is_excluded(stored_chat):
-            raise RpcError("该会话已被排除，无法回复表情请求。", CANNOT_SEND)
-        if self.inbox_exclude_direct_chats and effective_kind != "group":
+        resolved_kind = self._verify_reaction_chat_kind(request)
+        if not resolved_kind:
+            raise RpcError("会话类型无法确认或存在冲突，无法回复表情请求。", CANNOT_SEND)
+        plain_kind = _plain(resolved_kind)
+        if self._is_excluded(stored_chat, plain_kind):
             raise RpcError("该会话已被排除，无法回复表情请求。", CANNOT_SEND)
         self._refresh_routes_if_changed()
-        routed_kind = "dm" if effective_kind in ("dm", "bot", "official", "system") else effective_kind
-        if not self._chat_filter_allows(dict(request, chat_kind=routed_kind), "agent"):
+        if not self._chat_filter_allows(dict(request, chat_kind=plain_kind), "agent"):
             raise RpcError("该会话已被过滤规则禁止自动回复。", CANNOT_SEND)
         return request
 
@@ -2967,8 +2992,8 @@ class Connector:
                 req_key = pending["request"]
                 target_id = pending.get("target") or req_key
                 self.store.clear_reaction(me, req_key)
-                still_active = self._drop_active_reaction(me, target_id, req_key)
-                if not still_active and not self.store.has_pending_reactions_for_target(me, target_id):
+                self.store.remove_active_reaction(me, req_key)
+                if not self.store.has_open_reactions_for_target(me, target_id):
                     request = self.store.message(target_id)
                     if request and not request.get("recalled") and not request.get("deleted"):
                         self._react_done(request["id"])
@@ -3235,43 +3260,30 @@ class Connector:
             self._guest_pending.clear()
             self._guest_markers.clear()
 
-    def _start_progress_reaction(self, account, target_id, request_key):
-        """Record request_key as active on (account, target_id) and place OnIt on target_id."""
+    def _start_progress_reaction(self, account, target_id, request_key, fold_key=""):
+        """Persist request_key as an active progress reaction on (account, target_id) and place OnIt."""
+        self.store.start_active_reaction(account, target_id, request_key, fold_key, time.time())
         with self._lock:
             self._reacted_done.discard(target_id)
-            if len(self._active_reactions) > 1000:
-                self._active_reactions.pop(next(iter(self._active_reactions)), None)
-            self._active_reactions.setdefault((account, target_id), set()).add(request_key)
         return bool(self._react(target_id, REACT_ON_IT))
 
-    def _drop_active_reaction(self, account, target_id, request_key):
-        """Remove request_key from active reactions on (account, target_id); return True if others remain."""
-        with self._lock:
-            active = self._active_reactions.get((account, target_id))
-            if active:
-                active.discard(request_key)
-                if not active:
-                    self._active_reactions.pop((account, target_id), None)
-            return bool(self._active_reactions.get((account, target_id)))
-
     def _abort_progress_reaction(self, account, target_id, request_key, generation, reacted):
-        """Undo OnIt when a hand-over failed and no other request remains active or pending on target_id."""
+        """Undo OnIt when a hand-over failed and no other active or deferred request remains on target_id."""
         with self._session_lock:
-            still_active = self._drop_active_reaction(account, target_id, request_key)
-            if (reacted and not still_active and self._generation_active(generation, account)
-                    and not self.store.has_pending_reactions_for_target(account, target_id)):
+            self.store.remove_active_reaction(account, request_key)
+            if (reacted and self._generation_active(generation, account)
+                    and not self.store.has_open_reactions_for_target(account, target_id)):
                 self._react(target_id, REACT_ON_IT, remove=True)
 
     def _finish_progress_reaction(self, account, target_id, request_key, *, defer_receipt=False):
-        """Settle or defer progress reaction for request_key; swap OnIt -> DONE only when target_id has no other
-        active or pending requests left. Caller holds _session_lock."""
+        """Settle or defer progress reaction for request_key (and any strictly earlier unanswered runs that the hub
+        folded under the same fold_key); swap OnIt -> DONE only when target_id has no other active or deferred
+        requests left. Caller holds _session_lock."""
+        self.store.settle_active_reaction(account, target_id, request_key)
         if defer_receipt:
-            receipt = self.store.defer_reaction(account, request_key, secrets.token_hex(16), target=target_id)
-            self._drop_active_reaction(account, target_id, request_key)
-            return receipt
-        still_active = self._drop_active_reaction(account, target_id, request_key)
+            return self.store.defer_reaction(account, request_key, secrets.token_hex(16), target=target_id)
         self.store.clear_reaction(account, request_key)
-        if not still_active and not self.store.has_pending_reactions_for_target(account, target_id):
+        if not self.store.has_open_reactions_for_target(account, target_id):
             self._react_done(target_id)
         return ""
 
@@ -5137,14 +5149,18 @@ class Connector:
                 self._require_group_for_at_all(chat, at_all)
                 mentions = _mentions(args, text, at_all)
                 reply_in_thread = _reply_in_thread(args)
-                resolved_reply_to = self._resolve_action_reply_to(chat, args.get("reply_to"))
+                raw_reply_to = args.get("reply_to")
+                resolved_reply_to = self._resolve_action_reply_to(chat, raw_reply_to)
                 if not specs:
                     return _send_action_result(self._send_once(key, chat, text, resolved_reply_to, mentions, at_all,
-                                                               reply_in_thread=reply_in_thread))
+                                                               reply_in_thread=reply_in_thread,
+                                                               raw_reply_to=raw_reply_to))
                 self._need_signed_in()
                 media, card = self._confirmed(name, args, specs, key)
                 return _send_action_result(self._claim(key) or self._send(key, chat, text, resolved_reply_to, mentions,
-                                                                        media, card, at_all, reply_in_thread=reply_in_thread))
+                                                                        media, card, at_all,
+                                                                        reply_in_thread=reply_in_thread,
+                                                                        raw_reply_to=raw_reply_to))
         if name == "larkx_send_dm":
             with self._session_lock:
                 self._need_signed_in()
@@ -5222,10 +5238,10 @@ class Connector:
         with self._session_lock:
             return transport.send(self, p)
 
-    def _send_once(self, key, chat, text, reply_to, mentions=(), at_all=False, reply_in_thread=None):
+    def _send_once(self, key, chat, text, reply_to, mentions=(), at_all=False, reply_in_thread=None, raw_reply_to=None):
         self._need_signed_in()
         return self._claim(key) or self._send(key, chat, text, reply_to, mentions, at_all=at_all,
-                                              reply_in_thread=reply_in_thread)
+                                              reply_in_thread=reply_in_thread, raw_reply_to=raw_reply_to)
 
     def _claim(self, key):
         """Takes key for one send: "" when it is this one's to do, else what the first one ended with."""
@@ -5236,7 +5252,8 @@ class Connector:
             return result
         raise RpcError(_UNKNOWN_SEND)
 
-    def _send(self, key, chat, text, reply_to, mentions=(), media=(), card=None, at_all=False, reply_in_thread=None):
+    def _send(self, key, chat, text, reply_to, mentions=(), media=(), card=None, at_all=False, reply_in_thread=None,
+              raw_reply_to=None):
         root = reply_to or None
         if reply_to and reply_in_thread is not False:
             quoted = self._same_chat_message(chat, reply_to) or {}
@@ -5244,6 +5261,15 @@ class Connector:
             # A main-stream quote's root points to the earlier message, not to the topic to reply in.
             if quoted_root not in ("", "0", reply_to) and self._in_topic(quoted, quoted_root):
                 root = quoted_root
+        if isinstance(raw_reply_to, str) and raw_reply_to.strip().startswith(REACTION_REQUEST_PREFIX):
+            try:
+                rechecked = self._resolve_action_reply_to(chat, raw_reply_to)
+                if rechecked != reply_to:
+                    raise RpcError("表情回复目标已变化，无法发送。", "invalid_params")
+            except RpcError:
+                self.store.release_send(key)
+                self._give_back_card(card)
+                raise
         thread_kwargs = {} if reply_in_thread is None else {"reply_in_thread": reply_in_thread}
         # Every file is uploaded before anything is sent: an upload that fails leaves the chat as it was, and the key
         # is given back so the same request may run again. An upload alone is seen by nobody.
@@ -6385,7 +6411,6 @@ class Connector:
                 self._history_chats_synced_at = 0.0
                 self._account_gen += 1
                 self._reaction_failure = None
-                self._active_reactions = {}
             self._clear_guest_progress()
             if self.guest_pace is not None:
                 self.guest_pace.forget()
@@ -6829,6 +6854,25 @@ def _parse_rfc3339(value):
         return int(datetime.fromisoformat(s).timestamp())
     except ValueError:
         return 0
+
+
+def _reaction_fold_key(msg_id, chat_id, chat_kind, topic_id, thread):
+    """Mirrors Hub channel.PluginRunExt + SharesReplyDestination so folded runs match Hub semantics exactly."""
+    msg_id = str(msg_id or "").strip()
+    chat_id = str(chat_id or "").strip()
+    chat_kind = str(chat_kind or "").strip()
+    topic_id = str(topic_id or "").strip()
+    thread = str(thread or "").strip()
+    if (chat_id and not topic_id and chat_kind in ("group", "direct")
+            and (not thread or (msg_id and thread == chat_id + ":" + msg_id))):
+        scope = "chat:" + chat_kind
+    elif thread:
+        scope = "thread:" + thread
+    elif chat_id and topic_id and chat_kind != "direct":
+        scope = "topic"
+    else:
+        return ""
+    return json.dumps([chat_id, topic_id, thread, scope], separators=(",", ":"))
 
 
 def _channel_routing(m, topics=True):

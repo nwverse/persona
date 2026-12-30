@@ -24,7 +24,7 @@ not declare `images_out`, and the local-image answer path is private-chat only.
 
 ## Reaction triggers
 
-A reaction you choose can hand a message to the assistant using the same `larkx` channel routing, chat filters, and reply pipeline as `/agent` once its rule sets `reply_target` to `source_chat` (replacing the command prefix with your reaction, using the rule's `prompt` or the default context-based instruction when blank). Answers return to the original chat or topic with progress reactions and the AI disclosure suffix (top-level group reply overrides do not apply). Legacy `0.28.0–0.30.0` rules without `source_chat` stay schema-valid on upgrade and are paused until explicitly switched.
+A reaction you choose can hand a message to the assistant using the same `larkx` channel routing, chat filters, and reply pipeline as `/agent` once its rule sets `reply_target` to `source_chat` (replacing the command prefix with your reaction, using the rule's `prompt` or the default context-based instruction when blank). Answers return to the original chat or topic with progress reactions and the AI disclosure suffix (subject to `agent_defaults.suffix` and registered `outbound_sender` overrides; top-level group reply overrides do not apply). Legacy `0.28.0–0.30.0` rules without `source_chat` stay schema-valid on upgrade and are paused until explicitly switched.
 This is off until you [add a rule](../../extensions/larkx/README.md#hand-a-message-over-with-a-reaction-0280).
 
 ## Command hooks

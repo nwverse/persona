@@ -302,6 +302,35 @@ class HandOverTest(TriggerCase):
         self.assertEqual(len(self.react("m1")), 1)
         self.assertEqual(self.backend.reactions, [("+", "m1", "OnIt")])
 
+    def test_revalidates_recall_and_chat_filter_under_session_lock_before_claim(self):
+        # Case 1: target is recalled while _agent_images() runs -> must not claim or add OnIt.
+        self.c.on_message(message("m1", "g1", 1, kind="group", text="即将撤回"))
+        orig_images = self.c._agent_images
+
+        def recall_mid_flight(*args):
+            self.c.store.mark_recalled("m1")
+            return orig_images(*args)
+
+        with mock.patch.object(self.c, "_agent_images", recall_mid_flight):
+            self.assertEqual(self.react("m1"), [])
+        self.assert_silent()
+        self.assertFalse(self.c.store.reaction_triggered(ME, "m1", KEY.casefold()))
+
+        # Case 2: routes.json chat filter denies g1 while _agent_images() runs -> must not claim or add OnIt.
+        self.c.on_message(message("m2", "g1", 2, kind="group", text="即将被过滤"))
+        routes_file = os.path.join(self.dir.name, "routes.json")
+
+        def deny_filter_mid_flight(*args):
+            with open(routes_file, "w", encoding="utf-8") as f:
+                json.dump({"group_chat_filters": {"agent": {"mode": "denylist", "chat_ids": ["g1"]}}}, f)
+            os.chmod(routes_file, 0o600)
+            return orig_images(*args)
+
+        with mock.patch.object(self.c, "_agent_images", deny_filter_mid_flight):
+            self.assertEqual(self.react("m2"), [])
+        self.assert_silent()
+        self.assertFalse(self.c.store.reaction_triggered(ME, "m2", KEY.casefold()))
+
     def test_topics_disabled_matches_agent_routing(self):
         self.c.topics = False
         self.c.on_message(message("m1", "g1", 1, kind="group", text="根消息"))
@@ -861,6 +890,57 @@ class AnswerTest(TriggerCase):
         self.c.channel_edit({"contribution": "larkx", "work_receipt": rcpt})
         self.assertIn(("+", "m3", "DONE"), self.backend.reactions)
 
+        # Case 4: Hub folds earlier reaction (f1) into later reaction (f2) sharing the same thread/destination
+        # and answers ONLY the latest anchor f2 -> OnIt must settle to DONE (not stay stuck forever).
+        self.backend.reactions.clear()
+        f1 = self.ask("m4", KEY, position=4)
+        f2 = self.ask("m4", "Pin", position=4)
+        self.answer(f2, ref="r-fold-final")
+        self.assertIn(("+", "m4", "DONE"), self.backend.reactions)
+
+        # Case 5: Hub folds earlier f3 into f4 with work_pending=True -> DONE arrives on f4's receipt edit.
+        self.backend.reactions.clear()
+        self.ask("m5", KEY, position=5)
+        f4 = self.ask("m5", "Pin", position=5)
+        f4_rcpt = self.answer(f4, ref="r-fold-wp", work_pending=True)["work_receipt"]
+        self.assertNotIn(("+", "m5", "DONE"), self.backend.reactions)
+        self.c.channel_edit({"contribution": "larkx", "work_receipt": f4_rcpt})
+        self.assertIn(("+", "m5", "DONE"), self.backend.reactions)
+
+    def test_intermediate_note_keeps_on_it_until_final_answer(self):
+        request = self.ask("m1", KEY)
+        self.answer(request, ref="r-note", kind="note", text="正在处理中...")
+        self.assertEqual(self.backend.reactions, [("+", "m1", "OnIt")])
+        self.answer(request, ref="r-ask", kind="ask", text="补充确认一个细节")
+        self.assertEqual(self.backend.reactions, [("+", "m1", "OnIt")])
+        self.answer(request, ref="r-final", kind="answer", text="处理完成")
+        self.assertEqual(self.backend.reactions, [("+", "m1", "OnIt"), ("-", "m1", "OnIt"), ("+", "m1", "DONE")])
+
+    def test_ordinary_agent_hand_over_failure_cleans_up_on_it_and_active_state(self):
+        self.c.on_message(message("m1", "g1", 1, kind="group", sender=ME, text="/agent 查一下"))
+        with mock.patch.object(connector_mod, "AGENT_RETRY_SECONDS", []), \
+                mock.patch.object(self.hub, "call", side_effect=RuntimeError("hub down")):
+            self.assertFalse(self.c._hand_over(self.c.store.message("m1"), "查一下"))
+        self.assertEqual(self.backend.reactions, [("+", "m1", "OnIt"), ("-", "m1", "OnIt")])
+        self.assertFalse(self.c.store.has_open_reactions_for_target(ME, "m1"))
+
+    def test_progress_and_receipt_state_recovers_across_restart(self):
+        # Part 1: deferred receipt + still-active second reaction survive restart; DONE only after both finish.
+        r1 = self.ask("m1", KEY)
+        r2 = self.ask("m1", "Pin")
+        rcpt1 = self.answer(r1, ref="r-rst-1", work_pending=True)["work_receipt"]
+        # Part 2: two folded unanswered reactions on m2 survive restart; answering latest anchor settles both.
+        self.ask("m2", KEY, position=2)
+        f2 = self.ask("m2", "Pin", position=2)
+        self.c.close()
+        self.start()
+        self.c.channel_edit({"contribution": "larkx", "work_receipt": rcpt1})
+        self.assertNotIn(("+", "m1", "DONE"), self.backend.reactions)
+        self.answer(r2, ref="r-rst-2")
+        self.assertIn(("+", "m1", "DONE"), self.backend.reactions)
+        self.answer(f2, ref="r-rst-fold")
+        self.assertIn(("+", "m2", "DONE"), self.backend.reactions)
+
     def test_second_reaction_on_same_message_swaps_on_it_to_done_again(self):
         first = self.ask("m1", KEY)
         self.answer(first, ref="r-first")
@@ -944,6 +1024,24 @@ class AnswerTest(TriggerCase):
         self.assertEqual(raised.exception.code, "invalid_params")
         self.assertEqual((uploads, self.backend.sent_calls), ([], []))
         self.c._account_id = ME
+
+        # Target recalled during _confirmed() file re-read before upload: fail closed, zero upload,
+        # send claim released, and confirmation card restored.
+        self.c.actions_describe({"name": "larkx_send", "args": {"chat": "g1", "image": img_path, "reply_to": request}})
+        orig_confirmed = self.c._confirmed
+
+        def recall_during_confirm(*a, **kw):
+            out = orig_confirmed(*a, **kw)
+            self.c.on_message(dict(message("m1", "g1", 1, kind="group"), recalled=True))
+            return out
+
+        with mock.patch.object(self.c, "_confirmed", recall_during_confirm), self.assertRaises(RpcError) as raised:
+            self.c.actions_do({"name": "larkx_send", "request_id": "act-recalled-confirm",
+                               "args": {"chat": "g1", "image": img_path, "reply_to": request}})
+        self.assertEqual(raised.exception.code, "invalid_params")
+        self.assertEqual((uploads, self.backend.sent_calls), ([], []))
+        self.assertFalse(self.c.store.claimed("act-recalled-confirm"))
+        self.assertTrue(bool(self.c._cards))
 
     def test_legacy_ddl_without_chat_or_target_migrates_and_refuses_auto_reply(self):
         legacy_dir = tempfile.TemporaryDirectory()
@@ -1030,6 +1128,71 @@ class AnswerTest(TriggerCase):
         self.assertEqual(raised.exception.code, "cannot_send")
 
         self.assertEqual((offered, self.backend.sent_calls), ([], []))
+
+    def test_outbound_sender_revalidates_after_body_check_and_does_not_offer_recalled_target(self):
+        request = self.ask("m1", KEY)
+        self.c.set_outbound_contributions({"outbound_sender": [{"extension": "ext-a"}]})
+        received_offers = []
+        waiter_ready = threading.Event()
+
+        def waiter():
+            waiter_ready.set()
+            received_offers.append(self.c.outbound_claim("ext-a", wait=1))
+
+        t = threading.Thread(target=waiter)
+        t.start()
+        waiter_ready.wait(2)
+        deadline = time.time() + 2
+        while not self.c._outbound_waiters and time.time() < deadline:
+            time.sleep(0.005)
+        orig_mentions = self.c._context_mentions
+
+        def recall_during_body_check(*a, **kw):
+            self.c.store.mark_recalled("m1")
+            return orig_mentions(*a, **kw)
+
+        with mock.patch.object(self.c, "_context_mentions", recall_during_body_check), \
+                self.assertRaises(RpcError) as raised:
+            self.answer(request, ref="r-ob-recalled", text="结果 @小明")
+        self.assertEqual(raised.exception.code, "cannot_send")
+        # Wake or join waiter; it must receive NO offer and no delivery row or stuck claim may remain.
+        with self.c._outbound_lock:
+            for w in list(self.c._outbound_waiters):
+                w["event"].set()
+        t.join(5)
+        self.assertEqual(received_offers, [None])
+        self.assertIsNone(self.c.store.outbound_delivery("channel:r-ob-recalled"))
+        self.assertFalse(self.c.store.claimed("channel:r-ob-recalled"))
+        self.assertEqual(self.backend.sent_calls, [])
+
+    def test_channel_send_refuses_unknown_or_contradictory_chat_kind_evidence(self):
+        # Case 1: originally DM c1, then chat record turns group while group filter denies c1 -> fail closed.
+        req_dm = self.ask("d1", KEY, chat="c1", kind="dm", position=1)
+        routes_file = os.path.join(self.dir.name, "routes.json")
+        with open(routes_file, "w", encoding="utf-8") as f:
+            json.dump({"group_chat_filters": {"agent": {"mode": "denylist", "chat_ids": ["c1"]}}}, f)
+        os.chmod(routes_file, 0o600)
+        self.c.store._do("UPDATE chats SET kind = 'group' WHERE id = 'c1'")
+        with self.assertRaises(RpcError) as raised:
+            self.answer(req_dm, ref="r-kind-conflict-1")
+        self.assertEqual(raised.exception.code, "cannot_send")
+        os.remove(routes_file)
+
+        # Case 2: originally group g1, then another message arrives claiming g1 is dm (said_otherwise becomes True).
+        req_g = self.ask("m1", KEY, position=1)
+        self.c.on_message(message("m_dm_conflict", "g1", 2, kind="dm"))
+        with self.assertRaises(RpcError) as raised:
+            self.answer(req_g, ref="r-kind-conflict-2")
+        self.assertEqual(raised.exception.code, "cannot_send")
+
+        # Case 3: unknown chat kind in both chat row and message row -> fail closed.
+        self.c.store._do("DELETE FROM messages WHERE id = 'm_dm_conflict'")
+        self.c.store._do("UPDATE chats SET kind = '' WHERE id = 'g1'")
+        self.c.store._do("UPDATE messages SET said_kind = '' WHERE id = 'm1'")
+        with self.assertRaises(RpcError) as raised:
+            self.answer(req_g, ref="r-kind-unknown")
+        self.assertEqual(raised.exception.code, "cannot_send")
+        self.assertEqual(self.backend.sent_calls, [])
 
     def test_invalid_missing_or_wrong_account_answer_is_refused(self):
         request = self.ask("m1", KEY)
@@ -1254,7 +1417,7 @@ class WorkerTest(TriggerCase):
 
 
 class PluginTest(unittest.TestCase):
-    def plugin(self, config, backend_cls=Backend):
+    def plugin(self, config, backend_cls=Backend, locale=None):
         with open(os.path.join(os.path.dirname(__file__), "..", "persona-extension.json"), encoding="utf-8") as f:
             manifest = json.load(f)
         folder = tempfile.TemporaryDirectory()
@@ -1263,7 +1426,10 @@ class PluginTest(unittest.TestCase):
         plugin = Plugin(manifest, lambda *_: self.backend)
         plugin.peer = mock.Mock()
         plugin.peer.call.return_value = {}
-        plugin.initialize({"protocol": 1, "extension": {"data_dir": folder.name}, "config": config})
+        init = {"protocol": 1, "extension": {"data_dir": folder.name}, "config": config}
+        if locale is not None:
+            init["hub"] = {"locale": locale}
+        plugin.initialize(init)
         self.addCleanup(plugin.connector.close)
         return plugin
 
@@ -1281,21 +1447,28 @@ class PluginTest(unittest.TestCase):
         self.assertEqual(raised.exception.code, "invalid_params")
 
     def test_legacy_rules_pause_on_upgrade_with_status_guide_and_never_reply_in_chat(self):
-        plugin = self.plugin({"reaction_triggers": [
+        legacy_cfg = {"reaction_triggers": [
             {"emoji": KEY},
             {"emoji": "Pin", "reply_target": "private"},
             {"emoji": "LGTM", "reply_target": "self_chat"},
-        ]})
-        c = plugin.connector
-        self.assertIsNone(c.reaction_triggers)
-        self.assertTrue(c._ready.wait(5))
-        self.backend.poll = "done"
-        self.assertTrue(c.login_step({"step": "scan"})["done"])
-        self.assertTrue(self.backend.linked_done.wait(5))
-        status = plugin.handle("connector.status", {"contribution": "larkx"})
-        guide = "\n".join(status.get("guide") or [])
-        self.assertIn("3 条表情触发规则", guide)
-        self.assertIn("回复到原会话", guide)
+        ]}
+        for locale, expected in (
+            ("zh-Hans", ("3 条表情触发规则", "回复到原会话")),
+            ("en", ("3 reaction trigger rule(s)", "Reply in original chat (same as /agent)")),
+            ("ja", ("3 件のリアクション起動ルール", "元のチャットに返信（/agent と同じ）")),
+        ):
+            with self.subTest(locale=locale):
+                plugin = self.plugin(legacy_cfg, locale=locale)
+                c = plugin.connector
+                self.assertIsNone(c.reaction_triggers)
+                self.assertTrue(c._ready.wait(5))
+                self.backend.poll = "done"
+                self.assertTrue(c.login_step({"step": "scan"})["done"])
+                self.assertTrue(self.backend.linked_done.wait(5))
+                status = plugin.handle("connector.status", {"contribution": "larkx"})
+                guide = "\n".join(status.get("guide") or [])
+                for snippet in expected:
+                    self.assertIn(snippet, guide)
 
     def test_only_the_main_larkx_channel_is_accepted(self):
         plugin = self.plugin({"reaction_triggers": [{"emoji": KEY, "reply_target": "source_chat"}]},

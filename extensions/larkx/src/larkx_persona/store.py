@@ -31,6 +31,10 @@ CREATE INDEX IF NOT EXISTS outbound_deliveries_deadline ON outbound_deliveries (
 CREATE TABLE IF NOT EXISTS pending_reactions (
   account TEXT NOT NULL, request TEXT NOT NULL, receipt TEXT NOT NULL UNIQUE, target TEXT NOT NULL DEFAULT '',
   PRIMARY KEY (account, request));
+CREATE TABLE IF NOT EXISTS active_reactions (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT, account TEXT NOT NULL, target TEXT NOT NULL, request TEXT NOT NULL,
+  fold_key TEXT NOT NULL DEFAULT '', created_at REAL NOT NULL, UNIQUE (account, request));
+CREATE INDEX IF NOT EXISTS active_reactions_target ON active_reactions (account, target);
 CREATE TABLE IF NOT EXISTS guest_requests (
   id TEXT PRIMARY KEY, chat TEXT NOT NULL, sender TEXT NOT NULL, claimed INTEGER NOT NULL DEFAULT 0,
   created_at REAL NOT NULL DEFAULT 0, account TEXT NOT NULL DEFAULT '');
@@ -59,6 +63,8 @@ CREATE TABLE IF NOT EXISTS reactions (
 # How long a reaction that already handed its message over is remembered. Longer than any message is kept, so taking
 # the reaction off and putting it back on does not hand the message over again once the message itself is pruned.
 REACTION_TRIGGER_KEEP_SECONDS = 400 * 86400
+# Matches the hub's RunMost (4 hours): an unanswered in-flight run older than this never blocks DONE forever.
+ACTIVE_REACTION_TTL_SECONDS = 4 * 3600
 
 
 _UPSERT_FEED_CHAT_SQL = """
@@ -605,6 +611,10 @@ class Store:
             self._db.execute(
                 "DELETE FROM pending_reactions WHERE COALESCE(NULLIF(target, ''), request) NOT IN (SELECT id FROM messages)"
             )
+            self._db.execute(
+                "DELETE FROM active_reactions WHERE target NOT IN (SELECT id FROM messages) OR created_at < ?",
+                (time.time() - ACTIVE_REACTION_TTL_SECONDS,),
+            )
             self._db.execute("DELETE FROM guest_requests WHERE id NOT IN (SELECT id FROM messages)")
             self._db.execute("DELETE FROM trusted_requests WHERE id NOT IN (SELECT id FROM messages)")
             self._db.execute("DELETE FROM agent_delivery_modes WHERE request NOT IN (SELECT id FROM messages)")
@@ -753,6 +763,62 @@ class Store:
             " AND COALESCE(NULLIF(target, ''), request) = ? LIMIT 1",
             account, str(target),
         ) is not None
+
+    def start_active_reaction(self, account, target, request, fold_key, now):
+        """Persist an in-flight progress reaction with monotonic hand-over order across restarts."""
+        with self._lock, self._db:
+            self._db.execute(
+                "DELETE FROM active_reactions WHERE account = ? AND request = ?",
+                (account, str(request)),
+            )
+            self._db.execute(
+                "INSERT INTO active_reactions (account, target, request, fold_key, created_at)"
+                " VALUES (?, ?, ?, ?, ?)",
+                (account, str(target), str(request), str(fold_key or ""), float(now)),
+            )
+
+    def set_active_reaction_fold_key(self, account, request, fold_key):
+        self._do(
+            "UPDATE active_reactions SET fold_key = ? WHERE account = ? AND request = ?",
+            str(fold_key or ""), account, str(request),
+        )
+
+    def remove_active_reaction(self, account, request):
+        self._do("DELETE FROM active_reactions WHERE account = ? AND request = ?", account, str(request))
+
+    def settle_active_reaction(self, account, target, request):
+        """Remove request from active_reactions together with any strictly earlier unanswered runs on the same
+        (account, target, fold_key) that the hub may have folded into request. Never touches pending_reactions."""
+        with self._lock, self._db:
+            row = self._db.execute(
+                "SELECT seq, fold_key FROM active_reactions WHERE account = ? AND request = ?",
+                (account, str(request)),
+            ).fetchone()
+            self._db.execute(
+                "DELETE FROM active_reactions WHERE account = ? AND request = ?",
+                (account, str(request)),
+            )
+            if row is not None and row["fold_key"]:
+                self._db.execute(
+                    "DELETE FROM active_reactions WHERE account = ? AND target = ? AND fold_key = ? AND seq < ?",
+                    (account, str(target), row["fold_key"], row["seq"]),
+                )
+
+    def has_open_reactions_for_target(self, account, target, now=None):
+        """True when any non-expired active run or deferred work receipt remains for (account, target)."""
+        cutoff = (time.time() if now is None else float(now)) - ACTIVE_REACTION_TTL_SECONDS
+        with self._lock:
+            has_active = self._db.execute(
+                "SELECT 1 FROM active_reactions WHERE account = ? AND target = ? AND created_at >= ? LIMIT 1",
+                (account, str(target), cutoff),
+            ).fetchone() is not None
+            if has_active:
+                return True
+            return self._db.execute(
+                "SELECT 1 FROM pending_reactions WHERE account = ?"
+                " AND COALESCE(NULLIF(target, ''), request) = ? LIMIT 1",
+                (account, str(target)),
+            ).fetchone() is not None
 
     def claim_reaction_trigger(self, account, message, emoji, request, chat, now):
         """Takes one (account, message, emoji) for a hand-over; False when it was taken before, by an earlier run too.

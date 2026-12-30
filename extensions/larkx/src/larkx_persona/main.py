@@ -148,7 +148,7 @@ class Plugin:
                     "reaction triggers: %d legacy or unconfirmed rule(s) paused after unifying with /agent; "
                     "set reply_target to 'source_chat' to enable replies in the original chat" % legacy_reaction_count
                 )
-                self.connector.reaction_trigger_hints = [legacy_reaction_trigger_hint(legacy_reaction_count)]
+                self.connector.reaction_trigger_hints = [legacy_reaction_trigger_hint(legacy_reaction_count, locale=locale)]
             self.connector.topics = config.get("agent_group_topics", True) is not False
             self.connector.reply_in_thread = config.get("agent_reply_in_thread", True) is not False
             self.connector.quoted_reply_target = normalize_quoted_reply_target(config.get("agent_quoted_reply_target"))

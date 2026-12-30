@@ -343,6 +343,16 @@ class ManifestTest(unittest.TestCase):
         self.assertEqual((channel["kind"], channel["connector"]), ("im", "larkx"))
         self.assertTrue(channel["capabilities"].get("threads"))
         self.assertTrue(channel["capabilities"].get("push"))
+        folder = Path(__file__).resolve().parents[1] / "l10n"
+        descriptions = set()
+        for language in ("en", "ja", "zh-Hans"):
+            data = json.loads((folder / (language + ".json")).read_text(encoding="utf-8"))
+            self.assertNotIn("larkx_reaction", data.get("channel") or {})
+            entry = data["channel"]["larkx"]
+            self.assertTrue(entry["name"] and entry["description"])
+            self.assertLessEqual(len(entry["name"]), 40)
+            descriptions.add(entry["description"])
+        self.assertEqual(len(descriptions), 3)
 
     def test_guest_rules_are_optional_localized_scalar_rows(self):
         for key, identity in (("guest_sender_rules", "sender_id"), ("guest_group_rules", "chat_id")):
