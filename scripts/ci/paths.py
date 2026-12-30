@@ -94,12 +94,36 @@ def _web_files(root):
                 yield path
 
 
+_GIT_DIRS = {}
+
+
+def _git_dirs(root):
+    """Tracked directories at HEAD, cached per root, so sparse checkouts still recognize directories outside the cone."""
+    root = Path(root)
+    key = root.resolve()
+    if key in _GIT_DIRS:
+        return _GIT_DIRS[key]
+    dirs = frozenset()
+    try:
+        result = subprocess.run(
+            ["git", "-C", str(root), "ls-tree", "-r", "-d", "-z", "--name-only", "HEAD"],
+            capture_output=True,
+            timeout=30,
+        )
+        if result.returncode == 0:
+            dirs = frozenset(name for name in result.stdout.decode("utf-8", "surrogateescape").split("\0") if name)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    _GIT_DIRS[key] = dirs
+    return dirs
+
+
 def _pattern(root, target):
     """A named path as an fnmatch pattern: up to its first wildcard or ${…} part; a directory covers what is in it."""
     wildcard = _WILDCARD.search(target)
     if wildcard:
         return target[:wildcard.start()] + "*"
-    if target.endswith("/") or (root / target).is_dir():
+    if target.endswith("/") or (root / target).is_dir() or target in _git_dirs(root):
         return target.rstrip("/") + "/**"
     return target
 
@@ -165,7 +189,16 @@ def web_inputs(root=ROOT):
     root = Path(root)
     found = set()
     for file in web_scan(root):
-        found.update(p for p in _read_patterns(root, file) if not p.startswith("web/"))
+        for target in file.named:
+            if target == "web" or target.startswith("web/"):
+                if target.endswith(".json"):
+                    refs = set()
+                    _schema_refs(root, target, refs)
+                    found.update(p for p in refs if not p.startswith("web/"))
+                continue
+            added = set()
+            _add_read(root, target, added)
+            found.update(p for p in added if not p.startswith("web/"))
     return _minimal(found)
 
 
@@ -404,6 +437,119 @@ def select_lanes(paths, lanes="auto", all_platforms=False):
     return {name: name in requested for name in FILTERS}
 
 
+def _commit_oid(ref):
+    result = subprocess.run(
+        ["git", "rev-parse", "--verify", "--quiet", "--end-of-options", f"{ref}^{{commit}}"],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    return result.stdout.strip() if result.returncode == 0 else None
+
+
+def _has_merge_base(base_oid):
+    result = subprocess.run(
+        ["git", "merge-base", base_oid, "HEAD"],
+        capture_output=True,
+        timeout=30,
+    )
+    return result.returncode == 0
+
+
+def _shallow_commits():
+    result = subprocess.run(["git", "rev-parse", "--git-path", "shallow"], capture_output=True, text=True, timeout=30)
+    if result.returncode != 0:
+        return set()
+    shallow_path = Path(result.stdout.strip())
+    if not shallow_path.is_file():
+        return set()
+    return set(shallow_path.read_text(encoding="utf-8", errors="replace").split())
+
+
+def _range_hits_shallow(base_oid):
+    shallow = _shallow_commits()
+    if not shallow:
+        return False
+    result = subprocess.run(["git", "rev-list", f"{base_oid}..HEAD"], capture_output=True, text=True, timeout=30)
+    if result.returncode != 0:
+        return True
+    return bool(shallow.intersection(result.stdout.split()))
+
+
+def _fetch_refspec(ref):
+    if ref == "origin/main":
+        return "+refs/heads/main:refs/remotes/origin/main"
+    if ref.startswith("origin/"):
+        branch = ref[len("origin/"):]
+        return f"+refs/heads/{branch}:refs/remotes/origin/{branch}"
+    return ref
+
+
+def _git_fetch(*args):
+    subprocess.run(
+        ["git", "-c", "protocol.version=2", "fetch", "--no-tags", "--filter=blob:none", *args],
+        check=True,
+        stdout=sys.stderr,
+        timeout=180,
+    )
+
+
+def ensure_base(base, *, full_range=False, fetch_origin_main=False):
+    """Ensure `base` resolves locally and shares a merge-base with HEAD in a shallow/partial checkout.
+
+    Fetches only the targeted commit/branch (never all remote branches or tags). When `full_range` is True,
+    also deepens HEAD until every commit in `<base>..HEAD` is un-grafted so commit-message privacy scans and
+    ratchet ancestry checks see the complete branch history.
+    """
+    head_oid = _commit_oid("HEAD")
+    base_oid = _commit_oid(base)
+    if base_oid is None:
+        _git_fetch("--depth=50", "origin", _fetch_refspec(base))
+        base_oid = _commit_oid(base)
+    if base_oid is None:
+        raise RuntimeError(f"Could not resolve base commit {base!r} after targeted fetch")
+
+    if fetch_origin_main and _commit_oid("origin/main") is None:
+        try:
+            _git_fetch("--depth=1", "origin", "+refs/heads/main:refs/remotes/origin/main")
+        except subprocess.CalledProcessError:
+            pass
+
+    if not _has_merge_base(base_oid):
+        # Deepen both ends in bounded steps before falling back to single-ref unshallow.
+        for deepen in (50, 200):
+            if head_oid:
+                _git_fetch(f"--deepen={deepen}", "origin", head_oid)
+            _git_fetch(f"--deepen={deepen}", "origin", _fetch_refspec(base))
+            if _has_merge_base(base_oid):
+                break
+        if not _has_merge_base(base_oid):
+            is_shallow = subprocess.run(
+                ["git", "rev-parse", "--is-shallow-repository"],
+                capture_output=True, text=True, timeout=30,
+            ).stdout.strip() == "true"
+            extra = ["--unshallow"] if is_shallow else []
+            refspecs = [r for r in dict.fromkeys([head_oid, _fetch_refspec(base)]) if r]
+            _git_fetch(*extra, "origin", *refspecs)
+
+    if full_range and _range_hits_shallow(base_oid):
+        for deepen in (50, 200):
+            if head_oid:
+                _git_fetch(f"--deepen={deepen}", "origin", head_oid)
+            if not _range_hits_shallow(base_oid):
+                break
+        if _range_hits_shallow(base_oid):
+            is_shallow = subprocess.run(
+                ["git", "rev-parse", "--is-shallow-repository"],
+                capture_output=True, text=True, timeout=30,
+            ).stdout.strip() == "true"
+            extra = ["--unshallow"] if is_shallow else []
+            refspecs = [r for r in dict.fromkeys([head_oid, _fetch_refspec(base)]) if r]
+            _git_fetch(*extra, "origin", *refspecs)
+
+    return base_oid
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--base")
@@ -411,6 +557,10 @@ def main():
     parser.add_argument("--lanes", default="auto", help="auto, all, or comma-separated " + ",".join(LANES))
     parser.add_argument("--exclude", default="", help="comma-separated lanes to force false after selection")
     parser.add_argument("--print-base", action="store_true")
+    parser.add_argument("--fetch-base", action="store_true",
+                        help="in a shallow checkout, fetch only the target base/HEAD history needed for merge-base")
+    parser.add_argument("--fetch-full-range", action="store_true",
+                        help="with --fetch-base, also deepen HEAD so every commit in <base>..HEAD and origin/main is available")
     parser.add_argument("--web-inputs", action="store_true", help="print the files outside web/ that web/src and its tests read")
     parser.add_argument("--web-plan", action="store_true",
                         help="read changed paths from stdin, one per line, and print check-fast's web check: "
@@ -449,6 +599,8 @@ def main():
     event = json.loads(Path(event_path).read_text()) if event_path else {}
     parents = head_parents() if not args.base and "pull_request" in event else ()
     base = resolve_base(args.base, event, parents)
+    if args.fetch_base:
+        ensure_base(base, full_range=args.fetch_full_range, fetch_origin_main=args.fetch_full_range)
     if args.print_base:
         # Resolve to a commit before exposing it to guards or path selection.
         sha = subprocess.check_output(["git", "rev-parse", "--verify", "--end-of-options", f"{base}^{{commit}}"], timeout=30).decode().strip()
