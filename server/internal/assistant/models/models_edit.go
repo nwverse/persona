@@ -730,7 +730,7 @@ func (s *Component) ValidateModel(ctx context.Context, p ModelPurpose, b assista
 	if p.ID == kb.PurposeMeetingRoom && !s.roomClaudeCode(ctx, p.MachineID, b.Provider, providers) {
 		return errMeetingRoomClaudeOnly // before anything else: Codex, a runtime, a Responses or Chat connection
 	}
-	// New Agents' default on a runtime's launcher the provider list leaves out (agentNewProvider).
+	// Runtime Agent defaults must match the live start picker, not an old discovery snapshot.
 	runtimeAgentDefault := false
 	if headlessPurpose(p) && p.MachineID != "" {
 		// Model settings and the picker share the current machine's merged launchers, not the global discovery cache.
@@ -802,9 +802,12 @@ func (s *Component) ValidateModel(ctx context.Context, p ModelPurpose, b assista
 		// The provider list leaves out a runtime's launchers (listedRCLauncher): New Agents may default to one a
 		// computer's New Agent picker offers (#44338), as the main chat may (#11772). The picker's description of it
 		// stands in for the provider below (model probe, effort, permission mode).
-		if provider == nil && p.ID == "agent.new" {
-			if provider = s.agentNewProvider(ctx, b.Provider, p.MachineID); provider != nil {
+		if p.ID == "agent.new" && provider == nil {
+			if provider = s.agentNewRuntimeProvider(ctx, b.Provider); provider != nil {
 				runtimeAgentDefault = true
+				if b.Model != "" && s.runtimeAgentModelMachine(ctx, *provider) == "" {
+					return i18n.Err("assistant-models.err_provider_missing")
+				}
 			}
 		}
 		if provider == nil {
@@ -917,7 +920,9 @@ func (s *Component) ValidateModel(ctx context.Context, p ModelPurpose, b assista
 		// the model through its session's settings (models_desktop.go).
 		if (b.Model != "" || roles != nil) && !s.desktopAppProvider(ctx, b.Provider) && (provider == nil || provider.Kind != proto.KindFallback) {
 			machine := ""
-			if p.MachineID == "" {
+			if runtimeAgentDefault {
+				machine = s.runtimeAgentModelMachine(ctx, *provider)
+			} else if p.MachineID == "" {
 				// Like the model picker, unbound purposes use an online candidate;
 				// with none available, saving leaves the model unverified.
 				machine, _ = s.pickMachine(ctx, provider.Machines, "")
@@ -935,6 +940,12 @@ func (s *Component) ValidateModel(ctx context.Context, p ModelPurpose, b assista
 				params := map[string]any{"model": b.Model}
 				if headlessPurpose(p) {
 					params["purpose"] = "assistant"
+				} else if runtimeAgentDefault {
+					if d, ok := s.host.Device(ctx, machine); ok {
+						if host := AgentStartHost(d, ""); host != "" {
+							params["host"] = host
+						}
+					}
 				}
 				// Older nodes only check --model. A role preflight can veto the
 				// edit, never attest that a future session will accept the roles.
@@ -973,9 +984,9 @@ func (s *Component) ValidateModel(ctx context.Context, p ModelPurpose, b assista
 						return errLarkAgentLauncher
 					}
 				case "agent.new":
-					// A runtime's launcher answers with its own agent (kiro, dsh…), the one its picker entry names.
-					runtimeAgent := runtimeAgentDefault && result.Agent != "" && result.Agent == provider.Agent
-					if !runtimeAgent && result.Agent != "claude" && result.Agent != "codex" && result.Agent != "agy" && result.Agent != "omp" && result.Agent != "traex" {
+					// A runtime must answer as the agent the picker advertised, even if a namesake could otherwise run.
+					if runtimeAgentDefault && result.Agent != provider.Agent || !runtimeAgentDefault &&
+						result.Agent != "claude" && result.Agent != "codex" && result.Agent != "agy" && result.Agent != "omp" && result.Agent != "traex" {
 						return i18n.Err("assistant-models.err_agent_launcher")
 					}
 				case kb.PurposeMeetingRoom:

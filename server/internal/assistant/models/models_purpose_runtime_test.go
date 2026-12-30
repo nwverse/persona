@@ -1,6 +1,7 @@
 package models
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -123,11 +124,21 @@ func TestAssistantPurposeRuntimeCandidates(t *testing.T) {
 	}
 	for _, tc := range []struct{ id, role string }{
 		{"assistant?view=inheritance", "full"}, {PurposeMain + "?view=inheritance", "full"},
-		{"agent.new", "full"}, {PurposeAgent, "full"}, {"assistant", roleExtension},
+		{"agent.new?view=inheritance", "full"}, {PurposeAgent, "full"}, {"assistant", roleExtension},
 	} {
 		got := getPurposeRuntimeDetail(t, f, tc.id, tc.role)
 		if slices.Contains(got.Purpose.ProviderIDs, purposeRuntimeProvider) || purposeRuntimeHasProvider(got.Providers, purposeRuntimeProvider) {
 			t.Errorf("purpose %s (%s) was enriched with %s", tc.id, tc.role, purposeRuntimeProvider)
+		}
+	}
+	agent := getPurposeRuntimeDetail(t, f, "agent.new", "full")
+	for _, id := range []string{purposeRuntimeProvider, "launcher.agent-only"} {
+		i := slices.IndexFunc(agent.Providers, func(v ModelProvider) bool { return v.ID == id })
+		if i < 0 || !slices.Contains(agent.Purpose.ProviderIDs, id) {
+			t.Fatalf("agent.new did not offer %q: %+v", id, agent)
+		}
+		if provider := agent.Providers[i]; provider.Model != "" || !slices.Equal(provider.Machines, []string{"server"}) {
+			t.Errorf("agent.new provider = %+v, want only the server catalog and no inferred model", provider)
 		}
 	}
 	var catalog inheritanceCatalog
@@ -160,12 +171,90 @@ func markPurposeRuntimeMachineOffline(f *serviceHost) {
 	}
 }
 
+func TestLegacyAntigravityProviderCatalogRemainsAvailable(t *testing.T) {
+	_, f := purposeRuntimeFixture(t)
+	f.mu.Lock()
+	f.zshrc["server"] = append(f.zshrc["server"], proto.Launcher{Name: "agy", Agent: "agy", Source: "agy", Assistant: true})
+	f.mu.Unlock()
+	const modelID = "gemini-4-neon-high"
+	f.answerNode(assistantwire.DeviceLaunchersModels, func(device string, raw json.RawMessage) (any, error) {
+		var p struct{ Name, Purpose string }
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		if device != "server" || p.Name != "agy" || p.Purpose != "" {
+			return nil, fmt.Errorf("legacy agy catalog changed routing: %s %+v", device, p)
+		}
+		return proto.LauncherModels{Agent: "agy", Models: []proto.AgentModel{{ID: modelID}}}, nil
+	})
+	for _, query := range []string{"", "?machine=server"} {
+		var out struct {
+			proto.LauncherModels
+			Machine string `json:"machine"`
+		}
+		readPurposeRuntimeJSON(t, purposeRuntimeRequest(f, http.MethodGet, "/providers/launcher.agy/models"+query, "full", ""), &out)
+		if out.Machine != "server" || out.Agent != "agy" || len(out.Models) != 1 || out.Models[0].ID != modelID || out.ModelPolicy != proto.ModelPolicyFixed {
+			t.Fatalf("legacy agy catalog %q lost policy or rows: %+v", query, out)
+		}
+	}
+	markPurposeRuntimeMachineOffline(f)
+	got := getPurposeRuntimeDetail(t, f, "assistant", "full")
+	if !purposeRuntimeHasProvider(got.Providers, "launcher.agy") {
+		t.Errorf("legacy agy provider missing while its machine is offline: %+v", got.Providers)
+	}
+}
+
+func TestAgentDefaultRuntimeRequiresCompleteFleetInventory(t *testing.T) {
+	s, f := purposeRuntimeFixture(t)
+	for _, scenario := range []string{"timeout", "partial", "missing", "conflicting"} {
+		t.Run(scenario, func(t *testing.T) {
+			f.answerNode(assistantwire.DeviceLaunchersList, func(device string, _ json.RawMessage) (any, error) {
+				if device == "server" {
+					return LauncherListing{Launchers: []proto.Launcher{{Name: "agent-only", Source: "dsh", Agent: "dsh"}}}, nil
+				}
+				switch scenario {
+				case "timeout":
+					return nil, context.DeadlineExceeded
+				case "partial":
+					return LauncherListing{Partial: true, Launchers: []proto.Launcher{}}, nil
+				case "missing":
+					return LauncherListing{}, nil
+				default:
+					return LauncherListing{Launchers: []proto.Launcher{{Name: "agent-only", Source: "kiro", Agent: "kiro"}}}, nil
+				}
+			})
+			before := modelRecordOf(t, s, "agent.new")
+			detail := getPurposeRuntimeDetail(t, f, "agent.new", "full")
+			if purposeRuntimeHasProvider(detail.Providers, "launcher.agent-only") || slices.Contains(detail.Purpose.ProviderIDs, "launcher.agent-only") {
+				t.Fatalf("unsafe global candidate survived %s: %+v", scenario, detail)
+			}
+			patch := fmt.Sprintf(`{"revision":%d,"provider":"launcher.agent-only","model":"fixture/coding"}`, before.Revision)
+			w := purposeRuntimeRequest(f, http.MethodPatch, "/purposes/agent.new", "full", patch)
+			if w.Code != http.StatusBadRequest {
+				t.Fatalf("global save accepted %s inventory: %d %s", scenario, w.Code, w.Body)
+			}
+			if after := modelRecordOf(t, s, "agent.new"); !reflect.DeepEqual(after, before) {
+				t.Fatalf("refused global save changed the record: %+v -> %+v", before, after)
+			}
+			f.mu.Lock()
+			probed := slices.ContainsFunc(f.calls, func(call assistantwire.DeviceCall) bool {
+				return call.Method == assistantwire.DeviceLaunchersModelCheck
+			})
+			f.mu.Unlock()
+			if probed {
+				t.Fatal("unsafe global save reached a model check")
+			}
+		})
+	}
+}
+
 func TestAssistantPurposeRuntimeModelCatalog(t *testing.T) {
 	_, f := purposeRuntimeFixture(t)
 	want := []proto.AgentModel{
 		{ID: "fixture/alpha", Name: "Fixture Alpha", Default: true, Efforts: []string{"medium", "high"}, DefaultEffort: "medium"},
 		{ID: "fixture/beta", Name: "Fixture Beta", Efforts: []string{"low"}, DefaultEffort: "low"},
 	}
+	agentModels := []proto.AgentModel{{ID: "fixture/coding", Name: "Fixture Coding", Efforts: []string{"high"}}}
 	f.answerNode(assistantwire.DeviceLaunchersModels, func(device string, raw json.RawMessage) (any, error) {
 		var p struct{ Name, Purpose string }
 		if err := json.Unmarshal(raw, &p); err != nil {
@@ -173,6 +262,9 @@ func TestAssistantPurposeRuntimeModelCatalog(t *testing.T) {
 		}
 		if device == "server" && p.Name == "dsh" && p.Purpose == "assistant" {
 			return proto.LauncherModels{Agent: "dsh", Models: want, EffortRule: proto.EffortRuleListed}, nil
+		}
+		if device == "server" && p.Name == "agent-only" && p.Purpose == "" {
+			return proto.LauncherModels{Agent: "dsh", Models: agentModels, EffortRule: proto.EffortRuleListed}, nil
 		}
 		// A query that is routed anywhere else appears successful but returns a different catalog.
 		return proto.LauncherModels{Agent: "dsh", Models: []proto.AgentModel{{ID: "fixture/unrelated"}}}, nil
@@ -206,6 +298,9 @@ func TestAssistantPurposeRuntimeModelCatalog(t *testing.T) {
 		{"unknown machine", "dsh", "?machine=missing-box", "full"},
 		{"other machine's runtime", "other-runtime", "?machine=server", "full"},
 		{"runtime without assistant capability", "agent-only", "?machine=server", "full"},
+		{"coding query without machine", "agent-only", "?purpose=agent.new", "full"},
+		{"coding query on non-reader machine", "dsh", "?purpose=agent.new&machine=" + purposeRuntimeOther, "full"},
+		{"extension coding query", "agent-only", "?purpose=agent.new&machine=server", roleExtension},
 		{"external adapter", purposeRuntimeExternal, "?machine=server", "full"},
 		{"extension role", "dsh", "?machine=server", roleExtension},
 		{"missing role", "dsh", "?machine=server", ""},
@@ -220,11 +315,20 @@ func TestAssistantPurposeRuntimeModelCatalog(t *testing.T) {
 			}
 		})
 	}
+	// Decode into a fresh destination: JSON decoding reuses slice elements, leaving omitted fields intact.
+	var coding struct {
+		proto.LauncherModels
+		Machine string `json:"machine"`
+	}
+	readPurposeRuntimeJSON(t, purposeRuntimeRequest(f, http.MethodGet, path("agent-only", "?purpose=agent.new&machine=server"), "full", ""), &coding)
+	if coding.Machine != "server" || !reflect.DeepEqual(coding.Models, agentModels) || countModelCalls() != 2 {
+		t.Fatalf("agent-only catalog returned %+v; calls = %d", coding, countModelCalls())
+	}
 
 	// The bound machine's cached launcher must not let an offline lookup reach either node.
 	markPurposeRuntimeMachineOffline(f)
 	w := purposeRuntimeRequest(f, http.MethodGet, path("dsh", "?machine=server"), "full", "")
-	if w.Code != http.StatusNotFound || countModelCalls() != 1 {
+	if w.Code != http.StatusNotFound || countModelCalls() != 2 {
 		t.Fatalf("offline runtime lookup: status %d, total catalog calls %d; want 404 with no new call", w.Code, countModelCalls())
 	}
 }

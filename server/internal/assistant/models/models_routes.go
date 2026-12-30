@@ -57,7 +57,7 @@ func (c *Component) describeModelPurpose(ctx context.Context, p ModelPurpose, pr
 	if p.CanDisable = assistantwire.PurposeCanDisable(id); p.CanDisable {
 		p.Disabled = c.PurposeDisabled(ctx, id)
 	}
-	// These launchers passed the machine's Assistant picker rules, which use live capabilities not in the catalog.
+	// These sources passed the appropriate live machine picker, using capabilities not in the saved catalog.
 	catalogProviders := providers
 	if len(pickerProviders) > 0 {
 		providers = append(slices.Clone(providers), pickerProviders...)
@@ -483,13 +483,39 @@ func (c *Component) ModelConfigRoutes() {
 	})
 	detail := func(ctx context.Context, w http.ResponseWriter, r *http.Request) {
 		providers := c.ModelProviders(ctx)
+		inheritanceProviders := providers
 		p, err := c.ModelPurposeDef(ctx, r.PathValue("id"))
 		var evaluated modelEvaluation
 		var pickerProviders []ModelProvider
 		_, snapshotOnly := inheritanceSnapshotFrom(ctx)
 		if err == nil {
-			if r.Method == http.MethodGet && !snapshotOnly && assistantPickerFullRequest(r) && (p.ID == "assistant" || p.ID == PurposeMain) {
-				pickerProviders = c.assistantRuntimePickerProviders(ctx, p.MachineID, c.host.RequestLang(r), providers)
+			if r.Method == http.MethodGet && !snapshotOnly && assistantPickerFullRequest(r) {
+				switch p.ID {
+				case "assistant", PurposeMain:
+					pickerProviders = c.assistantRuntimePickerProviders(ctx, p.MachineID, providers)
+				case "agent.new":
+					for _, v := range c.agentNewRuntimeProviders(ctx, p.MachineID) {
+						if slices.ContainsFunc(providers, func(existing ModelProvider) bool {
+							return existing.ID == v.ID && (existing.Source != v.Source || existing.Agent != v.Agent)
+						}) {
+							continue
+						}
+						// Give clients a lookup machine without changing the global purpose binding.
+						if reader := c.runtimeAgentModelMachine(ctx, v); reader != "" {
+							v.Machines = []string{reader}
+							pickerProviders = append(pickerProviders, v)
+						}
+					}
+				}
+				// Replace a legacy catalog row only when the exact runtime provider has live evidence. In
+				// particular, keep older/offline entries and Claude Desktop in the original compatibility path.
+				if len(pickerProviders) > 0 {
+					providers = slices.DeleteFunc(slices.Clone(providers), func(v ModelProvider) bool {
+						return RuntimeSource(v.Source) && slices.ContainsFunc(pickerProviders, func(live ModelProvider) bool {
+							return v.ID == live.ID && v.Source == live.Source && v.Agent == live.Agent
+						})
+					})
+				}
 			}
 			p, evaluated, err = c.modelPurpose(ctx, p, providers, pickerProviders...)
 		}
@@ -512,7 +538,7 @@ func (c *Component) ModelConfigRoutes() {
 					return
 				}
 			}
-			p.Inheritance = c.purposeInheritance(ctx, p, evaluated, providers)
+			p.Inheritance = c.purposeInheritance(ctx, p, evaluated, inheritanceProviders)
 		}
 		sv := c.host.Settings(ctx)
 		body := map[string]any{

@@ -34,7 +34,7 @@ import { ApiModelSelect, ModelIdValidation } from "./ApiModelSelect";
 import { ClaudeAPIWarning, useClaudeAPIWarning } from "./ClaudeAPIWarning";
 import { DirectAPIEditor, DirectEffortSelect, directEffortState } from "./DirectAPIEditor";
 import { ExtensionCandidates } from "./ExtensionCandidates";
-import { ModelPicker, useDiscoveredApiModels, useLauncherModels } from "./ModelBindingPickers";
+import { ModelPicker, purposeLauncherCatalog, useDiscoveredApiModels, useLauncherModels } from "./ModelBindingPickers";
 import { OrchestratorPickers } from "./OrchestratorPickers";
 import { Group, Row, settingsInputClass } from "./SettingsParts";
 
@@ -194,10 +194,11 @@ export function PurposeEditor({
   const voiceExtension = p && voiceModelExtension(p);
   const hasExtensionSettings = useStore((s) => hubHasExt(s.features, "manager"));
   const voiceHintId = useId();
+  const singleCallHintId = useId();
   const useInheritance = Boolean(inheritanceMode || p?.inheritance);
   const Notice = twinNotice.useModule(p?.id === "inbox.agent")?.InboxTwinNotice;
   const candidates = p ? providersFor(p, data.providers) : [];
-  const providerLabels = modelProviderOptionLabels(candidates);
+  const providerLabels = modelProviderOptionLabels(candidates, (id) => machines.find((m) => m.id === id)?.name);
   const directCandidates = p && candidateEdits ? candidateProviders(p, data.providers) : [];
   const candidateChange = p?.candidates && candidateEdits && candidateUpdate(p.candidates, candidateEdits);
   const candidateError = p?.candidates && candidateEdits ? candidateProblem(p.candidates, candidateEdits, directCandidates) : "";
@@ -262,9 +263,11 @@ export function PurposeEditor({
   const editableModel = !!p && !directAPI && !unavailableHeadlessProvider && supportsField(p, "model");
   const apiModelProvider = p?.kind !== "plugin" && chosen?.kind === "api" ? chosen : undefined;
   const listProvider = editableModel && p.kind !== "plugin" && chosen?.kind === "launcher" ? chosen.id : "";
-  const { list: launcherList, reload: reloadList, hasPicker: picker } = useLauncherModels(listProvider, {
+  const catalogTarget = purposeLauncherCatalog(listProvider, p, chosen);
+  const { list: launcherList, reload: reloadList, hasPicker: picker } = useLauncherModels(catalogTarget.providerId, {
     manager,
-    machine: p?.machine_id,
+    machine: catalogTarget.machine,
+    purpose: catalogTarget.purpose,
     onProviderChange: () => { setPicking(false); setQuery(""); },
   });
 
@@ -575,7 +578,7 @@ export function PurposeEditor({
                   value={draft.provider}
                   disabled={busy}
                   onChange={(e) => setDraft((d) => chooseProvider(d, e.target.value))}
-                  aria-describedby={claudeCodeOnly(p) ? onlyClaudeID : undefined}
+                  aria-describedby={claudeCodeOnly(p) ? onlyClaudeID : p.kind === "api" ? singleCallHintId : undefined}
                 >
                   <option value="">{follow || t("settings-modelconfiguration.follow_default")}</option>
                   {draft.provider && !candidates.some((v) => v.id === draft.provider) && (
@@ -597,6 +600,9 @@ export function PurposeEditor({
                 <span id={onlyClaudeID} data-testid="claude-code-only" className="mt-1 block text-submeta text-ink-3">
                   {t("settings-modelconfiguration.claude_code_only")}
                 </span>
+              )}
+              {p.kind === "api" && (
+                <p id={singleCallHintId} className="mt-1 text-submeta text-ink-3">{t("settings-modelconfiguration.single_call_source_hint")}</p>
               )}
             </div>
           )}
