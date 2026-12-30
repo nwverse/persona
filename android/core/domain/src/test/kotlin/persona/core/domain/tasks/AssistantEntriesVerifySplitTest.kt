@@ -19,6 +19,10 @@ import persona.core.contracts.TodoDelivery
 import persona.core.contracts.api.AcceptVerificationItem
 import persona.core.contracts.generated.CoreTaskPhase
 import persona.core.contracts.generated.TodoDecisionOption
+import persona.core.contracts.generated.TodoListSection
+import persona.core.contracts.generated.TodoPhase
+import persona.core.contracts.generated.TodoReason
+import persona.core.contracts.generated.TodoSummary
 import java.time.Instant
 
 /**
@@ -200,6 +204,54 @@ class AssistantEntriesVerifySplitTest {
         val entries = assistantEntries("main", "main", listOf(parent, child), emptyList(), emptyList(), emptyList(), emptyList(), now)
         assertEquals(listOf("task:t-child"), entries.needsYou.map { it.key })
         assertEquals(listOf("task:t-parent"), entries.verify.map { it.key })
+        assertNoBucketOverlap(entries)
+    }
+
+    @Test
+    fun calmUserCheckParentWithLegacyNeedsYouProjectionDoesNotHideUrgentChild() {
+        val legacyViewParent = userCheckTodo("t-parent-view", ask = TodoAsk(outcome = "done", verdict = "Ready", askedAt = roundA))
+            .copy(
+                view = TodoSummary(
+                    phase = TodoPhase.NeedsYou,
+                    section = TodoListSection.NeedsYou,
+                    reason = TodoReason.Verify,
+                ),
+            )
+        val viewChild = Todo(
+            id = "t-child-view",
+            title = "Child under legacy view parent",
+            origin = "main",
+            partOf = "t-parent-view",
+            createdAt = roundB,
+            updatedAt = roundB,
+            supervision = Supervision(supervisor = "main", state = "needs_user"),
+            ask = TodoAsk(outcome = "decide", verdict = "Approve deploy", askedAt = roundB),
+        )
+        val legacyPhaseParent = userCheckTodo("t-parent-phase", ask = TodoAsk(outcome = "done", verdict = "Ready", askedAt = roundA))
+            .copy(phase = CoreTaskPhase.NeedsYou)
+        val phaseChild = Todo(
+            id = "t-child-phase",
+            title = "Child under legacy phase parent",
+            origin = "main",
+            partOf = "t-parent-phase",
+            createdAt = roundB,
+            updatedAt = roundB,
+            supervision = Supervision(supervisor = "main", state = "needs_user"),
+            ask = TodoAsk(outcome = "decide", verdict = "Approve cutover", askedAt = roundB),
+        )
+
+        val entries = assistantEntries(
+            conversation = "main",
+            main = "main",
+            todos = listOf(legacyViewParent, viewChild, legacyPhaseParent, phaseChild),
+            sessions = emptyList(),
+            interactions = emptyList(),
+            plans = emptyList(),
+            feed = emptyList(),
+            now = now,
+        )
+        assertEquals(setOf("task:t-child-view", "task:t-child-phase"), entries.needsYou.map { it.key }.toSet())
+        assertEquals(setOf("task:t-parent-view", "task:t-parent-phase"), entries.verify.map { it.key }.toSet())
         assertNoBucketOverlap(entries)
     }
 

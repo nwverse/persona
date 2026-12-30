@@ -34,7 +34,6 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.annotation.Config
-import org.robolectric.annotation.GraphicsMode
 import persona.core.contracts.FeedItem
 import persona.core.contracts.FeedResponse
 import persona.core.contracts.ServerEvent
@@ -57,7 +56,6 @@ import persona.core.domain.tasks.TasksStore
 import java.time.Instant
 
 @RunWith(AndroidJUnit4::class)
-@GraphicsMode(GraphicsMode.Mode.NATIVE)
 @Config(sdk = [35], qualifiers = "en-w360dp-h780dp-xhdpi", application = QuestionTestApplication::class)
 class AssistantVerifyTrayTest {
     @get:Rule val rule = createComposeRule()

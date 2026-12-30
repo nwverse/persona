@@ -361,6 +361,9 @@ fun assistantEntries(
         if (todo.isParkedNeedsYouTask()) return false
         if (todo.decisionDismissed() || todo.activeDecisionLater() != null || todo.heldForBriefing() || todo.recheckDecision()) return false
         if (todo.todoHasOpenDecision() || liveAgentQuestion(todo)) return true
+        // A calm `user_check` routes to Verify even when an older hub projects `NeedsYou`, so it must not
+        // swallow an urgent child's Needs-you decision via `visibleWaitingParentId`.
+        if (todo.isCalmUserCheck(lookup)) return false
         return todo.hubNeedsYouSection() == true
     }
 
