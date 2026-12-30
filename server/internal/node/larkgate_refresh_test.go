@@ -201,6 +201,7 @@ func TestAssistantLarkResponseAcrossResumeCannotRestoreOldAllow(t *testing.T) {
 	waitFor(t, "both gate peers framed", func() bool { return nodePeer.Framed() && hubPeer.Framed() })
 
 	n := &Node{peer: nodePeer, logger: log.New(io.Discard, "", 0)}
+
 	n.setPolicy(stale, time.Now().Add(-2*time.Minute))
 	answered := make(chan proto.AssistantLark, 1)
 	go func() { answered <- n.assistantLark(context.Background()) }()
@@ -326,8 +327,8 @@ func TestGateProxyInvalidatedFailureRefusesAndSuccessfulRefreshRecovers(t *testi
 	setScriptLark(h, cfg, nil)
 	_ = h.n.assistantLark(context.Background())
 	proxy := h.n.gates()
-	t.Cleanup(func() { proxy.close() })
-	base, release, err := proxy.open("ex", "")
+	t.Cleanup(func() { proxy.Close() })
+	base, release, err := openGate(h.n, "ex", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -402,9 +403,9 @@ func TestAssistantRulesKeepPermissionAndMixedCommandBoundaries(t *testing.T) {
 			n.processes.Register(sid, "", testProc(agentexec.ProcessStart{ID: sid, Agent: "claude"}))
 			n.writeModes(sid, "", proto.ModeBypass, "", false, false)
 			if boundary == "space" {
-				n.gates().markSpace(sid)
+				n.gates().MarkSpace(sid)
 			} else if boundary == "remote" {
-				n.gates().markRemote(sid)
+				n.gates().MarkRemote(sid)
 			}
 			fh.answer = func(proto.Interaction) proto.Resolution { return proto.Resolution{Allow: boolp(false)} }
 			command := `ex POST /conversations/allowed/messages '{"text":"hi"}'`

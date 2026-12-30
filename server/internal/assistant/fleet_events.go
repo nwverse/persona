@@ -157,7 +157,7 @@ func handleCompactDeliveryEvent(s *Service, machine string, params json.RawMessa
 	for _, origin := range matchingParkedHandoffs(s, ctx, machine, sid, msgID) {
 		s.tasks.reviews.acquire(origin.ID)
 		cur, exists := s.todoNow(origin.ID)
-		p := cur.Supervision.parking()
+		p := cur.Supervision.Parking()
 		if exists && p != nil && p.Handoff != nil {
 			changed, _ := s.finishTaskHandoff(ctx, origin.ID, p.Handoff.ID, "failed", detail, now, true)
 			matched = matched || changed
@@ -497,7 +497,7 @@ func (s *Service) nodeRequest(ctx context.Context, machine, method string, param
 		return out, true, err
 	case nodeproto.DeliveryConfirmed:
 		return s.fleet.batchDelivery.Confirmed(machine, params), true, nil
-	case proto.MethodLarkSent: // a write the gate proxy forwarded and the API took (node/gateproxy.go)
+	case proto.MethodLarkSent: // a write the gate proxy forwarded and the API took (node/larkgate/gate_proxy.go)
 		if s.ext == nil {
 			return nil, true, errors.New("lark.sent: no extensions, there is no ledger")
 		}

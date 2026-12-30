@@ -21,12 +21,14 @@ import (
 	codexcli "github.com/nwverse/persona/server/internal/node/agentexec/codex"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelpool"
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost"
 	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orcahost"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/secgate"
+	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordwire"
 	localws "github.com/nwverse/persona/server/internal/node/taskworkspace/local"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -145,7 +147,7 @@ func (n *Node) startOnce(ctx context.Context, cwd, launcher, prompt, resume, wor
 		execution.PlanThen = ""
 		if kind == "codex" {
 			mode, execution.Visitor = proto.ModePlan, true
-			ctx = withNewID(ctx, newID)
+			ctx = sessionassistant.WithNewID(ctx, newID)
 		} else if owner.visitorDefaultMode() {
 			mode = proto.ModeDefault
 		}
@@ -585,7 +587,7 @@ func (o *claudeStart) Start(req *claudeStartRequest) (*proto.Session, error) {
 		return nil, err
 	}
 	modelArg := n.claudeModelArg(launcher, execution.Model)
-	managed, managedHere := n.managedLauncher(launcher)
+	managed, managedHere := n.managed.Launcher(launcher)
 	// A local launcher's program maps model aliases itself.
 	if resume == "" && !visitor && !managed.Local && (execution.ModelAliases != nil || managedHere && !anthropicEndpoint(managedBaseURL(managed))) {
 		var aliases proto.ModelAliases
@@ -698,7 +700,7 @@ func (o *claudeStart) Start(req *claudeStartRequest) (*proto.Session, error) {
 	shells := n.startPaneShells(ctx, launch, created)
 	cmd := withHerdrAgent(typedHerdrAgent(launch, "claude", shells...), line)
 	cmd = n.agentStartCommand(cmd, localShellQuote, shells...)
-	if cdFirst(ctx) { // a launcher switch in a shell that is not in the conversation's folder (launcher_switch.go)
+	if modelswitch.CdFirst(ctx) { // a launcher switch in a shell that is not in the conversation's folder (launcher_switch.go)
 		cmd = cdThen(cwd, cmd, shells...)
 	}
 	n.beginUltracodeProcess(id, resume != "", true, time.Now())
@@ -766,7 +768,7 @@ func (o *claudeStart) Start(req *claudeStartRequest) (*proto.Session, error) {
 		// session needing the user, with why, not idle (firstprompt.go).
 		if err := n.firstPrompt(ctx, pane, id, prompt, a, goal); err != nil {
 			if adoptedPane(ctx) != nil && !errors.Is(err, host.ErrNotDelivered) && !errors.Is(err, host.ErrNoAgent) {
-				return nil, unconfirmedStart(err) // a switch's message (engine_switch.go) may be in the claude
+				return nil, modelswitch.UnconfirmedStart(err) // a switch's message (engine_switch.go) may be in the claude
 			}
 			return nil, err
 		}
@@ -850,7 +852,7 @@ func (n *Node) resumeOutsideHealth(ctx context.Context, id string) bool {
 		}
 	}
 	for _, d := range dirs {
-		if d != "" && (identity.InSpace(d) || n.cwdBlocked(d)) {
+		if d != "" && (identity.InSpace(d) || n.claudeDirsOwner().CwdBlocked(d)) {
 			return false
 		}
 	}

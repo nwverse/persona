@@ -1,6 +1,8 @@
 package node
 
 import (
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
+
 	"context"
 	"os"
 	"path/filepath"
@@ -284,13 +286,10 @@ func TestLookupProviderModelAndLauncherWindow(t *testing.T) {
 
 func TestTerminalSessionManagedLauncherContextWindow(t *testing.T) {
 	n, _ := runtimeNode(t)
-	launcherCache.Lock()
-	launcherCache.list, launcherCache.at, launcherCache.fetching = []proto.Launcher{}, time.Now(), false
-	launcherCache.Unlock()
+	useTestDiscovery(t)
+	tkSetDiscoveryList([]proto.Launcher{})
+	tkSetDiscoveryLoaded(true)
 	t.Cleanup(func() {
-		launcherCache.Lock()
-		launcherCache.list, launcherCache.at, launcherCache.fetching = nil, time.Time{}, false
-		launcherCache.Unlock()
 		freshOffline()
 	})
 
@@ -317,12 +316,8 @@ func TestTerminalSessionManagedLauncherContextWindow(t *testing.T) {
 		liveID:     {Agent: "claude", PaneID: "w1:p1", Cwd: cwd, AgentStatus: proto.StatusWorking},
 		inferredID: {Agent: "claude", PaneID: "w1:p2", Cwd: cwd, AgentStatus: proto.StatusIdle},
 	})
-	n.cdirs = &claudeDirs{
-		byPID:     map[int]string{},
-		bySession: map[string]procEnv{inferredID: {BaseURL: gwURL, Model: "gemini-4-carbon[1m]"}},
-		scanned:   time.Now(),
-		scan:      func() map[int]procEnv { return nil },
-	}
+	testSeedBySession(n, map[string]claude.ProcEnv{inferredID: {BaseURL: gwURL, Model: "gemini-4-carbon[1m]"}})
+	testConfigDirs(n, nil)
 
 	before := n.sessionList(context.Background(), false)
 	byID := map[string]proto.Session{}

@@ -10,8 +10,13 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/inboxlink"
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
+	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
+	"github.com/nwverse/persona/server/internal/assistant/task/turns"
+	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
 	"github.com/nwverse/persona/server/internal/prompts"
 )
 
@@ -33,7 +38,7 @@ func needsUserWakeEligible(t Todo) bool {
 	if !taskOpen(t) || t.Supervision == nil {
 		return false
 	}
-	return t.Supervision.state(t) == reviewNeedsUser && !ownerDecisionReturned(t.Supervision)
+	return t.Supervision.StateOf(t) == todobook.ReviewNeedsUser && !ownerDecisionReturned(t.Supervision)
 }
 
 // needsUserRoundKey returns a stable identifier for t's currently open needs_user round, truncated to microsecond
@@ -42,7 +47,7 @@ func (s *Service) needsUserRoundKey(t Todo) string {
 	if a, ok := s.accept.Ask(t.ID); ok && a.IsDecision() && a.AcceptedAt.IsZero() && !a.AskedAt.IsZero() && !a.Stale(taskFacts(t)) {
 		return a.AskedAt.UTC().Truncate(time.Microsecond).Format(time.RFC3339Nano)
 	}
-	if r := triageLatestReview(t.Supervision); r != nil && r.Verdict == reviewNeedsUser && !r.At.IsZero() {
+	if r := triageLatestReview(t.Supervision); r != nil && r.Verdict == todobook.ReviewNeedsUser && !r.At.IsZero() {
 		return r.At.UTC().Truncate(time.Microsecond).Format(time.RFC3339Nano)
 	}
 	if t.Supervision != nil && t.Supervision.Waits != nil && !t.Supervision.Waits.Work.IsZero() {
@@ -61,7 +66,7 @@ func (s *Service) pendingNeedsUserSummary(t Todo) (question, recommend string) {
 		recommend = clip(oneLine(a.Recommend), 120)
 	}
 	if question == "" {
-		if r := triageLatestReview(t.Supervision); r != nil && r.Verdict == reviewNeedsUser {
+		if r := triageLatestReview(t.Supervision); r != nil && r.Verdict == todobook.ReviewNeedsUser {
 			question = clip(oneLine(cmp.Or(r.Reason, r.Note)), 240)
 			if recommend == "" {
 				recommend = clip(oneLine(r.Recommend), 120)
@@ -79,7 +84,7 @@ func (s *Service) pendingNeedsUserSummary(t Todo) (question, recommend string) {
 
 // emitNeedsUserExternalInfo emits an idempotent, non-destructive wake to task t's supervisor when external
 // information arrives while t is in reviewNeedsUser. It never mutates the task's supervision state or ask card.
-func (s *Service) emitNeedsUserExternalInfo(ctx context.Context, t Todo, source, summary, signalKey string, panes ...unlinkedPane) bool {
+func (s *Service) emitNeedsUserExternalInfo(ctx context.Context, t Todo, source, summary, signalKey string, panes ...turns.UnlinkedPane) bool {
 	if !needsUserWakeEligible(t) {
 		return false
 	}
@@ -221,39 +226,46 @@ func (s *Service) maybeWakeNeedsUserForPR(ctx context.Context, t Todo, prev *sta
 	return false
 }
 
-// tellNeedsUserCI tells the supervisor of a failure the Inbox claim took while t waits on the owner: once per commit and
-// recovery, as its item in the Inbox does not (superviseInbox). A failure t met before it asked went the usual way.
+// tellNeedsUserCI tells the supervisor of a failure the Inbox claim took while t waits on the owner, as its item in the
+// Inbox does not (superviseInbox), unless t was told of it before it asked. Told is what the outbox holds.
 func (s *Service) tellNeedsUserCI(ctx context.Context, t Todo, p stages.TodoPRStatus, previous *stages.TodoPRStatus, wake func(superviseSignal) error) error {
+	if !needsUserWakeEligible(t) {
+		return nil
+	}
 	box, ok := s.todoOutbox()
 	if !ok {
 		return errors.New("missing CI receipt store")
 	}
-	recovered, err := ciRecoveredAt(ctx, box, p, previous)
+	key, passes := "inbox.ci_told."+namedClientID(t.ID+"\ninbox.ci_recovered."+namedClientID(taskapp.NormalizePRURL(p.URL)+"\n"+p.HeadOID)), stages.CILedgerKey(p.URL, p.HeadOID, namedClientID)
+	failure, err := p.CIFailure(key, previous, namedClientID)
 	if err != nil {
 		return err
 	}
-	seen := previous != nil && previous.Checks == "failure" && previous.HeadOID == p.HeadOID && !recovered.After(previous.CheckedAt)
-	return box.TellActivity(ctx, "inbox.ci_told."+namedClientID(t.ID+"\n"+ciRecoveryKey(p)), p.CheckedAt, recovered, seen, func(since time.Time) error {
-		if !needsUserWakeEligible(t) {
-			return nil
+	return box.TellActivity(ctx, failure, passes, t.ID, func(at time.Time) bool {
+		return s.inboxLinks().ToldCI(t.ID, stages.CIRow(namedClientID, passes, at))
+	}, func(n todoruntime.Notice) error {
+		p, err := p.Announced(n)
+		if err != nil {
+			return err
 		}
-		key := "pr:" + cmp.Or(triageNormalizePRURL(p.URL), p.URL) + ":checks:failure@" + p.HeadOID + ":" + since.UTC().Format(time.RFC3339Nano)
-		summary := fmt.Sprintf("PR %s at head %s has a CI failure: %s.", p.URL, shortSHA(p.HeadOID), cmp.Or(oneLine(p.FailingCheck.Name), "checks failed"))
-		g := superviseSignal{Key: key, Detail: clip(summary, 500), ExternalSource: clip(p.URL, 160), PRURL: p.URL}
-		if g, ok := s.needsUserExternalInfoSignal(ctx, t, g, s.needsUserRoundKey(t)); ok {
-			return wake(g)
+		summary, id := p.CINews(taskapp.NormalizePRURL(p.URL), namedClientID(n.Failure()))
+		g, ok := s.needsUserExternalInfoSignal(ctx, t, superviseSignal{Key: id, Detail: clip(summary, 500), ExternalSource: clip(p.URL, 160), PRURL: p.URL,
+			Telling: todoruntime.NewTelling(key, n.At(), "")}, s.needsUserRoundKey(t))
+		if !ok {
+			return todoruntime.ErrNotSent
 		}
-		return nil
+		return box.Sent(ctx, wakeDeliveryKey(g), wake(g))
 	})
 }
 
-// claimedCIPRs are t's PRs whose CI notifications the PR status claim tells of, once forwarding reads the pull request.
-func (s *Service) claimedCIPRs(ctx context.Context, t Todo) []string {
-	forward := s.inboxTodoForwardOn(ctx)
-	return slices.DeleteFunc(append([]string{t.PRURL}, t.PRs...), func(url string) bool {
-		p := prFacts(t, url)
-		return !forward || p == nil || !p.Own || !inboxlink.FilesCI(url)
-	})
+// ciToldElsewhere: the PR status, not the Inbox, tells t's Agent or supervisor of a CI item, or has yet to look at the
+// pull request since a notification of it came.
+func (s *Service) ciToldElsewhere(ctx context.Context, t Todo, it *record.InboxItem) bool {
+	ci, asks := s.inboxLinks().CIOf(it), needsUserWakeEligible(t)
+	if p := todobook.PrFacts(t, ci.URL()); p != nil && inboxlink.FilesCI(p.URL) {
+		return ci.ToldElsewhere(p.Own, p.CheckedAt, time.Now(), asks || t.CIGoesToAgent(p.URL, s.inboxTodoForwardOn(ctx), false, s.prEventsRouteToAgentOn(ctx)))
+	}
+	return ci.Filed() && asks
 }
 
 // needsUserAgentTurn wakes t's supervisor when one of t's agents ended a turn while t still waits on an open owner
@@ -261,13 +273,13 @@ func (s *Service) claimedCIPRs(ctx context.Context, t Todo) []string {
 // answers or replaces the question. The turn that raised the decision is no news, nor is one its review came after.
 // Nothing is changed on the task or its card; the supervisor decides as for any external information (#13112). followed
 // false: the message waits in this manager's memory alone, since it could not be saved.
-func (s *Service) needsUserAgentTurn(ctx context.Context, t Todo, c taskDoneCheck, err error) (followed bool) {
-	e, ok := s.turnOf(ctx, t.ID)
+func (s *Service) needsUserAgentTurn(ctx context.Context, t Todo, c turns.TaskDoneCheck, err error) (followed bool) {
+	e, ok, _ := s.tasks.turns.Lookup(ctx, t.ID)
 	if !ok || e.Session == "" || e.At.IsZero() {
 		return true
 	}
 	turnAt := cmp.Or(e.RecoveredEndAt, e.At)
-	if r := triageLatestReview(t.Supervision); r != nil && r.Verdict == reviewNeedsUser && !turnAt.After(r.At) {
+	if r := triageLatestReview(t.Supervision); r != nil && r.Verdict == todobook.ReviewNeedsUser && !turnAt.After(r.At) {
 		return true
 	}
 	summary := c.Reason
@@ -279,10 +291,10 @@ func (s *Service) needsUserAgentTurn(ctx context.Context, t Todo, c taskDoneChec
 	}
 	source := fmt.Sprintf("agent turn %s/%s", e.Machine, short(e.Session))
 	key := fmt.Sprintf("agent_turn:%s/%s@%s", e.Machine, e.Session, e.At.UTC().Truncate(time.Microsecond).Format(time.RFC3339Nano))
-	if len(c.unlinked) > 0 {
+	if len(c.Unlinked) > 0 {
 		source = "agent turn"
 	}
-	if s.emitNeedsUserExternalInfo(ctx, t, source, summary, key, c.unlinked...) {
+	if s.emitNeedsUserExternalInfo(ctx, t, source, summary, key, c.Unlinked...) {
 		s.logf("task %s: agent turn while the owner decides: supervisor told", t.ID)
 		return true
 	}

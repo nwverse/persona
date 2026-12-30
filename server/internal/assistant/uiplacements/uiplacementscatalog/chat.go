@@ -68,7 +68,7 @@ func webHeaderReleasedOrder(includeChatWidth bool) []assistantwire.UIPlacementID
 	if includeChatWidth {
 		order = append(order, "core/conversation.chat-width")
 	}
-	return order
+	return append(order, ConversationBotChats)
 }
 
 const composerActions assistantwire.UIPlacementRegionID = "core/composer.actions"
@@ -189,7 +189,7 @@ func chatRegionDecls() []regionDecl {
 				webEntry("core/conversation.direction-handoff", hidden),
 				webEntry("core/conversation.rewind-list", hidden),
 				scopedOnlyEntry("core/conversation.chat-width", "web:regular", hidden, "web"),
-				hostedEntry(ConversationBotChats, hidden, "android"),
+				hostedEntry(ConversationBotChats, hidden, "web", "android"),
 			},
 		},
 		{

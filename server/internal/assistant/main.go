@@ -470,7 +470,7 @@ func run(ctx context.Context, build update.Build, o runOptions) error {
 		// The larkx component assembles its own channel policy behind the neutral guestdm port.
 		GuestDM:              larkxdm.NewService(),
 		ScopedReview:         svc.sessionReviews.scoped,
-		BuiltinBootstraps:    settings.BuiltinBootstraps(reviews.WeeklyBootstrap(svc.location(ctx))),
+		BuiltinBootstraps:    settings.BuiltinBootstraps(reviews.WeeklyBootstraps(svc.location(ctx))),
 		BuiltinModuleAliases: settings.BuiltinModuleAliases(),
 		ModuleAliasesChanged: bh.PublishManagerStatus,
 		EnableModule:         func(ctx context.Context, id string) error { return svc.moduleChanges.Enable(ctx, svc.store(), id) },
@@ -707,7 +707,7 @@ func (s *Service) usageOwners(ctx context.Context, sessions map[string][]string)
 	s.todos.mu.RLock()
 	for _, t := range s.todos.todos {
 		for _, a := range t.Agents {
-			owners.Link(a.MachineID, a.SessionID, t.ID, t.DirectionID, t.directionStored, a.LinkedAt, a.ReleasedAt, a.DismissedAt)
+			owners.Link(a.MachineID, a.SessionID, t.ID, t.DirectionID, t.DirectionStored, a.LinkedAt, a.ReleasedAt, a.DismissedAt)
 		}
 	}
 	s.todos.mu.RUnlock()

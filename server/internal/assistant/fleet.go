@@ -3,6 +3,7 @@ package assistant
 import (
 	"context"
 	"errors"
+	"github.com/nwverse/persona/server/internal/assistant/task/quiet"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -398,7 +399,7 @@ func (s *Service) supersededCutoffs(opts ...inventoryOption) map[[2]string]time.
 		for i, a := range t.Agents {
 			agents[i] = fleetstate.NewOwnedAgentAt(a.MachineID, a.SessionID, a.ReleasedAt, a.DismissedAt)
 		}
-		return fleetstate.NewOwnedTaskAt(t.closedForGood(), t.DoneAt, agents)
+		return fleetstate.NewOwnedTaskAt(t.ClosedForGood(), t.DoneAt, agents)
 	})
 }
 
@@ -414,7 +415,7 @@ func (s *Service) supervisedWorkerLauncherFailure(ctx context.Context, sess prot
 // primary needs-you state masks its turn error; a blocked tool may still carry
 // earlier text. The projection lives in fleetstate; the quiet-mark and scheduled
 // quiet verdicts are root knowledge.
-func (s *Service) pendingUnseenResult(sess *proto.Session, quiet map[string]quietMark) bool {
-	mark, ok := quiet[sess.SessionID]
-	return fleetstate.PendingUnseenResult(sess, ok && mark.holds(*sess), s.schedule().QuietRunHolds(*sess))
+func (s *Service) pendingUnseenResult(sess *proto.Session, marks map[string]quiet.QuietMark) bool {
+	mark, ok := marks[sess.SessionID]
+	return fleetstate.PendingUnseenResult(sess, ok && mark.Holds(*sess), s.schedule().QuietRunHolds(*sess))
 }

@@ -120,9 +120,7 @@ func (n *Node) handleHookWithResult(ctx context.Context, req sockRequest, owns f
 			}
 			out := n.receipts.Result(in.HookEventName, hooks.PermissionScope(in), string(in.ToolUseID), hooks.PermissionKey(in))
 			if !req.Resume && in.HookEventName == "PostToolUse" {
-				n.mu.Lock()
-				rows, at := n.sessionProbeList, n.sessionProbeAt
-				n.mu.Unlock()
+				rows, at := n.probeList()
 				if time.Since(at) > sessionProbeInventoryMaxAge {
 					rows = nil
 				}
@@ -131,7 +129,7 @@ func (n *Node) handleHookWithResult(ctx context.Context, req sockRequest, owns f
 					if len(events) > 0 {
 						gp := n.gates()
 						for _, sent := range events {
-							go gp.reportSent(n, sent, nil, false, nil)
+							go gp.ReportSent(gateHost{n}, sent)
 						}
 					}
 					if noRef {
@@ -320,7 +318,7 @@ func (n *Node) handleHookWithResult(ctx context.Context, req sockRequest, owns f
 		decided := &hooks.TerminalDecision{}
 		askCtx, endAsk := context.WithCancel(context.WithValue(ctx, hooks.TerminalKey{}, decided))
 		defer endAsk()
-		stopWatch := n.planAfterTerminal(sid, func() {
+		stopWatch := n.watchPlan(sid, planThenWatch, planThenEvery, func() {
 			decided.Store(true) // the card is withdrawn as decided on the computer, not as a hook that went away
 			endAsk()
 		})
@@ -434,7 +432,7 @@ func (n *Node) dispatchReadonlyClassifier(ctx context.Context, sid string, fallb
 			return true, valid && larkgate.ProveGateReadOnlyArgs(cfg, i, args, cwd, literal)
 		}
 		if cmd == "lark-cli" {
-			return true, valid && larkgate.ProveLarkCLIReadOnlyArgs(cfg, args, n.larkCLIRiskIn(ctx, cfg, true), n.isRemoteRuntimeSession(sid), false) == ""
+			return true, valid && larkgate.ProveLarkCLIReadOnlyArgs(cfg, args, n.larkCLI().RiskIn(ctx, cfg, true), n.isRemoteRuntimeSession(sid), false) == ""
 		}
 		if !valid {
 			return false, false

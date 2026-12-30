@@ -9,6 +9,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -42,13 +44,13 @@ func TestUnconfirmedSupervisionTriedMismatchRetiresAndUnblocksPending(t *testing
 		requireSupervisionOK(t, err)
 		s.superviseTodo(ctx, task.ID, "conv1", []string{"Verified"}, 0)
 		if _, _, err := s.updateSupervision(ctx, task.ID, func(v *Supervision) bool {
-			v.State = reviewPending
+			v.State = todobook.ReviewPending
 			return true
 		}); err != nil {
 			t.Fatal(err)
 		}
 		tasks = append(tasks, task)
-		g := superviseSignal{Todo: task.ID, Kind: sigReview, Key: "review-" + task.ID, Detail: "Needs review", At: time.Now().UTC()}
+		g := superviseSignal{Todo: task.ID, Kind: supervisequeue.SigReview, Key: "review-" + task.ID, Detail: "Needs review", At: time.Now().UTC()}
 		signals = append(signals, g)
 	}
 	s.updateSupervisePending(func(pending map[string]superviseSignal) {
