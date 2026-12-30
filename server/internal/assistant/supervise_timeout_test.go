@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/convswitch"
 	"github.com/nwverse/persona/server/internal/assistant/task/orphans/orphantest"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -290,4 +291,140 @@ func TestSupervisorTimeoutKeepsSourceWhenCheckpointFails(t *testing.T) {
 	if len(f.notices()) != 1 {
 		t.Fatalf("recovered escalation was not delivered exactly once: %q", f.notices())
 	}
+}
+
+func usageLimitSession(id string, resetAt time.Time) proto.Session {
+	return proto.Session{
+		SessionID:         id,
+		MachineID:         "server",
+		Assistant:         true,
+		Status:            proto.StatusIdle,
+		TurnError:         "usage limit reached",
+		TurnErrorKind:     proto.TurnErrorUsageLimit,
+		TurnErrorResetsAt: &resetAt,
+	}
+}
+
+func TestUsageLimitHeldSupervisorEscalatesDecisionsAfterTimeout(t *testing.T) {
+	now := time.Now()
+	futureReset := now.Add(2 * time.Hour)
+	for _, tc := range []struct {
+		name    string
+		private bool
+		age     time.Duration
+		outcome string
+		cont    bool
+		done    bool
+		wantEsc bool
+	}{
+		{name: "held over 30m escalates", age: 31 * time.Minute, wantEsc: true},
+		{name: "held private space redacts detail", private: true, age: 31 * time.Minute, wantEsc: true},
+		{name: "held under 30m waits", age: 29 * time.Minute, wantEsc: false},
+		{name: "backup switch queued blocks escalation", age: 31 * time.Minute, outcome: convswitch.Queued, wantEsc: false},
+		{name: "backup switch switching blocks escalation", age: 31 * time.Minute, outcome: convswitch.Switching, wantEsc: false},
+		{name: "backup switch switched uncontinued blocks escalation", age: 31 * time.Minute, outcome: convswitch.Switched, cont: false, wantEsc: false},
+		{name: "backup switch switched continued allows escalation", age: 31 * time.Minute, outcome: convswitch.Switched, cont: true, wantEsc: true},
+		{name: "backup switch refused allows escalation", age: 31 * time.Minute, outcome: convswitch.Refused, wantEsc: true},
+		{name: "backup switch done allows escalation", age: 31 * time.Minute, outcome: convswitch.Switched, done: true, wantEsc: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, f, todo := queuedSideOrphanOn(t, &memStore{})
+			if tc.private {
+				spaceSupervised(s, "space-alpha", "conv2")
+				privateSpace(s, "space-alpha")
+			}
+			// Add an informational progress signal alongside the actionable orphan decision.
+			progress := superviseSignal{Todo: todo.ID, Kind: sigReport, Key: "progress", Report: upReportProgress, Detail: "informational progress", At: now}
+			s.relays.mu.Lock()
+			msg := s.relays.st.Queue["conv2"][0]
+			signals, _ := decodeDigestSignals(msg.Signals)
+			msg.Signals = encodeDigestSignals(append(signals, progress))
+			msg.QueuedAt = now.Add(-tc.age).UTC()
+			s.relays.st.Queue["conv2"][0] = msg
+			requireSupervisionOK(t, s.saveRelayLocked())
+			s.relays.mu.Unlock()
+
+			main := proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle}
+			limited := usageLimitSession("conv2", futureReset)
+			f.setSessions("server", main, limited)
+
+			if tc.outcome != "" {
+				state := convswitch.ConversationSwitchState{
+					Batches: []convswitch.ConversationSwitchBatch{{
+						ID:       "fb-1",
+						Fallback: &convswitch.ConversationSwitchFallback{ResetsAt: futureReset, Continued: tc.cont, Done: tc.done},
+						Items:    []convswitch.ConversationSwitchItem{{Machine: "server", ConversationID: "conv2", Outcome: tc.outcome}},
+					}},
+				}
+				requireSupervisionOK(t, s.store().PutSetting(context.Background(), convswitch.SwitchesKey, state))
+			}
+
+			s.drainHeldRelays(context.Background(), now)
+
+			if !tc.wantEsc {
+				failSupervisionIf(t, s.queuedFor("conv1") != 0 || len(f.notices()) != 0, "unexpected escalation: side=%d main=%d notices=%q", s.queuedFor("conv2"), s.queuedFor("conv1"), f.notices())
+				failSupervisionIf(t, s.queuedFor("conv2") != 1, "side supervisor queue lost its digest")
+				return
+			}
+
+			// Decision moved to main; progress stayed with the assigned supervisor.
+			failSupervisionIf(t, s.queuedFor("conv2") != 1, "informational signal did not stay with supervisor: side=%d", s.queuedFor("conv2"))
+			s.relays.mu.Lock()
+			kept, _ := decodeDigestSignals(s.relays.st.Queue["conv2"][0].Signals)
+			s.relays.mu.Unlock()
+			failSupervisionIf(t, len(kept) != 1 || kept[0].Kind != sigReport || kept[0].Report != upReportProgress, "remaining supervisor signals = %+v", kept)
+
+			if s.queuedFor("conv1") > 0 {
+				drainQueuedDigest(t, s, f)
+			}
+			notices := f.notices()
+			if len(notices) != 1 || !strings.Contains(notices[0], todo.ID) || !strings.Contains(notices[0], "signal=decide") {
+				t.Fatalf("main did not get escalated decision: %q", notices)
+			}
+			if tc.private {
+				if strings.Contains(notices[0], "worker closed") || strings.Contains(notices[0], "orphaned") {
+					t.Fatalf("private space decision leaked worker detail: %q", notices[0])
+				}
+			} else if !strings.Contains(notices[0], "orphaned") {
+				t.Fatalf("public escalation missing cause: %q", notices[0])
+			}
+			requireSupervisionEqual(t, todoNow(s, todo.ID).Supervision.Supervisor, "conv2", "escalation changed task ownership to %q")
+
+			// Recovery (clearing the usage limit) must not deliver the escalated decision again.
+			recovered := proto.Session{SessionID: "conv2", MachineID: "server", Assistant: true, Status: proto.StatusIdle}
+			f.setSessions("server", main, recovered)
+			s.drainHeldRelays(context.Background(), now.Add(time.Minute))
+			if s.queuedFor("conv2") > 0 {
+				drainQueuedDigest(t, s, f)
+			}
+			failSupervisionIf(t, len(f.notices()) != 1, "main received duplicate escalation: %q", f.notices())
+			for _, body := range f.noticesTo("conv2") {
+				if strings.Contains(body, "orphaned") || strings.Contains(body, "signal=decide") {
+					t.Fatalf("recovered supervisor received escalated decision again: %q", body)
+				}
+			}
+		})
+	}
+}
+
+func TestUsageLimitHeldSupervisorProgressOnlyStaysWithLead(t *testing.T) {
+	s, f, todo := queuedSideOrphan(t)
+	now := time.Now()
+	progress := superviseSignal{Todo: todo.ID, Kind: sigReport, Key: "progress-only", Report: upReportProgress, Detail: "working", At: now}
+	s.relays.mu.Lock()
+	msg := s.relays.st.Queue["conv2"][0]
+	msg.Signals = encodeDigestSignals([]superviseSignal{progress})
+	msg.QueuedAt = now.Add(-31 * time.Minute).UTC()
+	s.relays.st.Queue["conv2"][0] = msg
+	requireSupervisionOK(t, s.saveRelayLocked())
+	s.relays.mu.Unlock()
+
+	main := proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle}
+	limited := usageLimitSession("conv2", now.Add(2*time.Hour))
+	f.setSessions("server", main, limited)
+
+	s.drainHeldRelays(context.Background(), now)
+
+	failSupervisionIf(t, s.queuedFor("conv2") != 1 || s.queuedFor("conv1") != 0 || len(f.notices()) != 0,
+		"progress-only digest escalated: side=%d main=%d notices=%q", s.queuedFor("conv2"), s.queuedFor("conv1"), f.notices())
 }

@@ -4,7 +4,9 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"github.com/nwverse/persona/server/internal/assistant/convswitch"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	"github.com/nwverse/persona/server/internal/proto"
 	"slices"
 	"time"
 )
@@ -56,10 +58,11 @@ func (s *Service) escalateStaleSupervisorRelays(ctx context.Context, now time.Ti
 	})
 	changed := false
 	for _, candidate := range stale {
-		if !missing[candidate.to] && !s.refusalCloses(ctx, s.conversationMachine(ctx, candidate.to, ""), candidate.to) {
+		to := candidate.to
+		machine := cmp.Or(s.conversationMachine(ctx, to, ""), here.MachineID)
+		if !missing[to] && !s.refusalCloses(ctx, machine, to) && !s.usageLimitEscalationDue(ctx, list, machine, to, now) {
 			continue
 		}
-		to := candidate.to
 		_, _, keep := s.recheckQueuedDigestAt(ctx, to, candidate.msg, true, func(g superviseSignal) (superviseSignal, bool) {
 			if !g.waitsOnDecision() {
 				return g, false // keep progress and other informational entries with their assigned supervisor
@@ -85,4 +88,49 @@ func (s *Service) escalateStaleSupervisorRelays(ctx context.Context, now time.Ti
 			s.drainRelays(mainMachine, mainList)
 		}
 	}
+}
+
+func (s *Service) usageLimitEscalationDue(ctx context.Context, list []proto.Session, machine, id string, now time.Time) bool {
+	row, ok := s.supervisorSessionRow(ctx, list, machine, id)
+	if !ok || row.Status == proto.StatusWorking || row.TurnErrorKind != proto.TurnErrorUsageLimit || row.TurnError == "" {
+		return false
+	}
+	if !supervisequeue.HoldForSessionAt(&row, true, false, now) {
+		return false
+	}
+	return !s.limitFallbackInFlight(ctx, cmp.Or(machine, row.MachineID), id)
+}
+
+func (s *Service) supervisorSessionRow(ctx context.Context, list []proto.Session, machine, id string) (proto.Session, bool) {
+	if i := slices.IndexFunc(list, func(row proto.Session) bool { return row.SessionID == id }); i >= 0 {
+		return list[i], true
+	}
+	if row, ok := s.nodeSession(machine, id); ok {
+		return row, true
+	}
+	return s.session(ctx, machine, id)
+}
+
+func (s *Service) limitFallbackInFlight(ctx context.Context, machine, sid string) bool {
+	if s.store() == nil {
+		return false
+	}
+	state, _, err := s.convswitch().Load(ctx)
+	if err != nil {
+		return true
+	}
+	for _, batch := range state.Batches {
+		if batch.Fallback == nil || batch.Fallback.Done || len(batch.Items) != 1 {
+			continue
+		}
+		item := batch.Items[0]
+		if !s.sameMachine(item.Machine, machine) || item.ConversationID != sid {
+			continue
+		}
+		if item.Outcome == convswitch.Queued || item.Outcome == convswitch.Switching ||
+			(item.Outcome == convswitch.Switched && !batch.Fallback.Continued) {
+			return true
+		}
+	}
+	return false
 }
