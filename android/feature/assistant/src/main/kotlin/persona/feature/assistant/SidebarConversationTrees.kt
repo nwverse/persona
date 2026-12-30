@@ -43,6 +43,18 @@ internal fun Direction.needsYouWithLooseRequests(): Int {
 }
 
 /**
+ * A sidebar row's attention words split by emphasis (U8): [urgent] (needs you / to verify) keeps the urgent
+ * attention colour, while [deferred] (Can wait) is listed neutrally in ink3 and never joins the urgent count.
+ * [combined] is the neutral text for wide rows and accessibility.
+ */
+internal data class SidebarCountsLabel(
+    val urgent: String? = null,
+    val deferred: String? = null,
+) {
+    val combined: String? get() = listOfNotNull(urgent, deferred).takeIf { it.isNotEmpty() }?.joinToString(" · ")
+}
+
+/**
  * Attention label for an ordinary conversation home, strictly matching Web `conversationDirectionCounts` /
  * `directionHint` and Apple `SidebarConversationTaskPresentation.countsWithLooseRequests`: counts `counts.needsYou`
  * plus any loose filed session in `needs_you` (deduplicating only agents already listed under tasks, never excluding
@@ -50,21 +62,26 @@ internal fun Direction.needsYouWithLooseRequests(): Int {
  * verification (`user_check`) when present. Deferred owner decisions (`can_wait`) are listed neutrally and never
  * join the Needs You count (U8). Returns null when nothing needs attention.
  */
+internal fun conversationCountsParts(
+    direction: Direction?,
+    resources: android.content.res.Resources,
+): SidebarCountsLabel {
+    if (direction == null) return SidebarCountsLabel()
+    val needsYou = direction.needsYouWithLooseRequests()
+    val userCheck = direction.counts.userCheck.coerceIn(0, direction.counts.review)
+    val urgent = listOfNotNull(
+        needsYou.takeIf { it > 0 }?.let { resources.getString(R.string.assistant_leader_needs_you, it) },
+        userCheck.takeIf { it > 0 }?.let { resources.getString(R.string.assistant_sidebar_tree_verify_count, it) },
+    ).takeIf { it.isNotEmpty() }?.joinToString(" · ")
+    val deferred = direction.counts.canWait.takeIf { it > 0 }
+        ?.let { CoreText.of(CoreText.Key.DirectionCountDeferred, it).resolve(resources) }
+    return SidebarCountsLabel(urgent = urgent, deferred = deferred)
+}
+
 internal fun conversationCountsLabel(
     direction: Direction?,
     resources: android.content.res.Resources,
-): String? {
-    if (direction == null) return null
-    val needsYou = direction.needsYouWithLooseRequests()
-    val userCheck = direction.counts.userCheck.coerceIn(0, direction.counts.review)
-    val deferred = direction.counts.canWait
-    val parts = listOfNotNull(
-        needsYou.takeIf { it > 0 }?.let { resources.getString(R.string.assistant_leader_needs_you, it) },
-        userCheck.takeIf { it > 0 }?.let { resources.getString(R.string.assistant_sidebar_tree_verify_count, it) },
-        deferred.takeIf { it > 0 }?.let { CoreText.of(CoreText.Key.DirectionCountDeferred, it).resolve(resources) },
-    )
-    return parts.takeIf { it.isNotEmpty() }?.joinToString(" · ")
-}
+): String? = conversationCountsParts(direction, resources).combined
 
 internal data class MainSidebarActivity(
     val running: Boolean,
@@ -77,13 +94,13 @@ internal data class MainSidebarActivity(
 ) {
     val pending: Int get() = needsYou + stuck + review + userCheck
 
+    /** Accessible label of the urgent [pending] badge only; deferred has its own sibling text and is not repeated here. */
     @Composable
     fun pendingLabel(): String = listOfNotNull(
         needsYou.takeIf { it > 0 }?.let { stringResource(R.string.assistant_leader_needs_you, it) },
         stuck.takeIf { it > 0 }?.let { stringResource(R.string.assistant_sidebar_tree_stuck_count, it) },
         review.takeIf { it > 0 }?.let { stringResource(R.string.assistant_sidebar_tree_review_count, it) },
         userCheck.takeIf { it > 0 }?.let { stringResource(R.string.assistant_sidebar_tree_verify_count, it) },
-        deferredLabel(),
     ).joinToString(" · ")
 
     /** Neutral deferred count for the main row; null when none. Never part of [pending]. */
