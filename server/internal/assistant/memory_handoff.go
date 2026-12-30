@@ -3,7 +3,6 @@ package assistant
 import (
 	"cmp"
 	"context"
-	"slices"
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/assistant/kbtools"
@@ -48,9 +47,9 @@ func (s *Service) handOffMemory(ctx context.Context, t PlanTask, machine string)
 	all, info := s.memorySources(ctx, entries, ext, f)
 	var a assembled
 	if rulesOn {
-		a = assembleHandoffChannels(s.logf, all, f, info, ext)
+		a.Entries, a.Sensitive = kbtools.SelectHandoff(s.logf, f.MemoryRole, string(f.Scene.CallerScene()), all, memoryAssembly(f).WithDeferredTodoState(), info, memoryUsage, ext.Entries)
 	} else if len(all) > 0 {
-		a = assembleEntries(all, f, info)
+		a.Entries, a.Sensitive = memoryapp.SelectEntries(all, memoryAssembly(f).WithDeferredTodoState(), info, memoryUsage)
 	}
 	local := a.Entries
 	var recheck func(context.Context) bool
@@ -77,7 +76,7 @@ func (s *Service) handOffMemory(ctx context.Context, t PlanTask, machine string)
 		}
 		a.Entries, recheck = kbtools.NewWithSync(kbToolsHost{s}, s.ext).PrepareTaskHandoff(ctx, trace, local, t.Title, t.Goal, t.Prompt, t.Project, f.MemoryLang, authorize)
 	}
-	a.dispatch = memoryapp.NewDispatch(a.Entries, local, answerLanguage(s.hello(ctx).Locale), recheck)
+	a.dispatch = memoryapp.NewDispatch(a.Entries, local, answerLanguage(s.hello(ctx).Locale), recheck).WithTodoStateIf(f.MemoryCheck, memoryapp.TodoStateLookup(s.store(), s.location))
 	a.project = t.Project
 	return a
 }
@@ -99,8 +98,8 @@ func (s *Service) noteHandOffMemory(ctx context.Context, supervisor, todoID stri
 		s.logf("task %s: memory: %d entries carried, no brief to note them in", todoID, len(a.Entries))
 		return
 	}
-	ids, sensitive := memoryapp.EntryIDs(a.Entries), slices.Clone(a.Sensitive)
-	if _, err := s.tbriefs.RecordMemory(ctx, s, brief.ID, todoID, ids, sensitive); err != nil {
+	ids := memoryapp.EntryIDs(a.Entries)
+	if _, err := s.tbriefs.RecordMemory(ctx, s, brief.ID, todoID, ids, memoryapp.FilterDeliveredIDs(a.Sensitive, ids)); err != nil {
 		s.logf("task %s: memory: note in brief: %v", todoID, err)
 	}
 }

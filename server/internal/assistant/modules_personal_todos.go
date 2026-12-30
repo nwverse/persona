@@ -42,7 +42,7 @@ func (p personalTodoPort) ListRevision(ctx context.Context) (string, bool) {
 	}
 	rev := p.s.revision.ListRevision()
 	cfg, _ := p.s.settingsLastGood(ctx)
-	return taskapp.PersonalTodoListRevision(p.s.revision.Instance(), rev.Rows(), rev.Categories(), p.s.todos.gen.Load(), p.s.viewBook.Gen(), cfg.Timezone, todoReadMetadataOf(cfg).SettingsRevision), true
+	return taskapp.PersonalTodoListRevision(p.s.revision.Instance(), rev.Rows(), rev.Categories(), p.s.todos.gen.Load(), p.s.viewBook.Gen(), cfg.Zone.Name(), todoReadMetadataOf(cfg).SettingsRevision), true
 }
 
 func (p personalTodoPort) List(ctx context.Context) ([]modapi.PersonalTodo, error) {
@@ -157,7 +157,7 @@ func (p personalTodoPort) project(ctx context.Context, rows []Todo, snapshot map
 		if !class.HasPersonal() {
 			continue
 		}
-		item, err := class.Project(personalTodoItem(t), fields)
+		item, err := class.Project(personalTodoItem(formatOwnedTodo(t)), fields)
 		if err != nil {
 			return nil, err
 		}
@@ -183,7 +183,7 @@ func (p personalTodoPort) addLinkedTasks(ctx context.Context, items []modapi.Per
 	}
 	taskIDs := modapi.PersonalTodoLinkedTaskIDSet(links)
 	cfg, _ := p.s.settingsLastGood(ctx)
-	rows, err := p.s.collectTodoReadRows(ctx, false, false, taskIDs, zoneOf(cfg.Timezone))
+	rows, err := p.s.collectTodoReadRows(ctx, false, false, taskIDs, cfg.Zone.Location())
 	if err != nil {
 		return err
 	}
@@ -218,7 +218,7 @@ func (p personalTodoPort) projectOne(ctx context.Context, t Todo, snapshot map[s
 }
 
 func personalTodoItem(t Todo) modapi.PersonalTodo {
-	return modapi.PersonalTodo{ID: modapi.PersonalTodoID(t.ID), StateRevision: t.StateRevision, Title: t.Title, Notes: t.Notes, CreatedAt: t.CreatedAt, UpdatedAt: t.UpdatedAt, DoneAt: modapi.PersonalTodoTimeOf(t.DoneAt), DueAt: modapi.PersonalTodoTimeOf(t.DueAt), DueDate: t.DueDate, RemindAt: modapi.PersonalTodoTimeOf(t.RemindAt),
+	return modapi.PersonalTodo{ID: modapi.PersonalTodoID(t.ID), StateRevision: t.StateRevision, Title: t.Title, Notes: t.Notes, CreatedAt: t.CreatedAt, UpdatedAt: t.UpdatedAt, DoneAt: modapi.PersonalTodoTimeOf(t.DoneAt), DoneBy: t.DoneBy, DoneReason: t.DoneReason, CancelledAt: modapi.PersonalTodoTimeOf(t.CancelledAt), CancelledReason: t.CancelledReason, ReopenedAt: modapi.PersonalTodoTimeOf(t.ReopenedAt), Project: t.Project, DueAt: modapi.PersonalTodoTimeOf(t.DueAt), DueDate: t.DueDate, RemindAt: modapi.PersonalTodoTimeOf(t.RemindAt),
 		RemindedAt: modapi.PersonalTodoTimeOf(t.RemindedAt), Priority: t.Priority, SomedayUntil: modapi.PersonalTodoTimeOf(t.SomedayUntil), RestoredAt: modapi.PersonalTodoTimeOf(t.RestoredAt)}
 }
 

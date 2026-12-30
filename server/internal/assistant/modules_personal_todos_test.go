@@ -206,7 +206,7 @@ func TestPersonalTodoDetailsOnLegacyAndNewItems(t *testing.T) {
 	old := e.create("An existing note")
 	oldURL := personalItems + "/" + old.ID
 	details := `"section":"  Errands  ","checklist":[{"id":"pickup","title":"Pick up parcel","done":true}]`
-	want := `"section":"Errands","checklist":[{"id":"pickup","title":"Pick up parcel","done":true}]`
+	want := `"checklist":[{"id":"pickup","title":"Pick up parcel","done":true}]`
 	for _, req := range []struct {
 		method, path, body string
 		status             int
@@ -217,11 +217,11 @@ func TestPersonalTodoDetailsOnLegacyAndNewItems(t *testing.T) {
 		{"GET", oldURL, "", 200},
 	} {
 		w := e.do(req.method, req.path, req.body)
-		if w.Code != req.status || !strings.Contains(w.Body.String(), want) {
+		if w.Code != req.status || !strings.Contains(w.Body.String(), `"section":"Errands"`) || !strings.Contains(w.Body.String(), want) {
 			t.Fatalf("%s %s: %d %s, want %d with %s", req.method, req.path, w.Code, w.Body, req.status, want)
 		}
 	}
-	if w := e.do("GET", personalItems, ""); w.Code != 200 || strings.Count(w.Body.String(), want) != 2 {
+	if w := e.do("GET", personalItems, ""); w.Code != 200 || strings.Count(w.Body.String(), want) != 2 || strings.Count(w.Body.String(), `"section":"Errands"`) != 2 {
 		t.Fatalf("list did not read both sets of details: %d %s", w.Code, w.Body)
 	}
 	if w := e.do("PATCH", oldURL, `{"title":"Must not be saved","checklist":[{"id":"x","title":"  "}]}`); w.Code != 400 {

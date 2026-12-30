@@ -40,6 +40,8 @@ Use Feishu as yourself through [LarkAgentX](https://github.com/cv-cat/LarkAgentX
   - The allowlist is explicit with no wildcard. Write actions and `larkx_read_state` (per-user read receipts) stay assistant-only, and tools added later are not exposed automatically.
 - **Message pinning (0.16.0).**
   - Adds the read-only `larkx_pinned` tool to list a chat's pinned messages newest first, and the confirmed `larkx_pin` / `larkx_unpin` actions for a known message in that chat.
+- **Structured rich-text `POST` parts (0.26.0).**
+  - The Persona Messages timeline draws rich-text `POST` messages from structured parts: headings, paragraphs, ordered and unordered lists, quotes, code blocks with language, dividers, inline marks, links, @mentions, emojis and inline images in display order. Parsed parts persist in a new additive `messages.parts` column; the plain `text` field, other message types, existing rows and over-limit or unreadable rich text keep the previous behavior.
 - **Inbound files, voice messages and videos (0.24.0).**
   - Incoming `FILE`, `AUDIO` (voice) and `MEDIA` (video) messages keep their resource key and Feishu metadata (name, size, MIME, duration and video cover) instead of only a name. `connector.archive.media` serves them through the existing `m:<message>:<key>` refs and 4 MB / 20 MB caps, with MIME sniffed from the bytes when the download header is generic. In the thread page only pictures and static stickers carry a fetchable `ref`; a video's thread entry carries only its cover as `thumb`, and file and voice entries are description-only (name, size, mime, duration), per the connector thread-media contract. Resource keys and bytes are never logged or put into message text parts.
   - Persona Messages draws these messages as `file`, `audio` and `video` parts pointing at `messages/<id>/media/<index>` (file name/size/extension, audio and video duration, video poster when a cover exists). The media route serves non-image bytes with their MIME rather than refusing them; `?cover=1` serves a video's cover picture. Images, stickers and rich-text post pictures are unchanged.
@@ -49,6 +51,8 @@ Use Feishu as yourself through [LarkAgentX](https://github.com/cv-cat/LarkAgentX
 Enable **Messages** in Persona settings and select the Feishu source. The existing connector signs in and supplies the chat archive. The host renders the conversation list, timeline, composer, previews and reaction controls. The plugin serves the standard messaging routes only on the private Unix socket provided by the hub. Connector-only hosts can still run over stdio.
 
 The source offers text, in-chat quoted replies, image/file uploads that can quote a message or continue its thread, and reactions for known chats. The emoji picker and quick reactions come from the signed-in account's emoji resources and most-used reactions, with the built-in emoji set as fallback. Incoming files, voice messages and videos are shown with their metadata and served through the message media route; images, stickers and rich-text post pictures work as before. The signed-in device must authorize writes. Attachments are separate messages. The timeline covers main-chat positions. It does not report remote read state, list topic replies, or supply unread counts. A local archive belongs to one account. Use separate data directories for different accounts. The agent confirmation policy for connector actions is unchanged.
+
+Rich-text `POST` messages are drawn from stored structured parts: headings, paragraphs, ordered and unordered lists, quotes, code blocks with their language, dividers, inline marks, links, @mentions, emojis and inline images in display order. The plain `text` field for copy, notifications and previews stays as before, and older rows, other message types, malformed rich text and messages over the part limits keep the previous plain-text parts.
 
 Recalled messages carry `recalled: true`. With **显示已撤回消息的保留内容** (`keep_recalled_messages`, Advanced, off by default) off, the messaging source hides the retained parts and text and shows the recalled notice (localized in the hub language: `en`, `zh-Hans` or `ja`, defaulting to `zh-Hans`) in conversation previews; a quoted recalled parent comes as the recalled notice without `recalled`. With it on, the retained body and quoted summary are returned and marked recalled. The connector tools mark recalled rows too: `larkx_messages` and `larkx_context` add `recalled=true` to the leading metadata, while thread pages include `"recalled": true`.
 
@@ -286,6 +290,40 @@ When the hub refuses to start a visitor's conversation, it answers `guest_start_
 **Review guidance and the hold notice.** `guest_dm_review_prompt` (optional, up to 4000 characters) adds supplementary guidance to the hub's review model. It is used only when the guest mode is `auto` and `guest_dm_review` is `model_and_rules`; in `all_confirm`, `shadow`, or `rules`-only mode the model is never called and the text has no effect. Empty keeps the built-in prompt. The configured `guest_dm_owner_note` (or the matching per-visitor rule) is passed to the reviewer as the owner's answer boundary. Credential and privacy regex rules run before the model and always hold on a hit, so they cannot be changed by the prompt; the prompt only shapes the model's judgment, and ambiguous cases still go to the owner. Whenever a draft is routed to owner confirmation, the hub sends the visitor exactly one short placeholder via `guest_dm_hold_notice` (optional custom copy, up to 500 characters; empty uses a localized built-in line). In `auto` mode this is only when rules or the model hold the draft; in `all_confirm` it is sent for every request, and the built-in line is neutral there. The placeholder uses its own send reference, so approving the stored draft afterwards still delivers that draft once.
 
 **Guest reply protocol.** `guest_dm_prompt` (optional, up to 4000 characters) customizes the safety protocol given to the generation model. The hub renders the protocol (and the owner answer boundary) inside a leading `<persona-context>` block, which clients fold into the "Context · N items" row, while the visitor's actual question is the visible bubble body; an empty question keeps a short localized placeholder. Empty keeps the compressed built-in protocol: the complete first-turn rules on a new visitor conversation and a 2–3 sentence core reminder on later turns of the same visitor. Custom text replaces only the protocol body; the fixed `Request ID` and the mandatory `larkx_guest_reply` routing floor are always appended and cannot be removed by configuration, so a typo cannot break reply delivery. Hubs older than this setting parse the unknown key as an empty string and keep the previous built-in prompt.
+
+### Give yourself time before visitors are answered
+
+By default a visitor's request goes to the hub at once. Set **访客首次代答前等待** (`guest_reply_delay_seconds`, for example `900` for 15 minutes) to answer only when you do not show up yourself. With the default `0` nothing below applies and requests are handled exactly as before.
+
+| Setting | Default | Range | Meaning |
+| --- | --- | --- | --- |
+| `guest_reply_delay_seconds` | `0` (off) | 0–7200 | How long a first request waits for you. |
+| `guest_owner_takeover_cooldown_seconds` | `1800` | 0–86400 | How long the AI stays out of a conversation after you showed up there. |
+| `guest_followup_debounce_seconds` | `0` | 0–300 | How long a follow-up waits for more messages once the AI is answering. |
+
+Every direct chat, group main stream and topic runs on its own. In a group each visitor also waits separately, while you showing up counts for all of them.
+
+1. **Waiting.** The first request starts the delay. What the visitor adds meanwhile joins the same request, which goes out under the newest message that called the assistant. A message the visitor recalls is left out. Someone still typing at the deadline gets a few debounce periods to finish.
+2. **You show up.** The request is dropped, an answer still being written is not sent, and the conversation stays quiet for the cooldown. Each further message of yours extends it. A request after the cooldown waits from the start. If you missed something, it is still unread in Feishu and in the Persona inbox.
+3. **The AI is answering.** After an AI answer was really sent, follow-ups skip the delay. This ends when you show up, or after `guest_dm_conversation_idle_hours` without messages. A shadow draft or the "one moment" notice is not an answer. A draft you approve is always sent, even after you showed up.
+
+What counts as you showing up:
+
+| Sign | Waiting | AI answering | How it is seen |
+| --- | --- | --- | --- |
+| You write in the conversation, or in a topic opened under one of its messages | Yes | Yes | At once, and looked up again before a request goes out. AI answers are told apart by the message ID kept for each send and by the AI disclosure. Messages you send or confirm through Persona count as yours. |
+| You react to a message of the exchange | Yes | Yes | Checked every 30–60 seconds, every 5 minutes in a quiet conversation, and right before a request goes out. The automatic reaction (`auto_react_enabled`) does not count. |
+| You edit or recall an AI answer | Yes | Yes | Same checks. While a request waits, the last three earlier AI answers in the conversation are watched as well. |
+| You read the message, main stream | Yes | No | The chat's read position (`Chat.readPosition`) reaches the message. A position that something the AI sent into the same chat may have moved does not count. |
+| You read the message, inside a topic | Only if Feishu reports it | No | See below. |
+
+**Reading inside topics.** Replies in a topic do not move along the chat's read position: they share one non-positive position there, and Feishu marks topics read separately (`threadId` with `threadMaxPosition`). The connector therefore never uses the chat's position for a topic. It reads the topic's own `Thread.readPosition` instead and counts it only when it moves from before the waiting message to past it during the wait. If the topic was already read at the first look, because you had it open, or if Feishu returns no position for it, reading cannot be recognized there and only the other signs stop the answer.
+
+**When something cannot be checked.** The connector does not rely on having received every message. Before a request goes out it asks Feishu for the chat's last position and looks up every main-stream message it has not seen, or reads the newest 50 messages of the topic, so an answer you wrote while the computer slept counts. As long as Feishu cannot answer that, or the chat's read position, requests in that conversation are held. After 15 minutes past its time a request is dropped rather than sent over you. Failing reaction or edit checks delay an answer by about a minute, and an unreadable topic position does not delay it.
+
+**Restarts.** Waiting requests, running conversations and cooldowns are kept in the extension's local database, so a restart continues them. A request more than 15 minutes overdue by then is dropped. The hub accepts each request ID once, so none is answered twice. Turning the delay off or signing out forgets everything that waits, and after signing out an answer still being written is not sent either.
+
+**Known limits.** A native forward you confirm in Persona is recorded as a send of the program and does not count as you. If Feishu applied the automatic reaction but its call timed out, that reaction counts as yours and the visitor is left to you.
 
 ## Per-topic conversations
 

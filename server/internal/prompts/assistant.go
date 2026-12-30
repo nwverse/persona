@@ -977,6 +977,8 @@ type SuperviseEntry struct {
 	Machine         string              // where its agent runs (a name)
 	Session         string              // its agent's session id (short)
 	AgentID         string              // full id for durable deduplication; not rendered
+	TurnMachine     string              // canonical identity for joining turn entries; not rendered
+	TurnWork        time.Time           // verified onset of the same agent's ended work; not rendered
 	Last            string              // what its agent said last
 	LastAt          time.Time           // when the session supplying Last or Closeout was last updated
 	LastFromTurn    bool                // Last or Closeout came from the full turn answer rather than the session preview
@@ -1479,7 +1481,8 @@ func RenderRouteAgent() string { return render("assistant/route_agent", nil) }
 // and the goal of the knowledge-base project it is filed under. Lang is the owner's language (i18n code; "" or
 // zh-Hans: Chinese).
 type DirectionNotes struct {
-	Lang, Name, Notes, ProjectName, ProjectGoal string
+	Lang, Name, Notes, ProjectName, ProjectGoal, ProjectSlug string
+	Lookup                                                   WorkerLookup
 }
 
 // Empty: nothing the owner wrote and no project goal, so nothing is added to the leader's policy.

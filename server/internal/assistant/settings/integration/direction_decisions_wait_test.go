@@ -18,6 +18,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
+	"github.com/nwverse/persona/server/internal/assistant/settings/timezone"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -142,7 +143,7 @@ type decisions struct {
 func newDecisions(t *testing.T, wait *bool, unread ...bool) *decisions {
 	t.Helper()
 	store := &decisionsStore{MemStore: &platformtest.MemStore{}}
-	if err := store.PutSetting(t.Context(), settings.ProfileKey, assistant.Settings{MachineID: "server", Main: "conv1", Timezone: "UTC", DirectionDecisionsWait: wait}); err != nil {
+	if err := store.PutSetting(t.Context(), settings.ProfileKey, assistant.Settings{MachineID: "server", Main: "conv1", Zone: timezone.Named("UTC"), DirectionDecisionsWait: wait}); err != nil {
 		t.Fatal(err)
 	}
 	store.profileDown.Store(len(unread) > 0 && unread[0])

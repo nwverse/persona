@@ -1924,14 +1924,11 @@ func (h *Hub) broadcastToApprovalMirror(typ string, b []byte, elicitation, appro
 	h.bus.audience.broadcast.Lock()
 	defer h.bus.audience.broadcast.Unlock()
 	h.mu.Lock()
-	if h.deletedConversationEventLocked(typ, b) {
+	b, accepted := h.replay.Append(typ, b, elicitation, approvalMirror, time.Now(), randomHex)
+	if !accepted {
 		h.mu.Unlock()
 		return
 	}
-	if h.events == nil {
-		h.events = newEventLog()
-	}
-	b = h.events.addApprovalMirror(b, elicitation, approvalMirror, time.Now())
 	targets := make([]*client, 0, len(h.clients))
 	for c := range h.clients {
 		targets = append(targets, c)
@@ -2371,7 +2368,7 @@ func (h *Hub) phoneClient(tool ...string) *client {
 }
 
 func (h *Hub) socketUnavailableLocked(c *client) bool {
-	return h.wsStopping || h.stopping.Load() || h.quiesce.switching.Load() || h.isDeviceRevoked(c.device) || c.role == roleReadOnly && !h.readOnlyPrincipalAllowed(c.kind)
+	return h.wsStopping || h.stopping.Load() || h.quiesce.switching.Load() || h.devtok.devices.Revoked(c.device) || c.role == roleReadOnly && !h.readOnlyPrincipalAllowed(c.kind)
 }
 
 func (h *Hub) serveWS(w http.ResponseWriter, r *http.Request) {
@@ -2753,11 +2750,15 @@ func (h *Hub) onClientMessage(ctx context.Context, c *client, data []byte) {
 		if cli && len(tools) == 0 {
 			// Only a script-driven simulator gets runtime CLI access.
 			h.mu.Lock()
+			wasPhone := c.phone
 			c.runtimeCLI, c.sim, c.name, c.since = true, simulator, msg.DeviceName, time.Now()
 			c.phone, c.phonePhysical, c.phoneToolNames = false, false, nil
 			h.ext.phoneReady.Drop(c, c.device, c.since)
 			h.mu.Unlock()
 			h.noteClientAppSimulator(c, simulator)
+			if wasPhone {
+				h.devicesChanged()
+			}
 			return
 		}
 		deviceID := cmp.Or(msg.DeviceID, c.device, "legacy")
@@ -2772,6 +2773,7 @@ func (h *Hub) onClientMessage(ctx context.Context, c *client, data []byte) {
 		h.phoneReadyLocked(c, msg.Platform)
 		h.mu.Unlock()
 		h.noteClientAppSimulator(c, simulator)
+		h.devicesChanged()
 		if strings.HasPrefix(c.device, "pair_") {
 			// Pairing registrations are transient. The device re-registers after exchanging its token.
 			return
@@ -2802,7 +2804,7 @@ func (h *Hub) onClientMessage(ctx context.Context, c *client, data []byte) {
 		if c.role != roleFull {
 			return
 		}
-		h.toolResult(msg.CallID, proto.ToolResult{Content: msg.Content, IsError: msg.IsError})
+		h.phoneReplies.Deliver(msg.CallID, proto.ToolResult{Content: msg.Content, IsError: msg.IsError})
 	case "device_relay_register":
 		h.onDeviceRelayRegister(c, data)
 	case "device_relay_unregister":

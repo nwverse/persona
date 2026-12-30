@@ -135,6 +135,7 @@ func (s *Service) taskNoticeOfStart(ctx context.Context, t Todo, machine, state,
 // could not be read or saved, and is still owed (followJudgment). A second time a task that waits for review stays so,
 // and a message the turn has on the ledger already is not told again (turnSignalled).
 func (s *Service) superviseJudged(ctx context.Context, t Todo, work time.Time, c taskDoneCheck, err error) (followed bool) {
+	releaseExecuteWakeTodo(s, t.ID)
 	followed = true
 	if current, ok := s.todoNow(t.ID); ok {
 		if p := current.Supervision.parking(); p != nil && p.Evidence != nil && p.Evidence.Kind == "watch" {
@@ -280,7 +281,9 @@ func (s *Service) superviseJudged(ctx context.Context, t Todo, work time.Time, c
 		label, gate = deliveryLabels[c.Delivery.State], c.Delivery.Gate
 	}
 	detail := taskapp.FormatJudgeStopDetail(verdictWords[c.Verdict], c.Reason, false, held, label, gate)
-	s.signal(superviseSignal{Todo: t.ID, Kind: sigIdle, Key: key, Detail: detail, Unfinished: c.Verdict == verdictNotDone && c.reasonKey == ""})
+	g := superviseSignal{Todo: t.ID, Kind: sigIdle, Key: key, Detail: detail, Unfinished: c.Verdict == verdictNotDone && c.reasonKey == ""}
+	g.Machine, g.Session, _ = s.noticeTurnSource(ctx, g)
+	s.signal(g)
 	return
 }
 
@@ -340,6 +343,7 @@ func (s *Service) noteOwnerWait(ctx context.Context, t Todo, work time.Time, rea
 		run = runs[0]
 	}
 	g := superviseSignal{Todo: t.ID, Kind: sigIdle, Key: work.UTC().Format(time.RFC3339Nano), Detail: ownerWaitDetail(reason)}
+	g.Machine, g.Session, _ = s.noticeTurnSource(ctx, g)
 	if scoped, _ := s.turnSignalScoped(ctx, g); !scoped.Cutoff().IsZero() && !work.After(scoped.Cutoff()) {
 		return true
 	}

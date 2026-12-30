@@ -198,6 +198,6 @@ func (v Settings) supervisionParts(role supervisionrole.Role) prompts.Supervisio
 		Autonomous:       v.autonomousOn(),
 		TasksKernel:      true,
 		OwnerWaits:       set(v.DirectionDecisionsWait),
-		LeaderAcceptance: v.LeaderAcceptancePrompt,
+		LeaderAcceptance: v.SupervisionPrompts.LeaderAcceptance(),
 	}
 }
