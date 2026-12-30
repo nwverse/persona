@@ -68,7 +68,8 @@ export async function readPresetDefaults(call: DesktopCall, projectIds: Iterable
     if (!missing(err)) throw err;
     return undefined;
   };
-  const ids = [...new Set(projectIds)].filter((id) => /^[0-9a-f-]{36}$/i.test(id));
+  const isProject = (id: string) => /^[0-9a-f-]{36}$/i.test(id);
+  const ids = [...new Set(projectIds)].filter(isProject);
   const [flags, settings, admin, projects] = await Promise.all([
     call("GetMendelFlags", {}).catch(absent),
     call("GetPermissionSettings", {}).catch(absent),
@@ -100,8 +101,8 @@ export async function readPresetDefaults(call: DesktopCall, projectIds: Iterable
     byProject.set(text(project.id), projectPreset(dict(project.settings)) || global);
   }
   for (const id of list(dict(projects).failedIds).map(text)) byProject.set(id, "");
-  if (ids.length && !projects) for (const id of ids) byProject.set(id, "");
-  return { refusal, inherited: (projectId) => byProject.get(projectId) ?? global };
+  // A project Desktop said nothing about may have a preset of its own: unknown, never the global one.
+  return { refusal, inherited: (projectId) => byProject.get(projectId) ?? (isProject(projectId) ? "" : global) };
 }
 
 /**
