@@ -9,6 +9,7 @@ from collections import deque
 from dataclasses import dataclass
 
 from .real import TYPING_REACTION
+from .store import said_kind
 
 # Not the /agent channel: the hub tells that one's turns that the answer is posted back into the source chat.
 REACTION_CHANNEL = "larkx_reaction"
@@ -113,6 +114,17 @@ def normalize_reaction_triggers(values):
     return tuple(out)
 
 
+class ChatKindConflict(Exception):
+    """A message says its chat is a direct chat and Feishu says it is a group, or the other way round."""
+
+
+def refuse_other_kind(rows, kind):
+    """Raises ChatKindConflict when one of the messages, as they came in, does not agree that its chat is of this kind.
+    No kind checks nothing."""
+    if kind and any(said_kind(m) not in ("", kind) for m in rows):
+        raise ChatKindConflict
+
+
 def request_id(account, message, key):
     """The same reaction always has the same id, so the hub too takes it once. It is no Feishu message id: nothing can
     be sent "under" it."""
@@ -123,6 +135,11 @@ def request_id(account, message, key):
 def _clip(text, most):
     text = text or ""
     return text if len(text) <= most else text[:most] + "…（已截断）"
+
+
+def _plain(kind):
+    """The kind a message or Feishu's lookup gives: to them the chat with a bot or an official account is a direct chat."""
+    return SCOPE_DM if kind in OTHER_KINDS else kind
 
 
 def _fresh(at, since, now):
@@ -257,9 +274,19 @@ class ReactionTriggers:
         if rule is None:
             return
         request = request_id(account, message, key)
+        earlier = c.store.reaction_request(request)
+        if earlier and earlier["reply_target"] != rule.reply_target:
+            # The hub may have that one although the call failed. The claim below refuses it too.
+            self._skipped(message, "it was handed over before with another answer target")
+            return
+        try:
+            context = self._context(target, kind, key, rule)
+        except ChatKindConflict:
+            self._skipped(message, "a message around it contradicts the kind of chat")
+            return
         text = "【飞书表情 %s】%s" % (key, rule.prompt)
         body = {"id": request, "text": text, "quote": _clip(self._line(target), QUOTE_MOST),
-                "forward": self._context(target, kind, key, rule),
+                "forward": context,
                 # Private to the user, and where its answer goes. The chat the message is in is only in the context, as
                 # data.
                 "chat_kind": "direct", "chat_id": REPLY_CHATS[rule.reply_target]}
@@ -267,6 +294,9 @@ class ReactionTriggers:
         if images:
             body["images"] = images
         if not c._generation_active(generation, account):
+            return
+        if c.store.said_otherwise(target["chat"], _plain(kind)):  # one may have come in since the chat was checked
+            self._skipped(message, "the kind of chat is contradictory")
             return
         if not c.store.claim_reaction_trigger(account, message, emoji, request, rule.reply_target, time.time()):
             return
@@ -292,12 +322,12 @@ class ReactionTriggers:
         chat = str(found.get("chat") or "")
         if not chat or c._is_excluded(chat):
             return None, ""
-        if not at and not _fresh(found.get("at") or 0, self._since, time.time()):
+        if not at and (found.get("at_missing") or not _fresh(found.get("at") or 0, self._since, time.time())):
             # Feishu did not say when the user reacted, only that they did after the message was sent: so the message
-            # itself has to be new enough.
+            # itself has to be new enough, by Feishu's time and not by when this computer saw it.
             self._skipped(message, "the reaction has no time and the message is not new")
             return None, ""
-        kind = self._kind(message, chat, found if row is None else None)
+        kind = self._kind(message, chat, found, row is None)
         if not kind or not c._generation_active(generation, account):
             return None, ""
         if row is None:
@@ -316,10 +346,10 @@ class ReactionTriggers:
             self._told.append(message)
         self._c._log("reaction trigger skipped: " + why)
 
-    def _kind(self, message, chat, fetched):
+    def _kind(self, message, chat, found, fetched):
         """What kind of chat this is, or "" when it is excluded, unknown, or when what is known contradicts itself. Feishu
         is asked every time: a stored kind may be a guess, or out of date, and would then get past the exclusion of
-        direct chats."""
+        direct chats. What each stored message said counts too, since the chat's own row only has the latest."""
         c = self._c
         info = c.backend.chat_info(chat)
         info = info if isinstance(info, dict) else {}
@@ -328,10 +358,13 @@ class ReactionTriggers:
             self._skipped(message, "Feishu did not confirm the chat")
             return ""
         stored = (c.store.chat(chat) or {}).get("kind") or ""
-        # A bot's or official account's chat is a direct chat to Feishu.
-        kinds = {said, SCOPE_DM if stored in OTHER_KINDS else stored or said}
-        if fetched is not None:
-            kinds.add("" if fetched.get("chat_kind_unknown") else fetched.get("chat_kind"))
+        kinds = {said, _plain(stored) or said}
+        if fetched:
+            kinds.add(said_kind(found))
+        else:
+            kinds.add(found["said_kind"] or said)  # one stored by an older version did not keep it
+        if c.store.said_otherwise(chat, said):
+            kinds.update((SCOPE_DM, SCOPE_GROUP))
         if SCOPE_DM in kinds and c._is_excluded(chat, SCOPE_DM):
             return ""
         if len(kinds) > 1:
@@ -353,7 +386,7 @@ class ReactionTriggers:
         to = ("回复会发到用户自己的飞书私聊（只有用户本人），" if rule.reply_target == REPLY_SELF_CHAT
               else "回复只留在这个 Persona 对话里，")
         root = _topic_root(target)
-        c._fill_missing(target, [target.get("parent") or "", root])
+        c._fill_missing(target, [target.get("parent") or "", root], _plain(kind))
         parent = c._same_chat_message(target["chat"], target.get("parent"))
         first = c._same_chat_message(target["chat"], root) if root else None
         who = "用户本人" if target.get("mine") else self._c._sender_name(target, False)
@@ -372,14 +405,16 @@ class ReactionTriggers:
             lines.append("它引用的消息：%s" % _clip(self._line(parent), LINE_MOST))
         if first and first["id"] not in (target["id"], (parent or {}).get("id")):
             lines.append("所在话题的根消息：%s" % _clip(self._line(first), LINE_MOST))
-        before, after = self._around(target, root, rule.context_messages)
+        before, after = self._around(target, root, rule.context_messages, _plain(kind))
+        if any(x and x["said_kind"] not in ("", _plain(kind)) for x in (parent, first, *before, *after)):
+            raise ChatKindConflict
         for title, rows in (("目标消息之前的 %d 条", before), ("目标消息之后的 %d 条", after)):
             if rows:
                 lines.append(title % len(rows) + "：")
                 lines.extend(_clip(self._line(x), LINE_MOST) for x in rows)
         return "\n".join(lines)
 
-    def _around(self, target, root, count):
+    def _around(self, target, root, count, kind):
         """Up to count messages on each side of the target: in its topic, or in the chat's main stream."""
         if not count:
             return [], []
@@ -387,7 +422,7 @@ class ReactionTriggers:
         if root and (target.get("in_topic") or position <= 0):
             rows = c.store.topic_messages(target["chat"], root, 0, 500)
         elif position > 0:
-            rows = c._messages_around(target["chat"], position, count, count)
+            rows = c._messages_around(target["chat"], position, count, count, kind)
         else:
             return [], []
         at = next((i for i, x in enumerate(rows) if x["id"] == target["id"]), None)

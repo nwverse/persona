@@ -157,6 +157,13 @@ class Store:
             self._db.execute("ALTER TABLE messages ADD COLUMN recalled INTEGER NOT NULL DEFAULT 0")
         if "deleted" not in columns:
             self._db.execute("ALTER TABLE messages ADD COLUMN deleted INTEGER NOT NULL DEFAULT 0")
+        # What the message itself said about its chat (said_kind), which outlives the chat's own row: any later message
+        # writes that one again. Older messages said nothing that was kept.
+        if "said_kind" not in columns:
+            self._db.execute("ALTER TABLE messages ADD COLUMN said_kind TEXT NOT NULL DEFAULT ''")
+        # Feishu gave no time for the message: at is when this computer first saw it, good for sorting only.
+        if "at_missing" not in columns:
+            self._db.execute("ALTER TABLE messages ADD COLUMN at_missing INTEGER NOT NULL DEFAULT 0")
         # Set only while guest answers are paced (guest_pace.py): held = a draft of this request went to the owner,
         # yielded = the owner took the conversation over after the request was handed to the hub.
         columns = {r["name"] for r in self._db.execute("PRAGMA table_info(guest_requests)")}
@@ -272,19 +279,35 @@ class Store:
         deleted = 1 if m.get("deleted") else 0
         inserted = self._do(
             "INSERT OR IGNORE INTO messages (id, chat, position, sender, sender_name, mine, type, text, at, root, parent,"
-            " at_me, at_all, sender_type, recalled, deleted, media, mentions, markdown, parts, in_topic, history_only)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            " at_me, at_all, sender_type, recalled, deleted, media, mentions, markdown, parts, in_topic, history_only,"
+            " said_kind, at_missing)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             m["id"], m["chat"], m.get("position") or 0, m.get("sender") or "", sender_name, 1 if mine else 0,
             m.get("type") or "", m.get("text") or "", m.get("at") or 0, m.get("root") or "", m.get("parent") or "",
             1 if m.get("at_me") else 0, 1 if m.get("at_all") else 0, m.get("sender_type") or "",
             recalled, deleted, json.dumps(m.get("media") or [], ensure_ascii=False),
             json.dumps(m.get("mentions") or [], ensure_ascii=False), m.get("markdown") or "",
             json.dumps(m.get("parts") or [], ensure_ascii=False),
-            1 if m.get("in_topic") else 0, int(history_only)) > 0
+            1 if m.get("in_topic") else 0, int(history_only), said_kind(m), 1 if m.get("at_missing") else 0) > 0
+        if not inserted:
+            self.note_said_kind(m)
         if not inserted and (recalled or deleted):
             self._do("UPDATE messages SET recalled = MAX(recalled, ?), deleted = MAX(deleted, ?) WHERE id = ?",
                      recalled, deleted, m["id"])
         return inserted
+
+    def note_said_kind(self, m):
+        """Another copy of a stored message came in. A direct chat once said is never taken back, and what was not known
+        is filled in."""
+        kind = said_kind(m)
+        if kind:
+            self._do("UPDATE messages SET said_kind = ? WHERE id = ? AND chat = ? AND said_kind != ?"
+                     " AND (said_kind = '' OR ? = 'dm')", kind, m["id"], m["chat"], kind, kind)
+
+    def said_otherwise(self, chat, kind):
+        """Whether any stored message of the chat said it is the other one of a direct chat and a group."""
+        return self._one("SELECT 1 FROM messages WHERE chat = ? AND said_kind = ? LIMIT 1",
+                         chat, "group" if kind == "dm" else "dm") is not None
 
     def mark_recalled(self, msg_id):
         self._do("UPDATE messages SET recalled = 1 WHERE id = ?", str(msg_id))
@@ -653,14 +676,15 @@ class Store:
 
     def claim_reaction_trigger(self, account, message, emoji, request, reply_target, now):
         """Takes one (account, message, emoji) for a hand-over; False when it was taken before, by an earlier run too.
-        Only one whose hand-over failed can be taken again."""
+        Only one whose hand-over failed can be taken again, and only with the same answer target: the hub may have the
+        first one after all, and its answer has to go where that one said."""
         with self._lock, self._db:
             cur = self._db.execute(
                 "INSERT INTO reaction_triggers (account, message, emoji, request, reply_target, state, created_at)"
                 " VALUES (?, ?, ?, ?, ?, 'claimed', ?)"
                 " ON CONFLICT (account, message, emoji) DO UPDATE SET state = 'claimed',"
-                " reply_target = excluded.reply_target, created_at = excluded.created_at"
-                " WHERE reaction_triggers.state = 'failed'",
+                " created_at = excluded.created_at"
+                " WHERE reaction_triggers.state = 'failed' AND reaction_triggers.reply_target = excluded.reply_target",
                 (account, message, emoji, request, reply_target, now))
             return cur.rowcount > 0
 
@@ -774,6 +798,14 @@ class Store:
             self._do("UPDATE sends SET owner = NULL WHERE key = ? AND owner = ? AND result IS NULL", key, owner)
 
 
+def said_kind(m):
+    """What a message as it came in says its chat is: dm, group, unknown when it says something else, "" when nothing."""
+    kind = m.get("chat_kind")
+    if m.get("chat_kind_unknown"):
+        return "unknown"
+    return kind if kind in ("dm", "group") else "unknown" if kind else ""
+
+
 def _message(row):
     if row is None:
         return None
@@ -791,4 +823,5 @@ def _message(row):
     row["recalled"] = bool(row.get("recalled"))
     row["deleted"] = bool(row.get("deleted"))
     row["in_topic"] = bool(row.get("in_topic"))
+    row["at_missing"] = bool(row.get("at_missing"))
     return row

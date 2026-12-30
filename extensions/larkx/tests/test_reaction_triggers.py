@@ -19,7 +19,9 @@ from larkx_persona import connector as connector_mod  # noqa: E402
 from larkx_persona import reaction_triggers as rt  # noqa: E402
 from larkx_persona.connector import AGENT_SUFFIX, Connector  # noqa: E402
 from larkx_persona.main import Plugin  # noqa: E402
-from larkx_persona.real import own_reaction_events, own_reaction_status_events, reaction_seconds  # noqa: E402
+from larkx_persona.real import (  # noqa: E402
+    RealBackend, normalize, own_reaction_events, own_reaction_status_events, reaction_seconds,
+)
 from larkx_persona.store import Store  # noqa: E402
 from larkx_persona.wire import RpcError  # noqa: E402
 
@@ -41,6 +43,10 @@ class ReactionBackend(Backend):
         self.pull_gate = None
         self.by_id = {}
         self.by_id_calls = []
+        self.quoted = {}
+
+    def messages_by_ids(self, chat, ids):
+        return [self.quoted[i] for i in ids if i in self.quoted]
 
     def listen(self, on_message, on_link, stop, on_reaction=None):
         self.on_reaction, self.on_link = on_reaction, on_link
@@ -323,6 +329,28 @@ class RedLineTest(TriggerCase):
         self.settle()
         self.assertEqual(self.hub.received, [])
 
+    def test_when_neither_the_reaction_nor_the_message_has_a_time_nothing_happens(self):
+        # normalize() fills a missing time with this computer's, which is always new.
+        def arrived(msg_id, **time_field):
+            return normalize(dict({"msg_id": msg_id, "chat_id": "g1", "chat_type": 2, "from_id": "u_a", "position": 1,
+                                   "msg_type": 4, "msg_type_name": "TEXT", "content": "你好"}, **time_field), lambda *_: "")
+
+        self.c.reaction_triggers._since = time.time() - 3600
+        for i, field in enumerate(({}, {"create_time": 0}, {"create_time": None}, {"create_time": "0"})):
+            with self.subTest(field=field):
+                fetched, stored = "f%d" % i, "s%d" % i
+                self.backend.by_id[fetched] = arrived(fetched, **field)
+                self.refused(fetched, at=0)
+                self.c.on_message(arrived(stored, **field))
+                self.refused(stored, at=0)
+        self.c.close()
+        self.start()
+        self.c.reaction_triggers._since = time.time() - 3600
+        self.assertEqual(self.react("s0", at=0), [])  # also remembered across a restart
+        self.assertEqual(len(self.react("s0")), 1)  # the reaction's own time is enough
+        self.c.on_message(arrived("timed", create_time=int(time.time())))
+        self.assertEqual(len(self.react("timed", at=0)), 2)
+
     def test_a_reaction_works_once_also_when_taken_off_put_back_and_after_a_restart(self):
         self.c.on_message(message("m1", "c1", 1))
         self.assertEqual(len(self.react("m1")), 1)
@@ -345,6 +373,16 @@ class RedLineTest(TriggerCase):
         self.c.store.finish_reaction_trigger("r-a", False)
         self.assertTrue(claim())
         self.assertTrue(claim("b"))
+
+    def test_the_store_never_grants_a_claim_again_with_another_answer_target(self):
+        for first, second in (("private", "self_chat"), ("self_chat", "private")):
+            with self.subTest(first=first):
+                claim = lambda target: self.c.store.claim_reaction_trigger("a", first, "pin", "r-" + first, target, 1)
+                self.assertTrue(claim(first))
+                self.c.store.finish_reaction_trigger("r-" + first, False)
+                self.assertFalse(claim(second))
+                self.assertEqual(self.c.store.reaction_request("r-" + first)["reply_target"], first)
+                self.assertTrue(claim(first))
 
     def test_two_pushes_at_the_same_time_hand_over_once(self):
         self.c.on_message(message("m1", "c1", 1))
@@ -381,10 +419,10 @@ class RedLineTest(TriggerCase):
         self.assertIsNone(self.c.store.message("d9"))
         self.assertEqual(len(self.react("m1")), 1)
 
-    def refused(self, msg_id):
+    def refused(self, msg_id, **kwargs):
         """The reaction hands nothing over, and a message fetched for it is not kept."""
         stored = self.c.store.message(msg_id) is not None
-        self.assertEqual(self.react(msg_id), [])
+        self.assertEqual(self.react(msg_id, **kwargs), [])
         self.assertEqual(self.c.store.message(msg_id) is not None, stored)
 
     def test_direct_chats_stay_excluded_whatever_is_stored_about_them(self):
@@ -434,6 +472,69 @@ class RedLineTest(TriggerCase):
         self.c.store._do("UPDATE chats SET kind = 'bot' WHERE id = 'g1'")
         with self.subTest("a bot's chat that is a group"):
             self.refused("m2")
+
+    def conflicting(self, name, kind="dm", **more):
+        return dict(message(name, "g1", 1, kind=kind, text="私聊标记"), **more)
+
+    def test_a_quoted_message_that_says_direct_chat_stops_the_hand_over_and_is_not_kept(self):
+        self.c.inbox_exclude_direct_chats = True
+        for name, more in (("q1", {}), ("q2", {"kind": "group", "chat_kind_unknown": True})):
+            with self.subTest(name):
+                self.backend.quoted[name] = self.conflicting(name, **more)
+                self.c.on_message(message("t" + name, "g1", 5, kind="group", parent=name, root=name))
+                self.assertEqual(self.react("t" + name), [])
+                self.assertIsNone(self.c.store.message(name))
+                self.assertEqual(self.c.store.chat("g1")["kind"], "group")
+        self.backend.quoted["q3"] = message("q3", "g1", 1, kind="group", text="群里的引用")
+        self.c.on_message(message("ok", "g1", 5, kind="group", parent="q3", root="q3"))
+        self.assertIn("群里的引用", self.react("ok")[-1]["forward"])
+
+    def test_a_neighbour_that_says_direct_chat_stops_the_hand_over_and_none_is_kept(self):
+        self.c.inbox_exclude_direct_chats = True
+        self.c.on_message(message("m5", "g1", 5, kind="group"))
+        self.backend.older = {4: message("m4", "g1", 4, kind="group"), 6: dict(self.conflicting("m6"), position=6)}
+        self.assertEqual(self.react("m5"), [])
+        self.assertIsNone(self.c.store.message("m4"))
+        self.assertIsNone(self.c.store.message("m6"))
+        self.backend.older[6] = message("m6", "g1", 6, kind="group", text="后一句")
+        self.assertIn("后一句", self.react("m5")[-1]["forward"])
+
+    def test_what_a_stored_message_said_is_not_lost_when_the_chat_is_written_again(self):
+        self.c.inbox_exclude_direct_chats = True
+        self.c.on_message(self.conflicting("m1"))
+        self.c.on_message(message("m2", "g1", 2, kind="group"))
+        self.assertEqual(self.c.store.chat("g1")["kind"], "group")
+        self.refused("m1")  # the message itself said direct chat
+        self.c.on_message(message("m3", "g1", 90, kind="group"))
+        self.refused("m3")  # another one of the same chat did, also far from this one
+        self.c.close()
+        self.start()
+        self.c.inbox_exclude_direct_chats = True
+        self.refused("m1")
+
+    def test_a_second_copy_that_says_direct_chat_counts_and_is_not_taken_back(self):
+        self.c.inbox_exclude_direct_chats = True
+        for kind in ("group", "dm", "group"):
+            self.c.on_message(message("m1", "g1", 1, kind=kind))
+        self.assertEqual(self.c.store.message("m1")["said_kind"], "dm")
+        self.refused("m1")
+
+    def test_a_conflicting_message_that_comes_in_during_the_hand_over_still_stops_it(self):
+        self.c.inbox_exclude_direct_chats = True
+        self.c.on_message(message("m1", "g1", 1, kind="group"))
+        images = self.c._agent_images
+
+        def late(*args):
+            self.c.on_message(dict(self.conflicting("late"), position=50))
+            return images(*args)
+
+        with mock.patch.object(self.c, "_agent_images", late):
+            self.assertEqual(self.react("m1"), [])
+
+    def test_a_message_stored_by_an_older_version_still_works(self):
+        self.c.on_message(message("m1", "g1", 1, kind="group"))
+        self.c.store._do("UPDATE messages SET said_kind = ''")
+        self.assertEqual(len(self.react("m1")), 1)
 
     def test_a_bot_s_chat_is_a_direct_chat_to_feishu_and_needs_the_all_scope(self):
         self.c.on_message(message("m1", "c1", 1))
@@ -558,6 +659,48 @@ class AnswerTest(TriggerCase):
             self.answer(request)
         self.assertEqual(raised.exception.code, "cannot_send")
         self.assert_silent()
+
+    def test_a_late_answer_stays_where_the_first_request_said_when_the_rule_changes(self):
+        self.c.on_message(message("m1", "g1", 1, kind="group"))
+        took = []
+
+        def lost(method, params):  # the hub has the request, but its receipt never arrives
+            took.append(params["message"])
+            raise RuntimeError("connection lost")
+
+        with mock.patch.object(connector_mod, "AGENT_RETRY_SECONDS", []), mock.patch.object(self.hub, "call", lost):
+            self.react("m1")
+        self.assertEqual([m["chat_id"] for m in took], ["larkx-reaction:private"])
+        self.c.close()
+        self.start([{"emoji": KEY, "reply_target": "self_chat"}])
+        self.assertEqual(self.react("m1"), [])
+        self.assertEqual(self.answer(took[0]["id"]), {"suppressed": True})
+        self.assert_silent()
+        # With the target it had, the same request can be tried again.
+        self.c.reaction_triggers.rules = rt.normalize_reaction_triggers([{"emoji": KEY}])
+        self.assertEqual([m["id"] for m in self.react("m1")], [took[0]["id"]])
+
+    def test_a_self_chat_answer_needs_proof_about_the_very_chat_it_goes_to(self):
+        real = RealBackend("", "", "test")
+        real._auth, real._client = mock.Mock(user_id=ME), mock.Mock()
+        self.backend.own_chat = real.own_chat
+        proof = {"type": 1, "memberCount": 1, "ownerId": ME}
+        for i, (created, info) in enumerate((("g1", {"id": "c_me"}), ("g1", {}), ("g1", {"id": ""}), ("g1", {"id": None}),
+                                             ("71", {"id": 71}), ("0", {"id": "0"}))):
+            with self.subTest(created=created, info=info):
+                self.c.on_message(message("p%d" % i, "g1", 10 + i, kind="group"))
+                request = self.react("p%d" % i, key="Pin")[-1]["id"]
+                real._client.create_chat.return_value = created
+                real._client.get_chat_info.return_value = dict(proof, **info)
+                with self.assertRaises(RpcError) as raised:
+                    self.answer(request, ref="p%d" % i)
+                self.assertEqual(raised.exception.code, "cannot_send")
+                self.assertEqual(self.c._own_chats, {})
+                self.assert_silent()
+        real._client.create_chat.return_value = "c_me"
+        real._client.get_chat_info.return_value = dict(proof, id="c_me")
+        self.answer(request, ref="ok")
+        self.assertEqual([s["chat"] for s in self.backend.sent_calls], ["c_me"])
 
     def test_no_other_way_leads_an_answer_into_a_chat(self):
         request = self.ask(KEY)

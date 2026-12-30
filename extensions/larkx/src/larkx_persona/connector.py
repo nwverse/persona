@@ -26,7 +26,7 @@ from .guest_pace import HOLD_NOTICE_REF, GuestPace
 from .guest_rules import GuestRules
 from .hooks import delivery_id
 from .perspective import PerspectiveConfig, build_perspective_section
-from .reaction_triggers import REPLY_SELF_CHAT, ReactionTriggers
+from .reaction_triggers import REPLY_SELF_CHAT, ChatKindConflict, ReactionTriggers, refuse_other_kind
 from .real import (
     PinPreparationError, TYPING_REACTION, HistoryUnreadableError, RateLimitedError, SendPreparationError,
     SendRejectedError, UploadError, AT_ALL_NAME, _post_blocks, normalize_at_all_text, owner_reaction_keys,
@@ -2128,17 +2128,22 @@ class Connector:
             return None
         return row
 
-    def _fill_missing(self, m, ids):
+    def _fill_missing(self, m, ids, kind=""):
         """Fetches referenced messages not yet in the local store by id, keeping only rows from m's chat.
-        Best effort: the request continues without them on failure."""
+        Best effort: the request continues without them on failure. With kind, one that says its chat is of another
+        kind raises ChatKindConflict and none is kept."""
         missing = [str(x).strip() for x in dict.fromkeys(ids) if x and str(x).strip() not in ("", "0")]
         missing = [x for x in dict.fromkeys(missing) if not self.store.message(x)]
         if not missing or not self._signed_in or not hasattr(self.backend, "messages_by_ids"):
             return
         try:
-            for found in self.backend.messages_by_ids(m["chat"], missing) or []:
-                if isinstance(found, dict) and str(found.get("chat") or "") == str(m["chat"]):
-                    self.on_message(found)
+            rows = [found for found in self.backend.messages_by_ids(m["chat"], missing) or []
+                    if isinstance(found, dict) and str(found.get("chat") or "") == str(m["chat"])]
+            refuse_other_kind(rows, kind)
+            for found in rows:
+                self.on_message(found)
+        except ChatKindConflict:
+            raise
         except Exception as e:
             self._log("fetching messages by id failed: %s" % type(e).__name__)
 
@@ -2977,10 +2982,11 @@ class Connector:
         except Exception as e:
             self._log("finding the chat with yourself failed: %s" % type(e).__name__)
             chat = None
-        if not chat:
+        # The backend proved this very id; one it would take a conversion to read is not that id.
+        if not isinstance(chat, str) or not chat.strip():
             raise RpcError("找不到你和自己的私聊", CANNOT_SEND)
-        self._own_chats[me] = str(chat)
-        return str(chat)
+        self._own_chats[me] = chat
+        return chat
 
     def channel_typing(self, _):
         return {}
@@ -3570,7 +3576,9 @@ class Connector:
                 if (existing and existing["type"] == m.get("type") == "CARD" and '{"' in existing["text"]
                         and m.get("text", "").startswith("[卡片] ") and '{"' not in m["text"]):
                     self.store.repair_card(m, existing["text"])
-                if not existing:
+                if existing:
+                    self.store.note_said_kind(m)
+                else:
                     mine = bool(self._account_id) and m.get("sender") == self._account_id
                     # Never fan out to one network lookup per sender on a history page.
                     name = "我" if mine else self.store.name(m.get("sender") or "") or UNKNOWN_SENDER
@@ -3648,7 +3656,9 @@ class Connector:
         if (existing and existing["type"] == m.get("type") == "CARD" and '{"' in existing["text"]
                 and m.get("text", "").startswith("[卡片] ") and '{"' not in m["text"]):
             self.store.repair_card(m, existing["text"])
-        if not existing:
+        if existing:
+            self.store.note_said_kind(m)
+        else:
             mine = bool(self._account_id) and m.get("sender") == self._account_id
             name = "我" if mine else self.store.name(m.get("sender") or "") or UNKNOWN_SENDER
             self.store.add_message(m, "" if m.get("type") == "SYSTEM" else name, mine, history_only=True)
@@ -3698,8 +3708,9 @@ class Connector:
         reactions = self._owner_reactions_for_messages(rows) if rows else {}
         return self._format_context_lines(rows, msg_id, anchor_pos=pos, owner_reactions=reactions)
 
-    def _messages_around(self, chat, pos, before, after):
-        """The main-stream messages around a position, oldest first, fetching the ones not stored yet."""
+    def _messages_around(self, chat, pos, before, after, kind=""):
+        """The main-stream messages around a position, oldest first, fetching the ones not stored yet. With kind, a
+        fetched one that says its chat is of another kind raises ChatKindConflict and none is kept."""
         lo = max(1, pos - before)
         hi = pos + after
         rows = self.store.messages_range(chat, lo, hi)
@@ -3708,9 +3719,12 @@ class Connector:
         if missing and self._signed_in:
             with self._history_lock:
                 try:
-                    for m in self.backend.history(chat, missing):
-                        if m.get("chat") == chat and m.get("id"):
-                            self._store_history_message(m)
+                    found = [m for m in self.backend.history(chat, missing) if m.get("chat") == chat and m.get("id")]
+                    refuse_other_kind(found, kind)
+                    for m in found:
+                        self._store_history_message(m)
+                except ChatKindConflict:
+                    raise
                 except Exception as e:
                     self._log("fetching context window failed: %s" % type(e).__name__)
             rows = self.store.messages_range(chat, lo, hi)

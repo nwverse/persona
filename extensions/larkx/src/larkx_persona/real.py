@@ -1439,18 +1439,22 @@ def normalize(msg, extract_key):
     }
     if chat_type not in (1, 2, 3):
         out["chat_kind_unknown"] = True
+    if not at:
+        out["at_missing"] = True  # at is this computer's clock then, for sorting; it proves nothing about the message
     edit = (_positive_int(msg.get("edit_version")), _positive_int(msg.get("edit_time")))
     if any(edit):
         out["edit_mark"] = "%d:%d" % edit
     return out
 
 
-def own_chat_ok(info, me):
-    """Whether a chat's info (chats.PullChatsByIdsRequest) proves a direct chat with nobody but the user me in it. Pure,
-    for the tests. It fails closed: only positive evidence counts, a direct chat whose memberCount is exactly 1 and
-    whose ownerId is me (as the user's chat with themself reports both); a missing or unreadable count or owner is no
-    evidence, and so is a userCount over 1."""
+def own_chat_ok(info, me, chat):
+    """Whether a chat's info (chats.PullChatsByIdsRequest) proves that chat is a direct chat with nobody but the user me
+    in it. Pure, for the tests. It fails closed: only positive evidence counts, about this very chat id, a direct chat
+    whose memberCount is exactly 1 and whose ownerId is me (as the user's chat with themself reports both); a missing or
+    unreadable id, count or owner is no evidence, and so is a userCount over 1."""
     if not isinstance(info, dict) or info.get("type") not in (1, "P2P") or not me:
+        return False
+    if not _wire_id(chat) or _wire_id(info.get("id")) != chat:
         return False
 
     def count(name):
@@ -2678,7 +2682,7 @@ class RealBackend:
         refused, a group or a chat with somebody in it: a push may carry what only the user should read."""
         me = str(self._auth.user_id)
         chat = self.create_chat(me)
-        return chat if own_chat_ok(self._client.get_chat_info(chat), me) else None
+        return chat if own_chat_ok(self._client.get_chat_info(chat), me, chat) else None
 
     def search(self, query):
         return self._client.search(query)
