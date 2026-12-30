@@ -627,7 +627,9 @@ Who it serves: the same people, once a bot talks to them in more than one chat.
 - **A card that comes again**: the hub sends a waiting card again when what it is called changes. It is replaced where it stands (the
   same id and `created_at`), alerts nobody, and what is being written in it stays, also on a page that keeps no drafts. An open sheet
   and the kept list follow it, and a notification on the shade is drawn again silently (`Notifier.retitle`), also after a
-  reconnect that missed the change. One the user has dismissed stays gone.
+  reconnect that missed the change. One the user has dismissed stays gone. A request is drawn by the notification settings of the
+  hub group it is from, never by the selected group's (`NotificationPreferencesSource.knownPreferences`): where those are not at hand, its
+  old title goes at once and the lock screen shows no details until that group, asked then, allows them.
 - **A new main chat**: when the bot starts another main chat, the page of the old one stays where it is, with its draft, and a
   notice under the header says so with **Open new main chat** (`rememberChatBot`, `replacedHome`). Nothing is retargeted. The page
   remembers that it showed the main chat over a rotation and a restart. The hub then folds the old chat under the new one,
@@ -1829,7 +1831,7 @@ graph: only `:app` may depend on a `:module:*` project, and in `:app` only `Modu
 are in `android/module-guard-baseline.txt`, which only shrinks: a new violation fails, and so does a line that no longer
 happens. It is empty: the Inbox's shared types moved into `:core:inbox` (#13847), so `:core:data` no longer depends
 on `:feature:inbox`. `scripts/ci/android.sh` runs the guard with the `build-checks` lane's tasks and its tests on their own, the `test-core-module` lane runs
-the `:module:*` tests, and the `core-only-hub` lane runs the app's unit tests and lint with an empty module list (`-Ppersona.modules=`) and the real-hub client check.
+the `:module:*` tests, the `core-alone` lane runs the app's unit tests and lint with an empty module list (`-Ppersona.modules=`), and the `hub-editions` lane runs the real-hub client check.
 
 **Adding a module:**
 
