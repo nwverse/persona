@@ -29,7 +29,7 @@ func TestCorrectionListSuggestionUsesOnlyDailyMapJudgment(t *testing.T) {
 	} {
 		entries[e.ID] = e
 	}
-	rule := dispRule("rule-sug", ledger.StatusProposed)
+	rule := dispRule("rule-sug", ledger.StatusActive)
 	a, _ := newDispositionApp(t, entries, rule)
 	raw, _ := json.Marshal(correctionListArgs{State: "pending", Limit: 50})
 	text, err := a.callTool(context.Background(), "enkeep_correction_list", raw)

@@ -523,7 +523,7 @@ func (a *app) describe(name string, raw json.RawMessage) (string, error) {
 		if in.UndoOpID != "" {
 			return "撤回这一批主管决定：放回这一批之前的样子，期间新来的证据保留。", nil
 		}
-		if err := a.validateDispositions(a.ledgerSnapshot(), a.dispositionSnapshot(), nil, in.Decisions); err != nil {
+		if err := a.validateDispositions(a.ledgerSnapshot(), a.dispositionSnapshot(), in.Decisions); err != nil {
 			return "", err
 		}
 		counts := map[string]int{}
