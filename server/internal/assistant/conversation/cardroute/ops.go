@@ -133,11 +133,17 @@ func (r *Route) PauseStandalone(now time.Time, busyMax time.Duration, expiresAt 
 	return true
 }
 
-// StandalonePastSafety reports whether a bounded standalone route has reached the pre-expiry safety margin before
-// expiresAt so a busy reviewer releases it instead of holding past the safety window.
-func (r *Route) StandalonePastSafety(now, expiresAt time.Time, safety time.Duration) bool {
-	return r != nil && r.standaloneBounded && !r.standaloneUntil.IsZero() &&
-		!expiresAt.IsZero() && safety > 0 && !now.Before(expiresAt.Add(-safety))
+// StandaloneDue reports whether a standalone route should release to the user at now: either it was explicitly
+// released (terminal regardless of clock skew), its effective hold expired, or a bounded route reached the pre-expiry
+// safety margin while its reviewer is busy.
+func (r *Route) StandaloneDue(now, expiresAt time.Time, safety time.Duration, busy bool) bool {
+	if r == nil || r.standaloneUntil.IsZero() {
+		return false
+	}
+	if r.standaloneReleased || !now.Before(r.StandaloneUntil()) {
+		return true
+	}
+	return busy && r.standaloneBounded && !expiresAt.IsZero() && safety > 0 && !now.Before(expiresAt.Add(-safety))
 }
 
 // Advance moves a non-chain route one rung up its ladder, resetting the rung clock and delivery markers. It returns the
@@ -353,5 +359,5 @@ func (r *Route) BindsWake(to string, at time.Time, routed bool, now time.Time) b
 	if routed {
 		return r.held.Equal(at)
 	}
-	return r.routedAt.Equal(at) && now.Before(r.StandaloneUntil())
+	return r.routedAt.Equal(at) && !r.standaloneReleased && now.Before(r.StandaloneUntil())
 }

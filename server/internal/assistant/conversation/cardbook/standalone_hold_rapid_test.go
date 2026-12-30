@@ -105,7 +105,7 @@ func TestRapidStandaloneHoldInvariants(t *testing.T) {
 				if c.route.Since().Before(prevSince) {
 					rt.Fatalf("busy tick rewound Since from %v to %v at now=%v", prevSince, c.route.Since(), now)
 				}
-				if releasedExplicitly && !now.Before(releasedAt) && now.Before(ix.ExpiresAt) {
+				if releasedExplicitly && now.Before(ix.ExpiresAt) {
 					rt.Fatalf("explicitly released card was re-held at %v (releasedAt=%v until=%v)", now, releasedAt, c.route.StandaloneUntil())
 				}
 				if bounded && !now.Before(safetyLine) && now.Before(ix.ExpiresAt) {
@@ -119,10 +119,15 @@ func TestRapidStandaloneHoldInvariants(t *testing.T) {
 					rt.Fatalf("bounded StandaloneUntil %v exceeded cap %v (initial=%v held=%v busyMax=%v expires=%v)",
 						until, maxBusyUntil, initialUntil, heldAt, busyMax, ix.ExpiresAt)
 				}
-				// During any active pause extension before expiry, the wake must remain bound.
-				if now.Before(until) && now.Before(ix.ExpiresAt) {
+				// During any active pause extension before expiry, the wake must remain bound; once explicitly
+				// released, the old wake must never bind even on an out-of-order earlier timestamp.
+				if now.Before(ix.ExpiresAt) {
 					w := NewWake(ix.ID, c.route.At(), ix.CreatedAt, c.route.RoutedAt(), false)
-					if _, ok := b.Woken(w, now); !ok {
+					_, ok := b.Woken(w, now)
+					if releasedExplicitly && ok {
+						rt.Fatalf("Woken returned true after explicit release (now=%v releasedAt=%v)", now, releasedAt)
+					}
+					if !releasedExplicitly && now.Before(until) && !ok {
 						rt.Fatalf("Woken returned false while still held (now=%v until=%v)", now, until)
 					}
 				}
@@ -141,7 +146,7 @@ func TestRapidStandaloneHoldInvariants(t *testing.T) {
 					if !now.Before(ix.ExpiresAt) {
 						rt.Fatalf("expired card shown at %v (ExpiresAt=%v)", now, ix.ExpiresAt)
 					}
-				} else if releasedExplicitly && !now.Before(releasedAt) && now.Before(ix.ExpiresAt) {
+				} else if releasedExplicitly && now.Before(ix.ExpiresAt) {
 					rt.Fatalf("explicitly released card was not shown while idle at %v (releasedAt=%v)", now, releasedAt)
 				}
 

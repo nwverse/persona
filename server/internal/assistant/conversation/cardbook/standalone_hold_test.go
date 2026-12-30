@@ -296,16 +296,19 @@ func TestStandaloneHoldPausesWhileReviewerWorking(t *testing.T) {
 			t.Fatalf("TakeOver during extended pause = %v, want TakeoverQueue", found)
 		}
 		b.PutBack(taken)
-		// Failed unattended wake during extension releases immediately and is never re-held.
+		// Failed unattended wake during extension releases immediately, rejects stale earlier wakes, and is never re-held.
 		b.mu.Lock()
 		b.cards[ix.ID].route.MarkDeliveredAt(start, false)
 		b.mu.Unlock()
 		if _, carried, rel := b.AfterWake(w, true, start.Add(7*time.Minute)); !carried || !rel {
 			t.Fatalf("AfterWake during extended pause = carried:%v released:%v, want true/true", carried, rel)
 		}
-		out = b.AdvanceOverdue(start.Add(8*time.Minute), holds, working, notDead, "", anyone)
+		if _, ok := b.Woken(w, start.Add(6*time.Minute)); ok {
+			t.Fatal("Woken returned true for an out-of-order earlier timestamp after explicit release")
+		}
+		out = b.AdvanceOverdue(start.Add(6*time.Minute), holds, working, notDead, "", anyone)
 		if len(out.Shown) != 1 || out.Shown[0].ID != ix.ID {
-			t.Fatalf("failed unattended release during extension was re-held: Shown = %+v", out.Shown)
+			t.Fatalf("failed unattended release during extension was not released on out-of-order busy tick: Shown = %+v", out.Shown)
 		}
 	})
 
