@@ -1631,11 +1631,7 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 	}
 	s.clearBacklogHintForTask(self, t.ID)
 	if pipelineSync.Rerouted || pipelineSync.ReadOnlyBlocked {
-		reason := "routed to the collaboration pipeline's writable producing stage"
-		return reworkescalation.Reply(v.Round, reworkCap, maxTotalReworkRounds, reason, a.ReworkKind, v.stalledReworkRounds(), modelLed, dc.QualityReworkCount(t.ReopenedAt, len(v.Reviews), func(i int) dc.ReworkReview {
-			r := v.Reviews[i]
-			return dc.NewReworkReview(r.Verdict, r.ReworkKind, r.QualityDefect, r.Round, r.At, r.Checks)
-		})), nil
+		return reworkescalation.Reply(v.Round, reworkCap, maxTotalReworkRounds, "routed to the collaboration pipeline's writable producing stage", a.ReworkKind, v.stalledReworkRounds(), modelLed, dc.QualityReworkCount(t.ReopenedAt, len(v.Reviews), reworkReviewReader(v))), nil
 	}
 	// The task's origin still owns delivery. Attribute an owner-only refusal to the supervisor who tried this rework.
 	deliveryCtx := context.WithValue(ctx, reworkReviewerKey{}, beginResumeReview(self))
@@ -1647,11 +1643,13 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 // the root package keeps only the thin review projection and delegation.
 func (s *Service) reworkEscalate(ctx context.Context, t Todo, v Supervision, kind, text string) (string, bool, context.Context) {
 	_, publishSamples := ctx.Value(reworkReviewerKey{}).(resumeReview)
-	reviews := v.Reviews
-	return dc.ReworkEscalate(ctx, s.store(), s, t.ID, t.Project, t.ReopenedAt, len(reviews), func(i int) dc.ReworkReview {
-		r := reviews[i]
-		return dc.NewReworkReview(r.Verdict, r.ReworkKind, r.QualityDefect, r.Round, r.At, r.Checks)
-	}, kind, text, publishSamples, s.logf)
+	return dc.ReworkEscalate(ctx, s.store(), s, t.ID, t.Project, t.ReopenedAt, len(v.Reviews), reworkReviewReader(v), kind, text, publishSamples, s.logf)
+}
+
+func reworkReviewReader(v Supervision) func(int) dc.ReworkReview {
+	return func(i int) dc.ReworkReview {
+		return dc.NewReworkReview(v.Reviews[i].Verdict, v.Reviews[i].ReworkKind, v.Reviews[i].QualityDefect, v.Reviews[i].Round, v.Reviews[i].At, v.Reviews[i].Checks)
+	}
 }
 
 func (s *Service) ReworkRouting(ctx context.Context, id string) (*db.ModelRoutingRow, error) {
