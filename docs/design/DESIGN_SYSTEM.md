@@ -300,7 +300,7 @@ In `.prose-j`, tracking and line height step together from h1 through h4 (−0.0
 
 Web replies and public shares balance headings and use pretty wrapping for body text. Conversation replies fill the chosen transcript column so their text edges align with source rows and cards; public shares and other non-chat prose keep the 65ch reading measure. Wide blocks keep the available column width, even inside lists and quotes. Headings leave more space above than below. Inline code uses 0.88em in replies and 0.875em in shares. Fenced code inherits the block size.
 
-Web Appearance offers interface and code font choices (#10243, #14456), independent of text size. Latin text uses metric-adjusted local fonts until the Hub-hosted Inter (normal and italic) and JetBrains Mono faces load after first paint. Other scripts keep their native fallbacks. The reading serif preset applies to rendered prose, and the Georgia preset still applies to the interface. Reuse settings rows, native selectors, the switch, and the chat prose and code styles. The live preview shows how the choices work together and flags possible fallback. Custom reveals an installed-family field and, on browsers that support it, a button to browse local fonts. Share choices across the owner's browsers by default, with an explicit browser override for machine-specific choices. Details in `docs/web/web.md`, “Theme color and text size”.
+Web Appearance offers interface and code font choices (#10243, #14456, #49979), independent of text size. Latin text uses metric-adjusted local fonts until the Hub-hosted Inter (normal and italic) and JetBrains Mono faces load after first paint. Other scripts keep their native fallbacks. The reading serif preset applies to rendered prose with calibrated x-height scaling (~1.07x) and +0.08 leading, loading self-hosted Source Serif 4 Variable strictly on demand (never on default sans cold loads) alongside metric-adjusted local fallbacks, while the Georgia preset still applies to the interface. Reuse settings rows, native selectors, the switch, and the chat prose and code styles. The live preview shows how the choices work together and flags possible fallback. Custom reveals an installed-family field and, on browsers that support it, a button to browse local fonts. Share choices across the owner's browsers by default, with an explicit browser override for machine-specific choices. Details in `docs/web/web.md`, “Theme color and text size”.
 
 ### 2.3 Spacing
 
@@ -5054,9 +5054,12 @@ loose ordinary tags outside `conversation_groups` remain filter-only. The list, 
   teal); red is left for errors, and white text on a solid color would be under 4.5:1 for seven of them.
 - **On a group**: ✎ at the end of its row on hover (always on a touch screen) edits its name and color in place; a right
   click (a long press) opens Edit group…, Move up, Move down and Ungroup. Ungroup removes only the group: its chats keep
-  the tag, return to Recent, and exit resident status non-destructively (open tasks stay under live side supervision),
-  and the toast's Undo puts the group back. A label is dragged to reorder the groups, with the
-  directions' 2 px accent drop line.
+  the tag; chats that entered the group straight from **Pinned** (including via a pre-existing shared tag) return to
+  **Pinned** near their earlier pinned position (or to the front when no prior neighbor remains) while keeping continuous
+  resident status, whereas other chats return to **Recent** and exit resident status non-destructively (open tasks stay
+  under live side supervision). Explicit removals (**Remove from group**, dragging a chat to **Recent**, or removing its
+  group tag) still send the chat to **Recent** and clear that Pinned-origin memory. The toast's Undo puts the group back.
+  A label is dragged to reorder the groups, with the directions' 2 px accent drop line.
 - **On a chat** (Pinned, a custom group's, or Recent's; not the main chat, an outside reporting direction, or the
   built-in supervisor): its menu offers **New group…**, **Move to group ›** (each group with its color dot, the current
   one checked, New group… last) and **Remove from group** while it is in a custom group. Pinned chats move directly into
