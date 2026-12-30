@@ -1438,3 +1438,17 @@ card changed for display back to the listed one first (`Interaction.listedIn`). 
 card directly does not see this; `SideSessionHomeTest.aSidesCardIsAnsweredInItsOwnChatAsTheHubListsIt` does. The
 Agents page had the same trap: it writes the bot's and the chat's name on a card for display, so its answers compare with
 `Interaction.isStill`.
+
+## A title in the list is not a title for the card (#50606)
+
+The hub decides what a waiting card may call its chat, apart from what the session lists show. A screen that finds a card's title
+missing must not look the session up and use its name: the hub may have kept it off on purpose. Name a bot's card with
+`Interaction.named` or `botCardName`, and test with a listed session that has a name and a card that has none. A copy
+outlives the change as well: the page's opened card, a kept list, and a notification on the shade, which nobody redraws unless told to.
+
+## The notification settings at hand are the selected hub's (#50708)
+
+`NotificationPreferencesSource.preferences` follows the hub group selected in the app, while requests, events and notifications come from
+every paired group. Reading it to draw a notification again gave a request of one hub the lock screen setting of another. Ask for
+`knownPreferences(GroupKeys.namespaceOf(machineId))`, take null as "show nothing on the lock screen", and test with two groups whose
+settings differ: with one hub, or two that agree, the mistake does not show.
