@@ -1,9 +1,6 @@
 package entry
 
-import (
-	"testing"
-	"time"
-)
+import "testing"
 
 // All texts are placeholders.
 func TestLeverageNormalizeAndMerge(t *testing.T) {

@@ -1611,7 +1611,6 @@ func compileStandingWithOptions(st *store.State, extras []Extra, room int, wantT
 			if pending {
 				hc.Pending = true
 				hc.PersonalDetail = isPersonalDetailEntry(st, e)
-				hc.Subjects = slices.Clone(e.Subjects)
 			}
 			if effOpts.UnifiedLine {
 				it := entryToExitItemWithResolvedSource(e, hc.Bucket, "", candidateIdentity(hc), effOpts.UnifiedLineContext, effSrc)
