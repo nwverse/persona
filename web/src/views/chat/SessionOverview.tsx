@@ -20,7 +20,8 @@ import {
   type SwarmMember,
   type SwarmWorker,
 } from "../../lib/swarm-board";
-import { taskLabel, taskPill, type TaskIndex } from "../../lib/tasks";
+import { taskLabel, type TaskIndex } from "../../lib/tasks";
+import { taskPill } from "../../lib/task-more";
 import { finishedBackgroundTasks, type FinishedTask } from "../../lib/finished-tasks";
 import { tsMs, workDuration } from "../../lib/work-groups";
 import type { Item, Session } from "../../lib/types";

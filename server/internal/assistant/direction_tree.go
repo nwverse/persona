@@ -1274,7 +1274,7 @@ func (tb *treeBuild) tree(names, conversations map[string]string) directionTree 
 		if state == treeReview && isUserCheck(t) {
 			g.Counts.UserCheck++
 		}
-		g.Running = g.Running || running
+		g.Running = g.Running || sidebar.TreeExecuting(agents)
 		var reason assistantwire.TodoReason
 		if state == treePlanned && tb.views[id].Reason == assistantwire.TodoReasonQueued {
 			reason = assistantwire.TodoReasonQueued
@@ -1394,7 +1394,7 @@ func (tb *treeBuild) sessionNode(machine, id, title, agent string) treeAgent {
 		if st == proto.StateNeedsYou && tb.heldOnly[[2]string{tb.s.canonical(machine), id}] {
 			st = proto.StateWorking
 		}
-		n.Title, n.Agent, n.State = cmp.Or(c.Title, title), cmp.Or(agent, c.Agent), st
+		n.Title, n.Agent, n.State, n.BackgroundWaiting = cmp.Or(c.Title, title), cmp.Or(agent, c.Agent), st, st == proto.StateWorking && c.BackgroundWaiting
 	}
 	return n
 }

@@ -3,8 +3,8 @@
 // what the chat's rows read; this loads with those lazy chunks.
 
 import { t } from "../i18n";
-import { isLaunchReceipt } from "./tasks";
-import type { BackgroundTask, Item, LoopInfo, Subagent } from "./types";
+import { isLaunchReceipt, taskState, took, type Tone } from "./tasks";
+import type { BackgroundTask, Item, LoopInfo, Subagent, TaskNote } from "./types";
 import type { AgentStatus } from "./work-groups";
 
 /** The task, without the "/loop" command word. */
@@ -34,6 +34,21 @@ export function backgroundDurationMs(task: BackgroundTask, running: boolean, now
   if (!Number.isFinite(started)) return null;
   const end = running ? now : Date.parse(task.ended_at ?? "");
   return Number.isFinite(end) ? Math.max(0, end - started) : null;
+}
+
+/** The outcome as a status pill (done green, failed red, stopped plain, waiting amber), with how long it ran. */
+export function taskPill(n: TaskNote, startedAt?: string, at?: string): { text: string; tone: Tone } | null {
+  let ran = "";
+  const s = Date.parse(startedAt ?? ""), e = Date.parse(at ?? "");
+  if (n.status !== "event" && Number.isFinite(s) && Number.isFinite(e) && e > s) ran = took(Math.floor((e - s) / 1000));
+  const withRan = (w: string) => (ran ? `${w} · ${ran}` : w);
+  const state = taskState(n.status);
+  if (n.status === "event") return { text: t("lib-tasks.state_event"), tone: "neutral" };
+  if (n.status === "waiting") return { text: t("lib-tasks.state_waiting"), tone: "orange" };
+  if (n.status === "failed" && n.exit_code !== undefined) return { text: withRan(t("lib-tasks.exit_code", { code: n.exit_code })), tone: "red" };
+  if (state) return { text: withRan(t(state)), tone: n.status === "completed" ? "green" : n.status === "failed" ? "red" : "neutral" };
+  if (n.exit_code !== undefined && n.exit_code !== 0) return { text: withRan(t("lib-tasks.exit_code", { code: n.exit_code })), tone: "red" };
+  return null;
 }
 
 /** The "agentId: …" line Claude Code appends to a subagent's report. */

@@ -54,6 +54,7 @@ export interface DirectionAgent {
   assistant?: true;
   /** The session's state as session rows carry it ("" when the hub did not find the session). */
   state: string;
+  background_waiting?: boolean;
   children?: DirectionAgent[];
 }
 
@@ -79,6 +80,7 @@ export interface DirectionFiledSession {
   source: DirectionSessionSource;
   at?: string;
   state: string;
+  background_waiting?: boolean;
 }
 
 /** Normalizes one filed session entry from the hub; malformed entries without ids are dropped. */
@@ -96,6 +98,7 @@ export function normalizeFiledSession(raw: unknown): DirectionFiledSession | und
     ...(r.assistant === true ? { assistant: true } : {}),
     source: typeof r.source === "string" ? r.source : "",
     ...(at ? { at } : {}),
+    ...(r.background_waiting === true && { background_waiting: true }),
     state: typeof r.state === "string" ? r.state : "",
   };
 }

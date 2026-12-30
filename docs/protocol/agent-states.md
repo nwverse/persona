@@ -17,6 +17,12 @@ whether there's a pending interaction, and whether the user has looked at it in 
 | `interrupted` Interrupted by restart | Was running before a restart, and the restart took herdr's panes with it (#1917) | — | The record has a pane, no explicit clean stop cause (`task_completed`, `exit`, `idle`, `user`, `timeout`), the session predates the actual machine boot or terminal-host restart boundary (rather than a `personad`-only hot restart, #40735), its last running sighting (when present) falls inside the restart window, and there's no live agent now. "No live agent" needs evidence (#25955): the pane's host has answered this node since it started (a host that fails or times out has not; until then the row stays `offline` and no stop cause is recorded), and no claude process has the session open | Light gray, with "Continue" |
 | `unknown` Unknown | The host recognized the agent but can't tell its state | `unknown` | — | Gray |
 
+After an Antigravity turn ends, a known future timer or cron wake from `schedule` can also give the session
+`background_waiting`. Every remaining non-daemon task must be a confirmed scheduled wait. An active command,
+other Monitor, subagent, workflow, or foreground turn takes precedence. Direction tree rows carry the same optional
+`background_waiting` flag for their Agents and filed sessions. A waiting Agent stays listed under its open task,
+and the direction's activity indicator reflects any Agents still executing.
+
 A session or summary row may also carry `unseen_result: true` while a card is pending.
 The manager sets it when this session's host finished a reply the owner has not opened,
 using the same two-second allowance as Unread. A running or blocked turn never sets it.

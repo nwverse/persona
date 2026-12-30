@@ -14,6 +14,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/cronrule"
 	"github.com/nwverse/persona/server/internal/lazyre"
+	"github.com/nwverse/persona/server/internal/monitorwake"
 	agytext "github.com/nwverse/persona/server/internal/node/agentexec/agy/agyfulltext"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy/filelinks"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -38,8 +39,6 @@ var (
 	agyTaskEnd         = lazyre.New(`(?i)\bTask id "([^"\n]+)" (?:was )?(finished|failed|canceled|cancelled|killed|stopped)\b`)
 	agyTaskMessage     = lazyre.New(`(?m)^[ \t]*\[Message\] timestamp=(\S+) sender=(\S+) priority=\S+ content=([\s\S]*)`)
 	agyCronIteration   = lazyre.New(`\(iteration ([0-9]+)\)$`)
-	agyTimerDescRe     = lazyre.New(`(?i)^Timer:\s*(` + agyTimerDurationPattern + `)(?:,|$)`)
-	agyTimerUnitRe     = lazyre.New(`(?i)(\d+(?:\.\d+)?)([hms])`)
 	agyTaskHeartbeat   = lazyre.New(`(?i)^(?:\[Notice\]\s+)?Task(?:\s+id\s+"[^"\n]+")?\s+is\s+still\s+running\b`)
 	agyServerRestart   = lazyre.New(`(?i)^(?:\[Notice\]\s+)?All your (subagents and )?background tasks have been stopped due to server restart\b`)
 	agySubagentIdleRe  = lazyre.New(`(?i)^Subagent ([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}) has gone idle\b`)
@@ -126,32 +125,6 @@ func agyToolStringSlice(raw json.RawMessage) []string {
 		}
 	}
 	return nil
-}
-
-func agyParseTimerDescription(description string) time.Duration {
-	m := agyTimerDescRe.FindStringSubmatch(strings.TrimSpace(description))
-	if m == nil {
-		return 0
-	}
-	var totalSec float64
-	for _, unit := range agyTimerUnitRe.FindAllStringSubmatch(m[1], -1) {
-		n, err := strconv.ParseFloat(unit[1], 64)
-		if err != nil || n <= 0 || math.IsNaN(n) || math.IsInf(n, 0) {
-			continue
-		}
-		switch strings.ToLower(unit[2]) {
-		case "h":
-			totalSec += n * 3600
-		case "m":
-			totalSec += n * 60
-		default:
-			totalSec += n
-		}
-	}
-	if nanos := totalSec * float64(time.Second); totalSec > 0 && totalSec < 1e9 && nanos < 1<<63 {
-		return time.Duration(nanos)
-	}
-	return 0
 }
 
 type agyBackgroundTasks struct {
@@ -914,29 +887,7 @@ func agyHasPrefixFold(s, prefix string) bool {
 // HasValidCronDescription reports whether Hub supervision can read a recurring
 // schedule from this task description.
 func HasValidCronDescription(description string) bool {
-	return validCronDescriptionExpr(description) != ""
-}
-
-func validCronDescriptionExpr(description string) string {
-	const prefix = "Cron:"
-	trimmed := strings.TrimSpace(description)
-	if !agyHasPrefixFold(trimmed, prefix) {
-		return ""
-	}
-	fields := strings.Fields(trimmed[len(prefix):])
-	switch {
-	case len(fields) > 0 && strings.HasPrefix(fields[0], "@"):
-		fields = fields[:1]
-	case len(fields) >= 5:
-		fields = fields[:5]
-	default:
-		return ""
-	}
-	rule, err := cronrule.Parse(strings.TrimSuffix(strings.Join(fields, " "), ","), 1)
-	if err != nil {
-		return ""
-	}
-	return rule.Expr()
+	return !monitorwake.Cron(description).IsZero()
 }
 
 // MergeCronDescription fills a missing schedule with a valid source schedule.
@@ -945,7 +896,7 @@ func MergeCronDescription(targetDesc, sourceCronDesc string) string {
 	if HasValidCronDescription(targetDesc) {
 		return targetDesc
 	}
-	expr := validCronDescriptionExpr(sourceCronDesc)
+	expr := monitorwake.Cron(sourceCronDesc).Expr()
 	if expr == "" {
 		return targetDesc
 	}
@@ -1040,7 +991,7 @@ func agyScheduleConfig(description string, call *agyToolCall, conversation strin
 		if secs, ok := agyToolFloat(rawDur); ok && secs > 0 && secs < 1e9 {
 			duration = time.Duration(secs * float64(time.Second))
 		} else {
-			duration = agyParseTimerDescription(description)
+			duration = monitorwake.TimerDuration(description)
 		}
 		return true, condition, duration, 0, ""
 	}

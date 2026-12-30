@@ -362,7 +362,6 @@
   "lib-state-labels",
   "lib-tasks.cadence_cron",
   "lib-tasks.every_",
-  "lib-tasks.exit_code",
   "lib-tasks.kind_",
   "lib-tasks.loop_this_round",
   "lib-tasks.monitor_",

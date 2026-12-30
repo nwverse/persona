@@ -16,6 +16,7 @@ import {
   readDirectionTreeOnce,
   refreshDirectionTree,
   resetDirectionTree,
+  type Direction,
   type DirectionTree,
 } from "./direction-tree";
 import type { TaskPlan } from "./feed";
@@ -45,6 +46,47 @@ const makeSession = (overrides: Partial<Session> & { machine_id: string; session
 });
 
 describe("computeConversationSubtaskStatuses", () => {
+  it("excludes a scheduled wait from active work while counting a second executing Agent", () => {
+    const worker = { machine_id: "mac", session_id: "s-1" };
+    const second = { machine_id: "mac", session_id: "s-2" };
+    const waiting = makeSession({ ...worker, status: "done", state: "working", background_working: true, background_waiting: true });
+    const active = makeSession({ ...second, status: "working", state: "working" });
+    const projection = { phase: "working", section: "working", reason: "background", rank: 0 } as const;
+    const count = (sessions: Session[], agents = sessions) => computeConversationSubtaskStatuses({
+      sessions,
+      todos: [makeTodo({
+        id: "t-1", title: "Check an event", origin: "dir-a", view: projection,
+        agents: agents.map(({ machine_id, session_id }) => ({ machine_id, session_id, linked_at: AT })),
+      })],
+      knownConversationIds: new Set(["dir-a"]),
+      mainId: "main",
+    }).get("dir-a");
+    expect(count([waiting])).toBeUndefined();
+    expect(count([waiting, active])).toMatchObject({ phase: "running", activeCount: 1 });
+    expect(count([waiting], [waiting, active])).toMatchObject({ phase: "running", activeCount: 1 });
+  });
+
+  it.each([false, true])("keeps a filed wait out of direction activity (live row: %s)", (hasLiveRow) => {
+    const session = makeSession({
+      machine_id: "example", session_id: "scheduled", status: "done", state: "working",
+      background_working: true, background_waiting: true,
+    });
+    const filed = {
+      machine_id: session.machine_id, session_id: session.session_id, title: "Scheduled follow-up",
+      source: "owner", state: "working", background_waiting: true,
+    };
+    const direction: Direction = {
+      id: "dir-a", name: "Direction A", running: false, sessions: [filed],
+      counts: { working: 0, needs_you: 0, stuck: 0, review: 0 },
+    };
+    const status = () => computeConversationSubtaskStatuses({
+      directionTree: { directions: [direction] }, sessions: hasLiveRow ? [session] : [],
+    }).get(direction.id);
+    expect(status()).toBeUndefined();
+    direction.sessions = [...(direction.sessions ?? []), { ...filed, session_id: "executing", background_waiting: false }];
+    expect(status()).toMatchObject({ phase: "running", running: 1, activeCount: 1 });
+  });
+
   it("lists briefing-held Can wait decisions as deferred without counting needs_you (U8) and surfaces user_check-only rows", () => {
     const held = makeTodo({
       id: "t-held", title: "Held decision", origin: "dir-a",

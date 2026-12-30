@@ -13,12 +13,14 @@ import {
 } from "../lib/direction-sessions";
 import { directionAgentNodes } from "../lib/direction-agent-tree";
 import type { Direction, DirectionFiledSession, DirectionTask } from "../lib/direction-tree";
+import { activityOf, backgroundWaiting, sessionTitle } from "../lib/format";
 import { href } from "../lib/router";
 import { stateName } from "../lib/state-labels";
 import { useStore } from "../lib/store";
 import type { TreeAgent } from "../lib/todo-tree";
 import type { Session } from "../lib/types";
 import { cx } from "../ui/atoms";
+import { CodingAgentAvatar } from "../ui/CodingAgentAvatar";
 import { useRpgRoleIcons } from "../ui/RpgRoleIcon";
 import { StatusMark } from "../ui/StatusMark";
 import { DirectionStateText } from "./DirectionMarks";
@@ -26,6 +28,23 @@ import type { GoFn, RegFn } from "./SidebarParts";
 import { ConversationAgentRow } from "./SidebarTree";
 
 const NO_CONVERSATIONS: readonly Session[] = [];
+
+function conversationAgentContent(session: Session, needsYou: boolean, rpgIcons: ReturnType<typeof useRpgRoleIcons>) {
+  const state = needsYou ? "needs_you" : activityOf(session);
+  const waiting = state === "working" && backgroundWaiting(session);
+  return <>
+    <span data-conversation-agent-icon className="relative inline-flex size-4.5 shrink-0 items-center justify-center">
+      {rpgIcons ? <rpgIcons.RpgRoleIcon role={rpgIcons.sessionRpgRole(session)} size={16} decorative /> : <CodingAgentAvatar session={session} size={15} markSize={14} ring="canvas" showEngineBadge={state === "idle"} decorative />}
+      {state !== "idle" && (
+        <span data-conversation-agent-status={state} className="absolute -bottom-0.5 -right-0.5 flex rounded-full bg-canvas p-px">
+          <StatusMark state={state} waiting={waiting} size="sm" label={waiting} />
+        </span>
+      )}
+    </span>
+    <span className="min-w-0 flex-1 truncate">{sessionTitle(session)}</span>
+    <span className={cx("shrink-0 whitespace-nowrap text-submeta", state === "working" && !waiting ? "text-orange" : state === "needs_you" ? "text-status-needs-ink" : "text-ink-3")}>{stateName(waiting ? "waiting" : state)}</span>
+  </>;
+}
 
 type FlatTaskRow =
   | {
@@ -110,11 +129,12 @@ const SidebarDirectionFiled = memo(function SidebarDirectionFiled({
         const route = filedSessionRoute(s, live, conversations);
         const title = filedSessionTitle(s, live, t("direction-sessions.agent_fallback"));
         const standing = filedSessionStanding(s, live?.state);
-        const word = standing.kind === "state" ? stateName(standing.state) : "";
+        const waiting = standing.dot === "working" && (live ? backgroundWaiting(live) : s.background_waiting);
+        const word = standing.kind === "state" ? stateName(waiting ? "waiting" : standing.state) : "";
         const tone = standing.kind === "state"
           ? standing.state === "needs_you"
             ? "text-status-needs-ink"
-            : standing.state === "working"
+            : standing.state === "working" && !waiting
               ? "text-orange"
               : "text-ink-3"
           : "text-ink-3";
@@ -126,7 +146,7 @@ const SidebarDirectionFiled = memo(function SidebarDirectionFiled({
             onClick={go(route)}
             onMouseEnter={() => hover(rowK)}
             data-direction-filed={key}
-            aria-label={word ? `${title}, ${word}` : title}
+            aria-label={word ? `${title}, ${waiting ? stateName("bg_waiting") : word}` : title}
             className="sidebar-row relative z-10 flex items-center gap-1.5 rounded-control pl-2 sidebar-direction-end text-label text-ink-2 transition-colors hover:bg-hover hover:text-ink focus-visible:text-ink focus-visible:outline-2 focus-visible:outline-accent [@media(pointer:coarse)]:min-h-11"
           >
             <span className="relative inline-flex size-4.5 shrink-0 items-center justify-center">
@@ -135,12 +155,12 @@ const SidebarDirectionFiled = memo(function SidebarDirectionFiled({
                   <rpgIcons.RpgRoleIcon role={rpgIcons.sessionRpgRole(live)} size={16} />
                   {standing.dot !== "idle" && (
                     <span data-conversation-agent-status={standing.dot} className="absolute -bottom-0.5 -right-0.5 flex rounded-full bg-canvas p-px">
-                      <StatusMark state={standing.dot} size="sm" label={false} />
+                      <StatusMark state={standing.dot} waiting={waiting} size="sm" label={false} />
                     </span>
                   )}
                 </>
               ) : (
-                <StatusMark state={standing.dot} size="sm" label={false} />
+                <StatusMark state={standing.dot} waiting={waiting} size="sm" label={false} />
               )}
             </span>
             <span className="min-w-0 flex-1 truncate">{title}</span>
@@ -177,6 +197,7 @@ export default function SidebarDirectionContents({
   go: GoFn;
   onNavigate?: () => void;
 }) {
+  const rpgIcons = useRpgRoleIcons();
   const archivedRev = useArchivedRev();
   const visibleSessions = useMemo(() => {
     void archivedRev;
@@ -224,7 +245,9 @@ export default function SidebarDirectionContents({
   return (
     <>
       {agentRows.map(({ key, session, needsYou }) => (
-        <ConversationAgentRow key={key} session={session} needsYou={needsYou} {...row} />
+        <ConversationAgentRow key={key} session={session} {...row}>
+          {conversationAgentContent(session, needsYou, rpgIcons)}
+        </ConversationAgentRow>
       ))}
       {queuedTasks.map(({ key, task }) => (
         <QueuedTaskPlaceholderRow key={key} task={task} alignDirectionEnd={alignDirectionEnd} />

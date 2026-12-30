@@ -7,7 +7,7 @@ import { isSpaceMuted } from "../lib/agent-filter";
 import { isQuiet, sessionHost, type AgentMutes, type Space } from "../lib/agent-groups";
 import { useActiveAgentsView } from "../lib/looks";
 import { engineName } from "../lib/engine-names";
-import { activityOf, baseName, sessionTitle } from "../lib/format";
+import { baseName, sessionTitle } from "../lib/format";
 import { filedSessionRoute } from "../lib/filed-session-route";
 import { holdSidebarScroll } from "../lib/sidebar-api";
 import { sessionRowKey } from "../lib/child-sessions";
@@ -28,7 +28,6 @@ import { findTodoForSpace, openTodoFromTag } from "../lib/todos";
 import type { AgentState, Machine, Session } from "../lib/types";
 import { Collapse, cx, SidebarFoldChevron } from "../ui/atoms";
 import { StatusMark, StateTally } from "../ui/StatusMark";
-import { CodingAgentAvatar } from "../ui/CodingAgentAvatar";
 import { foldedCounts, hasFoldedCounts } from "../lib/folded-counts";
 import { Icon, type IconName } from "../ui/icons";
 import { useRpgRoleIcons, type RpgRole } from "../ui/RpgRoleIcon";
@@ -39,7 +38,7 @@ import { contextMenuProps } from "../ui/context-menu";
 import type { MenuAt } from "../ui/menu-model";
 import type { TermSpace } from "../lib/terminals";
 import { LocateGeneration, useFolded } from "../lib/use-folded";
-import { stateCount, stateName, type WaitReason } from "../lib/state-labels";
+import { stateCount, type WaitReason } from "../lib/state-labels";
 import { neverConnected } from "../lib/computer-reads";
 import { type GoFn, GroupCount, holdsRow, type NodeMenuFn, type RegFn, rowKey, type RowMenuFn, Section, SidebarGroup } from "./SidebarParts";
 import { InGroupFill, SessionRow, ShellRow, UnreadTally, unreadShown } from "./shell/navigation/SidebarRows";
@@ -342,17 +341,14 @@ function keepPlaceGo(go: GoFn, s: Session): GoFn {
 }
 
 /** A single Agent is the conversation's child. */
-export function ConversationAgentRow({ session, needsYou, keyPrefix, reg, hover, go }: {
+export function ConversationAgentRow({ session, children, keyPrefix, reg, hover, go }: {
   session: Session;
-  needsYou?: boolean;
+  children: React.ReactNode;
 } & Pick<TreeRowProps, "keyPrefix" | "reg" | "hover" | "go">) {
   const conversations = useStore((s) => s.assistant?.conversations);
-  const rpgIcons = useRpgRoleIcons();
   const to = filedSessionRoute(session, session, conversations);
   const key = `${keyPrefix}${sessionRowKey(session.machine_id, session.session_id)}`;
   const ref = useMemo(() => reg(key), [reg, key]);
-  const state = needsYou ? "needs_you" : activityOf(session);
-  const title = sessionTitle(session);
 
   return (
     <div className="relative z-10 flex min-w-0 items-center rounded-control text-label hover:bg-hover" ref={ref} onMouseEnter={() => hover(key)}>
@@ -367,16 +363,7 @@ export function ConversationAgentRow({ session, needsYou, keyPrefix, reg, hover,
         onBlur={() => hover(null)}
         className="sidebar-row flex min-w-0 flex-1 items-center gap-1.5 rounded-control px-2 text-ink-2 hover:text-ink [@media(pointer:coarse)]:min-h-11"
       >
-        <span data-conversation-agent-icon className="relative inline-flex size-4.5 shrink-0 items-center justify-center">
-          {rpgIcons ? <rpgIcons.RpgRoleIcon role={rpgIcons.sessionRpgRole(session)} size={16} decorative /> : <CodingAgentAvatar session={session} size={15} markSize={14} ring="canvas" showEngineBadge={state === "idle"} decorative />}
-          {state !== "idle" && (
-            <span data-conversation-agent-status={state} className="absolute -bottom-0.5 -right-0.5 flex rounded-full bg-canvas p-px">
-              <StatusMark state={state} size="sm" label={false} />
-            </span>
-          )}
-        </span>
-        <span className="min-w-0 flex-1 truncate">{title}</span>
-        <span className={cx("shrink-0 whitespace-nowrap text-submeta", state === "working" ? "text-orange" : state === "needs_you" ? "text-status-needs-ink" : "text-ink-3")}>{stateName(state)}</span>
+        {children}
       </a>
     </div>
   );

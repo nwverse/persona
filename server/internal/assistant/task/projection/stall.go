@@ -4,6 +4,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/dispatchguard"
+	"github.com/nwverse/persona/server/internal/monitorwake"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -90,8 +91,14 @@ func AliveBackgroundWork(c proto.Session, now time.Time) bool {
 			if t.ExpiresAt != nil && t.ExpiresAt.After(now) {
 				return true
 			}
-			if t.ExpiresAt == nil && !c.BackgroundWaiting && c.BackgroundStalledSince == 0 {
-				return true
+			if t.ExpiresAt == nil && c.BackgroundStalledSince == 0 {
+				if !c.BackgroundWaiting {
+					return true
+				}
+				wake, _ := monitorwake.At(t, LastSessionProgress(c), now.Location())
+				if wake.After(now) {
+					return true
+				}
 			}
 		default:
 			if !c.BackgroundWaiting && c.BackgroundStalledSince == 0 {
