@@ -88,9 +88,9 @@ func TestSessionsProjectRegisteredOfflineRows(t *testing.T) {
 }
 
 type fakeAdoptionStore struct {
-	mu       sync.Mutex
-	logical  map[string]*db.LogicalConversation
-	history  map[string]*db.ConversationHistory
+	mu        sync.Mutex
+	logical   map[string]*db.LogicalConversation
+	history   map[string]*db.ConversationHistory
 	adopted   []string
 	launchers []string
 	segments  int

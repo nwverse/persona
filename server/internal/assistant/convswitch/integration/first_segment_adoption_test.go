@@ -17,7 +17,7 @@ func TestFirstSegmentAdoptionStoresSourceLauncher(t *testing.T) {
 	ctx := t.Context()
 	must(t, r.st.PutSetting(ctx, models.ModelRecordKey("assistant"), models.ModelRecord{
 		Revision: 2,
-		Binding: assistantwire.ModelBinding{Provider: "launcher.claude", Model: "claude-opus", Effort: "high"},
+		Binding:  assistantwire.ModelBinding{Provider: "launcher.claude", Model: "claude-opus", Effort: "high"},
 	}))
 	r.ProfileChanged(ctx)
 	startServiceLoops(t, r)

@@ -14,18 +14,18 @@ import (
 )
 
 const (
-	followDefaultModel = "claude-opus"
+	followDefaultModel  = "claude-opus"
 	followDefaultEffort = "high"
-	followNewModel     = "claude-sonnet"
-	followNewEffort    = "medium"
+	followNewModel      = "claude-sonnet"
+	followNewEffort     = "medium"
 )
 
 // followSegment is the active segment's long-lived execution settings plus the
 // pick bookkeeping the switch fence compares.
 type followSegment struct {
 	launcher, model, effort, permission string
-	id, machine, session, engine         string
-	runtime, channel                     string
+	id, machine, session, engine        string
+	runtime, channel                    string
 	epoch                               int64
 	version                             db.PickVersion
 }
@@ -336,12 +336,12 @@ func TestRecordedTurnStillFollowsChangedDefault(t *testing.T) {
 	}{
 		{
 			name: "default_follow_owner", via: "owner",
-			wantFirst: modelEffort{followDefaultModel, followDefaultEffort},
+			wantFirst:  modelEffort{followDefaultModel, followDefaultEffort},
 			wantSecond: modelEffort{followNewModel, followNewEffort},
 		},
 		{
 			name: "default_follow_relay", via: "relay",
-			wantFirst: modelEffort{followDefaultModel, followDefaultEffort},
+			wantFirst:  modelEffort{followDefaultModel, followDefaultEffort},
 			wantSecond: modelEffort{followNewModel, followNewEffort},
 		},
 		{
@@ -358,7 +358,7 @@ func TestRecordedTurnStillFollowsChangedDefault(t *testing.T) {
 		},
 		{
 			name: "effort_only_follows_model", via: "owner",
-			segEffort: "low",
+			segEffort:  "low",
 			wantFirst:  modelEffort{followDefaultModel, "low"},
 			wantSecond: modelEffort{followNewModel, "low"},
 		},
