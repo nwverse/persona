@@ -98,6 +98,16 @@ func (b *Book) Project(ctx context.Context, st Store, id string) string {
 	return rows[id].Project
 }
 
+// Binding is the project conversation id is in and when it was put there. Unlike Project it reports an unreadable
+// book, for callers that must not mistake a failed read for no binding.
+func (b *Book) Binding(ctx context.Context, st Store, id string) (string, time.Time, error) {
+	rows, err := b.snapshot(ctx, st)
+	if err != nil {
+		return "", time.Time{}, err
+	}
+	return rows[id].Project, rows[id].At, nil
+}
+
 // Each calls fn for every bound conversation, by session id in order; it fails while the book can't be read.
 func (b *Book) Each(ctx context.Context, st Store, fn func(id, machine, project string)) error {
 	rows, err := b.snapshot(ctx, st)

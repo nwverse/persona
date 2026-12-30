@@ -520,3 +520,84 @@ func TestConversationFailedExtractionBacksOff(t *testing.T) {
 		t.Fatalf("regrouped completion: %d %+v", len(sent), cp)
 	}
 }
+
+type bindingHost struct {
+	Host
+	bound bool
+	logs  []string
+}
+
+func (h *bindingHost) MemoryBinding(context.Context, string, string) (string, time.Time, bool) {
+	return "local", time.Time{}, h.bound
+}
+
+func (h *bindingHost) MemoryReadable(context.Context, string, string) bool { return h.bound }
+
+func (h *bindingHost) MemoryWindow(context.Context, string, string, string, time.Time, kbwire.ConversationCursor, func([]kbwire.ConversationLine) bool) (kbwire.ConversationWindow, error) {
+	return kbwire.ConversationWindow{}, nil
+}
+
+func (h *bindingHost) Logf(format string, args ...any) {
+	if line := fmt.Sprintf(format, args...); strings.Contains(line, "conversation memory") {
+		h.logs = append(h.logs, line)
+	}
+}
+
+func TestConversationInactiveBindingKeepsSummaries(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		selected, bound bool
+	}{{"unbound", true, false}, {"bound", true, true}, {"off", false, false}} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, e, store, _ := newSourceEventHarness(t)
+			host := &bindingHost{Host: c.host, bound: tc.bound}
+			c.host = host
+			if err := e.Store.PutProject(&kb.Project{Slug: "work", Name: "Work", Status: "active"}); err != nil {
+				t.Fatal(err)
+			}
+			id := kb.ChatID("example", "thread")
+			if err := e.Store.PutChat(&kb.Chat{ID: id, Name: "Example", Source: "example", SourceID: "thread", Projects: []string{"work"}}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := e.ApplyUserWithRetain(kb.KindChat, id, kb.UserUpdate{Update: kb.Update{Summary: "PRIVATE-BODY"}}); err != nil {
+				t.Fatal(err)
+			}
+			delivered := 0
+			p := &trialWriter{retainTestProvider: &retainTestProvider{configured: true, consumer: "writer", write: func(kbwire.DurableEvent, kbwire.RetainMaterial) error {
+				delivered++
+				return nil
+			}}}
+			if tc.selected {
+				p.selected = map[string]string{"leader": "work"}
+			}
+			c.BindExtensions(p)
+			if _, err := consumeRetainTest(t, c, e, store, p.consumer, time.Now()); err != nil {
+				t.Fatal(err)
+			}
+			if want := !tc.selected || !tc.bound; (delivered == 1) != want {
+				t.Fatalf("summary deliveries = %d, want sent %v", delivered, want)
+			}
+			if !tc.selected {
+				if len(host.logs) != 0 {
+					t.Fatal(host.logs)
+				}
+				return
+			}
+			for range 2 {
+				evidence, allowed := c.conversationEvidence(t.Context(), p.selected)
+				if allowed == nil || allowed("chat:"+id) == tc.bound {
+					t.Fatal("summary recall does not follow the binding")
+				}
+				_, dialog := evidence[ext.ExperimentalConversationSource("work", "leader")]
+				if dialog != tc.bound || slices.Contains(evidence["project:work"], "inactive") == tc.bound {
+					t.Fatal(evidence)
+				}
+			}
+			// One line for each path, without repeats or content.
+			logs := strings.Join(host.logs, "\n")
+			if want := map[bool]int{true: 0, false: 2}[tc.bound]; len(host.logs) != want || want > 0 && !strings.Contains(logs, "session=leader") || strings.Contains(logs, "PRIVATE-BODY") {
+				t.Fatal(logs)
+			}
+		})
+	}
+}

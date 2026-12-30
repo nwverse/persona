@@ -194,7 +194,11 @@ func (h knowledgeHost) memoryBinding(ctx context.Context, session, project strin
 	if main {
 		return machine, time.Time{}, true
 	}
-	return kbtools.ConversationDirection(s.directions().Of(session), machine, project)
+	bound, at, err := s.convProjects.Binding(ctx, s.store(), session)
+	if err != nil {
+		return "", time.Time{}, false
+	}
+	return kbtools.ConversationDirection(s.directions().Of(session), bound, at, machine, project)
 }
 
 func (h knowledgeHost) MemoryWindow(ctx context.Context, machine, session, project string, since time.Time, start kbwire.ConversationCursor, full func([]kbwire.ConversationLine) bool) (kbwire.ConversationWindow, error) {

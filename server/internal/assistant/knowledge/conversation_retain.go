@@ -68,7 +68,10 @@ func (c *Component) conversationLane() *Lane {
 		if consumer == "" {
 			return
 		}
-		pending := writer.ConversationSources(consumer)
+		pending := c.activeConversations(ctx, e, writer.ConversationSources(consumer), "retain", func(session, project string) bool {
+			_, _, valid := reader.MemoryBinding(ctx, session, project)
+			return valid
+		})
 		// Give each source a turn, then drain the backlog in this lane only.
 		until := time.Now().Add(90 * time.Second)
 		for len(pending) > 0 && time.Now().Before(until) {
@@ -406,20 +409,21 @@ func (c *Component) conversationEvidence(ctx context.Context, selected map[strin
 	}
 	e := opened.eng
 	out := make(map[string][]string)
-	for session, project := range selected {
-		if ctx.Err() != nil {
-			return nil, nil
+	active := c.activeConversations(ctx, e, selected, "recall", func(session, project string) bool {
+		return reader.MemoryReadable(ctx, session, project)
+	})
+	if ctx.Err() != nil {
+		return nil, nil
+	}
+	for session, project := range active {
+		if project != "" && out["project:"+project] == nil {
+			out["project:"+project] = e.Store.CurrentProjectDigests(project)
 		}
-		if project != "" {
-			if !e.Store.ConversationProjectAllowed(project) || e.ArchiveHidden(kb.KindProject, project) {
-				continue
-			}
-			if _, seen := out["project:"+project]; !seen {
-				out["project:"+project] = e.Store.CurrentProjectDigests(project)
-			}
-		}
-		if reader.MemoryReadable(ctx, session, project) {
-			out[ext.ExperimentalConversationSource(project, session)] = []string{project}
+		out[ext.ExperimentalConversationSource(project, session)] = []string{project}
+	}
+	for _, project := range selected {
+		if _, ok := out["project:"+project]; project != "" && !ok {
+			out["project:"+project] = []string{ext.ExperimentalConversationInactive}
 		}
 	}
 	var checked sync.Map
@@ -437,18 +441,49 @@ func (c *Component) conversationEvidence(ctx context.Context, selected map[strin
 		if allowed, ok := checked.Load(ref); ok {
 			return allowed.(bool)
 		}
-		allowed := !trialSummary(e, selected, kbwire.DurableSourceRef{SourceID: kbwire.SourceID(ref)})
+		allowed := !trialSummary(e, active, kbwire.DurableSourceRef{SourceID: kbwire.SourceID(ref)})
 		checked.Store(ref, allowed)
 		return allowed
 	}
 }
 
-func (c *Component) skipTrialSummary(e *kb.Engine, consumer kbwire.EventConsumer, ref kbwire.DurableSourceRef) bool {
+// activeConversations keeps the selections whose conversation can stand in for
+// the project's summaries now. The rest keep their ordinary sources. Only a
+// change of state is logged, by session and path, because reads are frequent.
+func (c *Component) activeConversations(ctx context.Context, e *kb.Engine, selected map[string]string, path string, bound func(session, project string) bool) map[string]string {
+	active := make(map[string]string, len(selected))
+	for session, project := range selected {
+		ok := (project == "" || e.Store.ConversationProjectAllowed(project) && !e.ArchiveHidden(kb.KindProject, project)) && bound(session, project)
+		if ctx.Err() != nil {
+			return active // a cancelled check says nothing about the binding
+		}
+		if ok {
+			active[session] = project
+		}
+		was, seen := c.conversationActive.Swap([3]string{path, session, project}, ok)
+		if !ok && (!seen || was.(bool)) {
+			c.host.Logf("kb: conversation memory %s inactive session=%s: no eligible binding, using ordinary sources", path, session)
+		} else if ok && seen && !was.(bool) {
+			c.host.Logf("kb: conversation memory %s active again session=%s", path, session)
+		}
+	}
+	return active
+}
+
+func (c *Component) skipTrialSummary(ctx context.Context, e *kb.Engine, consumer kbwire.EventConsumer, ref kbwire.DurableSourceRef) bool {
 	writer, ok := c.memoryRetainer.(conversationWriter)
 	if !ok {
 		return false
 	}
-	return trialSummary(e, writer.ConversationSources(consumer), ref)
+	selected := writer.ConversationSources(consumer)
+	if !trialSummary(e, selected, ref) {
+		return false
+	}
+	reader, ok := c.host.(conversationReader)
+	return ok && trialSummary(e, c.activeConversations(ctx, e, selected, "retain", func(session, project string) bool {
+		_, _, valid := reader.MemoryBinding(ctx, session, project)
+		return valid
+	}), ref)
 }
 
 func trialSummary(e *kb.Engine, selected map[string]string, ref kbwire.DurableSourceRef) bool {

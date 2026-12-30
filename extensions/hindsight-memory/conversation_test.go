@@ -36,6 +36,12 @@ func TestConversationTrialRecallAndRollback(t *testing.T) {
 			t.Fatal(ref)
 		}
 	}
+	digests := a.evidence["project:work"]
+	a.evidence["project:work"] = []string{"inactive"}
+	if summary.ContentHash = "timeline"; !a.trialAllows(summary) {
+		t.Fatal("an unbound project lost its ordinary records")
+	}
+	a.evidence["project:work"] = digests
 	a.Visibility = []string{"shared"}
 	if a.trialAllows(dialog) {
 		t.Fatal("worker")

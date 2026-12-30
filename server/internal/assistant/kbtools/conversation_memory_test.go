@@ -147,14 +147,38 @@ func TestConversationTaskOwnerReceipt(t *testing.T) {
 
 func TestConversationDirectionChangeBoundsHistory(t *testing.T) {
 	d := &direction.Direction{Project: "other", At: time.Unix(1, 0), ProjectSince: time.Unix(50, 0)}
-	if _, _, ok := ConversationDirection(d, "local", "work"); ok {
+	if _, _, ok := ConversationDirection(d, "", time.Time{}, "local", "work"); ok {
 		t.Fatal("old binding")
 	}
-	if _, since, ok := ConversationDirection(d, "local", "other"); !ok || !since.Equal(d.ProjectSince) {
+	if _, since, ok := ConversationDirection(d, "", time.Time{}, "local", "other"); !ok || !since.Equal(d.ProjectSince) {
 		t.Fatal("incorrect history start")
 	}
 	d.EndedAt = &d.ProjectSince
-	if _, _, ok := ConversationDirection(d, "local", "other"); ok {
+	if _, _, ok := ConversationDirection(d, "", time.Time{}, "local", "other"); ok {
 		t.Fatal("ended direction")
+	}
+}
+
+func TestConversationDirectionUsesConversationBinding(t *testing.T) {
+	start, bound := time.Unix(1, 0), time.Unix(80, 0)
+	for _, tc := range []struct {
+		name, filed, bound, want string
+		filedAt, boundAt, since  time.Time
+	}{
+		{"conversation only", "", "work", "work", time.Time{}, bound, bound},
+		{"no recorded change time", "", "work", "work", time.Time{}, time.Time{}, start},
+		{"cleared filing", "", "work", "work", time.Unix(90, 0), bound, time.Unix(90, 0)},
+		{"both agree", "work", "work", "work", time.Unix(50, 0), bound, bound},
+		{"rebound", "", "other", "other", time.Time{}, bound, bound},
+		{"conflict", "work", "other", "", time.Unix(50, 0), bound, time.Time{}},
+		{"none", "", "", "", time.Time{}, time.Time{}, time.Time{}},
+	} {
+		d := &direction.Direction{Project: tc.filed, At: start, ProjectSince: tc.filedAt}
+		for _, project := range []string{"work", "other"} {
+			_, since, ok := ConversationDirection(d, tc.bound, tc.boundAt, "local", project)
+			if ok != (project == tc.want) || ok && !since.Equal(tc.since) {
+				t.Fatalf("%s, %s: %v %v", tc.name, project, ok, since)
+			}
+		}
 	}
 }

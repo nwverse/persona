@@ -38,7 +38,8 @@ func (a access) trialAllows(d documentRecord) bool {
 	}
 	for _, project := range a.trial {
 		if project != "" && projectSource(d.Source) == project {
-			return slices.Contains(a.evidence["project:"+project], d.ContentHash)
+			current := a.evidence["project:"+project]
+			return slices.Contains(current, d.ContentHash) || slices.Contains(current, ext.ExperimentalConversationInactive)
 		}
 	}
 	return true

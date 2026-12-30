@@ -356,7 +356,7 @@ func (c *Component) supersedeSummary(ctx context.Context, consumer kbwire.EventC
 
 func (c *Component) retainSummaryMaterial(ctx context.Context, e *kb.Engine, consumer kbwire.EventConsumer, ref kbwire.DurableSourceRef, pending *kbwire.RetainPending, event kbwire.DurableEvent) (*kbwire.RetainMaterial, error) {
 	position := event.Position
-	if c.skipTrialSummary(e, consumer, ref) {
+	if c.skipTrialSummary(ctx, e, consumer, ref) {
 		return nil, nil
 	}
 	material, status, err := e.Store.ReadSummaryRef(ref)

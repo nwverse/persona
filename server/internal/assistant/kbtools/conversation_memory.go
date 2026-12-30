@@ -1,6 +1,7 @@
 package kbtools
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"slices"
@@ -18,13 +19,20 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-func ConversationDirection(d *direction.Direction, machine, project string) (string, time.Time, bool) {
-	if d == nil || d.Outside != nil || d.EndedAt != nil || d.ConversationOnly || d.Project != project || d.At.IsZero() {
+// ConversationDirection takes the project from the direction record, else from
+// the conversation's own binding (bound, since boundAt). When both are set and
+// disagree, neither project gets the text. History starts at the latest change,
+// so text from an earlier binding never reaches the current project.
+func ConversationDirection(d *direction.Direction, bound string, boundAt time.Time, machine, project string) (string, time.Time, bool) {
+	if d == nil || d.Outside != nil || d.EndedAt != nil || d.ConversationOnly || d.At.IsZero() ||
+		cmp.Or(d.Project, bound) != project || bound != "" && bound != project {
 		return "", time.Time{}, false
 	}
 	since := d.At
-	if d.ProjectSince.After(since) {
-		since = d.ProjectSince
+	for _, at := range []time.Time{d.ProjectSince, boundAt} {
+		if at.After(since) {
+			since = at
+		}
 	}
 	return machine, since, true
 }

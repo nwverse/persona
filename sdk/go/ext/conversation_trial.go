@@ -29,6 +29,10 @@ func ExperimentalConversationSources(raw string) map[string]string {
 	return out
 }
 
+// ExperimentalConversationInactive replaces a selected project's digests while
+// no selected conversation is bound to it. Its ordinary records stay eligible.
+const ExperimentalConversationInactive = "inactive"
+
 func ExperimentalConversationSource(project, session string) string {
 	return fmt.Sprintf("conversation:%x", sha256.Sum256([]byte(project+"\x00"+session)))
 }
