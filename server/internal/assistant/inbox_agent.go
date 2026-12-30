@@ -381,7 +381,7 @@ func tryReuseInboxChatSession(
 			sess, found, reachable := s.inboxAgentSession(ctx, m, sid)
 			v := s.settings(ctx)
 			origin, _ := s.origins().Of(ctx, sid)
-			if unsendable := inboxreconcile.SessionUnsendable(sess) || inboxSessionDeleted(ctx, s, m, sid) || slices.Contains(v.Leaders, sid); !inboxautoagent.IsHealthyReusableTwinSession(sess, found, reachable, unsendable, conversationhistory.OriginInbox, v.Main, v.BackgroundSupervisor, s.queuedFor(sid), origin.Noted(), origin.Is(conversationhistory.OriginInbox)) {
+			if unsendable := inboxreconcile.SessionUnsendable(sess) || inboxSessionDeleted(ctx, s, m, sid) || s.isLeader(ctx, sid); !inboxautoagent.IsHealthyReusableTwinSession(sess, found, reachable, unsendable, conversationhistory.OriginInbox, v.Main, v.BackgroundSupervisor, s.queuedFor(sid), origin.Noted(), origin.Is(conversationhistory.OriginInbox)) {
 				return false
 			}
 			compat, err := s.models().InboxSessionEngineCompatible(ctx, m, sess)
@@ -459,7 +459,7 @@ func (s *Service) sweepInboxAgents(ctx context.Context, cfg InboxAgentConfig, no
 			v := s.settings(cctx)
 			inboxautoagent.RunTimeoutTurnCleanups(timeouts, func() string { return v.MachineID }, s.hub != nil,
 				func(sid string) bool {
-					return sid == v.Main || sid == v.BackgroundSupervisor || slices.Contains(v.Leaders, sid)
+					return sid == v.Main || sid == v.BackgroundSupervisor || s.isLeader(cctx, sid)
 				},
 				s.inbox.TimedOutTurnStillFailed,
 				func(m, sid string) bool {
@@ -627,7 +627,7 @@ func (s *Service) inboxSuggestedTasks(ctx context.Context, itemID, confirmedTodo
 		if t := linked[taskID]; t != nil {
 			return *t, true
 		}
-		if t, ok := s.todoNow(taskID); ok && !t.Cancelled() && !isAskTodo(t.ID) && !t.isConcern() && t.ItemType != db.ItemTypePersonal {
+		if t, ok := s.todoNow(taskID); ok && !t.Cancelled() && !isAskTodo(t.ID) && !t.IsConcern() && t.ItemType != db.ItemTypePersonal {
 			return inboxreconcile.SuggestedInboxTask(t.ID, t.Title, t.DoneAt != nil), true
 		}
 		return prompts.InboxTask{}, false

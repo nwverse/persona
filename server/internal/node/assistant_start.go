@@ -23,6 +23,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	mprobe "github.com/nwverse/persona/server/internal/node/machineops/probe"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/node/turnresume"
@@ -222,7 +223,7 @@ func (n *Node) assistantCLICommand(shell, launcher, cwd string, itself bool, arg
 	if runtime.GOOS == "windows" {
 		argv = shellCLICommand(context.Background(), shell, prefix+"[Console]::Out.WriteLine("+powerShellQuote(assistantShellReady)+"); "+command, args).Args
 	}
-	if _, managed := n.managedLauncher(launcher); !managed {
+	if _, managed := n.managed.Launcher(launcher); !managed {
 		base := env
 		argv, env, _ = wrapAgent("assistant", n.home, n.dir, cwd, settingsArgs(args),
 			func() *sandbox.StatusReason {
@@ -411,7 +412,7 @@ func (n *Node) spawnClaudeWithOS(goos, id, cwd, launcher string, resume, spare b
 	if !isolated && !proto.IsExternalLauncher(launcher) {
 		fixedEffort = n.fixedAssistantEffort(cwd, configPath, settings, compaction)
 		_, wanted := n.tuiStartModes(id, "", execution)
-		if err := checkFixedAssistantEffort(fixedEffort, wanted); err != nil {
+		if err := nodeassistant.CheckFixedAssistantEffort(fixedEffort, wanted); err != nil {
 			return nil, err
 		}
 	}
@@ -628,7 +629,7 @@ func (n *Node) spawnClaudeWithOS(goos, id, cwd, launcher string, resume, spare b
 	if !guest && !execution.TurnResumeToolsDisabled && !tui && !proto.IsExternalLauncher(launcher) {
 		p.AwaitsTools(n.logf)
 	}
-	local, isLocal := n.managedLauncher(launcher)
+	local, isLocal := n.managed.Launcher(launcher)
 	isLocal = isLocal && local.Local && !tui
 	if isLocal && !resume {
 		p.OwesFirstTurn(n.localFirstTurnOf(startCtx, launcher, configDir))
@@ -714,7 +715,7 @@ const assistantEffortEnv = "CLAUDE_CODE_EFFORT_LEVEL"
 // The shell default is removed from our child. Do not change managed, project,
 // profile or launcher settings; refuse a choice that cannot take effect there.
 func (n *Node) fixedAssistantEffort(cwd, configPath, settings string, c assistantCompaction) string {
-	var probe Probe
+	var probe mprobe.Probe
 	if c.probe != nil {
 		probe = *c.probe
 	}
@@ -725,10 +726,6 @@ func (n *Node) fixedAssistantEffort(cwd, configPath, settings string, c assistan
 		}
 	}
 	return ""
-}
-
-func checkFixedAssistantEffort(fixed, want string) error {
-	return nodeassistant.CheckFixedAssistantEffort(fixed, want)
 }
 
 // A local launcher (proto.ManagedLauncher.Local) is registered as Claude Code, but what it runs is the computer's own

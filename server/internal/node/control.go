@@ -28,6 +28,7 @@ import (
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/secgate"
+	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordwire"
 	localws "github.com/nwverse/persona/server/internal/node/taskworkspace/local"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -146,7 +147,7 @@ func (n *Node) startOnce(ctx context.Context, cwd, launcher, prompt, resume, wor
 		execution.PlanThen = ""
 		if kind == "codex" {
 			mode, execution.Visitor = proto.ModePlan, true
-			ctx = withNewID(ctx, newID)
+			ctx = sessionassistant.WithNewID(ctx, newID)
 		} else if owner.visitorDefaultMode() {
 			mode = proto.ModeDefault
 		}
@@ -586,7 +587,7 @@ func (o *claudeStart) Start(req *claudeStartRequest) (*proto.Session, error) {
 		return nil, err
 	}
 	modelArg := n.claudeModelArg(launcher, execution.Model)
-	managed, managedHere := n.managedLauncher(launcher)
+	managed, managedHere := n.managed.Launcher(launcher)
 	// A local launcher's program maps model aliases itself.
 	if resume == "" && !visitor && !managed.Local && (execution.ModelAliases != nil || managedHere && !anthropicEndpoint(managedBaseURL(managed))) {
 		var aliases proto.ModelAliases

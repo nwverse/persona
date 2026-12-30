@@ -2,10 +2,14 @@
 // Loaded on demand only when the user types a jump query so first-screen and idle-tier budgets stay untouched.
 import { moduleOn } from "../../core/module-host";
 import { t } from "../../i18n";
-import { sameManager } from "../../lib/manager-choice";
+import { api } from "../../lib/api";
+import { stripBase } from "../../lib/base";
+import { MANAGER_HEADER, sameManager } from "../../lib/manager-choice";
 import { currentRoster } from "../../lib/managers";
 import { appCommands, contextCommands, filterCommands, type PaletteCommand, type PaletteContext } from "../../lib/palette";
 import { textScore } from "../../lib/palette-search";
+import { resolveSettingsV2Route } from "../../lib/settings/compat-routes";
+import { integrationManager, SUB } from "../../lib/settings-href";
 import type { Bindings } from "../../lib/shortcuts";
 import { SCOPE_LABEL, SHORTCUTS } from "../../lib/shortcut-labels";
 import type { AssistantInfo, FeatureDecision, Machine } from "../../lib/types";
@@ -24,7 +28,6 @@ import { navRailSide, setNavRailSide } from "../../lib/nav-rail-side";
 import { needsYouAutoOpen } from "../../lib/needs-you-auto-open";
 import { setNeedsYouAutoOpen } from "../../lib/needs-you-auto-open-choice";
 import { getPutInTerminal, setPutInTerminal } from "../../lib/put-in-terminal-pref";
-import { SUB } from "../../lib/settings-href";
 import { keepPanelComposerOpen, setKeepPanelComposerOpen } from "../../lib/settings/panel-composer";
 import { readSettingsScrollMode, writeSettingsScrollMode } from "../../lib/settings/scroll-mode";
 import { setTheme, themePreference, type Theme } from "../../lib/settings/theme";
@@ -38,6 +41,8 @@ import { parsePreference, PREFERENCE_KEY, type ModePreference } from "../../lib/
 import { Icon, type IconName } from "../../ui/icons";
 import { REPLY_HIGHLIGHTS, replyHighlight, setReplyHighlight, setSurfaceStyle, setTextSize, surfaceStyle, TEXT_SIZES, textSize } from "../../ui/look";
 import { replyMotionEnabled, setReplyMotionEnabled } from "../../ui/stream/reply-motion";
+import { decodeIntegrationsRoute, readIntegrationsAddress } from "../settings/integrations/compat/legacy-routes";
+import { watchWebShells } from "../settings/WebShellPicker";
 import { categoryHint, categoryLabel, categoryMeta, searchV2Settings, type V2CategoryId } from "../settings-v2/registry";
 
 export interface QuickSettingState {
@@ -81,6 +86,12 @@ export interface PaletteSettingsContext {
   hasWebShells?: boolean;
   taskWorkspace?: boolean;
   manager?: string;
+  /** Explicit or owned Settings manager scope (e.g. `?manager=B` or an owned integration address). */
+  explicitManager?: string;
+  /** Active app route used to inspect `?manager=` or owned integration scope while on `/settings`. */
+  route?: PaletteContext["route"];
+  /** Optional location snapshot overriding `window.location` when inspecting active Settings scope. */
+  location?: { pathname: string; search: string; hash: string } | null;
   controlledScope?: boolean;
 }
 
@@ -286,19 +297,66 @@ export interface PaletteSettingsSearchResult {
   truncated: boolean;
 }
 
-function settingsRoute(category: V2CategoryId, sub?: string, anchor?: string): string {
+export function watchPaletteWebShells(onChange: (hasWebShells: boolean) => void): () => void {
+  return watchWebShells((items) => onChange(items.length > 0));
+}
+
+function settingsRoute(category: V2CategoryId, sub?: string, anchor?: string, explicitManager?: string): string {
   const q = new URLSearchParams({ tab: category });
   if (sub) q.set(SUB[category] ?? "sub", sub);
+  const carriesManager =
+    categoryMeta(category).assistantScoped
+    || category === "labs"
+    || (category === "appearance" && anchor === "sidebar-keep-place");
+  if (explicitManager && carriesManager) q.set("manager", explicitManager);
   return `/settings?${q.toString()}${anchor ? `#${encodeURIComponent(anchor)}` : ""}`;
 }
 
-function resolveTaskWorkspace(ctx: PaletteSettingsContext): boolean {
+export function resolveLinkedSettingsManager(ctx: PaletteSettingsContext): string | undefined {
+  const explicitManager = resolveExplicitSettingsManager(ctx);
+  if (!explicitManager) return undefined;
+  if (ctx.assistant && sameManager(ctx.assistant.manager, explicitManager)) return undefined;
+  return explicitManager;
+}
+
+export async function fetchLinkedAssistant(manager: string, signal?: AbortSignal): Promise<AssistantInfo | null> {
+  const view = await api<AssistantInfo>("/assistant", {
+    headers: { [MANAGER_HEADER]: manager },
+    signal,
+  });
+  return view && typeof view === "object" && sameManager(view.manager, manager) ? view : null;
+}
+
+function resolveTaskWorkspace(ctx: PaletteSettingsContext, manager?: string): boolean {
   if (ctx.taskWorkspace !== undefined) return ctx.taskWorkspace;
   const hubContracts = ctx.features.includes("tasks_contracts_v1");
   const roster = ctx.controlledScope ? null : currentRoster();
-  const entry = roster?.managers.find((m) => sameManager(m.id, ctx.manager));
+  const entry = roster?.managers.find((m) => sameManager(m.id, manager));
   const taskContracts = entry ? entry.tasks_contracts_v1 === true : hubContracts;
   return taskContracts && moduleOn("task-workspace");
+}
+
+function resolveExplicitSettingsManager(ctx: PaletteSettingsContext): string | undefined {
+  if (ctx.explicitManager !== undefined) return ctx.explicitManager || undefined;
+  if (ctx.route?.name !== "settings") return undefined;
+  const current = ctx.location ?? (typeof location !== "undefined" ? location : null);
+  if (!current) return undefined;
+  const path = stripBase(current.pathname);
+  if (path !== "/settings" && !path.startsWith("/settings/")) return undefined;
+  const queryParams = new URLSearchParams(current.search);
+  const linkedManager = queryParams.get("manager") ?? undefined;
+  const integrationAddress = readIntegrationsAddress(current.search, path, current.hash);
+  const directNamed = integrationAddress?.route && integrationManager(integrationAddress.route.scope);
+  if (directNamed) return directNamed;
+  const preliminaryManager = linkedManager ?? ctx.manager;
+  const resolvedRoute = resolveSettingsV2Route(
+    new URL(path + current.search + current.hash, "https://example.invalid"),
+    { taskWorkspace: resolveTaskWorkspace(ctx, preliminaryManager) },
+  );
+  const legacySub = resolvedRoute?.integrationSub;
+  const legacyIntegration = legacySub ? decodeIntegrationsRoute("integrations", legacySub, queryParams) : undefined;
+  const legacyNamed = legacyIntegration && integrationManager(legacyIntegration.scope);
+  return legacyNamed ?? linkedManager;
 }
 
 export function searchPaletteSettings(
@@ -308,14 +366,16 @@ export function searchPaletteSettings(
   const trimmed = query.trim();
   if (!trimmed) return { rows: [], totalCount: 0, truncated: false };
 
+  const explicitManager = resolveExplicitSettingsManager(ctx);
+  const activeManager = explicitManager ?? ctx.manager;
   const shownAssistant =
-    ctx.assistant && (!ctx.manager || sameManager(ctx.assistant.manager, ctx.manager))
+    ctx.assistant && (!activeManager || sameManager(ctx.assistant.manager, activeManager))
       ? ctx.assistant
       : null;
   const assistantFeatures =
     ctx.assistantFeatures !== undefined
       ? ctx.assistantFeatures
-      : (shownAssistant?.features ?? ctx.assistant?.features ?? null);
+      : (shownAssistant?.features ?? null);
   const hasDirectionDecisionsWait =
     ctx.hasDirectionDecisionsWait !== undefined
       ? ctx.hasDirectionDecisionsWait
@@ -325,9 +385,10 @@ export function searchPaletteSettings(
     trimmed,
     ctx.hasInboxSources ?? false,
     ctx.hasWebShells ?? false,
-    resolveTaskWorkspace(ctx),
+    resolveTaskWorkspace(ctx, activeManager),
     assistantFeatures,
     hasDirectionDecisionsWait,
+    { limit: Infinity, hubFeatures: ctx.features },
   );
 
   const out: SettingRow[] = [];
@@ -354,7 +415,7 @@ export function searchPaletteSettings(
       title: item.title,
       subtitle: categoryLabel(meta),
       icon: meta.icon,
-      to: settingsRoute(item.category, sub, item.anchor),
+      to: settingsRoute(item.category, sub, item.anchor, explicitManager),
       // Give directly toggleable settings a tiny tie-break nudge over passive rows with identical text score.
       score: (item.score ?? 60) + (quick ? 1 : 0),
       quick,
@@ -373,7 +434,7 @@ export function searchPaletteSettings(
       title,
       subtitle: categoryHint(cat),
       icon: cat.icon,
-      to: settingsRoute(cat.id),
+      to: settingsRoute(cat.id, undefined, undefined, explicitManager),
       score: found.topCategoryScore ?? 75,
     });
   }
@@ -415,7 +476,7 @@ export function SettingRowBody({ row }: { row: SettingRow }) {
       {quick && (
         <span
           data-setting-state={quick.kind === "toggle" ? (quick.state.isOn ? "on" : "off") : "value"}
-          className={`shrink-0 rounded-[5px] px-1.5 py-0.5 text-submeta font-medium ${pillClass}`}
+          className={`shrink-0 rounded-chip px-1.5 py-0.5 text-submeta font-medium ${pillClass}`}
         >
           {quick.state.valueLabel}
         </span>
@@ -424,7 +485,7 @@ export function SettingRowBody({ row }: { row: SettingRow }) {
         <span
           data-open-in-settings={row.anchor}
           title={t("palette.open_in_settings")}
-          className="flex size-6 shrink-0 items-center justify-center rounded-[5px] text-ink-3 transition-colors hover:bg-field hover:text-ink"
+          className="flex size-6 shrink-0 items-center justify-center rounded-chip text-ink-3 transition-colors hover:bg-field hover:text-ink"
         >
           <Icon name="gear" size={13} />
         </span>

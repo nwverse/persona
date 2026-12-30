@@ -150,8 +150,7 @@ func (s *Strength) toolFind(ctx context.Context, query string) (ToolOutcome, err
 	}
 	out := make([]toolFindItem, 0)
 	for _, exercise := range exercises {
-		hay := exercise.Name + " " + strings.Join(exercise.Aliases, " ") + " " + exercise.Equipment
-		if !toolMatch(hay, query) {
+		if !matchesExercise(exercise, query) {
 			continue
 		}
 		sets, err := s.store.ListSets(ctx, SetFilter{ExerciseID: exercise.ID, ActiveOnly: true})
@@ -176,7 +175,7 @@ func (s *Strength) toolFind(ctx context.Context, query string) (ToolOutcome, err
 				continue
 			}
 			best.Weight = math.Max(best.Weight, set.WeightKg)
-			e1rm := set.WeightKg * (1 + float64(set.Reps)/30)
+			e1rm := EstimatedOneRM(set.WeightKg, set.Reps)
 			best.E1RM = math.Max(best.E1RM, e1rm)
 		}
 		out = append(out, toolFindItem{

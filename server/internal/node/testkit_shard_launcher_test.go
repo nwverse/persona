@@ -4,14 +4,17 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/rpc"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	mprobe "github.com/nwverse/persona/server/internal/node/machineops/probe"
+	"github.com/nwverse/persona/server/internal/node/workspace"
+	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 // Universal launcher helpers for every node compile shard. Mechanically split from the former
@@ -20,18 +23,13 @@ import (
 // probedLaunchers answers the launcher probe for these names (agent by name) for the test's length.
 func probedLaunchers(t *testing.T, agents map[string]string) {
 	t.Helper()
-	probeCache.Lock()
 	for name, agent := range agents {
-		probeCache.at[name], probeCache.got[name] = time.Now(), proto.LauncherDetail{Agent: agent}
+		mprobe.DefaultLauncherCache.ForTestSet(name, time.Now(), &proto.LauncherDetail{Agent: agent})
 	}
-	probeCache.Unlock()
 	t.Cleanup(func() {
-		probeCache.Lock()
 		for name := range agents {
-			delete(probeCache.at, name)
-			delete(probeCache.got, name)
+			mprobe.DefaultLauncherCache.ForTestSet(name, time.Time{}, nil)
 		}
-		probeCache.Unlock()
 	})
 }
 
@@ -51,15 +49,9 @@ func checkRun(t *testing.T, n *Node, params map[string]any) proto.LauncherCheck 
 // withLauncherSettings is the launcher list's --settings for the test, put back after it.
 func withLauncherSettings(t *testing.T, settings map[string]string) {
 	t.Helper()
-	launcherCache.Lock()
-	old, oldAt := launcherCache.settings, launcherCache.at
-	launcherCache.settings, launcherCache.at = settings, time.Now()
-	launcherCache.Unlock()
-	t.Cleanup(func() {
-		launcherCache.Lock()
-		launcherCache.settings, launcherCache.at = old, oldAt
-		launcherCache.Unlock()
-	})
+	useTestDiscovery(t)
+	tkSetDiscoverySettings(settings)
+	tkSetDiscoveryLoaded(true)
 }
 
 func byName(list []proto.Launcher) map[string]proto.Launcher {
@@ -121,13 +113,9 @@ func listFrom(t *testing.T, defs string) []proto.Launcher {
 func saveAndRestoreNodeLauncherState(t *testing.T) {
 	t.Helper()
 	origPath := os.Getenv("PATH")
-	resetExtraPath(origPath)
+	workspace.NodePath.Reset(origPath)
 
-	launcherCache.Lock()
-	oldAt, oldList, oldGen, oldInv, oldGate := launcherCache.at, launcherCache.list, launcherCache.generation, launcherCache.invalidated, launcherCache.refreshGate
-	oldCodex, oldAliases, oldSettings, oldScripts, oldCodexBin, oldCodexScript, oldShellPath := launcherCache.codex, launcherCache.codexAliases, launcherCache.settings, launcherCache.scripts, launcherCache.codexBin, launcherCache.codexScript, launcherCache.shellPath
-	oldFailed, oldRC, oldRCAt, oldRCChecked := launcherCache.failed, launcherCache.rc, launcherCache.rcAt, launcherCache.rcChecked
-	launcherCache.Unlock()
+	useTestDiscovery(t)
 	lastPathScan.Lock()
 	oldScan := lastPathScan.got
 	lastPathScan.Unlock()
@@ -136,14 +124,7 @@ func saveAndRestoreNodeLauncherState(t *testing.T) {
 	t.Cleanup(func() {
 		scanLaunchersFunc = oldScanFn
 		_ = os.Setenv("PATH", origPath)
-		extraPath.mu.Lock()
-		extraPath.base, extraPath.dirs = nil, nil
-		extraPath.mu.Unlock()
-		launcherCache.Lock()
-		launcherCache.at, launcherCache.list, launcherCache.generation, launcherCache.invalidated, launcherCache.refreshGate = oldAt, oldList, oldGen, oldInv, oldGate
-		launcherCache.codex, launcherCache.codexAliases, launcherCache.settings, launcherCache.scripts, launcherCache.codexBin, launcherCache.codexScript, launcherCache.shellPath = oldCodex, oldAliases, oldSettings, oldScripts, oldCodexBin, oldCodexScript, oldShellPath
-		launcherCache.failed, launcherCache.rc, launcherCache.rcAt, launcherCache.rcChecked = oldFailed, oldRC, oldRCAt, oldRCChecked
-		launcherCache.Unlock()
+		workspace.NodePath = &workspace.ToolPath{}
 		lastPathScan.Lock()
 		lastPathScan.got = oldScan
 		lastPathScan.Unlock()
@@ -154,9 +135,8 @@ func saveAndRestoreNodeLauncherState(t *testing.T) {
 func emptyLauncherCache(t *testing.T) {
 	t.Helper()
 	saveAndRestoreNodeLauncherState(t)
-	launcherCache.Lock()
-	launcherCache.at, launcherCache.list = time.Time{}, nil
-	launcherCache.Unlock()
+	tkSetDiscoveryLoaded(false)
+	tkSetDiscoveryList(nil)
 }
 
 func confirmedMissingFlag(err error) bool {
@@ -173,18 +153,13 @@ func confirmedMissingFlag(err error) bool {
 // knownProbes keeps a start from running a login shell to look at launchers it does not know (codexFunctionLauncher).
 func knownProbes(t *testing.T, names ...string) {
 	t.Helper()
-	probeCache.Lock()
 	for _, name := range names {
-		probeCache.at[name], probeCache.got[name] = time.Now(), proto.LauncherDetail{Agent: "claude"}
+		mprobe.DefaultLauncherCache.ForTestSet(name, time.Now(), &proto.LauncherDetail{Agent: "claude"})
 	}
-	probeCache.Unlock()
 	t.Cleanup(func() {
-		probeCache.Lock()
 		for _, name := range names {
-			delete(probeCache.at, name)
-			delete(probeCache.got, name)
+			mprobe.DefaultLauncherCache.ForTestSet(name, time.Time{}, nil)
 		}
-		probeCache.Unlock()
 	})
 }
 

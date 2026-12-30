@@ -225,7 +225,7 @@ func isInternalAskUser(ix proto.Interaction) bool {
 	return json.Unmarshal(ix.ToolInput, &rights) == nil && rights.DecisionScope == "internal"
 }
 
-// withTask names, on an interaction sent to clients, the task its agent works for (the watch and the cards show it), and the session its agent is folded under, whose chat shows the card, and why (a tab's worker, a side session), and the side session it belongs to when it folds through one, whose chat the card is in (fleet_fold.go).
+// withTask names, on an interaction sent to clients, the task its agent works for (the watch and the cards show it), the bot whose chat its session is (the Inbox shows it), and the session its agent is folded under, whose chat shows the card, and why (a tab's worker, a side session), and the side session it belongs to when it folds through one, whose chat the card is in (fleet_fold.go).
 func (s *Service) withTask(ix proto.Interaction) proto.Interaction {
 	r := &s.fleet.rep
 	r.mu.RLock()
@@ -234,8 +234,7 @@ func (s *Service) withTask(ix proto.Interaction) proto.Interaction {
 	if ok && l.Task {
 		ix.TaskTitle, ix.Titles.TaskTodo = l.Title, wireids.TodoID(l.TodoID)
 	}
-	ix = s.resolveInteractionSessionTitleCached(ix)
-	ix.FoldedUnderMachineID, ix.FoldedUnder, ix.FoldedAs, ix.FoldedSide = s.foldedUnderWithMachine(ix.MachineID, ix.SessionID)
+	ix, _ = fleetinventory.PlaceCard(s.resolveInteractionSessionTitleCached(ix), s.lookupNodeSession, s.foldedUnderWithMachine)
 	return s.withPreparedStaleness(ix)
 }
 

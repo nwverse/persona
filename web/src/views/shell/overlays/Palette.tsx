@@ -299,6 +299,8 @@ export interface PaletteProps {
   showAgentsFilter?: boolean;
   /** Controlled visibility of inline Settings search & quick toggles in jump mode; defaults to on outside controlledScope. */
   showSettingsSearch?: boolean;
+  /** Controlled availability of installed `web_shells` extensions; skips live `/web-shells` polling. */
+  hasWebShells?: boolean;
   /** Controlled callback when opening a setting row in Settings (path with `?tab=...#anchor`), replacing `navigate(path)`. */
   onNavigateSetting?: (path: string) => void;
   /** Controlled notification callback replacing `toast(message)`. */
@@ -642,6 +644,7 @@ function PaletteView({
   onFilterAgentList,
   showAgentsFilter,
   showSettingsSearch,
+  hasWebShells: controlledHasWebShells,
   onNavigateSetting,
   onNotify,
   closeOnBack = true,
@@ -829,6 +832,16 @@ function PaletteView({
   const [extensionRows, setExtensionRows] = useState<ExtensionOfferRow[]>([]);
   const settingsSearchOn = open && !managing && mode === "jump" && !operators && text.trim().length > 0 && (showSettingsSearch ?? !controlledScope);
   const settingsMod = settingsSearchParts.useModule(settingsSearchOn);
+  const extensionsEnabled = features.includes("extensions") || features.includes("plugins");
+  const [detectedWebShells, setDetectedWebShells] = useState<{ scope: string; has: boolean }>({ scope: "", has: false });
+  const watchWebShellsOn = open && !managing && !controlledScope && controlledHasWebShells === undefined && extensionsEnabled && Boolean(settingsMod);
+  useEffect(() => {
+    if (!watchWebShellsOn || !settingsMod) return;
+    return settingsMod.watchPaletteWebShells((has) => {
+      if (currentScope()) setDetectedWebShells({ scope, has });
+    });
+  }, [watchWebShellsOn, settingsMod, scope, currentScope]);
+  const hasWebShells = controlledHasWebShells ?? (extensionsEnabled && detectedWebShells.scope === scope ? detectedWebShells.has : false);
   const [settingsRev, setSettingsRev] = useState(0);
   const [settingsExpandedFor, setSettingsExpandedFor] = useState("");
   useEffect(() => {
@@ -858,23 +871,53 @@ function PaletteView({
     // eslint-disable-next-line react-hooks/exhaustive-deps -- `route` is parsed anew each render; its path says it all
   }, [jumpCommandsOn, settingsMod, text, controlledCommands, controlledContextCommands, isCommandAvailable, onRunCommand, bindings, machines, homeOn, pane?.mid, pane?.sid, formatHref(route), nodeCommandsToken, notify]);
 
+  const settingsLocationKey = open && route.name === "settings" && typeof location !== "undefined"
+    ? `${location.pathname}${location.search}${location.hash}`
+    : "";
+  const linkedSettingsManager = useMemo(() => {
+    void settingsLocationKey;
+    if (!settingsSearchOn || !settingsMod || controlledScope || route.name !== "settings") return undefined;
+    return settingsMod.resolveLinkedSettingsManager({ features, assistant, manager, route, controlledScope });
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- `settingsLocationKey` tracks the active `/settings` URL
+  }, [settingsSearchOn, settingsMod, controlledScope, route.name, settingsLocationKey, features, assistant, manager]);
+  const [linkedAssistantState, setLinkedAssistantState] = useState<{ scope: string; manager: string; assistant: AssistantInfo | null } | null>(null);
+  useEffect(() => {
+    if (!linkedSettingsManager || !settingsMod) return;
+    const ctrl = new AbortController();
+    void settingsMod.fetchLinkedAssistant(linkedSettingsManager, ctrl.signal)
+      .then((view) => {
+        if (!ctrl.signal.aborted && currentScope()) {
+          setLinkedAssistantState({ scope, manager: linkedSettingsManager, assistant: view });
+        }
+      })
+      .catch(() => {});
+    return () => ctrl.abort();
+  }, [linkedSettingsManager, settingsMod, scope, currentScope]);
+  const effectiveSettingsAssistant = linkedSettingsManager
+    && linkedAssistantState?.scope === scope
+    && linkedAssistantState.manager === linkedSettingsManager
+    ? linkedAssistantState.assistant
+    : assistant;
   const settingGroup = useMemo((): ((SettingRow | SettingsMoreRow) & { score: number })[] => {
     void settingsRev;
+    void settingsLocationKey;
     if (!settingsSearchOn || !settingsMod) return [];
     const found = settingsMod.searchPaletteSettings(text, {
       features,
-      assistant,
+      assistant: effectiveSettingsAssistant,
       manager,
+      route,
       controlledScope,
       hasInboxSources: features.includes("inbox_sources"),
-      hasWebShells: false,
+      hasWebShells,
       expandAll: settingsExpandedFor === text.trim(),
     });
     if (found.rows.length === 0) return [];
     if (!found.truncated) return found.rows;
     const tailScore = found.rows[found.rows.length - 1]!.score;
     return [...found.rows, { kind: "settings-more", key: "settings:more", totalCount: found.totalCount, score: tailScore }];
-  }, [settingsSearchOn, settingsMod, text, features, assistant, manager, controlledScope, settingsExpandedFor, settingsRev]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- `settingsLocationKey` tracks the active `/settings` URL
+  }, [settingsSearchOn, settingsMod, text, features, effectiveSettingsAssistant, manager, route.name, settingsLocationKey, controlledScope, hasWebShells, settingsExpandedFor, settingsRev]);
 
   const hits = useMemo((): Row[] => {
     if (mode !== "jump") return EMPTY_ROWS;

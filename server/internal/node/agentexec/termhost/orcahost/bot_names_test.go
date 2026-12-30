@@ -1,6 +1,7 @@
 package orcahost_test
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"net"
@@ -44,6 +45,12 @@ type namedBots struct {
 	chats  []namedChat
 	homes  map[string]string
 	roster bool
+	// was are bot-h's closed chats nobody named, wasNamed its closed ones with their names, tabs what Orca shows on the tab
+	// of an open chat that has no title.
+	was            []string
+	wasNamed, tabs map[string]string
+	// items, when set, is called as Orca is asked for bot-c's items, the last thing a read of all bots asks.
+	items func()
 }
 
 func newNamedBots(t *testing.T) *namedBots {
@@ -79,15 +86,34 @@ func newNamedBots(t *testing.T) *namedBots {
 		bot, _ := p["botId"].(string)
 		space := map[string]string{"bot-h": "folder:h", "bot-c": "folder:c"}[bot]
 		out := []any{}
+		row := func(id string, title any, closed bool) {
+			out = append(out, orcarttest.Params{"id": id, "title": title, "lastActivityAt": 1795756238978,
+				"home": o.homes[bot] == id, "closed": closed})
+		}
 		for _, c := range o.chats {
 			if c.space == space && c.title != "" {
-				out = append(out, orcarttest.Params{"id": c.id, "title": c.title, "lastActivityAt": 1795756238978,
-					"home": o.homes[bot] == c.id, "closed": false})
+				row(c.id, c.title, false)
+			} else if c.space == space && o.tabs[c.id] != "" {
+				row(c.id, nil, false)
+			}
+		}
+		if bot == "bot-h" && p["all"] == true {
+			for _, id := range o.was {
+				row(id, nil, true)
+			}
+			for id, title := range o.wasNamed {
+				row(id, title, true)
 			}
 		}
 		return orcarttest.Params{"bot": bot, "chats": out}
 	})
 	o.fake.Handle("bots.items.list", func(p orcarttest.Params) any {
+		o.mu.Lock()
+		wait := o.items
+		o.mu.Unlock()
+		if wait != nil && p["botId"] == "bot-c" {
+			wait()
+		}
 		return orcarttest.Params{"botId": p["botId"], "botName": "", "items": []any{}, "counts": orcarttest.Params{}}
 	})
 	o.fake.Handle("session.tabs.listAll", func(orcarttest.Params) any {
@@ -95,8 +121,8 @@ func newNamedBots(t *testing.T) *namedBots {
 		defer o.mu.Unlock()
 		tabs := map[string][]any{}
 		for _, c := range o.chats {
-			if c.title != "" {
-				tabs[c.space] = append(tabs[c.space], orcarttest.Params{"type": "agent-session", "sessionId": c.id, "agent": "claude", "title": c.title})
+			if title := cmp.Or(c.title, o.tabs[c.id]); title != "" {
+				tabs[c.space] = append(tabs[c.space], orcarttest.Params{"type": "agent-session", "sessionId": c.id, "agent": "claude", "title": title})
 			}
 		}
 		snapshots := []any{}

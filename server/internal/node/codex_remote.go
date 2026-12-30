@@ -23,6 +23,7 @@ import (
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/codexqueue"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
+	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -71,6 +72,7 @@ type remoteThread struct {
 	startingPersonaTurn bool
 	externalTurn        bool
 	joined              bool
+	archivedAt          time.Time
 	archived            bool // app-server notified thread/archived; cleared on thread/unarchived or new turn
 	// provisional marks an in-flight coldResume pre-registration: incoming requests and notifications for the thread
 	// are accepted, while codexOwner does not advertise ownership until thread/resume succeeds.
@@ -1376,7 +1378,7 @@ func (n *Node) codexWhenBusy(ctx context.Context, id string, c *codexRemote, t r
 		return codexdaemon.WaitOnly
 	case opts.steer:
 		return codexdaemon.Join
-	case explicitQueue(ctx):
+	case sessionassistant.QueuesExplicitly(ctx):
 		return codexdaemon.WaitOnly
 	}
 	return codexdaemon.Wait
@@ -1599,7 +1601,7 @@ func (c *codexRemote) message(m agentexec.CodexMessage) {
 		t.ended = firstNonEmpty(t.turn, t.ended)
 		t.status, t.turn, t.partial, t.buffer = proto.StatusIdle, "", "", nil
 		t.externalTurn, t.personaTurn, t.startingPersonaTurn, t.interrupted = false, "", false, false
-		t.archived = true
+		t.archived, t.archivedAt = true, time.Now()
 		emit, refresh = true, true
 	case "thread/unarchived":
 		t.archived = false

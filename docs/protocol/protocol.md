@@ -1782,7 +1782,7 @@ Provider responses carry only the description and `has_key`, never secrets. Defa
  "awaits_reply":true,         // stopped (unread / idle) on a question nobody answered, with no card, error or background work. Computed by the hub; clients list an idle one as "Awaiting your reply", not folded with the idle ones
  "view":{"phase":"needs_you","reason":{"kind":"cards","n":2},"counted":true,"rank":0}, // the five-phase view the manager computes (agent_view feature, #15397): phase needs_you|working|done|error|idle, reason tagged by kind, counted in the Agents list's Needs you (fleetcount's decision), rank (lower first); state and status stay as they are. Absent from older hubs and managers (docs/protocol/agent-states.md "Five phases")
  // Session hierarchy (#5120, #5180, see "Session hierarchy" below), each omitted when empty:
- "bot":{"id":"<bot id>","name":"Helper","home":true}, // when this session is a bot's chat (#42034, docs/integrations/orca.md "Bots found on a computer"): Orca's bot id, the bot's display name, and home=true only for the bot's open Home Chat (false for side chats, runs, and earlier Home Chats); carried on summary rows too, absent for every session that is no bot's
+ "bot":{"id":"<bot id>","name":"Helper","home":true}, // when this session is a bot's chat (#42034, docs/integrations/orca.md "Bots found on a computer"): Orca's bot id, the bot's display name, and home=true only for the bot's open Home Chat (false for side chats, runs, and earlier Home Chats), and "untitled":true when nobody has named the chat, so `title` is only the word Orca shows for one ("A bot's chats" below, #50238); carried on summary rows too, absent for every session that is no bot's
  "completed_todo":{"id":"todo_…","title":"…"},  // display-only completed ownership, never active `todo` or supervision (#5929)
  "withdrawn_queued_ids":["<client_msg_id>"],    // Persona-sent client_msg_ids removed from a native runtime queue (for example deleted inside Codex App or via session.queue.edit) before ever entering the transcript (#32509); clients settle matching local outbox bubbles and send receipts without hiding real transcript items. Omitted when empty
  "started_at":"...",                    // when the session began (a Codex rollout's first line, a runtime's created time); set by the node where it knows it
@@ -1954,6 +1954,7 @@ Provider responses carry only the description and `has_key`, never secrets. Defa
  // cwd: for a card of an assistant chat, the chat's directory, where it started (set by the node, and again by the manager when it takes the card), not
  // the hook's directory after a `cd`; a hook directory inside a health space a chat outside it does not have is kept. A card whose cwd is a health space's
  // directory or inside one counts as the health space's: hidden on the lock screen, not forwarded, confirmed each time (#2368, docs/assistant/health.md)
+ "bot":{"id":"…","name":"…","home":false}, // when the session is a bot's chat: its bot, as in Session.bot (#50238). The Inbox says who asks with it, and in which chat with session_title, which is no name when bot.untitled. Set by the manager when sending to clients; absent otherwise. While a bot's card waits, both follow its session's row: when the chat is renamed, or is no longer the Home Chat, the same card (id, created_at) comes again as an `interaction` event with the new names. That is no new question: a client replaces the card in place, keeps a draft answer, and alerts nobody (#50482)
  "task_title":"…",   // when the asking Agent works on a task opened from an assistant chat, the hub fills in the task name when sending to clients (docs/assistant/unified-entry.md)
  "folded_under":"<sid>",   // when the asking session is a child folded under another (its folded_under, see "Session hierarchy"): the session whose chat shows the card. Set by the manager when sending to clients; absent otherwise
  "folded_under_machine_id":"<mid>", // beside folded_under when that ancestor lives on another computer; absent for same-machine folds. Set by the manager when sending to clients
@@ -7612,7 +7613,7 @@ with `sessions: true` in that reply, a live bucket also carries `sessions`, a ma
 A minute has a bucket per model, launcher and agent (`agent`: `proto.Session.Agent`'s names, absent from an older node, #9984); `launchers: true`: the buckets name their launcher;
 the first one after connecting is `full: true` with the whole last 26 hours of file-metered agents (plus legacy unknown-agent rows), preserving runtime-only agents; `add: true` instead adds the buckets as per-request deltas, without replacing load/CPU metadata, and cannot be combined with `full`; `docs/apple/live-activity.md` ("Usage")),
 `metrics {sample: MetricSample}` (every 10 seconds, aligned to whole 10 seconds; the manager stores it in `machine_metrics`, `docs/server/machines.md`),
-`codex.interactions {interactions, native_evidence?, question_facts?, skippable_questions?, archived_sessions?}` (all open Codex / compatible forks questions and approvals on this machine, the questions of Claude sessions outside Persona's terminals and the commands waiting for input in agy panes ("Commands waiting for input"), sent in full on any change; the manager adds and removes cards; old versions that don't know it keep using screen cards).
+`codex.interactions {interactions, native_evidence?, question_facts?, skippable_questions?, archived_sessions?, archived_through?}` (all open Codex / compatible forks questions and approvals on this machine, the questions of Claude sessions outside Persona's terminals and the commands waiting for input in agy panes ("Commands waiting for input"), sent in full on any change; the manager adds and removes cards; old versions that don't know it keep using screen cards).
 (All of these first reach the manager connected to this computer; interactions, status, usage and monitoring belong to it, and it forwards what the App needs to the hub; see "Computer events" below.)
 
 node → manager / hub requests (`interaction.create`, `computer.elicit`, `mcp.*`, `assistant.lark`, `lark.sent`, `gate.relay`, `mail.attachment` answered by the manager; `notify` answered by the hub; `agents.owner_lines` the manager's alone, never passed on):
@@ -9941,6 +9942,7 @@ the Lark plugin picks its own source id; keeping the same id across upgrades kee
 
 ```json
 "bot": {
+  "botId": "b-1",
   "machineId": "studio",
   "machineName": "Studio",
   "sessionId": "6f1c…",
@@ -9950,12 +9952,15 @@ the Lark plugin picks its own source id; keeping the same id across upgrades kee
   "status": "needs_you",
   "needsYou": 1,
   "openItems": 3,
-  "ask": "Merge the fix today?"
+  "ask": "Merge the fix today?",
+  "chatsAvailable": true,
+  "waiting": [{"id": "…", "sessionId": "8a2b…", "chatTitle": "Release notes", "ask": "Merge the fix today?"}]
 }
 ```
 
 | Field | Meaning |
 | --- | --- |
+| `botId` | the id the sessions of its chats carry in `bot.id`, on the same `machineId` only (#50238) |
 | `machineId`, `machineName` | the computer the bot runs on; the name is left out when unknown |
 | `sessionId` | the session on that computer that is the bot's open Home Chat: a client opens `machineId` + `sessionId` as any Agent's chat. Left out while no list has it (its computer does not run the Orca engine, say): the client then shows the row's own messages |
 | `agent`, `agentLabel` | as `agent` / `agent_label` on a session: what the Home Chat runs, and its name for an Agent the apps do not know |
@@ -9963,8 +9968,36 @@ the Lark plugin picks its own source id; keeping the same id across upgrades kee
 | `status` | what it is doing, a closed set (`proto.BotStatus`) the server decides, the first that holds: `unavailable` (its computer is offline, its Orca cannot be reached, or it has no chat open), `needs_you` (an item waits on the user, or one of its chats waits for an approval or an answer), `working` (one of its chats works, a run it started by itself included), `paused`, `idle`. A client shows a value it does not know as `idle` |
 | `needsYou`, `openItems` | how many of its items wait on the user, and how many are not finished. One whose question they answered in Persona waits no more once the bot has the answer |
 | `ask` | the newest question that waits, one plain line; only while `needsYou` > 0 |
+| `waiting` | what waits on the user and where, newest first, at most 20 (#50238): items that need them, and chats that stand on an approval or a question. A client opens `machineId` + the entry's `sessionId` to find the card. `ask` is left out for an approval, `chatTitle` for a chat without a title, `sessionId` when no list has a chat for it: then the entry cannot be opened, and a client says so instead of opening the Home Chat. `closed`: that session is of a chat Orca has closed ("Who gets an answer" below). `terminalOnly`: the answer is given in Orca |
+| `chatsAvailable` | the chats of the bot can be read now ("A bot's chats" below) |
+
+Bots stand in one order, in the whole list among themselves and in a page of one provider (`provider=bot`), after every start of the manager (#50238): those whose `status` is `needs_you` first, pinned ones (`pins` in the preferences below) first among them and among the others, then the newest `rankTimeMs`, then the `id`. Every other view keeps its order. In the paged form a bot that waits has the state `needs_you`: `provider=bot&state=needs_you` lists those bots, and `counts.state.needs_you` counts them. That is not unread, which a bot never is. `spec/fixtures/agent-bots/order.json` has cases.
 
 Clients never work any of this out themselves; `spec/fixtures/agent-bots/rows.json` has a row for every status and for what is left out. `bot` is absent on every other row and from an older server; clients then behave as before it. An extension's source cannot set it: it is not among the fields of `agentsrc.sessions`. When something in a bot's row changes, the apps get `{"type":"agents","session_ids":["<its id>"]}` for that bot alone. An older node answers its roster without the new facts: `sessionId`, `agentLabel` and `ask` are then left out, there is no `previewText`, and `status` is never `working`. An `unavailable` bot stays in the list, so its source in `GET /api/v1/agents` has no `error`; it says so in `providers[].available`. A bot nobody has read since the manager started (one an entry of `bots.endpoints` binds by `bot_id`, on a computer that has not connected yet) is left out like any source that fails.
+
+### A bot's chats
+
+For a row whose `bot.chatsAvailable` is true (#50238). `{id}` is the row's id, percent-encoded. An older server or Persona Link never says so, and a client then offers none of this.
+
+| Request | Response | Permission |
+|---|---|---|
+| `GET /api/v1/agents/sessions/{id}/chats` | `{"machineId","botId","canCreate","chats":[{"chatId","sessionId"?,"title"?,"home"?,"automatic"?,"closed"?,"canOpen"?,"lastActiveMs"?}]}`, within 20 s | any device; no extension |
+| `POST /api/v1/agents/sessions/{id}/chats/open` `{"machineId","botId","chatId"}` | `{"machineId","botId","chatId","sessionId"}`, within 50 s | the user's own apps with full access |
+| `POST /api/v1/agents/sessions/{id}/chats` `{"machineId","botId","clientId":"<UUID>"}` | the same, within 50 s | the user's own apps with full access |
+
+- The open Home Chat comes first, then the newest activity, at most 200 chats. `automatic` is a run the bot started by itself. A chat with a `sessionId` opens as any session, closed or not. One without can be opened first when `canOpen` says so.
+- `canCreate` is true when the computer's Orca starts chats of a bot and the one asking may. Everything after a new chat goes through its session as for any other: messages, attachments, queueing, permissions.
+- `machineId` and `botId` are the ones the client shows. A row that is another bot's by now refuses the request (409 `bot_chat_conflict`).
+- **One `clientId` is one chat.** A client keeps it, with its target, until it has an answer. The same request again answers with the same chat: at the same time, after the first message, after a restart of either side. A client that got no answer, or 502, does not know yet; the chat may still be on its way, for up to 85 s after the first request. It asks again with the same `clientId`, and never makes another by itself.
+- A refusal (400, 403, 404) of the *first* try means that nothing was made. After a try whose outcome is not known it says nothing about that one: the computer may be away, or the device's access may have changed. A client then keeps the `clientId` and its target, does not retry by itself, and lets the user try again or look at the list. The server helps by looking up the request before the bot: one that has its chat is answered with it while the computer is away, and one that is not decided gets 502, not 404.
+- **A chat nobody has named** has no `title` here, or the last words asked in it. Its session has a `title` all the same, "Home" or "Grok Chat", because Orca shows one, and says `bot.untitled: true`. A client then shows what this list has, else its own words for a new or an earlier chat, never that `title`. Only the server decides this: a chat its owner named "Home" or "Grok Chat" is not `untitled`, so a client never compares titles.
+- **Who gets an answer.** The answer to a question's card goes to the chat that asked while that chat is open. While it is closed (usually the Home Chat before the present one) the answer goes to the bot's open Home Chat, and names the item it is about. An ordinary message always goes to the session it is sent to, and opens a closed chat again; the answer then goes there too. Orca moves neither the item nor its question. When the bot has no open Home Chat either, the question comes back as a card that says so.
+- The computer the bot runs on decides that, at the moment the answer reaches it, by the chats it saw open in its last look, at most 1.5 s before. The session's `status` comes from the same look: `offline` is closed, everything else is open. So a client that says where an answer will go takes it from the live row of the card's `machine_id` + `session_id`, not from `waiting[].closed`, which follows it. No card or entry carries the destination: it would be a copy of that `status` that is sent less often. What a client shows is where the answer goes now, not a promise. It sends the answer once, to `POST /interactions/{id}/resolve`, and never as a message besides.
+- When a chat of the bot is opened or closed, its session's `status` and `folded_under` and the row's `waiting[].closed` follow within a few seconds, each by its own event. The first list that has a chat already says whether somebody named it, and whether it folds (#50482). The open Home Chat is never folded.
+- Orca answers a new chat with one nobody has written in yet when the bot has one, so two requests can lead to the same empty chat.
+- Errors carry `code`: `bot_chat_conflict` (409, the `clientId` or the row is another bot's), `bot_chat_unresolved` (409, an earlier try may have made the chat and it cannot be told which; the client shows the list again), `bot_chat_unsupported` (404), `bot_chat_unavailable` (502, may be tried again as it is). 400 is a malformed request, 403 a device that may not.
+
+`spec/fixtures/agent-bots/chats.json` has cases.
 
 ## Personal Agent list preferences
 
@@ -11387,12 +11420,17 @@ uses a 5-minute fallback interval. If native rollout facts do not already settle
 update can trigger an immediate recheck when it drops a queued card or changes its native source status or
 terminal-only flag. For a missing non-native card, the delivery loop uses the node's reply to settle the delivery.
 
-With `native_evidence: true`, the optional `archived_sessions` list identifies native archives on the sending machine
-for which the node previously published a Codex question (#50234). The manager withdraws only unlisted native
-questions in those sessions. An answer receipt or a delivery already in progress takes precedence. The node tracks
-session IDs in memory until the question deadlines, across resident reconnects. It sends a new snapshot when the
-archive evidence changes, even when both question lists are empty. Older nodes omit this field and older managers
-ignore it. A missing session alone is inconclusive.
+With `native_evidence: true`, the optional `archived_sessions` list reports confirmed native archives on the sending
+machine (#50234). The node checks sessions whose questions it published and the manager's current
+`node.configure.pending_interaction_sessions` snapshot. This recovers questions after a cold restart, including when
+the manager restores them after the first inventory (#50470). A pending ID or a missing session alone proves nothing.
+
+The optional `archived_through` map bounds each listed archive by a timestamp on the node. Evidence can come from
+a moved rollout's last write, a dated SQLite archive (last thread update on older schemas), or an app-server archive
+event. A whole-second database timestamp does not cover a later fractional timestamp in that second. The manager
+withdraws only unlisted native questions in the matching session at or before its bound. A reported answer or
+in-flight delivery takes precedence. Both fields participate in snapshot change detection even when there are no
+open cards. Older nodes can omit the bounds and older managers ignore them.
 
 For a queued occurrence advertising `can_interrupt_answer`, resolve with `action: "interrupt_and_deliver"` signals its
 existing worker to try delivery immediately and reset the backoff. The manager retains the first accepted answers

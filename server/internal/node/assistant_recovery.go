@@ -10,6 +10,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/assistantrecovery"
+	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -482,7 +483,7 @@ func init() {
 func sendAssistantRecovery(ctx context.Context, n *Node, p *nodeassistant.Process, launcher, cwd string, execution modelExecution) error {
 	execution.OriginDecisionRequired = true
 	if execution.Supervision {
-		ctx = context.WithValue(ctx, supervisionDeliveryKey{}, true)
+		ctx = sessionassistant.WithSupervision(ctx)
 	}
 	_, err := n.assistantSend(ctx, p.ID(), cwd, launcher, prompts.RenderModelRetry(), nil, "", "", execution)
 	return err
@@ -638,7 +639,7 @@ func (n *Node) sanitizePersistedModel(ctx context.Context, id, launcher string, 
 // lookups.
 func (n *Node) persistedModelAvailableOnLauncher(ctx context.Context, launcher, model string, requireKnown bool) bool {
 	return assistantrecovery.PersistedModelAvailable(ctx, launcher, model, requireKnown,
-		n.managedLauncher, n.resolveClaudeModelArg, n.cachedLauncherModels, managedConfiguredModels)
+		n.managed.Launcher, n.resolveClaudeModelArg, n.cachedLauncherModels, managedConfiguredModels)
 }
 
 // managedConfiguredModels is the node shell for the pure configured-model identity set; providerEnv stays in the
