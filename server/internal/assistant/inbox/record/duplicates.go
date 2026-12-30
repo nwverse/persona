@@ -58,25 +58,31 @@ func ApplyDuplicateLink(it *InboxItem, idx DuplicateIndex) {
 	it.Related = append(it.Related, InboxRelated{ID: ref.ID(), Title: ref.Title(), Source: ref.Source()})
 }
 
-// DuplicateForwards keeps a paired mention on its original row so a retry
-// uses the original client message ID even when the other reader is late.
-func DuplicateForwards(mentions map[string]*InboxItem, attempts map[[2]string]bool) map[string]bool {
+// ForwardAttempted ties a receipt or retry to this exact version of the row.
+func (it *InboxItem) ForwardAttempted(attempts map[[2]string]bool) bool {
+	return attempts[[2]string{it.ID, it.Last}] || it.TodoForward != nil && it.TodoForward.Last == it.Last
+}
+
+// DuplicateForwards maps a redundant row to the candidate that would replace
+// it. An empty replacement means the peer already owns this delivery, even
+// if that peer is no longer eligible. A retry must use its original ID.
+func DuplicateForwards(mentions map[string]*InboxItem, attempts map[[2]string]bool) map[string]string {
 	// Forwarded creates an Agent link. Ignore that presentation-only reason
 	// to keep both rows visible when checking an already attempted mention.
-	attempted := func(it *InboxItem) bool {
-		return attempts[[2]string{it.ID, it.Last}] || it.TodoForward != nil && it.TodoForward.Last == it.Last
-	}
+	attempted := func(it *InboxItem) bool { return it.ForwardAttempted(attempts) }
 	idx := duplicateIndex(mentions, true, time.Time{}, inboxview.DoneCut{}, attempted)
-	skip := map[string]bool{}
-	for id := range mentions {
+	duplicates := map[string]string{}
+	for id, it := range mentions {
 		if peer, ok := idx.found.Related(id); ok {
-			first := mentions[peer.ID()]
-			if attempted(first) {
-				skip[id] = true
-			} else {
-				skip[first.ID] = true
+			switch {
+			case attempted(mentions[peer.ID()]):
+				duplicates[id] = ""
+			case attempted(it):
+				duplicates[peer.ID()] = ""
+			default:
+				duplicates[peer.ID()] = id
 			}
 		}
 	}
-	return skip
+	return duplicates
 }

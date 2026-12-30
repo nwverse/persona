@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/inboxread"
@@ -20,6 +21,7 @@ type Subject struct {
 	open, eligible, pinned          bool // pinned: the context is the newest mail's own text
 	hasMail, hasLark, hasConnector  bool
 	title, preview, body, context   string
+	newest                          string
 	links                           []string // Links
 	thread                          string   // a connector's
 	group, groupThread              string   // the connector a grouped item is of, and its thread
@@ -33,6 +35,12 @@ func SubjectOf(it *record.InboxItem) Subject {
 		pinned: it.BodyOf == it.Last && it.Last != "", hasMail: it.Mail != nil, hasLark: it.Lark != nil, hasConnector: it.Connector != nil,
 		title: it.Title, preview: it.Preview, body: it.Body, context: it.Context, links: Links(it),
 		message: cmp.Or(it.Mail, &record.InboxMail{}).MessageID, thread: cmp.Or(it.Connector, &assistantwire.InboxConnector{}).Thread}
+	if s.hasLark || inboxview.LarkMentionSource(it.Source) {
+		s.newest = it.NewestText()
+		if s.newest == "" && it.Source != "larkcli" {
+			s.newest = currentMentionText(it)
+		}
+	}
 	if it.Group != nil {
 		s.group, s.groupThread = it.Group.Connector, it.Group.Thread
 	}
@@ -89,9 +97,30 @@ func (s Subject) TaskURLs(githubOnly bool) (prs, issues, numbers []string) {
 	return taskapp.ExtractInboxTaskURLs(direct, s.message, texts, thread, githubOnly)
 }
 
+// Collection drops the event's full text after capture. A clipped preview can
+// still identify the final sender line in a saved conversation. Never search
+// older lines, even when an earlier message starts with the same preview.
+func currentMentionText(it *record.InboxItem) string {
+	if it.Sender == "" || utf8.RuneCountInString(it.Preview) != 200 {
+		return ""
+	}
+	line := it.Context[strings.LastIndexByte(it.Context, '\n')+1:]
+	header, text, ok := strings.Cut(line, "）：") // i18n-ignore: connector timestamp delimiter
+	if !ok || !strings.HasPrefix(header, it.Sender) || !strings.Contains(header, "（") {
+		text, ok = strings.CutPrefix(line, it.Sender+": ")
+	}
+	if ok && strings.HasPrefix(text, it.Preview) {
+		return text
+	}
+	return ""
+}
+
 // NewestTexts are the texts that tell what came last, without the older history a context may hold.
 func (s Subject) NewestTexts() []string {
 	texts := []string{s.title, s.preview, s.body}
+	if s.newest != "" {
+		texts = append(texts, s.newest)
+	}
 	switch {
 	case s.source == "larkcli":
 		_, current, ok := strings.Cut(s.context, inboxread.LarkCurrentMessages)

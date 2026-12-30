@@ -19,29 +19,44 @@ type Forward struct {
 
 func (f Forward) Item() record.InboxItem { return f.snap }
 
-// Forwards are the items pick accepts for a task: ones that may go to one, muted ones included, and that owner, the user, did
-// not write. pick knows the tasks; it runs while the items are held.
-func (l *Linker) Forwards(owner string, attempts map[[2]string]bool, pick func(Subject) bool) (out []Forward) {
+// Forwards matches each row independently under the item lock. The additional
+// permission check for competing rows runs on snapshots after releasing it.
+func (l *Linker) Forwards(owner string, attempts map[[2]string]bool, pick func(Subject) bool, allowed func(string) bool) (out []Forward) {
+	var duplicates map[string]string
 	l.book.Step(func(b *ledger.Step) {
 		var own []string
-		mentions := map[string]*record.InboxItem{}
 		b.Kept(func(it *record.InboxItem) {
-			if it.Kind == record.KindMention && inboxview.LarkMentionSource(it.Source) {
-				mentions[it.ID] = it
-			}
 			if it.Mail != nil && strings.Contains(it.AccountName, "@") && !slices.Contains(own, it.AccountName) {
 				own = append(own, it.AccountName)
 			}
 		})
-		skip := record.DuplicateForwards(mentions, attempts)
+		mentions := map[string]*record.InboxItem{}
 		b.Kept(func(it *record.InboxItem) {
-			if skip[it.ID] || it.VisibilityExcluded || !it.Open() && it.NowKey() != record.NowDoneMuted || it.ExternallyRouted() || it.CommandFYI() || source.OwnWriting(it, owner, own) || !pick(SubjectOf(it)) {
-				return
+			eligible := !it.VisibilityExcluded && (it.Open() || it.NowKey() == record.NowDoneMuted) &&
+				!it.ExternallyRouted() && !it.CommandFYI() && !source.OwnWriting(it, owner, own) && pick(SubjectOf(it))
+			if it.Kind == record.KindMention && inboxview.LarkMentionSource(it.Source) && (eligible || it.ForwardAttempted(attempts)) {
+				mentions[it.ID] = it
 			}
-			out = append(out, Forward{it: it, snap: inboxread.Clone(*it)})
+			if eligible {
+				out = append(out, Forward{it: it, snap: inboxread.Clone(*it)})
+			}
 		})
+		if len(mentions) > 1 {
+			duplicates = record.DuplicateForwards(mentions, attempts)
+		}
 	})
-	return out
+	if len(duplicates) == 0 {
+		return out
+	}
+	skip := map[string]bool{}
+	for id, preferred := range duplicates {
+		if preferred != "" && allowed != nil && !allowed(preferred) {
+			skip[preferred] = true
+		} else {
+			skip[id] = true
+		}
+	}
+	return slices.DeleteFunc(out, func(f Forward) bool { return skip[f.snap.ID] })
 }
 
 // Stands says whether the item is still what was picked. A muted one goes only to a task that waits for it.

@@ -366,10 +366,14 @@ func (s *Service) budgetInboxForward(ctx context.Context, machine, session, key 
 
 // forwardInboxToTodos runs the opt-in forwarding pass over open Inbox items.
 func (s *Service) forwardInboxToTodos(ctx context.Context) {
-	if !s.inboxTodoForwardOn(ctx) || s.ensureTodosLoaded(ctx) != nil || s.loadTodoForwardLedger(ctx) != nil {
+	if !s.inboxTodoForwardOn(ctx) || s.ensureTodosLoaded(ctx) != nil {
 		return
 	}
 
+	if err := s.loadTodoForwardLedger(ctx); err != nil {
+		s.logf("inbox: todo forward ledger check: %v", err)
+		return
+	}
 	var openTodos []Todo
 	var openIDs []string
 	s.todos.mu.RLock()
@@ -443,26 +447,15 @@ func (s *Service) forwardInboxToTodos(ctx context.Context) {
 		return time.Time{}
 	}
 	matches := map[string]todoForwardMatch{}
-	forwards := s.inboxLinks().Forwards(owner, attempts, func(it inboxlink.Subject) bool {
-		var fm inboxlink.ForwardMatch
-		var ok bool
-		if it.Open() {
-			fm, ok = idx.Match(it, waitSince)
-		} else {
-			// A mute still files the ordinary notification. Only its exact current wait may notify supervision.
-			var ambiguous bool
-			fm, ok, ambiguous = idx.MatchWait(it)
-			if !ok || ambiguous {
-				return false
-			}
-			if t, exists := openByID[fm.TaskID()]; exists {
-				_, since := inboxForwardWait(t)
-				if it.At().IsZero() || it.At().Before(since) {
-					return false
-				}
-			}
-			fm = fm.WithWait()
+	linkAllowed := func(item string) bool {
+		m := matches[item]
+		if m.matchKind == todoForwardMatchJudge {
+			return taskapp.InboxLinkAllowsAutomation(ctx, s.store(), m.todo.ID, item, "")
 		}
+		return !taskapp.InboxLinkBlockedByTombstone(ctx, s.store(), m.todo.ID, item)
+	}
+	forwards := s.inboxLinks().Forwards(owner, attempts, func(it inboxlink.Subject) bool {
+		fm, ok := idx.MatchForward(it, waitSince)
 		t, exists := openByID[fm.TaskID()]
 		if !ok || !exists {
 			return false
@@ -473,19 +466,14 @@ func (s *Service) forwardInboxToTodos(ctx context.Context) {
 		}
 		matches[it.ID()] = m
 		return true
+	}, func(item string) bool {
+		allowed, err := s.inboxItemModelAllowed(ctx, item)
+		return err == nil && allowed && linkAllowed(item)
 	})
-
 	for _, f := range forwards {
-		item := f.Item().ID
-		m := matches[item]
-		if m.matchKind == todoForwardMatchJudge {
-			if !taskapp.InboxLinkAllowsAutomation(ctx, s.store(), m.todo.ID, item, "") {
-				continue
-			}
-		} else if taskapp.InboxLinkBlockedByTombstone(ctx, s.store(), m.todo.ID, item) {
-			continue
+		if item := f.Item().ID; linkAllowed(item) {
+			s.forwardOneInboxItemToTodo(ctx, f, matches[item])
 		}
-		s.forwardOneInboxItemToTodo(ctx, f, m)
 	}
 }
 
