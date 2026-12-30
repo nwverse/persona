@@ -460,6 +460,13 @@ func (s *fakeTurnStore) TurnExecutionExists(_ context.Context, _, _, id string) 
 	_, ok := s.rows[id]
 	return ok, nil
 }
+func (s *fakeTurnStore) RecordFirstOwnerTurnInput(ctx context.Context, machine, session, id string, epoch int64, hash, fp []byte) error {
+	if err := s.RecordOwnerTurnInput(ctx, machine, session, id, epoch, hash, fp); err != nil {
+		return err
+	}
+	s.rows[id].FirstOwnerInput = true
+	return nil
+}
 func (s *fakeTurnStore) RecordOwnerTurnInput(_ context.Context, machine, session, id string, epoch int64, hash, fp []byte) error {
 	s.ownerCalls++
 	s.ownerGen++
@@ -516,6 +523,14 @@ func (s *fakeTurnStore) InterruptedTurns(ctx context.Context, started time.Time,
 	slices.SortFunc(rows, key)
 	return rows[:min(limit, len(rows))], err
 }
+func (s *fakeTurnStore) StartTurnHistoryWait(_ context.Context, t db.TurnExecution) error {
+	r := s.rows[t.ClientMsgID]
+	if r.HistoryWaitAt == nil && r.ClaimToken == t.ClaimToken && r.State == t.State && r.Attempt == t.Attempt {
+		now := time.Now()
+		r.HistoryWaitAt = &now
+	}
+	return nil
+}
 func (s *fakeTurnStore) HoldTurn(_ context.Context, t db.TurnExecution, reason string) (bool, error) {
 	r := s.rows[t.ClientMsgID]
 	if r.Reason == reason {
@@ -553,6 +568,7 @@ func claimRow(r *db.TurnExecution, token string) {
 		r.Reason = ""
 	}
 	r.Attempt++
+	r.HistoryWaitAt = nil
 	r.State, r.AutoResumeCount, r.ClaimToken = db.TurnResuming, 1, token
 }
 func (s *fakeTurnStore) ReopenRefusedTurn(_ context.Context, t db.TurnExecution) (bool, error) {
@@ -560,6 +576,7 @@ func (s *fakeTurnStore) ReopenRefusedTurn(_ context.Context, t db.TurnExecution)
 	if r.State != db.TurnResuming || r.ClaimToken != t.ClaimToken || r.Reason == db.TurnResumeLastTry {
 		return false, nil
 	}
+	r.HistoryWaitAt = nil
 	r.State, r.Reason, r.ClaimToken, r.UpdatedAt = db.TurnRecoverable, db.TurnResumeRefused, "", time.Now()
 	return true, nil
 }
@@ -595,6 +612,8 @@ type fakeTurnHost struct {
 	sentParams     []map[string]any
 	sendErr        error
 	appCalls       int
+	appMethods     []string
+	appParams      []map[string]any
 	restartNotices []db.TurnExecution
 }
 
@@ -634,7 +653,7 @@ func (h *fakeTurnHost) ReadOnlyPhysical(_ context.Context, _, method string, par
 		return json.Marshal(turnResumePage{Items: h.items})
 	case "session.item":
 		p, _ := params.(map[string]any)
-		id, _ := p["id"].(string)
+		id, _ := p["item_id"].(string)
 		if full, ok := h.fullItems[id]; ok {
 			return json.Marshal(full)
 		}
@@ -650,8 +669,12 @@ func (h *fakeTurnHost) Call(_ context.Context, _, method string, params, _ any) 
 	}
 	return h.sendErr
 }
-func (h *fakeTurnHost) AppCall(_ context.Context, _, _ string, _, _ any) error {
+func (h *fakeTurnHost) AppCall(_ context.Context, _, method string, params, _ any) error {
 	h.appCalls++
+	h.appMethods = append(h.appMethods, method)
+	if p, ok := params.(map[string]any); ok {
+		h.appParams = append(h.appParams, p)
+	}
 	return nil
 }
 func (h *fakeTurnHost) FinishRestart(ctx context.Context, t db.TurnExecution, reason, _ string) (bool, error) {
@@ -1454,6 +1477,27 @@ func TestReviewTurnRecovery(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestInterruptedPlanResumesOnceWithActiveMode(t *testing.T) {
+	active := logwire.Segment{ID: "segment", MachineID: "m1", SessionID: "s1", State: "active",
+		Engine: "pi|runtime:pi-review", Launcher: "pi-review", PermissionMode: proto.ModePlan}
+	store := newFakeTurnStore(&db.LogicalConversation{MachineID: "m1", SessionID: "s1", Epoch: 1, Segments: []logwire.Segment{active}})
+	host := &fakeTurnHost{store: store, items: rapidEligibleItems(rapidOwnerID),
+		execution: proto.AssistantExecution{State: proto.ExecutionStopped, Source: "runtime", Harness: "pi"}}
+	New(host).RecordOwner(t.Context(), "m1", "s1", rapidOwnerID, "check logs", nil)
+	for range 2 {
+		New(host).Sweep(t.Context(), time.Now())
+	}
+	if store.claimCalls != 1 || !slices.Equal(host.sentMethods, []string{assistantwire.DeviceSessionSendOnce}) {
+		t.Fatalf("claims=%d sends=%v", store.claimCalls, host.sentMethods)
+	}
+	params := host.sentParams[0]
+	id, _ := params["client_msg_id"].(string)
+	if params["permission_mode"] != proto.ModePlan || params["launcher"] != active.Launcher || params["session_id"] != active.SessionID ||
+		!transcript.IsAutoResumeContinuationID(id) {
+		t.Fatalf("continuation lost the active plan: %v", params)
 	}
 }
 

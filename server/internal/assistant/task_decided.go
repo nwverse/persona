@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
 	"github.com/nwverse/persona/server/internal/assistant/decisionformat"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	"github.com/nwverse/persona/server/internal/db"
@@ -110,7 +111,7 @@ func (s *Service) toolTaskDecided(ctx context.Context, machine, self string, arg
 	var result acceptResult
 	var err error
 	// AI tool settlement never mints a composite one-shot outbound send grant.
-	relayed := context.WithValue(withoutCompositeOneShot(ctx), relayedDecisionContextKey{}, SessionRef{MachineID: machine, SessionID: self})
+	relayed := context.WithValue(approvaldurable.WithoutCompositeOneShot(ctx), relayedDecisionContextKey{}, SessionRef{MachineID: machine, SessionID: self})
 	switch {
 	case a.ToldAgent:
 		result, err = s.decisionToldResult(ctx, t.ID, a.Option, machine, self, a.Said)
@@ -156,7 +157,7 @@ func (s *Service) toolTaskDecidedUserCheck(ctx context.Context, machine, self, i
 	if !passWords.MatchString(option) {
 		return "", fmt.Errorf("task %s is awaiting the owner's verification (user_check), not a multi-option decision: pass option \"Pass\" with the owner's approval words in said to pass and close it, or use task_review(verdict=%q) if they requested changes", id, reviewRework)
 	}
-	policy := s.settings(ctx).OrchestrationPolicy
+	policy := s.settings(ctx).Permissions.SavedPolicy()
 	turn := s.accept.BeginTurn(id)
 	defer turn.End()
 	t, ok := s.todoNow(id)

@@ -1,5 +1,6 @@
 import { DEFAULT_LANGUAGE_PREFERENCE, languagePreference, setLanguagePreference } from "../../i18n";
 import { AGENT_DEFAULT_VIEW_KEY, DEFAULT_AGENT_VIEW, type AgentDefaultView } from "../agent-default-view";
+import { COMPOSER_QUOTA_WINDOW_KEY, COMPOSER_QUOTA_WINDOWS, DEFAULT_COMPOSER_QUOTA_WINDOW } from "../composer-quota-window";
 import { readSidebarConversationTreeEnabled, writeSidebarConversationTreeEnabled } from "../sidebar-conversation-tree";
 import { DEFAULT_TEXT_SIZE, DEFAULT_THEME } from "./appearance-prefs";
 import { devicePrefCallID, parseDevicePrefKey, type DevicePrefKey, type DevicePrefReceipt, type DevicePrefResult, type DevicePrefValue } from "./device-prefs-wire";
@@ -355,7 +356,7 @@ export function devicePrefReceiver(setters: DevicePrefSetters, send: (receipt: D
     "device.terminal_watch": preference(ON_OFF, "off", flagOn1("persona.terminal.watch")),
     "device.terminal_mouse": preference(["local", "program"] as const, "local", localEnum("persona.terminal.mouse", ["local", "program"] as const, "local")),
     "device.sidebar_terminals": preference(ON_OFF, "off", flagOn1("sidebar.terminals")),
-    "device.sidebar_shell": preference(ON_OFF, "on", flagDefaultOn("sidebar.shell")),
+    "device.sidebar_shell": preference(ON_OFF, "off", flagOn1("sidebar.shell")),
     "device.put_in_terminal": preference(ON_OFF, "on", flagDefaultOn("chat.putInTerminal")),
     "device.agent_details": preference(ON_OFF, "off", flagOn1("agent.details")),
     "device.botmux_transcript_mode": preference(["decode", "all"] as const, "decode", localEnum("persona.agentBotmuxMode", ["decode", "all"] as const, "decode", {
@@ -388,6 +389,11 @@ export function devicePrefReceiver(setters: DevicePrefSetters, send: (receipt: D
       AGENT_DEFAULT_VIEW_VALUES,
       DEFAULT_AGENT_VIEW,
       localEnum(AGENT_DEFAULT_VIEW_KEY, AGENT_DEFAULT_VIEW_VALUES, DEFAULT_AGENT_VIEW),
+    ),
+    "device.composer_quota_window": preference(
+      COMPOSER_QUOTA_WINDOWS,
+      DEFAULT_COMPOSER_QUOTA_WINDOW,
+      localEnum(COMPOSER_QUOTA_WINDOW_KEY, COMPOSER_QUOTA_WINDOWS, DEFAULT_COMPOSER_QUOTA_WINDOW),
     ),
   };
 

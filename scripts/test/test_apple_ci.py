@@ -362,6 +362,9 @@ ci_run() {
         # The packages lane's PersonaWire tests came later (#12734) and are pinned on their own.
         wire = script[script.index('  # The wire layer every app target links,'):script.index("  ci_run 'PersonaKit unit tests'")]
         self.assertIn("ci_run 'PersonaWire unit tests'", wire)
+        self.assertIn("ci_run 'PersonaAppCore unit tests' 300 xcrun swift test "
+                      '--package-path "$SOURCE/apple/Packages/PersonaAppCore" '
+                      '--scratch-path "$SPM/PersonaAppCore" -Xswiftc -warnings-as-errors', wire)
         # So did the module registry's package tests (#13432), pinned on their own as well.
         modules = script[script.index('  # The module contract and registry (#13432'):script.index("  ci_run 'Persona Input build'")]
         self.assertIn("ci_run 'PersonaModuleAPI unit tests'", modules)
@@ -1435,8 +1438,11 @@ class AppleRuntimeTests(unittest.TestCase):
 class MacOSDeploymentFloorTests(unittest.TestCase):
     AFFECTED_PACKAGES = {
         "BeautifulUI": [".iOS(.v18)", ".visionOS(.v26)"],
+        "PersonaAppCore": [".iOS(.v18)", ".visionOS(.v26)"],
+        "PersonaClientInfo": [".iOS(.v18)", ".visionOS(.v26)", ".watchOS(.v10)"],
         "PersonaCore": [".iOS(.v18)"],
         "PersonaKit": [".iOS(.v18)", ".visionOS(.v26)"],
+        "PersonaSettings": [".iOS(.v18)", ".visionOS(.v26)"],
         "PersonaSSH": [".iOS(.v18)", ".visionOS(.v26)"],
         "PersonaWire": [".iOS(.v18)", ".visionOS(.v26)", ".watchOS(.v10)"],
     }
@@ -1485,6 +1491,9 @@ class AppleCoreOnlySplitTests(unittest.TestCase):
         "PersonaCore strict-concurrency tests and C-binding fixture replay",
         "PersonaTerminalVT strict-concurrency tests and C-binding fixture replay",
         "PersonaWire unit tests",
+        "PersonaClientInfo unit tests",
+        "PersonaAppCore unit tests",
+        "PersonaSettings unit tests",
         "PersonaKit unit tests",
         "PersonaScreenCore unit tests",
         "PersonaScreenKit unit tests",
@@ -2047,6 +2056,8 @@ class AppleCoreOnlySplitTests(unittest.TestCase):
             "Generate Apple project",
             "PersonaSSH native tunnel integration tests",
             "PersonaTerminalVT strict-concurrency tests and C-binding fixture replay",
+            "PersonaAppCore unit tests",
+            "PersonaSettings unit tests",
             "PersonaKit unit tests",
             "Blocking calls on the main actor (isolation lint)",
             "Resolve Swift packages (Persona)",
@@ -2203,6 +2214,15 @@ class AppleCoreOnlySplitTests(unittest.TestCase):
                     self.assertNotIn("Build iOS offline unit tests", labels)
                 elif lane == "packages":
                     self.assertIn("PersonaSSH native tunnel integration tests", labels)
+                    self.assertIn("PersonaClientInfo unit tests", labels)
+                    self.assertIn("PersonaAppCore unit tests", labels)
+                    self.assertIn("PersonaSettings unit tests", labels)
+                    settings = steps[labels.index("PersonaSettings unit tests")]["command"]
+                    self.assertEqual(settings[:4], ["xcrun", "swift", "test", "--package-path"])
+                    self.assertTrue(settings[4].endswith("/source/apple/Packages/PersonaSettings"))
+                    self.assertEqual(settings[5], "--scratch-path")
+                    self.assertTrue(settings[6].endswith("/spm-cache/PersonaSettings"))
+                    self.assertEqual(settings[7:], ["-Xswiftc", "-warnings-as-errors"])
                     self.assertIn("PersonaKit unit tests", labels)
                     self.assertNotIn("Unsigned iOS and embedded watch/extensions build", labels)
 

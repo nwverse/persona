@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/availability"
 	"github.com/nwverse/persona/server/internal/assistant/cardanswer"
 	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/turnrecovery"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -135,16 +136,14 @@ func (s *Service) actOn(ctx context.Context, v *workView, machine string, c prot
 	s.approveByTask(ctx, k, w, sw.Wake) // a step its task asked for: no card, the wake below (agents_work_authorized.go)
 	switch w.On {
 	case proto.WaitTransient:
-		if !sw.transientOn() {
-			w.Line = stoppedTransientLine(l, c, w.Wait, false)
-			return
-		}
-		retrySess := c
 		inbox, _, originErr := s.inboxSessionInfo(ctx, machine, c)
-		if originErr {
+		_, linked := s.openTodoOfAgent(machine, c.SessionID)
+		if originErr || !sw.transientOn() || !turnrecovery.OwnsTransientRetry(c, inbox, linked) {
+			w.Line = stoppedTransientLine(l, c, w.Wait, false)
 			clearWorkWake(e)
 			return
 		}
+		retrySess := c
 		if inbox {
 			targetLauncher, targetModel, cross, stop := s.peekInboxTransientTarget(ctx, machine, c)
 			if stop {
@@ -447,7 +446,7 @@ func (s *Service) workAnswerCommit(ctx context.Context, id string, r proto.Resol
 		return true, cardanswer.ErrInvalidQuestionCancel
 	}
 	if r.SelectedSender != "" {
-		return true, errInvalidSenderSelection
+		return true, cardanswer.ErrInvalidSenderSelection
 	}
 	if !s.loadWork(ctx) {
 		return true, errors.New("the agents' work could not be read yet") // not final: the hub tries again
@@ -724,10 +723,10 @@ func (s *Service) inboxSessionInfo(ctx context.Context, machine string, c proto.
 	if c.SessionID == "" {
 		return false, "", false
 	}
-	o, known := s.originOf(ctx, c.SessionID)
-	if c.Origin == OriginInbox {
-		if known && o != nil && o.Ref != "" {
-			return true, o.Ref, false
+	o, known := s.origins().Of(ctx, c.SessionID)
+	if c.Origin == conversationhistory.OriginInbox {
+		if known && o.Ref() != "" {
+			return true, o.Ref(), false
 		}
 		if !known && c.OriginRef == "" {
 			return true, "", true
@@ -735,10 +734,10 @@ func (s *Service) inboxSessionInfo(ctx context.Context, machine string, c proto.
 		return true, c.OriginRef, false
 	}
 	if known {
-		if o.inboxOn(machine, s.sameMachine) {
-			return true, o.Ref, false
+		if o.InboxOn(machine, s.sameMachine) {
+			return true, o.Ref(), false
 		}
-		if o != nil {
+		if o.Noted() {
 			return false, "", false
 		}
 	}

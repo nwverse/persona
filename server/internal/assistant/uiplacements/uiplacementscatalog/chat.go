@@ -100,7 +100,8 @@ func chatRegionDecls() []regionDecl {
 				"ios:compact": {
 					ConversationOverview, ConversationNewChat, ConversationShare,
 					ConversationFiles, "core/conversation.rename", ConversationTerminal,
-					"core/conversation.knowledge",
+					"core/conversation.knowledge", ConversationFind,
+					"core/conversation.context-details", "core/conversation.run-history",
 				},
 				"ios:regular": {
 					ConversationOverview, ConversationShare, ConversationFiles,
@@ -132,11 +133,21 @@ func chatRegionDecls() []regionDecl {
 					recAt("ios:compact", pinned, "ios").webVariant("icon"),
 				hostedEntry(ConversationShare, more, "web", "android", "harmony", "ios"),
 				hostedEntry(ConversationFind, more, "web", "android").
+					recAt("ios:compact", hidden, "ios").
+					scopePreAdoption("ios:compact", more).
 					recAt("ios:regular", hidden, "ios").
 					scopePreAdoption("ios:regular", more),
 				scopedOnlyEntry("core/conversation.context-details", "ios:regular", hidden, "ios").
-					scopePreAdoption("ios:regular", more),
+					recAt("ios:compact", hidden, "ios").
+					scopePreAdoption("ios:compact", more).
+					scopePreAdoption("ios:regular", more).
+					// Android reads the same leaf from the conversation status sheet (#45619); it is not in the
+					// Android header row, but shares the catalog region and the pre-adoption `more` mount.
+					recAt("android:compact", hidden, "android").
+					recAt("android:regular", hidden, "android").
+					hostPreAdoption("android", more),
 				hostedEntry("core/conversation.knowledge", more, "web", "android", "ios"),
+				scopedOnlyEntry("core/conversation.run-history", "ios:compact", hidden, "ios"),
 				hostedEntry("core/conversation.ask-on-side", more, "web", "harmony"),
 				hostedEntry("core/conversation.rename", more, "web", "android", "ios"),
 				webEntry("core/conversation.auto-rename", hidden),
@@ -183,10 +194,10 @@ func chatRegionDecls() []regionDecl {
 			id: "core/conversation.header-actions", domain: "chat", countRule: CountRuleNone,
 			entries: []entryDecl{
 				webEntry("core/conversation.team", hidden).webFixedMount(pinned),
-				webEntry("core/conversation.screen", hidden).webFixedMount(pinned).
+				iosAdopted(webEntry("core/conversation.screen", hidden).webFixedMount(pinned).
 					recAt("harmony:compact", hidden, "harmony").
 					recAt("harmony:regular", hidden, "harmony").
-					hostPreAdoption("harmony", pinned),
+					hostPreAdoption("harmony", pinned), more),
 				webEntry("core/conversation.open-spatial", hidden).webFixedMount(pinned),
 				webEntry("core/conversation.terminal-switch", hidden).webFixedMount(pinned),
 				webEntry("core/conversation.takeover-button", hidden).webFixedMount(pinned),
@@ -201,7 +212,8 @@ func chatRegionDecls() []regionDecl {
 			id: "core/conversation.header-overflow", domain: "chat", countRule: CountRuleNone,
 			entries: []entryDecl{
 				webEntry("core/conversation.panel-open-window", hidden).webFixedMount(more),
-				webEntry("core/conversation.panel-remove-task", hidden).webFixedMount(more),
+				iosAdopted(webEntry("core/conversation.panel-remove-task", hidden).webFixedMount(more), more),
+				iosAdopted(hostedEntry("core/conversation.botmux-display-mode", hidden, "ios"), more),
 				webEntry("core/conversation.mark-read", hidden).webFixedMount(more),
 				webEntry("core/conversation.space-agents", hidden).webFixedMount(more),
 				webEntry("core/conversation.assistant-profile", hidden).webFixedMount(more),
@@ -252,10 +264,17 @@ func chatRegionDecls() []regionDecl {
 				webEntry("core/conversation.relation-bar", pinned),
 				webEntry("core/conversation.topics-bar", pinned),
 				webEntry("core/conversation.pinned-anchor-bar", pinned),
-				webEntry("core/conversation.goal-bar", pinned),
+				iosAdopted(webEntry("core/conversation.goal-bar", pinned), pinned),
 				webEntry("core/conversation.running-status-bar", pinned),
 				webEntry("core/conversation.queue-strip", pinned),
 				webEntry("core/conversation.question-outline", hidden),
+			},
+		},
+		{
+			id: "core/conversation.nav-rail-bucket", domain: "chat", countRule: CountRuleNone,
+			entries: []entryDecl{
+				webEntry("core/conversation.nav-rail-bucket-jump", pinned),
+				webEntry("core/conversation.nav-rail-bucket-retry", pinned),
 			},
 		},
 		{
@@ -283,6 +302,14 @@ func chatRegionDecls() []regionDecl {
 			entries: []entryDecl{
 				webEntry("core/conversation.background-mark-seen", hidden).webPreAdoptionMount(pinned),
 				webEntry("core/conversation.background-open-routines", hidden).webPreAdoptionMount(pinned),
+			},
+		},
+		{
+			// The "View output" action on each waiting task row in the queue panel (#45619). The copy-command
+			// button beside it is an atomic copy operation and is not a placement entry.
+			id: "core/conversation.queue-wait", domain: "chat", countRule: CountRuleNone,
+			entries: []entryDecl{
+				webEntry("core/conversation.queue-view-output", hidden).webPreAdoptionMount(pinned),
 			},
 		},
 		{
@@ -463,12 +490,12 @@ func chatRegionDecls() []regionDecl {
 				"android:compact": {
 					"core/composer.open-attachments", "core/composer.attach-local", "core/composer.reference-file",
 					"core/composer.reference-session", "core/composer.expand", "core/composer.model",
-					"module/voice/dictation",
+					"module/voice/dictation", "core/composer.permission-mode", "module/voice/call",
 				},
 				"android:regular": {
 					"core/composer.open-attachments", "core/composer.attach-local", "core/composer.reference-file",
 					"core/composer.reference-session", "core/composer.expand", "core/composer.model",
-					"module/voice/dictation",
+					"module/voice/dictation", "core/composer.permission-mode", "module/voice/call",
 				},
 				"harmony:compact": {
 					"core/composer.open-attachments", "core/composer.attach-local",
@@ -516,7 +543,9 @@ func chatRegionDecls() []regionDecl {
 				hostedEntry("core/composer.reference-file", more, "web", "android", "harmony", "ios").webSlot("in-composer-right"),
 				hostedEntry("core/composer.reference-session", more, "web", "android", "harmony", "ios").webSlot("in-composer-right"),
 				webEntry("core/composer.reference-skill", more).webSlot("in-composer-right"),
-				webEntry("core/composer.permission-mode", pinned).webSlot("in-composer-left").webVariant("label"),
+				hostedEntry("core/composer.permission-mode", pinned, "web", "android").
+					webSlot("in-composer-left").webVariant("label").
+					recAtBoth("android", hidden).hostPreAdoption("android", pinned),
 				webEntry("core/composer.follow-up-mode", hidden).webSlot("in-composer-right"),
 				hostedEntry("core/composer.reference-knowledge", hidden, "harmony", "ios").hostPreAdoption("harmony", more).hostPreAdoption("ios", more),
 				hostedEntry("core/composer.reference-todo", hidden, "harmony", "ios").hostPreAdoption("harmony", more).hostPreAdoption("ios", more),
@@ -527,7 +556,9 @@ func chatRegionDecls() []regionDecl {
 				hostedEntry("core/composer.scan-document", hidden, "ios").hostPreAdoption("ios", more),
 				hostedEntry("module/glasses/photo", hidden, "ios").hostPreAdoption("ios", more),
 				hostedEntry("core/composer.extension-prompts", hidden, "ios").hostPreAdoption("ios", more),
-				hostedEntry("module/voice/call", hidden, "ios").hostPreAdoption("ios", pinned),
+				hostedEntry("module/voice/call", hidden, "ios", "android").
+					recAtBoth("android", hidden).hostPreAdoption("android", pinned).
+					hostPreAdoption("ios", pinned),
 				hostedEntry("core/composer.pin-conversation-model", hidden, "ios", "harmony").
 					hostPreAdoption("ios", pinned).hostPreAdoption("harmony", pinned),
 			},

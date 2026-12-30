@@ -8,8 +8,11 @@ import (
 	"errors"
 	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
 	"github.com/nwverse/persona/server/internal/assistant/cardreceipt"
-	"github.com/nwverse/persona/server/internal/assistant/conversation/cardroute"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
+	"github.com/nwverse/persona/server/internal/assistant/task/background/backgroundtest"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -35,9 +38,7 @@ func cardAnswerMap(ix proto.Interaction, allow bool) map[string]any {
 }
 func mustJSONAnswer(t *testing.T, s *Service, self string, args map[string]any) {
 	t.Helper()
-	if _, err := runJSON(t, s, self, "interaction_answer", args); err != nil {
-		t.Fatal(err)
-	}
+	requireSupervisionOK(t, supervisionEditError(runJSON(t, s, self, "interaction_answer", args)))
 }
 func mustRejectAnswer(t *testing.T, s *Service, self string, args map[string]any, msg string) {
 	t.Helper()
@@ -54,9 +55,7 @@ func goneCardHead(t *testing.T, e *routeEnv, ix proto.Interaction) relayMsg {
 	return h
 }
 func resetOriginsCache(e *routeEnv) {
-	e.s.origins.mu.Lock()
-	e.s.origins.loaded, e.s.origins.m = false, nil
-	e.s.origins.mu.Unlock()
+	e.s.originsBook.Store(nil)
 }
 func failingStartNode(counter *atomic.Int32) func(string, json.RawMessage) (any, error) {
 	return func(string, json.RawMessage) (any, error) {
@@ -75,7 +74,7 @@ func seedHealthyBackgroundReviewer(t *testing.T, e *routeEnv, id string) {
 	e.listed("server", all...)
 }
 func TestUnattendedAssistantPermissionRoutesAndAnswers(t *testing.T) {
-	for _, origin := range []string{OriginTask, OriginInbox, OriginSpawned, OriginExtension, "schedule-book", "scheduled-side-chat", "persisted-origin", "supervised-task"} {
+	for _, origin := range []string{conversationhistory.OriginTask, conversationhistory.OriginInbox, conversationhistory.OriginSpawned, conversationhistory.OriginExtension, "schedule-book", "scheduled-side-chat", "persisted-origin", "supervised-task"} {
 		t.Run(origin, func(t *testing.T) {
 			e, ix := unattendedPermissionEnv(t, "")
 			ctx := context.Background()
@@ -87,33 +86,33 @@ func TestUnattendedAssistantPermissionRoutesAndAnswers(t *testing.T) {
 				sc.Tasks = append(sc.Tasks, schedule.Task{ID: "task_example", Title: "Daily report", Prompt: "inspect status", Repeat: schedule.RepeatInterval, EveryMinutes: 30, Enabled: true, RunMachineID: "server", RunSessionID: ix.SessionID})
 				sc.Mu.Unlock()
 			case "scheduled-side-chat":
-				e.s.originSet(ctx, "server", ix.SessionID, OriginUser, "", "")
+				e.s.originSet(ctx, "server", ix.SessionID, conversationhistory.OriginUser, "", "")
 				sc := e.s.schedule().LoadSchedule(ctx)
 				sc.Mu.Lock()
 				sc.Tasks = append(sc.Tasks, schedule.Task{ID: "task_example", Title: "Daily report", Prompt: "inspect status", Repeat: schedule.RepeatInterval, EveryMinutes: 30, Enabled: true, MachineID: "server", SessionID: ix.SessionID})
 				sc.Mu.Unlock()
 			case "persisted-origin":
-				e.s.originSet(ctx, "server", ix.SessionID, OriginTask, "task_example", "")
+				e.s.originSet(ctx, "server", ix.SessionID, conversationhistory.OriginTask, "task_example", "")
 				resetOriginsCache(e)
 			case "supervised-task":
-				e.s.originSet(ctx, "server", ix.SessionID, OriginTask, "task_example", "")
+				e.s.originSet(ctx, "server", ix.SessionID, conversationhistory.OriginTask, "task_example", "")
 				mustDo(t, e.s.linkTodoAgent(ctx, e.todo.ID, "server", ix.SessionID, "Daily report", assistantHome, "claude"))
 				to = "lead1"
 			default:
 				e.s.originSet(ctx, "server", ix.SessionID, origin, "task_example", "")
 			}
-			if origin == OriginInbox {
+			if origin == conversationhistory.OriginInbox {
 				seedHealthyBackgroundReviewer(t, e, "bg1")
 				to = "bg1"
 			}
 			e.f.mu.Lock()
 			switch origin {
-			case OriginInbox:
+			case conversationhistory.OriginInbox:
 				e.f.items[0].Source = nil
 				e.f.items[0].Text = prompts.RenderInboxHandoffNote(prompts.InboxHandoffNote{Language: "English", ID: "example", Title: "Report", Note: "New information"})
-			case OriginSpawned:
+			case conversationhistory.OriginSpawned:
 				e.f.items[0].Source = &proto.MessageSource{Kind: proto.SourceConversation, ConversationID: "conv1"}
-			case OriginExtension:
+			case conversationhistory.OriginExtension:
 				e.f.items[0].Source = &proto.MessageSource{Kind: proto.SourceExtension}
 			}
 			e.f.mu.Unlock()
@@ -133,7 +132,7 @@ func TestUnattendedAssistantPermissionRoutesAndAnswers(t *testing.T) {
 			if to == "conv1" {
 				mustRejectAnswer(t, e.s, "lead1", args, "unrelated leader approved the permission")
 			}
-			if origin == OriginInbox {
+			if origin == conversationhistory.OriginInbox {
 				mustRejectAnswer(t, e.s, "lead1", args, "unauthorized lead1 approved the Inbox card")
 				wrongMachine := maps.Clone(args)
 				wrongMachine["machine"] = "other-machine"
@@ -152,7 +151,7 @@ func TestUnattendedAssistantPermissionRoutesAndAnswers(t *testing.T) {
 	}
 }
 func TestUnattendedPermissionRestoresAndExpiresWithoutOwner(t *testing.T) {
-	e, ix := unattendedPermissionEnv(t, OriginTask)
+	e, ix := unattendedPermissionEnv(t, conversationhistory.OriginTask)
 	e.supervisorState(proto.StatusWorking, proto.StatusIdle)
 	done := e.raise(ix)
 	var old relayMsg
@@ -165,19 +164,19 @@ func TestUnattendedPermissionRestoresAndExpiresWithoutOwner(t *testing.T) {
 		}
 		return false
 	})
-	e.s.fleet.mu.Lock()
-	e.s.fleet.interactions[ix.ID].route = nil
-	e.s.fleet.mu.Unlock()
+	if _, ok := e.s.fleet.cards.Unroute(ix); !ok { // as the next manager reads it back: with nobody
+		t.Fatal("the routed card is not pending")
+	}
 	resetOriginsCache(e)
 	failIf(t, !e.s.restoreRoute(context.Background(), ix), "unattended permission lost its route after restart")
-	_, obsolete := e.s.pendingStandalonePermission("conv1", old, time.Now())
+	_, obsolete := e.s.fleet.cards.Woken(old.wake("conv1"), time.Now())
 	failIf(t, obsolete, "obsolete wake still owns the restored card")
 	mustDo(t, e.s.resolve(ix.ID, proto.Resolution{Dismiss: true, Reason: proto.DismissedExpired}))
 	got := answerOf(t, done)
 	failIf(t, got.Allow != nil || got.Outcome() != proto.OutcomeExpired || e.pushesOf(ix.ID) != 0, "expiry authorized or pushed: %+v", got)
 }
 func TestUnattendedPermissionWithoutReviewerClosesUnanswered(t *testing.T) {
-	e, ix := unattendedPermissionEnv(t, OriginTask)
+	e, ix := unattendedPermissionEnv(t, conversationhistory.OriginTask)
 	setSettings(t, e.s, func(v *Settings) { v.Main, v.Leaders = "", nil })
 	got, err := e.s.waitInteraction(context.Background(), ix)
 	failIf(t, err != nil || got.Allow != nil || !got.Dismiss || e.pushesOf(ix.ID) != 0, "no-reviewer result = %+v, %v, pushes=%d", got, err, e.pushesOf(ix.ID))
@@ -185,7 +184,7 @@ func TestUnattendedPermissionWithoutReviewerClosesUnanswered(t *testing.T) {
 func TestScheduledConversationOwnerTurnKeepsImmediateApproval(t *testing.T) {
 	for _, queued := range []bool{false, true} {
 		t.Run(map[bool]string{false: "later owner turn", true: "owner joins scheduled turn"}[queued], func(t *testing.T) {
-			e, ix := unattendedPermissionEnv(t, OriginTask)
+			e, ix := unattendedPermissionEnv(t, conversationhistory.OriginTask)
 			sc := e.s.schedule().LoadSchedule(context.Background())
 			sc.Mu.Lock()
 			sc.Tasks = append(sc.Tasks, schedule.Task{ID: "task_example", RunMachineID: "server", RunSessionID: ix.SessionID})
@@ -218,7 +217,7 @@ func TestScheduledConversationOwnerTurnKeepsImmediateApproval(t *testing.T) {
 	}
 }
 func TestUnattendedPermissionMissingCurrentTurnClosesUnanswered(t *testing.T) {
-	e, ix := unattendedPermissionEnv(t, OriginTask)
+	e, ix := unattendedPermissionEnv(t, conversationhistory.OriginTask)
 	e.f.setItems()
 	got, err := e.s.waitInteraction(context.Background(), ix)
 	failIf(t, err != nil || got.Allow != nil || !got.Dismiss || e.pushesOf(ix.ID) != 0, "missing-turn result = %+v, %v, pushes=%d", got, err, e.pushesOf(ix.ID))
@@ -226,7 +225,7 @@ func TestUnattendedPermissionMissingCurrentTurnClosesUnanswered(t *testing.T) {
 func TestUnattendedReviewerCannotAllowWithoutCurrentInput(t *testing.T) {
 	for _, missing := range []string{"read-failed", "empty", "no-input", "unmarked-input"} {
 		t.Run(missing, func(t *testing.T) {
-			e, ix := unattendedPermissionEnv(t, OriginTask)
+			e, ix := unattendedPermissionEnv(t, conversationhistory.OriginTask)
 			done := e.raise(ix)
 			e.noticeWith("conv1", "interaction_id="+ix.ID)
 			e.f.mu.Lock()
@@ -258,11 +257,11 @@ func TestUnattendedReviewerCannotAllowWithoutCurrentInput(t *testing.T) {
 	}
 }
 func TestInteractiveAssistantPermissionStillBelongsToOwner(t *testing.T) {
-	for _, origin := range []string{"", OriginUser, OriginChannel, OriginLarkAgent, "unknown", "other-machine"} {
+	for _, origin := range []string{"", conversationhistory.OriginUser, conversationhistory.OriginChannel, conversationhistory.OriginLarkAgent, "unknown", "other-machine"} {
 		t.Run(origin, func(t *testing.T) {
 			e, ix := unattendedPermissionEnv(t, origin)
 			if origin == "other-machine" {
-				e.s.originSet(context.Background(), "mac", ix.SessionID, OriginTask, "task_elsewhere", "")
+				e.s.originSet(context.Background(), "mac", ix.SessionID, conversationhistory.OriginTask, "task_elsewhere", "")
 			}
 			done := e.raise(ix)
 			waitFor(t, "card shown on apps", func() bool { _, ok := e.shown(ix.ID); return ok })
@@ -278,7 +277,7 @@ func TestInteractiveAssistantPermissionStillBelongsToOwner(t *testing.T) {
 func TestUnattendedPermissionPreservesOwnerBoundaries(t *testing.T) {
 	for _, boundary := range []string{"secret", "form", "outward", "spending", "delete", "private"} {
 		t.Run(boundary, func(t *testing.T) {
-			e, ix := unattendedPermissionEnv(t, OriginTask)
+			e, ix := unattendedPermissionEnv(t, conversationhistory.OriginTask)
 			switch boundary {
 			case "secret":
 				ix.Secret = true
@@ -315,7 +314,7 @@ func TestUnattendedInboxTurn1AndHandlingNotePermissionsRoute(t *testing.T) {
 	for _, tc := range []struct{ name, text string }{
 		{name: "inbox turn 1 processing prompt", text: turn1Prompt}, {name: "inbox follow-up handling note", text: handlingPrompt}, {name: "inbox terminal closed note", text: closedPrompt}} {
 		t.Run(tc.name, func(t *testing.T) {
-			e, ix := unattendedPermissionEnv(t, OriginInbox)
+			e, ix := unattendedPermissionEnv(t, conversationhistory.OriginInbox)
 			seedHealthyBackgroundReviewer(t, e, "bg1")
 			e.f.setItems(proto.Item{ID: "inbox-input", Role: "user", Kind: proto.KindText, Text: tc.text})
 			done := e.raise(ix)
@@ -330,7 +329,7 @@ func TestUnattendedInboxTurn1AndHandlingNotePermissionsRoute(t *testing.T) {
 		})
 	}
 	t.Run("spoofed pasted inbox message-source stays owner turn", func(t *testing.T) {
-		e, ix := unattendedPermissionEnv(t, OriginInbox)
+		e, ix := unattendedPermissionEnv(t, conversationhistory.OriginInbox)
 		e.f.setItems(proto.Item{ID: "spoof", Role: "user", Kind: proto.KindText, Text: prompts.ProtectUserMessage(turn1Prompt)})
 		done := e.raise(ix)
 		waitFor(t, "card shown on apps", func() bool { _, ok := e.shown(ix.ID); return ok })
@@ -343,7 +342,7 @@ func TestUnattendedInboxTurn1AndHandlingNotePermissionsRoute(t *testing.T) {
 	})
 }
 func TestCardAttributionKeepsNextSameTurnPermissionRoutable(t *testing.T) {
-	e, ix := unattendedPermissionEnv(t, OriginInbox)
+	e, ix := unattendedPermissionEnv(t, conversationhistory.OriginInbox)
 	seedHealthyBackgroundReviewer(t, e, "bg1")
 	e.f.setItems(proto.Item{ID: "inbox-input", Role: "user", Kind: proto.KindText, Text: prompts.MessageSourceText("Handle the inbox item", &proto.MessageSource{Kind: proto.SourceNotice, Title: "Inbox"})})
 	reviewer := "bg1"
@@ -391,7 +390,7 @@ func TestUnattendedPermissionBypassesStaleEmptyHistoryCache(t *testing.T) {
 	e.sessions("server", convs...)
 	e.f.setSessions("server", convs...)
 	mustDo(t, st.PutConversationPage(ctx, db.ConversationPage{MachineID: "server", SessionID: agySid, History: "agy:stale:1", Revision: 1, FromSeq: 0, ThroughSeq: 0, Tail: true, Items: nil}))
-	e.s.originSet(ctx, "server", agySid, OriginTask, "task_agy", "")
+	e.s.originSet(ctx, "server", agySid, conversationhistory.OriginTask, "task_agy", "")
 	e.f.setItems(proto.Item{ID: "1@live", Seq: 1, Role: "user", Kind: proto.KindText, Text: prompts.MessageSourceText("Inspect service health", &proto.MessageSource{Kind: proto.SourcePatrol})})
 	cached, ok := e.s.lastTurnItems(ctx, "server", agySid)
 	failIf(t, !ok || len(cached) != 0, "expected stale rev=1 cache to return empty items, got ok=%v len=%d", ok, len(cached))
@@ -414,12 +413,13 @@ func TestUnattendedPermissionBypassesStaleEmptyHistoryCache(t *testing.T) {
 	failIf(t, err != nil || !emptyRes.Dismiss || emptyRes.Reason != "internal_turn_unavailable" || emptyRes.Allow != nil, "genuinely empty live turn did not fail closed: %+v err=%v", emptyRes, err)
 }
 func TestInboxGoneReviewerFallsBackToMain(t *testing.T) {
-	e, ix := unattendedPermissionEnv(t, OriginInbox)
+	e, ix := unattendedPermissionEnv(t, conversationhistory.OriginInbox)
 	seedHealthyBackgroundReviewer(t, e, "bg1")
 	done := e.raise(ix)
 	e.noticeWith("bg1", "interaction_id="+ix.ID)
 	msg := boundGoneCardMsg(t, e, ix.ID)
-	failIf(t, !e.s.fallbackGoneCardReviewer(context.Background(), "server", "bg1", msg), "gone bg1 reviewer did not fall back to Main")
+	out := fallbackGone(e, "bg1", msg)
+	failIf(t, !out.committed || out.dst != "conv1" || out.machine != "server", "gone bg1 reviewer did not fall back to Main: %+v", out)
 	failIf(t, goneRouteAt(e, ix.ID) != "conv1", "route target after fallback = %q, want conv1", goneRouteAt(e, ix.ID))
 	failIf(t, !slices.ContainsFunc(queuedRelays(e.s, "conv1"), func(m relayMsg) bool { return m.Card == ix.ID }), "fallback did not durable-queue the card relay to Main")
 	mustJSONAnswer(t, e.s, "conv1", cardAnswerMap(ix, true))
@@ -428,31 +428,48 @@ func TestInboxGoneReviewerFallsBackToMain(t *testing.T) {
 }
 func boundGoneCardMsg(t *testing.T, e *routeEnv, cardID string) relayMsg {
 	t.Helper()
-	e.s.fleet.mu.Lock()
-	p := e.s.fleet.interactions[cardID]
-	var at, created time.Time
-	cardRouted := false
-	if p != nil && p.route != nil {
-		at = p.route.RoutedAt()
-		created = p.ix.CreatedAt
-		cardRouted = p.route.Held().Equal(at) // supervisory routes bind on held
+	v, _ := e.s.fleet.cards.View(cardID)
+	if !v.Routed() {
+		return relayMsg{Card: cardID}
 	}
-	e.s.fleet.mu.Unlock()
-	return relayMsg{Card: cardID, At: at, CardCreatedAt: created, CardRouted: cardRouted}
+	held, _ := cardbooktest.RungHeld(t, &e.s.fleet.cards, cardID) // the reviewer is the card's first rung: it was routed when it was held
+	return relayMsg{Card: cardID, At: held, CardCreatedAt: v.Ix().CreatedAt, CardRouted: true}
+}
+
+// fallbackGone is the fallback of a relay whose reviewer goneID was not found on the server.
+func fallbackGone(e *routeEnv, goneID string, msg relayMsg) goneFallbackOutcome {
+	return e.s.fallbackGoneCardReviewerCurrentOutcome(context.Background(), "server", goneID, msg)
 }
 func TestInboxGoneReviewerFallbackGuards(t *testing.T) {
-	e, ix := unattendedPermissionEnv(t, OriginInbox)
+	e, ix := unattendedPermissionEnv(t, conversationhistory.OriginInbox)
 	seedHealthyBackgroundReviewer(t, e, "bg1")
 	e.raise(ix)
 	bound := boundGoneCardMsg(t, e, ix.ID)
-	failIf(t, e.s.fallbackGoneCardReviewer(context.Background(), "server", "other", bound), "fallback accepted a relay for a different reviewer")
-	failIf(t, e.s.fallbackGoneCardReviewer(context.Background(), "server", "bg1", relayMsg{Card: "missing", At: bound.At}), "fallback accepted a missing card")
+	unmoved := func(what string) {
+		t.Helper()
+		failIf(t, goneRouteAt(e, ix.ID) != "bg1", "%s moved the card to %q", what, goneRouteAt(e, ix.ID))
+		failIf(t, len(queuedRelays(e.s, "conv1")) != 0, "%s queued a relay to Main: %+v", what, queuedRelays(e.s, "conv1"))
+	}
+	// The relay of a reviewer the card does not wait with follows the card, and moves it nowhere.
+	out := fallbackGone(e, "other", bound)
+	failIf(t, !out.committed || out.dst != "bg1", "a relay for a different reviewer: %+v, want it with the card's own", out)
+	unmoved("a relay for a different reviewer")
+	out = fallbackGone(e, "bg1", relayMsg{Card: "missing", At: bound.At})
+	failIf(t, out != goneFallbackOutcome{terminal: true}, "a missing card's relay: %+v, want it retired", out)
+	unmoved("a missing card's relay")
 	stale := bound
 	stale.At = bound.At.Add(-time.Hour)
-	failIf(t, e.s.fallbackGoneCardReviewer(context.Background(), "server", "bg1", stale), "fallback accepted a stale relay occurrence")
+	out = fallbackGone(e, "bg1", stale)
+	failIf(t, out != goneFallbackOutcome{}, "fallback accepted a stale relay occurrence: %+v", out)
+	unmoved("a stale relay")
+	newer := bound
+	newer.CardCreatedAt = bound.CardCreatedAt.Add(-time.Second) // left from an earlier card under the ID
+	out = fallbackGone(e, "bg1", newer)
+	failIf(t, out != goneFallbackOutcome{}, "fallback accepted an earlier card's relay: %+v", out)
+	unmoved("an earlier card's relay")
 }
 func TestInboxStandaloneLazilyStartsBackground(t *testing.T) {
-	e, ix := unattendedPermissionEnv(t, OriginInbox)
+	e, ix := unattendedPermissionEnv(t, conversationhistory.OriginInbox)
 	ctx := context.Background()
 	to, home := e.s.internalReviewer(ctx, ix)
 	failIf(t, to == "" || to == "conv1" || to == ix.SessionID || home != "server", "lazy internalReviewer = (%q,%q), want a fresh background reviewer", to, home)
@@ -489,7 +506,7 @@ func TestBackgroundStartFailureMergedAndCooled(t *testing.T) {
 	failIf(t, int(starts.Load()) != 1, "cooldown allowed another start: %d", starts.Load())
 }
 func TestDrainCardRelaySessionNotFoundRepointsToMain(t *testing.T) {
-	e, ix := unattendedPermissionEnv(t, OriginInbox)
+	e, ix := unattendedPermissionEnv(t, conversationhistory.OriginInbox)
 	seedHealthyBackgroundReviewer(t, e, "bg1")
 	done := e.raise(ix)
 	e.noticeWith("bg1", "interaction_id="+ix.ID)
@@ -511,9 +528,7 @@ func TestDrainCardRelaySessionNotFoundRepointsToMain(t *testing.T) {
 		return map[string]any{"session_id": p.SessionID}, nil
 	})
 	msg := goneCardHead(t, e, ix)
-	if _, err := e.s.queueRelayDurable("bg1", msg); err != nil {
-		t.Fatal(err)
-	}
+	requireSupervisionOK(t, supervisionEditError(e.s.queueRelayDurable("bg1", msg)))
 	e.s.drainRelays("server", []proto.Session{unattendedSess("bg1", proto.StatusIdle)})
 	waitFor(t, "route repointed to Main", func() bool { return goneRouteAt(e, ix.ID) == "conv1" })
 	waitFor(t, "Main relay durably queued", func() bool {
@@ -526,17 +541,10 @@ func TestDrainCardRelaySessionNotFoundRepointsToMain(t *testing.T) {
 	failIf(t, got.Allow == nil || !*got.Allow, "fallback card answer not delivered: %+v", got)
 }
 func seedGoneRoute(e *routeEnv, ix proto.Interaction, now time.Time) {
-	e.s.fleet.mu.Lock()
-	e.s.fleet.interactions[ix.ID] = &pending{ix: ix, route: cardroute.Internal("", "server", "bg1", now.Add(time.Hour), now)}
-	e.s.fleet.mu.Unlock()
+	pendCard(e.s, cardbooktest.Card{Ix: ix, Route: cardbooktest.ReviewedBy("", "server", "bg1", 0, now)})
 }
 func goneRouteAt(e *routeEnv, id string) string {
-	e.s.fleet.mu.Lock()
-	defer e.s.fleet.mu.Unlock()
-	if p := e.s.fleet.interactions[id]; p != nil && p.route != nil {
-		return p.route.At()
-	}
-	return ""
+	return cardbooktest.RungOf(&e.s.fleet.cards, id)
 }
 func replacingCount(s *Service, id string) int {
 	s.relays.mu.Lock()
@@ -564,7 +572,7 @@ func installGate(t *testing.T, hook *func()) *routeGate {
 }
 func goneMigrationEnv(t *testing.T) (*routeEnv, proto.Interaction, relayMsg, time.Time) {
 	t.Helper()
-	e, ix := unattendedPermissionEnv(t, OriginInbox)
+	e, ix := unattendedPermissionEnv(t, conversationhistory.OriginInbox)
 	seedHealthyBackgroundReviewer(t, e, "bg1")
 	now := time.Now().UTC()
 	seedGoneRoute(e, ix, now)
@@ -576,9 +584,7 @@ func setBg1Draining(t testing.TB, e *routeEnv, head relayMsg, extra ...relayMsg)
 	b := &e.s.relays
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if !e.s.relayLocked(context.Background()) {
-		t.Fatal("relay book did not load")
-	}
+	failSupervisionIf(t, !e.s.relayLocked(context.Background()), "relay book did not load")
 	b.st.Queue["bg1"] = append([]relayMsg{head}, extra...)
 	markSending(b, "bg1")
 	t.Cleanup(func() { b.mu.Lock(); defer b.mu.Unlock(); b.sending.Release("bg1") })
@@ -606,11 +612,11 @@ func TestBackgroundLostGoneRouteCoordination(t *testing.T) {
 	mainIx := askPermission("ix_main_origin_bg", "conv1")
 	mainIx.MachineID, mainIx.CreatedAt = "server", now
 	seedGoneRoute(mainEnv, mainIx, now)
-	moved := mainEnv.s.syncGoneBackgroundCardRoutes("bg1", "conv1")
+	moved := mainEnv.s.syncGoneBackgroundCardRoutes("bg1", "conv1", cardbook.Stay{})
 	failIf(t, moved != 0 || goneRouteAt(mainEnv, mainIx.ID) != "bg1", "main-origin route moved: moved=%d at=%q", moved, goneRouteAt(mainEnv, mainIx.ID))
 	for _, drain := range []bool{false, true} {
 		t.Run(map[bool]string{false: "idle sync first", true: "draining head deferred"}[drain], func(t *testing.T) {
-			e, ix := unattendedPermissionEnv(t, OriginInbox)
+			e, ix := unattendedPermissionEnv(t, conversationhistory.OriginInbox)
 			seedHealthyBackgroundReviewer(t, e, "bg1")
 			seedGoneRoute(e, ix, now)
 			e.listed("server", list...)
@@ -632,23 +638,21 @@ func TestBackgroundLostGoneRouteCoordination(t *testing.T) {
 			if drain {
 				q := queuedRelays(e.s, "bg1")
 				failIf(t, len(q) != 1 || q[0].Card != ix.ID, "draining head not deferred: %+v", q)
-				failIf(t, goneRouteAt(e, ix.ID) != "bg1" || !e.s.fallbackGoneCardReviewer(context.Background(), "server", "bg1", head), "deferred head not held then fallback-repointed: at=%q", goneRouteAt(e, ix.ID))
+				failIf(t, goneRouteAt(e, ix.ID) != "bg1" || !fallbackGone(e, "bg1", head).committed, "deferred head not held then fallback-repointed: at=%q", goneRouteAt(e, ix.ID))
 			}
 			failIf(t, goneRouteAt(e, ix.ID) != "conv1", "route=%q want conv1", goneRouteAt(e, ix.ID))
-			e.s.fleet.mu.Lock()
-			machine := e.s.fleet.interactions[ix.ID].route.MachineAt()
-			e.s.fleet.mu.Unlock()
+			_, machine := cardbooktest.RungHeld(t, &e.s.fleet.cards, ix.ID)
 			failIf(t, machine != "server", "machine=%q want server", machine)
 			failIf(t, !slices.ContainsFunc(queuedRelays(e.s, "conv1"), func(m relayMsg) bool { return m.Card == ix.ID }), "Main lacks the card replacement relay")
 			if !drain {
-				_, staleOK := e.s.pendingStandalonePermission("conv1", head, time.Now())
+				_, staleOK := e.s.fleet.cards.Woken(head.wake("conv1"), time.Now())
 				failIf(t, !staleOK, "migrated relay stale against synced route")
 			}
 		})
 	}
 }
 func TestCardRouteDecisionSessionErrorUnknown(t *testing.T) {
-	e, ix := unattendedPermissionEnv(t, OriginInbox)
+	e, ix := unattendedPermissionEnv(t, conversationhistory.OriginInbox)
 	e.d.setSessions("server", nil)
 	e.d.mu.Lock()
 	e.d.machines["server"].call = func(method string, _ json.RawMessage) (any, error) {
@@ -663,25 +667,46 @@ func TestCardRouteDecisionSessionErrorUnknown(t *testing.T) {
 	to, _ := e.s.internalReviewerFor(context.Background(), ix, d)
 	failIf(t, to != "conv1", "reviewer=%q want conv1", to)
 }
+
+// The card's move and its replacement relay are one commit: the relay lock is taken before the cards' lock and held over
+// both, so a concurrent drain of Main sees neither, or both.
 func TestFallbackHidesReplacementUntilRouteSwitch(t *testing.T) {
-	e, ix := unattendedPermissionEnv(t, OriginInbox)
+	e, ix := unattendedPermissionEnv(t, conversationhistory.OriginInbox)
 	seedHealthyBackgroundReviewer(t, e, "bg1")
 	seedGoneRoute(e, ix, time.Now().UTC())
 	head := goneCardHead(t, e, ix)
-	gate := installGate(t, &goneFallbackAfterEnqueue)
-	done := make(chan bool, 1)
-	go func() { done <- e.s.fallbackGoneCardReviewer(context.Background(), "server", "bg1", head) }()
+	gate := installGate(t, &goneCurrentDecisionHook)
+	done, drained := make(chan goneFallbackOutcome, 1), make(chan struct{})
+	go func() { done <- fallbackGone(e, "bg1", head) }()
 	<-gate.entered
-	failIf(t, replacingCount(e.s, "conv1") <= 0, "Main drain reservation not held across enqueue->switch")
-	e.s.drainRelays("server", []proto.Session{unattendedSess("conv1", proto.StatusIdle)})
-	failIf(t, !slices.ContainsFunc(queuedRelays(e.s, "conv1"), func(m relayMsg) bool { return m.Card == ix.ID }), "concurrent Main drain consumed the replacement before route switch")
-	failIf(t, goneRouteAt(e, ix.ID) != "bg1", "route switched early to %q", goneRouteAt(e, ix.ID))
-	gate.open()
-	failIf(t, !<-done, "fallback did not complete after barrier release")
+	looked := false
+	e.s.fleet.cards.Untold("", func(proto.Interaction) bool { // the cards' lock is held while this runs
+		looked = true
+		gate.open()
+		waitFor(t, "the fallback to reach the cards", func() bool {
+			return slices.ContainsFunc(goroutineStacks(), func(st string) bool { return strings.Contains(st, "cardbook.(*Book).TakeOver(") })
+		})
+		if e.s.relays.mu.TryLock() {
+			e.s.relays.mu.Unlock()
+			t.Fatal("the fallback waits for the cards without the relay lock: a drain could come in between")
+		}
+		go func() {
+			e.s.drainRelays("server", []proto.Session{unattendedSess("conv1", proto.StatusIdle)})
+			close(drained)
+		}()
+		return false
+	}, nil)
+	failIf(t, !looked, "the card was not pending")
+	out := <-done
+	failIf(t, !out.committed || out.dst != "conv1", "fallback did not complete after the cards' lock was free: %+v", out)
 	failIf(t, goneRouteAt(e, ix.ID) != "conv1", "final route=%q want conv1", goneRouteAt(e, ix.ID))
+	waitSignal(t, drained, "the concurrent Main drain")
+	waitFor(t, "the replacement with Main, queued or delivered", func() bool {
+		return queueHasCard(e.s, "conv1", ix.ID) || slices.ContainsFunc(e.f.noticesTo("conv1"), func(n string) bool { return strings.Contains(n, ix.ID) })
+	})
 }
 func TestBackgroundLostReservesSourceDrainAcrossSync(t *testing.T) {
-	e, ix := unattendedPermissionEnv(t, OriginInbox)
+	e, ix := unattendedPermissionEnv(t, conversationhistory.OriginInbox)
 	seedHealthyBackgroundReviewer(t, e, "bg1")
 	seedGoneRoute(e, ix, time.Now().UTC())
 	head := goneCardHead(t, e, ix)
@@ -761,11 +786,7 @@ func TestDrainHeldRelaysKeepsReservedCardRelay(t *testing.T) {
 		gate := installGate(t, &goneSyncRoutesHook)
 		done := runBgLost(e)
 		<-gate.entered
-		e.s.fleet.mu.Lock() // mimic sync repointing to Main while the relay is still in bg1
-		if p := e.s.fleet.interactions[ix.ID]; p != nil && p.route != nil {
-			p.route.MoveRung("conv1", "server")
-		}
-		e.s.fleet.mu.Unlock()
+		failIf(t, !cardbooktest.Move(&e.s.fleet.cards, ix.ID, "conv1", "server"), "the card did not wait with bg1") // mimic sync repointing to Main while the relay is still in bg1
 		e.s.drainHeldRelays(context.Background(), now)
 		failIf(t, !queueHasCard(e.s, "bg1", ix.ID), "reserved source relay pruned")
 		gate.open()
@@ -773,15 +794,32 @@ func TestDrainHeldRelaysKeepsReservedCardRelay(t *testing.T) {
 	})
 	t.Run("main_fallback", func(t *testing.T) {
 		e, ix, head, _ := goneMigrationEnv(t)
-		gate := installGate(t, &goneFallbackAfterEnqueue)
-		done := make(chan bool, 1)
-		go func() { done <- e.s.fallbackGoneCardReviewer(context.Background(), "server", "bg1", head) }()
-		<-gate.entered
-		e.s.drainHeldRelays(context.Background(), time.Now())
-		failIf(t, !queueHasCard(e.s, "conv1", ix.ID), "reserved Main replacement relay pruned")
-		gate.open()
-		failIf(t, !<-done, "fallback did not complete after release")
+		swept, reserved, at := make(chan struct{}), 0, ""
+		st := &relaySaveHookStore{Store: e.s.store(), onSave: func() { // under the relay lock, by the fallback itself
+			reserved, at = e.s.relays.drainHolds["conv1"], goneRouteAt(e, ix.ID)
+			go func() { e.s.drainHeldRelays(context.Background(), time.Now()); close(swept) }()
+		}}
+		e.s.setStore(func() Store { return st })
+		out := fallbackGone(e, "bg1", head)
+		failIf(t, !out.committed, "fallback did not complete: %+v", out)
+		failIf(t, reserved <= 0 || at != "conv1", "as the replacement was saved: Main reserved %d times, card at %q; want reserved, and moved with it", reserved, at)
+		waitSignal(t, swept, "the sweep that came meanwhile")
+		failIf(t, !queueHasCard(e.s, "conv1", ix.ID), "Main replacement relay pruned")
 	})
+}
+
+// relaySaveHookStore runs onSave at the first save of the relay queues, before it goes in.
+type relaySaveHookStore struct {
+	Store
+	once   sync.Once
+	onSave func()
+}
+
+func (s *relaySaveHookStore) PutSetting(ctx context.Context, key string, v any) error {
+	if key == relayKey {
+		s.once.Do(s.onSave)
+	}
+	return s.Store.PutSetting(ctx, key, v)
 }
 func TestBackgroundLostRetryableRequeueMovesRouteWithHead(t *testing.T) {
 	e, ix, head, _ := goneMigrationEnv(t)
@@ -806,11 +844,10 @@ func TestBackgroundLostSameCardIDDifferentOccurrence(t *testing.T) {
 	done := runBgLost(e)
 	<-gate.entered
 	newAt := now.Add(time.Minute) // a same-ID newer occurrence takes route and head while sync is blocked
-	e.s.fleet.mu.Lock()
-	p := e.s.fleet.interactions[ix.ID]
-	p.ix.CreatedAt = ix.CreatedAt.Add(time.Hour)
-	p.route = cardroute.Internal("", "server", "bg1", newAt.Add(time.Hour), newAt)
-	e.s.fleet.mu.Unlock()
+	newer := ix
+	newer.CreatedAt = ix.CreatedAt.Add(time.Hour)
+	e.s.fleet.cards.TakeID(ix.ID)
+	seedGoneRoute(e, newer, newAt)
 	newHead := head
 	newHead.At, newHead.CardRouted, newHead.CardCreatedAt = newAt, true, ix.CreatedAt.Add(time.Hour)
 	e.s.relays.mu.Lock()
@@ -820,27 +857,20 @@ func TestBackgroundLostSameCardIDDifferentOccurrence(t *testing.T) {
 	<-done
 	failIf(t, goneRouteAt(e, ix.ID) != "conv1", "different-occurrence route not repointed: at=%q", goneRouteAt(e, ix.ID))
 	failIf(t, !queueHasCard(e.s, "conv1", ix.ID, newAt), "new occurrence head did not migrate: %+v", queuedRelays(e.s, "conv1"))
-	_, boundOK := e.s.pendingStandalonePermission("conv1", newHead, time.Now())
+	_, boundOK := e.s.fleet.cards.Woken(newHead.wake("conv1"), time.Now())
 	failIf(t, !boundOK, "migrated different-occurrence relay does not bind the repointed route")
 }
 func TestFallbackRecheckUsesFreshExpiry(t *testing.T) {
-	e, ix := unattendedPermissionEnv(t, OriginInbox)
+	e, ix := unattendedPermissionEnv(t, conversationhistory.OriginInbox)
 	seedHealthyBackgroundReviewer(t, e, "bg1")
-	base := time.Now().UTC()
-	ix.ExpiresAt = base.Add(time.Minute)
-	seedGoneRoute(e, ix, base)
+	ix.ExpiresAt = time.Now().UTC().Add(100 * time.Millisecond)
+	seedGoneRoute(e, ix, time.Now().UTC())
 	head := goneCardHead(t, e, ix)
-	calls := 0
-	oldClock := goneReviewerNow
-	goneReviewerNow = func() time.Time {
-		calls++
-		if calls >= 2 {
-			return base.Add(2 * time.Minute) // expired by the post-enqueue recheck
-		}
-		return base
-	}
-	t.Cleanup(func() { goneReviewerNow = oldClock })
-	failIf(t, e.s.fallbackGoneCardReviewer(context.Background(), "server", "bg1", head), "fallback allowed an expired card after enqueue")
+	old := goneCurrentDecisionHook
+	goneCurrentDecisionHook = func() { <-time.After(time.Until(ix.ExpiresAt) + time.Millisecond) } // it expires while its reviewer is resolved
+	t.Cleanup(func() { goneCurrentDecisionHook = old })
+	out := fallbackGone(e, "bg1", head)
+	failIf(t, out != goneFallbackOutcome{}, "fallback moved a card that expired meanwhile: %+v", out)
 	failIf(t, goneRouteAt(e, ix.ID) != "bg1", "route moved to %q despite expiry", goneRouteAt(e, ix.ID))
 	failIf(t, slices.ContainsFunc(queuedRelays(e.s, "conv1"), func(m relayMsg) bool { return m.Card == ix.ID }), "expired fallback left the replacement relay queued")
 }
@@ -874,9 +904,7 @@ func TestResolveBackgroundReviewerCancelKeepsFlight(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("cancelled caller did not return")
 	}
-	e.s.background.mu.Lock()
-	flightAlive := e.s.background.reviewer.StartingLocked()
-	e.s.background.mu.Unlock()
+	flightAlive := backgroundtest.Look(&e.s.background).StartFlightActive()
 	failIf(t, !flightAlive, "cancelling the waiter killed the shared start flight")
 	resB := make(chan reviewer, 1)
 	go func() {
@@ -935,7 +963,7 @@ func (s *toggleRelayStore) Setting(ctx context.Context, key string, out any) (bo
 	return s.Store.Setting(ctx, key, out)
 }
 func ownerAuthorityEnv(t *testing.T) (*routeEnv, proto.Interaction, <-chan proto.Resolution) {
-	e, ix := unattendedPermissionEnv(t, OriginInbox)
+	e, ix := unattendedPermissionEnv(t, conversationhistory.OriginInbox)
 	seedHealthyBackgroundReviewer(t, e, "bg1")
 	e.f.mu.Lock()
 	e.f.items[0].Source = nil
@@ -982,9 +1010,7 @@ func TestRelayReadFailureAbortsRouteMove(t *testing.T) {
 	e, ix, head, now := goneMigrationEnv(t)
 	st := &toggleRelayStore{Store: e.s.store()}
 	e.s.setStore(func() Store { return st })
-	if _, err := e.s.queueRelayDurable("bg1", head); err != nil {
-		t.Fatal(err)
-	}
+	requireSupervisionOK(t, supervisionEditError(e.s.queueRelayDurable("bg1", head)))
 	r := &e.s.relays
 	st.fail.Store(true)
 	r.mu.Lock()
@@ -999,12 +1025,12 @@ func TestRelayReadFailureAbortsRouteMove(t *testing.T) {
 	e.listed("server", unattendedSess("conv1", proto.StatusWorking), unattendedSess("bg1", proto.StatusWorking))
 	e.s.drainHeldRelays(context.Background(), now)
 	failIf(t, !queueHasCard(e.s, "bg1", ix.ID, head.At), "recovery pruned the valid bg1 card: %+v", queuedRelays(e.s, "bg1"))
-	if _, bound := e.s.pendingStandalonePermission("bg1", head, time.Now()); !bound {
+	if _, bound := e.s.fleet.cards.Woken(head.wake("bg1"), time.Now()); !bound {
 		t.Fatal("card no longer bound to bg1 after recovery")
 	}
 }
 func TestAnnouncementEnqueueFollowsLiveRung(t *testing.T) {
-	e, ix := unattendedPermissionEnv(t, OriginInbox)
+	e, ix := unattendedPermissionEnv(t, conversationhistory.OriginInbox)
 	seedHealthyBackgroundReviewer(t, e, "bg1")
 	gate := installGate(t, &goneAnnounceAfterRoute)
 	var done <-chan proto.Resolution
@@ -1023,7 +1049,7 @@ func TestAnnouncementEnqueueFollowsLiveRung(t *testing.T) {
 			msg = m
 		}
 	}
-	if _, bound := e.s.pendingStandalonePermission("conv1", msg, time.Now()); !bound {
+	if _, bound := e.s.fleet.cards.Woken(msg.wake("conv1"), time.Now()); !bound {
 		t.Fatal("relocated announcement does not bind conv1")
 	}
 	mustJSONAnswer(t, e.s, "conv1", cardAnswerMap(ix, true))
@@ -1046,12 +1072,32 @@ func TestMigrationFollowsChangedSupervisor(t *testing.T) {
 	failIf(t, goneRouteAt(e, ix.ID) != "lead1", "route=%q want lead1", goneRouteAt(e, ix.ID))
 	failIf(t, !queueHasCard(e.s, "lead1", ix.ID, head.At), "card relay not moved to lead1: %+v", queuedRelays(e.s, "lead1"))
 	failIf(t, len(queuedRelays(e.s, "bg1")) != 0, "bg1 still holds the card: %+v", queuedRelays(e.s, "bg1"))
-	if _, bound := e.s.pendingStandalonePermission("lead1", head, time.Now()); !bound {
+	if _, bound := e.s.fleet.cards.Woken(head.wake("lead1"), time.Now()); !bound {
 		t.Fatal("migrated card not bound to lead1")
 	}
 	mustJSONAnswer(t, e.s, "lead1", cardAnswerMap(ix, true))
 	if _, pending := e.s.pendingIx(ix.ID); pending {
 		t.Fatal("lead1 answer did not resolve the migrated card")
+	}
+}
+
+// The message's card is replaced under its ID while the message's new reviewer is worked out: the task goes with the
+// message, not to the newer card, which waits with that reviewer already.
+func TestMigrationKeepsItsTaskOffANewerCard(t *testing.T) {
+	e, ix, head, _ := quietMigrationEnv(t, true)
+	queueRelayTo(e, "bg1", head)
+	gate := installGate(t, &goneDestResolvedHook)
+	done := runBgLost(e)
+	<-gate.entered
+	e.s.fleet.cards.TakeID(ix.ID)
+	newer := ix
+	newer.CreatedAt = ix.CreatedAt.Add(time.Second)
+	seedRouteAtRung(e, newer, "lead1")
+	gate.open()
+	<-done
+	if _, _, ok := e.s.fleet.cards.HeldFor(ix.ID, "lead1", ""); !ok {
+		_, todos := e.s.fleet.cards.HeldFrom()
+		t.Fatalf("the newer card waits with %q for task %q, want lead1 and none", goneRouteAt(e, ix.ID), todos[ix.ID])
 	}
 }
 func linkLeadReviewer(e *routeEnv, ix proto.Interaction) {
@@ -1068,7 +1114,7 @@ func queueRelayTo(e *routeEnv, to string, msgs ...relayMsg) {
 // quietMigrationEnv builds a bound bg1 card whose final session list omits bg1, so no async Idle drain races the
 // non-draining migration (mirrors TestBackgroundLostGoneRouteCoordination's deterministic setup).
 func quietMigrationEnv(t *testing.T, link bool) (*routeEnv, proto.Interaction, relayMsg, time.Time) {
-	e, ix := unattendedPermissionEnv(t, OriginInbox)
+	e, ix := unattendedPermissionEnv(t, conversationhistory.OriginInbox)
 	seedHealthyBackgroundReviewer(t, e, "bg1")
 	now := time.Now().UTC()
 	seedGoneRoute(e, ix, now)
@@ -1080,9 +1126,7 @@ func quietMigrationEnv(t *testing.T, link bool) (*routeEnv, proto.Interaction, r
 }
 func seedRouteAtRung(e *routeEnv, ix proto.Interaction, rung string) {
 	now := time.Now().UTC()
-	e.s.fleet.mu.Lock()
-	e.s.fleet.interactions[ix.ID] = &pending{ix: ix, route: cardroute.Internal("", "server", rung, now.Add(time.Hour), now)}
-	e.s.fleet.mu.Unlock()
+	pendCard(e.s, cardbooktest.Card{Ix: ix, Route: cardbooktest.ReviewedBy("", "server", rung, 0, now)})
 }
 func transferForTest(t *testing.T, e *routeEnv, to string) {
 	t.Helper()
@@ -1137,11 +1181,7 @@ func (s *writeFailRelayStore) PutSetting(ctx context.Context, key string, v any)
 func TestSweepWindowMigratesLiveWake(t *testing.T) {
 	e, ix, head, now := quietMigrationEnv(t, false)
 	queueRelayTo(e, "bg1", head)
-	e.s.fleet.mu.Lock()
-	if p := e.s.fleet.interactions[ix.ID]; p != nil && p.route != nil {
-		p.route.MoveRung("conv1", "server") // reconcile moved the route but the unique wake is still on bg1
-	}
-	e.s.fleet.mu.Unlock()
+	failIf(t, !cardbooktest.Move(&e.s.fleet.cards, ix.ID, "conv1", "server"), "the card did not wait with bg1") // reconcile moved the route but the unique wake is still on bg1
 	e.s.drainHeldRelays(context.Background(), now)
 	failIf(t, !queueHasCard(e.s, "conv1", ix.ID), "sweep deleted the wake instead of migrating it: %+v", queuedRelays(e.s, "conv1"))
 	failIf(t, queueHasCard(e.s, "bg1", ix.ID), "wake left on stale bg1: %+v", queuedRelays(e.s, "bg1"))
@@ -1152,7 +1192,7 @@ func TestSweepWindowMigratesLiveWake(t *testing.T) {
 	failIf(t, !queueHasCard(e.s, "conv1", ix.ID), "atomic enqueue missing on live rung")
 }
 func TestReplacementMigratesOldReviewer(t *testing.T) {
-	e, ix := unattendedPermissionEnv(t, OriginInbox)
+	e, ix := unattendedPermissionEnv(t, conversationhistory.OriginInbox)
 	oldAt := time.Now().Add(-time.Hour)
 	setSettings(t, e.s, func(v *Settings) {
 		v.BackgroundSupervisor, v.BackgroundSupervisorMachineID, v.BackgroundSupervisorAt = "bgold", "server", &oldAt
@@ -1171,7 +1211,7 @@ func TestReplacementMigratesOldReviewer(t *testing.T) {
 	}
 }
 func TestRealSendSessionNotFoundFallback(t *testing.T) {
-	e, ix := unattendedPermissionEnv(t, OriginInbox)
+	e, ix := unattendedPermissionEnv(t, conversationhistory.OriginInbox)
 	seedHealthyBackgroundReviewer(t, e, "bg1")
 	done := e.raise(ix)
 	e.noticeWith("bg1", "interaction_id="+ix.ID)
@@ -1197,9 +1237,7 @@ func TestRealSendSessionNotFoundFallback(t *testing.T) {
 	})
 	web := e.s.webBase(context.Background())
 	msg := goneCardHead(t, e, ix)
-	if _, err := e.s.queueRelayDurable("bg1", msg); err != nil {
-		t.Fatal(err)
-	}
+	requireSupervisionOK(t, supervisionEditError(e.s.queueRelayDurable("bg1", msg)))
 	e.s.drainRelays("server", []proto.Session{unattendedSess("bg1", proto.StatusIdle)})
 	waitSignal(t, bgEntered, "bg1 send to pause in flight")
 	e.s.backgroundLost(context.Background(), "bg1", "conv1", web)
@@ -1224,12 +1262,7 @@ func ownGuardPerm(id, sess string) proto.Interaction {
 	return ix
 }
 func ownGuardSeedRoute(e *routeEnv, ix proto.Interaction, rung, todo string, at time.Time) {
-	e.s.fleet.mu.Lock()
-	if e.s.fleet.interactions == nil { // made by the first card or read, which may still be on its way
-		e.s.fleet.interactions = map[string]*pending{}
-	}
-	e.s.fleet.interactions[ix.ID] = &pending{ix: ix, route: cardroute.Internal(todo, "server", rung, at.Add(time.Hour), at)}
-	e.s.fleet.mu.Unlock()
+	pendCard(e.s, cardbooktest.Card{Ix: ix, Route: cardbooktest.ReviewedBy(todo, "server", rung, 0, at)})
 }
 func ownGuardHead(ix proto.Interaction, at time.Time) relayMsg {
 	return relayMsg{Card: ix.ID, Tool: cardAgentPermission, From: cardAgentPermission, At: at, CardCreatedAt: ix.CreatedAt}
@@ -1238,28 +1271,18 @@ func ownGuardHead(ix proto.Interaction, at time.Time) relayMsg {
 // Transfer membership, occurrence identity and reviewer-probe regressions.
 func TestOwnGuardTransferSkipsUnrelatedInboxCard(t *testing.T) {
 	e := newRouteEnv(t, nil, true)
-	if e.s.transferCardBelongsToTodo(e.todo.ID, "server", "conv1") {
-		t.Fatal("Origin must not prove standalone membership")
-	}
-	if !e.s.transferCardBelongsToTodo(e.todo.ID, "mac", "worker-1") || e.s.transferCardBelongsToTodo(e.todo.ID, "server", "worker-1") || e.s.transferCardBelongsToTodo(e.todo.ID, "", "worker-1") {
-		t.Fatal("linked-agent match must be strict machine, no empty wildcard")
-	}
+	failSupervisionIf(t, e.s.transferCardBelongsToTodo(e.todo.ID, "server", "conv1"), "Origin must not prove standalone membership")
+	failSupervisionIf(t, !e.s.transferCardBelongsToTodo(e.todo.ID, "mac", "worker-1") || e.s.transferCardBelongsToTodo(e.todo.ID, "server", "worker-1") || e.s.transferCardBelongsToTodo(e.todo.ID, "", "worker-1"), "linked-agent match must be strict machine, no empty wildcard")
 	other, err := e.s.createTodo(context.Background(), "x", "", "conv1", "")
-	if err != nil || e.s.superviseTodo(context.Background(), other.ID, "conv1", []string{"x"}, 30) != nil {
-		t.Fatal("setup")
-	}
+	failSupervisionIf(t, err != nil || e.s.superviseTodo(context.Background(), other.ID, "conv1", []string{"x"}, 30) != nil, "setup")
 	ix := ownGuardPerm("ix_transfer_origin_unrelated", "conv1")
 	now := time.Now().UTC()
 	ownGuardSeedRoute(e, ix, "bg1", "", now)
 	e.s.supervise.routingMu.Lock()
 	_, _, err = e.s.transferTaskLocked(context.Background(), other, "lead1", "")
 	e.s.supervise.routingMu.Unlock()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got := goneRouteAt(e, ix.ID); got != "bg1" {
-		t.Fatalf("same-origin task bound card to %q", got)
-	}
+	requireSupervisionOK(t, err)
+	requireSupervisionEqual(t, goneRouteAt(e, ix.ID), "bg1", "same-origin task bound card to %q")
 	args := map[string]any{"machine": ix.MachineID, "session_id": ix.SessionID, "interaction_id": ix.ID, "allow": false}
 	if _, err := runJSON(t, e.s, "lead1", "interaction_answer", args); err == nil {
 		t.Fatal("transferred task leader could answer the unrelated standalone card")
@@ -1276,9 +1299,7 @@ func TestOwnGuardIdentityAndGenerationGuards(t *testing.T) {
 	}
 	e2 := newRouteEnv(t, nil, true)
 	ix2 := ownGuardPerm("ix_machine_empty_route", "conv1")
-	e2.s.fleet.mu.Lock()
-	e2.s.fleet.interactions[ix2.ID] = &pending{ix: ix2, route: cardroute.Ask("", "", []string{""}, []string{"bg1"}, now)}
-	e2.s.fleet.mu.Unlock()
+	pendCard(e2.s, cardbooktest.Card{Ix: ix2, Route: cardbooktest.HeldBy("", "", []string{""}, []string{"bg1"}, now)})
 	if o := e2.s.fallbackGoneCardReviewerCurrentOutcome(context.Background(), "server", "bg1", ownGuardHead(ix2, now)); o.committed {
 		t.Fatal("server matched empty route machine")
 	}
@@ -1286,7 +1307,7 @@ func TestOwnGuardIdentityAndGenerationGuards(t *testing.T) {
 	ix3 := ownGuardPerm("ix_gen_stale_terminal", "conv1")
 	ownGuardSeedRoute(e3, ix3, "bg1", "", now)
 	old := goneCurrentDecisionHook
-	goneCurrentDecisionHook = func() { e3.s.bumpCardOwnershipGen() }
+	goneCurrentDecisionHook = func() { e3.s.fleet.cards.ChangeOwnership() }
 	t.Cleanup(func() { goneCurrentDecisionHook = old })
 	if o := e3.s.fallbackGoneCardReviewerCurrentOutcome(context.Background(), "server", "bg1", ownGuardHead(ix3, now)); o.terminal || o.committed || !o.retryable {
 		t.Fatalf("gen mismatch must retry not close/commit %+v", o)
@@ -1296,15 +1317,9 @@ func TestOwnGuardIdentityAndGenerationGuards(t *testing.T) {
 	t1 := time.Now().UTC()
 	ownGuardSeedRoute(e4, ix4, "bg1", "", t1)
 	mk := func(ca time.Time) relayMsg { return relayMsg{Card: ix4.ID, At: t1, CardCreatedAt: ca} }
-	if _, ok := e4.s.goneBlockedOccurrenceCreatedAt("bg1", mk(ix4.CreatedAt)); !ok {
-		t.Fatal("matching identity should bind")
-	}
-	if _, ok := e4.s.goneBlockedOccurrenceCreatedAt("bg1", mk(time.Time{})); ok {
-		t.Fatal("zero identity must fail closed")
-	}
-	if _, ok := e4.s.goneBlockedOccurrenceCreatedAt("bg1", mk(t1.Add(time.Second))); ok {
-		t.Fatal("newer CreatedAt must not bind")
-	}
+	failSupervisionIf(t, !e4.s.fleet.cards.StaysWith("bg1", mk(ix4.CreatedAt).stay()), "matching identity should bind")
+	failSupervisionIf(t, e4.s.fleet.cards.StaysWith("bg1", mk(time.Time{}).stay()), "zero identity must fail closed")
+	failSupervisionIf(t, e4.s.fleet.cards.StaysWith("bg1", mk(t1.Add(time.Second)).stay()), "newer CreatedAt must not bind")
 }
 
 func TestOwnGuardPendingMergeAndProbeCancel(t *testing.T) {
@@ -1313,9 +1328,7 @@ func TestOwnGuardPendingMergeAndProbeCancel(t *testing.T) {
 	p := map[string]superviseSignal{}
 	mergePendingSignalNewer(p, newer)
 	mergePendingSignalNewer(p, old)
-	if !p[newer.id()].At.Equal(newer.At) {
-		t.Fatal("older signal overwrote newer pending")
-	}
+	failSupervisionIf(t, !p[newer.id()].At.Equal(newer.At), "older signal overwrote newer pending")
 	e := newRouteEnv(t, nil, true)
 	setSettings(t, e.s, func(v *Settings) { v.BackgroundSupervisor, v.BackgroundSupervisorMachineID = "bg1", "server" })
 	entered, release := make(chan struct{}, 1), make(chan struct{})
@@ -1326,17 +1339,12 @@ func TestOwnGuardPendingMergeAndProbeCancel(t *testing.T) {
 	done := make(chan bool, 1)
 	go func() { _, _, ok := e.s.resolveBackgroundReviewer(ctx, "conv1"); done <- ok }()
 	<-entered
-	if !e.s.background.mu.TryLock() {
-		t.Fatal("health probe held background.mu")
-	}
-	e.s.background.mu.Unlock()
+	failSupervisionIf(t, !backgroundtest.Look(&e.s.background).TryBookLock(), "health probe held background.mu")
 	cancel()
 	close(release)
 	select {
 	case ok := <-done:
-		if ok {
-			t.Fatal("cancelled caller resolved reviewer")
-		}
+		failSupervisionIf(t, ok, "cancelled caller resolved reviewer")
 	case <-time.After(10 * time.Second):
 		t.Fatal("cancelled resolver did not return")
 	}
@@ -1353,12 +1361,11 @@ func (w *ownGuardSwapStore) PutSetting(ctx context.Context, key string, v any) e
 	if key == relayKey && !w.swapped.Load() {
 		w.swapped.Store(true)
 		now := time.Now().UTC()
-		w.s.fleet.mu.Lock()
-		old := w.s.fleet.interactions[w.id]
-		nx := old.ix
+		old, _ := w.s.fleet.cards.View(w.id)
+		nx := old.Ix()
 		nx.CreatedAt = now.Add(3 * time.Second)
-		w.s.fleet.interactions[w.id] = &pending{ix: nx, route: cardroute.Internal("", "server", "conv1", now.Add(time.Hour), now)}
-		w.s.fleet.mu.Unlock()
+		w.s.fleet.cards.TakeID(w.id)
+		pendCard(w.s, cardbooktest.Card{Ix: nx, Route: cardbooktest.ReviewedBy("", "server", "conv1", 0, now)})
 		return errors.New("relay write down")
 	}
 	return w.Store.PutSetting(ctx, key, v)
@@ -1372,17 +1379,10 @@ func TestOwnGuardRollbackKeepsNewInstance(t *testing.T) {
 	now := time.Now().UTC()
 	ownGuardSeedRoute(e, ix, "bg1", e.todo.ID, now)
 	o := e.s.fallbackGoneCardReviewerCurrentOutcome(context.Background(), "server", "bg1", ownGuardHead(ix, now))
-	if o.committed || !o.retryable {
-		t.Fatalf("want retryable non-commit, got %+v", o)
-	}
-	if got := goneRouteAt(e, ix.ID); got != "conv1" {
-		t.Fatalf("rollback clobbered new instance route %q, want conv1", got)
-	}
-	e.s.fleet.mu.Lock()
-	todo := e.s.fleet.interactions[ix.ID].route.Todo()
-	e.s.fleet.mu.Unlock()
-	if todo != "" {
-		t.Fatalf("new instance inherited stale todo %q", todo)
+	failSupervisionIf(t, o.committed || !o.retryable, "want retryable non-commit, got %+v", o)
+	requireSupervisionEqual(t, goneRouteAt(e, ix.ID), "conv1", "rollback clobbered new instance route %q, want conv1")
+	if v, _ := e.s.fleet.cards.View(ix.ID); v.RouteTodo() != "" || !v.Ix().CreatedAt.After(ix.CreatedAt) {
+		t.Fatalf("new instance inherited stale todo %q, or is not the newer card: %+v", v.RouteTodo(), v.Ix())
 	}
 }
 
@@ -1406,9 +1406,7 @@ func TestOwnGuardStrandedPendingOrdering(t *testing.T) {
 	e.s.relays.mu.Unlock()
 	st.fail.Store(true)
 	e.s.backgroundStranded(context.Background())
-	if got := len(queuedRelays(e.s, "bg1")); got != 1 {
-		t.Fatalf("old queue len=%d want 1 preserved after failed pending write", got)
-	}
+	requireSupervisionEqual(t, len(queuedRelays(e.s, "bg1")), 1, "old queue len=%d want 1 preserved after failed pending write")
 }
 
 func TestOwnGuardTerminalLegacyNeverClosesReplacement(t *testing.T) {
@@ -1418,9 +1416,6 @@ func TestOwnGuardTerminalLegacyNeverClosesReplacement(t *testing.T) {
 		cur := old
 		cur.CreatedAt = old.CreatedAt.Add(time.Hour)
 		ownGuardSeedRoute(e, cur, "bg1", "", at)
-		e.s.fleet.mu.Lock()
-		e.s.fleet.interactions[cur.ID].route.BecomeStandalone(time.Now().Add(time.Hour))
-		e.s.fleet.mu.Unlock()
 		head := ownGuardHead(old, at)
 		head.CardCreatedAt = time.Time{}
 		out := e.s.fallbackGoneCardReviewerCurrentOutcome(context.Background(), "server", "bg1", head)
@@ -1437,11 +1432,9 @@ func TestOwnGuardTransferRollbackKeepsAdvancedRung(t *testing.T) {
 	now := time.Now().UTC()
 	ownGuardSeedRoute(e, ix, "bg1", e.todo.ID, now)
 	st.beforeFailure = func() {
-		e.s.fleet.mu.Lock()
-		if p := e.s.fleet.interactions[ix.ID]; p != nil && p.route != nil {
-			p.route.MoveRung("next", "server")
+		if at := goneRouteAt(e, ix.ID); at != "lead1" || !cardbooktest.Move(&e.s.fleet.cards, ix.ID, "next", "server") {
+			t.Errorf("as the transfer was saved the card was at %q, want lead1", at)
 		}
-		e.s.fleet.mu.Unlock()
 	}
 	st.fail.Store(true)
 	e.s.supervise.routingMu.Lock()
@@ -1452,7 +1445,7 @@ func TestOwnGuardTransferRollbackKeepsAdvancedRung(t *testing.T) {
 }
 
 func TestUnattendedPermissionReviewerTurnError(t *testing.T) {
-	e, ix := unattendedPermissionEnv(t, OriginInbox)
+	e, ix := unattendedPermissionEnv(t, conversationhistory.OriginInbox)
 	seedHealthyBackgroundReviewer(t, e, "bg1")
 	done := e.raise(ix)
 	input := cardWakeInput(e.noticeWith("bg1", "interaction_id="+ix.ID))

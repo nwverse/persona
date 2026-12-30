@@ -7,7 +7,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
+	"github.com/nwverse/persona/server/internal/assistant/settings/savedtest"
 	"github.com/nwverse/persona/server/internal/assistant/supervisionrole"
 	"github.com/nwverse/persona/server/internal/prompts"
 )
@@ -21,7 +23,7 @@ func TestDirectLeaderProfile(t *testing.T) {
 		s, _ := notesEnv(t)
 		ctx := context.Background()
 		setSettings(t, s, func(v *Settings) {
-			v.Main, v.MachineID, v.OrchestrationPolicy = "conv1", "server", orchestrationAutonomous
+			v.Main, v.MachineID, v.Permissions = "conv1", "server", savedtest.Autonomous(v.Permissions)
 			if !direct {
 				standardUnderAutonomous(v)
 			}
@@ -84,14 +86,14 @@ func TestDirectLeaderProfileCoversOnlyOrdinaryLeaders(t *testing.T) {
 			sc.Mu.Unlock()
 		}, false},
 		{"inbox leader", func(_ *testing.T, s *Service, _ *Settings) {
-			s.originSet(context.Background(), "server", "conv_lead", OriginInbox, "item-1", "")
+			s.originSet(context.Background(), "server", "conv_lead", conversationhistory.OriginInbox, "item-1", "")
 		}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s, _ := notesEnv(t)
 			ctx := context.Background()
 			setSettings(t, s, func(v *Settings) {
-				v.Main, v.MachineID, v.OrchestrationPolicy = "conv1", "server", orchestrationAutonomous
+				v.Main, v.MachineID, v.Permissions = "conv1", "server", savedtest.Autonomous(v.Permissions)
 				if tc.setup != nil {
 					tc.setup(t, s, v)
 				}
@@ -123,7 +125,7 @@ func TestDirectLeaderProfileCoversOnlyOrdinaryLeaders(t *testing.T) {
 	// The main conversation never carries the mark: it takes the direct launch as the main conversation (is_main).
 	s, _ := notesEnv(t)
 	setSettings(t, s, func(v *Settings) {
-		v.Main, v.MachineID, v.OrchestrationPolicy = "conv1", "server", orchestrationAutonomous
+		v.Main, v.MachineID, v.Permissions = "conv1", "server", savedtest.Autonomous(v.Permissions)
 	})
 	p := map[string]any{"direct_leader": true}
 	if err := s.putSupervisionInstructions(context.Background(), "server", "conv1", p); err != nil || p["direct_leader"] != nil {

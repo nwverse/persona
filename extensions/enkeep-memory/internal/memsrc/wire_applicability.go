@@ -23,6 +23,8 @@ import (
 	"github.com/nwverse/persona/sdk/go/wire"
 )
 
+const maxSelfCardWireCache = 2
+
 // HubSupportsWireApplicability reports whether the Hub advertised the
 // memory_applicability capability during initialize.
 func HubSupportsWireApplicability(caps []string) bool {
@@ -2118,7 +2120,7 @@ func (v *poolRoomView) getOrBuildSelfCardWireStateCtx(ctx context.Context, ck se
 				}
 			}
 			var next []selfCardWireCacheEntry
-			if len(cur) >= maxPoolCache {
+			if len(cur) >= maxSelfCardWireCache {
 				next = make([]selfCardWireCacheEntry, len(cur))
 				copy(next, cur[1:])
 				next[len(next)-1] = selfCardWireCacheEntry{key: ck, state: ws}
@@ -3194,6 +3196,33 @@ func applyWirePoolState(ent Entry, ws *wirePoolState, unifiedLine bool) (Entry, 
 	return applyWirePoolStateAt(ent, ws, -1, unifiedLine)
 }
 
+func applyRuleExecutorAllowlist(ent Entry) (Entry, bool) {
+	if len(ent.ruleExecutors) == 0 {
+		return ent, true
+	}
+	if ent.Who == nil || ent.Who.Mode != settle.WireModeLimited {
+		ent.Who = &settle.WireWho{Mode: settle.WireModeLimited, Executors: slices.Clone(ent.ruleExecutors)}
+		return ent, true
+	}
+	allowed := make(map[string]struct{}, len(ent.ruleExecutors))
+	for _, role := range ent.ruleExecutors {
+		allowed[role] = struct{}{}
+	}
+	executors := make([]string, 0, len(ent.Who.Executors))
+	for _, role := range ent.Who.Executors {
+		if _, ok := allowed[role]; ok {
+			executors = append(executors, role)
+		}
+	}
+	if len(executors) == 0 {
+		return Entry{}, false
+	}
+	who := cloneWireWho(*ent.Who)
+	who.Executors = executors
+	ent.Who = who
+	return ent, true
+}
+
 func applyWirePoolStateAt(ent Entry, ws *wirePoolState, baseIdx int, unifiedLine bool) (Entry, bool) {
 	if ws == nil {
 		return ent, true
@@ -3203,7 +3232,7 @@ func applyWirePoolStateAt(ent Entry, ws *wirePoolState, baseIdx int, unifiedLine
 		return Entry{}, false
 	}
 	if code == wireTripleNone || code == wireTriplePending {
-		return ent, true
+		return applyRuleExecutorAllowlist(ent)
 	}
 	if wa.where != nil {
 		ent.Where = cloneWireWhere(*wa.where)
@@ -3235,7 +3264,7 @@ func applyWirePoolStateAt(ent Entry, ws *wirePoolState, baseIdx int, unifiedLine
 			}
 		}
 	}
-	return ent, true
+	return applyRuleExecutorAllowlist(ent)
 }
 
 // inspectEntriesClaimsHealth checks persisted Entry.Claims on live backing

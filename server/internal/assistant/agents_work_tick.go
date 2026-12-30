@@ -140,8 +140,12 @@ func (s *Service) workGuard(v *workView, e db.SessionWork, ownCard bool) (proto.
 		return c, why
 	}
 	if !ownCard && e.Work.On == proto.WaitTransient {
-		if _, allow, _, _, why := s.inboxTransientGuard(v.ctx, v, e.MachineID, c, e.OwnerContinued); !allow {
+		inbox, allow, _, _, why := s.inboxTransientGuard(v.ctx, v, e.MachineID, c, e.OwnerContinued)
+		if !allow {
 			return c, why
+		}
+		if _, linked := s.openTodoOfAgent(e.MachineID, c.SessionID); !turnrecovery.OwnsTransientRetry(c, inbox, linked) {
+			return c, "unmanaged session"
 		}
 	}
 	return c, ""
@@ -557,7 +561,7 @@ func (s *Service) backfillWork(ctx context.Context, v *workView, now time.Time) 
 			transient := turnErrorTransient(c)
 			_, _, turn1Eligible := agentdelivery.WorkTurn1SessionEligible(c, s.isReviewer(d.ID, c.SessionID), s.meetingHooks().TurnNow(d.ID, c.SessionID))
 			mechanical := transient || turn1Eligible || s.protectedQuotaWait(ctx, d.ID, c) || s.invalidArgumentRecovers(ctx, c)
-			if c.HiddenByDirectory() || (c.Assistant && !mechanical) || (c.State != proto.StateUnread && c.State != proto.StateIdle) ||
+			if c.IsHidden() || (c.Assistant && !mechanical) || (c.State != proto.StateUnread && c.State != proto.StateIdle) ||
 				(c.Work != nil && !turnrecovery.PrematureDoneForLateTransient(c, c.Work, transient)) ||
 				now.Sub(c.UpdatedAt) > workBackfill || now.Sub(c.UpdatedAt) < settle || (!full && !mechanical) {
 				continue

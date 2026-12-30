@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // Track is the core's stable, headless space record. The extension never
@@ -24,11 +25,21 @@ type Track struct {
 	Icon              string   `json:"icon"`
 	Description       string   `json:"description"`
 	DefaultCategories []string `json:"default_categories"`
+	Template          string   `json:"template,omitempty"`
 	Archived          bool     `json:"archived"`
 	Builtin           bool     `json:"builtin"`
 	Revision          int64    `json:"revision"`
 	Config            struct {
-		Sidebar struct {
+		Domain            string   `json:"domain,omitempty"`
+		Projects          []string `json:"projects,omitempty"`
+		SpacePrivacy      bool     `json:"space_privacy,omitempty"`
+		Template          string   `json:"template,omitempty"`
+		UserInstructions  string   `json:"user_instructions,omitempty"`
+		Context           string   `json:"context,omitempty"`
+		DefaultCategories []string `json:"default_categories,omitempty"`
+		TagFocus          []string `json:"tag_focus,omitempty"`
+		Assembly          string   `json:"assembly,omitempty"`
+		Sidebar           struct {
 			Group string `json:"group"`
 			Icon  string `json:"icon"`
 		} `json:"sidebar"`
@@ -47,9 +58,11 @@ type Conversation struct {
 }
 
 type SpaceMD struct {
-	Content string `json:"content"`
-	Digest  string `json:"digest"`
-	State   string `json:"state"`
+	Revision    int64  `json:"revision,omitempty"`
+	Provisional bool   `json:"provisional,omitempty"`
+	Content     string `json:"content"`
+	Digest      string `json:"digest"`
+	State       string `json:"state"`
 }
 
 // TrackLaunchers is GET /api/v1/assistant/tracks/launchers's answer.
@@ -129,6 +142,12 @@ func spaceMDGone(err error) bool {
 	return errors.As(err, &he) && (he.Status == http.StatusNotFound || he.Status == http.StatusForbidden)
 }
 
+// spaceMDConflict reports a Hub 409 conflict on /tracks/{slug}/space-md (stale base digest/revision or provisional doc).
+func spaceMDConflict(err error) bool {
+	var he *HTTPError
+	return errors.As(err, &he) && he.Status == http.StatusConflict
+}
+
 // missingRoute reports whether err is a hub that does not have the route: the hub refuses an extension's call to a
 // route it does not know with 403 and no scope, and an older assistant manager behind a newer hub answers 404 or 405.
 func missingRoute(err error) bool {
@@ -150,6 +169,99 @@ type Client struct {
 	http        *http.Client
 }
 
+func validateHubBaseURL(raw string) (string, bool) {
+	trimmed := strings.TrimRight(strings.TrimSpace(raw), "/")
+	if trimmed == "" {
+		return "", false
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return "", false
+	}
+	return trimmed, true
+}
+
+func validateHubToken(raw string) (string, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", false
+	}
+	for _, r := range trimmed {
+		if r < 0x20 || r == 0x7f {
+			return "", false
+		}
+	}
+	return trimmed, true
+}
+
+// hasValidJSONSurrogates rejects lone UTF-16 surrogate escapes (\uD800-\uDFFF)
+// inside JSON string literals before encoding/json replaces them with U+FFFD.
+// Escaped backslashes (e.g. \\ud800) are skipped so literal text is preserved.
+func hasValidJSONSurrogates(raw []byte) bool {
+	inString := false
+	for i := 0; i < len(raw); i++ {
+		if !inString {
+			if raw[i] == '"' {
+				inString = true
+			}
+			continue
+		}
+		if raw[i] == '"' {
+			inString = false
+			continue
+		}
+		if raw[i] != '\\' {
+			continue
+		}
+		i++
+		if i >= len(raw) {
+			return false
+		}
+		if raw[i] != 'u' {
+			continue
+		}
+		if i+4 >= len(raw) {
+			return false
+		}
+		unit, err := strconv.ParseUint(string(raw[i+1:i+5]), 16, 16)
+		if err != nil {
+			return false
+		}
+		i += 4
+		if unit < 0xd800 || unit > 0xdfff {
+			continue
+		}
+		if unit >= 0xdc00 || i+6 >= len(raw) || raw[i+1] != '\\' || raw[i+2] != 'u' {
+			return false
+		}
+		low, err := strconv.ParseUint(string(raw[i+3:i+7]), 16, 16)
+		if err != nil || low < 0xdc00 || low > 0xdfff {
+			return false
+		}
+		i += 6
+	}
+	return !inString
+}
+
+func sanitizeHTTPErrorMessage(msg, token string) string {
+	if token != "" && strings.Contains(msg, token) {
+		msg = strings.ReplaceAll(msg, token, "[redacted]")
+	}
+	var b strings.Builder
+	b.Grow(len(msg))
+	for _, r := range msg {
+		switch {
+		case r == '\r' || r == '\n' || r == '\t':
+			b.WriteByte(' ')
+		case r < 0x20 || r == 0x7f:
+			continue
+		default:
+			b.WriteRune(r)
+		}
+	}
+	return clipRunes(strings.TrimSpace(b.String()), maxHTTPErrorMessageRunes)
+}
+
 func NewClient(base, token string) *Client {
 	httpClient := &http.Client{
 		Timeout: 30 * time.Second,
@@ -158,7 +270,15 @@ func NewClient(base, token string) *Client {
 		// the redirect response back so call returns it as a non-2xx error.
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
-	return &Client{base: strings.TrimRight(base, "/"), token: token, http: httpClient}
+	validBase, okBase := validateHubBaseURL(base)
+	validToken, okToken := validateHubToken(token)
+	if !okBase {
+		validBase = ""
+	}
+	if !okToken {
+		validToken = ""
+	}
+	return &Client{base: validBase, token: validToken, http: httpClient}
 }
 
 const (
@@ -189,7 +309,12 @@ func sanitizeTransportErr(err error) error {
 }
 
 func (c *Client) call(ctx context.Context, method, path string, in, out any) error {
-	if c == nil || c.base == "" || c.token == "" || c.http == nil {
+	if c == nil || c.http == nil {
+		return errors.New("空间对话：Hub 尚未提供访问凭据")
+	}
+	base, okBase := validateHubBaseURL(c.base)
+	token, okToken := validateHubToken(c.token)
+	if !okBase || !okToken {
 		return errors.New("空间对话：Hub 尚未提供访问凭据")
 	}
 	var body io.Reader
@@ -200,11 +325,11 @@ func (c *Client) call(ctx context.Context, method, path string, in, out any) err
 		}
 		body = bytes.NewReader(raw)
 	}
-	req, err := http.NewRequestWithContext(ctx, method, c.base+path, body)
+	req, err := http.NewRequestWithContext(ctx, method, base+path, body)
 	if err != nil {
 		return sanitizeTransportErr(err)
 	}
-	req.Header.Set("Authorization", "Bearer "+c.token)
+	req.Header.Set("Authorization", "Bearer "+token)
 	if in != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
@@ -233,12 +358,17 @@ func (c *Client) call(ctx context.Context, method, path string, in, out any) err
 			if msg == "" {
 				msg = e.Message
 			}
-			msg = clipRunes(strings.TrimSpace(msg), maxHTTPErrorMessageRunes)
+			msg = sanitizeHTTPErrorMessage(msg, token)
 		}
 		return &HTTPError{Status: resp.StatusCode, Message: msg, Scope: strings.TrimSpace(e.Scope)}
 	}
 	if out != nil && len(raw) > 0 {
-		return json.Unmarshal(raw, out)
+		if !utf8.Valid(raw) || !hasValidJSONSurrogates(raw) {
+			return errors.New("空间对话：Hub 返回了无效数据")
+		}
+		if err := json.Unmarshal(raw, out); err != nil {
+			return errors.New("空间对话：Hub 返回了无效数据")
+		}
 	}
 	return nil
 }
@@ -315,6 +445,9 @@ func (c *Client) SpaceConversations(ctx context.Context, slug string, limit int)
 	if dropped {
 		total = len(filtered)
 	}
+	if limit > 0 && len(filtered) > limit {
+		filtered = filtered[:limit]
+	}
 	return out.MachineID, total, filtered, nil
 }
 
@@ -339,8 +472,18 @@ func (c *Client) SpaceMD(ctx context.Context, slug string) (SpaceMD, error) {
 }
 
 func (c *Client) PutSpaceMD(ctx context.Context, slug, content, digest string) (SpaceMD, error) {
+	return c.PutSpaceMDWithRevision(ctx, slug, content, digest, 0)
+}
+
+// PutSpaceMDWithRevision writes SPACE.md with optimistic concurrency fencing. BaseRevision is sent only
+// when positive (a revision read from the same Hub), preserving wire compatibility with older Hubs.
+func (c *Client) PutSpaceMDWithRevision(ctx context.Context, slug, content, digest string, baseRevision int64) (SpaceMD, error) {
 	var out SpaceMD
-	err := c.call(ctx, http.MethodPut, "/api/v1/assistant/tracks/"+url.PathEscape(slug)+"/space-md", map[string]string{"content": content, "base_digest": digest}, &out)
+	body := map[string]any{"content": content, "base_digest": digest}
+	if baseRevision > 0 {
+		body["base_revision"] = baseRevision
+	}
+	err := c.call(ctx, http.MethodPut, "/api/v1/assistant/tracks/"+url.PathEscape(slug)+"/space-md", body, &out)
 	return out, err
 }
 

@@ -164,12 +164,8 @@ type AssistantHealthClaudeMD struct {
 	StateDir    string
 	// HealthDir is the health space's directory name in StateDir: "" is the built-in manager's "health", another's
 	// "health-<id>" (identity.HealthDirName).
-	HealthDir      string
-	Language       string
-	Water          bool // The owner's added intake items; false when the Health module is absent or unavailable.
-	Strength       bool
-	Protein        bool
-	ItemsAvailable bool // The module can add items, including when neither intake item is added yet.
+	HealthDir string
+	Language  string
 	// ViewsSkill renders the compact form for a node whose managed persona-views skill is ready: it points there
 	// instead of carrying the inline example (the main assistant's own pair is AssistantClaudeMD.FullViewGuide).
 	ViewsSkill bool
@@ -284,11 +280,12 @@ type SnapshotFollowing struct {
 // SnapshotPlan is a plan card in the main conversation still waiting for the user's "Start" (#4453): nothing of it has
 // started, and it shows nowhere else.
 type SnapshotPlan struct {
-	Supervisors []string  `json:"-"` // Used only for disclosure checks after a cached read.
-	ID          string    // the plan's id, for task_plan_withdraw (#6739)
-	At          time.Time // when it was put up, in the user's zone
-	Titles      []string  // its tasks' titles (at most three)
-	Tasks       int       // how many tasks it has
+	Supervisors  []string  `json:"-"` // Used only for disclosure checks after a cached read.
+	Conversation string    `json:"-"` // Originating conversation, used only for scope checks.
+	ID           string    // the plan's id, for task_plan_withdraw (#6739)
+	At           time.Time // when it was put up, in the user's zone
+	Titles       []string  // its tasks' titles (at most three)
+	Tasks        int       // how many tasks it has
 }
 
 // SnapshotAsked is an ask_user question that became a to-do (#1617): what was asked, the to-do, when it was asked (in the
@@ -588,6 +585,7 @@ type AssistantContext struct {
 	Autonomous        bool
 	Main              bool
 	Leader            bool // a direction lead supervises its planned tasks and explicitly assigned Agents
+	Ordinary          bool // non-main, non-leader conversation whose writable task_plan calls wait for Start
 	Owner             string
 	Snapshot          string
 	// Directions: for the main conversation, the current leaders used as direction labels;
@@ -827,6 +825,7 @@ func RenderPRFollowupNotice(n PRFollowupNotice) string { return render("assistan
 type RelayRefused struct {
 	Language                       string
 	Tool, ID, Title, Code, Excerpt string
+	Card                           bool // a card the reader raised, which was handed to conversation ID; Excerpt is the card's
 	Held                           bool // not refused for good: it waits there until what Code names is put right
 	Passing                        bool // and that is expected to pass by itself
 }
@@ -978,6 +977,8 @@ type SuperviseEntry struct {
 	Machine         string              // where its agent runs (a name)
 	Session         string              // its agent's session id (short)
 	AgentID         string              // full id for durable deduplication; not rendered
+	TurnMachine     string              // canonical identity for joining turn entries; not rendered
+	TurnWork        time.Time           // verified onset of the same agent's ended work; not rendered
 	Last            string              // what its agent said last
 	LastAt          time.Time           // when the session supplying Last or Closeout was last updated
 	LastFromTurn    bool                // Last or Closeout came from the full turn answer rather than the session preview
@@ -1480,7 +1481,8 @@ func RenderRouteAgent() string { return render("assistant/route_agent", nil) }
 // and the goal of the knowledge-base project it is filed under. Lang is the owner's language (i18n code; "" or
 // zh-Hans: Chinese).
 type DirectionNotes struct {
-	Lang, Name, Notes, ProjectName, ProjectGoal string
+	Lang, Name, Notes, ProjectName, ProjectGoal, ProjectSlug string
+	Lookup                                                   WorkerLookup
 }
 
 // Empty: nothing the owner wrote and no project goal, so nothing is added to the leader's policy.

@@ -13,6 +13,10 @@ checks consistent with its normal sessions when the node's SSH login shell has d
 The node passes the existing check prompt and a temporary workspace, removes that workspace afterward, and preserves
 runtime errors. Shell launchers, managed launchers and older runtimes keep their existing shell-based checks.
 
+When the devices manager's check context ends, it sends `rpc.cancel` for that request to the node. The node
+forwards cancellation to the runtime so it can stop the probe and clean up without waiting for its own
+deadline. A check can make a model request, so it still uses the ordinary device call route (#48971).
+
 - It reuses "Test availability" (`docs/integrations/launchers.md`): the node's `launchers.check` runs `claude -p … --max-turns 1` / `codex exec` once in an empty directory, with a 90-second timeout, spending a few tokens.
 - **The check leaves nothing behind** (#2959): it runs with `--no-session-persistence` (Codex: `--ephemeral`), and removes the empty projects directory Claude Code keeps for its temp directory even so; a CLI without the flag is retried without it. A check a hundred times a day used to leave that many transcripts, filling the 80 newest offline sessions the session list keeps and pushing the user's Agents out of it. The list also skips the check's transcripts on its own — its temp directory is gone, which is what tells them from the user's own work in a directory with a similar name (an older node's name included) — and only sessions it lists count toward the 80: one in a blocked directory or a wordless probe no longer takes a slot.
 - **Interactive-readiness pre-check for Claude** (#2018): before spending that request, the node reads `hasCompletedOnboarding` from Claude Code's global config (`.claude.json`, located by Claude Code's own rule, including a `CLAUDE_CONFIG_DIR` the login shell exports).
@@ -387,12 +391,21 @@ as automatic, while an explicitly configured cap remains a hard line. Machine pl
 resolved estimate as `free_slots` in `headroom`; the legacy ratio used by other placement previews is not published as
 `free_slots`. Dispatch capacity can use the same fleet headroom while dynamic slots are on.
 
-`spill` is `off` (the default) or `on_refusal`; `proactive` is reserved and rejected. Spill has no effect unless
-`dynamic_slots` is `on`. On refusal, the existing immediate alternative-placement path may move only work that is
-otherwise allowed to move: explicit `flexible` tasks and non-local tasks whose stored `machine_policy` is omitted.
-Explicit `fixed`, local-bound, Space, prepared and other pinned work never spills. On the spill-only path, a task that
-named a dedicated source computer is not moved to an ordinary computer; ordinary explicit-flexible rerouting keeps its
-existing rules. Dedicated target isolation, `require_hub`, OS/capability, launcher, runtime-pool and directory checks still run.
+`spill` is `off` (the default), `on_refusal` or `proactive`. Spill has no effect unless `dynamic_slots` is `on`.
+`on_refusal` keeps the existing behavior: the immediate alternative-placement path starts only after the named computer
+refuses the task. `proactive` also compares the named computer's dynamic free slots before that first claim and may move
+work when the best fully compatible alternative has at least two more free slots; it uses the same candidate ordering,
+workload budget, recent-start reservations and health facts as admission. If no sufficiently better alternative can be
+claimed, the original computer still gets its normal admission attempt, and refusal fallback remains available.
+
+Both spill modes move only work that is otherwise allowed to move: explicit `flexible` tasks and non-local tasks whose
+stored `machine_policy` is omitted. Explicit `fixed`, an explicitly named target normalized to fixed, local `existing`
+workspaces, in-pane/remedying sessions, Space, backend/container, prepared and already created/reused workspaces never
+spill. On either spill path, a task that named a dedicated source computer is not moved to an ordinary computer; ordinary
+explicit-flexible rerouting keeps its existing rules. Candidate-machine lists, `require_hub`, OS/capability and manifest
+constraints, dedicated target isolation, launcher presence and health, runtime pools, resource locks, scheduler verdicts
+and directory/repository checks still run before a proactive move. Read-only and other launch-constrained work must also
+resolve successfully on the alternative.
 
 The persistence detail matters for older plans: plans saved before the omitted-policy distinction was introduced have
 `machine_policy: "fixed"` and therefore stay on their named machine under `on_refusal`. New non-local plans may store
@@ -554,11 +567,31 @@ machine). Task and session IDs link the decision to the work, including starts w
 current decision for the card and receipt.
 
 A refused plan task waits in the admission queue (`server/internal/assistant/task_queue.go`). Its card shows the
-reason, and the hub retries after 90 seconds on the next sweep. The stored queue survives a hub restart. Each retry
-rechecks flexible alternatives through ordinary placement. After two consecutive memory, swap or load refusals for
-a pinned task with a healthy recommended computer, the task's supervisor receives one notice for that wait with the
-reason and recommendation. The queue keeps retrying. After 10 refusals or 30 minutes the start fails with the last
-reason. A refused `agent_start` tool call is answered immediately.
+reason, and the hub retries after 90 seconds on the next sweep; a line that passes pulls the retry forward early. The
+stored queue survives a hub restart, and every retry still runs the atomic admission gate. Each retry rechecks flexible
+alternatives through ordinary placement. After two consecutive memory, swap or load refusals for a pinned task with a
+healthy recommended computer, the task's supervisor receives one notice for that wait with the reason and
+recommendation.
+
+Capacity lines are temporary "the computer is full" conditions: load, memory (including reserve, host and total), swap,
+a known low-disk reading, slots, process counts, direction concurrency, the launcher-group pool and a held resource
+lock. A wait on one of these lines has no attempt or time cap: it keeps retrying and starts automatically once room
+frees. When the reason changes from a capacity line to another kind of line, the attempt count and wait clock start
+again from that change, as for a full launcher group. Unknown-state lines keep the ordinary bound: stale or missing
+metrics, missing cores, ambiguous memory, an unreadable disk reading, or an unreachable computer. After 10 refusals or
+30 minutes on such a line the start fails with the last reason. When an uncapped capacity wait reaches 30 minutes, the
+supervisor receives one `admission_wait` signal explaining that the task is still queued with its reason; this covers
+pinned, reroutable and automatic-placement tasks, and the signal's fingerprint is the plan plus the queue stretch
+start, so later sweeps and a hub restart do not repeat it. A refused `agent_start` tool call is answered immediately.
+
+A task with no named computer waits for automatic placement (`pending_placement`). The built-in and opt-in slow-candidate
+paths classify the same recorded candidate reasons: if a candidate passed the local hard constraints and its only
+recorded blockers are capacity lines, the wait has no 30-minute deadline and keeps its 30-second retry cadence; if no
+computer can satisfy the hard constraints (OS, capabilities, workspace, launcher present and usable) or the selection
+is unreachable/unknown, the existing 30-minute bound still fails the start. The classification is stored with the
+placement wait so a restart resumes it. If a capacity wait turns into an unknown or hard-miss reading, the placement
+clock and attempt count restart from that fallback write, exactly as the admission queue does; a later capacity-only
+reading is treated as a new capacity stretch.
 
 A start that a runtime refuses because it has no room right now waits in the same queue (#23413,
 `server/internal/assistant/runtime_busy_queue.go`). These are the Antigravity companion's `agy_pool_full` (its shared
@@ -598,8 +631,9 @@ belongs to at most one group:
   other launchers, the assistant's own conversations and Agents started directly with `agent_start` are not counted.
 - **When full**: a plan task on a group launcher waits in the admission queue with "Launcher group … already has N tasks running, at its limit
   of M", with no attempt or time limit, and starts on a later retry once a task of the group stops working. The group is checked before the
-  machine lines, so a flexible task is not moved and no other computer is recommended. If another line refuses it later, that line's 10
-  attempts and 30 minutes count from then. `agent_start` on a group launcher is refused at once with the same reason.
+  machine lines, so a flexible task is not moved and no other computer is recommended. If another line refuses it later,
+  its bounds count from then: a capacity line waits without a cap, while an unknown-state line keeps the 10 attempts and
+  30 minutes. `agent_start` on a group launcher is refused at once with the same reason.
 - **Change it** like the other lines: `persona_settings` reads and sets `assistant.admission` with the phone approval card; the next start
   uses the new groups.
 - **Usage in scheduled rounds**: when the orchestration policy is `autonomous`, the `<persona-work-queue>` block of a
@@ -687,9 +721,9 @@ The model-list response optionally supplies `unavailable_models` (model ID to re
 
 ### Antigravity quota cooldown
 
-Each failed model has a persisted cooldown: 5 minutes after its first quota failure, then 10, 20 and at most 30 minutes after subsequent failed probes. General health rounds skip it during cooldown and probe the earliest due model after expiry, even when general scans are disabled. The loop wakes at an earlier model cooldown boundary instead of adding another general five-minute tick. Actual completion still requires the computer to be online and the probe to finish. A successful probe or actual settled reply immediately clears that model's failure and backoff, including before an estimated reset or during cooldown. Other models' successes do not postpone it. Explicit user-requested tests remain available during cooldown.
+Each failed model has a persisted cooldown: 5 minutes after its first quota failure, then 10, 20 and at most 30 minutes after subsequent failed probes when no future reset timestamp is known (or once a known reset has elapsed). When `limit_resets` (or `resets_at`) gives an explicit future reset within `HealthLimitMax` (8 days), periodic background health rounds defer probing that model until `reset + LimitContinueAfter` (1 minute after reset) rather than cold-starting `launchers.check` every 30 minutes. General health rounds probe the earliest due model after its retry boundary, even when general scans are disabled, and the loop wakes at an earlier boundary instead of adding another general five-minute tick. Actual completion still requires the computer to be online and the probe to finish. A successful probe or actual settled reply immediately clears that model's failure and backoff, including before an estimated reset or during cooldown. Other models' successes do not postpone it. Explicit user-requested tests (`POST /api/v1/launchers/health/check`, `POST /api/v1/launchers/health/quota/check`), on-demand probes (`ModelQuotaUnavailableNow`), node reconnect rechecks, account switches, and managed launcher setup changes remain immediate.
 
-`resets_at` and per-model reset hints are estimates only: they neither hold a model until that date nor restore it at that date. Even a failure with an already-passed estimate remains evidence until a real success corrects it. Older records without cooldown metadata begin from their recorded check time; reading an old failed session does not restart its cooldown.
+`resets_at` and per-model reset hints never clear a model on their own: even a failure with an already-passed reset remains blocked until a real successful probe or reply corrects it. Older records without cooldown metadata begin from their recorded check time; reading an old failed session does not restart its cooldown.
 
 A quota belongs to the account that used it up (#36260). The node folds the signed-in account into the native `agy` launcher's `quota_scope` (`server/internal/node/quota_scope.go`), so another OAuth account, or a switch between OAuth and a Gemini API key, changes the scope `launchers.list` reports. Each native Antigravity record remembers three things about the account:
 

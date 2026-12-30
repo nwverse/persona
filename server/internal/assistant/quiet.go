@@ -12,6 +12,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
 	"github.com/nwverse/persona/server/internal/assistant/ownercard"
 	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
+	"github.com/nwverse/persona/server/internal/assistant/task/reports"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -344,12 +345,12 @@ func (s *Service) prepareAgentTask(ctx context.Context, conversation string, m D
 			return Todo{}, "", false
 		}
 	}
-	if _, err := s.appendFeed(ctx, conversation, feedTask, todo.ID, binding); err != nil {
+	if _, err := s.appendFeedAt(ctx, conversation, feedTask, todo.ID, binding, time.Now()); err != nil {
 		s.logf("task %s: feed: %v", todo.ID, err)
 	}
 	told := startToldHere
 	if supervisor != "" && supervisor != conversation {
-		if _, err := s.appendFeed(ctx, supervisor, feedTask, todo.ID, binding); err != nil {
+		if _, err := s.appendFeedAt(ctx, supervisor, feedTask, todo.ID, binding, time.Now()); err != nil {
 			s.logf("task %s: main feed: %v", todo.ID, err)
 		}
 		told = startToldMain
@@ -407,10 +408,10 @@ func (s *Service) InteractionRaised(ctx context.Context, r InteractionRaised) {
 	if m, ok := s.device(ctx, ix.MachineID); ok {
 		name = m.Name
 	}
-	s.taskNoticeOfStart(ctx, t, name, "needs", noticeAsk(ix)+cardpolicy.AlertedNote(ix), "", 0, nil, nil, false, ix.ID)
+	s.taskNoticeOfStart(ctx, t, name, "needs", noticeAsk(ix)+cardpolicy.AlertedNote(ix), "", taskNoticeOptions{cardID: ix.ID})
 	s.quietCard(t.ID, ix.ID)
 	if t.Quiet { // any other task's card is in the next report already (taskAsks)
-		s.taskReport(t, reportNeeds, name, [2]string{ix.MachineID, ix.SessionID}, noticeAsk(ix), &ix)
+		s.taskReport(t, reports.Needs, name, [2]string{ix.MachineID, ix.SessionID}, noticeAsk(ix), &ix)
 	}
 }
 

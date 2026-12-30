@@ -456,20 +456,16 @@ func (h *Manager) extensionRoutes(api *http.ServeMux) {
 	}
 	drain := owner(func(w http.ResponseWriter, r *http.Request) {
 		var req ExtensionDrainRequest
-		if !readExtensionJSON(w, r, &req) {
+		// A field this version does not know asks for something it cannot do: draining instead would be a surprise.
+		dec := json.NewDecoder(io.LimitReader(r.Body, extensionRequestMost))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&req); err != nil {
+			writeExtensionResponseError(w, r, http.StatusBadRequest, "bad_request", err)
 			return
 		}
 		if req.Action != "" && !req.Action.Valid() || req.TimeoutMS < 0 || req.TimeoutMS > int(maxDrainTimeout.Milliseconds()) {
 			writeExtensionResponseError(w, r, http.StatusBadRequest, "bad_request", errors.New("invalid drain action or timeout"))
 			return
-		}
-		if req.RecordingWriter != "" {
-			manager := r.URL.Query().Get("manager")
-			if manager == "" || manager != h.opts.ManagerID || len(req.ExtensionIDs) != 1 ||
-				string(req.ExtensionIDs[0]) != recordingExtensionID || req.Action == extension.DrainActionResume {
-				writeExtensionResponseError(w, r, http.StatusBadRequest, "bad_request", errors.New("invalid recording writer trial request"))
-				return
-			}
 		}
 		req.Reason = "manager_roll"
 		writeJSON(w, h.DrainExtensions(r.Context(), req))
@@ -834,7 +830,11 @@ func (h *Manager) extensionRoutes(api *http.ServeMux) {
 		}
 		ps().packageMu.Lock()
 		defer ps().packageMu.Unlock()
-		p, err := ps().reg.Attach(r.Context(), r.PathValue("id"), in.Source, actorOr(r, "personad extension"))
+		var p *extension.Extension
+		err := h.checkPackageSwap(r.Context(), ps().reg.CanonicalID(r.PathValue("id")))
+		if err == nil {
+			p, err = ps().reg.Attach(r.Context(), r.PathValue("id"), in.Source, actorOr(r, "personad extension"))
+		}
 		if err != nil {
 			writeExtensionResponseError(w, r, http.StatusBadRequest, "attach_failed", err)
 			return

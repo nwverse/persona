@@ -9,7 +9,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistant/feedwindow"
 	"github.com/nwverse/persona/server/internal/assistant/fleetinventory"
 	"github.com/nwverse/persona/server/internal/assistant/outboundonce"
 	"github.com/nwverse/persona/server/internal/assistant/sceneuse"
@@ -335,7 +334,11 @@ func (h toldHost) ShownSpaces(ctx context.Context) (map[string]bool, bool) {
 }
 
 func (h toldHost) Cards(machine string) []string {
-	return fleetinventory.CardTodos(h.s.fleet.cardsOn(machine), h.s.sessionRuns)
+	var cards []proto.Interaction
+	for _, v := range h.s.fleet.cards.ViewsOn(machine) {
+		cards = append(cards, v.Ix())
+	}
+	return fleetinventory.CardTodos(cards, h.s.sessionRuns)
 }
 
 func (h toldHost) Retell(machine string) {
@@ -385,9 +388,7 @@ func (s *Service) todoFeedConversations(ctx context.Context, ids []string) (map[
 		}
 		return fc.FeedConversations(ctx, ids, kinds)
 	}
-	s.tasks.mu.Lock()
-	defer s.tasks.mu.Unlock()
-	return feedwindow.ConversationsAbout(s.tasks.feed, ids, kinds), nil
+	return s.tasks.memory.ConversationsAbout(ids, kinds), nil
 }
 
 // extensionRows are the rows of list (GET /api/v1/todos, p its projection) an extension's token is shown: those of
@@ -588,7 +589,7 @@ func (s *Service) leaderReportVerdict(r assistantwire.LeaderReportEvent) todoVer
 		}
 	}
 	if r.Leader != "" {
-		if d := s.directionOf(r.Leader); d != nil && d.Outside != nil {
+		if d := s.directions().Of(r.Leader); d != nil && d.Outside != nil {
 			if d.Outside.MachineID != "" && d.Outside.SessionID != "" {
 				sids := map[string]bool{d.Outside.SessionID: true}
 				list, err := s.todoRunSessions(ctx, d.Outside.MachineID, sids)

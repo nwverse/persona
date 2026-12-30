@@ -15,6 +15,8 @@ import (
 // ErrNoTerminal: Orca lists no terminal with that pane key (closed, or Orca restarted).
 var ErrNoTerminal = errors.New("orca: no terminal")
 
+var errTerminalUnconfirmed = errors.New("orca: could not confirm terminal")
+
 // Terminal is the pane's terminal: from the last listing, else from a new one (fresh: always a new one).
 func (h *Host) Terminal(ctx context.Context, paneKey string, fresh bool) (orcart.Terminal, error) {
 	if !fresh {
@@ -25,16 +27,26 @@ func (h *Host) Terminal(ctx context.Context, paneKey string, fresh bool) (orcart
 			return t, nil
 		}
 	}
-	if _, _, err := h.terminals(ctx); err != nil {
-		return orcart.Terminal{}, err
-	}
-	h.mu.Lock()
-	t, ok := h.terms[paneKey]
-	h.mu.Unlock()
-	if !ok {
+	const maxAttempts = 3
+	for range maxAttempts {
+		listing, err := h.listTerminalsCommit(ctx, listOpts{}, lookCommit{})
+		if err != nil {
+			return orcart.Terminal{}, err
+		}
+		if !listing.committed {
+			if err := ctx.Err(); err != nil {
+				return orcart.Terminal{}, err
+			}
+			continue
+		}
+		for _, t := range listing.terms {
+			if t.PaneKey() == paneKey {
+				return t, nil
+			}
+		}
 		return orcart.Terminal{}, host.Mark(fmt.Errorf("%w %s", ErrNoTerminal, paneKey), host.ErrNotDelivered)
 	}
-	return t, nil
+	return orcart.Terminal{}, host.Mark(fmt.Errorf("%w %s", errTerminalUnconfirmed, paneKey), host.ErrNotDelivered)
 }
 
 // onTerminal runs fn on the pane's terminal. A handle Orca no longer knows (the terminal came back under a new one) is
@@ -145,6 +157,37 @@ func (h *Host) PinBox(ctx context.Context, pane host.PaneRef) (PinnedBox, error)
 		return nil, ErrBoxUnfenced
 	}
 	return orcaBox{c: h.c, t: t.Target()}, nil
+}
+
+// PinStartDialog fences a startup decision to the terminal we created and
+// the foreground process in it. Unlike PinBox this expects a dialog. Never
+// follow a replacement terminal, even when it has the same pane key.
+func (h *Host) PinStartDialog(ctx context.Context, pane host.PaneRef, agent, resume string) (PinnedBox, int, error) {
+	made, ok := h.Created(pane.ID)
+	if !ok || made.Handle == "" || made.IncarnationID == "" {
+		return nil, 0, ErrBoxUnfenced
+	}
+	t, err := h.Terminal(ctx, pane.ID, true)
+	if err != nil {
+		return nil, 0, err
+	}
+	if t.Handle != made.Handle || t.IncarnationID != made.IncarnationID || !t.Writable || !t.IsLocal() {
+		return nil, 0, ErrBoxUnfenced
+	}
+	procs, err := h.local.Processes(0)
+	if err != nil {
+		return nil, 0, err
+	}
+	ps := h.procsIn(procs, pane.ID)
+	if len(ps) == 0 || ps[0].agent != agent {
+		return nil, 0, errNotInFront
+	}
+	if resume != "" {
+		if session := h.updateSession(ps); session == nil || session.Value != resume {
+			return nil, 0, ErrBoxUnfenced
+		}
+	}
+	return orcaBox{c: h.c, t: made.Target()}, ps[0].pid, nil
 }
 
 // orcaBox is one Orca terminal pinned for the box probe.
@@ -351,7 +394,14 @@ func (h *Host) RenameSpace(ctx context.Context, space, name string) error {
 	if err != nil {
 		return err
 	}
-	return RuntimeError(h.c.RenameWorktree(ctx, selector, name))
+	if err := h.c.RenameWorktree(ctx, selector, name); err != nil {
+		if writeOutcomeUnknown(err) {
+			h.invalidateLook()
+		}
+		return RuntimeError(err)
+	}
+	h.invalidateLook()
+	return nil
 }
 
 // Standalone folders have their own names. Only the unique folder id can target this
@@ -386,8 +436,12 @@ func (h *Host) renameFolder(ctx context.Context, tree Worktree, name string) err
 		if orcaNoMethod(err) {
 			return composerError(ctx, "update_folder_rename")
 		}
+		if writeOutcomeUnknown(err) {
+			h.invalidateLook()
+		}
 		return RuntimeError(err)
 	}
+	h.invalidateLook()
 	if !reply.Folder.local() || reply.Folder.ID != id || reply.Folder.Name != name {
 		return composerError(ctx, "identity_unavailable")
 	}
@@ -402,10 +456,13 @@ func (h *Host) RenameSlot(ctx context.Context, slot, name string) error {
 	for _, term := range terms {
 		// An orphaned terminal this host made, listed under its own tab (#5547), is renamed as any other.
 		if term.TabID == slot && term.IsLocal() && term.Writable && (!term.Orphaned || h.rekeyedKey(term.PaneKey())) {
-			defer h.renamedTab() // the next listing reads the new name (namedTabs)
-			return RuntimeError(h.onTerminal(ctx, term, true, func(target orcart.Target) error {
+			err := h.onTerminal(ctx, term, true, func(target orcart.Target) error {
 				return h.c.RenameTerminal(ctx, target, name)
-			}))
+			})
+			if err == nil || writeOutcomeUnknown(err) {
+				h.renamedTab() // the next listing reads the new name (namedTabs)
+			}
+			return RuntimeError(err)
 		}
 	}
 	return fmt.Errorf("orca: the selected tab is no longer available")
@@ -424,6 +481,7 @@ func (h *Host) GuardedClose(ctx context.Context, pane host.PaneRef, beforeClose 
 	delete(h.launches, pane.ID)
 	h.mu.Unlock()
 	t, err := h.Terminal(ctx, pane.ID, false)
+	closeDispatched := false
 	if err == nil {
 		err = h.onTerminal(ctx, t, true, func(tg orcart.Target) error {
 			if beforeClose != nil {
@@ -431,18 +489,34 @@ func (h *Host) GuardedClose(ctx context.Context, pane host.PaneRef, beforeClose 
 					return err
 				}
 			}
+			closeDispatched = true
 			return h.c.Close(ctx, tg)
 		})
 	}
 	if err == nil {
 		h.mu.Lock()
 		delete(h.made, pane.ID)
+		h.clearFallbackLocked(pane.ID)
+		cancel := h.invalidateLookLocked()
 		h.local.ForgetOwner(pane.ID)
 		h.mu.Unlock()
+		if cancel != nil {
+			cancel()
+		}
 	}
 	if errors.Is(err, ErrNoTerminal) || orcart.IsCode(err, "terminal_handle_stale") ||
 		orcart.IsCode(err, "terminal_gone") || orcart.IsCode(err, "terminal_exited") {
+		h.mu.Lock()
+		h.clearFallbackLocked(pane.ID)
+		cancel := h.invalidateLookLocked()
+		h.mu.Unlock()
+		if cancel != nil {
+			cancel()
+		}
 		return nil // no terminal with that pane key any more
+	}
+	if closeDispatched && writeOutcomeUnknown(err) {
+		h.invalidateLook()
 	}
 	return RuntimeError(err)
 }

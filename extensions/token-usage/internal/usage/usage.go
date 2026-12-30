@@ -57,7 +57,7 @@ func (t *Tokens) add(b store.Bucket) {
 	t.Requests = satAddInt(t.Requests, b.Requests)
 }
 
-// Share is one name's sums: a model, a machine or a launcher.
+// Share is one ranked group's sums. Days use the calendar date as the name.
 type Share struct {
 	Name string `json:"name"`
 	Tokens
@@ -67,6 +67,7 @@ type Share struct {
 type DayTotal struct {
 	Date string `json:"date"`
 	Tokens
+	recorded bool // distinguishes matching zero counts from a gap in the trend
 }
 
 // Filter keeps the buckets a view shows. An empty field keeps all of that kind.
@@ -108,7 +109,6 @@ func Summarize(st *store.State, today time.Time, days int, loc *time.Location, f
 	start := end.AddDate(0, 0, -(days - 1))
 	before := start.AddDate(0, 0, -days)
 	r := Range{Days: days, Trend: make([]DayTotal, days)}
-	recorded := make([]bool, days)
 	for i := range r.Trend {
 		r.Trend[i].Date = start.AddDate(0, 0, i).Format("2006-01-02")
 	}
@@ -124,8 +124,8 @@ func Summarize(st *store.State, today time.Time, days int, loc *time.Location, f
 				continue
 			}
 			if i >= 0 {
-				if !recorded[i] {
-					recorded[i] = true
+				if !r.Trend[i].recorded {
+					r.Trend[i].recorded = true
 					r.RecordedDays++
 				}
 				r.Total.add(b)
@@ -140,6 +140,18 @@ func Summarize(st *store.State, today time.Time, days int, loc *time.Location, f
 	}
 	r.Models, r.Machines, r.Launchers = ranked(models), ranked(machines), ranked(launchers)
 	return r
+}
+
+// DayShares returns only dates with matching buckets, in calendar order.
+// Ranking the copy leaves the complete chart series in place.
+func (r Range) DayShares() []Share {
+	rows := make([]Share, 0, r.RecordedDays)
+	for _, day := range r.Trend {
+		if day.recorded {
+			rows = append(rows, Share{Name: day.Date, Tokens: day.Tokens})
+		}
+	}
+	return rows
 }
 
 // add counts b under name.
@@ -162,18 +174,33 @@ func ranked(m map[string]*Tokens) []Share {
 	return out
 }
 
-// RankShares orders a complete breakdown by a validated metric, then by name.
 // Group totals use the same measures as comparisons, without taking a delta.
-func RankShares(shares []Share, metric string) {
-	value := func(s Share) int64 {
-		if metric == "tokens" {
-			return s.Total()
-		}
-		return counts(s.Tokens).metric(metric)
+func (s Share) rankValue(metric string) int64 {
+	if metric == "tokens" {
+		return s.Total()
 	}
+	return counts(s.Tokens).metric(metric)
+}
+
+// RankShares orders a complete breakdown by a validated metric, then by name.
+func RankShares(shares []Share, metric string) {
 	slices.SortFunc(shares, func(a, b Share) int {
-		return cmp.Or(cmp.Compare(value(b), value(a)), cmp.Compare(a.Name, b.Name))
+		return cmp.Or(cmp.Compare(b.rankValue(metric), a.rankValue(metric)), cmp.Compare(a.Name, b.Name))
 	})
+}
+
+// OmittedTies counts only the rows beyond the limit that tie with the last
+// visible row. The complete ranking must already be sorted by metric.
+func OmittedTies(ranked []Share, metric string, limit int) int {
+	if limit < 1 || limit >= len(ranked) {
+		return 0
+	}
+	cutoff := ranked[limit-1].rankValue(metric)
+	end := limit
+	for end < len(ranked) && ranked[end].rankValue(metric) == cutoff {
+		end++
+	}
+	return end - limit
 }
 
 // dateOf is the calendar day of t in loc, at midnight UTC so day arithmetic needs no zone.

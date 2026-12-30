@@ -1,5 +1,19 @@
 # Lessons: extension settings lifecycle
 
+- A seeded sandbox on the second start can belong to a brand new server
+  (#38391). Freeze the old manager evidence before the first seed and
+  exercise three starts. Compare a direct upgrade with the same database
+  upgraded through the last built-in release. A default-on receipt can
+  coexist with a missing installation and the old producer's disable.
+  Remove that disable before expanding the owner's parent switches.
+
+- A frozen manifest also affects market-only uninstall receipts (#38391).
+  Exercise removal with the program compiled and with it absent. For a
+  retired importer, compare the entire transaction on an empty database.
+  A missing plugin row alone can hide a committed claim or module switch.
+  Exercise rollback after retaining an independent package's data too.
+  A stop-shell receipt can suppress a still-pending import in older builds.
+
 - A Monday overnight interval still includes Tuesday's early hours when
   Tuesday is a day off (#45078). Assign the shift by its start weekday
   and the message count by its actual date. Test the first morning of a
@@ -307,9 +321,22 @@
   Put an unrelated cell inside an XML extension between a real error and the next implicit address.
   Verify that both error locations survive and that a text lookalike adds no warning.
 
+- A stable sort can hide a tie when the user asks for a short ranking
+  (#49987). Count the omitted entries tied with the last visible row before
+  truncating. Test both a shared lead and a tie below a unique leader.
+
+- A rolling seven-day leader can have no usage since Monday's budget reset
+  (#49235). Share the start of the week with the budget and check the total
+  against its recorded usage. Test both sides of Monday midnight after a
+  daylight saving change.
+
 - A model with unchanged usage can still lead yesterday's ranking (#48705).
   Select the previous local date before counting. Check a query just after
   a 23-hour day and one late on a 25-hour day.
+
+- A day with a request and zero tokens can tie a gap in the daily chart
+  (#48963). Keep the presence of matching records when summing each day.
+  Test the ranking with a missing date and a date excluded by a filter.
 
 - Subtracting one month from March 31 can land in March again (#45147). Find the last
   date of the previous month using day zero in the reporting time zone. Test both sides

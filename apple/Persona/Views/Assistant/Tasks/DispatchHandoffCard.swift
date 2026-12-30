@@ -45,6 +45,20 @@ struct DispatchHandoffCard: View {
     private var store: TasksStore { .shared }
     private var todoStore: TodoStore { .shared }
 
+    /// How a hand-off card decides whether a closed task still belongs to an Agent that never started.
+    nonisolated struct Policy: Equatable, Sendable {
+        var hidesTerminalWakeBadge: Bool
+        var requiresNeverStartedEvidenceForClosedEarly: Bool
+
+        static let production = Policy(hidesTerminalWakeBadge: true,
+                                       requiresNeverStartedEvidenceForClosedEarly: true)
+
+        init(hidesTerminalWakeBadge: Bool = true, requiresNeverStartedEvidenceForClosedEarly: Bool = true) {
+            self.hidesTerminalWakeBadge = hidesTerminalWakeBadge
+            self.requiresNeverStartedEvidenceForClosedEarly = requiresNeverStartedEvidenceForClosedEarly
+        }
+    }
+
     /// The facts a missing to-do id is judged against. `syncedWriteSeq` comes from the list read; older hubs leave it 0.
     nonisolated struct MissingTodoSync: Equatable, Sendable {
         var loaded: Bool
@@ -56,8 +70,9 @@ struct DispatchHandoffCard: View {
 
     /// What the meta line under the title says.
     nonisolated enum Meta: Equatable, Sendable {
-        /// An Agent has the task: when it last moved (nil when nothing yet) and the task's state.
-        case agent(at: Date?, state: TaskState, limit: Bool)
+        /// An Agent has the task: when it last moved (nil when nothing yet), the task's state, whether it waits out
+        /// a usage limit, and whether the hub says that limit resumes by itself.
+        case agent(at: Date?, state: TaskState, limit: Bool, autoResumes: Bool = false)
         /// The Agent stopped on a model service error nothing continues: when, and why in words ("" when unknown).
         case interrupted(at: Date?, reason: String)
         /// Settled calmly as already covered by another task or explicitly skipped (#21809).
@@ -65,6 +80,9 @@ struct DispatchHandoffCard: View {
         /// Its Agent did not start: the line that says so, in plain words (`StartFailureWords.cardLine`).
         case failed(String)
         case gone
+        /// Closed without evidence that its first Agent never started.
+        case closed
+        /// Closed with explicit evidence that its first Agent never started.
         case closedEarly
         case starting
         case placementWait(String)
@@ -81,12 +99,13 @@ struct DispatchHandoffCard: View {
         let meta = meta(entry: shown, todo: todo, session: session, superseded: superseded)
         let binding = Self.bindingLine(entry: shown, session: session, showsRoles: showsRoles,
                                        roleName: resolvedRoleName(shown))
-        let pipeline = showsRoles ? todo?.rolePipeline : nil
+        // An earlier plan's card is its own Agent only: the pipeline is the running plan's.
+        let pipeline = showsRoles && entry.successor == nil ? todo?.rolePipeline : nil
         let pipelineStopped: RolePipelineStop? = {
             guard let pipeline else { return nil }
             let status: AssistantEntries.Status? = {
                 if case .interrupted = meta { return .interrupted }
-                if case .agent(_, let state, let limit) = meta {
+                if case .agent(_, let state, let limit, _) = meta {
                     if limit { return .usageLimit }
                     if state == .failed { return .failed }
                 }
@@ -184,13 +203,13 @@ struct DispatchHandoffCard: View {
         if entry.sessionID != nil, let todo {
             let view = todoStore.views[todo.id]
             let at = (session?.activityAt ?? session?.updatedAt).flatMap { $0.isMeaningful ? $0 : nil }
-            let state = session.map { TaskState(todo: todo, sessions: [$0], view: view) } ?? store.state(todo)
-            let closed = todo.effectiveDoneAt(view: view) != nil
-            let limit = session.map { Self.limited(state: state, closed: closed, lead: $0) } ?? false
-            if !limit, let session, let reason = Self.interruption(session, closed: closed) {
-                return .interrupted(at: at, reason: reason)
+            if entry.successor != nil {
+                let over = entry.releasedAt != nil || todo.effectiveDoneAt(view: view) != nil
+                return .agent(at: entry.releasedAt ?? at, state: Self.earlierState(session, over: over),
+                              limit: false, autoResumes: false)
             }
-            return .agent(at: at, state: state, limit: limit)
+            if let session { return Self.agentMeta(todo: todo, session: session, view: view) }
+            return .agent(at: nil, state: store.state(todo), limit: false, autoResumes: false)
         }
         let missingID = todo == nil ? entry.todoID : nil
         _ = todoStore.legacyRefetchVersion // a second legacy read can confirm without changing the set
@@ -201,17 +220,38 @@ struct DispatchHandoffCard: View {
             legacyRefetchDone: missingID.map { todoStore.legacyRefetchDone.contains($0) } ?? false,
             legacyElapsed: missingID.map { todoStore.missingElapsed($0) } ?? 0
         )
+        let view = todo.flatMap { todoStore.views[$0.id] }
         return Self.resolveUnstartedMeta(
             entry: entry,
             todo: todo,
-            view: todo.flatMap { todoStore.views[$0.id] },
+            view: view,
             superseded: superseded,
             startFailureCard: todo.flatMap { store.startFailureCard($0, canOpen: entry.detailTodoID != nil) },
             fallbackFailure: failure(todo),
             sync: missingSync,
             waitingFor: DispatchedTasks.waitingPrerequisites(todo: todo, planned: entry.prerequisites,
-                                                             plannedAfter: entry.after, lookup: { store.todos[$0] })
+                                                             plannedAfter: entry.after, lookup: { store.todos[$0] }),
+            closedBeforeAgentStarted: todo.map { Self.closedBeforeAgentStarted(todo: $0, view: view) }
         )
+    }
+
+    /// The card state for a task attached to an Agent, shared with tests that build a real active-wake card.
+    nonisolated static func agentMeta(todo: TodoItem, session: Session, view: TodoSummary? = nil) -> Meta {
+        let at = (session.activityAt ?? session.updatedAt).flatMap { $0.isMeaningful ? $0 : nil }
+        let state = TaskState(todo: todo, sessions: [session], view: view)
+        let closed = todo.effectiveDoneAt(view: view) != nil
+        let limit = Self.limited(state: state, closed: closed, lead: session)
+        if !limit, let reason = Self.interruption(session, closed: closed) {
+            return .interrupted(at: at, reason: reason)
+        }
+        return .agent(at: at, state: state, limit: limit,
+                      autoResumes: limit && session.usageLimitContinues)
+    }
+
+    /// Whether a closed task has explicit evidence that no Agent ever started, rather than merely lacking a linked
+    /// session on this card.
+    nonisolated static func closedBeforeAgentStarted(todo: TodoItem, view: TodoSummary? = nil) -> Bool {
+        todo.failedToStart(view: view)
     }
 
     /// Calm status text for a covered, skipped, or superseded handoff entry; nil when not covered (#21809).
@@ -240,7 +280,9 @@ struct DispatchHandoffCard: View {
         startFailureCard: String?,
         fallbackFailure: String?,
         sync: MissingTodoSync,
-        waitingFor: [String]? = nil
+        waitingFor: [String]? = nil,
+        closedBeforeAgentStarted: Bool? = nil,
+        policy: Policy = .production
     ) -> Meta {
         if let line = coveredLine(entry: entry, superseded: superseded) { return .covered(line) }
         if let startFailureCard { return .failed(startFailureCard) }
@@ -249,13 +291,31 @@ struct DispatchHandoffCard: View {
         }
         if let todo, todo.hasFollowUpStartDiagnostic(view: view) {
             let state = TaskState(todo: todo, agents: [], view: view)
-            return .agent(at: todo.updatedAt ?? todo.doneAt, state: state, limit: false)
+            return .agent(at: todo.updatedAt ?? todo.doneAt, state: state, limit: false, autoResumes: false)
         }
-        if todo?.effectiveDoneAt(view: view) != nil { return .closedEarly }
+        if todo?.effectiveDoneAt(view: view) != nil {
+            if policy.requiresNeverStartedEvidenceForClosedEarly, closedBeforeAgentStarted == false {
+                return .closed
+            }
+            return .closedEarly
+        }
         if let waitingFor { return .waitingPrerequisites(waitingFor) }
         if let reason = entry.placementWait, !reason.isEmpty { return .placementWait(reason) }
         if todo == nil, entry.todoID != nil, Self.confirmedMissing(entry: entry, sync: sync) { return .gone }
         return .starting
+    }
+
+    /// What an earlier plan's card says once a later plan carried its to-do on (#11854): how its own Agent is. The to-do's
+    /// question, limit, error and state are on the later plan's card. `over`: the task closed or let the Agent go, and
+    /// what that Agent does since is another task's.
+    nonisolated static func earlierState(_ session: Session?, over: Bool) -> TaskState {
+        guard !over, let session else { return .done }
+        if session.waitsToBeWoken { return .waiting }
+        switch session.state {
+        case .needsYou: return .needsYou
+        case .working: return .working
+        default: return .done
+        }
     }
 
     /// A missing row is proof of deletion only after a current list read with no read in flight. A hub without write
@@ -277,14 +337,15 @@ struct DispatchHandoffCard: View {
     }
 
     /// The Agent is waiting out a usage limit: not when it needs you, not once the task is closed.
-    static func limited(state: TaskState, closed: Bool, lead: Session, now: Date = .now) -> Bool {
+    nonisolated static func limited(state: TaskState, closed: Bool, lead: Session, now: Date = .now) -> Bool {
         state != .needsYou && !closed && lead.isUsageLimited(now: now)
     }
 
     /// Why the task's Agent did not start: the hub's word on the to-do, its plan's, the Agent's own row, or the plan task's.
     private func failure(_ todo: TodoItem?) -> String? {
         if let todo, todo.hasFollowUpStartDiagnostic(view: store.views[todo.id]) { return nil }
-        let why = todo.flatMap { store.startFailure($0) ?? $0.agents.first(where: { !($0.startError ?? "").isEmpty })?.startError } ?? entry.error
+        let own = { (agent: TodoItem.Agent) in entry.tenure.map { $0.contains(agent.linkedAt ?? .distantPast) } ?? true }
+        let why = todo.flatMap { store.startFailure($0) ?? $0.agents.first(where: { !($0.startError ?? "").isEmpty && own($0) })?.startError } ?? entry.error
         let trimmed = why?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         return trimmed.isEmpty ? nil : trimmed
     }
@@ -318,11 +379,7 @@ struct DispatchHandoffCardBody: View, Equatable {
             if case .covered = meta { return true }
             return false
         }()
-        // Waiting on a prerequisite, the card says so in place of New (as the web dropped its badges, #26928)
-        let showsBadge: Bool = {
-            if case .waitingPrerequisites = meta { return false }
-            return !isCovered
-        }()
+        let showsBadge = Self.showsWakeBadge(for: meta)
         let canOpen = entry.detailTodoID != nil || (isCovered && entry.coveredTodoURL != nil)
         let card = HStack(spacing: Theme.Space.m) {
             ThemedIcon(Theme.Icon.followOn).font(Theme.Font.bodyStrong)
@@ -400,7 +457,7 @@ struct DispatchHandoffCardBody: View, Equatable {
 
     @ViewBuilder private var metaLine: some View {
         switch meta {
-        case .agent(let at, let state, let limit):
+        case .agent(let at, let state, let limit, _):
             HStack(spacing: Theme.Space.xs) {
                 if let at {
                     ThemedIcon(Theme.Icon.recent).font(Theme.Font.label).foregroundStyle(.secondary)
@@ -408,7 +465,7 @@ struct DispatchHandoffCardBody: View, Equatable {
                         Text(Self.activityTime(at, now: now)).lineLimit(1)
                     }
                 } else {
-                    Text("No activity yet").lineLimit(1).foregroundStyle(.tertiary)
+                    Text("No activity yet").lineLimit(1).foregroundStyle(.secondary)
                 }
                 Text(verbatim: "·").foregroundStyle(.tertiary)
                 if limit {
@@ -453,6 +510,8 @@ struct DispatchHandoffCardBody: View, Equatable {
                 .accessibilityIdentifier("dispatch.failure")
         case .gone:
             Text("This task no longer exists").font(Theme.Font.caption).foregroundStyle(.tertiary).lineLimit(1)
+        case .closed:
+            Text("Closed").font(Theme.Font.caption).foregroundStyle(.tertiary).lineLimit(1)
         case .closedEarly:
             Text("Closed before an Agent started").font(Theme.Font.caption).foregroundStyle(.tertiary).lineLimit(1)
         case .placementWait(let reason):
@@ -477,6 +536,30 @@ struct DispatchHandoffCardBody: View, Equatable {
         }
     }
 
+    /// Whether the dispatch-time wake badge belongs on this card. Covered, failed, gone, closed and terminal Agent
+    /// states hide it; a card that is still starting or attached to a live Agent keeps it. A usage-limit wait that
+    /// the hub says resumes by itself is not a stopped Agent, even when it has no work record yet.
+    nonisolated static func showsWakeBadge(for meta: DispatchHandoffCard.Meta,
+                                           policy: DispatchHandoffCard.Policy = .production) -> Bool {
+        switch meta {
+        case .covered, .waitingPrerequisites, .closedEarly, .closed, .gone, .failed:
+            return false
+        case .agent(_, let state, let limit, let autoResumes):
+            guard policy.hidesTerminalWakeBadge else { return true }
+            if limit { return autoResumes }
+            switch state {
+            case .needsYou, .working, .waiting, .notStarted:
+                return true
+            case .unread, .followup, .done, .failed:
+                return false
+            }
+        case .interrupted:
+            return !policy.hidesTerminalWakeBadge
+        case .starting, .placementWait:
+            return true
+        }
+    }
+
     /// "Interrupted · <why>", or the word alone when nothing readable says why (the tray row's words, #8237).
     nonisolated static func interruptedLine(_ reason: String) -> String {
         let word = String(localized: "Interrupted [Chat Layout]")
@@ -491,7 +574,7 @@ struct DispatchHandoffCardBody: View, Equatable {
         }
         guard let id = entry.detailTodoID else { return }
         if showsRoles, rolePipeline != nil {
-            store.detailTask = id
+            TaskNavigationRouter.shared.openTask(id)
             return
         }
         let agent: SessionKey? = {
@@ -501,9 +584,9 @@ struct DispatchHandoffCardBody: View, Equatable {
             return store.todos[id].flatMap { store.leadSession($0)?.key }
         }()
         #if os(iOS)
-        store.openDispatchedTask(id, agent: agent, pushAgent: true)
+        TaskNavigationRouter.shared.openDispatchedTask(id, agent: agent, pushAgent: true)
         #else
-        store.openDispatchedTask(id, agent: agent, pushAgent: false)
+        TaskNavigationRouter.shared.openDispatchedTask(id, agent: agent, pushAgent: false)
         #endif
     }
 }

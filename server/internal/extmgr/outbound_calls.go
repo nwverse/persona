@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -107,7 +108,7 @@ func (h *Manager) outboundPrepare(ctx context.Context, p assistantwire.InboxOutb
 	replyTo := strings.TrimSpace(p.ReplyTo)
 	if replyTo != "" {
 		replyTo = sanitizeOutboundReplyTo(replyTo)
-		if replyTo == "" {
+		if replyTo == "" || replyTo == outboundvoice.SourceChatReplyMarker {
 			return assistantwire.InboxOutboundPrepareResult{}, errors.New("outbound prepare received invalid reply_to")
 		}
 	}
@@ -176,24 +177,26 @@ func (h *Manager) outboundPrepare(ctx context.Context, p assistantwire.InboxOutb
 	}
 	wg.Wait()
 
-	canonicalTargets := collectCanonicalTargets(results)
-	canonicalTarget, conflict := resolveCanonicalTarget(results)
+	canonicalTargets, canonicalTarget, conflict := collectCanonicalTargets(results)
 	if conflict && h != nil && h.opts.Logf != nil {
 		h.logf("extmgr: outbound prepare received conflicting canonical targets; skipping phase 2")
 	}
 	var phase2Idx []int
 	if filterConn == "" && !conflict && canonicalTarget != "" && canonicalTarget != target && prepCtx.Err() == nil {
+		phase2Req := req
+		phase2Req.Target = canonicalTarget
+		if replyTo != "" {
+			phase2Req.ReplyTo = outboundCrossChannelReplyMarker
+		}
 		for i, r := range results {
+			if r.canonicalTarget == canonicalTarget && outboundvoice.IsReplySource(p, r.connectorID, candidates[i].conn.Manifest().Proxy, r.options) {
+				phase2Req.ReplyTo = outboundvoice.SourceChatReplyMarker
+			}
 			if r.supported && r.canonicalTarget == "" && !hasEnabledOrResolvedOption(r.options) {
 				phase2Idx = append(phase2Idx, i)
 			}
 		}
 		if len(phase2Idx) > 0 {
-			phase2Req := req
-			phase2Req.Target = canonicalTarget
-			if phase2Req.ReplyTo != "" {
-				phase2Req.ReplyTo = outboundCrossChannelReplyMarker
-			}
 			var wg2 sync.WaitGroup
 			for _, idx := range phase2Idx {
 				wg2.Add(1)
@@ -202,19 +205,13 @@ func (h *Manager) outboundPrepare(ctx context.Context, p assistantwire.InboxOutb
 					res2 := invokeOutboundPrepare(prepCtx, candidates[i], phase2Req, canonicalTarget, false)
 					res2.canonicalTarget = ""
 					res2.replyPreview = ""
-					if req.ReplyInThread {
-						for j := range res2.options {
-							if !res2.options[j].Disabled {
-								res2.options[j].Disabled = true
-								res2.options[j].UnavailableReason = "cannot reply inside the original thread across channels"
-								res2.options[j].Hint = ""
-							}
-						}
-					}
 					results[i] = res2
 				}(idx)
 			}
 			wg2.Wait()
+		}
+		for _, r := range results {
+			outboundvoice.BindPeerReply(r.options, phase2Req, req)
 		}
 	}
 	h.capturePrepareTargetAliases(ctx, target, sourceAccount, canonicalTarget, conflict, results, phase2Idx)
@@ -250,18 +247,23 @@ func (h *Manager) outboundPrepare(ctx context.Context, p assistantwire.InboxOutb
 	}, nil
 }
 
-func collectCanonicalTargets(results []preparedOutboundConnector) []string {
-	seen := map[string]bool{}
-	var out []string
+func collectCanonicalTargets(results []preparedOutboundConnector) (all []string, canonical string, conflict bool) {
 	for _, r := range results {
-		if !r.supported || r.canonicalTarget == "" || seen[r.canonicalTarget] {
+		t := r.canonicalTarget
+		if !r.supported || t == "" {
 			continue
 		}
-		seen[r.canonicalTarget] = true
-		out = append(out, r.canonicalTarget)
+		all = append(all, t)
+		if hasEnabledOrResolvedOption(r.options) {
+			conflict = conflict || canonical != "" && canonical != t
+			canonical = t
+		}
 	}
-	sort.Strings(out)
-	return out
+	slices.Sort(all)
+	if conflict {
+		canonical = ""
+	}
+	return slices.Compact(all), canonical, conflict
 }
 
 func invokeOutboundPrepare(ctx context.Context, cand outboundCandidate, req connectorwire.OutboundPrepare, dispatchTarget string, allowPreview bool) preparedOutboundConnector {
@@ -294,21 +296,6 @@ func hasEnabledOrResolvedOption(opts []assistantwire.InboxOutboundOption) bool {
 		}
 	}
 	return false
-}
-
-func resolveCanonicalTarget(results []preparedOutboundConnector) (string, bool) {
-	canonical := ""
-	for _, r := range results {
-		if !r.supported || r.canonicalTarget == "" || !hasEnabledOrResolvedOption(r.options) {
-			continue
-		}
-		if canonical == "" {
-			canonical = r.canonicalTarget
-		} else if canonical != r.canonicalTarget {
-			return "", true
-		}
-	}
-	return canonical, false
 }
 
 // outboundMessageChat performs a bounded, strictly fail-closed read-only lookup
@@ -414,6 +401,10 @@ func (h *Manager) outboundSend(ctx context.Context, p assistantwire.InboxOutboun
 		}, nil
 	}
 
+	if !outboundvoice.AllowsDispatch(ctx, connID, optKey, c.Manifest().Proxy) {
+		return assistantwire.InboxOutboundSendResult{Outcome: connectorwire.OutboundOutcomeUnavailable}, nil
+	}
+
 	sendCtx, cancel := context.WithTimeout(ctx, outboundSendTimeout)
 	defer cancel()
 
@@ -467,10 +458,7 @@ func connectorExplicitAccounts(opts []assistantwire.InboxOutboundOption) []strin
 func hasMultipleUserIdentityOptions(opts []assistantwire.InboxOutboundOption) bool {
 	seen := map[string]bool{}
 	for _, opt := range opts {
-		if opt.Disabled && opt.ResolvedTarget == "" {
-			continue
-		}
-		if opt.Identity != connectorwire.OutboundIdentityUser {
+		if opt.Identity != connectorwire.OutboundIdentityUser || opt.Disabled && opt.ResolvedTarget == "" {
 			continue
 		}
 		key := strings.TrimSpace(opt.OptionKey)
@@ -570,21 +558,7 @@ func resolveConnectorTargetKind(opts []assistantwire.InboxOutboundOption, accoun
 }
 
 func isNativePhase1Target(opts []assistantwire.InboxOutboundOption, accountScope, target string) bool {
-	matched := filterConnectorOptionsForAccount(opts, accountScope)
-	found := false
-	for _, opt := range matched {
-		if opt.Disabled && opt.ResolvedTarget == "" {
-			continue
-		}
-		found = true
-		if opt.DispatchTarget != "" && opt.DispatchTarget != target {
-			return false
-		}
-		if opt.ResolvedTarget != "" && opt.ResolvedTarget != target {
-			return false
-		}
-	}
-	return found
+	return outboundvoice.NativeChatTarget(filterConnectorOptionsForAccount(opts, accountScope), target)
 }
 
 func resolveConnectorResolvedTarget(opts []assistantwire.InboxOutboundOption, accountScope, target string) (string, bool) {

@@ -23,10 +23,11 @@ APPLE = ROOT / 'apple'
 SWITCH = 'PERSONA_LEAN_DEV_BUILD'
 # What the iPhone app depends on in every build, in project.yml's order, and what only the whole build adds. A package
 # that gives the app more than one product is listed once per product, as package/product.
-ALWAYS = ['LiveCommunicationKit.framework', 'PersonaWire', 'PersonaWidgets', 'PersonaNotify', 'MarkdownUI', 'BeautifulUI',
-          'PersonaSSH', 'PersonaKit', 'PersonaCore', 'PersonaTerminalVT', 'MarqueeGlow', 'SentrySDK/Sentry',
-          'PersonaScreenKit', 'PersonaInputKit', 'PersonaModuleAPI', 'PersonaNavigationSchedules', 'PersonaIntegrations',
-          'PersonaAgentSwitch', 'TasksKernel/TasksKernel', 'TasksKernel/PersonalTodos', 'TasksKernel/TaskWorkspace']
+ALWAYS = ['LiveCommunicationKit.framework', 'PersonaWire', 'PersonaWire/PersonaExtensionWire', 'PersonaClientInfo',
+          'PersonaAppCore', 'PersonaSettings', 'PersonaWidgets', 'PersonaNotify', 'MarkdownUI', 'BeautifulUI', 'PersonaSSH',
+          'PersonaKit', 'PersonaCore', 'PersonaTerminalVT', 'MarqueeGlow', 'SentrySDK/Sentry', 'PersonaScreenKit',
+          'PersonaInputKit', 'PersonaModuleAPI', 'PersonaNavigationSchedules', 'PersonaIntegrations', 'PersonaAgentSwitch',
+          'TasksKernel/TasksKernel', 'TasksKernel/PersonalTodos', 'TasksKernel/TaskWorkspace']
 WHOLE_ONLY = ['PersonaWatch', 'PersonaShare']
 # Scripts that run `xcodegen generate` on a spec other than apple/project.yml, which the switch does not touch.
 OTHER_PROJECTS = {
@@ -98,6 +99,26 @@ class LeanDevBuildTests(unittest.TestCase):
                          for name, target in whole['targets'].items()}
         self.assertEqual(lean_targets, whole_targets)
         self.assertEqual(lean['schemes'], whole['schemes'])
+
+    def test_package_consumers_do_not_depend_on_optional_modules_or_lean_builds(self):
+        consumers = {
+            'PersonaClientInfo': {'Persona', 'PersonaVision', 'PersonaWatch', 'PersonaShare', 'PersonaVisionShare',
+                                  'PersonaWidgets', 'PersonaWatchWidgets', 'PersonaVisionWidgets', 'PersonaTests'},
+            'PersonaAppCore': {'Persona', 'PersonaVision', 'PersonaTests'},
+            'PersonaSettings': {'Persona', 'PersonaVision'},
+        }
+        for switches in ({}, {SWITCH: 'YES'}, {'PERSONA_CORE_ONLY': 'YES'}, {SWITCH: 'YES', 'PERSONA_CORE_ONLY': 'YES'}):
+            with self.subTest(switches=switches):
+                project = dump(**switches)
+                for package, expected in consumers.items():
+                    self.assertEqual(project['packages'][package], {'path': f'Packages/{package}'})
+                    linked = {name for name, target in project['targets'].items()
+                              if {'package': package} in target.get('dependencies', [])}
+                    self.assertEqual(linked, expected, package)
+                if 'PERSONA_CORE_ONLY' in switches:
+                    for name in ('Persona', 'PersonaVision'):
+                        paths = [s['path'] for s in project['targets'][name]['sources']]
+                        self.assertFalse(any(path.startswith('Modules/') for path in paths))
 
     def test_a_later_include_keeps_its_own_dependencies(self):
         # The switch empties only what the includes before it added; siri-calls.yml comes after it.
@@ -333,8 +354,9 @@ class LeanBuildNoteTests(unittest.TestCase):
     def test_the_folders_it_watches_are_the_real_ones(self):
         text = (ROOT / NOTE).read_text()
         folders = [f for line in re.findall(r'^(?:WATCH|WATCH_AND_SHARE)=\((.*)\)$', text, re.M) for f in line.split()]
-        self.assertEqual(sorted(folders), ['apple/Packages/PersonaWire', 'apple/PersonaShare', 'apple/PersonaWatch',
-                                           'apple/PersonaWatchWidgets', 'apple/Shared'])
+        self.assertEqual(sorted(folders), ['apple/Packages/PersonaClientInfo', 'apple/Packages/PersonaWire',
+                                           'apple/PersonaShare', 'apple/PersonaWatch', 'apple/PersonaWatchWidgets',
+                                           'apple/Shared'])
         for folder in folders:
             with self.subTest(folder=folder):
                 self.assertTrue((ROOT / folder).is_dir(), folder)
@@ -381,9 +403,26 @@ class LeanBuildNoteTests(unittest.TestCase):
         self.assertNotIn('--with-watch', out)
         # As sim.sh builds: the config's Xcode first, then in an xcode slot (#11250), as one command a shell can run.
         command = out.rstrip().split('check them with ', 1)[1]
-        self.assertTrue(command.startswith('(eval "$(python3 scripts/persona_config.py env)" && '
-                                           'python3 scripts/heavy_slot.py run --kind xcode -- xcodebuild '), command)
+        self.assertEqual(command, '(eval "$(python3 scripts/persona_config.py env)" && '
+                                  'python3 scripts/heavy_slot.py run --kind xcode -- '
+                                  'python3 scripts/app/xcode_cache.py xcodebuild -project apple/Persona.xcodeproj '
+                                  "-scheme PersonaWatch -destination 'generic/platform=watchOS Simulator' "
+                                  '-derivedDataPath build/DerivedData build)')
         self.assertEqual(subprocess.run([host_bash.bash(), '-n', '-c', command], capture_output=True, timeout=30).returncode, 0)
+
+    def test_app_core_is_built_in_lean_mode_and_needs_no_watch_or_share_note(self):
+        self.write('apple/Packages/PersonaAppCore/Sources/PersonaAppCore/HintWindow.swift', 'new\n')
+        self.assertEqual(self.note(), '')
+
+    def test_a_settings_package_change_needs_no_watch_or_share_build(self):
+        self.write('apple/Packages/PersonaSettings/Sources/PersonaSettings/ExtensionFieldValues.swift', 'new\n')
+        self.assertEqual(self.note(), '')
+
+    def test_a_client_info_package_change_names_the_whole_build(self):
+        self.write('apple/Packages/PersonaClientInfo/Sources/PersonaClientInfo/AppVersion.swift', 'new\n')
+        out = self.note()
+        self.assertIn('changes apple/Packages/PersonaClientInfo/;', out)
+        self.assertTrue(out.rstrip().endswith('scripts/app/sim.sh --with-watch'), out)
 
     def test_a_wire_package_change_names_the_whole_build(self):
         # The watch app, its widgets and the share extension link PersonaWire too (#11250).

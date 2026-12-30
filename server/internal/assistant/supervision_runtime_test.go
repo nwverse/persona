@@ -10,7 +10,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/supervisionrole"
+	"github.com/nwverse/persona/server/internal/assistant/supervisionrole/supervisionroleadapt"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -71,7 +73,7 @@ func TestRuntimeScheduledLeaderAcceptsOwnerFollowUp(t *testing.T) {
 	side := proto.Session{SessionID: "scheduled-run", MachineID: "server", Assistant: true, SourceKind: proto.SourceRuntime, Agent: "dsh", Launcher: "dsh", Status: proto.StatusIdle}
 	setSettings(t, s, func(v *Settings) { v.Leaders = []string{side.SessionID} })
 	f.setSessions("server", side)
-	s.originSet(ctx, side.MachineID, side.SessionID, OriginTask, "scheduled-check", "")
+	s.originSet(ctx, side.MachineID, side.SessionID, conversationhistory.OriginTask, "scheduled-check", "")
 	guardRuntimeFollowUp(f, side.SessionID)
 
 	sendRuntimeOwnerFollowUp(t, s, side.SessionID)
@@ -463,7 +465,7 @@ func TestCapableRuntimeLeaderAndBackgroundSupervisor(t *testing.T) {
 		main.SessionID: supervisionrole.RoleMain(), bg.SessionID: supervisionrole.RoleBackground(), lead.SessionID: supervisionrole.RoleLeader(),
 	} {
 		if got := dispatchedPolicy(t, s, id); got != mustSupervisionRole(t, role) {
-			t.Fatalf("%s did not receive its %s supervision policy", id, supervisionRoleWord(role))
+			t.Fatalf("%s did not receive its %s supervision policy", id, supervisionroleadapt.Store(role).Role)
 		}
 	}
 	// Leader task stays with the capable leader; background supervisor does not usurp it.

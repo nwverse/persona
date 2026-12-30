@@ -10,6 +10,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/origins"
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/convpins"
 	"github.com/nwverse/persona/server/internal/assistant/sceneuse"
 	"github.com/nwverse/persona/server/internal/assistant/sidebar"
@@ -60,7 +62,7 @@ func (s *Service) serveDirectionRead(w http.ResponseWriter, r *http.Request) {
 	}
 	cfg := s.settings(ctx)
 	current := id != "" && id != cfg.Main && slices.Contains(cfg.Leaders, id)
-	record, known, ok := s.directionSnapshot(ctx, id)
+	record, known, ok := s.directions().Snapshot(ctx, id)
 	if !ok {
 		directionFilingRefusal(w, r, http.StatusServiceUnavailable, "direction_unavailable", errDirectionUnavailable)
 		return
@@ -75,7 +77,7 @@ func (s *Service) serveDirectionRead(w http.ResponseWriter, r *http.Request) {
 		directionFilingRefusal(w, r, http.StatusServiceUnavailable, "direction_unavailable", errDirectionUnavailable)
 		return
 	}
-	record.Project = cmp.Or(record.Project, s.directions.projects.Project(ctx, s.store(), id))
+	record.Project = cmp.Or(record.Project, s.convProjects.Project(ctx, s.store(), id))
 	projects, projectsOK := s.projectNames(ctx, record.Project)
 	all := s.treeTodos()
 	if ext && len(all) > 0 {
@@ -88,7 +90,7 @@ func (s *Service) serveDirectionRead(w http.ResponseWriter, r *http.Request) {
 	}
 	tb := s.directionOwners(all)
 	dirs := tb.resolveEffectiveDirections(all, s.directionNames(ctx, cfg, titles, true))
-	out := convpins.NewDirectionRead(id, nameOf(&record, titles[id].Title(), projects, projectsOK), record.Project, record.EndedAt, record.Notes, record.NotesAt, record.AutoReviewPolicy, record.Progress, []directionSession{})
+	out := convpins.NewDirectionRead(id, record.ShownName(titles[id].Title(), projects, projectsOK), record.Project, record.EndedAt, record.Notes, record.NotesAt, record.AutoReviewPolicy, record.Progress, []directionSession{})
 	for _, row := range tb.todos {
 		if dirs[row.ID] == id && (row.CancelledAt != nil || row.DoneAt != nil && row.closedForGood()) {
 			out.AddEnded(row.ID, row.Title, row.DoneAt, row.CancelledAt, row.Cancelled())
@@ -149,7 +151,7 @@ func (s *Service) directionReadSessions(ctx context.Context, cfg Settings, id st
 
 // directionSessionGroups keeps owner filings and implicit placements under current directions and also lets the
 // owner tree show sessions opened by main and ordinary conversations.
-func (tb *treeBuild) directionSessionGroups(ctx context.Context, rules directionRules, origins map[string]convOrigin,
+func (tb *treeBuild) directionSessionGroups(ctx context.Context, rules directionRules, origins map[string]origins.Origin,
 	conversations map[string]string, ownerTree bool, look *directionLook) (map[string][]directionSession, error) {
 	records, err := tb.s.directionSessionRecords(ctx)
 	if err != nil {
@@ -169,7 +171,7 @@ func (tb *treeBuild) directionSessionGroups(ctx context.Context, rules direction
 
 // treeConversationNames finds the live assistant conversations that could own tasks or directly opened sessions.
 // A recorded origin alone is not enough: the user needs a conversation row where its work can appear.
-func (tb *treeBuild) treeConversationNames(ctx context.Context, cfg Settings, origins map[string]convOrigin, look *directionLook) map[string]string {
+func (tb *treeBuild) treeConversationNames(ctx context.Context, cfg Settings, origins map[string]origins.Origin, look *directionLook) map[string]string {
 	wanted := map[string]bool{}
 	add := func(id string) {
 		if id != "" && id != tb.main && id != cfg.BackgroundSupervisor && !slices.Contains(tb.leads, id) {
@@ -183,8 +185,8 @@ func (tb *treeBuild) treeConversationNames(ctx context.Context, cfg Settings, or
 		}
 	}
 	for _, origin := range origins {
-		if origin.Origin == OriginSpawned {
-			add(origin.Ref)
+		if origin.Is(conversationhistory.OriginSpawned) {
+			add(origin.Ref())
 		}
 	}
 	if len(wanted) == 0 {
@@ -203,15 +205,15 @@ func (tb *treeBuild) treeConversationNames(ctx context.Context, cfg Settings, or
 	titles, _ := tb.s.titles.Snapshot()
 	machines := []string{cfg.MachineID, cfg.MainMachineID}
 	for _, id := range slices.Sorted(maps.Keys(wanted)) {
-		machines = append(machines, origins[id].MachineID, titles[id].MachineID())
+		machines = append(machines, origins[id].Machine(), titles[id].MachineID())
 	}
 	for _, id := range tb.leads {
-		if d := tb.s.directionOf(id); d != nil && d.Outside == nil {
+		if d := tb.s.directions().Of(id); d != nil && d.Outside == nil {
 			machines = append(machines, d.MachineID)
 		}
 	}
 	machines = append(machines, look.ListedMachines()...)
-	for _, m := range tb.s.fleetMachines() {
+	for _, m := range tb.s.listFleetMachines(true) {
 		machines = append(machines, m.ID)
 	}
 	return look.ConversationNames(ctx, wanted, machines, tb.s.canonical,
@@ -245,15 +247,15 @@ func (s *Service) directionRulesNow(ctx context.Context, cfg Settings) (directio
 // computers of the placed sessions, once each.
 func (s *Service) directionPlacements(ctx context.Context, rules directionRules, records map[string]directionFiling,
 	keep func(direction string) bool, look *directionLook) ([]directionCandidate, error) {
-	origins, err := s.directionOriginRecords(ctx)
+	opened, err := s.directionOrigins(ctx)
 	if err != nil {
 		return nil, err
 	}
-	return look.place(ctx, rules, records, origins, keep, func(id string) bool { return rules.known[id] && keep(id) })
+	return look.place(ctx, rules, records, opened, keep, func(id string) bool { return rules.known[id] && keep(id) })
 }
 
 func (look *directionLook) place(ctx context.Context, rules directionRules, records map[string]directionFiling,
-	origins map[string]convOrigin, keep, opened func(string) bool) ([]directionCandidate, error) {
+	origins map[string]origins.Origin, keep, opened func(string) bool) ([]directionCandidate, error) {
 	s := look.s
 	entries := s.directionEntries(records)
 	var candidates []directionCandidate
@@ -267,15 +269,15 @@ func (look *directionLook) place(ctx context.Context, rules directionRules, reco
 	}
 	for _, sid := range slices.Sorted(maps.Keys(origins)) {
 		origin := origins[sid]
-		if origin.Origin != OriginSpawned || !opened(origin.Ref) {
+		if !origin.Is(conversationhistory.OriginSpawned) || !opened(origin.Ref()) {
 			continue
 		}
-		k := [2]string{s.canonical(cmp.Or(origin.MachineID, rules.cfg.MachineID)), sid}
+		k := [2]string{s.canonical(cmp.Or(origin.Machine(), rules.cfg.MachineID)), sid}
 		if e, filed := entries[k]; filed && e.live() || rules.special[k] {
 			continue
 		}
-		candidates = append(candidates, directionCandidate{direction: origin.Ref, machine: k[0], session: sid,
-			source: directionSourceLeader, at: origin.At})
+		candidates = append(candidates, directionCandidate{direction: origin.Ref(), machine: k[0], session: sid,
+			source: directionSourceLeader, at: origin.Since()})
 	}
 	if len(candidates) == 0 {
 		return nil, nil
@@ -464,13 +466,13 @@ func (tb *treeBuild) directionTreeSessionRows(groups map[string][]directionSessi
 	)
 }
 
-func (s *Service) toolDirectionGet(ctx context.Context, self string, args json.RawMessage) (string, error) {
+func (s *Service) toolDirectionGet(ctx context.Context, self string, args json.RawMessage, allowWorkspaces bool) (string, error) {
 	cfg := s.settings(ctx)
 	id, err := convpins.DirectionGetID(args, self, cfg.Main, func(id string) bool { return s.isLeader(ctx, id) })
 	if err != nil {
 		return "", err
 	}
-	d, known, ok := s.directionSnapshot(ctx, id)
+	d, known, ok := s.directions().Snapshot(ctx, id)
 	if !ok {
 		return "", errDirectionUnavailable
 	}
@@ -485,20 +487,19 @@ func (s *Service) toolDirectionGet(ctx context.Context, self string, args json.R
 	if err := s.ensureTodosLoaded(ctx); err != nil {
 		return "", err
 	}
-	var workspaces []string
-	if d.Project != "" {
-		if kb, err := s.knowledge.Get(ctx); err == nil && kb != nil {
-			if p, ok := kbProjectBySlug(kb, d.Project); ok {
-				workspaces = p.Dirs
-			}
-		}
-	}
 	names := s.todoDirectionLabels(ctx, cfg)
-	project := cmp.Or(d.Project, s.directions.projects.Project(ctx, s.store(), id))
+	project := cmp.Or(d.Project, s.convProjects.Project(ctx, s.store(), id))
 	name := cmp.Or(names[id], s.leaderNames(ctx, []string{id})[id])
 	out := convpins.NewDirectionOverview(id, name, project, d.Notes, d.AutoReviewPolicy, d.EndedAt)
 	out.SetProgress(d.Progress)
-	out.ProjectDirs(workspaces, private)
+	if d.Project != "" {
+		if kb, err := s.knowledge.Get(ctx); err == nil && kb != nil {
+			if p, ok := kbProjectBySlug(kb, d.Project); ok {
+				out.ProjectDirs(p.Dirs, private)
+			}
+		}
+	}
+	out.SetProjectWorkspaces(s.knowledge.ProjectWorkspaces(ctx, project, allowWorkspaces))
 	sessions, err := s.directionReadSessions(ctx, cfg, id, false, private)
 	if err != nil {
 		return "", err

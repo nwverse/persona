@@ -1,5 +1,6 @@
 import SwiftUI
 import PersonaWire
+import PersonaExtensionWire
 #if canImport(PersonaNavigationSchedules)
 import PersonaNavigationSchedules
 #endif
@@ -98,10 +99,12 @@ struct MorePage: View {
         let cards = Self.visibleCards(
             main: pages,
             away: catalog.away,
-            omitting: nav.snapshot.sidebarOmitted,
+            omitting: nav.effectiveSidebarOmitted(features: model.hubFeatures),
             enabling: nav.effectiveSidebarEnabled(features: model.hubFeatures),
             healthExtensionBacked: SidebarNavigationCatalog.hasHealthExtensionHomeSlot(in: ExtensionSlots.shared.pages),
-            arrangement: nav.confirmedArrangement
+            arrangement: nav.confirmedArrangement,
+            legacySidebar: nav.usesLegacySidebarVisibility(features: model.hubFeatures),
+            places: .current
         )
         #else
         let cards = (main: pages, away: catalog.away)
@@ -186,54 +189,70 @@ struct MorePage: View {
     }
 
     private var searchField: some View {
-        Self.searchInput(query: $query, focused: $searching)
-            .padding(.horizontal, Theme.Space.l)
-            .frame(minHeight: Theme.Size.tapTarget)
-            .chromeSurface(in: Capsule())
-            .padding(.horizontal, Theme.Space.l)
-            .padding(.bottom, Theme.Space.s)
+        SearchCapsuleField(
+            prompt: String(localized: "shell.more.search", defaultValue: "Search", comment: "The More tab's search field: narrows the pages by name"),
+            text: $query,
+            focused: $searching,
+            surface: .chrome(minHeight: Theme.Size.tapTarget),
+            horizontalPadding: Theme.Space.l,
+            font: Theme.Font.body,
+            iconHiddenFromAccessibility: true,
+            clearSymbol: Theme.Icon.close,
+            clearTint: .secondary,
+            clearLabel: String(localized: "Clear"),
+            fieldID: "more-search"
+        )
+        .padding(.horizontal, Theme.Space.l)
+        .padding(.bottom, Theme.Space.s)
     }
 
+    @ViewBuilder
     static func searchInput(query: Binding<String>, focused: FocusState<Bool>.Binding,
                             phoneHint: Color? = nil, height: CGFloat = Theme.Size.tapTarget) -> some View {
-        let phone = phoneHint != nil
-        let centered = phone && query.wrappedValue.isEmpty
-        let prompt = phoneHint.map { Text("shell.more.search").foregroundColor($0) }
-        let field = TextField(String(localized: "shell.more.search", defaultValue: "Search", comment: "The More tab's search field: narrows the pages by name"),
-                              text: query, prompt: prompt)
-            .focused(focused)
-            .multilineTextAlignment(centered ? .center : .leading)
-            .submitLabel(.search)
-            .accessibilityIdentifier("more-search")
-        return HStack(spacing: phone ? Theme.Space.flush : Theme.Space.s) {
-            if phone {
-                field.textInputAutocapitalization(.never).autocorrectionDisabled()
+        if let phoneHint {
+            let centered = query.wrappedValue.isEmpty
+            let prompt = Text("shell.more.search").foregroundColor(phoneHint)
+            HStack(spacing: Theme.Space.flush) {
+                TextField(String(localized: "shell.more.search", defaultValue: "Search", comment: "The More tab's search field: narrows the pages by name"),
+                          text: query, prompt: prompt)
+                    .focused(focused)
+                    .multilineTextAlignment(centered ? .center : .leading)
+                    .submitLabel(.search)
+                    .accessibilityIdentifier("more-search")
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
                     .padding(.leading, centered ? Theme.Space.flush : Theme.Space.xs + Theme.Size.tapTarget)
                     .frame(maxWidth: .infinity, minHeight: height)
                     .contentShape(.capsule)
-            } else {
-                ThemedIcon(Theme.Icon.search).foregroundStyle(.secondary).accessibilityHidden(true)
-                field
-            }
-            if !query.wrappedValue.isEmpty {
-                Button {
-                    query.wrappedValue = ""
-                    if phone { focused.wrappedValue = true }
-                } label: {
-                    if phone {
+                if !query.wrappedValue.isEmpty {
+                    Button {
+                        query.wrappedValue = ""
+                        focused.wrappedValue = true
+                    } label: {
                         ThemedIcon(Theme.Icon.clear).foregroundStyle(.secondary)
                             .frame(width: Theme.Size.tapTarget, height: Theme.Size.tapTarget).contentShape(.circle)
-                    } else {
-                        ThemedIcon(Theme.Icon.close).foregroundStyle(.secondary).contentShape(.rect)
                     }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(String(localized: "Clear"))
+                    .accessibilityIdentifier("more-search-clear")
+                    .padding(.trailing, Theme.Space.xs)
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel(String(localized: "Clear"))
-                .accessibilityIdentifier("more-search-clear", isEnabled: phone)
-                .padding(.trailing, phone ? Theme.Space.xs : Theme.Space.flush)
             }
+            .font(Theme.Font.body)
+        } else {
+            SearchCapsuleField(
+                prompt: String(localized: "shell.more.search", defaultValue: "Search", comment: "The More tab's search field: narrows the pages by name"),
+                text: query,
+                focused: focused,
+                surface: .plain(adaptBeautifulUI: false),
+                font: Theme.Font.body,
+                iconHiddenFromAccessibility: true,
+                clearSymbol: Theme.Icon.close,
+                clearTint: .secondary,
+                clearLabel: String(localized: "Clear"),
+                fieldID: "more-search"
+            )
         }
-        .font(Theme.Font.body)
     }
 
     /// Two columns of cards in rows, each row as tall as its taller card and both cards offered that height, so the two
@@ -311,7 +330,12 @@ struct MorePage: View {
                  symbol: Theme.Icon.overview, color: Theme.Hue.amber, target: .route(.overview)),
         ]
         #if os(iOS)
-        if RecordingModule.showsLibrary {
+        #if canImport(PersonaNavigationSchedules)
+        let offersMeetings = SidebarPlaceAvailability.current.offers("recordings")
+        #else
+        let offersMeetings = RecordingModule.showsLibrary || RecordingCapture.shared.state != .idle
+        #endif
+        if offersMeetings {
             main.append(Card(id: "recordings", title: MeetingWords.place, symbol: Theme.Icon.meeting, color: Theme.Hue.slate, target: .route(.recordings)))
         }
         #endif
@@ -346,9 +370,10 @@ struct MorePage: View {
     }
 
     #if os(iOS) && canImport(PersonaNavigationSchedules)
-    /// Apply v2 opt-in visibility (`sidebar_enabled`) and omissions (`sidebar_omitted`) to both grids after resolving
-    /// pins from the complete catalog. Built-in cards stay hidden unless explicitly enabled (and not omitted);
-    /// extension cards (`p:`) stay visible unless omitted.
+    /// Apply place availability, v2 opt-in visibility (`sidebar_enabled`), and omissions (`sidebar_omitted`) to both
+    /// grids after resolving pins from the complete catalog. Optional sidebar cards (built-in and extension `p:`) stay
+    /// hidden unless explicitly enabled (and not omitted), while offered Meetings (`recordings`) stays visible unless
+    /// explicitly omitted (#13430, #15214, #48742).
     static func visibleCards(
         main: [Card],
         away: [Card],
@@ -356,13 +381,15 @@ struct MorePage: View {
         enabling enabled: Set<NavigationPageID> = [],
         healthExtensionBacked: Bool = false,
         arrangement: NavigationArrangement? = nil,
-        placementRule: HealthExtensionPlacementRule = .production
+        placementRule: HealthExtensionPlacementRule = .production,
+        legacySidebar: Bool = false,
+        places: SidebarPlaceAvailability = .allOffered
     ) -> (main: [Card], away: [Card]) {
         func included(_ card: Card) -> Bool {
-            SidebarNavigationCatalog.showsEntry(
+            places.offers(card.id) && SidebarNavigationCatalog.showsEntry(
                 card.id, omitting: omitted, enabling: enabled,
                 healthExtensionBacked: healthExtensionBacked, arrangement: arrangement,
-                placementRule: placementRule
+                placementRule: placementRule, legacySidebar: legacySidebar
             )
         }
         return (main.filter(included), away.filter(included))

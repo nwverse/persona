@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/settings/timezone"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance/acceptancetest"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -172,7 +173,7 @@ func TestTodosV2AttentionPrefsValidationAndPersistence(t *testing.T) {
 		t.Fatalf("unchanged set digest: ch=%+v err=%v", ch, err)
 	}
 
-	// Valid sets persist via apply and advance s.trevision.writes.
+	// Valid sets persist via apply and advance s.revision.Writes.
 	for _, tc := range []struct {
 		key     string
 		raw     string
@@ -182,7 +183,7 @@ func TestTodosV2AttentionPrefsValidationAndPersistence(t *testing.T) {
 		{todosV2DigestWindowMinutesSettingKey, `120`, "120"},
 		{todosV2QuietHoursSettingKey, `""`, ""},
 	} {
-		beforeWrites := s.trevision.writes.Load()
+		beforeWrites := s.revision.Writes()
 		ch, err := byKey[tc.key].set(ctx, json.RawMessage(tc.raw))
 		if err != nil || ch == nil || ch.apply == nil {
 			t.Fatalf("prepare set %s=%s: ch=%+v err=%v", tc.key, tc.raw, ch, err)
@@ -194,7 +195,7 @@ func TestTodosV2AttentionPrefsValidationAndPersistence(t *testing.T) {
 		if err != nil || got != tc.wantGet {
 			t.Fatalf("get %s after set %s: (%q, %v), want %q", tc.key, tc.raw, got, err, tc.wantGet)
 		}
-		if afterWrites := s.trevision.writes.Load(); afterWrites <= beforeWrites {
+		if afterWrites := s.revision.Writes(); afterWrites <= beforeWrites {
 			t.Fatalf("apply %s=%s did not trigger todosChanged", tc.key, tc.raw)
 		}
 	}
@@ -213,7 +214,7 @@ func TestTodosV2AttentionPushGateQuietHoursAndImmunity(t *testing.T) {
 	win30 := 30
 	if _, err := s.updateSettings(ctx, func(v *Settings) error {
 		v.TodosV2 = &off
-		v.Timezone = "Asia/Shanghai"
+		v.Zone = timezone.Named("Asia/Shanghai")
 		v.TodosV2QuietHours = "22:00-08:00"
 		v.TodosV2DigestWindowMinutes = &win30
 		return nil

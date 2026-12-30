@@ -209,6 +209,8 @@ go server/internal/assistant/cardburst core
 go server/internal/assistant/cardburst/integration core
 go server/internal/assistant/cardpolicy core
 go server/internal/assistant/cardpolicy/cardledger core
+go server/internal/assistant/conversation/cardbook core
+go server/internal/assistant/conversation/cardbook/cardbooktest core
 go server/internal/assistant/conversation/cardroute core
 go server/internal/assistant/cardreceipt core
 go server/internal/assistant/cardreport core
@@ -232,7 +234,11 @@ go server/internal/assistant/codexq/codexqtest core
 go server/internal/assistant/commandgate core
 go server/internal/assistant/convattention core
 go server/internal/assistant/conversation/archive core
+go server/internal/assistant/conversation/channels core
+go server/internal/assistant/conversation/direction core
+go server/internal/assistant/conversation/direction/directiontest core
 go server/internal/assistant/conversation/mainchat core
+go server/internal/assistant/conversation/origins core
 go server/internal/assistant/conversation/relay core
 go server/internal/assistant/conversation/titles core
 go server/internal/assistant/conversationhistory core
@@ -242,6 +248,7 @@ go server/internal/assistant/conversationtopics/topicprogress core
 go server/internal/assistant/convorganize core
 go server/internal/assistant/convpins core
 go server/internal/assistant/convpins/integration core
+go server/internal/assistant/convpins/pintest core
 go server/internal/assistant/convproject core
 go server/internal/assistant/convswitch core
 go server/internal/assistant/convswitch/integration core
@@ -410,7 +417,6 @@ go server/internal/assistant/mcpdiscovery/mcpdiscoverytest core
 go server/internal/assistant/mcpwaitreport core
 go server/internal/assistant/meetingbook core
 go server/internal/assistant/meetingbook/integration core
-go server/internal/assistant/meetingbook/meetingbooktest core
 go server/internal/assistant/meetingtools core
 go server/internal/assistant/memoryapp core
 go server/internal/assistant/memorycontrols core
@@ -552,14 +558,30 @@ go server/internal/assistant/sessionspatch core
 go server/internal/assistant/settingcard core
 go server/internal/assistant/settings core
 go server/internal/assistant/settings/describe core
+go server/internal/assistant/settings/standing core
+go server/internal/assistant/settings/standing/standingtest core
 go server/internal/assistant/settings/dispatchcatalog core
+go server/internal/assistant/settings/featurechoice core
+go server/internal/assistant/settings/featurechoice/choicetest core
 go server/internal/assistant/settings/cachekeepalive core
+go server/internal/assistant/settings/promptprofile core
+go server/internal/assistant/settings/mainbackground core
+go server/internal/assistant/settings/supervisionprompt core
+go server/internal/assistant/settings/taskquiet core
+go server/internal/assistant/settings/timezone core
+go server/internal/assistant/settings/toolbudget core
 go server/internal/assistant/settings/doneclose core
 go server/internal/assistant/settings/idlecompact core
 go server/internal/assistant/settings/integration core
+go server/internal/assistant/settings/migrate core
 go server/internal/assistant/settings/modelprose core
+go server/internal/assistant/settings/modulevalues core
+go server/internal/assistant/settings/permissions core
 go server/internal/assistant/settings/processpolicy core
+go server/internal/assistant/settings/prvalidation core
+go server/internal/assistant/settings/retired core
 go server/internal/assistant/settings/rolefield core
+go server/internal/assistant/settings/savedtest core
 go server/internal/assistant/settingsmeta core
 go server/internal/assistant/setuproutes core
 go server/internal/assistant/sharedelegation core
@@ -599,6 +621,9 @@ go server/internal/assistant/task core
 go server/internal/assistant/task/acceptance core
 go server/internal/assistant/task/acceptance/acceptancetest core
 go server/internal/assistant/task/afterwake core
+go server/internal/assistant/task/background core
+go server/internal/assistant/task/background/backgroundtest core
+go server/internal/assistant/task/background/internal/door core
 go server/internal/assistant/task/briefs core
 go server/internal/assistant/task/briefs/briefstest core
 go server/internal/assistant/task/events core
@@ -608,6 +633,9 @@ go server/internal/assistant/task/lifecycleapi core
 go server/internal/assistant/task/lifecycleapi/integration core
 go server/internal/assistant/task/links core
 go server/internal/assistant/task/links/linksadapt core
+go server/internal/assistant/task/orphans core
+go server/internal/assistant/task/orphans/internal/door core
+go server/internal/assistant/task/orphans/orphantest core
 go server/internal/assistant/task/permconfirm core
 go server/internal/assistant/task/planproposal core
 go server/internal/assistant/task/planproposal/integration core
@@ -615,10 +643,13 @@ go server/internal/assistant/task/projection core
 go server/internal/assistant/task/projection/integration core
 go server/internal/assistant/task/records core
 go server/internal/assistant/task/recovery core
+go server/internal/assistant/task/reports core
+go server/internal/assistant/task/revision core
 go server/internal/assistant/task/rounds core
 go server/internal/assistant/task/rounds/integration core
 # The Task Kernel HTTP catalog includes reads and commands on the shared ledger.
 go server/internal/assistant/task/routes core
+go server/internal/assistant/task/stages core
 go server/internal/assistant/task/supervision core
 go server/internal/assistant/task/supervisionpolicy core
 go server/internal/assistant/task/taskapp core
@@ -626,6 +657,7 @@ go server/internal/assistant/task/taskapp/integration core
 go server/internal/assistant/task/taskapp/roundbind core
 go server/internal/assistant/task/taskfiles core
 go server/internal/assistant/task/workspace core
+go server/internal/assistant/task/workspace/boardtest core
 go server/internal/assistant/threadguard core
 go server/internal/assistant/titleguard core
 go server/internal/assistant/titlelang core
@@ -796,6 +828,7 @@ go server/internal/extension/serve core
 go server/internal/extension/sourcevalidate core
 go server/internal/extension/uistream core
 go server/internal/extmgr core
+go server/internal/extmgr/agentprefix core
 go server/internal/extmgr/aggregatecursor core
 go server/internal/extmgr/autohandoff core
 go server/internal/extmgr/botguard core
@@ -812,11 +845,13 @@ go server/internal/extmgr/mailhost core
 go server/internal/extmgr/memoryhost core
 go server/internal/extmgr/memoryrpc core
 go server/internal/extmgr/nodecallback core
+go server/internal/extmgr/outboundhooks core
 go server/internal/extmgr/owneraction core
 go server/internal/extmgr/procdrain core
 go server/internal/extmgr/settingspatch core
 go server/internal/extmgr/sourcesubs core
 go server/internal/extmgr/storage core
+go server/internal/extmgr/twinmigrate core
 go server/internal/extmgr/xcall core
 go server/internal/extsignal core
 go server/internal/extwire core
@@ -846,6 +881,7 @@ go server/internal/hub/files/archivehttp core
 go server/internal/hub/files/archivehttp/archivetest core
 go server/internal/hub/files/downloadtest core
 go server/internal/hub/files/servemime core
+go server/internal/hub/files/uploadstream core
 go server/internal/hub/httpauth core
 go server/internal/hub/httpauth/healthstatus core
 go server/internal/hub/hubttft core
@@ -854,6 +890,7 @@ go server/internal/hub/inboxdelta/deltatest core
 go server/internal/hub/jsoncut core
 go server/internal/hub/lookupload core
 go server/internal/hub/machinecards core
+go server/internal/hub/machinecards/assignment core
 go server/internal/hub/machinecards/keptentry core
 go server/internal/hub/machineremove core
 go server/internal/hub/peercount core
@@ -1030,6 +1067,7 @@ go server/internal/node/assistant/tuisubmit core
 go server/internal/node/assistant/tuisubmit/tuisubmittest core
 go server/internal/node/assistant/turnend core
 go server/internal/node/assistantrecovery core
+go server/internal/node/botmuxcursortest core
 go server/internal/node/checkpointrewind core
 go server/internal/node/clipshare core
 go server/internal/node/codexapptest core
@@ -1061,6 +1099,8 @@ go server/internal/node/larkgateport core
 go server/internal/node/launchhook core
 go server/internal/node/localclitest core
 go server/internal/node/localext core
+go server/internal/node/localext/pluginlease core
+go server/internal/node/localext/program core
 go server/internal/node/machineops core
 go server/internal/node/machineops/displays core
 go server/internal/node/machineops/doctor core
@@ -1083,6 +1123,7 @@ go server/internal/node/peerrelaytest core
 go server/internal/node/planstarttest core
 go server/internal/node/preview/local core
 go server/internal/node/resident core
+go server/internal/node/resident/update core
 go server/internal/node/resumesignintest core
 go server/internal/node/rewindtest core
 go server/internal/node/runtimeextras core
@@ -1171,6 +1212,7 @@ go server/internal/scriptcli core
 go server/internal/scriptnotify core
 go server/internal/secretkey core
 go server/internal/secretref core
+go server/internal/secretref/scrub core
 go server/internal/selfprofile core
 go server/internal/sessionhandoff core
 go server/internal/sessionhistory core
@@ -1263,6 +1305,7 @@ go server/scripts/pushrec core
 go server/scripts/transcribelive voice
 go server/internal/lark lark
 go server/internal/screen core
+go server/internal/screen/capture core
 go server/internal/protectedapps computer-use
 # --- Apple ------------------------------------------------------------------------------------------------------
 apple apple/AboutVersionAccessibilityHost core
@@ -1311,6 +1354,8 @@ apple apple/Persona/Views/Knowledge knowledge-ui
 apple apple/Persona/Views/Mail mail
 apple apple/Packages/BeautifulUI appearance-styles
 apple apple/Packages/PersonaAgentSwitch core
+apple apple/Packages/PersonaAppCore core
+apple apple/Packages/PersonaClientInfo core
 apple apple/Packages/PersonaCore core
 apple apple/Packages/PersonaInputKit core
 apple apple/Packages/PersonaIntegrations core
@@ -1319,6 +1364,7 @@ apple apple/Packages/PersonaModuleAPI core
 apple apple/Packages/PersonaNavigationSchedules core
 apple apple/Packages/PersonaScreenCore screen-share
 apple apple/Packages/PersonaScreenKit screen-share
+apple apple/Packages/PersonaSettings core
 apple apple/Packages/PersonaSSH core
 apple apple/Packages/PersonaTerminalVT core
 apple apple/Packages/PersonaWire core

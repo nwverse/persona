@@ -75,11 +75,14 @@ headless android/core/terminal-vt
 headless android/core/terminal-vt-android
 headless apple/Packages/PersonaWire
 headless apple/Packages/PersonaAgentSwitch
+headless apple/Packages/PersonaAppCore
+headless apple/Packages/PersonaClientInfo
 headless apple/Packages/PersonaCore
 headless apple/Packages/PersonaTerminalVT
 headless apple/Packages/PersonaKit
 headless apple/Packages/TasksKernel/Sources/TasksKernel
 headless apple/Packages/PersonaNavigationSchedules
+headless apple/Packages/PersonaSettings
 headless web/src/core/ui-contracts
 headless web/src/lib/configuration
 # web/src/lib is one flat directory of ~1,160 files mixing protocol/store code with React hooks and presentation helpers.

@@ -188,6 +188,12 @@ for 24 hours. A row with no triage state keeps `phase` empty and carries only th
 when zero, so older clients and hubs remain compatible. Clients use the same counts for managed tasks and for
 runtime-native background agents instead of special-casing assistant conversations.
 
+An Assistant conversation supervising open tasks stays in the working phase after its own turn ends. When all
+remaining tasks are waiting, it shows background waiting. A worker report still awaiting review keeps the
+conversation active. A cancelled sibling cannot end other work. Closing the last task restores the stopped
+turn's usual unread or seen state. This follows the current supervisor even after a handoff. The counts above
+still belong to the origin. The runtime remains free to accept messages and supervisor wakes.
+
 ## Responsibilities (in the manager since 2026-11-04)
 
 Triage belongs to the **manager** (currently just one: the assistant process `personad assistant`, `server/internal/assistant/agents_*.go`). The hub is only a transport
@@ -425,9 +431,16 @@ later without sending.
   a participant waiting on agent/external/transient work without background activity. Interrupted task rows stay out
   of Needs you when the task is parked or closed. Archive visibility still follows
   new activity; it is not a substitute for the task-state filter.
-- Automatic continuation is on by default, independent of the main switch, and uses no triage model (`transient_retry`, #3208).
+- Automatic continuation after temporary model errors (`transient_retry`, #3208, #49873) is off unless explicitly enabled.
+  It works independently of the main switch. Each “Continue” uses another Agent turn without calling the triage model.
+  Before scheduling and again when the retry is due, Persona checks for an Assistant conversation, an eligible Inbox
+  conversation, a session Persona started, or an active link to an open to-do. A writable external terminal or desktop
+  session alone never qualifies. Removing its task link during backoff cancels the pending send.
   With the main switch off, the lists still show pending and stopped automatic retries.
-- Assistant conversations and managed Agents share the manager's durable retry scheduler (Refs #10444). Temporary network failures, timeouts, throttling and recoverable server errors allow up to four consecutive automatic continuations by default. Set a positive `agents.triage.max_retries` to change that limit. A launcher that health checks mark unusable stops the retries early. Authentication, permissions, invalid requests, missing models, usage limits, user decisions and repeated-tool-loop stops never enter this outage retry loop. Existing bounded unavailable-model, safeguards-refusal, gateway-quota and tool-search recovery keeps its own behavior.
+  During rolling upgrades, the manager always returns the effective boolean on successful triage GET and PUT requests.
+  A PUT that omits the field saves the previous effective value, including an explicit `false` for an unset preference.
+  Web and Voice interpret a missing field in a successful response from an older manager as its legacy default, on.
+- Assistant conversations and managed Agents share the manager's durable retry scheduler (Refs #10444). Temporary network failures, timeouts, throttling and recoverable server errors allow up to four consecutive automatic continuations by default. Set a positive `agents.triage.max_retries` to change that limit. Values of `0` or less are not a disable setting: they use the default `4`. A launcher that health checks mark unusable stops the retries early. Authentication, permissions, invalid requests, missing models, usage limits, user decisions and repeated-tool-loop stops never enter this outage retry loop. Existing bounded unavailable-model, safeguards-refusal, gateway-quota and tool-search recovery keeps its own behavior.
 - A runtime that already spent its retry budget or could not verify tool completion reports
   `turn_error_code: "runtime_retry_stopped"` on the transient failure (#19451). The manager leaves that turn for
   the user to resume. Scheduled runs and Inbox honor the same decision, including after a restart.
@@ -482,7 +495,9 @@ later without sending.
 ### Upstream invalid argument
 
 - The model service can answer a turn that planned tool calls with its bare generic HTTP 400: `INVALID_ARGUMENT (code 400):
-  Request contains an invalid argument.`, a provider error of `{"code": 400, "message": "Request contains an invalid
+  Request contains an invalid argument.` (or wrapped by Antigravity's transport prefix `transport error (InvalidArgument, HTTP
+  400): Request contains an invalid argument.`, alone, wrapping `INVALID_ARGUMENT (code 400): ...`, or after `API error
+  (attempt N): `), a provider error of `{"code": 400, "message": "Request contains an invalid
   argument.", "status": "INVALID_ARGUMENT"}` with no `details` (no `ErrorInfo` reason, no `BadRequest` field violation). None
   of the planned calls ran, and the same conversation usually goes on when asked again. The companion published every 4xx
   as `turn_error_kind: "user"` (#11742) and the word `400` is permanent for `modelretry.Permanent`, so the card read as a
@@ -499,7 +514,8 @@ later without sending.
 - The default tier never continues it by itself: `turnErrorTransient` is false for it, the triage stops on a
   `blocked · user` card (`upstream_invalid_argument_stopped`, `upstream_invalid_argument_ask`), and a node outage does
   not wake it.
-- Only the autonomous tier runs bounded automatic recovery (with `transient_retry` enabled): at most one continue on the
+- An external session without a Persona owner keeps the Switch model / Retry card when decision cards are enabled.
+  Only the autonomous tier runs bounded automatic recovery for managed sessions (with `transient_retry` enabled): at most one continue on the
   same model, then at most one continue on another healthy model of the same launcher (not in capacity cooldown, not out
   of quota, never a custom typed-in row), passed as `model` on that single send only (`session_work.retries` persists
   the count across restarts). The conversation's saved pick is never changed, and fixed-model conversations (the main
@@ -590,7 +606,7 @@ default, what to call something) the Agent can go on with its own judgment inste
   back to the terminal; the message names the minutes it actually waited. Both times are kept with the card, and a
   restart restores pending resumable cards with them, so the first check after a restart answers what came due
   meanwhile. Turning the setting on applies to questions already waiting too.
-- **Answers first win**: the timeout claims the card the way any answer does (`resolve`, under the fleet lock). An
+- **Answers first win**: the timeout claims the card the way any answer does (`resolve`, under the cards' lock). An
   answer from the owner, a supervisor or the assistant that came first stays, and a later one finds the card answered.
 
 Code: `server/internal/assistant/ask_timeout.go`; tests `ask_timeout_test.go`.
@@ -834,18 +850,17 @@ clips the feed itself (`server/internal/assistant/feedwindow`):
 The rule is the same for every caller: there is no exception by client build or user agent. A client that has
 already loaded the whole feed keeps it in memory until the app restarts; the bound applies from its next cold read.
 
-## Switches (requested 2026-11-05: all off by default)
+## Switches
 
-Triage calls a model after every stopped turn; continuation and wakeups also make the Agent run another turn on its own model. All consume the user's tokens. Therefore **everything defaults to off**,
-except two rules that need no triage model: `reply_reminder` and, since #3208, `transient_retry` (continuing a turn a transient error cut off only finishes what the user already asked for).
+Triage calls a model after every stopped turn; continuation and wakeups also make the Agent run another turn on its own model. All consume the user's tokens. All token-consuming switches default to off. Only the rule-based `reply_reminder` defaults to on.
 Users enable them under **Settings › Session Triage**. The switches are stored in settings `agents.triage` (read and written only by the manager); tool-loop detection is configured on the web:
 
 | Switch | Controls | Whose tokens it uses |
 | --- | --- | --- |
 | `enabled` Session Triage | Main switch: triage after a turn stops, show what it is waiting for, and stop counting completed work as Unread | Triage model (**Settings › Model Settings › Session Triage**, `agent.triage`, defaults to the Inbox triage model) |
 | `decide` Create decision cards | Turn the manager's rule-based stops (model errors, usage limits, ended wakes, closeouts on the user) into "Needs you" cards; never a reply's prose | No extra tokens |
-| `auto_continue` Continue automatically on errors | Automatically send continuation once a subscription's usage limit resets | Agent's model (resumes the interrupted turn) |
-| `transient_retry` Continue after transient errors (#3208) | Automatically send continuation after transient model API errors ("Transient errors: automatic continuation") | Agent's model. **On by default**, independent of the main switch |
+| `auto_continue` Continue after a usage limit resets | Automatically send continuation once a subscription's usage limit resets | Agent's model (resumes the interrupted turn) |
+| `transient_retry` Continue after transient errors (#3208) | Automatically send continuation after transient model API errors ("Transient errors: automatic continuation") | Agent's model. **Off by default**, independent of the main switch. Enable it in Web settings (**Agent check-ins**) or with `PUT /api/v1/agents/triage` |
 | `wake` Scheduled wakeups | Wake Agents waiting for deployment / CI / another Agent so they check for themselves | Agent's model (one turn per wakeup) |
 | `tool_loop` Detect tool loops | Offer to interrupt an agent repeating tool calls, excluding polling | Triage model (at most three checks per turn) |
 | `closeout` Ask for a closeout | Hold an Agent's stop once when a turn that did work ends without a closeout ("Closeout") | Agent's model (one more turn when the closeout is missing) |
@@ -853,10 +868,10 @@ Users enable them under **Settings › Session Triage**. The switches are stored
 | `reply_reminder` Remind when seen, unanswered (#5096) | One push when an Agent asking the user has waited `reply_reminder_minutes` (default 30) since they looked ([agent-states.md](../protocol/agent-states.md) "Awaiting your reply") | None: rules only. **On by default**, independent of the main switch |
 
 - Subswitches work only when the main switch is on (but `reply_reminder` and `transient_retry`). Disabling a switch takes effect immediately: Persona-created cards are removed, and queued retries / wakeups / status questions are not sent.
-- `GET / PUT /api/v1/agents/triage` (`{enabled, auto_continue, wake, decide, tool_loop, closeout, closeout_ask, reply_reminder, reply_reminder_minutes, transient_retry}`, forwarded by the hub to the manager; an extension granted `agents.read` may `GET` it, a scoped device may not, and the `PUT` is for full credentials only, #17851); changes broadcast `{"type":"agents.triage"}`. A PUT without `tool_loop`, `closeout`, `closeout_ask`, `reply_reminder`, `reply_reminder_minutes` (or with minutes 0) or `transient_retry` keeps their values for older apps; negative minutes go back to the default 30. While the saved switches cannot be read, such a PUT saves their defaults.
+- `GET / PUT /api/v1/agents/triage` (`{enabled, auto_continue, wake, decide, tool_loop, closeout, closeout_ask, reply_reminder, reply_reminder_minutes, transient_retry}`, forwarded by the hub to the manager; an extension granted `agents.read` may `GET` it, a scoped device may not, and the `PUT` is for full credentials only, #17851); changes broadcast `{"type":"agents.triage"}`. `transient_retry` is a boolean switch: `true` enables continuation, `false` disables it, and omitting it preserves the stored value. It remains effective when `enabled` is `false`. A PUT without `tool_loop`, `closeout`, `closeout_ask`, `reply_reminder`, `reply_reminder_minutes` (or with minutes 0) or `transient_retry` keeps their values for older apps; negative minutes go back to the default 30. While the saved switches cannot be read, such a PUT saves their defaults.
 - A `GET` whose first read of the database fails answers `503` with an `error` in the request's language (Chinese, English or Japanese) saying why, instead of returning the defaults as if they were the saved switches (#4553). Failures are not cached: the next request reads again. Switches once read or saved stay cached in memory; `manager.json`'s initial values apply only when the database really has no setting. Triage itself still falls back to the defaults when its own read fails, and `PUT` saves as before.
-- `agents.triage` in the manager's `manager.json` (`docs/operations/config.md` ("manager.json"); in hub.json before 2026-11-06) retains limits: `max_retries` (consecutive automatic continuations, default 4), `retry_base_seconds` (default 15), `account_exhaustion_max_retries` (default 0; the all-conversation account-pool policy in "Transient errors: automatic continuation"), `max_wakes` (default 6), `settle_seconds` (default 15), and `just_finished_hours` (default 3).
-  Hand edits take effect on manager restart (a hub restart for the built-in manager) or the next hello (a reconnect or `manager.updated`), as described by "Edits" in the configuration manual. Its triage switches are initial values only when settings have never been saved in the App (omitted means off). The manager reads this section itself and lays it over the hub's handshake reply (`assistantwire.Hello.Agents`); the hub no longer reads or sends it.
+- `agents.triage` in the manager's `manager.json` (`docs/operations/config.md` ("manager.json"); in hub.json before 2026-11-06) retains limits: `max_retries` (consecutive automatic continuations, default 4; only a positive integer overrides the default, so `0` and negative values fall back to `4`), `retry_base_seconds` (default 15), `account_exhaustion_max_retries` (default `0`, which disables that separate account-exhaustion continuation class; see "Transient errors: automatic continuation"), `max_wakes` (default 6), `settle_seconds` (default 15), and `just_finished_hours` (default 3).
+  Hand edits take effect on manager restart (a hub restart for the built-in manager) or the next hello (a reconnect or `manager.updated`), as described by "Edits" in the configuration manual. Its triage switches are initial values only when settings have never been saved in the App. An omitted switch defaults to off except for `reply_reminder`, which defaults to on. The manager reads this section itself and lays it over the hub's handshake reply (`assistantwire.Hello.Agents`); the hub no longer reads or sends it.
 
 ## Custody: who answers for an Agent
 

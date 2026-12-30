@@ -6,6 +6,7 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/wireids"
@@ -45,8 +46,10 @@ func TestExternalDefaults(t *testing.T) {
 				c.Context() || c.Extensions() || c.Language() || len(c.Launchers()) != 0 {
 				t.Fatalf("change %+v, explanation %+v -> %+v", c, was, now)
 			}
-			notes, voice := "", proto.OutboundVoiceGateModeOff
-			masked := Compare(base, in, Saved("b", "saved", &notes, &voice))
+			notes := ""
+			var voice outboundvoice.Settings
+			voice.SetMode(proto.OutboundVoiceGateModeOff)
+			masked := Compare(base, in, Saved("b", "saved", &notes, voice))
 			if masked.View() || masked.Profile() || masked.MCP() || masked.SetupRelays() {
 				t.Fatalf("masked fallback: %+v", masked)
 			}
@@ -58,7 +61,7 @@ func TestExternalDefaults(t *testing.T) {
 	}
 	h.Assistant.Machines[1] = "c"
 	dropped := merge("{}")
-	if c := Compare(base, dropped, Saved("b", "", nil, nil)); !c.Profile() || !c.Inventory() || !c.Context() || !c.MCP() || !c.SetupRelays() {
+	if c := Compare(base, dropped, Saved("b", "", nil, outboundvoice.Settings{})); !c.Profile() || !c.Inventory() || !c.Context() || !c.MCP() || !c.SetupRelays() {
 		t.Fatalf("lost prior inventory: %+v", c)
 	}
 }
@@ -73,7 +76,7 @@ func TestSourceConsumers(t *testing.T) {
 	base := merge()
 	h.Assistant.Launcher = "second"
 	next := merge()
-	v := Saved("", "", nil, nil)
+	v := Saved("", "", nil, outboundvoice.Settings{})
 	before, oldWhy := v.resolve(base)
 	after, newWhy := v.resolve(next)
 	if c := Compare(base, next, v); before == after || oldWhy != newWhy || !c.Profile() || c.MCP() || !c.SetupRelays() {
@@ -116,18 +119,19 @@ func TestSourceMCPRoute(t *testing.T) {
 func TestSourceViewAndSupervisionPin(t *testing.T) {
 	file := filepath.Join(t.TempDir(), "manager.json")
 	var files SourceFiles
-	merge := func(dream bool, minutes *int, local string) DomainInputs {
+	merge := func(dreamOff bool, minutes *int, local string) DomainInputs {
 		t.Helper()
 		if err := os.WriteFile(file, []byte(local), 0600); err != nil {
 			t.Fatal(err)
 		}
-		h := assistantwire.Hello{Assistant: assistantwire.Placement{MemoryDreaming: dream, SupervisionBatchMinutes: minutes}}
+		h := assistantwire.Hello{Assistant: assistantwire.Placement{MemoryDreamingOff: dreamOff, SupervisionBatchMinutes: minutes}}
 		_, in := files.Merge(h, file, 1440, t.Logf)
 		return in
 	}
 	off, on, halfHour, zero := false, true, 30, 0
 	base := merge(false, nil, "{}")
-	memory := merge(true, nil, "{}")
+	memoryOff := merge(true, nil, "{}")
+	localOn := merge(false, nil, `{"assistant":{"memory_dreaming":true}}`)
 	localOff := merge(false, nil, `{"assistant":{"memory_dreaming":false}}`)
 	pin := merge(false, &halfHour, "{}")
 	local := merge(false, nil, `{"assistant":{"supervision_batch_minutes":30}}`)
@@ -139,10 +143,11 @@ func TestSourceViewAndSupervisionPin(t *testing.T) {
 		saved          SavedDefaults
 		view, schedule bool
 	}{
-		{"memory fallback", base, memory, saved, true, false},
-		{"same value from file", base, localOff, saved, true, false},
-		{"saved off", base, memory, saved.WithPreferences(&off, nil), false, false},
-		{"saved on", memory, localOff, saved.WithPreferences(&on, nil), false, false},
+		{"memory fallback off", base, memoryOff, saved, true, false},
+		{"same value from file", base, localOn, saved, true, false},
+		{"file disables default", base, localOff, saved, true, false},
+		{"saved off", base, memoryOff, saved.WithPreferences(&off, nil), false, false},
+		{"saved on", memoryOff, localOff, saved.WithPreferences(&on, nil), false, false},
 		{"pin over equal saved value", base, pin, saved, true, true},
 		{"same pin from file", pin, local, saved, true, true},
 		{"hub masked by file", local, merge(false, &zero, `{"assistant":{"supervision_batch_minutes":30}}`), saved, false, false},

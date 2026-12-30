@@ -1,11 +1,13 @@
 package assistant
 
 import (
+	"cmp"
 	"context"
 	"net/http"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/ai"
+	"github.com/nwverse/persona/server/internal/assistant/feedwindow"
 	"github.com/nwverse/persona/server/internal/assistant/kbsent"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/meetingbook"
@@ -14,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/deeplink"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/kb"
+	"github.com/nwverse/persona/server/internal/knowledgeuihost"
 	"github.com/nwverse/persona/server/internal/moduleswitch"
 	"github.com/nwverse/persona/server/internal/recordingwire"
 )
@@ -64,7 +67,7 @@ func (h knowledgeHost) SavedZone(ctx context.Context) (*time.Location, bool) {
 	if !ok {
 		return nil, false
 	}
-	return zoneOf(v.Timezone), true
+	return v.Zone.Location(), true
 }
 func (h knowledgeHost) SavedOwnerAliases(ctx context.Context) ([]string, bool) {
 	v, ok := h.s.savedSettings(ctx)
@@ -88,7 +91,7 @@ func (h knowledgeHost) AttendResume(*kb.Engine) {}
 // DaySent is the knowledge base day p names, with the lines the user sent from Persona marked (kbsent): the core's,
 // with or without the knowledge history import's module.
 func (h knowledgeHost) DaySent(ctx context.Context, e *kb.Engine, p assistantwire.KBDayParams) (assistantwire.KBDayResult, error) {
-	return kbsent.Day(ctx, h.s.store(), dayStart, e, p)
+	return kbsent.Day(ctx, h.s.store(), feedwindow.DayStart, e, p)
 }
 func (h knowledgeHost) EveningClock() (int, int) {
 	ctx, cancel := context.WithTimeout(h.s.runCtx(), 5*time.Second)
@@ -126,19 +129,11 @@ func (h knowledgeHost) TaskLessonRoutes(engine func(http.ResponseWriter, *http.R
 // HistoryNotice pushes the knowledge history import's notice to the owner (knowledgeuihost.Host's Notify), counted
 // as the import's card.
 func (h knowledgeHost) HistoryNotice(ctx context.Context, title, body string) {
-	// Keep the request visible in the notification log even when the hub
-	// holds the push or cannot accept it.
-	id := "ntf_" + randomHex(8)
-	res, err := h.s.pushResult(withCard(ctx, cardKBHistory), Notification{
-		ID: id, Subtitle: "Persona", Title: title, Body: body, Level: "P1", Link: deeplink.Knowledge(""),
-	})
-	var reason string
-	if err != nil {
-		reason = err.Error()
+	id, _ := ctx.Value(knowledgeuihost.NoticeKey{}).(string)
+	if id != "" && !h.s.notifyLog().ClaimOnce(ctx, id) {
+		return
 	}
-	h.s.recordNotification(ctx, notificationEntry{id: id, kind: assistantwire.NotificationKindNotifyUser,
-		source: cardKBHistory, title: title, body: body, pushLevel: "P1", needsOwner: true,
-		held: res.Held, heldReason: res.Reason, deliveryFailed: err != nil, deliveryReason: reason})
+	_ = h.s.ownerNotice(ctx, cardKBHistory, cmp.Or(id, "ntf_"+randomHex(8)), title, body, "", deeplink.Knowledge(""))
 }
 func (h knowledgeHost) OutageNotice(ctx context.Context, id, title, body string) error {
 	return h.s.ownerNotice(ctx, cardKBOutage, id, title, body, "kb-outage:"+id, deeplink.Knowledge(""))
@@ -151,10 +146,14 @@ func (s *Service) ownerNotice(ctx context.Context, source, id, title, body, rela
 		ID: id, Subtitle: "Persona", DeviceID: cfg.MachineID, SessionID: cfg.Main,
 		Title: title, Body: body, Level: "P1", RelatedKey: related, Link: link,
 	})
-	if err == nil {
+	if err == nil || source == cardKBHistory {
+		var reason string
+		if err != nil {
+			reason = err.Error()
+		}
 		s.recordNotification(ctx, notificationEntry{id: id, pushLevel: "P1", kind: assistantwire.NotificationKindNotifyUser,
 			source: source, title: title, body: body, machineID: cfg.MachineID, sessionID: cfg.Main,
-			held: res.Held, heldReason: res.Reason})
+			held: res.Held, heldReason: res.Reason, needsOwner: source == cardKBHistory, deliveryFailed: err != nil, deliveryReason: reason})
 	}
 	return err
 }

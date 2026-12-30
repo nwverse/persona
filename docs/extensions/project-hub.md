@@ -81,7 +81,7 @@ After installing and enabling Project Hub, point `~/bin/project-hub` (or `PERSON
 
 ```sh
 mkdir -p ~/bin
-ln -sf ~/.persona/extensions/installed/project-hub/0.9.0/bin/project-hub-linux-amd64 ~/bin/project-hub
+ln -sf ~/.persona/extensions/installed/project-hub/0.9.3/bin/project-hub-linux-amd64 ~/bin/project-hub
 ~/bin/project-hub --help
 ```
 
@@ -94,7 +94,7 @@ Replace `linux-amd64` with your platform (`linux-arm64`, `darwin-arm64`, or `dar
 
 ## Offline and online behavior
 
-- **Offline Web UI bundle**: All assets under `web/privileged/board/` are sealed in `persona-extension.json` with SHA-256 digests and byte counts, make zero external network requests, and render untrusted text and Markdown strictly via DOM text APIs.
+- **Offline Web UI bundle**: All assets under `extensions/project-hub/web/privileged/board/` are sealed in `persona-extension.json` with SHA-256 digests and byte counts, make zero external network requests, and render untrusted text and Markdown strictly via DOM text APIs.
 - **Online Hub mode**: Connects through the scoped Extension SDK protocol for live sessions, to-dos, leaders, knowledge-base previews, and optional model/meeting sync.
 - **Controlled knowledge-base write-back**: Every knowledge-base mutation requires a fresh `projecthub_kb_preview` revision, explicit field selection, owner approval, and supports `undo` (`restore` or `unlock`).
 

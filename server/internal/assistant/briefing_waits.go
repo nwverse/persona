@@ -65,7 +65,7 @@ func (s *Service) briefDirections(ctx context.Context, now time.Time, l i18n.Lan
 	pending := s.pendingInteractions()
 	for i := range pending {
 		ix := &pending[i]
-		if s.interactionEnded(ix.ID) || now.Sub(ix.CreatedAt) < waits.CardAfter() {
+		if s.channels().Over(ix.ID) || now.Sub(ix.CreatedAt) < waits.CardAfter() {
 			continue
 		}
 		if t, ok := s.todoOfSession(ctx, ix.MachineID, ix.SessionID); ok {
@@ -229,21 +229,17 @@ func (s *Service) briefTaskWait(ctx context.Context, t Todo, agents []proto.Sess
 		if known {
 			if o, orphan := taskOrphan(t, oa, now); orphan {
 				since := now
-				if old, ok := s.orphanOf(t.ID); ok && !old.Since.IsZero() {
-					since = old.Since
-				} else {
-					s.orphans.mu.Lock()
-					if at := s.orphans.seen[t.ID]; !at.IsZero() {
-						since = at
-					}
-					s.orphans.mu.Unlock()
+				if old, ok := s.orphans.Snapshot(t.ID); ok && !old.Since().IsZero() {
+					since = old.Since()
+				} else if at := s.orphans.SeenAt(t.ID); !at.IsZero() {
+					since = at
 				}
 				// On first discovery a closed session already has a last activity time.
-				if o.Reason != orphanOffline && since.Equal(now) && !moved.IsZero() && moved.Before(since) {
+				if o.Reason() != orphanOffline && since.Equal(now) && !moved.IsZero() && moved.Before(since) {
 					since = moved
 				}
-				if o.Reason != orphanOffline || now.Sub(since) >= waits.OrphanAfter() {
-					base.Kind, base.WaitingOn, base.Since, base.Reason = "orphaned", "technical", since, o.Reason
+				if o.Reason() != orphanOffline || now.Sub(since) >= waits.OrphanAfter() {
+					base.Kind, base.WaitingOn, base.Since, base.Reason = "orphaned", "technical", since, o.Reason()
 					return base, true
 				}
 			}

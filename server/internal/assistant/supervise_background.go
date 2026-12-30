@@ -6,10 +6,11 @@ import (
 	"errors"
 	"maps"
 	"slices"
-	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
@@ -19,22 +20,6 @@ import (
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
-
-// The independent reviewer and the legacy notices it may finish share one built-in conversation.
-type backgroundBook struct {
-	mu       sync.Mutex
-	rounds   superviseRounds
-	reviewer supervisequeue.Reviewer
-}
-
-// backgroundOutgrownIDs snapshots the explicit outgrown marks (rounds.outgrown): a reviewer that cannot start another
-// clean round is concrete retirement evidence for the backstop sweep.
-func (b *backgroundBook) backgroundOutgrownIDs() []string {
-	r := &b.rounds
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return slices.Sorted(maps.Keys(r.outgrown))
-}
 
 // backgroundGrace is how long after its start a legacy background conversation counts as there without its machine
 var backgroundGrace = 2 * time.Minute
@@ -62,28 +47,23 @@ func (s *Service) mainSupervisesOwnTasks(ctx context.Context) bool {
 	return !s.independentSupervision(s.settings(ctx))
 }
 
-// independentFollowup delegates only unaddressed, ordinary work. A stored assignment, a card,
-// a decision or a start remedy must never gain a second recipient. Keep the task's stable owner
-// and origin on Main. Only a real delivery grants the reviewer access to that task.
+// Independent follow-up keeps the ledger on Main. Failed starts have a terminal
+// timestamp even though the supervisor still needs to inspect them.
 func (s *Service) independentFollowup(cfg Settings, g superviseSignal) bool {
-	if !s.independentSupervision(cfg) || cfg.Main == "" || g.Todo == "" || g.To != "" || g.Recipient != "" ||
-		g.P0 || g.Handoff || g.Breaker != nil || g.TaskResultID != "" || g.BgJob != nil || g.OriginOnly {
-		return false
-	}
-	switch g.Kind {
-	case sigReport:
-		if g.Report == upReportBlocked || g.Report == upReportQuestion {
-			return false
-		}
-	case sigReview, sigIdle, sigUnjudged, sigAllStopped, sigReviewNudge, sigEstimateDue, sigOverdue,
-		sigPRConflict, sigDraftPR, sigPREvent, sigPRMerged, sigParkedDue:
-	default:
+	if !s.independentSupervision(cfg) || cfg.Main == "" || g.Todo == "" || g.P0 || g.decisionHandback() ||
+		g.Breaker != nil || g.TaskResultID != "" || g.BgJob != nil || g.OriginOnly ||
+		!supervisequeue.IndependentNotice(g.Kind, g.To, g.Recipient, cfg.Main, cfg.BackgroundSupervisor) {
 		return false
 	}
 	t, ok := s.todoNow(g.Todo)
-	return ok && t.DoneAt == nil && !t.Cancelled() && t.Origin == cfg.Main && t.Supervision != nil && t.Supervision.Supervisor == cfg.Main &&
-		!t.Supervision.assigned() && !t.isConcern() && t.DirectionID == "" && (t.PlanID != "" || len(t.Agents) != 0) &&
-		t.CreatedAt.After(*cfg.IndependentSupervisionSince) && t.Supervision.state(t) != reviewNeedsUser
+	if !ok || t.Cancelled() || t.Origin != cfg.Main || t.Supervision == nil || t.Supervision.Supervisor != cfg.Main ||
+		t.Supervision.assigned() || t.isConcern() || t.DirectionID != "" || !t.CreatedAt.After(*cfg.IndependentSupervisionSince) {
+		return false
+	}
+	if t.failedStart() {
+		return g.Kind == sigFailed || g.Kind == sigStuck
+	}
+	return t.DoneAt == nil && (t.PlanID != "" || len(t.Agents) != 0) && (g.Kind != sigFailed || g.Remedying)
 }
 
 // Prepare outside the delivery locks. A shared cold start can migrate the old reviewer's
@@ -106,7 +86,7 @@ func (s *Service) prepareIndependentReviewer(ctx context.Context) string {
 		probe, cancel := context.WithTimeout(ctx, 5*time.Second)
 		defer cancel()
 		id, machine, ok := s.resolveBackgroundReviewer(probe, cfg.Main)
-		if ok && s.sameMachine(machine, cfg.MachineID) {
+		if ok && id != cfg.Main && s.sameMachine(machine, cfg.MachineID) {
 			return id
 		}
 		break
@@ -175,8 +155,8 @@ func (s *Service) legacyBackgroundNotice(ctx context.Context, self, todoID strin
 }
 
 // legacyBackgroundTold is the record of the old background notices, saved with the queue that holds them.
-func (s *Service) legacyBackgroundTold() relay.Outbox[relayMsg, bool] {
-	return relayOutbox(s, func(st *relayState) *map[string]bool { return &st.LegacyBackground })
+func (s *Service) legacyBackgroundTold(candidate ...*relayState) relay.Outbox[relayMsg, bool] {
+	return relayOutbox(s, func(st *relayState) *map[string]bool { return &st.LegacyBackground }, candidate...)
 }
 
 // noMainOriginFallback identifies only the new delivery fallback that must not become closeout evidence. conversation
@@ -231,25 +211,24 @@ func (s *Service) followUpWords(ctx context.Context, self, supervisor, task stri
 
 // ensureBackground confirms the selected reviewer can start another round.
 func (s *Service) ensureBackground(ctx context.Context) (id, gone string) {
-	b := &s.background
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	cfg := s.settings(ctx)
-	if !s.backgroundOn(cfg) || cfg.Main == "" || cfg.MachineID == "" {
-		return "", ""
-	}
-	id = cfg.BackgroundSupervisor
-	if id == "" || id == cfg.Main {
-		return "", ""
-	}
-	if cfg.BackgroundSupervisorMachineID == cfg.MachineID && s.backgroundThere(ctx, cfg, id) {
-		if why := s.backgroundOutgrown(ctx, cfg, id); why != "" {
-			s.logf("supervise: the legacy background supervisor %s cannot start another clean round (%s); its unread work moves to main", short(id), why)
-			return "", id
+	return s.background.CheckReviewer(func() (id, gone string) {
+		cfg := s.settings(ctx)
+		if !s.backgroundOn(cfg) || cfg.Main == "" || cfg.MachineID == "" {
+			return "", ""
 		}
-		return id, ""
-	}
-	return "", id
+		id = cfg.BackgroundSupervisor
+		if id == "" || id == cfg.Main {
+			return "", ""
+		}
+		if cfg.BackgroundSupervisorMachineID == cfg.MachineID && s.backgroundThere(ctx, cfg, id) {
+			if why := s.backgroundOutgrown(ctx, cfg, id); why != "" {
+				s.logf("supervise: the legacy background supervisor %s cannot start another clean round (%s); its unread work moves to main", short(id), why)
+				return "", id
+			}
+			return id, ""
+		}
+		return "", id
+	})
 }
 
 // backgroundLost takes queued work for gone/unstartable legacy background supervisor old back: known signals are
@@ -311,11 +290,19 @@ func (s *Service) backgroundLostWithOpts(ctx context.Context, old, to, web strin
 	// The refcount hold blocks new-drain selection and held-relay prune; lazy init covers a failed relay read. The drain owns the head.
 	r.mu.Lock()
 	relayReady := s.relayLocked(ctx)
-	var deferOcc goneCardOccurrence
+	// The head being sent: its card, and the stay it is bound to. The zero stay is no card's.
+	var deferHeadMsg relayMsg
+	var deferCard string
+	var deferStay cardbook.Stay
+	deferred := false
 	var cardIDs []string
 	if relayReady {
 		r.replacingRefs().AddLocked(old)
 		for _, m := range r.st.Queue[old] {
+			if m.Tool == superviseTool && m.Signals != "" && isRelayHeadPinned(m) {
+				signals, _ := decodeDigestSignals(m.Signals)
+				lost = supervisequeue.Excluding(lost, signals, signalIdentity)
+			}
 			if m.Card != "" {
 				cardIDs = append(cardIDs, m.Card)
 			}
@@ -323,13 +310,13 @@ func (s *Service) backgroundLostWithOpts(ctx context.Context, old, to, web strin
 		// Sample EVERY draining head, ordinary card=="" relays included: the same instance is deferred so the in-flight send is not double-migrated. Cards pin CreatedAt for occurrence matching.
 		if r.sending.Sending(old) && len(r.st.Queue[old]) > 0 {
 			head := r.st.Queue[old][0]
-			deferOcc = goneCardOccurrence{sampled: true, card: head.Card, at: head.At, routed: head.CardRouted, createdAt: head.CardCreatedAt}
 			if head.Card != "" && head.CardCreatedAt.IsZero() {
-				// r.mu -> fleet.mu, the order drainHeldRelays already uses
-				if v, ok := s.fleet.cardView(head.Card); ok {
-					deferOcc.createdAt = v.Ix().CreatedAt
+				// the relay lock, then the cards': the order drainHeldRelays already uses
+				if v, ok := s.fleet.cards.View(head.Card); ok {
+					head.CardCreatedAt = v.Ix().CreatedAt
 				}
 			}
+			deferred, deferHeadMsg, deferCard, deferStay = true, head, head.Card, head.stay()
 		}
 	}
 	r.mu.Unlock()
@@ -352,7 +339,7 @@ func (s *Service) backgroundLostWithOpts(ctx context.Context, old, to, web strin
 			return lost
 		}
 		// Repoint routes before publishing relays to `to`; the exact deferred occurrence is excluded, and a zero descriptor excludes nothing.
-		s.syncGoneBackgroundCardRoutes(old, to, deferOcc)
+		s.syncGoneBackgroundCardRoutes(old, to, deferStay)
 		mainMachine := s.canonical(s.settings(ctx).mainRouteMachine())
 		// Re-resolve current ownership off-lock (a card can gain a supervised task, or a transfer can move it lead1->Main,
 		var dests map[string]goneDest
@@ -361,16 +348,14 @@ func (s *Service) backgroundLostWithOpts(ctx context.Context, old, to, web strin
 		// never a same-ID newer one.
 		blockedClose := map[string]time.Time{} // Main-origin cards with no independent reviewer: close unanswered
 		for attempt := 0; attempt < bgLostMigrateAttempts; attempt++ {
-			gen := s.cardOwnershipGenNow()
+			gen := s.fleet.cards.Ownership()
 			dests = s.goneCardDestinations(ctx, to, old, cardIDs)
 			if goneDestResolvedHook != nil {
 				goneDestResolvedHook()
 			}
 			h.Mu.Lock() // before the relay lock (handoverBook): hand-overs change before the queue saves
 			r.mu.Lock()
-			s.fleet.mu.Lock()
-			curGen := s.fleet.cardOwnershipGen.Load()
-			s.fleet.mu.Unlock()
+			curGen := s.fleet.cards.Ownership()
 			if curGen != gen && attempt < bgLostMigrateAttempts-1 {
 				r.mu.Unlock()
 				h.Mu.Unlock()
@@ -391,15 +376,20 @@ func (s *Service) backgroundLostWithOpts(ctx context.Context, old, to, web strin
 			deferHead := false
 			if len(r.st.Queue[old]) > 0 {
 				oldQ := r.st.Queue[old]
-				if deferOcc.sampled && r.sending.Sending(old) {
+				if deferred && r.sending.Sending(old) {
 					head := oldQ[0]
-					deferHead = head.Card == deferOcc.card && head.At.Equal(deferOcc.at) && head.CardRouted == deferOcc.routed
+					deferHead = head.Card == deferCard && head.At.Equal(deferHeadMsg.At) && head.CardRouted == deferHeadMsg.CardRouted
 				}
 				var handovers []string
 				var retained []relayMsg
 				var ordinaryKept []relayMsg // cardsOnly backstop: ordinary non-card relays stay on the old rung
 				for idx, msg := range oldQ {
 					if deferHead && idx == 0 {
+						continue
+					}
+					if msg.Tool == superviseTool && msg.Signals != "" && isRelayHeadPinned(msg) {
+						ordinaryKept = append(ordinaryKept, msg)
+						retained = append(retained, msg)
 						continue
 					}
 					if msg.Tool == superviseTool && len(lost) > 0 {
@@ -426,7 +416,7 @@ func (s *Service) backgroundLostWithOpts(ctx context.Context, old, to, web strin
 						if deferHead && idx == 0 {
 							continue
 						}
-						if msg.Tool == superviseTool && len(lost) > 0 {
+						if msg.Tool == superviseTool && (len(lost) > 0 || msg.Signals != "" && isRelayHeadPinned(msg)) {
 							continue
 						}
 						if opts.cardsOnly && msg.Card == "" && msg.Tool != superviseTool {
@@ -438,11 +428,11 @@ func (s *Service) backgroundLostWithOpts(ctx context.Context, old, to, web strin
 						}
 						d = goneDestEffective(old, to, mainMachine, d) // never append to the retired old queue
 						if d.blocked {
-							// Capture the exact occurrence this old relay belongs to under the fleet lock rather than
+							// Capture the exact occurrence this old relay belongs to under the cards' lock rather than
 							// re-reading the current card (which may be a same-ID newer instance); only that occurrence
 							// may be closed.
-							if created, bound := s.goneBlockedOccurrenceCreatedAt(old, msg); bound {
-								blockedClose[msg.Card] = created
+							if s.fleet.cards.StaysWith(old, msg.stay()) {
+								blockedClose[msg.Card] = msg.CardCreatedAt.UTC()
 							}
 							continue // fail closed: never queue a card back to its own session
 						}
@@ -450,7 +440,7 @@ func (s *Service) backgroundLostWithOpts(ctx context.Context, old, to, web strin
 						// A false return means the generation moved or another owner relocated the route: do NOT append
 						// the queue copy (that would split route and queue). Keep the message on the old head and let
 						// the next pass retry against current ownership.
-						if msg.Card != "" && !s.migrateCardRouteForMsgOwnedLocked(old, d.to, d.machine, d.todo, msg, curGen, to) {
+						if msg.Card != "" && !s.fleet.cards.FollowMessage(old, msg.stay(), cardbook.NewReviewer(d.to, d.machine, d.todo), curGen, to) {
 							keptOld = append(keptOld, msg)
 							continue
 						}
@@ -469,9 +459,9 @@ func (s *Service) backgroundLostWithOpts(ctx context.Context, old, to, web strin
 					stay = append(stay, keptOld...)
 					if deferHead {
 						r.st.Queue[old] = append([]relayMsg{oldQ[0]}, stay...) // active drain retires or fallback-replaces it
-						if hd := goneDestEffective(old, to, mainMachine, dests[deferOcc.card]); hd.blocked {
-							if created, bound := s.goneBlockedOccurrenceCreatedAt(old, oldQ[0]); bound {
-								blockedClose[deferOcc.card] = created
+						if hd := goneDestEffective(old, to, mainMachine, dests[deferCard]); hd.blocked {
+							if s.fleet.cards.StaysWith(old, oldQ[0].stay()) {
+								blockedClose[deferCard] = oldQ[0].CardCreatedAt.UTC()
 							}
 						}
 					} else if len(stay) > 0 {
@@ -481,12 +471,12 @@ func (s *Service) backgroundLostWithOpts(ctx context.Context, old, to, web strin
 					} else {
 						delete(r.st.Queue, old)
 						// Sync excluded the sampled occurrence; if it no longer defers, repoint here with the move. A re-resolved supervised target (lead1) replaces Main. No-op for a zero descriptor.
-						headD := goneDestEffective(old, to, mainMachine, dests[deferOcc.card])
+						headD := goneDestEffective(old, to, mainMachine, dests[deferCard])
 						if !headD.blocked {
-							s.repointGoneOccurrenceRouteGen(old, headD.to, headD.machine, deferOcc, curGen)
-						} else if deferOcc.card != "" {
-							if created, bound := s.goneBlockedOccurrenceCreatedAt(old, oldQ[0]); bound {
-								blockedClose[deferOcc.card] = created
+							s.fleet.cards.Repoint(old, deferStay, cardbook.NewReviewer(headD.to, headD.machine, ""), s.settings(ctx).Main, curGen)
+						} else if deferCard != "" {
+							if s.fleet.cards.StaysWith(old, oldQ[0].stay()) {
+								blockedClose[deferCard] = oldQ[0].CardCreatedAt.UTC()
 							}
 						}
 					}
@@ -654,7 +644,7 @@ func (s *Service) backgroundSessionEligible(cfg Settings, c proto.Session) bool 
 }
 
 // ownershipReviewProbeHook is a test barrier at the start of the reviewer reachability probe; it blocks while the
-// caller verifies background.mu is not held across the potentially slow health check.
+// caller verifies the background book is not locked across the potentially slow health check.
 var ownershipReviewProbeHook func()
 
 // backgroundReviewerAvailable reports whether configured background supervisor id is currently reachable and
@@ -665,7 +655,7 @@ func (s *Service) backgroundReviewerAvailable(ctx context.Context, cfg Settings,
 	if id == "" || id == cfg.Main || s.archive().Has(id) {
 		return false
 	}
-	if !s.backgroundOn(cfg) || slices.Contains(s.background.reviewer.Retired(), id) {
+	if !s.backgroundOn(cfg) || slices.Contains(s.background.RetiredIDs(), id) {
 		return false
 	}
 	home := s.canonical(cfg.MachineID)
@@ -734,11 +724,11 @@ func (s *Service) startBackground(ctx context.Context) (string, error) {
 	sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 100*time.Second)
 	defer cancel()
 	sctx = context.WithValue(sctx, supervisionStartup{}, supervisionrole.RoleBackground())
-	c, err := s.startConversation(sctx, startParams{Text: prompts.RenderSupervisorStart(prompts.SupervisorStart{Owner: s.owner(ctx)}), Purpose: models.PurposeSupervise, Origin: OriginTask, Source: &proto.MessageSource{Kind: proto.SourceSupervision}})
+	c, err := s.startConversation(sctx, startParams{Text: prompts.RenderSupervisorStart(prompts.SupervisorStart{Owner: s.owner(ctx)}), Purpose: models.PurposeSupervise, Origin: conversationhistory.OriginTask, Source: &proto.MessageSource{Kind: proto.SourceSupervision}})
 	if err != nil {
 		return "", err
 	}
-	s.holdPushes(sctx, c.SessionID)
+	s.holdPushesForLease(sctx, c.SessionID, supervisionHold{Machine: c.MachineID, receipt: supervisequeue.Legacy(c.SessionID)})
 	now := time.Now().UTC()
 	s.availStartedBy(c.MachineID, c.SessionID, proto.SourceSupervision, now) // its first round, as every later one (availability.go)
 	if _, err := s.updateSettings(sctx, func(v *Settings) error {
@@ -812,4 +802,15 @@ func (s *Service) announcedBackground(ctx context.Context, conversation string, 
 		}
 	}
 	return rest
+}
+
+// reserveBackgroundRetirement takes the background rung's retirement hold through the relay package. The binder owns
+// the relay lock and state; the background use case only learns whether the hold was taken.
+func (s *Service) reserveBackgroundRetirement(ctx context.Context, id string) bool {
+	return relay.ReserveRetirement(ctx, &s.relays.mu, relayQueues{s}, s.relays.replacingRefs(), id)
+}
+
+// clearBackgroundRetirement releases the background rung's retirement hold.
+func (s *Service) clearBackgroundRetirement(id string) {
+	s.relays.replacingRefs().Clear(id)
 }

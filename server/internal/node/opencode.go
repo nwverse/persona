@@ -34,9 +34,7 @@ func (n *Node) opencodeSession(a host.Agent) string {
 	if id := n.runtimes.sessionInPane(a.PaneID, n.ownPane); id != "" {
 		return id
 	}
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	return n.panes.Session(a.PaneID)
+	return n.panes.View().Session(a.PaneID)
 }
 
 // mergeOpencodeRow completes a herdr opencode row with what the plugin lists for the same session.
@@ -109,4 +107,15 @@ func (n *Node) terminalOnlyCalls(ctx context.Context, method, id string, r termi
 		return nil, refusal("unsupported", r.kind+" 没有这个操作", nil), true
 	}
 	return nil, nil, false
+}
+
+type opencodeCLI struct{ plainCLI }
+
+func (opencodeCLI) live(r *listedPane) liveRow { return opencodePaneRow{r} }
+
+type opencodePaneRow struct{ *listedPane }
+
+func (r opencodePaneRow) merge() {
+	r.s.Title = opencodeTitle(r.a.Title)
+	r.n.mergeOpencodeRow(&r.s) // its conversation is the plugin's
 }

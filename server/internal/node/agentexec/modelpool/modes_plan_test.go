@@ -18,6 +18,7 @@ type liveModeUpdateFake struct {
 	belongs          any
 	proc             any
 	modesReply       string
+	enforcedMode     string
 	modesErr         error
 	modesCalls       int
 	ackCalls         int
@@ -78,8 +79,7 @@ func (f *liveModeUpdateFake) RevokeGuest(string, string)           {}
 func (f *liveModeUpdateFake) SessionProc(string) any               { return f.proc }
 func (f *liveModeUpdateFake) ProcAlive(any) bool                   { return false }
 func (f *liveModeUpdateFake) ProcAgent(any) string                 { return "" }
-func (f *liveModeUpdateFake) LockProcSettings(any)                 {}
-func (f *liveModeUpdateFake) UnlockProcSettings(any)               {}
+func (f *liveModeUpdateFake) HoldProcSettings(any) func()          { return func() {} }
 func (f *liveModeUpdateFake) ProcEffortRestart(any, string) bool   { return false }
 func (f *liveModeUpdateFake) ProcNeedsRestart(any, string) bool    { return false }
 func (f *liveModeUpdateFake) ProcTuiOnly(any) bool                 { return false }
@@ -160,9 +160,9 @@ func (f *liveModeUpdateFake) BeginGuest(any, string, string, []string, string, s
 func (f *liveModeUpdateFake) AbortGuest(any)                               {}
 func (f *liveModeUpdateFake) AbortGuestIfUnattested(any) (string, bool)    { return "", false }
 func (f *liveModeUpdateFake) CloseUnattested(context.Context, any, string) {}
-func (f *liveModeUpdateFake) CallSessionModes(context.Context, any, json.RawMessage) (string, error) {
+func (f *liveModeUpdateFake) CallSessionModes(context.Context, any, json.RawMessage) (string, string, error) {
 	f.modesCalls++
-	return f.modesReply, f.modesErr
+	return f.modesReply, f.enforcedMode, f.modesErr
 }
 func (f *liveModeUpdateFake) IsAgyAutoUnavailable(error) bool { return false }
 func (f *liveModeUpdateFake) ClearPendingPlan(any, string)    { f.clearPlanCalls++ }

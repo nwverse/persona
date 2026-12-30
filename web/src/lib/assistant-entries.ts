@@ -120,7 +120,7 @@ export function hasOwnWait(item: NeedsYouTask): boolean {
   if (item.asks.length) return true;
   if (item.approvalElsewhere) return false;
   if (ownerDeliveryApproval(item.todo)) return true;
-  return !heldForBriefing(item.todo) && (taskAwaitsDecision(item.todo) || WAITS_ON_YOU.has(item.status) ||
+  return !heldForBriefing(item.todo) && !recheckDecision(item.todo) && (taskAwaitsDecision(item.todo) || WAITS_ON_YOU.has(item.status) ||
     (!item.steps && item.todo.view?.reason === "owner_decides"));
 }
 
@@ -223,7 +223,7 @@ export function decisionLaterKey(todo: Todo): string {
 
 /** A supervisor (`ask_escalate`) or the assistant (`agents.delegate`) explicitly passed this card to the owner with
  *  context (`server/internal/assistant/ask_route.go` `ringAsks`). */
-function hasEscalationContext(ix: Interaction): boolean {
+export function hasEscalationContext(ix: Pick<Interaction, "delegate">): boolean {
   return Boolean(ix.delegate && Object.values(ix.delegate).some((v) => typeof v === "string" && v.trim()));
 }
 
@@ -464,7 +464,7 @@ export function assistantEntries(input: AssistantEntriesInput): AssistantEntries
     const approvalElsewhere = formerFold(todo) || (!mainReviewOnly && ownerRequestElsewhere(todo, conversation, isMain));
     const deliveryApproval = !approvalElsewhere && ownerDeliveryApproval(todo);
     const briefingHeld = heldForBriefing(todo);
-    const asks = approvalElsewhere || briefingHeld ? routedAsks.filter(directUserInteraction) : routedAsks;
+    const asks = approvalElsewhere || briefingHeld || recheckDecision(todo) ? routedAsks.filter(directUserInteraction) : routedAsks;
     if (briefingHeld && !asks.length && !deliveryApproval && !runsLive(todo, status, lookup)) {
       for (const agent of active) folded.add(pairKey(agent.machine_id, agent.session_id));
       if (linked) folded.add(pairKey(linked.machine_id, linked.session_id));
@@ -543,7 +543,9 @@ export function assistantEntries(input: AssistantEntriesInput): AssistantEntries
         }
       }
     } else if (!approvalElsewhere && (deliveryApproval || pipelineOwner || (hub ?? (waits || decision)))) {
-      if (!hiddenDecision) deciding.push({ item, rank: todoRank(todo, status), at: card.at });
+      if (!hiddenDecision || (recheckDecision(todo) && stepRows.has(todo.id))) {
+        deciding.push({ item, rank: todoRank(todo, status), at: card.at });
+      }
     } else if (excludeDirection) {
       // Display-only filter: omit tasks owned by resident directions from Main's non-Needs-you trays while keeping
       // their active Agents folded below so they never surface as standalone dock Agents.

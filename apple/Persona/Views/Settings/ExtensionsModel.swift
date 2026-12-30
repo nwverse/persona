@@ -1,6 +1,7 @@
 import Foundation
 import Observation
 import PersonaWire
+import PersonaExtensionWire
 
 // Settings › Extensions (docs/extensions/extensions.md「The hub's API」): the hub's plugins, each one's switch, its configuration as a form drawn
 // from its schema (`form.fields`), its secrets, write-only, and the pages it draws (`ui`, ExtensionUIModel). Installing,
@@ -498,6 +499,9 @@ extension APIClient {
                          body: (any Encodable)? = nil, timeout: TimeInterval = 30) async throws -> HubExtensionDetail {
         let data = try await request(method, path, query: query, body: body, timeout: timeout,
                                      extraHeaders: extensionUIHeaders)
+        // A change this phone made to an extension (a switch, its settings, a secret): the copies of what the extensions
+        // declare and list are read again (#41159). The hub pushes none of these.
+        if method != "GET" { ExtensionDeclarations.changed() }
         return try JSON.decoder.decode(HubExtensionDetail.self, from: data)
     }
 
@@ -816,6 +820,7 @@ enum ExtensionText {
             if let renameTo = u.renameTo {
                 return why ?? String(localized: "Changes the extension ID from \(u.id) to \(renameTo). Needs your confirmation; its settings and data stay.")
             }
+            if u.addedPermissions?.isEmpty != false, let why { return why }
             return morePermissions(u.addedPermissions ?? [])
         case "waiting_idle": return String(localized: "Updates automatically when the extension is idle")
         case "available": return String(localized: "Updates automatically later")

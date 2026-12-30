@@ -62,6 +62,9 @@ func (it *InboxItem) CommandFYI() bool {
 	return it.Source == "command" && !it.Urgent && (it.Tier == TierFYI || it.Connector != nil && it.Connector.RuleTier == TierFYI)
 }
 
+// MigratedConnectorID is the connector a migrated item's reply goes through: the plugin's that took Feishu over.
+const MigratedConnectorID = "lark"
+
 // MigratedThread is the thread of a Feishu item by its block: "chat:<feed>" ("chat:<account>:<feed>" for an account
 // other than the primary one), "doc:<notice>" or "doc:<account>:<notice>", "moment:<post>"; "" for anything else.
 func MigratedThread(it *InboxItem) string {
@@ -71,4 +74,21 @@ func MigratedThread(it *InboxItem) string {
 
 func SourceBlocks(it *InboxItem) inboxview.SourceBlocks {
 	return inboxview.NewSourceBlocks(it.Lark, it.Doc, it.Moment)
+}
+
+// BackfillLegacyTrust stamps a row written before the trust marker existed. It is the single legacy backfill point:
+// only the built-in Lark CLI connector is recognized, its connector block must be present, and a grouped row's real
+// reporter (Group.Connector) must agree. A stored false is never overwritten.
+func (it *InboxItem) BackfillLegacyTrust() {
+	if it.SourceTrusted != nil {
+		return
+	}
+	if it.Source != "larkcli" || it.Connector == nil {
+		return
+	}
+	if it.Group != nil && it.Group.Connector != "larkcli" {
+		return
+	}
+	v := true
+	it.SourceTrusted = &v
 }

@@ -50,7 +50,7 @@ func TestSessionListIdleClaudeSharesListPass(t *testing.T) {
 	usageTempRootsAre(t, home)
 	n := &Node{
 		home: home, dir: t.TempDir(), files: map[string]*transcript.File{}, paths: map[string]string{},
-		pathsAt: map[string]time.Time{}, panes: panes.PaneBookWithRows(map[string]host.Agent{}, nil),
+		pathsAt: map[string]time.Time{}, panes: panes.SeededForTest(nil, map[string]host.Agent{}, nil),
 		metas: map[string]quickMeta{}, bgScans: map[string]*bgScan{}, panePIDs: map[string]panePID{},
 		modes: map[string]sessionModes{}, driving: map[string]bool{}, cdirs: newClaudeDirs(),
 		hooks: newHookTurns(), runtimes: newRuntimeRegistry(), state: &stateFile{Sessions: map[string]sessionState{}},
@@ -65,16 +65,16 @@ func TestSessionListIdleClaudeSharesListPass(t *testing.T) {
 		}
 		roots, byPID[2000+i] = append(roots, r), r
 		sid := "11111111-1111-4111-8111-00000000000" + strconv.Itoa(i)
-		seedLiveAgentLocked(n, sid, host.Agent{PaneID: "herdr:p" + strconv.Itoa(i), Agent: "claude", AgentStatus: proto.StatusIdle, Cwd: r})
+		seedLiveAgent(n, sid, host.Agent{PaneID: "herdr:p" + strconv.Itoa(i), Agent: "claude", AgentStatus: proto.StatusIdle, Cwd: r})
 	}
 	n.cdirs.mu.Lock()
 	n.cdirs.found, n.cdirs.byPID, n.cdirs.scanned, n.cdirs.scanComplete = roots, byPID, time.Now(), true
 	n.cdirs.mu.Unlock()
-	_ = n.sessionListIn(context.Background(), false, n.newPollListPass()) // warm offline cache
+	_ = n.sessionListIn(context.Background(), false, n.newPollRound()) // warm offline cache
 	var probes atomic.Int64
 	n.dirProbes.SetEval(func(d string) (string, bool) { probes.Add(1); return localpath.ProbeDirectory(d) })
 	n.projectGlobs.Store(0)
-	_ = n.sessionListIn(context.Background(), false, n.newPollListPass())
+	_ = n.sessionListIn(context.Background(), false, n.newPollRound())
 	if got := n.projectGlobs.Load(); got != 0 || probes.Load() > 16 {
 		t.Fatalf("warm sessionListIn projectGlobs=%d probes=%d, want 0 and <=16", got, probes.Load())
 	}

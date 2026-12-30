@@ -53,6 +53,9 @@ func ListKeyWithCompleteness(list []proto.Session, size int, incomplete bool) st
 		}
 		w.b.WriteByte('|')
 		w.str(s.Suggestion, '|')
+		if s.NativeSuggestionPending() {
+			w.b.WriteString("sug-pending|")
+		}
 		w.str(s.SpawnFrom, '\n')
 		w.b.WriteString("hierarchy:")
 		w.quote(s.ParentThreadID, '/')
@@ -379,6 +382,9 @@ func (w *keyWriter) caps(c *proto.SessionCapabilities) {
 	}
 	if c.EditInPlace {
 		w.b.WriteString(" edit_in_place=true")
+	}
+	if c.QueueRevision != "" {
+		w.b.WriteString(" queue_revision=" + c.QueueRevision)
 	}
 	if c.QueueExpected {
 		w.b.WriteString(" queue_expected=true")

@@ -80,7 +80,15 @@ func (s *Store) recoverRecordings() error {
 	return nil
 }
 
-func (s *Store) commitRecording(r *Recording, segs []RecordingSegment) (err error) {
+func (s *Store) commitRecording(r *Recording, segs []RecordingSegment) error {
+	if err := s.saveRecording(r, segs); err != nil {
+		return err
+	}
+	return s.publishPrivateSummary(KindRecording, string(r.ID))
+}
+
+// Multi-file callers publish only after the outer commit has succeeded.
+func (s *Store) saveRecording(r *Recording, segs []RecordingSegment) (err error) {
 	s.recFilesMu.Lock()
 	s.metaMu.Lock()
 	defer func() { s.metaMu.Unlock(); s.recFilesMu.Unlock() }()
@@ -157,6 +165,7 @@ func (s *Store) commitRecording(r *Recording, segs []RecordingSegment) (err erro
 	if err = remove(journal); err != nil {
 		return err
 	}
+	s.reads.invalidate(KindRecording)
 	syncRecordingDir(s.path(KindRecording, string(r.ID)))
 	s.bumpMutationVersion()
 	s.bumpCountsVersion()

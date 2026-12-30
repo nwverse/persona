@@ -52,7 +52,7 @@ func quietSendNodeInvalidReply(message string) assistantwire.QuietSendReply {
 // this method only supplies one profile/target snapshot and the existing relay adapter.
 func (s *Service) daemonAlertNode(ctx context.Context, machine string, in assistantwire.DaemonAlertRequest) assistantwire.DaemonAlertReply {
 	cfg := s.settings(ctx)
-	host := daemonalert.NewHost(cfg.Main, cmp.Or(machine, cfg.mainRouteMachine()), cfg.DaemonAlertTargets, quietServiceHost{s: s})
+	host := daemonalert.NewHost(cfg.Main, cmp.Or(machine, cfg.mainRouteMachine()), cfg.DaemonAlert.Targets(), quietServiceHost{s: s})
 	return daemonalert.Post(ctx, in, &s.relays.daemonAlerts, host)
 }
 
@@ -92,7 +92,7 @@ func (h quietServiceHost) IsZeroTurnPlaceholder(ctx context.Context, machine, ta
 	return h.s.logicalHistory().IsZeroTurnPlaceholderConversation(ctx, machine, targetID)
 }
 func (h quietServiceHost) DirectionOutside(ctx context.Context, targetID string) (bool, bool) {
-	d, known, loaded := h.s.directionSnapshot(ctx, targetID)
+	d, known, loaded := h.s.directions().Snapshot(ctx, targetID)
 	return known && d.Outside != nil, loaded
 }
 func (h quietServiceHost) SupervisorSeat(ctx context.Context, targetID string) (bool, bool, bool, string, json.RawMessage) {

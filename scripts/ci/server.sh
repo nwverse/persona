@@ -2,15 +2,15 @@
 set -euo pipefail
 source "$(dirname "$0")/common.sh"
 lane="${1:-all}"
-usage='Usage: scripts/ci/server.sh [all|compile|build|node|managers|other|core-node|core-managers|core-other]'
+usage='Usage: scripts/ci/server.sh [all|compile|build|node|managers|managers-large|other|core-node|core-managers|core-managers-large|core-other]'
 [ "$#" -le 1 ] || { printf '%s\n' "$usage" >&2; exit 2; }
-case "$lane" in all|compile|build|node|managers|other|core-node|core-managers|core-other) ;; *) printf 'Unknown server lane: %s\n%s\n' "$lane" "$usage" >&2; exit 2 ;; esac
+case "$lane" in all|compile|build|node|managers|managers-large|other|core-node|core-managers|core-managers-large|core-other) ;; *) printf 'Unknown server lane: %s\n%s\n' "$lane" "$usage" >&2; exit 2 ;; esac
 # Go's build cache key holds each package's directory unless -trimpath is set: add it, so checkouts and worktrees
 # share compiled packages (#10614). The helper keeps the caller's GOFLAGS; vet clears -ldflags on its command line.
 GOFLAGS=$(sh scripts/test/go_trimpath.sh)
 export GOFLAGS
 
-# The first-stage compile precheck: formatting, build/vet for the current Go target and windows/amd64. The
+# The first-stage compile precheck: build/vet for the current Go target and windows/amd64, formatting. The
 # function is shared by compile, build and all so the two lanes cannot drift. `compile` exits before Postgres and the
 # test shards; it is NOT a substitute for `build`'s build-tag, tunnel, core-only, module-omission, schema/SDK and
 # sample-extension steps, or for any test, privacy, guard or ratchet acceptance (docs/operations/testing.md).
@@ -19,10 +19,11 @@ export GOFLAGS
 # took 576 s or more and the compile-only job had 1800 s (#28111).
 compile_steps() {
   local vet_seconds="${CI_VET_SECONDS:-600}"
-  ci_run 'Go formatting' 120 python3 scripts/ci/gofmt.py server sdk/go
   ci_run 'Server vet' "$vet_seconds" bash -c 'cd server && go vet -ldflags= ./...'
   ci_run 'Server build' 600 bash -c 'cd server && go build ./...'
   ci_run 'Windows node build and vet' "$vet_seconds" bash -c 'cd server && GOOS=windows GOARCH=amd64 go build ./... && GOOS=windows GOARCH=amd64 go vet -ldflags= ./...'
+  # Last: an unformatted file ends the lane, and before the compile it left the hosted cache with nothing to save.
+  ci_run 'Go formatting' 120 python3 scripts/ci/gofmt.py server sdk/go
 }
 
 if [ "$lane" = all ] || [ "$lane" = build ] || [ "$lane" = compile ]; then
@@ -43,7 +44,7 @@ if [ "$lane" = all ] || [ "$lane" = build ]; then
   # (internal/archguard) pass once, untagged, after the loop: no tag changes them (their test binaries hold no file a tag
   # selects, they read the source whatever the build, and their `go list` never gets the tag), so a run per module
   # repeated the same 76-125 s and kept the step past its 900 s with 5-9 of 21 modules done (#30089).
-  ci_run 'Builds without each module' 900 bash -c 'cd server && for m in internal/modules/*/module.json; do id="$(basename "$(dirname "$m")")" && t="persona_without_${id//-/_}" && go build -tags "$t" ./... && go test -tags "$t" -count=1 -timeout=4m ./internal/modules/all/... || exit 1; done && go test -count=1 -timeout=4m ./internal/archguard/...'
+  ci_run 'Builds without each module' 900 bash -c 'cd server && for m in internal/modules/*/module.json; do id="$(basename "$(dirname "$m")")" && t="persona_without_${id//-/_}" && go build -tags "$t" ./... && go test -tags "$t" -count=1 -timeout=4m ./internal/modules/all/... || exit 1; done && go test -count=1 -timeout=4m ./internal/archguard'
   ci_run 'Extension schema and SDK bundle' 300 bash -c 'python3 scripts/test/test_extension_schema.py && python3 scripts/test/test_module_schema.py && python3 scripts/test/test_template_schema.py && python3 scripts/test/test_sdk_bundle.py'
   ci_run 'Go SDK tests' 300 bash -c 'cd sdk/go && go test -count=1 -timeout=4m ./...'
   # The sample extensions' own tests: gofmt over every sample, then go vet and go test in each sample module
@@ -67,15 +68,20 @@ if [ "$lane" = build ]; then exit 0; fi
 # release does keep GOFLAGS. docs/operations/testing.md, "Test binaries without debug information".
 TEST_GOFLAGS=$(sh scripts/test/go_trimpath.sh --test)
 
-# Spread the module-omission checks across node, core-node and managers. The hosted matrix gives managers
-# and core-managers 60 minutes each and the other jobs 20 minutes each. Local `all` runs every group.
+# CI_SERVER_TESTS: 0 runs a lane's checks (from here to its test fixture) without its shard, `only` the shard without
+# the checks, anything else both. The hosted workflow runs the two in separate jobs, so that a check that fails or runs
+# out of time does not keep the shard's tests from running.
+shard_lane=$lane
+if [ "${CI_SERVER_TESTS:-1}" = only ]; then lane=tests-only; fi
+
+# Spread the module-omission checks across node, core-node and managers. Local `all` runs every group.
 # Each step runs only what nothing else runs (#14412): `go build -tags persona_without_<id> ./...` and the module list
 # tests per tag, then the guard tests once, are 'Builds without each module' (build lane), and every package's tests
-# with persona_core_only are the core-node, core-managers and core-other lanes'. A step's own tag round recompiled
+# with persona_core_only are the core-* lanes'. A step's own tag round recompiled
 # internal/assistant's and internal/node's test binaries, about two minutes each on a hosted runner, for tests those
 # lanes already ran in full.
 if [ "$lane" = all ] || [ "$lane" = node ]; then
-  ci_run 'Builds without the node modules' 900 bash -c 'cd server && go build -tags persona_core_only ./... && GOOS=windows go build -tags persona_core_only ./cmd/persona-node ./cmd/personad && for t in persona_without_office persona_without_screen_share persona_without_phone_extra persona_without_engines_extra persona_without_computer_use; do GOOS=windows go build -tags "$t" ./cmd/persona-node ./cmd/personad && go test -tags "$t" -count=1 -timeout=6m ./internal/nodecmd/commandport/... ./internal/node/screenport/... ./internal/node/iphoneport/... ./internal/node/engineport/... ./internal/modules/all/node/... ./cmd/persona-node/... && go test -tags "$t" -count=1 -timeout=8m -run "Builtin|IPhone|PortDial|Link|EnginesExtra|Ego|ComputerUse" ./internal/node/ || exit 1; done && go test -tags persona_without_computer_use -count=1 -timeout=6m -run "TestComputerUseProgram" ./internal/modules/all/'
+  ci_run 'Builds without the node modules' 900 bash -c 'cd server && go build -tags persona_core_only ./... && GOOS=windows go build -tags persona_core_only ./cmd/persona-node ./cmd/personad && for t in persona_without_screen_share persona_without_phone_extra persona_without_engines_extra persona_without_computer_use; do GOOS=windows go build -tags "$t" ./cmd/persona-node ./cmd/personad && go test -tags "$t" -count=1 -timeout=6m ./internal/nodecmd/commandport/... ./internal/node/screenport/... ./internal/node/iphoneport/... ./internal/node/engineport/... ./internal/modules/all/node/... ./cmd/persona-node/... && go test -tags "$t" -count=1 -timeout=8m -run "Builtin|IPhone|PortDial|Link|EnginesExtra|Ego|ComputerUse" ./internal/node/ || exit 1; done && go test -tags persona_without_computer_use -count=1 -timeout=6m -run "TestComputerUseProgram" ./internal/modules/all/'
   # The ego/cua -> computer-use ownership stays registered in every build (tag-free composition root), but the
   # provider is compiled out under persona_without_computer_use; assert that presence is reported absent so extmgr
   # gates the programs off instead of defaulting an unknown module to on. persona_core_only covers the same
@@ -144,6 +150,7 @@ fi
 # With tests disabled, core-other stops here before its test fixture and Go shard. The build lane exits earlier.
 # The smoke and install checks above still start their own disposable Postgres instances.
 if [ "${CI_SERVER_TESTS:-1}" = 0 ]; then exit 0; fi
+lane=$shard_lane
 
 fixture="$(mktemp -d "${TMPDIR:-/tmp}/persona-ci-db.XXXXXX")"
 container="persona-ci-db-$(basename "$fixture" | tr '[:upper:]' '[:lower:]')"
@@ -169,23 +176,17 @@ GOFLAGS=$TEST_GOFLAGS
 # With every lane (all), this run's 'Server vet' (compile_steps, above) has already vetted every package of the module,
 # test files included, for this GOOS with no build tag, and a vet failure ended the run there. scripts/ci/full.sh sets
 # PERSONA_CI_SERVER_VETTED=1 for a shard lane when its server-build lane, which runs that vet, is in the same run and
-# fails it on a vet failure. Then the plain shards' go test skips its own vet: server-shards.py --vetted passes
-# -vet=off (PERSONA_GO_TEST_VET=1 keeps it). A shard lane run alone, as each hosted job is, has no vet of its own, and
-# core only compiles files its tag selects, which that vet has not read: both keep go test's vet.
+# fails it on a vet failure; the hosted workflow sets it for the same reason (.github/workflows/server-test.yml). Then
+# the plain shards' go test skips its own vet: server-shards.py --vetted passes -vet=off (PERSONA_GO_TEST_VET=1 keeps
+# it). A shard lane run alone has no vet of its own, and core only compiles files its tag selects, which that vet has not
+# read: both keep go test's vet.
 # docs/operations/testing.md, "Test steps without go test's vet".
 vetted=()
 if [ "$lane" = all ] || [ "${PERSONA_CI_SERVER_VETTED:-0}" = 1 ]; then vetted=(--vetted); fi
-for shard in node managers other; do
-  shard_budget=600
-  # The managers shard carries the three largest partitioned packages (internal/assistant, internal/hub and
-  # internal/modules/voice) plus the other packages. On a loaded shared runner its warm, listing and
-  # partition phases can pass the old outer budget (one run was killed at about
-  # 903-917s, exit 124). 3300s is the portable/gate outer bound; the inner per-partition Go -timeout stays 10m and
-  # the hosted job's limit is 60 minutes for managers and core-managers (#28119), and this budget stops them within it.
-  # The warm phase itself compiles only the non-partitioned packages, so the giant packages are not compiled twice
-  # (scripts/ci/server-shards.py).
-  # 3300 s to measure them under the hosted 60-minute limit (#28119); the final value follows the measurement.
-  if [ "$shard" = managers ]; then shard_budget=3300; fi
+# One bound for every shard's warm, listing and test phases together, inside the hosted job's 60 minutes (#28119). Each Go
+# test process keeps its own -timeout=10m.
+shard_budget=3300
+for shard in node managers managers-large other; do
   if [ "$lane" = all ] || [ "$lane" = "$shard" ]; then
     ci_run "Server $shard tests with Postgres" "$shard_budget" python3 scripts/ci/server-shards.py "$shard" --database-file "$fixture/database.json" ${vetted[@]+"${vetted[@]}"}
   fi

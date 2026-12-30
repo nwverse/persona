@@ -1,7 +1,9 @@
 import Foundation
 import Observation
 import os
+import PersonaClientInfo
 import PersonaWire
+import PersonaExtensionWire
 
 /// One message of a terminal stream (docs/protocol/protocol.md「Terminal stream」).
 nonisolated enum TerminalEvent: Sendable {
@@ -157,7 +159,7 @@ nonisolated enum ServerEvent: Sendable {
     /// Manual mark as read was turned on or off (#7356, `ReadSettings`), on this or another device. `manager`: the
     /// manager that sent it, when one did (the hub's own has none, #7703): only the hub's and the default's count.
     case readSettings(manual: Bool, manager: String?)
-    case error(SessionKey?, String)
+    case error(SessionKey?, String, code: String? = nil, reason: String? = nil)
 
     private struct EventType: Decodable { var type: String }
     private static let subscriptionType = Data(#""type":"subscription""#.utf8)
@@ -319,18 +321,19 @@ nonisolated enum ServerEvent: Sendable {
         enum CodingKeys: String, CodingKey { case readOnly = "read_only" }
     }
 
-    /// Isolated decode for `error.code` (e.g. `app_too_old` / `hub_too_old` from WS admission rejection).
+    /// Isolated decode for `error` frame metadata (`code`, `reason`, `error`) so no other event's field can collide with `Envelope`.
     private struct ErrorCodeFrame: Decodable {
-        var code: String?
-        var error: String?
+        var code: JSONValue?
+        var reason: JSONValue?
+        var error: JSONValue?
     }
 
     /// Decodes an admission rejection error frame (`{"type":"error","code":"app_too_old"|"hub_too_old","error":"..."}`).
     nonisolated static func decodeAdmissionError(_ data: Data) -> (compat: HubCompat, message: String?)? {
         guard let meta = try? JSON.decoder.decode(EventType.self, from: data), meta.type == "error",
               let frame = try? JSON.decoder.decode(ErrorCodeFrame.self, from: data),
-              let compat = HubCompat(errorCode: frame.code) else { return nil }
-        let trimmed = frame.error?.trimmingCharacters(in: .whitespacesAndNewlines)
+              let compat = HubCompat(errorCode: frame.code?.string) else { return nil }
+        let trimmed = frame.error?.string?.trimmingCharacters(in: .whitespacesAndNewlines)
         return (compat, trimmed?.isEmpty == false ? trimmed : nil)
     }
 
@@ -409,7 +412,10 @@ nonisolated enum ServerEvent: Sendable {
         case "hook_event":
             guard let key else { return nil }
             return .hookEvent(key, event: e.event ?? "", message: e.message, lastText: e.lastAssistantMessage)
-        case "error": return .error(key, e.error ?? String(localized: "Unknown error"))
+        case "error":
+            let frame = try? JSON.decoder.decode(ErrorCodeFrame.self, from: data)
+            return .error(key, e.error ?? frame?.error?.string ?? String(localized: "Unknown error"),
+                          code: frame?.code?.string, reason: frame?.reason?.string ?? e.reason?.string)
         case "revs":
             guard let m = e.machineID, let revs = e.revs else { return nil }
             return .revs(machineID: m, revs)
@@ -538,7 +544,7 @@ nonisolated extension ServerEvent {
         case .hookEvent(let key, let event, let message, let lastText):
             return .hookEvent(k(key), event: event, message: message, lastText: lastText)
         case .terminal(let key, let event): return .terminal(k(key), event)
-        case .error(let key, let message): return .error(key.map(k), message)
+        case .error(let key, let message, let code, let reason): return .error(key.map(k), message, code: code, reason: reason)
         case .sessionsDelta(let machine, let upsert, let remove):
             return .sessionsDelta(machineID: machine, upsert: upsert.map { var s = $0; s.group = group; return s }, remove: remove)
         case .sendReceipt(let receipt): var receipt = receipt; receipt.key.group = group; return .sendReceipt(receipt)
@@ -726,7 +732,7 @@ final class LiveConnection {
     /// for the WebSocket hello: once the route is installed, HTTP can use it independently.
     @ObservationIgnored private var routeTask: Task<Void, Never>?
     @ObservationIgnored private var routeWaiters: [UUID: CheckedContinuation<ServerConfig?, Error>] = [:]
-    @ObservationIgnored private var backoff: TimeInterval = 1
+    @ObservationIgnored private var backoff = ExponentialBackoff(base: 1, cap: 20, factor: 2, jitter: 0.2)
     /// The hub said `hub_restarting` on this socket: its close is a restart whatever the close code.
     @ObservationIgnored private var restartNotice = false
     /// Attempts since the drop: in the quick phase after a restart, and after it (LinkDrop.retryDelay).
@@ -755,7 +761,7 @@ final class LiveConnection {
             clearIncompatibility()
         }
         self.config = config
-        backoff = 1
+        backoff.reset()
         rejected = false
         accessBlocked = nil
         open()
@@ -771,7 +777,7 @@ final class LiveConnection {
         config = c
         rejected = false
         if state == .idle { return true } // closed on purpose (the background): it opens with the new one later
-        backoff = 1
+        backoff.reset()
         open()
         return true
     }
@@ -800,7 +806,7 @@ final class LiveConnection {
     /// Halts automatic reconnect while the hub has rejected this client as incompatible.
     func ensureConnected() {
         guard config != nil, incompatible == .ok else { return }
-        if state != .connected && state != .connecting { backoff = 1; open() }
+        if state != .connected && state != .connecting { backoff.reset(); open() }
     }
 
     /// The network came back or the user asked: try right away instead of after the backoff (up to 20 s), and also
@@ -813,7 +819,7 @@ final class LiveConnection {
             guard force else { return }
             clearIncompatibility()
         }
-        backoff = 1
+        backoff.reset()
         if state != .connected || stalled { open(replacing: .stalled) }
     }
 
@@ -821,7 +827,7 @@ final class LiveConnection {
     /// which asks `route` first and so goes to the center. Nothing while suspended, incompatible or with no route to ask.
     func reroute() {
         guard config != nil, route != nil, !suspended, incompatible == .ok else { return }
-        backoff = 1
+        backoff.reset()
         open(replacing: .route)
     }
 
@@ -987,12 +993,11 @@ final class LiveConnection {
     private func openSocket(_ given: ServerConfig, _ gen: Int) {
         let config = credential?(given) ?? given
         if config != given { self.config = config }
-        var comps = URLComponents(url: config.url.appending(path: "/api/v1/ws"), resolvingAgainstBaseURL: false)!
-        comps.scheme = config.url.scheme?.lowercased() == "https" ? "wss" : "ws"
-        comps.queryItems = Self.queryItems(cursor, sessionList: usesSessionList, extensionStream: usesExtensionUIStream, sessionLive: true,
-                                           todoReceipts: Self.asksTodoReceipts(RequestClientMetadata.current), countsView: usesCountsView,
-                                           uiPlacements: usesUIPlacements)
-        var req = URLRequest(url: HubTransport.resolve(comps.url!, hub: config.url))
+        let wsQuery = Self.queryItems(cursor, sessionList: usesSessionList, extensionStream: usesExtensionUIStream, sessionLive: true,
+                                      todoReceipts: Self.asksTodoReceipts(RequestClientMetadata.current), countsView: usesCountsView,
+                                      uiPlacements: usesUIPlacements)
+        let wsURL = WebSocketKeepAlive.webSocketURL(from: config.url, percentEncodedPathSuffix: "/api/v1/ws", queryItems: wsQuery)!
+        var req = URLRequest(url: HubTransport.resolve(wsURL, hub: config.url))
         config.authorize(&req)
         req.setValue(LanguageStore.shared.launched, forHTTPHeaderField: "Accept-Language")
         RequestClientMetadata.current.apply(to: &req)
@@ -1013,13 +1018,9 @@ final class LiveConnection {
     /// Opens a short-lived authenticated WebSocket to read the first `hello` frame and closes it right away.
     /// Used during pairing to verify the target's `hub_id` before saving the pairing.
     nonisolated static func fetchHello(_ config: ServerConfig, timeout: Duration = .seconds(15)) async throws -> HubHello {
-        var comps = URLComponents(url: config.url, resolvingAgainstBaseURL: false)!
-        var base = comps.percentEncodedPath
-        if base.hasSuffix("/") { base.removeLast() }
-        comps.percentEncodedPath = base + "/api/v1/ws"
-        comps.scheme = config.url.scheme?.lowercased() == "https" ? "wss" : "ws"
-        comps.queryItems = Self.queryItems(EventCursor())
-        var req = URLRequest(url: HubTransport.resolve(comps.url!, hub: config.url))
+        let wsURL = WebSocketKeepAlive.webSocketURL(from: config.url, percentEncodedPathSuffix: "/api/v1/ws",
+                                                    queryItems: Self.queryItems(EventCursor()))!
+        var req = URLRequest(url: HubTransport.resolve(wsURL, hub: config.url))
         config.authorize(&req)
         req.setValue(LanguageStore.shared.launched, forHTTPHeaderField: "Accept-Language")
         RequestClientMetadata.current.apply(to: &req)
@@ -1212,7 +1213,7 @@ final class LiveConnection {
             }
             state = .connected
             sayHello()
-            backoff = 1
+            backoff.reset()
             rejected = false
             accessBlocked = nil
             onConnected?()
@@ -1377,8 +1378,7 @@ final class LiveConnection {
                                         rand: Double.random(in: 0..<1))
             if fast { fastTries += 1 } else { tries += 1 }
         } else {
-            delay = backoff
-            backoff = min(backoff * 2, 20)
+            delay = backoff.next()
         }
         // A refused credential: slowly (a public address counts failed logins and blocks the address, docs/protocol/protocol.md).
         if rejected { delay = max(delay, Self.rejectedRetry) }

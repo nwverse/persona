@@ -53,7 +53,12 @@ func navigationRegionDecls() []regionDecl {
 		{
 			id: "core/navigation.sidebar-header", domain: "navigation", countRule: CountRuleOverflow,
 			entries: []entryDecl{
-				webEntry("core/navigation.search-chats", pinned).webVariant("icon"),
+				hostedEntry("core/navigation.search-chats", pinned, "web", "android").
+					webVariant("icon").
+					// Android's pre-adoption search stays shown in place. U6 counts native pre-adoption pinned
+					// actions against the sidebar-header android budget (0), so the mount is `more` rather than
+					// `pinned`; the hidden recommendation still takes effect once a user adopts it.
+					recAtBoth("android", hidden).hostPreAdoption("android", more),
 				hostedEntry("core/navigation.quick-palette", hidden).
 					recAt("harmony:compact", hidden, "harmony").
 					recAt("harmony:regular", hidden, "harmony").
@@ -155,6 +160,10 @@ func navigationRegionDecls() []regionDecl {
 				iosAdopted(webEntry("core/navigation.conversation-archive", more), more),
 				webEntry("core/navigation.conversation-copy-id", more),
 				iosAdopted(webEntry("core/navigation.conversation-delete", more), more),
+				// Android's main-conversation title menu (drawer header) shares the menu builder with conversation
+				// rows; this leaf is read only at the main-title call site (#45619).
+				hostedEntry("core/navigation.main-edit-tags", hidden, "android").
+					recAtBoth("android", hidden).hostPreAdoption("android", more),
 			},
 		},
 		{
@@ -180,6 +189,7 @@ func navigationRegionDecls() []regionDecl {
 			id: "core/navigation.sidebar-footer", domain: "navigation", countRule: CountRuleNone,
 			entries: []entryDecl{
 				webEntry("core/navigation.sidebar-spaces", pinned).webVariant("icon-label"),
+				iosAdopted(hostedEntry("core/navigation.sidebar-new-space", hidden, "ios"), pinned),
 				webEntry("core/navigation.sidebar-usage", pinned).webVariant("summary"),
 			},
 		},
@@ -232,10 +242,82 @@ func navigationRegionDecls() []regionDecl {
 			},
 		},
 		{
+			id: "core/navigation.page-pin", domain: "navigation", countRule: CountRuleNone,
+			entries: []entryDecl{
+				webEntry("core/navigation.pin-to-sidebar", pinned).
+					releasedAt("web:compact", hidden).
+					releasedAt("web:regular", hidden),
+			},
+		},
+		{
 			id: MobileTabBar, domain: "navigation", countRule: CountRuleProtectedTotal, globalLimit: limitPtr(4),
 			entries: []entryDecl{
 				webEntry(PhoneMessages, hidden).recAt("ios:compact", hidden, "ios"),
 				webEntry("core/navigation.phone-external-chats", pinned),
+			},
+		},
+		{
+			// Harmony spaces drawer shortcut rows that open a sheet. They are a distinct entry point
+			// from the sidebar page list, so hiding sidebar pages never hides these shortcuts (#45619).
+			id: "core/navigation.drawer-actions", domain: "navigation", countRule: CountRuleNone,
+			entries: []entryDecl{
+				hostedEntry("core/navigation.drawer-spaces", hidden).
+					recAt("harmony:compact", hidden, "harmony").
+					recAt("harmony:regular", hidden, "harmony").
+					hostPreAdoption("harmony", pinned),
+				hostedEntry("core/navigation.drawer-directions", hidden).
+					recAt("harmony:compact", hidden, "harmony").
+					recAt("harmony:regular", hidden, "harmony").
+					hostPreAdoption("harmony", pinned),
+				hostedEntry("core/navigation.drawer-full-search", hidden).
+					recAt("harmony:compact", hidden, "harmony").
+					recAt("harmony:regular", hidden, "harmony").
+					hostPreAdoption("harmony", pinned),
+				hostedEntry("core/navigation.drawer-standing-auth", hidden).
+					recAt("harmony:compact", hidden, "harmony").
+					recAt("harmony:regular", hidden, "harmony").
+					hostPreAdoption("harmony", pinned),
+				hostedEntry("core/navigation.drawer-published-pages", hidden).
+					recAt("harmony:compact", hidden, "harmony").
+					recAt("harmony:regular", hidden, "harmony").
+					hostPreAdoption("harmony", pinned),
+				hostedEntry("core/navigation.drawer-starred", hidden).
+					recAt("harmony:compact", hidden, "harmony").
+					recAt("harmony:regular", hidden, "harmony").
+					hostPreAdoption("harmony", pinned),
+			},
+		},
+		{
+			// Harmony top peer/space switcher long-press menu (the compact and wide capsule menu).
+			id: "core/shell.peer-menu", domain: "navigation", countRule: CountRuleNone,
+			entries: []entryDecl{
+				hostedEntry("core/shell.peer-notifications", hidden).
+					recAt("harmony:compact", hidden, "harmony").
+					recAt("harmony:regular", hidden, "harmony").
+					hostPreAdoption("harmony", more),
+				// One leaf governs the whole per-computer group and its header.
+				hostedEntry("core/shell.new-chat-machine", hidden).
+					recAt("harmony:compact", hidden, "harmony").
+					recAt("harmony:regular", hidden, "harmony").
+					hostPreAdoption("harmony", more),
+				hostedEntry("core/shell.search-sessions", hidden).
+					recAt("harmony:compact", hidden, "harmony").
+					recAt("harmony:regular", hidden, "harmony").
+					hostPreAdoption("harmony", more),
+			},
+		},
+		{
+			// Harmony assistant switcher popup commands. Switching assistants itself stays ungoverned.
+			id: "core/spaces.assistant-menu", domain: "navigation", countRule: CountRuleNone,
+			entries: []entryDecl{
+				hostedEntry("core/spaces.new-assistant", hidden).
+					recAt("harmony:compact", hidden, "harmony").
+					recAt("harmony:regular", hidden, "harmony").
+					hostPreAdoption("harmony", more),
+				hostedEntry("core/spaces.manage-assistants", hidden).
+					recAt("harmony:compact", hidden, "harmony").
+					recAt("harmony:regular", hidden, "harmony").
+					hostPreAdoption("harmony", more),
 			},
 		},
 	}

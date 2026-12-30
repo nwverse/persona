@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -166,7 +167,7 @@ func TestAgentCardsToOwnerFailsTowardTheExistingRoute(t *testing.T) {
 	if e.s.ownerKeepsAgentCard(ctx, askQuestion("ix_ghost", "ghost-agent")) {
 		t.Fatal("a session the node does not know was treated as an ordinary Agent")
 	}
-	e.s.originSet(ctx, "mac", "worker-2", OriginTask, "task_scheduled", "")
+	e.s.originSet(ctx, "mac", "worker-2", conversationhistory.OriginTask, "task_scheduled", "")
 	if e.s.ownerKeepsAgentCard(ctx, askPermission("ix_sched", "worker-2")) {
 		t.Fatal("a scheduled assistant conversation's card lost its reviewer")
 	}
@@ -185,7 +186,7 @@ func TestAgentCardSupervisionDefaultMainOnly(t *testing.T) {
 		off := false
 		v.AgentCardSupervision = ""
 		v.AgentCardsToOwner = nil
-		v.MainTasksQuiet = &off // push cards from closed main-originated tasks too
+		v.TaskQuiet.Turn(off) // push cards from closed main-originated tasks too
 	})
 	if scope, legacy := e.s.agentCardSupervision(ctx), e.s.agentCardsToOwner(ctx); scope != agentCardSupervisionMainOnly || legacy {
 		t.Fatalf("default supervision = (%q, %v), want main_only with the legacy switch off", scope, legacy)
@@ -360,7 +361,7 @@ func TestNativeCodexChildCardFollowsDirectionTask(t *testing.T) {
 	if notice := e.noticeWith("lead1", "interaction_id="+ix.ID); !strings.Contains(notice, "session_id="+child.SessionID) || e.pushesOf(ix.ID) != 0 {
 		t.Fatalf("the approval was not held for the leader with the child's full ID: %s", notice)
 	}
-	if todo, routed := e.s.routedTo(ix.ID, "lead1", false); !routed || todo != e.todo.ID {
+	if todo, routed := e.s.fleet.cards.AnswersFrom(ix.ID, "lead1", false); !routed || todo != e.todo.ID {
 		t.Fatalf("route to the leader = (%q, %v), want task %s", todo, routed, e.todo.ID)
 	}
 	if answer("conv2", ix, child.SessionID) == nil || answer("lead1", ix, parent.SessionID) == nil {
@@ -503,7 +504,7 @@ func TestAgentCardSupervisionNarrowingReleasesOnlyOutOfScopeHeldCards(t *testing
 	ctx := context.Background()
 	setSettings(t, e.s, func(v *Settings) {
 		off := false
-		v.MainTasksQuiet = &off // push main-originated task cards when released to owner
+		v.TaskQuiet.Turn(off) // push main-originated task cards when released to owner
 	})
 	mainTodo, err := e.s.createTodo(ctx, "Main task", "from main", "conv1", "")
 	if err != nil {

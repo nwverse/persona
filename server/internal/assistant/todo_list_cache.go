@@ -29,51 +29,34 @@ func observeTodoListInput[Value any](ctx context.Context, observed Value, read f
 func rejectTodoListCache(ctx context.Context) { todolist.RejectInput(ctx) }
 
 func (s *Service) observeTodoDirectionAliases(ctx context.Context, rows []listedTodo) {
-	if _, ok := todolist.InputsFromContext(ctx); !ok {
-		return
-	}
-	aliases := make(map[string]string)
-	for _, row := range rows {
+	todolist.ObserveDirectionAliases(ctx, rows, func(row listedTodo) (string, bool) {
 		if row.directionStored || row.DirectionID != "" || row.Supervision == nil {
-			continue
+			return "", false
 		}
-		if machine, _, ok := parseLeaderRef(row.Supervision.Supervisor); ok {
-			aliases[machine] = s.canonical(machine)
-		}
-	}
-	if len(aliases) != 0 {
-		observeTodoListInput(ctx, aliases, func(context.Context) map[string]string {
-			current := make(map[string]string, len(aliases))
-			for machine := range aliases {
-				current[machine] = s.canonical(machine)
-			}
-			return current
-		})
-	}
+		machine, _, ok := parseLeaderRef(row.Supervision.Supervisor)
+		return machine, ok
+	}, s.canonical)
 }
 
 // todoListResponseCache is the to-do list's kept answers (todolist.FlightCache), the builds of them under way
 // (each query is built once: a request for one another request is building waits for it), and the projections read
 // beside them.
 type todoListResponseCache struct {
-	replies  todolist.FlightCache[todoListQuery]
-	sessions *todolist.SessionSnapshots
-	board    todolist.Projection[*modapi.WorkspaceBoard]
-	history  todolist.Projection[[]workspaceHistoryRow]
-	tasks    todolist.Projection[routes.ListSnapshot]
+	replies        todolist.FlightCache[todoListQuery]
+	sessions       *todolist.SessionSnapshots
+	board          todolist.Projection[*modapi.WorkspaceBoard]
+	history        todolist.Projection[[]workspaceHistoryRow]
+	tasks          todolist.Projection[routes.ListSnapshot]
+	taskValidators routes.PageValidatorCache
 }
 
 func (s *Service) todoListSource(ctx context.Context) todolist.Source {
 	store, _ := s.store().(todolist.SourceStore)
 	_, scoped := ctx.Value(extensionReaderKey{}).(extensionGrant)
-	return todolist.NewSource(store, scoped, s.todoViewNow, func() todolist.Version {
-		revision := s.trevision.listRevision()
-		return todolist.NewVersion(revision.rows, revision.categories, s.todoViewGen(), "")
+	return todolist.NewSource(store, scoped, s.viewBook.Now, func() todolist.Version {
+		revision := s.revision.ListRevision()
+		return todolist.NewVersion(revision.Rows(), revision.Categories(), s.viewBook.Gen(), "")
 	})
-}
-
-func (c *todoListResponseCache) begin(ctx context.Context, key todoListQuery) (*todolist.Reply, func(*todolist.Reply)) {
-	return c.replies.Begin(ctx, key)
 }
 
 func (s *Service) serveCachedTodoList(w http.ResponseWriter, r *http.Request, key todoListQuery, build func(http.ResponseWriter, context.Context)) {
@@ -81,5 +64,7 @@ func (s *Service) serveCachedTodoList(w http.ResponseWriter, r *http.Request, ke
 	cache := &s.todoListResponses
 	source := s.todoListSource(r.Context())
 	source.Serve(w, r, r.Header.Get(RoleHeader), !key.paged, cache.replies.Stats(), s.logf,
-		func(ctx context.Context) (*todolist.Reply, func(*todolist.Reply)) { return cache.begin(ctx, key) }, build)
+		func(ctx context.Context) (*todolist.Reply, func(*todolist.Reply)) {
+			return cache.replies.Begin(ctx, key)
+		}, build)
 }

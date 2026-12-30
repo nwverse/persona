@@ -16,11 +16,14 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistant/readiness"
+	"github.com/nwverse/persona/server/internal/assistant/settings/timezone"
+	"github.com/nwverse/persona/server/internal/assistant/startdefaults"
 	"github.com/nwverse/persona/server/internal/assistant/tonecards"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -625,12 +628,7 @@ func ownerActionPoll(t *testing.T, timeout time.Duration, check func() bool) boo
 }
 
 func putOwnerReplyPending(s *Service, ix proto.Interaction) {
-	s.fleet.mu.Lock()
-	if s.fleet.interactions == nil {
-		s.fleet.interactions = map[string]*pending{}
-	}
-	s.fleet.interactions[ix.ID] = &pending{ix: ix, done: make(chan proto.Resolution, 1)}
-	s.fleet.mu.Unlock()
+	pendCard(s, cardbooktest.Card{Ix: ix})
 }
 
 func ownerReplyBatchIX(batch ownerActionBatch) proto.Interaction {
@@ -1214,7 +1212,7 @@ func saveTiers(t *testing.T, s *Service, tiers map[string]models.ModelTier) {
 // fullDefaults asks for everything: ultracode, effort max, a goal from done_when, and these presets in order.
 func fullDefaults(presets ...string) StartDefaults {
 	on := true
-	d := StartDefaults{Ultracode: &on, Effort: "max", Goal: GoalFromDoneWhen, By: "Example"}
+	d := StartDefaults{Ultracode: &on, Effort: "max", Goal: startdefaults.GoalFromDoneWhen, By: "Example"}
 	for _, p := range presets {
 		d.Presets = append(d.Presets, PresetChoice{Name: p})
 	}
@@ -1455,7 +1453,7 @@ func launcherRetryHub(t *testing.T) (*Service, *fakeHub) {
 	f.launcherList = []proto.Launcher{{Name: "work"}, {Name: "work2"}, {Name: "cx", Agent: "codex"}}
 	f.checks = map[string]proto.LauncherCheck{}
 	f.hello.Agents.LauncherHealth.Enabled = new(true)
-	f.settings = &Settings{Timezone: "Asia/Shanghai"}
+	f.settings = &Settings{Zone: timezone.Named("Asia/Shanghai")}
 	return newStorelessService(t, f), f
 }
 
@@ -1490,7 +1488,7 @@ func failOnWork(t *testing.T, s *Service, f *fakeHub, failure error, writable ..
 // retryMoves reports whether conversation's feed records a move of todo's start from launcher from to launcher to.
 func retryMoves(s *Service, conversation, todo, from, to string) bool {
 	items, _, _ := s.feed(context.Background(), conversation, time.Time{})
-	return slices.ContainsFunc(items, func(it FeedItem) bool {
+	return slices.ContainsFunc(items, func(it assistantwire.FeedItem) bool {
 		var b startRemedyBody
 		_ = json.Unmarshal(it.Body, &b)
 		return it.Kind == feedStartRemedy && it.Ref == todo && b.LauncherFrom == from && b.LauncherTo == to
@@ -1544,7 +1542,7 @@ func styleFleet(s *Service, machine string, list ...proto.Session) *fleetDevs {
 	s.devs = &styleNodes{fleetDevs: fd}
 	m, _ := s.fleetMachine(machine)
 	for i := range list {
-		list[i].Cwd, list[i].Assistant = m.assistantCwd(), true
+		list[i].Cwd, list[i].Assistant = m.AssistantCwd(), true
 	}
 	fd.setSessions(machine, list)
 	storeToneSentinels(s)

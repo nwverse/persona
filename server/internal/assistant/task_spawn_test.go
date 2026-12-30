@@ -10,8 +10,10 @@ import (
 	"testing"
 	"time"
 
+	directionowner "github.com/nwverse/persona/server/internal/assistant/conversation/direction"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/settings/timezone"
 	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
 	"github.com/nwverse/persona/server/internal/assistant/task/briefs/briefstest"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -87,7 +89,7 @@ func spawnKBFixture(t *testing.T) (*Service, *fakeHub, Todo) {
 	t.Helper()
 	f := newFakeHub()
 	f.sessions["box"] = nil
-	f.settings = &Settings{Timezone: "Asia/Shanghai"}
+	f.settings = &Settings{Zone: timezone.Named("Asia/Shanghai")}
 	f.hello.KB = &KBSettings{}
 	s := withSettings(t, f, New(Options{Hub: f, Logf: testLogf(t), KB: &knowledge.Options{Dir: t.TempDir()}}))
 	t.Cleanup(s.knowledge.End)
@@ -146,12 +148,9 @@ func TestTaskSpawnExplicitProjectAndDirectionBeatForeignCwd(t *testing.T) {
 				s.todos.mu.Unlock()
 			} else {
 				setSettings(t, s, func(v *Settings) { v.Main = "main"; v.Leaders = []string{"conv1"} })
-				s.directions.mu.Lock()
-				if !s.directionsLocked(ctx) {
-					t.Fatal("directions unreadable")
-				}
-				s.directions.m["conv1"] = &direction{Project: "explicit", By: directionByUser}
-				s.directions.mu.Unlock()
+				editDirections(t, s, func(m map[string]*directionowner.Direction) {
+					m["conv1"] = &directionowner.Direction{Project: "explicit", By: directionowner.ByUser}
+				})
 			}
 			f.setLocale("en")
 			res := s.mcpCall(ctx, "box", "s1", "task_spawn", json.RawMessage(spawnArgs), false)

@@ -10,7 +10,9 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
+	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
@@ -219,7 +221,7 @@ func (s *Service) acceptOneVerification(ctx context.Context, it acceptVerificati
 			return false, skipVerification(skipRoundChanged)
 		}
 		done := true
-		if _, err := s.editTodo(withoutCompositeOneShot(ctx), t.ID, db.TodoEdit{Done: &done}); err != nil {
+		if _, err := s.editTodo(approvaldurable.WithoutCompositeOneShot(ctx), t.ID, db.TodoEdit{Done: &done}); err != nil {
 			return false, err
 		}
 		return true, nil
@@ -248,7 +250,7 @@ func verificationIneligible(t Todo) string {
 	if t.Supervision == nil || t.Supervision.state(t) != reviewUserCheck || !userCheckAsked(t) {
 		return skipNotVerification
 	}
-	if d := t.Delivery; d.held() && d.Unblock == unblockUser {
+	if d := t.Delivery; d.Held() && d.Unblock == stages.UnblockUser {
 		return skipOwnerApproval
 	}
 	return ""

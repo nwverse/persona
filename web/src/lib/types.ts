@@ -90,6 +90,16 @@ export interface Machine {
   /** Switching this ssh computer to Persona Link (#10662): set by a manager that can, for its ssh computers and for an
    *  hour after a switch ended; absent from older hubs, which then offer nothing. */
   link_switch?: MachineLinkSwitch;
+  /** File transfer switch (docs/protocol/file-transfer.md): off until the user turns it on; `inbox` is its receive
+   *  folder while on. Absent from older managers, which clients read as off. */
+  file_transfer?: MachineFileTransfer;
+}
+
+/** A computer's file transfer switch (`proto.MachineFileTransfer`): off until turned on; `inbox` is its receive
+ *  folder while enabled. */
+export interface MachineFileTransfer {
+  enabled?: boolean;
+  inbox?: string;
 }
 
 /** `Machine.orca_chat_starts` (#17650, `proto.OrcaChatStarts`): a closed set; a later value reads as absent. */
@@ -214,6 +224,7 @@ export interface SessionCapabilities {
   approve?: boolean;
   /** A queue edit is refused (queue_changed) when the queue is not its expected_queue, with nothing changed. */
   queue_expected?: boolean;
+  queue_revision?: string;
   /** This session can receive replies to its native async questions. */
   answer_questions?: boolean;
   /** Native async question capability hint; absent falls back to descriptor/legacy Codex predicate. */
@@ -298,7 +309,7 @@ export interface Closeout {
   checked?: { merged?: string; deployed?: string };
 }
 
-/** Settings › Session triage (GET / PUT /agents/triage): all off until the user turns them on. */
+/** Settings › Session triage (GET / PUT /agents/triage): most switches are off until enabled. */
 export interface TriageSwitches {
   enabled: boolean;
   auto_continue: boolean;
@@ -315,6 +326,8 @@ export interface TriageSwitches {
   reply_reminder?: boolean;
   /** How long after the user saw it the reminder goes out, in minutes (the hub's default when absent). */
   reply_reminder_minutes?: number;
+  /** Independent of `enabled`. New managers send false by default. Omission on older managers means true. */
+  transient_retry?: boolean;
 }
 
 /** A port an agent's processes listen on that answers HTTP (docs/operations/ports.md): its dev server. */
@@ -622,6 +635,8 @@ export interface Session {
   archive_source?: ArchiveSource;
   /** Manager-owned visibility policy; recording and direct session access remain available. */
   hidden_by_directory?: boolean;
+  /** Individually hidden from default lists without archiving or closing (feature agent_session_visibility). */
+  session_hidden?: boolean;
   /** The user-defined labels of an assistant conversation (docs/assistant/assistant.md "Conversation tags"), newest
    *  write first's provenance aside; omitted when it carries none. An older hub never sends it. */
   tags?: string[];
@@ -963,6 +978,8 @@ export interface Item {
   id: string;
   /** Former address at this position. Saved user inputs must also match the original time. */
   previous_item_id?: string;
+  /** Opaque source generation for an exact numeric user block. */
+  input_generation?: string;
   seq: number;
   ts?: string;
   role: "user" | "assistant" | "system";
@@ -1498,6 +1515,8 @@ export interface Interaction {
   /** Session.folded_as of the card's session (#5180): `"worker"` when a lead's worker asks, `"side"` when a side
    *  session does (#7944). */
   folded_as?: "worker" | "side";
+  /** Set by this page, never by the hub: Main chat's copy of a card another Persona conversation asked (lib/main-chat-cards.ts). */
+  from_conversation?: true;
   /** Session.folded_side of the card's session (#7944): the side session whose chat the card is answered in. */
   folded_side?: string;
   elicitation?: Elicitation;

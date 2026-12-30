@@ -8,6 +8,7 @@ import (
 
 	"github.com/coder/websocket"
 
+	"github.com/nwverse/persona/server/internal/assistant/meetingbook"
 	"github.com/nwverse/persona/server/internal/extension/host"
 	"github.com/nwverse/persona/server/internal/extwire"
 )
@@ -36,18 +37,16 @@ type config struct {
 	Logf func(format string, args ...any)
 	// Relay dials the generic transcription extension point.
 	Relay TranscriptionRelay
-	// Instances reads running-instance facts.
-	Instances InstanceReader
+	// Instances is the extension host: what runs, what is installed.
+	Instances host.Instances
+	// Writer is the one answer to who may write recordings. Nil: nobody.
+	Writer *meetingbook.RecordingRuntime
 	// OwnerActions is the durable one-time grant store; nil fails closed.
 	OwnerActions OwnerActions
 	// Provider returns the Assistant host ports. The composition root applies
 	// the original "RecordingBridge first, RecordingCapture only when Bridge
 	// is absent" selection rule before constructing the service.
 	Provider func() HostPorts
-	// CandidateSelected reports the C5d writer-selection seal for run env.
-	CandidateSelected func() bool
-	// ActivateRun performs candidate activation after the run is up.
-	ActivateRun func(id, runID string)
 	// AssistantHTTP replays Assistant-owned uploads over the bus.
 	AssistantHTTP AssistantHTTP
 }
@@ -58,13 +57,6 @@ type TranscriptionRelay interface {
 	TranscriptionInstall(ref string) string
 	TranscriptionInfo(ctx context.Context, ref string) (extwire.TranscriptionInfo, error)
 	TranscriptionDial(ctx context.Context, ref string) (conn *websocket.Conn, done func(), err error)
-}
-
-// InstanceReader reads facts about a running extension process.
-type InstanceReader interface {
-	InstanceGeneration(id string) uint64
-	InstanceStorageKey(id string) string
-	InstanceScopeGranted(id, scope string) bool
 }
 
 // runCredential is one run's capture token and run id. generation binds it to
@@ -93,17 +85,13 @@ type Option func(*config)
 
 func WithLogf(f func(string, ...any)) Option { return func(c *config) { c.Logf = f } }
 func WithRelay(r TranscriptionRelay) Option  { return func(c *config) { c.Relay = r } }
-func WithInstances(i InstanceReader) Option {
-	return func(c *config) { c.Instances = i }
+func WithInstances(i host.Instances) Option  { return func(c *config) { c.Instances = i } }
+func WithWriter(w *meetingbook.RecordingRuntime) Option {
+	return func(c *config) { c.Writer = w }
 }
+
 func WithOwnerActions(o OwnerActions) Option { return func(c *config) { c.OwnerActions = o } }
 func WithProvider(p func() HostPorts) Option { return func(c *config) { c.Provider = p } }
-func WithCandidateSelected(f func() bool) Option {
-	return func(c *config) { c.CandidateSelected = f }
-}
-func WithActivateRun(f func(id, runID string)) Option {
-	return func(c *config) { c.ActivateRun = f }
-}
 
 // WithAssistantHTTP supplies the authenticated Assistant bus call.
 func WithAssistantHTTP(a AssistantHTTP) Option {
@@ -154,24 +142,36 @@ func (s *Service) TranscriptionDial(ctx context.Context, ref string) (*websocket
 }
 
 func (s *Service) InstanceStorageKey(id string) string {
-	if s.deps.Instances != nil {
-		return s.deps.Instances.InstanceStorageKey(id)
+	if instance := s.instance(id); instance != nil {
+		return instance.StorageKey()
 	}
 	return id
 }
 
 func (s *Service) InstanceScopeGranted(id, scope string) bool {
-	if s.deps.Instances != nil {
-		return s.deps.Instances.InstanceScopeGranted(id, scope)
-	}
-	return false
+	instance := s.instance(id)
+	return instance != nil && instance.ScopeGranted(scope)
 }
 
 func (s *Service) InstanceGeneration(id string) uint64 {
-	if s.deps.Instances != nil {
-		return s.deps.Instances.InstanceGeneration(id)
+	if program := s.program(id); program != nil {
+		return program.Generation()
 	}
 	return 0
+}
+
+func (s *Service) instance(id string) host.Instance {
+	if s.deps.Instances == nil {
+		return nil
+	}
+	return s.deps.Instances.Instance(id)
+}
+
+func (s *Service) program(id string) host.Program {
+	if instance := s.instance(id); instance != nil {
+		return instance.Program()
+	}
+	return nil
 }
 
 func (s *Service) ownerActions() OwnerActions { return s.deps.OwnerActions }
@@ -251,6 +251,7 @@ func (s *Service) Close() {
 	if s.transcription != nil {
 		s.transcription.Close()
 	}
+	s.deps.Writer.CloseCandidateCapture()
 }
 
 // BindRun injects per-run credentials for the served id. The manager calls it
@@ -269,6 +270,7 @@ func (s *Service) BindRun(id string, spec *host.Spec) {
 		s.session.bindRun(id, spec)
 	}
 	s.bindCaptureToken(id, spec)
+	s.bindStartCheck(id, spec)
 }
 
 // SandboxSockets returns the exact socket files for bridges that are started
@@ -336,33 +338,26 @@ func (s *Service) ChoiceChanged() {
 	}
 }
 
-// RunCredential returns the current run token only for a live, matching
-// generation. It backs the candidate admission path that still lives in the
-// manager until the writer-switch PR moves it here.
-func (s *Service) RunCredential(id string, generation uint64) (runID, token string, ok bool) {
-	if !s.serves(id) || generation == 0 {
-		return "", "", false
-	}
-	current := s.InstanceGeneration(id)
-	if current == 0 || current != generation {
+// runCredential returns the current run token only for a live, matching
+// generation. The generation is read under the credentials' lock: a run's
+// credential is stored after the run before it has ended, so whoever finds it
+// here cannot still see that run's generation and bind the credential to it.
+func (s *Service) runCredential(id string, generation uint64) (runID, token string, ok bool) {
+	program := s.program(id)
+	if !s.serves(id) || generation == 0 || program == nil {
 		return "", "", false
 	}
 	s.mu.Lock()
+	defer s.mu.Unlock()
+	if program.Generation() != generation {
+		return "", "", false
+	}
 	c := s.creds[id]
-	if c == nil || c.runID == "" || c.token == "" {
-		s.mu.Unlock()
+	if c == nil || c.runID == "" || c.token == "" || c.generation != 0 && c.generation != generation {
 		return "", "", false
 	}
-	if c.generation != 0 && c.generation != generation {
-		s.mu.Unlock()
-		return "", "", false
-	}
-	if c.generation == 0 {
-		c.generation = generation
-	}
-	runID, token = c.runID, c.token
-	s.mu.Unlock()
-	return runID, token, true
+	c.generation = generation
+	return c.runID, c.token, true
 }
 
 func (s *Service) storeCredential(id, runID, token string) {

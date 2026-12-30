@@ -12,6 +12,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
 	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
+	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -33,6 +34,7 @@ func (s *Service) deliveryGateForMode(ctx context.Context, mode assistantwire.Co
 type reviewDelivery struct {
 	Gate             string                              `json:"gate,omitempty"`
 	ExternalDeploy   bool                                `json:"external_deploy,omitempty"`
+	DeliveryPRWaived bool                                `json:"delivery_pr_waived,omitempty"`
 	RepoRevision     *int64                              `json:"repo_revision,omitempty"`
 	Stage            *db.TodoReviewStage                 `json:"stage,omitempty"`
 	CompletionMode   assistantwire.CompletionMode        `json:"completion_mode,omitempty"`
@@ -61,10 +63,13 @@ func (p *reviewDelivery) checkCompletion(row db.TaskBriefRow, raw json.RawMessag
 		return err
 	}
 	mode := brief.EffectiveContract().CompletionMode
-	if mode != p.CompletionMode || !taskapp.DeliveryGateCovers(p.Gate, taskapp.EffectiveDeliveryGate(deliveryGateOf(settings), mode)) {
+	if mode != p.CompletionMode || !taskapp.DeliveryGateCovers(p.Gate, taskapp.EffectiveDeliveryGate(settings.Delivery.Gate(), mode)) {
 		return db.ErrTodoDeliveryChanged
 	}
-	if p.Gate == deliveryGateLive && p.ExternalDeploy != deployverify.Enabled(settings.ExternalDeployVerifiers) {
+	if p.Gate == deliveryGateLive && p.ExternalDeploy != settings.DeployVerify.On() {
+		return db.ErrTodoDeliveryChanged
+	}
+	if p.DeliveryPRWaived && settings.PRValidation.RequireDeliveryPR() {
 		return db.ErrTodoDeliveryChanged
 	}
 	return nil
@@ -76,8 +81,9 @@ func (s *Service) deliveryProof(ctx context.Context, t Todo, mode assistantwire.
 		return nil, errors.New("delivery settings could not be read; retry the review")
 	}
 	return &reviewDelivery{
-		Gate:             taskapp.EffectiveDeliveryGate(deliveryGateOf(profile.Value()), mode),
-		ExternalDeploy:   deployverify.Enabled(profile.Value().ExternalDeployVerifiers),
+		Gate:             taskapp.EffectiveDeliveryGate(profile.Value().Delivery.Gate(), mode),
+		ExternalDeploy:   profile.Value().DeployVerify.On(),
+		DeliveryPRWaived: !profile.Value().PRValidation.RequireDeliveryPR(),
 		CompletionMode:   mode,
 		RepoRevision:     revision,
 		Stage:            &db.TodoReviewStage{PR: t.PRURL, PRs: slices.Clone(t.PRs)},
@@ -95,7 +101,7 @@ func (s *Service) qualifyDelivery(ctx context.Context, t Todo) (*reviewDelivery,
 	if err != nil {
 		return nil, err
 	}
-	prs := deliveryPRURLs(t, links, excluded)
+	prs := deliveryPRURLs(t, links, excluded, s.settings(ctx).PRValidation)
 	waiverID, waiver := taskapp.OwnerDeliveryWaiver(ctx, s.todoDB(), t.ID, t.CreatedAt, t.ReopenedAt)
 	proof, err := s.deliveryProof(ctx, t, mode, revision, prs, issues)
 	if err != nil {
@@ -103,7 +109,8 @@ func (s *Service) qualifyDelivery(ctx context.Context, t Todo) (*reviewDelivery,
 	}
 	proof.OwnerAttestation = taskapp.DecisionWaiverAttestation(waiverID)
 	gate := proof.Gate
-	if gate == deliveryGateOff && !taskapp.RequiresDeliveryPR(mode) {
+	requireDeliveryPR := taskapp.RequiresDeliveryPR(mode) && !proof.DeliveryPRWaived
+	if gate == deliveryGateOff && !requireDeliveryPR {
 		return proof, nil
 	}
 	readonly, err := s.readonlyStage(ctx, t.ID)
@@ -133,7 +140,7 @@ func (s *Service) qualifyDelivery(ctx context.Context, t Todo) (*reviewDelivery,
 			return s.qualifyDelivery(ctx, current)
 		}
 	}
-	if taskapp.RequiresDeliveryPR(mode) && len(prs) == 0 {
+	if requireDeliveryPR && len(prs) == 0 {
 		if att, ok := taskapp.ResolveMissingPRAttestation(mode, s.liftingAttestation(t, proof), waiverID, waiver); ok {
 			proof.OwnerAttestation = att
 		} else if s.codeDelivery(ctx, t) {
@@ -149,7 +156,7 @@ func (s *Service) qualifyDelivery(ctx context.Context, t Todo) (*reviewDelivery,
 				recordFollowupWatchHint(ctx, pr, repository.PRFollowupWatchHostNotConnected, repository.PRFollowupReasonUnsupportedHost)
 				continue
 			}
-			if state := taskapp.NotLiveState(err); state == deployUnverified {
+			if state := taskapp.NotLiveState(err); state == stages.DeployUnverified {
 				if att, ok := taskapp.ResolveUnverifiedAttestation(mode, state, true, s.liftingAttestation(t, proof), waiverID, waiver); ok {
 					proof.OwnerAttestation = att
 					continue
@@ -192,7 +199,7 @@ func (s *Service) codeDelivery(ctx context.Context, t Todo) bool {
 	if t.Supervision != nil {
 		asked = append(asked, t.Supervision.DoneWhen...)
 	}
-	if t.PRURL != "" || len(t.PRs) > 0 || s.todoStages(ctx)[t.ID].Change || taskapp.CodeDeliveryAsked(asked...) {
+	if t.PRURL != "" || len(t.PRs) > 0 || s.taskStage(ctx, t.ID).Change || taskapp.CodeDeliveryAsked(asked...) {
 		return true
 	}
 	if store, ok := s.store().(todoRepositoryStore); ok {
@@ -268,7 +275,7 @@ func (s *Service) verifyDeliveryPR(ctx context.Context, id, pr, gate string, mod
 		target := deployverify.ForReview(ctx, verifier, pr, repository.Identity{})
 		if gate == deliveryGateLive && target == nil {
 			result := s.checkPRDeployment(ctx, pr, true)
-			if result.State == deployIn && result.Merge == "" && !result.NotMerged && result.Err == nil {
+			if result.State == stages.DeployIn && result.Merge == "" && !result.NotMerged && result.Err == nil {
 				result.Err = errors.New("the deployment receipt has no confirmed upstream merge")
 			}
 			if result.Err != nil {

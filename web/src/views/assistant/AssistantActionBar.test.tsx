@@ -13,8 +13,10 @@ import { writeReviewReportLab } from "../../lib/labs";
 import { closePanel, getPanel } from "../../lib/panel";
 import { loadPages } from "../../lib/lazy-page";
 import { getSession, getState, putTodo, refresh, refreshTodos, reset, upsertSession } from "../../lib/store";
-import { interactionID } from "../../lib/ids-wire";
+import { conversationID, interactionID } from "../../lib/ids-wire";
+import { taskID, taskManagerID } from "../../lib/task-core-wire";
 import type { Todo, TodoDecisionLaterReceipt } from "../../lib/todos";
+import { taskSummaryToTodo } from "../../lib/todo-domain-wire";
 import { stateName } from "../../lib/state-labels";
 import { ago } from "../../lib/format";
 import { usageLimitLabel } from "../../lib/usage-limit";
@@ -1015,6 +1017,87 @@ describe("Assistant Needs you / In progress trays", () => {
     expect(dockTitles()).not.toContain(title);
   });
 
+  it("keeps a direction's Progress popover to its 1 working task when 4 completed user_check tasks exist on restart (#41663)", async () => {
+    mainChat = "main-chat";
+    const checkIds = ["dir-check-1", "dir-check-2", "dir-check-3", "dir-check-4"];
+    const dirPlan: TaskPlan = {
+      id: "dir-plan-41663",
+      conversation,
+      state: "started",
+      created_at: at,
+      tasks: [
+        { title: todo.title, prompt: "Run work", cwd: "/demo", machine: "demo", todo_id: todo.id },
+        ...checkIds.map((id, i) => ({ title: `Completed check ${i + 1}`, prompt: "Check", cwd: "/demo", machine: "demo", todo_id: id })),
+      ],
+    };
+    getFeedState().plans[dirPlan.id] = dirPlan;
+    getFeedState().taskCards[conversation] = dirPlan.tasks.map((task, index) => ({
+      id: `plan:${dirPlan.id}:${index}`,
+      plan_id: dirPlan.id,
+      index,
+      todo_id: task.todo_id,
+      at,
+      updated_at: at,
+      state: "working",
+    }));
+
+    const dirId = conversationID(conversation);
+    const narrowChecks = checkIds.map((id, i) => ({
+      ...taskSummaryToTodo({
+        id: taskID(id),
+        title: `Completed check ${i + 1}`,
+        manager: taskManagerID(""),
+        phase: "pending_review",
+        ask_pending: true,
+        effective_direction_id: dirId,
+        supervisor: dirId,
+        origin: dirId,
+        created_at: at,
+        updated_at: at,
+      }),
+      plan_id: dirPlan.id,
+    }));
+    const enrichedChecks = narrowChecks.map((row, i) => ({
+      ...row,
+      agents: [{ machine_id: "demo", session_id: `stopped-worker-${i + 1}`, linked_at: at, released_at: at }],
+      supervision: { supervisor: conversation, state: "user_check" as const, reviews: [{ at, verdict: "accepted" as const, note: "Completed verification" }] },
+      ask: { verdict: "Completed verification", asked_at: at, outcome: "done" as const },
+    }));
+
+    try {
+      for (const checks of [narrowChecks, enrichedChecks]) {
+        moreTodos = checks;
+        await act(async () => {
+          await refresh();
+          await refreshTodos();
+        });
+        expect(entry("running").textContent).toBe(`${label.running}1`);
+        expect(entry("verify").textContent).toBe(`${t("assistant-tasks.tray_verify")}4`);
+
+        act(() => entry("running").click());
+        const panel = host.querySelector<HTMLElement>('[data-assistant-tray="running"]')!;
+        expect(panel.querySelector("[data-tray-count]")?.textContent).toContain("1");
+        const slots = [...panel.querySelectorAll<HTMLElement>("[data-task-slot]")];
+        expect(slots).toHaveLength(1);
+        expect(slots[0].textContent).toContain(todo.title);
+        expect(slots[0].querySelector("[data-task-status]")?.textContent).toBe(stateName("working"));
+        expect(slots[0].querySelector("[data-task-status]")?.textContent).not.toBe(t("assistant-tasks.status_starting"));
+        expect(panel.querySelector("[data-running-not-started]")).toBeNull();
+        expect(panel.querySelector("[data-progress-shelved]")).toBeNull();
+        expect(panel.querySelector("[data-details-queued]")).toBeNull();
+        for (const check of checks) expect(panel.textContent).not.toContain(check.title);
+
+        act(() => entry("verify").click());
+        const verifyPanel = host.querySelector<HTMLElement>('[data-assistant-tray="verify"]')!;
+        expect(verifyPanel.querySelectorAll("[data-needs-row]")).toHaveLength(4);
+        for (const check of checks) expect(verifyPanel.textContent).toContain(check.title);
+        act(() => entry("verify").click());
+      }
+    } finally {
+      delete getFeedState().plans[dirPlan.id];
+    }
+  });
+
   it("says Starting while a plan that took over a to-do starts its Agent, and moves it to Needs you once that start failed (#7552)", async () => {
     // a to-do a plan reuses keeps no plan_id (tasks_recover.go): the plan's task names it
     const reuse: TaskPlan = { id: "reuse-plan", conversation, state: "started", created_at: at, tasks: [{ title: "Reused", prompt: "Go on", cwd: "/demo", machine: "demo", todo_id: "reused-todo" }] };
@@ -1107,11 +1190,16 @@ describe("Assistant Needs you / In progress trays", () => {
   it("draws the dispatched Agent as a hand-off card that opens it in the side panel, or its page set to Full page, not the In progress tray (#3700, #5096, #5424)", () => {
     const card = host.querySelector<HTMLButtonElement>('[data-handoff-card="demo/worker"]')!;
     expect(card.tagName).toBe("BUTTON");
-    // the task's own words and its state; the Agent's own title is in the row's tooltip, and an Agent the dispatch
-    // started wears no chip: the state column says what it is doing (P6 N1 / N2, the owner 2026-12-06)
+    // the task's own words and its state; the Agent's details live in aria-label and the hover preview, and an Agent
+    // the dispatch started wears no chip: the state column says what it is doing (P6 N1 / N2, the owner 2026-12-06)
     expect(card.textContent).toContain("Demo task");
     expect(card.textContent).not.toContain("Demo agent");
-    expect(card.title).toContain("Demo agent");
+    expect(card.getAttribute("title")).toBeNull();
+    // no aria-label override: the accessible name is the button's own DOM subtree
+    expect(card.getAttribute("aria-label")).toBeNull();
+    expect(card.textContent).toContain("Demo task");
+    expect(card.textContent).toContain("Claude Code");
+    expect(card.textContent).toContain("demo");
     expect(card.querySelector("[data-handoff-wake]")).toBeNull();
     expect(card.querySelector('[data-handoff-state="working"]')?.textContent).toBe(t("lib-state-labels.working"));
     act(() => card.click());
@@ -1172,7 +1260,10 @@ describe("Assistant Needs you / In progress trays", () => {
       // title in the tooltip, so the two Agents of one task read alike (P6 N1's accepted cost)
       expect(cards[1]!.querySelector('[data-handoff-state="needs_you"]')).not.toBeNull();
       expect(cards[1]!.textContent).toContain("Second task");
-      expect(cards[1]!.getAttribute("title")).toContain("Second agent");
+      expect(cards[1]!.getAttribute("title")).toBeNull();
+      expect(cards[1]!.getAttribute("aria-label")).toBeNull();
+      expect(cards[1]!.textContent).toContain("Second task");
+      expect(cards[1]!.textContent).toContain("demo");
       expect(cards[2]!.textContent).toContain("Second task");
       expect(cards[3]!.textContent).toContain("Failed task");
       // in plain words (#8237): the raw "machine offline" is the task's details'

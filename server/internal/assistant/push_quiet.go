@@ -4,6 +4,7 @@ import (
 	"context"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/donealert"
 	"github.com/nwverse/persona/server/internal/assistant/kernel/assembly"
 	"github.com/nwverse/persona/server/internal/assistant/notifygate"
@@ -20,19 +21,10 @@ type quietSwitch = notifygate.Quiet
 // quietModeOn says whether the hub's push tiering switch is on (notifygate.Component.QuietModeOn).
 func (s *Service) quietModeOn(ctx context.Context) bool { return s.notifyGate().QuietModeOn(ctx) }
 
-// quietHoldsAsk: low-distraction mode keeps ask a off the Feishu bot: a conclusion (task_review accepted, cannot) or a "Please verify"
-// is listed by the briefing, the board and the web app instead (NoCard), as one held for a briefing is. A decision is
-// not: what the owner must decide still goes out (its own push is P0, todo_ask.go).
-func (s *Service) quietHoldsAsk(ctx context.Context, a *acceptance.Ask) bool {
-	return a != nil && !a.IsDecision() && s.quietModeOn(ctx)
-}
-
-// askKind names ask a in a log line.
-func askKind(a *acceptance.Ask) string {
-	if a.Conclusion {
-		return "conclusion"
-	}
-	return "acceptance"
+// quietHoldsAskFor reports whether low-distraction mode keeps ask a off the chat bot for task t.
+func (s *Service) quietHoldsAskFor(ctx context.Context, t Todo, a *acceptance.Ask) bool {
+	ch, _ := s.taskOriginChannel(t)
+	return acceptance.QuietHoldsAsk(s.quietModeOn(ctx), ch, a)
 }
 
 // leaderReportLevel is the push level a leader report carries to the extensions in low-distraction mode
@@ -48,7 +40,7 @@ func (s *Service) notifyGate() *notifygate.Component {
 	return assembly.NewNotifyGate(s, assembly.NotifyGatePorts{
 		AttentionNow:      s.attentionNow,
 		ConversationSpace: s.conversationSpace,
-		InboxOrigin:       s.inboxOrigin,
+		InboxOrigin:       s.origins().Inbox,
 		IsMain:            s.isMain,
 		MainAndSupervisor: func(ctx context.Context) (main, supervisor string) {
 			cfg := s.settings(ctx)
@@ -69,14 +61,10 @@ func (s *Service) notifyGate() *notifygate.Component {
 	}, &s.pushQuiet, cardNotifyScheduled, cardNotifyOwnerAsked, donealert.ReportLead)
 }
 
-// notifyTaskOrigin reads the conversations' origins: session's, when it is OriginTask and its machine matches.
+// notifyTaskOrigin reads the conversations' origins: session's, when it is conversationhistory.OriginTask and its machine matches.
 func (s *Service) notifyTaskOrigin(machine, session string) string {
-	origins, ok := s.conversationOrigins()
-	if !ok {
-		return ""
-	}
-	if o, found := origins[session]; found && o.origin == OriginTask && (machine == "" || o.machine == "" || o.machine == machine) {
-		return o.ref
+	if o, _ := s.origins().Of(context.Background(), session); o.Is(conversationhistory.OriginTask) && (machine == "" || o.Names(machine)) {
+		return o.Ref()
 	}
 	return ""
 }

@@ -13,6 +13,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/settings/permissions"
+	"github.com/nwverse/persona/server/internal/assistant/settings/savedtest"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -403,10 +405,7 @@ func TestReadonlyPlanExitDoesNotSuppressOtherApprovals(t *testing.T) {
 					t.Fatalf("approval was suppressed: %+v", r)
 				default:
 				}
-				s.fleet.mu.Lock()
-				_, pending := s.fleet.interactions[ix.ID]
-				s.fleet.mu.Unlock()
-				if !pending {
+				if !s.fleet.cards.Has(ix.ID) {
 					t.Fatal("ordinary approval card was not registered")
 				}
 				approve := true
@@ -579,9 +578,7 @@ func testReusedWritableTaskKeepsApproval(t *testing.T, report bool) {
 						t.Fatalf("writable reused session was auto-resolved: %+v", r)
 					default:
 					}
-					s.fleet.mu.Lock()
-					defer s.fleet.mu.Unlock()
-					return s.fleet.interactions[ix.ID] != nil
+					return s.fleet.cards.Has(ix.ID)
 				})
 				approve := true
 				resolution := proto.Resolution{Approve: &approve}
@@ -836,7 +833,9 @@ func TestReadonlyAgyTaskStartsOnCompanion(t *testing.T) {
 				s, f := readonlyCompanionService(t)
 				f.launcherList = tc.launchers
 				if tc.prompt {
-					setSettings(t, s, func(v *Settings) { v.ReadonlyMode = readonlyPrompt })
+					setSettings(t, s, func(v *Settings) {
+						v.Permissions = savedtest.With(v.Permissions, "readonly_mode", permissions.ReadonlyPrompt)
+					})
 				}
 				if tc.away {
 					f.refuseHost = map[string]error{proto.HostAgy: companionAwayErr}
@@ -885,14 +884,14 @@ func TestReadonlyAgyKeepsCodexSandboxAndWritableRegression(t *testing.T) {
 			readonlyMode string
 			wantPerm     string
 		}{
-			{readonlySandbox, "plan"},
-			{readonlyPrompt, "default"},
+			{permissions.ReadonlySandbox, "plan"},
+			{permissions.ReadonlyPrompt, "default"},
 		} {
 			t.Run(tc.readonlyMode, func(t *testing.T) {
 				synctest.Test(t, func(t *testing.T) {
 					s, f := readonlyCompanionService(t)
 					f.launcherList = append(companionLaunchers(), proto.Launcher{Name: "codex", Agent: "codex"})
-					setSettings(t, s, func(v *Settings) { v.ReadonlyMode = tc.readonlyMode })
+					setSettings(t, s, func(v *Settings) { v.Permissions = savedtest.With(v.Permissions, "readonly_mode", tc.readonlyMode) })
 					task := readonlyTestTask("")
 					task.Launcher = "codex"
 					if _, err := s.toolTaskPlan(context.Background(), "readonly-chat", readonlyTaskArgs(t, task)); err != nil {
@@ -1051,9 +1050,11 @@ func TestManualRetryReadOnlyAdoptionMode(t *testing.T) {
 			const id = "todo_ro_retry"
 			task := PlanTask{TodoID: id, Readonly: true, Permission: proto.ModePlan, Capability: "readonly"}
 			if tc.prompt {
-				setSettings(t, s, func(v *Settings) { v.ReadonlyMode = readonlyPrompt })
+				setSettings(t, s, func(v *Settings) {
+					v.Permissions = savedtest.With(v.Permissions, "readonly_mode", permissions.ReadonlyPrompt)
+				})
 				task.Permission, task.Resolved = proto.ModeDefault, &assistantwire.ResolvedLaunchWire{
-					Runtime: "claude", Capability: "readonly", ReadonlyMode: readonlyPrompt}
+					Runtime: "claude", Capability: "readonly", ReadonlyMode: permissions.ReadonlyPrompt}
 			}
 			putFailedStart(t, s, task)
 			now := time.Now().UTC()

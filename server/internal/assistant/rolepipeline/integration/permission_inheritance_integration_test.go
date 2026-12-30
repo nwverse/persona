@@ -16,6 +16,9 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/kernel"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
+	"github.com/nwverse/persona/server/internal/assistant/settings/featurechoice/choicetest"
+	"github.com/nwverse/persona/server/internal/assistant/settings/permissions"
+	"github.com/nwverse/persona/server/internal/assistant/settings/savedtest"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devices"
@@ -40,10 +43,10 @@ func newRolePermEnv(t *testing.T, globalTier string, roles map[string]assistantw
 	}
 	hub.setSessions(sessions)
 	mem := &platformtest.MemStore{}
-	on, off := true, false
+	on := true
 	if err := mem.PutSetting(ctx, "assistant", assistant.Settings{
-		MachineID: "server", Main: "conv1", CollaborationRoles: &on, PromptDirect: &off,
-		PermissionTier: globalTier, DefaultPermissionMode: globalTier,
+		MachineID: "server", Main: "conv1", Features: choicetest.Trial("collaboration_roles", on), Prompt: standardPrompt(),
+		Permissions: savedtest.With(permissions.Settings{}, "permission_tier", globalTier, "default_permission_mode", globalTier),
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -65,6 +68,23 @@ func newRolePermEnv(t *testing.T, globalTier string, roles map[string]assistantw
 
 func (e *rolePermEnv) planAndStart(t *testing.T, conv string, task map[string]any) {
 	t.Helper()
+	e.start(e.plan(t, conv, task))
+}
+
+// plan returns the id of a plan for task.
+func (e *rolePermEnv) plan(t *testing.T, conv string, task map[string]any) string {
+	t.Helper()
+	receipt := e.planReceipt(t, conv, task)
+	planID := rpPlanIDRe.FindString(receipt)
+	if planID == "" {
+		t.Fatalf("missing plan id in output: %s", receipt)
+	}
+	return planID
+}
+
+// planReceipt returns what task_plan answers for task.
+func (e *rolePermEnv) planReceipt(t *testing.T, conv string, task map[string]any) string {
+	t.Helper()
 	ctx := context.Background()
 	args, _ := json.Marshal(map[string]any{"tasks": []map[string]any{task}})
 	res := e.svc.Tool(ctx, assistant.ToolCall{
@@ -73,10 +93,10 @@ func (e *rolePermEnv) planAndStart(t *testing.T, conv string, task map[string]an
 	if res.IsError {
 		t.Fatalf("task_plan failed: %s", toolResultText(res))
 	}
-	planID := rpPlanIDRe.FindString(toolResultText(res))
-	if planID == "" {
-		t.Fatalf("missing plan id in output: %s", toolResultText(res))
-	}
+	return toolResultText(res)
+}
+
+func (e *rolePermEnv) start(planID string) {
 	startReq := httptest.NewRequest(http.MethodPost, "/api/v1/task-plans/"+planID+"/start", strings.NewReader(`{}`))
 	startReq.Header.Set(assistantwire.ManagerHeader, "assistant")
 	startReq.Header.Set(assistantwire.RoleHeader, "full")
@@ -84,8 +104,13 @@ func (e *rolePermEnv) planAndStart(t *testing.T, conv string, task map[string]an
 	e.svc.ServeHTTP(sw, startReq)
 }
 
+// reportStageDone reports as the stage's Agent does: after the task and the pipeline recorded it, and with the answer back
+// before the next Agent has started.
 func (e *rolePermEnv) reportStageDone(t *testing.T, sessionID string, body map[string]any) {
 	t.Helper()
+	waitLinkedSession(t, e.svc, e.hub, sessionID)
+	e.waitRecorded(t, sessionID)
+	defer e.hub.holdStarts()()
 	rawArgs, _ := json.Marshal(body)
 	mcpReq, _ := json.Marshal(map[string]any{
 		"session_id": sessionID, "name": "report_to_supervisor",
@@ -95,8 +120,23 @@ func (e *rolePermEnv) reportStageDone(t *testing.T, sessionID string, body map[s
 	if err != nil || !handled {
 		t.Fatalf("report_to_supervisor failed: handled=%t err=%v", handled, err)
 	}
-	if repRes, ok := rawOut.(proto.ToolResult); !ok || repRes.IsError {
-		t.Fatalf("report_to_supervisor error: %#v", rawOut)
+	if repRes, ok := rawOut.(proto.ToolResult); !ok || repRes.IsError || !strings.HasPrefix(toolResultText(repRes), "Collaboration pipeline: ") {
+		t.Fatalf("the pipeline did not take the report: %#v", rawOut)
+	}
+}
+
+// waitRecorded waits until the pipeline has recorded sessionID as the Agent of its stage.
+func (e *rolePermEnv) waitRecorded(t *testing.T, sessionID string) {
+	t.Helper()
+	tick, timeout := time.NewTicker(2*time.Millisecond), time.NewTimer(5*time.Second)
+	defer tick.Stop()
+	defer timeout.Stop()
+	for !e.st.recordedStage(t, sessionID) {
+		select {
+		case <-tick.C:
+		case <-timeout.C:
+			t.Fatalf("the pipeline never recorded %s as a stage's Agent", sessionID)
+		}
 	}
 }
 
@@ -408,8 +448,8 @@ func TestRolePipelineInitialStageDoesNotPanicWhenCollaborationRolesDisabledBefor
 	mem := &platformtest.MemStore{}
 	on, off := true, false
 	if err := mem.PutSetting(ctx, "assistant", assistant.Settings{
-		MachineID: "server", Main: "conv1", CollaborationRoles: &on, PromptDirect: &off,
-		PermissionTier: dispatchcap.TierFullAccess, DefaultPermissionMode: dispatchcap.TierFullAccess,
+		MachineID: "server", Main: "conv1", Features: choicetest.Trial("collaboration_roles", on), Prompt: standardPrompt(),
+		Permissions: savedtest.With(permissions.Settings{}, "permission_tier", dispatchcap.TierFullAccess, "default_permission_mode", dispatchcap.TierFullAccess),
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -430,8 +470,8 @@ func TestRolePipelineInitialStageDoesNotPanicWhenCollaborationRolesDisabledBefor
 	// Turn off collaboration_roles immediately after PutTodoRolePipeline succeeds (after Stage 0 creation, before L711).
 	hookStore.disable = func() {
 		if err := mem.PutSetting(ctx, "assistant", assistant.Settings{
-			MachineID: "server", Main: "conv1", CollaborationRoles: &off, PromptDirect: &off,
-			PermissionTier: dispatchcap.TierFullAccess, DefaultPermissionMode: dispatchcap.TierFullAccess,
+			MachineID: "server", Main: "conv1", Features: choicetest.Trial("collaboration_roles", off), Prompt: standardPrompt(),
+			Permissions: savedtest.With(permissions.Settings{}, "permission_tier", dispatchcap.TierFullAccess, "default_permission_mode", dispatchcap.TierFullAccess),
 		}); err != nil {
 			t.Errorf("disable collaboration_roles: %v", err)
 		}
@@ -745,10 +785,10 @@ func TestBareWorkspaceCapabilityInheritsGlobalFullAccessAcrossDispatches(t *test
 			Cwd: "/home/server/.persona/assistant", PermissionMode: dispatchcap.TierFullAccess,
 		}})
 		mem := &platformtest.MemStore{}
-		on, off := true, false
+		on := true
 		if err := mem.PutSetting(ctx, "assistant", assistant.Settings{
-			MachineID: "server", Main: "conv1", CollaborationRoles: &on, PromptDirect: &off,
-			PermissionTier: dispatchcap.TierFullAccess, DefaultPermissionMode: dispatchcap.TierFullAccess,
+			MachineID: "server", Main: "conv1", Features: choicetest.Trial("collaboration_roles", on), Prompt: standardPrompt(),
+			Permissions: savedtest.With(permissions.Settings{}, "permission_tier", dispatchcap.TierFullAccess, "default_permission_mode", dispatchcap.TierFullAccess),
 		}); err != nil {
 			t.Fatal(err)
 		}

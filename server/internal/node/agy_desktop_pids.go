@@ -35,7 +35,7 @@ func readAgyDesktopHubPIDs(home string) []int {
 // flight is not: the row shows its status from before it), not kept, and older than offlineWindow or past the newest
 // maxAssistantOffline quiet ones; every other row stays, in its order. Uses the list pass's path resolutions and
 // guest-directory memo (nil for fresh checks).
-func (n *Node) boundQuietAgyAssistantsIn(rows []proto.Session, now time.Time, pass *codexListPass) []proto.Session {
+func (n *Node) boundQuietAgyAssistantsIn(rows []proto.Session, now time.Time, pass *listRound) []proto.Session {
 	kept := n.keptSessions()
 	return agy.BoundQuietAssistants(rows, now, agyAgent, offlineWindow, maxAssistantOffline, func(s *proto.Session) bool {
 		return !kept[s.SessionID] && n.runtimes.activeCompaction(s.SessionID) == nil && n.runtimeAssistantIn(s.SessionID, pass)
@@ -53,11 +53,6 @@ func newAgyMedia() *agyMedia               { return agytranscript.NewAgyMedia() 
 func newAgyPreview() *agyPreview           { return agytranscript.NewAgyPreview() }
 func newAgyTurnEvidence() *agyTurnEvidence { return agytranscript.NewAgyTurnEvidence() }
 
-// classifyAgyTurnErrorKind forwards turn-error classification (retained for assistant_turn_failure_test.go).
-func classifyAgyTurnErrorKind(text string) string {
-	return agytranscript.ClassifyTurnErrorKind(text)
-}
-
 // applyAgyActivity puts the newest landed tool call on the row as its activity (#26900).
 func (n *Node) applyAgyActivity(s *proto.Session, turn agyTurnEvidence) {
 	agytranscript.ApplyActivity(s, turn, n.live.agyOff.Load())
@@ -68,15 +63,13 @@ func (n *Node) applyAgyTurnEvidence(s *proto.Session, conversation string, turn 
 	if conversation == "" || n.agyConversation(s.SessionID, s.PaneID) != conversation {
 		return
 	}
-	n.mu.Lock()
-	r := n.agyReports[s.PaneID]
-	n.mu.Unlock()
+	r := n.panes.View().AgyReport(s.PaneID)
 	agytranscript.ApplyTurnEvidence(s, conversation, turn, n.live.agyOff.Load(), agytranscript.TurnReport{
-		Conversation:    r.conversation,
-		Event:           r.event,
-		PromptDigest:    r.promptDigest,
-		InvocationSteps: r.invocationSteps,
-		Settled:         r.settled,
-		At:              r.at,
+		Conversation:    r.Conversation(),
+		Event:           r.Event(),
+		PromptDigest:    r.PromptDigest(),
+		InvocationSteps: r.InvocationSteps(),
+		Settled:         r.Settled(),
+		At:              r.At(),
 	})
 }

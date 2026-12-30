@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/modelhttp"
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -108,7 +109,7 @@ func TestAssistantSessionIDRefusal(t *testing.T) {
 					t.Fatal(err)
 				}
 				f.idle(t, id)
-				if p := f.proc(id); p == nil || p.runner == nil {
+				if p := f.proc(id); p == nil || p.RunnerProc() == nil {
 					t.Fatal("replacement is not runner-hosted")
 				}
 				if in := f.file("stdin.jsonl"); strings.Count(in, `"type":"user"`) != 1 || !strings.Contains(in, "deliver once") ||
@@ -149,16 +150,16 @@ func TestAssistantIgnoresARuntimeFromAnOlderHub(t *testing.T) {
 				_ = json.Unmarshal(raw, &out)
 				return out.SessionID
 			}
-			onCLI := func(what string, p *assistantProc) {
+			onCLI := func(what string, p *nodeassistant.Process) {
 				t.Helper()
-				if p == nil || !slices.Contains(p.cmd.Args, shellFlag(p.cmd.Args[0])) || !slices.Contains(p.cmd.Args, "--input-format") {
+				if p == nil || !slices.Contains(nowOf(p).Cmd.Args, shellFlag(nowOf(p).Cmd.Args[0])) || !slices.Contains(nowOf(p).Cmd.Args, "--input-format") {
 					t.Fatalf("%s does not run claude -p through the launcher: %+v", what, p)
 				}
 			}
 
 			call("assistant.warm", map[string]any{"launcher": "claude", "cwd": cwd, "model_fingerprint": "fp"})
 			f.n.mu.Lock()
-			spare := f.n.spare
+			spare := f.n.processes.Spare()
 			f.n.mu.Unlock()
 			onCLI("the warm spare", spare)
 
@@ -182,7 +183,7 @@ func TestAssistantIgnoresARuntimeFromAnOlderHub(t *testing.T) {
 			guest := call("assistant.send", map[string]any{"launcher": "claude", "cwd": t.TempDir(), "text": "hi",
 				"guest": map[string]any{"tools": []string{"lark_agent_reply"}}})
 			onCLI("a guest", f.proc(guest))
-			if args := f.proc(guest).cmd.Args; !slices.Contains(args, "--strict-mcp-config") {
+			if args := nowOf(f.proc(guest)).Cmd.Args; !slices.Contains(args, "--strict-mcp-config") {
 				t.Fatalf("the guest's args: %q", args)
 			}
 
@@ -255,12 +256,12 @@ func TestAssistantResumesAConversationAnOlderNodeRanOnAnotherRuntime(t *testing.
 			if p == nil {
 				t.Fatal("no process")
 			}
-			if i := slices.Index(p.cmd.Args, "--resume"); i < 0 || i+1 >= len(p.cmd.Args) || p.cmd.Args[i+1] != id ||
-				!slices.Contains(p.cmd.Args, shellFlag(p.cmd.Args[0])) || slices.Contains(p.cmd.Args, "--session-id") ||
-				!strings.Contains(strings.Join(p.cmd.Args, " "), "command claude") {
-				t.Fatalf("not claude -p itself resuming %s: %q", id, p.cmd.Args)
+			if i := slices.Index(nowOf(p).Cmd.Args, "--resume"); i < 0 || i+1 >= len(nowOf(p).Cmd.Args) || nowOf(p).Cmd.Args[i+1] != id ||
+				!slices.Contains(nowOf(p).Cmd.Args, shellFlag(nowOf(p).Cmd.Args[0])) || slices.Contains(nowOf(p).Cmd.Args, "--session-id") ||
+				!strings.Contains(strings.Join(nowOf(p).Cmd.Args, " "), "command claude") {
+				t.Fatalf("not claude -p itself resuming %s: %q", id, nowOf(p).Cmd.Args)
 			}
-			if got := envValue(p.cmd.Environ(), "CLAUDE_CONFIG_DIR"); !sameScopePath(got, profile) {
+			if got := envValue(nowOf(p).Cmd.Environ(), "CLAUDE_CONFIG_DIR"); !sameScopePath(got, profile) {
 				t.Fatalf("process profile %q, want %q", got, profile)
 			}
 			cliWait(t, "claude's profile", func() bool { return f.file("cli-profile") != "" })
@@ -332,11 +333,11 @@ func TestAssistantResumesAnAgentSDKConversationPastAClaudeWrapper(t *testing.T) 
 				if p == nil {
 					t.Fatalf("round %d: no process", round)
 				}
-				if i := slices.Index(p.cmd.Args, "--resume"); i < 0 || i+1 >= len(p.cmd.Args) || p.cmd.Args[i+1] != id {
-					t.Fatalf("round %d: not resuming %s: %q", round, id, p.cmd.Args)
+				if i := slices.Index(nowOf(p).Cmd.Args, "--resume"); i < 0 || i+1 >= len(nowOf(p).Cmd.Args) || nowOf(p).Cmd.Args[i+1] != id {
+					t.Fatalf("round %d: not resuming %s: %q", round, id, nowOf(p).Cmd.Args)
 				}
-				if itself := strings.Contains(strings.Join(p.cmd.Args, " "), "command claude"); itself != (c.started == "sdk-ts") {
-					t.Fatalf("round %d: claude itself %v: %q", round, itself, p.cmd.Args)
+				if itself := strings.Contains(strings.Join(nowOf(p).Cmd.Args, " "), "command claude"); itself != (c.started == "sdk-ts") {
+					t.Fatalf("round %d: claude itself %v: %q", round, itself, nowOf(p).Cmd.Args)
 				}
 				cliWait(t, "claude's profile", func() bool { return f.file("cli-profile") != "" })
 				if got := strings.TrimSuffix(f.file("cli-profile"), "\n"); !sameScopePath(strings.TrimPrefix(got, "set:"), profile) {
@@ -356,32 +357,6 @@ func TestAssistantResumesAnAgentSDKConversationPastAClaudeWrapper(t *testing.T) 
 }
 
 // The first entrypoint on a transcript is the start's, wherever the reads that take it in cut it.
-func TestStartedOnAgentSDK(t *testing.T) {
-	dir := t.TempDir()
-	read := 64 << 10
-	sdk, cli := `"entrypoint":"sdk-ts"`, `"entrypoint":"sdk-cli"`
-	for name, c := range map[string]struct {
-		text string
-		want bool
-	}{
-		"the CLI's":               {`{` + cli + `}` + "\n" + `{` + sdk + `}` + "\n", false},
-		"the SDK's":               {`{` + sdk + `}` + "\n" + `{` + cli + `}` + "\n", true},
-		"after lines without one": {`{"type":"summary"}` + "\n" + `{` + sdk + `}` + "\n", true},
-		"past the first read":     {`{"type":"user","text":"` + strings.Repeat("x", 2*read) + `",` + sdk + `}` + "\n", true},
-		"its key cut by a read":   {strings.Repeat("x", read-10) + sdk + "\n", true},
-		"its value cut by a read": {strings.Repeat("x", read-len(`"entrypoint":"`)-2) + sdk + "\n", true},
-		"none":                    {`{"type":"summary"}` + "\n", false},
-	} {
-		p := filepath.Join(dir, strings.ReplaceAll(name, " ", "-")+".jsonl")
-		writeFile(t, p, c.text)
-		if got := startedOnAgentSDK(p); got != c.want {
-			t.Errorf("%s: %v, want %v", name, got, c.want)
-		}
-	}
-	if startedOnAgentSDK("") || startedOnAgentSDK(filepath.Join(dir, "missing.jsonl")) {
-		t.Error("no transcript was started on the SDK")
-	}
-}
 
 // A CLI conversation's execution fingerprint stays stable across node updates for the same effective model source
 // (#9799, #30223): an omitted model_source and an explicit default role ("main", with or without a session ID) hash to

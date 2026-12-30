@@ -37,7 +37,7 @@ import { isMuted } from "../../../lib/session-actions";
 import { engineName } from "../../../lib/engine-names";
 import { heldOrderFor, holdNotedSeen, noteShownUnseen, releaseAllSeen, releaseSeen, useSeenVisit } from "../../../lib/seen-rows";
 import { reportBoundary } from "../../../lib/error-hook";
-import { isChunkError, reloadForStaleChunk, reloadPage } from "../../PageBoundary";
+import { isChunkError, reloadIfStaleBuild, reloadPage } from "../../PageBoundary";
 import { useWorkspaceCatalog } from "../../../lib/workspace-catalog";
 import { buildMachineTree, machineSessionOrder, machineSessionPresentation, type HerdrMachine } from "../../../lib/herdr-tree";
 import { selectSidebarMachines } from "../../../lib/sidebar-machines";
@@ -51,10 +51,10 @@ import { availableConversation } from "../../../lib/conversation-deleted";
 import { groupsSupported, PINNED_DROP_TARGET, useGroupPreview } from "../../../lib/conversation-groups";
 import { isBackgroundSupervisor } from "../../../lib/background-supervisor";
 import { type AlwaysKind, useRecentCount } from "../../../lib/sidebar-recent";
-import { activeDirectionId, applyPinnedOrder, useDirectionsMaxVisible, useOrderedSidebarDirections, usePinnedOrder, visibleDirectionSectionCounts } from "../../../lib/sidebar-directions";
+import { activeDirectionId, applyPinnedOrder, useOrderedSidebarDirections, usePinnedOrder } from "../../../lib/sidebar-directions";
 import { useDirectionsOrder } from "../../../lib/sidebar-time-sort";
 import { useTagGroupFolds } from "../../../lib/use-tag-group-folds";
-import { countsLabel, conversationDirectionCounts, directionHint, directionLabel, useDirectionNames, useLeaderCounts, userCheckLabel } from "../../../lib/direction-names";
+import { countsLabel, conversationDirectionCounts, directionHint, directionLabel, useDirectionNames, useLeaderCounts, userCheckLabel, visibleSectionCounts } from "../../../lib/direction-names";
 import { useDirectionSessionsOn } from "../../../lib/direction-sessions-gate";
 import { mergeLeaderCountsWithSubtasks } from "../../../lib/conversation-subtask-status";
 import { useConversationSubtaskStatuses } from "../../use-conversation-subtask-status";
@@ -93,6 +93,7 @@ import type { MenuNode } from "../../../lib/node-actions";
 import type { MenuAt } from "../../../ui/menu-model";
 import { useSidebarTerminals } from "../../../lib/sidebar-terminals";
 import { useShellEntry } from "../../../lib/shell-entry";
+import { useEffectiveSidebarAgentsPlacement } from "../../../lib/sidebar-agents-visibility";
 import { homeSession, noteHomeRows, spaceGroupLabel, spaceLabel } from "../../../lib/space-name";
 import { usePanes } from "../../../lib/terminal-panes";
 import { buildTerminalTree, filterTerminalTree, shellsOnly, type TermSpace } from "../../../lib/terminals";
@@ -129,6 +130,7 @@ import { SnapshotMenu, SnapshotNote } from "../../SidebarSnapshot";
 import { GROUP_FILL, groupFill } from "../../SidebarTree";
 import { GroupBranch, LooseSection, MachineSection, OtherConversationsSection, RepoMachineSection, SessionTally, ShellSpaceSection, type SpaceMenuFn, type WorkspaceTreeActions, SpaceSection, TodoTreeView } from "../../SidebarTree";
 import { CollapseButton, PagesTally } from "./SidebarRail";
+import { NavHistoryArrows } from "./NavHistoryArrows";
 import type { PageSection } from "../../../lib/sidebar-pages";
 import { WindowedRows } from "../../WindowedRows";
 import { scoped, useScope, useScoped, useScopedInteractions, useScopedMachines, useScopedTodos } from "../../../lib/current-assistant";
@@ -189,7 +191,6 @@ export { SidebarRail } from "./SidebarRail";
 // the chunk is in, never suspending: a Suspense here would hold the sidebar's other updates (a navigation) while it
 // loads. A chunk that will not load is reported, and the next mount asks again.
 const HerdrNoticesContent = lazyPage(() => import("../../agents/HerdrNotices").then((m) => m.HerdrNotices));
-const SidebarSpacesLazy = lazy(() => import("../../SidebarSpaces").then((m) => ({ default: m.SidebarSpaces })));
 /** A lazy part of the sidebar drawn only once its chunk is in, never suspending (see HerdrNotices above). */
 function drawnWhenIn<P extends object>(Content: LazyPageComponent<P>, report: string) {
   return memo(function DrawnWhenIn(props: P) {
@@ -209,6 +210,7 @@ function drawnWhenIn<P extends object>(Content: LazyPageComponent<P>, report: st
   });
 }
 export const HerdrNotices = drawnWhenIn(HerdrNoticesContent, "herdr_notices");
+export const SidebarSpacesSlot = drawnWhenIn(lazyPage(() => import("../../SidebarSpaces").then((m) => m.SidebarSpaces)), "sidebar_spaces");
 
 // Skip parent pushes with unchanged props; each leaf still receives its own state and subscription updates.
 const HubNoticeLine = memo(HubNoticeLineContent);
@@ -323,8 +325,6 @@ function SidebarDefault({ route, onSearch: rawOnSearch, onNewAgent, onNavigate, 
   // a wide screen lists the pages in groups, as Lark does (SidebarPageList); a phone's drawer keeps the icons
   const pageList = useMemo(() => arrangePageList(sections, gridMore, order), [sections, gridMore, order]);
   const mainWaiting = useMainWaiting(active ? mainConversation : undefined);
-  const directionsMaxVisible = useDirectionsMaxVisible();
-  const [directionsOverflowOpen, setDirectionsOverflowOpen] = useState(false);
   const directionTree = useDirectionTree();
   const conversationTreeEnabled = useSidebarConversationTreeEnabled();
   const unifiedTree = conversationTreeEnabled && hasConversationHomes(directionTree) ? directionTree : undefined;
@@ -399,9 +399,8 @@ function SidebarDefault({ route, onSearch: rawOnSearch, onNewAgent, onNavigate, 
     () => projectSidebarConversations(publicPlacements, placementFormFactor, localRecentCount, readOnly),
     [publicPlacements, placementFormFactor, localRecentCount, readOnly],
   );
-  const agentsPlacement = useMemo(
-    () => projectSidebarAgents(publicPlacements, placementFormFactor),
-    [publicPlacements, placementFormFactor],
+  const agentsPlacement = useEffectiveSidebarAgentsPlacement(
+    useMemo(() => projectSidebarAgents(publicPlacements, placementFormFactor), [publicPlacements, placementFormFactor]),
   );
   const agentsSectionShown = agentsPlacement.showSection;
   const footerPlacement = useMemo(() => {
@@ -464,11 +463,13 @@ function SidebarDefault({ route, onSearch: rawOnSearch, onNewAgent, onNavigate, 
     [directionSessionsByMachine],
   );
   const directions = useOrderedSidebarDirections(rawDirections, directionTree, directionAgentSessions, chatsHeld);
-  const externalDirections = useMemo(() => (orthogonal ? directions.filter((d) => !d.conversation) : []), [orthogonal, directions]);
-  const orthogonalPinnedEntries = useMemo<SidebarDirectionEntry[]>(
+  const externalDirections = useMemo(() => (orthogonal ? rawDirections.filter((d) => !d.conversation) : []), [orthogonal, rawDirections]);
+  const rawOrthogonalPinnedEntries = useMemo<SidebarDirectionEntry[]>(
     () => (orthogonal ? [...pinnedChats.map((c) => ({ id: c.session_id, conversation: c })), ...externalDirections] : []),
     [orthogonal, pinnedChats, externalDirections],
   );
+  const orthogonalPinnedEntries = useOrderedSidebarDirections(rawOrthogonalPinnedEntries, directionTree, directionAgentSessions, chatsHeld);
+  const canReorderOrthogonalPins = orthogonal && directionsOrder === "manual" && orthogonalPinnedEntries.length > 1;
   const isHiddenFiledSession = useCallback(
     (filed: { machine_id: string; session_id: string; assistant?: true }) =>
       matchesDisplayedPinnedConversation(filed, pinnedChats, assistantMachine),
@@ -490,10 +491,11 @@ function SidebarDefault({ route, onSearch: rawOnSearch, onNewAgent, onNavigate, 
   const dropsInGroups = (canGroup && convPlacement.showTagGroups && pinnedTagGroups.length > 0)
     || (canPinDrag && convPlacement.showPinnedSection && pinnedChats.length > 0);
   const onReorderOrthogonalPins = useCallback((visibleOrder: string[]) => {
+    if (directionsOrder !== "manual") return;
     void import("../../../lib/leader-order-save").then((m) => {
       m.savePinnedOrder(manager, visibleOrder);
       const dirOnly = visibleOrder.filter((id) => leaders.includes(id));
-      if (directionsOrder === "manual" && dirOnly.length > 1) {
+      if (dirOnly.length > 1) {
         return m.saveLeaderOrder(dirOnly, manager);
       }
     }).catch(() => {});
@@ -503,7 +505,7 @@ function SidebarDefault({ route, onSearch: rawOnSearch, onNewAgent, onNavigate, 
       e,
       () => ownChats,
       dropsInGroups ? groups.prepareDrop : undefined,
-      orthogonal && orthogonalPinnedEntries.length > 1 ? onReorderOrthogonalPins : undefined,
+      canReorderOrthogonalPins ? onReorderOrthogonalPins : undefined,
     );
   const arrangeProjectDown = (e: React.PointerEvent<HTMLElement>) => holdArrangeDown(e, () => ownChats);
   const hasPinnedTags = pinnedTagGroups.length > 0;
@@ -629,10 +631,8 @@ function SidebarDefault({ route, onSearch: rawOnSearch, onNewAgent, onNavigate, 
     [directions, revealKey],
   );
   const directionSectionRows = showDirectionsSubsection ? directions : showPinnedChatsSubsection ? externalDirections : [];
-  const sectionMaxVisible = showDirectionsSubsection ? directionsMaxVisible : 0;
-  const sectionOverflowOpen = showDirectionsSubsection && directionsOverflowOpen;
   const directionSectionIds = directionSectionRows.map((d) => d.id);
-  const leaderTotal = visibleDirectionSectionCounts(counts, directionSectionRows, sectionMaxVisible, sectionOverflowOpen, activeDirection, visibleChatIds);
+  const leaderTotal = visibleSectionCounts(counts, directionSectionIds, visibleChatIds);
   const homes = sidebarHomes(directionTree, conversationNodes, new Set([...directionSectionIds, ...visibleChatIds]), assistant?.background_supervisor);
   const rawMainScope = mainScopeCounts(secretary, mainWaiting, homes);
   const mainCounts = useMemo(
@@ -655,7 +655,7 @@ function SidebarDefault({ route, onSearch: rawOnSearch, onNewAgent, onNavigate, 
   }, [manager]);
   const directionName = (d: SidebarDirectionEntry) => directionLabel(directionNames, d.id, d.conversation ? conversationTitle(d.conversation) : t("lib-format.untitled_session"));
   const directionRow = (d: SidebarDirectionEntry, toOverride?: Route, dragOverride?: boolean, arrangeId?: string, groupRowId?: string) => (leading: React.ReactNode) => {
-    const noDrag = dragOverride ?? (orthogonal ? orthogonalPinnedEntries.length > 1 : canReorderDirections);
+    const noDrag = dragOverride ?? (orthogonal ? canReorderOrthogonalPins : canReorderDirections);
     if (d.conversation) {
       const c = d.conversation;
       const subtask = subtaskStatuses.get(c.session_id);
@@ -783,6 +783,8 @@ function SidebarDefault({ route, onSearch: rawOnSearch, onNewAgent, onNavigate, 
       locate.contextValue.report(req.id, "missing");
     }
   }, [agentsBlockMounted, showPending, codeProjectsLabs, agentsPageInDrawer, agentsSectionShown, locate.request, locate.contextValue, botmuxHiddenForLocate]);
+  const wideHeader = !narrow && !hideCollapse;
+  const headerLabeled = headerPlacement.barOrder.some((id) => headerPlacement.variants[id] === "icon-label");
   return (
     <LocateGeneration.Provider value={locate.locateGen}>
     <SidebarLocateContext.Provider value={locate.contextValue}>
@@ -790,66 +792,78 @@ function SidebarDefault({ route, onSearch: rawOnSearch, onNewAgent, onNavigate, 
     <InSidebarRoot.Provider value>
     <aside ref={sidebarRoot} data-sidebar-root data-sidebar-hover-card={convPlacement.showHoverCard ? undefined : "off"} className="@container flex h-full w-full flex-col bg-canvas">
       <div className="px-2.5 pt-2.5">
-        {/* the head: the assistant, then search (⌘K) as an icon beside it, then the fold to the rail; the main chat is
-            Persona chats' first row (a phone's drawer keeps its icon here, where the rows are further down) */}
-        <div className={cx("flex items-center gap-0.5", headerPlacement.barOrder.some((id) => headerPlacement.variants[id] === "icon-label") && "flex-wrap", hideCollapse ? "mb-1" : "mb-2")}>
-          <div className="min-w-0 flex-1" data-ui-placement="core/navigation.switch-assistant" data-ui-protected="true"><AssistantSwitcher phase={phase} online={online} total={total} route={route} settingsInSidebar={gridPages.some((p) => p.k === "settings")} /></div>
-          {!hideCollapse && headerPlacement.barOrder.map((id) => {
-            if (id === NAV_SEARCH_CHATS) {
-              const labeled = headerPlacement.variants[NAV_SEARCH_CHATS] === "icon-label";
-              return (
-                // projected sidebar search
-                <button
-                  key={id}
-                  type="button"
-                  data-ui-placement={id}
-                  data-ui-variant={labeled ? "icon-label" : undefined}
-                  onClick={onSearch}
-                  aria-label={t("sidebar.search_sessions")}
-                  title={`${t("sidebar.search_sessions")} ${searchHint}`}
-                  className={cx(SIDEBAR_HEADER_BTN, "text-ink-2", labeled ? SIDEBAR_HEADER_LABELED : "size-7")}
-                >
-                  <Icon name="search" size={labeled ? 14 : 16} stroke={1.8} className="shrink-0" />
-                  {labeled && <span data-sidebar-header-label className="max-w-16 truncate @max-[200px]:hidden">{t("sidebar.search_sessions")}</span>}
-                </button>
-              );
-            }
-            if (id === NAV_OPEN_SPLIT) {
-              const labeled = headerPlacement.variants[NAV_OPEN_SPLIT] === "icon-label";
-              return (
-                // projected split-view action
-                <button
-                  key={id}
-                  type="button"
-                  data-sidebar-split-btn
-                  data-ui-placement={id}
-                  data-ui-variant={labeled ? "icon-label" : undefined}
-                  aria-label={t("sidebar.open_split")}
-                  aria-current={route.name === "split" ? "page" : undefined}
-                  title={t("sidebar.open_split")}
-                  onClick={() => {
-                    if (id) countUse(NAV_OPEN_SPLIT);
-                    navigate({ name: "split" });
-                    onNavigate?.();
-                  }}
-                  className={cx(SIDEBAR_HEADER_BTN, labeled ? SIDEBAR_HEADER_LABELED : "size-7", route.name === "split" ? "bg-hover text-ink" : "text-ink-2")}
-                >
-                  <Icon name="grid" size={labeled ? 14 : 15} stroke={1.8} className="shrink-0" />
-                  {labeled && <span data-sidebar-header-label className="max-w-16 truncate @max-[200px]:hidden">{t("sidebar.open_split")}</span>}
-                </button>
-              );
-            }
-            if (id === NAV_THEME) {
-              return <SidebarThemeButton key={id} placementId={id} />;
-            }
-            if (id === NAV_FULLSCREEN) {
-              return <SidebarFullscreenButton key={id} placementId={id} variant={headerPlacement.variants[NAV_FULLSCREEN]} />;
-            }
-            return null;
-          })}
-          {(narrow || !chats) && <PersonaRow {...mainChat} />}
-          {/* folds the column to the rail of icons (a wide screen; macOS desktop hosts it in MacBayTools; the drawer closes by its scrim) */}
-          {!narrow && !hideCollapse && <CollapseButton collapsed={false} chord={bindings["left-sidebar"]} />}
+        {/* the head: on a wide screen the history arrows and tools share the top row and the assistant gets the full
+            brand row below, so its name and status never truncate; the macOS desktop bay hosts the arrows and fold
+            instead, and a phone's drawer keeps the assistant, tools and main-chat icon in one row */}
+        <div className={cx(wideHeader ? "mb-2 flex flex-wrap items-center justify-between gap-x-1 gap-y-1.5" : cx("flex items-center gap-0.5", headerLabeled && "flex-wrap", hideCollapse ? "mb-1" : "mb-2"))}>
+          {wideHeader && <NavHistoryArrows />}
+          {!hideCollapse && (
+            <div className={cx("flex items-center gap-0.5", !wideHeader && "order-2", wideHeader && headerLabeled && "flex-wrap justify-end")}>
+              {headerPlacement.barOrder.map((id) => {
+                if (id === NAV_SEARCH_CHATS) {
+                  const labeled = headerPlacement.variants[NAV_SEARCH_CHATS] === "icon-label";
+                  return (
+                    // projected sidebar search
+                    <button
+                      key={id}
+                      type="button"
+                      data-ui-placement={id}
+                      data-ui-variant={labeled ? "icon-label" : undefined}
+                      onClick={onSearch}
+                      aria-label={t("sidebar.search_sessions")}
+                      title={`${t("sidebar.search_sessions")} ${searchHint}`}
+                      className={cx(SIDEBAR_HEADER_BTN, "text-ink-2", labeled ? SIDEBAR_HEADER_LABELED : "size-7")}
+                    >
+                      <Icon name="search" size={labeled ? 14 : 16} stroke={1.8} className="shrink-0" />
+                      {labeled && <span data-sidebar-header-label className="max-w-16 truncate @max-[200px]:hidden">{t("sidebar.search_sessions")}</span>}
+                    </button>
+                  );
+                }
+                if (id === NAV_OPEN_SPLIT) {
+                  const labeled = headerPlacement.variants[NAV_OPEN_SPLIT] === "icon-label";
+                  return (
+                    // projected split-view action
+                    <button
+                      key={id}
+                      type="button"
+                      data-sidebar-split-btn
+                      data-ui-placement={id}
+                      data-ui-variant={labeled ? "icon-label" : undefined}
+                      aria-label={t("sidebar.open_split")}
+                      aria-current={route.name === "split" ? "page" : undefined}
+                      title={t("sidebar.open_split")}
+                      onClick={() => {
+                        if (id) countUse(NAV_OPEN_SPLIT);
+                        navigate({ name: "split" });
+                        onNavigate?.();
+                      }}
+                      className={cx(SIDEBAR_HEADER_BTN, labeled ? SIDEBAR_HEADER_LABELED : "size-7", route.name === "split" ? "bg-hover text-ink" : "text-ink-2")}
+                    >
+                      <Icon name="grid" size={labeled ? 14 : 15} stroke={1.8} className="shrink-0" />
+                      {labeled && <span data-sidebar-header-label className="max-w-16 truncate @max-[200px]:hidden">{t("sidebar.open_split")}</span>}
+                    </button>
+                  );
+                }
+                if (id === NAV_THEME) {
+                  return <SidebarThemeButton key={id} placementId={id} />;
+                }
+                if (id === NAV_FULLSCREEN) {
+                  return <SidebarFullscreenButton key={id} placementId={id} variant={headerPlacement.variants[NAV_FULLSCREEN]} />;
+                }
+                return null;
+              })}
+              {/* folds the column to the rail of icons (macOS desktop hosts it in MacBayTools; the drawer closes by its scrim) */}
+              {!narrow && !hideCollapse && <CollapseButton collapsed={false} chord={bindings["left-sidebar"]} />}
+            </div>
+          )}
+          <div className={wideHeader ? "flex w-full basis-full items-center gap-0.5" : "contents"}>
+            <div className={cx("min-w-0 flex-1", !wideHeader && "order-1")} data-ui-placement="core/navigation.switch-assistant" data-ui-protected="true"><AssistantSwitcher phase={phase} online={online} total={total} route={route} settingsInSidebar={gridPages.some((p) => p.k === "settings")} /></div>
+            {(narrow || !chats) && (
+              <span className={wideHeader ? "contents" : "order-3 flex items-center"}>
+                <PersonaRow {...mainChat} />
+              </span>
+            )}
+          </div>
         </div>
       </div>
 
@@ -874,7 +888,7 @@ function SidebarDefault({ route, onSearch: rawOnSearch, onNewAgent, onNavigate, 
         ) : (
           <SidebarPageList list={pageList} reg={reg} hover={hover} activeKey={activeKey} go={go} />
         )}
-        {footerPlacement.showSpaces && <Suspense fallback={null}><SidebarSpacesLazy route={route} reg={reg} hover={hover} activeKey={activeKey} go={go} onNavigate={onNavigate} variant={footerPlacement.spacesVariant} /></Suspense>}
+        {footerPlacement.showSpaces && <SidebarSpacesSlot route={route} reg={reg} hover={hover} activeKey={activeKey} go={go} onNavigate={onNavigate} variant={footerPlacement.spacesVariant} />}
         {narrow && sections
           .filter((g) => g.id && g.pages.length > 0)
           .map((g) => <PageGroup key={g.id} group={g} reg={reg} hover={hover} activeKey={activeKey} go={go} />)}
@@ -939,19 +953,18 @@ function SidebarDefault({ route, onSearch: rawOnSearch, onNewAgent, onNavigate, 
                           renderRow={directionRow}
                           renderItem={(entry, dragHeaderProps) =>
                             entry.conversation
-                              ? conversationRow(entry.conversation, pinnedSlots, false, true, orthogonalPinnedEntries.length > 1, dragHeaderProps)
+                              ? conversationRow(entry.conversation, pinnedSlots, false, true, canReorderOrthogonalPins, dragHeaderProps)
                               : <SidebarDirectionRow id={entry.id} name={directionName(entry)} row={directionRow(entry)} reg={reg} hover={hover} go={go} onNavigate={onNavigate} directionTree={directionTree ?? null} isHiddenFiledSession={isHiddenFiledSession} dragHeaderProps={dragHeaderProps} reserveSlot={pinnedSlots} />
                           }
                           reg={reg}
                           hover={hover}
                           go={go}
                           onNavigate={onNavigate}
-                          onReorder={orthogonalPinnedEntries.length > 1 ? onReorderOrthogonalPins : undefined}
+                          onReorder={canReorderOrthogonalPins ? onReorderOrthogonalPins : undefined}
                           directionTree={directionTree ?? null}
                           isHiddenFiledSession={isHiddenFiledSession}
                           activeId={activeDirectionId(orthogonalPinnedEntries, revealKey)}
                           counts={counts}
-                          maxVisible={0}
                           onCreateDirection={canCreateDirection ? openCreateDirection : undefined}
                           createPlacementId={NAV_CONVERSATION_CREATE_DIRECTION}
                           arrangeGroup={canPinDrag ? PINNED_DROP_TARGET : undefined}
@@ -972,8 +985,6 @@ function SidebarDefault({ route, onSearch: rawOnSearch, onNewAgent, onNavigate, 
                               isHiddenFiledSession={isHiddenFiledSession}
                               activeId={activeDirection}
                               counts={counts}
-                              overflowOpen={directionsOverflowOpen}
-                              onOverflowOpenChange={setDirectionsOverflowOpen}
                               onCreateDirection={canCreateDirection ? openCreateDirection : undefined}
                               createPlacementId={NAV_CONVERSATION_CREATE_DIRECTION}
                             />
@@ -1401,10 +1412,12 @@ function useHighlightsModule(enabled: boolean): { mod: HighlightsMod | null; err
       (m) => { if (live) { setError(null); setMod(m); } },
       (err: unknown) => {
         if (loadingHighlights === req) loadingHighlights = null;
-        if (reloadForStaleChunk(err)) return;
-        const chunk = isChunkError(err);
-        reportBoundary(err, "sidebar_agent_highlights", chunk);
-        if (live) setError({ message: err instanceof Error ? err.message : String(err), chunk });
+        const fail = () => {
+          const chunk = isChunkError(err);
+          reportBoundary(err, "sidebar_agent_highlights", chunk);
+          if (live) setError({ message: err instanceof Error ? err.message : String(err), chunk });
+        };
+        if (!reloadIfStaleBuild(err, undefined, undefined, fail)) fail();
       },
     );
     return () => { live = false; };
@@ -2230,10 +2243,12 @@ function useAgentReposModule(enabled: boolean): { mod: AgentReposMod | null; err
       },
       (err: unknown) => {
         if (loadingAgentRepos === req) loadingAgentRepos = null;
-        if (reloadForStaleChunk(err)) return;
-        const chunk = isChunkError(err);
-        reportBoundary(err, "sidebar_agent_repos", chunk);
-        if (live) setError({ message: err instanceof Error ? err.message : String(err), chunk });
+        const fail = () => {
+          const chunk = isChunkError(err);
+          reportBoundary(err, "sidebar_agent_repos", chunk);
+          if (live) setError({ message: err instanceof Error ? err.message : String(err), chunk });
+        };
+        if (!reloadIfStaleBuild(err, undefined, undefined, fail)) fail();
       },
     );
     return () => { live = false; };
@@ -2364,7 +2379,8 @@ function LegacyAgentsBlock({ reg, hover, activeKey, go, onNewAgent, onNavigate, 
     void import("../../../features/tasks/board-sidebar-tree").then(
       (mod) => { if (active) setV2Sidebar(mod); },
       (err: unknown) => {
-        if (active && !reloadForStaleChunk(err)) reportBoundary(err, "sidebar_todo_tree", isChunkError(err));
+        const fail = () => { if (active) reportBoundary(err, "sidebar_todo_tree", isChunkError(err)); };
+        if (active && !reloadIfStaleBuild(err, undefined, undefined, fail)) fail();
       },
     );
     return () => { active = false; };
@@ -3062,7 +3078,10 @@ function PinnedRows({ sessions, movable, render }: { sessions: Session[]; movabl
         data-pin-row={key}
         draggable
         onDragStart={(e) => {
-          startSplitDrag({ kind: "session", mid: s.machine_id, sid: s.session_id, title: s.title }, e.dataTransfer);
+          startSplitDrag(
+            { kind: "session", mid: s.machine_id, sid: s.session_id, ...(s.assistant ? { assistant: true } : {}), title: s.title },
+            e.dataTransfer,
+          );
           e.dataTransfer.setData("text/plain", key);
           setDrop({ key, over: key, after: false });
         }}

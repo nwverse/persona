@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/inbox/source"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/connectorwire"
@@ -43,7 +44,7 @@ func TestOwnerPromisePrivateReminderAndActions(t *testing.T) {
 		OwnerPromise: p, Tags: []connectorwire.Tag{{Key: connectorwire.TagChat, Value: string(p.ChatID)}},
 	}
 	makeRound := func(extension bool, things ...connector.InboxThing) assistantwire.InboxRound {
-		return assistantwire.InboxRound{Sources: []assistantwire.InboxSource{{ID: "larkcli", Name: "Example Lark", Extension: extension, Things: things}}}
+		return assistantwire.InboxRound{Sources: []assistantwire.InboxSource{{ID: "larkcli", Trusted: !extension, Name: "Example Lark", Extension: extension, Things: things}}}
 	}
 	collect := func(r assistantwire.InboxRound) {
 		t.Helper()
@@ -57,7 +58,7 @@ func TestOwnerPromisePrivateReminderAndActions(t *testing.T) {
 	echo := candidate
 	echo.Last, echo.Thread = "om_example_echo", "owner-promise:echo"
 	collect(makeRound(false, young, echo))
-	id := connectorInboxItemID("larkcli", candidate.Thread, candidate.Last)
+	id := source.ItemID("larkcli", candidate.Thread, candidate.Last)
 	s.inbox.Hold()
 	if len(s.inbox.look().Items()) != 0 {
 		t.Fatalf("an extension, premature, or echoed observation was admitted: %d items", len(s.inbox.look().Items()))
@@ -115,7 +116,7 @@ func TestOwnerPromiseUsesOnlyVerifiedTaskCoverage(t *testing.T) {
 	h := newInboxHub(t)
 	ctx := context.Background()
 	p := &connectorwire.OwnerPromise{ChatID: "oc_example_group", TopicID: "omt_example_topic", RequestID: "om_example_request"}
-	request, err := h.Service.createTodoFrom(ctx, "Handle the request", "", connectorInboxItemID("larkcli",
+	request, err := h.Service.createTodoFrom(ctx, "Handle the request", "", source.ItemID("larkcli",
 		"larkcli:chat:"+string(p.ChatID)+":thread:"+string(p.TopicID), string(p.RequestID)), db.TodoEdit{})
 	if err != nil {
 		t.Fatal(err)
@@ -149,11 +150,11 @@ func TestOwnerPromiseOneClickOnPostgres(t *testing.T) {
 		At: time.Now().Add(-17 * time.Minute), Tags: []connectorwire.Tag{{Key: connectorwire.TagChat, Value: string(p.ChatID)}}}
 	ignored := thing
 	ignored.Last, ignored.Thread = "om_example_ignore", "owner-promise:ignore"
-	round := assistantwire.InboxRound{Sources: []assistantwire.InboxSource{{ID: "larkcli", Things: []connector.InboxThing{thing, ignored}}}}
+	round := assistantwire.InboxRound{Sources: []assistantwire.InboxSource{{ID: "larkcli", Trusted: true, Things: []connector.InboxThing{thing, ignored}}}}
 	if err := s.InboxCollected(ctx, round); err != nil {
 		t.Fatal(err)
 	}
-	id := connectorInboxItemID("larkcli", thing.Thread, thing.Last)
+	id := source.ItemID("larkcli", thing.Thread, thing.Last)
 	path := "/api/v1/inbox/" + id + "/suggestion"
 	const body = `{"version":1,"action":"confirm","text":"Check the example import"}`
 	if status, reply := inboxCall(t, s, http.MethodPost, path, body); status != http.StatusOK {
@@ -162,7 +163,7 @@ func TestOwnerPromiseOneClickOnPostgres(t *testing.T) {
 	if status, reply := inboxCall(t, s, http.MethodPost, path, body); status == http.StatusOK {
 		t.Fatalf("the used card could be confirmed again: %v", reply)
 	}
-	ignoredID := connectorInboxItemID("larkcli", ignored.Thread, ignored.Last)
+	ignoredID := source.ItemID("larkcli", ignored.Thread, ignored.Last)
 	if status, reply := inboxCall(t, s, http.MethodPost, "/api/v1/inbox/"+ignoredID+"/suggestion", `{"version":1,"action":"reject"}`); status != http.StatusOK {
 		t.Fatalf("one-click dismissal: status=%d reply=%v", status, reply)
 	}
@@ -197,7 +198,7 @@ func TestOwnerPromiseBorderlineClassificationUsesBoundedInput(t *testing.T) {
 	thing := connector.InboxThing{Thread: "owner-promise:example", Kind: connectorwire.OwnerPromiseKind,
 		Last: "om_example_promise", OwnerPromise: p, Preview: "I've asked my AI to check.", Context: "Could you check this?",
 		At: time.Now().Add(-17 * time.Minute), Tags: []connectorwire.Tag{{Key: connectorwire.TagChat, Value: string(p.ChatID)}}}
-	round := assistantwire.InboxRound{Sources: []assistantwire.InboxSource{{ID: "larkcli", Things: []connector.InboxThing{thing}}}}
+	round := assistantwire.InboxRound{Sources: []assistantwire.InboxSource{{ID: "larkcli", Trusted: true, Things: []connector.InboxThing{thing}}}}
 	for range 2 {
 		if err := s.InboxCollected(ctx, round); err != nil {
 			t.Fatal(err)

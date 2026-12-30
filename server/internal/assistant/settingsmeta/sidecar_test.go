@@ -8,6 +8,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/dispatchcap"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
+	"github.com/nwverse/persona/server/internal/assistant/settings/permissions"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
@@ -46,7 +47,7 @@ func TestManagerCatalogCoverage(t *testing.T) {
 }
 
 func TestPermissionTierMetadata(t *testing.T) {
-	entry := settings.ManagerEntry(settings.PermissionTierKey, nil)
+	entry := settings.ManagerEntry(permissions.PermissionTierKey, nil)
 	view, _ := New(true).View()
 	want := assistantwire.SettingMetadata{
 		Key: "assistant.permission_tier", Scope: account, Exposure: advanced, Risk: high,
@@ -96,5 +97,19 @@ func TestAgentMemorySearchMetadata(t *testing.T) {
 	}
 	if n != 1 {
 		t.Fatalf("found %d settings", n)
+	}
+}
+
+func TestHideDispatchedAgentsMetadata(t *testing.T) {
+	view, ok := New(true).View()
+	if !ok {
+		t.Fatal("sidecar is not available after opt-in")
+	}
+	want := assistantwire.SettingMetadata{
+		Key: settings.HideDispatchedAgentsKey, Scope: account, Exposure: basic, Risk: low, Default: on,
+		Impact: settings.ManagerEntry(settings.HideDispatchedAgentsKey, nil).About,
+	}
+	if !slices.Contains(view.Entries, want) {
+		t.Errorf("missing expected metadata: %+v", want)
 	}
 }

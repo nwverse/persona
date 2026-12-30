@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/agentdelivery"
+	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
 	"github.com/nwverse/persona/server/internal/assistant/cardburst"
 	"github.com/nwverse/persona/server/internal/assistant/decisionformat"
 	"github.com/nwverse/persona/server/internal/assistant/directionwake"
@@ -106,7 +107,7 @@ type reviewDecision struct {
 	WhyOwner, Headline, Reason, EvidenceDetail, Recommend, CostOfWaiting, CostOfWaitingFull string
 	Options                                                                                 []DecisionOption
 	OptionLeadsFull                                                                         []string
-	OptionFollowUps                                                                         []*compositeBotMessage
+	OptionFollowUps                                                                         []*assistantwire.CompositeBotMessage
 	VisualEvidence                                                                          *acceptance.VisualEvidence
 }
 
@@ -115,7 +116,7 @@ type decisionSpec struct {
 	WhyOwner, Headline, Reason, EvidenceDetail, Recommend, CostOfWaiting string
 	BriefMissing                                                         []string
 	Options                                                              []DecisionOption
-	OptionFollowUps                                                      []*compositeBotMessage
+	OptionFollowUps                                                      []*assistantwire.CompositeBotMessage
 	VisualEvidence                                                       *acceptance.VisualEvidence
 }
 
@@ -171,7 +172,7 @@ func readDecisionSpec(in decisionSpec, modelLed bool) (reviewDecision, error) {
 	}
 	opts, leadsFull, followUps, err := permconfirm.NormalizeDecisionOptions(
 		in.Options, in.OptionFollowUps, modelLed, decisionOptionLeadsToMaxRunes, decisionOptionFullMaxRunes,
-		validateCompositeBotMessage, oneLine, clipWordSafe, splitDecisionText,
+		approvaldurable.ValidateCompositeBotMessage, oneLine, clipWordSafe, splitDecisionText,
 	)
 	if err != nil {
 		return reviewDecision{}, err
@@ -208,12 +209,12 @@ func (s *Service) decisionBackground(ctx context.Context, t Todo) (*assistantwir
 	from := &assistantwire.TodoDecisionOrigin{Conversation: wireids.ConversationID(t.Origin), At: t.CreatedAt, ByAssistant: true}
 	here := s.settings(ctx)
 	leader := "" // a direction leader is known by its direction's name (the owner's, else its project's), not its chat's title
-	if d := s.directionOf(t.Origin); d != nil {
+	if d := s.directions().Of(t.Origin); d != nil {
 		pn, ok := map[string]string(nil), false
 		if d.Name == "" && d.Project != "" {
 			pn, ok = s.projectNames(ctx, d.Project)
 		}
-		leader = strings.TrimSpace(nameOf(d, "", pn, ok))
+		leader = strings.TrimSpace(d.ShownName("", pn, ok))
 	}
 	if t.Origin != "" && t.Origin == here.Main {
 		from.Main = true
@@ -298,14 +299,8 @@ func backgroundText(l i18n.Lang, loc *time.Location, a *acceptance.Ask) string {
 	return permconfirm.DecisionBackgroundText(l, loc, a.OutsideID, string(outsideKind(a)), a.OutsideSource, a.OutsideBackground, a.Stands, a.From, briefs.ByLeader, briefs.ByRoutine, briefs.ByHub)
 }
 
-// neverTaken: decision a has no deadline, and nothing but the owner's answer ends it.
-func neverTaken(a *acceptance.Ask) bool {
-	return a.Deadline.IsZero() && (a.IsFindingDrop() || grantsByPress(a.Options, a.Recommend) || acceptance.NeverDefault(a.WhyOwner) ||
-		optionFollowUpMessage(a, 0) != nil || !a.RaisedAt.IsZero() || a.OutsideID != "" && !a.DefaultAllowed)
-}
-
 // decisionLines are what a decision adds to its push and its card below the verdict and the recommendation: the background, each option with what it leads to, what waiting costs, and that it is never taken by default.
-func decisionLines(l i18n.Lang, loc *time.Location, a *acceptance.Ask) []string {
+func decisionLines(l i18n.Lang, loc *time.Location, a *acceptance.Ask, waits bool) []string {
 	if !a.IsDecision() {
 		return nil
 	}
@@ -313,12 +308,12 @@ func decisionLines(l i18n.Lang, loc *time.Location, a *acceptance.Ask) []string 
 	if a.VisualEvidence.HasAny() {
 		visual = formatVisualEvidencePlain(l, a.VisualEvidence)
 	}
-	return permconfirm.DecisionLines(l, backgroundText(l, loc, a), a.Options, a.CostOfWaiting, neverTaken(a), func(i int) string {
+	return permconfirm.DecisionLines(l, backgroundText(l, loc, a), a.Options, a.CostOfWaiting, a.NeverTaken(waits, optionFollowUpMessage(a, 0) != nil), func(i int) string {
 		if o := a.Options[i]; len(o.DropsFindings) > 0 {
 			return decisionformat.FindingDropNotice(l, i, o)
 		}
 		if fu := optionFollowUpMessage(a, i); fu != nil {
-			return formatCompositeFollowUpPlainLine(l, fu)
+			return approvaldurable.FormatCompositeFollowUpPlainLine(l, fu)
 		}
 		return ""
 	}, visual)
@@ -551,36 +546,36 @@ func (s *Service) chooseOptionLocked(ctx context.Context, id, asked, label strin
 	if err := s.checkDecided(ctx, t, a, label, false); err != nil {
 		return acceptResult{}, err
 	}
-	s.issueCompositeOneShot(ctx, t, a, i, decisionID)
 	if err := s.endAsk(ctx, id, a.AskedAt, "", label, "", nil); err != nil {
 		return acceptResult{}, err
 	}
+	s.issueCompositeOneShot(ctx, t, a, i, decisionID)
 	completeDismissal()
 	return acceptSucceeded(), nil
 }
 
 // routeDecisionAnswer is an explicitly addressed chat answer, not an inference from arbitrary conversation text. The original round fences stale tabs. A recurring check's answer is recorded for the supervisor and returns no routed item.
-func (s *Service) routeDecisionAnswer(ctx context.Context, conversation, id, asked, text string) (FeedItem, assistantwire.TodoAskAnswered, error) {
+func (s *Service) routeDecisionAnswer(ctx context.Context, conversation, id, asked, text string) (assistantwire.FeedItem, assistantwire.TodoAskAnswered, error) {
 	var out assistantwire.TodoAskAnswered // what came of the answer: delivered and its delivery_ref (#25289)
 	turn := s.accept.BeginTurn(id)
 	defer turn.End()
 	st := s.todoDB()
 	if st == nil {
-		return FeedItem{}, out, acceptance.ErrStore
+		return assistantwire.FeedItem{}, out, acceptance.ErrStore
 	}
 	if err := s.ensureTodosLoaded(ctx); err != nil {
-		return FeedItem{}, out, err
+		return assistantwire.FeedItem{}, out, err
 	}
 	t, ok := s.todoNow(id)
 	if !ok || t.Origin != conversation {
-		return FeedItem{}, out, i18n.Err("assistant-tasks.route_no_task")
+		return assistantwire.FeedItem{}, out, i18n.Err("assistant-tasks.route_no_task")
 	}
-	var item FeedItem
+	var item assistantwire.FeedItem
 	var result acceptResult
 	b, err := s.blockedDecisionAnswer(ctx, id, asked)
 	switch {
 	case err != nil:
-		return FeedItem{}, out, err
+		return assistantwire.FeedItem{}, out, err
 	case b != nil: // a blocked round takes only its recorded answer, sent again (#25534)
 		storedImgs, _, _ := taskapp.DecisionReplyImagesFromContext(ctx)
 		result, _, err = s.replayDecisionAnswer(ctx, id, asked, taskapp.DecisionReplyChoice(text, len(storedImgs), decisionTextMax, s.botLang(ctx)), text)
@@ -647,29 +642,29 @@ func manualTerminalAnswer(a *acceptance.Ask, text string, agents []TodoAgent) bo
 }
 
 // answerDecisionTextLocked records the owner's text and ends the round under t's action lock. For a recurring check it signals the supervisor. For an ordinary decision it relays to the Agent, using the routed item as the record's source. If undeliverable is true, words no Agent can take are recorded for the supervisor. A zero result means the round is over.
-func (s *Service) answerDecisionTextLocked(ctx context.Context, st todoStore, t Todo, asked, text string, undeliverable bool) (FeedItem, acceptResult, error) {
+func (s *Service) answerDecisionTextLocked(ctx context.Context, st todoStore, t Todo, asked, text string, undeliverable bool) (assistantwire.FeedItem, acceptResult, error) {
 	id := t.ID
 	a, err := s.askRound(ctx, id, asked)
 	if err != nil || a == nil {
-		return FeedItem{}, acceptResult{}, err
+		return assistantwire.FeedItem{}, acceptResult{}, err
 	}
 	storedImgs, _, _ := taskapp.DecisionReplyImagesFromContext(ctx)
 	if a.OutsideID != "" {
 		if len(storedImgs) > 0 {
-			return FeedItem{}, acceptResult{}, errDecisionOption
+			return assistantwire.FeedItem{}, acceptResult{}, errDecisionOption
 		}
 		result, err := s.answerOutside(ctx, id, asked, assistantwire.OutsideDecisionAnswer{Text: decisionText(text)}, false)
-		return FeedItem{}, result, err
+		return assistantwire.FeedItem{}, result, err
 	}
 	if manualTerminalAnswer(a, text, t.Agents) {
-		return FeedItem{}, acceptResult{}, i18n.Err("assistant-reports.manual_terminal_resume")
+		return assistantwire.FeedItem{}, acceptResult{}, i18n.Err("assistant-reports.manual_terminal_resume")
 	}
 	if hasFindingDropOption(a.Options) {
-		return FeedItem{}, acceptResult{}, errFindingDropOwnerRequired
+		return assistantwire.FeedItem{}, acceptResult{}, errFindingDropOwnerRequired
 	}
 	if a.IsFindingDrop() {
 		if len(storedImgs) > 0 {
-			return FeedItem{}, acceptResult{}, errDecisionOption
+			return assistantwire.FeedItem{}, acceptResult{}, errDecisionOption
 		}
 		choice := decisionText(text)
 		leadsTo := ""
@@ -677,11 +672,11 @@ func (s *Service) answerDecisionTextLocked(ctx context.Context, st todoStore, t 
 			leadsTo = fullOptionLeadsTo(a, option)
 		}
 		result, err := s.settleFindingDrop(ctx, t, a, choice, leadsTo)
-		return FeedItem{}, result, err
+		return assistantwire.FeedItem{}, result, err
 	}
 	completeDismissal, err := s.dismissals.Answering(ctx, t.ID, currentDecisionReview(t))
 	if err != nil {
-		return FeedItem{}, acceptResult{}, err
+		return assistantwire.FeedItem{}, acceptResult{}, err
 	}
 	s.accept.AnsweredElsewhere(ctx, id, a.AskedAt)
 	at := decisionNow()
@@ -694,30 +689,30 @@ func (s *Service) answerDecisionTextLocked(ctx context.Context, st todoStore, t 
 	if a.Check == "" {
 		result, _, err := s.takeRecordedDecisionAnswer(ctx, id, t, a, row, text, "")
 		if err != nil {
-			return FeedItem{}, acceptResult{}, err
+			return assistantwire.FeedItem{}, acceptResult{}, err
 		}
 		completeDismissal()
-		var item FeedItem
+		var item assistantwire.FeedItem
 		if answered, _ := s.storedDecisionAnswer(ctx, id, a.AskedAt.Format(timeKeyLayout)); answered != nil && answered.Answer != nil {
 			item.ID = answered.Answer.FeedItemID
 		}
 		return item, result, nil
 	}
 	if _, err := s.insertDecision(ctx, st, row); err != nil {
-		return FeedItem{}, acceptResult{}, err
+		return assistantwire.FeedItem{}, acceptResult{}, err
 	}
 	if err := s.tasks.replyImages.Save(ctx, s.store(), id, taskapp.DecisionReplyAskKey(a.AskedAt), storedImgs); err != nil {
-		return FeedItem{}, acceptResult{}, acceptance.ErrStore
+		return assistantwire.FeedItem{}, acceptResult{}, acceptance.ErrStore
 	}
 	completeDismissal()
 	s.decisionsChanged(ctx, id, at)
 	if err := s.checkDecided(ctx, t, a, row.Choice, false); err != nil {
-		return FeedItem{}, acceptResult{}, err
+		return assistantwire.FeedItem{}, acceptResult{}, err
 	}
 	if err := s.endAsk(ctx, id, a.AskedAt, "", row.Choice, acceptance.TextRecorded, nil); err != nil {
-		return FeedItem{}, acceptResult{}, err
+		return assistantwire.FeedItem{}, acceptResult{}, err
 	}
-	return FeedItem{}, acceptSucceeded(), nil
+	return assistantwire.FeedItem{}, acceptSucceeded(), nil
 }
 
 // endAsk ends task id's decision asked at with the owner's answer and does what follows an answer.
@@ -792,6 +787,7 @@ func (s *Service) ownerCannotAnswer(ctx context.Context, id, asked, response str
 	} else if err := s.endAsk(ctx, id, a.AskedAt, response, "", acceptance.TextRecorded, nil); err != nil {
 		return false, err
 	}
+	releaseExecuteWakeTodo(s, id)
 	ag := lastAgent(t)
 	s.workEvent(ag.MachineID, ag.SessionID, workOwnerCannot, map[string]any{"todo": id, "response": response,
 		"supervisor": v.Supervisor, "why_owner": a.WhyOwner})
@@ -861,6 +857,11 @@ func decisionRecheckDue(a *acceptance.Ask, now time.Time) bool {
 	return agedTaskDecision(a, now) && a.Recommend != "" && a.Check != parkDelayCheck && a.RaisedAt.IsZero()
 }
 
+// decisionGoesBack: a goes back to its supervisor at now: it is due, the owner had time to answer it (WithOwner), and its supervisor hears of it. Under /stop signal would drop it (#3308): the owner keeps the decision until they speak.
+func (s *Service) decisionGoesBack(ctx context.Context, t *Todo, a *acceptance.Ask, now time.Time) bool {
+	return decisionRecheckDue(a, now) && !a.Unpushed && !directionwake.WithOwner(a.WaitFacts(), a.PushedAt, now) && !s.reporterStopped(ctx, t.Origin)
+}
+
 // ---- old and unanswerable decisions ----
 
 // markDecisionRecheck records the owner-facing hand-back at at on the same review round, or takes it back (at zero). A newer review that has not yet replaced its ask cannot be marked by an older sweep. The ask write follows; if that write fails, the projection fails closed (hidden) and the next sweep retries it before any signal or push goes out.
@@ -895,7 +896,7 @@ func (s *Service) markDecisionRecheck(ctx context.Context, id string, asked, at 
 }
 
 // sweepDecisionAges returns decisions older than decisionRecheckAfter to their supervisor once, one that waited for a briefing not before the owner was told of it and had time to answer (WithOwner). Until a fresh review re-issues one, its old facts leave every owner queue and cannot be answered, defaulted or pushed again; one its supervisor leaves there comes back to the owner as it was (RaiseAgain), without a default, and is pushed by sweepWaitingDecisions. A persisted recheck from an older release gets the matching review marker without another signal.
-func (s *Service) sweepDecisionAges(now time.Time) {
+func (s *Service) sweepDecisionAges(now time.Time, unread ...string) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
 	for _, w := range s.acceptanceRounds(ctx, true) {
@@ -903,7 +904,7 @@ func (s *Service) sweepDecisionAges(now time.Time) {
 		if !a.IsDecision() || a.AgentReply != nil {
 			continue
 		}
-		t, known := s.todoNow(w.todo)
+		t, _ := s.todoNow(w.todo)
 		if a.StoryRefresh && a.AcceptedAt.IsZero() && !a.RaisedAt.IsZero() && a.RecheckAt.IsZero() {
 			s.updateRaisedAskCards(ctx, w.todo, a)
 			continue
@@ -915,10 +916,8 @@ func (s *Service) sweepDecisionAges(now time.Time) {
 		case !a.RecheckAt.IsZero():
 			s.markDecisionRecheck(ctx, w.todo, a.AskedAt, a.RecheckAt)
 			continue
-		case !decisionRecheckDue(&a, now) || a.Unpushed || directionwake.WithOwner(a.WaitFacts(), a.PushedAt, now):
+		case slices.Contains(unread, w.todo) || !s.decisionGoesBack(ctx, &t, &a, now):
 			continue
-		case known && s.reporterStopped(ctx, t.Origin):
-			continue // signal would drop it under /stop (#3308): the owner keeps the decision until they speak
 		}
 		turn := s.accept.BeginTurn(w.todo)
 		if !s.markDecisionRecheck(ctx, w.todo, a.AskedAt, at) {
@@ -942,8 +941,9 @@ func (s *Service) sweepDecisionAges(now time.Time) {
 		}
 		s.todoPushOver(w.todo)
 		s.logf("task %s: its decision waited %s: back to its supervisor to confirm it", w.todo, schedule.HumanDuration(now.Sub(a.AskedAt)))
-		s.signal(superviseSignal{Todo: w.todo, Kind: sigRecheck, Key: "recheck@" + a.AskedAt.UTC().Format(time.RFC3339Nano),
-			Minutes: int(now.Sub(a.AskedAt).Minutes()), Decision: s.signalDecision(ctx, &a)})
+		d := s.signalDecision(ctx, &a)
+		d.NeverDefault = d.NeverDefault || s.directionDecisionWaits(ctx, a.WhyOwner) // not on a fixed answer: "You decide" still decides one
+		s.signal(superviseSignal{Todo: w.todo, Kind: sigRecheck, Key: "recheck@" + a.AskedAt.UTC().Format(time.RFC3339Nano), Minutes: int(now.Sub(a.AskedAt).Minutes()), Decision: d})
 	}
 }
 

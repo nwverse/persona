@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/autonomy"
+	"github.com/nwverse/persona/server/internal/assistant/channelpace"
 	dc "github.com/nwverse/persona/server/internal/assistant/dispatch/dispatchcontrol"
 	"github.com/nwverse/persona/server/internal/assistant/relayfold"
 	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
@@ -53,13 +54,6 @@ type relayQuote = relayfold.QuoteRecord[briefs.BriefRequest]
 type quoteBook = relayfold.QuoteBook[briefs.BriefRequest]
 
 func quoteRef(from, id string) string { return relayfold.QuoteRef(from, id) }
-
-// ownerRequest is the owner's message as a brief keeps it: the text verbatim, cut at briefs.RequestMax.
-func ownerRequest(text string, at time.Time, conversation, id string) *briefs.BriefRequest {
-	req := &briefs.BriefRequest{Text: text, At: at.UTC(), Conversation: conversation, MessageID: id}
-	req.LimitText()
-	return req
-}
 
 // verifiedQuote reads only what the manager kept for this sender and block reference.
 func (s *Service) verifiedQuote(ctx context.Context, from, id string) *relayRequest {
@@ -167,7 +161,7 @@ func (s *Service) quoteCandidate(ctx context.Context, self string, it proto.Item
 	if it.Role != "user" || it.Kind != proto.KindText || it.Task != nil || it.Wake {
 		return nil
 	}
-	if words := dc.OwnerMessageText(it, stripContext); words != "" {
+	if words := dc.OwnerMessageText(it, channelpace.ClipContext); words != "" {
 		// Keep the full text available for selection. Only the selected words are clipped for the brief.
 		return &relayRequest{BriefRequest: briefs.BriefRequest{Text: words, At: it.TS.UTC(), Conversation: self, MessageID: it.ID}}
 	}
@@ -192,7 +186,7 @@ func (s *Service) quoteSelector() *relayfold.QuoteSelector[*relayRequest] {
 			q.PartRef = partRef
 			q.Text = excerpt
 		},
-		func(it proto.Item) string { return dc.OwnerMessageText(it, stripContext) },
+		func(it proto.Item) string { return dc.OwnerMessageText(it, channelpace.ClipContext) },
 		func(text string) string { return clip(oneLine(text), 60) },
 		justMeMsgPrefix, urgentcall.QuoteMin,
 	)
@@ -222,7 +216,7 @@ type quoteWords struct {
 }
 
 func (profile Settings) relayHopLimit() int {
-	return autonomy.EffectiveRelayMaxHops(profile.OrchestrationPolicy, profile.RelayMaxHops)
+	return autonomy.EffectiveRelayMaxHops(profile.Permissions.SavedPolicy(), profile.RelayMaxHops)
 }
 
 func (s *Service) quoteWords(ctx context.Context, quote *relayRequest) quoteWords {

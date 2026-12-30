@@ -7,27 +7,24 @@ import (
 	"encoding/json"
 	"os"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/localpath"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
+	"github.com/nwverse/persona/server/internal/node/agentexec/agy/agyplan"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy/panebind"
 	agytranscript "github.com/nwverse/persona/server/internal/node/agentexec/agy/transcript"
 	"github.com/nwverse/persona/server/internal/node/agysubagent"
 	"github.com/nwverse/persona/server/internal/node/agyswarm"
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/secgate"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
-
-type agyPaneBinding struct {
-	conversation string
-	verified     bool
-	// verifiedFor caches the exact (herdr, hook) reporter pair that already resolved
-	// definitively to this verified binding, avoiding repeated disk probes while subagents run (#32816).
-	verifiedFor panebind.RawReports
-}
 
 type agyParentSubagentInfo struct {
 	file      os.FileInfo
@@ -47,218 +44,19 @@ func (n *Node) agyBindEnv(rootFor func(string) string) panebind.Env {
 	)
 }
 
-// reportedAgyConversation is the conversation herdr's antigravity-cli integration reports for a pane's row. Persona's own
-// hooks report too (agyhooks.go): agyReportedLocked is the two together.
-func reportedAgyConversation(a host.Agent) string {
-	s := a.AgentSession
-	if a.Agent == agyAgent && s != nil && (s.Source == "herdr:antigravity_cli" || s.Source == panebind.PresenceSource) &&
-		s.Agent == agyAgent && s.Kind == "id" && uuidRe.MatchString(s.Value) {
-		return s.Value
-	}
-	return ""
-}
-
-// agyIsClearedLocked reports whether conversation has been excluded on pane by session.clear.
-func (n *Node) agyIsClearedLocked(pane, conversation string) bool {
-	return conversation != "" && n.agyCleared[pane][conversation]
-}
-
-// addAgyClearedLocked records conversation as excluded on pane after session.clear.
-func (n *Node) addAgyClearedLocked(pane, conversation string) {
-	if pane == "" || conversation == "" {
-		return
-	}
-	if n.agyCleared == nil {
-		n.agyCleared = map[string]map[string]bool{}
-	}
-	set := n.agyCleared[pane]
-	if set == nil {
-		set = map[string]bool{}
-		n.agyCleared[pane] = set
-	}
-	set[conversation] = true
-}
-
-// removeAgyClearedLocked removes conversation from pane's excluded set.
-func (n *Node) removeAgyClearedLocked(pane, conversation string) {
-	set := n.agyCleared[pane]
-	if len(set) == 0 || conversation == "" {
-		return
-	}
-	delete(set, conversation)
-	if len(set) == 0 {
-		delete(n.agyCleared, pane)
-	}
-}
-
-// agyClearedCopyLocked returns a snapshot of pane's excluded conversations for lock-free disk probes.
-func (n *Node) agyClearedCopyLocked(pane string) map[string]bool {
-	set := n.agyCleared[pane]
-	if len(set) == 0 {
-		return nil
-	}
-	cp := make(map[string]bool, len(set))
-	for k := range set {
-		cp[k] = true
-	}
-	return cp
-}
-
 // agyIsSubagentOfCleared reports whether candidate is a subagent of any cleared parent conversation.
 // Callers must NOT hold n.mu (may probe transcripts on disk).
 func (n *Node) agyIsSubagentOfCleared(candidate string, cleared map[string]bool) bool {
 	return n.agyBindEnv(n.agyRootFor).IsSubagentOfCleared(candidate, cleared)
 }
 
-// agyHerdrReportedLocked returns the host-reported Antigravity conversation for a, suppressing any
-// previous conversation excluded by session.clear (n.agyCleared).
-func (n *Node) agyHerdrReportedLocked(a host.Agent) string {
-	conv := reportedAgyConversation(a)
-	if n.agyIsClearedLocked(a.PaneID, conv) {
-		return ""
-	}
-	return conv
-}
-
-// agyHookReportedLocked returns the hook-reported Antigravity conversation for pane, suppressing any
-// previous conversation excluded by session.clear (n.agyCleared).
-func (n *Node) agyHookReportedLocked(pane string) string {
-	conv := n.agyReports[pane].conversation
-	if n.agyIsClearedLocked(pane, conv) {
-		return ""
-	}
-	return conv
-}
-
-// agyPaneHasRawLocked reports whether any unfiltered host snapshot (including pre-enrichment host reports)
-// or hook report for pane still carries conversation.
-func (n *Node) agyPaneHasRawLocked(pane, conversation string) bool {
-	if conversation == "" {
-		return false
-	}
-	if n.agyReports[pane].conversation == conversation {
-		return true
-	}
-	for raw := range n.hostBook.AgyRawForPane(pane) {
-		if raw == conversation {
-			return true
-		}
-	}
-	for _, agents := range n.hostBook.AllAgents() {
-		for _, raw := range agents {
-			if raw.PaneID == pane && reportedAgyConversation(raw) == conversation {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-// agyReportedLocked is the conversation the pane's agy row has been reported in, by herdr's integration or by
-// Persona's own hook (agyhooks.go). The two must agree: when both speak and differ, nothing is known.
-func (n *Node) agyReportedLocked(a host.Agent) string {
+// agyReported is the conversation the pane's agy row has been reported in, by herdr's integration or by Persona's own hook
+// (agyhooks.go), "" when the two differ.
+func (n *Node) agyReported(a host.Agent) string {
 	if a.Agent != agyAgent {
 		return ""
 	}
-	herdr := n.agyHerdrReportedLocked(a)
-	hook := n.agyHookReportedLocked(a.PaneID)
-	if herdr != "" && hook != "" && herdr != hook {
-		return ""
-	}
-	return cmp.Or(herdr, hook)
-}
-
-// agyReported is agyReportedLocked for a caller that does not hold n.mu.
-func (n *Node) agyReported(a host.Agent) string {
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	return n.agyReportedLocked(a)
-}
-
-// rawAgyConversationLocked checks the latest raw snapshots of every engine as well as the pane row.
-// The row ID is pane-derived. Cwd and previously bound session IDs cannot identify
-// a native conversation, and ambiguous reports do not authorize a read or resume.
-func (n *Node) rawAgyConversationLocked(id, pane string) string {
-	a := n.panes.Agent(id)
-	conversation := n.agyReportedLocked(a)
-	if conversation == "" || a.PaneID != pane || id != otherSession(a) {
-		return ""
-	}
-	matches := 0
-	for _, agents := range n.hostBook.AllAgents() {
-		for _, raw := range agents {
-			reported := n.agyReportedLocked(raw)
-			if raw.PaneID == pane {
-				if reported != conversation {
-					return ""
-				}
-				matches++
-			} else if n.agyPaneClaimsLocked(raw, conversation) {
-				return ""
-			}
-		}
-	}
-	if matches != 1 {
-		return ""
-	}
-	return conversation
-}
-
-// rawAgyReportsLocked returns the uncontested per-pane (herdr, hook) report pair for id/pane.
-// Unlike rawAgyConversationLocked, it preserves a pair where herdr and hook report different
-// UUIDs so agyConversation can reconcile parent and built-in subagent reports off-lock (#32816),
-// while still rejecting missing rows, duplicate pane entries, and cross-pane contention.
-func (n *Node) rawAgyReportsLocked(id, pane string) (panebind.RawReports, bool) {
-	a := n.panes.Agent(id)
-	if a.Agent != agyAgent || a.PaneID != pane || id != otherSession(a) {
-		return panebind.RawReports{}, false
-	}
-	rep := panebind.NewRawReports(n.agyHerdrReportedLocked(a), n.agyHookReportedLocked(a.PaneID))
-	if rep.Herdr() == "" && rep.Hook() == "" {
-		return panebind.RawReports{}, false
-	}
-	matches := 0
-	for _, agents := range n.hostBook.AllAgents() {
-		for _, raw := range agents {
-			if raw.PaneID == pane {
-				if raw.Agent != agyAgent ||
-					n.agyHerdrReportedLocked(raw) != rep.Herdr() ||
-					n.agyHookReportedLocked(raw.PaneID) != rep.Hook() {
-					return panebind.RawReports{}, false
-				}
-				matches++
-			} else {
-				if rep.Herdr() != "" && n.agyPaneClaimsLocked(raw, rep.Herdr()) {
-					return panebind.RawReports{}, false
-				}
-				if rep.Hook() != "" && rep.Hook() != rep.Herdr() && n.agyPaneClaimsLocked(raw, rep.Hook()) {
-					return panebind.RawReports{}, false
-				}
-			}
-		}
-	}
-	if matches != 1 {
-		return panebind.RawReports{}, false
-	}
-	return rep, true
-}
-
-func (n *Node) agyConversationClaimedElsewhereLocked(pane, conversation string) bool {
-	for _, agents := range n.hostBook.AllAgents() {
-		for _, raw := range agents {
-			if raw.PaneID != pane && n.agyPaneClaimsLocked(raw, conversation) {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-// A disagreement invalidates the reporting pane's own identity. Both reports still count against other panes so
-// neither conversation is exposed while ownership is contested. Cleared conversations for this pane are ignored.
-func (n *Node) agyPaneClaimsLocked(a host.Agent, conversation string) bool {
-	return a.Agent == agyAgent && (n.agyHerdrReportedLocked(a) == conversation ||
-		n.agyHookReportedLocked(a.PaneID) == conversation)
+	return n.panes.View().AgyReported(panebind.PaneRow(a)).Agreed()
 }
 
 func agySubagentSteps(steps []agyStep) []agysubagent.Step {
@@ -301,36 +99,28 @@ func (n *Node) agyParentSubagents(dir, parent string) agyParentSubagentInfo {
 // exact lock boundaries of the historical bodies.
 func (n *Node) paneFSMDeps() agy.PaneFSMDeps {
 	return agy.PaneFSMDeps{
-		Lock:   n.mu.Lock,
-		Unlock: n.mu.Unlock,
-
-		Conversation:     n.agyConversation,
-		RawReportsLocked: n.rawAgyReportsLocked,
-		BoundGet: func(pane string) agy.PaneBinding {
-			b := n.agyBound[pane]
-			return agy.PaneBinding{Conversation: b.conversation, Verified: b.verified, VerifiedFor: b.verifiedFor}
-		},
-		BoundDelete: func(pane string) { delete(n.agyBound, pane) },
-		BoundSet: func(pane string, b agy.PaneBinding) {
-			if n.agyBound == nil {
-				n.agyBound = map[string]agyPaneBinding{}
+		Conversation: n.agyConversation,
+		Look: func(id, pane string) (panes.AgyLook, string, bool) {
+			if id != otherSession(host.Agent{Agent: agyAgent, PaneID: pane}) {
+				id = "" // another row than the pane's own does not speak for it
 			}
-			n.agyBound[pane] = agyPaneBinding{conversation: b.Conversation, verified: b.Verified, verifiedFor: b.VerifiedFor}
+			return n.panes.LookAgy(id, pane)
 		},
-		ClaimedElsewhereLocked: n.agyConversationClaimedElsewhereLocked,
-		IsClearedLocked:        n.agyIsClearedLocked,
-		ClearedCopyLocked:      n.agyClearedCopyLocked,
-		ClearedSetLocked:       func(pane string) map[string]bool { return n.agyCleared[pane] },
+		Settle: func(id, pane string, look panes.AgyLook, next panes.AgyBinding) panes.AgySettled {
+			n.mu.Lock() // a clear ends the binding and the alias under it too: neither comes back alone
+			defer n.mu.Unlock()
+			settled := n.panes.SettleAgy(id, pane, look, next)
+			if settled == panes.AgyTaken && next.Conversation() != "" {
+				if n.agyShown == nil {
+					n.agyShown = make(map[string]agyShown)
+				}
+				n.agyShown[id] = panebind.NewShownPane(next.Conversation(), time.Now())
+			}
+			return settled
+		},
 		ReconcileReports: func(rep panebind.RawReports, bound panebind.Binding, cleared map[string]bool) (panebind.Binding, string, bool) {
 			return n.agyBindEnv(n.agyRootFor).ReconcileReports(rep, bound, cleared)
 		},
-		MarkShown: func(id, conversation string) {
-			if n.agyShown == nil {
-				n.agyShown = make(map[string]agyShown)
-			}
-			n.agyShown[id] = panebind.NewShownPane(conversation, time.Now())
-		},
-
 		RootFor:      n.agyRootFor,
 		Brain:        agyBrain,
 		Read:         n.agyRead,
@@ -366,7 +156,7 @@ func (n *Node) paneFSMDeps() agy.PaneFSMDeps {
 		OKResult: okResult,
 
 		MediaImage: func(media agyMedia, brain *os.Root) (*proto.Image, error) {
-			return agytranscript.MediaImage(media, brain, openNoBlock, openKnowledgeFile)
+			return agytranscript.MediaImage(media, brain, localpath.OpenNoBlock, localpath.OpenNoBlockInRoot)
 		},
 		ReadVisualization: secgate.ReadAgyBrain,
 		ReadFile:          agyReadFile,
@@ -669,7 +459,7 @@ func (n *Node) agyPaneSessionInfo(id, pane string) map[string]any {
 				info["output_tokens"] = int(runtimeRow.OutputTokensValue())
 				delete(info, "usage_unknown")
 			}
-			n.resolveAgyContext(&runtimeRow, conversation)
+			n.resolveAgyContextIn(&runtimeRow, conversation, nil)
 			breakdown = runtimeRow.ContextBreakdown()
 		} else if u, ok := n.agyTranscriptMeta(conversation); ok {
 			if u.Model() != "" {
@@ -729,6 +519,7 @@ func (n *Node) watchAgy(parent context.Context, id, pane, fixedConv string, sinc
 	}
 	ctx, cancel := context.WithCancel(parent)
 	w := &watch{cancel: cancel, ctx: ctx, parent: parent, id: id, agy: &agyWatch{pane: pane, fixedConv: fixedConv, clientHistory: clientHistory, since: since}}
+	w.poll = func() { n.pollAgyPane(w) }
 	n.watches[id] = w
 	if !n.pumping {
 		n.pumping = true
@@ -771,4 +562,213 @@ func (n *Node) pollAgyPane(w *watch) {
 	a.conversation = state.Conversation
 	a.file = state.File
 	a.stepHashes = state.StepHashes
+}
+
+// agyCLI is the Antigravity CLI: a pane Herdr drives, or a row its companion lists.
+type agyCLI struct{ plainCLI }
+
+// live looks up the conversation the pane shows before the list builds its first row: a row the companion lists for it,
+// and every row after the panes', goes by it.
+func (c agyCLI) live(r *listedPane) liveRow {
+	row := &agyPaneRow{listedPane: r, conversation: c.n.agyConversation(r.id, r.a.PaneID)}
+	if row.conversation != "" {
+		if !agyStopped(r.a.AgentStatus) {
+			row.runtimeID = cmp.Or(c.n.agyPrefixForRoot(c.n.agyRootKnownFor(row.conversation)), agyAgent+"-") + row.conversation
+		}
+	}
+	return row
+}
+
+func (agyCLI) restored(s *proto.Session, st sessionState) {
+	if strings.HasPrefix(st.Launcher, agyProfilePrefix) {
+		s.SetQuotaScope(proto.AgyAccountScope(st.Launcher, ""))
+	}
+}
+
+func (c agyCLI) runtimeMode(s *proto.Session) {
+	saved := c.n.agyRuntimeMode(s.SessionID)
+	if runtimeextras.AgyLiveAutoFallback(s.PermissionMode, saved) {
+		s.AutoDegraded = true
+	}
+	s.PermissionMode = runtimeextras.AgyShownMode(s.PermissionMode, saved)
+}
+
+func (c agyCLI) runtimeRow(s *proto.Session, _ []proto.Session, remote, assistant bool, now time.Time, pass *listRound) {
+	n, facts := c.n, pass.agyFacts()
+	h := n.runtimes.ownerOf(s.SessionID)
+	localAgy := localAgyCompactionRuntime(h)
+	if localAgy {
+		n.rememberAgyRoot(h.agyDataDir())
+	}
+	if !s.IsSubagent {
+		n.refreshAgyCompactions(s.SessionID, assistant, facts)
+	}
+	n.resolveAgyContextWindowIn(s, facts)
+	if !remote && (s.SourceInstanceID == agyRuntimeID || localAgy) {
+		agy.NewBackgroundTasks(s.Background, s.BackgroundEnded()).Apply(s)
+		conversation, ok := "", false
+		if localAgy {
+			conversation, _, ok = n.agyRuntimeConversation(h, s.SessionID)
+		} else {
+			conversation, ok = agy.CompactionConversationID(s.SessionID, validID)
+		}
+		if ok {
+			n.agyRuntimeTaskLogs(s, conversation, facts)
+			if u, readable := n.agyTranscriptMetaForList(conversation, facts); readable {
+				if u.Turn().Activity() != "" && !n.live.agyOff.Load() {
+					n.applyAgyActivity(s, u.Turn())
+				}
+				if len(s.Subagents) == 0 && len(u.subagents) > 0 {
+					s.Subagents = agysubagent.Apply(s.SessionID, n.agyRuntimeSubagentStopped(s, conversation), u.subagents, now)
+				}
+			}
+		}
+	}
+}
+
+func (c agyCLI) contextSources(s *proto.Session, detail bool) (profile, transcriptPath string, tools, deferred []string) {
+	if !detail && len(s.ContextBreakdown().MCPServers) > 0 {
+		return
+	}
+	conv, _, _ := agyswarm.ExtractConversationID(s.SessionID, s.SourceInstanceID)
+	if detail {
+		conv = cmp.Or(conv, c.n.agyHandoffConversation(s.SessionID))
+		transcriptPath = c.n.agyTranscriptFilePath(conv)
+	}
+	return c.n.agyRootKnownFor(conv), transcriptPath, nil, nil
+}
+
+// runtimeCLI is cli for s, a row a runtime lists. A row of the Antigravity app is known by its ids: its companion can be
+// started under any name.
+func (n *Node) runtimeCLI(s *proto.Session) cliSource {
+	if isAgyDesktopRow(*s) {
+		return agyDesktopCLI{n.cli(s.Agent), n}
+	}
+	return n.cli(s.Agent)
+}
+
+// agyDesktopCLI completes a row of the Antigravity app; the rest is its CLI's.
+type agyDesktopCLI struct {
+	cliSource
+	n *Node
+}
+
+func (c agyDesktopCLI) runtimeRow(s *proto.Session, rows []proto.Session, _, _ bool, _ time.Time, _ *listRound) {
+	c.n.enrichAgyDesktopSession(s, rows)
+}
+
+// agyPanes is what the agy panes among rows tell the rest of the list: by row id, the conversation each shows and its
+// companion's row id while it has not stopped; and the panes there are, with the busy ones.
+func agyPanes(rows []*listedPane) (conversations, runtimeIDs map[string]string, live, busy map[string]bool) {
+	conversations, runtimeIDs, live, busy = map[string]string{}, map[string]string{}, map[string]bool{}, map[string]bool{}
+	for _, r := range rows {
+		p, ok := r.steps.(*agyPaneRow)
+		if !ok {
+			continue
+		}
+		if live[p.a.PaneID] = true; p.busy {
+			busy[p.a.PaneID] = true
+		}
+		if p.conversation != "" {
+			conversations[p.id] = p.conversation
+		}
+		if p.runtimeID != "" {
+			runtimeIDs[p.id] = p.runtimeID
+		}
+	}
+	return conversations, runtimeIDs, live, busy
+}
+
+// finishAgyRows completes the agy rows of the merged list.
+func (n *Node) finishAgyRows(list []proto.Session, conversations, runtimeIDs map[string]string, now time.Time, pass *listRound) {
+	n.nameAgyAliases(list, conversations)     // the ids an agy conversation went by, on the row listing it (agyaliases.go)
+	n.markAgyStopped(list, runtimeIDs)        // and one the user closed, stopped by them (agystopped.go)
+	n.markAgyExitedIn(list, pass)             // and one whose agy CLI exited outside Persona, offline (agyexited.go)
+	n.listAgySwarms(list, conversations, now) // a Swarm's working workers, its coordinator's background work (agyswarm.go)
+}
+
+// agyPaneRow is the row of a live agy pane: the conversation it shows, "" while not known, and the row the companion
+// lists for it, "" when the pane has stopped.
+type agyPaneRow struct {
+	*listedPane
+	conversation, runtimeID string
+	busy                    bool
+}
+
+func (r *agyPaneRow) merge() {
+	n, s, now, facts := r.n, &r.s, r.now, r.pass.agyFacts()
+	if caps := r.drivenByHost(); caps != nil {
+		caps.QueueEdit, caps.QueueSendNow = proto.Bool(false), proto.Bool(true)
+	}
+	preview, listed := r.mergeCompanion(facts)
+	if s.Capabilities != nil && s.Capabilities.Send && n.runtimes.agyPaneRenameConn(r.conversation, n.agyRootKnownFor(r.conversation), n.agyDataRoot()) != nil {
+		s.Capabilities.Rename = proto.Bool(true)
+	}
+	u, readable := n.agyTranscriptMetaForList(r.conversation, facts)
+	if readable {
+		// A turn that ended with nothing after its input: the error agy showed only on its screen
+		// (agyscreenerror.go), read once for that input.
+		turn := u.Turn()
+		n.agyReadScreenError(r.id, r.a.PaneID, r.conversation, s.Status, turn, u.completeRead, now)
+		var screenErrs int64
+		turn, screenErrs = n.agyTurnScreenError(r.conversation, turn)
+		u.SetTurn(turn)
+		// Rev changes whenever the transcript does (its size): the apps pull new items from the light revs event, which
+		// carries only changed rows (proto.Session.Rev, revsChanged). A pane whose transcript is not on this computer
+		// yet keeps Rev 0 until the file appears; an error read off the screen adds one.
+		if s.Rev == 0 && u.Size() > 0 {
+			s.Rev = u.Size() + screenErrs
+		}
+		transcriptAt := turn.LastTextAt()
+		if transcriptAt.IsZero() {
+			transcriptAt = u.ModTime()
+		}
+		if turn.LastText() != "" && preview.Text() != "" && preview.At().After(transcriptAt) {
+			turn.SetLastText(preview.Text())
+			u.SetTurn(turn)
+		}
+		n.applyAgyTurnEvidence(s, r.conversation, turn)
+		if len(u.subagents) > 0 {
+			s.Subagents = agysubagent.Apply(s.SessionID, agyStopped(s.Status), u.subagents, now)
+		}
+		s.Plan = agyplan.Fresher(s.Plan, u.Plan())
+	} else if s.LastText == "" && preview.Text() != "" && n.agyConversation(r.id, r.a.PaneID) == r.conversation {
+		s.LastText = preview.Text()
+	}
+	if listed {
+		n.resolveAgyContextIn(s, r.conversation, facts)
+	} else {
+		n.mergeAgyTranscriptIn(s, r.conversation, facts)
+	}
+	n.agyPaneControls(s, r.id)
+	s.AutoDegraded = s.PermissionMode == proto.ModeBypass && n.autoDegradedOf(s.SessionID)
+	n.agyPaneTitleIn(s, r.conversation, facts) // its conversation's title, not the terminal's (agytitle.go)
+	if s.Status == proto.StatusWorking || s.Status == proto.StatusBlocked {
+		r.busy = true
+		s.Queued = n.agyQueuedFor(r.id, r.a.PaneID)
+	} else {
+		n.clearAgyQueue(r.id, r.a.PaneID)
+	}
+	r.introducedAs(cmp.Or(r.conversation, r.id))
+}
+
+// mergeCompanion fills the row with what the companion lists for the same conversation, whose own row goes.
+func (r *agyPaneRow) mergeCompanion(facts *agyRound) (preview agyPreview, listed bool) {
+	if r.runtimeID == "" {
+		return preview, false
+	}
+	r.covers = r.runtimeID
+	row, preview, listed := r.n.runtimes.agyPaneRuntimeRow(r.runtimeID)
+	if !listed {
+		return agyPreview{}, false
+	}
+	agy.FillFromCompanion(&r.s, &row)
+	r.n.agyRuntimeTaskLogs(&r.s, r.conversation, facts)
+	return preview, true
+}
+
+func (r *agyPaneRow) decorated() {
+	if r.conversation != "" || r.s.TitleManual {
+		r.n.syncAgyHerdrTitle(r.id, r.a.PaneID, r.conversation, r.s)
+	}
 }

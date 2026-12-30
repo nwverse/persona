@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/nwverse/persona/server/internal/assistant/channelpace"
+	"github.com/nwverse/persona/server/internal/assistant/settings/standing"
 	"github.com/nwverse/persona/server/internal/assistant/turnread"
 	"github.com/nwverse/persona/server/internal/proto"
 	"reflect"
@@ -18,6 +20,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
 	"github.com/nwverse/persona/server/internal/assistant/task/permconfirm"
 	"github.com/nwverse/persona/server/internal/assistant/task/records"
+	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp/roundbind"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -38,8 +41,8 @@ import (
 // sigOverdue: the task's brief passed its clock with no end (briefClock).
 const sigOverdue = "overdue"
 
-// sigEstimateDue: an explicit task_plan/task_scope expect_minutes checkpoint reached its review point (briefClock).
-// Automatic (system_default / learned) estimates remain passive metadata and do not wake supervisors (#21126).
+// sigEstimateDue: an explicit expect_minutes checkpoint reached 1x, or an automatic (learned / system_default)
+// estimate reached its bounded high-floor overrun checkpoint (briefClock, briefs.TaskBrief.EstimateCheckpointAt).
 const sigEstimateDue = "estimate_due"
 
 const (
@@ -111,7 +114,7 @@ func (s *Service) ownerOnRecord(ctx context.Context, t Todo) string {
 			}
 		}
 	}
-	if all, err := s.standingAuthorizations(ctx); err == nil {
+	if all, err := standing.Read(ctx, s); err == nil {
 		for _, a := range all.Authorizations {
 			b.WriteString("\n" + strings.Join(a.Actions, " ") + "\n" + a.Quote)
 		}
@@ -289,7 +292,7 @@ func (s *Service) applyScope(ctx context.Context, t Todo, c scopeChange) (briefs
 		}
 		scopes := current.ScopeCount()
 		scopeLimit := briefs.LogMax
-		if s.modelLedOrchestration(ctx) {
+		if s.autonomousOrchestration(ctx) {
 			scopeLimit = briefs.LogMaxModelLed
 		}
 		if scopes >= scopeLimit {
@@ -350,9 +353,9 @@ func (s *Service) applyScope(ctx context.Context, t Todo, c scopeChange) (briefs
 				continue
 			}
 			if ev.WorkMode != "" {
-				s.restage(ctx, id, nil)
+				s.restage(ctx, id, stages.Mark{})
 			}
-			if ev.CompletionMode != "" && o.Delivery != nil && o.Delivery.State == deliveryMerged {
+			if ev.CompletionMode != "" && o.Delivery != nil && o.Delivery.State == stages.DeliveryMerged {
 				s.reconcileTaskDeployment(ctx, id)
 			}
 			// A task with no ledger gets none here: a ledger moves its notices into supervision messages (#4101).
@@ -578,7 +581,7 @@ func (s *Service) toolTaskScope(ctx context.Context, machine, self string, args 
 	if contract.WorkMode != "" {
 		fmt.Fprintf(&b, " Effective work_mode is %s.", brief.WorkModeNow)
 	}
-	if s.modelLedOrchestration(ctx) {
+	if s.autonomousOrchestration(ctx) {
 		scopes := brief.ScopeCount()
 		if scopes > briefs.LogMax {
 			fmt.Fprintf(&b, " Note: this task has %d scope updates (hard limit %d); consider splitting into a new task if goals diverged.", scopes, briefs.LogMaxModelLed)
@@ -637,27 +640,20 @@ func (s *Service) recordBriefCompletion(ctx context.Context, t Todo, source stri
 	}
 }
 
-// estimateDueKey names one automatic estimate revision: the brief and its dispatch / estimate-change timestamp.
-func estimateDueKey(brief briefs.TaskBrief) string {
-	if brief.EstimateClockAt.IsZero() {
-		return ""
-	}
-	return brief.ID + "@" + brief.EstimateClockAt.UTC().Format(time.RFC3339Nano)
-}
+// estimateDueKey names one estimate revision: the brief and its dispatch / estimate-change timestamp.
+func estimateDueKey(brief briefs.TaskBrief) string { return brief.EstimateDueKey() }
 
-// estimateDueCurrent says whether key still names an eligible, unanswered explicit checkpoint deadline on t.
-// Only explicit expect_minutes overrides (from task_plan or task_scope) wake supervisors on estimate_due; automatic
-// (system_default / learned) estimates stay passive metadata for calibration and the fallback overdue clock (#21126).
+// estimateDueCurrent says whether key still names an eligible, unanswered checkpoint deadline on t.
+// Explicit expect_minutes overrides wake at 1x; automatic estimates wake at briefs.TaskBrief.EstimateCheckpointAt.
 func (s *Service) estimateDueCurrent(t Todo, brief briefs.TaskBrief, key string, queuedCopy bool) bool {
-	if t.Supervision == nil || t.DoneAt != nil || brief.EstimateSourceNow != briefs.EstimateOverride || brief.EstimateDueAt.IsZero() ||
-		brief.EstimateDueToldAt != nil && !queuedCopy || key == "" || key != estimateDueKey(brief) {
+	if t.Supervision == nil || t.DoneAt != nil || !brief.EstimateCheckpointEligible(key, queuedCopy) {
 		return false
 	}
 	if tip := s.briefTip(brief.ID); tip != "" && tip != t.ID {
 		return false
 	}
 	switch st := t.Supervision.state(t); st {
-	case reviewPending, reviewNeedsUser, reviewParked, reviewTimedOut, reviewClosing:
+	case reviewPending, reviewNeedsUser, reviewParked, reviewTimedOut, reviewClosing, reviewUserCheck:
 		return false
 	case "":
 		if roundID, _, ok := brief.RoundFor(t.ID, t.ReopenedAt); ok && brief.CompletionFor(roundID, t.ID) != nil {
@@ -667,21 +663,17 @@ func (s *Service) estimateDueCurrent(t Todo, brief briefs.TaskBrief, key string,
 	return true
 }
 
-// estimateDueSignal raises the one-shot review cue when the current estimate is due. Unlike overdue, no durable mark
-// is written here: an untold cue is re-derived after a restart, then estimateDueTold marks accepted delivery.
+// estimateDueSignal raises the one-shot review cue when the current estimate checkpoint is due.
 func (s *Service) estimateDueSignal(ctx context.Context, t Todo, now time.Time) {
-	if t.Supervision == nil || t.DoneAt != nil {
+	if t.Supervision == nil || t.DoneAt != nil || t.Supervision.state(t) == reviewUserCheck {
 		return
-	}
-	if st := t.Supervision.state(t); st == reviewUserCheck {
-		return // accepted by the supervisor and with the owner for their own check: no estimate review cue
 	}
 	brief, ok := s.tbriefs.OfTodo(s, t.ID)
-	if !ok || now.Before(brief.EstimateDueAt) {
+	if !ok {
 		return
 	}
-	if key := estimateDueKey(brief); s.estimateDueCurrent(t, brief, key, false) {
-		s.signalAgain(ctx, superviseSignal{Todo: t.ID, Kind: sigEstimateDue, Key: key, At: now, Minutes: int(now.Sub(brief.EstimateClockAt).Minutes())}, now)
+	if key, minutes, due := brief.EstimateDueAtNow(now); due && s.estimateDueCurrent(t, brief, key, false) {
+		s.signalAgain(ctx, superviseSignal{Todo: t.ID, Kind: sigEstimateDue, Key: key, At: now, Minutes: minutes}, now)
 	}
 }
 
@@ -692,13 +684,10 @@ func (s *Service) estimateDueTold(ctx context.Context, list []superviseSignal) {
 			continue
 		}
 		brief, ok := s.tbriefs.OfTodo(s, g.Todo)
-		if !ok || brief.EstimateSourceNow != briefs.EstimateOverride || g.Key != estimateDueKey(brief) {
+		if !ok || !brief.EstimateCheckpointEligible(g.Key, false) {
 			continue
 		}
 		if tip := s.briefTip(brief.ID); tip != "" && tip != g.Todo {
-			continue
-		}
-		if brief.EstimateDueTold() != nil {
 			continue
 		}
 		ev := briefs.BriefEvent{At: time.Now().UTC(), Kind: briefs.EventEstimateDue, Todo: g.Todo}
@@ -732,9 +721,9 @@ func (s *Service) clearOverdue(todoID string) {
 	s.clearEstimateDue(todoID)
 }
 
-// briefClock raises estimate_due for explicit expect_minutes checkpoints and overdue at the older brief clock.
-// Automatic (system_default / learned) estimates do not raise estimate_due (#21126). The first is marked only after
-// accepted delivery; the second keeps its existing mark-before-signal behavior. Both run only on the brief tip.
+// briefClock raises estimate_due for explicit 1x checkpoints and automatic overrun checkpoints, and overdue at the older
+// brief clock. The first is marked only after accepted delivery; the second keeps its existing mark-before-signal
+// behavior. Both run only on the brief tip.
 func (s *Service) briefClock(ctx context.Context, t Todo, now time.Time) {
 	s.estimateDueSignal(ctx, t, now)
 	v := t.Supervision
@@ -778,7 +767,7 @@ func (s *Service) BriefStore() records.BriefStore {
 
 func (s *Service) BriefLogf(format string, args ...any) { s.logf(format, args...) }
 
-func (s *Service) BriefChanged() { s.trevision.changed() }
+func (s *Service) BriefChanged() { s.revision.Changed() }
 
 // ---- reading ----
 
@@ -1046,13 +1035,26 @@ func (s *Service) backfillBriefs(ctx context.Context, tasks []Todo) {
 	}
 }
 
-// briefExternalSupervision marks an outside supervisor's message prefix. TEMPORARY stopgap.
-const briefExternalSupervision = "<外部督办>" // i18n-ignore: the literal prefix of that message
+// knownOriginChannels returns the allowlist of external IM channels for brief origin extraction without invoking the
+// channel list RPC for built-in Feishu, App UUID, or non-IM client message IDs.
+func (s *Service) knownOriginChannels(ctx context.Context, clientMsgID string) []string {
+	if !briefs.NeedsChannelLookup(clientMsgID) {
+		return briefs.KnownOriginChannels(nil)
+	}
+	views, _ := s.channelsNow(ctx)
+	return briefs.KnownOriginChannels(views)
+}
 
-// ownerAsked: the owner themselves started this work.
-func ownerAsked(b briefs.TaskBrief) bool {
-	return b.StartedBy == briefs.ByOwner && b.Request != nil &&
-		!strings.HasPrefix(strings.TrimSpace(b.Request.Text), briefExternalSupervision)
+// taskOriginChannel returns the private external IM channel and message ID recorded on an owner-asked task brief.
+func (s *Service) taskOriginChannel(t Todo) (string, string) {
+	if t.Thread != nil && t.Thread.ChatID != "" {
+		return "", ""
+	}
+	b, ok := s.tbriefs.OfTodo(s, t.ID)
+	if !ok {
+		return "", ""
+	}
+	return briefs.OriginChannel(b)
 }
 
 // ---- who asked ----
@@ -1075,12 +1077,12 @@ func (s *Service) briefOrigin(ctx context.Context, machine, conversation string)
 		s.logf("brief: read %s on %s: %v", short(conversation), machine, err)
 		return rec
 	}
-	it, source, words, ok := turnread.SelectBriefInputWithOrigin(res, stripContext)
+	it, source, words, ok := turnread.SelectBriefInputWithOrigin(res, channelpace.ClipContext)
 	if !ok {
 		return rec
 	}
 	if words != "" {
-		rec.Request, rec.StartedBy = ownerRequest(words, it.TS, conversation, it.ID), briefs.ByOwner
+		rec.Request, rec.StartedBy = briefs.OwnerRequest(words, it.TS, conversation, it.ID, it.ClientMsgID, it.Text, s.knownOriginChannels(ctx, it.ClientMsgID)), briefs.ByOwner
 		return rec
 	}
 	rec.StartedBy = briefs.ByAssistant

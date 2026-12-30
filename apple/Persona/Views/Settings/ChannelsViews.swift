@@ -13,7 +13,7 @@ struct ChannelMark: View {
         if let brand = ChannelText.brand(channel.id) {
             BrandMark(brand, side: side)
         } else {
-            Image(systemName: ChannelText.symbol(channel)).resizable().scaledToFit().foregroundStyle(Theme.accent)
+            ThemedIcon(ChannelText.symbol(channel), fitted: true).foregroundStyle(Theme.accent)
                 .scaledFrame(width: side, height: side)
                 .accessibilityHidden(true)
         }
@@ -87,7 +87,7 @@ private struct ChannelRowLabel: View {
 
     var body: some View {
         let subtitle = ChannelText.subtitle(channel)
-        if AppStyle.current.usesBeautifulUI {
+        StyleAdaptiveView {
             BUIListRow(channel.name, detail: subtitle.isEmpty ? nil : subtitle, value: ChannelText.state(channel), detailLines: 1) {
                 if let brand = ChannelText.brand(channel.id) {
                     SettingsBrandMark(asset: brand)
@@ -97,7 +97,7 @@ private struct ChannelRowLabel: View {
             } trailing: {
                 ChannelStateDot(channel: channel)
             }
-        } else {
+        } plain: {
             HStack(spacing: Theme.Space.m) {
                 ChannelMark(channel: channel, side: Theme.Size.icon)
                 VStack(alignment: .leading, spacing: Theme.Space.xxs) {
@@ -172,7 +172,7 @@ struct ChannelDetailView: View {
                 if let c = page.channel {
                     ChannelMark(channel: c, side: Theme.Size.wellM)
                 } else {
-                    Image(systemName: Theme.Icon.channels).resizable().scaledToFit().foregroundStyle(Theme.accent)
+                    ThemedIcon(Theme.Icon.channels, fitted: true).foregroundStyle(Theme.accent)
                         .scaledFrame(width: Theme.Size.wellM, height: Theme.Size.wellM)
                 }
                 VStack(alignment: .leading, spacing: Theme.Space.xxs) {

@@ -198,14 +198,14 @@ func TestEngineUseDefaultOnlyKeepsHosts(t *testing.T) {
 	if err := n.refreshHosts(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	epoch := n.hostBook.Epoch()
-	n.hostBook.AcceptLayout(host.Herdr, 0, panes.Layout{})
+	epoch := n.panes.View().Epoch()
+	n.panes.AcceptLayout(n.panes.View().Epoch(), host.Herdr, 0, panes.Layout{})
 	if err := n.useEngineChoice(context.Background(), proto.EngineChoice{Hosts: []string{"herdr", "orca"}, Default: "orca"}); err != nil {
 		t.Fatal(err)
 	}
-	_, layoutKept := n.hostBook.LayoutOf(host.Herdr)
-	if n.hostBook.Epoch() != epoch || n.hosts.Get(host.Herdr) != hh || n.hosts.Get(host.Orca) != oh || !layoutKept {
-		t.Errorf("hosts/observations replaced: epoch %d → %d, layout=%v", epoch, n.hostBook.Epoch(), layoutKept)
+	_, layoutKept := n.panes.View().LayoutOf(host.Herdr)
+	if n.panes.View().Epoch() != epoch || n.hosts.Get(host.Herdr) != hh || n.hosts.Get(host.Orca) != oh || !layoutKept {
+		t.Errorf("hosts/observations replaced: epoch %d → %d, layout=%v", epoch, n.panes.View().Epoch(), layoutKept)
 	}
 	if _, ok := n.agent(sidOnly); !ok {
 		t.Error("agents were dropped")
@@ -259,7 +259,7 @@ func TestOwnerIsTheDefaultHostAtLast(t *testing.T) {
 		t.Errorf("a session in one host is flagged: %v", got)
 	}
 	s := proto.Session{SessionID: sidShared}
-	n.decorate(&s)
+	n.decorateIn(&s, nil)
 	if !slices.Equal(s.AlsoOpenIn, []string{"orca"}) {
 		t.Errorf("row also_open_in %v", s.AlsoOpenIn)
 	}

@@ -7,12 +7,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/nwverse/persona/server/internal/assistant/settings/standing"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -300,14 +302,14 @@ func TestStandingSuggestionAndAlways(t *testing.T) {
 	if w := ruleRequest(s, roleAnswer, "/api/v1/assistant/rule-suggestions/"+id+"/always"); w.Code != http.StatusForbidden {
 		t.Fatalf("answer-only device: %d", w.Code)
 	}
-	if list, _ := s.standingAuthorizations(ctx); len(list.Authorizations) != 0 {
+	if list, _ := standing.Read(ctx, s); len(list.Authorizations) != 0 {
 		t.Fatalf("granted without full access: %+v", list)
 	}
 	w := ruleRequest(s, roleFull, "/api/v1/assistant/rule-suggestions/"+id+"/always")
 	if w.Code != http.StatusOK {
 		t.Fatalf("always: %d %s", w.Code, w.Body)
 	}
-	list, err := s.standingAuthorizations(ctx)
+	list, err := standing.Read(ctx, s)
 	if err != nil || list.Revision != 1 || len(list.Authorizations) != 1 {
 		t.Fatalf("registry: %+v %v", list, err)
 	}
@@ -319,14 +321,14 @@ func TestStandingSuggestionAndAlways(t *testing.T) {
 	if sg.Scope.Quote != g.Quote {
 		t.Fatalf("the suggestion showed the quote %q, the grant keeps %q", sg.Scope.Quote, g.Quote)
 	}
-	if err := checkStandingGrant(g); err != nil {
+	if _, err := standing.Prepare(t.Context(), s, standingJSON(t, map[string]any{"revision": list.Revision, "authorizations": []standing.StandingAuthorization{g}})); err != nil {
 		t.Fatalf("the grant does not pass the registry's own check: %v", err)
 	}
 	// A second tap makes no second grant, and a directory a grant covers is not suggested.
 	if w := ruleRequest(s, roleFull, "/api/v1/assistant/rule-suggestions/"+id+"/always"); w.Code != http.StatusNotFound {
 		t.Fatalf("second always: %d %s", w.Code, w.Body)
 	}
-	if list, _ := s.standingAuthorizations(ctx); len(list.Authorizations) != 1 {
+	if list, _ := standing.Read(ctx, s); len(list.Authorizations) != 1 {
 		t.Fatalf("a second grant: %+v", list)
 	}
 	if err := s.store().PutSetting(ctx, ruleSuggestKey, ruleSuggestBook{}); err != nil {
@@ -359,7 +361,7 @@ func TestRuleNeverForActionsThatCannotBeUndone(t *testing.T) {
 			t.Fatalf("%s: %d %s", action, w.Code, w.Body)
 		}
 	}
-	if list, _ := s.standingAuthorizations(ctx); len(list.Authorizations) != 0 {
+	if list, _ := standing.Read(ctx, s); len(list.Authorizations) != 0 {
 		t.Fatalf("granted: %+v", list)
 	}
 }
@@ -469,7 +471,7 @@ func TestIrreversibleDecisionsNeverEarnARule(t *testing.T) {
 			t.Fatalf("%s: always: %d %s", why, w.Code, w.Body)
 		}
 	}
-	if list, _ := s.standingAuthorizations(ctx); len(list.Authorizations) != 0 {
+	if list, _ := standing.Read(ctx, s); len(list.Authorizations) != 0 {
 		t.Fatalf("granted: %+v", list)
 	}
 	answers(whyPriority)
@@ -490,7 +492,7 @@ func TestRuleGrantIsMadeOnce(t *testing.T) {
 	if _, err := s.ruleGrant(ctx, c, i18n.En); !errors.Is(err, errRuleSuggestionGone) {
 		t.Fatalf("second grant: %v", err)
 	}
-	if list, _ := s.standingAuthorizations(ctx); len(list.Authorizations) != 1 {
+	if list, _ := standing.Read(ctx, s); len(list.Authorizations) != 1 {
 		t.Fatalf("registry: %+v", list)
 	}
 }
@@ -508,19 +510,16 @@ func TestRuleSuggestionIsTakenOffPendingCards(t *testing.T) {
 			Source: db.DecisionCard, SourceMessage: card, CreatedAt: at.Add(time.Minute)})
 	}
 	pendingOf := func(id string) proto.Interaction {
-		s.fleet.mu.Lock()
-		defer s.fleet.mu.Unlock()
-		return s.fleet.interactions[id].ix
-	}
-	s.fleet.mu.Lock()
-	if s.fleet.interactions == nil {
-		s.fleet.interactions = map[string]*pending{}
+		v, ok := s.fleet.cards.View(id)
+		if !ok {
+			t.Fatalf("no card is pending under %s", id)
+		}
+		return v.Ix()
 	}
 	for _, id := range []string{"ix1", "ix2"} {
-		s.fleet.interactions[id] = &pending{told: true, ix: proto.Interaction{ID: id, Kind: proto.IxQuestion, MachineID: "box", SessionID: "s1",
-			CreatedAt: time.Now(), Questions: []proto.Question{{Question: "Which cache?", Options: []proto.QuestionOption{{Label: "Redis"}, {Label: "Memory"}}}}}}
+		pendCard(s, cardbooktest.Card{Told: true, Ix: proto.Interaction{ID: id, Kind: proto.IxQuestion, MachineID: "box", SessionID: "s1",
+			CreatedAt: time.Now(), Questions: []proto.Question{{Question: "Which cache?", Options: []proto.QuestionOption{{Label: "Redis"}, {Label: "Memory"}}}}}})
 	}
-	s.fleet.mu.Unlock()
 	var id string
 	for _, card := range []string{"ix1", "ix2"} {
 		ix := s.suggestOnCard(pendingOf(card))
@@ -570,11 +569,9 @@ func TestRuleSuggestionsSwitch(t *testing.T) {
 		t.Fatal(err)
 	}
 	s.trustKinds(ctx, []PlanTask{{Machine: "box", Cwd: "/code/kept"}})
-	s.fleet.mu.Lock()
-	s.fleet.interactions = map[string]*pending{"ix": {told: true, ix: proto.Interaction{ID: "ix", Kind: proto.IxQuestion, MachineID: "box",
+	pendCard(s, cardbooktest.Card{Told: true, Ix: proto.Interaction{ID: "ix", Kind: proto.IxQuestion, MachineID: "box",
 		SessionID: "s1", CreatedAt: time.Now(), Suggestion: &proto.RuleSuggestion{ID: "rs_shown", Kind: ruleKindDelegate},
-		Questions: []proto.Question{{Question: "Which cache?", Options: []proto.QuestionOption{{Label: "Redis"}}}}}}}
-	s.fleet.mu.Unlock()
+		Questions: []proto.Question{{Question: "Which cache?", Options: []proto.QuestionOption{{Label: "Redis"}}}}}})
 	suggested := func() [2]bool {
 		return [2]bool{s.planWithSuggestion(ctx, open, i18n.En).Suggestion != nil, s.askSuggestion(ctx, "todo1", ruleDecision(""), i18n.En) != nil}
 	}
@@ -592,13 +589,11 @@ func TestRuleSuggestionsSwitch(t *testing.T) {
 	if got := suggested(); got != [2]bool{} {
 		t.Fatalf("suggested while off: %v", got)
 	}
-	s.fleet.mu.Lock()
-	left := s.fleet.interactions["ix"].ix.Suggestion
-	s.fleet.mu.Unlock()
-	if left != nil {
+	shown, ok := s.fleet.cards.View("ix")
+	if left := shown.Ix().Suggestion; !ok || left != nil {
 		t.Fatalf("a pending card kept its suggestion: %+v", left)
 	}
-	if list, err := s.standingAuthorizations(ctx); err != nil || !ruleCovered(list, "box", "/code/other", "merge") {
+	if list, err := standing.Read(ctx, s); err != nil || !standing.Covers(list, "box", "/code/other", "merge") {
 		t.Fatalf("the authorization already made: %+v %v", list, err)
 	}
 	if have := s.trustedKinds(ctx); !have[trustKey(PlanTask{Machine: "box", Cwd: "/code/kept"})] {
@@ -690,7 +685,7 @@ func TestOwnerDecidedIsKeptWithTheDecision(t *testing.T) {
 		return ruleOwnerDecisions(filtered)
 	}
 	a := acceptance.Ask{Conclusion: true, Outcome: acceptance.OutcomeDecide, Reason: "The PR is green. What next?", Recommend: "Merge", WhyOwner: whyPriority}
-	if _, err := s.takeRecommendation(ctx, todo.ID, a); err != nil {
+	if _, _, err := s.takeRecommendation(ctx, todo.ID, a); err != nil {
 		t.Fatal(err)
 	}
 	list, err := database.ListTodoDecisions(ctx, todo.ID, true)
@@ -702,7 +697,7 @@ func TestOwnerDecidedIsKeptWithTheDecision(t *testing.T) {
 		t.Fatalf("owner_decided = %v, want %s for %s", got, whyPriority, decisionID)
 	}
 	a.ByDefault, a.Deadline = true, time.Now()
-	if _, err := s.takeRecommendation(ctx, todo.ID, a); err != nil {
+	if _, _, err := s.takeRecommendation(ctx, todo.ID, a); err != nil {
 		t.Fatal(err)
 	}
 	list, err = database.ListTodoDecisions(ctx, todo.ID, true)
@@ -762,11 +757,20 @@ func TestRuleSuggestBotMessageSendThreeApprovalsAndAlways(t *testing.T) {
 
 	// A narrow Agent delegation must not make this general group rule look already covered.
 	now := time.Now().UTC()
-	delegation := StandingAuthorization{ID: "sa_delegation", Actions: []string{"send"}, Conditions: []string{}, Quote: "owner scope", Source: "owner", GrantedAt: now, Reversible: true,
-		Messages: &MessageAuthorization{Channel: "larkcli", Target: agentCommunicationLegacyTarget, Scenario: "assistant_message", Identity: "bot", Delegation: &agentCommunicationScope{
-			MachineID: "server", SessionID: "agent-session", Recipients: []string{"oc_exact"}, Topic: "example", ExpiresAt: now.Add(time.Hour),
-		}}}
-	if err := s.store().PutSetting(ctx, standingAuthorizationsKey, StandingAuthorizations{Revision: 1, Authorizations: []StandingAuthorization{delegation}}); err != nil {
+	var delegationMessage standing.MessageAuthorization
+	delegationRaw, _ := json.Marshal(map[string]any{
+		"channel": "larkcli", "target": "agent_communication", "scenario": "assistant_message", "identity": "bot",
+		"delegation": map[string]any{
+			"machine_id": "server", "session_id": "agent-session", "recipients": []string{"oc_exact"},
+			"topic": "example", "expires_at": now.Add(time.Hour),
+		},
+	})
+	if err := json.Unmarshal(delegationRaw, &delegationMessage); err != nil {
+		t.Fatal(err)
+	}
+	delegation := standing.StandingAuthorization{ID: "sa_delegation", Actions: []string{"send"}, Conditions: []string{}, Quote: "owner scope", Source: "owner", GrantedAt: now, Reversible: true,
+		Messages: &delegationMessage}
+	if err := s.store().PutSetting(ctx, standing.Key, standing.StandingAuthorizations{Revision: 1, Authorizations: []standing.StandingAuthorization{delegation}}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -775,7 +779,7 @@ func TestRuleSuggestBotMessageSendThreeApprovalsAndAlways(t *testing.T) {
 	if w.Code != http.StatusOK {
 		t.Fatalf("always: %d %s", w.Code, w.Body)
 	}
-	list, err := s.standingAuthorizations(ctx)
+	list, err := standing.Read(ctx, s)
 	if err != nil || list.Revision != 2 || len(list.Authorizations) != 2 {
 		t.Fatalf("registry: %+v %v", list, err)
 	}
@@ -785,7 +789,7 @@ func TestRuleSuggestBotMessageSendThreeApprovalsAndAlways(t *testing.T) {
 		g.Messages.Scenario != "assistant_message" || g.Messages.Identity != "bot" {
 		t.Fatalf("unexpected message grant: %+v", g)
 	}
-	if err := checkStandingGrant(g); err != nil {
+	if _, err := standing.Prepare(t.Context(), s, standingJSON(t, map[string]any{"revision": list.Revision, "authorizations": []standing.StandingAuthorization{g}})); err != nil {
 		t.Fatalf("generated grant failed checkStandingGrant: %v", err)
 	}
 	// Second Always returns 404 and does not duplicate.
@@ -844,11 +848,11 @@ func TestRuleSuggestStrictlyForbidsUserIdentityMessageSends(t *testing.T) {
 	// Defense in depth: calling ruleGrant directly with identity="user" must fail.
 	if _, err := s.ruleGrant(ctx, &ruleCandidate{
 		id: "rs_forged", kind: ruleKindStanding, count: 3, action: "send",
-		messages: &MessageAuthorization{Channel: "larkcli", Target: "oc_example_eng_group", Scenario: "assistant_message", Identity: "user"},
+		messages: &standing.MessageAuthorization{Channel: "larkcli", Target: "oc_example_eng_group", Scenario: "assistant_message", Identity: "user"},
 	}, i18n.En); !errors.Is(err, errRuleSuggestionGone) {
 		t.Fatalf("ruleGrant allowed user identity: %v", err)
 	}
-	if list, _ := s.standingAuthorizations(ctx); len(list.Authorizations) != 0 {
+	if list, _ := standing.Read(ctx, s); len(list.Authorizations) != 0 {
 		t.Fatalf("forbidden scope created a standing grant: %+v", list)
 	}
 }

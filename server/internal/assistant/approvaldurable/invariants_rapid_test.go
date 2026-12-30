@@ -43,12 +43,12 @@ func TestRapidCompositeOneShotBookStateMachine(t *testing.T) {
 				if rapid.IntRange(0, 7).Draw(t, "emptyID") == 0 {
 					id = ""
 				}
-				g := CompositeOneShotGrant{
+				g := oneShotGrant{
 					ID: id, TodoID: todo, Channel: "larkcli", Identity: "bot",
-					Target: target, NormalizedText: text,
+					Target: target, PayloadHash: text,
 					IssuedAt: now, ExpiresAt: now.Add(time.Duration(ttlMin) * time.Minute),
 				}
-				stored := book.Issue(g, now)
+				stored := book.issue(g, now)
 				if (id == "" || ttlMin <= 0) && stored.ID != "" {
 					t.Fatalf("step %d: invalid/expired grant stored: %+v", step, stored)
 				}
@@ -61,16 +61,25 @@ func TestRapidCompositeOneShotBookStateMachine(t *testing.T) {
 				postActive := rapid.Bool().Draw(t, "postActive")
 				postInScope := rapid.Bool().Draw(t, "postInScope")
 
-				callNum := 0
-				scope := func(_ string, _ *CompositeOneShotGrant) (bool, bool) {
-					callNum++
-					if callNum%2 == 1 {
+				// Distinct tasks can authorize the same destination and body.
+				// Each candidate gets its own first check before consumption.
+				checks := map[string]int{}
+				scope := func(todo, _, _, _ string) (bool, bool) {
+					checks[todo]++
+					if checks[todo] == 1 {
 						return preActive, preInScope
 					}
 					return postActive, postInScope
 				}
-				got, ok := book.MatchScoped(now, "m1", "s1", "larkcli", "bot", target, text, "td_1", scope, book.RevokeTodo, consume)
+				got, ok := book.MatchScoped(now, "larkcli", "bot", target, text, scope, consume)
 				if ok {
+					want := 1
+					if consume {
+						want++
+					}
+					if checks[got.TodoID] != want {
+						t.Fatalf("step %d: task %q checked %d times, want %d", step, got.TodoID, checks[got.TodoID], want)
+					}
 					if !preActive || !preInScope {
 						t.Fatalf("step %d: authorized despite pre-scope (%v, %v)", step, preActive, preInScope)
 					}
@@ -199,49 +208,6 @@ func TestRapidJournalBookPersistenceAtomicity(t *testing.T) {
 					t.Fatalf("step %d: stored len %d != memory len %d", step, len(reloaded.List()), len(b.List()))
 				}
 			}
-		}
-	})
-}
-
-// TestRapidPauseResumeClockBounds verifies that pause/resume under arbitrary
-// forward and backward wall-clock jumps keeps PausedTotal monotonic non-negative
-// and never inflates the cumulative pause budget.
-func TestRapidPauseResumeClockBounds(t *testing.T) {
-	rapid.Check(t, func(t *rapid.T) {
-		base := time.Unix(1_700_000_000, 0).UTC()
-		window := time.Duration(rapid.Int64Range(1, 300).Draw(t, "windowSec")) * time.Second
-		budget := time.Duration(rapid.Int64Range(1, 600).Draw(t, "budgetSec")) * time.Second
-		a := &Prepared{DecisionDeadline: base.Add(window), Remaining: window}
-		now := base
-		prevPausedTotal := time.Duration(0)
-
-		cycles := rapid.IntRange(1, 8).Draw(t, "cycles")
-		for i := 0; i < cycles; i++ {
-			stepBefore := time.Duration(rapid.Int64Range(-120, 120).Draw(t, "stepBeforeSec")) * time.Second
-			now = now.Add(stepBefore)
-			deadline, ok := a.PauseLocked(time.Time{}, now, budget)
-			if !ok {
-				t.Fatalf("cycle %d: expected PauseLocked to succeed", i)
-			}
-			if a.Remaining < 0 {
-				t.Fatalf("cycle %d: negative remaining %v", i, a.Remaining)
-			}
-			if deadline.After(now.Add(budget)) {
-				t.Fatalf("cycle %d: pause deadline %v exceeded now+budget %v", i, deadline, now.Add(budget))
-			}
-
-			// Allow negative deltas to model NTP/wall-clock rollback during pause.
-			pauseDelta := time.Duration(rapid.Int64Range(-300, 300).Draw(t, "pauseDeltaSec")) * time.Second
-			resumeNow := now.Add(pauseDelta)
-			if _, ok := a.ResumeLocked(resumeNow, func(uint64) {}); !ok {
-				t.Fatalf("cycle %d: expected ResumeLocked to succeed", i)
-			}
-			a.StopTimersLocked()
-			if a.PausedTotal < 0 || a.PausedTotal < prevPausedTotal {
-				t.Fatalf("cycle %d: PausedTotal regressed from %v to %v (delta=%v)", i, prevPausedTotal, a.PausedTotal, pauseDelta)
-			}
-			prevPausedTotal = a.PausedTotal
-			now = resumeNow
 		}
 	})
 }
@@ -401,6 +367,32 @@ func TestRapidDetachedGrantBookExpiryAndSingleConsume(t *testing.T) {
 		}
 		if nBlocked == 0 && ok {
 			t.Fatalf("with no remaining unexpired grants, expected ok=false, got res=%+v", res)
+		}
+	})
+}
+
+func TestRapidGrantCannotRetryRefusalOrUnknown(t *testing.T) {
+	ctx := t.Context()
+	rapid.Check(t, func(rt *rapid.T) {
+		kind := rapid.SampledFrom([]string{"standing_authorization", "composite_one_shot"}).Draw(rt, "grant")
+		source := rapid.StringMatching(`[a-z][a-z0-9]{1,15}`).Draw(rt, "source")
+		sendID := rapid.StringMatching(`[a-z0-9]{4,20}`).Draw(rt, "request")
+		outcome := rapid.SampledFrom([]connectorwire.SendFactOutcome{connectorwire.SendFactOutcomeOutcomeUnknown, connectorwire.SendFactOutcomeRefused}).Draw(rt, "outcome")
+		h := newFakeHost(t)
+		h.SetStore(newSendFactMemStore())
+		c := New(h)
+		attempts := 0
+		for _, route := range []string{source, "peer", source} {
+			req := NewAuditedSendRequest(route, "oc_group", "body", "body", sendID, 4000, nil).
+				WithApproval("", "approval", kind, "", "assistant_message", "bot", "box", "session", "", "", route+":bot", "", "", "", "", "", false).
+				WithHooks(nil, nil, errors.New("unrecorded"), ErrAlreadyAttempted, nil)
+			_, err := c.ExecuteAuditedSend(ctx, req, func(string) (AuditedSendSettlement, error) {
+				attempts++
+				return NewAuditedSendSettlement(false, "", "", nil, string(outcome), false), errors.New("transport stopped")
+			})
+			if err == nil || attempts != 1 {
+				rt.Fatalf("%s: attempts %d, error %v", route, attempts, err)
+			}
 		}
 	})
 }

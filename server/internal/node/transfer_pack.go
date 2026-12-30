@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/identity"
@@ -60,7 +61,7 @@ func (n *Node) filePack(ctx context.Context, p proto.FilePackRequest) (*proto.Fi
 	if identity.TransferSecretPath(filepath.ToSlash(asked)) {
 		return nil, errTransferSecret(shown)
 	}
-	real, err := n.realPath(absPath(asked))
+	real, err := n.realPath(filelocal.AbsLocal(asked))
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			return nil, errNotFound(shown)
@@ -117,7 +118,7 @@ func (n *Node) packDir(ctx context.Context, asked, real string) (*proto.FilePack
 	if name == "" || name == "." || name == string(filepath.Separator) {
 		name = "folder"
 	}
-	return workspace.PackDir(ctx, packBase(), asked, real, name, cleanName(name), filelocal.CopyMaxFiles, filelocal.CopyMaxBytes, n.offLimitsResolved, func(err error) error {
+	return workspace.PackDir(ctx, packBase(), asked, real, name, filelocal.CleanUploadNameForOS(name, runtime.GOOS == "windows"), filelocal.CopyMaxFiles, filelocal.CopyMaxBytes, n.offLimitsResolved, func(err error) error {
 		return explainDenied(asked, n.home, err)
 	})
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"github.com/nwverse/persona/server/internal/compat"
 	"path/filepath"
+	"runtime"
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/assistantskills"
@@ -11,12 +12,13 @@ import (
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost"
+	"github.com/nwverse/persona/server/internal/node/secgate"
 )
 
-// The agents Persona starts get Persona's skills (persona-office, #1300) as a plugin in the node's own directory,
-// loaded for that session only (claude --plugin-dir), like its --settings and --mcp-config: nothing goes into the
-// machine's Claude or Codex skills, so sessions the user starts themselves are left as they are. The assistant gets
-// them in its directory instead (assistantskills.Sync).
+// The agents Persona starts get Persona's extension skills (such as the official office extension's persona-office)
+// as a plugin in the node's own directory, loaded for that session only (claude --plugin-dir), like its --settings and
+// --mcp-config: nothing goes into the machine's Claude or Codex skills, so sessions the user starts themselves are left
+// as they are. The assistant gets them in its directory instead (assistantskills.Sync).
 
 // pluginMinVersion is the first Claude Code taken to know --plugin-dir: an older one would refuse to start over it,
 // so it starts without the skills.
@@ -32,15 +34,14 @@ func (n *Node) pluginDir() string { return assistantskills.PluginPath(n.pluginRo
 
 // A built-in skill's script runs without a card on the phone: the start allows exactly `sh <its script> …`, at the
 // absolute path the node itself wrote it to (--allowedTools: Claude Code's own rule, for that session only, added to
-// whatever settings the launcher brings). Which scripts is one table (assistantskills builtinRules: persona-office's
-// office.sh now), and a rule is issued only while the copy there is still the node's own, a directory and not a link
-// with the bytes this binary carries (assistantskills.NoAskScripts): a user's skill of the same name linked over the
-// built-in, or an edited copy, gets no rule and asks like any other command (#16265). Not a pattern:
-// `*/persona-office/scripts/office.sh` would also let through a script of that name the agent wrote in its own
-// directory (acceptEdits writes there without asking) — tested, it ran (#1300). Nor the skill's allowed-tools: that
-// makes starting the skill itself a permission request, and a static SKILL.md cannot name the node's path. Claude Code
-// splits `a; b` and `a && b` and asks for every part, and does not write under .claude/ without asking, so the
-// assistant's copy cannot be changed behind the rule either.
+// whatever settings the launcher brings). Which scripts is one table (assistantskills builtinRules), and a rule is
+// issued only while the copy there is still the node's own, a directory and not a link with the bytes this binary
+// carries (assistantskills.NoAskScripts): a user's skill of the same name linked over the built-in, or an edited copy,
+// gets no rule and asks like any other command (#16265). Not a pattern: a wildcard script path would also let through
+// a script of that name the agent wrote in its own directory (acceptEdits writes there without asking) — tested, it ran
+// (#1300). Nor the skill's allowed-tools: that makes starting the skill itself a permission request, and a static
+// SKILL.md cannot name the node's path. Claude Code splits `a; b` and `a && b` and asks for every part, and does not
+// write under .claude/ without asking, so the assistant's copy cannot be changed behind the rule either.
 func noAskRule(script string) string { return "Bash(sh " + script + " *)" }
 
 // noAskProgramRule is the no-ask rule of a granted program (assistantskills.NoAskAssistantPrograms,
@@ -101,20 +102,25 @@ func (n *Node) assistantSkillsDir() string {
 
 // claudeLoadsPlugins says whether this machine's claude takes --plugin-dir; not when its version is not known.
 func (n *Node) claudeLoadsPlugins(ctx context.Context) bool {
-	return ctx.Value(claudePluginsChecked{}) != nil || n.claudePluginsBy(ctx, (*claude.VersionCache).Get)
+	return ctx.Value(claudePluginsChecked{}) != nil || versionAtLeast(n.claudeVersionForStart(ctx, (*claude.VersionCache).Get), pluginMinVersion)
 }
 
-// claudePluginsChecked marks the context of a takeover's start: the original Claude was stopped because the installed
-// one loads plugins, so a version read since does not decide otherwise.
+// claudeNativeHookArgs reports whether plugin hooks for this start may use native command+args (>=2.1.150 or Windows).
+func (n *Node) claudeNativeHookArgs(ctx context.Context) bool {
+	if v, ok := ctx.Value(claudePluginsChecked{}).(string); ok {
+		return secgate.UseNativePluginHooks(runtime.GOOS, v)
+	}
+	return secgate.UseNativePluginHooks(runtime.GOOS, n.claudeVersionForStart(ctx, (*claude.VersionCache).Get))
+}
+
 type claudePluginsChecked struct{}
 
-// claudePluginsBy is claudeLoadsPlugins by the version ask gives: VersionCache.Get, or Fresh to wait for a current one.
-func (n *Node) claudePluginsBy(ctx context.Context, ask func(*claude.VersionCache, context.Context, func(context.Context) string) string) bool {
+func (n *Node) claudeVersionForStart(ctx context.Context, ask func(*claude.VersionCache, context.Context, func(context.Context) string) string) string {
 	cache, read := &n.claudeV, claudeVersionOf
 	if nativeHerdrCoreHost(n.startKind(ctx)) {
 		cache, read = &n.claudeNativeV, herdrCoreClaudeVersionOf
 	}
-	return versionAtLeast(ask(&cache.last, ctx, read), pluginMinVersion)
+	return ask(&cache.last, ctx, read)
 }
 
 // claudeVersionCache is claude's version as last asked (asking runs a login shell): at each hello, and by a start when

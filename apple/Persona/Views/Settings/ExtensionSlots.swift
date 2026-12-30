@@ -2,6 +2,7 @@ import BeautifulUI
 import Observation
 import SwiftUI
 import PersonaWire
+import PersonaExtensionWire
 
 // The UI slots (docs/extensions/extensions.md「UI slots」): where plugins put their declarative UI beyond their own settings.
 //
@@ -188,7 +189,7 @@ import PersonaWire
     /// A catalog that was successfully read and still belongs to the active source. `nil` while the current source
     /// is loading, after a source switch (until its reload succeeds), or after a failed first read. A failed refresh
     /// of the same source keeps returning the previously read catalog.
-    struct LoadedCatalog {
+    struct LoadedCatalog: Equatable {
         let scope: Scope
         let defaultManagerID: String?
         let pages: [ExtensionUIPlace]
@@ -333,18 +334,8 @@ struct ExtensionNavRow: View {
 
     var body: some View {
         let symbol = ExtensionSlots.icon(place.icon)
-        if AppStyle.current.usesBeautifulUI {
-            BUIListRow(place.title) {
-                IconTile(symbol, tint: Theme.Hue.purple)
-            } trailing: {
-                if let b = place.badge { ExtensionBadgeView(badge: b) }
-            }
-        } else {
-            LabeledContent {
-                if let b = place.badge { ExtensionBadgeView(badge: b) }
-            } label: {
-                Label { Text(place.title).lineLimit(1) } icon: { ThemedIcon(symbol) }
-            }
+        SettingsIconValueRow(place.title, symbol: symbol, tint: Theme.Hue.purple) {
+            if let b = place.badge { ExtensionBadgeView(badge: b) }
         }
     }
 }

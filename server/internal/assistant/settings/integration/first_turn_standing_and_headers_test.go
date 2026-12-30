@@ -12,6 +12,8 @@ import (
 
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/assistant"
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
+	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/memrecall"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
@@ -257,43 +259,43 @@ func TestFirstTurnStandingHeadersRefreshAndCacheResilience(t *testing.T) {
 		{
 			name:      "trusted channel topic",
 			sessionID: "start-channel-1",
-			params:    assistant.StartParams{Text: "hello", Origin: assistant.OriginChannel, OriginRef: "feishu", MachineID: machine, Cwd: "/home/user/.persona/assistant", NewSessionID: "start-channel-1", Untitled: true},
+			params:    assistant.StartParams{Text: "hello", Origin: conversationhistory.OriginChannel, OriginRef: "feishu", MachineID: machine, Cwd: "/home/user/.persona/assistant", NewSessionID: "start-channel-1", Untitled: true},
 			wantRule:  true,
 		},
 		{
 			name:      "trusted supervisor task",
 			sessionID: "start-task-1",
-			params:    assistant.StartParams{Text: "hello", Origin: assistant.OriginTask, OriginRef: "todo_1", MachineID: machine, Cwd: "/home/user/.persona/assistant", NewSessionID: "start-task-1", Untitled: true},
+			params:    assistant.StartParams{Text: "hello", Origin: conversationhistory.OriginTask, OriginRef: "todo_1", MachineID: machine, Cwd: "/home/user/.persona/assistant", NewSessionID: "start-task-1", Untitled: true},
 			wantRule:  true,
 		},
 		{
 			name:      "blocked external visitor",
 			sessionID: "start-visitor-1",
-			params:    assistant.StartParams{Text: "hello", Origin: assistant.OriginChannel, Visitor: true, MachineID: machine, Cwd: "/home/user/.persona/assistant", NewSessionID: "start-visitor-1", Untitled: true},
+			params:    assistant.StartParams{Text: "hello", Origin: conversationhistory.OriginChannel, Visitor: true, MachineID: machine, Cwd: "/home/user/.persona/assistant", NewSessionID: "start-visitor-1", Untitled: true},
 			wantRule:  false,
 		},
 		{
 			name:      "blocked dm visitor",
 			sessionID: "start-dm-visitor-1",
-			params:    assistant.StartParams{Text: "hello", Origin: assistant.OriginChannel, DMVisitor: "visitor-root", MachineID: machine, Cwd: "/home/user/.persona/assistant", NewSessionID: "start-dm-visitor-1", Untitled: true},
+			params:    assistant.StartParams{Text: "hello", Origin: conversationhistory.OriginChannel, DMVisitor: "visitor-root", MachineID: machine, Cwd: "/home/user/.persona/assistant", NewSessionID: "start-dm-visitor-1", Untitled: true},
 			wantRule:  false,
 		},
 		{
 			name:      "blocked inbox twin",
 			sessionID: "start-inbox-1",
-			params:    assistant.StartParams{Text: "hello", Origin: assistant.OriginInbox, OriginRef: "item-1", MachineID: machine, Cwd: "/home/user/.persona/assistant", NewSessionID: "start-inbox-1", Untitled: true},
+			params:    assistant.StartParams{Text: "hello", Origin: conversationhistory.OriginInbox, OriginRef: "item-1", MachineID: machine, Cwd: "/home/user/.persona/assistant", NewSessionID: "start-inbox-1", Untitled: true},
 			wantRule:  false,
 		},
 		{
 			name:      "blocked lark agent",
 			sessionID: "start-lark-agent-1",
-			params:    assistant.StartParams{Text: "hello", Origin: assistant.OriginLarkAgent, OriginRef: "lark", MachineID: machine, Cwd: "/home/user/.persona/assistant", NewSessionID: "start-lark-agent-1", Untitled: true},
+			params:    assistant.StartParams{Text: "hello", Origin: conversationhistory.OriginLarkAgent, OriginRef: "lark", MachineID: machine, Cwd: "/home/user/.persona/assistant", NewSessionID: "start-lark-agent-1", Untitled: true},
 			wantRule:  false,
 		},
 		{
 			name:      "blocked extension opened",
 			sessionID: "start-ext-1",
-			params:    assistant.StartParams{Text: "hello", Origin: assistant.OriginUser, OpenedBy: "ext-plugin", MachineID: machine, Cwd: "/home/user/.persona/assistant", NewSessionID: "start-ext-1", Untitled: true},
+			params:    assistant.StartParams{Text: "hello", Origin: conversationhistory.OriginUser, OpenedBy: "ext-plugin", MachineID: machine, Cwd: "/home/user/.persona/assistant", NewSessionID: "start-ext-1", Untitled: true},
 			wantRule:  false,
 		},
 		{
@@ -505,5 +507,88 @@ func TestFirstTurnStandingHeadersRefreshAndCacheResilience(t *testing.T) {
 	}
 	if !strings.Contains(truncatedText, standingKeep.Text) {
 		t.Fatalf("standing memory was dropped when livesnapshot.Fit truncated base snapshot:\n%s", truncatedText)
+	}
+}
+
+type recallSourceExt struct{ *fakeMemoryExt }
+
+func (*recallSourceExt) MemorySceneConfigured() bool   { return true }
+func (*recallSourceExt) LocalPrimaryMemory() bool      { return true }
+func (*recallSourceExt) PrimaryMemoryConfigured() bool { return true }
+func (e *recallSourceExt) PrimaryMemorySceneReads(_ context.Context, _ extmgr.MemoryReadBounds, p wire.MemoryEntriesParams, _ bool) []extmgr.MemorySourceRead {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.queries = append(e.queries, p.Query)
+	return []extmgr.MemorySourceRead{{SceneMatched: true, Pages: []wire.MemoryEntriesResult{{Tagged: true}}}}
+}
+
+func TestContextRecallByMessageSource(t *testing.T) {
+	const machine, main, leader, query = "server", "start-main-1", "direction-1", "orchard irrigation schedule"
+	ctx := t.Context()
+	store := &firstTurnStore{MemStore: &platformtest.MemStore{}}
+	must(t, store.PutSetting(ctx, settings.ProfileKey, map[string]any{"machine_id": machine, "main": main, "leaders": []string{leader}}))
+	fleet := newFleetTestHub(false, assistant.Device{ID: machine, Home: "/home/user", Online: true, Reachable: true})
+	fleet.whole = map[string]bool{machine: true}
+	for _, id := range []string{main, leader} {
+		fleet.sessions[machine] = append(fleet.sessions[machine], proto.Session{MachineID: machine, SessionID: id, Assistant: true, Cwd: "/home/user/.persona/assistant"})
+	}
+	hub := &kbVisitorHub{trustSettingsTestHub: fleet.trustSettingsTestHub, during: map[string]func(){}}
+	var mu sync.Mutex
+	var logs []string
+	s := assistant.New(assistant.Options{
+		KB:  &knowledge.Options{Dir: t.TempDir()},
+		Hub: hub, Devices: firstTurnDevices{fleetTestDevices: &fleetTestDevices{hub: fleet}, hub: hub},
+		Store: func() assistant.Store { return store }, Modules: []modapi.Module{},
+		Logf: func(format string, args ...any) {
+			if line := fmt.Sprintf(format, args...); strings.Contains(line, "memory auto_inject") {
+				mu.Lock()
+				defer mu.Unlock()
+				logs = append(logs, line)
+			}
+		},
+	})
+	t.Cleanup(s.Close)
+	ext := &recallSourceExt{&fakeMemoryExt{gen: 1}}
+	s.SetExtensions(ext)
+	for _, session := range []string{main, leader} {
+		for _, tc := range []struct {
+			name, kind string
+			reads      int
+		}{
+			{"supervision", proto.SourceSupervision, 0},
+			{"notice", proto.SourceNotice, 0},
+			{"user", "", 1},
+			{"interjection", "", 1},
+			{"quoted owner", proto.SourceConversation, 1},
+			{"channel user", proto.SourceExtension, 1},
+		} {
+			t.Run(session+"/"+tc.name, func(t *testing.T) {
+				body := map[string]any{"session_id": session, "query": query}
+				if tc.kind != "" {
+					body["message_source_kind"] = tc.kind
+				}
+				raw, err := json.Marshal(body)
+				must(t, err)
+				_, handled, err := s.NodeAnswer(ctx, machine, assistantwire.MethodContext, raw)
+				if !handled || err != nil {
+					t.Fatalf("handled=%v err=%v", handled, err)
+				}
+				ext.mu.Lock()
+				queries := ext.queries
+				reads := len(queries)
+				ext.queries = nil
+				ext.mu.Unlock()
+				mu.Lock()
+				defer mu.Unlock()
+				t.Logf("reads=%d logs=%v", reads, logs)
+				if reads != tc.reads || reads == 1 && queries[0] != query {
+					t.Errorf("queries = %q, want %d reads of the original query", queries, tc.reads)
+				}
+				if len(logs) != 1 || strings.Contains(logs[0], "orchard") || strings.Contains(logs[0], "reason=system_message") != (tc.reads == 0) {
+					t.Errorf("unexpected recall trace: %v", logs)
+				}
+				logs = nil
+			})
+		}
 	}
 }

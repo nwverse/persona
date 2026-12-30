@@ -2,8 +2,13 @@ package ledger
 
 import (
 	"bytes"
+	"context"
+	"strings"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
+	"github.com/nwverse/persona/server/internal/assistant/inboxcontext"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
 // Round is what one collection starts and changes: the new items with the source each came from, the sources it read,
@@ -34,10 +39,11 @@ func (b *Book) BeginRound(scoped bool) *Round {
 // EndRound ends it: what the round did not let in stays the caller's.
 func (b *Book) EndRound() { b.batch = nil }
 
-// HoldRounds keeps a collection from being applied until ReleaseRounds.
-func (b *Book) HoldRounds() { b.running.Lock() }
-
-func (b *Book) ReleaseRounds() { b.running.Unlock() }
+// OneRound keeps any other collection from being applied until done is called.
+func (b *Book) OneRound() (done func()) {
+	b.running.Lock()
+	return b.running.Unlock
+}
 
 // TakeRound says whether round seq of the hub's run epoch is newer than the last one applied, and which that was. A
 // round without a number is always taken. The caller holds the rounds.
@@ -173,7 +179,7 @@ func (b *Book) SettleRound() {
 // roundHolds is holds for a write of the running round, whose new plugin items wait in its batch. Under b.mu.
 func (b *Book) roundHolds(w *Write) bool {
 	if r := b.batch; r != nil && r.items[w.it.ID] == w.it {
-		return b.MarkOf(w.it.ID) == w.gen && bytes.Equal(record.StateOf(w.it), w.applied)
+		return b.markOf(w.it.ID) == w.gen && bytes.Equal(record.StateOf(w.it), w.applied)
 	}
 	return b.Holds(w)
 }
@@ -245,4 +251,45 @@ func (b *Book) RoundWrites(changed []*record.InboxItem) (silent []*record.InboxI
 		silent = append(silent, it)
 	}
 	return silent, append(ws, b.RoundSaved(silent)...)
+}
+
+// AliasActivityMoves saves the connector cursor on an already handled activity
+// when the source confirms the exact same occurrence. Do not hold the item
+// lock across the read. A failed check leaves ordinary collection in charge.
+func (b *Book) AliasActivityMoves(ctx context.Context, source assistantwire.InboxSource, matches func(context.Context, string, string) bool) {
+	if b.batch.Scoped() {
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	for _, move := range source.Things {
+		if move.Kind != "ci_failed" || move.Read || move.Done != "" {
+			continue
+		}
+		thread := inboxcontext.ActivityThread(move.Kind, move.Thread, move.URL, move.Tags)
+		b.mu.Lock()
+		var prior *record.InboxItem
+		for _, it := range b.items {
+			if it.Source == source.ID && it.FromTrustedSource() == source.Trusted && it.Kind == move.Kind && it.Connector != nil && it.DoneAt != nil &&
+				strings.HasPrefix(it.Last, "pr-ci:") && it.ActivityThread() == thread && (prior == nil || NewerItem(it, prior)) {
+				prior = it
+			}
+		}
+		if prior == nil || prior.HoldsLast(move.Last) || !move.At.After(prior.UpdatedAt) {
+			b.mu.Unlock()
+			continue
+		}
+		id, url, last := prior.ID, prior.Connector.URL, prior.Last
+		b.mu.Unlock()
+		if !matches(ctx, url, last) {
+			continue
+		}
+		b.mu.Lock()
+		if b.items[id] == prior && prior.Last == last && prior.DoneAt != nil {
+			b.RoundWrite(prior)
+			prior.LastAlias = move.Last
+			b.batch.Silently(prior)
+		}
+		b.mu.Unlock()
+	}
 }

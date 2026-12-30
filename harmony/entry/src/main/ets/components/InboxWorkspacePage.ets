@@ -75,6 +75,8 @@ import {
 } from '../core/InboxBulkRetry';
 import { InboxHandoffDestinationPicker } from './InboxHandoffDestinationPicker';
 import type { InboxFolderMoveMode, InboxFolderTreeNode } from '../core/InboxFolders';
+import { groupInboxMessageParts, inboxInlineMarkStyle, inboxListIndentSteps } from '../core/InboxMessageParts';
+import type { InboxMessagePartGroup } from '../core/InboxMessageParts';
 import {
   INBOX_FOLDER_UNFILED,
   itemFolderBy,
@@ -275,8 +277,42 @@ export struct InboxMessageParts {
     return prefix + Wire.text(part, 'text');
   }
 
-  private partWeight(part: Record<string, Object>): FontWeight { return Wire.strings(part, 'marks').includes('bold') ? FontWeight.Bold : FontWeight.Normal; }
-  private partStyle(part: Record<string, Object>): FontStyle { return Wire.strings(part, 'marks').includes('italic') ? FontStyle.Italic : FontStyle.Normal; }
+  private partWeight(part: Record<string, Object>): FontWeight { return inboxInlineMarkStyle(part).bold ? FontWeight.Bold : FontWeight.Normal; }
+  private partStyle(part: Record<string, Object>): FontStyle { return inboxInlineMarkStyle(part).italic ? FontStyle.Italic : FontStyle.Normal; }
+  private partCode(part: Record<string, Object>): boolean { return inboxInlineMarkStyle(part).code; }
+  private partDecoration(part: Record<string, Object>, link: boolean): TextDecorationType {
+    const marks = inboxInlineMarkStyle(part);
+    if (marks.strike) return TextDecorationType.LineThrough;
+    if (link || marks.underline) return TextDecorationType.Underline;
+    return TextDecorationType.None;
+  }
+  private codeFontSize(): number {
+    return Math.round(Tokens.typeSize('bodyReading', nativeEnvironment.isCompactSlab) * Tokens.inlineCodeScale);
+  }
+
+  private inlineText(part: Record<string, Object>): string {
+    const kind = Wire.text(part, 'kind');
+    if (kind === 'emoji') return Wire.text(part, 'text', Wire.text(part, 'key'));
+    return Wire.text(part, 'text');
+  }
+
+  private isInlinePart(part: Record<string, Object>): boolean {
+    const kind = Wire.text(part, 'kind');
+    return kind === 'text' || kind === 'mention' || kind === 'link' || kind === 'emoji';
+  }
+
+  @Builder groupedBlock(group: InboxMessagePartGroup) {
+    Text() {
+      if (group.marker) Span(group.marker)
+      ForEach(group.parts, (part: Record<string, Object>) => this.part(part), (part: Record<string, Object>, index: number) =>
+        String(index) + ':' + Wire.text(part, 'kind') + ':' + Wire.text(part, 'block_id'))
+    }
+      .fontSize(Tokens.typeSize('bodyReading', nativeEnvironment.isCompactSlab))
+      .minFontScale(Tokens.typeMinScale('bodyReading')).maxFontScale(Tokens.typeMaxScale('bodyReading'))
+      .fontColor($r('sys.color.font_primary')).wordBreak(WordBreak.BREAK_WORD)
+      .copyOption(CopyOptions.LocalDevice).width('100%')
+      .padding({ left: inboxListIndentSteps(group.level) * Tokens.spaceM })
+  }
 
   @Builder part(part: Record<string, Object>) {
     if (Wire.text(part, 'kind') === 'divider') Divider().strokeWidth(Tokens.hairline).width('100%')
@@ -291,10 +327,13 @@ export struct InboxMessageParts {
         if (Wire.text(part, 'media')) Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('download')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('download', true)]) }.attributeModifier(ButtonStyles.iconPrimary).accessibilityText(tr('save')).bindTips(tr('save')).onClick(() => this.onSaveMedia(Wire.text(part, 'media'), Wire.text(part, 'name', Wire.text(part, 'kind')), Wire.text(part, 'mime')))
       }.width('100%').alignItems(VerticalAlign.Center)
     } else if ((Wire.text(part, 'kind') === 'link' || Wire.text(part, 'kind') === 'text') && Wire.text(part, 'url')) {
-      Text(this.line(part)).fontSize(Tokens.typeSize('bodyReading', nativeEnvironment.isCompactSlab))
-        .minFontScale(Tokens.typeMinScale('bodyReading')).maxFontScale(Tokens.typeMaxScale('bodyReading'))
-        .fontColor($r('sys.color.font_emphasize')).decoration({ type: TextDecorationType.Underline, color: $r('sys.color.font_emphasize') })
-        .fontWeight(this.partWeight(part)).fontStyle(this.partStyle(part)).width('100%').onClick(() => this.onLink(Wire.text(part, 'url')))
+      Span(this.inlineText(part))
+        .fontFamily(this.partCode(part) ? 'monospace' : undefined)
+        .fontSize(this.partCode(part) ? this.codeFontSize() : Tokens.typeSize('bodyReading', nativeEnvironment.isCompactSlab))
+        .fontColor($r('sys.color.font_emphasize'))
+        .decoration({ type: this.partDecoration(part, true), color: $r('sys.color.font_emphasize') })
+        .fontWeight(this.partWeight(part)).fontStyle(this.partStyle(part))
+        .onClick(() => this.onLink(Wire.text(part, 'url')))
     } else if (Wire.text(part, 'kind') === 'code') {
       Text(this.line(part)).fontFamily('monospace').fontSize(Tokens.typeSize('codeBlock', nativeEnvironment.isCompactSlab))
         .minFontScale(Tokens.typeMinScale('codeBlock')).maxFontScale(Tokens.typeMaxScale('codeBlock')).copyOption(CopyOptions.LocalDevice).width('100%')
@@ -309,6 +348,21 @@ export struct InboxMessageParts {
       Text(this.line(part)).fontSize(Tokens.typeSize('secondary', nativeEnvironment.isCompactSlab))
         .minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))
         .fontColor($r('sys.color.font_secondary')).width('100%').textAlign(TextAlign.Center)
+    } else if (this.isInlinePart(part)) {
+      if (this.partCode(part)) {
+        Span(this.inlineText(part)).fontFamily('monospace').fontSize(this.codeFontSize())
+          .fontColor(Colors.inlineCode)
+          .decoration({ type: this.partDecoration(part, false), color: Colors.inlineCode })
+          .fontWeight(this.partWeight(part)).fontStyle(this.partStyle(part))
+      } else if (Wire.text(part, 'kind') === 'mention') {
+        Span(this.inlineText(part)).fontColor($r('sys.color.font_emphasize'))
+          .decoration({ type: this.partDecoration(part, false), color: $r('sys.color.font_emphasize') })
+          .fontWeight(this.partWeight(part)).fontStyle(this.partStyle(part))
+      } else {
+        Span(this.inlineText(part))
+          .decoration({ type: this.partDecoration(part, false), color: $r('sys.color.font_primary') })
+          .fontWeight(this.partWeight(part)).fontStyle(this.partStyle(part))
+      }
     } else if (this.line(part)) {
       Text(this.line(part)).fontSize(Tokens.typeSize('bodyReading', nativeEnvironment.isCompactSlab))
         .minFontScale(Tokens.typeMinScale('bodyReading')).maxFontScale(Tokens.typeMaxScale('bodyReading'))
@@ -319,8 +373,17 @@ export struct InboxMessageParts {
 
   build() {
     Column({ space: Tokens.gap }) {
-      ForEach(this.parts, (part: Record<string, Object>) => this.part(part), (part: Record<string, Object>, index: number) =>
-        String(index) + ':' + Wire.text(part, 'kind') + ':' + Wire.text(part, 'block_id'))
+      ForEach(groupInboxMessageParts(this.parts), (group: InboxMessagePartGroup) => {
+        if (group.block) this.groupedBlock(group)
+        else if (this.isInlinePart(group.parts[0])) {
+          Text() { this.part(group.parts[0]) }
+            .fontSize(Tokens.typeSize('bodyReading', nativeEnvironment.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('bodyReading')).maxFontScale(Tokens.typeMaxScale('bodyReading'))
+            .fontColor($r('sys.color.font_primary')).wordBreak(WordBreak.BREAK_WORD)
+            .copyOption(CopyOptions.LocalDevice).width('100%')
+        } else this.part(group.parts[0])
+      }, (group: InboxMessagePartGroup, index: number) =>
+        String(index) + ':' + group.block + ':' + group.marker + ':' + Wire.text(group.parts[0], 'kind') + ':' + Wire.text(group.parts[0], 'block_id'))
     }.width('100%').alignItems(HorizontalAlign.Start)
   }
 }
@@ -877,7 +940,7 @@ export struct InboxWorkspacePage {
     return this.environment.isCompactSlab || Tokens.isCompactWidth(this.paneWidth);
   }
   private splitFilterToolbar(): boolean {
-    return this.environment.fontScale >= 1.25 && (this.phoneList || this.listCompact());
+    return this.phoneList || this.listCompact();
   }
   private hasInboxToolbarActions(): boolean {
     return this.inboxListPlacement.visibility.get('core/inbox.selection-actions') === 'pinned' ||
@@ -1332,9 +1395,17 @@ export struct InboxWorkspacePage {
         .id('inbox.menu.folder_settings')
       if (!this.toolbarActions) {
         MenuItem({content:tr('refresh')}).enabled(!this.workspace.loading).onClick(() => this.refreshList())
-        if (this.model.mailModuleAllowed()) MenuItem({content:tr('compose')}).enabled(this.workspace.canComposeMail()).onClick(() => this.openMailCompose())
       }
+      // The placement gate stays at the call site so the item keeps its original condition chain.
+      if (this.inboxListPlacement.visibility.get('core/inbox.compose') !== 'hidden') this.mailComposeMenuItem()
     }.width(Tokens.popupWidth)
+  }
+
+  @Builder
+  private mailComposeMenuItem() {
+    if (!this.toolbarActions) {
+      if (this.model.mailModuleAllowed()) MenuItem({content:tr('compose')}).enabled(this.workspace.canComposeMail()).onClick(() => this.openMailCompose())
+    }
   }
 
   private visibleInboxRows(): ResourceRow[] {
@@ -2115,10 +2186,10 @@ export struct InboxWorkspacePage {
   @Builder choiceBar() {
     Stack({ alignContent: Alignment.Center }) {
       Scroll(this.choiceScroller) {
-        Row({space:4}) {
+        Row({space:2}) {
           ForEach(this.choices,(choice:InboxQuickFilter) => {
             Button({type:ButtonType.Capsule}) {
-              Row({space:5}) {
+              Row({space:this.environment.fontScale >= 1.3 ? 3 : 4}) {
                 Text(tr(inboxTierLabel(choice.key))).fontSize(Tokens.typeSize('secondary', this.listCompact())).maxFontScale(Tokens.navigationTextMaxScale).minFontScale(Tokens.typeMinScale('secondary')).maxLines(1)
                   .fontWeight(!Colors.systemControls && this.workspace.statusFilter === choice.key ? 600 : FontWeight.Medium)
                   .fontColor(this.workspace.statusFilter === choice.key ? Colors.selectedFilterInk : Colors.ink).id('inbox.choice.label.' + choice.key)
@@ -2126,13 +2197,13 @@ export struct InboxWorkspacePage {
                   .fontSize(Tokens.typeSize('label', this.listCompact())).minFontScale(Tokens.typeMinScale('label'))
                   .maxFontScale(Tokens.navigationTextMaxScale).fontFeature(Tokens.tabularNumerals).maxLines(1).fontWeight(600)
                   .fontColor(this.countInk(choice.key))
-                  .textAlign(TextAlign.Center).padding({left:6,right:6})
-                  .constraintSize({minWidth:PhoneStyle.formSize(20.3,23,this.environment.fontScale),minHeight:PhoneStyle.formSize(17.7,25.7,this.environment.fontScale)})
+                  .textAlign(TextAlign.Center).padding(this.environment.fontScale >= 1.3 ? {left:5,right:5} : {left:6,right:6})
+                  .constraintSize({minWidth:this.environment.fontScale >= 1.3 ? PhoneStyle.formSize(18,20,this.environment.fontScale) : PhoneStyle.formSize(20.3,23,this.environment.fontScale),minHeight:PhoneStyle.formSize(17.7,25.7,this.environment.fontScale)})
                   .backgroundColor(this.countFill(choice.key)).borderRadius(Tokens.radiusCapsule)
-              }.padding({left:8,right:8}).constraintSize({minHeight:PhoneStyle.formSize(26.3,33.7,this.environment.fontScale)}).borderRadius(Tokens.radiusCapsule)
+              }.padding({left:6,right:6}).constraintSize({minHeight:PhoneStyle.formSize(26.3,33.7,this.environment.fontScale)}).borderRadius(Tokens.radiusCapsule)
                 .backgroundColor(this.workspace.statusFilter === choice.key ? Colors.selectedFilterFill : Color.Transparent)
                 .animation(Motion.state(this.environment.reduceMotion))
-            }.height(PhoneStyle.sidebarMetric(44,this.environment.fontScale))
+            }.height(Math.max(44, PhoneStyle.sidebarMetric(44, this.environment.fontScale)))
               .constraintSize({minWidth:44}).padding(0).backgroundColor(Color.Transparent)
               .accessibilityText([tr(inboxTierLabel(choice.key)),choice.count ? String(choice.count) : ''].filter((v:string) => !!v).join(' · '))
               .accessibilitySelected(this.workspace.statusFilter === choice.key).onClick(() => this.pickChoice(choice.key)).id('inbox.choice.'+choice.key)
@@ -2153,7 +2224,7 @@ export struct InboxWorkspacePage {
         .onDidScroll(() => { this.syncChoiceScroll(); })
         .onScrollStop(() => { this.syncChoiceScroll(); })
       this.choiceEdgeOverlay()
-    }.layoutWeight(1).height(PhoneStyle.sidebarMetric(44, this.environment.fontScale))
+    }.layoutWeight(1).height(Math.max(44, PhoneStyle.sidebarMetric(44, this.environment.fontScale)))
   }
   private chipTouchRegion(): Rectangle {
     const height = PhoneStyle.sidebarMetric(44, this.environment.fontScale);
@@ -2425,7 +2496,8 @@ export struct InboxWorkspacePage {
         Flex({
           direction: FlexDirection.Row,
           wrap: this.splitFilterToolbar() ? FlexWrap.Wrap : FlexWrap.NoWrap,
-          alignItems: ItemAlign.Center
+          alignItems: ItemAlign.Center,
+          alignContent: FlexAlign.Center
         }) {
           if (this.inboxListControlShown('core/inbox.filters')) {
             if (this.splitFilterToolbar()) {
@@ -2439,7 +2511,7 @@ export struct InboxWorkspacePage {
               this.choiceBar()
             }
           } else if (!this.splitFilterToolbar()) {
-            Blank().layoutWeight(1)
+            Blank().flexGrow(1)
           }
           if (this.inboxListControlShown('core/inbox.filters')) {
             if (this.splitFilterToolbar()) {
@@ -3566,8 +3638,8 @@ export struct InboxWorkspacePage {
       SmoothstepScrim({
         edge: 'bottom',
         color: Colors.grouped,
-        scrimHeight: 14,
-        solidFraction: 0,
+        scrimHeight: 24,
+        solidFraction: 0.2,
         identity: 'inbox.bottom.scrim'
       })
     }

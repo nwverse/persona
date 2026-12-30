@@ -859,10 +859,9 @@ func switchTool(ft *fleetTest, args map[string]any) (string, error) {
 
 // cardAwaited: card id's waiter is done announcing it (its route, the relay and lists that publishes) and waits on it.
 func cardAwaited(s *Service, id string) bool {
-	s.fleet.mu.Lock()
-	defer s.fleet.mu.Unlock()
-	p := s.fleet.interactions[id] // await makes resolved once the announcement is done (awaitOnce)
-	return p != nil && p.resolved != nil
+	return s.fleet.cards.Has(id) && !slices.ContainsFunc(goroutineStacks(), func(st string) bool { // registered, not waiting yet
+		return strings.Contains(st, ".waitRegisteredInteraction(") && !strings.Contains(st, ").await(")
+	})
 }
 
 func waitAgentTabNaming(t *testing.T, s *Service) {
@@ -1217,7 +1216,7 @@ func retryDecisionFixture(t *testing.T, st *workMemStore) (*Service, *fakeHub) {
 	f.sessions["box"] = nil
 	f.hello.Agents.Triage.MaxRetries = 1
 	s := newServiceOn(t, f, st)
-	if err := s.putTriageSwitches(context.Background(), TriageSwitches{Enabled: true, Decide: true, Wake: true, AutoContinue: true}); err != nil {
+	if err := s.putTriageSwitches(context.Background(), TriageSwitches{Enabled: true, Decide: true, Wake: true, AutoContinue: true, TransientRetry: new(true)}); err != nil {
 		t.Fatal(err)
 	}
 	failed := apiErrorTurn("s1", recoveryFirstError)
@@ -1264,7 +1263,7 @@ func workService(t *testing.T) (*Service, *fakeHub) {
 	f := newFakeHub()
 	f.sessions["box"] = nil
 	s := newTestService(t, f)
-	s.work.switches = &TriageSwitches{Enabled: true, AutoContinue: true, Wake: true, Decide: true}
+	s.work.switches = &TriageSwitches{Enabled: true, AutoContinue: true, Wake: true, Decide: true, TransientRetry: new(true)}
 	return s, f
 }
 
@@ -1279,7 +1278,7 @@ func stopped(id, last string) proto.Session {
 // apiErrorTurn is stopped with the model API error its turn ended in (the hub's turn_error).
 func apiErrorTurn(id, errText string) proto.Session {
 	c := stopped(id, errText)
-	c.TurnError = errText
+	c.StartedByPersona, c.TurnError = true, errText
 	return c
 }
 

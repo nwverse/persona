@@ -6,6 +6,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/assistant/meetingbook"
 	"github.com/nwverse/persona/server/internal/extension/host"
 	"github.com/nwverse/persona/server/internal/recordinghost"
 )
@@ -14,7 +15,7 @@ import (
 // run that starts after applyRuntime read the old process generation but
 // before it revoked credentials. Every other call goes to the real service.
 type raceRuntime struct {
-	*recordinghost.Service
+	anyPackageRuns
 
 	mu     sync.Mutex
 	armed  bool
@@ -59,11 +60,11 @@ func TestDisableRevokesCredentialMintedAfterGenerationRead(t *testing.T) {
 	res := &c2cResolver{}
 	svc := recordinghost.New(id, h.cfg.dir,
 		recordinghost.WithRelay(h),
-		recordinghost.WithInstances(testRuntimeInstances{h: h}),
+		recordinghost.WithInstances(h), recordinghost.WithWriter(meetingbook.NewRecordingRuntime(true, true, nil)),
 		recordinghost.WithProvider(func() recordinghost.HostPorts {
 			return c2cHostPorts{target: res.resolve}
 		}))
-	rt := &raceRuntime{Service: svc}
+	rt := &raceRuntime{anyPackageRuns: anyPackageRuns{svc}}
 	h.opts.Runtime = rt
 	if admission := svc.Start(); admission != nil {
 		h.opts.AudioStreamAdmission = admission
@@ -81,7 +82,7 @@ func TestDisableRevokesCredentialMintedAfterGenerationRead(t *testing.T) {
 	if err := hp.proc.Wait(ctx); err != nil {
 		t.Fatalf("RPC extension not ready: %v", err)
 	}
-	gen := h.InstanceGeneration(id)
+	gen := h.Instance(id).Program().Generation()
 	t.Logf("precondition generation=%d", gen)
 	if gen == 0 {
 		t.Fatal("RPC extension never got a process generation")

@@ -76,7 +76,7 @@ func (r MergeResult) UndoID() string { return r.undoID }
 // distinction). The save lock is taken before any member changes and released by the save.
 func (b *Book) MergeBatch(ctx context.Context, targets []MergeTarget, visCfg *assistantwire.InboxVisibilityConfig, allowed map[string]bool, extVis bool, now time.Time) (MergeResult, error) {
 	out := MergeResult{members: []string{}, skipped: []MergeSkip{}}
-	b.HoldSaves()
+	b.holdSaves()
 	b.mu.Lock()
 	var items []*record.InboxItem
 	seen := map[string]bool{}
@@ -90,7 +90,7 @@ func (b *Book) MergeBatch(ctx context.Context, targets []MergeTarget, visCfg *as
 		switch {
 		case !ok:
 			out.skipped = append(out.skipped, MergeSkip{id: id, reason: SkipMissing})
-		case extVis && !b.VisibilityWithMembersAllowedLocked(it, visCfg, allowed):
+		case extVis && !b.visibilityWithMembersAllowedLocked(it, visCfg, allowed):
 			out.skipped = append(out.skipped, MergeSkip{id: id, reason: SkipMissing})
 		case !extVis && b.VisibilityWithMembersExcludedLocked(it, visCfg):
 			out.skipped = append(out.skipped, MergeSkip{id: id, reason: SkipChanged})
@@ -104,12 +104,12 @@ func (b *Book) MergeBatch(ctx context.Context, targets []MergeTarget, visCfg *as
 	}
 	if len(items) < 2 {
 		b.mu.Unlock()
-		b.ReleaseSaves()
+		b.releaseSaves()
 		return out, ErrMergeNone
 	}
 	sv, took, changed, before, applied, gens := b.stageMergeLocked(items, now)
 	b.mu.Unlock()
-	failed := b.SaveMerged(ctx, changed, before, func(failed map[string]bool) {
+	failed := b.saveMerged(ctx, changed, before, func(failed map[string]bool) {
 		if len(failed) != 0 {
 			b.rollbackMergeLocked(changed, before, applied, gens)
 		}

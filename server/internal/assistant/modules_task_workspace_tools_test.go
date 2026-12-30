@@ -10,7 +10,9 @@ import (
 	"testing"
 	"time"
 
+	directionowner "github.com/nwverse/persona/server/internal/assistant/conversation/direction"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
+	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -211,7 +213,7 @@ func TestTaskWorkspaceConfigToolWritesAwaitTheOwnerPostgres(t *testing.T) {
 	}
 	st := repositorystore.New(todoTestDB(t))
 	enableTaskWorkspaceConfig(t, st)
-	mustDo(t, st.PutSetting(t.Context(), directionsKey, map[string]*direction{"dir_release": {Name: "Release", At: time.Now()}}))
+	mustDo(t, st.PutSetting(t.Context(), settings.DirectionsKey, map[string]*directionowner.Direction{"dir_release": {Name: "Release", At: time.Now()}}))
 	e := taskWorkspaceEnv(t, st)
 	setSettings(t, e.s, func(v *Settings) {
 		v.Main = "c1"
@@ -256,15 +258,15 @@ func TestTaskWorkspaceConfigToolWritesAwaitTheOwnerPostgres(t *testing.T) {
 	const profileEdit = `{"edit":{"workspace_rules":{"branch_template":"review/{task-id}"},"task_workspace_preference":"prefer-new"}}`
 	for _, allowed := range []bool{false, true} {
 		out := approve("workspace_profiles", profileEdit, allowed, func() {
-			if cfg := e.s.settings(ctx); cfg.WorkspaceRules.BranchTemplate != "" || workspacePreferenceOf(cfg) != preferExisting {
-				t.Fatalf("profile changed before approval: %+v", cfg.WorkspaceRules)
+			if cfg := e.s.settings(ctx); cfg.Workspaces.Rules().BranchTemplate != "" || workspacePreferenceOf(cfg) != preferExisting {
+				t.Fatalf("profile changed before approval: %+v", cfg.Workspaces.Rules())
 			}
 		})
 		want := ""
 		if allowed {
 			want = "review/{task-id}"
 		}
-		if got := e.s.settings(ctx).WorkspaceRules.BranchTemplate; out.IsError || got != want {
+		if got := e.s.settings(ctx).Workspaces.Rules().BranchTemplate; out.IsError || got != want {
 			t.Fatalf("profile after allow=%v: got %q, want %q (%+v)", allowed, got, want, out)
 		}
 	}
@@ -275,7 +277,7 @@ func TestTaskWorkspaceConfigToolWritesAwaitTheOwnerPostgres(t *testing.T) {
 		t.Fatalf("a side conversation could propose direction notes: %+v", other)
 	}
 	out = approve("workspace_directions", notes, true, func() {
-		if got := e.s.directionOf("dir_release"); got == nil || got.Notes != "" {
+		if got := e.s.directions().Of("dir_release"); got == nil || got.Notes != "" {
 			t.Fatalf("direction notes changed before approval: %+v", got)
 		}
 	})

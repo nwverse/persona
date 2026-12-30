@@ -48,10 +48,9 @@ func (n *Node) inputOrchDeps() agy.InputOrchDeps {
 		AgentName:        agyAgent,
 		NotDeliveredCode: notDelivered,
 		AgentRows: func() []agy.InputOrchAgent {
-			n.mu.Lock()
-			defer n.mu.Unlock()
-			rows := make([]agy.InputOrchAgent, 0, n.panes.AgentCount())
-			for id, a := range n.panes.Agents() {
+			v := n.panes.View()
+			rows := make([]agy.InputOrchAgent, 0, v.AgentCount())
+			for id, a := range v.Agents() {
 				rows = append(rows, agy.InputOrchAgent{
 					ID: id, Agent: a.Agent, Pane: a.PaneID, Cwd: a.Cwd, Status: a.AgentStatus,
 				})
@@ -87,7 +86,7 @@ func (n *Node) inputOrchDeps() agy.InputOrchDeps {
 			}
 			return agy.BackgroundTasks{}
 		},
-		PaneTitle:        n.agyPaneTitle,
+		PaneTitle:        func(s *proto.Session, conversation string) { n.agyPaneTitleIn(s, conversation, nil) },
 		CompanionDriving: n.agyCompanionDriving,
 		Dismiss:          n.cx.dismiss,
 		Logf:             n.logf,

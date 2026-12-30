@@ -229,20 +229,11 @@ func (n *Node) needsModeRestart(id, mode string) bool {
 	if mode != proto.ModeBypass {
 		return false
 	}
-	canBypass, _ := n.canBypassKnown(nil, id)
+	canBypass, _ := n.canBypassKnownIn(nil, id, nil)
 	return !canBypass
 }
 
-// canBypassKnown reports whether session id's running claude process was started with a bypass flag (so shift+tab can
-// reach Allow All), and whether Persona identified that live process at all. When hooks have not yet reported the
-// process (for example after a node restart or before the first hook), liveClaudeProcess checks sessions/<pid>.json,
-// the process scan and, when ctx is non-nil, the terminal pane's foreground processes, caching the result on n.hooks
-// so /proc/<pid>/cmdline is read once per process.
-func (n *Node) canBypassKnown(ctx context.Context, id string) (canBypass, known bool) {
-	return n.canBypassKnownIn(ctx, id, nil)
-}
-
-func (n *Node) canBypassKnownIn(ctx context.Context, id string, pass *codexListPass) (canBypass, known bool) {
+func (n *Node) canBypassKnownIn(ctx context.Context, id string, pass *claudeRound) (canBypass, known bool) {
 	if n.hooks.CanBypass(id) {
 		return true, true
 	}
@@ -325,13 +316,7 @@ func (n *Node) reportModeRestart(id, mode, outcome, reason string) {
 // words for the log, and as a ModeRestartReason… code. It is the sink type the moved try body matches on.
 type restartGoneError = claude.RestartGoneError
 
-// agentProcess is the claude process session id runs in: as its hooks last reported it, else as the sessions/<pid>.json
-// of a running claude with that session open says, else the process scan's record or cached pane pid; 0 when none can tell.
-func (n *Node) agentProcess(id string) (pid int, start string) {
-	return n.agentProcessIn(id, nil)
-}
-
-func (n *Node) agentProcessIn(id string, pass *codexListPass) (pid int, start string) {
+func (n *Node) agentProcessIn(id string, pass *claudeRound) (pid int, start string) {
 	if pid, start := n.hooks.Process(id); pid > 0 && processAlive(pid, start) {
 		return pid, start
 	}
@@ -342,7 +327,7 @@ func (n *Node) agentProcessIn(id string, pass *codexListPass) (pid int, start st
 		return r.PID, r.Start
 	}
 	n.mu.Lock()
-	a, ok := n.panes.AgentOK(id)
+	a, ok := n.panes.View().AgentOK(id)
 	var cached int
 	if ok && a.PaneID != "" {
 		cached = n.panePIDs[a.PaneID].pid
@@ -354,7 +339,7 @@ func (n *Node) agentProcessIn(id string, pass *codexListPass) (pid int, start st
 	return 0, ""
 }
 
-// liveClaudeProcess is agentProcess, falling back to the terminal host's live foreground processes,
+// liveClaudeProcess is agentProcessIn, falling back to the terminal host's live foreground processes,
 // Linux PID-namespace translation (NSpid), pane metadata/descendants, and machine-wide session-ID scan
 // (--session-id / --resume / open transcript fd) when hooks and session files do not identify the running
 // claude process yet.
@@ -391,28 +376,29 @@ func (n *Node) paneForegroundProcesses(ctx context.Context, pane string) ([]herd
 }
 
 // paneFromMetadata looks up a pane belonging to session id across cached terminal layouts, pane bindings,
-// and persisted state when n.panes.AgentOK(id) has not mapped it yet.
+// and persisted state when the live rows has not mapped it yet.
 func (n *Node) paneFromMetadata(id string) string {
 	if !validID(id) {
 		return ""
 	}
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	for _, layout := range n.hostBook.Layouts() {
+	v := n.panes.View()
+	for _, layout := range v.Layouts() {
 		for p := range layout.Panes() {
-			if p.PaneID != "" && (p.SessionID() == id || p.Tokens[personaTabToken] == id || n.panes.Session(p.PaneID) == id) {
+			if p.PaneID != "" && (p.SessionID() == id || p.Tokens[personaTabToken] == id || v.Session(p.PaneID) == id) {
 				return p.PaneID
 			}
 		}
 	}
-	for pane, sid := range n.panes.All() {
+	for pane, sid := range v.All() {
 		if sid == id && pane != "" {
 			return pane
 		}
 	}
 	if n.state != nil {
 		if st, ok := n.state.get(id); ok && st.Pane != "" {
-			for _, layout := range n.hostBook.Layouts() {
+			for _, layout := range v.Layouts() {
 				for p := range layout.Panes() {
 					if p.PaneID == st.Pane {
 						return st.Pane
@@ -564,7 +550,7 @@ func (n *Node) runModeRestart(ctx context.Context, id, mode string) error {
 		return claude.NewRestartGoneError(why, code) // the claude it was picked for is gone: a later one is never restarted by it (#10296)
 	}
 	if guest, _, _, _, _ := n.guestSessionInfo(id, ""); guest || n.isDispatchReadonly(id) {
-		return errGuestAgent
+		return modelpool.RestartRefusal(guest, errGuestAgent)
 	}
 	if why := n.switchBusy(ctx, id); why != "" || n.terminalAwaitingInput(id) {
 		return errRestartLater
@@ -627,7 +613,7 @@ type modePort struct{ n *Node }
 
 func (n *Node) modeReflowPort() claude.ModeReflowPort { return modePort{n: n} }
 
-func (p modePort) AgentProcess(id string) (int, string) { return p.n.agentProcess(id) }
+func (p modePort) AgentProcess(id string) (int, string) { return p.n.agentProcessIn(id, nil) }
 
 func (p modePort) Agent(id string) (host.Agent, bool) { return p.n.agent(id) }
 

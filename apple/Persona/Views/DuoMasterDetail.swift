@@ -1,4 +1,3 @@
-#if os(iOS)
 import SwiftUI
 
 extension EnvironmentValues {
@@ -17,6 +16,67 @@ extension EnvironmentValues {
     /// `NavigationSplitView` sidebar column whose local `horizontalSizeClass` reads `.compact`.
     @Entry var duoRegularWindow = false
 }
+
+/// Selection highlight treatment for active rows inside a `DuoMasterDetail` master column.
+enum DuoSplitRowHighlight: Equatable, Sendable {
+    /// Applies `.listRowBackground(DuoSplitRowStyle.selectionTint)` inside a grouped `List`.
+    case listRow
+    /// Applies a rounded-control `DuoSplitRowStyle.selectionTint` backdrop behind row content.
+    case roundedBackground
+}
+
+/// Canonical styling and haptic selection helpers for `DuoMasterDetail` master-column rows.
+enum DuoSplitRowStyle {
+    /// Unified selection tint (`Theme.accentTint`) shared across all split master-column rows.
+    static var selectionTint: Color { Theme.accentTint }
+
+    /// Triggers standard split-row haptic feedback before applying selection.
+    static func select(_ action: () -> Void) {
+        Haptics.tap()
+        action()
+    }
+}
+
+extension View {
+    /// Highlights an active master-column row using `DuoSplitRowStyle.selectionTint` (`Theme.accentTint`).
+    @ViewBuilder func duoSplitRowSelected(_ isSelected: Bool, style: DuoSplitRowHighlight = .listRow) -> some View {
+        switch style {
+        case .listRow:
+            self.listRowBackground(isSelected ? DuoSplitRowStyle.selectionTint : nil)
+        case .roundedBackground:
+            self.background(
+                isSelected ? DuoSplitRowStyle.selectionTint : Color.clear,
+                in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous)
+            )
+        }
+    }
+}
+
+/// Bridges a master-column row between side-by-side `DuoMasterDetail` split mode (`inDuoSplitMaster == true`,
+/// applying `.buttonStyle(.plain)` and unified `Theme.accentTint` selection highlight) and compact navigation.
+///
+/// Callers supply the split trigger (`split`) and compact link (`compact`) so each page retains its governed
+/// navigation surface while sharing the split environment read, selection highlight, and haptic selection contract.
+struct DuoSplitRowLink<Split: View, Compact: View>: View {
+    @Environment(\.inDuoSplitMaster) private var inSplit
+    var isSelected: Bool
+    var highlight: DuoSplitRowHighlight = .listRow
+    var splitEnabled: Bool = true
+    @ViewBuilder var split: () -> Split
+    @ViewBuilder var compact: () -> Compact
+
+    var body: some View {
+        if inSplit && splitEnabled {
+            split()
+                .buttonStyle(.plain)
+                .duoSplitRowSelected(isSelected, style: highlight)
+        } else {
+            compact()
+        }
+    }
+}
+
+#if os(iOS)
 
 /// Reusable adaptive two-column master-detail container for iPhone Duo (and iPad) wide screens, modeled on
 /// `KnowledgeMapView` (`GeometryReader` width threshold instead of nested `NavigationSplitView`).
@@ -141,66 +201,7 @@ struct DuoMasterDetail<Selection: Hashable, Master: View, Detail: View, Placehol
     }
 }
 
-// MARK: - Duo Native Floating Glass & TopFog Chrome (docs/design/DESIGN_SYSTEM.md 3.12)
-
-/// Surface-matched `TopFog` extending under the top safe area strictly within its owning column.
-/// When `solid` is `nil`, the solid backdrop dynamically covers the full height of the header it backs
-/// (e.g., capsule + `SiblingTabs` + optional `GoalBar`/workflow rows) and fades cleanly below its bottom edge.
-/// When `opaqueSolid` is `true`, the solid region uses 100% opaque `surfaceColor` so scrolling dark/light text
-/// never bleeds through behind header controls or sibling tabs.
-struct DuoColumnTopFog: View {
-    var surfaceColor: Color = Theme.pageBackground
-    var solid: CGFloat? = nil
-    var fade: CGFloat = Theme.Space.xl
-    var opaqueSolid: Bool = false
-
-    nonisolated struct Metrics: Equatable, Sendable {
-        let solidHeight: CGFloat
-        let totalHeight: CGFloat
-        let solidStop: CGFloat
-        let fadeStop: CGFloat
-    }
-
-    nonisolated static func metrics(
-        safeTop: CGFloat,
-        viewHeight: CGFloat,
-        explicitSolid: CGFloat?,
-        fade: CGFloat
-    ) -> Metrics {
-        let clampedTop = max(safeTop, 0)
-        let bodySolid = max(explicitSolid ?? viewHeight, 0)
-        let clampedFade = max(fade, 0)
-        let solidHeight = clampedTop + bodySolid
-        let totalHeight = max(solidHeight + clampedFade, 1)
-        return Metrics(
-            solidHeight: solidHeight,
-            totalHeight: totalHeight,
-            solidStop: solidHeight / totalHeight,
-            fadeStop: clampedFade / totalHeight
-        )
-    }
-
-    var body: some View {
-        GeometryReader { g in
-            let inset = g.safeAreaInsets
-            let m = Self.metrics(safeTop: inset.top, viewHeight: g.size.height, explicitSolid: solid, fade: fade)
-            ZStack {
-                if !opaqueSolid {
-                    Rectangle().fill(.regularMaterial)
-                        .mask(LinearGradient(stops: EasedFade.stops(.black, from: m.solidStop, over: m.fadeStop / 2),
-                                             startPoint: .top, endPoint: .bottom))
-                }
-                surfaceColor.opacity(opaqueSolid ? 1 : 0.82)
-                    .mask(LinearGradient(stops: EasedFade.stops(.black, from: m.solidStop, over: m.fadeStop),
-                                         startPoint: .top, endPoint: .bottom))
-            }
-            .frame(width: g.size.width, height: m.totalHeight)
-            .offset(y: -inset.top)
-        }
-        .allowsHitTesting(false)
-        .accessibilityHidden(true)
-    }
-}
+// MARK: - Duo Native Floating Glass Chrome (docs/design/DESIGN_SYSTEM.md 3.12)
 
 /// Compact native Liquid Glass circular icon button (38 pt drawn inside a 44 pt HIG tap target) for column headers
 /// and floating split detail actions. Reuses `DuoGlassCircleLabel` so BeautifulUI and Liquid Glass share
@@ -288,27 +289,14 @@ struct DuoColumnSearchField: View {
 
     var body: some View {
         HStack(spacing: Theme.Space.s) {
-            HStack(spacing: Theme.Space.s) {
-                ThemedIcon(Theme.Icon.search)
-                    .font(Theme.Font.secondaryMedium)
-                    .foregroundStyle(.secondary)
-                TextField(prompt, text: $text)
-                    .font(Theme.Font.secondary)
-                    .focused($focused)
-                    .submitLabel(.search)
-                    .autocorrectionDisabled()
-                if !text.isEmpty {
-                    Button(action: cancel) {
-                        ThemedIcon(Theme.Icon.clear)
-                            .foregroundStyle(.tertiary)
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Clear Search")
-                }
-            }
-            .padding(.horizontal, Theme.Space.m)
-            .scaledFrame(height: Theme.Size.wellL)
-            .background(Theme.Fill.chip, in: .capsule)
+            SearchCapsuleField(
+                prompt: prompt,
+                text: $text,
+                focused: $focused,
+                surface: .chip(height: Theme.Size.wellL),
+                font: Theme.Font.secondary,
+                iconFont: Theme.Font.secondaryMedium
+            )
             if let onClose {
                 Button(String(localized: "Cancel"), role: .cancel) {
                     text = ""
@@ -325,10 +313,6 @@ struct DuoColumnSearchField: View {
             if text.isEmpty { focused = true }
         }
         .accessibilityIdentifier("duo-column-search-field")
-    }
-
-    private func cancel() {
-        text = ""
     }
 }
 
@@ -435,6 +419,23 @@ struct DuoSplitSearchHandle {
     var tint: Color? { isActive ? Theme.accent : nil }
 }
 
+/// Column-scoped non-searchable master container for Duo split pages without inline column search (e.g. `DirectionPage`).
+/// Owns `DuoSplitMasterHeader` and the column surface backdrop.
+struct DuoMasterColumn<Leading: View, Trailing: View, Content: View>: View {
+    var surfaceColor: Color = Theme.groupedPage
+    @ViewBuilder var leading: () -> Leading
+    @ViewBuilder var trailing: () -> Trailing
+    @ViewBuilder var content: () -> Content
+
+    var body: some View {
+        VStack(spacing: Theme.Space.flush) {
+            DuoSplitMasterHeader(surfaceColor: surfaceColor, leading: leading, trailing: trailing)
+            content()
+        }
+        .background { surfaceColor.ignoresSafeArea() }
+    }
+}
+
 /// Column-scoped searchable master container shared by `CoreTasksListView`, `PersonalTodosView`, `KnowledgeView`,
 /// and `InboxView`. Owns the split header, animated search toggle state machine, inline `DuoColumnSearchField`,
 /// and surface backdrop.
@@ -458,10 +459,9 @@ struct DuoSearchableMasterColumn<Leading: View, Trailing: View, Content: View>: 
     }
 
     var body: some View {
-        VStack(spacing: Theme.Space.flush) {
-            DuoSplitMasterHeader(surfaceColor: surfaceColor, leading: leading) {
-                trailing(searchHandle)
-            }
+        DuoMasterColumn(surfaceColor: surfaceColor, leading: leading, trailing: {
+            trailing(searchHandle)
+        }) {
             if DuoSplitChromeLogic.showsSearchField(showsSearch: showsSearch, isOpen: searchOpen, query: query) {
                 DuoColumnSearchField(prompt: searchPrompt, text: $query) {
                     withAnimation(Theme.Motion.state) { searchOpen = false }
@@ -469,11 +469,10 @@ struct DuoSearchableMasterColumn<Leading: View, Trailing: View, Content: View>: 
             }
             content()
         }
-        .background { surfaceColor.ignoresSafeArea() }
     }
 }
 
-/// Standard single-line title heading for `DuoSplitMasterHeader` and `DuoSearchableMasterColumn`.
+/// Standard single-line title heading for `DuoSplitMasterHeader`, `DuoMasterColumn`, and `DuoSearchableMasterColumn`.
 struct DuoSplitMasterTitle: View {
     let text: String
 
@@ -483,6 +482,20 @@ struct DuoSplitMasterTitle: View {
             .foregroundStyle(Color.primary)
             .lineLimit(1)
             .truncationMode(.tail)
+    }
+}
+
+extension DuoMasterColumn where Leading == DuoSplitMasterTitle {
+    init(
+        title: String,
+        surfaceColor: Color = Theme.groupedPage,
+        @ViewBuilder trailing: @escaping () -> Trailing,
+        @ViewBuilder content: @escaping () -> Content
+    ) {
+        self.surfaceColor = surfaceColor
+        self.leading = { DuoSplitMasterTitle(text: title) }
+        self.trailing = trailing
+        self.content = content
     }
 }
 

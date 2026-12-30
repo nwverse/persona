@@ -17,10 +17,13 @@
 /apple/modules-core-only.yml @chyroc @szupzj18
 /apple/modules.yml @chyroc @szupzj18
 /apple/Packages/PersonaAgentSwitch/ @chyroc @szupzj18
+/apple/Packages/PersonaAppCore/ @chyroc @szupzj18
+/apple/Packages/PersonaClientInfo/ @chyroc @szupzj18
 /apple/Packages/PersonaCore/ @chyroc @szupzj18
 /apple/Packages/PersonaKit/ @chyroc @szupzj18
 /apple/Packages/PersonaModuleAPI/ @chyroc @szupzj18
 /apple/Packages/PersonaNavigationSchedules/ @chyroc @szupzj18
+/apple/Packages/PersonaSettings/ @chyroc @szupzj18
 /apple/Packages/PersonaTerminalVT/ @chyroc @szupzj18
 /apple/Packages/PersonaWire/ @chyroc @szupzj18
 /apple/Packages/TasksKernel/Sources/TasksKernel/ @chyroc @szupzj18
@@ -88,18 +91,19 @@
 /server/extensions/weekly-review/
 /server/internal/lark/
 /server/internal/protectedapps/
+/server/internal/recordinghost/
 /server/internal/knowledgeuihost/historyadapt/
 /server/internal/modules/captures/
 /server/internal/modules/computer-use/
 /server/internal/modules/engines-extra/
 /server/internal/modules/execution-pools/
 /server/internal/modules/lark/
-/server/internal/modules/office/
 /server/internal/modules/personal-todos/
 /server/internal/modules/phone-extra/
 /server/internal/modules/screen-share/
 /server/internal/modules/task-workspace/
 /server/internal/modules/voice/
+/server/internal/modules/all/retired_manifests/
 /server/scripts/transcribelive/
 /spec/ui-governance/ @chyroc @szupzj18
 /web/eslint.modules.config.mjs @chyroc @szupzj18

@@ -2,7 +2,6 @@
 import { parseSettingsPath } from "../deep-links";
 import type { AgentTab, CoreTab } from "../settings-href";
 import { decodeURIComponentSafe } from "../uri";
-import { compactionSingleEditorLab } from "./compaction-single-editor-lab";
 
 export const SETTINGS_CATEGORY_GROUPS = {
   preferences: ["general", "appearance", "interface-layout", "notifications", "shortcuts"],
@@ -57,7 +56,7 @@ const ANCHORED_CATEGORIES = {
     "appearance", "theme", "text-size", "chat-width", "chat-composer-width", "surface-style", "glass-translucency", "theme-color", "extension-theme",
     "typography", "font", "icons-nav", "agent-icon-backdrop", "agent-engine-badge", "sidebar-icons", "sidebar-pages", "sidebar-visibility",
     "phone-nav", "turn-loading", "turn-loading-icon", "turn-loading-surface", "assistant-token-speed", "conversation-topics-bar", "nav-rail-side",
-    "recent-chats", "directions-max-visible", "directions-order", "sidebar-time-sort", "sidebar-usage", "sidebar-usage-alert", "usage",
+    "recent-chats", "directions-max-visible", "directions-order", "sidebar-time-sort", "sidebar-usage", "sidebar-usage-alert", "composer-quota-window", "usage",
     "sidebar-keep-place",
   ],
   "interface-layout": ["interface-layout"],
@@ -81,10 +80,12 @@ const ANCHORED_CATEGORIES = {
     "delivery-gate",
     "accept-goal-landing-check", "accept-unlanded-followup", "handoff-requires-structure",
     "stale-todo-enabled", "stale-todo-after-minutes", "stale-todo-brief-after-minutes", "stale-todo-owner-after-minutes",
+    "direction-decisions-wait",
     "orchestration-policy", "prompt-runtime-slim", "prompt-context-dedup", "prompt-worker-slim", "schedule-conclusion-relay",
     "schedule-launcher-fallback",
     "claude-interactive", "triage", "triage-decide", "triage-auto-continue",
-    "triage-wake", "triage-tool-loop", "triage-closeout", "triage-closeout-ask", "triage-reply-reminder",
+    "triage-wake", "triage-tool-loop", "triage-closeout", "triage-closeout-ask", "triage-transient-retry", "triage-reply-reminder",
+    "auto-compaction", "main-compact-window", "idle-auto-compact", "idle-release",
   ],
   safety: [
     "default-permissions", "outward-confirmation", "readonly-mode", "approval-mirror-main", "rule-suggestions", "owner-reply-approval",
@@ -94,7 +95,6 @@ const ANCHORED_CATEGORIES = {
   models: [
     "settings-providers", "settings-model-config", "settings-runtimes", "settings-execution-channels",
     "settings-model-groups", "model-profiles", "discovered-tools", "settings-discovered-tools", "execution-channels",
-    "main-compact-window", "idle-auto-compact", "agy-idle-auto-compact", "idle-release",
   ],
   agents: ["settings-claude", "settings-codex", "settings-agy", "settings-omp", "settings-grok", "agent-preferences", "agent-open", "agent-default-view", "agent-details", "workflow-board", "highlights"],
   repositories: ["repositories", "repository-mirror-defaults", "repository-mirror-default-mode", "repository-mirror-default-interval"],
@@ -122,7 +122,6 @@ const COMPACTION_ANCHORS = new Set([
   "auto-compaction",
   "main-compact-window",
   "idle-auto-compact",
-  "agy-idle-auto-compact",
   "idle-release",
 ]);
 
@@ -138,7 +137,6 @@ export function resolveSettingsV2Route(
   {
     taskWorkspace = false,
     fallbackToGeneral = true,
-    compactionSingleEditor = compactionSingleEditorLab(),
   } = {},
 ): SettingsV2Route | null {
   if (pathname !== "/settings" && !pathname.startsWith("/settings/")) return null;
@@ -156,7 +154,7 @@ export function resolveSettingsV2Route(
   }
 
   const route = tabRoute(tab);
-  const compactionAnchor = Boolean(compactionSingleEditor && anchor && COMPACTION_ANCHORS.has(anchor));
+  const compactionAnchor = Boolean(anchor && COMPACTION_ANCHORS.has(anchor));
   if (!fallbackToGeneral && !route && (tab || !anchor || (!ANCHORS.has(anchor) && !compactionAnchor))) return null;
   const selected = route ?? { category: "general" };
   if (!anchor) return selected;
@@ -177,14 +175,17 @@ export function resolveSettingsV2Route(
   const legacyDestination: SettingsV2Route = { ...((legacyCanMove && legacyAnchored) || selected), anchor };
 
   if (compactionAnchor) {
-    // Under the single-editor trial, legacy compaction bookmarks move to Automation unless the
-    // legacy destination is Models and the address names an explicit model detail (purpose/launcher/add).
+    // Compaction bookmarks from Models/model-config or legacy persona/assistant links route to Automation,
+    // unless the address names an explicit model detail (purpose/launcher/add).
     const explicitModelDetail = Boolean(
       query.get("purpose") || query.get("launcher") || query.get("add") === "1",
     );
-    const eligibleSource = !route || LEGACY_SECTION_TABS.has(tab ?? "") || legacyDestination.category === "models";
-    if (eligibleSource && !(legacyDestination.category === "models" && explicitModelDetail)) {
+    const eligibleSource = !route || LEGACY_SECTION_TABS.has(tab ?? "") || selected.category === "models";
+    if (eligibleSource && !explicitModelDetail) {
       return { category: "automation", anchor };
+    }
+    if (explicitModelDetail && (selected.category === "models" || LEGACY_SECTION_TABS.has(tab ?? "") || !route)) {
+      return { category: "models", anchor };
     }
   }
   return legacyDestination;

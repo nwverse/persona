@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/screen"
 )
@@ -56,9 +57,7 @@ func TestCodexApprovalCaptureKeepsNativeOwnershipAfterAnswer(t *testing.T) {
 				t.Fatal(err)
 			}
 			rootID := n.registerCodex(home, remoteRaw, "")
-			n.mu.Lock()
-			seedLiveAgentLocked(n, rootID, host.Agent{Agent: "codex", Cwd: home, PaneID: "w1:p1", AgentStatus: proto.StatusBlocked, ForegroundPID: 7})
-			n.mu.Unlock()
+			seedLiveAgent(n, rootID, host.Agent{Agent: "codex", Cwd: home, PaneID: "w1:p1", AgentStatus: proto.StatusBlocked, ForegroundPID: 7})
 			checkFallback := func(want bool) {
 				t.Helper()
 				cards := n.codexCardsNow(t.Context(), rootID)
@@ -112,7 +111,7 @@ func TestCodexApprovalCaptureKeepsNativeOwnershipAfterAnswer(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			remote.message(codexMessage{Method: "serverRequest/resolved", Params: params})
+			remote.message(agentexec.CodexMessage{Method: "serverRequest/resolved", Params: params})
 			if child {
 				a, _ := n.agent(rootID)
 				n.codexOwnsApprovalScreen(rootID, a, screen.ReadCodex(approvalComposer), oldCheckpoint)
@@ -166,7 +165,7 @@ func TestCodexApprovalCaptureKeepsNativeOwnershipAfterAnswer(t *testing.T) {
 				checkOwned(false) // a fresh visible composer retires settled commands
 				checkFallback(true)
 
-				m.ID = json.RawMessage(`18`)
+				m.ID = agentexec.CodexRequestID(json.RawMessage(`18`))
 				remote.message(m)
 				waitFor(t, "second native permission request", func() bool { return len(hub.interactions()) == 2 })
 				setScreen(approvalComposer)
@@ -174,11 +173,9 @@ func TestCodexApprovalCaptureKeepsNativeOwnershipAfterAnswer(t *testing.T) {
 				setScreen(overlay)
 				checkOwned(true) // an active request can still draw after the composer was read
 
-				n.mu.Lock()
-				a := n.panes.Agent(rootID)
+				a := n.panes.View().Agent(rootID)
 				a.ForegroundPID++
-				seedLiveAgentLocked(n, rootID, a)
-				n.mu.Unlock()
+				seedLiveAgent(n, rootID, a)
 				checkOwned(false) // the replacement occupant does not inherit a stale command
 				answers <- proto.Resolution{Allow: &yes}
 				waitFor(t, "second app-server approval reply", func() bool { return f.replyCount() == 2 })

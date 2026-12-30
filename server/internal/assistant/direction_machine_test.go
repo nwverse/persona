@@ -13,6 +13,8 @@ import (
 	"testing"
 	"time"
 
+	directionowner "github.com/nwverse/persona/server/internal/assistant/conversation/direction"
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/convswitch"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -74,17 +76,17 @@ func TestLeaderListAllowsNonHubManagerComputerAndRejectsGuests(t *testing.T) {
 	if view.ID != "lead-box" {
 		t.Fatalf("makeDirection view = %+v", view)
 	}
-	d := e.s.directionOf("lead-box")
+	d := e.s.directions().Of("lead-box")
 	if d == nil || d.MachineID != "box" {
 		t.Fatalf("direction record = %+v, want MachineID=box", d)
 	}
 
 	// Verify backfill on directionsSync when an existing record has empty MachineID.
-	e.s.directions.mu.Lock()
-	e.s.directions.m["lead-box"].MachineID = ""
-	e.s.directions.mu.Unlock()
+	editDirections(t, e.s, func(m map[string]*directionowner.Direction) {
+		m["lead-box"].MachineID = ""
+	})
 	e.s.directionsSync(ctx)
-	if d := e.s.directionOf("lead-box"); d == nil || d.MachineID != "box" {
+	if d := e.s.directions().Of("lead-box"); d == nil || d.MachineID != "box" {
 		t.Fatalf("backfilled direction record = %+v, want MachineID=box", d)
 	}
 
@@ -588,7 +590,7 @@ func TestSideHandoverLivenessOnNonHubComputer(t *testing.T) {
 	e.f.setSessions("box",
 		proto.Session{SessionID: "side-box", MachineID: "box", Assistant: true, Status: proto.StatusWorking, Title: "Remote Side"},
 	)
-	e.s.originSet(ctx, "box", "side-box", OriginUser, "", "")
+	e.s.originSet(ctx, "box", "side-box", conversationhistory.OriginUser, "", "")
 	setSettings(t, e.s, func(v *Settings) {
 		v.Main = "conv1"
 		v.Leaders = nil

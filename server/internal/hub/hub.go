@@ -21,6 +21,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/hub/extterminal/socketflow"
 	"github.com/nwverse/persona/server/internal/hub/federation"
 	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"github.com/nwverse/persona/server/internal/hub/hubttft"
@@ -160,7 +161,7 @@ type Hub struct {
 
 	mu      sync.Mutex
 	clients map[*client]struct{}
-	events  *eventLog // what was broadcast lately, numbered (eventlog.go); guarded by mu
+	replay  socketflow.Replay // numbered broadcast log and deletion tombstones (eventlog.go); guarded by mu
 	// rings: the notify events kept for the devices without a push route while they have no ws_notify socket
 	// (notifyring.go); guarded by mu.
 	rings notifyRings
@@ -181,7 +182,7 @@ type Hub struct {
 	sessionCache        sessioncache.Cache
 	phoneTools          map[string]db.PhoneToolRegistration
 	clientOS            map[string]string // credential -> latest client_hello.os.name ("iOS", "iPadOS", …); guarded by mu
-	calls               map[string]chan proto.ToolResult
+	phoneReplies        socketflow.PhoneReplies
 	deviceRelayCalls    map[string]*deviceRelayPending
 	deviceRelaySeen     map[wireids.DeviceID]bool
 	deviceRelayByExt    map[string]int
@@ -221,8 +222,6 @@ type Hub struct {
 	langs      userLangs
 	apps       clientApps  // the apps' versions as they last said (client_apps.go)
 	deleted    deletedBook // conversations taken out of the apps' lists (deleted_sessions.go)
-
-	deletedConversationContent map[[2]string]bool // Manager/conversation transport tombstones; guarded by mu.
 
 	secret         secretState                         // secretkey.go
 	devtok         devTokens                           // device token lookups (devicetokens.go)
@@ -362,7 +361,7 @@ func runHub(ctx context.Context, b update.Build, cfg *Config, budget *shutdownBu
 	h := &Hub{
 		deployCtx: ctx,
 		shutdown:  budget, cfg: cfg, version: b.Version, build: b, logger: slot.Logger(),
-		byID: map[string]*Machine{}, clients: map[*client]struct{}{}, calls: map[string]chan proto.ToolResult{},
+		byID: map[string]*Machine{}, clients: map[*client]struct{}{},
 		slot: slot,
 	}
 	defer func() { h.flushTraffic(time.Now(), true) }()
@@ -454,10 +453,10 @@ func runHub(ctx context.Context, b update.Build, cfg *Config, budget *shutdownBu
 	h.push = newPusher(cfg.dir, h.store, h.logf)
 	h.push.quiesce = &h.quiesce
 	h.push.cardWrites = pushapp.NewCardWriter(database, h.push.writeGate(), h.logf)
-	h.push.revoked = h.isDeviceRevoked
+	h.push.revoked = h.devtok.devices.Revoked
 	h.push.web = newWebPusher(h.store, h.logf) // browsers' subscriptions and the VAPID key, in the hub's settings (#7459)
 	h.push.web.quiesce = &h.quiesce
-	h.push.web.revoked = h.isDeviceRevoked
+	h.push.web.revoked = h.devtok.devices.Revoked
 	h.push.web.drQuarantined = h.drQuarantined
 	h.push.traffic = h.recordTraffic
 	h.push.desktopOnline = h.desktopOnline
@@ -467,9 +466,12 @@ func runHub(ctx context.Context, b update.Build, cfg *Config, budget *shutdownBu
 	h.push.userLoc = h.userLocation
 	h.defaultOwnerForBroadcast(ctx) // whose time zone that is: read once now, for two seconds at most, afterwards only in the background (lastDefaultOwner)
 	h.push.attention = h.attentionMode
-	h.push.privateOnly = cfg.Security.PrivateNetworkOnly          // own APNs key only, sealed (push.go relayed, push_send.go)
-	h.push.devicesChanged = func() { go h.fleetClientsChanged() } // a phone that takes MCP forms by push (fleet_link.go)
-	h.push.onZeroAccepted = h.pushZeroAccepted                    // zero-acceptance alert push report to originating manager
+	h.push.privateOnly = cfg.Security.PrivateNetworkOnly // own APNs key only, sealed (push.go relayed, push_send.go)
+	h.push.devicesChanged = func() {
+		go h.fleetClientsChanged()
+		h.phoneToolsChanged()
+	} // a phone that takes MCP forms by push (fleet_link.go)
+	h.push.onZeroAccepted = h.pushZeroAccepted // zero-acceptance alert push report to originating manager
 	h.push.drQuarantined = h.drQuarantined
 	go h.projectReviewOwnerLoop(ctx)
 	go h.push.maintenanceLoop(ctx)
@@ -487,7 +489,7 @@ func runHub(ctx context.Context, b update.Build, cfg *Config, budget *shutdownBu
 	go h.live.run(ctx)
 	// A deploy's one-shot SIGHUP can land while this slot is still accepting the
 	// resident. Ask again, throttled, while that process is still the previous executable.
-	startResidentHandoverWatch(ctx, h.version, h.build.Number, h.logf)
+	startResidentHandoverWatch(ctx, h.build, h.logf)
 	h.sayMovedSections()
 	h.sayRetiredKeys()
 	h.slot.ExpectManager(h.cfg.Assistant.StartsBuiltin()) // before serveHTTP listens: clients' first requests wait for it
@@ -566,6 +568,7 @@ func (h *Hub) broadcastMachines() {
 	h.machineEventsMu.Unlock()
 	h.peerComponent().MeshTouch() // a member's record says which of its computers the center can reach through it
 	h.assistantUpdated()
+	h.devicesChanged()
 }
 
 // sessionsChanged sends the apps the machine's list as the hub has it (the manager's last, fleet_link.go).
@@ -675,17 +678,16 @@ func (h *Hub) writePhoneTools(registration db.PhoneToolRegistration) {
 		}
 	}
 	h.mu.Lock()
-	defer h.mu.Unlock()
 	// Revoked while the rows were written: revoked() already cleared this device under h.mu, so it must not come back.
-	if registration.CredentialID != "" && h.isDeviceRevoked(registration.CredentialID) {
+	if registration.CredentialID != "" && h.devtok.devices.Revoked(registration.CredentialID) {
+		h.mu.Unlock()
 		return
 	}
-	if h.phoneTools == nil {
-		h.phoneTools = map[string]db.PhoneToolRegistration{}
-	}
 	registration.UpdatedAt = time.Now()
-	h.phoneTools[registration.DeviceID] = registration
+	putEntry(&h.phoneTools, registration.DeviceID, registration)
 	taskcaps.DropReplacedRegistrations(h.phoneTools, registration)
+	h.mu.Unlock()
+	h.phoneToolsChanged()
 }
 
 // phoneToolList is the phones' tools, one of each name (the longest description wins): what the manager lists
@@ -694,37 +696,10 @@ func (h *Hub) phoneToolList() []proto.Tool {
 	hints := h.phoneDeviceHints()
 	access := h.defaultModuleState()
 	h.mu.Lock()
-	ids := make([]string, 0, len(h.phoneTools))
-	for id := range h.phoneTools {
-		ids = append(ids, id)
-	}
-	sort.Strings(ids)
-	var tools []proto.Tool
-	byName := map[string]int{}
-	for _, id := range ids {
-		reg := h.phoneTools[id]
-		isIPad := h.isRegIPadLocked(reg, hints)
-		for _, tool := range reg.Tools {
-			if policy, declared := taskcaps.PhoneToolPolicyFor(tool.Name); declared {
-				if isIPad && policy.SkipIPad() || !access.Allowed(policy) {
-					continue
-				}
-			}
-			if i, ok := byName[tool.Name]; ok {
-				if len([]rune(tool.Description)) > len([]rune(tools[i].Description)) ||
-					(tool.Description == tools[i].Description && len(tool.InputSchema) > len(tools[i].InputSchema)) {
-					tools[i] = tool
-				}
-			} else {
-				byName[tool.Name] = len(tools)
-				tools = append(tools, tool)
-			}
-		}
-	}
+	tools := taskcaps.PhoneToolList(h.phoneTools, access, func(reg db.PhoneToolRegistration) bool {
+		return h.isRegIPadLocked(reg, hints)
+	})
 	h.mu.Unlock()
-	if tools == nil {
-		tools = []proto.Tool{}
-	}
 	return h.withPhoneWriteTools(tools)
 }
 
@@ -785,7 +760,7 @@ func (h *Hub) activeIOSFallbackCreds(ctx context.Context, hints phoneDeviceHints
 		))
 	}
 	h.mu.Unlock()
-	records := phonefallback.CollectDeviceRecords(tokens, hasStore, time.Now(), h.isDeviceRevoked, clientOS, hints.appsOS, hints.pushPad, regs, connected)
+	records := phonefallback.CollectDeviceRecords(tokens, hasStore, time.Now(), h.devtok.devices.Revoked, clientOS, hints.appsOS, hints.pushPad, regs, connected)
 	return phonefallback.ActiveIOSFallbackCreds(records), true
 }
 
@@ -865,15 +840,8 @@ func (h *Hub) callPhoneWithWaitAutonomousV2(ctx context.Context, name string, ar
 	}
 	standIn := primary != "" && c.device != primary
 	id := randomHex(8)
-	ch := make(chan proto.ToolResult, 1)
-	h.mu.Lock()
-	h.calls[id] = ch
-	h.mu.Unlock()
-	defer func() {
-		h.mu.Lock()
-		delete(h.calls, id)
-		h.mu.Unlock()
-	}()
+	ch, finish := h.phoneReplies.Begin(id)
+	defer finish()
 	autoEligible := autonomous && phoneToolAutonomousEligible(name, args)
 	wireCall := map[string]any{"type": "tool_call", "call_id": id, "name": name, "args": args}
 	if autoEligible {
@@ -1070,18 +1038,6 @@ func (h *Hub) wakePhone(ctx context.Context, name, primary string) (*client, boo
 	}
 }
 
-func (h *Hub) toolResult(id string, r proto.ToolResult) {
-	h.mu.Lock()
-	ch := h.calls[id]
-	h.mu.Unlock()
-	if ch != nil {
-		select {
-		case ch <- r:
-		default:
-		}
-	}
-}
-
 // residentHandover is one look at the managed resident: still the previous
 // executable, and whether this call sent the idle-restart signal.
 type residentHandover struct {
@@ -1092,8 +1048,8 @@ type residentHandover struct {
 
 // SyncLocalNode requests an idle handover from the managed resident node of
 // this state root, after the Hub has started serving the verified build.
-func SyncLocalNode(ctx context.Context, version string, build int64) error {
-	return syncLocalNode(ctx, identity.HomeDir(), systemServices(), &update.Manifest{Version: version, Build: build})
+func SyncLocalNode(ctx context.Context, build update.Build) error {
+	return syncLocalNode(ctx, identity.HomeDir(), systemServices(), build)
 }
 
 // residentHandoverWatchAllowed is false for a test binary. runHub is called
@@ -1105,11 +1061,11 @@ func residentHandoverWatchAllowed() bool {
 
 // startResidentHandoverWatch repeats an idle restart while the managed resident
 // is still the previous executable. sync-local-node itself stays one signal.
-func startResidentHandoverWatch(ctx context.Context, version string, build int64, logf func(string, ...any)) {
-	if version == "" || build <= 0 || !residentHandoverWatchAllowed() {
+func startResidentHandoverWatch(ctx context.Context, build update.Build, logf func(string, ...any)) {
+	if build.Version == "" || build.Number <= 0 || !residentHandoverWatchAllowed() {
 		return
 	}
-	startResidentHandoverWatchLoop(ctx, version, build, logf)
+	startResidentHandoverWatchLoop(ctx, build, logf)
 }
 
 func residentProgram(binDir, path string) (string, string) {
@@ -1139,8 +1095,8 @@ func residentProgram(binDir, path string) (string, string) {
 
 // Only a package whose own checks match the confirmed build can replace a
 // local split node. The install never changes a service's program or wrapper.
-func prepareResidentTarget(ctx context.Context, path, program string, want *update.Manifest) error {
-	if err := verifyResident(ctx, path, program, want); err != nil {
+func prepareResidentTarget(ctx context.Context, path, program string, want update.Build) error {
+	if err := update.CheckResidentBinary(ctx, path, program, want); err != nil {
 		if !update.IsDeviceFile(path) {
 			return err
 		}
@@ -1154,17 +1110,10 @@ func prepareResidentTarget(ctx context.Context, path, program string, want *upda
 		if readErr != nil || strings.TrimSpace(string(version)) != want.Version {
 			return err
 		}
-		if err := verifyResident(ctx, pkg, program, want); err != nil {
+		if err := update.CheckResidentBinary(ctx, pkg, program, want); err != nil {
 			return err
 		}
 		return update.InstallPrepared(path, pkg)
 	}
 	return nil
-}
-
-func verifyResident(ctx context.Context, path, program string, want *update.Manifest) error {
-	if update.ProgramOf(path) != program {
-		return errors.New("replacement does not match the resident node's program")
-	}
-	return update.CheckBinary(ctx, path, want)
 }

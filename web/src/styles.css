@@ -369,6 +369,11 @@
   .chat-source {
     @apply flex min-w-0 flex-col items-start gap-1.5 rounded-card bg-inset p-3 text-ink-2;
   }
+  /* A folded promoted/automated row is quiet chrome, not a contained card. Keep its words on the same
+     vertical guide as the reply and BackgroundActivity; expanding restores the padded reading surface. */
+  .chat-source-summary {
+    @apply gap-0 rounded-none bg-transparent px-0 py-1;
+  }
   .chat-source-label {
     @apply max-w-full truncate font-medium text-ink-2;
     font-size: var(--chat-secondary);
@@ -1329,9 +1334,9 @@ button:disabled { cursor: default; }
   &:is(p, li, blockquote) { text-wrap: pretty; }
   &:not(:has(.code-block, pre, .md-table, .md-table-wrap, table, .katex-display, img, .card-ui)) {
     max-width: 65ch;
-    &:where([data-chat-scroll] [data-answer] > .prose-j:lang(zh) *) { max-width: 42ic; }
-    /* Wide is an explicit choice to use the whole column. */
-    &:where(:root[data-chat-width="wide"] [data-chat-scroll] *) { max-width: none; }
+    /* The transcript column itself is the measure: its source rows, cards and reply edges stay aligned at every
+       width. Public shares and other prose surfaces keep their independent reading measure. */
+    &:where([data-chat-scroll] [data-answer] *) { max-width: none; }
   }
 }
 .prose-j :is(h1, h2, h3, h4) { font-weight: 600; }
@@ -1427,12 +1432,13 @@ a.path-link { text-decoration-color: transparent; }
   --reply-highlight-quote: #b7b7d7;
 }
 /* One hue: the theme color's text ink, which every tone already keeps readable, drawn toward the body ink for the roles that
-   repeat within a paragraph. */
+   repeat within a paragraph. Inline code is the exception: it copies rather than opens, so it keeps the neutral code ink
+   shared by every palette instead of the accent hue used by links. */
 [data-reply-highlight="accent"] {
   --reply-highlight-strong: color-mix(in srgb, var(--accent-ink) 70%, var(--ink));
   --reply-highlight-h2: var(--accent-ink);
   --reply-highlight-heading: var(--accent-ink);
-  --reply-highlight-code: color-mix(in srgb, var(--accent-ink) 80%, var(--ink));
+  --reply-highlight-code: color-mix(in srgb, var(--ink) 55%, var(--ink-2));
   --reply-highlight-link: var(--accent-ink);
   --reply-highlight-marker: var(--accent-ink);
   --reply-highlight-quote: var(--ink-2);
@@ -1591,9 +1597,9 @@ a.path-link { text-decoration-color: transparent; }
 
 [data-question-body] { --question-body-limit: 220px; }
 /* Chat reading width (Settings › Appearance, ui/look.ts; ChatView's header): the transcript column, and the message box
-   either matching it (the default) or, with data-chat-composer="wide", overhanging it by 64 px. Focus 760, Comfort 880,
+   either matching it (the default) or, with data-chat-composer="wide", overhanging it by 64 px. Focus 760, Comfort 1040,
    Wide 1160; the orthogonal composer rule follows whichever transcript width is chosen. */
-:root { --chat-stream-max: 880px; --chat-composer-max: var(--chat-stream-max); }
+:root { --chat-stream-max: 1040px; --chat-composer-max: var(--chat-stream-max); }
 :root[data-chat-width="focus"] { --chat-stream-max: 760px; }
 :root[data-chat-width="wide"] { --chat-stream-max: 1160px; }
 :root[data-chat-composer="wide"] { --chat-composer-max: calc(var(--chat-stream-max) + 64px); }
@@ -1766,6 +1772,23 @@ select:not([multiple], [size], .appearance-none) {
   background-repeat: no-repeat;
   background-position: right 10px center;
   background-size: 12px 12px;
+}
+
+/* Settings dropdowns stay visually distinct from recessed text inputs: elevated surface + subtle button border + hover feedback. */
+[data-settings-row] select:not([multiple], [size], .appearance-none),
+[data-group] select:not([multiple], [size], .appearance-none) {
+  cursor: pointer;
+  background-color: var(--surface);
+  box-shadow: var(--shadow-btn);
+  transition: background-color 120ms ease, box-shadow 120ms ease;
+}
+[data-settings-row] select:not([multiple], [size], .appearance-none):enabled:hover,
+[data-group] select:not([multiple], [size], .appearance-none):enabled:hover {
+  background-color: var(--hover);
+}
+[data-settings-row] select:not([multiple], [size], .appearance-none):focus-visible,
+[data-group] select:not([multiple], [size], .appearance-none):focus-visible {
+  box-shadow: 0 0 0 2px var(--accent);
 }
 
 /* Provider names and their distinguishing suffixes can wrap in the browser's native picker. */
@@ -1944,10 +1967,10 @@ select:not([multiple], [size], .appearance-none) {
     padding-left: var(--mac-header-inset, 1rem);
   }
   [data-app-shell][data-mac-bay="rail"] > main > .min-h-0 :is(header.h-14, header[data-terminal-header]) {
-    padding-left: 146px;
+    padding-left: 202px;
   }
   [data-app-shell][data-mac-bay="hidden"] > main > .min-h-0 :is(header.h-14, header[data-terminal-header]) {
-    padding-left: 200px;
+    padding-left: 256px;
   }
   [data-app-shell]:is([data-mac-bay="rail"], [data-mac-bay="hidden"], [data-sidebar-animating="1"]) > main > .min-h-0 > * > :not(:first-child) :is(header.h-14, header[data-terminal-header]) {
     padding-left: 1rem;

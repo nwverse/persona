@@ -103,12 +103,30 @@ struct AsyncDecodeAndAttachTests {
         #expect(!personaViews.contains("personas.avatar("))
         #expect(!personaViews.contains("personas.frames("))
 
+        let personaStore = try text("Persona/Persona/PersonaStore.swift")
+        #expect(!personaStore.contains("func avatar("))
+        #expect(!personaStore.contains("func frames("))
+
+        let shellComponents = try text("Persona/DesignSystem/ShellComponents.swift")
+        #expect(!shellComponents.contains("personas.avatar("))
+        #expect(!shellComponents.contains("personas.frames("))
+
+        let watchPetView = try text("PersonaWatch/WatchPetView.swift")
+        #expect(!watchPetView.contains("UIImage(contentsOfFile:"))
+
         let settingsView = try text("Persona/Views/Settings/SettingsView.swift")
         #expect(!settingsView.contains("personas.avatar("))
 
+        let modelSheet = try text("Persona/Views/Chat/AssistantModelSheet.swift")
+        #expect(modelSheet.contains(#"Label(String(localized: "Retry"), systemImage: Theme.Icon.retry)"#))
+        #expect(!modelSheet.contains(#"Label(String(localized: "Retry"), systemImage: Theme.Icon.error)"#))
+
         for path in [
             "Persona/Views/Assistant/AssistantView.swift",
+            "Persona/Views/Assistant/StarterComposerViews.swift",
+            "Persona/Views/Assistant/AssistantHomeViews.swift",
             "Persona/Views/Chat/ChatView.swift",
+            "Persona/Views/Chat/ChatComposerHost.swift",
             "Persona/Views/Chat/AttachSheet.swift",
             "Persona/Views/Chat/ComposerParts.swift",
             "Persona/Views/Chat/Forward.swift",

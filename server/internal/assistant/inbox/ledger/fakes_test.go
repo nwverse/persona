@@ -191,7 +191,7 @@ func (*host) LoadBeside(context.Context) bool { return true }
 func (*host) Configure(context.Context)       {}
 func (*host) Handoffs(context.Context)        {}
 func (*host) ItemsLoaded(context.Context)     {}
-func (*host) Adopt(*item)                     {}
+func (*host) Account() int                    { return 1 }
 func (*host) RuleVisibility(context.Context, bool) (inboxcontext.RuleVisSnapshot, bool) {
 	return inboxcontext.RuleVisSnapshot{}, false
 }
@@ -248,8 +248,8 @@ func loaded(t testing.TB, items ...*item) (*Book, *host, *rowStore) {
 	if err := b.Ready(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	b.Hold()
-	defer b.Release()
+	b.mu.Lock()
+	defer b.mu.Unlock()
 	for _, it := range items {
 		b.Publish(it.ID, it)
 	}
@@ -257,8 +257,8 @@ func loaded(t testing.TB, items ...*item) (*Book, *host, *rowStore) {
 }
 
 func (b *Book) state(it *item) string {
-	b.Hold()
-	defer b.Release()
+	b.mu.Lock()
+	defer b.mu.Unlock()
 	return string(record.StateOf(it))
 }
 

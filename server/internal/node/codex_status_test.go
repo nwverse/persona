@@ -15,7 +15,7 @@ import (
 )
 
 // Completed history may lag a continuation running on the shared app-server. Exercise the published pane row,
-// including a join made after the turn started, rather than only the intermediate liveStatus result (#8946).
+// including a join made after the turn started, rather than only the intermediate liveStatusIn result (#8946).
 func TestCodexDaemonPaneActiveOverCompletedHistory(t *testing.T) {
 	for _, hostStatus := range []string{proto.StatusIdle, proto.StatusDone, proto.StatusWorking} {
 		t.Run(hostStatus, func(t *testing.T) {
@@ -31,12 +31,10 @@ func TestCodexDaemonPaneActiveOverCompletedHistory(t *testing.T) {
 				t.Fatal(err)
 			}
 			n.registerCodex(n.codexHome(), remoteRaw, path)
-			n.mu.Lock()
-			a := n.panes.Agent(remoteRaw)
+			a := n.panes.View().Agent(remoteRaw)
 			a.AgentStatus = hostStatus
-			seedLiveAgentLocked(n, remoteRaw, a)
-			n.mu.Unlock()
-			if !n.codexTurnOver(remoteRaw, time.Now()) {
+			seedLiveAgent(n, remoteRaw, a)
+			if !n.codexTurnOverIn(remoteRaw, time.Now(), nil) {
 				t.Fatal("fixture must have stale completed history")
 			}
 			f.mu.Lock()
@@ -62,7 +60,7 @@ func TestCodexDaemonPaneActiveOverCompletedHistory(t *testing.T) {
 				if err := c.refresh(); err != nil {
 					t.Fatal(err)
 				}
-				if threadOf(c, remoteRaw).status != proto.StatusBlocked || n.codexTurnOver(remoteRaw, time.Now()) {
+				if threadOf(c, remoteRaw).status != proto.StatusBlocked || n.codexTurnOverIn(remoteRaw, time.Now(), nil) {
 					t.Fatalf("%s was treated as completed history", flag)
 				}
 			}
@@ -114,7 +112,7 @@ func TestCodexStatusOverTheHost(t *testing.T) {
 		{"not a Codex", "pi", "w1:p1", proto.StatusIdle, "⠦ fix", proto.StatusIdle},
 	} {
 		a := host.Agent{Agent: tc.agent, PaneID: tc.pane, AgentStatus: tc.status, RawTitle: tc.title}
-		if got := n.liveStatus("00000001-0000-4000-8000-000000000000", a, time.Now()); got != tc.want {
+		if got := n.liveStatusIn("00000001-0000-4000-8000-000000000000", a, time.Now(), nil); got != tc.want {
 			t.Errorf("%s: %s, want %s", tc.name, got, tc.want)
 		}
 	}
@@ -127,12 +125,10 @@ func TestCodexDaemonPaneIsWorkingWhileItsTurnRuns(t *testing.T) {
 	for _, hostStatus := range []string{proto.StatusIdle, proto.StatusDone} {
 		t.Run(hostStatus, func(t *testing.T) {
 			n, f, c, _ := daemonPane(t)
-			n.mu.Lock()
-			a := n.panes.Agent(remoteRaw)
+			a := n.panes.View().Agent(remoteRaw)
 			a.AgentStatus = hostStatus
 			a.RawTitle = ""
-			seedLiveAgentLocked(n, remoteRaw, a)
-			n.mu.Unlock()
+			seedLiveAgent(n, remoteRaw, a)
 			joinPane(t, n)
 			status := func() string { return paneRow(t, n, remoteRaw).Status }
 			active := func(on bool) { // what the app-server's own read says from now on
@@ -198,7 +194,7 @@ func TestCodexStaleBlockedClearedByActiveRollout(t *testing.T) {
 		hosts:   host.NewRegistry(sh),
 		state:   &stateFile{},
 		codices: newCodexRegistry(),
-		panes:   panes.PaneBookWithRows(map[string]host.Agent{sid: {Agent: "codex", PaneID: "w2:p4", Cwd: dir, AgentStatus: proto.StatusBlocked, Attention: "waiting"}}, nil),
+		panes:   panes.SeededForTest(nil, map[string]host.Agent{sid: {Agent: "codex", PaneID: "w2:p4", Cwd: dir, AgentStatus: proto.StatusBlocked, Attention: "waiting"}}, nil),
 		paths:   map[string]string{sid: rollout},
 		pathsAt: map[string]time.Time{sid: now},
 		metas:   map[string]quickMeta{},
@@ -287,7 +283,7 @@ func TestCodexVisibleApprovalWithQuestionHistoryAndActivityKeepsBlocked(t *testi
 		hosts:   host.NewRegistry(sh),
 		state:   &stateFile{},
 		codices: newCodexRegistry(),
-		panes:   panes.PaneBookWithRows(map[string]host.Agent{sid: {Agent: "codex", PaneID: "w2:p4", Cwd: dir, AgentStatus: proto.StatusBlocked, Attention: "waiting"}}, nil),
+		panes:   panes.SeededForTest(nil, map[string]host.Agent{sid: {Agent: "codex", PaneID: "w2:p4", Cwd: dir, AgentStatus: proto.StatusBlocked, Attention: "waiting"}}, nil),
 		paths:   map[string]string{sid: rollout},
 		pathsAt: map[string]time.Time{sid: now},
 		metas:   map[string]quickMeta{},

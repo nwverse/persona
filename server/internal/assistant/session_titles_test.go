@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	directionowner "github.com/nwverse/persona/server/internal/assistant/conversation/direction"
 	"github.com/nwverse/persona/server/internal/assistant/fleetlive"
 	"github.com/nwverse/persona/server/internal/assistant/screencard"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -37,14 +38,9 @@ func TestResolveInteractionSessionTitlePrioritizesRealTitles(t *testing.T) {
 		proto.Session{MachineID: "mac", SessionID: "agent-personal-todo", Cwd: "/work/app", Title: "Claude Code"},
 		proto.Session{MachineID: "mac", SessionID: "untitled-conv", Cwd: "/home/u/.persona/assistant", Title: "assistant", Assistant: true},
 	)
-	b := &s.directions
-	b.mu.Lock()
-	if !s.directionsLocked(ctx) {
-		b.mu.Unlock()
-		t.Fatal("direction records unavailable")
-	}
-	b.m["dir-1"] = &direction{MachineID: "mac", By: directionByUser, At: time.Now(), Name: "Web approval UX", NameBy: directionByUser}
-	b.mu.Unlock()
+	editDirections(t, s, func(m map[string]*directionowner.Direction) {
+		m["dir-1"] = &directionowner.Direction{MachineID: "mac", By: directionowner.ByUser, At: time.Now(), Name: "Web approval UX", NameBy: directionowner.ByUser}
+	})
 
 	ft.s.todos.mu.Lock()
 	ft.s.todos.loaded = true
@@ -115,7 +111,7 @@ func TestResolveInteractionSessionTitlePrioritizesRealTitles(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got := s.ownCard(ctx, tc.ix)
+			got := s.OwnCard(ctx, tc.ix)
 			if got.SessionTitle != tc.want {
 				t.Fatalf("ownCard SessionTitle = %q, want %q", got.SessionTitle, tc.want)
 			}
@@ -147,7 +143,7 @@ func TestResolveInteractionSessionTitleRespectsPrivacyBoundaries(t *testing.T) {
 	)
 
 	healthIx := proto.Interaction{ID: "ix_health", MachineID: "mac", SessionID: "health-conv", Cwd: "/home/u/.persona/health", SessionTitle: "Persona", Kind: proto.IxPermission, ToolName: "persona_settings"}
-	if got := s.ownCard(ctx, healthIx); got.SessionTitle != "Persona" {
+	if got := s.OwnCard(ctx, healthIx); got.SessionTitle != "Persona" {
 		t.Fatalf("health space leaked title: %q", got.SessionTitle)
 	}
 	healthNoCwd := proto.Interaction{ID: "ix_health_nocwd", MachineID: "mac", SessionID: "health-conv", SessionTitle: "Persona", Kind: proto.IxPermission, ToolName: "persona_settings"}
@@ -156,12 +152,12 @@ func TestResolveInteractionSessionTitleRespectsPrivacyBoundaries(t *testing.T) {
 	}
 
 	privateIx := proto.Interaction{ID: "ix_priv", MachineID: "mac", SessionID: "private-conv", Cwd: "/home/u/.persona/assistant", SessionTitle: "Persona", Private: true, Kind: proto.IxQuestion, ToolName: "ask_user"}
-	if got := s.ownCard(ctx, privateIx); got.SessionTitle != "Persona" {
+	if got := s.OwnCard(ctx, privateIx); got.SessionTitle != "Persona" {
 		t.Fatalf("private interaction leaked title: %q", got.SessionTitle)
 	}
 
 	hiddenIx := proto.Interaction{ID: "ix_hidden", MachineID: "mac", SessionID: "hidden-conv", Cwd: "/work/secret", SessionTitle: "Persona", Kind: proto.IxPermission, ToolName: "Bash"}
-	if got := s.ownCard(ctx, hiddenIx); got.SessionTitle != "Persona" {
+	if got := s.OwnCard(ctx, hiddenIx); got.SessionTitle != "Persona" {
 		t.Fatalf("directory-hidden interaction leaked title: %q", got.SessionTitle)
 	}
 
@@ -186,7 +182,7 @@ func TestResolveInteractionSessionTitleRespectsPrivacyBoundaries(t *testing.T) {
 	if got := s.withTask(stubIx); got.SessionTitle != "Persona" {
 		t.Fatalf("withTask leaked title for empty-cwd/empty-space session stub: %q", got.SessionTitle)
 	}
-	if got := s.ownCard(ctx, stubIx); got.SessionTitle != "Persona" {
+	if got := s.OwnCard(ctx, stubIx); got.SessionTitle != "Persona" {
 		t.Fatalf("ownCard skipped hub policy lookup for empty-cwd/empty-space session stub: %q", got.SessionTitle)
 	}
 
@@ -195,7 +191,7 @@ func TestResolveInteractionSessionTitleRespectsPrivacyBoundaries(t *testing.T) {
 	s.titleSet("remote-mac", "remote-health", "Remote health lab", titleByAssistant)
 	ft.d.setSessions("remote-mac", []proto.Session{{MachineID: "remote-mac", SessionID: "remote-health", Space: SpaceHealth, Title: "Remote health lab", Assistant: true}})
 	remoteHealthIx := proto.Interaction{ID: "ix_remote_health", MachineID: "remote-mac", SessionID: "remote-health", SessionTitle: "Persona", Kind: proto.IxPermission, ToolName: "persona_settings"}
-	if got := s.ownCard(ctx, remoteHealthIx); got.SessionTitle != "Persona" {
+	if got := s.OwnCard(ctx, remoteHealthIx); got.SessionTitle != "Persona" {
 		t.Fatalf("ownCard leaked non-default machine health session title: %q", got.SessionTitle)
 	}
 
@@ -205,7 +201,7 @@ func TestResolveInteractionSessionTitleRespectsPrivacyBoundaries(t *testing.T) {
 	if got := s.withTask(emptyMachineIx); got.SessionTitle != "Persona" {
 		t.Fatalf("withTask leaked cross-machine title on empty MachineID: %q", got.SessionTitle)
 	}
-	if got := s.ownCard(ctx, emptyMachineIx); got.SessionTitle != "Persona" {
+	if got := s.OwnCard(ctx, emptyMachineIx); got.SessionTitle != "Persona" {
 		t.Fatalf("ownCard leaked cross-machine title on empty MachineID: %q", got.SessionTitle)
 	}
 
@@ -219,7 +215,7 @@ func TestResolveInteractionSessionTitleRespectsPrivacyBoundaries(t *testing.T) {
 	if got := s.withTask(stubLocalIx); got.SessionTitle != "Persona" {
 		t.Fatalf("withTask leaked title for local-only empty-cwd/empty-space stub: %q", got.SessionTitle)
 	}
-	if got := s.ownCard(ctx, stubLocalIx); got.SessionTitle != "Persona" {
+	if got := s.OwnCard(ctx, stubLocalIx); got.SessionTitle != "Persona" {
 		t.Fatalf("ownCard marked empty-cwd/empty-space stub verified and leaked title: %q", got.SessionTitle)
 	}
 
@@ -227,7 +223,7 @@ func TestResolveInteractionSessionTitleRespectsPrivacyBoundaries(t *testing.T) {
 	dirs := useAgentDirs(s)
 	dirs.set(t, "mac", proto.HiddenAgentDir{Pattern: "/work/secret-bot", Enabled: true, Action: proto.AgentDirHide})
 	realHiddenIx := proto.Interaction{ID: "ix_real_hidden", MachineID: "mac", SessionID: "real-hidden", Cwd: "/work/secret-bot/sub", SessionTitle: "Persona", Kind: proto.IxPermission, ToolName: "Bash"}
-	if got := s.ownCard(ctx, realHiddenIx); got.SessionTitle != "Persona" {
+	if got := s.OwnCard(ctx, realHiddenIx); got.SessionTitle != "Persona" {
 		t.Fatalf("ownCard leaked title for agents.hidden_dirs session: %q", got.SessionTitle)
 	}
 	if got := s.withTask(realHiddenIx); got.SessionTitle != "Persona" {
@@ -291,18 +287,18 @@ func TestResolveInteractionSessionTitleNilHubAndZeroIOHotPath(t *testing.T) {
 		MainMachineID: "mac",
 		Leaders:       []string{"dir-1", "leader-no-rec", "main-chat"},
 	})), time.Time{})
+	setDirections(t, hot, map[string]*directionowner.Direction{
+		"dir-1": {MachineID: "mac", By: directionowner.ByUser, At: time.Now(), Name: "Cached direction", NameBy: directionowner.ByUser},
+	})
+	storeReads.Store(0) // the records were just put there
 	// Seed the in-memory title book without a store or publish: this hot path must do no IO.
 	hot.titles.Set("mac", "dir-1", "Stored conv title", titleByUser)
-	hot.directions.loaded = true
-	hot.directions.m = map[string]*direction{
-		"dir-1": {MachineID: "mac", By: directionByUser, At: time.Now(), Name: "Cached direction", NameBy: directionByUser},
-	}
 
 	got := hot.withTask(proto.Interaction{ID: "ix_hot", MachineID: "mac", SessionID: "dir-1", SessionTitle: "Persona", Kind: proto.IxPermission, ToolName: "Bash"})
 	if got.SessionTitle != "Cached direction" {
 		t.Fatalf("withTask cached title = %q, want %q", got.SessionTitle, "Cached direction")
 	}
-	// Leader in cfg.Leaders without a directions.m record must not panic in nameOf.
+	// Leader in cfg.Leaders without a record must not panic in ShownName.
 	gotNoRec := hot.withTask(proto.Interaction{ID: "ix_norec", MachineID: "mac", SessionID: "leader-no-rec", Cwd: "/home/u/.persona/assistant", SessionTitle: "Persona", Kind: proto.IxPermission, ToolName: "Bash"})
 	if gotNoRec.SessionTitle != "Persona" {
 		t.Fatalf("withTask leader without record = %q, want Persona", gotNoRec.SessionTitle)
@@ -343,14 +339,9 @@ func TestApprovalMirrorInheritsResolvedDirectionTitle(t *testing.T) {
 	setSettings(t, ft.s, func(v *Settings) {
 		v.Leaders = []string{"side"}
 	})
-	b := &ft.s.directions
-	b.mu.Lock()
-	if !ft.s.directionsLocked(ctx) {
-		b.mu.Unlock()
-		t.Fatal("direction records unavailable")
-	}
-	b.m["side"] = &direction{MachineID: "mac", By: directionByUser, At: time.Now(), Name: "Release reliability", NameBy: directionByUser}
-	b.mu.Unlock()
+	editDirections(t, ft.s, func(m map[string]*directionowner.Direction) {
+		m["side"] = &directionowner.Direction{MachineID: "mac", By: directionowner.ByUser, At: time.Now(), Name: "Release reliability", NameBy: directionowner.ByUser}
+	})
 
 	ix := mirrorTestCard("ix_mirror_dir")
 	ix.SessionTitle = "Persona"

@@ -17,6 +17,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/conversation/archive"
+	directionowner "github.com/nwverse/persona/server/internal/assistant/conversation/direction"
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/handoffstats"
 	"github.com/nwverse/persona/server/internal/assistant/keptwatch"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -339,12 +341,9 @@ func TestQuietMessagesAuthSpaceIsolationValidationAndTargets(t *testing.T) {
 		v.BackgroundSupervisor = "conv-bg"
 		v.MachineID = "server"
 	})
-	s.originSet(context.Background(), "server", "conv-aside", OriginAside, "conv-public", "")
+	s.originSet(context.Background(), "server", "conv-aside", conversationhistory.OriginAside, "conv-public", "")
 	mustDo(t, s.archive().SaveBeside(context.Background(), archive.NewEntry("server", "conv-archived", time.Now(), titleByUser), nil, func(map[string]any) error { return nil }))
-	s.directions.mu.Lock()
-	s.directions.loaded = true
-	s.directions.m = map[string]*direction{"dir_outside1": {Outside: &directionOutside{}, Name: "External Dir"}}
-	s.directions.mu.Unlock()
+	setDirections(t, s, map[string]*directionowner.Direction{"dir_outside1": {Outside: &directionowner.DirectionOutside{}, Name: "External Dir"}})
 
 	// Auth refusals.
 	for _, tc := range []struct {

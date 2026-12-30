@@ -20,9 +20,11 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/ai"
+	"github.com/nwverse/persona/server/internal/assistant/cardanswer"
 	"github.com/nwverse/persona/server/internal/assistant/launch/launchadapt"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
+	"github.com/nwverse/persona/server/internal/assistant/settings/timezone"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/conversationlog/logwire"
@@ -193,7 +195,7 @@ func runManagedProfileTool(t *testing.T, s *Service, name string, args any, allo
 		beforeAnswer()
 	}
 	raw, _ := json.Marshal(proto.Resolution{Allow: &allow})
-	if _, err := s.Action(context.Background(), Action{Op: "answer", InteractionID: card.ID, Answer: raw}); slices.Contains(expectNotPending, true) != errors.Is(err, errNotPending) || (!slices.Contains(expectNotPending, true) && err != nil) {
+	if _, err := s.Action(context.Background(), Action{Op: "answer", InteractionID: card.ID, Answer: raw}); slices.Contains(expectNotPending, true) != errors.Is(err, cardanswer.ErrNotPending) || (!slices.Contains(expectNotPending, true) && err != nil) {
 		t.Fatal(err)
 	}
 	select {
@@ -344,7 +346,7 @@ func newProfileTaskService(t *testing.T) (*Service, *fakeHub, *profileTaskStore)
 	f := newFakeHub().withMachine()
 	f.sessions["box"] = nil
 	f.ownModels = true
-	f.settings = &Settings{MachineID: "server", Timezone: "UTC"}
+	f.settings = &Settings{MachineID: "server", Zone: timezone.Named("UTC")}
 	st := &profileTaskStore{memStore: &memStore{}, plans: map[string]db.TaskPlanRow{}}
 	s := newServiceOn(t, f, st)
 	d := profileToolsDevices(s)

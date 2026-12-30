@@ -291,6 +291,25 @@ func WithoutImageData(items []Item) []Item {
 	return out
 }
 
+// WithoutMemoryInjections returns items with any pre-attached turn memory
+// capsules removed, copying the slice only when at least one item carries them.
+func WithoutMemoryInjections(items []Item) []Item {
+	var out []Item
+	for i, it := range items {
+		if len(it.MemoryInjections) == 0 {
+			continue
+		}
+		if out == nil {
+			out = append([]Item(nil), items...)
+		}
+		out[i].MemoryInjections = nil
+	}
+	if out == nil {
+		return items
+	}
+	return out
+}
+
 // PositionalItemID identifies the fallback IDs assigned to JSONL records that lack a runtime ID.
 func PositionalItemID(id string) bool {
 	if _, source, ok := ParseSegmentItemID(id); ok {
@@ -329,6 +348,14 @@ type QuestionReply struct {
 
 // NativeLoopID identifies a schedule within a runtime session.
 type NativeLoopID string
+
+// InputGeneration distinguishes records at a reused numeric user input address.
+type InputGeneration string
+
+// Valid reports whether the generation is a complete opaque token.
+func (g InputGeneration) Valid() bool {
+	return len(g) == 32 && strings.Trim(string(g), "0123456789abcdef") == ""
+}
 
 // Item is one content block of a Claude Code transcript.
 type Item struct {
@@ -379,6 +406,9 @@ type Item struct {
 	// PreviousID is a former user input address at this position. It is only a lookup hint.
 	// Relink a saved reference only in its own session and with the same original timestamp.
 	PreviousID UserInputItemID `json:"previous_item_id,omitempty"`
+	// InputGeneration is scoped to the exact machine, session and block. A missing
+	// value carries no evidence of continuity across a change of display time.
+	InputGeneration InputGeneration `json:"input_generation,omitempty"`
 	// SourceFingerprint identifies the original text record behind a positional item ID. Unlike the line
 	// number, it does not match different content that reuses that position after a rewrite.
 	SourceFingerprint string `json:"source_fingerprint,omitempty"`

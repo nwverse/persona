@@ -159,17 +159,8 @@ func (s *Service) unattendedAssistantConversation(ctx context.Context, machine, 
 			return true
 		}
 	}
-	b := &s.origins
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if !s.originsLocked(ctx) {
-		return false
-	}
-	o := b.m[sid]
-	if o == nil || o.MachineID != "" && s.canonical(o.MachineID) != machine {
-		return false
-	}
-	return cardpolicy.UnattendedOriginKind(o.Origin)
+	o, _ := s.origins().Of(ctx, sid)
+	return o.OnMachine(machine, func(machine, noted string) bool { return s.canonical(noted) == machine }) && cardpolicy.UnattendedOriginKind(o.Kind())
 }
 
 // internalReviewer never sends an approval back to the conversation that raised
@@ -201,7 +192,7 @@ func (s *Service) internalReviewerFor(ctx context.Context, ix proto.Interaction,
 		// Main's own cards fail closed without an independent reviewer: returning Main would self-approve.
 		return "", machine
 	}
-	// A standalone unattended OriginInbox card offloads to the independent background reviewer; unknown ownership or
+	// A standalone unattended conversationhistory.OriginInbox card offloads to the independent background reviewer; unknown ownership or
 	if cardpolicy.OffloadInboxToBackground(s.inboxRouteFacts(ctx, ix, d.ownership)) {
 		if id, machine, ok := s.resolveBackgroundReviewer(ctx, ix.SessionID); ok {
 			return id, machine
@@ -215,7 +206,7 @@ func (s *Service) internalReviewerFor(ctx context.Context, ix proto.Interaction,
 
 // inboxRouteFacts gathers the live origin and turn proofs for the pure offload decision.
 func (s *Service) inboxRouteFacts(ctx context.Context, ix proto.Interaction, ownership cardpolicy.InboxOwnership) cardpolicy.InboxRouteFacts {
-	inbox, known := s.inboxOrigin(ctx, ix.MachineID, ix.SessionID)
+	inbox, known := s.origins().Inbox(ctx, ix.MachineID, ix.SessionID)
 	permission, turnKnown, unattended := false, false, false
 	if ix.Kind == proto.IxPermission {
 		permission = true
@@ -245,7 +236,7 @@ func (s *Service) resolveBackgroundReviewer(ctx context.Context, sourceID string
 		}
 		return id, err
 	}
-	id, err := s.background.reviewer.Resolve(ctx, &s.background.mu, backgroundStartCooldown, snapshot, start)
+	id, err := s.background.ResolveReviewer(ctx, backgroundStartCooldown, snapshot, start)
 	cfg := s.settings(context.Background())
 	if !cardpolicy.BackgroundStartSucceeded(err, id, sourceID) || cfg.BackgroundSupervisor != id {
 		return "", s.canonical(cfg.MachineID), false
@@ -259,7 +250,7 @@ func (s *Service) migrateReplacedBackground(ctx context.Context, oldBG string) {
 		return
 	}
 	// Concrete retirement evidence for the evidence-only backstop sweep.
-	s.background.reviewer.Retire(oldBG)
+	s.background.MarkRetired(oldBG)
 	b := &s.supervise
 	b.dedupMu.Lock()
 	defer b.dedupMu.Unlock()
@@ -285,20 +276,17 @@ func (s *Service) reconcileStaleBackgroundRungs(ctx context.Context, cfg Setting
 		}
 		stale[id] = true
 	}
-	for _, id := range s.background.reviewer.Retired() {
+	for _, id := range s.background.RetiredIDs() {
 		add(id)
 	}
-	// An explicit outgrown mark (rounds.outgrown) is retirement evidence too.
-	for _, id := range s.background.backgroundOutgrownIDs() {
+	// An explicit outgrown mark (background.Book.Outgrown) is retirement evidence too.
+	for _, id := range s.background.OutgrownIDs() {
 		add(id)
 	}
 	// The outgrown retirement reservation (relayBook.replacing[id] > 0) is concrete evidence too.
-	r := &s.relays
-	r.mu.Lock()
-	for _, id := range r.replacingRefs().KeysLocked() {
+	for _, id := range s.relays.replacingRefs().Keys() {
 		add(id)
 	}
-	r.mu.Unlock()
 	for old := range stale {
 		if s.supervisionRoleOf(ctx, old).IsLeader() {
 			continue

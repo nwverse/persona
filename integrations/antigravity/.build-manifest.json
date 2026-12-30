@@ -40,9 +40,9 @@
       "outSha256": "ad41b02439763c34264e61ee7a99f2a0f26f2ac7e36ed5e3025023bbc6d2f117"
     },
     "src/errors.ts": {
-      "srcSha256": "cec9e44b408d773a30ee9d1dc446e2c8924e3c2a9d3b8a34210ac6f9b082c704",
+      "srcSha256": "8df4fd4abccab429d625e7f3aed080850605ec0bfa46444347e65d459be3138f",
       "out": "lib/errors.js",
-      "outSha256": "573f805cb782bd783085d0cd7e33816a4cdb071c69a5328f00c97fe797588e8e"
+      "outSha256": "ee493b74d95fa9560d526054c1200c0077eb011a9c620f9763c5665ba1d77368"
     },
     "src/file-links.ts": {
       "srcSha256": "3c80c25dab37ec617f56af68053a9e2e1b1967ca99c4efd6c96df9b2d0a8c8ba",
@@ -89,6 +89,11 @@
       "out": "lib/models.js",
       "outSha256": "6f0f5fa4d531390c210797b2310f3fb6d74881538a46b62d6c4e10c11ca4bfca"
     },
+    "src/navigation-prose.js": {
+      "srcSha256": "2a8beed4a3a4821a6ed6744fc1d2f46ef65263a029c37ce8cc147033bd4df35b",
+      "out": "lib/navigation-prose.js",
+      "outSha256": "ea9091204fb3772d7ea3ff5bfb5a3859ece30ceb10bff644b80e914b09f7076d"
+    },
     "src/oauth-account.js": {
       "srcSha256": "540244d06ccff6147838c6ab41d27ef7aebe2ee87f13873b97a90a905521a925",
       "out": "lib/oauth-account.js",
@@ -120,9 +125,9 @@
       "outSha256": "a5c1290abcb0ffef17ebaa9bc66f3def1a0ddb63ca061a2db3dbacf67bd7259f"
     },
     "src/prompt-session.ts": {
-      "srcSha256": "130a59d5a0c49eae18ff165f1a3c4cefd3260d791c287fcd9da86ac39a599045",
+      "srcSha256": "b3e188d6660d5fed7e35bca2bde918744dbe8ec093012159bbc7e5160196e28a",
       "out": "lib/prompt-session.js",
-      "outSha256": "d8a0aef75bdef415535dbee675071429119aaa5235c5fef82ef8747376195d3c"
+      "outSha256": "df9ae67b6c83b6fcde6740d49fd74dd519369c20faa802e2a20c06e33e5e4413"
     },
     "src/provider.js": {
       "srcSha256": "4c62f6cf51d6102e0ef8cf99315dde43b0378110be11f6957bfcdf94e941fa38",

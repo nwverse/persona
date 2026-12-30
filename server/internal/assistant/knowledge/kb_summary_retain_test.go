@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"slices"
 	"strings"
 	"testing"
@@ -71,14 +72,14 @@ func TestMemoryRetainSkipsClassifiedAndDeletedKBSummaries(t *testing.T) {
 	if _, err := e.DeleteProject("removed", time.Now()); err != nil {
 		t.Fatal(err)
 	}
-	stream := sourceEventHead(t, e, 3)
-	if n, err := consumeRetainTest(t, c, e, store, p.consumer, time.Now()); n != 3 || err != nil {
+	stream := sourceEventHead(t, e, 5)
+	if n, err := consumeRetainTest(t, c, e, store, p.consumer, time.Now()); n != 5 || err != nil {
 		t.Fatalf("settle ineligible receipts: %d, %v", n, err)
 	}
 	if len(checked) != 2 || !slices.Equal(checked[0], []string{"health"}) || !slices.Equal(checked[1], []string{"finance"}) {
 		t.Fatalf("retain did not check the current classification: %v", checked)
 	}
-	if position, err := store.KBEventCheckpoint(t.Context(), stream, p.consumer); err != nil || position != 3 {
+	if position, err := store.KBEventCheckpoint(t.Context(), stream, p.consumer); err != nil || position != 5 {
 		t.Fatalf("ineligible receipts blocked the queue: %d, %v", position, err)
 	}
 }
@@ -284,5 +285,200 @@ func TestAcceptedDecisionSharedOnlyWhileCurrent(t *testing.T) {
 	}
 	if _, status, err := e.Store.ReadSummaryRef(got[0].Ref); err != nil || status == kbwire.SourceAvailable {
 		t.Fatal("retired decision replayable", status, err)
+	}
+}
+
+func TestRetainBackgroundSummaries(t *testing.T) {
+	c, e, store, _ := newSourceEventHarness(t)
+	var got []kbwire.RetainMaterial
+	p := sharedSummaryWriter{&retainTestProvider{configured: true, consumer: "writer", write: func(_ kbwire.DurableEvent, m kbwire.RetainMaterial) error {
+		got = append(got, m)
+		return nil
+	}}}
+	c.BindExtensions(p)
+	if err := e.Store.PutProject(&kb.Project{Slug: "orchard", Name: "Orchard", Created: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	id := kb.ChatID("example", "thread")
+	if err := e.Store.PutChat(&kb.Chat{ID: id, Source: "example", SourceID: "thread", Connector: "example-connector"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Store.PutPerson(&kb.Person{ID: "editor", Name: "Editor", Note: "Maintains release notes."}); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err := e.Store.PutSummary(kb.KindProject, "orchard", "Project status"); err != nil {
+			t.Fatal(err)
+		}
+		if err := e.Store.PutSummary(kb.KindChat, id, "Chat status"); err != nil {
+			t.Fatal(err)
+		}
+		e.WritePersonSummary("editor")
+	}
+	if _, err := e.ApplyUserWithRetain(kb.KindPerson, "editor", kb.UserUpdate{Update: kb.Update{Note: "Maintains the handbook."}}); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := consumeRetainTest(t, c, e, store, p.consumer, time.Now()); n != 4 || err != nil || len(got) != 3 {
+		t.Fatalf("settled=%d delivered=%d err=%v", n, len(got), err)
+	}
+	if got[0].Ref.SourceID != "project:orchard" || got[0].Content != "Project status\n" || got[1].Ref.SourceID != kbwire.SourceID("chat:"+id) || got[1].Connector != "example-connector" ||
+		got[2].Ref.SourceID != "person:editor" || got[2].Context != "Person summary: Editor" || got[2].SharedWithWorkers || got[2].Project != "" || got[2].Content != e.Store.Summary(kb.KindPerson, "editor") || !strings.Contains(got[2].Content, "handbook") {
+		t.Fatal(got)
+	}
+}
+
+func TestRetainPersonSummaryRechecksAccess(t *testing.T) {
+	c, e, store, _ := newSourceEventHarness(t)
+	for _, id := range []string{"classified", "ignored", "restricted", "changed", "local", "ungranted", "guest"} {
+		person := &kb.Person{ID: id, Name: "Example"}
+		switch id {
+		case "classified":
+			person.SensitiveCategories = []string{"health"}
+		case "ignored":
+			person.Status = "ignored"
+		case "restricted":
+			chat := &kb.Chat{ID: kb.ChatID("example", "restricted"), Name: "Restricted", Kind: "dm", Source: "example", SourceID: "restricted"}
+			chat.SensitiveCategories = []string{"finance"}
+			if err := e.Store.PutChat(chat); err != nil {
+				t.Fatal(err)
+			}
+			person.Chats = []string{chat.ID}
+		}
+		if err := e.Store.PutPerson(person); err != nil {
+			t.Fatal(err)
+		}
+		if id == "local" || id == "ungranted" || id == "guest" {
+			apply := e.ApplyUserWithRetain
+			if id == "ungranted" {
+				apply = e.ApplyUser
+			}
+			if _, err := apply(kb.KindPerson, id, kb.UserUpdate{LocalOnly: id == "local", NotOwner: id == "guest", Update: kb.Update{Note: "Local note"}}); err != nil {
+				t.Fatal(err)
+			}
+		} else {
+			e.WritePersonSummary(id)
+		}
+	}
+	dispatched := false
+	p := &retainTestProvider{configured: true, consumer: "writer", beforeDispatch: func() {
+		dispatched = true
+		if _, err := e.ApplyUser(kb.KindPerson, "changed", kb.UserUpdate{SensitiveCategories: []string{"finance"}}); err != nil {
+			t.Fatal(err)
+		}
+	}, write: func(_ kbwire.DurableEvent, m kbwire.RetainMaterial) error {
+		t.Fatalf("sent restricted summary %s", m.Ref.SourceID)
+		return nil
+	}}
+	c.BindExtensions(p)
+	if n, err := consumeRetainTest(t, c, e, store, p.consumer, time.Now()); n != 3 || err != nil || !dispatched {
+		t.Fatal(n, err, dispatched)
+	}
+}
+
+type retiringSummaryWriter struct {
+	*retainTestProvider
+	retired []kbwire.SourceID
+	fail    bool
+}
+
+func (p *retiringSummaryWriter) SupersedeMemorySummary(_ context.Context, _ kbwire.EventConsumer, event kbwire.DurableEvent, ref kbwire.DurableSourceRef) error {
+	if len(event.SourceRefs) != 1 || !event.SourceRefs[0].Equal(ref) {
+		return kbwire.ErrSourceEventGap
+	}
+	if p.fail {
+		return context.DeadlineExceeded
+	}
+	p.retired = append(p.retired, ref.SourceID)
+	return nil
+}
+
+func TestRetainWithdrawsBlockedAndDeletedSummaries(t *testing.T) {
+	c, e, store, _ := newSourceEventHarness(t)
+	var writes int
+	p := &retiringSummaryWriter{retainTestProvider: &retainTestProvider{configured: true, consumer: "writer", write: func(_ kbwire.DurableEvent, _ kbwire.RetainMaterial) error { writes++; return nil }}}
+	c.BindExtensions(p)
+	putRetainSummary(t, e, "removed", "Before deletion", nil)
+	putRetainSummary(t, e, "classified", "Before classification", nil)
+	if err := e.Store.PutPerson(&kb.Person{ID: "editor", Name: "Editor"}); err != nil {
+		t.Fatal(err)
+	}
+	e.WritePersonSummary("editor")
+	consume := func() (int, error) { return consumeRetainTest(t, c, e, store, p.consumer, time.Now()) }
+	if n, err := consume(); n != 3 || err != nil || writes != 3 {
+		t.Fatal(n, err, writes)
+	}
+	if _, err := e.DeleteProject("removed", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.ApplyUser(kb.KindProject, "classified", kb.UserUpdate{SensitiveCategories: []string{"health"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Store.PutSummary(kb.KindPerson, "editor", "[用户原话] Private view"); err != nil {
+		t.Fatal(err)
+	} // i18n-ignore: profile marker
+	p.fail = true
+	if n, err := consume(); n != 0 || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatal(n, err)
+	}
+	p.fail = false
+	if n, err := consume(); n != 3 || err != nil || writes != 3 || !slices.Equal(p.retired, []kbwire.SourceID{"project:removed", "project:classified", "person:editor"}) {
+		t.Fatal(n, err, writes, p.retired)
+	}
+}
+
+func TestDiskSummaryPrivacyBlockAndRetry(t *testing.T) {
+	h := newFakeHub()
+	var logs []string
+	h.setLogf(func(format string, args ...any) {
+		logs = append(logs, fmt.Sprintf(format, args...))
+	})
+	c := &Component{host: h, memoryRetainer: &retainTestProvider{}}
+	st, err := kb.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.RecordSourceEvents = func() bool { return true }
+	e := &kb.Engine{Store: st}
+	if err := st.PutProject(&kb.Project{Slug: "bridge", Name: "Private title", Status: "active"}); err != nil {
+		t.Fatal(err)
+	}
+	path := st.Path(kb.KindProject, "bridge", "summary.md")
+	edit := func(body string, age time.Duration) *kbwire.RetainMaterial {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		stamp := time.Now().Add(-age)
+		if err := os.Chtimes(path, stamp, stamp); err != nil {
+			t.Fatal(err)
+		}
+		e.ReconcileProjectSummaries(t.Context())
+		events, err := st.SourceEventReceipts(0, 10)
+		if err != nil || len(events) == 0 {
+			t.Fatalf("read summary receipts: count=%d err=%v", len(events), err)
+		}
+		event := events[len(events)-1]
+		m, err := c.retainSummaryMaterial(t.Context(), e, "writer", event.SourceRefs[0], nil, event)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return m
+	}
+	if edit("Build contact +1 (202) 555-0142.", 2*time.Minute) != nil {
+		t.Fatal("privacy check allowed restricted content")
+	}
+	e.ReconcileProjectSummaries(t.Context())
+	sourceEventHead(t, e, 1)
+	const clean = "Build ready for review."
+	if m := edit(clean, time.Minute); m == nil || m.Content != clean {
+		t.Fatal("clean revision was not available for delivery")
+	}
+	sourceEventHead(t, e, 2)
+	want := []string{
+		"kb: retain position=1 status=sensitive",
+		"kb: project=bridge reason=summary_privacy_check",
+	}
+	if !slices.Equal(logs, want) {
+		t.Fatal("expected the retain outcome and a project privacy diagnostic without content")
 	}
 }

@@ -16,7 +16,9 @@ import (
 
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/localpath"
+	filelocal "github.com/nwverse/persona/server/internal/node/machineops/local"
 	"github.com/nwverse/persona/server/internal/node/machineops/local/machinefile"
+	"github.com/nwverse/persona/server/internal/node/workspace"
 )
 
 // What a client may look at by a path a conversation names (fs.stat, file.read, fs.list, downloads): anything the
@@ -227,7 +229,7 @@ func isManagerDir(dir string) bool {
 	case !st.Mode().IsRegular() || dataless(st):
 		return true
 	}
-	f, err := openNoBlock(p)
+	f, err := localpath.OpenNoBlock(p)
 	if err != nil {
 		return true // there, a plain file, and not readable here: as a manager's, to be safe
 	}
@@ -314,7 +316,7 @@ func (n *Node) dataDirs() []string {
 		}
 		dir = filepath.Clean(dir)
 		n.dataDirList = []string{fold(dir)}
-		if real := evalExistingPrefix(dir); real != "" && fold(real) != fold(dir) {
+		if real := workspace.EvalExistingPrefix(dir); real != "" && fold(real) != fold(dir) {
 			n.dataDirList = append(n.dataDirList, fold(real))
 		}
 	})
@@ -427,19 +429,9 @@ func stripWinExtendedPath(p string) string { return localpath.StripWinExtendedPa
 
 func longPath(p string) string { return localpath.LongPath(p) }
 
-// absPath makes a path absolute against the node's own working directory (a relative path asked with no cwd), with
-// Windows short names spelled out (longPath). The file tools resolve every client path through here, so the guard and
-// the operations see the names the entries have.
-func absPath(p string) string {
-	if a, err := filepath.Abs(p); err == nil {
-		return longPath(a)
-	}
-	return p
-}
-
 // statSafe is os.Stat through realPath; path is how it was asked (resolved, before links).
 func (n *Node) statSafe(path string) (string, os.FileInfo, error) {
-	real, err := n.realPath(absPath(path))
+	real, err := n.realPath(filelocal.AbsLocal(path))
 	if err != nil {
 		return "", nil, err
 	}

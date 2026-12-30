@@ -308,6 +308,8 @@ func TestInvalidDrainRequests(t *testing.T) {
 	h.extensionRoutes(mux)
 	for _, tc := range []struct{ method, path, body string }{
 		{"POST", "drain", `{"action":"other"}`},
+		{"POST", "drain", `{"action":"drain","extension_id":"worker"}`},
+		{"POST", "drain", `{"recording_writer":"legacy"}`},
 		{"POST", "drain", `{"timeout_ms":-1}`},
 		{"POST", "drain", `{"timeout_ms":600001}`},
 		{"GET", "drain-status?timeout_ms=bad", ""},

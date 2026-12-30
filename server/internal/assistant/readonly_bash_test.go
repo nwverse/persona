@@ -9,6 +9,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -106,7 +107,7 @@ func TestReadonlyTaskSafeBashNoCard(t *testing.T) {
 					callCtx, cancel := context.WithCancel(ctx)
 					defer cancel()
 					if tc.inbox {
-						callCtx = withInteractionOrigin(callCtx, OriginInbox)
+						callCtx = withInteractionOrigin(callCtx, conversationhistory.OriginInbox)
 					}
 					done := make(chan proto.Resolution, 1)
 					go func() {
@@ -114,9 +115,7 @@ func TestReadonlyTaskSafeBashNoCard(t *testing.T) {
 						done <- r
 					}()
 					synctest.Wait()
-					s.fleet.mu.Lock()
-					card := s.fleet.interactions[ix.ID]
-					s.fleet.mu.Unlock()
+					card, asked := s.fleet.cards.View(ix.ID)
 					switch tc.want {
 					case "deny":
 						var r proto.Resolution
@@ -125,7 +124,7 @@ func TestReadonlyTaskSafeBashNoCard(t *testing.T) {
 						default:
 							t.Fatalf("bash %q waited for a card, want refused at once", tc.cmd)
 						}
-						if card != nil {
+						if asked {
 							t.Fatalf("bash %q registered a card", tc.cmd)
 						}
 						if r.Allow == nil || *r.Allow || r.Message == "" {
@@ -137,7 +136,7 @@ func TestReadonlyTaskSafeBashNoCard(t *testing.T) {
 							t.Fatalf("guarded bash %q returned directly: %+v", tc.cmd, r)
 						default:
 						}
-						if card == nil || card.ix.ReadPathsUnconfirmed != tc.unproven {
+						if !asked || card.Ix().ReadPathsUnconfirmed != tc.unproven {
 							t.Fatalf("guarded bash %q did not register an approval card (or got the wrong unconfirmed note)", tc.cmd)
 						}
 						cancel()

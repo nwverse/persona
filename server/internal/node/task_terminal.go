@@ -234,7 +234,7 @@ func (n *Node) taskTerminalAtRest(ctx context.Context, target devicewire.TaskTer
 func (n *Node) taskTerminalLocallyIdle(target devicewire.TaskTerminal, agent host.Agent) bool {
 	id, pane := target.SessionID, target.PaneID
 	st, mine := n.state.get(id)
-	status := n.liveStatus(id, agent, time.Now())
+	status := n.liveStatusIn(id, agent, time.Now(), nil)
 	if !mine || st.Pane != pane || st.PendingSwitch != nil || st.StopCause != proto.StopUnknown ||
 		(status != proto.StatusDone && status != proto.StatusIdle) || n.restarting(id) || n.isAssistantSession(id) {
 		return false
@@ -244,16 +244,17 @@ func (n *Node) taskTerminalLocallyIdle(target devicewire.TaskTerminal, agent hos
 	}
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	if current, ok := n.panes.AgentOK(id); ok && current.PaneID != pane {
+	v := n.panes.View()
+	if current, ok := v.AgentOK(id); ok && current.PaneID != pane {
 		return false
 	}
-	for sid, a := range n.panes.Agents() {
+	for sid, a := range v.Agents() {
 		if sid != id && a.PaneID == pane {
 			return false
 		}
 	}
 	_, kept := n.keptStarts[pane]
-	return !n.driving[id] && n.panes.Session(pane) == id && !kept && n.panes.Wait(pane) == nil &&
+	return !n.driving[id] && v.Session(pane) == id && !kept && v.Wait(pane) == nil &&
 		n.terms[id] == nil && n.terms[panePrefix+pane] == nil
 }
 

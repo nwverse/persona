@@ -583,7 +583,7 @@ What a hit would save, measured the same day with the build already cached (110 
 guard packages check-fast runs on every server change took 12 s uncached and 1 s cached, and its guard tests 10 to
 14 s uncached. Only packages the change did not reach can hit at all: the edited package and every package that imports
 it get a new test binary and run again. Caching also changes the run itself: `go test` passes `-test.testlogfile` only
-when the result may be cached, and `internal/modules/office/office` failed only in that mode, because a test that lowered the file size
+when the result may be cached, and the Office generator tests (now in `server/extensions/office`) failed only in that mode, because a test that lowered the file size
 limit also cut off that log (#8962, fixed by #8968).
 
 - Keep `-count=1` in every command whose result is reported as verification, and in any new entry point. A plain
@@ -1884,7 +1884,22 @@ A runner reports its CLI's exit first, then writes its exit evidence and removes
 that report on at once, and a stop that returned on it left the runner writing under `run/runners` while the test
 removed its home: `shortTempDir cleanup: … directory not empty`. How often depends on the disk, since the evidence is
 synced: none in 150 runs with `/tmp` in memory, one in ten on ext4. A stop that promises the process is gone therefore
-waits for two signals, `exited` and then `cleaned` (`ReportExit`, `W123StopAndWait`), and a process stays in
-`liveAssistants` until the second. To hold a real runner between the two in a test, connect to its control socket and
+waits for two signals, `exited` and then `cleaned` (`ReportExit`, `StopAndWait`), and a process stays among
+the live ones (`EachLive`) until the second. To hold a real runner between the two in a test, connect to its control socket and
 say nothing: it waits for that controller before it cleans up (`end_runner_test.go` in
 `server/internal/node/integration/sessionops`). A longer run on a fast disk proves nothing.
+
+## A cache saved only after a pass can never start (2026-12-28)
+
+The hosted server jobs saved their Go build cache under `if: success()`. From nothing, `go vet` alone outlasted its 600 s
+and the test shards their limits, so no job passed, none saved, and the next run started from nothing again: all 28 server
+jobs of four daily runs restored no cache. Raising limits (#28111, #28119) did not end it, since the tree kept growing.
+
+- Go's build cache is addressed by content, so a failed or stopped run's entries are safe to keep: save under `always()`.
+  A `go vet` stopped after 60 s left 657 of about 1,140 compiled packages, and the next run compiled only the other 484.
+- A cache nobody hits is silent. Look for `Cache not found` in the restore step before tuning anything after it.
+- Go caches compiled packages, never a linked test binary. A `go test -list '^$'` to warm up links every binary and the test
+  run links it again; `go list -export -test` compiles the same and links nothing.
+- Checks and tests in one job hide each other: `node` and `other` ran no shard at all in those four runs, because a check
+  before it failed or timed out each time. In the same way one unformatted file ended the build lane before it compiled
+  anything, so the lane checks formatting last.

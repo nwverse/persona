@@ -512,7 +512,7 @@ class ReleaseWorkflowTests(unittest.TestCase):
         )
         gate_job = self.publish["jobs"]["darwin-sign-gate"]
         self.assertEqual(gate_job["needs"], ["source", "authorize"])
-        self.assertEqual(gate_job["runs-on"], "ubuntu-latest")
+        self.assertEqual(gate_job["runs-on"], "persona-linux-fast")
         self.assertEqual(gate_job["timeout-minutes"], "5")
         self.assertEqual(gate_job["environment"], "persona-desktop-release")
         self.assertEqual(gate_job["outputs"], {"enabled": "${{ steps.gate.outputs.enabled }}"})
@@ -656,6 +656,18 @@ class ReleaseWorkflowTests(unittest.TestCase):
         self.assertEqual(stable['if'], "needs.authorize.outputs.channel == 'release'")
         self.assertIn('--manifest release/downloads/latest.json', stable['run'])
 
+    def test_beta_pointer_publication_keeps_ancestry_history_and_origin_main(self):
+        steps = self.publish["jobs"]["cli-web"]["steps"]
+        checkout = next(step for step in steps if step.get("uses") == "actions/checkout@v4")
+        self.assertEqual(checkout["with"].get("fetch-depth"), "0")
+        self.assertEqual(checkout["with"].get("filter"), "blob:none")
+        beta = next(step for step in steps
+                    if step.get("name") == "Advance only the authenticated beta pointer")
+        self.assertEqual(beta["if"], "needs.authorize.outputs.channel == 'beta'")
+        self.assertIn("git fetch --no-tags origin main", beta["run"])
+        self.assertLess(beta["run"].index("git fetch --no-tags origin main"),
+                        beta["run"].index("beta_channel_release.py"))
+
     def test_schedule_pins_newest_full_green_ci_commit_and_keeps_merge_vs_target_distinct(self):
         schedule_text = SCHEDULE.read_text()
         schedule = yaml.load(schedule_text, Loader=yaml.BaseLoader)
@@ -691,14 +703,22 @@ class ReleaseWorkflowTests(unittest.TestCase):
     def test_ios_testflight_release_workflows_use_xcode_27_for_duo_sdk(self):
         self.assertEqual(self.pr["jobs"]["cli-web"]["runs-on"], "macos-latest")
         cases = (
-            ("release-pr.yml", self.pr["jobs"]["apple"], "Archive, export and upload the formal iPhone/Watch build"),
+            (
+                "release-pr.yml",
+                self.pr["jobs"]["apple"],
+                "Archive and export the formal iPhone/Watch IPA",
+                "Persist the exported signed IPA before ASC upload",
+                "Upload the formal iPhone/Watch IPA to TestFlight",
+            ),
             (
                 "ios-release.yml",
                 self.ios_release["jobs"]["ios-testflight-release"],
-                "Archive, export and upload the formal iPhone/Watch build to TestFlight",
+                "Archive and export the formal iPhone/Watch IPA",
+                "Persist the exported signed IPA before ASC upload",
+                "Upload the signed iPhone/Watch IPA to TestFlight",
             ),
         )
-        for workflow_name, job, archive_step_name in cases:
+        for workflow_name, job, archive_step_name, persist_step_name, upload_step_name in cases:
             with self.subTest(workflow=workflow_name):
                 self.assertEqual(job["runs-on"], "xcode-27")
                 steps = job["steps"]
@@ -706,7 +726,11 @@ class ReleaseWorkflowTests(unittest.TestCase):
                     step for step in steps if step.get("name") == "Select and verify Xcode 27 for native iPhone Duo SDK"
                 )
                 archive_step = next(step for step in steps if step.get("name") == archive_step_name)
+                persist_step = next(step for step in steps if step.get("name") == persist_step_name)
+                upload_step = next(step for step in steps if step.get("name") == upload_step_name)
                 self.assertLess(steps.index(select_step), steps.index(archive_step))
+                self.assertLess(steps.index(archive_step), steps.index(persist_step))
+                self.assertLess(steps.index(persist_step), steps.index(upload_step))
                 script = select_step["run"]
                 self.assertIn("/Applications/Xcode_27.2.app/Contents/Developer", script)
                 self.assertIn("/Applications/Xcode.app/Contents/Developer", script)
@@ -1003,7 +1027,7 @@ else:
         # the run: the upload output is teed into the evidence artifact and
         # merged into ios-testflight.json (#34601).
         steps = self.ios_release["jobs"]["ios-testflight-release"]["steps"]
-        upload = next(s for s in steps if s.get("name") == "Archive, export and upload the formal iPhone/Watch build to TestFlight")
+        upload = next(s for s in steps if s.get("name") == "Upload the signed iPhone/Watch IPA to TestFlight")
         self.assertIn("tee release-evidence/asc-upload.log", upload["run"])
         self.assertIn("pipefail", upload["run"])
         record = next(s for s in steps if s.get("name") == "Record the store verification evidence")

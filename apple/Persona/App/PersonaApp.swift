@@ -8,6 +8,7 @@ struct PersonaApp: App {
     @UIApplicationDelegateAdaptor(AppDelegate.self) private var delegate
     @State private var model = AppModel.shared
     @State private var foregroundGate = ForegroundRefreshGate()
+    @State private var recordingRecoveryGate = RecordingDayRecoveryGate()
     @State private var tier2Task: Task<Void, Never>?
     @Environment(\.scenePhase) private var phase
     #if DEBUG
@@ -85,7 +86,9 @@ struct PersonaApp: App {
                     if case .todo? = model.linkSheet { model.returnToStartIfHidden(.todos) }
                 }
                 #endif
-                .task(id: model.fleetLook) { LiveActivityController.shared.look(model.fleetLook) { model.fleetFaces } }
+                .task(id: model.fleetLook) {
+                    await LiveActivityController.shared.lookAsync(model.fleetLook, persona: model.persona, personas: model.personas)
+                }
                 .onOpenURL { url in
                     SDKOperations.switchInput("link") // a conversation it opens came from a link (#40918)
                     // A widget, the lock screen or a link brought the person in: the conversation they open reads the
@@ -156,7 +159,9 @@ struct PersonaApp: App {
                 // Tier 1 (always immediate): registry, live sockets, Live Activity, clipboard offer, and core refresh.
                 model.retryRegistry() // launched in the background before the first unlock: the pairing reads now
                 model.resumeLinks()
-                LiveActivityController.shared.look(model.fleetLook) { model.fleetFaces }
+                Task {
+                    await LiveActivityController.shared.lookAsync(model.fleetLook, persona: model.persona, personas: model.personas)
+                }
                 #if os(iOS)
                 ClipboardOfferWatcher.shared.returned(model) // copied something elsewhere: offer to send it to a computer
                 #endif
@@ -170,7 +175,9 @@ struct PersonaApp: App {
                 tier2Task?.cancel()
                 switch decision {
                 case .skip:
-                    break
+                    // Tier 2 may cool down, but a backgrounded recording lane still needs its foreground resume:
+                    // background() can cancel its worker and foreground() clears a 403 or model block.
+                    runRecordingDayForeground(fullSweep: false)
                 case .runNow:
                     runTier2Foreground()
                 case .deferBy(let delay):
@@ -199,6 +206,9 @@ struct PersonaApp: App {
                 ExtensionSurfaceForegroundRefresh.shared.cancel()
                 // All-day recording: a run or request in progress finishes only inside a grant of background time, and a
                 // model download a run started in front stops.
+                // Arm the next activation before calling background(): with no grant these methods cancel the worker,
+                // and a quick return may skip Tier 2.
+                recordingRecoveryGate.enteredBackground()
                 RecordingDayTranscriber.shared.background()
                 RecordingDaySync.shared.background()
                 RecordingDayAudioSync.shared.background()
@@ -230,9 +240,9 @@ struct PersonaApp: App {
         RecordingRollingKeeper.shared.schedule()
         // All-day recording: what waited while the app was away (a model can download now, a 403 pause ends), and
         // the audio past its retention.
-        RecordingDayTranscriber.shared.foreground()
-        RecordingDaySync.shared.foreground()
-        RecordingDayAudioSync.shared.foreground()
+        // A full Tier 2 sweep keeps visiting every lane, including its backoff and unsettled days; a skipped sweep
+        // uses the narrower recovery path below.
+        runRecordingDayForeground(fullSweep: true)
         RecordingDayKeeper.shared.schedule()
         // The home screen icon in step with the Avatar and Light & Dark (a scheme from a launch argument, a switch the system
         // cut short, the old App Icon setting); nothing happens when it already is, so no alert.
@@ -258,6 +268,37 @@ struct PersonaApp: App {
         // Island) ends now (#28350); with nothing left over no call manager is made.
         PersonaCalls.shared.recoverLeftovers()
         #endif
+    }
+
+    /// Resumes the all-day recording lanes without running the rest of Tier 2. The regular sweep visits every lane;
+    /// a skipped sweep resumes only the lanes armed by `background()` or currently holding a `403`/speech block.
+    @MainActor
+    private func runRecordingDayForeground(fullSweep: Bool) {
+        var blocked: Set<RecordingDayRecoveryLane> = []
+        if !fullSweep {
+            let transcriber = RecordingDayTranscriber.shared
+            if transcriber.blocked != nil || !transcriber.blockedLanguages.isEmpty {
+                blocked.insert(.transcriber)
+            }
+            if RecordingDaySync.shared.paused {
+                blocked.insert(.sync)
+            }
+            if RecordingDayAudioSync.shared.forbiddenPaused {
+                blocked.insert(.audioSync)
+            }
+        }
+        let due = fullSweep
+            ? recordingRecoveryGate.takeFullSweep()
+            : recordingRecoveryGate.takeRecovery(blockedLanes: blocked)
+        if due.contains(.transcriber) {
+            RecordingDayTranscriber.shared.foreground()
+        }
+        if due.contains(.sync) {
+            RecordingDaySync.shared.foreground()
+        }
+        if due.contains(.audioSync) {
+            RecordingDayAudioSync.shared.foreground()
+        }
     }
 }
 
@@ -590,7 +631,7 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         RecordingDayCatchUp.register()
         #endif
         #if os(iOS)
-        MeetingReplay.shared.clearEnded() // a replayed meeting tape (#10589) left from the last run leaves the recordings
+        RecordingLibrary.shared.whenLoaded { MeetingReplay.shared.clearEnded() } // a replayed meeting tape (#10589) left from the last run leaves the recordings
         #endif
         #if DEBUG
         RecordingSamples.showMeetingIfAsked() // `-showMeetingSample recording|paused|interrupted|minutes|pending|overview`
@@ -912,36 +953,48 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
                     )
                     return
                 }
-                #if os(iOS)
-                // A meeting's minutes (#3862 phase 6): the meeting's thread when its recording is on this phone; else, and
-                // from a hub that doesn't name it, the session the push names, as before.
-                if let recording = MeetingTalk.threadToOpen(pushedRecording, interaction: ixID, action: action,
-                                                            onPhone: { RecordingLibrary.shared.entry($0) != nil }) {
-                    MeetingRecorder.openMeeting(recording)
+                let finishNotification: @MainActor () -> Void = {
+                    #if os(iOS)
+                    // A meeting's minutes (#3862 phase 6): the meeting's thread when its recording is on this phone; else, and
+                    // from a hub that doesn't name it, the session the push names, as before.
+                    if let recording = MeetingTalk.threadToOpen(pushedRecording, interaction: ixID, action: action,
+                                                                onPhone: { RecordingLibrary.shared.entry($0) != nil }) {
+                        MeetingRecorder.openMeeting(recording)
+                        done()
+                        return
+                    }
+                    #endif
+                    // A push that names its page (#19126): the module that claims it opens it, else the app's own page
+                    // (#44786); else, and from a hub that doesn't name one, the session the push names, as before.
+                    if let pushedLink, ixID == nil, action != UNNotificationDismissActionIdentifier,
+                       let origin = waterOrigin.group(AppModel.shared), origin == AppModel.shared.hub?.group,
+                       AppModel.shared.openPushLink(pushedLink, modules: Modules.registry.handle) {
+                        done()
+                        return
+                    }
+                    // No interaction: a turn finished ("Done"), opened at its answer like from the list.
+                    if action != UNNotificationDismissActionIdentifier, let ref {
+                        let model = AppModel.shared
+                        SDKOperations.switchInput("link")
+                        model.openExternal(machineID: ref.machine, sessionID: ref.session, group: ref.sourceGroup(model), latestAnswer: ixID == nil)
+                    }
+                    #if os(iOS)
+                    if let workspaceRoute {
+                        WorkspaceStore.shared.openNotification(workspaceRoute, origin: waterOrigin, model: AppModel.shared)
+                    }
+                    #endif
                     done()
+                }
+                #if os(iOS)
+                if pushedRecording != nil, !RecordingLibrary.shared.isLoaded {
+                    Task { @MainActor in
+                        await RecordingLibrary.shared.waitForLoad()
+                        finishNotification()
+                    }
                     return
                 }
                 #endif
-                // A push that names its page (#19126): the module that claims it opens it, else the app's own page
-                // (#44786); else, and from a hub that doesn't name one, the session the push names, as before.
-                if let pushedLink, ixID == nil, action != UNNotificationDismissActionIdentifier,
-                   let origin = waterOrigin.group(AppModel.shared), origin == AppModel.shared.hub?.group,
-                   AppModel.shared.openPushLink(pushedLink, modules: Modules.registry.handle) {
-                    done()
-                    return
-                }
-                // No interaction: a turn finished ("Done"), opened at its answer like from the list.
-                if action != UNNotificationDismissActionIdentifier, let ref {
-                    let model = AppModel.shared
-                    SDKOperations.switchInput("link")
-                    model.openExternal(machineID: ref.machine, sessionID: ref.session, group: ref.sourceGroup(model), latestAnswer: ixID == nil)
-                }
-                #if os(iOS)
-                if let workspaceRoute {
-                    WorkspaceStore.shared.openNotification(workspaceRoute, origin: waterOrigin, model: AppModel.shared)
-                }
-                #endif
-                done()
+                finishNotification()
             }
         }
     }
