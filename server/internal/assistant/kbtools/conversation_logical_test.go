@@ -3,7 +3,9 @@ package kbtools
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -11,6 +13,8 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/durablehistory"
 	"github.com/nwverse/persona/server/internal/assistant/logicalhistory"
 	"github.com/nwverse/persona/server/internal/assistant/ports"
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
+	"github.com/nwverse/persona/server/internal/assistant/task/taskapp/roundbind"
 	"github.com/nwverse/persona/server/internal/assistantshare"
 	"github.com/nwverse/persona/server/internal/conversationlog/logwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -84,6 +88,215 @@ func (memoryPageHost) HistoryAnswer(_ context.Context, _, _ string, raw json.Raw
 	}
 	data, err := json.Marshal(map[string]any{"history": history, "from_seq": 0, "to_seq": last, "items": items})
 	return data, true, err
+}
+
+type pagedHistoryHost struct {
+	memoryPageHost
+}
+
+func (p pagedHistoryHost) HistoryAnswer(_ context.Context, _, _ string, raw json.RawMessage) (json.RawMessage, bool, error) {
+	var req struct {
+		SessionID string `json:"session_id"`
+		After     int    `json:"after_seq"`
+		Limit     int    `json:"limit"`
+	}
+	if err := json.Unmarshal(raw, &req); err != nil {
+		return nil, true, err
+	}
+	if req.SessionID == "side-chat" {
+		var items []proto.Item
+		for seq := 1; seq <= 10; seq++ {
+			at := time.Unix(int64(900+seq), 0)
+			if seq%2 == 1 {
+				text := fmt.Sprintf("Side question %d", seq)
+				items = append(items, proto.Item{ID: fmt.Sprintf("s%d", seq), ClientMsgID: fmt.Sprintf("cs%d", seq), Seq: seq, TS: at, Role: "user", Kind: proto.KindText, Text: text})
+			} else {
+				items = append(items, proto.Item{ID: fmt.Sprintf("s%d", seq), Seq: seq, TS: at, Role: "assistant", Kind: proto.KindText, Text: "Side answer"})
+			}
+		}
+		data, err := json.Marshal(map[string]any{"history": "h1", "from_seq": 1, "to_seq": 10, "items": items})
+		return data, true, err
+	}
+	// The active segment starts at logical offset 10; its physical sequences
+	// run 1..600 and are projected to logical 11..610.
+	const offset, total = 10, 600
+	after := max(0, req.After-offset)
+	end := min(total, after+max(1, req.Limit))
+	var items []proto.Item
+	for seq := after + 1; seq <= end; seq++ {
+		at := time.Unix(int64(1000+offset+seq), 0)
+		if seq%2 == 1 {
+			items = append(items, proto.Item{ID: fmt.Sprintf("u%d", seq), ClientMsgID: fmt.Sprintf("c%d", offset+seq), Seq: seq, TS: at, Role: "user", Kind: proto.KindText, Text: fmt.Sprintf("Question %d", offset+seq)})
+		} else {
+			items = append(items, proto.Item{ID: fmt.Sprintf("a%d", seq), Seq: seq, TS: at, Role: "assistant", Kind: proto.KindText, Text: fmt.Sprintf("Answer %d", offset+seq)})
+		}
+	}
+	data, err := json.Marshal(map[string]any{
+		"history": "h2", "from_seq": after, "to_seq": end, "items": items,
+		"more_after": end < total,
+	})
+	return data, true, err
+}
+
+type pagedMemoryStore struct {
+	memoryPageStore
+	receipts map[string][]db.AssistantShareReceipt
+	cards    map[[2]string][]db.InteractionRecord
+}
+
+func (s pagedMemoryStore) AssistantShareReceipts(_ context.Context, machine, session string) ([]db.AssistantShareReceipt, error) {
+	if session == "main-chat" {
+		var rows []db.AssistantShareReceipt
+		for seq := 11; seq <= 610; seq += 2 {
+			_, digest, ok := assistantshare.PrepareOwnerTypedReceipt(fmt.Sprintf("Question %d", seq))
+			if !ok {
+				return nil, fmt.Errorf("receipt %d", seq)
+			}
+			rows = append(rows, db.AssistantShareReceipt{ClientMsgID: fmt.Sprintf("c%d", seq), ContentDigest: digest})
+		}
+		return rows, nil
+	}
+	if session == "side-chat" {
+		var rows []db.AssistantShareReceipt
+		for seq := 1; seq <= 10; seq += 2 {
+			text := fmt.Sprintf("Side question %d", seq)
+			_, digest, ok := assistantshare.PrepareOwnerTypedReceipt(text)
+			if !ok {
+				return nil, fmt.Errorf("side receipt %d", seq)
+			}
+			rows = append(rows, db.AssistantShareReceipt{ClientMsgID: fmt.Sprintf("cs%d", seq), ContentDigest: digest})
+		}
+		return rows, nil
+	}
+	return nil, nil
+}
+
+func (s pagedMemoryStore) InteractionsPage(_ context.Context, q db.InteractionQuery) (db.InteractionPage, error) {
+	return db.InteractionPage{Records: s.cards[[2]string{q.Machine, q.Session}]}, nil
+}
+
+func (s pagedMemoryStore) ListTodoDecisionsByTodos(context.Context, []string) (map[string][]db.TodoDecisionRow, error) {
+	return map[string][]db.TodoDecisionRow{}, nil
+}
+
+type emptyAcceptanceHost struct{}
+
+func (emptyAcceptanceHost) Settings() roundbind.RoundStore { return nil }
+func (emptyAcceptanceHost) WaitsChanged()                  {}
+func (emptyAcceptanceHost) TaskSaved(db.TodoRow)           {}
+
+func pagedOwnerCard(id, matter, session string, at time.Time) db.InteractionRecord {
+	return db.InteractionRecord{
+		Status: "resolved", EndedBy: db.EndedByDevice, ResolvedAt: &at,
+		AnsweredVia: &db.CardAnswerer{Kind: db.AnsweredOnDevice, Owner: true},
+		Interaction: proto.Interaction{
+			ID: id, MachineID: "server", SessionID: session, Kind: proto.IxQuestion, ToolName: "ask_user", DecisionClass: proto.DecisionDirection,
+			CreatedAt: at.Add(-time.Hour), TaskTitle: matter,
+			Questions: []proto.Question{{Question: "Color?"}},
+		},
+		Resolution: &proto.Resolution{Answers: map[string]string{"Color?": "Blue"}},
+	}
+}
+
+func TestConversationLogicalHistoryPaginatesBeyondFiveHundredBlocks(t *testing.T) {
+	end := 10
+	first := logwire.Segment{ID: "one", Ordinal: 1, MachineID: "server", SessionID: "side-chat", State: "retired"}
+	first.FrozenEnd, first.SourceHistory = &end, "h1"
+	second := logwire.Segment{ID: "two", Ordinal: 2, MachineID: "server", SessionID: "main-chat", State: "active", Offset: end, SourceHistory: "h2"}
+	lc := db.LogicalConversation{MachineID: "server", SessionID: "main-chat", Epoch: 2, History: "combined", Segments: []logwire.Segment{first, second}}
+	receipts := map[string][]db.AssistantShareReceipt{
+		"server\x00side-chat": {{ClientMsgID: "h1"}},
+	}
+	cardAt := time.Unix(990, 0)
+	cards := map[[2]string][]db.InteractionRecord{
+		{"server", "main-chat"}: {pagedOwnerCard("ix-main", "Main matter", "main-chat", cardAt)},
+		{"server", "side-chat"}: {pagedOwnerCard("ix-side", "Side matter", "side-chat", cardAt)},
+	}
+	st := pagedMemoryStore{
+		memoryPageStore: memoryPageStore{row: &lc},
+		receipts:        receipts,
+		cards:           cards,
+	}
+	history := logicalhistory.New(pagedHistoryHost{}, nil)
+	own := func(context.Context, bool) ([]proto.Session, string, error) {
+		return []proto.Session{{MachineID: "server", SessionID: "main-chat", Assistant: true}}, "main-chat", nil
+	}
+	options := func(context.Context, bool) conversationhistory.Options {
+		return conversationhistory.Options{}.Logical(func(string, string) (*db.LogicalConversation, error) {
+			return &lc, nil
+		}, nil)
+	}
+	call := func(ctx context.Context, _ string, _ string, p any, out any) error {
+		after := p.(map[string]any)["after_seq"].(int)
+		page, err := history.Page(ctx, st, &lc, durablehistory.Params{After: &after, Limit: 256})
+		if err != nil {
+			return err
+		}
+		*out.(*durablehistory.Page) = page
+		return nil
+	}
+	titles := func(map[string]bool) (map[string]string, error) {
+		t.Fatal("no task decisions expected")
+		return nil, nil
+	}
+
+	book := acceptance.NewBook(emptyAcceptanceHost{}, nil, t.Logf)
+	cur := kbwire.ConversationCursor{}
+	seen := map[string]int{}
+	var texts []string
+	startAfters := []int{}
+	for page := 0; page < 20; page++ {
+		startAfters = append(startAfters, cur.After)
+		// The retain lane stops a read once the new page exceeds its character
+		// budget; that forces the outer call to resume from the returned cursor.
+		full := func(page []kbwire.ConversationLine) bool {
+			return len(page) >= 500
+		}
+		w, err := MemoryWindow(t.Context(), "server", "main-chat", time.Time{}, cur, full,
+			st, book, own, options, call, titles)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, line := range w.Lines {
+			id := string(line.ID)
+			seen[id]++
+			texts = append(texts, line.Text)
+		}
+		if !w.More {
+			// Window reads re-query task cards on every page; the retain lane
+			// filters them through its durable Done set. Messages must be unique.
+			messages, cards := 0, 0
+			for id, n := range seen {
+				if strings.HasPrefix(id, "card:") {
+					cards++
+					if n < 1 {
+						t.Fatalf("card %s missing", id)
+					}
+					continue
+				}
+				messages++
+				if n != 1 {
+					t.Fatalf("message %s delivered %d times", id, n)
+				}
+			}
+			if messages != 610 || cards != 2 {
+				t.Fatalf("expected 610 unique messages and 2 cards, got %d messages, %d cards", messages, cards)
+			}
+			joined := strings.Join(texts, "\n")
+			if !strings.Contains(joined, "Matter: Main matter") || !strings.Contains(joined, "Matter: Side matter") {
+				t.Fatalf("owner cards missing from their own segments: %v", texts)
+			}
+			if w.End.After != 610 {
+				t.Fatalf("final cursor after %d, want 610", w.End.After)
+			}
+			if startAfters[0] != 0 || startAfters[len(startAfters)-1] != 500 {
+				t.Fatalf("cursor did not advance across pages: %v", startAfters)
+			}
+			return
+		}
+		cur = w.End
+	}
+	t.Fatalf("history did not finish paging: %v", startAfters)
 }
 
 func TestConversationWaitsForAllBlocksInWorkingSequence(t *testing.T) {
