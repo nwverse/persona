@@ -1,3 +1,5 @@
+import { flushSync } from "react-dom";
+import { createRoot, type Root } from "react-dom/client";
 import { t } from "../i18n";
 import { appSocketReady, getState, isOpen } from "../lib/store";
 import {
@@ -13,29 +15,40 @@ let watchdog: FirstScreenWatchdog | null = null;
 let navigationKey = "";
 let removeBanner: (() => void) | null = null;
 
+function StallBanner({ phase, onRetry }: { phase: FirstScreenPhase; onRetry: () => void }) {
+  return (
+    <div
+      role="status"
+      data-first-screen-stall=""
+      data-phase={phase}
+      className="flex shrink-0 items-center justify-between gap-3 border-b border-line bg-inset px-3 py-2 text-xs text-ink-2"
+    >
+      <span className="min-w-0">{t("pageboundary.error_title")}</span>
+      <button
+        type="button"
+        data-ui-placement="core/devices.connection-details"
+        onClick={onRetry}
+        className="shrink-0 rounded-control border border-line bg-surface px-3 py-1 text-xs font-medium text-ink"
+      >
+        {t("pageboundary.reload")}
+      </button>
+    </div>
+  );
+}
+
 /** Adds a non-destructive status row above the page; only its button reloads. Returns a remover for tests. */
 export function mountFirstScreenStallBanner(
   phase: FirstScreenPhase,
   onRetry: () => void = () => location.reload(),
 ): () => void {
-  const row = document.createElement("div");
-  row.role = "status";
-  row.dataset.firstScreenStall = "";
-  row.dataset.phase = phase;
-  row.className = "flex shrink-0 items-center justify-between gap-3 border-b border-line bg-inset px-3 py-2 text-xs text-ink-2";
-
-  const text = document.createElement("span");
-  text.className = "min-w-0";
-  text.textContent = t("pageboundary.error_title");
-  const button = document.createElement("button");
-  button.type = "button";
-  button.dataset.uiPlacement = "core/devices.connection-details";
-  button.className = "shrink-0 rounded-control border border-line bg-surface px-3 py-1 text-xs font-medium text-ink";
-  button.textContent = t("pageboundary.reload");
-  button.addEventListener("click", onRetry);
-  row.append(text, button);
-  document.querySelector("main")?.prepend(row);
-  return () => row.remove();
+  const host = document.createElement("div");
+  document.querySelector("main")?.prepend(host);
+  const root: Root = createRoot(host);
+  flushSync(() => root.render(<StallBanner phase={phase} onRetry={onRetry} />));
+  return () => {
+    root.unmount();
+    host.remove();
+  };
 }
 
 function setStall(phase: FirstScreenPhase | null): void {
