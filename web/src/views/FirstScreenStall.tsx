@@ -41,7 +41,7 @@ function sync(): void {
     criticalDataReady: getState().loaded,
   };
   watchdog?.update(readiness);
-  if (firstScreenPhase(readiness) === null) setFirstScreenStall(null);
+  if (firstScreenPhase(readiness) === null) setStall(null);
 }
 
 /** Starts the post-mount controller once. Its bundle stays out of the startup chunk. */
