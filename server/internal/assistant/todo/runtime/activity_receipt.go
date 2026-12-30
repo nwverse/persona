@@ -83,7 +83,7 @@ func (l *activityLedger) covers(seen map[string]time.Time, checks []string) bool
 func (l *activityLedger) current() bool { return l.Open != nil && l.Open.At.After(l.Passed) }
 
 // observe takes in a look and reports whether the open notice still owes something to it.
-func (l *activityLedger) observe(f Failure, rows bool) bool {
+func (l *activityLedger) observe(f Failure, owner string, rows bool) bool {
 	if f.passed.After(l.Passed) {
 		l.Passed, l.Unsure = f.passed, false
 	}
@@ -93,13 +93,23 @@ func (l *activityLedger) observe(f Failure, rows bool) bool {
 	if l.covers(l.Told, f.checks) && (!rows || l.covers(l.Rowed, f.checks)) {
 		return false
 	}
-	if l.current() && !l.Open.Handed && !slices.ContainsFunc(f.checks, func(c string) bool {
-		return !slices.Contains(l.Open.Checks, c) && !l.covers(l.Told, []string{c})
-	}) {
-		return true
+	if l.current() && !l.Open.Handed {
+		if l.goesOn(f) {
+			return true
+		}
+		if l.Open.Owner != "" && l.Open.Owner != owner && f.at.Sub(l.Open.At) <= ownerWait {
+			return false // its message may be out already. What is new here still fails at the next look
+		}
 	}
 	l.Open = &openNotice{At: f.at, Checks: f.checks, Row: f.row, Detail: f.detail}
 	return true
+}
+
+// goesOn reports whether the open notice says all that is new in f.
+func (l *activityLedger) goesOn(f Failure) bool {
+	return !slices.ContainsFunc(f.checks, func(c string) bool {
+		return !slices.Contains(l.Open.Checks, c) && !l.covers(l.Told, []string{c})
+	})
 }
 
 func (l *activityLedger) mark(seen *map[string]time.Time, checks []string, at time.Time) {
@@ -128,6 +138,10 @@ func (l *activityLedger) stands(at time.Time, checks []string) bool {
 	})
 }
 
+// ownerWait is how long a notice stays with the task that began to hand it over. Its claim retries every pass, so after
+// this the task is gone and another takes over.
+const ownerWait = 15 * time.Minute
+
 // ErrNotSent is what deliver returns when the recipient can no longer take the notice: another may.
 var ErrNotSent = errors.New("the notice was not sent")
 
@@ -136,7 +150,12 @@ var ErrNotSent = errors.New("the notice was not sent")
 // the notice waits for the first task that can take it. filter: a muted item is not handed over. confirm asks the forge
 // again: a look that raced the pass found while sending may still show the failure from before it.
 func (o Outbox) RouteActivity(ctx context.Context, f Failure, owner string, filter bool, confirm func() (bool, error), takeover func() (Takeover, error), file func(Notice) (bool, error), deliver func(Notice) error) error {
-	l, due, err := o.openActivity(ctx, f, true, confirm, takeover)
+	if owner != "" {
+		if err := o.finishBefore(ctx, f, owner, deliver); err != nil {
+			return err
+		}
+	}
+	l, due, err := o.openActivity(ctx, f, owner, true, confirm, takeover)
 	if err != nil || !due {
 		return err
 	}
@@ -156,7 +175,7 @@ func (o Outbox) RouteActivity(ctx context.Context, f Failure, owner string, filt
 			l.Open.Handed = true
 			return
 		}
-		if l.Open.Owner == "" && owner != "" || filter && muted {
+		if owner != "" && (l.Open.Owner == "" || f.at.Sub(at) > ownerWait) || filter && muted {
 			l.Open.Owner = owner
 		}
 		if filter && muted {
@@ -185,26 +204,40 @@ func (o Outbox) TellActivity(ctx context.Context, f Failure, passes string, tell
 		return err
 	}
 	known := f.seen.After(f.passed) && before.Open == nil && before.Told == nil && before.Since.IsZero()
-	l, due, err := o.openActivity(ctx, f, false, nil, nil)
+	say := func(n Notice) error { return tell(n.At()) }
+	if err := o.finishBefore(ctx, f, "", say); err != nil {
+		return err
+	}
+	l, due, err := o.openActivity(ctx, f, "", false, nil, nil)
 	if err != nil || !due {
 		return err
 	}
 	var told error
 	if !known {
-		told = tell(l.Open.At)
+		told = say(Notice{*l.Open})
 	}
 	return o.finishActivity(ctx, f.key, *l.Open, told)
 }
 
+// finishBefore finishes the notice that owner began, whatever the later look f sees. It may have gone out with only the
+// answer lost: the outbox knows, and what it said must not be said again.
+func (o Outbox) finishBefore(ctx context.Context, f Failure, owner string, deliver func(Notice) error) error {
+	var l activityLedger
+	if _, err := o.settings.Setting(ctx, f.key, &l); err != nil || !l.current() || l.Open.Handed || l.Open.Owner != owner || !f.at.After(l.Open.At) || f.passed.After(l.Open.At) {
+		return err
+	}
+	return o.finishActivity(ctx, f.key, *l.Open, deliver(Notice{*l.Open}))
+}
+
 // openActivity records the look and pins the notice it goes on with, without a write when it owes nothing.
-func (o Outbox) openActivity(ctx context.Context, f Failure, rows bool, confirm func() (bool, error), takeover func() (Takeover, error)) (activityLedger, bool, error) {
+func (o Outbox) openActivity(ctx context.Context, f Failure, owner string, rows bool, confirm func() (bool, error), takeover func() (Takeover, error)) (activityLedger, bool, error) {
 	var l activityLedger
 	found, err := o.settings.Setting(ctx, f.key, &l)
 	if err != nil {
 		return l, false, err
 	}
 	l.upgrade(f)
-	if found && !l.observe(f, rows) {
+	if found && !l.observe(f, owner, rows) {
 		return l, false, nil
 	}
 	if l.Unsure && confirm != nil {
@@ -225,7 +258,7 @@ func (o Outbox) openActivity(ctx context.Context, f Failure, rows bool, confirm 
 			old.apply(l, &f)
 		}
 		l.Unsure = false
-		due = l.observe(f, rows)
+		due = l.observe(f, owner, rows)
 	})
 	return l, due, err
 }

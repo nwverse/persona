@@ -36,6 +36,7 @@ func TestRapidChecksAreAnnouncedOncePerPass(t *testing.T) {
 		var passed time.Time
 		filed, sent := map[string]time.Time{}, map[string]time.Time{} // check: its last item, its last message
 		seen := map[string]bool{}                                     // messages, by task and notice
+		busy := map[string]bool{}                                     // tasks with a message to finish: the others leave it alone for a while
 		fresh := func(what string, last map[string]time.Time, n runtime.Notice) {
 			var failing []string
 			if err := json.Unmarshal(n.Detail(), &failing); err != nil {
@@ -100,12 +101,16 @@ func TestRapidChecksAreAnnouncedOncePerPass(t *testing.T) {
 				err := look(task, able, at, failing, faults)
 				store.fail = false
 				if err != nil && rapid.Bool().Draw(t, "left to the next look") {
+					if able {
+						busy[task] = true
+					}
 					continue
 				}
+				delete(busy, task)
 				if err != nil && look(task, able, at, failing, 0) != nil {
 					t.Fatal("the replay failed too")
 				}
-				if slices.ContainsFunc(failing, func(c string) bool { return !filed[c].After(passed) || able && !sent[c].After(passed) }) {
+				if len(busy) == 0 && slices.ContainsFunc(failing, func(c string) bool { return !filed[c].After(passed) || able && !sent[c].After(passed) }) {
 					t.Fatalf("%v fail: items %v, messages %v, last pass %v", failing, filed, sent, passed)
 				}
 			case !runs:
@@ -163,5 +168,29 @@ func TestActivityTakesOverEarlierReceipts(t *testing.T) {
 				t.Fatalf("%d items and %d messages, want %d and %d", items, handed, tc.items, tc.handed)
 			}
 		})
+	}
+}
+
+// A task that began to hand a failure over and is gone does not keep it from the others.
+func TestActivityPassesOnFromATaskThatIsGone(t *testing.T) {
+	store := &settingRows{rows: map[string]json.RawMessage{}}
+	at, heard := time.Now().UTC(), ""
+	for _, look := range []struct {
+		task  string
+		after time.Duration
+		want  string
+	}{{"gone", 0, ""}, {"other", time.Minute, ""}, {"other", 20 * time.Minute, "other"}, {"other", 21 * time.Minute, "other"}} {
+		err := runtime.NewOutbox(store).RouteActivity(t.Context(), runtime.NewFailure("commit", at.Add(look.after), []string{"unit"}), look.task, true, nil, nil,
+			func(runtime.Notice) (bool, error) { return false, nil },
+			func(runtime.Notice) error {
+				if look.task == "gone" {
+					return errors.New("interrupted")
+				}
+				heard += look.task
+				return nil
+			})
+		if (err != nil) != (look.task == "gone") || heard != look.want {
+			t.Fatalf("after %s: heard by %q, want %q: %v", look.after, heard, look.want, err)
+		}
 	}
 }

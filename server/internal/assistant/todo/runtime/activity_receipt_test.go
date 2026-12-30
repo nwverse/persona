@@ -10,7 +10,7 @@ func TestInboxCISharedEpisode(t *testing.T) {
 	r := activityLedger{Told: map[string]time.Time{"unit": now}, Rowed: map[string]time.Time{"unit": now},
 		Open: &openNotice{At: now, Checks: []string{"unit"}, Owner: "one", Filed: true, Handed: true}}
 	look := func(at, passed time.Time) openNotice {
-		r.observe(NewFailure("", at, []string{"unit"}).PassedAt(passed), true)
+		r.observe(NewFailure("", at, []string{"unit"}).PassedAt(passed), "", true)
 		return *r.Open
 	}
 	if got := look(now.Add(time.Second), now.Add(-time.Second)); got.Owner != "one" || !got.Handed {
