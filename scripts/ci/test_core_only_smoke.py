@@ -169,6 +169,65 @@ class CoreOnlySmokeDiscoveryTests(unittest.TestCase):
             with self.assertRaises(smoke.Failed):
                 smoke.opt_in_ids(server)
 
+    def test_opt_in_ids_parses_legacy_alias_loop_and_rejects_unresolvable_append(self):
+        # Verify against real repo modapi.ExtensionAliases() which carries nested []string{...} literals.
+        self.assertEqual(smoke._legacy_opt_in_alias_ids(), {"weekly-review", "cache-monitor"})
+        self.assertEqual(smoke._settings_opt_in_ids(), {"weekly-review", "cache-monitor", "external-review"})
+
+        with tempfile.TemporaryDirectory() as work:
+            server = Path(work)
+            (server / "internal/modapi").mkdir(parents=True)
+            (server / "internal/assistant/settings").mkdir(parents=True)
+            (server / "internal/modules/all").mkdir(parents=True)
+            (server / "internal/modapi/modapi.go").write_text(
+                'package modapi\n'
+                'func OptInModules() []string { return []string{"health"} }\n'
+                'func ExtensionAliases() []ExtensionModule {\n'
+                '\treturn []ExtensionModule{\n'
+                '\t\t{ID: "weekly-review", Contributions: []string{"ui/reviews"}, RequiresHTTP: true, LegacyOptIn: true},\n'
+                '\t\t{ID: "briefing", Contributions: []string{"api/briefing"}, RequiresHTTP: true},\n'
+                '\t}\n'
+                '}\n',
+                encoding="utf-8",
+            )
+            (server / "internal/modules/all/externalreview.go").write_text(
+                "//go:build !persona_without_external_review && !persona_core_only\n"
+                "package all\nfunc init() { modules = append(modules, externalReviewMetadata{}) }\n",
+                encoding="utf-8",
+            )
+            (server / "internal/modules/all/weeklyreview.go").write_text(
+                "//go:build !persona_without_weekly_review && !persona_core_only\n"
+                "package all\nfunc init() { modules = append(modules, weeklyReviewMetadata{}) }\n",
+                encoding="utf-8",
+            )
+            (server / "internal/assistant/settings/module_switch.go").write_text(
+                'package settings\nconst externalReviewID = "external-review"\n'
+                "func ModuleOptIns(extra []string) []string {\n"
+                "\tvar legacy []string\n"
+                "\tfor _, alias := range modapi.ExtensionAliases() {\n"
+                "\t\tif alias.LegacyOptIn {\n"
+                "\t\t\tlegacy = append(legacy, string(alias.ID))\n"
+                "\t\t}\n"
+                "\t}\n"
+                "\tlegacy = append(legacy, externalReviewID)\n"
+                "\tout := append(legacy, modapi.OptInModules()...)\n"
+                "\treturn out\n}\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(smoke.opt_in_ids(server), ["external-review", "health", "weekly-review"])
+
+            (server / "internal/assistant/settings/module_switch.go").write_text(
+                "package settings\n"
+                "func ModuleOptIns(extra []string) []string {\n"
+                "\tvar legacy []string\n"
+                "\tlegacy = append(legacy, unknownHelper())\n"
+                "\tout := append(legacy, modapi.OptInModules()...)\n"
+                "\treturn out\n}\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(smoke.Failed):
+                smoke.opt_in_ids(server)
+
 
 if __name__ == "__main__":
     unittest.main()
