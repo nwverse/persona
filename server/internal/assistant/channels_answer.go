@@ -189,7 +189,7 @@ func (s *Service) checkChannelReceipt(ctx context.Context, t *channelbook.Turn, 
 		return
 	}
 
-	result, err := s.transcript(&snap).ReadReceiptOrLive(ctx, snap, look, step)
+	result, err := s.transcript(&snap).ReadReceiptOrLive(ctx, snap, look, step, func() bool { return t.RetryReceiptDeadline(channelpace.DeadlineReceiptRetries) })
 	if err != nil {
 		s.logf("channels: %s: read pending receipt: %v", snap.ID, err)
 	}

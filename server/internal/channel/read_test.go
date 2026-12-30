@@ -339,6 +339,16 @@ func TestReadTurnRejectsCrossGenerationPagination(t *testing.T) {
 		}
 	})
 
+	t.Run("rejects different client_msg_id with same text on base 0 first read", func(t *testing.T) {
+		src := &pagedSource{page: 2, history: "gen1", items: numbered(
+			userSays("other-msg", "same text"), agentSays("other answer"),
+		)}
+		r := &Run{MsgIDs: []string{"m1"}, Probe: "same text", Base: 0, BaseHistory: "gen1"}
+		if rd, err := ReadTurn(t.Context(), src, r); err != nil || rd.Found {
+			t.Fatalf("base 0 first read matched different client_msg_id: rd=%+v err=%v", rd, err)
+		}
+	})
+
 	t.Run("rejects different client_msg_id with same text on first read and rescan", func(t *testing.T) {
 		src := &pagedSource{page: 2, history: "gen2", items: numbered(
 			userSays("other-msg", "same text"), agentSays("other answer"),

@@ -289,6 +289,15 @@ func TestReadReceiptOrLiveRules(t *testing.T) {
 			wantNil:  true,
 			wantErr:  true,
 		},
+		{
+			name:     "EndGone is not deferred by live read",
+			look:     channel.Look{Now: now, Exists: false, Online: true},
+			deadline: true,
+			msgIDs:   []string{"m1"},
+			liveErr:  tempErr{"should not be called"},
+			wantLive: 0,
+			wantEnd:  channel.EndGone,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			liveCalls := 0
@@ -319,8 +328,11 @@ func TestReadReceiptOrLiveRules(t *testing.T) {
 				started = now.Add(-channel.RunMost - time.Second)
 			}
 			r := channel.Run{MsgIDs: tc.msgIDs, Probe: "q", Base: 0, BaseHistory: "gen1", Started: started, Seen: true, ReceiptPending: true}
+			if tc.name == "EndGone is not deferred by live read" {
+				r.Started = now.Add(-channel.MissingAfter - time.Second)
+			}
 			step := r.Check(tc.look)
-			res, err := tr.ReadReceiptOrLive(t.Context(), r, tc.look, step)
+			res, err := tr.ReadReceiptOrLive(t.Context(), r, tc.look, step, func() bool { return true })
 			if (err != nil) != tc.wantErr {
 				t.Fatalf("err=%v wantErr=%v", err, tc.wantErr)
 			}
@@ -338,4 +350,141 @@ func TestReadReceiptOrLiveRules(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestReadReceiptOrLiveRetryAndHistoryEdgeCases(t *testing.T) {
+	now := time.Date(2026, 12, 30, 10, 0, 0, 0, time.UTC)
+	look := channel.Look{Now: now, Exists: true, Online: true}
+	started := now.Add(-channel.RunMost - time.Second)
+	completed := []proto.Item{
+		{ID: "u1", Seq: 1, Role: "user", Kind: proto.KindText, Text: "q", ClientMsgID: "m1"},
+		{ID: "a2", Seq: 2, Role: "assistant", Kind: proto.KindText, Text: "recovered answer"},
+		{ID: "d3", Seq: 3, Role: "system", Kind: "turn_duration", TurnDuration: &proto.TurnDuration{UserItemID: "u1", DurationMS: 120}},
+	}
+
+	t.Run("consecutive transient errors recover within budget", func(t *testing.T) {
+		attempt, retries := 0, 0
+		tr := NewTranscript(func(ctx context.Context, _ string, method string, _ any, out any) error {
+			if method != assistantwire.DeviceSessionItems {
+				return nil
+			}
+			var p testPage
+			if histguard.LiveRead(ctx) {
+				attempt++
+				if attempt <= 2 {
+					return tempErr{"temporary"}
+				}
+				p = testPage{Items: completed, ToSeq: 3, History: "gen2"}
+			} else {
+				p = testPage{History: "gen1"}
+			}
+			b, _ := json.Marshal(p)
+			return json.Unmarshal(b, out)
+		}, "m", "s")
+		r := channel.Run{MsgIDs: []string{"m1"}, Probe: "q", BaseHistory: "gen1", Started: started, Seen: true, ReceiptPending: true}
+		step := r.Check(look)
+		retry := func() bool {
+			if retries >= 2 {
+				return false
+			}
+			retries++
+			return true
+		}
+		for i := range 2 {
+			res, err := tr.ReadReceiptOrLive(t.Context(), r, look, step, retry)
+			if res != nil || err == nil {
+				t.Fatalf("attempt %d: res=%+v err=%v, want deferred", i+1, res, err)
+			}
+		}
+		res, err := tr.ReadReceiptOrLive(t.Context(), r, look, step, retry)
+		if err != nil || res == nil || res.Answer != "recovered answer" || retries != 2 {
+			t.Fatalf("final: res=%+v err=%v retries=%d", res, err, retries)
+		}
+	})
+
+	t.Run("consecutive transient errors terminate when budget exhausted", func(t *testing.T) {
+		retries := 0
+		tr := NewTranscript(func(ctx context.Context, _ string, method string, _ any, out any) error {
+			if method != assistantwire.DeviceSessionItems {
+				return nil
+			}
+			if histguard.LiveRead(ctx) {
+				return tempErr{"still failing"}
+			}
+			b, _ := json.Marshal(testPage{History: "gen1"})
+			return json.Unmarshal(b, out)
+		}, "m", "s")
+		r := channel.Run{MsgIDs: []string{"m1"}, Probe: "q", BaseHistory: "gen1", Started: started, Seen: true, ReceiptPending: true}
+		step := r.Check(look)
+		retry := func() bool {
+			if retries >= DeadlineReceiptRetries {
+				return false
+			}
+			retries++
+			return true
+		}
+		for range DeadlineReceiptRetries {
+			res, err := tr.ReadReceiptOrLive(t.Context(), r, look, step, retry)
+			if res != nil || err == nil {
+				t.Fatalf("expected deferred while budget remains: res=%+v err=%v", res, err)
+			}
+		}
+		res, err := tr.ReadReceiptOrLive(t.Context(), r, look, step, retry)
+		if err == nil || res == nil || res.End != channel.EndGaveUp {
+			t.Fatalf("expected terminal EndGaveUp after budget exhausted: res=%+v err=%v", res, err)
+		}
+	})
+
+	t.Run("cached ErrHistoryChanged falls back to live and defers on double change", func(t *testing.T) {
+		cachedPages := []testPage{
+			{Items: []proto.Item{{ID: "u1", Seq: 1, Role: "user", Kind: proto.KindText, Text: "q", ClientMsgID: "m1"}}, MoreAfter: true, ToSeq: 1, History: "gen1"},
+			{Items: []proto.Item{{ID: "a2", Seq: 2, Role: "assistant", Kind: proto.KindText, Text: "bad"}}, MoreAfter: false, ToSeq: 2, History: "gen2"},
+			{Items: []proto.Item{{ID: "u1", Seq: 1, Role: "user", Kind: proto.KindText, Text: "q", ClientMsgID: "m1"}}, MoreAfter: true, ToSeq: 1, History: "gen2"},
+			{Items: []proto.Item{{ID: "a2", Seq: 2, Role: "assistant", Kind: proto.KindText, Text: "bad2"}}, MoreAfter: false, ToSeq: 2, History: "gen3"},
+		}
+		cIdx := 0
+		tr := NewTranscript(func(ctx context.Context, _ string, method string, _ any, out any) error {
+			if method != assistantwire.DeviceSessionItems {
+				return nil
+			}
+			var p testPage
+			if histguard.LiveRead(ctx) {
+				p = testPage{Items: completed, ToSeq: 3, History: "gen3"}
+			} else if cIdx < len(cachedPages) {
+				p = cachedPages[cIdx]
+				cIdx++
+			}
+			b, _ := json.Marshal(p)
+			return json.Unmarshal(b, out)
+		}, "m", "s")
+		r := channel.Run{MsgIDs: []string{"m1"}, Probe: "q", BaseHistory: "gen1", Started: started, Seen: true, ReceiptPending: true}
+		step := r.Check(look)
+		res, err := tr.ReadReceiptOrLive(t.Context(), r, look, step, func() bool { return true })
+		if err != nil || res == nil || res.Answer != "recovered answer" {
+			t.Fatalf("expected live recovery after cached ErrHistoryChanged: res=%+v err=%v", res, err)
+		}
+
+		// When live also keeps changing generation, defer instead of returning not_delivered while budget remains.
+		cIdx = 0
+		lIdx := 0
+		tr2 := NewTranscript(func(ctx context.Context, _ string, method string, _ any, out any) error {
+			if method != assistantwire.DeviceSessionItems {
+				return nil
+			}
+			var p testPage
+			if histguard.LiveRead(ctx) {
+				p = cachedPages[lIdx%len(cachedPages)]
+				lIdx++
+			} else {
+				p = cachedPages[cIdx%len(cachedPages)]
+				cIdx++
+			}
+			b, _ := json.Marshal(p)
+			return json.Unmarshal(b, out)
+		}, "m", "s")
+		res, err = tr2.ReadReceiptOrLive(t.Context(), r, look, step, func() bool { return true })
+		if res != nil || !errors.Is(err, channel.ErrHistoryChanged) {
+			t.Fatalf("expected deferred ErrHistoryChanged: res=%+v err=%v", res, err)
+		}
+	})
 }

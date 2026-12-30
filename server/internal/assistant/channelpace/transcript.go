@@ -51,9 +51,13 @@ func (t Transcript) ReadTurn(ctx context.Context, r *channel.Run) (channel.Readi
 	return rd, err
 }
 
+// DeadlineReceiptRetries bounds how many transient/history-changed errors may defer a deadline receipt read.
+const DeadlineReceiptRetries = 3
+
 // canLiveRead reports whether a missed saved-history lookup may fall back to the live transcript.
+// Missing sessions (!look.Exists) keep their EndGone / offline terminal path without forcing a live read.
 func canLiveRead(r *channel.Run, look channel.Look) bool {
-	return !look.Offline && (look.Exists || look.Online) && !r.Head && len(r.MsgIDs) > 0
+	return !look.Offline && look.Exists && !r.Head && len(r.MsgIDs) > 0
 }
 
 // transientReadError reports whether err should be retried on a later tick rather than terminating a receipt watch.
@@ -69,8 +73,8 @@ func transientReadError(err error) bool {
 	return errors.As(err, &timeout) && timeout.Timeout()
 }
 
-// ReadTurnOrLive reads r from the cached transcript first. When an online, non-head run with explicit client message
-// IDs is missing from the saved transcript, it re-reads the live source strictly by original client_msg_id.
+// ReadTurnOrLive reads r from the cached transcript first. When an online, existing, non-head run with explicit client
+// message IDs is missing from the saved transcript, it re-reads the live source strictly by original client_msg_id.
 func (t Transcript) ReadTurnOrLive(ctx context.Context, r *channel.Run, look channel.Look) (channel.Reading, error) {
 	rd, err := t.ReadTurn(ctx, r)
 	if err != nil || rd.Found || !canLiveRead(r, look) {
@@ -88,18 +92,30 @@ func (t Transcript) ReadTurnOrLive(ctx context.Context, r *channel.Run, look cha
 	return rd, nil
 }
 
-// ReadReceiptOrLive checks a pending receipt from the cached transcript first. When an online, non-head run with
-// explicit client message IDs is missing from the saved transcript, it re-reads the live source strictly by original
-// client_msg_id. Transient live-read errors defer the check so the next tick retries instead of reporting
-// not_delivered, while permanent errors still allow the deadline step to terminate the watch.
-func (t Transcript) ReadReceiptOrLive(ctx context.Context, snap channel.Run, look channel.Look, step channel.Step) (*channel.Result, error) {
+// ReadReceiptOrLive checks a pending receipt from the cached transcript first. When an existing, online, non-head run
+// with explicit client message IDs is missing from the saved transcript (or hits ErrHistoryChanged), it re-reads the
+// live source strictly by original client_msg_id. ErrHistoryChanged and transient live-read errors defer the check
+// while retry returns true (nil when unset on a deadline tick), and fall back to step's terminal result once the
+// retry budget is exhausted.
+func (t Transcript) ReadReceiptOrLive(ctx context.Context, snap channel.Run, look channel.Look, step channel.Step, retry func() bool) (*channel.Result, error) {
+	canRetry := func() bool { return retry != nil && retry() }
 	res, found, err := channel.ReadReceiptStatus(ctx, t, snap, look, step)
-	if err != nil || found || !canLiveRead(&snap, look) {
-		return res, err
+	if err != nil {
+		if !errors.Is(err, channel.ErrHistoryChanged) {
+			return res, err
+		}
+		if !canLiveRead(&snap, look) {
+			if step.Do != channel.Finish || canRetry() {
+				return nil, err
+			}
+			return res, err
+		}
+	} else if found || !canLiveRead(&snap, look) {
+		return res, nil
 	}
 	liveRes, _, liveErr := channel.ReadReceiptStatus(histguard.WithLiveRead(ctx), t, snap, look, step)
 	if liveErr != nil {
-		if step.Do != channel.Finish || transientReadError(liveErr) {
+		if step.Do != channel.Finish || (transientReadError(liveErr) && canRetry()) {
 			return nil, liveErr
 		}
 		return liveRes, liveErr
