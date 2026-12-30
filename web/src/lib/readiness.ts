@@ -10,6 +10,7 @@ import { isMainFirstScreenPending, whenStartupSidebar } from "./first-screen-gat
 import { onManagerChoice, shownManager } from "./manager-choice";
 import { navigate } from "./router";
 import { getState, hubHas, useStore } from "./store";
+import type * as Help from "./turn-error-help";
 
 export const READINESS_FEATURE = "assistant_readiness";
 export const READINESS_PATH = "/assistant/readiness";
@@ -273,9 +274,36 @@ export interface TurnFix {
   restore?: { label: string; run: () => void };
 }
 
-/** The codes that lib/turn-error-help.ts has a fix for. Until its chunk is in, a card with one of them offers no Retry, so
- *  that its button never changes under the pointer. */
+/** The codes with a fix. Until its words are in, a card with one of them offers no Retry, so that its button never changes
+ *  under the pointer. */
 export const TURN_FIX_CODES: ReadonlySet<string> = new Set(["not_logged_in", "auth_failed", "model_route", "tool_search_unsupported", "safeguards", "upstream_invalid_argument"]);
+
+/** A turn that ended on a model error the user must fix: the card's words and its button (4.4 "Model error"). A model
+ *  the chat can't run is fixed by picking another one for it (`pick_model`), not by adding a provider; a gateway that
+ *  refused on-demand tool loading gets a retry. `help` has the words (lib/turn-error-help.ts), which come after the first
+ *  screen (views/after-paint.tsx turnErrorHelp): no fix without them. */
+export function turnErrorFix(code: string | undefined, launcher: string | undefined, help: typeof Help | undefined): TurnFix | null {
+  const name = launcher?.trim() || undefined;
+  const words = help?.turnErrorWords(code, name);
+  if (!words) return null;
+  switch (code) {
+    case "not_logged_in":
+      return { ...words, action: "connect_model", launcher: name };
+    case "auth_failed":
+      return { ...words, action: "edit_provider", launcher: name };
+    case "model_route":
+      return { ...words, action: "pick_model", launcher: name };
+    case "tool_search_unsupported":
+      return { ...words, action: "retry" };
+    case "safeguards":
+    case "upstream_invalid_argument":
+      // The model service refused one request with its bare generic 400: nothing to set up, and no tier continues it by
+      // itself. Another model for this chat (its own panel), or simply another try; never model_route's card.
+      // A safeguards refusal (#38992) is the same choice, but its other try sends the message again.
+      return { ...words, action: "pick_model", launcher: name, retry: true, resend: code === "safeguards" };
+  }
+  return null;
+}
 
 // ── the store ───────────────────────────────────────────
 

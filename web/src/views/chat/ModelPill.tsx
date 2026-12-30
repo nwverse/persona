@@ -32,7 +32,7 @@ import { whenFirstMessages } from "../../lib/first-screen-gate";
 import {
   agentCatalogScope, assistantCatalogScope, assistantLaunchers, machineLauncherList, modelList, pendingView, pillView, readAgentLauncherNames, readAssistantLaunchers, readForPanel, readModels, readMainDefault, mainDefault, readSuperviseDefault, sessionModelHost, useRevisionReread, sessionSwitches, superviseDefault, useModelLists, currentModelRow, type PillSetup,
 } from "../../lib/session-models";
-import { TURN_FIX_CODES, type TurnFix } from "../../lib/readiness";
+import { TURN_FIX_CODES, turnErrorFix, type TurnFix } from "../../lib/readiness";
 import { launchModelForSession } from "../../lib/new-agent-open";
 import { speedId, startSpeedTier } from "../../lib/session-speed";
 import { LazyComposerQuotaRing } from "./LazyComposerQuotaRing";
@@ -435,7 +435,7 @@ export function useAssistantTurnFix(session: Session | undefined, on: boolean): 
   // the hub has no code for a safeguards refusal: its words say it (#38992), over a code read off the rest of them (a 429)
   const code = on && !session?.unlisted ? (safeguardsError(session?.turn_error) ? "safeguards" : session?.turn_error_code) : undefined;
   const help = turnErrorHelp.useModule(TURN_FIX_CODES.has(code ?? ""));
-  const fix = help?.turnErrorFix(code, session?.launcher) ?? null;
+  const fix = turnErrorFix(code, session?.launcher, help);
   if (!fix || !session || fix.action !== "pick_model") return fix;
   const { machine_id: mid, session_id: sid } = session;
   fix.onPickModel = () => requestModelPicker(assistantPickerKey(mid, sid));

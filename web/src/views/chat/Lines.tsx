@@ -9,7 +9,7 @@ import { ago, clock } from "../../lib/format";
 import { retryable, compactResendKind, CONTEXT_STALLED_CODE, CONTEXT_TOO_LONG_CODE, MEDIA_BUDGET_CODE, type APIErrorInfo } from "../../lib/api-errors";
 import type { RefusedTurn } from "./RefusalNotice";
 import type { RecoveryExhaustedView } from "../../lib/model-fallback";
-import { runAction, TURN_FIX_CODES, type TurnFix } from "../../lib/readiness";
+import { runAction, TURN_FIX_CODES, turnErrorFix, type TurnFix } from "../../lib/readiness";
 import { wakeSummary } from "../../lib/tasks";
 import { isInterruptNotice, type ChatLine, type OpenRecap, type Segment, type UserMessage } from "../../lib/turns";
 import { quotaLimitLabel } from "../../lib/usage-limit";
@@ -140,24 +140,30 @@ function LineBody({ line, mid, sid, streaming, streamingItemId, expandFold, assi
       // the limit wherever it is in the chat, not only on the latest turn (#26984).
       const limitText = limit || quotaLimitLabel(line.info.raw, line.item.ts);
       if (limitText) return <UsageLimitLine text={limitText} />;
-      return <APIErrorLine line={line} assistant={assistant} launcher={launcher} fix={fix} turnErrorCode={turnErrorCode} exhausted={exhausted} />;
+      // the fix points at Persona's model settings: only for Persona's own conversations
+      return (
+        <APIErrorCard
+          info={line.info}
+          count={line.count}
+          at={line.item.ts}
+          fix={assistant ? fix : null}
+          fixFor={assistant ? { launcher } : undefined}
+          turnErrorCode={turnErrorCode}
+          exhausted={exhausted}
+          refused={{ itemId: line.item.id }}
+        />
+      );
     }
   }
 }
 
-/** What to fix for an error: the session's own (`given`), else what the error's words say. It points at Persona's model
- *  settings: only for Persona's own conversations. `waiting`: there is a fix, and its words are not in yet
- *  (lib/turn-error-help.ts); the card then offers nothing else in its place. */
-function useErrorFix({ code, turnErrorCode, assistant, launcher, given }: { code?: string; turnErrorCode?: string; assistant?: boolean; launcher?: string; given?: TurnFix | null }): { fix: TurnFix | null; waiting: boolean } {
-  const wanted = Boolean(assistant) && !given && (TURN_FIX_CODES.has(code ?? "") || TURN_FIX_CODES.has(turnErrorCode ?? ""));
+/** What to fix for an error of a Persona conversation (`fixFor`): the session's own fix (`given`), else what the error's
+ *  words say. `waiting`: there is a fix, and its words are not in yet (lib/turn-error-help.ts); the card then offers
+ *  nothing else in its place. */
+function useErrorFix(code: string | undefined, turnErrorCode: string | undefined, fixFor: { launcher?: string } | undefined, given?: TurnFix | null): { fix: TurnFix | null; waiting: boolean } {
+  const wanted = Boolean(fixFor) && !given && (TURN_FIX_CODES.has(code ?? "") || TURN_FIX_CODES.has(turnErrorCode ?? ""));
   const help = turnErrorHelp.useModule(wanted);
-  return { fix: assistant ? given ?? help?.turnErrorFix(code, launcher) ?? null : null, waiting: wanted && !help };
-}
-
-/** The error where it is in the chat's record. */
-function APIErrorLine({ line, assistant, launcher, fix: given, turnErrorCode, exhausted }: Pick<LineProps, "assistant" | "launcher" | "fix" | "turnErrorCode" | "exhausted"> & { line: Extract<ChatLine, { kind: "apiError" }> }) {
-  const { fix, waiting } = useErrorFix({ code: line.info.code, turnErrorCode, assistant, launcher, given });
-  return <APIErrorCard info={line.info} count={line.count} at={line.item.ts} fix={fix} turnErrorCode={turnErrorCode} exhausted={fix || waiting ? null : exhausted} refused={{ itemId: line.item.id }} />;
+  return { fix: fixFor ? given ?? turnErrorFix(code, fixFor.launcher, help) : null, waiting: wanted && !help };
 }
 
 /** One readable outcome for a background round. Opening it shows the full transcript. */
@@ -390,7 +396,8 @@ export function ErrorBanner({ line, assistant, launcher, limit, fix, turnErrorCo
       <RefusalUpdatesPausedLine session={pausedUpdates.session} canEdit={pausedUpdates.canEdit} offline={pausedUpdates.offline} />
     </Suspense>
   ) : null;
-  const own = useErrorFix({ code: line.info.code, turnErrorCode, assistant, launcher, given: fix });
+  // the text-derived fix points at Persona's model settings: only for Persona's own conversations
+  const own = useErrorFix(line.info.code, turnErrorCode, assistant ? { launcher } : undefined, fix);
   const limitText = limit || quotaLimitLabel(line.info.raw, line.item.ts);
   if (limitText) return <>{<UsageLimitLine text={limitText} onDismiss={onDismiss} />}{pausedLine}</>;
   // Image-limit (#13045) and context-too-long (#24951) failures share the Compact-and-send-again recovery: no Fix-it
@@ -430,7 +437,11 @@ function UsageLimitLine({ text, onDismiss }: { text: string; onDismiss?: () => v
 /** A model API error (cindy's error notice): why, in words, whether it passes by itself under it, then its actions; the
  *  ids, the status code, how many times in a row and the original are under "Error details". One the user must fix (not
  *  signed in, a wrong key, a model that is not there) says so instead, with "Fix it" (docs/assistant/onboarding.md 4.4). */
-function APIErrorCard({ info, count, at, onRetry, onEditLastMessage, onCompactAndResend, compactingToResend, fix, turnErrorCode, onDismiss, exhausted, refused }: { refused?: RefusedTurn; info: APIErrorInfo; count: number; at?: string; onRetry?: () => void; onEditLastMessage?: () => void; onCompactAndResend?: () => void; compactingToResend?: boolean; fix?: TurnFix | null; turnErrorCode?: string; onDismiss?: () => void; exhausted?: RecoveryExhaustedView | null }) {
+function APIErrorCard({ info, count, at, onRetry, onEditLastMessage, onCompactAndResend, compactingToResend, fix: given, fixFor, turnErrorCode, onDismiss, exhausted: gaveUp, refused }: { refused?: RefusedTurn; info: APIErrorInfo; count: number; at?: string; onRetry?: () => void; onEditLastMessage?: () => void; onCompactAndResend?: () => void; compactingToResend?: boolean; fix?: TurnFix | null; fixFor?: { launcher?: string }; turnErrorCode?: string; onDismiss?: () => void; exhausted?: RecoveryExhaustedView | null }) {
+  // a record in the chat finds its fix by itself (`fixFor`); the banner has it already
+  const own = useErrorFix(info.code, turnErrorCode, fixFor, given);
+  const fix = fixFor ? own.fix : given;
+  const exhausted = fixFor && (fix || own.waiting) ? null : gaveUp;
   const compactKind = compactResendKind(info.code, turnErrorCode);
   const freshContext = compactKind === MEDIA_BUDGET_CODE || compactKind === CONTEXT_STALLED_CODE;
   let reason = fix ? fix.title : info.reason || t("chat-lines.reply_failed");
