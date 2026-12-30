@@ -11,6 +11,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/agentdelivery"
 	"github.com/nwverse/persona/server/internal/assistant/codereview"
+	dc "github.com/nwverse/persona/server/internal/assistant/dispatch/dispatchcontrol"
 	"github.com/nwverse/persona/server/internal/assistant/fleetstate"
 	"github.com/nwverse/persona/server/internal/assistant/launch/launchadapt"
 	"github.com/nwverse/persona/server/internal/assistant/models"
@@ -972,10 +973,11 @@ func (s *Service) sendReviewRework(ctx context.Context, turn *acceptance.Turn, t
 	ctx, stop := s.accept.StartRework(ctx, t.ID, codereview.ResumeWait+compactSendWait+time.Minute) // the longest resume, then its receipt
 	defer stop()
 	if retry != "" {
+		ctx = reworkescalation.WithQualityReworkCount(ctx, dc.QualityReworkCount(t.ReopenedAt, len(v.Reviews), reworkReviewReader(v)))
 		var err error
 		note, checks, err = records.ReworkInstructions(ctx, s.store(), t.ID, r.At, r.Round, r.Note, r.Checks)
 		if err != nil {
-			return "", reworkescalation.DeliveryError(s.lang(ctx), r.Round, err, false, r.Delivery.Attempt)
+			return "", reworkescalation.DeliveryError(ctx, s.lang(ctx), r.Round, err, false, r.Delivery.Attempt)
 		}
 	}
 	token := randomHex(12)
@@ -1018,7 +1020,7 @@ func (s *Service) sendReviewRework(ctx context.Context, turn *acceptance.Turn, t
 	turn.End()
 	sent, key, err := codereview.DeliverManual(ctx, token, randomHex(12), edit, func(c context.Context) (string, error) { return s.sendToTask(c, t, text) }, sendUnknown, s.logf)
 	if err != nil {
-		return "", reworkescalation.DeliveryError(s.lang(ctx), v.Round, err, sendUnknown(err), key)
+		return "", reworkescalation.DeliveryError(ctx, s.lang(ctx), v.Round, err, sendUnknown(err), key)
 	}
 	return reply(v.Round, cap, maxTotalReworkRounds, sent, r.ReworkKind, v.stalledReworkRounds(), modelLed, reworkescalation.QualityReworkCountFromContext(ctx)), nil
 }

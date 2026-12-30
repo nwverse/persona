@@ -2,6 +2,8 @@ package integration_test
 
 import (
 	"encoding/json"
+	"errors"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -66,6 +68,78 @@ func TestQualityReworkReminderFromTaskReview(t *testing.T) {
 		if !strings.Contains(last, want) {
 			t.Fatalf("agent rework template missing %q:\n%s", want, last)
 		}
+	}
+}
+
+// The reminder must survive delivery failure, an uncertain send and the one retry:
+// the round is already recorded even when the instructions never reach the agent.
+func TestQualityReworkReminderOnDeliveryFailureUnknownAndRetry(t *testing.T) {
+	s, hub, id, _ := setupSupervisedStaleEnv(t, `{"verdict":"done","reason":"done"}`)
+
+	review := func(args map[string]any) (string, error) {
+		t.Helper()
+		args["todo_id"] = id
+		args["verdict"] = "rework"
+		args["note"] = "Criterion still fails."
+		return runToolOn(t, s, "server", "main0001", "task_review", args)
+	}
+	quality := func() (string, error) {
+		return review(map[string]any{"rework_kind": "substantive_new", "quality_defect": true})
+	}
+	hasReminder := func(text string) bool {
+		return strings.Contains(text, "overall design") && strings.Contains(text, "single-point")
+	}
+
+	// External input does not count, so the first quality round stays silent.
+	if text, err := review(map[string]any{"rework_kind": "external_input"}); err != nil || hasReminder(text) {
+		t.Fatalf("external input must not remind: text=%q err=%v", text, err)
+	}
+	if text, err := quality(); err != nil || hasReminder(text) {
+		t.Fatalf("first quality failure must not remind: text=%q err=%v", text, err)
+	}
+
+	// Second quality round: the node is offline, so delivery fails but the round is recorded.
+	hub.mu.Lock()
+	hub.sendErr = errors.New("node box disconnected")
+	hub.mu.Unlock()
+	failed, err := quality()
+	if err == nil {
+		t.Fatalf("expected delivery failure receipt, got %q", failed)
+	}
+	if !strings.Contains(err.Error(), "did not receive") || !hasReminder(err.Error()) {
+		t.Fatalf("failed delivery receipt must carry the reminder:\n%v", err)
+	}
+	if strings.Count(err.Error(), "overall design") != 1 {
+		t.Fatalf("reminder must appear once in the failure receipt:\n%v", err)
+	}
+	keyMatch := regexp.MustCompile(`delivery_review_key=(rework:[0-9a-f]+)`).FindStringSubmatch(err.Error())
+	if keyMatch == nil {
+		t.Fatalf("failure receipt must keep the retry key:\n%v", err)
+	}
+
+	// The retry goes out once the node is back and must still carry the reminder, exactly once.
+	waitSettleUntil(t, "failed round ledger settles", 3*time.Second, func() bool {
+		cur := readStaleTodo(t, s, id)
+		return cur.Supervision != nil && cur.Supervision.State == "rework" && cur.Supervision.Round == 3
+	})
+	hub.mu.Lock()
+	hub.sendErr = nil
+	hub.mu.Unlock()
+	retried, err := review(map[string]any{"delivery_review_key": keyMatch[1]})
+	if err != nil {
+		t.Fatalf("retry should succeed: %v", err)
+	}
+	if !hasReminder(retried) || strings.Count(retried, "overall design") != 1 {
+		t.Fatalf("retry receipt must carry the reminder once:\n%s", retried)
+	}
+
+	// An uncertain send is a third receipt shape; the recorded round still reminds.
+	hub.mu.Lock()
+	hub.sendErr = errors.New("context deadline exceeded")
+	hub.mu.Unlock()
+	unknown, err := quality()
+	if err == nil || !strings.Contains(err.Error(), "unconfirmed") || !hasReminder(err.Error()) {
+		t.Fatalf("unknown delivery receipt must carry the reminder: text=%q err=%v", unknown, err)
 	}
 }
 

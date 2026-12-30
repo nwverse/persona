@@ -46,17 +46,24 @@ func StaleRetry(lang i18n.Lang, retry string, cause error) error {
 	return fmt.Errorf("%s: %w", i18n.T(lang, "assistant-tasks.rework_delivery_stale", nil), cause)
 }
 
-// DeliveryError distinguishes a refused send from a missing receipt after recording a round.
-func DeliveryError(lang i18n.Lang, round int, err error, unknown bool, retryKey string) error {
+// DeliveryError distinguishes a refused send from a missing receipt after recording a round. The round is already
+// accounted for, so the same quality reminder the delivered receipt carries is appended from the context count; the
+// retry key is unchanged.
+func DeliveryError(ctx context.Context, lang i18n.Lang, round int, err error, unknown bool, retryKey string) error {
 	args := i18n.Args{"round": round, "reason": err.Error()}
+	var text string
 	if unknown {
-		return errors.New(i18n.T(lang, "assistant-tasks.rework_delivery_unknown", args))
-	}
-	if retryKey != "" {
+		text = i18n.T(lang, "assistant-tasks.rework_delivery_unknown", args)
+	} else if retryKey != "" {
 		args["key"] = DeliveryKey(retryKey)
-		return errors.New(i18n.T(lang, "assistant-tasks.rework_delivery_retry", args))
+		text = i18n.T(lang, "assistant-tasks.rework_delivery_retry", args)
+	} else {
+		text = i18n.T(lang, "assistant-tasks.rework_delivery_failed", args)
 	}
-	return errors.New(i18n.T(lang, "assistant-tasks.rework_delivery_failed", args))
+	if reminder := QualityReminder(QualityReworkCountFromContext(ctx)); reminder != "" {
+		text += reminder
+	}
+	return errors.New(text)
 }
 
 // ReviewAgainNote ends every rework reply: the supervisor is told where its next look comes from. It is moved out of
