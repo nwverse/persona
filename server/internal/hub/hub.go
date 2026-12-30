@@ -30,6 +30,7 @@ import (
 	"github.com/nwverse/persona/server/internal/hub/sessioncache"
 	"github.com/nwverse/persona/server/internal/hub/taskcaps"
 	"github.com/nwverse/persona/server/internal/hub/taskcaps/phonefallback"
+	"github.com/nwverse/persona/server/internal/hub/transcripttext"
 	"github.com/nwverse/persona/server/internal/hub/updateprogram"
 	"github.com/nwverse/persona/server/internal/hubedge"
 	"github.com/nwverse/persona/server/internal/identity"
@@ -141,8 +142,10 @@ type Hub struct {
 	todoOwners   map[string]string // todo id -> manager id
 	todoAnswers  todoAnswers       // manager-tagged to-do lists, revalidated on each read
 
-	inboxForms   inboxForms   // the inbox lists' items as localized lately (inbox_forms.go)
-	inboxAnswers inboxAnswers // the merged inbox answer, reused while no manager's inbox moved (inbox_answers.go)
+	inboxForms     inboxForms             // the inbox lists' items as localized lately (inbox_forms.go)
+	inboxAnswers   inboxAnswers           // the merged inbox answer, reused while no manager's inbox moved (inbox_answers.go)
+	taskValidators federation.Validators  // which manager answers each merged task list was built from (task_reads.go)
+	replyNotices   transcripttext.Notices // what the managers' feeds said of placeholders' recovery notices (http.go)
 	// handoffRecorded: the refused approvals of hand-off cards recorded lately (secret_handoff.go).
 	handoffRecorded handoffRecorded
 
