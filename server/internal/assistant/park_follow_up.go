@@ -73,6 +73,9 @@ func (s *Service) parkedDueDelivered(ctx context.Context, list []superviseSignal
 			if p == nil || !p.DueDeliveredAt.IsZero() || g.Key != parkKey(p) && !strings.HasPrefix(g.Key, parkKey(p)+"#resend=") {
 				return false
 			}
+			if w := p.AgentWait; w != nil && w.Fallback && w.Outcome == agentWaitOutcomeTimeout && w.LastError != "" {
+				w.RefusalPending = !strings.Contains(g.Detail, agentWaitFallbackPrefix+w.LastError)
+			}
 			p.DueDeliveredAt = time.Now().UTC()
 			return true
 		})

@@ -370,3 +370,12 @@ func TakeDue[S any](pending map[string]S, waits map[string]bool, prepare func(S)
 	}
 	return ready, held
 }
+
+// ReceiptDetail saves the detail rendered for this park on this attempt. A refusal can
+// arrive after rendering, and another task in the same digest can have the same error.
+func ReceiptDetail(original string, entry prompts.SuperviseEntry) string {
+	if entry.Kind == "parked_due" {
+		return entry.Detail
+	}
+	return original
+}

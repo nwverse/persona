@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
+	"slices"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -11,21 +13,34 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 type refusedWaitHub struct {
 	*waitUntilIntegrationHub
-	waking  chan struct{}
-	release chan struct{}
-	notices []string
-	fail    bool
+	inFlight chan string
+	confirm  chan struct{}
+	waking   chan struct{}
+	release  chan struct{}
+	notices  []string
+	landed   []proto.Item
+	fail     bool
 }
 
 func (h *refusedWaitHub) DeviceCall(ctx context.Context, p assistant.DeviceCall) (json.RawMessage, error) {
 	switch p.Method {
 	case assistantwire.DeviceSessionItems:
-		return json.RawMessage(`{"items":[]}`), nil
+		raw, _ := json.Marshal(p.Params)
+		var page struct {
+			Session string `json:"session_id"`
+		}
+		if json.Unmarshal(raw, &page) != nil || page.Session != "lead0001" {
+			return json.RawMessage(`{"items":[]}`), nil
+		}
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		return json.Marshal(map[string]any{"items": h.landed})
 	case assistantwire.DeviceSessionSend, assistantwire.DeviceSessionSendOnce, assistantwire.DeviceAssistantSend:
 		raw, _ := json.Marshal(p.Params)
 		var m struct {
@@ -38,12 +53,22 @@ func (h *refusedWaitHub) DeviceCall(ctx context.Context, p assistant.DeviceCall)
 			<-h.release
 			return nil, &rpc.Error{Code: "not_running", Message: "the agent already exited", Data: json.RawMessage(`{"reason":"agent_exited"}`)}
 		}
+		if h.inFlight != nil && !h.fail {
+			select {
+			case h.inFlight <- m.Text:
+				<-h.confirm
+			default:
+			}
+		}
 		h.mu.Lock()
 		defer h.mu.Unlock()
 		h.notices = append(h.notices, m.Text)
 		if h.fail {
 			h.fail = false
 			return nil, errors.New("temporary delivery failure")
+		}
+		if h.inFlight != nil && len(h.landed) == 0 {
+			h.landed = append(h.landed, proto.Item{ID: "reminder", Role: "user", Kind: proto.KindText, Text: m.Text, TS: time.Now().UTC()})
 		}
 		return json.RawMessage(`{"ok":true,"queued":true,"queued_durable":true}`), nil
 	}
@@ -86,6 +111,13 @@ func auditRefusedWake(t *testing.T, outcome, order string) {
 		t.Fatal(err)
 	}
 	h := &refusedWaitHub{waitUntilIntegrationHub: hub, waking: make(chan struct{}), release: make(chan struct{}), fail: order == "retry" || order == "queued"}
+	flight := strings.TrimPrefix(order, "flight-")
+	var queued bool
+	if flight != order {
+		h.inFlight, h.confirm = make(chan string, 1), make(chan struct{})
+		queued = flight != "direct" && flight != "direct-restart" && flight != "retry" && flight != "parked"
+		h.fail = queued
+	}
 	start := func() func() {
 		s = newService(assistant.Options{Hub: h, Devices: &refusedWaitDevices{newWaitUntilDevices(hub), h}, Store: func() assistant.Store { return st }, Logf: safeTestLogf(t)})
 		ctx, cancel := context.WithCancel(t.Context())
@@ -125,6 +157,25 @@ func auditRefusedWake(t *testing.T, outcome, order string) {
 			t.Error("expected queued ordinary reminder")
 		}
 	}
+	if h.inFlight != nil {
+		advanceWaitClock(3 * time.Second)
+		if queued && len(h.notices) != 1 {
+			t.Error("missing failed first attempt")
+		}
+		if queued {
+			advanceWaitClock(35 * time.Second)
+		}
+		p := firstWaitReview(t, st, id)
+		t.Logf("during send told=%t delivered=%t", !p.DueAt.IsZero(), !p.DueDeliveredAt.IsZero())
+		var text string
+		select {
+		case text = <-h.inFlight:
+		default:
+		}
+		if !strings.Contains(text, "parked_due") || strings.Contains(text, "already exited") || !p.DueDeliveredAt.IsZero() || queued != !p.DueAt.IsZero() {
+			t.Error("expected generic reminder in flight")
+		}
+	}
 	var dueAt time.Time
 	if late {
 		p := firstWaitReview(t, st, id)
@@ -145,6 +196,50 @@ func auditRefusedWake(t *testing.T, outcome, order string) {
 	}
 	if reviews[0].AgentWait == nil || !reviews[0].AgentWait.Fallback || !strings.Contains(reviews[0].AgentWait.LastError, "already exited") {
 		t.Fatal("no fallback")
+	}
+	if h.inFlight != nil {
+		want := 1
+		var snapshot *waitUntilIntegrationStore
+		switch flight {
+		case "parked":
+			repark()
+			want = 0
+		case "retry":
+			h.fail = true
+		case "direct-restart", "restart", "accepted", "cancelled", "rework":
+			// Save the durable state while the relay is in flight. The replacement
+			// manager cannot see any subsequent writes from the original process.
+			snapshot = newWaitUntilIntegrationStore()
+			for key, raw := range st.RawPrefix("") {
+				snapshot.SetRaw(key, raw)
+			}
+			snapshot.todos, snapshot.agents = maps.Clone(st.todos), slices.Clone(st.agents)
+			if !strings.HasSuffix(flight, "restart") {
+				row.State = flight
+				reviews = append(reviews, assistant.TaskReview{Verdict: flight, At: time.Now()})
+				row.Reviews, _ = json.Marshal(reviews)
+				want = 0
+			}
+			snapshot.sups[id] = row
+		}
+		close(h.confirm)
+		synctest.Wait()
+		if snapshot != nil {
+			stop()
+			st = snapshot
+			stop = start()
+			synctest.Wait()
+		}
+		advanceWaitClock(45 * time.Second)
+		checkWaitNotices(t, h, want)
+		if want == 1 {
+			stop()
+			stop = start()
+			synctest.Wait()
+			advanceWaitClock(35 * time.Second)
+			checkWaitNotices(t, h, 1)
+		}
+		return
 	}
 	if outcome == "hit" && order != "during" && row.State != "pending_review" {
 		t.Fatalf("current hit did not request review: %s", row.State)
@@ -384,4 +479,13 @@ func TestWaitSupplementSuperseded(t *testing.T) {
 func TestWaitSupplementSchedule(t *testing.T) {
 	roundTimings(t)
 	synctest.Test(t, func(t *testing.T) { auditRefusedWake(t, "timeout", "late-schedule") })
+}
+
+func TestWaitRefusalInFlight(t *testing.T) {
+	roundTimings(t)
+	for _, stage := range []string{"direct", "queued", "retry", "direct-restart", "restart", "parked", "accepted", "cancelled", "rework"} {
+		t.Run(stage, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) { auditRefusedWake(t, "timeout", "flight-"+stage) })
+		})
+	}
 }
