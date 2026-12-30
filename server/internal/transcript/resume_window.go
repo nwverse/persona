@@ -5,6 +5,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -52,11 +53,47 @@ func ResumeWindow(items []proto.Item, id string, hash []byte, admitted time.Time
 	return items[match:], true
 }
 
-// Compare only visible user text. A cut inside an automatic handoff
-// can leave an empty prefix, which cannot exclude a repeated input.
+// possibleRepeat reports whether the uncut form of clip could still be full.
 func possibleRepeat(clip proto.Item, full string) bool {
-	prefix, _, _ := strings.Cut(DisplayUserPrompt(clip), clipNoteStart)
-	prefix = strings.TrimSpace(prefix)
-	return strings.HasPrefix(strings.TrimSpace(full), prefix) ||
-		strings.HasPrefix(strings.TrimSpace(StripAutomaticPromptContext(full)), prefix)
+	seen := strings.TrimSpace(withoutFinalNote(strings.TrimSpace(DisplayUserPrompt(clip))))
+	if strings.HasPrefix(strings.TrimSpace(full), seen) ||
+		strings.HasPrefix(strings.TrimSpace(StripAutomaticPromptContext(full)), seen) {
+		return true
+	}
+	if !contextCut(seen) {
+		return false
+	}
+	// The cut may have removed the line that identifies an automatic block,
+	// so only the words around the blocks can tell the inputs apart.
+	words := compat.StripContextBlocks(seen, "", true)
+	if open := nestedContextOpen.FindStringIndex(words); open != nil {
+		words = words[:open[0]]
+	}
+	return strings.HasPrefix(strings.TrimSpace(compat.StripContextBlocks(full, "", true)), strings.TrimSpace(words))
+}
+
+// withoutFinalNote removes only the note that ends s. A user can paste
+// text that already contains one, and what follows it is still visible.
+func withoutFinalNote(s string) string {
+	if i := strings.LastIndex(s, clipNoteStart); i >= 0 && !strings.Contains(s[i+1:], "\n") {
+		return s[:i]
+	}
+	return s
+}
+
+// contextCut reports a context block whose body was shortened in place, or
+// a leading automatic block that lost its closing tag.
+func contextCut(s string) bool {
+	for _, b := range compat.FindContextBlocks(s) {
+		if strings.Contains(s[b.OpenEnd():b.CloseAt()], clipNoteStart) {
+			return true
+		}
+	}
+	_, end := compat.FindLeadingContextBlocks(s)
+	open := automaticContextOpen.FindStringSubmatch(strings.TrimSpace(s[end:]))
+	if open == nil {
+		return false
+	}
+	attrs := strings.TrimSpace(open[1])
+	return strings.HasPrefix(attrs, `kind="context" title="`) || strings.HasPrefix(attrs, `kind="compaction-recovery" title="`)
 }
