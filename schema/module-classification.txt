@@ -759,6 +759,7 @@ go server/internal/builtinext core
 go server/internal/bus core
 go server/internal/buswire core
 go server/internal/cachewarm core
+go server/internal/capabilitywire core
 go server/internal/captureshost core
 go server/internal/captureshost/adapt core
 go server/internal/captureswire core

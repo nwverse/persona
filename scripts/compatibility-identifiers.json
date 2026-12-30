@@ -1188,15 +1188,6 @@
       "path_tokens": [],
       "external_refs": []
     },
-    "server/internal/assistant/owndb_test.go": {
-      "reason": "Baseline regression fixture or exact compatibility assertion for a persisted contract.",
-      "tokens": [
-        "jarvis",
-        "jarvis_manager"
-      ],
-      "path_tokens": [],
-      "external_refs": []
-    },
     "server/internal/assistant/settings/integration/settings_alias_test.go": {
       "reason": "Baseline regression fixture or exact compatibility assertion for a persisted contract.",
       "tokens": [
@@ -2533,6 +2524,23 @@
       "reason": "Baseline regression fixture or exact compatibility assertion for a persisted contract.",
       "tokens": [
         "jarvis"
+      ],
+      "path_tokens": [],
+      "external_refs": []
+    },
+    "server/internal/assistant/owndb/own_database_names_test.go": {
+      "reason": "Baseline regression fixture or exact compatibility assertion for a persisted contract.",
+      "tokens": [
+        "jarvis",
+        "jarvis_manager"
+      ],
+      "path_tokens": [],
+      "external_refs": []
+    },
+    "integrations/opencode/test/tools.test.js": {
+      "reason": "Baseline regression fixture or exact compatibility assertion for a persisted contract.",
+      "tokens": [
+        "env.JARVIS_HOME"
       ],
       "path_tokens": [],
       "external_refs": []
