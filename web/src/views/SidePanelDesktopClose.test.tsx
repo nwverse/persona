@@ -230,11 +230,11 @@ describe("SidePanel macOS Cmd+W close request handling", () => {
 
     // Open an ownerless link panel on Agent A, then navigate to Agent B which has no stored panel.
     act(() => openPanel({ kind: "link", url: "https://example.com" }, { push: false }));
-    expect(workspaceOf({ mid: "m1", sid: "s1", persona: false }).active).toBe("temp");
+    expect(workspaceOf({ mid: "m1", sid: "s1" }).active).toBe("temp");
 
     act(() => navigate({ name: "session", mid: "m1", sid: "s2" }));
     expect(getPanel()?.kind).toBe("link");
-    expect(workspaceOf({ mid: "m1", sid: "s2", persona: false }).active).toBeUndefined();
+    expect(workspaceOf({ mid: "m1", sid: "s2" }).active).toBeUndefined();
 
     // First Cmd+W must close the visible link panel instead of swallowing the shortcut.
     let handled = false;
