@@ -49,6 +49,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost"
 	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
 	"github.com/nwverse/persona/server/internal/node/agentexec/usagequota"
+	"github.com/nwverse/persona/server/internal/node/agentexec/usagequota/orchestrator"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/assistant/tuisubmit"
 	"github.com/nwverse/persona/server/internal/node/clipshare"
@@ -58,6 +59,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/hooks"
 	"github.com/nwverse/persona/server/internal/node/hooks/hookreceipt"
 	"github.com/nwverse/persona/server/internal/node/hubwatch"
+	"github.com/nwverse/persona/server/internal/node/larkgate"
 	"github.com/nwverse/persona/server/internal/node/machineops"
 	filelocal "github.com/nwverse/persona/server/internal/node/machineops/local"
 	"github.com/nwverse/persona/server/internal/node/mcpcatalog"
@@ -393,7 +395,7 @@ type Node struct {
 	oldCache        map[string]codexhistory.OpaqueEntry // opaque-id hits and misses, bounded by directory stamps and a one-minute TTL
 	takeovers       codexTakeovers
 	claudeTakeovers claudeTakeovers
-	usageWin        usageWindowsState // subscription rate-limit windows (usagewindows.go, #2432)
+	usageWindows    *orchestrator.Windows // subscription rate-limit windows (agentexec/usagequota, #2432)
 	machineID       string
 	channelStarts   channelStartBook  // receipts for plugin-channel first turns
 	echoes          echoLog           // sends tied to their transcript lines (echo.go)
@@ -554,17 +556,15 @@ type Node struct {
 	larkCfgTransport     uint64
 	larkCfgTransportLive bool
 	larkCfgTransportSeen bool
-	larkAllowed          map[string]bool
+	gateAlways           larkgate.Always // what "Always allow in this session" covers
 	// secrets is a test's own hand-offs; nil: the process's, shared by every connection (secretenv.go handoffs).
 	secrets *secretStage
-	// gp is the proxy that adds the gates' credentials, made at its first use (gateproxy.go, #1317).
-	gp *gateProxy
-	// lark-cli (larkcligate.go): each command's risk level as lark-cli reported it, where the binary is, and the login
-	// shell's PATH directories (larkLoginPATH, trustedPATH).
-	larkRisks    map[string]string
-	larkCLIPaths map[string]string
-	larkPATH     []string
-	larkPATHAt   time.Time
+	// gateProxies has the proxy that adds the gates' credentials when no process-long share owns one (gateOwner, #1317).
+	gateProxies larkgate.Gates
+	// sharedGates is the resident process's gate proxy from residentShare, shared by every connection generation;
+	// nil for a standalone/test Node, which uses gateProxies.
+	sharedGates *larkgate.Gates
+	larkKnown   larkgate.CLI // what this connection learned about lark-cli (larkCLI)
 
 	// assistantPrepared keeps each assistant directory's last prepare state (clicall.go).
 	assistantPrepared map[string]assistantPrepareState
@@ -874,9 +874,7 @@ func (n *Node) Serve(ctx context.Context, r io.Reader, w io.Writer, local *local
 	n.sessionConfigReady = make(chan struct{})
 	n.assistantConfigReady = make(chan struct{})
 	n.sessionListingPending.Store(true)
-	n.usageWin.mu.Lock()
-	n.usageWin.awaitingConfig = true
-	n.usageWin.mu.Unlock()
+	n.quotaWindows().AwaitConfig()
 	n.mu.Lock()
 	n.gateClosedSince, n.gateDropLogAt, n.gateDropCount, n.gateLoggedDrop = time.Now(), time.Time{}, 0, false
 	n.mu.Unlock()
@@ -950,7 +948,7 @@ func (n *Node) Serve(ctx context.Context, r io.Reader, w io.Writer, local *local
 	defer n.reload.peer(n.peer, nil)
 	// Existing runners can call their gate before the first new session starts.
 	// Bind once here so an old callback cannot switch a resident proxy back.
-	defer n.gates().cur.Bind(n).Release()
+	defer n.gates().Serve(gateHost{n})()
 	n.filesService().WatchStart(ctx, func(c any) { _ = n.peer.Notify(methodFsChanged, c) })
 	defer n.filesService().WatchClose()
 	if local != nil {
@@ -1004,7 +1002,7 @@ func (n *Node) Serve(ctx context.Context, r io.Reader, w io.Writer, local *local
 	}
 	go n.meterUsage(ctx, n.stateReady)
 	go n.backfillUsage(ctx, n.stateReady) // the days before the hub's history, once (usage_backfill.go)
-	go n.runUsageWindows(ctx)
+	go n.quotaWindows().Run(ctx)
 	go n.sampleMetrics(ctx)
 	go nodeerrors.Run(ctx, n.peer) // its own error reports, to the manager (nodeerrors.Report)
 	go n.watchPorts(ctx)
@@ -2319,17 +2317,15 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			n.applyGlobalHooks(*c.ClaudeGlobalHooks)
 		}
 		if c.UsageWindows != nil && !*c.UsageWindows { // stop collection before changing provider opt-outs
-			n.setUsageWindows(false)
+			n.quotaWindows().SetEnabled(false)
 		}
 		if disabledProviders != nil {
-			n.setUsageWindowsDisabledProviders(disabledProviders)
+			n.quotaWindows().SetDisabledProviders(disabledProviders)
 		} else if usageConfigWithoutValues {
-			n.usageWin.mu.Lock()
-			n.usageWin.awaitingConfig = false
-			n.usageWin.mu.Unlock()
+			n.quotaWindows().ConfigReady()
 		}
 		if c.UsageWindows != nil && *c.UsageWindows {
-			n.setUsageWindows(true)
+			n.quotaWindows().SetEnabled(true)
 		}
 		if c.AgentFilters != nil {
 			n.setAgentFilters(*c.AgentFilters)
@@ -2394,8 +2390,8 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			n.mu.Unlock()
 		}
 		return map[string]any{"claude_dirs": n.claudeConfigDirs()}, nil
-	case "usage.windows": // subscription rate-limit windows collected on this computer (usagewindows.go, #2432)
-		return n.usageSnapshot(), nil
+	case "usage.windows": // subscription rate-limit windows collected on this computer (#2432)
+		return n.quotaWindows().Snapshot(), nil
 	case "launchers.list":
 		if p.Source == proto.ExternalLauncherSource {
 			return n.externalLauncherList(ctx, p.Refresh)

@@ -5,6 +5,7 @@ import (
 	"time"
 
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	"github.com/nwverse/persona/server/internal/node/larkgate"
 )
 
 // A resident node keeps headless conversations across a hub restart/reconnect (docs/operations/hub-restart.md "Chats
@@ -42,17 +43,18 @@ type residentShare struct {
 	kept       *nodeassistant.Resident
 	recoveries *nodeassistant.Recoveries
 	warm       *nodeassistant.WarmPool
-	gates      *gateProxy
+	// gates is the process's gate proxy: the conversations kept hold their addresses at it (Node.gateOwner).
+	gates larkgate.Gates
 }
 
 func newResidentShare() *residentShare {
 	recoveries, warm := nodeassistant.NewRecoveries(), nodeassistant.NewWarmPool()
-	return &residentShare{kept: nodeassistant.NewResident(recoveries, warm), recoveries: recoveries, warm: warm, gates: newGateProxy()}
+	return &residentShare{kept: nodeassistant.NewResident(recoveries, warm), recoveries: recoveries, warm: warm}
 }
 
 // joins has n be one of its connections, before n serves.
 func (r *residentShare) joins(n *Node) {
-	n.handsOn, n.gp, n.assistantState.recoveries, n.assistantState.cacheWarm = r.kept, r.gates, r.recoveries, r.warm
+	n.handsOn, n.sharedGates, n.assistantState.recoveries, n.assistantState.cacheWarm = r.kept, &r.gates, r.recoveries, r.warm
 }
 
 // end ends what is kept, after the last connection handed it over.
@@ -61,7 +63,9 @@ func (r *residentShare) end() {
 		log.Printf("node: %d kept conversations still running after SIGKILL", left)
 	}
 	if armed, _, _ := runnerHandoverArmed(); !armed {
-		r.gates.sp.Close()
+		if sources := r.gates.Existing().Sources(); sources != nil {
+			sources.Close()
+		}
 	}
 }
 

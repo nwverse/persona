@@ -2251,7 +2251,7 @@ func (n *Node) AssistantLine(p *nodeassistant.Process, line []byte) {
 		n.recordClaudePromptSuggestion(p, ev.Suggestion)
 	case "rate_limit_event":
 		// the account's subscription windows after a reply (#12855, usagewindows_claudestream.go)
-		n.claudeStreamUsage(p.StartedWith().Launcher, p.ConfigDir(), line, time.Now())
+		n.quotaWindows().AcceptClaudeStream(p.StartedWith().Launcher, p.ConfigDir(), line, time.Now())
 	case "stream_event":
 		if ev.ParentToolUseID != nil && *ev.ParentToolUseID != "" {
 			// A subagent's stream (#4495): its words are not the conversation's live text, its start does not clear
@@ -2382,8 +2382,6 @@ func (n *Node) AssistantLine(p *nodeassistant.Process, line []byte) {
 	}
 }
 
-// showText adds delta to p's live text and sends it, or arms one trailing send while the stream is throttled, so the end
-// of a burst never waits for the next one (#6651).
 func (n *Node) showText(p *nodeassistant.Process, delta string, active bool) {
 	text, wait := p.TextAdded(delta, active)
 	if wait > 0 {

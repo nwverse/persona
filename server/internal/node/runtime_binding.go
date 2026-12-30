@@ -64,8 +64,8 @@ func (n *Node) useRuntimeHost(rh *RuntimeHost) {
 func (n *Node) runtimePeer() *rpc.Peer                 { return n.peer }
 func (n *Node) runtimePaths() (string, string, string) { return n.home, n.bin, n.dir }
 func (n *Node) gateReleaser() func([]string) {
-	if gp := n.existingGates(); gp != nil {
-		return gp.releaseSessions
+	if gp := n.gateOwner().Existing(); gp != nil {
+		return gp.ReleaseSessions
 	}
 	return nil
 }
@@ -230,7 +230,7 @@ func (n *Node) callRuntimeTool(ctx context.Context, reg *runtimeRegistry, h *run
 		}
 		if h.remoteAgent() {
 			reg.markRemote(p.SessionID)
-			n.gates().markRemote(p.SessionID)
+			n.gates().MarkRemote(p.SessionID)
 		}
 		return n.assistantGateTool(ctx, g, p.SessionID, p.Args), nil
 	}
@@ -314,7 +314,7 @@ func (n *Node) publishRuntimeList(h *runtimeConn, params json.RawMessage, list [
 	n.state.noteVisitorProcesses(n.runtimes.runsIn)
 	n.observeAgySessions(h, list)
 	n.agyResumeObserve(h, list)
-	n.noteAgyProfileTurns(h, list)
+	n.quotaWindows().NoteProfileTurns(h, list)
 	for _, id := range moved {
 		n.transcriptMoved(h, id)
 	}
