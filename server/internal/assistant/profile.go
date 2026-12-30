@@ -1435,6 +1435,7 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 	}
 	v.Leaders = s.listedDirectionLeaders(ctx, v.Leaders)
 	v.Lists.SetMigrated(false)
+	v.Lists.ClearGroupPinOrigins()
 	v.MainSelection, v.RoutineRelayPushQuiet = "", nil
 	sp := ""
 	if len(space) > 0 {
@@ -1650,7 +1651,7 @@ func (s *Service) viewConversations(ctx context.Context, v Settings, withArchive
 	host := sidebar.NewConversationViewHost(
 		s.device,
 		func(ctx context.Context, machine string) ([]proto.Session, bool) {
-			m, found := s.fleetMachine(machine)
+			m, found := s.fleetMachineByID(machine, false)
 			if !found {
 				return nil, false
 			}
@@ -1735,7 +1736,7 @@ func (s *Service) preserveOfflineConversations(ctx context.Context, v Settings, 
 			return s.fleet.rep.sessions
 		},
 		func(missing []string) map[[2]string]time.Time {
-			return s.seenTimesFor(missing)
+			return s.fleet.list.SeenForIDs(missing)
 		},
 		func(missing []string) map[string]time.Time {
 			return s.tasks.memory.LastActivity(missing)

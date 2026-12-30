@@ -11,6 +11,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/hostproc"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	localws "github.com/nwverse/persona/server/internal/node/taskworkspace/local"
 	"github.com/nwverse/persona/server/internal/proto"
 	repository "github.com/nwverse/persona/server/internal/repositorywire"
@@ -57,11 +58,20 @@ func (h localWorkspaceHost) RealPath(path string) (string, error) { return h.n.r
 func (h localWorkspaceHost) VisiblePath(path string) string       { return h.n.visiblePath(path) }
 func (h localWorkspaceHost) OffLimits(path string) error          { return h.n.offLimits(path) }
 func (h localWorkspaceHost) OffLimitsResolved(path string) error  { return h.n.offLimitsResolved(path) }
+func (h localWorkspaceHost) SessionScopeAllows(path string) bool  { return h.n.sessionScopeAllows(path) }
+func (h localWorkspaceHost) GuardAgentDirectory(ctx context.Context, path string) error {
+	return h.n.guardAgentDirectory(ctx, path)
+}
+func (h localWorkspaceHost) HomeSpelling(path string) string { return homeSpelling(path, h.n.home) }
+func (h localWorkspaceHost) ResolvePath(path string) string  { return h.n.resolvePath(path, "") }
+func (h localWorkspaceHost) FolderKey(path string) string {
+	return folderKey(sessionScopePathIn(path, nil))
+}
 func (h localWorkspaceHost) GuardRepoPath(root, path string) error {
 	return gitopsDeps{n: h.n}.GuardRepoPath(root, path)
 }
 func (h localWorkspaceHost) GitIdentity(ctx context.Context, path string) (proto.RepositoryIdentity, error) {
-	return h.n.gitIdentity(ctx, path)
+	return gitopsService(h.n).GitIdentity(ctx, path)
 }
 func (h localWorkspaceHost) ProcessBusy(ctx context.Context, path string) (bool, error) {
 	return processCwdsIn(ctx, path)
@@ -95,13 +105,20 @@ func (localWorkspaceHost) DesktopLauncher(launcher string) bool {
 	return isDesktopLauncher(launcher) || isCodexAppLauncher(launcher)
 }
 
-func (localWorkspaceHost) StartFailed(err error) bool { return startFailedForSure(err) }
+func (localWorkspaceHost) StartFailed(err error) bool { return sessionexec.StartFailedForSure(err) }
 func (h localWorkspaceHost) LaunchStopped(ctx context.Context, root, id string, confirmed, releasingTask bool) bool {
 	return h.n.workspaceLaunchStopped(ctx, root, id, confirmed, releasingTask)
 }
 
 func (h localWorkspaceHost) GitCall(ctx context.Context, verb string, params json.RawMessage) (any, error) {
-	return h.n.handleMethod(ctx, "git."+verb, params)
+	method := "git." + verb
+	// The git.backend.<verb> call has already passed handleMethod's shared admission, and BackendGit holds the
+	// workspace lock. Look the registered git.<verb> handler up directly instead of re-entering dispatch.
+	fn, ok := h.n.methods().request(method)
+	if !ok {
+		return nil, fmt.Errorf("unknown method %s", method)
+	}
+	return fn(ctx, params)
 }
 
 // Keep the complete session.start reply for the caller. Receipt checks need only the session.
@@ -330,7 +347,7 @@ func (n *Node) codexStopProof(ctx context.Context, id string, idleDaemon bool, s
 			return n.stopBaseClear(ctx, id, inWindow)
 		}
 		return !n.restarting(id) && !n.startingSessionHoldAfter(id, stopAt) && !n.withinStartWindowAfter(id, stopAt) &&
-			!n.resumePending(id) && !n.uncertainResumes.settling(id, time.Now()) && !n.codexAppServerActive(id)
+			!n.resumePending(id) && !n.uncertainResumes.Settling(id, time.Now()) && !n.codexAppServerActive(id)
 	}
 	observe := func(ctx context.Context, fn func(context.Context) bool) bool {
 		return n.execution().ObserveIdle(ctx, id, fn)
