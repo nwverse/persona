@@ -9,7 +9,6 @@ import { SCRIM_FADE, useLingers } from "./lib/lingers";
 import { PersonalTodosGate, TodosSplitGate } from "./views/TodosSplitGate";
 import { PageBoundary } from "./views/PageBoundary";
 import { useFirstScreenStall } from "./lib/use-first-screen-stall";
-import { reloadPage } from "./lib/chunk-recovery";
 import { PerAssistant } from "./views/PerAssistant";
 import { lazyDialog, OverlayBoundary, useOpened } from "./views/LazyOverlay";
 import { SplitDropZones } from "./views/after-paint";
@@ -1187,33 +1186,13 @@ function Shell({ onSignIn }: { onSignIn: () => void }) {
         )}
         {/* a narrow screen has no sidebar on screen: what a module keeps live away from its page is a strip over it (#20622) */}
         {narrow && <ShellLive place="top" />}
-        {firstScreenStall && (
-          <div
-            role="status"
-            data-first-screen-stall=""
-            data-phase={firstScreenStall}
-            className="flex shrink-0 items-center justify-between gap-3 border-b border-line bg-inset px-3 py-2 text-xs text-ink-2"
-          >
-            <span className="min-w-0">{t("app.first_screen_stall_detail")}</span>
-            <Button
-              tone="secondary"
-              size="sm"
-              icon="retry"
-              onClick={reloadPage}
-              data-ui-placement="core/shell.navigation-and-connection"
-              className="shrink-0"
-            >
-              {t("app.retry")}
-            </Button>
-          </div>
-        )}
         <Collapse open={conn !== "online" && loaded && !offline} lazy unclipped className="shrink-0">
           <div className="flex justify-center px-4 pt-2 pb-1">
             <ConnectionPill />
           </div>
         </Collapse>
         <div className="relative min-h-0 flex-1">
-          <PageBoundary page={routeKey} onError={markRouteError}><Suspense fallback={<PageLoading />}><PerAssistant route={route} commitRouteKey={routeKey} onRouteCommit={markRouteReady}>{main}</PerAssistant></Suspense></PageBoundary>
+          <PageBoundary page={routeKey} onError={markRouteError} stalledPhase={firstScreenStall}><Suspense fallback={<PageLoading />}><PerAssistant route={route} commitRouteKey={routeKey} onRouteCommit={markRouteReady}>{main}</PerAssistant></Suspense></PageBoundary>
           {!narrow && route.name === "session" && <SingleChatSplitDropDock mid={route.mid} sid={route.sid} />}
         </div>
         {/* Settings › Advanced › Appearance › Phone navigation: Tab bar puts the four main places along the bottom (#16761) */}
