@@ -295,18 +295,9 @@ func resolveKBChat(store *kb.Store, snap ItemSnapshot) (chat *kb.Chat, exactID b
 	if snap.source == "" || snap.title == "" {
 		return nil, false
 	}
-	var match *kb.Chat
-	for _, c := range store.Chats() {
-		if c == nil || c.Source != snap.source || c.Name != snap.title {
-			continue
-		}
-		if !kbChatKindMatches(c.Kind, snap.kind) {
-			continue
-		}
-		if match != nil {
-			return nil, false // ambiguous name
-		}
-		match = c
+	match, ambiguous := store.ChatByName(snap.source, snap.title, snap.kind, kbChatKindMatches)
+	if ambiguous {
+		return nil, false // ambiguous name
 	}
 	return match, false
 }
