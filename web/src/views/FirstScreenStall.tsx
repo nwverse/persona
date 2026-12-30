@@ -1,5 +1,5 @@
 import { appSocketReady, getState, isOpen } from "../lib/store";
-import { setFirstScreenStall } from "../lib/first-screen-watchdog";
+import { FIRST_SCREEN_STALL_EVENT, type FirstScreenPhase } from "../lib/first-screen-watchdog";
 import { FirstScreenWatchdog, firstScreenPhase, newAnonymousNavigationID } from "../lib/first-screen-watchdog-engine";
 
 const POLL_MS = 250;
@@ -7,17 +7,23 @@ let timer: ReturnType<typeof setInterval> | null = null;
 let watchdog: FirstScreenWatchdog | null = null;
 let navigationKey = "";
 
+function setStall(phase: FirstScreenPhase | null): void {
+  if (phase) document.documentElement.dataset.fsStall = phase;
+  else delete document.documentElement.dataset.fsStall;
+  window.dispatchEvent(new Event(FIRST_SCREEN_STALL_EVENT));
+}
+
 function sync(): void {
   const routeKey = `${location.pathname}${location.search}`;
   if (navigationKey !== routeKey) {
     watchdog?.dispose();
-    setFirstScreenStall(null);
+    setStall(null);
     navigationKey = routeKey;
     watchdog = new FirstScreenWatchdog({
       navigationId: newAnonymousNavigationID(),
       visible: document.visibilityState === "visible",
       onStall: (phase, id) => {
-        setFirstScreenStall(phase);
+        setStall(phase);
         void import("../lib/diagnostic-report-queue").then((m) => {
           m.sharedDiagnosticReportQueue().enqueue(
             { reason: "first_screen_stall", phase, nav_id: id },

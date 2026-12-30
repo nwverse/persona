@@ -1,20 +1,13 @@
-// The startup chunk only carries the observable stall phase; readiness and timing live in the async engine.
+// The startup chunk only reads the observable stall phase; the async controller writes it and emits the event.
 
 export type FirstScreenPhase = "lazy_route" | "ws_not_open" | "ws_open_no_hello" | "initial_data_pending";
-
-let currentStall: FirstScreenPhase | null = null;
-const stallListeners = new Set<() => void>();
+export const FIRST_SCREEN_STALL_EVENT = "persona:first-screen-stall";
 
 export function firstScreenStallSnapshot(): FirstScreenPhase | null {
-  return currentStall;
+  return (document.documentElement.dataset.fsStall as FirstScreenPhase | undefined) ?? null;
 }
 
 export function subscribeFirstScreenStall(listener: () => void): () => void {
-  stallListeners.add(listener);
-  return () => { stallListeners.delete(listener); };
-}
-
-export function setFirstScreenStall(phase: FirstScreenPhase | null): void {
-  currentStall = phase;
-  stallListeners.forEach((listener) => listener());
+  window.addEventListener(FIRST_SCREEN_STALL_EVENT, listener);
+  return () => window.removeEventListener(FIRST_SCREEN_STALL_EVENT, listener);
 }

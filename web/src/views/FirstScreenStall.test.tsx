@@ -23,7 +23,13 @@ vi.mock("./machines/devices-actions-placements", () => ({
 
 import { ConnectionPill } from "./ConnectionPill";
 import { NO_LINK } from "../lib/connection";
-import { setFirstScreenStall } from "../lib/first-screen-watchdog";
+import { FIRST_SCREEN_STALL_EVENT, type FirstScreenPhase } from "../lib/first-screen-watchdog";
+
+function setStall(phase: FirstScreenPhase | null): void {
+  if (phase) document.documentElement.dataset.fsStall = phase;
+  else delete document.documentElement.dataset.fsStall;
+  window.dispatchEvent(new Event(FIRST_SCREEN_STALL_EVENT));
+}
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -32,7 +38,7 @@ let host: HTMLDivElement;
 
 beforeEach(() => {
   mocks.reload.mockReset();
-  setFirstScreenStall(null);
+  setStall(null);
   host = document.createElement("div");
   document.body.append(host);
   root = createRoot(host);
@@ -41,7 +47,7 @@ beforeEach(() => {
 afterEach(() => {
   act(() => root.unmount());
   host.remove();
-  setFirstScreenStall(null);
+  setStall(null);
 });
 
 describe("first-screen stall retry", () => {
@@ -52,7 +58,7 @@ describe("first-screen stall retry", () => {
     expect(host.querySelector("[data-first-screen-stall]")).toBeNull();
 
     act(() => {
-      setFirstScreenStall("ws_not_open");
+      setStall("ws_not_open");
     });
     const retry = host.querySelector("[data-first-screen-stall]");
     expect(retry?.getAttribute("data-phase")).toBe("ws_not_open");
