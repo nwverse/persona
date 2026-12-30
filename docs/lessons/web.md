@@ -2817,3 +2817,14 @@ was asked after the action ended.
 
 `position: sticky; bottom: 0` stops at the scroll container's padding in Chromium, so rows show below the stuck part. In
 the dialog body give it the padding back as a negative `bottom` (`BotDialog.tsx`).
+
+## A rule for one form has to reach every form that starts the same thing (#50538)
+
+New Agent has two forms, the work-session dialog (`views/NewAgent.tsx`) and the page at `/agents/new`
+(`pages/staged-new-agent/`), with one `firstStartBlocker`. A new blocker was an optional input, so the page compiled
+without it and went on starting Agents in a bot's own folder. Search for every caller of a shared check when you add an
+input to it, and test each form.
+
+In the same way a made-up row inside a real list has to lose every action of the real row: hiding its buttons left the
+right click. And a card that is told again is replaced in the store: one that asks the same has to keep its place there,
+or the one under the reader's hand moves.
