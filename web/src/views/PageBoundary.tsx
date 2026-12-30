@@ -52,11 +52,9 @@ export class PageBoundary extends Component<{
   render() {
     // Only the Shell's stall-aware boundary keeps a stable page layer: the null first child becomes the recovery row
     // without remounting that layer. Every other page boundary passes its children through without an extra wrapper.
-    if (!this.state.error) {
-      return this.props.stalledPhase === undefined
-        ? this.props.children
-        : <>{null}<div className="relative min-h-0 flex-1">{this.props.children}</div></>;
-    }
+    if (!this.state.error) return this.props.stalledPhase === undefined
+      ? this.props.children
+      : <>{null}<div className="relative min-h-0 flex-1">{this.props.children}</div></>;
     const recovery = this.state.error;
     const stalled = recovery instanceof FirstScreenStallRecovery;
     const error = stalled ? null : recovery;
