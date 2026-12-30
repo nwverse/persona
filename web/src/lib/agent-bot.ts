@@ -42,10 +42,11 @@ export function takeDraftAlong(id: string, to: Route) {
 
 const EMPTY_KEYS: ReadonlySet<string> = new Set();
 
-/** Whether any personal-Agent source is set up, so the sidebar's Bots section can be shown. One that is not hides only
- *  itself (#50239). */
-export const botSourcesReady = (sources: readonly AgentSourceStatus[] | null | undefined) =>
-  Boolean(sources?.some((s) => s.enabled && !["missing", "disabled", "no_accounts"].includes(s.setup ?? "") && s.accounts?.length !== 0));
+/** The personal-Agent sources that are set up. One that is not hides only itself (#50239). */
+export const readySources = (sources: readonly AgentSourceStatus[] | null | undefined) =>
+  sources?.filter((s) => s.enabled && !["missing", "disabled", "no_accounts"].includes(s.setup ?? "") && s.accounts?.length !== 0);
+/** Whether any is, so the sidebar's Bots section can be shown. */
+export const botSourcesReady = (sources: readonly AgentSourceStatus[] | null | undefined) => Boolean(readySources(sources)?.length);
 
 /** Chat row keys (`s:<mid>/<sid>`) represented by `rows` (excluding `going`). */
 export function botRowKeys(
