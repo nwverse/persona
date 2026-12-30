@@ -293,10 +293,7 @@ func compactFailed(c proto.Session, am Device, err error, resumed bool) error {
 	return taskapp.CompactFailed(agentLabel(c), am.Name, err, resumed, taskapp.AgentQuit(err))
 }
 
-const (
-	resumeSendWait  = 5 * time.Minute // a resume can take minutes
-	compactSendWait = 15 * time.Minute
-)
+const compactSendWait = 15 * time.Minute
 
 func resumeFailed(c proto.Session, am Device, err error) error {
 	return taskapp.ResumeFailed(agentLabel(c), am.Name, err)
@@ -309,7 +306,7 @@ func resumeFailed(c proto.Session, am Device, err error) error {
 func (s *Service) resumeAndSend(ctx context.Context, self string, am Device, c proto.Session, params map[string]any, why, told, handed string,
 	task *handedTask) (string, error) {
 	text, _ := params["text"].(string)
-	wait := resumeSendWait
+	wait := codereview.ResumeWait
 	if contextFull(c) {
 		wait += compactSendWait // and then a compaction (#11137)
 	}

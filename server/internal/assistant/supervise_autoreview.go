@@ -968,7 +968,7 @@ func (s *Service) sendReviewRework(ctx context.Context, turn *acceptance.Turn, t
 		t.ReopenedAt != nil && r.At.Before(*t.ReopenedAt) {
 		return "", reworkescalation.StaleRetry(s.lang(ctx), retry, db.ErrTodoSupervisionChanged)
 	}
-	ctx, stop := s.accept.StartRework(ctx, t.ID, resumeSendWait+compactSendWait+time.Minute) // the longest resume, then its receipt
+	ctx, stop := s.accept.StartRework(ctx, t.ID, codereview.ResumeWait+compactSendWait+time.Minute) // the longest resume, then its receipt
 	defer stop()
 	if retry != "" {
 		var err error

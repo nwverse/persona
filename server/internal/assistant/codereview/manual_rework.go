@@ -98,6 +98,9 @@ func RoutedManual(ctx context.Context, token string, edit editManual) error {
 	})
 }
 
+// ResumeWait bounds a resume without a compaction, which can take minutes.
+const ResumeWait = 5 * time.Minute
+
 // ResumeContext keeps the task cancellation guard on a manual rework even
 // across a two-step resume and send. Other resumes keep their own timeout.
 func ResumeContext(ctx context.Context, wait time.Duration) (context.Context, context.CancelFunc) {
