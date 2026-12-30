@@ -74,7 +74,7 @@ final class ScheduledRunOutcomesUITests: XCTestCase {
         }
     }
 
-    @MainActor private func openRun(_ id: String, layout: String, floating: Bool) throws -> XCUIApplication {
+    @MainActor private func openRun(_ id: String, layout: String, floating: Bool, chatsFirst: Bool = false) throws -> XCUIApplication {
         try XCTSkipUnless(UIDevice.current.userInterfaceIdiom == .phone)
         try setMode("phases")
         let app = XCUIApplication()
@@ -82,7 +82,7 @@ final class ScheduledRunOutcomesUITests: XCTestCase {
         app.launchArguments = ["-pairURL", "persona://pair?url=\(encoded)&token=mock", "-tab", "assistant",
                                "-openAssistant", main, "-openAssistantPage", "runs", "-probes", "YES",
                                "-app.navigation", layout, "-shell.tabs.noticeSeen", "YES", "-sidebar.conversationTree", "YES",
-                               "-chat.compactFloatingChrome", floating ? "YES" : "NO"]
+                               "-chat.compactFloatingChrome", floating ? "YES" : "NO", "-labs.phoneChats", chatsFirst ? "YES" : "NO"]
         app.launchPinned()
         let run = app.buttons["assistant-run-" + id].firstMatch
         XCTAssertTrue(run.waitForExistence(timeout: 15))
@@ -113,12 +113,19 @@ final class ScheduledRunOutcomesUITests: XCTestCase {
     }
 
     @MainActor func testBackFromExecutionAndSameMainSourceAcrossHeaders() throws {
-        for (layout, floating, run, expected) in [("tabs", true, "run_succeeded", execution),
-                                                ("sidebar", false, "run_acc", execution),
-                                                ("separate", false, "run_unconfirmed", main)] {
-            let app = try openRun(run, layout: layout, floating: floating)
+        for (layout, floating, chatsFirst, run, expected) in [
+            ("tabs", true, false, "run_succeeded", execution),
+            ("tabs", false, false, "run_succeeded", execution),
+            ("sidebar", false, false, "run_acc", execution),
+            ("sidebar", false, true, "run_acc", execution),
+            ("separate", false, false, "run_unconfirmed", main)
+        ] {
+            let app = try openRun(run, layout: layout, floating: floating, chatsFirst: chatsFirst)
             expectChat(expected, in: app)
             let back = app.buttons["assistant-run-back"].firstMatch
+            let drawer = app.buttons["assistant-sidebar-button"].firstMatch
+            XCTAssertTrue(drawer.isHittable && back.isHittable)
+            XCTAssertFalse(back.frame.intersects(drawer.frame))
             back.tapCenter()
             expectLiveMain(in: app)
             XCTAssertTrue(back.waitForNonExistence(timeout: 5))
