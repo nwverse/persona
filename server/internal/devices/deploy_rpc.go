@@ -1755,7 +1755,10 @@ func (m *Machine) nodeUpdateConnectedAt(ctx context.Context, peer *rpc.Peer, inf
 		}
 	}
 	if err != nil {
-		record.State, record.Phase, record.TransactionID, record.Error = "failed", "", "", err.Error()
+		record.State, record.Phase, record.Error = "failed", "", err.Error()
+		if !postCommit {
+			record.TransactionID = ""
+		}
 		_ = m.saveDeployRecord(ctx, record)
 		m.mu.Lock()
 		m.deployErr = err.Error()

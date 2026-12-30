@@ -1041,6 +1041,112 @@ func TestPreCommitQueuedReconnectRejectsUnrelatedHandover(t *testing.T) {
 		}
 	})
 
+	t.Run("post_commit_switching_transient_save_error_preserves_tx_for_late_confirm", func(t *testing.T) {
+		ctx := t.Context()
+		h, m, n, _ := linkedDeployFixture(t, kindLink)
+		store := &deployPoolRoleStore{memStore: newMemStore()}
+		h.opts.Store = store
+		h.cfg.AutoUpdateNodes = false
+		h.cfg.HubVersion = "v2-current"
+		n.target = "v2-current"
+
+		if err := m.saveDeployRecord(ctx, nodeDeployRecord{
+			Target:             "v2-current",
+			TransactionID:      "tx-committed",
+			State:              "queued",
+			Phase:              "switching",
+			Auto:               true,
+			From:               "v1-old",
+			SessionHost:        true,
+			PreviousInstance:   "inst-old",
+			PreviousGeneration: 1,
+			ExpectedGeneration: 2,
+			At:                 time.Now().UTC(),
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		// Inject a single transient DB write failure on startRPCDeployment's initial queued save,
+		// letting nodeUpdateConnectedAt's subsequent failed-record save succeed.
+		failedOnce := false
+		store.failOn = func(rec nodeDeployRecord) error {
+			if rec.State == "queued" && !failedOnce {
+				failedOnce = true
+				return errors.New("transient db write timeout")
+			}
+			return nil
+		}
+
+		makeSessionHostNode(m, "inst-new", 0)
+		m.mu.Lock()
+		m.info.Version = "v2-current"
+		m.info.Handover = &sessionhost.Report{
+			Update:       "tx-committed",
+			Generation:   2,
+			Before:       1,
+			Reattached:   1,
+			DigestBefore: d2,
+			DigestAfter:  d2,
+			Outcome:      sessionhost.OutcomeCommitted,
+		}
+		info, peer := m.info, m.peer
+		m.mu.Unlock()
+
+		// Reconnect 1: startRPCDeployment fails to save queued state; failed record must retain TransactionID.
+		m.nodeUpdateConnected(ctx, peer, info)
+
+		var failedRec nodeDeployRecord
+		found, err := store.Setting(ctx, m.deployRecordKey(), &failedRec)
+		if err != nil || !found || failedRec.State != "failed" || failedRec.TransactionID != "tx-committed" || failedRec.Phase != "" {
+			t.Fatalf("after transient save error: failedRec = %+v (found=%v err=%v), want failed preserving TransactionID=tx-committed", failedRec, found, err)
+		}
+		n.mu.Lock()
+		confirmsAfterFail := n.confirms
+		n.mu.Unlock()
+		if confirmsAfterFail != 0 {
+			t.Fatalf("confirms after transient save error = %d, want 0", confirmsAfterFail)
+		}
+
+		// Reconnect 2: unrelated tx-other handover must still be rejected.
+		m.mu.Lock()
+		m.info.Handover.Update = "tx-other"
+		info = m.info
+		m.mu.Unlock()
+
+		m.nodeUpdateConnected(ctx, peer, info)
+
+		n.mu.Lock()
+		confirmsAfterOther := n.confirms
+		n.mu.Unlock()
+		if confirmsAfterOther != 0 {
+			t.Fatalf("confirms after unrelated tx-other = %d, want 0", confirmsAfterOther)
+		}
+		var stillFailed nodeDeployRecord
+		found, err = store.Setting(ctx, m.deployRecordKey(), &stillFailed)
+		if err != nil || !found || stillFailed.State != "failed" || stillFailed.TransactionID != "tx-committed" {
+			t.Fatalf("after tx-other reconnect: stillFailed = %+v (found=%v err=%v), want failed with TransactionID=tx-committed", stillFailed, found, err)
+		}
+
+		// Reconnect 3: healthy replacement with matching tx-committed confirms and clears TransactionID.
+		m.mu.Lock()
+		m.info.Handover.Update = "tx-committed"
+		info = m.info
+		m.mu.Unlock()
+
+		m.nodeUpdateConnected(ctx, peer, info)
+
+		var succeededRec nodeDeployRecord
+		found, err = store.Setting(ctx, m.deployRecordKey(), &succeededRec)
+		if err != nil || !found || succeededRec.State != "succeeded" || succeededRec.TransactionID != "" || succeededRec.Error != "" {
+			t.Fatalf("after matching reconnect: succeededRec = %+v (found=%v err=%v), want succeeded with empty TransactionID/Error", succeededRec, found, err)
+		}
+		n.mu.Lock()
+		defer n.mu.Unlock()
+		if n.begin != 0 || n.commits != 0 || n.confirms != 1 {
+			t.Fatalf("begin=%d commits=%d confirms=%d, want 0/0/1", n.begin, n.commits, n.confirms)
+		}
+	})
+
 	t.Run("post_commit_switching_matching_tx_confirms", func(t *testing.T) {
 		ctx := t.Context()
 		h, m, n, _ := linkedDeployFixture(t, kindLink)
