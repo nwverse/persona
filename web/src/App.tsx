@@ -1186,8 +1186,8 @@ function Shell({ onSignIn }: { onSignIn: () => void }) {
             <ConnectionPill />
           </div>
         </Collapse>
-        <div className="relative min-h-0 flex-1" data-first-screen-route={pageHref} data-critical-ready={loaded}>
-          <PageBoundary page={pageHref}><Suspense fallback={<PageLoading />}><div key={pageHref} data-first-screen-content="" className="h-full"><PerAssistant route={route}>{main}</PerAssistant></div></Suspense></PageBoundary>
+        <div className="relative min-h-0 flex-1" data-fs-route={pageHref} data-fs-ready={loaded}>
+          <PageBoundary page={pageHref}><Suspense fallback={<PageLoading />}><div key={pageHref} data-fs-content="" className="h-full"><PerAssistant route={route}>{main}</PerAssistant></div></Suspense></PageBoundary>
           {!narrow && route.name === "session" && <SingleChatSplitDropDock mid={route.mid} sid={route.sid} />}
         </div>
         {/* Settings › Advanced › Appearance › Phone navigation: Tab bar puts the four main places along the bottom (#16761) */}

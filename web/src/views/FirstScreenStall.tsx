@@ -8,7 +8,7 @@ let watchdog: FirstScreenWatchdog | null = null;
 let navigationKey = "";
 
 function sync(): void {
-  const host = document.querySelector<HTMLElement>("[data-first-screen-route]");
+  const host = document.querySelector<HTMLElement>("[data-fs-route]");
   const routeKey = host?.dataset.firstScreenRoute ?? "";
   if (navigationKey !== routeKey) {
     watchdog?.dispose();
@@ -18,7 +18,7 @@ function sync(): void {
       navigationId: newAnonymousNavigationID(),
       visible: document.visibilityState === "visible",
       onStall: (phase, id) => {
-        setFirstScreenStall({ navigationID: id, phase });
+        setFirstScreenStall(phase);
         void import("../lib/diagnostic-report-queue").then((m) => {
           m.sharedDiagnosticReportQueue().enqueue(
             { reason: "first_screen_stall", phase, nav_id: id },
@@ -30,10 +30,10 @@ function sync(): void {
   }
   watchdog?.setVisible(document.visibilityState === "visible");
   const readiness = {
-    routeReady: Boolean(host?.querySelector("[data-first-screen-content]")),
+    routeReady: Boolean(host?.querySelector("[data-fs-content]")),
     socketOpen: isOpen(),
     helloReceived: appSocketReady(),
-    criticalDataReady: host?.dataset.criticalReady === "true",
+    criticalDataReady: host?.dataset.fsReady === "true",
   };
   watchdog?.update(readiness);
   if (firstScreenPhase(readiness) === null) setFirstScreenStall(null);

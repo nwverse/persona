@@ -52,7 +52,7 @@ describe("first-screen stall retry", () => {
     expect(host.querySelector("[data-first-screen-stall]")).toBeNull();
 
     act(() => {
-      setFirstScreenStall({ navigationID: "nav-1", phase: "ws_not_open" });
+      setFirstScreenStall("ws_not_open");
     });
     const retry = host.querySelector("[data-first-screen-stall]");
     expect(retry?.getAttribute("data-phase")).toBe("ws_not_open");

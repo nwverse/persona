@@ -240,7 +240,7 @@ function ConnectionPillBody({ conn, link, deps }: { conn: Conn; link: ConnLink; 
       onToggle={() => setOpen((o) => !o)}
       containerRef={ref}
       allowDetails={allowDetails}
-      stalledPhase={stall?.phase ?? null}
+      stalledPhase={stall}
       deps={deps}
     />
   );
