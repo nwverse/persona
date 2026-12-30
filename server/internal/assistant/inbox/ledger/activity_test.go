@@ -1,6 +1,7 @@
 package ledger
 
 import (
+	"context"
 	"testing"
 	"time"
 
@@ -63,7 +64,7 @@ func TestInboxActivitySettlesOnlyOlderFailures(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, when := range []time.Time{at.Add(-time.Second), at.Add(time.Second)} {
-		if err := b.SettleActivity(ctx, it.Kind, url, "pr-ci:", when); err != nil || it.Open() != when.Before(at) {
+		if err := b.SettleActivity(ctx, it.Kind, url, "pr-ci:", "", when); err != nil || it.Open() != when.Before(at) {
 			t.Fatalf("open=%t err=%v", it.Open(), err)
 		}
 	}
@@ -90,5 +91,52 @@ func TestInboxActivitySameBranchDifferentPR(t *testing.T) {
 	}
 	if got := b.items[notice.ID]; len(b.items) != 2 || got == nil || !got.Open() || got.Last != "notice" || got.Connector.Tags[0].Value != other {
 		t.Fatal("another PR lost its open notification")
+	}
+}
+
+// A recorded activity never joins, or lends its content to, an item of a source with another trust marker, and a
+// collected move is an alias only of an activity with its source's marker.
+func TestInboxActivityKeepsTrustApart(t *testing.T) {
+	const url = "https://github.com/example/app/pull/12"
+	for _, trusted := range []bool{true, false} {
+		b, _, _ := loaded(t)
+		ctx, at := t.Context(), time.Now().UTC()
+		row := func(id string, trust bool) *item {
+			return &item{ID: id, Last: id, Source: "github", Kind: "ci_failed", StartedAt: at, UpdatedAt: at, SourceTrusted: &trust,
+				Connector: &assistantwire.InboxConnector{Thread: "ci:example/app@feature", URL: url}}
+		}
+		prior, failure := row("notice", trusted), row("pr-ci:unit", false)
+		for _, it := range []*item{prior, failure} {
+			if _, err := b.RecordActivity(ctx, it, it == failure); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if joined := prior.Last == failure.Last; joined == trusted || prior.FromTrustedSource() != trusted || joined != (len(b.items) == 1) {
+			t.Fatalf("trusted=%t: notice at %s, trusted now %t, %d items", trusted, prior.Last, prior.FromTrustedSource(), len(b.items))
+		}
+		asked := false
+		b.AliasActivityMoves(ctx, assistantwire.InboxSource{ID: "github", Trusted: trusted, Things: []connector.InboxThing{
+			{Kind: "ci_failed", Thread: "ci:example/app@feature", URL: url, Last: "next", At: at.Add(time.Second)}}},
+			func(context.Context, string, string) bool { asked = true; return true })
+		if asked == trusted {
+			t.Fatalf("trusted=%t: the move was matched to an activity: %t", trusted, asked)
+		}
+	}
+}
+
+// Two tasks follow one pull request. The one that polls the new commit later leaves the other's row of it open.
+func TestInboxActivitySettleKeepsTheCurrentCommit(t *testing.T) {
+	b, _, _ := loaded(t)
+	ctx, at := t.Context(), time.Now().UTC()
+	const url = "https://github.com/example/app/pull/12"
+	old := &item{ID: "old", Kind: "ci_failed", Last: "pr-ci:old", UpdatedAt: at, StartedAt: at, Connector: &assistantwire.InboxConnector{URL: url, Thread: "a", HeadOID: "one"}}
+	now := &item{ID: "now", Kind: "ci_failed", Last: "pr-ci:now", UpdatedAt: at, StartedAt: at, Connector: &assistantwire.InboxConnector{URL: url, Thread: "b", HeadOID: "two"}}
+	for _, it := range []*item{old, now} {
+		if _, err := b.RecordActivity(ctx, it, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := b.SettleActivity(ctx, "ci_failed", url, "pr-ci:", "two", at.Add(time.Second)); err != nil || old.Open() || !now.Open() {
+		t.Fatalf("old open=%t, current open=%t, err=%v", old.Open(), now.Open(), err)
 	}
 }

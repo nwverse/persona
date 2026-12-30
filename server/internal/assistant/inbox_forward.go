@@ -1015,12 +1015,15 @@ func (s *Service) forwardInboxFailure(ctx context.Context, t Todo, held *TaskRev
 	if previous != nil && previous.Checks != "" && previous.Checks != "failure" {
 		recovered = previous.CheckedAt
 	}
+	if recovered, err = box.RecoveredActivity(ctx, ciRecoveryKey(p), recovered, p.CheckedAt); err != nil {
+		return err
+	}
 	parked := parkedPREvent(held, p)
 	waiting := held != nil && held.AgentWait != nil && held.AgentWait.Outcome == ""
 	eligible := t.Supervision != nil && !waiting && !needsUserWakeEligible(t) && (forward || parked || s.prEventsRouteToAgentOn(ctx)) && (forward || parked || p.URL == t.PRURL)
 	file := func(at time.Time) (bool, error) {
 		thing := inboxcontext.FailureNotice(s.lang(ctx), link.CanonicalURL, identity.Path, f.Branch, cmp.Or(p.Title, p.URL), p.HeadOID, f.Name, namedClientID(key+at.UTC().Format(time.RFC3339Nano)), at)
-		it := &record.InboxItem{ID: source.ItemID(identity.Provider, thing.Thread, thing.Last), Source: identity.Provider, Account: identity.Provider, StartedAt: thing.At, Count: 1}
+		it := &record.InboxItem{ID: source.ItemID(identity.Provider, thing.Thread, thing.Last), Source: identity.Provider, Account: identity.Provider, StartedAt: thing.At, Count: 1, SourceTrusted: new(bool)}
 		source.FillConnector(it, thing)
 		return s.inbox.RecordActivity(ctx, it, eligible || waiting)
 	}
@@ -1032,15 +1035,39 @@ func (s *Service) forwardInboxFailure(ctx context.Context, t Todo, held *TaskRev
 	ev.Inbox, ev.ActivityKey = forward, key
 	confirm := func() (bool, error) { return s.verifyInboxCI(ctx, box, ev, p.FailureEpisodeAt) }
 	return box.RouteActivity(ctx, key, p.CheckedAt, recovered, owner, forward, confirm, file, func() error {
-		if err := s.settleInboxFailure(ctx, p); err != nil {
+		if err := s.settleInboxFailure(ctx, p, ""); err != nil {
 			return err
 		}
 		return s.deliverPRFeedback(ctx, t, ev)
 	})
 }
 
-func (s *Service) settleInboxFailure(ctx context.Context, p stages.TodoPRStatus) error {
-	return s.inbox.SettleActivity(ctx, "ci_failed", p.URL, "pr-ci:", p.CheckedAt)
+func (s *Service) settleInboxFailure(ctx context.Context, p stages.TodoPRStatus, current string) error {
+	return s.inbox.SettleActivity(ctx, "ci_failed", p.URL, "pr-ci:", current, p.CheckedAt)
+}
+
+// leaveInboxFailure ends what an observation after a failure shows is over. Checks that recovered on the same commit
+// are remembered for every task on the PR: another may see only the failures on both sides.
+func (s *Service) leaveInboxFailure(ctx context.Context, p stages.TodoPRStatus) error {
+	if p.State == "open" && p.Checks == "failure" {
+		return s.settleInboxFailure(ctx, p, p.HeadOID)
+	}
+	if box, ok := s.todoOutbox(); ok && p.State == "open" && p.Checks != "" {
+		if err := box.RecoverActivity(ctx, ciRecoveryKey(p), p.CheckedAt); err != nil {
+			return err
+		}
+	}
+	return s.settleInboxFailure(ctx, p, "")
+}
+
+func ciRecoveryKey(p stages.TodoPRStatus) string {
+	return "inbox.ci_recovered." + namedClientID(normalizePRKey(p.URL)+"\n"+p.HeadOID)
+}
+
+// inboxFilesCI reports whether Inbox can file the PR's failure. Any other review link keeps the direct route.
+func inboxFilesCI(url string) bool {
+	_, link, err := repository.ParseTaskLink(url)
+	return err == nil && link.Kind == "pull_request"
 }
 
 // A GitHub branch notification has no reliable check identity. For a linked

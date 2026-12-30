@@ -270,7 +270,7 @@ func (b *Book) AliasActivityMoves(ctx context.Context, source assistantwire.Inbo
 		b.mu.Lock()
 		var prior *record.InboxItem
 		for _, it := range b.items {
-			if it.Source == source.ID && it.Kind == move.Kind && it.Connector != nil && it.DoneAt != nil &&
+			if it.Source == source.ID && it.FromTrustedSource() == source.Trusted && it.Kind == move.Kind && it.Connector != nil && it.DoneAt != nil &&
 				strings.HasPrefix(it.Last, "pr-ci:") && it.ActivityThread() == thread && (prior == nil || NewerItem(it, prior)) {
 				prior = it
 			}

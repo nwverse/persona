@@ -2167,7 +2167,7 @@ func (st *ciHandoffStore) UpdateSetting(ctx context.Context, key string, edit fu
 }
 
 func TestInboxOwnedCIFailureDelivery(t *testing.T) {
-	for _, mode := range []string{"direct", "forward", "mute", "retry", "new-head", "recovered", "parked", "stopped", "shared", "external", "upgrade", "wait", "switch", "notifyFirst", "notifyLater", "notifyOverlap", "greenOnVerify", "addedCheck"} {
+	for _, mode := range []string{"direct", "forward", "mute", "retry", "new-head", "recovered", "parked", "stopped", "shared", "external", "upgrade", "wait", "switch", "notifyFirst", "notifyLater", "notifyOverlap", "greenOnVerify", "addedCheck", "otherForge"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx := t.Context()
 			st := &ciHandoffStore{inboxMemStore: newInboxMemStore(), cut: mode == "switch"}
@@ -2200,6 +2200,15 @@ func TestInboxOwnedCIFailureDelivery(t *testing.T) {
 			forge := &statusForge{status: p}
 			s.deploy.forge = forge
 			want := 1
+			if mode == "otherForge" { // Inbox cannot file this link: the direct route keeps it
+				p.URL = "https://code.example.com/team/app/reviews/12"
+				s.setTaskStage(ctx, task.ID, "review", p.URL)
+				mustDo(t, s.applyPRStatus(ctx, todoNow(s, task.ID), p))
+				if got := len(sentToAgent(f)); got != 1 {
+					t.Fatalf("sends=%d want 1", got)
+				}
+				return
+			}
 			switch mode {
 			case "addedCheck":
 				p.CheckedAt = p.CheckedAt.Add(-time.Minute)

@@ -356,6 +356,7 @@ func deleteRules[R any](rules []R, drop func(R) bool) []R {
 // RecordActivity saves an already managed activity without ever publishing
 // it as pending. A matching open thread may have arrived independently.
 // The original mute decision survives a retry after the row was saved.
+// A row of another trust state is left alone: this content did not come from its source.
 func (b *Book) RecordActivity(ctx context.Context, it *record.InboxItem, managed bool) (bool, error) {
 	if err := b.Ready(ctx); err != nil {
 		return false, err
@@ -371,7 +372,7 @@ func (b *Book) RecordActivity(ctx context.Context, it *record.InboxItem, managed
 	w := NewWrite(it)
 	if it.Connector != nil {
 		for _, prior := range b.items {
-			if prior.Source == it.Source && prior.Kind == it.Kind && prior.Connector != nil && prior.ActivityThread() == it.ActivityThread() {
+			if prior.Source == it.Source && prior.FromTrustedSource() == it.FromTrustedSource() && prior.Kind == it.Kind && prior.Connector != nil && prior.ActivityThread() == it.ActivityThread() {
 				if prior.Last == it.Last {
 					muted := prior.NowKey() == "done_muted"
 					b.mu.Unlock()

@@ -57,9 +57,11 @@ func (b *Book) TaskArchiveID(id, version, task string) string {
 
 // SettleActivity closes older observations of an object after a new head,
 // recovery or handoff. A late observation cannot close a newer activity.
-func (b *Book) SettleActivity(ctx context.Context, kind, url, prefix string, at time.Time) error {
+// Those at the commit current stay: another task may have filed them.
+func (b *Book) SettleActivity(ctx context.Context, kind, url, prefix, current string, at time.Time) error {
 	return b.settleMatching(ctx, at, func(it *record.InboxItem) bool {
-		return it.Kind == kind && it.Connector != nil && it.Connector.URL == url && strings.HasPrefix(it.Last, prefix) && !it.UpdatedAt.After(at)
+		return it.Kind == kind && it.Connector != nil && it.Connector.URL == url && strings.HasPrefix(it.Last, prefix) && !it.UpdatedAt.After(at) &&
+			(current == "" || string(it.Connector.HeadOID) != current)
 	})
 }
 

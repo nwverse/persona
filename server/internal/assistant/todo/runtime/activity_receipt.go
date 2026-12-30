@@ -102,6 +102,36 @@ func (o Outbox) ResolveActivity(ctx context.Context, key string, at time.Time) e
 	})
 }
 
+// RecoverActivity records that checks were seen passing at at, for every task observing them.
+func (o Outbox) RecoverActivity(ctx context.Context, key string, at time.Time) error {
+	_, err := o.settings.UpdateSetting(ctx, key, func(raw json.RawMessage) (json.RawMessage, error) {
+		var last time.Time
+		if len(raw) > 0 {
+			if err := json.Unmarshal(raw, &last); err != nil {
+				return nil, err
+			}
+		}
+		if at.After(last) {
+			last = at
+		}
+		return json.Marshal(last)
+	})
+	return err
+}
+
+// RecoveredActivity is the later of own and the recorded recovery. One recorded after the observation at at says
+// nothing of what came before that observation, so it does not count.
+func (o Outbox) RecoveredActivity(ctx context.Context, key string, own, at time.Time) (time.Time, error) {
+	var last time.Time
+	if _, err := o.settings.Setting(ctx, key, &last); err != nil {
+		return own, err
+	}
+	if last.After(own) && last.Before(at) {
+		return last, nil
+	}
+	return own, nil
+}
+
 func (o Outbox) updateActivity(ctx context.Context, key string, at time.Time, r *activityReceipt, change func(*activityReceipt)) error {
 	raw, err := o.settings.UpdateSetting(ctx, key, func(raw json.RawMessage) (json.RawMessage, error) {
 		var current activityReceipt
