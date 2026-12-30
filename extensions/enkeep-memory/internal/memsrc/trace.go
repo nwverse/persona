@@ -1602,8 +1602,8 @@ func compileStandingWithOptions(st *store.State, extras []Extra, room int, wantT
 		if e == nil || !idRe.MatchString(e.ID) {
 			continue
 		}
-		pending := entry.IsPendingDisposition(e)
-		hc, ok := hotSlotCandidateCached(st, e, tpl, now, &classifyCache)
+		pending := effProfile == StandingProfileNucleus4K && entry.IsPendingDisposition(e)
+		hc, ok := hotSlotCandidateCached(st, e, tpl, now, &classifyCache, pending)
 		if !ok && !pending && hasMainContract && l1LatestDay != "" {
 			hc, ok = unabsorbedRuleHotCandidateCached(st, e, tpl, l1LatestDay, now, &classifyCache)
 		}

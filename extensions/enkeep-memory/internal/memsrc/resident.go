@@ -3490,16 +3490,17 @@ func curatedCandidateWithModeCached(st *store.State, e *entry.Entry, tpl map[str
 // HotSlotCandidate returns e as a Band 0 candidate when it is user-pinned or an
 // unresolved fast-path correction, enforcing the shared standing safety gates.
 func HotSlotCandidate(st *store.State, e *entry.Entry, tpl map[string]bool, now time.Time) (Candidate, bool) {
-	return hotSlotCandidateCached(st, e, tpl, now, nil)
+	return hotSlotCandidateCached(st, e, tpl, now, nil, false)
 }
 
-func hotSlotCandidateCached(st *store.State, e *entry.Entry, tpl map[string]bool, now time.Time, cache *standingClassifyCache) (Candidate, bool) {
+func hotSlotCandidateCached(st *store.State, e *entry.Entry, tpl map[string]bool, now time.Time, cache *standingClassifyCache, pendingSegment bool) (Candidate, bool) {
 	if e == nil {
 		return Candidate{}, false
 	}
 	pinnedOwned := e.Pinned && entry.IsTrueUserOwned(e)
-	pending := entry.IsPendingDisposition(e)
-	if !pinnedOwned && !pending {
+	unresolved := entry.IsPendingDisposition(e)
+	pending := unresolved && pendingSegment
+	if !pinnedOwned && !unresolved {
 		return Candidate{}, false
 	}
 	if standingForbidden(st, e) {
@@ -3537,9 +3538,7 @@ func hotSlotCandidateCached(st *store.State, e *entry.Entry, tpl map[string]bool
 	if permPol == entry.PermissionGrantOrRelax {
 		return Candidate{}, false
 	}
-	// Band 0 secondary gate is a hot-slot admission check. Pending corrections
-	// carry their own disposition semantics and must not be re-judged here.
-	if !pending && !st.EntryPassesBand0SecondaryGate(e) {
+	if reason := st.EntryBand0ExclusionReason(e); reason != "" && (!pendingSegment || reason != entry.Band0ExcludeNotCorrectionOrDur) {
 		return Candidate{}, false
 	}
 	if templateOnlyFast(st, e, tpl) || (!pending && entry.CoveredBy(e) != "" && coverLive(st, e)) {
