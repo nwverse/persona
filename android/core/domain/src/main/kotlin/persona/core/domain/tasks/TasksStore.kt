@@ -209,6 +209,8 @@ class TasksStore(
      * `TodoSendStateEvent` WS subscription and feeds settled records here without double-processing events.
      */
     private val externalTodoSendSettlements: kotlinx.coroutines.flow.SharedFlow<TodoAnswerDeliveryRecord>? = null,
+    /** Live session rows when available; used to observe conversation space reclassifications (e.g. into Health). */
+    private val sessions: StateFlow<List<Session>>? = null,
 ) : TodoDecisionsSource, TodoImagesSource, TodoRepositoriesSource, TodoSendReceiptSource {
     override val todoAnswerDeliveries: StateFlow<Map<String, TodoAnswerDeliveryRecord>> =
         answerDeliveryTracker.todoAnswerDeliveries
@@ -345,6 +347,11 @@ class TasksStore(
     private val planReads = HashMap<String, PlanRead>()
     /** Plans a main feed's `pending_plan_ids` has named as open, by the manager whose index it was. */
     private val indexedPendingPlans = HashMap<String, String?>()
+    /**
+     * Conversations observed in the Health space (from `TaskPlan.space`, session events, or [sessions]).
+     * Space classification is monotonic on the hub (`conversation_spaces.go`), so their plans leave Main's index.
+     */
+    private val healthConversations = LinkedHashSet<String>()
     /** Up to where the hub has told of each conversation's feed. No entry: it was not read, or has been forgotten. */
     private val feedMarks = mutableMapOf<String, FeedMark>()
     /**
@@ -416,8 +423,73 @@ class TasksStore(
     private fun changedPlan(plan: TaskPlan) = synchronized(feedLock) {
         feedChanges.note(planKey(plan.id))
         planReads.remove(plan.id)
-        if (!plan.isPendingStart) indexedPendingPlans.remove(plan.id)
+        noteHealthPlan(plan)
+        if (!plan.isPendingStart || isHealthExcluded(plan)) indexedPendingPlans.remove(plan.id)
         putPlans(mapOf(plan.id to plan))
+    }
+
+    /** Called holding [feedLock]: records [conversation] as Health and clears stale Main index ownership for its plans. */
+    private fun noteHealthConversation(conversation: String) {
+        if (conversation.isBlank()) return
+        val added = healthConversations.add(conversation)
+        if (!added && indexedPendingPlans.isEmpty()) return
+        if (indexedPendingPlans.isNotEmpty()) {
+            val currentPlans = _plans.value
+            indexedPendingPlans.keys.removeAll { id -> currentPlans[id]?.conversation == conversation }
+        }
+        if (added) boundHealthConversations()
+    }
+
+    /** Called holding [feedLock]: records a Health [plan] and drops stale Main index ownership for it and its conversation. */
+    private fun noteHealthPlan(plan: TaskPlan) {
+        if (!plan.isHealth) return
+        indexedPendingPlans.remove(plan.id)
+        if (plan.conversation.isNotBlank()) noteHealthConversation(plan.conversation)
+    }
+
+    /** Records any Health conversations present in [rows] without allocating in the common no-Health case. */
+    private fun noteHealthSessions(rows: List<Session>) {
+        var any = false
+        for (row in rows) {
+            if (row.isHealth && row.sessionId.isNotBlank()) {
+                any = true
+                break
+            }
+        }
+        if (!any) return
+        synchronized(feedLock) {
+            for (row in rows) {
+                if (row.isHealth && row.sessionId.isNotBlank()) noteHealthConversation(row.sessionId)
+            }
+        }
+    }
+
+    /** Called holding [feedLock]: keeps [healthConversations] bounded without dropping any conversation with a held plan. */
+    private fun boundHealthConversations() {
+        val limit = maxPlans * 2
+        if (healthConversations.size <= limit) return
+        val active = _plans.value.values.mapNotNullTo(HashSet()) { it.conversation.takeIf(String::isNotBlank) }
+        val each = healthConversations.iterator()
+        while (healthConversations.size > limit && each.hasNext()) {
+            if (each.next() !in active) each.remove()
+        }
+    }
+
+    /**
+     * Called holding [feedLock]: whether [plan] belongs to the Health space, which Main's `pending_plan_ids` excludes.
+     * Checks the plan's own `space`, previously observed Health conversations, and the latest live [sessions] snapshot
+     * so a reclassification observed in sessions protects [plan] even before Health's feed is re-read.
+     */
+    private fun isHealthExcluded(plan: TaskPlan): Boolean {
+        if (plan.isHealth) return true
+        val conversation = plan.conversation
+        if (conversation.isBlank()) return false
+        if (conversation in healthConversations) return true
+        if (sessions?.value?.any { it.sessionId == conversation && it.isHealth } == true) {
+            noteHealthConversation(conversation)
+            return true
+        }
+        return false
     }
 
     private fun putPlans(plans: Map<String, TaskPlan>) {
@@ -1636,12 +1708,15 @@ class TasksStore(
 
     /**
      * Called holding [feedLock]: whether [read]'s `pending_plan_ids` authoritatively covers [plan]. Main's index excludes
-     * visibility-filtered spaces such as Health, so it only prunes its own plans and plans its manager's index has named.
+     * visibility-filtered spaces such as Health, so it only prunes its own plans and non-Health plans its manager's index
+     * has named.
      */
     private fun pendingIndexCovers(id: String, plan: TaskPlan, read: FeedRead, pages: FeedPages): Boolean =
         (plan.conversation.isNotBlank() && plan.conversation == read.conversation) ||
-            id in pages.seenPendingPlans ||
-            (id in indexedPendingPlans && indexedPendingPlans[id] == read.owner)
+            (!isHealthExcluded(plan) && (
+                id in pages.seenPendingPlans ||
+                    (id in indexedPendingPlans && indexedPendingPlans[id] == read.owner)
+            ))
 
     /**
      * Called holding [feedLock]. Plans are the same ones in every conversation, whose reads overtake each other: of two
@@ -1664,6 +1739,7 @@ class TasksStore(
      * is gone; [plans] are the ones to take in.
      */
     private fun putSnapshots(read: FeedRead, pages: FeedPages, plans: Map<String, TaskPlan>) {
+        for (plan in pages.plans.values) noteHealthPlan(plan)
         val open = pages.pendingPlans
         if (open != null) dropPlans { id, plan ->
             plan.isPendingStart && id !in open && ownerOf(plan) == read.owner &&
@@ -1675,7 +1751,10 @@ class TasksStore(
         }
         putPlans(plans)
         if (open != null) {
-            for (id in open) if (_plans.value[id]?.isPendingStart == true) indexedPendingPlans[id] = read.owner
+            for (id in open) {
+                val current = _plans.value[id]
+                if (current?.isPendingStart == true && !isHealthExcluded(current)) indexedPendingPlans[id] = read.owner
+            }
         }
         if (planReads.size > maxPlans * 2) planReads.keys.retainAll(_plans.value.keys)
         if (indexedPendingPlans.size > maxPlans * 2) indexedPendingPlans.keys.retainAll(_plans.value.keys)
@@ -3274,6 +3353,11 @@ class TasksStore(
                 externalTodoSendSettlements.collect(::onAnswerDeliverySettled)
             }
         }
+        if (sessions != null) {
+            scope.launch(start = CoroutineStart.UNDISPATCHED) {
+                sessions.collect(::noteHealthSessions)
+            }
+        }
         scope.launch(start = CoroutineStart.UNDISPATCHED) {
             connection.events.collect { e ->
                 when (e) {
@@ -3286,12 +3370,24 @@ class TasksStore(
                             }
                         }
                     }
+                    is persona.core.contracts.SessionsEvent -> noteHealthSessions(e.sessions)
+                    is persona.core.contracts.SessionRowEvent -> {
+                        if (e.session.isHealth && e.session.sessionId.isNotBlank()) {
+                            synchronized(feedLock) { noteHealthConversation(e.session.sessionId) }
+                        }
+                    }
                     is persona.core.contracts.SessionsListEvent -> {
                         agentLookup.refresh()
                         sessionHints.tryEmit(Unit)
                     }
                     is AssistantFeedEvent -> {
                         api.noteFeedOwner(e.item, e.manager)
+                        e.item.plan?.takeIf { it.isHealth }?.let { plan ->
+                            synchronized(feedLock) {
+                                noteHealthPlan(plan)
+                                if (e.item.conversation.isNotBlank()) noteHealthConversation(e.item.conversation)
+                            }
+                        }
                         told(e.item)
                         if (e.item.kind == "task") ensureTodo(e.item.ref, e.item.todoWriteSeq)
                         e.item.plan?.let(::ensurePlanTodos)

@@ -144,7 +144,13 @@ data class TaskPlan(
     @WireTime @SerialName("created_at") val createdAt: String? = null,
     /** The rule an open plan suggests after three Starts of its kind (#4929): the hub fills it in on every read; null otherwise. */
     val suggestion: RuleSuggestion? = null,
+    /** The assistant space the plan's conversation runs in (e.g. `"health"`); null or blank for the assistant's own or older hubs. */
+    val space: String? = null,
 ) {
+    /** True when this plan belongs to the Health space (excluded from Main's `pending_plan_ids`). */
+    val isHealth: Boolean
+        get() = space == persona.core.contracts.api.AssistantSpace.HEALTH
+
     /** True when a started plan still holds tasks deferred by a partial permission start. */
     val hasDeferredTasks: Boolean
         get() = state == "started" && tasks.any { it.permissionDeferred == true }

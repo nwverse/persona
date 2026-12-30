@@ -1344,9 +1344,10 @@ before had brought, cards and plans alike. Until it arrives the old cards are st
 
 Plans are shared by all conversations, whose reads overtake each other. Of two copies the one asked for later counts, and a plan
 known to be started or dismissed is not opened by an answer that was on its way by then. Open plans that the hub no longer has go:
-those missing from a later `pending_plan_ids` of the same manager when that index covers them (Main's own plans and plans its
-index has named, leaving visibility-filtered spaces such as Health to their own reads; an empty list means none; a page without
-the field says nothing), and those of a conversation missing from its tail. A manager that sends neither takes no plan away.
+those missing from a later `pending_plan_ids` of the same manager when that index covers them (Main's own plans and non-Health
+plans its index has named, dropping stale Main ownership once a conversation or plan is observed in Health via feed/plan updates or
+session rows so Health plans are left to their own reads; an empty list means none; a page without the field says nothing), and
+those of a conversation missing from its tail. A manager that sends neither takes no plan away.
 
 The text budget is 4,000,000 characters. It holds for what a conversation has and, separately, for each read while its pages go
 by (`FeedPages`), a tail's pages of open cards included, so up to twice that is in memory until the read is taken in, plus the

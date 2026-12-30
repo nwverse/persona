@@ -31,6 +31,9 @@ import persona.core.contracts.FeedItem
 import persona.core.contracts.FeedResponse
 import persona.core.contracts.JsonCodec
 import persona.core.contracts.ServerEvent
+import persona.core.contracts.Session
+import persona.core.contracts.SessionRowEvent
+import persona.core.contracts.SessionsEvent
 import persona.core.contracts.TaskPlanEvent
 import persona.core.contracts.TaskPlan
 import persona.core.contracts.Todo
@@ -869,6 +872,99 @@ class FeedTailTest {
             store.load("health", whole = true)
             assertEquals(emptySet<String>(), store.plans.value.keys)
             assertEquals(emptySet<String>(), activePendingSignals("health", emptyList(), store.plans.value).activePlanIds)
+        }
+    }
+
+    /**
+     * A side conversation with an empty initial space can later be reclassified to Health (`conversation_spaces.go:38-42`).
+     * Once reclassified, Main's `pending_plan_ids` drops its plan while Health keeps it open. Neither a stale Main index
+     * entry nor a late Main refresh may prune the still-open Health plan — whether Health's own feed/plan update arrived
+     * first or the space reclassification arrived via session updates before Health's feed was re-read.
+     */
+    @Test fun staleMainIndexDoesNotPrunePlanReclassifiedToHealth() = runBlocking {
+        fun decode(raw: String) = JsonCodec.decodeFromString(FeedResponse.streamingSerializer(), raw)
+        val initialMain = decode(
+            """{"items":[],"pending_plan_ids":["sp","plain","domain"],"plans":{""" +
+                """"sp":{"id":"sp","conversation":"side","state":"open"},""" +
+                """"plain":{"id":"plain","conversation":"ordinary","state":"open"},""" +
+                """"domain":{"id":"domain","conversation":"trip","state":"open","space":"travel"}},""" +
+                """"watermark":"$now"}""",
+        )
+        val emptyMain = decode("""{"items":[],"plans":{},"pending_plan_ids":[],"watermark":"$now"}""")
+        val reclassifiedSide = decode(
+            """{"items":[],"plans":{"sp":{"id":"sp","conversation":"side","state":"open","space":"health"}},"watermark":"$now"}""",
+        )
+        val emptySide = decode("""{"items":[],"plans":{},"watermark":"$now"}""")
+        val reclassifiedEvent = ServerEvent.decode(
+            """{"type":"task_plan","plan":{"id":"sp","conversation":"side","state":"open","space":"health"}}""",
+        ) as TaskPlanEvent
+        val reclassifiedFeedEvent = ServerEvent.decode(
+            """{"type":"assistant_feed","conversation":"side","item":{"id":"f-sp","conversation":"side",""" +
+                """"at":"$now","kind":"plan","ref":"sp","body":{"plan":{"id":"sp","conversation":"side",""" +
+                """"state":"open","space":"health"}}}}""",
+        ) as AssistantFeedEvent
+        val modes = listOf("health_feed", "plan_event", "feed_event", "session_row", "sessions_event", "sessions_flow")
+        for (manager in listOf("assistant", null)) for (mode in modes) {
+            var mainResponse = initialMain
+            var sideResponse = reclassifiedSide
+            var mainGate: CompletableDeferred<Unit>? = null
+            val hub = object : TasksApi by Hub(emptyList()) {
+                override fun feedPages(conversation: String) = object : FeedPageReader {
+                    override val owner = manager
+                    override suspend fun tail(cursor: String?) = FeedTail(
+                        when (conversation) {
+                            "main" -> {
+                                mainGate?.await()
+                                mainResponse
+                            }
+                            "side" -> sideResponse
+                            else -> FeedResponse(watermark = now.toString())
+                        },
+                        oldest = null,
+                    )
+                    override suspend fun read(since: String?, cursor: String?) = when (conversation) {
+                        "main" -> mainResponse
+                        "side" -> sideResponse
+                        else -> FeedResponse(watermark = now.toString())
+                    }
+                }
+            }
+            val liveSessions = MutableStateFlow<List<Session>>(emptyList())
+            val store = TasksStore(
+                hub,
+                connection,
+                CoroutineScope(Dispatchers.Unconfined),
+                clock = Clock.fixed(now, ZoneOffset.UTC),
+                sessions = if (mode == "sessions_flow") liveSessions else null,
+            )
+            // 1. Before reclassification, Main's pending_plan_ids indexes "sp", "plain", and domain-space "domain".
+            store.load("main")
+            assertEquals("$manager/$mode", setOf("sp", "plain", "domain"), store.plans.value.keys)
+            // 2. "side" is reclassified to Health and observed through one of the six paths.
+            when (mode) {
+                "health_feed" -> store.load("side")
+                "plan_event" -> connection.events.emit(reclassifiedEvent)
+                "feed_event" -> connection.events.emit(reclassifiedFeedEvent)
+                "session_row" -> connection.events.emit(SessionRowEvent(Session("m1", "side", space = "health")))
+                "sessions_event" -> connection.events.emit(SessionsEvent("m1", listOf(Session("m1", "side", space = "health"))))
+                "sessions_flow" -> liveSessions.value = listOf(Session("m1", "side", space = "health"))
+            }
+            // 2b. A late pre-reclassification Main response carrying "sp" must not re-poison Main's index.
+            val gate = CompletableDeferred<Unit>()
+            mainGate = gate
+            store.load("main", whole = true)
+            mainGate = null
+            gate.complete(Unit)
+            // 3. Main refreshes without "sp" (excluded as Health), "plain", or "domain": non-Health plans prune, "sp" survives.
+            mainResponse = emptyMain
+            store.load("main")
+            assertEquals("$manager/$mode", setOf("sp"), store.plans.value.keys)
+            assertEquals("$manager/$mode", setOf("sp"), activePendingSignals("side", emptyList(), store.plans.value).activePlanIds)
+            // 4. Health's own tail read still settles "sp" once it is no longer open.
+            sideResponse = emptySide
+            store.load("side", whole = true)
+            assertEquals("$manager/$mode", emptySet<String>(), store.plans.value.keys)
+            assertEquals("$manager/$mode", emptySet<String>(), activePendingSignals("side", emptyList(), store.plans.value).activePlanIds)
         }
     }
 
