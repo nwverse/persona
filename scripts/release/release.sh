@@ -38,14 +38,15 @@ if [ -n "${IPA_PATH:-}" ]; then
     echo "IPA_PATH cannot be combined with NO_ASC_UPLOAD=1" >&2
     exit 1
   fi
-  UPLOAD_ARGS=(--ipa "$IPA_PATH" --output table)
+  UPLOAD_ARGS=(--ipa "$IPA_PATH" --output table --repo-root "$PWD")
   if [ -n "${1:-}" ]; then
     UPLOAD_ARGS+=(--build-number "$1")
   fi
   if [ -n "${IPA_METADATA:-}" ]; then
     UPLOAD_ARGS+=(--metadata "$IPA_METADATA")
   fi
-  ASC_TIMEOUT="${ASC_TIMEOUT:-180s}" python3 scripts/release/asc_cli.py upload-ipa "${UPLOAD_ARGS[@]}"
+  ASC_CLI="${PERSONA_WORKFLOW_TOOLS:+$PERSONA_WORKFLOW_TOOLS/}scripts/release/asc_cli.py"
+  ASC_TIMEOUT="${ASC_TIMEOUT:-180s}" python3 "$ASC_CLI" upload-ipa "${UPLOAD_ARGS[@]}"
   echo "Exported IPA uploaded. It appears in App Store Connect → TestFlight in ~10–30 min (python3 scripts/release/asc_testflight.py wait 45 ${1:-<build>})."
   exit 0
 fi

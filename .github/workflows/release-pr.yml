@@ -389,6 +389,20 @@ jobs:
           # Apple stages a separate local clone with --shared for release verification.
           fetch-depth: 0
           persist-credentials: false
+      - name: Check out compatible workflow release tooling
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.plan.outputs.merge_commit }}
+          path: .persona-workflow-tools
+          sparse-checkout: scripts
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Stage compatible workflow release tooling outside the source tree
+        run: |
+          set -euo pipefail
+          rm -rf "$RUNNER_TEMP/persona-workflow-tools"
+          mv .persona-workflow-tools "$RUNNER_TEMP/persona-workflow-tools"
+          printf 'PERSONA_WORKFLOW_TOOLS=%s\n' "$RUNNER_TEMP/persona-workflow-tools" >> "$GITHUB_ENV"
       - uses: actions/download-artifact@v4
         with:
           name: release-pr-plan-${{ needs.plan.outputs.pr }}
@@ -517,7 +531,7 @@ jobs:
           set -euo pipefail
           build="$(python3 -c 'import json; print(json.load(open("release/plan.json"))["build"])')"
           printf 'PERSONA_TESTFLIGHT_BUILD=%s\n' "$build" >> "$GITHUB_ENV"
-          scripts/release/release.sh "$build"
+          "$PERSONA_WORKFLOW_TOOLS/scripts/release/release.sh" "$build"
           ipa="$PERSONA_RELEASE_SOURCE/build-release/export/Persona.ipa"
           test -f "$ipa"
           stage="$RUNNER_TEMP/ios-exported-ipa"
@@ -525,7 +539,7 @@ jobs:
           mkdir -p "$stage"
           cp "$ipa" "$stage/Persona.ipa"
           checkout_sha="$(git rev-parse HEAD)"
-          python3 scripts/release/asc_cli.py export-metadata \
+          python3 "$PERSONA_WORKFLOW_TOOLS/scripts/release/asc_cli.py" export-metadata \
             --ipa "$stage/Persona.ipa" \
             --out "$stage/ipa-export.json" \
             --build-number "$build" \
@@ -553,7 +567,8 @@ jobs:
           ASC_TIMEOUT: '180s'
         run: |
           set -euo pipefail
-          (cd "$PERSONA_RELEASE_SOURCE" && python3 scripts/release/asc_cli.py upload-ipa \
+          (cd "$PERSONA_RELEASE_SOURCE" && python3 "$PERSONA_WORKFLOW_TOOLS/scripts/release/asc_cli.py" upload-ipa \
+            --repo-root "$PERSONA_RELEASE_SOURCE" \
             --ipa "$PERSONA_IPA_PATH" \
             --metadata "$PERSONA_IPA_METADATA" \
             --build-number "$PERSONA_TESTFLIGHT_BUILD" \

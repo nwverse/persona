@@ -408,7 +408,7 @@ class ReleaseIpaOnlyAndAscTimeoutTest(ReleaseHarness):
         self.assertEqual(calls[0]["ASC_TIMEOUT"], "180s")
         self.assertEqual(
             calls[0]["argv"],
-            ["upload-ipa", "--ipa", str(ipa), "--output", "table", "--build-number", "202612020001", "--metadata", str(meta)],
+            ["upload-ipa", "--ipa", str(ipa), "--output", "table", "--repo-root", str(self.staged), "--build-number", "202612020001", "--metadata", str(meta)],
         )
 
     def test_ipa_path_rejects_no_upload_combination(self):

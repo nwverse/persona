@@ -582,6 +582,7 @@ def verify_ipa_gates(
     ipa = Path(ipa_path).resolve()
     root = REPO_ROOT if repo_root is None else Path(repo_root).resolve()
 
+    metadata = None
     if metadata_path is not None:
         verified = verify_ipa_metadata(
             ipa,
@@ -590,6 +591,7 @@ def verify_ipa_gates(
             expected_marketing_version=marketing_version,
         )
         info = verified["info"]
+        metadata = verified["metadata"]
     else:
         info = inspect_ipa(ipa)
         if build_number is not None and str(build_number).strip():
@@ -615,8 +617,19 @@ def verify_ipa_gates(
 
     _run_gate(runner, [sys.executable, str(root / "scripts/release/check_push_relay.py"), "config"], cwd=root)
 
-    xcodeproj = root / "apple" / "Persona.xcodeproj"
-    if ensure_xcodeproj and not xcodeproj.is_dir():
+    expected_sha = str((metadata or {}).get("checkout_sha", "")).strip()
+    if expected_sha and (root / ".git").exists():
+        rev = runner(["git", "rev-parse", "HEAD"], cwd=str(root), capture_output=True)
+        if rev.returncode != 0:
+            raise ValueError(f"failed to resolve git HEAD in {root} while validating IPA checkout_sha")
+        raw_head = rev.stdout if isinstance(rev.stdout, bytes) else str(rev.stdout).encode("utf-8")
+        actual_sha = raw_head.decode("utf-8", "replace").strip()
+        if actual_sha.lower() != expected_sha.lower():
+            raise ValueError(
+                f"checked-out repository HEAD ({actual_sha}) does not match IPA metadata checkout_sha ({expected_sha})"
+            )
+
+    if ensure_xcodeproj:
         _run_gate(runner, [sys.executable, str(root / "scripts/persona_config.py"), "xcconfig"], cwd=root)
         gen_env = {k: v for k, v in os.environ.items() if k != "PERSONA_LEAN_DEV_BUILD"}
         if os.path.exists(persona_config.path()):
@@ -799,6 +812,7 @@ def _cmd_upload_ipa(argv: list[str], *, sleep_fn=time.sleep) -> int:
     parser.add_argument("--build-number", default="", help="Expected CFBundleVersion (defaults to IPA Info.plist)")
     parser.add_argument("--marketing-version", default="", help="Optional expected CFBundleShortVersionString")
     parser.add_argument("--metadata", default="", help="Optional ipa-export.json to verify sha256/bytes/build against")
+    parser.add_argument("--repo-root", default="", help="Target source checkout to validate entitlements and gates against")
     parser.add_argument("--output", default="table", help="asc output format (default: table)")
     parser.add_argument("--skip-xcodegen", action="store_true", help="Do not run xcodegen before entitlements check")
     args = parser.parse_args(argv)
@@ -808,6 +822,7 @@ def _cmd_upload_ipa(argv: list[str], *, sleep_fn=time.sleep) -> int:
             build_number=args.build_number or None,
             metadata_path=args.metadata or None,
             marketing_version=args.marketing_version or None,
+            repo_root=Path(args.repo_root) if args.repo_root else None,
             ensure_xcodeproj=not args.skip_xcodegen,
         )
     except ValueError as exc:

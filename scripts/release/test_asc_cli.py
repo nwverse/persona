@@ -584,6 +584,52 @@ class IpaMetadataAndRecoveryTests(unittest.TestCase):
         ):
             self.assertEqual(got.get(flag), "YES", f"expected {flag}=YES in xcodegen env")
 
+    def test_verify_ipa_gates_regenerates_existing_xcodeproj_and_enforces_checkout_sha(self):
+        asc_cli.write_ipa_metadata(self.ipa, self.meta, build="202612042241", checkout_sha="c" * 40)
+        repo = self.tmp / "repo-sha"
+        (repo / "apple/Persona.xcodeproj").mkdir(parents=True)
+        (repo / "scripts/release").mkdir(parents=True)
+        (repo / ".git").mkdir()
+        prod_plist = plistlib.dumps({"aps-environment": "production"}, fmt=plistlib.FMT_XML)
+
+        def mismatch_runner(cmd, **kwargs):
+            if cmd[:3] == ["git", "rev-parse", "HEAD"]:
+                return subprocess.CompletedProcess(cmd, 0, ("d" * 40 + "\n").encode(), b"")
+            return subprocess.CompletedProcess(cmd, 0, prod_plist, b"")
+
+        with mock.patch.dict(os.environ, {"PERSONA_CONFIG": str(self.config)}):
+            with self.assertRaisesRegex(ValueError, "does not match IPA metadata checkout_sha"):
+                asc_cli.verify_ipa_gates(
+                    self.ipa,
+                    metadata_path=self.meta,
+                    repo_root=repo,
+                    ensure_xcodeproj=True,
+                    runner=mismatch_runner,
+                )
+
+        ran_cmds = []
+
+        def matching_runner(cmd, **kwargs):
+            ran_cmds.append(cmd)
+            if cmd[:3] == ["git", "rev-parse", "HEAD"]:
+                return subprocess.CompletedProcess(cmd, 0, ("c" * 40 + "\n").encode(), b"")
+            if cmd[0] == "codesign":
+                return subprocess.CompletedProcess(cmd, 0, prod_plist, b"")
+            return subprocess.CompletedProcess(cmd, 0, b"", b"")
+
+        with mock.patch.dict(os.environ, {"PERSONA_CONFIG": str(self.config)}):
+            asc_cli.verify_ipa_gates(
+                self.ipa,
+                metadata_path=self.meta,
+                repo_root=repo,
+                ensure_xcodeproj=True,
+                runner=matching_runner,
+            )
+        self.assertTrue(
+            any(cmd[:2] == ["xcodegen", "generate"] for cmd in ran_cmds),
+            f"expected xcodegen to regenerate even when Persona.xcodeproj exists, saw {ran_cmds}",
+        )
+
     def test_verify_ipa_gates_blocks_non_production_aps_or_wrong_bundle_id(self):
         repo = self.tmp / "repo"
         (repo / "apple/Persona.xcodeproj").mkdir(parents=True)
@@ -752,7 +798,7 @@ class AppleReleaseWorkflowStructureTests(unittest.TestCase):
 
         self.assertEqual(archive["env"]["NO_ASC_UPLOAD"], "1")
         self.assertNotIn("NO_UPLOAD", archive["env"])
-        self.assertIn("asc_cli.py export-metadata", archive["run"])
+        self.assertIn("asc_cli.py\" export-metadata", archive["run"])
         self.assertEqual(persist["uses"], "actions/upload-artifact@v4")
         self.assertIn("always()", persist["if"])
         self.assertIn("env.PERSONA_IPA_READY == '1'", persist["if"])
@@ -765,13 +811,23 @@ class AppleReleaseWorkflowStructureTests(unittest.TestCase):
         self.assertEqual(download["with"]["run-id"], "${{ inputs.ipa_artifact_run_id }}")
         self.assertEqual(download["with"]["github-token"], "${{ github.token }}")
 
+        self.assertIn("$PERSONA_WORKFLOW_TOOLS/scripts/release/release.sh", archive["run"])
+        self.assertIn("$PERSONA_WORKFLOW_TOOLS/scripts/release/asc_cli.py", upload["run"])
+        self.assertIn("--repo-root", upload["run"])
         self.assertEqual(upload["env"]["ASC_TIMEOUT"], "180s")
-        self.assertIn("asc_cli.py upload-ipa", upload["run"])
+        self.assertIn("asc_cli.py\" upload-ipa", upload["run"])
         self.assertIn("tee release-evidence/asc-upload.log", upload["run"])
 
+        self.assertIn("$PERSONA_WORKFLOW_TOOLS/scripts/release/release.sh", archive["run"])
+        self.assertIn("$PERSONA_WORKFLOW_TOOLS/scripts/release/asc_cli.py", upload["run"])
+        self.assertIn("--repo-root", upload["run"])
+        self.assertIn("checkout", verify["run"])
+        self.assertIn("--detach", verify["run"])
         self.assertEqual(fail_log["if"], "failure()")
+        self.assertIn(fail_log["with"]["overwrite"], (True, "true"))
         self.assertNotIn("if", evidence)
         self.assertEqual(evidence["with"]["if-no-files-found"], "error")
+        self.assertIn(evidence["with"]["overwrite"], (True, "true"))
         self.assertIn("release-evidence/ios-testflight.json", evidence["with"]["path"])
         self.assertIn("release-evidence/asc-upload.log", evidence["with"]["path"])
 
@@ -795,7 +851,7 @@ class AppleReleaseWorkflowStructureTests(unittest.TestCase):
         self.assertIn(persist["with"]["overwrite"], (True, "true"))
         self.assertTrue(persist["with"]["name"].startswith("release-pr-apple-ipa-"))
         self.assertEqual(upload["env"]["ASC_TIMEOUT"], "180s")
-        self.assertIn("asc_cli.py upload-ipa", upload["run"])
+        self.assertIn("asc_cli.py\" upload-ipa", upload["run"])
 
     def test_ios_release_authorize_step_rejects_unauthorized_actor_and_bad_recovery_inputs(self):
         steps = self.ios_release["jobs"]["ios-testflight-release"]["steps"]

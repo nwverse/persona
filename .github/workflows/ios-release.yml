@@ -74,6 +74,22 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+      - name: Check out compatible workflow release tooling
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          path: .persona-workflow-tools
+          sparse-checkout: scripts
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Stage compatible workflow release tooling outside the source tree
+        run: |
+          set -euo pipefail
+          rm -rf "$RUNNER_TEMP/persona-workflow-tools"
+          mv .persona-workflow-tools "$RUNNER_TEMP/persona-workflow-tools"
+          printf 'PERSONA_WORKFLOW_TOOLS=%s\n' "$RUNNER_TEMP/persona-workflow-tools" >> "$GITHUB_ENV"
+
       - name: Select and verify Xcode 27 for native iPhone Duo SDK
         run: |
           set -euo pipefail
@@ -293,7 +309,7 @@ jobs:
           INPUT_SOURCE_REF: ${{ inputs.source_ref }}
         run: |
           set -euo pipefail
-          scripts/release/release.sh "$PERSONA_TESTFLIGHT_BUILD"
+          "$PERSONA_WORKFLOW_TOOLS/scripts/release/release.sh" "$PERSONA_TESTFLIGHT_BUILD"
           ipa="$PERSONA_RELEASE_SOURCE/build-release/export/Persona.ipa"
           test -f "$ipa"
           stage="$RUNNER_TEMP/ios-exported-ipa"
@@ -301,7 +317,7 @@ jobs:
           mkdir -p "$stage"
           cp "$ipa" "$stage/Persona.ipa"
           checkout_sha="$(git rev-parse HEAD)"
-          python3 scripts/release/asc_cli.py export-metadata \
+          python3 "$PERSONA_WORKFLOW_TOOLS/scripts/release/asc_cli.py" export-metadata \
             --ipa "$stage/Persona.ipa" \
             --out "$stage/ipa-export.json" \
             --build-number "$PERSONA_TESTFLIGHT_BUILD" \
@@ -338,7 +354,7 @@ jobs:
           set -euo pipefail
           gh api "repos/$REPOSITORY/actions/runs/$IPA_ARTIFACT_RUN_ID" > "$RUNNER_TEMP/recovery-run.json"
           gh api "repos/$REPOSITORY/actions/runs/$IPA_ARTIFACT_RUN_ID/artifacts?per_page=100" > "$RUNNER_TEMP/recovery-artifacts.json"
-          artifact_name="$(python3 scripts/release/asc_cli.py resolve-recovery-artifact \
+          artifact_name="$(python3 "$PERSONA_WORKFLOW_TOOLS/scripts/release/asc_cli.py" resolve-recovery-artifact \
             --run-json "$RUNNER_TEMP/recovery-run.json" \
             --artifacts-json "$RUNNER_TEMP/recovery-artifacts.json" \
             --repository "$REPOSITORY" \
@@ -367,7 +383,7 @@ jobs:
           python3 - <<'PY'
           import os, subprocess, sys
           from pathlib import Path
-          sys.path.insert(0, 'scripts/release')
+          sys.path.insert(0, str(Path(os.environ['PERSONA_WORKFLOW_TOOLS']) / 'scripts/release'))
           import asc_cli
           stage = Path(os.environ['RUNNER_TEMP']) / 'ios-exported-ipa'
           ipa = stage / 'Persona.ipa'
@@ -386,11 +402,13 @@ jobs:
           subprocess.run(['git', 'cat-file', '-e', f'{checkout_sha}^{{commit}}'], check=True)
           head = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip()
           source_ref = os.environ.get('INPUT_SOURCE_REF', '')
-          if source_ref and source_ref != 'main' and head != checkout_sha:
-              sys.exit(
-                  f'Checked-out source_ref ({source_ref} -> {head}) does not match '
-                  f'recovered IPA checkout_sha ({checkout_sha})'
-              )
+          if head != checkout_sha:
+              if source_ref and source_ref != 'main':
+                  sys.exit(
+                      f'Checked-out source_ref ({source_ref} -> {head}) does not match '
+                      f'recovered IPA checkout_sha ({checkout_sha})'
+                  )
+              subprocess.run(['git', 'checkout', '--detach', checkout_sha], check=True)
           with open(os.environ['GITHUB_ENV'], 'a', encoding='utf-8') as env_file:
               env_file.write(f"PERSONA_TESTFLIGHT_BUILD={info['build']}\n")
               env_file.write(f"PERSONA_IPA_PATH={ipa}\n")
@@ -416,13 +434,15 @@ jobs:
           # upload failure code through tee.
           mkdir -p release-evidence
           if [ -z "$IPA_ARTIFACT_RUN_ID" ]; then
-            (cd "$PERSONA_RELEASE_SOURCE" && python3 scripts/release/asc_cli.py upload-ipa \
+            (cd "$PERSONA_RELEASE_SOURCE" && python3 "$PERSONA_WORKFLOW_TOOLS/scripts/release/asc_cli.py" upload-ipa \
+              --repo-root "$PERSONA_RELEASE_SOURCE" \
               --ipa "$PERSONA_IPA_PATH" \
               --metadata "$PERSONA_IPA_METADATA" \
               --build-number "$PERSONA_TESTFLIGHT_BUILD" \
               --output table) 2>&1 | tee release-evidence/asc-upload.log
           else
-            python3 scripts/release/asc_cli.py upload-ipa \
+            python3 "$PERSONA_WORKFLOW_TOOLS/scripts/release/asc_cli.py" upload-ipa \
+              --repo-root "$PWD" \
               --ipa "$PERSONA_IPA_PATH" \
               --metadata "$PERSONA_IPA_METADATA" \
               --build-number "$PERSONA_TESTFLIGHT_BUILD" \
@@ -547,6 +567,7 @@ jobs:
           name: ios-testflight-failure-log-${{ github.run_id }}
           path: release-evidence/asc-upload.log
           if-no-files-found: ignore
+          overwrite: true
           retention-days: 14
 
       - uses: actions/upload-artifact@v4
@@ -556,4 +577,5 @@ jobs:
             release-evidence/ios-testflight.json
             release-evidence/asc-upload.log
           if-no-files-found: error
+          overwrite: true
           retention-days: 30
