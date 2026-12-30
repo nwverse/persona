@@ -5,9 +5,11 @@ package node
 import (
 	"bytes"
 	"cmp"
+	"context"
 	"encoding/json"
 	"fmt"
 	"maps"
+	"path/filepath"
 	"reflect"
 	"runtime"
 	"slices"
@@ -47,12 +49,17 @@ func TestStatePersistenceSerializesOlderWritesBeforeSwitches(t *testing.T) {
 		{name: "update", writeOlder: func(s *stateFile) {
 			s.update(id, func(v *sessionState) bool { v.AppMode = "older-mode"; return true })
 		}},
-		{name: "adoptSwitch", writeOlder: func(s *stateFile) { s.adoptSwitch(id, older) }},
-		{name: "restoreLaunch", writeOlder: func(s *stateFile) { s.restoreLaunch(id, older, true, "") }},
+		{name: "adoptSwitch", writeOlder: func(s *stateFile) { s.adoptSwitch(id, switchHandoff{record: older}) }},
+		{name: "undoLaunchSwitch", writeOlder: func(s *stateFile) { s.undoLaunchSwitch(id, launchRestoreOf(older), true, "") }},
 		{name: "setUltracode", writeOlder: func(s *stateFile) {
 			s.setUltracode(id, ultracodeRecord{Since: started, Value: ultraBool(true), At: started})
 		}},
-		{name: "setPane", writeOlder: func(s *stateFile) { s.setPane(id, older.Pane) }},
+		{name: "bindPane", writeOlder: func(s *stateFile) {
+			s.recordBinding(id, older.Pane, func(record func(time.Time)) string {
+				record(started)
+				return "initial-pane"
+			})
+		}},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -85,7 +92,7 @@ func TestStatePersistenceSerializesOlderWritesBeforeSwitches(t *testing.T) {
 			secondDone := make(chan struct{})
 			go func() {
 				close(secondCalling)
-				s.adoptSwitch(id, newer)
+				s.adoptSwitch(id, switchHandoff{record: newer})
 				close(secondDone)
 			}()
 			<-secondCalling
@@ -126,6 +133,80 @@ func awaitState(t *testing.T, done <-chan struct{}, failure string) {
 	case <-time.After(3 * time.Second):
 		t.Fatal(failure)
 	}
+}
+
+// The persistence callback runs after the node and record locks are released but while the persistence lock is held:
+// a second operation waiting for the node lock enters and already sees the new row, and the callback itself can take
+// the node and record locks but not the persistence lock.
+func TestBindingAndScanCommitBeforeUnlock(t *testing.T) {
+	check := func(n *Node, id, pane string) func() {
+		done := make(chan struct{})
+		return func() {
+			defer close(done)
+			if !n.mu.TryLock() {
+				t.Error("node lock still held while persisting")
+				return
+			}
+			n.mu.Unlock()
+			if !n.state.mu.TryLock() {
+				t.Error("record lock still held while persisting")
+				return
+			}
+			n.state.mu.Unlock()
+			if n.state.persistMu.TryLock() {
+				n.state.persistMu.Unlock()
+				t.Error("persistence lock was released before the callback finished")
+			}
+			read := make(chan struct{})
+			go func() {
+				n.mu.Lock()
+				defer n.mu.Unlock()
+				st, ok := n.state.get(id)
+				if !ok || st.Pane != pane {
+					t.Errorf("node-lock reader saw %+v ok=%v, want pane %q", st, ok, pane)
+				}
+				close(read)
+			}()
+			awaitState(t, read, "a second node-lock operation did not enter during persistence")
+		}
+	}
+	t.Run("binding", func(t *testing.T) {
+		n, _ := testNode(t)
+		n.state.put(sidA, sessionState{Launcher: "claude", Pane: "old:pane", StartedAt: time.Now().Add(-time.Hour)})
+		var once sync.Once
+		checked := make(chan struct{})
+		n.state.persist = func(id string, _ sessionState) {
+			if id != sidA {
+				return
+			}
+			once.Do(func() {
+				check(n, sidA, "w1:p1")()
+				close(checked)
+			})
+		}
+		n.bindPaneSeen("w1:p1", sidA, time.Now)
+		awaitState(t, checked, "binding did not persist")
+	})
+	t.Run("scan commit", func(t *testing.T) {
+		now := time.Now()
+		n, _, found, a := cursorStartScanNode(t, cursorTaskStart(now))
+		var once sync.Once
+		checked := make(chan struct{})
+		n.state.persist = func(id string, _ sessionState) {
+			if id != found {
+				return
+			}
+			once.Do(func() {
+				check(n, found, cursorPane)()
+				close(checked)
+			})
+		}
+		after := cursorJudgeCommit(t, n, map[string]host.Agent{found: a})
+		for _, fn := range after {
+			fn()
+		}
+		awaitState(t, checked, "scan handover did not persist")
+	})
 }
 
 func requireLaunchState(t *testing.T, where string, got, want sessionState) {
@@ -194,8 +275,8 @@ func TestStatePersistenceOrdersActualRPCNotifications(t *testing.T) {
 		}
 		runtime.Gosched()
 	}
-	n.state.adoptSwitch(id, sessionState{Launcher: "codex", Model: "gpt-5.3-codex", Cwd: "/private/tmp",
-		StartedAt: old.StartedAt.Add(time.Minute)})
+	n.state.adoptSwitch(id, switchHandoff{record: sessionState{Launcher: "codex", Model: "gpt-5.3-codex", Cwd: "/private/tmp",
+		StartedAt: old.StartedAt.Add(time.Minute)}})
 	<-oldDone
 	current, _ := n.state.get(id)
 	if current.Launcher != "codex" {
@@ -207,6 +288,293 @@ func TestStatePersistenceOrdersActualRPCNotifications(t *testing.T) {
 	}
 	if puts[1].Launcher != current.Launcher {
 		t.Fatalf("wire leaves durable launcher %q; memory has %q", puts[1].Launcher, current.Launcher)
+	}
+}
+
+// TestClaudeResumeKeepsInterveningChanges covers the three interleavings of a resumed Claude start with a pick or an
+// ultracode dismissal written meanwhile, in one table with a shared fixture. One row goes through the real Claude start
+// entry and blocks inside host tab creation; the others drive the record lock and the blocked persistence commit. The
+// field/identity rules themselves are tested in sessionexec/record.
+func TestClaudeResumeKeepsInterveningChanges(t *testing.T) {
+	const id = "00000000-0000-4000-8000-000000000031"
+	at := startPlace{pane: "w1:p1"}
+	base := time.Unix(100, 0).UTC()
+	pick := func(add time.Duration, model string) *recordwire.QueuedModel {
+		return &recordwire.QueuedModel{QueuedModel: proto.QueuedModel{Model: model, At: base.Add(add)}}
+	}
+	seedRow := func(n *Node, model *recordwire.QueuedModel) {
+		n.state.Sessions[id] = sessionState{Launcher: "claude", Cwd: "/w", StartedAt: base, DispatchReadonly: true, PendingModel: model}
+	}
+	// persistRow checks the start write equals the in-memory row at commit time and captures it.
+	persistRow := func(s *stateFile, captured *sessionState) {
+		s.persist = func(wantID string, v sessionState) {
+			if wantID != id {
+				return
+			}
+			if cur, ok := s.get(wantID); !ok || !reflect.DeepEqual(v, cur) {
+				t.Errorf("the start write %+v differs from the in-memory row %+v", v, cur)
+			}
+			*captured = v
+		}
+	}
+	startClaude := func(n *Node, p *resumePick) bool {
+		return n.state.startClaude(t.Context(), id, func(string) string { return id }, at,
+			"claude", "/w", modelExecution{Model: "claude"}, claudeStartFacts{readonly: true, resume: p})
+	}
+	bookWith := func(n *Node, model *recordwire.QueuedModel) *switchShare {
+		sh := n.switches()
+		sh.mu.Lock()
+		if sh.queuedModels == nil {
+			sh.queuedModels = map[string]*recordwire.QueuedModel{}
+		}
+		if model != nil {
+			sh.queuedModels[id] = model
+		}
+		sh.mu.Unlock()
+		return sh
+	}
+
+	tests := []struct {
+		name string
+		run  func(t *testing.T)
+	}{
+		{"duringNewTab/realEntry", func(t *testing.T) {
+			// The real Claude start entry blocks inside the host's tab creation while the selection is changed and the
+			// ultracode prompt dismissed; the pre-tab capture must win on release.
+			n, f, home := herdrNode(t)
+			if err := n.writeClaudeConfig(); err != nil {
+				t.Fatal(err)
+			}
+			withLoginShellConfigDir(t, "", true)
+			withShellLaunchers(t)
+			cwd := mkdir(t, filepath.Join(home, "proj"))
+			writeTranscript(t, home, cwd, sidA, time.Now().Add(-time.Hour),
+				`{"type":"user","cwd":"`+cwd+`","message":{"role":"user","content":"hi"},"uuid":"u1"}`)
+			f.reply("session.snapshot", snapshot(nil, nil, nil, nil))
+			f.reply("pane.process_info", map[string]any{"process_info": map[string]any{"foreground_processes": []any{}}})
+			s := n.state
+			s.Sessions[sidA] = sessionState{Launcher: "claude", Cwd: cwd, StartedAt: base,
+				PendingModel: pick(time.Second, "opus"), DispatchReadonly: true}
+			f.reply("workspace.list", map[string]any{"workspaces": []any{}})
+			entered := make(chan struct{})
+			release := make(chan struct{})
+			var enterOnce sync.Once
+			f.handle("workspace.create", func(map[string]any) any {
+				enterOnce.Do(func() { close(entered) })
+				<-release
+				return map[string]any{
+					"workspace": map[string]any{"workspace_id": "w7"},
+					"tab":       map[string]any{"tab_id": "w7:t1"},
+					"root_pane": map[string]any{"pane_id": "w7:p1"},
+				}
+			})
+			var mu sync.Mutex
+			released := false
+			written := make(chan sessionState, 1)
+			var firstOnce sync.Once
+			s.persist = func(wantID string, v sessionState) {
+				if wantID != sidA {
+					return
+				}
+				mu.Lock()
+				open := released
+				mu.Unlock()
+				if !open {
+					return
+				}
+				firstOnce.Do(func() {
+					if cur, ok := s.get(wantID); !ok || !reflect.DeepEqual(v, cur) {
+						t.Errorf("the start write %+v differs from the in-memory row %+v", v, cur)
+					}
+					written <- v
+				})
+			}
+			startCtx, cancelStart := context.WithCancel(t.Context())
+			defer cancelStart()
+			reqDone := make(chan error, 1)
+			go func() {
+				launch, err := n.launcherFor(n.startKind(startCtx))
+				if err != nil {
+					reqDone <- err
+					return
+				}
+				_, err = n.claudeOwner("claude").Start(&claudeStartRequest{
+					Ctx: startCtx, Cwd: cwd, Launcher: "claude", Resume: sidA,
+					ResumeWithTranscript: true, Launch: launch,
+					Execution: modelExecution{Model: "claude"},
+				})
+				reqDone <- err
+			}()
+			select {
+			case <-entered:
+			case err := <-reqDone:
+				t.Fatalf("the start returned before tab creation: %v", err)
+			case <-time.After(5 * time.Second):
+				select {
+				case err := <-reqDone:
+					t.Fatalf("the start did not reach tab creation: %v", err)
+				default:
+					t.Fatal("the start did not reach tab creation")
+				}
+			}
+			b := pick(2*time.Second, "opus")
+			if !s.queueModel(sidA, b) {
+				t.Fatal("queue replacement failed")
+			}
+			if !s.setUltracode(sidA, ultracodeRecord{Since: base, Value: ultraBool(true), LostDismissed: true}) {
+				t.Fatal("ultracode dismiss failed")
+			}
+			mu.Lock()
+			released = true
+			mu.Unlock()
+			close(release)
+			var row sessionState
+			select {
+			case row = <-written:
+			case <-time.After(10 * time.Second):
+				t.Fatal("the start did not write its record after tab creation")
+			}
+			cancelStart()
+			select {
+			case err := <-reqDone:
+				if err != nil {
+					t.Logf("the start ended after the record write: %v", err)
+				}
+			case <-time.After(5 * time.Second):
+				// The start may still be in shell readiness against the fake host; the record write under test is done.
+			}
+			if row.PendingModel != b || row.PendingModel.Error != "" {
+				t.Fatalf("the newer instance was failed or replaced: %+v", row.PendingModel)
+			}
+			if row.Ultracode == nil || !row.Ultracode.LostDismissed || row.Ultracode.LostAt != nil {
+				t.Fatalf("the dismissed prompt was revived: %+v", row.Ultracode)
+			}
+			if !row.DispatchReadonly {
+				t.Fatal("the read-only permission was weakened")
+			}
+		}},
+		{"waitingForRecordWrite/replaced", func(t *testing.T) {
+			n, _ := testNode(t)
+			a := pick(time.Second, "opus")
+			sh := bookWith(n, a)
+			p := n.resumeSelection(id, nil)
+			b := pick(2*time.Second, "opus")
+			sh.mu.Lock()
+			sh.queuedModels[id] = b // book changes before the record lock is taken
+			sh.mu.Unlock()
+			var sent sessionState
+			persistRow(n.state, &sent)
+			clear := startClaude(n, p)
+			got, ok := n.state.get(id)
+			if !ok {
+				t.Fatal("the memory pick start created no row")
+			}
+			if got.PendingModel != nil {
+				t.Fatalf("the stored pick was written: %+v", got.PendingModel)
+			}
+			sh.mu.Lock()
+			mem := sh.queuedModels[id]
+			sh.mu.Unlock()
+			if mem != b || mem.Error != "" {
+				t.Fatalf("the shared book kept %p, want the newer pointer %p", mem, b)
+			}
+			if clear {
+				n.finishResumePick(id, a)
+			}
+		}},
+		{"waitingForRecordWrite/cancelled", func(t *testing.T) {
+			n, _ := testNode(t)
+			sh := bookWith(n, pick(time.Second, "opus"))
+			p := n.resumeSelection(id, nil)
+			sh.mu.Lock()
+			delete(sh.queuedModels, id) // book changes before the record lock is taken
+			sh.mu.Unlock()
+			var sent sessionState
+			persistRow(n.state, &sent)
+			startClaude(n, p)
+			got, ok := n.state.get(id)
+			if !ok || got.PendingModel != nil {
+				t.Fatalf("cancellation not inherited: ok=%v model=%+v", ok, got.PendingModel)
+			}
+			sh.mu.Lock()
+			mem := sh.queuedModels[id]
+			sh.mu.Unlock()
+			if mem != nil {
+				t.Fatalf("the cancelled memory pick stayed: %+v", mem)
+			}
+		}},
+		{"waitingForRecordWrite/unchanged", func(t *testing.T) {
+			n, _ := testNode(t)
+			a := pick(time.Second, "opus")
+			sh := bookWith(n, a)
+			p := n.resumeSelection(id, nil)
+			var sent sessionState
+			persistRow(n.state, &sent)
+			clear := startClaude(n, p)
+			got, ok := n.state.get(id)
+			if !ok || got.PendingModel == nil || got.PendingModel.Error == "" {
+				t.Fatalf("the captured memory pick was not failed: ok=%v %+v", ok, got.PendingModel)
+			}
+			if !clear {
+				t.Fatal("the committed failed pick should report as clearable")
+			}
+			n.finishResumePick(id, a)
+			sh.mu.Lock()
+			left := sh.queuedModels[id]
+			sh.mu.Unlock()
+			if left != nil {
+				t.Fatal("the settled memory pick was not removed")
+			}
+		}},
+		{"afterRecordCommit", func(t *testing.T) {
+			n, _ := testNode(t)
+			a := pick(time.Second, "opus")
+			seedRow(n, a)
+			p := n.resumeSelection(id, a)
+			committed := make(chan struct{})
+			release := make(chan struct{})
+			var sent sessionState
+			n.state.persist = func(_ string, v sessionState) {
+				sent = v
+				close(committed)
+				<-release
+			}
+			done := make(chan bool, 1)
+			go func() { done <- startClaude(n, p) }()
+			<-committed
+			other, _ := testNode(t)
+			other.share.Store(n.switches())
+			sh := n.switches()
+			b := pick(2*time.Second, "opus")
+			other.putQueuedModel(id, b) // the other connection writes through the shared switch book
+			sh.mu.Lock()
+			if sh.modelRetries == nil {
+				sh.modelRetries = map[string]queuedModelRetry{}
+			}
+			sh.modelRetries[id] = queuedModelRetry{at: b.At, status: proto.StatusIdle}
+			sh.mu.Unlock()
+			close(release)
+			clear := <-done
+			if sent.PendingModel == nil || sent.PendingModel.Error == "" || sent.PendingModel.Model != "opus" {
+				t.Fatalf("the commit write did not carry only the captured failed pick: %+v", sent.PendingModel)
+			}
+			if cur, ok := n.state.get(id); !ok || !reflect.DeepEqual(sent, cur) {
+				t.Fatalf("the commit write %+v differs from the in-memory row %+v", sent, cur)
+			}
+			if !clear {
+				t.Fatal("the committed failed pick should report as clearable")
+			}
+			n.finishResumePick(id, a) // late cleanup must leave the newer instance and its retry
+			if sh.queuedModels[id] != b {
+				t.Fatalf("the newer memory pick was removed: %+v", sh.queuedModels[id])
+			}
+			if retry, ok := sh.modelRetries[id]; !ok || retry.at != b.At {
+				t.Fatalf("the newer retry was removed: %+v", sh.modelRetries[id])
+			}
+		}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, tc.run)
 	}
 }
 
@@ -222,16 +590,16 @@ func TestStatePersistenceSendsPendingRestrictions(t *testing.T) {
 		want  *proto.BoundaryConstraints
 	}{
 		"put":               {func(s *stateFile) { s.put(id, row) }, pending},
-		"put back":          {func(s *stateFile) { s.putBack(id, row, true) }, pending},
-		"restore":           {func(s *stateFile) { s.Sessions[id] = row; s.restoreLaunch(id, row, true, "") }, pending},
+		"put back":          {func(s *stateFile) { s.undoEngineSwitch(id, switchHandoff{record: row}, true) }, pending},
+		"restore":           {func(s *stateFile) { s.Sessions[id] = row; s.undoLaunchSwitch(id, launchRestoreOf(row), true, "") }, pending},
 		"create":            {func(s *stateFile) { s.updateOrCreate(id, row, func(*sessionState) bool { return true }) }, pending},
 		"load":              {func(s *stateFile) { s.merge(map[string]sessionState{id: row}) }, pending},
 		"load over record":  {func(s *stateFile) { s.Sessions[id] = row; s.merge(map[string]sessionState{id: row}) }, pending},
-		"switch, no record": {func(s *stateFile) { s.adoptSwitch(id, row) }, pending},
-		"switch":            {func(s *stateFile) { s.put(id, row); s.adoptSwitch(id, switched) }, both},
-		"switch without":    {func(s *stateFile) { s.put(id, row); s.adoptSwitch(id, row) }, pending},
+		"switch, no record": {func(s *stateFile) { s.adoptSwitch(id, switchHandoff{record: row}) }, pending},
+		"switch":            {func(s *stateFile) { s.put(id, row); s.adoptSwitch(id, switchHandoff{record: switched}) }, both},
+		"switch without":    {func(s *stateFile) { s.put(id, row); s.adoptSwitch(id, switchHandoff{record: row}) }, pending},
 		"revoke":            {func(s *stateFile) { s.revokeGuest(id, guestMeeting) }, pending},
-		"delete":            {func(s *stateFile) { s.setProvisionalGuestRoom(id, "room"); s.delete(id) }, pending},
+		"delete":            {func(s *stateFile) { s.reserveGuestRoom(id, "room"); s.delete(id) }, pending},
 	} {
 		t.Run(name, func(t *testing.T) {
 			wire, n := new(stateRPCBuffer), &Node{state: newState()}
@@ -301,10 +669,12 @@ func TestStatePersistenceNeverLoosensRestrictions(t *testing.T) {
 		return acceptedStart{launcher: "agy", remote: v.RemoteAgent, dispatch: v.DispatchReadonly, runtime: v.EnforceReadonlyRuntime, sandbox: v.EnforceReadonlyOSSandbox}
 	}
 	writes := map[string]func(s *stateFile, id, other string, v sessionState){
-		"load":     func(s *stateFile, id, _ string, v sessionState) { s.merge(map[string]sessionState{id: v}) },
-		"put":      func(s *stateFile, id, _ string, v sessionState) { s.put(id, v) },
-		"put back": func(s *stateFile, id, _ string, v sessionState) { s.putBack(id, v, v.Visitor) },
-		"start":    func(s *stateFile, id, _ string, v sessionState) { s.acceptStart(id, startOf(v), "", "") },
+		"load": func(s *stateFile, id, _ string, v sessionState) { s.merge(map[string]sessionState{id: v}) },
+		"put":  func(s *stateFile, id, _ string, v sessionState) { s.put(id, v) },
+		"put back": func(s *stateFile, id, _ string, v sessionState) {
+			s.undoEngineSwitch(id, switchHandoff{record: v}, v.Visitor)
+		},
+		"start": func(s *stateFile, id, _ string, v sessionState) { s.acceptStart(id, startOf(v), "", "") },
 		"agy start": func(s *stateFile, id, _ string, v sessionState) {
 			s.acceptAgyStart(id, startOf(v), "", false, false, modelhttp.Source{}, v.Visitor)
 		},
@@ -314,24 +684,25 @@ func TestStatePersistenceNeverLoosensRestrictions(t *testing.T) {
 		"assistant": func(s *stateFile, id, _ string, v sessionState) {
 			s.acceptReadonlyAssistant(id, startOf(v), true, "", false)
 		},
-		"claim":           func(s *stateFile, id, _ string, _ sessionState) { s.claimVisitorThread(id, "/w", "codex") },
-		"boundary":        func(s *stateFile, id, _ string, v sessionState) { s.setBoundaryConstraints(id, v.BoundaryConstraints) },
-		"ultracode":       func(s *stateFile, id, _ string, _ sessionState) { s.setUltracode(id, ultracodeRecord{}) },
-		"adopt":           func(s *stateFile, id, _ string, v sessionState) { s.adoptSwitch(id, v) },
-		"restore":         func(s *stateFile, id, _ string, v sessionState) { s.restoreLaunch(id, v, true, "") },
-		"restore no past": func(s *stateFile, id, _ string, v sessionState) { s.restoreLaunch(id, v, false, "claude") },
+		"claim":     func(s *stateFile, id, _ string, _ sessionState) { s.claimVisitorThread(id, "/w", "codex") },
+		"boundary":  func(s *stateFile, id, _ string, v sessionState) { s.setBoundaryConstraints(id, v.BoundaryConstraints) },
+		"ultracode": func(s *stateFile, id, _ string, _ sessionState) { s.setUltracode(id, ultracodeRecord{}) },
+		"adopt":     func(s *stateFile, id, _ string, v sessionState) { s.adoptSwitch(id, switchHandoff{record: v}) },
+		"restore":   func(s *stateFile, id, _ string, v sessionState) { s.undoLaunchSwitch(id, launchRestoreOf(v), true, "") },
+		"restore no past": func(s *stateFile, id, _ string, v sessionState) {
+			s.undoLaunchSwitch(id, launchRestoreOf(v), false, "claude")
+		},
 		"promote": func(s *stateFile, id, other string, _ sessionState) {
 			var book panes.PaneBook
 			grants, w := new(Node).paneGrants(), panes.NewWait(other, "w1:p1", "", time.Time{}, false, "")
 			book.AddWait(grants, w, "")
-			persists, _ := s.stageCodexWaitPromotion(&book, grants, w, id, time.Now())
-			for _, persist := range persists {
-				persist()
-			}
+			s.promoteWait(w, id, func(promote func(*panes.PaneBook, panes.GrantStore, time.Time)) {
+				promote(&book, grants, time.Now())
+			})
 		},
 		"scan": func(s *stateFile, id, other string, v sessionState) {
 			s.Sessions["start"] = v
-			s.handOverStart(id, "w1:p1", "start", []string{other}, new(sync.Mutex), func() (string, string, time.Time) { return other, "", time.Time{} })
+			s.transferPaneStart(id, "w1:p1", "start", true, time.Now, testPlacement(other, "", time.Time{}), other)
 		},
 		"revoke": func(s *stateFile, id, _ string, v sessionState) { s.revokeGuest(id, v.GuestKind) },
 		"delete": func(s *stateFile, id, _ string, _ sessionState) { s.delete(id) },
@@ -428,14 +799,14 @@ func TestARecordKeepsThePaneItsSessionLeft(t *testing.T) {
 	pane := herdr.QualifyID("work", "w1:p1")
 	n.state.put(sidA, sessionState{Launcher: "claude", Cwd: home, RuntimeAssistant: true})
 	n.state.put(sidB, sessionState{Launcher: "claude", Cwd: home})
-	n.bindPane(pane, sidA) // the user took the assistant's conversation into a terminal
+	n.bindPaneSeen(pane, sidA, time.Now) // the user took the assistant's conversation into a terminal
 	n.state.update(sidA, func(v *sessionState) bool { v.PersonaTab = true; return true })
-	n.bindPane(pane, sidB)
+	n.bindPaneSeen(pane, sidB, time.Now)
 	n.updatePersonaTabOnSessionMove(t.Context(), n.hosts.Get(host.Herdr).(*herdrHost), pane, sidA, sidB)
 	if st, _ := n.state.get(sidB); !st.PersonaTab {
 		t.Error("the tab's mark did not go on to the session that has it now")
 	}
-	n.herdrSessionsBlocked = []string{"work"}
+	n.herdrBlocked.SetNames([]string{"work"})
 	if !n.herdrSessionIDBlocked(sidA) || n.isAssistantSession(sidA) {
 		t.Errorf("blocked %v, an assistant's %v", n.herdrSessionIDBlocked(sidA), n.isAssistantSession(sidA))
 	}
@@ -473,19 +844,21 @@ func TestRestartRestoresTheBindings(t *testing.T) {
 					both.Wait() // what it finds is of now
 					n.panes.ReleaseIf(n.paneGrants(), n.panes.View().PaneOf(id, ""), id)
 					start := ""
+					matchedAtScan := false
 					if op == "scan a start" {
 						old, st := fmt.Sprintf("pi-%d", step), sessionState{Launcher: "pi", Pane: pane, StartedAt: clock(), DispatchReadonly: rapid.Bool().Draw(t, "readonly"),
 							BoundaryConstraints: rapid.SampledFrom([]*proto.BoundaryConstraints{nil, {NoOutwardSend: true}, {NoGitPushMerge: true}}).Draw(t, "boundary")}
 						n.state.put(old, st)
 						relabelPane(n, pane, old)
 						start = old
+						matchedAtScan = st.Pane == pane
 						st.keepRestrictions(handed[id])
 						handed[id] = st
 					}
 					left := relabelPane(n, pane, id)
 					late = append(late, write{pane, id, func() {
-						if start == "" || !n.handOverStart(pane, id, clock, start, left) {
-							n.savePaneMove(pane, id, clock, nil, left)
+						if start == "" || !n.state.transferPaneStart(id, pane, start, matchedAtScan, clock, n.observePlacement, left) {
+							n.state.recordPaneMove(id, pane, clock, n.observePlacement, left)
 						}
 					}})
 				}
@@ -508,7 +881,7 @@ func TestRestartRestoresTheBindings(t *testing.T) {
 				} else if v.Pane != pane || !reflect.DeepEqual(sent[id], v) || hub.panes()[pane] != id {
 					t.Fatalf("%s runs %s: recorded in %q, sent %q, restored %s", pane, id, v.Pane, sent[id].Pane, hub.panes()[pane])
 				}
-				n.bindPane(pane, id)
+				n.bindPaneSeen(pane, id, time.Now)
 			}
 		}
 	})
@@ -543,11 +916,13 @@ func TestStartWritesFollowTheScan(t *testing.T) {
 			left := n.panes.View().Session(pane)
 			plan := seedPlan(n, map[string]host.Agent{real: {PaneID: pane}}, map[string]bool{}).WithRelabel(pane, real).WithAlias(fallback, panes.NewAlias(real, pane))
 			n.panes.CommitScan(seedGrants{n.paneGrants()}, plan)
-			late = func() { n.handOverStart(pane, real, time.Now, fallback, left) }
+			late = func() { n.state.transferPaneStart(real, pane, fallback, false, time.Now, n.observePlacement, left) }
 		}
 		asked := &proto.Session{SessionID: fallback}
 		writes := []func(){
-			func() { n.state.startTerminal(t.Context(), fallback, n.resolveAlias, startPlace{pane: pane}, start) },
+			func() {
+				n.state.startTerminal(t.Context(), fallback, n.resolveAlias, startPlace{pane: pane}, start, nil)
+			},
 			func() {
 				_ = n.noteUnisolatedVisitorStart(map[string]bool{}, visitor, &proto.Session{SessionID: fallback}, nil, "omp")
 			},
@@ -588,26 +963,6 @@ func TestStartWritesFollowTheScan(t *testing.T) {
 	})
 }
 
-// checkedLock is a lock of the bindings that runs its check as it is let go of.
-type checkedLock func()
-
-func (checkedLock) Lock()     {}
-func (c checkedLock) Unlock() { c() }
-
-// Nothing can come between a binding, or a scan's look at it, and the record: that changes before the bindings' lock goes.
-func TestRecordsChangeUnderTheBindingsLock(t *testing.T) {
-	s := newState()
-	lock := checkedLock(func() {
-		if s.Sessions["a"].Pane != "p" || s.persistMu.TryLock() {
-			t.Errorf("let go of the bindings with the record in %q", s.Sessions["a"].Pane)
-		}
-		s.Sessions["a"] = sessionState{}
-	})
-	s.Sessions["a"] = sessionState{}
-	s.bindPane("a", "p", lock, func() time.Time { return time.Time{} })
-	s.movePane("a", "p", nil, nil, lock, func() (string, string, time.Time) { return "a", "p", time.Time{} })
-}
-
 // A scan that names the session of a start's pane, and hands over the record of a placeholder, can do so right after the
 // start has looked the id up. The placeholder does not get the pane back: a restart could bind the pane to it again.
 func TestAStartsRecordDoesNotBringThePlaceholderBack(t *testing.T) {
@@ -615,7 +970,7 @@ func TestAStartsRecordDoesNotBringThePlaceholderBack(t *testing.T) {
 	s, moved := newState(), make(chan bool, 1)
 	s.put(fallback, sessionState{Launcher: "omp", Pane: pane})
 	move := func() {
-		moved <- s.handOverStart(sidA, pane, fallback, []string{fallback}, new(sync.Mutex), func() (string, string, time.Time) { return sidA, pane, time.Now() })
+		moved <- s.transferPaneStart(sidA, pane, fallback, true, time.Now, testPlacement(sidA, pane, time.Now()), fallback)
 	}
 	s.startTerminal(t.Context(), fallback, func(id string) string {
 		if s.persistMu.TryLock() { // the scan can write before the start does
@@ -625,7 +980,7 @@ func TestAStartsRecordDoesNotBringThePlaceholderBack(t *testing.T) {
 			go move()
 		}
 		return id
-	}, startPlace{pane: pane, adopted: true}, sessionState{Launcher: "omp", DispatchReadonly: true})
+	}, startPlace{pane: pane, adopted: true}, sessionState{Launcher: "omp", DispatchReadonly: true}, nil)
 	handed := <-moved
 	if st, _ := s.get(sidA); !handed || s.Sessions[fallback].Pane != "" || s.panes()[pane] != sidA || !st.DispatchReadonly {
 		t.Fatalf("handed over %v; %s keeps %q, restored as %s, readonly %v", handed, fallback, s.Sessions[fallback].Pane, s.panes()[pane], st.DispatchReadonly)
@@ -641,12 +996,12 @@ func TestRestartRestoresTheLastBinding(t *testing.T) {
 	n.state.Sessions[sidC] = sessionState{}
 	n.bindPaneSeen("w1:p1", sidC, func() time.Time { return time.Time{} })
 	n.processes.Register(sidC, "", testProc(agentexec.ProcessStart{ID: sidC}))
-	n.savePaneMove("w1:p1", sidC, time.Now, nil)
-	if n.bindPane("w1:p2", sidC); n.state.Sessions[sidC].RanAt != 0 {
+	n.state.recordPaneMove(sidC, "w1:p1", time.Now, n.observePlacement)
+	if n.bindPaneSeen("w1:p2", sidC, time.Now); n.state.Sessions[sidC].RanAt != 0 {
 		t.Fatalf("recorded as run at %d", n.state.Sessions[sidC].RanAt)
 	}
 	for _, id := range []string{sidB, sidA} {
-		n.bindPane("w1:p1", id)
+		n.bindPaneSeen("w1:p1", id, time.Now)
 		for range 20 { // a map's order
 			if got := n.state.panes()["w1:p1"]; got != id {
 				t.Fatalf("restored %s, want %s, bound last", got, id)
@@ -662,9 +1017,9 @@ func TestBindsOfOneSessionAreRecordedInTheirOrder(t *testing.T) {
 	n.state.put(sidB, sessionState{Launcher: "claude", Cwd: f.cwd})
 	f.h.mu.Lock() // the bind stops here, at the old session's Orca mark
 	first := make(chan struct{})
-	go func() { n.bindPane(f.owner.Pane, sidB); close(first) }()
+	go func() { n.bindPaneSeen(f.owner.Pane, sidB, time.Now); close(first) }()
 	waitFor(t, "the first binding", func() bool { n.mu.Lock(); defer n.mu.Unlock(); return n.panes.View().Session(f.owner.Pane) == sidB })
-	n.bindPane("w1:p9", sidB)
+	n.bindPaneSeen("w1:p9", sidB, time.Now)
 	f.h.mu.Unlock()
 	<-first
 	if st, _ := n.state.get(sidB); st.Pane != "w1:p9" || n.panes.View().Session("w1:p9") != sidB {

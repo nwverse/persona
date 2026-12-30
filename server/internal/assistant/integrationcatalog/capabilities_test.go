@@ -39,6 +39,11 @@ func manifestFor(t *testing.T, module string) modapi.Info {
 			Default: modapi.DefaultOff, Title: "Meeting recording", Categories: []string{"apps", "voice_media"}, Tier: modapi.TierFeatured,
 			HostTarget: &modapi.HostTarget{Kind: modapi.HostTargetExtension, ID: "recording"}}
 	}
+	if module == "health" {
+		return modapi.Info{ID: "health", API: modapi.API, Origin: modapi.OriginBuiltin, Feature: "module.health",
+			Default: modapi.DefaultOff, Title: "Health", Categories: []string{"apps"}, Tier: modapi.TierFeatured, HotReload: true,
+			HostTarget: &modapi.HostTarget{Kind: modapi.HostTargetExtension, ID: "health"}}
+	}
 	raw, err := os.ReadFile(filepath.Join("..", "..", "modules", module, "module.json"))
 	if err != nil {
 		t.Fatal(err)
@@ -474,6 +479,86 @@ func TestCapabilityCatalogDormantAndUncompiled(t *testing.T) {
 	}
 }
 
+func TestCapabilityCatalogMissingExtensionProvider(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		module ModuleState
+	}{
+		// Health keeps a metadata module that can report loaded even without its standalone product extension.
+		{"metadata loaded", NewModuleState(manifestFor(t, "health"), true, true, false, false)},
+		{"not loaded", NewModuleState(manifestFor(t, "recording"), true, false, false, false)},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			c := NewCapabilities("assistant", Input{}, []ModuleState{test.module}, nil, i18n.En)
+			id := test.module.manifest.ID
+			root, ok := c.Root(Resource(assistantwire.IntegrationKindExtension, assistantwire.IntegrationResourceID(id)))
+			if !ok || c.ConfigurationAvailable(root) {
+				t.Fatalf("missing provider root=%+v ok=%v configuration available=%v", root, ok, c.ConfigurationAvailable(root))
+			}
+			detail := c.Detail(root, nil, nil)
+			if detail.Item.ModuleLifecycle == nil || len(detail.Sections) != 0 {
+				t.Fatalf("catalog-only provider detail=%+v", detail)
+			}
+			assertEffective(t, detail.Item, "unavailable", "missing_dependency", "install")
+		})
+	}
+
+	for _, loaded := range []bool{false, true} {
+		t.Run("cold disable pending restart loaded="+map[bool]string{false: "false", true: "true"}[loaded], func(t *testing.T) {
+			manifest := manifestFor(t, "health")
+			manifest.HotReload = false
+			module := NewModuleState(manifest, false, loaded, false, false)
+			detail := capabilityDetail(t, NewCapabilities("assistant", Input{}, []ModuleState{module}, nil, i18n.En),
+				"extension", "health")
+			if lifecycle := detail.Item.ModuleLifecycle; lifecycle == nil || lifecycle.Enabled || lifecycle.Loaded != loaded || !lifecycle.RestartRequired {
+				t.Fatalf("pending-disable lifecycle=%+v", lifecycle)
+			}
+			assertEffective(t, detail.Item, "unavailable", "missing_dependency", "install")
+		})
+	}
+
+	t.Run("saved off remains disabled", func(t *testing.T) {
+		module := NewModuleState(manifestFor(t, "recording"), false, false, true, false)
+		detail := capabilityDetail(t, NewCapabilities("assistant", Input{}, []ModuleState{module}, []string{"recording"}, i18n.En),
+			"extension", "recording")
+		assertEffective(t, detail.Item, "disabled", "disabled", "enable")
+		if detail.Item.Availability.State != assistantwire.CapabilityStateModuleOff || len(detail.Sections) != 0 {
+			t.Fatalf("off placeholder=%+v sections=%+v", detail.Item, detail.Sections)
+		}
+	})
+
+	t.Run("installed runtime failure stays inspectable", func(t *testing.T) {
+		provider := assistantwire.IntegrationExtensionRead{ID: "recording", Origin: assistantwire.IntegrationOriginInstalledExtension,
+			Availability: integrationUnavailable(assistantwire.IntegrationReasonRuntimeError),
+			Provider:     assistantwire.IntegrationModuleProvider{Module: "recording", Official: true}}
+		module := NewModuleState(manifestFor(t, "recording"), true, false, false, false)
+		c := NewCapabilities("assistant", Input{extensions: Read([]assistantwire.IntegrationExtensionRead{provider}, nil)},
+			[]ModuleState{module}, nil, i18n.En)
+		root, ok := c.Root(Resource(assistantwire.IntegrationKindExtension, "recording"))
+		if !ok || !c.ConfigurationAvailable(root) {
+			t.Fatalf("installed provider must remain readable: root=%+v ok=%v", root, ok)
+		}
+		detail := c.Detail(root, nil, nil)
+		assertEffective(t, detail.Item, "unavailable", "runtime_error", "inspect_error")
+	})
+
+	t.Run("installed pending restart stays with its provider", func(t *testing.T) {
+		provider := assistantwire.IntegrationExtensionRead{ID: "health", Origin: assistantwire.IntegrationOriginInstalledExtension,
+			Availability: integrationAvailable(), Provider: assistantwire.IntegrationModuleProvider{Module: "health"}}
+		manifest := manifestFor(t, "health")
+		manifest.HotReload = false
+		module := NewModuleState(manifest, false, true, false, false)
+		c := NewCapabilities("assistant", Input{extensions: Read([]assistantwire.IntegrationExtensionRead{provider}, nil)},
+			[]ModuleState{module}, nil, i18n.En)
+		detail := capabilityDetail(t, c, "extension", "health")
+		if detail.Item.Origin != assistantwire.CapabilityOriginInstalledExtension || detail.Item.ModuleLifecycle == nil ||
+			!detail.Item.ModuleLifecycle.RestartRequired {
+			t.Fatalf("installed pending-restart item=%+v", detail.Item)
+		}
+		assertEffective(t, detail.Item, "ready", "", "none")
+	})
+}
+
 func TestCapabilityCatalogReadFailurePreservesOwnershipBoundary(t *testing.T) {
 	input := Input{
 		extensions: Read[assistantwire.IntegrationExtensionRead](nil, errors.New("registry unavailable")),
@@ -495,4 +580,97 @@ func TestCapabilityCatalogReadFailurePreservesOwnershipBoundary(t *testing.T) {
 		detail.Item.ModuleLifecycle != nil || len(detail.Sections) == 0 || detail.Sections[0].Edit != assistantwire.CapabilitySectionEditReadOnly {
 		t.Fatalf("unread owner gained settings: %+v", detail)
 	}
+}
+
+func TestCapabilityCatalogHealthClaimedExtensionHostTarget(t *testing.T) {
+	healthManifest := modapi.Info{
+		ID: "health", API: modapi.API, Origin: modapi.OriginBuiltin, Default: modapi.DefaultOff,
+		Title: "Health", Categories: []string{"apps"}, Tier: modapi.TierFeatured, HotReload: true,
+		Feature:    "module.health",
+		HostTarget: &modapi.HostTarget{Kind: modapi.HostTargetExtension, ID: "health"},
+	}
+	claimedExt := func(avail assistantwire.IntegrationAvailability, loaded bool) assistantwire.IntegrationExtensionRead {
+		return assistantwire.IntegrationExtensionRead{
+			ID: "health", Name: "Health", Origin: assistantwire.IntegrationOriginInstalledExtension,
+			Availability: avail,
+			Provider:     assistantwire.IntegrationModuleProvider{Module: "health", Official: true, Loaded: loaded},
+		}
+	}
+
+	t.Run("claimed running resolves to single ready extension card", func(t *testing.T) {
+		input := Input{extensions: Read([]assistantwire.IntegrationExtensionRead{claimedExt(integrationAvailable(), true)}, nil)}
+		c := NewCapabilities("assistant", input, []ModuleState{NewModuleState(healthManifest, true, true, false, false)}, nil, i18n.En)
+		if c.Catalog().Total != 1 {
+			t.Fatalf("catalog items = %+v, want 1 fused card", c.Catalog().Items)
+		}
+		if _, ok := c.Root(Resource(builtinModuleKind, "health")); ok {
+			t.Fatal("unexpected duplicate builtin_module/health card")
+		}
+		item := capabilityDetail(t, c, "extension", "health").Item
+		assertEffective(t, item, "ready", "", "none")
+		if item.Availability.State != assistantwire.CapabilityStateAvailable || item.ModuleLifecycle == nil ||
+			!item.ModuleLifecycle.Enabled || !item.ModuleLifecycle.Loaded || !item.ModuleLifecycle.Compiled || !item.ModuleLifecycle.HotReload || item.ModuleLifecycle.RestartRequired {
+			t.Fatalf("claimed running health item = %+v", item)
+		}
+	})
+
+	t.Run("claimed stopped disabled and module off stay unavailable or disabled", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			avail  assistantwire.IntegrationAvailability
+			module ModuleState
+			state  assistantwire.CapabilityEffectiveStatus
+			code   assistantwire.CapabilityReasonCode
+			action assistantwire.CapabilityNextAction
+		}{
+			{"stopped", integrationUnavailable("not_connected"), NewModuleState(healthManifest, true, true, false, false), "unavailable", "not_connected", "inspect_error"},
+			{"disabled", assistantwire.IntegrationAvailability{State: "disabled"}, NewModuleState(healthManifest, true, true, false, false), "disabled", "disabled", "enable"},
+			{"module off", assistantwire.IntegrationAvailability{State: "module_off"}, NewModuleState(healthManifest, false, false, true, false), "disabled", "disabled", "enable"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				input := Input{extensions: Read([]assistantwire.IntegrationExtensionRead{claimedExt(tc.avail, false)}, nil)}
+				c := NewCapabilities("assistant", input, []ModuleState{tc.module}, nil, i18n.En)
+				if c.Catalog().Total != 1 {
+					t.Fatalf("catalog items = %+v, want 1", c.Catalog().Items)
+				}
+				item := capabilityDetail(t, c, "extension", "health").Item
+				assertEffective(t, item, tc.state, tc.code, tc.action)
+				if item.ModuleLifecycle == nil || item.ModuleLifecycle.Loaded {
+					t.Fatalf("lifecycle = %+v, want unloaded", item.ModuleLifecycle)
+				}
+			})
+		}
+	})
+
+	t.Run("unclaimed extension is not adopted as verified module provider", func(t *testing.T) {
+		unclaimed := assistantwire.IntegrationExtensionRead{
+			ID: "health", Name: "Health", Origin: assistantwire.IntegrationOriginInstalledExtension,
+			Availability: integrationAvailable(),
+		}
+		input := Input{extensions: Read([]assistantwire.IntegrationExtensionRead{unclaimed}, nil)}
+		c := NewCapabilities("assistant", input, []ModuleState{NewModuleState(healthManifest, true, true, false, false)}, nil, i18n.En)
+		extItem := capabilityDetail(t, c, "extension", "health").Item
+		if extItem.ModuleLifecycle != nil {
+			t.Fatalf("unclaimed extension adopted module lifecycle: %+v", extItem)
+		}
+		modItem := capabilityDetail(t, c, builtinModuleKind, "health").Item
+		assertEffective(t, modItem, "unavailable", "owner_unverified", "inspect_error")
+	})
+
+	t.Run("not installed preserves module_off and runtime_error placeholder", func(t *testing.T) {
+		offCat := NewCapabilities("assistant", Input{}, []ModuleState{NewModuleState(healthManifest, false, false, true, false)}, []string{"health"}, i18n.En)
+		assertEffective(t, capabilityDetail(t, offCat, "extension", "health").Item, "disabled", "disabled", "enable")
+		onCat := NewCapabilities("assistant", Input{}, []ModuleState{NewModuleState(healthManifest, true, true, false, false)}, nil, i18n.En)
+		assertEffective(t, capabilityDetail(t, onCat, "extension", "health").Item, "unavailable", "runtime_error", "inspect_error")
+	})
+
+	t.Run("core-only build without compiled module still projects claimed provider", func(t *testing.T) {
+		input := Input{extensions: Read([]assistantwire.IntegrationExtensionRead{claimedExt(integrationAvailable(), true)}, nil)}
+		c := NewCapabilities("assistant", input, nil, nil, i18n.En)
+		item := capabilityDetail(t, c, "extension", "health").Item
+		assertEffective(t, item, "ready", "", "none")
+		if item.ModuleLifecycle == nil || item.ModuleLifecycle.Compiled || !item.ModuleLifecycle.Loaded {
+			t.Fatalf("core-only claimed health lifecycle = %+v", item.ModuleLifecycle)
+		}
+	})
 }

@@ -29,7 +29,7 @@ func (l *Linker) Forwards(owner string, pick func(Subject) bool) (out []Forward)
 			}
 		})
 		b.Kept(func(it *record.InboxItem) {
-			if it.Kind == "ci_failed" && strings.HasPrefix(it.Last, "pr-ci:") {
+			if filedCI(it) {
 				return // the PR status claim that filed it delivers it
 			}
 			if it.VisibilityExcluded || !it.Open() && it.NowKey() != record.NowDoneMuted || it.ExternallyRouted() || it.CommandFYI() || source.OwnWriting(it, owner, own) || !pick(SubjectOf(it)) {
@@ -46,7 +46,7 @@ func (l *Linker) Stands(f Forward, waited bool) (ok bool) {
 	l.book.Step(func(b *ledger.Step) {
 		it := f.it
 		ok = b.Item(f.snap.ID) == it && it.Last == f.snap.Last && !it.ExternallyRouted() && !it.CommandFYI() &&
-			(f.snap.NowKey() != record.NowDoneMuted || waited && it.NowKey() == record.NowDoneMuted)
+			!it.VisibilityExcluded && (f.snap.Open() && it.Open() || waited && f.snap.NowKey() == record.NowDoneMuted && it.NowKey() == record.NowDoneMuted)
 	})
 	return ok
 }

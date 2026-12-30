@@ -4,13 +4,15 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	"github.com/nwverse/persona/server/internal/assistant/fleetstate"
+	"github.com/nwverse/persona/server/internal/assistant/limitwait"
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/acceptfeedback"
 	"github.com/nwverse/persona/server/internal/assistant/agentdelivery"
 	"github.com/nwverse/persona/server/internal/assistant/codereview"
-	"github.com/nwverse/persona/server/internal/assistant/codexgoal"
 	"github.com/nwverse/persona/server/internal/assistant/feedwindow"
 	"github.com/nwverse/persona/server/internal/assistant/linkroles"
 	"github.com/nwverse/persona/server/internal/assistant/logicalhistory"
@@ -215,11 +217,7 @@ func (s *Service) taskWorks(ctx context.Context, t Todo, nativeLoop, keepReporte
 		_ = s.reopenTodo(ctx, t.ID) // #28527 a new turn leaves user_check; no-op otherwise
 		// A new turn means the terminal/session may have been reopened: lift any terminal goal-sync
 		// suppression so the next wait sync can probe the restored session instead of staying muted.
-		for _, a := range t.Agents {
-			if a.SessionID != "" {
-				s.goalSync.terminal.Clear(ctx, s.store(), s.logf, codexgoal.Key(s.canonical(a.MachineID), a.SessionID))
-			}
-		}
+		s.ResetGoalsForNewTurn(ctx, t.Agents)
 	}
 	now := time.Now()
 	s.tasks.mu.Lock()
@@ -542,7 +540,7 @@ func (s *Service) canFastSettleDoneReport(ctx context.Context, machine, sid stri
 	for _, a := range agents {
 		if a.Starting || len(a.Queued) > 0 || a.QueuedRelayed > 0 || s.queuedFor(a.SessionID) > 0 ||
 			logicalrow.HasPendingInput(&a) ||
-			limitTakenUp(a, now) || transientRateLimited(a) {
+			limitwait.LimitTakenUp(a, now) || models.TransientRateLimited(a) {
 			return false
 		}
 	}
@@ -550,9 +548,9 @@ func (s *Service) canFastSettleDoneReport(ctx context.Context, machine, sid stri
 }
 
 func (s *Service) sessionReadyForFastDoneSettle(c proto.Session, reportAt, now time.Time) bool {
-	text, _ := turnError(c)
+	text, _ := fleetstate.TurnError(c)
 	return taskapp.FastDoneSessionReady(c, now, logicalrow.HasPendingInput(&c), s.queuedFor(c.SessionID) > 0,
-		text != "", transientRateLimited(c), limitTakenUp(c, now)) &&
+		text != "", models.TransientRateLimited(c), limitwait.LimitTakenUp(c, now)) &&
 		taskAgentSettledReported(c, true, reportAt, false)
 }
 
@@ -727,7 +725,7 @@ func (s *Service) settleTurnReporting(ctx context.Context, machine, sid, unheard
 			*unreachable = !reached
 		}
 		// An event belongs to one Agent's turn, not the aggregate task's completion.
-		if s.queuedFor(inboxRecipient.SessionID) == 0 && taskAgentSettled(inboxRecipient) && !limitTakenUp(inboxRecipient, time.Now()) {
+		if s.queuedFor(inboxRecipient.SessionID) == 0 && taskAgentSettled(inboxRecipient) && !limitwait.LimitTakenUp(inboxRecipient, time.Now()) {
 			items, read := s.lastTurnItems(ctx, machine, sid)
 			if _, closed := turnEndOf(items); read && closed &&
 				s.taskInboxTurnEnded(ctx, t, inboxRecipient, items, turnread.Silent(items)) {
@@ -744,7 +742,7 @@ func (s *Service) settleTurnReporting(ctx context.Context, machine, sid, unheard
 		if !s.taskAgentSettledIn(t, agents, c) { // as taskAgentsSettled read it: a done report's left-over shells do not hold it
 			return settleLater
 		}
-		if !c.Assistant && transientRateLimited(c) {
+		if !c.Assistant && models.TransientRateLimited(c) {
 			// Use the manager's current decision before the next fleet publish.
 			// An early task timer must not settle a retryable 429 as interrupted.
 			if e, ok := s.workEntry([2]string{c.MachineID, c.SessionID}); ok && sameTurn(c, e.TurnAt) {
@@ -760,11 +758,11 @@ func (s *Service) settleTurnReporting(ctx context.Context, machine, sid, unheard
 		if !c.Assistant && s.workTurn1FailoverPending(ctx, t, c) {
 			return settleLater // Turn-1 zero-progress 503/529 auto-failover is pending or in flight
 		}
-		if now := time.Now(); limitTakenUp(c, now) && now.Before(limitLookAgain(c, now)) {
+		if now := time.Now(); limitwait.LimitTakenUp(c, now) && now.Before(limitwait.LimitLookAgain(c, now)) {
 			// A usage limit stopped it until the reset, and its CLI or the manager goes on then (limitwait): the
 			// receipt waits for how that ends. Looked at again once the wait is over, so a turn that did not go on after
 			// all (the continue cancelled) still gets its receipt.
-			s.taskTurnEndedAfter(ctx, machine, sid, limitLookAgain(c, now))
+			s.taskTurnEndedAfter(ctx, machine, sid, limitwait.LimitLookAgain(c, now))
 			return settleLater
 		}
 		// The node's word, whatever the state now; or, once it stopped, Claude Code's last words when they are the
@@ -772,12 +770,12 @@ func (s *Service) settleTurnReporting(ctx context.Context, machine, sid, unheard
 		// turnError reads them for the apps).
 		text, kind := strings.TrimSpace(c.TurnError), c.TurnErrorKind
 		if text == "" {
-			text, kind = turnError(c)
+			text, kind = fleetstate.TurnError(c)
 		}
 		if proto.SilentTurnKind(kind) {
 			text = "" // the hub's own word on a turn with no output, from a look before (silent_turns.go): its items say it again
 		}
-		if (text != "" || transientRateLimited(c)) && (cut.SessionID == "" || c.UpdatedAt.After(cut.UpdatedAt)) {
+		if (text != "" || models.TransientRateLimited(c)) && (cut.SessionID == "" || c.UpdatedAt.After(cut.UpdatedAt)) {
 			cut = c
 			cut.TurnError, cut.TurnErrorKind = text, kind
 		}
@@ -884,7 +882,7 @@ func (s *Service) settleTurnReporting(ctx context.Context, machine, sid, unheard
 			return settleLater
 		}
 	}
-	if last, items, read, held = roundbind.SelectRoundTurn(agents, &proofs, last, items, read, inboxRecipient.SessionID != "", provenStopped, s.machineProofEpoch, s.noteProofRowAt,
+	if last, items, read, held = roundbind.SelectRoundTurn(agents, &proofs, last, items, read, inboxRecipient.SessionID != "", roundbind.TurnEvent(machine, sid, unheard), provenStopped, s.machineProofEpoch, s.noteProofRowAt,
 		s.roundPeerItems(cctx, t.ID),
 		func(c proto.Session, its []proto.Item) string { e, _ := turnEndForSession(c, its); return e.Key }); held {
 		s.releaseReceipt(ctx, t.ID, machine, sid, reserved)
@@ -925,9 +923,10 @@ func (s *Service) settleTurnReporting(ctx context.Context, machine, sid, unheard
 			budgetRuntime(s).ReconcileTranscript(cctx, t.ID, t.Origin, last.MachineID, last.SessionID, items)
 		}
 	}
+	coverPeers := inboxRecipient.SessionID == "" && !s.taskInboxRecipient(cctx, t.ID, last.MachineID, last.SessionID)
 	if cut.SessionID != "" {
 		s.forgetStop(last.MachineID, last.SessionID, stop)
-		if _, again := s.takeTurn(cctx, t, last, items, end, named, since, turnInterrupted); again {
+		if _, again := s.takeTurn(cctx, t, last, items, end, named, since, turnInterrupted, proofs.InterruptedEnds(last, named, end.Key, coverPeers && !(cut.Work != nil && stoppedOnTransientRateLimit(cut, *cut.Work) && t.Supervision != nil && hasOtherTaskAgent(t, cut.MachineID, cut.SessionID)))...); again {
 			if read && turnread.Silent(items) {
 				s.taskInboxTurnEnded(cctx, t, last, items, true)
 			}
@@ -940,9 +939,9 @@ func (s *Service) settleTurnReporting(ctx context.Context, machine, sid, unheard
 		where := [2]string{cut.MachineID, cut.SessionID}
 		body := receiptBody{Title: t.Title, State: "interrupted", Summary: i18n.T(s.lang(cctx), "assistant-tasks.interrupted"), Machine: name,
 			Error: clip(strings.TrimSpace(cut.TurnError), 300)}
-		providerFailure := t.Supervision != nil && launcherTurnFailed(cut)
+		providerFailure := t.Supervision != nil && models.LauncherTurnFailed(cut)
 		launcherRecovery := cut.Work != nil && stoppedOnTransientRateLimit(cut, *cut.Work)
-		if transientRateLimited(cut) {
+		if models.TransientRateLimited(cut) {
 			body.Cause = causeRateLimited
 		}
 		if launcherRecovery {
@@ -957,7 +956,7 @@ func (s *Service) settleTurnReporting(ctx context.Context, machine, sid, unheard
 			return settleTaken
 		}
 		s.observeTaskSoftFail(cctx, t, cut, taskapp.SameSessionItems(s.canonical(cut.MachineID), cut.SessionID, s.canonical(last.MachineID), last.SessionID, items), true, true)
-		if read && turnread.Silent(items) && s.taskInboxTurnEnded(cctx, t, last, items, true) {
+		if read && s.taskInboxTurnEnded(cctx, t, last, items, turnread.Silent(items)) && turnread.Silent(items) {
 			return settleTaken
 		}
 		if !launcherRecovery || t.Supervision == nil || !hasOtherTaskAgent(t, cut.MachineID, cut.SessionID) {
@@ -977,7 +976,7 @@ func (s *Service) settleTurnReporting(ctx context.Context, machine, sid, unheard
 			return settleRefused
 		}
 		s.forgetStop(last.MachineID, last.SessionID, stop)
-		e, again := s.takeTurn(cctx, t, last, items, end, named, since, turnInterrupted)
+		e, again := s.takeTurn(cctx, t, last, items, end, named, since, turnInterrupted, proofs.InterruptedEnds(last, named, end.Key, coverPeers)...)
 		if again && (e.Receipt || e.Signal != nil) {
 			if read && turnread.Silent(items) {
 				s.taskInboxTurnEnded(cctx, t, last, items, true)
@@ -1027,7 +1026,7 @@ func (s *Service) settleTurnReporting(ctx context.Context, machine, sid, unheard
 		}
 		s.forgetStop(last.MachineID, last.SessionID, stop)
 		// The ledger keeps the verdict with the turn, for a manager started again (silent_turns.go).
-		if e, again := s.takeTurnAs(cctx, t, last, items, end, named, since, turnInterrupted, quiet, ""); again {
+		if e, again := s.takeTurnAs(cctx, t, last, items, end, named, since, turnInterrupted, quiet, "", proofs.InterruptedEnds(last, named, end.Key, coverPeers && quiet != proto.TurnErrorStopped)...); again {
 			// This very turn was taken up before: no second receipt. Its verdict is on the row all the same, where the
 			// ledger has it (just put there for a turn taken without it) and the row does not show it yet.
 			if m, ok := s.quietMarks(last.MachineID)[last.SessionID]; e.Silent != "" && (!ok || !m.holds(last)) {
@@ -1240,7 +1239,7 @@ func (s *Service) taskHasNoOpenRound(id string) bool {
 }
 
 func (s *Service) unheardPeersSettled(ctx context.Context, agents []proto.Session, provenStopped map[[2]string]bool, last proto.Session) turnSettle {
-	ok := taskapp.UnheardPeersSettled(ctx, agents, provenStopped, last, s.machineFresh, s.lastTwoTurns, func(c proto.Session) string { e, _ := turnError(c); return e }, s.noteOpenRowAt, time.Now())
+	ok := taskapp.UnheardPeersSettled(ctx, agents, provenStopped, last, s.machineFresh, s.lastTwoTurns, func(c proto.Session) string { e, _ := fleetstate.TurnError(c); return e }, s.noteOpenRowAt, time.Now())
 	if !ok {
 		return settleLater
 	}
@@ -1254,7 +1253,7 @@ func (s *Service) emitNativeInterruptedTurn(ctx context.Context, t Todo, last pr
 	body := receiptBody{Title: t.Title, State: "interrupted", Summary: summary, Machine: machineName, Cause: causeUserStopped}
 	s.appendInterrupted(ctx, t, SessionRef{MachineID: last.MachineID, SessionID: last.SessionID}, body, false)
 	s.turnReceipted(ctx, t.ID)
-	if s.closedWhileRead(t.ID) || read && turnread.Silent(items) && s.taskInboxTurnEnded(ctx, t, last, items, true) {
+	if s.closedWhileRead(t.ID) || read && s.taskInboxTurnEnded(ctx, t, last, items, turnread.Silent(items)) && turnread.Silent(items) {
 		return
 	}
 	s.taskInterruptedNotice(ctx, t, where, body, false)
