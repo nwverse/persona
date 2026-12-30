@@ -38,8 +38,27 @@ struct ShellHostsTests {
         for choice in [UIPlacementVisibility.more, .hidden] {
             let header = projection(ConversationHeaderPlacement.region, scope: .iPhone, entries: [(action.id, choice)])
             #expect(action.shows(in: header) == (choice == .more))
+            #expect(!AppleShellPlacements(scope: .iPhone, header: header).namesRunHistoryInDetails)
             #expect(AppleShellPlacements(scope: .iPhone, header: header).headerVisibility(action) == choice)
         }
+    }
+
+    @Test func detailsNamesRunHistoryOnlyWithoutASeparateOrExplicitlyHiddenShortcut() {
+        #expect(AppleShellPlacements(scope: .iPhone).namesRunHistoryInDetails)
+        #expect(!AppleShellPlacements(scope: .iPad).namesRunHistoryInDetails)
+        #expect(!AppleShellPlacements(scope: .mac).namesRunHistoryInDetails)
+        let region = ConversationHeaderPlacement.region
+        let action = ConversationHeaderPlacement.runHistory
+        func namesHistory(_ visibility: UIPlacementVisibility, source: UIPlacementResolvedSource) -> Bool {
+            let bucket = UIPlacementResolvedBucket(scope: .init("ios:compact"), regionId: region.id,
+                entries: [.init(id: action.id, visibility: visibility, source: source)])
+            let header = UIPlacementProjection(resolved: bucket, scope: .iPhone, region: region)
+            return AppleShellPlacements(scope: .iPhone, header: header).namesRunHistoryInDetails
+        }
+        #expect(namesHistory(.hidden, source: .released))
+        #expect(namesHistory(.hidden, source: .adopted))
+        #expect(!namesHistory(.hidden, source: .override))
+        #expect(!namesHistory(.more, source: .override))
     }
 
     @MainActor

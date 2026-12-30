@@ -134,6 +134,11 @@ struct AssistantTopBar: View {
         shell?.phoneChats == true && !sidebarIsColumn && UIDevice.current.userInterfaceIdiom == .phone
     }
 
+    private var namesRunHistoryInDetails: Bool {
+        guard let key, key == model.assistantMain, model.assistantManagerOffline == nil else { return false }
+        return shellPlacements.namesRunHistoryInDetails
+    }
+
     private func headerVisibility(_ action: ConversationHeaderPlacement) -> UIPlacementVisibility? {
         // The trial has no separate New Chat shortcut. Move its existing action into More on this
         // compact header only. Do not write a new placement or bring back a hidden item.
@@ -832,7 +837,11 @@ struct AssistantTopBar: View {
             #endif
         } label: {
             #if os(iOS)
-            Label("More", systemImage: Theme.Icon.more)
+            if namesRunHistoryInDetails {
+                Label("Run History & More", systemImage: Theme.Icon.more)
+            } else {
+                Label("More", systemImage: Theme.Icon.more)
+            }
             #else
             faceLabel(link)
             #endif
@@ -1374,7 +1383,18 @@ struct AssistantTopBar: View {
                     if presentation == .phoneExtras { knowledge.accessibilityIdentifier("assistant-top-knowledge") }
                     else { knowledge }
                 }
-                Button(action: openProfile) { Label("Details [Assistant Top Bar 1932da]", systemImage: Theme.Icon.person) }
+                Button(action: openProfile) {
+                    #if os(iOS)
+                    if namesRunHistoryInDetails {
+                        Label("Run History & Details", systemImage: Theme.Icon.person)
+                    } else {
+                        Label("Details [Assistant Top Bar 1932da]", systemImage: Theme.Icon.person)
+                    }
+                    #else
+                    Label("Details [Assistant Top Bar 1932da]", systemImage: Theme.Icon.person)
+                    #endif
+                }
+                .accessibilityIdentifier("assistant-profile-menu")
                 if key != nil, key == model.assistantMain {
                     #if os(iOS)
                     if UIDevice.current.userInterfaceIdiom == .phone { ReplySpeechMenuToggle() }

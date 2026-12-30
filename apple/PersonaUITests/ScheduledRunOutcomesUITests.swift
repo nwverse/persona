@@ -74,22 +74,65 @@ final class ScheduledRunOutcomesUITests: XCTestCase {
         }
     }
 
-    @MainActor private func openRun(_ id: String, layout: String, floating: Bool, chatsFirst: Bool = false) throws -> XCUIApplication {
+    @MainActor private func launchMain(layout: String, floating: Bool, chatsFirst: Bool, openHistory: Bool) throws -> XCUIApplication {
         try XCTSkipUnless(UIDevice.current.userInterfaceIdiom == .phone)
         try setMode("phases")
         let app = XCUIApplication()
         let encoded = try XCTUnwrap(hub.addingPercentEncoding(withAllowedCharacters: .alphanumerics))
         app.launchArguments = ["-pairURL", "persona://pair?url=\(encoded)&token=mock", "-tab", "assistant",
-                               "-openAssistant", main, "-openAssistantPage", "runs", "-probes", "YES",
+                               "-openAssistant", main, "-probes", "YES",
                                "-app.navigation", layout, "-shell.tabs.noticeSeen", "YES", "-sidebar.conversationTree", "YES",
                                "-chat.compactFloatingChrome", floating ? "YES" : "NO", "-labs.phoneChats", chatsFirst ? "YES" : "NO"]
+        if openHistory { app.launchArguments += ["-openAssistantPage", "runs"] }
         app.launchPinned()
+        return app
+    }
+
+    @MainActor private func openRun(_ id: String, layout: String, floating: Bool, chatsFirst: Bool = false) throws -> XCUIApplication {
+        let app = try launchMain(layout: layout, floating: floating, chatsFirst: chatsFirst, openHistory: true)
         let run = app.buttons["assistant-run-" + id].firstMatch
         XCTAssertTrue(run.waitForExistence(timeout: 15))
         reach(run, in: app)
         run.tap()
         XCTAssertTrue(app.buttons["assistant-run-back"].firstMatch.waitForExistence(timeout: 10))
         return app
+    }
+
+    @MainActor func testMainMenuNamesHistoryWithoutAPlacementAndOpensTheExistingTimeline() throws {
+        for (floating, chatsFirst) in [(true, false), (false, false), (false, true)] {
+            let app = try launchMain(layout: "tabs", floating: floating, chatsFirst: chatsFirst, openHistory: false)
+            expectChat(main, in: app)
+            let menu = app.buttons[chatsFirst ? "assistant-chat-more" : "assistant-top-more"].firstMatch
+            XCTAssertTrue(menu.waitForExistence(timeout: 10))
+            menu.tapCenter()
+            // Native menus can drop the identifier when bridging to UIKit.
+            let details = app.buttons.matching(NSPredicate(format: "identifier == %@ OR label == %@",
+                "assistant-profile-menu", "运行记录与详细信息")).firstMatch
+            let extras = app.buttons.matching(NSPredicate(format: "identifier == %@ OR label == %@",
+                "assistant-chat-extras", "运行记录及更多")).firstMatch
+            let first = chatsFirst ? extras : details
+            XCTAssertTrue(first.waitForExistence(timeout: 5))
+            XCTAssertTrue(first.label.contains("运行记录")) // i18n-ignore: zh-Hans menu label
+            XCTAssertFalse(app.buttons["assistant-run-history"].exists)
+            if chatsFirst { first.tap() }
+            XCTAssertTrue(details.waitForExistence(timeout: 5))
+            details.tap()
+            let history = app.buttons["assistant-profile-run-history"].firstMatch
+            XCTAssertTrue(history.waitForExistence(timeout: 10))
+            reach(history, in: app)
+            history.tap()
+            // The recent timeline shows at most three runs per day. The full list includes earlier ones.
+            let earlier = app.buttons["assistant-run-run_succeeded"].firstMatch
+            XCTAssertTrue(earlier.waitForExistence(timeout: 10))
+            reach(earlier, in: app)
+            earlier.tap()
+            expectChat(execution, in: app)
+            let back = app.buttons["assistant-run-back"].firstMatch
+            XCTAssertTrue(back.waitForExistence(timeout: 5))
+            back.tapCenter()
+            expectLiveMain(in: app)
+            app.terminate()
+        }
     }
 
     @MainActor func testTabDrawerSelectionTracksTheChatAndAcceptsRepeatedMainPicks() throws {
