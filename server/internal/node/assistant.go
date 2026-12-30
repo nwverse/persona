@@ -1689,7 +1689,7 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 	fromRecovery := execution.FromRecovery || recoverySwitched
 	n.persistAssistantSendMetadata(id, launcher, cwd, execution, fromRecovery, resume, hasInput)
 
-	n.persistModes(id, mode, noteEffort, callerModeExplicit && origin != originInbox && guest == nil && !visitor) // after saving state, including defaults filled on resume
+	n.writeModes(id, "", mode, noteEffort, callerModeExplicit && origin != originInbox && guest == nil && !visitor, false) // after saving state, including defaults filled on resume
 	if resume {
 		if err := n.checkLiveAssistantDir(nodeassistant.RefTo(p)); err != nil {
 			return "", err
@@ -1858,7 +1858,7 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 	}
 	skillOwner, _ := ctx.Value(skillOwnerKey{}).(string)
 	encoded, _ := json.Marshal(content)
-	in := agentexec.ProcessInput{Text: text, Images: images, Content: encoded, Supervision: ctx.Value(supervisionDeliveryKey{}) == true, SkillOwner: skillOwner, BeforeWrite: turnresume.BeforeWriteHook(ctx, n, id), Turn: runtimeextras.InputOf(ctx, runtimeextras.ClientMsgIDFrom(ctx))}
+	in := agentexec.ProcessInput{DeliveryID: wireids.ClientMsgID(runtimeextras.ClientMsgIDFrom(ctx)), Text: text, Images: images, Content: encoded, Supervision: ctx.Value(supervisionDeliveryKey{}) == true, SkillOwner: skillOwner, BeforeWrite: turnresume.BeforeWriteHook(ctx, n, id), Turn: runtimeextras.InputOf(ctx, runtimeextras.ClientMsgIDFrom(ctx))}
 	n.suggests.DropNative(id)
 	p.SetTurnBackgroundFromInput(text, in.Supervision)
 	in.RecoverID = wireids.ClientMsgID(n.tuiOwnerInput(ctx, p, text))
@@ -1960,7 +1960,9 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 		if werr == nil {
 			sentAt := time.Now()
 			if a2aOpt.urgent() && wasBusy {
-				werr = n.writeUrgentInput(ctx, p, in)
+				if werr = n.writeUrgentInput(ctx, p, in); werr != nil {
+					return "", werr // the process works on, without it or with its receipt lost
+				}
 			} else {
 				werr = p.WriteInput(in) // a new id each attempt: a process that died may have written the last one down
 			}
@@ -2000,7 +2002,7 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 			if background {
 				n.backgroundForeground(p)
 			} else if a2aOpt.Interrupt && wasBusy && !interject && !n.steerBlocked(id) {
-				n.interruptSendNowBestEffort(p)
+				p.SendNowSoon()
 			}
 			break
 		}
@@ -2021,7 +2023,7 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 			// An unconfirmed control rolled these back; the plain fallback
 			// must confirm the same request, just like an ordinary retry.
 			n.noteModes(id, retryMode, retryEffort)
-			n.persistModesIn(id, cwd, retryMode, retryEffort)
+			n.writeModes(id, cwd, retryMode, retryEffort, false, false)
 			if err := preDeliveryErr(); err != nil {
 				return "", err
 			}
@@ -2067,7 +2069,7 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 		// No user input was delivered on this attempt. Restore the requested settings for the new process.
 		// Keep the original choices when retrying that transient startup failure.
 		n.noteModes(id, retryMode, retryEffort)
-		n.persistModesIn(id, cwd, retryMode, retryEffort)
+		n.writeModes(id, cwd, retryMode, retryEffort, false, false)
 		wantResume = retryResume || resume && !forceFreshRewind && hasResumeTranscript(p.StartedWith().Agent)
 		if p, err = n.spawnAssistantWith(id, cwd, launcher, wantResume, false, round, execution); err != nil {
 			if rewindBackupPath != "" {
