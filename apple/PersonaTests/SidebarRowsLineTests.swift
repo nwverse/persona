@@ -79,7 +79,9 @@ import UIKit
         #expect(ui.rowsLeading == Theme.Space.l)
 
         // Expanded Duo regular sidebar ignores dynamic `rowsLeading` and stays locked to the Main Chat tile alignment.
-        let expectedDuoLeading = Theme.Space.s + AssistantSidebar.headShift
+        let expectedDuoLeading = Theme.Space.l
+        #expect(AssistantSidebar.unifiedHeaderLeading(rowsLeading: nil, duoRegular: true, alignedColumn: false)
+            == Theme.Space.s + AssistantSidebar.headShift)
         #expect(AssistantSidebar.unifiedHeaderLeading(rowsLeading: nil, duoRegular: true) == expectedDuoLeading)
         #expect(AssistantSidebar.unifiedHeaderLeading(rowsLeading: 76, duoRegular: true) == expectedDuoLeading)
         #expect(AssistantSidebar.unifiedHeaderLeading(rowsLeading: Theme.Space.l, duoRegular: true) == expectedDuoLeading)
@@ -153,7 +155,7 @@ import UIKit
         #expect(expEnd.dividerX == 320 && expEnd.railAlpha == 0 && expEnd.sidebarAlpha == 1)
 
         // Portrait overlay (`beside == false`): detail leading edge stays fixed at 56 pt across the entire fold (zero reflow).
-        let portrait = SplitRailTransitionGeometry(totalWidth: 669, sidebarWidth: 264, railWidth: 56, beside: false)
+        let portrait = SplitRailTransitionGeometry(totalWidth: 669, sidebarWidth: 320, railWidth: 56, beside: false)
         for step in 0...10 {
             let f = portrait.frame(progress: CGFloat(step) / 10, expanding: false)
             #expect(f.detailLeadingX == 56)
@@ -162,11 +164,8 @@ import UIKit
         #expect(portrait.frame(progress: 1, expanding: false).overlayDimAlpha == 0)
     }
 
-    /// Duo expanded sidebar density: compact default width (~264 pt), portrait overlay preserved, adaptive 1-row grid
-    /// for ≤ 5 nav entries (eliminating an orphan 2nd-row "More"), and Moshi-style divider resize + threshold collapse.
     @Test func duoSidebarDensityAdaptiveGridAndThresholdCollapse() {
-        #expect(Theme.Size.sidebarPhone >= 256 && Theme.Size.sidebarPhone <= 268)
-        #expect(Theme.Size.sidebarPhone == 264)
+        #expect(Theme.Size.sidebarPhone == 320)
         #expect(669 - Theme.Size.sidebarPhone < Theme.Size.splitPageMinPhone, "Duo portrait keeps overlay posture")
         #expect(951 - Theme.Size.sidebarPhone >= Theme.Size.splitPageMinPhone, "Duo landscape keeps side-by-side posture")
 
@@ -177,44 +176,29 @@ import UIKit
         #expect(AssistantSidebar.duoGridColumnCount(for: 6) == 4)
         #expect(AssistantSidebar.duoGridColumnCount(for: 8) == 4)
 
-        // Moshi-style divider drag resize & threshold collapse model.
-        let model = SidebarDragResizeModel(
-            minWidth: Theme.Split.phoneWidthMin,
-            maxWidth: Theme.Split.phoneWidthMax,
-            collapseThreshold: Theme.Split.phoneCollapseThreshold,
-            defaultWidth: Theme.Size.sidebarPhone,
-            railWidth: Theme.Shell.tabBarItemWidth
-        )
-        // Normal resize right stays unarmed and clamps within [220, 340].
-        let wider = model.sample(startWidth: 264, dx: 40, opening: false)
-        #expect(wider.line == 304 && !wider.collapseArmed && wider.scrimAlpha == 0)
-        #expect(model.outcome(line: wider.line, velocity: 0, opening: false, beside: true) == .resize(width: 304))
-
-        // Dragging right past maxWidth clamps cleanly.
-        let overMax = model.sample(startWidth: 264, dx: 200, opening: false)
-        #expect(overMax.line == 340 && !overMax.collapseArmed)
-
-        // Narrowing between threshold (180) and minWidth (220) stays unarmed and snaps back to minWidth on release.
-        let nearMin = model.sample(startWidth: 264, dx: -70, opening: false)
-        #expect(nearMin.line == 194 && !nearMin.collapseArmed && nearMin.scrimAlpha == 0)
-        #expect(model.outcome(line: nearMin.line, velocity: 0, opening: false, beside: true) == .resize(width: 220))
-
-        // Crossing below collapse threshold (180) arms collapse with dark scrim + centered ×, collapsing on release.
-        let armed = model.sample(startWidth: 264, dx: -100, opening: false)
-        #expect(armed.line == 164 && armed.collapseArmed && armed.scrimAlpha == Theme.Split.collapseScrim)
-        #expect(model.outcome(line: armed.line, velocity: 0, opening: false, beside: true) == .collapse(landingLine: 56))
-
-        // Pulling back above threshold before release disarms collapse and restores normal appearance.
-        let disarmed = model.sample(startWidth: 264, dx: -40, opening: false)
-        #expect(disarmed.line == 224 && !disarmed.collapseArmed && disarmed.scrimAlpha == 0)
-        #expect(model.outcome(line: disarmed.line, velocity: 0, opening: false, beside: true) == .resize(width: 224))
-
-        // Fast leftward fling collapses immediately even above threshold.
-        #expect(model.outcome(line: 240, velocity: -700, opening: false, beside: true) == .collapse(landingLine: 56))
-
-        // Dragging right from collapsed rail past halfway reopens to defaultWidth.
-        #expect(model.outcome(line: 200, velocity: 0, opening: true, beside: true) == .resize(width: 264))
-        #expect(model.outcome(line: 90, velocity: 0, opening: true, beside: true) == .collapse(landingLine: 56))
+        for (width, threshold) in [(Theme.Size.sidebarPhone, Theme.Split.phoneCollapseThreshold),
+                                   (Theme.Size.sidebar, Theme.Split.padCollapseThreshold)] {
+            let rail = Theme.Shell.tabBarItemWidth
+            let model = SidebarDragResizeModel(collapseThreshold: threshold, defaultWidth: width, railWidth: rail)
+            let armed = model.sample(startWidth: width, dx: threshold - width - 1, opening: false)
+            #expect(armed.collapseArmed && armed.scrimAlpha == Theme.Split.collapseScrim)
+            let fling = Theme.Split.fling + 1
+            let collapsed = SidebarDragResizeModel.Outcome.collapse(landingLine: rail)
+            #expect(model.outcome(line: armed.line, velocity: fling, opening: false, beside: false) == .expand)
+            #expect(model.outcome(line: armed.line, velocity: fling, opening: false, beside: true) == collapsed)
+            for beside in [false, true] {
+                #expect(model.outcome(line: armed.line, velocity: 0, opening: false, beside: beside) == collapsed)
+                for line in [threshold, threshold + 1, width - 1, width, width + 40] {
+                    let sample = model.sample(startWidth: width, dx: line - width, opening: false)
+                    #expect(sample.line == min(line, width) && !sample.collapseArmed && sample.scrimAlpha == 0)
+                    #expect(model.outcome(line: sample.line, velocity: 0, opening: false, beside: beside) == .expand)
+                }
+                #expect(model.outcome(line: width, velocity: -fling, opening: false, beside: beside) == collapsed)
+                let halfway = (width + rail) / 2
+                #expect(model.outcome(line: halfway, velocity: 0, opening: true, beside: beside) == collapsed)
+                #expect(model.outcome(line: halfway + 1, velocity: 0, opening: true, beside: beside) == .expand)
+            }
+        }
     }
 }
 
@@ -623,6 +607,749 @@ struct DuoChatsHeadingTests {
 
         try #require(settingsBtn.object.accessibilityActivate())
         #expect(model.shellSettings)
+    }
+
+    /// `DuoExpandedReadingAreaLayout` expands the chat reading area and composer into `duoSideBarEdge` strictly on
+    /// unfolded iPhone Duo landscape Merged (`SidebarRoot`) layout when `DuoTrailingActionRail` is off (default),
+    /// supports both `.trailing` and `.leading` edges, relaxes `readingMeasure` so expanded content is not capped,
+    /// and leaves `DuoTrailingActionRail`-enabled, portrait, folded outer Duo, compact iPhone, Separate (`RootTabs`),
+    /// and iPad postures untouched (#49875).
+    @Test func duoExpandedReadingAreaGatingEdgesAndReadingMeasure() {
+        // Active ONLY on unfolded iPhone Duo landscape Merged layout (`rootsSwap == true`, `.whole`).
+        #expect(DuoExpandedReadingAreaLayout.sideBarEdge(
+            isPhone: true, isRegularWidth: true, sideBarEdge: .trailing, rootsSwap: true, sidebarPart: .whole
+        ) == .trailing)
+        #expect(DuoExpandedReadingAreaLayout.sideBarEdge(
+            isPhone: true, isRegularWidth: true, sideBarEdge: .leading, rootsSwap: true, sidebarPart: .whole
+        ) == .leading)
+
+        // Zero regression on every other posture.
+        #expect(DuoExpandedReadingAreaLayout.sideBarEdge(
+            isPhone: true, isRegularWidth: true, sideBarEdge: nil, rootsSwap: true, sidebarPart: .whole
+        ) == nil, "unfolded Duo portrait")
+        #expect(DuoExpandedReadingAreaLayout.sideBarEdge(
+            isPhone: true, isRegularWidth: false, sideBarEdge: .trailing, rootsSwap: true, sidebarPart: .whole
+        ) == nil, "folded Duo outer display")
+        #expect(DuoExpandedReadingAreaLayout.sideBarEdge(
+            isPhone: true, isRegularWidth: false, sideBarEdge: nil, rootsSwap: true, sidebarPart: .whole
+        ) == nil, "compact iPhone")
+        #expect(DuoExpandedReadingAreaLayout.sideBarEdge(
+            isPhone: true, isRegularWidth: true, sideBarEdge: .trailing, rootsSwap: true, sidebarPart: .persona
+        ) == nil, "Separate RootTabs Persona")
+        #expect(DuoExpandedReadingAreaLayout.sideBarEdge(
+            isPhone: true, isRegularWidth: true, sideBarEdge: .trailing, rootsSwap: true, sidebarPart: .agents
+        ) == nil, "Separate RootTabs Agents")
+        #expect(DuoExpandedReadingAreaLayout.sideBarEdge(
+            isPhone: true, isRegularWidth: true, sideBarEdge: .trailing, rootsSwap: false, sidebarPart: .whole
+        ) == nil, "non-root split")
+        #expect(DuoExpandedReadingAreaLayout.sideBarEdge(
+            isPhone: false, isRegularWidth: true, sideBarEdge: .trailing, rootsSwap: true, sidebarPart: .whole
+        ) == nil, "iPad")
+
+        // Expanded edge respects `duoTrailingActionRailShown`, drawer, and hosted-sheet boundaries.
+        #expect(DuoExpandedReadingAreaLayout.expandedHorizontalEdge(
+            duoSideBarEdge: .trailing, trailingActionRailShown: false
+        ) == .trailing)
+        #expect(DuoExpandedReadingAreaLayout.expandedHorizontalEdge(
+            duoSideBarEdge: .leading, trailingActionRailShown: false
+        ) == .leading)
+        #expect(DuoExpandedReadingAreaLayout.expandedHorizontalEdge(
+            duoSideBarEdge: .trailing, trailingActionRailShown: true
+        ) == nil, "opt-in DuoTrailingActionRail keeps trailing clearance")
+        #expect(DuoExpandedReadingAreaLayout.expandedHorizontalEdge(
+            duoSideBarEdge: .leading, trailingActionRailShown: true
+        ) == nil, "opt-in DuoTrailingActionRail keeps leading clearance")
+        #expect(DuoExpandedReadingAreaLayout.expandedHorizontalEdge(
+            duoSideBarEdge: .trailing, trailingActionRailShown: false, inDrawer: true
+        ) == nil, "drawer never expands")
+        #expect(DuoExpandedReadingAreaLayout.expandedHorizontalEdge(
+            duoSideBarEdge: .trailing, trailingActionRailShown: false, isHosted: true
+        ) == nil, "hosted sheet never expands")
+        #expect(DuoExpandedReadingAreaLayout.expandedHorizontalEdge(
+            duoSideBarEdge: nil, trailingActionRailShown: false
+        ) == nil)
+
+        // Combined ignored container safe-area edges (both resting and while keyboard is up).
+        #expect(DuoExpandedReadingAreaLayout.ignoredContainerEdges(ignoresBottom: true, expandedEdge: .trailing) == [.bottom, .trailing])
+        #expect(DuoExpandedReadingAreaLayout.ignoredContainerEdges(ignoresBottom: true, expandedEdge: .leading) == [.bottom, .leading])
+        #expect(DuoExpandedReadingAreaLayout.ignoredContainerEdges(ignoresBottom: false, expandedEdge: .trailing) == [.trailing])
+        #expect(DuoExpandedReadingAreaLayout.ignoredContainerEdges(ignoresBottom: false, expandedEdge: .leading) == [.leading])
+        #expect(DuoExpandedReadingAreaLayout.ignoredContainerEdges(ignoresBottom: true, expandedEdge: nil) == [.bottom])
+        #expect(DuoExpandedReadingAreaLayout.ignoredContainerEdges(ignoresBottom: false, expandedEdge: nil) == [])
+
+        // Agent chats hide vertical system toolbar items only when Duo landscape reading-area expansion is active.
+        #expect(DuoExpandedReadingAreaLayout.usesHeaderCapsuleOnly(
+            isDevStyle: true, expandedEdge: .trailing, backgroundActivity: false, isHosted: false
+        ))
+        #expect(DuoExpandedReadingAreaLayout.usesHeaderCapsuleOnly(
+            isDevStyle: true, expandedEdge: .leading, backgroundActivity: false, isHosted: false
+        ))
+        #expect(!DuoExpandedReadingAreaLayout.usesHeaderCapsuleOnly(
+            isDevStyle: false, expandedEdge: .trailing, backgroundActivity: false, isHosted: false
+        ))
+        #expect(!DuoExpandedReadingAreaLayout.usesHeaderCapsuleOnly(
+            isDevStyle: true, expandedEdge: nil, backgroundActivity: false, isHosted: false
+        ))
+        #expect(!DuoExpandedReadingAreaLayout.usesHeaderCapsuleOnly(
+            isDevStyle: true, expandedEdge: .trailing, backgroundActivity: true, isHosted: false
+        ))
+        #expect(!DuoExpandedReadingAreaLayout.usesHeaderCapsuleOnly(
+            isDevStyle: true, expandedEdge: .trailing, backgroundActivity: false, isHosted: true
+        ))
+
+        // MessageMenu area width adds the expanded edge safe-area inset cleanly.
+        let trailingInsets = EdgeInsets(top: 0, leading: 0, bottom: 34, trailing: 84)
+        let leadingInsets = EdgeInsets(top: 0, leading: 84, bottom: 34, trailing: 0)
+        #expect(DuoExpandedReadingAreaLayout.effectiveAreaWidth(safeWidth: 547, safeAreaInsets: trailingInsets, expandedEdge: .trailing) == 631)
+        #expect(DuoExpandedReadingAreaLayout.effectiveAreaWidth(safeWidth: 547, safeAreaInsets: leadingInsets, expandedEdge: .leading) == 631)
+        #expect(DuoExpandedReadingAreaLayout.effectiveAreaWidth(safeWidth: 547, safeAreaInsets: trailingInsets, expandedEdge: .leading) == 547)
+        #expect(DuoExpandedReadingAreaLayout.effectiveAreaWidth(safeWidth: 547, safeAreaInsets: trailingInsets, expandedEdge: nil) == 547)
+
+        // Reading measure relaxes to `.infinity` when Duo landscape expansion is active, avoiding a narrow centered cap
+        // on collapsed-sidebar Duo landscape (~895 pt), while preserving Duo portrait (880 pt) and iPad (760/1024 pt).
+        #expect(DuoExpandedReadingAreaLayout.chatReadingMeasure(
+            isPhone: true, isDevWorkspaceSplit: false, expandedEdge: .trailing, wideWidth: false
+        ) == .infinity)
+        #expect(DuoExpandedReadingAreaLayout.chatReadingMeasure(
+            isPhone: true, isDevWorkspaceSplit: false, expandedEdge: .leading, wideWidth: false
+        ) == .infinity)
+        #expect(DuoExpandedReadingAreaLayout.chatReadingMeasure(
+            isPhone: true, isDevWorkspaceSplit: false, expandedEdge: nil, wideWidth: false
+        ) == ChatView.duoReadableWidth)
+        #expect(DuoExpandedReadingAreaLayout.chatReadingMeasure(
+            isPhone: false, isDevWorkspaceSplit: false, expandedEdge: nil, wideWidth: false
+        ) == ChatView.readableWidth)
+        #expect(DuoExpandedReadingAreaLayout.chatReadingMeasure(
+            isPhone: false, isDevWorkspaceSplit: false, expandedEdge: nil, wideWidth: true
+        ) == ChatView.wideReadableWidth)
+        #expect(DuoExpandedReadingAreaLayout.chatReadingMeasure(
+            isPhone: false, isDevWorkspaceSplit: true, expandedEdge: nil, wideWidth: false
+        ) == .infinity)
+
+        // NewConversationHome (`ShellHome`) expands only on shell + active Duo expanded edge; iPad stays at 760 pt.
+        #expect(DuoExpandedReadingAreaLayout.homeReadingMeasure(isShell: true, expandedEdge: .trailing) == .infinity)
+        #expect(DuoExpandedReadingAreaLayout.homeReadingMeasure(isShell: true, expandedEdge: .leading) == .infinity)
+        #expect(DuoExpandedReadingAreaLayout.homeReadingMeasure(isShell: true, expandedEdge: nil) == ChatView.readableWidth)
+        #expect(DuoExpandedReadingAreaLayout.homeReadingMeasure(isShell: false, expandedEdge: .trailing) == ChatView.readableWidth)
+    }
+
+    /// Mounted `UIWindow` geometry test proving that on unfolded iPhone Duo landscape (`.trailing` and `.leading` 84 pt
+    /// status-bar safe area), only the top floating header stays inside the horizontal safe area clear of the status-bar
+    /// corner, while the chat transcript and bottom composer expand into the side safe area (even at 895 pt collapsed
+    /// width) when `duoTrailingActionRailShown == false`, and revert cleanly inside the safe area when enabled (#49875).
+    @Test func duoExpandedReadingAreaMountedGeometryHeaderAvoidsStatusBarAndContentExpands() async throws {
+        struct ProbeFrames {
+            var header: CGRect = .zero
+            var transcriptRow: CGRect = .zero
+            var footer: CGRect = .zero
+        }
+
+        final class FrameBox {
+            var frames = ProbeFrames()
+        }
+
+        func measure(
+            width: CGFloat,
+            sideEdge: HorizontalEdge,
+            trailingActionRailShown: Bool
+        ) async throws -> ProbeFrames {
+            let box = FrameBox()
+            let expanded = DuoExpandedReadingAreaLayout.expandedHorizontalEdge(
+                duoSideBarEdge: sideEdge,
+                trailingActionRailShown: trailingActionRailShown
+            )
+            let readingMeasure = DuoExpandedReadingAreaLayout.chatReadingMeasure(
+                isPhone: true,
+                isDevWorkspaceSplit: false,
+                expandedEdge: expanded,
+                wideWidth: false
+            )
+            let ignored = DuoExpandedReadingAreaLayout.ignoredContainerEdges(
+                ignoresBottom: true,
+                expandedEdge: expanded
+            )
+
+            // Mirror the exact production nesting (`AssistantView.conversationWithBar` / `ChatView.applyChatSurfaceHeader`):
+            // `chatPane` applies `.ignoresSafeArea(.container, edges: ignored)` inside `.stackSegment()` (`AnyView`),
+            // while the floating header sits as `.overlay(alignment: .top)` on the outer page.
+            let chatPaneView = VStack(spacing: 0) {
+                ScrollView {
+                    Text("Expanded landscape message bubble content")
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background {
+                            GeometryReader { g in
+                                Color.clear.onAppear { box.frames.transcriptRow = g.frame(in: .global) }
+                                    .onChange(of: g.frame(in: .global)) { _, f in box.frames.transcriptRow = f }
+                            }
+                        }
+                        .frame(maxWidth: readingMeasure, alignment: .leading)
+                        .frame(maxWidth: .infinity)
+                }
+                .contentMargins(.horizontal, Theme.Space.m, for: .scrollContent)
+
+                HStack {
+                    Text("Composer")
+                    Spacer()
+                }
+                .padding(.horizontal, Theme.Space.m)
+                .padding(.bottom, DuoExpandedBottomLayout.restingBottomClearance(windowSafeBottom: 34))
+                .background {
+                    GeometryReader { g in
+                        Color.clear.onAppear { box.frames.footer = g.frame(in: .global) }
+                            .onChange(of: g.frame(in: .global)) { _, f in box.frames.footer = f }
+                    }
+                }
+                .frame(maxWidth: readingMeasure, alignment: .leading)
+                .frame(maxWidth: .infinity)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .ignoresSafeArea(.container, edges: ignored)
+
+            let rootView = AnyView(chatPaneView)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .overlay(alignment: .top) {
+                    ConversationCapsuleTopBar(compact: false) {
+                        Color.clear.frame(width: Theme.Size.well, height: Theme.Size.well)
+                    } center: {
+                        Text("Persona").frame(maxWidth: .infinity, alignment: .leading)
+                    } trailing: {
+                        Color.clear.frame(width: Theme.Size.well, height: Theme.Size.well)
+                    }
+                    .padding(.horizontal, Theme.Space.m)
+                    .padding(.top, AssistantTopBar.topInset)
+                    .background {
+                        GeometryReader { g in
+                            Color.clear.onAppear { box.frames.header = g.frame(in: .global) }
+                                .onChange(of: g.frame(in: .global)) { _, f in box.frames.header = f }
+                        }
+                    }
+                }
+                .environment(\.duoSideBarEdge, sideEdge)
+                .environment(\.duoTrailingActionRailShown, trailingActionRailShown)
+
+            let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+            let window = UIWindow(windowScene: scene)
+            window.frame = CGRect(x: 0, y: 0, width: width, height: 669)
+            let root = UIViewController()
+            window.rootViewController = root
+            window.makeKeyAndVisible()
+            defer { window.isHidden = true }
+
+            let host = UIHostingController(rootView: rootView)
+            root.addChild(host)
+            root.view.addSubview(host.view)
+            host.view.frame = CGRect(x: 0, y: 0, width: width, height: 669)
+            host.didMove(toParent: root)
+            window.layoutIfNeeded()
+            let own = host.view.safeAreaInsets
+            host.additionalSafeAreaInsets = UIEdgeInsets(
+                top: 0,
+                left: sideEdge == .leading ? max(0, 84 - own.left) : 0,
+                bottom: max(0, 34 - own.bottom),
+                right: sideEdge == .trailing ? max(0, 84 - own.right) : 0
+            )
+            for _ in 0..<8 {
+                try? await Task.sleep(for: .milliseconds(50))
+                window.layoutIfNeeded()
+            }
+            return box.frames
+        }
+
+        // 1. Default OFF (trailing 84 pt status-bar corner, collapsed-sidebar 895 pt width):
+        //    Header stays inside `0...(895 - 84)`; transcript row & footer expand to full `895 pt` (minus 16 pt margin).
+        let trailingExpanded = try await measure(width: 895, sideEdge: .trailing, trailingActionRailShown: false)
+        #expect(trailingExpanded.header.maxX <= 895 - 84 + 1, "header must stay clear of trailing 84 pt status bar: \(trailingExpanded.header)")
+        #expect(trailingExpanded.transcriptRow.maxX >= 895 - Theme.Space.m - 2, "transcript must expand into trailing edge without 880 pt cap: \(trailingExpanded.transcriptRow)")
+        #expect(trailingExpanded.footer.maxX >= 895 - 2, "footer/composer must expand to full trailing edge: \(trailingExpanded.footer)")
+
+        // 2. Rotated 180° (leading 84 pt status-bar corner, 895 pt width):
+        //    Header starts after `84 pt`; transcript row & footer expand into leading edge (`minX <= 16 pt`).
+        let leadingExpanded = try await measure(width: 895, sideEdge: .leading, trailingActionRailShown: false)
+        #expect(leadingExpanded.header.minX >= 84 - 1, "header must stay clear of leading 84 pt status bar: \(leadingExpanded.header)")
+        #expect(leadingExpanded.transcriptRow.minX <= Theme.Space.m + 2, "transcript must expand into leading edge: \(leadingExpanded.transcriptRow)")
+        #expect(leadingExpanded.footer.minX <= 2, "footer/composer must expand to full leading edge: \(leadingExpanded.footer)")
+
+        // 3. Opt-in `DuoTrailingActionRail` ON (trailing 84 pt column hosts action buttons):
+        //    Header, transcript row, and footer all respect the 84 pt trailing clearance.
+        let withRail = try await measure(width: 895, sideEdge: .trailing, trailingActionRailShown: true)
+        #expect(withRail.header.maxX <= 895 - 84 + 1, "header stays clear with trailing rail: \(withRail.header)")
+        #expect(withRail.transcriptRow.maxX <= 895 - 84 + 1, "transcript must respect trailing rail column: \(withRail.transcriptRow)")
+        #expect(withRail.footer.maxX <= 895 - 84 + 1, "footer must respect trailing rail column: \(withRail.footer)")
+    }
+
+    /// Mounted production `ChatView(style: .assistant)` + `AssistantTopBar` in an 895 × 669 Duo landscape detail window
+    /// with an 84 pt trailing status-bar safe area: verifies `AssistantTopBar` stays left of the 84 pt status bar while
+    /// the real `ChatView` composer expands past `895 - 84` when `duoTrailingActionRailShown == false` and stays clear
+    /// of the 84 pt column when `duoTrailingActionRailShown == true` (#49875).
+    @Test func duoExpandedReadingAreaRealChatViewKeepsTopBarClearAndExpandsComposer() async throws {
+        try automation(true)
+        defer { try? automation(false) }
+
+        let folder = FileManager.default.temporaryDirectory.appending(path: "duo-real-chat-" + UUID().uuidString)
+        let model = AppModel(stateFolder: folder, readHubRegistry: { .registry(HubRegistry()) })
+        defer { try? FileManager.default.removeItem(at: folder) }
+        model.forgetRestoredForTests()
+        model.apiForTests = FakeHub().client
+
+        let key = SessionKey(machineID: "hub", sessionID: "persona-duo-reading")
+
+        func findSubviewFrame(id: String, in rootView: UIView, window: UIWindow) -> CGRect? {
+            if rootView.accessibilityIdentifier == id {
+                return rootView.convert(rootView.bounds, to: window)
+            }
+            for child in rootView.subviews {
+                if let hit = findSubviewFrame(id: id, in: child, window: window) {
+                    return hit
+                }
+            }
+            return nil
+        }
+
+        func measureRealChat(trailingActionRailShown: Bool) async throws -> (topMore: CGRect, composerField: CGRect) {
+            let page = NavigationStack {
+                ChatView(key: key, style: .assistant)
+                    .environment(\.shellChat, true)
+                    .toolbarVisibility(.hidden, for: .navigationBar)
+                    .overlay(alignment: .top) {
+                        AssistantTopBar(
+                            key: key,
+                            sidebarIsColumn: true,
+                            sidebarShown: false,
+                            sidebarCounts: true,
+                            drawerTitle: false,
+                            newChatInSidebar: true,
+                            openSidebar: {},
+                            newConversation: {},
+                            openKnowledge: {},
+                            openProfile: {},
+                            openRunHistory: {}
+                        )
+                    }
+                    .safeAreaPadding(.top, SplitTopPadState.minimum)
+                    .ignoresSafeArea(.container, edges: .top)
+            }
+            .environment(model)
+            .environment(\.horizontalSizeClass, .regular)
+            .environment(\.splitDetail, SplitDetail(isFirstPage: true, listHidden: true, sideBars: true, roots: true))
+            .environment(\.duoSideBarEdge, .trailing)
+            .environment(\.duoTrailingActionRailShown, trailingActionRailShown)
+            .environment(\.duoExpandedSafeBottom, 34)
+
+            let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+            let window = UIWindow(windowScene: scene)
+            window.frame = CGRect(x: 0, y: 0, width: 895, height: 669)
+            let root = UIViewController()
+            window.rootViewController = root
+            window.makeKeyAndVisible()
+            defer { window.isHidden = true }
+
+            let host = UIHostingController(rootView: page)
+            root.addChild(host)
+            root.view.addSubview(host.view)
+            host.view.frame = CGRect(x: 0, y: 0, width: 895, height: 669)
+            host.didMove(toParent: root)
+            window.layoutIfNeeded()
+            let own = host.view.safeAreaInsets
+            host.additionalSafeAreaInsets = UIEdgeInsets(
+                top: 0,
+                left: 0,
+                bottom: max(0, 34 - own.bottom),
+                right: max(0, 84 - own.right)
+            )
+            for _ in 0..<10 {
+                try? await Task.sleep(for: .milliseconds(60))
+                window.layoutIfNeeded()
+            }
+
+            let elements = RuntimeCLI.elements(matching: [:])
+                .filter { RuntimeCLI.view(of: $0.object)?.window === window }
+            let byID = Dictionary(elements.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+            let topMore = try #require(byID["assistant-top-more"]?.frame, "missing assistant-top-more in mounted AssistantTopBar")
+            let composerFrame = byID["shell-composer-field"]?.frame
+                ?? findSubviewFrame(id: "shell-composer-field", in: host.view, window: window)
+            let composerField = try #require(composerFrame, "missing shell-composer-field in mounted ChatView (ax IDs: \(byID.keys.sorted()))")
+            return (topMore, composerField)
+        }
+
+        let expanded = try await measureRealChat(trailingActionRailShown: false)
+        let statusBarLeftEdge: CGFloat = 895 - 84
+        #expect(expanded.topMore.maxX <= statusBarLeftEdge + 1,
+                "AssistantTopBar trailing button must stay clear of 84 pt status bar: \(expanded.topMore)")
+
+        let withRail = try await measureRealChat(trailingActionRailShown: true)
+        #expect(withRail.topMore.maxX <= statusBarLeftEdge + 1,
+                "AssistantTopBar trailing button stays clear with trailing rail: \(withRail.topMore)")
+        #expect(expanded.composerField.maxX > withRail.composerField.maxX + 60,
+                "Real ChatView composer must expand into the trailing 84 pt edge when rail is off (expanded=\(expanded.composerField), withRail=\(withRail.composerField))")
+        #expect(withRail.composerField.maxX <= statusBarLeftEdge + 1,
+                "Real ChatView composer must stay clear of trailing rail when enabled: \(withRail.composerField)")
+    }
+
+    /// Collapsed `DuoLeadingIconRail` renders only the top Expand Sidebar button (`leading-rail-expand`) by default,
+    /// omitting all shortcut, place, resources, and settings icons underneath while keeping a comfortable >= 44 pt hit target.
+    @Test func duoLeadingIconRailShowsOnlyExpandButtonByDefault() async throws {
+        try automation(true)
+        defer { try? automation(false) }
+
+        var expandCount = 0
+        let rail = HStack(spacing: Theme.Space.flush) {
+            DuoLeadingIconRail { expandCount += 1 }
+            Color.clear.frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        window.frame = CGRect(x: 0, y: 0, width: 669, height: 951)
+        window.rootViewController = UIHostingController(rootView: rail)
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true }
+
+        for _ in 0..<6 {
+            try await Task.sleep(for: .milliseconds(50))
+            window.layoutIfNeeded()
+        }
+
+        let elements = RuntimeCLI.elements(matching: [:])
+            .filter { RuntimeCLI.view(of: $0.object)?.window === window }
+        let byID = Dictionary(elements.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+
+        let expandBtn = try #require(byID["leading-rail-expand"], "missing leading-rail-expand in DuoLeadingIconRail")
+        #expect(expandBtn.frame.minX >= 0 && expandBtn.frame.maxX <= Theme.Shell.tabBarItemWidth + 1,
+                "expand button must stay inside the 56 pt leading rail: \(expandBtn.frame)")
+        #expect(expandBtn.frame.width >= Theme.Size.tapTarget - 0.5 && expandBtn.frame.height >= Theme.Size.tapTarget - 0.5,
+                "expand button hit target below 44 pt: \(expandBtn.frame)")
+
+        let removedIDs = [
+            "leading-rail-search", "leading-rail-new", "leading-rail-main", "leading-rail-inbox",
+            "leading-rail-todos", "leading-rail-knowledge", "leading-rail-agents",
+            "leading-rail-resources", "leading-rail-settings"
+        ]
+        for id in removedIDs {
+            #expect(byID[id] == nil, "collapsed rail must omit \(id) by default")
+        }
+
+        try #require(expandBtn.object.accessibilityActivate())
+        #expect(expandCount == 1)
+    }
+
+    /// `SplitOpenGesturePolicy` covers the physical screen left edge, the full collapsed rail, and the leading seam
+    /// of the detail column while yielding unconditionally when `canGoBack` is true, when vertical scrolling or
+    /// leftward swipes dominate, or when a horizontal scroller inside the detail pane has room to scroll left.
+    @Test func splitOpenGesturePolicyCoversLeftEdgeAndRailWhileYieldingToBackAndScrollers() {
+        let railWidth = Theme.Shell.tabBarItemWidth
+        let edgeMargin = Theme.Size.tapTarget / 2
+        let railPolicy = SplitOpenGesturePolicy(hasLeadingRail: true, railWidth: railWidth)
+        let duoPortraitSplit = CGRect(x: railWidth, y: 0, width: 669 - railWidth, height: 951)
+        let rightward = CGPoint(x: 320, y: 15)
+
+        // Left screen edge (x=0, x=12), collapsed rail body (x=28), rail boundary (x=56), and detail seam (x=78) open.
+        #expect(railPolicy.maxStartX(splitOriginX: railWidth) == railWidth + edgeMargin)
+        for startX: CGFloat in [0, 12, 28, railWidth, railWidth + edgeMargin] {
+            #expect(railPolicy.shouldBegin(
+                start: CGPoint(x: startX, y: 400),
+                velocity: rightward,
+                splitFrameInHost: duoPortraitSplit,
+                sidebarShown: false,
+                canGoBack: false,
+                sidewaysScrollerBlocks: false
+            ), "expected open gesture to begin at x=\(startX)")
+        }
+        // Past the leading seam rejects so in-page horizontal gestures stay undisturbed.
+        #expect(!railPolicy.shouldBegin(
+            start: CGPoint(x: railWidth + edgeMargin + 1, y: 400),
+            velocity: rightward,
+            splitFrameInHost: duoPortraitSplit,
+            sidebarShown: false,
+            canGoBack: false,
+            sidewaysScrollerBlocks: false
+        ))
+
+        // Leading vertical side bar posture (e.g. 84 pt inset + 56 pt rail = 140 pt) shifts hit-zone cleanly.
+        let leadingBarSplit = CGRect(x: 140, y: 0, width: 951 - 140, height: 669)
+        #expect(railPolicy.maxStartX(splitOriginX: 140) == 140 + edgeMargin)
+        #expect(railPolicy.shouldBegin(
+            start: CGPoint(x: 110, y: 300),
+            velocity: rightward,
+            splitFrameInHost: leadingBarSplit,
+            sidebarShown: false,
+            canGoBack: false,
+            sidewaysScrollerBlocks: false
+        ))
+
+        // Secondary pushed detail page (`canGoBack == true`) always yields to system swipe-back.
+        for startX: CGFloat in [0, 28, railWidth, railWidth + 10] {
+            #expect(!railPolicy.shouldBegin(
+                start: CGPoint(x: startX, y: 400),
+                velocity: rightward,
+                splitFrameInHost: duoPortraitSplit,
+                sidebarShown: false,
+                canGoBack: true,
+                sidewaysScrollerBlocks: false
+            ), "must yield to system back swipe at x=\(startX)")
+        }
+
+        // Sidebar already shown, leftward swipe, vertical scroll, and out-of-band Y all reject.
+        #expect(!railPolicy.shouldBegin(
+            start: CGPoint(x: 12, y: 400), velocity: rightward, splitFrameInHost: duoPortraitSplit,
+            sidebarShown: true, canGoBack: false, sidewaysScrollerBlocks: false
+        ))
+        #expect(!railPolicy.shouldBegin(
+            start: CGPoint(x: 12, y: 400), velocity: CGPoint(x: -320, y: 0), splitFrameInHost: duoPortraitSplit,
+            sidebarShown: false, canGoBack: false, sidewaysScrollerBlocks: false
+        ))
+        #expect(!railPolicy.shouldBegin(
+            start: CGPoint(x: 12, y: 400), velocity: CGPoint(x: 100, y: 200), splitFrameInHost: duoPortraitSplit,
+            sidebarShown: false, canGoBack: false, sidewaysScrollerBlocks: false
+        ))
+        #expect(!railPolicy.shouldBegin(
+            start: CGPoint(x: 12, y: -10), velocity: rightward, splitFrameInHost: duoPortraitSplit,
+            sidebarShown: false, canGoBack: false, sidewaysScrollerBlocks: false
+        ))
+
+        // Horizontal scroller inside detail pane blocks touches starting inside detail (`x >= splitOriginX`),
+        // but never blocks touches starting on the collapsed rail (`x < splitOriginX`).
+        #expect(!railPolicy.shouldBegin(
+            start: CGPoint(x: railWidth + 10, y: 400), velocity: rightward, splitFrameInHost: duoPortraitSplit,
+            sidebarShown: false, canGoBack: false, sidewaysScrollerBlocks: true
+        ))
+        #expect(railPolicy.shouldBegin(
+            start: CGPoint(x: 24, y: 400), velocity: rightward, splitFrameInHost: duoPortraitSplit,
+            sidebarShown: false, canGoBack: false, sidewaysScrollerBlocks: true
+        ))
+
+        // Non-rail splits keep the compact 22 pt leading edge zone.
+        let plainPolicy = SplitOpenGesturePolicy(hasLeadingRail: false, railWidth: railWidth)
+        let plainSplit = CGRect(x: 0, y: 0, width: 1032, height: 768)
+        #expect(plainPolicy.maxStartX(splitOriginX: 0) == edgeMargin)
+        #expect(plainPolicy.shouldBegin(
+            start: CGPoint(x: edgeMargin, y: 300), velocity: rightward, splitFrameInHost: plainSplit,
+            sidebarShown: false, canGoBack: false, sidewaysScrollerBlocks: false
+        ))
+        #expect(!plainPolicy.shouldBegin(
+            start: CGPoint(x: edgeMargin + 1, y: 300), velocity: rightward, splitFrameInHost: plainSplit,
+            sidebarShown: false, canGoBack: false, sidewaysScrollerBlocks: false
+        ))
+
+        // Snapshot slicing excludes the collapsed rail in side-by-side mode so the rail is never duplicated mid-drag.
+        #expect(SplitOpenGesturePolicy.openingPageSourceRange(
+            totalWidth: 951, beside: true, hasLeadingRail: true, collapsedEdge: railWidth
+        ) == railWidth...951)
+        #expect(SplitOpenGesturePolicy.openingPageSourceRange(
+            totalWidth: 669, beside: false, hasLeadingRail: true, collapsedEdge: railWidth
+        ) == 0...669)
+        #expect(SplitOpenGesturePolicy.openingPageSourceRange(
+            totalWidth: 951, beside: true, hasLeadingRail: false, collapsedEdge: 0
+        ) == 0...951)
+
+        // Normalized open fraction starts at 0 on the collapsed rail edge and reaches 1 at full sidebar width.
+        #expect(SplitOpenGesturePolicy.openFraction(line: railWidth, collapsedEdge: railWidth, sidebarWidth: 320) == 0)
+        #expect(SplitOpenGesturePolicy.openFraction(line: (railWidth + 320) / 2, collapsedEdge: railWidth, sidebarWidth: 320) == 0.5)
+        #expect(SplitOpenGesturePolicy.openFraction(line: 320, collapsedEdge: railWidth, sidebarWidth: 320) == 1)
+    }
+
+    /// `SplitColumnControl` installs its `open` pan recognizer on the common ancestor enclosing both
+    /// `DuoLeadingIconRail` and `UISplitViewController.view` (never on `UIWindow`), delays detail scroll pans when
+    /// collapsed at root, and yields immediately to system interactive pop gestures and pushed secondary stacks.
+    @Test func splitColumnControlHostsOpenGestureOnCommonAncestorAndYieldsToInteractivePop() throws {
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        window.frame = CGRect(x: 0, y: 0, width: 951, height: 669)
+
+        let hostVC = UIViewController()
+        let containerView = UIView(frame: window.bounds)
+        hostVC.view.addSubview(containerView)
+
+        let anchorView = UIView(frame: containerView.bounds)
+        containerView.addSubview(anchorView)
+
+        let railView = UIView(frame: CGRect(x: 0, y: 0, width: Theme.Shell.tabBarItemWidth, height: 669))
+        containerView.addSubview(railView)
+
+        let split = UISplitViewController(style: .doubleColumn)
+        let primary = UIViewController()
+        let detailRoot = UIViewController()
+        let detailScroll = UIScrollView(frame: CGRect(x: 0, y: 0, width: 800, height: 669))
+        detailRoot.view.addSubview(detailScroll)
+        let detailNav = UINavigationController(rootViewController: detailRoot)
+        split.setViewController(primary, for: .primary)
+        split.setViewController(detailNav, for: .secondary)
+        split.preferredDisplayMode = .secondaryOnly
+
+        hostVC.addChild(split)
+        split.view.frame = CGRect(x: Theme.Shell.tabBarItemWidth, y: 0, width: 951 - Theme.Shell.tabBarItemWidth, height: 669)
+        containerView.addSubview(split.view)
+        split.didMove(toParent: hostVC)
+
+        let control = SplitColumnControl.Control()
+        let state = SplitColumnState()
+        state.containerAnchor = anchorView
+        control.drags = true
+        control.hasLeadingRail = true
+        control.railWidth = Theme.Shell.tabBarItemWidth
+        control.state = state
+
+        detailRoot.addChild(control)
+        detailRoot.view.addSubview(control.view)
+        control.didMove(toParent: detailRoot)
+
+        window.rootViewController = hostVC
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true }
+        window.layoutIfNeeded()
+        control.apply()
+
+        // Host resolution selects the common ancestor (`containerView`), never `split.view` or `UIWindow`.
+        let resolved = SplitColumnControl.Control.resolveOpenHost(
+            for: split, hasLeadingRail: true, containerAnchor: anchorView
+        )
+        #expect(resolved === containerView)
+        #expect(SplitColumnControl.Control.resolveOpenHost(
+            for: split, hasLeadingRail: false, containerAnchor: anchorView
+        ) === split.view)
+
+        let openPan = try #require(control.installedOpenRecognizer)
+        #expect(openPan.view === containerView, "open recognizer must cover the rail sibling outside split.view")
+
+        // Collapsed at root: detail scroll pan waits for `open`, while system interactive pop gestures never wait.
+        #expect(control.gestureRecognizer(openPan, shouldBeRequiredToFailBy: detailScroll.panGestureRecognizer))
+        if let pop = detailNav.interactivePopGestureRecognizer {
+            #expect(!control.gestureRecognizer(openPan, shouldBeRequiredToFailBy: pop))
+        }
+        if #available(iOS 26.0, *), let contentPop = detailNav.interactiveContentPopGestureRecognizer {
+            #expect(!control.gestureRecognizer(openPan, shouldBeRequiredToFailBy: contentPop))
+        }
+
+        // Pushed secondary detail page (`canGoBack == true`): `open` never makes detail pans wait.
+        detailNav.pushViewController(UIViewController(), animated: false)
+        window.layoutIfNeeded()
+        #expect(!control.gestureRecognizer(openPan, shouldBeRequiredToFailBy: detailScroll.panGestureRecognizer))
+    }
+
+    /// `SplitDragOverlayGeometry` keeps leading chrome (`0..<sidebarOrigin`, e.g. an 84 pt vertical side bar) intact
+    /// and anchors the rail crossfade, sliding sidebar strip, detail page, dimming scrim, and collapse scrim at
+    /// `sidebarOrigin` so `sidebarOrigin > 0` never fades out the leading bar or slides the sidebar from `x = 0`.
+    @Test func splitDragOverlayGeometryAnchorsRailSidebarAndLeadingChromeAtSidebarOrigin() {
+        let railWidth = Theme.Shell.tabBarItemWidth // 56 pt
+        let sidebarWidth: CGFloat = 276
+        let leadingBar: CGFloat = 84
+        let totalWidth: CGFloat = 1024
+
+        // 1. Opening drag in side-by-side mode with an 84 pt leading side bar (`sidebarOrigin > 0`).
+        let leadingBeside = SplitDragOverlayGeometry(
+            totalWidth: totalWidth,
+            sidebarOrigin: leadingBar,
+            sidebarWidth: sidebarWidth,
+            collapsedSpan: railWidth,
+            beside: true,
+            opening: true,
+            hasLeadingRail: true
+        )
+        #expect(leadingBeside.leadingChromeRange == 0...leadingBar)
+        #expect(leadingBeside.collapsedEdge == leadingBar + railWidth)
+        #expect(leadingBeside.expandedEdge == leadingBar + sidebarWidth)
+        #expect(leadingBeside.railRange == leadingBar...(leadingBar + railWidth))
+        #expect(leadingBeside.pageSourceRange == (leadingBar + railWidth)...totalWidth)
+
+        let start = leadingBeside.frame(localLine: railWidth)
+        #expect(start.dividerX == leadingBar + railWidth)
+        #expect(start.openFraction == 0)
+        #expect(start.leadingChromeTarget == 0...leadingBar)
+        #expect(start.railTarget == leadingBar...(leadingBar + railWidth))
+        #expect(start.railAlpha == 1)
+        #expect(start.columnTarget == leadingBar...(leadingBar + railWidth))
+        #expect(start.columnAlpha == 0)
+        #expect(start.pageTarget == (leadingBar + railWidth)...totalWidth)
+        #expect(start.scrimX == leadingBar && start.scrimWidth == railWidth)
+
+        let midLocal = (railWidth + sidebarWidth) / 2
+        let mid = leadingBeside.frame(localLine: midLocal)
+        #expect(mid.dividerX == leadingBar + midLocal)
+        #expect(mid.openFraction == 0.5)
+        #expect(mid.leadingChromeTarget == 0...leadingBar)
+        #expect(mid.railAlpha == 0)
+        #expect(mid.columnTarget == leadingBar...(leadingBar + midLocal))
+        #expect(mid.columnAlpha == 1)
+        #expect(mid.pageTarget == (leadingBar + midLocal)...totalWidth)
+
+        let end = leadingBeside.frame(localLine: sidebarWidth)
+        #expect(end.dividerX == leadingBar + sidebarWidth)
+        #expect(end.openFraction == 1)
+        #expect(end.leadingChromeTarget == 0...leadingBar)
+        #expect(end.columnTarget == leadingBar...(leadingBar + sidebarWidth))
+        #expect(end.pageTarget == (leadingBar + sidebarWidth)...totalWidth)
+
+        // 2. Opening drag in overlay mode with `sidebarOrigin > 0`: dim and page stay strictly in `sidebarOrigin...totalWidth`.
+        let leadingOverlay = SplitDragOverlayGeometry(
+            totalWidth: totalWidth,
+            sidebarOrigin: leadingBar,
+            sidebarWidth: sidebarWidth,
+            collapsedSpan: railWidth,
+            beside: false,
+            opening: true,
+            hasLeadingRail: true
+        )
+        #expect(leadingOverlay.pageSourceRange == leadingBar...totalWidth)
+        let overlayMid = leadingOverlay.frame(localLine: midLocal)
+        #expect(overlayMid.pageTarget == leadingBar...totalWidth)
+        #expect(overlayMid.dimX == leadingBar && overlayMid.dimWidth == totalWidth - leadingBar)
+        #expect(overlayMid.dimAlpha == Theme.Split.overDim * 0.5)
+        #expect(overlayMid.leadingChromeTarget == 0...leadingBar)
+
+        // 3. Closing drag with `sidebarOrigin > 0` keeps leading chrome intact and anchors scrim at `sidebarOrigin`.
+        let leadingClosing = SplitDragOverlayGeometry(
+            totalWidth: totalWidth,
+            sidebarOrigin: leadingBar,
+            sidebarWidth: sidebarWidth,
+            collapsedSpan: railWidth,
+            beside: true,
+            opening: false,
+            hasLeadingRail: true
+        )
+        #expect(leadingClosing.railRange == nil)
+        #expect(leadingClosing.pageSourceRange == (leadingBar + sidebarWidth)...totalWidth)
+        let closeMid = leadingClosing.frame(localLine: 120)
+        #expect(closeMid.columnTarget == leadingBar...(leadingBar + 120))
+        #expect(closeMid.scrimX == leadingBar && closeMid.scrimWidth == 120)
+
+        // 4. Zero-origin split (`sidebarOrigin == 0`, Duo portrait / iPad): no leading chrome strip.
+        let zeroOrigin = SplitDragOverlayGeometry(
+            totalWidth: 669,
+            sidebarOrigin: 0,
+            sidebarWidth: 320,
+            collapsedSpan: railWidth,
+            beside: false,
+            opening: true,
+            hasLeadingRail: true
+        )
+        #expect(zeroOrigin.leadingChromeRange == nil)
+        #expect(zeroOrigin.railRange == 0...railWidth)
+        #expect(zeroOrigin.frame(localLine: 320).columnTarget == 0...320)
+        #expect(zeroOrigin.frame(localLine: 320).dimX == 0 && zeroOrigin.frame(localLine: 320).dimWidth == 669)
+    }
+
+    /// An outgoing `SplitColumnControl.Control` tearing down in `didMove(toParent: nil)` must never clear a
+    /// replacement controller's container-anchor callback if SwiftUI briefly overlaps both instances.
+    @Test func splitColumnStateContainerAnchorObserverResistsStaleControlTeardown() {
+        let state = SplitColumnState()
+        let firstOwner = NSObject()
+        let secondOwner = NSObject()
+        var firstCalls = 0
+        var secondCalls = 0
+
+        state.setContainerAnchorObserver(owner: firstOwner) { firstCalls += 1 }
+        state.notifyContainerAnchorChanged()
+        #expect(firstCalls == 1 && secondCalls == 0)
+
+        // Replacement controller takes ownership before outgoing controller finishes teardown.
+        state.setContainerAnchorObserver(owner: secondOwner) { secondCalls += 1 }
+        state.clearContainerAnchorObserver(owner: firstOwner)
+        state.notifyContainerAnchorChanged()
+        #expect(firstCalls == 1 && secondCalls == 1, "stale owner teardown must preserve replacement observer")
+
+        // Clearing with the active owner releases the observer.
+        state.clearContainerAnchorObserver(owner: secondOwner)
+        state.notifyContainerAnchorChanged()
+        #expect(secondCalls == 1)
     }
 
     private func automation(_ enabled: Bool) throws {

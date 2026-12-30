@@ -24,6 +24,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistant/supervisors/supervisionstore"
 	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
+	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/closeout"
@@ -264,7 +265,7 @@ func (s *Service) toolAgentInterrupt(ctx context.Context, machine, self string, 
 	}
 	if t, ok := s.taskOf(ctx, am.ID, c.SessionID); ok && (t.Origin == self || t.Supervision != nil && t.Supervision.Supervisor == self) {
 		// The conversation shows what it told its task, as for agent_send to a task (routed); marked when it cut in, and
-		if _, err := s.appendFeed(ctx, self, feedRouted, t.ID, map[string]any{"text": then, "interrupted": working && !over, "from": routedFromAssistant, "machine_id": am.ID, "session_id": c.SessionID}); err != nil {
+		if _, err := s.appendFeedAt(ctx, self, feedRouted, t.ID, map[string]any{"text": then, "interrupted": working && !over, "from": routedFromAssistant, "machine_id": am.ID, "session_id": c.SessionID}, time.Now()); err != nil {
 			s.logf("task %s: routed feed: %v", t.ID, err)
 		}
 	}
@@ -518,7 +519,7 @@ func (s *Service) adoptAgentFor(ctx context.Context, self, supervisor string, am
 			return Todo{}, false, err
 		}
 		t.Supervision = &v
-		s.restage(ctx, t.ID, nil) // by its new criteria; a read-only start still holds
+		s.restage(ctx, t.ID, stages.Mark{}) // by its new criteria; a read-only start still holds
 		return t, false, nil
 	}
 	// Adoption does not start the Agent with a read-only constraint.
@@ -587,7 +588,7 @@ func (s *Service) adoptAgentFor(ctx context.Context, self, supervisor string, am
 			return Todo{}, false, fmt.Errorf("keep the task contract: %w", err)
 		}
 	}
-	s.restage(ctx, todo.ID, nil)
+	s.restage(ctx, todo.ID, stages.Mark{})
 	todo.Supervision = &v
 	source, via := (PlanTask{Role: opts.role}).linkSource()
 	if err := s.linkTodoAgentWithSource(ctx, todo.ID, am.ID, c.SessionID, title, c.Cwd, c.Agent, "", source, via); err != nil {
@@ -711,7 +712,7 @@ func (s *Service) sendTaskAllowed(ctx context.Context, self string, am Device, c
 	if err := taskapp.CheckSendTaskOpenPartOf(agentLabel(c), task.PartOf, t.PartOf, true); err != nil {
 		return err
 	}
-	if s.modelLedOrchestration(ctx) {
+	if s.autonomousOrchestration(ctx) {
 		return nil
 	}
 	return otherWork(c, t, task)
@@ -786,7 +787,7 @@ func (s *Service) handTask(ctx context.Context, self string, am Device, c proto.
 	}
 	otherWorkNote := ""
 	if err := otherWork(c, todo, task); err != nil {
-		if !s.modelLedOrchestration(ctx) {
+		if !s.autonomousOrchestration(ctx) {
 			return nil, err
 		}
 		otherWorkNote = fmt.Sprintf(" Note: %s is already working on your task %s (%q); your message was routed under that task.", agentLabel(c), todo.ID, todo.Title)
@@ -817,7 +818,7 @@ func (h *handedTask) sent(ctx context.Context, s *Service, text string) string {
 		}
 		_ = s.reopenTodo(ctx, h.todo.ID) // #28527 new work leaves user_check; no-op otherwise
 	}
-	if _, err := s.appendFeed(ctx, h.self, feedRouted, h.todo.ID, map[string]string{"text": text, "from": routedFromAssistant, "machine_id": h.run.MachineID, "session_id": h.run.SessionID}); err != nil {
+	if _, err := s.appendFeedAt(ctx, h.self, feedRouted, h.todo.ID, map[string]string{"text": text, "from": routedFromAssistant, "machine_id": h.run.MachineID, "session_id": h.run.SessionID}, time.Now()); err != nil {
 		s.logf("task %s: routed feed: %v", h.todo.ID, err)
 	}
 	if !h.made {
@@ -853,7 +854,7 @@ func (s *Service) taskCard(ctx context.Context, self, id, wake string) {
 	if wake != "" {
 		body = taskCardBody{Wake: wake}
 	}
-	if _, err := s.appendFeed(ctx, self, feedTask, id, body); err != nil {
+	if _, err := s.appendFeedAt(ctx, self, feedTask, id, body, time.Now()); err != nil {
 		s.logf("task %s: feed: %v", id, err)
 	}
 }
@@ -1061,7 +1062,7 @@ func (s *Service) appendReportFeed(ctx context.Context, conversation, todo strin
 		_, err := s.appendFeedOnce(ctx, supervisequeue.ReportFeedID(key), conversation, feedReport, todo, body)
 		return err
 	}
-	_, err := s.appendFeed(ctx, conversation, feedReport, todo, body)
+	_, err := s.appendFeedAt(ctx, conversation, feedReport, todo, body, time.Now())
 	return err
 }
 
@@ -1319,7 +1320,7 @@ func (s *Service) reportToSupervisor(ctx context.Context, machine, session strin
 	}
 	blocked := a.Kind == upReportBlocked && !supervisorWait && (phase == assistantwire.TaskPhaseWaiting || phase == "")
 	immediate := supervisorWait
-	var block *taskRuntimeBlock
+	var block *stages.TaskRuntimeBlock
 	if blocked {
 		block, immediate = newTaskRuntimeBlock(t, SessionRef{MachineID: machine, SessionID: session}, a.Wait, a.PR, text, now)
 		if a.Wait == nil && phase == "" && a.PR == "" && taskRepositoryAgentLinkedAt(t, machine, session).IsZero() {
@@ -1518,7 +1519,7 @@ func (s *Service) reportNowSignal(ctx context.Context, t Todo, machine, session,
 		s.recordBriefCompletion(ctx, src, briefCompletionReport, now)
 	}
 	s.progressReported(machine, session, len(evidence), step, now) // evidence or a later step is progress (supervise_progress.go)
-	g := superviseSignal{Todo: t.ID, Kind: sigReport, Key: now.UTC().Format(time.RFC3339Nano), At: now, Machine: machine, Session: session, Report: effectiveKind, Detail: signalText, Evidence: evidence, Step: step, Steps: steps, SourcePermission: devicewire.SourcePermissionFrom(ctx)}
+	g := superviseSignal{Todo: t.ID, Kind: sigReport, Key: now.UTC().Format(time.RFC3339Nano), At: now, Machine: s.canonical(machine), Session: session, Report: effectiveKind, Detail: signalText, Evidence: evidence, Step: step, Steps: steps, SourcePermission: devicewire.SourcePermissionFrom(ctx)}
 	if stop, _ := ctx.Value(readonlyStopReportKey{}).(bool); stop {
 		g.Key, g.To = supervisequeue.ReadonlyStopKey+g.Key, t.Supervision.Supervisor
 	}

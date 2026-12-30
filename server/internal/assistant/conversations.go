@@ -145,7 +145,7 @@ func (p archiveSeat) IsMain() bool         { return p.v.Main == p.id }
 func (p archiveSeat) IsBackground() bool   { return p.v.BackgroundSupervisor == p.id }
 func (p archiveSeat) LeadsDirection() bool { return slices.Contains(*p.leaders, p.id) }
 func (p archiveSeat) StepDown()            { convpins.End(p.leaders, p.id) }
-func (p archiveSeat) Unpin() bool          { return convpins.DropPin(&p.v.PinnedConversations, p.id) }
+func (p archiveSeat) Unpin() bool          { return p.v.Lists.Drop(p.id) }
 
 var sessionIDRe = lazyre.New(`^[A-Za-z0-9._-]{1,128}$`)
 var legacySuperviseEntryIDRe = lazyre.New(`(?m)^\d+\.\s+任务「[^\n]*?」（(todo_[A-Za-z0-9]+)(，链接 [^\n]+)?）：`) // i18n-ignore: pre-signals rendered entry header, not display copy
@@ -266,17 +266,6 @@ func (s *Service) relayLocked(ctx context.Context) bool {
 		}
 	}
 	normalizeRelayStateMaps(&rs)
-	// Older missing-PR events shared the generic report slot. Restore them under their source slot so a new
-	pending := make(map[string]superviseSignal, len(rs.SupervisePending))
-	for id, g := range rs.SupervisePending {
-		if g.Kind == sigReport && (g.DeliveryAssociationPR != "" || strings.HasPrefix(g.Key, "missing-delivery-pr:")) {
-			id = g.id()
-		}
-		if previous, found := pending[id]; !found || g.At.After(previous.At) {
-			pending[id] = g
-		}
-	}
-	rs.SupervisePending = pending
 	for to, q := range rs.Queue {
 		for i := range q {
 			if q[i].Continuation && q[i].OnceID == "" {
@@ -670,7 +659,7 @@ func (p conversationPatrolSource) ListPatrolSnapshots(ctx context.Context) ([]re
 			_, guest, guestErr := p.s.guestOf(ctx, m, c.SessionID)
 			_, ownerTurn := ownerTurns[c.SessionID]
 			snaps = append(snaps, reconcile.NewConversationPatrolSnapshot(m, c.SessionID, c, hasPending, mgr, relayOK,
-				time.Time{}, draining[c.SessionID], false, ownerTurn, c.Origin == OriginInbox || guest || guestErr != nil, false))
+				time.Time{}, draining[c.SessionID], false, ownerTurn, c.Origin == conversationhistory.OriginInbox || guest || guestErr != nil, false))
 		}
 	}
 	return snaps, complete
@@ -844,9 +833,9 @@ func (s *Service) ordinaryAnswerTarget(ctx context.Context, machine, to string) 
 		listed = listed && complete && err == nil
 	}
 	c, ok := s.session(ctx, machine, to)
-	o, read := s.originOf(ctx, to)
+	o, read := s.origins().Of(ctx, to)
 	_, guest, err := s.guestOf(ctx, machine, to)
-	return listed && (s.devs == nil || found && !fleetIsAssistant(m, row)) && ok && read && o == nil && err == nil && !guest &&
+	return listed && (s.devs == nil || found && !fleetIsAssistant(m, row)) && ok && read && !o.Noted() && err == nil && !guest &&
 		supervisequeue.OrdinaryAnswerRows(to, row, c, s.isAssistantRow)
 }
 
@@ -1533,7 +1522,7 @@ func (s *Service) toolConversationNew(ctx context.Context, self string, args jso
 	c, err := s.startSystemEvent(sctx, targetMachine, event, func(machine, body string) (proto.Session, error) {
 		delivery := msg
 		delivery.Text, speed = body, s.models().AssistantStartSpeedOf(sctx, cmp.Or(machine, s.settings(sctx).MachineID), preset)
-		params := StartParams{Task: a.Task, TaskText: a.Text, Text: prompts.MessageSourceText(relayText(delivery, words), msg.source()), MachineID: machine, Space: space, Origin: OriginSpawned, OriginRef: self, Launcher: preset.Launcher, Model: preset.Model, Effort: preset.Effort, ServiceTier: speed.ServiceTier(), RequireLauncher: a.Tier != "", Visitor: requestrole.NotOwner(ctx), DMVisitor: requestrole.Visitor(ctx)}
+		params := StartParams{Task: a.Task, TaskText: a.Text, Text: prompts.MessageSourceText(relayText(delivery, words), msg.source()), MachineID: machine, Space: space, Origin: conversationhistory.OriginSpawned, OriginRef: self, Launcher: preset.Launcher, Model: preset.Model, Effort: preset.Effort, ServiceTier: speed.ServiceTier(), RequireLauncher: a.Tier != "", Visitor: requestrole.NotOwner(ctx), DMVisitor: requestrole.Visitor(ctx)}
 		if a.Task {
 			return s.startUserWith(sctx, params, s.startSignedIn)
 		}
@@ -1903,7 +1892,7 @@ func (h borrowHost) Enabled(ctx context.Context) bool {
 func (h borrowHost) MainCaller(ctx context.Context, self string) (string, bool) {
 	cfg := h.s.settings(ctx)
 	_, aside := ctx.Value(asideCallerKey{}).(asideCallerRef)
-	if self == "" || self != cfg.Main || aside || toolSetOf(ctx) != "" || interactionOrigin(ctx) == OriginInbox || isOutwardReader(ctx) {
+	if self == "" || self != cfg.Main || aside || toolSetOf(ctx) != "" || interactionOrigin(ctx) == conversationhistory.OriginInbox || isOutwardReader(ctx) {
 		return "", false
 	}
 	machine := h.s.directionMachine(ctx, cfg, self)
@@ -1982,13 +1971,13 @@ func (h taskConversationHost) Supervise(ctx context.Context, id, origin string) 
 	return h.s.superviseTodo(ctx, id, origin, nil, 0)
 }
 func (h taskConversationHost) Overview(ctx context.Context, id, origin string) {
-	if _, err := h.s.appendFeed(ctx, origin, feedTask, id, nil); err != nil {
+	if _, err := h.s.appendFeedAt(ctx, origin, feedTask, id, nil, time.Now()); err != nil {
 		h.s.logf("task %s: overview: %v", id, err)
 	}
 }
 func (h taskConversationHost) Send(ctx context.Context, p StartParams, session proto.Session) error {
 	text := p.Text
-	if p.Origin == "" || p.Origin == OriginUser {
+	if p.Origin == "" || p.Origin == conversationhistory.OriginUser {
 		text = prompts.ProtectUserMessage(text)
 	}
 	params := map[string]any{"session_id": session.SessionID, "text": text, "client_msg_id": taskapp.ConversationMessageID(session)}

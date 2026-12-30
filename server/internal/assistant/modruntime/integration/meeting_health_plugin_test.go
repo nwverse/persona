@@ -196,56 +196,59 @@ func TestMeetingAndHealthPluginsDefaultOffUpgradeAndLifecycle(t *testing.T) {
 		t.Fatalf("retained Health chats unreadable while off: %d %s", w.Code, w.Body)
 	}
 
-	// 2. Single-enable recording only -> saved with restart_required, active after restart while health stays off.
-	vRec := modulesReq(sOff, http.MethodPut, `{"module":"recording","state":"enabled"}`)
-	if !vRec.RestartRequired || !slices.Contains(vRec.Enabled, "recording") || slices.Contains(vRec.Loaded, "recording") {
-		t.Fatalf("cold enable recording = %+v", vRec)
-	}
-	recOnly := newMgr()
-	if !slices.Contains(modulesReq(recOnly, http.MethodGet, "").Loaded, "recording") || slices.Contains(modulesReq(recOnly, http.MethodGet, "").Loaded, "health") {
-		t.Fatalf("recording-only loaded = %+v", modulesReq(recOnly, http.MethodGet, "").Loaded)
-	}
-	if w := callHTTP(recOnly, http.MethodPost, "/api/v1/assistant/health/tell", `{"client_id":"rec-only-1","text":"hi"}`); w.Code != http.StatusNotFound {
-		t.Fatalf("health/tell while recording-only = %d, want 404", w.Code)
-	}
+	t.Run("module enable and disable lifecycle", func(t *testing.T) {
+		requireBuiltinModules(t, healthhost.ModuleID, "recording")
+		// 2. Single-enable recording only -> saved with restart_required, active after restart while health stays off.
+		vRec := modulesReq(sOff, http.MethodPut, `{"module":"recording","state":"enabled"}`)
+		if !vRec.RestartRequired || !slices.Contains(vRec.Enabled, "recording") || slices.Contains(vRec.Loaded, "recording") {
+			t.Fatalf("cold enable recording = %+v", vRec)
+		}
+		recOnly := newMgr()
+		if !slices.Contains(modulesReq(recOnly, http.MethodGet, "").Loaded, "recording") || slices.Contains(modulesReq(recOnly, http.MethodGet, "").Loaded, "health") {
+			t.Fatalf("recording-only loaded = %+v", modulesReq(recOnly, http.MethodGet, "").Loaded)
+		}
+		if w := callHTTP(recOnly, http.MethodPost, "/api/v1/assistant/health/tell", `{"client_id":"rec-only-1","text":"hi"}`); w.Code != http.StatusNotFound {
+			t.Fatalf("health/tell while recording-only = %d, want 404", w.Code)
+		}
 
-	// 3. Switch to health-only -> health metadata loads, recording off; live Health writes require a claimed standalone extensions/health provider.
-	_ = modulesReq(recOnly, http.MethodPut, `{"module":"recording","state":"disabled"}`)
-	_ = modulesReq(recOnly, http.MethodPut, `{"module":"health","state":"enabled"}`)
-	healthOnly := newMgr()
-	if !slices.Contains(modulesReq(healthOnly, http.MethodGet, "").Loaded, "health") || slices.Contains(modulesReq(healthOnly, http.MethodGet, "").Loaded, "recording") {
-		t.Fatalf("health-only loaded = %+v", modulesReq(healthOnly, http.MethodGet, "").Loaded)
-	}
-	// Unclaimed Health stays read-only even with metadata enabled; claimed provider restores Health writes.
-	if w := callHTTP(healthOnly, http.MethodPost, "/api/v1/assistant/health/tell", `{"client_id":"health-only-1","text":"note"}`); w.Code != http.StatusNotFound {
-		t.Fatalf("unclaimed health/tell = %d %s, want 404", w.Code, w.Body)
-	}
-	healthOnly.SetExtensions(platformtest.ClaimedHealthProvider{})
-	if _, err := healthOnly.SendParams(ctx, assistant.SendParams{
-		MachineID: "server", SessionID: "sleep-000-0000",
-		Params: map[string]any{"session_id": "sleep-000-0000", "text": "health enabled", "client_msg_id": "h-2"},
-	}); err != nil {
-		t.Fatalf("SendParams on Health chat when claimed = %v", err)
-	}
+		// 3. Switch to health-only -> health metadata loads, recording off; live Health writes require a claimed standalone extensions/health provider.
+		_ = modulesReq(recOnly, http.MethodPut, `{"module":"recording","state":"disabled"}`)
+		_ = modulesReq(recOnly, http.MethodPut, `{"module":"health","state":"enabled"}`)
+		healthOnly := newMgr()
+		if !slices.Contains(modulesReq(healthOnly, http.MethodGet, "").Loaded, "health") || slices.Contains(modulesReq(healthOnly, http.MethodGet, "").Loaded, "recording") {
+			t.Fatalf("health-only loaded = %+v", modulesReq(healthOnly, http.MethodGet, "").Loaded)
+		}
+		// Unclaimed Health stays read-only even with metadata enabled; claimed provider restores Health writes.
+		if w := callHTTP(healthOnly, http.MethodPost, "/api/v1/assistant/health/tell", `{"client_id":"health-only-1","text":"note"}`); w.Code != http.StatusNotFound {
+			t.Fatalf("unclaimed health/tell = %d %s, want 404", w.Code, w.Body)
+		}
+		healthOnly.SetExtensions(platformtest.ClaimedHealthProvider{})
+		if _, err := healthOnly.SendParams(ctx, assistant.SendParams{
+			MachineID: "server", SessionID: "sleep-000-0000",
+			Params: map[string]any{"session_id": "sleep-000-0000", "text": "health enabled", "client_msg_id": "h-2"},
+		}); err != nil {
+			t.Fatalf("SendParams on Health chat when claimed = %v", err)
+		}
 
-	// 4. Dual-enable, then disable both -> restart_required while running, both off after restart, data & explicit choices kept.
-	_ = modulesReq(healthOnly, http.MethodPut, `{"module":"recording","state":"enabled"}`)
-	both := newMgr()
-	if loaded := modulesReq(both, http.MethodGet, "").Loaded; !slices.Contains(loaded, "recording") || !slices.Contains(loaded, "health") {
-		t.Fatalf("dual-enable loaded = %v", loaded)
-	}
-	if v := modulesReq(both, http.MethodPut, `{"module":"recording","state":"disabled"}`); !v.RestartRequired {
-		t.Fatalf("disable recording did not set restart_required: %+v", v)
-	}
-	if v := modulesReq(both, http.MethodPut, `{"module":"health","state":"disabled"}`); !v.RestartRequired {
-		t.Fatalf("disable health did not set restart_required: %+v", v)
-	}
-	afterOff := newMgr()
-	afterView := modulesReq(afterOff, http.MethodGet, "")
-	if slices.Contains(afterView.Loaded, "recording") || slices.Contains(afterView.Loaded, "health") || !slices.Contains(afterView.Disabled, "lark") {
-		t.Fatalf("after disable+restart view = %+v", afterView)
-	}
-	if pending, err := st.HealthTellsPending(ctx, 10); err != nil || len(pending) < 1 {
-		t.Fatalf("pending health tells lost: err=%v rows=%+v", err, pending)
-	}
+		// 4. Dual-enable, then disable both -> restart_required while running, both off after restart, data & explicit choices kept.
+		_ = modulesReq(healthOnly, http.MethodPut, `{"module":"recording","state":"enabled"}`)
+		both := newMgr()
+		if loaded := modulesReq(both, http.MethodGet, "").Loaded; !slices.Contains(loaded, "recording") || !slices.Contains(loaded, "health") {
+			t.Fatalf("dual-enable loaded = %v", loaded)
+		}
+		if v := modulesReq(both, http.MethodPut, `{"module":"recording","state":"disabled"}`); !v.RestartRequired {
+			t.Fatalf("disable recording did not set restart_required: %+v", v)
+		}
+		if v := modulesReq(both, http.MethodPut, `{"module":"health","state":"disabled"}`); !v.RestartRequired {
+			t.Fatalf("disable health did not set restart_required: %+v", v)
+		}
+		afterOff := newMgr()
+		afterView := modulesReq(afterOff, http.MethodGet, "")
+		if slices.Contains(afterView.Loaded, "recording") || slices.Contains(afterView.Loaded, "health") || !slices.Contains(afterView.Disabled, "lark") {
+			t.Fatalf("after disable+restart view = %+v", afterView)
+		}
+		if pending, err := st.HealthTellsPending(ctx, 10); err != nil || len(pending) < 1 {
+			t.Fatalf("pending health tells lost: err=%v rows=%+v", err, pending)
+		}
+	})
 }

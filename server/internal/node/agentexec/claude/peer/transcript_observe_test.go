@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -310,4 +312,434 @@ func TestObserveTranscriptFileReadError(t *testing.T) {
 	if got.Seen || got.Consistent || got.SameFile {
 		t.Fatalf("missing transcript = %+v", got)
 	}
+}
+
+func TestObserveTranscriptFileAttributesOlderAbsorption(t *testing.T) {
+	olderQueuedCmd := `{"type":"attachment","attachment":{"type":"queued_command","commandMode":"prompt","prompt":"OLDER A"}}` + "\n"
+	olderUser := `{"type":"user","origin":{"kind":"human"},"message":{"role":"user","content":"OLDER A"}}` + "\n"
+	candidateQueuedCmd := `{"type":"attachment","attachment":{"type":"queued_command","commandMode":"prompt","prompt":"needle now"}}` + "\n"
+	candidateUser := `{"type":"user","origin":{"kind":"plugin","name":"persona","asUser":true},"message":{"role":"user","content":"needle now"}}` + "\n"
+	taskNotification := `{"type":"attachment","attachment":{"type":"queued_command","commandMode":"task-notification","prompt":"<task-notification><summary>done</summary></task-notification>"}}` + "\n"
+
+	for _, tc := range []struct {
+		name           string
+		initial, after []string
+		wantAlive      bool
+		wantStarted    bool
+	}{
+		{
+			name:        "older queued_command before dequeue keeps candidate live",
+			initial:     []string{receiptQueueLine("enqueue", "OLDER A")},
+			after:       []string{receiptQueueLine("enqueue", "needle now"), olderQueuedCmd},
+			wantAlive:   true,
+			wantStarted: false,
+		},
+		{
+			name:        "older queued_command after dequeue keeps candidate live",
+			initial:     []string{receiptQueueLine("enqueue", "OLDER A")},
+			after:       []string{receiptQueueLine("enqueue", "needle now"), receiptQueueLine("dequeue", ""), olderQueuedCmd},
+			wantAlive:   true,
+			wantStarted: false,
+		},
+		{
+			name:        "older user turn keeps candidate live",
+			initial:     []string{receiptQueueLine("enqueue", "OLDER A")},
+			after:       []string{receiptQueueLine("enqueue", "needle now"), receiptQueueLine("dequeue", ""), olderUser},
+			wantAlive:   true,
+			wantStarted: false,
+		},
+		{
+			name:        "task notification queued_command does not start candidate",
+			after:       []string{receiptQueueLine("enqueue", "needle now"), taskNotification},
+			wantAlive:   true,
+			wantStarted: false,
+		},
+		{
+			name:        "candidate queued_command after older absorption marks candidate started",
+			initial:     []string{receiptQueueLine("enqueue", "OLDER A")},
+			after:       []string{receiptQueueLine("enqueue", "needle now"), receiptQueueLine("dequeue", ""), olderQueuedCmd, candidateQueuedCmd},
+			wantAlive:   true,
+			wantStarted: true,
+		},
+		{
+			name:        "candidate user turn after older absorption marks candidate started",
+			initial:     []string{receiptQueueLine("enqueue", "OLDER A")},
+			after:       []string{receiptQueueLine("enqueue", "needle now"), receiptQueueLine("dequeue", ""), olderQueuedCmd, candidateUser},
+			wantAlive:   true,
+			wantStarted: true,
+		},
+		{
+			name:        "unattributed second older queued_command fails closed",
+			initial:     []string{receiptQueueLine("enqueue", "OLDER A")},
+			after:       []string{receiptQueueLine("enqueue", "needle now"), receiptQueueLine("dequeue", ""), olderQueuedCmd, olderQueuedCmd},
+			wantAlive:   true,
+			wantStarted: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := receiptTranscript(t, tc.initial...)
+			anchor := peer.NewTranscriptAnchor(path)
+			receiptAppend(t, path, tc.after...)
+			got := peer.ObservePluginTranscriptFile(anchor, "needle now")
+			if !got.Candidate || !got.Seen || !got.Consistent || !got.SameFile || got.Duplicate {
+				t.Fatalf("unexpected metadata: %+v", got)
+			}
+			if got.Alive != tc.wantAlive || got.Started != tc.wantStarted {
+				t.Fatalf("alive=%v started=%v, want alive=%v started=%v (%+v)", got.Alive, got.Started, tc.wantAlive, tc.wantStarted, got)
+			}
+		})
+	}
+}
+
+func TestObservePeerTranscriptFileAttributesOlderPeerAbsorption(t *testing.T) {
+	peerContent := func(text string) string {
+		t.Helper()
+		wire, err := peer.Message("session", text)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var msg struct {
+			Message struct {
+				Content string `json:"content"`
+			} `json:"message"`
+		}
+		if err := json.Unmarshal(wire, &msg); err != nil {
+			t.Fatal(err)
+		}
+		return msg.Message.Content
+	}
+	olderEnvelope := peerContent("older peer message")
+	candidateEnvelope := peerContent("needle now")
+	olderAbsorb := `{"type":"attachment","attachment":{"type":"queued_command","commandMode":"prompt","origin":{"kind":"peer","name":"Persona","body":"older peer message"},"prompt":"older peer message"}}` + "\n"
+	candidateAbsorb := `{"type":"attachment","attachment":{"type":"queued_command","commandMode":"prompt","origin":{"kind":"peer","name":"Persona","body":"needle now"},"prompt":"needle now"}}` + "\n"
+
+	path := receiptTranscript(t, receiptQueueLine("enqueue", olderEnvelope))
+	anchor := peer.NewTranscriptAnchor(path)
+	receiptAppend(t, path, receiptQueueLine("enqueue", candidateEnvelope), receiptQueueLine("dequeue", ""), olderAbsorb)
+
+	got := peer.ObservePeerTranscriptFile(anchor, "needle now")
+	if !got.Candidate || !got.Seen || !got.Alive || got.Started || !got.Consistent || !got.SameFile {
+		t.Fatalf("older peer absorption should keep candidate live: %+v", got)
+	}
+
+	receiptAppend(t, path, candidateAbsorb)
+	got = peer.ObservePeerTranscriptFile(anchor, "needle now")
+	if !got.Started {
+		t.Fatalf("candidate peer absorption should mark candidate started: %+v", got)
+	}
+}
+
+func TestObserveTranscriptFileBoundedLargeHistoryNoFullReplay(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "large.jsonl")
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Put an old enqueue at byte 0 followed by 4 MiB of multi-MB image lines.
+	if _, err := f.WriteString(receiptQueueLine("enqueue", "ancient item")); err != nil {
+		f.Close()
+		t.Fatal(err)
+	}
+	blob := strings.Repeat("B", 1<<20)
+	bigLine := `{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"tool-big","content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"` + blob + `"}}]}]}}` + "\n"
+	for range 4 {
+		if _, err := f.WriteString(bigLine); err != nil {
+			f.Close()
+			t.Fatal(err)
+		}
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	anchor := peer.NewTranscriptAnchor(path)
+	receiptAppend(t, path, receiptQueueLine("enqueue", "needle now"))
+
+	// Measure heap bytes allocated per cold observation; full replay allocates > 8 MiB.
+	const runs = 5
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	for range runs {
+		got := peer.ObservePluginTranscriptFile(anchor, "needle now")
+		if !got.Candidate || !got.Seen || !got.Alive || got.Started || got.Consistent || !got.SameFile || got.Checkpoint() != nil {
+			t.Fatalf("observation = %+v", got)
+		}
+	}
+	runtime.ReadMemStats(&after)
+	bytesPerRun := (after.TotalAlloc - before.TotalAlloc) / runs
+	if bytesPerRun > 256<<10 {
+		t.Fatalf("cold observation over 4 MiB history allocated %d bytes/run, expected bounded scan (<= %d)", bytesPerRun, 256<<10)
+	}
+}
+
+func TestObserveTranscriptFileContextCancellationFailClosed(t *testing.T) {
+	path := receiptTranscript(t, receiptQueueLine("enqueue", "OLDER"))
+	anchor := peer.NewTranscriptAnchor(path)
+	receiptAppend(t, path, receiptQueueLine("enqueue", "needle now"))
+
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	obs := peer.ObservePluginTranscriptFileContext(cancelled, anchor, "needle now")
+	if obs.Consistent || obs.Checkpoint() != nil {
+		t.Fatalf("cancelled observation must fail closed: %+v", obs)
+	}
+
+	// A cancelled poll on a reused cursor must fail closed without poisoning a later live poll.
+	cursor := peer.NewPluginTranscriptCursor("needle now")
+	gotCancelled := cursor.ObserveContext(cancelled, anchor)
+	if gotCancelled.Consistent || gotCancelled.Checkpoint() != nil {
+		t.Fatalf("cancelled cursor poll must fail closed: %+v", gotCancelled)
+	}
+	gotLive := cursor.ObserveContext(context.Background(), anchor)
+	if !gotLive.Candidate || !gotLive.Seen || !gotLive.Alive || gotLive.Started || !gotLive.Consistent || !gotLive.SameFile || gotLive.Checkpoint() == nil {
+		t.Fatalf("live poll after cancelled poll = %+v", gotLive)
+	}
+}
+
+func TestObserveTranscriptFileCheckpointReuseAndRejection(t *testing.T) {
+	path := receiptTranscript(t, receiptQueueLine("enqueue", "OLDER"))
+	anchor1 := peer.NewTranscriptAnchor(path)
+	receiptAppend(t, path, receiptQueueLine("enqueue", "first"))
+	obs1 := peer.ObservePluginTranscriptFile(anchor1, "first")
+	cp := obs1.Checkpoint()
+	if cp == nil {
+		t.Fatalf("expected checkpoint from consistent observation: %+v", obs1)
+	}
+
+	// Reusing checkpoint across sends preserves earlier queue slots (OLDER + first).
+	anchor2 := peer.NewTranscriptAnchor(path)
+	anchor2.Checkpoint = cp
+	receiptAppend(t, path, receiptQueueLine("enqueue", "second"), receiptQueueLine("dequeue", ""), receiptQueueLine("dequeue", ""))
+	obs2 := peer.ObservePluginTranscriptFile(anchor2, "second")
+	if !obs2.Candidate || !obs2.Alive || obs2.Started || !obs2.Consistent || !obs2.SameFile {
+		t.Fatalf("checkpointed second observation = %+v", obs2)
+	}
+
+	// A checkpoint from a different file must not leak old queue slots into another transcript.
+	other := receiptTranscript(t)
+	otherAnchor := peer.NewTranscriptAnchor(other)
+	otherAnchor.Checkpoint = cp
+	receiptAppend(t, other, receiptQueueLine("enqueue", "second"), receiptQueueLine("dequeue", ""))
+	otherObs := peer.ObservePluginTranscriptFile(otherAnchor, "second")
+	if !otherObs.Candidate || otherObs.Alive || !otherObs.Consistent || !otherObs.SameFile {
+		t.Fatalf("foreign checkpoint leaked queue state: %+v", otherObs)
+	}
+}
+
+func TestObserveTranscriptFileAttributesSourceUUIDAndFoldedDrafts(t *testing.T) {
+	olderEnq := `{"type":"queue-operation","uuid":"q-older","operation":"enqueue","content":"[Pasted text #1 +5 lines]"}` + "\n"
+	candEnq := `{"type":"queue-operation","uuid":"q-cand","operation":"enqueue","content":"needle now"}` + "\n"
+	olderAbsorb := `{"type":"attachment","attachment":{"type":"queued_command","commandMode":"prompt","source_uuid":"q-older","prompt":"expanded text for older paste"}}` + "\n"
+	candAbsorb := `{"type":"attachment","attachment":{"type":"queued_command","commandMode":"prompt","source_uuid":"q-cand","prompt":"needle now"}}` + "\n"
+
+	path := receiptTranscript(t, olderEnq)
+	anchor := peer.NewTranscriptAnchor(path)
+	receiptAppend(t, path, candEnq, receiptQueueLine("dequeue", ""), olderAbsorb)
+
+	got := peer.ObservePluginTranscriptFile(anchor, "needle now")
+	if !got.Candidate || !got.Alive || got.Started || !got.Consistent || !got.SameFile {
+		t.Fatalf("older source_uuid absorption should keep candidate live: %+v", got)
+	}
+
+	receiptAppend(t, path, candAbsorb)
+	got = peer.ObservePluginTranscriptFile(anchor, "needle now")
+	if !got.Started {
+		t.Fatalf("candidate source_uuid absorption should mark candidate started: %+v", got)
+	}
+
+	// Folded candidate whose expanded text does not match any older entry still fails closed.
+	foldedPath := receiptTranscript(t, receiptQueueLine("enqueue", "OLDER"))
+	foldedAnchor := peer.NewTranscriptAnchor(foldedPath)
+	receiptAppend(t, foldedPath,
+		receiptQueueLine("enqueue", "[Pasted text #7 +2 lines]"),
+		`{"type":"attachment","attachment":{"type":"queued_command","commandMode":"prompt","prompt":"expanded folded candidate text"}}`+"\n",
+	)
+	foldedObs := peer.ObservePluginTranscriptFile(foldedAnchor, "[Pasted text #7 +2 lines]")
+	if !foldedObs.Candidate || !foldedObs.Started {
+		t.Fatalf("unattributed expanded folded candidate must fail closed as started: %+v", foldedObs)
+	}
+}
+
+func TestObserveTranscriptFileTruncatedColdWindowFailsClosed(t *testing.T) {
+	padLine := `{"type":"progress","note":"` + strings.Repeat("P", 64<<10) + `"}` + "\n"
+	writeOverWindow := func(t *testing.T, leading ...string) string {
+		t.Helper()
+		path := filepath.Join(t.TempDir(), "truncated-cold.jsonl")
+		f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, line := range leading {
+			if _, err := f.WriteString(line); err != nil {
+				f.Close()
+				t.Fatal(err)
+			}
+		}
+		for range 8 { // 512 KiB > 384 KiB cold window
+			if _, err := f.WriteString(padLine); err != nil {
+				f.Close()
+				t.Fatal(err)
+			}
+		}
+		if err := f.Close(); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+
+	t.Run("equal text queued outside window fails closed without checkpoint", func(t *testing.T) {
+		path := writeOverWindow(t, receiptQueueLine("enqueue", "needle now"))
+		anchor := peer.NewTranscriptAnchor(path)
+		receiptAppend(t, path, receiptQueueLine("enqueue", "needle now"))
+
+		got := peer.ObservePluginTranscriptFile(anchor, "needle now")
+		if !got.Candidate || !got.Seen || !got.SameFile {
+			t.Fatalf("expected delivery evidence on same file: %+v", got)
+		}
+		if got.Consistent || got.Checkpoint() != nil {
+			t.Fatalf("truncated cold window must not claim consistent queue or emit checkpoint: %+v", got)
+		}
+	})
+
+	t.Run("older entry outside window before dequeue fails closed without checkpoint", func(t *testing.T) {
+		path := writeOverWindow(t, receiptQueueLine("enqueue", "OLDER"))
+		anchor := peer.NewTranscriptAnchor(path)
+		receiptAppend(t, path, receiptQueueLine("enqueue", "needle now"), receiptQueueLine("dequeue", ""))
+
+		got := peer.ObservePluginTranscriptFile(anchor, "needle now")
+		if !got.Candidate || !got.Seen || !got.SameFile {
+			t.Fatalf("expected delivery evidence on same file: %+v", got)
+		}
+		if got.Consistent || got.Checkpoint() != nil {
+			t.Fatalf("truncated cold window with omitted older slot must fail closed: %+v", got)
+		}
+	})
+
+	t.Run("older entry outside window before content removal fails closed without checkpoint", func(t *testing.T) {
+		path := writeOverWindow(t, receiptQueueLine("enqueue", "OLDER"))
+		anchor := peer.NewTranscriptAnchor(path)
+		receiptAppend(t, path, receiptQueueLine("enqueue", "needle now"), receiptQueueLine("remove", "OLDER"))
+
+		got := peer.ObservePluginTranscriptFile(anchor, "needle now")
+		if !got.Candidate || !got.Seen || !got.SameFile {
+			t.Fatalf("expected delivery evidence on same file: %+v", got)
+		}
+		if got.Consistent || got.Checkpoint() != nil {
+			t.Fatalf("truncated cold window before content removal must fail closed: %+v", got)
+		}
+	})
+
+	t.Run("deferred empty poll on over-window history without checkpoint fails closed", func(t *testing.T) {
+		path := writeOverWindow(t, receiptQueueLine("enqueue", "OLDER"))
+		anchor := peer.NewTranscriptAnchor(path)
+		cursor := peer.NewPluginTranscriptCursor("needle now")
+
+		first := cursor.Observe(anchor)
+		if first.Seen || !first.SameFile || first.Consistent || first.Checkpoint() != nil {
+			t.Fatalf("deferred over-window poll must fail closed: %+v", first)
+		}
+		receiptAppend(t, path, receiptQueueLine("enqueue", "needle now"))
+		second := cursor.Observe(anchor)
+		if !second.Candidate || !second.Seen || !second.SameFile || second.Consistent || second.Checkpoint() != nil {
+			t.Fatalf("post-append over-window poll must remain fail-closed: %+v", second)
+		}
+	})
+
+	t.Run("stale checkpoint beyond cold window fails closed", func(t *testing.T) {
+		path := receiptTranscript(t, receiptQueueLine("enqueue", "OLDER"))
+		anchor1 := peer.NewTranscriptAnchor(path)
+		receiptAppend(t, path, receiptQueueLine("enqueue", "seed"))
+		seed := peer.ObservePluginTranscriptFile(anchor1, "seed")
+		cp := seed.Checkpoint()
+		if cp == nil || !seed.Consistent {
+			t.Fatalf("expected initial checkpoint on untruncated history: %+v", seed)
+		}
+		for range 8 { // grow > 384 KiB past cp.Offset
+			receiptAppend(t, path, padLine)
+		}
+		anchor2 := peer.NewTranscriptAnchor(path)
+		anchor2.Checkpoint = cp
+		receiptAppend(t, path, receiptQueueLine("enqueue", "needle now"))
+
+		got := peer.ObservePluginTranscriptFile(anchor2, "needle now")
+		if !got.Candidate || !got.Seen || !got.SameFile || got.Consistent || got.Checkpoint() != nil {
+			t.Fatalf("stale checkpoint beyond window must fail closed: %+v", got)
+		}
+	})
+
+	t.Run("peer and terminal observations also fail closed on truncated cold window", func(t *testing.T) {
+		wire, err := peer.Message("session", "needle now")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var msg struct {
+			Message struct {
+				Content string `json:"content"`
+			} `json:"message"`
+		}
+		if err := json.Unmarshal(wire, &msg); err != nil {
+			t.Fatal(err)
+		}
+		path := writeOverWindow(t, receiptQueueLine("enqueue", msg.Message.Content))
+		anchor := peer.NewTranscriptAnchor(path)
+		enqueueOff := anchor.Offset
+		receiptAppend(t, path, receiptQueueLine("enqueue", msg.Message.Content))
+
+		peerObs := peer.ObservePeerTranscriptFile(anchor, "needle now")
+		if !peerObs.Candidate || !peerObs.Seen || !peerObs.SameFile || peerObs.Consistent || peerObs.Checkpoint() != nil {
+			t.Fatalf("peer truncated cold window must fail closed: %+v", peerObs)
+		}
+
+		termObs := peer.ObserveTranscriptFile(anchor, func(offset int64, content string) bool {
+			return offset == enqueueOff && content == msg.Message.Content
+		}, nil)
+		if !termObs.Candidate || !termObs.SameFile || termObs.Consistent || termObs.Checkpoint() != nil {
+			t.Fatalf("terminal truncated cold window must fail closed: %+v", termObs)
+		}
+	})
+
+	t.Run("stepped checkpoint across >384 KiB preserves live older entries accurately", func(t *testing.T) {
+		path := receiptTranscript(t, receiptQueueLine("enqueue", "OLDER"), receiptQueueLine("enqueue", "equal live"))
+		anchor := peer.NewTranscriptAnchor(path)
+		receiptAppend(t, path, `{"type":"progress","note":"init"}`+"\n")
+		obs := peer.ObservePluginTranscriptFile(anchor, "init-noop")
+		cp := obs.Checkpoint()
+		if cp == nil || !obs.Consistent {
+			t.Fatalf("expected initial checkpoint: %+v", obs)
+		}
+		// Advance file by > 512 KiB in bounded steps, carrying checkpoint forward.
+		for range 8 {
+			stepAnchor := peer.NewTranscriptAnchor(path)
+			stepAnchor.Checkpoint = cp
+			receiptAppend(t, path, padLine)
+			stepObs := peer.ObservePluginTranscriptFile(stepAnchor, "step-noop")
+			if !stepObs.Consistent || stepObs.Checkpoint() == nil {
+				t.Fatalf("stepped checkpoint lost consistency: %+v", stepObs)
+			}
+			cp = stepObs.Checkpoint()
+		}
+
+		// Equal-text send after >512 KiB still sees "equal live" as Duplicate.
+		dupAnchor := peer.NewTranscriptAnchor(path)
+		dupAnchor.Checkpoint = cp
+		receiptAppend(t, path, receiptQueueLine("enqueue", "equal live"))
+		dupObs := peer.ObservePluginTranscriptFile(dupAnchor, "equal live")
+		if !dupObs.Candidate || !dupObs.Seen || !dupObs.Alive || !dupObs.Duplicate || !dupObs.Consistent || !dupObs.SameFile || dupObs.Checkpoint() == nil {
+			t.Fatalf("checkpointed equal-text send missed pre-window duplicate: %+v", dupObs)
+		}
+		cp = dupObs.Checkpoint()
+
+		// Distinct send followed by content removal and dequeue consumes pre-window entries first.
+		nextAnchor := peer.NewTranscriptAnchor(path)
+		nextAnchor.Checkpoint = cp
+		receiptAppend(t, path,
+			receiptQueueLine("enqueue", "fresh candidate"),
+			receiptQueueLine("remove", "OLDER"),
+			receiptQueueLine("dequeue", ""),
+		)
+		nextObs := peer.ObservePluginTranscriptFile(nextAnchor, "fresh candidate")
+		if !nextObs.Candidate || !nextObs.Seen || !nextObs.Alive || nextObs.Duplicate || nextObs.Started || !nextObs.Consistent || !nextObs.SameFile || nextObs.Checkpoint() == nil {
+			t.Fatalf("checkpointed removal/dequeue misattributed pre-window slots: %+v", nextObs)
+		}
+	})
 }

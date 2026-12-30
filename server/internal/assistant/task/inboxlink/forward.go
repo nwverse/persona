@@ -29,6 +29,9 @@ func (l *Linker) Forwards(owner string, pick func(Subject) bool) (out []Forward)
 			}
 		})
 		b.Kept(func(it *record.InboxItem) {
+			if it.Kind == "ci_failed" && strings.HasPrefix(it.Last, "pr-ci:") {
+				return // the PR status claim that filed it delivers it
+			}
 			if it.VisibilityExcluded || !it.Open() && it.NowKey() != record.NowDoneMuted || it.ExternallyRouted() || it.CommandFYI() || source.OwnWriting(it, owner, own) || !pick(SubjectOf(it)) {
 				return
 			}
@@ -46,6 +49,18 @@ func (l *Linker) Stands(f Forward, waited bool) (ok bool) {
 			(f.snap.NowKey() != record.NowDoneMuted || waited && it.NowKey() == record.NowDoneMuted)
 	})
 	return ok
+}
+
+// Reached records the supervisor cursor after a forward was already delivered (to the bound Agent, or already to the
+// supervisor fallback) but its record could not be saved: the supervisor route must not send the same message again,
+// while the forward record itself is retried.
+func (l *Linker) Reached(f Forward, todoID string) {
+	l.book.Step(func(b *ledger.Step) {
+		it := f.it
+		if b.Item(f.snap.ID) == it && it.Last == f.snap.Last && it.Agent != nil && it.Agent.TodoID == todoID {
+			it.Agent.SignalUpTo(it.Count, it.Last)
+		}
+	})
 }
 
 // Forwarded records on the item where it went. committed: it arrived, and exact: by a link rather than a judgement.

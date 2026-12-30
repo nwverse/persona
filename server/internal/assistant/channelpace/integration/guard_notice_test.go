@@ -400,6 +400,9 @@ func (l *noticeLedger) LogicalConversation(context.Context, string, string) (*db
 func (l *noticeLedger) LogicalConversations(context.Context) ([]db.LogicalConversation, error) {
 	return []db.LogicalConversation{*l.conv}, nil
 }
+func (l *noticeLedger) RecordFirstOwnerTurnInput(context.Context, string, string, string, int64, []byte, []byte) error {
+	return nil
+}
 func (l *noticeLedger) RecordOwnerTurnInput(context.Context, string, string, string, int64, []byte, []byte) error {
 	return nil
 }
@@ -412,6 +415,9 @@ func (l *noticeLedger) RecoverableTurns(context.Context, string, string, int) ([
 }
 func (l *noticeLedger) InterruptedTurns(context.Context, time.Time, db.TurnExecution, int) ([]db.TurnExecution, error) {
 	return nil, nil
+}
+func (l *noticeLedger) StartTurnHistoryWait(context.Context, db.TurnExecution) error {
+	return nil
 }
 func (l *noticeLedger) HoldTurn(context.Context, db.TurnExecution, string) (bool, error) {
 	return false, nil

@@ -48,34 +48,18 @@ func (a *app) v4Action(ctx context.Context, s *page, act string, values map[stri
 		return toast, true, err
 	}
 	c := a.c
+	if fn := browsingActions[act]; fn != nil {
+		return fn(a, s, values, t)
+	}
 	switch {
-	case act == "facet:prev" || act == "facet:next" || act == "deleted:prev" || act == "deleted:next" || act == "people:prev" || act == "people:next" || act == "people-focus:prev" || act == "people-focus:next" || act == "evidence:prev" || act == "evidence:next":
-		if strings.HasPrefix(act, "people-focus:") {
-			s.Class = "focus"
-		} else if strings.HasPrefix(act, "people:") {
-			s.Class = ""
+	case browsingPageSize(pagerScope(act)) > 0:
+		scope := pagerScope(act)
+		size := browsingPageSize(scope)
+		if s.Pos == nil {
+			s.Pos = map[string]int{}
 		}
-		s.Sub = pagerTarget(s.Sub, values, strings.HasSuffix(act, ":next"))
-		return "", true, nil
-	case act == "facet":
-		s.Facet, s.Sub, s.Open, s.FB = values["facet"], "", "", ""
-		return "", true, nil
-	case act == "facet:chart":
-		// The topics overview chart's count/share switch stays on the overview.
-		if values["chart_mode"] == chartModeShare {
-			s.Class = chartModeShare
-		} else {
-			s.Class = chartModeCount
-		}
-		s.Facet, s.Sub, s.Open = "", "", ""
-		return "", true, nil
-	case act == "check":
-		s.Check, s.Sub, s.Open, s.FB = values["check"], "", "", ""
-		return "", true, nil
-	case act == "people:search" || act == "entry:search":
-		s.Query = strings.TrimSpace(values["q"])
-		s.Sub = ""
-		s.FB = ""
+		current := fmt.Sprint(s.Pos[scope])
+		s.Pos[scope] = parseOffset(pagerTarget(current, values, strings.HasSuffix(act, ":next"), size))
 		return "", true, nil
 	}
 	write := func(f func(st *store.State) (bool, error)) error {
@@ -151,7 +135,6 @@ func (a *app) v4Action(ctx context.Context, s *page, act string, values map[stri
 		c.St.Unlock()
 		if err == nil {
 			a.commitRefreshedPortrait(c.St.Dir, pt, fp, saved, true)
-			a.warmMemoryPoolAsync()
 			toast = t.s("已按最新已确认线索刷新我的画像", "Portrait refreshed from confirmed clues")
 		}
 	case act == "portrait:confirm_all_high":
@@ -328,7 +311,6 @@ func (a *app) v4Action(ctx context.Context, s *page, act string, values map[stri
 		var res *ledger.MapResult
 		res, err = a.runLedgerMap(ctx, a.localDay(), true, true)
 		if err == nil {
-			a.warmMemoryPoolAsync()
 			if res != nil {
 				toast = t.f("账本映射完成：新建 %d · 归并 %d · 精简 %d", "Ledger mapped: created %d · attached %d · compacted %d", res.Created, res.Attached, res.Compacted)
 			} else {
@@ -434,19 +416,16 @@ func (a *app) v4Action(ctx context.Context, s *page, act string, values map[stri
 					), nil
 				}); perr != nil {
 					a.invalidateMemoryCaches("rule_update")
-					a.warmMemoryPoolAsync()
 					return "", true, perr
 				}
 				if cerr := h.Update(func(ls *ledger.State) (bool, error) {
 					return ls.ClearPortraitRestorePending(restoreInfo.RuleID), nil
 				}); cerr != nil {
 					a.invalidateMemoryCaches("rule_update")
-					a.warmMemoryPoolAsync()
 					return "", true, cerr
 				}
 			}
 			a.invalidateMemoryCaches("rule_update")
-			a.warmMemoryPoolAsync()
 			switch verb {
 			case "confirm":
 				toast = t.s("规则已确认生效", "Rule confirmed active")
@@ -479,7 +458,7 @@ func (a *app) v4Action(ctx context.Context, s *page, act string, values map[stri
 		})
 		if err == nil {
 			if wantFocus {
-				toast = t.s("已加入重点人物画像（Focus）", "Promoted to Focus roster")
+				toast = t.s("已加入重点人物画像", "Promoted to Focus roster")
 			} else {
 				toast = t.s("已移出重点人物画像", "Removed from Focus roster")
 			}
@@ -597,11 +576,9 @@ func (a *app) v4Action(ctx context.Context, s *page, act string, values map[stri
 				if err == nil {
 					a.noteRecallRestoredToolIDs(id)
 					a.invalidateMemoryCaches("restore")
-					a.warmMemoryPoolAsync()
 					toast = t.s("恢复了；已立即回到本地出口", "Restored; immediately active on local exits")
 				}
 			} else {
-				a.warmMemoryPoolAsync()
 				a.scheduleLiveDeltaDrain()
 				toast = t.s("已立即恢复；后台整理结束后同步写入主库", "Restored immediately via LiveDelta; primary state will persist after the active pass")
 			}
@@ -670,7 +647,6 @@ func (a *app) v4Action(ctx context.Context, s *page, act string, values map[stri
 				if _, _, aerr := c.St.LiveDelta().AppendBatch(batch); aerr != nil {
 					return "", true, aerr
 				}
-				a.warmMemoryPoolAsync()
 				a.scheduleLiveDeltaDrain()
 				// The verdict is durably queued via LiveDelta; mirror the
 				// double-key correction events from the current entries (slot,
@@ -745,7 +721,7 @@ func (a *app) v4Action(ctx context.Context, s *page, act string, values map[stri
 		})
 		if err == nil && n > 0 {
 			toast = t.s("记下了", "Noted")
-			if values != nil && slices.ContainsFunc(mapValues(values), func(v string) bool { return v == "wrong" || v == "unsupported" }) {
+			if values != nil && slices.ContainsFunc(mapValues(values), markedWrong) {
 				toast = t.s("记成不对：已撤出出口，留作反例", "Marked wrong: withdrawn from the exits and kept as a counter-example")
 			}
 			// Sync double-key correction events for the verdict transitions
@@ -820,7 +796,10 @@ func (a *app) v4Action(ctx context.Context, s *page, act string, values map[stri
 			st.PersonMerges = slices.DeleteFunc(st.PersonMerges, func(m entry.PersonMerge) bool { return m.ID == id })
 			return false, nil
 		})
-		toast, s.Open = t.s("拆开了", "Split"), ""
+		toast = t.s("拆开了", "Split")
+		if !popPage(s) {
+			*s = page{Tab: tabPeople}
+		}
 	case act == "people:add" || strings.HasPrefix(act, "people:addone:") || strings.HasPrefix(act, "people:remove:"):
 		who, choice := values["add_person"], people.Added
 		switch {
@@ -1045,7 +1024,6 @@ func (a *app) mutatePortraitLocked(fn func(st *store.State, pt *portrait.Portrai
 	}
 	a.swapPortraitLocked(pt, dir, fp, fp.Exists)
 	a.portraitIOMu.Unlock()
-	a.invalidateLocalMemoryCaches()
-	a.warmMemoryPoolAsync()
+	a.servedChanged(true, "local")
 	return nil
 }

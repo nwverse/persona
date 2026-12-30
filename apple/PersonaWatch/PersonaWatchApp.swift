@@ -91,6 +91,8 @@ final class WatchModel {
     var groups: [String] { configs.keys.sorted { ($0.isEmpty ? 0 : 1, $0) < ($1.isEmpty ? 0 : 1, $1) } }
     var sessions: [Session] = []
     var interactions: [Interaction] = []
+    /// Card `uid`s with an explicit `interrupt_and_deliver` request currently in flight.
+    var interruptingIDs: Set<String> = []
     /// Non-muted pending cards (including delegating questions) plus supervisor-held cards so `WatchPet.status` knows
     /// which `needs_you` sessions are held only by their supervisor.
     private var petInteractions: [Interaction] = []
@@ -232,7 +234,7 @@ final class WatchModel {
         }
         WatchSync.shared.onPersona = { [weak self] id in
             self?.persona = id
-            UserDefaults.standard.set(id, forKey: WatchModel.personaKey)
+            UserDefaults.standard.setPref(id, for: .watchSelectedPersona)
             Task { await self?.fetchPet() }
         }
         WatchSync.shared.onMinutes = { [weak self] m in self?.minutes = m }
@@ -293,7 +295,7 @@ final class WatchModel {
         lastUpdate = at
         guard !freshUids.isEmpty else { return }
         seenInteractionUids = WatchGroupRefresh.rememberSeen(seenInteractionUids, adding: freshUids)
-        UserDefaults.standard.set(seenInteractionUids, forKey: Self.seenUidsKey)
+        UserDefaults.standard.setPref(seenInteractionUids, for: .watchSeenInteractionUIDs)
         WKInterfaceDevice.current().play(.notification)
     }
 
@@ -301,7 +303,7 @@ final class WatchModel {
     private func forgetSeen(_ uid: String) {
         guard seenInteractionUids.contains(uid) else { return }
         seenInteractionUids.removeAll { $0 == uid }
-        UserDefaults.standard.set(seenInteractionUids, forKey: Self.seenUidsKey)
+        UserDefaults.standard.setPref(seenInteractionUids, for: .watchSeenInteractionUIDs)
     }
 
     private func applyInbox(_ items: [InboxItem]) {
@@ -448,15 +450,28 @@ final class WatchModel {
 
     func resolve(_ ix: Interaction, _ r: Resolution) async {
         let current = interactions.first { $0.uid == ix.uid } ?? ix
+        let interruptQueued = r.isInterruptAndDeliver
         // To the hub of the interaction's own group.
-        guard canAnswer(current), !current.answerLocked, !current.hasQuestionBody,
+        guard canAnswer(current), current.allowsResolutionWhileLocked(r),
+              (!current.hasQuestionBody || interruptQueued),
               WatchPermissionPolicy.canResolve(ix, latest: current, resolution: r),
               let api = api(ix.group) else { return }
+        if interruptQueued {
+            guard interruptingIDs.insert(ix.uid).inserted else { return }
+        }
+        defer {
+            if interruptQueued { interruptingIDs.remove(ix.uid) }
+        }
         do {
-            let result = try await api.resolve(ix.id, r, occurrence: ix.createdAtWire, canQueue: ix.canQueueAnswer == true)
+            let result = try await api.resolve(ix.id, r, occurrence: ix.createdAtWire, canQueue: current.canQueueAnswer == true)
             if result.status == AnswerDelivery.queued.rawValue {
-                interactions = markInteractionAnswerQueued(interactions, answered: ix)
-                petInteractions = markInteractionAnswerQueued(petInteractions, answered: ix)
+                if interruptQueued {
+                    interactions = markInteractionInterruptRequested(interactions, interrupted: ix)
+                    petInteractions = markInteractionInterruptRequested(petInteractions, interrupted: ix)
+                } else {
+                    interactions = markInteractionAnswerQueued(interactions, answered: ix)
+                    petInteractions = markInteractionAnswerQueued(petInteractions, answered: ix)
+                }
                 WKInterfaceDevice.current().play(.click)
                 return
             }
@@ -571,7 +586,7 @@ struct WatchRootView: View {
                                          ?? String(localized: "Can't reach a hub group; showing older data"))
                                         .font(Theme.Font.caption).foregroundStyle(.secondary).lineLimit(2)
                                 } icon: {
-                                    Image(systemName: Theme.Icon.offline).foregroundStyle(Theme.caution)
+                                    Theme.Icon.image(Theme.Icon.offline).foregroundStyle(Theme.caution)
                                 }
                                 .watchCard()
                             }
@@ -614,7 +629,7 @@ struct WatchRootView: View {
                     Section("Running [Session Panes 1f0eb9]") {
                         if model.lastUpdate == nil {
                             HStack(spacing: Theme.Space.s) {
-                                ProgressView().frame(width: 22, height: 22)
+                                ProgressView().frame(width: Theme.Size.iconS, height: Theme.Size.iconS)
                                 Text("Loading [Persona Watch App d04fcb]").font(.footnote).foregroundStyle(.secondary)
                             }
                             .watchCard()
@@ -626,7 +641,7 @@ struct WatchRootView: View {
                             NavigationLink { WatchSessionView(session: s) } label: {
                                 HStack(alignment: .firstTextBaseline, spacing: Theme.Space.s) {
                                     // On the title's first line (titles wrap to two), not centered on the row.
-                                    Circle().fill(s.stateTone.dot).frame(width: 8, height: 8)
+                                    Circle().fill(s.stateTone.dot).frame(width: Theme.Size.dot, height: Theme.Size.dot)
                                         .alignmentGuide(.firstTextBaseline) { $0[.bottom] + 2 }
                                     VStack(alignment: .leading, spacing: Theme.Watch.lineSpacing) {
                                         WatchTitle(session: s)
@@ -785,7 +800,7 @@ struct WatchRootView: View {
                             Text(e).font(.footnote).foregroundStyle(.secondary).lineLimit(3)
                         }
                     } icon: {
-                        Image(systemName: Theme.Icon.offline).foregroundStyle(Theme.danger)
+                        Theme.Icon.image(Theme.Icon.offline).foregroundStyle(Theme.danger)
                     }
                     .watchCard()
                 }
@@ -851,6 +866,7 @@ extension Interaction {
 struct WatchInteractionView: View {
     @Environment(WatchModel.self) private var model
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var phase
     var interaction: Interaction
     @State private var picks: [String: Set<String>] = [:]
 
@@ -874,13 +890,10 @@ struct WatchInteractionView: View {
             : String(localized: "This session can't be approved on the watch. Handle it on the computer.")
     }
 
-    private func answerDeliveryMessage(_ delivery: AnswerDelivery) -> LocalizedStringKey {
-        switch delivery {
-        case .queued: "The answer is queued. It will be delivered when the Agent is idle."
-        case .unconfirmed: "Codex did not confirm the answer. Check the conversation or terminal before trying again."
-        case .inputDraft: "The terminal has a draft. Send or clear it there, then submit your answer again."
-        case .dialogOpen: "The terminal is waiting for a choice. Resolve it there, then submit your answer again."
-        }
+    private var hasQueuedClock: Bool {
+        phase == .active
+            && currentInteraction.answerDeliveryState == .queued
+            && currentInteraction.answerQueuedAt?.isMeaningful == true
     }
 
     private var isReadOnly: Bool {
@@ -895,8 +908,18 @@ struct WatchInteractionView: View {
                         .font(Theme.Font.caption)
                         .foregroundStyle(currentInteraction.codexSourceBlock?.isAnswerInApp == true ? AnyShapeStyle(.secondary) : AnyShapeStyle(Theme.cautionText))
                 }
-                if let delivery = currentInteraction.answerDeliveryState {
-                    Text(answerDeliveryMessage(delivery)).font(Theme.Font.caption).foregroundStyle(.secondary)
+                if currentInteraction.answerDeliveryState != nil {
+                    if hasQueuedClock {
+                        TimelineView(.periodic(from: .now, by: 1)) { ctx in
+                            Text(AnswerDelivery.statusLine(for: currentInteraction, now: ctx.date) ?? "")
+                                .font(Theme.Font.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    } else {
+                        Text(AnswerDelivery.statusLine(for: currentInteraction, now: .now) ?? "")
+                            .font(Theme.Font.caption)
+                            .foregroundStyle(.secondary)
+                    }
                 }
                 if isReadOnly {
                     readOnlyBody
@@ -987,7 +1010,7 @@ struct WatchInteractionView: View {
                                         WatchRecommendedTag()
                                     }
                                     Spacer(minLength: 0)
-                                    if picks[q.question, default: []].contains(opt.label) { Image(systemName: Theme.Icon.done) }
+                                    if picks[q.question, default: []].contains(opt.label) { Theme.Icon.image(Theme.Icon.done) }
                                 }
                             }
                         }
@@ -1037,7 +1060,7 @@ struct WatchInteractionView: View {
                                 HStack(spacing: Theme.Space.sm) {
                                     Text("\(opt.key). \(opt.label)").lineLimit(1).minimumScaleFactor(0.8)
                                     Spacer(minLength: 0)
-                                    if ticked.contains(opt.key) { Image(systemName: Theme.Icon.done) }
+                                    if ticked.contains(opt.key) { Theme.Icon.image(Theme.Icon.done) }
                                 }
                             }
                             .font(.caption2)
@@ -1140,7 +1163,7 @@ struct WatchSessionView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: Theme.Watch.blockSpacing) {
                 HStack(spacing: Theme.Space.sm) {
-                    Circle().fill(session.stateTone.dot).frame(width: 7, height: 7)
+                    Circle().fill(session.stateTone.dot).frame(width: Theme.Size.dotS, height: Theme.Size.dotS)
                     Text(session.stateLabel).font(.caption2.weight(.semibold)).foregroundStyle(session.stateTone.text)
                 }
                 if let run = session.leadWorkflow { WatchWorkflowChip(run: run) }
@@ -1152,7 +1175,7 @@ struct WatchSessionView: View {
                     } else if let n = it.injected {
                         // Persona's message for the model (a task's notice, a scheduled run…): its line, centered, never
                         // its words (docs/protocol/protocol.md「Messages injected by Persona」).
-                        Label { Text(n.line) } icon: { Image(systemName: InjectedLook.icon(n)).foregroundStyle(InjectedLook.tint(n)) }
+                        Label { Text(n.line) } icon: { Theme.Icon.image(InjectedLook.icon(n)).foregroundStyle(InjectedLook.tint(n)) }
                             .font(Theme.Font.caption)
                             .foregroundStyle(.secondary)
                             .lineLimit(2)
@@ -1169,7 +1192,7 @@ struct WatchSessionView: View {
                             .foregroundStyle(own ? Theme.userBubbleText : .primary)
                             .padding(Theme.Watch.bubblePadding)
                             .background(own ? Theme.userBubble : Color.white.opacity(0.08), in: .rect(cornerRadius: Theme.Radius.control))
-                            .padding(it.role == "user" ? .leading : .trailing, 14)
+                            .padding(it.role == "user" ? .leading : .trailing, Theme.Space.l)
                             .frame(maxWidth: .infinity, alignment: it.role == "user" ? .trailing : .leading)
                         // Came in from a channel (WeChat, the Feishu bot…), as under the phone's bubble.
                         if it.fromCard {
@@ -1203,7 +1226,7 @@ struct WatchSessionView: View {
                 HStack {
                     Button("Continue") { Task { await model.send(session.key, String(localized: "Continue")) } }.lineLimit(1).disabled(!session.canSend)
                     if session.status.isActive && session.canInterrupt {
-                        Button { Task { await model.interrupt(session.key) } } label: { Image(systemName: Theme.Icon.interrupt) }
+                        Button { Task { await model.interrupt(session.key) } } label: { Theme.Icon.image(Theme.Icon.interrupt) }
                             .tint(Theme.danger)
                     }
                 }
@@ -1261,7 +1284,7 @@ struct WatchPairView: View {
     var body: some View {
         ScrollView {
             VStack(spacing: 10) {
-                Image(systemName: Theme.Icon.handoff).font(.title2).foregroundStyle(Theme.accent)
+                Theme.Icon.image(Theme.Icon.handoff).font(.title2).foregroundStyle(Theme.accent)
                 if model.missing.isEmpty {
                     Text("Not paired yet").font(.headline)
                     Text("Once Persona on your iPhone is paired, tap Sync from iPhone below.").font(.footnote).foregroundStyle(.secondary)
@@ -1341,9 +1364,9 @@ struct WatchInboxRow: View {
             Label {
                 Text(source).lineLimit(1)
             } icon: {
-                if item.isLark { Image(Theme.Brand.lark).resizable().scaledToFit().frame(width: 14, height: 14) }
-                else if item.connector != nil { Image(systemName: Theme.Icon.inbox) }
-                else { Image(systemName: Theme.Icon.mailFilled) }
+                if item.isLark { Image(Theme.Brand.lark).resizable().scaledToFit().frame(width: Theme.Size.markS, height: Theme.Size.markS) }
+                else if item.connector != nil { Theme.Icon.image(Theme.Icon.inbox) }
+                else { Theme.Icon.image(Theme.Icon.mailFilled) }
             }
                 .font(.footnote.weight(.semibold))
                 .foregroundStyle(item.kind == "mention" ? StatusPalette.needsYou.text : Theme.accent)
@@ -1460,7 +1483,7 @@ struct WatchWorkflowChip: View {
     var body: some View {
         let text = "workflow" + (run.progress.map { " \($0.done)/\($0.started)" } ?? "")
         HStack(spacing: Theme.Space.xs) {
-            Image(systemName: Theme.Icon.workflow)
+            Theme.Icon.image(Theme.Icon.workflow)
             // Rolls when either number changes: a new agent (169/185 → 169/186) as well as one coming back.
             Text(text).lineLimit(1)
                 .contentTransition(.numericText(value: Double((run.progress?.done ?? 0) + (run.progress?.started ?? 0))))

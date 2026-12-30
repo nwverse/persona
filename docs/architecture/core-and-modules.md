@@ -268,7 +268,7 @@ What switched off means, by seam (each port follows `Set.On`; a build without th
 | Kernel slots (`settings`, `feature`, `hub_routes`, `mcp_tools`, `background_jobs`, `record_collections`, module schedules) | every module | Not loaded: no setting, route, tool, job, schedule registration or record access, and its `module.<id>` flag is gone from the hello |
 | `server/internal/builtinext` (`RegisterStandard`, `ProvideVoice`) | `volc`, `voice` | The built-in extension is not registered or started; no meeting transcribes with it |
 | `server/internal/builtinext` (`AddProgram`) | `volc`, `voice` | The extension host starts no `personad volc` / `personad voice`, a `hub.json` entry's included (`ProgramOff`: it fails as the unknown subcommand would). The subcommand stays in the binary |
-| `server/internal/builtinext` (`RegisterBuiltinProgramModulePresent`) | `computer-use`, `phone-extra` | The extension manager withdraws the programs the module owns (`ego` and `cua`; `iphone`, whose stored consents can still be withdrawn): their tools and surfaces go, as in a build without the module, where the tag-free ownership finds no provider present |
+| `server/internal/builtinext` (`RegisterBuiltinProgramModulePresent`) | `computer-use`, `phone-extra` | The extension manager withdraws the programs the module owns (`ego` and `cua`; `iphone`, whose stored consents can still be withdrawn): their tools and surfaces go, as in a build without the module, where the tag-free ownership finds no provider present. The module registers its programs' manifests here (`internal/modules/<id>/programs/<program>`), so switched off they stay listed with their settings, and a build without the module lists no such extension and leaves the saved row unread and unchanged |
 | `server/internal/botport` | `lark` | No bot client is made: the bot cannot be bound, registered or started |
 | `server/internal/botport` (`MeetingService.MeetingProvider`, the core's `meetingwire.Provider` seam) | `lark` | No meeting provider: the meetings routes (`/api/v1/meetings/`) answer `meetings_off`, `meetings_join` is gone from the hello, and the kept bookings stay untouched until the module returns |
 | `server/internal/cliport` | `lark` | `lark.cli` is not read (logged at start), the extension host's lark-cli integration is off and the knowledge base's Lark import (`kb.lark_minutes`) logs that and skips its runs |
@@ -659,7 +659,7 @@ extension package without its clients noticing. Only the host decides which: `mo
   ordinary installed package: it can be upgraded, rolled back to the built-in on a build that has it, or uninstalled.
 - **A server that skips the hand-off release** (#45504) may have no installation row for the official package to adopt. Before reading the plugins table, `Registry.Load` consults the frozen manifests in `server/internal/modules/all/retired_builtins.go`. The program table also covers programs held off or missing after a failed registration. None of these run the retirement path. When the program is absent, each entry selects exactly one path.
   - **Import legacy data.** Only an explicit import entry can run its existing bootstrap with a frozen manifest. Weekly review uses the same importer for history, preferences, bookings and call receipts. Cache monitor uses its existing opt-in bootstrap for an explicit module choice. The import and retirement of the old producer share the original transaction. Core builds omit both import entries. Retained settings, a removal receipt, an independent package or nothing to persist roll the transaction back, including the claim and any new prior-manager snapshot. A switch-only migration can reconcile its own saved built-in row on first claim. An existing row never authorizes retiring unimported data. Purging the final retained settings for an otherwise vacant import slot records the existing removal receipt in the purge transaction. A simultaneous reinstall keeps the new installation. There is no disabled replacement shell. The saved installation carries the owner's choice. Disabling the old module alias prevents the old producer from running and leaves an enabled successor eligible for adoption.
-  - **Backfill a missing default-on row.** The four receipt-based entries still use only the `migrations.default_on_builtin.<id>` proof. Mail uses a non-empty `mail_accounts` table. GitHub uses the `github_auth` setting or a `connector_secrets` row for its connector. The store checks existence without reading credentials, validates the references against fixed allowlists and uses literal table names. Proof, switch, module hold, slot ownership (including public ids and aliases), retained settings and removal receipt are checked in the insert transaction. Missing proof or any blocking condition leaves the database unchanged. A restored row is enabled with the frozen permissions. Recording still lacks a supported transactional proof of use and has a separate writer cutover.
+  - **Backfill a missing default-on row.** Briefing, second opinion, web publishing and knowledge history accept their own `migrations.default_on_builtin.<id>` receipt. Full builds also accept the frozen `migrations.builtin_prior_manager` value, so an upgrade from before these receipts gets the same defaults as a staged upgrade. Core builds require the receipt and still honor the saved disable. Bootstrap, backfill and sandbox initialization share the same snapshot query. A new server freezes false before seeding its sandbox. For a missing installation with a receipt, only entries declaring manager history can ignore their own producer's disable, even if the frozen value is false. Without the receipt a disable is an owner choice. Saved installations keep their own switch. Before loading a retired alias, the manager removes producer markers and expands disabled parents. A parent that is off also blocks automatic takeover of an existing enabled child until the parent is back on. Mail uses a non-empty `mail_accounts` table. GitHub uses the `github_auth` setting or a `connector_secrets` row for its connector. The store checks existence without reading credentials, validates the references against fixed allowlists and uses literal table names. Proof, switch, module hold, slot ownership (including public ids and aliases), retained settings and removal receipt are checked in the insert transaction. Missing proof or any blocking condition leaves the database unchanged. A restored row is enabled with the frozen permissions. Recording still lacks a supported transactional proof of use and has a separate writer cutover.
   - **Restart and uninstall.** A failed transaction leaves the source intact for the next start. A saved row follows the ordinary orphan and official adoption rules above. Built-ins, verified successors and independent installs of backfill entries record `migrations.builtin_stop_shell.<id>` on uninstall. An independent install of an import entry records it only when its program is absent and the owner discards data. Retained settings block reimport and automatic adoption while allowing older Full builds to read legacy data on rollback. The receipt prevents automatic restoration and permits an explicit reinstall.
 - **Handing a built-in off** (`server/internal/extmgr/builtin_market_upgrade.go`): the catalog offers the official
   package as the built-in's upgrade only when the built-in registered for it (`Registry.AllowBuiltinHandoff`) and the
@@ -719,8 +719,8 @@ composition-root metadata and `modapi.ExtensionModules()` entry preserve `featur
 - **The seam (Wave C6/C7 retired the legacy host)**: the legacy in-process recording module and recordinghost seam are retired. `server/internal/modules/all/recording.go` registers the standard extension
   under `!persona_without_recording && !persona_core_only` with `AutoHandoff: true` for the official standalone package
   under `extensions/recording/`. Core reaches the running extension through `server/internal/assistant/meetingbook` and
-  `server/internal/recordinghost`, which owns its private bridges, run credentials, admission, activation and writer
-  switch. The extension manager calls `recordinghost` through `RuntimeSeams` at the same moments for every extension and
+  `server/internal/recordinghost`, which owns its private bridges, run credentials, admission and
+  activation. The extension manager calls `recordinghost` through `RuntimeSeams` at the same moments for every extension and
   does not name recording. What a recording package must declare is the `moduleslot.Contract` that
   `managerhost.AttachRecording` gives the manager as data.
 - **Who supplies recording** (#38391): the built-in program, or on a build without it (`persona_without_recording`,
@@ -730,8 +730,11 @@ composition-root metadata and `modapi.ExtensionModules()` entry preserve `featur
   runtime about the package (`SetPackaged`);
   code asks when it needs the answer and never keeps it. The package counts while it is on with its `api/recording`
   contribution (`moduleProviderOn`) and passes `approvedModuleProvider` and the recording contract
-  (`moduleslot.Contract.Complete`), judged from the saved markets so that a start without a network works. The writer
-  selection, the directory check and readiness are the same for both, and there is still one writer. The official
+  (`moduleslot.Contract.Complete`), judged from the saved markets so that a start without a network works. Readiness
+  is the same for both, and there is still one writer: the one run of the program that was activated. What runs is
+  judged by the package in the slot, on a build with the built-in too: one that may not write recordings is not started
+  and gets no credentials (`recordinghost.Withheld`, `mayWrite`). The same is asked right before every start, also after a
+  crash, and that the package is still the one the start was prepared with (`bindStartCheck`). The official
   signature is what lets the package run, not whether it took a built-in over: one installed on a build without the
   built-in keeps its slot and works after a change to the full edition, and once it is uninstalled there the built-in is
   back with the next restart.
@@ -755,11 +758,8 @@ composition-root metadata and `modapi.ExtensionModules()` entry preserve `featur
   `server/extensions/recording` module (its own Go module, 60 production files) imports only the public SDK and the
   standard library — never `server/internal` — and carries `kbport`, `sessionport` and the pure `echo`, `livealgo`,
   `materialalgo`, `minutesalgo` and `recapalgo` rule packages; the module's writers call the same `kbport.Store` through
-  `core.KBDoc()`. From Wave C5e the extension is bundled and enabled by default as the `candidate` writer when
-  `assistant.recording_writer` is absent or empty. An explicit `legacy` selection keeps the recordinghost module as
-  the single writer and supports same-directory rollback; Wave C7 retires that module and its host seam after
-  candidate-mode production paths have zero legacy calls. Until then the Core read routes keep recordings readable
-  with the module off.
+  `core.KBDoc()`. The recording extension is the only writer. A saved `assistant.recording_writer` from an earlier
+  version is neither read nor changed. The Core read routes keep recordings readable with the module off.
 - **Times as configuration**: the module's times (its `timings.go`, pinned by `TestDefaultTimings`) and the
   attending feeder's clock and timer come through `Host.Timings` and `Host.FeedClock` from
   `assistant.Options.RecordingTimings`, `RecordingTimingLists`, `RecordingFeedNow` and `RecordingFeedAfter`: a test and
@@ -866,7 +866,10 @@ and explicitly claimed by the owner (X5-A).
   and Health capabilities are not announced, Health tools are absent, and no Health reminders run
   (`server/internal/assistant/health_module_test.go`). The phone's own health and workout tools are not part of the
   extension: they follow the owner's Health switch alone, which the manager reports to the hub as the `phone_health`
-  capability, claimed or not (`server/internal/hub/taskcaps/phone_tool_policy.go`). Existing data stays untouched in PostgreSQL and remains
+  capability, claimed or not (`server/internal/hub/taskcaps/phone_tool_policy.go`), and the hub advertises `phone_health`
+  to clients as a manager-only feature (`server/internal/assistantwire/manager_features.go`) so phones can show the
+  Apple Health toggle and register `phone_health_*` / `phone_workout*` / `phone_medications` tools without announcing
+  `module.health`. Existing data stays untouched in PostgreSQL and remains
   permanently readable and exportable through the host-owned history routes below; owners can install
   `extensions/health/` and run the X5-A explicit claim migration at any time.
 - **Claiming turns Health on**: a committed claim switches the `health` module on and reports `module.health` and the
@@ -891,32 +894,30 @@ conversations they already have. History collection stays off until configured a
 extension and its host binding share the ID `knowledge-history` (#31852).
 
 - **One installation.** `server/internal/modules/all/knowledge_history.go` registers the program from
-  `server/extensions/knowledge-history` and its trusted driver binding. The standalone command in
-  `server/extensions/knowledge-history/cmd/knowledge-history` runs the same program. The first bootstrap
-  honors the old module choice and records a disabled entry for older managers. Later switches resolve
-  the verified installation. The legacy `knowledge-ui` switch still turns both off. The independent
-  `module.knowledge-ui` flag keeps the Knowledge browser available when just the import is off.
-- **Scheduling.** The manager wakes on the existing timer or an approval. The active program receives
-  anonymous source states, including deferred retries and changes in read mode. It returns source positions
-  for this round. The host rejects duplicate and out-of-range positions and rechecks consent and progress
-  after backup. The process receives no file paths, names, messages, credentials or KB permissions.
-  A verified official package can replace the program in its slot. Work is cancelled when its process ends,
-  including on replacement, disable and uninstall. Restoring a built-in after uninstall requires enabling it.
-- **Archive.** The four owner tools and the selection page use independent controls supplied by
-  `server/internal/knowledgeuihost/historyadapt`. Only scheduled work needs the in-process driver.
-  Listings and imports share a call lock. A fresh selection is required for consent and provider
-  reads even when daily ingestion can continue from cache. The adapter backs up the open archive.
-  The host checks selection, retention, revocation and widening through `server/internal/kb/historyconsent`
-  and revalidates each write in `server/internal/kb/history_assets.go`. Day files, attachments, plans,
-  STOP, cursors, anchor snapshots and journal, pacing and staged media stay in place. No extension
-  storage operation can erase them.
+  `server/extensions/knowledge-history` and the host adapter. The registration preserves the original
+  identity and owner choice for verified marketplace replacement. Its only step response asks for an
+  update. Automatic handoff uses the existing official catalog and permission checks. An owner who
+  disabled the installation keeps that choice. The older `knowledge-ui` switch turns both features off.
+- **Scheduling.** At startup, on the timer or after approval, the manager binds the current process.
+  The original engine in `extensions/knowledge-history` chooses each source, chat, page, window,
+  search, retry and wait. Each private `POST /step` exchanges one answer for one instruction. The host offers approved facts, checks
+  each instruction, reads on behalf of the program and verifies publication against the live grant
+  and process generation. Installed successors require a sandbox, including trusted packages.
+- **Archive.** The four owner tools and selection page use `server/internal/knowledgeuihost/historyadapt`.
+  The first delegation uses the plan and an explicit confirmation. Existing scope and STOP survive.
+  A fresh selection is required for consent and reads. The host serializes listing and import calls,
+  backs up the archive and commits through `server/internal/kb/history_commit.go`. The original day
+  files, plans, source status, cursors, search progress and job identities remain host-owned.
+  A stopped, unavailable or incompatible installation cannot initiate work. Returning to the built-in
+  registration pauses imports until a compatible package arrives. A paired downgrade reads the same
+  progress. See [History import](../assistant/knowledge.md#history-import).
 - **When off or omitted.** `persona_without_knowledge_history`, the older `persona_without_knowledge_ui`
   and `persona_core_only` omit the binding. Without the importer the tools disappear, selection candidates
   return 404 and the ordinary knowledge base keeps working. The host still answers `kb.import_checkpoint`
   for a bound, approved import. `kb.sent_markers` requires the active importer and an approved binding.
   The sent ledger and day annotations remain readable independently through `server/internal/assistant/kbsent`.
   `TestKnowledgeUIFollowsItsModule`, `TestHistoryHandoffPostgres` and
-  `TestScheduledHistoryResumesExistingAssets` exercise these boundaries.
+  `TestHistoryImportUsesHostRulesAndFiles` exercise these boundaries.
 
 ### Lark
 

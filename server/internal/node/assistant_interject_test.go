@@ -30,9 +30,7 @@ func interjectSecond(t *testing.T, version string, on bool, images ...proto.Imag
 	p := n.processes.Session(id)
 	n.mu.Unlock()
 	cliWait(t, "its init", func() bool {
-		p.mu.Lock()
-		defer p.mu.Unlock()
-		return p.claudeVersion == version
+		return nowOf(p).ClaudeVersion == version
 	})
 	if _, err := n.assistantSend(context.Background(), id, "", "claude", "second", images, "", "", modelExecution{Interject: on}); err != nil {
 		t.Fatal(err)
@@ -105,7 +103,7 @@ func TestAssistantSessionsListBackgroundWork(t *testing.T) {
 	n.mu.Lock()
 	n.paths[id] = path
 	n.mu.Unlock()
-	for _, s := range n.assistantSessions() {
+	for _, s := range n.assistantSessionsIn(nil) {
 		if s.SessionID == id {
 			if len(s.Background) != 1 || s.Background[0].ID != "beg3p1s7d" {
 				t.Fatalf("background: %+v", s.Background)

@@ -1081,6 +1081,23 @@ type OutboundItem struct {
 	// The outbound surfaces this hook handles: message and/or document. The authoritative wire enum is OutboundSurface
 	// in outbound.schema.json.
 	Surfaces []string `json:"surfaces"`
+	// Optional binding of this provider's stable annotation codes (the codes it returns in outbound.prepare) to the
+	// neutral card hint categories Core renders. The hint is only attached when a prepare result for a declared surface
+	// returns that code; Core never derives it from the provider response. A code omitted here carries no card
+	// suggestion. The message categories require the message surface and the document category requires the document
+	// surface.
+	AnnotationHints []OutboundAnnotationHint `json:"annotation_hints,omitempty"`
+}
+
+// OutboundAnnotationHint: one provider annotation code bound to a neutral card hint category for one outbound
+// surface. Codes are provider-owned machine identifiers; the category is Core's fixed presentation vocabulary. The
+// hub rejects a hint whose surface mismatch with the declaring item and duplicate codes for the same surface.
+type OutboundAnnotationHint struct {
+	// The annotation code this extension returns in outbound.prepare results.
+	Code string `json:"code"`
+	// Neutral card category: missing_decision_ask and dialect_residual bind to the message surface, referenced_doc_stale
+	// to the document surface.
+	Hint string `json:"hint"`
 }
 
 // MemorySourceItem: the extension's memory, read by the manager one entry at a time (memory.entries;
@@ -7581,6 +7598,9 @@ type ConnectorInboxThing struct {
 	At                    time.Time `json:"at,omitzero"`
 	// Marks the newest move: a different last adds to the open item.
 	Last string `json:"last,omitempty"`
+	// True only when last is a strictly increasing decimal position within this thread, including values from previous
+	// connector versions. Omit for unordered or mixed cursors.
+	LastIsPosition bool `json:"last_is_position,omitempty"`
 	// The previous connector program's cursor for this activity. An open item still holding it can take last without
 	// counting a move.
 	LegacyLast string `json:"legacy_last,omitempty"`
@@ -8875,6 +8895,8 @@ type ChannelSendParams struct {
 	Kind         string `json:"kind"`
 	// The owner's message it answers (ChannelMessage.id).
 	ReplyTo string `json:"reply_to,omitempty"`
+	// Experimental. This answer reports progress while the conversation still supervises open work.
+	WorkPending bool `json:"work_pending,omitempty"`
 	// Pictures to send after text, in order, to a channel with capabilities.images_out only: JPEG or PNG of at most 3 MB
 	// each. text may then be empty. They belong to this ref: sent once with it, like the text.
 	Images []ChannelBlob `json:"images,omitempty"`
@@ -8895,6 +8917,9 @@ type ChannelAsk struct {
 // ChannelSendResult: channel.send's answer: the chat app's id of what was sent, for channel.edit.
 type ChannelSendResult struct {
 	MessageID string `json:"message_id,omitempty"`
+	// Experimental. Return this opaque, account-scoped receipt for a pending answer to opt into a receipt-only
+	// channel.edit. Reuse it for retries and split pieces of the same reply.
+	WorkReceipt string `json:"work_receipt,omitempty"`
 }
 
 // ChannelPressStatus: what became of a press. answered: it counted. processing: it was taken and its result is not
@@ -8960,13 +8985,15 @@ type ChannelTypingParams struct {
 	On           bool   `json:"on"`
 }
 
-// ChannelEditParams: channel.edit (capabilities.progress, or capabilities.asks buttons): replace the text of a
-// message sent before. On a message sent with ask it also removes the buttons: the question is over and text says how
-// it ended.
+// ChannelEditParams: channel.edit replaces the text of a previous message (progress or asks buttons) and removes any
+// question buttons. A program that issued a work receipt also accepts a receipt-only edit to finish the original
+// indicator without changing message content.
 type ChannelEditParams struct {
 	Contribution string `json:"contribution"`
-	MessageID    string `json:"message_id"`
-	Text         string `json:"text"`
+	MessageID    string `json:"message_id,omitempty"`
+	Text         string `json:"text,omitempty"`
+	// Only the opaque receipt issued by this channel. Retrying the same receipt has no further effect.
+	WorkReceipt string `json:"work_receipt,omitempty"`
 }
 
 // KBImportCheckpointParams: the host selects the provider, source, account and chat for this import.
@@ -13716,7 +13743,9 @@ type MemoryEntry struct {
 	Who *MemoryWho `json:"who,omitempty"`
 	// Optional validity window (start and end, a date or an event that closes the window), with the same three-way mode.
 	// Left out: no time condition and current behavior unchanged. A malformed block, a bad date or an unknown enum is
-	// ignored as the when dimension alone; the entry, where and who are kept.
+	// ignored as the when dimension alone; the entry, where and who are kept. An explicit todo_closed end that fails
+	// validation, including a block whose other fields have a JSON type error, keeps an unresolvable close constraint
+	// with any invalid ref cleared so the entry hides when applicability filtering is on.
 	When *MemoryWhen `json:"when,omitempty"`
 }
 
@@ -13822,8 +13851,9 @@ type MemoryWho struct {
 
 // MemoryWhenEnd: the end of a validity window. Give date at day (YYYY-MM-DD), month (YYYY-MM) or year (YYYY)
 // precision, or event with todo_closed when the window ends when a to-do closes (ref is the optional stable to-do id,
-// label its short title); the extension settles the calendar date once the event arrives. date and event are
-// alternatives; an end block with neither is malformed.
+// label its short title; with applicability filtering on, an omitted, unresolved, unknown or closed referenced to-do
+// hides the entry); the extension settles the calendar date once the event arrives. date and event are alternatives;
+// an end block with neither is malformed.
 type MemoryWhenEnd struct {
 	Date  string `json:"date,omitempty"`
 	Event string `json:"event,omitempty"`
@@ -13838,7 +13868,8 @@ type MemoryWhenEnd struct {
 // statement such as 'from now on' is a time stance, not a place scope); unstated means the entry says nothing about
 // time and it never retires by age. start and end.date use YYYY, YYYY-MM or YYYY-MM-DD. With the opt-in applicability
 // assembly switch on, the hub drops an entry whose start is in the future, whose end date has elapsed or whose
-// referenced to-do is closed; an unresolved to-do ref stays open. Off or absent, the block never filters.
+// referenced to-do is not confirmed open; ref may be omitted, but an omitted, unresolved, unknown or closed reference
+// hides the entry. Off or absent, the block never filters.
 type MemoryWhen struct {
 	Mode string `json:"mode"`
 	// The window's start at day, month or year precision; left out when the entry has no stated start.
@@ -17384,6 +17415,7 @@ var newDef = map[string]func() any{
 	"CloudCustomAction":                   func() any { return new(CloudCustomAction) },
 	"TerminalSessionItem":                 func() any { return new(TerminalSessionItem) },
 	"OutboundItem":                        func() any { return new(OutboundItem) },
+	"OutboundAnnotationHint":              func() any { return new(OutboundAnnotationHint) },
 	"MemorySourceItem":                    func() any { return new(MemorySourceItem) },
 	"RepositoryLinkLabel":                 func() any { return new(RepositoryLinkLabel) },
 	"RoutineFactsItem":                    func() any { return new(RoutineFactsItem) },

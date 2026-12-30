@@ -2,6 +2,7 @@ import Foundation
 import Testing
 @testable import Persona
 import PersonaWire
+import PersonaExtensionWire
 
 /// The chat's lines (`ChatLines`) from items, without the chat: one exchange per message, open work lines unfolded,
 /// several messages of a finished turn merged, BeautifulUI's runs of tool calls.
@@ -57,6 +58,18 @@ struct ChatLinesTests {
         let message = ChatLines(openWork: []).build(blocks([item(1, .text, role: "user", text: "示例消息")]), live: nil)
         #expect(ChatLines.placeholder(lines: message, hasTranscript: true, hasPending: false,
                                       hasLiveText: false, loadedOnce: loaded) == .none)
+    }
+
+    @Test(arguments: [false, true]) func historyNotFoundPlaceholderShowsHintOnlyWhenEmpty(loaded: Bool) {
+        #expect(ChatLines.placeholder(lines: [], hasTranscript: false, hasPending: false,
+                                      hasLiveText: false, loadedOnce: loaded, historyNotFound: true) == .historyNotFound)
+        for (transcript, pending, live) in [(true, false, false), (false, true, false), (false, false, true)] {
+            #expect(ChatLines.placeholder(lines: [], hasTranscript: transcript, hasPending: pending,
+                                          hasLiveText: live, loadedOnce: loaded, historyNotFound: true) == .none)
+        }
+        let message = ChatLines(openWork: []).build(blocks([item(1, .text, role: "user", text: "示例消息")]), live: nil)
+        #expect(ChatLines.placeholder(lines: message, hasTranscript: false, hasPending: false,
+                                      hasLiveText: false, loadedOnce: loaded, historyNotFound: true) == .none)
     }
 
     @Test func aMessageItsWorkAndItsAnswer() {

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
+	"github.com/nwverse/persona/server/internal/assistant/settings/standing"
 	"net/http"
 	"slices"
 	"strings"
@@ -108,7 +109,7 @@ func (s *Service) fleetHandler(next http.Handler) http.Handler {
 				apierr.WriteCode(w, http.StatusConflict, proto.AnswerUnconfirmed, err)
 			case errors.Is(err, errInvalidCodexQuestionAnswer):
 				apierr.Write(w, http.StatusBadRequest, err)
-			case errors.Is(err, errOutboundSettingsChanged):
+			case errors.Is(err, standing.ErrSettingsChanged):
 				apierr.WriteCode(w, http.StatusConflict, "outbound_settings_changed", err)
 			case errors.Is(err, outboundvoice.ErrApprovedTextMismatch):
 				apierr.WriteCode(w, http.StatusConflict, "approved_text_mismatch", err)
@@ -251,11 +252,11 @@ func (s *Service) writeEnded(ctx context.Context, w http.ResponseWriter, id stri
 // The rows share their slices and pointers with the devices' list, as every decorated row does: read, never written
 // in place (proto.Session). false when the fleet is not this process's (the hub answers then).
 func (s *Service) localSessions(machine string) (list []proto.Session, muted map[string]bool, ok bool, err error) {
-	list, muted, _, ok, err = s.localSessionsComplete(machine)
+	list, muted, _, ok, err = s.localSessionsComplete(context.Background(), machine)
 	return list, muted, ok, err
 }
 
-func (s *Service) localSessionsComplete(machine string) (list []proto.Session, muted map[string]bool, complete, ok bool, err error) {
+func (s *Service) localSessionsComplete(ctx context.Context, machine string) (list []proto.Session, muted map[string]bool, complete, ok bool, err error) {
 	if !s.fleetOn() || machine == DeviceAll {
 		return nil, nil, false, false, nil
 	}
@@ -267,7 +268,9 @@ func (s *Service) localSessionsComplete(machine string) (list []proto.Session, m
 	raw, known, complete := s.decoratedUnarchivedSnapshot(m.ID, false)
 	if known {
 		var aerr error
-		if list, _, aerr = s.archiveInventory(context.Background(), m.ID, raw, mark); aerr != nil {
+		if list, _, aerr = s.archiveInventory(ctx, m.ID, raw, mark); aerr != nil && ctx.Err() != nil {
+			return nil, nil, false, true, ctx.Err()
+		} else if aerr != nil {
 			s.logf("load agent archives: %v", aerr)
 		}
 		list = s.filterHubDeletedInPlace(m.ID, list)
@@ -318,7 +321,7 @@ func (s *Service) localFleetDeviceCall(ctx context.Context, p DeviceCall) (json.
 		err := s.follow(ctx, m.ID, a.SessionID, p.Method == DeviceSessionFollow)
 		return json.RawMessage(`{}`), true, err
 	case p.Method == DeviceSessionsList:
-		list, muted, complete, _, err := s.localSessionsComplete(p.Device)
+		list, muted, complete, _, err := s.localSessionsComplete(ctx, p.Device)
 		if err != nil {
 			return nil, true, err
 		}

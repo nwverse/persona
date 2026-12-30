@@ -1,9 +1,7 @@
 package hub
 
 import (
-	"crypto/subtle"
 	"encoding/json"
-	"errors"
 	"net/http"
 
 	"github.com/coder/websocket"
@@ -48,46 +46,28 @@ func (h *Hub) readOnlySessionsAllowed() bool {
 
 func (h *Hub) setAllowReadOnlySessions(allow bool) {
 	h.readOnlyMu.Lock()
-	defer h.readOnlyMu.Unlock()
 	if h.cfg != nil {
 		h.cfg.Security.AllowReadOnlySessions = allow
+	}
+	h.readOnlyMu.Unlock()
+	if !allow {
+		h.devtok.probes.Revoke()
 	}
 }
 
 // readOnlyPrincipalAllowed reports whether a roleReadOnly credential of the given kind may currently
 // access read-only routes and WebSockets. Admin-issued read-only verification sessions require
-// security.allow_readonly_sessions; ephemeral DM view links (tokenKindViewLink) are always permitted
+// security.allow_readonly_sessions; ephemeral DM view links (httpauth.ViewLinkKind) are always permitted
 // until their expiry.
 func (h *Hub) readOnlyPrincipalAllowed(kind string) bool {
-	return kind == tokenKindViewLink || h.readOnlySessionsAllowed()
+	return kind == httpauth.ViewLinkKind || h.readOnlySessionsAllowed()
 }
 
 // tryAdminReadOnlyAuth authenticates a signed-in admin session on /api/v1/auth/readonly-sessions*
 // when no bearer token is provided. Out-of-scope callers or missing cookies return handled=false
 // so Hub.auth falls through to its standard 401 path.
 func (h *Hub) tryAdminReadOnlyAuth(w http.ResponseWriter, r *http.Request) (*http.Request, bool, bool) {
-	if !h.adminInScope(r) {
-		return r, false, false
-	}
-	s, err := h.currentAdminSession(r)
-	if err != nil {
-		writeErr(w, http.StatusServiceUnavailable, err)
-		return r, true, false
-	}
-	if s == nil {
-		return r, false, false
-	}
-	if r.Method != http.MethodGet && r.Method != http.MethodHead {
-		if code, err := adminWriteCheck(r); err != nil {
-			writeErrCode(w, http.StatusForbidden, code, err)
-			return r, true, false
-		}
-		if subtle.ConstantTimeCompare([]byte(r.Header.Get("X-Persona-CSRF")), []byte(s.CSRF)) != 1 {
-			writeErrCode(w, http.StatusForbidden, "csrf", errors.New("missing or stale X-Persona-CSRF"))
-			return r, true, false
-		}
-	}
-	return httpauth.WithReadOnlyAdminAuth(r), true, true
+	return h.adminCore().TryReadOnlyAuth(w, r)
 }
 
 // readOnlySessionRoutes registers the management surface through hub/httpauth, which owns the pure admission rules
@@ -104,6 +84,7 @@ func (h *Hub) readOnlySessionDeps() httpauth.ReadOnlyDeps {
 			return p.Role == roleFull && p.ID == "" && p.PairHash == "" && h.sourceOf(r) == sourceLoopback
 		},
 		SessionsAllowed:   h.readOnlySessionsAllowed,
+		Probes:            &h.devtok.probes,
 		Store:             func() httpauth.TokenStore { return h.store },
 		Mu:                &h.readonlyMu,
 		RandomHex:         randomHex,
@@ -118,14 +99,7 @@ func (h *Hub) readOnlySessionDeps() httpauth.ReadOnlyDeps {
 // disconnectReadOnlyClients evicts cached read-only tokens, closes all live read-only WebSockets
 // with close code 4001, and drops their relayed calls.
 func (h *Hub) disconnectReadOnlyClients() {
-	t := &h.devtok
-	t.mu.Lock()
-	for hash, entry := range t.cache {
-		if entry.p != nil && entry.p.Role == roleReadOnly && entry.p.Kind != tokenKindViewLink {
-			delete(t.cache, hash)
-		}
-	}
-	t.mu.Unlock()
+	h.devtok.devices.ForgetReadOnly()
 
 	h.mu.Lock()
 	seen := map[*client]struct{}{}
@@ -133,7 +107,7 @@ func (h *Hub) disconnectReadOnlyClients() {
 	var ids []string
 	seenID := map[string]struct{}{}
 	collect := func(c *client) {
-		if c.role != roleReadOnly || c.kind == tokenKindViewLink {
+		if c.role != roleReadOnly || c.kind == httpauth.ViewLinkKind {
 			return
 		}
 		if _, dup := seen[c]; !dup {

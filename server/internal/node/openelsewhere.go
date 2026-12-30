@@ -58,16 +58,6 @@ func (n *Node) claudeOpenElsewhereExcept(id string, excludePids ...int) (pid int
 	return 0, "", false
 }
 
-// warmAssistantOwnedPids returns the process identities the warm compaction path owns and may stop: the launched
-// process group leader behind p.cmd. Records written by wrapper children are matched to this leader by process
-// group in claudeSessionPidOwned. Bare test procs with no command yield none.
-func warmAssistantOwnedPids(p *assistantProc) []int {
-	if p != nil && p.cmd != nil && p.cmd.Process != nil {
-		return []int{p.cmd.Process.Pid}
-	}
-	return nil
-}
-
 // claudeProc is a running claude's sessions/<pid>.json: the session it has open and how it runs it.
 type claudeProc struct {
 	pid        int
@@ -141,14 +131,14 @@ func (n *Node) liveClaudesInDirsChecked(configDirs []string) ([]claudeProc, bool
 }
 
 // liveClaudesIn returns liveClaudes() at most once per list pass when pass is non-nil.
-func (n *Node) liveClaudesIn(pass *codexListPass) []claudeProc {
+func (n *Node) liveClaudesIn(pass *claudeRound) []claudeProc {
 	procs, _ := n.liveClaudesCheckedIn(pass)
 	return procs
 }
 
 // liveClaudesCheckedIn returns liveClaudesIn together with whether the process scan completed
 // without directory or session-file errors.
-func (n *Node) liveClaudesCheckedIn(pass *codexListPass) ([]claudeProc, bool) {
+func (n *Node) liveClaudesCheckedIn(pass *claudeRound) ([]claudeProc, bool) {
 	if pass == nil {
 		return n.liveClaudesInDirsChecked(n.existingClaudeDirs())
 	}
@@ -160,7 +150,7 @@ func (n *Node) liveClaudesCheckedIn(pass *codexListPass) ([]claudeProc, bool) {
 }
 
 // liveClaudeByIDIn looks up session id in the pass's cached liveClaudes() scan, indexing by session id on first lookup.
-func (n *Node) liveClaudeByIDIn(id string, pass *codexListPass) (claudeProc, bool) {
+func (n *Node) liveClaudeByIDIn(id string, pass *claudeRound) (claudeProc, bool) {
 	if pass == nil {
 		for _, c := range n.liveClaudes() {
 			if c.SessionID == id {

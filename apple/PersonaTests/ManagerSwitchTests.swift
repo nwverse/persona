@@ -182,6 +182,22 @@ struct ManagerSwitchTests {
         #expect(model.assistantByGroup[group]?.launcher == "claude", "Health and the channels have the new default's settings")
     }
 
+    /// The extensions' prompts, themes and list are kept per hub with no manager named, which follows the default: the
+    /// default moving drops those copies (#41159 review).
+    @Test func theDefaultMovingDropsTheExtensionCopies() async throws {
+        let hub = FakeHub()
+        hub.on("GET", "/api/v1/assistant", json: #"{"machine_id":"h","launcher":"claude","cwd":"/h","conversations":[]}"#)
+        let model = try model(hub, roster: try Self.roster())
+        hub.on("GET", "/api/v1/managers", json: #"""
+        {"default":"m-2","managers":[{"id":"assistant","name":"助手","online":true,"builtin":true},
+          {"id":"m-1","name":"工作","online":true},{"id":"m-2","name":"家里","online":true,"default":true}]}
+        """#)
+        let before = ExtensionDeclarations.revision
+        await model.refreshManagerRoster("")
+        #expect(model.managerRosters[""]?.defaultID == "m-2")
+        #expect(ExtensionDeclarations.revision > before)
+    }
+
     @Test func aSettingsReadForAPageLeftDoesntSayTheyCouldntLoad() async throws {
         let saved = UserDefaults.standard.object(forKey: "assistant.current")
         defer { UserDefaults.standard.set(saved, forKey: "assistant.current") }
@@ -538,7 +554,7 @@ struct ManagerSwitchTests {
 
     /// A cold start with a snapshot is on the assistant picked before, with the settings it held of it, before the hub
     /// answers.
-    @Test func aColdStartFromTheSnapshotIsOnThePickedAssistant() throws {
+    @Test func aColdStartFromTheSnapshotIsOnThePickedAssistant() async throws {
         let folder = FileManager.default.temporaryDirectory.appending(path: "manager-switch-" + UUID().uuidString)
         let roster = try Self.roster()
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -549,6 +565,7 @@ struct ManagerSwitchTests {
         AssistantPickStore.save(["": "m-1"], folder: folder)
         let model = try model(FakeHub(), roster: nil, folder: folder)
         model.restoreSaved()
+        await model.waitForSnapshotRestore()
         #expect(model.currentAssistant?.name == "工作" && model.assistantManagerID == "m-1" && model.api?.shownManager == "m-1")
         #expect(model.assistantConfig?.launcher == "codex", "its settings as the snapshot kept them")
         #expect(model.assistantByGroup[""]?.launcher == "claude", "and the default's, for Health and the channels")

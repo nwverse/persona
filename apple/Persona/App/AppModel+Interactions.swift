@@ -174,47 +174,52 @@ extension AppModel {
         let sourceObservedAt = askedAt ?? .now
         let currentMap = interactionStore.interactions
         var all = currentMap.filter { $0.value.group != group }
-        for ix in list where !interactionStore.endedInteraction(ix) {
-            if let current = all[ix.uid] ?? currentMap[ix.uid] {
-                if interactionStore.laterOccurrence(interactionStore.occurrence(ix), than: interactionStore.occurrence(current)) {
-                    interactionStore.answerDeliveryChangedAt[ix.uid] = ix.answerDelivery == nil ? nil : .now
+        interactionStore.withDeferredLivePendingRefresh {
+            for ix in list where !interactionStore.endedInteraction(ix) {
+                if let current = all[ix.uid] ?? currentMap[ix.uid] {
+                    if interactionStore.laterOccurrence(interactionStore.occurrence(ix), than: interactionStore.occurrence(current)) {
+                        interactionStore.answerDeliveryChangedAt[ix.uid] = ix.answerDelivery == nil ? nil : .now
+                        interactionStore.interactionSourceObservedAt[ix.uid] = sourceObservedAt
+                        all[ix.uid] = ix
+                    } else {
+                        var updated = current
+                        if interactionStore.sameOccurrence(interactionStore.occurrence(ix), interactionStore.occurrence(current)) {
+                            if (askedAt ?? .distantFuture) >= (interactionStore.answerDeliveryChangedAt[ix.uid] ?? .distantPast) {
+                                updated.answerDelivery = ix.answerDelivery
+                                updated.answerQueuedAt = ix.answerQueuedAt
+                                updated.answerWaitReason = ix.answerWaitReason
+                                updated.canInterruptAnswer = ix.canInterruptAnswer
+                                updated.canQueueAnswer = ix.canQueueAnswer
+                                interactionStore.noteAnswerDelivery(updated, replacing: current)
+                            }
+                            if sourceObservedAt >= (interactionStore.interactionSourceObservedAt[ix.uid] ?? .distantPast) {
+                                updated.terminalOnly = ix.terminalOnly
+                                updated.answerIn = ix.answerIn
+                                updated.questionSourceUnavailable = ix.questionSourceUnavailable
+                                updated.requiresReview = ix.requiresReview
+                                if let card = ix.card { updated.card = card }
+                                interactionStore.interactionSourceObservedAt[ix.uid] = sourceObservedAt
+                            }
+                        }
+                        all[ix.uid] = updated
+                    }
+                } else {
+                    if ix.answerDelivery != nil { interactionStore.answerDeliveryChangedAt[ix.uid] = .now }
                     interactionStore.interactionSourceObservedAt[ix.uid] = sourceObservedAt
                     all[ix.uid] = ix
-                } else {
-                    var updated = current
-                    if interactionStore.sameOccurrence(interactionStore.occurrence(ix), interactionStore.occurrence(current)) {
-                        if (askedAt ?? .distantFuture) >= (interactionStore.answerDeliveryChangedAt[ix.uid] ?? .distantPast) {
-                            updated.answerDelivery = ix.answerDelivery
-                            updated.canQueueAnswer = ix.canQueueAnswer
-                            interactionStore.noteAnswerDelivery(updated, replacing: current)
-                        }
-                        if sourceObservedAt >= (interactionStore.interactionSourceObservedAt[ix.uid] ?? .distantPast) {
-                            updated.terminalOnly = ix.terminalOnly
-                            updated.answerIn = ix.answerIn
-                            updated.questionSourceUnavailable = ix.questionSourceUnavailable
-                            updated.requiresReview = ix.requiresReview
-                            if let card = ix.card { updated.card = card }
-                            interactionStore.interactionSourceObservedAt[ix.uid] = sourceObservedAt
-                        }
-                    }
-                    all[ix.uid] = updated
                 }
-            } else {
-                if ix.answerDelivery != nil { interactionStore.answerDeliveryChangedAt[ix.uid] = .now }
-                interactionStore.interactionSourceObservedAt[ix.uid] = sourceObservedAt
-                all[ix.uid] = ix
             }
+            let changed = all.count != currentMap.count || all.contains { entry in
+                guard let previous = currentMap[entry.key] else { return true }
+                return previous != entry.value
+                    || !interactionStore.sameOccurrence(interactionStore.occurrence(previous), interactionStore.occurrence(entry.value))
+            }
+            if changed { interactionStore.interactions = all }
         }
         let new = all.values.filter { ix in
             guard let previous = currentMap[ix.uid] else { return true }
             return interactionStore.laterOccurrence(interactionStore.occurrence(ix), than: interactionStore.occurrence(previous))
         }
-        let changed = all.count != currentMap.count || all.contains { entry in
-            guard let previous = currentMap[entry.key] else { return true }
-            return previous != entry.value
-                || !interactionStore.sameOccurrence(interactionStore.occurrence(previous), interactionStore.occurrence(entry.value))
-        }
-        if changed { interactionStore.interactions = all }
         for ix in new { noteScreenCard(ix, live: false) }
         if let askedAt {
             interactionStore.interactionsListedAt[group] = askedAt
@@ -235,8 +240,10 @@ extension AppModel {
         } else {
             interactionStore.answerDeliveryChangedAt[ix.uid] = ix.answerDelivery == nil ? nil : .now
         }
-        interactionStore.interactionSourceObservedAt[ix.uid] = .now
-        interactionStore.interactions[ix.uid] = ix
+        interactionStore.withDeferredLivePendingRefresh {
+            interactionStore.interactionSourceObservedAt[ix.uid] = .now
+            interactionStore.interactions[ix.uid] = ix
+        }
         noteScreenCard(ix, live: true)
         if announces { Haptics.attention() }
         summariesChanged()
@@ -245,7 +252,7 @@ extension AppModel {
     func receiveInteractionResolved(_ id: String, assistant: AssistantAnswer?, group: String) {
         if withdrawTodoAsk(id, group: group) { return }
         let uid = group.isEmpty ? id : group + "|" + id
-        interactionStore.endedInteractionIDs.insert(uid)
+        interactionStore.markEndedInteractionID(uid)
         interactionStore.answering.hubEnded(uid)
         if interactionStore.answerAttempts.progress(uid) != .sending { interactionStore.answerAttempts.finishEvent(uid) }
         if let assistant, let ix = interactionStore.interactions[uid] { interactionStore.keepDelegated(ix, assistant) }
@@ -322,6 +329,14 @@ extension AppModel {
         return nil
     }
 
+    /// Whether an explicit `interrupt_and_deliver` request for this card is currently in flight.
+    func isInterruptingAnswer(_ uid: String) -> Bool { interactionStore.answerAttempts.isInterrupting(uid) }
+
+    /// Ask the hub's delivery worker to interrupt the current turn and deliver this card's queued answer now (#19397).
+    func interruptQueuedAnswer(_ ix: Interaction) async {
+        await resolve(ix, .interruptAndDeliver)
+    }
+
     /// Sends a failed question's answer again, with the op id it had.
     func retryAnswer(_ ix: Interaction) async {
         guard let r = interactionStore.answerAttempts.retryable(ix.uid) else { return }
@@ -330,7 +345,8 @@ extension AppModel {
 
     func resolve(_ ix: Interaction, _ r: Resolution, handoffCard: Bool = false) async {
         let current = interactionStore.interactions[ix.uid] ?? ix
-        guard current.answerableHere, !current.answerLocked,
+        let interruptQueued = r.isInterruptAndDeliver
+        guard current.answerableHere, current.allowsResolutionWhileLocked(r),
               canAnswer(current) || (current.codexSourceBlock == nil && current.isLocalResolution(r)),
               let api = api(ix.group) else { return }
         if let phrase = r.ownerApprovalPhrase {
@@ -348,7 +364,7 @@ extension AppModel {
         }
         guard connection.networkUp else { notDone(); return }
         guard !interactionStore.hasLaterOccurrence(ix) else { return }
-        let keepsCard = ix.kind == .question || r.ownerApprovalPhrase != nil || ix.usesOutboundPermissionForm
+        let keepsCard = ix.kind == .question || r.ownerApprovalPhrase != nil || ix.usesOutboundPermissionForm || interruptQueued
         let attemptOccurrence = ix.createdAtWire
         let startedAt = Date.now
         guard let op = interactionStore.answerAttempts.begin(ix.uid, r, occurrence: attemptOccurrence) else { return }
@@ -376,6 +392,18 @@ extension AppModel {
             }
             return true
         }
+        func noteInterruptReceipt() -> Bool {
+            guard interactionStore.answerAttempts.finish(ix.uid, op: op),
+                  let current = interactionStore.interactions[ix.uid],
+                  interactionStore.sameOccurrence(interactionStore.occurrence(ix), interactionStore.occurrence(current)) else { return false }
+            if (interactionStore.answerDeliveryChangedAt[ix.uid] ?? .distantPast) <= startedAt, current.canInterruptQueuedAnswer {
+                var updated = current
+                updated.canInterruptAnswer = false
+                interactionStore.noteAnswerDelivery(updated, replacing: current)
+                interactionStore.interactions[ix.uid] = updated
+            }
+            return true
+        }
         do {
             if let phrase = r.ownerApprovalPhrase {
                 _ = try await OpRetry.untilDelivered { () async throws -> Bool in
@@ -389,7 +417,7 @@ extension AppModel {
             let res = try await OpRetry.untilDelivered {
                 try await api.resolve(ix.id, r, opID: op, occurrence: attemptOccurrence,
                                       handoffCard: (handoff || env) && handoffCard, secretRunEnv: env && handoffCard,
-                                      canQueue: ix.canQueueAnswer == true)
+                                      canQueue: current.canQueueAnswer == true)
             }
             guard interactionStore.answerAttempts.owns(ix.uid, op: op) else { return }
             guard !interactionStore.hasLaterOccurrence(ix) else {
@@ -397,7 +425,7 @@ extension AppModel {
                 return
             }
             if res.status == AnswerDelivery.queued.rawValue {
-                _ = awaitingDelivery(.queued)
+                _ = interruptQueued ? noteInterruptReceipt() : awaitingDelivery(.queued)
                 return
             }
             if res.already == true, let existing = res.resolution, existing.answeredBy == AssistantAnswer.assistant, ix.kind == .question {
@@ -435,7 +463,12 @@ extension AppModel {
             toast = Toast(reason, style: .error)
         } catch {
             guard interactionStore.answerAttempts.owns(ix.uid, op: op) else { return }
-            if interactionStore.hasLaterOccurrence(ix) || interactionStore.interactions[ix.uid]?.answerDeliveryState?.blocksAnswer == true {
+            if interruptQueued {
+                interactionStore.answerAttempts.finish(ix.uid, op: op)
+                if !interactionStore.hasLaterOccurrence(ix) {
+                    show(error)
+                }
+            } else if interactionStore.hasLaterOccurrence(ix) || interactionStore.interactions[ix.uid]?.answerDeliveryState?.blocksAnswer == true {
                 interactionStore.answerAttempts.finish(ix.uid, op: op)
             } else if keepsCard, interactionStore.answering.putsBack(ix.uid, occurrence: attemptOccurrence),
                       interactionStore.interactions[ix.uid] != nil, !error.isOffline, !error.isQuiet {
@@ -461,7 +494,11 @@ extension AppModel {
     // MARK: Questions the assistant answered (#544)
 
     func delegated(for key: SessionKey) -> [DelegatedAnswer] {
-        interactionStore.delegated(for: key)
+        interactionStore.delegated(
+            for: key,
+            protected: protectedSessionKeys,
+            isLive: { self.sessionRegistry.index[$0] != nil }
+        )
     }
 
     func dropDelegated(_ uid: String) {

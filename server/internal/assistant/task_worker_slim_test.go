@@ -10,6 +10,9 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
+	"github.com/nwverse/persona/server/internal/assistant/settings/permissions"
+	"github.com/nwverse/persona/server/internal/assistant/settings/promptprofile"
+	"github.com/nwverse/persona/server/internal/assistant/settings/savedtest"
 	"github.com/nwverse/persona/server/internal/assistant/supervisionrole"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -36,7 +39,7 @@ func TestPromptWorkerSlim(t *testing.T) {
 					s, f, _ := taskHandoffTestFixture(t, "codex")
 					f.hello.Locale = locale.id
 					if slim != nil {
-						setSettings(t, s, func(v *Settings) { v.PromptWorkerSlim = slim })
+						setSettings(t, s, func(v *Settings) { v.Prompt = savedtest.Prompt(map[string]*bool{promptprofile.WorkerSlimKey: slim}) })
 					}
 					task := PlanTask{Title: "Inspect", Machine: "box", Cwd: "/code/app", Role: "worker", UserRequested: true,
 						Readonly: mode.readonly, Prompt: "Investigate the example.\n\n1. " + repeated,
@@ -179,7 +182,7 @@ func TestPromptWorkerSlimSettings(t *testing.T) {
 				}
 				check(allow)
 			}
-			if reloaded := newServiceOn(t, f, store); !reloaded.promptWorkerSlimOn(ctx) {
+			if reloaded := newServiceOn(t, f, store); !reloaded.settings(ctx).Prompt.WorkerSlim(false) {
 				t.Fatal("approved setting was not persisted")
 			}
 			response, view := permissionSettingsRequest(t, s, http.MethodPut, "/api/v1/assistant", s.managerIdentity(), "full", `{"prompt_worker_slim":false}`)
@@ -198,7 +201,7 @@ func TestPromptWorkerSlimAgentStart(t *testing.T) {
 				t.Helper()
 				s, f, _ := taskHandoffTestFixture(t, "codex")
 				f.hello.Locale = "en"
-				setSettings(t, s, func(v *Settings) { v.PromptWorkerSlim = &on })
+				setSettings(t, s, func(v *Settings) { v.Prompt.Turn(promptprofile.WorkerSlimKey, on) })
 				args, _ := json.Marshal(map[string]string{
 					"machine": "box", "cwd": "/code/app", "prompt": "Inspect the example.", "capability": mode,
 				})
@@ -228,7 +231,7 @@ func TestPromptWorkerSlimAgentStart(t *testing.T) {
 func slimOutputs(t *testing.T, policy string, runtime, dedup, worker *bool) [4]string {
 	t.Helper()
 	set := func(v *Settings) {
-		v.OrchestrationPolicy, v.PromptRuntimeSlim, v.PromptContextDedup, v.PromptWorkerSlim = policy, runtime, dedup, worker
+		v.Permissions, v.Prompt = savedtest.With(v.Permissions, "orchestration_policy", policy), savedtest.Prompt(map[string]*bool{promptprofile.RuntimeSlimKey: runtime, promptprofile.ContextDedupKey: dedup, promptprofile.WorkerSlimKey: worker})
 	}
 	f := claudeMDHub(Device{ID: "server", Name: "Server", Kind: "local"})
 	s := newTestService(t, f)
@@ -259,7 +262,7 @@ func slimOutputs(t *testing.T, policy string, runtime, dedup, worker *bool) [4]s
 func TestPromptSlimTierByteParityAndOr(t *testing.T) {
 	off, on := new(false), new(true)
 	pristine, defaultOn := slimOutputs(t, "", off, off, off), slimOutputs(t, "", on, on, off)
-	for _, policy := range []string{orchestrationGuided, " MODEL_LED "} {
+	for _, policy := range []string{permissions.OrchestrationGuided, " MODEL_LED "} {
 		if slimOutputs(t, policy, off, off, off) != pristine || slimOutputs(t, policy, nil, nil, nil) != defaultOn {
 			t.Errorf("%q with switches false or unset differs from expected baseline", policy)
 		}
@@ -279,13 +282,13 @@ func TestPromptSlimTierByteParityAndOr(t *testing.T) {
 		{"dedup", off, on, off, [4]bool{false, true, false, true}},
 		{"worker", off, off, on, [4]bool{false, false, true, false}},
 	} {
-		if got := changed(slimOutputs(t, orchestrationGuided, tc.runtime, tc.dedup, tc.slim)); got != tc.want {
+		if got := changed(slimOutputs(t, permissions.OrchestrationGuided, tc.runtime, tc.dedup, tc.slim)); got != tc.want {
 			t.Errorf("%s stored true under guided changed %v, want %v", tc.name, got, tc.want)
 		}
 	}
-	all := slimOutputs(t, orchestrationGuided, on, on, on)
+	all := slimOutputs(t, permissions.OrchestrationGuided, on, on, on)
 	for _, saved := range []*bool{nil, off} {
-		if got := slimOutputs(t, orchestrationAutonomous, saved, saved, saved); got[1] != all[1] || got[3] != all[3] ||
+		if got := slimOutputs(t, permissions.OrchestrationAutonomous, saved, saved, saved); got[1] != all[1] || got[3] != all[3] ||
 			got[0] == pristine[0] || len(got[2])*2 > len(pristine[2]) {
 			t.Errorf("autonomous with the switches stored %v did not turn all three on", saved)
 		}
@@ -305,22 +308,22 @@ func TestPromptSlimPersonaSettingsAndStoredValues(t *testing.T) {
 		saved                     *bool
 		wantDefaultOn, wantWorker string
 	}{
-		{orchestrationAutonomous, nil, "true (effective: true, source: orchestration_policy=autonomous, stored: unset)", "true (effective: true, source: orchestration_policy=autonomous, stored: unset)"},
-		{orchestrationAutonomous, off, "true (effective: true, source: orchestration_policy=autonomous, stored: false)", "true (effective: true, source: orchestration_policy=autonomous, stored: false)"},
-		{orchestrationAutonomous, on, "true (effective: true, source: setting+orchestration_policy=autonomous, stored: true)", "true (effective: true, source: setting+orchestration_policy=autonomous, stored: true)"},
-		{orchestrationGuided, on, "true (effective: true, source: setting, stored: true)", "true (effective: true, source: setting, stored: true)"},
-		{orchestrationGuided, off, "false (effective: false, source: setting, stored: false)", "false (effective: false, source: setting, stored: false)"},
-		{orchestrationGuided, nil, "true (effective: true, source: default, stored: unset)", "false (effective: false, source: default, stored: unset)"},
+		{permissions.OrchestrationAutonomous, nil, "true (effective: true, source: orchestration_policy=autonomous, stored: unset)", "true (effective: true, source: orchestration_policy=autonomous, stored: unset)"},
+		{permissions.OrchestrationAutonomous, off, "true (effective: true, source: orchestration_policy=autonomous, stored: false)", "true (effective: true, source: orchestration_policy=autonomous, stored: false)"},
+		{permissions.OrchestrationAutonomous, on, "true (effective: true, source: setting+orchestration_policy=autonomous, stored: true)", "true (effective: true, source: setting+orchestration_policy=autonomous, stored: true)"},
+		{permissions.OrchestrationGuided, on, "true (effective: true, source: setting, stored: true)", "true (effective: true, source: setting, stored: true)"},
+		{permissions.OrchestrationGuided, off, "false (effective: false, source: setting, stored: false)", "false (effective: false, source: setting, stored: false)"},
+		{permissions.OrchestrationGuided, nil, "true (effective: true, source: default, stored: unset)", "false (effective: false, source: default, stored: unset)"},
 	} {
 		setSettings(t, s, func(v *Settings) {
-			v.OrchestrationPolicy, v.PromptRuntimeSlim, v.PromptContextDedup, v.PromptWorkerSlim = tc.policy, tc.saved, tc.saved, tc.saved
+			v.Permissions, v.Prompt = savedtest.With(v.Permissions, "orchestration_policy", tc.policy), savedtest.Prompt(map[string]*bool{promptprofile.RuntimeSlimKey: tc.saved, promptprofile.ContextDedupKey: tc.saved, promptprofile.WorkerSlimKey: tc.saved})
 		})
 		if r, d, w := get("assistant.prompt_runtime_slim"), get("assistant.prompt_context_dedup"), get("assistant.prompt_worker_slim"); r != tc.wantDefaultOn || d != tc.wantDefaultOn || w != tc.wantWorker {
 			t.Fatalf("%s stored %v = %q / %q / %q", tc.policy, tc.saved, r, d, w)
 		}
 	}
 	setSettings(t, s, func(v *Settings) {
-		v.OrchestrationPolicy, v.PromptRuntimeSlim, v.PromptWorkerSlim = orchestrationAutonomous, nil, on
+		v.Permissions, v.Prompt = savedtest.Autonomous(v.Permissions), savedtest.Prompt(map[string]*bool{promptprofile.WorkerSlimKey: on})
 	})
 	for _, key := range []string{"assistant.prompt_runtime_slim", "assistant.prompt_worker_slim"} {
 		done := make(chan proto.ToolResult, 1)
@@ -336,11 +339,11 @@ func TestPromptSlimPersonaSettingsAndStoredValues(t *testing.T) {
 			t.Fatalf("%s set false under autonomous = %+v", key, out)
 		}
 	}
-	if cur := s.settings(t.Context()); cur.PromptRuntimeSlim == nil || *cur.PromptRuntimeSlim || cur.PromptWorkerSlim == nil || *cur.PromptWorkerSlim {
+	if cur := s.settings(t.Context()); cur.Prompt.Stored(promptprofile.RuntimeSlimKey) || !cur.Prompt.Saved(promptprofile.WorkerSlimKey) || cur.Prompt.Stored(promptprofile.WorkerSlimKey) {
 		t.Fatal("stored false values were not written under autonomous")
 	}
 	setSettings(t, s, func(v *Settings) {
-		v.OrchestrationPolicy, v.PromptRuntimeSlim, v.PromptContextDedup, v.PromptWorkerSlim = "", off, on, nil
+		v.Permissions, v.Prompt = savedtest.With(v.Permissions, "orchestration_policy", ""), savedtest.Prompt(map[string]*bool{promptprofile.RuntimeSlimKey: off, promptprofile.ContextDedupKey: on, promptprofile.WorkerSlimKey: nil})
 	})
 	for _, body := range []string{`{"orchestration_policy":"autonomous","confirm_autonomous":true}`, `{"orchestration_policy":"guided"}`} {
 		res, v := permissionSettingsRequest(t, s, http.MethodPut, "/api/v1/assistant", s.managerIdentity(), "full", body)
@@ -363,7 +366,7 @@ func TestPromptWorkerSlimRoleWiring(t *testing.T) {
 		s, f, _ := taskHandoffTestFixture(t, "codex")
 		f.hello.Locale = "zh-Hans"
 		on := true
-		setSettings(t, s, func(v *Settings) { v.PromptWorkerSlim = &on })
+		setSettings(t, s, func(v *Settings) { v.Prompt.Turn(promptprofile.WorkerSlimKey, on) })
 		task := PlanTask{Title: "实现任务", Machine: "box", Cwd: "/code/app", Role: "worker", UserRequested: true,
 			Permission: "bypassPermissions", Prompt: "实现 issue 并开本单 PR。", DoneWhen: []string{"测试通过"}}
 		input := struct {
