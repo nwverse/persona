@@ -2,7 +2,6 @@ package main
 
 import (
 	"encoding/json"
-	"math"
 	"net/http"
 	"net/http/httptest"
 	"sync"
@@ -137,22 +136,7 @@ func TestConcurrentReinitAndMemoryReadsAreRaceFree(t *testing.T) {
 	wg.Wait()
 }
 
-func TestNormalizeConfigRejectsNonFiniteRecallMinScore(t *testing.T) {
-	for _, v := range []float64{math.NaN(), math.Inf(1), math.Inf(-1), -0.01} {
-		score := v
-		_, err := normalizeConfig(config{
-			Endpoint:       "http://127.0.0.1:8888",
-			Enabled:        true,
-			OwnerID:        "owner-1",
-			RecallMinScore: &score,
-		}, "key")
-		if err == nil {
-			t.Errorf("normalizeConfig accepted RecallMinScore=%v, want error", v)
-		}
-	}
-}
-
-func TestPropertyNormalizeConfigRecallMinScoreAndToggleSafety(t *testing.T) {
+func TestPropertyConfigToggleSafety(t *testing.T) {
 	rapid.Check(t, func(rt *rapid.T) {
 		dir := t.TempDir()
 		prog := program(nil)

@@ -498,7 +498,7 @@ func TestHindsightRecallPreservesProviderOrder(t *testing.T) {
 	if string(body["budget"]) != `"mid"` || string(body["max_tokens"]) != "4096" || string(body["include"]) != `{"source_facts":{"max_tokens":4096}}` {
 		t.Fatalf("recall budget: %s", body)
 	}
-	if string(body["types"]) != `["world","experience","observation"]` || string(body["prefer_observations"]) != "false" || !strings.Contains(string(body["include"]), "source_facts") {
+	if string(body["types"]) != `["world","experience","observation"]` || string(body["prefer_observations"]) != "true" || !strings.Contains(string(body["include"]), "source_facts") {
 		t.Fatal("mixed recall must fetch both types with their lineage", body)
 	}
 }
@@ -1692,9 +1692,10 @@ func TestHindsightPurgeSkipsUnmanagedModel(t *testing.T) {
 func TestHindsightRecallOptions(t *testing.T) {
 	f, e := newFake(t)
 	retainComplete(t, e, fixtureRetain("default", "world", "atlas", "Synthetic gate code", 1))
-	for _, tc := range []struct{ settings, rerank, floor string }{
-		{`{}`, `{"prune":true}`, ""},
-		{`{"recall_rerank_prune":false,"recall_min_score":1.08}`, `{"prune":false}`, `{"final":1.08}`},
+	for _, tc := range []struct{ settings, rerank string }{
+		{`{}`, `{"prune":true}`},
+		// Hindsight alone decides how much is relevant. A saved floor has no effect.
+		{`{"recall_rerank_prune":false,"recall_min_score":1.08}`, `{"prune":false}`},
 	} {
 		cfg := config{Endpoint: e.cfg.Endpoint, Enabled: true, OwnerID: e.cfg.OwnerID}
 		if err := json.Unmarshal([]byte(tc.settings), &cfg); err != nil {
@@ -1709,13 +1710,9 @@ func TestHindsightRecallOptions(t *testing.T) {
 		f.mu.Lock()
 		body := f.recallBodies[len(f.recallBodies)-1]
 		f.mu.Unlock()
-		if string(body["rerank"]) != tc.rerank || string(body["min_scores"]) != tc.floor {
+		if _, floor := body["min_scores"]; floor || string(body["rerank"]) != tc.rerank {
 			t.Errorf("unexpected options for %s: %s %s", tc.settings, body["rerank"], body["min_scores"])
 		}
-	}
-	negative := -0.1
-	if _, err := normalizeConfig(config{RecallMinScore: &negative}, ""); err == nil {
-		t.Fatal("accepted negative minimum")
 	}
 }
 
