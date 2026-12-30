@@ -529,8 +529,8 @@ func nucleus4KCheckPhase0Admission(c Candidate, asOfDay string, opts ResidentOpt
 		return entry.ExitDispRecallOnly, entry.ExitReasonNucleus4KToolsRecallOnly, "", false
 	}
 	// Rule 2: non-universal where (limited/scoped) -> dynamic recall only.
-	whereUniversal, limitedWhereDelivered := nucleus4KWhereUniversal(c, asOfDay, opts)
-	if !whereUniversal && (!c.Pending || !limitedWhereDelivered) {
+	whereUniversal, pendingAllowed := nucleus4KWhereUniversal(c, asOfDay, opts)
+	if (!c.Pending && !whereUniversal) || (c.Pending && !pendingAllowed) {
 		return entry.ExitDispRecallOnly, entry.ExitReasonNucleus4KScopedRecallOnly, "", false
 	}
 	// Rule 3: domain and sensitive-subject admission (the latter still applies to pending).
@@ -579,36 +579,42 @@ func nucleus4KIsGeneralOverviewProfile(c Candidate) bool {
 		strings.HasPrefix(c.ID, "ov:profile:")
 }
 
-// nucleus4KWhereUniversal checks the pure generic location admission rule on
-// the single production path (Scope + applicability fold). Its second result
-// says a limited where can actually be delivered by an active wire fold.
+// nucleus4KWhereUniversal returns the legacy non-pending admission result and
+// whether a pending correction's scope is actually delivered by the wire fold.
 func nucleus4KWhereUniversal(c Candidate, asOfDay string, opts ResidentOptions) (bool, bool) {
-	if c.ApplicabilityReading != nil {
-		readingScoped := false
-		for _, g := range c.ApplicabilityReading.Groups {
-			if g.App.Place.Value == settle.TriLimited && len(g.App.Place.LimitedTo) > 0 {
-				readingScoped = true
-			}
-		}
-		foldOpts := WireFoldOptions{Source: opts.ClaimsSource, Now: asOfDay}
-		if opts.WireFoldOptions != nil {
-			foldOpts = *opts.WireFoldOptions
-		}
-		w := foldReadingForWire(c.ID, *c.ApplicabilityReading, c.ApplicabilityCorrections, nil, foldOpts, nil, false)
-		if w.NoSend {
-			return false, false
-		}
-		if w.Where != nil && w.Where.Mode == settle.WireModeLimited {
-			return false, opts.WireApplicabilityActive
-		}
-		if readingScoped && (w.Where == nil || w.Where.Mode != settle.WireModeAny) {
-			return false, false
-		}
-	}
+	universal := true
+	scopeField := false
 	if sc := strings.ToLower(strings.TrimSpace(c.Scope)); sc != "" && sc != "global" && sc != "any" {
+		universal, scopeField = false, true
+	}
+	if c.ApplicabilityReading == nil {
+		return universal, universal
+	}
+	if scopeField && !c.Pending {
 		return false, false
 	}
-	return true, false
+	readingScoped := false
+	for _, g := range c.ApplicabilityReading.Groups {
+		if g.App.Place.Value == settle.TriLimited && len(g.App.Place.LimitedTo) > 0 {
+			readingScoped = true
+		}
+	}
+	raw := memsrcFoldForWire(opts.ClaimsSource, c.ID, *c.ApplicabilityReading, c.ApplicabilityCorrections, asOfDay, false)
+	if raw.Where.Mode == settle.WireModeLimited {
+		universal = false
+	}
+	if !c.Pending || (universal && !readingScoped) {
+		return universal, true
+	}
+	foldOpts := WireFoldOptions{Source: opts.ClaimsSource, Now: asOfDay}
+	if opts.WireFoldOptions != nil {
+		foldOpts = *opts.WireFoldOptions
+	}
+	w := foldReadingForWire(c.ID, *c.ApplicabilityReading, c.ApplicabilityCorrections, nil, foldOpts, nil, false)
+	if !scopeField && w.Where != nil && w.Where.Mode == settle.WireModeAny {
+		return universal, true
+	}
+	return universal, !w.NoSend && opts.WireApplicabilityActive && w.Where != nil && w.Where.Mode == settle.WireModeLimited
 }
 
 // arbitrateConflictingStanding detects mutually exclusive standing rules on the
