@@ -37,6 +37,9 @@ type PermissionChecks interface {
 	OutsideRead(in hookwire.Input) bool
 	// DocumentPreview is a read-only document tool the session may use.
 	DocumentPreview(ctx context.Context, in hookwire.Input) bool
+	// AgentOwnFoldTool reports whether a non-assistant Agent's folded Persona call (persona_tools_search or a
+	// validated persona_tool_call targeting AgentOwnTools) is card-free without adding a session rule.
+	AgentOwnFoldTool(in hookwire.Input) bool
 	// FoldGranted says that the owner answered "Always" for inner in this session; GrantFold keeps such an answer and
 	// ClearFoldGrants drops the session's.
 	FoldGranted(in hookwire.Input, inner string) bool
@@ -81,6 +84,9 @@ func DecidePermission(ctx context.Context, auth *Authorizer, s PermissionSession
 	// untrusted external input, so never offer a whole-tool Bash session grant that would auto-approve arbitrary later
 	// shell mutations (#15267). Guests never receive hub-remembered Always allow grants.
 	guest := s.IsGuest(in)
+	if !assistant && !guest && c.AgentOwnFoldTool(in) && !s.IsVisitor(in) {
+		return AllowPermission(), nil
+	}
 	if assistant && !guest && !s.IsVisitor(in) && !s.TaintEnforced(in) && !(in.ToolName == "Bash" && s.IsInbox(in)) {
 		card.AlwaysKeys = []string{alwaysKey(in)}
 	}

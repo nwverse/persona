@@ -20,7 +20,17 @@ func (s *Service) taskHandoff(ctx context.Context, machine string, fit models.St
 	if v := s.settings(ctx); !v.Prompt.WorkerSlim(v.Permissions.SavedAutonomous()) {
 		return prompts.RenderTaskHandoff(entry)
 	}
-	handoff := prompts.RenderSlimTaskHandoff(slimTaskHandoffInput(ctx, s, entry, task, "", "", true, false, false))
+	var workMode assistantwire.WorkMode
+	if task.TodoID != "" {
+		if contract, committed := s.tbriefs.CommittedOfTodo(s, task.TodoID); committed {
+			workMode = contract.WorkModeNow
+		} else if task.Brief != nil {
+			workMode = task.Brief.WorkModeNow
+		}
+	} else if task.Brief != nil {
+		workMode = task.Brief.WorkModeNow
+	}
+	handoff := prompts.RenderSlimTaskHandoff(slimTaskHandoffInput(ctx, s, entry, task, workMode, "", true, false, false))
 	return handoff + "\n\n" + taskapp.SlimWorkerTaskFiles(entry.Language, []string{task.Prompt, task.Goal, task.Context}, task.DoneWhen)
 }
 

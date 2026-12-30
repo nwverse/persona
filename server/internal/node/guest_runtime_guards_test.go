@@ -19,6 +19,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/identity"
@@ -26,6 +27,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/hooks/hookwire"
+	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -3215,5 +3217,123 @@ func TestRollbackCloseClearsAuthEvenWhenCloseFails(t *testing.T) {
 	h.mu.Unlock()
 	if stillBound {
 		t.Fatal("the rollback must clear the attested worker even when the close fails")
+	}
+}
+
+func TestVisitorIsolatedRuntimeStartFoldsTaskInstructions(t *testing.T) {
+	const (
+		prompt      = "Handle visitor request."
+		rules       = "VISITOR_TASK_RULES\nKeep the assigned scope."
+		attachments = "<attached_images>\n/tmp/visitor.png\n</attached_images>"
+	)
+	for _, deferMCP := range []bool{false, true} {
+		name := "immediate"
+		if deferMCP {
+			name = "defer_mcp"
+		}
+		t.Run(name, func(t *testing.T) {
+			n, _ := runtimeNode(t)
+			nConn, hConn := net.Pipe()
+			t.Cleanup(func() { _ = nConn.Close(); _ = hConn.Close() })
+			hubPeer := rpc.New("hub", hConn)
+			hubPeer.OnRequest = func(_ context.Context, method string, _ json.RawMessage) (any, error) {
+				if method == assistantwire.NodeVisitorBind {
+					return true, nil
+				}
+				return map[string]any{}, nil
+			}
+			n.peer = rpc.New("node", nConn)
+			pctx, pcancel := context.WithCancel(context.Background())
+			t.Cleanup(pcancel)
+			go func() { _ = hubPeer.Serve(pctx, hConn) }()
+			go func() { _ = n.peer.Serve(pctx, nConn) }()
+
+			workerPID := spawnTestWorkerChild(t)
+			cwd := t.TempDir()
+			sid := "agy-11111111-2222-4333-8444-555555555501"
+			if deferMCP {
+				sid = "agy-11111111-2222-4333-8444-555555555502"
+			}
+			fr, h := dialBuiltinAgyForInbox(t, n, "builtin-visitor-task-rules-"+name, map[string]any{
+				"guest_isolation":   true,
+				"task_instructions": true,
+				"start":             true,
+				"send":              true,
+			})
+			var mu sync.Mutex
+			var gotParams map[string]any
+			fr.mu.Lock()
+			fr.answer = func(method string, raw json.RawMessage) (any, error) {
+				if method != "session.start" {
+					return map[string]any{"ok": true}, nil
+				}
+				var p map[string]any
+				_ = json.Unmarshal(raw, &p)
+				mu.Lock()
+				gotParams = p
+				mu.Unlock()
+				tok, _ := p["guest_token"].(string)
+				gp, _ := p["guest_policy"].(map[string]any)
+				if tok == "" || gp == nil {
+					return nil, &rpc.Error{Code: "guest_policy_error", Message: "missing guest attestation"}
+				}
+				var tools []string
+				if rawTools, ok := gp["tools"].([]any); ok {
+					for _, x := range rawTools {
+						tools = append(tools, x.(string))
+					}
+				}
+				slices.Sort(tools)
+				var attRes map[string]any
+				if err := fr.peer.Call(context.Background(), "session.attest_guest", map[string]any{
+					"session_id":  sid,
+					"kind":        gp["kind"],
+					"tools":       tools,
+					"guest_token": tok,
+					"worker_pid":  workerPID,
+				}, &attRes); err != nil {
+					return nil, err
+				}
+				return map[string]any{"session": map[string]any{
+					"session_id": sid, "cwd": cwd, "agent": agyAgent, "launcher": agyAgent, "status": proto.StatusWorking, "starting": deferMCP,
+				}}, nil
+			}
+			fr.mu.Unlock()
+
+			var receipt nodekit.RuntimeTaskInstructionReceipt
+			ctx := nodekit.WithRuntimeTaskInstructionReceipt(nodekit.WithVisitorBinding(context.Background(), "visitor-bind-"+name), &receipt)
+			_, _, err := n.runtimeStartOn(ctx, h, runtimeStartParams{
+				SessionID:        sid,
+				Cwd:              cwd,
+				Launcher:         agyAgent,
+				Prompt:           prompt,
+				TaskInstructions: rules,
+				TaskAttachments:  attachments,
+				Visitor:          true,
+				DeferMCP:         deferMCP,
+			})
+			if err != nil {
+				t.Fatalf("runtimeStartOn(%s): %v", name, err)
+			}
+			mu.Lock()
+			seen := gotParams
+			mu.Unlock()
+			if _, has := seen["task_instructions"]; has {
+				t.Fatalf("visitor-isolated start must not use dedicated task_instructions wire field: %+v", seen)
+			}
+			wantPrompt := prompt + "\n\n" + rules + "\n\n" + attachments
+			if gotPrompt, _ := seen["prompt"].(string); gotPrompt != wantPrompt {
+				t.Fatalf("visitor-isolated start prompt = %q, want %q", gotPrompt, wantPrompt)
+			}
+			res := map[string]any{"session": sid}
+			receipt.AttachResult(res, nil)
+			if _, has := res["task_instruction_channel"]; has {
+				t.Fatalf("visitor-isolated start must not confirm dedicated task_instruction_channel: %+v", res)
+			}
+			st, ok := n.state.get(sid)
+			if !ok || st.TaskInstructions != rules || st.TaskInstructionChannel != "" {
+				t.Fatalf("persisted state = (%+v, ok=%v), want TaskInstructions=%q TaskInstructionChannel=\"\"", st, ok, rules)
+			}
+		})
 	}
 }

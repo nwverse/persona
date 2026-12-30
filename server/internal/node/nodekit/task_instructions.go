@@ -82,6 +82,13 @@ func TaskFallbackPrompt(prompt, instructions, attachments string) string {
 // TaskInstructionChannelRuntime identifies runtime.sock dedicated task_instructions delivery.
 const TaskInstructionChannelRuntime = "runtime"
 
+// SupportsDedicatedTaskInstructions reports whether a runtime.sock start may use the dedicated
+// task_instructions channel. Guest- and Inbox-isolated starts keep directory isolation intact
+// and fall back to prompt folding instead of confirming a dedicated channel.
+func SupportsDedicatedTaskInstructions(runtimeSupports, isolated bool) bool {
+	return runtimeSupports && !isolated
+}
+
 // CodexProjectAllowsTaskInstructions checks every ancestor .codex/config.toml for existing instruction overrides.
 func CodexProjectAllowsTaskInstructions(dir string) bool {
 	for ; ; dir = filepath.Dir(dir) {

@@ -14,6 +14,8 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/settings/promptprofile"
 	"github.com/nwverse/persona/server/internal/assistant/settings/savedtest"
 	"github.com/nwverse/persona/server/internal/assistant/supervisionrole"
+	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -217,6 +219,51 @@ func TestPromptWorkerSlimAgentStart(t *testing.T) {
 			}
 			if strings.Contains(got, "delivery_pr") != (mode == "full") || strings.Contains(got, "task_spawn") {
 				t.Errorf("agent_start capability %s has incorrect delivery_pr/task_spawn guidance", mode)
+			}
+		})
+	}
+}
+
+func TestPromptWorkerSlimAgentStartInheritsCommittedTodoWorkMode(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		workMode       assistantwire.WorkMode
+		wantSpawnHint  bool
+		wantDeliveryPR bool
+	}{
+		{"coordinate", assistantwire.WorkModeCoordinate, true, false},
+		{"execute", assistantwire.WorkModeExecute, false, true},
+		{"research", assistantwire.WorkModeResearch, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, f, _ := taskHandoffTestFixture(t, "codex")
+			f.hello.Locale = "en"
+			setSettings(t, s, func(v *Settings) { v.Prompt.Turn(promptprofile.WorkerSlimKey, true) })
+			todo, err := s.createTaskTodo(t.Context(), "Coordinate release", "", "conv1", "", "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := s.tbriefs.Create(t.Context(), s, briefs.BriefRecord{
+				TaskContract: briefs.TaskContract{WorkMode: tc.workMode},
+				StartedBy:    briefs.ByOwner,
+				Goal:         "Coordinate release work",
+				DoneWhen:     []string{"All subtasks complete"},
+			}, todo.ID); err != nil {
+				t.Fatal(err)
+			}
+			args, _ := json.Marshal(map[string]string{
+				"machine":    "box",
+				"cwd":        "/code/app",
+				"prompt":     "Proceed with the assigned task.",
+				"capability": "full",
+				"todo_id":    todo.ID,
+			})
+			got := taskHandoffTestCall(t, s, f, "agent_start", args)
+			if strings.Contains(got, "task_spawn") != tc.wantSpawnHint {
+				t.Errorf("work_mode=%s: task_spawn presence=%v, want %v\n%s", tc.workMode, strings.Contains(got, "task_spawn"), tc.wantSpawnHint, got)
+			}
+			if strings.Contains(got, "delivery_pr") != tc.wantDeliveryPR {
+				t.Errorf("work_mode=%s: delivery_pr presence=%v, want %v\n%s", tc.workMode, strings.Contains(got, "delivery_pr"), tc.wantDeliveryPR, got)
 			}
 		})
 	}

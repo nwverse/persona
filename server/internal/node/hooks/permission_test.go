@@ -21,19 +21,19 @@ type permissionFacts struct{ assistant, inbox, guest, visitor, readOnly, tainted
 
 // permissionAnswers is one call, its session and what each step makes of it.
 type permissionAnswers struct {
-	tool                  string // "" is Bash
-	folded                bool
-	inner                 string // of a folded call; "" when its envelope cannot be read
-	loading               error
-	now, later            permissionFacts // later is what the session is once the card went up
-	memory                string
-	own, outside, preview bool
-	granted               bool
-	decided               string // when another hook answers this call: "before" it is asked, "while asking", or never
-	otherDecided          bool   // another hook answered another call, so this one waits for the grace
-	res                   proto.Resolution
-	answered              bool
-	err                   error
+	tool                            string // "" is Bash
+	folded                          bool
+	inner                           string // of a folded call; "" when its envelope cannot be read
+	loading                         error
+	now, later                      permissionFacts // later is what the session is once the card went up
+	memory                          string
+	own, outside, preview, agentOwn bool
+	granted                         bool
+	decided                         string // when another hook answers this call: "before" it is asked, "while asking", or never
+	otherDecided                    bool   // another hook answered another call, so this one waits for the grace
+	res                             proto.Resolution
+	answered                        bool
+	err                             error
 }
 
 // permissionRun answers DecidePermission as told and notes what it was asked, in order.
@@ -82,6 +82,9 @@ func (r *permissionRun) OwnWorkspace(hookwire.Input) bool   { return r.fact("own
 func (r *permissionRun) OutsideRead(hookwire.Input) bool    { return r.fact("outside read", r.outside) }
 func (r *permissionRun) DocumentPreview(context.Context, hookwire.Input) bool {
 	return r.fact("document preview", r.preview)
+}
+func (r *permissionRun) AgentOwnFoldTool(hookwire.Input) bool {
+	return r.fact("agent own fold tool", r.agentOwn)
 }
 func (r *permissionRun) FoldGranted(_ hookwire.Input, inner string) bool {
 	return r.fact("granted "+inner, r.granted)
@@ -160,7 +163,7 @@ func TestDecidePermissionOrder(t *testing.T) {
 	}
 	const (
 		head      = "card, state, assistant?, "
-		terminal  = head + "document preview?, guest?, " + watching + ", "
+		terminal  = head + "document preview?, guest?, agent own fold tool?, " + watching + ", "
 		mayHold   = "guest?, visitor?, assistant?, tainted?, read-only?, "
 		ask       = "ask ix_card filled in [], "
 		approved  = "follow, plan mode, receipt ix_card [] "
@@ -190,8 +193,12 @@ func TestDecidePermissionOrder(t *testing.T) {
 		{"outside read", permissionAnswers{now: ofAny, outside: true}, head + "inbox?, own workspace?, outside read?", AllowPermission(), nil},
 		{"workspace is an assistant's only", permissionAnswers{own: true, outside: true, memory: "shared", res: no, answered: true}, terminal + ask, DenyPermission(refusedOnPhone), nil},
 		{"document preview", permissionAnswers{preview: true}, head + "document preview?", AllowPermission(), nil},
+		{"agent own fold tool", permissionAnswers{agentOwn: true, decided: "before"}, head + "document preview?, guest?, agent own fold tool?, visitor?", AllowPermission(), nil},
+		{"agent own fold tool, guest blocked", permissionAnswers{agentOwn: true, now: permissionFacts{guest: true}, res: no, answered: true}, head + "document preview?, guest?, " + watching + ", " + ask, DenyPermission(refusedOnPhone), nil},
+		{"agent own fold tool, visitor blocked", permissionAnswers{agentOwn: true, now: permissionFacts{visitor: true}, res: no, answered: true}, head + "document preview?, guest?, agent own fold tool?, visitor?, " + watching + ", " + ask, DenyPermission(refusedOnPhone), nil},
+		{"agent own fold tool, assistant ignores agent path", permissionAnswers{agentOwn: true, now: ofAny, res: yes, answered: true}, assistant + askAlways + "plan mode, receipt ix_card [tool:Bash] ", AllowPermission(), nil},
 
-		{"another hook first, before a grant", with(foldedYes, func(a *permissionAnswers) { a.decided, a.granted = "before", true }), head + "document preview?, guest?", PermissionDecision{}, nil},
+		{"another hook first, before a grant", with(foldedYes, func(a *permissionAnswers) { a.decided, a.granted = "before", true }), head + "document preview?, guest?, agent own fold tool?", PermissionDecision{}, nil},
 		{"another hook answered another call", permissionAnswers{otherDecided: true, res: yes, answered: true}, terminal + ask + approved, AllowPermission(), nil},
 		{"another hook while the card is up", permissionAnswers{decided: "while asking", res: yes, answered: true}, terminal + ask, PermissionDecision{}, nil},
 		{"another hook and a lost hub", permissionAnswers{decided: "while asking", err: ErrDisconnected}, terminal + ask, PermissionDecision{}, nil},
@@ -207,7 +214,7 @@ func TestDecidePermissionOrder(t *testing.T) {
 		{"always, tainted meanwhile", permissionAnswers{res: always, answered: true, later: permissionFacts{tainted: true}}, terminal + ask + "guest?, visitor?, assistant?, tainted?, " + approved, AllowPermission(), nil},
 		{"always, visitor", permissionAnswers{res: always, answered: true, now: permissionFacts{visitor: true}, later: permissionFacts{visitor: true}}, terminal + ask + "guest?, visitor?, " + approved, AllowPermission(), nil},
 		{"always, read-only", permissionAnswers{res: always, answered: true, now: permissionFacts{readOnly: true}, later: permissionFacts{readOnly: true}}, terminal + ask + mayHold + approved, AllowPermission(), nil},
-		{"always, of a guest", permissionAnswers{res: always, answered: true, now: permissionFacts{guest: true}}, terminal + ask + approved, AllowPermission(), nil},
+		{"always, of a guest", permissionAnswers{res: always, answered: true, now: permissionFacts{guest: true}}, head + "document preview?, guest?, " + watching + ", " + ask + approved, AllowPermission(), nil},
 		{"always, of an assistant", permissionAnswers{res: always, answered: true, now: ofAny}, assistant + askAlways + "plan mode, receipt ix_card [tool:Bash] ", AllowPermission(), nil},
 		{"an Inbox conversation's Bash has no always", permissionAnswers{res: yes, answered: true, now: ofInbox},
 			strings.Replace(assistant, "inbox?, own", "inbox?, shared memory, own", 1) + ask + "plan mode, receipt ix_card [] ", AllowPermission(), nil},
@@ -295,6 +302,13 @@ func permissionModel(a permissionAnswers) (decision string, err error, asked []s
 		return "allow", nil, asked
 	}
 	did("guest?")
+	if !a.now.assistant && !a.now.guest {
+		if did("agent own fold tool?"); a.agentOwn {
+			if did("visitor?"); !a.now.visitor {
+				return "allow", nil, asked
+			}
+		}
+	}
 	keys, bash := "[]", cmp.Or(a.tool, "Bash") == "Bash"
 	if a.now.assistant && !a.now.guest {
 		if did("visitor?"); !a.now.visitor {
@@ -362,7 +376,7 @@ func TestRapidDecidePermissionMatchesModel(tt *testing.T) {
 		a := permissionAnswers{
 			tool: rapid.SampledFrom([]string{"", "Edit", "Read"}).Draw(t, "tool"), folded: often("folded"),
 			now: facts("now"), own: seldom("own workspace"), outside: seldom("outside read"), preview: seldom("document preview"),
-			granted: seldom("granted"), otherDecided: often("another call decided"), answered: !seldom("not answered"),
+			agentOwn: seldom("agent own fold tool"), granted: seldom("granted"), otherDecided: often("another call decided"), answered: !seldom("not answered"),
 			decided: rapid.SampledFrom([]string{"", "", "", "", "", "", "before", "while asking"}).Draw(t, "decided"),
 			res: proto.Resolution{Always: rapid.SampledFrom([]bool{true, true, false}).Draw(t, "always"), Message: rapid.SampledFrom([]string{"", "message"}).Draw(t, "message"),
 				ReceiptMessage: rapid.SampledFrom([]string{"", "receipt"}).Draw(t, "receipt")},

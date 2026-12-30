@@ -2,13 +2,15 @@ package node
 
 import (
 	"context"
-	"github.com/nwverse/persona/server/internal/compat"
+	"encoding/json"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/assistantskills"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost"
@@ -82,6 +84,36 @@ func (n *Node) agentAllowedToolsWith(plugin string) string {
 		}
 	}
 	return strings.Join(tools, ",")
+}
+
+// isAgentOwnFoldedCall reports whether a Claude Agent PermissionRequest targets either Persona's read-only
+// fold discovery meta-tool (persona_tools_search) or a valid persona_tool_call / persona_call envelope whose
+// inner tool belongs to assistantwire.AgentOwnTools.
+//
+// persona_tool_call must never be placed in --allowedTools (or session addRules) because that would wildcard
+// every folded Persona tool (including mail_send, dispatch_start, and sensitive tools). Evaluating the inner
+// tool name per PermissionRequest keeps folded AgentOwnTools (such as todo_visual, todo_bind_thread, and
+// agent_communication) card-free for non-bypass Claude Agents while failing closed on non-own tools,
+// malformed envelopes, bare names, and non-Persona MCP servers.
+func isAgentOwnFoldedCall(toolName, mcpServer string, toolInput json.RawMessage) bool {
+	if mcpServer != "" && !compat.IsMCPServer(mcpServer) {
+		return false
+	}
+	meta, ok := compat.PersonaMCPTool(toolName)
+	if !ok {
+		return false
+	}
+	if meta == compat.FoldSearchTool {
+		return true
+	}
+	if meta != compat.FoldCallTool && meta != compat.FoldCallAlias {
+		return false
+	}
+	inner, _, ok := compat.FoldInnerCall(toolName, toolInput)
+	if !ok {
+		return false
+	}
+	return slices.Contains(assistantwire.AgentOwnTools, compat.MCPToolIdentity(inner))
 }
 
 // assistantTools are the assistant's --allowedTools: Persona's tools, its copy of the built-in skills' no-ask scripts,
