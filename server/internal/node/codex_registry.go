@@ -1565,7 +1565,7 @@ func (n *Node) codexSessionsIn(seen map[string]bool, pass *codexListPass) []prot
 		}
 		observation.apply(&s, m)
 		if c, t, err := n.codexOwner(id); err == nil {
-			t.checklist.apply(&s, m.codexPlanAt)
+			t.checklist.Apply(&s, m.codexPlanAt)
 			elsewhere = true
 			s.SourceKind, s.SourceInstanceID, s.Status, s.Attached = "codex_app_server", c.spec.ID, t.status, t.joined
 			s.Capabilities.QueueEdit, s.Capabilities.QueueSendNow = ownerQueueControls(c, t)
@@ -1613,7 +1613,10 @@ func (n *Node) codexSessionsIn(seen map[string]bool, pass *codexListPass) []prot
 			n.codexSpeedRow(&s)
 			n.codexRewindRow(id, &s)
 			if s.Suggestion == "" && (s.Status == proto.StatusDone || s.Status == proto.StatusIdle) && t.failure == "" && !t.interrupted && t.parent == "" {
-				s.Suggestion = n.nativeSuggestionOf(id)
+				s.Suggestion = n.suggests.Text(id)
+				if s.Suggestion == "" && n.suggests.Pending(id) {
+					s.SetNativeSuggestionPending(true)
+				}
 			}
 		} else if err != errCodexNoOwner {
 			ownerAmbiguous = true

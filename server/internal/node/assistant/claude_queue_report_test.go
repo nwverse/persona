@@ -13,16 +13,10 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/devicewire"
+	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/assistant/tuisubmit"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
 )
-
-// Unlike urgentProc's cancellation timeout, both A and B can be moved.
-type movableUrgent struct{ urgentProc }
-
-func (p movableUrgent) Cancel(ctx context.Context, id string) (bool, error) {
-	return p.expectedProc.Cancel(ctx, id)
-}
 
 func TestClaudeQueueEditDuringReport(t *testing.T) {
 	base := filepath.Join(t.TempDir(), "inputs.json")
@@ -30,7 +24,7 @@ func TestClaudeQueueEditDuringReport(t *testing.T) {
 	q.path = tuisubmit.QueuePath(base)
 	stage := func(id string) {
 		t.Helper()
-		c, err := stageChange(t.Context(), q, "s", []W122QueueItem{NewW122QueueItem(id, id, nil, false, nil)})
+		c, err := stageChange(t.Context(), q.path, []agentexec.ProcessInput{{ID: agentexec.MessageID(id), DeliveryID: id, Text: id}})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -51,16 +45,14 @@ func TestClaudeQueueEditDuringReport(t *testing.T) {
 		for range 2 {
 			err := deliveries.OnceReplacing("U", nil, func() error {
 				calls++
-				defer q.W122WritesTake("s")()
-				proc := movableUrgent{urgentProc{expectedProc{q: q.expectedQueue}}}
-				return W122QueueWriteUrgent(q, ctx, proc, "U")
+				return q.urgent(ctx)
 			})
-			if err != nil || !slices.Equal(q.ids(), []string{"U", "A", "B"}) {
-				t.Errorf("queue %v, calls %d, uncertain %v: %v", q.ids(), calls, sessionexec.MaybeDelivered(err), err)
+			if err != nil || !slices.Equal(q.queued(), []string{"U", "A", "B"}) {
+				t.Errorf("queue %v, calls %d, uncertain %v: %v", q.queued(), calls, sessionexec.MaybeDelivered(err), err)
 			}
 		}
-		if _, err := W122QueueEdit(q, ctx, "s", []int{0, 2, 1}, nil); err != nil || !slices.Equal(q.ids(), []string{"U", "B", "A"}) {
-			t.Fatalf("reorder during report: %v, %v", q.ids(), err)
+		if err := q.edit(ctx, []int{0, 2, 1}, nil); err != nil || !slices.Equal(q.queued(), []string{"U", "B", "A"}) {
+			t.Fatalf("reorder during report: %v, %v", q.queued(), err)
 		}
 		stage("next")
 		stage("old") // a later attempt under the same delivery ID
@@ -72,36 +64,25 @@ func TestClaudeQueueEditDuringReport(t *testing.T) {
 	checkQueueReports(t, base, "next", "old")
 }
 
-type singleWriteFailure struct{ *failedQueue }
-
-func (q singleWriteFailure) W122WriteAgain(ctx context.Context, raw any, item W122QueueItem) error {
-	if item.ID() == "A" && !q.failed {
-		q.failed = true
-		return errors.New("one failed write")
-	}
-	return q.expectedQueue.W122WriteAgain(ctx, raw, item)
-}
-
 func TestClaudeQueueContinuesAfterOneWriteFailure(t *testing.T) {
 	for _, mode := range []string{"urgent", "reorder"} {
 		t.Run(mode, func(t *testing.T) {
 			urgent := mode == "urgent"
 			base := filepath.Join(t.TempDir(), "inputs.json")
-			q := singleWriteFailure{failureQueue("A", "C")}
-			q.path = tuisubmit.QueuePath(base)
-			var err error
-			want := []string{"U", "C"}
-			if urgent {
-				unlock := q.W122WritesTake("s")
-				err = W122QueueWriteUrgent(q, t.Context(), urgentProc{expectedProc{q: q.expectedQueue}}, "U")
-				unlock()
-			} else {
-				slices.Reverse(q.queue)
-				_, err = W122QueueEdit(q, t.Context(), "s", []int{1, 0}, nil)
-				want = []string{"C"}
+			queued, want := []string{"A", "C"}, []string{"U", "C"}
+			if !urgent {
+				queued, want = []string{"C", "A"}, []string{"C"}
 			}
-			if err == nil || UrgentAccepted(err) != urgent || !slices.Equal(q.ids(), want) {
-				t.Errorf("urgent %v: queue %v, error %v", urgent, q.ids(), err)
+			q := failureQueue(queued...)
+			q.path, q.failAt, q.once = tuisubmit.QueuePath(base), "A", true
+			var err error
+			if urgent {
+				err = q.urgent(t.Context())
+			} else {
+				err = q.edit(t.Context(), []int{1, 0}, nil)
+			}
+			if err == nil || UrgentAccepted(err) != urgent || !slices.Equal(q.queued(), want) {
+				t.Errorf("urgent %v: queue %v, error %v", urgent, q.queued(), err)
 			}
 			checkQueueReports(t, base, "A")
 		})

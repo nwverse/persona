@@ -15,10 +15,10 @@ import { itemHeaders, sameManager, stampedHeaders } from "./manager-choice";
 import type { OutboxImage } from "./outbox";
 import {
   beginList, droppedChanges, endList, historyNext, inboxLookupKey, isDone, itemKey, keepSameItems, keepStamp, listed,
-  patchItem, patchItems, pendingDone, pendingHandoffs, putMark, reloadInbox, replyHintsAfterRead, routesAsked, sameItem,
-  set, settleMark, STALE_ACTION_DAYS, state, storedItem, uncertainReplyKey, undoMarks, unsentReplies, withPending,
-  type DocRow, type DocStatus, type DoneCursor, type DoneMark, type DraftAgentOptions, type InboxHandoff, type InboxItem,
-  type InboxMuteOption, type InboxState, type InboxTriage,
+  patchItem, patchItems, pendingDone, pendingHandoffs, putMark, readCredentialOwner, reloadInbox, replyHintsAfterRead,
+  routesAsked, sameItem, set, settleMark, STALE_ACTION_DAYS, state, storedItem, uncertainReplyKey, undoMarks,
+  unsentReplies, withPending, type DocRow, type DocStatus, type DoneCursor, type DoneMark, type DraftAgentOptions,
+  type InboxHandoff, type InboxItem, type InboxMuteOption, type InboxState, type InboxTriage,
 } from "./inbox";
 
 /** An open item whose last activity (`updated_at`) is at least STALE_ACTION_DAYS old. Deliberately `updated_at`, not
@@ -105,6 +105,7 @@ function handoffImageKey(image: OutboxImage): [string, number, number] {
  *  after a block naming the item, or starts the conversation with it, and the conversation may write back to the item.
  *  The same clientID again sends nothing more. Resolves to the conversation it went to. */
 export function handOffToMain(item: InboxItem, text: string, clientID: string, reusePending = false, images?: OutboxImage[]): Promise<InboxHandoff> {
+  const owner = readCredentialOwner();
   const snapshot = suggestionSnapshot(item);
   const observed = state.uncertainReplies;
   const key = JSON.stringify([itemKey(snapshot), text, reusePending ? true : clientID, ...(images?.length ? [images.map(handoffImageKey)] : [])]);
@@ -115,7 +116,7 @@ export function handOffToMain(item: InboxItem, text: string, clientID: string, r
     json: { text, client_id: clientID, ...(reusePending ? { reuse_pending: true } : {}), ...(images?.length ? { images } : {}) },
     headers: itemRequest(item),
   }).then((r) => {
-    if (r.item?.id === item.id) reconcileSuggestionItem(snapshot, r.item, observed);
+    if (owner === readCredentialOwner() && r.item?.id === item.id) reconcileSuggestionItem(snapshot, r.item, observed);
     return r.session;
   }).finally(() => { if (pendingHandoffs.get(key) === request) pendingHandoffs.delete(key); });
   pendingHandoffs.set(key, request);
@@ -125,6 +126,7 @@ export function handOffToMain(item: InboxItem, text: string, clientID: string, r
 /** On-demand Agent drafting (POST /api/v1/inbox/{id}/draft-agent): starts a read-only OriginInbox Agent with the
  *  chosen launcher/model/tier (or Settings › Models › AI twin default) to research and write a reply suggestion back. */
 export function draftWithAgent(item: InboxItem, opts: DraftAgentOptions): Promise<{ session: InboxHandoff; item?: InboxItem }> {
+  const owner = readCredentialOwner();
   const snapshot = suggestionSnapshot(item);
   const observed = state.uncertainReplies;
   const body: Record<string, string> = { instruction: (opts.instruction ?? "").trim() };
@@ -136,7 +138,7 @@ export function draftWithAgent(item: InboxItem, opts: DraftAgentOptions): Promis
   return api<{ session: InboxHandoff; item?: InboxItem }>(`${itemPath(item.id)}/draft-agent`, {
     method: "POST", json: body, headers: itemRequest(item),
   }).then((r) => {
-    if (r.item?.id === item.id) reconcileSuggestionItem(snapshot, r.item, observed);
+    if (owner === readCredentialOwner() && r.item?.id === item.id) reconcileSuggestionItem(snapshot, r.item, observed);
     return r;
   });
 }
@@ -175,7 +177,9 @@ export function replaceItem(item: InboxItem, manager?: string) {
 
 /** Re-reads a changed item's projection, including when it was opened from older Done history. */
 export async function refreshInboxItem(item: InboxItem): Promise<void> {
+  const owner = readCredentialOwner();
   const fresh = await api<InboxItem>(itemPath(item.id), { headers: stampedHeaders(item.manager) });
+  if (owner !== readCredentialOwner()) return;
   replaceItem(fresh, item.manager);
 }
 
@@ -193,24 +197,30 @@ export function applyInboxChange(changed: InboxItem[], gone: string[], manager?:
 /** "Refresh": the hub collects Feishu and mail now, then lists. Its whole list has no cursor: what is held stays, so the
  * next reload's delta is still from the list its cursor names. */
 export async function refreshInbox(): Promise<void> {
+  const owner = readCredentialOwner();
   set({ loading: true });
   const seq = beginList();
   const observed = state.uncertainReplies;
   try {
     const r = await api<{ items?: InboxItem[]; triage?: InboxTriage; stored_sources?: InboxStoredSources | null }>("/inbox/refresh?sources=all", { method: "POST" });
+    if (owner !== readCredentialOwner()) return;
     set({ items: keepSameItems(state.items, withPending(r.items ?? [], seq)), triage: r.triage ?? null, storedSources: r.stored_sources ?? null, loaded: true, fullPending: false, error: "",
       uncertainReplies: replyHintsAfterRead(r.items ?? [], observed) });
   } catch (e) {
+    if (owner !== readCredentialOwner()) return;
     toast(t("lib-inbox.refresh_failed", { error: errorText(e) }), "error");
   } finally {
-    endList(seq);
-    set({ loading: false });
+    if (owner === readCredentialOwner()) {
+      endList(seq);
+      set({ loading: false });
+    }
   }
 }
 
 /** "Done" / "Move back": shown at once, sent in the background; a failure puts the item back. */
 /** Marks an item done or open; resolves to whether the hub took it. */
 export async function setDone(item: InboxItem, done: boolean): Promise<boolean> {
+  const owner = readCredentialOwner();
   const before = storedItem(item);
   if (!before) return false;
   const key = inboxLookupKey(before);
@@ -219,6 +229,7 @@ export async function setDone(item: InboxItem, done: boolean): Promise<boolean> 
   patchItem(before, (it) => ({ ...it, ...mark }));
   try {
     const r = await api<InboxItem>(`${itemPath(item.id)}/done`, { method: "POST", json: { done }, headers: itemRequest(before) });
+    if (owner !== readCredentialOwner()) return false;
     const hub = r?.id === item.id ? keepStamp(r, before) : undefined;
     settleMark(key, mark, true, hub);
     // The hub answers the item as it has it now; a newer mark still out stays on top.
@@ -226,6 +237,7 @@ export async function setDone(item: InboxItem, done: boolean): Promise<boolean> 
     if (!done && !listed(before)) void reloadInbox();
     return true;
   } catch (e) {
+    if (owner !== readCredentialOwner()) return false;
     settleMark(key, mark, false);
     undoMarks(new Map([[key, before]]));
     toast(t(done ? "lib-inbox.done_failed" : "lib-inbox.undone_failed", { error: errorText(e) }), "error");
@@ -248,6 +260,7 @@ export function appendDoneHistory(got: InboxItem[]): InboxItem[] {
  * then shows what the list holds. `managers`: the managers' ids, or [undefined] for one.
  */
 export async function loadOlderDone(managers: (string | undefined)[]): Promise<void> {
+  const owner = readCredentialOwner();
   const asks = managers.filter((m) => historyNext.get(m ?? "") !== null);
   if (state.historyLoading || !asks.length) return;
   set({ historyLoading: true });
@@ -260,9 +273,11 @@ export async function loadOlderDone(managers: (string | undefined)[]): Promise<v
     }
     try {
       const r = await api<{ items?: InboxItem[]; next?: DoneCursor }>(`/inbox/done?${q}`, { headers: itemHeaders(m) });
+      if (owner !== readCredentialOwner()) return [];
       historyNext.set(m ?? "", r.next ?? null);
       return (r.items ?? []).map((it) => (m && !it.manager ? { ...it, manager: m } : it));
     } catch (e) {
+      if (owner !== readCredentialOwner()) return [];
       if (e instanceof ApiError && (e.status === 404 || e.status === 405)) {
         historyNext.set(m ?? "", null);
         return [];
@@ -270,6 +285,7 @@ export async function loadOlderDone(managers: (string | undefined)[]): Promise<v
       throw e;
     }
   }));
+  if (owner !== readCredentialOwner()) return;
   const got = pages.flatMap((p) => (p.status === "fulfilled" ? p.value : []));
   const errors: Record<string, string> = { ...state.historyError };
   pages.forEach((p, i) => {
@@ -288,7 +304,11 @@ export async function loadOlderDone(managers: (string | undefined)[]): Promise<v
 }
 
 /** Only the Inbox view reads day counts and pages of a group. Keep its updates confined to Done. */
-export function updateDoneHistory(patch: Partial<Pick<InboxState, "doneDays" | "history" | "historyError" | "groupLoading" | "groupComplete">>) {
+export function updateDoneHistory(
+  patch: Partial<Pick<InboxState, "doneDays" | "history" | "historyError" | "groupLoading" | "groupComplete">>,
+  owner?: string,
+) {
+  if (owner !== undefined && owner !== readCredentialOwner()) return;
   set(patch);
 }
 
@@ -312,21 +332,23 @@ export function pastListed(manager: string | undefined, range: { start: number; 
 
 /** Keep a named item outside the list's cursor, including folded rows and older Done items. */
 export function loadRoutedItem(id: string, manager: string | undefined): Promise<void> {
+  const owner = readCredentialOwner();
   const key = inboxLookupKey({ id, manager });
   const asked = routesAsked.get(key);
   if (asked) return asked;
   set({ routing: [...state.routing, key] });
   const read = api<InboxItem>(itemPath(id), { headers: stampedHeaders(manager), skipManagerSelection: true })
     .then((r) => {
+      if (owner !== readCredentialOwner()) return;
       const it = r?.id === id ? (manager && !r.manager ? { ...r, manager } : r) : undefined;
       if (!it || (manager && !sameManager(manager, it.manager))) {
-        routesAsked.delete(key);
+        if (routesAsked.get(key) === read) routesAsked.delete(key);
         return;
       }
       if (!state.history.some((x) => sameItem(x, it)) && !listed(it)) set({ history: [...state.history, it] });
     })
-    .catch(() => { routesAsked.delete(key); })
-    .finally(() => set({ routing: state.routing.filter((x) => x !== key) }));
+    .catch(() => { if (routesAsked.get(key) === read) routesAsked.delete(key); })
+    .finally(() => { if (owner === readCredentialOwner()) set({ routing: state.routing.filter((x) => x !== key) }); });
   routesAsked.set(key, read);
   return read;
 }
@@ -382,16 +404,19 @@ function reconcileSuggestionItem(ref: InboxItem, fresh: InboxItem, observed = st
 }
 
 async function readSuggestionItem(item: InboxItem): Promise<void> {
+  const owner = readCredentialOwner();
   const snapshot = suggestionSnapshot(item);
   const observed = state.uncertainReplies;
   try {
     const fresh = await api<InboxItem>(itemPath(item.id), { headers: itemRequest(item) });
+    if (owner !== readCredentialOwner()) return;
     reconcileSuggestionItem(snapshot, fresh, observed);
   } catch { /* The local uncertain hint stays; a failed GET cannot authorize another send. */ }
 }
 
 /** Run only the displayed suggestion version; reconcile its outcome with updates received while it was in flight. */
 export async function suggestionAct(item: InboxItem, action: SuggestionAction, text?: string, due?: string, expectedVersion = item.suggestion?.version, selectedSender?: string, onError?: (code?: string) => void, agentOptions?: AgentConfirmOptions): Promise<boolean> {
+  const owner = readCredentialOwner();
   const current = suggestionSnapshot(item);
   const s = current.suggestion;
   const key = itemKey(current);
@@ -407,6 +432,7 @@ export async function suggestionAct(item: InboxItem, action: SuggestionAction, t
   try {
     // A Retry confirms the frozen server payload; it never submits the current editor's draft as a new send.
     const r = await actOnSuggestion(itemPath(current.id), s.version, action, confirmation && attempt ? undefined : text, undefined, current.manager, due, confirmation ? selectedSender : undefined, action === "confirm" && s.kind === "agent" && !s.handback ? agentOptions : undefined);
+    if (owner !== readCredentialOwner()) return false;
     if (r.ok) {
       if (r.item?.id === current.id) reconcileSuggestionItem(current, r.item);
       toast(actedText(s, action, agentOptions), "ok");
@@ -431,6 +457,7 @@ export async function suggestionAct(item: InboxItem, action: SuggestionAction, t
             version: s.version, status: "unknown", retryable: false, text: sentText, at: new Date().toISOString(), conversation: s.conversation,
           } } });
           if (!r.item || !reconcileSuggestionItem(current, r.item)) await readSuggestionItem(current);
+          if (owner !== readCredentialOwner()) return false;
         }
       } else if (r.item) {
         reconcileSuggestionItem(current, r.item);
@@ -441,7 +468,7 @@ export async function suggestionAct(item: InboxItem, action: SuggestionAction, t
     }
     return false;
   } finally {
-    set({ sending: state.sending.filter((x) => x !== key) });
+    if (owner === readCredentialOwner()) set({ sending: state.sending.filter((x) => x !== key) });
   }
 }
 

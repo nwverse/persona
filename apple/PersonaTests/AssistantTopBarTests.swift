@@ -849,7 +849,7 @@ struct AssistantTopBarTests {
         #expect(trailingBody.contains(".connectionDetails($showLink)"))
 
         // Sidebar grid tiles reuse the opaque high-contrast `TabBarCount` badge instead of translucent accentTint.
-        let sidebarSource = try String(contentsOf: appleRoot.appending(path: "Persona/Views/Assistant/AssistantSidebar.swift"), encoding: .utf8)
+        let sidebarSource = try String(contentsOf: appleRoot.appending(path: "Persona/Views/Assistant/AssistantSidebarSupportingViews.swift"), encoding: .utf8)
         let tileStart = try #require(sidebarSource.range(of: "private func duoGridTile("))
         let tileEnd = try #require(sidebarSource.range(of: "private func duoGridMoreMenu("))
         let tileBody = String(sidebarSource[tileStart.lowerBound..<tileEnd.lowerBound])
@@ -862,6 +862,8 @@ struct AssistantTopBarTests {
         #expect(capsuleSource.contains("Theme.Size.avatarXL"))
 
         let chatSource = try String(contentsOf: appleRoot.appending(path: "Persona/Views/Chat/ChatView.swift"), encoding: .utf8)
+            + "\n"
+            + (try String(contentsOf: appleRoot.appending(path: "Persona/Views/Chat/ChatHeaderBar.swift"), encoding: .utf8))
             + "\n"
             + (try String(contentsOf: appleRoot.appending(path: "Persona/Views/Chat/ChatChromeModifiers.swift"), encoding: .utf8))
         #expect(chatSource.contains("ConversationCapsuleTopBar("))

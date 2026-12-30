@@ -14,6 +14,7 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/devicewire"
+	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/assistant/tuisubmit"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -47,22 +48,18 @@ func checkQueueReports(t *testing.T, path string, want ...string) {
 	}
 }
 
-type exitingQueue struct{ *failedQueue }
-
-func (q exitingQueue) W122WriteAgain(context.Context, any, W122QueueItem) error {
-	if len(q.queue) == 0 {
-		os.Exit(17)
-	}
-	return errors.New("expected all cancellations before rewrite")
-}
-
 func TestClaudeQueueExitBeforeRewrite(t *testing.T) {
 	const child = "PERSONA_TEST_QUEUE_EXIT_PATH"
 	if path := os.Getenv(child); path != "" {
-		q := failureQueue("A", "B")
+		q := failureQueueOf(agentexec.ProcessInput{DeliveryID: "photo", Content: tagged("A"), Images: []proto.Image{{Mime: "image/png", Data: "iVBORw0KGgo="}}},
+			agentexec.ProcessInput{Text: "B", DeliveryID: "B", Content: tagged("B")})
 		q.path = path
-		q.queue[0] = NewW122QueueItem("A", "", []proto.Image{{Mime: "image/png", Data: "iVBORw0KGgo="}}, false, nil).WithDeliveryID("photo")
-		_, err := W122QueueEdit(exitingQueue{q}, t.Context(), "s", []int{1, 0}, nil)
+		q.again = func(string) {
+			if len(q.tags) == 0 { // all cancelled, none rewritten
+				os.Exit(17)
+			}
+		}
+		err := q.edit(t.Context(), []int{1, 0}, nil)
 		t.Fatalf("did not exit before rewrite: %v", err)
 	}
 	path := filepath.Join(t.TempDir(), "inputs.json")
@@ -89,8 +86,8 @@ func TestClaudeQueueReportsOnlyUnresolved(t *testing.T) {
 	q.path = filepath.Join(t.TempDir(), "inputs.json")
 	q.failAt = "C"
 	err := q.urgent(t.Context())
-	if !UrgentAccepted(err) || !slices.Equal(q.ids(), []string{"U", "A"}) {
-		t.Fatalf("queue %v, error %v", q.ids(), err)
+	if !UrgentAccepted(err) || !slices.Equal(q.queued(), []string{"U", "A"}) {
+		t.Fatalf("queue %v, error %v", q.queued(), err)
 	}
 	checkQueueReports(t, q.path, "C")
 }
@@ -101,77 +98,51 @@ func TestClaudeQueueStageFailureBeforeCancel(t *testing.T) {
 	if err := os.WriteFile(filepath.Dir(q.path), nil, 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := q.urgent(t.Context()); err == nil || !slices.Equal(q.ids(), []string{"A", "C"}) {
-		t.Fatalf("queue %v, error %v", q.ids(), err)
+	if err := q.urgent(t.Context()); err == nil || !slices.Equal(q.queued(), []string{"A", "C"}) {
+		t.Fatalf("queue %v, error %v", q.queued(), err)
 	}
-}
-
-type serialQueue struct {
-	*failedQueue
-	mu             sync.Mutex
-	entered        chan struct{}
-	paused, resume chan struct{}
-}
-
-func (q *serialQueue) W122WritesTake(id string) func() {
-	q.entered <- struct{}{}
-	q.mu.Lock()
-	unlock := q.expectedQueue.W122WritesTake(id)
-	return func() { unlock(); q.mu.Unlock() }
-}
-
-func (q *serialQueue) W122WriteAgain(ctx context.Context, raw any, item W122QueueItem) error {
-	if item.ID() == "C" {
-		close(q.paused)
-		<-q.resume
-	}
-	return q.failedQueue.W122WriteAgain(ctx, raw, item)
 }
 
 func TestClaudeQueueWithdrawalDuringRewrite(t *testing.T) {
-	q := &serialQueue{failedQueue: failureQueue("A", "C"), entered: make(chan struct{}), paused: make(chan struct{}), resume: make(chan struct{})}
+	q := failureQueue("A", "C")
+	var writes sync.Mutex // the lock the node holds around an edit
+	entered, paused, resume := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	q.again = func(tag string) {
+		if tag == "C" {
+			close(paused)
+			<-resume
+		}
+	}
 	q.path = filepath.Join(t.TempDir(), "inputs.json")
 	move, withdraw := make(chan error, 1), make(chan error, 1)
 	edit := func(keep []int, result chan error) {
-		_, err := W122QueueEdit(q, t.Context(), "s", keep, []string{"A", "C"})
-		result <- err
+		entered <- struct{}{}
+		writes.Lock()
+		defer writes.Unlock()
+		result <- q.edit(t.Context(), keep, []string{"A", "C"})
 	}
 	go edit([]int{1, 0}, move)
-	<-q.entered
-	<-q.paused
+	<-entered
+	<-paused
 	go edit([]int{1}, withdraw)
-	<-q.entered
-	close(q.resume)
+	<-entered
+	close(resume)
 	if err := <-move; err != nil {
 		t.Fatal(err)
 	}
-	if err := <-withdraw; refusalCode(err) != "queue_changed" || !slices.Equal(q.ids(), []string{"C", "A"}) {
-		t.Fatalf("stale withdrawal %v, queue %v", err, q.ids())
+	if err := <-withdraw; refusalCode(err) != "queue_changed" || !slices.Equal(q.queued(), []string{"C", "A"}) {
+		t.Fatalf("stale withdrawal %v, queue %v", err, q.queued())
 	}
 	checkQueueReports(t, q.path)
-}
-
-type interruptedUrgent struct{ urgentProc }
-
-func (p interruptedUrgent) Cancel(ctx context.Context, id string) (bool, error) {
-	ok, err := p.expectedProc.Cancel(ctx, id)
-	if id == "B" {
-		return false, nil
-	} // Claude consumed it before the request arrived.
-	return ok, err
-}
-func (p interruptedUrgent) WriteUrgent(context.Context, any) error {
-	return errors.New("lost write receipt")
 }
 
 func TestClaudeUrgentWriteFailureSkipsTaken(t *testing.T) {
 	q := failureQueue("A", "B", "C")
 	q.path = filepath.Join(t.TempDir(), "inputs.json")
-	defer q.W122WritesTake("s")()
-	proc := interruptedUrgent{urgentProc{expectedProc{q: q.expectedQueue}}}
-	err := W122QueueWriteUrgent(q, t.Context(), proc, "U")
-	if err == nil || UrgentAccepted(err) || !strings.Contains(err.Error(), "urgent input write unconfirmed") || !slices.Equal(q.ids(), []string{"A", "C"}) {
-		t.Fatalf("queue %v, error %v", q.ids(), err)
+	q.taken, q.urgentErr = "B", errors.New("lost write receipt") // Claude consumed B before the request arrived.
+	err := q.urgent(t.Context())
+	if err == nil || UrgentAccepted(err) || !strings.Contains(err.Error(), "urgent input write unconfirmed") || !slices.Equal(q.queued(), []string{"A", "C"}) {
+		t.Fatalf("queue %v, error %v", q.queued(), err)
 	}
 	checkQueueReports(t, q.path)
 }
@@ -195,14 +166,14 @@ func TestClaudeQueueWhileFallbackOwnsJournal(t *testing.T) {
 	defer bridge.Close()
 	q := failureQueue("A", "C")
 	q.path = tuisubmit.QueuePath(path)
-	if _, err := W122QueueEdit(q, t.Context(), "s", []int{1, 0}, nil); err != nil || !slices.Equal(q.ids(), []string{"C", "A"}) {
-		t.Fatalf("move: queue %v, error %v", q.ids(), err)
+	if err := q.edit(t.Context(), []int{1, 0}, nil); err != nil || !slices.Equal(q.queued(), []string{"C", "A"}) {
+		t.Fatalf("move: queue %v, error %v", q.queued(), err)
 	}
-	if err := q.urgent(t.Context()); err != nil || !slices.Equal(q.ids(), []string{"U", "C", "A"}) {
-		t.Fatalf("urgent: queue %v, error %v", q.ids(), err)
+	if err := q.urgent(t.Context()); err != nil || !slices.Equal(q.queued(), []string{"U", "C", "A"}) {
+		t.Fatalf("urgent: queue %v, error %v", q.queued(), err)
 	}
-	if _, err := W122QueueEdit(q, t.Context(), "s", []int{0, 2}, nil); err != nil || !slices.Equal(q.ids(), []string{"U", "A"}) {
-		t.Fatalf("withdraw: queue %v, error %v", q.ids(), err)
+	if err := q.edit(t.Context(), []int{0, 2}, nil); err != nil || !slices.Equal(q.queued(), []string{"U", "A"}) {
+		t.Fatalf("withdraw: queue %v, error %v", q.queued(), err)
 	}
 	q.failAt = "A"
 	if err := q.urgent(t.Context()); !UrgentAccepted(err) {
@@ -232,10 +203,10 @@ func TestClaudeQueueBrokenPipeAtEachRestore(t *testing.T) {
 			if tc.urgent {
 				err = q.urgent(t.Context())
 			} else {
-				_, err = W122QueueEdit(q, t.Context(), "s", []int{1, 0}, nil)
+				err = q.edit(t.Context(), []int{1, 0}, nil)
 			}
-			if err == nil || UrgentAccepted(err) != tc.urgent || !slices.Equal(q.ids(), tc.queued) {
-				t.Fatalf("queue %v, error %v", q.ids(), err)
+			if err == nil || UrgentAccepted(err) != tc.urgent || !slices.Equal(q.queued(), tc.queued) {
+				t.Fatalf("queue %v, error %v", q.queued(), err)
 			}
 			checkQueueReports(t, base, tc.pending...)
 		})

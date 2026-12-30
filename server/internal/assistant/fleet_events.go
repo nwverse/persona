@@ -247,7 +247,7 @@ func (s *Service) endNodeInteraction(p nodeInteractionEnd, status, preparedText 
 	case cardbook.NodeEndCard:
 		if p.CreatedAt.IsZero() {
 			s.recordEnd(p.ID, status, resolution)
-			s.finishInteraction(p.ID)
+			s.FinishInteraction(p.ID)
 			return
 		}
 		if err := s.recordEndOccurrenceStrict(ix, status, resolution); err != nil {
@@ -272,7 +272,7 @@ func (s *Service) endNodeInteraction(p nodeInteractionEnd, status, preparedText 
 		cancel()
 		if err == nil && !protected {
 			s.recordEnd(p.ID, status, resolution)
-			s.finishInteraction(p.ID)
+			s.FinishInteraction(p.ID)
 			return
 		}
 	}
@@ -318,7 +318,7 @@ func (s *Service) endNodeInteraction(p nodeInteractionEnd, status, preparedText 
 	}
 	if p.CreatedAt.IsZero() {
 		s.recordEnd(p.ID, status, resolution)
-		s.finishInteraction(p.ID)
+		s.FinishInteraction(p.ID)
 	}
 }
 
@@ -793,12 +793,16 @@ func (s *Service) fleetUpReset(ctx context.Context, resetSent bool) {
 // FleetEvent takes the hub's fleet.* events.
 func (s *Service) FleetEvent(ctx context.Context, name string, params json.RawMessage) bool {
 	switch name {
-	case assistantwire.EventFleetSessionsResync:
+	case assistantwire.EventFleetSessionsResync, assistantwire.EventFleetArchivedResync:
 		var p assistantwire.FleetSessionsResync
 		if json.Unmarshal(params, &p) == nil && p.MachineID != "" {
 			machine := string(p.MachineID)
 			s.fleet.sentMu.Lock()
-			s.fleet.sent.Forget(machine)
+			if name == assistantwire.EventFleetArchivedResync {
+				s.fleet.sent.ForgetArchived(machine)
+			} else {
+				s.fleet.sent.Forget(machine)
+			}
 			s.fleet.sentMu.Unlock()
 			s.publishSessions(machine)
 		}
@@ -869,6 +873,11 @@ func (s *Service) FleetEvent(ctx context.Context, name string, params json.RawMe
 		if json.Unmarshal(params, &p) == nil && p.InteractionID != "" {
 			s.markInteractionSeen(ctx, string(p.InteractionID))
 		}
+	case assistantwire.EventPhoneToolsChanged:
+		s.phoneKept.Invalidate()
+		s.mcpChanges.Notify()
+	case assistantwire.EventDevicesChanged:
+		s.invalidateDevicesList()
 	case assistantwire.EventArtifactDraftSettled, assistantwire.EventArtifactStateSettled:
 		// Settlement belongs to the manager's port, including work admitted before a live switch.
 		if wp := s.origins.publishing; wp != nil {

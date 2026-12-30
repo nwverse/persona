@@ -3,6 +3,7 @@ package assistant
 import (
 	"context"
 	"errors"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/update"
 	"testing"
 	"time"
@@ -13,6 +14,16 @@ import (
 )
 
 // assertReadonlyUnsupported asserts err is the coded read-only fail-closed refusal
+// keepFeed puts one item in conversation's feed, as the manager does.
+func keepFeed(t testing.TB, s *Service, conversation, kind, ref string, body any, at time.Time) assistantwire.FeedItem {
+	t.Helper()
+	it, err := s.appendFeedAt(t.Context(), conversation, kind, ref, body, at)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return it
+}
+
 // (rpc.Error code "readonly_unsupported") from the unified capability resolve.
 func assertReadonlyUnsupported(t *testing.T, err error) {
 	t.Helper()
@@ -117,3 +128,18 @@ const (
 	deployedCommitsName   = update.DeployedCommitsName
 	deployedCommitsHeader = update.DeployedCommitsHeader
 )
+
+// linkedPRItem is a GitHub PR thread linked to task todo, a new comment just received.
+func linkedPRItem(s *Service, todo, last, preview string) *record.InboxItem {
+	if todo != "" { // its task delivers the PR: only a delivered PR's thread reaches a task
+		s.setTaskStage(context.Background(), todo, "review", linkedPRURL)
+	}
+	b := &s.inbox
+	b.Hold()
+	defer b.Release()
+	it := &record.InboxItem{ID: "github:pr12", Source: "github", Kind: "author", Title: "fix: login crash", Sender: "maintainer",
+		UpdatedAt: time.Now(), Connector: &InboxConnector{Thread: "example/repo#12", URL: linkedPRURL},
+		Agent: &record.InboxAgent{State: record.AgentQueued, TodoID: todo}}
+	receive(b, it, last, preview, 1)
+	return it
+}

@@ -10,6 +10,8 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/conversation/archive"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/settings/promptprofile"
+	"github.com/nwverse/persona/server/internal/assistant/settings/timezone"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -510,10 +512,13 @@ func (h *visibleBackgroundSend) DeviceCall(ctx context.Context, p DeviceCall) (j
 	return res, nil
 }
 func TestLegacyBackgroundReviewWaitsForVisibleNoticeGrant(t *testing.T) {
-	s, f, todo := newBackgroundService(t)
-	withBackgroundBG1(t, s, f)
+	// Install the wrapper before the service starts reading the hub.
+	f := newFakeHub()
+	f.sessions["box"], f.settings, f.made = nil, &Settings{Zone: timezone.Named("Asia/Shanghai")}, 100
 	h := &visibleBackgroundSend{Hub: f, started: make(chan struct{}), release: make(chan struct{})}
-	setHub(s, h)
+	s, todo := newSupervisedServiceOnHub(t, f, nil, Options{Hub: h})
+	s.noBackground = false
+	withBackgroundBG1(t, s, f)
 	var releaseOnce sync.Once
 	unblock := func() { releaseOnce.Do(func() { close(h.release) }) }
 	defer unblock()
@@ -902,7 +907,7 @@ func TestGoldenBackgroundSupervisor(t *testing.T) {
 	bare := claudeMDHub(Device{ID: "server", Name: "服务器", Kind: "local"})
 	s := newTestService(t, bare)
 	s.knowledge = newKnowledge(s, &knowledge.Options{Dir: t.TempDir()})
-	setSettings(t, s, func(v *Settings) { v.PromptRuntimeSlim = ptr(false) })
+	setSettings(t, s, func(v *Settings) { v.Prompt.Turn(promptprofile.RuntimeSlimKey, false) })
 	off := s.claudeMD(context.Background(), "server", false)
 	s.noBackground = false
 	on := s.claudeMD(context.Background(), "server", false)

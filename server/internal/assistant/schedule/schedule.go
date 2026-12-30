@@ -487,6 +487,8 @@ type ScheduleRun struct {
 	ConclusionRelayed bool      `json:"conclusion_relayed,omitempty"`
 	QuietRev          int64     `json:"quiet_rev,omitempty"`
 	QuietAt           time.Time `json:"quiet_at,omitzero"`
+	// OwnerAnswer correlates an asynchronous question with the exact relay that answers it. Private to the scheduler.
+	OwnerAnswer ownerAnswerReceipt `json:"owner_answer,omitzero"`
 	// WaitingAtExit records a concrete request at the end of observation, not a live card.
 	WaitingAtExit bool `json:"waiting_at_exit,omitempty"`
 	// ProgressSaved is projected from StateClaim only for run history.
@@ -2777,7 +2779,8 @@ func (c *Component) updateRunResult(ctx context.Context, r ScheduleRun, status, 
 	previous := sc.Runs[i]
 	if expected != nil && (ctx.Err() != nil || sc.writerEpoch != writerEpoch(c.store()) || previous.Phase != assistantwire.ScheduleUnconfirmed ||
 		previous.DeliveryUnknown || previous.Retried || previous.RefID != expected.RefID || !previous.At.Equal(expected.At) ||
-		previous.MachineID != expected.MachineID || previous.SessionID != expected.SessionID) {
+		previous.MachineID != expected.MachineID || previous.SessionID != expected.SessionID ||
+		previous.OwnerAnswer != expected.OwnerAnswer || previous.WaitingAtExit != expected.WaitingAtExit || previous.StateClaim != expected.StateClaim) {
 		sc.Mu.Unlock()
 		return false, nil
 	}
@@ -3055,12 +3058,20 @@ func (s *Component) SessionBusy(ctx context.Context, machine, id string) bool {
 // whether a conversation is on a turn or waits on the user reads this: sessionBusy and the watch of a sent turn.
 func (s *Component) ownSession(ctx context.Context, machine, id string) (proto.Session, bool) {
 	c, ok := s.host.Session(ctx, machine, id)
-	if ok && c.State == proto.StateNeedsYou {
+	if ok && c.State == proto.StateNeedsYou && !waitingOwnerInput(c) {
 		if state, only := s.stateWithoutManagerCards(machine, id); only {
 			c.State, c.PendingInteractions = state, 0
 		}
 	}
 	return c, ok
+}
+
+// Kept and held messages can wait without a logical delivery reason. Both the
+// fetched row and the fresh decorated row must be clear before dropping a wait.
+func waitingOwnerInput(row proto.Session) bool {
+	return row.Undelivered != nil && slices.ContainsFunc(*row.Undelivered, func(m proto.UndeliveredMessage) bool {
+		return m.State == proto.UndeliveredWaiting
+	})
 }
 
 // stateWithoutManagerCards reads the underlying row only if no synchronous question
@@ -3069,7 +3080,7 @@ func (s *Component) ownSession(ctx context.Context, machine, id string) (proto.S
 // owner's input that has not gone in still read needs_you or working.
 func (c *Component) stateWithoutManagerCards(machine, id string) (state string, only bool) {
 	d, ok := c.host.DecoratedSession(machine, id)
-	if !ok || d.PendingInteractions <= 0 || d.AwaitsReply || strings.TrimSpace(d.Asks) != "" ||
+	if !ok || d.PendingInteractions <= 0 || waitingOwnerInput(d) || d.AwaitsReply || strings.TrimSpace(d.Asks) != "" ||
 		d.Status == proto.StatusUnknown || d.Status == proto.StatusOffline || c.questions.OwnQuestionOut(machine, id) {
 		return "", false
 	}
@@ -3376,7 +3387,13 @@ func (c *Component) WatchScheduledRun(run ScheduleRun, t Task, m assistantwire.D
 	// The draft never outlives its watcher. A watch that ends without a verdict on the run (it timed out, or the run
 	// waits for the owner) saves what the run already staged; every other exit drops it as before (#42882).
 	saveStagedState := false
-	defer func() { c.closeTaskStateDraft(t.StateRunKey, run, saveStagedState) }()
+	defer func() {
+		c.closeTaskStateDraft(t.StateRunKey, run, saveStagedState)
+		// A fast answer can finish before the observation of the first turn is saved.
+		if run.WaitingAtExit && c.ownerAnswer(run.ID).Delivery != "" {
+			c.ReconcileRun(c.host.RunCtx(), run.MachineID, run.SessionID)
+		}
+	}()
 	c.RegisterFailureNoticeRun(t, run) // a directly watched run (tests, an older path) is ordered too
 	var watch ScheduledRunWatch
 	if len(opts) > 0 {
@@ -3542,6 +3559,13 @@ func (c *Component) WatchScheduledRun(run ScheduleRun, t Task, m assistantwire.D
 			finishUnknown("watch_timeout")
 			return
 		}
+		// An asynchronous question does not occupy the conversation. Its own
+		// first reply still cannot complete the work that depends on the answer.
+		if t.StateRunKey != "" && c.ownerAnswer(run.ID).Card != "" {
+			saveStagedState, run.WaitingAtExit = true, true
+			unconfirmed()
+			return
+		}
 		ctx, cancelVerify = context.WithTimeout(baseCtx, runWatchVerifyTimeout)
 		text = c.LastTurnAPIError(ctx, m.ID, run.SessionID)
 		failedSession, hasSession = c.ownSession(ctx, m.ID, run.SessionID)
@@ -3672,9 +3696,7 @@ func (c *Component) WatchScheduledRun(run ScheduleRun, t Task, m assistantwire.D
 					return
 				}
 			}
-			if t.StateNote.Rev() != 0 && run.Conversation == "resumed" {
-				run.ToolRecovery.ShellOnly = shellOnlyTurn(run, verifiedItems)
-			}
+			run.ToolRecovery.ShellOnly = shellOnlyTurn(run, verifiedItems)
 			var checksKnown bool
 			if text, checksKnown = c.questionCheckFailure(ctx, run); !checksKnown {
 				saveStagedState = true

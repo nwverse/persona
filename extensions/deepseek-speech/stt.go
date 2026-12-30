@@ -64,7 +64,7 @@ func transcribeWAV(ctx context.Context, client *http.Client, endpoint, key strin
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, &body)
 	if err != nil {
-		return sttResult{}, &failure{service: serviceASR, kind: failInvalidURL, err: err}
+		return sttResult{}, scrubError(&failure{service: serviceASR, kind: failInvalidURL, err: err}, key)
 	}
 	req.Header.Set("Content-Type", mw.FormDataContentType())
 	if key != "" {
@@ -74,28 +74,29 @@ func transcribeWAV(ctx context.Context, client *http.Client, endpoint, key strin
 	resp, err := client.Do(req)
 	if err != nil {
 		closeResponseBody(resp)
-		return sttResult{}, &failure{service: serviceASR, kind: failNetwork, err: err}
+		return sttResult{}, scrubError(&failure{service: serviceASR, kind: failNetwork, err: err}, key)
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		msg := readErrorMessage(resp.Body)
-		return sttResult{}, &failure{
+		kind, msg := readClassifiedErrorMessage(resp.StatusCode, resp.Body, key)
+		return sttResult{}, scrubError(&failure{
 			service: serviceASR,
-			kind:    classifyHTTP(resp.StatusCode, msg),
+			kind:    kind,
 			status:  resp.StatusCode,
 			msg:     msg,
-		}
+		}, key)
 	}
 
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, sttResponseLimit+1))
 	if err != nil {
-		return sttResult{}, &failure{service: serviceASR, kind: failNetwork, err: err}
+		return sttResult{}, scrubError(&failure{service: serviceASR, kind: failNetwork, err: err}, key)
 	}
 	if len(raw) > sttResponseLimit {
 		return sttResult{}, &failure{service: serviceASR, kind: failFailed, msg: "transcription response exceeded 4 MiB"}
 	}
-	return parseSTTResponse(raw, resp.StatusCode, chunkStart, chunkDur)
+	res, err := parseSTTResponse(raw, resp.StatusCode, chunkStart, chunkDur, key)
+	return res, scrubError(err, key)
 }
 
 func isNonEmptyJSONError(raw json.RawMessage) bool {
@@ -147,7 +148,7 @@ func errorBodyStatus(obj map[string]json.RawMessage, fallback int) int {
 	return fallback
 }
 
-func parseSTTResponse(raw []byte, statusCode int, chunkStart, chunkDur float64) (sttResult, error) {
+func parseSTTResponse(raw []byte, statusCode int, chunkStart, chunkDur float64, tokens ...string) (sttResult, error) {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
 		// An empty, null or 204 answer to an uploaded speech chunk is an
@@ -167,26 +168,27 @@ func parseSTTResponse(raw []byte, statusCode int, chunkStart, chunkDur float64) 
 	}
 	if errRaw, hasErr := obj["error"]; hasErr && isNonEmptyJSONError(errRaw) {
 		effStatus := errorBodyStatus(obj, statusCode)
-		msg := readErrorMessage(bytes.NewReader(trimmed))
-		if msg == "" {
-			msg = cut(string(bytes.TrimSpace(errRaw)), 200)
+		rawMsg := readRawErrorMessage(bytes.NewReader(trimmed))
+		if rawMsg == "" {
+			rawMsg = string(bytes.TrimSpace(errRaw))
 		}
+		kind, msg := classifyAndCutErrorMessage(effStatus, rawMsg, tokens...)
 		return sttResult{}, &failure{
 			service: serviceASR,
-			kind:    classifyHTTP(effStatus, msg),
+			kind:    kind,
 			status:  effStatus,
 			msg:     msg,
 		}
 	}
 	if _, hasText := obj["text"]; !hasText {
 		effStatus := errorBodyStatus(obj, statusCode)
-		msg := readErrorMessage(bytes.NewReader(trimmed))
+		kind, msg := readClassifiedErrorMessage(effStatus, bytes.NewReader(trimmed), tokens...)
 		if msg == "" {
 			msg = "unexpected JSON response without transcription text"
 		}
 		return sttResult{}, &failure{
 			service: serviceASR,
-			kind:    classifyHTTP(effStatus, msg),
+			kind:    kind,
 			status:  effStatus,
 			msg:     msg,
 		}

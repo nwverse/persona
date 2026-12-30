@@ -8,36 +8,30 @@ import (
 	"slices"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/assistant/tuisubmit"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
-// WithDeliveryID keeps the original client identity separate from the CLI
-// lifecycle UUID. The latter changes on every rewrite.
-func (q W122QueueItem) WithDeliveryID(id string) W122QueueItem {
-	if id != "" {
-		q.delivery = id
-	}
-	return q
-}
-
 type queueChange struct {
-	items   []W122QueueItem
-	pending map[string]bool
+	items   []agentexec.ProcessInput
+	pending map[agentexec.MessageID]bool
 	finish  func([]string) error
 }
 
-func stageChange(ctx context.Context, d W122QueueDeps, id string, items []W122QueueItem) (*queueChange, error) {
-	c := &queueChange{items: items, pending: map[string]bool{}}
+// stageChange records items under their original client identities. The CLI
+// lifecycle UUID changes on every rewrite.
+func stageChange(ctx context.Context, journal string, items []agentexec.ProcessInput) (*queueChange, error) {
+	c := &queueChange{items: items, pending: map[agentexec.MessageID]bool{}}
 	var lines []json.RawMessage
 	for _, item := range items {
-		line, err := json.Marshal(map[string]any{"uuid": item.id, "sent_at": time.Now(), "client_msg_id": item.delivery, "text": item.text, "images": item.images})
+		line, err := json.Marshal(map[string]any{"uuid": string(item.ID), "sent_at": time.Now(), "client_msg_id": item.DeliveryID, "text": item.Text, "images": item.Images})
 		if err != nil {
 			return nil, err
 		}
 		lines = append(lines, line)
 	}
-	finish, err := tuisubmit.StageQueueChange(ctx, d.W122JournalPath(id), lines)
+	finish, err := tuisubmit.StageQueueChange(ctx, journal, lines)
 	if err != nil {
 		return nil, err
 	}
@@ -58,15 +52,15 @@ func (c *queueChange) settle(accepted bool, failures ...error) error {
 	cause := errors.Join(failures...)
 	var ids []string
 	for _, item := range c.items {
-		if c.pending[item.id] {
-			ids = append(ids, item.delivery)
+		if c.pending[item.ID] {
+			ids = append(ids, item.DeliveryID)
 		}
 	}
 	if err := c.finish(ids); err != nil {
 		cause = errors.Join(cause, err)
 		ids = nil
 		for _, item := range c.items {
-			ids = append(ids, item.delivery)
+			ids = append(ids, item.DeliveryID)
 		}
 	}
 	if cause == nil {
@@ -89,39 +83,39 @@ func (c *queueChange) settle(accepted bool, failures ...error) error {
 
 // Cancel from the tail. If a cancellation fails, the untouched prefix is
 // already in place and the confirmed suffix can simply be appended.
-func insertUrgent(d W122QueueDeps, ctx context.Context, q W122QueueProc, in any, items []W122QueueItem) error {
-	c, err := stageChange(ctx, d, q.ID(), items)
+func (p *Process) insertUrgent(ctx context.Context, in agentexec.ProcessInput, items []agentexec.ProcessInput, journal string) (requeued bool, err error) {
+	c, err := stageChange(ctx, journal, items)
 	if err != nil {
-		return err
+		return false, err
 	}
-	defer d.W122NotifySessions()
-	var displaced []W122QueueItem
+	var displaced []agentexec.ProcessInput
 	var cause error
 	for _, w := range slices.Backward(items) {
-		ok, err := q.Cancel(ctx, w.ID())
+		ok, err := p.CancelQueued(ctx, string(w.ID))
+		if ok || err != nil {
+			c.pending[w.ID] = true
+		}
 		if err != nil {
-			c.pending[w.id] = true
 			cause = err
 			break
 		}
 		if ok {
 			displaced = append(displaced, w)
-			c.pending[w.id] = true
 		}
 	}
 	accepted := false
 	if cause == nil {
-		cause = q.WriteUrgent(ctx, in)
+		cause = p.WriteInput(in)
 		accepted = cause == nil
 	}
 	for _, w := range slices.Backward(displaced) {
-		if err := d.W122WriteAgain(ctx, q.Raw(), w); err != nil {
+		if err := p.WriteQueuedAgain(w); err != nil {
 			cause = errors.Join(cause, err)
 			continue
 		}
-		delete(c.pending, w.id)
+		delete(c.pending, w.ID)
 	}
-	return c.settle(accepted, cause)
+	return true, c.settle(accepted, cause)
 }
 
 // CancellationResult distinguishes a negative answer from a missing one.

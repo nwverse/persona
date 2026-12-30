@@ -28,7 +28,7 @@ func NewRetiredBackfillFacts(evidence, switchOff, moduleOff, occupied, retained,
 }
 
 // RetiredBackfillShouldWrite is the single decision for the one-time missing-row
-// backfill. It writes only for a server that really ran the default-on built-in
+// backfill. It writes only for a server that would have received the default-on built-in
 // and where no owner choice, module switch, slot occupant or uninstall trace
 // forbids the row. Evidence that cannot be read is an error from the store, not
 // a decision here; the next start retries.
@@ -37,7 +37,7 @@ func RetiredBackfillShouldWrite(f RetiredBackfillFacts) bool {
 }
 
 // RetiredEvidenceKind is the closed set of durable proofs that a server
-// really ran a built-in before its compiled copy retired. Core knows only
+// qualifies for a missing installation after retirement. Core knows only
 // these kinds; the composition root supplies the concrete setting key,
 // connector or table reference in the data list. The values are plain strings
 // (an untyped const set) rather than a named primitive type, which the
@@ -46,6 +46,9 @@ const (
 	// RetiredEvidenceDefaultOnReceipt is the migrations.default_on_builtin.<id>
 	// boolean the old default-on bootstrap claimed when it ran.
 	RetiredEvidenceDefaultOnReceipt = "default_on_receipt"
+	// RetiredEvidencePriorManager covers defaults an older manager would
+	// have received by upgrading through the built-in releases.
+	RetiredEvidencePriorManager = "prior_manager"
 	// RetiredEvidenceSettingKey proves use through a settings row the owner
 	// configured (the store checks existence only, never the value).
 	RetiredEvidenceSettingKey = "setting_key"
@@ -61,8 +64,7 @@ const (
 // store validates against its own fixed allowlist: a setting key for
 // RetiredEvidenceSettingKey, a connector id for
 // RetiredEvidenceConnectorSecret, or a table name for
-// RetiredEvidenceAccountTable. It is empty for
-// RetiredEvidenceDefaultOnReceipt, whose key is derived from the id.
+// RetiredEvidenceAccountTable. Neither boolean marker needs a reference.
 type RetiredEvidence struct {
 	kind string
 	ref  string
@@ -80,13 +82,17 @@ func (e RetiredEvidence) Kind() string { return e.kind }
 // Ref reports the setting key, connector id or table name.
 func (e RetiredEvidence) Ref() string { return e.ref }
 
-// RetiredBuiltin is one composition-root entry: the frozen last manifest of a
-// built-in this build no longer compiles, and the proofs that the old server
-// really ran it. Any listed proof is enough; the store evaluates them in the
-// backfill transaction.
+// RetiredBuiltin pairs the frozen manifest with either backfill evidence
+// or an explicit request to run the existing importer after retirement.
 type RetiredBuiltin struct {
-	manifest json.RawMessage
-	evidence []RetiredEvidence
+	manifest     json.RawMessage
+	evidence     []RetiredEvidence
+	importLegacy bool
+}
+
+// NewRetiredImport leaves the decision to persist a row to the slot's importer.
+func NewRetiredImport(manifest json.RawMessage) RetiredBuiltin {
+	return RetiredBuiltin{manifest: manifest, importLegacy: true}
 }
 
 // NewRetiredBuiltin assembles one data entry.
@@ -119,18 +125,19 @@ type RetiredBuiltinBackfillStore interface {
 var (
 	retiredBuiltinsMu sync.RWMutex
 	retiredBuiltins   = map[string]RetiredBuiltin{}
+	retiredHasProgram func(string) bool
 )
 
-// SetRetiredBuiltins replaces the composition-provided data list of retired
-// built-ins (id -> frozen manifest and prior-use evidence). It is a data seam,
-// not a built-in program registration: there is no runner, so it deliberately
-// does not use builtinext.RegisterStandard. Composition init calls it once.
-func SetRetiredBuiltins(entries map[string]RetiredBuiltin) {
+// SetRetiredBuiltins replaces the retirement list and its build lookup.
+// Programs may register after the list, so query their presence at use time.
+func SetRetiredBuiltins(entries map[string]RetiredBuiltin, hasProgram func(string) bool) {
 	retiredBuiltinsMu.Lock()
 	defer retiredBuiltinsMu.Unlock()
+	retiredHasProgram = hasProgram
 	retiredBuiltins = make(map[string]RetiredBuiltin, len(entries))
 	for id, entry := range entries {
-		retiredBuiltins[id] = NewRetiredBuiltin(entry.Manifest(), entry.Evidence()...)
+		entry.manifest, entry.evidence = entry.Manifest(), entry.Evidence()
+		retiredBuiltins[id] = entry
 	}
 }
 
@@ -146,44 +153,46 @@ func RetiredBuiltinIDs() []string {
 	return ids
 }
 
-// RetiredBuiltinManifest returns the frozen manifest for id and whether one is
-// registered.
+func retiredBuiltin(id string) (RetiredBuiltin, bool) {
+	retiredBuiltinsMu.RLock()
+	defer retiredBuiltinsMu.RUnlock()
+	entry, ok := retiredBuiltins[id]
+	return entry, ok
+}
+
+// RetiredBuiltinManifest returns the frozen last manifest for id.
 func RetiredBuiltinManifest(id string) (json.RawMessage, bool) {
-	retiredBuiltinsMu.RLock()
-	defer retiredBuiltinsMu.RUnlock()
-	entry, ok := retiredBuiltins[id]
-	if !ok {
-		return nil, false
-	}
-	return entry.Manifest(), true
+	entry, ok := retiredBuiltin(id)
+	return entry.Manifest(), ok
 }
 
-// IsRetiredBuiltin reports whether id is a composition-registered retired
-// built-in. The uninstall hook uses the list query rather than naming any id
-// in Core: removing a market-only successor of a retired slot writes the same
-// stop-shell receipt as removing the built-in itself.
-func IsRetiredBuiltin(id string) bool {
+// A failed or held registration does not remove a program from the build.
+func hasBuiltinProgram(id string) bool {
 	retiredBuiltinsMu.RLock()
-	defer retiredBuiltinsMu.RUnlock()
-	_, ok := retiredBuiltins[id]
-	return ok
+	hasProgram := retiredHasProgram
+	retiredBuiltinsMu.RUnlock()
+	return hasProgram != nil && hasProgram(id)
 }
 
-// RetiredBuiltinEvidence returns the prior-use proofs registered for id.
+// RetiredBuiltinNeedsStopShell covers independent market installations.
+// For an import slot, retained settings already block the import. A stop
+// shell would also suppress a pending import on rollback to an older build.
+func RetiredBuiltinNeedsStopShell(id string, keepData bool) bool {
+	entry, ok := retiredBuiltin(id)
+	return ok && (!entry.importLegacy || !keepData && !hasBuiltinProgram(id))
+}
+
+// RetiredBuiltinEvidence returns the prior-use proofs for row backfill.
 func RetiredBuiltinEvidence(id string) ([]RetiredEvidence, bool) {
-	retiredBuiltinsMu.RLock()
-	defer retiredBuiltinsMu.RUnlock()
-	entry, ok := retiredBuiltins[id]
-	if !ok {
-		return nil, false
-	}
-	return entry.Evidence(), true
+	entry, ok := retiredBuiltin(id)
+	return entry.Evidence(), ok
 }
 
-// retiredPresence is the build/switch state of one retired id at Load time.
-type retiredPresence struct {
-	compiled  bool // this build still compiles and registers (or held) the built-in
-	moduleOff bool // the registry holds the slot off
+func (r *Registry) builtinPresence(id string) (compiled, moduleOff bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	hold := r.moduleHolds[id]
+	return hasBuiltinProgram(id) || r.extensions[id] != nil || hold.compiled || hold.builtin != nil, hold.off
 }
 
 // backfillRetiredBuiltins writes the row a removed default-on built-in would
@@ -192,28 +201,15 @@ type retiredPresence struct {
 // is logged and retried at the next start; it never fails Load.
 func (r *Registry) backfillRetiredBuiltins(ctx context.Context, store RetiredBuiltinBackfillStore) {
 	for _, id := range RetiredBuiltinIDs() {
-		manifest, ok := RetiredBuiltinManifest(id)
-		if !ok {
+		entry, ok := retiredBuiltin(id)
+		if !ok || entry.importLegacy {
 			continue
 		}
-		evidence, ok := RetiredBuiltinEvidence(id)
-		if !ok {
+		compiled, off := r.builtinPresence(id)
+		if compiled {
 			continue
 		}
-		r.mu.Lock()
-		hold := r.moduleHolds[id]
-		_, registered := r.extensions[id]
-		present := retiredPresence{
-			compiled:  registered || hold.compiled || hold.builtin != nil,
-			moduleOff: hold.off,
-		}
-		r.mu.Unlock()
-		// A built-in still compiled in this build is entirely inert: today's
-		// behaviour must not change on a full build.
-		if present.compiled {
-			continue
-		}
-		written, err := store.BackfillRetiredBuiltin(ctx, id, manifest, evidence, present.moduleOff)
+		written, err := store.BackfillRetiredBuiltin(ctx, id, entry.Manifest(), entry.Evidence(), off)
 		if err != nil {
 			r.logf("retired built-in %s backfill skipped: %v", id, err)
 			continue
