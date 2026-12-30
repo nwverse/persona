@@ -12,7 +12,9 @@ permissions:
 jobs:
   linux:
     name: Linux tests
-    runs-on: ubuntu-latest
+    runs-on: >-
+      ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+          && 'persona-linux-heavy' || 'ubuntu-latest' }}
     # desktop.sh now allows the full-tree privacy scan up to 900s (issue #39447).
     timeout-minutes: 45
     steps:
@@ -160,7 +162,11 @@ jobs:
             os: macos-latest
           - name: Linux
             os: ubuntu-latest
-    runs-on: ${{ matrix.os }}
+    runs-on: >-
+      ${{ matrix.os == 'ubuntu-latest'
+          && ((github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+              && 'persona-linux-heavy' || 'ubuntu-latest')
+          || matrix.os }}
     timeout-minutes: 80
     steps:
       - uses: actions/checkout@v4

@@ -82,7 +82,9 @@ jobs:
   # can never quietly turn the 65 gated tests into skipped passes again.
   ui-governance-ts:
     name: UI governance TypeScript tests
-    runs-on: ubuntu-latest
+    runs-on: >-
+      ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+          && 'persona-linux-fast' || 'ubuntu-latest' }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4

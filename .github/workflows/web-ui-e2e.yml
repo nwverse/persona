@@ -18,7 +18,9 @@ concurrency:
 jobs:
   web-ui-e2e:
     name: Web P0 UI stability suite
-    runs-on: ubuntu-latest
+    runs-on: >-
+      ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+          && 'persona-linux-heavy' || 'ubuntu-latest' }}
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4

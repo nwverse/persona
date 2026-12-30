@@ -512,7 +512,8 @@ class ReleaseWorkflowTests(unittest.TestCase):
         )
         gate_job = self.publish["jobs"]["darwin-sign-gate"]
         self.assertEqual(gate_job["needs"], ["source", "authorize"])
-        self.assertEqual(gate_job["runs-on"], "ubuntu-latest")
+        self.assertIn("persona-linux-fast", gate_job["runs-on"])
+        self.assertIn("ubuntu-latest", gate_job["runs-on"])
         self.assertEqual(gate_job["timeout-minutes"], "5")
         self.assertEqual(gate_job["environment"], "persona-desktop-release")
         self.assertEqual(gate_job["outputs"], {"enabled": "${{ steps.gate.outputs.enabled }}"})

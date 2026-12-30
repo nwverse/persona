@@ -16,7 +16,9 @@ jobs:
     name: Python Static Delta Guards
     # Labels added after a squash merge point at a single-parent commit.
     if: github.event.pull_request.state == 'open'
-    runs-on: ubuntu-latest
+    runs-on: >-
+      ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+          && 'persona-linux-fast' || 'ubuntu-latest' }}
     timeout-minutes: 5
     outputs:
       archguard: ${{ steps.paths.outputs.archguard }}
@@ -294,7 +296,9 @@ jobs:
     name: Go archguard Checks
     needs: static
     if: "!cancelled() && needs.static.outputs.archguard == 'true'"
-    runs-on: ubuntu-latest
+    runs-on: >-
+      ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+          && 'persona-linux-fast' || 'ubuntu-latest' }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
@@ -364,7 +368,9 @@ jobs:
     name: Go Cross-Cutting Guard Delta Gate
     needs: static
     if: "!cancelled() && needs.static.outputs.cross_cutting == 'true'"
-    runs-on: ubuntu-latest
+    runs-on: >-
+      ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+          && 'persona-linux-fast' || 'ubuntu-latest' }}
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
@@ -425,7 +431,9 @@ jobs:
     name: Go archguard Delta Gate
     needs: [static, archguard-checks, cross-cutting-guards]
     if: "!cancelled() && (needs.static.outputs.archguard == 'true' || needs.static.outputs.cross_cutting == 'true')"
-    runs-on: ubuntu-latest
+    runs-on: >-
+      ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+          && 'persona-linux-fast' || 'ubuntu-latest' }}
     timeout-minutes: 5
     steps:
       - name: Require all triggered Go guard delta lanes to pass

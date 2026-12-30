@@ -32,7 +32,9 @@ concurrency:
 jobs:
   select:
     name: Select changed extensions
-    runs-on: ubuntu-latest
+    runs-on: >-
+      ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+          && 'persona-linux-fast' || 'ubuntu-latest' }}
     timeout-minutes: 5
     outputs:
       extensions: ${{ steps.pick.outputs.extensions }}
@@ -102,7 +104,9 @@ jobs:
   guards:
     name: Extension repository guards
     needs: [select]
-    runs-on: ubuntu-latest
+    runs-on: >-
+      ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+          && 'persona-linux-fast' || 'ubuntu-latest' }}
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
@@ -156,7 +160,9 @@ jobs:
     name: Extension (${{ matrix.id }})
     needs: [select, guards]
     if: needs.select.outputs.has_extensions == 'true'
-    runs-on: ubuntu-latest
+    runs-on: >-
+      ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+          && 'persona-linux-fast' || 'ubuntu-latest' }}
     timeout-minutes: 25
     strategy:
       fail-fast: false

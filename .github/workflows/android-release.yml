@@ -30,7 +30,9 @@ concurrency:
 jobs:
   android-signed-release:
     name: Build, sign and verify the Android release APK
-    runs-on: ubuntu-latest
+    runs-on: >-
+      ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+          && 'persona-linux-heavy' || 'ubuntu-latest' }}
     timeout-minutes: 240
     environment: persona-release
     steps:
