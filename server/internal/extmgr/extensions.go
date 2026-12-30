@@ -33,6 +33,7 @@ import (
 	"github.com/nwverse/persona/server/internal/extension/host"
 	"github.com/nwverse/persona/server/internal/extmgr/mailhost"
 	"github.com/nwverse/persona/server/internal/extmgr/memoryhost"
+	"github.com/nwverse/persona/server/internal/extmgr/outboundhooks"
 	"github.com/nwverse/persona/server/internal/extmgr/sandboxmedia"
 	"github.com/nwverse/persona/server/internal/extmgr/storage"
 	"github.com/nwverse/persona/server/internal/extmgr/syncsucc"
@@ -44,6 +45,7 @@ import (
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/modapi"
 	"github.com/nwverse/persona/server/internal/moduleswitch"
+	"github.com/nwverse/persona/server/internal/outboundhookwire"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/update"
@@ -611,6 +613,36 @@ func (ps *extensions) runtimeAt(id string) *hubExtension {
 	return ps.byID[id]
 }
 
+// OutboundProviders returns the live outbound hook providers for the running
+// extensions that declare an active outbound contribution. The assistant
+// re-invokes it per prepare/observe snapshot; all manifest and process rules
+// live in extmgr/outboundhooks.
+func (h *Manager) OutboundProviders() []outboundhookwire.Provider {
+	if h == nil || !h.startedNow() || h.extensions == nil || h.extensions.reg == nil {
+		return nil
+	}
+	ps := h.extensions
+	return outboundhooks.Providers(ps.reg.Snapshots(), func(id string) (interface {
+		Call(ctx context.Context, method string, params, out any) error
+	}, bool) {
+		hp := ps.get(id)
+		if hp == nil || hp.proc == nil {
+			return nil, false
+		}
+		return hp.proc, true
+	})
+}
+
+// OutboundContributors lists every installed, enabled outbound contributor,
+// independent of process liveness. Discovery and grant rules live in
+// extmgr/outboundhooks; the mode bridge uses this for model-route ownership.
+func (h *Manager) OutboundContributors() []outboundhookwire.Contributor {
+	if h == nil || h.extensions == nil || h.extensions.reg == nil {
+		return nil
+	}
+	return outboundhooks.Contributors(h.extensions.reg.Snapshots())
+}
+
 // lockRuntime serializes replacement of a runtime, including its socket and registrations.
 func (ps *extensions) lockRuntime(id string) func() {
 	ps.mu.Lock()
@@ -710,27 +742,18 @@ func (h *Manager) attachExtensions(ctx context.Context) {
 	// a reserved connector (the lark sync handover). The composition supplies the declarations and source rule.
 	reg.HostClaim, reg.MayRemove = h.successorRule().HostClaim(h.hostManagedToolName), syncsucc.MayRemove(h.savedSyncOwner)
 	// No agent_sources id is reserved: the hub has no personal agents source of its own (extension_agents.go).
-	if err := reg.AddBuiltinTranslated(cuaManifest(h), "", false, cuaTranslations()); err != nil { // off until the user turns it on (computer.go)
-		h.logf("plugin cua: %v", err)
-	}
-	if err := reg.AddBuiltinTranslated(egoManifest(h), "", false, egoTranslations()); err != nil { // the same, for ego lite (browser.go)
-		h.logf("plugin ego: %v", err)
-	}
-	if err := reg.AddBuiltinTranslated(iphoneManifest(h), "", false, iphoneTranslations()); err != nil { // the same, for paired iPhones (iphone.go)
-		h.logf("plugin iphone: %v", err)
-	}
+	h.addModulePrograms(reg)             // computer, browser and iPhone control (builtin_program_registry.go)
 	h.addVoiceExtension(ctx, reg, store) // `personad voice`, taking hub.json's entry of it over (voice_extension.go)
-	// The rows of a module an installed extension may supply wait unread while nothing may serve them: a built-in's
-	// row on a build without it, or any row of a module the modules setting switched off (module_providers.go).
 	for _, m := range modapi.ExtensionModules() {
 		reg.HoldModule(string(m.ID), !h.modules().On(string(m.ID)))
 	}
-	// Hold retained connector rows on trimmed builds. Embedded connectors record their holds after registration.
-	if _, compiled := builtinext.LookupProgram(githubwire.ID); !compiled {
-		reg.HoldModule(githubwire.ID, !h.modules().On(githubwire.ID))
-	}
-	if _, compiled := builtinext.LookupProgram(mailID); !compiled {
-		reg.HoldModule(mailID, !h.modules().On(mailID))
+	// Remove producer markers before expanding parent switches, as in ModuleSwitch.OffFor.
+	off := slices.DeleteFunc(h.modules().IDs(), func(id string) bool { return slices.Contains(h.opts.BuiltinModuleAliases, id) })
+	off = modapi.WithImpliedOff(off)
+	for _, id := range slices.Concat(h.opts.BuiltinModuleAliases, []string{githubwire.ID, mailID}) {
+		if _, compiled := builtinext.LookupProgram(id); !compiled {
+			reg.HoldModule(id, slices.Contains(off, id))
+		}
 	}
 	h.addStandardBuiltins(reg)
 	reg.Bootstraps = h.opts.BuiltinBootstraps
@@ -1626,7 +1649,8 @@ func (ps *extensions) specOf(ctx context.Context, p *extension.Extension, hp *hu
 	}
 	m := p.Manifest
 	id := p.Record.ID
-	s := host.Spec{ID: id, Name: m.Name, Logf: ps.hostLogf(), PrivateOutput: p.Record.Granted.Secrets != nil}
+	moved := func() bool { return settingsEpoch != nil && ps.reg.SettingsMoved(id, *settingsEpoch) }
+	s := host.Spec{ID: id, Name: m.Name, Logf: ps.hostLogf(), PrivateOutput: p.Record.Granted.Secrets != nil, Moved: moved}
 	if claimsMail(m) {
 		if ps.h == nil || !ps.h.trustedMail(ctx, p) {
 			return s, extension.ErrIdentity
@@ -1801,7 +1825,7 @@ func (ps *extensions) specOf(ctx context.Context, p *extension.Extension, hp *hu
 			if err != nil {
 				return s, err
 			}
-			if settingsEpoch != nil && ps.reg.SettingsMoved(id, *settingsEpoch) {
+			if moved() {
 				return s, extension.ErrSettingsMoved
 			}
 			b, _ := json.Marshal(secrets)
@@ -1814,7 +1838,7 @@ func (ps *extensions) specOf(ctx context.Context, p *extension.Extension, hp *hu
 		if err != nil {
 			return extension.InitializeParams{}, err
 		}
-		if settingsEpoch != nil && ps.reg.SettingsMoved(id, *settingsEpoch) {
+		if moved() {
 			return extension.InitializeParams{}, extension.ErrSettingsMoved
 		}
 		info := extension.ExtensionInfo{ID: id, Version: p.Record.Version}

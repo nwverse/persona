@@ -180,10 +180,20 @@ func (rh *RuntimeHost) builtinAgyInstance() string {
 
 func (rh *RuntimeHost) noteAgyHello(instance string) {
 	rh.agy().mu.Lock()
-	defer rh.agy().mu.Unlock()
 	if rh.agy().instance == instance {
 		rh.agy().hello.receive()
+		select {
+		case rh.agy().wakeCh <- struct{}{}:
+		default:
+		}
 	}
+	rh.agy().mu.Unlock()
+}
+
+func (rh *RuntimeHost) agyHelloReceived(instance string) bool {
+	rh.agy().mu.Lock()
+	defer rh.agy().mu.Unlock()
+	return rh.agy().instance == instance && rh.agy().hello.received
 }
 
 // Only the inherited process may vouch for its MCP descendants before its first hello.
@@ -257,8 +267,8 @@ func (rh *RuntimeHost) setAgyBridge(on bool) {
 				// An immediate disable may beat the log readers. Drain
 				// final output so the controller can consume the exit.
 				if c.slotAdopted {
-					go io.Copy(io.Discard, c.runner.stdout)
-					go io.Copy(io.Discard, c.runner.stderr)
+					go io.Copy(io.Discard, c.runner.Stdout())
+					go io.Copy(io.Discard, c.runner.Stderr())
 					c.supervise(rh.dataDir, rh.dialPath())
 				}
 				if !rh.releaseSlotAgy(c) {
@@ -380,19 +390,12 @@ var agyBridgeCommand = func(ctx context.Context, rh *RuntimeHost, agyBin, instan
 	if err != nil {
 		return nil, err
 	}
-	args := []string{filepath.Join(dir, "antigravity", "companion.mjs"),
-		"--socket", rh.dialPath(), "--agy-bin", agyBin, "--no-update", "--parent-stdin",
-		"--native-proxy-file", filepath.Join(rh.dataDir, "agy-proxy"),
-		"--companion-source", "builtin"}
-	if instance != "" {
-		args = append(args, "--instance", instance)
+	socketArg := rh.dialPath()
+	if rh.usesPipeDiscovery() {
+		socketArg = ""
 	}
-	// The companion attaches `<this program> mcp` to its chats for Persona's tools, and is told which program that is:
-	// a Persona Link install calls it persona-node, which a lookup for personad does not find (#14582).
-	if bin := ownProgram(); bin != "" {
-		args = append(args, "--personad-bin", bin)
-	}
-	cmd := exec.Command(js.Path, args...)
+	// The companion attaches `<this program> mcp` to its chats for Persona's tools (#14582).
+	cmd := exec.Command(js.Path, agy.BridgeArgs(dir, rh.dataDir, socketArg, agyBin, instance, ownProgram())...)
 	cmd.Env = withOpGuardEnv(js.env(agyBridgeEnv(ctx, rh, os.Environ())), rh.dataDir)
 	cmd.Dir = dir
 	return cmd, nil
@@ -404,7 +407,7 @@ var agyBridgeCommand = func(ctx context.Context, rh *RuntimeHost, agyBin, instan
 func agyBridgeEnv(ctx context.Context, rh *RuntimeHost, base []string) []string {
 	env := slices.Clone(base)
 	if rh != nil {
-		env = setEnvVar(env, "PERSONA_RUNTIME_SOCKET", rh.dialPath())
+		env = agy.ApplyRuntimeEndpointEnv(env, rh.dialPath(), rh.dataDir, rh.usesPipeDiscovery())
 	}
 	env = withSystemProxyEnv(ctx, env)
 	return withShellProxyEnv(ctx, env)
@@ -571,11 +574,13 @@ func (rh *RuntimeHost) superviseAgyCompanion(ctx context.Context, c *agyCompanio
 		rh.agy().hello = companionHello{}
 	}
 	rh.agy().instance, rh.agy().pid, rh.agy().bin, rh.agy().expected = instance, c.pid(), c.binPath(), ""
-	stopHelloWait := rh.agy().hello.watch(ctx, rh, c.runner.done)
+	stopHelloWait := rh.agy().hello.watch(ctx, rh, c.runner.Done())
 	rh.agy().mu.Unlock()
 	defer rh.clearAgyCompanion(instance)
 	defer stopHelloWait()
 	c.supervise(dataDir, rh.dialPath())
+	stale := agy.NewSocketWatch(c.currentSocket(), rh.dialPath(), c.pipeDiscovery, rh.usesPipeDiscovery())
+	defer stale.Stop()
 	proxySig := agyProxySignature(ctx)
 	bin := c.bin // the file the companion runs; a different one later restarts it once idle (agyChange)
 	rh.logger.Printf("agy runtime: running (pid %d, agy %s)", c.pid(), bin.Path)
@@ -583,7 +588,7 @@ func (rh *RuntimeHost) superviseAgyCompanion(ctx context.Context, c *agyCompanio
 	go func() {
 		defer close(logged)
 		var wg sync.WaitGroup
-		for _, out := range []io.Reader{c.runner.stdout, c.runner.stderr} {
+		for _, out := range []io.Reader{c.runner.Stdout(), c.runner.Stderr()} {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
@@ -594,13 +599,13 @@ func (rh *RuntimeHost) superviseAgyCompanion(ctx context.Context, c *agyCompanio
 	}()
 	exited := make(chan error, 1)
 	go func() {
-		<-c.runner.done
+		<-c.runner.Done()
 		stopHelloWait()
 		if c.handedOff() {
 			return // the next node process supervises it; nothing of it ends here
 		}
 		<-logged
-		exited <- c.runner.wait()
+		exited <- c.runner.Wait()
 	}()
 	stopChild := func() {
 		stopHelloWait()
@@ -642,13 +647,25 @@ func (rh *RuntimeHost) superviseAgyCompanion(ctx context.Context, c *agyCompanio
 			rh.logger.Printf("agy runtime: liveness quarantined (pid %d); restarting companion", c.pid())
 			stopChild()
 			return false, errors.New("agy companion liveness quarantined")
+		} else if (builtin != nil || rh.agyHelloReceived(instance)) && stale.Connected() {
+			c.updateSocket(rh.dialPath())
 		}
 		select {
 		case err := <-exited:
-			liveCompanions.Delete(c.runner.conv)
-			retireRunnerRecord(dataDir, c.runner.conv) // it ended here: nothing left for a next node to take over
+			liveCompanions.Delete(c.runner.Conv())
+			retireRunnerRecord(dataDir, c.runner.Conv()) // it ended here: nothing left for a next node to take over
 			return false, err
 		case <-wake:
+		case <-stale.Timer():
+			if builtin, _ := rh.agyPeers(instance); builtin != nil || rh.agyHelloReceived(instance) {
+				if stale.Connected() {
+					c.updateSocket(rh.dialPath())
+				}
+				continue
+			}
+			rh.logger.Printf("agy runtime: companion bound to %s did not connect to %s within %s; restarting", stale.Recorded(), rh.dialPath(), stale.Grace())
+			stopChild()
+			return true, nil
 		case <-probe.C:
 			builtin, _ := rh.agyPeers(instance)
 			if c.slotAdopted && !builtin.listedSessions() {

@@ -358,80 +358,29 @@ func (g superviseSignal) prConflictURL() string {
 	return ""
 }
 
-// id names what a newer signal replaces while it waits: the task's signal of that kind (a report: of that kind of
-// report, so a progress report does not push out a question).
+// id names what a newer signal replaces while it waits: the task's signal of that kind (scoped per agent when attributed).
 func (g superviseSignal) id() string {
-	if g.Kind == truth.Escalated {
-		return g.Kind + "@" + g.Key
-	}
+	var mergeRepo, conflictPeer, inboxTo, leaderID, replyID string
 	if g.Kind == sigLeaderDown {
-		return leaderdown.ID(g.Machine, g.Session)
-	}
-	if g.Kind == sigForegroundStalled {
-		return g.Todo + "|" + g.Kind + "@" + g.Machine + "/" + g.Session
-	}
-	if g.Kind == sigReport {
-		return supervisequeue.ReportID(g.Todo, g.Report, g.Key, g.DeliveryAssociationPR, g.GenerationKey, normalizePRKey)
+		leaderID = leaderdown.ID(g.Machine, g.Session)
+	} else if g.Kind == sigAgentSendReplies {
+		replyID = agentwait.ReplyWakeID(g.Todo, g.To)
 	}
 	if g.Kind == sigMergeTrainTurn && g.MergeTrainTurn != nil {
-		return g.Todo + "|" + g.Kind + "@" + g.MergeTrainTurn.RepoKey
+		mergeRepo = g.MergeTrainTurn.RepoKey
 	}
 	if g.Kind == sigWriteConflict && g.WriteConflict != nil {
-		return g.Todo + "|" + g.Kind + "@" + g.WriteConflict.PeerTodo
+		conflictPeer = g.WriteConflict.PeerTodo
 	}
-	if g.Kind == sigDraftPR {
-		return g.Todo + "|" + g.Kind + "@" + g.PRURL
+	if g.Kind == sigInbox && g.Inbox != nil {
+		inboxTo = g.Inbox.ToAgent
 	}
-	if g.Kind == sigPRConflict && g.PRURL != "" {
-		return g.Todo + "|" + g.Kind + "@" + g.PRURL
-	}
-	if g.Kind == sigRecovered && hasTodoDelivery(g) || g.Kind == sigOwnerWords || g.Kind == sigBgJobAlert || g.Kind == sigBgJobEscalated || g.Kind == sigBgJobCompleted {
-		return g.Todo + "|" + g.Kind + "@" + g.Key
-	}
-	if g.Kind == sigPRMerged {
-		id := g.Todo + "|" + g.Kind + "@" + normalizePRKey(g.PRURL)
-		if g.GenerationKey != "" {
-			id += "@" + g.GenerationKey
-		}
-		return id
-	}
-	if g.Kind == sigPREvent {
-		id := g.Todo + "|" + g.Kind + "@" + g.PRURL + ":" + g.Report
-		if g.PREventID != "" {
-			id += ":" + g.PREventID
-		}
-		return id
-	}
-	if g.Kind == sigCheck {
-		return g.Todo + "|" + g.Kind + ":" + g.Report
-	}
-	if g.Kind == sigAgentSendReplies {
-		return agentwait.ReplyWakeID(g.Todo, g.To)
-	}
-	if g.Kind == sigAsk { // each recipient is an entry of its own
-		return g.Todo + "|" + g.Kind + "@" + g.To
-	}
-	if g.Kind == sigEscalated && len(g.Cards) > 0 { // a leader's escalated cards, apart from its needs_user
-		return g.Todo + "|" + g.Kind + ":cards"
-	}
-	if g.Kind == sigInbox && g.Inbox != nil && g.Inbox.ToAgent == "sent" {
-		return g.Todo + "|" + g.Kind + ":agent_copy" // delivered copies never absorb an earlier failed delivery
-	}
-	if g.Kind == sigInbox && g.Inbox != nil && g.Inbox.ToAgent == "unhandled" {
-		return g.Todo + "|" + g.Kind + ":unhandled@" + g.Key
-	}
-	if g.inboxForwardFailed() {
-		return g.Todo + "|" + g.Kind + ":forward-failed@" + g.Key
-	}
-	if g.Kind == sigNeedsUserExternalInfo || g.decisionHandback() {
-		// One slot per source event or owner ask, independent of ordinary idle stretches.
-		return g.Todo + "|" + g.Kind + "@" + g.Key
-	}
-	if g.Kind == sigDirectionIdle {
-		// Direction-level (no to-do): the key already names the lead and the idle stretch, so leads never collide.
-		return g.Kind + "@" + g.Key
-	}
-	return g.Todo + "|" + g.Kind
+	d := supervisequeue.DescribeSlot(g.Todo, g.Kind, g.Key, g.Report, g.Machine, g.Session, g.To).
+		WithPR(g.PRURL, g.PREventID, g.DeliveryAssociationPR, g.GenerationKey).
+		WithRoute(mergeRepo, conflictPeer, inboxTo, leaderID, replyID).
+		WithFlags(hasTodoDelivery(g), len(g.Cards) > 0, g.inboxForwardFailed(), g.decisionHandback(), g.Kind == truth.Escalated,
+			g.Kind == sigOwnerWords || g.Kind == sigBgJobAlert || g.Kind == sigBgJobEscalated || g.Kind == sigBgJobCompleted || g.Kind == sigNeedsUserExternalInfo)
+	return supervisequeue.SignalSlotID(d, normalizePRKey)
 }
 
 // own names g among those its task's Agents may have of one kind, which share a slot.
@@ -669,16 +618,17 @@ func (s *Service) restoreSupervisePending(ctx context.Context) {
 		for _, signals := range queuedSupervision(queues) {
 			queued = append(queued, slices.DeleteFunc(signals, isStop)...)
 		}
-		legacyWakeKeys = agentwait.MigrateLegacyReplyWakeIDs(pending, func(g superviseSignal) (string, string, string) { return g.id(), g.Key, g.AgentSendReplyWake.String() }, s.mergeAgentSendReplyPoliciesLocked)
-		before, rekeyed := len(pending), false
-		ackSupervisePendingLocked(pending, queued)
-		for id, g := range pending {
-			target := g.id()
-			if _, exists := pending[target]; g.decisionHandback() && target != id && !exists {
-				pending[target], rekeyed = g, true
-				delete(pending, id)
-			}
+		for i := range queued {
+			queued[i], _ = normalizeSignal(s, queued[i])
 		}
+		legacyWakeKeys = agentwait.MigrateLegacyReplyWakeIDs(pending, func(g superviseSignal) (string, string, string) { return g.id(), g.Key, g.AgentSendReplyWake.String() }, s.mergeAgentSendReplyPoliciesLocked)
+		rekeyed := supervisequeue.MigratePendingSlots(pending, func(g superviseSignal) (superviseSignal, bool) { return normalizeSignal(s, g) }, superviseSignal.id, func(oldID, newID string, g superviseSignal) bool {
+			return supervisequeue.ShouldMigratePendingSlot(oldID, newID, g.Kind, g.Key, g.DeliveryAssociationPR, g.decisionHandback())
+		}, func(existing, incoming superviseSignal) superviseSignal {
+			return supervisequeue.MergeMigratedSlot(existing, incoming, func(g superviseSignal) time.Time { return g.At }, func(g superviseSignal, at time.Time) superviseSignal { g.At = at; return g }, mergeTwoSignals)
+		})
+		before := len(pending)
+		ackSupervisePendingLocked(pending, queued)
 		persisted = maps.Clone(pending)
 		return len(legacyWakeKeys) > 0 || len(pending) != before || rekeyed
 	}) {
@@ -1301,7 +1251,20 @@ func (s *Service) replaceSupervisePending(old, next superviseSignal) {
 // forgetSupervisePending removes signals answered or silenced elsewhere, whether or not they were restored in memory.
 // A working/review sweep calls this even when the outbox has no matching entry; do not turn those no-ops into writes.
 func (s *Service) forgetSupervisePending(keys ...string) {
-	s.dropSupervisePending(func(id string) bool { return slices.Contains(keys, id) })
+	s.dropSupervisePending(func(id string) bool { return supervisequeue.MatchesAnyPendingSlot(id, keys) })
+}
+func forgetPendingLocked(s *Service, keys ...string) {
+	supervisequeue.DeletePendingSlots(s.supervise.pending, keys...)
+	s.forgetSupervisePending(keys...)
+}
+func normalizeSignal(s *Service, g superviseSignal) (superviseSignal, bool) {
+	if g.Machine == "" {
+		return g, false
+	}
+	c := s.canonical(g.Machine)
+	changed := c != g.Machine
+	g.Machine = c
+	return g, changed
 }
 
 func (s *Service) dropSupervisePending(match func(id string) bool) {
@@ -1390,6 +1353,9 @@ func (s *Service) signalReplacing(old *superviseSignal, g superviseSignal) bool 
 	if g.level() == supervisionInfo && g.Kind != sigParkedSummary {
 		return false // Progress is already recorded on the task card; it never wakes the assistant.
 	}
+	if g.Machine != "" {
+		g.Machine = s.canonical(g.Machine)
+	}
 	if g.At.IsZero() {
 		g.At = time.Now()
 	}
@@ -1414,12 +1380,16 @@ func (s *Service) signalReplacing(old *superviseSignal, g superviseSignal) bool 
 			return false // still owed: told once the ledger has it
 		}
 	}
-	return s.queueSignalReplacing(old, g)
+	stopM, stopS := g.Machine, g.Session
+	if turnSignalKind(g) && !g.Handoff && g.Todo != "" && (stopM == "" || stopS == "") {
+		stopM, stopS, _ = s.noticeTurnSource(context.Background(), g)
+	}
+	return s.queueSignalReplacing(old, g, stopM, stopS)
 }
 
 // queueSignal only adds a validated signal to the in-memory digest. It does not change the turn ledger.
 func (s *Service) queueSignal(g superviseSignal) {
-	s.queueSignalReplacing(nil, g)
+	s.queueSignalReplacing(nil, g, g.Machine, g.Session)
 }
 
 // preserveIdleHandoff lets a newer turn idle replace the handoff's key without erasing the undelivered decision.
@@ -1506,37 +1476,33 @@ func (s *Service) dropDoneReportForAutoReview(todoID string) {
 	b.mu.Unlock()
 }
 
-// releaseReportsLocked: g ends its task's turn, so the reports of that task held for it (reportStopHold) are due now
-// and go out with it. It returns their ids for the durable outbox; s.supervise.mu is held.
-func (s *Service) releaseReportsLocked(g superviseSignal) []string {
-	if !turnSignalKind(g) || g.Todo == "" {
-		return nil
+func (s *Service) releaseScopeFor(g superviseSignal, turn bool) (supervisequeue.ReportReleaseScope, string) {
+	if g.Todo == "" || !turn && (g.Kind != sigReview || g.Recipient != "") {
+		return supervisequeue.ReportReleaseScope{}, ""
 	}
-	b := &s.supervise
-	var ids []string
-	for id, cur := range b.pending {
-		if cur.Kind == sigReport && cur.Todo == g.Todo && !cur.NotBefore.IsZero() {
-			cur.NotBefore = time.Time{}
-			b.pending[id] = cur
-			ids = append(ids, id)
-		}
+	t, ok := s.todoNow(g.Todo)
+	var supervisor, soleM, soleS string
+	if ok && g.Kind == sigReview && g.Recipient == "" && t.Supervision != nil {
+		supervisor = t.Supervision.Supervisor
 	}
-	return ids
+	if ok && len(t.Agents) == 1 {
+		soleM, soleS = s.canonical(t.Agents[0].MachineID), t.Agents[0].SessionID
+	}
+	return supervisequeue.NewReportReleaseScope(ok, len(t.Agents), soleM, soleS), supervisor
 }
 
 // queueSignalReplacing also removes the older stretch it supersedes from the durable outbox.
-func (s *Service) queueSignalReplacing(old *superviseSignal, g superviseSignal) bool {
+func (s *Service) queueSignalReplacing(old *superviseSignal, g superviseSignal, stopM, stopS string) bool {
 	if !s.supervisionAllowed(context.Background(), g) {
 		return false // the same for a signal that skipped signal (supervise_switch.go)
 	}
 	if g.Kind != sigAsk {
 		g = s.currentSupervisorSignal(g)
 	}
-	currentSupervisor := ""
-	if g.Kind == sigReview && g.Recipient == "" {
-		if t, ok := s.todoNow(g.Todo); ok && t.Supervision != nil {
-			currentSupervisor = t.Supervision.Supervisor
-		}
+	turn := turnSignalKind(g) && !g.Handoff
+	releaseScope, currentSupervisor := s.releaseScopeFor(g, turn)
+	if g.Machine != "" {
+		g.Machine = s.canonical(g.Machine)
 	}
 	if g.At.IsZero() {
 		g.At = time.Now()
@@ -1658,7 +1624,9 @@ func (s *Service) queueSignalReplacing(old *superviseSignal, g superviseSignal) 
 		}
 		g, absorbedIDs = absorbPendingOutageSiblingLocked(b, g)
 	}
-	held := s.releaseReportsLocked(g)
+	held := supervisequeue.ReleaseHeldReports(b.pending, g.Todo, turn, releaseScope, s.canonical(stopM), stopS, func(cur superviseSignal) (bool, string, string, string, time.Time) {
+		return cur.Kind == sigReport, cur.Todo, s.canonical(cur.Machine), cur.Session, cur.NotBefore
+	}, func(cur superviseSignal) superviseSignal { cur.NotBefore = time.Time{}; return cur })
 	stale := false
 	persisted := (g.Kind != sigAllStopped || b.pendingLoaded) && s.updateSupervisePending(func(pending map[string]superviseSignal) {
 		saved := pending[g.id()]
@@ -1855,7 +1823,7 @@ func watchSignals(t Todo, agents []proto.Session, now time.Time, groups ...super
 	}
 	if b := t.stoppedRuntimeBlock(agents); b != nil && !b.Due.IsZero() && v.state(t) != reviewNeedsUser {
 		if !now.Before(b.Due) {
-			return []superviseSignal{b.stalledSignal(t, now)}
+			return []superviseSignal{blockStalledSignal(*b, t, now)}
 		}
 		if len(currentTaskAgents(agents, supersededAgents(t, agents))) == 1 {
 			return nil // this worker has a bounded recheck already

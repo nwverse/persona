@@ -12,7 +12,9 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
 	"github.com/nwverse/persona/server/internal/assistant/convattention"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook"
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/convwork/convworkapply"
+	"github.com/nwverse/persona/server/internal/assistant/fleetcount/fleetcountadapt"
 	"github.com/nwverse/persona/server/internal/assistant/fleetinventory"
 	"github.com/nwverse/persona/server/internal/assistant/fleetstate"
 	"github.com/nwverse/persona/server/internal/assistant/fleetview"
@@ -542,15 +544,7 @@ func (s *Service) publishListAtArchiveMarkLocked(machine string, fixed ...uint64
 	}
 	// A deleted conversation's row is the assistant's, never an archived one: it goes with the rows the apps see.
 	list = s.deletionRows(context.Background(), machine, list, true)
-	// A review's reviewer is no agent of the user's (supervise_autoreview.go): its result is on the task it reviewed. Forked background supervisor round branches and shadowed cross-machine copies are hidden from the published list.
-	hide := logicalrow.CloneHiddenKeys(s.reviewerSessions())
-	hide = logicalrow.MergeHiddenKeys(hide, s.hiddenBackgroundRoundForks(pubCtx, machine, list))
-	hide = logicalrow.MergeHiddenKeys(hide, s.shadowedAssistantKeys(pubCfg, machine, list))
-	if apart {
-		hide = logicalrow.MergeHiddenKeys(hide, s.hiddenBackgroundRoundForks(pubCtx, machine, archived.Rows))
-		hide = logicalrow.MergeHiddenKeys(hide, s.shadowedAssistantKeys(pubCfg, machine, archived.Rows))
-	}
-	reviewWorktrees := fleetinventory.CollectReviewWorktrees(machine, mustSessionReviews(s), func(e sessionReview) (string, string) { return e.MachineID, e.Worktree })
+	hide, reviewWorktrees := s.fleetVisibility(pubCtx, pubCfg, machine, list, archived.Rows)
 	list = fleetinventory.FilterVisibleSessions(machine, list, hide, reviewWorktrees)
 	// Decoration can overlap a replacement of the device connection.
 	if !segments.Current(s.devs) || !delivery.Begin(logicalhistory.PublicationGeneration(s.devs, machine)) {
@@ -558,7 +552,7 @@ func (s *Service) publishListAtArchiveMarkLocked(machine string, fixed ...uint64
 	}
 	admitted = true
 	archivedOK := !apart || delivery.TellArchivedPatch(archived, hide, hello.ArchivedPatch, s.attachArchivedViews, s.hub.Tell)
-	settleDue := s.attachViews(machine, list) // Session.view (fleet_views.go)
+	settleDue := s.attachViews(&s.fleet.views, machine, list, false)
 	justFinishedDur := justFinishedFor(s.triageCfg(context.Background()))
 	due := fleetinventory.EarliestDue(fleetstate.FinishedDue(list, justFinishedDur), settleDue)
 	s.noteFinishedDue(machine, due)
@@ -769,13 +763,13 @@ func (s *Service) decorateInventory(machine string, list []proto.Session, comple
 			list[i].Channels = ch // where its messages came from (docs/extensions/channels.md "Source markers")
 		}
 		list[i].Origin, list[i].OriginRef, list[i].OpenedBy = v.Origin, v.OriginRef, v.OpenedBy // origins.go
-		fleetinventory.NormalizeAssistantSubagent(&list[i], dir, m.Manager, v.Origin == OriginSubagent)
+		fleetinventory.NormalizeAssistantSubagent(&list[i], dir, m.Manager, v.Origin == conversationhistory.OriginSubagent)
 		if list[i].Assistant {
 			list[i].Archived = v.Archived
 			if fleetinventory.ApplyPublishedAssistantTags(&list[i], v.Tags, publish, tagsKnown) {
 				publishedUnknownTags = true
 			}
-			list[i].SetListedInAgents(v.ListedInAgents && list[i].Space == "" && list[i].Origin != OriginAside)
+			list[i].SetListedInAgents(v.ListedInAgents && list[i].Space == "" && list[i].Origin != conversationhistory.OriginAside)
 			fleetinventory.RestoreAsideParent(&list[i])
 			models.PrepareAssistantModel(&list[i], v.ModelPick)
 			fleetinventory.ApplyQueuedAndUndelivered(&list[i], v.Queued, v.Undelivered)
@@ -865,7 +859,48 @@ func (s *Service) decorateInventory(machine string, list []proto.Session, comple
 	return s.deletionRows(context.Background(), machine, list, false)
 }
 
-// decoratedSession decorates one row alone: a live row via listedSession, or an archived row from its growing record (archivedRow), rather than rebuilding the machine's whole list for each finished turn.
+func (s *Service) fleetVisibility(ctx context.Context, cfg Settings, machine string, groups ...[]proto.Session) (map[[2]string]bool, map[string]bool) {
+	hide := logicalrow.CloneHiddenKeys(s.reviewerSessions())
+	for _, rows := range groups {
+		if len(rows) > 0 {
+			hide = logicalrow.MergeHiddenKeys(hide, s.hiddenBackgroundRoundForks(ctx, machine, rows))
+			hide = logicalrow.MergeHiddenKeys(hide, s.shadowedAssistantKeys(cfg, machine, rows))
+		}
+	}
+	return hide, fleetinventory.CollectReviewWorktrees(machine, mustSessionReviews(s), func(e sessionReview) (string, string) { return e.MachineID, e.Worktree })
+}
+
+func (s *Service) fleetSessionLookup(ctx context.Context, p assistantwire.FleetSessionLookupParams) (assistantwire.FleetSessionLookupResult, error) {
+	var miss assistantwire.FleetSessionLookupResult
+	m, ok := s.fleetMachine(string(p.MachineID))
+	if !ok || p.SessionID == "" {
+		return miss, nil
+	}
+	sid := string(p.SessionID)
+	if _, deleted, err := s.deletedConversation(ctx, m.ID, sid); err != nil || deleted {
+		return miss, err
+	}
+	mark, cfg := s.archiveMark(), s.settings(ctx)
+	row, ok, err := fleetinventory.LookupRow(ctx, m.ID, sid, s.readNodeSession, s.archivedRow, s.historyLogicalConversation,
+		func() []proto.Session { return s.preserveOfflineConversations(ctx, cfg, m.ID, nil) },
+		func(row proto.Session) (proto.Session, bool, error) {
+			return s.listedRowLedger(ctx, m.ID, row, mark, true)
+		},
+		s.decorateArchivedRow)
+	if err != nil || !ok || row.IsDeleted() || s.sessionHiddenByHubDeletion(m.ID, row) {
+		return miss, err
+	}
+	one := []proto.Session{row}
+	hide, worktrees := s.fleetVisibility(ctx, cfg, m.ID, one)
+	if len(fleetinventory.FilterVisibleSessions(m.ID, one, hide, worktrees)) == 0 {
+		return miss, nil
+	}
+	archived := row.Archived && !row.Assistant
+	s.attachViews(&fleetcountadapt.Views{}, m.ID, one, archived)
+	return assistantwire.FleetSessionLookupResult{Session: &one[0], Found: true, Archived: archived}, nil
+}
+
+// decoratedSession decorates one live or archived row without rebuilding the machine's list.
 func (s *Service) decoratedSession(machine, sid string) (proto.Session, bool) {
 	if row, ok, err := s.deletedConversation(context.Background(), machine, sid); err == nil && ok {
 		return s.deletedRow(context.Background(), row), true
@@ -880,19 +915,21 @@ func (s *Service) decoratedSession(machine, sid string) (proto.Session, bool) {
 	if err != nil {
 		s.logf("load agent archives: %v", err)
 	}
-	if !ok {
+	if !ok || s.sessionHiddenByHubDeletion(machine, row) {
 		return proto.Session{}, false
 	}
-	if s.sessionHiddenByHubDeletion(machine, row) {
-		return proto.Session{}, false
-	}
+	return s.decorateArchivedRow(context.Background(), machine, row), true
+}
+
+func (s *Service) decorateArchivedRow(ctx context.Context, machine string, row proto.Session) proto.Session {
 	row.SetHiddenByDirectory(s.hiddenByDirectory(machine, row))
+	s.agentPrefs().ApplyHiddenSession(machine, &row)
 	one := []proto.Session{row}
-	s.decorateSubagents(context.Background(), machine, one)
-	s.models().DecorateReportedModels(context.Background(), one)
+	s.decorateSubagents(ctx, machine, one)
+	s.models().DecorateReportedModels(ctx, one)
 	s.foldSubset(machine, one) // what the last complete list folded it as, as for a row the node lists
 	s.decorateConversationWork(machine, one)
-	return one[0], true
+	return one[0]
 }
 
 // listedSession is decoratedSession for a row machine's node lists: false for one only the archive keeps.
@@ -902,22 +939,35 @@ func (s *Service) listedSession(machine, sid string) (proto.Session, bool) {
 	if !ok {
 		return proto.Session{}, false
 	}
-	row, ok, err := s.listedRowLedger(context.Background(), machine, row, mark)
+	row, ok, err := s.listedRowLedger(context.Background(), machine, row, mark, false)
 	if err != nil {
 		s.logf("load agent archives: %v", err)
 	}
 	return row, ok
 }
 
-// listedRowLedger applies the deletion and archive ledgers to one row, as listedSession shows it; err is the archive's
-// read failure, with the row as the last snapshot marks it (a caller that must not guess refuses it).
-func (s *Service) listedRowLedger(ctx context.Context, machine string, row proto.Session, mark uint64) (proto.Session, bool, error) {
-	list, err := s.archivedListed(ctx, machine, s.decorateInventory(machine, []proto.Session{row}, false), mark)
+// listedRowLedger applies both ledgers. A read-only lookup must not queue or write activity restores.
+func (s *Service) listedRowLedger(ctx context.Context, machine string, row proto.Session, mark uint64, readOnly bool) (proto.Session, bool, error) {
+	list := s.decorateInventory(machine, []proto.Session{row}, false)
+	var err error
+	if readOnly {
+		b := &s.agentArchives
+		if err = b.lock(ctx); err != nil {
+			return proto.Session{}, false, err
+		}
+		if err = s.loadAgentArchivesLocked(ctx); err == nil {
+			archiveread.MarkSessions(machine, list, b.records, b.pending, mark)
+		}
+		b.unlock()
+	} else {
+		list, err = s.archivedListed(ctx, machine, list, mark)
+	}
 	if len(list) == 0 {
 		return proto.Session{}, false, err // an unreadable deletion ledger hides assistant rows rather than exposing them
 	}
 	row = list[0]
 	row.SetHiddenByDirectory(s.hiddenByDirectory(machine, row))
+	s.agentPrefs().ApplyHiddenSession(machine, &row)
 	return row, true, err
 }
 
@@ -942,7 +992,7 @@ func (s *Service) verifySecretSession(ctx context.Context, machine, sid string, 
 			return proto.Session{}, false, deleted, err
 		}
 	}
-	row, ok, err = s.listedRowLedger(ctx, machine, row, mark)
+	row, ok, err = s.listedRowLedger(ctx, machine, row, mark, false)
 	if err != nil || !ok || row.Archived || row.IsDeleted() {
 		return proto.Session{}, false, err == nil, err
 	}
@@ -976,6 +1026,7 @@ func (s *Service) listedSessions(ctx context.Context, machine string) ([]proto.S
 	for i := range list {
 		list[i].SetHiddenByDirectory(s.hiddenByDirectory(m.ID, list[i]))
 	}
+	s.agentPrefs().ApplyHiddenSessions(m.ID, list)
 	s.foldSubset(m.ID, list) // never stored: the fold is the complete list's, archive rows and all (foldInventory)
 	s.decorateConversationWork(m.ID, list)
 	return list, nil
@@ -996,12 +1047,8 @@ func todoWorkSource(todos map[string]*Todo, held func(string) (bool, time.Time))
 			if t == nil {
 				continue
 			}
-			supervision := ""
-			if t.Supervision != nil {
-				supervision = t.Supervision.State
-			}
 			h, until := held(t.ID)
-			yield(t.ID, t.Origin, t.DoneAt, t.StartError, t.WaitState, t.DoneBy, t.CancelledAt, t.Phase, supervision, h, until)
+			yield(supervisorOf(*t), t.Origin, t.DoneAt, t.StartError, t.WaitState, t.DoneBy, t.CancelledAt, t.Phase, t.Supervision.state(*t), h, until)
 		}
 	}
 }

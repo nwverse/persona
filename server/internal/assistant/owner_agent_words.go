@@ -7,6 +7,7 @@ import (
 
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/ai"
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/ownerwords"
 	"github.com/nwverse/persona/server/internal/assistant/ownerwords/progress"
 	"github.com/nwverse/persona/server/internal/assistant/ownerwords/source"
@@ -53,7 +54,7 @@ func (h ownerWordsHost) Canonical(id string) string             { return h.s.can
 func (h ownerWordsHost) PurposeModel(id string) *ai.Client      { return h.s.models().PurposeModel(id) }
 func (h ownerWordsHost) TasksKernelOn(ctx context.Context) bool { return h.s.tasksKernelEnabled(ctx) }
 func (h ownerWordsHost) TriageSetting(ctx context.Context, key string) []byte {
-	return moduleStored(h.s.settings(ctx), key)
+	return h.s.settings(ctx).Modules.Of(key)
 }
 
 // sigOwnerWords tells a supervisor the owner's new words the triage attached to its task waiting on the owner (#29394).
@@ -170,7 +171,7 @@ func (h ownerWordsHost) MainConversation(ctx context.Context) (string, string) {
 	return h.s.settings(ctx).mainRouteMachine(), h.s.settings(ctx).Main
 }
 func (h ownerWordsHost) AwaySetting(ctx context.Context) []byte {
-	return moduleStored(h.s.settings(ctx), modapi.OwnerWordsProgressAwayKey)
+	return h.s.settings(ctx).Modules.Of(modapi.OwnerWordsProgressAwayKey)
 }
 func (h ownerWordsHost) ArchiveConversation(ctx context.Context, machine, id string) (bool, error) {
 	return h.s.archive().Set(ctx, machine, id, true, titleByAssistant)
@@ -199,7 +200,7 @@ func (h ownerWordsHost) TaskViews(ctx context.Context, ids map[string]bool) (map
 }
 
 func (h ownerWordsHost) StartConversation(ctx context.Context, text string, src *proto.MessageSource, title string) (string, string, error) {
-	c, err := h.s.startConversation(ctx, startParams{Text: text, Purpose: progress.Purpose, Origin: OriginTask, OriginRef: progress.Purpose, Source: src})
+	c, err := h.s.startConversation(ctx, startParams{Text: text, Purpose: progress.Purpose, Origin: conversationhistory.OriginTask, OriginRef: progress.Purpose, Source: src})
 	if err == nil {
 		h.s.titleSet(c.MachineID, c.SessionID, title, titleByAssistant)
 	}

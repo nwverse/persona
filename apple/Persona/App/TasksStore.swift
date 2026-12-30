@@ -6,6 +6,13 @@ import PersonaWire
 import UIKit
 #endif
 
+/// Narrow per-conversation observable revision holder so `ChatView` observes only its own conversation's feed/plans.
+@MainActor @Observable
+private final class TasksRevisionCell {
+    var value: Int
+    init(_ value: Int = 0) { self.value = value }
+}
+
 /// Task presentation for the hub-level group's assistant conversations (docs/assistant/unified-entry.md): todos come from
 /// TodoStore's shared index; plans and each conversation's feed stay here. Feeds refresh when shown and on
 /// reconnect, with assistant_feed and task_plan events keeping them current. A task's agents come from AppModel's
@@ -24,6 +31,13 @@ final class TasksStore {
     func supersededFailedStarts(now: Date) -> Set<String>? {
         todoStore.listsEachTodoOnce ? todoStore.supersededFailedStarts(now: now) : nil
     }
+    /// Lightweight per-conversation feed revision stamp for O(1) cache pre-checks without copying or scanning feeds.
+    nonisolated struct FeedRevision: Equatable, Sendable {
+        var current: Int = 0
+        var earlier: Int = 0
+        static let zero = FeedRevision()
+    }
+
     private(set) var plans: [String: TaskPlan] = [:]
     /// Conversation id -> its feed, oldest first.
     private(set) var feeds: [String: [FeedItem]] = [:]
@@ -66,6 +80,7 @@ final class TasksStore {
     /// Feed card IDs put off with Later, sent here, or refused as handled elsewhere (409 inbox_item_done).
     /// A new draft with the same Inbox reference has its own decision state. Private so a view can only ask by the card
     /// itself (`isLater`), never by its Inbox reference (#6002).
+    static let messageStateLimit = 500
     private var laterMessages: Set<String> = []
     private(set) var sentMessages: Set<String> = []
     private(set) var filedMessages: Set<String> = []
@@ -78,6 +93,10 @@ final class TasksStore {
     private(set) var busyRetries: Set<String> = []
     /// Quick results (QuickResult.callID) the user took back with Undo.
     private(set) var undone: Set<String> = []
+    @ObservationIgnored private var laterMessageOrder: [String] = []
+    @ObservationIgnored private var sentMessageOrder: [String] = []
+    @ObservationIgnored private var filedMessageOrder: [String] = []
+    @ObservationIgnored private var undoneOrder: [String] = []
     /// Plans being started or dismissed (their card shows it and takes no second tap).
     private(set) var busyPlans: Set<String> = []
     /// Open plans whose last Start attempt was refused as overlapping an existing to-do (`code: "plan_overlap"`).
@@ -93,6 +112,14 @@ final class TasksStore {
     private(set) var feedTimelineEntries: [String: [TimelineEntryMeta]] = [:]
     /// Monotonic version per conversation bumped whenever `feedTimelineEntries` changes.
     private(set) var feedTimelineEntriesVersion: [String: Int] = [:]
+    /// Per-conversation observable revision cells so views observe only their own conversation's feed and plans.
+    @ObservationIgnored private var revisionCounter: Int = 0
+    @ObservationIgnored private var revisionEpoch: Int = 0
+    @ObservationIgnored private var feedRevisionCells: [String: TasksRevisionCell] = [:]
+    @ObservationIgnored private var earlierFeedRevisionCells: [String: TasksRevisionCell] = [:]
+    @ObservationIgnored private var plansRevisionCells: [String: TasksRevisionCell] = [:]
+    /// Conversation id -> currently open plan IDs, kept in sync with `plans` so projections never scan `plans.values`.
+    @ObservationIgnored private var openPlanIDsByConversation: [String: Set<String>] = [:]
     @ObservationIgnored private var earlierCursors: [String: String] = [:]
     @ObservationIgnored private var feedFloors: [String: Date] = [:]
     @ObservationIgnored private var awaitingFeedFloor: Set<String> = []
@@ -164,22 +191,35 @@ final class TasksStore {
         feeds = [:]
         taskCards = [:]
         feedClearFloorSeqs = [:]
+        openPlanIDsByConversation = [:]
+        let epoch = nextRevision()
+        revisionEpoch = epoch
+        for cell in feedRevisionCells.values { cell.value = epoch }
+        for cell in earlierFeedRevisionCells.values { cell.value = epoch }
+        for cell in plansRevisionCells.values { cell.value = epoch }
+        feedRevisionCells = [:]
+        earlierFeedRevisionCells = [:]
+        plansRevisionCells = [:]
         ChatTimelineU7Store.shared.resetAll()
         routes = [:]
         navigation.reset()
         undone = []
+        undoneOrder = []
         error = nil
         todayAsked = [:]
         busyPlans = []
         planOverlaps = [:]
         busyMessages = []
         laterMessages = []
+        laterMessageOrder = []
         laterDecisions = []
         dismissedDecisions = [:]
         busyDecisions = []
         busyRetries = []
         sentMessages = []
+        sentMessageOrder = []
         filedMessages = []
+        filedMessageOrder = []
         feedAPIs = [:]
         feedCursors = [:]
         earlierFeeds = [:]
@@ -257,6 +297,7 @@ final class TasksStore {
         todayAsked[conversation] = nil
         feedGroups[conversation] = nil
         liveOnlyFeedCardIDs[conversation] = nil
+        bumpFeedRevision(conversation, includeEarlier: true)
         viewStore.forget(conversation: conversation, group: group)
     }
 
@@ -472,6 +513,7 @@ final class TasksStore {
         earlierCursors[conversation] = nil
         feedCursors[conversation] = nil
         feedRecoveryPending.remove(conversation)
+        bumpFeedRevision(conversation, includeEarlier: true)
         ChatTimelineU7Store.shared.resetFeedForClear(conversation)
         viewStore.forget(conversation: conversation, group: group)
     }
@@ -480,6 +522,7 @@ final class TasksStore {
         guard !isForgotten(conversation, group: group), seq >= 0 else { return }
         if let current = feedClearFloorSeqs[conversation], seq <= current { return }
         feedClearFloorSeqs[conversation] = seq
+        bumpFeedRevision(conversation)
         ChatTimelineU7Store.shared.recordClearFloorSeq(conversation, seq)
     }
 
@@ -510,6 +553,7 @@ final class TasksStore {
         earlierCursors[conversation] = nil
         feedCursors[conversation] = nil
         feedRecoveryPending.remove(conversation)
+        bumpFeedRevision(conversation, includeEarlier: true)
         viewStore.forget(conversation: conversation, group: group)
         load(conversation, refreshTodos: false, api: api)
     }
@@ -524,11 +568,17 @@ final class TasksStore {
         }
         if let list = feeds[conversation] {
             let kept = prune(list)
-            if kept.count != list.count { feeds[conversation] = kept }
+            if kept.count != list.count {
+                feeds[conversation] = kept
+                bumpFeedRevision(conversation)
+            }
         }
         if let list = earlierFeeds[conversation] {
             let kept = prune(list)
-            if kept.count != list.count { earlierFeeds[conversation] = kept }
+            if kept.count != list.count {
+                earlierFeeds[conversation] = kept
+                bumpEarlierFeedRevision(conversation)
+            }
         }
         guard feeds[conversation] != nil || feedGroups[conversation] != nil else { return }
         loading[conversation]?.cancel()
@@ -538,6 +588,7 @@ final class TasksStore {
         liveOnlyFeedCardIDs[conversation] = nil
         feedCursors[conversation] = nil
         feedRecoveryPending.remove(conversation)
+        bumpFeedRevision(conversation)
         load(conversation, refreshTodos: false, api: feedAPIs[conversation])
     }
 
@@ -573,6 +624,7 @@ final class TasksStore {
             var combined = Dictionary((earlierFeeds[conversation] ?? []).map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
             for item in items { combined[item.id] = item }
             earlierFeeds[conversation] = combined.values.sorted { ($0.at, $0.id) < ($1.at, $1.id) }
+            bumpEarlierFeedRevision(conversation)
             switch pager.advance(nextCursor: res.nextCursor) {
             case .finished:
                 earlierCursors[conversation] = ""
@@ -648,7 +700,10 @@ final class TasksStore {
                 || ChatTimelineU7Store.shared.cardSurvivesClearFence(item.conversation, item)
             let afterFloor = item.at > (feedFloors[item.conversation] ?? .distantPast)
             if let index = earlierFeeds[item.conversation]?.firstIndex(where: { $0.id == item.id }) {
-                earlierFeeds[item.conversation]?[index] = item
+                if earlierFeeds[item.conversation]?[index] != item {
+                    earlierFeeds[item.conversation]?[index] = item
+                    bumpEarlierFeedRevision(item.conversation)
+                }
                 viewStore.receive(item, group: group)
             } else if afterFloor || (survivesFence && (item.causalEpoch ?? 0) > 0 && (item.causalSeq ?? 0) > 0
                 && ChatTimelineU7Store.shared.timeline(for: item.conversation).hasConfirmedFeedClearFence) {
@@ -704,7 +759,7 @@ final class TasksStore {
                 if let updated = current.updatedAt, updated > (plan.updatedAt ?? .distantPast) { continue }
                 if !current.isPendingStart && plan.isPendingStart && current.updatedAt == plan.updatedAt { continue }
             }
-            plans[id] = plan
+            setPlan(plan, for: id)
             recordWrite(id)
         }
         guard isMain, !beforeClear, response.nextCursor?.isEmpty != false,
@@ -712,7 +767,7 @@ final class TasksStore {
         let pending = Set(ids)
         for (id, plan) in plans where (plan.manager ?? defaultID) == owner && plan.isPendingStart && plan.space != "health"
             && !pending.contains(id) && unchanged(id) {
-            plans[id] = nil
+            setPlan(nil, for: id)
             planOverlaps[id] = nil
             recordWrite(id)
         }
@@ -720,7 +775,7 @@ final class TasksStore {
 
     func received(_ plan: TaskPlan) {
         planWrites[plan.id, default: 0] &+= 1
-        if plans[plan.id] != plan { plans[plan.id] = plan }
+        setPlan(plan, for: plan.id)
         if !plan.isPendingStart { planOverlaps[plan.id] = nil }
         // A plan can name a to-do whose `todos` notification is still in the delayed/backoff path: fetch it now.
         for task in plan.tasks {
@@ -735,7 +790,7 @@ final class TasksStore {
     func ruleSuggestionSettled(_ id: TodoDecisionRuleSuggestionID) {
         for (key, plan) in plans where plan.suggestion?.id == id {
             planWrites[key, default: 0] &+= 1
-            plans[key] = plan.withoutSuggestion
+            setPlan(plan.withoutSuggestion, for: key)
         }
     }
 
@@ -747,7 +802,10 @@ final class TasksStore {
                 && !ChatTimelineU7Store.shared.cardIsRetiredByActiveRewind(conversation, card: $0)
         }
         guard !accepted.isEmpty else {
-            if feeds[conversation] == nil { feeds[conversation] = [] }
+            if feeds[conversation] == nil {
+                feeds[conversation] = []
+                bumpFeedRevision(conversation)
+            }
             return
         }
         var list = feeds[conversation] ?? []
@@ -771,6 +829,7 @@ final class TasksStore {
         // Track per-card provenance: only a genuinely new causal live card is live-only, while an authoritative load
         // confirms the cards it returned and returns them to loaded provenance.
         var liveOnly = liveOnlyFeedCardIDs[conversation] ?? []
+        let previousLiveOnly = liveOnly
         let confirmedLoaded: Set<String>
         if live {
             for item in accepted where !existingIDs.contains(item.id)
@@ -783,9 +842,96 @@ final class TasksStore {
             liveOnly.subtract(confirmedLoaded)
         }
         liveOnlyFeedCardIDs[conversation] = liveOnly.isEmpty ? nil : liveOnly
+        if changed || liveOnly != previousLiveOnly {
+            bumpFeedRevision(conversation)
+        }
         ChatTimelineU7Store.shared.recordFeed(
             conversation, cards: list, liveCardIDs: liveOnly, confirmedLoadedIDs: confirmedLoaded
         )
+    }
+
+    // MARK: Per-conversation revision tracking & indexed reads
+
+    private func nextRevision() -> Int {
+        revisionCounter &+= 1
+        return revisionCounter
+    }
+
+    private func feedRevisionCell(for conversation: String) -> TasksRevisionCell {
+        if let cell = feedRevisionCells[conversation] { return cell }
+        let cell = TasksRevisionCell(revisionEpoch)
+        feedRevisionCells[conversation] = cell
+        return cell
+    }
+
+    private func earlierFeedRevisionCell(for conversation: String) -> TasksRevisionCell {
+        if let cell = earlierFeedRevisionCells[conversation] { return cell }
+        let cell = TasksRevisionCell(revisionEpoch)
+        earlierFeedRevisionCells[conversation] = cell
+        return cell
+    }
+
+    private func plansRevisionCell(for conversation: String) -> TasksRevisionCell {
+        if let cell = plansRevisionCells[conversation] { return cell }
+        let cell = TasksRevisionCell(revisionEpoch)
+        plansRevisionCells[conversation] = cell
+        return cell
+    }
+
+    private func bumpFeedRevision(_ conversation: String, includeEarlier: Bool = false) {
+        feedRevisionCell(for: conversation).value = nextRevision()
+        if includeEarlier {
+            earlierFeedRevisionCell(for: conversation).value = nextRevision()
+        }
+    }
+
+    private func bumpEarlierFeedRevision(_ conversation: String) {
+        earlierFeedRevisionCell(for: conversation).value = nextRevision()
+    }
+
+    private func bumpPlansRevision(_ conversation: String) {
+        plansRevisionCell(for: conversation).value = nextRevision()
+    }
+
+    private func setPlan(_ plan: TaskPlan?, for id: String) {
+        let old = plans[id]
+        guard old != plan else { return }
+        plans[id] = plan
+        if let old {
+            if old.state == .open {
+                openPlanIDsByConversation[old.conversation]?.remove(id)
+                if openPlanIDsByConversation[old.conversation]?.isEmpty == true {
+                    openPlanIDsByConversation.removeValue(forKey: old.conversation)
+                }
+            }
+            bumpPlansRevision(old.conversation)
+        }
+        if let plan {
+            if plan.state == .open {
+                openPlanIDsByConversation[plan.conversation, default: []].insert(id)
+            }
+            if plan.conversation != old?.conversation {
+                bumpPlansRevision(plan.conversation)
+            }
+        }
+    }
+
+    /// Narrow, per-conversation feed revision stamp for cache pre-checks (observes only this conversation's cell).
+    func feedRevision(for conversation: String, includeBeforeClear: Bool = false) -> FeedRevision {
+        let current = feedRevisionCell(for: conversation).value
+        let earlier = includeBeforeClear ? earlierFeedRevisionCell(for: conversation).value : 0
+        return FeedRevision(current: current, earlier: earlier)
+    }
+
+    /// Narrow, per-conversation plans revision stamp for cache pre-checks (observes only this conversation's cell).
+    func plansRevision(for conversation: String) -> Int {
+        plansRevisionCell(for: conversation).value
+    }
+
+    /// Open plan IDs for one conversation in O(1), without scanning `plans.values` or observing unrelated conversations.
+    func openPlanIDs(for conversation: String) -> Set<String> {
+        _ = plansRevisionCell(for: conversation).value
+        return openPlanIDsByConversation[conversation] ?? []
     }
 
     // MARK: What a conversation shows
@@ -1085,18 +1231,18 @@ final class TasksStore {
         if injected == nil, let item = cardItem(itemID, conversation: card.conversation) {
             let sent = await InboxStore.shared.send(item, text: text, card: card.id, selectedSender: selectedSender, api: api)
             guard generation == ticket else { return }
-            if sent { sentMessages.insert(card.id) } else { InboxStore.shared.reload() }
+            if sent { recordSentMessage(card.id) } else { InboxStore.shared.reload() }
             return
         }
         do {
             try await api.inboxReply(itemID, text: text, card: card.id, selectedSender: selectedSender)
             guard generation == ticket else { return }
-            sentMessages.insert(card.id)
+            recordSentMessage(card.id)
             Haptics.success()
             InboxStore.shared.reload()
         } catch let e as APIError where e.code == "inbox_item_done" {
             guard generation == ticket else { return }
-            filedMessages.insert(card.id)
+            recordFiledMessage(card.id)
             InboxStore.shared.reload()
         } catch {
             guard generation == ticket else { return }
@@ -1142,7 +1288,7 @@ final class TasksStore {
             let item = try await api.undoDraftDismissal(card.id, receipt: receipt)
             guard generation == ticket else { return false }
             received(item, group: api.group)
-            laterMessages.remove(card.id)
+            unlater(card.id)
             Haptics.tap()
             return true
         } catch {
@@ -1165,12 +1311,58 @@ final class TasksStore {
         busyMessages.remove(id)
     }
 
-    func later(_ cardID: String) { laterMessages.insert(cardID) }
+    func later(_ cardID: String) {
+        insertBounded(cardID, into: &laterMessages, order: &laterMessageOrder)
+    }
     /// Put off with Later, by the card's own id: Needs You and the chat's feed both ask this, so a card whose Inbox item
     /// (`ref`) differs from its id leaves both (#6002).
     func isLater(_ card: FeedItem) -> Bool { laterMessages.contains(card.id) }
     /// A card put off with Later, opened again (a hand-off card's one line, #5932).
-    func unlater(_ cardID: String) { laterMessages.remove(cardID) }
+    func unlater(_ cardID: String) {
+        removeBounded(cardID, from: &laterMessages, order: &laterMessageOrder)
+    }
+
+    func recordSentMessage(_ cardID: String) {
+        insertBounded(cardID, into: &sentMessages, order: &sentMessageOrder)
+    }
+
+    func recordFiledMessage(_ cardID: String) {
+        insertBounded(cardID, into: &filedMessages, order: &filedMessageOrder)
+    }
+
+    func recordUndone(_ callID: String) {
+        insertBounded(callID, into: &undone, order: &undoneOrder)
+    }
+
+    private func insertBounded(
+        _ id: String,
+        into set: inout Set<String>,
+        order: inout [String],
+        limit: Int = TasksStore.messageStateLimit
+    ) {
+        guard set.insert(id).inserted else { return }
+        order.append(id)
+        var cursor = 0
+        while set.count > limit, cursor < order.count {
+            let oldest = order[cursor]
+            cursor += 1
+            set.remove(oldest)
+        }
+        if cursor > 0 {
+            order.removeFirst(cursor)
+        }
+    }
+
+    private func removeBounded(_ id: String, from set: inout Set<String>, order: inout [String]) {
+        guard set.remove(id) != nil else { return }
+        if let idx = order.firstIndex(of: id) {
+            order.remove(at: idx)
+        }
+    }
+
+    #if DEBUG
+    var laterMessageCountForTests: Int { laterMessages.count }
+    #endif
 
     // MARK: Decisions (Later / Don't handle on a decision row)
 
@@ -1376,7 +1568,7 @@ final class TasksStore {
             case .reminder: _ = try RemindersTool.remove(id: result.itemID)
             case .event: _ = try CalendarTool.remove(id: result.itemID)
             }
-            undone.insert(result.callID)
+            recordUndone(result.callID)
             Haptics.success()
         } catch {
             AppModel.shared.toast = Toast(String(localized: "Couldn't undo: \(error.localizedDescription)"), style: .error)

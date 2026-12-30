@@ -227,7 +227,10 @@ final class WatchAllDay {
         #endif
         // The face says what a tap may do now, whatever an earlier build or the phone's last word left there.
         refreshOffer(force: true)
-        if let halt = capture.takeHaltedOnLaunch() { reportLaunchHalt(halt) }
+        RecordingLibrary.shared.whenLoaded { [weak self] in
+            guard let self else { return }
+            if let halt = self.capture.takeHaltedOnLaunch() { self.reportLaunchHalt(halt) }
+        }
         // Next turn: this runs while the app is still being set up (`WatchModel.init`).
         Task { scheduleMidnightClose() }
     }
@@ -332,7 +335,7 @@ final class WatchAllDay {
         case .recording, .paused, .interrupted:
             stopping = true
             defer { stopping = false }
-            capture.stop(reason: .system)
+            capture.stop(reason: .system, halt: .moduleOff)
             refreshWish()
             handle(.halted(.moduleOff, now: state))
             let library = RecordingLibrary.shared
