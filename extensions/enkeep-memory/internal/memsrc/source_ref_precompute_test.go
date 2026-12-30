@@ -1122,7 +1122,7 @@ func TestSourceRefSameDaySameAuthorityPrefersHigherLineNumber(t *testing.T) {
 		"tie-asc": {
 			ID: "tie-asc", Facet: entry.Work, Domain: entry.Work, Grain: entry.Class,
 			Status: entry.Stable, Origin: entry.Behavior,
-			Text: "Same day and authority with ascending line numbers.",
+			Text:  "Same day and authority with ascending line numbers.",
 			Count: 2, First: "2026-12-20", Last: "2026-12-20",
 			Evidence: []entry.Evidence{
 				{Source: entry.SrcChat, Ref: "chats/c-low", Day: "2026-12-20", N: 15, Who: entry.WhoSelf, Role: voice.RoleUser},
@@ -1132,7 +1132,7 @@ func TestSourceRefSameDaySameAuthorityPrefersHigherLineNumber(t *testing.T) {
 		"tie-desc": {
 			ID: "tie-desc", Facet: entry.Work, Domain: entry.Work, Grain: entry.Class,
 			Status: entry.Stable, Origin: entry.Behavior,
-			Text: "Same day and explicit authority with descending line numbers.",
+			Text:  "Same day and explicit authority with descending line numbers.",
 			Count: 2, First: "2026-12-20", Last: "2026-12-20",
 			Evidence: []entry.Evidence{
 				{Source: entry.SrcChat, Ref: "chats/c-high-stmt", Day: "2026-12-20", N: 88, Who: entry.WhoSelf, Role: voice.RoleUser, Authority: entry.AuthDirectSelfStatement},
