@@ -283,10 +283,12 @@ export struct RemoteDocumentPage {
     if (!row.machine || !row.path || this.archiveDownloading) return;
     const host = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
     if (!host) return;
-    const cwd = this.rowCwd(row);
+    const readCwd = (target: ResourceRow): string =>
+      typeof target.readData === 'function' ? Wire.text(target.readData(), 'cwd').trim() : '';
+    const cwd = readCwd(row);
     const revision = this.revision, key = row.key(), generation = owner.connectionGeneration(), scope = owner.scope(), repo = owner.repo();
     const targetName = archiveBaseName(row.path || row.title) || 'archive';
-    const valid = (): boolean => this.visible && this.active && revision === this.revision && this.model === owner && this.row.key() === key && this.rowCwd() === cwd && owner.owns(generation, scope);
+    const valid = (): boolean => this.visible && this.active && revision === this.revision && this.model === owner && this.row.key() === key && readCwd(this.row) === cwd && owner.owns(generation, scope);
     this.archiveDownloading = true;
     this.archiveDownloadError = '';
     try {
@@ -322,7 +324,7 @@ export struct RemoteDocumentPage {
         }
       }
     } catch (error) {
-      if (this.visible && revision === this.revision && this.model === owner && this.row.key() === key && this.rowCwd() === cwd) {
+      if (this.visible && revision === this.revision && this.model === owner && this.row.key() === key && readCwd(this.row) === cwd) {
         this.archiveDownloadError = error instanceof Error && error.message === 'request_updated' ? 'request_updated' : 'preview_unavailable';
       }
     } finally {
