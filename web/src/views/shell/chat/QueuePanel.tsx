@@ -243,6 +243,13 @@ function QueuePanelBody({
   const [sentNow, setSentNow] = useState<Set<string>>(() => new Set());
   const [withdraw, setWithdraw] = useState<Withdrawal | null>(null);
   const mounted = useRef(true);
+  // The panel is keyed by manager, session and draft. Cancel only the preflight
+  // read on teardown, leaving any already submitted edit to finish normally.
+  const editLookup = useRef<AbortController | null>(null);
+  useLayoutEffect(() => () => {
+    editLookup.current?.abort();
+    editLookup.current = null;
+  }, []);
   const nextToken = useRef(0);
   const inFlight = useRef<number | null>(null);
   const holdTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -466,9 +473,12 @@ function QueuePanelBody({
       const before = checked?.rows ?? ownRows;
       const source = checked?.session ?? session;
       if (!targetEdit && !checked?.session && source.assistant && source.agent === "codex" && !source.capabilities?.queue_revision) {
-        // Never attach a newer revision to an edit chosen on an older display.
-        const latest = await readQueueSession(targetMid, targetSid, source.manager);
-        if (!isMountedRun()) return { sent: false };
+        // Use a delivery read so a detail GET started before this edit cannot authorize it.
+        const controller = new AbortController();
+        editLookup.current = controller;
+        const latest = await readQueueSession(targetMid, targetSid, source.manager, controller.signal);
+        editLookup.current = null;
+        if (controller.signal.aborted || !isMountedRun()) return { sent: false };
         if (deadline !== undefined && Date.now() >= deadline) throw new UnconfirmedWithdrawal();
         if (!latest || currentQueueKey.current !== queueKey) throw new Error(t("chat-queuepanel.changed"));
         const fresh = ownQueuedSlice(latest);
