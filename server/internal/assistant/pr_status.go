@@ -17,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/prfacts"
 	"github.com/nwverse/persona/server/internal/assistant/prwait"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
+	"github.com/nwverse/persona/server/internal/assistant/task/inboxlink"
 	"github.com/nwverse/persona/server/internal/assistant/task/records"
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
@@ -644,7 +645,7 @@ func (s *Service) applyPRStatusClaim(ctx context.Context, claim prStatusClaim) e
 			return err
 		}
 	}
-	if !claim.ExternalOnly && status.Own && status.State == "open" && status.HeadOID != "" && status.Checks == "failure" && inboxFilesCI(status.URL) {
+	if !claim.ExternalOnly && status.Own && status.State == "open" && status.HeadOID != "" && status.Checks == "failure" && inboxlink.FilesCI(status.URL) {
 		if err := s.forwardInboxFailure(ctx, t, held, status, claim.Previous, claim.InboxCI || s.inboxTodoForwardOn(ctx)); err != nil {
 			return err
 		}
@@ -685,6 +686,11 @@ func (s *Service) applyPRStatusClaim(ctx context.Context, claim prStatusClaim) e
 				Key: prMergeSignalKeyFor(status.URL, concernGeneration(t))}))
 		}
 		wakeErr = errors.Join(wakeErr, s.enqueuePRStatusWake(ctx, g, fallback, covers...))
+	}
+	if eventStatus.Checks != status.Checks {
+		if err := s.tellNeedsUserCI(ctx, t, status, claim.Previous, func(g superviseSignal) error { wake(g); return wakeErr }); err != nil {
+			return err
+		}
 	}
 	if claim.ExternalOnly { // a PR the task only waits on: nothing goes to its Agent, the requested event wakes the park
 		_, err := s.applyExternalParkPRStatus(ctx, t, held, status, false, false, false, wake)

@@ -12,6 +12,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/inboxread"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // Forwards only picks items another person wrote: the owner's name, mail account and self tag, and an explicit sender
@@ -205,6 +206,104 @@ func TestForwardMentionWholeContext(t *testing.T) {
 			it.Body, it.Preview, it.Context = "", tc[0], tc[1]
 			if got := forwardedOnce(nil, "", it); len(got) != 1 {
 				t.Fatalf("sent %v, want the item", got)
+			}
+		})
+	}
+}
+
+func TestMentionCopiesPerRecipient(t *testing.T) {
+	const a = "https://github.com/example/repo/issues/291"
+	const b = "https://github.com/example/repo/issues/292"
+	idx := NewForwardIndex()
+	idx.Add(NewForwardTask("a").WithDelivery(a, nil), nil, nil)
+	idx.Add(NewForwardTask("b").WithDelivery(b, nil), nil, nil)
+	for _, mode := range []string{"together", "late copy", "unread", "blocked companion", "in flight", "uncertain"} {
+		t.Run(mode, func(t *testing.T) {
+			cli, other := forwardMentionPair()
+			for _, it := range []*record.InboxItem{cli, other} {
+				it.Body, it.Connector.URL, it.Connector.OpenURL = "", a, b
+			}
+			book := ledger.New(reachCore{}, nil, nil, nil, nil, nil, nil)
+			book.Publish(cli.ID, cli)
+			if mode != "late copy" {
+				book.Publish(other.ID, other)
+			}
+			ctx, store := t.Context(), &intentStore{failGet: mode == "unread"}
+			var receipts ForwardLedger
+			if mode == "in flight" || mode == "uncertain" {
+				if ok, _, err := receipts.Claim(ctx, store, cli.ID, "a", cli.Last); !ok || err != nil {
+					t.Fatal("claim", err)
+				}
+				if mode == "uncertain" {
+					if err := receipts.Finish(ctx, store, ForwardRecord{InboxItemID: "larkcli", TodoID: "a", Last: cli.Last, Status: "uncertain", MachineID: "node", SessionID: "one", ClientMsgID: "original"}, true); err != nil {
+						t.Fatal(err)
+					}
+					receipts = ForwardLedger{}
+				}
+			}
+			var sent []string
+			scan := func() {
+				err := receipts.Load(ctx, store)
+				if (err != nil) != store.failGet {
+					t.Fatal("unexpected read", err)
+				}
+				ForwardPerTask(NewLinker(book), "", &receipts, err == nil, func(s Subject) []ForwardMatch {
+					return idx.Recipients(s, nil)
+				}, ForwardMatch.TaskID, func(f Forward, m ForwardMatch) bool {
+					return mode != "blocked companion" || m.TaskID() != "a" || f.Item().ID != other.ID
+				}, func(f Forward, m ForwardMatch) {
+					it, task := f.Item(), m.TaskID()
+					ok, retry, err := receipts.Claim(ctx, store, it.ID, task, it.Last, "a", "b")
+					if err != nil {
+						t.Fatal(err)
+					}
+					if !ok {
+						return
+					}
+					if mode == "uncertain" && task == "a" && (retry == nil || retry.ClientMsgID != "original") {
+						t.Fatal("retry lost original message ID")
+					}
+					sent = append(sent, task+":"+it.ID)
+					r := ForwardRecord{InboxItemID: wireids.InboxItemID(it.ID), TodoID: wireids.TodoID(task), Last: it.Last, Status: "forwarded"}
+					if err := receipts.Finish(ctx, store, r, true); err != nil {
+						t.Fatal(err)
+					}
+				})
+			}
+			check := func(want ...string) {
+				t.Helper()
+				t.Logf("deliveries %v", sent)
+				if !slices.Equal(sent, want) {
+					t.Fatalf("want %v", want)
+				}
+			}
+			scan()
+			switch mode {
+			case "unread":
+				check()
+				store.failGet = false
+				scan()
+			case "in flight":
+				check("b:larkx")
+				key := ForwardKey(cli.ID, "a")
+				if !receipts.Tried(key, cli.Last) || receipts.Tried(key, "next") || receipts.Tried(ForwardKey(cli.ID, "b"), cli.Last) {
+					t.Fatal("claim must match item, task and version")
+				}
+				receipts.Release(key)
+				return
+			case "late copy":
+				check("a:larkcli", "b:larkcli")
+				book.Publish(other.ID, other)
+			}
+			receipts = ForwardLedger{}
+			scan()
+			switch mode {
+			case "late copy":
+				check("a:larkcli", "b:larkcli")
+			case "blocked companion", "uncertain":
+				check("a:larkcli", "b:larkx")
+			default:
+				check("a:larkx", "b:larkx")
 			}
 		})
 	}

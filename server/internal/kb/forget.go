@@ -252,8 +252,10 @@ func (e *Engine) forgetSourceWithIndex(source string, archiveSources []string, u
 			}
 		}
 		// Forgetting is the owner's request: the summary that may still hold what was forgotten is rewritten at the
-		// next round, not at the end of the rewrite cooldown (pacing.go).
-		p.askRewrite()
+		// next round, not at the end of the rewrite cooldown (pacing.go). Merged stubs stay clean.
+		if p.Live() {
+			p.askRewrite()
+		}
 		var overlay func(map[string]json.RawMessage, map[string]json.RawMessage)
 		if purge {
 			overlay = func(incoming, _ map[string]json.RawMessage) {
@@ -313,6 +315,7 @@ func (e *Engine) forgetSourceWithIndex(source string, archiveSources []string, u
 		if err := os.RemoveAll(e.Store.path(KindChat, id)); err != nil {
 			return out, err
 		}
+		e.Store.reads.invalidate(KindChat)
 		e.Store.invalidatePrompt()
 		e.Store.meta.drop(e.Store.path(KindChat, id, "meta.json"))
 		e.Store.chatFactsIdx.drop(e.Store.path(KindChat, id, "meta.json"))
@@ -324,6 +327,7 @@ func (e *Engine) forgetSourceWithIndex(source string, archiveSources []string, u
 		if err := os.RemoveAll(e.Store.path(KindPerson, id)); err != nil {
 			return out, err
 		}
+		e.Store.reads.invalidate(KindPerson)
 		forgottenPeople = append(forgottenPeople, id)
 	}
 	for kind, ids := range out.Items {
@@ -332,6 +336,7 @@ func (e *Engine) forgetSourceWithIndex(source string, archiveSources []string, u
 			if err := removeForgottenFile(path); err != nil {
 				return out, err
 			}
+			e.Store.reads.invalidate(kind)
 			if kind == KindDoc || kind == KindMeeting || kind == KindEvent {
 				e.Store.itemMeta.drop(path)
 				if err := e.Store.withdrawPrivateSummaryLocked(kind, id); err != nil {

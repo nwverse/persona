@@ -30,7 +30,7 @@ func (l *Linker) Forwards(owner string, pick func(Subject) bool) (out []Forward)
 			}
 		})
 		b.Kept(func(it *record.InboxItem) {
-			if it.Kind == "ci_failed" && strings.HasPrefix(it.Last, "pr-ci:") {
+			if filedCI(it) {
 				return // the PR status claim that filed it delivers it
 			}
 			if it.VisibilityExcluded || !it.Open() && it.NowKey() != record.NowDoneMuted || it.ExternallyRouted() || it.CommandFYI() || source.OwnWriting(it, owner, own) || !pick(SubjectOf(it)) {
@@ -102,7 +102,7 @@ func (l *Linker) Stands(f Forward, waited bool) (ok bool) {
 	l.book.Step(func(b *ledger.Step) {
 		it := f.it
 		ok = b.Item(f.snap.ID) == it && it.Last == f.snap.Last && !it.ExternallyRouted() && !it.CommandFYI() &&
-			(f.snap.NowKey() != record.NowDoneMuted || waited && it.NowKey() == record.NowDoneMuted)
+			!it.VisibilityExcluded && (f.snap.Open() && it.Open() || waited && f.snap.NowKey() == record.NowDoneMuted && it.NowKey() == record.NowDoneMuted)
 	})
 	return ok
 }
@@ -148,4 +148,44 @@ func (l *Linker) Forwarded(f Forward, to record.InboxTodoForward, committed, exa
 		b.Settle(w)
 	})
 	return w
+}
+
+// ForwardPerTask pairs mention copies independently for each recipient. Keep
+// the original match for the live check and dispatch, including its peers.
+func ForwardPerTask[M any](l *Linker, owner string, receipts *ForwardLedger, known bool, match func(Subject) []M, task func(M) string, allowed func(Forward, M) bool, send func(Forward, M)) {
+	matches := map[string][]M{}
+	picked := l.Forwards(owner, func(it Subject) bool {
+		matches[it.ID()] = match(it)
+		return len(matches[it.ID()]) != 0
+	})
+	byItem := make(map[string]Forward, len(picked))
+	type batch struct {
+		items []Forward
+		byID  map[string]M
+	}
+	var order []string
+	tasks := map[string]*batch{}
+	for _, f := range picked {
+		byItem[f.snap.ID] = f
+		for _, m := range matches[f.snap.ID] {
+			id := task(m)
+			if tasks[id] == nil {
+				order = append(order, id)
+				tasks[id] = &batch{byID: map[string]M{}}
+			}
+			b := tasks[id]
+			b.items = append(b.items, f)
+			b.byID[f.snap.ID] = m
+		}
+	}
+	for _, id := range order {
+		b := tasks[id]
+		for _, f := range l.OncePerMention(b.items, known, func(string) string { return id }, func(item, task, last string) bool {
+			return receipts.Tried(ForwardKey(item, task), last)
+		}, func(item string) bool {
+			return allowed(byItem[item], b.byID[item])
+		}) {
+			send(f, b.byID[f.snap.ID])
+		}
+	}
 }

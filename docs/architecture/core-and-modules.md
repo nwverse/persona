@@ -670,11 +670,10 @@ extension package without its clients noticing. Only the host decides which: `mo
   without node HTTP whose `node.machines` field is the `machines` configuration property and whose configuration
   declares no other property. The built-in `voice` registers `AllowBuiltinHandoff` only for its default form row with
   no manager.json entry; a manager.json entry it took over keeps its id and upstreams and is refused by
-  `CanHandoffBuiltin`. It is also not offered while it has what the package cannot yet take: a derived upstream from a
-  quota gateway, Volcengine Speech or DeepSeek Speech (`voiceStaysBuiltin`, since only the built-in receives the
-  `PERSONA_VOICE_*_CONFIG` environment), or a computer to archive calls on (`archive_machine`; package 1.3.0 ships
-  the writer but the machine `files` routes stay closed to extension tokens until a bounded capability opens, so such
-  a hub keeps the built-in). A plain direct-upstream form row still hands off to official market 1.3.0. The iMessage
+  `CanHandoffBuiltin`. Call archiving and unreadable service settings also prevent this handoff.
+  `autohandoff.Voice` allows a saved direct service to replace borrowed services only with individual consent.
+  The preview binds the saved settings and the complete set of sources. Only the built-in receives the
+  `PERSONA_VOICE_*_CONFIG` environment. The marketplace package uses its own installation's sealed keys. The iMessage
   hand-off is likewise withheld whenever the built-in's effective reader Mac still comes
   from manager.json's `imessage.machine` (`imessageStaysBuiltin`, derived from the same resolution as
   `imessageMachine`): the row has no picked Mac, or the row is switched off even though a Mac is saved (the row's own
@@ -894,32 +893,30 @@ conversations they already have. History collection stays off until configured a
 extension and its host binding share the ID `knowledge-history` (#31852).
 
 - **One installation.** `server/internal/modules/all/knowledge_history.go` registers the program from
-  `server/extensions/knowledge-history` and its trusted driver binding. The standalone command in
-  `server/extensions/knowledge-history/cmd/knowledge-history` runs the same program. The first bootstrap
-  honors the old module choice and records a disabled entry for older managers. Later switches resolve
-  the verified installation. The legacy `knowledge-ui` switch still turns both off. The independent
-  `module.knowledge-ui` flag keeps the Knowledge browser available when just the import is off.
-- **Scheduling.** The manager wakes on the existing timer or an approval. The active program receives
-  anonymous source states, including deferred retries and changes in read mode. It returns source positions
-  for this round. The host rejects duplicate and out-of-range positions and rechecks consent and progress
-  after backup. The process receives no file paths, names, messages, credentials or KB permissions.
-  A verified official package can replace the program in its slot. Work is cancelled when its process ends,
-  including on replacement, disable and uninstall. Restoring a built-in after uninstall requires enabling it.
-- **Archive.** The four owner tools and the selection page use independent controls supplied by
-  `server/internal/knowledgeuihost/historyadapt`. Only scheduled work needs the in-process driver.
-  Listings and imports share a call lock. A fresh selection is required for consent and provider
-  reads even when daily ingestion can continue from cache. The adapter backs up the open archive.
-  The host checks selection, retention, revocation and widening through `server/internal/kb/historyconsent`
-  and revalidates each write in `server/internal/kb/history_assets.go`. Day files, attachments, plans,
-  STOP, cursors, anchor snapshots and journal, pacing and staged media stay in place. No extension
-  storage operation can erase them.
+  `server/extensions/knowledge-history` and the host adapter. The registration preserves the original
+  identity and owner choice for verified marketplace replacement. Its only step response asks for an
+  update. Automatic handoff uses the existing official catalog and permission checks. An owner who
+  disabled the installation keeps that choice. The older `knowledge-ui` switch turns both features off.
+- **Scheduling.** At startup, on the timer or after approval, the manager binds the current process.
+  The original engine in `extensions/knowledge-history` chooses each source, chat, page, window,
+  search, retry and wait. Each private `POST /step` exchanges one answer for one instruction. The host offers approved facts, checks
+  each instruction, reads on behalf of the program and verifies publication against the live grant
+  and process generation. Installed successors require a sandbox, including trusted packages.
+- **Archive.** The four owner tools and selection page use `server/internal/knowledgeuihost/historyadapt`.
+  The first delegation uses the plan and an explicit confirmation. Existing scope and STOP survive.
+  A fresh selection is required for consent and reads. The host serializes listing and import calls,
+  backs up the archive and commits through `server/internal/kb/history_commit.go`. The original day
+  files, plans, source status, cursors, search progress and job identities remain host-owned.
+  A stopped, unavailable or incompatible installation cannot initiate work. Returning to the built-in
+  registration pauses imports until a compatible package arrives. A paired downgrade reads the same
+  progress. See [History import](../assistant/knowledge.md#history-import).
 - **When off or omitted.** `persona_without_knowledge_history`, the older `persona_without_knowledge_ui`
   and `persona_core_only` omit the binding. Without the importer the tools disappear, selection candidates
   return 404 and the ordinary knowledge base keeps working. The host still answers `kb.import_checkpoint`
   for a bound, approved import. `kb.sent_markers` requires the active importer and an approved binding.
   The sent ledger and day annotations remain readable independently through `server/internal/assistant/kbsent`.
   `TestKnowledgeUIFollowsItsModule`, `TestHistoryHandoffPostgres` and
-  `TestScheduledHistoryResumesExistingAssets` exercise these boundaries.
+  `TestHistoryImportUsesHostRulesAndFiles` exercise these boundaries.
 
 ### Lark
 

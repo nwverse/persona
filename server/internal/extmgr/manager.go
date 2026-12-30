@@ -42,6 +42,7 @@ import (
 	"github.com/nwverse/persona/server/internal/extmgr/guestdm"
 	"github.com/nwverse/persona/server/internal/extmgr/jobrunner"
 	"github.com/nwverse/persona/server/internal/extmgr/moduleslot"
+	"github.com/nwverse/persona/server/internal/extmgr/outwardwrite"
 	"github.com/nwverse/persona/server/internal/extmgr/owneraction"
 	"github.com/nwverse/persona/server/internal/extmgr/sourcesubs"
 	"github.com/nwverse/persona/server/internal/extmgr/xcall"
@@ -540,7 +541,11 @@ func (h *Manager) ownerName() string {
 
 // isMember: this hub is a member of a mesh group (its center runs what runs once),
 // or DR quarantine safe mode is active (suppressing autonomous loops/bots until unquarantined).
-func (h *Manager) isMember() bool { return h.isMemberNow.Load() || h.drQuarantined() }
+// It stays one until followRole has applied the change, whichever flag turned first.
+func (h *Manager) isMember() bool { return h.roleMemberApplied.Load() || h.memberNow() }
+
+// memberNow is what the hub and the quarantine say, before the manager follows it.
+func (h *Manager) memberNow() bool { return h.isMemberNow.Load() || h.drQuarantined() }
 
 type drQuarantineReader interface {
 	GetManagerDRQuarantine(ctx context.Context) (db.DRQuarantine, error)
@@ -755,8 +760,13 @@ func (h *Manager) waitPrepared(ctx context.Context, ix proto.Interaction, op app
 	if (!ix.ExpiresAt.IsZero() && !time.Now().Before(ix.ExpiresAt)) || r.Late || r.Cancel || r.Dismiss || (ix.Private && r.Remembered) {
 		return approval.Outcome{Text: op.Unanswered}, nil
 	}
+	ownerOnly := op.OwnerOnly && !(op.OutwardUserConfirmable && ix.OutwardWrite && outwardwrite.CanAutoApprove(ctx, h.store))
+	autoIx := ix
+	if !ownerOnly && op.OutwardUserConfirmable {
+		autoIx = outwardwrite.AutonomousCard(ix)
+	}
 	switch {
-	case r.UserAllowed() || !op.OwnerOnly && proto.AutonomousAllowed(ix, r, time.Now()): // an OwnerOnly write takes the owner's own answer
+	case r.UserAllowed() || !ownerOnly && proto.AutonomousAllowed(autoIx, r, time.Now()): // an OwnerOnly write takes the owner's own answer
 		text, err := op.Apply(ctx, r)
 		return approval.Outcome{Text: text}, err
 	case r.UserDenied():
