@@ -9,7 +9,6 @@ import (
 	"slices"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
@@ -126,22 +125,15 @@ func TestAgyRemoteCLIListedBesideAgy(t *testing.T) {
 	if usagequota.IsAgyWrapperLauncher(remote) {
 		t.Fatal("the remote row is no usage wrapper")
 	}
-	if n.agyUsageLaunchers(t.Context()) != nil {
+	if got, _ := n.usageAgyLaunchers(t.Context()); got != nil {
 		t.Fatal("a list with agy and its remote row alone started a usage scan")
 	}
 }
 
 func setLauncherList(t *testing.T, list []proto.Launcher) {
 	t.Helper()
-	launcherCache.Lock()
-	old := launcherCache.list
-	launcherCache.list = list
-	launcherCache.Unlock()
-	t.Cleanup(func() {
-		launcherCache.Lock()
-		launcherCache.list = old
-		launcherCache.Unlock()
-	})
+	useTestDiscovery(t)
+	tkSetDiscoveryList(list)
 }
 
 // A launcher of the user's own that has the name (a Claude function, an agy alias, a script) is listed instead of the
@@ -200,9 +192,8 @@ _claude_launchers() { printf '%-26s%-40s%s\n' agy-remote-cli https://example.com
 		}, "agy --remote-agent"},
 		{"unreadable", func(context.Context) ([]byte, error) { return nil, errors.New("no shell") }, "agy --remote-agent"},
 	} {
-		launcherCache.Lock()
-		launcherCache.list, launcherCache.at = nil, time.Time{}
-		launcherCache.Unlock()
+		tkSetDiscoveryList(nil)
+		tkSetDiscoveryLoaded(false)
 		scanLaunchersFunc = tc.scan
 		if got := n.launcherCommand(agyRemoteCLILauncher); got != agyRemoteCLILauncher {
 			t.Errorf("%s: cold launcherCommand = %q", tc.name, got)
@@ -217,12 +208,7 @@ _claude_launchers() { printf '%-26s%-40s%s\n' agy-remote-cli https://example.com
 func TestAgyRemoteCLIManagedLauncherOfTheName(t *testing.T) {
 	n, _ := testNode(t)
 	setLauncherList(t, []proto.Launcher{builtinAgyRemoteRow()})
-	n.managed.mu.Lock()
-	if n.managed.byID == nil {
-		n.managed.byID = map[string]proto.ManagedLauncher{}
-	}
-	n.managed.byID[agyRemoteCLILauncher] = proto.ManagedLauncher{Name: agyRemoteCLILauncher, Agent: agyAgent}
-	n.managed.mu.Unlock()
+	n.setManaged(append(n.managed.Entries(), proto.ManagedLauncher{Name: agyRemoteCLILauncher, Agent: agyAgent}))
 	if n.isAgyRemoteCLI(agyRemoteCLILauncher, true) || n.launcherRemoteAgent(agyRemoteCLILauncher) {
 		t.Fatal("a managed launcher took the built-in row's remote mark")
 	}

@@ -7,6 +7,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 	"net/http"
 	"os"
 	"reflect"
@@ -86,7 +88,7 @@ func TestTaskReceipt(t *testing.T) {
 	turn := func(status, text string) {
 		f.setSessions("box", proto.Session{SessionID: "s1", MachineID: "box", Cwd: "/code/app", Agent: "claude", Status: status, LastText: text, UpdatedAt: time.Now()})
 		if status == proto.StatusWorking {
-			s.taskWorking(ctx, "box", "s1", startRow{})
+			s.taskWorking(ctx, "box", "s1", turns.StartRow{})
 		} else {
 			s.taskTurnEnded(ctx, "box", "s1")
 		}
@@ -127,7 +129,7 @@ func TestTaskReceiptWaitsForWorkflow(t *testing.T) {
 	ctx := context.Background()
 	run := proto.Workflow{TaskID: "w1", RunID: "wf_1", Name: "parity-audit", Status: proto.WorkflowRunning, Running: true}
 	f.setSessions("box", proto.Session{SessionID: "s1", MachineID: "box", Cwd: "/code/app", Agent: "claude", Status: proto.StatusWorking, State: proto.StateWorking, UpdatedAt: time.Now()})
-	s.taskWorking(ctx, "box", "s1", startRow{})
+	s.taskWorking(ctx, "box", "s1", turns.StartRow{})
 	f.setSessions("box", proto.Session{SessionID: "s1", MachineID: "box", Cwd: "/code/app", Agent: "claude", Status: proto.StatusDone,
 		State: proto.StateWorking, LastText: "审计在后台跑，等它的结果", UpdatedAt: time.Now(), Workflows: []proto.Workflow{run},
 		Background: []proto.BackgroundTask{{ID: "w1", Kind: "workflow", RunID: "wf_1"}}})
@@ -486,13 +488,13 @@ func TestWhichClosedTaskReopens(t *testing.T) {
 	failed := task(db.DoneByAuto, s1)
 	failed.StartError = "no such launcher"
 	accepted := task(db.DoneByReview, s1)
-	accepted.Supervision = &Supervision{State: reviewAccepted}
+	accepted.Supervision = &Supervision{State: todobook.ReviewAccepted}
 	legacyCancelled := task(db.DoneByReview, s1)
-	legacyCancelled.Supervision = &Supervision{State: reviewCancelled}
+	legacyCancelled.Supervision = &Supervision{State: todobook.ReviewCancelled}
 	handedOn := task(db.DoneByReview, s1) // its supervision moved to conv2
-	handedOn.Supervision = &Supervision{Supervisor: "conv2", State: reviewAccepted}
+	handedOn.Supervision = &Supervision{Supervisor: "conv2", State: todobook.ReviewAccepted}
 	planned := task(db.DoneByReview, s1) // its plan started the agent
-	planned.PlanID, planned.Supervision = "plan_1", &Supervision{State: reviewAccepted}
+	planned.PlanID, planned.Supervision = "plan_1", &Supervision{State: todobook.ReviewAccepted}
 	for _, c := range []struct {
 		name  string
 		todos []Todo
@@ -582,13 +584,13 @@ func TestAcceptedTaskReopensOnlyForItsOwnWork(t *testing.T) {
 		}
 		f.setSessions("box", proto.Session{SessionID: sid, MachineID: "box", Cwd: "/code/app", Agent: "claude", Status: status, State: state, UpdatedAt: time.Now()})
 		if state == proto.StateWorking {
-			s.taskWorking(ctx, "box", sid, startRow{})
+			s.taskWorking(ctx, "box", sid, turns.StartRow{})
 		}
 	}
 	accept := func() {
 		done := time.Now()
 		putTodo(s, Todo{ID: "todo_a", Title: "写方案", Origin: "conv1", CreatedAt: done.Add(-time.Hour), DoneAt: &done,
-			DoneBy: db.DoneByReview, Supervision: &Supervision{Supervisor: "conv1", State: reviewAccepted},
+			DoneBy: db.DoneByReview, Supervision: &Supervision{Supervisor: "conv1", State: todobook.ReviewAccepted},
 			Agents: []TodoAgent{{MachineID: "box", SessionID: sid}}})
 		s.todos.mu.Lock()
 		delete(s.todos.activeBySession, [2]string{"box", sid}) // closed again: as setTodoRow does

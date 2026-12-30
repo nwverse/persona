@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -40,13 +41,13 @@ func directSupervisionTask(t *testing.T, s *Service, f *fakeHub, supervisor, tit
 	s.superviseTodo(ctx, task.ID, supervisor, []string{"Verified"}, 0)
 	if _, _, err := s.updateSupervision(ctx, task.ID, func(v *Supervision) bool {
 		v.SupervisorSource = "plan"
-		v.State = reviewPending
+		v.State = todobook.ReviewPending
 		return true
 	}); err != nil {
 		t.Fatal(err)
 	}
 	g := superviseSignal{
-		Todo: task.ID, Kind: sigReview, Key: "review-" + task.ID, Detail: "Needs supervisor review",
+		Todo: task.ID, Kind: supervisequeue.SigReview, Key: "review-" + task.ID, Detail: "Needs supervisor review",
 		To: supervisor, At: time.Now().UTC(),
 	}
 	s.updateSupervisePending(func(pending map[string]superviseSignal) {

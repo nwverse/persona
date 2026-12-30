@@ -5,6 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -21,7 +24,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/settings/standing"
 	"github.com/nwverse/persona/server/internal/assistant/settings/timezone"
-	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistant/supervisionrole"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance/acceptancetest"
@@ -229,7 +231,7 @@ func conclusionServiceWithHub(t *testing.T, st Store, onlyConclusions bool, wrap
 func reviewTask(t *testing.T, s *Service, todo string, args map[string]any) string {
 	t.Helper()
 	args["todo_id"] = todo
-	if args["verdict"] == reviewAccepted {
+	if args["verdict"] == todobook.ReviewAccepted {
 		if _, supplied := args["checks"]; !supplied {
 			args["checks"] = completeReviewChecks(todoNow(s, todo))
 		}
@@ -273,7 +275,7 @@ func waitsForReview(t *testing.T, s *Service, f *fakeHub, todo, reply string) {
 	f.judge = `{"verdict":"done","reason":"调研有结论了"}`
 	agentTurn(s, f, proto.StatusWorking, "", 0)
 	agentTurn(s, f, proto.StatusDone, reply, 0)
-	waitFor(t, "the review", func() bool { return todoNow(s, todo).Supervision.State == reviewPending })
+	waitFor(t, "the review", func() bool { return todoNow(s, todo).Supervision.State == todobook.ReviewPending })
 }
 func cardsWith(posts []string, want string) (out []string) {
 	for _, p := range posts {
@@ -292,8 +294,8 @@ func judgeConcluded(t *testing.T, s *Service, todo string) {
 	s.todos.todos[todo].Priority = "high"
 	s.todos.mu.Unlock()
 	requireSupervisionOK(t, supervisionChangeError(s.updateSupervision(ctx, todo, func(v *Supervision) bool {
-		v.State = reviewAccepted
-		v.Reviews = append(v.Reviews, TaskReview{At: time.Now().UTC(), Verdict: reviewAccepted, By: reviewerJudge})
+		v.State = todobook.ReviewAccepted
+		v.Reviews = append(v.Reviews, TaskReview{At: time.Now().UTC(), Verdict: todobook.ReviewAccepted, By: reviewerJudge})
 		return true
 	})))
 	if ok, err := s.reviewDoneTodo(ctx, todo, "判官核对通过", true); err != nil || !ok {
@@ -619,11 +621,6 @@ func assignSupervisor(t *testing.T, s *Service, id, to string) {
 	})))
 }
 
-func stuckLedgerTask(now time.Time) Todo {
-	return Todo{ID: "todo_sample", Title: "sample", CreatedAt: now.Add(-3 * time.Hour),
-		Supervision: &Supervision{Supervisor: "conv1", UpdatedAt: now.Add(-3 * time.Hour)}}
-}
-
 func stoppedFixture(now time.Time) (Todo, []proto.Session) {
 	at := now.Add(-superviseAllStoppedAfter)
 	t := Todo{ID: "task", Title: "Example task", Supervision: &Supervision{Supervisor: "supervisor", ExpectMinutes: 1440}}
@@ -723,12 +720,6 @@ func (n *reviewNode) cleaned(f *fakeHub) ([]string, []map[string]any) {
 	return slices.Clone(n.closed), slices.Clone(n.removed)
 }
 
-func (n *reviewNode) stoppedOf(f *fakeHub) []string {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return slices.Clone(n.stopped)
-}
-
 func reviewChangeOf() proto.GitReview {
 	return proto.GitReview{Root: "/code/app", Scope: proto.ReviewBranch, Base: proto.GitReviewBase{Short: "0a1b2c3", Subject: "init"},
 		Files: []proto.GitReviewFile{{Path: "login/view.swift", Status: "modified", Added: 1, Deleted: 1,
@@ -820,7 +811,7 @@ func reviewWorkerTurn(s *Service, f *fakeHub, status, text string) {
 	worker.LastText = text
 	f.setSessions("box", worker)
 	if status == proto.StatusWorking {
-		s.taskWorking(context.Background(), "box", "s1", startRow{})
+		s.taskWorking(context.Background(), "box", "s1", turns.StartRow{})
 	} else {
 		s.taskTurnEnded(context.Background(), "box", "s1")
 	}
@@ -990,7 +981,7 @@ func memConversationLease(req db.ConversationLeaseRequest) *db.ConversationLease
 	return &db.ConversationLease{ID: "mem-lease", Token: "mem-token", Machine: req.Machine, Session: req.Session, Epoch: req.Epoch, Kind: req.Kind, InputMsgID: req.InputMsgID, ExpiresAt: time.Now().Add(req.TTL)}
 }
 
-func (st *logicalHistoryMemStore) AdoptConversationAliases(context.Context, string, string, string, string, string, []string) error {
+func (st *logicalHistoryMemStore) AdoptConversationAliases(context.Context, string, string, string, string, string, string, []string) error {
 	return nil
 }
 
@@ -1517,7 +1508,7 @@ func ownerDeliveryAgentTurn(t *testing.T, s *Service, f *fakeHub, id string) tim
 		}
 	}
 	setStatus(proto.StatusWorking, proto.StateWorking, "")
-	s.taskWorking(ctx, agent.MachineID, agent.SessionID, startRow{})
+	s.taskWorking(ctx, agent.MachineID, agent.SessionID, turns.StartRow{})
 	now := time.Now().UTC()
 	reportCleanFindings(t, s, todoNow(s, id))
 	items := ownerDeliveryReply(ownerDeliveryInput(now, false), now)
@@ -1525,8 +1516,8 @@ func ownerDeliveryAgentTurn(t *testing.T, s *Service, f *fakeHub, id string) tim
 	ownerDeliveryHistory(f, agent.SessionID, items...)
 	setStatus(proto.StatusDone, proto.StateUnread, investigationAnswer)
 	s.taskTurnEnded(ctx, agent.MachineID, agent.SessionID)
-	waitFor(t, "supervisor review", func() bool { return todoNow(s, id).Supervision.State == reviewPending })
-	turn, ok := s.turnOf(t.Context(), id)
+	waitFor(t, "supervisor review", func() bool { return todoNow(s, id).Supervision.State == todobook.ReviewPending })
+	turn, ok, _ := s.tasks.turns.Lookup(t.Context(), id)
 	failSupervisionIf(t, !ok || turn.Key != items[2].ID, "missing Agent turn: %+v", turn)
 	return items[2].TS
 }
@@ -1559,9 +1550,9 @@ func ownerDeliveryReply(input proto.Item, at time.Time, middle ...proto.Item) []
 func (e *todoEventEnv) seedParkUntil(id string, until time.Time) {
 	e.t.Helper()
 	requireSupervisionOK(e.t, supervisionChangeError(e.s.updateSupervision(context.Background(), id, func(v *Supervision) bool {
-		v.State = reviewParked
+		v.State = todobook.ReviewParked
 		v.Reviews = append(v.Reviews, TaskReview{
-			At: time.Now().UTC(), Verdict: reviewParked, Until: until, WaitingOn: parkSomeoneElse, Parks: 1,
+			At: time.Now().UTC(), Verdict: todobook.ReviewParked, Until: until, WaitingOn: todobook.ParkSomeoneElse, Parks: 1,
 		})
 		return true
 	})))
@@ -1605,10 +1596,10 @@ func simulateSupervisionRestart(t *testing.T, s *Service) {
 func markLeaderTurnSignalled(t *testing.T, s *Service, g superviseSignal) {
 	t.Helper()
 	last := proto.Session{MachineID: "box", SessionID: "s1", Status: proto.StatusIdle, UpdatedAt: time.Now().UTC()}
-	if _, again := s.takeTurn(context.Background(), Todo{ID: g.Todo}, last, nil, turnClose{Key: "turn-" + g.Key}, true, time.Now().Add(-time.Hour), turnDone); again {
+	if _, again := s.tasks.turns.Take(context.Background(), g.Todo, nil, last, nil, turns.TurnClose{Key: "turn-" + g.Key}, true, time.Now().Add(-time.Hour), turns.Done, "", "", nil); again {
 		t.Fatal("the terminated test turn was already taken")
 	}
-	if told, _ := s.turnSignalled(g); told {
+	if told, _ := s.tasks.turns.RegisterSignal(g.Todo, g.To, turnNotice(g)); told {
 		t.Fatal("the test turn signal was told before delivery")
 	}
 }
@@ -1625,7 +1616,7 @@ func queuedDigestFixture(t *testing.T, titles ...string) (*Service, *fakeHub, []
 		requireSupervisionOK(t, err)
 		s.superviseTodo(context.Background(), task.ID, "conv1", []string{"Verified"}, 0)
 		tasks = append(tasks, task)
-		signals = append(signals, superviseSignal{Todo: task.ID, Kind: sigInterrupted, Key: "interrupted", Detail: "Capacity unavailable"}, superviseSignal{Todo: task.ID, Kind: sigUnjudged, Key: "unjudged", Detail: "Needs review"})
+		signals = append(signals, superviseSignal{Todo: task.ID, Kind: sigInterrupted, Key: "interrupted", Detail: "Capacity unavailable"}, superviseSignal{Todo: task.ID, Kind: supervisequeue.SigUnjudged, Key: "unjudged", Detail: "Needs review"})
 	}
 	failSupervisionIf(t, !s.deliverDigest(context.Background(), s.settings(context.Background()), "conv1", signals, "", time.Now(), time.Time{}), "digest not queued")
 	failSupervisionIf(t, s.queuedFor("conv1") != 1, "expected one digest")
@@ -1838,7 +1829,7 @@ func (m *memRepoStore) SetTodoRepositoryLinks(_ context.Context, id, repoID stri
 }
 
 // backgroundSignals are the signals an existing background conversation can receive for explicitly addressed legacy notices. Without that explicit legacy target, all of them stay with main for new assistant-dispatched work (#5732).
-var backgroundSignals = []string{sigReview, sigReviewNudge, sigIdle, sigUnjudged, sigNeedsYou, sigStalled, sigNoProgress, sigTimedOut, sigAllStopped, sigInterrupted,
+var backgroundSignals = []string{supervisequeue.SigReview, sigReviewNudge, sigIdle, supervisequeue.SigUnjudged, sigNeedsYou, sigStalled, sigNoProgress, sigTimedOut, sigAllStopped, sigInterrupted,
 	sigPRConflict, sigDraftPR, sigPRMerged, sigReport, sigOrphaned, sigRecovered, sigAsk, sigDecide, sigDecisionReply, sigRecheck, sigUndecidable, sigDeliveryHold, sigCardlessWait,
 	sigOwnerCannot, sigParkedDue, sigParkedSummary, sigParkDecided, sigInbox, sigNeedsUserExternalInfo, sigOwnerPresent, sigOverdue, sigCheck,
 	sigStuck, sigStuckEscalated}
@@ -1891,7 +1882,7 @@ func reviewSignal(s *Service, id string) (superviseSignal, bool) {
 	b := &s.supervise
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	g, ok := b.pending[id+"|"+sigReview]
+	g, ok := b.pending[id+"|"+supervisequeue.SigReview]
 	return g, ok
 }
 
@@ -2215,7 +2206,7 @@ func guardedReviewTask(t *testing.T, lastText string) (*Service, *fakeHub, Todo)
 	s, f, todo := newSupervisedService(t)
 	agentTurn(s, f, proto.StatusWorking, "", 0)
 	agentTurn(s, f, proto.StatusDone, lastText, 0)
-	waitFor(t, "wait for review", func() bool { return todoNow(s, todo.ID).Supervision.State == reviewPending })
+	waitFor(t, "wait for review", func() bool { return todoNow(s, todo.ID).Supervision.State == todobook.ReviewPending })
 	return s, f, todo
 }
 

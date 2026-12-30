@@ -8,6 +8,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"sort"
 	"strings"
@@ -18,6 +19,7 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexask"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdesktop"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/hostproc"
@@ -68,6 +70,7 @@ type codexRegistry struct {
 	rolloutSnaps       map[string]*rolloutSnapshot      // home → last rolloutSnapshot registered into threads
 	archiveWatch       *codexask.ArchiveWatch
 	archivedQuestions  []proto.CodexSessionID
+	archivedThrough    map[proto.CodexSessionID]time.Time
 	desktopAsks        map[string]codexSource
 	unknownDesktopAsks map[string]bool
 	remotes            map[string]*codexRemote
@@ -500,7 +503,7 @@ func (n *Node) discoverCodex() {
 				continue
 			}
 			for _, path := range paths {
-				if !pathWithin(path, home) { // Windows paths do not tell case apart (codex_desktop.go)
+				if !codexdesktop.PathWithin(path, home) { // Windows paths do not tell case apart (codex_desktop.go)
 					continue
 				}
 				if thread := rolloutThreadID(home, path); thread != "" {
@@ -813,7 +816,7 @@ func (n *Node) codexSharedReadOnlyReason(home, endpoint string) string {
 	if ready {
 		return i18n.T(i18n.Default, "codex-history.shared_not_loaded")
 	}
-	if _, _, err := validateCodexEndpoint(endpoint); err != nil {
+	if _, _, err := codexdaemon.ValidateEndpoint(endpoint); err != nil {
 		return i18n.T(i18n.Default, "codex-history.shared_endpoint_invalid")
 	}
 	return i18n.T(i18n.Default, "codex-history.shared_unreachable")
@@ -1036,11 +1039,11 @@ func (p *codexRound) rolloutReadReady(home string) bool {
 
 func (p *codexRound) desktopBusAvailable(home string) bool {
 	if p == nil {
-		return codexDesktopBusAvailable(home)
+		return codexdesktop.CodexDesktopBusAvailable(home)
 	}
 	up, ok := p.desktop[home]
 	if !ok {
-		up = codexDesktopBusAvailable(home)
+		up = codexdesktop.CodexDesktopBusAvailable(home)
 		p.desktop[home] = up
 	}
 	return up
@@ -1048,14 +1051,24 @@ func (p *codexRound) desktopBusAvailable(home string) bool {
 
 func (p *codexRound) desktopQueueCLI(home string) string {
 	if p == nil {
-		return codexDesktopQueueCLI(home)
+		return codexdesktop.CodexDesktopQueueCLI(home)
 	}
 	if cli, ok := p.desktopQueue[home]; ok {
 		return cli
 	}
-	cli := codexDesktopQueueCLI(home)
+	cli := codexdesktop.CodexDesktopQueueCLI(home)
 	p.desktopQueue[home] = cli
 	return cli
+}
+
+func (p *codexRound) desktopQueueAvailable(src codexSource) bool {
+	cli := p.desktopQueueCLI(src.home)
+	if runtime.GOOS == "windows" {
+		// The pass already checked the profile and GUI once for this home.
+		return cli != "" && rolloutUUID(src.thread)
+	}
+	canonical := func(home, user string) string { return canonicalCodexHomeIn(home, user, p.rolloutFacts().files()) }
+	return cli != "" && (codexdesktop.QueueCanOpen(cli, src.home, canonical) || codexdesktop.CodexQueueDesktopWriter(context.Background(), "", toCdxSource(src)))
 }
 
 func (p *codexRound) desktopAvailable(home string) bool {
@@ -1135,7 +1148,7 @@ func (p *codexRound) appState(home string) *codexAppState {
 
 func (p *rolloutRound) appThreads(home string) map[string]codexAppThread {
 	if p.refreshingRollouts(home) {
-		return cachedCodexAppThreads(home)
+		return cachedCodexApp(home).byID
 	}
 	return codexAppThreads(home)
 }
@@ -1216,17 +1229,19 @@ func (n *Node) codexSessionsIn(seen map[string]bool, pass *listRound) []proto.Se
 	seq := n.codices.listSeq
 	n.codices.mu.Unlock()
 	cfg := n.codexInventory()
+	cdx.questionArchives = n.codices.archiveWatch.Begin(time.Now(), n.pendingIxSessions.Load())
 	deadline := time.Now().Add(n.codexHomeListBudget())
 	for _, home := range cfg.Homes {
 		if n.codexDirBlockedIn(home, pass.files()) {
 			continue
 		}
-		if ok, _, failure := n.codexListHomeStatus(home, deadline, cdx.rolloutFacts()); !ok {
+		if ok, absent, failure := n.codexListHomeStatus(home, deadline, cdx.rolloutFacts()); !ok {
 			cdx.rolloutFacts().markHomeUnavailable(home, failure)
+		} else if !absent && cdx.questionArchives.Watching() && !cdx.rolloutFacts().refreshingRollouts(home) {
+			cdx.questionArchives.Database(seen, cachedCodexApp(home).questionArchives.Current(home == cfg.LegacyHome))
 		}
 	}
 	n.codices.mu.Lock()
-	cdx.questionArchives = n.codices.archiveWatch.Begin(time.Now())
 	previous := n.codices.lastRows
 	sources := make(map[string]codexSource, len(n.codices.threads))
 	writers := n.codices.writers
@@ -1266,7 +1281,7 @@ func (n *Node) codexSessionsIn(seen map[string]bool, pass *listRound) []proto.Se
 			// (#26964): an archived thread does not come back from the last listing, and one with no rollout yet,
 			// which needs nothing from disk, is listed from its owner (unavailableCodexRow) even with no last row.
 			if t.archived {
-				cdx.questionArchives.Confirm(id)
+				cdx.questionArchives.Confirm(id, t.archivedAt)
 				return
 			}
 			if !ok && src.path == "" && !n.isAssistantSessionIn(id, pass) && !n.ownedAssistantSource(src.thread) {
@@ -1319,7 +1334,7 @@ func (n *Node) codexSessionsIn(seen map[string]bool, pass *listRound) []proto.Se
 		// before listedCodexSource/isAssistantSessionIn avoids per-row filesystem and assistant checks.
 		claim := pass.runtimeOf(src.thread)
 		if !claim.live {
-			if t, ok := codexAppThreadOfIn(src, cdx.rolloutFacts()); ok && t.origin().guardian {
+			if t, ok := codexAppThreadOfIn(src, cdx.rolloutFacts()); ok && t.origin().Guardian() {
 				continue
 			}
 		}
@@ -1347,14 +1362,14 @@ func (n *Node) codexSessionsIn(seen map[string]bool, pass *listRound) []proto.Se
 			continue
 		}
 		origin := codexThreadOriginIn(src, cdx)
-		if origin.guardian { // an approval review of a tool call, not an Agent (#5486), its rollout gone too (#8191)
+		if origin.Guardian() { // an approval review of a tool call, not an Agent (#5486), its rollout gone too (#8191)
 			continue
 		}
 		// A thread_spawn child of an assistant conversation works in its parent's Space directory. Allow that
 		// verified child through the assistant-dir exclusion so the manager can fold it under the conversation and
 		// count its work; unrelated assistant-directory threads stay hidden (#29846).
-		allowAssistantChild := origin.sub && (n.assistantCodexParent(src.home, origin.parent, pass) ||
-			origin.root != "" && origin.root != origin.parent && n.assistantCodexParent(src.home, origin.root, pass))
+		allowAssistantChild := origin.Sub() && (n.assistantCodexParent(src.home, origin.Parent(), pass) ||
+			origin.Root() != "" && origin.Root() != origin.Parent() && n.assistantCodexParent(src.home, origin.Root(), pass))
 		if n.agentFiltered("codex", src.path) && !n.keptSessions()[id] { // another platform's runs (agentfilters.go)
 			continue
 		}
@@ -1460,7 +1475,7 @@ func (n *Node) codexSessionsIn(seen map[string]bool, pass *listRound) []proto.Se
 			if rolloutUUID(t.parent) {
 				s.ParentThreadID = t.parent
 			} else {
-				s.ParentThreadID = readCodexOriginIn(src.path, cdx).parent
+				s.ParentThreadID = readCodexOriginIn(src.path, cdx).Parent()
 			}
 			if t.title != "" {
 				s.Title = t.title
@@ -1556,15 +1571,15 @@ func (n *Node) codexSessionsIn(seen map[string]bool, pass *listRound) []proto.Se
 				}
 
 			}
-		} else if origin.desktop { // a subagent whose rollout is gone too: its database row (#8191)
-			if origin.parent != "" {
-				s.AgentName, s.ParentThreadID, s.AgentSurface = "Codex App", origin.parent, transcript.SurfaceDesktop
+		} else if origin.Desktop() { // a subagent whose rollout is gone too: its database row (#8191)
+			if origin.Parent() != "" {
+				s.AgentName, s.ParentThreadID, s.AgentSurface = "Codex App", origin.Parent(), transcript.SurfaceDesktop
 				s.ReadOnlyReason = "仅查看：这个子 Agent 由父 Agent 驱动"
-				n.placeCodexDesktopIn(&s, src, origin.parent, true, cdx)
+				n.placeCodexDesktopIn(&s, src, origin.Parent(), true, cdx)
 			}
-		} else if origin.cli {
+		} else if origin.CLI() {
 			s.AgentName, s.AgentSurface = "Codex CLI", transcript.SurfaceCLI
-		} else if transcript.CodexSurface(origin.originator) == transcript.SurfaceT3Code {
+		} else if transcript.CodexSurface(origin.Originator()) == transcript.SurfaceT3Code {
 			s.AgentName, s.AgentSurface = "T3 Code", transcript.SurfaceT3Code
 		}
 		if !nativeQueueRead[src.home] {
@@ -1599,13 +1614,13 @@ func (n *Node) codexSessionsIn(seen map[string]bool, pass *listRound) []proto.Se
 		}
 		n.decorateCodexSessionIn(&s, src, cfg.LegacyHome, projects, cdx)
 		if s.IsSubagent && len(pass.runtimes) > 0 {
-			if root := origin.root; pass.runtimeOf(s.ParentThreadID).session != "" || pass.runtimeOf(root).session != "" {
+			if root := origin.Root(); pass.runtimeOf(s.ParentThreadID).session != "" || pass.runtimeOf(root).session != "" {
 				adopted = append(adopted, adoption{len(out), s.ParentThreadID, root})
 			}
 		}
 		if s.SourceKind == "codex_history" && !s.Capabilities.Send && !s.IsSubagent && !n.codexBlockedIn(id, cdx) && !ownerAmbiguous {
 			// A shared stamp corroborated by the App sidebar uses the same takeover safeguards.
-			if origin.isAppOrigin() || desktopViewOnly && origin.sharedAppStamp() && cdx.appState(src.home).listed(src.thread) {
+			if origin.OfApp() || desktopViewOnly && origin.SharedStamp() && cdx.appState(src.home).listed(src.thread) {
 				liveWriter := liveRollouts[id] != "" || s.Status == proto.StatusWorking || n.codexRemoteConnecting(src.home)
 				if !liveWriter && !cdx.desktopAvailable(src.home) {
 					resumable := n.codexResumableIn(context.Background(), id, pass)
@@ -1648,7 +1663,7 @@ func (n *Node) codexSessionsIn(seen map[string]bool, pass *listRound) []proto.Se
 		// The rollout belongs to the thread across writer transitions. Approval
 		// authority still belongs to the joined runtime and is independent.
 		if !ownerAmbiguous && !s.IsSubagent && s.ParentThreadID == "" && s.SourceKind != "identity_conflict" &&
-			time.Since(s.UpdatedAt) < codexAskMaxAge && (s.SourceKind == "codex_app_server" && s.Capabilities.Send || codexDesktopChatIn(src, cdx)) {
+			time.Since(s.UpdatedAt) < codexask.AskMaxAge && (s.SourceKind == "codex_app_server" && s.Capabilities.Send || codexDesktopChatIn(src, cdx)) {
 			desktopAsks[id] = src
 			s.Capabilities.AnswerQuestions = s.Capabilities.Send
 		}
@@ -1672,7 +1687,7 @@ func (n *Node) codexSessionsIn(seen map[string]bool, pass *listRound) []proto.Se
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].SessionID < out[j].SessionID })
 	resolveCodexHierarchy(out)
-	slotCodexDesktop(out)
+	codexdesktop.SlotSessions(out)
 	saved := make(map[string]proto.Session, len(out)+len(suppressed))
 	for id, last := range previous {
 		if cdx.rolloutFacts().homeUnavailable(sources[id].home) || cdx.rowUnavailable(id) || suppressed[id] {
@@ -1722,6 +1737,6 @@ func (r *codexRegistry) publishQuestionSources(seq uint64, pass *codexRound, row
 			return pass.rolloutFacts().homeUnavailable(h) || pass.rolloutFacts().refreshingRollouts(h)
 		})
 	}
-	r.archivedQuestions = pass.questionArchives.Confirmed()
+	r.archivedQuestions, r.archivedThrough = pass.questionArchives.Confirmed()
 	r.lastRows, r.desktopAsks, r.unknownDesktopAsks, r.savedSeq = rows, sources, unknown, seq
 }

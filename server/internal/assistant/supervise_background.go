@@ -57,10 +57,10 @@ func (s *Service) independentFollowup(cfg Settings, g superviseSignal) bool {
 	}
 	t, ok := s.todoNow(g.Todo)
 	if !ok || t.Cancelled() || t.Origin != cfg.Main || t.Supervision == nil || t.Supervision.Supervisor != cfg.Main ||
-		t.Supervision.assigned() || t.isConcern() || t.DirectionID != "" || !t.CreatedAt.After(*cfg.IndependentSupervisionSince) {
+		t.Supervision.Assigned() || t.IsConcern() || t.DirectionID != "" || !t.CreatedAt.After(*cfg.IndependentSupervisionSince) {
 		return false
 	}
-	if t.failedStart() {
+	if t.FailedStart() {
 		return g.Kind == sigFailed || g.Kind == sigStuck
 	}
 	return t.DoneAt == nil && (t.PlanID != "" || len(t.Agents) != 0) && (g.Kind != sigFailed || g.Remedying)
@@ -119,7 +119,7 @@ func (s *Service) backgroundSupervises(ctx context.Context, self string, t Todo)
 		return true
 	}
 	// A later transfer supersedes the grant from an earlier delivery.
-	if t.Supervision.assigned() {
+	if t.Supervision.Assigned() {
 		return false
 	}
 	if s.legacyBackgroundNotice(ctx, self, t.ID) {
@@ -200,7 +200,7 @@ func (s *Service) rememberLegacyBackground(conversation string, list []supervise
 
 // followUpWords tells the caller who follows a newly handed-out task: the caller when it supervises the task itself
 func (s *Service) followUpWords(ctx context.Context, self, supervisor, task string) string {
-	if s.independentFollowup(s.settings(ctx), superviseSignal{Todo: task, Kind: sigReview}) {
+	if s.independentFollowup(s.settings(ctx), superviseSignal{Todo: task, Kind: supervisequeue.SigReview}) {
 		return "the background supervisor reviews this task and Main receives escalations"
 	}
 	if supervisor != "" && supervisor != self {

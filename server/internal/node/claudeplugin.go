@@ -12,6 +12,8 @@ import (
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude/desktop"
+	"github.com/nwverse/persona/server/internal/node/machineops"
+	mprobe "github.com/nwverse/persona/server/internal/node/machineops/probe"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -34,17 +36,15 @@ func ClaudePluginManager(logf func(string, ...any)) *claudeplugin.Manager {
 		Dirs:        claudePluginDirs(home, data, os.Getenv("CLAUDE_CONFIG_DIR")),
 		Logf:        logf,
 		DefaultAuto: claudePluginAuto,
-		InUse:       claudeConfigDirInUse(home, scanClaudeProcesses, answersPluginAsk),
+		InUse:       claudeConfigDirInUse(home, machineops.ScanClaudeProcesses, answersPluginAsk),
 	}
 	m.FindClaude = func(ctx context.Context) (claudeplugin.Claude, bool) {
 		var extra []string
-		launcherCache.Lock()
-		for _, l := range launcherCache.list {
+		for _, l := range mprobe.DefaultDiscovery.List() {
 			if l.Agent == "" || l.Agent == "claude" {
 				extra = append(extra, l.ConfigDir)
 			}
 		}
-		launcherCache.Unlock()
 		m.Dirs = claudePluginDirs(home, data, os.Getenv("CLAUDE_CONFIG_DIR"), extra...)
 		return findClaudeCLI(ctx)
 	}
@@ -52,7 +52,7 @@ func ClaudePluginManager(logf func(string, ...any)) *claudeplugin.Manager {
 }
 
 // claudeConfigDirInUse adapts the node process scan to the sink's lazy path predicate.
-func claudeConfigDirInUse(home string, scan func() map[int]procEnv, answers func(pid int) bool) func(dir string) bool {
+func claudeConfigDirInUse(home string, scan func() map[int]claude.ProcEnv, answers func(pid int) bool) func(dir string) bool {
 	return claude.ConfigDirInUse(home, func() map[int]string {
 		procs := scan()
 		dirs := make(map[int]string, len(procs))

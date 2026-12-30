@@ -10,8 +10,10 @@ import (
 	"strings"
 	"time"
 
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/inboxlink"
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
+	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 	"github.com/nwverse/persona/server/internal/prompts"
 )
 
@@ -33,7 +35,7 @@ func needsUserWakeEligible(t Todo) bool {
 	if !taskOpen(t) || t.Supervision == nil {
 		return false
 	}
-	return t.Supervision.state(t) == reviewNeedsUser && !ownerDecisionReturned(t.Supervision)
+	return t.Supervision.StateOf(t) == todobook.ReviewNeedsUser && !ownerDecisionReturned(t.Supervision)
 }
 
 // needsUserRoundKey returns a stable identifier for t's currently open needs_user round, truncated to microsecond
@@ -42,7 +44,7 @@ func (s *Service) needsUserRoundKey(t Todo) string {
 	if a, ok := s.accept.Ask(t.ID); ok && a.IsDecision() && a.AcceptedAt.IsZero() && !a.AskedAt.IsZero() && !a.Stale(taskFacts(t)) {
 		return a.AskedAt.UTC().Truncate(time.Microsecond).Format(time.RFC3339Nano)
 	}
-	if r := triageLatestReview(t.Supervision); r != nil && r.Verdict == reviewNeedsUser && !r.At.IsZero() {
+	if r := triageLatestReview(t.Supervision); r != nil && r.Verdict == todobook.ReviewNeedsUser && !r.At.IsZero() {
 		return r.At.UTC().Truncate(time.Microsecond).Format(time.RFC3339Nano)
 	}
 	if t.Supervision != nil && t.Supervision.Waits != nil && !t.Supervision.Waits.Work.IsZero() {
@@ -61,7 +63,7 @@ func (s *Service) pendingNeedsUserSummary(t Todo) (question, recommend string) {
 		recommend = clip(oneLine(a.Recommend), 120)
 	}
 	if question == "" {
-		if r := triageLatestReview(t.Supervision); r != nil && r.Verdict == reviewNeedsUser {
+		if r := triageLatestReview(t.Supervision); r != nil && r.Verdict == todobook.ReviewNeedsUser {
 			question = clip(oneLine(cmp.Or(r.Reason, r.Note)), 240)
 			if recommend == "" {
 				recommend = clip(oneLine(r.Recommend), 120)
@@ -79,7 +81,7 @@ func (s *Service) pendingNeedsUserSummary(t Todo) (question, recommend string) {
 
 // emitNeedsUserExternalInfo emits an idempotent, non-destructive wake to task t's supervisor when external
 // information arrives while t is in reviewNeedsUser. It never mutates the task's supervision state or ask card.
-func (s *Service) emitNeedsUserExternalInfo(ctx context.Context, t Todo, source, summary, signalKey string, panes ...unlinkedPane) bool {
+func (s *Service) emitNeedsUserExternalInfo(ctx context.Context, t Todo, source, summary, signalKey string, panes ...turns.UnlinkedPane) bool {
 	if !needsUserWakeEligible(t) {
 		return false
 	}
@@ -251,7 +253,7 @@ func (s *Service) tellNeedsUserCI(ctx context.Context, t Todo, p stages.TodoPRSt
 func (s *Service) claimedCIPRs(ctx context.Context, t Todo) []string {
 	forward := s.inboxTodoForwardOn(ctx)
 	return slices.DeleteFunc(append([]string{t.PRURL}, t.PRs...), func(url string) bool {
-		p := prFacts(t, url)
+		p := todobook.PrFacts(t, url)
 		return !forward || p == nil || !p.Own || !inboxlink.FilesCI(url)
 	})
 }
@@ -261,13 +263,13 @@ func (s *Service) claimedCIPRs(ctx context.Context, t Todo) []string {
 // answers or replaces the question. The turn that raised the decision is no news, nor is one its review came after.
 // Nothing is changed on the task or its card; the supervisor decides as for any external information (#13112). followed
 // false: the message waits in this manager's memory alone, since it could not be saved.
-func (s *Service) needsUserAgentTurn(ctx context.Context, t Todo, c taskDoneCheck, err error) (followed bool) {
-	e, ok := s.turnOf(ctx, t.ID)
+func (s *Service) needsUserAgentTurn(ctx context.Context, t Todo, c turns.TaskDoneCheck, err error) (followed bool) {
+	e, ok, _ := s.tasks.turns.Lookup(ctx, t.ID)
 	if !ok || e.Session == "" || e.At.IsZero() {
 		return true
 	}
 	turnAt := cmp.Or(e.RecoveredEndAt, e.At)
-	if r := triageLatestReview(t.Supervision); r != nil && r.Verdict == reviewNeedsUser && !turnAt.After(r.At) {
+	if r := triageLatestReview(t.Supervision); r != nil && r.Verdict == todobook.ReviewNeedsUser && !turnAt.After(r.At) {
 		return true
 	}
 	summary := c.Reason
@@ -279,10 +281,10 @@ func (s *Service) needsUserAgentTurn(ctx context.Context, t Todo, c taskDoneChec
 	}
 	source := fmt.Sprintf("agent turn %s/%s", e.Machine, short(e.Session))
 	key := fmt.Sprintf("agent_turn:%s/%s@%s", e.Machine, e.Session, e.At.UTC().Truncate(time.Microsecond).Format(time.RFC3339Nano))
-	if len(c.unlinked) > 0 {
+	if len(c.Unlinked) > 0 {
 		source = "agent turn"
 	}
-	if s.emitNeedsUserExternalInfo(ctx, t, source, summary, key, c.unlinked...) {
+	if s.emitNeedsUserExternalInfo(ctx, t, source, summary, key, c.Unlinked...) {
 		s.logf("task %s: agent turn while the owner decides: supervisor told", t.ID)
 		return true
 	}

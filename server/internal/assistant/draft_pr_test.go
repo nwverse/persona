@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 )
 
@@ -111,7 +112,7 @@ func TestDraftPRFactsStayButSupervisorIsNotWoken(t *testing.T) {
 			if tc.draft && got.PRStatus == nil {
 				t.Fatal("draft facts were not retained for the board and wait checks")
 			}
-			if got.DoneAt != nil || tc.parked && got.Supervision.State != reviewParked {
+			if got.DoneAt != nil || tc.parked && got.Supervision.State != todobook.ReviewParked {
 				t.Fatal("draft detection accepted the task or changed its parking")
 			}
 		})

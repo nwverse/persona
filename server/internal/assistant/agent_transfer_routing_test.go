@@ -4,7 +4,6 @@ package assistant
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"slices"
 	"strings"
@@ -13,6 +12,8 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/cardanswer"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/orphans/orphantest"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/screen"
@@ -42,7 +43,7 @@ func TestAgentTransferPlanSignalsAndReload(t *testing.T) {
 	})
 	check := func(s *Service) {
 		t.Helper()
-		for _, state := range []string{"", reviewNeedsUser, reviewPending} {
+		for _, state := range []string{"", todobook.ReviewNeedsUser, todobook.ReviewPending} {
 			requireSupervisionOK(t, supervisionChangeError(s.updateSupervision(t.Context(), task.ID, func(v *Supervision) bool { v.State = state; return true })))
 			for _, kind := range kinds {
 				for _, pinned := range []string{"", "conv1"} {
@@ -112,7 +113,7 @@ func TestAgentTransferPendingCardsBeforeAfterAndRestart(t *testing.T) {
 			if _, ok := s.fleet.cards.AnswersFrom("before", "lead1", false); !ok {
 				t.Fatal("card pending before transfer kept its old route")
 			}
-			requireSupervisionOK(t, supervisionChangeError(s.updateSupervision(t.Context(), e.todo.ID, func(v *Supervision) bool { v.State = reviewNeedsUser; return true })))
+			requireSupervisionOK(t, supervisionChangeError(s.updateSupervision(t.Context(), e.todo.ID, func(v *Supervision) bool { v.State = todobook.ReviewNeedsUser; return true })))
 			raise(card("after"))
 			waitFor(t, "new card's route", func() bool { _, ok := s.fleet.cards.AnswersFrom("after", "lead1", false); return ok })
 			// Let any gather finish while both supervisors are still busy, then restart with the durable queue.
@@ -235,17 +236,9 @@ func TestAgentTransferQueuedOrdinarySignalOnlyReachesNewSupervisor(t *testing.T)
 	failSupervisionIf(t, len(f.noticesTo("lead1")) != 1, "queued signals were delivered more than once")
 }
 
-// Persisted provenance has a stable JSON name and is carried by the database row, not a process-local flag.
-func TestAgentTransferAssignmentRowRoundTrip(t *testing.T) {
-	v := &Supervision{Supervisor: "lead1", SupervisorSource: "explicit", UpdatedAt: time.Now()}
-	back := supervisionFromRow(v.row("task"))
-	raw, err := json.Marshal(back)
-	failSupervisionIf(t, err != nil || back.SupervisorSource != "explicit" || !strings.Contains(string(raw), `"supervisor_source":"explicit"`), "assignment lost: %s %v", raw, err)
-}
-
 func TestAgentTransferDeliversIssueSignalsOnlyOnceAcrossRestart(t *testing.T) {
 	for _, mode := range []string{"planned_by_lead", "transferred_from_main"} {
-		for _, kind := range []string{sigEstimateDue, sigReport, sigIdle, sigReview, sigUndecidable, sigAllStopped, sigOrphaned, sigFailed, sigStarted} {
+		for _, kind := range []string{sigEstimateDue, sigReport, sigIdle, supervisequeue.SigReview, sigUndecidable, sigAllStopped, sigOrphaned, sigFailed, sigStarted} {
 			t.Run(mode+"/"+kind, func(t *testing.T) {
 				database := todoTestDB(t)
 				caller := "lead1"
@@ -258,7 +251,7 @@ func TestAgentTransferDeliversIssueSignalsOnlyOnceAcrossRestart(t *testing.T) {
 					transferPlannedTask(t, s, f, task, "lead1")
 				}
 				g := superviseSignal{Todo: task.ID, Kind: kind, Key: "transferred-" + kind, Detail: "Evidence for the transferred supervisor"}
-				state := reviewNeedsUser
+				state := todobook.ReviewNeedsUser
 				switch kind {
 				case sigEstimateDue:
 					state = ""
@@ -281,8 +274,8 @@ func TestAgentTransferDeliversIssueSignalsOnlyOnceAcrossRestart(t *testing.T) {
 				case sigOrphaned:
 					state = ""
 					orphantest.Look(&s.orphans).SetObservation(task.ID, orphanOffline, time.Time{}, time.Time{}, g.Key)
-				case sigReview:
-					state = reviewPending
+				case supervisequeue.SigReview:
+					state = todobook.ReviewPending
 				}
 				requireSupervisionOK(t, supervisionChangeError(s.updateSupervision(t.Context(), task.ID, func(v *Supervision) bool { v.State = state; return true })))
 				f.mu.Lock()

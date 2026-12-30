@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"image"
 	"image/color"
 	"image/png"
@@ -409,7 +410,7 @@ func pendingReviewSignal(s *Service, id string) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	for _, signal := range b.pending {
-		if signal.Todo == id && signal.Kind == sigReview {
+		if signal.Todo == id && signal.Kind == supervisequeue.SigReview {
 			return true
 		}
 	}
@@ -642,6 +643,6 @@ func waitOnPR(s *Service, id, pr string, since time.Time) {
 	s.todos.mu.Lock()
 	defer s.todos.mu.Unlock()
 	w := s.todos.todos[id]
-	w.Phase, w.runtimeAt = assistantwire.TaskPhaseWaiting, since
+	w.Phase, w.RuntimeAt = assistantwire.TaskPhaseWaiting, since
 	w.WaitState = &assistantwire.TaskWaitState{WaitingOn: assistantwire.WaitExternal, Target: assistantwire.TaskWaitTarget{Kind: "pr", Ref: pr}}
 }

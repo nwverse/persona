@@ -11,8 +11,10 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
+	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -101,7 +103,7 @@ func TestStageTaskRuntimeLandedDoesNotWaitForDeploy(t *testing.T) {
 		t.Fatalf("projection work=%q requires deployment=%t", fact.WorkModeNow, fact.RequiresDeployment)
 	}
 	setDeliveryGate(t, s, deliveryGateLive)
-	if got := todoNow(s, task.ID); !got.observedDeploymentWait() {
+	if got := todoNow(s, task.ID); !got.ObservedDeploymentWait() {
 		t.Fatalf("landed bypassed the live floor: %+v", got.Delivery)
 	}
 }
@@ -131,7 +133,7 @@ func TestRuntimeDeliveryEventOrder(t *testing.T) {
 				mustDo(t, service.applyRuntimeDeploy(ctx, current, second, deployResult{State: stages.DeployNotIn, Hub: oldHub}, at))
 			}
 		}
-		if got := todoNow(service, task.ID); !got.observedDeploymentWait() || got.WaitState.Target.Ref != second || got.Delivery.Gate == "" || got.DoneAt != nil {
+		if got := todoNow(service, task.ID); !got.ObservedDeploymentWait() || got.WaitState.Target.Ref != second || got.Delivery.Gate == "" || got.DoneAt != nil {
 			t.Fatalf("%s: phase=%s wait=%+v delivery=%+v", order, got.Phase, got.WaitState, got.Delivery)
 		}
 	}
@@ -259,7 +261,7 @@ func TestCloseoutParkUsesReportedWait(t *testing.T) {
 		t.Fatal("owner-only decision was automatically parked")
 	}
 	got, err := s.judgeTaskDone(t.Context(), task)
-	if err != nil || got.Verdict != verdictNeedsUser || got.Reason != wait.Reason {
+	if err != nil || got.Verdict != turns.VerdictNeedsUser || got.Reason != wait.Reason {
 		t.Fatalf("done judge ignored the reported owner wait: %+v, %v", got, err)
 	}
 	wait.WaitingOn, wait.Target.Ref, wait.Reason = assistantwire.WaitDate, "Publishing window", "The window opens in an hour"
@@ -267,7 +269,7 @@ func TestCloseoutParkUsesReportedWait(t *testing.T) {
 	if !s.parkCloseout(t.Context(), task, c, now) {
 		t.Fatal("structured date did not park without a prose closeout")
 	}
-	p := todoNow(s, task.ID).Supervision.parking()
+	p := todoNow(s, task.ID).Supervision.Parking()
 	if p == nil || p.WaitingOn != parkDate || p.Reason != wait.Reason || p.Evidence.Target != wait.Target.Ref {
 		t.Fatalf("park did not use the reported wait: %+v", p)
 	}
@@ -305,7 +307,7 @@ func TestStaleRuntimeExternalWaitClearedOnParkMergeAndReload(t *testing.T) {
 	startRuntimeCIWatch(todoNow(s, task.ID), &e, now, now.Add(10*time.Minute))
 	s.putWork(ctx, e)
 	_, _, err := s.updateSupervision(ctx, task.ID, func(v *Supervision) bool {
-		v.State, v.Reviews = reviewParked, append(v.Reviews, TaskReview{At: now, Verdict: reviewParked, Reason: "PR checks pending"})
+		v.State, v.Reviews = todobook.ReviewParked, append(v.Reviews, TaskReview{At: now, Verdict: todobook.ReviewParked, Reason: "PR checks pending"})
 		return true
 	})
 	mustDo(t, err)
