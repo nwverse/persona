@@ -1872,6 +1872,86 @@ class OutboxMessageSenderTest {
         sender.close()
     }
 
+    @Test fun boundedReconcileModelPreservesOwnershipAndOperationInvariants() = runTest {
+        val outcomes = listOf<MessageEvidence?>(
+            null,
+            MessageEvidence.Receipt(MessageTransportResult.NoReceipt),
+            MessageEvidence.Receipt(MessageTransportResult.HubError("assistant_offline", "none", retryable = true)),
+            MessageEvidence.Receipt(MessageTransportResult.Accepted),
+            MessageEvidence.Shown,
+        )
+        repeat(outcomes.size * 3) { iteration ->
+            val store = MemoryOutboxStore()
+            val lookupStarted = CompletableDeferred<Unit>()
+            val finishLookup = CompletableDeferred<MessageEvidence?>()
+            val transport = object : MessageTransport {
+                override val readyToSend = MutableStateFlow(true)
+                override val supportsClientOps = true
+                override suspend fun reconcile(request: MessageRequest, createdAt: Long, allowTextMatch: Boolean): MessageEvidence? {
+                    lookupStarted.complete(Unit)
+                    return finishLookup.await()
+                }
+                override suspend fun send(request: MessageRequest): MessageTransportResult = error("Unexpected automatic resend")
+            }
+            val sender = OutboxMessageSender(
+                scope, store, transport, backgroundScope,
+                reviewTimeoutMillis = 60_000,
+                reconciliationTimeoutMillis = 5_000,
+                reconcilePollIntervalsMillis = listOf(1_000L),
+            )
+            runCurrent()
+            store.enqueue(OutboxEntry("seeded-msg", session, "hello", state = OutboxState.Unknown, createdAt = 100))
+            runCurrent()
+            advanceTimeBy(1_000)
+            runCurrent()
+            assertTrue(lookupStarted.isCompleted)
+
+            val outcome = outcomes[iteration % outcomes.size]
+            when ((iteration / outcomes.size) % 3) {
+                1 -> {
+                    val manualOp = "manual-$iteration"
+                    sender.beginComposerRetry("seeded-msg", manualOp)
+                    finishLookup.complete(outcome)
+                    runCurrent()
+                    val stale = store.entries.value.single()
+                    assertEquals(OutboxState.Sending, stale.state)
+                    assertEquals(manualOp, stale.operationId)
+                    sender.recordComposerDelivery(
+                        "seeded-msg", ComposerDelivery(DeliveryState.Unknown), manualOp, MessageTransportResult.NoReceipt,
+                    )
+                    val completed = store.entries.value.single()
+                    assertEquals(OutboxState.Unknown, completed.state)
+                    assertEquals(manualOp, completed.operationId)
+                }
+                2 -> {
+                    assertTrue(sender.discard("seeded-msg"))
+                    finishLookup.complete(outcome)
+                    runCurrent()
+                    assertEquals(OutboxState.Cancelled, store.state("seeded-msg"))
+                }
+                else -> {
+                    finishLookup.complete(outcome)
+                    runCurrent()
+                    val current = store.entries.value.single()
+                    when (outcome) {
+                        MessageEvidence.Shown -> assertEquals(OutboxState.Shown, current.state)
+                        is MessageEvidence.Receipt if outcome.result == MessageTransportResult.Accepted ->
+                            assertEquals(OutboxState.Sent, current.state)
+                        is MessageEvidence.Receipt if outcome.result is MessageTransportResult.HubError -> {
+                            assertEquals(OutboxState.WaitingForNetwork, current.state)
+                            assertTrue(current.operationId != "seeded-msg")
+                        }
+                        else -> {
+                            assertEquals(OutboxState.Unknown, current.state)
+                            assertEquals("seeded-msg", current.operationId)
+                        }
+                    }
+                }
+            }
+            sender.close()
+        }
+    }
+
     private class GraceFakeTransport(
         online: Boolean,
         var graceMillis: Long = 0L,
