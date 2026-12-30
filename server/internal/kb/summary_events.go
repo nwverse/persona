@@ -488,9 +488,10 @@ func (s *Store) hiddenSummaryLink(kind, id string) bool {
 }
 
 type projectDigestSnapshot struct {
-	files   [2]os.FileInfo
-	digests []string
-	summary kbwire.DurableSourceRef
+	files     [2]os.FileInfo
+	digests   []string
+	originals []string
+	summary   kbwire.DurableSourceRef
 }
 
 func (s *Store) digestFiles(slug string) (projectDigestSnapshot, bool) {
@@ -569,7 +570,16 @@ func (s *Store) projectEvidence(slug string) (none projectDigestSnapshot) {
 			snap.summary = m.Ref // a cleared summary has no last version to use
 		}
 	}
-	if err := visitCurrentDecisions(p, rows, func(_ string, m kbwire.RetainMaterial) error {
+	originals := map[string]string{}
+	for _, row := range rows {
+		if row.Origin == OriginHuman {
+			originals[row.ID] = sourceDigest([]byte(row.Decision))
+		}
+	}
+	if err := visitCurrentDecisions(p, rows, func(id string, m kbwire.RetainMaterial) error {
+		if digest := originals[id]; digest != "" {
+			snap.originals = append(snap.originals, digest)
+		}
 		snap.digests = append(snap.digests, m.Ref.Digest)
 		return nil
 	}); err != nil {
@@ -583,4 +593,26 @@ func (s *Store) projectEvidence(slug string) (none projectDigestSnapshot) {
 	}
 	s.trialCache[slug] = snap
 	return snap
+}
+
+// OwnerDecision returns only the human's own words. Acceptance alone does
+// not establish authorship. A later withdrawal also invalidates the receipt.
+func (s *Store) OwnerDecision(slug string, ref kbwire.DurableSourceRef) (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rows, _, err := s.readProjectMemoryLocked(slug, true)
+	if err != nil {
+		return "", err
+	}
+	for _, r := range rows {
+		if r.Type == ProjectMemoryDecision && r.Origin == OriginHuman && r.Verification == ProjectMemoryAccepted && string(ref.SourceRevision) == "decision-"+sourceDigest([]byte(r.ID)) && !slices.ContainsFunc(rows, func(other ProjectMemoryRecord) bool { return other.SupersedesID == r.ID }) {
+			return r.Decision, nil
+		}
+	}
+	return "", nil
+}
+
+// CurrentOwnerDecisions contains only fingerprints of unsuperseded owner text.
+func (s *Store) CurrentOwnerDecisions(slug string) []string {
+	return slices.Clone(s.projectEvidence(slug).originals)
 }

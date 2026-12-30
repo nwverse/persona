@@ -170,7 +170,18 @@ func (d documentRecord) equivalentRevision(next documentRecord) bool {
 }
 
 func (e *engine) retain(ctx context.Context, p retainRequest) (receipt, error) {
-	trial := conversationStrategy(p, e.currentConfig().ConversationSources)
+	cfg := e.currentConfig()
+	trial := conversationStrategy(p, cfg.ConversationSources)
+	if cfg.RawOnly {
+		trial = cfg.rawProjectAllowed(p.Project) && strings.HasPrefix(p.Source.ID, "conversation:") && strings.HasPrefix(p.Source.Segment, "raw-v1:") && p.SpaceID == "main" && canonicalVisibility(p.Visibility) == "private" && len(p.Categories) == 0
+	}
+	decision := strings.HasPrefix(p.Source.ID, "project:") && strings.HasPrefix(p.Source.Segment, "raw-v1:") && p.Source.ID == "project:"+p.Project && canonicalVisibility(p.Visibility) == "private"
+	if cfg.RawOnly && (!cfg.rawProjectAllowed(p.Project) || !trial && !decision && !(access{rawOnly: true}).trialAllows(documentRecord{Source: p.Source, Epoch: p.Epoch})) {
+		return receipt{}, errDenied
+	}
+	if !cfg.RawOnly && strings.HasPrefix(p.Source.Segment, "raw-v1:") {
+		return receipt{}, errDenied
+	}
 	if strings.HasPrefix(p.Source.ID, "conversation:") && !trial {
 		return receipt{}, errDenied
 	}

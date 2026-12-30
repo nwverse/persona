@@ -259,6 +259,7 @@ func (o *Owner) CreateOutside(ctx context.Context, id, name, project string, at 
 		return err
 	}
 	o.m = next
+	o.publishBindings()
 	return nil
 }
 

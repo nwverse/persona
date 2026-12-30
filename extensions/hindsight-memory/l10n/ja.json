@@ -11,6 +11,12 @@
     "bank_prefix": {"title": "バンクのプレフィックス", "description": "小文字、数字、ハイフンで最大 24 文字。"},
     "document_only_observations": {"title": "文書ごとに記憶をまとめる", "description": "新しい記憶を文書ごとにまとめ、複数の文書にまたがる要約を非表示にします。既存の記録とアクセス権は変わりません。"},
     "recall_rerank_prune": {"title": "関連性の低い記憶を除外", "description": "既定でオンです。判定モデルがある場合、質問への回答に役立たない記憶を除外します。"},
+    "raw_sources_only": {"title": "原文のみ使用し、プロジェクトごとの補完まで既存の要約を保持"},
+    "raw_excluded_projects": {"title": "除外プロジェクト（カンマ区切り、空欄ですべて対象）"},
+    "raw_connector": {"title": "チャットのソース ID"},
+    "raw_since": {"title": "履歴の開始日（UTC、YYYY-MM-DD）"},
+    "raw_daily_cents": {"title": "補完の見積上限（米セント／日、0 で見積のみ）"},
+    "raw_cents_per_mib": {"title": "原文 1 MiB あたりの見積額（米セント）"},
     "conversation_sources": {"title": "会話履歴の試用", "description": "プロジェクトID=会話ID をカンマ区切りで指定します。メイン会話は ~=会話ID で個別に指定します。空欄で無効になります。"},
     "recall_min_score": {"title": "検索スコアの下限（任意）", "description": "最終スコアがこの値以上の記憶を残します。スコアはモデルによって異なります。空欄なら下限はありません。"},
     "timeout_seconds": {"title": "操作タイムアウト（秒）", "description": "非同期操作 1 回の最大待機時間。タイムアウト時には処理待ちの受領記録を保持します。"}

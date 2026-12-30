@@ -3,7 +3,9 @@ package kb
 import (
 	"context"
 	"encoding/json"
+	"net/url"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/memorycontrols/purge"
@@ -355,4 +357,56 @@ func structuredHits(report searchReport) kbwire.ToolSearchEvidence {
 		hits = append(hits, kbwire.SearchCitation{Path: h.Path, Kind: kbwire.CitationKind(k), ID: kbwire.EntryRefID(id), Start: h.startLine, End: h.endLine, Snippet: h.Line, Layer: layer})
 	}
 	return kbwire.ToolSearchEvidence{Hits: hits, Fallback: report.Fallback, Hybrid: report.Hybrid, SkippedExtraDirs: report.SkippedExtraDirs}
+}
+
+// DocumentBodyPending recognizes metadata in the body slot without relying
+// on a connector's domain or localized placeholder text. Explicit access
+// failures stay distinct from documents waiting for synchronization.
+func (it *Item) DocumentBodyPending() bool {
+	if it == nil || it.Kind != KindDoc || IsUserRemember(it) {
+		return false
+	}
+	if it.BodyState != "" && it.BodyState != kbwire.BodyComplete {
+		return it.BodyState == kbwire.BodyPendingSync
+	}
+	if it.contentOmitted {
+		return !it.contentNonBlank
+	}
+	return it.documentPlaceholder(it.Content)
+}
+
+func (it *Item) documentPlaceholder(text string) bool {
+	body := strings.TrimSpace(text)
+	if body == "" || body == strings.TrimSpace(it.Title) || body == strings.TrimSpace(it.URL) {
+		return true
+	}
+	if strings.ContainsAny(body, " \t\r\n") {
+		return false
+	}
+	link, err := url.Parse(body)
+	return err == nil && link.IsAbs() && link.Host != ""
+}
+
+// FillDocumentBody commits only the missing fields, under the same metadata
+// lock as an ordinary source update. A concurrent edit wins.
+func (s *Store) FillDocumentBody(item *Item, body string, now time.Time) error {
+	if item == nil || !item.Persisted || !item.DocumentBodyPending() || item.documentPlaceholder(body) {
+		return ErrNotFound
+	}
+	return s.putEntityOverlay(KindDoc, item.ID, item, &item.Tagging, false, func(in, current map[string]json.RawMessage) {
+		clear(in)
+		for k, v := range current {
+			in[k] = v
+		}
+		var latest Item
+		raw, _ := json.Marshal(current)
+		if json.Unmarshal(raw, &latest) != nil || latest.ID != item.ID || latest.Source != item.Source || latest.URL != item.URL || latest.Revision != item.Revision || !latest.DocumentBodyPending() || len(latest.SensitiveCategories) > 0 || DocSensitive(SensitivityOfItem(&latest)) {
+			return
+		}
+		in["content"], _ = json.Marshal(body)
+		in["body_state"], _ = json.Marshal(kbwire.BodyComplete)
+		in["body_bytes"], _ = json.Marshal(len(body))
+		in["body_fetched_at"], _ = json.Marshal(now.UTC())
+		delete(in, "body_hash")
+	})
 }

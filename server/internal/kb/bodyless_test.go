@@ -221,3 +221,63 @@ func TestObservedSinceMissingTimes(t *testing.T) {
 		t.Fatal("zero cutoff removed unknown times")
 	}
 }
+
+func TestDocumentPlaceholderWaitsForAuthorizedBody(t *testing.T) {
+	st := metaCacheTestStore(t)
+	e := &Engine{Store: st}
+	const link = "https://example.com/research"
+	for _, tc := range []struct {
+		name, content, state string
+		pending              bool
+	}{
+		{"empty", "", "", true}, {"link", link, "", true}, {"other-link", "https://example.org/item", "", true},
+		{"title", " Research ", "", true}, {"placeholder", "temporary", kbwire.BodyPendingSync, true},
+		{"denied", "", kbwire.BodyDeniedPermission, false}, {"complete", "Go", "", false},
+		{"with-link", link + " and findings", "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			it := &Item{Kind: KindDoc, ID: "report", URL: link, Title: "Research", Source: "example", Content: tc.content, BodyState: tc.state}
+			if err := st.PutItem(it); err != nil {
+				t.Fatal(err)
+			}
+			full, ok, err := st.ItemStrict(KindDoc, it.ID)
+			if err != nil || !ok || full.DocumentBodyPending() != tc.pending {
+				t.Fatal("full read", err)
+			}
+			got, err := e.PendingDocuments(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if (len(got) == 1) != tc.pending || len(got) > 0 && got[0].BodyState != kbwire.BodyPendingSync {
+				t.Fatalf("pending=%t, got %d", tc.pending, len(got))
+			}
+		})
+	}
+}
+
+func TestOwnerDecisionOriginalAndRetirement(t *testing.T) {
+	e := projectMemoryEngine(t, t.TempDir())
+	putMemoryProject(t, e, "work")
+	owner := ProjectMemoryRecord{ID: "choice", Type: ProjectMemoryDecision, Origin: OriginHuman, Verification: ProjectMemoryAccepted, RecordedAt: "2026-01-01T00:00:00Z", Question: "Which?", Decision: "Use blue", Reason: "High contrast"}
+	agent := owner
+	agent.ID, agent.Origin, agent.Decision = "derived", OriginAgent, "Use red"
+	if err := e.AppendProjectMemoryBatch("work", []ProjectMemoryRecord{owner, agent}); err != nil {
+		t.Fatal(err)
+	}
+	read := func(id string) string {
+		v, err := e.Store.OwnerDecision("work", kbwire.DurableSourceRef{SourceRevision: kbwire.SourceRevision("decision-" + sourceDigest([]byte(id)))})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return v
+	}
+	if read(owner.ID) != owner.Decision || read(agent.ID) != "" || len(e.Store.CurrentOwnerDecisions("work")) != 1 {
+		t.Fatal("wrong author or text")
+	}
+	if _, err := e.RetireProjectMemory("work", owner.ID, "withdrawn", ProjectMemoryOwner, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if read(owner.ID) != "" || len(e.Store.CurrentOwnerDecisions("work")) != 0 {
+		t.Fatal("retired decision returned")
+	}
+}

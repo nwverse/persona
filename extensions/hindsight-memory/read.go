@@ -279,7 +279,9 @@ func (s bankState) observationFilter(a access, tags []string) any {
 
 func (e *engine) recall(ctx context.Context, p recallRequest) (recallResult, error) {
 	result := recallResult{Candidates: []candidate{}}
-	p.trial = ext.ExperimentalConversationSources(e.currentConfig().ConversationSources)
+	settings := e.currentConfig()
+	p.rawOnly = settings.RawOnly
+	p.trial = ext.ExperimentalConversationSources(settings.ConversationSources)
 	if err := p.access.validate(); err != nil {
 		return result, err
 	}
@@ -428,7 +430,9 @@ type inspectResult struct {
 
 func (e *engine) inspect(ctx context.Context, p inspectRequest) (inspectResult, error) {
 	var out inspectResult
-	p.trial = ext.ExperimentalConversationSources(e.currentConfig().ConversationSources)
+	settings := e.currentConfig()
+	p.rawOnly = settings.RawOnly
+	p.trial = ext.ExperimentalConversationSources(settings.ConversationSources)
 	if err := p.access.validate(); err != nil {
 		return out, err
 	}
@@ -700,6 +704,9 @@ func (e *engine) answerEntries(ctx context.Context, env entriesEnvelope) (entrie
 	a, err := e.entriesAccess(env)
 	if v2 {
 		a.evidence = env.ExperimentalEvidence
+		if cfg.RawOnly && a.evidence == nil {
+			a.evidence = map[string][]string{}
+		}
 	}
 	if err != nil {
 		return out, err

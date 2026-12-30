@@ -137,3 +137,28 @@ type ConversationWindow struct {
 	Working bool
 	Last    time.Time
 }
+
+// RawSourceOptions is private to the experimental archive writer. Amounts
+// are integer US cents. A zero allowance means estimate only.
+type RawSourceOptions struct {
+	Excluded  string `json:"raw_excluded_projects"`
+	Enabled   bool   `json:"raw_sources_only"`
+	Start     string `json:"raw_since"`
+	Daily     int64  `json:"raw_daily_cents"`
+	Rate      int64  `json:"raw_cents_per_mib"`
+	Connector string `json:"raw_connector"`
+}
+
+// OriginalConversation is a short-lived owner-side authorization, not a
+// grant to another computer, a worker or the memory provider.
+type OriginalConversation struct {
+	Binding                     string
+	BoundAt                     time.Time
+	Direction                   bool
+	DirectionProject            string
+	DirectionAt, DirectionSince time.Time
+	Project                     string
+	Machine                     string
+	Since                       time.Time
+	Updated                     time.Time
+}

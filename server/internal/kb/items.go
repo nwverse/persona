@@ -289,12 +289,17 @@ func (e *Engine) BodylessItemsFiltered(ctx context.Context, kinds []string, excl
 	if limit <= 0 {
 		return nil, nil
 	}
-	return e.bodylessItemsFiltered(ctx, kinds, excludeSource, limit, observedSince, hide)
+	return e.bodylessItemsFiltered(ctx, kinds, excludeSource, limit, observedSince, hide, false)
+}
+
+// PendingDocuments keeps placeholder recognition local to the opt-in writer.
+func (e *Engine) PendingDocuments(ctx context.Context) ([]*Item, error) {
+	return e.bodylessItemsFiltered(ctx, []string{KindDoc}, "", -1, time.Time{}, nil, true)
 }
 
 // bodylessItemsFiltered implements the read; a negative limit keeps every match for total-and-page callers.
 func (e *Engine) bodylessItemsFiltered(ctx context.Context, kinds []string, excludeSource string, limit int,
-	observedSince time.Time, hide func(sensitive bool, category string) bool) ([]*Item, error) {
+	observedSince time.Time, hide func(sensitive bool, category string) bool, originals bool) ([]*Item, error) {
 	filter := bodylessFilter{observedSince: observedSince, hide: hide}
 	sel := e.selection()
 	var memo VisibilityMemo
@@ -316,7 +321,26 @@ func (e *Engine) bodylessItemsFiltered(ctx context.Context, kinds []string, excl
 			if it.Kind == "" {
 				it.Kind = k
 			}
-			if strings.TrimSpace(it.URL) == "" || itemHasBody(it) || it.BodyHash != "" {
+			if strings.TrimSpace(it.URL) == "" {
+				continue
+			}
+			if originals {
+				if itemHasBody(it) {
+					if it.BodyState == kbwire.BodyComplete && it.BodyBytes > 4096 && it.BodyBytes > len(it.Title) && it.BodyBytes > len(it.URL) {
+						continue
+					}
+					full, ok, err := e.Store.ItemStrict(k, it.ID)
+					if err != nil {
+						return nil, err
+					}
+					if !ok || !full.DocumentBodyPending() {
+						continue
+					}
+				} else if !it.DocumentBodyPending() {
+					continue
+				}
+				it.BodyState = kbwire.BodyPendingSync
+			} else if itemHasBody(it) || it.BodyHash != "" {
 				continue
 			}
 			if e.ArchiveHidden(k, it.ID) {

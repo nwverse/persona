@@ -158,6 +158,13 @@ func (c *Component) conversationLane() *Lane {
 		if consumer == "" {
 			return
 		}
+		if opt := c.rawOptions(consumer); opt.Enabled {
+			if auto, ok := reader.(originalReader); ok {
+				due = time.Now().Add(15 * time.Second)
+				c.originalRound(ctx, e, auto, writer, consumer, opt)
+			}
+			return
+		}
 		pending := c.boundConversations(ctx, e, writer.ConversationSources(consumer), "retain", retainBinding(ctx, reader))
 		c.deliveringConversations(ctx, consumer, pending, false) // recall uses what this reads
 		// Give each source a turn, then drain the backlog in this lane only.
@@ -179,7 +186,9 @@ func (c *Component) conversationLane() *Lane {
 				cancel()
 				if err != nil && ctx.Err() == nil {
 					delete(next, session)
-					c.conversationFailed(ctx, conversationKey(consumer, project, session))
+					if !c.rawOptions(consumer).Enabled {
+						c.conversationFailed(ctx, conversationKey(consumer, project, session))
+					}
 					c.host.Logf("kb: conversation memory failed session=%s %v, will retry", session, kbwire.ConversationStep("unknown", err))
 				}
 			}
@@ -395,6 +404,9 @@ func (c *Component) stepConversation(ctx context.Context, e *kb.Engine, reader c
 	}
 	source := ext.ExperimentalConversationSource(project, session)
 	key, purges := conversationKey(consumer, project, session), memorypurge.Revision()
+	if c.rawOptions(consumer).Enabled {
+		return kbwire.ErrRetainClassificationChanged
+	}
 	var cp conversationCheckpoint
 	if _, err := st.Setting(ctx, key, &cp); err != nil {
 		return kbwire.ConversationStep("checkpoint", err)
@@ -605,7 +617,7 @@ func (c *Component) stepConversation(ctx context.Context, e *kb.Engine, reader c
 	material := kbwire.RetainMaterial{Project: project, Ref: ref, Content: body, Categories: []string{}, Context: "Conversation in chronological order. Preserve the final choice and its time. Earlier conflicting choices are historical."}
 	err = c.memoryRetainer.RetainMemorySource(ctx, consumer, event, material, func() (func(), error) {
 		m, at, err := reader.MemoryBinding(ctx, session, project)
-		if err != nil || m != machine || !at.Equal(since) || !sameConversation(writer.ConversationSources(consumer), session, project) || project != "" && e.ArchiveHidden(kb.KindProject, project) {
+		if err != nil || m != machine || !at.Equal(since) || c.rawOptions(consumer).Enabled || !sameConversation(writer.ConversationSources(consumer), session, project) || project != "" && e.ArchiveHidden(kb.KindProject, project) {
 			return nil, kbwire.ErrRetainClassificationChanged
 		}
 		return e.Store.ReserveRetainDispatch(material)

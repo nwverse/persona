@@ -174,3 +174,93 @@ func TestSummaryStaysUntilItsReplacementIsDelivered(t *testing.T) {
 	}
 	expect("withdrawn")
 }
+
+func TestOriginalSourceCutoverAndRollback(t *testing.T) {
+	var cfg struct {
+		Configuration struct{ Properties map[string]json.RawMessage }
+	}
+	if json.Unmarshal(manifest, &cfg) != nil {
+		t.Fatal("manifest")
+	}
+	var flag struct{ Default *bool }
+	if json.Unmarshal(cfg.Configuration.Properties["raw_sources_only"], &flag) != nil || flag.Default == nil || *flag.Default || (config{}).RawOnly {
+		t.Fatal("must be opt in")
+	}
+	a := access{evidence: map[string][]string{"raw:coverage": {"1"}, "raw:summary:work": {""}, "raw:fallback:person:a": {"1"}}}
+	summary := documentRecord{Source: sourceRef{ID: "project:work"}}
+	doc := documentRecord{Source: sourceRef{ID: "doc:original", Segment: "raw-v1:body"}}
+	old := documentRecord{Source: sourceRef{ID: "legacy-md:note"}}
+	for range 3 {
+		if !a.trialAllows(old) || !a.trialAllows(summary) || a.trialAllows(doc) {
+			t.Fatal("rollback")
+		}
+		a.rawOnly = true
+		if a.trialAllows(old) || !a.trialAllows(summary) || !a.trialAllows(doc) || !a.trialAllows(documentRecord{Source: sourceRef{ID: "person:a"}}) {
+			t.Fatal("backfill gap")
+		}
+		a.evidence["raw:ready:work"] = []string{"1"}
+		for _, id := range []string{"project:work", "topic:q", "chat:x", "person:b", "legacy-md:rule", "doc:link", "kb-backfill:projects:work:v1"} {
+			if a.trialAllows(documentRecord{Source: sourceRef{ID: id}}) {
+				t.Fatal(id)
+			}
+		}
+		delete(a.evidence, "raw:ready:work")
+		a.rawOnly = false
+	}
+}
+
+func TestOriginalWriteGateAndReceiptReplay(t *testing.T) {
+	f, e := newFake(t)
+	old := fixtureGlobalRetain("project:work", "existing summary", "private")
+	if _, err := e.retain(t.Context(), old); err != nil {
+		t.Fatal(err)
+	}
+	e.cfg.RawOnly = true
+	for _, id := range []string{"project:work", "person:a", "topic:b", "chat:c", "doc:url", "legacy-md:rule", "event:x"} {
+		if _, err := e.retain(t.Context(), fixtureGlobalRetain(id, "not original", "private")); err != errDenied {
+			t.Fatalf("accepted %s: %v", id, err)
+		}
+	}
+	doc := fixtureGlobalRetain("doc:report", "first and last paragraph", "private")
+	doc.Source.Segment = "raw-v1:document"
+	r, err := e.retain(t.Context(), doc)
+	if err != nil || r.Status != "complete" {
+		t.Fatal(err)
+	}
+	for range 3 {
+		e.cfg.RawOnly = false
+		if _, err := e.retain(t.Context(), old); err != nil {
+			t.Fatal(err)
+		}
+		e.cfg.RawOnly = true
+		replay, err := e.retain(t.Context(), doc)
+		if err != nil || replay.DocumentID != r.DocumentID {
+			t.Fatal("unstable replay", err)
+		}
+	}
+	if len(f.banks[r.BankID].docs) != 2 {
+		t.Fatal("original or summary lost or duplicated")
+	}
+}
+
+func TestOriginalAutomaticPrivateScopeAndRetirement(t *testing.T) {
+	cfg := config{RawOnly: true, RawExcluded: "other, hidden"}
+	a := access{partition: partition{SpaceID: "main"}, Visibility: []string{"private"}, rawOnly: true, evidence: map[string][]string{"raw:coverage": {"1"}, "raw:decision:work": {"current"}}}
+	dialog := documentRecord{Visibility: "private", Source: sourceRef{ID: ext.ExperimentalConversationSource("", "new"), Segment: "raw-v1:session"}}
+	if !a.trialAllows(dialog) || !cfg.rawProjectAllowed("") || !cfg.rawProjectAllowed("work") || cfg.rawProjectAllowed("hidden") {
+		t.Fatal("automatic owner scope")
+	}
+	a.Visibility = []string{"shared"}
+	if a.trialAllows(dialog) {
+		t.Fatal("worker saw owner conversation")
+	}
+	a.Visibility = []string{"private"}
+	decision := documentRecord{Source: sourceRef{ID: "project:work", Segment: "raw-v1:choice"}, ContentHash: "current"}
+	if !a.trialAllows(decision) {
+		t.Fatal("lost current decision")
+	}
+	delete(a.evidence, "raw:decision:work")
+	if a.trialAllows(decision) {
+		t.Fatal("retired decision")
+	}
+}

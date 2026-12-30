@@ -28,12 +28,45 @@ func conversationStrategy(p retainRequest, raw string) bool {
 func (a access) trialAllows(d documentRecord) bool {
 	id := portableSource(d.Source.ID)
 	if strings.HasPrefix(id, "conversation:") {
+		stable := strings.HasPrefix(d.Source.Segment, "raw-v1:")
+		if stable != a.rawOnly {
+			return false
+		}
 		if a.SpaceID != "main" || canonicalVisibility(d.Visibility) != "private" || a.sharedOnly() {
 			return false
+		}
+		if a.rawOnly {
+			return len(a.evidence["raw:coverage"]) > 0 || len(a.evidence["raw:loading"]) > 0
 		}
 		for session, project := range a.trial {
 			if d.projectID() == project && id == ext.ExperimentalConversationSource(project, session) && slices.Contains(a.evidence[id], project) {
 				return true
+			}
+		}
+		return false
+	}
+	if strings.HasPrefix(d.Source.Segment, "raw-v1:") {
+		if p, ok := strings.CutPrefix(id, "project:"); ok {
+			return a.rawOnly && slices.Contains(a.evidence["raw:decision:"+p], d.ContentHash)
+		}
+		return a.rawOnly && strings.HasPrefix(id, "doc:")
+	}
+	if a.rawOnly {
+		if p := projectSource(d.Source); p != "" {
+			if a.evidence == nil || len(a.evidence["raw:ready:"+p]) != 0 {
+				return false
+			}
+			return len(a.evidence["raw:coverage"]) == 0 || slices.Contains(a.evidence["raw:summary:"+p], d.Source.Segment)
+		}
+		if strings.HasPrefix(id, "remember-") || strings.HasPrefix(id, "shared:") {
+			return true
+		}
+		if !strings.Contains(id, ":") {
+			return len(id) == 64 && d.Epoch != ""
+		}
+		for _, prefix := range []string{"chat:", "topic:", "person:", "entity:chats:", "entity:topics:", "entity:people:"} {
+			if strings.HasPrefix(id, prefix) {
+				return a.evidence != nil && (len(a.evidence["raw:coverage"]) == 0 || len(a.evidence["raw:fallback:"+id]) != 0)
 			}
 		}
 		return false
@@ -73,4 +106,8 @@ func (e *engine) checkConversationStrategy(ctx context.Context, part partition) 
 		return errNotReady
 	}
 	return nil
+}
+
+func (c config) rawProjectAllowed(project string) bool {
+	return c.RawOnly && (project == "" || !slices.ContainsFunc(strings.Split(c.RawExcluded, ","), func(value string) bool { return strings.TrimSpace(value) == project }))
 }

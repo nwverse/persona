@@ -4,6 +4,7 @@ import (
 	"context"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/convpins"
@@ -25,9 +26,10 @@ type Core interface {
 
 // Owner holds the direction records, the roles beside them and the leaders' reports.
 type Owner struct {
-	core  Core
-	now   func() time.Time
-	after func(time.Duration, func()) *time.Timer
+	bindings atomic.Pointer[map[string]bindingStamp]
+	core     Core
+	now      func() time.Time
+	after    func(time.Duration, func()) *time.Timer
 
 	mu         sync.Mutex
 	loaded     bool
@@ -85,11 +87,13 @@ func (o *Owner) load(ctx context.Context) bool {
 		}
 	}
 	o.m, o.loaded = m, true
+	o.publishBindings()
 	return true
 }
 
 // save durably saves the records, returning a failure an authoritative writer must not hide; o.mu is held.
 func (o *Owner) save(ctx context.Context) error {
+	o.publishBindings()
 	st := o.core.Store()
 	if st == nil {
 		return nil
@@ -112,6 +116,7 @@ func conversationOnly(d *Direction) bool { return d.ConversationOnly }
 // unload has the next look read the records again, as a commit that wrote them left them; o.mu is held.
 func (o *Owner) unload() {
 	o.loaded = false
+	o.bindings.Store(nil)
 	o.seats.Invalidate()
 }
 
@@ -139,6 +144,32 @@ func (o *Owner) Snapshot(ctx context.Context, id string) (d Direction, known, lo
 		return Direction{}, false, false
 	}
 	return o.copyOf(id)
+}
+
+type bindingStamp struct {
+	project   string
+	at, since time.Time
+	closed    bool
+}
+
+func (o *Owner) publishBindings() {
+	m := make(map[string]bindingStamp, len(o.m))
+	for id, d := range o.m {
+		if d != nil {
+			m[id] = bindingStamp{d.Project, d.At, d.ProjectSince, d.EndedAt != nil || d.Outside != nil}
+		}
+	}
+	o.bindings.Store(&m)
+}
+
+// Matches checks a previously observed direction without waiting on storage.
+func (o *Owner) Matches(id, project string, at, since time.Time, known bool) bool {
+	m := o.bindings.Load()
+	if m == nil {
+		return false
+	}
+	d, ok := (*m)[id]
+	return ok == known && !d.closed && d.project == project && d.at.Equal(at) && d.since.Equal(since)
 }
 
 // Cached is Snapshot without ever reading the store: loaded is false until something else has.

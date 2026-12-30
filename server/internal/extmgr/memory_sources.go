@@ -192,3 +192,15 @@ func (h *Manager) ConversationExtension() string { return h.memoryService().Conv
 func (h *Manager) ConversationSources(consumer kbwire.EventConsumer) map[string]string {
 	return h.memoryService().ConversationSources(consumer)
 }
+
+func (h *Manager) RawSourceOptions(consumer kbwire.EventConsumer) kbwire.RawSourceOptions {
+	return h.memoryService().RawSourceOptions(consumer)
+}
+
+func (h *Manager) PublishRawCoverage(consumer kbwire.EventConsumer, evidence map[string][]string) {
+	h.memoryService().PublishRawCoverage(consumer, evidence)
+}
+
+func (h *Manager) PublishRawRoster(consumer kbwire.EventConsumer, refs map[string]func() bool) {
+	h.memoryService().PublishRawRoster(consumer, refs)
+}

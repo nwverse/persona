@@ -20,6 +20,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
@@ -60,9 +61,10 @@ type Store interface {
 // Book is the bindings, read once from the store and replaced whole on each write. Its zero value is an empty,
 // unloaded book.
 type Book struct {
-	mu     sync.Mutex
-	loaded bool
-	m      map[string]binding // by session id
+	published atomic.Pointer[map[string]binding]
+	mu        sync.Mutex
+	loaded    bool
+	m         map[string]binding // by session id
 }
 
 func (b *Book) loadLocked(ctx context.Context, st Store) (map[string]binding, error) {
@@ -80,6 +82,7 @@ func (b *Book) loadLocked(ctx context.Context, st Store) (map[string]binding, er
 		m = map[string]binding{}
 	}
 	b.m, b.loaded = m, true
+	b.published.Store(&m)
 	return m, nil
 }
 
@@ -106,6 +109,12 @@ func (b *Book) Binding(ctx context.Context, st Store, id string) (string, time.T
 		return "", time.Time{}, err
 	}
 	return rows[id].Project, rows[id].At, nil
+}
+
+// Matches checks an already loaded binding without waiting for a write.
+func (b *Book) Matches(id, project string, at time.Time) bool {
+	m := b.published.Load()
+	return m != nil && (*m)[id].Project == project && (*m)[id].At.Equal(at)
 }
 
 // Each calls fn for every bound conversation, by session id in order; it fails while the book can't be read.
@@ -142,10 +151,12 @@ func (b *Book) Set(ctx context.Context, st Store, machine, id, slug, by string, 
 		next[id] = binding{MachineID: machine, Project: slug, By: by, At: now.UTC()}
 	}
 	if err := st.PutSetting(ctx, Key, next); err != nil {
+		b.published.Store(nil)
 		b.loaded = false // what the store holds now is not known: read it again next time
 		return false, &storeError{err: err}
 	}
 	b.m = next
+	b.published.Store(&next)
 	return true, nil
 }
 
@@ -157,6 +168,8 @@ func (b *Book) Install(rows map[string]string) {
 	for id, project := range rows {
 		b.m[id] = binding{Project: project}
 	}
+	m := b.m
+	b.published.Store(&m)
 }
 
 // Host is what the book needs from the assistant.

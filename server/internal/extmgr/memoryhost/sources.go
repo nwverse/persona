@@ -878,7 +878,24 @@ func (ps *Sources) readMemorySource(ctx context.Context, b MemoryReadBounds, sce
 		request := *scene
 		var allowed func(string) bool
 		if archiveWriter(cfg) != nil && cfg.Primary.Extension == binding.Extension && cfg.Primary.Contribution == binding.Contribution && cfg.Primary.Dataset == binding.Dataset && binding.ShareQuery && ps.evidence != nil {
-			if selected := conversationSelection(p, binding.Contribution); len(selected) > 0 {
+			var opts struct {
+				Raw bool `json:"raw_sources_only"`
+			}
+			if json.Unmarshal(p.Record.Config, &opts) == nil && opts.Raw && out.hp != nil {
+				signals := out.hp.MemorySignals()
+				if raw := signals.raw.Load(); raw != nil {
+					request.evidence = *raw
+				} else {
+					request.evidence = map[string][]string{"raw:loading": {"1"}}
+				}
+				allowed = func(ref string) bool {
+					if !strings.HasPrefix(ref, "conversation:") {
+						return true
+					}
+					roster := signals.roster.Load()
+					return roster != nil && roster.epoch == epoch && roster.allows(ref)
+				}
+			} else if selected := conversationSelection(p, binding.Contribution); len(selected) > 0 {
 				request.evidence, allowed = ps.evidence(readCtx, selected)
 				if allowed == nil {
 					r.Err = ErrReadNotGranted

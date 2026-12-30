@@ -235,3 +235,56 @@ func TestConversationMemoryBindingChangesApplyAtOnce(t *testing.T) {
 	store.failing, store.trust = "categories", "third_party"
 	expect("categories unreadable without the owner's trust", map[string]string{"all": "sensitive_not_granted"})
 }
+
+func TestAutomaticOriginalConversations(t *testing.T) {
+	for _, n := range []int{6, 500} {
+		store := &bindingStore{memoryReadStore: &memoryReadStore{memHistoryLogicalStore: newMemHistoryLogicalStore(), trust: assistantwire.ExtensionTrustOwner}, deleted: map[string]bool{}}
+		_, rows := bindDirections(t, store, n)
+		h := newHistoryTestHarnessOn(t, store, func(_, method string, _ json.RawMessage) (json.RawMessage, error) {
+			return nil, fmt.Errorf("unexpected node method %s", method)
+		})
+		for _, id := range []string{"main-root", "ordinary", "worker", "archived", "guest"} {
+			row := rows[0]
+			row.SessionID = id
+			row.IsSubagent = id == "worker"
+			row.Archived = id == "archived"
+			if id == "guest" {
+				row.OpenedBy = "guest"
+			}
+			rows = append(rows, row)
+		}
+		h.devs.setSessions("server", rows)
+		h.svc.SetExtensions(memoryWriterExtensions{})
+		read := h.svc.ConversationMemory().OriginalConversations
+		start := time.Now()
+		got := read(t.Context(), "")
+		t.Logf("%d directions, background inventory %s", n, time.Since(start))
+		if len(got) != n+2 || got["lead-00"].Project != "work" || got["main-root"].Machine != "server" || got["ordinary"].Machine != "server" || got["ordinary"].Project != "" {
+			t.Fatalf("wrong roster size %d, ordinary %+v", len(got), got["ordinary"])
+		}
+		current := h.svc.ConversationMemory().OriginalCurrent
+		start = time.Now()
+		for range 10000 {
+			if !current("lead-00", got["lead-00"]) || !current("ordinary", got["ordinary"]) {
+				t.Fatal("stale local binding")
+			}
+		}
+		t.Logf("%d directions, mean two local binding checks %s", n, time.Since(start)/10000)
+		if len(read(t.Context(), "ordinary")) != 1 {
+			t.Fatal("dispatch rejected")
+		}
+		req := httptest.NewRequest(http.MethodPut, "/api/v1/assistant/conversations/lead-00/project", strings.NewReader(`{"project":""}`))
+		answer := httptest.NewRecorder()
+		h.svc.ServeHTTP(answer, req)
+		if answer.Code != http.StatusOK || current("lead-00", got["lead-00"]) {
+			t.Fatal("stale grant after unbinding")
+		}
+		rows[0].Archived = true
+		rows[1].SessionID = "new"
+		h.devs.setSessions("server", rows)
+		got = read(t.Context(), "")
+		if got["lead-00"].Machine != "" || got["new"].Machine == "" {
+			t.Fatal("stale roster")
+		}
+	}
+}

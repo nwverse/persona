@@ -152,6 +152,12 @@ type Component struct {
 	// conversationActive is the last reported state per path, session and project (conversation_retain.go).
 	conversationActive sync.Map
 	conversationHealth sync.Map // conversationHealth by checkpoint key
+
+	rawCaughtUp  sync.Map
+	rawChecked   sync.Map
+	rawInventory sync.Map
+	rawScan      *originalSweep // owned by the conversation lane
+	rawSend      sync.Mutex
 }
 
 // searchContext applies the interactive KB read budget while preserving the caller's cancellation and deadline.

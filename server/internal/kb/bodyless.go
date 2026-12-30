@@ -50,7 +50,7 @@ func FilterObservedSince(entries []Entry, since time.Time) []Entry {
 // BodylessEntriesPage returns one page of exact bodyless entries and the total before paging. It uses metadata only.
 func (e *Engine) BodylessEntriesPage(ctx context.Context, kinds []string, excludeSource string, observedSince time.Time,
 	hide func(sensitive bool, category string) bool, offset, limit int) ([]Entry, int, error) {
-	found, err := e.bodylessItemsFiltered(ctx, kinds, excludeSource, -1, observedSince, hide)
+	found, err := e.bodylessItemsFiltered(ctx, kinds, excludeSource, -1, observedSince, hide, false)
 	if err != nil {
 		return nil, 0, err
 	}

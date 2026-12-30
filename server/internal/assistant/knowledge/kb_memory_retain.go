@@ -189,6 +189,9 @@ func (c *Component) retainMaterial(ctx context.Context, e *kb.Engine, consumer k
 	position := event.Position
 	switch ref.Kind {
 	case kbwire.SourceRemember:
+		if historical, err := c.rawHistorical(ctx, e, consumer, position); err != nil || historical {
+			return nil, err
+		}
 		return c.retainRememberMaterial(ctx, e, consumer, ref, pending)
 	case kbwire.SourceSummary:
 		return c.retainSummaryMaterial(ctx, e, consumer, ref, pending, event)
@@ -197,6 +200,9 @@ func (c *Component) retainMaterial(ctx context.Context, e *kb.Engine, consumer k
 }
 
 func (c *Component) retainChatMaterial(ctx context.Context, e *kb.Engine, consumer kbwire.EventConsumer, ref kbwire.DurableSourceRef, pending *kbwire.RetainPending, position kbwire.EventPosition) (*kbwire.RetainMaterial, error) {
+	if historical, err := c.rawHistorical(ctx, e, consumer, position); err != nil || historical {
+		return nil, err
+	}
 	chat, raw, status, err := e.Store.ReadSourceRef(ref)
 	if err != nil {
 		return nil, err
@@ -211,6 +217,9 @@ func (c *Component) retainChatMaterial(ctx context.Context, e *kb.Engine, consum
 	case kbwire.SourceAvailable:
 	default:
 		return nil, kbwire.ErrSourceEventGap
+	}
+	if opt := c.rawOptions(consumer); opt.Enabled && (ref.Day == "" || opt.Connector == "" || chat.Source != opt.Connector && chat.Connector != opt.Connector || !originalProjectsAllowed(e, opt, chat.Projects)) {
+		return nil, nil
 	}
 	if kb.AutomatedFeed(chat) || ref.Day != "" && len(raw) <= kbwire.RetainContentMost && kb.AutomatedDay(chat, string(raw)) {
 		return nil, nil // Notices stay in the archive. Summaries and remembered items have their own sources.
@@ -264,6 +273,9 @@ func (c *Component) retainChatMaterial(ctx context.Context, e *kb.Engine, consum
 
 func (c *Component) retainRememberMaterial(ctx context.Context, e *kb.Engine, consumer kbwire.EventConsumer, ref kbwire.DurableSourceRef, pending *kbwire.RetainPending) (*kbwire.RetainMaterial, error) {
 	item, raw, status, err := e.Store.ReadRememberRef(ref)
+	if opt := c.rawOptions(consumer); opt.Enabled && item != nil && !originalProjectsAllowed(e, opt, item.Projects) {
+		return nil, err
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -356,6 +368,10 @@ func (c *Component) supersedeSummary(ctx context.Context, consumer kbwire.EventC
 
 func (c *Component) retainSummaryMaterial(ctx context.Context, e *kb.Engine, consumer kbwire.EventConsumer, ref kbwire.DurableSourceRef, pending *kbwire.RetainPending, event kbwire.DurableEvent) (*kbwire.RetainMaterial, error) {
 	position := event.Position
+	// Raw documents and human decisions have a separate replay cursor.
+	if c.rawOptions(consumer).Enabled && !strings.HasPrefix(string(ref.SourceRevision), "withdraw-") {
+		return nil, nil
+	}
 	if c.skipTrialSummary(ctx, e, consumer, ref) {
 		return nil, nil
 	}

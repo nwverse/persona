@@ -61,6 +61,7 @@ func canonicalVisibility(v string) string {
 }
 
 type access struct {
+	rawOnly  bool
 	trial    map[string]string
 	evidence map[string][]string
 

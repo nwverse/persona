@@ -195,6 +195,9 @@ func retainParams(grant retainGrant, event kbwire.DurableEvent, material kbwire.
 	if material.SharedWithWorkers && ref.Kind == kbwire.SourceSummary {
 		coordinate.Segment = retainIdentity(coordinate.Segment, project, visibility)
 	}
+	if strings.HasPrefix(string(ref.SourceEpoch), "raw-v1:") {
+		coordinate.Segment = "raw-v1:" + coordinate.Segment
+	}
 	var epoch string
 	var segments []string
 	if ref.Kind == "" {
@@ -244,6 +247,11 @@ func (h *Service) SupersedeMemorySummary(ctx context.Context, consumer kbwire.Ev
 	m := kbwire.RetainMaterial{Ref: ref, Categories: []string{}}
 	if err := h.dispatchRetain(ctx, grant, event, m, nil); err != nil {
 		return err
+	}
+	// Revoke the independent original as well when the document becomes unavailable.
+	if strings.HasPrefix(string(ref.SourceID), "doc:") && h.RawSourceOptions(consumer).Enabled {
+		m.Ref.SourceEpoch = "raw-v1:" + ref.SourceEpoch
+		return h.dispatchRetain(ctx, grant, event, m, nil)
 	}
 	// A project can have both the original private segment and a shared replacement.
 	if slug, ok := strings.CutPrefix(string(ref.SourceID), "project:"); ok && allowsWrite(*grant.binding, kbwire.RetainWorkerVisibility) {
@@ -485,4 +493,64 @@ func conversationSelection(p *extension.Extension, contribution string) map[stri
 		return nil
 	}
 	return ext.ExperimentalConversationSources(settings.Selection)
+}
+
+func (h *Service) RawSourceOptions(consumer kbwire.EventConsumer) kbwire.RawSourceOptions {
+	g, ok := h.retainGrant()
+	if !ok || consumer != g.consumer {
+		return kbwire.RawSourceOptions{}
+	}
+	p, epoch := h.sources.registry.SnapshotExactWithSettingsEpoch(g.binding.Extension)
+	var opts kbwire.RawSourceOptions
+	if p == nil || epoch != g.epoch || p.Manifest == nil || !slices.ContainsFunc(p.Manifest.MemorySources(), func(s extension.MemorySourceItem) bool {
+		return s.ID == g.binding.Contribution && slices.Contains(s.Methods, "experimental_conversation")
+	}) || json.Unmarshal(p.Record.Config, &opts) != nil || !opts.Enabled {
+		return kbwire.RawSourceOptions{}
+	}
+	if opts.Connector == "" {
+		if schema, err := extension.ParseSchema(p.Manifest.Configuration); err == nil {
+			for _, f := range schema.Fields {
+				if f.Name == "raw_connector" {
+					_ = json.Unmarshal(f.Default, &opts.Connector)
+				}
+			}
+		}
+	}
+	return opts
+}
+
+// PublishRawCoverage replaces an immutable snapshot on this installation's
+// running process. A restart defaults to keeping project summaries.
+func (h *Service) PublishRawCoverage(consumer kbwire.EventConsumer, evidence map[string][]string) {
+	g, ok := h.retainGrant()
+	if !ok || g.consumer != consumer {
+		return
+	}
+	hp := h.sources.get(g.binding.Extension)
+	if hp != nil && memoryRuntimeEpoch(hp, g.epoch) {
+		hp.MemorySignals().raw.Store(&evidence)
+	}
+}
+
+// This grant is local to one installation and settings generation. Only
+// references returned by recall are looked up, including all observation parents.
+type rawRoster struct {
+	refs   map[string]func() bool
+	epoch  uint64
+	until  time.Time
+	purges uint64
+}
+
+func (r *rawRoster) allows(ref string) bool {
+	return !strings.HasPrefix(ref, "conversation:") || r != nil && r.refs[ref] != nil && r.refs[ref]() && time.Now().Before(r.until) && r.purges == memorypurge.Revision()
+}
+func (h *Service) PublishRawRoster(consumer kbwire.EventConsumer, refs map[string]func() bool) {
+	g, ok := h.retainGrant()
+	if !ok || g.consumer != consumer {
+		return
+	}
+	hp := h.sources.get(g.binding.Extension)
+	if hp != nil && memoryRuntimeEpoch(hp, g.epoch) {
+		hp.MemorySignals().roster.Store(&rawRoster{refs, g.epoch, time.Now().Add(90 * time.Second), memorypurge.Revision()})
+	}
 }

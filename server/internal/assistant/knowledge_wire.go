@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/ai"
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/feedwindow"
 	"github.com/nwverse/persona/server/internal/assistant/kbsent"
 	"github.com/nwverse/persona/server/internal/assistant/kbtools"
@@ -22,6 +23,7 @@ import (
 	"github.com/nwverse/persona/server/internal/kbwire"
 	"github.com/nwverse/persona/server/internal/knowledgeuihost"
 	"github.com/nwverse/persona/server/internal/moduleswitch"
+	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/recordingwire"
 )
 
@@ -218,4 +220,92 @@ func (h knowledgeHost) MemoryWindow(ctx context.Context, machine, session, proje
 		verdicts, err := s.todoVerdictsReadFor(ctx, keys, nil, nil, workerOutcomeBlocked)
 		return shown(func(id string) bool { v, known := verdicts[id]; return known && v == todoShown }), err
 	})
+}
+
+// OriginalConversations enumerates the owner's own Assistant rows only.
+// A dispatch repeats the same checks for its one row. No enumeration runs
+// in the caller's recall budget.
+func (h knowledgeHost) OriginalConversations(ctx context.Context, only string) map[string]kbwire.OriginalConversation {
+	s := h.s
+	cfg := s.settings(ctx)
+	ctx = context.WithValue(ctx, &s.prefs.profile, &cfg)
+	if s.devs == nil {
+		return nil
+	}
+	// Read the node's flags before presentation decoration and check the
+	// hub's archive marks independently. Never restore a row by scanning.
+	var rows []proto.Session
+	if only != "" {
+		row, ok := s.devs.Session(cfg.MachineID, only)
+		if !ok {
+			return nil
+		}
+		rows = []proto.Session{row}
+	} else {
+		rows, _, _ = nodeSessionsSnapshot(s, cfg.MachineID, nil, false)
+	}
+	if _, _, err := s.archivedRow(ctx, cfg.MachineID, cfg.Main); err != nil {
+		return nil
+	}
+	candidates := map[string]kbwire.OriginalConversation{}
+	roles := s.supervisors(ctx)
+	for _, row := range rows {
+		id := row.SessionID
+		if id == "" || !row.Assistant || row.Archived || s.agentArchives.snapshot.Archived(cfg.MachineID, row) || row.IsSubagent || row.ParentSessionID != "" || row.SourceKind != "" || row.OpenedBy != "" || roles.SupervisionRoleOf(ctx, id).IsBackground() {
+			continue
+		}
+		origin, known := s.origins().Of(ctx, id)
+		if !known || origin.Noted() && !origin.Is(conversationhistory.OriginUser) || row.Origin != "" && row.Origin != conversationhistory.OriginUser {
+			continue
+		}
+		d, has, loaded := s.directions().Snapshot(ctx, id)
+		if !loaded || has && (d.EndedAt != nil || d.Outside != nil) {
+			continue
+		}
+		project, since, err := s.convProjects.Binding(ctx, s.store(), id)
+		if err != nil {
+			continue
+		}
+		b := kbwire.OriginalConversation{Machine: cfg.MachineID, Updated: row.UpdatedAt, Binding: project, BoundAt: since, Direction: has, DirectionProject: d.Project, DirectionAt: d.At, DirectionSince: d.ProjectSince}
+		if has {
+			if d.Project != "" && project != "" && project != d.Project {
+				continue
+			}
+			project = cmp.Or(d.Project, project)
+			if d.ProjectSince.After(since) {
+				since = d.ProjectSince
+			}
+			if d.At.After(since) {
+				since = d.At
+			}
+		}
+		if cfg.Main == id {
+			project = ""
+		}
+		b.Project, b.Since = project, since
+		candidates[id] = b
+	}
+	ids := slices.Collect(maps.Keys(candidates))
+	spaces := s.notedSpaces(ctx, ids)
+	available := kbtools.ConversationsAvailable(ctx, s.store(), s.physicalAliases(cfg.MachineID), ids, s.conversationAvailable)
+	writer, ok := s.ext.(interface{ ConversationExtension() string })
+	if !ok {
+		return nil
+	}
+	rules, grant := s.trackRules(ctx, ""), s.extensionGrantOf(ctx, writer.ConversationExtension())
+	out := map[string]kbwire.OriginalConversation{}
+	infoTagOf(s).CategoryStatesIn(ctx, ids, "", true, func(id string, cats []string, _, ok bool) {
+		b := candidates[id]
+		granted := usage(infoUse{Categories: cats, Known: ok && !s.infoTagWaiting.Has(id), Rules: rules}, sceneExtension, grant) != usageDeny
+		if kbtools.ConversationEligible(s.canReadPersonalMemory(ctx, b.Machine, id), available(b.Machine, id), kbtools.InMainSpace(spaces, id), true, granted) == nil {
+			out[id] = b
+		}
+	})
+	return out
+}
+
+// Only returned candidates need this last, in-memory check.
+func (h knowledgeHost) OriginalCurrent(id string, b kbwire.OriginalConversation) bool {
+	_, archived := h.s.agentArchives.snapshot.ArchivedAt(b.Machine, id)
+	return !archived && h.s.convProjects.Matches(id, b.Binding, b.BoundAt) && h.s.directions().Matches(id, b.DirectionProject, b.DirectionAt, b.DirectionSince, b.Direction)
 }

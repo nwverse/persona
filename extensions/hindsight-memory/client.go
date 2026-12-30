@@ -21,6 +21,12 @@ import (
 )
 
 type config struct {
+	RawExcluded         string `json:"raw_excluded_projects"`
+	RawOnly             bool   `json:"raw_sources_only"`
+	RawSince            string `json:"raw_since"`
+	RawDaily            int64  `json:"raw_daily_cents"`
+	RawRate             int64  `json:"raw_cents_per_mib"`
+	RawConnector        string `json:"raw_connector"`
 	ConversationSources string `json:"conversation_sources"`
 
 	DocumentOnly      bool     `json:"document_only_observations"`
@@ -60,6 +66,11 @@ func localEndpoint(host string) bool {
 }
 
 func normalizeConfig(c config, key string) (config, error) {
+	if c.RawOnly && c.RawSince != "" {
+		if _, err := time.Parse(time.DateOnly, c.RawSince); err != nil {
+			return c, invalid("Invalid history start date.")
+		}
+	}
 	if c.ConversationSources != "" && len(ext.ExperimentalConversationSources(c.ConversationSources)) == 0 {
 		return c, invalid("Invalid conversation selection.")
 	}

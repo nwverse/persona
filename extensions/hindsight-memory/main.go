@@ -214,9 +214,10 @@ func (e *engine) operationReceipt(ctx context.Context, p receiptRequest) (receip
 		return (p.Project == "" || p.Project == d.projectID()) && (p.Topic == "" || p.Topic == d.knowledgeTopic())
 	}
 	if p.Reconcile {
-		allowed := false
-		for _, project := range ext.ExperimentalConversationSources(e.currentConfig().ConversationSources) {
-			allowed = allowed || project == p.Project
+		cfg := e.currentConfig()
+		allowed := cfg.rawProjectAllowed(p.Project)
+		for _, project := range ext.ExperimentalConversationSources(cfg.ConversationSources) {
+			allowed = allowed || !cfg.RawOnly && project == p.Project
 		}
 		if !allowed || p.SpaceID != "main" || len(p.Visibility) != 1 || canonicalVisibility(p.Visibility[0]) != "private" || !p.permits(scope{"global", "main"}, "private") || b.state.Rebuild {
 			return receipt{}, errDenied

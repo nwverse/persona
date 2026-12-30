@@ -22,6 +22,18 @@ Install the extension and configure it in the host settings form.
 
 Use dedicated banks and one authorized writer per dataset. The bank ID is derived from the configured prefix and the owner, space and dataset coordinates. Scope and visibility are separate strict tag filters inside each bank. The privileged host must supply coordinates from its authenticated scene and data-processing grant. Unrelated service records, untagged records, and observations without verifiable source lineage are excluded from the adapter's recall.
 
+## Original sources
+
+For operators of a private primary writer, `raw_sources_only` defaults to false. Upgrade the manager and extension together, keep the same ledger and grants, and check the conversation strategy below. Enabling this setting automatically includes the owner's main, direction and ordinary conversations on the Assistant computer, including new ones. No session list is needed. Use comma-separated project slugs in `raw_excluded_projects` to opt out. An empty list includes every eligible project. The main conversation and unbound conversations remain private. Project bindings narrow applicability and never grant workers access to conversation text.
+
+The writer uses original chat days from `raw_connector`, complete documents, direct owner choices and explicit memories. The collecting extension must permit copying and export. The manager requests one pending document at a time, at most once per minute. A rejected, incomplete or unsupported response stays pending until its source revision changes. It never substitutes a title or a link. Conversations use a stable document per binding and replace the verified transcript after 30 quiet minutes. The host skips active sessions and refuses oversized input (1 MiB) instead of silently truncating it.
+
+1. Set `raw_since` to the first UTC date to include (YYYY-MM-DD). Leave it empty to skip historical replay. Enter a conservative estimated price in US cents per MiB in `raw_cents_per_mib`. Leave `raw_daily_cents` at zero and enable `raw_sources_only` to preview history. Live writes can continue during preview.
+2. Read the manager log entries for `original source estimate` and `original conversation estimate`. Estimates cover available inputs. Newly available bodies are priced separately. A zero rate gives counts only. Each historical attempt reserves the estimated cost rounded up to a whole cent. For example, 100 documents of 8 KiB each at 100 cents per MiB reserve 100 cents.
+3. Set a positive daily allowance to authorize historical replay. The shared estimate resets at midnight UTC. Uncertain attempts keep their reservation. A document that costs more than the entire allowance waits for a higher allowance. This bounds estimated input costs. Provider billing, consolidation and live updates may cost more.
+
+During catch-up, projects keep their previous summaries until eligible original material has completed delivery. Projects without replacement material can keep their fallback. Imported rule copies are hidden. Turning `raw_sources_only` off restores the existing summary and `conversation_sources` behavior without deleting documents or resetting receipts.
+
 ## Conversation history trial
 
 This advanced option is for operators who want Hindsight to extract facts from owner conversations. An empty `conversation_sources` setting keeps the trial off. Upgrade the manager and update the existing extension installation in place to 0.1.24. Keep its ledger, endpoint, dataset and owner grant. The manager needs a private primary writer and query sharing. An older extension does not advertise the experimental source capability.

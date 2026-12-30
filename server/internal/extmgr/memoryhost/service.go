@@ -21,6 +21,8 @@ type Runtime interface {
 
 // Signals belong to the runtime, never to a replacement at the same ID.
 type Signals struct {
+	roster atomic.Pointer[rawRoster]
+	raw    atomic.Pointer[map[string][]string]
 	warned atomic.Bool
 	legacy atomic.Pointer[uint64]
 }
