@@ -30,7 +30,7 @@ func (h *peer) meshCall(ctx context.Context, to, method string, params any, out 
 	}
 	self := h.hubID()
 	if to == self {
-		res, err := h.meshLocalCall(ctx, self, self, method, raw)
+		res, err := h.meshLocalCall(ctx, self, self, meshTTL, method, raw)
 		if err != nil || out == nil {
 			return err
 		}
@@ -84,7 +84,7 @@ func (h *peer) meshRelay(ctx context.Context, from *peerLink, req meshRelayReq) 
 		if err := checkCaller(); err != nil {
 			return nil, err
 		}
-		return h.meshLocalCall(ctx, req.From, directFrom, req.Method, req.Params)
+		return h.meshLocalCall(ctx, req.From, directFrom, req.TTL, req.Method, req.Params)
 	}
 	if req.TTL <= 1 {
 		return nil, errors.New("mesh: too many hops")
@@ -96,13 +96,165 @@ func (h *peer) meshRelay(ctx context.Context, from *peerLink, req meshRelayReq) 
 	if err := checkCaller(); err != nil {
 		return nil, err
 	}
+	if isArtifactMeshMethod(req.Method) {
+		if err := h.verifyArtifactMeshOrigin(req.Method, req.From, directFrom, req.TTL, false); err != nil {
+			return nil, err
+		}
+	}
 	req.TTL--
 	return buswire.Call(ctx, l.RPC, peerRelayMethod, req)
 }
 
+func isArtifactCenterMethod(method string) bool {
+	switch method {
+	case meshMethodArtifactsBus, meshMethodArtifactsCardRaise, meshMethodArtifactsCardResolve:
+		return true
+	default:
+		return false
+	}
+}
+
+func isArtifactMemberMethod(method string) bool {
+	switch method {
+	case meshMethodArtifactsDraftSettled, meshMethodArtifactsStateSettled:
+		return true
+	default:
+		return false
+	}
+}
+
+func isArtifactMeshMethod(method string) bool {
+	return isArtifactCenterMethod(method) || isArtifactMemberMethod(method)
+}
+
+// verifyArtifactMeshOrigin validates the claimed sender of a web publishing mesh
+// callback at both intermediate relay hops (isEndpoint == false) and the final
+// destination (isEndpoint == true). Direct calls (directFrom == from) pass
+// immediately after envelope checks; multi-hop calls (directFrom != from and
+// ttl < meshTTL) must satisfy per-hop symmetric reverse-path verification over
+// the same-group bidirectional neighbor subgraph excluding this hub.
+func (h *peer) verifyArtifactMeshOrigin(method, from, directFrom string, ttl int, isEndpoint bool) error {
+	self := h.hubID()
+	if self == "" || from == "" || from == self {
+		return errors.New("mesh: invalid caller")
+	}
+	if directFrom == "" || directFrom == self {
+		return errors.New("mesh: caller does not match authenticated peer link")
+	}
+	if ttl < 1 || ttl > meshTTL {
+		return errors.New("mesh: invalid hop budget")
+	}
+	if ttl == meshTTL && directFrom != from {
+		return errors.New("mesh: caller does not match authenticated peer link")
+	}
+	if directFrom == from {
+		return nil
+	}
+	v := h.View()
+	if v == nil {
+		return errors.New("mesh: topology unavailable for relayed web publishing call")
+	}
+	centerID := h.centerID()
+	if centerID == "" {
+		return errors.New("mesh: group center unavailable for relayed web publishing call")
+	}
+	isCenter := centerID == self
+	var expectedCenter string
+	if isEndpoint {
+		if isArtifactCenterMethod(method) {
+			if !isCenter {
+				return errors.New("mesh: this hub is not the center for relayed web publishing calls")
+			}
+			expectedCenter = self
+		} else {
+			if isCenter || from != centerID {
+				return errors.New("mesh: relayed web publishing settlement must originate from this hub's center")
+			}
+			expectedCenter = centerID
+		}
+	} else {
+		expectedCenter = centerID
+		if isArtifactCenterMethod(method) && from == expectedCenter {
+			return errors.New("mesh: invalid relayed web publishing member caller")
+		}
+		if isArtifactMemberMethod(method) && from != expectedCenter {
+			return errors.New("mesh: relayed web publishing settlement must originate from this hub's center")
+		}
+	}
+	inGroup := func(id string, rec *Record) bool {
+		if rec == nil {
+			return false
+		}
+		if id == expectedCenter {
+			return rec.Center == "" || rec.Center == expectedCenter
+		}
+		return rec.Center == expectedCenter
+	}
+	selfVH := v.Hub(self)
+	directVH := v.Hub(directFrom)
+	fromVH := v.Hub(from)
+	if selfVH == nil || !inGroup(self, selfVH.Rec) ||
+		directVH == nil || !inGroup(directFrom, directVH.Rec) ||
+		fromVH == nil || !inGroup(from, fromVH.Rec) {
+		return errors.New("mesh: relayed web publishing caller is outside this hub's group")
+	}
+	if _, ok := RecordLists(selfVH.Rec, directFrom); !ok {
+		return errors.New("mesh: direct relay peer is not a confirmed neighbor")
+	}
+	if _, ok := RecordLists(directVH.Rec, self); !ok {
+		return errors.New("mesh: direct relay peer does not confirm this hub as a neighbor")
+	}
+	maxDist := meshTTL - ttl
+	type hopNode struct {
+		id   string
+		dist int
+	}
+	visited := map[string]struct{}{
+		self:       {},
+		directFrom: {},
+	}
+	queue := []hopNode{{id: directFrom, dist: 0}}
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		if cur.dist >= maxDist {
+			continue
+		}
+		curVH := v.Hub(cur.id)
+		if curVH == nil || curVH.Rec == nil {
+			continue
+		}
+		for _, nb := range curVH.Rec.Neighbors {
+			nextID := nb.HubID
+			if nextID == "" {
+				continue
+			}
+			if _, seen := visited[nextID]; seen {
+				continue
+			}
+			nextVH := v.Hub(nextID)
+			if nextVH == nil || !inGroup(nextID, nextVH.Rec) {
+				continue
+			}
+			if _, rev := RecordLists(nextVH.Rec, cur.id); !rev {
+				continue
+			}
+			nextDist := cur.dist + 1
+			if nextID == from {
+				return nil
+			}
+			visited[nextID] = struct{}{}
+			if nextDist < maxDist {
+				queue = append(queue, hopNode{id: nextID, dist: nextDist})
+			}
+		}
+	}
+	return errors.New("mesh: no verified symmetric relay path for web publishing caller")
+}
+
 // meshLocalCall is what another hub may ask this one. directFrom is the authenticated peer link hub ID
 // that delivered the call directly (empty when unknown), preventing multi-hop req.From forgery on privileged calls.
-func (h *peer) meshLocalCall(ctx context.Context, from, directFrom, method string, params json.RawMessage) (any, error) {
+func (h *peer) meshLocalCall(ctx context.Context, from, directFrom string, ttl int, method string, params json.RawMessage) (any, error) {
 	switch method {
 	case "pair.code", "creds.import":
 		if !h.isCenter() {
@@ -131,30 +283,30 @@ func (h *peer) meshLocalCall(ctx context.Context, from, directFrom, method strin
 		}
 		return h.MachineUnrevoke(ctx, directFrom, params)
 	case meshMethodArtifactsBus:
-		if directFrom == "" || directFrom != from {
-			return nil, errors.New("only a direct authenticated member link may relay web publishing requests")
+		if err := h.verifyArtifactMeshOrigin(method, from, directFrom, ttl, true); err != nil {
+			return nil, err
 		}
-		return h.MeshHandleArtifactsBus(ctx, directFrom, params)
+		return h.MeshHandleArtifactsBus(ctx, from, params)
 	case meshMethodArtifactsCardRaise:
-		if directFrom == "" || directFrom != from {
-			return nil, errors.New("only a direct authenticated member link may raise web publishing confirmation cards")
+		if err := h.verifyArtifactMeshOrigin(method, from, directFrom, ttl, true); err != nil {
+			return nil, err
 		}
-		return h.MeshHandleArtifactsCardRaise(ctx, directFrom, params)
+		return h.MeshHandleArtifactsCardRaise(ctx, from, params)
 	case meshMethodArtifactsCardResolve:
-		if directFrom == "" || directFrom != from {
-			return nil, errors.New("only a direct authenticated member link may resolve web publishing confirmation cards")
+		if err := h.verifyArtifactMeshOrigin(method, from, directFrom, ttl, true); err != nil {
+			return nil, err
 		}
-		return h.MeshHandleArtifactsCardResolve(ctx, directFrom, params)
+		return h.MeshHandleArtifactsCardResolve(ctx, from, params)
 	case meshMethodArtifactsDraftSettled:
-		if directFrom == "" || directFrom != from {
-			return nil, errors.New("only a direct authenticated center link may settle web publishing drafts")
+		if err := h.verifyArtifactMeshOrigin(method, from, directFrom, ttl, true); err != nil {
+			return nil, err
 		}
-		return h.MeshHandleArtifactsDraftSettled(ctx, directFrom, params)
+		return h.MeshHandleArtifactsDraftSettled(ctx, from, params)
 	case meshMethodArtifactsStateSettled:
-		if directFrom == "" || directFrom != from {
-			return nil, errors.New("only a direct authenticated center link may settle web publishing state")
+		if err := h.verifyArtifactMeshOrigin(method, from, directFrom, ttl, true); err != nil {
+			return nil, err
 		}
-		return h.MeshHandleArtifactsStateSettled(ctx, directFrom, params)
+		return h.MeshHandleArtifactsStateSettled(ctx, from, params)
 	default:
 		return nil, errors.New("unknown mesh call " + method)
 	}
