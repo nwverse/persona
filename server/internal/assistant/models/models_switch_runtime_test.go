@@ -300,6 +300,9 @@ func TestSwitchRuntimeDoesNotChangeExistingConversationPicks(t *testing.T) {
 	picks := map[string]ModelPick{"session-1": {MachineID: "server", Launcher: "claude", Model: "claude-mine", At: time.Unix(10, 0).UTC()}}
 	r.put(ModelPicksKey, picks)
 	r.binding("agent.new", assistantwire.ModelBinding{Provider: "launcher.claude", Model: "before"})
+	// Make the Agent default eligible for a real write. An inheriting Inbox twin
+	// must otherwise protect that root, independent of the conversation-pick guard.
+	r.binding(PurposeAgent, assistantwire.ModelBinding{Provider: "launcher.claude", Model: "inbox-before"})
 	req := assistantwire.ModelSwitchAllRequest{Provider: switchRuntimeProviderID, Model: "exact-model", DryRun: true, ExpectedRevision: r.catalog().OverridesRevision}
 	preview := r.switchResult(r.switchAll(req))
 	req.FollowDefaults = true
