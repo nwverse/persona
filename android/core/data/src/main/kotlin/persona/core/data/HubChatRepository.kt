@@ -1045,11 +1045,12 @@ class HubChatRepository(
                     if (expectedHistory != null && entry.reducer.history != null && entry.reducer.history != expectedHistory) {
                         return@withLock
                     }
-                    if (page.clearFloorSeq != null && page.clearFloorSeq != floor) {
-                        if (page.clearFloorSeq > floor &&
+                    val pageFloor = page.clearFloorSeq
+                    if (pageFloor != null && pageFloor != floor) {
+                        if (pageFloor > floor &&
                             (entry.retiredClearHistory == null || page.history != entry.retiredClearHistory)
                         ) {
-                            adoptClearFloorLocked(entry, page.history, page.clearFloorSeq, authoritativeReload = false)
+                            adoptClearFloorLocked(entry, page.history, pageFloor, authoritativeReload = false)
                             reloadForNewClear = true
                             publish(entry)
                         }

@@ -227,8 +227,9 @@ internal fun ChatPageReaderContent(
     }.value
     val loadingInitialHistory = snapshot.loading && !snapshot.anchored && !showsItemsErrorBanner && lines.isNotEmpty()
     val settling = snapshot.loading || projectedFrom == null || (snapshot.items.isNotEmpty() && projectedFrom !== snapshot.items)
-    val canShowBeforeClear = snapshot.clearFloorSeq != null &&
-        snapshot.clearFloorSeq > 0 &&
+    val clearFloorSeq = snapshot.clearFloorSeq
+    val canShowBeforeClear = clearFloorSeq != null &&
+        clearFloorSeq > 0 &&
         !snapshot.hasOlder &&
         !snapshot.showingBeforeClear &&
         !snapshot.loading &&
