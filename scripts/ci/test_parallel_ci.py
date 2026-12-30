@@ -320,6 +320,56 @@ class ServerBuildSubLanesTests(unittest.TestCase):
             self.assertEqual(len(arch_rows), 1)
             self.assertIn("--archguard-only", arch_rows[0][2])
 
+    def test_build_tags_runs_both_concurrent_go_builds_inside_server_dir(self):
+        with tempfile.TemporaryDirectory(prefix="persona-build-tags-") as tmp_str:
+            root = Path(tmp_str)
+            for rel in ("scripts/ci/server.sh", "scripts/ci/common.sh", "scripts/ci/run.py", "scripts/test/go_trimpath.sh"):
+                (root / rel).parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(ROOT / rel, root / rel)
+            (root / "server").mkdir()
+            (root / "server/build-tags.txt").write_text("ts_omit_aws,ts_omit_kube\n", encoding="utf-8")
+            (root / "bin").mkdir()
+            log = root / "go-calls.log"
+            fake_exe.write(
+                root / "bin/go",
+                '#!/usr/bin/env bash\n'
+                'printf "%s|%s|%s|%s\\n" "$PWD" "${GOOS:-host}" "${GOARCH:-host}" "$*" >> "$MOCK_GO_LOG"\n',
+            )
+            env = dict(
+                os.environ,
+                MOCK_GO_LOG=str(log),
+                PATH=str(root / "bin") + os.pathsep + os.environ.get("PATH", ""),
+                GOFLAGS="-mod=readonly",
+            )
+            env.pop("GOOS", None)
+            env.pop("GOARCH", None)
+            proc = subprocess.run(
+                [host_bash.bash(), str(root / "scripts/ci/server.sh"), "build-tags"],
+                cwd=root,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            calls = [
+                line.split("|", 3)
+                for line in log.read_text(encoding="utf-8").splitlines()
+                if not line.endswith("|env GOFLAGS")
+            ]
+            server_dir = str((root / "server").resolve())
+            self.assertEqual(len(calls), 3, calls)
+            for pwd, _goos, _goarch, _args in calls:
+                self.assertEqual(pwd, server_dir, calls)
+            builds = {(goos, goarch, args) for _pwd, goos, goarch, args in calls if args.startswith("build ")}
+            self.assertEqual(
+                builds,
+                {
+                    ("host", "host", "build -tags ts_omit_aws,ts_omit_kube ./cmd/..."),
+                    ("darwin", "arm64", "build -tags ts_omit_aws,ts_omit_kube ./cmd/..."),
+                },
+            )
+
     def test_core_install_uses_parallel_full_build_and_gzip(self):
         text = (ROOT / "scripts/ci/core-install.py").read_text(encoding="utf-8")
         self.assertIn("concurrent.futures.ThreadPoolExecutor", text)
