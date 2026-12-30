@@ -174,6 +174,13 @@ class AndroidHubEditionOracleTests(unittest.TestCase):
         self.assertIn("-Pkotlin.daemon.jvmargs=-Xmx8g -Xss2m", cmd)
         self.assertNotIn("-Dkotlin.daemon.jvmargs=-Xmx8g -Xss2m", cmd)
 
+    def test_selected_editions_supports_single_and_combined_modes(self):
+        self.assertEqual(android_hub.selected_editions("both"), ("core-only", "full"))
+        self.assertEqual(android_hub.selected_editions("core-only"), ("core-only",))
+        self.assertEqual(android_hub.selected_editions("full"), ("full",))
+        with self.assertRaises(ValueError):
+            android_hub.selected_editions("unknown")
+
 
 if __name__ == "__main__":
     unittest.main()
