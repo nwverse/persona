@@ -13,6 +13,10 @@ import { reloadIfStaleBuild } from "./lib/chunk-recovery";
 import { deferMainRestCatalog } from "./lib/first-screen-gate";
 import { startEarlyReads } from "./lib/early-reads";
 import { settleSidebarConversationTreeMigration } from "./lib/sidebar-conversation-tree";
+import { sharedDiagnosticReportQueue, startDiagnosticReportQueue } from "./lib/diagnostic-report-queue";
+
+// Deliver reports persisted by an earlier page load as soon as the bundle starts, independently of App mounting.
+startDiagnosticReportQueue(sharedDiagnosticReportQueue());
 
 const boot = window as Window & {
   __personaBootProgress?: (stage: string) => void;

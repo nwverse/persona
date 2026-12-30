@@ -8,6 +8,7 @@ import { useCloseOnBack } from "./lib/back-close";
 import { SCRIM_FADE, useLingers } from "./lib/lingers";
 import { PersonalTodosGate, TodosSplitGate } from "./views/TodosSplitGate";
 import { PageBoundary } from "./views/PageBoundary";
+import { FirstScreenMain } from "./views/FirstScreenStall";
 import { PerAssistant } from "./views/PerAssistant";
 import { lazyDialog, OverlayBoundary, useOpened } from "./views/LazyOverlay";
 import { SplitDropZones } from "./views/after-paint";
@@ -1177,7 +1178,7 @@ function Shell({ onSignIn }: { onSignIn: () => void }) {
           </div>
         </Collapse>
         <div className="relative min-h-0 flex-1">
-          <PageBoundary page={href(route)}><Suspense fallback={<PageLoading />}><PerAssistant route={route}>{main}</PerAssistant></Suspense></PageBoundary>
+          <PageBoundary page={href(route)}><FirstScreenMain navigationKey={href(route)} criticalDataReady={loaded} hideNotice={offline}><PerAssistant route={route}>{main}</PerAssistant></FirstScreenMain></PageBoundary>
           {!narrow && route.name === "session" && <SingleChatSplitDropDock mid={route.mid} sid={route.sid} />}
         </div>
         {/* Settings › Advanced › Appearance › Phone navigation: Tab bar puts the four main places along the bottom (#16761) */}
