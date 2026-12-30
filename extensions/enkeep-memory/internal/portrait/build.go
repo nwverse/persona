@@ -1286,10 +1286,10 @@ func hydrateQuotesForClaim(st *store.State, evIDs []string, n int) []PortraitQuo
 				continue
 			}
 			pq := PortraitQuote{
-				Text:     cleaned,
-				Ref:      ev.Ref,
-				Day:      ev.Day,
-				Source:   ev.Source,
+				Text:   cleaned,
+				Ref:    ev.Ref,
+				Day:    ev.Day,
+				Source: ev.Source,
 			}
 			if idx, dup := seenNorm[nq]; dup {
 				// Keep the higher-priority tier or newer day for the same normalized quote.
