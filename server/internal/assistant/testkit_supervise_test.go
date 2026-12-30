@@ -2372,3 +2372,18 @@ func requireSupervisionText(t testing.TB, text, part string, want bool, format s
 // Only the error matters when a fixture sets the initial supervisor or review state.
 func supervisionEditError[T any](_ T, err error) error              { return err }
 func supervisionChangeError(_ Supervision, _ bool, err error) error { return err }
+
+// linkedPRItem is a GitHub PR thread linked to task todo, a new comment just received.
+func linkedPRItem(s *Service, todo, last, preview string) *record.InboxItem {
+	if todo != "" { // its task delivers the PR: only a delivered PR's thread reaches a task
+		s.setTaskStage(context.Background(), todo, "review", linkedPRURL)
+	}
+	b := &s.inbox
+	b.Hold()
+	defer b.Release()
+	it := &record.InboxItem{ID: "github:pr12", Source: "github", Kind: "author", Title: "fix: login crash", Sender: "maintainer",
+		UpdatedAt: time.Now(), Connector: &InboxConnector{Thread: "example/repo#12", URL: linkedPRURL},
+		Agent: &record.InboxAgent{State: record.AgentQueued, TodoID: todo}}
+	receive(b, it, last, preview, 1)
+	return it
+}

@@ -969,42 +969,63 @@ func TestInboxTodoForwardMultiHostMRAndSelfAuthorSemantics(t *testing.T) {
 	}
 }
 
+// A candidate is checked again before dispatch, after the intent is written and after the last session read.
 func TestInboxForwardRechecksCandidate(t *testing.T) {
-	for _, change := range []string{"file", "unlink", "park during write"} {
+	const url = "https://github.com/example/repo/pull/777"
+	for _, change := range []string{"file", "unlink", "park during write", "repository", "supervisor", "completed"} {
 		t.Run(change, func(t *testing.T) {
 			s, f, _, task := prForwardHub(t, nil)
-			const url = "https://github.com/example/repo/pull/777"
 			it := artifactInboxItem(s, "github:review", url)
+			store, changed := s.store().(*fakeTodoRepoStore), false
+			edit := func(fn func(*Todo)) { s.todos.mu.Lock(); fn(s.todos.todos[task.ID]); s.todos.mu.Unlock() }
+			file := func() { s.inbox.Hold(); it.Done(time.Now(), "user"); s.inbox.Release() }
+			switch change {
+			case "supervisor":
+				f.setSessions("box")
+				edit(func(t *Todo) { t.Supervision, t.Origin = nil, "conv1" })
+			case "repository":
+				setTodoPRURL(s, "", task)
+				link := repository.TaskLink{Kind: "pull_request", Number: "777", CanonicalURL: url}
+				store.repos[task.ID] = []repository.TaskRepository{{RepoID: "repo-1", Links: []repository.TaskLink{link}}}
+			}
 			m, ok := s.forwardIndex(t.Context()).forwardMatch(inboxlink.SubjectOf(it))
 			if !ok {
 				t.Fatal("missing initial match")
 			}
 			candidate := s.inboxLinks().Forwards("", func(row inboxlink.Subject) bool { return row.ID() == it.ID })[0]
-			switch change {
-			case "file":
-				s.inbox.Hold()
-				it.Done(time.Now(), "user")
-				s.inbox.Release()
-			case "unlink":
-				setTodoPRURL(s, "", task)
-			case "park during write":
-				s.store().(*fakeTodoRepoStore).onPut = func(key string, _ any) {
-					if key == inboxlink.ForwardIntentKey {
-						s.todos.mu.Lock()
-						s.todos.todos[task.ID].Supervision = &Supervision{Supervisor: "conv1", State: reviewParked, Reviews: []TaskReview{{At: time.Now(), Verdict: reviewParked, WaitingOn: parkExternalEvent}}}
-						s.todos.mu.Unlock()
-					}
+			afterIntent := map[string]func(){
+				"park during write": func() {
+					changed = true
+					parked := []TaskReview{{At: time.Now(), Verdict: reviewParked, WaitingOn: parkExternalEvent}}
+					edit(func(t *Todo) { t.Supervision = &Supervision{Supervisor: "conv1", State: reviewParked, Reviews: parked} })
+				},
+				"supervisor": func() {
+					f.beforeSessionGetCall = func(_, id string) { changed = id == "conv1"; setTodoPRURL(s, "", task) }
+				},
+				"repository": func() {
+					f.afterList = map[string]func(){"box": func() { changed = true; delete(store.repos, task.ID) }}
+				},
+				"completed": func() { f.afterList = map[string]func(){"box": func() { changed = true; file() }} },
+			}[change]
+			store.onPut = func(key string, _ any) {
+				if key == inboxlink.ForwardIntentKey && !changed && afterIntent != nil {
+					afterIntent()
 				}
 			}
+			if change == "file" {
+				file()
+			} else if change == "unlink" {
+				setTodoPRURL(s, "", task)
+			}
 			before := len(sentToAgent(f))
-			s.forwardOneInboxItemToTodo(t.Context(), candidate, m)
-			if len(sentToAgent(f)) != before || it.TodoForward != nil || hasFallbackDelivery(s, f, "conv1", it.ID) {
-				t.Fatal("stale candidate dispatched")
+			s.forwardOneInboxItemToTodo(listHooked(t.Context()), candidate, m)
+			sent, relay := len(sentToAgent(f))-before, hasFallbackDelivery(s, f, "conv1", it.ID)
+			if changed != (afterIntent != nil) || sent != 0 || relay || it.TodoForward != nil {
+				t.Fatalf("stale candidate dispatched: changed=%t sent=%d relay=%t", changed, sent, relay)
 			}
 			if change == "unlink" {
 				setTodoPRURL(s, url, task)
-				s.forwardInboxToTodos(t.Context())
-				if len(sentToAgent(f)) != before+1 {
+				if s.forwardInboxToTodos(t.Context()); len(sentToAgent(f)) != before+1 {
 					t.Fatal("restored link did not forward")
 				}
 			}
@@ -1017,35 +1038,28 @@ func TestInboxForwardSuspendsUncertainRetry(t *testing.T) {
 		t.Run(change, func(t *testing.T) {
 			s, f, _, task := prForwardHub(t, nil)
 			it := artifactInboxItem(s, "github:review", "https://github.com/example/repo/pull/777")
-			f.mu.Lock()
-			f.failSend = context.DeadlineExceeded
-			f.mu.Unlock()
+			setSend := func(err error) { f.mu.Lock(); f.failSend = err; f.mu.Unlock() }
+			edit := func(fn func(*Todo)) { s.todos.mu.Lock(); fn(s.todos.todos[task.ID]); s.todos.mu.Unlock() }
+			setSend(context.DeadlineExceeded)
 			s.forwardInboxToTodos(t.Context())
 			_, _, intent := s.inbox.forwards.State(it.ID, task.ID)
 			if intent.ClientMsgID == "" {
 				t.Fatal("missing pending send")
 			}
-			f.mu.Lock()
-			f.failSend = nil
-			f.mu.Unlock()
+			setSend(nil)
 			at := time.Now()
-			s.todos.mu.Lock()
 			if change == "release" {
-				s.todos.todos[task.ID].Agents[0].ReleasedAt = &at
+				edit(func(t *Todo) { t.Agents[0].ReleasedAt = &at })
 			} else {
-				s.todos.todos[task.ID].Supervision = &Supervision{Supervisor: "conv1", State: reviewParked, Reviews: []TaskReview{{At: at, Verdict: reviewParked, WaitingOn: parkExternalEvent}}}
+				parked := []TaskReview{{At: at, Verdict: reviewParked, WaitingOn: parkExternalEvent}}
+				edit(func(t *Todo) { t.Supervision = &Supervision{Supervisor: "conv1", State: reviewParked, Reviews: parked} })
 			}
-			s.todos.mu.Unlock()
 			before := len(sentToAgent(f))
-			s.forwardInboxToTodos(t.Context())
-			if len(sentToAgent(f)) != before || it.TodoForward != nil || hasFallbackDelivery(s, f, "conv1", it.ID) {
+			if s.forwardInboxToTodos(t.Context()); len(sentToAgent(f)) != before || it.TodoForward != nil || hasFallbackDelivery(s, f, "conv1", it.ID) {
 				t.Fatal("uncertain send changed destination or woke an ineligible worker")
 			}
 			s.forwardInboxToTodos(t.Context())
 			rows, err := s.feedItems(t.Context(), "conv1", time.Time{})
-			if err != nil {
-				t.Fatal(err)
-			}
 			notices := 0
 			for _, row := range rows {
 				if row.Kind == feedNotice && strings.Contains(string(row.Body), "/pull/777") {
@@ -1055,66 +1069,13 @@ func TestInboxForwardSuspendsUncertainRetry(t *testing.T) {
 					t.Fatal("preparation exposed as a delivery")
 				}
 			}
-			if change == "release" && notices != 1 || change == "park" && notices != 0 {
-				t.Fatalf("verification notices after %s: %d", change, notices)
+			if err != nil || change == "release" && notices != 1 || change == "park" && notices != 0 {
+				t.Fatalf("verification notices after %s: %d, %v", change, notices, err)
 			}
-			s.todos.mu.Lock()
-			s.todos.todos[task.ID].Supervision = task.Supervision
-			s.todos.todos[task.ID].Agents[0].ReleasedAt = nil
-			s.todos.mu.Unlock()
+			edit(func(t *Todo) { t.Supervision, t.Agents[0].ReleasedAt = task.Supervision, nil })
 			s.forwardInboxToTodos(t.Context())
 			if len(sentToAgent(f)) != before+1 || it.TodoForward == nil || it.TodoForward.SessionID != intent.SessionID.String() {
 				t.Fatal("original destination did not recover")
-			}
-		})
-	}
-}
-
-func TestForwardLastSessionRead(t *testing.T) {
-	for _, change := range []string{"repository", "supervisor", "completed"} {
-		t.Run(change, func(t *testing.T) {
-			s, f, _, task := prForwardHub(t, nil)
-			const url = "https://github.com/example/repo/pull/777"
-			it := artifactInboxItem(s, "github:review", url)
-			store, changed := s.store().(*fakeTodoRepoStore), false
-			if change == "supervisor" {
-				f.setSessions("box")
-				s.todos.mu.Lock()
-				s.todos.todos[task.ID].Supervision, s.todos.todos[task.ID].Origin = nil, "conv1"
-				s.todos.mu.Unlock()
-			} else if change == "repository" {
-				setTodoPRURL(s, "", task)
-				link := repository.TaskLink{Kind: "pull_request", Number: "777", CanonicalURL: url}
-				store.repos[task.ID] = []repository.TaskRepository{{RepoID: "repo-1", Links: []repository.TaskLink{link}}}
-			}
-			store.onPut = func(key string, _ any) {
-				if key != inboxlink.ForwardIntentKey || changed {
-					return
-				}
-				if change == "supervisor" {
-					f.beforeSessionGetCall = func(_, id string) {
-						changed = id == "conv1"
-						setTodoPRURL(s, "", task)
-					}
-				} else {
-					f.afterList = map[string]func(){"box": func() {
-						changed = true
-						if change == "repository" {
-							delete(store.repos, task.ID)
-						} else {
-							s.inbox.Hold()
-							it.Done(time.Now(), "user")
-							s.inbox.Release()
-						}
-					}}
-				}
-			}
-			before := len(sentToAgent(f))
-			s.forwardInboxToTodos(listHooked(t.Context()))
-			sent, relay := len(sentToAgent(f))-before, hasFallbackDelivery(s, f, "conv1", it.ID)
-			t.Logf("changed=%t sent=%d relay=%t marked=%t", changed, sent, relay, it.TodoForward != nil)
-			if !changed || sent != 0 || relay || it.TodoForward != nil {
-				t.Fatal("expected the last session read to invalidate delivery")
 			}
 		})
 	}
