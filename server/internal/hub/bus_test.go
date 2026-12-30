@@ -587,7 +587,7 @@ func TestBusEpochAcceptScenarios(t *testing.T) {
 		h.bus.idents = st
 		return st, upgradetest.BusEpochHarness{
 			NewConn: func(id, role, tag string) upgradetest.BusEpochConn {
-				c := &busConn{ctx: t.Context(), peer: rpc.New("test", &strings.Builder{}), ident: db.BusIdentity{ID: id, Role: role, Name: id}, instanceTag: tag, helloed: make(chan struct{})}
+				c := &busConn{ctx: t.Context(), ident: db.BusIdentity{ID: id, Role: role, Name: id}, instanceTag: tag, helloed: make(chan struct{})}
 				return upgradetest.BusEpochConn{Hello: func(ctx context.Context, raw []byte) error { _, err := h.busRequest(ctx, c, busHello, raw); return err },
 					Replaced: func() bool { h.bus.mu.Lock(); defer h.bus.mu.Unlock(); return c.replaced }, Revoked: c.tokenRevoked.Load, Current: func() bool { return h.busCurrent(c) }, Epoch: c.busEpoch.Load}
 			},
