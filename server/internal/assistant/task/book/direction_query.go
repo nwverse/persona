@@ -39,8 +39,9 @@ func TodoIndexSnapshot(rows map[string]*Todo) fleetinventory.TodoIndexSnapshot {
 	return b.Build()
 }
 
-// FollowerLinks returns active Agents of open supervised tasks, canonicalized by machine.
-func FollowerLinks(rows map[string]*Todo, indexedIDs []string, useIndex bool, canonical func(string) string) map[[2]string]bool {
+// FollowerLinks returns the active Agents of open supervised tasks by the machine id each was linked with. Resolving a
+// machine's alias can read the store, so the caller does that once the lock is released.
+func FollowerLinks(rows map[string]*Todo, indexedIDs []string, useIndex bool) [][2]string {
 	var agents [][2]string
 	add := func(t *Todo) {
 		if !OpenSupervisedTask(t) {
@@ -61,11 +62,7 @@ func FollowerLinks(rows map[string]*Todo, indexedIDs []string, useIndex bool, ca
 			add(t)
 		}
 	}
-	out := make(map[[2]string]bool, len(agents))
-	for _, key := range agents {
-		out[[2]string{canonical(key[0]), key[1]}] = true
-	}
-	return out
+	return agents
 }
 
 // LeaderProjects tallies the project each supervisor's tasks are filed under.
@@ -95,9 +92,10 @@ func SpaceRoots(rows map[string]*Todo, machine, only string) *fleetinventory.Tas
 	return roots
 }
 
-// SpaceMachines returns the canonical machines with active agents under root.
-func SpaceMachines(rows map[string]*Todo, root string, canonical func(string) string) map[string]bool {
-	out := map[string]bool{}
+// SpaceAgents returns the active agents under root by the machine id each was linked with: its leader and the workers
+// started through it.
+func SpaceAgents(rows map[string]*Todo, root string) [][2]string {
+	var out [][2]string
 	for _, todo := range rows {
 		if todo == nil {
 			continue
@@ -106,52 +104,34 @@ func SpaceMachines(rows map[string]*Todo, root string, canonical func(string) st
 			belongs := agent.Source == sourceLeader && todo.ID == root ||
 				agent.Source == sourceWorker && agent.Via == root
 			if belongs && agent.Active() {
-				out[canonical(agent.MachineID)] = true
+				out = append(out, [2]string{agent.MachineID, agent.SessionID})
 			}
 		}
 	}
 	return out
 }
 
-// SpaceBusy reports whether root's agents or the supplied workspace sessions are still active. stoppedAt is when each
-// agent the caller saw stopped did so: a row with newer activity is a resumed agent.
-func SpaceBusy(rows map[string]*Todo, root, workspace string, lists map[string][]proto.Session, stoppedAt map[[2]string]time.Time, canonical func(string) string) bool {
+// SpaceBusy reports whether agents (SpaceAgents) or the supplied workspace sessions are still active. stoppedAt is when
+// each agent the caller saw stopped did so: a row with newer activity is a resumed agent.
+func SpaceBusy(agents [][2]string, workspace string, lists map[string][]proto.Session, stoppedAt map[[2]string]time.Time, canonical func(string) string) bool {
 	rowByKey := map[[2]string]proto.Session{}
 	for machine, sessions := range lists {
 		for _, row := range sessions {
 			rowByKey[[2]string{machine, row.SessionID}] = row
 		}
 	}
-	busy, retired := false, map[[2]string]bool{}
-	for _, todo := range rows {
-		if todo == nil {
-			continue
+	retired := map[[2]string]bool{}
+	for _, agent := range agents {
+		key := [2]string{canonical(agent[0]), agent[1]}
+		if _, listed := lists[key[0]]; !listed {
+			return true
 		}
-		for _, agent := range todo.Agents {
-			belongs := agent.Source == sourceLeader && todo.ID == root ||
-				agent.Source == sourceWorker && agent.Via == root
-			if !belongs || !agent.Active() {
-				continue
-			}
-			key := [2]string{canonical(agent.MachineID), agent.SessionID}
-			if _, listed := lists[key[0]]; !listed {
-				busy = true
-				continue
-			}
-			row, ok := rowByKey[key]
-			if !ok || row.PaneID == "" || row.Status == proto.StatusOffline {
-				retired[key] = true
-				continue
-			}
-			if at := stoppedAt[key]; !at.IsZero() && !row.UpdatedAt.After(at) {
-				retired[key] = true
-				continue
-			}
-			busy = true
+		row, ok := rowByKey[key]
+		stopped := stoppedAt[key]
+		if ok && row.PaneID != "" && row.Status != proto.StatusOffline && (stopped.IsZero() || row.UpdatedAt.After(stopped)) {
+			return true
 		}
-	}
-	if busy {
-		return true
+		retired[key] = true
 	}
 	for key, row := range rowByKey {
 		if workspace != "" && row.WorkspaceID == workspace && row.PaneID != "" &&
@@ -242,8 +222,10 @@ func UniqueLeaderSupervisor(rows map[string]*Todo, machine, session string) (str
 	return candidate, candidate != ""
 }
 
-// DirectionTreeRows returns the tree's open/failed closure or every row when the index is unavailable.
-func DirectionTreeRows(rows map[string]*Todo, children map[string]map[string]struct{}, byWork, closedBy map[string]map[string]struct{}, snap fleetinventory.TodoIndexSnapshot, useIndex bool, canonical func(string) string) []Todo {
+// DirectionTreeRows returns the tree's open/failed closure or every row when the index is unavailable. aliases is the
+// canonical id of each leader's machine. When a row names a machine it lacks, only those machines are returned: the
+// caller resolves them outside the lock and asks again.
+func DirectionTreeRows(rows map[string]*Todo, children map[string]map[string]struct{}, byWork, closedBy map[string]map[string]struct{}, snap fleetinventory.TodoIndexSnapshot, useIndex bool, aliases map[string]string) (found []Todo, unresolved []string) {
 	selected := map[string]bool(nil)
 	if useIndex {
 		selected = fleetinventory.ExpandDirectionTreeIDs(snap.OpenOrFailedIDs(), func(id string, add func(string)) {
@@ -259,8 +241,12 @@ func DirectionTreeRows(rows map[string]*Todo, children map[string]map[string]str
 			}
 			if row.Supervision != nil {
 				if machine, session, ok := parseLeaderRef(row.Supervision.Supervisor); ok {
-					for _, leaderID := range snap.LeaderTodos(canonical(machine), session) {
-						add(leaderID)
+					if canonical, known := aliases[machine]; !known {
+						unresolved = append(unresolved, machine)
+					} else {
+						for _, leaderID := range snap.LeaderTodos(canonical, session) {
+							add(leaderID)
+						}
 					}
 				}
 			}
@@ -278,37 +264,47 @@ func DirectionTreeRows(rows map[string]*Todo, children map[string]map[string]str
 			}
 		})
 	}
-	out := make([]Todo, 0)
+	if len(unresolved) != 0 {
+		return nil, unresolved
+	}
 	for id, row := range rows {
 		if row == nil || (selected != nil && !selected[id]) {
 			continue
 		}
-		out = append(out, CopyTodo(row))
+		found = append(found, CopyTodo(row))
 	}
-	slices.SortFunc(out, func(a, b Todo) int { return strings.Compare(a.ID, b.ID) })
-	return out
+	slices.SortFunc(found, func(a, b Todo) int { return strings.Compare(a.ID, b.ID) })
+	return found, nil
 }
 
-// ClosedDirectionRows expands closed session ids through leader links and returns their rows.
-func ClosedDirectionRows(rows map[string]*Todo, snap fleetinventory.TodoIndexSnapshot, initial map[string]bool, canonical func(string) string) []Todo {
+// ClosedDirectionRows expands closed session ids through leader links and returns their rows; aliases and unresolved
+// are as for DirectionTreeRows.
+func ClosedDirectionRows(rows map[string]*Todo, snap fleetinventory.TodoIndexSnapshot, initial map[string]bool, aliases map[string]string) (found []Todo, unresolved []string) {
 	expanded := fleetinventory.ExpandDirectionTreeIDs(slices.Collect(maps.Keys(initial)), func(id string, add func(string)) {
 		row := rows[id]
 		if row == nil || row.Supervision == nil {
 			return
 		}
 		if machine, session, ok := parseLeaderRef(row.Supervision.Supervisor); ok {
-			for _, leaderID := range snap.LeaderTodos(canonical(machine), session) {
+			canonical, known := aliases[machine]
+			if !known {
+				unresolved = append(unresolved, machine)
+				return
+			}
+			for _, leaderID := range snap.LeaderTodos(canonical, session) {
 				add(leaderID)
 			}
 		}
 	})
-	out := make([]Todo, 0)
+	if len(unresolved) != 0 {
+		return nil, unresolved
+	}
 	for id := range expanded {
 		if row := rows[id]; row != nil {
-			out = append(out, CopyTodo(row))
+			found = append(found, CopyTodo(row))
 		}
 	}
-	return out
+	return found, nil
 }
 
 func parseLeaderRef(ref string) (machine, session string, ok bool) {

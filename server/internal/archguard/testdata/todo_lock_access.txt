@@ -261,10 +261,9 @@
 (*todoBook).sessionTodoID: mu
 (*todoBook).sessionWork: mu
 (*todoBook).setDispatchIsolation: mu
-(*todoBook).spaceBusy: mu
+(*todoBook).spaceAgents: mu
 (*todoBook).spaceHolder: mu
 (*todoBook).spaceLinks: mu
-(*todoBook).spaceMachines: mu
 (*todoBook).spaceRoots: mu
 (*todoBook).spawnedAgentEligible: mu
 (*todoBook).stoppedHolders: mu

@@ -533,7 +533,6 @@ type taskFollowers map[[2]string]bool
 
 func (b *todoBook) taskFollowers(canonical func(string) string) taskFollowers {
 	b.mu.RLock()
-	defer b.mu.RUnlock()
 	gen := b.gen.Load()
 	var indexedIDs []string
 	if gen != 0 {
@@ -541,7 +540,13 @@ func (b *todoBook) taskFollowers(canonical func(string) string) taskFollowers {
 			return todobook.TodoIndexSnapshot(b.todos)
 		}).OpenOrFailedIDs()
 	}
-	return todobook.FollowerLinks(b.todos, indexedIDs, gen != 0, canonical)
+	links := todobook.FollowerLinks(b.todos, indexedIDs, gen != 0)
+	b.mu.RUnlock() // resolving an alias can read the store
+	out := make(taskFollowers, len(links))
+	for _, link := range links {
+		out[[2]string{canonical(link[0]), link[1]}] = true
+	}
+	return out
 }
 
 const directionParentDepth = 8

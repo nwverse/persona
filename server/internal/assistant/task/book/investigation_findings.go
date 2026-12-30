@@ -3,7 +3,6 @@ package book
 import (
 	"encoding/json"
 	"errors"
-	"maps"
 	"slices"
 	"time"
 
@@ -80,12 +79,6 @@ func (r *InvestigationFindings) Clone() *InvestigationFindings {
 	}
 	copy.Rejections = r.Rejections.Clone()
 	return &copy
-}
-
-func (f RecordedFinding) clone() RecordedFinding {
-	f.OwnerAbandonments = maps.Clone(f.OwnerAbandonments)
-	f.DeletedAbandonments = maps.Clone(f.DeletedAbandonments)
-	return f
 }
 
 func (d FindingDisposition) FollowUpIDs() []string {

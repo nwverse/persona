@@ -131,7 +131,7 @@ func PullCandidates(rows map[string]*Todo, dirID string, leaders []string, polic
 			ready = append(ready, CopyTodo(row))
 			continue
 		}
-		notReady = append(notReady, Todo{ID: row.ID, PlanID: row.PlanID, Agents: copyAgents(row.Agents)})
+		notReady = append(notReady, Todo{ID: row.ID, PlanID: row.PlanID, Agents: CopyAgents(row.Agents)})
 		phase := strings.TrimSpace(string(row.Phase))
 		if !TodoHasActiveAgent(*row) && !row.PlanPending && (phase == "" || row.Phase == assistantwire.TaskPhaseWaiting) {
 			resting++

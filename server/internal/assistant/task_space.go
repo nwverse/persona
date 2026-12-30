@@ -370,13 +370,17 @@ func (s *Service) taskSpaceTried(root string) time.Time {
 
 // taskSpaceMachines are all computers with an Agent under root, including workers on other machines.
 func (s *Service) taskSpaceMachines(root string) map[string]bool {
-	return s.todos.spaceMachines(root, s.canonical)
+	out := map[string]bool{}
+	for _, agent := range s.todos.spaceAgents(root) {
+		out[s.canonical(agent[0])] = true
+	}
+	return out
 }
 
-func (b *todoBook) spaceMachines(root string, canonical func(string) string) map[string]bool {
+func (b *todoBook) spaceAgents(root string) [][2]string {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
-	return todobook.SpaceMachines(b.todos, root, canonical)
+	return todobook.SpaceAgents(b.todos, root)
 }
 
 // taskSpaceBusy requires every Agent under the top-level task, and anything else live in that workspace, to be gone
@@ -389,13 +393,7 @@ func (s *Service) taskSpaceBusy(root, workspace string, lists map[string][]proto
 			stoppedAt[key] = agent.lastStop
 		}
 	}
-	return s.todos.spaceBusy(root, workspace, lists, stoppedAt, s.canonical)
-}
-
-func (b *todoBook) spaceBusy(root, workspace string, lists map[string][]proto.Session, stoppedAt map[[2]string]time.Time, canonical func(string) string) bool {
-	b.mu.RLock()
-	defer b.mu.RUnlock()
-	return todobook.SpaceBusy(b.todos, root, workspace, lists, stoppedAt, canonical)
+	return todobook.SpaceBusy(s.todos.spaceAgents(root), workspace, lists, stoppedAt, s.canonical)
 }
 
 // closeDoneTaskSpaces runs in the same pass that retires done tasks' Agents, so accepted and cancelled tasks share

@@ -117,8 +117,18 @@ func (s *Service) sessionPool(machine, session string) string {
 
 func (b *todoBook) sessionTodoID(machine, session string, canonical func(string) string) string {
 	b.mu.RLock()
-	defer b.mu.RUnlock()
-	return todobook.SessionTodoID(b.activeBySession, machine, session, canonical)
+	id, elsewhere := todobook.SessionTodoID(b.activeBySession, machine, session)
+	b.mu.RUnlock() // resolving an alias can read the store
+	if id != "" || len(elsewhere) == 0 {
+		return id
+	}
+	canon := canonical(machine)
+	for other, id := range elsewhere {
+		if canonical(other) == canon {
+			return id
+		}
+	}
+	return ""
 }
 
 // refreshPoolOwners rebuilds the to-do ownership a restart lost from each open to-do's plan task, and forgets

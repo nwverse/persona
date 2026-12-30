@@ -369,8 +369,9 @@ func suppressCancelledTaskCard(ctx context.Context, s *Service, ix proto.Interac
 
 func (b *todoBook) cardCancellation(machine, dispatch, interactionSession string, canonical func(string) string) (bool, string, time.Time) {
 	b.mu.RLock()
-	defer b.mu.RUnlock()
-	return todobook.CardCancellation(b.todos, machine, dispatch, interactionSession, canonical)
+	todos := todobook.SessionTodos(b.todos, dispatch, interactionSession)
+	b.mu.RUnlock() // resolving an alias can read the store
+	return todobook.CardCancellation(todos, machine, dispatch, interactionSession, canonical)
 }
 
 func (s *Service) showPrivateCard(ix proto.Interaction) bool {

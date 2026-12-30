@@ -102,19 +102,19 @@ func ReuseCandidates(rows map[string]*Todo, self, cwd string) []ReuseCandidate {
 	return out
 }
 
-// SessionTodoID finds the active binding, including an alias machine key.
-func SessionTodoID(active map[[2]string]string, machine, session string, canonical func(string) string) string {
-	key := [2]string{machine, session}
-	if id := active[key]; id != "" {
-		return id
+// SessionTodoID returns the to-do bound to exactly machine/session. Without one, elsewhere is the to-do bound to that
+// session under each other machine id, one of which may be an alias of machine.
+func SessionTodoID(active map[[2]string]string, machine, session string) (id string, elsewhere map[string]string) {
+	if id := active[[2]string{machine, session}]; id != "" {
+		return id, nil
 	}
-	canon := canonical(machine)
-	for candidate, id := range active {
-		if candidate[1] == session && canonical(candidate[0]) == canon {
-			return id
+	elsewhere = map[string]string{}
+	for key, id := range active {
+		if key[1] == session {
+			elsewhere[key[0]] = id
 		}
 	}
-	return ""
+	return "", elsewhere
 }
 
 // RequestGateIndex answers whether a deleted root still owns a request gate.

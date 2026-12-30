@@ -88,12 +88,25 @@ func UnattendedHandedOut(rows map[string]*Todo) []Todo {
 	return out
 }
 
-// CardCancellation reads the to-dos a card's session works for: whether one is open, otherwise the latest closed one
-// when it was cancelled ("" when it was finished).
-func CardCancellation(rows map[string]*Todo, machine, dispatch, interactionSession string, canonical func(string) string) (hasOpen bool, cancelledID string, cancelledAt time.Time) {
-	var latestClosed time.Time
+// SessionTodos copies the to-dos one of sessions works on, whatever machine id the link has.
+func SessionTodos(rows map[string]*Todo, sessions ...string) []Todo {
+	var out []Todo
 	for _, row := range rows {
-		if row == nil || !slices.ContainsFunc(row.Agents, func(agent TodoAgent) bool {
+		if row != nil && slices.ContainsFunc(row.Agents, func(agent TodoAgent) bool {
+			return agent.Active() && slices.Contains(sessions, agent.SessionID)
+		}) {
+			out = append(out, CopyTodo(row))
+		}
+	}
+	return out
+}
+
+// CardCancellation reads the to-dos (SessionTodos) a card's session works for: whether one is open, otherwise the latest closed one
+// when it was cancelled ("" when it was finished).
+func CardCancellation(todos []Todo, machine, dispatch, interactionSession string, canonical func(string) string) (hasOpen bool, cancelledID string, cancelledAt time.Time) {
+	var latestClosed time.Time
+	for _, row := range todos {
+		if !slices.ContainsFunc(row.Agents, func(agent TodoAgent) bool {
 			return agent.Active() &&
 				canonical(agent.MachineID) == machine &&
 				(agent.SessionID == dispatch || agent.SessionID == interactionSession)

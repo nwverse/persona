@@ -884,16 +884,34 @@ func (s *Service) directionTreeTodos() []listedTodo {
 }
 
 func (b *todoBook) directionTreeRows(canonical func(string) string) []Todo {
-	b.mu.RLock()
-	defer b.mu.RUnlock()
-	gen := b.gen.Load()
-	var snap fleetinventory.TodoIndexSnapshot
-	if gen != 0 {
-		snap = b.indexCache.SnapshotLocked(gen, func() fleetinventory.TodoIndexSnapshot {
-			return todobook.TodoIndexSnapshot(b.todos)
-		})
+	return resolvingAliases(canonical, func(aliases map[string]string) ([]Todo, []string) {
+		b.mu.RLock()
+		defer b.mu.RUnlock()
+		gen := b.gen.Load()
+		var snap fleetinventory.TodoIndexSnapshot
+		if gen != 0 {
+			snap = b.indexCache.SnapshotLocked(gen, func() fleetinventory.TodoIndexSnapshot {
+				return todobook.TodoIndexSnapshot(b.todos)
+			})
+		}
+		return todobook.DirectionTreeRows(b.todos, b.childrenByTodo, b.byWorkIdentity, b.closedByRelation, snap, gen != 0, aliases)
+	})
+}
+
+// resolvingAliases calls read, which takes the book's lock itself, until it knows the canonical id of every machine it
+// meets. They are resolved between the calls, never under the lock: that can read the store. What it returns was read
+// in one lock section.
+func resolvingAliases(canonical func(string) string, read func(aliases map[string]string) ([]Todo, []string)) []Todo {
+	aliases := map[string]string{}
+	for {
+		rows, unresolved := read(aliases)
+		if len(unresolved) == 0 {
+			return rows
+		}
+		for _, machine := range unresolved {
+			aliases[machine] = canonical(machine)
+		}
 	}
-	return todobook.DirectionTreeRows(b.todos, b.childrenByTodo, b.byWorkIdentity, b.closedByRelation, snap, gen != 0, canonical)
 }
 
 // treeTodos are every to-do as the tree reads them, by id.
@@ -904,7 +922,8 @@ func (s *Service) treeTodos() []listedTodo {
 func (b *todoBook) treeRows() []Todo {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
-	return todobook.DirectionTreeRows(b.todos, b.childrenByTodo, b.byWorkIdentity, b.closedByRelation, fleetinventory.TodoIndexSnapshot{}, false, nil)
+	rows, _ := todobook.DirectionTreeRows(b.todos, b.childrenByTodo, b.byWorkIdentity, b.closedByRelation, fleetinventory.TodoIndexSnapshot{}, false, nil)
+	return rows
 }
 
 func formatTreeTodos(rows []Todo) []listedTodo {
@@ -1506,7 +1525,9 @@ func (tb *treeBuild) sessionKids(machine, id, agent string, seen map[[2]string]b
 }
 
 func (b *todoBook) closedDirectionRows(snap fleetinventory.TodoIndexSnapshot, initial map[string]bool, canonical func(string) string) []Todo {
-	b.mu.RLock()
-	defer b.mu.RUnlock()
-	return todobook.ClosedDirectionRows(b.todos, snap, initial, canonical)
+	return resolvingAliases(canonical, func(aliases map[string]string) ([]Todo, []string) {
+		b.mu.RLock()
+		defer b.mu.RUnlock()
+		return todobook.ClosedDirectionRows(b.todos, snap, initial, aliases)
+	})
 }

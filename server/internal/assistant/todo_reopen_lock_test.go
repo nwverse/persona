@@ -181,3 +181,28 @@ func TestMergedTodoReadsSeeOneState(t *testing.T) {
 		}
 	}
 }
+
+// Resolving a machine's alias can read the store, so no query may do it while it holds the to-dos' lock.
+func TestTodoQueriesResolveAliasesOutsideTheLock(t *testing.T) {
+	now, asked := time.Now(), 0
+	b := &todoBook{activeBySession: map[[2]string]string{{"alias", "s1"}: "work"}, todos: map[string]*Todo{
+		"lead": {ID: "lead", Origin: "c", DoneAt: &now, Agents: []TodoAgent{{MachineID: "box", SessionID: "lead-1", Source: sourceLeader}}},
+		"work": {ID: "work", Origin: "c", Supervision: &Supervision{Supervisor: "alias/lead-1"}, Agents: []TodoAgent{{MachineID: "alias", SessionID: "s1"}}}}}
+	b.gen.Store(1)
+	canonical := func(machine string) string {
+		asked++
+		if !b.mu.TryLock() {
+			t.Fatalf("resolved %q under the to-dos' lock", machine)
+		}
+		b.mu.Unlock()
+		return strings.Replace(machine, "alias", "box", 1)
+	}
+	open, _, _ := b.cardCancellation("box", "s1", "", canonical)
+	if !open || b.sessionTodoID("box", "s1", canonical) != "work" || !b.taskFollowers(canonical)[[2]string{"box", "s1"}] {
+		t.Fatal("an agent linked under an alias was missed")
+	}
+	closed := b.closedDirectionRows(todobook.TodoIndexSnapshot(b.todos), map[string]bool{"work": true}, canonical)
+	if tree := b.directionTreeRows(canonical); len(tree) != 2 || len(closed) != 2 || asked != 6 {
+		t.Fatalf("leader named by an alias: tree %d rows, closed %d rows, %d lookups", len(tree), len(closed), asked)
+	}
+}

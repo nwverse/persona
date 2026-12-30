@@ -69,7 +69,7 @@ type todoEvidence struct {
 }
 
 func evidenceOf(t *Todo) *todoEvidence {
-	e := &todoEvidence{conversations: []string{t.Origin}, links: slices.Clone(t.Agents), open: t.DoneAt == nil || t.StartError != ""}
+	e := &todoEvidence{conversations: []string{t.Origin}, links: todobook.CopyAgents(t.Agents), open: t.DoneAt == nil || t.StartError != ""}
 	if t.Supervision != nil {
 		e.conversations = append(e.conversations, t.Supervision.Supervisor)
 	}

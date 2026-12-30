@@ -61,7 +61,7 @@ func TestOpenTodoLikeMatchesTheDueTime(t *testing.T) {
 
 func TestReceivedFindingIsACopyWithTheSameJSON(t *testing.T) {
 	finding := RecordedFinding{InvestigationFinding: InvestigationFinding{ID: "f1"},
-		Disposition: FindingDisposition{ID: "f1", FollowUp: "child"}, DeletedAbandonments: map[string]string{"x": "y"}}
+		Disposition: FindingDisposition{ID: "f1", FollowUps: []string{"child"}}, DeletedAbandonments: map[string]string{"x": "y"}}
 	rows := map[string]*Todo{"parent": {ID: "parent", Supervision: &Supervision{Investigation: &InvestigationFindings{Items: []RecordedFinding{finding}}}}}
 	got := ReceivedFindings(rows, nil, "child")
 	if len(got) != 1 || got[0].ParentID() != "parent" {
@@ -76,7 +76,9 @@ func TestReceivedFindingIsACopyWithTheSameJSON(t *testing.T) {
 		t.Fatalf("JSON changed (%v):\n%s\n%s", err, raw, want)
 	}
 	got[0].Finding().DeletedAbandonments["x"] = "changed"
-	if finding.DeletedAbandonments["x"] != "y" {
-		t.Fatal("a caller's change reached the book's row")
+	got[0].Finding().Disposition.FollowUps[0] = "elsewhere"
+	kept := rows["parent"].Supervision.Investigation.Items[0]
+	if kept.DeletedAbandonments["x"] != "y" || kept.Disposition.FollowUps[0] != "child" || len(ReceivedFindings(rows, nil, "child")) != 1 {
+		t.Fatalf("a caller's change reached the book's row: %+v", kept)
 	}
 }
