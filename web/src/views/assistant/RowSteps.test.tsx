@@ -642,4 +642,143 @@ describe("In progress tray: one list whose rows open onto their steps (#24551)",
     expect(host.querySelector("[data-overview-step=unstarted-child]")?.textContent).toContain(t("lib-state-labels.not_started"));
     expect(host.querySelector("[data-overview-step=inactive-child]")?.textContent).toContain(t("todos.section_shelved"));
   });
+
+  it("prefers hub view.steps and child_summary over a truncated childSteps list (#32030)", async () => {
+    const at = new Date().toISOString();
+    const makeTruncatedChildren = (parentId: string) => [
+      ...Array.from({ length: 19 }, (_, i) =>
+        makeTodo({
+          id: `${parentId}-done-${i}`,
+          title: `Done subtask ${i}`,
+          part_of: parentId,
+          done_at: at,
+          created_at: at,
+          updated_at: at,
+        })
+      ),
+      makeTodo({
+        id: `${parentId}-open-1`,
+        title: "Open subtask 1",
+        part_of: parentId,
+        created_at: at,
+        updated_at: at,
+        agents: [{ machine_id: "m1", session_id: `${parentId}-s1`, linked_at: at }],
+      }),
+      makeTodo({
+        id: `${parentId}-open-2`,
+        title: "Open subtask 2",
+        part_of: parentId,
+        created_at: at,
+        updated_at: at,
+      }),
+    ];
+
+    const viewStepsParent = makeTodo({
+      id: "parent-view-steps",
+      title: "Large rollout (view.steps)",
+      created_at: at,
+      updated_at: at,
+      view: { phase: "working", section: "working", reason: "agent_running", rank: 0, steps: { done: 67, total: 69 } },
+      supervision: { supervisor: "main", progress: { kind: "progress", step: 2, steps: 4, text: "Checking batch" } },
+    });
+    const summaryParent = makeTodo({
+      id: "parent-child-summary",
+      title: "Large rollout (child_summary)",
+      created_at: at,
+      updated_at: at,
+      child_summary: { done: 67, total: 69, open: 2, working: 1, needs_you: 0 },
+    });
+    const legacyParent = makeTodo({
+      id: "parent-legacy",
+      title: "Legacy hub rollout",
+      created_at: at,
+      updated_at: at,
+    });
+    const soloParent = makeTodo({
+      id: "solo-own-meter",
+      title: "Solo task with report",
+      created_at: at,
+      updated_at: at,
+      agents: [{ machine_id: "m1", session_id: "solo-s1", linked_at: at }],
+      supervision: { supervisor: "main", progress: { kind: "progress", step: 2, steps: 5, text: "Running checks" } },
+    });
+
+    const viewChildren = makeTruncatedChildren(viewStepsParent.id);
+    const summaryChildren = makeTruncatedChildren(summaryParent.id);
+    const legacyChildren = [
+      makeTodo({ id: "legacy-done-1", title: "Legacy done 1", part_of: legacyParent.id, done_at: at, created_at: at, updated_at: at }),
+      makeTodo({ id: "legacy-done-2", title: "Legacy done 2", part_of: legacyParent.id, done_at: at, created_at: at, updated_at: at }),
+      makeTodo({
+        id: "legacy-work-1",
+        title: "Legacy working 1",
+        part_of: legacyParent.id,
+        created_at: at,
+        updated_at: at,
+        agents: [{ machine_id: "m1", session_id: "legacy-s1", linked_at: at }],
+      }),
+    ];
+
+    const todos = [
+      viewStepsParent, ...viewChildren,
+      summaryParent, ...summaryChildren,
+      legacyParent, ...legacyChildren,
+      soloParent,
+    ];
+    await serveTodos(todos);
+    upsertSession(makeSession({ machine_id: "m1", session_id: `${viewStepsParent.id}-s1`, updated_at: at }));
+    upsertSession(makeSession({ machine_id: "m1", session_id: `${summaryParent.id}-s1`, updated_at: at }));
+    upsertSession(makeSession({ machine_id: "m1", session_id: "legacy-s1", updated_at: at }));
+    upsertSession(makeSession({ machine_id: "m1", session_id: "solo-s1", updated_at: at }));
+
+    await renderRunningTray(assistantEntries({
+      conversation: "main",
+      main: "main",
+      todos,
+      sessions: [
+        makeSession({ machine_id: "m1", session_id: `${viewStepsParent.id}-s1`, updated_at: at }),
+        makeSession({ machine_id: "m1", session_id: `${summaryParent.id}-s1`, updated_at: at }),
+        makeSession({ machine_id: "m1", session_id: "legacy-s1", updated_at: at }),
+        makeSession({ machine_id: "m1", session_id: "solo-s1", updated_at: at }),
+      ],
+      interactions: [],
+      plans: {},
+      feed: [],
+    }));
+
+    const fullLabel = t("assistant-tasks.progress_subtasks", { value: 67, total: 69 });
+    const truncatedLabel = t("assistant-tasks.progress_subtasks", { value: 19, total: 21 });
+
+    // view.steps wins over truncated childSteps (and keeps own report text alongside)
+    const viewRow = row(viewStepsParent.id)!;
+    const viewMeter = viewRow.querySelector("[role=progressbar]");
+    expect(viewMeter?.getAttribute("aria-valuenow")).toBe("67");
+    expect(viewMeter?.getAttribute("aria-valuemax")).toBe("69");
+    expect(viewMeter?.getAttribute("aria-valuetext")).toBe(fullLabel);
+    expect(times(viewRow.textContent, fullLabel)).toBe(1);
+    expect(viewRow.textContent).not.toContain(truncatedLabel);
+    expect(viewRow.textContent).toContain(t("assistant-tasks.report_step_of", { step: 2, steps: 4, text: "Checking batch" }));
+
+    // child_summary wins over truncated childSteps when view.steps is absent
+    const summaryRow = row(summaryParent.id)!;
+    const summaryMeter = summaryRow.querySelector("[role=progressbar]");
+    expect(summaryMeter?.getAttribute("aria-valuenow")).toBe("67");
+    expect(summaryMeter?.getAttribute("aria-valuemax")).toBe("69");
+    expect(summaryMeter?.getAttribute("aria-valuetext")).toBe(fullLabel);
+    expect(times(summaryRow.textContent, fullLabel)).toBe(1);
+    expect(summaryRow.textContent).not.toContain(truncatedLabel);
+
+    // falls back to local childSteps when hub sends neither view.steps nor child_summary
+    const legacyRow = row(legacyParent.id)!;
+    const legacyMeter = legacyRow.querySelector("[role=progressbar]");
+    expect(legacyMeter?.getAttribute("aria-valuenow")).toBe("2");
+    expect(legacyMeter?.getAttribute("aria-valuemax")).toBe("3");
+    expect(legacyMeter?.getAttribute("aria-valuetext")).toBe(t("assistant-tasks.progress_subtasks", { value: 2, total: 3 }));
+
+    // non-subtask ownMeter stays intact
+    const soloRow = row(soloParent.id)!;
+    const soloMeter = soloRow.querySelector("[role=progressbar]");
+    expect(soloMeter?.getAttribute("aria-valuenow")).toBe("2");
+    expect(soloMeter?.getAttribute("aria-valuemax")).toBe("5");
+    expect(soloMeter?.getAttribute("aria-valuetext")).toBe(t("assistant-tasks.progress_steps", { value: 2, total: 5 }));
+  });
 });
