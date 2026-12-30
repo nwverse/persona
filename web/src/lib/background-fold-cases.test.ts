@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import type { TimelineEntryMeta } from "./assistant-timeline-wire";
-import { mergeRoundLocks } from "./background-fold";
+import { mergeRoundClasses, mergeRoundLocks, roundClass } from "./background-fold";
 import { projectChatLines, type ChatLine } from "./turns";
 import type { Item } from "./types";
 
@@ -187,5 +187,85 @@ describe("adopted timeline foldClasses filtering (#45548)", () => {
       { id: "a2#0", seq: 2, ts: "2026-12-21T08:02:00Z", role: "assistant", kind: "text", text: "All green." },
     ];
     expect(hidden(projectChatLines(ownerRound, { ...DEFAULT, foldClasses: allInside }).lines)).toEqual([]);
+  });
+
+  it("merges authoritative movable roundClasses, preserves identity when unchanged, and drops stale/locked verdicts", () => {
+    const meta = (class_id: TimelineEntryMeta["class_id"], eligibility: TimelineEntryMeta["eligibility"] = "movable", through_seq = 3): TimelineEntryMeta => ({
+      id: "transcript:round:u1#0", class_id, eligibility,
+      ...(eligibility === "locked_outside" ? { lock_reason: "failure_or_alert" } : {}),
+      anchor: { source_kind: "transcript", seq: 1, through_seq },
+    } as TimelineEntryMeta);
+    const first = mergeRoundClasses(new Map(), [meta("settled_approval")]);
+    expect(roundClass(quietPatrol, first)).toBe("settled_approval");
+    expect(mergeRoundClasses(first, [meta("settled_approval")])).toBe(first);
+    expect(mergeRoundClasses(first, undefined)).toBe(first);
+    const grew: Item[] = [...quietPatrol, { id: "x4#0", seq: 4, ts: "2026-12-21T08:04:00Z", role: "assistant", kind: "text", text: "more", narration: true }];
+    expect(roundClass(grew, first)).toBeUndefined();
+    expect(roundClass(quietPatrol, mergeRoundClasses(first, [meta("settled_approval", "locked_outside")]))).toBeUndefined();
+    expect(roundClass(quietPatrol, mergeRoundClasses(first, [meta("protected")]))).toBeUndefined();
+    expect(roundClass(quietPatrol, mergeRoundClasses(first, [meta("unknown")]))).toBeUndefined();
+  });
+
+  it.each([
+    {
+      name: "patrol task_review accepted",
+      originClass: "patrol_followup",
+      items: [
+        { id: "tr1#0", seq: 1, ts: "2026-12-21T08:01:00Z", role: "user", kind: "text", text: "Nightly check", source: { kind: "patrol", title: "Nightly sync" }, injected: { kind: "followup", state: "daily", title: "Nightly sync", line: "Nightly sync" } },
+        { id: "tr2#0", seq: 2, ts: "2026-12-21T08:02:00Z", role: "assistant", kind: "tool_use", tool_use_id: "tr-call", tool_name: "mcp__persona__task_review", tool_input: { verdict: "accepted", note: "Verified." } },
+        { id: "tr3#0", seq: 3, ts: "2026-12-21T08:03:00Z", role: "user", kind: "tool_result", tool_use_id: "tr-call", text: '{"ok":true}' },
+      ] as Item[],
+    },
+    {
+      name: "supervision task_review rework",
+      originClass: "supervision",
+      items: [
+        { id: "sr1#0", seq: 1, ts: "2026-12-21T08:01:00Z", role: "user", kind: "text", text: "Supervise task", source: { kind: "supervision" }, injected: { kind: "system", state: "supervise", line: "Supervision" } },
+        { id: "sr2#0", seq: 2, ts: "2026-12-21T08:02:00Z", role: "assistant", kind: "tool_use", tool_use_id: "sr-call", tool_name: "mcp__persona__task_review", tool_input: { verdict: "rework" } },
+        { id: "sr3#0", seq: 3, ts: "2026-12-21T08:03:00Z", role: "user", kind: "tool_result", tool_use_id: "sr-call", text: '{"background":true}' },
+      ] as Item[],
+    },
+    {
+      name: "relay ask_escalate internal",
+      originClass: "conversation_relay",
+      items: [
+        { id: "ae1#0", seq: 1, ts: "2026-12-21T08:01:00Z", role: "user", kind: "text", text: "Escalate internally", source: { kind: "conversation", title: "Release desk" } },
+        { id: "ae2#0", seq: 2, ts: "2026-12-21T08:02:00Z", role: "assistant", kind: "tool_use", tool_use_id: "ae-call", tool_name: "mcp__persona__ask_escalate", tool_input: { todo_id: "t1", reason: "needs a rung up" } },
+        { id: "ae3#0", seq: 3, ts: "2026-12-21T08:03:00Z", role: "user", kind: "tool_result", tool_use_id: "ae-call", text: '{"background":true,"message":"1 card went one level up"}' },
+      ] as Item[],
+    },
+  ])("classifies $name as settled_approval across origin class settings with or without hub metadata", ({ originClass, items }) => {
+    const hubMeta = mergeRoundClasses(new Map(), [{
+      id: `transcript:round:${items[0].id}`,
+      class_id: "settled_approval",
+      eligibility: "movable",
+      anchor: { source_kind: "transcript", seq: items[0].seq, through_seq: items[items.length - 1].seq },
+    } as TimelineEntryMeta]);
+
+    for (const roundClasses of [hubMeta, undefined]) {
+      // settled_approval outside, origin class inside -> stays outside on the timeline.
+      const keptOut = projectChatLines(items, { ...DEFAULT, roundClasses, foldClasses: new Set([originClass]) });
+      expect(hidden(keptOut.lines)).toEqual([]);
+
+      // settled_approval inside, origin class outside -> folds as settled_approval.
+      const folded = projectChatLines(items, { ...DEFAULT, roundClasses, foldClasses: new Set(["settled_approval"]) });
+      expect(folded.lines).toHaveLength(1);
+      expect(folded.lines[0]).toMatchObject({ kind: "supervision", foldCategory: "settled_approval" });
+    }
+  });
+
+  it("prefers hub authoritative roundClasses over local source heuristics when present", () => {
+    const hubClasses = mergeRoundClasses(new Map(), [{
+      id: `transcript:round:${quietPatrol[0].id}`,
+      class_id: "settled_approval",
+      eligibility: "movable",
+      anchor: { source_kind: "transcript", seq: quietPatrol[0].seq, through_seq: quietPatrol[quietPatrol.length - 1].seq },
+    } as TimelineEntryMeta]);
+    // Local heuristic sees patrol_followup, but hub says settled_approval: patrol_followup=inside must not fold it.
+    expect(hidden(projectChatLines(quietPatrol, { ...DEFAULT, roundClasses: hubClasses, foldClasses: new Set(["patrol_followup"]) }).lines)).toEqual([]);
+    // settled_approval=inside folds it under hub's authoritative class.
+    const folded = projectChatLines(quietPatrol, { ...DEFAULT, roundClasses: hubClasses, foldClasses: new Set(["settled_approval"]) });
+    expect(folded.lines).toHaveLength(1);
+    expect(folded.lines[0]).toMatchObject({ kind: "supervision", foldCategory: "settled_approval" });
   });
 });

@@ -33,6 +33,48 @@ export const BACKGROUND_FOLD_CLASS: Readonly<Record<BackgroundFoldCategory, Time
   notice: "task_done_notice",
 };
 
+/** Maps a movable timeline entry class back to its client background-fold summary category. */
+export const CLASS_BACKGROUND_FOLD: Partial<Readonly<Record<TimelineEntryClass, BackgroundFoldCategory>>> = {
+  supervision: "supervision",
+  conversation_relay: "conversation",
+  patrol_followup: "patrol",
+  scheduled_task: "scheduled_task",
+  settled_dispatch: "internal_review",
+  settled_approval: "settled_approval",
+  extension_info: "extension",
+  task_done_notice: "notice",
+};
+
+const APPROVAL_TOOL_NAMES = new Set([
+  "approval", "approve", "decision", "ask_decision", "ui_confirm", "request_plan", "plan_start",
+]);
+
+function isApprovalToolName(name?: string): boolean {
+  if (!name) return false;
+  const canonical = name.trim().toLowerCase();
+  return APPROVAL_TOOL_NAMES.has(canonical) || canonical.includes("approval") || canonical.includes("decision");
+}
+
+/** Resolves the configurable timeline class for a foldable background round, matching the server's
+ *  `settledApprovalCategory` rule (`fold_background.go`) when hub `timeline_entries` metadata is absent. */
+export function backgroundRoundTimelineClass(
+  round: Pick<BackgroundRound, "items" | "results">,
+  category: BackgroundFoldCategory,
+): TimelineEntryClass {
+  if (category === "settled_approval") return "settled_approval";
+  let sawApproval = false;
+  for (const it of round.items) {
+    if (it.kind !== "tool_use" || !it.tool_use_id) continue;
+    if (!pairedResult(it, round.results)) return BACKGROUND_FOLD_CLASS[category];
+    const { bareName } = readPersonaToolCall(it);
+    const name = bareName || it.tool_name;
+    if (name === "task_review" || name === "ask_user" || name === "ask_escalate" || isApprovalToolName(name)) {
+      sawApproval = true;
+    }
+  }
+  return sawApproval ? "settled_approval" : BACKGROUND_FOLD_CLASS[category];
+}
+
 /** Live pending approval/decision/plan identifiers for keeping active cards fail-visible while letting settled rounds fold. */
 export interface ActivePendingSignals {
   activeToolUseIds?: ReadonlySet<string>;

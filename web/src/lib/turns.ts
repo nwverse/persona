@@ -8,14 +8,15 @@ import { splitInlineTrailer } from "./inline-mentions";
 import { t } from "../i18n";
 import { errorSignature, CONTEXT_STALLED_CODE, CONTEXT_TOO_LONG_CODE, IMAGE_LIMIT_CODE, MEDIA_BUDGET_CODE, isRetryText, parseAPIError, parseRetryAPIError, type APIErrorInfo } from "./api-errors";
 import { compactionNotice, foldCompactions, isCompaction, isCompactionCommand, isStandaloneCompaction } from "./compaction";
-import { roundLocked, type RoundLocks } from "./background-fold";
+import { roundClass, roundLocked, type RoundClasses, type RoundLocks } from "./background-fold";
 import { engineSwitchOf, type EngineSwitch } from "./engine-switch";
 import { IMAGE_EXTS, isImagePath } from "./files";
 import { injectedOf } from "./injected";
 import { markModelChanges, markReplyModels, type ModelChange, type ReplyModel } from "./model-change";
 import {
-  BACKGROUND_FOLD_CLASS,
   backgroundFoldCategory,
+  backgroundRoundTimelineClass,
+  CLASS_BACKGROUND_FOLD,
   backgroundNewsNotice,
   canHideBackgroundReplay,
   continuesOwnerTurn,
@@ -1665,6 +1666,9 @@ export interface ChatLinesOptions {
   /** Rounds the hub locked outside every background group (`timeline_entries`). An older hub and several reads have none,
    *  so a failure never depends on them (roundFailed). */
   roundLocks?: RoundLocks;
+  /** Authoritative movable timeline classes from the hub (`timeline_entries`). Used before local class heuristics
+   *  when `foldClasses` is supplied. */
+  roundClasses?: RoundClasses;
   /** Adopted unified-timeline classes set to position="inside". When supplied, client-side round folding is limited
    *  strictly to these classes (an empty set keeps every round on the timeline) and never falls back to legacy
    *  supervision hiding for unselected classes. Undefined keeps the legacy background-fold rules. */
@@ -1947,13 +1951,22 @@ export function projectChatLines(items: Item[], input: ChatLinesOptions) {
         { items: round.ordered, source: round.source, results: roundResults, ambiguous: roundAmbiguous, active: opts.activePending },
         leaderFold ? { leaderFocused: true } : detachMain ? { strictDetach: true } : undefined,
       );
-      if (fold && (!opts.foldClasses || opts.foldClasses.has(BACKGROUND_FOLD_CLASS[fold]))) {
-        out.push({
-          kind: "supervision", id: round.lines[0].id, lines: round.lines, live: round.live, source: round.source,
-          foldCategory: fold, activity: true, ...(detachMain ? { detached: true as const } : {}), start: round.ordered.find((i) => i.ts)?.ts, until,
-        });
-        round = undefined;
-        return;
+      if (fold) {
+        const effectiveClass = opts.foldClasses
+          ? (roundClass(round.ordered, opts.roundClasses) ?? backgroundRoundTimelineClass(
+            { items: round.ordered, results: roundResults },
+            fold,
+          ))
+          : undefined;
+        if (!opts.foldClasses || (effectiveClass !== undefined && opts.foldClasses.has(effectiveClass))) {
+          const foldCategory = effectiveClass ? (CLASS_BACKGROUND_FOLD[effectiveClass] ?? fold) : fold;
+          out.push({
+            kind: "supervision", id: round.lines[0].id, lines: round.lines, live: round.live, source: round.source,
+            foldCategory, activity: true, ...(detachMain ? { detached: true as const } : {}), start: round.ordered.find((i) => i.ts)?.ts, until,
+          });
+          round = undefined;
+          return;
+        }
       }
     }
     if (detachMain) disposition = "user";

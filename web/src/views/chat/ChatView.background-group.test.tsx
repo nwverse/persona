@@ -67,7 +67,7 @@ const failedLater = failedRound.map((it): Item => ({
 /** One transcript read as the hub answers it (durablehistory FinalizePage): only a page asked for with `timeline_meta`
  *  has verdicts, only one asked for with folding has marks, a catch-up (`after_seq`) has neither, and neither covers the
  *  last round of an older page (`before_seq`), which may go on after it. */
-function readItems(transcript: readonly Item[], query: URLSearchParams) {
+function readItems(transcript: readonly Item[], query: URLSearchParams, extraRoundMeta: readonly unknown[] = []) {
   const common = { history: "h1", to_seq: transcript.at(-1)!.seq };
   if (query.has("after_seq")) return { ...common, items: transcript.filter((it) => it.seq > Number(query.get("after_seq"))) };
   const before = Number(query.get("before_seq") ?? Infinity);
@@ -81,13 +81,21 @@ function readItems(transcript: readonly Item[], query: URLSearchParams) {
     return { open, last: it };
   }).filter(({ open }) => before === Infinity || open.seq !== tail);
   const marked = query.has("fold_background") || query.has("fold_classes") ? failures.map(({ last }) => last.id) : [];
+  const pageSeqs = new Set(page.map((it) => it.seq));
+  const roundMeta = extraRoundMeta.filter((entry) => {
+    const anchor = (entry as { anchor?: { seq?: number } }).anchor;
+    return anchor?.seq !== undefined && pageSeqs.has(anchor.seq);
+  });
   return {
     ...common, has_more: page[0]?.seq !== transcript[0].seq,
     items: page.map((it) => marked.includes(it.id) ? { ...it, supervision_user: true } : it),
-    ...(query.get("timeline_meta") === "1" ? { timeline_entries: failures.map(({ open, last }) => ({
-      id: `transcript:round:${open.id}`, class_id: "patrol_followup", eligibility: "locked_outside", lock_reason: "failure_or_alert",
-      anchor: { source_kind: "transcript", seq: open.seq, through_seq: last.seq, at: open.ts, source_rank: 10 },
-    })) } : {}),
+    ...(query.get("timeline_meta") === "1" ? { timeline_entries: [
+      ...failures.map(({ open, last }) => ({
+        id: `transcript:round:${open.id}`, class_id: "patrol_followup", eligibility: "locked_outside", lock_reason: "failure_or_alert",
+        anchor: { source_kind: "transcript", seq: open.seq, through_seq: last.seq, at: open.ts, source_rank: 10 },
+      })),
+      ...roundMeta,
+    ] } : {}),
   };
 }
 const today = (extra: Record<string, unknown> = {}) => ({ date: "2026-12-21", done: [{ id: "t1", title: "Weekly backup" }], ...extra });
@@ -137,8 +145,18 @@ const pendingQuestion: Item[] = [
   { id: "pq1#0", seq: 40, ts: "2026-12-21T08:54:00Z", role: "user", kind: "text", text: "Check pending decision.", source: { kind: "supervision" }, injected: { kind: "system", state: "supervise", line: "Supervision" } },
   { id: "pq2#0", seq: 41, ts: "2026-12-21T08:54:10Z", role: "assistant", kind: "tool_use", tool_use_id: "pq-call-2", tool_name: "mcp__persona__ask_user", tool_input: { questions: [{ question: "Keep the old route?" }] } },
 ];
+const patrolTaskReview: Item[] = [
+  { id: "ptr1#0", seq: 42, ts: "2026-12-21T08:55:00Z", role: "user", kind: "text", text: "Review nightly patrol output.", source: { kind: "patrol", title: "Nightly review" }, injected: { kind: "followup", state: "daily", title: "Nightly review", line: "Nightly review" } },
+  { id: "ptr2#0", seq: 43, ts: "2026-12-21T08:55:10Z", role: "assistant", kind: "tool_use", tool_use_id: "ptr-call-2", tool_name: "mcp__persona__task_review", tool_input: { verdict: "accepted", note: "Looks good." } },
+  { id: "ptr3#0", seq: 44, ts: "2026-12-21T08:55:15Z", role: "user", kind: "tool_result", tool_use_id: "ptr-call-2", text: '{"ok":true}' },
+];
+const relayAskEscalate: Item[] = [
+  { id: "rae1#0", seq: 45, ts: "2026-12-21T08:56:00Z", role: "user", kind: "text", text: "Escalate task internally.", source: { kind: "conversation", title: "Release desk" } },
+  { id: "rae2#0", seq: 46, ts: "2026-12-21T08:56:10Z", role: "assistant", kind: "tool_use", tool_use_id: "rae-call-2", tool_name: "mcp__persona__ask_escalate", tool_input: { todo_id: "t1", reason: "needs a rung up" } },
+  { id: "rae3#0", seq: 47, ts: "2026-12-21T08:56:15Z", role: "user", kind: "tool_result", tool_use_id: "rae-call-2", text: '{"background":true,"message":"1 card went one level up"}' },
+];
 
-let host: HTMLDivElement, root: Root, answer: { feed: FeedItem[]; feedMeta: unknown[]; items: Item[]; watermark?: string }, reads: URLSearchParams[];
+let host: HTMLDivElement, root: Root, answer: { feed: FeedItem[]; feedMeta: unknown[]; items: Item[]; itemMeta: unknown[]; watermark?: string }, reads: URLSearchParams[];
 let feedRequests: string[];
 
 beforeEach(() => {
@@ -147,7 +165,7 @@ beforeEach(() => {
   forgetExpanded();
   reset();
   placements.value = undefined;
-  answer = { feed: [], feedMeta: [], items: [...failedRound, ...answered], watermark: "2026-12-21T09:00:00Z" };
+  answer = { feed: [], feedMeta: [], items: [...failedRound, ...answered], itemMeta: [], watermark: "2026-12-21T09:00:00Z" };
   reads = [];
   feedRequests = [];
   setRoster(roster);
@@ -176,7 +194,7 @@ beforeEach(() => {
     }
     if (url.pathname.endsWith(`/${MAIN}/items`) && !url.searchParams.has("user_inputs")) {
       reads.push(url.searchParams);
-      return Response.json(readItems(answer.items, url.searchParams));
+      return Response.json(readItems(answer.items, url.searchParams, answer.itemMeta));
     }
     return Response.json({});
   }));
@@ -438,12 +456,120 @@ describe("per-class timeline outside placement (#45548)", () => {
 
   it("keeps failures, pending decisions, and owner content outside the background group even when their class is inside", async () => {
     placements.value = everyClassInside;
+    Object.assign(getState(), {
+      interactions: [{
+        id: "ix-pending-1",
+        machine_id: MID,
+        session_id: MAIN,
+        tool_use_id: "pq-call-2",
+        kind: "question",
+        questions: [{
+          question: "Keep the old route?",
+          header: "Route",
+          options: [
+            { label: "Keep", description: "Keep old route" },
+            { label: "Switch", description: "Switch route" },
+          ],
+        }],
+        created_at: "2026-12-21T08:54:10Z",
+      }],
+    });
     answer.items = [...owner(10, 10, "First"), ...failedLater, ...pendingQuestion];
     await open();
 
     expect(groups()).toHaveLength(0);
     expect(host.textContent).toContain(FAILURE);
     expect(host.textContent).toContain("Answer to First");
+    expect(host.textContent).toContain("Keep the old route?");
+    const cardEl = host.querySelector("[data-card]");
+    expect(cardEl).not.toBeNull();
+    expect(cardEl!.textContent).toContain("Keep the old route?");
+    expect(cardEl!.closest("[data-background-fold-group]")).toBeNull();
+  });
+
+  it("treats settled task_review and ask_escalate rounds as settled_approval across origin class layouts", async () => {
+    const roundMeta = [
+      {
+        id: `transcript:round:${patrolTaskReview[0].id}`,
+        class_id: "settled_approval",
+        eligibility: "movable",
+        anchor: { source_kind: "transcript", seq: patrolTaskReview[0].seq, through_seq: patrolTaskReview[2].seq, at: patrolTaskReview[0].ts, source_rank: 10 },
+      },
+      {
+        id: `transcript:round:${relayAskEscalate[0].id}`,
+        class_id: "settled_approval",
+        eligibility: "movable",
+        anchor: { source_kind: "transcript", seq: relayAskEscalate[0].seq, through_seq: relayAskEscalate[2].seq, at: relayAskEscalate[0].ts, source_rank: 10 },
+      },
+    ];
+    // settled_approval outside while patrol_followup and conversation_relay are inside -> stays outside on the timeline.
+    placements.value = layoutWithOutside("settled_approval");
+    answer.items = [...owner(10, 10, "First"), ...patrolTaskReview, ...relayAskEscalate];
+    answer.itemMeta = roundMeta;
+    await open();
+    expect(groups()).toHaveLength(0);
+    expect(host.querySelector('[data-message-source="patrol"]')).not.toBeNull();
+    expect(host.querySelector('[data-message-source="conversation"]')).not.toBeNull();
+
+    // settled_approval inside while patrol_followup and conversation_relay are outside -> folds into background group.
+    await act(async () => root.unmount());
+    root = createRoot(host);
+    placements.value = layoutWithOutside("patrol_followup", "conversation_relay");
+    await open();
+    expect(groups()).toHaveLength(1);
+    expect(groups()[0]!.getAttribute("data-background-fold-count")).toBe("2");
+  });
+
+  it("keeps user routed messages, interrupted receipts, and settled task cards outside when pushGrading is off and settled_dispatch is outside", async () => {
+    Object.assign(getState(), {
+      pushGrading: false,
+      todos: [{
+        id: "todo-done-1",
+        title: "Finished deploy task",
+        done_at: "2026-12-21T08:52:12Z",
+        created_at: "2026-12-21T08:00:00Z",
+        updated_at: "2026-12-21T08:52:12Z",
+      }],
+    });
+    placements.value = {
+      ...everyClassInside,
+      effective_timeline: [{
+        scope: "global",
+        grouping: "adjacent",
+        entries: TIMELINE_ENTRY_CLASSES.map((class_id) => ({
+          class_id,
+          position: class_id === "scheduled_task" ? "inside" : "outside",
+        })),
+      }],
+    };
+    const userRouted = cardAt("routed-user", "2026-12-21T08:52:05Z", "routed", { text: "Owner routed follow-up" });
+    const interruptedReceipt = cardAt("routed-interrupted", "2026-12-21T08:52:08Z", "routed", {
+      from: "assistant",
+      interrupted: true,
+      text: "Routed work was interrupted",
+    });
+    const settledTaskCard: FeedItem = {
+      ...cardAt("task-done-card", "2026-12-21T08:52:12Z", "task", { title: "Finished deploy task" }),
+      ref: "todo-done-1",
+    };
+    answer.items = [...quietScheduledTask, ...owner(50, 55, "Later")];
+    answer.feed = [userRouted, interruptedReceipt, settledTaskCard];
+    answer.feedMeta = [
+      meta(userRouted, "protected", "owner_content"),
+      meta(interruptedReceipt, "settled_dispatch", "failure_or_alert"),
+      meta(settledTaskCard, "settled_dispatch"),
+    ];
+    await open();
+
+    // Only the scheduled_task round folds; all three feed cards stay visible outside any background group.
+    expect(groups()).toHaveLength(1);
+    expect(groups()[0]!.getAttribute("data-background-fold-count")).toBe("1");
+    expect(host.textContent).toContain("Owner routed follow-up");
+    expect(host.textContent).toContain("Routed work was interrupted");
+    expect(host.textContent).toContain("Finished deploy task");
+    expect(groups()[0]!.textContent).not.toContain("Owner routed follow-up");
+    expect(groups()[0]!.textContent).not.toContain("Routed work was interrupted");
+    expect(groups()[0]!.textContent).not.toContain("Finished deploy task");
   });
 
   it("preserves legacy folding when the timeline layout is not adopted", async () => {
