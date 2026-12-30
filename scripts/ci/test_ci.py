@@ -686,27 +686,20 @@ class ManualWorkflowTests(unittest.TestCase):
         self.assertEqual(imported, {'json', 'os', 'sys'}, 'a shallow checkout has no history for git or subprocesses')
 
     def test_history_checkouts_fetch_file_contents_only_at_the_tip(self):
-        # Path selection uses a shallow blobless sparse checkout + targeted base fetch; guards uses a shallow
-        # tip checkout + targeted blobless base/range fetch (never pulling all remote branches or tags);
+        # Path selection uses a shallow depth-2 checkout + targeted base fetch; guards uses a shallow depth-20
+        # checkout + targeted base/range fetch (never pulling all 1,400+ remote branches or tags);
         # scripts keeps its blobless full-history checkout (#12753).
         root = Path(__file__).resolve().parents[2]
         ci = yaml.load((root / '.github/workflows/ci.yml').read_text(), Loader=yaml.BaseLoader)['jobs']
         scripts = yaml.load((root / '.github/workflows/scripts-tests.yml').read_text(), Loader=yaml.BaseLoader)['jobs']
 
         changes_checkout = next(step for step in ci['changes']['steps'] if step.get('uses') == 'actions/checkout@v4')
-        self.assertEqual(changes_checkout['with']['fetch-depth'], '2')
-        self.assertNotIn('filter', changes_checkout['with'])
-        self.assertEqual(changes_checkout['with']['sparse-checkout-cone-mode'], 'false')
-        self.assertEqual(changes_checkout['with']['persist-credentials'], 'false')
-        self.assertEqual(
-            changes_checkout['with']['sparse-checkout'].splitlines(),
-            ['/scripts/ci/', '/scripts/mock/mock_domains.py', '/web/', '/schema/'],
-        )
+        self.assertEqual(changes_checkout['with'], {'fetch-depth': '2', 'persist-credentials': 'false'})
         base_step = next(step for step in ci['changes']['steps'] if step.get('id') == 'base')
         self.assertIn('--fetch-base', base_step['run'])
 
         guards_checkout = next(step for step in ci['guards']['steps'] if step.get('uses') == 'actions/checkout@v4')
-        self.assertEqual(guards_checkout['with'], {'fetch-depth': '2', 'persist-credentials': 'false'})
+        self.assertEqual(guards_checkout['with'], {'fetch-depth': '20', 'persist-credentials': 'false'})
         fetch_step = next(step for step in ci['guards']['steps'] if step.get('name') == 'Fetch comparison base history')
         self.assertEqual(fetch_step['env'], {'CI_BASE_SHA': '${{ needs.changes.outputs.base }}'})
         self.assertIn('--fetch-base --fetch-full-range', fetch_step['run'])

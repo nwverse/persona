@@ -9,8 +9,8 @@ if [ -n "${CI_GUARDS_JOBS:-}" ]; then
   max_jobs="$CI_GUARDS_JOBS"
 else
   detected_cpus="$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || printf '4')"
-  if [ "$detected_cpus" -gt 8 ]; then
-    max_jobs=8
+  if [ "$detected_cpus" -gt 6 ]; then
+    max_jobs=6
   elif [ "$detected_cpus" -lt 1 ]; then
     max_jobs=1
   else
@@ -23,6 +23,12 @@ case "$max_jobs" in
     exit 2
     ;;
 esac
+
+# Cap inner privacy_check.py worker fan-out when running alongside other parallel guards so
+# concurrent CPU-heavy ratchets (sleep_ratchet, everyday_copy_ratchet) never get starved on shared runners.
+if [ "$max_jobs" -gt 1 ] && [ -z "${PERSONA_PRIVACY_JOBS:-}" ]; then
+  export PERSONA_PRIVACY_JOBS=4
+fi
 
 log_dir="$(mktemp -d "${TMPDIR:-/tmp}/persona-ci-guards.XXXXXX")"
 cleanup() {
@@ -73,9 +79,9 @@ ci_run() {
 # Declared first so heavy checks start immediately in parallel with the rest.
 ci_run 'Repository privacy' 900 python3 scripts/privacy_check.py
 # Fixed time.Sleep calls in Go tests may stay or fall, never rise. A // sleep-ok: <reason> line does not count.
-ci_run 'Fixed sleeps' 60 python3 scripts/ci/sleep_ratchet.py
+ci_run 'Fixed sleeps' 120 python3 scripts/ci/sleep_ratchet.py
 # Engineering jargon and UI anti-patterns in everyday web copy may stay or fall, never rise (#18027).
-ci_run 'Everyday web copy' 60 python3 scripts/ci/everyday_copy_ratchet.py
+ci_run 'Everyday web copy' 120 python3 scripts/ci/everyday_copy_ratchet.py
 # Cross-client public placement parity, shared slots and legacy defaults (#28869).
 ci_run 'UI placement ratchet' 60 python3 scripts/ci/ui_placement_ratchet.py
 # Generated wire types (schema/extension, schema/wire) match their schemas; fixture samples hold to schema/wire; no

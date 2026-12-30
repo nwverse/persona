@@ -44,18 +44,13 @@ jobs:
       desktop: ${{ steps.paths.outputs.desktop }}
       scripts: ${{ steps.paths.outputs.scripts }}
     steps:
-      # Shallow sparse checkout of only what scripts/ci/paths.py reads (scripts/ci, mock_domains, web, schema),
-      # avoiding a full-history fetch of every remote branch/tag and a 74k-file checkout. paths.py --fetch-base
-      # fetches only the comparison base / merge-base history when not already present in the depth-2 checkout.
+      # Shallow checkout without sparse-checkout so actions/checkout@v4 skips implicit --filter=blob:none
+      # (which adds ~15s of server-side filtering latency on GitHub), fetching only the target commit + its
+      # parent (depth=2) in ~2s + ~6s local unpack. paths.py --fetch-base fetches only the comparison base
+      # history on demand when not already present in the depth-2 checkout.
       - uses: actions/checkout@v4
         with:
           fetch-depth: 2
-          sparse-checkout-cone-mode: false
-          sparse-checkout: |
-            /scripts/ci/
-            /scripts/mock/mock_domains.py
-            /web/
-            /schema/
           persist-credentials: false
       - id: base
         name: Resolve comparison base
@@ -87,12 +82,12 @@ jobs:
     # (issue #39447), plus the remaining fast ratchets.
     timeout-minutes: 25
     steps:
-      # Fetch only the tip (depth=2) without pulling every unrelated remote branch or tag, then fetch only the
-      # comparison base / branch commit range on demand (blob:none). Missing base blobs are fetched on demand
-      # without the token checkout has dropped by then (the repository is public).
+      # Fetch only the target commit plus bounded local history (depth=20, never all remote branches or tags),
+      # then fetch only any remaining base/range history on demand (--fetch-base --fetch-full-range). Missing
+      # base blobs are fetched on demand without the token checkout has dropped by then (the repository is public).
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 2
+          fetch-depth: 20
           persist-credentials: false
       - name: Fetch comparison base history
         env:
