@@ -2790,3 +2790,12 @@ screen had changed. Leave the controls in the registered file and load what they
 content (`views/agents/paged-list.ts` `BotRow`), hooks only a lazy list needs, and functions only lazy pages call. More
 lines of an existing kind are data, not controls: `PagedSessionList`'s `expand` draws a bot's questions with the list's
 own row. A dialog's body belongs in `web/src/pages/`.
+
+## A page can leave by itself when its session folds (#50239)
+
+A bot's former Home Chat stayed open for two seconds against a real hub, then the page went to the new Home Chat and the
+draft was out of sight. The mock in the tests had no `folded_under`, so all of them passed. Two rules met: `App.tsx`
+`pageTarget` sends a folded session's address to the row it folds under, and a paged list (`roots=1`) reports a row that
+starts to fold as removed, which also dropped the open chat's details. While two lists disagreed, each of the two chats
+was folded under the other and the redirects looped until React gave up (error 185). When a session may keep its own page,
+test it with the fold fields the hub sends, both orders of the two updates included.
