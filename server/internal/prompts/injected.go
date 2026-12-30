@@ -438,6 +438,34 @@ func ParseAskLaterAnswers(text string) []AskTodoChoice {
 	return nil
 }
 
+// ParseAskTodoAnswers extracts the owner's choices from an assistant/ask_answer notice whose state is
+// ask_todo_answered; the caller has already classified that state with ParseInjected. Defaulted and dropped
+// notices carry the same bullets but are different states and must not be read as the owner's choice.
+func ParseAskTodoAnswers(text string) []AskTodoChoice {
+	lines := strings.Split(text, "\n")
+	for i, l := range lines {
+		if !strings.HasPrefix(l, "用户在这条待办里记下了决定：") &&
+			!strings.HasPrefix(l, "用户在这条待办绑定的飞书话题里回复了：") {
+			continue
+		}
+		raw := parseAskLaterBullets(lines[i+1:])
+		out := make([]AskTodoChoice, 0, len(raw))
+		for _, entry := range raw {
+			reason := ""
+			if j := strings.LastIndex(entry, "（理由："); j >= 0 {
+				reason = strings.TrimSuffix(entry[j+len("（理由："):], "）")
+				entry = entry[:j]
+			}
+			if choice, ok := splitAskLaterAnswer(entry, nil); ok {
+				choice.Reason = reason
+				out = append(out, choice)
+			}
+		}
+		return out
+	}
+	return nil
+}
+
 // The lines of assistant/ask_answer that say how a question that became a to-do ended: closed without an answer, or
 // its recommended options taken at the deadline; any other ending is the owner's answer.
 const (
