@@ -154,6 +154,11 @@
       "out": "lib/required-proxy.js",
       "outSha256": "425d579fd99f28f81fe40513d1a3ffa6302688b224ba6cf25783519a07d47717"
     },
+    "src/runtime.js": {
+      "srcSha256": "2dcf9c7713f58451ad946562526fb77f6e6d844c716e3282b7c5aebc9a9cf889",
+      "out": "lib/runtime.js",
+      "outSha256": "b5f97a20efe58d86e76846369d655147dd0c6e28165b033781417adfff8efc1d"
+    },
     "src/session-state.ts": {
       "srcSha256": "17821cb8c773b659f019fa3fa897eb3a33b15f899d69fcb1f02becb14ed5e0bd",
       "out": "lib/session-state.js",
