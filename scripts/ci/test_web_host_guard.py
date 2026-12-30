@@ -2341,7 +2341,10 @@ export function TypeSelect({ types, value, onChange }) {
                 entries, filters = guard.page_entries({path: source}, self.parse, owners, catalog)
                 surfaces = {entry.surface for entry in entries}
                 # Message renderers can compose content without owning an action. Require a real JSX mount.
-                mounts = {e["owner"] for e in self.parse(path, source)["entries"] if e["kind"] == "mount"}
+                parsed_entries = self.parse(path, source)["entries"]
+                mounts = {e["owner"] for e in parsed_entries if e["kind"] == "mount"} | {
+                    e["local"] for e in parsed_entries if e["kind"] == "mount" and e.get("local")
+                }
                 for name in set.union(*roles.values()):
                     if (path, name) in RETIRED_COMPOSER_ESSENTIALS:
                         # The parser intentionally retired this essential pin before the catalog

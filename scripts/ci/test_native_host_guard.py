@@ -187,7 +187,7 @@ class NativeHosts(unittest.TestCase):
         assistant = 'android/feature/assistant/src/main/kotlin/persona/feature/assistant/AssistantScreen.kt'
         cases = [
             (assistant, 'if (showDirectionMark) {', 'JIcon(extra, null)\nif (showDirectionMark) {', 'ConversationRow'),
-            (assistant, 'isLeader && showDirectionBadges', 'isLeader', 'showDirectionBadges'),
+            (assistant, 'false && showDirectionBadges', 'isLeader', 'showDirectionBadges'),
             (assistant, '.pinned(SecondaryAction.ConversationDirectionMark)', '', 'secondary placement'),
             (ETS + 'components/AssistantChatMarks.ets', 'this.showDirectionBadges && this.isDirection',
              'this.isDirection', 'showDirectionBadges'),
@@ -231,9 +231,9 @@ class NativeHosts(unittest.TestCase):
     def test_conversation_row_marks_use_the_host_and_condition_not_an_icon_name(self):
         android = 'android/feature/assistant/src/main/kotlin/persona/feature/assistant/AssistantScreen.kt'
         for path, anchor, mark in (
-            (guard.VIEWS + 'Assistant/AssistantSidebar.swift', 'if directionMarkVisible {',
+            (guard.VIEWS + 'Assistant/AssistantSidebar.swift', '                if isMain {\n',
              'DirectionRowIndicator(tinted: selected)'),
-            (guard.VIEWS + 'Assistant/AutoConversationsView.swift', 'if directionMarkVisible {',
+            (guard.VIEWS + 'Assistant/AutoConversationsView.swift', 'if let from {',
              'DirectionRowIndicator()'),
             (android, 'if (showDirectionMark) {', 'JIcon(extra, null)'),
             (ETS + 'components/AssistantChatMarks.ets', 'if (this.showDirectionBadges && this.isDirection)',
