@@ -412,7 +412,7 @@ for (const [width, viewport] of [["wide", DESKTOP], ["phone", PHONE]] as const) 
   });
 
   test(`New Agent's page keeps out of a bot's own folder (${width})`, async ({ openApp }) => {
-    const { state, options } = hub();
+    const { state, options, pushSessions } = hub();
     // a home the user moved out of the app's own directory: only the bot's session tells
     const home = "/srv/helper";
     state.sessions.find((s) => s.session_id === "helper-a-home")!.cwd = home;
@@ -449,6 +449,11 @@ for (const [width, viewport] of [["wide", DESKTOP], ["phone", PHONE]] as const) 
     await to("/srv/helper-app"); // a project beside it
     await expect(reason).toHaveCount(0);
     await expect(start).toBeEnabled();
+    // a bot starts there while the page is open
+    state.sessions.push(chat("late", "Newcomer", "b-late", "Newcomer", { cwd: "/srv/helper-app", bot: { id: "b-late", name: "Newcomer", home: true } }));
+    pushSessions();
+    await expect(reason).toHaveAttribute("data-blocker-code", "bot_folder");
+    await expect(start).toBeDisabled();
     expect(state.posts).toEqual([]);
   });
 
