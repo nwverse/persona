@@ -23,7 +23,7 @@ func BenchmarkPeerMemberForward(b *testing.B) {
 	h.public.id = "member"
 	h.peerComponent().SetRunningGroup(true, federation.Group{Center: "center"})
 	l := &federation.Link{H: h.peerComponent(), HubID: "center", Ctx: context.Background()}
-	h.setupPeerHTTP(l)
+	h.peerComponent().SetupPeerHTTP(l)
 	h.peerComponent().SetLink("center", l)
 	h.mesh.view.Store(federation.NewTopologyView("member", map[string]*federation.ViewHub{"center": {Next: "center", Reachable: true}}))
 	l.Proxy.Transport = registrationTransport(func(*http.Request) (*http.Response, error) {
@@ -45,7 +45,7 @@ func BenchmarkPeerMemberForward(b *testing.B) {
 func TestPeerForwardHonorsIncomingNeighbor(t *testing.T) {
 	h := historyHub("member", newMeshStore())
 	out := historyLink(h, "neighbor", "member", "current")
-	h.setupPeerHTTP(out)
+	h.peerComponent().SetupPeerHTTP(out)
 	out.Proxy.Transport = registrationTransport(func(*http.Request) (*http.Response, error) {
 		t.Fatal("forwarded back toward the incoming neighbor")
 		return nil, nil
@@ -60,7 +60,7 @@ func TestPeerForwardHonorsIncomingNeighbor(t *testing.T) {
 			r.Header.Set("Upgrade", "websocket")
 			r.Header.Set("Connection", "upgrade")
 		}
-		r = r.WithContext(context.WithValue(r.Context(), incomingPeerKey{}, old))
+		r = r.WithContext(context.WithValue(r.Context(), federation.IncomingPeerLinkKey{}, old))
 		w := httptest.NewRecorder()
 		if !h.meshForwardTo(w, r, "primary") || w.Code != http.StatusLoopDetected {
 			t.Fatalf("loop status %d, upgrade %v", w.Code, upgrade)
@@ -214,3 +214,8 @@ func TestPeerFallbackRespondsAcrossPrimaryChange(t *testing.T) {
 		})
 	}
 }
+
+type pipeAddr struct{}
+
+func (pipeAddr) Network() string { return "pipe" }
+func (pipeAddr) String() string  { return "peer" }

@@ -3,6 +3,7 @@ package hub
 import (
 	"cmp"
 	"context"
+	"net/http"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -34,8 +35,6 @@ type meshState struct {
 
 	discovered map[string]federation.DiscoveredHub // mDNS (mesh_discovery.go)
 
-	server *peerServer
-
 	// centerAPI is the API as the center serves it (http.go): the requests members pass on go there.
 	centerAPI atomic.Value
 	// localAuthedAPI is the post-auth API stack (quiesceGate -> extensionAPIs -> api) used by standby local voice
@@ -56,7 +55,7 @@ func (h *Hub) initMesh(ctx context.Context) {
 
 // startMesh starts what needs the hub's TLS identity and addresses: the dialers, discovery and the record loop.
 func (h *Hub) startMesh(ctx context.Context) {
-	h.startPeerServer(ctx)
+	h.peerComponent().StartPeerHTTPServer(ctx, http.HandlerFunc(h.servePeerHTTP))
 	h.peerComponent().StartLinkTunnelServer(ctx)
 	h.peerComponent().StartAllPairedDialers()
 	go h.meshLoop(ctx)

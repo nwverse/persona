@@ -28,6 +28,9 @@ type peer struct {
 	// meshHandlers are the method handlers registered by their feature owners.
 	meshHandlers meshHandlerRegistry
 
+	peerServerMu sync.Mutex
+	peerServer   *peerHTTPServer
+
 	// decodeCfg normalizes a remote machine cfg through the root's concrete
 	// MachineConfig type so it is never retained as map[string]any.
 	decodeCfg MachineCfgDecoder

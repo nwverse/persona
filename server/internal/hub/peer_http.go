@@ -8,11 +8,9 @@ import (
 	"maps"
 	"net"
 	"net/http"
-	"net/http/httputil"
 	"net/netip"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/compat"
@@ -40,14 +38,6 @@ const (
 	// unavailable). Stripped unconditionally from client requests and trusted only from a paired member of this group.
 	hdrPeerLocal = "X-Persona-Peer-Local"
 )
-
-type incomingPeerKey struct{}
-
-// Only acceptPeerStream can put a connection on the peer listener.
-type incomingPeerConn struct {
-	net.Conn
-	link *federation.Link
-}
 
 // forwardedLocalKey marks a peer-forwarded request that originated on a member hub's own loopback with its master token.
 type forwardedLocalKey struct{}
@@ -95,133 +85,31 @@ func forwardedOf(r *http.Request) (forwardedSource, bool) {
 	return f, ok
 }
 
-// peerServer serves the streams other hubs open: each is one HTTP connection to this hub.
-type peerServer struct{ ln *chanListener }
-
-type chanListener struct {
-	ch   chan net.Conn
-	done chan struct{}
-	once sync.Once
-}
-
-func (l *chanListener) Accept() (net.Conn, error) {
-	select {
-	case c := <-l.ch:
-		return c, nil
-	case <-l.done:
-		return nil, net.ErrClosed
-	}
-}
-
-func (l *chanListener) Close() error {
-	l.once.Do(func() { close(l.done) })
-	return nil
-}
-
-func (l *chanListener) Addr() net.Addr { return pipeAddr{} }
-
-type pipeAddr struct{}
-
-func (pipeAddr) Network() string { return "pipe" }
-func (pipeAddr) String() string  { return "peer" }
-
-func (h *Hub) startPeerServer(ctx context.Context) {
-	ms := &h.mesh
-	ms.mu.Lock()
-	if ms.server != nil {
-		ms.mu.Unlock()
+// peerProxyError is the host-side response policy for a peer proxy failure:
+// published pages keep their own not-found/state unavailable answers, and the
+// generic API path gets the localized hub_unreachable error.
+func (h *Hub) peerProxyError(w http.ResponseWriter, r *http.Request, err error) {
+	if r.Context().Err() != nil {
 		return
 	}
-	ps := &peerServer{ln: &chanListener{ch: make(chan net.Conn), done: make(chan struct{})}}
-	srv := &http.Server{Handler: http.HandlerFunc(h.servePeerHTTP), ReadHeaderTimeout: 30 * time.Second, IdleTimeout: 2 * time.Minute,
-		BaseContext: func(net.Listener) context.Context { return context.WithoutCancel(ctx) },
-		ConnContext: func(ctx context.Context, c net.Conn) context.Context {
-			return context.WithValue(ctx, incomingPeerKey{}, c.(incomingPeerConn).link)
-		}}
-	ms.server = ps
-	ms.mu.Unlock()
-	context.AfterFunc(ctx, func() { _ = srv.Close() })
-	go srv.Serve(ps.ln)
-}
-
-// acceptPeerStream takes a stream the other hub opened: one connection to this hub's peer server.
-func (h *Hub) acceptPeerStream(l *federation.Link, id string) error {
-	ms := &h.mesh
-	ms.mu.Lock()
-	ps := ms.server
-	ms.mu.Unlock()
-	if ps == nil {
-		return errors.New("not serving other hubs")
+	if strings.HasPrefix(r.URL.Path, publicshare.AgentSharePrefix) {
+		publicshare.ShareHeaders(w)
+		publicshare.ShareNotFound(w)
+		return
 	}
-	if err := l.Mux.Open(id); err != nil {
-		return err
+	if isPublicArtifactStateRoute(r.URL.Path) {
+		h.artifactStateUnavailable(w, r) // the page retries; a 404 would say the page is gone
+		return
 	}
-	mine, theirs := net.Pipe()
-	l.Mux.Start(id, theirs)
-	timer := time.NewTimer(5 * time.Second)
-	defer timer.Stop()
-	select {
-	case ps.ln.ch <- incomingPeerConn{mine, l}:
-		return nil
-	case <-ps.ln.done:
-	case <-l.Ctx.Done():
-	case <-timer.C:
+	if isPublicArtifactRoute(r.URL.Path) {
+		artifactNotFound(w, r)
+		return
 	}
-	_ = mine.Close()
-	return errors.New("not serving other hubs")
-}
-
-type peerCopyPool struct{ pool sync.Pool }
-
-var peerCopyBuffers = peerCopyPool{pool: sync.Pool{New: func() any { return new([32 << 10]byte) }}}
-
-func (p *peerCopyPool) Get() []byte  { return p.pool.Get().(*[32 << 10]byte)[:] }
-func (p *peerCopyPool) Put(b []byte) { p.pool.Put((*[32 << 10]byte)(b)) }
-
-// Proxy HTTP/1.1 over streams opened on this link.
-func (h *Hub) setupPeerHTTP(l *federation.Link) {
-	l.Transport = &http.Transport{
-		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-			return l.DialStream(ctx)
-		},
-		MaxIdleConnsPerHost: 8,
-		IdleConnTimeout:     90 * time.Second,
-		DisableCompression:  true,
+	if isArtifactAPIRoute(r.URL.Path) {
+		h.artifactErr(w, r, http.StatusServiceUnavailable, "unavailable", "artifacts.unavailable")
+		return
 	}
-	l.Proxy = &httputil.ReverseProxy{
-		BufferPool: &peerCopyBuffers,
-		Rewrite: func(pr *httputil.ProxyRequest) {
-			pr.Out.URL.Scheme, pr.Out.URL.Host, pr.Out.Host = "http", "peer", "peer"
-			pr.Out.Header.Set(hdrPeerTTL, strconv.Itoa(federation.TTL(pr.In.Context())-1))
-			pr.Out.Header.Del("X-Forwarded-For")
-		},
-		Transport:      l.Transport,
-		FlushInterval:  -1,
-		ModifyResponse: finishUpgrade,
-		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
-			if r.Context().Err() != nil {
-				return
-			}
-			if strings.HasPrefix(r.URL.Path, publicshare.AgentSharePrefix) {
-				publicshare.ShareHeaders(w)
-				publicshare.ShareNotFound(w)
-				return
-			}
-			if isPublicArtifactStateRoute(r.URL.Path) {
-				h.artifactStateUnavailable(w, r) // the page retries; a 404 would say the page is gone
-				return
-			}
-			if isPublicArtifactRoute(r.URL.Path) {
-				artifactNotFound(w, r)
-				return
-			}
-			if isArtifactAPIRoute(r.URL.Path) {
-				h.artifactErr(w, r, http.StatusServiceUnavailable, "unavailable", "artifacts.unavailable")
-				return
-			}
-			writeCode(w, http.StatusBadGateway, "hub_unreachable", i18n.T(h.requestLang(r), "hub-peer_http.forward_failed", i18n.Args{"err": err.Error()}), nil)
-		},
-	}
+	writeCode(w, http.StatusBadGateway, "hub_unreachable", i18n.T(h.requestLang(r), "hub-peer_http.forward_failed", i18n.Args{"err": err.Error()}), nil)
 }
 
 func (h *Hub) meshLoopError(w http.ResponseWriter, r *http.Request) {
@@ -234,7 +122,7 @@ func (h *Hub) servePeerHTTP(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, errors.New("conflicting peer headers"))
 		return
 	}
-	incoming, _ := r.Context().Value(incomingPeerKey{}).(*federation.Link)
+	incoming := federation.IncomingLinkFromRequest(r)
 	if incoming != nil && !h.peerComponent().ActivePeer(incoming) {
 		writeErr(w, http.StatusForbidden, federation.ErrLinkUnpaired)
 		return
@@ -334,7 +222,7 @@ func (h *Hub) meshForwardTo(w http.ResponseWriter, r *http.Request, to string) b
 	if l == nil || l.Proxy == nil {
 		return false
 	}
-	from, _ := r.Context().Value(incomingPeerKey{}).(*federation.Link)
+	from := federation.IncomingLinkFromRequest(r)
 	if federation.TTL(r.Context()) <= 1 || from != nil && from.HubID == l.HubID {
 		h.meshLoopError(w, r)
 		return true
@@ -602,61 +490,6 @@ func (h *Hub) forwardToCenter(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	h.peerComponent().WriteCenterUnreachable(w, r)
-}
-
-// admitFallback admits a request this member answers in the primary's stead: by a credential of its own (local), by
-// what the primary said just now (verified) or, with the primary unreachable, by what it said before. nil: answered.
-// The primary's signed verdict belongs only to this response: a signature never enters the remembered identities nor
-// selects a different manager.
-func (h *Hub) admitFallback(w http.ResponseWriter, r *http.Request, verified *federation.PeerIdentity, unreachable bool, replay func()) (admitted *http.Request, local, isSigned bool) {
-	tok, signed, cleaned := httpauth.Credential(r)
-	if signed {
-		manager := namedManager(r)
-		if verified == nil || verified.Signed == nil || time.Now().Unix() >= verified.Signed.Exp ||
-			manager != "" && !h.knownManager(r.Context(), manager) {
-			replay()
-			return nil, false, false
-		}
-	} else if tok == "" {
-		if unreachable {
-			h.securityError(w, r, http.StatusUnauthorized, "", 0)
-		} else {
-			replay()
-		}
-		return nil, false, false
-	}
-	var p principal
-	if tok != "" {
-		p, local, _ = h.lookupToken(r.Context(), tok)
-	}
-	if !local {
-		switch {
-		case verified != nil:
-			p = principalOfPeer(*verified)
-		case unreachable && !signed:
-			known, _ := h.peerComponent().KnownIdentity(tok)
-			p = principalOfPeer(known)
-		}
-		if p.Role != roleFull || h.devtok.devices.Revoked(p.ID) {
-			replay()
-			return nil, false, false
-		}
-	}
-	if h.sourceOf(r) == sourcePublic && p.ID == "" {
-		h.securityError(w, r, http.StatusForbidden, "master_token_local_only", 0)
-		return nil, false, false
-	}
-	if !allowed(p, r.Method, r.URL.Path) {
-		writeErr(w, http.StatusForbidden, errors.New("this device can only read and answer"))
-		return nil, false, false
-	}
-	if !local {
-		r = cleaned
-	}
-	if r = h.admitClient(w, r, p); r == nil {
-		return nil, false, false
-	}
-	return r, local, principalOf(r.Context()).signed != nil
 }
 
 // localAuthedAPIHandler returns the member hub's local post-auth API handler (quiesceGate -> extensionAPIs -> api).

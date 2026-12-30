@@ -116,17 +116,29 @@ type Host interface {
 	SecurityError(w http.ResponseWriter, r *http.Request, status int, code string, failures int)
 	EnterWS() bool
 	WSDone()
-	AcceptPeerStream(l *Link, id string) error
-	SetupPeerHTTP(l *Link)
+	// PeerProxyModifyResponse completes the 101 verdict on a proxied peer response.
+	PeerProxyModifyResponse(res *http.Response) error
+	// PeerProxyError writes the local route-specific error for a failed peer proxy.
+	PeerProxyError(w http.ResponseWriter, r *http.Request, err error)
 	NewPairCode(ctx context.Context, machine string) (any, error)
 	MachineRemove(ctx context.Context, from string, params json.RawMessage) (any, error)
 	MachineRevoke(ctx context.Context, from string, params json.RawMessage) (any, error)
 	MachineUnrevoke(ctx context.Context, from string, params json.RawMessage) (any, error)
 
-	// AdmitFallback authenticates a request this member may answer in the center's stead and returns the
-	// admitted request, whether the credential was local and whether it was signed. A nil request means the
-	// fallback replay already answered.
-	AdmitFallback(w http.ResponseWriter, r *http.Request, verified *PeerIdentity, unreachable bool, replay func()) (admitted *http.Request, local, signed bool)
+	// LookupCredential resolves a device token to the root principal (opaque
+	// handle) and the facts federation checks. local marks a credential issued
+	// by this hub.
+	LookupCredential(ctx context.Context, token string) (credential any, fact Principal, local bool)
+	// PeerCredential builds the opaque root principal for a verified peer identity.
+	PeerCredential(id PeerIdentity) any
+	// RequestAllowed reports the hub core's device permission rule for a fact.
+	RequestAllowed(fact Principal, method, path string) bool
+	// DeviceAccessDenied writes the read/answer-only refusal for a forbidden method/path.
+	DeviceAccessDenied(w http.ResponseWriter)
+	// AdmitClient runs the core client admission/quiesce/compatibility gates with the opaque credential.
+	AdmitClient(w http.ResponseWriter, r *http.Request, credential any) *http.Request
+	// RequestSigned reports whether the admitted request carries a signed principal.
+	RequestSigned(r *http.Request) bool
 	// ServeLocalRequest handles an already-admitted request on this hub's local API. It drops a manager
 	// this hub does not know unless the credential was signed; when local is true it runs through next,
 	// otherwise through the local authed API with request traffic observation.

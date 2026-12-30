@@ -272,7 +272,7 @@ func (h *peer) runPeerLink(parent context.Context, conn *websocket.Conn, hubID, 
 		return fmt.Errorf("hello: %w", err)
 	}
 	l.Out = make(chan peerOut, peerQueueLimit)
-	h.setupPeerHTTP(l)
+	h.SetupPeerHTTP(l)
 	defer l.Transport.CloseIdleConnections()
 	if err := h.registerLink(l); err != nil {
 		switch {
@@ -469,7 +469,7 @@ func (h *peer) peerRequest(ctx context.Context, l *peerLink, method string, para
 		if err := json.Unmarshal(params, &p); err != nil || p.ID == "" {
 			return nil, errors.New("stream.open needs an id")
 		}
-		return buswire.None{}, h.acceptPeerStream(l, p.ID)
+		return buswire.None{}, h.AcceptPeerStream(l, p.ID)
 	case peerMethodRelay:
 		var req meshRelayReq
 		if err := json.Unmarshal(params, &req); err != nil {

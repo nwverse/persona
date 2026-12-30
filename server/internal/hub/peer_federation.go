@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"maps"
 	"net"
 	"net/http"
@@ -109,8 +110,25 @@ func (p federationPort) OnSelfFenced() {
 	h.fleetRegroup()
 }
 
-func (p federationPort) AdmitFallback(w http.ResponseWriter, r *http.Request, verified *federation.PeerIdentity, unreachable bool, replay func()) (*http.Request, bool, bool) {
-	return p.Hub.admitFallback(w, r, verified, unreachable, replay)
+func (p federationPort) LookupCredential(ctx context.Context, token string) (any, federation.Principal, bool) {
+	pr, local, _ := p.Hub.lookupToken(ctx, token)
+	return pr, federation.Principal{
+		ID: pr.ID, Name: pr.Name, Role: pr.Role, Kind: pr.Kind, PairHash: pr.PairHash, Machine: pr.Machine,
+	}, local
+}
+func (p federationPort) PeerCredential(id federation.PeerIdentity) any { return principalOfPeer(id) }
+func (p federationPort) RequestAllowed(f federation.Principal, method, path string) bool {
+	return allowed(principal{Role: f.Role}, method, path)
+}
+func (p federationPort) DeviceAccessDenied(w http.ResponseWriter) {
+	writeErr(w, http.StatusForbidden, errors.New("this device can only read and answer"))
+}
+func (p federationPort) AdmitClient(w http.ResponseWriter, r *http.Request, credential any) *http.Request {
+	pr, _ := credential.(principal)
+	return p.Hub.admitClient(w, r, pr)
+}
+func (p federationPort) RequestSigned(r *http.Request) bool {
+	return principalOf(r.Context()).signed != nil
 }
 
 func (p federationPort) ServeLocalRequest(w http.ResponseWriter, r *http.Request, next http.Handler, local, signed bool) {
@@ -203,7 +221,10 @@ func (p federationPort) TLSPins() (int, string, string)   { return p.Hub.tlsPins
 func (p federationPort) UserLang() i18n.Lang              { return p.Hub.userLang() }
 func (p federationPort) Logf(format string, args ...any)  { p.Hub.logf(format, args...) }
 
-func (p federationPort) SetupPeerHTTP(l *federation.Link) { p.Hub.setupPeerHTTP(l) }
+func (p federationPort) PeerProxyModifyResponse(res *http.Response) error { return finishUpgrade(res) }
+func (p federationPort) PeerProxyError(w http.ResponseWriter, r *http.Request, err error) {
+	p.Hub.peerProxyError(w, r, err)
+}
 
 func (p federationPort) WSDone() { p.Hub.wsHandlers.Done() }
 
@@ -221,12 +242,6 @@ func (p federationPort) WithPublicProxy(ctx context.Context) context.Context {
 
 // Thin root facades for the converged peer core, retained for root white-box
 // tests and shared root-gateway call sites.
-
-// AcceptPeerStream satisfies federation.Host via the root implementation in
-// peer_http.go.
-func (p federationPort) AcceptPeerStream(l *federation.Link, id string) error {
-	return p.Hub.acceptPeerStream(l, id)
-}
 
 // revocationResendEvery keeps the mutable test override in the root while the
 // federation ticker reads the same interval through the Host.

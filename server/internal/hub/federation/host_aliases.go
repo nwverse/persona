@@ -52,7 +52,4 @@ func (h *peer) hubLabel(id string) string { return h.Host.HubLabel(id) }
 func (h *peer) endpointList() []EndpointInfo { return h.Host.EndpointList() }
 func (h *peer) version() string              { return h.Host.Version() }
 
-func (h *peer) setupPeerHTTP(l *peerLink)                     { h.Host.SetupPeerHTTP(l) }
-func (h *peer) acceptPeerStream(l *peerLink, id string) error { return h.Host.AcceptPeerStream(l, id) }
-
 func (h *peer) authSourceKey(r *http.Request) string { return h.Host.AuthSourceKey(r) }

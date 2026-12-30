@@ -36,18 +36,27 @@ type boundaryDRHost struct {
 	rememberHistory []string
 
 	// Voice fallback Host knobs (the Host methods are generic; tests script them).
-	voiceAdmit        func(http.ResponseWriter, *http.Request, *PeerIdentity, bool, func()) (*http.Request, bool, bool)
+	voiceNoLocal      bool
 	voiceList         []json.RawMessage
 	voiceLocal        func(http.ResponseWriter, *http.Request)
 	voiceManagerKnown func(*http.Request) bool
 }
 
-func (h *boundaryDRHost) AdmitFallback(w http.ResponseWriter, r *http.Request, verified *PeerIdentity, unreachable bool, replay func()) (*http.Request, bool, bool) {
-	if h.voiceAdmit != nil {
-		return h.voiceAdmit(w, r, verified, unreachable, replay)
+func (h *boundaryDRHost) LookupCredential(_ context.Context, _ string) (any, Principal, bool) {
+	if h.voiceNoLocal {
+		return nil, Principal{}, false
 	}
-	return r, true, false
+	return h, Principal{Role: roleFull}, true
 }
+func (h *boundaryDRHost) PeerCredential(id PeerIdentity) any { return h }
+func (h *boundaryDRHost) RequestAllowed(_ Principal, _, _ string) bool {
+	return true
+}
+func (h *boundaryDRHost) DeviceAccessDenied(http.ResponseWriter) {}
+func (h *boundaryDRHost) AdmitClient(_ http.ResponseWriter, r *http.Request, _ any) *http.Request {
+	return r
+}
+func (h *boundaryDRHost) RequestSigned(*http.Request) bool { return false }
 
 func (h *boundaryDRHost) ServeLocalRequest(w http.ResponseWriter, r *http.Request, next http.Handler, local, _ bool) {
 	if r.URL.Path == "/api/v1/extensions" || r.URL.Path == "/api/v1/plugins" {
@@ -89,6 +98,8 @@ func (h *boundaryDRHost) ServeLocalAPI(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(b)
 }
 
+func (h *boundaryDRHost) SourceIsPublic(*http.Request) bool                                  { return false }
+func (h *boundaryDRHost) SecurityError(http.ResponseWriter, *http.Request, int, string, int) {}
 func (h *boundaryDRHost) ManagerKnownForRequest(r *http.Request) bool {
 	if h.voiceManagerKnown != nil {
 		return h.voiceManagerKnown(r)
@@ -598,20 +609,18 @@ func TestVoiceFallbackBodyHandlingAndCloserLifecycle(t *testing.T) {
 		}))
 		defer srv.Close()
 
-		sawUnreachable := false
 		member := voiceMember(t, srv)
-		member.Host.(*boundaryDRHost).voiceAdmit = func(_ http.ResponseWriter, _ *http.Request, _ *PeerIdentity, unreachable bool, replay func()) (*http.Request, bool, bool) {
-			sawUnreachable = unreachable
-			replay()
-			return nil, false, false
-		}
+		member.Host.(*boundaryDRHost).voiceNoLocal = true
 
 		req := httptest.NewRequest(http.MethodGet, "/api/v1/extensions/voice/models", nil)
+		req.Header.Set("Authorization", "Bearer tok-1")
 		rec := httptest.NewRecorder()
 		member.ServeMemberVoiceRoute(rec, req, req.Clone(req.Context()), http.NotFoundHandler(), "voice", "models")
 
-		if !sawUnreachable {
-			t.Fatalf("truncated 503 stream was not treated as transport error (unreachable=%t, status=%d body=%q)", sawUnreachable, rec.Code, rec.Body.String())
+		// The truncated 503 is replayed as the center response; the local
+		// fallback handler must not answer (a 404 from NotFoundHandler).
+		if rec.Code == http.StatusNotFound {
+			t.Fatalf("truncated 503 stream fell back locally instead of replaying (status=%d body=%q)", rec.Code, rec.Body.String())
 		}
 	})
 
