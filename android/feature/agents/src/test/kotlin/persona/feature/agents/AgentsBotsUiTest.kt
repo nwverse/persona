@@ -218,6 +218,49 @@ class AgentsBotsUiTest {
         assertEquals("the hub's own card, once", listOf(stale), answered)
     }
 
+    /** The list goes on naming the chat; its card, and the sheet opened from it, do so only while the hub's own card does. */
+    @Config(application = RequestSheetTestApplication::class)
+    @Test fun aCardIsCalledWhatTheHubPutsOnItAndNotWhatTheListCallsItsChat() {
+        val side = SessionBot("b-1", "Helper")
+        val row = Session("laptop", "side", title = "Trip", status = "blocked", state = "needs_you", bot = side)
+        val allowed = Interaction("q1", machineId = "laptop", sessionId = "side", sessionTitle = "Trip", kind = "question", agent = "claude", createdAt = "2026-12-30T09:00:00Z",
+            questions = listOf(Question("Which color?", options = listOf(QuestionOption("Red"), QuestionOption("Blue")))), bot = side)
+        val cards = MutableStateFlow(listOf(allowed))
+        // The bot's own row names the chat of each question, whatever the hub lets the card say.
+        service.bots.value = listOf(bot("Helper", AgentBotStatus.NeedsYou, needsYou = 1, session = "home").copy(botId = "b-1", waiting = listOf(BotQuestion("i1", "side", "Trip", "Which color?"))))
+        fun line(place: String) = rule.onNodeWithContentDescription("Helper, Which color?, $place").assertIsDisplayed()
+        show(sessions = object : SessionsRepository {
+            override val sessions = MutableStateFlow(listOf(row))
+            override val machines = MutableStateFlow(listOf(Machine("laptop", "Laptop", online = true)))
+            override suspend fun refresh() = Unit
+        }, interactions = object : InteractionCenter {
+            override val pending = cards
+            override suspend fun refresh() = Unit
+            override suspend fun resolve(id: String, resolution: Resolution) = Unit
+        })
+        fun count(text: String): Int { rule.waitForIdle(); return rule.onAllNodesWithText(text, useUnmergedTree = true).fetchSemanticsNodes().size }
+        assertEquals(1, count("Trip · Laptop"))
+        assertTrue("the list names it", count("Trip") >= 1)
+        line("Asked in “Trip”")
+        // Kept back, called by the hub's word for none, and by an older hub that names no bot.
+        for (kept in listOf(allowed.copy(sessionTitle = null), allowed.copy(sessionTitle = "Persona", bot = null))) {
+            cards.value = listOf(kept)
+            assertEquals(0, count("Trip · Laptop"))
+            assertTrue("the list still does", count("Trip") >= 1)
+            line("Asked in another chat").performClick()
+            assertEquals("and it still opens the chat that asked", ChatRoute("laptop", "side", ConversationKind.Agent), opened.last())
+        }
+        cards.value = listOf(allowed)
+        rule.onNodeWithText("Trip · Laptop", useUnmergedTree = true).performClick()
+        assertEquals("the sheet", 1, count("Helper · Trip"))
+        cards.value = listOf(allowed.copy(sessionTitle = null))
+        assertEquals(0, count("Helper · Trip"))
+        assertEquals("the sheet and the bot's own row", 2, count("Helper"))
+        // It ends meanwhile: the sheet stays for a look, with what the hub last put on the card.
+        cards.value = emptyList()
+        assertEquals(0, count("Helper · Trip"))
+    }
+
     @Test fun likeNamedBotsSayWhichComputerTheyAreOn() {
         service.bots.value = listOf(bot("Helper"), bot("Helper", machine = "box", session = "chat-box").copy(machineName = "Studio"), bot("Garden"))
         show()

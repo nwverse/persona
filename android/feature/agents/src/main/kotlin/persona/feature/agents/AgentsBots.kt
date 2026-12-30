@@ -20,6 +20,7 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.flow.update
 import persona.core.contracts.Interaction
+import persona.core.contracts.isGenericTitle
 import persona.core.contracts.Session
 import persona.core.contracts.SessionKey
 import persona.core.contracts.api.AgentBot
@@ -43,6 +44,7 @@ import persona.core.domain.sort.answeredInMainChat
 import persona.core.domain.sort.asSession
 import persona.core.domain.sort.chatOf
 import persona.core.domain.sort.likeNamedBots
+import persona.core.domain.sort.named
 import persona.core.domain.sort.isFoldedSide
 import persona.core.domain.sort.line
 import persona.core.domain.sort.questions
@@ -158,10 +160,12 @@ internal fun rememberAnswerNotes(model: AgentsViewModel, sessions: List<Session>
 
 /**
  * The section's heading and, while it is open, a row for each bot with the questions it waits on. Whether a question's chat is
- * closed its own [chatRow] says, and the question's mark, which follows it, only for a chat that is not listed.
+ * closed its own row in [sessions] says, and the question's mark, which follows it, only for a chat that is not listed. What the
+ * chat is called, its own waiting card in [cards] says, and the bot's row only for a question without one.
  */
 internal fun LazyListScope.agentsBotsItems(
-    section: AgentBotsSection?, now: Instant, detail: NavKey?, computer: (AgentBot) -> String?, chatRow: (SessionKey) -> Session?, onFold: () -> Unit,
+    section: AgentBotsSection?, now: Instant, detail: NavKey?, computer: (AgentBot) -> String?,
+    sessions: List<Session>, cards: List<Interaction>, onFold: () -> Unit,
     onOpen: (AgentBot) -> Unit, onQuestion: (AgentBot, BotQuestion) -> Unit,
 ) {
     if (section == null) return
@@ -186,9 +190,12 @@ internal fun LazyListScope.agentsBotsItems(
         itemsIndexed(asked, key = { _, question -> "${bot.itemKey}/${question.id}" }, contentType = { _, _ -> "bot-question" }) { at, question ->
             val end = last && at == asked.lastIndex
             val chat = bot.chatOf(question)
-            val closed = chat?.let(chatRow)?.let { !it.isLive } ?: question.closed
+            val session = sessions.firstOrNull { it.key == chat }
+            val closed = session?.let { !it.isLive } ?: question.closed
+            val card = cards.firstOrNull { it.sessionKey == chat }?.named(session)
+            val title = if (card == null) question.chatTitle else card.sessionTitle.takeUnless { card.bot?.untitled == true || isGenericTitle(it) }
             // The main chat is lit as its bot's own row, a question's other chat as the question's.
-            BotQuestionRow(bot, question, closed, computer(bot), GroupPosition(first = false, last = end),
+            BotQuestionRow(bot, question.copy(chatTitle = title), closed, computer(bot), GroupPosition(first = false, last = end),
                 selected = chat != null && chat != bot.chat && isSessionSelected(detail, chat),
                 onOpen = if (chat == null) null else ({ onQuestion(bot, question) }), modifier = below(end))
         }
