@@ -13,6 +13,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/origins"
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
@@ -28,7 +30,7 @@ func dispatchOrderHarness(t *testing.T, state string) (*dispatchPolicyHarness, *
 	st, ctx := &memStore{}, t.Context()
 	d := newDispatchPolicyHarnessOn(t, st)
 	self := d.sideID
-	d.s.originSet(ctx, "server", self, OriginUser, "", "")
+	d.s.originSet(ctx, "server", self, conversationhistory.OriginUser, "", "")
 	for part := range strings.SplitSeq(state, "+") {
 		switch part {
 		case "deleted":
@@ -40,12 +42,10 @@ func dispatchOrderHarness(t *testing.T, state string) (*dispatchPolicyHarness, *
 				t.Fatal(w.Body)
 			}
 		case "inbox":
-			d.s.originSet(ctx, "server", self, OriginInbox, "lark:f1:100", "")
+			d.s.originSet(ctx, "server", self, conversationhistory.OriginInbox, "lark:f1:100", "")
 		case "unknown": // the origin book cannot be read
-			d.s.origins.mu.Lock()
-			d.s.origins.loaded, d.s.origins.m = false, nil
-			d.s.origins.mu.Unlock()
-			st.FailKey(originsKey, errors.New("unavailable"))
+			d.s.originsBook.Store(nil)
+			st.FailKey(origins.Key, errors.New("unavailable"))
 		case "outward":
 			ctx = withOutwardReader(ctx)
 		case "meeting":
@@ -54,7 +54,7 @@ func dispatchOrderHarness(t *testing.T, state string) (*dispatchPolicyHarness, *
 			d.s.meetingHooks().TurnStarted("server", self, true)
 		case "policy":
 			self = d.patrolID
-			d.putPolicy(t, &DispatchPolicy{Rules: []DispatchRule{{ConversationClass: dispatchClassScheduled, Deny: []string{dispatchActionTaskPlan}, Message: "Write the finding into the matching leader's requirement-pool file instead."}}})
+			d.putPolicy(t, `{"rules":[{"conversation_class":"scheduled","deny":["task_plan"],"message":"Write the finding into the matching leader's requirement-pool file instead."}]}`)
 		case "compact": // the main conversation's
 			self = d.mainID
 			setSettings(t, d.s, func(v *Settings) {

@@ -45,12 +45,16 @@ func TestRapidURLGroundingEntityAndDangerousSchemes(t *testing.T) {
 	}
 
 	var (
-		groundedAllowed   int
-		entityAllowed     int
-		ungroundedReject  int
-		forgedRejected    int
-		dangerousRejected int
-		benignAllowed     int
+		groundedAllowed         int
+		entityAllowed           int
+		ungroundedReject        int
+		forgedRejected          int
+		pairedAllowed           int
+		missingParenReject      int
+		unclosedSourceNoPollute int
+		angleUnclosedReject     int
+		dangerousRejected       int
+		benignAllowed           int
 	)
 
 	rapid.Check(t, func(rt *rapid.T) {
@@ -116,6 +120,70 @@ func TestRapidURLGroundingEntityAndDangerousSchemes(t *testing.T) {
 			forgedRejected++
 		}
 
+		inner := rapid.StringMatching(`[a-z]{2,6}`).Draw(rt, "parenInner")
+		parenURL := scheme + "://" + host + "/Go_(" + inner + ")"
+		parenBody := "Proposal citing " + parenURL + " in the source."
+		for _, cand := range []string{
+			"See " + parenURL + " in the appendix.",
+			"See [Go](" + parenURL + ") in the appendix.",
+			"See " + parenURL + ". in the appendix.",
+		} {
+			if hasInventedURL(cand, parenBody) {
+				rt.Fatalf("grounded paired-paren URL candidate %q must be allowed", cand)
+			}
+			pairedAllowed++
+		}
+		missingParen := strings.TrimSuffix(parenURL, ")")
+		for _, cand := range []string{
+			"See " + missingParen + " in the appendix.",
+			"See [Go](" + missingParen + ") in the appendix.",
+		} {
+			if !hasInventedURL(cand, parenBody) {
+				rt.Fatalf("missing-paren URL candidate %q must be rejected", cand)
+			}
+			missingParenReject++
+		}
+
+		unclosedSourceBody := "Proposal citing [Go](" + parenURL + " in the source."
+		for _, cand := range []string{
+			"See " + missingParen + " in the appendix.",
+			"See [Go](" + missingParen + ") in the appendix.",
+		} {
+			if !hasInventedURL(cand, unclosedSourceBody) {
+				rt.Fatalf("unclosed source link polluted allowlist for candidate %q", cand)
+			}
+		}
+		for _, cand := range []string{
+			"See " + parenURL + " in the appendix.",
+			"See [Go](" + parenURL + ") in the appendix.",
+		} {
+			if hasInventedURL(cand, unclosedSourceBody) {
+				rt.Fatalf("grounded paired-paren URL %q rejected for unclosed source body", cand)
+			}
+		}
+		unclosedSourceNoPollute++
+
+		angleTail := rapid.StringMatching(`[a-z]{2,6}`).Draw(rt, "angleTail")
+		angleSourceBody := "Proposal citing [Go](<" + parenURL + ">) in the source."
+		if hasInventedURL("See [Go](<"+parenURL+">) in the appendix.", angleSourceBody) {
+			rt.Fatalf("grounded angle-bracket link %q must be allowed", parenURL)
+		}
+		for _, cand := range []string{
+			"See [x](<//evil.example/" + angleTail + " (" + inner + ">) in the appendix.",
+			"See [x](<//evil.example/" + angleTail + " (" + inner + "> in the appendix.",
+			"See [x](<" + parenURL + " (" + angleTail + ">) in the appendix.",
+			"See [x](<//evil.example/" + angleTail + "<" + inner + "> in the appendix.",
+			"See [x](<//evil.example/" + angleTail + "<" + inner + ">) in the appendix.",
+			"See [x](<//evil.example/" + angleTail,
+			"See [x](<//evil.example/" + angleTail + "\nin the appendix.",
+			"See [x](<//evil.example/" + angleTail + ") in the appendix.",
+		} {
+			if !hasInventedURL(cand, angleSourceBody) {
+				rt.Fatalf("angle-bracket unclosed destination %q must be rejected", cand)
+			}
+		}
+		angleUnclosedReject++
+
 		schemeCases := []struct {
 			name    string
 			payload string
@@ -156,6 +224,10 @@ func TestRapidURLGroundingEntityAndDangerousSchemes(t *testing.T) {
 		{"entityAllowed", entityAllowed},
 		{"ungroundedReject", ungroundedReject},
 		{"forgedRejected", forgedRejected},
+		{"pairedAllowed", pairedAllowed},
+		{"missingParenReject", missingParenReject},
+		{"unclosedSourceNoPollute", unclosedSourceNoPollute},
+		{"angleUnclosedReject", angleUnclosedReject},
 		{"dangerousRejected", dangerousRejected},
 		{"benignAllowed", benignAllowed},
 	} {
