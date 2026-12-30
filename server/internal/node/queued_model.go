@@ -10,13 +10,11 @@ import (
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelpool"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordwire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/screen"
 )
-
-var errQueuedModelGone = modelpool.ErrQueuedModelGone
-var modelAtRest = modelpool.ModelAtRest
 
 func terminalInputHeld(text string) bool {
 	hint, _ := nodekit.SendNowOffer(text)
@@ -41,6 +39,58 @@ func (n *Node) queuedModelOf(id string) *recordwire.QueuedModel {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.queuedModels[id]
+}
+
+// resumePick is the model pick a resumed Claude start captured before opening its tab. A stored-row pick is settled by
+// instance identity under the record lock; a memory-only pick carries a query that re-checks the shared switch book.
+type resumePick struct {
+	pick          *recordwire.QueuedModel
+	memoryCurrent func(resolved string) bool // nil for a pick stored on the record
+}
+
+// resumeSelection captures the pick prev held before the tab opened; with no stored pick it samples the switch book's
+// memory. The returned context is always non-nil for a resume (its pick may be nil); the query only re-checks that exact
+// memory instance and the absence of a same-id switch, never a newer pick with the same text.
+func (n *Node) resumeSelection(id string, stored *recordwire.QueuedModel) *resumePick {
+	if stored != nil {
+		return &resumePick{pick: stored}
+	}
+	s := n.switches()
+	s.mu.Lock()
+	mem := s.queuedModels[id]
+	var current func(string) bool
+	if mem != nil {
+		ptr := mem
+		current = func(resolved string) bool {
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			if resolved != id || s.queuedModels[id] != ptr {
+				return false
+			}
+			_, switched := s.pending[id]
+			return !switched
+		}
+	}
+	s.mu.Unlock()
+	return &resumePick{pick: mem, memoryCurrent: current}
+}
+
+// finishResumePick settles the memory slot after the start write: a newer instance owns it, so only the captured
+// instance (or an empty slot) and its matching retry are removed; a different current instance is left alone.
+func (n *Node) finishResumePick(id string, pick *recordwire.QueuedModel) {
+	if pick == nil {
+		return
+	}
+	s := n.switches()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !record.ResumePickIsCurrent(s.queuedModels[id], pick) {
+		return
+	}
+	delete(s.queuedModels, id)
+	if retry, ok := s.modelRetries[id]; ok && retry.at == pick.At {
+		delete(s.modelRetries, id)
+	}
 }
 
 func (n *Node) queuedModelRow(id string) *proto.QueuedModel {
@@ -139,7 +189,7 @@ func (n *Node) atRest(id, status string) {
 		}
 	}
 	gone := status == proto.StatusOffline
-	if !expired && (n.restarting(id) || n.isDriving(id) || !gone && (!modelAtRest(status) || time.Now().Before(retry.retryAt))) {
+	if !expired && (n.restarting(id) || n.isDriving(id) || !gone && (!modelpool.ModelAtRest(status) || time.Now().Before(retry.retryAt))) {
 		return
 	}
 	if unlock, ok := n.execution().Writes().TryTake(id); ok {
@@ -189,7 +239,7 @@ type terminalEditPort struct {
 }
 
 func (n *Node) terminalEdits() modelpool.TerminalEdits {
-	return modelpool.NewTerminalEdits(terminalEditPort{updateDeps{n}, modePort{n}}, &n.switches().TerminalPicks, switchMaxAge)
+	return modelpool.NewTerminalEdits(terminalEditPort{updateDeps{n: n, planHistory: n.state}, modePort{n}}, &n.switches().TerminalPicks, switchMaxAge)
 }
 
 func (p terminalEditPort) NoteModes(id, mode, effort string) {

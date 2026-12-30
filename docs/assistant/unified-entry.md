@@ -942,7 +942,8 @@ reuse that acceptance. Canceled, unstarted, placement-changed and older rounds w
 The next comparable plan checks up to 32 recent rounds whose review was accepted while the sample write was
 interrupted, and recovers them from the durable admission, completion and acceptance. It skips expired and
 reopened work. Estimates and their evidence are fixed on the plan. A continuation of an automatic brief inherits its current
-estimate unless given an override. The learned minutes run the same one-shot review clock.
+estimate unless given an override. Automatic estimates stay silent at 1× (#21126) and wake once only at their bounded
+overrun checkpoint (below).
 
 **Lineage.** Same-card continuation and explicit adoption are different operations (#5732, F31):
 
@@ -977,13 +978,19 @@ most 40 scope changes per brief. The response distinguishes the original brief, 
 criteria, and reports the new revision.
 
 **The estimate review clock.** Every automatic dispatch appends a `dispatch` event to the brief's log with its plan,
-round id, estimate and source. At `estimate_clock_at + expect_minutes_now`, the supervisor gets one `estimate_due`
-review cue through the existing supervision digest (urgent spacing, and the usual queue when the supervisor is busy).
+round id, estimate and source, and exposes passive `estimate_due_at = estimate_clock_at + expect_minutes_now`.
+Explicit `expect_minutes` overrides (`override`) raise one `estimate_due` review cue at 1× (`estimate_due_at`).
+Automatic estimates (`learned` and `system_default`) do not wake at 1× (#21126) so short 4–5 minute learned tasks stay
+quiet; instead, they raise one bounded overrun checkpoint via `estimate_due` at
+`estimate_clock_at + min(max(expect_minutes_now × 3, 2 h), 24 h)` (`EstimateCheckpointAt`, #50032), closing the
+multi-hour blind spot before the 24-hour `overdue` floor.
+The cue goes through the existing supervision digest (urgent spacing, and the usual queue when the supervisor is busy).
 It is a request to inspect progress and acceptance criteria, not an overdue judgment. A new dispatch or an actual
-`expect_minutes` change starts a new estimate clock; a criteria-only `task_scope` does not re-arm it. The `estimate_due`
+`expect_minutes` change starts a new estimate clock (and `task_scope` with `expect_minutes` turns it into an explicit
+`override`); a criteria-only `task_scope` does not re-arm it. The `estimate_due`
 event is written only after direct delivery or durable queue admission, including all three leader-delivery paths, so
 a restart before delivery re-derives the cue and a restart after it does not repeat. A done report, pending review,
-owner decision, parked task, closed task or superseded leg suppresses it; a queued old revision is dropped.
+owner decision, `user_check`, parked task, closed task or superseded leg suppresses it; a queued old revision is dropped.
 
 **The clock.** A brief runs to `max(expect_minutes × 3, 24 h)` from when the work was handed out (of the brief, not of
 the latest take-over), or from its latest scope change. Past that with no end (not done, not waiting for review, not
@@ -2014,9 +2021,9 @@ Table `task_plans`: `id`, `conversation`, `tasks` (JSON: each item's `title`, `n
 `continues`, `continues_why`, `started_why`, and the hub's `brief`): "Briefs" above.
 
 - MCP tool `task_plan` (assistant only): accepts a task list. From the main conversation or a direction's lead, start directly unless an item has a request gate or an `owner_step`, or the track confirms every hand-off ("A supervisor's own plan starts at once" above). Elsewhere, start directly if every item is read-only, `user_requested` (with `assistant.start_requested_tasks` enabled; not in a direction's lead that a hand-over of the owner's quoted words was sent into, until the owner next writes there), covered by a `tasks.trust` entry (its directory or one above it), or, in a round the hub started for a scheduled task, covered by that scheduled task's own start grant ("A scheduled task's own start grant" below); otherwise save an `open` plan and emit chat activity.
-  Return the plan ID and each task's state (text). Automatic dispatch is reported as queued, not as proof of an Agent start. An omitted or empty `machine_policy` is treated as fixed for launcher health, quota refusal and placement health (including old saved plans without the field); only explicit `flexible` performs ordinary rerouting. The policy survives storage, card edits and retry. Fixed tasks fail on their own target and can retry there after health recovery. Under `dynamic_slots: "on"` and `spill: "on_refusal"`, a newly saved plan whose policy is omitted can use the separate refusal-spill path, but explicit `fixed` and plans that already persist `fixed` (including pre-upgrade defaults) cannot; local-bound and other pinned work never spills.
+  Return the plan ID and each task's state (text). Automatic dispatch is reported as queued, not as proof of an Agent start. An omitted or empty `machine_policy` is treated as fixed for launcher health, quota refusal and placement health (including old saved plans without the field); only explicit `flexible` performs ordinary rerouting. The policy survives storage, card edits and retry. Fixed tasks fail on their own target and can retry there after health recovery. Under `dynamic_slots: "on"` and `spill: "on_refusal"`, a newly saved plan whose policy is omitted can use the separate refusal-spill path; `spill: "proactive"` additionally moves such portable work before its first claim when a fully compatible healthy candidate has at least two more dynamic free slots. Explicit `fixed` and plans that already persist `fixed` (including pre-upgrade defaults) cannot use either spill path; local `existing`, prepared, Space and other pinned work never spills, and all candidate constraints still apply.
 
-  `assistant.admission` also accepts `dynamic_slots` (`off`, `shadow` by default, or `on`), `spill` (`off` by default or `on_refusal`, active only with dynamic slots on), and `repo_paths` (repository remote to computer id/name to absolute checkout path). Optional per-computer `external_signals` set freshness and the host low-watermark threshold for node-reported heavy-task peak and parent-memory summaries; node-local signal paths never pass through the Hub, and missing, stale or older-node samples fail open. Recommendation headroom exposes the resolved `free_slots` estimate. See `docs/server/launcher-health.md`, “Dynamic slots, spill and repository paths” and “Optional external memory signals”, for path validation, matching and the full compatibility contract.
+  `assistant.admission` also accepts `dynamic_slots` (`off`, `shadow` by default, or `on`), `spill` (`off` by default, `on_refusal`, or `proactive`, active only with dynamic slots on), and `repo_paths` (repository remote to computer id/name to absolute checkout path). Optional per-computer `external_signals` set freshness and the host low-watermark threshold for node-reported heavy-task peak and parent-memory summaries; node-local signal paths never pass through the Hub, and missing, stale or older-node samples fail open. Recommendation headroom exposes the resolved `free_slots` estimate. See `docs/server/launcher-health.md`, “Dynamic slots, spill and repository paths” and “Optional external memory signals”, for path validation, matching and the full compatibility contract.
 - After a read-only inventory, the Assistant can propose requested cleanup with one Start card when the targets, scope
   and effects are clear. The plan brief shows what the owner is approving. Every plan containing `owner_step: irreversible`
   waits for the owner's Start, including in autonomous mode. A change to the work or its target needs a new plan and
