@@ -771,7 +771,7 @@ test("webRequest handlers and probeContents tracking are still cleared even if p
   fixture.assertCleaned();
 });
 
-test("seeded lifecycle interleavings settle cleanly without stalling webRequest callbacks or leaking handlers", async t => {
+test("seeded overlapping probe interleavings settle cleanly without stalling webRequest callbacks or leaking handlers", async t => {
   const fixture = await routeSessionFixture(t);
   const owners = new SessionHandlerOwners<MockSession>();
   const probeContents = new WeakSet<object>();
@@ -779,26 +779,30 @@ test("seeded lifecycle interleavings settle cleanly without stalling webRequest 
 
   for (let seed = 1; seed <= 80; seed++) {
     const next = seeded(seed);
-    const live = next(2) === 1;
+    const initiallyLive = next(2) === 1;
+    let live = initiallyLive;
     let ownerToken: object | undefined;
     const hubBeforeRequest: BeforeRequestHandler = (_d, cb) => cb({ cancel: false });
     const hubCertProc: CertVerifyProc = (_r, cb) => cb(0);
     const hubPermCheck: PermissionCheckHandler = sender => !(sender && probeContents.has(sender as object));
-    if (live) {
+    const claimLive = () => {
+      if (ownerToken) return;
       ownerToken = owners.claim(realHubSession);
       realHubSession.webRequest.onBeforeRequest(hubBeforeRequest);
       realHubSession.setCertificateVerifyProc(hubCertProc);
       realHubSession.setPermissionCheckHandler(hubPermCheck);
-    }
+      live = true;
+    };
+    if (initiallyLive) claimLive();
 
-    const abort = new AbortController();
+    const aborts = [new AbortController(), new AbortController()];
     let resolvePin!: () => void;
     let rejectPin!: (error: Error) => void;
-    let applyPinCalled = false;
+    let applyPinCalls = 0;
     const pinMode = next(3);
     const pinPromise = new Promise<void>((res, rej) => { resolvePin = res; rejectPin = rej; });
-    const result = fixture.confirmRouteSession(target, abort.signal, () => {
-      applyPinCalled = true;
+    const results = aborts.map(abort => fixture.confirmRouteSession(target, abort.signal, () => {
+      applyPinCalls++;
       if (pinMode === 0) throw new Error("sync pin error");
       return pinPromise;
     }, {
@@ -807,58 +811,72 @@ test("seeded lifecycle interleavings settle cleanly without stalling webRequest 
         probeContents.add(contents);
         return () => { probeContents.delete(contents); };
       },
-    });
-    if (live) {
-      assert.equal(applyPinCalled, false, `seed ${seed}: live session must never call applyPin`);
+    }));
+    if (initiallyLive) {
+      assert.equal(applyPinCalls, 0, `seed ${seed}: live session must never call applyPin`);
       pinPromise.catch(() => {});
     }
-    const window = fixture.windows.at(-1)!;
-    const mainFrame = window.webContents.mainFrame;
-    const upgrade = {
+    if (seed % 3 === 0) aborts[0]!.abort();
+    const windows = [fixture.windows.at(-2)!, fixture.windows.at(-1)!];
+    const upgrades = windows.map(window => ({
       webContentsId: window.webContents.id,
-      frame: mainFrame,
+      frame: window.webContents.mainFrame,
       initiatorOrigin: target.url.origin,
       resourceType: "webSocket",
       url: websocketURL,
       statusCode: 101,
-    };
+    }));
 
     const actions = [
       () => { if (pinMode === 1) resolvePin(); else if (pinMode === 2) rejectPin(new Error("async pin error")); },
-      () => abort.abort(),
-      () => window.webContents.emit("render-process-gone"),
-      () => {
-        Object.defineProperty(window.webContents, "mainFrame", {
-          configurable: true,
-          get() { throw new Error("Object has been destroyed"); },
-        });
-        window.webContents.emit("destroyed");
-      },
-      () => window.webContents.emit("did-fail-load", {}, -20, "blocked", "https://other.example/", false),
-      () => window.webContents.emit("did-fail-load", {}, -105, "failed", target.url.href, true),
-      () => {
-        try { fixture.blocksResponse(upgrade, window); } catch (err) {
-          if (!(err instanceof assert.AssertionError)) throw err;
-        }
-      },
+      () => aborts[0]!.abort(),
+      () => aborts[1]!.abort(),
+      claimLive,
+      ...windows.flatMap((window, index) => [
+        () => window.webContents.emit("render-process-gone"),
+        () => {
+          Object.defineProperty(window.webContents, "mainFrame", {
+            configurable: true,
+            get() { throw new Error("Object has been destroyed"); },
+          });
+          window.webContents.emit("destroyed");
+        },
+        () => window.webContents.emit("did-fail-load", {}, -20, "blocked", "https://other.example/", false),
+        () => window.webContents.emit("did-fail-load", {}, -105, "failed", target.url.href, true),
+        () => {
+          try { fixture.blocksResponse(upgrades[index]!, window); } catch (err) {
+            if (!(err instanceof assert.AssertionError)) throw err;
+          }
+        },
+      ]),
     ];
     for (let step = 0; step < 5; step++) {
-      actions[next(actions.length)]!();
+      if (seed % 4 === 0 && step === 2) claimLive();
+      else actions[next(actions.length)]!();
       await Promise.resolve();
+    }
+    if (seed % 2 === 0) {
+      aborts[0]!.abort();
+      aborts[1]!.abort();
     }
     if (pinMode === 1) resolvePin();
     else if (pinMode === 2) rejectPin(new Error("async pin error"));
-    abort.abort();
+    aborts[0]!.abort();
+    aborts[1]!.abort();
 
-    const verified = await result;
-    assert.equal(typeof verified, "boolean", `seed ${seed}`);
-    assert.equal(probeContents.has(window.webContents), false, `seed ${seed}`);
-    fixture.assertCleaned(window, { liveSession: live });
+    const verified = await Promise.all(results);
+    await new Promise<void>(resolve => setImmediate(resolve));
+    for (const [index, result] of verified.entries()) {
+      assert.equal(typeof result, "boolean", `seed ${seed}, probe ${index}`);
+      const window = windows[index]!;
+      assert.equal(probeContents.has(window.webContents), false, `seed ${seed}, probe ${index}`);
+      fixture.assertCleaned(window, { liveSession: live });
+    }
     if (live) {
       assert.equal(realHubSession.beforeRequest, hubBeforeRequest, `seed ${seed}`);
       assert.equal(realHubSession.certificateVerifyProc, hubCertProc, `seed ${seed}`);
       assert.equal(realHubSession.permissionCheck, hubPermCheck, `seed ${seed}`);
-      assert.equal(realHubSession.closedConnections, 0, `seed ${seed}`);
+      if (initiallyLive) assert.equal(realHubSession.closedConnections, 0, `seed ${seed}`);
       if (ownerToken) owners.release(realHubSession, ownerToken);
       realHubSession.webRequest.onBeforeRequest(null);
       realHubSession.setCertificateVerifyProc(null);
