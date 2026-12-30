@@ -1,9 +1,6 @@
 import { appSocketReady, isOpen } from "../lib/store";
-import {
-  clearFirstScreenStall,
-  publishFirstScreenStall,
-} from "../lib/first-screen-watchdog";
-import { FirstScreenWatchdog, newAnonymousNavigationID } from "../lib/first-screen-watchdog-engine";
+import { setFirstScreenStall } from "../lib/first-screen-watchdog";
+import { FirstScreenWatchdog, firstScreenPhase, newAnonymousNavigationID } from "../lib/first-screen-watchdog-engine";
 
 const POLL_MS = 250;
 let timer: ReturnType<typeof setInterval> | null = null;
@@ -15,13 +12,13 @@ function sync(): void {
   const routeKey = host?.dataset.firstScreenRoute ?? "";
   if (navigationKey !== routeKey) {
     watchdog?.dispose();
-    clearFirstScreenStall();
+    setFirstScreenStall(null);
     navigationKey = routeKey;
     watchdog = new FirstScreenWatchdog({
       navigationId: newAnonymousNavigationID(),
       visible: document.visibilityState === "visible",
       onStall: (phase, id) => {
-        publishFirstScreenStall({ navigationID: id, phase });
+        setFirstScreenStall({ navigationID: id, phase });
         void import("../lib/diagnostic-report-queue").then((m) => {
           m.sharedDiagnosticReportQueue().enqueue(
             { reason: "first_screen_stall", phase, nav_id: id },
@@ -32,12 +29,14 @@ function sync(): void {
     });
   }
   watchdog?.setVisible(document.visibilityState === "visible");
-  watchdog?.update({
+  const readiness = {
     routeReady: Boolean(host?.querySelector("[data-first-screen-content]")),
     socketOpen: isOpen(),
     helloReceived: appSocketReady(),
     criticalDataReady: host?.dataset.criticalReady === "true",
-  });
+  };
+  watchdog?.update(readiness);
+  if (firstScreenPhase(readiness) === null) setFirstScreenStall(null);
 }
 
 /** Starts the post-mount controller once. Its bundle stays out of the startup chunk. */

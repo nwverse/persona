@@ -1,9 +1,22 @@
-import {
-  FIRST_SCREEN_STALL_MS,
-  firstScreenPhase,
-  type FirstScreenPhase,
-  type FirstScreenReadiness,
-} from "./first-screen-watchdog";
+import type { FirstScreenPhase } from "./first-screen-watchdog";
+
+export const FIRST_SCREEN_STALL_MS = 15_000;
+
+export interface FirstScreenReadiness {
+  routeReady: boolean;
+  socketOpen: boolean;
+  helloReceived: boolean;
+  criticalDataReady: boolean;
+}
+
+/** Returns the visible blocker in priority order, or null once the first screen is ready. */
+export function firstScreenPhase(readiness: FirstScreenReadiness): FirstScreenPhase | null {
+  if (!readiness.routeReady) return "lazy_route";
+  if (!readiness.socketOpen) return "ws_not_open";
+  if (!readiness.helloReceived) return "ws_open_no_hello";
+  if (!readiness.criticalDataReady) return "initial_data_pending";
+  return null;
+}
 
 export interface FirstScreenWatchdogOptions {
   navigationId: string;

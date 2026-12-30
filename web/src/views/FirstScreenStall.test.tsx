@@ -23,7 +23,7 @@ vi.mock("./machines/devices-actions-placements", () => ({
 
 import { ConnectionPill } from "./ConnectionPill";
 import { NO_LINK } from "../lib/connection";
-import { clearFirstScreenStall, publishFirstScreenStall } from "../lib/first-screen-watchdog";
+import { setFirstScreenStall } from "../lib/first-screen-watchdog";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -32,7 +32,7 @@ let host: HTMLDivElement;
 
 beforeEach(() => {
   mocks.reload.mockReset();
-  clearFirstScreenStall();
+  setFirstScreenStall(null);
   host = document.createElement("div");
   document.body.append(host);
   root = createRoot(host);
@@ -41,7 +41,7 @@ beforeEach(() => {
 afterEach(() => {
   act(() => root.unmount());
   host.remove();
-  clearFirstScreenStall();
+  setFirstScreenStall(null);
 });
 
 describe("first-screen stall retry", () => {
@@ -52,7 +52,7 @@ describe("first-screen stall retry", () => {
     expect(host.querySelector("[data-first-screen-stall]")).toBeNull();
 
     act(() => {
-      publishFirstScreenStall({ navigationID: "nav-1", phase: "ws_not_open" });
+      setFirstScreenStall({ navigationID: "nav-1", phase: "ws_not_open" });
     });
     const retry = host.querySelector("[data-first-screen-stall]");
     expect(retry?.getAttribute("data-phase")).toBe("ws_not_open");
