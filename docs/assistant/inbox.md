@@ -301,7 +301,10 @@ visible on its own, and the original is still accessible by its ID.
 Different groups or people with identical display names can send identical
 text in the same minute. Without a shared upstream ID, the manager cannot tell
 these cases apart when only one candidate per source is present. The match
-therefore affects list visibility only and keeps each original record.
+keeps each original record. Besides list visibility, it affects only automatic
+forwarding to a task: when both rows go to the same task, the text is sent there
+once. In such a collision the task gets the identical text from one of the two
+senders, and both rows' records remain.
 
 ## Docs: mentions in sheets, bases, and documents (2026-10-31)
 
