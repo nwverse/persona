@@ -2,10 +2,9 @@ import { appSocketReady, isOpen } from "../lib/store";
 import {
   clearFirstScreenStall,
   firstScreenInput,
-  newAnonymousNavigationID,
   publishFirstScreenStall,
 } from "../lib/first-screen-watchdog";
-import { FirstScreenWatchdog } from "../lib/first-screen-watchdog-engine";
+import { FirstScreenWatchdog, newAnonymousNavigationID } from "../lib/first-screen-watchdog-engine";
 
 const POLL_MS = 250;
 let timer: ReturnType<typeof setInterval> | null = null;

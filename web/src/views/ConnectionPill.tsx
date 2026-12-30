@@ -97,7 +97,7 @@ function CompatRecoveryPill({ issue, deps }: { issue: ClientCompatRefusal; deps?
 export function ConnectionPillView({ conn, link, open, onToggle, details, containerRef, allowDetails = true, stalledPhase = null, deps }: ConnectionPillViewProps) {
   const phase = connPhase(conn, link);
   const stalled = stalledPhase !== null;
-  const title = stalled ? t("app.first_screen_stall_action") : phaseTitle(phase);
+  const title = stalled ? t("app.retry") : phaseTitle(phase);
   return (
     <div ref={containerRef} className="pointer-events-auto relative flex flex-col items-center">
       {allowDetails ? (

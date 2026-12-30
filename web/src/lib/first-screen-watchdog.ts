@@ -75,21 +75,3 @@ export function firstScreenPhase(readiness: FirstScreenReadiness): FirstScreenPh
   if (!readiness.criticalDataReady) return "initial_data_pending";
   return null;
 }
-
-function randomPageID(): string {
-  try {
-    const bytes = new Uint8Array(6);
-    globalThis.crypto.getRandomValues(bytes);
-    return Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
-  } catch {
-    return Math.random().toString(16).slice(2, 14).padEnd(12, "0");
-  }
-}
-
-let pageLoadID = "";
-
-/** Combines one random per-page-load prefix with a fresh random token for each SPA navigation. */
-export function newAnonymousNavigationID(): string {
-  if (!pageLoadID) pageLoadID = randomPageID();
-  return `${pageLoadID}-${randomPageID()}`;
-}
