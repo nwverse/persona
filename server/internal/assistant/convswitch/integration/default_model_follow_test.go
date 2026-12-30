@@ -100,9 +100,14 @@ func setFollowDefault(t *testing.T, r *relayRig, revision int64, model, effort s
 // observing the conversation before capture/record finishes.
 func waitForOwnerLedger(t *testing.T, r *relayRig, clientMsgID string) {
 	t.Helper()
+	waitForOwnerLedgerSession(t, r, "chat", clientMsgID)
+}
+
+func waitForOwnerLedgerSession(t *testing.T, r *relayRig, session, clientMsgID string) {
+	t.Helper()
 	deadline := time.Now().Add(20 * time.Second)
 	for time.Now().Before(deadline) {
-		exists, err := r.st.TurnExecutionExists(t.Context(), "server", "chat", clientMsgID)
+		exists, err := r.st.TurnExecutionExists(t.Context(), "server", session, clientMsgID)
 		if err != nil {
 			t.Fatalf("check owner ledger: %v", err)
 		}
