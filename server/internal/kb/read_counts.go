@@ -42,7 +42,7 @@ func (c *readCounts) add(event int) {
 	start := now.Truncate(time.Minute)
 	var previous time.Time
 	var totals readTotals
-	if start != c.start {
+	if start.After(c.start) {
 		previous, totals = c.start, c.totals
 		c.start, c.totals = start, readTotals{}
 		time.AfterFunc(start.Add(time.Minute).Sub(now), func() { c.flush(start) })
@@ -57,6 +57,13 @@ func (c *readCounts) add(event int) {
 func (c *readCounts) flush(start time.Time) {
 	c.mu.Lock()
 	if start != c.start {
+		c.mu.Unlock()
+		return
+	}
+	// Timers use elapsed time. If the wall clock ran slower, flushing now
+	// would split the last requests of this minute into a second line.
+	if remaining := time.Until(start.Add(time.Minute)); remaining > 0 {
+		time.AfterFunc(remaining, func() { c.flush(start) })
 		c.mu.Unlock()
 		return
 	}

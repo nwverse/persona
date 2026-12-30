@@ -41,6 +41,11 @@ func TestReadCountsPerActiveMinute(t *testing.T) {
 			})
 		}
 		wg.Wait()
+		c.flush(first) // elapsed timer fired before the wall-clock boundary
+		if len(emitted) != 0 {
+			t.Fatal("early timer split an active minute")
+		}
+		c.add(projectRequest)
 		<-time.After(time.Minute + time.Second)
 		synctest.Wait()
 		c.add(chatRequest)
@@ -48,7 +53,7 @@ func TestReadCountsPerActiveMinute(t *testing.T) {
 		<-time.After(3 * time.Minute)
 		synctest.Wait()
 		if !slices.Equal(windows, []time.Time{first, first.Add(time.Minute)}) ||
-			!slices.Equal(emitted, []readTotals{{32, 64, 96, 128, 160, 192}, {chatRequest: 1}}) {
+			!slices.Equal(emitted, []readTotals{{33, 64, 96, 128, 160, 192}, {chatRequest: 1}}) {
 			t.Fatalf("windows %v, counts %v", windows, emitted)
 		}
 	})
