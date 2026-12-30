@@ -42,7 +42,7 @@ compile_steps() {
 build_tags_steps() {
   # Build release-tagged programs for the current Go target and darwin/arm64 concurrently, then run the tunnel tests
   # exercising the tailscale.com subset selected by server/build-tags.txt.
-  ci_run 'Server programs with build-tags.txt' 600 bash -c 'cd server && t="$(cat build-tags.txt)" && go build -tags "$t" ./cmd/... & p1=$!; GOOS=darwin GOARCH=arm64 go build -tags "$t" ./cmd/... & p2=$!; rc=0; wait "$p1" || rc=$?; wait "$p2" || rc=$?; exit "$rc"'
+  ci_run 'Server programs with build-tags.txt' 600 bash -ec 'cd server; t="$(cat build-tags.txt)"; go build -tags "$t" ./cmd/... & p1=$!; GOOS=darwin GOARCH=arm64 go build -tags "$t" ./cmd/... & p2=$!; rc=0; wait "$p1" || rc=$?; wait "$p2" || rc=$?; exit "$rc"'
   ci_run 'Tunnel tests with build-tags.txt' 300 bash -c 'cd server && go test -tags "$(cat build-tags.txt)" -count=1 -timeout=4m ./internal/buildtags/... ./internal/tunnel/...'
 }
 
