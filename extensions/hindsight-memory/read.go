@@ -324,6 +324,9 @@ func (e *engine) recall(ctx context.Context, p recallRequest) (recallResult, err
 		"tag_groups": groups,
 		"include":    map[string]any{"source_facts": map[string]int{"max_tokens": p.MaxTokens}},
 	}
+	if floor := cfg.RecallMinScore; floor != nil && *floor > 0 {
+		query["min_scores"] = map[string]float64{"reranker": *floor}
+	}
 	if p.held != nil {
 		res = *p.held
 	} else if err := b.client.request(ctx, http.MethodPost, b.path+"/memories/recall", query, &res); err != nil || res.Results == nil {

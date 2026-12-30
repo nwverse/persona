@@ -1692,10 +1692,10 @@ func TestHindsightPurgeSkipsUnmanagedModel(t *testing.T) {
 func TestHindsightRecallOptions(t *testing.T) {
 	f, e := newFake(t)
 	retainComplete(t, e, fixtureRetain("default", "world", "atlas", "Synthetic gate code", 1))
-	for _, tc := range []struct{ settings, rerank string }{
-		{`{}`, `{"prune":true}`},
-		// Hindsight alone decides how much is relevant. A saved floor has no effect.
-		{`{"recall_rerank_prune":false,"recall_min_score":1.08}`, `{"prune":false}`},
+	for _, tc := range []struct{ settings, rerank, floor string }{
+		{`{}`, `{"prune":true}`, `{"reranker":0.25}`},
+		{`{"recall_rerank_prune":false,"recall_min_score":0.4}`, `{"prune":false}`, `{"reranker":0.4}`},
+		{`{"recall_min_score":0}`, `{"prune":true}`, ""},
 	} {
 		cfg := config{Endpoint: e.cfg.Endpoint, Enabled: true, OwnerID: e.cfg.OwnerID}
 		if err := json.Unmarshal([]byte(tc.settings), &cfg); err != nil {
@@ -1710,7 +1710,7 @@ func TestHindsightRecallOptions(t *testing.T) {
 		f.mu.Lock()
 		body := f.recallBodies[len(f.recallBodies)-1]
 		f.mu.Unlock()
-		if _, floor := body["min_scores"]; floor || string(body["rerank"]) != tc.rerank {
+		if string(body["rerank"]) != tc.rerank || string(body["min_scores"]) != tc.floor {
 			t.Errorf("unexpected options for %s: %s %s", tc.settings, body["rerank"], body["min_scores"])
 		}
 	}
