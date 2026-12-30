@@ -350,8 +350,7 @@ func nucleus4KResident(cands []Candidate, _ int, asOfDay string, wantTrace bool,
 			extraPool = append(extraPool, c)
 			continue
 		}
-		if c.FromLedger && c.LedgerStatus == entry.LedgerStatusActive &&
-			(c.UserEdited || entry.HasExplicitConfirmation(c.Origin, c.ConfirmedBy, c.HardReason)) {
+		if nucleus4KIsCatalogCandidate(c) {
 			probe := Entry{ruleExecutors: []string{"main", "leader"}}
 			if len(c.ruleExecutors) > 0 {
 				probe.Who = &settle.WireWho{Mode: settle.WireModeLimited, Executors: c.ruleExecutors}
@@ -565,6 +564,11 @@ func deriveCandidateDomain(c Candidate) string {
 		Subjects: c.Subjects,
 		Text:     c.Text,
 	})
+}
+
+func nucleus4KIsCatalogCandidate(c Candidate) bool {
+	return c.FromLedger && c.LedgerStatus == entry.LedgerStatusActive &&
+		(c.UserEdited || entry.HasExplicitConfirmation(c.Origin, c.ConfirmedBy, c.HardReason))
 }
 
 // nucleus4KIsGeneralOverviewProfile admits only the overview-generated
