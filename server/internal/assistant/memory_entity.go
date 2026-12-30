@@ -255,27 +255,7 @@ func (s *Service) checkDreamStyleOriginBlocked(
 	if err := s.ensureTodosLoaded(ctx); err != nil {
 		return true
 	}
-	var related []Todo
-	s.todos.mu.RLock()
-	for _, t := range s.todos.todos {
-		if t == nil {
-			continue
-		}
-		matched := t.Origin == session || (t.Supervision != nil && t.Supervision.Supervisor == session)
-		if !matched {
-			for _, ag := range t.Agents {
-				if ag.SessionID == session {
-					matched = true
-					break
-				}
-			}
-		}
-		if matched {
-			related = append(related, *t)
-		}
-	}
-	s.todos.mu.RUnlock()
-	for _, t := range related {
+	for _, t := range s.todos.sessionTodos(session) {
 		for _, sp := range t.Spaces {
 			if strings.TrimSpace(sp.Space) != "" {
 				return true
