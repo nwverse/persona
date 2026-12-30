@@ -200,8 +200,7 @@ type recallResult struct {
 }
 
 type recallResponse struct {
-	conversations []labeledEntry
-
+	extra   []labeledEntry
 	Results []providerMemory          `json:"results"`
 	Facts   map[string]providerMemory `json:"source_facts"`
 }
@@ -750,13 +749,13 @@ func (e *engine) answerEntries(ctx context.Context, env entriesEnvelope) (entrie
 	entries := []wire.MemoryEntry{}
 	var labels []entryLabels
 	if extra != nil {
-		res.response.conversations = conversationResults(extraCtx, extra)
+		res.response.extra = conversationResults(extraCtx, extra)
 	}
-	for _, row := range res.response.conversations {
+	for _, row := range res.response.extra {
 		entries = append(entries, row.MemoryEntry)
 		labels = append(labels, row.entryLabels)
 	}
-	for i, c := range res.Candidates {
+	for _, c := range res.Candidates {
 		// A legacy host can only recheck a single source and cannot
 		// distinguish a synthesis from a fact.
 		observation := c.Kind == "entity_state"
@@ -768,7 +767,7 @@ func (e *engine) answerEntries(ctx context.Context, env entriesEnvelope) (entrie
 		if origin == "main" {
 			origin = ""
 		}
-		entry := wire.MemoryEntry{Topic: c.Topic, ID: "hs-" + digest([]any{a.partition, c.ID}), Text: c.Text, Status: "active", OriginSpace: origin, Categories: c.Categories, Layer: "fact", Domain: "work", Rank: 1000 - i, SourceRef: c.Sources[0].ID}
+		entry := wire.MemoryEntry{Topic: c.Topic, ID: "hs-" + digest([]any{a.partition, c.ID}), Text: c.Text, Status: "active", OriginSpace: origin, Categories: c.Categories, Layer: "fact", Domain: "work", SourceRef: c.Sources[0].ID}
 		if _, err := time.Parse(time.RFC3339Nano, c.Mentioned); err == nil {
 			entry.UpdatedAt = c.Mentioned
 		}
@@ -792,9 +791,12 @@ func (e *engine) answerEntries(ctx context.Context, env entriesEnvelope) (entrie
 			labels = append(labels, entryLabels{spaceID, c.Project, canonicalVisibility(c.Visibility)})
 		}
 	}
+	for i := range entries {
+		entries[i].Rank = 1000 - i
+	}
 	start := 0
 	fingerprint := digest([]any{env.ContractVersion, env.DatasetID, env.Scope, env.Project, env.Visibility, env.Topic, spaceID, a.Visibility, a.Scopes, p.Query, p.Domain, p.Layers, entries, labels})
-	if len(res.response.conversations) > 0 {
+	if len(res.response.extra) > 0 {
 		fingerprint = digest([]any{fingerprint, env.CallerScene, cfg.ConversationEnabled, cfg.ConversationBank, cfg.Projects, cfg.ConversationIDs, cfg.Forget, cfg.RecallMinScore})
 	}
 	if p.AllSharedProjects {

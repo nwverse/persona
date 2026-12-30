@@ -12,7 +12,6 @@ const client = new HindsightClient({ baseUrl: endpoint, maxAttempts: 1 })
 const hook = fileURLToPath(import.meta.resolve('@vectorize-io/hindsight-coding-agents/dist/claude-stop-hook.js'))
 const valid = id => typeof id === 'string' && /^[a-zA-Z0-9_-]{1,110}$/.test(id)
 const tag = project => project ? 'project:' + project : 'owner:main'
-
 async function remove(id) {
   const url = endpoint + '/v1/default/banks/' + bank + '/documents/' + encodeURIComponent('conversation:' + id)
   const response = await fetch(url, { method: 'DELETE', redirect: 'error', signal: AbortSignal.timeout(5000) })

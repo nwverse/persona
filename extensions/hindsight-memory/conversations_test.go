@@ -117,6 +117,9 @@ func TestConversationLegacyIsolation(t *testing.T) {
 	if json.Unmarshal([]byte(read()), &got) != nil || len(got.Entries) != 2 || got.Entries[1].Text != "standing" || got.Entries[0].SourceRef != "conversation:root" {
 		t.Error("conversation must precede the original answer")
 	}
+	if got.Entries[0].Rank <= got.Entries[1].Rank {
+		t.Errorf("host rank reverses the conversation and legacy entry: %d <= %d", got.Entries[0].Rank, got.Entries[1].Rank)
+	}
 	p.Limit = 1
 	pages := readLikeHost(t, e, p)
 	if len(pages) != 2 || len(pages[0].Entries) != 1 || len(pages[1].Entries) != 1 || pages[0].Entries[0].Text != "new" || pages[1].Entries[0].Text != "standing" || pages[1].After != "" {
@@ -168,7 +171,7 @@ func TestConversationByteCursor(t *testing.T) {
 		t.Fatal("missing original entry")
 	}
 	for i, r := range rows {
-		if all[i].ID != r.ID {
+		if all[i].ID != r.ID || all[i].Rank <= all[i+1].Rank {
 			t.Fatal("conversation order changed")
 		}
 	}

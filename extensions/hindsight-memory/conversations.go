@@ -217,12 +217,10 @@ func (c *conversations) lookup(ctx context.Context, p entriesEnvelope) <-chan []
 }
 
 func conversationResults(ctx context.Context, ch <-chan []labeledEntry) []labeledEntry {
-	if ch != nil {
-		select {
-		case rows := <-ch:
-			return rows
-		case <-ctx.Done():
-		}
+	select {
+	case rows := <-ch:
+		return rows
+	case <-ctx.Done():
+		return nil
 	}
-	return nil
 }
