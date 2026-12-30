@@ -544,7 +544,6 @@ repair worker may not edit baselines (`docs/operations/main-verification.md`), s
 | Web hard-coded text | CJK strings per `web/src` file | `web/src/i18n/hardcoded-baseline.json` | `web/src/i18n/catalog.test.ts` (web lane) | `UPDATE_I18N_BASELINE=1` |
 | Prompt sizes | bytes per instruction section, tool description and supervision event | `server/internal/assistant/testdata/prompt_sizes.json` | `TestPromptSizeRatchet` (server lane) | `PROMPT_SIZE_UPDATE=1` |
 | Inbox book readers | places per file that reach the Inbox's in-memory book | `inboxBookReaders` in `server/internal/archguard/inbox_slice_test.go` | `TestInboxBookStaysInTheInbox` (server lane) | by hand |
-| Inbox holds | the root's functions that hold the Inbox's items | `server/internal/archguard/testdata/inbox_hold.txt` and `inboxHoldMost` | `TestInboxHoldsAreListed` (server lane) | by hand |
 | Domain rules | the domain rules' findings per package in server code that predates them, and the application and library packages' exported-field records, named primitive types (adapters' too), `DoneAt` / `DoneBy` writes and uses of an adapter's `Wire` (`docs/server/architecture.md` "Domain model"; its strict rule `contract-bare-id` takes no count and reads the Wire types row's baseline instead: a bare `*ID` field of a contract package fails unless its name is in `scripts/ci/wire_types_baseline.json`) | `server/internal/archguard/testdata/domain_layers/baseline.txt` | `TestDomainLayers` (server lane; check-fast, with its merge base) and each declared package's `rules_test.go` | `DOMAIN_LAYERS_UPDATE=1`, which also takes an allowance whose type landed into its count; `scripts/test/name_freezes.py pending --write --only domain_layers_baseline`, on a checkout of `main`, drops one whose PRs closed; `scripts/test/name_freezes.py moves` carries a moved package's lines |
 | Wire types | weak types in the contract packages (`server/internal/archguard/testdata/contracts.txt`) and the hub's handlers: bare `string` enum and `*ID` fields, `map[string]any`, `json.RawMessage`, `*time.Time` / `*bool` / `*string` `*Error` fields, inline `map[string]any{"type": ...}` events, `writeJSON(map...)` calls, `.Call(ctx, "literal", ...)`; counted with `go/parser` by `server/internal/archguard/wirecount`, as names with an occurrence count and no package, so a type that moves between packages is neutral; the baseline's `wide` counts (the same field names over every non-test package under `server/internal`, modules included) also make a field lifted into a contract package from a Core package or a module neutral, while a field written anew raises both and fails; a rename is a new name (lower the old, add an exception) | `scripts/ci/wire_types_baseline.json` | `scripts/ci/wire_types_ratchet.py` (guards job); `scripts/hooks/merge-pr.sh` counts the merge result with `scripts/ci/merge_wire_types.py` and refuses a weak name the base does not already fail; with a base, both refuse an exception that adds room (an exception may only replace a name the change removed). The default count backend runs the Go counter with `go test -run ^TestEmit$`; `--counts-file` (or the `WIRE_COUNTS_FILE` environment variable) instead reads the JSON document `wirecount.TestEmit` writes to `WIRE_COUNTS_OUT`, validates it and runs the same comparison without spawning Go, so the count can be produced on a Go-capable gate runner and consumed on a machine that never compiles Go; CI, `guards.sh` and the merge gate keep the Go default (#23480) | `--update`; an exception that must stay goes in the baseline's `exceptions` with a PR reference and a reason; `--counts-file <counts.json>` for the artifact backend |
 | Apple design rules | per Swift file: `SecureField(` outside `SecretEntry.swift`, `AppStyle.current` outside `apple/Shared/Design` and `apple/Persona/DesignSystem`, `.launchPersona(` in the UI tests; the same file holds the zero-count rules (no direct glass, no branch on `AppStyle`, every UI-test launch pins a style) | `scripts/test/apple_design_rules_baseline.json` | `scripts/test/test_apple_design_rules.py` (scripts lane) | `--update` |
@@ -1423,7 +1422,7 @@ already holds that lock outside its timeout.
 (`scripts/ci/apple.sh`), release (`scripts/release/release.sh`) or the UI tests (`scripts/app/ui-test.sh`):
 
 - **No watch app or share extension.** It generates the project with `PERSONA_LEAN_DEV_BUILD=YES`, so
-  `apple/lean-dev-build.yml` takes the watch app (with its widgets and the watchOS `PersonaWire`) and the share extension
+  `apple/lean-dev-build.yml` takes the watch app (with its widgets and watchOS packages) and the share extension
   out of the iPhone app's dependencies, which `apple/watch-and-share.yml` adds; `Shared/` is then compiled for the iPhone
   app and its other extensions only. The app needs neither: WatchConnectivity finds no watch app, and Share › Persona is
   not offered. `--with-watch` builds and embeds both, for anything on the watch or in the share sheet
@@ -1450,13 +1449,13 @@ already holds that lock outside its timeout.
   their SDK, signing, graph and testability settings differ. `scripts/test/test_apple_offline_project.py` checks both
   profiles and generates and inspects the full project when `xcodegen` is installed; the ordinary project still
   embeds all four targets.
-- **A lean build says when it skipped what the branch changed.** The watch app compiles all of `apple/Shared/` and the
-  `PersonaWire` package (`apple/Packages/PersonaWire/`) for watchOS 10, the share extension compiles them as an app
-  extension, and no hosted CI runs on a PR, so with lean builds alone a change that breaks either would first fail on
-  `main`. When the branch, against its merge base with `origin/main` and with uncommitted and new files counted, changes
-  `apple/Shared/`, `apple/Packages/PersonaWire/`, `apple/PersonaWatch/`, `apple/PersonaWatchWidgets/` or
-  `apple/PersonaShare/`, `sim.sh` prints one line naming the check (`scripts/app/lean-build-note.sh`):
-  `./scripts/app/sim.sh --with-watch` when `Shared/`, `PersonaWire` or the share extension changed (the extension has
+- **A lean build says when it skipped what the branch changed.** The watch app compiles `apple/Shared/`, `PersonaWire`
+  and `PersonaClientInfo` for watchOS 10. The share extension builds them as an app extension. A lean build alone
+  cannot catch an unavailable watch API or an extension-unsafe call. When the branch, against its merge base with
+  `origin/main` and with uncommitted and new files counted, changes `apple/Shared/`, `apple/Packages/PersonaWire/`,
+  `apple/Packages/PersonaClientInfo/`, `apple/PersonaWatch/`, `apple/PersonaWatchWidgets/` or `apple/PersonaShare/`,
+  `sim.sh` prints one line naming the check (`scripts/app/lean-build-note.sh`):
+  `./scripts/app/sim.sh --with-watch` when `Shared/`, either shared package or the share extension changed (the extension has
   no scheme of its own), and for the watch alone the cheaper build of its scheme, which works on the lean project too,
   with the config's Xcode and in an `xcode` slot as `sim.sh` builds:
   `(eval "$(python3 scripts/persona_config.py env)" && python3 scripts/heavy_slot.py run --kind xcode -- python3 scripts/app/xcode_cache.py xcodebuild -project apple/Persona.xcodeproj -scheme PersonaWatch -destination 'generic/platform=watchOS Simulator' -derivedDataPath build/DerivedData build)`.
@@ -1628,6 +1627,11 @@ widgets and extensions included. Its tests run with `xcrun swift test --package-
 -warnings-as-errors`, as the `packages` lane of `scripts/ci/apple.sh` runs them (#12734). The flag on the command line also
 applies to a package's dependencies, so PersonaWire must build without warnings for any package that depends on it to pass
 the same flag; a file inside the package never imports `PersonaWire` itself.
+
+**PersonaAppCore** (`apple/Packages/PersonaAppCore`, #49263): the iOS and Vision apps share refresh scheduling. The lean
+build includes it; the watch and extensions do not. Run `swift test --package-path apple/Packages/PersonaAppCore -Xswiftc
+-warnings-as-errors` for the pure tests. Run `SessionRefreshTests` and `SessionHintsInSightTests` in `PersonaTests` for
+list integration and `TodoCacheTests` for publication after writes and hub changes.
 
 **PersonaCore** (`apple/Packages/PersonaCore`, #6871): the iOS-only binding of the shared Rust continuity core. Run
 `native/app-core/scripts/build-apple.sh` before XcodeGen / package resolution, then `xcrun swift test --package-path

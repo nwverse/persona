@@ -16,6 +16,8 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/memorydream"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -710,7 +712,7 @@ func TestMemoryDreamStylePrivacyVisibilitySensitivityAndOriginIsolation(t *testi
 
 		env.in.cfg.Visibility = &assistantwire.InboxVisibilityConfig{Chats: []string{"f_excl"}, DirectChats: true}
 		env.s.inbox.Hold()
-		env.s.inbox.look().Items()["it_quar"] = &InboxItem{ID: "it_quar", Source: "lark", Kind: KindGroup, VisibilityExcluded: true, Lark: &InboxLark{FeedID: "f_quar", IsGroup: true}}
+		env.s.inbox.look().Items()["it_quar"] = &record.InboxItem{ID: "it_quar", Source: "lark", Kind: KindGroup, VisibilityExcluded: true, Lark: &InboxLark{FeedID: "f_quar", IsGroup: true}}
 		env.s.inbox.look().SetLoaded(true)
 		env.s.inbox.Release()
 
@@ -740,7 +742,7 @@ func TestMemoryDreamStylePrivacyVisibilitySensitivityAndOriginIsolation(t *testi
 		if err := env.s.guestSet(ctx, "server", "sess_guest", []string{"lark_send"}); err != nil {
 			t.Fatal(err)
 		}
-		env.s.originSet(ctx, "server", "sess_ext", OriginExtension, "", "thirdparty")
+		env.s.originSet(ctx, "server", "sess_ext", conversationhistory.OriginExtension, "", "thirdparty")
 
 		addWithOrigin := func(id int64, mach, sess, before, after string) {
 			env.st.add(db.SentAsUser{

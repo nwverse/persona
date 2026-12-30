@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/nwverse/persona/server/internal/assistant/settings/standing"
 	"maps"
 	"slices"
 	"strings"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/agentprompt"
 	"github.com/nwverse/persona/server/internal/assistant/agentnaming"
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	dc "github.com/nwverse/persona/server/internal/assistant/dispatch/dispatchcontrol"
 	"github.com/nwverse/persona/server/internal/assistant/dispatchcap"
 	"github.com/nwverse/persona/server/internal/assistant/launch"
@@ -190,7 +192,7 @@ func (s *Service) fitTaskLauncher(ctx context.Context, t *PlanTask, m Device, ow
 	if err != nil {
 		return models.StartAgent{}, err
 	}
-	cp := resolved.WithReadonlyMode(readonlyModeOf(s.settings(ctx)))
+	cp := resolved.WithReadonlyMode(t.startReadonlyMode(readonlyModeOf(s.settings(ctx))))
 	t.Resolved = &cp
 	if pick != nil {
 		t.tierChoice = pick
@@ -215,7 +217,7 @@ func (s *Service) repoMappedCwd(ctx context.Context, task PlanTask, from, alt De
 	if len(paths) == 0 || task.Cwd == "" {
 		return "", false
 	}
-	identity, ok := readStandingIdentity(ctx, s, from.ID, taskRunDir(task))
+	identity, ok := standing.ReadIdentity(ctx, s, from.ID, taskRunDir(task))
 	if !ok || identity.Origin == "" {
 		return "", false
 	}
@@ -568,7 +570,7 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 			available, _, _ := s.models().AvailabilityOn(m.ID).Check(ctx, launcher)
 			bad = !available
 		}
-		if bad && !(retry && r.Kind == models.ErrKindNotInTerminal) && !(t.autoRetrying && r.Kind == models.ErrKindTimeout) {
+		if bad && !(retry && (r.Kind == models.ErrKindNotInTerminal || (!t.autoRetrying && r.Kind == models.ErrKindTerminalReview))) && !(t.autoRetrying && r.Kind == models.ErrKindTimeout) {
 			return "", "", i18n.Err("assistant-tasks.fixed_launcher_unhealthy", i18n.Args{
 				"machine": m.ID, "launcher": t.Launcher, "reason": r.Error,
 			})
@@ -631,7 +633,7 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 	if t.AgyMode != nil {
 		effectiveAgyMode = strings.TrimSpace(*t.AgyMode)
 	}
-	if facts.Guest || facts.Origin == OriginInbox {
+	if facts.Guest || facts.Origin == conversationhistory.OriginInbox {
 		if effectiveAgyMode != "" {
 			s.logf("task %s: agy_mode %q blocked (%s)", t.TodoID, effectiveAgyMode, agyRestrictionLabel(facts.Origin, facts.Guest))
 		}
@@ -680,7 +682,8 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 		}
 		prompt += "\n\n" + prompts.RenderWorkspaceRepositories(string(rows), answerLanguage(s.hello(ctx).Locale))
 	}
-	slim := t.Role != roleLeader && s.promptWorkerSlimOn(ctx)
+	cfg := s.settings(ctx)
+	slim := t.Role != roleLeader && cfg.Prompt.WorkerSlim(cfg.promptAutonomous())
 	current, ok := s.todoNow(t.TodoID)
 	investigation := t.Readonly || t.MultiIssueReport || ok && current.Supervision != nil && !current.Supervision.Investigation.unreportedEmpty()
 	var rules []string
@@ -694,9 +697,8 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 		prompt += "\n\n" + prompts.RenderTaskContinuation(prompts.TaskContinuation{TodoID: promptContinues, Readonly: t.Readonly})
 	}
 	language := answerLanguage(s.hello(ctx).Locale)
-	if t.Readonly {
-		prompt += "\n\n" + prompts.RenderReadonlyTaskConstraint(language)
-	} else if t.OwnerStep == ownerStepIrreversible {
+	prompt = prompts.WithReadonlyTaskConstraint(prompt, language, t.Readonly)
+	if !t.Readonly && t.OwnerStep == ownerStepIrreversible {
 		prompt += "\n\n" + prompts.RenderIrreversibleTaskConstraint(language)
 	}
 	if t.planFirst && !slim {
@@ -812,7 +814,7 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 	if len(t.Attachments)+len(t.Mentioned) > 0 {
 		handed = s.handAttachments(ctx, t.AttachFrom, m.ID, t.Attachments, t.Mentioned)
 	}
-	buildPrompt := func(list StandingAuthorizations) (string, error) {
+	buildPrompt := func(list standing.StandingAuthorizations) (string, error) {
 		pText, err := s.withStandingAuthorizationsFromList(ctx, list, m.ID, t.Cwd, basePrompt, repoPaths...)
 		if err != nil {
 			return "", err
@@ -1471,7 +1473,7 @@ func (s *Service) resolvePlanTask(ctx context.Context, t *PlanTask, draftFn func
 	if t.Resolved != nil && !t.Resolved.SameExplicitChoicesForModel(resolved, t.Model) {
 		return assistantwire.ResolvedLaunchWire{}, pick, models.StartAgent{}, nil, errors.New("resolved launch drifted from explicit preflight choices")
 	}
-	cp, params := resolved.WithReadonlyMode(readonlyModeOf(s.settings(ctx))), map[string]any{}
+	cp, params := resolved.WithReadonlyMode(t.startReadonlyMode(readonlyModeOf(s.settings(ctx)))), map[string]any{}
 	t.Resolved = &cp
 	s.models().ApplyResolvedToParams(ctx, cp, params, agent)
 	return cp, pick, agent, params, nil

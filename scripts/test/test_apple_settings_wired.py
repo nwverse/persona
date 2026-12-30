@@ -182,6 +182,79 @@ def check_quick_actions_and_window_width() -> list[str]:
     return failures
 
 
+def check_archive_swipe_uses_same_placement() -> list[str]:
+    """Archive's swipe action, long-press menu and drawer gesture mark share one gate."""
+    path = ROOT / "apple/Persona/Views/Assistant/AssistantSidebar.swift"
+    text = read(path)
+    failures: list[str] = []
+    row_match = re.search(r"^    (?:private )?func row\(_ s: Session\b", text, re.M)
+    if not row_match:
+        return ["sidebar conversation row function was not found; archive guard cannot inspect the implementation"]
+
+    next_func = re.search(r"^    (?:private )?func \w+", text[row_match.end():], re.M)
+    if not next_func:
+        return ["next sidebar function boundary was not found; archive guard refuses to scan the whole file"]
+
+    row = text[row_match.start():row_match.end() + next_func.start()]
+
+    if "let menuLayout = ConversationMenuLayout(model.hub)" not in row:
+        failures.append("sidebar archive menu must read ConversationMenuLayout")
+    if "let archiveVisible = menuLayout.shows(.archive)" not in row:
+        failures.append("sidebar archive swipe must derive archiveVisible from ConversationMenuLayout.archive")
+    if "else if archiveVisible {" not in row or "archive.tint(Theme.accent)" not in row:
+        failures.append("sidebar swipe Actions must use archiveVisible")
+    if "if archiveVisible {" not in row:
+        failures.append("sidebar long-press Archive must use the same archiveVisible gate")
+    if "hasTrailingSwipe = historySection == .pinned ? target != nil : archiveVisible" not in row:
+        failures.append("SwipeRowMark must follow the same archive swipe condition")
+    if ".background { if !kept && hasTrailingSwipe { SwipeRowMark() } }" not in row:
+        failures.append("SwipeRowMark must be attached only when a trailing swipe action exists")
+    return failures
+
+
+def check_start_failure_remove_gate() -> list[str]:
+    """The failed-start sheet's Remove button is the same panelRemoveTask entry as the header menu."""
+    failures: list[str] = []
+    path = ROOT / "apple/Persona/Views/Assistant/Tasks/TaskSheets.swift"
+    text = read(path)
+    match = re.search(r"case \.startFailure\b[^\n]*\n(.*?)(?=\n\s*case \.)", text, re.S)
+    if not match:
+        return ["TaskSheets startFailure branch not found; the remove gate cannot be inspected"]
+    branch = match.group(1)
+    gate = "SecondaryLayout<HeaderOverflowPlacement>(AppModel.shared.hub).isVisible(.panelRemoveTask)"
+    if gate not in branch:
+        failures.append("startFailure branch must gate Remove with " + gate)
+
+    call_start = branch.find("TaskRetryButtons(")
+    if call_start == -1:
+        failures.append("startFailure branch must pass remove to TaskRetryButtons")
+        return failures
+    depth = 0
+    call_end = -1
+    for index in range(call_start + len("TaskRetryButtons"), len(branch)):
+        char = branch[index]
+        if char == "(":
+            depth += 1
+        elif char == ")":
+            depth -= 1
+            if depth == 0:
+                call_end = index
+                break
+    call = branch[call_start:call_end if call_end != -1 else len(branch)]
+    remove_match = re.search(r"remove:\s*(.*?)(?:\n\s*\)|\Z)", call, re.S)
+    if not remove_match:
+        failures.append("startFailure branch must pass remove to TaskRetryButtons")
+    else:
+        expression = remove_match.group(1)
+        if ".panelRemoveTask" not in expression:
+            failures.append("startFailure remove must read .panelRemoveTask visibility")
+        if "nil" not in expression:
+            failures.append("startFailure Remove must pass nil when panelRemoveTask is hidden")
+        if "?" not in expression:
+            failures.append("startFailure remove must be conditional on panelRemoveTask visibility")
+    return failures
+
+
 def main() -> int:
     settings_text = read(SETTINGS)
     module_text = read(MODULE)
@@ -235,10 +308,24 @@ def main() -> int:
             print(f"  - {item}")
         return 1
 
+    archive_swipe_failures = check_archive_swipe_uses_same_placement()
+    if archive_swipe_failures:
+        print("Apple archive swipe placement failures:")
+        for item in archive_swipe_failures:
+            print(f"  - {item}")
+        return 1
+
     entry_point_failures = check_entry_points()
     if entry_point_failures:
         print("Apple settings second-entry failures:")
         for item in entry_point_failures:
+            print(f"  - {item}")
+        return 1
+
+    start_failure_failures = check_start_failure_remove_gate()
+    if start_failure_failures:
+        print("Apple start-failure remove placement failures:")
+        for item in start_failure_failures:
             print(f"  - {item}")
         return 1
 

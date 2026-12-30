@@ -33,30 +33,14 @@
       "main": 1
     }
   },
-  "apple/Persona/App/PhonePasteboard.swift": {
-    "image-decode": {
-      "main": 2
-    }
-  },
   "apple/Persona/Glasses/MetaGlasses.swift": {
     "image-decode": {
       "main": 1
     }
   },
   "apple/Persona/Persona/PersonaStore.swift": {
-    "directory-listing": {
-      "main": 4
-    },
     "file-read": {
       "main": 2
-    },
-    "image-decode": {
-      "main": 1
-    }
-  },
-  "apple/Persona/PhoneTools/WorkoutReports.swift": {
-    "file-read": {
-      "main": 1
     }
   },
   "apple/Persona/Recording/RecordingDayStore.swift": {
@@ -67,46 +51,8 @@
       "unknown": 6
     }
   },
-  "apple/Persona/Recording/RecordingSync.swift": {
-    "file-read": {
-      "main": 1
-    }
-  },
-  "apple/Persona/Views/Chat/VideoAttach.swift": {
-    "directory-listing": {
-      "main": 2
-    }
-  },
-  "apple/Persona/Views/Inbox/Lark/LarkAttachment.swift": {
-    "directory-listing": {
-      "main": 1
-    },
-    "file-read": {
-      "main": 1
-    }
-  },
-  "apple/Persona/Views/Inbox/Lark/LarkConversationsModel.swift": {
-    "file-read": {
-      "main": 1
-    }
-  },
   "apple/Persona/Views/Machines/BrowserLoginsSection.swift": {
     "file-read": {
-      "main": 1
-    }
-  },
-  "apple/Persona/Views/Session/SessionPanes.swift": {
-    "image-decode": {
-      "main": 1
-    }
-  },
-  "apple/Persona/Views/Settings/ExtensionThemesModel.swift": {
-    "file-read": {
-      "main": 1
-    }
-  },
-  "apple/Persona/Views/Settings/StorageView.swift": {
-    "directory-listing": {
       "main": 1
     }
   },
@@ -116,19 +62,11 @@
     },
     "file-read": {
       "main": 2
-    },
-    "image-decode": {
-      "main": 1
     }
   },
   "apple/PersonaWatchWidgets/PetComplicationView.swift": {
     "image-decode": {
       "main": 1
-    }
-  },
-  "apple/Shared/APIClient.swift": {
-    "file-read": {
-      "main": 2
     }
   },
   "apple/Shared/ExtensionSurfaceStore.swift": {
@@ -158,10 +96,7 @@
   },
   "apple/Shared/Recording/RecordingLibrary.swift": {
     "directory-listing": {
-      "main": 2
-    },
-    "file-read": {
-      "main": 2
+      "main": 1
     }
   },
   "apple/Shared/Recording/RecordingSegmentWriter.swift": {

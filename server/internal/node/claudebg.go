@@ -12,11 +12,13 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/dialogwire"
 	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude/desktop"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude/peer"
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -108,7 +110,7 @@ func (n *Node) unplacedBusyCLI(c claudeProc) bool {
 
 // recoverPaneActivity puts a busy claude's status on its pane row when the host has none to give. Session and pane both
 // have to match before the CLI is trusted.
-func (n *Node) recoverPaneActivity(rows []proto.Session, procs []claudeProc, pass *codexListPass) {
+func (n *Node) recoverPaneActivity(rows []proto.Session, procs []claudeProc, pass *listRound) {
 	pending := map[string]*proto.Session{}
 	for i := range rows {
 		if s := &rows[i]; claude.LacksPaneActivity(*s) {
@@ -125,7 +127,7 @@ func (n *Node) recoverPaneActivity(rows []proto.Session, procs []claudeProc, pas
 		// the same revision.
 		if s.Rev > 0 {
 			path := n.transcriptPathIn(s.SessionID, pass)
-			if st, err := pass.stat(path); err == nil && st.Size() == s.Rev {
+			if st, err := pass.files().stat(path); err == nil && st.Size() == s.Rev {
 				s.Queued = n.meta(path, st).queue
 			}
 		}
@@ -134,7 +136,7 @@ func (n *Node) recoverPaneActivity(rows []proto.Session, procs []claudeProc, pas
 }
 
 // inBlockedHerdrSession reports, and remembers, a claude that runs inside a blocked named herdr session.
-func (n *Node) inBlockedHerdrSession(c claudeProc, pass *codexListPass) bool {
+func (n *Node) inBlockedHerdrSession(c claudeProc, pass *listRound) bool {
 	if c.pid <= 0 {
 		return false
 	}
@@ -151,7 +153,7 @@ func (n *Node) inBlockedHerdrSession(c claudeProc, pass *codexListPass) bool {
 // placeholders before their first transcript: background sessions, the desktop app's and sessions in other terminals. It
 // is the only writer of their rows. It also reconciles the pane rows listed so far and returns read-only rows for busy
 // sessions with a lost binding. The panes it reads a dialog from are added to livePanes.
-func (n *Node) claudeSessions(procs []claudeProc, rows []proto.Session, seen, livePanes map[string]bool, pass *codexListPass) []proto.Session {
+func (n *Node) claudeSessions(procs []claudeProc, rows []proto.Session, seen, livePanes map[string]bool, pass *listRound) []proto.Session {
 	n.recoverPaneActivity(rows, procs, pass)
 	var out []proto.Session
 	listed := map[string]bool{}
@@ -176,7 +178,7 @@ func (n *Node) claudeSessions(procs []claudeProc, rows []proto.Session, seen, li
 		read := false
 		updatedAt, rev := claude.OutsideUpdatedAt(proc), int64(0)
 		if p != "" {
-			st, err := pass.stat(p)
+			st, err := pass.files().stat(p)
 			if err == nil {
 				m, read = n.meta(p, st), true
 				updatedAt, rev = lastUsed(m, st), st.Size()
@@ -234,7 +236,7 @@ func (n *Node) claudeSessions(procs []claudeProc, rows []proto.Session, seen, li
 			s.AttentionReason = endAsk
 		}
 		if archived && (s.Status == proto.StatusDone || s.Status == proto.StatusIdle) {
-			settleDownstreamArchived(&s)
+			runtimeextras.SettleDownstreamArchived(&s)
 		}
 		hasCard := n.activeAskTable().Active(id) || n.ccPlugins.hasActivePermission(id)
 		asked := s.Capabilities.Send && s.PaneID == "" && n.cx.hasOutsideAsk(id)
@@ -297,7 +299,7 @@ func (n *Node) claudeSessions(procs []claudeProc, rows []proto.Session, seen, li
 			n.setBackground(&s, m)
 		}
 		n.setBackgroundWait(&s)
-		s.Subagents = n.subagentsInPass(id, pass)
+		s.Subagents = n.subagentsInPass(id, pass.files())
 		if source == proto.SourceClaudeDesktop {
 			n.decorateClaudeDesktop(&s, index, projects)
 		}
@@ -387,14 +389,12 @@ func (n *Node) sendOutsideOf(ctx context.Context, id, text string, images []prot
 	}
 	// A session waiting on a question it asked takes the message as its answer: at priority now it ends that wait and
 	// runs the message; queued, it waits behind the question. A permission/dialog wait queues as before.
-	var offset int64
+	anchor := peer.NewTranscriptAnchor("")
 	priority := cmp.Or(forced, peerNext)
 	if path := n.transcriptPath(id); path != "" {
-		if st, err := os.Stat(path); err == nil {
-			offset = st.Size()
-			if forced == "" && !slash && n.pendingOutsideAsk(c) != nil {
-				priority = peerNow
-			}
+		anchor = peer.NewTranscriptAnchor(path)
+		if anchor.Identity != nil && forced == "" && !slash && n.pendingOutsideAsk(c) != nil {
+			priority = peerNow
 		}
 	}
 	noteWait := func() { // it took the message while a dialog only the computer answers is up
@@ -407,9 +407,6 @@ func (n *Node) sendOutsideOf(ctx context.Context, id, text string, images []prot
 		took, why := n.ccPluginSend(ctx, c, id, text)
 		if took {
 			log.Printf("send %s: claude %d (%s) took it as the user's input through Persona's plugin", id, c.pid, c.Entrypoint)
-			if claude.TurnHeld(c.Status) {
-				markSendQueued(ctx) // it runs when the turn ends
-			}
 			noteWait()
 			owner.as, owner.reason = deliveredUserInput, ""
 			return true, nil
@@ -427,7 +424,7 @@ func (n *Node) sendOutsideOf(ctx context.Context, id, text string, images []prot
 		}
 		return false, nil
 	}
-	taken, refused, err := n.putInInbox(ctx, c, p, id, text, priority, peer.QuotedExecutable(n.bin, n.exe), offset)
+	taken, refused, err := n.putInInbox(ctx, c, p, id, text, priority, peer.QuotedExecutable(n.bin, n.exe), anchor)
 	switch {
 	case refused != nil:
 		log.Printf("send %s: claude %d's inbox refused: %v", id, c.pid, err)
@@ -435,6 +432,10 @@ func (n *Node) sendOutsideOf(ctx context.Context, id, text string, images []prot
 	case taken:
 		log.Printf("send %s: claude %d (%s) took it through its inbox (%s)", id, c.pid, c.Entrypoint, priority)
 		if priority == peerNext {
+			obs := peer.ObservePeerTranscriptFileContext(ctx, anchor, text)
+			if claude.VerifyPeerEnqueueLive(obs) {
+				markSendQueued(ctx)
+			}
 			noteWait()
 		}
 		return true, nil
@@ -445,10 +446,10 @@ func (n *Node) sendOutsideOf(ctx context.Context, id, text string, images []prot
 	if owner == nil {
 		// Keep the hold notice with the record so the pane-less held card shows the reason and is projected once known.
 		at := time.Now()
-		cause, held := peer.HeldNotice(n.transcriptPath(id), offset)
-		n.heldSends.add(id, text, peer.RelayFromOf(ctx), cause, held, at, offset)
+		cause, held := peer.HeldNotice(n.transcriptPath(id), anchor.Offset)
+		n.heldSends.add(id, text, peer.RelayFromOf(ctx), cause, held, at, anchor.Offset)
 	}
-	_, held := peer.HeldNotice(n.transcriptPath(id), offset)
+	_, held := peer.HeldNotice(n.transcriptPath(id), anchor.Offset)
 	if held {
 		log.Printf("send %s: written to claude %d's inbox, not taken within %s: it holds it for approval at the computer", id, c.pid, peerConfirmWait)
 	} else {
@@ -460,7 +461,7 @@ func (n *Node) sendOutsideOf(ctx context.Context, id, text string, images []prot
 // putInInbox writes text to the peer inbox p of claude c and waits for session id's transcript to show it past offset.
 // refused is the inbox's answer when nothing reached the session. The owner's own words read as the user's; any other
 // message names its sender, with executable for the reply.
-func (n *Node) putInInbox(ctx context.Context, c claudeProc, p peer.Peer, id, text, priority, executable string, offset int64) (taken bool, refused, err error) {
+func (n *Node) putInInbox(ctx context.Context, c claudeProc, p peer.Peer, id, text, priority, executable string, anchor peer.TranscriptAnchor) (taken bool, refused, err error) {
 	voice := peer.NewVoice(true, "", "", "", "")
 	if ownerDeliveryOf(ctx) == nil {
 		from := peer.RelayFromOf(ctx)
@@ -472,7 +473,7 @@ func (n *Node) putInInbox(ctx context.Context, c claudeProc, p peer.Peer, id, te
 	if errors.As(err, &pe) {
 		return false, refusal(pe.Code(), pe.Message(), map[string]any{"pid": c.pid}), err
 	}
-	return peer.Taken(ctx, func() string { return n.transcriptPath(id) }, offset, text, peerConfirmWait), nil, err
+	return peer.Taken(ctx, func() string { return n.transcriptPath(id) }, anchor.Offset, text, peerConfirmWait), nil, err
 }
 
 // inboxUntaken is the error of a message written to an inbox and not taken in time: held there for approval, or not known.
@@ -635,16 +636,13 @@ func (n *Node) interruptOutside(ctx context.Context, id string) (handled bool, e
 	if !claude.TurnHeld(c.Status) {
 		return true, nil // at rest: nothing to stop, nothing sent
 	}
-	var offset int64
-	if st, err := os.Stat(n.transcriptPath(id)); err == nil {
-		offset = st.Size()
-	}
+	anchor := peer.NewTranscriptAnchor(n.transcriptPath(id))
 	// The owner's Stop says the user pressed it; any other says Persona asked.
 	stop := prompts.PeerStop()
 	if !owner {
 		stop = prompts.PeerRelayStop()
 	}
-	taken, refused, err := n.putInInbox(ctx, c, p, id, stop, peerNow, "", offset)
+	taken, refused, err := n.putInInbox(ctx, c, p, id, stop, peerNow, "", anchor)
 	switch {
 	case refused != nil:
 		return true, refused
@@ -654,7 +652,7 @@ func (n *Node) interruptOutside(ctx context.Context, id string) (handled bool, e
 	case err != nil:
 		return true, uncertain(err)
 	}
-	_, held := peer.HeldNotice(n.transcriptPath(id), offset)
+	_, held := peer.HeldNotice(n.transcriptPath(id), anchor.Offset)
 	return true, inboxUntaken(held)
 }
 
@@ -738,4 +736,96 @@ func paneEnvKeys() []string {
 		orcaPaneEnv, orcaLegacyPaneEnv, botmuxPaneEnv, ternPaneEnv, rexPaneEnv,
 		tmuxEnv, "CODEX_THREAD_ID",
 	}
+}
+
+// claudeCLI is Claude Code. A row that names no agent is one too.
+type claudeCLI struct{ plainCLI }
+
+func (claudeCLI) owner(m paneSend) paneOwner { return claudeSend{m} }
+func (claudeCLI) live(r *listedPane) liveRow { return claudePaneRow{r} }
+func (claudeCLI) resumable() bool            { return true }
+
+func (claudeCLI) owesTranscript(status string) bool {
+	return status == proto.StatusWorking || status == proto.StatusDone
+}
+func (claudeCLI) restored(s *proto.Session, st sessionState) { showReadonlyAsPlan(s, st) }
+
+func (c claudeCLI) canBypass(s *proto.Session, pass *listRound) bool {
+	if s.Status == proto.StatusOffline || s.Status == proto.StatusInterrupted {
+		return c.plainCLI.canBypass(s, pass)
+	}
+	can, _ := c.n.canBypassKnownIn(nil, s.SessionID, pass.claudeFacts()) // modes.go claudeCanBypass
+	return can
+}
+
+func (c claudeCLI) toolLoop(s *proto.Session, pass *listRound) {
+	s.ToolLoop = c.n.toolLoopOfIn(s.SessionID, pass)
+}
+func (c claudeCLI) desktopArchived(id string) bool { return c.n.offlineDesktopArchived(id) }
+
+func (c claudeCLI) contextSources(s *proto.Session, detail bool) (profile, transcriptPath string, tools, deferred []string) {
+	n := c.n
+	if s.Agent == "" {
+		return // no configuration is claimed for a row that names no agent
+	}
+	if detail {
+		transcriptPath = n.transcriptPath(s.SessionID)
+	}
+	if dirs := n.cdirs; dirs != nil {
+		dirs.mu.Lock()
+		profile = dirs.bySession[s.SessionID].ConfigDir
+		dirs.mu.Unlock()
+	}
+	if profile == "" && !s.Assistant && (n.sessionScope != nil || os.Getenv("CLAUDE_CONFIG_DIR") != "") {
+		profile = n.defaultClaudeDir()
+	}
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if transcriptPath != "" {
+		deferred = n.metas[transcriptPath].contextStats.DeferredMCPTools()
+	}
+	return profile, transcriptPath, n.assistantState.ctxTools[s.SessionID], deferred
+}
+
+// claudePaneRow is the row of a live Claude Code pane.
+type claudePaneRow struct{ *listedPane }
+
+func (r claudePaneRow) dialog(rested string) string {
+	// Resting is what its host says, before a lost first message marks the row blocked: the dialog that kept the
+	// message out is read and named, not only the generic sentence.
+	resting := restingClaude(r.a, rested)
+	if osc := r.a.OSC7501; resting || osc != nil && osc.Authoritative && osc.State == dialogwire.OSC7501Blocked {
+		r.watched = true
+		return r.n.claudeDialogOn(r.id, r.a, resting)
+	}
+	if r.s.Status == proto.StatusBlocked {
+		r.n.lookForPluginAsk(r.id, r.a) // the read above skips it: only for "Turn on the plugin …?" (claudeplugin_ask.go)
+	}
+	return ""
+}
+
+func (r claudePaneRow) settled() {
+	if r.parked { // the list's prompt is no suggestion of its
+		return
+	}
+	r.s.Suggestion = r.n.noteStatus(r.id, r.a.PaneID, r.s.Status) // suggestion.go
+	r.n.atRest(r.id, r.s.Status)
+}
+
+func (r claudePaneRow) said(m quickMeta) (title, model string) {
+	r.meta.turnOpen = m.claudeTurn // Claude stores its open turn separately from Codex.
+	return r.listedPane.said(m)
+}
+
+func (r claudePaneRow) workingOverBlocked(ctx context.Context, since time.Time) bool {
+	return r.n.claudeTranscriptWorkingOverBlocked(ctx, r.id, r.a, r.path, r.meta, since, r.now)
+}
+
+func (r claudePaneRow) merge() {
+	r.n.claudeTerminalSpeedRow(&r.s, r.meta)
+	r.introducedAs(r.id)
+}
+
+func (r claudePaneRow) decorated() {
+	r.n.adoptClaudeTerminalModel(&r.s, r.meta, r.pass) // a /model confirmed in it (#34074)
 }

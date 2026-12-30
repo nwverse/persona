@@ -19,6 +19,7 @@ import (
 	"github.com/coder/websocket"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -657,11 +658,11 @@ func TestCodexTakeoverColdResumeSurvivesConcurrentRefresh(t *testing.T) {
 			if err != nil {
 				return
 			}
-			var m codexMessage
+			var m agentexec.CodexMessage
 			if json.Unmarshal(b, &m) != nil || len(m.ID) == 0 {
 				continue
 			}
-			go func(m codexMessage) {
+			go func(m agentexec.CodexMessage) {
 				var p map[string]any
 				_ = json.Unmarshal(m.Params, &p)
 				tid, _ := p["threadId"].(string)
@@ -799,9 +800,9 @@ func TestCodexTakeoverRowReusesListPassDesktopProbe(t *testing.T) {
 	n.takeovers.lockHeld = func(codexSource) bool { return false }
 
 	// A bus seen by the list pass still reports app_running even though a fresh probe would find no live socket.
-	pass := newCodexListPass()
-	pass.desktop[src.home] = true
-	got := n.codexTakeoverRowIn(id, src, quickMeta{}, false, pass)
+	pass := newListRound()
+	pass.codex.desktop[src.home] = true
+	got := n.codexTakeoverRowIn(id, src, quickMeta{}, false, pass.codexFacts())
 	if got == nil || got.CanResume || got.Reason != "app_running" || !got.AppOwned {
 		t.Fatalf("pass-cached desktop probe was bypassed: got %+v", got)
 	}
@@ -847,11 +848,11 @@ func TestCodexTakeoverColdResumeRollbackNotResurrectedByConcurrentRefresh(t *tes
 			if err != nil {
 				return
 			}
-			var m codexMessage
+			var m agentexec.CodexMessage
 			if json.Unmarshal(b, &m) != nil || len(m.ID) == 0 {
 				continue
 			}
-			go func(m codexMessage) {
+			go func(m agentexec.CodexMessage) {
 				var p map[string]any
 				_ = json.Unmarshal(m.Params, &p)
 				tid, _ := p["threadId"].(string)
@@ -962,7 +963,7 @@ func TestCodexTakeoverColdResumeDeliversApprovalAnsweredBeforeResumeReply(t *tes
 	id := n.registerCodex(home, remoteRaw, path)
 
 	releaseResume := make(chan struct{})
-	replyGot := make(chan codexMessage, 1)
+	replyGot := make(chan agentexec.CodexMessage, 1)
 	var writeMu sync.Mutex
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		c, err := websocket.Accept(w, r, nil)
@@ -983,7 +984,7 @@ func TestCodexTakeoverColdResumeDeliversApprovalAnsweredBeforeResumeReply(t *tes
 			if err != nil {
 				return
 			}
-			var m codexMessage
+			var m agentexec.CodexMessage
 			if json.Unmarshal(b, &m) != nil {
 				continue
 			}
@@ -997,7 +998,7 @@ func TestCodexTakeoverColdResumeDeliversApprovalAnsweredBeforeResumeReply(t *tes
 			if len(m.ID) == 0 {
 				continue
 			}
-			go func(m codexMessage) {
+			go func(m agentexec.CodexMessage) {
 				var p map[string]any
 				_ = json.Unmarshal(m.Params, &p)
 				tid, _ := p["threadId"].(string)

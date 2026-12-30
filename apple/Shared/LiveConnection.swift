@@ -1,7 +1,9 @@
 import Foundation
 import Observation
 import os
+import PersonaClientInfo
 import PersonaWire
+import PersonaExtensionWire
 
 /// One message of a terminal stream (docs/protocol/protocol.md「Terminal stream」).
 nonisolated enum TerminalEvent: Sendable {

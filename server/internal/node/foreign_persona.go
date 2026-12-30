@@ -61,7 +61,7 @@ func (c *listHomeAlias) resolve(home string, now time.Time, lookup func(string) 
 	return c.real
 }
 
-func ownPersonaWithHome(home, homeReal string, pass *codexListPass, fold bool, dataDirs ...string) ownPersona {
+func ownPersonaWithHome(home, homeReal string, pass *listFS, fold bool, dataDirs ...string) ownPersona {
 	bases := localpath.DataDirs(home, homeReal, pass.evalSymlinks, dataDirs...)
 	o := ownPersona{dirs: bases, projects: map[string]bool{}}
 	o.guestProjects = make([]string, 0, len(bases))
@@ -171,9 +171,7 @@ func (n *Node) ownsSessionRecord(id string) bool {
 	if id == "" {
 		return false
 	}
-	n.mu.Lock()
-	running := n.processes.Has(id)
-	n.mu.Unlock()
+	_, running := n.Assistants().Current(id)
 	if running || n.keptSessions()[id] {
 		return true
 	}

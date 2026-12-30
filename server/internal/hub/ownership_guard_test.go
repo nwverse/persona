@@ -399,7 +399,7 @@ func TestConcurrentMovesAllStay(t *testing.T) {
 		}
 		wg.Wait()
 		var kept map[string]string
-		_, _ = store.Setting(context.Background(), machineOwnersKey, &kept)
+		_, _ = store.Setting(context.Background(), "managers.machines", &kept)
 		for _, m := range ms {
 			if h.entryOwner(m.ID) != "m-0b0b0b" || kept[m.ID] != "m-0b0b0b" {
 				t.Fatalf("round %d: %s in memory %s, kept %q", round, m.ID, h.entryOwner(m.ID), kept[m.ID])
@@ -420,7 +420,7 @@ type failingOwners struct {
 }
 
 func (f *failingOwners) Setting(ctx context.Context, key string, out any) (bool, error) {
-	if f.fail && key == machineOwnersKey {
+	if f.fail && key == "managers.machines" {
 		return false, errors.New("database away")
 	}
 	return f.DB.Setting(ctx, key, out)
@@ -433,7 +433,7 @@ func TestNoMoveUntilTheOwnersAreRead(t *testing.T) {
 	h.cfg.Machines = []MachineConfig{{ID: "m1", Name: "m1", Kind: "local"}, {ID: "m2", Name: "m2", Kind: "local"}}
 	connectGuardManager(t, h, srv.URL, assistantwire.AssistantID, answerWho("a"))
 	connectGuardManager(t, h, srv.URL, "m-0b0b0b", answerWho("b"))
-	if err := store.PutSetting(context.Background(), machineOwnersKey, map[string]string{"m2": "m-0b0b0b", "gone": "m-0b0b0b", "m1": "m-ffffff"}); err != nil {
+	if err := store.PutSetting(context.Background(), "managers.machines", map[string]string{"m2": "m-0b0b0b", "gone": "m-0b0b0b", "m1": "m-ffffff"}); err != nil {
 		t.Fatal(err)
 	}
 	f := &failingOwners{DB: store, fail: true}
@@ -449,7 +449,7 @@ func TestNoMoveUntilTheOwnersAreRead(t *testing.T) {
 		t.Fatal(err)
 	}
 	var kept map[string]string
-	_, _ = store.Setting(context.Background(), machineOwnersKey, &kept)
+	_, _ = store.Setting(context.Background(), "managers.machines", &kept)
 	if len(kept) != 2 || kept["m1"] != "m-0b0b0b" || kept["m2"] != "m-0b0b0b" {
 		t.Fatalf("kept %v", kept)
 	}
@@ -509,7 +509,7 @@ func TestACardIsNotReplacedByAnotherManager(t *testing.T) {
 	_ = b.peer.Notify(assistantwire.EventFleetInteraction, assistantwire.FleetInteraction{Interaction: ix})
 	_ = b.peer.Notify(assistantwire.EventFleetInteractions, assistantwire.FleetInteractions{Interactions: []proto.Interaction{ix}})
 	time.Sleep(200 * time.Millisecond)
-	if got, _ := h.pendingInteraction("ix"); got.Manager != assistantwire.AssistantID || got.Cwd != "/a" {
+	if got, _ := h.reported.cards.Find("ix"); got.Manager != assistantwire.AssistantID || got.Cwd != "/a" {
 		t.Fatalf("replaced: %+v", got)
 	}
 	guardPost(t, h, srv, "/api/v1/interactions/ix/resolve", `{"allow":true}`)
@@ -558,7 +558,7 @@ func TestACardOnlyOnItsManagersMachine(t *testing.T) {
 	})
 	time.Sleep(200 * time.Millisecond)
 	for _, id := range []string{"b-on-ma", "b-on-s3", "b-on-conv-a", "a-on-mb"} {
-		if ix, ok := h.pendingInteraction(id); ok {
+		if ix, ok := h.reported.cards.Find(id); ok {
 			t.Fatalf("a card on another manager's machine was taken: %+v", ix)
 		}
 	}
@@ -568,10 +568,10 @@ func TestACardOnlyOnItsManagersMachine(t *testing.T) {
 		card("b-own-session", "", "b-agent")}}); err != nil {
 		t.Fatal(err)
 	}
-	h.takeFleetInteractions([]proto.Interaction{card("a-own", "ma", "s3"), card("a-on-mb", "mb", "b-agent")})
+	h.takeFleetInteractionsFrom(assistantwire.AssistantID, []proto.Interaction{card("a-own", "ma", "s3"), card("a-on-mb", "mb", "b-agent")})
 	time.Sleep(200 * time.Millisecond)
 	got := map[string]string{}
-	for _, ix := range h.pendingInteractions() {
+	for _, ix := range pendingCardsOf(h) {
 		got[ix.ID] = ix.Manager
 	}
 	if len(got) != 4 || got["b-own"] != "m-0b0b0b" || got["b-none"] != "m-0b0b0b" || got["b-own-session"] != "m-0b0b0b" ||
@@ -588,8 +588,8 @@ func TestACardOnlyOnItsManagersMachine(t *testing.T) {
 	if _, err := h.moveMachine(context.Background(), "mb", devicesOwner); err != nil {
 		t.Fatal(err)
 	}
-	_, own := h.pendingInteraction("b-own")
-	_, ownSession := h.pendingInteraction("b-own-session")
+	_, own := h.reported.cards.Find("b-own")
+	_, ownSession := h.reported.cards.Find("b-own-session")
 	if own || ownSession || h.interactionOwner("b-none") != "m-0b0b0b" {
 		t.Fatalf("after the move: b-own kept %v, b-own-session kept %v, b-none %q", own, ownSession, h.interactionOwner("b-none"))
 	}
@@ -777,7 +777,7 @@ func (r *rosterUnsure) BusIdentityByID(ctx context.Context, id string) (*db.BusI
 func TestOwnersKeptWhenTheRosterCannotTell(t *testing.T) {
 	h, _, store := newBusHub(t)
 	h.cfg.Machines = []MachineConfig{{ID: "m1", Name: "m1", Kind: "local"}, {ID: "m2", Name: "m2", Kind: "local"}}
-	if err := store.PutSetting(context.Background(), machineOwnersKey, map[string]string{"m1": "m-0e0e0e", "m2": "m-0f0f0f"}); err != nil {
+	if err := store.PutSetting(context.Background(), "managers.machines", map[string]string{"m1": "m-0e0e0e", "m2": "m-0f0f0f"}); err != nil {
 		t.Fatal(err)
 	}
 	h.bus.idents = &rosterUnsure{DB: store, unsure: "m-0e0e0e"}

@@ -34,7 +34,6 @@ import { useScrollMemory } from "../../lib/scroll-memory";
 import { composing } from "../../lib/send-history";
 import { isShortcutsHeld } from "../../lib/shortcuts";
 import { resolveSettingsV2Route } from "../../lib/settings/compat-routes";
-import { useCompactionSingleEditorLab } from "../../lib/settings/compaction-single-editor-lab";
 import {
   readSettingsFocusMode,
   subscribeSettingsFocusMode,
@@ -157,7 +156,6 @@ export function SettingsV2Shell({ onToggleSidebar }: { onToggleSidebar: () => vo
   const taskWorkspace = taskContracts && moduleOn("task-workspace");
   const scrollMode = useSyncExternalStore(subscribeSettingsScrollMode, readSettingsScrollMode, () => false);
   const focusMode = useSyncExternalStore(subscribeSettingsFocusMode, readSettingsFocusMode, () => false);
-  const compactionSingleEditor = useCompactionSingleEditorLab();
 
   const [loc, setLoc] = useState(() => readLoc(restoredSettingsPage(location, picked)));
   useLayoutEffect(() => {
@@ -181,9 +179,8 @@ export function SettingsV2Shell({ onToggleSidebar }: { onToggleSidebar: () => vo
   const resolvedRoute = useMemo(() => {
     return resolveSettingsV2Route(new URL(loc.path + loc.search + loc.hash, "https://example.invalid"), {
       taskWorkspace,
-      compactionSingleEditor,
     });
-  }, [loc.path, loc.search, loc.hash, taskWorkspace, compactionSingleEditor]);
+  }, [loc.path, loc.search, loc.hash, taskWorkspace]);
   const integrationAddress = useMemo(
     () => readIntegrationsAddress(loc.search, loc.path, loc.hash),
     [loc.search, loc.path, loc.hash],
@@ -195,10 +192,6 @@ export function SettingsV2Shell({ onToggleSidebar }: { onToggleSidebar: () => vo
   const integrationUnavailable = integration?.view.kind === "unavailable";
   const namedManager = integration && integrationManager(integration.scope);
   const hasWebShells = useWebShells(integrationUnavailable).length > 0;
-  const searchResults = useMemo(
-    () => searchV2Settings(query, hasInboxSources, hasWebShells, taskWorkspace, assistantStore?.features, compactionSingleEditor),
-    [query, hasInboxSources, hasWebShells, taskWorkspace, moduleStates, assistantStore?.features, compactionSingleEditor],
-  );
   const scroller = useRef<HTMLDivElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
   const streamApiRef = useRef<ContinuousScrollApi>(null);
@@ -334,6 +327,8 @@ export function SettingsV2Shell({ onToggleSidebar }: { onToggleSidebar: () => vo
     let resize: ResizeObserver | undefined;
 
     const highlight = (el: HTMLElement) => {
+      // Late-mounted rows and repeated same-anchor picks must reveal their group before it is measured.
+      el.closest("[data-settings-advanced]")?.dispatchEvent(new Event(SETTINGS_TOC_REVEAL_EVENT));
       const row = el.hasAttribute("data-settings-row");
       const align = () => {
         if (streamActive) streamApiRef.current?.lockSpy();
@@ -476,7 +471,7 @@ export function SettingsV2Shell({ onToggleSidebar }: { onToggleSidebar: () => vo
       if (target.sub && subParam) targetQuery.set(subParam, target.sub);
       const parsed = resolveSettingsV2Route(
         new URL(`/settings?${targetQuery.toString()}${target.anchor ? `#${encodeURIComponent(target.anchor)}` : ""}`, "https://example.invalid"),
-        { taskWorkspace, compactionSingleEditor },
+        { taskWorkspace },
       );
       if (parsed) {
         const scoped = categoryMeta(parsed.category).assistantScoped;
@@ -542,6 +537,21 @@ export function SettingsV2Shell({ onToggleSidebar }: { onToggleSidebar: () => vo
     ? (assistantStore as unknown as Record<string, unknown> | null)
     : verifiedForExplicit;
 
+  // The row is drawn only for a hub that has the setting, so the search finds it only then. What a page read of the
+  // assistant shown is newer than the store. The store speaks only for its own assistant: one named in the address
+  // whose profile no page has read yet is taken to lack the setting.
+  const shownManager = explicitManager ?? targetManager;
+  const shownAssistant = verifiedProfile?.owner === owner && verifiedProfile.manager === shownManager
+    ? verifiedProfile.profile
+    : sameManager(assistantStore?.manager, shownManager)
+      ? (assistantStore as unknown as Record<string, unknown> | null)
+      : null;
+  const hasDirectionDecisionsWait = typeof shownAssistant?.direction_decisions_wait === "boolean";
+  const searchResults = useMemo(
+    () => searchV2Settings(query, hasInboxSources, hasWebShells, taskWorkspace, assistantStore?.features, hasDirectionDecisionsWait),
+    [query, hasInboxSources, hasWebShells, taskWorkspace, moduleStates, assistantStore?.features, hasDirectionDecisionsWait],
+  );
+
   // When "Modified only" is active on an explicit ?manager= that differs from the global assistant store
   // and the current page has not reported its verified profile yet, fetch and verify that target assistant lazily.
   useEffect(() => {
@@ -571,9 +581,9 @@ export function SettingsV2Shell({ onToggleSidebar }: { onToggleSidebar: () => vo
   );
   const modifiedSet = useMemo(
     () => (modifiedOnly
-      ? detectModifiedCategories(modifiedAssistant, hasHiddenModules, compactionSingleEditor)
+      ? detectModifiedCategories(modifiedAssistant, hasHiddenModules)
       : null),
-    [modifiedOnly, modifiedAssistant, hasHiddenModules, sidebarKeepPlaceLocal, loc.search, scrollMode, compactionSingleEditor],
+    [modifiedOnly, modifiedAssistant, hasHiddenModules, sidebarKeepPlaceLocal, loc.search, scrollMode],
   );
   const inSidebarNav = (id: V2CategoryId) =>
     (!modifiedOnly || (modifiedSet?.has(id) ?? false)) &&

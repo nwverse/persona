@@ -9,8 +9,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
-func neverQuiet(*item) bool { return false }
-
 func waitingConversation() *item {
 	it := &item{ID: "a", Source: "chat", Title: "Example", Last: "1", Tier: record.TierAction,
 		Agent: &record.InboxAgent{MachineID: "m", SessionID: "s", Of: "1", State: record.AgentRunning}, Handling: &assistantwire.InboxHandling{State: record.HandlingLooking}}
@@ -20,7 +18,7 @@ func waitingConversation() *item {
 
 func nextDelivery(t *testing.T, b *Book, it *item) *Delivery {
 	t.Helper()
-	d, err := b.NextDelivery(t.Context(), it, assistantwire.InboxAgentConfig{Enabled: true}, nil, neverQuiet, func() {}, time.Now())
+	d, err := b.NextDelivery(t.Context(), it, assistantwire.InboxAgentConfig{Enabled: true}, nil, nil, func() {}, time.Now())
 	if err != nil || d == nil {
 		t.Fatalf("nothing to deliver: %v, %v", d, err)
 	}
@@ -40,9 +38,9 @@ func TestDeliveryKeepsWhatCameMeanwhile(t *testing.T) {
 			if !d.Begin(t.Context(), 0, false) {
 				t.Fatal("the delivery did not begin")
 			}
-			b.Hold()
+			b.mu.Lock()
 			it.Tell(record.InstructedNote("second"), true, time.Now())
-			b.Release()
+			b.mu.Unlock()
 			if d.End(t.Context(), tc.end, time.Now()) {
 				t.Fatal("asked for another conversation")
 			}
@@ -68,9 +66,9 @@ func TestDeliveryDoesNotBeginOnceTheItemMoved(t *testing.T) {
 			it := waitingConversation()
 			b, _, _ := loaded(t, it)
 			d := nextDelivery(t, b, it)
-			b.Hold()
+			b.mu.Lock()
 			move(it)
-			b.Release()
+			b.mu.Unlock()
 			if d.Begin(t.Context(), 0, false) || it.Agent.ProcessingTurn != "" || len(it.Agent.Pending) != 1 {
 				t.Fatalf("began, or lost the note: turn %q, pending %v", it.Agent.ProcessingTurn, it.Agent.Pending)
 			}

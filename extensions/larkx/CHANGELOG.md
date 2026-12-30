@@ -1,5 +1,100 @@
 # larkx changelog
 
+## 0.27.2 - 2026-12-30
+
+- Carry callback session generation and original account identity through `_on_live`, trusted lookup, `_hand_over`, `_hand_over_guest`, and `GuestPace` handover retries so mid-flight logouts or account switches abort handover and registration immediately.
+- Enforce fail-closed account ownership checks on `guest_requests` and `trusted_requests` (rejecting blank ownership for all accounts), backfill legacy migrated rows only when per-row durable state proves one unambiguous owner, and prevent conflict upserts from reassigning an owned row.
+- Add bounded seeded state-machine model verification (`test_session_guest_pace_model.py`) covering session generation fencing, catch-up coalescing, handover switches, and multi-visitor guest-pace readiness interleavings.
+
+## 0.27.1 - 2026-12-30
+
+- Fence long-connection listener (`_on_link` / `_on_live`) and catch-up workers by session generation so stale callbacks from a signed-out or superseded account cannot overwrite a new session's link state, mark it expired, deliver messages across accounts, or drop the new session's catch-up.
+- Bind `guest_requests` and `trusted_requests` to the owning account so delayed `channel.send` answers cannot reply under a different signed-in account; serialize `larkx_send`, `larkx_send_dm`, `inbox.reply` and `recall.do` under `_session_lock`; release the send claim and return the confirmation card if `larkx_send_dm` fails in `create_chat`.
+- Scope confirmation quote previews, `_send` topic-root resolution, hook quote payloads and thread-page replies to same-chat messages only, and verify pin chat/message ownership in `pin_remove` before deleting a pin.
+- Fail closed for `agent_trusted_rules` `scope="all"` when conversation type is unknown or conflicting, and probe multi-visitor group conversations per ready sender in `guest_pace` so newly arrived visitors wait for their own owner-activity check.
+- Guard `wire.Peer.serve()` against non-object JSON frames, wake pending RPC callers immediately on hub stream EOF, map invalid reaction targets in `messaging.py` to HTTP 400 `invalid_params`, and cap in-memory member and chat metadata caches.
+
+## 0.27.0 - 2026-12-30
+
+- Add `guest_reply_delay_seconds` (advanced, 0–7200, default `0` = off, nothing changes) to give the owner time before a visitor gets a first AI answer. Messages a visitor sends while waiting become one request. If the owner writes, reacts, edits or recalls an AI answer, or reads the waiting message, that answer is not given and the conversation stays quiet for `guest_owner_takeover_cooldown_seconds` (default 1800).
+- Once an AI answer was really sent, follow-ups in the same direct chat, group main stream or topic skip the delay and only wait out `guest_followup_debounce_seconds` (default 0), until the owner steps in or the conversation is idle for `guest_dm_conversation_idle_hours`. An answer still being written when the owner steps in is not sent; a draft the owner approves still is.
+- Waiting requests, hosted conversations and cooldowns survive a restart. Before a request goes out Feishu is asked for messages of the owner that were never pushed. While that or the chat's read position cannot be read the request is held, and once long overdue it is left to the owner.
+- Reading is recognized in the main stream of direct chats and groups through the chat's read position. A topic has its own read position in Feishu's protocol, so there it counts only when that position is seen moving past the waiting message; the README lists what is and is not observable.
+
+## 0.26.1 - 2026-12-30
+
+- Keep the in-progress reaction on an `/agent` request while its conversation supervises open tasks. A compatible manager can finish the reaction after the last task closes without sending another message.
+
+## 0.26.0 - 2026-12-29
+
+- Render Feishu rich-text `POST` messages in Persona Messages with structured parts: headings, paragraphs, lists, quotes, code blocks with language, dividers, inline marks, links, @mentions, emojis and inline images in their original order. The plain `text` field for copy and notifications is unchanged.
+- Persist parsed parts in a new additive `messages.parts` column (`'[]'` for existing rows) and fall back to the previous plain-text parts for unknown, malformed, too-deep or over-limit rich text.
+
+## 0.25.0 - 2026-12-29
+
+- Add the read-only `larkx_calendar_events` tool to list the account's busy calendar events overlapping a window (`start` / `end` as `YYYY-MM-DD` or RFC3339, `days` 1–90 default 7, `limit` 1–500 default 100), oldest first, with id, title, start/end, calendar and link.
+- Feed calendar items into `connector.items.list` under the stable kind `events`: busy occurrences from yesterday through 8 days ahead and the latest 30 occurrences from the 90 days behind that. Every occurrence keeps the same `(kind, id)` as it ages. Existing docs items are unchanged, and calendar failures leave the docs items intact while logging only the error type.
+- Date-only `start`/`end` values and displayed times follow the hub's current time zone (`hub.timezone`, refreshed via `hub.context` at each calendar operation, falling back to local time); knowledge-base calendar items now also persist changed end times, calendars and links.
+
+## 0.24.1 - 2026-12-29
+
+- Restrict thread-page media refs to pictures and static stickers: file and voice entries are description-only (name, size, mime, duration) and a video keeps only its cover `thumb`, matching the connector thread-media contract (archive media refs are unchanged).
+
+## 0.24.0 - 2026-12-29
+
+- Keep the resource key and Feishu metadata (name, size, MIME, duration and video cover) for inbound `FILE`, `AUDIO` and `MEDIA` messages in `normalize()`; pictures, stickers and rich-text post images are unchanged.
+- Serve file, voice and video media through `connector.thread.media` and `connector.archive.media` with the existing `m:<message>:<key>` refs and 4 MB / 20 MB caps, sniffing MIME from the bytes when needed. Resource keys stay out of logs and message parts.
+- Emit `file`, `audio` and `video` parts in Persona Messages (with name/size/ext, duration and a video poster where known), and let the message media route serve non-image bytes with a sensible MIME instead of 415; video posters are served with `?cover=1`.
+
+## 0.23.1 - 2026-12-29
+
+- Replace hardcoded light-mode inline-code RGB colors (`#eff0f1` / `#1f2329`) in `@mention` and rich-text `POST` rendering with native `CODE` (`tag=30`, `CodeProperty`) elements wrapping `TEXT(1)` children, keep code-formatted links on theme-safe `A(6)` elements, emit native `QUOTE` (`tag=29`, `QuoteProperty`) blocks for `@mention` quote lines, and decode `CODE(30)` child text on Markdown read-back.
+
+## 0.23.0 - 2026-12-29
+
+- Add explicit `at_all: true` to group and topic-group `larkx_send` and `larkx_edit` actions. It emits one native everyone AT node alongside named mentions, is refused for direct or unverified destinations, and leaves literal `@所有人` / `@All` text inert unless explicitly enabled.
+- Show a prominent Chinese/English/Japanese all-member notification warning on send and edit confirmation cards, and document the opt-in and same-source `/agent` boundary in the assistant guide.
+
+## 0.22.0 - 2026-12-29
+
+- Expose recalled message state in the messaging API with `recalled: true` and `reply_to.recalled` for quoted recalled parents. The new advanced setting `keep_recalled_messages` (default `false`) controls whether the retained body and quoted summary are returned; when off, recalled messages carry no retained parts or text and conversation previews show the recalled notice in the hub language (`en`, `zh-Hans` or `ja`, defaulting to `zh-Hans`).
+- Mark recalled rows in `larkx_messages` and `larkx_context` lines with `recalled=true` metadata and in thread pages with `recalled: true`. When `keep_recalled_messages` is off, media downloads for recalled messages are refused. Existing filters that skip recalled messages for triggers, forwarding and editing are unchanged.
+- Add `keep_recalled_messages` (advanced, default `false`) with English, Simplified Chinese and Japanese labels, and document it in the README.
+
+## 0.21.0 - 2026-12-29
+
+- Extend `larkx_messages` with `ids` (1–50 specific message ids of that chat; missing ones are fetched from Feishu and stored), `unread: true` (only the chat's unread non-system messages, using its synced read position or unread count) and `thread_reply_count: true` (adds `replies=N` to topic roots, omitted when the lookup fails).
+- Add read-only `larkx_chat_info` (name, kind, member count, mute state, unread count and last position) and `larkx_doc_titles` (up to 20 links and their titles via `docs.PullDocByURLsRequest`).
+- Add an optional `q` filter to `larkx_members` for a case-insensitive member-name substring.
+- Resolve `items.doc_title` through the batch document-title lookup first, falling back to document search.
+
+## 0.20.1 - 2026-12-29
+
+- Harden the Owner Perspective profile and outbound secret-file filters using shared helpers in `outbound.py` aligned with `transfer_secrets.go`: reject standard auth filenames (`auth.json`, `.credentials.json`, `.claude.json`, `.claude-custom-oauth.json`, `credentials.toml`, `credentials.db`, `access_tokens.db`, `secring.gpg`, `trustdb.gpg`, `.htpasswd`, `.vault-token`), Persona data credential files, sensitive suffixes (`.p8`, `.token`, `.secret`, `.password`), and iteratively stripped case-insensitive backup/temp variants (`*.bak`, `*~`, `*.orig`, `*.swp`, etc.) without leaking rejected paths in logs or errors.
+- Inline the 4-layer Owner Perspective template and 4-step distillation/calibration workflow directly into `assistant/instructions.md` and remove the missing runtime reference to `assistant/perspective-guide.md`.
+- Remove unwired guest-mode dead methods (`GuestRules.effective_mode_for` and `Connector.compose_guest_perspective_prompt`) and align manifest, localization (`en`, `zh-Hans`, `ja`), and README copy so Owner Perspective accurately describes its `/agent` and trusted-sender scope without claiming guest-DM execution.
+
+## 0.20.0 - 2026-12-29
+
+- Add an optional boolean `reply_in_thread` to `larkx_send`. Omitting it keeps today's native topic reply behavior; `false` sends a quoted reply in the main chat stream instead, with `image` and `file` following the same placement. Non-boolean values are rejected as `invalid_params`.
+
+## 0.19.1 - 2026-12-29
+
+- Report the original topic root for guest requests inside a private chat topic when the root is stored in that chat. This lets the owner continue the same conversation after a visitor follows up. Main-stream quotes keep their own request IDs.
+
+## 0.19.0 - 2026-12-29
+
+- Serve `GET /emojis` and `GET /reactions/quick` from the signed-in account's emoji resources, panel groups and most-used reactions (`reactions.PullEmojiResourcesRequest`, `reactions.PullEmojiPanelRequest`, `reactions.PullUserMRUReactionsRequest`), cached for about an hour and bounded in size. Errors and empty answers fall back to the static emoji map.
+- Keep message emoji marker text on the static glyph map or bracketed key; localized labels stay in the emoji catalogue. No image URLs are returned.
+
+## 0.18.0 - 2026-12-29
+
+- Declare an explicit `agent_tools` allowlist so coding Agents can use 12 read-only Feishu tools: `larkx_status`, `larkx_chats`, `larkx_messages`, `larkx_history`, `larkx_context`, `larkx_search_messages`, `larkx_message_emotions`, `larkx_members`, `larkx_search_docs`, `larkx_read_doc`, `larkx_thread` and `larkx_search`. Write actions and `larkx_read_state` are excluded, and no wildcard is used.
+## 0.17.0 - 2026-12-29
+
+- Add the confirmed `larkx_forward` action to forward one known Feishu message as the signed-in user into 1 to 5 distinct known target chats (`chat`, `message_id`, `to`) after phone confirmation. The confirmation card shows the source sender, text excerpt and every target chat's title and id. The result reports each new message id and names rejected or uncertain targets; an uncertain target is never retried, and when every target is certainly rejected the request id is released for a later retry.
+- Recognize echoed copies of forwarded messages by their returned id or by chat and text, like hook forwards, so they stay the user's own messages and never trigger `/agent` or command hooks.
+
 ## 0.16.0 - 2026-12-29
 
 - Add the read-only `larkx_pinned` tool to list a chat's pinned messages, newest first, with each message's id, sender, time and text.

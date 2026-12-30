@@ -55,19 +55,9 @@ func (h *fallbackHost) WorkEntry(k [2]string) (db.SessionWork, bool) {
 
 type keptFallback struct{ to, src, title, text string }
 
-func (h *fallbackHost) ScheduleLauncherFallback(context.Context) (string, *bool) {
-	if h.on {
-		return "", new(true)
-	}
-	return "", nil
-}
+func (h *fallbackHost) ScheduleLauncherFallback(context.Context) bool { return h.on }
 
-func (h *fallbackHost) ScheduleConclusionRelay(context.Context) (string, *bool) {
-	if h.relay {
-		return "", new(true)
-	}
-	return "", nil
-}
+func (h *fallbackHost) ScheduleConclusionRelay(context.Context) bool { return h.relay }
 
 func (h *fallbackHost) ConversationLink(_ context.Context, machine, sid string) (string, string) {
 	return machine + "/" + sid, ""
@@ -1337,5 +1327,49 @@ func TestTaskModelKeepsAnOutdatedComputersLocalLauncher(t *testing.T) {
 	got, err := c.TaskModelOn(t.Context(), "mac", want)
 	if err != nil || got != want {
 		t.Fatalf("TaskModelOn = %+v (%v), want %+v", got, err, want)
+	}
+}
+
+func TestFallbackLaunchersPreservesHealthyAgyModelWhenSiblingQuotaExhausted(t *testing.T) {
+	ctx := t.Context()
+	f := newFakeHubST().withMachine()
+	f.launcherList = []proto.Launcher{
+		{Name: "agy", Agent: "agy", Source: "agy", BuiltinCompanion: true, Assistant: true, Model: "gemini-4-neon-high"},
+		{Name: "codex", Agent: "codex", Model: "gpt-5"},
+	}
+	f.answerNode(assistantwire.DeviceLaunchersModels, func(string, json.RawMessage) (any, error) {
+		return proto.LauncherModels{Agent: "agy", Models: []proto.AgentModel{
+			{ID: "gemini-4-neon-high", Default: true},
+			{ID: "claude-opus-4-6-thinking"},
+			{ID: "gpt-5"},
+		}}, nil
+	})
+	c := newTestServiceST(t, f)
+	putLaunchers(t, c,
+		models.StoredLauncher{Name: "agy", Agent: "agy", Model: "gemini-4-neon-high"},
+		models.StoredLauncher{Name: "codex", Agent: "codex", Model: "gpt-5"},
+	)
+	putTierProfiles(t, c, "economy", map[string]models.ModelTier{
+		"dev": {CandidatePolicy: models.CandidatePolicyOrdered, Candidates: []models.TierCandidate{
+			{Launcher: "agy", Model: "claude-opus-4-6-thinking"},
+			{Launcher: "agy", Model: "gemini-4-neon-high"},
+			{Launcher: "codex", Model: "gpt-5"},
+		}},
+	}, nil)
+
+	reset := time.Now().UTC().Add(72 * time.Hour)
+	c.host.Models().RecordHealth(ctx, "server", "agy", models.HealthResult{
+		Agent:    "agy",
+		Model:    "claude-opus-4-6-thinking",
+		Kind:     models.ErrKindUsageLimit,
+		Err:      "Third-party quota reached. Resets in 72h.",
+		ResetsAt: &reset,
+		Source:   models.HealthSourceSession,
+	})
+
+	got := c.FallbackLaunchers(ctx, "dev", "server")
+	if len(got) != 2 || got[0].Provider != "launcher.agy" || got[0].Model != "gemini-4-neon-high" ||
+		got[1].Provider != "launcher.codex" || got[1].Model != "gpt-5" {
+		t.Fatalf("FallbackLaunchers = %+v, want [agy/gemini-4-neon-high codex/gpt-5]", got)
 	}
 }

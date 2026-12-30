@@ -11,6 +11,8 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"unicode/utf8"
@@ -38,18 +40,31 @@ func main() { ext.Main(program()) }
 
 type App struct {
 	mu     sync.RWMutex
+	drain  ext.DrainGate
 	client *Client
 	cache  pageCache
 }
 
 func program() ext.Program {
 	a := &App{}
+	a.cache.drain = &a.drain
 	return ext.Program{
 		ID: about.ID, Version: about.Version, Manifest: manifest,
-		Init: func(_ context.Context, in *ext.Init, _ *ext.Hub) (map[string]any, error) {
+		Drain: func(ctx context.Context, req wire.DrainParams) (wire.DrainResult, error) {
+			res, err := a.drain.Handler()(ctx, req)
+			if err == nil && req.Action == wire.DrainActionDrain {
+				a.cache.cancelFlights()
+			}
+			return res, err
+		},
+		Init: func(ctx context.Context, in *ext.Init, _ *ext.Hub) (map[string]any, error) {
+			if in == nil {
+				return nil, errors.New("空间对话：缺少初始化参数")
+			}
 			a.mu.Lock()
+			a.drain.Enable(slices.Contains(in.Hub.Capabilities, wire.HubCapabilityExtensionDrain))
 			a.client = NewClient(in.Hub.URL, in.Hub.Token)
-			a.cache.reset()
+			a.cache.resetForSession(ctx)
 			a.mu.Unlock()
 			return nil, nil
 		},
@@ -86,11 +101,14 @@ func (a *App) render(ctx context.Context, r *ext.UIRequest) (*wire.View, error) 
 			// Opened as an entry of its own (an extension's settings list every page): no space is chosen yet.
 			return pickerView(ctx, c, &a.cache, epoch, "编辑 SPACE.md", "选择要编辑 SPACE.md 的空间。", "edit")
 		}
+		snapSeq, snapOK := a.cache.beginTracksReadForEpoch(epoch)
 		tracks, err := c.Tracks(ctx)
 		if err != nil {
 			return nil, err
 		}
-		a.cache.reconcileTracksForEpoch(tracks, epoch)
+		if snapOK {
+			a.cache.reconcileTracksSnapshotForEpoch(tracks, snapSeq, epoch, slug)
+		}
 		for _, track := range tracks {
 			if isSpace(track) && strings.TrimSpace(track.Slug) == slug {
 				if track.Archived {
@@ -107,16 +125,6 @@ func (a *App) render(ctx context.Context, r *ext.UIRequest) (*wire.View, error) 
 		// home and space draw the same page; the state is the space chosen in its switcher ("" or all: every space).
 		return pageView(ctx, c, &a.cache, epoch, envOf(r), slug)
 	}
-}
-
-// actionSlug is the space an action is about: the action's own value (UI version 4 and later), else the page's
-// state, which every client sends back with an action.
-func actionSlug(r *ext.UIRequest) string {
-	state := strings.TrimSpace(r.State)
-	if state == allValue {
-		state = ""
-	}
-	return cmp.Or(strings.TrimSpace(r.Values["slug"]), state)
 }
 
 // notice answers an action with a hint instead of an error: an action error reaches the app as a failed page.
@@ -250,12 +258,19 @@ func noSpaces() wire.Component {
 
 // pickerView is a page that needs a space but was opened without one: the spaces to choose from.
 func pickerView(ctx context.Context, c *Client, cache *pageCache, epoch uint64, title, hint, actionID string) (*wire.View, error) {
+	var (
+		snapSeq uint64
+		snapOK  bool
+	)
+	if cache != nil {
+		snapSeq, snapOK = cache.beginTracksReadForEpoch(epoch)
+	}
 	tracks, err := c.Tracks(ctx)
 	if err != nil {
 		return nil, err
 	}
-	if cache != nil {
-		cache.reconcileTracksForEpoch(tracks, epoch)
+	if cache != nil && snapOK {
+		cache.reconcileTracksSnapshotForEpoch(tracks, snapSeq, epoch)
 	}
 	return pickerViewWithTracks(tracks, title, hint, actionID), nil
 }
@@ -289,6 +304,16 @@ func editView(ctx context.Context, c *Client, cache *pageCache, epoch uint64, sl
 		return nil, err
 	}
 	clippedSlug := clipRunes(slug, wire.StringMost)
+	if md.Provisional {
+		items := []wire.Component{
+			{Type: wire.ComponentText, Text: "SPACE.md 当前为待确认的临时版本，暂不支持在扩展内直接保存。请在主应用或助手所在电脑确认后再编辑。", Style: "secondary"},
+		}
+		if preview := clipRunes(strings.TrimSpace(md.Content), 1800); preview != "" {
+			items = append(items, wire.Component{Type: wire.ComponentText, Text: preview})
+		}
+		items = append(items, button("open", "返回空间", map[string]string{"slug": clippedSlug}))
+		return &wire.View{Title: "编辑 SPACE.md", State: slug, NoCache: true, Sections: []wire.Section{{Items: items}}}, nil
+	}
 	if utf8.RuneCountInString(md.Content) > wire.StringMost {
 		items := []wire.Component{
 			{Type: wire.ComponentText, Text: fmt.Sprintf("SPACE.md 超过 %d 字，暂不支持在页面内直接编辑，避免保存时截断内容。请在助手所在电脑上编辑该文件。", wire.StringMost), Style: "secondary"},
@@ -299,10 +324,14 @@ func editView(ctx context.Context, c *Client, cache *pageCache, epoch uint64, sl
 		items = append(items, button("open", "返回空间", map[string]string{"slug": clippedSlug}))
 		return &wire.View{Title: "编辑 SPACE.md", State: slug, NoCache: true, Sections: []wire.Section{{Items: items}}}, nil
 	}
+	saveValues := map[string]string{"slug": clippedSlug, "digest": clipRunes(md.Digest, wire.StringMost)}
+	if md.Revision > 0 {
+		saveValues["revision"] = strconv.FormatInt(md.Revision, 10)
+	}
 	return &wire.View{Title: "编辑 SPACE.md", State: slug, NoCache: true, Sections: []wire.Section{{Items: []wire.Component{
 		{Type: wire.ComponentText, Text: "SPACE.md 是这个空间长期保留的说明。Persona 管理的状态块不可在这里修改。", Style: "secondary"},
 		{Type: wire.ComponentField, Name: "content", Label: "SPACE.md", Kind: wire.FieldKindMultiline, Value: md.Content},
-		{Type: wire.ComponentButton, Title: "保存", Action: &wire.Action{ID: "save", Submit: true, Values: map[string]string{"slug": clippedSlug, "digest": clipRunes(md.Digest, wire.StringMost)}}},
+		{Type: wire.ComponentButton, Title: "保存", Action: &wire.Action{ID: "save", Submit: true, Values: saveValues}},
 	}}}}, nil
 }
 
@@ -330,16 +359,23 @@ func (a *App) action(ctx context.Context, r *ext.UIRequest) (*wire.ActionResult,
 	if err != nil {
 		return nil, err
 	}
-	slug := actionSlug(r)
 	switch r.Action {
 	case "home":
 		return &wire.ActionResult{Push: &wire.Push{UI: "home"}}, nil
 	case "new":
 		return &wire.ActionResult{Push: &wire.Push{UI: "new"}}, nil
 	case "open":
-		return pushPage("space", slug)
+		explicitSlug := strings.TrimSpace(r.Values["slug"])
+		targetSlug, stateSlug, drifted := resolveActionSpaceSlug(r, explicitSlug)
+		if drifted {
+			return notice(clipRunes(fmt.Sprintf("当前空间状态已变化（按钮指向「%s」，页面在「%s」），未切换页面，请刷新确认后再试", explicitSlug, stateSlug), wire.StringMost))
+		}
+		if targetSlug != "" && !validSpaceTargetSlug(targetSlug) {
+			return notice("空间标识无效，请刷新后再试")
+		}
+		return pushPage("space", targetSlug)
 	case "edit":
-		return pushPage("edit", slug)
+		return a.handleEditPush(r, strings.TrimSpace(r.Values["slug"]))
 	case "pick", "switch":
 		return a.handlePick(ctx, c, epoch, r, strings.TrimSpace(r.Values["space"]))
 	case "chat":
@@ -349,9 +385,13 @@ func (a *App) action(ctx context.Context, r *ext.UIRequest) (*wire.ActionResult,
 		if title == "" || utf8.RuneCountInString(title) > 80 {
 			return notice("请输入不超过 80 个字符的空间名称")
 		}
-		slug = strings.TrimSpace(r.Values["slug"])
+		slug := strings.TrimSpace(r.Values["slug"])
 		if !validSlug(slug) {
 			return notice("标识须以字母开头，只含小写字母、数字和连字符，且不能使用保留名称")
+		}
+		description := strings.TrimSpace(r.Values["description"])
+		if utf8.RuneCountInString(description) > 500 {
+			return notice("空间简介不能超过 500 个字符")
 		}
 		var cats []string
 		for _, cat := range strings.Split(r.Values["categories"], ",") {
@@ -359,12 +399,19 @@ func (a *App) action(ctx context.Context, r *ext.UIRequest) (*wire.ActionResult,
 				cats = append(cats, cat)
 			}
 		}
-		track, err := c.Create(ctx, title, slug, strings.TrimSpace(r.Values["description"]), cats)
+		track, err := c.Create(ctx, title, slug, description, cats)
 		if err != nil {
 			return nil, err
 		}
-		a.cache.invalidateSpaceForEpoch(track.Slug, epoch)
-		return &wire.ActionResult{Push: &wire.Push{UI: "space", State: track.Slug}, Toast: "空间已创建"}, nil
+		createdSlug := cmp.Or(strings.TrimSpace(track.Slug), slug)
+		a.cache.invalidateSpaceForEpoch(slug, epoch)
+		if createdSlug != slug {
+			a.cache.invalidateSpaceForEpoch(createdSlug, epoch)
+		}
+		if !validSpaceTargetSlug(createdSlug) || len(createdSlug) > wire.StateMost {
+			return notice("空间已创建，请返回列表刷新")
+		}
+		return &wire.ActionResult{Push: &wire.Push{UI: "space", State: createdSlug}, Toast: "空间已创建"}, nil
 	case "save":
 		explicitSlug := strings.TrimSpace(r.Values["slug"])
 		targetSlug, stateSlug, drifted := resolveActionSpaceSlug(r, explicitSlug)
@@ -377,11 +424,23 @@ func (a *App) action(ctx context.Context, r *ext.UIRequest) (*wire.ActionResult,
 		if !validSpaceSlugParam(targetSlug) {
 			return notice("目标空间不存在，请刷新后再试")
 		}
+		var baseRev int64
+		if revRaw := strings.TrimSpace(r.Values["revision"]); revRaw != "" {
+			parsed, err := strconv.ParseInt(revRaw, 10, 64)
+			if err != nil || parsed <= 0 {
+				return notice("SPACE.md 版本信息无效，请刷新后再试")
+			}
+			baseRev = parsed
+		}
+		snapSeq, snapOK := a.cache.beginTracksReadForEpoch(epoch)
 		tracks, err := c.Tracks(ctx)
 		if err != nil {
 			return nil, err
 		}
-		a.cache.reconcileTracksForEpoch(tracks, epoch)
+		var fences map[string]spaceReadFence
+		if snapOK {
+			fences = a.cache.reconcileTracksSnapshotForEpoch(tracks, snapSeq, epoch, targetSlug)
+		}
 		var target *Track
 		for i := range tracks {
 			if isSpace(tracks[i]) && strings.TrimSpace(tracks[i].Slug) == targetSlug {
@@ -397,20 +456,24 @@ func (a *App) action(ctx context.Context, r *ext.UIRequest) (*wire.ActionResult,
 		if target.Archived {
 			return notice("该空间已归档，请先恢复后再编辑 SPACE.md")
 		}
-		mdGen, cacheable := a.cache.beginSpaceSaveForEpoch(*target, epoch)
-		saved, err := c.PutSpaceMD(ctx, targetSlug, r.Values["content"], r.Values["digest"])
+		fence := fences[targetSlug]
+		saved, err := c.PutSpaceMDWithRevision(ctx, targetSlug, r.Values["content"], r.Values["digest"], baseRev)
 		if err != nil {
 			if spaceMDGone(err) {
 				a.cache.invalidateSpaceForEpoch(targetSlug, epoch)
+			} else if spaceMDConflict(err) {
+				a.cache.invalidateSpaceMDForEpoch(targetSlug, epoch)
 			}
 			return nil, err
 		}
-		if cacheable {
+		if fence.cacheable {
 			savedContent := r.Values["content"]
 			if saved.Content != "" || saved.Digest != "" {
 				savedContent = saved.Content
 			}
-			a.cache.commitSavedSpaceMDForEpoch(*target, savedContent, clock(), mdGen, epoch)
+			a.cache.commitSavedSpaceMDForEpoch(*target, savedContent, clock(), fence.mdGen, epoch)
+		} else {
+			a.cache.invalidateSpaceMDForEpoch(targetSlug, epoch)
 		}
 		return &wire.ActionResult{Push: &wire.Push{UI: "space", State: targetSlug}, Toast: "SPACE.md 已保存"}, nil
 	case "archive", "unarchive":
@@ -425,11 +488,14 @@ func (a *App) action(ctx context.Context, r *ext.UIRequest) (*wire.ActionResult,
 		if !validSpaceTargetSlug(targetSlug) {
 			return notice("空间不存在")
 		}
+		snapSeq, snapOK := a.cache.beginTracksReadForEpoch(epoch)
 		tracks, err := c.Tracks(ctx)
 		if err != nil {
 			return nil, err
 		}
-		a.cache.reconcileTracksForEpoch(tracks, epoch)
+		if snapOK {
+			a.cache.reconcileTracksSnapshotForEpoch(tracks, snapSeq, epoch, targetSlug)
+		}
 		archived := r.Action == "archive"
 		for _, track := range tracks {
 			if isSpace(track) && strings.TrimSpace(track.Slug) == targetSlug {
@@ -459,24 +525,37 @@ func (a *App) action(ctx context.Context, r *ext.UIRequest) (*wire.ActionResult,
 	default:
 		// Unique per-control action IDs (required by native UI stream slot lookup and pre-UI-4 clients).
 		if sel, ok := strings.CutPrefix(r.Action, pickPrefix); ok {
-			sel = strings.TrimSpace(cmp.Or(r.Values["space"], stripActionDisambiguator(sel)))
-			return a.handlePick(ctx, c, epoch, r, sel)
+			actionSel := strings.TrimSpace(stripActionDisambiguator(sel))
+			valueSel := strings.TrimSpace(r.Values["space"])
+			if actionSel != "" && valueSel != "" && actionSel != valueSel {
+				return notice(clipRunes(fmt.Sprintf("当前空间状态已变化（按钮指向「%s」，参数为「%s」），未切换空间，请刷新确认后再试", actionSel, valueSel), wire.StringMost))
+			}
+			return a.handlePick(ctx, c, epoch, r, cmp.Or(valueSel, actionSel))
 		}
 		if strings.HasPrefix(r.Action, "pick#") {
 			return a.handlePick(ctx, c, epoch, r, strings.TrimSpace(r.Values["space"]))
 		}
 		if sid, ok := strings.CutPrefix(r.Action, chatPrefix); ok {
-			return a.handleChat(r, stripActionDisambiguator(sid))
+			actionSID := strings.TrimSpace(stripActionDisambiguator(sid))
+			valueSID := strings.TrimSpace(r.Values["sid"])
+			if actionSID != "" && valueSID != "" && actionSID != valueSID {
+				return notice("当前对话状态已变化，未打开对话，请刷新确认后再试")
+			}
+			return a.handleChat(r, actionSID)
 		}
 		if strings.HasPrefix(r.Action, "chat#") {
 			return a.handleChat(r, "")
 		}
 		if target, ok := strings.CutPrefix(r.Action, editPrefix); ok {
-			target = strings.TrimSpace(cmp.Or(r.Values["slug"], stripActionDisambiguator(target), slug))
-			return pushPage("edit", target)
+			actionTarget := strings.TrimSpace(stripActionDisambiguator(target))
+			valueTarget := strings.TrimSpace(r.Values["slug"])
+			if actionTarget != "" && valueTarget != "" && actionTarget != valueTarget {
+				return notice(clipRunes(fmt.Sprintf("当前空间状态已变化（按钮指向「%s」，参数为「%s」），未打开编辑页，请刷新确认后再试", actionTarget, valueTarget), wire.StringMost))
+			}
+			return pushEditTarget(cmp.Or(valueTarget, actionTarget))
 		}
 		if strings.HasPrefix(r.Action, "edit#") {
-			return pushPage("edit", slug)
+			return pushEditTarget(strings.TrimSpace(r.Values["slug"]))
 		}
 		if explicit, ok := strings.CutPrefix(r.Action, startPrefix); ok {
 			actionTarget := strings.TrimSpace(stripActionDisambiguator(explicit))
@@ -488,6 +567,22 @@ func (a *App) action(ctx context.Context, r *ext.UIRequest) (*wire.ActionResult,
 		}
 		return nil, fmt.Errorf("未知操作 %q", r.Action)
 	}
+}
+
+func pushEditTarget(targetSlug string) (*wire.ActionResult, error) {
+	targetSlug = strings.TrimSpace(targetSlug)
+	if targetSlug != "" && !validSpaceTargetSlug(targetSlug) {
+		return notice("目标空间不存在，请刷新后再试")
+	}
+	return pushPage("edit", targetSlug)
+}
+
+func (a *App) handleEditPush(r *ext.UIRequest, explicitSlug string) (*wire.ActionResult, error) {
+	targetSlug, stateSlug, drifted := resolveActionSpaceSlug(r, explicitSlug)
+	if drifted {
+		return notice(clipRunes(fmt.Sprintf("当前空间状态已变化（按钮指向「%s」，页面在「%s」），未打开编辑页，请刷新确认后再试", strings.TrimSpace(explicitSlug), stateSlug), wire.StringMost))
+	}
+	return pushEditTarget(targetSlug)
 }
 
 func (a *App) handlePick(ctx context.Context, c *Client, epoch uint64, r *ext.UIRequest, sel string) (*wire.ActionResult, error) {
@@ -502,7 +597,11 @@ func (a *App) handlePick(ctx context.Context, c *Client, epoch uint64, r *ext.UI
 }
 
 func (a *App) handleChat(r *ext.UIRequest, fallbackSID string) (*wire.ActionResult, error) {
-	slug := actionSlug(r)
+	explicitSlug := strings.TrimSpace(r.Values["slug"])
+	slug, stateSlug, drifted := resolveActionSpaceSlug(r, explicitSlug)
+	if drifted {
+		return notice(clipRunes(fmt.Sprintf("当前空间状态已变化（按钮指向「%s」，页面在「%s」），未打开对话，请刷新确认后再试", explicitSlug, stateSlug), wire.StringMost))
+	}
 	mid := strings.TrimSpace(r.Values["mid"])
 	sid := strings.TrimSpace(cmp.Or(r.Values["sid"], fallbackSID))
 	if !validTrackLinkPart(mid) || !validSpaceTargetSlug(slug) || !validTrackLinkPart(sid) {
@@ -532,11 +631,14 @@ func (a *App) handleStart(ctx context.Context, c *Client, epoch uint64, r *ext.U
 	if !validSpaceTargetSlug(targetSlug) {
 		return notice("目标空间不存在，请刷新后再试")
 	}
+	snapSeq, snapOK := a.cache.beginTracksReadForEpoch(epoch)
 	tracks, err := c.Tracks(ctx)
 	if err != nil {
 		return nil, err
 	}
-	a.cache.reconcileTracksForEpoch(tracks, epoch)
+	if snapOK {
+		a.cache.reconcileTracksSnapshotForEpoch(tracks, snapSeq, epoch, targetSlug)
+	}
 	var target *Track
 	for i := range tracks {
 		if strings.TrimSpace(tracks[i].Slug) == targetSlug && isSpace(tracks[i]) {
@@ -608,7 +710,7 @@ func validTrackLinkPart(part string) bool {
 
 func isReservedSpaceSlug(slug string) bool {
 	switch slug {
-	case "health", "main", allValue, newValue:
+	case "main", "health", "assistant", "guest", "spaces", "tracks", allValue, newValue:
 		return true
 	}
 	return false

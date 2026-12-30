@@ -134,7 +134,11 @@ func (h *Hub) assistantRoutesRelayed(api *http.ServeMux) {
 			continue
 		}
 		if pattern == assistantwire.RouteAgentIdleArchive || pattern == assistantwire.RouteAgentIdleArchiveAudit {
-			api.HandleFunc(pattern, h.forwardAgentIdleArchive)
+			api.HandleFunc(pattern, h.forwardAgentManagerCap(assistantwire.CapabilityAgentSessionIdleArchive, "agent_idle_archive_unsupported"))
+			continue
+		}
+		if pattern == assistantwire.RouteAgentHiddenList || pattern == assistantwire.RouteAgentHide || pattern == assistantwire.RouteAgentUnhide {
+			api.HandleFunc(pattern, h.forwardAgentManagerCap(assistantwire.CapabilityAgentSessionVisibility, "agent_visibility_unsupported"))
 			continue
 		}
 		if pattern == "POST /api/v1/sessions/{mid}/{sid}/autoname" { // a full device, a capable owner (agent_autoname.go)
@@ -144,7 +148,7 @@ func (h *Hub) assistantRoutesRelayed(api *http.ServeMux) {
 		if pattern == assistantwire.RouteOutboundAdaptTone || pattern == assistantwire.RouteOutboundDocBrief {
 			api.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) {
 				if !userDeviceWrite(principalOf(r.Context())) {
-					writeErrCode(w, http.StatusForbidden, codeMessagingWriteNeedsDevice, errMessagingWriteNeedsDevice)
+					writeErrCode(w, http.StatusForbidden, httpauth.CodeMessagingWriteNeedsDevice, httpauth.ErrMessagingWriteNeedsDevice)
 					return
 				}
 				h.forwardOwned(w, r, h.byRequest)
@@ -345,7 +349,7 @@ func (l assistantLink) helloBase() assistantwire.Hello {
 	// receipts of recorded answers (todo.answer_delivery, todo_receipts.go).
 	out := assistantwire.Hello{Locale: string(h.userLang()), SecretHandoffGate: true, ArchivedApart: true, ApprovalMirrors: true, UIPlacementHubScope: h.hubID(),
 		SessionsPatch: proto.DecodeChangedSessions, IncompleteSessions: true, TodosTold: proto.DecodeChangedSessions, ContextViewPush: true, QuestionBodyPush: true, TodoAnswerDelivery: true,
-		ModelOverrideWrites: true, ModelSwitchAll: true, NotifyOccurrences: true, UnverifiedP0Held: true}
+		ModelOverrideWrites: true, ModelSwitchAll: true, NotifyOccurrences: true, UnverifiedP0Held: true, LookBundles: true, SlimSnapshot: true, ArchivedPatch: true, CacheInvalidationEvents: true}
 	if m, ok := h.mutesEvent(); ok { // the hub's mutes, before the manager pushes anything (fleet_link.go)
 		out.Mutes = m.Mutes
 	}
@@ -416,13 +420,13 @@ func (l assistantLink) deviceCallFrom(ctx context.Context, from string, p assist
 				m.mu.Lock()
 				online, info, detail := m.online, m.info, m.err
 				m.mu.Unlock()
+				computer, browser, _ := h.extrasOf(m)
 				list = append(list, assistantwire.Device{ID: m.cfg.ID, Name: m.name(), Kind: m.kind(), SSHHost: m.cfg.SSHHost, Home: info.Home,
 					HomeReal: info.HomeReal, DataDir: info.DataDir, Online: online, Reachable: m.reachable(), Version: info.Version, StatusTimedOut: !online && proto.MachineStatusTimedOut(detail),
 					ModelConfiguration: info.ModelConfiguration, ClaudeVersion: info.ClaudeVersion, Engine: startEngine(info),
-					TaskInstructions:  info.Protocol > 0 && slices.Contains(info.Capabilities, nodeproto.TaskInstructions),
-					StartIdempotency:  info.Protocol > 0 && slices.Contains(info.Capabilities, nodeproto.StartIdempotency),
-					ScratchWorkspace:  info.Protocol > 0 && slices.Contains(info.Capabilities, nodeproto.ScratchWorkspace),
-					SpaceWorkspace:    info.Protocol > 0 && slices.Contains(info.Capabilities, nodeproto.SpaceWorkspace),
+					BrowserDesktop:   proto.MacBrowserDesktop(info.OS, browser, computer),
+					TaskInstructions: info.Protocol > 0 && slices.Contains(info.Capabilities, nodeproto.TaskInstructions), StartIdempotency: info.Protocol > 0 && slices.Contains(info.Capabilities, nodeproto.StartIdempotency),
+					ScratchWorkspace: info.Protocol > 0 && slices.Contains(info.Capabilities, nodeproto.ScratchWorkspace), SpaceWorkspace: info.Protocol > 0 && slices.Contains(info.Capabilities, nodeproto.SpaceWorkspace),
 					ExternalInventory: info.Protocol > 0 && slices.Contains(info.Capabilities, nodeproto.ExternalLauncherInventory),
 					RepoAdapters:      online && info.Protocol > 0 && slices.Contains(info.Capabilities, nodeproto.RepoAdapters),
 					TodoCreationID:    info.Protocol > 0 && slices.Contains(info.Capabilities, nodeproto.TodoCreationID), BoundaryConstraints: info.Protocol > 0 && slices.Contains(info.Capabilities, nodeproto.BoundaryConstraints)})
@@ -439,7 +443,8 @@ func (l assistantLink) deviceCallFrom(ctx context.Context, from string, p assist
 				"complete": h.devicesUpFor(from) && !h.trustUnknown(), "others": others, "apps": h.clientAppList(ctx)})
 		case assistantwire.DeviceInteractionsList:
 			list := []proto.Interaction{}
-			for _, ix := range h.pendingInteractions() {
+			cards, _ := h.reported.cards.Snapshot()
+			for _, ix := range cards {
 				// A manager reconnects authoritative operations; display copies belong only in app snapshots.
 				if ix.MirrorOf == "" && cmp.Or(ix.Manager, assistantwire.AssistantID) == from && h.cardAllowed(from, ix) {
 					list = append(list, ix)
@@ -464,7 +469,8 @@ func (l assistantLink) deviceCallFrom(ctx context.Context, from string, p assist
 			return nil, noDevice(p.Device)
 		}
 		list := []proto.Interaction{}
-		for _, ix := range h.pendingInteractions() {
+		cards, _ := h.reported.cards.Snapshot()
+		for _, ix := range cards {
 			// A manager reconnects authoritative operations; display copies belong only in app snapshots.
 			if ix.MirrorOf == "" && (ix.MachineID == "" || ix.MachineID == m.cfg.ID) && cmp.Or(ix.Manager, assistantwire.AssistantID) == from && h.cardAllowed(from, ix) {
 				list = append(list, ix)

@@ -17,10 +17,12 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/coalesce"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/inboxcontext"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
+	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
@@ -46,11 +48,11 @@ func TestPRCoalesceCrossChannelSuppression(t *testing.T) {
 	if got := s.prCoalesceVerdict(prRoutedEvent{TodoID: "todo-1", PRURL: url, HeadSHA: "abc123", Kind: prEventKindCIFailure}, true); got != coalesce.VerdictEmit {
 		t.Fatalf("PR verdict = %v, want emit", got)
 	}
-	todo := Todo{ID: "todo-1", PRURL: url, PRStatus: &TodoPRStatus{URL: url, HeadOID: "abc123", Checks: "failure"}, Supervision: &Supervision{State: reviewParked, Reviews: []TaskReview{{Verdict: reviewParked}}}}
+	todo := Todo{ID: "todo-1", PRURL: url, PRStatus: &stages.TodoPRStatus{URL: url, HeadOID: "abc123", Checks: "failure"}, Supervision: &Supervision{State: reviewParked, Reviews: []TaskReview{{Verdict: reviewParked}}}}
 	if got := s.prFeedback.prWindow.Peek(s.inboxPRObservation(todo, url)); got != coalesce.VerdictDuplicate {
 		t.Fatalf("inbox verdict = %v, want duplicate", got)
 	}
-	res := s.deliverInboxForwardToTodo(t.Context(), &InboxItem{ID: "github:pr42", Source: "github", Last: "c1"}, todo, url, "", nil)
+	res := s.deliverInboxForwardToTodo(t.Context(), &record.InboxItem{ID: "github:pr42", Source: "github", Last: "c1"}, todo, url, "", nil)
 	if !res.coalesced || !res.commitLedger || res.status != TodoForwardFallback || res.sessionID != "" {
 		t.Fatalf("parked inbox fallback = %+v, want coalesced with ledger and no relay", res)
 	}
@@ -147,7 +149,7 @@ func TestPREventsRouteSettingOffUnchanged(t *testing.T) {
 	ctx, before, now := context.Background(), len(sentToAgent(f)), time.Now().UTC().Truncate(time.Second)
 
 	// Unparked task: conflict raises sigPRConflict, CI failure does not emit sigPREvent, and bound Agent receives nothing.
-	unparkedStatus := TodoPRStatus{URL: task.PRURL, State: "open", HeadOID: "head-off-unparked", Conflicts: true, Checks: "failure", CheckedAt: now}
+	unparkedStatus := stages.TodoPRStatus{URL: task.PRURL, State: "open", HeadOID: "head-off-unparked", Conflicts: true, Checks: "failure", CheckedAt: now}
 	if err := s.applyPRStatus(ctx, todoNow(s, task.ID), unparkedStatus); err != nil {
 		t.Fatal(err)
 	}
@@ -170,10 +172,10 @@ func TestPREventsRouteSettingOffUnchanged(t *testing.T) {
 	}
 	at := todoNow(s, task.ID).Supervision.parking().At
 	reviewAt := at.Add(time.Second)
-	parkedStatus := TodoPRStatus{
+	parkedStatus := stages.TodoPRStatus{
 		URL: task.PRURL, State: "open", HeadOID: "head-off-1", Conflicts: true, Checks: "failure", Review: "changes_requested",
 		ChangesRequestedAt: &reviewAt, CheckedAt: at.Add(2 * time.Second),
-		actionableReview: prActionableReview{ID: 501, Author: "reviewer", State: "CHANGES_REQUESTED", Body: "Please fix nil check.", SubmittedAt: reviewAt},
+		ActionableReview: stages.PrActionableReview{ID: 501, Author: "reviewer", State: "CHANGES_REQUESTED", Body: "Please fix nil check.", SubmittedAt: reviewAt},
 	}
 	if err := s.applyPRStatus(ctx, todoNow(s, task.ID), parkedStatus); err != nil {
 		t.Fatal(err)
@@ -222,10 +224,10 @@ func TestParkedPREventsResumeBoundAgent(t *testing.T) {
 					t.Fatal(err)
 				}
 				at := todoNow(s, task.ID).Supervision.parking().At
-				status := TodoPRStatus{URL: task.PRURL, State: "open", HeadOID: "parked-head", CheckedAt: at.Add(2 * time.Second)}
+				status := stages.TodoPRStatus{URL: task.PRURL, State: "open", HeadOID: "parked-head", CheckedAt: at.Add(2 * time.Second)}
 				switch kind {
 				case prEventKindReview:
-					status.submittedReview = prSubmittedReview{ID: 101, SubmittedAt: at.Add(time.Second)}
+					status.SubmittedReview = stages.PrSubmittedReview{ID: 101, SubmittedAt: at.Add(time.Second)}
 				case prEventKindCIFailure:
 					status.Checks = "failure"
 				case prEventKindConflict:
@@ -257,21 +259,21 @@ func TestPREventsRouteIdleAgent(t *testing.T) {
 	cases := []struct {
 		name         string
 		parked       bool
-		status       TodoPRStatus
+		status       stages.TodoPRStatus
 		wantContains []string
 	}{
 		{
 			name: "merge conflict",
-			status: TodoPRStatus{
+			status: stages.TodoPRStatus{
 				State: "open", HeadOID: "abcdef1234567890", Conflicts: true, CheckedAt: now,
 			},
 			wantContains: []string{"Event: pr_conflict", "Head SHA: abcdef1234567890", "merge conflicts", "Never auto-merge"},
 		},
 		{
 			name: "CI failure",
-			status: TodoPRStatus{
+			status: stages.TodoPRStatus{
 				State: "open", HeadOID: "1122334455667788", Checks: "failure", CheckedAt: now,
-				failingCheck: prFailingCheck{
+				FailingCheck: stages.PrFailingCheck{
 					ID: 7001, Name: "go-test-server", Conclusion: "failure",
 					URL:     "https://github.com/example/app/actions/runs/7001",
 					Summary: "TestLogin panicked", Count: 1, Digest: "7001",
@@ -282,10 +284,10 @@ func TestPREventsRouteIdleAgent(t *testing.T) {
 		{
 			name:   "parked changes_requested review",
 			parked: true,
-			status: TodoPRStatus{
+			status: stages.TodoPRStatus{
 				State: "open", HeadOID: "9988776655443322", Review: "changes_requested",
 				ChangesRequestedAt: &now, CheckedAt: now.Add(time.Second),
-				actionableReview: prActionableReview{
+				ActionableReview: stages.PrActionableReview{
 					ID: 8002, Author: "alice", State: "CHANGES_REQUESTED",
 					Body: "Handle empty payload before dereferencing.", URL: "https://github.com/example/app/pull/12#pullrequestreview-8002",
 					SubmittedAt: now,
@@ -309,7 +311,7 @@ func TestPREventsRouteIdleAgent(t *testing.T) {
 				at := todoNow(s, task.ID).Supervision.parking().At
 				reviewAt := at.Add(time.Second)
 				tc.status.ChangesRequestedAt = &reviewAt
-				tc.status.actionableReview.SubmittedAt = reviewAt
+				tc.status.ActionableReview.SubmittedAt = reviewAt
 				tc.status.CheckedAt = at.Add(2 * time.Second)
 			}
 			tc.status.URL = task.PRURL
@@ -370,9 +372,9 @@ func TestPREventsRouteWorkingAgentQueues(t *testing.T) {
 	})
 
 	ctx := context.Background()
-	status := TodoPRStatus{
+	status := stages.TodoPRStatus{
 		URL: task.PRURL, State: "open", HeadOID: "head-busy-1", Checks: "failure", CheckedAt: time.Now().UTC(),
-		failingCheck: prFailingCheck{ID: 42, Name: "unit-tests", Digest: "42"},
+		FailingCheck: stages.PrFailingCheck{ID: 42, Name: "unit-tests", Digest: "42"},
 	}
 	if err := s.applyPRStatus(ctx, todoNow(s, task.ID), status); err != nil {
 		t.Fatal(err)
@@ -380,7 +382,7 @@ func TestPREventsRouteWorkingAgentQueues(t *testing.T) {
 	if len(sentTexts) != 1 || !strings.Contains(sentTexts[0], "unit-tests") {
 		t.Fatalf("working Agent queued sends = %q, want 1 containing unit-tests", sentTexts)
 	}
-	event := extractPREvents(task, todoStage{PR: task.PRURL}, nil, status)[0]
+	event := extractPREvents(task, stages.TodoStage{PR: task.PRURL}, nil, status)[0]
 	requirePREventState(t, s, event, todoruntime.Dispatched(), todoruntime.Worker())
 	if _, ok := pendingPREventSignal(s, task.ID, task.PRURL, prEventKindCIFailure); ok {
 		t.Fatal("queued busy Agent delivery still woke supervisor")
@@ -413,7 +415,7 @@ func TestPREventsRouteStoppedAgentResumes(t *testing.T) {
 			})
 
 			ctx := context.Background()
-			status := TodoPRStatus{
+			status := stages.TodoPRStatus{
 				URL: task.PRURL, State: "open", HeadOID: "head-resume-1", Conflicts: true, CheckedAt: time.Now().UTC(),
 			}
 			if err := s.applyPRStatus(ctx, todoNow(s, task.ID), status); err != nil {
@@ -428,7 +430,7 @@ func TestPREventsRouteStoppedAgentResumes(t *testing.T) {
 			if _, ok := pendingPRConflict(s, task.ID); ok {
 				t.Fatal("resumed stopped Agent still raised supervisor conflict wake")
 			}
-			event := extractPREvents(task, todoStage{PR: task.PRURL}, nil, status)[0]
+			event := extractPREvents(task, stages.TodoStage{PR: task.PRURL}, nil, status)[0]
 			requirePREventState(t, s, event, todoruntime.Acked(), todoruntime.Worker())
 		})
 	}
@@ -443,9 +445,9 @@ func TestPREventsRouteDedupeAcrossSweeps(t *testing.T) {
 
 	// Sweep 1: conflict + review #101 on head-a -> 2 sends.
 	reviewAt1 := base.Add(time.Second)
-	fForge := &statusForge{status: TodoPRStatus{
+	fForge := &statusForge{status: stages.TodoPRStatus{
 		State: "open", HeadOID: "head-a", Conflicts: true, Review: "changes_requested", ChangesRequestedAt: &reviewAt1,
-		actionableReview: prActionableReview{ID: 101, Author: "rev1", State: "CHANGES_REQUESTED", Body: "Fix A", SubmittedAt: reviewAt1},
+		ActionableReview: stages.PrActionableReview{ID: 101, Author: "rev1", State: "CHANGES_REQUESTED", Body: "Fix A", SubmittedAt: reviewAt1},
 	}}
 	s.deploy.forge = fForge
 	before := len(sentToAgent(f))
@@ -466,7 +468,7 @@ func TestPREventsRouteDedupeAcrossSweeps(t *testing.T) {
 	// Sweep 3: new review ID #102 on SAME head-a -> +1 send (conflict still deduped).
 	reviewAt2 := base.Add(deployRecheck + 3*time.Second)
 	fForge.status.ChangesRequestedAt = &reviewAt2
-	fForge.status.actionableReview = prActionableReview{ID: 102, Author: "rev2", State: "CHANGES_REQUESTED", Body: "Fix B", SubmittedAt: reviewAt2}
+	fForge.status.ActionableReview = stages.PrActionableReview{ID: 102, Author: "rev2", State: "CHANGES_REQUESTED", Body: "Fix B", SubmittedAt: reviewAt2}
 	s.sweepPRStatuses(ctx, base.Add(2*time.Second+2*deployRecheck))
 	if got := len(sentToAgent(f)) - before; got != 3 {
 		t.Fatalf("sweep 3 (new review ID) total=%d, want 3", got)
@@ -476,7 +478,7 @@ func TestPREventsRouteDedupeAcrossSweeps(t *testing.T) {
 	want := []int{5, 5, 6, 6}
 	for i, checks := range []string{"failure", "pending", "failure", "failure"} {
 		if i == 0 {
-			fForge.status = TodoPRStatus{State: "open", HeadOID: "head-b", Conflicts: true, Checks: "failure", failingCheck: prFailingCheck{ID: 9001, Name: "lint", Digest: "9001"}}
+			fForge.status = stages.TodoPRStatus{State: "open", HeadOID: "head-b", Conflicts: true, Checks: "failure", FailingCheck: stages.PrFailingCheck{ID: 9001, Name: "lint", Digest: "9001"}}
 		}
 		fForge.status.Checks = checks
 		s.sweepPRStatuses(ctx, base.Add(2*time.Second+time.Duration(3+i)*deployRecheck))
@@ -611,14 +613,14 @@ func TestPREventsRouteSupervisorFallback(t *testing.T) {
 			startCallsBefore := len(startCalls(f))
 
 			// 1. Unparked conflict + CI failure fall back to sigPRConflict and sigPREvent.
-			unparkedStatus := TodoPRStatus{
+			unparkedStatus := stages.TodoPRStatus{
 				URL:          task.PRURL,
 				State:        "open",
 				HeadOID:      "head-fb-1",
 				Conflicts:    true,
 				Checks:       "failure",
 				CheckedAt:    now,
-				failingCheck: prFailingCheck{ID: 55, Name: "ci-build", Digest: "ci-build"},
+				FailingCheck: stages.PrFailingCheck{ID: 55, Name: "ci-build", Digest: "ci-build"},
 			}
 			if err := s.applyPRStatus(ctx, todoNow(s, task.ID), unparkedStatus); err != nil {
 				t.Fatal(err)
@@ -647,7 +649,7 @@ func TestPREventsRouteSupervisorFallback(t *testing.T) {
 			}
 			parkAt := todoNow(s, task.ID).Supervision.parking().At
 			reviewAt := parkAt.Add(time.Second)
-			parkedStatus := TodoPRStatus{
+			parkedStatus := stages.TodoPRStatus{
 				URL:                task.PRURL,
 				State:              "open",
 				HeadOID:            "head-fb-1",
@@ -656,8 +658,8 @@ func TestPREventsRouteSupervisorFallback(t *testing.T) {
 				Review:             "changes_requested",
 				ChangesRequestedAt: &reviewAt,
 				CheckedAt:          parkAt.Add(2 * time.Second),
-				failingCheck:       prFailingCheck{ID: 55, Name: "ci-build", Digest: "ci-build"},
-				actionableReview: prActionableReview{
+				FailingCheck:       stages.PrFailingCheck{ID: 55, Name: "ci-build", Digest: "ci-build"},
+				ActionableReview: stages.PrActionableReview{
 					ID: 77, Author: "reviewer", State: "CHANGES_REQUESTED", Body: "Needs tests", SubmittedAt: reviewAt,
 				},
 			}
@@ -690,10 +692,10 @@ func TestPREventsRouteUnparkedReviewFallback(t *testing.T) {
 	ctx := context.Background()
 	now := time.Now().UTC().Truncate(time.Second)
 
-	status := TodoPRStatus{
+	status := stages.TodoPRStatus{
 		URL: task.PRURL, State: "open", HeadOID: "head-unparked", Review: "changes_requested",
 		ChangesRequestedAt: &now, CheckedAt: now.Add(time.Second),
-		actionableReview: prActionableReview{
+		ActionableReview: stages.PrActionableReview{
 			ID: 303, Author: "maintainer", State: "CHANGES_REQUESTED", Body: "Please split helper.", SubmittedAt: now,
 		},
 	}
@@ -753,14 +755,14 @@ func TestPRStatusForgeCapturesActionableReviewAndFailingChecks(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.actionableReview.ID != 401 || got.actionableReview.Body != "Fix error wrapping" {
-		t.Fatalf("actionableReview = %+v, want id=401 body=%q", got.actionableReview, "Fix error wrapping")
+	if got.ActionableReview.ID != 401 || got.ActionableReview.Body != "Fix error wrapping" {
+		t.Fatalf("actionableReview = %+v, want id=401 body=%q", got.ActionableReview, "Fix error wrapping")
 	}
-	if got.failingCheck.Name != "server-tests" || got.failingCheck.Digest != "server-tests" {
-		t.Fatalf("failingCheck = %+v, want name=%q digest=%q", got.failingCheck, "server-tests", "server-tests")
+	if got.FailingCheck.Name != "server-tests" || got.FailingCheck.Digest != "server-tests" {
+		t.Fatalf("failingCheck = %+v, want name=%q digest=%q", got.FailingCheck, "server-tests", "server-tests")
 	}
 	got.URL = "https://github.com/example/app/pull/12"
-	events := extractPREvents(Todo{ID: "t1", PRURL: got.URL}, todoStage{PR: got.URL}, nil, got)
+	events := extractPREvents(Todo{ID: "t1", PRURL: got.URL}, stages.TodoStage{PR: got.URL}, nil, got)
 	var kinds []string
 	for _, ev := range events {
 		kinds = append(kinds, ev.Kind)
@@ -792,9 +794,9 @@ func TestPREventsRouteUncertainDeliveryPreservesSupervisionWakes(t *testing.T) {
 	baseNow := time.Now().UTC().Truncate(time.Second)
 
 	// Pass 1 (unparked): uncertain conflict and CI attempts retain their supervisor fallback.
-	unparkedStatus := TodoPRStatus{
+	unparkedStatus := stages.TodoPRStatus{
 		URL: task.PRURL, State: "open", HeadOID: "head-uncertain-1", Conflicts: true, Checks: "failure", CheckedAt: baseNow,
-		failingCheck: prFailingCheck{ID: 71, Name: "ci-unit", Digest: "ci-unit"},
+		FailingCheck: stages.PrFailingCheck{ID: 71, Name: "ci-unit", Digest: "ci-unit"},
 	}
 	if err := s.applyPRStatus(ctx, todoNow(s, task.ID), unparkedStatus); err != nil {
 		t.Fatal(err)
@@ -815,11 +817,11 @@ func TestPREventsRouteUncertainDeliveryPreservesSupervisionWakes(t *testing.T) {
 	}
 	parkAt := todoNow(s, task.ID).Supervision.parking().At
 	reviewAt := parkAt.Add(time.Second)
-	status := TodoPRStatus{
+	status := stages.TodoPRStatus{
 		URL: task.PRURL, State: "open", HeadOID: "head-uncertain-1", Conflicts: true, Checks: "failure", Review: "changes_requested",
 		ChangesRequestedAt: &reviewAt, CheckedAt: parkAt.Add(2 * time.Second),
-		failingCheck:     prFailingCheck{ID: 71, Name: "ci-unit", Digest: "ci-unit"},
-		actionableReview: prActionableReview{ID: 81, Author: "reviewer", State: "CHANGES_REQUESTED", Body: "Fix edge case", SubmittedAt: reviewAt},
+		FailingCheck:     stages.PrFailingCheck{ID: 71, Name: "ci-unit", Digest: "ci-unit"},
+		ActionableReview: stages.PrActionableReview{ID: 81, Author: "reviewer", State: "CHANGES_REQUESTED", Body: "Fix edge case", SubmittedAt: reviewAt},
 	}
 	if err := s.applyPRStatus(ctx, todoNow(s, task.ID), status); err != nil {
 		t.Fatal(err)
@@ -836,7 +838,7 @@ func TestPREventsRouteUncertainDeliveryPreservesSupervisionWakes(t *testing.T) {
 		t.Fatalf("pass 1b uncertain delivery suppressed parked review wake: state=%q reviewSignal=%v", cur.Supervision.State, pendingReviewSignal(s, task.ID))
 	}
 
-	for _, event := range extractPREvents(task, todoStage{PR: task.PRURL}, nil, status) {
+	for _, event := range extractPREvents(task, stages.TodoStage{PR: task.PRURL}, nil, status) {
 		e := requirePREventState(t, s, event, todoruntime.Dispatched(), todoruntime.Worker())
 		var delivery prEventDelivery
 		if err := e.Decode(&delivery); err != nil || delivery.Signal == nil {
@@ -893,8 +895,8 @@ func TestPRStatusFailingCheckDigestStableAcrossPaginationAndReruns(t *testing.T)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if st1.failingCheck.Digest != "go test,lint" || st2.failingCheck.Digest != "go test,lint" {
-			t.Fatalf("multi-page digests = %q / %q, want go test,lint", st1.failingCheck.Digest, st2.failingCheck.Digest)
+		if st1.FailingCheck.Digest != "go test,lint" || st2.FailingCheck.Digest != "go test,lint" {
+			t.Fatalf("multi-page digests = %q / %q, want go test,lint", st1.FailingCheck.Digest, st2.FailingCheck.Digest)
 		}
 		s, f, _ := newBoundPRTask(t, &memStore{}, prWorker("agent-ci-page"))
 		turnPREventsRouteOn(t, s)
@@ -930,12 +932,12 @@ func TestPRStatusFailingCheckDigestStableAcrossPaginationAndReruns(t *testing.T)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if st1.failingCheck.Digest != "truncated" || st2.failingCheck.Digest != "truncated" {
-			t.Fatalf("truncated digests = %q / %q, want truncated", st1.failingCheck.Digest, st2.failingCheck.Digest)
+		if st1.FailingCheck.Digest != "truncated" || st2.FailingCheck.Digest != "truncated" {
+			t.Fatalf("truncated digests = %q / %q, want truncated", st1.FailingCheck.Digest, st2.FailingCheck.Digest)
 		}
 		st1.URL, st2.URL = "https://github.com/example/app/pull/12", "https://github.com/example/app/pull/12"
-		ev1 := extractPREvents(Todo{ID: "t1", PRURL: st1.URL}, todoStage{PR: st1.URL}, nil, st1)
-		ev2 := extractPREvents(Todo{ID: "t1", PRURL: st2.URL}, todoStage{PR: st2.URL}, nil, st2)
+		ev1 := extractPREvents(Todo{ID: "t1", PRURL: st1.URL}, stages.TodoStage{PR: st1.URL}, nil, st1)
+		ev2 := extractPREvents(Todo{ID: "t1", PRURL: st2.URL}, stages.TodoStage{PR: st2.URL}, nil, st2)
 		if len(ev1) != 1 || len(ev2) != 1 || ev1[0].EventID != "checks:truncated" || ev2[0].EventID != "checks:truncated" {
 			t.Fatalf("truncated event IDs = %+v / %+v, want checks:truncated", ev1, ev2)
 		}
@@ -1022,7 +1024,7 @@ func TestPREventsRouteMultiPRAndParkedConflicts(t *testing.T) {
 		}
 
 		base := time.Now().UTC().Truncate(time.Second)
-		forge := &prsForge{byNumber: map[int]TodoPRStatus{
+		forge := &prsForge{byNumber: map[int]stages.TodoPRStatus{
 			12: {State: "open", HeadOID: "head-12a", Conflicts: true},
 			13: {State: "open", HeadOID: "head-13a"},
 			14: {State: "open", HeadOID: "head-14a"},
@@ -1047,8 +1049,8 @@ func TestPREventsRouteMultiPRAndParkedConflicts(t *testing.T) {
 		}
 
 		// Sweep 3: #13 and parked current #14 also conflict -> +2 routed sends, still no supervisor leak.
-		forge.byNumber[13] = TodoPRStatus{State: "open", HeadOID: "head-13a", Conflicts: true}
-		forge.byNumber[14] = TodoPRStatus{State: "open", HeadOID: "head-14a", Conflicts: true}
+		forge.byNumber[13] = stages.TodoPRStatus{State: "open", HeadOID: "head-13a", Conflicts: true}
+		forge.byNumber[14] = stages.TodoPRStatus{State: "open", HeadOID: "head-14a", Conflicts: true}
 		s.sweepPRStatuses(ctx, base.Add(2*deployRecheck))
 		sent = sentToAgent(f)[before:]
 		if len(sent) != 3 {
@@ -1065,7 +1067,7 @@ func TestPREventsRouteMultiPRAndParkedConflicts(t *testing.T) {
 		}
 
 		// New conflicting head on earlier PR #12 routes again.
-		forge.byNumber[12] = TodoPRStatus{State: "open", HeadOID: "head-12b", Conflicts: true}
+		forge.byNumber[12] = stages.TodoPRStatus{State: "open", HeadOID: "head-12b", Conflicts: true}
 		s.sweepPRStatuses(ctx, base.Add(4*deployRecheck))
 		sent = sentToAgent(f)[before:]
 		if len(sent) != 4 || !strings.Contains(sent[3], first) || !strings.Contains(sent[3], "head-12b") {
@@ -1090,7 +1092,7 @@ func TestPREventsRouteMultiPRAndParkedConflicts(t *testing.T) {
 			t.Fatal(err)
 		}
 		now := time.Now().UTC().Truncate(time.Second)
-		s.deploy.forge = &prsForge{byNumber: map[int]TodoPRStatus{
+		s.deploy.forge = &prsForge{byNumber: map[int]stages.TodoPRStatus{
 			12: {State: "open", HeadOID: "head-fb-12", Conflicts: true},
 			13: {State: "open", HeadOID: "head-fb-13", Conflicts: true},
 		}}
@@ -1135,7 +1137,7 @@ func TestPREventsRouteMultiPRAndParkedConflicts(t *testing.T) {
 			}},
 		})
 		now := time.Now().UTC().Truncate(time.Second)
-		s.deploy.forge = &prsForge{byNumber: map[int]TodoPRStatus{
+		s.deploy.forge = &prsForge{byNumber: map[int]stages.TodoPRStatus{
 			12: {State: "open", HeadOID: "head-del-1", Conflicts: true},
 			13: {State: "open", HeadOID: "head-ref-1", Conflicts: true},
 		}}
@@ -1249,8 +1251,8 @@ func forwardInboxNow(s *Service) {
 }
 
 // forwardReceipts are the forwarding receipts of the Inbox items, by kind@id.
-func forwardReceipts(s *Service) map[string]*InboxTodoForward {
-	out := map[string]*InboxTodoForward{}
+func forwardReceipts(s *Service) map[string]*record.InboxTodoForward {
+	out := map[string]*record.InboxTodoForward{}
 	s.inbox.Hold()
 	defer s.inbox.Release()
 	for _, it := range s.inbox.look().Items() {
@@ -1287,8 +1289,8 @@ func TestPREventsRouteOnlyToTheDeliveringTask(t *testing.T) {
 		sent, queued []string
 		state        string
 	}
-	observe := func(status TodoPRStatus, at time.Time) map[string]seen {
-		s.deploy.forge = &prsForge{byNumber: map[int]TodoPRStatus{12: status}}
+	observe := func(status stages.TodoPRStatus, at time.Time) map[string]seen {
+		s.deploy.forge = &prsForge{byNumber: map[int]stages.TodoPRStatus{12: status}}
 		s.sweepPRStatuses(ctx, at)
 		out, sent := map[string]seen{}, sentBySession(f)
 		for _, role := range roles {
@@ -1297,13 +1299,13 @@ func TestPREventsRouteOnlyToTheDeliveringTask(t *testing.T) {
 		return out
 	}
 	now := time.Now().UTC() // after every park, so each sweep reads the PR again
-	open := observe(TodoPRStatus{State: "open", HeadOID: "head-red", Draft: true, Own: true, Conflicts: true, Checks: "failure"}, now)
+	open := observe(stages.TodoPRStatus{State: "open", HeadOID: "head-red", Draft: true, Own: true, Conflicts: true, Checks: "failure"}, now)
 	red := prEventFallbackSignal(ids["delivery"], prRoutedEvent{PRURL: externalPRSource, HeadSHA: "head-red", Kind: prEventKindCIFailure}, errors.New("unreachable"))
 	wasRed := s.prEventSignalStillHolds(ctx, todoNow(s, ids["delivery"]), red)
-	observe(TodoPRStatus{State: "open", HeadOID: "head-red", Checks: "success"}, now.Add(deployRecheck))
+	observe(stages.TodoPRStatus{State: "open", HeadOID: "head-red", Checks: "success"}, now.Add(deployRecheck))
 	isRed := s.prEventSignalStillHolds(ctx, todoNow(s, ids["delivery"]), red)
-	merged := observe(TodoPRStatus{State: "merged", HeadOID: "head-red"}, now.Add(2*deployRecheck))
-	again := observe(TodoPRStatus{State: "merged", HeadOID: "head-red"}, now.Add(3*deployRecheck))
+	merged := observe(stages.TodoPRStatus{State: "merged", HeadOID: "head-red"}, now.Add(2*deployRecheck))
+	again := observe(stages.TodoPRStatus{State: "merged", HeadOID: "head-red"}, now.Add(3*deployRecheck))
 	t.Run("delivery", func(t *testing.T) {
 		o, others := open["delivery"], len(open["waiter"].sent)+len(open["reference"].sent)
 		if sent := strings.Join(o.sent, "\n"); len(o.sent) != 2 || others != 0 || !strings.Contains(sent, "Event: ci_failure") ||
@@ -1348,17 +1350,17 @@ func TestPRInboxEventsReachOnlyTheDeliveringTask(t *testing.T) {
 		t.Fatal(err)
 	}
 	unreviewed, now := false, time.Now().UTC()
-	conflicted := TodoPRStatus{State: "open", HeadOID: "head", BaseOID: "base", Own: true, Conflicts: true, currentHeadReviewed: &unreviewed}
-	s.deploy.forge = &prsForge{byNumber: map[int]TodoPRStatus{12: conflicted, 14: conflicted}}
+	conflicted := stages.TodoPRStatus{State: "open", HeadOID: "head", BaseOID: "base", Own: true, Conflicts: true, CurrentHeadReviewed: &unreviewed}
+	s.deploy.forge = &prsForge{byNumber: map[int]stages.TodoPRStatus{12: conflicted, 14: conflicted}}
 	for _, at := range []time.Time{now, now.Add(parkPRReviewAfter)} { // the conflict on 12 is the delivering task's Inbox item
 		s.sweepPRStatuses(ctx, at)
 	}
-	comment := func(n int) *InboxItem {
-		return &InboxItem{ID: fmt.Sprintf("github:pr%d", n), Source: "github", Kind: KindMention, Title: "Review", Sender: "maintainer",
+	comment := func(n int) *record.InboxItem {
+		return &record.InboxItem{ID: fmt.Sprintf("github:pr%d", n), Source: "github", Kind: KindMention, Title: "Review", Sender: "maintainer",
 			Last: "c1", UpdatedAt: now, Connector: &InboxConnector{Thread: fmt.Sprintf("example/app#%d", n), URL: pr(n) + "#issuecomment-1"}}
 	}
 	judged, onMR := comment(13), comment(16)
-	judged.Agent, onMR.Connector.URL = &InboxAgent{State: AgentSkipped, TodoID: ids["reference"], TaskMatchOf: "c1", TaskMatchHigh: true}, mergeRequest+"#note_2"
+	judged.Agent, onMR.Connector.URL = &record.InboxAgent{State: record.AgentSkipped, TodoID: ids["reference"], TaskMatchOf: "c1", TaskMatchHigh: true}, mergeRequest+"#note_2"
 	s.setTaskStage(ctx, ids["reference"], "review", mergeRequest+"#note_1")
 	putItems(s, judged, comment(14), comment(15), onMR)
 	forwardInboxNow(s)
@@ -1404,7 +1406,7 @@ func TestPRInboxEventsReachOnlyTheDeliveringTask(t *testing.T) {
 	})
 	waiter := todoNow(s, ids["waiter"])
 	t.Run("conflict item", func(t *testing.T) {
-		err := s.publishReviewConflict(ctx, ids["waiter"], TodoPRStatus{URL: pr(14), State: "open", HeadOID: "head", BaseOID: "base",
+		err := s.publishReviewConflict(ctx, ids["waiter"], stages.TodoPRStatus{URL: pr(14), State: "open", HeadOID: "head", BaseOID: "base",
 			Own: true, Conflicts: true, CheckedAt: now})
 		s.inbox.Hold()
 		items := len(s.inbox.look().Items())
@@ -1440,7 +1442,7 @@ func TestAConflictWakeSavedBeforeTheDeliveryFlagIsNotToldAgain(t *testing.T) {
 			args["evidence"].(map[string]any)["pr_event"] = c.event
 			_, parkErr := reviewErr(s, id, args)
 			now := time.Now().UTC() // after the park, so each sweep reads the PR again and the review (if any) is new
-			s.deploy.forge = &prsForge{byNumber: map[int]TodoPRStatus{12: {State: "open", HeadOID: "head-x", Own: true, Conflicts: true, submittedReview: prSubmittedReview{State: "COMMENTED", ID: c.review, SubmittedAt: now}}}}
+			s.deploy.forge = &prsForge{byNumber: map[int]stages.TodoPRStatus{12: {State: "open", HeadOID: "head-x", Own: true, Conflicts: true, SubmittedReview: stages.PrSubmittedReview{State: "COMMENTED", ID: c.review, SubmittedAt: now}}}}
 			s.sweepPRStatuses(ctx, now)
 			_, saved, err := s.updateSupervision(ctx, id, func(v *Supervision) (woke bool) {
 				if r := v.externalPRWake(); r != nil {
@@ -1491,16 +1493,16 @@ func TestPRInboxEventsLeaveATaskThatRemovedThePR(t *testing.T) {
 			}
 			relink()
 			now := time.Now().UTC()
-			putItems(s, &InboxItem{ID: "github:pr21", Source: "github", Kind: KindMention, Title: "Review", Sender: "maintainer", Last: "c1",
+			putItems(s, &record.InboxItem{ID: "github:pr21", Source: "github", Kind: KindMention, Title: "Review", Sender: "maintainer", Last: "c1",
 				UpdatedAt: now, Connector: &InboxConnector{Thread: "example/app#21", URL: pr + "#issuecomment-1"}})
 			s.linkInboxTaskURLs(ctx)
 			s.inbox.Hold()
-			linkedTo := cmp.Or(s.inbox.look().Items()["github:pr21"].Agent, &InboxAgent{}).TodoID
+			linkedTo := cmp.Or(s.inbox.look().Items()["github:pr21"].Agent, &record.InboxAgent{}).TodoID
 			s.inbox.Release()
 			forwardInboxNow(s)
 			s.setTaskStage(ctx, ids["delivery"], "review", pr)
 			linkPRs(t, store, ids["delivery"], repository.LinkRoleDelivery, pr)
-			s.deploy.forge = &prsForge{byNumber: map[int]TodoPRStatus{21: {State: "open", HeadOID: "head", BaseOID: "base", Own: true, Conflicts: true}}}
+			s.deploy.forge = &prsForge{byNumber: map[int]stages.TodoPRStatus{21: {State: "open", HeadOID: "head", BaseOID: "base", Own: true, Conflicts: true}}}
 			s.sweepPRStatuses(ctx, now)
 			forwardInboxNow(s)
 			conflict, receipts := false, forwardReceipts(s)
@@ -1528,24 +1530,24 @@ func TestPRInboxEventsLeaveATaskThatRemovedThePR(t *testing.T) {
 // to it), and a task waiting for its owner hears nothing of it either, not even news queued while it delivered the PR.
 func TestInboxSignalsOnAPRReachOnlyTheDeliveringTask(t *testing.T) {
 	const mr, pr = "https://gitlab.com/example/app/-/merge_requests/40", "https://github.com/example/app/pull/40"
-	mrMail := func(it *InboxItem) {
-		it.Source, it.Kind, it.Connector, it.Mail = "mail", KindMail, nil, &InboxMail{AccountID: "m1", MessageID: "<merge_request_40_note_7@gitlab.example.com>"}
+	mrMail := func(it *record.InboxItem) {
+		it.Source, it.Kind, it.Connector, it.Mail = "mail", record.KindMail, nil, &record.InboxMail{AccountID: "m1", MessageID: "<merge_request_40_note_7@gitlab.example.com>"}
 	}
 	for _, shape := range []struct {
 		name, url, bound string
-		set              func(it *InboxItem)
+		set              func(it *record.InboxItem)
 	}{
-		{"merge request thread", mr, "https://gitlab.com/example/app/-/issues/39", func(it *InboxItem) {
+		{"merge request thread", mr, "https://gitlab.com/example/app/-/issues/39", func(it *record.InboxItem) {
 			it.Source, it.Kind, it.Connector = "gitlab", KindMention, &InboxConnector{Thread: "example/app!40", URL: mr + "#note_1"}
 		}},
-		{"merge request mail", mr, mr, func(it *InboxItem) { mrMail(it); it.Body = "Please look at " + mr + "/diffs#note_7." }},
-		{"merge request mail naming it in its subject", mr, mr, func(it *InboxItem) { mrMail(it); it.Title = "Pipeline failed for " + mr }},
-		{"merge request mail after a reply", mr, mr, func(it *InboxItem) {
+		{"merge request mail", mr, mr, func(it *record.InboxItem) { mrMail(it); it.Body = "Please look at " + mr + "/diffs#note_7." }},
+		{"merge request mail naming it in its subject", mr, mr, func(it *record.InboxItem) { mrMail(it); it.Title = "Pipeline failed for " + mr }},
+		{"merge request mail after a reply", mr, mr, func(it *record.InboxItem) {
 			mrMail(it)
 			it.BodyOf, it.Preview, it.Context = "c0", "A long reply quoting the review.", "Unread mail:\nView it on GitLab: "+mr+"#note_8"
 		}},
-		{"pull request mail", pr, "https://github.com/example/app/issues/39", func(it *InboxItem) {
-			it.Source, it.Kind, it.Connector, it.Mail = "mail", KindMail, nil, &InboxMail{AccountID: "m1", MessageID: "<example/app/pull/40/c1@example.com>"}
+		{"pull request mail", pr, "https://github.com/example/app/issues/39", func(it *record.InboxItem) {
+			it.Source, it.Kind, it.Connector, it.Mail = "mail", record.KindMail, nil, &record.InboxMail{AccountID: "m1", MessageID: "<example/app/pull/40/c1@example.com>"}
 		}},
 	} {
 		t.Run(shape.name+", made a reference after a comment was forwarded", func(t *testing.T) {
@@ -1556,7 +1558,7 @@ func TestInboxSignalsOnAPRReachOnlyTheDeliveringTask(t *testing.T) {
 			s.setTaskStage(ctx, ids["former"], "review", shape.url)
 			linkPRs(t, store, ids["former"], repository.LinkRoleDelivery, shape.bound)
 			waitOnPR(s, ids["waiter"], shape.url, now.Add(-time.Minute))
-			it := &InboxItem{ID: "item40", Title: "Review", Sender: "maintainer", Last: "c1", Count: 1, UpdatedAt: now, Agent: &InboxAgent{TodoID: ids["former"]}}
+			it := &record.InboxItem{ID: "item40", Title: "Review", Sender: "maintainer", Last: "c1", Count: 1, UpdatedAt: now, Agent: &record.InboxAgent{TodoID: ids["former"]}}
 			shape.set(it)
 			putItems(s, it)
 			s.inbox.Hold()
@@ -1604,7 +1606,7 @@ func TestInboxSignalsOnAPRReachOnlyTheDeliveringTask(t *testing.T) {
 				shape.set(it)
 				it.Last = last
 				s.inbox.Release()
-				s.superviseInbox(t.Context(), []*InboxItem{it}, map[*InboxItem]bool{it: true})
+				s.superviseInbox(t.Context(), []*record.InboxItem{it}, map[*record.InboxItem]bool{it: true})
 				s.supervise.mu.Lock()
 				defer s.supervise.mu.Unlock()
 				for k, p := range s.supervise.pending {
@@ -1645,14 +1647,14 @@ func TestInboxSignalsOnAPRReachOnlyTheDeliveringTask(t *testing.T) {
 			turnInboxSignalsOn(t, s)
 			s.setTaskStage(t.Context(), ids["former"], "review", shape.url)
 			linkPRs(t, store, ids["former"], repository.LinkRoleDelivery, shape.bound)
-			it := &InboxItem{ID: "item42", Title: "Review", Sender: "maintainer", Last: "c1", Count: 1, UpdatedAt: time.Now(), Agent: &InboxAgent{TodoID: ids["former"]}}
+			it := &record.InboxItem{ID: "item42", Title: "Review", Sender: "maintainer", Last: "c1", Count: 1, UpdatedAt: time.Now(), Agent: &record.InboxAgent{TodoID: ids["former"]}}
 			shape.set(it)
 			putItems(s, it)
 			fault.Down.Store(true) // the comment waits uncounted, in no queued signal's place, for the next pass
-			s.superviseInbox(t.Context(), []*InboxItem{it}, map[*InboxItem]bool{it: true})
+			s.superviseInbox(t.Context(), []*record.InboxItem{it}, map[*record.InboxItem]bool{it: true})
 			unread := pendingKinds(s, ids["former"])
 			fault.Down.Store(false)
-			s.superviseInbox(t.Context(), []*InboxItem{it}, nil)
+			s.superviseInbox(t.Context(), []*record.InboxItem{it}, nil)
 			s.supervise.mu.Lock()
 			g, queued := s.supervise.pending[ids["former"]+"|"+sigInbox]
 			s.supervise.mu.Unlock()
@@ -1677,16 +1679,16 @@ func TestAnInboxItemIsAboutItsOwnPR(t *testing.T) {
 	forwardInbox(t, s, f, nil)
 	s.setTaskStage(ctx, ids["both"], "review", pr(61))
 	linkPRs(t, store, ids["both"], repository.LinkRoleDelivery, pr(61), "https://github.com/example/app/issues/60")
-	ci := &InboxItem{ID: "mail:ci64", Source: "mail", Kind: KindMail, Last: "m1", UpdatedAt: now, Body: "CI failed on " + pr(64) + ", which fixes " +
-		"https://github.com/example/app/issues/60.", Mail: &InboxMail{AccountID: "m1", MessageID: "<ci-64@ci.example.com>"}}
-	mention := &InboxItem{ID: "mail:pr62", Source: "mail", Kind: KindMail, Last: "c1", UpdatedAt: now, Preview: "This blocks " + pr(61) + ".",
-		Mail: &InboxMail{AccountID: "m1", MessageID: "<example/app/pull/62/c2@example.com>"}}
-	putItems(s, mention, ci, &InboxItem{ID: "github:pr61", Source: "github", Kind: KindMention, Last: "c1", UpdatedAt: now,
+	ci := &record.InboxItem{ID: "mail:ci64", Source: "mail", Kind: record.KindMail, Last: "m1", UpdatedAt: now, Body: "CI failed on " + pr(64) + ", which fixes " +
+		"https://github.com/example/app/issues/60.", Mail: &record.InboxMail{AccountID: "m1", MessageID: "<ci-64@ci.example.com>"}}
+	mention := &record.InboxItem{ID: "mail:pr62", Source: "mail", Kind: record.KindMail, Last: "c1", UpdatedAt: now, Preview: "This blocks " + pr(61) + ".",
+		Mail: &record.InboxMail{AccountID: "m1", MessageID: "<example/app/pull/62/c2@example.com>"}}
+	putItems(s, mention, ci, &record.InboxItem{ID: "github:pr61", Source: "github", Kind: KindMention, Last: "c1", UpdatedAt: now,
 		Connector: &InboxConnector{Thread: "example/app#61", URL: pr(61) + "#issuecomment-1", Tags: []connector.Tag{{Key: "pr_url", Value: pr(62)}}}})
 	waitOnPR(s, ids["waiter"], "https://github.com/example/app/issues/60", now.Add(-time.Minute)) // nor to a task waiting on the issue
 	forwardInboxNow(s)
-	if s.linkInboxTaskURLs(ctx); forwardReceipts(s)[KindMail+"@mail:pr62"] != nil || linkedTo(s, mention) != "" || forwardReceipts(s)[KindMail+"@mail:ci64"] != nil || linkedTo(s, ci) != "" ||
-		s.inboxForeignPR(ctx, todoNow(s, ids["both"]), "github:pr61", s.inboxItemLinksNow("github:pr61", "", pr(62))) {
+	if s.linkInboxTaskURLs(ctx); forwardReceipts(s)[record.KindMail+"@mail:pr62"] != nil || linkedTo(s, mention) != "" || forwardReceipts(s)[record.KindMail+"@mail:ci64"] != nil || linkedTo(s, ci) != "" ||
+		s.inboxForeignPR(ctx, todoNow(s, ids["both"]), "github:pr61", s.inboxLinks().PRsNow("github:pr61", "", pr(62))) {
 		t.Errorf("another PR's mail that mentions the task's PR or issue went or linked to it (or to a task waiting on the issue), or a tag (or a stale signal) moved its own: %+v", forwardReceipts(s))
 	}
 	for stage, item := range map[string]string{"https://ghe.example.com/Team/App/pull/945": "https://ghe.example.com/team/app/pull/945#issuecomment-1",
@@ -1699,7 +1701,7 @@ func TestAnInboxItemIsAboutItsOwnPR(t *testing.T) {
 		t.Errorf("a query or anchor changed which review a link names")
 	}
 	waitOnPR(s, ids["waiter"], pr(63), now.Add(-time.Minute))
-	it := &InboxItem{ID: "github:pr63", Source: "github", Kind: KindMention, Last: "c1", UpdatedAt: now, Connector: &InboxConnector{Thread: "example/app#63", URL: pr(63)}}
+	it := &record.InboxItem{ID: "github:pr63", Source: "github", Kind: KindMention, Last: "c1", UpdatedAt: now, Connector: &InboxConnector{Thread: "example/app#63", URL: pr(63)}}
 	putItems(s, it)
 	forwardInboxNow(s)
 	s.todos.mu.Lock()
@@ -1723,14 +1725,14 @@ func TestAConflictNoticeNeverReachesATaskWaitingOnThePR(t *testing.T) {
 	s.setTaskStage(ctx, ids["delivery"], "review", pr(51))
 	linkPRs(t, store, ids["delivery"], repository.LinkRoleDelivery, pr(51))
 	waitOnPR(s, ids["waiter"], pr(51), now.Add(-time.Minute))
-	s.deploy.forge = &prsForge{byNumber: map[int]TodoPRStatus{51: {State: "open", HeadOID: "h51", BaseOID: "main", Own: true, Conflicts: true}}}
+	s.deploy.forge = &prsForge{byNumber: map[int]stages.TodoPRStatus{51: {State: "open", HeadOID: "h51", BaseOID: "main", Own: true, Conflicts: true}}}
 	s.sweepPRStatuses(ctx, now)
 	forwardInboxNow(s)
 	if sent := sentBySession(f); len(sent["delivery"]) != 1 || len(sent["waiter"]) != 0 {
 		t.Fatalf("the delivering task did not get its PR's conflict alone: %q", sent)
 	}
 	waitOnPR(s, ids["waiter"], pr(53), now.Add(-time.Minute))
-	putItems(s, &InboxItem{ID: "github:conflict53", Source: "github", Kind: "review_conflict", Title: "PR 53", Sender: "Review status monitor",
+	putItems(s, &record.InboxItem{ID: "github:conflict53", Source: "github", Kind: "review_conflict", Title: "PR 53", Sender: "Review status monitor",
 		Last: "h53", UpdatedAt: now.Add(time.Second), Preview: "Review has merge conflicts: " + pr(53), Context: "Review has merge conflicts: " + pr(53),
 		Connector: &InboxConnector{Thread: "review-conflict:" + pr(53) + "@h53", URL: pr(53)}})
 	forwardInboxNow(s)
@@ -1740,7 +1742,7 @@ func TestAConflictNoticeNeverReachesATaskWaitingOnThePR(t *testing.T) {
 	setPRRole(t, s, store, ids["delivery"], repository.LinkRoleReference, pr(51))
 	waitOnPR(s, ids["delivery"], pr(51), now)
 	for _, kind := range []string{"review_conflict", KindMention} { // a forward that failed while the task delivered the PR
-		putItems(s, &InboxItem{ID: "github:" + kind, Source: "github", Kind: kind, Last: "h", UpdatedAt: now, Connector: &InboxConnector{URL: pr(51)}})
+		putItems(s, &record.InboxItem{ID: "github:" + kind, Source: "github", Kind: kind, Last: "h", UpdatedAt: now, Connector: &InboxConnector{URL: pr(51)}})
 		failed := superviseSignal{Todo: ids["delivery"], Kind: sigInbox, Report: inboxForwardFailure, Key: kind, Inbox: &prompts.SuperviseInbox{Item: "github:" + kind, URL: pr(51)}}
 		fault.Spare.Store(1) // its queued notice's PR roles unread from the second read on: it waits for them, never moot
 		fault.Down.Store(true)
@@ -1753,7 +1755,7 @@ func TestAConflictNoticeNeverReachesATaskWaitingOnThePR(t *testing.T) {
 	if forwardInboxNow(s); len(sentBySession(f)["delivery"]) != 1 {
 		t.Fatalf("a comment on a PR the task made a reference reached its Agent through its wait: %q", sentBySession(f)["delivery"])
 	}
-	it := &InboxItem{ID: "github:pr51", Source: "github", Kind: KindMention, Last: "c1", Count: 1, UpdatedAt: now, Agent: &InboxAgent{TodoID: ids["delivery"]},
+	it := &record.InboxItem{ID: "github:pr51", Source: "github", Kind: KindMention, Last: "c1", Count: 1, UpdatedAt: now, Agent: &record.InboxAgent{TodoID: ids["delivery"]},
 		Connector: &InboxConnector{Thread: "example/app#51", URL: pr(51) + "#issuecomment-1"}}
 	putItems(s, it)
 	s.inbox.Hold()

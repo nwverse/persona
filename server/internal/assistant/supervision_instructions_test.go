@@ -11,8 +11,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
+	"github.com/nwverse/persona/server/internal/assistant/settings/promptprofile"
+	"github.com/nwverse/persona/server/internal/assistant/settings/savedtest"
 	"github.com/nwverse/persona/server/internal/assistant/supervisionrole"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -24,7 +27,7 @@ func TestSupervisionPolicyUsesTaskKernelWithSavedOptOut(t *testing.T) {
 	const kernelRule = "Use bare `task_review(verdict=\"accepted\")` after absorbing `audience: autonomous` research or review findings, or independently verifying merged engineering PRs (including Web/UI). " +
 		"Use `needs_user` for owner decisions. Use `user_check: true` only for results the owner must read or confirm (`audience: human` reports, design evaluations, requested personal review) or active-work close confirmation."
 	role := supervisionrole.RoleMain()
-	legacyProfile := Settings{TasksKernel: labsPreference{state: labsOff}}
+	legacyProfile := Settings{Retired: savedtest.Retired("tasks_kernel", false)}
 	if got := legacyProfile.supervisionPolicyFor(role); !strings.Contains(got, kernelRule) || supervisionPolicy(role) != got {
 		t.Error("the Task Kernel user_check rule must apply to a saved opt-out")
 	}
@@ -410,9 +413,9 @@ func TestStyleInstructionsNeverInjected(t *testing.T) {
 	rows := map[string]string{"conv1": "owner", "lead1": "owner", "side": "owner", "aside": "owner", "routine": "owner",
 		"twin": "cleared", "larkagent": "outward", "ext": "outward", "background": "cleared", "taskworker": "cleared",
 		"guest": "cleared", "spawned": "cleared", "worker": "", "gone": "", "noorigin": "cleared"}
-	origins := map[string][3]string{"side": {OriginUser}, "aside": {OriginAside, "conv1"}, "routine": {OriginTask, "t1"},
-		"twin": {OriginInbox, "item1"}, "larkagent": {OriginLarkAgent, "", "example-lark"}, "ext": {OriginExtension, "", "notes"},
-		"background": {OriginTask}, "taskworker": {OriginTask}, "guest": {OriginChannel, "feishu"}, "spawned": {OriginSpawned}}
+	origins := map[string][3]string{"side": {conversationhistory.OriginUser}, "aside": {conversationhistory.OriginAside, "conv1"}, "routine": {conversationhistory.OriginTask, "t1"},
+		"twin": {conversationhistory.OriginInbox, "item1"}, "larkagent": {conversationhistory.OriginLarkAgent, "", "example-lark"}, "ext": {conversationhistory.OriginExtension, "", "notes"},
+		"background": {conversationhistory.OriginTask}, "taskworker": {conversationhistory.OriginTask}, "guest": {conversationhistory.OriginChannel, "feishu"}, "spawned": {conversationhistory.OriginSpawned}}
 	fd := newFleetDevs() // with devices the manager reads its nodes' lists, an assistant conversation by its directory
 	fd.add("server", "server")
 	nodes := &styleNodes{fleetDevs: fd}
@@ -517,7 +520,7 @@ func TestStyleInstructionsNeverInBriefsRelaysOrA2A(t *testing.T) {
 	f.hello.Agents.Dispatch.Enabled, f.known["background"] = &on, true
 	f.sessions["mac"] = []proto.Session{{SessionID: "caller-0001", Title: "fix the build", Status: proto.StatusWorking, Cwd: "/code/app"}}
 	f.mu.Unlock()
-	fd := styleFleet(s, "server", proto.Session{SessionID: "conv1"}, proto.Session{SessionID: "background", Origin: OriginTask})
+	fd := styleFleet(s, "server", proto.Session{SessionID: "conv1"}, proto.Session{SessionID: "background", Origin: conversationhistory.OriginTask})
 	lastSend := func(id string) (last map[string]any) {
 		f.mu.Lock()
 		defer f.mu.Unlock()
@@ -599,7 +602,10 @@ func TestGuidedSlimPreparesMainPolicyWithoutChangingAuthority(t *testing.T) {
 	s, f := newQuietService(t)
 	full := mustSupervisionRole(t, supervisionrole.RoleMain())
 	for _, slim := range []bool{false, true, false} {
-		setSettings(t, s, func(v *Settings) { v.OrchestrationPolicy, v.PromptRuntimeSlim = orchestrationGuided, &slim })
+		setSettings(t, s, func(v *Settings) {
+			v.OrchestrationPolicy = orchestrationGuided
+			v.Prompt.Turn(promptprofile.RuntimeSlimKey, slim)
+		})
 		if _, err := s.prepare(t.Context(), "server"); err != nil {
 			t.Fatal(err)
 		}

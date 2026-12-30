@@ -100,6 +100,12 @@ final class MarkdownRenderer {
         images.object(forKey: Self.key(kind, source, dark: dark, points: points) as NSString)
     }
 
+    /// Settings › Storage cleared the files: drop the decoded copies and cached diagnostics too.
+    func clearMemory() {
+        images.removeAllObjects()
+        failures.removeAllObjects()
+    }
+
     /// The picture, drawn when no copy is kept; throws with KaTeX's or Mermaid's message when the source is wrong.
     /// `cancellable`: when the asking task is cancelled (its view went away, or asks for another source now), it stops
     /// waiting with `CancellationError`, and a drawing nobody waits for any more is not begun. One already begun is
@@ -765,9 +771,9 @@ struct MathInlineImages: InlineImageProvider, Equatable {
             })
             renderer.scale = MarkdownRenderer.displayScale
             #if os(iOS) || os(visionOS)
-            return renderer.uiImage.map { Image(uiImage: $0.withRenderingMode(.alwaysTemplate)) } ?? Image(systemName: Theme.Icon.code)
+            return renderer.uiImage.map { Image(uiImage: $0.withRenderingMode(.alwaysTemplate)) } ?? Theme.Icon.image(Theme.Icon.code)
             #else
-            return renderer.nsImage.map { i in i.isTemplate = true; return Image(nsImage: i) } ?? Image(systemName: Theme.Icon.code)
+            return renderer.nsImage.map { i in i.isTemplate = true; return Image(nsImage: i) } ?? Theme.Icon.image(Theme.Icon.code)
             #endif
         }
     }

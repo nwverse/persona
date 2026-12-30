@@ -112,6 +112,10 @@ func (m *Machine) call(ctx context.Context, method string, params any, out any) 
 	return m.callWithSnapshot(ctx, method, params, out, nil)
 }
 
+// DefersNodeParams reports that Devices runs devicewire.ResolveNodeParams after
+// any switching queue wait and before every node call attempt.
+func (d *Devices) DefersNodeParams() bool { return d != nil }
+
 func taskExecutionCall(method string, params any) bool {
 	if method == "assistant.directory" {
 		return true
@@ -145,8 +149,16 @@ func (m *Machine) callWithSnapshot(ctx context.Context, method string, params an
 				return err
 			}
 		}
+		attemptParams := params
+		if raw, ok := params.(json.RawMessage); ok {
+			resolved, err := devicewire.ResolveNodeParams(ctx, method, raw)
+			if err != nil {
+				return rpc.NotSent(err)
+			}
+			attemptParams = resolved
+		}
 		tries++
-		err := m.callOnce(ctx, method, params, out, snapshot)
+		err := m.callOnce(ctx, method, attemptParams, out, snapshot)
 		if staleManagerEpochError(err) {
 			if m.d.opts.OnStaleManagerEpoch != nil {
 				m.d.opts.OnStaleManagerEpoch()

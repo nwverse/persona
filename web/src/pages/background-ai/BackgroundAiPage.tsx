@@ -12,6 +12,7 @@ import { getAssistantModules, isAssistantModulesUnsupported, isModuleSavedEnable
 import { patchAssistant } from "../../lib/store";
 import { noteTranslationOff } from "../../lib/translation-switch";
 import { Switch } from "../../ui/atoms";
+import { SettingsSelect, type SettingsSelectOption } from "../../views/settings/SettingsSelect";
 
 type AssistantProfile = Record<string, unknown> & {
   auto_supervision_mode?: string;
@@ -27,6 +28,7 @@ type Cap = {
   group: GroupId;
   purposes: string[];
   switchKey?: string;
+  alwaysOn?: boolean;
   invert?: boolean;
   switchKind?: "bool" | "supervision";
   noMaster?: boolean;
@@ -46,7 +48,6 @@ const USAGE_PURPOSES: Record<string, string[]> = {
 const PROFILE_SWITCH_KEYS = new Set([
   "agent_auto_naming",
   "idle_auto_compact",
-  "kb_topics",
   "memory_dreaming",
   "timeline_highlights",
   "auto_supervision_mode",
@@ -55,7 +56,6 @@ const PROFILE_SWITCH_KEYS = new Set([
   "agent_auto_naming_max",
   "idle_auto_compact_minutes",
   "idle_auto_compact_tokens",
-  "agy_idle_auto_compact",
   "owner_words_triage_enabled",
   "inbox_triage_enabled",
   "inbox_translate_enabled",
@@ -76,7 +76,6 @@ const BOOLEAN_CONTROLS: Record<string, BoolControl[]> = {
     { key: "auto_supervision_messages" },
     { key: "supervision_digest_enabled" },
   ],
-  auto_compact: [{ key: "agy_idle_auto_compact" }],
   inbox_triage: [{ key: "owner_words_triage_enabled" }],
 };
 
@@ -100,7 +99,7 @@ const CAPS: Cap[] = [
   { id: "auto_naming", group: "supervision", purposes: ["agent.naming", "assistant.title"], switchKey: "agent_auto_naming" },
   { id: "auto_compact", group: "supervision", purposes: [], switchKey: "idle_auto_compact", usageNote: true },
   { id: "memory_dreaming", group: "memory", purposes: ["kb"], switchKey: "memory_dreaming", usageNote: true },
-  { id: "kb_topics", group: "memory", purposes: ["kb.topics", "kb"], switchKey: "kb_topics" },
+  { id: "kb_topics", group: "memory", purposes: ["kb.topics", "kb"], alwaysOn: true },
   { id: "weekly_review", group: "review", purposes: [], source: "weekly_review", usageNote: true },
   { id: "project_review", group: "review", purposes: [], switchKey: "project_review_enabled", source: "manager_readonly", usageNote: true },
   { id: "fleet_autonomy", group: "other", purposes: [], switchKey: "internal_fleet_autonomy", source: "manager_owner", usageNote: true },
@@ -146,12 +145,12 @@ function supervisionModeOf(profile: AssistantProfile): string {
 }
 
 function capEnabled(cap: Cap, profile: AssistantProfile): boolean {
+  if (cap.alwaysOn) return true;
   if (!cap.switchKey || EXTERNAL_SWITCH_KEYS.has(cap.switchKey)) return false;
   if (cap.switchKind === "supervision") {
     const mode = supervisionModeOf(profile);
     return mode === "all" || mode === "outcomes";
   }
-  if (cap.switchKey === "kb_topics") return profile.kb_topics !== false;
   return profile[cap.switchKey] === true;
 }
 
@@ -200,16 +199,26 @@ function PurposeModelSelect({ p, providers, disabled, ariaLabel, onPick }: {
   }
   const inherited = modelSummary(p, providers);
   const noRevision = !Number.isFinite(p.revision);
+  const selectOptions: SettingsSelectOption[] = [
+    {
+      value: "",
+      label: inherited
+        ? t("background-ai.model_follow_inherited", { model: inherited })
+        : t("background-ai.model_follow_default"),
+    },
+    ...options,
+  ];
 
   return (
-    <select
-      aria-label={ariaLabel}
+    <SettingsSelect
+      ariaLabel={ariaLabel}
       value={value}
+      options={selectOptions}
       disabled={disabled || noRevision}
       title={noRevision ? t("background-ai.model_revision_readonly") : undefined}
-      className="h-9 max-w-full min-w-0 flex-1 rounded-control border border-line bg-inset px-2 text-meta text-ink outline-none disabled:opacity-50 sm:w-60 sm:flex-none"
-      onChange={(event) => {
-        const raw = event.target.value;
+      align="left"
+      className="min-w-0 max-w-full flex-1 sm:w-60 sm:flex-none"
+      onChange={(raw) => {
         if (!raw) {
           onPick(null);
           return;
@@ -217,12 +226,7 @@ function PurposeModelSelect({ p, providers, disabled, ariaLabel, onPick }: {
         const [nextProvider, nextModel] = JSON.parse(raw) as [string, string];
         onPick({ provider: nextProvider, model: nextModel });
       }}
-    >
-      <option value="">{inherited
-        ? t("background-ai.model_follow_inherited", { model: inherited })
-        : t("background-ai.model_follow_default")}</option>
-      {options.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
-    </select>
+    />
   );
 }
 
@@ -622,16 +626,13 @@ export function BackgroundAiPage() {
                       const supervisionMode = cap.switchKind === "supervision" ? supervisionModeOf(state.profile) : "";
                       const legacySupervision = cap.switchKey === "auto_supervision_mode" && typeof state.profile.auto_supervision_mode !== "string";
                       const master = masterOf(cap, state.purposes);
-                      const known = master ? true : !state.profileLoaded
+                      const known = cap.alwaysOn ? true : master ? true : !state.profileLoaded
                         ? false
-                        : cap.switchKey === "kb_topics"
-                          ? true
-                          : cap.switchKind === "supervision"
-                            ? SUPERVISION_MODES.includes(supervisionMode as (typeof SUPERVISION_MODES)[number])
-                            : typeof raw === "boolean";
-                      const on = master ? !master.disabled : cap.switchKind === "supervision"
+                        : cap.switchKind === "supervision"
+                          ? SUPERVISION_MODES.includes(supervisionMode as (typeof SUPERVISION_MODES)[number])
+                          : typeof raw === "boolean";
+                      const on = cap.alwaysOn ? true : master ? !master.disabled : cap.switchKind === "supervision"
                         ? supervisionMode === "all" || supervisionMode === "outcomes"
-                        : cap.switchKey === "kb_topics" ? raw !== false
                         : cap.invert ? raw !== true : raw === true;
                       const targetIds = UNCONFIRMED_MODEL_CAPS.has(cap.id) ? [] : cap.purposes;
                       const modelPurposes = targetIds
@@ -657,13 +658,15 @@ export function BackgroundAiPage() {
                                 <span className="text-card-title font-medium text-ink">{capTitle}</span>
                                 <span className={
                                   "rounded-chip px-2 py-0.5 text-submeta " +
-                                  (!cap.switchKey
-                                    ? "bg-inset text-ink-3"
-                                    : externalManaged
+                                  (cap.alwaysOn
+                                    ? "bg-green-tint text-green"
+                                    : !cap.switchKey
                                       ? "bg-inset text-ink-3"
-                                      : known && on ? "bg-green-tint text-green" : known ? "bg-inset text-ink-3" : "bg-orange-tint text-orange")
+                                      : externalManaged
+                                        ? "bg-inset text-ink-3"
+                                        : known && on ? "bg-green-tint text-green" : known ? "bg-inset text-ink-3" : "bg-orange-tint text-orange")
                                 }>
-                                  {!cap.switchKey ? t("background-ai.badge_no_master") : externalManaged ? t("background-ai.badge_external") : known ? (on ? t("background-ai.badge_on") : t("background-ai.badge_off")) : NEW_GATE_KEYS.has(cap.switchKey ?? "") ? t("background-ai.badge_needs_hub_update") : t("background-ai.badge_pending")}
+                                  {cap.alwaysOn ? t("background-ai.badge_on") : !cap.switchKey ? t("background-ai.badge_no_master") : externalManaged ? t("background-ai.badge_external") : known ? (on ? t("background-ai.badge_on") : t("background-ai.badge_off")) : NEW_GATE_KEYS.has(cap.switchKey ?? "") ? t("background-ai.badge_needs_hub_update") : t("background-ai.badge_pending")}
                                 </span>
                                 {cap.source ? <span className="text-submeta text-ink-3">{t(`background-ai.source_${cap.source}`)}</span> : null}
                               </div>
@@ -689,17 +692,17 @@ export function BackgroundAiPage() {
                               {externalManaged ? <span className="text-submeta text-ink-3">{t("background-ai.external_managed")}</span> : null}
                               {profileManaged && !known ? <span className="text-submeta text-ink-3">{t("background-ai.no_editable_switch")}</span> : null}
                               {profileManaged && known && cap.switchKind === "supervision" ? (
-                                <label className="flex items-center gap-2 text-submeta text-ink-3">
-                                  <span>{t("background-ai.supervision_mode")}</span>
-                                  <select
-                                    aria-label={t("background-ai.supervision_mode_aria", { title: capTitle })}
+                                <label className="flex min-w-0 flex-1 items-center gap-2 text-submeta text-ink-3 sm:flex-none">
+                                  <span className="shrink-0">{t("background-ai.supervision_mode")}</span>
+                                  <SettingsSelect
+                                    ariaLabel={t("background-ai.supervision_mode_aria", { title: capTitle })}
                                     value={supervisionMode}
+                                    options={visibleModes.map((mode) => ({ value: mode, label: t(`background-ai.supervision_mode_${mode}`) }))}
                                     disabled={saving}
-                                    onChange={(event) => void saveSetting(cap, cap.switchKey, event.target.value)}
-                                    className="h-9 rounded-control border border-line bg-inset px-2 text-meta text-ink outline-none disabled:opacity-50"
-                                  >
-                                    {visibleModes.map((mode) => <option key={mode} value={mode}>{t(`background-ai.supervision_mode_${mode}`)}</option>)}
-                                  </select>
+                                    align="left"
+                                    className="min-w-0 max-w-full flex-1 sm:w-44 sm:flex-none"
+                                    onChange={(nextMode) => void saveSetting(cap, cap.switchKey, nextMode)}
+                                  />
                                 </label>
                               ) : null}
                               {profileManaged && known && cap.switchKind !== "supervision" ? (

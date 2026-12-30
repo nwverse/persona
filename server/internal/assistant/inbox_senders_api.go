@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	"github.com/nwverse/persona/server/internal/assistant/settings/standing"
 	"net/http"
 	"strconv"
 	"strings"
@@ -126,7 +127,7 @@ func (s *Service) inboxSendersRoutes() {
 			apierr.WriteJSON(w, assistantwire.InboxSendersResponse{Options: []proto.SenderOption{}})
 			return
 		}
-		ownerIdentity, _ := s.outboundIdentity(ctx)
+		ownerIdentity, _ := standing.Identity(ctx, s)
 		lang := i18n.OfWriter(w).Or(s.lang(ctx))
 		wireMentions, unmatchedPlain := outboundtext.InboxMentionsForPrepareDetail(textHint, mentionsHint)
 		opts, err := s.prepareInboxOutboundOptions(i18n.With(ctx, lang), spec, textHint, wireMentions, ownerIdentity)
@@ -173,7 +174,7 @@ func (s *Service) resolveSelectedInboxSender(ctx context.Context, spec record.Re
 	if !validSelectedSenderKey(selected) {
 		return assistantwire.InboxOutboundOption{}, record.ErrInvalidSender
 	}
-	ownerIdentity, _ := s.outboundIdentity(ctx)
+	ownerIdentity, _ := standing.Identity(ctx, s)
 	opts, err := s.prepareInboxOutboundOptions(ctx, spec, text, mentions, ownerIdentity)
 	if err != nil || len(opts) == 0 {
 		return assistantwire.InboxOutboundOption{}, record.ErrInvalidSender
@@ -203,9 +204,9 @@ func (s *Service) replyInboxSelectedSender(ctx context.Context, r inboxReplyReq,
 	machine, session := was.Conversation()
 	var draft, handed string // draft: the model's text the owner saw, against which the sent text tells an edit; handed: a draft the reply box was handed (#28305)
 	var lintReport *proto.VoiceLintReport
-	var card proto.ToneCardRef                                                 // the tone card the model's text was written with (#28985)
-	confirmed, _ := ctx.Value(suggestionReplyOnly{}).(*InboxSuggestionAttempt) // a confirmation sends its suggestion as its attempt froze it:
-	confirmedOrEmpty := cmp.Or(confirmed, &InboxSuggestionAttempt{})
+	var card proto.ToneCardRef                                                        // the tone card the model's text was written with (#28985)
+	confirmed, _ := ctx.Value(suggestionReplyOnly{}).(*record.InboxSuggestionAttempt) // a confirmation sends its suggestion as its attempt froze it:
+	confirmedOrEmpty := cmp.Or(confirmed, &record.InboxSuggestionAttempt{})
 	frozen := confirmedOrEmpty.Proposal // a later one of the same text may carry another card
 	approvedPayloadHash, approvedTransportHash := confirmedOrEmpty.Approved()
 	draftPayloadHash, unresolvedEntityCount := confirmedOrEmpty.DraftSummary()
@@ -308,7 +309,7 @@ func (s *Service) replyInboxSelectedSender(ctx context.Context, r inboxReplyReq,
 	}
 	accountScope := approvaldurable.ResolveOptionAccountScope(spec.SourceAccount(), chosen.OptionKey)
 	targetKind, _ := connectorwire.TargetKindFromChatScope(chosen.ChatScope)
-	approval := outboundApproval{
+	approval := approvaldurable.OutboundApproval{
 		EventID:               outboundvoice.NewOutboundEventID(),
 		Kind:                  "user_direct",
 		Surface:               surface,

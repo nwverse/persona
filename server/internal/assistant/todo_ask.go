@@ -70,6 +70,7 @@ type listedTodo struct {
 	stateSection           string
 	taskSummary            *assistantwire.TaskSummary
 	hasChildren            bool
+	planningAfter          []string // Editable prerequisites before After is narrowed to active waits.
 	blockerReadFailed      bool
 	cachedPlan             *TaskPlan
 	cachedPlanKnown        bool
@@ -210,7 +211,7 @@ func (s *Service) projectTodoAsk(ctx context.Context, loc *time.Location, w awai
 		if suggestion := s.askSuggestion(ctx, w.todo, &w.ask, l); suggestion != nil {
 			a.Suggestion = boardview.DecisionSuggestion(*suggestion)
 		}
-		takes := !w.ask.IsFindingDrop() && !grantsByPress(w.ask.Options, w.ask.Recommend) && w.ask.Reversible && a.Recommend != "" && !manualTerminalRecommendation(&w.ask, agents)
+		takes := !w.ask.IsFindingDrop() && !grantsByPress(w.ask.Options, w.ask.Recommend) && w.ask.Reversible && a.Recommend != "" && !manualTerminalRecommendation(&w.ask, agents) && !s.directionDecisionWaits(ctx, w.ask.WhyOwner)
 		a.Deadline, a.Default = askround.DecisionDeadline(w.ask.Deadline, w.ask.DueAt, takes, w.ask.WhyOwner != "", w.ask.Blocked())
 	}
 	a.Risk = askRisk(&w.ask, agents)
@@ -248,29 +249,26 @@ func (s *Service) askChanged(ctx context.Context) {
 	}
 }
 
-// pushDecisionErr pushes task id's decision that waits for the owner and recommends an option (a "decide" push): what is to
-// be decided and the option, in the words of its card, what the notification's OK needs to take it (the to-do, the
-// round), and how its push may answer it (the view's ask and lock-screen rule). True when the hub took it. None for a
-// decision without a recommendation (nothing for OK to take), for a task from a conversation of a space that redacts
-// (the lock screen says nothing of those) or a muted one: those are not due (false, nil), and a push the hub did not
-// take is the error (it may take it later).
-func (s *Service) pushDecisionErr(ctx context.Context, id string) (bool, error) {
+// pushDecisionErr submits the decision and its recommended option for the current round. A receipt ends the
+// scheduling attempt, including suppression or outbox handoff; it does not establish device delivery.
+// A missing recommendation, redaction or local mute skips the request (nil, nil). Errors remain retryable.
+func (s *Service) pushDecisionErr(ctx context.Context, id string) (*NotifyResult, error) {
 	return s.pushDecisionAbout(ctx, id, time.Time{})
 }
 
 // pushDecisionAbout sends the current decision, or an overdue reminder for the exact round asked at overdueRound.
 // A direct to-do edit can end the decision after the sweep claimed its deadline.
-func (s *Service) pushDecisionAbout(ctx context.Context, id string, overdueRound time.Time) (bool, error) {
+func (s *Service) pushDecisionAbout(ctx context.Context, id string, overdueRound time.Time) (*NotifyResult, error) {
 	a, ok := s.accept.Ask(id)
 	t, found := s.todoNow(id)
 	if !ok || !found || t.DoneAt != nil || !a.IsDecision() || a.Recommend == "" || !a.AcceptedAt.IsZero() ||
 		a.OutsideID == "" && t.Origin == "" || !a.RecheckAt.IsZero() || ownerDecisionReturned(t.Supervision) {
-		return false, nil
+		return nil, nil
 	}
 	reason := assistantwire.TodoPushDecide
 	if !overdueRound.IsZero() {
 		if !a.AskedAt.Equal(overdueRound) || a.DueAt.IsZero() || a.AgentReply != nil || a.Ended(taskFacts(t), "") || a.Stale(taskFacts(t)) {
-			return false, nil
+			return nil, nil
 		}
 		reason = assistantwire.TodoPushDecideOverdue
 	}
@@ -280,7 +278,7 @@ func (s *Service) pushDecisionAbout(ctx context.Context, id string, overdueRound
 		sessionID = s.settings(ctx).Main // a standalone decision opens the main chat's Needs you
 	}
 	if s.muted(here, sessionID) || s.selfPolicy(ctx, sessionID).Redacts() {
-		return false, nil
+		return nil, nil
 	}
 	l := s.lang(ctx)
 	n := Notification{ID: "ntf_" + randomHex(8), Kind: assistantwire.NotifyDecide, Subtitle: "Persona", DeviceID: here, SessionID: sessionID,
@@ -306,11 +304,12 @@ func (s *Service) pushDecisionAbout(ctx context.Context, id string, overdueRound
 			n.Body += "\n" + cardreport.FormatDecisionPushLink(l, lk)
 		}
 	}
-	if d := askDeadlineText(&a, l, s.location(ctx), time.Now(), t.Agents); d != "" && a.AgentReply == nil {
+	waits := s.directionDecisionWaits(ctx, a.WhyOwner)
+	if d := askDeadlineText(&a, l, s.location(ctx), time.Now(), t.Agents, waits); d != "" && a.AgentReply == nil {
 		n.Body += "\n" + d
 	}
 	// Self-contained (#3804): where it came from and stands, what each option leads to, what waiting costs.
-	if lines := decisionLines(l, s.location(ctx), &a); len(lines) > 0 {
+	if lines := decisionLines(l, s.location(ctx), &a, waits); len(lines) > 0 {
 		n.Body += "\n" + strings.Join(lines, "\n")
 	}
 	// A decision whose words say something sensitive is still pushed (it is due), but the lock screen hears only that
@@ -328,10 +327,10 @@ func (s *Service) pushDecisionAbout(ctx context.Context, id string, overdueRound
 		if s.accept.PushFailed(id, err) { // the sweep tries again every minute
 			s.logf("task %s: decision push: %v", id, err)
 		}
-		return false, err
+		return nil, err
 	}
 	s.noteCardResult(notifyCtx, cardSource, n, res)
-	return true, nil
+	return &res, nil
 }
 
 // todoPushOver: to-do id no longer waits on the owner (its decision answered, superseded or withdrawn by its

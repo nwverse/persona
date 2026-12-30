@@ -15,7 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
 	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
 	light "github.com/nwverse/persona/server/internal/node/agentexec/light"
-	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/node/resident/update"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -123,7 +123,7 @@ func (n *Node) refreshHostInventoryWithFailures(ctx context.Context, strict bool
 		agyRaw map[string]string
 		full   bool
 		err    error
-		absent bool // the idle check found that no server of it runs (nodekit.NoServer)
+		absent bool // the idle check found that no server of it runs (update.NoServer)
 	}
 	outs := make([]outcome, len(targets))
 	var wg sync.WaitGroup
@@ -134,7 +134,7 @@ func (n *Node) refreshHostInventoryWithFailures(ctx context.Context, strict bool
 			o := &outs[i]
 			o.host, o.kind, o.seq = h, h.Kind(), seq
 			o.agents, o.agyRaw, o.full, o.err = n.lookAtSnapshotWithRaw(ctx, h, epoch, seq, strict, "")
-			o.absent = proof != nil && nodekit.NoServer(ctx, h, o.err)
+			o.absent = proof != nil && update.NoServer(ctx, h, o.err)
 		}(i, h, seqs[i])
 	}
 	wg.Wait()
@@ -155,7 +155,7 @@ func (n *Node) refreshHostInventoryWithFailures(ctx context.Context, strict bool
 			return err
 		}
 		for _, o := range outs {
-			if err := nodekit.StrictAnswer(o.kind, o.agents, o.full, o.err, proof != nil); err != nil && !o.absent {
+			if err := update.StrictAnswer(o.kind, o.agents, o.full, o.err, proof != nil); err != nil && !o.absent {
 				return err
 			}
 		}
@@ -543,7 +543,7 @@ func (n *Node) setAgentsAtGen(agents []host.Agent, epoch, gen uint64, heard map[
 	n.mu.Lock()
 	v := n.panes.View()
 	for _, a := range agents {
-		if (a.Agent == "codex" || a.Agent == traexAgent) && host.ParsePane(a.PaneID).Kind == host.Botmux {
+		if (a.Agent == "codex" || a.Agent == traexAgent) && host.ParsePane(a.PaneID).Kind == host.Botmux || cursor.IsBotmux(a) {
 			botmux = append(botmux, a) // after the panes that run their thread themselves
 			continue
 		}
@@ -747,7 +747,7 @@ func (n *Node) setAgentsAtGen(agents []host.Agent, epoch, gen uint64, heard map[
 		m[id] = a
 	}
 	// botmux's Codex and compatible variants sessions, by the thread their rollout names (botmuxThreads), before any guess could take
-	// that rollout for another pane. A parked one gives way to a pane that runs the same thread.
+	// that rollout for another pane, or botmux itself does (Cursor). A parked one gives way to a pane that runs the same thread.
 	for _, a := range botmux {
 		id := botmuxThreads[a.PaneID]
 		if id == "" || (a.AgentStatus == proto.StatusOffline && liveTaken(m, id)) {
@@ -857,7 +857,7 @@ func (n *Node) judgeScanLocked(v panes.View, epoch, gen uint64, found map[string
 			continue
 		}
 		cursorUpgrade, cursorRebind := false, false
-		if a.Agent == cursorAgent {
+		if a.Agent == cursorAgent && !cursor.IsBotmux(a) { // botmux names its own at each look: no binding to keep
 			cursorUpgrade, cursorRebind = cursor.ClassifyPaneTransition(was[a.PaneID], v.Session(a.PaneID), id)
 		}
 		if old := was[a.PaneID]; old != "" && old != id &&

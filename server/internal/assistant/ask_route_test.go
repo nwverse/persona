@@ -13,6 +13,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/conversation/archive"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
+	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/screen"
@@ -37,10 +38,7 @@ func TestAskGoesToTheLeaderFirst(t *testing.T) {
 	if !e.lastShown("ix1").Delegating {
 		t.Fatal("the card is not shown as delegating")
 	}
-	e.s.chans.mu.Lock()
-	carded := e.s.chans.mem.Announced("ix1")
-	e.s.chans.mu.Unlock()
-	if carded {
+	if announcedSince(e.s, e.lastShown("ix1")) {
 		t.Fatal("the Feishu bot and the channels were given the card")
 	}
 	if got := e.f.noticesTo("conv1"); len(got) != 0 {
@@ -206,7 +204,7 @@ func TestAsksOfOneTaskRingAsOne(t *testing.T) {
 
 // statementWork is a closeout that only states its wait on the user: no question mark, only the canned options (#34975).
 func statementWork() *proto.WorkState {
-	return closeoutWork(proto.Closeout{Status: proto.CloseoutBlocked, Unblock: unblockUser, Waiting: "等你选一种方式提供数据：扫码登录或只读查询"}, nil, "zh-Hans")
+	return closeoutWork(proto.Closeout{Status: proto.CloseoutBlocked, Unblock: stages.UnblockUser, Waiting: "等你选一种方式提供数据：扫码登录或只读查询"}, nil, "zh-Hans")
 }
 
 // managerWorkCard is the manager's card for w on session's turn, as actOn opens it.
@@ -1666,7 +1664,7 @@ func TestPermissionApprovalDoesNotPolluteTodoDecisionsWhileAskUserQuestionDoes(t
 	perm.CanAttachReceipt = true
 	ansPerm := e.raise(perm)
 	e.watchAttribution(perm.ID, nil, 0)
-	sent, err := e.s.answeredApproval(ctx, e.todo.ID, "lead1", perm, true, "safe read command")
+	sent, err := e.s.answeredApproval(ctx, e.todo.ID, "lead1", perm, true, e.s.handedTo("lead1"), "safe read command")
 	if err != nil {
 		t.Fatalf("answeredApproval: %v", err)
 	}
@@ -1675,22 +1673,12 @@ func TestPermissionApprovalDoesNotPolluteTodoDecisionsWhileAskUserQuestionDoes(t
 	}
 	_ = answerOf(t, ansPerm)
 
-	screenPerm := proto.Interaction{
-		ID:        "ix-screen-perm",
-		MachineID: "mac",
-		SessionID: "worker-1",
-		Kind:      proto.IxScreen,
-		CreatedAt: time.Now().UTC(),
-		ExpiresAt: time.Now().UTC().Add(time.Hour),
-		Dialog: &screen.Dialog{
-			Question: "Allow Bash command?",
-			Command:  "git status",
-			Options: []screen.Option{
-				{Key: "1", Label: "Yes"},
-				{Key: "2", Label: "No"},
-			},
-		},
+	dialog := func(id string, d screen.Dialog) proto.Interaction {
+		now := time.Now().UTC()
+		return proto.Interaction{ID: id, MachineID: "mac", SessionID: "worker-1", Kind: proto.IxScreen, CreatedAt: now, ExpiresAt: now.Add(time.Hour), Dialog: &d}
 	}
+	screenPerm := dialog("ix-screen-perm", screen.Dialog{Question: "Allow Bash command?", Command: "git status",
+		Options: []screen.Option{{Key: "1", Label: "Yes"}, {Key: "2", Label: "No"}}})
 	ansScreenPerm := e.raise(screenPerm)
 	if err := e.s.answeredScreen(ctx, e.todo.ID, "lead1", screenPerm, screenPerm.Dialog.Options[0], "routine read"); err != nil {
 		t.Fatalf("answeredScreen permission: %v", err)
@@ -1705,21 +1693,8 @@ func TestPermissionApprovalDoesNotPolluteTodoDecisionsWhileAskUserQuestionDoes(t
 		t.Fatalf("permission approvals should not pollute todo_decisions, got %+v", list)
 	}
 
-	screenQ := proto.Interaction{
-		ID:        "ix-screen-q",
-		MachineID: "mac",
-		SessionID: "worker-1",
-		Kind:      proto.IxScreen,
-		CreatedAt: time.Now().UTC(),
-		ExpiresAt: time.Now().UTC().Add(time.Hour),
-		Dialog: &screen.Dialog{
-			Question: "Which schema layout should we keep?",
-			Options: []screen.Option{
-				{Key: "1", Label: "Normalized"},
-				{Key: "2", Label: "Denormalized"},
-			},
-		},
-	}
+	screenQ := dialog("ix-screen-q", screen.Dialog{Question: "Which schema layout should we keep?",
+		Options: []screen.Option{{Key: "1", Label: "Normalized"}, {Key: "2", Label: "Denormalized"}}})
 	ansScreenQ := e.raise(screenQ)
 	if err := e.s.answeredScreen(ctx, e.todo.ID, "lead1", screenQ, screenQ.Dialog.Options[0], "fits existing queries"); err != nil {
 		t.Fatalf("answeredScreen question: %v", err)

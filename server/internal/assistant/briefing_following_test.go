@@ -9,6 +9,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
+	"github.com/nwverse/persona/server/internal/assistant/settings/timezone"
 	"github.com/nwverse/persona/server/internal/prompts"
 )
 
@@ -16,16 +18,16 @@ import (
 func TestBriefFactsIncludeInboxFollowUps(t *testing.T) {
 	needsLarkLayer(t)
 	e := newBriefEnv(t)
-	setSettings(t, e.s, func(v *Settings) { v.Timezone = "UTC" })
+	setSettings(t, e.s, func(v *Settings) { v.Zone = timezone.Named("UTC") })
 	waitNeedsYouIdle(t, e.s)
 	e.setFeatures(FeishuFeatures{Main: true, Board: true, Pushes: true})
 	now := time.Date(2026, 11, 13, 12, 0, 0, 0, time.UTC)
 	since, checkAt := now.Add(-25*time.Hour), now.Add(time.Hour)
-	item := &InboxItem{
-		ID: "inbox-follow", Title: "Inbox reply", Handling: &InboxHandling{State: HandlingWaiting, Since: &since},
+	item := &record.InboxItem{
+		ID: "inbox-follow", Title: "Inbox reply", Handling: &InboxHandling{State: record.HandlingWaiting, Since: &since},
 		Follow: &InboxFollow{Who: "Reviewer", Next: "Ask for a reply", CheckAt: &checkAt, Checks: 2},
 	}
-	before := briefFollowingTestCopy([]InboxItem{*item})[0]
+	before := briefFollowingTestCopy([]record.InboxItem{*item})[0]
 	e.s.inbox.Hold()
 	e.s.inbox.look().Items()[item.ID] = item
 	e.s.inbox.Release()

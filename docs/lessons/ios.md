@@ -2,6 +2,13 @@
 
 Pitfalls, odd behavior and the decisions made at the time (formerly "Lessons" in `CLAUDE.md`; index in `docs/lessons/README.md`). Add new lessons to the relevant section, or create one if none fits.
 
+## Run History and Main Chat selection (#49815)
+
+The Assistant tab stays selected for every run conversation. Its selection alone cannot drive the drawer’s
+Main Chat highlight. Compare the full session key and test the displayed conversation with the chat probe.
+Reselecting the same key leaves the transcript mounted, so returning to the newest message needs a one-shot
+scroll request. Keep a search result’s explicit message target when it uses the same sidebar callback.
+
 ## What a switch between the shell's pages redraws, and what a UI test adds to it (#5438)
 
 Both pages stay built, so a switch should only move them. Measured with `-perfCounts YES`, one switch ran the composer
@@ -2647,6 +2654,9 @@ avoidance moves; the points on `Keyboard.dismiss()` and XCUITest's `typeText` be
   - Package defaults `nonisolated`, app MainActor; existing `nonisolated` value types move unchanged.
   - Before moving `apple/Shared` files (batch 2 `Links`), check watch / widgets / notification extensions (`grep -rn '\bLinks\b' Shared PersonaWatch PersonaWidgets LiveActivity`); they do not depend on the package and would fail.
   - Name grep for imports also finds comment-only mentions; import only actual code users (8 unnecessary batch 2 imports were removed).
+  - Check for shared helpers before moving a test file (#49263). Twelve other files called `waitForRefreshTest` from
+    `CoalescedRefreshTests`. Keep a helper in `PersonaTests` rather than exposing test code in the library.
+  - A shared leaf can have two kinds of membership (#48778): a directory glob in apps and share extensions, but an explicit file list in each widget. Replace both with product dependencies. Mirror the offline host graph and the lean build warning, and leave device-only adapters out of the headless package.
   - Extract pure functions from views (`StreamChunks`, `ZoomMath`) with preceding `///` documentation and exclusive private helpers (`ConversationTitle`'s `Character.isASCIIDigit`). Keep moved helpers internal, not `public`; app never exposed them.
   - For one or two pure methods in a type (`AgentSync` `heldUntil` / `workingGap`), extract a pure `enum` (`AgentSyncPacing`), delegate original methods, leaving app callers unchanged. Move view `static` helpers to their value type (`ConnectorSignInSteps.cannotDrawNote`→`ConnectorPrompt.cannotDrawNote`).
   - Inspect app `JSON.decoder` first: it only adds date strategy, so dateless package types decode identically with `JSONDecoder()`.

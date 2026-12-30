@@ -37,7 +37,7 @@ import { isMuted } from "../../../lib/session-actions";
 import { engineName } from "../../../lib/engine-names";
 import { heldOrderFor, holdNotedSeen, noteShownUnseen, releaseAllSeen, releaseSeen, useSeenVisit } from "../../../lib/seen-rows";
 import { reportBoundary } from "../../../lib/error-hook";
-import { isChunkError, reloadForStaleChunk, reloadPage } from "../../PageBoundary";
+import { isChunkError, reloadIfStaleBuild, reloadPage } from "../../PageBoundary";
 import { useWorkspaceCatalog } from "../../../lib/workspace-catalog";
 import { buildMachineTree, machineSessionOrder, machineSessionPresentation, type HerdrMachine } from "../../../lib/herdr-tree";
 import { selectSidebarMachines } from "../../../lib/sidebar-machines";
@@ -190,7 +190,6 @@ export { SidebarRail } from "./SidebarRail";
 // the chunk is in, never suspending: a Suspense here would hold the sidebar's other updates (a navigation) while it
 // loads. A chunk that will not load is reported, and the next mount asks again.
 const HerdrNoticesContent = lazyPage(() => import("../../agents/HerdrNotices").then((m) => m.HerdrNotices));
-const SidebarSpacesLazy = lazy(() => import("../../SidebarSpaces").then((m) => ({ default: m.SidebarSpaces })));
 /** A lazy part of the sidebar drawn only once its chunk is in, never suspending (see HerdrNotices above). */
 function drawnWhenIn<P extends object>(Content: LazyPageComponent<P>, report: string) {
   return memo(function DrawnWhenIn(props: P) {
@@ -210,6 +209,7 @@ function drawnWhenIn<P extends object>(Content: LazyPageComponent<P>, report: st
   });
 }
 export const HerdrNotices = drawnWhenIn(HerdrNoticesContent, "herdr_notices");
+export const SidebarSpacesSlot = drawnWhenIn(lazyPage(() => import("../../SidebarSpaces").then((m) => m.SidebarSpaces)), "sidebar_spaces");
 
 // Skip parent pushes with unchanged props; each leaf still receives its own state and subscription updates.
 const HubNoticeLine = memo(HubNoticeLineContent);
@@ -873,7 +873,7 @@ function SidebarDefault({ route, onSearch: rawOnSearch, onNewAgent, onNavigate, 
         ) : (
           <SidebarPageList list={pageList} reg={reg} hover={hover} activeKey={activeKey} go={go} />
         )}
-        {footerPlacement.showSpaces && <Suspense fallback={null}><SidebarSpacesLazy route={route} reg={reg} hover={hover} activeKey={activeKey} go={go} onNavigate={onNavigate} variant={footerPlacement.spacesVariant} /></Suspense>}
+        {footerPlacement.showSpaces && <SidebarSpacesSlot route={route} reg={reg} hover={hover} activeKey={activeKey} go={go} onNavigate={onNavigate} variant={footerPlacement.spacesVariant} />}
         {narrow && sections
           .filter((g) => g.id && g.pages.length > 0)
           .map((g) => <PageGroup key={g.id} group={g} reg={reg} hover={hover} activeKey={activeKey} go={go} />)}
@@ -1397,10 +1397,12 @@ function useHighlightsModule(enabled: boolean): { mod: HighlightsMod | null; err
       (m) => { if (live) { setError(null); setMod(m); } },
       (err: unknown) => {
         if (loadingHighlights === req) loadingHighlights = null;
-        if (reloadForStaleChunk(err)) return;
-        const chunk = isChunkError(err);
-        reportBoundary(err, "sidebar_agent_highlights", chunk);
-        if (live) setError({ message: err instanceof Error ? err.message : String(err), chunk });
+        const fail = () => {
+          const chunk = isChunkError(err);
+          reportBoundary(err, "sidebar_agent_highlights", chunk);
+          if (live) setError({ message: err instanceof Error ? err.message : String(err), chunk });
+        };
+        if (!reloadIfStaleBuild(err, undefined, undefined, fail)) fail();
       },
     );
     return () => { live = false; };
@@ -2226,10 +2228,12 @@ function useAgentReposModule(enabled: boolean): { mod: AgentReposMod | null; err
       },
       (err: unknown) => {
         if (loadingAgentRepos === req) loadingAgentRepos = null;
-        if (reloadForStaleChunk(err)) return;
-        const chunk = isChunkError(err);
-        reportBoundary(err, "sidebar_agent_repos", chunk);
-        if (live) setError({ message: err instanceof Error ? err.message : String(err), chunk });
+        const fail = () => {
+          const chunk = isChunkError(err);
+          reportBoundary(err, "sidebar_agent_repos", chunk);
+          if (live) setError({ message: err instanceof Error ? err.message : String(err), chunk });
+        };
+        if (!reloadIfStaleBuild(err, undefined, undefined, fail)) fail();
       },
     );
     return () => { live = false; };
@@ -2360,7 +2364,8 @@ function LegacyAgentsBlock({ reg, hover, activeKey, go, onNewAgent, onNavigate, 
     void import("../../../features/tasks/board-sidebar-tree").then(
       (mod) => { if (active) setV2Sidebar(mod); },
       (err: unknown) => {
-        if (active && !reloadForStaleChunk(err)) reportBoundary(err, "sidebar_todo_tree", isChunkError(err));
+        const fail = () => { if (active) reportBoundary(err, "sidebar_todo_tree", isChunkError(err)); };
+        if (active && !reloadIfStaleBuild(err, undefined, undefined, fail)) fail();
       },
     );
     return () => { active = false; };
@@ -3058,7 +3063,10 @@ function PinnedRows({ sessions, movable, render }: { sessions: Session[]; movabl
         data-pin-row={key}
         draggable
         onDragStart={(e) => {
-          startSplitDrag({ kind: "session", mid: s.machine_id, sid: s.session_id, title: s.title }, e.dataTransfer);
+          startSplitDrag(
+            { kind: "session", mid: s.machine_id, sid: s.session_id, ...(s.assistant ? { assistant: true } : {}), title: s.title },
+            e.dataTransfer,
+          );
           e.dataTransfer.setData("text/plain", key);
           setDrop({ key, over: key, after: false });
         }}

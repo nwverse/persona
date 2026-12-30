@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/sessionhistory/historywire"
 )
@@ -86,10 +87,10 @@ func TestAssistantSessionsNamesClaudeProcAgent(t *testing.T) {
 	n, _, _ := herdrNode(t)
 	id := "01a10000-0000-7000-8000-000000000091"
 	n.mu.Lock()
-	n.processes.Register(id, "", &assistantProc{id: id, agent: "claude", launcher: "claude", cwd: "/synthetic/assistant"})
+	n.processes.Register(id, "", testProc(agentexec.ProcessStart{ID: agentexec.SessionID(id), Agent: "claude", Launcher: "claude", Cwd: "/synthetic/assistant"}))
 	n.mu.Unlock()
 
-	rows := n.assistantSessions()
+	rows := n.assistantSessionsIn(nil)
 	var found *proto.Session
 	for i := range rows {
 		if rows[i].SessionID == id {
@@ -132,7 +133,7 @@ func TestTraexLiveAndHistoryLaunchOrigin(t *testing.T) {
 	for _, only := range []bool{false, true} {
 		n.personaStartedSessionsOnly.Store(only)
 		live := map[string]bool{}
-		for _, row := range n.visibleSessions(n.traexSessions(nil)) {
+		for _, row := range n.visibleSessions(n.traexSessionsIn(nil, nil)) {
 			live[row.SessionID] = row.StartedByPersona
 		}
 		history := map[string]bool{}

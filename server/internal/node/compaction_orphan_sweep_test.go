@@ -1,9 +1,13 @@
 package node
 
 import (
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec"
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -20,7 +24,7 @@ func TestSweepCompactionsEndsOrphanedRecordFromReplacedProcess(t *testing.T) {
 	// The record says a compaction is running; the registered process is the replacement: alive, but with none of
 	// the compaction flags (the restarted process never ran /compact).
 	n.state.put(id, sessionState{Compaction: &proto.Compaction{State: proto.CompactionRunning, StartedAt: oldStart}})
-	replacement := &assistantProc{id: id, agent: "claude", exited: make(chan struct{})}
+	replacement := testProc(agentexec.ProcessStart{ID: id, Agent: "claude"})
 	n.processes.Register(id, "", replacement)
 
 	n.sweepCompactions()
@@ -37,7 +41,7 @@ func TestSweepCompactionsEndsOrphanedRecordFromReplacedProcess(t *testing.T) {
 	const id2 = "22222222-3333-4444-5555-666666666666"
 	liveStart := time.Now().Add(-5 * time.Second).UTC()
 	n.state.put(id2, sessionState{Compaction: &proto.Compaction{State: proto.CompactionRunning, StartedAt: liveStart}})
-	owning := &assistantProc{id: id2, agent: "claude", exited: make(chan struct{}), compacting: true, manual: true}
+	owning := testProc(agentexec.ProcessStart{ID: id2, Agent: "claude"}, func(p *nodeassistant.Process) { p.CompactionAsked("", liveStart) })
 	n.processes.Register(id2, "", owning)
 	n.sweepCompactions()
 	st2, _ := n.state.get(id2)
@@ -50,7 +54,7 @@ func TestSweepCompactionsEndsOrphanedRecordFromReplacedProcess(t *testing.T) {
 	newStart := time.Now().UTC()
 	n.state.put(id3, sessionState{Compaction: &proto.Compaction{State: proto.CompactionRunning, StartedAt: newStart}})
 	// The current process owns the NEW compaction even though a stale sweep snapshot remembered the old one.
-	newOwner := &assistantProc{id: id3, agent: "claude", exited: make(chan struct{}), compacting: true}
+	newOwner := testProc(agentexec.ProcessStart{ID: id3, Agent: "claude"}, func(p *nodeassistant.Process) { p.CompactionAsked("", newStart) })
 	n.processes.Register(id3, "", newOwner)
 	n.sweepCompactions()
 	st3, _ := n.state.get(id3)
@@ -64,12 +68,88 @@ func TestSweepCompactionsEndsOrphanedRecordFromReplacedProcess(t *testing.T) {
 	const id4 = "44444444-5555-6666-7777-888888888888"
 	finishStart := time.Now().Add(-30 * time.Second).UTC()
 	n.state.put(id4, sessionState{Compaction: &proto.Compaction{State: proto.CompactionRunning, StartedAt: finishStart}})
-	finishing := &assistantProc{id: id4, agent: "claude", exited: make(chan struct{}),
-		compactionStartedAt: finishStart} // flags already cleared by the result reader
+	finishing := testProc(agentexec.ProcessStart{ID: id4, Agent: "claude"}, func(p *nodeassistant.Process) {
+		p.CompactionAsked("", finishStart)
+		p.ResultRead(agentexec.TurnResult{}, nil, nil) // the result reader cleared the flags already
+	})
 	n.processes.Register(id4, "", finishing)
 	n.sweepCompactions()
 	st4, _ := n.state.get(id4)
 	if st4.Compaction == nil || st4.Compaction.State != proto.CompactionRunning {
 		t.Fatalf("completion-window compaction was falsely failed: %+v", st4.Compaction)
 	}
+}
+
+// TestCompactionTerminalCommit keeps the store-level identity and lock guarantees in the root:
+// a revoked guest writes nothing and two concurrent endings produce exactly one terminal write and
+// notification. The nil/missing and non-running pure rules are covered in sessionexec/record.
+func TestCompactionTerminalCommit(t *testing.T) {
+	const id = "11111111-2222-3333-4444-555555555555"
+	started := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	running := func() *proto.Compaction {
+		return &proto.Compaction{State: proto.CompactionRunning, StartedAt: started}
+	}
+
+	t.Run("revoked guest writes nothing", func(t *testing.T) {
+		n, w, _ := dedupeNode(t)
+		n.state.put(id, sessionState{Launcher: "claude", Cwd: t.TempDir()})
+		n.state.revokeGuest(id, "meeting")
+		writes := countingPersist(n)
+		before := len(w.changed())
+		n.compactionEnded(id, "failure")
+		if writes.Load() != 0 {
+			t.Fatalf("persist calls = %d, want 0", writes.Load())
+		}
+		if got := len(w.changed()) - before; got != 0 {
+			t.Fatalf("notifications = %d, want 0", got)
+		}
+	})
+
+	t.Run("two concurrent endings", func(t *testing.T) {
+		n, w, _ := dedupeNode(t)
+		n.state.put(id, sessionState{Launcher: "claude", Compaction: running()})
+		writes := countingPersist(n)
+
+		before := len(w.changed())
+		var wg sync.WaitGroup
+		start := make(chan struct{})
+		for _, failure := range []string{"", "concurrent failure"} {
+			wg.Add(1)
+			go func(failure string) {
+				defer wg.Done()
+				<-start
+				n.compactionEnded(id, failure)
+			}(failure)
+		}
+		close(start)
+		wg.Wait()
+
+		if got := writes.Load(); got != 1 {
+			t.Fatalf("concurrent terminal writes = %d, want exactly 1", got)
+		}
+		if got := len(w.changed()) - before; got != 1 {
+			t.Fatalf("concurrent notifications = %d, want exactly 1", got)
+		}
+		st, ok := n.state.get(id)
+		if !ok || st.Compaction == nil {
+			t.Fatalf("missing compaction: %+v", st)
+		}
+		c := st.Compaction
+		if c.State != proto.CompactionDone && c.State != proto.CompactionFailed {
+			t.Fatalf("record not terminal: %+v", c)
+		}
+		if !c.StartedAt.Equal(started) || c.FinishedAt == nil || !c.FinishedAt.After(started) {
+			t.Fatalf("start/finish not preserved: %+v", c)
+		}
+		if c.State == proto.CompactionFailed && c.Error != "concurrent failure" {
+			t.Fatalf("unexpected error: %+v", c)
+		}
+	})
+}
+
+// countingPersist replaces the persist callback with an atomic call counter.
+func countingPersist(n *Node) *atomic.Int32 {
+	var writes atomic.Int32
+	n.state.persist = func(string, sessionState) { writes.Add(1) }
+	return &writes
 }

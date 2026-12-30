@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/devicelist"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/requestrole"
@@ -343,8 +344,11 @@ func (c *Component) RoutesOn(r platform.Routes) {
 		q := r.URL.Query().Get("probe")
 		// A probe spends tokens: only a full device starts one (the hub relays this route for full devices alone).
 		probe := (q == "1" || q == "true") && requestrole.Full(r)
-		// The hub can apply a connection report before the local callback clears the cache.
-		apierr.WriteJSON(w, c.Assess(r.Context(), probe, WaitGet))
+		ctx := r.Context()
+		if probe {
+			ctx, _ = devicelist.LiveContext(ctx)
+		}
+		apierr.WriteJSON(w, c.Assess(ctx, probe, WaitGet))
 	})
 	r.Handle("POST /api/v1/assistant/readiness/dismiss", func(w http.ResponseWriter, r *http.Request) {
 		var in struct {
@@ -582,7 +586,15 @@ func (c *Component) readinessModel(ctx, rpcCtx context.Context, lang i18n.Lang, 
 		switch {
 		case h.Kind == models.ErrKindUsageLimit:
 			// The subscription's limit, used up: it recovers on its own, and says nothing once it reset.
-			if h.Unusable() {
+			limited := h.Unusable()
+			if limited && h.AgyQuota() {
+				if binding.Model != "" {
+					_, limited = c.host.Models().ModelQuotaUnavailable(ctx, d.ID, launcher, binding.Model)
+				} else {
+					limited = c.host.Models().AgyDefaultModelExhausted(ctx, d.ID, launcher, h.Agent)
+				}
+			}
+			if limited {
 				occurrence := h.CheckedAt.UTC().Format(time.RFC3339Nano)
 				if reset, ok := h.LimitReset(); ok {
 					occurrence = reset.UTC().Format(time.RFC3339Nano) // repeated checks of one reset window are one occurrence
@@ -730,9 +742,6 @@ func (c *Component) readinessClaude(ctx, rpcCtx context.Context, lang i18n.Lang,
 	problem := func(code, action string) ReadinessStep {
 		st := c.readinessStep(lang, StepClaude, StepProblem, code, d.Name, launcher, action)
 		st.Machine = d.ID
-		if code == proto.CodeClaudeMissing {
-			st.AltActions = []ReadinessAction{{ID: "connect_model"}}
-		}
 		return st
 	}
 	reconnecting := func() ReadinessStep {
@@ -816,7 +825,11 @@ func (c *Component) readinessClaude(ctx, rpcCtx context.Context, lang i18n.Lang,
 		// shows as soon as a start is refused (rec.Start above).
 		return ReadinessStep{ID: StepClaude, State: StepUnknown}
 	case seen.known && plain:
-		return problem(proto.CodeClaudeMissing, "install_claude")
+		st := problem(proto.CodeClaudeMissing, "install_claude")
+		if others, _ := c.signedOutOptions(rpcCtx, d.ID, "claude"); others > 0 {
+			st.AltActions = []ReadinessAction{{ID: "main_chat_model"}}
+		}
+		return st
 	}
 	// An old node with no self-check, or a launcher of its own that may find claude where the login shell does not.
 	return ReadinessStep{ID: StepClaude, State: StepUnknown}

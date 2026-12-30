@@ -21,8 +21,10 @@ sys.path.insert(0, os.path.join(ROOT, "src"))
 UPSTREAM = os.environ.get("LARKX_UPSTREAM", "")
 DEPS = os.environ.get("LARKX_DEPS", "")
 
-from larkx_persona.real import (PinPreparationError, RateLimitedError, RealBackend, SendPreparationError,
-                               SendRejectedError, mute_state, parse_markdown_rich_text)
+from larkx_persona.real import (
+    Expired, PinPreparationError, RateLimitedError, RealBackend, SendPreparationError, SendRejectedError,
+    mention_parts, mute_state, normalize_at_all_text, parse_markdown_rich_text,
+)
 
 
 class OutboundMarkdownTest(unittest.TestCase):
@@ -147,6 +149,31 @@ class OutboundMarkdownTest(unittest.TestCase):
         self.assertFalse(has_md)
         self.assertEqual(blocks[0][1], [("at", {"id": "7001", "name": "Alice"}), ("text", " check https://example.com/@Alice")])
 
+    def test_leading_blank_lines_do_not_merge_at_all_into_markdown_block(self):
+        for text in (
+            "\n# 公告",
+            "\n\n> 引用",
+            "\n- 列表",
+            "\n1. 列表",
+            "\n```python\nprint(1)\n```",
+            "\n| A | B |\n| --- | --- |\n| 1 | 2 |",
+            "\n---",
+        ):
+            with self.subTest(text=text):
+                normalized = normalize_at_all_text(text, True)
+                self.assertTrue(normalized.startswith("@所有人\n"), normalized)
+                first_content = next(line for line in text.splitlines() if line.strip())
+                self.assertEqual(normalized.splitlines()[1], first_content)
+                _, _, _, has_markdown = parse_markdown_rich_text(normalized, (), True)
+                self.assertTrue(has_markdown)
+
+    def test_at_all_match_does_not_hide_a_missing_named_mention(self):
+        mentions = [{"id": "7001", "name": "Alice"}]
+        with self.assertRaises(ValueError):
+            parse_markdown_rich_text("@所有人 请看", mentions, True)
+        with self.assertRaises(ValueError):
+            mention_parts("@所有人 请看", mentions, True)
+
     def test_hr_and_gfm_tables_parse_as_markdown_while_pipes_without_sep_stay_plain(self):
         md = "---\n\n| Col | Val |\n| --- | :---: |\n| a | b |"
         blocks, inner, has_rich, has_md = parse_markdown_rich_text(md)
@@ -161,6 +188,242 @@ class OutboundMarkdownTest(unittest.TestCase):
         self.assertFalse(plain_rich)
         self.assertFalse(plain_md)
         self.assertEqual(plain_inner, "plain | pipes | only")
+
+    def test_mention_inline_code_styled_link_and_quote_emit_native_elements_without_light_rgb(self):
+        from larkx_persona.real import _linked, _markdown, _populate_markdown_rich_text, _populate_rich_text, _post_blocks
+
+        def encode_string_field(field_number, value):
+            raw = value.encode("utf-8")
+            out = bytearray([(field_number << 3) | 2])
+            n = len(raw)
+            while True:
+                b = n & 0x7F
+                n >>= 7
+                out.append(b | (0x80 if n else 0))
+                if not n:
+                    break
+            out.extend(raw)
+            return bytes(out)
+
+        class FakeProp:
+            def __init__(self, payload=b""):
+                self._payload = payload
+
+            def SerializeToString(self):
+                return self._payload
+
+        class FakeElement:
+            def __init__(self):
+                self.tag = 0
+                self.property = None
+                self.style = {}
+                self.childIds = []
+
+            def HasField(self, name):
+                return name == "property" and self.property is not None
+
+        class ElementDict(dict):
+            def __missing__(self, key):
+                el = FakeElement()
+                self[key] = el
+                return el
+
+        def make_req():
+            rich = types.SimpleNamespace(
+                version=0,
+                innerText="",
+                elementIds=[],
+                atIds=[],
+                anchorIds=[],
+                imageIds=[],
+                markdownIds=[],
+                elements=types.SimpleNamespace(dictionary=ElementDict()),
+            )
+            return types.SimpleNamespace(atUserIdList=[], content=types.SimpleNamespace(richText=rich))
+
+        rte = types.SimpleNamespace(
+            TextProperty=lambda content="": FakeProp(encode_string_field(1, content) if content else b""),
+            ParagraphProperty=lambda: FakeProp(b""),
+            QuoteProperty=lambda: FakeProp(b""),
+            CodeProperty=lambda: FakeProp(b""),
+            AtProperty=lambda userId="", content="": FakeProp(
+                encode_string_field(1, userId) + encode_string_field(2, content)
+            ),
+            AnchorProperty=lambda href="", content="", textContent="": FakeProp(
+                encode_string_field(1, href) + encode_string_field(2, content) + encode_string_field(3, textContent)
+            ),
+            MarkdownProperty=lambda content="": FakeProp(encode_string_field(1, content)),
+        )
+        fake_L = types.SimpleNamespace(entities=types.SimpleNamespace(RichTextElement=rte))
+        counter = [0]
+
+        def next_cid():
+            counter[0] += 1
+            return "el_%d" % counter[0]
+
+        fake_ids = types.SimpleNamespace(generate_request_cid=next_cid)
+
+        def to_rich_dict(rich):
+            return {
+                "elementIds": list(rich.elementIds),
+                "elements": {
+                    "dictionary": {
+                        eid: {"tag": el.tag, "property": el.property, "childIds": list(el.childIds)}
+                        for eid, el in rich.elements.dictionary.items()
+                    }
+                },
+            }
+
+        def assert_no_light_code_rgb(rich):
+            for eid, el in rich.elements.dictionary.items():
+                self.assertTrue(el.HasField("property"), f"element {eid} (tag={el.tag}) missing property")
+                for val in el.style.values():
+                    self.assertNotIn(val.lower(), ("#eff0f1", "#1f2329"))
+
+        # Exact #49150 repro: @mention line with inline code spans + non-mention MARKDOWN(49) paragraph.
+        repro = "@Alice 已核对 `foo` 和 `bar`，结论如下：\n\n关键字段 `baz` 已确认无误。"
+        mentions = [{"id": "7001", "name": "Alice"}]
+        _, inner, _, _ = parse_markdown_rich_text(repro, mentions=mentions)
+        req = make_req()
+        _populate_markdown_rich_text(req, repro, mentions, inner, fake_L, fake_ids)
+        rich = req.content.richText
+        assert_no_light_code_rgb(rich)
+        self.assertEqual([rich.elements.dictionary[eid].tag for eid in rich.elementIds], [3, 49])
+        p_el = rich.elements.dictionary[rich.elementIds[0]]
+        code_ids = [cid for cid in p_el.childIds if rich.elements.dictionary[cid].tag == 30]
+        self.assertEqual(len(code_ids), 2)
+        for cid, expected in zip(code_ids, ("foo", "bar")):
+            code_el = rich.elements.dictionary[cid]
+            self.assertEqual(code_el.property, b"")
+            self.assertEqual(code_el.style, {})
+            self.assertEqual(len(code_el.childIds), 1)
+            child = rich.elements.dictionary[code_el.childIds[0]]
+            self.assertEqual(child.tag, 1)
+            self.assertEqual(child.style, {})
+            self.assertEqual(child.property, encode_string_field(1, expected))
+        rich_dict = to_rich_dict(rich)
+        decoded_text, spans = _linked(rich_dict, always=True)
+        self.assertEqual(decoded_text, "@Alice 已核对 foo 和 bar，结论如下：\n关键字段 `baz` 已确认无误。")
+        self.assertEqual(len(spans), 1)
+        self.assertEqual(decoded_text[spans[0]["start"]:spans[0]["end"]], "@Alice")
+        md_readback = _markdown(rich_dict)
+        self.assertIn("`foo`", md_readback)
+        self.assertIn("`bar`", md_readback)
+        self.assertIn("`baz`", md_readback)
+
+        # Link with inline code label on a mention line stays a direct theme-safe A(6) element.
+        link_text = "@Alice check [`code_link`](https://example.com/ref) and `snake_case`"
+        _, link_inner, _, _ = parse_markdown_rich_text(link_text, mentions=mentions)
+        link_req = make_req()
+        _populate_markdown_rich_text(link_req, link_text, mentions, link_inner, fake_L, fake_ids)
+        link_rich = link_req.content.richText
+        assert_no_light_code_rgb(link_rich)
+        link_p = link_rich.elements.dictionary[link_rich.elementIds[0]]
+        self.assertEqual([link_rich.elements.dictionary[cid].tag for cid in link_p.childIds], [5, 1, 6, 1, 30])
+        anchor_el = link_rich.elements.dictionary[link_rich.anchorIds[0]]
+        self.assertEqual(anchor_el.style, {})
+        self.assertIn("`snake_case`", _markdown(to_rich_dict(link_rich)))
+
+        # Mention quote line emits native QUOTE(29) wrapping P(3) and round-trips without triple newlines.
+        quote_text = "> @Alice quoted `foo`\n\nFollow up"
+        _, quote_inner, _, _ = parse_markdown_rich_text(quote_text, mentions=mentions)
+        quote_req = make_req()
+        _populate_markdown_rich_text(quote_req, quote_text, mentions, quote_inner, fake_L, fake_ids)
+        quote_rich = quote_req.content.richText
+        assert_no_light_code_rgb(quote_rich)
+        self.assertEqual([quote_rich.elements.dictionary[eid].tag for eid in quote_rich.elementIds], [29, 49])
+        quote_el = quote_rich.elements.dictionary[quote_rich.elementIds[0]]
+        self.assertEqual(len(quote_el.childIds), 1)
+        quote_p = quote_rich.elements.dictionary[quote_el.childIds[0]]
+        self.assertEqual(quote_p.tag, 3)
+        self.assertEqual([quote_rich.elements.dictionary[cid].tag for cid in quote_p.childIds], [5, 1, 30])
+        quote_md = _markdown(to_rich_dict(quote_rich))
+        self.assertIn("> \\@Alice quoted `foo`", quote_md)
+        self.assertNotIn("\n\n\n", quote_md)
+
+        # Structured post spans with ["code"] and ["bold", "code"] emit CODE(30) without hardcoded light RGB.
+        post = {
+            "title": "Status",
+            "content": [[
+                {"tag": "text", "text": "plain_code", "style": ["code"]},
+                {"tag": "text", "text": "bold_code", "style": ["bold", "code"]},
+            ]],
+        }
+        _, post_blocks, post_inner = _post_blocks(post)
+        post_req = make_req()
+        _populate_rich_text(post_req, post_blocks, post_inner, fake_L, None, fake_ids, as_post=True)
+        post_rich = post_req.content.richText
+        assert_no_light_code_rgb(post_rich)
+        post_p = post_rich.elements.dictionary[post_rich.elementIds[0]]
+        self.assertEqual([post_rich.elements.dictionary[cid].tag for cid in post_p.childIds], [30, 30])
+        first_code = post_rich.elements.dictionary[post_p.childIds[0]]
+        second_code = post_rich.elements.dictionary[post_p.childIds[1]]
+        self.assertEqual(post_rich.elements.dictionary[first_code.childIds[0]].style, {})
+        self.assertEqual(post_rich.elements.dictionary[second_code.childIds[0]].style, {"fontWeight": "bold"})
+
+
+class InboundMediaNormalizeTest(unittest.TestCase):
+    @staticmethod
+    def key(msg_type, data):
+        return data.get("key", "") if isinstance(data, dict) else ""
+
+    def media(self, name, data):
+        from larkx_persona.real import normalize
+        return normalize({"msg_id": "m1", "msg_type_name": name, "content_data": data}, self.key)["media"]
+
+    def test_file_keeps_its_key_and_metadata(self):
+        self.assertEqual(self.media("FILE", {
+            "key": "file_key", "name": "report.pdf", "size": "2048", "mime": "application/pdf"}), [{
+                "kind": "file", "name": "report.pdf", "key": "file_key", "size": 2048, "mime": "application/pdf"}])
+
+    def test_voice_keeps_its_key_duration_and_size(self):
+        self.assertEqual(self.media("AUDIO", {"key": "voice_key", "size": 512, "duration": 3200}),
+                         [{"kind": "voice", "key": "voice_key", "size": 512, "duration_ms": 3200}])
+
+    def test_video_keeps_its_key_duration_and_cover(self):
+        self.assertEqual(self.media("MEDIA", {
+            "key": "video_key", "name": "clip.mp4", "size": 4096, "mime": "video/mp4", "duration": "12000",
+            "image": {"cover": {"key": "cover_key", "width": 640, "height": 360}}}), [{
+                "kind": "video", "name": "clip.mp4", "key": "video_key", "size": 4096, "mime": "video/mp4",
+                "duration_ms": 12000, "cover": "cover_key", "cover_width": 640, "cover_height": 360}])
+
+    def test_video_cover_falls_back_to_other_image_variants(self):
+        for image, key in (
+            ({"origin": {"key": "origin_key"}}, "origin_key"),
+            ({"thumbnail": {"key": "thumb_key"}}, "thumb_key"),
+            ({"key": "set_key"}, "set_key"),
+        ):
+            with self.subTest(image=image):
+                entry = self.media("MEDIA", {"key": "video_key", "name": "clip.mp4", "image": image})[0]
+                self.assertEqual(entry["cover"], key)
+
+    def test_resource_keys_are_stripped_from_file_voice_and_video_text(self):
+        from larkx_persona.real import normalize
+        cases = [
+            ("FILE", "file_key", "[文件] report.pdf (application/pdf, 2048字节, key=file_key)",
+             "[文件] report.pdf (application/pdf, 2048字节)"),
+            ("AUDIO", "voice_key", "[语音] 时长3.2s, key=voice_key", "[语音] 时长3.2s"),
+            ("MEDIA", "video_key", "[视频] clip.mp4 (时长12.0s, 4096字节, key=video_key)",
+             "[视频] clip.mp4 (时长12.0s, 4096字节)"),
+        ]
+        for name, key, content, want in cases:
+            with self.subTest(name=name):
+                m = normalize({"msg_id": "m1", "msg_type_name": name, "content": content,
+                               "content_data": {"key": key}}, self.key)
+                self.assertEqual(m["text"], want)
+                self.assertNotIn(key, m["text"])
+
+    def test_missing_or_empty_metadata_is_omitted(self):
+        self.assertEqual(self.media("FILE", {"name": "a.pdf"}), [{"kind": "file", "name": "a.pdf"}])
+        self.assertEqual(self.media("AUDIO", {"key": "voice_key", "duration": 0, "size": ""}),
+                         [{"kind": "voice", "key": "voice_key"}])
+
+    def test_specific_mime_and_subsecond_duration_are_kept(self):
+        docx = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        self.assertEqual(self.media("FILE", {"key": "doc_key", "name": "a.docx", "mime": docx}),
+                         [{"kind": "file", "name": "a.docx", "key": "doc_key", "mime": docx}])
+        self.assertEqual(self.media("AUDIO", {"key": "a_key", "duration": 400}),
+                         [{"kind": "voice", "key": "a_key", "duration_ms": 400}])
 
 
 class MuteStateTest(unittest.TestCase):
@@ -292,6 +555,279 @@ class OwnerReactionsTest(unittest.TestCase):
         backend._client = mock.Mock()
         backend._client.api.return_value = None
         self.assertEqual(backend.owner_reactions(["m1"]), {"m1": []})
+
+class EmojiCatalogueTest(unittest.TestCase):
+    def test_quick_reactions_dedupes_caps_and_caches_the_account_mru(self):
+        backend = RealBackend(ROOT, "", "test")
+        backend._client = mock.Mock()
+        now = [1000.0]
+        backend._clock = lambda: now[0]
+        backend._client.api.return_value = {"userMruReactions": [
+            "THUMBSUP", "OK", "THUMBSUP", "", 7, "bad key", "SMILE", "DONE",
+            "HEART", "LAUGH", "CLAP", "PARTY", "SALUTE", "SOB", "THINKING",
+            "GLANCE", "MUSCLE", "COFFEE", "ROSE", "CAKE", "FIRE",
+        ]}
+        got = backend.quick_reactions()
+        self.assertEqual(got, ["THUMBSUP", "OK", "SMILE", "DONE", "HEART", "LAUGH", "CLAP", "PARTY",
+                               "SALUTE", "SOB", "THINKING", "GLANCE"])
+        backend._client.api.assert_called_once_with("reactions.PullUserMRUReactionsRequest", {})
+        now[0] += 3601
+        backend._client.api.return_value = {"userMruReactions": ["OK"]}
+        self.assertEqual(backend.quick_reactions(), ["OK"])
+        self.assertEqual(backend._client.api.call_count, 2)
+
+    def test_quick_reactions_errors_and_empty_answers_are_empty(self):
+        backend = RealBackend(ROOT, "", "test")
+        backend._client = mock.Mock()
+        backend._client.api.side_effect = RuntimeError("offline")
+        self.assertEqual(backend.quick_reactions(), [])
+        backend._client.api.side_effect = None
+        for empty in (None, {}, {"userMruReactions": []}, {"userMruReactions": ["bad key"]}):
+            with self.subTest(empty=empty):
+                backend._client.api.return_value = empty
+                self.assertEqual(backend.quick_reactions(), [])
+
+    def test_emoji_catalogue_parses_resources_and_panel_groups(self):
+        backend = RealBackend(ROOT, "", "test")
+        backend._client = mock.Mock()
+        now = [1000.0]
+        backend._clock = lambda: now[0]
+
+        def api(name, payload):
+            if name == "reactions.PullEmojiResourcesRequest":
+                self.assertEqual(payload, {"currentVersion": 0})
+                return {"emojiResources": [
+                    {"key": "THUMBSUP", "i18nText": {"defaultText": "Thumbs Up"}, "skinKeys": ["THUMBSUP_TONE1"]},
+                    {"key": "OK", "i18nText": {}},
+                    {"key": "GONE", "i18nText": {"defaultText": "Gone"}, "isDeleted": True},
+                    {"key": "", "i18nText": {"defaultText": "Empty"}},
+                    {"key": "BAD KEY", "i18nText": {"defaultText": "Bad"}},
+                    {"key": "SMILE", "i18nText": {"defaultText": "  Smile  "}},
+                    "junk",
+                ]}
+            self.assertEqual(name, "reactions.PullEmojiPanelRequest")
+            self.assertEqual(payload, {})
+            return {"emojisOrder": [
+                {"title": {"defaultVal": "Feishu"}, "keys": [
+                    {"key": "THUMBSUP"}, {"key": "UNKNOWN"}, {"key": "SMILE"}, {"key": "THUMBSUP"}, "junk"]},
+                {"title": {"defaultVal": "Feishu"}, "keys": [{"key": "OK"}]},
+                {"title": {"defaultVal": "More"}, "keys": [{"key": "THUMBSUP_TONE1"}]},
+                {"title": {"defaultVal": ""}, "keys": [{"key": "NOPE"}]},
+                {"title": {"defaultVal": "Empty"}, "keys": []},
+            ]}
+
+        backend._client.api.side_effect = api
+        got = backend.emoji_catalogue()
+        self.assertEqual(got["emojis"], {
+            "THUMBSUP": {"label": "Thumbs Up"},
+            "OK": {"label": "OK"},
+            "SMILE": {"label": "Smile"},
+        })
+        self.assertEqual(got["groups"], [
+            {"title": "Feishu", "keys": ["THUMBSUP", "SMILE"]},
+            {"title": "Custom", "keys": ["OK"]},
+            {"title": "More", "keys": ["THUMBSUP"]},
+        ])
+        self.assertEqual(backend._client.api.call_count, 2)
+        # A second read inside the cache window finishes without another RPC.
+        self.assertIs(backend.emoji_catalogue(), got)
+        self.assertEqual(backend._client.api.call_count, 2)
+        now[0] += 3601
+        backend.emoji_catalogue()
+        self.assertEqual(backend._client.api.call_count, 4)
+
+    def test_emoji_catalogue_keeps_account_panel_titles_and_fills_blank_or_duplicate_ones(self):
+        backend = RealBackend(ROOT, "", "test")
+        backend._client = mock.Mock()
+        backend._clock = lambda: 1000.0
+
+        def api(name, payload):
+            if name == "reactions.PullEmojiResourcesRequest":
+                return {"emojiResources": [
+                    {"key": "SMILE", "i18nText": {"defaultText": "Smile"}},
+                    {"key": "OK", "i18nText": {"defaultText": "Okay"}},
+                    {"key": "DONE", "i18nText": {"defaultText": "Done"}},
+                    {"key": "HEART", "i18nText": {"defaultText": "Heart"}},
+                ]}
+            return {"emojisOrder": [
+                {"title": {"defaultVal": "Frequently Used", "i18nVals": {"zh_cn": "常用"}}, "keys": [{"key": "SMILE"}]},
+                {"title": {"defaultVal": "", "i18nVals": {"zh_cn": "收藏"}}, "keys": [{"key": "OK"}]},
+                {"title": {"defaultVal": "   "}, "keys": [{"key": "DONE"}]},
+                {"title": {"defaultVal": "Frequently Used"}, "keys": [{"key": "HEART"}]},
+            ]}
+
+        backend._client.api.side_effect = api
+        got = backend.emoji_catalogue()
+        self.assertEqual(got["groups"], [
+            {"title": "Frequently Used", "keys": ["SMILE"]},
+            {"title": "收藏", "keys": ["OK"]},
+            {"title": "Feishu", "keys": ["DONE"]},
+            {"title": "Custom", "keys": ["HEART"]},
+        ])
+
+    def test_emoji_caches_do_not_cross_accounts_or_outlive_logout(self):
+        backend = RealBackend(ROOT, "", "test")
+        client = mock.Mock()
+        backend._client = client
+        backend._clock = lambda: 1000.0
+        backend._lark = mock.Mock()
+        backend._lark.LarkClient.return_value = client
+        auth = mock.Mock(user_id="u1")
+        auth.region.label = "Feishu"
+        backend._auth = auth
+
+        def api(name, payload):
+            if name == "reactions.PullEmojiResourcesRequest":
+                return {"emojiResources": [{"key": "SMILE", "i18nText": {"defaultText": "Smile"}}]}
+            if name == "reactions.PullEmojiPanelRequest":
+                return {"emojisOrder": [{"title": {"defaultVal": "Feishu"}, "keys": [{"key": "SMILE"}]}]}
+            return {"userMruReactions": ["SMILE"]}
+
+        client.api.side_effect = api
+        backend._open()
+        self.assertEqual(backend.emoji_catalogue()["groups"][0]["title"], "Feishu")
+        self.assertEqual(backend.quick_reactions(), ["SMILE"])
+        calls = client.api.call_count
+
+        other = mock.Mock(user_id="u2")
+        other.region.label = "Feishu"
+        backend._auth = other
+        backend._open()
+        self.assertIsNone(backend._emoji_cache)
+        backend.emoji_catalogue()
+        backend.quick_reactions()
+        self.assertEqual(client.api.call_count, calls + 3)
+
+        backend._auth.user_id = "u3"
+        backend._save = lambda credentials: None
+        backend._persist()
+        self.assertIsNone(backend._emoji_cache)
+
+        backend.logout()
+        self.assertIsNone(backend._emoji_cache)
+        self.assertIsNone(backend._quick_cache)
+
+    def test_emoji_catalogue_falls_back_to_one_group_when_the_panel_is_unavailable(self):
+        for panel in ("empty", RuntimeError("panel down")):
+            with self.subTest(panel=panel):
+                backend = RealBackend(ROOT, "", "test")
+                backend._client = mock.Mock()
+                backend._clock = lambda: 1000.0
+
+                def api(name, payload, panel=panel):
+                    if name == "reactions.PullEmojiResourcesRequest":
+                        return {"emojiResources": [
+                            {"key": "THUMBSUP", "i18nText": {"defaultText": "Thumbs Up"}},
+                            {"key": "OK", "i18nText": {"defaultText": "Okay"}},
+                        ]}
+                    if isinstance(panel, Exception):
+                        raise panel
+                    return panel
+
+                backend._client.api.side_effect = api
+                got = backend.emoji_catalogue()
+                self.assertEqual(got["groups"], [{"title": "Feishu", "keys": ["THUMBSUP", "OK"]}])
+                self.assertEqual(set(got["emojis"]), {"THUMBSUP", "OK"})
+
+    def test_emoji_catalogue_errors_and_empty_answers_are_empty(self):
+        backend = RealBackend(ROOT, "", "test")
+        backend._client = mock.Mock()
+        backend._client.api.side_effect = RuntimeError("offline")
+        self.assertEqual(backend.emoji_catalogue(), {})
+        backend._client.api.assert_called_once_with("reactions.PullEmojiResourcesRequest", {"currentVersion": 0})
+        backend._client.api.side_effect = None
+        for empty in (None, {}, {"emojiResources": []}, {"emojiResources": [{"key": "GONE", "isDeleted": True}]}):
+            with self.subTest(empty=empty):
+                backend._client.api.return_value = empty
+                self.assertEqual(backend.emoji_catalogue(), {})
+
+    def test_emoji_catalogue_bounds_resources_and_groups(self):
+        backend = RealBackend(ROOT, "", "test")
+        backend._client = mock.Mock()
+        backend._clock = lambda: 1000.0
+        resources = [{"key": "K%d" % i, "i18nText": {"defaultText": "L%d" % i}} for i in range(600)]
+        groups = [{"title": {"defaultVal": "G%d" % i},
+                   "keys": [{"key": "K%d" % j} for j in range(250)]} for i in range(40)]
+
+        def api(name, payload):
+            return {"emojiResources": resources} if name == "reactions.PullEmojiResourcesRequest" else {"emojisOrder": groups}
+
+        backend._client.api.side_effect = api
+        got = backend.emoji_catalogue()
+        self.assertEqual(len(got["emojis"]), 500)
+        self.assertEqual(len(got["groups"]), 30)
+        self.assertEqual(len(got["groups"][0]["keys"]), 200)
+
+    def test_emoji_caches_reject_a_response_that_arrived_after_the_account_switched(self):
+        import threading
+
+        backend = RealBackend(ROOT, "", "test")
+        client = mock.Mock()
+        backend._client = client
+        backend._clock = lambda: 1000.0
+        backend._lark = mock.Mock()
+        backend._lark.LarkClient.return_value = client
+        auth = mock.Mock(user_id="u1")
+        auth.region.label = "Feishu"
+        backend._auth = auth
+        backend._open()
+
+        started, release = threading.Event(), threading.Event()
+        blocked = [True]
+
+        def api(name, payload):
+            if blocked[0]:
+                blocked[0] = False
+                started.set()
+                self.assertTrue(release.wait(5))
+                if name == "reactions.PullUserMRUReactionsRequest":
+                    return {"userMruReactions": ["OLD_MRU"]}
+                if name == "reactions.PullEmojiResourcesRequest":
+                    return {"emojiResources": [{"key": "SMILE", "i18nText": {"defaultText": "Old label"}}]}
+                return {"emojisOrder": [{"title": {"defaultVal": "Old group"}, "keys": [{"key": "SMILE"}]}]}
+            if name == "reactions.PullUserMRUReactionsRequest":
+                return {"userMruReactions": ["NEW_MRU"]}
+            if name == "reactions.PullEmojiResourcesRequest":
+                return {"emojiResources": [{"key": "OK", "i18nText": {"defaultText": "New label"}}]}
+            return {"emojisOrder": [{"title": {"defaultVal": "New group"}, "keys": [{"key": "OK"}]}]}
+
+        client.api.side_effect = api
+
+        # quick_reactions: a u1 fetch in flight must not populate the cache after u2 opens.
+        out = {}
+        worker = threading.Thread(target=lambda: out.__setitem__("quick", backend.quick_reactions()))
+        worker.start()
+        self.assertTrue(started.wait(5))
+        other = mock.Mock(user_id="u2")
+        other.region.label = "Feishu"
+        backend._auth = other
+        backend._open()
+        release.set()
+        worker.join(5)
+        self.assertEqual(out["quick"], ["OLD_MRU"])
+        self.assertIsNone(backend._quick_cache)
+        self.assertEqual(backend.quick_reactions(), ["NEW_MRU"])
+
+        # emoji_catalogue: the same race for a catalogue fetched for u2 while u3 opens.
+        started.clear()
+        release.clear()
+        blocked[0] = True
+        out.clear()
+        worker = threading.Thread(target=lambda: out.__setitem__("catalogue", backend.emoji_catalogue()))
+        worker.start()
+        self.assertTrue(started.wait(5))
+        third = mock.Mock(user_id="u3")
+        third.region.label = "Feishu"
+        backend._auth = third
+        backend._open()
+        release.set()
+        worker.join(5)
+        self.assertEqual(out["catalogue"]["emojis"], {"SMILE": {"label": "Old label"}})
+        self.assertIsNone(backend._emoji_cache)
+        fresh = backend.emoji_catalogue()
+        self.assertEqual(fresh["emojis"], {"OK": {"label": "New label"}})
+        self.assertIs(backend._emoji_cache, fresh)
+
 
     def test_forward_validation_raises_preparation_error_and_normalize_tracks_deleted(self):
         from larkx_persona.real import _validate_forward_cid, _validate_forward_id, normalize
@@ -519,6 +1055,218 @@ class _WsClient:
     def is_thread_chat(self, chat):
         self.thread_queries.append(str(chat))
         return bool(self.thread_chats.get(chat, False))
+
+
+class CalendarEventsTest(unittest.TestCase):
+    """The calendar read on the real backend, over a fake LarkAgentX client."""
+
+    def backend(self):
+        backend = RealBackend(ROOT, "", "test")
+        backend._client = mock.Mock()
+        backend._lark = mock.Mock(AuthExpired=type("AuthExpired", (Exception,), {}))
+        return backend
+
+    @staticmethod
+    def instances():
+        return [
+            {"id": "i2", "eventRefId": "e2", "calendarId": "cal1", "beginTime": 1700007200, "endTime": 1700010800},
+            {"id": "i1", "eventRefId": "e1", "calendarId": "cal1", "beginTime": 1700003600, "endTime": 1700007200},
+            {"id": "i3", "eventRefId": "e3", "calendarId": "cal1", "beginTime": 1700010800, "endTime": 1700014400},
+            {"id": "i4", "eventRefId": "e4", "calendarId": "cal1", "beginTime": 1700014400, "endTime": 1700018000},
+            {"id": "i5", "eventRefId": "e5", "calendarId": "cal1", "beginTime": 1700018000, "endTime": 1700021600},
+            {"id": "i6", "eventRefId": "e1", "calendarId": "cal1", "beginTime": 0},
+        ]
+
+    @staticmethod
+    def events():
+        return {
+            "e1": {"summary": "Sprint review", "isFree": False, "isDeleted": False, "isAllDay": False,
+                   "calendarId": "cal1", "start": 1690000000, "end": 1690003600, "url": ""},
+            "e2": {"summary": "One-on-one", "isFree": False, "isDeleted": False, "isAllDay": True,
+                   "calendarId": "cal1", "url": "https://calendar.example/event/e2"},
+            "e3": {"summary": "Focus time", "isFree": True, "isDeleted": False, "calendarId": "cal1"},
+            "e4": {"summary": "Old plan", "isFree": False, "isDeleted": True, "calendarId": "cal1"},
+            "e5": {"summary": "   ", "isFree": False, "isDeleted": False, "calendarId": "cal1"},
+        }
+
+    def test_busy_instances_with_a_calendar_name(self):
+        backend = self.backend()
+        backend._client.api.side_effect = [
+            {"calendars": [
+                {"id": "cal1", "summary": " Work "},
+                {"id": "cal2", "summary": "Gone", "isDeleted": True},
+                {"id": "cal3", "summary": "Duplicate", "isDeleted": False},
+                {"id": "cal3", "summary": "Duplicate again", "isDeleted": False},
+            ]},
+            {"calendarEventInstance": self.instances(), "events": self.events()},
+        ]
+        events = backend.calendar_events(1700000000, 1700600000, 200)
+        self.assertEqual([e["id"] for e in events], ["i1", "i2"])
+        first = events[0]
+        self.assertEqual(first["ref"], "e1")
+        self.assertEqual(first["calendar_id"], "cal1")
+        self.assertEqual(first["calendar"], "Work")
+        self.assertEqual(first["title"], "Sprint review")
+        self.assertEqual(first["start"], 1700003600, "the instance's start, not the series'")
+        self.assertEqual(first["end"], 1700007200)
+        self.assertFalse(first["all_day"])
+        self.assertEqual(first["url"], "")
+        self.assertTrue(events[1]["all_day"])
+        self.assertEqual(events[1]["url"], "https://calendar.example/event/e2")
+        self.assertEqual(backend._client.api.call_args_list, [
+            mock.call("calendars.ListCalendarListRequest", {}),
+            mock.call("calendarevents.QueryInstanceRequest", {
+                "calendarIds": ["cal1", "cal3"], "startTime": 1700000000, "endTime": 1700600000,
+                "needsBriefEvents": True,
+            }),
+        ])
+        self.assertNotIn("i3", [e["id"] for e in events], "a free event is not work on the calendar")
+        self.assertNotIn("i4", [e["id"] for e in events], "a deleted event is gone")
+        self.assertNotIn("i5", [e["id"] for e in events], "an event without a summary has nothing to show")
+        self.assertNotIn("i6", [e["id"] for e in events], "an instance without a start is skipped")
+
+    def test_newest_first_limit_and_dict_instances(self):
+        backend = self.backend()
+        backend._client.api.side_effect = [
+            {"calendars": [{"id": "cal1", "summary": "Work"}]},
+            {"calendarEventInstance": {"a": self.instances()[0], "b": self.instances()[1]},
+             "events": self.events()},
+        ]
+        events = backend.calendar_events(1700000000, 1700600000, 1, order="newest")
+        self.assertEqual([e["id"] for e in events], ["i2"])
+        self.assertEqual(events[0]["calendar"], "Work")
+
+    def test_the_calendar_list_is_followed_past_its_first_page(self):
+        backend = self.backend()
+        backend._client.api.side_effect = [
+            {"calendars": [{"id": "cal3", "summary": "Team"}], "syncToken": "tok-1", "requireMore": True},
+            {"calendars": [{"id": "cal1", "summary": "Work"}], "syncToken": "tok-2", "requireMore": False},
+            {"calendarEventInstance": [self.instances()[1]], "events": self.events()},
+        ]
+        events = backend.calendar_events(1700000000, 1700600000, 200)
+        self.assertEqual(events[0]["calendar"], "Work")
+        self.assertEqual(backend._client.api.call_args_list[:2], [
+            mock.call("calendars.ListCalendarListRequest", {}),
+            mock.call("calendars.ListCalendarListRequest", {"syncToken": "tok-1"}),
+        ])
+        self.assertEqual(backend._client.api.call_args_list[2].args[1]["calendarIds"], ["cal3", "cal1"])
+
+    def test_a_repeated_sync_token_ends_the_pages_and_ten_pages_are_the_cap(self):
+        backend = self.backend()
+        backend._client.api.side_effect = [
+            {"calendars": [{"id": "cal1", "summary": "Work"}], "syncToken": "tok-1", "requireMore": True},
+            {"calendars": [{"id": "cal2", "summary": "Team"}], "syncToken": "tok-1", "requireMore": True},
+            {"calendarEventInstance": [], "events": {}},
+        ]
+        self.assertEqual(backend.calendar_events(1700000000, 1700600000, 200), [])
+        self.assertEqual(backend._client.api.call_args_list[:2], [
+            mock.call("calendars.ListCalendarListRequest", {}),
+            mock.call("calendars.ListCalendarListRequest", {"syncToken": "tok-1"}),
+        ])
+        self.assertEqual(backend._client.api.call_args_list[2].args[0], "calendarevents.QueryInstanceRequest")
+
+        backend = self.backend()
+        pages = [{"calendars": [{"id": "cal%d" % (i % 10), "summary": "C"}], "syncToken": "tok-%d" % i,
+                  "requireMore": True} for i in range(1, 13)]
+        backend._client.api.side_effect = pages + [{"calendarEventInstance": [], "events": {}}]
+        backend.calendar_events(1700000000, 1700600000, 200)
+        list_calls = [c for c in backend._client.api.call_args_list
+                      if c.args[0] == "calendars.ListCalendarListRequest"]
+        self.assertEqual(len(list_calls), 10)
+        self.assertEqual(len(backend._client.api.call_args_list), 11, "the query follows the tenth page")
+
+    def test_no_calendars_asks_for_nothing(self):
+        backend = self.backend()
+        backend._client.api.return_value = {"calendars": [{"id": "cal2", "summary": "Gone", "isDeleted": True}]}
+        self.assertEqual(backend.calendar_events(1700000000, 1700600000, 200), [])
+        backend._client.api.assert_called_once_with("calendars.ListCalendarListRequest", {})
+
+    def test_api_errors_stay_typed(self):
+        backend = self.backend()
+        response = mock.Mock(status_code=429, headers={"Retry-After": "2"})
+        error = RuntimeError("429 rate limit")
+        error.response = response
+        backend._client.api.side_effect = error
+        with self.assertRaises(RateLimitedError):
+            backend.calendar_events(1, 2)
+
+        backend = self.backend()
+        backend._client.api.side_effect = backend._lark.AuthExpired("session expired")
+        with self.assertRaises(Expired):
+            backend.calendar_events(1, 2)
+
+
+class DocTitlesAndThreadCountsTest(unittest.TestCase):
+    def _backend(self):
+        backend = RealBackend(ROOT, "", "test")
+        backend._client = mock.Mock()
+        return backend
+
+    def test_doc_titles_batch_maps_urls_and_token_fallbacks(self):
+        backend = self._backend()
+        direct = "https://team.feishu.cn/docx/DirectTok1"
+        trailing = "https://team.feishu.cn/docx/ToknFallback2/"
+        titled = "https://team.feishu.cn/wiki/WikiTok3"
+        missing = "https://team.feishu.cn/docx/MissingTok4"
+        backend._client.api.return_value = {"docs": {
+            direct: {"token": "DirectTok1", "name": "Direct Doc"},
+            "https://team.feishu.cn/docx/ToknFallback2": {"token": "ToknFallback2", "title": "Fallback Doc"},
+            "other-key": {"token": "WikiTok3", "name": "  Wiki Title  "},
+            "empty": {"token": "OtherTok", "name": "   "},
+        }}
+        got = backend.doc_titles([direct, trailing, titled, missing, direct, "", None])
+        backend._client.api.assert_called_once_with(
+            "docs.PullDocByURLsRequest", {"urls": [direct, trailing, titled, missing]})
+        self.assertEqual(got, {
+            direct: "Direct Doc", trailing: "Fallback Doc", titled: "Wiki Title",
+        })
+
+        backend._client.api.reset_mock()
+        self.assertEqual(backend.doc_titles([]), {})
+        backend._client.api.assert_not_called()
+        many = ["https://team.feishu.cn/docx/T%d" % i for i in range(25)]
+        backend._client.api.return_value = {"docs": {}}
+        self.assertEqual(backend.doc_titles(many), {})
+        self.assertEqual(backend._client.api.call_args[0][1]["urls"], many[:20])
+
+    def test_doc_titles_strip_query_and_fragment_from_token_fallback(self):
+        backend = self._backend()
+        query = "https://team.feishu.cn/docx/QueryTok5?from=copy"
+        fragment = "https://team.feishu.cn/wiki/FragTok6#section-2"
+        backend._client.api.return_value = {"docs": {
+            "other-1": {"token": "QueryTok5", "name": "Query Doc"},
+            "other-2": {"token": "FragTok6", "title": "Fragment Doc"},
+        }}
+        self.assertEqual(backend.doc_titles([query, fragment]), {
+            query: "Query Doc", fragment: "Fragment Doc",
+        })
+
+    def test_doc_titles_failures_are_empty(self):
+        backend = self._backend()
+        backend._client.api.side_effect = RuntimeError("offline")
+        self.assertEqual(backend.doc_titles(["https://team.feishu.cn/docx/Tok1"]), {})
+        backend._client.api.side_effect = None
+        backend._client.api.return_value = None
+        self.assertEqual(backend.doc_titles(["https://team.feishu.cn/docx/Tok1"]), {})
+        backend._client.api.return_value = {"docs": ["bad"]}
+        self.assertEqual(backend.doc_titles(["https://team.feishu.cn/docx/Tok1"]), {})
+
+    def test_thread_reply_counts_parses_reply_count_and_skips_unknown_threads(self):
+        backend = self._backend()
+        backend._client.api.return_value = {"threads": {
+            "t1": {"id": "t1", "channelId": "c1", "rootMessageId": "r1", "replyCount": 4},
+            "root2": {"id": "t2", "rootMessageId": "root2", "replyCount": "0"},
+        }}
+        got = backend.thread_reply_counts(["t1", "t2", "t3", "t1", " "])
+        backend._client.api.assert_called_once_with(
+            "thread.PullThreadsByIDsRequest", {"threadIds": ["t1", "t2", "t3"], "lastMessageCount": 0})
+        self.assertEqual(got, {"t1": 4, "t2": 0})
+
+        backend._client.api.reset_mock()
+        self.assertEqual(backend.thread_reply_counts([]), {})
+        backend._client.api.assert_not_called()
+        backend._client.api.return_value = None
+        self.assertEqual(backend.thread_reply_counts(["t1"]), {})
 
 
 @unittest.skipUnless(UPSTREAM and DEPS, "needs LARKX_UPSTREAM and LARKX_DEPS")
@@ -950,6 +1698,138 @@ class RealTest(unittest.TestCase):
         mock_client.send_msg.assert_not_called()
         mock_client._gateway_post.assert_not_called()
 
+    def test_at_all_builds_one_special_at_and_only_numeric_notifications(self):
+        from larkx.proto import lark_all_pb2 as L
+        from larkx_persona.real import RealBackend
+        response = self.P.Packet(payload=self.P.PutMessageResponse(message=self.P.entities.Message(id="9101")).SerializeToString())
+        for text, expected_inner in (
+            ("周五维护", "@所有人 周五维护"),
+            ("@All 周五维护", "@所有人 周五维护"),
+            ("@所有人 请确认，@All 不要重复", "@所有人 请确认，@All 不要重复"),
+        ):
+            with self.subTest(text=text):
+                backend = RealBackend(ROOT, self.home.name, "feishu")
+                backend._client = self.larkx.LarkClient.__new__(self.larkx.LarkClient)
+                backend._client.is_thread_chat = lambda chat: False
+                sent = []
+                backend._client._gateway_post = lambda packet: sent.append(packet) or response.SerializeToString()
+                mentions = [{"id": "7001", "name": "Example"}]
+                body = text + " @Example"
+                self.assertEqual(backend.send("6001", body, None, mentions=mentions, at_all=True), "9101")
+                req = L.messages.PutMessageRequest.FromString(sent[0].payload)
+                self.assertEqual(list(req.atUserIdList), [7001])
+                self.assertEqual(req.content.richText.innerText, expected_inner + " @Example")
+                props = [L.entities.RichTextElement.AtProperty.FromString(
+                    req.content.richText.elements.dictionary[eid].property) for eid in req.content.richText.atIds]
+                self.assertEqual([(p.userId, p.content) for p in props],
+                                 [("all", "@所有人"), ("7001", "@Example")])
+                if text.startswith("@所有人 请确认"):
+                    self.assertEqual(len(req.content.richText.atIds), 2)
+                    self.assertIn("@All", req.content.richText.innerText)
+
+    def test_at_all_false_and_code_tokens_stay_text(self):
+        from larkx_persona.real import RealBackend
+        backend = RealBackend(ROOT, self.home.name, "feishu")
+        backend._client = self.larkx.LarkClient.__new__(self.larkx.LarkClient)
+        backend._client.is_thread_chat = lambda chat: False
+        backend._client.send_msg = unittest.mock.Mock(return_value="m1")
+        text = "@所有人 请确认"
+        backend.send("6001", text, None)
+        backend._client.send_msg.assert_called_once_with(text, "6001", root_id=None)
+
+        backend._client = self.larkx.LarkClient.__new__(self.larkx.LarkClient)
+        backend._client.is_thread_chat = lambda chat: False
+        sent = []
+        ok = self.P.Packet(payload=self.P.PutMessageResponse(message=self.P.entities.Message(id="9102")).SerializeToString())
+        backend._client._gateway_post = lambda packet: sent.append(packet) or ok.SerializeToString()
+        markdown = "```\n@All\n```\n正文"
+        backend.send("6001", markdown, None, at_all=True)
+        req = self.full_lark.messages.PutMessageRequest.FromString(sent[0].payload)
+        props = [self.full_lark.entities.RichTextElement.AtProperty.FromString(
+            req.content.richText.elements.dictionary[eid].property) for eid in req.content.richText.atIds]
+        self.assertEqual([(p.userId, p.content) for p in props], [("all", "@所有人")])
+        self.assertTrue(req.content.richText.innerText.startswith("@所有人\n"))
+        self.assertIn("@All", req.content.richText.innerText)
+
+    def test_edit_at_all_builds_the_same_at_without_a_top_level_notification_list(self):
+        from larkx_persona.real import RealBackend
+        backend = RealBackend(ROOT, self.home.name, "feishu")
+        backend._client = mock.Mock()
+        ok_pkt = self.P.Packet(status=0, payload=b"").SerializeToString()
+        captured = []
+        backend._client._gateway_post = lambda packet: captured.append(packet) or ok_pkt
+        self.assertTrue(backend.edit_message("6001", "70001", "公告", at_all=True))
+        req = self.full_lark.messages.EditMessageRequest.FromString(captured[0].payload)
+        self.assertEqual(req.type, 4)
+        props = [self.full_lark.entities.RichTextElement.AtProperty.FromString(
+            req.content.richText.elements.dictionary[eid].property) for eid in req.content.richText.atIds]
+        self.assertEqual([(p.userId, p.content) for p in props], [("all", "@所有人")])
+        self.assertEqual(req.content.richText.innerText, "@所有人 公告")
+
+    def test_plain_fallback_never_ats_all_inside_code_or_links(self):
+        from larkx_persona.real import RealBackend
+        cases = (
+            "`@所有人` code\n\n@All real",
+            "[@所有人](https://example.com/docs) @All real",
+        )
+        for text in cases:
+            with self.subTest(text=text):
+                backend = RealBackend(ROOT, self.home.name, "feishu")
+                backend._client = self.larkx.LarkClient.__new__(self.larkx.LarkClient)
+                backend._client.is_thread_chat = lambda chat: False
+                sent = []
+                rejected = self.P.Packet(status=1).SerializeToString()
+                ok = self.P.Packet(payload=self.P.PutMessageResponse(
+                    message=self.P.entities.Message(id="9103")).SerializeToString()).SerializeToString()
+                responses = iter([rejected, rejected, ok])
+                backend._client._gateway_post = lambda packet: sent.append(packet) or next(responses)
+                self.assertEqual(backend.send("6001", text, None, at_all=True), "9103")
+                self.assertEqual(len(sent), 3)
+                req = self.full_lark.messages.PutMessageRequest.FromString(sent[2].payload)
+                self.assertEqual(req.type, 4)
+                rich = req.content.richText
+                props = [self.full_lark.entities.RichTextElement.AtProperty.FromString(
+                    rich.elements.dictionary[eid].property) for eid in rich.atIds]
+                self.assertEqual([(p.userId, p.content) for p in props], [("all", "@所有人")])
+                plain_text = "".join(
+                    self.full_lark.entities.RichTextElement.TextProperty.FromString(
+                        rich.elements.dictionary[eid].property).content
+                    for eid in rich.elementIds if rich.elements.dictionary[eid].tag == 1
+                )
+                protected = text.split("@All real", 1)[0]
+                self.assertIn(protected, plain_text)
+
+    def test_plain_fallback_adds_external_at_when_only_code_or_link_contains_all(self):
+        from larkx_persona.real import RealBackend
+        cases = (
+            "`@所有人` code only",
+            "[@所有人](https://example.com/docs) link only",
+        )
+        for text in cases:
+            with self.subTest(text=text):
+                backend = RealBackend(ROOT, self.home.name, "feishu")
+                backend._client = self.larkx.LarkClient.__new__(self.larkx.LarkClient)
+                backend._client.is_thread_chat = lambda chat: False
+                sent = []
+                rejected = self.P.Packet(status=1).SerializeToString()
+                ok = self.P.Packet(payload=self.P.PutMessageResponse(
+                    message=self.P.entities.Message(id="9104")).SerializeToString()).SerializeToString()
+                responses = iter([rejected, rejected, ok])
+                backend._client._gateway_post = lambda packet: sent.append(packet) or next(responses)
+                self.assertEqual(backend.send("6001", text, None, at_all=True), "9104")
+                req = self.full_lark.messages.PutMessageRequest.FromString(sent[2].payload)
+                rich = req.content.richText
+                props = [self.full_lark.entities.RichTextElement.AtProperty.FromString(
+                    rich.elements.dictionary[eid].property) for eid in rich.atIds]
+                self.assertEqual([(p.userId, p.content) for p in props], [("all", "@所有人")])
+                self.assertEqual(rich.innerText, "@所有人 " + text)
+                plain_text = "".join(
+                    self.full_lark.entities.RichTextElement.TextProperty.FromString(
+                        rich.elements.dictionary[eid].property).content
+                    for eid in rich.elementIds if rich.elements.dictionary[eid].tag == 1
+                )
+                self.assertIn(text, plain_text)
+
     def test_bold_link_packet_does_not_notify_label(self):
         from larkx.proto import ids
         from larkx_persona.real import _populate_rich_text
@@ -995,7 +1875,12 @@ class RealTest(unittest.TestCase):
         rte_desc = self.full_lark.entities.RichTextElement
         tags = rte_desc.Tag.DESCRIPTOR.values_by_name
         self.assertEqual(tags["MARKDOWN"].number, 49)
+        self.assertEqual(tags["CODE"].number, 30)
+        self.assertEqual(tags["QUOTE"].number, 29)
+        self.assertEqual(len(rte_desc.CodeProperty.DESCRIPTOR.fields), 0)
+        self.assertEqual(len(rte_desc.QuoteProperty.DESCRIPTOR.fields), 0)
         self.assertEqual(rte_desc.MarkdownProperty.DESCRIPTOR.fields_by_name["content"].number, 1)
+        self.assertEqual(rte_desc.MarkdownProperty.DESCRIPTOR.fields_by_name["atUserIds"].number, 3)
         self.assertEqual(self.full_lark.entities.RichText.DESCRIPTOR.fields_by_name["markdownIds"].number, 15)
 
         backend = RealBackend(ROOT, self.home.name, "feishu")
@@ -1054,9 +1939,17 @@ class RealTest(unittest.TestCase):
         self.assertEqual(len(rich.anchorIds), 1)
         p_el = rich.elements.dictionary[rich.elementIds[1]]
         child_tags = [rich.elements.dictionary[cid].tag for cid in p_el.childIds]
-        self.assertEqual(child_tags, [5, 1, 1, 1, 1, 1, 6, 1])
+        self.assertEqual(child_tags, [5, 1, 1, 1, 30, 1, 6, 1])
         self.assertEqual(dict(rich.elements.dictionary[p_el.childIds[2]].style), {"fontWeight": "bold"})
-        self.assertEqual(dict(rich.elements.dictionary[p_el.childIds[4]].style), {"backgroundColor": "#eff0f1", "color": "#1f2329"})
+        code_el = rich.elements.dictionary[p_el.childIds[4]]
+        self.assertEqual(code_el.tag, 30)
+        self.assertTrue(code_el.HasField("property"))
+        self.assertEqual(dict(code_el.style), {})
+        self.assertEqual(len(code_el.childIds), 1)
+        code_child = rich.elements.dictionary[code_el.childIds[0]]
+        self.assertEqual(code_child.tag, 1)
+        self.assertEqual(dict(code_child.style), {})
+        self.assertEqual(rte_desc.TextProperty.FromString(code_child.property).content, "cmd")
         fenced_prop = rte_desc.MarkdownProperty()
         fenced_prop.ParseFromString(rich.elements.dictionary[rich.elementIds[3]].property)
         self.assertIn('print("@Example")', fenced_prop.content)
@@ -1157,6 +2050,98 @@ class RealTest(unittest.TestCase):
                 for sp in m["mentions"]:
                     self.assertEqual(m["text"][sp["start"]:sp["end"]], "@Example")
         connector.store.claimed.assert_not_called()
+
+    def test_mention_inline_code_styled_link_and_quote_roundtrip_without_light_rgb(self):
+        from larkx_persona.connector import _post_echo_texts
+        from larkx_persona.real import RealBackend, _linked
+        rte_desc = self.full_lark.entities.RichTextElement
+        backend = RealBackend(ROOT, self.home.name, "feishu")
+        backend._client = self.larkx.LarkClient.__new__(self.larkx.LarkClient)
+        backend._client.is_thread_chat = lambda chat: False
+        sent = []
+        ok_resp = self.P.PutMessageResponse()
+        ok_resp.message.id = "m_code"
+        ok_pkt = self.P.Packet(status=0, payload=ok_resp.SerializeToString())
+        backend._client._gateway_post = lambda packet: sent.append(packet) or ok_pkt.SerializeToString()
+
+        def assert_no_hardcoded_light_code_rgb(rich):
+            for eid, el in rich.elements.dictionary.items():
+                self.assertTrue(el.HasField("property"), f"element {eid} (tag={el.tag}) missing property")
+                for val in el.style.values():
+                    self.assertNotIn(val.lower(), ("#eff0f1", "#1f2329"))
+
+        # Exact #49150 repro message: @mention + inline code on line 1, native MARKDOWN(49) below.
+        repro = "@Alice 已核对 `foo` 和 `bar`，结论如下：\n\n关键字段 `baz` 已确认无误。"
+        mentions = [{"id": "7001", "name": "Alice"}]
+        self.assertEqual(backend.send("6001", repro, None, mentions=mentions), "m_code")
+        req = self.full_lark.messages.PutMessageRequest.FromString(sent[0].payload)
+        rich = req.content.richText
+        assert_no_hardcoded_light_code_rgb(rich)
+        self.assertEqual([rich.elements.dictionary[eid].tag for eid in rich.elementIds], [3, 49])
+        p_el = rich.elements.dictionary[rich.elementIds[0]]
+        code_els = [rich.elements.dictionary[cid] for cid in p_el.childIds if rich.elements.dictionary[cid].tag == 30]
+        self.assertEqual(len(code_els), 2)
+        for el, expected in zip(code_els, ("foo", "bar")):
+            self.assertEqual(dict(el.style), {})
+            self.assertEqual(len(el.childIds), 1)
+            child = rich.elements.dictionary[el.childIds[0]]
+            self.assertEqual(child.tag, 1)
+            self.assertEqual(dict(child.style), {})
+            self.assertEqual(rte_desc.TextProperty.FromString(child.property).content, expected)
+        pc = self.full_lark.entities.PostContent(title=req.content.title, richText=rich)
+        m = self.normalized(self.frame([self.message("9101", 2, pc.SerializeToString())]))[0]
+        self.assertEqual(len(m["mentions"]), 1)
+        self.assertEqual(m["text"][m["mentions"][0]["start"]:m["mentions"][0]["end"]], "@Alice")
+        for token in ("`foo`", "`bar`", "`baz`"):
+            self.assertIn(token, m["markdown"])
+
+        # Code-styled link and quote mention line emit theme-safe A(6) and native QUOTE(29).
+        sent.clear()
+        combo = "> @Alice check [`code_link`](https://example.com/ref) and `snake_case`\n\nNext paragraph"
+        self.assertEqual(backend.send("6001", combo, None, mentions=mentions), "m_code")
+        req2 = self.full_lark.messages.PutMessageRequest.FromString(sent[0].payload)
+        rich2 = req2.content.richText
+        assert_no_hardcoded_light_code_rgb(rich2)
+        self.assertEqual([rich2.elements.dictionary[eid].tag for eid in rich2.elementIds], [29, 49])
+        quote_el = rich2.elements.dictionary[rich2.elementIds[0]]
+        quote_p = rich2.elements.dictionary[quote_el.childIds[0]]
+        self.assertEqual(quote_p.tag, 3)
+        self.assertEqual([rich2.elements.dictionary[cid].tag for cid in quote_p.childIds], [5, 1, 6, 1, 30])
+        self.assertEqual(dict(rich2.elements.dictionary[rich2.anchorIds[0]].style), {})
+        pc2 = self.full_lark.entities.PostContent(title=req2.content.title, richText=rich2)
+        m2 = self.normalized(self.frame([self.message("9102", 2, pc2.SerializeToString())]))[0]
+        self.assertIn("> \\@Alice check [code\\_link](https://example.com/ref) and `snake_case`", m2["markdown"])
+        self.assertNotIn("\n\n\n", m2["markdown"])
+
+        # Structured send_post spans with ["code"] and ["bold", "code"] use CODE(30) and match echo suppression.
+        sent.clear()
+        post = {
+            "title": "Report",
+            "content": [[
+                {"tag": "text", "text": "plain_code", "style": ["code"]},
+                {"tag": "text", "text": " "},
+                {"tag": "text", "text": "bold_code", "style": ["bold", "code"]},
+            ]],
+        }
+        self.assertEqual(backend.send_post("6001", post, "root"), "m_code")
+        req3 = self.full_lark.messages.PutMessageRequest.FromString(sent[0].payload)
+        rich3 = req3.content.richText
+        assert_no_hardcoded_light_code_rgb(rich3)
+        p3 = rich3.elements.dictionary[rich3.elementIds[0]]
+        self.assertEqual([rich3.elements.dictionary[cid].tag for cid in p3.childIds], [30, 1, 30])
+        bold_code_el = rich3.elements.dictionary[p3.childIds[2]]
+        self.assertEqual(dict(rich3.elements.dictionary[bold_code_el.childIds[0]].style), {"fontWeight": "bold"})
+        rich3_dict = {
+            "elementIds": list(rich3.elementIds),
+            "elements": {
+                "dictionary": {
+                    eid: {"tag": el.tag, "property": el.property, "childIds": list(el.childIds)}
+                    for eid, el in rich3.elements.dictionary.items()
+                }
+            },
+        }
+        decoded, _ = _linked(rich3_dict, always=True)
+        self.assertIn(decoded.rstrip(), _post_echo_texts(post))
 
     def test_plain_override_preserves_literal_markdown(self):
         from larkx_persona.real import RealBackend
@@ -1812,6 +2797,8 @@ class RealTest(unittest.TestCase):
             ("messages.DeleteMessageRequest", {"id": "99999"}),
             ("messages.PullMessageReadStateRequest", {"pairs": [{"chatId": "100", "messageId": "99999"}], "needUsers": True}),
             ("thread.PullThreadsByIDsRequest", {"threadIds": ["888"], "lastMessageCount": 10}),
+            ("thread.PullThreadsByIDsRequest", {"threadIds": ["888", "889"], "lastMessageCount": 0}),
+            ("docs.PullDocByURLsRequest", {"urls": ["https://example.feishu.cn/docx/doxcnExample1"]}),
             ("thread.PullThreadMessagesByPositionsRequest",
              {"threadId": "888", "channelId": "100", "channelType": 1, "positions": [1, 2], "onlyVisibleMessages": True}),
         ]

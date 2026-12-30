@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/ai"
+	"github.com/nwverse/persona/server/internal/assistant/feedwindow"
 	"github.com/nwverse/persona/server/internal/assistant/kbsent"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/meetingbook"
@@ -64,7 +65,7 @@ func (h knowledgeHost) SavedZone(ctx context.Context) (*time.Location, bool) {
 	if !ok {
 		return nil, false
 	}
-	return zoneOf(v.Timezone), true
+	return v.Zone.Location(), true
 }
 func (h knowledgeHost) SavedOwnerAliases(ctx context.Context) ([]string, bool) {
 	v, ok := h.s.savedSettings(ctx)
@@ -88,7 +89,7 @@ func (h knowledgeHost) AttendResume(*kb.Engine) {}
 // DaySent is the knowledge base day p names, with the lines the user sent from Persona marked (kbsent): the core's,
 // with or without the knowledge history import's module.
 func (h knowledgeHost) DaySent(ctx context.Context, e *kb.Engine, p assistantwire.KBDayParams) (assistantwire.KBDayResult, error) {
-	return kbsent.Day(ctx, h.s.store(), dayStart, e, p)
+	return kbsent.Day(ctx, h.s.store(), feedwindow.DayStart, e, p)
 }
 func (h knowledgeHost) EveningClock() (int, int) {
 	ctx, cancel := context.WithTimeout(h.s.runCtx(), 5*time.Second)

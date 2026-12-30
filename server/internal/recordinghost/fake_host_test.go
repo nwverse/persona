@@ -2,7 +2,6 @@ package recordinghost
 
 import (
 	"context"
-	"encoding/json"
 	"net"
 	"net/http"
 	"os"
@@ -26,18 +25,18 @@ type fakeProgram struct {
 	generation uint64 // 0 while it does not run
 	resumed    bool   // this run was told to write
 	refuses    bool   // it does not resume
-	unsettled  bool   // it does not finish draining
-	active     int    // recordings in progress
+	detail     string // what its drain receipt says
 	ended      context.Context
 	end        context.CancelFunc
 	watched    []chan struct{} // closed once a watcher of the run has finished
+	afterRead  func()          // what happens once, right after somebody read the generation
 }
 
 func (p *fakeProgram) up() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.last++
-	p.generation, p.resumed, p.active = p.last, false, 0
+	p.generation, p.resumed = p.last, false
 	p.ended, p.end = context.WithCancel(context.Background())
 }
 
@@ -63,8 +62,13 @@ func (p *fakeProgram) writes() bool {
 
 func (p *fakeProgram) Generation() uint64 {
 	p.mu.Lock()
-	defer p.mu.Unlock()
-	return p.generation
+	generation, then := p.generation, p.afterRead
+	p.afterRead = nil
+	p.mu.Unlock()
+	if then != nil {
+		then()
+	}
+	return generation
 }
 
 func (p *fakeProgram) Spec() host.Spec { return host.Spec{Socket: p.socket} }
@@ -92,17 +96,15 @@ func (p *fakeProgram) Drain(_ context.Context, params extension.DrainParams) (ex
 		p.resumed = !p.refuses
 		return extension.DrainResult{Resumed: p.resumed}, true, nil
 	}
-	detail, err := json.Marshal(drainDetail{ActiveCaptures: p.active})
-	settled := p.active == 0 && !p.unsettled
-	return extension.DrainResult{Drained: settled, SafeToCutover: settled, Detail: string(detail)}, true, err
+	return extension.DrainResult{Detail: p.detail}, true, nil
 }
 
 // fakeHost is the extension host with only the recording extension in it.
 type fakeHost struct {
-	program    *fakeProgram
-	spec       host.Spec                          // what the program was started with; its supervisor starts it again with the same
-	stopped    func(id string, generation uint64) // what the host does as it stops a run
-	beforeStop func()                             // what happens between a drain receipt and the stop
+	program *fakeProgram
+	spec    host.Spec // what the program was started with; its supervisor starts it again with the same
+
+	beforePackage func() // what happens once, as somebody asks for the package
 
 	mu       sync.Mutex
 	pkg      *extension.Extension
@@ -121,6 +123,10 @@ func (h *fakeHost) Program() host.Program {
 }
 
 func (h *fakeHost) Package() *extension.Extension {
+	if then := h.beforePackage; then != nil {
+		h.beforePackage = nil
+		then()
+	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.pkg == nil {
@@ -134,24 +140,6 @@ func (h *fakeHost) StorageKey() string       { return moduleID }
 func (h *fakeHost) ScopeGranted(string) bool { return false }
 func (h *fakeHost) SignedOfficial() bool     { return h.signed }
 func (h *fakeHost) SuppliesModule() bool     { return h.supplies }
-
-func (h *fakeHost) StopInstance(id string, generation uint64) bool {
-	if generation == 0 {
-		return false
-	}
-	if then := h.beforeStop; then != nil {
-		h.beforeStop = nil
-		then()
-	}
-	if h.program.Generation() != generation {
-		return false
-	}
-	h.program.down()
-	if h.stopped != nil {
-		h.stopped(id, generation)
-	}
-	return true
-}
 
 func (h *fakeHost) InstanceChanged() {
 	h.mu.Lock()
@@ -169,7 +157,7 @@ func runningHost() *fakeHost {
 // openWriter opens recording for the host's current run, without an activation, and returns its token.
 func openWriter(svc *Service, program *fakeProgram) (token string) {
 	svc.storeCredential(moduleID, "run", "run-token")
-	svc.deps.Writer.BindCandidateRun("run", program.Generation())
+	svc.deps.Writer.BindCandidateRun("run", program.Generation(), nil, func() bool { return true })
 	svc.deps.Writer.SetCandidateReady("run", program.Generation(), true)
 	return "run-token"
 }
