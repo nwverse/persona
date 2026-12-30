@@ -1,5 +1,4 @@
-import { flushSync } from "react-dom";
-import { createRoot, type Root } from "react-dom/client";
+import { renderToStaticMarkup } from "react-dom/server";
 import { t } from "../i18n";
 import { appSocketReady, getState, isOpen } from "../lib/store";
 import {
@@ -43,12 +42,9 @@ export function mountFirstScreenStallBanner(
 ): () => void {
   const host = document.createElement("div");
   document.querySelector("main")?.prepend(host);
-  const root: Root = createRoot(host);
-  flushSync(() => root.render(<StallBanner phase={phase} onRetry={onRetry} />));
-  return () => {
-    root.unmount();
-    host.remove();
-  };
+  host.innerHTML = renderToStaticMarkup(<StallBanner phase={phase} onRetry={onRetry} />);
+  host.querySelector("button")?.addEventListener("click", onRetry);
+  return () => host.remove();
 }
 
 function setStall(phase: FirstScreenPhase | null): void {
