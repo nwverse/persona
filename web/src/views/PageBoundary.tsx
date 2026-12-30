@@ -10,6 +10,10 @@ import type { FirstScreenPhase } from "../lib/first-screen-watchdog-engine";
 
 export { isChunkError, reloadForStaleChunk, reloadIfStaleBuild, reloadPage, reloadsFor };
 
+class FirstScreenStallRecovery {
+  constructor(readonly phase: FirstScreenPhase) {}
+}
+
 export class PageBoundary extends Component<{
   children: ReactNode;
   page: string;
@@ -20,6 +24,16 @@ export class PageBoundary extends Component<{
 
   static getDerivedStateFromError(error: unknown) {
     return { error };
+  }
+
+  static getDerivedStateFromProps(props: { stalledPhase?: FirstScreenPhase | null }, state: { error: unknown }) {
+    if (state.error instanceof FirstScreenStallRecovery) {
+      if (!props.stalledPhase) return { error: null };
+      if (state.error.phase !== props.stalledPhase) return { error: new FirstScreenStallRecovery(props.stalledPhase) };
+      return null;
+    }
+    if (!state.error && props.stalledPhase) return { error: new FirstScreenStallRecovery(props.stalledPhase) };
+    return null;
   }
 
   componentDidCatch(error: unknown, info: ErrorInfo) {
@@ -36,16 +50,17 @@ export class PageBoundary extends Component<{
   }
 
   render() {
-    const error = this.state.error;
-    const stalled = this.props.stalledPhase && !error;
+    const recovery = this.state.error;
+    const stalled = recovery instanceof FirstScreenStallRecovery;
+    const error = stalled ? null : recovery;
     const chunk = isChunkError(error);
     return (
       <div className="flex h-full min-h-0 flex-col">
-        {(this.state.error || this.props.stalledPhase) && (
+        {!!this.state.error && (
           <div
             role={error ? "alert" : "status"}
             data-first-screen-stall={stalled ? "" : undefined}
-            data-phase={stalled ? this.props.stalledPhase : undefined}
+            data-phase={stalled ? recovery.phase : undefined}
             className={error
               ? "flex min-h-0 flex-1 flex-col items-center justify-center gap-3 px-6 text-center"
               : "flex shrink-0 items-center justify-between gap-3 border-b border-line bg-inset px-3 py-2 text-xs text-ink-2"}
