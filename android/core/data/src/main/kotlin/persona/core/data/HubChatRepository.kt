@@ -1162,9 +1162,9 @@ class HubChatRepository(
         require(fromSeq >= 0 && toSeq >= fromSeq)
         val entry = existing(session) ?: return emptyList()
         entry.ready.await()
+        if (entry.continuity.asynchronous) return expandFoldAsync(entry, fromSeq, toSeq)
         val beforeClearTarget = entry.lock.withLock { beforeClearFoldTargetLocked(entry, fromSeq, toSeq) }
         if (beforeClearTarget != null) return expandBeforeClearFold(entry, beforeClearTarget, fromSeq, toSeq)
-        if (entry.continuity.asynchronous) return expandFoldAsync(entry, fromSeq, toSeq)
         return entry.requests.withLock {
             val fold = entry.lock.withLock { entry.reducer.items.firstOrNull {
                 it.kind == "fold" && it.seq == fromSeq && it.fold?.throughSeq == toSeq
@@ -1194,9 +1194,15 @@ class HubChatRepository(
     }
 
     private suspend fun expandFoldAsync(entry: Entry, fromSeq: Int, toSeq: Int): List<Item> {
-        val fold = entry.lock.withLock { entry.reducer.items.firstOrNull {
-            it.kind == "fold" && it.seq == fromSeq && it.fold?.throughSeq == toSeq
-        } } ?: return emptyList()
+        val (beforeClearTarget, fold) = entry.lock.withLock {
+            val target = beforeClearFoldTargetLocked(entry, fromSeq, toSeq)
+            if (target != null) target to null
+            else null to entry.reducer.items.firstOrNull {
+                it.kind == "fold" && it.seq == fromSeq && it.fold?.throughSeq == toSeq
+            }
+        }
+        if (beforeClearTarget != null) return expandBeforeClearFold(entry, beforeClearTarget, fromSeq, toSeq)
+        if (fold == null) return emptyList()
         if (!synchronized(entry.activeFolds) { entry.activeFolds.add(fold.id) }) return emptyList()
         // Downloaded items by id, latest page wins: a changed fold's refetch replaces its discarded first page.
         val work = LinkedHashMap<String, Item>()
