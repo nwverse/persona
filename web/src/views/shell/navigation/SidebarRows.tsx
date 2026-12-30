@@ -10,7 +10,7 @@ import { composing } from "../../../lib/send-history";
 import { stateCount, stateName } from "../../../lib/state-labels";
 import { useAgentRowStyle } from "../../../lib/agents-display";
 import { useAgentNaming } from "../../../lib/agent-naming";
-import { activityOf, backgroundWaiting, baseName, externalLink, sessionCanRename, sessionDisplayTab, sessionHasRenameTitle, sessionTitle, sessionTitleDetail, stateOf, tabLabel, viewOf } from "../../../lib/format";
+import { activityOf, baseName, externalLink, sessionCanRename, sessionDisplayTab, sessionHasRenameTitle, sessionTitle, sessionTitleDetail, stateOf, tabLabel, viewOf } from "../../../lib/format";
 import { useHerdrTabName } from "../../../lib/agents-display";
 import { useSidebarConversationTreeEnabled } from "../../../lib/sidebar-conversation-tree";
 import { firstAndCurrent } from "../../../lib/persona-nav";
@@ -89,7 +89,7 @@ import { deliverySummary } from "../../../lib/undelivered";
 import { spaceLabel } from "../../../lib/space-name";
 import { useAgentSelection } from "../../../lib/agent-selection-context";
 import { directionHint, type LeaderCounts } from "../../../lib/direction-names";
-import type { ConversationSubtaskStatus } from "../../../lib/conversation-subtask-status";
+import { isPureBackgroundWait, type ConversationSubtaskStatus } from "../../../lib/conversation-subtask-status";
 import { conversationMachineProps, renderConversationRowDecorations, renderConversationTodoTag, useConversationRowDisplay } from "./ConversationRowDecorations";
 import {
   NAV_CONVERSATION_ROW_DIRECTION_BADGE,
@@ -121,7 +121,8 @@ export const PersonaRow = memo(function PersonaRow({ active, go, main, chord, wa
   const ownMark = st === "working" || st === "needs_you" || st === "unread" ? st : undefined;
   const directPending = waiting ?? main?.pending_interactions ?? 0;
   const pending = badge ?? background?.needs_you ?? directPending;
-  const busy = st === "working" || background?.running === true;
+  const waits = main && !background?.running && isPureBackgroundWait(main);
+  const busy = background?.running || st === "working" && !waits;
   const treeEnabled = background !== undefined;
   const hint = directionHint(background, t);
   const seenMark = useStore((store) => main?.unseen_result ? store.seen[runtimeIdentity(main)] : undefined);
@@ -130,7 +131,7 @@ export const PersonaRow = memo(function PersonaRow({ active, go, main, chord, wa
   );
   const rowDisplay = useConversationRowDisplay();
   const result = directPending > 0 && main?.unseen_result && heldSeen(main, seenMark, Date.now()).unseen_result;
-  const description = [t("sidebar.persona_main"), treeEnabled && busy && stateName("working"), result && t("sidebar.unseen_result")].filter(Boolean).join(" · ");
+  const description = [t("sidebar.persona_main"), busy && treeEnabled ? stateName("working") : waits && stateName("bg_waiting"), result && t("sidebar.unseen_result")].filter(Boolean).join(" · ");
   const onMenu = main && menuOf ? (anchor: HTMLElement, at?: MenuAt) => menuOf(main, anchor, at) : undefined;
   // words left unsent in the main conversation's box, once you are not in it (#5568): its hover card says them
   const draft = draftLine(useLeftDraft(main ? `${main.machine_id}/${main.session_id}` : null));
@@ -180,7 +181,7 @@ export const PersonaRow = memo(function PersonaRow({ active, go, main, chord, wa
   if (row) {
     const classicTrailing = pending > 0
       ? <span aria-hidden className="flex h-4 min-w-4 shrink-0 items-center justify-center rounded-full bg-status-needs/12 px-1 text-label font-semibold text-status-needs-ink tabular-nums">{pending}</span>
-      : ownMark && <span aria-hidden className="flex shrink-0"><StatusMark state={ownMark} /></span>;
+      : ownMark && <span aria-hidden className="flex shrink-0"><StatusMark state={ownMark} waiting={waits} /></span>;
     const treeTrailing = hint
       ? <span className={cx("min-w-0 shrink-[20] truncate text-submeta tabular-nums", pending > 0 ? "font-medium text-status-needs-ink" : "text-ink-3")}>{hint}</span>
       : rowDisplay.timestamp && main?.updated_at && <When at={main.updated_at} placementId={NAV_CONVERSATION_ROW_TIMESTAMP} className="shrink-0 whitespace-nowrap text-submeta text-ink-3" />;
@@ -220,7 +221,7 @@ export const PersonaRow = memo(function PersonaRow({ active, go, main, chord, wa
             {execMachine}
           </span>
         )}
-        {treeEnabled ? treeTrailing : classicTrailing}
+        {treeEnabled ? <>{waits && pending === 0 && classicTrailing}{treeTrailing}</> : classicTrailing}
         {rowDisplay.secondaryHints && unarchivedCount !== undefined && unarchivedCount >= 0 && (
           <span data-ui-placement={NAV_CONVERSATION_ROW_SECONDARY_HINTS} className="shrink-0 text-submeta tabular-nums text-ink-3" title={t("sidebar.unarchived_chat_count", { count: unarchivedCount })}>{unarchivedCount}</span>
         )}
@@ -257,7 +258,7 @@ export const PersonaRow = memo(function PersonaRow({ active, go, main, chord, wa
         <span data-main-compact-badge aria-hidden className={cx("absolute -top-1 flex h-4 min-w-4 items-center justify-center rounded-full bg-surface px-1 text-[10.5px] font-semibold text-status-needs-ink tabular-nums shadow-hairline", both ? "end-0" : "-end-1")}>{pending}</span>
       )}
       {compactMark && (
-        <span data-main-compact-status className={cx("absolute flex", both ? "bottom-0.5 end-0.5" : "-top-0.5 -end-0.5")}><StatusMark state={compactMark} label={false} /></span>
+        <span data-main-compact-status className={cx("absolute flex", both ? "bottom-0.5 end-0.5" : "-top-0.5 -end-0.5")}><StatusMark state={compactMark} waiting={waits} label={false} /></span>
       )}
     </a>
   );
@@ -682,6 +683,7 @@ export const SessionRow = memo(function SessionRow({ s: row, spawned, k, reg, ho
   const naming = useAgentNaming(row.machine_id, row.session_id);
   const displayTitle = naming ? t("chat-chatview.auto_renaming") : label ?? title;
   const st = activityOf(s);
+  const backgroundWait = isPureBackgroundWait(s);
   // The mark draws the activity, which tells Unread, Just finished and Awaiting reply apart within `done`; an `error`
   // phase (a refused start, a usage limit, an interrupted session) has no activity of its own, so it draws the phase.
   const phase = stateOf(s);
@@ -701,7 +703,8 @@ export const SessionRow = memo(function SessionRow({ s: row, spawned, k, reg, ho
   // active phase: needs_you (blue alert ring-dot) > running (spinning orange arc) > starting (hollow orange ring).
   // The conversation's own working, needs_you, unread, or actionable error state always takes precedence.
   const subtaskPhase = !showState ? subtask?.phase : undefined;
-  const ownPriority = st === "working" || st === "needs_you" || unread || actionableError;
+  const ownWorking = st === "working" && !backgroundWait;
+  const ownPriority = ownWorking || st === "needs_you" || unread || actionableError;
   const subtaskNeeds = !showState && !ownPriority && subtaskPhase === "needs_you";
   const subtaskRunning = !showState && !ownPriority && (subtaskPhase === "running" || (!subtaskPhase && workingMark));
   const subtaskStarting = !showState && !ownPriority && subtaskPhase === "starting";
@@ -812,7 +815,7 @@ export const SessionRow = memo(function SessionRow({ s: row, spawned, k, reg, ho
       starting={subtaskStarting}
       awaiting={leadActive ? false : awaiting}
       finished={leadActive ? false : finished}
-      waiting={leadActive ? false : backgroundWaiting(s)}
+      waiting={!leadActive && backgroundWait}
     />
   );
   // an Agent's own row (not a Persona chat's): the one-line list of the phone's Compact List
@@ -825,11 +828,11 @@ export const SessionRow = memo(function SessionRow({ s: row, spawned, k, reg, ho
   // unread dot at the end as an Agent row's state
   const chatRow = !showState && icon === "chat";
   const combinedRoleAvatar = Boolean(rpgIcons && role && (!thin || alignDirectionEnd));
-  const roleOrbit = st === "working" || subtaskRunning || subtaskStarting;
+  const roleOrbit = ownWorking || subtaskRunning || subtaskStarting;
   const roleStatusBadge = result
     ? { result: true }
-    : (unseen || st === "needs_you" || subtaskNeeds || actionableError || (thin && (st === "unread" || awaiting || finished || phase === "error")))
-      ? { state: subtaskNeeds ? "needs_you" as const : phase === "error" ? "error" as const : st, awaiting, finished, waiting: backgroundWaiting(s) }
+    : (unseen || st === "needs_you" || subtaskNeeds || actionableError || backgroundWait && !leadActive || (thin && (st === "unread" || awaiting || finished || phase === "error")))
+      ? { state: subtaskNeeds ? "needs_you" as const : phase === "error" ? "error" as const : st, awaiting, finished, waiting: backgroundWait }
       : undefined;
   const showTail = Boolean((!isConvRow || rowDisplay.secondaryHints) && !showSubtaskBadge && tail);
   const hasUrgentTail = Boolean((showTail && (keepTrailing || isConvRow)) || showSubtaskBadge);

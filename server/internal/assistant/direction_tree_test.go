@@ -218,7 +218,7 @@ func TestDirectionTreeRunningIsAnAgentAtWork(t *testing.T) {
 	e.f.setSessions("mac",
 		proto.Session{MachineID: "mac", SessionID: "s-ask", State: proto.StateNeedsYou},
 		proto.Session{MachineID: "mac", SessionID: "s-run", State: proto.StateWorking},
-		proto.Session{MachineID: "mac", SessionID: "s-idle", State: proto.StateIdle},
+		proto.Session{MachineID: "mac", SessionID: "s-wait", State: proto.StateWorking, BackgroundWorking: true, BackgroundWaiting: true},
 		proto.Session{MachineID: "mac", SessionID: "s-p", State: proto.StateIdle,
 			Subagents: []proto.Subagent{{ID: "a1", SessionID: "s-p@a1", Description: "Search", Running: true}}})
 	on := func(lead string, sids ...string) func(*Todo) {
@@ -230,12 +230,12 @@ func TestDirectionTreeRunningIsAnAgentAtWork(t *testing.T) {
 			}
 		}
 	}
-	e.task("Stopped", on("conv_lead_a", "s-idle"))
+	e.task("Scheduled wait", on("conv_lead_a", "s-wait"))
 	e.task("Asks while another works", on("conv_lead_b", "s-ask", "s-run"))
 	tr := e.tree()
 	a, b, sec := tr.Directions[0], tr.Directions[1], tr.Directions[2]
-	if a.Counts.Working != 1 || a.Running {
-		t.Fatalf("A, a working task with nothing at work: counts %+v, running %v", a.Counts, a.Running)
+	if a.Counts.Working != 1 || a.Running || !a.Tasks[0].Agents[0].BackgroundWaiting {
+		t.Fatalf("A, an open task with a scheduled wait: %+v", a)
 	}
 	if b.Counts.Working != 0 || b.Counts.NeedsYou != 1 || !b.Running {
 		t.Fatalf("B, a task that needs the user with an Agent at work: counts %+v, running %v", b.Counts, b.Running)

@@ -5,6 +5,7 @@
 import { lazy, memo, Suspense, useMemo } from "react";
 import { archivedNow, useArchivedRev } from "../lib/agent-archive-state";
 import { sessionKey, sessionRowKey } from "../lib/child-sessions";
+import { isPureBackgroundWait } from "../lib/conversation-subtask-status";
 import { t } from "../i18n";
 import {
   filedSessionRoute,
@@ -94,11 +95,12 @@ const SidebarDirectionFiled = memo(function SidebarDirectionFiled({
         const route = filedSessionRoute(s, live, conversations);
         const title = filedSessionTitle(s, live, t("direction-sessions.agent_fallback"));
         const standing = filedSessionStanding(s, live?.state);
-        const word = standing.kind === "state" ? stateName(standing.state) : "";
+        const waiting = standing.dot === "working" && (live ? isPureBackgroundWait(live) : s.background_waiting);
+        const word = standing.kind === "state" ? stateName(waiting ? "waiting" : standing.state) : "";
         const tone = standing.kind === "state"
           ? standing.state === "needs_you"
             ? "text-status-needs-ink"
-            : standing.state === "working"
+            : standing.state === "working" && !waiting
               ? "text-orange"
               : "text-ink-3"
           : "text-ink-3";
@@ -110,7 +112,7 @@ const SidebarDirectionFiled = memo(function SidebarDirectionFiled({
             onClick={go(route)}
             onMouseEnter={() => hover(rowK)}
             data-direction-filed={key}
-            aria-label={word ? `${title}, ${word}` : title}
+            aria-label={word ? `${title}, ${waiting ? stateName("bg_waiting") : word}` : title}
             className={cx(
               "relative z-10 flex items-center rounded-control sidebar-direction-end transition-colors hover:bg-hover focus-visible:text-ink focus-visible:outline-2 focus-visible:outline-accent [@media(pointer:coarse)]:min-h-11",
               todoTree
@@ -124,12 +126,12 @@ const SidebarDirectionFiled = memo(function SidebarDirectionFiled({
                   <rpgIcons.RpgRoleIcon role={rpgIcons.sessionRpgRole(live)} size={todoTree ? 20 : 16} />
                   {standing.dot !== "idle" && (
                     <span data-conversation-agent-status={standing.dot} className="absolute -bottom-0.5 -right-0.5 flex rounded-full bg-canvas p-px">
-                      <StatusMark state={standing.dot} size="sm" label={false} />
+                      <StatusMark state={standing.dot} size="sm" waiting={waiting} label={false} />
                     </span>
                   )}
                 </>
               ) : (
-                <StatusMark state={standing.dot} size="sm" label={false} />
+                <StatusMark state={standing.dot} size="sm" waiting={waiting} label={false} />
               )}
             </span>
             <span className="min-w-0 flex-1 truncate">{title}</span>

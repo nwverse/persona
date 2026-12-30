@@ -423,9 +423,9 @@ func (l *directionLook) sessionRows(ctx context.Context, placed []directionCandi
 		}
 		at := c.at.UTC()
 		row := directionSession{MachineID: c.machine, SessionID: c.session, Title: c.title, Source: c.source, At: &at, State: state}
+		row.BackgroundWaiting = found && state == proto.StateWorking && live.BackgroundWaiting
 		if l.includeAgent {
-			row.Agent = live.Agent
-			row.Assistant = c.source == directionSourceLeader && live.Assistant
+			row.Agent, row.Assistant = live.Agent, c.source == directionSourceLeader && live.Assistant
 		}
 		if found && (row.Title == "" || c.source == directionSourceLeader) {
 			row.Title = live.Title

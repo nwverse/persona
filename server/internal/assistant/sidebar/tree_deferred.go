@@ -63,25 +63,27 @@ type treeTask struct {
 // treeAgent is one Agent of a task, or one under another Agent: State is the session's state as the apps get it on
 // its row ("" when the session was not found).
 type treeAgent struct {
-	MachineID string      `json:"machine_id"`
-	SessionID string      `json:"session_id"`
-	Title     string      `json:"title"`
-	Agent     string      `json:"agent"`
-	State     string      `json:"state"`
-	Children  []treeAgent `json:"children,omitempty"`
+	MachineID         string      `json:"machine_id"`
+	SessionID         string      `json:"session_id"`
+	Title             string      `json:"title"`
+	Agent             string      `json:"agent"`
+	State             string      `json:"state"`
+	BackgroundWaiting bool        `json:"background_waiting,omitempty"`
+	Children          []treeAgent `json:"children,omitempty"`
 }
 
 // directionSession is one owner-filed or leader-opened session. State is its own state when its computer is connected
 // and lists it, else one of the standings.
 type directionSession struct {
-	MachineID string     `json:"machine_id"`
-	SessionID string     `json:"session_id"`
-	Title     string     `json:"title"`
-	Agent     string     `json:"agent,omitempty"`
-	Assistant bool       `json:"assistant,omitempty"`
-	Source    string     `json:"source"`
-	At        *time.Time `json:"at"`
-	State     string     `json:"state"`
+	MachineID         string     `json:"machine_id"`
+	SessionID         string     `json:"session_id"`
+	Title             string     `json:"title"`
+	Agent             string     `json:"agent,omitempty"`
+	Assistant         bool       `json:"assistant,omitempty"`
+	Source            string     `json:"source"`
+	At                *time.Time `json:"at"`
+	State             string     `json:"state"`
+	BackgroundWaiting bool       `json:"background_waiting,omitempty"`
 }
 
 // LegacyProjection maps the tree to the pinned-directions + secretary shape from the same build.
@@ -113,7 +115,7 @@ func (tree directionTree) LegacyProjection() directionTree {
 				d.Sessions[j].Assistant = false
 			}
 		}
-		d.Running = slices.ContainsFunc(d.Tasks, func(t treeTask) bool { return TreeRunning(t.Agents) })
+		d.Running = slices.ContainsFunc(d.Tasks, func(t treeTask) bool { return TreeExecuting(t.Agents) })
 	}
 	return out
 }
@@ -152,15 +154,22 @@ func SortDeferred(tasks []deferredTask) []deferredTask {
 	return unique
 }
 
-// SetSessions sets a direction's sessions and marks it running when a session is working.
+// SetSessions sets a direction's sessions and marks it running when a session is executing.
 func (d *treeDirection) SetSessions(sessions []directionSession) {
 	d.Sessions = sessions
-	d.Running = d.Running || slices.ContainsFunc(sessions, func(s directionSession) bool { return s.State == proto.StateWorking })
+	d.Running = d.Running || slices.ContainsFunc(sessions, func(s directionSession) bool { return s.State == proto.StateWorking && !s.BackgroundWaiting })
 }
 
 // TreeRunning reports whether one of these Agents, or one under them, is at work (its session working as its row shows it).
 func TreeRunning(agents []treeAgent) bool {
 	return AnyTreeNode(agents, func(a treeAgent) []treeAgent { return a.Children }, func(a treeAgent) bool { return a.State == proto.StateWorking })
+}
+
+// TreeExecuting reports whether any Agent is actively working in the sidebar.
+// Waiting Agents still belong to their open tasks.
+func TreeExecuting(agents []treeAgent) bool {
+	return AnyTreeNode(agents, func(a treeAgent) []treeAgent { return a.Children },
+		func(a treeAgent) bool { return a.State == proto.StateWorking && !a.BackgroundWaiting })
 }
 
 // VisitTreeRows reports whether any row, session, task or deferred task is hidden.

@@ -24,7 +24,7 @@ export function treeLeaders(tree: DirectionTree | undefined): LeaderInfo[] {
     id: d.id,
     name: d.name,
     ...normalizeExternalDirection(d),
-    counts: { ...directionCounts(d), running: d.running || !!d.sessions?.some((session) => session.state === "working") },
+    counts: { ...directionCounts(d), running: d.running || !!d.sessions?.some((session) => session.state === "working" && !session.background_waiting) },
   }));
 }
 

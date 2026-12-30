@@ -5,12 +5,12 @@
 // Dispatched tasks entering startup surface immediately as `starting` (hollow orange ring + count),
 // while parked, externally waiting, queued, shelved, finished, or untouched manual to-dos stay quiet.
 import { t } from "../i18n";
-import { decisionLaterKey, directUserInteraction, entryStatus, isInternalPrerequisiteHandoff, taskAwaitsDecision, taskRequestRouting, unmetPrerequisiteIds, visibleWaitingParent } from "./assistant-entries";
+import { decisionLaterKey, directUserInteraction, entryStatus, isInternalPrerequisiteHandoff, taskAwaitsDecision, taskRequestRouting, unmetPrerequisiteIds, visibleWaitingParent, type ConversationTaskScope } from "./assistant-entries";
 import type { ConversationTray } from "./conversation-tray-wire";
 import type { LeaderCounts } from "./direction-names";
 import { directionTreeReadState, hasConversationHomes, leaderDirections, secretaryDirection, taskAgents, type Direction, type DirectionAgent, type DirectionTask, type DirectionTree } from "./direction-tree";
-import { hasDeferredPlanTasks, startFailure, startInFlight, type FeedItem, type TaskPlan } from "./feed";
-import { taskCardSlots, taskInConversation, type TaskCardMetadata } from "./task-cards";
+import { hasDeferredPlanTasks, startFailure, startInFlight, type TaskPlan } from "./feed";
+import { taskInConversation } from "./task-cards";
 import { foldedState, homeSessionKey, requestHome, sessionKey } from "./child-sessions";
 import { backgroundWaiting, needsAnswer } from "./format";
 import { sameManager } from "./manager-choice";
@@ -92,8 +92,17 @@ const startingDetail = () => t("assistant-tasks.starting_agent");
 const taskResult = (phase: ActiveSubtaskPhase | null, userCheck: boolean, detail?: string) =>
   ({ phase, userCheck, ...(detail ? { detail } : {}) });
 
+interface DirectionAgentState {
+  state?: string;
+  background_waiting?: boolean;
+}
+
+function treeAgentWorks(row: DirectionAgentState): boolean {
+  return row.state === "working" && !row.background_waiting;
+}
+
 function hasWorkingTreeAgent(agents: readonly DirectionAgent[] | undefined): boolean {
-  return Boolean(agents?.some((a) => a.state === "working" || hasWorkingTreeAgent(a.children)));
+  return Boolean(agents?.some((a) => treeAgentWorks(a) || hasWorkingTreeAgent(a.children)));
 }
 
 function hasActiveBackgroundWork(s: Session): boolean {
@@ -106,35 +115,37 @@ function hasActiveBackgroundWork(s: Session): boolean {
   );
 }
 
-function isPureBackgroundWait(s: Session): boolean {
+export function isPureBackgroundWait(s: Session): boolean {
   return backgroundWaiting(s) && !hasActiveBackgroundWork(s);
 }
 
-function agentWorks(a: { machine_id: string; session_id: string; state?: string }, lookup: SessionLookup, tree = false): boolean {
+function agentWorks(a: { machine_id: string; session_id: string } & DirectionAgentState, lookup: SessionLookup, tree = false): boolean {
   const s = lookup(a.machine_id, a.session_id);
   return s
     ? (!isPureBackgroundWait(s) && Boolean(s.background_working || hasActiveBackgroundWork(s) || (!s.starting && foldedState(s) === "working")))
-    : tree && a.state === "working";
+    : tree && treeAgentWorks(a);
 }
 
 function onlyBackgroundWaiting(todo: Todo | undefined, treeTask: DirectionTask | undefined, lookup: SessionLookup): boolean {
   if (todo?.child_summary?.working && todo.child_summary.working > 0) return false;
   const agents = [...(todo?.agents ?? []).filter((a) => !a.released_at && !a.start_error), ...(treeTask ? taskAgents(treeTask) : [])];
-  let sawLiveWait = false;
+  let sawWait = false;
   for (const a of agents) {
     const s = lookup(a.machine_id, a.session_id);
     if (!s) {
-      if ((a as DirectionAgent).state === "working") return false;
+      const row = a as DirectionAgent;
+      if (treeAgentWorks(row)) return false;
+      if (row.background_waiting) sawWait = true;
       continue;
     }
     if (s.starting) return false;
     if (isPureBackgroundWait(s)) {
-      sawLiveWait = true;
+      sawWait = true;
       continue;
     }
     if (agentWorks(a, lookup)) return false;
   }
-  return sawLiveWait;
+  return sawWait;
 }
 
 function hasLiveWorkingAgent(todo: Todo | undefined, treeTask: DirectionTask | undefined, lookup: SessionLookup): boolean {
@@ -688,19 +699,17 @@ function classifyTask(
  * closed, quiet, carried elsewhere, delivery approval, dismissed, Later, locally deferred, and parent-carried steps are
  * excluded; listed low-emphasis and never counted in Needs you (U8). */
 export function deferredTodo(todo: Todo | undefined, convId: string, deferred: Record<string, unknown> = {}, carried = false): boolean {
-  if (!todo || carried || isClosedTodo(todo) || todo.quiet || ownerRequestElsewhere(todo, convId) || ownerDeliveryApproval(todo) ||
-    decisionDismissed(todo) || activeDecisionLater(todo) || deferred[decisionLaterKey(todo)]) return false;
-  const v = todo.view;
-  return v?.can_wait === true || v?.reason === "can_wait" || v?.section === "can_wait" || heldForBriefing(todo);
+  return localDeferredState(todo, convId, deferred, carried) === "deferred";
 }
 
 /** Whether a loaded to-do locally settles a hub deferred row: `deferred` (still held for the briefing), `excluded`
  *  (closed, dismissed, deferred, carried or explicitly no longer held) or `unknown` (no projection signal yet). */
-function localDeferredState(todo: Todo, convId: string, deferred: Record<string, unknown>, carried: boolean): "deferred" | "excluded" | "unknown" {
-  if (deferredTodo(todo, convId, deferred, carried)) return "deferred";
-  if (carried || isClosedTodo(todo) || todo.quiet || ownerRequestElsewhere(todo, convId) || ownerDeliveryApproval(todo) ||
+function localDeferredState(todo: Todo | undefined, convId: string, deferred: Record<string, unknown>, carried: boolean): "deferred" | "excluded" | "unknown" {
+  if (!todo || carried || isClosedTodo(todo) || todo.quiet || ownerRequestElsewhere(todo, convId) || ownerDeliveryApproval(todo) ||
     decisionDismissed(todo) || activeDecisionLater(todo) || deferred[decisionLaterKey(todo)]) return "excluded";
-  if (readableTodoView(todo.view)) return "excluded";
+  const view = todo.view;
+  if (view?.can_wait === true || view?.reason === "can_wait" || view?.section === "can_wait" || heldForBriefing(todo)) return "deferred";
+  if (readableTodoView(view)) return "excluded";
   const ask = openAsk(todo);
   if (ask && !(ask.outcome === "decide" && ask.for_briefing === true)) return "excluded";
   if (todo.supervision?.state && todo.supervision.state !== "needs_user") return "excluded";
@@ -709,34 +718,10 @@ function localDeferredState(todo: Todo, convId: string, deferred: Record<string,
   return "unknown";
 }
 
-export interface ConversationCanWaitInput {
-  conversation: string;
-  main?: string;
-  manager?: string;
-  todos: readonly Todo[];
-  deferred?: Record<string, unknown>;
-  cards?: readonly TaskCardMetadata[];
-  feed?: readonly FeedItem[];
-  plans?: Record<string, TaskPlan>;
-}
-
 /** Open owner decisions held for the briefing (Can wait) that belong to this conversation: scoped to the shown manager
  *  and attributed by the tray's conversation membership (`taskInConversation`, effective direction included), excluding
  *  steps an open parent carries (the server's carried rule). */
-export function conversationCanWaitTodos(input: ConversationCanWaitInput): Todo[] {
-  const { conversation, main, manager, deferred = {} } = input;
-  const owns = (owner: string | undefined) => !manager || sameManager(owner, manager);
-  const todos = manager ? input.todos.filter((todo) => owns(todo.manager)) : [...input.todos];
-  const plans = manager
-    ? Object.fromEntries(Object.entries(input.plans ?? {}).filter(([, plan]) => owns(plan.manager)))
-    : input.plans ?? {};
-  const isMain = Boolean(main && main === conversation);
-  const byTodo = new Map(todos.map((todo) => [todo.id, todo]));
-  const openOf = openByView(todos);
-  const slots = taskCardSlots(conversation, [...(input.cards ?? [])], [...(input.feed ?? [])], plans, todos, isMain);
-  const slotIds = new Set(slots.map((card) => card.todo_id));
-  const canCarry = (todo: Todo) => !ownerRequestElsewhere(todo, conversation, isMain) &&
-    (!heldForBriefing(todo) || ownerDeliveryApproval(todo));
+export function conversationCanWaitTodos({ conversation, isMain, todos, deferred, slotIds, byTodo, openOf, canCarry }: ConversationTaskScope): Todo[] {
   const held = todos.filter((todo) => {
     if (!isMain && !taskInConversation(todo, conversation)) return false;
     if (!deferredTodo(todo, conversation, deferred)) return false;
@@ -910,7 +895,7 @@ export function computeConversationSubtaskStatuses(input: ConversationSubtaskInp
     }
     const nodeHasAnyWorkingAgent = Boolean(
       node?.tasks?.some((tk) => hasWorkingTreeAgent(tk.agents)) ||
-      node?.sessions?.some((s) => s.state === "working"),
+      node?.sessions?.some(treeAgentWorks),
     );
     const hasTreeTasks = Boolean(node?.tasks?.length);
     const hasTreeSessions = Boolean(node?.sessions?.length);
@@ -925,7 +910,7 @@ export function computeConversationSubtaskStatuses(input: ConversationSubtaskInp
       const live = lookup(s.machine_id, s.session_id);
       return live
         ? (!live.starting && !isPureBackgroundWait(live) && (foldedState(live) === "working" || Boolean(live.background_working) || hasActiveBackgroundWork(live)))
-        : s.state === "working";
+        : treeAgentWorks(s);
     }));
     const hasLocalNodeDetails = hasTreeTasks || hasTreeSessions;
     const treeMarkedRunning = Boolean(node?.running || node?.sessions?.some((s) => s.state === "working"));
@@ -1110,7 +1095,8 @@ export function computeConversationSubtaskStatuses(input: ConversationSubtaskInp
       } else if (live?.starting && state !== "working") {
         starting++;
         item(`session:${ref}`, live.title || session.title || "", "starting", startingDetail());
-      } else if ((state === "working" || live?.background_working || (live && hasActiveBackgroundWork(live))) && !(live && isPureBackgroundWait(live))) {
+      } else if ((state === "working" || live?.background_working || (live && hasActiveBackgroundWork(live))) &&
+        !(live ? isPureBackgroundWait(live) : session.background_waiting)) {
         running++;
         item(`session:${ref}`, live?.title || session.title || "", "running");
       }

@@ -46,6 +46,21 @@ const makeSession = (overrides: Partial<Session> & { machine_id: string; session
 });
 
 describe("computeConversationSubtaskStatuses", () => {
+  it("uses a filed wait from the direction tree before the live session arrives", () => {
+    const filed = {
+      machine_id: "example", session_id: "scheduled", title: "Scheduled follow-up",
+      source: "owner", state: "working", background_waiting: true,
+    };
+    const direction = { id: "dir-a", name: "Direction A", running: false, counts: { working: 0, needs_you: 0, stuck: 0, review: 0 } };
+    const status = (sessions: typeof filed[]) => computeConversationSubtaskStatuses({
+      directionTree: { directions: [{ ...direction, sessions }] },
+    }).get(direction.id);
+
+    expect(status([filed])).toMatchObject({ phase: "idle", running: 0, activeCount: 0 });
+    expect(status([filed, { ...filed, session_id: "executing", background_waiting: false }]))
+      .toMatchObject({ phase: "running", running: 1, activeCount: 1 });
+  });
+
   it("lists briefing-held Can wait decisions as deferred without counting needs_you (U8) and surfaces user_check-only rows", () => {
     const held = makeTodo({
       id: "t-held", title: "Held decision", origin: "dir-a",

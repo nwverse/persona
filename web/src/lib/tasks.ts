@@ -184,21 +184,6 @@ export function taskState(status: string | undefined) {
   }
 }
 
-/** The outcome as a status pill (done green, failed red, stopped plain, waiting amber), with how long it ran. */
-export function taskPill(n: TaskNote, startedAt?: string, at?: string): { text: string; tone: Tone } | null {
-  let ran = "";
-  const s = Date.parse(startedAt ?? ""), e = Date.parse(at ?? "");
-  if (n.status !== "event" && Number.isFinite(s) && Number.isFinite(e) && e > s) ran = took(Math.floor((e - s) / 1000));
-  const withRan = (w: string) => (ran ? `${w} · ${ran}` : w);
-  const state = taskState(n.status);
-  if (n.status === "event") return { text: t("lib-tasks.state_event"), tone: "neutral" };
-  if (n.status === "waiting") return { text: t("lib-tasks.state_waiting"), tone: "orange" };
-  if (n.status === "failed" && n.exit_code !== undefined) return { text: withRan(t("lib-tasks.exit_code", { code: n.exit_code })), tone: "red" };
-  if (state) return { text: withRan(t(state)), tone: n.status === "completed" ? "green" : n.status === "failed" ? "red" : "neutral" };
-  if (n.exit_code !== undefined && n.exit_code !== 0) return { text: withRan(t("lib-tasks.exit_code", { code: n.exit_code })), tone: "red" };
-  return null;
-}
-
 /** A wake notice in one line: the hub's text when it read the notification (`task`), else worked out from an older
  *  hub's summary: `Background command "Release" completed (exit code 0)` → "Background command done · Release". */
 export function wakeSummary(item: Item): { text: string; failed: boolean } {
