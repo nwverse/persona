@@ -6010,6 +6010,8 @@ func ledgerPoolItemsWithUnified(st *store.State, items []entry.ResidentLedgerIte
 			e.Text = clip(standingCand.text, MaxText)
 			if standingCand.who != nil {
 				e.ruleExecutors = slices.Clone(standingCand.who)
+			} else if strings.HasPrefix(standingCand.text, sceneCatalogTag) && len(e.ruleExecutors) == 0 {
+				e.ruleExecutors = []string{"main", "leader"}
 			}
 			e.Categories = nil
 			e.OriginSpace = ""

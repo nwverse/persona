@@ -3297,9 +3297,6 @@ func ruleExecutorIntersectionEmpty(who *settle.WireWho, allowed []string) bool {
 }
 
 func applyRuleExecutorAllowlist(ent Entry) (Entry, bool) {
-	if len(ent.ruleExecutors) == 0 && strings.HasPrefix(ent.Text, sceneCatalogTag) {
-		ent.ruleExecutors = []string{"main", "leader"}
-	}
 	if len(ent.ruleExecutors) == 0 {
 		return ent, true
 	}
