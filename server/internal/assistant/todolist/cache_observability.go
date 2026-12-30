@@ -176,6 +176,12 @@ func InputsFromContext(ctx context.Context) (*Inputs, bool) {
 	return inputs, ok
 }
 
+// ObservingInputs reports whether ctx has an active, non-validating cache observer.
+func ObservingInputs(ctx context.Context) bool {
+	inputs, ok := InputsFromContext(ctx)
+	return ok && !inputs.validating
+}
+
 // ObserveInput records observed and re-reads it on a later lookup. A validation read does not append another check.
 func ObserveInput[Value any](ctx context.Context, observed Value, read func(context.Context) Value) {
 	if inputs, ok := InputsFromContext(ctx); ok && !inputs.validating {
