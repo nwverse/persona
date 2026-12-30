@@ -1954,9 +1954,10 @@ export function useTranscript(mid: string, sid: string, opts: {
         (p.history && pendingHistory && p.history !== pendingHistory) ||
         (!replacing.current && batch.length > 0 && batch[batch.length - 1].seq < itemsRef.current[0].seq)
       )) {
-        setReplacing(false);
+        const pruneTarget = replacing.current ? pendingHistory : "";
+        if (pruneTarget || !replacing.current) setReplacing(false);
         if (!latest.length) saveShown();
-        clearPending("", ticket);
+        clearPending("", ticket, pruneTarget || undefined, Boolean(pruneTarget));
         historyMissing.current = false;
         markPartial(true);
         return;

@@ -280,14 +280,13 @@ describe("useTranscript pendingFrames history filtering", () => {
 
     // Settle the late superseded B response: it must not overwrite A or inflate covered to 6.
     const lateBIdx = calls.findIndex((c) => c.url.includes("turns=2"));
-    if (lateBIdx >= 0) {
-      await answerAt(lateBIdx, {
-        history: "B",
-        has_more: false,
-        to_seq: 6,
-        items: [item("b6", 6)],
-      });
-    }
+    expect(lateBIdx).toBeGreaterThanOrEqual(0);
+    await answerAt(lateBIdx, {
+      history: "B",
+      has_more: false,
+      to_seq: 6,
+      items: [item("b6", 6)],
+    });
     expect(shown.history).toBe("A");
     expect(ids()).toEqual(["a1", "a2", "a3"]);
 
@@ -404,6 +403,70 @@ describe("useTranscript pendingFrames history filtering", () => {
     expect(calls.some((c) => c.url.includes("after_seq="))).toBe(false);
     expect(views.a.items.map((i) => i.id)).toEqual(["h2-1", "h2-2", "h2-3"]);
     expect(views.b.items.map((i) => i.id)).toEqual(["h2-1", "h2-2", "h2-3"]);
+  });
+
+  it("does not resurrect untagged frames after a rejected old-history fallback during A -> B -> A in dual views", async () => {
+    vi.useFakeTimers();
+    renderDual("s-dual-fallback-aba");
+    while (calls.length > 0) {
+      await answerAt(0, {
+        history: "A",
+        has_more: false,
+        to_seq: 1,
+        items: [item("a1", 1)],
+      });
+    }
+    expect(views.a.history).toBe("A");
+    expect(views.b.history).toBe("A");
+
+    // Rewrite A -> B, then back B -> A so both views hold active replacing reads targeting history A.
+    push("s-dual-fallback-aba", { history: "B", from_seq: 0, to_seq: 1, items: [] });
+    const supersededBCount = calls.length;
+    push("s-dual-fallback-aba", { history: "A", from_seq: 0, to_seq: 1, items: [] });
+    // Settle the superseded B reads so their pageHub.reading signals finish cleanly.
+    for (let i = 0; i < supersededBCount; i++) {
+      await answerAt(0, {
+        history: "B",
+        has_more: false,
+        to_seq: 1,
+        items: [item("b1-superseded", 1)],
+      });
+    }
+    expect(calls.length).toBe(2);
+
+    // Under the higher ticket, buffer a valid tagged A2 push and an untagged push (seq 5).
+    push("s-dual-fallback-aba", { history: "A", from_seq: 1, to_seq: 2, items: [item("a2", 2)] });
+    push("s-dual-fallback-aba", { from_seq: 2, to_seq: 5, items: [item("untagged-5", 5)] });
+
+    // Lower ticket returns a degraded fallback from old history B (rejected).
+    await answerAt(0, {
+      history: "B",
+      fallback: true,
+      partial: true,
+      has_more: false,
+      to_seq: 1,
+      items: [item("b1-fallback", 1)],
+    });
+
+    // Higher ticket commits the authoritative A page.
+    await answerAt(0, {
+      history: "A",
+      has_more: false,
+      to_seq: 1,
+      items: [item("a1", 1)],
+    });
+
+    expect(views.a.history).toBe("A");
+    expect(views.b.history).toBe("A");
+    expect(views.a.items.map((i) => i.id)).toEqual(["a1", "a2"]);
+    expect(views.b.items.map((i) => i.id)).toEqual(["a1", "a2"]);
+
+    // Verify covered remained 2 (not 5): a push at 4->5 triggers gap-fill from after_seq=2.
+    push("s-dual-fallback-aba", { history: "A", from_seq: 4, to_seq: 5, items: [item("a5", 5)] });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1500);
+    });
+    expect(calls.some((c) => c.url.includes("after_seq=2"))).toBe(true);
   });
 
   it("stays backward compatible with older backends that omit history on pages and pushes", async () => {
