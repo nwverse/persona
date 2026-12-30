@@ -10,8 +10,9 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant"
 	"github.com/nwverse/persona/server/internal/assistant/autonomy"
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
-	"github.com/nwverse/persona/server/internal/assistant/settings"
+	"github.com/nwverse/persona/server/internal/assistant/settings/permissions"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/modapi"
@@ -23,17 +24,17 @@ func seedChannelTaskPlanConversations(t *testing.T, hub *autonomyTestHub, st *au
 	t.Helper()
 	at := time.Date(2026, 12, 28, 9, 0, 0, 0, time.UTC)
 	origins := map[string]any{
-		"lark-owner":         map[string]any{"machine_id": "server", "origin": assistant.OriginLarkAgent, "ref": "lark-ext", "ext": "lark-ext", "by": "start", "at": at},
-		"channel-owner":      map[string]any{"machine_id": "server", "origin": assistant.OriginChannel, "ref": "feishu", "by": "start", "at": at},
-		"channel-owner-ext":  map[string]any{"machine_id": "server", "origin": assistant.OriginChannel, "ref": "larkx", "ext": "larkx", "by": "start", "at": at},
-		"lark-visitor":       map[string]any{"machine_id": "server", "origin": assistant.OriginLarkAgent, "ref": "lark-ext", "ext": "lark-ext", "visitor": true, "by": "start", "at": at},
-		"channel-dm-visitor": map[string]any{"machine_id": "server", "origin": assistant.OriginChannel, "ref": "larkx", "dm": "channel-dm-visitor", "by": "start", "at": at},
-		"lark-guest":         map[string]any{"machine_id": "server", "origin": assistant.OriginLarkAgent, "ref": "lark-ext", "ext": "lark-ext", "by": "start", "at": at},
-		"lark-backfill":      map[string]any{"machine_id": "server", "origin": assistant.OriginLarkAgent, "ref": "lark-ext", "ext": "lark-ext", "by": "backfill", "at": at},
-		"lark-elsewhere":     map[string]any{"machine_id": "other-machine", "origin": assistant.OriginLarkAgent, "ref": "lark-ext", "ext": "lark-ext", "by": "start", "at": at},
-		"lark-health":        map[string]any{"machine_id": "server", "origin": assistant.OriginLarkAgent, "ref": "lark-ext", "ext": "lark-ext", "by": "start", "at": at},
-		"ext-opened":         map[string]any{"machine_id": "server", "origin": assistant.OriginExtension, "ref": "demo", "ext": "demo", "by": "start", "at": at},
-		"inbox-sess":         map[string]any{"machine_id": "server", "origin": assistant.OriginInbox, "ref": "item-1", "by": "start", "at": at},
+		"lark-owner":         map[string]any{"machine_id": "server", "origin": conversationhistory.OriginLarkAgent, "ref": "lark-ext", "ext": "lark-ext", "by": "start", "at": at},
+		"channel-owner":      map[string]any{"machine_id": "server", "origin": conversationhistory.OriginChannel, "ref": "feishu", "by": "start", "at": at},
+		"channel-owner-ext":  map[string]any{"machine_id": "server", "origin": conversationhistory.OriginChannel, "ref": "larkx", "ext": "larkx", "by": "start", "at": at},
+		"lark-visitor":       map[string]any{"machine_id": "server", "origin": conversationhistory.OriginLarkAgent, "ref": "lark-ext", "ext": "lark-ext", "visitor": true, "by": "start", "at": at},
+		"channel-dm-visitor": map[string]any{"machine_id": "server", "origin": conversationhistory.OriginChannel, "ref": "larkx", "dm": "channel-dm-visitor", "by": "start", "at": at},
+		"lark-guest":         map[string]any{"machine_id": "server", "origin": conversationhistory.OriginLarkAgent, "ref": "lark-ext", "ext": "lark-ext", "by": "start", "at": at},
+		"lark-backfill":      map[string]any{"machine_id": "server", "origin": conversationhistory.OriginLarkAgent, "ref": "lark-ext", "ext": "lark-ext", "by": "backfill", "at": at},
+		"lark-elsewhere":     map[string]any{"machine_id": "other-machine", "origin": conversationhistory.OriginLarkAgent, "ref": "lark-ext", "ext": "lark-ext", "by": "start", "at": at},
+		"lark-health":        map[string]any{"machine_id": "server", "origin": conversationhistory.OriginLarkAgent, "ref": "lark-ext", "ext": "lark-ext", "by": "start", "at": at},
+		"ext-opened":         map[string]any{"machine_id": "server", "origin": conversationhistory.OriginExtension, "ref": "demo", "ext": "demo", "by": "start", "at": at},
+		"inbox-sess":         map[string]any{"machine_id": "server", "origin": conversationhistory.OriginInbox, "ref": "item-1", "by": "start", "at": at},
 		"meeting-sess":       map[string]any{"machine_id": "server", "origin": assistant.OriginMeeting, "by": "start", "at": at},
 	}
 	if err := st.PutSetting(context.Background(), "assistant.origins", origins); err != nil {
@@ -79,7 +80,7 @@ func TestAutonomousOwnerLarkAgentAndChannelTaskPlan(t *testing.T) {
 
 	// 1. Guided mode keeps waiting on the Start card for owner lark_agent and personal channel sessions.
 	t.Run("guided_keeps_start_card", func(t *testing.T) {
-		svc, hub, st := seedTrustedService(t, settings.OrchestrationGuided)
+		svc, hub, st := seedTrustedService(t, permissions.OrchestrationGuided)
 		seedChannelTaskPlanConversations(t, hub, st)
 		for _, session := range []string{"lark-owner", "channel-owner", "channel-owner-ext"} {
 			res := svc.Tool(ctx, assistant.ToolCall{
@@ -100,7 +101,7 @@ func TestAutonomousOwnerLarkAgentAndChannelTaskPlan(t *testing.T) {
 	// 2. Autonomous mode launches owner lark_agent and personal channel task_plan directly without a Start card,
 	// records owner_conversation audit entries, and keeps other sensitive tools gated.
 	t.Run("autonomous_allows_owner_lark_agent_and_channel_task_plan_only", func(t *testing.T) {
-		svc, hub, st := seedTrustedService(t, settings.OrchestrationAutonomous)
+		svc, hub, st := seedTrustedService(t, permissions.OrchestrationAutonomous)
 		seedChannelTaskPlanConversations(t, hub, st)
 
 		for i, session := range []string{"lark-owner", "channel-owner", "channel-owner-ext"} {
@@ -122,7 +123,7 @@ func TestAutonomousOwnerLarkAgentAndChannelTaskPlan(t *testing.T) {
 			if entry.ActionKind != assistantwire.AutonomousActionTaskPlan ||
 				entry.CallerRole != assistantwire.AutonomousCallerOwnerConversation ||
 				entry.CallerSessionID != wireids.SessionID(session) ||
-				entry.Tier != settings.OrchestrationAutonomous {
+				entry.Tier != permissions.OrchestrationAutonomous {
 				t.Fatalf("%s: unexpected audit entry %+v", session, entry)
 			}
 		}
@@ -149,7 +150,7 @@ func TestAutonomousOwnerLarkAgentAndChannelTaskPlan(t *testing.T) {
 	// 3. Fail-closed boundaries: visitor, guest, inbox, meeting, extension, backfill, wrong machine, privacy space,
 	// external-data taint, owner_step=irreversible, and RequestGate all keep waiting on the Start card.
 	t.Run("autonomous_fail_closed_boundaries", func(t *testing.T) {
-		svc, hub, st := seedTrustedService(t, settings.OrchestrationAutonomous)
+		svc, hub, st := seedTrustedService(t, permissions.OrchestrationAutonomous)
 		seedChannelTaskPlanConversations(t, hub, st)
 
 		deniedSessions := []string{
@@ -261,7 +262,7 @@ func TestAutonomousOwnerLarkAgentAndChannelTaskPlan(t *testing.T) {
 	// 4. Privacy boundary regression: outwardReader redaction for lark_agent must remain intact in autonomous mode.
 	t.Run("outward_reader_redaction_unchanged_for_lark_agent", func(t *testing.T) {
 		dir := t.TempDir()
-		_, hub, st := seedTrustedService(t, settings.OrchestrationAutonomous)
+		_, hub, st := seedTrustedService(t, permissions.OrchestrationAutonomous)
 		seedChannelTaskPlanConversations(t, hub, st)
 		kbStore, err := kb.NewStore(dir)
 		if err != nil {

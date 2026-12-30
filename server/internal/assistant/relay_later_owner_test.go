@@ -13,7 +13,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/channelpace"
 	"github.com/nwverse/persona/server/internal/assistant/keptwatch"
+	"github.com/nwverse/persona/server/internal/assistant/settings/mainbackground"
 	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
 	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -117,8 +119,8 @@ func TestOwnerSendCarriesAndDrainsQuietRelay(t *testing.T) {
 		t.Fatalf("owner send payload did not prepend quiet relay context:\n%s", payload)
 	}
 	// User-visible body extraction and chat search keep only what the user typed, never raw <persona-context> markup.
-	if got := strings.TrimSpace(stripContext(payload)); got != "Check the latest status." {
-		t.Fatalf("stripContext = %q, want user text only", got)
+	if got := strings.TrimSpace(channelpace.ClipContext(payload)); got != "Check the latest status." {
+		t.Fatalf("channelpace.ClipContext = %q, want user text only", got)
 	}
 	if indexed, ok := searchtext.IndexText(proto.Item{Role: "user", Kind: proto.KindText, ClientMsgID: "owner-msg-1", Text: payload}); !ok || indexed != "Check the latest status." {
 		t.Fatalf("searchtext.IndexText = %q, %v; want user text only", indexed, ok)
@@ -735,7 +737,7 @@ func TestMainBackgroundHoldsTurnKeepsBackgroundWorkOutOfTheMainRound(t *testing.
 		t.Run(map[bool]string{true: "switch on", false: "off (the default)"}[on], func(t *testing.T) {
 			s, f := newQuietServiceOn(t, &memStore{})
 			if on {
-				setSettings(t, s, func(v *Settings) { v.MainBackgroundHoldsTurn = ptr(true) })
+				setSettings(t, s, func(v *Settings) { v.MainBackground.Turn(mainbackground.HoldsTurnKey, true) })
 			}
 			f.mu.Lock()
 			f.known["conv2"] = true
@@ -787,7 +789,7 @@ func TestMainBackgroundHoldsTurnExemptsTodoDeliveryOutbox(t *testing.T) {
 	st := newCASTestStore()
 	s, f := newQuietServiceOn(t, st)
 	t.Cleanup(func() { stopRelayTimer(s, "conv1") })
-	setSettings(t, s, func(v *Settings) { v.MainBackgroundHoldsTurn = ptr(true) })
+	setSettings(t, s, func(v *Settings) { v.MainBackground.Turn(mainbackground.HoldsTurnKey, true) })
 	busy := proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusWorking}
 	idle := proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle}
 	f.setSessions("server", busy)

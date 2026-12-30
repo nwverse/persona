@@ -642,6 +642,42 @@ extension AppModel {
         return r
     }
 
+    /// A launcher's models for the main chat's top bar (`GET …/launchers/{l}/models?purpose=assistant`, #41159): read
+    /// again once `assistantLauncherModelsFresh` old, and dropped with the picker's launcher list (Model Settings, another
+    /// manager, other picker settings) or when a typed model ID is forgotten. The top bar read every launcher's list each
+    /// time it appeared. A failed read keeps no copy.
+    func assistantLauncherModelOptions(_ machine: MachineRef, launcher: String) async throws -> [AgentModelOption] {
+        guard let api = api(machine.group) else { return [] }
+        let key = AssistantLauncherModelsKey(machine: machine, manager: api.currentAssistantSettings().managerID, launcher: launcher)
+        if let kept = assistantLauncherModelCache[key],
+           assistantLauncherClock().timeIntervalSince(kept.at) < Self.assistantLauncherModelsFresh { return kept.options }
+        let revision = assistantLauncherRequestRevision, drops = assistantLauncherModelDrops
+        let read: Task<[AgentModelOption], any Error>
+        if let running = assistantLauncherModelReads[key], running.drops == drops, running.revision == revision {
+            read = running.read
+        } else {
+            read = Task { try await api.launcherModels(machine: machine.id, launcher: launcher, purpose: "assistant") }
+            assistantLauncherModelReads[key] = (drops, revision, read)
+        }
+        defer { if assistantLauncherModelReads[key]?.read == read { assistantLauncherModelReads[key] = nil } }
+        let options = try await read.value
+        // The copies were dropped meanwhile (a typed model forgotten, Model Settings, another manager; #41159 review):
+        // this answer may be from before, so it is neither kept nor shown; the list is read again under the new state.
+        guard revision == assistantLauncherRequestRevision, drops == assistantLauncherModelDrops else {
+            try Task.checkCancellation()
+            return try await assistantLauncherModelOptions(machine, launcher: launcher)
+        }
+        if assistantLauncherModelCache[key] == nil && assistantLauncherModelCache.count >= 64 { assistantLauncherModelCache.removeAll() }
+        assistantLauncherModelCache[key] = (assistantLauncherClock(), options)
+        return options
+    }
+
+    /// A typed model ID was forgotten: the top bar reads its lists again.
+    func forgetAssistantLauncherModels() {
+        assistantLauncherModelCache = [:]
+        assistantLauncherModelDrops += 1
+    }
+
     /// Keeps a launcher / model / effort pick for the assistant conversation `key` (#5033, PUT
     /// …/assistant/conversations/{id}/model): drawn at once, put back with the hub's words if it says no. The pick
     /// holds from the next message, on every device. A pinned pick stays pinned when another model is picked.
@@ -747,12 +783,12 @@ extension AppModel {
     /// Dock and menu bar leave it out. The hub's own word on the session first, then the current hub's todo list.
     func isQuiet(_ s: Session) -> Bool {
         if s.quiet { return true }
-        return s.group == (hub?.group ?? "") && TodoStore.shared.quiet.covers(s)
+        return s.group == (hub?.group ?? "") && TodoStore.quietObserver.quiet.covers(s)
     }
 
     func isQuiet(_ k: SessionKey) -> Bool {
         if let s = sessionIndex[k] { return isQuiet(s) }
-        return k.group == (hub?.group ?? "") && TodoStore.shared.quiet.covers(machine: k.machineID, session: k.sessionID)
+        return k.group == (hub?.group ?? "") && TodoStore.quietObserver.quiet.covers(machine: k.machineID, session: k.sessionID)
     }
 
     // MARK: Pins and mutes

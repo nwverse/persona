@@ -6,9 +6,9 @@ import SwiftUI
 /// Strictly gated to `horizontalSizeClass == .compact`; regular-width screens (unfolded Duo / iPad) are unaffected.
 nonisolated enum CompactFloatingChromePrefs {
     static let enabledKey = "chat.compactFloatingChrome"
-    /// Enabled by default on compact screens so chats open directly into the minimalist floating corner chrome
-    /// while remaining one tap away from reverting in Settings › Appearance.
-    static let enabledByDefault = true
+    /// Disabled by default so compact iPhones keep the standard top bar and persistent composer unless
+    /// the user explicitly opts in under Settings › Appearance.
+    static let enabledByDefault = false
 }
 
 /// Pure token-backed layout metrics for compact floating capsules and full-bleed scroll margins.
@@ -21,44 +21,6 @@ nonisolated enum CompactFloatingChromeMetrics {
     /// so the latest reply rests cleanly above the bottom-right floating capsule and home indicator.
     static func bottomScrollClearance(safeBottom: CGFloat) -> CGFloat {
         max(0, safeBottom) + Theme.Size.tapTarget + Theme.Space.m
-    }
-}
-
-/// Semantic tone for the compact top-left context ring indicator.
-nonisolated enum CompactContextRingTone: Equatable, Sendable {
-    case normal
-    case warning
-    case critical
-
-    static let criticalUsed = 90
-
-    static func resolve(usedPercent: Int) -> Self {
-        if usedPercent >= criticalUsed { return .critical }
-        if usedPercent >= ContextUsage.warnUsed { return .warning }
-        return .normal
-    }
-
-    /// Clamped 0…1 sweep for the circular progress arc; any positive usage shows a visible minimal arc.
-    static func progress(usedPercent: Int) -> Double {
-        let clamped = min(100, max(0, usedPercent))
-        guard clamped > 0 else { return 0 }
-        return max(0.04, Double(clamped) / 100.0)
-    }
-
-    var strokeColor: Color {
-        switch self {
-        case .normal: Theme.accent
-        case .warning: Theme.caution
-        case .critical: Theme.danger
-        }
-    }
-
-    var textColor: Color {
-        switch self {
-        case .normal: .primary
-        case .warning: Theme.cautionText
-        case .critical: Theme.danger
-        }
     }
 }
 
@@ -95,6 +57,8 @@ nonisolated struct CompactFloatingChromeInputs: Equatable, Sendable {
             && !isSideBars
     }
 
+    var canCollapse: Bool { isEligible && !mustStayExpanded }
+
     /// Any active composition, draft, attachment, dictation, mention menu, or critical card keeps the full composer open.
     var mustStayExpanded: Bool {
         isFocused
@@ -125,9 +89,7 @@ nonisolated struct CompactFloatingChromeState: Equatable, Sendable {
     var lastExpandedAt: Date = .distantPast
 
     func mode(for inputs: CompactFloatingChromeInputs) -> ComposerMode {
-        guard inputs.isEligible else { return .expanded }
-        if inputs.mustStayExpanded || manuallyExpanded { return .expanded }
-        return .floatingPill
+        !manuallyExpanded && inputs.canCollapse ? .floatingPill : .expanded
     }
 
     func isCollapsed(for inputs: CompactFloatingChromeInputs) -> Bool {
@@ -162,11 +124,7 @@ nonisolated struct CompactFloatingChromeState: Equatable, Sendable {
         inputs: CompactFloatingChromeInputs,
         now: Date = .now
     ) -> Bool {
-        guard userDragging, inputs.isEligible, manuallyExpanded else { return false }
-        guard !inputs.hasDraft, !inputs.hasAttachments, !inputs.isDictating,
-              !inputs.hasBlockingFooterContent, !inputs.attachPresented else {
-            return false
-        }
+        guard userDragging, manuallyExpanded, inputs.canCollapse else { return false }
         guard now.timeIntervalSince(lastExpandedAt) >= Self.expandGraceInterval else { return false }
         dragAccumulated += abs(delta)
         if dragAccumulated >= Self.collapseDragThreshold {
@@ -184,8 +142,7 @@ nonisolated struct CompactFloatingChromeState: Equatable, Sendable {
         inputs: CompactFloatingChromeInputs,
         now: Date = .now
     ) -> Bool {
-        guard inputs.isEligible, manuallyExpanded else { return false }
-        guard !inputs.mustStayExpanded else { return false }
+        guard manuallyExpanded, inputs.canCollapse else { return false }
         guard now.timeIntervalSince(lastExpandedAt) >= Self.expandGraceInterval else { return false }
         manuallyExpanded = false
         dragAccumulated = 0
@@ -201,35 +158,131 @@ nonisolated struct CompactFloatingChromeState: Equatable, Sendable {
     ) -> Bool {
         preferenceEnabled && isCompactWidth && !sidebarIsColumn && hasConversationKey
     }
+
+    /// Pure gating helper for whether the top-left compact floating capsule shows an offline connection icon button.
+    @MainActor static func showsOfflineConnectionButton(connection: ConnectionStatus.Phase) -> Bool {
+        connection != .online
+    }
 }
 
 #if os(iOS)
+/// The display link retains its target until the first tick returns false.
+@MainActor private func nextComposerFrame() async {
+    await withCheckedContinuation { continuation in
+        _ = FrameTicker { _ in
+            continuation.resume()
+            return false
+        }
+    }
+}
+
+/// Leave the first chat frame free to draw the transcript. An early tap bypasses the
+/// warm-up delay. Once mounted, the editor never leaves this slot on a scroll collapse.
+struct CompactFloatingFooter: ViewModifier {
+    let isCollapsed: () -> Bool
+    let usesZeroHeight: () -> Bool
+    @State private var mounted = false
+
+    func body(content: Content) -> some View {
+        let collapsed = isCollapsed()
+        if !mounted && collapsed {
+            Color.clear.frame(height: .zero)
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+                .task {
+                    await nextComposerFrame()
+                    if !Task.isCancelled { mounted = true }
+                }
+        } else {
+            // Keep the natural measurement through width changes. Bottom alignment lets
+            // the shell appear in place before the next tick updates scroll clearance.
+            let zeroHeight = usesZeroHeight()
+            content
+                .fixedSize(horizontal: false, vertical: zeroHeight)
+                .frame(height: zeroHeight ? 0 : nil, alignment: .bottom)
+                .opacity(collapsed ? 0 : 1)
+                .allowsHitTesting(!collapsed)
+                .accessibilityHidden(collapsed)
+                .onAppear { mounted = true }
+        }
+    }
+}
+
+/// Observe the request here so submitting and consuming it do not rebuild the composer.
+struct CompactFloatingFocus: ViewModifier {
+    let controller: CompactFloatingController?
+    let focus: () -> Void
+
+    func body(content: Content) -> some View {
+        let request = controller?.pendingFocusRequest
+        content.task(id: request) {
+            guard let controller, let request, await controller.focusAfterExpansion(request) else { return }
+            focus()
+        }
+    }
+}
+
 /// Per-chat coordinator for compact floating chrome; cheap, side-effect-free `init()` (P3).
 @MainActor @Observable final class CompactFloatingController {
-    var state: CompactFloatingChromeState = .initial
+    // A drag updates the accumulator on every scroll sample. Only publish mode changes.
+    @ObservationIgnored var state: CompactFloatingChromeState = .initial {
+        didSet {
+            guard oldValue.manuallyExpanded != state.manuallyExpanded else { return }
+            if state.manuallyExpanded {
+                if pendingFocusRequest == nil { reservesFooterSpace = true }
+            } else {
+                reservesFooterSpace = false
+                pendingFocusRequest = nil
+                pendingAttachRequest = nil
+                pendingDictationRequest = nil
+            }
+        }
+    }
+    // A Compose tap only swaps the visible controls in its first frame. Reflow the
+    // viewport with the keyboard request, or immediately for attach and dictation.
+    private(set) var reservesFooterSpace = false
+    var manuallyExpanded: Bool { reservesFooterSpace || pendingFocusRequest != nil }
     var hasDraft = false
     var hasAttachments = false
     var isDictating = false
     var isAttachPresented = false
-    var pendingFocusRequest: UUID?
+    private(set) var pendingFocusRequest: UUID? {
+        didSet {
+            if pendingFocusRequest == nil && state.manuallyExpanded { reservesFooterSpace = true }
+        }
+    }
     var pendingAttachRequest: UUID?
     var pendingDictationRequest: DictationRequest?
 
     init() {}
 
     func expandAndFocus(now: Date = .now) {
-        state.expandManually(now: now)
         pendingFocusRequest = UUID()
+        state.expandManually(now: now)
+        pendingAttachRequest = nil
+        pendingDictationRequest = nil
     }
 
     func expandAndAttach(now: Date = .now) {
         state.expandManually(now: now)
+        pendingFocusRequest = nil
+        pendingDictationRequest = nil
         pendingAttachRequest = UUID()
     }
 
     func expandAndDictate(now: Date = .now) {
         state.expandManually(now: now)
+        pendingFocusRequest = nil
+        pendingAttachRequest = nil
         pendingDictationRequest = DictationRequest()
+    }
+
+    /// SwiftUI can start a task before committing the shell. Wait for the next display
+    /// tick before asking UIKit for the keyboard. FrameTicker stops on the first tick.
+    func focusAfterExpansion(_ id: UUID) async -> Bool {
+        guard pendingFocusRequest == id else { return false }
+        await nextComposerFrame()
+        return !Task.isCancelled && takeFocus(id)
     }
 
     func takeFocus(_ id: UUID) -> Bool {
@@ -264,7 +317,7 @@ nonisolated struct CompactFloatingChromeState: Equatable, Sendable {
 
 // MARK: - Top-Left Minimalist Floating Capsule
 
-/// Compact top-left Liquid Glass capsule holding 3–4 circular icon controls.
+/// Compact top-left Liquid Glass capsule holding 2–4 circular icon controls.
 /// Sized strictly to its intrinsic width so trailing empty space never intercepts touches or scrolling.
 struct CompactFloatingTopCapsule<Content: View>: View {
     @ViewBuilder var content: () -> Content
@@ -294,6 +347,20 @@ struct CompactFloatingTopIconLabel: View {
     }
 }
 
+/// Minimalist two-stroke `HistoryMark` label for `CompactFloatingTopCapsule`, centered in the same
+/// `Theme.Size.wellM` bare circular well as `CompactFloatingTopIconLabel` (inside the 44 pt capsule) with
+/// vertical tap-target outset so its hit area stays >= 44 pt without overlapping sibling buttons or inflating
+/// the capsule height.
+struct CompactFloatingHistoryMarkLabel: View {
+    var body: some View {
+        HistoryMark()
+            .dynamicTypeSize(...DynamicTypeSize.xxLarge)
+            .scaledFrame(width: Theme.Size.wellM, height: Theme.Size.wellM)
+            .contentShape(.circle)
+            .tapTargetOutset(.vertical)
+    }
+}
+
 /// Compact red attention dot tucked neatly inside the top-left sidebar button when Agents or Inbox need the user;
 /// delegates to `SidebarWaitingBadge(style: .dot)`.
 struct CompactFloatingWaitingDot: View {
@@ -302,94 +369,32 @@ struct CompactFloatingWaitingDot: View {
     }
 }
 
-/// Circular context-usage ring button for the top-left floating capsule.
-/// Draws a thin progress arc with centered monospaced used percentage (`35`, `57`), shifting amber/red near limit.
-/// Falls back to a clean info/status button when context usage is unavailable.
-struct CompactContextRingButton: View {
-    let usage: ContextUsage?
-    var connection: ConnectionStatus.Phase = .online
-    var hubRestarting: Bool = false
-    var isWorking: Bool = false
-    var id: String = "compact-floating-context"
-    let action: () -> Void
-
-    var body: some View {
-        Button {
-            Haptics.tap()
-            action()
-        } label: {
-            ZStack {
-                if connection != .online {
-                    ThemedIcon(Theme.Icon.offline)
-                        .font(Theme.Font.captionStrong)
-                        .foregroundStyle(Theme.caution)
-                } else if let usage {
-                    let tone = CompactContextRingTone.resolve(usedPercent: usage.used)
-                    let progress = CompactContextRingTone.progress(usedPercent: usage.used)
-                    Circle()
-                        .stroke(Color.primary.opacity(0.16), lineWidth: Theme.Size.rule)
-                        .padding(Theme.Space.xxs)
-                    Circle()
-                        .trim(from: 0, to: progress)
-                        .stroke(tone.strokeColor, style: StrokeStyle(lineWidth: Theme.Size.rule, lineCap: .round))
-                        .rotationEffect(.degrees(-90))
-                        .padding(Theme.Space.xxs)
-                    Text("\(usage.used)")
-                        .font(Theme.Font.labelStrong)
-                        .monospacedDigit()
-                        .foregroundStyle(tone.textColor)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.7)
-                        .padding(.horizontal, Theme.Space.xs)
-                } else {
-                    if isWorking {
-                        Circle()
-                            .stroke(StatusPalette.working.dot.opacity(0.55), lineWidth: Theme.Size.lineMedium)
-                            .padding(Theme.Space.xxs)
-                    }
-                    ThemedIcon(Theme.Icon.info)
-                        .font(Theme.Font.secondaryMedium)
-                        .foregroundStyle(isWorking ? StatusPalette.working.text : Color.primary)
-                }
-            }
-            .dynamicTypeSize(...DynamicTypeSize.xxLarge)
-            .scaledFrame(width: Theme.Size.wellM, height: Theme.Size.wellM)
-            .contentShape(.circle)
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel(accessibilityText)
-        .accessibilityIdentifier(id)
-    }
-
-    private var accessibilityText: String {
-        if connection != .online {
-            return ConnectionLabel.text(connection, hubRestarting: hubRestarting)
-        }
-        if let usage {
-            return String(localized: "Context \(usage.used)% used, \(usage.left)% left [Compact Floating]")
-        }
-        return String(localized: "Session Info")
-    }
-}
-
-/// Scoped reader for session context usage and working state inside the top-left capsule (P5).
-struct CompactFloatingSessionContextRing: View {
+/// Offline-only connection status indicator for `CompactFloatingTopCapsule`.
+/// Renders nothing when online so the top-left capsule stays uncluttered; when offline or reconnecting,
+/// shows a caution offline icon that opens connection details.
+struct CompactFloatingOfflineStatus: View {
     @Environment(AppModel.self) private var model
-    let key: SessionKey?
     let connection: ConnectionStatus.Phase
-    var id: String = "compact-floating-context"
+    var id: String = "compact-floating-connection"
     let action: () -> Void
 
     var body: some View {
-        let session = key.flatMap { model.session($0) }
-        CompactContextRingButton(
-            usage: ContextUsage(session),
-            connection: connection,
-            hubRestarting: model.hubUpdate?.restarting == true,
-            isWorking: session?.state == .working,
-            id: id,
-            action: action
-        )
+        if CompactFloatingChromeState.showsOfflineConnectionButton(connection: connection) {
+            Button {
+                Haptics.tap()
+                action()
+            } label: {
+                CompactFloatingTopIconLabel(
+                    symbol: Theme.Icon.offline,
+                    tint: Theme.caution,
+                    font: Theme.Font.captionStrong
+                )
+            }
+            .chromeCircleControl(
+                label: ConnectionLabel.text(connection, hubRestarting: model.hubUpdate?.restarting == true),
+                id: id
+            )
+        }
     }
 }
 

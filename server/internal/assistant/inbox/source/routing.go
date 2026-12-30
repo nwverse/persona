@@ -36,8 +36,8 @@ func (d *Desk) RouteRefs(items []*record.InboxItem) map[assistantwire.ExternalRe
 }
 
 // Route applies the routes found to the items that wait for them. unknown says they could not be read: a scoped item then
-// needs the user. own says whether an item is the owner's own writing; it only reads.
-func (d *Desk) Route(items []*record.InboxItem, routes taskapp.ExternalRoutes, unknown bool, own func(*record.InboxItem) bool, now time.Time) {
+// needs the user. owner is the user's name: what they wrote themselves goes no route.
+func (d *Desk) Route(items []*record.InboxItem, routes taskapp.ExternalRoutes, unknown bool, owner string, now time.Time) {
 	d.aside(func(b *Pass) {
 		for _, it := range items {
 			if !it.CheckingRoute() {
@@ -48,7 +48,7 @@ func (d *Desk) Route(items []*record.InboxItem, routes taskapp.ExternalRoutes, u
 			if len(moves) == 0 {
 				continue
 			}
-			if it.VisibilityExcluded || b.Muted(it) != nil || own(it) {
+			if it.VisibilityExcluded || b.Muted(it) != nil || OwnWriting(it, owner, nil) {
 				it.RouteChecked(nil)
 				continue
 			}
@@ -259,14 +259,19 @@ func (d *Desk) Judge(ctx context.Context, work assistantwire.ExternalInboxWork, 
 
 // Gate is the tier the user's own rules and the item decide for what the worker has: "" leaves it to the model. there is
 // false when the Inbox does not have the item; readable says whether its source may be read under the visibility.
-func (d *Desk) Gate(work assistantwire.ExternalInboxWork, visibility *assistantwire.InboxVisibilityConfig, readable func(source string) bool) (tier string, there bool) {
+// For automatic connector work, snapshot the matching cursor under the same lock so
+// the caller can check PR evidence outside the Inbox without observing a different item.
+func (d *Desk) Gate(work assistantwire.ExternalInboxWork, visibility *assistantwire.InboxVisibilityConfig, readable func(source string) bool) (tier string, current *record.InboxItem, there bool) {
 	d.aside(func(b *Pass) {
 		it := b.Item(string(work.InboxID))
 		if there = it != nil; there {
 			tier = b.gate(it, work, visibility, readable)
+			if tier != record.TierNoise && work.ManualTask == "" && it.Last == work.Cursor && it.Connector != nil {
+				current = &record.InboxItem{Kind: it.Kind, UpdatedAt: it.UpdatedAt, Connector: &assistantwire.InboxConnector{URL: it.Connector.URL, HeadOID: it.Connector.HeadOID}}
+			}
 		}
 	})
-	return tier, there
+	return tier, current, there
 }
 
 func (b *Pass) gate(it *record.InboxItem, work assistantwire.ExternalInboxWork, visibility *assistantwire.InboxVisibilityConfig, readable func(string) bool) string {

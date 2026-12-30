@@ -7,6 +7,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexask"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -76,7 +77,7 @@ func (c codexSend) deliver(ctx context.Context, pane string) error {
 	} else if err = n.prompt(ctx, pane, text); errors.Is(err, host.ErrAgentBlocked) {
 		// herdr refuses to prompt a Codex with an async question open; its box (checked above) takes the message.
 		err = n.codexType(ctx, pane, text, func(draft, pasted string) bool {
-			return stillPrompted(draft, pasted) || codexask.Pasted(draft, pasted, codexstart.FirstPromptShown)
+			return claude.StillPrompted(draft, pasted) || codexask.Pasted(draft, pasted, codexstart.FirstPromptShown)
 		})
 	}
 	if err := n.promptFailed(id, pane, err); err != nil {
@@ -91,56 +92,66 @@ func (c codexSend) deliver(ctx context.Context, pane string) error {
 	return nil
 }
 
-// codexPasteSubmit pastes text into Codex's box (checked empty by codexReady) and presses Enter once, when two looks in
-// a row show all of it there (codexstart.BoxShows): the keys have stopped coming, so the Enter is not taken into the
-// paste. If the box does not show the text in time, nothing is pressed and delivery is unknown.
+// codexPasteSubmit pastes text into Codex's box (checked empty by codexReady) and presses Enter once two looks in a
+// row show all of it there (codexstart.BoxShows).
 func (n *Node) codexPasteSubmit(ctx context.Context, pane, text string) error {
+	return n.codexPasteSubmitKey(ctx, pane, text, nil)
+}
+
+func (n *Node) codexPasteSubmitKey(ctx context.Context, pane, text string, submitKey func(screen.CodexScreen) string) error {
+	showWait := n.codexPaste.ShowWait(text)
+	if showWait <= 0 {
+		showWait = codexstart.DefaultPasteTiming().ShowWait(text)
+	}
 	return codexstart.PasteSubmit(ctx, pane, text, codexstart.PasteSubmitPorts{
 		SendText:      n.sendText,
 		SendKeys:      n.sendKeys,
 		Paste:         func(s string) string { return pasteStart + s + pasteEnd },
 		InertControls: inertControls,
 		Screen:        n.codexScreen,
-		OnError: func(pane string, err error) {
-			if errors.Is(err, errTerminalFinished) {
-				n.refreshFinishedHerdrPane(pane)
-			}
-		},
-		Uncertain: uncertain,
+		OnError:       n.codexComposerError,
+		Uncertain:     uncertain,
 		PasteUnseen: func(ctx context.Context, wait time.Duration) error {
 			return errors.New(i18n.T(i18n.From(ctx), "node-terminal-input.codex_paste_unseen",
 				i18n.Args{"seconds": max(1, int(wait.Round(time.Second).Seconds()))}))
 		},
-		Wait:     sleepCtx,
-		ShowWait: n.codexPaste.ShowWait(text),
-		Step:     codexStep,
+		Wait:      sleepCtx,
+		ShowWait:  showWait,
+		Step:      codexStep,
+		SubmitKey: submitKey,
 	})
 }
 
-// typeCodexFirst handles only startup, including a waiting row's first message.
-// The skip/replay state machine lives in codexstart.FirstInput; this method
-// binds the node's pane, screen and localization boundaries.
-func (n *Node) typeCodexFirst(ctx context.Context, pane, prompt string) error {
-	return codexstart.FirstInput(ctx, pane, prompt, codexstart.FirstInputPorts{
-		Ready: func(ctx context.Context, pane string) error { return n.codexReady(ctx, pane, true) },
+func (n *Node) codexFirstInputPorts(ctx context.Context, confirmTimeout time.Duration) codexstart.FirstInputPorts {
+	return codexstart.FirstInputPorts{
+		CanTypeText: n.canTypeText,
+		Ready:       func(ctx context.Context, pane string) error { return n.codexReady(ctx, pane, true) },
 		ReadVisible: func(ctx context.Context, pane string) (string, error) {
 			return n.readPane(ctx, pane, "visible", screen.DialogLines)
 		},
 		SkipUpdateKeys: codexask.SkipUpdateKeys,
 		SendKeys:       n.sendKeys,
 		SendText:       n.sendText,
+		Prompt:         n.hostPrompt,
 		Paste:          func(prompt string) string { return pasteStart + prompt + pasteEnd },
 		InertControls:  inertControls,
 		Screen:         n.codexScreen,
+		OnError:        n.codexComposerError,
 		Uncertain:      uncertain,
+		NotDelivered:   func(err error) bool { return errors.Is(err, host.ErrNotDelivered) },
 		PromptUnconfirmed: func(view string) error {
-			return uncertain(errors.New(i18n.T(i18n.Default, "node-codex-start.paste_unconfirmed", i18n.Args{"view": view})))
+			return uncertain(errors.New(i18n.T(i18n.From(ctx), "node-codex-start.paste_unconfirmed", i18n.Args{"view": view})))
 		},
 		Wait:           sleepCtx,
-		ConfirmTimeout: 4*time.Second + codexDialogPause,
+		ConfirmTimeout: confirmTimeout,
 		DialogPause:    codexDialogPause,
 		Step:           codexStep,
-	})
+	}
+}
+
+// typeCodexFirst handles only startup, including a waiting row's first message.
+func (n *Node) typeCodexFirst(ctx context.Context, pane, prompt string) error {
+	return codexstart.FirstInput(ctx, pane, prompt, n.codexFirstInputPorts(ctx, 4*time.Second+codexDialogPause))
 }
 
 // The refusal cadence constant and line renderer live in

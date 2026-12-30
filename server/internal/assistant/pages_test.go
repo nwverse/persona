@@ -19,10 +19,12 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/navprefs"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/settings/processpolicy"
+	"github.com/nwverse/persona/server/internal/assistant/settings/timezone"
 	"github.com/nwverse/persona/server/internal/assistant/views"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -105,7 +107,8 @@ func pagesTestService(t *testing.T, also ...func(string, ...any)) (*Service, *pa
 	s := withSettings(t, f, New(Options{Hub: &hubOver{Hub: f, broadcast: hub.broadcast, appCall: hub.appCall}, Store: func() Store { return st }, Logf: logf}))
 	setSettings(t, s, func(v *Settings) {
 		on := true
-		*v = Settings{MachineID: "server", MainMachineID: "server", Main: "main-1", Timezone: "UTC", Dashboards: &on}
+		*v = Settings{MachineID: "server", MainMachineID: "server", Main: "main-1", Zone: timezone.Named("UTC")}
+		v.Pages.Turn(on)
 	})
 	return s, hub, database
 }
@@ -460,7 +463,7 @@ func TestPageTapRedirectAndRetry(t *testing.T) {
 // The switch: off until the owner turns it on, from a device with full access; each change tells the apps.
 func TestPagesSwitch(t *testing.T) {
 	s, hub, _ := pagesTestService(t)
-	setSettings(t, s, func(v *Settings) { v.Dashboards = nil })
+	setSettings(t, s, func(v *Settings) { v.Pages = views.DashboardSettings{} })
 	request := func(method, body, role string) (int, map[string]any) {
 		r := httptest.NewRequest(method, "/api/v1/assistant", strings.NewReader(body))
 		if role != "" {
@@ -594,10 +597,10 @@ func TestPageToolCallers(t *testing.T) {
 		v.Leaders = []string{"lead-1"}
 		v.BackgroundSupervisor, v.BackgroundSupervisorMachineID = "bg-1", "server"
 	})
-	s.originSet(ctx, "server", "inbox-1", OriginInbox, "item-1", "")
-	s.originSet(ctx, "server", "lark-1", OriginLarkAgent, "lark", "lark")
-	s.originSet(ctx, "server", "ext-1", OriginExtension, "", "sample-ext")
-	s.originSet(ctx, "server", "opened-1", OriginUser, "", "sample-ext") // opened by an extension's token
+	s.originSet(ctx, "server", "inbox-1", conversationhistory.OriginInbox, "item-1", "")
+	s.originSet(ctx, "server", "lark-1", conversationhistory.OriginLarkAgent, "lark", "lark")
+	s.originSet(ctx, "server", "ext-1", conversationhistory.OriginExtension, "", "sample-ext")
+	s.originSet(ctx, "server", "opened-1", conversationhistory.OriginUser, "", "sample-ext") // opened by an extension's token
 	if err := s.guestSet(ctx, "server", "guest-1", []string{"lark_agent_reply"}); err != nil {
 		t.Fatal(err)
 	}
@@ -665,7 +668,7 @@ func TestPageToolCallers(t *testing.T) {
 	s.id = ""
 	// Dashboards off: nobody; an open conversation's list is made again (its discovery cursor moves)
 	on := guardDiscoveryCursorForTest(s, ctx, "server", "main-1", true, "base")
-	setSettings(t, s, func(v *Settings) { v.Dashboards = nil })
+	setSettings(t, s, func(v *Settings) { v.Pages = views.DashboardSettings{} })
 	if pageListed(s, "server", "main-1") {
 		t.Fatal("listed while Dashboards are off")
 	}
@@ -975,7 +978,7 @@ func TestPageOfferChoices(t *testing.T) {
 
 	// Dashboards off: nothing kept, the card not answered
 	off, offCard := createPage(t, s, database, "conv-2", "Plants")
-	setSettings(t, s, func(v *Settings) { v.Dashboards = nil })
+	setSettings(t, s, func(v *Settings) { v.Pages = views.DashboardSettings{} })
 	if code, out := postCardAction(t, s, "conv-2", offCard, views.PageOfferKeep); code != http.StatusConflict || out["code"] != "dashboards_off" {
 		t.Fatalf("off: %d %v", code, out)
 	}
@@ -1184,13 +1187,15 @@ func TestDashboardsEndToEnd(t *testing.T) {
 	w := httptest.NewRecorder()
 	s.ServeHTTP(w, r)
 	var feed struct {
-		Items []FeedItem `json:"items"`
+		Items []assistantwire.FeedItem `json:"items"`
 	}
 	if err := json.Unmarshal(w.Body.Bytes(), &feed); err != nil || w.Code != http.StatusOK {
 		t.Fatalf("feed: %d %v", w.Code, err)
 	}
 	p, _ := database.AssistantPage(context.Background(), id)
-	if !slices.ContainsFunc(feed.Items, func(it FeedItem) bool { return it.Kind == assistantwire.FeedView && it.Ref == p.OfferView }) {
+	if !slices.ContainsFunc(feed.Items, func(it assistantwire.FeedItem) bool {
+		return it.Kind == assistantwire.FeedView && it.Ref == p.OfferView
+	}) {
 		t.Fatalf("the preview is in the feed: %+v", feed.Items)
 	}
 

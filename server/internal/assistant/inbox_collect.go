@@ -3,7 +3,6 @@ package assistant
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -19,7 +18,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/inboxrun"
 	"github.com/nwverse/persona/server/internal/assistant/inboxview"
 	"github.com/nwverse/persona/server/internal/assistant/models"
-	"github.com/nwverse/persona/server/internal/assistant/repository"
+	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/assistant/urgentcall"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
@@ -28,28 +27,8 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// larkRequestAccount sets a Feishu item's OLAccount for the lark.account the hub runs with now.
-func (b *inboxBook) larkRequestAccount(it *record.InboxItem) {
-	if it.Lark == nil {
-		return
-	}
-	it.Lark.OLAccount = 0
-	if a := larkItemAccount(it); a != b.larkDefault() {
-		it.Lark.OLAccount = a
-	}
-}
-
 // larkDefault is the lark.account the hub runs with now.
 func (b *inboxBook) larkDefault() int { return max(int(b.larkAccount.Load()), 1) }
-
-// larkItemAccount is the gateway account a Feishu item came from; zero in rows from before accounts were recorded
-// is account 1.
-func larkItemAccount(it *record.InboxItem) int {
-	if it.Lark == nil {
-		return 0
-	}
-	return max(it.Lark.AccountID, 1)
-}
 
 // InboxCollected is inbox.collected: what one collection of the hub read. It applies what changed; the items a
 // plugin's connector starts enter the list once triaged (admitInbox, in the background): until then nothing lists,
@@ -120,7 +99,7 @@ func (s *Service) InboxCollected(ctx context.Context, r assistantwire.InboxRound
 		if it.Connector.Oncall != nil {
 			oncallInputs = append(oncallInputs, urgentcall.NewOncallInput(it.ID, it.Source, it.Title, it.Summary, it.Preview, it.Connector.Oncall,
 				it.Connector.OwnerAssigned, it.Connector.Oncall.Mentioned,
-				it.DoneAt != nil || it.Read || it.OwnerResponse != nil || it.SettledOf != ""))
+				it.DoneAt != nil || it.Read || it.OwnerResponse != nil || it.SettledOf != "", it.FromTrustedSource()))
 		}
 	}
 	if len(oncallCandidates) > 0 {
@@ -255,7 +234,8 @@ func (s *Service) collectSource(ctx context.Context, src assistantwire.InboxSour
 	if !src.Counts {
 		things = inboxview.WithoutCounts(things)
 	}
-	changed = append(changed, b.sources.Things(src.ID, src.Name, things, own, time.Now())...)
+	b.AliasActivityMoves(ctx, assistantwire.InboxSource{ID: src.ID, Things: things, Trusted: src.Trusted}, s.matchesCIActivity)
+	changed = append(changed, b.sources.Things(src.ID, src.Name, things, own, time.Now(), src.Trusted)...)
 	if src.Settles {
 		changed = append(changed, s.settleConnector(ctx, src.ID)...)
 	}
@@ -366,13 +346,7 @@ func (s *Service) inboxReplayItems(chatID string, messageIDs []string) (string, 
 		Items []record.InboxItem `json:"items"`
 	}
 	out := result{Items: []record.InboxItem{}}
-	for _, it := range s.inbox.sources.Copies(func(it *record.InboxItem) bool {
-		if it.Source != "larkcli" || it.Connector == nil {
-			return false
-		}
-		_, ok := wanted[inboxview.LarkReplayMessage(base, it.Connector.Thread, it.Last)]
-		return ok
-	}) {
+	for _, it := range s.inbox.sources.Replayed(base, wanted) {
 		listed := it.Listed()
 		listed.Context = it.Context
 		out.Items = append(out.Items, listed)
@@ -384,92 +358,52 @@ func (s *Service) inboxReplayItems(chatID string, messageIDs []string) (string, 
 	return string(raw), nil
 }
 
-// publishReviewConflict supplements missing forge notifications, without a second
-// poller or delivery path. Each URL/head has its own durable receipt; recovery or
-// another task observing the same head never creates another notification.
-func (s *Service) publishReviewConflict(ctx context.Context, todoID string, status TodoPRStatus) error {
+// Only a positive mergeability observation can rearm a conflict.
+func (s *Service) publishReviewConflict(ctx context.Context, todoID string, status stages.TodoPRStatus) error {
+	if status.Mergeable && !status.Conflicts && status.State == "open" && status.HeadOID != "" && status.BaseOID != "" {
+		return s.inbox.ObserveClean(ctx, status.URL, status.HeadOID, status.BaseOID, status.CheckedAt)
+	}
 	if !inboxcontext.ReviewConflictPublishable(status.Own, status.State, status.Conflicts, status.HeadOID, status.BaseOID) {
 		return nil
 	}
 	t, ok := s.todoNow(todoID)
-	if !ok || !taskOpen(t) {
+	if !ok || !taskOpen(t) || !slices.ContainsFunc(append([]string{t.PRURL}, t.PRs...), func(u string) bool { return normalizePRKey(u) == normalizePRKey(status.URL) }) {
 		return nil
 	}
 	excluded, err := s.stagePRExclusions(ctx, todoID)
 	if err != nil || excluded[normalizePRKey(status.URL)] {
 		return err
 	}
-	if !slices.ContainsFunc(append([]string{t.PRURL}, t.PRs...), func(u string) bool { return normalizePRKey(u) == normalizePRKey(status.URL) }) { // its own PR alone
-		return nil
-	}
-	identity, link, err := repository.ParseTaskLink(status.URL)
-	if err != nil || link.Kind != "pull_request" {
-		return nil
-	}
-	at := status.CheckedAt
-	if at.IsZero() {
-		at = time.Now().UTC()
-	}
-	thing := inboxcontext.ReviewConflict(s.lang(ctx), link.CanonicalURL, identity.Path, status.Title, status.HeadOID, status.BaseOID, at)
-	_, err = s.publishSyntheticInbox(ctx, identity.Provider, "review_conflict", link.CanonicalURL+"\n"+status.HeadOID, thing)
-	return err
+	return inboxcontext.PublishConflict(ctx, s.lang(ctx), status.URL, status.Title, status.HeadOID, status.BaseOID, status.CheckedAt, s.publishSyntheticInbox)
 }
 
 func (s *Service) publishDeploymentSkip(ctx context.Context, f assistantwire.DeploymentFailure, now time.Time) (string, error) {
-	identityKey, thing, err := inboxcontext.DeploymentSkip(f, now, s.lang(ctx))
-	if err != nil {
-		return "", err
-	}
-	added, err := s.publishSyntheticInbox(ctx, inboxPostSource, inboxcontext.DeploymentSkipKind, identityKey, thing)
-	if err != nil {
-		return "", err
-	}
-	if added {
-		return "inbox_recorded", nil
-	}
-	return "inbox_duplicate", nil
+	return inboxcontext.PublishDeploymentSkip(ctx, f, now, s.lang(ctx), inboxPostSource, s.publishSyntheticInbox)
 }
 
-func (s *Service) publishSyntheticInbox(ctx context.Context, from, kind, identity string, thing connector.InboxThing) (bool, error) {
+func (s *Service) publishSyntheticInbox(ctx context.Context, source, identity, base string, thing connector.InboxThing) (bool, error) {
 	if err := s.inboxReady(ctx); err != nil {
 		return false, err
 	}
-	b := &s.inbox
-	defer b.OneRound()()
-	key := fmt.Sprintf("inbox.%s.%x", kind, sha256.Sum256([]byte(identity)))
-	st := s.store()
-	if st == nil {
-		return false, fmt.Errorf("synthetic Inbox item requires persistent storage")
-	}
-	var receipt time.Time
-	if _, err := st.Setting(ctx, key, &receipt); err != nil {
-		return false, err
-	}
-	forward := s.inboxTodoForwardOn(ctx)
-	if !receipt.IsZero() {
-		if forward {
-			s.forwardInboxSoon(ctx)
-		}
-		return false, nil
-	}
-	s.inbox.SyncRuleVisibility(ctx)
-	changed := b.sources.Synthetic(from, thing, s.externalInboxDB() != nil)
-	// Resolve scoped-source admission just like an ordinary collection. Until
-	// this finishes, externalChecking deliberately excludes legacy forwarding.
-	s.prepareExternalInbox(ctx, changed)
-	changed, writes := b.sources.FinishSynthetic(changed, thing.At)
-	if failed := s.inbox.SaveUndo(ctx, changed, s.inbox.UndoWrites(writes, "synthetic Inbox item")); len(failed) != 0 {
-		return false, fmt.Errorf("synthetic Inbox item could not be saved")
-	}
-	s.observeCriterionInboxEvents(ctx, s.inbox.SavedItems(changed, nil))
-	if err := st.PutSetting(ctx, key, thing.At); err != nil {
-		return false, err
-	}
-	s.logf("inbox: synthesized %s %s item=%s forwarding=%t", kind, thing.URL, source.ItemID(from, thing.Thread, thing.Last), forward)
-	if forward {
+	defer s.inbox.OneRound()()
+	added, err := inboxcontext.PublishSynthetic(ctx, s.store(), identity, base, thing, func(event connector.InboxThing) error {
+		return s.saveSyntheticInbox(ctx, source, event)
+	})
+	if err == nil && s.inboxTodoForwardOn(ctx) {
 		s.forwardInboxSoon(ctx)
 	}
-	return true, nil
+	return added, err
+}
+
+func (s *Service) saveSyntheticInbox(ctx context.Context, from string, thing connector.InboxThing) error {
+	s.inbox.SyncRuleVisibility(ctx)
+	saved, err := s.inbox.sources.SaveSynthetic(ctx, from, thing, s.externalInboxDB() != nil, s.prepareExternalInbox)
+	if err != nil {
+		return err
+	}
+	s.observeCriterionInboxEvents(ctx, saved)
+	s.logf("inbox: synthesized %s %s item=%s", thing.Kind, thing.URL, source.ItemID(from, thing.Thread, thing.Last))
+	return nil
 }
 
 // translationAllowed says whether the mail still is the one to translate, and may go to a model.

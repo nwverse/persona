@@ -5,10 +5,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 )
 
 // Envelope is an event or callback as delivered (schema 2.0).
@@ -483,58 +486,955 @@ func mentionName(id string, mentions []Mention) string {
 }
 
 // cardLabel starts what a card reads as; a card with no text is the label alone.
-const cardLabel = "[卡片]"
+const (
+	cardLabel        = "[卡片]"
+	maxCardWalkDepth = 12
+	maxTableColumns  = 50
+)
 
-// cardText reads a card someone sent or forwarded. Received, a card is {"title","elements":[[node…]…]}: the title is
-// the first line and each row one line, its nodes rendered like a post's (its pictures are not downloaded). Any other
-// shape gives every "title" / "content" / "text" string, walked in key order so it reads the same every time.
+var (
+	cardFontTagRe    = regexp.MustCompile(`(?i)<font\b[^<>]*>|</font\s*>`)
+	cardAtTagRe      = regexp.MustCompile(`(?is)<at\b([^<>]*?)(?:/>|>(.*?)</at\s*>)`)
+	cardAtAttrRe     = regexp.MustCompile(`(?i)\b([a-z_][a-z0-9_-]*)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>` + "`" + `/]+))`)
+	cardMentionKeyRe = regexp.MustCompile(`@_user_\d+$`)
+	cardLineBreakRe  = regexp.MustCompile(`[\r\n]+`)
+)
+
+// cardText reads a card someone sent or forwarded. Real-time events may wrap the authored card
+// JSON inside a single "user_dsl" string. Received Format A cards ({"title","elements":[[node…]…]})
+// render each row like a post; Card 1.0/2.0 cards walk header, body, elements, tables and links in
+// deterministic reading order; any other JSON falls back to sorted-key text collection.
 func cardText(content string, mentions []Mention) string {
-	var card struct {
-		Title    string       `json:"title"`
-		Elements [][]richNode `json:"elements"`
+	raw := content
+	unwrappedDSL := false
+	// Unwrap at most one user_dsl layer so nested user_dsl strings cannot recurse unboundedly.
+	var dslWrap struct {
+		UserDSL string `json:"user_dsl"`
 	}
-	if json.Unmarshal([]byte(content), &card) == nil && (card.Title != "" || card.Elements != nil) {
+	if json.Unmarshal([]byte(raw), &dslWrap) == nil && strings.TrimSpace(dslWrap.UserDSL) != "" {
+		var inner map[string]any
+		if json.Unmarshal([]byte(dslWrap.UserDSL), &inner) == nil && len(inner) > 0 {
+			raw = dslWrap.UserDSL
+			unwrappedDSL = true
+		}
+	}
+
+	// Format A received card fast-path: {"title","elements":[[richNode…]…]}.
+	// Skip when structured Card 1.0/2.0 keys are present so header/body/schema are not bypassed.
+	var card struct {
+		Title        string          `json:"title"`
+		Elements     [][]richNode    `json:"elements"`
+		Schema       string          `json:"schema"`
+		Header       json.RawMessage `json:"header"`
+		Body         json.RawMessage `json:"body"`
+		I18nElements json.RawMessage `json:"i18n_elements"`
+		CardLink     json.RawMessage `json:"card_link"`
+	}
+	if json.Unmarshal([]byte(raw), &card) == nil &&
+		(card.Title != "" || card.Elements != nil) &&
+		card.Schema == "" &&
+		!hasJSONObjectOrArray(card.Header) &&
+		!hasJSONObjectOrArray(card.Body) &&
+		!hasJSONObjectOrArray(card.I18nElements) &&
+		!hasJSONObjectOrArray(card.CardLink) {
 		var lines []string
-		if t := strings.TrimSpace(card.Title); t != "" {
+		if t := strings.TrimSpace(cleanCardText(card.Title, mentions)); t != "" {
 			lines = append(lines, t)
 		}
 		for _, row := range card.Elements {
 			var b strings.Builder
 			writeNodes(&b, row, mentions, nil)
-			if line := strings.TrimSpace(b.String()); line != "" {
+			if line := strings.TrimSpace(cleanCardText(b.String(), mentions)); line != "" {
 				lines = append(lines, line)
 			}
 		}
-		return strings.TrimSpace(cardLabel + " " + strings.Join(lines, "\n"))
+		return finalizeCardText(strings.Join(lines, "\n"))
 	}
+
 	var v any
-	if json.Unmarshal([]byte(content), &v) != nil {
+	if json.Unmarshal([]byte(raw), &v) != nil {
 		return cardLabel
 	}
-	var parts []string
-	var walk func(any)
-	walk = func(x any) {
-		switch t := x.(type) {
-		case map[string]any:
-			for _, k := range []string{"title", "content", "text"} {
-				if s, ok := t[k].(string); ok && strings.TrimSpace(s) != "" {
-					parts = append(parts, strings.TrimSpace(s))
-				}
-			}
-			for _, k := range slices.Sorted(maps.Keys(t)) {
-				if _, isStr := t[k].(string); isStr && (k == "title" || k == "content" || k == "text") {
-					continue
-				}
-				walk(t[k])
-			}
-		case []any:
-			for _, sub := range t {
-				walk(sub)
+	if m, ok := v.(map[string]any); ok {
+		if isStructuredCardMap(m) {
+			var lines []string
+			collectCardLines(m, &lines, mentions, 0)
+			return finalizeCardText(strings.Join(lines, "\n"))
+		}
+		if unwrappedDSL {
+			if _, hasNestedDSL := m["user_dsl"]; hasNestedDSL {
+				return cardLabel
 			}
 		}
 	}
-	walk(v)
-	return strings.TrimSpace(cardLabel + " " + strings.Join(parts, " "))
+	var parts []cardFallbackPart
+	walkCardFallback(v, &parts, mentions, 0)
+	return finalizeCardText(joinCardFallbackParts(parts))
+}
+
+func finalizeCardText(body string) string {
+	body = strings.TrimSpace(stripCardFontTags(body))
+	if body == "" {
+		return cardLabel
+	}
+	return cardLabel + " " + body
+}
+
+func hasJSONObjectOrArray(raw json.RawMessage) bool {
+	s := strings.TrimSpace(string(raw))
+	return len(s) > 0 && (s[0] == '{' || s[0] == '[')
+}
+
+func isStructuredCardMap(m map[string]any) bool {
+	if s, ok := m["schema"].(string); ok && strings.TrimSpace(s) != "" {
+		return true
+	}
+	if _, ok := m["header"].(map[string]any); ok {
+		return true
+	}
+	if _, ok := m["body"].(map[string]any); ok {
+		return true
+	}
+	if _, ok := m["elements"].([]any); ok {
+		return true
+	}
+	if _, ok := m["i18n_elements"].(map[string]any); ok {
+		return true
+	}
+	if tag, ok := m["tag"].(string); ok && strings.TrimSpace(tag) != "" {
+		return true
+	}
+	if _, ok := m["card_link"]; ok {
+		return true
+	}
+	return false
+}
+
+var (
+	cardHandledKeys = map[string]struct{}{
+		"header":        {},
+		"title":         {},
+		"content":       {},
+		"text":          {},
+		"label":         {},
+		"placeholder":   {},
+		"alt":           {},
+		"body":          {},
+		"fields":        {},
+		"elements":      {},
+		"i18n_elements": {},
+		"columns":       {},
+		"actions":       {},
+		"options":       {},
+		"extra":         {},
+		"confirm":       {},
+	}
+
+	// cardIgnoredMetadataKeys excludes non-prose technical metadata keys from
+	// generic composite recursion so callback payloads, styling, icons, links,
+	// and raw account IDs never leak into card text.
+	cardIgnoredMetadataKeys = map[string]struct{}{
+		"tag":                {},
+		"type":               {},
+		"name":               {},
+		"value":              {},
+		"color":              {},
+		"width":              {},
+		"height":             {},
+		"config":             {},
+		"style":              {},
+		"behaviors":          {},
+		"multi_url":          {},
+		"card_link":          {},
+		"icon":               {},
+		"ud_icon":            {},
+		"prefix_icon":        {},
+		"suffix_icon":        {},
+		"schema":             {},
+		"border":             {},
+		"header_style":       {},
+		"checked_style":      {},
+		"background_style":   {},
+		"text_style":         {},
+		"text_size":          {},
+		"text_color":         {},
+		"text_align":         {},
+		"padding":            {},
+		"margin":             {},
+		"corner_radius":      {},
+		"border_color":       {},
+		"border_style":       {},
+		"flex_mode":          {},
+		"horizontal_spacing": {},
+		"vertical_spacing":   {},
+		"horizontal_align":   {},
+		"vertical_align":     {},
+		"direction":          {},
+		"weight":             {},
+		"size":               {},
+		"mode":               {},
+		"template":           {},
+		"i18n":               {},
+		"user_dsl":           {},
+		"persons":            {},
+		"user_ids":           {},
+		"open_ids":           {},
+		"union_ids":          {},
+		"id":                 {},
+		"element_id":         {},
+		"user_id":            {},
+		"open_id":            {},
+		"union_id":           {},
+		"mention_key":        {},
+		"img_key":            {},
+		"image_key":          {},
+		"file_key":           {},
+		"token":              {},
+		"href":               {},
+		"url":                {},
+		"default_url":        {},
+		"pc_url":             {},
+		"android_url":        {},
+		"ios_url":            {},
+		"data_type":          {},
+		"form_value":         {},
+		"input_value":        {},
+		"initial_option":     {},
+		"initial_options":    {},
+		"initial_value":      {},
+		"default_value":      {},
+	}
+)
+
+func isCardComposite(v any) bool {
+	switch v.(type) {
+	case map[string]any, []any:
+		return true
+	default:
+		return false
+	}
+}
+
+func isCardUnmodeledCompositeKey(key string, val any) bool {
+	if !isCardComposite(val) {
+		return false
+	}
+	if _, handled := cardHandledKeys[key]; handled {
+		return false
+	}
+	if _, ignored := cardIgnoredMetadataKeys[strings.ToLower(key)]; ignored {
+		return false
+	}
+	return true
+}
+
+func collectCardComposite(val any, lines *[]string, mentions []Mention, depth int) {
+	switch c := val.(type) {
+	case map[string]any:
+		collectCardLines(c, lines, mentions, depth)
+	case []any:
+		for _, child := range c {
+			collectCardLines(child, lines, mentions, depth)
+		}
+	}
+}
+
+func collectCardLines(node any, lines *[]string, mentions []Mention, depth int) {
+	if depth > maxCardWalkDepth {
+		return
+	}
+	switch n := node.(type) {
+	case []any:
+		collectCardInlineArray(n, lines, mentions, depth)
+	case map[string]any:
+		tag := strings.ToLower(strings.TrimSpace(cardString(n["tag"])))
+		if tag == "table" {
+			collectCardTableLines(n, lines, mentions)
+			return
+		}
+		header, _ := n["header"].(map[string]any)
+		var headerTitle string
+		if header != nil {
+			headerTitle = strings.TrimSpace(cleanCardText(cardTextValue(header["title"]), mentions))
+		}
+		title := firstNonEmptyTrimmed(
+			strings.TrimSpace(cleanCardText(cardTextValue(n["title"]), mentions)),
+			headerTitle,
+		)
+		if title != "" {
+			*lines = append(*lines, title)
+		}
+		if header != nil {
+			if subtitle := strings.TrimSpace(cleanCardText(cardTextValue(header["subtitle"]), mentions)); subtitle != "" {
+				*lines = append(*lines, subtitle)
+			}
+			if tags, ok := header["text_tag_list"].([]any); ok {
+				for _, rawTag := range tags {
+					if tm, ok := rawTag.(map[string]any); ok {
+						if txt := strings.TrimSpace(cleanCardText(cardTextValue(tm["text"]), mentions)); txt != "" {
+							*lines = append(*lines, txt)
+						}
+					}
+				}
+			}
+		}
+		if direct := strings.TrimSpace(extractCardNodeText(n, mentions)); direct != "" {
+			*lines = append(*lines, direct)
+		}
+		for _, key := range []string{"label", "placeholder", "alt"} {
+			if val, ok := n[key]; ok {
+				if txt := strings.TrimSpace(cleanCardText(cardTextValue(val), mentions)); txt != "" {
+					*lines = append(*lines, txt)
+				} else if isCardComposite(val) {
+					collectCardComposite(val, lines, mentions, depth+1)
+				}
+			}
+		}
+		if body, ok := n["body"]; ok {
+			collectCardComposite(body, lines, mentions, depth+1)
+		}
+		for _, key := range []string{"fields", "elements", "columns", "actions", "options"} {
+			if val, ok := n[key]; ok && isCardComposite(val) {
+				collectCardComposite(val, lines, mentions, depth+1)
+			} else if key == "elements" {
+				if i18nElems, ok := n["i18n_elements"].(map[string]any); ok {
+					for _, child := range pickCardI18nSlice(i18nElems) {
+						collectCardLines(child, lines, mentions, depth+1)
+					}
+				}
+			}
+		}
+		if extra, ok := n["extra"]; ok {
+			collectCardComposite(extra, lines, mentions, depth+1)
+		}
+		if confirm, ok := n["confirm"]; ok {
+			if isCardComposite(confirm) {
+				collectCardComposite(confirm, lines, mentions, depth+1)
+			} else if txt := strings.TrimSpace(cleanCardText(cardTextValue(confirm), mentions)); txt != "" {
+				*lines = append(*lines, txt)
+			}
+		}
+		for _, key := range slices.Sorted(maps.Keys(n)) {
+			val := n[key]
+			if !isCardUnmodeledCompositeKey(key, val) {
+				continue
+			}
+			collectCardComposite(val, lines, mentions, depth+1)
+		}
+	}
+}
+
+func collectCardInlineArray(items []any, lines *[]string, mentions []Mention, depth int) {
+	var row strings.Builder
+	prevWasAt := false
+	flush := func() {
+		if s := strings.TrimSpace(row.String()); s != "" {
+			*lines = append(*lines, s)
+		}
+		row.Reset()
+		prevWasAt = false
+	}
+	for _, item := range items {
+		switch sub := item.(type) {
+		case map[string]any:
+			if isCardContainerNode(sub) {
+				flush()
+				collectCardLines(sub, lines, mentions, depth+1)
+				continue
+			}
+			part := extractCardNodeText(sub, mentions)
+			if part == "" {
+				continue
+			}
+			isAt := strings.EqualFold(strings.TrimSpace(cardString(sub["tag"])), "at")
+			if row.Len() > 0 {
+				cur := row.String()
+				if (prevWasAt || cardMentionKeyRe.MatchString(cur)) && startsWithCardWordRune(part) {
+					row.WriteByte(' ')
+				}
+			}
+			row.WriteString(part)
+			prevWasAt = isAt
+		case []any:
+			flush()
+			collectCardLines(sub, lines, mentions, depth+1)
+		}
+	}
+	flush()
+}
+
+func isCardContainerNode(m map[string]any) bool {
+	if strings.EqualFold(strings.TrimSpace(cardString(m["tag"])), "table") {
+		return true
+	}
+	for _, key := range []string{
+		"header", "body", "fields", "elements", "i18n_elements",
+		"columns", "actions", "options", "extra", "confirm",
+		"label", "placeholder", "alt",
+	} {
+		if _, ok := m[key]; ok {
+			return true
+		}
+	}
+	for key, val := range m {
+		if isCardUnmodeledCompositeKey(key, val) {
+			return true
+		}
+	}
+	return false
+}
+
+type cardTableColumn struct {
+	name         string
+	label        string
+	dataType     string
+	optionLabels map[string]string
+}
+
+func collectCardTableLines(table map[string]any, lines *[]string, mentions []Mention) {
+	rawCols, okCols := table["columns"].([]any)
+	rawRows, okRows := table["rows"].([]any)
+	if !okCols || !okRows || len(rawCols) == 0 || len(rawRows) == 0 {
+		return
+	}
+	if len(rawCols) > maxTableColumns {
+		rawCols = rawCols[:maxTableColumns]
+	}
+	seen := make(map[string]struct{}, len(rawCols))
+	cols := make([]cardTableColumn, 0, len(rawCols))
+	hasAnyHeader := false
+	for _, item := range rawCols {
+		colMap, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		name := cardString(colMap["name"])
+		if name == "" {
+			continue
+		}
+		if _, dup := seen[name]; dup {
+			continue
+		}
+		dataType := strings.TrimSpace(cardString(colMap["data_type"]))
+		// Person cells hold raw account IDs (open_id/union_id), not display names.
+		if strings.EqualFold(dataType, "persons") {
+			seen[name] = struct{}{}
+			continue
+		}
+		seen[name] = struct{}{}
+		label := cleanCardTableText(cardTextValue(colMap["display_name"]), mentions)
+		if label != "" {
+			hasAnyHeader = true
+		}
+		cols = append(cols, cardTableColumn{
+			name:         name,
+			label:        label,
+			dataType:     dataType,
+			optionLabels: parseCardTableOptions(colMap["options"], mentions),
+		})
+	}
+	if len(cols) == 0 {
+		return
+	}
+	headerEmitted := false
+	for _, item := range rawRows {
+		rowMap, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		cells := make([]string, len(cols))
+		hasCell := false
+		for i, col := range cols {
+			cell := formatCardTableCell(rowMap[col.name], col.dataType, col.optionLabels, mentions, 0)
+			cells[i] = cell
+			if cell != "" {
+				hasCell = true
+			}
+		}
+		if !hasCell {
+			continue
+		}
+		if !headerEmitted && hasAnyHeader {
+			headers := make([]string, len(cols))
+			for i, col := range cols {
+				headers[i] = col.label
+			}
+			*lines = append(*lines, strings.Join(headers, " | "))
+			headerEmitted = true
+		}
+		*lines = append(*lines, strings.Join(cells, " | "))
+	}
+}
+
+func parseCardTableOptions(raw any, mentions []Mention) map[string]string {
+	opts, ok := raw.([]any)
+	if !ok || len(opts) == 0 {
+		return nil
+	}
+	labels := make(map[string]string, len(opts))
+	for _, item := range opts {
+		optMap, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		label := cleanCardTableText(firstNonEmptyTrimmed(
+			cardTextValue(optMap["text"]),
+			cardTextValue(optMap["label"]),
+		), mentions)
+		if label == "" {
+			continue
+		}
+		for _, keyField := range []string{"name", "value", "key", "id"} {
+			if k := cardString(optMap[keyField]); k != "" {
+				labels[k] = label
+			}
+		}
+	}
+	if len(labels) == 0 {
+		return nil
+	}
+	return labels
+}
+
+func formatCardTableCell(val any, dataType string, optionLabels map[string]string, mentions []Mention, depth int) string {
+	if depth > maxCardWalkDepth || val == nil {
+		return ""
+	}
+	if strings.EqualFold(dataType, "options") {
+		switch x := val.(type) {
+		case string:
+			if label, ok := optionLabels[x]; ok {
+				return label
+			}
+			if label, ok := optionLabels[strings.TrimSpace(x)]; ok {
+				return label
+			}
+			return cleanCardTableText(x, mentions)
+		case map[string]any:
+			if txt := firstNonEmptyTrimmed(
+				cardTextValue(x["text"]),
+				cardTextValue(x["label"]),
+				cardTextValue(x["content"]),
+			); txt != "" {
+				return cleanCardTableText(txt, mentions)
+			}
+			for _, keyField := range []string{"name", "value", "key", "id"} {
+				if k := cardString(x[keyField]); k != "" {
+					if label, ok := optionLabels[k]; ok {
+						return label
+					}
+				}
+			}
+			return ""
+		case []any:
+			out := make([]string, 0, len(x))
+			for _, item := range x {
+				if s := formatCardTableCell(item, dataType, optionLabels, mentions, depth+1); s != "" {
+					out = append(out, s)
+				}
+			}
+			return strings.Join(out, ", ")
+		case float64:
+			s := strconv.FormatFloat(x, 'f', -1, 64)
+			if label, ok := optionLabels[s]; ok {
+				return label
+			}
+			return s
+		case bool:
+			return strconv.FormatBool(x)
+		default:
+			return ""
+		}
+	}
+	switch x := val.(type) {
+	case string:
+		return cleanCardTableText(x, mentions)
+	case float64:
+		return strconv.FormatFloat(x, 'f', -1, 64)
+	case bool:
+		return strconv.FormatBool(x)
+	case map[string]any:
+		return cleanCardTableText(extractCardNodeText(x, mentions), mentions)
+	case []any:
+		out := make([]string, 0, len(x))
+		for _, item := range x {
+			if s := formatCardTableCell(item, dataType, optionLabels, mentions, depth+1); s != "" {
+				out = append(out, s)
+			}
+		}
+		return strings.Join(out, ", ")
+	default:
+		return ""
+	}
+}
+
+func cleanCardTableText(s string, mentions []Mention) string {
+	s = cleanCardText(s, mentions)
+	s = nameMentionKeys(s, mentions)
+	s = stripCardFontTags(s)
+	s = cardLineBreakRe.ReplaceAllString(s, " ")
+	s = strings.ReplaceAll(s, "|", `\|`)
+	return strings.TrimSpace(s)
+}
+
+func extractCardNodeText(rec map[string]any, mentions []Mention) string {
+	tag := strings.ToLower(strings.TrimSpace(cardString(rec["tag"])))
+	if tag == "at" {
+		return formatCardAtNode(rec, mentions)
+	}
+	text := firstNonEmptyRaw(
+		cardString(rec["content"]),
+		cardString(rec["text"]),
+		cardTextValue(rec["text"]),
+		cardTextValue(rec["content"]),
+	)
+	text = cleanCardText(text, mentions)
+	return cardTextWithAddress(text, cardLinkHref(rec, tag))
+}
+
+func cardLinkHref(rec map[string]any, tag string) string {
+	switch tag {
+	case "a":
+		return strings.TrimSpace(cardString(rec["href"]))
+	case "button":
+		if behaviors, ok := rec["behaviors"].([]any); ok {
+			for _, raw := range behaviors {
+				bm, ok := raw.(map[string]any)
+				if !ok || !strings.EqualFold(strings.TrimSpace(cardString(bm["type"])), "open_url") {
+					continue
+				}
+				if u := firstNonEmptyTrimmed(
+					cardString(bm["default_url"]),
+					cardString(bm["url"]),
+					cardString(bm["pc_url"]),
+					cardString(bm["android_url"]),
+					cardString(bm["ios_url"]),
+				); u != "" {
+					return u
+				}
+			}
+		}
+		if u := strings.TrimSpace(cardString(rec["url"])); u != "" {
+			return u
+		}
+		if multi, ok := rec["multi_url"].(map[string]any); ok {
+			return firstNonEmptyTrimmed(
+				cardString(multi["default_url"]),
+				cardString(multi["url"]),
+				cardString(multi["pc_url"]),
+				cardString(multi["android_url"]),
+				cardString(multi["ios_url"]),
+			)
+		}
+	}
+	return ""
+}
+
+func cardTextWithAddress(text, href string) string {
+	href = strings.TrimSpace(href)
+	if href == "" {
+		return text
+	}
+	label := strings.TrimSpace(text)
+	if label == "" {
+		return href
+	}
+	if label == href || strings.Contains(label, href) {
+		return text
+	}
+	return strings.Replace(text, label, label+" ("+href+")", 1)
+}
+
+func formatCardAtNode(rec map[string]any, mentions []Mention) string {
+	if name := strings.TrimSpace(cardString(rec["user_name"])); name != "" {
+		return "@" + strings.TrimPrefix(name, "@")
+	}
+	mentionKey := strings.TrimSpace(cardString(rec["mention_key"]))
+	if mentionKey != "" {
+		if name := mentionName(mentionKey, mentions); name != "" {
+			return "@" + strings.TrimPrefix(name, "@")
+		}
+	}
+	for _, field := range []string{"user_id", "open_id", "union_id", "id"} {
+		id := strings.TrimSpace(cardString(rec[field]))
+		if id == "" {
+			continue
+		}
+		if strings.EqualFold(id, "all") {
+			return "@所有人" // i18n-ignore: existing Feishu at-all rendering
+		}
+		if name := mentionName(id, mentions); name != "" {
+			return "@" + strings.TrimPrefix(name, "@")
+		}
+		if mentionKey == "" {
+			mentionKey = id
+		}
+	}
+	if mentionKey != "" {
+		return "@" + strings.TrimPrefix(mentionKey, "@")
+	}
+	if text := strings.TrimSpace(cleanCardText(firstNonEmptyRaw(cardString(rec["content"]), cardString(rec["text"])), mentions)); text != "" {
+		return "@" + strings.TrimPrefix(text, "@")
+	}
+	return ""
+}
+
+func cleanCardText(s string, mentions []Mention) string {
+	s = stripCardFontTags(s)
+	s = replaceCardAtTags(s, mentions)
+	return stripCardFontTags(s)
+}
+
+func stripCardFontTags(s string) string {
+	if !strings.Contains(s, "<") {
+		return s
+	}
+	for {
+		next := cardFontTagRe.ReplaceAllString(s, "")
+		if next == s {
+			return s
+		}
+		s = next
+	}
+}
+
+func replaceCardAtTags(s string, mentions []Mention) string {
+	if !strings.Contains(s, "<") {
+		return s
+	}
+	locs := cardAtTagRe.FindAllStringSubmatchIndex(s, -1)
+	if len(locs) == 0 {
+		return s
+	}
+	var b strings.Builder
+	pos := 0
+	for _, loc := range locs {
+		matchStart, matchEnd := loc[0], loc[1]
+		b.WriteString(s[pos:matchStart])
+		attrs := parseCardAtAttrs(s[loc[2]:loc[3]])
+		var inner string
+		if loc[4] >= 0 && loc[5] >= 0 {
+			inner = s[loc[4]:loc[5]]
+		}
+		rep := formatCardAtTag(attrs, inner, mentions)
+		if rep != "" {
+			if b.Len() > 0 && endsWithCardWordRune(b.String()) {
+				b.WriteByte(' ')
+			}
+			b.WriteString(rep)
+			if matchEnd < len(s) && startsWithCardWordRune(s[matchEnd:]) {
+				b.WriteByte(' ')
+			}
+		}
+		pos = matchEnd
+	}
+	b.WriteString(s[pos:])
+	return b.String()
+}
+
+func parseCardAtAttrs(raw string) map[string]string {
+	matches := cardAtAttrRe.FindAllStringSubmatch(raw, -1)
+	if len(matches) == 0 {
+		return nil
+	}
+	attrs := make(map[string]string, len(matches))
+	for _, m := range matches {
+		key := strings.ToLower(m[1])
+		val := firstNonEmptyRaw(m[2], m[3], m[4])
+		attrs[key] = val
+	}
+	return attrs
+}
+
+func formatCardAtTag(attrs map[string]string, inner string, mentions []Mention) string {
+	inner = strings.TrimSpace(inner)
+	mentionKey := strings.TrimSpace(attrs["mention_key"])
+	if mentionKey != "" {
+		if name := mentionName(mentionKey, mentions); name != "" {
+			return "@" + strings.TrimPrefix(name, "@")
+		}
+	}
+	var fallbackID string
+	for _, key := range []string{"id", "user_id", "open_id", "union_id"} {
+		id := strings.TrimSpace(attrs[key])
+		if id == "" {
+			continue
+		}
+		if strings.EqualFold(id, "all") {
+			return "@所有人" // i18n-ignore: existing Feishu at-all rendering
+		}
+		if name := mentionName(id, mentions); name != "" {
+			return "@" + strings.TrimPrefix(name, "@")
+		}
+		if fallbackID == "" {
+			fallbackID = id
+		}
+	}
+	if inner != "" {
+		return "@" + strings.TrimPrefix(inner, "@")
+	}
+	if mentionKey != "" {
+		return "@" + strings.TrimPrefix(mentionKey, "@")
+	}
+	if fallbackID != "" {
+		return "@" + strings.TrimPrefix(fallbackID, "@")
+	}
+	if email := strings.TrimSpace(attrs["email"]); email != "" {
+		return "@" + strings.TrimPrefix(email, "@")
+	}
+	return ""
+}
+
+func isCardWordRune(r rune) bool {
+	return unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_'
+}
+
+func startsWithCardWordRune(s string) bool {
+	r, size := utf8.DecodeRuneInString(s)
+	return size > 0 && isCardWordRune(r)
+}
+
+func endsWithCardWordRune(s string) bool {
+	r, size := utf8.DecodeLastRuneInString(s)
+	return size > 0 && isCardWordRune(r)
+}
+
+func cardString(v any) string {
+	s, _ := v.(string)
+	return s
+}
+
+func cardTextValue(v any) string {
+	return cardTextValueDepth(v, 0)
+}
+
+func cardTextValueDepth(v any, depth int) string {
+	if depth > 4 || v == nil {
+		return ""
+	}
+	switch x := v.(type) {
+	case string:
+		return x
+	case map[string]any:
+		if s := firstNonEmptyRaw(cardString(x["content"]), cardString(x["text"])); s != "" {
+			return s
+		}
+		if sub, ok := x["text"].(map[string]any); ok {
+			if s := cardTextValueDepth(sub, depth+1); s != "" {
+				return s
+			}
+		}
+		if sub, ok := x["content"].(map[string]any); ok {
+			if s := cardTextValueDepth(sub, depth+1); s != "" {
+				return s
+			}
+		}
+		if i18nMap, ok := x["i18n"].(map[string]any); ok {
+			for _, pref := range []string{"zh_cn", "en_us", "ja_jp"} {
+				if s := cardTextValueDepth(i18nMap[pref], depth+1); s != "" {
+					return s
+				}
+			}
+			for _, k := range slices.Sorted(maps.Keys(i18nMap)) {
+				if s := cardTextValueDepth(i18nMap[k], depth+1); s != "" {
+					return s
+				}
+			}
+		}
+	}
+	return ""
+}
+
+func pickCardI18nSlice(m map[string]any) []any {
+	for _, pref := range []string{"zh_cn", "en_us", "ja_jp"} {
+		if elems, ok := m[pref].([]any); ok && len(elems) > 0 {
+			return elems
+		}
+	}
+	for _, k := range slices.Sorted(maps.Keys(m)) {
+		if elems, ok := m[k].([]any); ok && len(elems) > 0 {
+			return elems
+		}
+	}
+	return nil
+}
+
+func firstNonEmptyRaw(vals ...string) string {
+	for _, v := range vals {
+		if v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+func firstNonEmptyTrimmed(vals ...string) string {
+	for _, v := range vals {
+		if t := strings.TrimSpace(v); t != "" {
+			return t
+		}
+	}
+	return ""
+}
+
+type cardFallbackPart struct {
+	text  string
+	block bool
+}
+
+func joinCardFallbackParts(parts []cardFallbackPart) string {
+	if len(parts) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	for i, p := range parts {
+		if i > 0 {
+			if parts[i-1].block || p.block || strings.Contains(parts[i-1].text, "\n") || strings.Contains(p.text, "\n") {
+				b.WriteByte('\n')
+			} else {
+				b.WriteByte(' ')
+			}
+		}
+		b.WriteString(p.text)
+	}
+	return b.String()
+}
+
+func walkCardFallback(x any, parts *[]cardFallbackPart, mentions []Mention, depth int) {
+	if depth > maxCardWalkDepth {
+		return
+	}
+	switch t := x.(type) {
+	case map[string]any:
+		if strings.EqualFold(strings.TrimSpace(cardString(t["tag"])), "table") {
+			var tableLines []string
+			collectCardTableLines(t, &tableLines, mentions)
+			if len(tableLines) > 0 {
+				*parts = append(*parts, cardFallbackPart{
+					text:  strings.Join(tableLines, "\n"),
+					block: true,
+				})
+			}
+			return
+		}
+		for _, k := range []string{"title", "content", "text"} {
+			if s, ok := t[k].(string); ok {
+				if cleaned := strings.TrimSpace(cleanCardText(s, mentions)); cleaned != "" {
+					*parts = append(*parts, cardFallbackPart{text: cleaned})
+				}
+			}
+		}
+		for _, k := range slices.Sorted(maps.Keys(t)) {
+			if _, isStr := t[k].(string); isStr && (k == "title" || k == "content" || k == "text") {
+				continue
+			}
+			walkCardFallback(t[k], parts, mentions, depth+1)
+		}
+	case []any:
+		for _, sub := range t {
+			walkCardFallback(sub, parts, mentions, depth+1)
+		}
+	}
 }
 
 // todoText reads a to-do: its summary is a post and reads as one (its pictures are not downloaded).

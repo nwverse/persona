@@ -30,7 +30,7 @@ concurrency:
 jobs:
   android-signed-release:
     name: Build, sign and verify the Android release APK
-    runs-on: ubuntu-latest
+    runs-on: persona-linux-heavy
     timeout-minutes: 240
     environment: persona-release
     steps:
@@ -86,6 +86,11 @@ jobs:
           curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain 1.98.0
           "$HOME/.cargo/bin/rustup" target add --toolchain 1.98.0 aarch64-linux-android x86_64-linux-android
           printf '%s\n' "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          # Only runs dispatched from main populate shared caches; other refs restore without writing (#33471).
+          cache-read-only: ${{ github.ref != 'refs/heads/main' }}
 
       - name: Prepare protected Android signing configuration without logging secrets
         env:

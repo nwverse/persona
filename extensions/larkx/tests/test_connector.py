@@ -11,7 +11,9 @@ import tempfile
 import threading
 import time
 import unittest
+from datetime import datetime
 from unittest import mock
+from zoneinfo import ZoneInfo
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
 
@@ -27,11 +29,20 @@ from larkx_persona.connector import (  # noqa: E402
     TOOLS,
     Connector,
     _channel_routing,
+    media_mime,
+    mime_type,
     mention_request,
     normalize_retention_days,
+    rfc3339,
+    sniff_media_mime,
 )
 from larkx_persona.hooks import Hooks  # noqa: E402
-from larkx_persona.real import SendPreparationError, SendRejectedError, normalize  # noqa: E402
+from larkx_persona.real import (  # noqa: E402
+    RateLimitedError,
+    SendPreparationError,
+    SendRejectedError,
+    normalize,
+)
 from larkx_persona.store import Store  # noqa: E402
 from larkx_persona.wire import RpcError  # noqa: E402
 
@@ -134,15 +145,21 @@ class Backend:
             raise self.reaction_error
         return {i: list(self.owner_reacted.get(i, [])) for i in msg_ids}
 
-    def send(self, chat, text, root, mentions=(), reply_in_thread=_MISSING):
+    def send(self, chat, text, root, mentions=(), reply_in_thread=_MISSING, at_all=False):
         if self.send_error:
             raise self.send_error
         given = reply_in_thread is not _MISSING
         self.sent.append((chat, text, root) if not mentions else (chat, text, root, mentions))
         self.sent_calls.append({"chat": chat, "text": text, "root": root, "mentions": list(mentions),
                                 "reply_in_thread": reply_in_thread if given else True,
-                                "reply_in_thread_given": given})
+                                "reply_in_thread_given": given, "at_all": at_all})
         return self.send_result
+
+    def edit_message(self, chat, message_id, text, mentions=(), at_all=False):
+        self.edits = getattr(self, "edits", [])
+        self.edits.append({"chat": chat, "message_id": message_id, "text": text,
+                           "mentions": list(mentions), "at_all": at_all})
+        return True
 
     def create_chat(self, user):
         return "c_" + user
@@ -221,6 +238,34 @@ def message(msg_id, chat, position, sender="u_a", text="你好", kind="dm", at_m
     return {"id": msg_id, "chat": chat, "chat_kind": kind, "position": position, "sender": sender, "type": msg_type, "text": text,
             "at": at or time.time() - 60 + position, "root": root, "parent": parent, "at_me": at_me, "media": media or [],
             "in_topic": in_topic}
+
+
+class MediaMimeTest(unittest.TestCase):
+    def test_specific_hints_win_over_generic_byte_signatures(self):
+        docx = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        self.assertEqual(media_mime("file", b"PK\x03\x04 synthetic docx", docx), docx)
+        self.assertEqual(media_mime("voice", b"\x00\x00\x00\x18ftypM4A  synthetic", "audio/mp4"), "audio/mp4")
+        self.assertEqual(media_mime("image", b"\x00\x00\x00\x18ftypheic synthetic", "image/heic"), "image/heic")
+
+    def test_text_starting_with_bm_is_not_a_bmp(self):
+        self.assertEqual(sniff_media_mime(b"BMW report"), "")
+        self.assertEqual(media_mime("file", b"BMW report"), "application/octet-stream")
+        bmp = (b"BM" + b"\x00\x00\x00\x00" + b"\x00\x00\x00\x00" + b"\x36\x00\x00\x00"
+               + b"\x28\x00\x00\x00" + b"\x14\x00\x00\x00" + b"\x0a\x00\x00\x00"
+               + b"\x01\x00" + b"\x18\x00" + b"\x00" * 20)
+        self.assertEqual(sniff_media_mime(bmp), "image/bmp")
+
+    def test_ftyp_brands_are_told_apart_when_no_hint_is_available(self):
+        self.assertEqual(sniff_media_mime(b"\x00\x00\x00\x18ftypM4A  synthetic"), "audio/mp4")
+        self.assertEqual(sniff_media_mime(b"\x00\x00\x00\x18ftypheic synthetic"), "image/heic")
+        self.assertEqual(sniff_media_mime(b"\x00\x00\x00\x18ftypmp42 synthetic"), "video/mp4")
+        self.assertEqual(sniff_media_mime(b"\x00\x00\x00\x18ftypqt   synthetic"), "video/quicktime")
+
+    def test_mime_values_are_sanitized_and_parameters_are_stripped(self):
+        self.assertEqual(media_mime("file", b"%PDF-1.7", "Application/PDF; charset=binary"), "application/pdf")
+        self.assertEqual(mime_type("text/html\r\nX-Evil: 1"), "")
+        self.assertEqual(media_mime("file", b"unknown bytes", "text/html\r\nX-Evil: 1"), "application/octet-stream")
+        self.assertEqual(media_mime("file", b"\x89PNG\r\n\x1a\n...", "application/octet-stream"), "image/png")
 
 
 class ConnectorTest(unittest.TestCase):
@@ -2019,6 +2064,32 @@ class ConnectorTest(unittest.TestCase):
         self.assertNotIn("root=", context)
         self.assertNotIn("parent=", context)
 
+    def test_recalled_messages_are_marked_in_tools_and_thread_pages(self):
+        self.sign_in()
+        self.backend.chats["g1"] = {"name": "项目群", "last_position": 0}
+        recalled = message("m_rec", "g1", 1, kind="group", text="retained text")
+        recalled["recalled"] = True
+        self.c.on_message(recalled)
+        self.c.on_message(message("m_ok", "g1", 2, kind="group", text="normal text"))
+
+        lines = self.c.tools_call({"name": "larkx_messages", "args": {"chat": "g1"}})["text"].splitlines()
+        self.assertEqual(len(lines), 2)
+        self.assertTrue(lines[0].startswith("[id=m_rec recalled=true] 小明（"))
+        self.assertTrue(lines[1].startswith("[id=m_ok] 小明（"))
+        context = self.c.tools_call({"name": "larkx_context", "args": {"chat": "g1", "message_id": "m_rec"}})["text"]
+        self.assertIn(">>> [id=m_rec recalled=true] 小明（", context)
+        self.assertNotIn("[id=m_ok recalled=true]", context)
+
+        page = self.c.thread_page({"thread": "g1", "limit": 5})["messages"]
+        by_id = {m["id"]: m for m in page}
+        self.assertIs(by_id["m_rec"]["recalled"], True)
+        self.assertNotIn("recalled", by_id["m_ok"])
+
+        batches = self.c.archive_changes({"cursor": "", "limit": 20})["batches"]
+        archived = {m["id"]: m for b in batches for m in b["messages"]}
+        self.assertNotIn("recalled", archived["m_rec"])
+        self.assertNotIn("recalled", archived["m_ok"])
+
     def test_larkx_messages_id_flows_into_larkx_send_reply_to(self):
         self.sign_in()
         self.backend.chats["g1"] = {"name": "项目群", "last_position": 0}
@@ -2192,6 +2263,425 @@ class ConnectorTest(unittest.TestCase):
         self.assertNotIn("u_a", last_line)
         self.assertNotIn(ME, last_line)
 
+    def test_larkx_messages_ids_fetches_only_missing_same_chat_rows(self):
+        self.sign_in()
+        now = time.time()
+        self.c.on_message(message("m1", "c1", 2, text="第一条", at=now - 20))
+        self.backend.owner_reacted["m3"] = ["OK"]
+        self.backend.messages_by_ids = mock.Mock(return_value=[
+            message("m3", "c1", 3, text="第三条", at=now - 5),
+            message("m_other", "c2", 1, text="别的会话", at=now - 4),
+        ])
+        text = self.c.tools_call({"name": "larkx_messages", "args": {
+            "chat": "c1", "ids": ["m3", "m1", "m2", "m_other"],
+        }})["text"]
+        self.backend.messages_by_ids.assert_called_once_with("c1", ["m3", "m2", "m_other"])
+        lines = text.splitlines()
+        self.assertEqual(len(lines), 2)
+        self.assertTrue(lines[0].startswith("[id=m1] 小明（"))
+        self.assertTrue(lines[1].startswith("[id=m3 my_reactions=OK] 小明（"))
+        self.assertIsNotNone(self.c.store.message("m3"))
+        self.assertIsNone(self.c.store.message("m_other"))
+
+        only_known = self.c.tools_call({"name": "larkx_messages", "args": {
+            "chat": "c1", "ids": ["m1"],
+        }})["text"]
+        self.backend.messages_by_ids.assert_called_once()
+        self.assertTrue(only_known.startswith("[id=m1] "))
+
+        self.backend.messages_by_ids.return_value = []
+        self.assertEqual(
+            self.c.tools_call({"name": "larkx_messages", "args": {"chat": "c1", "ids": ["gone"]}})["text"],
+            "这个会话里没有找到这些消息。")
+        for bad in ([], ["ok", 2], [" "], ["m%d" % i for i in range(51)]):
+            with self.subTest(bad=bad):
+                with self.assertRaises(RpcError) as ctx:
+                    self.c.tools_call({"name": "larkx_messages", "args": {"chat": "c1", "ids": bad}})
+                self.assertEqual(ctx.exception.code, "invalid_params")
+
+    def test_larkx_messages_unread_uses_read_position_and_unread_count(self):
+        now = time.time()
+        self.c.store.upsert_feed_chat({
+            "id": "c1", "name": "小明", "kind": "dm", "mute": "normal",
+            "unread": 2, "read_position": 2, "last_position": 5, "last_at": now,
+        }, now)
+        for pos in (1, 2, 3, 4, 5):
+            kind = "SYSTEM" if pos == 4 else "TEXT"
+            self.c.store.add_message(message("m%d" % pos, "c1", pos, text="msg %d" % pos, msg_type=kind),
+                                     "系统" if kind == "SYSTEM" else "小明", False, history_only=True)
+        lines = self.c.tools_call({"name": "larkx_messages", "args": {"chat": "c1", "unread": True}})["text"].splitlines()
+        self.assertEqual([line.split("]")[0] for line in lines], ["[id=m3", "[id=m5"])
+        limited = self.c.tools_call({"name": "larkx_messages", "args": {"chat": "c1", "unread": True, "limit": 1}})["text"]
+        self.assertTrue(limited.startswith("[id=m5] "))
+
+        # Without a read position, the newest unread count non-system messages are returned, bounded by limit.
+        self.c.store.upsert_feed_chat({
+            "id": "c2", "name": "小红", "kind": "dm", "mute": "normal",
+            "unread": 2, "read_position": 0, "last_position": 4, "last_at": now,
+        }, now)
+        for pos in (1, 2, 3, 4):
+            kind = "SYSTEM" if pos == 4 else "TEXT"
+            self.c.store.add_message(message("n%d" % pos, "c2", pos, text="msg %d" % pos, msg_type=kind),
+                                     "系统" if kind == "SYSTEM" else "小红", False, history_only=True)
+        newest = self.c.tools_call({"name": "larkx_messages", "args": {"chat": "c2", "unread": True}})["text"].splitlines()
+        self.assertEqual([line.split("]")[0] for line in newest], ["[id=n2", "[id=n3"])
+        bounded = self.c.tools_call({"name": "larkx_messages", "args": {"chat": "c2", "unread": True, "limit": 1}})["text"]
+        self.assertTrue(bounded.startswith("[id=n3] "))
+
+        self.c.store.upsert_feed_chat({
+            "id": "c3", "name": "小刚", "kind": "dm", "mute": "normal",
+            "unread": 0, "read_position": 0, "last_position": 0, "last_at": now,
+        }, now)
+        self.assertEqual(
+            self.c.tools_call({"name": "larkx_messages", "args": {"chat": "c3", "unread": True}})["text"],
+            "这个会话没有未读消息。")
+
+    def test_larkx_messages_unread_excludes_own_messages(self):
+        now = time.time()
+        self.c.store.upsert_feed_chat({
+            "id": "g1", "name": "项目群", "kind": "group", "mute": "normal",
+            "unread": 2, "read_position": 10, "last_position": 12, "last_at": now,
+        }, now)
+        self.c.store.add_message(message("m10", "g1", 10, kind="group", text="已读", at=now - 300),
+                                 "小明", False, history_only=True)
+        self.c.store.add_message(message("mine_main", "g1", 11, kind="group", text="我发的", at=now - 200),
+                                 "我", True, history_only=True)
+        self.c.store.add_message(message("mine_topic", "g1", -3, kind="group", text="我在话题里的回复", root="m10",
+                                         at=now - 100, in_topic=True), "我", True, history_only=True)
+        self.c.store.add_message(message("t_new", "g1", -3, kind="group", text="新话题回复", root="m10",
+                                         at=now - 50, in_topic=True), "小明", False, history_only=True)
+        lines = self.c.tools_call({"name": "larkx_messages", "args": {"chat": "g1", "unread": True}})["text"].splitlines()
+        self.assertEqual(len(lines), 1)
+        self.assertTrue(lines[0].startswith("[id=t_new "))
+
+        # Without a read position, the newest unread count incoming messages are returned; own replies never count.
+        self.c.store.upsert_feed_chat({
+            "id": "c2", "name": "小红", "kind": "dm", "mute": "normal",
+            "unread": 2, "read_position": 0, "last_position": 0, "last_at": now,
+        }, now)
+        self.c.store.add_message(message("n1", "c2", 1, text="收到的", at=now - 300, kind="dm"), "小红", False,
+                                 history_only=True)
+        self.c.store.add_message(message("n2", "c2", 2, text="我回的", at=now - 10, kind="dm"), "我", True,
+                                 history_only=True)
+        lines = self.c.tools_call({"name": "larkx_messages", "args": {"chat": "c2", "unread": True}})["text"].splitlines()
+        self.assertEqual([line.split("]")[0] for line in lines], ["[id=n1"])
+
+    def test_larkx_messages_unread_includes_topic_replies_by_activity_time(self):
+        now = time.time()
+        self.c.store.upsert_feed_chat({
+            "id": "g1", "name": "项目群", "kind": "group", "mute": "normal",
+            "unread": 2, "read_position": 10, "last_position": 11, "last_at": now,
+        }, now)
+        self.c.store.add_message(message("m10", "g1", 10, kind="group", text="主会话", at=now - 300),
+                                 "小明", False, history_only=True)
+        self.c.store.add_message(message("t_old", "g1", -3, kind="group", text="旧话题回复", root="m1",
+                                         at=now - 400, in_topic=True), "小明", False, history_only=True)
+        self.c.store.add_message(message("t_new", "g1", -3, kind="group", text="新话题回复", root="m1",
+                                         at=now - 100, in_topic=True), "小明", False, history_only=True)
+        self.c.store.add_message(message("m11", "g1", 11, kind="group", text="主会话新消息", at=now - 50),
+                                 "小明", False, history_only=True)
+        # The topic reply newer than the read boundary counts alongside the main-chat message after read_position.
+        lines = self.c.tools_call({"name": "larkx_messages", "args": {"chat": "g1", "unread": True}})["text"].splitlines()
+        self.assertEqual(len(lines), 2)
+        self.assertTrue(lines[0].startswith("[id=t_new root=m1] "))
+        self.assertTrue(lines[1].startswith("[id=m11] "))
+        limited = self.c.tools_call({"name": "larkx_messages", "args": {
+            "chat": "g1", "unread": True, "limit": 1,
+        }})["text"]
+        self.assertTrue(limited.startswith("[id=m11] "))
+
+        # A chat whose only unread activity is a topic reply is not reported as having no unread messages.
+        self.c.store.upsert_feed_chat({
+            "id": "g2", "name": "话题群", "kind": "group", "mute": "normal",
+            "unread": 1, "read_position": 10, "last_position": 10, "last_at": now,
+        }, now)
+        self.c.store.add_message(message("m20", "g2", 10, kind="group", text="主会话", at=now - 300),
+                                 "小明", False, history_only=True)
+        self.c.store.add_message(message("t2", "g2", 0, kind="group", text="话题回复", root="m20",
+                                         at=now - 60, in_topic=True), "小明", False, history_only=True)
+        only_topic = self.c.tools_call({"name": "larkx_messages", "args": {"chat": "g2", "unread": True}})["text"]
+        self.assertTrue(only_topic.startswith("[id=t2 "))
+
+        # Without a read position, activity time ranks topic replies ahead of older main-chat messages.
+        self.c.store.upsert_feed_chat({
+            "id": "g3", "name": "另一个群", "kind": "group", "mute": "normal",
+            "unread": 2, "read_position": 0, "last_position": 2, "last_at": now,
+        }, now)
+        for mid, at in (("a1", now - 200), ("a2", now - 150)):
+            self.c.store.add_message(message(mid, "g3", int(mid[1:]), kind="group", text=mid, at=at),
+                                     "小明", False, history_only=True)
+        for mid, at in (("b1", now - 50), ("b2", now - 20)):
+            self.c.store.add_message(message(mid, "g3", -3, kind="group", text=mid, root="a1", at=at,
+                                             in_topic=True), "小明", False, history_only=True)
+        ranked = self.c.tools_call({"name": "larkx_messages", "args": {"chat": "g3", "unread": True}})["text"].splitlines()
+        self.assertEqual(len(ranked), 2)
+        self.assertTrue(ranked[0].startswith("[id=b1 root=a1] "))
+        self.assertTrue(ranked[1].startswith("[id=b2 root=a1] "))
+
+    def test_larkx_messages_unread_fetches_missing_history_before_reporting_none(self):
+        self.sign_in()
+        now = time.time()
+        self.backend.older = {3: message("m3", "c1", 3, text="第三条", at=now - 20),
+                              4: message("m4", "c1", 4, text="第四条", at=now - 10)}
+        calls = []
+        self.backend.history = lambda chat, positions: calls.append((chat, list(positions))) or [
+            self.backend.older[p] for p in positions if p in self.backend.older]
+        self.c.store.upsert_feed_chat({
+            "id": "c1", "name": "小明", "kind": "dm", "mute": "normal",
+            "unread": 2, "read_position": 2, "last_position": 4, "last_at": now,
+        }, now)
+        for pos in (1, 2):
+            self.c.store.add_message(message("m%d" % pos, "c1", pos, text="旧 %d" % pos, at=now - 60 + pos),
+                                     "小明", False, history_only=True)
+        lines = self.c.tools_call({"name": "larkx_messages", "args": {"chat": "c1", "unread": True}})["text"].splitlines()
+        self.assertEqual([line.split("]")[0] for line in lines], ["[id=m3", "[id=m4"])
+        self.assertEqual(calls, [("c1", [3, 4])])
+        self.c.tools_call({"name": "larkx_messages", "args": {"chat": "c1", "unread": True}})
+        self.assertEqual(len(calls), 1)
+
+    def test_larkx_messages_unread_backfills_partially_cached_history(self):
+        self.sign_in()
+        now = time.time()
+        self.backend.older = {
+            1: message("n1", "c4", 1, text="已读", at=now - 60),
+            3: message("n3", "c4", 3, text="第三条", at=now - 20),
+            4: message("n4", "c4", 4, text="第四条", at=now - 10),
+        }
+        calls = []
+        self.backend.history = lambda chat, positions: calls.append((chat, list(positions))) or [
+            self.backend.older[p] for p in positions if p in self.backend.older]
+        self.c.store.upsert_feed_chat({
+            "id": "c4", "name": "小刚", "kind": "dm", "mute": "normal",
+            "unread": 3, "read_position": 1, "last_position": 4, "last_at": now,
+        }, now)
+        self.c.store.add_message(message("n2", "c4", 2, text="第二条", at=now - 30),
+                                 "小刚", False, history_only=True)
+        lines = self.c.tools_call({"name": "larkx_messages", "args": {"chat": "c4", "unread": True}})["text"].splitlines()
+        self.assertEqual([line.split("]")[0] for line in lines], ["[id=n2", "[id=n3", "[id=n4"])
+        self.assertEqual(calls, [("c4", [1, 3, 4])])
+
+    def test_larkx_messages_unread_fetches_exact_read_boundary_behind_latest_window(self):
+        self.sign_in()
+        now = time.time()
+        calls = []
+        self.backend.older = {
+            5: message("m5", "g_far", 5, kind="group", text="已读到这条", at=now - 100),
+        }
+        self.backend.history = lambda chat, positions: calls.append((chat, list(positions))) or [
+            self.backend.older[p] for p in positions if p in self.backend.older]
+        self.c.store.upsert_feed_chat({
+            "id": "g_far", "name": "大群", "kind": "group", "mute": "normal",
+            "unread": 2, "read_position": 5, "last_position": 90, "last_at": now,
+        }, now)
+        self.c.store.add_message(message("old_read", "g_far", 2, kind="group", text="更早的已读",
+                                         at=now - 1000), "小明", False, history_only=True)
+        self.c.store.add_message(message("t_read", "g_far", -1, kind="group", text="已读过的话题回复",
+                                         root="old_read", at=now - 300, in_topic=True),
+                                 "小明", False, history_only=True)
+        self.c.store.add_message(message("t_unread", "g_far", -1, kind="group", text="新话题回复",
+                                         root="m5", at=now - 50, in_topic=True),
+                                 "小明", False, history_only=True)
+        lines = self.c.tools_call({"name": "larkx_messages", "args": {
+            "chat": "g_far", "unread": True,
+        }})["text"].splitlines()
+        self.assertEqual(calls, [("g_far", [5] + list(range(41, 91)))])
+        self.assertEqual(len(lines), 1)
+        self.assertTrue(lines[0].startswith("[id=t_unread "))
+
+    def test_larkx_messages_unread_distinguishes_incomplete_cache_from_read_chat(self):
+        self.sign_in()
+        now = time.time()
+        calls = []
+        self.backend.history = lambda chat, positions: calls.append((chat, list(positions))) or []
+        self.c.store.upsert_feed_chat({
+            "id": "c2", "name": "小红", "kind": "dm", "mute": "normal",
+            "unread": 2, "read_position": 1, "last_position": 3, "last_at": now,
+        }, now)
+        self.c.store.add_message(message("r1", "c2", 1, text="旧消息", at=now - 60),
+                                 "小红", False, history_only=True)
+        out = self.c.tools_call({"name": "larkx_messages", "args": {"chat": "c2", "unread": True}})["text"]
+        self.assertEqual(out, "这个会话有 2 条未读消息，但本地还没有同步到。")
+        self.assertEqual(calls, [("c2", [2, 3])])
+
+        self.c.store.upsert_feed_chat({
+            "id": "c3", "name": "小刚", "kind": "dm", "mute": "normal",
+            "unread": 0, "read_position": 0, "last_position": 0, "last_at": now,
+        }, now)
+        self.assertEqual(
+            self.c.tools_call({"name": "larkx_messages", "args": {"chat": "c3", "unread": True}})["text"],
+            "这个会话没有未读消息。")
+        self.assertEqual(len(calls), 1)
+
+    def test_larkx_messages_thread_reply_count_adds_metadata_and_degrades(self):
+        self.sign_in()
+        now = time.time()
+        self.c.on_message(message("m1", "g1", 1, kind="group", text="话题根", at=now - 30))
+        self.c.on_message(message("m2", "g1", 2, kind="group", text="话题回复", root="m1", parent="m1",
+                                  in_topic=True, at=now - 20))
+        self.c.on_message(message("m3", "g1", 3, kind="group", text="另一个话题根", root="m3", at=now - 10))
+        self.backend.thread_reply_counts = mock.Mock(return_value={"m1": 2, "m3": 5})
+        lines = self.c.tools_call({"name": "larkx_messages", "args": {
+            "chat": "g1", "thread_reply_count": True,
+        }})["text"].splitlines()
+        self.backend.thread_reply_counts.assert_called_once_with(["m1", "m3"])
+        self.assertTrue(lines[0].startswith("[id=m1 replies=2] 小明（"))
+        self.assertTrue(lines[1].startswith("[id=m2 root=m1] 小明（"))
+        self.assertNotIn("replies=", lines[1])
+        self.assertTrue(lines[2].startswith("[id=m3 replies=5] 小明（"))
+
+        self.backend.thread_reply_counts.reset_mock()
+        plain = self.c.tools_call({"name": "larkx_messages", "args": {"chat": "g1"}})["text"]
+        self.backend.thread_reply_counts.assert_not_called()
+        self.assertNotIn("replies=", plain)
+
+        self.backend.thread_reply_counts = mock.Mock(side_effect=RuntimeError("boom"))
+        degraded = self.c.tools_call({"name": "larkx_messages", "args": {
+            "chat": "g1", "thread_reply_count": True, "ids": ["m3"],
+        }})["text"]
+        self.assertTrue(degraded.startswith("[id=m3] "))
+        self.assertTrue(any("fetching thread reply counts failed: RuntimeError" in line for line in self.hub.logs))
+
+    def test_larkx_messages_thread_reply_count_queries_root_ids_without_topic_root(self):
+        self.sign_in()
+        now = time.time()
+        self.c.on_message(message("r1", "g1", 1, kind="group", text="普通群话题根", at=now - 30))
+        self.c.on_message(message("m_plain", "g1", 2, kind="group", text="普通消息", at=now - 20))
+        self.c.on_message(message("s1", "g1", 3, kind="group", text="系统消息", msg_type="SYSTEM",
+                                  at=now - 10))
+        self.backend.thread_reply_counts = mock.Mock(
+            return_value={"r1": 3, "m_plain": 0})
+        lines = self.c.tools_call({"name": "larkx_messages", "args": {
+            "chat": "g1", "thread_reply_count": True,
+        }})["text"].splitlines()
+        self.backend.thread_reply_counts.assert_called_once_with(["r1", "m_plain"])
+        by_id = {line.split("]")[0]: line for line in lines}
+        self.assertTrue(by_id["[id=r1 replies=3"].startswith("[id=r1 replies=3] "))
+        self.assertNotIn("replies=", by_id["[id=m_plain"])
+        self.assertNotIn("replies=", by_id["[id=s1"])
+        self.assertNotIn("replies=0", "\n".join(lines))
+
+        self.backend.thread_reply_counts.reset_mock()
+        found = self.c.tools_call({"name": "larkx_messages", "args": {
+            "chat": "g1", "ids": ["r1"], "thread_reply_count": True,
+        }})["text"]
+        self.backend.thread_reply_counts.assert_called_once_with(["r1"])
+        self.assertTrue(found.startswith("[id=r1 replies=3] "))
+
+        self.backend.thread_reply_counts.reset_mock()
+        plain = self.c.tools_call({"name": "larkx_messages", "args": {
+            "chat": "g1", "thread_reply_count": False,
+        }})["text"]
+        self.backend.thread_reply_counts.assert_not_called()
+        self.assertNotIn("replies=", plain)
+
+    def test_larkx_chat_info_combines_local_and_remote_metadata(self):
+        self.sign_in()
+        now = time.time()
+        self.c.store.upsert_feed_chat({
+            "id": "c1", "name": "旧名字", "kind": "group", "mute": "normal",
+            "unread": 3, "read_position": 8, "last_position": 10, "last_at": now,
+        }, now)
+        self.backend.chats["c1"] = {"name": "项目群", "kind": "group", "mute": "muted",
+                                    "last_position": 12, "members": 5}
+        out = self.c.tools_call({"name": "larkx_chat_info", "args": {"chat": "c1"}})["text"]
+        self.assertEqual(out.splitlines(), [
+            "name: 项目群", "kind: group", "members: 5", "mute: muted", "unread: 3", "last_position: 12",
+        ])
+
+        self.c.store.upsert_feed_chat({
+            "id": "c2", "name": "本地会话", "kind": "dm", "mute": "muted",
+            "unread": 1, "read_position": 1, "last_position": 2, "last_at": now,
+        }, now)
+        local_only = self.c.tools_call({"name": "larkx_chat_info", "args": {"chat": "c2"}})["text"]
+        self.assertEqual(local_only.splitlines(), [
+            "name: 本地会话", "kind: dm", "mute: muted", "unread: 1", "last_position: 2",
+        ])
+
+        with self.assertRaises(RpcError) as ctx:
+            self.c.tools_call({"name": "larkx_chat_info", "args": {"chat": "unknown_chat"}})
+        self.assertEqual(ctx.exception.code, "invalid_params")
+
+    def test_larkx_chat_info_keeps_local_bot_and_official_kinds(self):
+        self.sign_in()
+        now = time.time()
+        for chat_id, local_kind in (("bot1", "bot"), ("official1", "official")):
+            self.c.store.upsert_feed_chat({
+                "id": chat_id, "name": "服务号", "kind": local_kind, "mute": "normal",
+                "unread": 0, "read_position": 0, "last_position": 1, "last_at": now,
+            }, now)
+            self.backend.chats[chat_id] = {"name": "服务号", "kind": "dm", "mute": "normal", "last_position": 1}
+            out = self.c.tools_call({"name": "larkx_chat_info", "args": {"chat": chat_id}})["text"]
+            self.assertIn("kind: " + local_kind, out)
+        self.c.store.upsert_feed_chat({
+            "id": "d1", "name": "小王", "kind": "group", "mute": "normal",
+            "unread": 0, "read_position": 0, "last_position": 1, "last_at": now,
+        }, now)
+        self.backend.chats["d1"] = {"name": "小王", "kind": "dm", "mute": "normal", "last_position": 1}
+        out = self.c.tools_call({"name": "larkx_chat_info", "args": {"chat": "d1"}})["text"]
+        self.assertIn("kind: dm", out)
+
+    def test_larkx_members_q_filters_by_name_case_insensitively(self):
+        self.sign_in()
+        self.backend.members["g1"] = [
+            {"id": "7001", "name": "Alice Wu", "real_name": "Alice Wu", "kind": "user"},
+            {"id": "7002", "name": "Bob", "real_name": "Bob", "kind": "user"},
+            {"id": "7003", "name": "小明", "real_name": "小明", "kind": "user"},
+            {"id": "7004", "name": "ALINA", "real_name": "ALINA", "kind": "bot"},
+        ]
+        out = self.c.tools_call({"name": "larkx_members", "args": {"chat": "g1", "q": "ali"}})["text"].splitlines()
+        self.assertEqual(len(out), 2)
+        self.assertIn("7001  Alice Wu〔成员〕", out[0])
+        self.assertIn("7004  ALINA〔BOT〕", out[1])
+        self.assertEqual(self.backend.chat_members_calls[-1], ("g1", 200))
+        self.assertIn("7003  小明〔成员〕",
+                      self.c.tools_call({"name": "larkx_members", "args": {"chat": "g1", "q": "小明"}})["text"])
+        self.assertEqual(
+            len(self.c.tools_call({"name": "larkx_members", "args": {"chat": "g1", "q": "ali", "limit": 1}})["text"].splitlines()),
+            1)
+        self.assertEqual(
+            self.c.tools_call({"name": "larkx_members", "args": {"chat": "g1", "q": "nobody"}})["text"],
+            "没有找到匹配的群成员。")
+
+    def test_larkx_doc_titles_and_items_doc_title_batch_first(self):
+        self.sign_in()
+        url_a = "https://example.feishu.cn/docx/doxcnExample1"
+        url_b = "https://example.feishu.cn/wiki/wikcnMissing2"
+        self.backend.doc_titles = mock.Mock(return_value={url_a: "示例设计文档"})
+        text = self.c.tools_call({"name": "larkx_doc_titles", "args": {"urls": [url_a, url_b, url_a]}})["text"]
+        self.backend.doc_titles.assert_called_once_with([url_a, url_b])
+        self.assertEqual(text.splitlines(), [url_a + "  示例设计文档"])
+        self.assertNotIn(url_b, text)
+
+        self.assertEqual(self.c.items_doc_title({"url": url_a}), {"title": "示例设计文档"})
+        self.backend.doc_titles.return_value = {}
+        self.backend.search_docs = lambda query, **kw: {"hits": [
+            {"token": "doxcnExample1", "title": "搜索标题", "url": url_a},
+        ]}
+        self.assertEqual(self.c.items_doc_title({"url": url_a}), {"title": "搜索标题"})
+        self.backend.doc_titles.side_effect = RuntimeError("offline")
+        self.assertEqual(self.c.items_doc_title({"url": url_a}), {"title": "搜索标题"})
+        self.assertEqual(self.c.tools_call({"name": "larkx_doc_titles", "args": {"urls": [url_a]}})["text"],
+                         "没有读到这些链接的标题。")
+        self.assertTrue(any("reading document titles failed: RuntimeError" in line for line in self.hub.logs))
+
+        for bad in ([], ["ok", 2], [" "], ["https://example.feishu.cn/docx/d%d" % i for i in range(21)]):
+            with self.subTest(bad=bad):
+                with self.assertRaises(RpcError) as ctx:
+                    self.c.tools_call({"name": "larkx_doc_titles", "args": {"urls": bad}})
+                self.assertEqual(ctx.exception.code, "invalid_params")
+
+    def test_new_tools_and_arguments_are_declared_in_schemas(self):
+        tools = {t["name"]: t for t in self.c.tools_list({})["tools"]}
+        props = tools["larkx_messages"]["input_schema"]["properties"]
+        self.assertEqual(set(props), {"chat", "limit", "ids", "unread", "thread_reply_count"})
+        self.assertEqual((props["ids"]["minItems"], props["ids"]["maxItems"]), (1, 50))
+        self.assertEqual(tools["larkx_chat_info"]["input_schema"]["required"], ["chat"])
+        self.assertEqual(tools["larkx_members"]["input_schema"]["properties"]["q"]["type"], "string")
+        urls = tools["larkx_doc_titles"]["input_schema"]["properties"]["urls"]
+        self.assertEqual((urls["minItems"], urls["maxItems"]), (1, 20))
+        self.assertIn("thread_reply_count", tools["larkx_messages"]["description"])
+        self.assertIn("larkx_chat_info", tools)
+
     def test_larkx_context_shows_owner_reactions_consistently(self):
         self.sign_in()
         now = time.time()
@@ -2323,6 +2813,44 @@ class ConnectorTest(unittest.TestCase):
         self.assertEqual(init_days({"message_retention_days": 0}), KEEP_DAYS)
         self.assertEqual(init_days({"message_retention_days": True}), KEEP_DAYS)
 
+    def test_initialize_hands_keep_recalled_messages_to_connector(self):
+        def init_flag(config):
+            with tempfile.TemporaryDirectory() as data_dir, mock.patch.object(Connector, "start"):
+                plugin = main_mod.Plugin({"id": "larkx", "version": "0", "contributes": {}}, lambda *_: Backend())
+                plugin.initialize({"protocol": main_mod.PROTOCOL, "extension": {"data_dir": data_dir}, "config": config})
+                try:
+                    return plugin.connector.keep_recalled_messages
+                finally:
+                    plugin.connector.close()
+
+        self.assertIs(init_flag({}), False)
+        self.assertIs(init_flag({"keep_recalled_messages": True}), True)
+        for value in (False, None, "true", 1, [True]):
+            self.assertIs(init_flag({"keep_recalled_messages": value}), False, repr(value))
+
+    def test_initialize_hands_hub_locale_to_connector(self):
+        def init_locale(hub=None, *, include_hub=True):
+            with tempfile.TemporaryDirectory() as data_dir, mock.patch.object(Connector, "start"):
+                plugin = main_mod.Plugin({"id": "larkx", "version": "0", "contributes": {}}, lambda *_: Backend())
+                params = {"protocol": main_mod.PROTOCOL, "extension": {"data_dir": data_dir}, "config": {}}
+                if include_hub:
+                    params["hub"] = hub
+                plugin.initialize(params)
+                try:
+                    return plugin.connector.locale
+                finally:
+                    plugin.connector.close()
+
+        self.assertEqual(init_locale(), "zh-Hans")
+        self.assertEqual(init_locale(None), "zh-Hans")
+        self.assertEqual(init_locale({}), "zh-Hans")
+        for locale in ("zh-Hans", "en", "ja"):
+            self.assertEqual(init_locale({"locale": locale}), locale)
+        for invalid in (None, "", "zh", "zh-Hans-CN", "fr", "EN", 1, True, ["en"]):
+            self.assertEqual(init_locale({"locale": invalid}), "zh-Hans", repr(invalid))
+        self.assertEqual(init_locale("en", include_hub=False), "zh-Hans")
+        self.assertEqual(init_locale(["en"]), "zh-Hans")
+
     def test_old_messages_are_pruned_without_archive_and_wiped_from_disk(self):
         self.sign_in()
         self.c.retention_days = 7
@@ -2432,6 +2960,77 @@ class ConnectorTest(unittest.TestCase):
         m = self.c.thread_page({"thread": "c1", "limit": 5})["messages"][0]
         self.assertNotIn("text", m)
         self.assertEqual(self.c.thread_media({"ref": m["media"][0]["ref"]})["data"], base64.b64encode(b"png").decode())
+
+    def test_file_voice_and_video_media_serve_refs_with_metadata(self):
+        self.sign_in()
+        payloads = {
+            "file_k": ("application/octet-stream", b"%PDF-1.7 synthetic"),
+            "voice_k": ("application/octet-stream", b"OggS synthetic"),
+            "video_k": ("application/octet-stream", b"\x00\x00\x00\x18ftypmp42 synthetic"),
+            "cover_k": ("image/png", b"\x89PNG\r\n\x1a\n\x00\x00"),
+        }
+        caps = []
+
+        def download(msg_id, chat, key, most):
+            caps.append(most)
+            return payloads[key]
+
+        self.backend.download = download
+        self.c.on_message(message("m_file", "c1", 1, text="[文件]", msg_type="FILE", media=[
+            {"kind": "file", "key": "file_k", "name": "a.pdf", "size": 18, "mime": "application/pdf"}]))
+        self.c.on_message(message("m_voice", "c1", 2, text="[语音]", msg_type="AUDIO", media=[
+            {"kind": "voice", "key": "voice_k", "size": 17, "duration_ms": 3200}]))
+        self.c.on_message(message("m_video", "c1", 3, text="[视频]", msg_type="MEDIA", media=[
+            {"kind": "video", "key": "video_k", "name": "clip.mp4", "size": 27, "mime": "video/mp4",
+             "duration_ms": 12000, "cover": "cover_k", "cover_width": 640, "cover_height": 360}]))
+        page = {m["id"]: m for m in self.c.thread_page({"thread": "c1", "limit": 5})["messages"]}
+        self.assertEqual(page["m_file"]["media"], [{
+            "kind": "file", "name": "a.pdf", "mime": "application/pdf", "size": 18}])
+        self.assertEqual(page["m_voice"]["media"], [{
+            "kind": "voice", "size": 17, "duration": 3}])
+        self.assertNotIn("ref", page["m_file"]["media"][0])
+        self.assertNotIn("ref", page["m_voice"]["media"][0])
+        self.assertEqual(page["m_video"]["media"], [{
+            "kind": "video", "thumb": "m:m_video:cover_k", "name": "clip.mp4",
+            "mime": "video/mp4", "size": 27, "duration": 12, "width": 640, "height": 360}])
+        file_media = self.c.thread_media({"ref": "m:m_file:file_k"})
+        self.assertEqual(file_media["mime"], "application/pdf")
+        self.assertEqual(file_media["data"], base64.b64encode(b"%PDF-1.7 synthetic").decode())
+        voice_media = self.c.thread_media({"ref": "m:m_voice:voice_k"})
+        self.assertEqual(voice_media["mime"], "audio/ogg")
+        video_media = self.c.thread_media({"ref": "m:m_video:video_k"})
+        self.assertEqual(video_media["mime"], "video/mp4")
+        cover = self.c.thread_media({"ref": "m:m_video:cover_k"})
+        self.assertEqual(cover["mime"], "image/png")
+        self.assertEqual(caps, [4 << 20, 4 << 20, 4 << 20, 4 << 20])
+        batches = self.c.archive_changes({"cursor": "", "limit": 20})["batches"]
+        archived = {x["id"]: x for b in batches for x in b["messages"] if x["id"].startswith("m_")}
+        self.assertEqual(archived["m_video"]["media"], ["m:m_video:video_k"])
+        self.assertEqual(self.c.archive_media({"ref": "m:m_video:video_k"})["mime"], "video/mp4")
+        self.assertEqual(caps[-1], 20 << 20)
+
+    def test_video_cover_refs_use_image_mime_and_subsecond_duration_is_reported(self):
+        self.sign_in()
+        payloads = {
+            "video_k": ("application/octet-stream", b"\x00\x00\x00\x18ftypmp42 synthetic"),
+            "cover_k": ("application/octet-stream", b"\xff\xd8\xff\xe0\x00\x10JFIF cover"),
+        }
+
+        def download(msg_id, chat, key, most):
+            return payloads[key]
+
+        self.backend.download = download
+        self.c.on_message(message("m_video", "c1", 1, text="[视频]", msg_type="MEDIA", media=[
+            {"kind": "video", "key": "video_k", "name": "clip.mp4", "mime": "video/mp4",
+             "duration_ms": 400, "cover": "cover_k"}]))
+        page = self.c.thread_page({"thread": "c1", "limit": 5})["messages"][0]
+        self.assertEqual(page["media"][0]["thumb"], "m:m_video:cover_k")
+        self.assertNotIn("ref", page["media"][0])
+        self.assertEqual(page["media"][0]["duration"], 1)
+        self.assertEqual(self.c.thread_media({"ref": "m:m_video:video_k"})["mime"], "video/mp4")
+        cover = self.c.thread_media({"ref": "m:m_video:cover_k"})
+        self.assertEqual(cover["mime"], "image/jpeg")
+        self.assertEqual(base64.b64decode(cover["data"]), b"\xff\xd8\xff\xe0\x00\x10JFIF cover")
 
     def test_a_rich_post_keeps_markdown_text_and_inline_media(self):
         self.sign_in()
@@ -2772,6 +3371,323 @@ class ConnectorTest(unittest.TestCase):
         self.assertIn("失效", self.c.status({})["error"])
 
 
+class CalendarTest(unittest.TestCase):
+    NOW = 1700000000
+    HOUR = 3600
+    DAY = 86400
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        self.backend = Backend()
+        self.hub = Hub()
+        self.c = Connector(self.backend, Store(os.path.join(self.dir.name, "x.db")), self.hub)
+        self.addCleanup(self.c.close)
+        self.c._signed_in = True
+        self.c._account_id = ME
+
+    def sample_events(self):
+        return [
+            {"id": "i1", "ref": "e1", "calendar_id": "cal1", "calendar": "Work", "title": "Sprint review",
+             "start": 1700003600, "end": 1700007200, "all_day": False,
+             "url": "https://calendar.example/event/e1"},
+            {"id": "i2", "ref": "e2", "calendar_id": "cal1", "calendar": "Work", "title": "One-on-one",
+             "start": 1700007200, "end": 1700010800, "all_day": True, "url": ""},
+        ]
+
+    def window_events(self):
+        now = self.NOW
+        return [
+            {"id": "e1", "title": "Standup", "calendar": "Work", "start": now - 1800, "end": now - 900,
+             "all_day": False, "url": "https://calendar.example/event/e1"},
+            {"id": "e2", "title": "Design review", "calendar": "Team", "start": now + 1800, "end": now + 3600,
+             "all_day": False, "url": ""},
+            {"id": "e3", "title": "Yesterday wrap", "calendar": "", "start": now - self.DAY,
+             "end": now - self.DAY + 600, "all_day": False, "url": ""},
+            {"id": "e4", "title": "Earlier meeting", "calendar": "Work", "start": now - self.DAY - 1, "end": 0,
+             "all_day": False, "url": ""},
+            {"id": "e5", "title": "Too late", "calendar": "Work", "start": now + 8 * self.DAY,
+             "end": now + 8 * self.DAY + 600, "all_day": False, "url": ""},
+            {"id": "e6", "title": "Oldest meeting", "calendar": "Team", "start": now - 90 * self.DAY,
+             "end": now - 90 * self.DAY + 600, "all_day": False, "url": ""},
+            {"id": "e7", "title": "Too old", "calendar": "Team", "start": now - 90 * self.DAY - 1,
+             "end": now - 90 * self.DAY, "all_day": False, "url": ""},
+        ]
+
+    def test_tool_formats_one_line_per_event_and_clamps_inputs(self):
+        backend_events = mock.Mock(return_value=self.sample_events())
+        self.backend.calendar_events = backend_events
+        out = self.c.tools_call({"name": "larkx_calendar_events", "args": {
+            "start": "2023-11-14T22:13:20Z", "end": "2023-11-15T04:00:00Z", "limit": 900}})["text"]
+        backend_events.assert_called_once_with(1700000000, 1700020800, 500)
+        lines = out.splitlines()
+        self.assertEqual(len(lines), 2)
+        fields = lines[0].split("\t")
+        self.assertEqual(fields[:2], ["i1", "Sprint review"])
+        self.assertEqual(datetime.fromisoformat(fields[2].replace("Z", "+00:00")).timestamp(), 1700003600)
+        self.assertEqual(datetime.fromisoformat(fields[3].replace("Z", "+00:00")).timestamp(), 1700007200)
+        self.assertEqual(fields[4:], ["Work", "https://calendar.example/event/e1"])
+        fields = lines[1].split("\t")
+        self.assertEqual(fields[:2], ["i2", "One-on-one"])
+        self.assertEqual(fields[2], datetime.fromtimestamp(1700007200).strftime("%Y-%m-%d"))
+        self.assertEqual(fields[3], datetime.fromtimestamp(1700010800).strftime("%Y-%m-%d"))
+        self.assertEqual(fields[4:], ["Work"])
+
+    def test_tool_defaults_days_clamps_and_date_only_is_local(self):
+        backend_events = mock.Mock(return_value=[])
+        self.backend.calendar_events = backend_events
+        start = "2026-01-01T00:00:00Z"
+        expected_start = int(datetime.fromisoformat("2026-01-01T00:00:00+00:00").timestamp())
+        self.assertEqual(self.c.tools_call({"name": "larkx_calendar_events", "args": {"start": start}})["text"],
+                         "No events in that window.")
+        backend_events.assert_called_once_with(expected_start, expected_start + 7 * self.DAY, 100)
+        for days, span in ((0, self.DAY), (3, 3 * self.DAY), (91, 90 * self.DAY), ("x", 7 * self.DAY)):
+            backend_events.reset_mock()
+            self.c.tools_call({"name": "larkx_calendar_events", "args": {"start": start, "days": days, "limit": 0}})
+            args = backend_events.call_args.args
+            self.assertEqual(args[1] - args[0], span)
+            self.assertEqual(args[2], 1)
+        backend_events.reset_mock()
+        self.c.tools_call({"name": "larkx_calendar_events", "args": {"start": "2026-01-01", "end": "2026-01-02"}})
+        self.assertEqual(backend_events.call_args.args[:2], (
+            int(datetime(2026, 1, 1).astimezone().timestamp()),
+            int(datetime(2026, 1, 2).astimezone().timestamp()),
+        ))
+
+    def test_tool_uses_hub_timezone_for_dates_and_labels(self):
+        self.c.tz = connector_mod.normalize_timezone("Asia/Shanghai")
+        start_ts = int(datetime.fromisoformat("2026-12-30T00:00:00+08:00").timestamp())
+        end_ts = int(datetime.fromisoformat("2026-12-31T00:00:00+08:00").timestamp())
+        event_start = int(datetime.fromisoformat("2026-12-30T09:00:00+08:00").timestamp())
+        event_end = int(datetime.fromisoformat("2026-12-30T09:30:00+08:00").timestamp())
+        backend_events = mock.Mock(return_value=[
+            {"id": "i1", "title": "Standup", "calendar": "Work", "start": event_start, "end": event_end,
+             "all_day": False, "url": "https://calendar.example/e1"},
+            {"id": "i2", "title": "Offsite", "calendar": "Team", "start": start_ts,
+             "end": int(datetime.fromisoformat("2026-12-30T23:59:00+08:00").timestamp()),
+             "all_day": True, "url": ""},
+        ])
+        self.backend.calendar_events = backend_events
+        out = self.c.tools_call({"name": "larkx_calendar_events", "args": {
+            "start": "2026-12-30", "end": "2026-12-31"}})["text"]
+        backend_events.assert_called_once_with(start_ts, end_ts, 100)
+        lines = out.splitlines()
+        self.assertEqual(lines[0].split("\t")[2:4], ["2026-12-30T09:00:00+08:00", "2026-12-30T09:30:00+08:00"])
+        self.assertEqual(lines[1].split("\t")[2:4], ["2026-12-30", "2026-12-30"])
+        # RFC3339 times stay absolute; only their label follows the hub's zone.
+        backend_events.reset_mock()
+        out = self.c.tools_call({"name": "larkx_calendar_events", "args": {
+            "start": "2026-12-30T01:00:00Z", "end": "2026-12-30T01:30:00Z"}})["text"]
+        backend_events.assert_called_once_with(event_start, event_end, 100)
+        self.assertEqual(out.splitlines()[0].split("\t")[2], "2026-12-30T09:00:00+08:00")
+
+    def test_invalid_or_absent_hub_timezone_falls_back_to_local_time(self):
+        for name in (None, "", "Not/AZone", "UTC+8"):
+            self.assertIsNone(connector_mod.normalize_timezone(name))
+        self.assertEqual(connector_mod.normalize_timezone("Asia/Shanghai"), ZoneInfo("Asia/Shanghai"))
+        self.c.tz = connector_mod.normalize_timezone("Not/AZone")
+        backend_events = mock.Mock(return_value=[])
+        self.backend.calendar_events = backend_events
+        self.c.tools_call({"name": "larkx_calendar_events", "args": {"start": "2026-12-30", "end": "2026-12-31"}})
+        self.assertEqual(backend_events.call_args.args[:2], (
+            int(datetime(2026, 12, 30).astimezone().timestamp()),
+            int(datetime(2026, 12, 31).astimezone().timestamp()),
+        ))
+        at = int(datetime(2026, 12, 30, 9, 0).astimezone().timestamp())
+        when = datetime.fromtimestamp(at).astimezone()
+        expected = when.isoformat(timespec="seconds")
+        expected = expected[:-6] + "Z" if expected.endswith("+00:00") else expected
+        self.assertEqual(connector_mod._when_label(at, False, None), expected)
+        self.assertEqual(connector_mod._when_label(at, True, None), when.strftime("%Y-%m-%d"))
+        utc_at = int(datetime.fromisoformat("2026-12-30T01:00:00+00:00").timestamp())
+        self.assertEqual(connector_mod._when_label(utc_at, False, ZoneInfo("UTC")), "2026-12-30T01:00:00Z")
+        self.assertEqual(connector_mod._when_label(utc_at, False, ZoneInfo("Asia/Shanghai")), "2026-12-30T09:00:00+08:00")
+        self.assertEqual(connector_mod._when_label(0, False, ZoneInfo("Asia/Shanghai")), "")
+
+    def test_initialize_hands_hub_timezone_to_connector(self):
+        def init_tz(params):
+            with tempfile.TemporaryDirectory() as data_dir, mock.patch.object(Connector, "start"):
+                plugin = main_mod.Plugin({"id": "larkx", "version": "0", "contributes": {}}, lambda *_: Backend())
+                plugin.initialize({"protocol": main_mod.PROTOCOL, "extension": {"data_dir": data_dir}, **params})
+                try:
+                    return plugin.connector.tz
+                finally:
+                    plugin.connector.close()
+
+        self.assertEqual(init_tz({"hub": {"timezone": "Asia/Shanghai"}}), ZoneInfo("Asia/Shanghai"))
+        self.assertIsNone(init_tz({}))
+        self.assertIsNone(init_tz({"hub": None}))
+        self.assertIsNone(init_tz({"hub": {"timezone": ""}}))
+        self.assertIsNone(init_tz({"hub": {"timezone": "Not/AZone"}}))
+
+    def test_calendar_operations_refresh_the_hub_timezone_from_hub_context(self):
+        self.c.tz = connector_mod.normalize_timezone("Asia/Shanghai")
+        seen = []
+
+        def context(method, params):
+            seen.append((method, params))
+            return {"timezone": "America/New_York", "locale": "en"}
+
+        self.hub.call = context
+        backend_events = mock.Mock(return_value=[])
+        self.backend.calendar_events = backend_events
+        self.c.tools_call({"name": "larkx_calendar_events", "args": {"start": "2026-12-30", "end": "2026-12-31"}})
+        self.assertEqual(seen, [("hub.context", {})])
+        self.assertEqual(self.c.tz, ZoneInfo("America/New_York"))
+        self.assertEqual(backend_events.call_args.args[:2], (
+            int(datetime.fromisoformat("2026-12-30T00:00:00-05:00").timestamp()),
+            int(datetime.fromisoformat("2026-12-31T00:00:00-05:00").timestamp())))
+
+        # A hub that does not answer hub.context keeps the last zone.
+        self.hub.call = mock.Mock(side_effect=RuntimeError("offline"))
+        backend_events.reset_mock()
+        self.c.tools_call({"name": "larkx_calendar_events", "args": {"start": "2026-12-30", "end": "2026-12-31"}})
+        self.assertEqual(self.c.tz, ZoneInfo("America/New_York"))
+        self.assertEqual(backend_events.call_args.args[:2], (
+            int(datetime.fromisoformat("2026-12-30T00:00:00-05:00").timestamp()),
+            int(datetime.fromisoformat("2026-12-31T00:00:00-05:00").timestamp())))
+
+        # A later timezone change is picked up for the KB items list too; an empty zone falls back to local time.
+        self.hub.call = mock.Mock(return_value={"timezone": "Europe/Berlin"})
+        self.c._calendar_items()
+        self.assertEqual(self.c.tz, ZoneInfo("Europe/Berlin"))
+        self.hub.call = mock.Mock(return_value={"timezone": ""})
+        self.c._calendar_items()
+        self.assertIsNone(self.c.tz)
+
+    def test_tool_rejects_bad_dates_and_windows(self):
+        self.backend.calendar_events = mock.Mock(return_value=[])
+        cases = [
+            ({"start": "tomorrow"}, "start is not a date"),
+            ({"start": "2026-01-01", "end": "next week"}, "end is not a date"),
+            ({"start": "2026-01-02", "end": "2026-01-01"}, "end must be after start."),
+            ({"start": "2026-01-01T00:00:00Z", "end": "2026-01-01T00:00:00Z"}, "end must be after start."),
+        ]
+        for args, message in cases:
+            with self.subTest(args=args), self.assertRaises(RpcError) as ctx:
+                self.c.tools_call({"name": "larkx_calendar_events", "args": args})
+            self.assertEqual(ctx.exception.code, "invalid_params")
+            self.assertIn(message, ctx.exception.message)
+
+    def test_tool_signed_out_unsupported_and_backend_errors(self):
+        self.c._signed_in = False
+        with self.assertRaises(RpcError):
+            self.c.tools_call({"name": "larkx_calendar_events", "args": {}})
+        self.c._signed_in = True
+        with self.assertRaises(RpcError) as ctx:
+            self.c.tools_call({"name": "larkx_calendar_events", "args": {}})
+        self.assertEqual(ctx.exception.code, "unavailable")
+        for error, code in ((RateLimitedError("slow", 1000), "rate_limited"),
+                            (Expired(), "not_signed_in"),
+                            (RuntimeError("upstream down"), "unavailable")):
+            self.backend.calendar_events = mock.Mock(side_effect=error)
+            with self.subTest(error=type(error).__name__), self.assertRaises(RpcError) as ctx:
+                self.c.tools_call({"name": "larkx_calendar_events", "args": {}})
+            self.assertEqual(ctx.exception.code, code)
+
+    def test_items_list_adds_events_and_meetings_after_docs(self):
+        now = self.NOW
+        all_events = self.window_events()
+        calls = []
+
+        def calendar_events(start, end, limit=100, order="oldest"):
+            calls.append((start, end, limit, order))
+            window = sorted((e for e in all_events if start <= e["start"] < end), key=lambda e: e["start"])
+            if order == "newest":
+                window.reverse()
+            return window[:limit]
+
+        self.backend.calendar_events = calendar_events
+        self.backend.search_docs = mock.Mock(return_value={"hits": [
+            {"token": "tok1", "title": "Doc", "url": "https://team.example/doc", "update_at": now - 60,
+             "last_open_at": now - 30, "owner_id": ME},
+        ]})
+        with mock.patch.object(connector_mod.time, "time", return_value=now):
+            items = self.c.items_list({})["items"]
+        self.assertEqual(calls, [
+            (now - self.DAY, now + 8 * self.DAY, 200, "oldest"),
+            (now - self.DAY, now + 8 * self.DAY, 200, "newest"),
+            (now - 90 * self.DAY, now - self.DAY, 30, "newest"),
+        ])
+        self.assertEqual([(i["kind"], i["id"]) for i in items],
+                         [("docs", "tok1"), ("events", "e3"), ("events", "e1"), ("events", "e2"),
+                          ("events", "e4"), ("events", "e6")])
+        self.assertEqual(items[0]["canonical_key"], "feishu_doc:tok1")
+        by_id = {i["id"]: i for i in items}
+        self.assertEqual(by_id["e1"], {
+            "kind": "events", "id": "e1", "title": "Standup",
+            "url": "https://calendar.example/event/e1", "where": "Work",
+            "at": rfc3339(now - 1800), "end_at": rfc3339(now - 900),
+        })
+        self.assertNotIn("where", by_id["e3"])
+        self.assertNotIn("end_at", by_id["e4"])
+        self.assertEqual(by_id["e4"]["kind"], "events")
+        self.assertEqual(by_id["e4"]["where"], "Work")
+        self.assertEqual(by_id["e4"]["at"], rfc3339(now - self.DAY - 1))
+
+    def test_items_list_sanitizes_calendar_item_ids(self):
+        now = self.NOW
+        self.backend.calendar_events = mock.Mock(return_value=[
+            {"id": "i/1 2", "title": "Sprint", "calendar": "Work", "start": now + 60, "end": now + 120,
+             "all_day": False, "url": ""},
+        ])
+        with mock.patch.object(connector_mod.time, "time", return_value=now):
+            items = self.c.items_list({})["items"]
+        self.assertEqual([(i["kind"], i["id"]) for i in items], [("events", "i_1_2")])
+
+    def test_items_list_calendar_failure_keeps_docs_and_logs_only_type(self):
+        self.backend.search_docs = mock.Mock(return_value={"hits": [
+            {"token": "tok1", "title": "Doc", "url": "https://team.example/doc", "update_at": 1700000000},
+        ]})
+        self.backend.calendar_events = mock.Mock(side_effect=RuntimeError("secret cookie value"))
+        items = self.c.items_list({})["items"]
+        self.assertEqual([(i["kind"], i["id"]) for i in items], [("docs", "tok1")])
+        logs = "\n".join(self.hub.logs)
+        self.assertIn("listing calendar events failed: RuntimeError", logs)
+        self.assertIn("listing calendar meetings failed: RuntimeError", logs)
+        self.assertNotIn("secret cookie value", logs)
+
+    def test_items_list_one_calendar_window_failing_keeps_the_others(self):
+        now = self.NOW
+        events = self.window_events()
+        calls = []
+
+        def calendar_events(start, end, limit=100, order="oldest"):
+            calls.append(order)
+            if len(calls) == 2:
+                raise ValueError("private detail")
+            return sorted((e for e in events if start <= e["start"] < end),
+                          key=lambda e: e["start"], reverse=(order == "newest"))
+
+        self.backend.search_docs = mock.Mock(return_value={"hits": []})
+        self.backend.calendar_events = calendar_events
+        with mock.patch.object(connector_mod.time, "time", return_value=now):
+            items = self.c.items_list({})["items"]
+        self.assertEqual([(i["kind"], i["id"]) for i in items],
+                         [("events", "e3"), ("events", "e1"), ("events", "e2"), ("events", "e4"), ("events", "e6")])
+        logs = "\n".join(self.hub.logs)
+        self.assertIn("listing calendar events failed: ValueError", logs)
+        self.assertNotIn("private detail", logs)
+
+    def test_items_list_old_backend_without_order_or_calendar(self):
+        now = self.NOW
+        self.assertEqual(self.c.items_list({})["items"], [])
+        event = {"id": "e1", "title": "Standup", "calendar": "Work", "start": now - 60, "end": now + 60,
+                 "all_day": False, "url": ""}
+        calls = []
+
+        def calendar_events(start, end, limit=100):
+            calls.append((start, end, limit))
+            return [event]
+
+        self.backend.calendar_events = calendar_events
+        with mock.patch.object(connector_mod.time, "time", return_value=now):
+            items = self.c.items_list({})["items"]
+        self.assertEqual([(i["kind"], i["id"]) for i in items], [("events", "e1")])
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(calls[0][:2], (now - self.DAY, now + 8 * self.DAY))
+
+
 class NormalizeTest(unittest.TestCase):
     def key(self, msg_type, data):
         return data.get("key", "")
@@ -3050,8 +3966,19 @@ class NormalizeTest(unittest.TestCase):
     def test_media(self):
         image = normalize({"msg_type_name": "IMAGE", "content_data": {"key": "k"}}, self.key)
         self.assertEqual(image["media"], [{"kind": "image", "key": "k"}])
-        document = normalize({"msg_type_name": "FILE", "content_data": {"key": "k", "name": "a.pdf"}}, self.key)
-        self.assertEqual(document["media"], [{"kind": "file", "name": "a.pdf"}])
+        document = normalize({"msg_type_name": "FILE", "content_data": {
+            "key": "k", "name": "a.pdf", "size": "2048", "mime": "application/pdf"}}, self.key)
+        self.assertEqual(document["media"], [
+            {"kind": "file", "name": "a.pdf", "key": "k", "size": 2048, "mime": "application/pdf"}])
+        voice = normalize({"msg_type_name": "AUDIO", "content_data": {
+            "key": "a", "size": 512, "duration": 3200}}, self.key)
+        self.assertEqual(voice["media"], [{"kind": "voice", "key": "a", "size": 512, "duration_ms": 3200}])
+        video = normalize({"msg_type_name": "MEDIA", "content_data": {
+            "key": "v", "name": "clip.mp4", "size": 4096, "mime": "video/mp4", "duration": "12000",
+            "image": {"cover": {"key": "c", "width": 640, "height": 360}}}}, self.key)
+        self.assertEqual(video["media"], [{
+            "kind": "video", "name": "clip.mp4", "key": "v", "size": 4096, "mime": "video/mp4",
+            "duration_ms": 12000, "cover": "c", "cover_width": 640, "cover_height": 360}])
 
     def test_routing_topic_id_extraction(self):
         dm = normalize({"msg_id": "10", "chat_id": "c_dm", "chat_type": 1, "root_id": "9", "scope": "chat", "anchor": ""}, self.key)

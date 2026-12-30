@@ -13,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant"
 	"github.com/nwverse/persona/server/internal/assistant/kernel"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
+	"github.com/nwverse/persona/server/internal/assistant/settings/featurechoice/choicetest"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -42,7 +43,7 @@ type stubTodoWrites interface {
 	UpdateTodoAgentSnapshot(context.Context, string, string, string, string) error
 	ListTodoDecisions(context.Context, string, bool) ([]db.TodoDecisionRow, error)
 	CommitTodoAnswer(context.Context, string, []db.TodoDecisionRow, map[string]any, time.Time) (*db.TodoRow, []db.TodoDecisionRow, error)
-	SetTodoDecisionSupersedes(context.Context, string, string, string, time.Time) (*db.TodoDecisionRow, error)
+	SetTodoDecisionSupersedes(context.Context, string, string, string, time.Time) (*db.TodoDecisionRow, time.Time, error)
 	ReportConcern(context.Context, db.TodoDecisionRow, string) (*db.TodoRow, bool, error)
 	SetTodoThread(context.Context, string, db.TodoThread, time.Time) error
 	ClearTodoThread(context.Context, string, time.Time) (bool, error)
@@ -320,11 +321,10 @@ func TestTodoListProjectsAuthoritativePipelineEffectiveState(t *testing.T) {
 	ctx := context.Background()
 	now := time.Now().UTC()
 	doneAt := now.Add(-time.Minute)
-	off := false
 	on := true
 	mem := &platformtest.MemStore{}
 	if err := mem.PutSetting(ctx, "assistant", assistant.Settings{
-		MachineID: "server", Main: "conv1", CollaborationRoles: &on, PromptDirect: &off,
+		MachineID: "server", Main: "conv1", Features: choicetest.Trial("collaboration_roles", on), Prompt: standardPrompt(),
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -442,10 +442,10 @@ func TestTodoListProjectsNeedsUserOnlyForOpenDecisions(t *testing.T) {
 	ctx := context.Background()
 	now := time.Now().UTC()
 	doneAt := now.Add(-time.Minute)
-	on, off := true, false
+	on := true
 	mem := &platformtest.MemStore{}
 	if err := mem.PutSetting(ctx, "assistant", assistant.Settings{
-		MachineID: "server", Main: "conv1", CollaborationRoles: &on, PromptDirect: &off,
+		MachineID: "server", Main: "conv1", Features: choicetest.Trial("collaboration_roles", on), Prompt: standardPrompt(),
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -550,10 +550,10 @@ func TestTodoListProjectsNeedsUserOnlyForOpenDecisions(t *testing.T) {
 func TestCoreTaskPipelineSummaryReconcilesOwnPlacementNotWaitingChildRollup(t *testing.T) {
 	ctx := context.Background()
 	now := time.Now().UTC()
-	off, on := false, true
+	on := true
 	mem := &platformtest.MemStore{}
 	if err := mem.PutSetting(ctx, "assistant", assistant.Settings{
-		MachineID: "server", Main: "conv1", CollaborationRoles: &on, PromptDirect: &off,
+		MachineID: "server", Main: "conv1", Features: choicetest.Trial("collaboration_roles", on), Prompt: standardPrompt(),
 	}); err != nil {
 		t.Fatal(err)
 	}

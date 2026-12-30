@@ -98,6 +98,19 @@ const SHARED_INDEX: SearchGroup[] = [
   { tab: "appearance", group: t("ui-look.assistant_token_speed"), hint: words(t("ui-look.assistant_token_speed_hint"), "tps", "tok/s", "token speed"), anchor: "assistant-token-speed" },
   { tab: "appearance", group: t("ui-look.conversation_topics_bar"), hint: t("ui-look.conversation_topics_bar_hint"), anchor: "conversation-topics-bar" },
   { tab: "appearance", group: t("ui-look.nav_rail_side"), hint: words(t("ui-look.nav_rail_side_right"), t("ui-look.nav_rail_side_left"), t("ui-look.nav_rail_side_hint")), anchor: "nav-rail-side" },
+  {
+    tab: "appearance",
+    group: t("ui-look.composer_quota_window"),
+    hint: words(
+      t("ui-look.composer_quota_window_hint"),
+      t("ui-look.composer_quota_window_tightest"),
+      t("ui-look.composer_quota_window_5h"),
+      t("ui-look.composer_quota_window_7d"),
+      "5h",
+      "7d",
+    ),
+    anchor: "composer-quota-window",
+  },
   // General › Translation (its language and what it translates show once it is on)
   { tab: "general", group: t("settings-nav.tab_translate"), anchor: "settings-translation" },
   { tab: "general", group: t("settings-translationsettings.allow"), anchor: "translate-allow" },
@@ -255,6 +268,7 @@ const SHARED_INDEX: SearchGroup[] = [
     ["stale_todo_supervisor", "stale-todo-after-minutes"],
     ["stale_todo_brief", "stale-todo-brief-after-minutes"],
     ["stale_todo_owner", "stale-todo-owner-after-minutes"],
+    ["direction_decisions_wait", "direction-decisions-wait"],
     ["delivery_gate", "delivery-gate"],
     ["accept_goal_landing_check", "accept-goal-landing-check"],
     ["accept_unlanded_followup_required", "accept-unlanded-followup"],
@@ -347,6 +361,7 @@ const SHARED_INDEX: SearchGroup[] = [
   { tab: "persona", group: t("settings-triagesettings.tool_loop"), anchor: "triage-tool-loop" },
   { tab: "persona", group: t("settings-triagesettings.closeout"), anchor: "triage-closeout" },
   { tab: "persona", group: t("settings-triagesettings.closeout_ask"), anchor: "triage-closeout-ask" },
+  { tab: "persona", group: t("settings-triagesettings.transient_retry"), anchor: "triage-transient-retry" },
   { tab: "persona", group: t("settings-triagesettings.reply_reminder"), anchor: "triage-reply-reminder" },
   // the hub's
   { tab: "avatar", group: t("settings.avatar"), anchor: "avatar" },
@@ -367,7 +382,6 @@ const SHARED_INDEX: SearchGroup[] = [
   { tab: "agents", group: "Grok", anchor: "settings-grok" },
   ...AGENT_SETTINGS.flatMap(({ name, anchor, keys }) => keys.map((key): SearchGroup => ({ tab: "agents", group: path(name, t(`lib-agent-settings.setting_${key}`)), anchor }))),
   { tab: "knowledge", group: t("settings-knowledge.topics_title"), anchor: "knowledge-topics" },
-  { tab: "knowledge", group: t("settings-knowledge.topics_switch"), anchor: "knowledge-topics-switch" },
   { tab: "knowledge", group: t("settings-knowledge.items"), anchor: "knowledge-items" },
   { tab: "knowledge", group: t("settings-knowledge.messages"), hint: words(t("settings-knowledge.include_all"), t("settings-knowledge.context")), anchor: "knowledge-messages" },
   { tab: "knowledge", group: t("settings-knowledge.docs"), anchor: "knowledge-docs" },
@@ -488,12 +502,15 @@ const fold = (s: string) => s.toLocaleLowerCase().replace(/\s+/g, "");
 export const SEARCH_INDEX: SearchGroup[] = [...SHARED_INDEX, ...integrationSearchGroups()];
 
 /** The search box's matches: categories by label / hint, and page groups and settings by their heading or label.
- *  `hasWebShells` exposes the Appearance Web Shell row only when at least one web_shells extension is installed. */
+ *  `hasWebShells` exposes the Appearance Web Shell row only when at least one web_shells extension is installed.
+ *  `hasDirectionDecisionsWait` is false when the assistant's profile has no `direction_decisions_wait` (an older hub, or not
+ *  read yet): no page draws the row then. */
 export function searchSettings(
   query: string,
   hasInboxSources = false,
   hasWebShells = false,
   features?: readonly FeatureDecision[] | null,
+  hasDirectionDecisionsWait = true,
 ): { tabs: Tab[]; groups: SearchGroup[] } {
   const q = fold(query);
   if (!q) return { tabs: [], groups: [] };
@@ -508,6 +525,7 @@ export function searchSettings(
   const baseIndexed = SEARCH_INDEX.filter((g) => {
     if (g.sub === "-sources" || g.sub?.startsWith("-sources:")) return hasInboxSources;
     if (g.tab === "persona" && g.anchor === "inbox-todo-forward") return !hasInboxSources;
+    if (g.anchor === "direction-decisions-wait") return hasDirectionDecisionsWait;
     return true;
   }).map((g): SearchGroup => {
     if (!g.target) return g;

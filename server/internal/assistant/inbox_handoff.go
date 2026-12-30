@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/inboxautoagent"
@@ -311,9 +312,7 @@ func (s *Service) handoffLarkMentions(ctx context.Context, only ...string) {
 func (s *Service) forwardLarkMentions(ctx context.Context, only ...string) {
 	type pending struct{ id, text, op string }
 	var todo []pending
-	for _, it := range s.inbox.sources.Copies(func(it *record.InboxItem) bool {
-		return (len(only) == 0 || slices.Contains(only, it.ID)) && it.Source == "larkcli" && it.Kind == "bot_handoff" && it.Open() && it.Context != ""
-	}) {
+	for _, it := range s.inbox.sources.BotMentions(only) {
 		op := namedClientID("lark bot handoff\n" + it.ID + "\n" + it.Last)
 		if handoffOp(&it, op) == nil {
 			todo = append(todo, pending{it.ID, prompts.RenderLarkBotHandoff(it.Context), op})
@@ -422,7 +421,7 @@ func (s *Service) confirmHandedAgent(ctx context.Context, it *record.InboxItem, 
 func (b *inboxBook) agentSourceRefLocked(it *record.InboxItem, larkDefault int) inboxcontext.AgentSourceRef {
 	switch {
 	case it.Lark != nil:
-		return inboxcontext.NewLarkAgentSourceRef(it.Lark.FeedID, larkItemAccount(it), larkDefault)
+		return inboxcontext.NewLarkAgentSourceRef(it.Lark.FeedID, it.LarkAccount(), larkDefault)
 	case it.Doc != nil:
 		return inboxcontext.NewDocAgentSourceRef(it.Doc.URL, len(it.Doc.Rows) > 0)
 	case it.Moment != nil:
@@ -541,7 +540,7 @@ func draftReplyWithAgent(s *Service, ctx context.Context, id string, in inboxcon
 	prompt := inboxcontext.RenderDraftAgentPrompt(language, inboxPromptOwner(hello), id, title, item, ref, bg, s.notes(ctx), extContext, in.Instruction(), knowledgeDir, styleTarget.KbChat, style.Samples, style.Profile, style.Card, ownerstyle.NewTag, ownerstyle.NewProfileTag)
 	sess, err := s.Start(inboxCtx, StartParams{
 		Text: prompt, Purpose: models.PurposeAgent, Launcher: sel.Launcher(), Model: sel.Model(), Effort: sel.Effort(),
-		RequireLauncher: sel.Launcher() != "", MachineID: sel.Machine(), Untitled: true, Origin: OriginInbox, OriginRef: id,
+		RequireLauncher: sel.Launcher() != "", MachineID: sel.Machine(), Untitled: true, Origin: conversationhistory.OriginInbox, OriginRef: id,
 	})
 	if err != nil {
 		return record.InboxItem{}, SessionRef{}, err
@@ -623,7 +622,7 @@ func handoffCardOf(it *record.InboxItem, g *record.InboxSuggestion, outcome stri
 // postHandoffCard puts the card for item itemID into the conversation it came from. A failure is only logged: the
 // suggestion is on the item either way.
 func (s *Service) postHandoffCard(ctx context.Context, to SessionRef, itemID string, card handoffCard) {
-	if _, err := s.appendFeed(ctx, to.SessionID, feedInboxSuggestion, itemID, card); err != nil {
+	if _, err := s.appendFeedAt(ctx, to.SessionID, feedInboxSuggestion, itemID, card, time.Now()); err != nil {
 		s.logf("inbox %s: card in %s: %v", itemID, short(to.SessionID), err)
 	}
 }

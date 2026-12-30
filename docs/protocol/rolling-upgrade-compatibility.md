@@ -76,8 +76,15 @@ a blanket `consumers` waiver.
 
 Once all conditions hold and no consumers remain, remove only the named providers in a reviewed change.
 Set `state` to `removed`, record the release in `removed_in` and keep the selectors to block reintroduction.
-The guard compares with the merge base and follows Git file renames under the same ID. Keep runtime
-preflight rules separate from this source audit.
+The guard compares with the merge base and follows Git file renames under the same ID. When a file
+stays and a target moves out, update that target in `keep` or in the same item's `providers`. Put the
+complete old target in `moved_from` on the new entry. Each move must pair one distinct merge-base
+target with one distinct destination. The old file must still exist with zero matches. The new site
+must have the same exact count (one by default). Moves of `route`, `config-key` and `json-key` targets
+preserve both `match` and `value`, and a `json-key` also keeps its Go field name even if the enclosing
+type changes. For rewritten code, identify each replacement with its own precise selector.
+Once merged, the destination is the protected target for subsequent comparisons. Keep runtime preflight
+rules separate from this source audit.
 
 ### Node shim classes and the N-1 exit condition (#33387)
 
@@ -388,7 +395,7 @@ pure mapping `compat.FoldInnerCall` / `FoldCanonicalName` and builds the card fr
 arguments: the card title resolves through the hub's normal Persona-tool title catalog and the risk/decision
 classification sees the original action. The same canonical mapping is applied at the other display/tracking
 sites named in the design — tool-view correlation (`node/tool_views.go`), runtime permission interactions
-(`node/runtimes_events.go`) and the Codex live-tool reader (`node/codex_live_tools_shim.go`) — with safe fallback for
+(`node/runtimes_events.go`) and the Codex live-tool reader (`node/agentexec/codex/codexlivetools`) — with safe fallback for
 empty names or non-object arguments.
 
 For an Agent session, choosing "Always" on such a card records only `foldGrants[sessionID][innerName]` in the
@@ -1488,6 +1495,28 @@ With the Collaboration roles trial on, new to-do handoffs may include source and
 A new manager sends the structured handoff inline with the start and an optional `compact_handoff_id`. Older nodes use that same inline summary. A node can import it as a history item into a prepared replacement thread when the runtime supports native import. A method-not-found response keeps the inline block. An ambiguous outcome stops the start for reconciliation using its existing delivery operation, with no inline resend.
 
 The owner handoff POST also accepts optional `rerun: true` with a role. Its artifact uses `strategy: "rerun_original_request"` and `summary` holds the verified opening request. Reruns use the ordinary fresh start on both old and new nodes. Older managers reject the extra request field, and clients surface that response rather than resending as a continuation.
+
+## Extension look bundles (#49279)
+
+`assistantwire.Hello.look_bundles` is an additive Hub capability flag. When present and `true`, `extmgr` replaces
+inline `extwire.Report.looks` file maps with lightweight `extwire.Report.look_refs` descriptors (metadata, SHA-256
+content digest, and `tiered` marker). The Hub fetches a look's validated files on demand via `extwire.HubLookBundle`
+(`look.bundle`), verifies the returned digest, and caches the opened persona package in memory keyed by digest.
+
+| Pair | Behavior |
+| --- | --- |
+| New Hub and new manager | Hub advertises `Hello.look_bundles: true`. Manager sends `Report.look_refs` without inline files; Hub pulls bundles on demand over `look.bundle`, caches by digest, and persists lightweight `look_refs` in `hub.extensions_report`. |
+| New Hub and older manager | Older manager sends legacy inline `Report.looks` with `files`. Hub continues serving those looks in memory and strips `looks[].files` before writing `hub.extensions_report` to Postgres settings so large binary blobs are not persisted. |
+| Older Hub and new manager | Older Hub omits `Hello.look_bundles`. Manager keeps sending legacy inline `Report.looks` with `files` so the older Hub keeps serving extension looks without losing avatars. |
+
+### Slim manager snapshots and incremental archived session patches (#49395)
+
+Two additive Hub `manager.hello` capability flags reduce redundant bus traffic without raising protocol minimums:
+
+| Capability | New Manager + New Hub | New Manager + Old Hub | Old Manager + New Hub |
+| --- | --- | --- | --- |
+| `slim_snapshot` | Hub advertises `Hello.slim_snapshot: true`. Manager trims `manager.snapshot` down to the fields `keepSnapshot` reads (`sessions.{machine_id,session_id,opened_by}`, `profile`, `todos.links`, `tasks_kernel`, `partial`, envelope fields) and deduplicates identical canonical payloads via SHA-256 while still forcing delivery on `Resync`. | Flag absent: Manager sends full `manager.snapshot` payloads unchanged. | Old Manager sends full `manager.snapshot` payloads; Hub reads the same subset and ignores extra fields as before. |
+| `archived_patch` | Hub advertises `Hello.archived_patch: true`. Manager sends one complete `fleet.archived` baseline per machine on connect, `ResetArchived()`, or recovery from an incomplete snapshot, then sends compact `fleet.archived_patch` upserts/removals. On any epoch or base mismatch, Hub emits `fleet.archived_resync` and Manager forgets that machine's archived baseline and resends a full `fleet.archived`. | Flag absent: Manager sends full `fleet.archived` snapshots as before and never emits `fleet.archived_patch`. | Old Manager sends full `fleet.archived` snapshots; Hub accepts them identically and resets any prior patch baseline. |
 
 ## Wire corpus
 

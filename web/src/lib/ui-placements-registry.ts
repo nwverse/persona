@@ -188,6 +188,14 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
     },
     {
       ...items(
+        "core/conversation.queue-wait",
+        "core/conversation.queue-view-output",
+      ),
+      // The button is authored in the lazy QueueBackgroundWait child rendered by the registered QueuePanel host.
+      migratedHosts: ["web/src/views/chat/QueueBackgroundWait.tsx"],
+    },
+    {
+      ...items(
         "core/conversation.task-tray",
         "core/conversation.task-tray-bar",
         "core/conversation.task-tray-needs",
@@ -705,6 +713,17 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
       managed("module/personal-todos/page", "settings-labs.personal_todos_module_title",
         { category: "integrations", integrationSub: "builtin_module:personal-todos" }, "source_manager"),
     ] },
+    {
+      ...items("core/navigation.page-pin", "core/navigation.pin-to-sidebar"),
+      migratedHosts: [
+        "web/src/views/PinPageButton.tsx",
+        "web/src/views/assistant/Routines.tsx",
+        "web/src/views/knowledge/KBList.tsx",
+        "web/src/views/inbox/Inbox.tsx",
+        "web/src/views/tasks/TasksBasicPage.tsx",
+        "web/src/views/Machines.tsx",
+      ],
+    },
   ],
   "overview.cards-and-sections": [
     { id: "core/overview.cards-and-sections", kind: "ordered_items", access: "editable", owner: "navigation", field: "overview", entries: [
@@ -853,7 +872,8 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
     {
       ...items("core/tasks.board-toolbar", "core/tasks.board-find", "core/tasks.open-detail",
         managed("module/task-workspace/board-mode", "settings-labs.task_workspace_module_title",
-          { category: "integrations", integrationSub: "builtin_module:task-workspace" }, "source_manager")),
+          { category: "integrations", integrationSub: "builtin_module:task-workspace" }, "source_manager"),
+        "module/task-workspace/panorama"),
       pendingEntries: [
         "module/task-workspace/select-workspace",
         "module/task-workspace/select-branch",
@@ -887,7 +907,7 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
         "core/tasks.story-reported-claim", "core/tasks.story-summary-change", "core/tasks.story-scene-change",
         "core/tasks.story-event-evidence", "core/tasks.story-history-events",
         "core/tasks.story-origin-event", "core/tasks.story-prior-decisions", "core/tasks.story-journey-body",
-        "core/tasks.story-scene-journey", "core/tasks.story-shared-journey"),
+        "core/tasks.story-scene-journey", "core/tasks.story-shared-journey", "core/tasks.agent-steps"),
       migratedHosts: [
         "web/src/views/tasks/TaskDetailView.tsx",
         "web/src/views/tasks/TaskStoryDiagram.tsx",

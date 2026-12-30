@@ -41,12 +41,6 @@ type config struct {
 	Instances host.Instances
 	// Writer is the one answer to who may write recordings. Nil: nobody.
 	Writer *meetingbook.RecordingRuntime
-	// ManagerID names this manager: a switch is for the manager the owner named.
-	ManagerID string
-	// Settings keep the chosen writer.
-	Settings meetingbook.WriterSettingStore
-	// Restart restarts this manager under its supervisor; nil without one.
-	Restart func()
 	// OwnerActions is the durable one-time grant store; nil fails closed.
 	OwnerActions OwnerActions
 	// Provider returns the Assistant host ports. The composition root applies
@@ -96,10 +90,6 @@ func WithWriter(w *meetingbook.RecordingRuntime) Option {
 	return func(c *config) { c.Writer = w }
 }
 
-// WithSwitch lets the owner choose the writer the next manager starts with.
-func WithSwitch(managerID string, settings meetingbook.WriterSettingStore, restart func()) Option {
-	return func(c *config) { c.ManagerID, c.Settings, c.Restart = managerID, settings, restart }
-}
 func WithOwnerActions(o OwnerActions) Option { return func(c *config) { c.OwnerActions = o } }
 func WithProvider(p func() HostPorts) Option { return func(c *config) { c.Provider = p } }
 
@@ -280,6 +270,7 @@ func (s *Service) BindRun(id string, spec *host.Spec) {
 		s.session.bindRun(id, spec)
 	}
 	s.bindCaptureToken(id, spec)
+	s.bindStartCheck(id, spec)
 }
 
 // SandboxSockets returns the exact socket files for bridges that are started
@@ -348,31 +339,25 @@ func (s *Service) ChoiceChanged() {
 }
 
 // runCredential returns the current run token only for a live, matching
-// generation.
+// generation. The generation is read under the credentials' lock: a run's
+// credential is stored after the run before it has ended, so whoever finds it
+// here cannot still see that run's generation and bind the credential to it.
 func (s *Service) runCredential(id string, generation uint64) (runID, token string, ok bool) {
-	if !s.serves(id) || generation == 0 {
-		return "", "", false
-	}
-	current := s.InstanceGeneration(id)
-	if current == 0 || current != generation {
+	program := s.program(id)
+	if !s.serves(id) || generation == 0 || program == nil {
 		return "", "", false
 	}
 	s.mu.Lock()
+	defer s.mu.Unlock()
+	if program.Generation() != generation {
+		return "", "", false
+	}
 	c := s.creds[id]
-	if c == nil || c.runID == "" || c.token == "" {
-		s.mu.Unlock()
+	if c == nil || c.runID == "" || c.token == "" || c.generation != 0 && c.generation != generation {
 		return "", "", false
 	}
-	if c.generation != 0 && c.generation != generation {
-		s.mu.Unlock()
-		return "", "", false
-	}
-	if c.generation == 0 {
-		c.generation = generation
-	}
-	runID, token = c.runID, c.token
-	s.mu.Unlock()
-	return runID, token, true
+	c.generation = generation
+	return c.runID, c.token, true
 }
 
 func (s *Service) storeCredential(id, runID, token string) {

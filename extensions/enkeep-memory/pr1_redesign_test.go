@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -253,8 +254,10 @@ func TestPR1TodayCardLimitsAndDate(t *testing.T) {
 	home, _ := render(t, a, page{Tab: tabStart}, "zh-Hans")
 	for _, sec := range home.Sections {
 		for _, item := range sec.Items {
-			if item.Type == wire.ComponentHeader && len(item.Facts) > 0 {
-				t.Fatalf("unexpected startup date: %+v", item.Facts)
+			if item.Type == wire.ComponentHeader {
+				if len(item.Facts) != 1 || !strings.Contains(item.Facts[0].Value, "还没整理过") || strings.Contains(item.Facts[0].Value, snap.Profile.Day) {
+					t.Fatalf("unexpected startup date/progress: %+v", item.Facts)
+				}
 			}
 		}
 	}
@@ -280,8 +283,8 @@ func TestPR1TodayCardLimitsAndDate(t *testing.T) {
 	if err := profile.Save(st.Dir, &profile.Summary{Day: "2026-11-29"}); err != nil {
 		t.Fatal(err)
 	}
-	if got := a.lastUpdatedDay(st.S); got != "2026-11-29" {
-		t.Fatalf("persisted summary day = %q", got)
+	if got := a.lastUpdatedDay(st.S); got != "" {
+		t.Fatalf("persisted summary day leaked into content date: %q", got)
 	}
 	st.S.Runs = []*store.Run{
 		{Kind: "daily", Period: "2026-11-30", Finished: "2026-12-01T00:00:00Z"},
@@ -590,7 +593,7 @@ func (c *pr1Client) want(t *testing.T, want page) {
 	if err := json.Unmarshal([]byte(c.view.State), &got); err != nil {
 		t.Fatalf("v%d %s: %v", c.params.UIVersion, c.view.Title, err)
 	}
-	if got != want || c.view.Title == "不见了" {
+	if !reflect.DeepEqual(got, want) || c.view.Title == "不见了" {
 		t.Fatalf("v%d got %+v, want %+v", c.params.UIVersion, got, want)
 	}
 }

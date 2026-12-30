@@ -4,6 +4,7 @@
 // + Navigation & Icons, 6-grid turn loading styles) plus Settings scroll-mode and static Safe UI customization.
 import { useSyncExternalStore } from "react";
 import { t } from "../../i18n";
+import { setKeepPanelComposerOpen, useKeepPanelComposerOpen } from "../../lib/settings/panel-composer";
 import {
   readSettingsScrollMode,
   subscribeSettingsScrollMode,
@@ -16,6 +17,7 @@ import { setTheme, useTheme, type Theme } from "../theme";
 import {
   AgentIconStyleRows,
   ChatWidthRows,
+  ComposerQuotaWindowRow,
   ConversationTopicsBarRow,
   MessageReactionsRow,
   DirectionsOrderRow,
@@ -46,6 +48,7 @@ import { AppearanceCustomizationSection } from "./AppearanceCustomization";
 
 export function AppearancePage({ onOpenInterfaceLayout }: { onOpenInterfaceLayout?: () => void } = {}) {
   const theme = useTheme();
+  const keepOpen = useKeepPanelComposerOpen();
   const scrollMode = useSyncExternalStore(subscribeSettingsScrollMode, readSettingsScrollMode, () => false);
   const themes: { k: Theme; label: string; icon: IconName }[] = [
     { k: "system", label: t("language.system"), icon: "monitor" },
@@ -110,6 +113,7 @@ export function AppearancePage({ onOpenInterfaceLayout }: { onOpenInterfaceLayou
         <SidebarConversationTreeRow />
         <SettledFeatureSetting target="appearance.sidebar-keep-place" />
         <SidebarUsageRow />
+        <ComposerQuotaWindowRow />
         <UsageSettingsRow />
         <PhoneNavRow />
         <div>
@@ -131,6 +135,15 @@ export function AppearancePage({ onOpenInterfaceLayout }: { onOpenInterfaceLayou
             onChange={(on) => writeSettingsScrollMode(on)}
             label={t("settings-v2.scroll_mode_label")}
           />
+        </Row>
+        <Row
+          anchor="keep-panel-composer-open"
+          label={t("settings-v2.keep_panel_composer_open")}
+          hint={t("settings-v2.keep_panel_composer_open_hint")}
+          wrapLabel
+          wrapHint
+        >
+          <Switch on={keepOpen} onChange={setKeepPanelComposerOpen} label={t("settings-v2.keep_panel_composer_open")} />
         </Row>
       </Group>
 

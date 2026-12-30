@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant"
+	"github.com/nwverse/persona/server/internal/assistant/fleetinventory"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -85,6 +86,13 @@ func (s *directionTreeStore) ListOpenTodoLifecycleByID(_ context.Context, ids []
 		}
 	}
 	return out, nil
+}
+
+// disableTreeBGThrottle makes direction-tree broadcasts immediate for tests that assert the event itself; the
+// coalescing and backoff behavior has dedicated coverage in bg_throttle_e2e_test.go.
+func disableTreeBGThrottle(t *testing.T) {
+	t.Helper()
+	t.Setenv(fleetinventory.EnvDirectionTreeBGThrottle, "0")
 }
 
 func newDirectionTreeService(t *testing.T, store *directionTreeStore, h assistant.Hub) *assistant.Service {
@@ -931,7 +939,7 @@ type directionTodoWrites interface {
 	ListTodoDecisions(context.Context, string, bool) ([]db.TodoDecisionRow, error)
 	InsertTodoDecision(context.Context, db.TodoDecisionRow) (bool, error)
 	CommitTodoAnswer(context.Context, string, []db.TodoDecisionRow, map[string]any, time.Time) (*db.TodoRow, []db.TodoDecisionRow, error)
-	SetTodoDecisionSupersedes(context.Context, string, string, string, time.Time) (*db.TodoDecisionRow, error)
+	SetTodoDecisionSupersedes(context.Context, string, string, string, time.Time) (*db.TodoDecisionRow, time.Time, error)
 	ReportConcern(context.Context, db.TodoDecisionRow, string) (*db.TodoRow, bool, error)
 	SetTodoThread(context.Context, string, db.TodoThread, time.Time) error
 	ClearTodoThread(context.Context, string, time.Time) (bool, error)

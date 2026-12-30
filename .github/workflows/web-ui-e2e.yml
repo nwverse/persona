@@ -23,7 +23,7 @@ concurrency:
 jobs:
   changes:
     name: Web UI E2E selection
-    runs-on: ubuntu-latest
+    runs-on: persona-linux-fast
     timeout-minutes: 5
     outputs:
       core_tasks: ${{ steps.paths.outputs.core_tasks }}
@@ -83,7 +83,7 @@ jobs:
     needs: changes
     # Only an explicit "false" skips: a selection that failed or never set its output still runs the smoke.
     if: "!cancelled() && needs.changes.outputs.core_tasks != 'false'"
-    runs-on: ubuntu-latest
+    runs-on: persona-linux-heavy
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4

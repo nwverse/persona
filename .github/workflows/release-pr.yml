@@ -28,7 +28,7 @@ jobs:
       (github.event_name == 'push' || github.event.pull_request.base.ref == 'main') &&
       (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) &&
       (github.event_name == 'push' || github.event.pull_request.user.login == 'chyroc')
-    runs-on: ubuntu-latest
+    runs-on: persona-linux-fast
     timeout-minutes: 20
     outputs:
       channel: ${{ steps.source.outputs.channel }}
@@ -261,7 +261,7 @@ jobs:
     name: Build and sign Android for the exact merge result
     needs: [plan, android-tests]
     if: needs.plan.outputs.pr != '0' && needs.plan.outputs.version != ''
-    runs-on: ubuntu-latest
+    runs-on: persona-linux-heavy
     timeout-minutes: 120
     environment: persona-release
     steps:
@@ -275,12 +275,6 @@ jobs:
         with:
           distribution: temurin
           java-version: '21'
-          cache: gradle
-          cache-dependency-path: |
-            android/**/*.gradle.kts
-            android/gradle.properties
-            android/gradle/libs.versions.toml
-            android/gradle/wrapper/gradle-wrapper.properties
       - uses: android-actions/setup-android@v3
         with:
           # The default also installs the legacy `tools` package, which the SDK repository no longer has.
@@ -322,6 +316,10 @@ jobs:
           assert {lane: value['status'] for lane, value in result['lanes'].items()} == {
               'lint-build-test-0': 'verified', 'test-1': 'verified'}
           PY
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          # Only post-merge main runs populate shared caches; release PR runs restore without writing (#33471).
+          cache-read-only: ${{ github.event_name != 'push' || github.ref != 'refs/heads/main' }}
       - name: Prepare protected Android signing configuration without logging secrets
         env:
           PERSONA_ANDROID_CERTIFICATE_SHA256: ${{ secrets.PERSONA_ANDROID_CERTIFICATE_SHA256 }}
@@ -646,7 +644,7 @@ jobs:
     # A failed or skipped dependency normally skips this whole job, including its failure-conclusion step. Always run
     # the aggregate for an actual release plan so the exact merge-result check cannot remain pending indefinitely.
     if: always() && needs.plan.outputs.pr != '0' && needs.plan.outputs.version != ''
-    runs-on: ubuntu-latest
+    runs-on: persona-linux-fast
     timeout-minutes: 15
     steps:
       # The failure conclusion needs this script even when the platform gate below stops before any artifact download.
@@ -755,7 +753,7 @@ jobs:
     name: Merge the verified release PR for post-merge verification
     needs: [plan, verify]
     if: needs.plan.outputs.pr != '0' && needs.plan.outputs.version != '' && github.event_name == 'pull_request'
-    runs-on: ubuntu-latest
+    runs-on: persona-linux-fast
     timeout-minutes: 20
     environment: persona-release
     permissions:

@@ -11,7 +11,9 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/agentnaming"
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/dispatchcap"
+	"github.com/nwverse/persona/server/internal/assistant/featurechannel"
 	"github.com/nwverse/persona/server/internal/assistant/launch/launchadapt"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/rolepipeline"
@@ -37,7 +39,7 @@ func (s *Service) collaborationRoles(ctx context.Context) []assistantwire.Collab
 	return rolepipeline.Catalog(profile.Tiers, models.SuperviseRole)
 }
 func (s *Service) rolePipelineOn(ctx context.Context) bool {
-	return s.settings(ctx).collaborationRolesOn()
+	return s.settings(ctx).Features.On(featurechannel.FeatureCollaborationRoles())
 }
 func (s *Service) checkRolePipelineMachine(ctx context.Context, t PlanTask, machine string, checkPresence, allowOffline bool) error {
 	if !s.rolePipelineOn(ctx) || t.RolePipeline == nil || !t.RolePipeline.Enabled || machine == "" {
@@ -375,6 +377,9 @@ func (s *Service) resolveRoleWorker(ctx context.Context, t Todo, d assistantwire
 	if err != nil {
 		return resolved, nil, err
 	}
+	if d.ReadonlyWork { // its message says so; a role that is only limited to plan is not told, so nothing loosens it
+		resolved = resolved.WithReadonlyMode(s.followupReadonlyMode(ctx, t))
+	}
 	if !d.ReadonlyWork && d.LegacyPermissionMode != "" && (resolved.EffectiveLegacyMode() != d.LegacyPermissionMode || !fit.SupportsPermissionMode(d.LegacyPermissionMode) || resolved.Capability == "readonly") {
 		return resolved, nil, permconfirm.ErrExecutionPermissionChanged
 	}
@@ -403,14 +408,9 @@ func (s *Service) resolveRoleWorker(ctx context.Context, t Todo, d assistantwire
 	return resolved, pick, nil
 }
 func (s *Service) startRoleWorker(ctx context.Context, t Todo, resolved assistantwire.ResolvedLaunchWire, pick *models.TierPick, confirmed *PlanTask, prompt, title string, key proto.StartIdempotencyKey) (proto.Session, error) {
-	params := map[string]any{"prompt": s.withRoleInstruction(ctx, resolved.Runtime, prompt, pick), "tab_name": localTabName(title), "cwd": resolved.Workdir}
+	params := rolepipeline.WorkerParams(resolved, pick != nil && pick.Tier.Readonly, func() dispatchcap.TaskLauncher { return s.models().StartAgentForResolved(ctx, resolved) }, key)
+	params["prompt"], params["tab_name"] = s.withRoleInstruction(ctx, resolved.Runtime, prompt, pick), localTabName(title)
 	agentnaming.SetExplicitStartTitle(params, title)
-	if key != "" {
-		params["idempotency_key"] = key
-	}
-	if resolved.Capability == "readonly" {
-		params["readonly"] = true
-	}
 	if bc := proto.MergeBoundaryConstraints(resolved.BoundaryConstraints, s.todoBoundaryConstraints(t.ID, confirmed)); bc.Active() {
 		resolved.BoundaryConstraints, params[proto.ParamBoundaryConstraints] = bc, bc
 	}
@@ -542,7 +542,7 @@ func (s *Service) readRolePipelineTask(ctx context.Context, id string, doc *assi
 		return unavailable, nil
 	}
 	legacy := !rolepipeline.TaskRoute(ctx)
-	list, err := s.collectTodoReadRows(ctx, false, false, ids, zoneOf(cfg.Timezone))
+	list, err := s.collectTodoReadRows(ctx, false, false, ids, cfg.Zone.Location())
 	if err != nil {
 		return unavailable, nil
 	}
@@ -800,8 +800,8 @@ func (s *Service) autonomousPlanStagePermission(ctx context.Context, t Todo, sta
 			fn(a.MachineID, a.SessionID)
 		}
 	}, err == nil && clear && (p == nil || planInForce(t, p)), pt.Readonly, pt.PermissionDeferred, pt.Permission, pt.Capability,
-		permissionTierOf(s.settings(ctx)), ceiling,
-		t.InboxItem != "" || t.Origin == "" || t.Origin == OriginInbox || s.callerRestrictions(ctx, s.canonical(originMachine), t.Origin) != (callerRestrictions{}), role, tiers)
+		s.settings(ctx).Permissions.Tier(), ceiling,
+		t.InboxItem != "" || t.Origin == "" || t.Origin == conversationhistory.OriginInbox || s.callerRestrictions(ctx, s.canonical(originMachine), t.Origin) != (callerRestrictions{}), role, tiers)
 }
 
 func (s *Service) roleLinks(todoID string) *roleLinkHost {

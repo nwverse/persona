@@ -384,7 +384,7 @@ func (s *Service) deterministicTaskOverlap(ctx context.Context, self, excludePla
 		}
 		sameTitle := dispatchmatch.SameTitle(task.Title, todo.Title)
 		if sameReq && sameTitle {
-			if task.Readonly || !s.todoStages(ctx)[todo.ID].Readonly {
+			if task.Readonly || !s.taskStage(ctx, todo.ID).Readonly {
 				return s.makeOverlapMatch(ctx, taskIndex, assistantwire.PlanOverlapCertaintyConfirmed, false, todo)
 			}
 			if suspected == nil {
@@ -403,7 +403,7 @@ func (s *Service) deterministicTaskOverlap(ctx context.Context, self, excludePla
 			if !active && !reusable {
 				continue
 			}
-			if dispatchmatch.SameOriginOrDirection(self, task.DirectionID, todo.Origin, todo.DirectionID) && s.effectiveScopeMatches(ctx, self, task, todo) && (task.Readonly || !s.todoStages(ctx)[todo.ID].Readonly) {
+			if dispatchmatch.SameOriginOrDirection(self, task.DirectionID, todo.Origin, todo.DirectionID) && s.effectiveScopeMatches(ctx, self, task, todo) && (task.Readonly || !s.taskStage(ctx, todo.ID).Readonly) {
 				return s.makeOverlapMatch(ctx, taskIndex, assistantwire.PlanOverlapCertaintyConfirmed, false, todo)
 			}
 		} else if time.Since(*todo.DoneAt) > dispatchRecentClose || !s.reusableDispatchAgent(ctx, todo) {
@@ -692,7 +692,7 @@ func (s *Service) overlapAuthorizedAgentSendTarget(ctx context.Context, caller s
 func (s *Service) overlapErrorForMatch(ctx context.Context, caller string, task PlanTask, match *planOverlapMatch) error {
 	todo := match.todo
 	var err error
-	if s.todoStages(ctx)[todo.ID].Readonly && !task.Readonly {
+	if s.taskStage(ctx, todo.ID).Readonly && !task.Readonly {
 		err = i18n.Err(dispatchmatch.ReadonlyOverlapErrorKey(todo.DoneAt != nil), i18n.Args{"todo": todo.ID})
 	} else {
 		ids := []string{todo.ID}
@@ -774,7 +774,7 @@ func (s *Service) resolvePlanStartOverlaps(ctx context.Context, p *TaskPlan, fro
 	for i := range p.Tasks {
 		skipSlow[i] = opts.excluded[i] || p.Tasks[i].Skipped || matched[i]
 	}
-	repoConflicts, _, repoErr := s.checkPlanRepositoryDuplicatesAll(ctx, p.Tasks, skipSlow, s.modelLedOrchestration(ctx))
+	repoConflicts, _, repoErr := s.checkPlanRepositoryDuplicatesAll(ctx, p.Tasks, skipSlow, s.autonomousOrchestration(ctx))
 	if repoErr != nil {
 		return false, nil, planInvalid{repoErr}
 	}

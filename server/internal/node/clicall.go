@@ -25,10 +25,7 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// A connector's command line (personad tool, internal/toolcli) reaches the hub through the node's socket like the MCP
-// server, but the node, not the caller, says whether the assistant is asking. Only an assistant's own process or a
-// verified runtime worker, or one of their descendants (its Bash tool), gets the assistant's tools. Any other caller
-// (an agent, a program run by hand) is refused; so is a system where the other end of a socket cannot be known.
+// Only verified assistant processes and their descendants may use connectors via personad tool.
 //
 // The MCP server's requests (mcp.tools, mcp.call) have their own process checks (mcpAssistantOf): its PERSONA_ASSISTANT is
 // repeated by every process started with the assistant's environment, an agent in an engine started from the
@@ -156,32 +153,22 @@ func (n *Node) localAssistantRoots() map[int]string {
 		id, start string
 	}
 	found := map[int]root{}
-	add := func(id string, p *assistantProc) {
-		// A process that has exited, or whose Wait has returned, no longer owns its pid: the system may have given it
-		// to another process, which must not speak as this conversation.
-		if p == nil || p.cmd == nil || p.cmd.Process == nil || !p.attributable() {
-			return
+	// The query already excludes exited/reaped processes and copies the launch
+	// identity; visitor ids keep precedence over the session or Codex key.
+	for _, r := range n.Assistants().PIDRoots() {
+		id := r.Session
+		if id == "" {
+			id = string(r.ID)
 		}
-		if p.cx != nil && p.cx.visitorID != "" {
-			id = p.cx.visitorID
-		} else if id == "" && p.cx != nil {
-			id = p.cx.key
+		if r.Visitor != "" {
+			id = r.Visitor
+		} else if id == "" {
+			id = r.CXKey
 		}
 		if id != "" {
-			found[p.cmd.Process.Pid] = root{id, p.pidStart}
+			found[r.PID] = root{id, r.Start}
 		}
 	}
-	n.mu.Lock()
-	for id, p := range n.processes.Active() {
-		add(id, p)
-	}
-	for _, p := range n.processes.Keys() {
-		add(p.id, p)
-	}
-	if n.spare != nil {
-		add(n.spare.id, n.spare)
-	}
-	n.mu.Unlock()
 	n.cursor.roots.CollectLocalRoots(n.cursorACPEnabled(), func(pid int, sid, start string) {
 		if _, exists := found[pid]; !exists {
 			found[pid] = root{sid, start}
@@ -538,7 +525,6 @@ func assistantPrepareDir(cwd string) string {
 // mayCall admits schedule tools or tools of a connector signed in as of the last assistant.prepare.
 // cliCall verifies the assistant process before consulting it.
 func (n *Node) mayCall(cwd, tool string) bool {
-	// cliCall already verified the assistant process; the manager still applies schedule consent.
 	if tool == "schedule_routine" || tool == "schedule_followup" {
 		return true
 	}
@@ -555,10 +541,7 @@ func verifiedSessionRequiredMsg(name string) string {
 // task_plan, the decisions of the Agent's own to-do, …). A call that names no known Agent session gets the assistant's
 // check below, unchanged; no Agent-side exception grants connector access.
 func (n *Node) cliCall(ctx context.Context, c net.Conn, req sockRequest) proto.ToolResult {
-	if err := n.awaitStateLoaded(ctx); err != nil {
-		return toolVisibilityDenied()
-	}
-	if n.closedRuntimeWorkerCaller(c) {
+	if err := n.awaitStateLoaded(ctx); err != nil || n.closedRuntimeWorkerCaller(c) {
 		return toolVisibilityDenied()
 	}
 	boundAsst, isAsstCaller := n.assistantCaller(c)
@@ -631,7 +614,14 @@ func (n *Node) cliCall(ctx context.Context, c net.Conn, req sockRequest) proto.T
 		return proto.ErrorResult(proto.ToolErrorUnavailable, req.Name+" is not an available 1Password tool; use onepassword_vaults, onepassword_search, onepassword_item, or personad tool secret_store --from-file -", 0)
 	}
 	if !isAsstCaller {
-		return proto.ErrorResult(proto.ToolErrorUnavailable, "这个命令只能在助手的对话里用：这个进程不是 Persona 为助手起的", 0)
+		msg := "这个命令只能在助手的对话里用：这个进程不是 Persona 为助手起的"
+		switch req.Name {
+		case "kb_get", "kb_list", "kb_search", "kb_graph", "kb_relations", "kb_update":
+			if id, assistant := n.a2aCaller(ctx, c, req, ""); !assistant && n.workerReportAllowed(id) && n.reportTodo(id) != "" {
+				msg += `. Changing arguments won't help. Don't retry. Use personad tool kb_agent_search '{"query":"Why was rollout paused?"}' with one sentence (256 bytes max, 20 attempts per task). Omit scope to search shared memory by meaning and get summary excerpts when enabled. For kb_agent_read, set path only to a value returned in paths. Ask your supervisor for missing material or updates.`
+			}
+		}
+		return proto.ErrorResult(proto.ToolErrorUnavailable, msg, 0)
 	}
 	session := boundAsst
 	if err := n.awaitStateLoaded(ctx); err != nil {
@@ -640,14 +630,14 @@ func (n *Node) cliCall(ctx context.Context, c net.Conn, req sockRequest) proto.T
 	if isGuest, _, _, _, _ := n.guestSessionInfo(session, n.mcpCallerCwd(c, session)); isGuest {
 		return toolVisibilityDenied()
 	}
-	n.mu.Lock()
+	ref, registered := n.Assistants().Current(session)
 	cwd := ""
-	p := n.processes.Session(session)
-	if p != nil {
-		cwd = p.cwd
+	if registered {
+		if idn, _ := n.Assistants().Read(ref); idn.Cwd != "" {
+			cwd = idn.Cwd
+		}
 	}
-	n.mu.Unlock()
-	if p == nil {
+	if !registered {
 		if st, ok := n.state.get(session); ok && st.Cwd != "" {
 			cwd = st.Cwd
 		} else if s, _, ok := n.runtimes.rowOf(session); ok && s.Cwd != "" {
@@ -686,7 +676,7 @@ func (n *Node) a2aCaller(ctx context.Context, c net.Conn, req sockRequest, claim
 	if id, ok := n.assistantCaller(c); ok {
 		n.mu.Lock()
 		p := n.processes.Session(id)
-		round := p != nil && p.toolSet == roundToolSet
+		round := p != nil && p.StartedWith().ToolSet == roundToolSet
 		n.mu.Unlock()
 		if round && req.Name != assistantwire.ExpandEventTool {
 			return "", false

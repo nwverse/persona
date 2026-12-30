@@ -512,7 +512,7 @@ class ReleaseWorkflowTests(unittest.TestCase):
         )
         gate_job = self.publish["jobs"]["darwin-sign-gate"]
         self.assertEqual(gate_job["needs"], ["source", "authorize"])
-        self.assertEqual(gate_job["runs-on"], "ubuntu-latest")
+        self.assertEqual(gate_job["runs-on"], "persona-linux-fast")
         self.assertEqual(gate_job["timeout-minutes"], "5")
         self.assertEqual(gate_job["environment"], "persona-desktop-release")
         self.assertEqual(gate_job["outputs"], {"enabled": "${{ steps.gate.outputs.enabled }}"})
@@ -655,6 +655,18 @@ class ReleaseWorkflowTests(unittest.TestCase):
                       if step.get('name') == 'Advance only the verified stable Latest pointer')
         self.assertEqual(stable['if'], "needs.authorize.outputs.channel == 'release'")
         self.assertIn('--manifest release/downloads/latest.json', stable['run'])
+
+    def test_beta_pointer_publication_keeps_ancestry_history_and_origin_main(self):
+        steps = self.publish["jobs"]["cli-web"]["steps"]
+        checkout = next(step for step in steps if step.get("uses") == "actions/checkout@v4")
+        self.assertEqual(checkout["with"].get("fetch-depth"), "0")
+        self.assertEqual(checkout["with"].get("filter"), "blob:none")
+        beta = next(step for step in steps
+                    if step.get("name") == "Advance only the authenticated beta pointer")
+        self.assertEqual(beta["if"], "needs.authorize.outputs.channel == 'beta'")
+        self.assertIn("git fetch --no-tags origin main", beta["run"])
+        self.assertLess(beta["run"].index("git fetch --no-tags origin main"),
+                        beta["run"].index("beta_channel_release.py"))
 
     def test_schedule_pins_newest_full_green_ci_commit_and_keeps_merge_vs_target_distinct(self):
         schedule_text = SCHEDULE.read_text()

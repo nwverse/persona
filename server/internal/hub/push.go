@@ -3,9 +3,7 @@ package hub
 import (
 	"context"
 	"encoding/json"
-	"net"
 	"net/http"
-	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -75,8 +73,8 @@ type Pusher struct {
 	// devicesChanged runs after a device was registered, forgotten or reloaded, or its settings changed (Hub:
 	// fleet.clients, whether a phone would be pushed an MCP form). It may run under the Pusher's locks: it must not block.
 	devicesChanged func()
-	// revoked reports whether a device credential has been revoked (Hub.isDeviceRevoked).
-	// Must acquire only leaf locks (h.devtok.mu) because callers may hold saveMu or mu.
+	// revoked reports whether a device credential has been revoked (Hub.devtok.devices.Revoked).
+	// Must acquire only leaf locks (the device cache mutex) because callers may hold saveMu or mu.
 	revoked func(credential string) bool
 	// onZeroAccepted runs asynchronously when an alert push targeted at least one APNs/relay device, finished with
 	// zero devices accepting, and no live WebSocket or Web Push delivery took it.
@@ -249,23 +247,6 @@ func newPusher(dir string, store Store, logf func(string, ...any)) *Pusher {
 	return p
 }
 
-// validRelayURL: an https URL (the phone's build config; the hub sends the grant and Live Activity contents there),
-// or http to this machine (the end-to-end script's local relay).
-func validRelayURL(s string) bool {
-	u, err := url.Parse(s)
-	if err != nil || u.Host == "" || u.RawQuery != "" {
-		return false
-	}
-	switch u.Scheme {
-	case "https":
-		return true
-	case "http":
-		ip := net.ParseIP(u.Hostname())
-		return u.Hostname() == "localhost" || (ip != nil && ip.IsLoopback())
-	}
-	return false
-}
-
 func (p *Pusher) isRevoked(credential string) bool {
 	return p != nil && credential != "" && p.revoked != nil && p.revoked(credential)
 }
@@ -284,7 +265,7 @@ func (p *Pusher) registerContext(ctx context.Context, d Device) error {
 		return pushapp.ErrCredentialRevoked
 	}
 	d.RelayURL = strings.TrimRight(d.RelayURL, "/")
-	if d.RelayURL != "" && !validRelayURL(d.RelayURL) {
+	if d.RelayURL != "" && !push.ValidRelayURL(d.RelayURL) {
 		p.logf("device %s: ignoring relay url %q", d.Name, d.RelayURL)
 		d.RelayURL, d.RelayGrant = "", ""
 	}

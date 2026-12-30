@@ -8,7 +8,10 @@ from .agent_trusted import normalize_agent_trusted_rules
 from .command_routes import normalize_command_threads
 from .connector import (AGENT_SUFFIX, AGENT_SUFFIX_LEAST, AGENT_SUFFIX_MOST, ID, Connector,
                         normalize_agent_prefix, normalize_auto_react_emoji, normalize_exclude_chats,
-                        normalize_guest_ids, normalize_quoted_reply_target, normalize_retention_days)
+                        normalize_guest_ids, normalize_locale, normalize_quoted_reply_target,
+                        normalize_retention_days)
+from .guest_pace import (COOLDOWN_MOST, COOLDOWN_SECONDS, DEBOUNCE_MOST, DELAY_MOST, IDLE_HOURS, QUESTION_CHARS,
+                         bounded)
 from .guest_rules import GuestRules
 from .hooks import Hooks
 from .perspective import normalize_perspective_config
@@ -88,10 +91,14 @@ class Plugin:
                 raise RpcError(str(error), "invalid_params") from error
             backend = self.make_backend(data_dir, config.get("region") or "feishu")
             hub = Hub(self.peer)
+            hub_info = params.get("hub")
+            hub_timezone = hub_info.get("timezone") if isinstance(hub_info, dict) else None
+            locale = normalize_locale(hub_info.get("locale") if isinstance(hub_info, dict) else None)
             self.connector = Connector(backend, Store(os.path.join(data_dir, "larkx.db")), hub,
                                        config.get("triage_rules") or "", config.get("agent_reply_suffix") or "",
                                        prefix, command_threads=command_threads,
-                                       guest_suffix=config.get("guest_dm_reply_suffix") or "")
+                                       guest_suffix=config.get("guest_dm_reply_suffix") or "",
+                                       tz=hub_timezone, locale=locale)
             self.connector.trusted_rules = trusted_rules
             self.connector.chat_filters = chat_filters
             if routes:
@@ -101,6 +108,7 @@ class Plugin:
             self.connector.inbox_exclude_direct_chats = config.get("inbox_exclude_direct_chats", False) is True
             self.connector.auto_react_enabled = config.get("auto_react_enabled", False) is True
             self.connector.auto_react_emoji = normalize_auto_react_emoji(config.get("auto_react_emoji"))
+            self.connector.keep_recalled_messages = config.get("keep_recalled_messages", False) is True
             self.connector.mention = config.get("agent_mention", True) is not False
             self.connector.guest_rules = GuestRules(config)
             self.connector.guest_dm_plain = config.get("guest_dm_plain") is True
@@ -116,6 +124,14 @@ class Plugin:
             self.connector.guest_dm_enabled = config.get("guest_dm_enabled", False) is True
             self.connector.guest_dm_allowed_senders = normalize_guest_ids(config.get("guest_dm_allowed_senders"))
             self.connector.guest_dm_allowed_chats = normalize_guest_ids(config.get("guest_dm_allowed_chats"))
+            delay = bounded(config.get("guest_reply_delay_seconds"), 0, DELAY_MOST)
+            if delay:
+                self.connector.configure_guest_pace(
+                    delay,
+                    bounded(config.get("guest_owner_takeover_cooldown_seconds"), COOLDOWN_SECONDS, COOLDOWN_MOST),
+                    bounded(config.get("guest_followup_debounce_seconds"), 0, DEBOUNCE_MOST),
+                    bounded(config.get("guest_dm_conversation_idle_hours"), IDLE_HOURS, 168) or IDLE_HOURS,
+                    bounded(config.get("guest_dm_question_max_chars"), QUESTION_CHARS, 4000) or QUESTION_CHARS)
             self.connector.topics = config.get("agent_group_topics", True) is not False
             self.connector.reply_in_thread = config.get("agent_reply_in_thread", True) is not False
             self.connector.quoted_reply_target = normalize_quoted_reply_target(config.get("agent_quoted_reply_target"))

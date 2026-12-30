@@ -32,7 +32,7 @@ func RemedyReason(reason string) (string, error) {
 // node/startremedy.go) rather than in a new tab that would stop on the same shell question (#10365). Its question still
 // there, the node refuses at once and keeps the tab.
 func KeptTab(code string, args map[string]string, now time.Time) (string, time.Time) {
-	if args["reason"] == "hooks_review" || code != proto.CodeShellWaiting && code != proto.CodeAgentStartStalled {
+	if terminalReviewReason(args["reason"], args["terminal_action"]) || code != proto.CodeShellWaiting && code != proto.CodeAgentStartStalled {
 		return "", time.Time{}
 	}
 	until, err := time.Parse(time.RFC3339, args["kept_until"])
@@ -59,10 +59,22 @@ func Withdrawal(args json.RawMessage) (string, string, error) {
 	return id, reason, err
 }
 
+// PlanWaitReceiptFooter returns the guidance appended to a waiting task_plan receipt after the per-task lines.
+// ordinaryWritable is true when a non-main, non-leader conversation proposed writable tasks that could not auto-start.
+func PlanWaitReceiptFooter(planID string, ordinaryWritable bool) string {
+	var b strings.Builder
+	b.WriteString("After the user taps Start, check the task cards or context snapshot for the outcome.")
+	if ordinaryWritable {
+		b.WriteString(" Ordinary conversations outside Main and direction leaders cannot auto-start writable plans without the user tapping Start.")
+	}
+	fmt.Fprintf(&b, " If plan %s is no longer needed (for example, handled another way or dropped), withdraw it with task_plan_withdraw(plan_id=%q, reason=...) (search for task_plan_withdraw if tools are folded) so the waiting card is cleared.", planID, planID)
+	return b.String()
+}
+
 // ReviewerCanRetry excludes owner-only prompts and failures requiring a different
 // launch. The independent reviewer may retry a transient failure with the same binding.
 func ReviewerCanRetry(code string, args map[string]string) bool {
-	if args["reason"] == "hooks_review" || code == "cancelled" {
+	if terminalReviewReason(args["reason"], args["terminal_action"]) || code == "cancelled" {
 		return false
 	}
 	// Fail closed on unclassified refusals. A different model or configuration

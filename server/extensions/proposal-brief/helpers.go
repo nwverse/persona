@@ -52,6 +52,10 @@ func isASCIILetter(c byte) bool {
 	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
 }
 
+func isASCIIAlnum(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+}
+
 func isAllDigits(s string) bool {
 	if s == "" {
 		return false
@@ -118,6 +122,10 @@ func hasASCIIPhraseWordBounded(lowerHaystack, lowerPhrase string) bool {
 	return false
 }
 
+func isLineOrParagraphSeparator(r rune) bool {
+	return r == '\u2028' || r == '\u2029'
+}
+
 // sanitizeText strips invisible/BiDi and control runes, collapses whitespace,
 // and truncates to at most maxRunes. The wire already carries a desensitized
 // document; this keeps findings and prompt fields bounded and single-line.
@@ -126,7 +134,7 @@ func sanitizeText(raw string, maxRunes int) string {
 		maxRunes = 200
 	}
 	cleaned := strings.Map(func(r rune) rune {
-		if r == '\n' || r == '\r' || r == '\t' {
+		if r == '\n' || r == '\r' || r == '\t' || isLineOrParagraphSeparator(r) {
 			return ' '
 		}
 		if unicode.Is(unicode.Cf, r) || unicode.IsControl(r) {
@@ -212,14 +220,15 @@ func containsFencedCodeBlock(s string) bool {
 	return false
 }
 
-// hasDisallowedInvisibleOrControl reports a new Cf/control rune in the
-// candidate that was not already present in the draft.
+// hasDisallowedInvisibleOrControl reports a new Cf, control (C0/DEL/C1), or
+// Unicode line/paragraph separator rune in the candidate that was not already
+// present in the draft.
 func hasDisallowedInvisibleOrControl(draft, candidate string) bool {
 	isDisallowed := func(r rune) bool {
-		if unicode.Is(unicode.Cf, r) {
+		if unicode.Is(unicode.Cf, r) || isLineOrParagraphSeparator(r) {
 			return true
 		}
-		return (r < 0x20 && r != '\n' && r != '\t') || r == 0x7f
+		return unicode.IsControl(r) && r != '\n' && r != '\t'
 	}
 	var allowed map[rune]struct{}
 	for _, r := range draft {
