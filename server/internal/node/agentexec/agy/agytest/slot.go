@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -41,13 +42,19 @@ func (d detached) Prepare(t *testing.T, mode string) func() {
 		return d.breakIdentity(t, mode)
 	case "missing", "rollbackLostReceipt":
 		check(t, os.Remove(d.Record))
-	case "oldFormat", "corrupt", "rollbackExpired", "rollbackWrongChild":
+	case "oldFormat", "corrupt", "rollbackExpired", "rollbackWrongChild", "rollbackLegacyChild", "rollbackLegacyExpired":
 		var rec map[string]json.RawMessage
 		b, err := os.ReadFile(d.Record)
 		check(t, err)
 		check(t, json.Unmarshal(b, &rec))
+		if mode == "rollbackLegacyChild" || mode == "rollbackLegacyExpired" {
+			var start string
+			check(t, json.Unmarshal(rec["child_start"], &start))
+			rec["child_start"], err = json.Marshal(legacyChildStart(t, start))
+			check(t, err)
+		}
 		switch mode {
-		case "oldFormat", "rollbackExpired":
+		case "oldFormat", "rollbackExpired", "rollbackLegacyExpired":
 			var slot map[string]json.RawMessage
 			check(t, json.Unmarshal(rec["slot"], &slot))
 			if mode == "oldFormat" {
@@ -70,6 +77,20 @@ func (d detached) Prepare(t *testing.T, mode string) func() {
 		check(t, os.WriteFile(d.Record, b, 0600))
 	}
 	return nil
+}
+
+// The slot fixture runs on Unix. Only the receipt predates normalization.
+func legacyChildStart(t *testing.T, start string) string {
+	t.Helper()
+	if ticks, ok := strings.CutPrefix(start, "linux:"); ok {
+		return "ticks:" + ticks
+	}
+	var sec, usec int64
+	if n, err := fmt.Sscanf(start, "darwin:%d.%d", &sec, &usec); err == nil && n == 2 {
+		return fmt.Sprintf("usec:%d", sec*1_000_000+usec)
+	}
+	t.Fatalf("unexpected child start mark %q", start)
+	return ""
 }
 
 // breakIdentity removes one source of identity. The runner or child remains alive

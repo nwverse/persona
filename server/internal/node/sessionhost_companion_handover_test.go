@@ -348,7 +348,8 @@ func TestCompanionRecordsWithoutTheirRunnerAreDropped(t *testing.T) {
 func TestLocalAgySlotSwitch(t *testing.T) {
 	for _, mode := range []string{"twice", "disable", "stop", "corrupt", "upgrade", "binary", "crash", "oldFormat", "missing", "rollback",
 		"disableThenRelease", "queued", "lostPackage", "lostBinary", "unknownChild", "missingMetadata", "legacyRollback",
-		"rollbackNoRelease", "rollbackMissingMetadata", "rollbackUnknownChild", "rollbackLostReceipt", "rollbackExpired", "rollbackWrongChild", "rollbackLostPID"} {
+		"rollbackNoRelease", "rollbackMissingMetadata", "rollbackUnknownChild", "rollbackLostReceipt", "rollbackExpired", "rollbackWrongChild", "rollbackLostPID",
+		"rollbackLegacyChild", "rollbackLegacyExpired"} {
 		t.Run(mode, func(t *testing.T) {
 			resetRunnerHandover(t)
 			dir := t.TempDir()
@@ -448,7 +449,7 @@ func TestLocalAgySlotSwitch(t *testing.T) {
 						waitFor(t, "final stop", stopped)
 					}
 					continue
-				case "rollback", "rollbackNoRelease":
+				case "rollback", "rollbackNoRelease", "rollbackLegacyChild":
 					co.takenOverBy(t, next)
 					next.setAgyBridge(false)
 					waitFor(t, "rollback companion stopped", stopped)
