@@ -371,7 +371,13 @@ function ComposerBody({
   const [dictating, setDictating] = useState(false);
   const compact = useMedia(COMPACT_COMPOSER);
   const [grow, setGrow] = useState({ cap: 0, over: false });
-  const [expanded, setExpanded] = useState(false);
+  const [expandedKey, setExpandedKey] = useState<string>();
+  if (expandedKey && expandedKey !== draftKey) setExpandedKey(carryDraft ? draftKey : undefined);
+  const expanded = expandedKey === draftKey;
+  const setExpanded = useCallback((open: boolean) => {
+    if (open) ime.onBlur();
+    setExpandedKey(open ? draftKey : undefined);
+  }, [draftKey, ime.onBlur]);
   const [previewExpanded, setPreviewExpanded] = useState(false);
   // the caret to put back in the box when the full editor closes
   const collapsedSel = useRef<[number, number] | null>(null);
@@ -524,7 +530,6 @@ function ComposerBody({
       reselectFile.current = null;
       ime.reset();
       setPreviewExpanded(false);
-      if (!carryDraft) setExpanded(false);
       closeConfirmation();
       setDismissed(true);
     }
@@ -567,13 +572,15 @@ function ComposerBody({
     onFocusChangeRef.current?.(false);
   }, []);
 
-  // Re-sync focus ownership when draftKey changes while the same input keeps DOM focus (e.g. carryDraft or in-place switch).
+  // Re-sync focus ownership when draftKey changes while the same live editor for this draftKey keeps DOM focus.
   useEffect(() => {
     const active = document.activeElement;
-    if (!disabled && focused && (active === input.current?.element || Boolean(active?.closest('[data-testid="composer-expanded"]')))) {
+    const expandedHost = active?.closest<HTMLElement>('[data-testid="composer-expanded"]');
+    const inCurrentExpanded = expanded && expandedHost?.dataset.draftKey === draftKey;
+    if (!disabled && focused && (active === input.current?.element || inCurrentExpanded)) {
       onFocusChange?.(true);
     }
-  }, [draftKey, disabled, focused, onFocusChange]);
+  }, [draftKey, disabled, focused, expanded, onFocusChange]);
 
   // not on a touch screen alone or in headset spatial mode: there autoFocus ambushes the user with a floating virtual
   // keyboard over the conversation just opened. Nor when the person already went to another field or a dialog by then.
@@ -956,15 +963,25 @@ function ComposerBody({
   useEffect(() => {
     if (!compact || (disabled && !keepDraftFocus)) setExpanded(false);
   }, [compact, disabled, keepDraftFocus]);
-  // Back from the full editor: the caret where it was there, in the box.
+  // Back from the full editor: the caret where it was there, in the box; otherwise release stale focus ownership.
+  const wasExpanded = useRef(false);
   useEffect(() => {
-    if (expanded || !collapsedSel.current) return;
-    const el = input.current;
-    const [a, b] = collapsedSel.current;
-    collapsedSel.current = null;
-    if (!el) return;
-    el.focus({ preventScroll: true });
-    el.setSelectionRange(a, b);
+    const closed = wasExpanded.current && !expanded;
+    wasExpanded.current = expanded;
+    if (expanded) return;
+    if (collapsedSel.current) {
+      const el = input.current;
+      const [a, b] = collapsedSel.current;
+      collapsedSel.current = null;
+      if (!el) return;
+      el.focus({ preventScroll: true });
+      el.setSelectionRange(a, b);
+      return;
+    }
+    if (closed && document.activeElement !== input.current?.element) {
+      setFocused(false);
+      onFocusChangeRef.current?.(false);
+    }
   }, [expanded]);
 
   const quickPrompts = useQuickPrompts(draft.startsWith("/"));
@@ -1779,10 +1796,10 @@ function ComposerBody({
           }}
           onBlur={(e) => {
             const next = e.relatedTarget as Element | null;
-            if (next && (next.closest('[data-testid="composer-expanded"]') ||
-              (box.current?.contains(next) && next.closest('[data-composer-panel="at"], [data-slash-palette], [data-testid="composer-expand"]')))) return;
             lastEscape.current = null;
             ime.onBlur();
+            if (next && (next.closest('[data-testid="composer-expanded"]') ||
+              (box.current?.contains(next) && next.closest('[data-composer-panel="at"], [data-slash-palette], [data-testid="composer-expand"]')))) return;
             setFocused(false);
             onFocusChange?.(false);
           }}
@@ -1950,6 +1967,13 @@ function ComposerBody({
             title={t("chat-composer.expand")}
             onPointerDown={preloadComposerOverlay}
             onFocus={preloadComposerOverlay}
+            onBlur={(e) => {
+              const next = e.relatedTarget as Element | null;
+              if (next && (next === input.current?.element || next.closest('[data-testid="composer-expanded"]') ||
+                (box.current?.contains(next) && next.closest('[data-composer-panel="at"], [data-slash-palette]')))) return;
+              setFocused(false);
+              onFocusChange?.(false);
+            }}
             onClick={() => setExpanded(true)}
             className="touch-hit absolute top-0.5 right-0 flex size-7 items-center justify-center rounded-[8px] text-ink-3 transition-colors hover:bg-hover hover:text-ink"
           >
@@ -2156,6 +2180,7 @@ function ComposerBody({
       {expanded && (
         <Suspense fallback={null}>
           <ComposerOverlay
+            draftKey={draftKey}
             editLabel={editor?.label}
             value={doc}
             placeholder={placeholder}

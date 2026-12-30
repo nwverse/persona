@@ -395,6 +395,7 @@ export async function runCommentImagePicker(
 }
 
 type ExpandedProps = {
+  draftKey?: string;
   editLabel?: string;
   value: InlineDocument;
   placeholder: string;
@@ -755,7 +756,7 @@ function PastedPopover({ text, label, anchorRef, popRef, autoFocus, onExpand, on
 
 /** The draft full screen on a phone (#5688): collapse at the top right, the text filling the visible height, send at the
  *  bottom right. It edits the box's own draft; closing hands back the caret so the box picks up where this left off. */
-function ExpandedComposer({ editLabel, value, placeholder, footer, selection, onChange, onCollapse, onFocusChange, canSend, blocked, onSend }: ExpandedProps) {
+function ExpandedComposer({ draftKey, editLabel, value, placeholder, footer, selection, onChange, onCollapse, onFocusChange, canSend, blocked, onSend }: ExpandedProps) {
   const panel = useRef<HTMLDivElement>(null);
   const field = useRef<InlineMentionInputHandle>(null);
   const start = useRef(selection);
@@ -781,6 +782,7 @@ function ExpandedComposer({ editLabel, value, placeholder, footer, selection, on
       aria-label={editLabel ?? t("chat-composer.message")}
       tabIndex={-1}
       data-testid="composer-expanded"
+      data-draft-key={draftKey}
       className="fixed inset-x-0 z-50 flex flex-col bg-surface outline-none"
       style={{ top: "var(--kb-top)", height: "var(--kb-h)", animation: `fade-in 160ms ease-out both` }}
       onKeyDown={(e) => {

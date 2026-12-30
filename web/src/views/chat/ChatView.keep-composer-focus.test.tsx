@@ -648,4 +648,188 @@ describe("ChatView composer focus preservation on transient read-only refreshes 
     expect(host.textContent).toContain("Computer offline");
     await assertAllSendPathsBlocked(box);
   });
+
+  it("clears inline IME state on expand handoff so explicit send works after read-only/offline recovery (R2-IME-HANDOFF)", async () => {
+    const scrollDesc = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "scrollHeight");
+    Object.defineProperty(HTMLTextAreaElement.prototype, "scrollHeight", {
+      configurable: true,
+      get(this: HTMLTextAreaElement) { return this.value.split("\n").length * 24; },
+    });
+    media.fine = false;
+    media.compact = true;
+    try {
+      const base = writableSession({ session_id: "r2-ime-handoff" });
+      await open(base);
+      const sevenLines = Array.from({ length: 7 }, (_, i) => `Line ${i + 1}`).join("\n");
+      const inlineBox = await focusAndType(sevenLines);
+      await settle();
+
+      // Start inline IME composition and expand to full-screen WITHOUT receiving inline compositionend.
+      await act(async () => {
+        inlineBox.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true, data: "中" }));
+      });
+      const expandBtn = host.querySelector<HTMLButtonElement>('[data-testid="composer-expand"]');
+      expect(expandBtn).not.toBeNull();
+      await act(async () => {
+        expandBtn!.focus();
+        expandBtn!.click();
+      });
+      await settle();
+
+      const expandedDialog = () => document.querySelector<HTMLElement>('[data-testid="composer-expanded"]');
+      const expandedBox = () => expandedDialog()?.querySelector<HTMLTextAreaElement>("textarea") ?? null;
+      const expandedSend = () => expandedDialog()?.querySelector<HTMLButtonElement>('[data-testid="composer-expanded-send"]') ?? null;
+
+      await vi.waitFor(() => expect(expandedBox()).not.toBeNull());
+      const fullBox = expandedBox()!;
+      expect(document.activeElement).toBe(fullBox);
+
+      // Transient read-only -> offline -> recovery while full-screen editor stays open.
+      await refreshSession({
+        ...base,
+        status: "offline",
+        state: "offline",
+        capabilities: { read: true, send: false, terminal: false },
+        read_only_reason: "Temporarily read-only.",
+      });
+      expect(expandedBox()).toBe(fullBox);
+      expect(expandedSend()?.disabled).toBe(true);
+
+      await act(async () => {
+        applyCompleteSessions([base], [], { machines: [{ ...machine, online: true }] });
+        root.render(<ChatView mid={base.machine_id} sid={base.session_id} inPage offline="Hub offline" />);
+      });
+      await settle();
+      expect(expandedBox()).toBe(fullBox);
+      expect(expandedSend()?.disabled).toBe(true);
+
+      await act(async () => {
+        root.render(<ChatView mid={base.machine_id} sid={base.session_id} inPage />);
+      });
+      await settle();
+      expect(expandedBox()).toBe(fullBox);
+      expect(expandedSend()?.disabled).toBe(false);
+      expect(sendCalls()).toHaveLength(0);
+
+      // Explicit click on full-screen Send MUST send exactly once (no stale inline ime.tracker.active blocking submit).
+      await act(async () => { expandedSend()!.click(); });
+      await settle();
+      expect(sendCalls()).toHaveLength(1);
+    } finally {
+      if (scrollDesc) Object.defineProperty(HTMLTextAreaElement.prototype, "scrollHeight", scrollDesc);
+      else delete (HTMLTextAreaElement.prototype as { scrollHeight?: number }).scrollHeight;
+    }
+  });
+
+  it("releases focus-hold when unkeyed ChatView switches from expanded A to untouched writable B with draft before B turns read-only (R2-EXPANDED-DRAFT-KEY)", async () => {
+    const scrollDesc = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "scrollHeight");
+    Object.defineProperty(HTMLTextAreaElement.prototype, "scrollHeight", {
+      configurable: true,
+      get(this: HTMLTextAreaElement) { return this.value.split("\n").length * 24; },
+    });
+    media.fine = false;
+    media.compact = true;
+    try {
+      const sessionA = writableSession({ session_id: "exp-a" });
+      const sessionB = writableSession({ session_id: "exp-b" });
+      localStorage.setItem(`draft:${machine.id}/${sessionB.session_id}`, "Untouched draft in B");
+
+      await act(async () => {
+        applyCompleteSessions([sessionA, sessionB], [], { machines: [machine] });
+        root.render(<ChatView mid={machine.id} sid={sessionA.session_id} inPage />);
+      });
+      await settle();
+
+      const sevenLines = Array.from({ length: 7 }, (_, i) => `A line ${i + 1}`).join("\n");
+      await focusAndType(sevenLines);
+      await settle();
+
+      const expandBtn = host.querySelector<HTMLButtonElement>('[data-testid="composer-expand"]');
+      expect(expandBtn).not.toBeNull();
+      await act(async () => {
+        expandBtn!.focus();
+        expandBtn!.click();
+      });
+      await settle();
+      await vi.waitFor(() => expect(document.querySelector('[data-testid="composer-expanded"] textarea')).not.toBeNull());
+
+      // Switch unkeyed ChatView from expanded A to writable B (which has a stored draft, untouched by the user).
+      await act(async () => {
+        root.render(<ChatView mid={machine.id} sid={sessionB.session_id} inPage />);
+      });
+      await settle();
+      expect(document.querySelector('[data-testid="composer-expanded"]')).toBeNull();
+      expect(textarea()?.value).toBe("Untouched draft in B");
+
+      // B becomes read-only while untouched: must render ReadOnlyAgentLine, not hold focus from A's closed overlay.
+      await act(async () => {
+        applyCompleteSessions([
+          sessionA,
+          {
+            ...sessionB,
+            status: "offline",
+            state: "offline",
+            capabilities: { read: true, send: false, terminal: false },
+            read_only_reason: "B became read-only.",
+          },
+        ], [], { machines: [machine] });
+      });
+      await settle();
+      expect(textarea()).toBeNull();
+      expect(host.querySelector("[data-readonly-agent-line]")?.textContent).toContain("B became read-only.");
+    } finally {
+      if (scrollDesc) Object.defineProperty(HTMLTextAreaElement.prototype, "scrollHeight", scrollDesc);
+      else delete (HTMLTextAreaElement.prototype as { scrollHeight?: number }).scrollHeight;
+    }
+  });
+
+  it("clears focus-hold when keyboard focus leaves the expand button to an external control before a read-only refresh (R2-EXPAND-BLUR)", async () => {
+    const scrollDesc = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "scrollHeight");
+    Object.defineProperty(HTMLTextAreaElement.prototype, "scrollHeight", {
+      configurable: true,
+      get(this: HTMLTextAreaElement) { return this.value.split("\n").length * 24; },
+    });
+    media.fine = false;
+    media.compact = true;
+    const externalBtn = document.createElement("button");
+    externalBtn.textContent = "External";
+    document.body.append(externalBtn);
+    try {
+      const base = writableSession({ session_id: "r2-expand-blur" });
+      await open(base);
+      const sevenLines = Array.from({ length: 7 }, (_, i) => `Line ${i + 1}`).join("\n");
+      const inlineBox = await focusAndType(sevenLines);
+      await settle();
+
+      const expandBtn = host.querySelector<HTMLButtonElement>('[data-testid="composer-expand"]');
+      expect(expandBtn).not.toBeNull();
+      // Keyboard focus moves from inline textarea -> expand button -> external button (without opening full-screen).
+      await act(async () => {
+        expandBtn!.focus();
+      });
+      expect(document.activeElement).toBe(expandBtn);
+      expect(inlineBox).not.toBeNull();
+
+      await act(async () => {
+        externalBtn.focus();
+      });
+      expect(document.activeElement).toBe(externalBtn);
+      await settle();
+
+      // Now session turns read-only: focus already left the composer, so ReadOnlyAgentLine must show.
+      await refreshSession({
+        ...base,
+        status: "offline",
+        state: "offline",
+        capabilities: { read: true, send: false, terminal: false },
+        read_only_reason: "Read-only after tabbing out.",
+      });
+      expect(textarea()).toBeNull();
+      expect(host.querySelector("[data-readonly-agent-line]")?.textContent).toContain("Read-only after tabbing out.");
+    } finally {
+      externalBtn.remove();
+      if (scrollDesc) Object.defineProperty(HTMLTextAreaElement.prototype, "scrollHeight", scrollDesc);
+      else delete (HTMLTextAreaElement.prototype as { scrollHeight?: number }).scrollHeight;
+    }
+  });
 });
