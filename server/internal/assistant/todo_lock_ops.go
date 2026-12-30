@@ -280,12 +280,6 @@ func (b *todoBook) segmentTasks(session string, hidden map[string]bool) []Todo {
 	return copyTodos(b.todos, func(t *Todo) bool { return t.InSegmentScope(session, hidden) })
 }
 
-func (b *todoBook) sessionTodos(session string) []Todo {
-	b.mu.RLock()
-	defer b.mu.RUnlock()
-	return copyTodos(b.todos, func(t *Todo) bool { return t.Involves(session) })
-}
-
 // handoffTasks: see todobook.Todo.HandedOverWith.
 func (b *todoBook) handoffTasks(id string) []Todo {
 	b.mu.RLock()

@@ -147,12 +147,6 @@ func KnownSessions(active map[[2]string]string, rows map[string]*Todo) [][2]stri
 	return out
 }
 
-// Involves says conversation or Agent session opened t, supervises it or is linked to it, on whichever machine.
-func (t *Todo) Involves(session string) bool {
-	return t.Origin == session || t.Supervision != nil && t.Supervision.Supervisor == session ||
-		slices.ContainsFunc(t.Agents, func(a TodoAgent) bool { return a.SessionID == session })
-}
-
 // ArchiveInputs are the facts the automatic archive weighs each session's to-dos by.
 func ArchiveInputs(rows map[string]*Todo) []archiveread.TodoLinkInput {
 	in := make([]archiveread.TodoLinkInput, 0, len(rows))
