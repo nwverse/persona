@@ -125,7 +125,7 @@ failures and opens a bounded repair PR; the PR semantic-review/merge watcher doe
 `ci.yml` accepts only `workflow_dispatch`. Its `full` boolean defaults to **true**, so a plain dispatch runs every platform lane
 even on unchanged `main`; path filtering cannot silently turn a default run
 into a collection of skipped jobs. Set `full=false` to use `lanes`: `all`, `auto` (diff against `origin/main`), or comma-separated
-`server,web,android,apple,core,runtimes,scripts`. `base` overrides the comparison for `auto`. Unknown lane names fail.
+`server,web,android,apple,core,runtimes,desktop,scripts`. `base` overrides the comparison for `auto`. Unknown lane names fail.
 Inspect selection locally with `python3 scripts/ci/paths.py --all` or `python3 scripts/ci/paths.py --base origin/main`.
 
 ```sh
@@ -135,15 +135,14 @@ gh workflow run ci.yml --ref <branch> -f full=false -f lanes=server,web
 gh workflow run ci.yml --ref <branch> -f full=false -f lanes=auto -f base=<commit>
 gh workflow run web-ui-e2e.yml --ref <branch>                        # P0 Playwright Web UI suite (manual only, never runs on PRs)
 gh workflow run apple-test.yml --ref main -f lane=ios                # iOS and embedded Watch
-gh workflow run apple-test.yml --ref main -f lane=macos
 gh workflow run pr-needs-issue.yml --ref main -f pr_number=<number>  # metadata enforcement
 ```
 
 Each lane has its own reusable workflow. **CI required** is `scripts/ci/required.py` (tests in `scripts/ci/test_ci.py`): it fails
 unless path selection and guards succeeded, every selected lane succeeded and every unselected one was skipped.
-All workflows except the image publisher accept only `workflow_dispatch` and, for reusable platform workflows, `workflow_call`.
-The image and Release publisher additionally retains `push` for **`v*` release tags**: Docker installations use its version and `latest` images, and the same tag gets a GitHub Release.
-No branch push or PR starts it. The issue-link Action also requires explicit dispatch from the default branch with a PR number.
+See each workflow's `on` block in `.github/workflows/` for its triggers and filters.
+Only a `v*` tag push starts `release.yml` automatically. It publishes a versioned Docker image and creates a GitHub Release for the tag if needed.
+Manual runs publish images tagged with `edge` and the commit SHA. The issue-link check requires dispatch from the default branch with a PR number.
 
 The `changes` and `guards` jobs and the scripts shards need history and the base, so they fetch every branch and tag, but with file
 contents only at the tip (`filter: blob:none`, #12753); a full fetch would also download every screenshot branch's files, which no
