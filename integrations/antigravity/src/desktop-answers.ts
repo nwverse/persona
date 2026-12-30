@@ -44,8 +44,34 @@ const notices: Record<Undelivered, Record<string, string>> = {
   },
 };
 
-export function undeliveredNotice(kind: Undelivered, locale = process.env.PERSONA_LANG || Intl.DateTimeFormat().resolvedOptions().locale): string {
-  return notices[kind][locale.slice(0, 2).toLowerCase()] ?? notices[kind].en!;
+const inLocale = <T>(texts: Record<string, T>, locale = process.env.PERSONA_LANG || Intl.DateTimeFormat().resolvedOptions().locale): T =>
+  texts[locale.slice(0, 2).toLowerCase()] ?? texts.en!;
+
+export const undeliveredNotice = (kind: Undelivered, locale?: string): string => inLocale(notices[kind], locale);
+
+const differing: Record<string, (n: number) => string> = {
+  en: (n) => `Antigravity Desktop reports ${n} different commands:`,
+  zh: (n) => `Antigravity 桌面版报告了 ${n} 条不同的命令：`,
+  ja: (n) => `Antigravity デスクトップは ${n} 件の異なるコマンドを報告しています：`,
+};
+
+/** Whether `line` has `part` in it as it stands, not as the start or end of longer words: `rm -rf /tmp` has no `rm -rf /`. */
+function holds(line: string, part: string): boolean {
+  const edge = (c: string | undefined) => c === undefined || /[\s;&|()<>{}`'"]/.test(c);
+  for (let i = line.indexOf(part); i >= 0; i = line.indexOf(part, i + 1)) if (edge(line[i - 1]) && edge(line[i + part.length])) return true;
+  return false;
+}
+
+/**
+ * The command a permission is about, given the full `lines` Desktop reports for its step and the `target` it asks for.
+ * The target may be a part of the line. When they do not fit together, all of them are shown under a sentence that says
+ * so. That sentence is a line of its own and no shell comment: read as a shell command it is an unknown one, so no check
+ * takes the whole for harmless, however the commands are quoted.
+ */
+export function commandAsked(lines: string[], target: string, locale?: string): string {
+  const all = [...new Set(lines.filter(Boolean))];
+  if (target && !all.some((line) => holds(line, target))) all.push(target);
+  return all.length > 1 ? [inLocale(differing, locale)(all.length), ...all].join("\n\n") : (all[0] ?? "");
 }
 
 /** What one more answer that never left makes of a request. */

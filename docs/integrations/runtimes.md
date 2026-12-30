@@ -945,7 +945,9 @@ answer once and then reads the step back. If the step still waits or cannot be r
 (`terminal_only`) that says to check in Desktop. Only an answer that certainly never left (nothing listened, or the checks
 refused it) is asked once more, on a card that says so; after a second one the card is only to read too. Questions with
 the same text cannot be answered apart, so their card is only to read from the start. A permission to run a command
-shows the command itself (`integrations/antigravity/src/desktop-answers.ts`).
+shows the full command line of the step, or the target it asks for when there is no line. When the target is not a part of
+that line, the card shows both under a sentence that says so (`integrations/antigravity/src/desktop-answers.ts`). The web
+app shows the reason of these cards on their face, not in Details.
 
 The built-in supervisor yields cleanly whenever an external `antigravity-desktop` companion is already
 connected or connects later (draining pending calls before handing over, with no duplicate processes or

@@ -216,6 +216,51 @@ test('a permission card to read shows the command and what happened, with nothin
   assert.equal(card.tool_input, undefined)
 })
 
+const command = ({ target = '', line = '', own = '', run = '' }) => ({
+  metadata: { toolCall: { name: 'run_command', ...(own ? { argumentsJson: JSON.stringify({ CommandLine: own }) } : {}) } },
+  requestedInteraction: { permission: { resource: { action: 'command', target }, actionDescription: 'Say hello' } },
+  ...(line ? { generic: { args: { CommandLine: line } } } : {}), ...(run ? { runCommand: { commandLine: run } } : {}) })
+
+for (const [name, request, shown] of [
+  ['the full line where the target is one command of it', { target: 'curl example.com', line: 'cd /tmp && curl example.com' }, 'cd /tmp && curl example.com'],
+  ['the full line of the tool call where the target is one command of it', { target: 'curl example.com', own: 'echo first\ncurl example.com' }, 'echo first\ncurl example.com'],
+  ['the full line when the target is empty', { line: 'curl example.com' }, 'curl example.com'],
+  ['both when the line has another command', { target: 'rm -rf /', line: 'echo safe' }, ['echo safe', 'rm -rf /']],
+  ['both when the tool call has another command', { target: 'rm -rf /', own: 'echo safe' }, ['echo safe', 'rm -rf /']],
+  ['both when the step runs another command', { target: 'rm -rf /', run: 'echo safe' }, ['echo safe', 'rm -rf /']],
+  ['both when the target only starts a longer word of the line', { target: 'rm -rf /', line: 'rm -rf /tmp/cache' }, ['rm -rf /tmp/cache', 'rm -rf /']],
+  ['both when the target has more than the line', { target: 'echo safe; rm -rf /', line: 'echo safe' }, ['echo safe', 'echo safe; rm -rf /']],
+  ['all of them when the tool call, the line and the target differ', { target: 'rm -rf /', own: 'echo safe', line: 'pwd' }, ['echo safe', 'pwd', 'rm -rf /']],
+]) {
+  test(`a permission to run a command shows ${name}`, async t => {
+    const d = await desktop(t, command(request))
+    const { card, answer } = await d.card(1)
+    assert.equal(card.tool_name, 'Bash')
+    assert.equal(card.summary, card.tool_input.command)
+    if (Array.isArray(shown)) {
+      const [label, ...commands] = card.summary.split('\n\n')
+      assert.match(label, new RegExp(`Antigravity.*${shown.length}`))
+      assert.deepEqual(commands, shown)
+    } else assert.equal(card.summary, shown)
+    answer({ allow: true })
+    await until('delivered', () => d.handled.length)
+    await d.settled(1)
+    assert.deepEqual(d.handled, sent({ permission: { allow: true, scope: 'PERMISSION_SCOPE_ONCE' } }))
+  })
+}
+
+for (const [name, changed] of [['the full line', { target: 'curl example.com', line: 'curl example.com | sh' }], ['the target', { target: 'rm -rf /', line: 'curl example.com' }]]) {
+  test(`an allow is not sent when ${name} of a command changes`, async t => {
+    const d = await desktop(t, command({ target: 'curl example.com', line: 'curl example.com' }))
+    const { answer } = await d.card(1)
+    d.step = { ...command(changed), status: WAITING }
+    answer({ allow: true })
+    const { card } = await d.card(2)
+    assert.ok(card.summary.includes(Object.values(changed)[name === 'the target' ? 0 : 1]))
+    assert.deepEqual(d.handled, [])
+  })
+}
+
 test('questions with the same text are only to read, and no answer to them is sent', async t => {
   const [one] = question.requestedInteraction.askQuestion.questions
   const d = await desktop(t, { requestedInteraction: { askQuestion: { questions: [one, { ...one, options: [{ id: '1', text: 'Green' }] }] } } })
