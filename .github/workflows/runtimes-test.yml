@@ -7,9 +7,7 @@ permissions:
 jobs:
   runtimes:
     name: Runtime integrations and TypeScript SDK
-    runs-on: >-
-      ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
-          && 'persona-linux-fast' || 'ubuntu-latest' }}
+    runs-on: persona-linux-fast
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
