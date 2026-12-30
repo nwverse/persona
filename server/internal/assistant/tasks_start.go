@@ -29,6 +29,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/stallpolicy"
 	"github.com/nwverse/persona/server/internal/assistant/startfailure"
 	"github.com/nwverse/persona/server/internal/assistant/task/permconfirm"
+	"github.com/nwverse/persona/server/internal/assistant/task/quiet"
 	"github.com/nwverse/persona/server/internal/assistant/task/reports"
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
@@ -422,7 +423,7 @@ func (s *Service) startPlanWithReleaseOptions(ctx context.Context, id string, ed
 		}
 		return nil, errPlanNotOpen
 	}
-	s.clearPlanOverlapCache(p.ID)
+	s.tasks.overlaps.Forget(p.ID)
 	admitted = true
 	planOwners := map[string]Todo{}
 	planQueuedKeys := map[string]bool{}
@@ -548,25 +549,20 @@ func (s *Service) startPlanWithReleaseOptions(ctx context.Context, id string, ed
 		if !reviewedStage {
 			readonly = dispatchcap.ReadonlyIntent(t.Readonly, t.Permission, t.Capability)
 		}
+		createdPipeline := false
 		if spec, enabled := rolepipeline.StartRequest(t.RolePipeline, s.collaborationRoles(ctx), readonly); enabled && s.rolePipelineOn(ctx) {
-			var saved *assistantwire.RolePipeline
-			if t.ReuseTodo == "" || len(spec.Stages) > 0 && spec.Stages[0].PersonalAgent != nil {
-				saved, err = s.createRolePipelineDocument(ctx, todo, spec, time.Now())
-			} else {
-				saved, err = s.createRolePipeline(ctx, todo, spec, time.Now())
-			}
-			if err != nil {
-				t.Error = err.Error()
-				s.logf("task %s: create its collaboration pipeline: %v", todo.ID, err)
+			saved, _, pipeErr := rolepipeline.StartPlannedDocument(ctx, s.rolePipelineManagerHost(), todo.ID, todo.Title, spec, t.ReuseTodo, readonly, time.Now())
+			if pipeErr != nil {
+				t.Error = pipeErr.Error()
+				s.logf("task %s: create its collaboration pipeline: %v", todo.ID, pipeErr)
 				s.tasks.starts.Finish(held[i], proto.Session{}, false)
 				continue
 			}
-			if t.ReuseTodo == "" && saved != nil && len(saved.Stages) > 0 && saved.Stages[0].PersonalAgent == nil {
-				if stage := saved.Stages[0]; rolepipeline.PreserveWritablePlanTask(stage.ReadOnly, readonly) {
-					initialRolePipelines[i] = saved
-				} else {
-					s.prepareRolePlanStart(ctx, t, stage, rolepipeline.StageMessage(saved, 0, string(s.lang(ctx)), t.Title, t.Prompt))
-				}
+			st0, msg0, initPipe, cp := rolepipeline.ApplyPlanStartStage0(saved, t.ReuseTodo, string(s.lang(ctx)), t.Title, t.Prompt, readonly)
+			if createdPipeline = cp; st0 != nil {
+				s.prepareRolePlanStart(ctx, t, *st0, msg0)
+			} else if initPipe {
+				initialRolePipelines[i] = saved
 			}
 		}
 		if t.RequestGate != "" {
@@ -606,6 +602,9 @@ func (s *Service) startPlanWithReleaseOptions(ctx context.Context, id string, ed
 		}
 		if t.Queue != nil {
 			t.Placement = queuedPlacement(*t, t.Queue)
+			if createdPipeline {
+				_, _ = rolepipeline.DeferReadyOperation(ctx, s.rolePipelineManagerHost(), todo.ID, time.Now())
+			}
 		}
 		s.briefStarted(ctx, p, t, todo) // what was asked, kept from now on (task_brief_plan.go)
 		// The planning lead owns its task from the first dispatch; main owns its own plans. A task leader's worker
@@ -618,7 +617,9 @@ func (s *Service) startPlanWithReleaseOptions(ctx context.Context, id string, ed
 				s.failPlanSupervision(ctx, todo, t, held[i], err)
 				continue
 			}
-			todo = s.applyPlanTaskDue(ctx, todo, t, time.Now()) // every supervised task has a deadline (plan_due.go)
+			if t.Queue == nil {
+				todo = s.applyPlanTaskDue(ctx, todo, t, time.Now()) // stamp due only when starting immediately
+			}
 		}
 		queue := s.queuePlanTodo
 		if todo.SomedayUntil != nil || todo.WaitingKind == db.WaitingKindExternal {
@@ -1359,9 +1360,17 @@ func (s *Service) runPlanTaskStart(planID, conversation string, i int, t PlanTas
 	defer runOnDone()
 	ctx, cancel := context.WithTimeout(context.Background(), t.planStartTimeout())
 	defer cancel()
-	// Release the held slot on every exit, including the early returns below.
+	// Register cleanup for admission slot, workspace occupancy, onDone, and start claim before queuePlanTodo
+	// so early returns after ErrTodoStateConflict or transient store failures never leak workspace reservations.
 	admissionOnce := admissionline.NewReleaseOnce(&t.admissionRelease)
-	defer admissionOnce.Release()
+	release := sync.OnceFunc(func() {
+		admissionOnce.Release()
+		s.releaseTaskWorkspace(t.TodoID)
+		runOnDone()
+		// A standing hold can be started from its broadcast before this goroutine returns.
+		s.tasks.starts.Finish(t.startClaim, proto.Session{}, false)
+	})
+	defer release()
 	if t.RequestGate != "" {
 		queued := t.Queue
 		if !s.claimRequestStart(ctx, &t) {
@@ -1400,7 +1409,9 @@ func (s *Service) runPlanTaskStart(planID, conversation string, i int, t PlanTas
 		// longer waits for this start: another manager on the same database closed it or linked its Agent. The
 		// refusal above comes before the start's own check (checkClaimedGatewayStart in startTaskAgent), and a
 		// conflict alone can also be a write that raced this one, so the durable check decides.
-		if t.Queue != nil && (errors.Is(err, db.ErrTodoRunChanged) || errors.Is(err, db.ErrTodoPutOff) || errors.Is(s.checkClaimedGatewayStart(ctx, t), errGatewayTaskHandled)) {
+		if t.Queue != nil && (errors.Is(err, db.ErrTodoRunChanged) || errors.Is(err, db.ErrTodoPutOff) ||
+			(errors.Is(err, db.ErrTodoStateConflict) && t.Queue.Key != requestGateKey && t.Queue.Key != blockerWaitQueueKey && t.run != nil) ||
+			errors.Is(s.checkClaimedGatewayStart(ctx, t), errGatewayTaskHandled)) {
 			s.replaceTaskQueue(ctx, t, nil, queueCAS)
 		}
 		s.logf("task %s: dispatch round: %v", t.TodoID, err)
@@ -1409,38 +1420,34 @@ func (s *Service) runPlanTaskStart(planID, conversation string, i int, t PlanTas
 		}
 		return
 	}
-	release := sync.OnceFunc(func() {
-		admissionOnce.Release()
-		s.releaseTaskWorkspace(t.TodoID)
-		runOnDone()
-		// A standing hold can be started from its broadcast before this goroutine returns.
-		s.tasks.starts.Finish(t.startClaim, proto.Session{}, false)
-	})
-	defer release()
 	restoreStage := t.Queue != nil && !t.roleInitial && t.ReuseTodo == "" && t.RolePipeline != nil && t.RolePipeline.Enabled && s.rolePipelineOn(ctx)
 	if startsWithPersonalAgent(t) || restoreStage {
-		p, err := s.loadRolePipeline(ctx, t.TodoID)
 		todo, ok := s.todoNow(t.TodoID)
-		if err != nil || p == nil || !ok || !s.rolePipelineOn(ctx) {
+		if !ok {
 			return
 		}
-		if rolepipeline.PersonalStage(p) {
+		p, personal, cancelTodo, proceed := rolepipeline.PrepareRestoreStage(ctx, s.rolePipelineManagerHost(), t.TodoID, restoreStage, time.Now())
+		if personal {
 			s.dispatchRoleStage(ctx, todo, p)
 			return
 		}
-		_, bound := rolepipeline.StageSessionFor(p, p.Current)
-		if p.Delivery != nil || restoreStage && bound || p.State != assistantwire.RolePipelineRunning && p.State != assistantwire.RolePipelineStateRework {
-			if restoreStage && s.replaceTaskQueue(ctx, t, nil, queueCAS) && p.State == assistantwire.RolePipelineCancelled {
+		if !proceed {
+			if cancelTodo && s.replaceTaskQueue(ctx, t, nil, queueCAS) {
 				if _, err := s.failTodoIf(ctx, t.TodoID, i18n.T(s.lang(ctx), "assistant-tasks.request_new_plan"), unstartedTodo, t.run); err != nil {
 					s.logf("task %s: settle cancelled role start: %v", t.TodoID, err)
 				}
 			}
 			return
 		}
+		msg := s.roleStageMessage(ctx, todo, p, p.Current)
 		if restoreStage && !startsWithPersonalAgent(t) {
-			s.prepareRolePlanStart(ctx, &t, p.Stages[p.Current], rolepipeline.StageMessage(p, p.Current, string(s.lang(ctx)), t.Title, t.Prompt))
-		} else {
-			s.prepareRolePlanStart(ctx, &t, p.Stages[p.Current], s.roleStageMessage(ctx, todo, p, p.Current))
+			msg = rolepipeline.StageMessage(p, p.Current, string(s.lang(ctx)), t.Title, t.Prompt)
+		}
+		s.prepareRolePlanStart(ctx, &t, p.Stages[p.Current], msg)
+	}
+	if t.Due == "" && t.DueSource == "" && t.TodoID != "" {
+		if todo, ok := s.todoNow(t.TodoID); ok && todoDueString(todo) == "" && supervisorOf(todo) != "" {
+			s.applyPlanTaskDue(ctx, todo, &t, time.Now())
 		}
 	}
 	placed, placedWhy, placedPermission := t.Machine, t.Why, t.Permission
@@ -1673,6 +1680,7 @@ func (s *Service) runPlanTaskStart(planID, conversation string, i int, t PlanTas
 			}
 		}
 		if err == nil {
+			s.stages().ClearSlimCloseoutSkip(s.canonical(mid), sid)
 			patchSettlementTask(s, ctx, planID, i, t, "record dispatch", func(pt *PlanTask) {
 				pt.Dispatch, pt.WorkspaceError = t.Dispatch, nil
 				pt.StartOpID, pt.startAttempt, pt.dispatchActionKey = "", nil, ""
@@ -2534,25 +2542,25 @@ func cutAgent(agents []proto.Session) proto.Session {
 }
 
 // cutRow is the identity of cut's turn that Continue goes by (continueTakenUp): for the hub's own word on a turn with
-// no output (silent_turns.go), the row its verdict was made at, which is what the verdict holds by; a row read later
+// no output (task/quiet), the row its verdict was made at, which is what the verdict holds by; a row read later
 // (a moment late, its time corrected since) is no other turn. Otherwise the row as picked.
-func (s *Service) cutRow(cut proto.Session) rowAt {
+func (s *Service) cutRow(cut proto.Session) quiet.RowAt {
 	if proto.SilentTurnKind(cut.TurnErrorKind) {
-		if m, ok := s.quietMarks(cut.MachineID)[cut.SessionID]; ok {
-			return m.rowAt
+		if m, ok := s.tasks.quiet.ForMachine(cut.MachineID)[cut.SessionID]; ok {
+			return m.Row()
 		}
 	}
-	return rowOf(cut)
+	return quiet.RowOf(cut)
 }
 
 // continueTakenUp: agent c (the node's row, or the lists') is no longer at cut, the turn "Continue" was sent for, at
-// row at (cutRow). The hub's own word on a turn with no output (silent_turns.go) is not on the node's row: that turn
-// is over once the verdict no longer holds for c (rowAt.holds, the very check that shows it), so the guard is never let
+// row at (cutRow). The hub's own word on a turn with no output (task/quiet) is not on the node's row: that turn
+// is over once the verdict no longer holds for c (quiet.RowAt.Holds, the very check that shows it), so the guard is never let
 // go while the verdict still shows. Otherwise the error that cut it off is gone: Claude Code's is its last words, a
 // Codex turn's the node's own TurnError (#2185).
-func continueTakenUp(c, cut proto.Session, at rowAt) bool {
+func continueTakenUp(c, cut proto.Session, at quiet.RowAt) bool {
 	if proto.SilentTurnKind(cut.TurnErrorKind) {
-		return !at.holds(c)
+		return !at.Holds(c)
 	}
 	return strings.TrimSpace(c.LastText) != cut.TurnError && c.TurnError != cut.TurnError
 }
@@ -2646,7 +2654,7 @@ func (s *Service) dismissPending(ctx context.Context, p *TaskPlan, covered map[i
 	}, func(row db.TaskPlanRow) {
 		*p = *planFromRow(row)
 		s.snapshotStale()
-		s.clearPlanOverlapCache(p.ID)
+		s.tasks.overlaps.Forget(p.ID)
 		s.publishTaskPlan(saved, p)
 	}, errPlanNotOpen)
 	if err != nil {

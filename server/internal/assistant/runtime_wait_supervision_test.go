@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/repository"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -100,7 +101,7 @@ func TestDoneWithUnobservedExternalWaitWakesSupervisor(t *testing.T) {
 			}
 			releaseDigest(s)
 			waitFor(t, "review with the done report", func() bool {
-				msg := strings.Join(supervisionTo(f, task.Supervision.Supervisor, sigReview), "\n")
+				msg := strings.Join(supervisionTo(f, task.Supervision.Supervisor, supervisequeue.SigReview), "\n")
 				return strings.Contains(msg, "review+report") && strings.Contains(msg, result) &&
 					strings.Contains(msg, ref) && strings.Contains(msg, reason)
 			})
@@ -350,7 +351,7 @@ func TestStoppedReportedBlockReachesDirectionSupervisor(t *testing.T) {
 			if len(repeat) != 1 || repeat[0].Key != got[0].Key {
 				t.Fatalf("unstable deadline signal: %+v", repeat)
 			}
-			s.taskRuntimeWorking(ctx, cur, deadline.Add(time.Minute))
+			s.taskRuntimeWorking(ctx, cur, deadline.Add(time.Minute), time.Time{}, false)
 			if _, ok := s.digestEntry(ctx, got[0], ""); ok {
 				t.Fatal("the old block was still deliverable after work resumed")
 			}

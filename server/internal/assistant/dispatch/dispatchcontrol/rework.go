@@ -102,6 +102,10 @@ func NewReworkReview(verdict, reworkKind string, qualityDefect bool, round int, 
 	return ReworkReview{verdict: verdict, reworkKind: reworkKind, qualityDefect: qualityDefect, round: round, at: at, checks: checks}
 }
 
+// ReworkEscalate runs the shadow quality observation and the opt-in escalation
+// ladder, labeling the context for the ordinary send when the ladder does not
+// handle delivery. It returns the ladder action, whether it handled delivery,
+// and that context; the host supplies the review projection and dependencies.
 func ReworkEscalate(
 	ctx context.Context,
 	store any,

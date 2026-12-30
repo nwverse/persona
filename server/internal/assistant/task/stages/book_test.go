@@ -141,7 +141,7 @@ var saved = []change{
 		return kept
 	}},
 	{"Working", func(ctx context.Context, b *stages.Book, told func(stages.TodoStage)) bool {
-		kept, _ := b.Working(ctx, "a", at.Add(time.Hour), nil, follower(told))
+		kept, _ := b.Working(ctx, "a", at.Add(time.Hour), time.Time{}, false, follower(told))
 		return kept
 	}},
 	{"StartSent", func(ctx context.Context, b *stages.Book, told func(stages.TodoStage)) bool {
@@ -182,6 +182,25 @@ func busy() stages.TodoStage {
 		EarlierPRStatus: map[string]stages.TodoPRStatus{prOld: {URL: prOld, State: "merged", CheckedAt: at}},
 		Delivery:        &stages.TodoDelivery{State: stages.DeliveryPR, Unblock: stages.UnblockUser, At: at},
 		Phase:           assistantwire.TaskPhaseWaiting, WaitState: &assistantwire.TaskWaitState{WaitingOn: assistantwire.WaitDate, Until: at.Add(2 * time.Hour)}, RuntimeAt: at}
+}
+
+func TestWorkingKeepsWaitFromTheCurrentRound(t *testing.T) {
+	st := busy()
+	st.Check = &assistantwire.TaskCheck{Verdict: "waiting", WorkSince: at}
+	for _, delta := range []time.Duration{0, time.Minute, -time.Minute} {
+		t.Run(delta.String(), func(t *testing.T) {
+			b := stages.New(stored(t, st))
+			kept, err := b.Working(t.Context(), "a", at.Add(time.Hour), at.Add(delta), false, follower(func(stages.TodoStage) {}))
+			current, _ := b.Of(t.Context(), "a")
+			if delta > 0 {
+				if err != nil || !kept || current.Phase != assistantwire.TaskPhaseWorking || current.WaitState != nil || current.Check != nil {
+					t.Fatalf("old wait and check were not cleared: stage=%+v kept=%v err=%v", current, kept, err)
+				}
+			} else if err != nil || kept || current.Phase != st.Phase || !reflect.DeepEqual(current.WaitState, st.WaitState) || !reflect.DeepEqual(current.Check, st.Check) {
+				t.Fatalf("fresh wait or check changed: stage=%+v kept=%v err=%v", current, kept, err)
+			}
+		})
+	}
 }
 
 // A change that could not be saved is not in memory either and nobody hears of it; saved, it is in both.
@@ -301,5 +320,25 @@ func TestProviderWaitSkipsHistoricalReference(t *testing.T) {
 	}
 	if st.Phase != assistantwire.TaskPhaseReviewing || st.WaitState != nil || st.Delivery == nil || st.Delivery.State != stages.DeliveryMerged {
 		t.Fatalf("a reference was treated as pending delivery: phase=%s wait=%+v delivery=%+v", st.Phase, st.WaitState, st.Delivery)
+	}
+}
+
+func TestSlimCloseoutSkipTracking(t *testing.T) {
+	b := stages.New(&host{})
+	if b.HasSlimCloseoutSkip("", "s1") || b.HasSlimCloseoutSkip("box", "") {
+		t.Fatal("empty key must never match")
+	}
+	b.NoteSlimCloseoutSkip("", "s1")
+	b.NoteSlimCloseoutSkip("box", "")
+	b.NoteSlimCloseoutSkip("box", "s1")
+	if !b.HasSlimCloseoutSkip("box", "s1") {
+		t.Fatal("expected noted session to be tracked")
+	}
+	if b.HasSlimCloseoutSkip("box", "s2") {
+		t.Fatal("unrelated session must not match")
+	}
+	b.ClearSlimCloseoutSkip("box", "s1")
+	if b.HasSlimCloseoutSkip("box", "s1") {
+		t.Fatal("cleared session must not match")
 	}
 }

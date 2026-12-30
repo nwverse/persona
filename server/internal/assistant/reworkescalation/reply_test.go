@@ -46,8 +46,16 @@ func TestQualityRedesignReminderOnBothReceipts(t *testing.T) {
 		Reply(2, 2, 10, "sent", "substantive_new", 0, false, 2),
 		LeaderReply(2, 2, 10, "sent", "substantive_new", 0, false, 2),
 	} {
-		if !strings.Contains(got, "overall design") || !strings.Contains(got, "single-point") {
+		if !strings.Contains(got, "quality failure 2") || !strings.Contains(got, "overall design") || !strings.Contains(got, "single-point") {
 			t.Fatalf("second quality failure must ask for a design review:\n%s", got)
+		}
+	}
+	for _, got := range []string{
+		Reply(3, 2, 10, "sent", "substantive_new", 0, false, 3),
+		LeaderReply(3, 2, 10, "sent", "substantive_new", 0, false, 3),
+	} {
+		if !strings.Contains(got, "quality failure 3") || strings.Contains(got, "second quality failure") {
+			t.Fatalf("later rounds must state the actual count:\n%s", got)
 		}
 	}
 }

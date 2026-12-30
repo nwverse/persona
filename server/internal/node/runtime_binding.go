@@ -64,8 +64,8 @@ func (n *Node) useRuntimeHost(rh *RuntimeHost) {
 func (n *Node) runtimePeer() *rpc.Peer                 { return n.peer }
 func (n *Node) runtimePaths() (string, string, string) { return n.home, n.bin, n.dir }
 func (n *Node) gateReleaser() func([]string) {
-	if gp := n.existingGates(); gp != nil {
-		return gp.releaseSessions
+	if gp := n.gateOwner().Existing(); gp != nil {
+		return gp.ReleaseSessions
 	}
 	return nil
 }
@@ -230,7 +230,7 @@ func (n *Node) callRuntimeTool(ctx context.Context, reg *runtimeRegistry, h *run
 		}
 		if h.remoteAgent() {
 			reg.markRemote(p.SessionID)
-			n.gates().markRemote(p.SessionID)
+			n.gates().MarkRemote(p.SessionID)
 		}
 		return n.assistantGateTool(ctx, g, p.SessionID, p.Args), nil
 	}
@@ -314,7 +314,7 @@ func (n *Node) publishRuntimeList(h *runtimeConn, params json.RawMessage, list [
 	n.state.noteVisitorProcesses(n.runtimes.runsIn)
 	n.observeAgySessions(h, list)
 	n.agyResumeObserve(h, list)
-	n.noteAgyProfileTurns(h, list)
+	n.quotaWindows().NoteProfileTurns(h, list)
 	for _, id := range moved {
 		n.transcriptMoved(h, id)
 	}
@@ -543,7 +543,7 @@ func (n *Node) attestSessionGuest(reg *runtimeRegistry, h *runtimeConn, params j
 			_, stored := n.state.get(sid)
 			if revoked || !stored || !reg.originEpochMatches(sid, rec.Epoch()) {
 				if stored && !revoked && proofKind != guestVisitor {
-					n.state.revokeGuest(sid, proofKind)
+					n.state.RevokeGuest(sid, proofKind, "")
 				}
 				if proofKind != guestVisitor {
 					n.state.discardGuestRoom(sid)
@@ -555,7 +555,7 @@ func (n *Node) attestSessionGuest(reg *runtimeRegistry, h *runtimeConn, params j
 	}
 	if !reg.recordGuestAttested(rec, sid) {
 		if requireFresh && n.state != nil && rec.Kind() != guestVisitor {
-			n.state.revokeGuest(sid, rec.Kind())
+			n.state.RevokeGuest(sid, rec.Kind(), "")
 		}
 		reg.clearAttestedWorkerPID(h, sid, workerPID)
 		return nil, &rpc.Error{Code: "invalid_guest_token", Message: "guest attestation token was aborted"}

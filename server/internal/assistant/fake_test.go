@@ -255,6 +255,20 @@ type fakeHub struct {
 
 type modelCall struct{ System, User string }
 
+// todoTokenTestHub routes a device call through the in-memory bus when it is local to the test fleet. It is
+// shared by shard-tagged token reconnect tests and untagged drain tests, so it lives in the untagged fixture file.
+type todoTokenTestHub struct {
+	Hub Hub
+	bus BusHub
+}
+
+func (h *todoTokenTestHub) deviceCall(ctx context.Context, call DeviceCall) (json.RawMessage, error) {
+	if out, local, err := h.bus.localDeviceCall(ctx, call); local {
+		return out, err
+	}
+	return h.Hub.DeviceCall(ctx, call)
+}
+
 func newFakeHub() *fakeHub {
 	// "Notify tasks from the main chat only in the main chat" is on by default (tasks from the main conversation are quiet, #1731).
 	f := &fakeHub{sessions: map[string][]proto.Session{}, sessionsFail: map[string]int{}, known: map[string]bool{},
@@ -1449,7 +1463,7 @@ func newKBServiceOnWithLog(t *testing.T, f *fakeHub, st Store, logf func(string,
 		f.hello.KB = &KBSettings{}
 	}
 	f.mu.Unlock()
-	s := withSettings(t, f, New(Options{Hub: f, Store: func() Store { return st }, Logf: logf, KB: &knowledge.Options{Dir: t.TempDir()}}))
+	s := withSettings(t, f, installTokenSyncWaiter(t, New(Options{Hub: f, Store: func() Store { return st }, Logf: logf, KB: &knowledge.Options{Dir: t.TempDir()}})))
 	t.Cleanup(s.knowledge.End)
 	return s
 }
@@ -1473,7 +1487,7 @@ func newStorelessService(t *testing.T, f *fakeHub) *Service {
 // storelessService is newStorelessService for a benchmark too.
 func storelessService(t testing.TB, f *fakeHub) *Service {
 	t.Helper()
-	return withSettings(t, f, New(Options{Hub: f, Logf: testLogf(t)}))
+	return withSettings(t, f, installTokenSyncWaiter(t, New(Options{Hub: f, Logf: testLogf(t)})))
 }
 
 // newServiceOn is an assistant on f with st as its database.
@@ -1499,7 +1513,7 @@ func newServiceOnOpts(t testing.TB, f *fakeHub, st Store, opts Options) *Service
 	if opts.Logf == nil {
 		opts.Logf = testLogf(t)
 	}
-	return withSettings(t, f, New(opts))
+	return withSettings(t, f, installTokenSyncWaiter(t, New(opts)))
 }
 
 // withSettings saves f.settings as s's own (none: s keeps what it has), and gives the hub's hello the fake model.
@@ -2291,4 +2305,20 @@ func announcedSince(s *Service, ix proto.Interaction) bool {
 // setChannelTestClock has s's channels, as the store keeps them, go by now.
 func (s *Service) setChannelTestClock(now func() time.Time) {
 	s.channelBook.Store(channelbook.New(channelHost{s}, now))
+}
+
+// restartedOnTimed is restartedOn with times as the supervision timings, set before main is listed: a restored
+// digest can go out from there on.
+func restartedOnTimed(t *testing.T, st Store, times superviseTimings) (*Service, *fakeHub) {
+	t.Helper()
+	s, f := newTaskServiceOn(t, st)
+	superviseTimed(t, s, times)
+	f.mu.Lock()
+	f.hello.Assistant.MachineID = "server"
+	f.known["conv1"] = true
+	f.mu.Unlock()
+	// Settings changes can deliver a restored digest at once, so list main before they can look it up (#13418).
+	f.setSessions("server", proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle})
+	setSettings(t, s, func(v *Settings) { v.Main = "conv1" })
+	return s, f
 }

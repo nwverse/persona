@@ -131,7 +131,7 @@ func (n *Node) handleHookWithResult(ctx context.Context, req sockRequest, owns f
 					if len(events) > 0 {
 						gp := n.gates()
 						for _, sent := range events {
-							go gp.reportSent(n, sent, nil, false, nil)
+							go gp.ReportSent(gateHost{n}, sent)
 						}
 					}
 					if noRef {
@@ -162,7 +162,7 @@ func (n *Node) handleHookWithResult(ctx context.Context, req sockRequest, owns f
 	// An Orca pane is bound only on a machine that enables Orca: elsewhere nothing could drive it, and the hook
 	// reported no pane for it before Orca was a host (a herdr machine behaves as it did).
 	if paneKindOK(n, req.Pane) {
-		n.bindPane(req.Pane, sid)
+		n.bindPaneSeen(req.Pane, sid, time.Now)
 		if in.HookEventName == "SessionStart" {
 			n.noteSessionStart(req.Pane, sid) // rule 2 of a session's owner (ownership.go)
 		}
@@ -434,7 +434,7 @@ func (n *Node) dispatchReadonlyClassifier(ctx context.Context, sid string, fallb
 			return true, valid && larkgate.ProveGateReadOnlyArgs(cfg, i, args, cwd, literal)
 		}
 		if cmd == "lark-cli" {
-			return true, valid && larkgate.ProveLarkCLIReadOnlyArgs(cfg, args, n.larkCLIRiskIn(ctx, cfg, true), n.isRemoteRuntimeSession(sid), false) == ""
+			return true, valid && larkgate.ProveLarkCLIReadOnlyArgs(cfg, args, n.larkCLI().RiskIn(ctx, cfg, true), n.isRemoteRuntimeSession(sid), false) == ""
 		}
 		if !valid {
 			return false, false
