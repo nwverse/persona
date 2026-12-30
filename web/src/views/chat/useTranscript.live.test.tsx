@@ -192,6 +192,47 @@ describe("an agent's live text", () => {
     await delta("I'll update the names.\n");
     expect(tr.streaming).toBe("I'll update the names.\n");
   });
+
+  it("clears an ended commentary preview when a batched push includes multiple follow-up tool calls", async () => {
+    const commentary = "Checking the logs before running the commands.";
+    await delta(commentary);
+    await delta("");
+    expect(tr.streaming).toBe(commentary);
+    expect(tr.streamEnded).toBe(true);
+
+    items([{ ...said(6, commentary), narration: true }, ...call(7), ...call(9)], 5);
+    expect(tr.streaming).toBe("");
+    expect(tr.streamEnded).toBe(false);
+    expect(tr.items.find((i) => i.seq === 6)?.text).toBe(commentary);
+  });
+
+  it("clears commentary on end delta when the batched commentary and multiple tools already landed", async () => {
+    const commentary = "Checking the logs before running the commands.";
+    await delta(commentary);
+    items([{ ...said(6, commentary), narration: true }, ...call(7), ...call(9)], 5);
+    await delta("");
+    expect(tr.streaming).toBe("");
+    expect(tr.streamEnded).toBe(false);
+  });
+
+  it("preserves a genuinely new duplicate live message emitted after multiple tool calls", async () => {
+    const repeated = "Checking the next batch.";
+    await delta(repeated);
+    await delta("");
+    items([{ ...said(6, repeated), narration: true }, ...call(7), ...call(9)], 5);
+    expect(tr.streaming).toBe("");
+
+    // A brand-new message later in the same turn with identical text must still stream and stay visible until its own item lands.
+    await delta(repeated);
+    expect(tr.streaming).toBe(repeated);
+    await delta("");
+    expect(tr.streaming).toBe(repeated);
+    expect(tr.streamEnded).toBe(true);
+
+    items([said(11, repeated)], 10);
+    expect(tr.streaming).toBe("");
+    expect(tr.streamEnded).toBe(false);
+  });
 });
 
 describe("the assistant's live text", () => {

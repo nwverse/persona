@@ -97,6 +97,9 @@ func (p *Process) CodexMessageStarted() (had bool) {
 func (p *Process) CodexMessageEnded(text string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if text != "" && p.partial.Len() == 0 {
+		p.partial.WriteString(text)
+	}
 	p.deltaSent = cmp.Or(text, p.deltaSent)
 }
 

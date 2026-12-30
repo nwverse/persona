@@ -1695,6 +1695,12 @@ func (c *codexRemote) message(m agentexec.CodexMessage) {
 			t.buffer = nil
 			emit = true
 			refresh = true
+		} else if codexItemClearsLiveText(ev.Item.Type) && (t.partial != "" || t.buffer != nil) {
+			// A subsequent turn item (tool call, reasoning, compaction, etc.) means any prior message
+			// is no longer live; clear the remembered delta so multi-tool runs cannot replay or pin it.
+			t.partial = ""
+			t.buffer = nil
+			emit = true
 		}
 	case "item/agentMessage/delta", "item/plan/delta":
 		if t.buffer == nil {
@@ -1728,6 +1734,9 @@ func (c *codexRemote) message(m agentexec.CodexMessage) {
 			t.partial = ev.Item.Text
 			t.buffer = nil
 			delta = t.partial
+			emit = true
+		} else if codexItemClearsLiveText(ev.Item.Type) && t.buffer == nil && t.partial != "" {
+			t.partial = ""
 			emit = true
 		}
 	}
@@ -1763,4 +1772,10 @@ func (c *codexRemote) message(m agentexec.CodexMessage) {
 		"thread/status/changed", "thread/archived", "thread/unarchived", "thread/closed", "thread/name/updated", "thread/queue/changed", "item/plan/delta", "turn/plan/updated":
 		c.n.notifyCodex()
 	}
+}
+
+// codexItemClearsLiveText reports whether a non-message Codex turn item boundary
+// supersedes any previously completed live reply text for the current turn.
+func codexItemClearsLiveText(itemType string) bool {
+	return itemType != "" && itemType != "agentMessage" && itemType != "plan" && itemType != "subAgentActivity"
 }

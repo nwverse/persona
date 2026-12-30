@@ -1262,11 +1262,14 @@ export function useTranscript(mid: string, sid: string, opts: {
     const noteLiveEnd = (how: "end delta" | "reply item" | "fallback") => {
       if (assistant) console.debug(`[live] ${mid}/${sid}: live text ended by ${how}`);
     };
+    const savedEndedPreview = (rows: readonly Item[]) =>
+      rows.some((i) => i.seq > liveThrough && isAssistantAnswer(i) && !i.codex_heartbeat_quiet && !unlandedLive(liveRaw.current, [i]));
     const settleLive = (how: "end delta" | "fallback") => {
       // A replay can arrive after its reply. Compare against the rendered transcript so retiring it
       // cannot get ahead of a saved item that is still queued for a React transition.
       const reply = assistant && !livePendingInput ? savedReply(itemsRef.current) : undefined;
-      const alreadySaved = Boolean(reply && !unlandedLive(liveRaw.current, [reply]));
+      const alreadySaved = Boolean(reply && !unlandedLive(liveRaw.current, [reply])) ||
+        (!assistant && savedEndedPreview(itemsRef.current));
       if (alreadySaved) endLive();
       else {
         liveEnded = true;
@@ -1307,7 +1310,9 @@ export function useTranscript(mid: string, sid: string, opts: {
       const matchesInput = liveInput === undefined
         ? (!liveEnded || pendingEcho || tail.some(isTurnWork))
         : (inputMessage === liveInput || (liveInputClientMsgId !== undefined && lastInput.client_msg_id === liveInputClientMsgId));
-      const answered = assistant ? savedReply(tail, livePriorAnswer) : !unlandedLive(liveRaw.current, nextItems);
+      const answered = assistant
+        ? Boolean(savedReply(tail, livePriorAnswer) || (liveEnded && savedEndedPreview(tail)))
+        : (!unlandedLive(liveRaw.current, nextItems) || (liveEnded && savedEndedPreview(tail)));
       if (!matchesInput || answered) {
         if (!matchesInput) retireLive(nextItems);
         return endLive();
@@ -1363,6 +1368,10 @@ export function useTranscript(mid: string, sid: string, opts: {
           return true;
         }
         return updated;
+      }
+      if (liveEnded && savedEndedPreview(batch)) {
+        forgetLive();
+        return true;
       }
       const want = unlandedLive(liveRaw.current, latest);
       if (!want) {

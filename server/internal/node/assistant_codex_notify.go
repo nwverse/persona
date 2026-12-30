@@ -73,10 +73,11 @@ func (n *Node) codexNotified(c *nodeassistant.CodexConn, method string, params j
 		if ev.ItemType() == "fileChange" {
 			c.ChangesFiles(ev.ItemID(), ev.ItemChangePaths())
 		}
-		if ev.ItemType() != "agentMessage" {
+		if ev.ItemType() == "" || ev.ItemType() == "subAgentActivity" {
 			return
 		}
-		// A new message: the last one is in the rollout by now; clear the live copy so it is not shown twice.
+		// A new message or subsequent turn item (tool call, reasoning, compaction, etc.): the last
+		// message is in the rollout by now; clear its live copy so it is not replayed or shown twice.
 		if p.CodexMessageStarted() {
 			n.emitLive(p, "")
 		}
