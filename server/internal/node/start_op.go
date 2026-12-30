@@ -392,7 +392,7 @@ func (n *Node) startOwnerRefusal(ctx context.Context, method, id string, route p
 			return err
 		}
 	}
-	desktop, dctx := isAgyDesktopSessionID(id), withRuntimeDispatchCtx(ctx, gen, hasRoute)
+	desktop, dctx := isAgyDesktopSessionID(id), runtimeextras.WithRuntimeDispatchCtx(ctx, gen, hasRoute)
 	if desktop {
 		dctx = runtimeextras.WithRuntimeDesktopDispatchCtx(ctx, gen, hasRoute, memRev)
 	}
@@ -648,8 +648,8 @@ func (n *Node) startSession(ctx context.Context, method string, p sessionStartPa
 		}
 	}
 	if p.ResumeSessionID != "" {
-		// The owner's resume too: an uncertain start of either holds off the assistant's next one (resumeSettle).
-		id, done := p.ResumeSessionID, n.uncertainResumes.begin(p.ResumeSessionID, time.Now())
+		// The owner's resume too: an uncertain start of either holds off the assistant's next one (sessionexec.ResumeSettle).
+		id, done := p.ResumeSessionID, n.uncertainResumes.BeginResume(p.ResumeSessionID, time.Now())
 		automatic := p.ResumeAutomatic
 		defer func() {
 			done(resultErr)
@@ -941,7 +941,7 @@ func (n *Node) reviewOwner() *Node {
 	if n.peer != nil && n.peer.Err() == nil {
 		return n
 	}
-	if next, ok := n.switches().serving().(*Node); ok && next.peer != nil && next.peer.Err() == nil {
+	if next := n.switches().serving(); next != nil && next.peer != nil && next.peer.Err() == nil {
 		return next
 	}
 	return nil

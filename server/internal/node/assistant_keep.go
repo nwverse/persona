@@ -5,7 +5,6 @@ import (
 	"time"
 
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
-	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // A resident node keeps headless conversations across a hub restart/reconnect (docs/operations/hub-restart.md "Chats
@@ -179,12 +178,4 @@ func (n *Node) handOverAssistants() {
 	for _, p := range stop {
 		p.Stop()
 	}
-}
-
-func (n *Node) replayAssistantRestarts() {
-	nodeassistant.ReplayRestarts(n.dir, func(id string, match func(time.Time, *proto.StopCause, *int64) bool) {
-		n.state.update(id, func(st *sessionState) bool {
-			return match(st.StartedAt, &st.StopCause, &st.StopCauseAt)
-		})
-	}, n.logf)
 }

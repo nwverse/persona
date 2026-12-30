@@ -89,8 +89,8 @@ func (e assistantStopEffects) TurnStopped(p *nodeassistant.Process, failed bool)
 
 func (e assistantStopEffects) TasksForgotten(id string) { e.n.clearTasks(id) }
 
-// interruptAssistantTarget runs the owner's interrupt for an internal caller (urgent delivery, stop-loss). The refs are the
-// generations a sweep grouped for one conversation; a zero ref stops the current process as usual.
+// interruptAssistantTarget runs the owner's interrupt for an internal caller (urgent delivery, stop-loss). With no refs
+// it interrupts the current process; stop-loss passes the generations its sweep grouped.
 func (n *Node) interruptAssistantTarget(id string, refs ...nodeassistant.Ref) error {
 	target, binding, err := n.resolveAssistant(context.Background(), id, n.assistantInput(time.Time{}))
 	if err != nil {
@@ -210,13 +210,7 @@ func (restartRecords) Interrupted(p *nodeassistant.Process, id string) {
 	if err := nodeassistant.QueueRestart(n.dir, id, st.StartedAt, st.StopCauseAt, at); err != nil {
 		n.logf("queue restart: %v", err)
 	}
-	n.state.update(id, func(now *sessionState) bool {
-		if now.StopCause != proto.StopUnknown || now.StopCauseAt != st.StopCauseAt || !now.StartedAt.Equal(st.StartedAt) {
-			return false
-		}
-		now.StopCause, now.StopCauseAt = proto.StopRestart, at
-		return true
-	})
+	n.state.stopForRestart(id, st.StartedAt, st.StopCauseAt, at)
 }
 
 // compactIdle sends /compact to an idle process before releasing it and reports it as session maintenance.
