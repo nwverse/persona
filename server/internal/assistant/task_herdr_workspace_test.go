@@ -306,6 +306,32 @@ func TestStoppedTaskReworkChecksContextAndWritesResumeNote(t *testing.T) {
 	}
 }
 
+// A stopped agent with a full context is resumed, compacted and only then told: the rework waits as long as any other
+// resume does.
+func TestStoppedTaskReworkWaitsForCompaction(t *testing.T) {
+	s, f, leader := stoppedTaskLeader(t)
+	c := stoppedBoxAgent(resumedTaskLeaderSession)
+	c.ContextTokens, c.ContextWindow, c.Agent = 90, 100, "claude"
+	f.setSessions("box", c)
+	var left time.Duration
+	f.mu.Lock()
+	f.beforeNodeCalls = map[string]func(context.Context, DeviceCall) error{DeviceSessionStart: func(ctx context.Context, _ DeviceCall) error {
+		if end, ok := ctx.Deadline(); ok {
+			left = time.Until(end)
+		}
+		return nil
+	}}
+	f.mu.Unlock()
+	if _, err := runJSON(t, s, "conv1", "task_review", map[string]any{
+		"todo_id": leader.ID, "verdict": "rework", "note": "finish the missing checks",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if want := resumeSendWait + compactSendWait; left < want-time.Minute || left > want {
+		t.Fatalf("the resume may take %s, want about %s", left, want)
+	}
+}
+
 func TestTaskLeaderHerdrBothUsesTaskWorkspace(t *testing.T) {
 	s, f := taskHerdrHub(t, nil)
 	for i := range f.devices {

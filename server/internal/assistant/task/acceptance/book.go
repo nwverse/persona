@@ -426,9 +426,9 @@ func (b *Book) CancelRework(task string) {
 }
 
 // StartRework installs the cancellation handle while the caller still has the
-// review turn. A stale return must not remove the next round's handle.
-func (b *Book) StartRework(ctx context.Context, task string) (context.Context, func()) {
-	ctx, cancel := b.gate.Detach(ctx, 5*time.Minute)
+// review turn, and bounds the delivery to wait. A stale return must not remove the next round's handle.
+func (b *Book) StartRework(ctx context.Context, task string, wait time.Duration) (context.Context, func()) {
+	ctx, cancel := b.gate.Detach(ctx, wait)
 	w := &reworkWait{cancel}
 	if old, ok := b.rework.Swap(task, w); ok {
 		old.(*reworkWait).cancel()
