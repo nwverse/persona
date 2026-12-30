@@ -29,6 +29,7 @@ export function mountFirstScreenStallBanner(
   text.textContent = t("pageboundary.error_title");
   const button = document.createElement("button");
   button.type = "button";
+  button.dataset.uiPlacement = "core/devices.connection-details";
   button.className = "shrink-0 rounded-control border border-line bg-surface px-3 py-1 text-xs font-medium text-ink";
   button.textContent = t("pageboundary.reload");
   button.addEventListener("click", onRetry);
