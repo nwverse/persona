@@ -43,7 +43,8 @@ vi.mock("./machines/devices-actions-placements", () => ({
 
 import { ConnectionPill } from "./ConnectionPill";
 import { NO_LINK } from "../lib/connection";
-import { clearFirstScreenStall, useFirstScreenWatchdog } from "./FirstScreenStall";
+import { clearFirstScreenStall } from "../lib/first-screen-watchdog";
+import { useFirstScreenWatchdog } from "./FirstScreenStall";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 

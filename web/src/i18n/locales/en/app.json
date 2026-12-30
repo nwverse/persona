@@ -29,7 +29,6 @@
   "offline_detail": "Can't reach the Persona server. Check your network and make sure the computer running the Persona server is on.",
   "connecting": "Connecting…",
   "retry": "Retry",
-  "first_screen_stall": "The main screen is taking longer than expected. Check your connection, or reload to try again.",
   "first_screen_stall_action": "Still loading · Retry",
   "tab_gone": "This tab no longer exists",
   "joining": "Connecting to Persona…",

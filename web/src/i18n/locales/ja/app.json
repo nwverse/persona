@@ -29,7 +29,6 @@
   "offline_detail": "Persona サーバーに接続できません。ネットワークと、Persona サーバーを動かしているコンピューターの起動状態を確認してください。",
   "connecting": "接続中…",
   "retry": "再試行",
-  "first_screen_stall": "メイン画面の読み込みに時間がかかっています。接続を確認するか、再読み込みしてもう一度お試しください。",
   "first_screen_stall_action": "読み込み中 · 再試行",
   "tab_gone": "このタブはもうありません",
   "joining": "Personaに接続中…",
