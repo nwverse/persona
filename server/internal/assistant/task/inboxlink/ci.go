@@ -43,6 +43,19 @@ func (c CI) ToldElsewhere(own bool, looked, now time.Time, reaches bool) bool {
 	return looked.Before(c.at) && now.Sub(c.at) < lookWait || own && (reaches || c.told)
 }
 
+// ToldCI reports whether the Inbox told the supervisor of todo of the item the PR status claim filed with cursor row.
+func (l *Linker) ToldCI(todo, row string) (told bool) {
+	l.book.Step(func(b *ledger.Step) {
+		for _, it := range b.Rows() {
+			if it.Kind == "ci_failed" && it.Agent != nil && it.Agent.TodoID == todo {
+				_, last := it.Agent.Signaled()
+				told = told || last == "pr-ci:"+row
+			}
+		}
+	})
+	return told
+}
+
 // CIOf reads the item as a CI failure on one pull request.
 func (l *Linker) CIOf(it *record.InboxItem) (c CI) {
 	l.book.Step(func(*ledger.Step) {

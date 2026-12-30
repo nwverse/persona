@@ -13,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/coalesce"
 	"github.com/nwverse/persona/server/internal/assistant/inboxcontext"
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
+	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -262,7 +263,7 @@ func (s *Service) prEventSignalStillHolds(ctx context.Context, t Todo, g supervi
 		return g.PREventID != "" && g.Key == ev.supervisorKey() && s.prFeedbackBinding(t, g.PRURL) != nil &&
 			!needsUserWakeEligible(t)
 	}
-	if t.PRURL != g.PRURL && !slices.Contains(t.PRs, g.PRURL) {
+	if taskapp.PRAmong(append([]string{t.PRURL}, t.PRs...), g.PRURL) == "" {
 		return false
 	}
 	if p := todoParking(t); p != nil && externalParkPRURL(p) == triageNormalizePRURL(g.PRURL) && p.ExternalPR != nil {
@@ -275,7 +276,7 @@ func (s *Service) prEventSignalStillHolds(ctx context.Context, t Todo, g supervi
 	if p == nil {
 		return false
 	}
-	if !strings.HasPrefix(g.Key, p.URL+"@"+p.HeadOID+":") {
+	if !strings.HasPrefix(g.Key, g.PRURL+"@"+p.HeadOID+":") {
 		return false
 	}
 	if g.Report == prEventKindMerged || g.Report == prEventKindClosed {
@@ -290,7 +291,7 @@ func (s *Service) prEventSignalStillHolds(ctx context.Context, t Todo, g supervi
 		return g.PREventID != "" && g.Key == ev.supervisorKey() && s.prFeedbackBinding(t, g.PRURL) != nil &&
 			!needsUserWakeEligible(t)
 	case prEventKindCIFailure:
-		if stands, known := s.ciStands(ctx, p.URL, p.HeadOID, strings.TrimPrefix(g.Key, p.URL+"@"+p.HeadOID+":"+g.Report+":")); known {
+		if stands, known := s.ciStands(ctx, p.URL, p.HeadOID, strings.TrimPrefix(g.Key, g.PRURL+"@"+p.HeadOID+":"+g.Report+":")); known {
 			return stands && p.Checks != "success"
 		}
 		_, at := todoruntime.CutActivityTime(g.Key)

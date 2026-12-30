@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
 	"slices"
 	"strings"
 	"testing"
@@ -25,8 +26,9 @@ func (s *settingRows) SettingsPrefix(_ context.Context, prefix string) (map[stri
 }
 
 // The checks of one commit fail, run again and pass in any order, several tasks look at them, and any step can fail and
-// be done again later. Nothing is announced whose checks all were since the last pass, and once a task that can hear it
-// looks undisturbed, everything that fails has been.
+// be done again later. A task may start to wait on its owner, whose supervisor is told instead, and the outbox may drop a
+// message unsent. Nothing is announced whose checks all were since the last pass, and once a task that can hear it looks
+// undisturbed, everything that fails has been.
 func TestRapidChecksAreAnnouncedOncePerPass(t *testing.T) {
 	rapid.Check(t, func(t *rapid.T) {
 		ctx, start := t.Context(), time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
@@ -34,9 +36,11 @@ func TestRapidChecksAreAnnouncedOncePerPass(t *testing.T) {
 		names := []string{"a", "b", "c"}
 		checks := map[string]string{"a": "runs", "b": "runs", "c": "runs"}
 		var passed time.Time
-		filed, sent := map[string]time.Time{}, map[string]time.Time{} // check: its last item, its last message
-		seen := map[string]bool{}                                     // messages, by task and notice
-		busy := map[string]bool{}                                     // tasks with a message to finish: the others leave it alone for a while
+		filed, sent := map[string]time.Time{}, map[string]time.Time{}  // check: its last item, its last message
+		seen := map[string]bool{}                                      // messages, by task and notice
+		heard := map[string]map[string]time.Time{"one": {}, "two": {}} // task: what its Agent was told
+		own := map[string]map[string]time.Time{"one": {}, "two": {}}   // task: what its supervisor was told while it asked
+		busy := map[string]bool{}                                      // tasks with a message to finish: the others leave it alone for a while
 		fresh := func(what string, last map[string]time.Time, n runtime.Notice) {
 			var failing []string
 			if err := json.Unmarshal(n.Detail(), &failing); err != nil {
@@ -61,7 +65,7 @@ func TestRapidChecksAreAnnouncedOncePerPass(t *testing.T) {
 			if able {
 				owner = task
 			}
-			return runtime.NewOutbox(store).RouteActivity(ctx, runtime.NewFailure("commit", at, failing).Row("", detail), owner, true, nil, nil,
+			return runtime.NewOutbox(store).RouteActivity(ctx, runtime.NewFailure("commit", at, failing).Row("", detail).By(task), owner, true, nil, nil,
 				func(n runtime.Notice) (bool, error) {
 					if err := step(); err != nil {
 						return false, err
@@ -70,18 +74,87 @@ func TestRapidChecksAreAnnouncedOncePerPass(t *testing.T) {
 					return false, nil
 				},
 				func(n runtime.Notice) error {
+					if !able {
+						if !seen[task+n.At().String()] {
+							return runtime.ErrNotSent
+						}
+						return nil
+					}
 					if id := task + n.At().String(); !seen[id] { // the outbox drops a message it has
 						fresh("a message", sent, n)
 						seen[id] = true
+						var failing []string
+						_ = json.Unmarshal(n.Detail(), &failing)
+						for _, c := range failing {
+							heard[task][c] = n.At()
+						}
 					}
 					return step() // it went out, and the answer was lost
 				})
+		}
+		knows := func(task, c string) bool {
+			return own[task][c].After(passed) || heard[task][c].After(passed)
+		}
+		ask := func(task string, at time.Time, failing []string, lost bool) error {
+			detail, _ := json.Marshal(failing)
+			return runtime.NewOutbox(store).TellActivity(ctx, runtime.NewFailure("told/"+task, at, failing).Row("", detail), "commit", task,
+				func(time.Time) bool { return false }, func(n runtime.Notice) error {
+					var told []string
+					_ = json.Unmarshal(n.Detail(), &told)
+					if id := "ask/" + task + n.At().String(); !seen[id] {
+						if !slices.ContainsFunc(told, func(c string) bool { return !knows(task, c) }) {
+							t.Fatalf("the supervisor of %s hears of %v again", task, told)
+						}
+						for _, c := range told {
+							own[task][c] = n.At()
+						}
+						seen[id] = true
+					}
+					if lost {
+						return errors.New("no answer")
+					}
+					return nil
+				})
+		}
+		// drop takes back the last message to task's Agent or supervisor, whose ledger is key.
+		drop := func(key, task, id string, told map[string]time.Time) {
+			var at time.Time
+			for _, last := range told {
+				if last.After(at) {
+					at = last
+				}
+			}
+			if !seen[id+at.String()] {
+				return
+			}
+			if err := runtime.NewOutbox(store).ForgetActivity(ctx, runtime.NewTelling(key, at, task)); err != nil {
+				t.Fatal(err)
+			}
+			delete(seen, id+at.String())
+			maps.DeleteFunc(told, func(_ string, last time.Time) bool { return last.Equal(at) })
+			sent = map[string]time.Time{}
+			for _, told := range heard {
+				for c, at := range told {
+					if at.After(sent[c]) {
+						sent[c] = at
+					}
+				}
+			}
 		}
 		for i := range rapid.IntRange(1, 40).Draw(t, "moves") {
 			at := start.Add(time.Duration(i+1) * time.Second)
 			if rapid.Bool().Draw(t, "a check changes") {
 				c := rapid.SampledFrom(names).Draw(t, "check")
 				checks[c] = rapid.SampledFrom([]string{"runs", "fails", "passes"}).Draw(t, "to")
+				continue
+			}
+			if len(busy) == 0 && rapid.IntRange(0, 5).Draw(t, "the outbox drops one") == 0 {
+				task := rapid.SampledFrom([]string{"one", "two"}).Draw(t, "of task")
+				if rapid.Bool().Draw(t, "to its supervisor") {
+					drop("told/"+task, "", "ask/"+task, own[task])
+				} else {
+					drop("commit", task, task, heard[task])
+				}
 				continue
 			}
 			var failing []string
@@ -94,8 +167,8 @@ func TestRapidChecksAreAnnouncedOncePerPass(t *testing.T) {
 			}
 			switch {
 			case failing != nil:
-				task := rapid.SampledFrom([]string{"one", "two", "asks its owner"}).Draw(t, "task")
-				able := task != "asks its owner"
+				task := rapid.SampledFrom([]string{"one", "two"}).Draw(t, "task")
+				able := rapid.IntRange(0, 2).Draw(t, "asks its owner") > 0
 				faults := rapid.IntRange(0, 2).Draw(t, "failed step")
 				store.fail = rapid.Bool().Draw(t, "lost write")
 				err := look(task, able, at, failing, faults)
@@ -112,6 +185,14 @@ func TestRapidChecksAreAnnouncedOncePerPass(t *testing.T) {
 				}
 				if len(busy) == 0 && slices.ContainsFunc(failing, func(c string) bool { return !filed[c].After(passed) || able && !sent[c].After(passed) }) {
 					t.Fatalf("%v fail: items %v, messages %v, last pass %v", failing, filed, sent, passed)
+				}
+				if !able {
+					if ask(task, at, failing, rapid.Bool().Draw(t, "the supervisor's answer is lost")) != nil && ask(task, at.Add(time.Millisecond), failing, false) != nil {
+						t.Fatal("the supervisor could not be told")
+					}
+					if slices.ContainsFunc(failing, func(c string) bool { return !knows(task, c) }) {
+						t.Fatalf("the supervisor of %s was not told of %v: %v", task, failing, own[task])
+					}
 				}
 			case !runs:
 				if err := runtime.NewOutbox(store).PassActivity(ctx, "commit", at, true, false); err != nil {
@@ -255,5 +336,31 @@ func TestActivityFilesTheSameItemAgain(t *testing.T) {
 	}
 	if len(items) != 1 {
 		t.Fatalf("%d items, want one", len(items))
+	}
+}
+
+// A message a later one took over may not go out, but the one that took it over may: what is dropped is not dropped
+// again at every look.
+func TestActivityTakenOverIsSentWithTheLaterOne(t *testing.T) {
+	box := runtime.NewOutbox(&settingRows{rows: map[string]json.RawMessage{}})
+	start, sent := time.Now().UTC(), 0
+	look := func(n int, checks ...string) error {
+		return box.RouteActivity(t.Context(), runtime.NewFailure("commit", start.Add(time.Duration(n)*time.Second), checks), "task", true, nil, nil,
+			func(runtime.Notice) (bool, error) { return false, nil },
+			func(n runtime.Notice) error {
+				if stands, _, err := box.ActivityStands(t.Context(), "commit", n.At(), checks); err != nil || !stands {
+					t.Fatalf("the message of this look may not go out: %v", err)
+				}
+				if sent++; sent == 1 {
+					return runtime.ErrNotSent
+				}
+				return nil
+			})
+	}
+	if err := errors.Join(look(0, "a"), look(1, "a", "b"), look(2, "a", "b"), look(3, "b")); err != nil || sent != 2 {
+		t.Fatalf("%d attempts, want the dropped one and one more: %v", sent, err)
+	}
+	if stands, _, err := box.ActivityStands(t.Context(), "commit", start, []string{"a"}); err != nil || stands {
+		t.Fatalf("the message that was taken over may still go out: %v", err)
 	}
 }

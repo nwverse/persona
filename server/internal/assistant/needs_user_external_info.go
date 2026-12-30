@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistant/task/turns"
+	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
 	"github.com/nwverse/persona/server/internal/prompts"
 )
 
@@ -224,27 +225,35 @@ func (s *Service) maybeWakeNeedsUserForPR(ctx context.Context, t Todo, prev *sta
 	return false
 }
 
-// tellNeedsUserCI tells the supervisor of a failure the Inbox claim took while t waits on the owner: once per commit and
-// recovery, as its item in the Inbox does not (superviseInbox). A failure t met before it asked went the usual way.
+// tellNeedsUserCI tells the supervisor of a failure the Inbox claim took while t waits on the owner, as its item in the
+// Inbox does not (superviseInbox), unless t was told of it before it asked. Told is what the outbox holds.
 func (s *Service) tellNeedsUserCI(ctx context.Context, t Todo, p stages.TodoPRStatus, previous *stages.TodoPRStatus, wake func(superviseSignal) error) error {
+	if !needsUserWakeEligible(t) {
+		return nil
+	}
 	box, ok := s.todoOutbox()
 	if !ok {
 		return errors.New("missing CI receipt store")
 	}
-	failure, err := p.CIFailure("inbox.ci_told."+namedClientID(t.ID+"\ninbox.ci_recovered."+namedClientID(taskapp.NormalizePRURL(p.URL)+"\n"+p.HeadOID)), previous, namedClientID)
+	key, passes := "inbox.ci_told."+namedClientID(t.ID+"\ninbox.ci_recovered."+namedClientID(taskapp.NormalizePRURL(p.URL)+"\n"+p.HeadOID)), stages.CILedgerKey(p.URL, p.HeadOID, namedClientID)
+	failure, err := p.CIFailure(key, previous, namedClientID)
 	if err != nil {
 		return err
 	}
-	return box.TellActivity(ctx, failure, stages.CILedgerKey(p.URL, p.HeadOID, namedClientID), func(since time.Time) error {
-		if !needsUserWakeEligible(t) {
-			return nil
+	return box.TellActivity(ctx, failure, passes, t.ID, func(at time.Time) bool {
+		return s.inboxLinks().ToldCI(t.ID, stages.CIRow(namedClientID, passes, at))
+	}, func(n todoruntime.Notice) error {
+		p, err := p.Announced(n)
+		if err != nil {
+			return err
 		}
-		summary, key := p.CINews(taskapp.NormalizePRURL(p.URL), since)
-		g := superviseSignal{Key: key, Detail: clip(summary, 500), ExternalSource: clip(p.URL, 160), PRURL: p.URL}
-		if g, ok := s.needsUserExternalInfoSignal(ctx, t, g, s.needsUserRoundKey(t)); ok {
-			return wake(g)
+		summary, id := p.CINews(taskapp.NormalizePRURL(p.URL), namedClientID(n.Failure()))
+		g, ok := s.needsUserExternalInfoSignal(ctx, t, superviseSignal{Key: id, Detail: clip(summary, 500), ExternalSource: clip(p.URL, 160), PRURL: p.URL,
+			Telling: todoruntime.NewTelling(key, n.At(), "")}, s.needsUserRoundKey(t))
+		if !ok {
+			return todoruntime.ErrNotSent
 		}
-		return nil
+		return box.Sent(ctx, wakeDeliveryKey(g), wake(g))
 	})
 }
 

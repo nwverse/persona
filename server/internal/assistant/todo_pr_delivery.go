@@ -28,7 +28,6 @@ func prEventDeliveryKey(ev prRoutedEvent) todoruntime.Key {
 type prRouteAnswer struct {
 	fallback todoruntime.Key
 	cause    error
-	dropped  bool // the message may no longer go out, and did not
 }
 
 // routePREvent transfers a replayable forge observation to the Outbox before resolving a destination.
@@ -101,7 +100,7 @@ func (s *Service) dispatchPREvent(ctx context.Context, box todoruntime.Outbox, e
 		if err != nil {
 			return prRouteAnswer{}, err
 		} else if !valid {
-			return prRouteAnswer{dropped: true}, box.Discard(ctx, e)
+			return prRouteAnswer{}, stages.DropDelivery(ctx, box, e, namedClientID)
 		}
 		return prRouteAnswer{fallback: e.Key(), cause: errors.New(d.Failure)}, nil
 	}
@@ -130,7 +129,7 @@ func (s *Service) dispatchPREvent(ctx context.Context, box todoruntime.Outbox, e
 		}
 	}
 	if !valid {
-		return prRouteAnswer{dropped: true}, box.Discard(ctx, e)
+		return prRouteAnswer{}, stages.DropDelivery(ctx, box, e, namedClientID)
 	}
 	var dispatchErr error
 	replay := e.Transport().Kind() == todoruntime.Worker()
@@ -300,7 +299,7 @@ func (s *Service) relayUnsupervisedCI(ctx context.Context, t Todo, ev prRoutedEv
 	}
 	machine, conv := s.resolveFallbackSupervisorConversation(ctx, t)
 	if machine == "" || conv == "" {
-		return errors.Join(answer.cause, box.Discard(ctx, e))
+		return errors.Join(answer.cause, stages.DropDelivery(ctx, box, e, namedClientID))
 	}
 	id := namedClientID("pr_event-fallback\n" + answer.fallback.Round())
 	if ok, why, _ := s.relayFallbackNotice(ctx, t, machine, conv, id, ev.PRURL, answer.cause.Error(), formatPREventForAgent(t, ev), func() bool { return true }); !ok {
@@ -409,7 +408,7 @@ func (s *Service) replayPREvent(ctx context.Context, box todoruntime.Outbox, obs
 	}
 	t, ok := s.todoNow(key.TodoID())
 	if !ok {
-		return box.Discard(ctx, e)
+		return stages.DropDelivery(ctx, box, e, namedClientID)
 	}
 	return s.queuePRFallback(ctx, t, d.Event, answer)
 }

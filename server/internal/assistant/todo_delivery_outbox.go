@@ -9,6 +9,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/freshness"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -275,7 +276,7 @@ func (s *Service) replayTodoWake(ctx context.Context, box todoruntime.Outbox, e 
 		return nil
 	}
 	if !valid || !s.supervisionAllowed(ctx, g) {
-		return box.Discard(ctx, e)
+		return stages.DropDelivery(ctx, box, e, namedClientID)
 	}
 	if s.externalRunFollowUpPaused(ctx, g) {
 		return nil // the durable follow-up can resume once delivery is enabled again

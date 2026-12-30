@@ -27,16 +27,15 @@ func (p TodoPRStatus) CIEventID(at time.Time) string {
 // that saw every check of the same commit pass counts as a pass.
 func (p TodoPRStatus) CIFailure(key string, previous *TodoPRStatus, hash func(string) string) (runtime.Failure, error) {
 	detail, err := json.Marshal(p.FailingCheck)
-	f := runtime.NewFailure(key, p.CheckedAt, runtime.ActivityChecks(p.CIEventID(time.Time{}))).Row(ciRow(hash, key, p.CheckedAt), detail)
+	f := runtime.NewFailure(key, p.CheckedAt, runtime.ActivityChecks(p.CIEventID(time.Time{}))).Row(CIRow(hash, key, p.CheckedAt), detail)
 	if previous != nil && previous.HeadOID == p.HeadOID && previous.Checks == "success" {
 		f = f.PassedAt(previous.CheckedAt)
-	} else if previous != nil && previous.HeadOID == p.HeadOID && previous.Checks == "failure" {
-		f = f.SeenAt(previous.CheckedAt)
 	}
 	return f, err
 }
 
-func ciRow(hash func(string) string, key string, at time.Time) string {
+// CIRow is the cursor of the Inbox item a notice of at has in the ledger key.
+func CIRow(hash func(string) string, key string, at time.Time) string {
 	return hash(key + at.UTC().Format(time.RFC3339Nano))
 }
 
@@ -52,11 +51,54 @@ func (p TodoPRStatus) Announced(n runtime.Notice) (TodoPRStatus, error) {
 func (p TodoPRStatus) EarlierCI(ctx context.Context, box runtime.Outbox, url, page string, hash func(string) string) (runtime.Takeover, error) {
 	return box.EarlierActivity(ctx, cmp.Or(url, p.URL), p.HeadOID, p.CIEventID(time.Time{}),
 		func(id string) string { return "inbox.ci_failed." + hash(page+"\n"+p.HeadOID+"\n"+id) },
-		func(key string, first time.Time) string { return ciRow(hash, key, first) })
+		func(key string, first time.Time) string { return CIRow(hash, key, first) })
 }
 
-// CINews is what the supervisor of a task that waits on its owner is told of a failure announced since since.
-func (p TodoPRStatus) CINews(url string, since time.Time) (summary, key string) {
+// CINews is what the supervisor of a task that waits on its owner is told of a failure. id names the failure, so
+// that the outbox drops a second message about it.
+func (p TodoPRStatus) CINews(url, id string) (summary, key string) {
 	return fmt.Sprintf("PR %s at head %s has a CI failure: %s.", p.URL, textfmt.Short(p.HeadOID), cmp.Or(textfmt.OneLine(p.FailingCheck.Name), "checks failed")),
-		"pr:" + cmp.Or(url, p.URL) + ":checks:failure@" + p.HeadOID + ":" + since.UTC().Format(time.RFC3339Nano)
+		"pr:" + cmp.Or(url, p.URL) + ":checks:failure@" + p.HeadOID + ":" + id
+}
+
+// DropDelivery discards e, a wake or a PR event, unsent. The CI failure it was to tell of is untold again, so that the
+// next look tells it.
+func DropDelivery(ctx context.Context, box runtime.Outbox, e runtime.Envelope, hash func(string) string) error {
+	var d struct {
+		Telling runtime.Telling
+		Event   struct{ TodoID, PRURL, HeadSHA, Kind, EventID string }
+	}
+	if err := e.Decode(&d); err != nil {
+		return err
+	}
+	if ev := d.Event; ev.Kind == "ci_failure" {
+		_, at := runtime.CutActivityTime(ev.EventID)
+		d.Telling = runtime.NewTelling(CILedgerKey(ev.PRURL, ev.HeadSHA, hash), at, ev.TodoID)
+	}
+	if !d.Telling.IsZero() {
+		if err := box.ForgetActivity(ctx, d.Telling); err != nil {
+			return err
+		}
+	}
+	return box.Discard(ctx, e)
+}
+
+// FactsOf are the last observed facts of the PR at url among a task's: pr with its status, and the earlier ones. Its
+// own spelling comes first, then any other of the same PR.
+func FactsOf(url, pr string, status *TodoPRStatus, earlier []TodoPRStatus) *TodoPRStatus {
+	of := func(same func(a, b string) bool) *TodoPRStatus {
+		if same(url, pr) {
+			if status != nil && same(status.URL, url) {
+				return status
+			}
+			return nil
+		}
+		for i := range earlier {
+			if same(earlier[i].URL, url) {
+				return &earlier[i]
+			}
+		}
+		return nil
+	}
+	return cmp.Or(of(func(a, b string) bool { return a == b }), of(taskapp.SamePR))
 }

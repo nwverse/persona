@@ -973,7 +973,7 @@ func (s *Service) forwardInboxFailure(ctx context.Context, t Todo, held *TaskRev
 		latest, err := s.readInboxCI(ctx, ciPRURL.FindStringSubmatch(link.CanonicalURL)) // only a pass read there asks
 		return latest.HeadOID == p.HeadOID && latest.State == "open" && latest.Checks == "failure", err
 	}
-	return box.RouteActivity(ctx, failure, owner, forward, confirm, func() (todoruntime.Takeover, error) {
+	return box.RouteActivity(ctx, failure.By(t.ID), owner, forward, confirm, func() (todoruntime.Takeover, error) {
 		return p.EarlierCI(ctx, box, taskapp.NormalizePRURL(p.URL), link.CanonicalURL, namedClientID)
 	}, file, func(n todoruntime.Notice) error {
 		if err := s.settleInboxFailure(ctx, p, ""); err != nil {
@@ -985,24 +985,25 @@ func (s *Service) forwardInboxFailure(ctx context.Context, t Todo, held *TaskRev
 		}
 		ev := prFailureEvent(p, t.ID, parked, held)
 		ev.Inbox, ev.ActivityKey = forward, key
-		answer, err := s.routePREvent(ctx, t, ev, nil)
-		if err == nil && answer.dropped {
-			return todoruntime.ErrNotSent
-		} else if err != nil || answer.cause == nil {
-			return err
+		if !eligible { // begun before it waited or asked: told if the outbox has it
+			return box.Sent(ctx, prEventDeliveryKey(ev), nil)
 		}
-		return s.queuePRFallback(ctx, t, ev, answer)
+		answer, err := s.routePREvent(ctx, t, ev, nil)
+		if err == nil && answer.cause != nil {
+			err = s.queuePRFallback(ctx, t, ev, answer)
+		}
+		return box.Sent(ctx, prEventDeliveryKey(ev), err)
 	})
 }
 
 // ciGoesToAgent: the PR status hands t's CI failures on url to its Agent, once the task neither waits nor asks.
 func (s *Service) ciGoesToAgent(ctx context.Context, t Todo, url string, forward, parked bool) bool {
 	supervised := t.Supervision != nil || forward && (t.Origin != "" || slices.ContainsFunc(t.Agents, func(a TodoAgent) bool { return a.ReleasedAt == nil && a.DismissedAt == nil }))
-	return supervised && (forward || parked || s.prEventsRouteToAgentOn(ctx) && url == t.PRURL)
+	return supervised && (forward || parked || s.prEventsRouteToAgentOn(ctx) && taskapp.SamePR(url, t.PRURL))
 }
 
 func (s *Service) settleInboxFailure(ctx context.Context, p stages.TodoPRStatus, current string) error {
-	return s.inbox.SettleActivity(ctx, "ci_failed", p.URL, "pr-ci:", current, p.CheckedAt)
+	return s.inbox.SettleActivity(ctx, "ci_failed", taskapp.NormalizePRURL(p.URL), "pr-ci:", current, p.CheckedAt)
 }
 
 // leaveInboxFailure ends what an observation shows is over: every item once the checks passed or the PR closed, those of
@@ -1013,7 +1014,7 @@ func (s *Service) leaveInboxFailure(ctx context.Context, t Todo, p stages.TodoPR
 	}
 	if box, ok := s.todoOutbox(); ok && p.State == "open" {
 		others, err := s.todos.read(ctx, nil, func(o *Todo) bool {
-			return o.ID != t.ID && taskOpen(*o) && slices.Contains(append([]string{o.PRURL}, o.PRs...), p.URL)
+			return o.ID != t.ID && taskOpen(*o) && taskapp.PRAmong(append([]string{o.PRURL}, o.PRs...), p.URL) != ""
 		})
 		if err != nil {
 			return err
@@ -1051,7 +1052,7 @@ func (s *Service) observeInboxCI(ctx context.Context, snap record.InboxItem, m t
 	if p.Checks == "failure" && (!p.Own || p.HeadOID == "") {
 		return false
 	}
-	p.URL, p.CheckedAt = m.canonicalURL, at
+	p.URL, p.CheckedAt = taskapp.PRAmong(append([]string{m.todo.PRURL}, m.todo.PRs...), m.canonicalURL), at // as the task spells it
 	if err := s.applyPRStatus(ctx, m.todo, p); err != nil {
 		s.logf("inbox: observe CI for %s: %v", p.URL, err)
 	} else if p.Checks == "success" || p.State == "closed" || p.State == "merged" || p.Checks == "failure" && p.Own {

@@ -13,8 +13,9 @@ import (
 
 // Takeover is what earlier versions announced of a commit.
 type Takeover struct {
-	told, rowed []string
-	row         string // the cursor of an item that may be filed already
+	told  map[string]string // check: the task that was told
+	rowed []string
+	row   string // the cursor of an item that may be filed already
 }
 
 func (t Takeover) apply(l *activityLedger, f *Failure) {
@@ -23,25 +24,14 @@ func (t Takeover) apply(l *activityLedger, f *Failure) {
 		if !l.Taken.After(f.passed) {
 			return // it passed since
 		}
-		l.mark(&l.Told, t.told, l.Taken)
+		for c, to := range t.told {
+			l.tell([]string{c}, l.Taken, to)
+		}
 		l.mark(&l.Rowed, t.rowed, l.Taken)
 	}
 	if t.row != "" {
 		f.row = t.row
 	}
-}
-
-// upgrade reads a supervisor's record that named no checks: it covers what fails now.
-func (l *activityLedger) upgrade(f Failure) {
-	if l.Since.IsZero() {
-		return
-	}
-	if l.Done {
-		l.mark(&l.Told, f.checks, l.Since)
-	} else if l.Open == nil {
-		l.Open = &openNotice{At: l.Since, Checks: f.checks}
-	}
-	l.Since, l.Done = time.Time{}, false
 }
 
 // EarlierActivity reads those records for the commit head of url, now failing as id (an event identity without its
@@ -55,6 +45,7 @@ func (o Outbox) EarlierActivity(ctx context.Context, url, head, id string, recei
 		_, err = o.settings.Setting(ctx, receipt(id), &r)
 		return r, err
 	}
+	t.told = map[string]string{}
 	rows, err := o.settings.SettingsPrefix(ctx, prefix)
 	if err != nil {
 		return t, err
@@ -71,7 +62,9 @@ func (o Outbox) EarlierActivity(ctx context.Context, url, head, id string, recei
 				continue
 			}
 			sent, _ := CutActivityTime(round[4])
-			t.told = append(t.told, ActivityChecks(sent)...)
+			for _, c := range ActivityChecks(sent) {
+				t.told[c] = round[0]
+			}
 			if r, err := read(sent); err != nil {
 				return t, err
 			} else if r.Filed {
@@ -86,7 +79,9 @@ func (o Outbox) EarlierActivity(ctx context.Context, url, head, id string, recei
 	case r.Filed:
 		t.rowed = append(t.rowed, ActivityChecks(id)...)
 		if r.HandedOff && r.Muted { // one handed over without a message was thrown away unsent
-			t.told = append(t.told, ActivityChecks(id)...)
+			for _, c := range ActivityChecks(id) {
+				t.told[c] = ""
+			}
 		}
 	default:
 		t.row = row(receipt(id), r.First)

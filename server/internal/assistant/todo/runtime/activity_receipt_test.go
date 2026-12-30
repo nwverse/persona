@@ -7,7 +7,7 @@ import (
 
 func TestInboxCISharedEpisode(t *testing.T) {
 	now := time.Now().UTC()
-	r := activityLedger{Told: map[string]time.Time{"unit": now}, Rowed: map[string]time.Time{"unit": now},
+	r := activityLedger{Told: map[string]map[string]time.Time{"one": {"unit": now}}, Rowed: map[string]time.Time{"unit": now},
 		Open: &openNotice{At: now, Checks: []string{"unit"}, Owner: "one", Filed: true, Handed: true}}
 	look := func(at, passed time.Time) openNotice {
 		r.observe(NewFailure("", at, []string{"unit"}).PassedAt(passed), "", true)

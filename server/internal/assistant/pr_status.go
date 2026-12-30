@@ -200,20 +200,9 @@ func observedPRsExcept(t Todo, excluded map[string]bool, round uint64) []string 
 	return out
 }
 
-// prFacts are t's last observed facts for PR url: its current PR's, or an earlier one's.
+// prFacts are t's last observed facts for PR url, however it is spelled: its current PR's, or an earlier one's.
 func prFacts(t Todo, url string) *stages.TodoPRStatus {
-	if url == t.PRURL {
-		if t.PRStatus != nil && t.PRStatus.URL == url {
-			return t.PRStatus
-		}
-		return nil
-	}
-	for i := range t.OtherPRs {
-		if t.OtherPRs[i].URL == url {
-			return &t.OtherPRs[i]
-		}
-	}
-	return nil
+	return stages.FactsOf(url, t.PRURL, t.PRStatus, t.OtherPRs)
 }
 
 // The existing minute deploy pass owns polling. Reads never block a task list or
