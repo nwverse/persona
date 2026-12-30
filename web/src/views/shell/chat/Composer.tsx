@@ -2176,7 +2176,6 @@ function ComposerBody({
             canSend={Boolean(canSend) && !blocked}
             blocked={Boolean(blocked) && !disabled}
             onSend={(sel, repeat) => {
-              if (disabled) return;
               collapsedSel.current = sel;
               setExpanded(false);
               if (blocked) nudgeBlocked(repeat);
