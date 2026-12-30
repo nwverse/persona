@@ -1091,22 +1091,22 @@ func TestAllNonFrozenConstructorsFailFast(t *testing.T) {
 	t.Run("NewFeed", func(t *testing.T) {
 		full := FeedPorts{
 			ConversationMachine:        func(context.Context, string, string) string { return "m1" },
-			ConversationSpace:          func(context.Context, string) (string, bool) { return "", false },
+			ConversationSpace:          func(context.Context, string, bool) (string, bool) { return "", false },
 			EnsureTodosLoaded:          func(context.Context) error { return nil },
 			ExtensionHides:             func(context.Context, string) bool { return false },
 			ExtensionHidesConversation: func(context.Context, proto.Session) bool { return false },
 			InteractionStore:           func(string) (feed.InteractionStore, string) { return nil, "" },
-			IsAssistantRow:             func(proto.Session) bool { return false },
-			IsLogicalOfflineRow:        func(proto.Session) bool { return false },
+			AssistantRow:               func(proto.Session) (bool, bool) { return false, false },
 			KeptFeed:                   func(string, feed.Window) ([]assistantwire.FeedItem, map[string]bool) { return nil, nil },
 			LaterTodos:                 func(context.Context) (map[string]string, bool) { return nil, false },
-			LogicalRowSpace:            func(context.Context, proto.Session) (string, bool) { return "", false },
+			LogicalRowSpace:            func(context.Context, proto.Session) (string, bool, bool) { return "", false, false },
 			MachineAllowed:             func(context.Context, string, string) bool { return true },
-			NotedSpaces:                func(context.Context, []string) map[string]string { return nil },
 			PendingInteractions:        func() []proto.Interaction { return nil },
+			PresentItem:                func(context.Context, assistantwire.FeedItem) assistantwire.FeedItem { return assistantwire.FeedItem{} },
+			CardDoneAt:                 func(context.Context, []string, bool) map[string]time.Time { return nil },
+			ArchivedFeed:               func(context.Context, string, []assistantwire.FeedItem) []assistantwire.FeedItem { return nil },
 			RoutineSessions:            func(context.Context) (map[string]string, bool) { return nil, false },
 			SessionTodos:               func(map[[2]string]bool) map[[2]string][]string { return nil },
-			Shown:                      func(context.Context, string, []assistantwire.FeedItem) []assistantwire.FeedItem { return nil },
 			Todo:                       func(string) (bool, bool) { return false, false },
 			TodosHidden:                func(context.Context, []string) map[string]bool { return nil },
 		}
@@ -1118,17 +1118,17 @@ func TestAllNonFrozenConstructorsFailFast(t *testing.T) {
 			{"ExtensionHides", func(p *FeedPorts) { p.ExtensionHides = nil }},
 			{"ExtensionHidesConversation", func(p *FeedPorts) { p.ExtensionHidesConversation = nil }},
 			{"InteractionStore", func(p *FeedPorts) { p.InteractionStore = nil }},
-			{"IsAssistantRow", func(p *FeedPorts) { p.IsAssistantRow = nil }},
-			{"IsLogicalOfflineRow", func(p *FeedPorts) { p.IsLogicalOfflineRow = nil }},
+			{"AssistantRow", func(p *FeedPorts) { p.AssistantRow = nil }},
 			{"KeptFeed", func(p *FeedPorts) { p.KeptFeed = nil }},
 			{"LaterTodos", func(p *FeedPorts) { p.LaterTodos = nil }},
 			{"LogicalRowSpace", func(p *FeedPorts) { p.LogicalRowSpace = nil }},
 			{"MachineAllowed", func(p *FeedPorts) { p.MachineAllowed = nil }},
-			{"NotedSpaces", func(p *FeedPorts) { p.NotedSpaces = nil }},
 			{"PendingInteractions", func(p *FeedPorts) { p.PendingInteractions = nil }},
+			{"PresentItem", func(p *FeedPorts) { p.PresentItem = nil }},
+			{"CardDoneAt", func(p *FeedPorts) { p.CardDoneAt = nil }},
+			{"ArchivedFeed", func(p *FeedPorts) { p.ArchivedFeed = nil }},
 			{"RoutineSessions", func(p *FeedPorts) { p.RoutineSessions = nil }},
 			{"SessionTodos", func(p *FeedPorts) { p.SessionTodos = nil }},
-			{"Shown", func(p *FeedPorts) { p.Shown = nil }},
 			{"Todo", func(p *FeedPorts) { p.Todo = nil }},
 			{"TodosHidden", func(p *FeedPorts) { p.TodosHidden = nil }},
 		}, func(p FeedPorts) { NewFeed(nonNilBase, p) })
@@ -1136,7 +1136,6 @@ func TestAllNonFrozenConstructorsFailFast(t *testing.T) {
 			t.Fatal("NewFeed returned nil")
 		}
 	})
-
 	t.Run("NewInfoTag", func(t *testing.T) {
 		full := InfoTagPorts{
 			Answers:           &infotagcap.Cache{},
