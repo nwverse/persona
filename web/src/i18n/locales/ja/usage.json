@@ -118,5 +118,11 @@
   "use_active": "{machines} で使用中",
   "use_active_cooling": "{machines} で使用中 · 上限に到達 · {reset}",
   "use_standby": "待機中",
-  "use_cooling": "上限に到達 · {reset}"
+  "use_cooling": "上限に到達 · {reset}",
+  "composer_pool_summary": "利用可能なシート {available}/{total} · 平均割り当て可能 {percent}",
+  "composer_pool_note": "ゲートウェイがリクエストごとにシートを選ぶため、次のシートは事前にわかりません。割合は利用可能なシートの等加重平均です。",
+  "composer_seat_cooling": "クールダウン中",
+  "composer_seat_schedulable": "割り当て可能 {headroom}（実際の残り {remaining}）",
+  "composer_stale": "古い",
+  "composer_stale_note": "前回の読み取りが古いため、現在の残り枠は表示できません。"
 }

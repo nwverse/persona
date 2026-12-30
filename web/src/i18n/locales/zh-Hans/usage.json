@@ -118,5 +118,11 @@
   "use_active": "正在 {machines} 上使用",
   "use_active_cooling": "正在 {machines} 上使用 · 额度已用完 · {reset}",
   "use_standby": "待命",
-  "use_cooling": "额度已用完 · {reset}"
+  "use_cooling": "额度已用完 · {reset}",
+  "composer_pool_summary": "可用席位 {available}/{total} · 平均可调度 {percent}",
+  "composer_pool_note": "网关会为每个请求动态选择席位，无法预知下一个席位。百分比是各可用席位的等权平均值。",
+  "composer_seat_cooling": "冷却中",
+  "composer_seat_schedulable": "可调度 {headroom}（原始剩余 {remaining}）",
+  "composer_stale": "已过期",
+  "composer_stale_note": "上次读数时间过久，无法反映当前剩余额度。"
 }

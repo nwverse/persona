@@ -5,7 +5,10 @@ import { COMPOSER_QUOTA_WINDOW_KEY, setComposerQuotaWindow } from "../../lib/com
 import { SIDEBAR_USAGE_ALERT_KEY, usageAlertAt } from "../../lib/sidebar-usage";
 import { ComposerQuotaWindowRow } from "../settings/LookSettings";
 import { HOVER_OPEN_MS } from "../../ui/useHoverPopover";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import * as manualQuota from "../../lib/manual-quota";
+import * as models from "../../lib/session-models";
+import * as usageRefresh from "../../lib/usage-refresh";
 import * as usage from "../../lib/usage-windows";
 import * as placementsClient from "../../lib/ui-placements-client";
 import { installPlacementCounter } from "../../lib/ui-placement-activation";
@@ -170,11 +173,11 @@ it("opens all accounts on hover and click with resets and current account highli
   expect(dialog()?.textContent).toContain("Codex Plus");
 });
 
-it("hides for unmatched, ambiguous, empty and stale data", () => {
+it("hides for unmatched, ambiguous and empty data", () => {
   show("unknown");
   expect(host.querySelector("button")).toBeNull();
   const plan = account("codex", "Plus", 15, 30);
-  for (const accounts of [[], [plan, { ...plan, id: "other" }], [{ ...plan, stale: true }], [{ ...plan, windows: [] }]]) {
+  for (const accounts of [[], [plan, { ...plan, id: "other" }], [{ ...plan, windows: [] }]]) {
     vi.mocked(usage.useUsageWindows).mockReturnValue(accounts);
     show("codex");
     expect(host.querySelector("button")).toBeNull();
@@ -306,4 +309,118 @@ it("falls back to the tightest window when the selected cycle is absent or stora
   act(() => { window.dispatchEvent(new StorageEvent("storage", { key: COMPOSER_QUOTA_WINDOW_KEY })); });
   show("codex");
   expect(button().textContent).toBe("8%");
+});
+
+describe("behind an account-pool gateway", () => {
+  /** A seat of the gateway "Relay": raw 7d quota left, and the reserve the gateway holds back. */
+  function seat(name: string, left: number, reserve = 0): usage.UsageAccount {
+    return {
+      id: name, provider: "claude", name, sources: ["Relay"], sampled_at: new Date().toISOString(),
+      windows: [{
+        label: "7d", window_minutes: 10080, used_percent: 100 - left, resets_at: new Date(Date.now() + 600_000).toISOString(),
+        ...(reserve ? { protect_percent: 100 - reserve } : {}),
+      }],
+    };
+  }
+  const relaySession = () => show("claude", "work", "Opus 5.5");
+  const rows = () => [...dialog()!.querySelectorAll<HTMLElement>("[data-quota-seat]")];
+
+  beforeEach(() => {
+    vi.spyOn(models, "machineLauncherList").mockReturnValue([{ name: "work", base_url: "https://gateway.example.com" } as never]);
+  });
+
+  it("draws a single gateway account like a local one and says what its reserve holds back", () => {
+    vi.mocked(usage.useUsageWindows).mockReturnValue([seat("Max", 45, 15), account("codex", "Codex Plus", 83, 8)]);
+    relaySession();
+    expect(button().textContent).toBe("45%");
+    act(() => button().click());
+    expect(dialog()!.querySelector('[aria-current="true"]')?.textContent).toContain("可调度 30%（原始剩余 45%）");
+    expect(dialog()!.textContent).toContain("Codex Plus");
+  });
+
+  it("sums a pool up as available seats and their equal-weight average", () => {
+    vi.mocked(usage.useUsageWindows).mockReturnValue([seat("Resting", 10, 10), seat("A", 60), seat("B", 80), seat("C", 90, 20), account("codex", "Codex Plus", 83, 8)]);
+    relaySession();
+    expect(button().textContent).toBe("3/4 · 70%");
+    expect(button().getAttribute("aria-label")).toBe("Relay · 可用席位 3/4 · 平均可调度 70%");
+    expect(button().className).toContain("text-green");
+    act(() => button().click());
+    expect(dialog()!.textContent).toContain("网关会为每个请求动态选择席位，无法预知下一个席位。百分比是各可用席位的等权平均值。");
+    expect(dialog()!.textContent).not.toContain("Codex Plus");
+    expect(rows().map((row) => row.dataset.quotaSeat)).toEqual(["available", "available", "available", "cooling"]);
+    expect(rows()[1].textContent).toContain("可调度 70%（原始剩余 90%）");
+    expect(rows()[2].textContent).not.toContain("原始剩余");
+    expect(rows()[3].textContent).toContain("Resting");
+    expect(rows()[3].textContent).toContain("冷却中 · 可调度 0%（原始剩余 10%）");
+    expect(rows()[3].textContent).toContain(usage.resetLabel(seat("", 0).windows[0].resets_at));
+  });
+
+  it("turns red with no seat available", () => {
+    vi.mocked(usage.useUsageWindows).mockReturnValue([seat("A", 0), seat("B", 5, 10), seat("C", 10, 10), seat("D", 0)]);
+    relaySession();
+    expect(button().textContent).toBe("0/4 · 0%");
+    expect(button().className).toContain("text-red");
+  });
+
+  it("stays blank for a launcher that pays as it goes", () => {
+    vi.mocked(models.machineLauncherList).mockReturnValue([{ name: "work", base_url: "https://api.anthropic.com" } as never]);
+    vi.mocked(usage.useUsageWindows).mockReturnValue([seat("A", 60), seat("B", 80)]);
+    relaySession();
+    expect(host.querySelector("button")).toBeNull();
+  });
+
+  it("opens from the keyboard and hands the focus back on Escape", () => {
+    vi.mocked(usage.useUsageWindows).mockReturnValue([seat("A", 60), seat("B", 80)]);
+    relaySession();
+    act(() => button().click()); // detail 0: Enter or Space
+    expect(document.activeElement).toBe(dialog());
+    act(() => { window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" })); });
+    expect(dialog()).toBeNull();
+    expect(document.activeElement).toBe(button());
+  });
+});
+
+describe("with only out-of-date readings", () => {
+  const old = (provider: string): usage.UsageAccount => ({
+    ...account(provider, "Old plan", 0, 0), stale: true, sampled_at: new Date(Date.now() - 2 * 3_600_000).toISOString(),
+  });
+
+  const retry = () => [...dialog()!.querySelectorAll("button")].find((b) => b.textContent === "立即刷新");
+
+  it("is neutral, dates the reading and reads again on request", async () => {
+    vi.spyOn(usage, "usageCanRefresh").mockReturnValue(true);
+    const refresh = vi.spyOn(usageRefresh, "refreshUsageWindows").mockResolvedValue();
+    vi.mocked(usage.useUsageWindows).mockReturnValue([old("codex")]);
+    show("codex");
+    expect(button().textContent).toBe("已过期");
+    expect(button().getAttribute("aria-label")).toBe("剩余额度 · 已过期 · 2小时前");
+    expect(button().className).toContain("text-ink-3");
+    expect(button().className).not.toMatch(/text-(?:green|orange|red)/);
+    act(() => button().click());
+    expect(dialog()!.textContent).toContain("Old plan");
+    expect(dialog()!.textContent).not.toContain("0%");
+    refresh.mockRejectedValueOnce(new Error("offline"));
+    await act(async () => retry()!.click());
+    expect(dialog()!.querySelector('[role="status"]')?.textContent).toBe("刷新失败");
+    await act(async () => retry()!.click());
+    expect(refresh).toHaveBeenCalledTimes(2);
+    expect(dialog()!.querySelector('[role="status"]')?.textContent).toBe("部分额度未能更新");
+    vi.mocked(usage.useUsageWindows).mockReturnValue([account("codex", "Old plan", 40, 90)]);
+    show("codex");
+    expect(button().textContent).toBe("40%");
+    expect(dialog()!.querySelector('[aria-current="true"]')?.textContent).toContain("40%");
+  });
+
+  it("asks the computer's own Antigravity, and offers nothing when the hub cannot refresh", async () => {
+    vi.spyOn(usage, "usageCanRefresh").mockReturnValue(false);
+    const query = vi.spyOn(manualQuota, "queryAGYQuota").mockResolvedValue();
+    vi.mocked(usage.useUsageWindows).mockReturnValue([{ ...old("antigravity"), hide_stale_windows: true }]);
+    show("agy");
+    act(() => button().click());
+    await act(async () => retry()!.click());
+    expect(query).toHaveBeenCalledWith("desktop", "agy");
+    vi.mocked(usage.useUsageWindows).mockReturnValue([old("codex")]);
+    show("codex");
+    expect(retry()).toBeUndefined();
+  });
 });

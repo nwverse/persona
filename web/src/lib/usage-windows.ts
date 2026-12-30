@@ -26,6 +26,8 @@ export interface UsageWindow {
   /** Where scheduling stops using this window's account, 0-100; it can differ per account and per window. Absent
    *  when the hub (older, or no such rule) does not say: nothing is drawn then (#13173). */
   protect_percent?: number;
+  /** For `model`, this window replaces the account's own window of the same length instead of counting next to it. */
+  exclusive?: boolean;
 }
 /** UsageAccount.use: "active" (an agent works on it, on `active_on`), "standby" (signed in and waiting) or "cooling"
  *  (every quota it has is used up until `cooling_until`, which is also set on an active account whose quota ran out). */

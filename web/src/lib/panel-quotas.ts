@@ -62,7 +62,7 @@ export function antigravityPoolFamily(value: string | undefined): AntigravityPoo
   return undefined;
 }
 
-function canonicalLocalProvider(provider: string): string {
+export function canonicalLocalProvider(provider: string): string {
   const canonical = canonicalUsageProvider(provider);
   return canonical === "antigravity-desktop" ? "antigravity" : canonical;
 }
@@ -140,6 +140,29 @@ function localPoolSummaries(windows: readonly UsageWindow[]): QuotaPoolSummary[]
   return summaries.length > 1 ? summaries : undefined;
 }
 
+/** Every local account that can back the launcher, preferring the hub's machine and launcher mapping. Callers choose which
+ *  samples to pass (live or stale) and what several matches mean. */
+export function localSubscriptionCandidates(
+  accounts: readonly UsageAccount[],
+  provider: string,
+  machineName?: string,
+  options?: { machineId?: string; launcherName?: string },
+): UsageAccount[] {
+  const canonical = canonicalLocalProvider(provider);
+  if (canonical !== "codex" && canonical !== "claude" && canonical !== "antigravity") return [];
+  const local = accounts.filter((a) => a.local && canonicalUsageProvider(a.provider) === canonical);
+  const machineId = options?.machineId?.trim();
+  const launcherName = options?.launcherName?.trim();
+  const bound = machineId && launcherName
+    ? local.filter((a) => a.machine_launchers?.[machineId]?.includes(launcherName))
+    : [];
+  const exactAgy = canonical === "antigravity" && (launcherName?.startsWith("agy@") ||
+    launcherName === "agy" && Boolean(machineId && local.some((a) => a.machine_launchers?.[machineId]?.some((name) => name.startsWith("agy@")))));
+  return bound.length > 0 || exactAgy
+    ? bound
+    : local.filter((a) => !machineName || !a.machines?.length || a.machines.includes(machineName));
+}
+
 /** Bind to a single live account, preferring the hub's machine and launcher mapping. */
 export function localSubscriptionAccount(
   accounts: readonly UsageAccount[],
@@ -147,21 +170,8 @@ export function localSubscriptionAccount(
   machineName?: string,
   options?: { machineId?: string; launcherName?: string },
 ): UsageAccount | undefined {
-  const canonical = canonicalLocalProvider(provider);
-  if (canonical !== "codex" && canonical !== "claude" && canonical !== "antigravity") return undefined;
-  const live = accounts.filter((a) => a.local && !a.stale && canonicalUsageProvider(a.provider) === canonical);
-  const machineId = options?.machineId?.trim();
-  const launcherName = options?.launcherName?.trim();
-  const bound = machineId && launcherName
-    ? live.filter((a) => a.machine_launchers?.[machineId]?.includes(launcherName))
-    : [];
-  const exactAgy = canonical === "antigravity" && (launcherName?.startsWith("agy@") ||
-    launcherName === "agy" && Boolean(machineId && live.some((a) => a.machine_launchers?.[machineId]?.some((name) => name.startsWith("agy@")))));
-  const matched = bound.length > 0 || exactAgy
-    ? bound
-    : live.filter((a) => !machineName || !a.machines?.length || a.machines.includes(machineName));
-  if (matched.length !== 1) return undefined;
-  return matched[0];
+  const matched = localSubscriptionCandidates(accounts.filter((a) => !a.stale), provider, machineName, options);
+  return matched.length === 1 ? matched[0] : undefined;
 }
 
 /** Converts an unambiguous live local subscription account for `provider` ("codex" | "claude" | "antigravity") on
