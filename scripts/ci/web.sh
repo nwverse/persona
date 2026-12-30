@@ -53,7 +53,11 @@ if [ -n "${PERSONA_WEB_TEST_SHARD:-}" ]; then
       ;;
   esac
 fi
-ci_run 'Web install' 600 bash -c 'cd web && npm ci --no-audit --no-fund'
+if [ "${CI_WEB_NODE_MODULES_READY:-}" = "1" ] && [ -d web/node_modules/.bin ] && [ -f web/node_modules/vitest/vitest.mjs ]; then
+  echo "Web install: reusing pre-installed web/node_modules"
+else
+  ci_run 'Web install' 600 bash -c 'cd web && npm ci --no-audit --no-fund'
+fi
 if [ "$RUN_LINT" -eq 1 ] && [ "$RUN_BUILD" -eq 1 ]; then
   # Unsharded local runs (and 1/1, 1/2) keep lint before the parallel typecheck+build / tests phase.
   ci_run 'Web lint' 300 bash -c 'cd web && npm run lint'

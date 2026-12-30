@@ -29,7 +29,11 @@ def is_suite(path):
 def select_suites(suites, index=0, count=1):
     if count < 1 or not 0 <= index < count:
         raise ValueError("Shard count must be positive and index must be within the count")
-    return sorted(suites)[index::count]
+    # Partition by descending source size (with path tie-break) in a snake/round-robin pattern so heavy suites spread
+    # evenly across shards instead of clustering on a single modulo bucket when sorted alphabetically.
+    ordered = sorted(suites, key=lambda path: (-path.stat().st_size if path.exists() else 0, str(path)))
+    return [suite for position, suite in enumerate(ordered)
+            if ((position % count) if ((position // count) % 2 == 0) else (count - 1 - (position % count))) == index]
 
 
 # Each suite is its own python process and most wait on subprocesses, sockets or files, not the CPU: run in turn they
