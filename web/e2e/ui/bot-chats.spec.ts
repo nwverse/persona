@@ -335,6 +335,32 @@ for (const theme of ["light", "dark"] as const) {
   });
 }
 
+test("a message on a closed chat's page takes back where the answer goes, before anything answers it", async ({ openApp }) => {
+  const { state, options, pushSessions } = hub();
+  const page = await openApp({ ...options, viewport: DESKTOP, path: "/s/studio/fix-old" });
+  const place = page.locator("[data-bot-answer-place]"), choice = card(page, "Change");
+  await expect(place).toBeVisible();
+  // the choices from the card's foot: any card moves up for the strip of a message on its way, not for the line
+  const up = async () => Math.round((await page.getByText("Tap an option to answer").boundingBox())!.y - (await choice.boundingBox())!.y);
+  await page.waitForTimeout(400); // the card's entrance
+  const before = await up();
+  let release!: () => void;
+  const held = new Promise<void>((r) => { release = r; });
+  await page.route("**/fix-old/messages", async (route) => { await held; await route.fallback(); });
+  await page.locator("textarea[data-composer-input]").fill("One more thing first");
+  await page.keyboard.press("Enter");
+  await expect(place).toHaveCount(0, { timeout: 1_000 }); // no answer to the message yet, and the chat's row still says closed
+  expect(await up()).toBe(before);
+  // Orca opened the chat. The row that says closed comes once more, late, and changes nothing
+  delete state.chats.find((c) => c.sessionId === "fix-old")!.closed;
+  release();
+  await expect.poll(() => state.posts.filter((p) => p.path.endsWith("/fix-old/messages")).map((p) => p.body.text)).toEqual(["One more thing first"]);
+  pushSessions();
+  await page.waitForTimeout(500);
+  await expect(place).toHaveCount(0);
+  expect(state.posts.filter((p) => p.path.includes("fix-home"))).toEqual([]);
+});
+
 async function openAll(openApp: OpenAppFn, options: Parameters<OpenAppFn>[0]) {
   const page = await openApp({ ...options, viewport: DESKTOP, path: "/inbox" });
   await expect(sidebar(page).locator("a:has([data-bot-avatar])")).toHaveCount(7);

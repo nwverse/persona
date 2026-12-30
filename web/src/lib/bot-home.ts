@@ -2,6 +2,9 @@
 // Home Chat at a time and can start a new one from its computer; the page of the old one keeps working, on the old one.
 import type { AgentSession } from "./agents";
 import { botRowOf } from "./bot-rows";
+import { messageDelivered, onMessageSend } from "./message-send";
+import { outboxEntry, outboxWentIn } from "./outbox";
+import { getSession, subscribe } from "./store";
 import type { Machine, Session } from "./types";
 
 const KEPT = 50;
@@ -15,7 +18,7 @@ const read = (): string[] => {
   }
 };
 let homes = new Set(read());
-export const resetBotHomesForTests = () => { homes = new Set(read()); };
+export const resetBotHomesForTests = () => { homes = new Set(read()); sent.clear(); };
 
 type BotSession = Pick<Session, "machine_id" | "session_id" | "bot">;
 const keyOf = (s: BotSession) => `${s.machine_id}/${s.session_id}`;
@@ -55,3 +58,35 @@ export function answerHome(s: BotSession & Pick<Session, "status">, rows: readon
   if (!bot || bot.status === "unavailable" || !bot.waiting?.some((w) => w.closed && !w.terminalOnly && w.sessionId === s.session_id)) return undefined;
   return bot.sessionId === s.session_id ? undefined : bot.sessionId;
 }
+
+// A message to a closed chat opens it again, and the chat's row says so only a while later. So from the moment this page
+// sends one until its outcome is known, whether the chat is closed is not: it went in, or it was refused. A send in doubt,
+// one nobody answered and one the hub holds for later stay open questions.
+const sent = new Map<string, { mid: string; sid: string; ids: Set<string> }>();
+const turns = new Map<string, number>(); // the messages sent to a chat, so what was learned before one never stands after it
+const watchers = new Set<() => void>();
+const chatKey = (mid: string, sid: string) => `${mid}/${sid}`;
+function settle() {
+  let any = false;
+  for (const [key, { mid, sid, ids }] of sent) {
+    for (const id of ids) {
+      const e = outboxEntry(mid, sid, id);
+      if (messageDelivered(mid, sid, id) || outboxWentIn(id) || (e?.state === "failed" && e.newId)) ids.delete(id);
+    }
+    if (ids.size) continue;
+    sent.delete(key);
+    any = true;
+  }
+  if (any) watchers.forEach((f) => f());
+}
+onMessageSend((mid, sid, id) => {
+  if (!getSession(mid, sid)?.bot) return;
+  const key = chatKey(mid, sid);
+  sent.set(key, { mid, sid, ids: new Set(sent.get(key)?.ids).add(id) });
+  turns.set(key, (turns.get(key) ?? 0) + 1);
+  watchers.forEach((f) => f());
+}, settle);
+subscribe(settle);
+export const watchBotSends = (f: () => void) => { watchers.add(f); return () => { watchers.delete(f); }; };
+/** Names the time since this page last sent to the chat; undefined while the outcome of a message to it is not known. */
+export const quietSince = (mid: string, sid: string): number | undefined => (sent.has(chatKey(mid, sid)) ? undefined : turns.get(chatKey(mid, sid)) ?? 0);

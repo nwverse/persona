@@ -2808,5 +2808,11 @@ watched on Orca 1.4.327). The chat's own session row changed within about a seco
 something goes, change the state under it on a real server and see which source follows. Require all of them to agree and
 say nothing otherwise.
 
+Agreement was not enough. A message sent from the page itself opened the chat at once, while the row went on saying closed
+for a second, longer when its reads were held back: the card promised the Home Chat and the answer stayed. An action of
+the page's own that can change a state takes back what was said about it when it starts, not when the news arrives. To say
+it again, ask the program that owns the state (`GET …/chats` reads Orca), not an index that follows it, and count only what
+was asked after the action ended.
+
 `position: sticky; bottom: 0` stops at the scroll container's padding in Chromium, so rows show below the stuck part. In
 the dialog body give it the padding back as a negative `bottom` (`BotDialog.tsx`).

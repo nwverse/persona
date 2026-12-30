@@ -290,11 +290,13 @@ describe("a bot's chat page", () => {
 
   it("says before the answer that it goes to the Home Chat once the chat that asked is closed, and leads there", async () => {
     const card = { id: "i1", machine_id: "m1", session_id: "old1", kind: "question", bot: { id: "b-1", name: "Helper", home: false }, session_title: "Home", folded_under: "home2", folded_as: "side", created_at: "2026-01-01T00:00:00Z", questions: [{ question: "Which color?", multi_select: false, options: [{ label: "Red" }, { label: "Blue" }] }] } as unknown as Interaction;
-    const bot = (over: object) => { on = (path) => (path === "/agents/sessions" ? answer({ sessions: [{ ...row, bot: { ...row.bot!, sessionId: "home2", waiting: [{ id: "q", sessionId: "old1", closed: true }], ...over } }] }) : undefined); return act(async () => { await refreshAgentSessions(); }); };
+    const bot = (over: object) => { on = (path) => (path === "/agents/sessions" ? answer({ sessions: [{ ...row, bot: { ...row.bot!, sessionId: "home2", waiting: [{ id: "q", sessionId: "old1", closed: true }], ...over } }] })
+      : path.endsWith("/chats") ? list({ chats: [{ chatId: "o", sessionId: "old1", closed: true }] }) : undefined); return act(async () => { await refreshAgentSessions(); }); };
     const draw = async (status: string, page = "old1") => {
       const old = session(false, { session_id: "old1", title: "Home", status, capabilities: { read: true, send: true, interrupt: true, approve: true } } as Partial<Session>);
       await act(async () => applyCompleteSessions([old]));
       await act(async () => root.render(<ApprovalHostChat.Provider value={{ mid: "m1", sid: page }}><SessionRelationBar session={old} assistant={null} /><InteractionCard ix={card} /></ApprovalHostChat.Provider>));
+      await settle(); // Orca is asked whether the chat is closed
     };
     const place = () => host.querySelector("[data-bot-answer-place]");
     setSideFold(true);
