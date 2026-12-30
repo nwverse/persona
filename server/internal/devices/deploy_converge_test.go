@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -753,6 +755,300 @@ func TestQueuedSessionHostReconnectConvergesOutOfBandUpgrade(t *testing.T) {
 			defer n.mu.Unlock()
 			if n.begin != 0 || n.commits != 0 || n.confirms != 1 {
 				t.Fatalf("begin=%d commits=%d confirms=%d, want 0/0/1", n.begin, n.commits, n.confirms)
+			}
+		})
+	}
+}
+
+func TestPreCommitQueuedReconnectRejectsUnrelatedHandover(t *testing.T) {
+	d2 := sampleHandoverDigest(2, "c1")
+	unrelatedHandover := func() *sessionhost.Report {
+		return &sessionhost.Report{
+			Update:       "tx-other",
+			Generation:   2,
+			Before:       1,
+			Reattached:   1,
+			DigestBefore: d2,
+			DigestAfter:  d2,
+			Outcome:      sessionhost.OutcomeCommitted,
+		}
+	}
+
+	for _, phase := range []string{"waiting_idle", "transferring"} {
+		t.Run("pre_commit_auto_update_off/"+phase, func(t *testing.T) {
+			ctx := t.Context()
+			h, m, n, _ := linkedDeployFixture(t, kindLink)
+			store := newMemStore()
+			h.opts.Store = store
+			h.cfg.AutoUpdateNodes = false
+			h.cfg.HubVersion = "v2-current"
+			n.target = "v2-current"
+
+			if err := m.saveDeployRecord(ctx, nodeDeployRecord{
+				Target:           "v2-current",
+				State:            "queued",
+				Phase:            phase,
+				Auto:             true,
+				From:             "v0-base",
+				SessionHost:      true,
+				PreviousInstance: "inst-old",
+				At:               time.Now().UTC(),
+			}); err != nil {
+				t.Fatal(err)
+			}
+
+			makeSessionHostNode(m, "inst-new", 0)
+			m.mu.Lock()
+			m.info.Version = "v2-current"
+			m.info.Handover = unrelatedHandover()
+			info, peer := m.info, m.peer
+			m.mu.Unlock()
+
+			m.nodeUpdateConnected(ctx, peer, info)
+
+			m.mu.Lock()
+			run := m.deployRun
+			m.mu.Unlock()
+			if run != nil {
+				_ = m.waitDeploy(ctx, run)
+			}
+			if run != nil || m.snapshot().Deploying {
+				t.Fatalf("started deployment worker for pre-commit %s record with unrelated handover", phase)
+			}
+			var saved nodeDeployRecord
+			found, err := store.Setting(ctx, m.deployRecordKey(), &saved)
+			if err != nil || !found || saved.State != "queued" || saved.Phase != phase {
+				t.Fatalf("saved = %+v (found=%v err=%v), want queued in phase %s", saved, found, err, phase)
+			}
+			n.mu.Lock()
+			defer n.mu.Unlock()
+			if n.begin != 0 || n.commits != 0 || n.confirms != 0 {
+				t.Fatalf("begin=%d commits=%d confirms=%d, want 0/0/0", n.begin, n.commits, n.confirms)
+			}
+		})
+
+		t.Run("pre_commit_auto_update_on/"+phase, func(t *testing.T) {
+			ctx := t.Context()
+			hubNodeBinary(t, "linux", "amd64", "new-build")
+			h, m, n, _ := linkedDeployFixture(t, kindLink)
+			store := newMemStore()
+			h.opts.Store = store
+			h.cfg.AutoUpdateNodes = true
+
+			orig := n.peer.OnRequest
+			n.peer.OnRequest = func(c context.Context, method string, params json.RawMessage) (any, error) {
+				if method == "node.update.begin" {
+					n.mu.Lock()
+					n.begin++
+					n.mu.Unlock()
+					return nil, errors.New(nodeupdate.AlreadyRunsTargetMessage)
+				}
+				return orig(c, method, params)
+			}
+
+			if err := m.saveDeployRecord(ctx, nodeDeployRecord{
+				Target:           h.hubVersion(),
+				State:            "queued",
+				Phase:            phase,
+				Auto:             true,
+				From:             "old-build",
+				SessionHost:      true,
+				PreviousInstance: "inst-old",
+				At:               time.Now().UTC(),
+			}); err != nil {
+				t.Fatal(err)
+			}
+
+			makeSessionHostNode(m, "inst-new", 0)
+			m.mu.Lock()
+			m.info.Version = h.hubVersion()
+			m.info.Handover = unrelatedHandover()
+			info, peer := m.info, m.peer
+			m.mu.Unlock()
+
+			m.nodeUpdateConnected(ctx, peer, info)
+
+			var saved nodeDeployRecord
+			eventually(t, 5*time.Second, "pre-commit update finishes without confirming unrelated handover", func() bool {
+				found, err := store.Setting(ctx, m.deployRecordKey(), &saved)
+				return err == nil && found && saved.State != "queued" && !m.snapshot().Deploying
+			})
+			if saved.State != "failed" {
+				t.Fatalf("saved = %+v, want failed (must not confirm unrelated handover)", saved)
+			}
+			n.mu.Lock()
+			defer n.mu.Unlock()
+			if n.begin != 1 || n.commits != 0 || n.confirms != 0 {
+				t.Fatalf("begin=%d commits=%d confirms=%d, want 1/0/0", n.begin, n.commits, n.confirms)
+			}
+		})
+	}
+
+	t.Run("post_commit_switching_matching_tx_confirms", func(t *testing.T) {
+		ctx := t.Context()
+		h, m, n, _ := linkedDeployFixture(t, kindLink)
+		store := newMemStore()
+		h.opts.Store = store
+		h.cfg.AutoUpdateNodes = false
+		h.cfg.HubVersion = "v2-current"
+		n.target = "v2-current"
+
+		if err := m.saveDeployRecord(ctx, nodeDeployRecord{
+			Target:             "v2-current",
+			TransactionID:      "tx-committed",
+			State:              "queued",
+			Phase:              "switching",
+			Auto:               true,
+			From:               "v1-old",
+			SessionHost:        true,
+			PreviousInstance:   "inst-old",
+			PreviousGeneration: 1,
+			ExpectedGeneration: 2,
+			At:                 time.Now().UTC(),
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		makeSessionHostNode(m, "inst-new", 0)
+		m.mu.Lock()
+		m.info.Version = "v2-current"
+		m.info.Handover = &sessionhost.Report{
+			Update:       "tx-committed",
+			Generation:   2,
+			Before:       1,
+			Reattached:   1,
+			DigestBefore: d2,
+			DigestAfter:  d2,
+			Outcome:      sessionhost.OutcomeCommitted,
+		}
+		info, peer := m.info, m.peer
+		m.mu.Unlock()
+
+		m.nodeUpdateConnected(ctx, peer, info)
+		waitMachineFast(t, m, 5*time.Second, func(s proto.Machine) bool { return !s.Deploying })
+
+		var saved nodeDeployRecord
+		found, err := store.Setting(ctx, m.deployRecordKey(), &saved)
+		if err != nil || !found || saved.State != "succeeded" || saved.Error != "" {
+			t.Fatalf("saved = %+v (found=%v err=%v), want succeeded", saved, found, err)
+		}
+		n.mu.Lock()
+		defer n.mu.Unlock()
+		if n.begin != 0 || n.commits != 0 || n.confirms != 1 {
+			t.Fatalf("begin=%d commits=%d confirms=%d, want 0/0/1", n.begin, n.commits, n.confirms)
+		}
+	})
+
+	t.Run("post_commit_draining_replacement_confirms", func(t *testing.T) {
+		ctx := t.Context()
+		h, m, n, _ := linkedDeployFixture(t, kindLink)
+		store := newMemStore()
+		h.opts.Store = store
+		h.cfg.AutoUpdateNodes = false
+		h.cfg.HubVersion = "v2-current"
+		n.target = "v2-current"
+
+		if err := m.saveDeployRecord(ctx, nodeDeployRecord{
+			Target:           "v2-current",
+			TransactionID:    "tx-drain",
+			State:            "queued",
+			Phase:            "draining",
+			Auto:             true,
+			From:             "v1-old",
+			SessionHost:      false,
+			PreviousInstance: "inst-old",
+			At:               time.Now().UTC(),
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		m.mu.Lock()
+		m.info.Version = "v2-current"
+		m.info.Protocol = nodeproto.Version
+		m.info.Capabilities = []string{nodeproto.Sessions, nodeproto.NodeUpdate, nodeproto.NodeInstance}
+		m.info.Instance = &proto.NodeInstance{ID: "inst-new", PID: 202, StartedAt: time.Now().UTC()}
+		info, peer := m.info, m.peer
+		m.mu.Unlock()
+
+		m.nodeUpdateConnected(ctx, peer, info)
+		waitMachineFast(t, m, 5*time.Second, func(s proto.Machine) bool { return !s.Deploying })
+
+		var saved nodeDeployRecord
+		found, err := store.Setting(ctx, m.deployRecordKey(), &saved)
+		if err != nil || !found || saved.State != "succeeded" || saved.Error != "" {
+			t.Fatalf("saved = %+v (found=%v err=%v), want succeeded", saved, found, err)
+		}
+		n.mu.Lock()
+		defer n.mu.Unlock()
+		if n.begin != 0 || n.commits != 0 || n.confirms < 1 {
+			t.Fatalf("begin=%d commits=%d confirms=%d, want 0/0/>=1", n.begin, n.commits, n.confirms)
+		}
+	})
+
+	for _, phase := range []string{"waiting_idle", "transferring"} {
+		t.Run("pre_commit_normal_transfer_to_older_node/"+phase, func(t *testing.T) {
+			ctx := t.Context()
+			hubNodeBinary(t, "linux", "amd64", "new-build")
+			expected, err := os.ReadFile(filepath.Join(os.Getenv("PERSONA_NODE_BINARIES"), "personad-linux-amd64"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			h, m, n, _ := linkedDeployFixture(t, kindLink)
+			store := newMemStore()
+			h.opts.Store = store
+			h.cfg.AutoUpdateNodes = true
+
+			n.mu.Lock()
+			n.expected = expected
+			n.mu.Unlock()
+
+			dEmpty := sampleHandoverDigest(1)
+			n.hotCommit = func() {
+				m.mu.Lock()
+				defer m.mu.Unlock()
+				m.info.Instance = &proto.NodeInstance{ID: "inst-new", PID: 202, StartedAt: time.Now().UTC()}
+				m.info.Handover = &sessionhost.Report{
+					Update:       "update-one",
+					Generation:   1,
+					Before:       0,
+					Reattached:   0,
+					DigestBefore: dEmpty,
+					DigestAfter:  dEmpty,
+					Outcome:      sessionhost.OutcomeCommitted,
+				}
+			}
+
+			makeSessionHostNode(m, "inst-old", 0)
+			m.mu.Lock()
+			m.info.Version = "old-build"
+			m.info.Handover = nil
+			info, peer := m.info, m.peer
+			m.mu.Unlock()
+
+			if err := m.saveDeployRecord(ctx, nodeDeployRecord{
+				Target:           h.hubVersion(),
+				State:            "queued",
+				Phase:            phase,
+				Auto:             true,
+				From:             "old-build",
+				SessionHost:      true,
+				PreviousInstance: "inst-old",
+				At:               time.Now().UTC(),
+			}); err != nil {
+				t.Fatal(err)
+			}
+
+			m.nodeUpdateConnected(ctx, peer, info)
+
+			var saved nodeDeployRecord
+			eventually(t, 5*time.Second, "normal transfer to older node completes", func() bool {
+				found, err := store.Setting(ctx, m.deployRecordKey(), &saved)
+				return err == nil && found && saved.State == "succeeded" && !m.snapshot().Deploying
+			})
+			n.mu.Lock()
+			defer n.mu.Unlock()
+			if n.begin != 1 || n.commits != 1 || n.confirms != 1 {
+				t.Fatalf("begin=%d commits=%d confirms=%d, want 1/1/1", n.begin, n.commits, n.confirms)
 			}
 		})
 	}
