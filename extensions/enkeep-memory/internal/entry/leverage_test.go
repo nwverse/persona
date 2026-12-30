@@ -1,6 +1,9 @@
 package entry
 
-import "testing"
+import (
+	"testing"
+	"time"
+)
 
 // All texts are placeholders.
 func TestLeverageNormalizeAndMerge(t *testing.T) {
@@ -104,11 +107,18 @@ func TestHardRulesScoreByLeverageWithoutFloor(t *testing.T) {
 }
 
 func TestFastHotAndColdStart(t *testing.T) {
+	now := time.Date(2026, 11, 26, 12, 0, 0, 0, time.UTC)
 	e := &Entry{Facet: Interaction, Type: "correction", Status: Candidate}
 	SetFastHot(e, "2026-11-20")
 	SetFastHot(e, "2026-11-24")
 	if got := FastHotDay(e); got != "2026-11-24" {
 		t.Fatalf("FastHotDay = %q, want 2026-11-24", got)
+	}
+	if !IsFastHot(e, now, 7) {
+		t.Fatal("expected active within 7 days")
+	}
+	if IsFastHot(e, now.AddDate(0, 0, 10), 7) {
+		t.Fatal("expected expired after 7 days")
 	}
 	if !IsPendingDisposition(e) {
 		t.Fatal("fast_hot marker must stay pending without an age limit")

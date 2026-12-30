@@ -986,7 +986,7 @@ func compileStandingWithOptions(st *store.State, extras []Extra, room int, wantT
 			continue
 		}
 		// Rules with grant_or_relax polarity never enter permanent standing without explicit user/seed confirmation.
-		if !isUserOrSeed && !isConfirmedHard && !(effProfile == StandingProfileNucleus4K && nucleus4KIsCatalogCandidate(cand)) && effPermPol == entry.PermissionGrantOrRelax {
+		if !isUserOrSeed && !isConfirmedHard && effPermPol == entry.PermissionGrantOrRelax {
 			reason := entry.ExitReasonPendingUserConfirm
 			if isAutoHard {
 				reason = entry.ExitReasonAutoHardSafetyBlocked
@@ -1596,6 +1596,7 @@ func compileStandingWithOptions(st *store.State, extras []Extra, room int, wantT
 	}
 	needCold := !hasMainProfile || !hasMainPrinciple || !hasMainContract
 	var deferredImportant []*entry.Entry
+	pendingBlockReasons := map[string]string{}
 
 	for _, id := range entryIDs {
 		e := st.Entries[id]
@@ -1603,7 +1604,11 @@ func compileStandingWithOptions(st *store.State, extras []Extra, room int, wantT
 			continue
 		}
 		pending := effProfile == StandingProfileNucleus4K && entry.IsPendingDisposition(e)
-		hc, ok := hotSlotCandidateCached(st, e, tpl, now, &classifyCache, pending)
+		hc, blockReason := hotSlotCandidateCached(st, e, tpl, now, &classifyCache, pending)
+		ok := blockReason == ""
+		if pending && !ok {
+			pendingBlockReasons[e.ID] = blockReason
+		}
 		if !ok && !pending && hasMainContract && l1LatestDay != "" {
 			hc, ok = unabsorbedRuleHotCandidateCached(st, e, tpl, l1LatestDay, now, &classifyCache)
 		}
@@ -1611,6 +1616,8 @@ func compileStandingWithOptions(st *store.State, extras []Extra, room int, wantT
 			if pending {
 				hc.Pending = true
 				hc.PersonalDetail = isPersonalDetailEntry(st, e)
+				hc.Subjects = subjectsWithCtx(st, e, true, nil)
+				hc.Domain = deriveWireDomain(e, Entry{Subjects: hc.Subjects})
 			}
 			if effOpts.UnifiedLine {
 				it := entryToExitItemWithResolvedSource(e, hc.Bucket, "", candidateIdentity(hc), effOpts.UnifiedLineContext, effSrc)
@@ -1889,6 +1896,14 @@ func compileStandingWithOptions(st *store.State, extras []Extra, room int, wantT
 	}
 	for _, e := range deferredImportant {
 		if _, exists := byID[e.ID]; exists {
+			continue
+		}
+		if reason := pendingBlockReasons[e.ID]; reason != "" {
+			disp := entry.ExitDispExcluded
+			if reason == entry.ExitReasonOpsRunbookRecallOnly || reason == entry.ExitReasonSensitiveSceneGated || reason == entry.ExitReasonUntrustedAgentOnly {
+				disp = entry.ExitDispRecallOnly
+			}
+			addTrace(entry.ExitTraceItem{ID: e.ID, Kind: TraceKindEntry, Text: tracePreview(recall.Head(e)), Disposition: disp, ExcludeReason: reason})
 			continue
 		}
 		addTrace(classifyExcludedL0Trace(st, e, chosenIdx, effOpts))

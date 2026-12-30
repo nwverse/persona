@@ -1036,6 +1036,7 @@ func (a *app) writeV05OverviewStatus(b *strings.Builder) {
 		if rb := a.cfg().ResidentBytes; rb > 0 {
 			room = memsrc.ClampResidentBytes(rb)
 		}
+		st = a.effectiveState(st)
 		cands, traces := a.exitTraces(st)
 		topExcl := memsrc.TopExcludedTraces(traces, 20)
 		if a.standingProfile() == memsrc.StandingProfileNucleus4K {

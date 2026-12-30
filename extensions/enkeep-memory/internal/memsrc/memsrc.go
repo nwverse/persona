@@ -6034,16 +6034,7 @@ func ledgerPoolItemsWithUnified(st *store.State, items []entry.ResidentLedgerIte
 			e.Standing = true
 			e.Rank = standingCand.rank
 			e.Text = clip(standingCand.text, MaxText)
-			if strings.HasPrefix(standingCand.text, sceneCatalogTag) {
-				probe := Entry{ruleExecutors: []string{"main", "leader"}}
-				if len(r.Executors) > 0 {
-					probe.Who = &settle.WireWho{Mode: settle.WireModeLimited, Executors: r.Executors}
-				}
-				narrowed, _ := applyRuleExecutorAllowlist(probe)
-				if narrowed.Who != nil {
-					e.ruleExecutors = narrowed.Who.Executors
-				}
-			} else if standingCand.who != nil {
+			if standingCand.who != nil {
 				e.ruleExecutors = slices.Clone(standingCand.who)
 			}
 			e.Categories = nil

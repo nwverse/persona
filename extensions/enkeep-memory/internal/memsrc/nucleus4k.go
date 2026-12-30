@@ -59,7 +59,6 @@ const (
 	SceneCatalogWarnBytes      = 12 << 10
 )
 
-// PendingCorrectionSummary reconciles list totals with exit traces.
 type PendingCorrectionSummary struct {
 	Total, Sent, Blocked int
 	Reasons              map[string]int `json:"reasons,omitempty"`
@@ -92,7 +91,6 @@ func (s *Nucleus4KStandingSummary) finish() {
 	s.OverCatalog = s.CatalogCount > SceneCatalogWarnRows || s.CatalogBytes > SceneCatalogWarnBytes
 }
 
-// SummarizePendingCorrections reconciles the correction list with the exit trace.
 func SummarizePendingCorrections(st *store.State, traces []entry.ExitTraceItem) (s PendingCorrectionSummary) {
 	s.Reasons = map[string]int{}
 	if st == nil {
@@ -324,6 +322,18 @@ func nucleus4KResident(cands []Candidate, _ int, asOfDay string, wantTrace bool,
 		if wantTrace {
 			allInput = append(allInput, c)
 		}
+		if nucleus4KIsCatalogCandidate(c) {
+			probe := Entry{ruleExecutors: []string{"main", "leader"}}
+			if len(c.ruleExecutors) > 0 {
+				probe.Who = &settle.WireWho{Mode: settle.WireModeLimited, Executors: c.ruleExecutors}
+			}
+			narrowed, keep := applyRuleExecutorAllowlist(probe)
+			if !keep {
+				recordExcl(c, entry.ExitDispExcluded, entry.ExitReasonApplicabilityNoSend, "")
+				continue
+			}
+			c.ruleExecutors = narrowed.Who.Executors
+		}
 		alreadyBlocked := c.ID != "" && wireNoSend[c.ID]
 		if noSend, _ := wireGate.evaluate(c, false, settle.WireApplicability{}, opts, alreadyBlocked); noSend {
 			if c.ID != "" {
@@ -349,16 +359,6 @@ func nucleus4KResident(cands []Candidate, _ int, asOfDay string, wantTrace bool,
 			continue
 		}
 		if nucleus4KIsCatalogCandidate(c) {
-			probe := Entry{ruleExecutors: []string{"main", "leader"}}
-			if len(c.ruleExecutors) > 0 {
-				probe.Who = &settle.WireWho{Mode: settle.WireModeLimited, Executors: c.ruleExecutors}
-			}
-			narrowed, keep := applyRuleExecutorAllowlist(probe)
-			if !keep {
-				recordExcl(c, entry.ExitDispExcluded, entry.ExitReasonApplicabilityNoSend, "")
-				continue
-			}
-			c.ruleExecutors = narrowed.Who.Executors
 			c.Text = sceneCatalogTag + c.Text
 			extraPool = append(extraPool, c)
 			continue
@@ -533,7 +533,7 @@ func nucleus4KCheckPhase0Admission(c Candidate, asOfDay string, opts ResidentOpt
 	}
 	// Rule 3: domain and sensitive-subject admission (the latter still applies to pending).
 	dom := deriveCandidateDomain(c)
-	if hasNucleus4KSensitiveSubject(c.Subjects) || (!c.Pending && dom != "" && dom != WireDomainGeneral) {
+	if hasNucleus4KSensitiveSubject(c.Subjects) || (dom != "" && dom != WireDomainGeneral && (!c.Pending || dom != WireDomainWork)) {
 		return entry.ExitDispRecallOnly, entry.ExitReasonNucleus4KDomainRecallOnly, "", false
 	}
 	return "", "", "", true
