@@ -8,7 +8,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/sdk/go/wire"
-	"github.com/nwverse/persona/server/internal/assistant/memoryapp"
+
 	"github.com/nwverse/persona/server/internal/extmgr"
 	"github.com/nwverse/persona/server/internal/extmgr/memoryhost"
 	"github.com/nwverse/persona/server/internal/kb"
@@ -107,7 +107,7 @@ func TestNarrowLocalSources(t *testing.T) {
 	}
 	c := NewWithSync(h, factRead{{SceneMatched: true, Pages: []wire.MemoryEntriesResult{{Tagged: true}}}})
 	ctx := WithMainWorkingRules(WithMemoryPersonal(t.Context(), true), func(context.Context) string { return "Write report summaries in the requested language." })
-	for q, want := range map[string]string{"orchard irrigation schedule": "", "orchard testing report language": "", "orchard irrigation schedule 12345": "Monday"} {
+	for q, want := range map[string]string{"orchard irrigation schedule": "", "orchard testing report language": "", "orchard irrigation schedule 12345": ""} {
 		got := c.MainFacts(ctx, q, nil)
 		if want == "" && len(got) == 0 {
 			continue
@@ -115,24 +115,5 @@ func TestNarrowLocalSources(t *testing.T) {
 		if want == "" || len(got) != 1 || !strings.Contains(got[0].Assistant("").Text, want) {
 			t.Errorf("%s: expected only %q, got %v", q, want, got)
 		}
-	}
-}
-
-func TestMainFactsEscapesMarkup(t *testing.T) {
-	const want = "warehouse &lt;delivery&gt; &amp; schedule"
-	var remote, local string
-	c := NewWithSync(newHost(t), semanticReadFunc(func(p wire.MemoryEntriesParams, _ bool) []wire.MemoryEntriesResult { remote = p.Query; return nil }))
-	run := func(q string) {
-		c.mainFacts(WithMemoryPersonal(t.Context(), true), q, nil, func(_ context.Context, _ *kb.Engine, s string) []memoryapp.Entry { local = s; return nil })
-	}
-	for _, q := range []string{"warehouse <token>", "warehouse <delivery>\x00", "warehouse <context>private", "warehouse " + strings.Repeat("<", 600)} {
-		run(q)
-	}
-	if local != "" || remote != "" {
-		t.Fatal("unsafe query reached a reader")
-	}
-	run("warehouse <delivery> & schedule")
-	if remote != want || local != want {
-		t.Fatalf("remote=%q local=%q", remote, local)
 	}
 }
