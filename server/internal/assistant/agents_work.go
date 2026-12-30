@@ -3,6 +3,7 @@ package assistant
 import (
 	"context"
 	"errors"
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -29,12 +30,10 @@ import (
 // on the session lists), the cards among the snapshot's interactions (answered with manager.action); what the manager
 // sends an agent goes through device.call session.send.
 
-// TriageSwitches turn the triage and each of its actions on, all off until the user turns them on (Settings › Session Triage,
-// settings agents.triage): the triage calls a model on every stopped turn, and a "Continue" or a wake runs a turn of the
-// agent on its own model (docs/assistant/agent-work.md "Switches").
+// TriageSwitches controls session check-ins. Only the token-free reply reminder defaults to on.
 type TriageSwitches struct {
 	Enabled      bool `json:"enabled"`       // triage stopped turns: the lists' line, done no longer unread
-	AutoContinue bool `json:"auto_continue"` // "Continue" after a transient model error, and once a usage limit reset
+	AutoContinue bool `json:"auto_continue"` // "Continue" once a usage limit resets
 	Wake         bool `json:"wake"`          // wake agents whose wait should be over
 	Decide       bool `json:"decide"`        // cards for what the user is to decide
 	ToolLoop     bool `json:"tool_loop"`     // detect repeated tool calls while a turn runs
@@ -51,19 +50,16 @@ type TriageSwitches struct {
 	// ReplyReminderMinutes: after how long since the user looked. 0: 30 (a PUT with 0 keeps it, a negative one clears it).
 	ReplyReminderMinutes int `json:"reply_reminder_minutes,omitempty"`
 	// TransientRetry: "Continue" after a transient model error, with bounded attempts and backoff.
-	// A rule with no triage model call, independent of Enabled and on when unset.
+	// A rule with no triage model call, independent of Enabled and off when unset.
 	TransientRetry *bool `json:"transient_retry,omitempty"`
 }
 
-// transientOn: a transient model error is continued automatically (the switch unset counts as on).
-func (sw TriageSwitches) transientOn() bool { return sw.TransientRetry == nil || *sw.TransientRetry }
+func (sw TriageSwitches) transientOn() bool { return set(sw.TransientRetry) }
 
 // active: the manager follows stopped turns at all: the triage, or only the transient errors it continues.
 func (sw TriageSwitches) active() bool { return sw.Enabled || sw.transientOn() }
 
-// wakes: w's pending wake still goes under sw. A transient error's "Continue" is transient_retry's alone; everything
-// else needs the main switch, then closeout_ask for a status question, auto_continue for a usage limit's continue and
-// wake for a wait's wake.
+// Only transient retries can wake a session independently of the main switch.
 func (sw TriageSwitches) wakes(w proto.WorkState) bool {
 	switch {
 	case w.CloseoutAsk == closeoutAskPending:
@@ -483,8 +479,8 @@ func workRetiredForTurn(w proto.WorkState, turnAt time.Time) bool {
 }
 
 func retiredRetry(c proto.Session, e db.SessionWork) (db.SessionWork, bool) {
-	failure, _ := latestTurnError(c)
-	return agentdelivery.RetiredRetry(c, e, failure, transientRateLimited(c))
+	failure, _ := models.LatestTurnError(c)
+	return agentdelivery.RetiredRetry(c, e, failure, models.TransientRateLimited(c))
 }
 
 // loadWork reads session_work back (once; false while it cannot be read). A card the hub still has up (only the

@@ -23,14 +23,14 @@ const (
 // scopeSources maps every candidate reference to the projects it draws on.
 // A nil list marks a reference that no worker may read in any state.
 var scopeSources = map[string][]string{
-	"project:beta": {"beta"}, "project:gamma": {"gamma"}, "project:bare": nil, "project:restricted": nil, "project:missing": nil,
+	"project:beta": {"beta"}, "project:gamma": {"gamma"}, "project:bare": nil, "project:restricted": nil, "project:merged": nil, "project:missing": nil,
 	"shared:" + scopeGeneralDoc: {}, "shared:" + scopeBetaDoc: {"beta"}, "shared:" + scopeMixedDoc: {"beta", "gamma"},
 	"remember-" + scopeGeneralDoc: nil, "external:foreign.md": nil, "person:beta": nil, "chat:beta": nil, "": nil,
 }
 
 // scopeState is the live host state: how each project stands and which notes are shared.
 type scopeState struct {
-	Projects map[string]string // open, local, ignored or merged
+	Projects map[string]string // open, local or ignored
 	Unshared []string          // documents without a worker grant
 }
 
@@ -75,10 +75,13 @@ var scopeDocs = map[string][]string{scopeGeneralDoc: nil, scopeBetaDoc: {"beta"}
 func newScopeFixture(t *testing.T) scopeFixture {
 	t.Helper()
 	f := scopeFixture{newHost(t).e}
-	for _, slug := range []string{"beta", "gamma", "bare", "restricted"} {
+	for _, slug := range []string{"beta", "gamma", "bare", "restricted", "merged"} {
 		p := &kb.Project{Slug: slug, Name: slug, Status: "active"}
-		if slug == "restricted" { // Sensitivity only accumulates, so it is not a toggled state.
+		switch slug { // Ordinary writes never undo these two, so they are not toggled states.
+		case "restricted":
 			p.SensitiveCategories = []string{"health"}
+		case "merged":
+			p.Status = "merged"
 		}
 		if err := f.e.Store.PutProject(p); err != nil {
 			t.Fatal(err)
@@ -99,7 +102,7 @@ func (f scopeFixture) apply(t rapid.TB, s scopeState) {
 		switch mode {
 		case "local":
 			p.LocalOnly = true
-		case "ignored", "merged":
+		case "ignored":
 			p.Status = mode
 		}
 		if err := f.e.Store.PutProject(p); err != nil {
@@ -130,7 +133,7 @@ func (f scopeFixture) apply(t rapid.TB, s scopeState) {
 	}
 	for slug, mode := range s.Projects {
 		p, ok := f.e.Store.Project(slug)
-		if !ok || p.LocalOnly != (mode == "local") || (p.Status == "active") != (mode != "ignored" && mode != "merged") {
+		if !ok || p.LocalOnly != (mode == "local") || (p.Status == "active") != (mode != "ignored") {
 			t.Fatalf("fixture project %s is not %s: %+v", slug, mode, p)
 		}
 	}
@@ -166,7 +169,7 @@ func (f scopeFixture) check(t rapid.TB, s scopeState, in scopeEntry) ([]string, 
 
 func drawScopeState(t *rapid.T, label string) scopeState {
 	// Half the projects stay open, so mixed and fully open entries both occur.
-	mode := rapid.SampledFrom([]string{"open", "open", "open", "open", "open", "local", "ignored", "merged"})
+	mode := rapid.SampledFrom([]string{"open", "open", "open", "open", "open", "local", "local", "ignored"})
 	return scopeState{
 		Projects: map[string]string{"beta": mode.Draw(t, label+" beta"), "gamma": mode.Draw(t, label+" gamma")},
 		Unshared: rapid.SliceOfNDistinct(rapid.SampledFrom([]string{scopeGeneralDoc, scopeBetaDoc, scopeMixedDoc}), 0, 2, rapid.ID).Draw(t, label+" unshared"),
@@ -184,7 +187,7 @@ func drawScopeEntry(t *rapid.T) scopeEntry {
 	slices.Sort(open)
 	slices.Sort(all)
 	ref := rapid.OneOf(rapid.SampledFrom(open), rapid.SampledFrom(open), rapid.SampledFrom(all))
-	slug := rapid.SampledFrom([]string{"beta", "gamma", "restricted", "missing"})
+	slug := rapid.SampledFrom([]string{"beta", "gamma", "restricted", "merged", "missing"})
 	return scopeEntry{
 		Refs:        rapid.SliceOfN(ref, 1, 4).Draw(t, "refs"),
 		Tags:        rapid.SliceOfN(slug, 0, 2).Draw(t, "tags"),

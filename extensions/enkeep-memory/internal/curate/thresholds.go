@@ -95,6 +95,9 @@ func Settle(s *store.State, e *entry.Entry, t Tally, today string) (d Decision, 
 	if e.Status == entry.Retired || !e.Live() && e.Status != "" {
 		return Decision{e.Status, "not live"}, false
 	}
+	if entry.PastCommitmentGrace(e, today) {
+		return Decision{entry.Dormant, "commitment deadline grace period ended"}, false
+	}
 	// History-era isolation: an entry whose evidence is entirely era=history must
 	// never reach Stable through the legacy curate.Settle shortcuts — frequency
 	// promotion, SelfFact/PersonFact, the durable flag, oneShot, or the Clock A
@@ -173,6 +176,9 @@ func Settle(s *store.State, e *entry.Entry, t Tally, today string) (d Decision, 
 		}
 	}
 
+	if s.SecondaryObservation(e) || s.NeedsCorroboration(e, len(t.For)) {
+		return Decision{entry.Candidate, "awaiting independent primary evidence"}, false
+	}
 	if e.Origin == entry.Seed {
 		// A seed: user-confirmed trust-level seeds take effect immediately while legacy
 		// seeds (empty TrustLevel) wait for seedMinDays corroboration.
@@ -303,6 +309,9 @@ func settleScopedAfterTime(s *store.State, e *entry.Entry, t Tally, today string
 	if !e.Live() && e.Status != "" {
 		return Decision{e.Status, "not live"}, false
 	}
+	if entry.PastCommitmentGrace(e, today) {
+		return Decision{entry.Dormant, "commitment deadline grace period ended"}, false
+	}
 
 	clock := s.EntryClockOf(e)
 	recent := recentDays(s, today, recentActiveDays)
@@ -328,6 +337,9 @@ func settleScopedAfterTime(s *store.State, e *entry.Entry, t Tally, today string
 	}
 
 	confirmed := e.Pinned || userConfirmed(e)
+	if s.SecondaryObservation(e) || s.NeedsCorroboration(e, len(t.For)) {
+		return Decision{entry.Candidate, "awaiting independent primary evidence"}, false
+	}
 	if e.Origin == entry.Seed {
 		if strings.EqualFold(strings.TrimSpace(e.TrustLevel), entry.SeedTrustUserConfirmed) {
 			return Decision{entry.Stable, "user-confirmed seed"}, false
