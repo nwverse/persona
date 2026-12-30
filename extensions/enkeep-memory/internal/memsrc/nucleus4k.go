@@ -170,8 +170,8 @@ func nucleus4KMainLeaderOnly(w *settle.WireWho) bool {
 
 // VerifyZeroLossPool evaluates the four zero-loss invariants comparing
 // baselineActiveIDs against the complete nucleus4k memory.entries pool:
-//   - Standing hygiene: zero life/health domain, zero where.mode=="limited",
-//     and zero tools-facet entries in the standing nucleus;
+//   - Standing hygiene: zero life/health domain, and zero limited-where or
+//     tools-facet entries outside the pending-correction segment;
 //   - Zero loss & recall rank floor: baselineStandingCount > 0, every baseline
 //     standing ID is present in standing or active recall, and every migrated
 //     active recall entry carries rank >= Nucleus4KDemotedRankMin (760);
@@ -189,6 +189,7 @@ func VerifyZeroLossPool(baselineActiveIDs []string, pool []Entry, activeSources 
 	for _, e := range pool {
 		if e.Standing {
 			standingByID[e.ID] = e
+			pendingSegment := strings.HasPrefix(e.Text, pendingCorrectionTag)
 			dom := strings.ToLower(strings.TrimSpace(e.Domain))
 			if dom == "" {
 				dom = deriveWireDomain(nil, e)
@@ -196,10 +197,10 @@ func VerifyZeroLossPool(baselineActiveIDs []string, pool []Entry, activeSources 
 			if dom == WireDomainLife || dom == WireDomainHealth {
 				rep.StandingLifeOrHealthCount++
 			}
-			if e.Where != nil && strings.EqualFold(strings.TrimSpace(e.Where.Mode), settle.WireModeLimited) {
+			if !pendingSegment && e.Where != nil && strings.EqualFold(strings.TrimSpace(e.Where.Mode), settle.WireModeLimited) {
 				rep.StandingLimitedWhereCount++
 			}
-			if strings.EqualFold(strings.TrimSpace(e.Facet), string(entry.Tools)) {
+			if !pendingSegment && strings.EqualFold(strings.TrimSpace(e.Facet), string(entry.Tools)) {
 				rep.StandingToolsFacetCount++
 			}
 			standingCands = append(standingCands, Candidate{
@@ -528,7 +529,8 @@ func nucleus4KCheckPhase0Admission(c Candidate, asOfDay string, opts ResidentOpt
 		return entry.ExitDispRecallOnly, entry.ExitReasonNucleus4KToolsRecallOnly, "", false
 	}
 	// Rule 2: non-universal where (limited/scoped) -> dynamic recall only.
-	if !c.Pending && !nucleus4KWhereUniversal(c, asOfDay, opts) {
+	whereUniversal, limitedWhereDelivered := nucleus4KWhereUniversal(c, asOfDay, opts)
+	if !whereUniversal && (!c.Pending || !limitedWhereDelivered) {
 		return entry.ExitDispRecallOnly, entry.ExitReasonNucleus4KScopedRecallOnly, "", false
 	}
 	// Rule 3: domain and sensitive-subject admission (the latter still applies to pending).
@@ -577,20 +579,36 @@ func nucleus4KIsGeneralOverviewProfile(c Candidate) bool {
 		strings.HasPrefix(c.ID, "ov:profile:")
 }
 
-// nucleus4KWhereUniversal checks the pure generic location admission rule on the
-// single production path (Scope + applicability fold): scoped or limited entries
-// stay in dynamic recall.
-func nucleus4KWhereUniversal(c Candidate, asOfDay string, opts ResidentOptions) bool {
-	if sc := strings.ToLower(strings.TrimSpace(c.Scope)); sc != "" && sc != "global" && sc != "any" {
-		return false
-	}
+// nucleus4KWhereUniversal checks the pure generic location admission rule on
+// the single production path (Scope + applicability fold). Its second result
+// says a limited where can actually be delivered by an active wire fold.
+func nucleus4KWhereUniversal(c Candidate, asOfDay string, opts ResidentOptions) (bool, bool) {
 	if c.ApplicabilityReading != nil {
-		w := memsrcFoldForWire(opts.ClaimsSource, c.ID, *c.ApplicabilityReading, c.ApplicabilityCorrections, asOfDay, false)
-		if w.Where.Mode == settle.WireModeLimited {
-			return false
+		readingScoped := false
+		for _, g := range c.ApplicabilityReading.Groups {
+			if g.App.Place.Value == settle.TriLimited && len(g.App.Place.LimitedTo) > 0 {
+				readingScoped = true
+			}
+		}
+		foldOpts := WireFoldOptions{Source: opts.ClaimsSource, Now: asOfDay}
+		if opts.WireFoldOptions != nil {
+			foldOpts = *opts.WireFoldOptions
+		}
+		w := foldReadingForWire(c.ID, *c.ApplicabilityReading, c.ApplicabilityCorrections, nil, foldOpts, nil, false)
+		if w.NoSend {
+			return false, false
+		}
+		if w.Where != nil && w.Where.Mode == settle.WireModeLimited {
+			return false, opts.WireApplicabilityActive
+		}
+		if readingScoped && (w.Where == nil || w.Where.Mode != settle.WireModeAny) {
+			return false, false
 		}
 	}
-	return true
+	if sc := strings.ToLower(strings.TrimSpace(c.Scope)); sc != "" && sc != "global" && sc != "any" {
+		return false, false
+	}
+	return true, false
 }
 
 // arbitrateConflictingStanding detects mutually exclusive standing rules on the
