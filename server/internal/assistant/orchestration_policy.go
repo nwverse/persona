@@ -529,6 +529,24 @@ func (s *Service) runtimeLeadEligible(ctx context.Context, id string) bool {
 	return seat.IsSpace() || seat.IsDirection() && s.validateSupervisorLead(ctx, id) == nil
 }
 
+func (b *todoBook) backlogCandidates(self, excludeTodoID, taskDir string, leaders []string, now time.Time) []Todo {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return todobook.BacklogCandidates(b.todos, self, excludeTodoID, taskDir, leaders, now)
+}
+
+func (b *todoBook) busyWorkItems() []todobook.BusyWorkItem {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return todobook.BusyWorkItems(b.todos)
+}
+
+func (b *todoBook) patrolTasks() []Todo {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return todobook.PatrolTasks(b.todos)
+}
+
 func (s *Service) collectSupervisorBacklog(ctx context.Context, self, excludeTodoID string) ([]Todo, int, int) {
 	if err := s.ensureTodosLoaded(ctx); err != nil {
 		return nil, 0, 0
@@ -543,18 +561,7 @@ func (s *Service) collectSupervisorBacklog(ctx context.Context, self, excludeTod
 		taskProject = strings.TrimSpace(d.Project)
 	}
 	leaders := s.settings(ctx).Leaders
-	s.todos.mu.RLock()
-	var candidates []Todo
-	for _, todo := range s.todos.todos {
-		if todo == nil || todo.ID == excludeTodoID || todo.DoneAt != nil || todo.Cancelled() || todo.IsConcern() || todo.StartError != "" ||
-			(todo.SomedayUntil != nil && todo.SomedayUntil.After(now)) || todobook.TodoHasActiveAgent(*todo) ||
-			(todo.Supervision != nil && (todo.Supervision.Parking() != nil || todo.Supervision.State == todobook.ReviewNeedsUser || todo.Supervision.Waits != nil)) ||
-			!todoMatchesSupervisorDirection(*todo, self, taskDir, leaders) {
-			continue
-		}
-		candidates = append(candidates, copyTodoLocked(todo))
-	}
-	s.todos.mu.RUnlock()
+	candidates := s.todos.backlogCandidates(self, excludeTodoID, taskDir, leaders, now)
 	var ready []Todo
 	for _, todo := range candidates {
 		if readiness, err := s.readTodoReadiness(ctx, todo, PlanTask{}, false); err == nil && readiness.ready() {
@@ -614,14 +621,11 @@ func (s *Service) scheduledWorkQueueBlock(ctx context.Context, sessionID string)
 		return ""
 	}
 	_ = s.ensureTodosLoaded(ctx)
-	var active []autonomy.WorkQueueItem
-	s.todos.mu.RLock()
-	for _, todo := range s.todos.todos {
-		if todo != nil && todo.DoneAt == nil && !todo.Cancelled() && !directionIdle(todo) && todobook.TodoHasActiveAgent(*todo) {
-			active = append(active, autonomy.NewWorkQueueItem(todo.ID, todo.Title, "", "", 48).WithTimestamp(todo.CreatedAt))
-		}
+	activeRows := s.todos.busyWorkItems()
+	active := make([]autonomy.WorkQueueItem, 0, len(activeRows))
+	for _, item := range activeRows {
+		active = append(active, autonomy.NewWorkQueueItem(item.ID, item.Title, "", "", 48).WithTimestamp(item.CreatedAt))
 	}
-	s.todos.mu.RUnlock()
 	autonomy.SortWorkQueueItems(active)
 	var queued []autonomy.WorkQueueItem
 	for _, p := range s.queueCandidatePlans(ctx) {
@@ -691,15 +695,7 @@ func (s *Service) patrolWorkQueueLines(ctx context.Context, now time.Time) []str
 		name string
 	}
 	targets := map[string]target{}
-	var todos []Todo
-	s.todos.mu.RLock()
-	for _, todo := range s.todos.todos {
-		if todo != nil && todo.DoneAt == nil && !todo.Cancelled() && !todo.IsConcern() && !isAskTodo(todo.ID) &&
-			strings.TrimSpace(todo.MergedInto) == "" && effectiveTodoItemType(*todo, false) != db.ItemTypePersonal {
-			todos = append(todos, *todo)
-		}
-	}
-	s.todos.mu.RUnlock()
+	todos := s.todos.patrolTasks()
 	candidates := make([]autonomy.PatrolCandidate, 0, len(todos))
 	for _, t := range todos {
 		ownerless := t.StartError == "" && (t.SomedayUntil == nil || !t.SomedayUntil.After(now)) && !todoHeld(t, cfg)

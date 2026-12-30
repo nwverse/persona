@@ -181,17 +181,18 @@ func (s *Service) rearmRolePipelineTimeouts(ctx context.Context) {
 	if !s.rolePipelineOn(ctx) {
 		return
 	}
-	s.todos.mu.RLock()
-	ids := make([]string, 0, len(s.todos.todos))
-	for id := range s.todos.todos {
-		ids = append(ids, id)
-	}
-	s.todos.mu.RUnlock()
+	ids := s.todos.pipelineScanIDs()
 	for id := range rolepipeline.LoadMissing(ctx, rolePipelineStoreHost{s}, ids) {
 		if p := s.rolePipelines.Cached(id); p != nil {
 			rolepipeline.ScheduleReceiptNudge(ctx, s.roleLinks(id), p)
 		}
 	}
+}
+
+func (b *todoBook) pipelineScanIDs() []string {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return todobook.PipelineScanIDs(b.todos)
 }
 
 // saveRolePipeline writes with compare-and-set on expected revision and returns the new revision.

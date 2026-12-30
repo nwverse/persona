@@ -29,9 +29,6 @@
 (*Service).agyUnlinkedDetail: mu
 (*Service).autoLinkTodos: mu
 (*Service).autopullDirectionActive: mu
-(*Service).autopullDirectionBoundRepos: mu
-(*Service).autopullGroupActive: mu
-(*Service).autopullReplenishQuality: mu
 (*Service).availOpenTasks: mu
 (*Service).cachedDirectorySessionSupervised: mu
 (*Service).changeDecisionDismissalLocked: mu
@@ -42,7 +39,6 @@
 (*Service).checkPiecesNow: mu
 (*Service).ciClosedTodo: mu
 (*Service).claimSourceReport: mu
-(*Service).classifyAutopullDirectionTodos: mu
 (*Service).clearDoneProgress: mu
 (*Service).clearTodoExternalRun: mu
 (*Service).closeStalledTask: mu
@@ -51,7 +47,6 @@
 (*Service).clubAgentRunOf: mu
 (*Service).collectSelfCheckAutoReviewBlocked: mu
 (*Service).collectSelfCheckStalled: mu
-(*Service).collectSupervisorBacklog: mu
 (*Service).commitExpiredQuestionAnswer: mu
 (*Service).completedTodo: mu
 (*Service).copyTreeTodosLocked: mu
@@ -61,7 +56,6 @@
 (*Service).deleteConversationWithOptions: mu
 (*Service).digestEntryRecheck: mu
 (*Service).directionCountLocked: mu
-(*Service).directionHasOwnerBoostedReady: mu
 (*Service).directionTodoOps: mu
 (*Service).directionTreeTodos: mu
 (*Service).directionTreeWake: mu
@@ -116,7 +110,6 @@
 (*Service).otherTodoOwnsNamedSession: mu
 (*Service).overlapCandidateTodos: mu
 (*Service).overviewTodos: mu
-(*Service).patrolWorkQueueLines: mu
 (*Service).planPresentation: mu
 (*Service).planSourceReport: mu
 (*Service).pollClubAgentRuns: mu
@@ -133,7 +126,6 @@
 (*Service).readTodoDisplays: mu
 (*Service).readTodoImageScreenshot: mu
 (*Service).realPartOfChildren: mu
-(*Service).rearmRolePipelineTimeouts: mu
 (*Service).reconcileCodexGoalsForMachine: mu
 (*Service).reconcileSnapshot: mu
 (*Service).recordCriterionObservation: mu
@@ -155,7 +147,6 @@
 (*Service).rollbackResumeTodo: mu
 (*Service).runsOfReviewer: mu
 (*Service).scanPlanRepositoryDuplicates: mu
-(*Service).scheduledWorkQueueBlock: mu
 (*Service).segmentTodos: mu
 (*Service).sessionGoalWait: mu
 (*Service).sessionHasOpenResponsibleTodo: mu
@@ -174,7 +165,6 @@
 (*Service).spaceLinksOf: mu
 (*Service).spaceTakeRefused: mu
 (*Service).spawnedTaskAgentStillEligible: mu
-(*Service).staleOpenTodos: mu
 (*Service).staleRuntimeExternalWork: mu
 (*Service).supersededCutoffs: mu
 (*Service).supersededStillLinked: mu
@@ -234,9 +224,12 @@
 (*Service).writeTodoAgentMembership: mu
 (*Service).writeTodoTopology: mu
 (*entrySourcesHost).CardTodoScope: mu
+(*todoBook).activeGroupTasks: mu
 (*todoBook).activeReuseCandidates: mu
 (*todoBook).activeTodoForSession: mu
 (*todoBook).afterCycleReachable: mu
+(*todoBook).backlogCandidates: mu
+(*todoBook).busyWorkItems: mu
 (*todoBook).cardCancellation: mu
 (*todoBook).closedWakeIDs: mu
 (*todoBook).cwdReuseCandidates: mu
@@ -247,6 +240,7 @@
 (*todoBook).findingTargets: mu
 (*todoBook).followUpsHeld: mu
 (*todoBook).handoffRefs: mu
+(*todoBook).hasBoostedReady: mu
 (*todoBook).hasChildren: mu
 (*todoBook).hasOpenSupervised: mu
 (*todoBook).hasRequestGate: mu
@@ -262,11 +256,17 @@
 (*todoBook).openDuplicates: mu
 (*todoBook).openSessionTask: mu
 (*todoBook).openSupervisedTaskID: mu
+(*todoBook).openTodoSnapshots: mu
 (*todoBook).parkedSession: mu
+(*todoBook).patrolTasks: mu
 (*todoBook).pendingDecisionInputs: mu
+(*todoBook).pipelineScanIDs: mu
 (*todoBook).planRequestGate: mu
 (*todoBook).promiseCovered: mu
+(*todoBook).pullCandidates: mu
+(*todoBook).qualityRecords: mu
 (*todoBook).receivedFindings: mu
+(*todoBook).repoTaskIDs: mu
 (*todoBook).rerouted: mu
 (*todoBook).resident: mu
 (*todoBook).resourceLockCount: mu

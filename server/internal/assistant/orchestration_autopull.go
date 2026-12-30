@@ -687,37 +687,17 @@ func (s *Service) autopullGroupActive(g admissionline.GroupCap, sessionsByMachin
 	if m.Empty() {
 		return 0
 	}
-	type linked struct {
-		id     string
-		agents []TodoAgent
-	}
-	var open []linked
-	s.todos.mu.RLock()
-	for _, t := range s.todos.todos {
-		if t == nil || t.DoneAt != nil || t.Cancelled() || directionIdle(t) {
-			continue
-		}
-		var agents []TodoAgent
-		for _, a := range t.Agents {
-			if a.Active() {
-				agents = append(agents, a)
-			}
-		}
-		if len(agents) > 0 {
-			open = append(open, linked{t.ID, agents})
-		}
-	}
-	s.todos.mu.RUnlock()
+	open := s.todos.activeGroupTasks()
 
 	// As in groupCountLocked, a pool group leaves out work another pool started (pool_owners.go).
 	var tasks [][]autopull.LinkedAgent
 	for _, t := range open {
 		owner := ""
 		if g.Pool() != "" {
-			owner = s.todoPool(t.id)
+			owner = s.todoPool(t.ID)
 		}
 		var agents []autopull.LinkedAgent
-		for _, a := range t.agents {
+		for _, a := range t.Agents {
 			if g.Pool() != "" && !m.AllowsOwner(cmp.Or(owner, s.sessionOwnerPool(s.canonical(a.MachineID), a.SessionID))) {
 				continue
 			}
@@ -898,33 +878,11 @@ func (s *Service) classifyAutopullDirectionTodos(ctx context.Context, cfg Settin
 		return out
 	}
 
-	s.todos.mu.RLock()
-	var candidates, nonReadyIDs []Todo
-	for _, todo := range s.todos.todos {
-		if todo == nil || !todoMatchesSupervisorDirection(*todo, dir.id, dir.id, cfg.Leaders) {
-			continue
-		}
-		if todo.DoneAt != nil || todo.Cancelled() || todo.IsConcern() || isAskTodo(todo.ID) || strings.TrimSpace(todo.MergedInto) != "" {
-			continue
-		}
-		out.openCount++
-		if (todo.Supervision != nil && (todo.Supervision.State == todobook.ReviewNeedsUser || todo.Supervision.Waits != nil)) ||
-			(todo.WaitState != nil && todo.WaitState.WaitingOn == assistantwire.WaitUser) {
-			out.hasPendingDecision = true
-		}
-		// Evaluate structural readiness before copyTodoLocked so unaligned Supervision.Criteria
-		// are checked verbatim before Supervision.clone() runs db.AlignTodoCriteria.
-		if autopullTodoStructurallyReady(*todo, cfg.Permissions.SavedPolicy(), now) {
-			candidates = append(candidates, copyTodoLocked(todo))
-			continue
-		}
-		nonReadyIDs = append(nonReadyIDs, Todo{ID: todo.ID, PlanID: todo.PlanID, Agents: slices.Clone(todo.Agents)})
-		phase := strings.TrimSpace(string(todo.Phase))
-		if !todobook.TodoHasActiveAgent(*todo) && !todo.PlanPending && (phase == "" || todo.Phase == assistantwire.TaskPhaseWaiting) {
-			out.restOrExternalCount++
-		}
-	}
-	s.todos.mu.RUnlock()
+	set := s.todos.pullCandidates(dir.id, cfg.Leaders, cfg.Permissions.SavedPolicy(), now)
+	out.openCount = set.OpenCount
+	out.hasPendingDecision = set.HasPendingDecision
+	candidates, nonReadyIDs := set.Ready, set.NonReady
+	out.restOrExternalCount = set.RestOrExternal
 
 	if out.openCount == 0 {
 		return out
@@ -959,16 +917,37 @@ func (s *Service) classifyAutopullDirectionTodos(ctx context.Context, cfg Settin
 }
 
 func (s *Service) directionHasOwnerBoostedReady(dirID string, cfg Settings, now time.Time) bool {
-	s.todos.mu.RLock()
-	defer s.todos.mu.RUnlock()
-	for _, todo := range s.todos.todos {
-		if todo != nil && todo.OwnerRequested && !todo.OwnerPriorityOverride &&
-			todoMatchesSupervisorDirection(*todo, dirID, dirID, cfg.Leaders) &&
-			autopullTodoStructurallyReady(*todo, cfg.Permissions.SavedPolicy(), now) {
-			return true
-		}
-	}
-	return false
+	return s.todos.hasBoostedReady(dirID, cfg.Leaders, cfg.Permissions.SavedPolicy(), now)
+}
+
+func (b *todoBook) hasBoostedReady(dirID string, leaders []string, policy string, now time.Time) bool {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return todobook.HasBoostedReady(b.todos, dirID, leaders, policy, now)
+}
+
+func (b *todoBook) pullCandidates(dirID string, leaders []string, policy string, now time.Time) todobook.PullCandidateSet {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return todobook.PullCandidates(b.todos, dirID, leaders, policy, now)
+}
+
+func (b *todoBook) activeGroupTasks() []todobook.ActiveGroupTask {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return todobook.ActiveGroupAgents(b.todos)
+}
+
+func (b *todoBook) repoTaskIDs(dirID string, leaders []string) []string {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return todobook.RepoTaskIDs(b.todos, dirID, leaders)
+}
+
+func (b *todoBook) qualityRecords(dirID string, leaders []string, now time.Time) []autopull.QualityRecord {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return todobook.QualityRecords(b.todos, dirID, leaders, now)
 }
 
 func autopullTodoStructurallyReady(t Todo, policy string, now time.Time) bool {
@@ -1135,17 +1114,7 @@ func (s *Service) autopullDirectionBoundRepos(ctx context.Context, dir autopullD
 	}
 
 	leaders := s.settings(ctx).Leaders
-	s.todos.mu.RLock()
-	var todoIDs []string
-	for _, t := range s.todos.todos {
-		if t == nil || t.Cancelled() || t.IsConcern() || t.ItemType == db.ItemTypePersonal || !todoMatchesSupervisorDirection(*t, dir.id, dir.id, leaders) {
-			continue
-		}
-		if t.ID != "" {
-			todoIDs = append(todoIDs, t.ID)
-		}
-	}
-	s.todos.mu.RUnlock()
+	todoIDs := s.todos.repoTaskIDs(dir.id, leaders)
 
 	batch, _ := s.store().(todoRepositoryBatchStore)
 	single, _ := s.store().(todoRepositoryStore)
@@ -1200,25 +1169,7 @@ func (s *Service) autopullReplenishQuality(ctx context.Context, dirID string, no
 	}
 	s.autopull.EnsureReplenishLoaded(ctx, s.store(), s.logf)
 	leaders := s.settings(ctx).Leaders
-	s.todos.mu.RLock()
-	var records []autopull.QualityRecord
-	for _, t := range s.todos.todos {
-		if t == nil || t.IsConcern() || !todoMatchesSupervisorDirection(*t, dirID, dirID, leaders) {
-			continue
-		}
-		var supUpdated time.Time
-		if t.Supervision != nil {
-			supUpdated = t.Supervision.UpdatedAt
-		}
-		records = append(records, autopull.NewQualityRecord(
-			t.ID,
-			t.DoneAt != nil && !t.Cancelled() && t.DoneBy != db.DoneByCancelled && t.StartError == "",
-			autopull.HasReplenishMarker(t.Notes),
-			t.Cancelled() || t.CancelledAt != nil || t.DoneBy == db.DoneByCancelled || t.StartError != "" || (t.Supervision != nil && (t.Supervision.State == todobook.ReviewCancelled || t.Supervision.State == todobook.ReviewParked)) || (t.SomedayUntil != nil && t.SomedayUntil.After(now)),
-			t.CancelledAt, t.DoneAt, supUpdated, t.UpdatedAt, t.CreatedAt,
-		))
-	}
-	s.todos.mu.RUnlock()
+	records := s.todos.qualityRecords(dirID, leaders, now)
 	return s.autopull.ComputeQuality(dirID, records, now)
 }
 
