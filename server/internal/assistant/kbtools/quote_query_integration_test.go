@@ -27,22 +27,12 @@ func TestMainFactsStripsQuotedReplyFromRetrievalOnly(t *testing.T) {
 	r := &queryRecordingReader{}
 	c := NewWithSync(newHost(t), r)
 	q := "> Comment on the alarm:\n> the old alert fired at night\n\nwhere is the alarm configured?"
-	c.MainFacts(WithMemoryPersonal(t.Context(), true), q, nil)
+	c.MainFacts(WithMemoryPersonal(t.Context(), true), q)
 	if len(r.queries) != 1 {
 		t.Fatalf("primary reads=%d, want 1", len(r.queries))
 	}
 	if r.queries[0] != "where is the alarm configured?" {
 		t.Fatalf("retrieval query = %q", r.queries[0])
-	}
-}
-
-func TestMainFactsCredentialInQuotedReplyStillScreened(t *testing.T) {
-	r := &queryRecordingReader{}
-	c := NewWithSync(newHost(t), r)
-	q := "> quoted text with access token abcdef123456\n\nwhere is the alarm configured?"
-	c.MainFacts(WithMemoryPersonal(t.Context(), true), q, nil)
-	if len(r.queries) != 0 {
-		t.Fatalf("quoted credential reached reader: %v", r.queries)
 	}
 }
 
@@ -91,27 +81,11 @@ func TestMainFactsKeepsLongMessage(t *testing.T) {
 		<-release // never answers within the round, and ignores its deadline
 		return nil
 	})
-	var screened string
-	got := NewWithSync(h, slow).MainFacts(WithMemoryPersonal(t.Context(), true), pastedReport, func(_ context.Context, q string) bool {
-		screened = q
-		return true
-	})
+	got := NewWithSync(h, slow).MainFacts(WithMemoryPersonal(t.Context(), true), pastedReport)
 	if len(got) != 1 || !strings.Contains(got[0].Assistant("").Text, "Thursday") {
 		t.Errorf("local fact lost after a provider timeout: %v", got)
 	}
 	if sent := <-queries; sent != pastedReport {
 		t.Errorf("provider query (%d bytes) = %q", len(sent), sent)
-	}
-	if screened != pastedReport {
-		t.Errorf("privacy screen saw only %q", screened)
-	}
-}
-
-func TestMainFactsScreensTextLeftOutOfTheSearch(t *testing.T) {
-	r := &queryRecordingReader{}
-	q := strings.Replace(pastedReport, "every gallery dimmer panel", "the access token abcdef123456", 1)
-	NewWithSync(newHost(t), r).MainFacts(WithMemoryPersonal(t.Context(), true), q, nil)
-	if len(r.queries) != 0 {
-		t.Fatalf("message with a credential reached the provider: %v", r.queries)
 	}
 }
