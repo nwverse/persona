@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"os"
 	"sync"
 	"testing"
 
@@ -677,4 +678,174 @@ func (a *ambiguousSpeakerFakeKB) GetPerson(_ context.Context, id string) (speake
 		}
 	}
 	return speaker.Person{ID: id}, nil
+}
+
+// failFirstReadKB returns an error on the first ReadDay call for a unit and
+// delegates subsequent reads to the wrapped fakeKB.
+type failFirstReadKB struct {
+	*fakeKB
+	mu    sync.Mutex
+	calls map[string]int
+	err   error
+}
+
+func (f *failFirstReadKB) ReadDay(ctx context.Context, chatID, day string) (KBDay, error) {
+	key := chatID + "/" + day
+	f.mu.Lock()
+	f.calls[key]++
+	n := f.calls[key]
+	f.mu.Unlock()
+	if n == 1 {
+		return KBDay{}, f.err
+	}
+	return f.fakeKB.ReadDay(ctx, chatID, day)
+}
+
+// TestShortFragmentSkippedOnFreshReadAfterScanError verifies P2
+// (history-short-fresh-read): when the planning scan encounters a transient
+// ReadDay error and the execution path reads a short fragment, it skips
+// structurally without calling the model.
+func TestShortFragmentSkippedOnFreshReadAfterScanError(t *testing.T) {
+	hs, baseKB, q, items := setupExecutorStore(t, 1)
+	it := items[0]
+	baseKB.addDay(it.Chat, it.Day, []string{"09:00 Me: ok"}, "")
+	kb := &failFirstReadKB{
+		fakeKB: baseKB,
+		calls:  map[string]int{},
+		err:    errors.New("transient read failure"),
+	}
+
+	caller := &fakeCaller{failIfCalled: true}
+	rep, err := RunExecute(context.Background(), ExecDeps{Store: hs, KB: kb, Queue: q, Config: admissionTestConfig(ModePilot, caller, &memorySink{})})
+	if err != nil {
+		t.Fatalf("RunExecute: %v", err)
+	}
+	if rep.SkippedShortFragment != 1 || rep.ModelCalls != 0 || caller.calls.Load() != 0 {
+		t.Fatalf("report=%+v calls=%d, want skipped_short_fragment=1 model_calls=0", rep, caller.calls.Load())
+	}
+	if len(rep.Outcomes) != 1 || rep.Outcomes[0].Status != "skipped" || rep.Outcomes[0].Reason != SkipReasonShortFragment {
+		t.Fatalf("outcomes = %+v, want skipped/%s", rep.Outcomes, SkipReasonShortFragment)
+	}
+	if pending, _ := q.Pending(); len(pending) != 0 {
+		t.Fatalf("pending = %d, want 0 (durably skipped)", len(pending))
+	}
+	if got := readSkippedReasons(t, q)[QueueKey(it.Chat, it.Day, it.Fingerprint)]; got != SkipReasonShortFragment {
+		t.Fatalf("skip reason = %q, want %q", got, SkipReasonShortFragment)
+	}
+}
+
+// hookKB intercepts ReadDay and GetChatMeta so tests can inject a durable
+// queue-write failure right after RunExecute loads Pending().
+type hookKB struct {
+	*fakeKB
+	onReadDay     func(chatID, day string)
+	onGetChatMeta func(chatID string)
+}
+
+func (h *hookKB) ReadDay(ctx context.Context, chatID, day string) (KBDay, error) {
+	if h.onReadDay != nil {
+		h.onReadDay(chatID, day)
+	}
+	return h.fakeKB.ReadDay(ctx, chatID, day)
+}
+
+func (h *hookKB) GetChatMeta(ctx context.Context, chatID string) (KBMeta, error) {
+	if h.onGetChatMeta != nil {
+		h.onGetChatMeta(chatID)
+	}
+	return h.fakeKB.GetChatMeta(ctx, chatID)
+}
+
+// TestTerminalSkipWriteFailureRecordsErrorAndKeepsPending verifies P2
+// (history-skip-write-result): when queue.Skip fails to persist, counters are
+// not incremented, an error is recorded, and the item remains pending.
+func TestTerminalSkipWriteFailureRecordsErrorAndKeepsPending(t *testing.T) {
+	breakQueueLog := func(t *testing.T, qPath string) func() {
+		t.Helper()
+		origBytes, err := os.ReadFile(qPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Remove(qPath); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Mkdir(qPath, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		return func() {
+			_ = os.Remove(qPath)
+			_ = os.WriteFile(qPath, origBytes, 0o600)
+		}
+	}
+
+	t.Run("scan-missing-day-skip-write-failure", func(t *testing.T) {
+		hs, baseKB, q, items := setupExecutorStore(t, 1)
+		it := items[0]
+		baseKB.dayErr[it.Chat+"/"+it.Day] = ErrDayNotFound
+		qPath := q.Queue().Log().Path()
+		var restore func()
+		kb := &hookKB{
+			fakeKB: baseKB,
+			onReadDay: func(_, _ string) {
+				if restore == nil {
+					restore = breakQueueLog(t, qPath)
+				}
+			},
+		}
+
+		caller := &fakeCaller{failIfCalled: true}
+		rep, err := RunExecute(context.Background(), ExecDeps{Store: hs, KB: kb, Queue: q, Config: admissionTestConfig(ModePilot, caller, &memorySink{})})
+		if restore != nil {
+			restore()
+		}
+		if err != nil {
+			t.Fatalf("RunExecute: %v", err)
+		}
+		if rep.SkippedMissingDay != 0 {
+			t.Fatalf("skipped_missing_day = %d, want 0 when Skip write fails", rep.SkippedMissingDay)
+		}
+		if len(rep.Errors) == 0 {
+			t.Fatalf("expected error when Skip write fails, got none (report=%+v)", rep)
+		}
+		if pending, err := q.Pending(); err != nil || len(pending) != 1 {
+			t.Fatalf("pending = %d err=%v, want 1 (must remain pending)", len(pending), err)
+		}
+	})
+
+	t.Run("exec-bot-chat-skip-write-failure", func(t *testing.T) {
+		hs, baseKB, q, items := setupExecutorStore(t, 1)
+		it := items[0]
+		baseKB.metas[it.Chat] = KBMeta{ID: it.Chat, Name: "Build Bot", Kind: "bot"}
+		qPath := q.Queue().Log().Path()
+		var restore func()
+		kb := &hookKB{
+			fakeKB: baseKB,
+			onGetChatMeta: func(_ string) {
+				if restore == nil {
+					restore = breakQueueLog(t, qPath)
+				}
+			},
+		}
+
+		caller := &fakeCaller{failIfCalled: true}
+		rep, err := RunExecute(context.Background(), ExecDeps{Store: hs, KB: kb, Queue: q, Config: admissionTestConfig(ModePilot, caller, &memorySink{})})
+		if restore != nil {
+			restore()
+		}
+		if err != nil {
+			t.Fatalf("RunExecute: %v", err)
+		}
+		if rep.SkippedBotChat != 0 || rep.ModelCalls != 0 {
+			t.Fatalf("report = %+v, want skipped_bot_chat=0 model_calls=0", rep)
+		}
+		if len(rep.Outcomes) != 1 || rep.Outcomes[0].Status != "error" {
+			t.Fatalf("outcomes = %+v, want status=error when Skip write fails", rep.Outcomes)
+		}
+		if len(rep.Errors) == 0 {
+			t.Fatalf("expected error when Skip write fails, got none")
+		}
+		if pending, err := q.Pending(); err != nil || len(pending) != 1 {
+			t.Fatalf("pending = %d err=%v, want 1 (must remain pending)", len(pending), err)
+		}
+	})
 }

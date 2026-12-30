@@ -315,9 +315,9 @@ type ExecReport struct {
 	// SkippedShortFragment counts units whose visible message body is empty or
 	// below MinHistoryBodyRunes.
 	SkippedShortFragment int `json:"skipped_short_fragment,omitempty"`
-	Scanned          int `json:"scanned"`
-	Planned          int `json:"planned"`
-	Processed        int `json:"processed"`
+	Scanned              int `json:"scanned"`
+	Planned              int `json:"planned"`
+	Processed            int `json:"processed"`
 	// Committed counts units whose projection reached the sink, even if the
 	// later durable checkpoint/queue acknowledgement did not complete.
 	Committed        int `json:"committed"`
@@ -744,10 +744,12 @@ func RunExecute(ctx context.Context, deps ExecDeps) (*ExecReport, error) {
 	scanUnsafeArchiveSkips := 0
 	scanMissingDaySkips := 0
 	scanShortFragmentSkips := 0
-	recordTerminalSkip := func(it QueueItem, reason string) {
+	recordTerminalSkip := func(it QueueItem, reason string) bool {
 		if serr := queue.Skip(it, reason); serr != nil {
 			addError("skip queue item %s (%s): %v", QueueKey(it.Chat, it.Day, it.Fingerprint), reason, serr)
+			return false
 		}
+		return true
 	}
 	recordSkip := func(it QueueItem, reason string) {
 		if guardID == "" {
@@ -779,9 +781,12 @@ func RunExecute(ctx context.Context, deps ExecDeps) (*ExecReport, error) {
 						continue
 					}
 				}
-				recordTerminalSkip(it, SkipReasonMissingDay)
-				policySkipped[key] = true
-				scanMissingDaySkips++
+				if recordTerminalSkip(it, SkipReasonMissingDay) {
+					policySkipped[key] = true
+					scanMissingDaySkips++
+				} else {
+					signals[key] = QueuePrioritySignal{}
+				}
 				continue
 			}
 			addError("scan day for priority %s/%s: %v", it.Chat, it.Day, derr)
@@ -851,9 +856,12 @@ func RunExecute(ctx context.Context, deps ExecDeps) (*ExecReport, error) {
 				scanPrivacySkips++
 				continue
 			} else {
-				recordTerminalSkip(it, SkipReasonShortFragment)
-				policySkipped[key] = true
-				scanShortFragmentSkips++
+				if recordTerminalSkip(it, SkipReasonShortFragment) {
+					policySkipped[key] = true
+					scanShortFragmentSkips++
+				} else {
+					signals[key] = QueuePrioritySignal{}
+				}
 				continue
 			}
 		}
@@ -905,6 +913,7 @@ func RunExecute(ctx context.Context, deps ExecDeps) (*ExecReport, error) {
 	var unsafeArchiveSkips atomic.Int64
 	var refusalSkips atomic.Int64
 	var missingDaySkips atomic.Int64
+	var shortFragmentSkips atomic.Int64
 	var botChatSkips atomic.Int64
 	var noOwnerGroupSkips atomic.Int64
 	var memPeak atomic.Int64
@@ -1054,8 +1063,13 @@ func RunExecute(ctx context.Context, deps ExecDeps) (*ExecReport, error) {
 			if derr != nil {
 				if errors.Is(derr, ErrDayNotFound) {
 					commitMu.Lock()
-					recordTerminalSkip(it, SkipReasonMissingDay)
+					ok := recordTerminalSkip(it, SkipReasonMissingDay)
 					commitMu.Unlock()
+					if !ok {
+						oc.Status = "error"
+						oc.Error = "skip queue item (" + SkipReasonMissingDay + ") failed"
+						return oc
+					}
 					oc.Status = "skipped"
 					oc.Reason = SkipReasonMissingDay
 					missingDaySkips.Add(1)
@@ -1138,8 +1152,13 @@ func RunExecute(ctx context.Context, deps ExecDeps) (*ExecReport, error) {
 				if derr != nil {
 					if errors.Is(derr, ErrDayNotFound) {
 						commitMu.Lock()
-						recordTerminalSkip(it, SkipReasonMissingDay)
+						ok := recordTerminalSkip(it, SkipReasonMissingDay)
 						commitMu.Unlock()
+						if !ok {
+							oc.Status = "error"
+							oc.Error = "skip queue item (" + SkipReasonMissingDay + ") failed"
+							return oc
+						}
 						oc.Status = "skipped"
 						oc.Reason = SkipReasonMissingDay
 						missingDaySkips.Add(1)
@@ -1149,6 +1168,27 @@ func RunExecute(ctx context.Context, deps ExecDeps) (*ExecReport, error) {
 					oc.Error = derr.Error()
 					return oc
 				}
+			}
+			if visibleBodyRunes(day.Messages) < MinHistoryBodyRunes {
+				if removedLines > 0 {
+					recordSkip(it, skipReasonPrivacyNoVisibleLines)
+					oc.Status = "skipped"
+					oc.Reason = skipReasonPrivacyNoVisibleLines
+					privacySkips.Add(1)
+					return oc
+				}
+				commitMu.Lock()
+				ok := recordTerminalSkip(it, SkipReasonShortFragment)
+				commitMu.Unlock()
+				if !ok {
+					oc.Status = "error"
+					oc.Error = "skip queue item (" + SkipReasonShortFragment + ") failed"
+					return oc
+				}
+				oc.Status = "skipped"
+				oc.Reason = SkipReasonShortFragment
+				shortFragmentSkips.Add(1)
+				return oc
 			}
 			// One shared provenance value feeds BOTH the model input and the
 			// archive row below (same source as the live evidence stamping).
@@ -1170,8 +1210,13 @@ func RunExecute(ctx context.Context, deps ExecDeps) (*ExecReport, error) {
 					return oc
 				}
 				commitMu.Lock()
-				recordTerminalSkip(it, reason)
+				ok := recordTerminalSkip(it, reason)
 				commitMu.Unlock()
+				if !ok {
+					oc.Status = "error"
+					oc.Error = "skip queue item (" + reason + ") failed"
+					return oc
+				}
 				oc.Status = "skipped"
 				oc.Reason = reason
 				if reason == SkipReasonBotChat {
@@ -1504,6 +1549,7 @@ dispatch:
 	rep.SkippedUnsafeArchive += int(unsafeArchiveSkips.Load())
 	rep.SkippedByRefusal += int(refusalSkips.Load())
 	rep.SkippedMissingDay += int(missingDaySkips.Load())
+	rep.SkippedShortFragment += int(shortFragmentSkips.Load())
 	rep.SkippedBotChat += int(botChatSkips.Load())
 	rep.SkippedNoOwnerGroup += int(noOwnerGroupSkips.Load())
 	rep.MemoryPeakMiB = memPeak.Load()
