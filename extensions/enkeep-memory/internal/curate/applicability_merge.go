@@ -501,6 +501,102 @@ func ScrubPeriodicSidecarsForHistoryPurge(dir string, droppedEntryIDs map[string
 	}, droppedEntryIDs)
 }
 
+// PeriodicSidecarSnapshot captures pre-change raw content and post-change
+// digest for one periodic sidecar file modified by a targeted scrub.
+type PeriodicSidecarSnapshot struct {
+	File       string
+	Existed    bool
+	BeforeRaw  []byte
+	AfterRaw   []byte
+	AfterExist bool
+}
+
+// ScrubPeriodicSidecarsTargeted removes only the citations matching
+// dropCitation and references to droppedEntryIDs from periodic-evidence.jsonl
+// and periodic-suggestions.jsonl, returning snapshots for every modified file
+// so a subsequent undo can restore them byte-identically. Unrelated lines and
+// other chats' history-era citations are preserved verbatim.
+func ScrubPeriodicSidecarsTargeted(dir string, dropCitation func(c PeriodicCitation) bool, droppedEntryIDs map[string]bool) ([]PeriodicSidecarSnapshot, error) {
+	if strings.TrimSpace(dir) == "" || (dropCitation == nil && len(droppedEntryIDs) == 0) {
+		return nil, nil
+	}
+	if dropCitation == nil {
+		dropCitation = func(c PeriodicCitation) bool {
+			return droppedEntryIDs[c.EntryID]
+		}
+	}
+	files := []string{PeriodicEvidenceFile, PeriodicSuggestionsFile}
+	before := make(map[string][]byte, len(files))
+	existed := make(map[string]bool, len(files))
+	for _, name := range files {
+		raw, err := os.ReadFile(filepath.Join(dir, name))
+		if err != nil {
+			if os.IsNotExist(err) {
+				continue
+			}
+			return nil, err
+		}
+		existed[name] = true
+		before[name] = raw
+	}
+	if err := scrubPeriodicSidecars(dir, dropCitation, droppedEntryIDs); err != nil {
+		return nil, err
+	}
+	var snaps []PeriodicSidecarSnapshot
+	for _, name := range files {
+		if !existed[name] {
+			continue
+		}
+		after, err := os.ReadFile(filepath.Join(dir, name))
+		afterExist := true
+		if err != nil {
+			if os.IsNotExist(err) {
+				afterExist = false
+				after = nil
+			} else {
+				return snaps, err
+			}
+		}
+		if afterExist && string(after) == string(before[name]) {
+			continue
+		}
+		snaps = append(snaps, PeriodicSidecarSnapshot{
+			File:       name,
+			Existed:    true,
+			BeforeRaw:  before[name],
+			AfterRaw:   after,
+			AfterExist: afterExist,
+		})
+	}
+	return snaps, nil
+}
+
+// RestorePeriodicSidecars atomically restores modified periodic sidecar files
+// from snapshots produced by ScrubPeriodicSidecarsTargeted and invalidates the
+// dedup cache.
+func RestorePeriodicSidecars(dir string, snaps []PeriodicSidecarSnapshot) error {
+	if strings.TrimSpace(dir) == "" || len(snaps) == 0 {
+		return nil
+	}
+	for _, snap := range snaps {
+		if snap.File != PeriodicEvidenceFile && snap.File != PeriodicSuggestionsFile {
+			return fmt.Errorf("refusing to restore unexpected periodic sidecar %q", snap.File)
+		}
+		path := filepath.Join(dir, snap.File)
+		if !snap.Existed {
+			if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+				return err
+			}
+			continue
+		}
+		if err := writeFileAtomic0600(path, snap.BeforeRaw); err != nil {
+			return err
+		}
+	}
+	invalidatePeriodicDedupCache(dir)
+	return nil
+}
+
 func scrubPeriodicSidecars(dir string, dropCitation func(c PeriodicCitation) bool, droppedEntryIDs map[string]bool) error {
 	if strings.TrimSpace(dir) == "" || dropCitation == nil {
 		return nil

@@ -2,14 +2,16 @@ package history
 
 import (
 	"errors"
+	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
 )
 
-func TestUndoJournalLifecycle(t *testing.T) {
+func TestUndoJournalLifecycleSealedAndStateMachine(t *testing.T) {
 	dir := t.TempDir()
 	hs, err := Open(dir)
 	if err != nil {
@@ -19,6 +21,7 @@ func TestUndoJournalLifecycle(t *testing.T) {
 		t.Fatalf("empty undo dir error = %v, want ErrUndoJournalNotFound", err)
 	}
 
+	const secretBody = "SYNTH_SEALED_SECRET_BODY_43170"
 	t1 := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
 	t2 := t1.Add(time.Minute)
 	p1 := DefaultUndoJournalPath(hs, "replay", "2025-06", t1)
@@ -26,62 +29,156 @@ func TestUndoJournalLifecycle(t *testing.T) {
 	pOther := DefaultUndoJournalPath(hs, "audit-withdraw", "era-history", t2)
 
 	j1 := &UndoJournal{
-		Op:         UndoOpReplay,
-		Month:      "2025-06",
-		CreatedAt:  t1.Format(time.RFC3339Nano),
-		AppliedIDs: []string{"h3-1"},
-		Snapshots: []EntrySnapshot{{
-			ID:      "h3-1",
-			Existed: false,
-		}},
+		OpID: "op-1", Op: UndoOpReplay, StoreID: "store-a", Month: "2025-06",
+		CreatedAt: t1.Format(time.RFC3339Nano), AppliedIDs: []string{"h3-1"},
 	}
+	pl1 := &UndoPayload{
+		Snapshots: []EntrySnapshot{{ID: "h3-1", Existed: false}},
+	}
+	if _, err := CreatePreparedUndoJournal(hs, p1, j1, pl1); err != nil {
+		t.Fatalf("CreatePreparedUndoJournal p1: %v", err)
+	}
+	// Duplicate create must fail (O_CREATE|O_EXCL).
+	if _, err := CreatePreparedUndoJournal(hs, p1, j1, pl1); err == nil {
+		t.Fatal("expected error overwriting existing undo journal")
+	}
+
 	j2 := &UndoJournal{
-		Op:         UndoOpReplay,
-		Month:      "2025-07",
-		CreatedAt:  t2.Format(time.RFC3339Nano),
-		AppliedIDs: []string{"h3-2"},
+		OpID: "op-2", Op: UndoOpReplay, StoreID: "store-a", Month: "2025-07",
+		CreatedAt: t2.Format(time.RFC3339Nano), AppliedIDs: []string{"h3-2"},
+	}
+	pl2 := &UndoPayload{
 		Snapshots: []EntrySnapshot{{
-			ID:      "h3-2",
-			Existed: true,
-			Entry: &entry.Entry{
-				ID:     "h3-2",
-				Facet:  entry.World,
-				Text:   "Synthetic snapshot text",
-				Status: entry.Candidate,
-			},
+			ID: "h3-2", Existed: true,
+			Entry: &entry.Entry{ID: "h3-2", Facet: entry.World, Text: secretBody, Status: entry.Candidate},
 		}},
 	}
+	if _, err := CreatePreparedUndoJournal(hs, p2, j2, pl2); err != nil {
+		t.Fatalf("CreatePreparedUndoJournal p2: %v", err)
+	}
+	// Metadata JSON must NEVER contain plaintext entry body.
+	metaBytes, err := os.ReadFile(p2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(metaBytes), secretBody) {
+		t.Fatalf("undo journal metadata leaked plaintext entry body: %s", metaBytes)
+	}
+	// Sealed file must also NOT contain plaintext entry body (AES-256-GCM).
+	sealedPath := filepath.Join(hs.UndoDir(), j2.SealedFile)
+	sealedBytes, err := os.ReadFile(sealedPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(sealedBytes), secretBody) {
+		t.Fatal("sealed payload leaked plaintext entry body")
+	}
+
 	jOther := &UndoJournal{
-		Op:         UndoOpWithdraw,
-		CreatedAt:  t2.Format(time.RFC3339Nano),
-		AppliedIDs: []string{"h3-3"},
-		Snapshots:  []EntrySnapshot{{ID: "h3-3", Existed: true}},
+		OpID: "op-other", Op: UndoOpWithdraw, StoreID: "store-a",
+		CreatedAt: t2.Format(time.RFC3339Nano), AppliedIDs: []string{"h3-3"},
+	}
+	plOther := &UndoPayload{
+		Snapshots: []EntrySnapshot{{ID: "h3-3", Existed: true, Entry: &entry.Entry{ID: "h3-3", Facet: entry.World}}},
+	}
+	if _, err := CreatePreparedUndoJournal(hs, pOther, jOther, plOther); err != nil {
+		t.Fatalf("CreatePreparedUndoJournal pOther: %v", err)
 	}
 
-	for path, j := range map[string]*UndoJournal{p1: j1, p2: j2, pOther: jOther} {
-		if err := WriteUndoJournal(path, j); err != nil {
-			t.Fatalf("WriteUndoJournal(%s): %v", filepath.Base(path), err)
-		}
+	// Commit j2 and verify phase progression.
+	if err := CommitUndoJournal(hs, p2, j2, t2.Add(time.Second), []EntryDigest{{ID: "h3-2", Existed: true, Digest: "abc"}}, nil); err != nil {
+		t.Fatalf("CommitUndoJournal: %v", err)
 	}
-
 	gotPath, gotJ, err := LatestPendingUndoJournal(hs, UndoOpReplay)
 	if err != nil {
 		t.Fatalf("LatestPendingUndoJournal: %v", err)
 	}
-	if gotPath != p2 || gotJ.Month != "2025-07" {
-		t.Fatalf("latest replay journal = (%s, %s), want (%s, 2025-07)", gotPath, gotJ.Month, p2)
+	if gotPath != p2 || gotJ.Month != "2025-07" || gotJ.Phase != UndoPhaseCommitted {
+		t.Fatalf("latest replay journal = (%s, %s, %s)", gotPath, gotJ.Month, gotJ.Phase)
+	}
+	// Decrypt payload succeeds and matches.
+	gotPayload, err := ReadUndoPayload(hs, gotJ)
+	if err != nil || len(gotPayload.Snapshots) != 1 || gotPayload.Snapshots[0].Entry.Text != secretBody {
+		t.Fatalf("ReadUndoPayload failed: %v", err)
 	}
 
-	if err := MarkUndoJournalConsumed(gotPath, gotJ, t2.Add(time.Second)); err != nil {
-		t.Fatalf("MarkUndoJournalConsumed: %v", err)
+	// Mark undoing -> consume deletes sealed file and leaves content-free marker.
+	if err := MarkUndoJournalUndoing(hs, p2, gotJ); err != nil {
+		t.Fatal(err)
 	}
+	if err := ConsumeUndoJournal(hs, p2, gotJ, t2.Add(2*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(sealedPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected sealed file removed after consume, stat err=%v", err)
+	}
+	consumedMeta, err := ReadUndoJournal(p2)
+	if err != nil || consumedMeta.Phase != UndoPhaseConsumed || consumedMeta.SealedFile != "" {
+		t.Fatalf("unexpected consumed metadata: %+v err=%v", consumedMeta, err)
+	}
+
 	// After consuming j2, latest pending falls back to j1.
 	gotPath2, gotJ2, err := LatestPendingUndoJournal(hs, UndoOpReplay)
-	if err != nil {
-		t.Fatalf("LatestPendingUndoJournal after consume: %v", err)
+	if err != nil || gotPath2 != p1 || gotJ2.Month != "2025-06" {
+		t.Fatalf("second latest replay journal = (%s, %+v) err=%v", gotPath2, gotJ2, err)
 	}
-	if gotPath2 != p1 || gotJ2.Month != "2025-06" {
-		t.Fatalf("second latest replay journal = (%s, %s), want (%s, 2025-06)", gotPath2, gotJ2.Month, p1)
+}
+
+func TestUndoJournalPathSafetyAndCorruptionFailClosed(t *testing.T) {
+	dir := t.TempDir()
+	hs, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range []string{
+		"../state.json",
+		"../../outside.json",
+		filepath.Join(dir, "state.json"),
+		"nested/journal.json",
+		"journal.txt",
+	} {
+		if _, err := ResolveUndoJournalPath(hs, bad); !errors.Is(err, ErrUndoJournalPathUnsafe) {
+			t.Fatalf("ResolveUndoJournalPath(%q) = %v, want ErrUndoJournalPathUnsafe", bad, err)
+		}
+	}
+
+	// A corrupt journal in undo/ must cause LatestPendingUndoJournal to fail closed
+	// rather than silently falling back to an older journal.
+	t1 := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	p1 := DefaultUndoJournalPath(hs, "replay", "2025-06", t1)
+	if _, err := CreatePreparedUndoJournal(hs, p1, &UndoJournal{
+		OpID: "op-good", Op: UndoOpReplay, StoreID: "s1", CreatedAt: t1.Format(time.RFC3339Nano), AppliedIDs: []string{"h3-1"},
+	}, &UndoPayload{Snapshots: []EntrySnapshot{{ID: "h3-1", Existed: false}}}); err != nil {
+		t.Fatal(err)
+	}
+	corruptPath := filepath.Join(hs.UndoDir(), "replay-20261202-corrupt.json")
+	if err := os.WriteFile(corruptPath, []byte(`{"version":2,"broken":`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := LatestPendingUndoJournal(hs, UndoOpReplay); !errors.Is(err, ErrUndoJournalCorrupt) {
+		t.Fatalf("expected ErrUndoJournalCorrupt on corrupt journal, got %v", err)
+	}
+	_ = os.Remove(corruptPath)
+
+	// Time comparison uses parsed time.Time (not string comparison).
+	tEarly := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	tLater := time.Date(2026, 12, 1, 12, 0, 0, 100, time.FixedZone("UTC+2", 2*3600))
+	// In UTC: tEarly is 12:00:00Z, tLater is 10:00:00.0000001Z (actually earlier!).
+	pEarly := DefaultUndoJournalPath(hs, "replay", "a", tEarly)
+	pLater := DefaultUndoJournalPath(hs, "replay", "b", tLater)
+	if _, err := CreatePreparedUndoJournal(hs, pEarly, &UndoJournal{
+		OpID: "op-real-latest", Op: UndoOpReplay, StoreID: "s1", CreatedAt: tEarly.Format(time.RFC3339Nano), AppliedIDs: []string{"h3-e"},
+	}, &UndoPayload{Snapshots: []EntrySnapshot{{ID: "h3-e", Existed: false}}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := CreatePreparedUndoJournal(hs, pLater, &UndoJournal{
+		OpID: "op-tz-trick", Op: UndoOpReplay, StoreID: "s1", CreatedAt: tLater.Format(time.RFC3339Nano), AppliedIDs: []string{"h3-l"},
+	}, &UndoPayload{Snapshots: []EntrySnapshot{{ID: "h3-l", Existed: false}}}); err != nil {
+		t.Fatal(err)
+	}
+	_, latest, err := LatestPendingUndoJournal(hs, UndoOpReplay)
+	if err != nil || latest.OpID != "op-real-latest" {
+		t.Fatalf("time.Time comparison picked wrong journal: %+v err=%v", latest, err)
 	}
 }
 
@@ -103,18 +200,13 @@ func TestTypedQueueCleanDryRunApplyAndCompact(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	// Ack one item so queue.jsonl has a terminal event to compact.
 	if err := q.Ack(items[3]); err != nil {
 		t.Fatal(err)
 	}
 
 	dryRep, err := q.Clean(CleanQueueOptions{
-		Apply:   false,
-		Compact: true,
-		Reason:  "operator_clean",
-		Match: func(it QueueItem) bool {
-			return it.Day < "2025-06-01"
-		},
+		Apply: false, Compact: true, Reason: "operator_clean",
+		Match: func(it QueueItem) bool { return it.Day < "2025-06-01" },
 	})
 	if err != nil {
 		t.Fatalf("dry clean: %v", err)
@@ -122,22 +214,14 @@ func TestTypedQueueCleanDryRunApplyAndCompact(t *testing.T) {
 	if dryRep.PendingBefore != 3 || dryRep.SkippedCount != 2 || dryRep.PendingAfter != 1 || dryRep.LinesBefore != 5 || dryRep.CompactedLines != 6 {
 		t.Fatalf("unexpected dry report: %+v", dryRep)
 	}
-	// Dry-run must leave pending untouched.
 	pendingAfterDry, err := q.Pending()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(pendingAfterDry) != 3 {
-		t.Fatalf("dry clean mutated pending: got %d, want 3", len(pendingAfterDry))
+	if err != nil || len(pendingAfterDry) != 3 {
+		t.Fatalf("dry clean mutated pending: got %d, err=%v", len(pendingAfterDry), err)
 	}
 
 	applyRep, err := q.Clean(CleanQueueOptions{
-		Apply:   true,
-		Compact: true,
-		Reason:  "operator_clean",
-		Match: func(it QueueItem) bool {
-			return it.Day < "2025-06-01"
-		},
+		Apply: true, Compact: true, Reason: "operator_clean",
+		Match: func(it QueueItem) bool { return it.Day < "2025-06-01" },
 	})
 	if err != nil {
 		t.Fatalf("apply clean: %v", err)
@@ -146,17 +230,11 @@ func TestTypedQueueCleanDryRunApplyAndCompact(t *testing.T) {
 		t.Fatalf("unexpected apply report: %+v", applyRep)
 	}
 	pendingAfterApply, err := q.Pending()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(pendingAfterApply) != 1 || pendingAfterApply[0].Fingerprint != "fp-2" {
-		t.Fatalf("unexpected remaining pending: %+v", pendingAfterApply)
+	if err != nil || len(pendingAfterApply) != 1 || pendingAfterApply[0].Fingerprint != "fp-2" {
+		t.Fatalf("unexpected remaining pending: %+v err=%v", pendingAfterApply, err)
 	}
 	counts, err := q.EventCounts()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if counts.Pending != 1 || counts.EnqueuedEvents != 1 || counts.AckedEvents != 0 || counts.SkippedEvents != 0 {
-		t.Fatalf("unexpected compacted counts: %+v", counts)
+	if err != nil || counts.Pending != 1 || counts.EnqueuedEvents != 1 || counts.AckedEvents != 0 || counts.SkippedEvents != 0 {
+		t.Fatalf("unexpected compacted counts: %+v err=%v", counts, err)
 	}
 }

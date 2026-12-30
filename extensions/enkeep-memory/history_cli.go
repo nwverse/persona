@@ -28,6 +28,7 @@ import (
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/history"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/store"
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/triage"
 )
 
 var historyCLIMonthRe = regexp.MustCompile(`^[0-9]{4}-(0[1-9]|1[0-2])$`)
@@ -48,19 +49,27 @@ func printHistoryJSON(v any) error {
 // {"history_lane": {...}} overlay through the same ParseConfig validation and
 // normalization the daemon uses.
 func loadHistoryCLIConfig(configPath string) (curate.HistoryLaneConfig, string, error) {
+	cfg, source, err := loadHistoryCLIFullConfig(configPath)
+	if err != nil {
+		return curate.HistoryLaneConfig{}, "", err
+	}
+	return cfg.HistoryLane, source, nil
+}
+
+func loadHistoryCLIFullConfig(configPath string) (curate.Config, string, error) {
 	p := strings.TrimSpace(configPath)
 	if p == "" {
-		return curate.DefaultHistoryLane(), "shipped_defaults", nil
+		return curate.Config{HistoryLane: curate.DefaultHistoryLane()}, "shipped_defaults", nil
 	}
 	raw, err := os.ReadFile(p)
 	if err != nil {
-		return curate.HistoryLaneConfig{}, "", fmt.Errorf("read config %s: %w", p, err)
+		return curate.Config{}, "", fmt.Errorf("read config: %w", err)
 	}
 	cfg, err := curate.ParseConfig(raw)
 	if err != nil {
-		return curate.HistoryLaneConfig{}, "", fmt.Errorf("parse config: %w", err)
+		return curate.Config{}, "", fmt.Errorf("parse config: %w", err)
 	}
-	return cfg.HistoryLane, "config_file", nil
+	return cfg, "config_file", nil
 }
 
 // historyConfigSummary is the privacy-safe configuration projection for
@@ -411,11 +420,13 @@ func runHistoryPurge(stateDir string, dryRun bool) (*historyPurgeReport, error) 
 // historyReplayOptions configures one zero-model replay run.
 type historyReplayOptions struct {
 	AsOf        string
+	ConfigPath  string
 	Apply       bool
 	UndoJournal string
 }
 
-// historyReplayReport is the history-replay JSON document.
+// historyReplayReport is the history-replay JSON document. It never includes
+// absolute filesystem paths, rule bodies, chat text, quotes, or raw answers.
 type historyReplayReport struct {
 	Command          string                     `json:"command"`
 	DryRun           bool                       `json:"dry_run"`
@@ -428,27 +439,31 @@ type historyReplayReport struct {
 	Skipped          int                        `json:"skipped"`
 	SkippedUnchanged int                        `json:"skipped_unchanged"`
 	SkippedProtected int                        `json:"skipped_protected"`
+	SkippedPrivacy   int                        `json:"skipped_privacy"`
 	EntryIDsAdded    []string                   `json:"entry_ids_added"`
 	EntryIDsMerged   []string                   `json:"entry_ids_merged"`
-	UndoJournal      string                     `json:"undo_journal,omitempty"`
+	OpID             string                     `json:"op_id,omitempty"`
+	JournalID        string                     `json:"journal_id,omitempty"`
 	Note             string                     `json:"note,omitempty"`
 }
 
-// historyReplayCmd: enkeep-memory history-replay -state <data dir> -month YYYY-MM [-dry-run] [-apply] [-as-of YYYY-MM-DD] [-undo-journal <path>]
+// historyReplayCmd: enkeep-memory history-replay -state <data dir> -month YYYY-MM [-config <config.json>] [-dry-run] [-apply] [-as-of YYYY-MM-DD] [-undo-journal <name>]
 //
 // Re-projects and re-settles every archived raw answer of one month with ZERO model
 // calls (reusing the archived extraction answers as input). Default mode is dry-run
-// (read-only); with -apply it enforces live-delta and ClaimsReread guards, writes a
-// pre-write undo journal under <state>/history/undo/, persists changes through the
-// shared history commit planner, appends audit events, and saves state.json.
+// (read-only); with -apply it enforces live-delta and ClaimsReread guards, honors
+// current privacy/block/forget policies, writes a sealed pre-write undo journal
+// under <state>/history/undo/, persists changes through the shared history commit
+// planner, appends audit events, and saves state.json.
 func historyReplayCmd(args []string) error {
 	fs := flag.NewFlagSet("history-replay", flag.ContinueOnError)
 	stateDir := fs.String("state", "", "extension data directory containing the history/ sidecar")
+	configPath := fs.String("config", "", "optional extension config JSON for current privacy/block policies")
 	month := fs.String("month", "", "archive month to replay, YYYY-MM")
 	asOf := fs.String("as-of", "", "deterministic settlement day YYYY-MM-DD (default: the engine epoch default)")
 	dryRun := fs.Bool("dry-run", false, "preview add/merge/skip counts without writing state.json (default)")
 	apply := fs.Bool("apply", false, "write replayed changes to state.json with a pre-write undo journal")
-	undoJournal := fs.String("undo-journal", "", "optional custom path for the pre-write undo journal when -apply is set")
+	undoJournal := fs.String("undo-journal", "", "optional journal filename inside history/undo/ when -apply is set")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -477,6 +492,7 @@ func historyReplayCmd(args []string) error {
 	}
 	rep, err := runHistoryReplayWithOptions(dir, m, historyReplayOptions{
 		AsOf:        asOfDay,
+		ConfigPath:  strings.TrimSpace(*configPath),
 		Apply:       *apply,
 		UndoJournal: strings.TrimSpace(*undoJournal),
 	})
@@ -494,8 +510,72 @@ func runHistoryReplay(stateDir, month, asOf string, dryRun bool) (*historyReplay
 	})
 }
 
+func filterReplayProjectionForPrivacyAndForget(p *history.UnitProjection, cfg curate.Config, forgotten map[string]uint64) (*history.UnitProjection, int) {
+	if p == nil {
+		return nil, 0
+	}
+	if len(cfg.BlockChats) > 0 && triage.BlockedChat(cfg.BlockChats, p.Item.Chat, "") {
+		return nil, len(p.Entries)
+	}
+	if len(cfg.PrivateKeywords) > 0 && triage.PrivateLine(p.Item.Chat, cfg.PrivateKeywords) {
+		return nil, len(p.Entries)
+	}
+	skipped := 0
+	keptEntries := make([]*entry.Entry, 0, len(p.Entries))
+	for _, e := range p.Entries {
+		if e == nil {
+			continue
+		}
+		evs := e.Evidence
+		if len(forgotten) > 0 {
+			evs = store.FilterEvidenceForForgotten(evs, forgotten, 0)
+			if len(evs) == 0 {
+				skipped++
+				continue
+			}
+		}
+		blocked := false
+		if len(cfg.PrivateKeywords) > 0 && triage.PrivateLine(e.Text, cfg.PrivateKeywords) {
+			blocked = true
+		}
+		if !blocked && (len(cfg.PrivateKeywords) > 0 || len(cfg.BlockSenders) > 0 || len(cfg.BlockChats) > 0) {
+			for _, ev := range evs {
+				if len(cfg.BlockChats) > 0 && triage.BlockedChat(cfg.BlockChats, ev.Ref, "") {
+					blocked = true
+					break
+				}
+				if len(cfg.PrivateKeywords) > 0 && (triage.PrivateLine(ev.Quote, cfg.PrivateKeywords) || triage.PrivateLine(ev.Speaker, cfg.PrivateKeywords) || triage.PrivateLine(ev.Ref, cfg.PrivateKeywords)) {
+					blocked = true
+					break
+				}
+				if len(cfg.BlockSenders) > 0 && triage.BlockedSender(ev.Speaker, cfg.BlockSenders) {
+					blocked = true
+					break
+				}
+			}
+		}
+		if blocked {
+			skipped++
+			continue
+		}
+		cp := e.Clone()
+		cp.Evidence = slices.Clone(evs)
+		keptEntries = append(keptEntries, cp)
+	}
+	if len(keptEntries) == 0 {
+		return nil, skipped
+	}
+	cpProj := *p
+	cpProj.Entries = keptEntries
+	return &cpProj, skipped
+}
+
 func runHistoryReplayWithOptions(stateDir, month string, opts historyReplayOptions) (*historyReplayReport, error) {
 	dir := strings.TrimSpace(stateDir)
+	fullCfg, _, err := loadHistoryCLIFullConfig(opts.ConfigPath)
+	if err != nil {
+		return nil, err
+	}
 	hs, err := history.Open(dir)
 	if err != nil {
 		return nil, fmt.Errorf("open history sidecar: %w", err)
@@ -506,6 +586,14 @@ func runHistoryReplayWithOptions(stateDir, month string, opts historyReplayOptio
 	}
 	if opts.Apply {
 		if err := checkHistoryWriteGuards(st, "history-replay"); err != nil {
+			return nil, err
+		}
+	}
+	// Validate any caller-supplied journal path upfront before reading/planning.
+	var resolvedJournalPath string
+	if opts.Apply && strings.TrimSpace(opts.UndoJournal) != "" {
+		resolvedJournalPath, err = history.ResolveUndoJournalPath(hs, opts.UndoJournal)
+		if err != nil {
 			return nil, err
 		}
 	}
@@ -563,7 +651,12 @@ func runHistoryReplayWithOptions(stateDir, month string, opts historyReplayOptio
 	}
 
 	for _, p := range rep.ProjectionsOut {
-		plan, perr := planHistoryUnitCommit(st, p, pendingTombstones, overlay)
+		filteredProj, privSkipped := filterReplayProjectionForPrivacyAndForget(p, fullCfg, st.S.ForgottenSources)
+		out.SkippedPrivacy += privSkipped
+		if filteredProj == nil {
+			continue
+		}
+		plan, perr := planHistoryUnitCommit(st, filteredProj, pendingTombstones, overlay)
 		if perr != nil {
 			st.Unlock()
 			return nil, fmt.Errorf("plan replay unit: %w", perr)
@@ -609,7 +702,7 @@ func runHistoryReplayWithOptions(stateDir, month string, opts historyReplayOptio
 	sort.Strings(out.EntryIDsMerged)
 	out.Added = len(out.EntryIDsAdded)
 	out.Merged = len(out.EntryIDsMerged)
-	out.Skipped = out.SkippedProtected + out.SkippedUnchanged
+	out.Skipped = out.SkippedProtected + out.SkippedUnchanged + out.SkippedPrivacy
 
 	if !opts.Apply {
 		st.Unlock()
@@ -630,24 +723,41 @@ func runHistoryReplayWithOptions(stateDir, month string, opts historyReplayOptio
 	}
 
 	now := time.Now().UTC()
-	journalPath := opts.UndoJournal
-	if journalPath == "" {
-		journalPath = history.DefaultUndoJournalPath(hs, "replay", month, now)
+	if resolvedJournalPath == "" {
+		resolvedJournalPath = history.DefaultUndoJournalPath(hs, "replay", month, now)
 	}
 	snaps := make([]history.EntrySnapshot, 0, len(appliedIDs))
+	postDigests := make([]history.EntryDigest, 0, len(appliedIDs))
 	for _, id := range appliedIDs {
 		snaps = append(snaps, preSnapshots[id])
+		dig, derr := history.ComputeEntryDigest(finalWrites[id])
+		if derr != nil {
+			st.Unlock()
+			return nil, fmt.Errorf("digest entry %s: %w", id, derr)
+		}
+		postDigests = append(postDigests, history.EntryDigest{
+			ID:      id,
+			Existed: true,
+			Digest:  dig,
+		})
 	}
+	opID := history.NewUndoOpID("replay", now)
 	journal := &history.UndoJournal{
+		OpID:       opID,
 		Op:         history.UndoOpReplay,
+		StoreID:    history.ComputeStoreID(st.S.Installed, dir),
 		Month:      month,
 		CreatedAt:  now.Format(time.RFC3339Nano),
 		AppliedIDs: appliedIDs,
-		Snapshots:  snaps,
 	}
-	if jerr := history.WriteUndoJournal(journalPath, journal); jerr != nil {
+	payload := &history.UndoPayload{
+		OpID:      opID,
+		Snapshots: snaps,
+	}
+	journalPath, jerr := history.CreatePreparedUndoJournal(hs, resolvedJournalPath, journal, payload)
+	if jerr != nil {
 		st.Unlock()
-		return nil, fmt.Errorf("write pre-write undo journal: %w", jerr)
+		return nil, fmt.Errorf("create prepared undo journal: %w", jerr)
 	}
 
 	atStr := now.Format(time.RFC3339)
@@ -682,7 +792,12 @@ func runHistoryReplayWithOptions(stateDir, month string, opts historyReplayOptio
 	}
 	st.Unlock()
 
-	out.UndoJournal = journalPath
-	out.Note = "applied zero-model replay with pre-write undo journal; run with the extension stopped"
+	if cerr := history.CommitUndoJournal(hs, journalPath, journal, time.Now().UTC(), postDigests, nil); cerr != nil {
+		return nil, fmt.Errorf("commit undo journal: %w", cerr)
+	}
+
+	out.OpID = opID
+	out.JournalID = filepath.Base(journalPath)
+	out.Note = "applied zero-model replay with sealed pre-write undo journal; run with the extension stopped"
 	return out, nil
 }
