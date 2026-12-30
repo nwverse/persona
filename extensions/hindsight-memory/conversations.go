@@ -27,15 +27,16 @@ type conversationRow struct {
 }
 
 type conversationInput struct {
-	Endpoint string            `json:"endpoint"`
-	Bank     string            `json:"bank"`
-	Root     string            `json:"root"`
-	IDs      []string          `json:"ids"`
-	Projects []string          `json:"projects"`
-	Forget   []string          `json:"forget"`
-	Rows     []conversationRow `json:"rows"`
-	Query    string            `json:"query"`
-	Worker   []string          `json:"worker"`
+	RecallMinScore *float64          `json:"recall_min_score,omitempty"`
+	Endpoint       string            `json:"endpoint"`
+	Bank           string            `json:"bank"`
+	Root           string            `json:"root"`
+	IDs            []string          `json:"ids"`
+	Projects       []string          `json:"projects"`
+	Forget         []string          `json:"forget"`
+	Rows           []conversationRow `json:"rows"`
+	Query          string            `json:"query"`
+	Worker         []string          `json:"worker"`
 }
 
 type conversations struct {
@@ -56,7 +57,7 @@ func startConversations(ctx context.Context, c config, dir string, h conversatio
 	script := filepath.Join(filepath.Dir(exe), "..", "assets", "conversations", "run.mjs")
 	ctx, cancel := context.WithCancel(ctx)
 	bridge := &conversations{cancel: cancel, run: nodeRunner(script), input: conversationInput{
-		Endpoint: c.Endpoint, Bank: c.ConversationBank, Root: filepath.Join(dir, "conversations", c.ConversationBank),
+		RecallMinScore: c.RecallMinScore, Endpoint: c.Endpoint, Bank: c.ConversationBank, Root: filepath.Join(dir, "conversations", c.ConversationBank),
 		IDs: c.ConversationIDs, Projects: c.Projects, Forget: c.Forget,
 	}}
 	go func() {
@@ -185,7 +186,6 @@ func (c *conversations) sync(ctx context.Context, h conversationHub, seen map[st
 	return current, err
 }
 
-// The original source owns its entire page and cursor. Only use spare room on page one.
 func (c *conversations) lookup(ctx context.Context, p entriesEnvelope) <-chan []labeledEntry {
 	if c == nil || p.ContractVersion != 2 || p.After != "" || p.Topic != "" || p.Query == "" {
 		return nil
@@ -216,20 +216,13 @@ func (c *conversations) lookup(ctx context.Context, p entriesEnvelope) <-chan []
 	return ch
 }
 
-func (out *entriesAnswer) addConversations(ctx context.Context, ch <-chan []labeledEntry, limit int) {
-	if ch == nil || len(out.Entries) >= limit || out.HasMore {
-		return
-	}
-	select {
-	case <-ctx.Done():
-		return
-	case rows := <-ch:
-		for _, r := range rows {
-			out.Entries = append(out.Entries, r.MemoryEntry)
-			out.labels = append(out.labels, r.entryLabels)
-		}
-		if end, err := entriesPageEnd(out.Entries, out.labels, 0, limit); err == nil {
-			out.Entries, out.labels = out.Entries[:end], out.labels[:end]
+func conversationResults(ctx context.Context, ch <-chan []labeledEntry) []labeledEntry {
+	if ch != nil {
+		select {
+		case rows := <-ch:
+			return rows
+		case <-ctx.Done():
 		}
 	}
+	return nil
 }

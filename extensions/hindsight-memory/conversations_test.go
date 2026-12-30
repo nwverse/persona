@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"reflect"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -113,12 +114,13 @@ func TestConversationLegacyIsolation(t *testing.T) {
 		return []labeledEntry{{MemoryEntry: wire.MemoryEntry{Text: "new", SourceRef: "conversation:root"}, entryLabels: entryLabels{"main", "atlas", "private"}}}, nil
 	}
 	var got wire.MemoryEntriesResult
-	if json.Unmarshal([]byte(read()), &got) != nil || len(got.Entries) != 2 || got.Entries[0].Text != "standing" || got.Entries[1].SourceRef != "conversation:root" {
-		t.Fatal("merge did not preserve old entry")
+	if json.Unmarshal([]byte(read()), &got) != nil || len(got.Entries) != 2 || got.Entries[1].Text != "standing" || got.Entries[0].SourceRef != "conversation:root" {
+		t.Error("conversation must precede the original answer")
 	}
 	p.Limit = 1
-	if json.Unmarshal([]byte(read()), &got) != nil || len(got.Entries) != 1 || got.Entries[0].Text != "standing" {
-		t.Fatal("limit")
+	pages := readLikeHost(t, e, p)
+	if len(pages) != 2 || len(pages[0].Entries) != 1 || len(pages[1].Entries) != 1 || pages[0].Entries[0].Text != "new" || pages[1].Entries[0].Text != "standing" || pages[1].After != "" {
+		t.Fatal("cursor lost or repeated entries")
 	}
 }
 
@@ -145,13 +147,38 @@ func TestConversationAccessBoundary(t *testing.T) {
 	}
 }
 
+func TestConversationByteCursor(t *testing.T) {
+	f, e := newFake(t)
+	e.mu = &sync.RWMutex{}
+	seedReadDocs(t, f, e, []seedReadDoc{{source: "project:atlas", text: "standing"}})
+	p := entriesV2Params("", []string{"atlas"}, "question")
+	p.Scope, p.Visibility, p.Project, p.CallerScene = "owner", "private", "atlas", "owner_leader"
+	p.Limit = 20
+	rows := make([]labeledEntry, 10)
+	for i := range rows {
+		rows[i] = labeledEntry{wire.MemoryEntry{ID: string(rune('a' + i)), Text: strings.Repeat("界", 4000)}, entryLabels{"main", "atlas", "private"}}
+	}
+	e.conversations = &conversations{input: conversationInput{Projects: []string{"atlas"}}, run: func(context.Context, conversationInput) ([]labeledEntry, error) { return rows, nil }}
+	pages := readLikeHost(t, e, p)
+	if len(pages) != 2 || recallCount(f) != 1 {
+		t.Fatal("expected two pages from one recall")
+	}
+	all := append(pages[0].Entries, pages[1].Entries...)
+	if len(all) != 11 || all[10].Text != "standing" {
+		t.Fatal("missing original entry")
+	}
+	for i, r := range rows {
+		if all[i].ID != r.ID {
+			t.Fatal("conversation order changed")
+		}
+	}
+}
+
 func TestConversationDeadline(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), time.Nanosecond)
 	defer cancel()
 	<-ctx.Done()
-	var out entriesAnswer
-	out.addConversations(ctx, make(chan []labeledEntry), 10)
-	if len(out.Entries) > 0 {
+	if len(conversationResults(ctx, make(chan []labeledEntry))) > 0 {
 		t.Fatal("late rows")
 	}
 }

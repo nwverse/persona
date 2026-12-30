@@ -59,6 +59,7 @@ async function sync() {
 
 async function recall() {
   const result = await client.recall(bank, query, {
+    minScores: access.recall_min_score == null ? undefined : {final: access.recall_min_score},
     types: ['world','experience','observation'], budget: 'mid', maxTokens: 4096,
     queryTimestamp: new Date().toISOString(), includeChunks: true, includeSourceFacts: true,
     ...(worker && {tags: worker.map(tag), tagsMatch: 'any_strict'}),

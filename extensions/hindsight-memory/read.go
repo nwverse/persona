@@ -200,6 +200,8 @@ type recallResult struct {
 }
 
 type recallResponse struct {
+	conversations []labeledEntry
+
 	Results []providerMemory          `json:"results"`
 	Facts   map[string]providerMemory `json:"source_facts"`
 }
@@ -726,12 +728,9 @@ func (e *engine) answerEntries(ctx context.Context, env entriesEnvelope) (entrie
 	if spaceID == "main" && e.mu != nil {
 		e.mu.RLock()
 		if c := e.conversations; c != nil {
-			deadline := time.Now().Add(1500 * time.Millisecond)
-			if d, ok := ctx.Deadline(); ok && d.Add(-100*time.Millisecond).Before(deadline) {
-				deadline = d.Add(-100 * time.Millisecond)
-			}
 			var stop context.CancelFunc
-			extraCtx, stop = context.WithDeadline(ctx, deadline)
+			deadline, _ := ctx.Deadline()
+			extraCtx, stop = context.WithTimeout(ctx, min(1500*time.Millisecond, time.Until(deadline)-100*time.Millisecond))
 			defer stop()
 			extra = c.lookup(extraCtx, env)
 		}
@@ -750,6 +749,13 @@ func (e *engine) answerEntries(ctx context.Context, env entriesEnvelope) (entrie
 	}
 	entries := []wire.MemoryEntry{}
 	var labels []entryLabels
+	if extra != nil {
+		res.response.conversations = conversationResults(extraCtx, extra)
+	}
+	for _, row := range res.response.conversations {
+		entries = append(entries, row.MemoryEntry)
+		labels = append(labels, row.entryLabels)
+	}
 	for i, c := range res.Candidates {
 		// A legacy host can only recheck a single source and cannot
 		// distinguish a synthesis from a fact.
@@ -788,6 +794,9 @@ func (e *engine) answerEntries(ctx context.Context, env entriesEnvelope) (entrie
 	}
 	start := 0
 	fingerprint := digest([]any{env.ContractVersion, env.DatasetID, env.Scope, env.Project, env.Visibility, env.Topic, spaceID, a.Visibility, a.Scopes, p.Query, p.Domain, p.Layers, entries, labels})
+	if len(res.response.conversations) > 0 {
+		fingerprint = digest([]any{fingerprint, env.CallerScene, cfg.ConversationEnabled, cfg.ConversationBank, cfg.Projects, cfg.ConversationIDs, cfg.Forget, cfg.RecallMinScore})
+	}
 	if p.AllSharedProjects {
 		fingerprint = digest([]any{fingerprint, "all_shared_projects"})
 	}
@@ -817,7 +826,6 @@ func (e *engine) answerEntries(ctx context.Context, env entriesEnvelope) (entrie
 	} else {
 		e.recalls.drop(token)
 	}
-	out.addConversations(extraCtx, extra, p.Limit)
 	return out, nil
 }
 

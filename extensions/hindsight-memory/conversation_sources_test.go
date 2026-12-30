@@ -31,11 +31,19 @@ func TestConversationOfficialSourceContract(t *testing.T) {
 		}
 		var q struct {
 			Query, Budget string
-			Max           int `json:"max_tokens"`
+			Min           json.RawMessage `json:"min_scores"`
+			Max           int             `json:"max_tokens"`
 			Types         []string
 		}
 		if json.NewDecoder(r.Body).Decode(&q) != nil || q.Budget != "mid" || q.Max != 4096 || len(q.Types) != 3 {
 			t.Errorf("recall settings changed")
+		}
+		if q.Query == "with floor" {
+			if string(q.Min) != `{"final":0.25}` {
+				t.Errorf("missing final score floor: %s", q.Min)
+			}
+		} else if q.Min != nil {
+			t.Error("unexpected min_scores")
 		}
 		src := map[string]any{"id": "raw", "document_id": "conversation:root", "chunk_id": "chunk", "type": "world", "text": "blue", "metadata": map[string]string{"project": "atlas", "conversation": "root"}}
 		w.Header().Set("Content-Type", "application/json")
@@ -57,6 +65,9 @@ func TestConversationOfficialSourceContract(t *testing.T) {
 	if err != nil || len(entries) != 2 || entries[0].SourceRef != "conversation:root" || entries[0].Project != "atlas" || entries[0].UpdatedAt != "2020-01-02T10:00:00Z" || !entries[1].Observation || len(entries[1].SourceRefs) != 1 {
 		t.Fatalf("source projection: %v %v", entries, err)
 	}
+	in.Query = "with floor"
+	floor := 0.25
+	in.RecallMinScore = &floor
 	in.Worker = []string{"other"}
 	if entries, err = run(t.Context(), in); err != nil || len(entries) != 0 {
 		t.Fatal("worker received another project")
