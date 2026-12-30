@@ -12,8 +12,12 @@ import (
 
 // ForwardBinding is an active task session considered for delivery.
 type ForwardBinding struct {
-	MachineID, SessionID string
-	LinkedAt             time.Time
+	machine, session string
+	linkedAt         time.Time
+}
+
+func NewForwardBinding(machine, session string, linkedAt time.Time) ForwardBinding {
+	return ForwardBinding{machine: machine, session: session, linkedAt: linkedAt}
 }
 
 // LatestForwardSession resolves the newest live binding, keeping the newest
@@ -25,43 +29,43 @@ func LatestForwardSession(ctx context.Context, active []ForwardBinding, reachabl
 	}
 	// Later bindings win ties.
 	slices.Reverse(active)
-	slices.SortStableFunc(active, func(a, b ForwardBinding) int { return b.LinkedAt.Compare(a.LinkedAt) })
+	slices.SortStableFunc(active, func(a, b ForwardBinding) int { return b.linkedAt.Compare(a.linkedAt) })
 	machineCache := map[string][]proto.Session{}
 	machineErr := map[string]error{}
 	var firstStopped *proto.Session
 	var lastReason string
 
 	for _, a := range active {
-		if !reachable(a.MachineID) {
+		if !reachable(a.machine) {
 			if lastReason == "" {
-				lastReason = fmt.Sprintf("machine %s is offline", a.MachineID)
+				lastReason = fmt.Sprintf("machine %s is offline", a.machine)
 			}
 			continue
 		}
-		list, cached := machineCache[a.MachineID]
+		list, cached := machineCache[a.machine]
 		if !cached {
 			var err error
-			list, err = sessions(ctx, a.MachineID)
-			machineCache[a.MachineID], machineErr[a.MachineID] = list, err
+			list, err = sessions(ctx, a.machine)
+			machineCache[a.machine], machineErr[a.machine] = list, err
 		}
-		if machineErr[a.MachineID] != nil {
+		if machineErr[a.machine] != nil {
 			if lastReason == "" {
-				lastReason = fmt.Sprintf("machine %s unreachable: %v", a.MachineID, machineErr[a.MachineID])
+				lastReason = fmt.Sprintf("machine %s unreachable: %v", a.machine, machineErr[a.machine])
 			}
 			continue
 		}
 		var matched *proto.Session
 		for i := range list {
-			if list[i].SessionID == a.SessionID {
+			if list[i].SessionID == a.session {
 				sess := list[i]
-				sess.MachineID = a.MachineID
+				sess.MachineID = a.machine
 				matched = &sess
 				break
 			}
 		}
 		if matched == nil {
 			if lastReason == "" {
-				lastReason = fmt.Sprintf("bound session %s/%s not found", a.MachineID, textfmt.Short(a.SessionID))
+				lastReason = fmt.Sprintf("bound session %s/%s not found", a.machine, textfmt.Short(a.session))
 			}
 			continue
 		}
@@ -82,5 +86,5 @@ func LatestForwardSession(ctx context.Context, active []ForwardBinding, reachabl
 	if lastReason == "" {
 		lastReason = "no usable bound agent"
 	}
-	return proto.Session{}, false, lastReason, machineErr[active[0].MachineID] != nil
+	return proto.Session{}, false, lastReason, machineErr[active[0].machine] != nil
 }

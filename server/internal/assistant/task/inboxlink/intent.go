@@ -28,9 +28,11 @@ func Terminal(status string) bool {
 	return false
 }
 
+type forwardReceipts = Receipts[ForwardRecord]
+
 // ForwardLedger uses the same receipts for retry and delivery. The extra
 // setting pins the destination across a crash before the node answers.
-type ForwardLedger struct{ Receipts[ForwardRecord] }
+type ForwardLedger struct{ forwardReceipts }
 
 func (b *ForwardLedger) Load(ctx context.Context, st ReceiptStore) error {
 	return b.load(ctx, st, true)

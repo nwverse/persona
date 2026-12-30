@@ -594,7 +594,7 @@ func (s *Service) resolveLatestBoundAgent(ctx context.Context, t Todo, eligible 
 	var active []taskapp.ForwardBinding
 	for _, a := range t.Agents {
 		if a.ReleasedAt == nil && a.DismissedAt == nil && a.StartError == "" && a.MachineID != "" && a.SessionID != "" {
-			active = append(active, taskapp.ForwardBinding{MachineID: a.MachineID, SessionID: a.SessionID, LinkedAt: a.LinkedAt})
+			active = append(active, taskapp.NewForwardBinding(a.MachineID, a.SessionID, a.LinkedAt))
 		}
 	}
 	reachable := func(id string) bool { m, ok := s.device(ctx, id); return ok && m.Reachable }
