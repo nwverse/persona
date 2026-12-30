@@ -10,7 +10,8 @@ import { chooseManager, MANAGER_HEADER, resetManagerChoice } from "./manager-cho
 import { parseAPIError } from "./api-errors";
 import { providerName } from "./model-config";
 import { initI18n } from "../i18n";
-import { actionLabel, blockingStep, currentReadiness, readinessChanged, readinessPending, refreshReadiness, resetReadiness, retryWhileBlocked, codedFailure, helpTopic, knownAction, providersPath, runAction, sendLabel, turnErrorFix, type Readiness, type ReadinessStep } from "./readiness";
+import { actionLabel, blockingStep, currentReadiness, readinessChanged, readinessPending, refreshReadiness, resetReadiness, retryWhileBlocked, codedFailure, helpTopic, knownAction, providersPath, runAction, sendLabel, TURN_FIX_CODES, type Readiness, type ReadinessStep } from "./readiness";
+import { turnErrorFix } from "./turn-error-help";
 import { claudeMissing, claudeWorks, passesBySelf } from "./readiness-claude";
 
 const step = (id: string, state: string, o: Partial<ReadinessStep> = {}): ReadinessStep => ({ id, state, ...o });
@@ -151,6 +152,9 @@ describe("turn errors", () => {
     expect(turnErrorFix("model_route")?.retry).toBeUndefined();
     expect(turnErrorFix("rate_limited")).toBeNull();
     expect(turnErrorFix(undefined)).toBeNull();
+    // what a card asks the words for, before they are in
+    for (const code of TURN_FIX_CODES) expect(turnErrorFix(code), code).not.toBeNull();
+    expect(TURN_FIX_CODES.has("rate_limited")).toBe(false);
   });
 
   it("names the affected launcher and keeps it with the repair action", async () => {
