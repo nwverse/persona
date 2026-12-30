@@ -10,12 +10,18 @@ from dataclasses import dataclass
 
 from .perspective import build_perspective_section
 from .real import TYPING_REACTION
+from .routes import Route
 from .store import said_kind
 
 REACTION_REQUEST_PREFIX = "reaction-"
 
 SCOPE_ALL, SCOPE_DM, SCOPE_GROUP = "all", "dm", "group"
 SCOPES = (SCOPE_ALL, SCOPE_DM, SCOPE_GROUP)
+REPLY_SOURCE_CHAT = "source_chat"
+REPLY_LEGACY_PRIVATE = "private"
+REPLY_LEGACY_SELF_CHAT = "self_chat"
+REPLY_TARGETS = (REPLY_SOURCE_CHAT, REPLY_LEGACY_PRIVATE, REPLY_LEGACY_SELF_CHAT)
+LEGACY_REPLY_TARGETS = frozenset(("", REPLY_LEGACY_PRIVATE, REPLY_LEGACY_SELF_CHAT))
 
 OTHER_KINDS = ("bot", "official", "system")
 
@@ -25,9 +31,7 @@ PROMPT_MOST = 2000
 CONTEXT_DEFAULT = 6
 CONTEXT_MOST = 20
 REACTION_EMPTY = "（贴了表情 %s：看上面的上下文和目标消息，判断要做什么。）"
-RULE_FIELDS = frozenset(("emoji", "prompt", "scope", "context_messages"))
-# Deprecated field from 0.28.0–0.30.0 kept accepted and ignored so existing configs do not fail startup.
-LEGACY_RULE_FIELDS = frozenset(("reply_target",))
+RULE_FIELDS = frozenset(("emoji", "prompt", "scope", "reply_target", "context_messages"))
 
 # A reaction older than this is history, not a request. The clock of this computer may run behind Feishu's a little.
 FRESH_SECONDS = 600
@@ -53,11 +57,12 @@ QUOTE_MOST = 200  # the quote only shows which message it was; the context has a
 
 @dataclass(frozen=True)
 class ReactionRule:
-    """One validated entry of configuration.reaction_triggers."""
+    """One validated active entry of configuration.reaction_triggers (reply_target == source_chat)."""
 
     emoji: str
     prompt: str = ""
     scope: str = SCOPE_ALL
+    reply_target: str = REPLY_SOURCE_CHAT
     context_messages: int = CONTEXT_DEFAULT
 
     def matches(self, key):
@@ -69,20 +74,26 @@ class ReactionRule:
         return bool(kind) and (self.scope == SCOPE_ALL or self.scope == kind)
 
 
-def normalize_reaction_triggers(values):
-    """Validates configuration.reaction_triggers into a tuple of ReactionRule; the first one that fits a reaction wins."""
+def parse_reaction_triggers(values):
+    """Validates configuration.reaction_triggers into (active_rules, legacy_count).
+
+    Only rules that explicitly opt in with reply_target == "source_chat" become active on the unified larkx
+    channel. Legacy 0.28–0.30 rules (omitted reply_target, "private", or "self_chat") stay schema-valid for Hub
+    CheckSaved upgrades but are paused rather than silently posting back to the original chat.
+    """
     if values is None:
-        return ()
+        return (), 0
     if not isinstance(values, (list, tuple)):
         raise ValueError("reaction_triggers must be a list of rule objects")
     if len(values) > RULES_MOST:
         raise ValueError("reaction_triggers allows at most %d rules" % RULES_MOST)
     out = []
+    legacy = 0
     for index, raw in enumerate(values):
         where = "reaction_triggers[%d]" % index
         if not isinstance(raw, dict):
             raise ValueError(where + " must be an object")
-        unknown = sorted(set(raw) - RULE_FIELDS - LEGACY_RULE_FIELDS)
+        unknown = sorted(set(raw) - RULE_FIELDS)
         if unknown:
             raise ValueError("%s contains unknown field %r" % (where, unknown[0]))
         emoji = raw.get("emoji")
@@ -95,12 +106,38 @@ def normalize_reaction_triggers(values):
         scope = raw.get("scope") or SCOPE_ALL
         if scope not in SCOPES:
             raise ValueError(where + ".scope must be one of all, dm or group")
+        raw_target = raw.get("reply_target")
+        if raw_target is None or raw_target == "":
+            reply_target = ""
+        elif isinstance(raw_target, str) and raw_target in REPLY_TARGETS:
+            reply_target = raw_target
+        else:
+            raise ValueError(where + ".reply_target must be source_chat, private or self_chat")
         count = raw.get("context_messages")
         count = CONTEXT_DEFAULT if count is None else count
         if type(count) is not int or not 0 <= count <= CONTEXT_MOST:
             raise ValueError("%s.context_messages must be a whole number from 0 to %d" % (where, CONTEXT_MOST))
-        out.append(ReactionRule(emoji.casefold(), (prompt or "").strip(), scope, count))
-    return tuple(out)
+        if reply_target == REPLY_SOURCE_CHAT:
+            out.append(ReactionRule(emoji.casefold(), (prompt or "").strip(), scope, reply_target, count))
+        else:
+            legacy += 1
+    return tuple(out), legacy
+
+
+def normalize_reaction_triggers(values):
+    """Returns only the active (reply_target == source_chat) validated rules."""
+    return parse_reaction_triggers(values)[0]
+
+
+def legacy_reaction_trigger_hint(legacy_count):
+    """Connector status guidance when legacy private/self_chat/unconfirmed rules are paused after upgrade."""
+    if legacy_count <= 0:
+        return ""
+    return (
+        "有 %d 条表情触发规则未设为「回复到原会话（与 /agent 一致）」（旧版 0.28–0.30 留空、private 或 self_chat 规则"
+        "升级后已自动停用，不会未经确认向原会话发送回复）；如需启用，请在插件设置中将对应规则的「回答去向」显式改为"
+        "「回复到原会话（与 /agent 一致）」。" % legacy_count
+    )
 
 
 class ChatKindConflict(Exception):
@@ -255,7 +292,7 @@ class ReactionTriggers:
                     self._working.discard(work)
 
     def _hand_over(self, work, key, at, generation):
-        from .connector import ID, REACT_ON_IT, _channel_routing
+        from .connector import ID, _channel_routing
         c, (account, message, emoji) = self._c, work
         target, kind = self._target(message, at, generation, account)
         if target is None:
@@ -265,11 +302,22 @@ class ReactionTriggers:
             return
         request = request_id(account, message, key)
         routed_target = dict(target, chat_kind=_plain(kind))
+        c._refresh_routes_if_changed()
+        if not c._chat_filter_allows(routed_target, "agent"):
+            self._skipped(message, "the chat is blocked by chat filters")
+            return
+        prompt_text = rule.prompt
+        extra_fields = {}
+        default_route = c.routes.get(c.prefix.lower()) if c.routes else None
+        if prompt_text and isinstance(default_route, Route):
+            prompt_text, _, extra_fields = default_route.parse(prompt_text)
         body = {
             "id": request,
-            "text": rule.prompt or (REACTION_EMPTY % key),
+            "text": prompt_text or (REACTION_EMPTY % key),
             "quote": _clip(self._line(target), QUOTE_MOST),
         }
+        if extra_fields:
+            body.update(extra_fields)
         body.update(_channel_routing(routed_target, topics=c.topics))
         thread = c._thread(routed_target)
         if thread:
@@ -299,21 +347,22 @@ class ReactionTriggers:
         images = c._agent_images(target, parent, first)
         if images:
             body["images"] = images
-        if c._close_event.is_set() or not c._generation_active(generation, account):
-            return
-        if c.store.said_otherwise(target["chat"], _plain(kind)):  # one may have come in since the chat was checked
-            self._skipped(message, "the kind of chat is contradictory")
-            return
-        if not c.store.claim_reaction_trigger(account, message, emoji, request, time.time()):
-            return
-        with c._lock:
-            c._reacted_done.discard(target["id"])
-        c._react(target["id"], REACT_ON_IT)
+        with c._session_lock:
+            if c._close_event.is_set() or not c._generation_active(generation, account):
+                return
+            if c.store.said_otherwise(target["chat"], _plain(kind)):  # one may have come in since the chat was checked
+                self._skipped(message, "the kind of chat is contradictory")
+                return
+            if not c.store.claim_reaction_trigger(account, message, emoji, request, target["chat"], time.time()):
+                return
+            reacted = c._start_progress_reaction(account, target["id"], request)
         handed = False
         try:
             handed = c._channel_receive(ID, body, "a reaction", generation, account, stop=c._close_event)
         finally:
             c.store.finish_reaction_trigger(request, handed)
+            if not handed:
+                c._abort_progress_reaction(account, target["id"], request, generation, reacted)
 
     def _target(self, message, at, generation, account):
         """The message reacted to and its chat's kind, or (None, ""): unknown, recalled, in an excluded chat, or in one

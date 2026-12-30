@@ -29,7 +29,8 @@ CREATE TABLE IF NOT EXISTS outbound_deliveries (
   matched_at REAL NOT NULL DEFAULT 0, message_id TEXT NOT NULL DEFAULT '');
 CREATE INDEX IF NOT EXISTS outbound_deliveries_deadline ON outbound_deliveries (deadline);
 CREATE TABLE IF NOT EXISTS pending_reactions (
-  account TEXT NOT NULL, request TEXT NOT NULL, receipt TEXT NOT NULL UNIQUE, PRIMARY KEY (account, request));
+  account TEXT NOT NULL, request TEXT NOT NULL, receipt TEXT NOT NULL UNIQUE, target TEXT NOT NULL DEFAULT '',
+  PRIMARY KEY (account, request));
 CREATE TABLE IF NOT EXISTS guest_requests (
   id TEXT PRIMARY KEY, chat TEXT NOT NULL, sender TEXT NOT NULL, claimed INTEGER NOT NULL DEFAULT 0,
   created_at REAL NOT NULL DEFAULT 0, account TEXT NOT NULL DEFAULT '');
@@ -44,7 +45,8 @@ CREATE TABLE IF NOT EXISTS agent_delivery_modes (
   delivery_mode TEXT NOT NULL, source_text TEXT NOT NULL DEFAULT '', created_at REAL NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS reaction_triggers (
   account TEXT NOT NULL, message TEXT NOT NULL, emoji TEXT NOT NULL, request TEXT NOT NULL UNIQUE,
-  reply_target TEXT NOT NULL DEFAULT '', state TEXT NOT NULL, created_at REAL NOT NULL, PRIMARY KEY (account, message, emoji));
+  reply_target TEXT NOT NULL DEFAULT '', chat TEXT NOT NULL DEFAULT '', state TEXT NOT NULL,
+  created_at REAL NOT NULL, PRIMARY KEY (account, message, emoji));
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL DEFAULT '');
 CREATE TABLE IF NOT EXISTS command_threads (
   command_group TEXT NOT NULL, chat TEXT NOT NULL, thread TEXT NOT NULL, created_at REAL NOT NULL,
@@ -208,6 +210,12 @@ class Store:
         ):
             if col not in columns:
                 self._db.execute("ALTER TABLE chats ADD COLUMN %s %s" % (col, ddl))
+        columns = {r["name"] for r in self._db.execute("PRAGMA table_info(pending_reactions)")}
+        if "target" not in columns:
+            self._db.execute("ALTER TABLE pending_reactions ADD COLUMN target TEXT NOT NULL DEFAULT ''")
+        columns = {r["name"] for r in self._db.execute("PRAGMA table_info(reaction_triggers)")}
+        if "chat" not in columns:
+            self._db.execute("ALTER TABLE reaction_triggers ADD COLUMN chat TEXT NOT NULL DEFAULT ''")
         # 0.1 named a direct chat it saw only through the user's own messages 私聊 ("direct chat") for good.
         self._db.execute("UPDATE chats SET name = '' WHERE kind = 'dm' AND name = '私聊'")
         self._db.commit()
@@ -594,7 +602,9 @@ class Store:
             self._db.execute("DELETE FROM reactions WHERE id NOT IN (SELECT id FROM messages)")
             # A kept delivery is what stops a second handover of its ref, so every state outlives the hub's retries.
             self._db.execute("DELETE FROM outbound_deliveries WHERE deadline < ?", (time.time() - 86400,))
-            self._db.execute("DELETE FROM pending_reactions WHERE request NOT IN (SELECT id FROM messages)")
+            self._db.execute(
+                "DELETE FROM pending_reactions WHERE COALESCE(NULLIF(target, ''), request) NOT IN (SELECT id FROM messages)"
+            )
             self._db.execute("DELETE FROM guest_requests WHERE id NOT IN (SELECT id FROM messages)")
             self._db.execute("DELETE FROM trusted_requests WHERE id NOT IN (SELECT id FROM messages)")
             self._db.execute("DELETE FROM agent_delivery_modes WHERE request NOT IN (SELECT id FROM messages)")
@@ -713,32 +723,49 @@ class Store:
         """True when key was taken for a send, whatever that send ended with."""
         return self._one("SELECT 1 FROM sends WHERE key = ? AND (account IS NULL OR owner IS NOT NULL)", key) is not None
 
-    def defer_reaction(self, account, request, receipt):
+    def defer_reaction(self, account, request, receipt, target=""):
         """Retries and split replies share one receipt for this account and request."""
+        target = str(target or request)
         with self._lock, self._db:
-            self._db.execute("INSERT OR IGNORE INTO pending_reactions VALUES (?, ?, ?)", (account, request, receipt))
+            self._db.execute(
+                "INSERT OR IGNORE INTO pending_reactions (account, request, receipt, target) VALUES (?, ?, ?, ?)",
+                (account, request, receipt, target),
+            )
             return self._db.execute("SELECT receipt FROM pending_reactions WHERE account = ? AND request = ?",
                                     (account, request)).fetchone()["receipt"]
 
     def pending_reaction(self, account, receipt):
         """An absent row is settled. Hide the request when its account is signed out."""
-        return self._one("SELECT CASE WHEN account = ? THEN request END AS request "
-                         "FROM pending_reactions WHERE receipt = ?", account, receipt)
+        return self._one(
+            "SELECT CASE WHEN account = ? THEN request END AS request,"
+            " CASE WHEN account = ? THEN COALESCE(NULLIF(target, ''), request) END AS target"
+            " FROM pending_reactions WHERE receipt = ?",
+            account, account, receipt,
+        )
 
     def clear_reaction(self, account, request):
         self._do("DELETE FROM pending_reactions WHERE account = ? AND request = ?", account, request)
 
-    def claim_reaction_trigger(self, account, message, emoji, request, now):
+    def has_pending_reactions_for_target(self, account, target):
+        """True when any pending work receipt remains for this account on target message id."""
+        return self._one(
+            "SELECT 1 FROM pending_reactions WHERE account = ?"
+            " AND COALESCE(NULLIF(target, ''), request) = ? LIMIT 1",
+            account, str(target),
+        ) is not None
+
+    def claim_reaction_trigger(self, account, message, emoji, request, chat, now):
         """Takes one (account, message, emoji) for a hand-over; False when it was taken before, by an earlier run too.
         Only one whose hand-over failed can be taken again."""
+        chat = str(chat or "").strip()
         with self._lock, self._db:
             cur = self._db.execute(
-                "INSERT INTO reaction_triggers (account, message, emoji, request, reply_target, state, created_at)"
-                " VALUES (?, ?, ?, ?, '', 'claimed', ?)"
+                "INSERT INTO reaction_triggers (account, message, emoji, request, reply_target, chat, state, created_at)"
+                " VALUES (?, ?, ?, ?, '', ?, 'claimed', ?)"
                 " ON CONFLICT (account, message, emoji) DO UPDATE SET state = 'claimed',"
-                " created_at = excluded.created_at"
+                " chat = excluded.chat, created_at = excluded.created_at"
                 " WHERE reaction_triggers.state = 'failed'",
-                (account, message, emoji, request, now))
+                (account, message, emoji, request, chat, now))
             return cur.rowcount > 0
 
     def finish_reaction_trigger(self, request, handed):

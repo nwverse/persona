@@ -3,6 +3,7 @@
 Run them: python3 -m unittest discover -s tests, in extensions/larkx."""
 import json
 import os
+import sqlite3
 import sys
 import tempfile
 import threading
@@ -24,10 +25,17 @@ from larkx_persona.perspective import normalize_perspective_config  # noqa: E402
 from larkx_persona.real import (  # noqa: E402
     RealBackend, normalize, own_reaction_events, own_reaction_status_events, reaction_seconds,
 )
+from larkx_persona.routes import load_route_config  # noqa: E402
 from larkx_persona.store import Store  # noqa: E402
 from larkx_persona.wire import RpcError  # noqa: E402
 
 KEY = "VRHeadset"
+# Minimal valid 1x1 PNG for attachment zero-upload regression tests.
+TINY_PNG = (
+    b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+    b"\x08\x06\x00\x00\x00\x1f\x15\xc4\x89\x00\x00\x00\rIDATx\x9cc\xf8\xff"
+    b"\xff?\x00\x05\xfe\x02\xfeA\xe2\x1b\xfb\x00\x00\x00\x00IEND\xaeB`\x82"
+)
 
 
 class ReactionBackend(Backend):
@@ -150,33 +158,46 @@ class OwnReactionEventsTest(unittest.TestCase):
 
 class RulesTest(unittest.TestCase):
     def test_no_rules_is_off_and_blank_fields_take_the_defaults(self):
-        self.assertEqual(rt.normalize_reaction_triggers(None), ())
-        self.assertEqual(rt.normalize_reaction_triggers([]), ())
-        rule, = rt.normalize_reaction_triggers([{"emoji": " vrheadset ", "prompt": "  ", "scope": ""}])
+        self.assertEqual(rt.parse_reaction_triggers(None), ((), 0))
+        self.assertEqual(rt.parse_reaction_triggers([]), ((), 0))
+        rules, legacy = rt.parse_reaction_triggers([
+            {"emoji": " vrheadset ", "prompt": "  ", "scope": "", "reply_target": "source_chat"},
+        ])
+        self.assertEqual(legacy, 0)
+        rule, = rules
         self.assertTrue(rule.matches("VRHeadset"))
         self.assertFalse(rule.matches("HEADSET"))
-        self.assertEqual((rule.prompt, rule.scope, rule.context_messages), ("", "all", 6))
+        self.assertEqual((rule.prompt, rule.scope, rule.reply_target, rule.context_messages),
+                         ("", "all", "source_chat", 6))
 
-    def test_legacy_reply_target_field_is_accepted_and_ignored(self):
-        for legacy in ("private", "self_chat", "", None, "source"):
-            with self.subTest(legacy=legacy):
-                rule, = rt.normalize_reaction_triggers([{"emoji": KEY, "reply_target": legacy}])
-                self.assertEqual((rule.emoji, rule.prompt, rule.scope, rule.context_messages),
-                                 (KEY.casefold(), "", "all", 6))
+    def test_legacy_and_omitted_reply_target_rules_are_paused_not_activated(self):
+        for raw in ({"emoji": KEY}, {"emoji": KEY, "reply_target": ""}, {"emoji": KEY, "reply_target": None},
+                    {"emoji": KEY, "reply_target": "private"}, {"emoji": KEY, "reply_target": "self_chat"}):
+            with self.subTest(raw=raw):
+                self.assertEqual(rt.parse_reaction_triggers([raw]), ((), 1))
+                self.assertEqual(rt.normalize_reaction_triggers([raw]), ())
+        active, legacy = rt.parse_reaction_triggers([
+            {"emoji": KEY, "reply_target": "private"},
+            {"emoji": "Pin", "reply_target": "source_chat", "prompt": "check"},
+            {"emoji": "LGTM"},
+        ])
+        self.assertEqual(([r.emoji for r in active], legacy), (["pin"], 2))
+        self.assertIn("2 条", rt.legacy_reaction_trigger_hint(legacy))
 
     def test_invalid_rules_are_refused(self):
         for bad in ("x", {"emoji": KEY}, [KEY], [{}], [{"emoji": ""}], [{"emoji": "a b"}], [{"emoji": 1}],
                     [{"emoji": "typing"}], [{"emoji": KEY, "scope": "chat"}],
+                    [{"emoji": KEY, "reply_target": "source"}], [{"emoji": KEY, "reply_target": 1}],
                     [{"emoji": KEY, "context_messages": 21}], [{"emoji": KEY, "context_messages": -1}],
                     [{"emoji": KEY, "context_messages": True}], [{"emoji": KEY, "context_messages": "6"}],
                     [{"emoji": KEY, "prompt": 1}], [{"emoji": KEY, "prompt": "x" * 2001}], [{"emoji": KEY, "other": 1}],
-                    [{"emoji": KEY}] * 21):
+                    [{"emoji": KEY, "reply_target": "source_chat"}] * 21):
             with self.subTest(bad=str(bad)[:60]), self.assertRaises(ValueError):
-                rt.normalize_reaction_triggers(bad)
+                rt.parse_reaction_triggers(bad)
 
 
 class TriggerCase(unittest.TestCase):
-    rules = [{"emoji": KEY, "prompt": "整理成待办并跟进"}]
+    rules = [{"emoji": KEY, "prompt": "整理成待办并跟进", "reply_target": "source_chat"}]
 
     def setUp(self):
         self.dir = tempfile.TemporaryDirectory()
@@ -188,6 +209,8 @@ class TriggerCase(unittest.TestCase):
         """A program run: a new connector on the same store, signed in."""
         self.backend, self.hub = ReactionBackend(), ChannelHub()
         self.c = Connector(self.backend, Store(self.path), self.hub)
+        self.c.private_dirs = (self.dir.name,)
+        self.c._remember_routes_stat()
         self.c.configure_reaction_triggers(rt.normalize_reaction_triggers(rules or self.rules))
         self.c._ready.set()
         self.backend.poll = "done"
@@ -259,11 +282,25 @@ class HandOverTest(TriggerCase):
         self.assertEqual(self.backend.reactions, [("+", "m10", "OnIt")])
 
     def test_empty_prompt_uses_default_instruction(self):
-        self.c.reaction_triggers.rules = rt.normalize_reaction_triggers([{"emoji": KEY}])
+        self.c.reaction_triggers.rules = rt.normalize_reaction_triggers([{"emoji": KEY, "reply_target": "source_chat"}])
         self.c.on_message(message("m1", "g1", 1, kind="group", text="看一下这个方案"))
         got, = self.react("m1")
         self.assertEqual(got["text"], rt.REACTION_EMPTY % KEY)
         self.assertEqual((got["chat_kind"], got["chat_id"], got["thread"]), ("group", "g1", "g1:m1"))
+
+    def test_chat_filters_block_reaction_trigger_and_reload_routes_json(self):
+        routes_file = os.path.join(self.dir.name, "routes.json")
+        with open(routes_file, "w", encoding="utf-8") as f:
+            json.dump({"group_chat_filters": {"agent": {"mode": "denylist", "chat_ids": ["g1"]}}}, f)
+        os.chmod(routes_file, 0o600)
+        self.c.on_message(message("m1", "g1", 1, kind="group", text="受限群消息"))
+        self.assertEqual(self.react("m1"), [])
+        self.assert_silent()
+        with open(routes_file, "w", encoding="utf-8") as f:
+            json.dump({"group_chat_filters": {"agent": {"mode": "denylist", "chat_ids": ["g_other"]}}}, f)
+        os.chmod(routes_file, 0o600)
+        self.assertEqual(len(self.react("m1")), 1)
+        self.assertEqual(self.backend.reactions, [("+", "m1", "OnIt")])
 
     def test_topics_disabled_matches_agent_routing(self):
         self.c.topics = False
@@ -291,9 +328,11 @@ class HandOverTest(TriggerCase):
     def test_the_context_size_is_the_rule_s(self):
         for i in range(1, 60):
             self.c.on_message(message("m%d" % i, "g1", i, kind="group", text="第%d句" % i))
-        self.c.reaction_triggers.rules = rt.normalize_reaction_triggers([{"emoji": KEY, "context_messages": 0}])
+        self.c.reaction_triggers.rules = rt.normalize_reaction_triggers(
+            [{"emoji": KEY, "context_messages": 0, "reply_target": "source_chat"}])
         self.assertNotIn("目标消息之前", self.react("m30")[-1]["forward"])
-        self.c.reaction_triggers.rules = rt.normalize_reaction_triggers([{"emoji": KEY, "context_messages": 20}])
+        self.c.reaction_triggers.rules = rt.normalize_reaction_triggers(
+            [{"emoji": KEY, "context_messages": 20, "reply_target": "source_chat"}])
         context = self.react("m31")[-1]["forward"]
         self.assertIn("目标消息之前的 20 条：", context)
         self.assertIn("目标消息之后的 20 条：", context)
@@ -343,8 +382,9 @@ class HandOverTest(TriggerCase):
 
     def test_scope_picks_the_first_rule_that_covers_the_chat(self):
         self.c.reaction_triggers.rules = rt.normalize_reaction_triggers([
-            {"emoji": KEY, "scope": "dm", "prompt": "私聊规则"}, {"emoji": KEY, "scope": "group", "prompt": "群规则"},
-            {"emoji": "Pin", "scope": "dm"}])
+            {"emoji": KEY, "scope": "dm", "prompt": "私聊规则", "reply_target": "source_chat"},
+            {"emoji": KEY, "scope": "group", "prompt": "群规则", "reply_target": "source_chat"},
+            {"emoji": "Pin", "scope": "dm", "reply_target": "source_chat"}])
         self.c.on_message(message("m1", "c1", 1))
         self.c.on_message(message("m2", "g1", 1, kind="group"))
         self.assertEqual(self.react("m1")[-1]["text"], "私聊规则")
@@ -435,7 +475,7 @@ class RedLineTest(TriggerCase):
         self.assertEqual(self.hub.received, [])
 
     def test_the_store_grants_a_claim_once_unless_the_hand_over_failed(self):
-        claim = lambda account="a": self.c.store.claim_reaction_trigger(account, "m1", "pin", "r-" + account, 1)
+        claim = lambda account="a": self.c.store.claim_reaction_trigger(account, "m1", "pin", "r-" + account, "g1", 1)
         self.assertTrue(claim())
         self.assertFalse(claim())
         self.c.store.finish_reaction_trigger("r-a", True)
@@ -446,12 +486,13 @@ class RedLineTest(TriggerCase):
 
     def test_legacy_store_rows_still_deduplicate_and_retry_when_failed(self):
         self.c.store._do(
-            "INSERT INTO reaction_triggers (account, message, emoji, request, reply_target, state, created_at)"
-            " VALUES ('a', 'm1', 'pin', 'r-legacy', 'private', 'handed', 1)"
+            "INSERT INTO reaction_triggers (account, message, emoji, request, reply_target, chat, state, created_at)"
+            " VALUES ('a', 'm1', 'pin', 'r-legacy', 'private', '', 'handed', 1)"
         )
-        self.assertFalse(self.c.store.claim_reaction_trigger("a", "m1", "pin", "r-legacy", 2))
+        self.assertFalse(self.c.store.claim_reaction_trigger("a", "m1", "pin", "r-legacy", "g1", 2))
         self.c.store.finish_reaction_trigger("r-legacy", False)
-        self.assertTrue(self.c.store.claim_reaction_trigger("a", "m1", "pin", "r-legacy", 3))
+        self.assertTrue(self.c.store.claim_reaction_trigger("a", "m1", "pin", "r-legacy", "g1", 3))
+        self.assertEqual(self.c.store.reaction_request("r-legacy")["chat"], "g1")
 
     def test_two_pushes_at_the_same_time_hand_over_once(self):
         self.c.on_message(message("m1", "c1", 1))
@@ -609,8 +650,10 @@ class RedLineTest(TriggerCase):
     def test_a_bot_s_chat_is_a_direct_chat_to_feishu_and_needs_the_all_scope(self):
         self.c.on_message(message("m1", "c1", 1))
         self.c.store._do("UPDATE chats SET kind = 'bot' WHERE id = 'c1'")
-        self.c.reaction_triggers.rules = rt.normalize_reaction_triggers(
-            [{"emoji": KEY, "scope": "dm"}, {"emoji": "Pin"}])
+        self.c.reaction_triggers.rules = rt.normalize_reaction_triggers([
+            {"emoji": KEY, "scope": "dm", "reply_target": "source_chat"},
+            {"emoji": "Pin", "reply_target": "source_chat"},
+        ])
         self.assertEqual(self.react("m1"), [])
         self.assertEqual(len(self.react("m1", key="Pin")), 1)
 
@@ -640,9 +683,36 @@ class RedLineTest(TriggerCase):
         self.assertEqual(self.react("m1"), [])
         self.assertIsNone(self.c.store.message("m1"))
 
+    def test_failed_hand_over_removes_on_it_reaction(self):
+        self.c.on_message(message("m1", "g1", 1, kind="group"))
+        with mock.patch.object(connector_mod, "AGENT_RETRY_SECONDS", []), \
+                mock.patch.object(self.hub, "call", side_effect=RuntimeError("hub down")):
+            self.assertEqual(self.react("m1"), [])
+        self.assertEqual(self.backend.reactions, [("+", "m1", "OnIt"), ("-", "m1", "OnIt")])
+        # Retrying once the hub recovers succeeds cleanly.
+        self.assertEqual(len(self.react("m1")), 1)
+        self.assertEqual(self.backend.reactions, [("+", "m1", "OnIt"), ("-", "m1", "OnIt"), ("+", "m1", "OnIt")])
+
+    def test_session_change_before_claim_lock_prevents_claim_and_on_it(self):
+        self.c.on_message(message("m1", "g1", 1, kind="group"))
+        images = self.c._agent_images
+
+        def sign_out_mid_flight(*args):
+            self.c.logout({})
+            return images(*args)
+
+        with mock.patch.object(self.c, "_agent_images", sign_out_mid_flight):
+            self.assertEqual(self.react("m1"), [])
+        self.assert_silent()
+        self.assertFalse(self.c.store.reaction_triggered(ME, "m1", KEY.casefold()))
+
     def test_reactions_persona_puts_on_itself_do_not_trigger(self):
-        self.c.reaction_triggers.rules = rt.normalize_reaction_triggers(
-            [{"emoji": "OnIt"}, {"emoji": "DONE"}, {"emoji": "OK"}, {"emoji": KEY}])
+        self.c.reaction_triggers.rules = rt.normalize_reaction_triggers([
+            {"emoji": "OnIt", "reply_target": "source_chat"},
+            {"emoji": "DONE", "reply_target": "source_chat"},
+            {"emoji": "OK", "reply_target": "source_chat"},
+            {"emoji": KEY, "reply_target": "source_chat"},
+        ])
         self.c._on_live(message("m1", "c1", 1, sender=ME, text="/agent 看看", at=time.time()))
         self.assertTrue(self.hub.got.wait(2))
         self.c.channel_send({"ref": "r1", "reply_to": "m1", "text": "好了", "kind": "answer"})
@@ -684,7 +754,8 @@ class RedLineTest(TriggerCase):
 
 
 class AnswerTest(TriggerCase):
-    rules = [{"emoji": KEY, "prompt": "处理一下"}, {"emoji": "Pin"}]
+    rules = [{"emoji": KEY, "prompt": "处理一下", "reply_target": "source_chat"},
+             {"emoji": "Pin", "reply_target": "source_chat"}]
 
     def ask(self, msg_id="m1", key=KEY, **msg_kwargs):
         defaults = {"kind": "group", "text": "需要跟进"}
@@ -712,6 +783,26 @@ class AnswerTest(TriggerCase):
         self.assertEqual(sent["mentions"], [{"id": "1001", "name": "小明"}])
         self.assertEqual(self.backend.reactions, [("+", "m1", "OnIt"), ("-", "m1", "OnIt"), ("+", "m1", "DONE")])
 
+    def test_answer_reuses_agent_defaults_suffix_and_never_uses_top_level_or_command_parsing(self):
+        routes_file = os.path.join(self.dir.name, "routes.json")
+        with open(routes_file, "w", encoding="utf-8") as f:
+            json.dump({"agent_defaults": {"suffix": "— 自定义尾巴"}, "routes": []}, f)
+        os.chmod(routes_file, 0o600)
+        # Even if the reacted message text looks like "/agent --direct ...", reaction triggers never enable top-level
+        # group replies or re-parse third-party text as an owner command.
+        request = self.ask("m1", KEY, text="/agent --direct 直接发到群里")
+        self.answer(request, ref="r-def", text="收到")
+        sent = self.backend.sent_calls[-1]
+        self.assertEqual((sent["root"], sent["reply_in_thread"], sent["text"]),
+                         ("m1", True, "收到\n\n— 自定义尾巴"))
+        # Empty agent_defaults.suffix suppresses suffix just like /agent.
+        with open(routes_file, "w", encoding="utf-8") as f:
+            json.dump({"agent_defaults": {"suffix": ""}, "routes": []}, f)
+        os.chmod(routes_file, 0o600)
+        req2 = self.ask("m2", KEY, position=2, text="第二条")
+        self.answer(req2, ref="r-empty-sfx", text="纯正文")
+        self.assertEqual(self.backend.sent_calls[-1]["text"], "纯正文")
+
     def test_reply_in_thread_false_quotes_non_topic_target_but_keeps_topic_messages_in_topic(self):
         self.c.reply_in_thread = False
         req_main = self.ask("m1", KEY)
@@ -732,6 +823,43 @@ class AnswerTest(TriggerCase):
         self.assertEqual(self.backend.reactions, [("+", "m1", "OnIt")])
         self.assertEqual(self.c.channel_edit({"contribution": "larkx", "work_receipt": receipt}), {})
         self.assertEqual(self.backend.reactions, [("+", "m1", "OnIt"), ("-", "m1", "OnIt"), ("+", "m1", "DONE")])
+
+    def test_overlapping_reactions_on_same_message_keep_independent_receipts_and_defer_done(self):
+        # Case 1: two active overlapping triggers on m1 — first answer must not mark DONE while second is still active.
+        req1 = self.ask("m1", KEY)
+        req2 = self.ask("m1", "Pin")
+        self.answer(req1, ref="r-ov-1")
+        self.assertNotIn(("+", "m1", "DONE"), self.backend.reactions)
+        self.answer(req2, ref="r-ov-2")
+        self.assertIn(("+", "m1", "DONE"), self.backend.reactions)
+
+        # Case 2: two overlapping work_pending triggers on m2 — independent receipts, DONE only after both settle.
+        self.backend.reactions.clear()
+        p1 = self.ask("m2", KEY, position=2)
+        p2 = self.ask("m2", "Pin", position=2)
+        r1 = self.answer(p1, ref="r-wp-1", work_pending=True)["work_receipt"]
+        r2 = self.answer(p2, ref="r-wp-2", work_pending=True)["work_receipt"]
+        self.assertNotEqual(r1, r2)
+        self.assertNotIn(("+", "m2", "DONE"), self.backend.reactions)
+        # Pruning unrelated old messages keeps pending_reactions whose target message still exists.
+        self.c.store.prune(0)
+        self.assertIsNotNone(self.c.store.pending_reaction(ME, r1))
+        self.assertIsNotNone(self.c.store.pending_reaction(ME, r2))
+        self.c.channel_edit({"contribution": "larkx", "work_receipt": r1})
+        self.assertNotIn(("+", "m2", "DONE"), self.backend.reactions)
+        self.c.channel_edit({"contribution": "larkx", "work_receipt": r2})
+        self.assertIn(("+", "m2", "DONE"), self.backend.reactions)
+
+        # Case 3: one deferred work_pending trigger + one immediate-finish trigger on m3.
+        self.backend.reactions.clear()
+        d1 = self.ask("m3", KEY, position=3)
+        d2 = self.ask("m3", "Pin", position=3)
+        rcpt = self.answer(d1, ref="r-mix-1", work_pending=True)["work_receipt"]
+        self.answer(d2, ref="r-mix-2")
+        self.assertNotIn(("+", "m3", "DONE"), self.backend.reactions)
+        self.assertIsNotNone(self.c.store.pending_reaction(ME, rcpt))
+        self.c.channel_edit({"contribution": "larkx", "work_receipt": rcpt})
+        self.assertIn(("+", "m3", "DONE"), self.backend.reactions)
 
     def test_second_reaction_on_same_message_swaps_on_it_to_done_again(self):
         first = self.ask("m1", KEY)
@@ -768,19 +896,140 @@ class AnswerTest(TriggerCase):
                          ("g1", "m1", "纯外部回复"))
         self.assertEqual(self.backend.reactions, [("+", "m1", "OnIt"), ("-", "m1", "OnIt"), ("+", "m1", "DONE")])
 
-    def test_larkx_send_resolves_hub_backfilled_reaction_reply_to(self):
+    def test_larkx_send_resolves_hub_backfilled_reaction_reply_to_and_fails_closed_zero_upload(self):
         request = self.ask("m1", KEY)
         self.c.on_message(message("t1", "g1", -1, kind="group", text="话题消息", root="m1", in_topic=True))
         topic_req = self.react("t1", key=KEY)[-1]["id"]
-        desc = self.c.actions_describe({"name": "larkx_send", "args": {"chat": "g1", "text": "补充", "reply_to": request}})
-        self.assertEqual(desc["preview"]["reply_to"], "m1")
-        self.assertEqual(desc["preview"]["reply_preview"], "需要跟进")
-        self.c.actions_do({"name": "larkx_send", "request_id": "act-1",
-                           "args": {"chat": "g1", "text": "补充", "reply_to": topic_req}})
-        self.assertEqual((self.backend.sent_calls[-1]["chat"], self.backend.sent_calls[-1]["root"]), ("g1", "m1"))
-        # Different chat does not resolve the reaction request id.
-        other_desc = self.c.actions_describe({"name": "larkx_send", "args": {"chat": "c1", "text": "x", "reply_to": request}})
-        self.assertEqual(other_desc["preview"]["reply_to"], request)
+        img_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(img_dir.cleanup)
+        img_path = os.path.join(img_dir.name, "shot.png")
+        with open(img_path, "wb") as f:
+            f.write(TINY_PNG)
+        uploads = []
+        self.backend.upload = lambda item: (uploads.append(item), "img_key_1")[1]
+        self.backend.send_media = lambda chat, done, root=None, **kw: (
+            self.backend.sent_calls.append({"chat": chat, "root": root, "kind": "image"}), "img_msg_1"
+        )[1]
+
+        # Valid same-chat textless image resolves backfilled reaction- id to topic root m1.
+        desc = self.c.actions_describe({"name": "larkx_send", "args": {"chat": "g1", "image": img_path, "reply_to": topic_req}})
+        self.assertEqual(desc["preview"]["reply_to"], "t1")
+        self.c.actions_do({"name": "larkx_send", "request_id": "act-ok",
+                           "args": {"chat": "g1", "image": img_path, "reply_to": topic_req}})
+        self.assertEqual(len(uploads), 1)
+        self.assertEqual(self.backend.sent_calls[-1], {"chat": "g1", "root": "m1", "kind": "image"})
+
+        # Cross-chat textless image with reserved reaction- anchor: fail closed with zero upload and zero send.
+        uploads.clear()
+        self.backend.sent_calls.clear()
+        for fn, extra in ((self.c.actions_describe, {}), (self.c.actions_do, {"request_id": "act-cross"})):
+            with self.assertRaises(RpcError) as raised:
+                fn(dict({"name": "larkx_send", "args": {"chat": "c1", "image": img_path, "reply_to": request}}, **extra))
+            self.assertEqual(raised.exception.code, "invalid_params")
+        self.assertEqual((uploads, self.backend.sent_calls), ([], []))
+
+        # Unknown reaction- prefix: fail closed with zero upload.
+        with self.assertRaises(RpcError) as raised:
+            self.c.actions_do({"name": "larkx_send", "request_id": "act-unknown",
+                               "args": {"chat": "g1", "image": img_path, "reply_to": "reaction-does-not-exist"}})
+        self.assertEqual(raised.exception.code, "invalid_params")
+        self.assertEqual((uploads, self.backend.sent_calls), ([], []))
+
+        # Previewed under ME, then account switches before actions_do: fail closed with zero upload.
+        self.c.actions_describe({"name": "larkx_send", "args": {"chat": "g1", "image": img_path, "reply_to": request}})
+        self.c._account_id = "u_other"
+        with self.assertRaises(RpcError) as raised:
+            self.c.actions_do({"name": "larkx_send", "request_id": "act-switched",
+                               "args": {"chat": "g1", "image": img_path, "reply_to": request}})
+        self.assertEqual(raised.exception.code, "invalid_params")
+        self.assertEqual((uploads, self.backend.sent_calls), ([], []))
+        self.c._account_id = ME
+
+    def test_legacy_ddl_without_chat_or_target_migrates_and_refuses_auto_reply(self):
+        legacy_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(legacy_dir.cleanup)
+        legacy_db = os.path.join(legacy_dir.name, "legacy.db")
+        # Exact 0.28–0.30 DDL (no chat column on reaction_triggers, no target column on pending_reactions).
+        raw = sqlite3.connect(legacy_db)
+        raw.executescript("""
+            CREATE TABLE pending_reactions (
+              account TEXT NOT NULL, request TEXT NOT NULL, receipt TEXT NOT NULL UNIQUE, PRIMARY KEY (account, request));
+            CREATE TABLE reaction_triggers (
+              account TEXT NOT NULL, message TEXT NOT NULL, emoji TEXT NOT NULL, request TEXT NOT NULL UNIQUE,
+              reply_target TEXT NOT NULL, state TEXT NOT NULL, created_at REAL NOT NULL, PRIMARY KEY (account, message, emoji));
+            INSERT INTO pending_reactions VALUES ('%s', 'm_old', 'rcpt_old');
+            INSERT INTO reaction_triggers VALUES ('%s', 'm1', 'pin', 'reaction-legacy-row', 'private', 'handed', 1);
+        """ % (ME, ME))
+        raw.commit()
+        raw.close()
+
+        store = Store(legacy_db)
+        self.addCleanup(store.close)
+        c = Connector(ReactionBackend(), store, ChannelHub())
+        c._ready.set()
+        c.backend.poll = "done"
+        self.assertTrue(c.login_step({"step": "scan"})["done"])
+        self.assertTrue(c.backend.linked_done.wait(5))
+        self.addCleanup(c.close)
+        c.on_message(message("m1", "g1", 1, kind="group"))
+        # Migrated pending_reactions row remains readable with target defaulting to request.
+        self.assertEqual(store.pending_reaction(ME, "rcpt_old"), {"request": "m_old", "target": "m_old"})
+        # Migrated reaction_triggers row lacks bound chat_id and is refused fail-closed.
+        self.assertEqual(store.reaction_request("reaction-legacy-row")["chat"], "")
+        with self.assertRaises(RpcError) as raised:
+            c.channel_send({"ref": "r-legacy", "reply_to": "reaction-legacy-row", "text": "结果", "kind": "answer"})
+        self.assertEqual(raised.exception.code, "cannot_send")
+        self.assertEqual(c.backend.sent_calls, [])
+
+    def test_channel_send_and_outbound_sender_recheck_recall_exclusion_chat_binding_and_filter(self):
+        # Register an outbound sender to confirm none of the refused cases even reach external delivery.
+        self.c.set_outbound_contributions({"outbound_sender": [{"extension": "ext-a"}]})
+        offered = []
+        original_external = self.c._external_deliver
+        self.c._external_deliver = lambda *a, **kw: (offered.append(a), original_external(*a, **kw))[1]
+
+        # 1. Target recalled after hand-over.
+        req_rec = self.ask("m1", KEY)
+        self.c.store.mark_recalled("m1")
+        with self.assertRaises(RpcError) as raised:
+            self.answer(req_rec, ref="r-rec")
+        self.assertEqual(raised.exception.code, "cannot_send")
+
+        # 2. Chat excluded after hand-over.
+        req_ex = self.ask("m2", KEY, position=2)
+        self.c.inbox_exclude_chats = frozenset(("g1",))
+        with self.assertRaises(RpcError) as raised:
+            self.answer(req_ex, ref="r-ex")
+        self.assertEqual(raised.exception.code, "cannot_send")
+        self.c.inbox_exclude_chats = frozenset()
+
+        # 3. Direct chat excluded after hand-over.
+        req_dm = self.ask("d1", KEY, chat="c1", kind="dm", position=1)
+        self.c.inbox_exclude_direct_chats = True
+        with self.assertRaises(RpcError) as raised:
+            self.answer(req_dm, ref="r-dm")
+        self.assertEqual(raised.exception.code, "cannot_send")
+        self.c.inbox_exclude_direct_chats = False
+
+        # 4. routes.json group_chat_filters denies chat after hand-over.
+        req_flt = self.ask("m3", KEY, position=3)
+        routes_file = os.path.join(self.dir.name, "routes.json")
+        with open(routes_file, "w", encoding="utf-8") as f:
+            json.dump({"group_chat_filters": {"agent": {"mode": "denylist", "chat_ids": ["g1"]}}}, f)
+        os.chmod(routes_file, 0o600)
+        with self.assertRaises(RpcError) as raised:
+            self.answer(req_flt, ref="r-flt")
+        self.assertEqual(raised.exception.code, "cannot_send")
+        os.remove(routes_file)
+
+        # 5. Stored bound chat mismatches message's chat.
+        req_mis = self.ask("m4", KEY, position=4)
+        self.c.store._do("UPDATE reaction_triggers SET chat = 'g_other' WHERE request = ?", req_mis)
+        with self.assertRaises(RpcError) as raised:
+            self.answer(req_mis, ref="r-mis")
+        self.assertEqual(raised.exception.code, "cannot_send")
+
+        self.assertEqual((offered, self.backend.sent_calls), ([], []))
 
     def test_invalid_missing_or_wrong_account_answer_is_refused(self):
         request = self.ask("m1", KEY)
@@ -1031,22 +1280,33 @@ class PluginTest(unittest.TestCase):
             self.plugin({"reaction_triggers": [{"emoji": "no spaces"}]})
         self.assertEqual(raised.exception.code, "invalid_params")
 
-    def test_legacy_reply_target_config_is_accepted_at_the_handshake(self):
+    def test_legacy_rules_pause_on_upgrade_with_status_guide_and_never_reply_in_chat(self):
         plugin = self.plugin({"reaction_triggers": [
-            {"emoji": KEY, "reply_target": "private"},
-            {"emoji": "Pin", "reply_target": "self_chat"},
+            {"emoji": KEY},
+            {"emoji": "Pin", "reply_target": "private"},
+            {"emoji": "LGTM", "reply_target": "self_chat"},
         ]})
-        self.assertEqual([r.emoji for r in plugin.connector.reaction_triggers.rules], [KEY.casefold(), "pin"])
+        c = plugin.connector
+        self.assertIsNone(c.reaction_triggers)
+        self.assertTrue(c._ready.wait(5))
+        self.backend.poll = "done"
+        self.assertTrue(c.login_step({"step": "scan"})["done"])
+        self.assertTrue(self.backend.linked_done.wait(5))
+        status = plugin.handle("connector.status", {"contribution": "larkx"})
+        guide = "\n".join(status.get("guide") or [])
+        self.assertIn("3 条表情触发规则", guide)
+        self.assertIn("回复到原会话", guide)
 
     def test_only_the_main_larkx_channel_is_accepted(self):
-        plugin = self.plugin({"reaction_triggers": [{"emoji": KEY}]}, backend_cls=ReactionBackend)
+        plugin = self.plugin({"reaction_triggers": [{"emoji": KEY, "reply_target": "source_chat"}]},
+                             backend_cls=ReactionBackend)
         c = plugin.connector
         c._ready.set()
         self.backend.poll = "done"
         self.assertTrue(c.login_step({"step": "scan"})["done"])
         self.assertTrue(self.backend.linked_done.wait(5))
         c.on_message(message("m1", "g1", 1, kind="group"))
-        c.store.claim_reaction_trigger(ME, "m1", KEY.casefold(), "reaction-1", time.time())
+        c.store.claim_reaction_trigger(ME, "m1", KEY.casefold(), "reaction-1", "g1", time.time())
         send = {"ref": "r1", "reply_to": "reaction-1", "text": "结果", "kind": "answer"}
         self.assertEqual(plugin.handle("channel.send", dict(send, contribution="larkx")), {"message_id": "m_new"})
         self.assertEqual([(s["chat"], s["root"]) for s in self.backend.sent_calls], [("g1", "m1")])

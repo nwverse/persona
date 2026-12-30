@@ -279,8 +279,8 @@ class ManifestTest(unittest.TestCase):
         self.assertEqual(rules["items"]["required"], ["emoji"])
         props = rules["items"]["properties"]
         self.assertEqual(set(props), rt.RULE_FIELDS)
-        self.assertNotIn("reply_target", props)
         self.assertEqual([c["const"] for c in props["scope"]["oneOf"]], list(rt.SCOPES))
+        self.assertEqual([c["const"] for c in props["reply_target"]["oneOf"]], list(rt.REPLY_TARGETS))
         self.assertEqual((props["context_messages"]["minimum"], props["context_messages"]["maximum"]), (0, rt.CONTEXT_MOST))
         self.assertEqual(props["prompt"]["maxLength"], rt.PROMPT_MOST)
         for language in ("en", "zh-Hans", "ja"):
@@ -290,9 +290,51 @@ class ManifestTest(unittest.TestCase):
                 labels = data["configuration"]["reaction_triggers"]
                 self.assertTrue(labels["title"] and labels["description"])
                 self.assertEqual(set(labels["properties"]), set(props))
-                self.assertEqual(set(labels["properties"]["scope"]["choices"]),
-                                 {c["const"] for c in props["scope"]["oneOf"]})
+                for name in ("scope", "reply_target"):
+                    self.assertEqual(set(labels["properties"][name]["choices"]),
+                                     {c["const"] for c in props[name]["oneOf"]})
                 self.assertNotIn("larkx_reaction", data.get("channel") or {})
+
+    def test_legacy_reaction_trigger_configs_pass_base_and_head_schema_validation(self):
+        import subprocess
+        import sys
+        scripts_dir = Path(__file__).resolve().parents[3] / "scripts" / "extensions"
+        if str(scripts_dir) not in sys.path:
+            sys.path.insert(0, str(scripts_dir))
+        import config_form
+
+        repo_root = Path(__file__).resolve().parents[3]
+        base_manifest = None
+        proc = subprocess.run(
+            ["git", "-C", str(repo_root), "show", "21ccba7d2:extensions/larkx/persona-extension.json"],
+            capture_output=True, text=True, check=False,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            base_manifest = json.loads(proc.stdout)
+
+        head_fields = {f["name"]: f for f in config_form.parse(self.manifest["configuration"])}
+        head_field = head_fields["reaction_triggers"]
+        base_field = (
+            {f["name"]: f for f in config_form.parse(base_manifest["configuration"])}["reaction_triggers"]
+            if base_manifest is not None else None
+        )
+        legacy_configs = (
+            [],
+            [{"emoji": "Pin"}],
+            [{"emoji": "Pin", "prompt": "check", "scope": "group", "context_messages": 6}],
+            [{"emoji": "Pin", "reply_target": "private"}],
+            [{"emoji": "VRHeadset", "reply_target": "self_chat", "prompt": "follow up"}],
+            [{"emoji": "Pin"}, {"emoji": "LGTM", "reply_target": "private"}, {"emoji": "OK", "reply_target": "self_chat"}],
+        )
+        for cfg in legacy_configs:
+            with self.subTest(cfg=cfg):
+                if base_field is not None:
+                    self.assertEqual(config_form.value_error(base_field, cfg), "")
+                self.assertEqual(config_form.value_error(head_field, cfg), "")
+        self.assertEqual(
+            config_form.value_error(head_field, [{"emoji": "Pin", "reply_target": "source_chat"}]),
+            "",
+        )
 
     def test_reaction_triggers_share_the_main_larkx_channel(self):
         channels = {c["id"]: c for c in self.manifest["contributes"]["channel"]}

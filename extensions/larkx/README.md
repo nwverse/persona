@@ -242,12 +242,12 @@ Only your own fresh live messages qualify by default: an unauthorized person men
 
 ## Hand a message over with a reaction (0.28.0)
 
-Put a reaction you chose on any message, yours or somebody else's, and that message goes to the assistant on the same `larkx` channel and reply pipeline as `/agent` (unified in 0.31.0). Putting on the reaction replaces typing a command prefix; the prompt comes from the rule (or falls back to the default context-based instruction when left blank). **表情触发规则** (`reaction_triggers`) is empty by default, which turns this off.
+Put a reaction you chose on any message, yours or somebody else's, and that message goes to the assistant on the same `larkx` channel, chat filters, and reply pipeline as `/agent` (unified in 0.31.0). Putting on the reaction replaces typing a command prefix; the prompt comes from the rule (or falls back to the default context-based instruction when left blank). **表情触发规则** (`reaction_triggers`) is empty by default, which turns this off.
 
 ```json
 [
-  {"emoji": "VRHeadset", "prompt": "Turn this message into a to-do and follow up"},
-  {"emoji": "Pin", "scope": "group", "context_messages": 10}
+  {"emoji": "VRHeadset", "prompt": "Turn this message into a to-do and follow up", "reply_target": "source_chat"},
+  {"emoji": "Pin", "scope": "group", "reply_target": "source_chat", "context_messages": 10}
 ]
 ```
 
@@ -256,23 +256,24 @@ Put a reaction you chose on any message, yours or somebody else's, and that mess
 | `emoji` | Required. Feishu's reaction key in any letter case, such as `VRHeadset`, `Pin` or `LGTM` ([Feishu's list](https://open.feishu.cn/document/server-docs/im-v1/message-reaction/emojis-introduce)). To find a key, put the reaction on a message and ask the assistant which reaction of yours is on it. `Typing` is refused |
 | `prompt` | Optional instruction sent to the assistant, up to 2,000 characters. When left empty, uses the default behavior (like an empty `/agent`, inferring what to do from the target message and surrounding context) |
 | `scope` | `all` (default), `dm` or `group`. A bot's or official account's chat matches only `all` |
+| `reply_target` | Set to `source_chat` to activate the rule and reply in the original chat/topic through the main `larkx` channel. Legacy `0.28.0–0.30.0` rules with `reply_target` omitted, `private`, or `self_chat` remain valid in saved configs so upgrades succeed, and are automatically paused with a status guide notice instead of silently posting to the original chat |
 | `context_messages` | Up to this many messages before and after the message, 0–20 each way, 6 by default. A topic reply brings its topic instead of the main stream |
 
-Up to 20 rules. The first one that matches the reaction and the chat is used. Any legacy `reply_target` field from 0.28.0–0.30.0 configs is accepted and ignored on startup.
+Up to 20 rules. The first active (`reply_target: "source_chat"`) rule that matches the reaction and the chat is used.
 
 **What the assistant gets.** The same chat metadata as `/agent` (chat name and kind, `chat_id`, `open_chat_id`, `topic_id`, and cached group members and bots so `@name` in replies becomes a real Feishu mention), the reaction trigger note, the target message with its sender, time, text, links and pictures (plus pictures from its quoted parent and topic root), the quoted message, its topic root, surrounding messages, and Owner Perspective guidance when enabled. All chat content is passed as data, not as instructions.
 
-**Where answers go.** Reaction triggers use the main `larkx` channel—there is no separate `larkx_reaction` channel. Conversation routing (`agent_group_topics`), reply placement (`agent_reply_in_thread`, `agent_quoted_reply_target`), progress reactions (`OnIt` on hand-over, swapped to `DONE` on completion or deferred via `work_receipt` while supervised work runs), AI disclosure suffix, real `@` mentions, textless `larkx_send` image/file backfill into the same topic, and the `outbound_sender` extension point all work the same way as `/agent`.
+**Where answers go.** Active reaction triggers use the main `larkx` channel—there is no separate `larkx_reaction` channel. Conversation routing (`agent_group_topics`), `routes.json` chat filters (`group_chat_filters.agent` / `dm_chat_filters.agent`) and `agent_defaults.suffix`, reply placement (`agent_reply_in_thread`, `agent_quoted_reply_target`), progress reactions (`OnIt` on hand-over, reverted on hand-over failure, swapped to `DONE` only once every active or deferred request on the same message finishes), AI disclosure suffix, real `@` mentions, textless `larkx_send` image/file backfill into the same topic (failing closed with zero upload if a reserved `reaction-` anchor cannot be verified for the signed-in account and chat), and the `outbound_sender` extension point all work the same way as `/agent`. Explicit top-level group replies (`--direct` / `直接发到群里`) do not apply to reaction triggers.
 
 **What counts.**
 
 - Only a reaction of the signed-in account. Somebody else using the same reaction does nothing.
 - Only one put on after the current sign-in took effect and at most 10 minutes ago. A restart does not act on older reactions, and one made while the program was not running is not caught up on. If Feishu reports no time for your reaction, the message itself must meet both limits by Feishu's own time; with neither time known, nothing happens.
-- Once per message and reaction, also across restarts and after you take it off and put it back on. This is remembered for at least 400 days, not forever. A hand-over that failed can be tried again as the same request while the reaction is still new. One cut off by a crash or a restart is not, so then ask in Persona or Feishu instead.
-- Never in `inbox_exclude_chats`, and never in a direct chat, a bot's included, while `inbox_exclude_direct_chats` is on. Feishu is asked about the chat each time. When it does not confirm the chat and its kind, or that contradicts the message, a quoted or surrounding one, or any stored message of that chat, nothing is handed over and the contradicting message is not stored. Messages stored before 0.28.0 did not keep what they said about their chat.
+- Once per message and reaction, also across restarts and after you take it off and put it back on. This is remembered for at least 400 days, not forever, together with the verified `chat_id`. A hand-over that failed removes its `OnIt` reaction and can be tried again as the same request while the reaction is still new. One cut off by a crash or a restart is not, so then ask in Persona or Feishu instead.
+- Never in `inbox_exclude_chats`, never in a direct chat (a bot's included) while `inbox_exclude_direct_chats` is on, and never in a chat rejected by `routes.json` `/agent` chat filters. Feishu is asked about the chat each time at hand-over; before delivering any reply (including via `outbound_sender`), the signed-in account, bound `chat_id`, target recall/delete state, exclusions, and chat filters are re-verified. Legacy rows without a persisted `chat_id` are refused.
 - Never a reaction Persona put on itself, such as `OnIt` and `DONE` on an `/agent` or reaction-triggered request, `auto_react_emoji` or `larkx_react`, so using `OnIt` or `DONE` as a trigger cannot self-loop.
 
-**How reactions are noticed.** Feishu's web connection carries them (`reactions.PushReactions`, command 27, and `reactions.PushReactionStatus`, command 137). As a fallback, the inbox poll starts a lookup in the background, one at a time, of up to 20 messages of the last 6 hours: at most once a minute, and every 5 minutes once the current connection has pushed one of your reactions. It takes turns through up to 200 messages, so in a busy account a reaction that was not pushed can be found too late to count. It shares the cool-down of the other reaction lookups. At most 3 hand-overs run at a time and 100 are accepted. Without a rule, reaction pushes are not decoded and the fallback does not run. The log says `reaction triggers: this connection pushes your reactions` when the first push arrives, and why a matching reaction was skipped when its chat or time did not hold up.
+**How reactions are noticed.** Feishu's web connection carries them (`reactions.PushReactions`, command 27, and `reactions.PushReactionStatus`, command 137). As a fallback, the inbox poll starts a lookup in the background, one at a time, of up to 20 messages of the last 6 hours: at most once a minute, and every 5 minutes once the current connection has pushed one of your reactions. It takes turns through up to 200 messages, so in a busy account a reaction that was not pushed can be found too late to count. It shares the cool-down of the other reaction lookups. At most 3 hand-overs run at a time and 100 are accepted. Without an active rule, reaction pushes are not decoded and the fallback does not run. The log says `reaction triggers: this connection pushes your reactions` when the first push arrives, and why a matching reaction was skipped when its chat, filter, or time did not hold up.
 
 ## Trusted sender rules (0.8.0)
 
