@@ -18,6 +18,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import test_agent
 import test_connector as tc
+from test_external_echo import BOLD, LI, P, T, UL, post_echo
 from larkx_persona import connector as connector_mod
 from larkx_persona.fixture import FixtureBackend
 from larkx_persona.main import Plugin
@@ -502,28 +503,23 @@ class OutboundSenderTest(unittest.TestCase):
                                 headers={"X-Persona-Device": "extension:later"})
         self.assertEqual(status, 200)
 
-    def test_echo_before_report_counts_as_success(self):
+    def test_rich_text_echo_before_a_report_counts_as_success(self):
         claim = self.claim_async()
-        send = self.executor.submit(
-            self.c.channel_send, {"ref": "r12", "reply_to": "request", "text": "body", "kind": "answer"})
+        send = self.send("r12", "**Result**: v1.2 (beta)\n\n- done")
         claim.result(5)
-        # The sender never reports; the read-back arrives first and completes the wait.
-        self.c._on_live(tc.message("echo1", "direct", 2, sender=ME, text="body"))
-        result = send.result(5)
-        self.assertTrue(result.get("message_id"))
-        self.assertEqual(self.backend.sent, [])
-        self.assertEqual(len([r for r in self.backend.reactions
-                               if r[1] == "request" and r[2] == "DONE"]), 1)
-
-    def test_rich_text_echo_without_a_report_counts_as_success(self):
-        claim = self.claim_async()
-        send = self.send("p1", "## Status\n- **done**")
-        claim.result(5)
-        self.c._on_live(tc.message("echo-post", "direct", 2, sender=ME, msg_type="POST",
-                                   text="[富文本] \n## Status\n- **done**"))
-        self.assertEqual(send.result(5), {"message_id": "echo-post"})
+        handed = len(self.hub.received)
+        echo = post_echo("echo1", "direct", (P, None, (BOLD, "Result"), (T, ": v1.2 (beta)")),
+                         (UL, None, (LI, None, (T, "done"))), title="Reply")
+        self.c._on_live(echo)
+        # The sender never reports: the read-back alone completes the wait.
+        self.assertEqual(send.result(5), {"message_id": "echo1"})
+        self.assertEqual(self.report("r12", message_id="om_late"), 404)
         self.assertEqual(self.backend.sent, [])
         self.assertEqual(self.done_reactions(), 1)
+        # The same message read again, as catch-up does, still starts nothing.
+        self.assertTrue(self.c._is_outgoing(echo, pushed=False))
+        self.assertIsNone(self.c._agent_request(echo, ME))
+        self.assertEqual(len(self.hub.received), handed)
 
     def test_retry_after_external_success_does_not_send_or_react_again(self):
         claim = self.claim_async()
@@ -662,7 +658,7 @@ class PeerFlowTest(unittest.TestCase):
         self.assertEqual(response["result"], {"message_id": "om_1"})
 
         # The unsuffixed echo must not start another agent turn and the done reaction is sent once.
-        echo = tc.message("echo1", "direct", 2, sender=ME, text="answer body")
+        echo = post_echo("echo1", "direct", (P, None, (T, "answer body")))
         c._on_live(echo)
         self.assertTrue(c.store.sent_message("echo1", ME))
         self.assertIsNone(c._agent_request(echo, ME))

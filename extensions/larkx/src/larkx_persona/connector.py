@@ -1388,12 +1388,7 @@ class Connector:
         ident = message.get("id")
         if not sender or not chat or not ident:
             return False
-        # The decoder escapes punctuation in markdown and starts rich text with a marker before the title. Neither was
-        # sent. The title was, so its words stay: the same body under another title is another message.
-        forms = [message.get("text") or "", _MD_ESCAPE_RE.sub(r"\1", message.get("markdown") or "")]
-        if message.get("type") == "POST":
-            forms = [form.removeprefix("[富文本]") for form in forms]
-        fingerprints = echo_fingerprints(*forms)
+        fingerprints = echo_fingerprints(message.get("text"), message.get("markdown"), message.get("type"))
         if not fingerprints:
             return False
         with self._outbound_lock:
@@ -6476,52 +6471,46 @@ def _post_echo_texts(post):
 
 
 _MD_LINK_RE = re.compile(r"!?\[([^\]\n]*)\]\((?:[^)\s]+)(?:\s+\"[^\"]*\")?\)")
-_MD_HEADING_RE = re.compile(r"^\s{0,3}#{1,6}\s*")
+_MD_HEADING_RE = re.compile(r"^\s{0,3}#{1,6}\s+")
 _MD_QUOTE_RE = re.compile(r"^\s{0,3}>\s?")
-_MD_BULLET_RE = re.compile(r"^\s{0,3}[-*+]\s+")
-_MD_ORDERED_RE = re.compile(r"^\s{0,3}\d+[.)]\s+")
+_MD_BULLET_RE = re.compile(r"^\s*[-*+]\s+")
 _MD_BOLD_RE = re.compile(r"\*\*([^*]+)\*\*")
 _MD_BOLD_UNDER_RE = re.compile(r"__([^_]+)__")
 _MD_ITALIC_RE = re.compile(r"(?<!\w)\*([^*]+)\*(?!\w)")
 _MD_STRIKE_RE = re.compile(r"~~([^~]+)~~")
 _MD_CODE_FENCE_RE = re.compile(r"```[^\n]*\n?(.*?)```", re.S)
 _MD_CODE_RE = re.compile(r"`([^`]*)`")
+_MD_AUTOLINK_RE = re.compile(r"<(https?://[^\s>]+)>")
 _MD_ESCAPE_RE = re.compile(r"\\([%s])" % re.escape(string.punctuation))
 _WS_RE = re.compile(r"\s+")
 
 
 def _canonical_echo_text(value):
     """Conservative form of a body for echo matching: keeps every word, number and punctuation mark,
-    only dropping Markdown syntax and whitespace that a rich-text round trip removes."""
-    if not value:
-        return ""
+    only dropping whitespace, escapes and Markdown syntax that a rich-text round trip adds or removes."""
     text = unicodedata.normalize("NFC", value).replace("\r\n", "\n").replace("\r", "\n")
+    text = _MD_ESCAPE_RE.sub(r"\1", text)
     text = _MD_CODE_FENCE_RE.sub(lambda m: m.group(1), text)
     text = _MD_CODE_RE.sub(lambda m: m.group(1), text)
     text = _MD_LINK_RE.sub(lambda m: m.group(1), text)
+    text = _MD_AUTOLINK_RE.sub(lambda m: m.group(1), text)
     lines = []
     for line in text.split("\n"):
         line = _MD_HEADING_RE.sub("", line)
         line = _MD_QUOTE_RE.sub("", line)
         line = _MD_BULLET_RE.sub("", line)
-        line = _MD_ORDERED_RE.sub("", line)
         line = _MD_BOLD_RE.sub(lambda m: m.group(1), line)
         line = _MD_BOLD_UNDER_RE.sub(lambda m: m.group(1), line)
         line = _MD_ITALIC_RE.sub(lambda m: m.group(1), line)
         line = _MD_STRIKE_RE.sub(lambda m: m.group(1), line)
         lines.append(line)
-    text = " ".join(lines)
-    return _WS_RE.sub(" ", text).strip()
+    return _WS_RE.sub("", "".join(lines))
 
 
-def echo_fingerprints(text, markdown=""):
-    """Canonical forms of the sent text and its optional Markdown source, for registry matching."""
-    forms = set()
-    for value in (text or "", markdown or ""):
-        canonical = _canonical_echo_text(value)
-        if canonical:
-            forms.add(canonical)
-    return forms
+def echo_fingerprints(text, markdown="", msg_type=""):
+    """Canonical forms of a sent text, or of a read-back's text and Markdown without a rich-text title line."""
+    forms = {_canonical_echo_text(_command_texts_for(msg_type, value)[-1]) for value in (text, markdown)}
+    return forms - {""}
 
 
 def _command_texts_for(msg_type, text):
@@ -6530,7 +6519,8 @@ def _command_texts_for(msg_type, text):
     out = [text]
     if msg_type == "POST":
         first, newline, body = text.lstrip().partition("\n")
-        if newline and (first == "[富文本]" or first.startswith("[富文本] ")):
+        # The decoder's Markdown form has the same line with its punctuation escaped.
+        if newline and re.match(r"(\[富文本\]|\\\[富文本\\\])( |$)", first):
             out.append(body)
     return out
 

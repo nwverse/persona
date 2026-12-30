@@ -36,12 +36,12 @@ class EchoTextTest(unittest.TestCase):
             "1. first\n"
             "> quoted"
         )
-        readback = "Report\ndone foo_bar and docs\nfirst\nquoted"
+        readback = "Report\ndone foo_bar and docs\n1. first\nquoted"
         self.assertEqual(echo_fingerprints(source), echo_fingerprints(readback))
 
-    def test_whitespace_and_newlines_are_normalized(self):
-        self.assertEqual(echo_fingerprints("hello   world\n\n\there"),
-                         echo_fingerprints("hello world here"))
+    def test_whitespace_is_ignored(self):
+        self.assertEqual(echo_fingerprints("hello   world\n\n\there"), echo_fingerprints("hello world here"))
+        self.assertEqual(echo_fingerprints("第一段\n\n第二段"), echo_fingerprints("第一段第二段"))
 
     def test_different_words_never_match(self):
         self.assertNotEqual(echo_fingerprints("请确认订单号"),
@@ -54,10 +54,122 @@ class EchoTextTest(unittest.TestCase):
     def test_markdown_field_is_a_second_variant(self):
         forms = echo_fingerprints("Report", "## Report\n- **done**")
         self.assertIn("Report", forms)
-        self.assertIn("Report done", forms)
+        self.assertIn("Reportdone", forms)
 
     def test_empty_text_has_no_fingerprint(self):
         self.assertEqual(echo_fingerprints("   "), set())
+
+
+# Rich-text element tags as larkx's decoder reads them.
+T, P, AT, A, BOLD, ITALIC = 1, 3, 5, 6, 7, 8
+H1, H2, H3, UL, OL, LI, QUOTE, CODE, CODE_BLOCK, HR, NATIVE = 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 49
+
+
+def post_echo(msg_id, chat, *elements, title="", position=2):
+    """A rich-text message of the user's as real.normalize decodes it. An element is (tag, text or fields, *children)."""
+    fixture, nodes = tc.NormalizeTest(), {}
+
+    def add(element):
+        tag, value, *children = element
+        key = str(len(nodes) + 1)
+        nodes[key] = {}
+        fields = ((1, value),) if isinstance(value, str) else value or ()
+        nodes[key].update(fixture.node(tag, fields=fields, children=[add(child) for child in children]))
+        return key
+
+    data = dict(fixture.tree([add(element) for element in elements], nodes), title=title)
+    raw = {"msg_id": msg_id, "chat_id": chat, "msg_type": 2, "msg_type_name": "POST", "content": "",
+           "content_data": data, "position": position, "create_time": time.time()}
+    return dict(normalize(raw, fixture.key), sender=ME)
+
+
+def link(label, url):
+    return (A, ((1, url), (2, label)))
+
+
+class ReadBackTest(unittest.TestCase):
+    """What the real decoder makes of a sent answer has the fingerprint registered for its Markdown."""
+
+    URL = "https://example.com/a"
+    CASES = {
+        "one paragraph": ("可以，明天上线", [(P, None, (T, "可以，明天上线"))]),
+        "two paragraphs": ("第一段\n\n第二段", [(P, None, (T, "第一段")), (P, None, (T, "第二段"))]),
+        "bold": ("**结论**：可以", [(P, None, (T, "结论"), (T, "：可以"))]),
+        "bold and italic elements": ("**结论**：*可以*", [(P, None, (BOLD, "结论"), (T, "："), (ITALIC, "可以"))]),
+        "special characters": ("v1.2 (beta) a_b #3 - ok, 2 * 3 * 4", [(P, None, (T, "v1.2 (beta) a_b #3 - ok, 2 * 3 * 4"))]),
+        "link": ("见 [文档](%s) 说明" % URL, [(P, None, (T, "见 "), link("文档", URL), (T, " 说明"))]),
+        "labelled and bare links": ("见 [文档](%s) 和 %s/b" % (URL, URL),
+                                    [(P, None, (T, "见 "), link("文档", URL), (T, " 和 "), link("", URL + "/b"))]),
+        "native markdown": ("**结论**\n- 一\n- 二", [(P, None, (NATIVE, "**结论**\n- 一\n- 二"))]),
+        "headings": ("# 一级\n## 二级\n### 三级\n正文", [(H1, "一级"), (H2, "二级"), (H3, "三级"), (P, None, (T, "正文"))]),
+        "bullets": ("要点：\n- 一\n* 二", [(P, None, (T, "要点：")), (UL, None, (LI, None, (T, "一")), (LI, None, (T, "二")))]),
+        "numbered list": ("1. 甲\n2. 乙 v1.2", [(OL, None, (LI, None, (T, "甲")), (LI, None, (T, "乙 v1.2")))]),
+        "nested list": ("- 一\n    - 二\n        - 三\n- 四", [(UL, None, (LI, None, (T, "一"), (UL, None, (
+            LI, None, (T, "二"), (UL, None, (LI, None, (T, "三")))))), (LI, None, (T, "四")))]),
+        "numbered list with bullets": ("1. 甲\n   - 细节\n2. 乙", [(OL, None, (LI, None, (T, "甲"), (UL, None, (
+            LI, None, (T, "细节")))), (LI, None, (T, "乙")))]),
+        "inline code": ("运行 `a_b --x=1` 即可", [(P, None, (T, "运行 "), (CODE, "a_b --x=1"), (T, " 即可"))]),
+        "code block": ("如下：\n```python\n# note\nprint(1)\n```\n完", [
+            (P, None, (T, "如下：")), (CODE_BLOCK, "# note\nprint(1)\n"), (P, None, (T, "完"))]),
+        "quote": ("> 引用 (a)\n\n回答", [(QUOTE, None, (P, None, (T, "引用 (a)"))), (P, None, (T, "回答"))]),
+        "rule": ("上\n\n---\n\n下", [(P, None, (T, "上")), (HR, None), (P, None, (T, "下"))]),
+        "native table": ("| 项 | 值 |\n|---|---|\n| a_b | 1.2 |", [(NATIVE, "| 项 | 值 |\n|---|---|\n| a_b | 1.2 |")]),
+        "mention": ("@小王 请看 v1.2", [(P, None, (AT, ((1, "7001"), (2, "@小王"))), (T, " 请看 v1.2"))]),
+    }
+
+    def matches(self, body, echo):
+        return bool(echo_fingerprints(body) & echo_fingerprints(echo["text"], echo["markdown"], echo["type"]))
+
+    def test_every_supported_format_matches_with_and_without_a_title(self):
+        for name, (body, elements) in self.CASES.items():
+            for title in ("", "回复 (1)"):
+                with self.subTest(name, title=title):
+                    self.assertTrue(self.matches(body, post_echo("e", "c", *elements, title=title)))
+
+    def test_no_format_matches_another_answer(self):
+        for name, (_, elements) in self.CASES.items():
+            echo = post_echo("e", "c", *elements)
+            for other, (body, _) in self.CASES.items():
+                if other != name and not {name, other} <= {"bold", "bold and italic elements"}:
+                    with self.subTest(name, other=other):
+                        self.assertFalse(self.matches(body, echo))
+
+    def test_any_changed_word_number_mark_or_paragraph_is_another_message(self):
+        body = "可以，3 点上线 (v1.2)。\n\n1. 不要回滚"
+        for same, words in ((True, ("可以，3 点上线 (v1.2)。", "1. 不要回滚")),
+                            (False, ("可以，4 点上线 (v1.2)。", "1. 不要回滚")),
+                            (False, ("可以，3 点上线 (v12)。", "1. 不要回滚")),
+                            (False, ("可以，3 点上线 (v1.2)！", "1. 不要回滚")),
+                            (False, ("可以，3 点上线 v1.2。", "1. 不要回滚")),
+                            (False, ("可以，3 点上线 (v1.2)。", "1. 要回滚")),
+                            (False, ("可以，3 点上线 (v1.2)。", "2. 不要回滚")),
+                            (False, ("可以，3 点上线 (v1.2)。",)),
+                            (False, ("可以，3 点上线 (v1.2)。", "1. 不要回滚", "好"))):
+            with self.subTest(words):
+                self.assertEqual(self.matches(body, post_echo("e", "c", *((P, None, (T, w)) for w in words))), same)
+
+    def test_marks_that_only_look_like_markdown_are_kept(self):
+        for body, other in (("#3 已修", "3 已修"), ("-5 度", "5 度"), ("1. 通过", "2. 通过"), ("a_b", "ab"), ("2 * 3", "2 3")):
+            with self.subTest(body):
+                self.assertTrue(self.matches(body, post_echo("e", "c", (P, None, (T, body)))))
+                self.assertFalse(self.matches(body, post_echo("e", "c", (P, None, (T, other)))))
+
+    def test_the_title_line_belongs_to_decoded_rich_text_only(self):
+        typed = tc.message("m", "c", 1, sender=ME, text="[富文本] 回复\n正文")
+        self.assertFalse(self.matches("正文", dict(typed, markdown="")))
+        self.assertTrue(self.matches("[富文本] 回复\n正文", dict(typed, markdown="")))
+
+    def test_formats_that_cannot_be_read_back(self):
+        # Documented limits: the decoded message no longer has what the answer said.
+        for name, body, elements in (
+            ("list numbers the sender changed", "3. 甲", [(OL, None, (LI, None, (T, "甲")))]),
+            ("a table drawn as text", "| a | b |\n|---|---|\n| 1 | 2 |", [(P, None, (T, "a b")), (P, None, (T, "1 2"))]),
+        ):
+            with self.subTest(name):
+                self.assertFalse(self.matches(body, post_echo("e", "c", *elements)))
+        card = normalize({"msg_id": "e", "chat_id": "c", "msg_type_name": "CARD", "content": "[卡片] 正文",
+                          "content_data": {}}, lambda *_: "")
+        self.assertFalse(self.matches("正文", card))
 
 
 class DeliveryStoreTest(unittest.TestCase):
@@ -212,7 +324,7 @@ class DeliveryRandomTest(unittest.TestCase):
                 store = Store(path)
             elif rows:
                 row, state = rng.choice(rows), "succeeded" if action == 4 else "closed"
-                store.settle_outbound_delivery(row["ref"], state, fingerprint=text if action == 4 else "")
+                store.settle_outbound_delivery(row["ref"], state, fingerprint=echo_fingerprints(text).pop() if action == 4 else "")
                 if row["state"] == "offered":
                     row["state"] = state
                     if action == 4:
@@ -254,41 +366,12 @@ class ExternalEchoEntryTest(unittest.TestCase):
         self.assertTrue(self.c._is_outgoing(
             echo_message("e2", "c1", command_body)))
 
-    def read_back(self, ident, *elements, title="", chat="c1"):
-        """A rich-text message as larkx itself decodes it, with the marker and title line it adds."""
-        fixture = tc.NormalizeTest()
-        data = dict(fixture.rich(*((tag, fixture.prop(*fields)) for tag, fields in elements)), title=title)
-        m = normalize({"msg_id": ident, "chat_id": chat, "msg_type": 2, "msg_type_name": "POST",
-                       "content": "[富文本] " + title, "content_data": data}, fixture.key)
-        self.assertEqual(m["text"].partition("\n")[0], "[富文本] " + title)
-        return dict(m, sender=ME)
-
-    def test_decoded_rich_text_matches_the_markdown_that_was_sent(self):
-        native, paragraph, text, link = 49, 3, 1, 6
-        cases = {
-            "native markdown": ("## Status\n- **done** `run.sh`", "", [(native, [(1, "## Status\n- **done** `run.sh`")])]),
-            "paragraphs": ("First line.\n\nSecond (line)!", "",
-                           [(paragraph, [(1, "First line.")]), (paragraph, [(1, "Second (line)!")])]),
-            "link and punctuation": ("See [docs](https://example.com/a), v1.2 (new).", "",
-                                     [(text, [(1, "See ")]), (link, [(1, "https://example.com/a"), (2, "docs")]),
-                                      (text, [(1, ", v1.2 (new).")])]),
-            "heading sent as the title": ("# Weekly\nAll good.", "Weekly", [(paragraph, [(1, "All good.")])]),
-        }
-        for name, (body, title, elements) in cases.items():
-            with self.subTest(name):
-                self.store.create_outbound_delivery(delivery("channel:" + name, chat=name, text=body, now=self.now))
-                echo = self.read_back("e:" + name, *elements, title=title, chat=name)
-                self.assertTrue(self.c._is_outgoing(echo))
-                self.assertTrue(self.store.sent_message(echo["id"], ME))
-
-    def test_rich_text_with_other_words_is_not_taken_for_the_sent_answer(self):
-        self.register(text="All good.")
-        for ident, title, words in (("o1", "", "All good!"), ("o2", "Weekly", "All good."), ("o3", "", "All good. Thanks")):
-            with self.subTest(ident):
-                self.assertFalse(self.c._is_outgoing(self.read_back(ident, (3, [(1, words)]), title=title)))
-        # The marker belongs to decoded rich text only: typed into a plain message it is the user's own words.
-        self.assertFalse(self.c._is_outgoing(echo_message("o4", "c1", "[富文本] \nAll good.")))
-        self.assertTrue(self.c._is_outgoing(self.read_back("yes", (3, [(1, "All good.")]))))
+    def test_rich_text_read_back_is_outgoing_and_remembered(self):
+        self.register(text="**All** good.")
+        echo = post_echo("e1", "c1", (P, None, (T, "All"), (T, " good.")), title="Reply")
+        self.assertTrue(self.c._is_outgoing(echo))
+        self.assertTrue(self.store.sent_message("e1", ME))
+        self.assertIsNone(self.c._agent_request(echo, ME))
 
     def test_guest_chain_yield_does_not_count_the_external_echo_as_human_reply(self):
         self.store.touch_chat("c1", "dm", self.now)
