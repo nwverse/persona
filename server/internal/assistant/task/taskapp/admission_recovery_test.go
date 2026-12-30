@@ -8,6 +8,7 @@ import (
 
 	"pgregory.net/rapid"
 
+	"github.com/nwverse/persona/server/internal/assistant/startfailure"
 	"github.com/nwverse/persona/server/internal/db"
 )
 
@@ -68,7 +69,7 @@ func TestAdmissionRecoveryInterleavings(t *testing.T) {
 					if settled[i] {
 						continue
 					}
-					visit("plan", i, "todo", string(rune('a'+g)), func() AdmissionResult {
+					visit("plan", i, "todo", string(rune('a'+g)), func() error {
 						if want, ok := outstanding[i]; !ok || want != g || seen[i] {
 							rt.Fatalf("unexpected settlement %d/%d", i, g)
 						}
@@ -76,13 +77,13 @@ func TestAdmissionRecoveryInterleavings(t *testing.T) {
 						switch rapid.IntRange(0, 2).Draw(rt, "outcome") {
 						case 0:
 							failed = true
-							return AdmissionRetry
+							return AdmissionWrite(false)
 						case 1:
-							return AdmissionWaiting
+							return startfailure.ErrStillPending
 						}
 						settled[i] = true
 						delete(outstanding, i)
-						return AdmissionSettled
+						return AdmissionWrite(true)
 					})
 				}
 			})

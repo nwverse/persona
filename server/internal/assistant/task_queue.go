@@ -243,7 +243,7 @@ func (s *Service) recoverAdmissionQueueClaimsIn(ctx context.Context, plans []*Ta
 				}
 				pt.planID, pt.planIndex = p.ID, i
 				snapshot, _ := json.Marshal([3]any{q, pt.run, pt.StartOpID})
-				visit(p.ID, i, pt.TodoID, string(snapshot), func() taskapp.AdmissionResult {
+				visit(p.ID, i, pt.TodoID, string(snapshot), func() error {
 					if todo, ok := s.todoNow(pt.TodoID); !ok || todo.DoneAt != nil || todo.Cancelled() || db.TodoPutOff(todo.SomedayUntil) || pt.hasOtherAgent(todo) && !pt.sentAdmission() || s.planRequestGate(pt) != "" {
 						return taskapp.AdmissionWrite(s.replaceTaskQueue(ctx, pt, nil, queueCAS))
 					}
@@ -702,12 +702,12 @@ func (s *Service) recordAdmissionLaunch(ctx context.Context, t *PlanTask, machin
 
 // An operation ID lets us ask about a launch even on a node that cannot
 // deduplicate it. An absent or inconclusive answer never authorizes a replay.
-func (s *Service) reconcileAdmissionStart(ctx context.Context, p *TaskPlan, pt PlanTask) taskapp.AdmissionResult {
+func (s *Service) reconcileAdmissionStart(ctx context.Context, p *TaskPlan, pt PlanTask) error {
 	machine := cmp.Or(pt.Queue.ReconnectMachine, pt.Machine)
 	status, ok := s.queryStartOpStatus(ctx, machine, pt.StartOpID)
 	if ok {
 		if pt.sentAdmission() && status.State == proto.StartStatusPending && time.Now().Before(pt.Queue.NextAt.Add(pt.planStartTimeout())) {
-			return taskapp.AdmissionWaiting
+			return startfailure.ErrStillPending
 		}
 		row, _, _ := startfailure.UnkeyedStartOutcome(status, pt.TodoID, machine, "",
 			func() (map[string]bool, bool) { return s.knownTodoSessionIDs(ctx, machine) },
@@ -716,17 +716,17 @@ func (s *Service) reconcileAdmissionStart(ctx context.Context, p *TaskPlan, pt P
 		if row.SessionID != "" && !(pt.Readonly && startfailure.SessionReportsWritable(row)) {
 			pt.startedAgent = row.Agent
 			if s.startAttemptSuperseded(ctx, p.ID, pt.planIndex, pt) || s.linkPlanAgent(ctx, pt, machine, row.SessionID, false) != nil {
-				return taskapp.AdmissionRetry
+				return taskapp.AdmissionWrite(false)
 			}
-			return taskapp.AdmissionWrite(s.patchPlanTask(ctx, p.ID, pt.planIndex, func(current *PlanTask) {
+			return s.patchPlanTask(ctx, p.ID, pt.planIndex, func(current *PlanTask) {
 				if sameStartSettlement(*current, pt) {
 					current.Queue, current.StartOpID, current.dispatchActionKey = nil, "", ""
 				}
-			}) == nil)
+			})
 		}
 	}
 	if s.startAttemptSuperseded(ctx, p.ID, pt.planIndex, pt) {
-		return taskapp.AdmissionRetry
+		return startfailure.ErrAttemptSuperseded
 	}
 	return taskapp.AdmissionWrite(s.failQueuedStart(ctx, p, pt.planIndex, pt, pt.Queue))
 }

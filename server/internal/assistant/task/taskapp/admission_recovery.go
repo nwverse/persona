@@ -3,10 +3,12 @@ package taskapp
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/startfailure"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
@@ -17,20 +19,12 @@ type PlanTaskSettlementStore interface {
 	LinkTodoAgentForPlanTask(context.Context, string, string, string, string, string, string, string, string, string, bool, time.Time, string, int, string, ...*db.TodoRun) ([]string, error)
 }
 
-// AdmissionResult separates expected node progress from a failed store edit.
-type AdmissionResult uint8
-
-const (
-	AdmissionRetry AdmissionResult = iota
-	AdmissionWaiting
-	AdmissionSettled
-)
-
-func AdmissionWrite(saved bool) AdmissionResult {
-	if saved {
-		return AdmissionSettled
+// AdmissionWrite preserves a failed conditional write for the next sweep.
+func AdmissionWrite(saved bool) error {
+	if !saved {
+		return errors.New("admission write did not commit")
 	}
-	return AdmissionRetry
+	return nil
 }
 
 // SettlementReadError preserves best-effort checks for unclaimed starts.
@@ -61,7 +55,7 @@ type admissionClaim struct {
 func (r *AdmissionRecovery) Load() bool { return r.done.Load() }
 
 // VisitAdmission runs the recovery action only for a claim from the first pass.
-type VisitAdmission func(plan string, index int, todo string, snapshot string, apply func() AdmissionResult)
+type VisitAdmission func(plan string, index int, todo string, snapshot string, apply func() error)
 
 func (r *AdmissionRecovery) Recover(scan func(VisitAdmission)) error {
 	r.mu.Lock()
@@ -71,15 +65,15 @@ func (r *AdmissionRecovery) Recover(scan func(VisitAdmission)) error {
 	}
 	pending := make(map[admissionClaim]bool)
 	var failures []error
-	scan(func(plan string, index int, todo string, snapshot string, apply func() AdmissionResult) {
+	scan(func(plan string, index int, todo string, snapshot string, apply func() error) {
 		key := admissionClaim{plan, todo, index, snapshot}
 		if r.pending != nil && !r.pending[key] {
 			return
 		}
-		if result := apply(); result != AdmissionSettled {
+		if err := apply(); err != nil {
 			pending[key] = true
-			if result == AdmissionRetry {
-				failures = append(failures, errors.New("could not recover admission claim for "+todo))
+			if !errors.Is(err, startfailure.ErrStillPending) {
+				failures = append(failures, fmt.Errorf("could not recover admission claim for %s: %w", todo, err))
 			}
 		}
 	})
