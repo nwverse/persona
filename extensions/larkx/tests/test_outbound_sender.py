@@ -22,7 +22,7 @@ from larkx_persona.fixture import FixtureBackend
 from larkx_persona.main import Plugin
 from larkx_persona.messaging import SENDER_PREFIX, start
 from larkx_persona.store import Store
-from larkx_persona.wire import Peer
+from larkx_persona.wire import Peer, RpcError
 
 ME = tc.ME
 SENDER = "example-sender"
@@ -253,6 +253,40 @@ class OutboundSenderTest(unittest.TestCase):
             self.assertIsNone(c2.store.outbound_delivery("channel:r8"))
         finally:
             c2.close()
+
+    def test_echo_before_report_counts_as_success(self):
+        claim = self.claim_async()
+        send = self.executor.submit(
+            self.c.channel_send, {"ref": "r12", "reply_to": "request", "text": "body", "kind": "answer"})
+        claim.result(5)
+        # The sender never reports; the read-back arrives first and completes the wait.
+        self.c._on_live(tc.message("echo1", "direct", 2, sender=ME, text="body"))
+        result = send.result(5)
+        self.assertTrue(result.get("message_id"))
+        self.assertEqual(self.backend.sent, [])
+        self.assertEqual(len([r for r in self.backend.reactions
+                               if r[1] == "request" and r[2] == "DONE"]), 1)
+
+    def test_concurrent_same_ref_offers_once_and_self_sends_nothing(self):
+        claim = self.claim_async()
+        first = self.executor.submit(
+            self.c.channel_send, {"ref": "r13", "reply_to": "request", "text": "body", "kind": "answer"})
+        # Let the first call win the send claim and dispatch its offer.
+        claim.result(5)
+        second = self.executor.submit(
+            self.c.channel_send, {"ref": "r13", "reply_to": "request", "text": "body", "kind": "answer"})
+        # The retry attaches to the same delivery, or loses the sends claim with an unknown error; in neither
+        # case does it send a suffix copy or overwrite the offer.
+        self.request("POST", "report", {"ref": "channel:r13", "ok": True, "message_id": "om_13"})
+        self.assertEqual(first.result(5), {"message_id": "om_13"})
+        try:
+            second_result = second.result(5)
+        except RpcError:
+            second_result = None
+        self.assertIn(second_result, (None, {"message_id": "om_13"}))
+        self.assertEqual(self.backend.sent, [])
+        self.assertEqual(len([r for r in self.backend.reactions
+                               if r[1] == "request" and r[2] == "DONE"]), 1)
 
     def test_retry_after_external_success_does_not_send_or_react_again(self):
         claim = self.claim_async()
