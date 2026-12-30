@@ -832,4 +832,308 @@ describe("ChatView composer focus preservation on transient read-only refreshes 
       else delete (HTMLTextAreaElement.prototype as { scrollHeight?: number }).scrollHeight;
     }
   });
+
+  it("rejects repeated keydown submits after read-only or IME recovery until a fresh non-repeat press (P1-RECOVERY-KEY-REPEAT)", async () => {
+    const scrollDesc = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "scrollHeight");
+    Object.defineProperty(HTMLTextAreaElement.prototype, "scrollHeight", {
+      configurable: true,
+      get(this: HTMLTextAreaElement) { return this.value.split("\n").length * 24; },
+    });
+    const base = writableSession({ session_id: "p1-repeat" });
+    const readOnly: Session = {
+      ...base,
+      status: "offline",
+      state: "offline",
+      capabilities: { read: true, send: false, terminal: false },
+      read_only_reason: "Temporarily read-only.",
+    };
+    let nowMs = performance.now();
+    const nowSpy = vi.spyOn(performance, "now").mockImplementation(() => nowMs);
+    try {
+      // 1. Inline composer: held Enter across read-only recovery and past-80ms IME compositionend must not submit.
+      await open(base);
+      const inlineBox = await focusAndType("Keep this inline draft");
+
+      await refreshSession(readOnly);
+      const blockedDown = await pressKey(inlineBox, { key: "Enter", keyCode: 13, repeat: false });
+      expect(blockedDown.defaultPrevented).toBe(true);
+      expect(sendCalls()).toHaveLength(0);
+
+      await refreshSession(base);
+      const repeatAfterReadOnly = await pressKey(inlineBox, { key: "Enter", keyCode: 13, repeat: true });
+      expect(repeatAfterReadOnly.defaultPrevented).toBe(true);
+      expect(sendCalls()).toHaveLength(0);
+      expect(inlineBox.value).toBe("Keep this inline draft");
+
+      // IME compositionend past the 80ms Safari tail window followed by held repeat Enter must not submit.
+      await act(async () => {
+        inlineBox.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true, data: "测" }));
+        inlineBox.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true, data: "测" }));
+      });
+      nowMs += 500;
+      const repeatAfterIme = await pressKey(inlineBox, { key: "Enter", keyCode: 13, repeat: true });
+      expect(repeatAfterIme.defaultPrevented).toBe(true);
+      expect(sendCalls()).toHaveLength(0);
+      expect(inlineBox.value).toBe("Keep this inline draft");
+
+      // Releasing and pressing a fresh non-repeat Enter submits normally.
+      const freshInline = await pressKey(inlineBox, { key: "Enter", keyCode: 13, repeat: false });
+      expect(freshInline.defaultPrevented).toBe(true);
+      await settle();
+      expect(sendCalls()).toHaveLength(1);
+
+      // 2. Expanded full-screen composer: held Ctrl/Cmd+Enter across read-only or IME recovery must not submit.
+      media.fine = false;
+      media.compact = true;
+      const expBase = writableSession({ session_id: "p1-repeat-expanded" });
+      await open(expBase);
+      const sevenLines = Array.from({ length: 7 }, (_, i) => `Expanded line ${i + 1}`).join("\n");
+      await focusAndType(sevenLines);
+      await settle();
+
+      const expandBtn = host.querySelector<HTMLButtonElement>('[data-testid="composer-expand"]');
+      expect(expandBtn).not.toBeNull();
+      await act(async () => {
+        expandBtn!.click();
+      });
+      await settle();
+
+      const expandedBox = () => document.querySelector<HTMLTextAreaElement>('[data-testid="composer-expanded"] textarea');
+      await vi.waitFor(() => expect(expandedBox()).not.toBeNull());
+      const fullBox = expandedBox()!;
+
+      await refreshSession({
+        ...expBase,
+        status: "offline",
+        state: "offline",
+        capabilities: { read: true, send: false, terminal: false },
+        read_only_reason: "Temporarily read-only.",
+      });
+      const blockedMod = await pressKey(fullBox, { key: "Enter", keyCode: 13, ctrlKey: true, repeat: false });
+      expect(blockedMod.defaultPrevented).toBe(true);
+      expect(sendCalls()).toHaveLength(1);
+
+      await refreshSession(expBase);
+      const repeatCtrl = await pressKey(fullBox, { key: "Enter", keyCode: 13, ctrlKey: true, repeat: true });
+      const repeatMeta = await pressKey(fullBox, { key: "Enter", keyCode: 13, metaKey: true, repeat: true });
+      expect(repeatCtrl.defaultPrevented).toBe(true);
+      expect(repeatMeta.defaultPrevented).toBe(true);
+      expect(sendCalls()).toHaveLength(1);
+      expect(expandedBox()).toBe(fullBox);
+      expect(fullBox.value).toBe(sevenLines);
+
+      await act(async () => {
+        fullBox.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true, data: "汉" }));
+        fullBox.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true, data: "汉" }));
+      });
+      nowMs += 500;
+      const repeatModAfterIme = await pressKey(fullBox, { key: "Enter", keyCode: 13, ctrlKey: true, repeat: true });
+      expect(repeatModAfterIme.defaultPrevented).toBe(true);
+      expect(sendCalls()).toHaveLength(1);
+      expect(expandedBox()).toBe(fullBox);
+      expect(fullBox.value).toBe(sevenLines);
+
+      const freshMod = await pressKey(fullBox, { key: "Enter", keyCode: 13, ctrlKey: true, repeat: false });
+      expect(freshMod.defaultPrevented).toBe(true);
+      await settle();
+      expect(sendCalls()).toHaveLength(2);
+    } finally {
+      nowSpy.mockRestore();
+      if (scrollDesc) Object.defineProperty(HTMLTextAreaElement.prototype, "scrollHeight", scrollDesc);
+      else delete (HTMLTextAreaElement.prototype as { scrollHeight?: number }).scrollHeight;
+    }
+  });
+
+  it("does not return expanded overlay focus to the reused inline textarea when switching chats after a direct expand click (R2-EXPANDED-DRAFT-KEY)", async () => {
+    const scrollDesc = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "scrollHeight");
+    Object.defineProperty(HTMLTextAreaElement.prototype, "scrollHeight", {
+      configurable: true,
+      get(this: HTMLTextAreaElement) { return this.value.split("\n").length * 24; },
+    });
+    media.fine = false;
+    media.compact = true;
+    try {
+      const sessionA = writableSession({ session_id: "direct-exp-a" });
+      const sessionB = writableSession({ session_id: "direct-exp-b" });
+      localStorage.setItem(`draft:${machine.id}/${sessionB.session_id}`, "Existing draft in B");
+
+      await act(async () => {
+        applyCompleteSessions([sessionA, sessionB], [], { machines: [machine] });
+        root.render(<ChatView mid={machine.id} sid={sessionA.session_id} inPage />);
+      });
+      await settle();
+
+      const sevenLines = Array.from({ length: 7 }, (_, i) => `Direct A line ${i + 1}`).join("\n");
+      const inlineBox = await focusAndType(sevenLines);
+      await settle();
+
+      // Click expand directly WITHOUT focusing the expand button first (overlay records inlineBox as opener).
+      const expandBtn = host.querySelector<HTMLButtonElement>('[data-testid="composer-expand"]');
+      expect(expandBtn).not.toBeNull();
+      expect(document.activeElement).toBe(inlineBox);
+      await act(async () => {
+        expandBtn!.click();
+      });
+      await settle();
+      await vi.waitFor(() => expect(document.querySelector('[data-testid="composer-expanded"] textarea')).not.toBeNull());
+
+      // Switch unkeyed ChatView to untouched writable session B with a stored draft.
+      await act(async () => {
+        root.render(<ChatView mid={machine.id} sid={sessionB.session_id} inPage />);
+      });
+      await settle();
+      expect(document.querySelector('[data-testid="composer-expanded"]')).toBeNull();
+      expect(textarea()?.value).toBe("Existing draft in B");
+      expect(document.activeElement).not.toBe(textarea());
+
+      // Session B turns read-only: must show ReadOnlyAgentLine instead of leaking focus-hold from session A.
+      await act(async () => {
+        applyCompleteSessions([
+          sessionA,
+          {
+            ...sessionB,
+            status: "offline",
+            state: "offline",
+            capabilities: { read: true, send: false, terminal: false },
+            read_only_reason: "B became read-only after direct expand switch.",
+          },
+        ], [], { machines: [machine] });
+      });
+      await settle();
+      expect(textarea()).toBeNull();
+      expect(host.querySelector("[data-readonly-agent-line]")?.textContent).toContain("B became read-only after direct expand switch.");
+    } finally {
+      if (scrollDesc) Object.defineProperty(HTMLTextAreaElement.prototype, "scrollHeight", scrollDesc);
+      else delete (HTMLTextAreaElement.prototype as { scrollHeight?: number }).scrollHeight;
+    }
+  });
+
+  it("releases focus-hold when the focused expand button unmounts on a read-only refresh before opening full-screen (R2-EXPAND-BLUR)", async () => {
+    const scrollDesc = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "scrollHeight");
+    Object.defineProperty(HTMLTextAreaElement.prototype, "scrollHeight", {
+      configurable: true,
+      get(this: HTMLTextAreaElement) { return this.value.split("\n").length * 24; },
+    });
+    media.fine = false;
+    media.compact = true;
+    const externalBtn = document.createElement("button");
+    externalBtn.textContent = "External";
+    document.body.append(externalBtn);
+    try {
+      const base = writableSession({ session_id: "r2-expand-unmount" });
+      await open(base);
+      const sevenLines = Array.from({ length: 7 }, (_, i) => `Line ${i + 1}`).join("\n");
+      await focusAndType(sevenLines);
+      await settle();
+
+      const expandBtn = host.querySelector<HTMLButtonElement>('[data-testid="composer-expand"]');
+      expect(expandBtn).not.toBeNull();
+      // Move focus to expand button without opening full-screen.
+      await act(async () => {
+        expandBtn!.focus();
+      });
+      expect(document.activeElement).toBe(expandBtn);
+
+      // Session refreshes to read-only first: expand button unmounts without firing blur.
+      await refreshSession({
+        ...base,
+        status: "offline",
+        state: "offline",
+        capabilities: { read: true, send: false, terminal: false },
+        read_only_reason: "Read-only while expand button focused.",
+      });
+      expect(host.querySelector('[data-testid="composer-expand"]')).toBeNull();
+
+      // Move focus to an external control: focus-hold must be released and ReadOnlyAgentLine shown.
+      await act(async () => {
+        externalBtn.focus();
+      });
+      await settle();
+      expect(textarea()).toBeNull();
+      expect(host.querySelector("[data-readonly-agent-line]")?.textContent).toContain("Read-only while expand button focused.");
+    } finally {
+      externalBtn.remove();
+      if (scrollDesc) Object.defineProperty(HTMLTextAreaElement.prototype, "scrollHeight", scrollDesc);
+      else delete (HTMLTextAreaElement.prototype as { scrollHeight?: number }).scrollHeight;
+    }
+  });
+
+  it("shows the takeover read-only reason in the existing expanded composer footer when readOnlyTakeover begins mid-edit (P2-EXPANDED-TAKEOVER-REASON)", async () => {
+    const scrollDesc = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "scrollHeight");
+    Object.defineProperty(HTMLTextAreaElement.prototype, "scrollHeight", {
+      configurable: true,
+      get(this: HTMLTextAreaElement) { return this.value.split("\n").length * 24; },
+    });
+    media.fine = false;
+    media.compact = true;
+    try {
+      // 1. Codex takeover while editing a non-empty long draft in the full-screen editor.
+      const codex = writableSession({
+        session_id: "exp-codex-takeover",
+        agent: "codex",
+        capabilities: { read: true, send: true, terminal: true },
+      });
+      await open(codex);
+      const sevenLines = Array.from({ length: 7 }, (_, i) => `Codex long line ${i + 1}`).join("\n");
+      await focusAndType(sevenLines);
+      await settle();
+
+      const expandBtn = host.querySelector<HTMLButtonElement>('[data-testid="composer-expand"]');
+      expect(expandBtn).not.toBeNull();
+      await act(async () => {
+        expandBtn!.click();
+      });
+      await settle();
+
+      const expandedDialog = () => document.querySelector<HTMLElement>('[data-testid="composer-expanded"]');
+      const expandedBox = () => expandedDialog()?.querySelector<HTMLTextAreaElement>("textarea") ?? null;
+      const expandedSend = () => expandedDialog()?.querySelector<HTMLButtonElement>('[data-testid="composer-expanded-send"]') ?? null;
+
+      await vi.waitFor(() => expect(expandedBox()).not.toBeNull());
+      const fullBox = expandedBox()!;
+
+      await refreshSession({
+        ...codex,
+        source_kind: "codex_history",
+        capabilities: { read: true, send: false, terminal: false, takeover: { running: false, can_resume: true } },
+      });
+
+      expect(expandedBox()).toBe(fullBox);
+      expect(expandedSend()?.disabled).toBe(true);
+      expect(expandedDialog()?.textContent).toContain(t("lib-format.source_codex_history"));
+      expect(sendCalls()).toHaveLength(0);
+
+      // 2. Claude non-resumable takeover reason also surfaces in the expanded footer.
+      const claude = writableSession({
+        session_id: "exp-claude-takeover",
+        agent: "claude",
+        source_kind: "claude_cli",
+        can_fork: true,
+        capabilities: { read: true, send: true },
+      });
+      await open(claude);
+      await focusAndType(sevenLines);
+      await settle();
+
+      const claudeExpand = host.querySelector<HTMLButtonElement>('[data-testid="composer-expand"]');
+      expect(claudeExpand).not.toBeNull();
+      await act(async () => {
+        claudeExpand!.click();
+      });
+      await settle();
+      await vi.waitFor(() => expect(expandedBox()).not.toBeNull());
+
+      await refreshSession({
+        ...claude,
+        capabilities: { read: true, send: false, claude_takeover: { running: false, can_resume: false, reason: "desktop" } },
+      });
+
+      expect(expandedSend()?.disabled).toBe(true);
+      expect(expandedDialog()?.textContent).toContain(t("chat-claude-takeover.desktop"));
+      expect(sendCalls()).toHaveLength(0);
+    } finally {
+      if (scrollDesc) Object.defineProperty(HTMLTextAreaElement.prototype, "scrollHeight", scrollDesc);
+      else delete (HTMLTextAreaElement.prototype as { scrollHeight?: number }).scrollHeight;
+    }
+  });
 });

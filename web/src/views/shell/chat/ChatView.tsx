@@ -6080,7 +6080,7 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
     () => (showFollowUpToggle ? { steer: interject, busy: interjectSaving, onToggle: toggleFollowUpMode } : undefined),
     [showFollowUpToggle, interject, interjectSaving, toggleFollowUpMode],
   );
-  const holdReadOnlyReason = holdDraftFocus && composerDisabled && !rawReadOnlyTakeover
+  const holdReadOnlyReason = holdDraftFocus && composerDisabled && (!rawReadOnlyTakeover || Boolean(offlineLine))
     ? offlineLine
       ? offlineLine
       : rawReadOnlyContinue && session
@@ -6088,6 +6088,11 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
             ? t("chat-readonly-agent.stopped")
             : sourceSubtitle(session) || session.read_only_reason || t("chat-readonly-agent.reason")}${sessionMachine?.online === false ? ` ${t("chat-readonly-agent.computer_offline")}` : ""}`
         : sourceSubtitle(session) || session?.read_only_reason || t("chat-chatview.view_only")
+    : undefined;
+  const expandedHoldReadOnlyReason = holdDraftFocus && composerDisabled && rawReadOnlyTakeover && !offlineLine
+    ? claudeTakeover && !claudeTakeover.can_resume
+      ? (claudeTakeover.reason === "desktop" ? t("chat-claude-takeover.desktop") : t("chat-claude-takeover.unavailable"))
+      : sourceSubtitle(session) || session?.read_only_reason || t("chat-chatview.view_only")
     : undefined;
   const composerPlaceholder = offlineLine || (
     waitsFirst ? t("chat-chatview.codex_first_placeholder") :
@@ -6981,6 +6986,7 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
               disabled={composerDisabled}
               keepDraftFocus={holdDraftFocus && composerDisabled}
               footer={holdReadOnlyReason}
+              expandedFooter={expandedHoldReadOnlyReason}
               onEditLastMessage={onEditLastMessage}
               loadingDraft={editingLast}
               // Persona's conversations too, the main one included (#1467): the node stops their turn like an agent's

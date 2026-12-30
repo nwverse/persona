@@ -760,8 +760,13 @@ function ExpandedComposer({ draftKey, editLabel, value, placeholder, footer, sel
   const panel = useRef<HTMLDivElement>(null);
   const field = useRef<InlineMentionInputHandle>(null);
   const start = useRef(selection);
+  const draftKeyRef = useRef(draftKey);
+  draftKeyRef.current = draftKey;
   const ime = useComposition();
-  useModalFocus(panel);
+  useModalFocus(panel, true, (back) => {
+    const hostKey = back?.closest<HTMLElement>("[data-draft-key]")?.dataset.draftKey;
+    return !hostKey || !draftKeyRef.current || hostKey === draftKeyRef.current;
+  });
   useLayoutEffect(() => {
     const el = field.current;
     if (!el) return;
@@ -822,7 +827,7 @@ function ExpandedComposer({ draftKey, editLabel, value, placeholder, footer, sel
           // The full editor always keeps plain Enter as a newline; an explicit Mod+Enter sends on any pointer.
           if (!editLabel && enterSends(e, false)) {
             e.preventDefault();
-            if (canSend || blocked) onSend(sel(), e.repeat);
+            if (blocked || (canSend && !e.repeat)) onSend(sel(), e.repeat);
             return;
           }
           if (e.key === "Enter" && !e.ctrlKey && !e.metaKey && !e.altKey && applyComposerListContinuation(field.current, editorText(value))) {

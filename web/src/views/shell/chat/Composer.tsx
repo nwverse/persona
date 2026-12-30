@@ -201,6 +201,7 @@ function ComposerBody({
   autoFocus,
   carryDraft,
   footer,
+  expandedFooter,
   leading,
   trailing,
   suggestion,
@@ -257,6 +258,8 @@ function ComposerBody({
   carryDraft?: boolean;
   /** In the bottom row's flexible middle (no chat passes one since #5324: the source and folder are under the box). */
   footer?: React.ReactNode;
+  /** Fallback footer shown only in the full-screen expanded overlay when the inline bar already displays the reason elsewhere. */
+  expandedFooter?: React.ReactNode;
   /** Right after the +: an Agent's or a Persona conversation's permission picker (#5324, PermissionPicker.tsx). Keep it the
    *  same object while nothing in it changes, as `trailing`. */
   leading?: React.ReactNode;
@@ -381,6 +384,7 @@ function ComposerBody({
   const [previewExpanded, setPreviewExpanded] = useState(false);
   // the caret to put back in the box when the full editor closes
   const collapsedSel = useRef<[number, number] | null>(null);
+  const wasExpanded = useRef(false);
   const fileInput = useRef<HTMLInputElement>(null);
   const reselectFile = useRef<string | null>(null);
   const filePickerKey = useRef<string | null>(null);
@@ -574,6 +578,7 @@ function ComposerBody({
 
   // Re-sync focus ownership when draftKey changes while the same live editor for this draftKey keeps DOM focus.
   useEffect(() => {
+    if (wasExpanded.current && !expanded && !collapsedSel.current) return;
     const active = document.activeElement;
     const expandedHost = active?.closest<HTMLElement>('[data-testid="composer-expanded"]');
     const inCurrentExpanded = expanded && expandedHost?.dataset.draftKey === draftKey;
@@ -964,7 +969,6 @@ function ComposerBody({
     if (!compact || (disabled && !keepDraftFocus)) setExpanded(false);
   }, [compact, disabled, keepDraftFocus]);
   // Back from the full editor: the caret where it was there, in the box; otherwise release stale focus ownership.
-  const wasExpanded = useRef(false);
   useEffect(() => {
     const closed = wasExpanded.current && !expanded;
     wasExpanded.current = expanded;
@@ -983,6 +987,20 @@ function ComposerBody({
       onFocusChangeRef.current?.(false);
     }
   }, [expanded]);
+  // Browsers do not fire blur when the focused expand button unmounts before entering full-screen: release focus
+  // ownership unless focus is in the inline editor or this draft's expanded dialog.
+  const wasShowExpand = useRef(false);
+  useEffect(() => {
+    const removed = wasShowExpand.current && !showExpand;
+    wasShowExpand.current = showExpand;
+    if (!removed || !focused) return;
+    const active = document.activeElement;
+    const inCurrentExpanded = expanded && active?.closest<HTMLElement>('[data-testid="composer-expanded"]')?.dataset.draftKey === draftKey;
+    if (active !== input.current?.element && !inCurrentExpanded) {
+      setFocused(false);
+      onFocusChangeRef.current?.(false);
+    }
+  }, [showExpand, expanded, focused, draftKey]);
 
   const quickPrompts = useQuickPrompts(draft.startsWith("/"));
   const activeManager = useShownManager();
@@ -1522,7 +1540,7 @@ function ComposerBody({
     e.preventDefault();
     // Any Enter while blocked says why, even for an empty draft or attachments alone.
     if (blocked) nudgeBlocked(e.repeat);
-    return !blocked;
+    return !blocked && !e.repeat;
   };
 
   const paste = (e: React.ClipboardEvent<HTMLElement>) => {
@@ -1650,6 +1668,7 @@ function ComposerBody({
       )}
       <div
         ref={box}
+        data-draft-key={draftKey}
         data-composer-image-expanded={imageExpanded ? "" : undefined}
         className="relative"
         inert={loadingDraft || undefined}
@@ -1861,7 +1880,7 @@ function ComposerBody({
             // a plain Enter picks the highlighted row; Shift+Enter or Alt+Enter is always a new line
             const pickEnter = e.key === "Enter" && !modEnter && !e.shiftKey && !e.altKey;
             // `/model` or `/permissions` alone opens its picker, ahead of the slash palette's Enter, which would pick its row
-            if (send && pickerCommand(draft)) {
+            if (send && !e.repeat && pickerCommand(draft)) {
               e.preventDefault();
               return;
             }
@@ -2184,7 +2203,7 @@ function ComposerBody({
             editLabel={editor?.label}
             value={doc}
             placeholder={placeholder}
-            footer={footer}
+            footer={footer ?? expandedFooter}
             selection={input.current?.selection() ?? [draft.length, draft.length]}
             onChange={(v) => {
               changeDocument(v);
