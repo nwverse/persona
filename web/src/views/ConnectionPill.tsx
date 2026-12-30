@@ -4,7 +4,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode, type Ref } from "react";
 import { t } from "../i18n";
 import type { ClientCompatRefusal } from "../lib/api";
-import { reloadClearingShell, reloadPage } from "../lib/chunk-recovery";
+import { reloadClearingShell } from "../lib/chunk-recovery";
 import { firstScreenStallSnapshot, subscribeFirstScreenStall, type FirstScreenPhase } from "../lib/first-screen-watchdog";
 import { BREATHING, connPhase, phaseTitle, phaseTone, type ConnLink, type ConnPhase } from "../lib/connection";
 import { onDemand } from "../lib/on-demand";
@@ -97,7 +97,7 @@ function CompatRecoveryPill({ issue, deps }: { issue: ClientCompatRefusal; deps?
 export function ConnectionPillView({ conn, link, open, onToggle, details, containerRef, allowDetails = true, stalledPhase = null, deps }: ConnectionPillViewProps) {
   const phase = connPhase(conn, link);
   const stalled = stalledPhase !== null;
-  const title = stalled ? t("app.retry") : phaseTitle(phase);
+  const title = phaseTitle(phase);
   return (
     <div ref={containerRef} className="pointer-events-auto relative flex flex-col items-center">
       {allowDetails ? (
@@ -195,7 +195,7 @@ function SubscribedConnectionPill({
 }
 
 function ConnectionPillBody({ conn, link, deps }: { conn: Conn; link: ConnLink; deps?: ConnectionDetailsDeps }) {
-  const [open, setOpenState] = useState(false);
+  const [open, setOpen] = useState(false);
   const ref = useRef<HTMLDivElement>(null);
   const publicPlacements = usePublicUIPlacements();
   const narrow = useMedia(NARROW);
@@ -205,18 +205,10 @@ function ConnectionPillBody({ conn, link, deps }: { conn: Conn; link: ConnLink; 
   );
   const allowDetails = detailsVis !== "hidden";
   const stall = useSyncExternalStore(subscribeFirstScreenStall, firstScreenStallSnapshot);
-  const setOpen = useCallback((next: boolean | ((value: boolean) => boolean)) => {
-    // The registered pill keeps its details-toggle signature; while stalled, that same press retries the page.
-    if (stall && typeof next === "function") {
-      reloadPage();
-      return;
-    }
-    setOpenState(next);
-  }, [stall]);
 
   useEffect(() => {
     if (!allowDetails && open) setOpen(false);
-  }, [allowDetails, open, setOpen]);
+  }, [allowDetails, open]);
 
   useEffect(() => {
     if (!open) return;
@@ -230,7 +222,7 @@ function ConnectionPillBody({ conn, link, deps }: { conn: Conn; link: ConnLink; 
       removeEventListener("pointerdown", down, true);
       removeEventListener("keydown", key);
     };
-  }, [open, setOpen]);
+  }, [open]);
 
   return (
     <ConnectionPillView
