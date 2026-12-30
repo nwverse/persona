@@ -47,7 +47,7 @@ export function adapter(config, hub, data, open = official, cleanup = prune) {
       if (page.next_seq != null && page.next_seq <= (after_seq ?? -1)) throw Error('Invalid cursor')
       rows.push(...page.messages.filter(m => m.role === 'assistant'
         ? !m.origin && m.sender_kind === 'agent'
-        : m.role === 'user' && m.origin === 'human_direct' && m.sender_kind === 'human'))
+        : m.role === 'user' && (!m.origin || m.origin === 'human_direct') && m.sender_kind === 'human'))
       after_seq = page.next_seq
     } while (after_seq != null)
     const current = (await inventory()).get(row.id)

@@ -107,7 +107,7 @@ test('skip unverified messages without dropping verified turns', async () => {
     const page = await call(method, p)
     if (p.after_seq === 1) page.messages = [
       { ...first, seq: 2, origin: 'channel_human' }, reply,
-      { ...first, seq: 4, origin: undefined }, { ...first, seq: 5, sender_kind: undefined },
+      { ...first, seq: 4, origin: undefined, sender_kind: undefined }, { ...first, seq: 5, sender_kind: undefined },
       { ...first, seq: 6, text: 'next' },
     ]
     return page
@@ -240,4 +240,17 @@ test('withdrawal resends the shortened snapshot and clears the last missing turn
   await plugin.sync()
   assert.deepEqual(sent, [[first.text, reply.text, 'later'], [first.text, reply.text]])
   assert.deepEqual(removed, ['root'])
+})
+
+test('accept a human card answer without origin but skip channel humans', async () => {
+  const answer = { ...first, origin: '', text: 'Color? → Blue' }
+  const { plugin, hub, writes } = fixture(list, answer)
+  const call = hub.call
+  hub.call = async (method, p) => {
+    const page = await call(method, p)
+    if (p.after_seq === 1) page.messages.unshift({ ...first, seq: 2, origin: 'channel_human' })
+    return page
+  }
+  await plugin.sync()
+  assert.deepEqual(writes, [transcript([answer, reply])])
 })
