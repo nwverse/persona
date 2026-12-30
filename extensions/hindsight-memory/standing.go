@@ -8,7 +8,6 @@ import (
 	"slices"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	"github.com/nwverse/persona/sdk/go/wire"
 )
@@ -26,226 +25,231 @@ func (c config) pageScopes() []scope {
 	return scopes
 }
 
-type tagFilter struct {
-	Tags    []string `json:"tags"`
-	Match   string   `json:"match"`
-	Resolve string   `json:"resolve"`
-}
-
 type modelTrigger struct {
-	Match    string      `json:"tags_match"`
-	Mode     string      `json:"mode"`
-	Budget   string      `json:"budget"`
-	Facts    []string    `json:"fact_types"`
-	Exclude  bool        `json:"exclude_mental_models"`
-	Auto     bool        `json:"refresh_after_consolidation"`
-	Groups   []tagFilter `json:"tag_groups,omitempty"`
-	Cron     string      `json:"refresh_cron,omitempty"`
-	FullCron string      `json:"full_refresh_cron,omitempty"`
-}
-
-func triggerFor(tags []string) modelTrigger {
-	t := modelTrigger{Match: "all_strict", Mode: "full", Budget: "low", Facts: []string{"world", "experience"}, Exclude: true}
-	if len(tags) > 0 {
-		t.Groups = []tagFilter{{tags, "any_strict", "exact"}}
-	}
-	return t
+	Match       string   `json:"tags_match"`
+	Mode        string   `json:"mode"`
+	Budget      string   `json:"budget"`
+	Facts       []string `json:"fact_types"`
+	Exclude     bool     `json:"exclude_mental_models"`
+	Auto        bool     `json:"refresh_after_consolidation"`
+	Chunks      bool     `json:"include_chunks,omitempty"`
+	Recall      int      `json:"recall_max_tokens,omitempty"`
+	ChunkTokens int      `json:"recall_chunks_max_tokens,omitempty"`
+	Trace       bool     `json:"keep_trace,omitempty"`
 }
 
 type modelSubmission struct {
 	OperationID string `json:"operation_id"`
 }
 
-// Both explicit reflection and standing pages use the same full synthesis.
-// An extra flat tag matches no retained document on engines without tag_groups.
-func (b *bank) submitModel(ctx context.Context, m modelRecord, name, query string, exists bool, documents []string) (modelSubmission, error) {
+func (b *bank) submitModel(ctx context.Context, m modelRecord, name, query string, exists bool, mode string) (modelSubmission, error) {
 	var reply modelSubmission
 	path := b.path + "/mental-models"
-	tags := m.tags()
-	if len(documents) > 0 {
-		tags = append(tags, "persona-page:"+m.ID)
+	t := modelTrigger{Match: "all_strict", Mode: "full", Budget: "low", Facts: []string{"world", "experience"}, Exclude: true}
+	tokens := 512
+	if m.Page != nil {
+		tokens = m.Scope.pageTokens()
+		t.Mode, t.Chunks, t.Recall, t.ChunkTokens, t.Trace = "delta", true, 16384, 12288, true
 	}
-	definition := map[string]any{"name": name, "source_query": query, "tags": tags, "max_tokens": 512, "trigger": triggerFor(documents)}
+	definition := map[string]any{"id": m.ID, "name": name, "source_query": query, "tags": m.tags(), "max_tokens": tokens, "trigger": t}
 	if exists {
-		path += "/" + m.ID
-		if len(documents) > 0 {
-			if err := b.client.request(ctx, http.MethodPatch, path, definition, nil); err != nil {
-				return reply, err
-			}
-		}
-		path += "/refresh"
-		definition = map[string]any{"mode": "full"}
-	} else {
-		definition["id"] = m.ID
+		path += "/" + m.ID + "/refresh"
+		definition = map[string]any{"mode": mode}
 	}
 	err := b.client.request(ctx, http.MethodPost, path, definition, &reply)
 	return reply, err
 }
 
-// Store no synthesized text. The digest ties a completed provider readback
-// to exactly the inputs reserved before submission, even across restarts.
-type pageProgress struct {
-	Attempt int64  `json:"attempt"`
-	Pending string `json:"pending,omitempty"`
-	Content string `json:"content,omitempty"`
-}
-
-type pagePlan struct {
-	id, name, query string
-	refs, tags      []string
-}
-
-func (p pagePlan) fingerprint() string { return digest([]any{p.query, p.tags, p.refs}) }
-
-// Only versioned, explicitly shared original documents are eligible. A
-// project summary can have identical scope tags, so scope alone is unsafe.
-func (s bankState) pagePlan(sc scope) pagePlan {
-	p := pagePlan{id: "model-" + digest([]any{"standing-v1", sc}), name: "Standing rules", query: "What long-term rules still apply? Use the user's current wording and language."}
+func (sc scope) pageTokens() int {
 	if sc.Kind == "project" {
-		p.name = "Project status"
-		p.query = "What is the project's current status according to the latest decisions? Answer in the original language."
+		return 4096
 	}
-	latest := map[string]documentRecord{}
-	for _, d := range s.Documents {
-		if d.Scope != sc || d.Visibility != "shared" || len(d.Categories) != 0 || d.Topic != "" || (sc.Kind == "global" && d.projectID() != "") || (sc.Kind == "project" && d.projectID() != sc.ID) {
-			continue
-		}
-		parts := strings.Split(d.Source.ID, ":")
-		if len(parts) != 3 || parts[0] != "shared" || len(parts[1]) != 24 || parts[2] == "" {
-			continue
-		}
-		old, ok := latest[parts[2]]
-		if ok && old.Source.Revision == d.Source.Revision {
-			return pagePlan{}
-		}
-		if !ok || d.Source.Revision > old.Source.Revision {
-			latest[parts[2]] = d
-		}
-	}
-	for _, d := range latest {
-		if d.Uncommitted {
-			return pagePlan{}
-		}
-		if d.committed() {
-			p.refs = append(p.refs, d.Source.ID)
-			p.tags = append(p.tags, documentTag(d.Source.documentID()))
-		}
-	}
-	if len(p.refs) == 0 || len(p.refs) > 32 {
-		return pagePlan{}
-	}
-	slices.Sort(p.refs)
-	slices.Sort(p.tags)
-	return p
+	return 8192
 }
 
-func (b *bank) verifiedPage(ctx context.Context, m modelRecord, p pagePlan) (string, error) {
+func (sc scope) originalTag() string { return "persona-original:" + digest(sc) }
+func (sc scope) pageID() string      { return "model-" + digest([]any{"standing-v2", sc}) }
+func (sc scope) question() (string, string) {
+	if sc.Kind == "project" {
+		return "Project status", "What is the current project status according to the latest decisions? Answer in the original language."
+	}
+	return "Standing rules", "List all current long-term user rules in their original language, preserving wording and exceptions. Omit superseded or withdrawn rules."
+}
+
+// The host supplies current source bindings. Mixed historical project streams
+// require the existing decision evidence because summaries share their ID.
+type originals map[string][]string
+
+func (a originals) tag(d documentRecord) string {
+	if !d.committed() || d.Categories == nil || len(d.Categories) > 0 || d.Topic != "" || !validVisibility(d.Visibility) || (d.Scope != (scope{"global", "main"}) && d.Scope.Kind != "project") {
+		return ""
+	}
+	id := d.Source.ID
+	grant := a[id]
+	if strings.HasPrefix(id, "legacy-md:") && d.projectID() == "" {
+		grant = []string{""}
+	}
+	if len(grant) == 0 || d.projectID() != "" && d.projectID() != grant[0] || d.Scope.Kind == "project" && d.Scope.ID != grant[0] {
+		return ""
+	}
+	if len(grant) > 1 && (d.ContentHash == "" || !slices.Contains(grant[1:], d.ContentHash)) {
+		return ""
+	}
+	if grant[0] == "" {
+		return scope{"global", "main"}.originalTag()
+	}
+	return scope{"project", grant[0]}.originalTag()
+}
+
+type pageProgress struct {
+	Pending string `json:"pending,omitempty"`
+	Reset   bool   `json:"reset,omitempty"`
+	Attempt int64  `json:"attempt"`
+}
+
+func (s bankState) resetPage(tag string) {
+	for _, m := range s.Models {
+		if m.Page != nil && m.Scope.originalTag() == tag {
+			m.Page.Reset = true
+		}
+	}
+}
+
+// Apply one scope tag to historical and newly retained originals. Persist
+// additions before PATCH so an interrupted write can always be revoked.
+func (b *bank) syncTags(ctx context.Context, a originals, tag string) (bool, error) {
+	var add, remove []string
+	found := false
+	for id, d := range b.state.Documents {
+		if d.Original != "" && d.Original != tag {
+			continue
+		}
+		if a.tag(d) == tag {
+			found = true
+			if d.Original == "" || d.TagPending {
+				d.Original, d.TagPending = tag, true
+				b.state.Documents[id] = d
+				add = append(add, id)
+			}
+		} else if d.Original == tag {
+			remove = append(remove, id)
+			b.state.resetPage(tag)
+		}
+	}
+	if len(add)+len(remove) == 0 {
+		return found, nil
+	}
+	if err := b.save(); err != nil {
+		return false, err
+	}
+	for _, id := range append(remove, add...) {
+		d := b.state.Documents[id]
+		action := "add_tags"
+		if a.tag(d) != tag {
+			action = "remove_tags"
+			d.Original = ""
+		}
+		err := b.client.request(ctx, http.MethodPatch, b.path+"/documents/"+id, map[string][]string{action: {tag}}, nil)
+		if err != nil && !(missing(err) && action == "remove_tags") {
+			_ = b.save()
+			return false, err
+		}
+		d.TagPending = false
+		b.state.Documents[id] = d
+	}
+	return found, b.save()
+}
+
+func (b *bank) page(ctx context.Context, m modelRecord) (providerModel, error) {
 	model, err := b.readModel(ctx, m)
 	if err != nil {
-		return "", err
+		return model, err
 	}
-	if model.Stale || model.Failed != "" || model.Query != p.query || model.Name != p.name || digest(model.Trigger) != digest(triggerFor(p.tags)) || strings.TrimSpace(model.Content) == "" || utf8.RuneCountInString(model.Content) > 4096 {
-		return "", errConflict
+	name, q := m.Scope.question()
+	if model.Query != q || model.Name != name || model.Trigger.Match != "all_strict" || !model.Trigger.Exclude || model.Trigger.Mode != "delta" || model.Trigger.Auto || !slices.Equal(model.Trigger.Facts, []string{"world", "experience"}) || len(model.Tags) != 2 {
+		return model, errConflict
 	}
-	return model.Content, nil
+	return model, nil
 }
 
-func (e *engine) maintainPages(ctx context.Context) {
-	tick := time.NewTicker(time.Minute)
-	defer tick.Stop()
-	for {
-		if err := e.advancePages(ctx, time.Now()); err != nil && ctx.Err() == nil {
-			slog.Warn("Standing page maintenance deferred")
-		}
-		select {
-		case <-ctx.Done():
-			return
-		case <-tick.C:
-		}
-	}
-}
-
-// At most one submission per pass. Never hold a bank intent while waiting
-// for synthesis. Purge sees the model and operation in the normal ledger.
-func (e *engine) advancePages(ctx context.Context, now time.Time) error {
+func (e *engine) advancePages(ctx context.Context, env entriesEnvelope) (bool, error) {
 	cfg := e.currentConfig()
-	if !cfg.pagesOn() {
-		return nil
+	if !cfg.pagesOn() || env.DatasetID != cfg.DatasetID || env.ExperimentalEvidence["global"] == nil {
+		return false, errDenied
 	}
-	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
-	defer cancel()
 	b, err := e.openBank(ctx, e.configuredPartition("main"), true)
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer b.close()
 	if !b.state.Created || b.state.Rebuild || b.state.Intent != nil {
-		return nil
+		return false, nil
 	}
+	now := time.Now()
 	b.state.PageCharges = slices.DeleteFunc(b.state.PageCharges, func(t int64) bool { return t <= now.Add(-24*time.Hour).Unix() })
 	for _, sc := range cfg.pageScopes() {
-		p := b.state.pagePlan(sc)
-		if p.id == "" {
+		if sc.Kind == "project" && env.ExperimentalEvidence["project:"+sc.ID] == nil {
 			continue
 		}
-		m, exists := b.state.Models[p.id]
-		if exists && (m.Scope != sc || m.Visibility != "shared" || m.Page == nil) {
-			return errConflict
+		m, exists := b.state.Models[sc.pageID()]
+		if exists && (m.Page == nil || m.Scope != sc || m.Visibility != "private") {
+			return false, errConflict
 		}
 		if exists && m.Page.Pending != "" {
 			op, err := b.client.operationStatus(ctx, b.path, m.Page.Pending)
-			if err != nil {
-				slog.Warn("Standing page status unavailable")
+			if err != nil || op.Status == "pending" || op.Status == "processing" {
 				continue
-			}
-			switch op.Status {
-			case "pending", "processing":
-				continue
-			case "completed":
-				if m.Digest == p.fingerprint() {
-					content, err := b.verifiedPage(ctx, m, p)
-					if err != nil {
-						slog.Warn("Standing page completion unverified")
-						continue
-					}
-					m.Page.Content = digest(content)
-				}
-				m.Operations = appendOperations(m.Operations, op)
-			default:
-				slog.Warn("Standing page synthesis failed")
 			}
 			m.Page.Pending = ""
-			b.state.Models[p.id] = m
+			m.Page.Reset = m.Page.Reset || op.Status != "completed"
+			m.Operations = appendOperations(m.Operations, op)
+			b.state.Models[m.ID] = m
 			if err := b.save(); err != nil {
-				return err
+				return false, err
 			}
 		}
-		if len(b.state.PageCharges) >= 24 || exists && (m.Digest == p.fingerprint() || now.Unix()-m.Page.Attempt < 3600) {
+		found, err := b.syncTags(ctx, env.ExperimentalEvidence, sc.originalTag())
+		if err != nil {
+			return false, err
+		}
+		if !found || len(b.state.PageCharges) >= 24 || exists && now.Unix()-m.Page.Attempt < 3600 {
 			continue
 		}
-		m.ID, m.Scope, m.Visibility, m.Digest = p.id, sc, "shared", p.fingerprint()
-		m.Revision++
-		m.Generation = b.state.Generation
-		m.Page = &pageProgress{Attempt: now.Unix()}
+		mode := "delta"
+		if exists {
+			model, err := b.page(ctx, m)
+			if missing(err) {
+				exists = false
+			} else if err != nil {
+				slog.Warn("Standing page unavailable")
+				continue
+			} else if m.Page.Reset {
+				mode = "full"
+			} else if !model.Stale {
+				continue
+			}
+		}
+		name, q := sc.question()
+		m.ID, m.Scope, m.Visibility, m.Page = sc.pageID(), sc, "private", &pageProgress{Attempt: now.Unix(), Reset: true}
 		b.state.Models[m.ID] = m
 		b.state.PageCharges = append(b.state.PageCharges, now.Unix())
 		if err := b.save(); err != nil {
-			return err
+			return false, err
 		}
-		response, err := b.submitModel(ctx, m, p.name, p.query, exists, p.tags)
+		response, err := b.submitModel(ctx, m, name, q, exists, mode)
 		if err != nil || !providerIDPattern.MatchString(response.OperationID) {
-			return errBusy
+			return false, errBusy
 		}
-		m.Page.Pending = response.OperationID
+		m.Page.Pending, m.Page.Reset = response.OperationID, false
 		m.Operations = append(m.Operations, response.OperationID)
 		b.state.Models[m.ID] = m
-		return b.save()
+		return true, b.save()
 	}
-	return nil
+	return false, nil
 }
 
 func (e *engine) addStandingPages(ctx context.Context, env entriesEnvelope, out *entriesAnswer) {
-	if env.ContractVersion != 2 || env.DatasetID != e.currentConfig().DatasetID || env.Scope != "owner" || !env.IncludeAssistantOnly || env.Visibility != "private" || env.Topic != "" || env.After != "" || !slices.Equal(env.Layers, []string{"interaction_rule", "domain_principle"}) || (env.CallerScene != wire.MemoryCallerSceneOwnerMain && env.CallerScene != wire.MemoryCallerSceneOwnerLeader) {
+	if env.ExperimentalEvidence["global"] == nil || env.Space != "" || env.ContractVersion != 2 || env.DatasetID != e.currentConfig().DatasetID || env.Scope != "owner" || !env.IncludeAssistantOnly || env.Visibility != "private" || env.Topic != "" || env.After != "" || !slices.Equal(env.Layers, []string{"interaction_rule", "domain_principle"}) || (env.CallerScene != wire.MemoryCallerSceneOwnerMain && env.CallerScene != wire.MemoryCallerSceneOwnerLeader) {
 		return
 	}
 	cfg := e.currentConfig()
@@ -279,25 +283,27 @@ func (e *engine) addStandingPages(ctx context.Context, env entriesEnvelope, out 
 		layer := "interaction_rule"
 		project := ""
 		if sc.Kind == "project" {
-			if env.Project != sc.ID || !slices.Equal(env.Projects, []string{sc.ID}) {
+			if env.ExperimentalEvidence["project:"+sc.ID] == nil || env.Project != sc.ID || !slices.Equal(env.Projects, []string{sc.ID}) {
 				continue
 			}
 			project, layer = sc.ID, "domain_principle"
 		}
-		p := state.pagePlan(sc)
-		m := state.Models[p.id]
-		if m.Page == nil || m.Page.Pending != "" || m.Page.Content == "" || m.Scope != sc || m.Visibility != "shared" || m.Digest != p.fingerprint() {
+		m := state.Models[sc.pageID()]
+		if m.Page == nil || m.Page.Pending != "" || m.Page.Reset || m.Scope != sc || m.Visibility != "private" || !state.ready(sc, env.ExperimentalEvidence) {
 			slog.Warn("Standing page missing, refreshing or withdrawn")
 			continue
 		}
 		one, stop := context.WithTimeout(ctx, 45*time.Millisecond)
-		content, err := b.verifiedPage(one, m, p)
+		model, err := b.page(one, m)
 		stop()
-		if err != nil || digest(content) != m.Page.Content {
-			slog.Warn("Standing page readback unavailable or changed")
+		if err != nil || model.Stale || model.Failed != "" || strings.TrimSpace(model.Content) == "" {
+			slog.Warn("Standing page stale or unavailable")
 			continue
 		}
-		entry := wire.MemoryEntry{ID: p.id, Standing: true, Text: content, Layer: layer, Status: "active", Domain: "general", SourceRef: p.refs[0], SourceRefs: p.refs, Observation: true, Categories: []string{}}
+		if len(model.Content) >= sc.pageTokens() {
+			slog.Warn("Large standing page", "bytes", len(model.Content), "provider_token_limit", sc.pageTokens())
+		}
+		entry := wire.MemoryEntry{ID: m.ID, Standing: true, Text: model.Content, Layer: layer, Status: "active", Domain: "general", SourceRef: m.ID, Categories: []string{}}
 		if project != "" {
 			entry.Subjects = []string{"project:" + project}
 		}
@@ -313,4 +319,18 @@ func (e *engine) addStandingPages(ctx context.Context, env entriesEnvelope, out 
 			slog.Warn("Standing pages changed during read")
 		}
 	}
+}
+
+func (s bankState) ready(sc scope, a originals) bool {
+	tag := sc.originalTag()
+	found := false
+	for _, d := range s.Documents {
+		if want := a.tag(d); d.Original == tag || want == tag {
+			if d.TagPending || d.Original != tag || want != tag {
+				return false
+			}
+			found = true
+		}
+	}
+	return found
 }

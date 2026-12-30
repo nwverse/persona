@@ -63,10 +63,14 @@ func Validate(w wire.MemoryEntry) (*proto.AssistantEntryWhere, *proto.AssistantE
 // explicit todo_closed end instead keeps a fail-closed close constraint. This
 // is the same with the assembly switch on or off because validation never reads it.
 func ValidateReported(w wire.MemoryEntry) (*proto.AssistantEntryWhere, *proto.AssistantEntryWho, *proto.AssistantEntryWhen, bool, map[string]int) {
+	return validateReported(w, EntryTextMost)
+}
+
+func validateReported(w wire.MemoryEntry, most int) (*proto.AssistantEntryWhere, *proto.AssistantEntryWho, *proto.AssistantEntryWhen, bool, map[string]int) {
 	text := strings.TrimSpace(w.Text)
 	switch {
 	case w.Status != "active", !entryIDPattern.MatchString(w.ID), text == "",
-		utf8.RuneCountInString(w.Text) > EntryTextMost,
+		utf8.RuneCountInString(w.Text) > most,
 		w.OriginSpace != "" && !entrySpacePattern.MatchString(w.OriginSpace),
 		len(w.Categories) > EntryCategoriesMost, w.Rank < 0, w.Rank > EntryRankMost:
 		return nil, nil, nil, false, nil

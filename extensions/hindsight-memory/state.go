@@ -115,6 +115,8 @@ func sourceTag(id, epoch string) string {
 }
 
 type documentRecord struct {
+	Original   string `json:"original_tag,omitempty"`
+	TagPending bool   `json:"tag_pending,omitempty"`
 	// Freeze the scope with the intent so retries and readback agree after a mode switch.
 	DocumentOnly bool      `json:"document_only,omitempty"`
 	SourceScoped bool      `json:"source_scoped,omitempty"`

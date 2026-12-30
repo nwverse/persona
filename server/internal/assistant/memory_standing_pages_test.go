@@ -19,7 +19,7 @@ type slowStandingReader struct {
 	calls atomic.Int32
 }
 
-func (r *slowStandingReader) StandingPagesEnabled() bool { return r.on }
+func (r *slowStandingReader) StandingProjects() ([]string, bool) { return nil, r.on }
 func (r *slowStandingReader) PrimaryMemorySceneReads(ctx context.Context, _ extmgr.MemoryReadBounds, _ wire.MemoryEntriesParams, _ bool) []extmgr.MemorySourceRead {
 	r.calls.Add(1)
 	<-ctx.Done()
@@ -31,6 +31,7 @@ func TestPrimaryStandingOffAndTimeout(t *testing.T) {
 	r := &slowStandingReader{}
 	r.Configured = true
 	s.setMemorySources(r)
+	s.knowledge = nil
 	v := s.live.standing.Open("machine", "session", "")
 	f := assembleFor{SpaceKnown: true, Scene: memoryapp.NewScene("", "", nil, "").WithCallerScene(wire.MemoryCallerSceneOwnerMain)}
 	old := memoryExtensionBatch{Tagged: true}

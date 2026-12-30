@@ -489,7 +489,7 @@ func (e *engine) inspect(ctx context.Context, p inspectRequest) (inspectResult, 
 		out.Memory = &c
 	case "mental_model":
 		m, ok := b.state.Models[p.ID]
-		if !ok || !p.access.permits(m.Scope, m.Visibility) {
+		if !ok || m.Page != nil || !p.access.permits(m.Scope, m.Visibility) {
 			return out, errDenied
 		}
 		if m.Generation != b.state.Generation {

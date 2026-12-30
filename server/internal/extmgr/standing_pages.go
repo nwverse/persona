@@ -1,23 +1,14 @@
 package extmgr
 
-import "encoding/json"
+import (
+	"context"
+	"github.com/nwverse/persona/server/internal/kbwire"
+)
 
-// StandingPagesEnabled gates the experimental empty-query standing read.
-// Only a configured primary that explicitly opts in receives this call.
-func (h *Manager) StandingPagesEnabled() bool {
-	if h == nil || !h.startedNow() || h.extensions == nil || h.extensions.reg == nil {
-		return false
-	}
-	cfg := h.extensions.memory.EngineConfig()
-	if cfg == nil || cfg.Primary == nil || !cfg.Primary.ShareQuery {
-		return false
-	}
-	p := h.extensions.reg.Snapshot(cfg.Primary.Extension)
-	if p == nil || !p.Record.Enabled {
-		return false
-	}
-	var opt struct {
-		Standing bool `json:"standing_pages"`
-	}
-	return json.Unmarshal(p.Record.Config, &opt) == nil && opt.Standing
+func (h *Manager) StandingProjects() ([]string, bool) {
+	return h.memoryService().StandingProjects()
+}
+
+func (h *Manager) MaintainStanding(ctx context.Context, consumer kbwire.EventConsumer, evidence map[string][]string) error {
+	return h.memoryService().MaintainStanding(ctx, consumer, evidence)
 }

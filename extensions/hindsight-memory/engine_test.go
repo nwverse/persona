@@ -130,6 +130,8 @@ func (f *fakeHindsight) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	switch {
+	case suffix == "/config":
+		answer(json.RawMessage(`{"config":{"retain_strategies":{"conversation":{"retain_extraction_mode":"concise","retain_chunk_size":12000}}}}`))
 	case suffix == "/memories" && r.Method == http.MethodPost:
 		if f.retainHTTPError != 0 {
 			w.WriteHeader(f.retainHTTPError)
@@ -233,6 +235,13 @@ func (f *fakeHindsight) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 			answer(map[string]bool{"success": true})
 			return
+		}
+		if r.Method == http.MethodPatch {
+			var patch map[string][]string
+			_ = json.NewDecoder(r.Body).Decode(&patch)
+			doc.Tags = slices.DeleteFunc(doc.Tags, func(tag string) bool { return slices.Contains(patch["remove_tags"], tag) })
+			doc.Tags = append(doc.Tags, patch["add_tags"]...)
+			b.docs[id] = doc
 		}
 		answer(doc)
 	case strings.HasPrefix(suffix, "/memories/"):

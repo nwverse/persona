@@ -163,7 +163,7 @@ func (b *bank) planPurge(ctx context.Context, doc documentRecord) (*purgePlan, e
 	// other models and uses strict tags, so all its historical generations
 	// are confined to these coordinates. Delete every matching model.
 	for _, m := range b.state.Models {
-		if m.Scope == doc.Scope && m.Visibility == doc.Visibility {
+		if m.Page != nil && doc.Original == m.Scope.originalTag() || m.Page == nil && m.Scope == doc.Scope && m.Visibility == doc.Visibility {
 			plan.Models = append(plan.Models, m.ID)
 			plan.Operations = append(plan.Operations, m.Operations...)
 		}

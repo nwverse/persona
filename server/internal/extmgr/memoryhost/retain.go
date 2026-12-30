@@ -277,6 +277,10 @@ func (h *Service) RetainMemorySource(ctx context.Context, consumer kbwire.EventC
 }
 
 func (h *Service) dispatchRetain(ctx context.Context, grant retainGrant, event kbwire.DurableEvent, material kbwire.RetainMaterial, reserve func() (func(), error)) error {
+	return h.dispatchWrite(ctx, grant, event, material, reserve, nil)
+}
+
+func (h *Service) dispatchWrite(ctx context.Context, grant retainGrant, event kbwire.DurableEvent, material kbwire.RetainMaterial, reserve func() (func(), error), evidence map[string][]string) error {
 	st := memorypurge.StoreOf(h.store)
 	if st == nil {
 		return memorypurge.ErrUnavailable
@@ -361,6 +365,11 @@ func (h *Service) dispatchRetain(ctx context.Context, grant retainGrant, event k
 		return err
 	}
 	callCtx := rpc.WithAfterDispatched(ctx, release)
+	if evidence != nil {
+		return fencedMemoryCaller{caller, current}.Call(callCtx, "memory.experimental_standing", map[string]any{
+			"contract_version": ContractVersion, "contribution": b.Contribution, "dataset_id": b.Dataset, "experimental_evidence": evidence,
+		}, &raw)
+	}
 	err = fencedMemoryCaller{caller, current}.Call(callCtx, method, params, &raw)
 	if err != nil {
 		var remote *rpc.Error

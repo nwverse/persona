@@ -751,6 +751,17 @@ func (h *Service) memoryReads(ctx context.Context, b MemoryReadBounds, scene *me
 				ps.logf("plugin %s: memory.entries: configured source unavailable", r.Extension)
 			}
 		} else if cfg != nil {
+			limit := min(budget, targets[i].binding.MaxBytes)
+			if ctx.Value(standingEvidenceKey{}) != nil {
+				for _, page := range r.Pages {
+					for _, entry := range page.Entries {
+						limit -= len(entry.Text)
+						if limit < 0 {
+							ps.logf("memory: standing page exceeds configured byte budget, increase primary and total max_bytes")
+						}
+					}
+				}
+			}
 			budget -= trimMemoryEngineRead(&r, scene.Space, min(budget, targets[i].binding.MaxBytes), !primaryOnly)
 		}
 		if len(r.Drops) > 0 {
@@ -878,7 +889,9 @@ func (ps *Sources) readMemorySource(ctx context.Context, b MemoryReadBounds, sce
 		request := *scene
 		var allowed func(string) bool
 		if archiveWriter(cfg) != nil && cfg.Primary.Extension == binding.Extension && cfg.Primary.Contribution == binding.Contribution && cfg.Primary.Dataset == binding.Dataset && binding.ShareQuery && ps.evidence != nil {
-			if selected := conversationSelection(p, binding.Contribution); len(selected) > 0 {
+			if grants, ok := ctx.Value(standingEvidenceKey{}).(map[string][]string); ok && request.includeAssistantOnly && request.Query == "" {
+				request.evidence = grants
+			} else if selected := conversationSelection(p, binding.Contribution); len(selected) > 0 {
 				request.evidence, allowed = ps.evidence(readCtx, selected)
 				if allowed == nil {
 					r.Err = ErrReadNotGranted

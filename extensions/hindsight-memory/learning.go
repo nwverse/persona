@@ -310,6 +310,9 @@ func (e *engine) retain(ctx context.Context, p retainRequest) (receipt, error) {
 		}
 	}
 	if b.state.Intent == nil {
+		if old.Original != "" && old.Source.Revision != d.Source.Revision {
+			b.state.resetPage(old.Original)
+		}
 		d.Operations = old.Operations
 		b.state.noteSnapshot(d, p.EpochSegments)
 		if err := b.begin(&intent{Kind: "retain", ID: key, Fingerprint: fingerprint, Scope: p.Scope, Visibility: p.Visibility, DocumentID: id, Document: &d, ProviderID: operationUUID(rand.Text())}); err != nil {
@@ -541,6 +544,7 @@ type reflectRequest struct {
 }
 
 type providerModel struct {
+	MaxTokens int          `json:"max_tokens"`
 	Trigger   modelTrigger `json:"trigger"`
 	Failed    string       `json:"last_refresh_failed_at"`
 	ID        string       `json:"id"`
@@ -554,6 +558,9 @@ type providerModel struct {
 }
 
 func (m modelRecord) tags() []string {
+	if m.Page != nil {
+		return []string{managedTag, m.Scope.originalTag()}
+	}
 	return []string{managedTag, m.Scope.tag(), visibilityTag(m.Visibility)}
 }
 
@@ -616,7 +623,7 @@ func (e *engine) reflect(ctx context.Context, p reflectRequest) (receipt, error)
 		if err := b.save(); err != nil {
 			return receipt{}, err
 		}
-		response, err := b.submitModel(ctx, m, p.Name, p.Query, exists, nil)
+		response, err := b.submitModel(ctx, m, p.Name, p.Query, exists, "full")
 		if err != nil || !providerIDPattern.MatchString(response.OperationID) {
 			// Create/refresh has no client operation ID. Do not repeat an
 			// ambiguous submission, which could race a later edit or purge.

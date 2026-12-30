@@ -118,7 +118,16 @@ func ValidLayer(s string) bool {
 
 // FromWire preserves attribution and normalizes a missing topic to the first subject.
 func FromWire(w wire.MemoryEntry) (Entry, bool, map[string]int) {
-	where, who, when, ok, drops := ValidateReported(w)
+	return fromWire(w, EntryTextMost)
+}
+
+// FromSessionPage accepts a whole document within the primary read budget.
+func FromSessionPage(w wire.MemoryEntry) (Entry, bool, map[string]int) {
+	return fromWire(w, 128<<10)
+}
+
+func fromWire(w wire.MemoryEntry, most int) (Entry, bool, map[string]int) {
+	where, who, when, ok, drops := validateReported(w, most)
 	if !ok || !ValidDomain(w.Domain) || w.Layer != "" && !ValidLayer(w.Layer) {
 		return Entry{}, false, drops
 	}

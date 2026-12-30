@@ -84,6 +84,9 @@ func (c *Component) memoryRetainLane() *Lane {
 			})
 			if round.Err() == nil {
 				err = errors.Join(err, c.drainChatWindows(round, e, consumer, time.Now()))
+				if n < memoryRetainBatch && err == nil {
+					c.maintainStanding(round, e, consumer)
+				}
 			}
 		}
 		if err != nil || n < memoryRetainBatch {
