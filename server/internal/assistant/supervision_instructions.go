@@ -155,8 +155,8 @@ func (h *supervisionPolicyHost) NodeAnnounced(machine, capability string) bool {
 }
 
 func (h *supervisionPolicyHost) ConversationOriginOf(ctx context.Context, machine, id string) (origin, ref, ext string, found bool, err error) {
-	origin, ref, ext, _, found, err = h.s.conversationOriginOf(ctx, machine, id)
-	return origin, ref, ext, found, err
+	o, err := h.s.origins().On(ctx, machine, id)
+	return o.Kind(), o.Ref(), o.Extension(), o.Noted(), err
 }
 
 func (h *supervisionPolicyHost) RunsScheduledTask(ctx context.Context, session string) bool {
@@ -197,6 +197,7 @@ func (v Settings) supervisionParts(role supervisionrole.Role) prompts.Supervisio
 		ModelLed:         v.modelLedOn(),
 		Autonomous:       v.autonomousOn(),
 		TasksKernel:      true,
+		OwnerWaits:       set(v.DirectionDecisionsWait),
 		LeaderAcceptance: v.SupervisionPrompts.LeaderAcceptance(),
 	}
 }
