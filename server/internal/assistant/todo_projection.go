@@ -507,23 +507,27 @@ func (s *Service) populatePlanPrerequisites(ctx context.Context, cp *TaskPlan, c
 	if cp == nil || len(cp.Tasks) == 0 {
 		return
 	}
-	s.todos.mu.RLock()
-	todosByIndex := make([]Todo, len(cp.Tasks))
-	idsByTask, todoIDs, targets, siblings := taskview.CollectPlanPrerequisiteIDs(len(cp.Tasks), func(i int) (string, string, string, string, []string, []string, bool, []string) {
+	inputs := make([]todobook.PrerequisiteTaskInput, len(cp.Tasks))
+	for i := range cp.Tasks {
 		task := &cp.Tasks[i]
-		selfID := firstNonEmpty(task.TodoID, task.ReuseTodo)
-		if selfID != "" {
-			if cur := s.todos.todos[selfID]; cur != nil {
-				todosByIndex[i] = *cur
-			}
-		}
-		var qBlockers []string
+		var queueBlockers []string
 		if task.Queue != nil && (task.Queue.Key == blockerWaitQueueKey || task.Queue.Key == requestGateKey) {
-			qBlockers = task.Queue.Blockers
+			queueBlockers = task.Queue.Blockers
 		}
-		return selfID, task.TodoID, task.Title, task.ReservedTodoID, task.After, todosByIndex[i].After, task.Queue != nil && task.Queue.Key == requestGateKey, qBlockers
-	}, func(id string) bool { return s.todos.todos[id] != nil })
-	s.todos.mu.RUnlock()
+		inputs[i] = todobook.PrerequisiteTaskInput{
+			ID:               firstNonEmpty(task.TodoID, task.ReuseTodo),
+			TodoID:           task.TodoID,
+			Title:            task.Title,
+			ReservedTodoID:   task.ReservedTodoID,
+			After:            task.After,
+			QueueBlockers:    queueBlockers,
+			AllowAllQueue:    task.Queue != nil && (task.Queue.Key == blockerWaitQueueKey || task.Queue.Key == requestGateKey),
+			RequestGateQueue: task.Queue != nil && task.Queue.Key == requestGateKey,
+		}
+	}
+	collected := s.todos.prerequisiteInputs(inputs)
+	todosByIndex := collected.TodosByIndex
+	idsByTask, todoIDs, targets, siblings := collected.IDsByTask, collected.TodoIDs, collected.Targets, collected.Siblings
 	if len(targets) == 0 {
 		return
 	}
@@ -557,6 +561,18 @@ func (s *Service) populatePlanPrerequisites(ctx context.Context, cp *TaskPlan, c
 	}
 }
 
+func (b *todoBook) prerequisiteInputs(tasks []todobook.PrerequisiteTaskInput) todobook.PrerequisiteInputs {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return todobook.CollectPrerequisiteInputs(b.todos, tasks)
+}
+
+func (b *todoBook) resolveBlockerTargets(targets map[wireids.TodoID]projection.BlockerTodo, fallback string) {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	todobook.ResolveBlockerTargets(b.todos, targets, fallback)
+}
+
 func parkedBlockerTodoID(t Todo) wireids.TodoID {
 	if sv := t.Supervision; sv != nil && sv.State == todobook.ReviewParked && sv.Parked != nil && sv.Parked.Handoff == nil && sv.Parked.Evidence != nil {
 		return taskview.BlockerTodoID("", sv.Parked.Evidence.Target)
@@ -571,14 +587,7 @@ func (s *Service) resolveBlockerTodos(ctx context.Context, targets map[wireids.T
 		return targets
 	}
 	fallback := i18n.T(s.lang(ctx), "assistant-tasks.linked_task")
-	s.todos.mu.RLock()
-	taskview.ResolveBlockerTargets(targets, fallback, func(id string) (bool, string, bool, bool) {
-		if todo := s.todos.todos[id]; todo != nil {
-			return true, todo.Title, todo.Cancelled(), todo.ClosedForGood()
-		}
-		return false, "", false, false
-	})
-	s.todos.mu.RUnlock()
+	s.todos.resolveBlockerTargets(targets, fallback)
 	if _, extension := ctx.Value(extensionReaderKey{}).(extensionGrant); extension {
 		taskview.RedactBlockerTargets(targets, fallback, func(ids []string) map[string]bool {
 			verdicts := s.todoVerdicts(ctx, ids, nil, nil)

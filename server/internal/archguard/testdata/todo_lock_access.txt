@@ -66,7 +66,6 @@
 (*Service).drainStoppedWorkspaceHolders: mu
 (*Service).dropSourcePlan: mu
 (*Service).ensureLegacySubagentsLoaded: mu
-(*Service).ensureTaskBrief: mu
 (*Service).evaluateTodoAdvisories: mu
 (*Service).evaluateTodoAfterDependents: mu
 (*Service).expectedTodoTokens: mu
@@ -84,7 +83,6 @@
 (*Service).leaderAbove: mu
 (*Service).leaderReportsSync: mu
 (*Service).leaderSupervisor: mu
-(*Service).lineageStep: mu
 (*Service).linkDelayedDoneCreation: mu
 (*Service).linkReviewer: mu
 (*Service).linkTodoSpace: mu
@@ -110,10 +108,8 @@
 (*Service).otherTodoOwnsNamedSession: mu
 (*Service).overlapCandidateTodos: mu
 (*Service).overviewTodos: mu
-(*Service).planPresentation: mu
 (*Service).planSourceReport: mu
 (*Service).pollClubAgentRuns: mu
-(*Service).populatePlanPrerequisites: mu
 (*Service).projectionPipelines: mu
 (*Service).pruneAllStoppedDedup: mu
 (*Service).pruneTurns: mu
@@ -122,7 +118,6 @@
 (*Service).putNewTodo: mu
 (*Service).putPersonalTodo: mu
 (*Service).putTodoExternalRun: mu
-(*Service).readTaskList: mu
 (*Service).readTodoDisplays: mu
 (*Service).readTodoImageScreenshot: mu
 (*Service).realPartOfChildren: mu
@@ -141,7 +136,6 @@
 (*Service).removeTodoIn: mu
 (*Service).renameTodoSpaceInMemory: mu
 (*Service).reportable: mu
-(*Service).resolveBlockerTodos: mu
 (*Service).restage: mu
 (*Service).reviewWorktree: mu
 (*Service).rollbackResumeTodo: mu
@@ -183,7 +177,6 @@
 (*Service).syncCodexGoalsSoon: mu
 (*Service).syncLinkedTodoTokens: mu
 (*Service).syncTaskRuntimeWork: mu
-(*Service).taskCards: mu
 (*Service).taskOfAny: mu
 (*Service).taskPlanApproval: mu
 (*Service).taskTerminalOwned: mu
@@ -229,9 +222,12 @@
 (*todoBook).activeTodoForSession: mu
 (*todoBook).afterCycleReachable: mu
 (*todoBook).backlogCandidates: mu
+(*todoBook).briefIsCold: mu
 (*todoBook).busyWorkItems: mu
 (*todoBook).cardCancellation: mu
+(*todoBook).cardTodos: mu
 (*todoBook).closedWakeIDs: mu
+(*todoBook).coldInventory: mu
 (*todoBook).cwdReuseCandidates: mu
 (*todoBook).decisionCandidates: mu
 (*todoBook).dispatchCandidates: mu
@@ -249,6 +245,7 @@
 (*todoBook).inboxTodoBacklinks: mu
 (*todoBook).inboxURLCandidates: mu
 (*todoBook).leaderProjects: mu
+(*todoBook).lineageStep: mu
 (*todoBook).machineDuplicates: mu
 (*todoBook).memoryReclaimTasks: mu
 (*todoBook).noteResumeCheck: mu
@@ -262,6 +259,8 @@
 (*todoBook).pendingDecisionInputs: mu
 (*todoBook).pipelineScanIDs: mu
 (*todoBook).planRequestGate: mu
+(*todoBook).planTaskCleanStates: mu
+(*todoBook).prerequisiteInputs: mu
 (*todoBook).promiseCovered: mu
 (*todoBook).pullCandidates: mu
 (*todoBook).qualityRecords: mu
@@ -269,6 +268,7 @@
 (*todoBook).repoTaskIDs: mu
 (*todoBook).rerouted: mu
 (*todoBook).resident: mu
+(*todoBook).resolveBlockerTargets: mu
 (*todoBook).resourceLockCount: mu
 (*todoBook).rowSnapshot: mu
 (*todoBook).sessionTodoBinding: mu
