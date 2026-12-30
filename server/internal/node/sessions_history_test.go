@@ -198,7 +198,7 @@ func TestHistoryRowItemsGoToTheRuntime(t *testing.T) {
 // history does not. Each row's active_at is its last record's time.
 func TestSessionsHistoryListsClaudeTranscriptsOlderThanAWeek(t *testing.T) {
 	n, _ := claudeHome(t)
-	n.metas, n.bgScans = map[string]quickMeta{}, map[string]*bgScan{}
+	n.transcriptMetaCache.ClearMetaAndScans()
 	dir := filepath.Join(n.home, ".claude", "projects", "-src-app")
 	_ = os.MkdirAll(dir, 0o700)
 	now := time.Now()
@@ -316,9 +316,9 @@ func TestSessionsHistoryLeavesARuntimeSessionInABlockedFolderOut(t *testing.T) {
 	c.answer = historyRuntime(rows)
 	c.mu.Unlock()
 	waitFor(t, "ready", func() bool { return len(n.runtimes.ready()) == 1 })
-	n.setBlockedAgentDirs([]string{"/work/bot/*"})
+	testSetBlockedAgent(n, []string{"/work/bot/*"})
 	n.mu.Lock()
-	n.kept = map[string]bool{"held": true}
+	n.listPolicy.ReplaceKeep(map[string]bool{"held": true})
 	n.mu.Unlock()
 
 	since := now.Add(-24 * time.Hour).Format(time.RFC3339Nano)
@@ -388,7 +388,7 @@ func TestSessionsHistoryPagesPastABlockedRunLongerThanAPage(t *testing.T) {
 	c.answer = historyRuntime(blockedRun(now, 1100, "v0", "v1"))
 	c.mu.Unlock()
 	waitFor(t, "ready", func() bool { return len(n.runtimes.ready()) == 1 })
-	n.setBlockedAgentDirs([]string{"/work/bot/*"})
+	testSetBlockedAgent(n, []string{"/work/bot/*"})
 
 	if got := historyPages(t, n, now.Add(-48*time.Hour).Format(time.RFC3339Nano)); strings.Join(got, ",") != "v0,v1" {
 		t.Fatalf("rows %v; want v0,v1", got)
@@ -414,7 +414,7 @@ func TestSessionsHistoryBlockedRunDoesNotSkipAnotherSourcesOlderRows(t *testing.
 	})
 	b.mu.Unlock()
 	waitFor(t, "ready", func() bool { return len(n.runtimes.ready()) == 2 })
-	n.setBlockedAgentDirs([]string{"/work/bot/*"})
+	testSetBlockedAgent(n, []string{"/work/bot/*"})
 
 	if got := historyPages(t, n, now.Add(-48*time.Hour).Format(time.RFC3339Nano)); strings.Join(got, ",") != "a0,a1,b0,b1" {
 		t.Fatalf("rows %v; want a0,a1,b0,b1", got)

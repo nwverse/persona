@@ -10,6 +10,7 @@ import (
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
 	"github.com/nwverse/persona/server/internal/assistant/channelimages"
+	"github.com/nwverse/persona/server/internal/assistant/channelimages/channelfiles"
 	"github.com/nwverse/persona/server/internal/assistant/channelpace"
 	"github.com/nwverse/persona/server/internal/assistant/channelroute"
 	channelbook "github.com/nwverse/persona/server/internal/assistant/conversation/channels"
@@ -38,12 +39,9 @@ func (s *Service) channelSend(ctx context.Context, id, ref, text, kind, replyTo 
 // channelSendFrom is channelSend for an answer of a conversation on machine, whose pictures may also be files there,
 // written with tone card card (the ledger row of a mention channel's answer names it).
 func (s *Service) channelSendFrom(ctx context.Context, id string, reply channel.SendParams, machine, session string, card proto.ToneCardRef, current func() bool, into func(map[string]any) bool) error {
-	collect := func(v channel.View, text string) (string, []channel.Blob) {
-		var local channelimages.Root
-		if reply.Kind == channel.OutAnswer && v.Kind != channel.KindMention {
-			local = s.channelLocalRoot(ctx, machine)
-		}
-		return channelimages.Collect(ctx, id, text, s.lang(ctx), local, s.remoteImages, s.channelPicture, s.logf)
+	collect := func(v channel.View, text string) (string, []channel.Blob, []channel.Blob) {
+		d, ok := s.device(ctx, machine)
+		return channelfiles.CollectAll(ctx, id, text, reply.Kind, v, s.lang(ctx), ok && d.Kind == "local", s.assistantCwd(d), d.Home, d.Name, s.remoteImages, s.channelPicture, s.logf)
 	}
 	ports := channelPorts{s}
 	err := s.channels().SendPieces(ctx, ports, ports.channelsApp, id, reply, session, card, collect, current, into)
@@ -54,7 +52,7 @@ func (s *Service) channelSendFrom(ctx context.Context, id string, reply channel.
 	return err
 }
 func (p channelPorts) WorkPending(ctx context.Context, session string) bool {
-	return p.s.ensureTodosLoaded(ctx) != nil || p.s.todos.workCache.Supervising(session, p.s.todos.gen.Load(), p.s.withTodoWorkSource)
+	return p.s.ensureTodosLoaded(ctx) != nil || p.s.todos.supervises(session, p.s.briefingHolds)
 }
 func (s *Service) channelLocalRoot(ctx context.Context, machine string) channelimages.Root {
 	if d, ok := s.device(ctx, machine); ok && d.Kind == "local" {
@@ -563,7 +561,7 @@ func (s *Service) ChannelPress(ctx context.Context, decode func(any) error) (any
 	if err := decode(&in); err != nil {
 		return nil, err
 	}
-	return s.channels().Press(ctx, channelPorts{s}, in), nil
+	return s.channels().Press(ctx, channelPorts{s}, in)
 }
 
 // --- CommandPort ---

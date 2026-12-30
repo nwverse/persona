@@ -80,7 +80,7 @@ var catalog = sync.OnceValue(func() assistantwire.SettingsMetadataCatalog {
 	}
 
 	add(followAccount, basic, low, "choice:default", settings.UIPlacementsKey, "web.fonts.sans", "web.fonts.mono")
-	add(account, basic, low, off, settings.HideDispatchedAgentsKey)
+	add(account, basic, low, on, settings.HideDispatchedAgentsKey)
 	add(account, basic, low, off, settings.MemoryTurnDisplayKey)
 	add(account, advanced, medium, on, settings.EmptyTurnNudgeKey)
 	add(account, advanced, medium, "int:2", settings.EmptyTurnNudgeMaxAttemptsKey)
@@ -91,7 +91,7 @@ var catalog = sync.OnceValue(func() assistantwire.SettingsMetadataCatalog {
 	assistant(experimental, medium, on, "task_lessons")
 	assistant(advanced, high, off, "agent_communication", "agent_cards_to_owner", "inbox_signals")
 	add(account, advanced, high, off,
-		settings.AgentNotesDispatchKey, settings.AgentMemorySearchKey, settings.CrossSpaceBorrowKey,
+		settings.AgentNotesDispatchKey, settings.AgentMemorySearchKey, settings.AgentMemoryCrossProjectKey, settings.CrossSpaceBorrowKey,
 		settings.ParkWatchAutoApproveKey,
 	)
 	add(account, advanced, medium, assistantwire.SettingDefaultID("int:"+strconv.Itoa(settings.AgentNotesDispatchBudget(nil))),
@@ -101,6 +101,7 @@ var catalog = sync.OnceValue(func() assistantwire.SettingsMetadataCatalog {
 		"space_local_review_enabled", "approval_plain_explain", "autopull_idle_directions", "autopull_replenish_idle_directions", "memory_dreaming_leaders", "chat_reply_relay", "memory_entity_non_main", "memory_applicability", "memory_handoff_standing",
 	)
 	assistant(experimental, high, on, "memory_dreaming")
+	add(account, advanced, high, off, settings.InboxReconcileOverrideKey)
 	add(account, experimental, high, off, "inbox.todo_forward.enabled")
 	add(account, advanced, medium, off, "tasks.require_owner_acceptance")
 	add(account, advanced, medium, "int:10", "inbox.triage_cooldown_minutes")
@@ -122,10 +123,7 @@ var catalog = sync.OnceValue(func() assistantwire.SettingsMetadataCatalog {
 	assistant(advanced, medium, "int:0",
 		"supervision_batch_minutes", "relay_queue_alert_minutes",
 	)
-	assistant(advanced, high, "choice:sandbox", "readonly_mode")
-	add(account, advanced, high, "choice:default", settings.PermissionTierKey)
 	add(account, advanced, high, off, settings.LarkxGuestFullSessionUnrestrictedKey)
-	assistant(advanced, high, "choice:guided", "orchestration_policy")
 	add(account, advanced, medium, "empty:overrides", settings.CapabilityPinningKey)
 	add(account, advanced, low, "none", settings.CapabilityUsageKey)
 	assistant(advanced, medium, "int:2", "max_rework_rounds")

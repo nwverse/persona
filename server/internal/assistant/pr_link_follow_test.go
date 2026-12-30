@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/repository"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 )
 
@@ -36,7 +38,7 @@ func TestLinkedDeliveryPRsArePolled(t *testing.T) {
 	if !slices.Contains(got.PRs, delivery) || !slices.Contains(got.PRs, unset) || slices.Contains(got.PRs, ref) {
 		t.Fatalf("followed PRs = %v", got.PRs)
 	}
-	if f, ok := todoObservedPRState(got, delivery); !ok || f.State != "open" {
+	if f, ok := todobook.TodoObservedPRState(got, delivery); !ok || f.State != "open" {
 		t.Fatalf("no facts kept for the linked PR: %+v %v", f, ok)
 	}
 }
@@ -65,7 +67,7 @@ func TestParkedTaskIsWokenWhenItsDeliveryPRsFinish(t *testing.T) {
 	if _, ok := pendingPRMerged(s, task.ID, first); !ok {
 		t.Fatalf("not woken once every delivery PR finished: %v", pendingKinds(s, task.ID))
 	}
-	if got := todoNow(s, task.ID).Supervision.State; got != reviewParked {
+	if got := todoNow(s, task.ID).Supervision.State; got != todobook.ReviewParked {
 		t.Fatalf("the unrelated park was ended: %q", got)
 	}
 	sendPendingPRConflicts(t, s)
@@ -109,7 +111,7 @@ func TestClosedPRWakeNamesLinkedSuccessors(t *testing.T) {
 	s.sweepPRStatuses(ctx, now.Add(2*deployRecheck)) // the first read is dated at the park, after now
 	b := &s.supervise
 	b.mu.Lock()
-	g, ok := b.pending[(superviseSignal{Todo: task.ID, Kind: sigReview}).id()]
+	g, ok := b.pending[(superviseSignal{Todo: task.ID, Kind: supervisequeue.SigReview}).id()]
 	b.mu.Unlock()
 	if !ok {
 		t.Fatalf("the closed PR did not wake the park: %v", pendingKinds(s, task.ID))
@@ -184,7 +186,7 @@ func TestHandoffParkHearsItsDeliveryPRMerged(t *testing.T) {
 	if _, ok := pendingPRMerged(s, task.ID, pr); !ok {
 		t.Fatalf("a handoff park did not hear its delivery PR merged: %v", pendingKinds(s, task.ID))
 	}
-	if p := todoNow(s, task.ID).Supervision.parking(); p == nil || p.Handoff == nil {
+	if p := todoNow(s, task.ID).Supervision.Parking(); p == nil || p.Handoff == nil {
 		t.Fatal("the handoff park was ended")
 	}
 }

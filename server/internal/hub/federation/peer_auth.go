@@ -58,10 +58,7 @@ func relayCall(ctx context.Context, c buswire.Caller, req meshRelayReq, out any)
 
 // meshRelay answers a relayed call for this hub, or passes it on.
 func (h *peer) meshRelay(ctx context.Context, from *peerLink, req meshRelayReq) (any, error) {
-	timeout := 15 * time.Second
-	if req.Method == meshMethodArtifactsBus {
-		timeout = 30 * time.Second
-	}
+	timeout := h.meshMethodTimeout(req.Method, 15*time.Second)
 	ctx, cancel := context.WithTimeout(ctx, timeout) // the caller gives up sooner; nothing here outlives it long
 	defer cancel()
 	if req.TTL < 1 || req.TTL > meshTTL {
@@ -130,16 +127,31 @@ func (h *peer) meshLocalCall(ctx context.Context, from, directFrom, method strin
 			return nil, errors.New("only a direct authenticated center link may unrevoke computers")
 		}
 		return h.MachineUnrevoke(ctx, directFrom, params)
-	case meshMethodArtifactsBus:
-		return h.MeshHandleArtifactsBus(ctx, from, params)
-	case meshMethodArtifactsCardRaise:
-		return h.MeshHandleArtifactsCardRaise(ctx, from, params)
-	case meshMethodArtifactsCardResolve:
-		return h.MeshHandleArtifactsCardResolve(ctx, from, params)
-	case meshMethodArtifactsDraftSettled:
-		return h.MeshHandleArtifactsDraftSettled(ctx, from, params)
-	case meshMethodArtifactsStateSettled:
-		return h.MeshHandleArtifactsStateSettled(ctx, from, params)
+	case MeshMethodArtifactsBus:
+		if directFrom == "" || directFrom != from {
+			return nil, errors.New("only a direct authenticated member link may relay web publishing requests")
+		}
+		return h.dispatchMeshHandler(ctx, MeshMethodArtifactsBus, directFrom, params)
+	case MeshMethodArtifactsCardRaise:
+		if directFrom == "" || directFrom != from {
+			return nil, errors.New("only a direct authenticated member link may raise web publishing confirmation cards")
+		}
+		return h.dispatchMeshHandler(ctx, MeshMethodArtifactsCardRaise, directFrom, params)
+	case MeshMethodArtifactsCardResolve:
+		if directFrom == "" || directFrom != from {
+			return nil, errors.New("only a direct authenticated member link may resolve web publishing confirmation cards")
+		}
+		return h.dispatchMeshHandler(ctx, MeshMethodArtifactsCardResolve, directFrom, params)
+	case MeshMethodArtifactsDraftSettled:
+		if directFrom == "" || directFrom != from {
+			return nil, errors.New("only a direct authenticated center link may settle web publishing drafts")
+		}
+		return h.dispatchMeshHandler(ctx, MeshMethodArtifactsDraftSettled, directFrom, params)
+	case MeshMethodArtifactsStateSettled:
+		if directFrom == "" || directFrom != from {
+			return nil, errors.New("only a direct authenticated center link may settle web publishing state")
+		}
+		return h.dispatchMeshHandler(ctx, MeshMethodArtifactsStateSettled, directFrom, params)
 	default:
 		return nil, errors.New("unknown mesh call " + method)
 	}

@@ -588,7 +588,7 @@ func TestCodexWaitPromotionToARevokedGuest(t *testing.T) {
 	n, _, _, _ := codexWaitHerdr(t)
 	id := startWaiting(t, n).SessionID
 	w := n.panes.View().WaitByID(id)
-	n.state.revokeGuest(startThread, guestMeeting)
+	n.state.RevokeGuest(startThread, guestMeeting, "")
 	saved := map[string]sessionState{}
 	n.state.persist = func(id string, v sessionState) { saved[id] = v }
 	tok := bindReadonlyReport(t, n, "w1:p2", w.ID())
@@ -721,4 +721,75 @@ func TestAThreadIsNotInItsPaneBeforeItsRecord(t *testing.T) {
 	if st, _ := n.state.get(startThread); n.panes.View().Session(w.Pane()) != startThread || !st.DispatchReadonly {
 		t.Errorf("the pane is %q's, readonly %v", n.panes.View().Session(w.Pane()), st.DispatchReadonly)
 	}
+}
+
+func TestWaitPromotionWriteOrder(t *testing.T) {
+	const pane = "w1:p2"
+	waitID, thread := "wait-row", startThread
+	setup := func(t *testing.T, manual bool, seedRow bool, replaceWith *panes.Wait) (*stateFile, *panes.PaneBook, panes.GrantStore, *panes.Wait, *[]string) {
+		t.Helper()
+		s := newState()
+		var book panes.PaneBook
+		grants := new(Node).paneGrants()
+		w := panes.NewWait(waitID, pane, "", time.Time{}, manual, "")
+		book.AddWait(grants, w, "")
+		if replaceWith != nil {
+			book.AddWait(grants, replaceWith, "")
+		}
+		if seedRow {
+			s.Sessions[waitID] = sessionState{Launcher: "codex", Pane: pane, Cwd: "/w"}
+		}
+		var order []string
+		s.persist = func(id string, _ sessionState) { order = append(order, id) }
+		return s, &book, grants, w, &order
+	}
+	run := func(s *stateFile, book *panes.PaneBook, grants panes.GrantStore, w *panes.Wait) bool {
+		return s.promoteWait(w, thread, func(promote func(*panes.PaneBook, panes.GrantStore, time.Time)) {
+			promote(book, grants, time.Now())
+		})
+	}
+
+	t.Run("thread then wait row: two writes", func(t *testing.T) {
+		s, book, grants, w, order := setup(t, false, true, nil)
+		if !run(s, book, grants, w) {
+			t.Fatal("promotion failed")
+		}
+		if got := *order; !slices.Equal(got, []string{thread, waitID}) {
+			t.Fatalf("writes = %v, want [%s %s]", got, thread, waitID)
+		}
+		if st, _ := s.get(waitID); st.Pane != "" {
+			t.Fatalf("wait row pane = %q, want cleared", st.Pane)
+		}
+	})
+
+	t.Run("manual wait clears only its row: one write", func(t *testing.T) {
+		s, book, grants, w, order := setup(t, true, true, nil)
+		if !run(s, book, grants, w) {
+			t.Fatal("promotion failed")
+		}
+		if got := *order; !slices.Equal(got, []string{waitID}) {
+			t.Fatalf("writes = %v, want [%s]", got, waitID)
+		}
+	})
+
+	t.Run("unknown wait writes nothing", func(t *testing.T) {
+		s, book, grants, _, order := setup(t, false, true, nil)
+		w := panes.NewWait("other", pane, "", time.Time{}, false, "")
+		if run(s, book, grants, w) {
+			t.Fatal("an unregistered wait promoted")
+		}
+		if len(*order) != 0 {
+			t.Fatalf("writes = %v, want none", *order)
+		}
+	})
+
+	t.Run("same-id replacement invalidates the old wait", func(t *testing.T) {
+		s, book, grants, w, order := setup(t, false, true, panes.NewWait(waitID, pane, "", time.Time{}, false, ""))
+		if run(s, book, grants, w) {
+			t.Fatal("the old wait object promoted after a same-id replacement")
+		}
+		if len(*order) != 0 {
+			t.Fatalf("writes = %v, want none", *order)
+		}
+	})
 }

@@ -42,7 +42,13 @@ fi
 if [ "${1:-}" = "auth" ] && [ "${2:-}" = "status" ]; then
   case "${LARKCLI_OUTBOUND_AUTH:-default}" in
     send_as_user)
-      printf '%s\n' '{"appId":"cli_example","brand":"feishu","identities":{"user":{"status":"ready","openId":"ou_example_owner","userName":"Example Owner","tokenStatus":"valid","scopes":["im:chat:read","im:message:readonly","im:message:send_as_user"]}}}'
+      printf '%s\n' '{"appId":"cli_example","brand":"feishu","identities":{"user":{"status":"ready","openId":"ou_example_owner","userName":"Example Owner","tokenStatus":"valid","scopes":["im:chat:read","im:message:readonly","im:message","im:message.send_as_user"]}}}'
+      ;;
+    send_as_user_colon_typo)
+      printf '%s\n' '{"appId":"cli_example","brand":"feishu","identities":{"user":{"status":"ready","openId":"ou_example_owner","userName":"Example Owner","tokenStatus":"valid","scopes":["im:chat:read","im:message:readonly","im:message","im:message:send_as_user"]}}}'
+      ;;
+    send_as_user_missing_im_message)
+      printf '%s\n' '{"appId":"cli_example","brand":"feishu","identities":{"user":{"status":"ready","openId":"ou_example_owner","userName":"Example Owner","tokenStatus":"valid","scopes":["im:chat:read","im:message:readonly","im:message.send_as_user"]}}}'
       ;;
     not_logged_in)
       printf '%s\n' '{"appId":"cli_example","brand":"feishu","identities":{"user":{"status":"not_logged_in","tokenStatus":"missing"}}}'
@@ -217,7 +223,7 @@ func TestLarkCLIOutboundPrepareOptionsAndVisibility(t *testing.T) {
 		t.Fatalf("non-lark prepare = %+v, err=%v", unsup, err)
 	}
 
-	// Default auth (no im:message:send_as_user, default bot): emits ONLY larkcli:bot (clean picker).
+	// Default auth (no im:message.send_as_user, default bot): emits ONLY larkcli:bot (clean picker).
 	prep, err := c.PrepareOutbound(context.Background(), connectorwire.OutboundPrepare{
 		Channel: "lark", Target: "oc_example_group", Text: "hello",
 	})
@@ -275,7 +281,19 @@ func TestLarkCLIOutboundPrepareOptionsAndVisibility(t *testing.T) {
 		t.Fatalf("disabled user option = %+v", u)
 	}
 
-	// Auth with im:message:send_as_user scope -> larkcli:user IS emitted and enabled even when default is bot!
+	// Colon-separated typo or missing companion im:message must keep larkcli:user disabled.
+	for _, mode := range []string{"send_as_user_colon_typo", "send_as_user_missing_im_message"} {
+		t.Setenv("LARKCLI_OUTBOUND_AUTH", mode)
+		cBad := NewWithRunner(adapter.New(adapter.Config{Bin: bin, Profile: "example", Timeout: 2 * time.Second}))
+		badPrep, err := cBad.PrepareOutbound(prefCtx, connectorwire.OutboundPrepare{
+			Channel: "lark", Target: "oc_example_group", Text: "hello",
+		})
+		if err != nil || len(badPrep.Options) != 2 || !badPrep.Options[1].Disabled {
+			t.Fatalf("mode=%s expected disabled user option, got %+v (err=%v)", mode, badPrep, err)
+		}
+	}
+
+	// Auth with im:message + im:message.send_as_user scopes -> larkcli:user IS emitted and enabled even when default is bot!
 	t.Setenv("LARKCLI_OUTBOUND_AUTH", "send_as_user")
 	r2 := adapter.New(adapter.Config{Bin: bin, Profile: "example", Timeout: 2 * time.Second})
 	c2 := NewWithRunner(r2)
@@ -286,8 +304,29 @@ func TestLarkCLIOutboundPrepareOptionsAndVisibility(t *testing.T) {
 		t.Fatalf("send_as_user prepare = %+v, err=%v", withUserEnabled, err)
 	}
 	if u := withUserEnabled.Options[1]; u.OptionKey != "user" || u.Disabled || u.Identity != connectorwire.OutboundIdentityUser ||
-		u.ChatScope != connectorwire.OutboundChatScopeOwnerDM || !strings.Contains(u.Label, "Example Owner") {
+		u.ChatScope != connectorwire.OutboundChatScopeOwnerDM ||
+		u.Label != i18n.T(i18n.ZhHans, "assistant-outbound.sender_user_label_named", i18n.Args{"name": "Example Owner"}) ||
+		u.Hint != i18n.T(i18n.ZhHans, "assistant-outbound.sender_user_app_badge_hint") {
 		t.Fatalf("enabled user option = %+v", u)
+	}
+	for _, tc := range []struct {
+		lang       i18n.Lang
+		wantLabel  string
+		wantSubstr string
+	}{
+		{i18n.En, "Me (Example Owner · via app)", "app-source label"},
+		{i18n.ZhHans, "本人（Example Owner · 应用代发）", "应用来源标识"},
+		{i18n.Ja, "本人（Example Owner・アプリ経由）", "アプリ送信元ラベル"},
+	} {
+		prepLang, err := c2.PrepareOutbound(i18n.With(context.Background(), tc.lang), connectorwire.OutboundPrepare{
+			Channel: "lark", Target: "oc_example_owner_dm", Text: "hello",
+		})
+		if err != nil || len(prepLang.Options) != 2 {
+			t.Fatalf("lang=%s prepare = %+v, err=%v", tc.lang, prepLang, err)
+		}
+		if u := prepLang.Options[1]; u.Label != tc.wantLabel || !strings.Contains(u.Hint, tc.wantSubstr) {
+			t.Fatalf("lang=%s user option = %+v, want label=%q hint containing %q", tc.lang, u, tc.wantLabel, tc.wantSubstr)
+		}
 	}
 
 	// Excluded chat under visibility rules must NOT expose chat name or chat scope.
@@ -398,9 +437,12 @@ func TestLarkCLIOutboundReplyAndThreadFidelity(t *testing.T) {
 		t.Fatalf("non-oc prepare must make zero CLI calls, got log: %q", string(raw))
 	}
 
-	// 2. Native om_ reply (plain and thread) keeps options enabled with NO cross-channel hint.
+	// 2. Native om_ reply (plain and thread) keeps options enabled with NO cross-channel hint
+	// (user option carries only its app-source attribution hint).
+	enCtx := i18n.With(context.Background(), i18n.En)
+	wantUserBadgeHint := i18n.T(i18n.En, "assistant-outbound.sender_user_app_badge_hint")
 	for _, inThread := range []bool{false, true} {
-		native, err := c.PrepareOutbound(context.Background(), connectorwire.OutboundPrepare{
+		native, err := c.PrepareOutbound(enCtx, connectorwire.OutboundPrepare{
 			Channel: "lark", Target: "oc_example_group", Text: "hi",
 			ReplyTo: "om_example_parent_1", ReplyInThread: inThread,
 		})
@@ -408,15 +450,18 @@ func TestLarkCLIOutboundReplyAndThreadFidelity(t *testing.T) {
 			t.Fatalf("native prepare (inThread=%v) = %+v, err=%v", inThread, native, err)
 		}
 		for _, opt := range native.Options {
-			if opt.Disabled || opt.Hint != "" {
-				t.Fatalf("native om_ option (inThread=%v) should be enabled without hint: %+v", inThread, opt)
+			wantHint := ""
+			if opt.OptionKey == "user" {
+				wantHint = wantUserBadgeHint
+			}
+			if opt.Disabled || opt.Hint != wantHint {
+				t.Fatalf("native om_ option (inThread=%v) = %+v, want enabled with hint %q", inThread, opt, wantHint)
 			}
 		}
 	}
 
 	// 3. Cross-channel non-om_ plain quote-reply: enabled options stay enabled with explicit Hint;
 	// already-disabled options (bot not in chat) keep their primary reason without misleading Hint.
-	enCtx := i18n.With(context.Background(), i18n.En)
 	crossQuote, err := c.PrepareOutbound(enCtx, connectorwire.OutboundPrepare{
 		Channel: "lark", Target: "oc_example_nobot_group", Text: "hi",
 		ReplyTo: "700987654", ReplyInThread: false,
@@ -428,9 +473,12 @@ func TestLarkCLIOutboundReplyAndThreadFidelity(t *testing.T) {
 		botOpt.UnavailableReason != i18n.T(i18n.En, "assistant-outbound.bot_not_in_chat") {
 		t.Fatalf("disabled bot option on cross-channel quote = %+v", botOpt)
 	}
-	if userOpt := crossQuote.Options[1]; userOpt.Disabled ||
-		userOpt.Hint != i18n.T(i18n.En, "assistant-outbound.larkcli_cross_channel_reply_as_new") {
-		t.Fatalf("enabled user option on cross-channel quote = %+v", userOpt)
+	wantCrossUserHint := appendLarkCLIHint(
+		wantUserBadgeHint,
+		i18n.T(i18n.En, "assistant-outbound.larkcli_cross_channel_reply_as_new"),
+	)
+	if userOpt := crossQuote.Options[1]; userOpt.Disabled || userOpt.Hint != wantCrossUserHint {
+		t.Fatalf("enabled user option on cross-channel quote = %+v, want hint %q", userOpt, wantCrossUserHint)
 	}
 
 	// 4. Cross-channel non-om_ thread reply (or empty reply_to with reply_in_thread): FAIL CLOSED!
@@ -1061,16 +1109,21 @@ func TestLarkCLIOutboundPrepareMentionDegradationHints(t *testing.T) {
 		if err != nil || len(prep.Options) != 2 {
 			t.Fatalf("lang=%s prepare = %+v, err=%v", tc.lang, prep, err)
 		}
+		wantUserBadge := i18n.T(tc.lang, "assistant-outbound.sender_user_app_badge_hint")
 		for _, opt := range prep.Options {
 			if opt.Disabled {
 				t.Fatalf("lang=%s option unexpectedly disabled: %+v", tc.lang, opt)
 			}
-			if opt.Hint != tc.want {
-				t.Fatalf("lang=%s option %s hint = %q, want %q", tc.lang, opt.OptionKey, opt.Hint, tc.want)
+			wantHint := tc.want
+			if opt.OptionKey == "user" {
+				wantHint = appendLarkCLIHint(wantUserBadge, tc.want)
+			}
+			if opt.Hint != wantHint {
+				t.Fatalf("lang=%s option %s hint = %q, want %q", tc.lang, opt.OptionKey, opt.Hint, wantHint)
 			}
 		}
 
-		// Native ou_/all only -> no degradation hint.
+		// Native ou_/all only -> no degradation hint (user keeps only its app-source attribution hint).
 		cleanPrep, err := c.PrepareOutbound(ctx, connectorwire.OutboundPrepare{
 			Channel: "larkcli",
 			Target:  "oc_example_group",
@@ -1084,8 +1137,12 @@ func TestLarkCLIOutboundPrepareMentionDegradationHints(t *testing.T) {
 			t.Fatalf("lang=%s clean prepare err = %v", tc.lang, err)
 		}
 		for _, opt := range cleanPrep.Options {
-			if opt.Hint != "" {
-				t.Fatalf("lang=%s ou_/all option unexpectedly had hint %q", tc.lang, opt.Hint)
+			wantClean := ""
+			if opt.OptionKey == "user" {
+				wantClean = wantUserBadge
+			}
+			if opt.Hint != wantClean {
+				t.Fatalf("lang=%s ou_/all option %s hint = %q, want %q", tc.lang, opt.OptionKey, opt.Hint, wantClean)
 			}
 		}
 	}
@@ -1315,7 +1372,7 @@ fi
 if [ "${1:-}" = "auth" ] && [ "${2:-}" = "status" ]; then
   printf 'ready\n' > "` + readyDir + `/auth.fifo"
   IFS= read -r _ < "` + goDir + `/auth.fifo"
-  printf '%s\n' '{"appId":"cli_example","brand":"feishu","identities":{"user":{"status":"ready","openId":"ou_example_owner","userName":"Example Owner","tokenStatus":"valid","scopes":["im:chat:read","im:message:readonly","im:message:send_as_user","im:chat.members:read"]}}}'
+  printf '%s\n' '{"appId":"cli_example","brand":"feishu","identities":{"user":{"status":"ready","openId":"ou_example_owner","userName":"Example Owner","tokenStatus":"valid","scopes":["im:chat:read","im:message:readonly","im:message","im:message.send_as_user","im:chat.members:read"]}}}'
   exit 0
 fi
 if [ "${1:-}" = "im" ] && [ "${2:-}" = "chats" ] && [ "${3:-}" = "get" ]; then
@@ -1938,7 +1995,7 @@ if [ "${1:-}" = "--profile" ]; then
   shift 2
 fi
 if [ "${1:-}" = "auth" ] && [ "${2:-}" = "status" ]; then
-  printf '%s\n' '{"appId":"cli_example","brand":"feishu","identities":{"user":{"status":"ready","openId":"ou_example_owner","userName":"Example Owner","tokenStatus":"valid","scopes":["im:chat:read","im:message:readonly","im:message:send_as_user","im:chat.members:read"]}}}'
+  printf '%s\n' '{"appId":"cli_example","brand":"feishu","identities":{"user":{"status":"ready","openId":"ou_example_owner","userName":"Example Owner","tokenStatus":"valid","scopes":["im:chat:read","im:message:readonly","im:message","im:message.send_as_user","im:chat.members:read"]}}}'
   exit 0
 fi
 if [ "${1:-}" = "im" ] && [ "${2:-}" = "chats" ] && [ "${3:-}" = "get" ]; then
@@ -2033,7 +2090,7 @@ if [ "${1:-}" = "--profile" ]; then
   shift 2
 fi
 if [ "${1:-}" = "auth" ] && [ "${2:-}" = "status" ]; then
-  printf '%s\n' '{"appId":"cli_example","brand":"feishu","identities":{"user":{"status":"ready","openId":"ou_example_owner","userName":"Example Owner","tokenStatus":"valid","scopes":["im:chat:read","im:message:readonly","im:message:send_as_user"]}}}'
+  printf '%s\n' '{"appId":"cli_example","brand":"feishu","identities":{"user":{"status":"ready","openId":"ou_example_owner","userName":"Example Owner","tokenStatus":"valid","scopes":["im:chat:read","im:message:readonly","im:message","im:message.send_as_user"]}}}'
   exit 0
 fi
 if [ "${1:-}" = "im" ] && [ "${2:-}" = "chats" ] && [ "${3:-}" = "get" ]; then
@@ -2106,10 +2163,10 @@ fi
 if [ "${1:-}" = "auth" ] && [ "${2:-}" = "status" ]; then
   case "${LARKCLI_STUB_AUTH_SCOPES:-default}" in
     chat_readonly)
-      printf '%s\n' '{"appId":"cli_test_app_1","brand":"feishu","identities":{"user":{"status":"ready","openId":"ou_test_owner_1","userName":"Test Owner","tokenStatus":"valid","scopes":["im:chat:readonly","im:message:readonly","im:message:send_as_user"]}}}'
+      printf '%s\n' '{"appId":"cli_test_app_1","brand":"feishu","identities":{"user":{"status":"ready","openId":"ou_test_owner_1","userName":"Test Owner","tokenStatus":"valid","scopes":["im:chat:readonly","im:message:readonly","im:message","im:message.send_as_user"]}}}'
       ;;
     *)
-      printf '%s\n' '{"appId":"cli_test_app_1","brand":"feishu","identities":{"user":{"status":"ready","openId":"ou_test_owner_1","userName":"Test Owner","tokenStatus":"valid","scopes":["im:chat:read","im:message:readonly","im:message:send_as_user","im:chat.members:read"]}}}'
+      printf '%s\n' '{"appId":"cli_test_app_1","brand":"feishu","identities":{"user":{"status":"ready","openId":"ou_test_owner_1","userName":"Test Owner","tokenStatus":"valid","scopes":["im:chat:read","im:message:readonly","im:message","im:message.send_as_user","im:chat.members:read"]}}}'
       ;;
   esac
   exit 0
@@ -2561,13 +2618,13 @@ fi
 if [ "${1:-}" = "auth" ] && [ "${2:-}" = "status" ]; then
   case "${LARKCLI_INVITE_AUTH:-write_only}" in
     write_only)
-      printf '%s\n' '{"appId":"cli_test_app_1","brand":"feishu","identities":{"user":{"status":"ready","openId":"ou_test_owner","userName":"Example Owner","tokenStatus":"valid","scopes":["im:chat:read","im:chat.members:write_only","im:message:send_as_user"]}}}'
+      printf '%s\n' '{"appId":"cli_test_app_1","brand":"feishu","identities":{"user":{"status":"ready","openId":"ou_test_owner","userName":"Example Owner","tokenStatus":"valid","scopes":["im:chat:read","im:chat.members:write_only","im:message","im:message.send_as_user"]}}}'
       ;;
     broad_im_chat)
       printf '%s\n' '{"appId":"cli_test_app_1","brand":"feishu","identities":{"user":{"status":"ready","openId":"ou_test_owner","userName":"Example Owner","tokenStatus":"valid","scopes":["im:chat"]}}}'
       ;;
     no_write_scope)
-      printf '%s\n' '{"appId":"cli_test_app_1","brand":"feishu","identities":{"user":{"status":"ready","openId":"ou_test_owner","userName":"Example Owner","tokenStatus":"valid","scopes":["im:chat:read","im:chat:readonly","im:chat.members:read","im:message:send_as_user"]}}}'
+      printf '%s\n' '{"appId":"cli_test_app_1","brand":"feishu","identities":{"user":{"status":"ready","openId":"ou_test_owner","userName":"Example Owner","tokenStatus":"valid","scopes":["im:chat:read","im:chat:readonly","im:chat.members:read","im:message","im:message.send_as_user"]}}}'
       ;;
     expired)
       printf '%s\n' '{"appId":"cli_test_app_1","brand":"feishu","identities":{"user":{"status":"ready","openId":"ou_test_owner","tokenStatus":"expired","scopes":["im:chat.members:write_only"]}}}'

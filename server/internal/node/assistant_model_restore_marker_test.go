@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec"
-	"github.com/nwverse/persona/server/internal/node/assistantrecovery"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -38,16 +37,15 @@ func TestRestoreModelHonorsTheNodeRecoveryMarker(t *testing.T) {
 	if err := os.WriteFile(path, []byte(`{"type":"user","message":{"role":"user","content":"hi"}}`+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	n.paths[id] = path
+	n.localTranscripts.Paths().SetNow(id, path)
 	// No transcript fallback: the only evidence is the node's own marker, exactly the 23:20 situation.
-	n.putModelRecovery(id, &proto.ModelRecovery{From: "primary-model", To: "fallback-model", Reason: proto.ModelRecoveryReasonSafeguards})
-	// A reconnect keeps the persisted marker and the keeper's hold, but not the recoveryMarks map.
-	n.recoveryMarks = nil
+	n.processes.PutMark(markRecords{n}, id, &proto.ModelRecovery{From: "primary-model", To: "fallback-model", Reason: proto.ModelRecoveryReasonSafeguards})
+	// A reconnect keeps the persisted marker and the keeper's hold, but not the the live marks map.
+	n.processes.TakeHolds(n.processes.LeaveHolds())
 	if r := n.modelRecovery(id); r == nil {
 		t.Fatal("the state-only marker is not visible before restore")
 	}
-	n.fallbacks = map[string]*assistantFallback{id: {launcher: "claude", from: modelExecution{Model: "primary-model"},
-		to: modelExecution{Model: "fallback-model"}, at: time.Now(), until: time.Now().Add(assistantFallbackHold)}}
+	n.holdFallback(id, "claude", modelExecution{Model: "primary-model"}, modelExecution{Model: "fallback-model"})
 	// An idle process the restore closes (a proc with the seams stop() needs, like rsProc).
 	c := &closeStub{}
 	p := testProcAt(agentexec.ProcessStart{ID: id, Agent: "claude", Launcher: "claude", Stdin: c, Cmd: &exec.Cmd{}}, agentexec.ProcessRun{}, modelExecution{Model: "fallback-model"})
@@ -82,11 +80,10 @@ func TestRestoreModelHonorsLauncherDefaultRecovery(t *testing.T) {
 	if err := os.WriteFile(path, []byte(`{"type":"user","message":{"role":"user","content":"hi"}}`+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	n.paths[id] = path
-	n.putModelRecovery(id, &proto.ModelRecovery{From: "", ProbeFrom: "primary-model", To: "fallback-model", Reason: proto.ModelRecoveryReasonServer})
-	n.fallbacks = map[string]*assistantFallback{id: {launcher: "claude", from: modelExecution{Model: ""},
-		to: modelExecution{Model: "fallback-model"}, at: time.Now(), until: time.Now().Add(assistantFallbackHold)}}
-	n.unavailable = map[string]time.Time{assistantrecovery.UnavailableKey("claude", "primary-model"): time.Now().Add(time.Hour)}
+	n.localTranscripts.Paths().SetNow(id, path)
+	n.processes.PutMark(markRecords{n}, id, &proto.ModelRecovery{From: "", ProbeFrom: "primary-model", To: "fallback-model", Reason: proto.ModelRecoveryReasonServer})
+	n.holdFallback(id, "claude", modelExecution{Model: ""}, modelExecution{Model: "fallback-model"})
+	n.processes.ModelUnavailable("claude", time.Now(), "primary-model")
 	p := testProcAt(agentexec.ProcessStart{ID: id, Agent: "claude", Launcher: "claude", Stdin: &closeStub{}, Cmd: &exec.Cmd{}}, agentexec.ProcessRun{}, modelExecution{Model: "fallback-model"})
 	n.processes.Register(id, "", p)
 	out, err := n.restoreModel(context.Background(), id)
@@ -102,10 +99,7 @@ func TestRestoreModelHonorsLauncherDefaultRecovery(t *testing.T) {
 	if got := n.heldFallback(id, "claude", modelExecution{Model: ""}); got.Model != "" {
 		t.Fatalf("manual restore pinned or held the default: %+v", got)
 	}
-	n.mu.Lock()
-	_, unavailable := n.unavailable[assistantrecovery.UnavailableKey("claude", "primary-model")]
-	n.mu.Unlock()
-	if unavailable {
+	if n.processes.Unavailable("claude", "primary-model", "") {
 		t.Fatal("manual restore left the concrete default unavailable")
 	}
 }
@@ -113,8 +107,8 @@ func TestRestoreModelHonorsLauncherDefaultRecovery(t *testing.T) {
 // A successful turn ends an exhausted chain's marker, so a later unrelated error does not show its stale cause.
 func TestSuccessfulTurnClearsAnExhaustedMarker(t *testing.T) {
 	const id = "11111111-2222-3333-4444-555555555555"
-	n, _ := recoveryTestNode(t, id, true, false)
-	n.putModelRecovery(id, &proto.ModelRecovery{From: "primary-model", Reason: proto.ModelRecoveryReasonQuota, ChainExhausted: true})
+	n := recoveryTestNode(t, id, true, false)
+	n.processes.PutMark(markRecords{n}, id, &proto.ModelRecovery{From: "primary-model", Reason: proto.ModelRecoveryReasonQuota, ChainExhausted: true})
 	p := testProcAt(agentexec.ProcessStart{ID: id, Agent: "claude", Launcher: "claude"}, agentexec.ProcessRun{}, modelExecution{Model: "primary-model"})
 	n.processes.Register(id, "", p)
 	n.clearAssistantRecovery(p, true)
@@ -124,7 +118,7 @@ func TestSuccessfulTurnClearsAnExhaustedMarker(t *testing.T) {
 	}
 	// Mirror assistant.go's result handling for a successful result.
 	if r := n.modelRecovery(id); r != nil && r.ChainExhausted {
-		n.clearModelRecovery(id)
+		n.processes.ClearMark(markRecords{n}, id)
 	}
 	if n.modelRecovery(id) != nil {
 		t.Fatal("the exhausted marker survived a successful turn")

@@ -7,6 +7,7 @@ import (
 	"net/http"
 
 	"github.com/nwverse/persona/sdk/go/wire"
+	"github.com/nwverse/persona/server/internal/assistant/boundthread"
 	"github.com/nwverse/persona/server/internal/assistant/boundthread/boundthreadadapt"
 	"github.com/nwverse/persona/server/internal/assistant/startops"
 	"github.com/nwverse/persona/server/internal/db"
@@ -80,13 +81,13 @@ func (manager *Manager) serveWorkspaceConversation(writer http.ResponseWriter, r
 		writeWorkspaceError(writer, err)
 		return
 	}
-	body := boundthreadadapt.Present(binding.status, binding.conversation, binding.revision)
+	body := boundthreadadapt.Present(binding.status, binding.conversation, binding.revision, target.verified.SpaceID())
 	switch {
 	case err != nil:
 		writer.Header().Set("Content-Type", "application/json; charset=utf-8")
 		writer.WriteHeader(http.StatusConflict)
 	case action == "resolve":
-		body.StartAvailable = proto.BoolOf(manager.WorkspaceStartAvailable(ctx, target))
+		body.StartAvailable = proto.BoolOf((!target.verified.Protected() || binding.status != boundthread.StatusArchived()) && manager.WorkspaceStartAvailable(ctx, target))
 	default:
 		body.TurnID = proto.StartOpID(turn.ID)
 	}

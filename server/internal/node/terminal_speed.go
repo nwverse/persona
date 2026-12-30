@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelpool"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -25,7 +26,7 @@ func (n *Node) terminalSpeedPane(id, pane string) bool {
 }
 
 func (n *Node) claudeTerminalSpeedChoices(id string, m quickMeta) []proto.ServiceTier {
-	env, _ := n.sessionEnv(id)
+	env, _ := n.claudeDirsOwner().SessionEnv(id)
 	if m.surface != transcript.SurfaceDesktop && termhost.FastModel(n.shownModel(id, m.model), m.version, env.FastUnavailable, env.Vertex) {
 		return []proto.ServiceTier{{ID: "default", Name: "Standard"}, {ID: "priority", Name: "Fast"}}
 	}
@@ -121,7 +122,7 @@ func (d claudeSpeedDeps) PlainDraftRefusal(ctx context.Context, pane string) err
 		return err
 	}
 	if box.draft {
-		return inputDraftRefusal("speed", box)
+		return modelpool.InputDraftRefusal("speed", box.box())
 	}
 	return nil
 }

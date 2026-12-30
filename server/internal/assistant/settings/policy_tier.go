@@ -5,7 +5,7 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/nwverse/persona/server/internal/assistant/dispatchcap"
+	"github.com/nwverse/persona/server/internal/assistant/settings/permissions"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -24,10 +24,13 @@ const (
 
 const standingAuthorizationsKey = "assistant.standing_authorizations"
 
+// InboxReconcileOverrideKey controls evidence-backed closure despite outstanding replies or suggestions.
+const InboxReconcileOverrideKey = "inbox.reconcile_override"
+
 // AlwaysOwnersSettings are the red-line settings the owner confirms every change of, in autonomous mode too and whatever
-// the turn holds: how much may be spent, what Agents may do for good without asking, and which names are the owner's.
+// the turn holds: how much may be spent, what Agents may do for good without asking, which names are the owner's, and whether to override Inbox reply and suggestion checks.
 func AlwaysOwnersSettings() []string {
-	return []string{SpendingCapSettingToolKey, WorkflowBudgetSettingToolKey, standingAuthorizationsKey, OwnerAliasesKey}
+	return []string{SpendingCapSettingToolKey, WorkflowBudgetSettingToolKey, standingAuthorizationsKey, OwnerAliasesKey, InboxReconcileOverrideKey}
 }
 
 // AlwaysOwners reports whether a change of setting key is one the owner always confirms. Of the standing authorizations a
@@ -35,21 +38,6 @@ func AlwaysOwnersSettings() []string {
 func AlwaysOwners(key string, narrows bool) bool {
 	group := BatchConflictGroup(strings.ToLower(strings.TrimSpace(key)))
 	return slices.Contains(AlwaysOwnersSettings(), group) && !(narrows && group == standingAuthorizationsKey)
-}
-
-// KeepsPermissionTier reports whether changing setting key by action to value is a change of the orchestration policy after
-// which the overall permission tier (dispatchcap.ResolveGlobalTier) is what it was before. tier, mode and policy are the
-// values the settings have now, defaults included. With a stored tier, leaving autonomous mode moves it down
-// (ReconcileOrchestrationPolicyWrite).
-func KeepsPermissionTier(key, action string, value json.RawMessage, tier, mode, policy string) bool {
-	var next string
-	if !strings.EqualFold(strings.TrimSpace(key), OrchestrationPolicyKey) || !strings.EqualFold(action, "set") || json.Unmarshal(value, &next) != nil {
-		return false
-	}
-	before := dispatchcap.ResolveGlobalTier(tier, mode, policy)
-	var reversible, watch *bool
-	ReconcileOrchestrationPolicyWrite(NormalizeOrchestrationPolicy(next), &tier, &mode, &policy, &reversible, &watch)
-	return dispatchcap.ResolveGlobalTier(tier, mode, policy) == before
 }
 
 // NarrowsStandingAuthorizations reports whether setting key to value only takes standing authorizations away. One that
@@ -77,7 +65,7 @@ func NarrowsStandingAuthorizations(key, action string, value json.RawMessage) bo
 // RedLineSettings are the settings of Tier3HardRedLine beside those SensitiveKey tells, as BatchConflictGroup names them.
 func RedLineSettings() []string {
 	return append(AlwaysOwnersSettings(),
-		DeliveryGateKey, ParkWatchAutoApproveKey, OrchestrationPolicyKey, PermissionTierKey, RelayMaxHopsKey,
+		DeliveryGateKey, ParkWatchAutoApproveKey, permissions.OrchestrationPolicyKey, permissions.PermissionTierKey, RelayMaxHopsKey,
 		CrossSpaceBorrowKey, DiscoveredOptInKey, LaunchersHiddenKey, AutoApproveReversibleSettingsKey,
 		"assistant.outbound_privacy", "assistant.outbound_identity", OutboundUserConfirmKey, "assistant.outbound_compose_mode", "assistant.outbound_doc_brief_mode", "assistant.agent_communication",
 		"assistant.modules", db.ModulesSettingKey,
@@ -279,5 +267,5 @@ func ReversibleSource(key string, display, fleet bool) string {
 	if fleet && InternalFleetAutoApproved(key) {
 		return InternalFleetAutonomyKey
 	}
-	return OrchestrationPolicyKey
+	return permissions.OrchestrationPolicyKey
 }

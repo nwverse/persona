@@ -16,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/identity"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/localext"
+	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -27,7 +28,7 @@ func externalAdapterError(ctx context.Context, err error) error {
 	}
 	var wire *rpc.Error
 	if errors.As(err, &wire) && strings.HasPrefix(wire.Code, "adapter_") {
-		if code := externalStderrCode(wire.Code); code == wire.Code {
+		if code := localext.AdapterStderrCode(wire.Code); code == wire.Code {
 			return nodeassistant.ExternalRefusal(ctx, code)
 		}
 	}
@@ -62,7 +63,7 @@ func (n *Node) checkExternalAssistant(ctx context.Context, id, launcher string, 
 	binding := execution.External
 	isGuest, _, _, _, _ := n.guestSessionInfo(id, "")
 	if spare || !execution.IsMain || binding == nil || binding.Scope != proto.ExternalMainChatScope ||
-		id == "" || binding.SessionID != id || isGuest || guestFrom(ctx) != nil {
+		id == "" || binding.SessionID != id || isGuest || nodekit.GuestToolsFrom(ctx) != nil {
 		return nodeassistant.ExternalRefusal(ctx, "adapter_scope_required")
 	}
 	if execution.Runtime != "" && execution.Runtime != "cli" {
@@ -221,10 +222,4 @@ func (n *Node) externalSettingsModeCheck(cwd string, args, env []string) error {
 		}
 	}
 	return nil
-}
-
-// externalStderrCode accepts only protocol diagnostics. Native or adapter stderr
-// may contain credentials, so unrecognized lines are never retained or logged.
-func externalStderrCode(line string) string {
-	return localext.AdapterStderrCode(line)
 }

@@ -17,7 +17,9 @@ import (
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	"github.com/nwverse/persona/server/internal/node/secgate/readonlyreport"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -56,7 +58,7 @@ func TestCodexCapabilityMappingCoversUnifiedAndLegacyModes(t *testing.T) {
 			if got := codexModeIsReadOnly(tc.mode); got != tc.readOnly {
 				t.Fatalf("codexModeIsReadOnly(%q) = %v, want %v", tc.mode, got, tc.readOnly)
 			}
-			approval, sandbox := codexPolicy(tc.mode)
+			approval, sandbox := codex.ThreadPolicy(tc.mode)
 			if approval != tc.approval || sandbox != tc.threadSandbox {
 				t.Fatalf("codexPolicy(%q) = (%q, %q), want (%q, %q)", tc.mode, approval, sandbox, tc.approval, tc.threadSandbox)
 			}
@@ -115,7 +117,7 @@ func TestCodexReadOnlyThreadPayloadAndReporting(t *testing.T) {
 		if err := json.Unmarshal(f.sent("turn/start")[0].Params, &turn); err != nil {
 			t.Fatal(err)
 		}
-		approval, _ := codexPolicy(mode)
+		approval, _ := codex.ThreadPolicy(mode)
 		got, _ := json.Marshal(turn["sandboxPolicy"])
 		want, _ := json.Marshal(codexSandboxPolicy(mode, memDir))
 		if turn["approvalPolicy"] != approval || string(got) != string(want) {
@@ -153,7 +155,7 @@ func TestCodexReadOnlyThreadPayloadAndReporting(t *testing.T) {
 				if start.ApprovalPolicy != tc.approval || start.Sandbox != tc.threadSandbox {
 					t.Fatalf("%s: got %+v, want approval=%q sandbox=%q", method, start, tc.approval, tc.threadSandbox)
 				}
-				if err := n.deliverCodex(context.Background(), c, "", "research the topic", nil); err != nil {
+				if err := askCodex(context.Background(), n, c, "", "research the topic", nil); err != nil {
 					t.Fatal(err)
 				}
 				checkTurn(t, f, tc.mode, c.StartedWith().MemDir)
@@ -211,7 +213,7 @@ func TestCodexReadOnlyThreadPayloadAndReporting(t *testing.T) {
 					next = "workspace"
 				}
 				n.noteModes(testThread, next, "")
-				if err := n.deliverCodex(t.Context(), c, "", "next", nil); err != errAssistantOriginBusy || len(f.sent("turn/start")) != 1 || len(f.sent("turn/steer")) != 0 {
+				if err := askCodex(t.Context(), n, c, "", "next", nil); err != nodeassistant.ErrOriginBusy || len(f.sent("turn/start")) != 1 || len(f.sent("turn/steer")) != 0 {
 					t.Fatalf("stale routine server received a message: %v", err)
 				}
 			}
@@ -234,13 +236,13 @@ func TestCodexReadOnlyThreadPayloadAndReporting(t *testing.T) {
 				if err := json.Unmarshal(f.sent("thread/start")[0].Params, &start); err != nil {
 					t.Fatal(err)
 				}
-				approval, sandbox := codexPolicy(mode)
+				approval, sandbox := codex.ThreadPolicy(mode)
 				if start.ApprovalPolicy != approval || start.Sandbox != sandbox {
 					t.Fatalf("thread start %+v want %s/%s", start, approval, sandbox)
 				}
 				// The normal startup path persists these settings under the new thread id before its first turn.
 				n.state.put(p.ID(), sessionState{Origin: originAside, OriginKnown: true, AppMode: mode, AppModeExplicit: true})
-				if err := n.deliverCodex(context.Background(), c, "", "side question", nil); err != nil {
+				if err := askCodex(context.Background(), n, c, "", "side question", nil); err != nil {
 					t.Fatal(err)
 				}
 				checkTurn(t, f, mode, c.StartedWith().MemDir)
@@ -379,7 +381,7 @@ func TestCodexReadOnlyTerminalAndPreparedTurnOneEnableNetwork(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if s.SessionID != remoteRaw || s.CodexRoute != codexRouteAppServer || !slices.Equal(ran, []string{"codex", "--remote", endpoint, "resume", remoteRaw}) {
+		if s.SessionID != remoteRaw || s.CodexRoute != codexdaemon.RouteAppServer || !slices.Equal(ran, []string{"codex", "--remote", endpoint, "resume", remoteRaw}) {
 			t.Fatalf("prepared readonly start fell back or misrouted: session=%+v argv=%q", s, ran)
 		}
 		starts := rf.sent("thread/start")
@@ -391,10 +393,10 @@ func TestCodexReadOnlyTerminalAndPreparedTurnOneEnableNetwork(t *testing.T) {
 		}
 		cfg, _ := starts[0]["config"].(map[string]any)
 		perms, _ := cfg["permissions"].(map[string]any)
-		prof, _ := perms[codexReadOnlyNetworkProfile].(map[string]any)
+		prof, _ := perms[codex.ReadOnlyNetworkProfile].(map[string]any)
 		netCfg, _ := prof["network"].(map[string]any)
 		if cfg["model_reasoning_effort"] != "low" || cfg["sandbox_mode"] != "read-only" ||
-			cfg["default_permissions"] != codexReadOnlyNetworkProfile ||
+			cfg["default_permissions"] != codex.ReadOnlyNetworkProfile ||
 			prof["extends"] != ":read-only" || netCfg["enabled"] != true {
 			t.Fatalf("thread/start config lost effort or readonly network profile: %v", cfg)
 		}
@@ -438,7 +440,7 @@ func TestCodexReadOnlyTerminalAndPreparedTurnOneEnableNetwork(t *testing.T) {
 		mustNoErr(t, err)
 		_, err = n.startCodex(t.Context(), n.defaultHost().(host.Launcher), cwd, "codex", argv, modelExecution{Model: "example"}, "", "w1", "", proto.ModePlan)
 		var coded *rpc.Error
-		if !errors.As(err, &coded) || coded.Code != codeReadonlyReportChannel {
+		if !errors.As(err, &coded) || coded.Code != readonlyreport.ChannelCode {
 			t.Fatalf("thread/start rejection = %v", err)
 		}
 		if n.readonlyReports.Make().Len() != 0 {

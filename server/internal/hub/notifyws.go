@@ -60,8 +60,10 @@ func (h *Hub) notifyDoneUnder(owner, kind, machineID, machine, sessionID, title,
 		p := withInterruption(donePayloadIn(l, machineID, machine, sessionID, title, text), summaryInterruption(policy))
 		if recordingID != "" {
 			p["recording_id"] = recordingID
-			if aps, ok := p["aps"].(map[string]any); ok && strings.HasPrefix(policy.relatedKey, assistantwire.MeetingReminderKeyPrefix) {
-				aps["category"] = assistantwire.MeetingReminderCategory // a meeting reminder: the iPhone offers End on it (#22604)
+			if category := assistantwire.RecordingPushCategory(recordingID, policy.relatedKey); category != "" {
+				if aps, ok := p["aps"].(map[string]any); ok {
+					aps["category"] = category // a meeting reminder: the iPhone offers End on it (#22604)
+				}
 			}
 		}
 		if policy.link != "" {
@@ -101,7 +103,7 @@ func (h *Hub) notifyAcrossTransports(owner, kind string, build localized, policy
 		}
 	}
 	fn, quiet := wants.fn(), wants.quiet()
-	selected, reachable, held, tracker, burstRes := h.push.sendFromPolicyTracked(owner, policy, build, collapse, fn, quiet, to.push(nil), sent, true, h.pushZeroAccepted)
+	selected, reachable, held, tracker, burstRes := h.push.sendFromPolicyTracked(owner, policy, pushburst.WithKind(kind, build), collapse, fn, quiet, to.push(nil), sent, true, h.pushZeroAccepted)
 	return h.finishNotify(owner, kind, build, fn, quiet, selected, reachable, held, tracker, burstRes, policy.cardLog, to)
 }
 

@@ -453,7 +453,7 @@ func (h larkHost) ApprovalNudgeDeadline(ix proto.Interaction) (time.Time, bool) 
 func (h larkHost) EnsureTodosLoaded(ctx context.Context) error { return h.s.ensureTodosLoaded(ctx) }
 
 func (h larkHost) TodoOfThread(chatID, threadID string) (assistantwire.ChatTodo, bool) {
-	t, ok := h.s.todoOfThread(TodoThread{Channel: channel.Feishu, ChatID: chatID, ThreadID: threadID})
+	t, ok := h.s.todos.todoInThread(TodoThread{Channel: channel.Feishu, ChatID: chatID, ThreadID: threadID})
 	if !ok {
 		return assistantwire.ChatTodo{}, false
 	}
@@ -549,7 +549,7 @@ func (h larkHost) OpenTodo(ctx context.Context, o assistantwire.ChatOpenTodo) (s
 		}
 	}
 	if err == nil && o.Source != nil {
-		src := TodoSource{Channel: o.Source.Channel, ChatID: o.Source.ChatID, MessageID: o.Source.MessageID, ThreadID: string(o.Source.ThreadID), Anchor: o.Source.Anchor,
+		src := db.TodoSource{Channel: o.Source.Channel, ChatID: o.Source.ChatID, MessageID: o.Source.MessageID, ThreadID: string(o.Source.ThreadID), Anchor: o.Source.Anchor,
 			Handoff: o.Source.Handoff}
 		if err = s.setTodoSource(ctx, todo.ID, src); err == nil {
 			s.todosChanged(ctx)

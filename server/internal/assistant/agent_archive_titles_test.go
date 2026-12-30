@@ -9,6 +9,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/nwverse/persona/server/internal/assistant/archiveread"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -23,14 +24,14 @@ func TestArchiveRowsCarryBoundedTitles(t *testing.T) {
 			t.Errorf("%s: a title of %d runes, want the prompt's first %d", where, n, proto.TitleMax)
 		}
 	}
-	cut("archiveSnapshot", archiveSnapshot(proto.Session{MachineID: "mac", SessionID: "s", Title: long}).Title)
-	if got := archiveSnapshot(proto.Session{MachineID: "mac", SessionID: "s", Title: "Fix the login page"}).Title; got != "Fix the login page" {
+	cut("archiveread.Snapshot", archiveread.Snapshot(proto.Session{MachineID: "mac", SessionID: "s", Title: long}).Title)
+	if got := archiveread.Snapshot(proto.Session{MachineID: "mac", SessionID: "s", Title: "Fix the login page"}).Title; got != "Fix the login page" {
 		t.Errorf("a title that fits changed: %q", got)
 	}
 
 	saved, _ := archiveTestService(t)
 	records := map[string]agentArchive{runtimeListID("mac", "old-session"): {
-		Session: proto.Session{MachineID: "mac", SessionID: "old-session", Agent: "codex", Title: long,
+		Session: archiveread.StoredSession{MachineID: "mac", SessionID: "old-session", Agent: "codex", Title: long,
 			Status: proto.StatusOffline, State: proto.StateOffline, UpdatedAt: time.Now().Add(-48 * time.Hour),
 			Capabilities: &proto.SessionCapabilities{Read: true}},
 		Archived: true, ChangedAt: time.Now().Add(-24 * time.Hour),

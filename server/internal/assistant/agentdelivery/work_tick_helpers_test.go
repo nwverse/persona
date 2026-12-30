@@ -8,6 +8,7 @@ import (
 	"pgregory.net/rapid"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/closeout"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/wireids"
@@ -297,4 +298,67 @@ func TestRapidWorkTickHelpersInvariants(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestBeginTriageTurnLockedProceedsForUnsettledSupervisorReport(t *testing.T) {
+	now := time.Date(2026, 12, 30, 10, 0, 0, 0, time.UTC)
+	k := [2]string{"box", "s1"}
+	sess := proto.Session{SessionID: "s1", MachineID: "box", Status: proto.StatusDone, UpdatedAt: now}
+	noopRetire := func(proto.Session, db.SessionWork) (db.SessionWork, bool) { return db.SessionWork{}, false }
+
+	reportEntries := map[[2]string]*db.SessionWork{
+		k: {MachineID: "box", SessionID: "s1", TurnAt: now, Work: proto.WorkState{Phase: proto.WorkDone, By: "report"}},
+	}
+	proceed, _, last, had, _ := BeginTriageTurnLocked(k, sess, false, false, false, false,
+		reportEntries, map[[2]string]bool{}, map[[2]string]uint64{}, noopRetire, func() {})
+	if !proceed || !had || last.Work.By != "report" {
+		t.Fatalf("unsettled report entry should proceed to final settlement: proceed=%v had=%v last=%+v", proceed, had, last)
+	}
+
+	settledEntries := map[[2]string]*db.SessionWork{
+		k: {MachineID: "box", SessionID: "s1", TurnAt: now, Work: proto.WorkState{Phase: proto.WorkDone, By: "rule"}},
+	}
+	proceed, _, _, _, _ = BeginTriageTurnLocked(k, sess, false, false, false, false,
+		settledEntries, map[[2]string]bool{}, map[[2]string]uint64{}, noopRetire, func() {})
+	if proceed {
+		t.Fatal("settled rule entry on the same turn must not re-triage")
+	}
+}
+
+func TestSupervisorReportWorkHelpers(t *testing.T) {
+	t0 := time.Date(2026, 12, 30, 10, 0, 0, 0, time.UTC)
+	reportRow := SupervisorReportWorkRow("box", "s1", proto.WorkState{
+		Phase:    proto.WorkBlocked,
+		On:       proto.WaitUser,
+		By:       closeout.WorkByReport,
+		Closeout: &proto.Closeout{Status: proto.CloseoutBlocked, Unblock: "user", Waiting: "Confirm?"},
+	}, t0.Add(5*time.Second), false, time.Time{})
+	entries := map[[2]string]*db.SessionWork{{"box", "s1"}: &reportRow}
+	started := map[[2]string]time.Time{{"box", "s1"}: t0}
+
+	got, ok := CurrentTurnSupervisorWork(entries, started, "box", "box-alias", "s1")
+	if !ok || got.Phase != proto.WorkBlocked || got.By != closeout.WorkByReport {
+		t.Fatalf("CurrentTurnSupervisorWork = %+v, %v", got, ok)
+	}
+	// Mutating copy must not alias live entry.
+	got.Closeout.Waiting = "mutated"
+	if entries[[2]string{"box", "s1"}].Work.Closeout.Waiting != "Confirm?" {
+		t.Fatal("CurrentTurnSupervisorWork aliased stored Closeout")
+	}
+
+	// Clearing an active unsettled supervisor report wipes Work so stale reports never hijack triage.
+	cleared, changed := ClearSupervisorReportWork(reportRow, true, t0)
+	if !changed || cleared.Work.By != "" || cleared.Work.Closeout != nil || cleared.Work.Phase != "" {
+		t.Fatalf("ClearSupervisorReportWork active = %+v, %v", cleared, changed)
+	}
+
+	// Clearing when no active supervisor report exists returns an empty row (no InteractionID) with ok=false.
+	settled := db.SessionWork{
+		MachineID: "box", SessionID: "s1", InteractionID: "ix_keep",
+		Work: proto.WorkState{Phase: proto.WorkDone, By: "rule", At: t0.Add(5 * time.Second), Closeout: &proto.Closeout{Status: proto.CloseoutDone}},
+	}
+	noop, changed := ClearSupervisorReportWork(settled, true, t0)
+	if changed || noop.InteractionID != "" {
+		t.Fatalf("ClearSupervisorReportWork on settled row must be no-op with empty InteractionID: %+v, %v", noop, changed)
+	}
 }

@@ -10,7 +10,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node/machineops/displays"
-	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -109,6 +109,12 @@ func useLCU(backend string) bool {
 
 // computerStatusFor is computer.status. backend is the plugin's choice: cua, lcu, or auto.
 func computerStatusFor(ctx context.Context, backend string) proto.Computer {
+	if backend == personaNativeBackend {
+		c := computerStatus(ctx)
+		c.Backend = personaNativeBackend
+		c.PersonaControl = personaControlStatus(ctx)
+		return c
+	}
 	if useLCU(backend) {
 		return lcuStatus(ctx)
 	}
@@ -117,6 +123,18 @@ func computerStatusFor(ctx context.Context, backend string) proto.Computer {
 		c.Backend = "cua"
 	}
 	return c
+}
+
+// personaControlStatus reports the first-party kernel status; the native backend is opt-in and reports unavailable
+// when no control dialer is wired (e.g. a build without the Persona Input helper).
+func personaControlStatus(ctx context.Context) *proto.PersonaControlStatus {
+	st := controlSvc.ControlStatus(ctx)
+	if st.Available {
+		return &st
+	}
+	// Still report the arbiter shape (idle) so the hub can show the backend as present but not ready.
+	st.Available = false
+	return &st
 }
 
 func lcuStatus(ctx context.Context) proto.Computer {
@@ -128,7 +146,7 @@ func lcuStatus(ctx context.Context) proto.Computer {
 		c.Daemon = true
 	}
 	if installOS == "darwin" {
-		c.Desktop = nodekit.ConsoleDesktop(ctx)
+		c.Desktop = osproc.ConsoleDesktop(ctx)
 		c.ScreenSharing = host.ScreenSharing(ctx)
 		c.Displays = displays.ScreenDisplays(ctx, c.ScreenSharing)
 		c.ScreenVideo = host.ScreenVideo(ctx) // #3954: nil until advertiseScreenVideo

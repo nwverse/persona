@@ -871,11 +871,7 @@ private fun ChatPage(inputs: ChatPageInputs) {
     val row = pageSession.row
     val session = pageSession.session
     val engineHistory = session?.engineHistory.orEmpty()
-    val windows = remember(key, renderStyle, engineHistory) {
-        if (renderStyle == ChatRenderStyle.Agent) persona.core.domain.lines.EngineHistoryWindows.of(key, engineHistory)
-        else emptyList()
-    }
-    val snapshot = remember(sourceSnapshot, windows) { currentEngineSnapshot(sourceSnapshot, windows) }
+    val (windows, snapshot) = rememberChatEngineWindowSnapshot(key, renderStyle, engineHistory, sourceSnapshot)
     ChatLatestItemEffect(snapshot.items, inputs.onLatestItemChanged)
     val liveItems = rememberChatLiveItems(snapshot.items, snapshot.liveText, snapshot.streamingItemIds)
     val codexThread = session?.takeIf { it.waitsAsCodex && !historyOnly }?.let {
@@ -948,13 +944,11 @@ private fun ChatPage(inputs: ChatPageInputs) {
         refreshDetail = pageSession.refreshDetail,
         scope = scope,
     )
-    val decisionIds = remember(pageRequests.decisions) { pageRequests.decisions.map(ToDecideCard::id) }
     val appContext = LocalContext.current.applicationContext
-    val decisionShownStore = remember(appContext) { DecisionCardShownStore(appContext) }
-    val decisionState = rememberToDecideState(key)
-    val decisionAutoShow = remember(key, decisionState, decisionShownStore) {
-        ToDecideAutoShow(key, decisionState, decisionShownStore)
-    }
+    val decisionBundle = rememberChatPageDecisionBundle(key, pageRequests.decisions, appContext)
+    val decisionIds = decisionBundle.ids
+    val decisionState = decisionBundle.state
+    val decisionAutoShow = decisionBundle.autoShow
     val decisionIndex = decisionState.selected(decisionIds)
     val showingDecision = decisionIndex != null && pageTrays.assistantTrays.expanded == null && !decisionState.isCollapsed(decisionIds)
     val saveables = rememberChatPageSaveables(inputs)
@@ -1163,12 +1157,7 @@ private fun ChatPage(inputs: ChatPageInputs) {
     val currentLive = rememberUpdatedState(pageAwait.live)
     val currentOpenWork = rememberUpdatedState(pageHeaderFold.openWork)
     val currentProjectedFrom = rememberUpdatedState(flags.projectedFrom.value)
-    val computer = remember(readOnly, snapshot.items, machines, key.machineId) {
-        if (!readOnly) persona.core.domain.ComputerActivity.latest(snapshot.items, key.machineId, machines) else null
-    }
-    val computerLine = remember(computer, pageLines.lines) {
-        computer?.let { a -> computerWorkLine(pageLines.lines, a.toolUseId) }
-    }
+    val (computer, computerLine) = rememberChatComputerActivity(readOnly, snapshot.items, machines, key.machineId, pageLines.lines)
     val persistModelPick = session != null &&
         persona.core.domain.models.PersonaModelPanel.MODEL_PICK in persona.core.designsystem.LocalHubFeatures.current
     val messageMenuState = remember(key) { MessageMenuState() }
@@ -1745,6 +1734,8 @@ private fun ChatPageTopBar(
         paused = swarmBoardFilter != null,
         refreshKey = session?.agentState,
     )
+    val bot = rememberChatBot(session, chrome.bots.takeIf { inputs.showTopBar }, ctx.pageSources.sessionList.value,
+        cards = ctx.pageRequests.requests)
     Column(Modifier.onSizeChanged { flags.topBarHeight.intValue = it.height }) {
         val header: @Composable () -> Unit = {
             Column {
@@ -1786,7 +1777,9 @@ private fun ChatPageTopBar(
                     swarmProbe = swarmProbe,
                     swarmBoardOpen = swarmBoardFilter != null,
                     onOpenSwarmBoard = if (chrome.swarmBoard != null && session != null) ({ filter -> swarmBoardFilter = filter }) else null,
+                    bot = bot, bots = chrome.bots,
                 )
+                if (bot != null) BotMainChatNotice(session?.botName.orEmpty(), bot) { chrome.bots?.onOpen?.invoke(it) }
                 if (tabs && session != null && onOpenSibling != null) {
                     ChatSiblingTabs(session, siblingSessions, onOpenSibling, trailing = activityPill)
                 } else activityPill?.let { ChatActivityRow(it) }
@@ -2283,11 +2276,26 @@ private fun ChatPageActiveFooter(
     }
     if (assistantChat && (ctx.taskHost == null || plainMainChat)) ToDecideEntry(decisionIds, decisionState, showingDecision, showDecisions)
     val claudeCommands = session?.canTypeClaudeCommands == true
+    ChatDirectionClearBridge(
+        session = ctx.key,
+        api = chrome.assistantManagement,
+        leaderConversations = chrome.leaderConversations,
+        mainConversation = chrome.mainConversation,
+        readOnly = ctx.readOnly || ctx.rewindEdit.branchView.viewingHistory || !ctx.canCompose,
+        assistantChat = assistantChat,
+        hubScope = chrome.hubScope,
+        onReloadChat = {
+            inputs.repository.retryLatest(ctx.key)
+            inputs.sessions.refresh()
+        },
+        onNotice = actions.onNotice,
+    ) { directionClearController, ownsDirectionClearDialog ->
     if (renderStyle == ChatRenderStyle.Assistant && SlashCommand.mainSuggestions(
             composer.value.text,
             clear = ctx.canSend && LocalMainChatClear.current != null,
             permissions = SessionModes.offersPermissions(session),
             resources = ctx.res,
+            directionClear = ctx.canSend && LocalDirectionChatClear.current?.offered == true,
         ).isEmpty()) {
         ChatQueueStrip(
             session, chrome.actions, composer, actions.onNotice, { refreshQueueState(inputs.sessions, ctx.pageSession.refreshDetail) },
@@ -2304,6 +2312,8 @@ private fun ChatPageActiveFooter(
         Modifier.padding(horizontal = Tokens.Space.m),
     )
     if (inputs.embedded && assistantChat) LocalMainChatGuidance.current?.invoke()
+    DirectionClearStatusBanner(directionClearController)
+    if (ownsDirectionClearDialog) DirectionClearConfirmDialog(directionClearController)
     val offlineHint = if (ctx.agentChat) offlineAgentPlaceholder(session, ctx.pageRequests.machine, ctx.heldActions != null) else null
     var conversationLauncher by saveables.conversationLauncher
     var conversationModel by saveables.conversationModel
@@ -2317,7 +2327,7 @@ private fun ChatPageActiveFooter(
     if (BuildConfig.FOCUS_LAB && session != null && session.agent == "codex" && session.agentSurface == "desktop" &&
         !ctx.readOnly && !ctx.rewindEdit.branchView.viewingHistory && chrome.actions != null
     ) {
-        if (PrivateOutbox(session, chrome.actions, ctx.privateView, ctx.viewSnapshot.items.isEmpty())) return
+        if (PrivateOutbox(session, chrome.actions, ctx.privateView, ctx.viewSnapshot.items.isEmpty())) return@ChatDirectionClearBridge
     }
     ChatStoppedResumeStatus(
         stoppedAutoResume = ctx.stoppedAutoResume,
@@ -2430,6 +2440,7 @@ private fun ChatPageActiveFooter(
         loop = claudeCommands,
         imageLimits = ctx.imageLimits,
     )
+    }
 }
 
 @NonRestartableComposable

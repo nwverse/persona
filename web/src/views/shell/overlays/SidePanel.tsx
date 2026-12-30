@@ -2,6 +2,7 @@
 // Wide screens (lg+) get a resizable column that pushes the page; narrower ones an overlay over the page.
 import { lazy, Suspense, useCallback, useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type KeyboardEventHandler, type ReactNode, type Ref } from "react";
 import { closePanel, directoryPanelKey, openPanel, panelOpener, popPanel, SidePanelHeaderContext, usePanel, usePanelCanGoBack, type Panel } from "../../../lib/panel";
+import { registerDesktopCloseHandler } from "../../../lib/desktop-close";
 import { panelReturns } from "../../../lib/panel-memory-session";
 import { focusPageFallback, isTextField, pageOpener } from "../../../lib/page-focus";
 import { SidesPanel } from "./side-panel-chunks";
@@ -391,7 +392,8 @@ export function SidePanelView({
   // beside a Persona chat, each of the followed Agent's panels has its picker as its bar's title (#30419, D12): one
   // provider per panel drawn, always there under the tabs so a picker coming or going never mounts a panel again
   const own = (p: Panel, node: ReactNode) => <SidePanelHeaderContext.Provider value={{ ...header, picker: workspace?.pickerFor?.(p) }}>{node}</SidePanelHeaderContext.Provider>;
-  const content = (
+  const blank = leaving && (panel.kind === "extension-conversation" || panel.kind === "extension");
+  const content = blank ? null : (
     <PageBoundary key={contentKey} page={pageKey ?? JSON.stringify(panel)}>
       <Suspense fallback={loading}>
         {keptShown ? null : panel.kind === "new-tab" ? workspace?.newTab : renderPanel ? renderPanel(panel, { onClose, onBack: back }) : body(panel, onClose)}
@@ -421,7 +423,7 @@ export function SidePanelView({
       style={{ "--panel-w": `${width}px`, "--panel-room": expanded ? `${expandedRoom}px` : undefined, ...(floating ? FLOAT : null) } as CSSProperties}
     >
       {/* the panel is on the right: dragging its left edge left (or ArrowLeft) widens it */}
-      {!expanded && <ResizeHandle
+      {!blank && !expanded && <ResizeHandle
         edge="left"
         value={width}
         min={minWidth}
@@ -434,7 +436,7 @@ export function SidePanelView({
         controls={asideId}
         className="hidden lg:flex"
       />}
-      <div className="flex min-h-0 flex-1 flex-col">
+      {!blank && <div className="flex min-h-0 flex-1 flex-col">
         {row}
         {/* a chunk gone after a hub redeploy reloads once, else shows a retry; never a blank panel */}
         <ComposerSurfaceContext.Provider value="side-panel">
@@ -457,7 +459,7 @@ export function SidePanelView({
             ) : content}
           </SidePanelHeaderContext.Provider>
         </ComposerSurfaceContext.Provider>
-      </div>
+      </div>}
     </aside>
   );
 }
@@ -609,7 +611,7 @@ function SidePanelBody({
   const narrowRef = useRef(narrow);
   const canGoBackRef = useRef(canGoBack);
   const readScopeTokenRef = useRef(readOuterScopeToken);
-  const extensionConversationRef = useRef(panel?.kind === "extension-conversation" ? panel.conversation : undefined);
+  const extensionConversationRef = useRef(panel?.kind === "extension-conversation" ? panel.conversation.getReturnTarget() : undefined);
 
   const capturedEpoch = scopeEpoch;
   const capturedScopeToken = outerScopeToken;
@@ -686,7 +688,7 @@ function SidePanelBody({
     readScopeTokenRef.current = readOuterScopeToken;
     handleBackRef.current = handleBack;
     if (panel) {
-      extensionConversationRef.current = panel.kind === "extension-conversation" ? panel.conversation : undefined;
+      extensionConversationRef.current = panel.kind === "extension-conversation" ? panel.conversation.getReturnTarget() : undefined;
     }
   });
 
@@ -735,7 +737,7 @@ function SidePanelBody({
         || (activeEpochRef.current !== 0 && activeEpochRef.current !== openedEpoch)
       ) return;
       const cur = depsRef.current;
-      const convTarget = extensionConversationRef.current?.getReturnTarget();
+      const convTarget = extensionConversationRef.current;
       extensionConversationRef.current = undefined;
       const opener = cur?.getOpener
         ? cur.getOpener()
@@ -912,6 +914,25 @@ function SidePanelBody({
   useEffect(() => {
     if (orphan) handleClose();
   });
+
+  // macOS Cmd+W closes the active right-hand pane (or temporary workspace tab) before the app window.
+  const desktopCloseState = useRef({ open, leaving, maximized, narrow, workspace, handleClose });
+  desktopCloseState.current = { open, leaving, maximized, narrow, workspace, handleClose };
+  const isShellPanel = deps?.panel === undefined;
+  useEffect(() => {
+    if (!isShellPanel) return;
+    return registerDesktopCloseHandler(() => {
+      const cur = desktopCloseState.current;
+      if (!cur.open || cur.leaving || (cur.maximized && !cur.narrow)) return false;
+      const unsaved = aside.current?.querySelector("[data-unsaved-edit]");
+      if (unsaved && !unsaved.dispatchEvent(new CustomEvent("persona:escape-unsaved", { cancelable: true }))) {
+        return true;
+      }
+      if (cur.workspace?.closeTemp?.()) return true;
+      cur.handleClose();
+      return true;
+    }, 20);
+  }, [isShellPanel]);
   const target = drawn?.kind === "extension-conversation" ? drawn.conversation.key : drawn;
   const pageKey = target ? (hasScope ? JSON.stringify([scopeEpoch, target]) : JSON.stringify(target)) : undefined;
   const viewProps: SidePanelViewProps = {

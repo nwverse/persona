@@ -15,6 +15,12 @@ import (
 	execassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 )
 
+// guestRevoker is the single state deletion entry the guest cores use to
+// revoke a session; the node state itself owns the tombstone and its ordering.
+type guestRevoker interface {
+	RevokeGuest(id, kind, cwd string)
+}
+
 // W122GuestDeleteDeps is the node state and process surface room deletion uses.
 type W122GuestDeleteDeps interface {
 	AwaitStateLoaded(ctx context.Context) error
@@ -25,10 +31,8 @@ type W122GuestDeleteDeps interface {
 	// GuestDeleteState returns the row cwd, whether it is a room and whether
 	// the session is known to state.
 	GuestDeleteState(id string) (cwd string, room, known bool)
-	RevokedGuestInfo(id string) (kind, cwd string, revoked bool)
 	RuntimeListedInfo(id string) (cwd string, hasRow, hasBelongs bool)
 	CancelAssistantRecovery(id string)
-	RevokeGuestWithCwd(id, kind, cwd string)
 	RevokeRuntimeGuestStart(ctx context.Context, id string)
 	// StopRoomProcess stops a local room process and reports whether it is
 	// still running.
@@ -36,7 +40,8 @@ type W122GuestDeleteDeps interface {
 }
 
 // W122GuestDeleteRoom removes one meeting room and its files.
-func W122GuestDeleteRoom(d W122GuestDeleteDeps, ctx context.Context, params json.RawMessage) error {
+func W122GuestDeleteRoom(d W122GuestDeleteDeps, rows guestRevoker,
+	revokedInfo func(id string) (kind, cwd string, revoked bool), ctx context.Context, params json.RawMessage) error {
 	if err := d.AwaitStateLoaded(ctx); err != nil {
 		return err
 	}
@@ -51,11 +56,11 @@ func W122GuestDeleteRoom(d W122GuestDeleteDeps, ctx context.Context, params json
 		transcript = d.TranscriptPath(sessionID)
 	}
 	stCwd, stRoom, known := d.GuestDeleteState(sessionID)
-	revokedInfo := func() (string, string, bool) { return d.RevokedGuestInfo(sessionID) }
+	revokedInfoForRoom := func() (string, string, bool) { return revokedInfo(sessionID) }
 	listedInfo := func() (string, bool, bool) { return d.RuntimeListedInfo(sessionID) }
 	listedMatched, listedRowCwd, revokedMatched, err := nodekit.CheckGuestDeleteRoom(
 		dir, execassistant.GuestMeeting, transcript, W122GuestClaudeProjectName(dir), isRuntime, known, stRoom, stCwd,
-		revokedInfo, listedInfo, W122GuestFoldPath)
+		revokedInfoForRoom, listedInfo, W122GuestFoldPath)
 	if err != nil {
 		return err
 	}
@@ -64,7 +69,7 @@ func W122GuestDeleteRoom(d W122GuestDeleteDeps, ctx context.Context, params json
 	d.CancelAssistantRecovery(sessionID)
 	if isRuntime {
 		if known || listedMatched || revokedMatched {
-			d.RevokeGuestWithCwd(sessionID, execassistant.GuestMeeting, cmp.Or(stCwd, listedRowCwd, dir))
+			rows.RevokeGuest(sessionID, execassistant.GuestMeeting, cmp.Or(stCwd, listedRowCwd, dir))
 			d.RevokeRuntimeGuestStart(context.Background(), sessionID)
 		}
 	} else {

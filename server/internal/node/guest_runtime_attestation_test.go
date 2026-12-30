@@ -15,6 +15,7 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -383,7 +384,7 @@ func TestGuestRuntimeUnattestedOrEscalatedModeRefused(t *testing.T) {
 				return map[string]any{"ok": true}, nil
 			}
 		}
-		_, err := n.assistantSend(withGuestKind(context.Background(), []string{"agent_read"}, guestMeeting), "", n.home, agyAgent, "hi", nil, proto.ModeDefault, "", modelExecution{})
+		_, err := n.admitAssistant(nodekit.WithGuestSpec(context.Background(), []string{"agent_read"}, guestMeeting, nil), assistantMessage{cwd: n.home, launcher: agyAgent, text: "hi", mode: proto.ModeDefault}, modelExecution{})
 		if err == nil || !strings.Contains(err.Error(), "failed isolation attestation") || refusalCode(err) != "visitor_start_unconfirmed" {
 			t.Fatalf("expected isolation attestation failure, got: %v", err)
 		}
@@ -428,8 +429,8 @@ func TestGuestRuntimeUnattestedOrEscalatedModeRefused(t *testing.T) {
 			}
 		}
 		roomID := "room-escalated-retry-1"
-		ctx := withNewID(withGuestKind(context.Background(), []string{"agent_read"}, guestMeeting), roomID)
-		_, err := n.assistantSend(ctx, "", n.home, agyAgent, "hi", nil, proto.ModeDefault, "", modelExecution{})
+		ctx := assistant.WithNewID(nodekit.WithGuestSpec(context.Background(), []string{"agent_read"}, guestMeeting, nil), roomID)
+		_, err := n.admitAssistant(ctx, assistantMessage{cwd: n.home, launcher: agyAgent, text: "hi", mode: proto.ModeDefault}, modelExecution{})
 		if err == nil || !strings.Contains(err.Error(), "escalated permission mode") || refusalCode(err) != "visitor_start_unconfirmed" {
 			t.Fatalf("expected permission escalation failure, got: %v", err)
 		}
@@ -439,8 +440,8 @@ func TestGuestRuntimeUnattestedOrEscalatedModeRefused(t *testing.T) {
 		if _, exists := n.state.get("agy-escalated-1"); exists {
 			t.Fatal("aborted attested guest session state must be removed so room retries start fresh")
 		}
-		if got := n.findGuestRoomSession(roomID); got != "" {
-			t.Fatalf("findGuestRoomSession(%q) = %q, want empty after aborted start", roomID, got)
+		if got, _, _ := n.state.byGuestRoom(roomID); got != "" {
+			t.Fatalf("byGuestRoom(%q) = %q, want empty after aborted start", roomID, got)
 		}
 		reloaded := newState()
 		reloaded.merge(persisted)
@@ -483,8 +484,8 @@ func TestGuestRuntimeUnattestedOrEscalatedModeRefused(t *testing.T) {
 			}
 		}
 		roomID := "room-mismatch-retry-1"
-		ctx := withNewID(withGuestKind(context.Background(), []string{"agent_read"}, guestMeeting), roomID)
-		_, err := n.assistantSend(ctx, "", n.home, agyAgent, "hi", nil, proto.ModeDefault, "", modelExecution{})
+		ctx := assistant.WithNewID(nodekit.WithGuestSpec(context.Background(), []string{"agent_read"}, guestMeeting, nil), roomID)
+		_, err := n.admitAssistant(ctx, assistantMessage{cwd: n.home, launcher: agyAgent, text: "hi", mode: proto.ModeDefault}, modelExecution{})
 		if err == nil || !strings.Contains(err.Error(), "failed isolation attestation") || refusalCode(err) != "visitor_start_unconfirmed" {
 			t.Fatalf("expected isolation attestation failure, got: %v", err)
 		}
@@ -494,8 +495,8 @@ func TestGuestRuntimeUnattestedOrEscalatedModeRefused(t *testing.T) {
 		if _, exists := n.state.get("agy-attested-a"); exists {
 			t.Fatal("attested guest state must be removed on session-id mismatch")
 		}
-		if got := n.findGuestRoomSession(roomID); got != "" {
-			t.Fatalf("findGuestRoomSession(%q) = %q, want empty after mismatch", roomID, got)
+		if got, _, _ := n.state.byGuestRoom(roomID); got != "" {
+			t.Fatalf("byGuestRoom(%q) = %q, want empty after mismatch", roomID, got)
 		}
 	})
 
@@ -504,7 +505,7 @@ func TestGuestRuntimeUnattestedOrEscalatedModeRefused(t *testing.T) {
 		n.dir = filepath.Join(n.home, ".persona")
 		assistantHub(hub)
 		dialBuiltinAgyForInbox(t, n, "builtin-guest-disabled", map[string]any{"guest_isolation": false})
-		_, err := n.assistantSend(withGuestKind(context.Background(), []string{"agent_read"}, guestMeeting), "", n.home, agyAgent, "hi", nil, proto.ModeDefault, "", modelExecution{})
+		_, err := n.admitAssistant(nodekit.WithGuestSpec(context.Background(), []string{"agent_read"}, guestMeeting, nil), assistantMessage{cwd: n.home, launcher: agyAgent, text: "hi", mode: proto.ModeDefault}, modelExecution{})
 		if !errors.Is(err, errGuestAgent) {
 			t.Fatalf("expected errGuestAgent, got: %v", err)
 		}
@@ -751,8 +752,8 @@ func TestGuestRuntimeCompactionCarriesGuestPolicyAndAttestation(t *testing.T) {
 			return map[string]any{"ok": true}, nil
 		}
 
-		if _, err := n.assistantSend(context.Background(), sid, cwd, agyAgent, "queued follow-up", nil, proto.ModeDefault, "", modelExecution{}); err != nil {
-			t.Fatalf("queued guest assistantSend failed: %v", err)
+		if _, err := n.admitAssistant(context.Background(), assistantMessage{id: sid, cwd: cwd, launcher: agyAgent, text: "queued follow-up", mode: proto.ModeDefault}, modelExecution{}); err != nil {
+			t.Fatalf("queued guest admitAssistant failed: %v", err)
 		}
 		mu.Lock()
 		tok := queuedTok
@@ -782,8 +783,8 @@ func TestGuestRuntimeCompactionCarriesGuestPolicyAndAttestation(t *testing.T) {
 			t.Fatal("consumed guest_token must not be replayable")
 		}
 		// Queue another message and verify assistantInterruptRuntime revokes the pending guest token.
-		if _, err := n.assistantSend(context.Background(), sid, cwd, agyAgent, "queued second", nil, proto.ModeDefault, "", modelExecution{}); err != nil {
-			t.Fatalf("second queued guest assistantSend failed: %v", err)
+		if _, err := n.admitAssistant(context.Background(), assistantMessage{id: sid, cwd: cwd, launcher: agyAgent, text: "queued second", mode: proto.ModeDefault}, modelExecution{}); err != nil {
+			t.Fatalf("second queued guest admitAssistant failed: %v", err)
 		}
 		mu.Lock()
 		tok2 := queuedTok
@@ -801,8 +802,8 @@ func TestGuestRuntimeCompactionCarriesGuestPolicyAndAttestation(t *testing.T) {
 			t.Fatal("guest_token revoked by assistantInterruptRuntime must be rejected")
 		}
 		// Queue a third message and verify session.close revokes it AND deleted state cannot be resurrected.
-		if _, err := n.assistantSend(context.Background(), sid, cwd, agyAgent, "queued third", nil, proto.ModeDefault, "", modelExecution{}); err != nil {
-			t.Fatalf("third queued guest assistantSend failed: %v", err)
+		if _, err := n.admitAssistant(context.Background(), assistantMessage{id: sid, cwd: cwd, launcher: agyAgent, text: "queued third", mode: proto.ModeDefault}, modelExecution{}); err != nil {
+			t.Fatalf("third queued guest admitAssistant failed: %v", err)
 		}
 		mu.Lock()
 		tok3 := queuedTok
@@ -839,7 +840,7 @@ func TestGuestRuntimeCompactionCarriesGuestPolicyAndAttestation(t *testing.T) {
 		if _, err := n.startRuntimeCompactionLocked(context.Background(), conn, sid, true, false, false); !errors.Is(err, errRoomRecord) {
 			t.Fatalf("compact with room row.Cwd and missing state err = %v, want errRoomRecord", err)
 		}
-		if _, err := n.assistantSend(context.Background(), sid, "", agyAgent, "hi", nil, proto.ModeDefault, "", modelExecution{}); !errors.Is(err, errRoomRecord) {
+		if _, err := n.admitAssistant(context.Background(), assistantMessage{id: sid, launcher: agyAgent, text: "hi", mode: proto.ModeDefault}, modelExecution{}); !errors.Is(err, errRoomRecord) {
 			t.Fatalf("send with room row.Cwd and missing state err = %v, want errRoomRecord", err)
 		}
 		if got := fr.got("session.send"); len(got) != 0 {
@@ -1091,8 +1092,8 @@ func TestNonRoomGuestRuntimeDefaultsKindToGuest(t *testing.T) {
 			s.GuestKind = ""
 			return true
 		})
-		if _, err := n.assistantSend(context.Background(), runtimeID, guestCwd, agyAgent, "Follow-up question", nil, proto.ModeDefault, "", modelExecution{}); err != nil {
-			t.Fatalf("follow-up guest assistantSend failed: %v", err)
+		if _, err := n.admitAssistant(context.Background(), assistantMessage{id: runtimeID, cwd: guestCwd, launcher: agyAgent, text: "Follow-up question", mode: proto.ModeDefault}, modelExecution{}); err != nil {
+			t.Fatalf("follow-up guest admitAssistant failed: %v", err)
 		}
 		mu.Lock()
 		gotResumeSendPolicy := sendPolicies[len(sendPolicies)-1]
@@ -1161,7 +1162,8 @@ func TestNonRoomGuestRuntimeDefaultsKindToGuest(t *testing.T) {
 func detachedNilStateNode(t *testing.T, live *Node) *Node {
 	t.Helper()
 	n, _ := testNode(t)
-	n.state, n.runtimes, n.runtimeHost, n.peer, n.hosts, n.cdirs = nil, live.runtimes, live.runtimeHost, live.peer, live.hosts, live.cdirs
-	n.metas, n.bgScans, n.modes = map[string]quickMeta{}, map[string]*bgScan{}, map[string]sessionModes{}
+	n.state, n.runtimes, n.runtimeHost, n.peer, n.hosts, n.claudeDirs = nil, live.runtimes, live.runtimeHost, live.peer, live.hosts, live.claudeDirs
+	n.transcriptMetaCache.ClearMetaAndScans()
+	n.modes = map[string]sessionModes{}
 	return n
 }

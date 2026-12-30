@@ -1341,7 +1341,7 @@ class CoreUIGovernanceTests(CommandCase):
         body = "web/src/ui/MessageBody.tsx"
         markdown = "web/src/ui/Markdown.tsx"
         anchors = {
-            stream: ("{render(id)}", '<PriorityBadge />'),
+            stream: ("{body}", '<PriorityBadge />'),
             body: ("<MarkdownOnDemand ", '<span data-ui-placement="core/message.answer-body">New</span>'),
             markdown: ("{chunks ? (", '<button onClick={openReport}>Report</button>'),
         }
@@ -1970,11 +1970,11 @@ class CoreUIGovernanceTests(CommandCase):
                 ("{host && <span", "<PrioritySignal />{host && <span"),
             "web/src/views/shell/navigation/AllChatsPopover.tsx":
                 ("<SessionRow\n", "<PrioritySignal /><SessionRow\n"),
-            swift + "AssistantSidebar.swift": ("if directionMarkVisible {", "if isDirection {"),
+            swift + "AssistantSidebar.swift": ("                if isMain {\n", "                if isMain { PrioritySignal()\n"),
             swift + "AutoConversationsView.swift":
-                ("DirectionRowIndicator.isVisible(in: model, isDirection: isDirection)", "isDirection"),
+                ("if let from {", "if let from { PrioritySignal()\n"),
             "android/feature/assistant/src/main/kotlin/persona/feature/assistant/AssistantScreen.kt":
-                ("if (showDirectionMark) {", "if (leader) {"),
+                ("if (showDirectionMark) {", "if (showDirectionMark) { JIcon(extra, null)\n"),
             "harmony/entry/src/main/ets/components/AssistantChatMarks.ets": ("this.showDirectionBadges && ", ""),
             "harmony/entry/src/main/ets/components/SidebarDirectionEntry.ets": ("this.showsDirectionBadge ?", "true ?"),
         }
@@ -2298,7 +2298,7 @@ class CoreUIGovernanceTests(CommandCase):
         self.on_main(lambda: (
             self.seed_parity(),
             self.seed_header(),
-            self.write(path, (ROOT / path).read_text(encoding="utf-8")),
+            self.write(path, '"""Retired Loom guard helper fixture."""\n'),
         ))
         self.git("merge", "-q", "main")
         (self.repo / path).unlink()
@@ -2605,19 +2605,14 @@ class CoreUIGovernanceTests(CommandCase):
         # leaving the sibling direction-handoff/auto-rename cases hidden (a blanket return replacement would drift them).
         web_source = web_source.replace(
             'if (compact && item.id === CONVERSATION_CHAT_WIDTH) continue;', '')
-        shared = ('    case CONVERSATION_DIRECTION_HANDOFF:\n'
-                  '    case CONVERSATION_CHAT_WIDTH:\n'
-                  '    case CONVERSATION_GROUP:\n'
-                  '    case CONVERSATION_AUTO_RENAME:\n'
-                  '      return "hidden";')
-        separate = ('    case CONVERSATION_DIRECTION_HANDOFF:\n'
-                    '    case CONVERSATION_GROUP:\n'
-                    '    case CONVERSATION_AUTO_RENAME:\n'
-                    '      return "hidden";\n'
-                    '    case CONVERSATION_CHAT_WIDTH:\n'
-                    f'      return formFactor === "compact" ? "{client_visibility or visibility}" : "hidden";')
-        self.assertIn(shared, web_source)
-        web_source = web_source.replace(shared, separate, 1)
+        # Its line may stand anywhere in that group, whatever other entries the group has.
+        own, hidden = '    case CONVERSATION_CHAT_WIDTH:\n', '      return "hidden";\n'
+        self.assertEqual(web_source.count(own), 1)
+        before, after = web_source.split(own)
+        self.assertRegex(after, r'\A(?:    case \w+:\n)*' + re.escape(hidden))
+        group, rest = after.split(hidden, 1)
+        web_source = (before + group + hidden + own
+                      + f'      return formFactor === "compact" ? "{client_visibility or visibility}" : "hidden";\n' + rest)
         self.add_catalog_entry("core/conversation.chat-width", visibility, ["web:compact"],
                                released_visibility=visibility if released_visibility is None else released_visibility)
         self.write(header, web_source)

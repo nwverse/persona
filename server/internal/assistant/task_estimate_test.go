@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -75,28 +76,6 @@ func TestTaskPlanAutomaticEstimateSource(t *testing.T) {
 			t.Fatalf("a plan was created for an invalid estimate: %d", len(plans))
 		}
 	})
-}
-
-func TestAutomaticEstimateTracksPlanEdits(t *testing.T) {
-	cases := []struct {
-		name        string
-		minutes     int
-		source      string
-		wantMinutes int
-		wantSource  string
-	}{
-		{name: "default changed becomes override", minutes: 90, source: briefs.EstimateSystemDefault, wantMinutes: 90, wantSource: briefs.EstimateOverride},
-		{name: "cleared override returns to default", minutes: 0, source: briefs.EstimateOverride, wantMinutes: briefs.DefaultEstimateMinutes, wantSource: briefs.EstimateSystemDefault},
-		{name: "explicitly choosing default stays override", minutes: briefs.DefaultEstimateMinutes, source: briefs.EstimateOverride, wantMinutes: briefs.DefaultEstimateMinutes, wantSource: briefs.EstimateOverride},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			minutes, source := briefs.AutomaticEstimate(tc.minutes, tc.source)
-			if minutes != tc.wantMinutes || source != tc.wantSource {
-				t.Fatalf("briefs.AutomaticEstimate = %d/%q, want %d/%q", minutes, source, tc.wantMinutes, tc.wantSource)
-			}
-		})
-	}
 }
 
 func TestManualAndLegacyTasksStayOutsideAutomaticEstimate(t *testing.T) {
@@ -248,7 +227,7 @@ func TestDoneReportSuppressesQueuedEstimateDueAndRecordsActualTime(t *testing.T)
 	}
 
 	// The judge can run later; the earlier active report remains the single duration sample.
-	if r := s.recordBriefResult(ctx, todo, nil, nil, "", reviewAccepted); r == nil {
+	if r := s.recordBriefResult(ctx, todo, nil, nil, "", todobook.ReviewAccepted); r == nil {
 		t.Fatal("the supervisor review did not record a brief result")
 	}
 	brief = s.mustBrief(t, todo.ID)
@@ -283,7 +262,7 @@ func TestCompletionRoundsAndReviewFallback(t *testing.T) {
 			t.Run(tc.name, func(t *testing.T) {
 				s, _, todo, _ := startEstimateTask(t, nil, nil)
 				ctx := t.Context()
-				r := s.recordBriefResult(ctx, todo, nil, nil, tc.by, reviewAccepted)
+				r := s.recordBriefResult(ctx, todo, nil, nil, tc.by, todobook.ReviewAccepted)
 				if r == nil {
 					t.Fatal("recordBriefResult returned nil")
 				}

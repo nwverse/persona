@@ -39,14 +39,15 @@ func goalPlanLoopTranscript(cwd, prompt, condition, activeForm string, nextFire 
 func TestAssistantSessionsReportsGoal(t *testing.T) {
 	t.Setenv("PERSONA_HOME", "")
 	n, proj := claudeHome(t)
-	n.metas, n.bgScans, n.state = map[string]quickMeta{}, map[string]*bgScan{}, newState()
+	n.transcriptMetaCache.ClearMetaAndScans()
+	n.state = newState()
 
 	const id = "11111111-1111-4111-8111-111111111111"
 	cwd := identity.AssistantDir(n.home)
 	nextFire := time.Now().UTC().Add(time.Hour)
 	transcriptPath := filepath.Join(proj, id+".jsonl")
 	writeFile(t, transcriptPath, goalPlanLoopTranscript(cwd, "keep checking until tests pass", "all tests pass", "Running tests", nextFire))
-	n.setPath(id, transcriptPath)
+	n.localTranscripts.Paths().SetNow(id, transcriptPath)
 	n.processes.Register(id, "", testProc(agentexec.ProcessStart{ID: id, Cwd: cwd, Launcher: "claude", Agent: "claude", LastActive: time.Now()}))
 
 	found := findListedSession(t, "assistantSessionsIn", n.assistantSessionsIn(nil), id)
@@ -64,7 +65,8 @@ func TestAssistantSessionsReportsGoal(t *testing.T) {
 func TestScanOfflineReportsGoal(t *testing.T) {
 	t.Setenv("PERSONA_HOME", "")
 	n, _ := claudeHome(t)
-	n.metas, n.bgScans, n.state = map[string]quickMeta{}, map[string]*bgScan{}, newState()
+	n.transcriptMetaCache.ClearMetaAndScans()
+	n.state = newState()
 
 	const id = "22222222-2222-4222-8222-222222222222"
 	cwd := identity.AssistantDir(n.home)

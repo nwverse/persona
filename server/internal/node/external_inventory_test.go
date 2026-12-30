@@ -5,6 +5,7 @@ package node
 import (
 	"context"
 	"encoding/json"
+	"github.com/nwverse/persona/server/internal/node/localext"
 	"os"
 	"path/filepath"
 	"slices"
@@ -14,6 +15,7 @@ import (
 	"time"
 
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	mprobe "github.com/nwverse/persona/server/internal/node/machineops/probe"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -59,7 +61,7 @@ func TestExternalInventoryCapabilityIsDynamicAndReadOnly(t *testing.T) {
 	if slices.Contains(nodeproto.Announced, nodeproto.ExternalLauncherInventory) || slices.Contains(nodeproto.Required, nodeproto.ExternalLauncherInventory) {
 		t.Fatal("an optional local registration became a default or required capability")
 	}
-	for _, node := range []*Node{{}, {keeperState: newAssistantKeeper()}} {
+	for _, node := range []*Node{{}, {handsOn: newResidentShare().kept}} {
 		if slices.Contains(node.capabilities(), nodeproto.ExternalLauncherInventory) {
 			t.Fatal("a node without a trusted registration advertised external inventory")
 		}
@@ -226,9 +228,7 @@ func TestExternalInventoryListNeverMutatesOrdinaryCache(t *testing.T) {
 	if err != nil || !strings.Contains(string(raw), "ordinary-provider") || strings.Contains(string(raw), "persona_ext_") {
 		t.Fatalf("ordinary discovery was replaced or mixed with another source: %s, %v", raw, err)
 	}
-	launcherCache.Lock()
-	unchanged := len(launcherCache.list) == 1 && slices.Equal(backing, before)
-	launcherCache.Unlock()
+	unchanged := len(mprobe.DefaultDiscovery.List()) == 1 && slices.Equal(backing, before)
 	if !unchanged {
 		t.Fatal("external discovery mutated the shared ordinary cache or its spare capacity")
 	}
@@ -258,13 +258,13 @@ func TestExternalInventoryModelIDUsesSharedRuleAndExactArg(t *testing.T) {
 		t.Fatalf("a shared-valid alias masked another valid model: %+v, %v", models, err)
 	}
 	for _, value := range []string{"a+b", "~", "~+model", "--model"} {
-		if proto.ValidModelID(value) || externalAdapterModelID(value) {
+		if proto.ValidModelID(value) || localext.ExternalAdapterModelID(value) {
 			t.Fatalf("a noncanonical model id was accepted: %q", value)
 		}
 	}
 	invalid := externalAdapterTestInventory()
 	invalid.Targets[0].Models = append(invalid.Targets[0].Models, proto.AgentModel{ID: "a+b", Name: "Invalid model"})
-	if externalAdapterValidateInventory(&invalid) == nil {
+	if localext.ValidateExternalInventory(&invalid) == nil {
 		t.Fatal("an inventory accepted a model that the manager and node would reject")
 	}
 	execution.Model = model

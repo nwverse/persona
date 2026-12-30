@@ -3,6 +3,8 @@
 package node
 
 import (
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
+
 	"context"
 	"encoding/json"
 	"os"
@@ -81,7 +83,7 @@ func TestQuickMetaKeepsAnAssistantConversationWhereItStarted(t *testing.T) {
 func TestMetaWithoutAHeadGoesByTheAssistantProject(t *testing.T) {
 	t.Setenv("PERSONA_HOME", "")
 	n, _ := claudeHome(t)
-	n.metas, n.bgScans = map[string]quickMeta{}, map[string]*bgScan{}
+	n.transcriptMetaCache.ClearMetaAndScans()
 	q := func(s string) string { b, _ := json.Marshal(s); return string(b) }
 	write := func(project, id, start, later string) string {
 		dir := filepath.Join(n.home, ".claude", "projects", project)
@@ -197,13 +199,12 @@ func TestOfflineAssistantConversationIsListedWhereItStarted(t *testing.T) {
 	}
 
 	// A blocked pattern that matches the skill's folder, not the assistant directory: still listed.
-	n.cdirs = newClaudeDirs()
-	n.cdirs.scan = func() map[int]procEnv { return nil }
-	n.cdirs.blocked = []string{"skills"}
+	testSetScan(n, func() map[int]claude.ProcEnv { return nil })
+	testSetBlocked(n, []string{"skills"})
 	if _, ok := rows()[mine]; !ok {
 		t.Error("a blocked pattern for the folder it cd'd into hid the assistant's conversation")
 	}
-	n.cdirs = nil
+	n.claudeDirs = nil
 
 	// A node scoped to its state directory: a conversation that `cd`d out of it is still its own.
 	const out = "dddddddd-0000-0000-0000-000000000004"
@@ -224,7 +225,7 @@ func TestOfflineAssistantConversationIsListedWhereItStarted(t *testing.T) {
 func TestStartRecordPlacesARowAtRest(t *testing.T) {
 	t.Setenv("PERSONA_HOME", "")
 	n, _ := claudeHome(t)
-	n.metas, n.bgScans = map[string]quickMeta{}, map[string]*bgScan{}
+	n.transcriptMetaCache.ClearMetaAndScans()
 	n.state = newState()
 	realHome := filepath.Join(n.home, "real")
 	link := filepath.Join(n.home, "link")
@@ -287,7 +288,7 @@ func TestStoppedAssistantConversationStaysPut(t *testing.T) {
 	}
 	path := writeDrift(t, home, sidA, assistant, skill)
 	n.mu.Lock()
-	n.paths[sidA] = path
+	n.localTranscripts.Paths().SetNow(sidA, path)
 	n.processes.Register(sidA, "", testProc(agentexec.ProcessStart{ID: sidA, Cwd: assistant, Agent: "claude"}))
 	n.mu.Unlock()
 	row := func() proto.Session {

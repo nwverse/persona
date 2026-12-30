@@ -3,19 +3,18 @@ package node
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
-	"unicode"
 
+	"github.com/nwverse/persona/server/internal/localpath"
+	"github.com/nwverse/persona/server/internal/node/localext"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/node/workspace"
-	"github.com/nwverse/persona/server/internal/node/workspace/deliveryrepo"
 	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/repositorywire"
@@ -84,7 +83,7 @@ func loadDeliveryVerifierRegistry(path string) (*deliveryVerifierRegistry, error
 		return nil, err
 	}
 	var config deliveryVerifierConfig
-	if err := externalAdapterDecode(data, &config); err != nil || config.Version != 1 {
+	if err := localext.DecodeExternalAdapterJSON(data, &config); err != nil || config.Version != 1 {
 		return nil, errors.New("delivery verifier configuration must be version 1")
 	}
 	if len(config.Verifiers) == 0 {
@@ -92,7 +91,7 @@ func loadDeliveryVerifierRegistry(path string) (*deliveryVerifierRegistry, error
 	}
 	reg := &deliveryVerifierRegistry{dir: filepath.Dir(canonical)}
 	for i, entry := range config.Verifiers {
-		repository := deliveryrepo.Normalize(entry.Repository)
+		repository := repositorywire.Normalize(entry.Repository)
 		if repository == "" {
 			return nil, fmt.Errorf("verifier %d has an invalid repository", i+1)
 		}
@@ -121,9 +120,9 @@ func (r *deliveryVerifierRegistry) match(repository, repositoryURL string) *deli
 	if r == nil {
 		return nil
 	}
-	requested := deliveryrepo.Requested(repository, repositoryURL)
+	requested := repositorywire.Requested(repository, repositoryURL)
 	for i := range r.verifiers {
-		configured := deliveryrepo.Split(r.verifiers[i].repository)
+		configured := repositorywire.Split(r.verifiers[i].repository)
 		if requested.Matches(configured) {
 			return &r.verifiers[i]
 		}
@@ -138,7 +137,7 @@ func init() {
 
 func (n *Node) deliveryGateStatus(ctx context.Context, p repositorywire.DeliveryEvidenceParams) (repositorywire.DeliveryGateStatusResult, error) {
 	sha := strings.ToLower(strings.TrimSpace(string(p.Commit)))
-	if !fullDeliverySHA(sha) {
+	if !sessionexec.FullSHA(sha) {
 		return repositorywire.DeliveryGateStatusResult{}, &rpc.Error{Code: "invalid_params", Message: "commit must be a full 40-character SHA-1"}
 	}
 	if err := acquireDeliveryVerifySlot(ctx); err != nil {
@@ -149,13 +148,13 @@ func (n *Node) deliveryGateStatus(ctx context.Context, p repositorywire.Delivery
 	if verifier == nil {
 		return repositorywire.DeliveryGateStatusResult{}, &rpc.Error{Code: repositorywire.DeliveryGateNotConfigured, Message: "no delivery gate verifier is configured for this repository"}
 	}
-	repo := deliveryrepo.Requested(p.Repository, p.RepositoryURL)
+	repo := repositorywire.Requested(p.Repository, p.RepositoryURL)
 	return verifier.run(ctx, n.deliveryVerifiers.dir, repo.Path(), sha)
 }
 
 func (v *deliveryVerifier) run(parent context.Context, dir, repository, sha string) (repositorywire.DeliveryGateStatusResult, error) {
 	var out repositorywire.DeliveryGateStatusResult
-	input, err := marshalDeliveryVerifierInput(repository, sha)
+	input, err := sessionexec.MarshalDeliveryVerifierInput(repository, sha)
 	if err != nil {
 		return out, err
 	}
@@ -198,29 +197,21 @@ func (v *deliveryVerifier) run(parent context.Context, dir, repository, sha stri
 		Output  string                           `json:"output"`
 		URL     string                           `json:"url"`
 	}
-	if externalAdapterDecode(stdout.data, &answer) != nil || !answer.State.Valid() {
+	if localext.DecodeExternalAdapterJSON(stdout.data, &answer) != nil || !answer.State.Valid() {
 		return out, errors.New("delivery gate verifier returned an invalid response")
 	}
 	out.State = answer.State
-	out.Summary = clipDeliveryText(answer.Summary, 300)
-	out.Output = clipDeliveryText(answer.Output, deliveryVerifierOutput)
-	out.URL = safeDeliveryURL(answer.URL)
+	out.Summary = sessionexec.ClipDeliveryText(answer.Summary, 300)
+	out.Output = sessionexec.ClipDeliveryText(answer.Output, deliveryVerifierOutput)
+	out.URL = sessionexec.SafeDeliveryURL(answer.URL)
 	out.Verifier = filepath.Base(program)
 	return out, nil
-}
-
-func marshalDeliveryVerifierInput(repository, sha string) ([]byte, error) {
-	return json.Marshal(struct {
-		Version    int    `json:"version"`
-		Repository string `json:"repository"`
-		Commit     string `json:"commit"`
-	}{Version: 1, Repository: repository, Commit: sha})
 }
 
 func (n *Node) deliveryCommitExists(ctx context.Context, p repositorywire.DeliveryEvidenceParams) (repositorywire.DeliveryCommitExistsResult, error) {
 	var out repositorywire.DeliveryCommitExistsResult
 	sha := strings.ToLower(strings.TrimSpace(string(p.Commit)))
-	if !deliverySHAPrefix(sha) {
+	if !sessionexec.SHAPrefix(sha) {
 		return out, &rpc.Error{Code: "invalid_params", Message: "commit must be 7 to 40 hexadecimal characters"}
 	}
 	if err := acquireDeliveryVerifySlot(ctx); err != nil {
@@ -236,13 +227,13 @@ func (n *Node) deliveryCommitExists(ctx context.Context, p repositorywire.Delive
 		if !strings.HasPrefix(canonical, "file:") {
 			out.Origin = canonical
 		}
-		requested := deliveryrepo.Requested(p.Repository, p.RepositoryURL)
+		requested := repositorywire.Requested(p.Repository, p.RepositoryURL)
 		if out.Origin != "" && requested.Path() != "" && !requested.MatchesOrigin(out.Origin) {
 			return out, &rpc.Error{Code: "repository_mismatch", Message: "the task checkout belongs to a different repository"}
 		}
 	}
 	if _, err := git(ctx, root, "cat-file", "-e", sha+"^{commit}"); err != nil {
-		if gitMissingObject(err) {
+		if sessionexec.GitMissingObject(err) {
 			return out, nil
 		}
 		return out, errors.New("the commit could not be read from the task checkout")
@@ -271,10 +262,10 @@ func (n *Node) deliveryCheckoutRoot(ctx context.Context, cwd string) (string, er
 	}
 	dir, err := n.realPath(filepath.Clean(cwd))
 	if err != nil {
-		return "", deliveryCheckoutRefusal(err)
+		return "", sessionexec.DeliveryCheckoutRefusal(err, localpath.ErrOffLimits, errICloud)
 	}
 	if err := n.offLimitsResolved(dir); err != nil {
-		return "", deliveryCheckoutRefusal(err)
+		return "", sessionexec.DeliveryCheckoutRefusal(err, localpath.ErrOffLimits, errICloud)
 	}
 	rootText, err := git(ctx, dir, "rev-parse", "--show-toplevel")
 	if err != nil {
@@ -282,74 +273,10 @@ func (n *Node) deliveryCheckoutRoot(ctx context.Context, cwd string) (string, er
 	}
 	root, err := n.realPath(strings.TrimSpace(rootText))
 	if err != nil {
-		return "", deliveryCheckoutRefusal(err)
+		return "", sessionexec.DeliveryCheckoutRefusal(err, localpath.ErrOffLimits, errICloud)
 	}
 	if err := n.offLimitsResolved(root); err != nil {
-		return "", deliveryCheckoutRefusal(err)
+		return "", sessionexec.DeliveryCheckoutRefusal(err, localpath.ErrOffLimits, errICloud)
 	}
 	return root, nil
-}
-
-// deliveryCheckoutRefusal is the refusal for a checkout folder, or its repository root, that the path guard keeps off
-// limits (a secret, iCloud Drive) or that could not be resolved (not there, a loop of links, no permission).
-func deliveryCheckoutRefusal(err error) error {
-	switch {
-	case errors.Is(err, errOffLimits), errors.Is(err, errICloud):
-		return &rpc.Error{Code: repositorywire.DeliveryCheckoutOffLimits, Message: "the task checkout is off limits on this computer"}
-	case errors.Is(err, os.ErrNotExist):
-		return &rpc.Error{Code: proto.CodeNoFolder, Message: "the task checkout folder is not there"}
-	}
-	return &rpc.Error{Code: proto.CodeNoFolder, Message: "the task checkout folder cannot be resolved"}
-}
-
-func safeDeliveryURL(raw string) string {
-	raw = strings.TrimSpace(raw)
-	if raw == "" || len(raw) > 2048 || strings.ContainsAny(raw, "[]\"'\\\r\n\t") {
-		return ""
-	}
-	u, err := url.Parse(raw)
-	if err != nil || u.Host == "" || u.User != nil || u.Scheme != "https" && u.Scheme != "http" {
-		return ""
-	}
-	return u.String()
-}
-
-func gitMissingObject(err error) bool {
-	text := strings.ToLower(err.Error())
-	return strings.Contains(text, "not a valid object name") || strings.Contains(text, "could not get object info") ||
-		strings.Contains(text, "bad object") || strings.Contains(text, "missing object")
-}
-
-func fullDeliverySHA(s string) bool {
-	if len(s) != 40 {
-		return false
-	}
-	for _, r := range s {
-		if !unicode.Is(unicode.Hex_Digit, r) {
-			return false
-		}
-	}
-	return true
-}
-
-func deliverySHAPrefix(s string) bool {
-	if len(s) < 7 || len(s) > 40 {
-		return false
-	}
-	for _, r := range s {
-		if !unicode.Is(unicode.Hex_Digit, r) {
-			return false
-		}
-	}
-	return true
-}
-
-func clipDeliveryText(s string, limit int) string {
-	s = strings.ToValidUTF8(s, "")
-	s = strings.TrimSpace(s)
-	runes := []rune(s)
-	if len(runes) > limit {
-		return string(runes[:limit]) + "…"
-	}
-	return s
 }

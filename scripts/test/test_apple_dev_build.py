@@ -24,9 +24,9 @@ SWITCH = 'PERSONA_LEAN_DEV_BUILD'
 # What the iPhone app depends on in every build, in project.yml's order, and what only the whole build adds. A package
 # that gives the app more than one product is listed once per product, as package/product.
 ALWAYS = ['LiveCommunicationKit.framework', 'PersonaWire', 'PersonaWire/PersonaExtensionWire', 'PersonaClientInfo',
-          'PersonaAppCore', 'PersonaWidgets', 'PersonaNotify', 'MarkdownUI', 'BeautifulUI', 'PersonaSSH', 'PersonaKit',
-          'PersonaCore', 'PersonaTerminalVT', 'MarqueeGlow', 'SentrySDK/Sentry', 'PersonaScreenKit', 'PersonaInputKit',
-          'PersonaModuleAPI', 'PersonaNavigationSchedules', 'PersonaIntegrations', 'PersonaAgentSwitch',
+          'PersonaAppCore', 'PersonaSettings', 'PersonaWidgets', 'PersonaNotify', 'MarkdownUI', 'BeautifulUI', 'PersonaSSH',
+          'PersonaKit', 'PersonaCore', 'PersonaTerminalVT', 'MarqueeGlow', 'SentrySDK/Sentry', 'PersonaScreenKit',
+          'PersonaInputKit', 'PersonaModuleAPI', 'PersonaNavigationSchedules', 'PersonaIntegrations', 'PersonaAgentSwitch',
           'TasksKernel/TasksKernel', 'TasksKernel/PersonalTodos', 'TasksKernel/TaskWorkspace']
 WHOLE_ONLY = ['PersonaWatch', 'PersonaShare']
 # Scripts that run `xcodegen generate` on a spec other than apple/project.yml, which the switch does not touch.
@@ -105,6 +105,7 @@ class LeanDevBuildTests(unittest.TestCase):
             'PersonaClientInfo': {'Persona', 'PersonaVision', 'PersonaWatch', 'PersonaShare', 'PersonaVisionShare',
                                   'PersonaWidgets', 'PersonaWatchWidgets', 'PersonaVisionWidgets', 'PersonaTests'},
             'PersonaAppCore': {'Persona', 'PersonaVision', 'PersonaTests'},
+            'PersonaSettings': {'Persona', 'PersonaVision'},
         }
         for switches in ({}, {SWITCH: 'YES'}, {'PERSONA_CORE_ONLY': 'YES'}, {SWITCH: 'YES', 'PERSONA_CORE_ONLY': 'YES'}):
             with self.subTest(switches=switches):
@@ -114,6 +115,9 @@ class LeanDevBuildTests(unittest.TestCase):
                     linked = {name for name, target in project['targets'].items()
                               if {'package': package} in target.get('dependencies', [])}
                     self.assertEqual(linked, expected, package)
+                # The chart views use the wire types directly, even though Settings also depends on them.
+                for name in consumers['PersonaSettings']:
+                    self.assertEqual(dependencies(project, name).count('PersonaWire/PersonaExtensionWire'), 1, name)
                 if 'PERSONA_CORE_ONLY' in switches:
                     for name in ('Persona', 'PersonaVision'):
                         paths = [s['path'] for s in project['targets'][name]['sources']]
@@ -411,6 +415,13 @@ class LeanBuildNoteTests(unittest.TestCase):
 
     def test_app_core_is_built_in_lean_mode_and_needs_no_watch_or_share_note(self):
         self.write('apple/Packages/PersonaAppCore/Sources/PersonaAppCore/HintWindow.swift', 'new\n')
+        self.assertEqual(self.note(), '')
+
+    def test_a_settings_package_change_needs_no_watch_or_share_build(self):
+        self.write('apple/Packages/PersonaSettings/Sources/PersonaSettings/ExtensionFieldValues.swift', 'new\n')
+        self.assertEqual(self.note(), '')
+        self.write('apple/Packages/PersonaSettings/Sources/PersonaSettings/ExtensionChartGeometry.swift', 'new\n')
+        self.commit('settings geometry')
         self.assertEqual(self.note(), '')
 
     def test_a_client_info_package_change_names_the_whole_build(self):

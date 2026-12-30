@@ -16,6 +16,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/buswire"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
+	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/writeboundary"
 	"github.com/nwverse/persona/server/internal/writeboundary/ossandbox"
@@ -190,7 +191,7 @@ func TestMainWriteBoundaryAntigravityRuntime(t *testing.T) {
 			return k != "" && k == activeKey()
 		}
 		send := func(ctx context.Context, id, text string) error {
-			_, err := n.assistantSendRuntime(context.WithValue(ctx, runtimeMainConversationKey{}, true), conn, id, cwd, agyAgent, text, nil, proto.ModeBypass, true, false, false, "", true, nil, 0)
+			_, err := n.sendRuntimeInput(context.WithValue(ctx, runtimeMainConversationKey{}, true), bound(n, id), conn, id, cwd, agyAgent, text, nil, proto.ModeBypass, true, false, false, "", true, nil, 0)
 			return err
 		}
 		notifyWorker := func(pid int, sandboxed bool, key string) {
@@ -269,7 +270,7 @@ func TestMainWriteBoundaryAntigravityRuntime(t *testing.T) {
 		setWriteBoundary(n, proto.AssistantWriteEnforce, true, extraA)
 		notifyWorker(4201, false, "")
 		sendReply = map[string]any{"ok": true}
-		errSteer := send(withRuntimeInterject(t.Context(), true), thread, "steer")
+		errSteer := send(sessionassistant.WithInterject(t.Context(), true), thread, "steer")
 		sendReply = map[string]any{"queued": true}
 		if errQ := send(t.Context(), thread, "queued"); dConfirm.Action() != writeboundary.Confirm || errSteer != nil || errQ != nil || confined() || askBash().Reason != assistantWriteBoundaryReason {
 			t.Fatalf("confirm/steer/queued sandboxed send failed: %+v / %v / %v", dConfirm, errSteer, errQ)

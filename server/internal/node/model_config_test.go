@@ -11,6 +11,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/modelhttp"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
+	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -32,7 +33,7 @@ func TestCodexExactModelIsSentOnStartResumeAndTurn(t *testing.T) {
 			if err := n.openAssistantCodex(context.Background(), c, id, cwd, resume); err != nil {
 				t.Fatal(err)
 			}
-			if err := n.deliverCodex(context.Background(), c, "", "hello", nil); err != nil {
+			if err := askCodex(context.Background(), n, c, "", "hello", nil); err != nil {
 				t.Fatal(err)
 			}
 			for _, m := range []string{method, "turn/start"} {
@@ -68,11 +69,11 @@ func TestModelChangeWhileBusyGoesToTheRunningProcess(t *testing.T) {
 			p := testProcAt(agentexec.ProcessStart{ID: testThread, Agent: "claude", Launcher: "claude", Cwd: t.TempDir(), Stdin: in, Born: time.Now(), Mode: "default", Fingerprint: n.executionFingerprint("claude", old)}, agentexec.ProcessRun{Tasks: []string{"background work"}}, old)
 			n.processes.Register(testThread, "", p)
 			n.state.put(testThread, sessionState{Launcher: "claude", Cwd: p.StartedWith().Cwd, StartedAt: time.Now().UTC(), Model: "old", ModelFingerprint: "before", Tasks: nowOf(p).Tasks})
-			ctx := withSupervisionDelivery(t.Context(), &proto.MessageSource{Kind: proto.SourceSupervision})
-			if _, err := n.assistantSend(ctx, testThread, p.StartedWith().Cwd, "claude", "review", nil, mode, "", modelExecution{Model: "new", Fingerprint: "after"}); err == nil || strings.Contains(in.String(), "review") {
+			ctx := sessionassistant.WithSource(t.Context(), &proto.MessageSource{Kind: proto.SourceSupervision})
+			if _, err := n.admitAssistant(ctx, assistantMessage{id: testThread, cwd: p.StartedWith().Cwd, launcher: "claude", text: "review", mode: mode}, modelExecution{Model: "new", Fingerprint: "after"}); err == nil || strings.Contains(in.String(), "review") {
 				t.Fatal("supervision used the busy process's previous model")
 			}
-			if _, err := n.assistantSend(context.Background(), testThread, p.StartedWith().Cwd, "claude", "hello", nil, mode, "", modelExecution{Model: "new", Fingerprint: "after"}); err != nil {
+			if _, err := n.admitAssistant(context.Background(), assistantMessage{id: testThread, cwd: p.StartedWith().Cwd, launcher: "claude", text: "hello", mode: mode}, modelExecution{Model: "new", Fingerprint: "after"}); err != nil {
 				t.Fatalf("a busy conversation refused the message: %v", err)
 			}
 			if !p.Alive() || n.processes.Session(testThread) != p {

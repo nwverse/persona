@@ -2,14 +2,16 @@ package persona.core.domain.sort
 
 import java.time.Instant
 import persona.core.contracts.AgentState
+import persona.core.contracts.Interaction
 import persona.core.contracts.Session
 import persona.core.contracts.SessionKey
 import persona.core.contracts.api.AgentBot
 import persona.core.contracts.api.AgentBotStatus
+import persona.core.contracts.api.BotQuestion
 import persona.core.contracts.api.SessionListCounts
 
-// The Agents list's Bots section (docs/android/android.md "Bots"): which of the user's bots it lists, and what their rows
-// say. A bot's state, words and counts are the hub's (`AgentBot`); nothing here works them out again.
+// The Agents list's Bots section (docs/android/android.md "Bots"): which of the user's bots it lists, in which order, and
+// what their rows say. A bot's state, words and counts are the hub's (`AgentBot`); nothing here works them out again.
 
 /** What a bot's row says under its name: words of its own, or its state in the list's words. */
 sealed interface AgentBotLine {
@@ -17,16 +19,73 @@ sealed interface AgentBotLine {
     data class State(val status: AgentBotStatus) : AgentBotLine
 }
 
-/** What it asks while it needs you, else what it is doing, else its newest words, else what it is for; null for nothing. */
+/**
+ * What it asks while it needs you, else what it is doing, else its newest words, else what it is for; null for nothing.
+ * With its questions listed under it ([AgentBot.waiting]) the row says only that it needs you: each question is said once,
+ * on the line that opens the chat it was asked in.
+ */
 val AgentBot.line: AgentBotLine?
     get() = when (status) {
-        AgentBotStatus.NeedsYou -> ask?.let(AgentBotLine::Words) ?: AgentBotLine.State(status)
+        AgentBotStatus.NeedsYou -> ask?.takeIf { waiting.isEmpty() }?.let(AgentBotLine::Words) ?: AgentBotLine.State(status)
         AgentBotStatus.Working, AgentBotStatus.Paused, AgentBotStatus.Unavailable -> AgentBotLine.State(status)
         AgentBotStatus.Idle -> (preview ?: purpose)?.let(AgentBotLine::Words)
     }
 
-/** It waits for you: what the Needs you filter keeps, and what the section's heading counts. */
-val AgentBot.waitsForYou: Boolean get() = status == AgentBotStatus.NeedsYou || needsYou > 0
+/**
+ * It waits for you: what the Needs you filter keeps, what the section's heading counts and what stands first. The hub says
+ * so ([AgentBot.status]); one that names no bot id counts an item of a bot out of reach as well, as it always has.
+ */
+val AgentBot.waitsForYou: Boolean get() = status == AgentBotStatus.NeedsYou || (botId == null && needsYou > 0)
+
+/** The questions drawn under the bot's row: only while it waits, so a line never outlives the state above it. */
+val AgentBot.questions: List<BotQuestion> get() = if (waitsForYou) waiting else emptyList()
+
+/** The chat [question] was asked in; null while it cannot be opened from here. Never the bot's main chat in its place. */
+fun AgentBot.chatOf(question: BotQuestion): SessionKey? = question.sessionId?.let { SessionKey(machineId, it) }
+
+/** The bot whose chat [session] is: the same id on the same computer, never the name. */
+fun List<AgentBot>.owning(session: Session): AgentBot? =
+    session.bot?.id?.takeIf(String::isNotEmpty)?.let { id -> firstOrNull { it.botId == id && it.machineId == session.machineId } }
+
+/**
+ * How many rows the tab's badge counts for the [waiting] bots beyond the list's own [rows]: the Needs you filter adds them,
+ * so its number is the badge's. A question waits in the row of its chat, or of the chat that one is folded into (its [cards]
+ * say so, else its session), on the bot's own computer, and a row counts once. What the badge leaves out ([needsYouBadgeRows])
+ * is left out here too, though its bot still waits. A bot whose waiting chats the hub does not name counts by its main chat,
+ * unless a chat of its has a row.
+ */
+fun waitingBotsBeside(waiting: List<AgentBot>, rows: Set<SessionKey>, sessions: Map<SessionKey, Session>,
+    cards: List<Interaction> = emptyList(), mutes: AgentPreferences = AgentPreferences()): Int {
+    fun shown(key: SessionKey) = sessions[key]?.let { it.archived || it.hiddenByDirectory } != true
+    val homes = cards.filterNot { it.isDisplayMirror }.associate { it.sessionKey to it.homeKey }
+    val beside = HashSet<SessionKey>()
+    var withoutChat = 0
+    for (bot in waiting) {
+        val asking = bot.waiting.mapNotNull(bot::chatOf)
+        val main = bot.chat
+        when {
+            asking.isNotEmpty() -> asking.filter(::shown).mapTo(beside) { homes[it] ?: sessions[it]?.foldedUnderKey ?: it }
+            rows.any { key -> key == main || bot.botId != null && key.machineId == bot.machineId && sessions[key]?.bot?.id == bot.botId } -> Unit
+            main == null -> withoutChat++
+            else -> beside += main
+        }
+    }
+    return withoutChat + needsYouBadgeRows((beside - rows).filter(::shown).map { NeedsYouRow(it, emptyList(), null) }, sessions, mutes).size
+}
+
+/** Bots another one shares its name with: only their rows say which computer they are on. */
+fun likeNamedBots(bots: List<AgentBot>): Set<AgentBot> =
+    bots.groupBy { it.name.trim().lowercase() }.values.filter { it.size > 1 }.flatten().toSet()
+
+/**
+ * Waiting first, then pinned, then the newest activity; the row's id and its computer settle the rest, so the same bots
+ * stand in the same order after every start, across paired hubs and on a hub that lists them in none.
+ */
+val agentBotOrder: Comparator<AgentBot> = compareByDescending(AgentBot::waitsForYou)
+    .thenByDescending(AgentBot::pinned)
+    .thenByDescending(AgentBot::activeAtMs)
+    .thenBy(AgentBot::id)
+    .thenBy(AgentBot::machineId)
 
 /** Its last activity; null when the hub does not say. */
 val AgentBot.activeAt: Instant? get() = activeAtMs.takeIf { it > 0 }?.let(Instant::ofEpochMilli)
@@ -45,7 +104,7 @@ val AgentBot.asSession: Session
         }.wire, updatedAt = activeAt?.toString())
 
 /**
- * The bots the section lists under the list's [settings], in the hub's order: every one, under Needs you the ones that wait
+ * The bots the section lists under the list's [settings], in [agentBotOrder]: every one, under Needs you the ones that wait
  * for you, under any other quick filter none (it leaves the section out). The computer filter applies. A search looks for
  * its words in a bot's name and reads its conditions as for a session; [machineName] is what the list calls a computer.
  */
@@ -57,7 +116,7 @@ fun agentBotRows(bots: List<AgentBot>, settings: AgentListSettings, machineName:
             (settings.machineFilter.isEmpty() || settings.machineFilter == bot.machineId) &&
             query.terms.all { bot.name.contains(it, ignoreCase = true) } &&
             (query.conditions.isEmpty() || query.admits(bot.asSession, pinned = false, machineName(bot.machineId) ?: bot.machineName, settings.now, words = false))
-    }
+    }.sortedWith(agentBotOrder)
 }
 
 /**

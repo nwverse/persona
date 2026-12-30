@@ -62,10 +62,11 @@ Paths are relative to `server/internal/modules/lark`. The prefixes `all/` and `e
 | B-L03 | Incremental sync | extensions/lark/syncstore/syncstore.go, extensions/lark/syncstore/accounts.go, extensions/lark/syncstore/copy.go | The extension's cursors, index, outbox, accounts and run states in the host's structured records. A run is stored whole or not at all, whatever its size. |
 | B-L03 | Incremental sync | larksync/reader.go, larksync/service_run.go | Give a run the hub's tables, token and error kinds. One run per account and bot binding across manual, scheduled and IM work. Preserve refresh lock, health and schedule. |
 | B-L03 | Incremental sync | extensions/lark/syncread/syncreadtest/syncreadtest.go | The made-up platform the tests of both sides read from. |
+| B-L04 | Content and search | extensions/lark/syncread/sites.go | Use SiteConfig from extension settings or the built-in environment to restrict reads to each binding's document hosts. |
 | B-L04 | Content and search | extensions/lark/syncread/drive.go, extensions/lark/syncread/content.go, extensions/lark/syncread/search_docs.go, extensions/lark/syncread/search_messages.go, extensions/lark/syncread/members.go | Drive, Wiki, document, minutes and message search windows, linked content and member names follow the binding's current scope. |
 | B-L04 | Content and search | extmgr/lark_docs.go | Preserve the read-only document route, selected CLI profile, links and response projection. |
 | B-L05 | Sync bindings | larksync/service.go, larksync/service_store.go, larksync/service_auth.go, larksync/service_connector.go, larksync/service_register.go, larksync/service_routes.go, extmgr/larksync_host.go | One service per manager owns settings, registration, sealed pending grants, routes, index and archive publication. Drain before reusing checkpoints. Start nothing while the extension has the sync. |
-| B-L06 | Bot transport | feishubot/api.go, feishubot/conn.go, feishubot/configure.go, feishubot/register.go, feishubot/user_access.go, feishubot/document_comment.go | One current connection per chat bot. Preserve app identity, grant source, event checks, multipart assembly and callback acknowledgements. |
+| B-L06 | Bot transport | feishubot/api.go, feishubot/conn.go, feishubot/configure.go, feishubot/register.go, feishubot/user_access.go, feishubot/document_comment.go, feishubot/group_messages.go | One current connection per chat bot. Preserve app identity, grant source, event checks, multipart assembly and callback acknowledgements. |
 | B-L06 | Bot transport | extmgr/lark_events.go | Publish committed sync metadata once through the subscribed and permitted event path. This file does not consume bot frames. |
 | B-L06 | Bot transport | extensions/lark/bot/connection.go, extensions/lark/bot/events.go, extensions/lark/bot/service.go | Candidate extension long connection, event and identity verification, and host receive handoff. It has no program entry until the bot owner handoff. |
 | B-L06 | Bot transport | extensions/lark/bot/send.go, extensions/lark/bot/receipts.go, extensions/lark/bot/media.go, extensions/lark/bot/buttons.go, extensions/lark/bot/messages.go | Candidate extension send/edit, per-segment send receipts, media upload, button rendering and local toasts; still unregistered until the owner handoff. |
@@ -115,9 +116,9 @@ Many of these files also serve other channels. The step covers only their Lark p
 | B-L01 | Inbox visibility | extmgr/inbox_lark_default.go, extmgr/inbox_replay.go | Read the default account from the running gateway extension and replay named messages through the active connector. |
 | B-L02 | Addressed delivery | extmgr/outbound_group_bot.go, extmgr/sent_authored.go, extmgr/sent_ledger.go | Check mentions, the group bot's membership and the sent-as-user ledger before and after an approved send. |
 | B-L03 | Incremental sync | extmgr/source_sync_alerts.go | Report a sync that stopped, from the sync connector's own health. |
-| B-L07 | Interaction receipts | extmgr/bots_document_comment.go, extmgr/bots_read.go, extmgr/todo_confirmations.go | Claim each document comment, group read and confirmation once. |
+| B-L07 | Interaction receipts | extmgr/bots_document_comment.go, extmgr/bots_read.go, extmgr/botguard/bots_wake.go, extmgr/botguard/bots_wake_history.go, extmgr/botguard/bots_wake_lookup.go, extmgr/todo_confirmations.go | Resolve a mention to one source and claim each document comment, group read and confirmation once. |
 | B-L08 | Meeting sessions | extmgr/bots_meeting_join.go | Admit only the signed-in owner's device before the meeting service acts. |
-| B-L10 | Thread bindings | extmgr/bots_group_access.go, extmgr/bots_guest.go, extmgr/bots_handoff.go, extmgr/bots_topics.go | Decide who may talk to the bot in a group, and keep guest, handoff and topic records with their chat. |
+| B-L10 | Thread bindings | extmgr/bots_group_access.go, extmgr/bots_guest.go, extmgr/botguard/guest.go, extmgr/botguard/bots_topic_policy.go, extmgr/bots_handoff.go, extmgr/bots_topics.go | Decide who may talk to the bot in a group, and keep guest, handoff and topic records with their chat. |
 | B-L11 | Workbench projections | extmgr/bots_nudge.go | Keep the nudge preference and its bounds. |
 | B-L12a | Chat dispatch | extmgr/bots_recall.go | Accept a recall only for the same bot, owner and chat. |
 | B-L12c | Push delivery | extmgr/bots_answer_files.go, extmgr/bots_view_links.go | Send a long answer as a file once and add short-lived view links to the owner's private cards. |
@@ -214,6 +215,7 @@ both `persona_without_lark` and `persona_core_only` builds.
 | --- | --- | --- | --- |
 | B-L13 | all/lark.go | init, append, lark.NewModule | Register the Lark module once. Resolve the request's existing layer with larkhost.LayerFrom. |
 | B-L13 | all/lark.go | botport.Provide, cliport.Provide | Publish one provider of each kind under the module ID. |
+| B-L07 | all/lark.go | botport.Provider.WakeConnectorID | Bind the private mention handoff to the installed connector and its own channel. |
 | B-L06 | all/lark.go | botport.Provider.New, botport.Provider.NewWithTokens | Select the secret or provider token client for the app. Both accept the host HTTP client. |
 | B-L06 | all/lark.go | botport.Provider.NewConn, botport.Provider.NewRegistrar | Bind the current handler to one connection and use one regional registrar. |
 | B-L05 | all/lark.go | botport.Provider.Sync, botport.Provider.NewSyncService | Expose the nested provider to the manager's one sync service. |
@@ -283,7 +285,7 @@ the node's confirmation path for suspected outbound writes.
 | A-L02 | extensions/lark/larkgate/rules.go | Classifier.ActorLabel, Classifier.CLISummary, Classifier.DefaultTitle | Describe the proposed action on the approval card. |
 | A-L03 | larkcli/runner.go | New, NewRunner, Runner.Profile, Runner.Run, Runner.RunJSON, Runner.RunAs, Runner.CheckVersion | Use the configured executable, profile, identity and output bounds. |
 | A-L04 | larkcli/runner.go | Runner.BotOpenID, Runner.ConfigShow, Runner.InitProfile, Runner.RemoveProfile, Runner.AuthLogout, Runner.StartLogin, Runner.StartLoginWithScopes, Runner.Profiles, LoginProcess.Info, LoginProcess.ExtraScopes, LoginProcess.Poll, LoginProcess.Cancel | Bind login to the selected app and cancel the old process on replacement. |
-| A-L04 | larkcli/scopes.go | AllowedIncrementalScopes, IsAllowedIncrementalScope, NormalizeIncrementalScopes, ResolveLoginScopes, ParseLoginScopesInput | Gate incremental device-login scopes against a closed allowlist and merge with ReadAsMeScopes. |
+| A-L04 | larkcli/scopes.go | AllowedIncrementalScopes, IsAllowedIncrementalScope, HasSendAsUserScopes, RequiredScopesForIncremental, NormalizeIncrementalScopes, ResolveLoginScopes, ParseLoginScopesInput | Gate incremental device-login scopes against a closed allowlist, bundle required companion scopes, and merge with ReadAsMeScopes. |
 | B-L01 | larkcli/runner.go | Runner.ThreadRoot, Runner.ListChats, Runner.ListChatsAtMe, ChatListFromMessages, Runner.ListMessages, Runner.GetChat, Runner.GetChatAs, Runner.GetChatInviteMetaAsUser, Runner.ChatBotOpenIDsAs, ValidOpenID, Runner.ListChatMembersAs, Runner.MessageChatIDAs, Runner.MessageAs, Runner.ListDirectChats, Runner.ListMessagesSince, Runner.SearchMessages | Read the selected chat, topic and message history. |
 | B-L02 | larkcli/runner.go | Runner.OwnedDocuments, Runner.DocumentOwner, Runner.InspectDocument, Runner.ListComments, Runner.ListReplies, Runner.ListDocumentComments, Runner.ListWikiSpaces, Runner.ListWikiNodes | Read watched documents and comment pages. |
 | B-L01 | larkcli/runner.go | Runner.Search, Runner.SearchLimit | Bound the search to the current profile. |
@@ -371,7 +373,7 @@ the node's confirmation path for suspected outbound writes.
 | A-L07 | extensions/lark/syncalgo/linked_queue.go | NewLinkRules, LinkRules.CanonicalEntries, LinkRules.Entries, LinkRules.CompactEntries, LinkRules.Signals, LinkRules.CompactSignals | Preserve discovery order and legacy signal defaults. |
 | A-L07 | extensions/lark/syncalgo/linked_queue.go | LinkRules.Upsert, LinkRules.ResolveWiki, CollectAndTrimPendingLinks, ReadyLinks | Match aliases, cap the queue and order due links. |
 | A-L07 | extensions/lark/syncalgo/markdown.go | DocxBlock.UnmarshalJSON, mdWriter.String, RenderDocx, MarkdownTable, RecordsTable, Bound | Decode rich blocks and render bounded Markdown. |
-| A-L07 | extensions/lark/syncalgo/urls.go | TokenFromURL, DocLinkFromURL, TrimLinkURL, MessageFingerprint | Recognize cloud links and match messages across readers. |
+| A-L07 | extensions/lark/syncalgo/urls.go | TokenFromURL, DocLinkFromURL, SiteLink, TrimLinkURL, MessageFingerprint | Recognize cloud links and match messages across readers. |
 | A-L07 | extensions/lark/syncalgo/names_progress.go | ParseNamesProgress, Tried, Mark, ScanFor, KeepScan, EncodeNamesProgress | Resume member pages and expire old lookup misses. |
 | A-L07 | extensions/lark/syncalgo/scopes.go | ScopesFor, MissingScopesFromError | Name the scopes of a tier, and which of them a refusal means. The hub keeps the table it asks by. |
 | B-L03 | extensions/lark/syncread/syncread.go | NewSyncer, Syncer.Run | Read one binding from its existing cursors. |
@@ -388,11 +390,12 @@ the node's confirmation path for suspected outbound writes.
 | B-L03 | extensions/lark/syncstore/copy.go | Size.Cursor, Size.Index, Size.Row, Size.Seq, Size.Fits | Measure a sync before it is copied. |
 | B-L03 | extensions/lark/syncstore/copy.go | Digest.Cursor, Digest.Index, Digest.Row, Digest.Seq, Digest.Holds, Digest.String | Tell whether two stores hold the same. |
 | B-L03 | extensions/lark/syncstore/copy.go | Store.Fill, filler.Cursor, filler.Index, filler.Row, filler.Seq, Store.Read, Store.SetAccounts | Take in a whole sync, give it back, and set the accounts to read. |
-| B-L03 | extensions/lark/syncjob/syncjob.go | New, Sync.Use, Sync.Loop, Sync.Tick, Sync.Handler | Run the due accounts, push documents and answer the knowledge base. |
+| B-L03 | extensions/lark/syncjob/syncjob.go | New, Sync.Use, Sync.ConfigureSites, Sync.Loop, Sync.Tick, Sync.Handler | Run the due accounts, push documents and answer the knowledge base. |
 | B-L03 | extensions/lark/syncstore/syncstoretest/syncstoretest.go | New, Records.StorageRequest, Records.RecordsGet, Records.RecordsScan, Records.RecordsCommit, Records.Put | Used by tests only. |
 | B-L03 | larksync/service_store.go | runStore.Cursors, runStore.Index, runStore.OutboxAfter, runStore.Commit | Give a run its binding's part of the hub's tables. |
 | B-L03 | extensions/lark/syncstore/syncstore.go | New, Store.For, account.Cursors, account.Index, account.OutboxAfter, account.Commit, Store.OutboxAfter, Store.Page, Store.Forget, Store.Prune | One store per process, and each account's part of it. A run over the commit limits goes through a journal. |
 | A-L07 | larksync/reader.go | TokenFromURL, MessageFingerprint | Pass the shared link and fingerprint rules on to the knowledge base. |
+| B-L04 | extensions/lark/syncread/sites.go | BindingSites, Sites.Allows | Check exact hosts and denied suffixes before queuing links and when verifying canonical targets. |
 | B-L04 | extensions/lark/syncread/syncread.go | Syncer.ResolveUserNames, Syncer.ResolveNamesWithFallback, Syncer.Media | Resolve names and attachments within the same grant. |
 | B-L05 | larksync/service.go | NewService, Service.PrimaryTier | Share the primary bot and expose its access tier. |
 | B-L05 | larksync/service_connector.go | Service.Connector, syncConnector.ID, syncConnector.Name, syncConnector.Manifest, syncConnector.Changes, syncConnector.ArchiveMedia | Publish one archive connector for committed rows. |
@@ -421,6 +424,7 @@ the node's confirmation path for suspected outbound writes.
 | B-L06 | feishubot/api.go | Client.ChatKind, Client.InChat | Check the destination type and the bot's membership with the active app. |
 | B-L06 | feishubot/api.go | Client.Pin, Client.Unpin, Client.Pins, Client.Recall, Client.UpdateCard, Client.Message, Client.MessageCardContent, Client.UserName, Client.Resource | Maintain pins, read resources and update or recall the identified message. |
 | B-L08 | feishubot/api.go | Client.BotJoin, Client.BotLeave, Client.BotEvents, Client.MeetingGet, Client.RealtimeEndpoint, Client.RealtimeEndpointAsUser | Use the reserved meeting session and its chosen audio identity. |
+| B-L06 | feishubot/group_messages.go | Client.GroupMessagesAsUser | Find the original open message id in a bounded group window using the owner grant. |
 | B-L06 | feishubot/document_comment.go | Client.ReadDocumentComment, Client.ReplyDocumentComment | Read and reply to the targeted document comment through the bot client. |
 | B-L06 | feishubot/conn.go | NewConn, Conn.State, Conn.Run | Run one connection and acknowledge each assembled callback. |
 | B-L06 | extensions/lark/bot/connection.go | connection.Run | Run the candidate extension connection with heartbeats, fragmentation, reconnect and confirm-before-ack. |
@@ -428,7 +432,7 @@ the node's confirmation path for suspected outbound writes.
 | B-L06 | extensions/lark/bot/send.go | Service.ChannelHandler, platformError.Error | Answer channel.send and channel.edit with per-segment receipts, media upload and card/text updates. |
 | B-L06 | feishubot/register.go | NewRegistrar, Registrar.WithHost, Registrar.Begin, Registrar.BeginWith, Registrar.Poll | Register one app or add scopes to that app, then poll its ticket. |
 | B-L06 | feishubot/configure.go | Client.AutoConfigure, Client.ConfigureMeeting | Configure callbacks and meeting scopes for that app. |
-| B-L06 | feishubot/user_access.go | Client.WithConsole, Client.ConfigureUserAccess, Client.GrantedUserScopes | Configure and read user scopes on the correct cloud. |
+| B-L06 | feishubot/user_access.go | Client.WithConsole, Client.ConfigureUserAccess, Client.GrantedUserScopes, Client.BotChats | Configure and read user scopes on the correct cloud. List a bounded set of groups with the bot's tenant token. |
 | A-L06 | feishubot/frame.go | UnmarshalFrame | Keep the client entry point and alias the frame and header types. |
 | A-L06 | extensions/lark/botcodec/internal/wire/types.go | PayloadType.Valid | Identify known payload types without discarding future values. |
 | A-L06 | extensions/lark/botcodec/frame.go | Frame.Header, Frame.HeaderInt, Frame.Marshal, UnmarshalFrame | Preserve the frame bytes and header order, including unknown payload types. |
@@ -538,6 +542,6 @@ sync handover; the candidate stays unregistered in production.
 
 | Step | File | Entries | Responsibility and handoff |
 | --- | --- | --- | --- |
-| B-L05 | extmgr/larksync_host.go | larkSyncHost.SyncSuccessor, Manager.successorRule, wireSuccessor.VerifyToken, wireSuccessor.Stop, wireSuccessor.Start, wireSuccessor.Records, Manager.savedSyncOwner, syncRuntime.Record, syncRuntime.Proc, syncRuntime.Apply, syncRuntime.StopRuntime, syncRuntime.Backend, syncRuntime.VerifyToken, Manager.stopSyncSuccessor | Answer the sync service's successor port through the normal runtime, storage run and connector paths; the rule only reads the saved owner and verified source. |
-| B-L13 | all/lark.go | botport.Provider.SyncSuccessor, larksyncwire.SyncSuccessorDecl.Capability, larksyncwire.SyncSuccessorDecl.ExtensionID, larksyncwire.SyncSuccessorDecl.ConnectorID, larksyncwire.SuccessorExtensionID, larksyncwire.SuccessorConnectorID, larkext.Program | Declare the successor extension and connector once, from the Lark module composition. |
+| B-L05 | extmgr/larksync_host.go | larkSyncHost.SyncSuccessor, larkSyncHost.SwitchLock, Manager.successorRule, syncRuntime.Record, syncRuntime.Proc, syncRuntime.Apply, syncRuntime.StopRuntime, syncRuntime.Backend, syncRuntime.VerifyToken | Answer the sync service's successor port through the normal runtime, storage run and connector paths; the rule only reads the saved owner and verified source. SwitchLock queues the whole handover against package replacement, upgrade and uninstall. |
+| B-L13 | all/lark.go | botport.Provider.SyncSuccessor, botport.Provider.BotSuccessor, capabilitywire.SuccessorDecl.Capability@channel, capabilitywire.SuccessorDecl.Capability@connectors, capabilitywire.SuccessorDecl.Point@channel, capabilitywire.SuccessorDecl.Point@connectors, capabilitywire.SuccessorDecl.ExtensionID@channel, capabilitywire.SuccessorDecl.ExtensionID@connectors, capabilitywire.SuccessorDecl.ContributionID@channel, capabilitywire.SuccessorDecl.ContributionID@connectors, capabilitywire.SuccessorID, capabilitywire.ContributionID, larkext.Program | Declare the sync and bot successor extensions, capabilities and reserved contributions once, from the Lark module composition. |
 | B-L03 | larksync/service_switch.go | syncRecords.RecordsCommit | Adapt the host wire records to the extension store's commit batch during the handover copy. |

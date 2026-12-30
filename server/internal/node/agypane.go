@@ -6,11 +6,11 @@ import (
 	"context"
 	"encoding/json"
 	"os"
-	"slices"
 	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/localpath"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy/agyplan"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy/panebind"
@@ -58,28 +58,11 @@ func (n *Node) agyReported(a host.Agent) string {
 	return n.panes.View().AgyReported(panebind.PaneRow(a)).Agreed()
 }
 
-func agySubagentSteps(steps []agyStep) []agysubagent.Step {
-	out := make([]agysubagent.Step, len(steps))
-	for i, s := range steps {
-		var calls []*agysubagent.ToolCall
-		if len(s.ToolCalls()) > 0 {
-			calls = make([]*agysubagent.ToolCall, len(s.ToolCalls()))
-			for k, tc := range s.ToolCalls() {
-				if tc != nil {
-					calls[k] = agysubagent.NewToolCall(tc.Name(), tc.Args())
-				}
-			}
-		}
-		out[i] = agysubagent.NewStep(s.Seq(), s.Index(), s.Type(), s.Status(), s.CreatedAt(), s.UpdatedAt(), s.Content(), s.Error(), s.Key(), slices.Contains(s.TruncatedFields(), "content"), calls)
-	}
-	return out
-}
-
 func extractAgyParentSubagents(root *os.Root, raw []byte, parent string) (bool, map[string]bool) {
 	if !bytes.Contains(raw, []byte("invoke_subagent")) && !bytes.Contains(raw, []byte("send_message")) && !bytes.Contains(raw, []byte("manage_subagents")) {
 		return false, nil
 	}
-	res := agysubagent.Extract(parent, agySubagentSteps(parseAgyStepsMeta(raw, parent)), agysubagent.ExternalReader(root), time.Time{})
+	res := agysubagent.Extract(parent, agysubagent.StepsFromTranscript(parseAgyStepsMeta(raw, parent)), agysubagent.ExternalReader(root), time.Time{})
 	return res.HasInvoke(), res.Children()
 }
 
@@ -93,9 +76,7 @@ func (n *Node) agyParentSubagents(dir, parent string) agyParentSubagentInfo {
 	}
 }
 
-// paneFSMDeps binds the node-owned state, locks and helpers the extracted
-// agy pane state machine needs. Closures read live Node fields, preserving the
-// exact lock boundaries of the historical bodies.
+// paneFSMDeps binds node state, locks and helpers; closures preserve historical lock boundaries.
 func (n *Node) paneFSMDeps() agy.PaneFSMDeps {
 	return agy.PaneFSMDeps{
 		Conversation: n.agyConversation,
@@ -155,7 +136,7 @@ func (n *Node) paneFSMDeps() agy.PaneFSMDeps {
 		OKResult: okResult,
 
 		MediaImage: func(media agyMedia, brain *os.Root) (*proto.Image, error) {
-			return agytranscript.MediaImage(media, brain, openNoBlock, openKnowledgeFile)
+			return agytranscript.MediaImage(media, brain, localpath.OpenNoBlock, localpath.OpenNoBlockInRoot)
 		},
 		ReadVisualization: secgate.ReadAgyBrain,
 		ReadFile:          agyReadFile,
@@ -254,8 +235,7 @@ func sameAgyFile(a, b os.FileInfo) bool {
 	return os.SameFile(a, b) && a.Size() == b.Size() && a.ModTime() == b.ModTime()
 }
 
-// agyPageParams is the node-side name for the extracted history pager parameters;
-// the wire tags live on the agy package record.
+// agyPageParams names the extracted pager parameters; wire tags stay on the agy record.
 type agyPageParams = agy.PanePageParams
 
 func agyLightItems(items []proto.Item) []proto.Item {
@@ -270,13 +250,15 @@ func agyAfter(items []proto.Item, seq int) int {
 	return panebind.After(items, seq)
 }
 
-// agyWrapPanePage assembles the node-owned untyped span payload for a typed
-// pane page result. User-input index replies pass through verbatim.
+// agyWrapPanePage assembles the node-owned span payload; user-index replies pass through.
 func agyWrapPanePage(page agy.PanePage) any {
 	if page.Result != nil {
 		return page.Result
 	}
 	m := map[string]any{"items": page.Items}
+	if page.TurnOrigin != nil {
+		m["turn_origin"] = page.TurnOrigin
+	}
 	if page.More != nil {
 		m["more"] = *page.More
 	}
@@ -338,7 +320,7 @@ func (n *Node) agySubagentCall(ctx context.Context, method, id string, raw json.
 	} else {
 		if method == "session.unwatch" {
 			n.mu.Lock()
-			w := n.watches[id]
+			w := n.watchBook.ActiveValue(id)
 			isAgyWatch := w != nil && w.agy != nil
 			n.mu.Unlock()
 			if isAgyWatch {
@@ -512,16 +494,15 @@ func (n *Node) agyPaneSessionInfo(id, pane string) map[string]any {
 
 func (n *Node) watchAgy(parent context.Context, id, pane, fixedConv string, since int, clientHistory string) {
 	n.mu.Lock()
-	if cur := n.watches[id]; cur != nil {
+	if cur := n.watchBook.ActiveValue(id); cur != nil {
 		n.mu.Unlock()
 		return
 	}
 	ctx, cancel := context.WithCancel(parent)
 	w := &watch{cancel: cancel, ctx: ctx, parent: parent, id: id, agy: &agyWatch{pane: pane, fixedConv: fixedConv, clientHistory: clientHistory, since: since}}
 	w.poll = func() { n.pollAgyPane(w) }
-	n.watches[id] = w
-	if !n.pumping {
-		n.pumping = true
+	n.watchBook.SetActive(id, w)
+	if n.watchBook.StartPump() {
 		go n.watchPump()
 	}
 	n.mu.Unlock()
@@ -592,7 +573,12 @@ func (c agyCLI) runtimeMode(s *proto.Session) {
 	s.PermissionMode = runtimeextras.AgyShownMode(s.PermissionMode, saved)
 }
 
-func (c agyCLI) runtimeRow(s *proto.Session, _ []proto.Session, remote, assistant bool, now time.Time, pass *listRound) {
+// fillWindow reads this Antigravity conversation's own usage metadata; it never falls back to a managed launcher.
+func (c agyCLI) fillWindow(s *proto.Session, pass *agyRound) {
+	c.n.resolveAgyContextWindowIn(s, pass)
+}
+
+func (c agyCLI) runtimeRow(s *proto.Session, rows []proto.Session, remote, assistant bool, now time.Time, pass *listRound) {
 	n, facts := c.n, pass.agyFacts()
 	h := n.runtimes.ownerOf(s.SessionID)
 	localAgy := localAgyCompactionRuntime(h)
@@ -617,8 +603,14 @@ func (c agyCLI) runtimeRow(s *proto.Session, _ []proto.Session, remote, assistan
 				if u.Turn().Activity() != "" && !n.live.agyOff.Load() {
 					n.applyAgyActivity(s, u.Turn())
 				}
-				if len(s.Subagents) == 0 && len(u.subagents) > 0 {
-					s.Subagents = agysubagent.Apply(s.SessionID, n.agyRuntimeSubagentStopped(s, conversation), u.subagents, now)
+				if len(s.Subagents) == 0 && len(u.subagents.Subagents()) > 0 {
+					s.Subagents = agysubagent.ApplyRuntime(s.SessionID, s.SourceInstanceID, n.agyRuntimeSubagentStopped(s, conversation), u.subagents, rows, func(subID string) (agysubagent.ChildMeta, bool) {
+						child, ok := n.agyTranscriptMetaForList(subID, facts)
+						if !ok {
+							return agysubagent.ChildMeta{}, false
+						}
+						return agysubagent.ChildMetaFromUsage(child.agyTranscriptUsage), true
+					}, now)
 				}
 			}
 		}
@@ -727,8 +719,8 @@ func (r *agyPaneRow) merge() {
 			u.SetTurn(turn)
 		}
 		n.applyAgyTurnEvidence(s, r.conversation, turn)
-		if len(u.subagents) > 0 {
-			s.Subagents = agysubagent.Apply(s.SessionID, agyStopped(s.Status), u.subagents, now)
+		if subs := u.subagents.Subagents(); len(subs) > 0 {
+			s.Subagents = agysubagent.Apply(s.SessionID, agyStopped(s.Status), subs, now)
 		}
 		s.Plan = agyplan.Fresher(s.Plan, u.Plan())
 	} else if s.LastText == "" && preview.Text() != "" && n.agyConversation(r.id, r.a.PaneID) == r.conversation {

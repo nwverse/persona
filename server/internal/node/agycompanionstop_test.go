@@ -104,7 +104,7 @@ func TestAgyCompanionStopRuntimeOwnedStaysHard(t *testing.T) {
 	n, _, home := herdrNode(t)
 	n.runtimes = newRuntimeRegistry()
 	rt := n.runtimes.add(nil)
-	rt.ready, rt.hello.Runtime = true, agyAgent
+	readyAs(rt, agyAgent, "")
 	n.runtimes.setSessions(rt, []proto.Session{
 		{SessionID: agyCompanionStopID, Agent: agyAgent, Cwd: home, Status: proto.StatusWorking},
 	})
@@ -128,7 +128,7 @@ func TestAgyCompanionStopStoppedRuntimeRowAllowsNotFound(t *testing.T) {
 			n, _, home := herdrNode(t)
 			n.runtimes = newRuntimeRegistry()
 			rt := n.runtimes.add(nil)
-			rt.ready, rt.hello.Runtime = true, agyAgent
+			readyAs(rt, agyAgent, "")
 			n.runtimes.setSessions(rt, []proto.Session{
 				{SessionID: agyCompanionStopID, Agent: agyAgent, Cwd: home, Status: status},
 			})
@@ -254,6 +254,7 @@ func TestAgyStopAbsentVerdict(t *testing.T) {
 	}
 
 	n := &Node{}
+
 	if err := n.agyStopAbsentVerdict(agyCompanionStopID, agyTestRow); err != nil {
 		t.Fatalf("no remaining pane must be idempotent, got %v", err)
 	}
@@ -284,6 +285,7 @@ func TestAgyCompanionStopAttributesSubagentPaneToParent(t *testing.T) {
 		`{"step_index":0,"type":"USER_INPUT","source":"USER_EXPLICIT","content":"parent prompt"}`+"\n")
 
 	n := &Node{}
+
 	a := host.Agent{
 		Agent:        agyAgent,
 		PaneID:       agyTestPane,

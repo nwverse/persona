@@ -13,8 +13,10 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexresume"
-	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexwrapper"
+	mprobe "github.com/nwverse/persona/server/internal/node/machineops/probe"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -73,15 +75,15 @@ func (n *Node) codexResumableIn(ctx context.Context, id string, pass *listRound)
 		src.path = codexresume.RelocatedPath(err, src.path, rolloutPathIn(src.home, src.thread, pass.rolloutFacts()))
 	}
 	o := readCodexOriginIn(src.path, pass.codexFacts())
-	if codexresume.OriginBlocks(o.exec, o.sub, o.guardian, o.parent) {
+	if codexresume.OriginBlocks(o.Exec(), o.Sub(), o.Guardian(), o.Parent()) {
 		return false
 	}
 	// A shared app-server stamp corroborated by the sidebar remains App-owned. Only an explicit desktop origin becomes
 	// eligible for terminal recovery after the App and every writer have stopped.
-	if codexresume.SharedAppOwned(o.sharedAppStamp(), pass.codexFacts().appState(src.home).listed(src.thread)) {
+	if codexresume.SharedAppOwned(o.SharedStamp(), pass.codexFacts().appState(src.home).listed(src.thread)) {
 		return false
 	}
-	desktop := o.desktop
+	desktop := o.Desktop()
 	if desktop {
 		// Refuse resuming a Codex App thread whenever the App bus or native queue is live or the App itself is running
 		// and could load it.
@@ -170,19 +172,17 @@ func codexWrapperProbeFn(path, home string) (string, string, map[string]string, 
 	if err != nil {
 		return "", "", nil, nil, false, false, false
 	}
-	return sp.Agent, sp.program, sp.Env, sp.Args, sp.envUnknown, codexOnRemote(sp.Args) || codexScriptHasRemote(path, home), true
+	return sp.Agent, sp.Program, sp.Env, sp.Args, sp.EnvUnknown, codexOnRemote(sp.Args) || codexScriptHasRemote(path, home), true
 }
 
 func (n *Node) codexCanonicalBin() string {
 	if runtime.GOOS == "windows" {
 		return ""
 	}
-	if p := n.cachedScriptLauncher("codex"); filepath.IsAbs(p) {
+	if p := mprobe.DefaultDiscovery.ScriptPath("codex"); filepath.IsAbs(p) {
 		return p
 	}
-	launcherCache.Lock()
-	loaded, hasAlias, bin := !launcherCache.at.IsZero(), launcherCache.codexAliases["codex"], launcherCache.codexBin
-	launcherCache.Unlock()
+	loaded, hasAlias, bin := mprobe.DefaultDiscovery.CodexCanonicalInfo()
 	if loaded {
 		if filepath.IsAbs(bin) {
 			return bin
@@ -199,31 +199,29 @@ func (n *Node) codexCanonicalBin() string {
 }
 
 func (n *Node) codexLookupPATH() string {
-	launcherCache.Lock()
-	loaded, shellPath := !launcherCache.at.IsZero(), launcherCache.shellPath
-	launcherCache.Unlock()
-	return nodekit.CodexWrapperLookupPath(loaded, shellPath, os.Getenv("PATH"))
+	loaded, shellPath := mprobe.DefaultDiscovery.CodexLookupInfo()
+	return codexwrapper.CodexWrapperLookupPath(loaded, shellPath, os.Getenv("PATH"))
 }
 
 func (n *Node) codexCanonicalResumeTarget() (unsafe bool, nativeBin string) {
 	p := n.codexCanonicalBin()
-	if p == "" || codexCLIExecutable(p) {
+	if p == "" || codexdiscovery.IsCLIExecutable(p) {
 		return false, ""
 	}
-	return nodekit.AuditCanonicalCodexResumeTarget(p, n.codexLookupPATH(), n.home, bundledCodexCLI(), codexCLIExecutable, codexWrapperProbeFn)
+	return codexwrapper.AuditCanonicalCodexResumeTarget(p, n.codexLookupPATH(), n.home, bundledCodexCLI(), codexdiscovery.IsCLIExecutable, codexWrapperProbeFn)
 }
 
 // codexResumeSafeArgv rewrites bare "codex" in argv to a verified native Codex binary when
 // canonical PATH codex is an unsafe wrapper, preserving leading assignments and trailing args.
 func (n *Node) codexResumeSafeArgv(argv []string) ([]string, error) {
-	return nodekit.CodexResumeSafeArgv(argv, n.codexCanonicalResumeTarget, scriptShown(n.codexCanonicalBin(), n.home))
+	return codexwrapper.CodexResumeSafeArgv(argv, n.codexCanonicalResumeTarget, scriptShown(n.codexCanonicalBin(), n.home))
 }
 
 // codexResumeLauncher is the launcher a thread started outside Persona is resumed with: the caller's when it runs
 // Codex in this machine's own Codex home, else plain codex (or a verified native Codex target when canonical codex
 // on PATH is a wrapper that overrides CODEX_HOME, sets --remote, or cannot be fully audited; "" refuses resume when none is available).
 func (n *Node) codexResumeLauncher(ctx context.Context, launcher string) string {
-	if filepath.IsAbs(launcher) && codexCLIExecutable(launcher) {
+	if filepath.IsAbs(launcher) && codexdiscovery.IsCLIExecutable(launcher) {
 		return launcher
 	}
 	var argv []string
@@ -238,19 +236,19 @@ func (n *Node) codexResumeLauncher(ctx context.Context, launcher string) string 
 		return "codex"
 	}
 	if found {
-		if nodekit.CodexArgvUsesUnsafeLookup(argv) {
+		if codexwrapper.CodexArgvUsesUnsafeLookup(argv) {
 			return fallback()
 		}
-		path := nodekit.CodexArgvCommandPath(argv)
+		path := codexwrapper.CodexArgvCommandPath(argv)
 		if path == "" && len(argv) == 1 {
-			if sp := n.cachedScriptLauncher(launcher); sp != "" && (argv[0] == sp || launcher == "codex") {
+			if sp := mprobe.DefaultDiscovery.ScriptPath(launcher); sp != "" && (argv[0] == sp || launcher == "codex") {
 				path = sp
 			}
 		}
-		if path != "" && path != n.bin && !codexCLIExecutable(path) {
+		if path != "" && path != n.bin && !codexdiscovery.IsCLIExecutable(path) {
 			p, err := scriptProbeIn(path, n.home, nil)
-			if err != nil || p.Agent != "codex" || p.envUnknown || p.Env["CODEX_HOME"] != "" || codexOnRemote(p.Args) || codexScriptHasRemote(path, n.home) ||
-				!nodekit.CodexWrapperChainSafeForDefaultHome(path, p.program, n.codexLookupPATH(), n.home, codexCLIExecutable, codexWrapperProbeFn) {
+			if err != nil || p.Agent != "codex" || p.EnvUnknown || p.Env["CODEX_HOME"] != "" || codexOnRemote(p.Args) || codexScriptHasRemote(path, n.home) ||
+				!codexwrapper.CodexWrapperChainSafeForDefaultHome(path, p.Program, n.codexLookupPATH(), n.home, codexdiscovery.IsCLIExecutable, codexWrapperProbeFn) {
 				return fallback()
 			}
 		}
@@ -259,7 +257,7 @@ func (n *Node) codexResumeLauncher(ctx context.Context, launcher string) string 
 	if picked == "codex" {
 		return fallback()
 	}
-	if found && nodekit.CodexArgvInvokesBareCodex(argv) {
+	if found && codexwrapper.CodexArgvInvokesBareCodex(argv) {
 		if unsafe, nativeBin := n.codexCanonicalResumeTarget(); unsafe && nativeBin == "" {
 			return ""
 		}
@@ -317,7 +315,7 @@ func (n *Node) resumeCodexThread(ctx context.Context, id, launcher, text string,
 		}
 		st.Launcher = n.codexResumeLauncher(ctx, launcher)
 		if st.Launcher == "" {
-			return nodekit.CodexWrapperError(codexResumeRefused, nodekit.CodexWrapperResume, scriptShown(n.codexCanonicalBin(), n.home), "")
+			return codexwrapper.CodexWrapperError(codexResumeRefused, codexwrapper.CodexWrapperResume, scriptShown(n.codexCanonicalBin(), n.home), "")
 		}
 		st.Cwd = metaOf(src.home, path).cwd
 	}

@@ -595,7 +595,7 @@ its system prompt before each turn. Neither needs a memory pointer in the compac
 internal continuation keeps the current session's setting. An explicit empty directory clears it. Guest, meeting and Inbox
 sessions never receive shared memory. Remote runtimes keep the first-message index and memory tools.
 
-A **local** runtime can opt into `caps.assistant_environment`. Node then supplies `env` as an object mapping environment variable names to values on `session.start`, `session.send`, `session.modes`, and an assistant `session.fork`. This is the existing generic Assistant environment: the generated `assistant-bin` / `assistant-bins` command directory first on `PATH`, `PERSONA_ASSISTANT_BIN`, `PERSONA_SPACE`, non-proxied gate variables, and—for Auth-backed or relayed (`socket_env`) command gates—a session-scoped local gate proxy address in `base_env` reused idempotently per `(session, command)` across turns, mode changes, forks, interrupt-only assistant closes, and same-instance reconnects until an explicit runtime close, instance replacement, or disconnect past the reconnect grace window. It never contains Auth-held credentials, raw `socket_env` paths, a direct upstream replacing their proxy address, or raw secret references; the node's gate proxy injects credentials and enforces gate and space rules. Missing credentials stay absent rather than substituting the raw configuration. For eligible static proxy-authenticated Lark send/reply commands routed through `assistant_command_gate` or the node's MCP command-gate tool (`assistantGateTool`), node also declares `editable_text`, applies edited Allow answers by rewriting the JSON body inside `gateProxy` (bound once to the unmodified original request), preserves detached `pending: true` dismissals so the runtime cancels or finishes the turn cleanly without executing or retrying, and returns explicit owner deny notes (without `reason: "gate_rule"` on `assistant_command_gate`, and in the tool error result on `assistantGateTool`).
+A **local** runtime can opt into `caps.assistant_environment`. Node then supplies `env` as an object mapping environment variable names to values on `session.start`, `session.send`, `session.modes`, and an assistant `session.fork`. This is the existing generic Assistant environment: the generated `assistant-bin` / `assistant-bins` command directory first on `PATH`, `PERSONA_ASSISTANT_BIN`, `PERSONA_SPACE`, non-proxied gate variables, and—for Auth-backed or relayed (`socket_env`) command gates—a session-scoped local gate proxy address in `base_env` reused idempotently per `(session, command)` across turns, mode changes, forks, interrupt-only assistant closes, and same-instance reconnects until an explicit runtime close, instance replacement, or disconnect past the reconnect grace window. It never contains Auth-held credentials, raw `socket_env` paths, a direct upstream replacing their proxy address, or raw secret references; the node's gate proxy injects credentials and enforces gate and space rules. Missing credentials stay absent rather than substituting the raw configuration. For eligible static proxy-authenticated Lark send/reply commands routed through `assistant_command_gate` or the node's MCP command-gate tool (`assistantGateTool`), node also declares `editable_text`, applies edited Allow answers by rewriting the JSON body inside the gate proxy (bound once to the unmodified original request), preserves detached `pending: true` dismissals so the runtime cancels or finishes the turn cleanly without executing or retrying, and returns explicit owner deny notes (without `reason: "gate_rule"` on `assistant_command_gate`, and in the tool error result on `assistantGateTool`).
 
 A local Antigravity runtime that advertises `caps.assistant_write_boundary` accepts `assistant_write_boundary` and an optional
 `assistant_sandbox` argv prefix for its main conversations. While enabled, it forwards native file writes and shell calls before
@@ -955,6 +955,30 @@ directory with `--desktop-dir` (or `ANTIGRAVITY_APP_DATA_DIR`), the Persona runt
 `--socket`, or the runtime identity and default model with `--runtime`, `--launcher`, `--display-name`,
 `--instance`, and `--model` (pass `--parent-stdin` when supervised over stdin). The desktop RPC
 is private and version dependent.
+
+**Permission mode** (`integrations/antigravity/src/desktop-permissions.ts`). Desktop keeps a permission preset on each
+conversation (the `permissionPreset` annotation), which counts before its project's and the global one. A row lists
+`capabilities.permission_modes` `["default","bypassPermissions"]`, and its `permission_mode` is `bypassPermissions` when the
+preset in effect is Turbo, wherever it comes from, and `default` for every other. It is left out where Desktop does not say
+what the conversation's project has. Lists wait only for the first read of the settings; later reads run beside them and
+push a new list when they change a row.
+
+`session.modes` writes only the conversation's annotation (`LanguageServerService/UpdateConversationAnnotations` with
+`mergeAnnotations`), never the project or global settings, then reads it back: Desktop accepts a field it does not know
+without an error, so a preset that does not read back is refused (`desktop_modes_not_applied`). Changes of one conversation
+run one after another, so the last one asked for stays. `bypassPermissions` writes Turbo. `default` goes back to what the
+conversation had before Persona switched it, and to Request Review where that is unknown or would be Turbo again. Where it
+had no preset of its own, `AGENT_PERMISSION_PRESET_UNSPECIFIED` takes the annotation off again (checked on 2.43.1). The
+companion keeps the earlier preset in memory from before the write, so a lost connection does not lose it; it is unknown
+after a companion restart or a profile change, or when Turbo was chosen in Desktop. The other Persona modes have no
+counterpart.
+
+A row says `modes: false`, and a change is refused with its reason, where Desktop does not have both the `permission-v2` and
+`enable-conversation-scoped-permissions` flags on (`desktop_modes_outdated`) or an organization locks or caps the preset
+below Turbo (`desktop_modes_managed`), and for sub-agents, which the row and the change tell by the same rule. A change is
+also refused for a conversation archived in Desktop and when Desktop moves to another profile meanwhile. Persona's guards
+are the same as for any runtime: an Agent's `agent_modes` needs the owner's approval, and a read-only dispatch or a visitor
+is refused before Desktop is asked.
 
 The desktop runtime implements `listHistory` and advertises `caps.history`: it enumerates every
 `brain/<uuid>` directory on disk as the uncapped catalog (the live list asks the hub for at most 200
@@ -1547,12 +1571,24 @@ same model is not replaced again while the catalog stays the same. A successful 
 signed out replaces the ACP process the same way: at once when nothing uses it, otherwise before the next start, send,
 model change or check that finds it idle.
 
-Assistant ACP workers now stay warm for 25 minutes, with at most four eligible idle workers per companion.
-The reaper checks at least every five seconds and retires the oldest eligible idle workers first. Active turns,
-permission requests, leases, forks and native/background work remain protected; this bounds idle retention, not
-active concurrency. Operators can override `PERSONA_AGY_ASSISTANT_IDLE_MS` (0 disables age eviction, maximum 24 hours)
-and `PERSONA_AGY_ASSISTANT_MAX_IDLE` (0 retains no eligible idle workers, maximum 64). The runtime API equivalents
-are `assistantAcpIdleMs` and `assistantAcpMaxIdle`; invalid values use the defaults.
+Assistant ACP workers stay warm for 25 minutes, scaling their default idle cap from available system memory and usable
+CPU cores: the smaller of 1 worker per 1.5 GiB available (1 per 3 GiB total RAM on macOS, where `os.totalmem()` is
+used instead of free-page counts) and 2 per usable core, clamped to 1–24, fallback 4 when memory cannot be read.
+Under live low-memory pressure on Linux and Windows (below 25% of startup available memory capped at 3 GiB, or below
+1 GiB available), the auto-sized cap tightens immediately and sheds idle workers down to 0 below 1 GiB so low-memory
+hosts and containers do not OOM. When auto-sized, capacity eviction applies hysteresis: a short grace window (default
+`min(60s, idleMs / 4)`, up to 10 minutes via `PERSONA_AGY_ASSISTANT_CAPACITY_GRACE_MS` / `assistantAcpCapacityGraceMs`)
+and a bounded burst hard cap (`softCap + max(2, floor(softCap / 4))`, up to 64) avoid churning sessions that just
+finished a turn while keeping memory strictly bounded; live memory pressure collapses the burst and grace window to 0.
+The reaper checks at least every five seconds (or faster when a shorter grace window is configured), retires stale and
+idle-expired workers before evaluating capacity, and prefers retaining watched foreground sessions over ordinary
+sessions and isolated Inbox/Guest sessions (oldest `lastUsed` first within each tier). Active turns, permission
+requests, leases, forks and native/background work remain protected; this bounds idle retention, not active
+concurrency. Operators can override `PERSONA_AGY_ASSISTANT_IDLE_MS` (0 disables age eviction, maximum 24 hours),
+`PERSONA_AGY_ASSISTANT_MAX_IDLE` (0 retains no eligible idle workers, maximum 64; explicit overrides default to 0 grace
+so capacity eviction is immediate unless `PERSONA_AGY_ASSISTANT_CAPACITY_GRACE_MS` is also set), and
+`PERSONA_AGY_ASSISTANT_CAPACITY_GRACE_MS` (0 disables hysteresis, maximum 10 minutes). The runtime API equivalents are
+`assistantAcpIdleMs`, `assistantAcpMaxIdle` and `assistantAcpCapacityGraceMs`; invalid values use the defaults.
 
 On Unix, a dedicated Assistant worker resuming a known conversation reserves an empty, private launch directory at
 a stable path. This keeps the process workspace entry in Antigravity's prompt stable across worker restarts. The ACP
@@ -1565,10 +1601,11 @@ new directory of its own) so Persona MCP receipts still work; the native log doe
 
 Before any cold ACP start, or native CLI model discovery, the companion waits for other recently started active turns
 and native RUNNING conversations in its data directory to settle (idle pending permission prompts never block cold
-starts), polling every 250 ms for at most 3 seconds by default (`PERSONA_AGY_COLD_START_GATE_MS` / `coldStartGateMs`
+starts), polling every 100 ms for at most 1 second by default (`PERSONA_AGY_COLD_START_GATE_MS` / `coldStartGateMs`
 overrides the window; 0 disables it, maximum 15 seconds). Turns already running longer than the courtesy window do not
 delay new starts, concurrent cold starts coalesce onto one deadline, and after a busy stretch hits the courtesy timeout,
-further cold starts skip the wait until activity goes idle again. Concurrent requests to one worker share its startup
+further cold starts skip the wait while activity stays continuous, backing off up to 15 minutes (`15x` base cooldown)
+until activity goes idle again. Concurrent requests to one worker share its startup
 with caller refcounting; stopping, `rpc.cancel`, or `timeout_ms` expiry aborts only once the last caller leaves without
 spawning, and any undelivered session created during a cancel race window is cancelled, closed without cold-spawning,
 persisted closed, and retired if its shared worker is otherwise idle. Existing turn receipt and working-state publication continue before execution; structured

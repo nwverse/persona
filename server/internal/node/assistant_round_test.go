@@ -246,7 +246,7 @@ const fullSnapshot = "实时快照（这条消息发出时的" // i18n-ignore: t
 // replaces it with a plain resume (assistant_round_switch_test.go).
 func TestAssistantSendSuperviseRoundResumesAtTheFirstTurn(t *testing.T) {
 	n, argv, input := roundTestNode(t, roundStarted("2.1.322", 2), false)
-	if _, err := n.assistantSend(context.Background(), roundConversation, "", "", "the owner's message", nil, "", ""); err != nil {
+	if _, err := n.admitAssistant(context.Background(), assistantMessage{id: roundConversation, text: "the owner's message"}); err != nil {
 		t.Fatal(err)
 	}
 	roundRead(t, input, 1) // before the round stops its process
@@ -291,13 +291,13 @@ func TestAssistantSendSuperviseRoundResumesAtTheFirstTurn(t *testing.T) {
 		t.Fatalf("the round got %q", msgs)
 	}
 	p := idleRound(n)
-	p.CompactedTo(assistantIdleCompact * 2)
+	p.CompactedTo(nodeassistant.IdleCompactDefault * 2)
 	compactable := p.IdleCompactable()
 	if !p.StartedWith().Round || compactable {
 		t.Fatalf("the round's process: round %v, compactable %v", p.StartedWith().Round, compactable)
 	}
 	// The owner writing to it: a plain resume of the latest round with every tool, not the round's process.
-	if _, err := n.assistantSend(context.Background(), roundConversation, "", "", "and this one?", nil, "", ""); err != nil {
+	if _, err := n.admitAssistant(context.Background(), assistantMessage{id: roundConversation, text: "and this one?"}); err != nil {
 		t.Fatal(err)
 	}
 	if all := roundStarts(t, argv); len(all) != 3 || argAfter(all[2], "--resume") != roundConversation || hasArg(all[2], "--resume-session-at") ||
@@ -317,7 +317,7 @@ func TestAssistantSendSuperviseRoundResumesAtTheFirstTurn(t *testing.T) {
 // stopping it would lose its work.
 func TestAssistantSendSuperviseRoundWhileBusyKeepsContext(t *testing.T) {
 	n, argv, input := roundTestNode(t, roundStarted("2.1.322", 1), false)
-	if _, err := n.assistantSend(context.Background(), roundConversation, "", "", "the owner's message", nil, "", ""); err != nil {
+	if _, err := n.admitAssistant(context.Background(), assistantMessage{id: roundConversation, text: "the owner's message"}); err != nil {
 		t.Fatal(err)
 	}
 	out := sendRound(t, n, "once-busy") // the first message's turn has not ended: busy
@@ -386,7 +386,7 @@ func TestAssistantSendSuperviseRoundStartFailureRetriesPlain(t *testing.T) {
 }
 
 // Only Claude Code takes a round: Codex and a guest conversation keep their context, with no anchor read. (Agent
-// runtimes never get here: assistantSend refuses supervision on one before it looks at a round.)
+// runtimes never get here: admitAssistant refuses supervision on one before it looks at a round.)
 func TestSuperviseRoundOnCodexOrGuestKeepsContext(t *testing.T) {
 	n := codexTestNode(t)
 	for _, c := range []struct {
@@ -440,7 +440,7 @@ func TestSuperviseRoundOldClaudeKeepsContext(t *testing.T) {
 			n, argv, _ := roundTestNode(t, roundStarted(c.version, 1), false)
 			var p *nodeassistant.Process
 			if c.running != "" {
-				if _, err := n.assistantSend(context.Background(), roundConversation, "", "", "hello", nil, "", ""); err != nil {
+				if _, err := n.admitAssistant(context.Background(), assistantMessage{id: roundConversation, text: "hello"}); err != nil {
 					t.Fatal(err)
 				}
 				p = idleRound(n)
@@ -469,11 +469,11 @@ func TestSuperviseRoundOldClaudeKeepsContext(t *testing.T) {
 // A round's process is not compacted when it is let go idle: that would cut the first turn off the chain the next
 // round resumes on.
 func TestRoundProcessIsNotIdleCompacted(t *testing.T) {
-	p := testProcAt(agentexec.ProcessStart{Agent: "claude"}, agentexec.ProcessRun{Context: assistantIdleCompact + 1}, modelExecution{})
+	p := testProcAt(agentexec.ProcessStart{Agent: "claude"}, agentexec.ProcessRun{Context: nodeassistant.IdleCompactDefault + 1}, modelExecution{})
 	if !p.IdleCompactable() {
 		t.Fatal("an ordinary long conversation is not compacted")
 	}
-	p = testProcAt(agentexec.ProcessStart{Agent: "claude", Round: true}, agentexec.ProcessRun{Context: assistantIdleCompact + 1}, modelExecution{})
+	p = testProcAt(agentexec.ProcessStart{Agent: "claude", Round: true}, agentexec.ProcessRun{Context: nodeassistant.IdleCompactDefault + 1}, modelExecution{})
 	if p.IdleCompactable() {
 		t.Fatal("a round's process is compacted")
 	}

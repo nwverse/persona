@@ -3,6 +3,8 @@
 package node
 
 import (
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
+
 	"context"
 	"errors"
 	"os"
@@ -27,8 +29,7 @@ func TestAssistantLauncherSwitchRefusesAnotherPrivateProfile(t *testing.T) {
 			n := f.n
 			n.home = os.Getenv("HOME")
 			n.dir = filepath.Join(n.home, ".persona")
-			n.cdirs = newClaudeDirs()
-			n.cdirs.scan = func() map[int]procEnv { return nil }
+			testSetScan(n, func() map[int]claude.ProcEnv { return nil })
 			t.Setenv("CLAUDE_CONFIG_DIR", "")
 			os.Unsetenv("CLAUDE_CONFIG_DIR")
 			f.fakeLaunch(t)
@@ -86,8 +87,8 @@ func TestAssistantLauncherProfileSwitchBoundaries(t *testing.T) {
 	ageTranscript(t, private, id)
 	writeProfileTranscript(t, filepath.Join(n.home, ".claude"), cwd, id)
 	n.mu.Lock()
-	delete(n.pathsAt, id)
-	delete(n.paths, id)
+	n.localTranscripts.Paths().ForgetFresh(id)
+	n.localTranscripts.Paths().Delete(id)
 	n.mu.Unlock()
 	if got, err := n.assistantProfileSelection(context.Background(), id, "claude", "", true); err != nil || got != "default" {
 		t.Fatalf("moved transcript: %q %v", got, err)
@@ -126,8 +127,7 @@ func TestAssistantLauncherSwitchAllowsSameProtocolManagedAPIKeyChannels(t *testi
 	n := f.n
 	n.home = os.Getenv("HOME")
 	n.dir = filepath.Join(n.home, ".persona")
-	n.cdirs = newClaudeDirs()
-	n.cdirs.scan = func() map[int]procEnv { return nil }
+	testSetScan(n, func() map[int]claude.ProcEnv { return nil })
 	t.Setenv("CLAUDE_CONFIG_DIR", "")
 	os.Unsetenv("CLAUDE_CONFIG_DIR")
 	f.fakeLaunch(t)

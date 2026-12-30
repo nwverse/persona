@@ -70,14 +70,14 @@ func TestPrivacyDecideSpaceTimeoutAndCustodyBoundary(t *testing.T) {
 	checks.CheckHandoffsAndRelays(t, ctx, withOutwardReader(ctx))
 	stale := callerSpaceSnapshot{machine: "qa-machine", session: "qa-health-1", known: true, row: proto.Session{Space: "qa-plain"}}
 	checks.CheckStaleSource(t, context.WithValue(ctx, callerSpaceSnapshotKey{}, stale))
-	checks.CheckPrivate(t, ctx, func(testing.TB) { startRecording(s) }, s.meetingHooks().JustMeSent, s.meetingHooks().JustMeStarted, s.meetingHooks().JustMeNow)
+	checks.CheckPrivate(t, ctx, func(testing.TB) { startRecording(s) }, s.meetingHooks().JustMeSent, s.meetingHooks().JustMeStarted, s.meetingHooks().JustMeNow, func(m, id string) bool { _, _, _, kept := s.TitlePolicy(m, id, ""); return kept })
 	checks.CheckInternalTaskWrites(t, ctx, withOutwardReader(ctx), func(id, origin, sup, sp, agM, agS string) {
 		putTodo(s, Todo{ID: id, Title: "Protected task", Origin: origin, Supervision: map[bool]*Supervision{true: {Supervisor: sup}}[sup != ""], Spaces: map[bool][]TodoSpace{true: {{MachineID: "qa-machine", Space: sp}}}[sp != ""], Agents: map[bool][]TodoAgent{true: {{MachineID: agM, SessionID: agS}}}[agS != ""]})
 	})
 	checks.CheckTaskRelays(t, ctx, func(machine, sid, space, origin string) bool {
 		link := TodoSpace{MachineID: machine, Space: space}
 		putTodo(s, Todo{ID: sid, Origin: origin, Spaces: []TodoSpace{link}, Agents: []TodoAgent{{MachineID: machine, SessionID: sid}}})
-		task, open := s.openTodoOfAgent(machine, sid)
+		task, open := s.todos.activeTodo([2]string{machine, sid})
 		return open && task.ID == sid && len(task.Spaces) == 1 && task.Spaces[0] == link
 	})
 	checks.CheckGrid(t, ctx, withOutwardReader(ctx), "every fact readable")

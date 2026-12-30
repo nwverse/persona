@@ -3,6 +3,8 @@
 package node
 
 import (
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
+
 	"cmp"
 	"context"
 	"log"
@@ -89,7 +91,7 @@ func TestLiveHerdrResumesThroughTheLauncher(t *testing.T) {
 	type agent struct {
 		name, pane, id, profile string
 		spec                    claudeLaunch
-		start                   liveClaude // its first claude, as started
+		start                   herdrLiveClaudeProc // its first claude, as started
 	}
 	var agents []*agent
 	if len(launchers) > 0 {
@@ -181,13 +183,12 @@ func TestLiveHerdrResumesThroughTheLauncher(t *testing.T) {
 		// claudeScanEvery.
 		n.home = home
 		offNow := func(id string) bool {
-			n.cdirs = newClaudeDirs()
 			return n.offLauncher(id)
 		}
 		for _, a := range agents {
 			r := liveClaudeRunning(a.id)
 			off := offNow(a.id)
-			seen, ok := n.sessionRun(a.id)
+			seen, ok := n.claudeDirsOwner().SessionRun(a.id)
 			t.Logf("LIVE after restart %d, %s (%s): pid %d\n  argv: %s\n  --settings %q --model %q CLAUDE_CONFIG_DIR=%q\n  scan: %+v (%v), off_launcher=%v",
 				round, a.name, a.id, r.pid, strings.Join(r.argv, " "), r.settings, r.model, r.configDir, seen, ok, off)
 			if dropped {
@@ -207,7 +208,7 @@ func TestLiveHerdrResumesThroughTheLauncher(t *testing.T) {
 			}
 			waitWithin(t, 60*time.Second, a.name+" seen by the scan", func() bool {
 				off = offNow(a.id)
-				_, ok := n.sessionRun(a.id)
+				_, ok := n.claudeDirsOwner().SessionRun(a.id)
 				return ok
 			})
 			t.Logf("LIVE   %s: seen by the scan, off_launcher=%v", a.name, off)
@@ -235,27 +236,29 @@ func TestLiveHerdrResumesThroughTheLauncher(t *testing.T) {
 	}
 }
 
-// liveClaude is a running claude as /proc shows it, with the flags a launcher sets.
-type liveClaude struct {
+// herdrLiveClaudeProc is a running claude as /proc shows it, with the flags a launcher sets.
+type herdrLiveClaudeProc struct {
 	pid             int
 	argv            []string
 	settings, model []string // each --settings / --model value, in order
 	configDir       string   // CLAUDE_CONFIG_DIR
 }
 
-func (r liveClaude) mcp(path string) bool { return mcpConfigsHold(claudeMCPConfigs(r.argv), path) }
+func (r herdrLiveClaudeProc) mcp(path string) bool {
+	return mcpConfigsHold(claude.MCPConfigs(r.argv), path)
+}
 
 // liveClaudeRunning is the one live claude whose command line names session id (zero when none or several do).
-func liveClaudeRunning(id string) liveClaude {
-	var out liveClaude
+func liveClaudeRunning(id string) herdrLiveClaudeProc {
+	var out herdrLiveClaudeProc
 	for pid, argv := range hostproc.ReadProcArgv("/proc", uint32(os.Getuid())) {
-		if !isClaudeCmd(argv) || !slices.Contains(argv, id) {
+		if !claude.IsClaudeCmd(argv) || !slices.Contains(argv, id) {
 			continue
 		}
 		if out.pid != 0 {
-			return liveClaude{}
+			return herdrLiveClaudeProc{}
 		}
-		out = liveClaude{pid: pid, argv: argv}
+		out = herdrLiveClaudeProc{pid: pid, argv: argv}
 	}
 	for i := 0; i+1 < len(out.argv); i++ {
 		switch out.argv[i] {
@@ -267,7 +270,7 @@ func liveClaudeRunning(id string) liveClaude {
 	}
 	if out.pid != 0 {
 		env, _ := os.ReadFile("/proc/" + strconv.Itoa(out.pid) + "/environ")
-		out.configDir = parseProcEnv(string(env)).ConfigDir
+		out.configDir = claude.ParseProcEnv(string(env)).ConfigDir
 	}
 	return out
 }

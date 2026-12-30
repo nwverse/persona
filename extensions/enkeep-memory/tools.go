@@ -107,7 +107,7 @@ var readTools = []tool{
 	{Name: "enkeep_rule_list", Description: "List managed rulebooks configured on the hub, or list active/archived/review-due " +
 		"rules and budget status for one rulebook directly from the hub assistant_entries ledger. Read-only.",
 		InputSchema: ruleListSchema()},
-	{Name: "enkeep_correction_list", Description: "List unresolved or decided user corrections with direct quotes, age, destination and operation ids; also query ordinary ledger rules by id for their current text, status, confirmer, revision and user-edit state. Read-only.",
+	{Name: "enkeep_correction_list", Description: "List unresolved or decided user corrections with direct quotes, age, destination and operation ids; pending items include an advisory destination suggestion when available and a reason when it is unavailable. Also query ordinary ledger rules by id for their current text, status, confirmer, revision and user-edit state. Read-only.",
 		InputSchema: correctionListSchema()},
 	{Name: "enkeep_rulebook_render", Description: "Deterministically group, sort, and render a managed rulebook's active " +
 		"rules (and optional archived history) into Markdown along with exact line/byte budget counts and SHA-256 digest. Read-only.",
@@ -530,8 +530,8 @@ func (a *app) describe(name string, raw json.RawMessage) (string, error) {
 		for _, d := range in.Decisions {
 			counts[d.Action]++
 		}
-		return fmt.Sprintf("enkeep 记忆：本批共 %d 项——定成必须遵守 %d、定成日常目录 %d、改写 %d、合并 %d、归到空间/项目/知识库 %d、写明理由丢弃 %d。只改你的记忆，可用操作编号撤回。",
-			len(in.Decisions), counts["harden"], counts["catalog"], counts["rewrite"], counts["merge"], counts["route"], counts["discard"]), nil
+		return fmt.Sprintf("enkeep 记忆：本批共 %d 项——定成必须遵守 %d、定成日常目录 %d、改写 %d、合并 %d、归到空间/项目/知识库 %d、限定使用角色 %d、写明理由丢弃 %d。只改你的记忆，可用操作编号撤回。",
+			len(in.Decisions), counts["harden"], counts["catalog"], counts["rewrite"], counts["merge"], counts["route"], counts["who"], counts["discard"]), nil
 	case "enkeep_mark_wrong":
 		ids, reason, err := markArgs(raw)
 		if err != nil {
@@ -766,6 +766,9 @@ func (a *app) callToolWithMeta(ctx context.Context, name string, raw json.RawMes
 		if a.backgroundPaused() {
 			b.WriteString("\nBackground schedule: paused (pause_background=true; online reads, UI, and explicit tools remain available).")
 		}
+		if pending := a.c.FastPendingUnits(); pending > 0 {
+			fmt.Fprintf(&b, "\nFast correction backlog: %d conversation unit(s) waiting for the next run.", pending)
+		}
 		nowFn := a.c.Now
 		if nowFn == nil {
 			nowFn = time.Now
@@ -820,6 +823,9 @@ func (a *app) callToolWithMeta(ctx context.Context, name string, raw json.RawMes
 		}
 		b.WriteString("\n" + a.modelText())
 		b.WriteString("\nMemory source (" + a.memoryReading() + ").")
+		if line := a.memoryNotify.statusLine(); line != "" {
+			b.WriteString("\n" + line)
+		}
 		if wa := a.wireApplicabilityStatusLine(); wa != "" {
 			b.WriteString("\n" + wa)
 		}

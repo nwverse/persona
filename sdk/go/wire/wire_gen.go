@@ -177,8 +177,10 @@ type Dependency struct {
 	Version string `json:"version,omitempty"`
 }
 
-// Exports: extension points it opens to other extensions: they contribute under contributes["<this id>.<point id>"]
-// and depend on it.
+// Exports: extension points it opens to other extensions: they contribute under contributes["<this id>.<point id>"].
+// Contributing is optional and does not require depends: when the owner is absent, disabled, unready, lacks the point
+// or rejects an item's schema, the contributor stays ready and the registration is simply not delivered. If the owner
+// is listed in depends, those same cases block the contributor with needs_setup as before.
 type Exports struct {
 	ExtensionPoints []ExportedPoint `json:"extension_points"`
 }
@@ -1814,13 +1816,15 @@ type ChannelCapabilities struct {
 	ImagesIn bool `json:"images_in,omitempty"`
 	// It can send pictures: the hub puts an answer's pictures in channel.send's images instead of leaving them as
 	// Markdown in the text.
-	ImagesOut bool   `json:"images_out,omitempty"`
-	FilesIn   bool   `json:"files_in,omitempty"`
-	VoiceIn   bool   `json:"voice_in,omitempty"`
-	Format    string `json:"format,omitempty"`
-	MaxText   int    `json:"max_text,omitempty"`
-	Asks      string `json:"asks,omitempty"`
-	Push      bool   `json:"push,omitempty"`
+	ImagesOut bool `json:"images_out,omitempty"`
+	FilesIn   bool `json:"files_in,omitempty"`
+	// It can send files: the hub puts an answer's local files in channel.send's files instead of leaving them as text.
+	FilesOut bool   `json:"files_out,omitempty"`
+	VoiceIn  bool   `json:"voice_in,omitempty"`
+	Format   string `json:"format,omitempty"`
+	MaxText  int    `json:"max_text,omitempty"`
+	Asks     string `json:"asks,omitempty"`
+	Push     bool   `json:"push,omitempty"`
 	// It only replies to incoming messages or triggers and cannot send unsolicited proactive messages without reply_to;
 	// testing checks connectivity instead of calling channel.send.
 	ReplyOnly bool `json:"reply_only,omitempty"`
@@ -7598,6 +7602,9 @@ type ConnectorInboxThing struct {
 	At                    time.Time `json:"at,omitzero"`
 	// Marks the newest move: a different last adds to the open item.
 	Last string `json:"last,omitempty"`
+	// True only when last is a strictly increasing decimal position within this thread, including values from previous
+	// connector versions. Omit for unordered or mixed cursors.
+	LastIsPosition bool `json:"last_is_position,omitempty"`
 	// The previous connector program's cursor for this activity. An open item still holding it can take last without
 	// counting a move.
 	LegacyLast string `json:"legacy_last,omitempty"`
@@ -8897,6 +8904,9 @@ type ChannelSendParams struct {
 	// Pictures to send after text, in order, to a channel with capabilities.images_out only: JPEG or PNG of at most 3 MB
 	// each. text may then be empty. They belong to this ref: sent once with it, like the text.
 	Images []ChannelBlob `json:"images,omitempty"`
+	// Files to send after text and images, in order, to a channel with capabilities.files_out only: at most 4 files per
+	// answer and at most 16 MiB each. text may then be empty. They belong to this ref: sent once with it, like the text.
+	Files []ChannelBlob `json:"files,omitempty"`
 	// The buttons under a question (kind ask), to a channel with capabilities.asks buttons only. text asks the question
 	// in full, so it still reads without them.
 	Ask *ChannelAsk `json:"ask,omitempty"`
@@ -10616,8 +10626,11 @@ type SupervisorProjectionCounts struct {
 	Stuck     int `json:"stuck"`
 	Review    int `json:"review"`
 	UserCheck int `json:"user_check,omitempty"`
-	Waiting   int `json:"waiting,omitempty"`
-	Planned   int `json:"planned"`
+	// Open owner decisions listed under Can wait (deferred for the briefing), not counted in needs_you (U8
+	// listed-not-counted). Absent from an older hub and when zero.
+	CanWait int `json:"can_wait,omitempty"`
+	Waiting int `json:"waiting,omitempty"`
+	Planned int `json:"planned"`
 }
 
 type SupervisorProjectionAgent struct {
@@ -13654,12 +13667,15 @@ type MemoryEntriesParams struct {
 	Contribution string `json:"contribution"`
 	// At most this many entries on the page (the manager asks 200). Only a cap: the program ends a page early, with
 	// has_more and after, so the answer stays within 1 MB.
-	Limit    int      `json:"limit"`
-	Space    string   `json:"space,omitempty"`
-	Domain   string   `json:"domain,omitempty"`
-	Query    string   `json:"query,omitempty"`
-	Projects []string `json:"projects,omitempty"`
-	Layers   []string `json:"layers,omitempty"`
+	Limit  int    `json:"limit"`
+	Space  string `json:"space,omitempty"`
+	Domain string `json:"domain,omitempty"`
+	Query  string `json:"query,omitempty"`
+	// Negotiated v2 only. Explicit main-space worker search across shared projects. Requires shared visibility and no
+	// project filters.
+	AllSharedProjects bool     `json:"all_shared_projects,omitempty"`
+	Projects          []string `json:"projects,omitempty"`
+	Layers            []string `json:"layers,omitempty"`
 	// The authoritative platform caller scene for scene-scoped reads; omitted for unfiltered full-pool sync.
 	CallerScene MemoryCallerScene `json:"caller_scene,omitempty"`
 	// Optional explicit privacy tiers granted when caller_scene is third_party_ext; ignored for other scenes.
@@ -13676,6 +13692,8 @@ type MemoryEntriesParams struct {
 type MemoryEntriesResult struct {
 	Entries []MemoryEntry `json:"entries"`
 	Tagged  bool          `json:"tagged"`
+	// True on every page acknowledging an all_shared_projects request, including empty answers.
+	AllSharedProjects bool `json:"all_shared_projects,omitempty"`
 	// Another page follows; ask again with after. When true, after must be set: true with an empty after counts as the
 	// end of the entries.
 	HasMore bool `json:"has_more"`
@@ -13740,7 +13758,9 @@ type MemoryEntry struct {
 	Who *MemoryWho `json:"who,omitempty"`
 	// Optional validity window (start and end, a date or an event that closes the window), with the same three-way mode.
 	// Left out: no time condition and current behavior unchanged. A malformed block, a bad date or an unknown enum is
-	// ignored as the when dimension alone; the entry, where and who are kept.
+	// ignored as the when dimension alone; the entry, where and who are kept. An explicit todo_closed end that fails
+	// validation, including a block whose other fields have a JSON type error, keeps an unresolvable close constraint
+	// with any invalid ref cleared so the entry hides when applicability filtering is on.
 	When *MemoryWhen `json:"when,omitempty"`
 }
 
@@ -13846,8 +13866,9 @@ type MemoryWho struct {
 
 // MemoryWhenEnd: the end of a validity window. Give date at day (YYYY-MM-DD), month (YYYY-MM) or year (YYYY)
 // precision, or event with todo_closed when the window ends when a to-do closes (ref is the optional stable to-do id,
-// label its short title); the extension settles the calendar date once the event arrives. date and event are
-// alternatives; an end block with neither is malformed.
+// label its short title; with applicability filtering on, an omitted, unresolved, unknown or closed referenced to-do
+// hides the entry); the extension settles the calendar date once the event arrives. date and event are alternatives;
+// an end block with neither is malformed.
 type MemoryWhenEnd struct {
 	Date  string `json:"date,omitempty"`
 	Event string `json:"event,omitempty"`
@@ -13862,7 +13883,8 @@ type MemoryWhenEnd struct {
 // statement such as 'from now on' is a time stance, not a place scope); unstated means the entry says nothing about
 // time and it never retires by age. start and end.date use YYYY, YYYY-MM or YYYY-MM-DD. With the opt-in applicability
 // assembly switch on, the hub drops an entry whose start is in the future, whose end date has elapsed or whose
-// referenced to-do is closed; an unresolved to-do ref stays open. Off or absent, the block never filters.
+// referenced to-do is not confirmed open; ref may be omitted, but an omitted, unresolved, unknown or closed reference
+// hides the entry. Off or absent, the block never filters.
 type MemoryWhen struct {
 	Mode string `json:"mode"`
 	// The window's start at day, month or year precision; left out when the entry has no stated start.

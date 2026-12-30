@@ -6,6 +6,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"github.com/nwverse/persona/server/internal/node/secgate/readonlyreport"
 	"net"
 	"os"
 	"os/exec"
@@ -15,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/nodeproto"
@@ -39,11 +41,11 @@ func TestReadonlyCodexSocketRejectsBroadSIDs(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(home, "cap_sid"), body, 0o600); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := readonlyCodexSID(home); err == nil {
+		if _, err := readonlyreport.CodexSID(home); err == nil {
 			t.Fatalf("accepted broad or malformed capability %q", sid)
 		}
 	}
-	if _, err := readonlyCodexSID(t.TempDir()); !os.IsNotExist(err) {
+	if _, err := readonlyreport.CodexSID(t.TempDir()); !os.IsNotExist(err) {
 		t.Fatalf("missing capability did not remain distinguishable: %v", err)
 	}
 }
@@ -73,11 +75,11 @@ func TestReadonlyCodexSocketOnlyChangesSocketObject(t *testing.T) {
 	}
 	beforeFile := dacl(regular)
 	for _, target := range []string{dir, regular} {
-		if err := grantReadonlySocketData(target, sid, group); err == nil {
+		if err := readonlyreport.GrantReadonlySocketData(target, sid, group); err == nil {
 			t.Fatalf("granted socket permissions to %s", target)
 		}
 	}
-	if err := grantReadonlySocketData(path, sid, group); err != nil {
+	if err := readonlyreport.GrantReadonlySocketData(path, sid, group); err != nil {
 		t.Fatal(err)
 	}
 	if dacl(dir) != beforeParent || dacl(regular) != beforeFile {
@@ -355,12 +357,12 @@ func TestWindowsReadonlyClearKeepsFreshLazyThreadBinding(t *testing.T) {
 	var profileBits uint8
 	for i := 1; i+1 < len(starts[0].Argv); i++ {
 		if starts[0].Argv[i] == "-c" {
-			profileBits |= codexReadOnlyNetworkConfigBit(starts[0].Argv[i+1])
+			profileBits |= codex.ReadOnlyNetworkConfigBit(starts[0].Argv[i+1])
 			i++
 		}
 	}
 	reason := codexSandboxModeReason(starts[0].Argv, []string{"CODEX_HOME=" + filepath.Join(home, ".codex")}, home)
-	if profileBits != codexReadOnlyNetworkConfigAllBits || reason == nil || reason.Args["mode"] != "read-only" {
+	if profileBits != codex.ReadOnlyNetworkConfigAllBits || reason == nil || reason.Args["mode"] != "read-only" {
 		t.Fatalf("clear lost its read-only profile: %q (%+v)", starts[0].Argv, reason)
 	}
 	writeThread(t, home, switchedThread, cwd, "")

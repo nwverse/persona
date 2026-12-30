@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"image"
 	"image/color"
 	"image/png"
@@ -24,6 +25,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
+	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -190,7 +192,7 @@ func pendingPRMerged(s *Service, id, url string) (superviseSignal, bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	for _, g := range b.pending {
-		if g.Todo == id && g.Kind == sigPRMerged && normalizePRKey(g.PRURL) == normalizePRKey(url) {
+		if g.Todo == id && g.Kind == sigPRMerged && taskapp.NormalizePRURL(g.PRURL) == taskapp.NormalizePRURL(url) {
 			return g, true
 		}
 	}
@@ -408,7 +410,7 @@ func pendingReviewSignal(s *Service, id string) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	for _, signal := range b.pending {
-		if signal.Todo == id && signal.Kind == sigReview {
+		if signal.Todo == id && signal.Kind == supervisequeue.SigReview {
 			return true
 		}
 	}
@@ -641,6 +643,6 @@ func waitOnPR(s *Service, id, pr string, since time.Time) {
 	s.todos.mu.Lock()
 	defer s.todos.mu.Unlock()
 	w := s.todos.todos[id]
-	w.Phase, w.runtimeAt = assistantwire.TaskPhaseWaiting, since
+	w.Phase, w.RuntimeAt = assistantwire.TaskPhaseWaiting, since
 	w.WaitState = &assistantwire.TaskWaitState{WaitingOn: assistantwire.WaitExternal, Target: assistantwire.TaskWaitTarget{Kind: "pr", Ref: pr}}
 }

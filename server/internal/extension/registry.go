@@ -41,13 +41,14 @@ type Record struct {
 	Aliases           []string `json:"aliases,omitempty"`
 	// Transaction-only compare-and-swap guards. ExpectedOrigin is a pointer so an expected empty origin is checked
 	// too; nil means the caller does not pin it.
-	ExpectedSource    string          `json:"-"`
-	ExpectedOrigin    *string         `json:"-"`
-	ExpectedUpdatedAt time.Time       `json:"-"`
-	ExpectedRetention time.Time       `json:"-"`
-	ExpectedID        string          `json:"-"`
-	ExpectedVersion   string          `json:"-"`
-	ExpectedConfig    json.RawMessage `json:"-"`
+	ExpectedSource    string           `json:"-"`
+	ExpectedOrigin    *string          `json:"-"`
+	ExpectedUpdatedAt time.Time        `json:"-"`
+	Reconnect         *storageDecision `json:"-"`
+	ExpectedRetention time.Time        `json:"-"`
+	ExpectedID        string           `json:"-"`
+	ExpectedVersion   string           `json:"-"`
+	ExpectedConfig    json.RawMessage  `json:"-"`
 	// BuiltinPredecessor marks state handed to a same-ID official package by the host.
 	BuiltinPredecessor bool `json:"builtin_predecessor,omitempty"`
 	// LegacyDataOwner is durable proof that this installed row continues a real persisted built-in installation.
@@ -160,6 +161,8 @@ type Extension struct {
 	problemErr error
 	// Legacy is a hub.json plugin's entry, as written (its command is a path on the machine, not in a package).
 	Legacy any
+	// DevelopedSince is when a SourceDev one was first loaded. A reload is an installation of its own and keeps this.
+	DevelopedSince time.Time
 }
 
 // WebBundleSnapshot returns a verified page from the installed package, when present.
@@ -207,6 +210,7 @@ type Change struct {
 
 // Registry is every plugin the hub knows: built-in, from hub.json and installed.
 type Registry struct {
+	storage    reconnectPolicy
 	Bootstraps map[string]BuiltinBootstrap
 	dir        string // <data dir>/plugins
 	store      Store  // nil: nothing is kept (no database), nothing installs
@@ -713,20 +717,28 @@ func (r *Registry) loadInstalledRow(ctx context.Context, row Record) *Extension 
 func (r *Registry) fromRow(row Record) *Extension {
 	row.clearBaseline()
 	row.NewInstallation = false
+	row.Reconnect = nil
 	row.ExpectedRetention = time.Time{}
 	row.ExpectedConfig, row.DeleteSecrets = nil, nil
 	p := &Extension{Record: row}
 	// An attached program is not the signed package (Attach refuses one that holds a reserved host).
 	official := row.Remote == nil && row.hasOfficialMarketKey()
+	source, _ := ProvenanceOf(p)
 	m, err := ParseStored(row.Manifest)
+	if err == nil && m.ID != row.ID && len(m.MCPTools()) != 0 {
+		// Admission uses the manifest id, while dispatch uses the installed id.
+		err = ErrIdentity
+	}
 	if err == nil {
-		err = checkReservedRepositoryHosts(m, official)
+		err = errors.Join(checkReservedRepositoryHosts(m, official), r.checkReservedChannels(m, source, official),
+			errors.Join(r.mcpToolFamilyClashes(m, source, official)...))
 	}
 	if err != nil {
 		var loose Manifest
 		_ = json.Unmarshal(row.Manifest, &loose)
 		loose.ID = row.ID
 		dropReservedRepositoryItems(&loose, official)
+		r.dropReservedChannels(&loose, source, official)
 		p.Manifest, p.Full = &loose, &loose
 		p.problemErr = i18n.Err("extension-status.manifest_unreadable", i18n.Args{"err": err.Error()})
 		p.Problem = p.problemErr.Error()

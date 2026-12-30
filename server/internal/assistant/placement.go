@@ -1,6 +1,7 @@
 package assistant
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -93,17 +94,18 @@ func newPlacement(machine, mode string) *placement {
 	return p
 }
 
-func (p *placement) markPending(target string) {
+func (p *placement) markState(status, target, choice, sessionID, errMsg string) {
 	if p == nil {
 		return
 	}
-	p.Status = placementStatusPending
+	p.Status, p.Choice, p.SessionID, p.Error = status, choice, sessionID, errMsg
 	if target != "" && target != "auto" {
 		p.Target = target
 	}
-	p.Choice = ""
-	p.SessionID = ""
-	p.Error = ""
+}
+
+func (p *placement) markPending(target string) {
+	p.markState(placementStatusPending, target, "", "", "")
 }
 
 func (p *placement) markChosen(machine, sessionID string) {
@@ -114,56 +116,21 @@ func (p *placement) markChosen(machine, sessionID string) {
 		p.markPending(machine)
 		return
 	}
-	p.Status = placementStatusChosen
-	p.Target = machine
-	p.Choice = machine
-	p.SessionID = sessionID
-	p.Error = ""
+	p.markState(placementStatusChosen, machine, machine, sessionID, "")
 }
 
 func (p *placement) markFailed(target, errMsg string) {
-	if p == nil {
-		return
-	}
-	p.Status = placementStatusFailed
-	if target != "" && target != "auto" {
-		p.Target = target
-	}
-	p.Choice = ""
-	p.SessionID = ""
 	if errMsg != "" {
-		p.Error = clip(oneLine(errMsg), 200)
+		errMsg = clip(oneLine(errMsg), 200)
 	}
+	p.markState(placementStatusFailed, target, "", "", errMsg)
 }
 
 func (p *placement) normalizeForSave() {
 	if p == nil {
 		return
 	}
-	if p.SessionID != "" && p.Error == "" && p.Status != placementStatusFailed {
-		p.Status = placementStatusChosen
-		if p.Choice == "" {
-			p.Choice = firstNonEmpty(p.Target, p.Requested)
-		}
-		if p.Target == "" {
-			p.Target = p.Choice
-		}
-		return
-	}
-	// Never persist a confirmed choice without a confirmed session_id.
-	if p.Choice != "" {
-		if p.Target == "" {
-			p.Target = p.Choice
-		}
-		p.Choice = ""
-	}
-	if p.Status == "" || p.Status == placementStatusChosen {
-		if p.Error != "" {
-			p.Status = placementStatusFailed
-		} else {
-			p.Status = placementStatusPending
-		}
-	}
+	p.Status, p.Choice, p.Target = placementrank.NormalizeDecision(p.Status, p.Choice, p.Target, p.Requested, p.SessionID, p.Error)
 }
 
 func (p *placement) normalizedForView() *placement {
@@ -180,16 +147,7 @@ func (p *placement) effectiveStatus() string {
 	if p == nil {
 		return ""
 	}
-	if p.Status == placementStatusFailed {
-		return placementStatusFailed
-	}
-	if p.SessionID != "" && p.Error == "" {
-		return placementStatusChosen
-	}
-	if p.Error != "" {
-		return placementStatusFailed
-	}
-	return placementStatusPending
+	return placementrank.EffectiveDecisionStatus(p.Status, p.SessionID, p.Error)
 }
 
 func (p *placement) attemptedMachine() string {
@@ -199,10 +157,8 @@ func (p *placement) attemptedMachine() string {
 	return firstNonEmpty(p.Choice, p.Target)
 }
 
-func (p *placement) isPending() bool {
-	return p != nil && p.effectiveStatus() == placementStatusPending
-}
-func (p *placement) isFailed() bool { return p != nil && p.effectiveStatus() == placementStatusFailed }
+func (p *placement) isPending() bool { return p != nil && p.effectiveStatus() == placementStatusPending }
+func (p *placement) isFailed() bool  { return p != nil && p.effectiveStatus() == placementStatusFailed }
 
 func placementOf(ctx context.Context) *placement {
 	p, _ := ctx.Value(placementKey{}).(*placement)
@@ -211,14 +167,17 @@ func placementOf(ctx context.Context) *placement {
 
 // A stored plan can share its candidate slices with a card reader or a retry.
 func (p *placement) cloneCandidates() []placementCandidate {
-	candidates := slices.Clone(p.Candidates)
-	for i := range candidates {
-		candidates[i].Hits = slices.Clone(candidates[i].Hits)
+	out := slices.Clone(p.Candidates)
+	for i := range out {
+		out[i].Hits = slices.Clone(out[i].Hits)
 	}
-	return candidates
+	return out
 }
 
 func (p *placement) candidate(id string) *placementCandidate {
+	if p == nil {
+		return nil
+	}
 	for i := range p.Candidates {
 		if p.Candidates[i].Machine == id {
 			return &p.Candidates[i]
@@ -228,13 +187,26 @@ func (p *placement) candidate(id string) *placementCandidate {
 	return &p.Candidates[len(p.Candidates)-1]
 }
 
+func (p *placement) mergeFrom(child *placement) {
+	if p == nil || child == nil {
+		return
+	}
+	for _, cc := range child.Candidates {
+		dst := p.candidate(cc.Machine)
+		dst.Hits = append(dst.Hits, cc.Hits...)
+		dst.LoadPerCore, dst.FreeBytes, dst.DiskFreeBytes = cmp.Or(cc.LoadPerCore, dst.LoadPerCore), cmp.Or(cc.FreeBytes, dst.FreeBytes), cmp.Or(cc.DiskFreeBytes, dst.DiskFreeBytes)
+		dst.WorkingAgents, dst.SlotRatio = cmp.Or(cc.WorkingAgents, dst.WorkingAgents), cmp.Or(cc.SlotRatio, dst.SlotRatio)
+	}
+	p.considered = append(p.considered, child.considered...)
+}
+
 func (p *placement) hit(id, key string, args i18n.Args) {
 	if p == nil {
 		return
 	}
 	c := p.candidate(id)
 	if !slices.ContainsFunc(c.Hits, func(h placementHit) bool { return h.Key == key }) {
-		c.Hits = append(c.Hits, placementHit{key, args})
+		c.Hits = append(c.Hits, placementHit{Key: key, Args: args})
 	}
 }
 
@@ -348,39 +320,14 @@ func (s *Service) beginPlacementBind(ctx context.Context, machine string, raw js
 	p.markPending(machine)
 	s.savePlacement(ctx, p) // durable as pending while the start RPC is in flight
 	return func(out json.RawMessage, callErr error) {
-		var result struct {
-			Session struct {
-				ID         string `json:"session_id"`
-				StartError string `json:"start_error"`
-			} `json:"session"`
+		switch status, sid, errMsg := placementrank.ClassifyBindSessionReply(out, callErr, callErr != nil && startResultUnknown(callErr)); status {
+		case placementStatusChosen:
+			p.markChosen(machine, sid)
+		case placementStatusPending:
+			p.markPending(machine)
+		default:
+			p.markFailed(machine, errMsg)
 		}
-		if callErr == nil && json.Unmarshal(out, &result) == nil {
-			if result.Session.StartError != "" {
-				p.markFailed(machine, result.Session.StartError)
-				s.savePlacement(ctx, p)
-				return
-			}
-			if result.Session.ID != "" {
-				p.markChosen(machine, result.Session.ID)
-				s.savePlacement(ctx, p)
-				return
-			}
-			p.markFailed(machine, "session start returned no session_id")
-			s.savePlacement(ctx, p)
-			return
-		}
-		if callErr != nil {
-			if startResultUnknown(callErr) {
-				// The node may still have started the session; keep pending until adoption or creation_id confirms it.
-				p.markPending(machine)
-				s.savePlacement(ctx, p)
-				return
-			}
-			p.markFailed(machine, callErr.Error())
-			s.savePlacement(ctx, p)
-			return
-		}
-		p.markFailed(machine, "session start returned invalid reply")
 		s.savePlacement(ctx, p)
 	}
 }
@@ -474,19 +421,22 @@ func (s *Service) notePlacedPoolTask(ctx context.Context, t *PlanTask) {
 // placeStart applies the built-in group, machine and direction lines. Only a flexible
 // plan may score alternatives. Reports and approval previews never acquire a claim.
 func (s *Service) placeStart(ctx context.Context, t *PlanTask, stage placementStage) (func(), error) {
-	if s.devs == nil || !s.admissionEnabled(ctx) {
+	if s.devs == nil || !admissionline.AdmissionEnabled(s.admissionSettings(ctx)) {
 		return func() {}, nil
 	}
 	cfg := s.admissionSettings(ctx)
 	direction := s.taskDirection(ctx, t)
 	launcher := s.models().StartLauncher(ctx, t.Launcher)
-	lim := s.withPoolLimit(ctx, s.limitsForAt(ctx, s.placementNow(), t.Machine, direction, t.Project, cfg).withLauncher(cfg, launcher), t.Pool, launcher)
-	lim.Workload = placementrank.TaskWorkload(t.PlacementConstraints)
+	lim := s.withPoolLimit(ctx, s.limitsForAt(ctx, s.placementNow(), t.Machine, direction, t.Project, cfg).WithLauncher(cfg, launcher), t.Pool, launcher)
+	lim = lim.WithWorkload(placementrank.TaskWorkload(t.PlacementConstraints))
 	if t.PlacementConstraints != nil {
-		lim.ResourceLock = t.PlacementConstraints.ResourceLock
+		lim = lim.WithResourceLock(t.PlacementConstraints.ResourceLock)
 	}
 	spill := admissionline.SpillMode(cfg)
-	movable := t.canReroute() || spill != admissionline.SpillOff && loadadmit.Movable(t.MachinePolicy, t.machineLocalWorkspace()) && len(admissionline.DedicatedCapabilitiesFor(cfg, t.Machine, s.canonical)) == 0
+	localBound := t.machineLocalWorkspace()
+	sourceDedicated := len(admissionline.DedicatedCapabilitiesFor(cfg, t.Machine, s.canonical)) > 0
+	movable := t.canReroute() || spill != admissionline.SpillOff && loadadmit.Movable(t.MachinePolicy, localBound) && !sourceDedicated
+	proactive := stage == placementPlan && !sourceDedicated && placementrank.ProactiveAllowed(placementrank.NewProactiveSpillDecision(spill, t.MachinePolicy, localBound, sourceDedicated, 0))
 	if stage == placementReport {
 		s.placementViolation(ctx, t.Machine, direction, lim)
 		return nil, nil
@@ -498,10 +448,64 @@ func (s *Service) placeStart(ctx context.Context, t *PlanTask, stage placementSt
 		if violation := s.machineViolation(ctx, t.Machine, lim); violation != nil {
 			return nil, s.admissionRefused(ctx, t, direction, launcher, violation)
 		}
-		if violation := s.resourceLockViolation(ctx, t.Machine, lim.ResourceLock); violation != nil {
+		if violation := s.resourceLockViolation(ctx, t.Machine, lim.ResourceLock()); violation != nil {
 			return nil, s.admissionRefused(ctx, t, direction, launcher, violation)
 		}
 		return nil, nil
+	}
+	if proactive {
+		if from, ok := s.machineByName(ctx, t.Machine); ok {
+			var sharedRefusal *i18n.Message
+			facts, managed, why := s.machineFacts(t.Machine)
+			targetSlots := -1
+			if managed && why == nil {
+				compareLim := lim.ForRecommendation(recommendMinMemoryBytes)
+				s.admission.mu.Lock()
+				claims := s.admission.machineClaims[t.Machine]
+				s.admission.mu.Unlock()
+				targetSlots = s.dynamicSlots(t.Machine, facts, compareLim, claims).Total()
+			}
+			var proactiveRelease func()
+			placementrank.SelectProactive(
+				s.rankedAdmissionCandidates(placementrank.WithManifestConstraints(ctx, t.PlacementConstraints), from.ID, nil, lim.Workload()),
+				placementrank.NewProactiveSpillDecision(spill, t.MachinePolicy, localBound, sourceDedicated, targetSlots),
+				func(c rankedAdmissionCandidate) *placementrank.CandidateScore { return &c.score },
+				func(c rankedAdmissionCandidate) bool {
+					alt := c.d
+					if _, _, err := s.machineMatchesPlacementConstraints(ctx, *t, alt); err != nil || !s.admissionRerouteCompatible(ctx, *t, from, alt, launcher) {
+						return false
+					}
+					candidate := *t
+					candidate.Machine, candidate.Cwd = alt.ID, s.rerouteCwd(ctx, candidate, from, alt)
+					if _, _, err := s.models().TaskStartCompatibilityModel(ctx, s.planTaskLaunchReq(ctx, &candidate), alt.ID); err != nil {
+						return false
+					}
+					verdict, ok := s.currentPlacementMachineVerdict(alt.ID, s.placementNow())
+					if ok && verdict.Level == placementMachineVerdictBlocked && t.placementForceReason() == "" {
+						return false
+					}
+					altLimits := s.withPoolLimit(ctx, s.limitsForAt(ctx, s.placementNow(), alt.ID, direction, t.Project, cfg).WithLauncher(cfg, launcher), t.Pool, launcher)
+					altLimits = altLimits.WithWorkload(lim.Workload()).WithResourceLock(lim.ResourceLock())
+					release, refused := s.claimWithMemoryReclaim(ctx, alt.ID, direction, altLimits)
+					if refused != nil {
+						if admissionline.SharedLimit(refused) {
+							sharedRefusal = refused
+							return true
+						}
+						return false
+					}
+					s.reroutePlanTask(ctx, t, from, alt, i18n.T(s.lang(ctx), "placement_auto_selected_bare"))
+					s.notePlacedPoolTask(ctx, t)
+					proactiveRelease = release
+					return true
+				})
+			if sharedRefusal != nil {
+				return nil, s.admissionRefused(ctx, t, direction, launcher, sharedRefusal)
+			}
+			if proactiveRelease != nil {
+				return proactiveRelease, nil
+			}
+		}
 	}
 	// Keep the decision and reservation atomic, including for an alternative selected by the read-only ranking.
 	release, violation := s.claimWithMemoryReclaim(ctx, t.Machine, direction, lim)
@@ -512,14 +516,14 @@ func (s *Service) placeStart(ctx context.Context, t *PlanTask, stage placementSt
 	if stage == placementPlan && movable && !admissionline.SharedLimit(violation) {
 		if from, ok := s.machineByName(ctx, t.Machine); ok {
 			firstBlocked := ""
-			for _, ranked := range s.rankedAdmissionCandidates(placementrank.WithManifestConstraints(ctx, t.PlacementConstraints), from.ID, nil, lim.Workload) {
+			for _, ranked := range s.rankedAdmissionCandidates(placementrank.WithManifestConstraints(ctx, t.PlacementConstraints), from.ID, nil, lim.Workload()) {
 				alt := ranked.d
-				if !s.admissionRerouteCompatible(ctx, *t, from, alt, launcher) {
+				targetLauncher, ok := admissionRerouteLauncher(ctx, s, *t, from, alt, launcher)
+				if !ok {
 					continue
 				}
-				altLimits := s.withPoolLimit(ctx, s.limitsForAt(ctx, s.placementNow(), alt.ID, direction, t.Project, cfg).withLauncher(cfg, launcher), t.Pool, launcher)
-				altLimits.Workload = lim.Workload
-				altLimits.ResourceLock = lim.ResourceLock
+				altLimits := s.withPoolLimit(ctx, s.limitsForAt(ctx, s.placementNow(), alt.ID, direction, t.Project, cfg).WithLauncher(cfg, targetLauncher), t.Pool, targetLauncher)
+				altLimits = altLimits.WithWorkload(lim.Workload()).WithResourceLock(lim.ResourceLock())
 				verdict, hasVerdict := s.currentPlacementMachineVerdict(alt.ID, s.placementNow())
 				var refused *i18n.Message
 				if hasVerdict && verdict.Level == placementMachineVerdictBlocked && t.placementForceReason() == "" {
@@ -553,45 +557,50 @@ func (s *Service) placeStart(ctx context.Context, t *PlanTask, stage placementSt
 }
 
 func (s *Service) admissionRerouteCompatible(ctx context.Context, task PlanTask, from, alt Device, launcher string) bool {
+	_, ok := admissionRerouteLauncher(ctx, s, task, from, alt, launcher)
+	return ok
+}
+
+func admissionRerouteLauncher(ctx context.Context, s *Service, task PlanTask, from, alt Device, launcher string) (string, bool) {
 	p := placementOf(ctx)
 	if !s.taskRerouteWorkspace(ctx, task, from, alt) {
-		return false
+		return "", false
 	}
 	if pool := strings.TrimSpace(task.Pool); pool != "" {
 		if s.execPools == nil {
 			p.hit(alt.ID, "pool_unavailable", i18n.Args{"pool": pool})
-			return false
+			return "", false
 		}
 		if _, _, _, _, _, _, _, err := s.execPools.ResolveTask(ctx, pool, task.Project, task.Cwd, alt.ID, "", task.Model, task.Effort); err != nil {
 			p.hit(alt.ID, "pool_mismatch", i18n.Args{"pool": pool})
-			return false
+			return "", false
 		}
 	}
 	if task.Tier != "" || task.Runtime != "" || task.Channel != "" || task.Speed != "" {
 		resolved, err := s.fallbackTaskLauncher(ctx, task, alt.ID)
 		if err != nil {
 			p.hit(alt.ID, "tier_unavailable", i18n.Args{"tier": task.Tier})
-			return false
+			return "", false
 		}
 		launcher = s.models().StartLauncher(ctx, resolved)
 	}
 	if launcher != "" {
 		if !s.models().LauncherOn(ctx, alt.ID, launcher) {
 			p.hit(alt.ID, "launcher_missing", nil)
-			return false
+			return "", false
 		}
-		if health, bad := s.models().LauncherUnusableNow(ctx, alt.ID, launcher); bad {
+		if health, bad := s.models().LauncherUnusableNowFor(ctx, alt.ID, launcher, task.Model); bad {
 			p.hit(alt.ID, "launcher_unhealthy", i18n.Args{"launcher": launcher, "kind": health.Kind})
-			return false
+			return "", false
 		}
 		if facts, managed, why := s.machineFacts(alt.ID); managed && why == nil {
 			for _, v := range loadadmit.PoolViolations(facts.Pools(), launcher) {
 				p.violation(alt.ID, admissionline.Message(v.Key(), v.Args()))
-				return false
+				return "", false
 			}
 		}
 	}
-	return true
+	return launcher, true
 }
 
 // queuedPlacement snapshots the refusal shown when this attempt entered the queue.

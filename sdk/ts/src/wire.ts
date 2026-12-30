@@ -190,8 +190,10 @@ export interface Dependency {
 }
 
 /**
- * Extension points it opens to other extensions: they contribute under contributes["<this id>.<point id>"] and depend
- * on it.
+ * Extension points it opens to other extensions: they contribute under contributes["<this id>.<point id>"].
+ * Contributing is optional and does not require depends: when the owner is absent, disabled, unready, lacks the point
+ * or rejects an item's schema, the contributor stays ready and the registration is simply not delivered. If the owner
+ * is listed in depends, those same cases block the contributor with needs_setup as before.
  */
 export interface Exports {
   extension_points: ExportedPoint[];
@@ -1908,6 +1910,10 @@ export interface ChannelCapabilities {
    */
   images_out?: boolean;
   files_in?: boolean;
+  /**
+   * It can send files: the hub puts an answer's local files in channel.send's files instead of leaving them as text.
+   */
+  files_out?: boolean;
   voice_in?: boolean;
   format?: string;
   max_text?: number;
@@ -7717,6 +7723,11 @@ export interface ConnectorInboxThing {
   /** Marks the newest move: a different last adds to the open item. */
   last?: string;
   /**
+   * True only when last is a strictly increasing decimal position within this thread, including values from previous
+   * connector versions. Omit for unordered or mixed cursors.
+   */
+  last_is_position?: boolean;
+  /**
    * The previous connector program's cursor for this activity. An open item still holding it can take last without
    * counting a move.
    */
@@ -9244,6 +9255,12 @@ export interface ChannelSendParams {
    * MB each. text may then be empty. They belong to this ref: sent once with it, like the text.
    */
   images?: ChannelBlob[];
+  /**
+   * Files to send after text and images, in order, to a channel with capabilities.files_out only: at most 4 files per
+   * answer and at most 16 MiB each. text may then be empty. They belong to this ref: sent once with it, like the
+   * text.
+   */
+  files?: ChannelBlob[];
   /**
    * The buttons under a question (kind ask), to a channel with capabilities.asks buttons only. text asks the question
    * in full, so it still reads without them.
@@ -11103,6 +11120,11 @@ export interface SupervisorProjectionCounts {
   stuck: number;
   review: number;
   user_check?: number;
+  /**
+   * Open owner decisions listed under Can wait (deferred for the briefing), not counted in needs_you (U8
+   * listed-not-counted). Absent from an older hub and when zero.
+   */
+  can_wait?: number;
   waiting?: number;
   planned: number;
 }
@@ -14089,6 +14111,11 @@ export interface MemoryEntriesParams {
   space?: string;
   domain?: string;
   query?: string;
+  /**
+   * Negotiated v2 only. Explicit main-space worker search across shared projects. Requires shared visibility and no
+   * project filters.
+   */
+  all_shared_projects?: boolean;
   projects?: string[];
   layers?: string[];
   /** The authoritative platform caller scene for scene-scoped reads; omitted for unfiltered full-pool sync. */
@@ -14108,6 +14135,8 @@ export interface MemoryEntriesParams {
 export interface MemoryEntriesResult {
   entries: MemoryEntry[];
   tagged: boolean;
+  /** True on every page acknowledging an all_shared_projects request, including empty answers. */
+  all_shared_projects?: boolean;
   /**
    * Another page follows; ask again with after. When true, after must be set: true with an empty after counts as the
    * end of the entries.
@@ -14195,7 +14224,9 @@ export interface MemoryEntry {
   /**
    * Optional validity window (start and end, a date or an event that closes the window), with the same three-way
    * mode. Left out: no time condition and current behavior unchanged. A malformed block, a bad date or an unknown
-   * enum is ignored as the when dimension alone; the entry, where and who are kept.
+   * enum is ignored as the when dimension alone; the entry, where and who are kept. An explicit todo_closed end that
+   * fails validation, including a block whose other fields have a JSON type error, keeps an unresolvable close
+   * constraint with any invalid ref cleared so the entry hides when applicability filtering is on.
    */
   when?: MemoryWhen;
 }
@@ -14311,7 +14342,8 @@ export interface MemoryWho {
 /**
  * The end of a validity window. Give date at day (YYYY-MM-DD), month (YYYY-MM) or year (YYYY) precision, or event
  * with todo_closed when the window ends when a to-do closes (ref is the optional stable to-do id, label its short
- * title); the extension settles the calendar date once the event arrives. date and event are alternatives; an end
+ * title; with applicability filtering on, an omitted, unresolved, unknown or closed referenced to-do hides the
+ * entry); the extension settles the calendar date once the event arrives. date and event are alternatives; an end
  * block with neither is malformed.
  */
 export interface MemoryWhenEnd {
@@ -14329,7 +14361,8 @@ export interface MemoryWhenEnd {
  * statement such as 'from now on' is a time stance, not a place scope); unstated means the entry says nothing about
  * time and it never retires by age. start and end.date use YYYY, YYYY-MM or YYYY-MM-DD. With the opt-in applicability
  * assembly switch on, the hub drops an entry whose start is in the future, whose end date has elapsed or whose
- * referenced to-do is closed; an unresolved to-do ref stays open. Off or absent, the block never filters.
+ * referenced to-do is not confirmed open; ref may be omitted, but an omitted, unresolved, unknown or closed reference
+ * hides the entry. Off or absent, the block never filters.
  */
 export interface MemoryWhen {
   mode: MemoryApplicabilityMode;

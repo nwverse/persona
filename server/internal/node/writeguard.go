@@ -4,13 +4,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/nwverse/persona/server/internal/compat"
 	"os"
 	"path/filepath"
 	"strings"
 
+	"github.com/nwverse/persona/server/internal/compat"
+
 	"github.com/nwverse/persona/server/internal/localpath"
 	filelocal "github.com/nwverse/persona/server/internal/node/machineops/local"
+	"github.com/nwverse/persona/server/internal/node/machineops/local/machinefile"
 	"github.com/nwverse/persona/server/internal/node/workspace"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -105,7 +107,7 @@ func (n *Node) writable(real string) error {
 	}
 	// The data folder wherever PERSONA_HOME puts it (its extensions, knowledge base, managers), as the read guard
 	// finds it (#5694). With PERSONA_HOME=~ it is the home itself, which stays writable.
-	for _, dir := range n.dataDirs() {
+	for _, dir := range n.dataDirs.Get(n.home) {
 		if !isHome(dir, n.home) {
 			if (p == dir || strings.HasPrefix(p, dir+"/")) && !isDataDirScratch(p, dir) {
 				return errReadOnly(real)
@@ -149,7 +151,7 @@ func (n *Node) protectedTargetUnder(p, rel string, hasRel bool, target string) b
 			return true
 		}
 	}
-	if resolved := workspace.EvalExistingPrefix(target); resolved != "" {
+	if resolved := localpath.EvalExistingPrefix(target); resolved != "" {
 		rf := fold(resolved)
 		if !isHome(rf, n.home) && pathIsOrContains(p, rf) {
 			return true
@@ -168,12 +170,12 @@ func (n *Node) hasProtectedDescendant(real string) bool {
 	if n.home != "" {
 		rel, hasRel = homeRel(p, n.home)
 		if hasRel {
-			for _, d := range secretDirs {
+			for _, d := range machinefile.SecretHomeDirs {
 				if pathIsOrContains(rel, strings.ToLower(d)) {
 					return true
 				}
 			}
-			for _, f := range secretFiles {
+			for _, f := range machinefile.SecretHomeFiles {
 				if pathIsOrContains(rel, strings.ToLower(f)) {
 					return true
 				}
@@ -188,7 +190,7 @@ func (n *Node) hasProtectedDescendant(real string) bool {
 			}
 		}
 	}
-	for _, dir := range n.dataDirs() {
+	for _, dir := range n.dataDirs.Get(n.home) {
 		if !isHome(dir, n.home) {
 			if pathIsOrContains(p, dir) || isDataDirScratchRoot(p, dir) {
 				return true
@@ -258,7 +260,7 @@ func (n *Node) writableDir(path, cwd string, checks ...func(string) error) (show
 // The policy checks the exact identity and physical path; off-limits secrets and agent-startup protection still run.
 func (n *Node) assistantMigrationWritable(real string) error {
 	absolute := filelocal.AbsLocal(real)
-	if err := workspace.CheckAssistantMigrationPath(n.assistantManagerID.Load(), n.dataDirs(), absolute, n.realPath); err != nil {
+	if err := workspace.CheckAssistantMigrationPath(n.assistantManagerID.Load(), n.dataDirs.Get(n.home), absolute, n.realPath); err != nil {
 		if errors.Is(err, workspace.ErrAssistantMigrationDenied) {
 			return errReadOnly(absolute)
 		}
@@ -284,5 +286,3 @@ func errExists(name string) error {
 
 // errNoReplaceRename is workspace.ErrNoReplaceRename.
 var errNoReplaceRename = workspace.ErrNoReplaceRename
-
-func renameExcl(from, to string) error { return workspace.RenameExclusive(from, to) }

@@ -4,6 +4,7 @@ package node
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"os"
@@ -126,9 +127,9 @@ func (e *rsEnv) view(t *testing.T) proto.Session {
 		t.Fatal(err)
 	}
 	e.n.mu.Lock()
-	if m, ok := e.n.metas[e.path]; ok {
+	if m, ok := e.n.transcriptMetaCache.Metas().Get(e.path); ok {
 		m.readAt = time.Time{}
-		e.n.metas[e.path] = m
+		e.n.transcriptMetaCache.Metas().Put(e.path, m)
 	}
 	e.n.mu.Unlock()
 	m := e.n.meta(e.path, st)
@@ -598,7 +599,7 @@ func TestRestoreModelWhileScanPending(t *testing.T) {
 	blob := `{"type":"api-request-blob","content":"` + strings.Repeat("x", quickTail+1) + `"}`
 	e := newRestoreEnv(t, rsUser, rsRefusal, blob, rsNotFound)
 	e.n.mu.Lock()
-	e.n.bgScans[e.path] = &bgScan{pending: true} // the first read of a big transcript is running
+	e.n.transcriptMetaCache.Scans().Put(e.path, &bgScan{pending: true}) // the first read of a big transcript is running
 	e.n.mu.Unlock()
 	p, c := rsProc(rsID)
 	e.setProc(p)
@@ -639,16 +640,14 @@ func TestRestoreModelRefusesActiveRecovery(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			e := newRestoreEnv(t, rsUser, rsReplyOld)
 			e.n.state.put(rsID, sessionState{Cwd: identity.AssistantDir(e.n.home), IsMain: true})
-			e.n.putModelRecovery(rsID, &proto.ModelRecovery{From: "configured-model", To: "fallback-model", At: time.Now().UTC()})
+			e.n.processes.PutMark(markRecords{e.n}, rsID, &proto.ModelRecovery{From: "configured-model", To: "fallback-model", At: time.Now().UTC()})
 			var p *nodeassistant.Process
 			var counter *stopCounter
 			if tc.withProc {
 				p, counter = rsProc(rsID)
 				e.setProc(p)
 			}
-			e.n.mu.Lock()
-			e.n.recoveryReg().Replace(map[string]*assistantTurnRecovery{rsID: {proc: p}})
-			e.n.mu.Unlock()
+			e.n.retried(cmp.Or(p, testProc(agentexec.ProcessStart{ID: rsID, Agent: "claude"})))
 			if _, err := e.n.restoreModel(context.Background(), rsID); refusalCode(err) != modelswitch.RestoreBusy {
 				t.Fatalf("err = %v, want %s", err, modelswitch.RestoreBusy)
 			}
@@ -666,9 +665,10 @@ func TestRestoreModelRefusesActiveRecovery(t *testing.T) {
 			if s := e.view(t); s.ModelRestore != nil {
 				t.Fatalf("unexpected ModelRestore during active recovery: %+v", s.ModelRestore)
 			}
-			e.n.mu.Lock()
-			e.n.recoveryReg().Delete(rsID)
-			e.n.mu.Unlock()
+			e.n.recoveries().Drop(rsID)
+			if p != nil {
+				p.ReleaseTurn() // the turn it was delivered to is over too
+			}
 			res, err := e.n.restoreModel(context.Background(), rsID)
 			if err != nil {
 				t.Fatalf("restoreModel after recovery cleared: %v", err)

@@ -9,6 +9,7 @@ import (
 	"slices"
 	"time"
 
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/lifecycleapi"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/db"
@@ -25,12 +26,12 @@ func followUpSourceRows(s *Service, id string) ([]db.TodoSupervisionRow, bool) {
 	}
 	pids := make([]string, 0, len(received))
 	for _, r := range received {
-		pids = append(pids, r.ParentID)
+		pids = append(pids, r.ParentID())
 	}
 	missing := false
 	sources := lifecycleapi.CollectUniqueSourceRows(pids, func(pid string) (db.TodoSupervisionRow, bool) {
 		if p, ok := s.todoNow(pid); ok && p.Supervision != nil {
-			return p.Supervision.row(p.ID), true
+			return p.Supervision.Row(p.ID), true
 		}
 		missing = true
 		return db.TodoSupervisionRow{}, false
@@ -85,7 +86,7 @@ func (s *Service) ownerAbandonedFollowUp(ctx context.Context, target Todo, f rec
 func setDeletedFollowUpAbandonmentsLocked(ctx context.Context, s *Service, child Todo, mark bool, parents ...string) ([]string, error) {
 	if mark {
 		for _, r := range s.investigationReceivedFindings(child.ID) {
-			parents = append(parents, r.ParentID)
+			parents = append(parents, r.ParentID())
 		}
 	}
 	load := func() ([]db.TodoDecisionRow, error) { return listTodoDecisions(ctx, s, child.ID) }
@@ -98,7 +99,7 @@ func setDeletedFollowUpAbandonmentsLocked(ctx context.Context, s *Service, child
 			}
 			var mutated bool
 			for i := range v.Investigation.Items {
-				if f := &v.Investigation.Items[i]; slices.Contains(f.Disposition.followUpIDs(), child.ID) {
+				if f := &v.Investigation.Items[i]; slices.Contains(f.Disposition.FollowUpIDs(), child.ID) {
 					did, aerr := taskapp.UpdateDeletedOwnerAbandonment(&f.DeletedAbandonments, child.ID, mark, f.OwnerAbandonments[child.ID], f.ReportedAt, child.ReopenedAt, findingActionMet(child.Supervision, f.Next) || followUpFact(s, parentTodo, child).CompletedMet(f.Next), load)
 					if aerr != nil {
 						verifyErr = aerr
@@ -127,12 +128,12 @@ func (s *Service) recordFollowUpAbandonment(ctx context.Context, self string, t 
 		var recorded db.TodoDecisionRow
 		allRecorded := true
 		for _, r := range received {
-			existing := r.Finding.OwnerAbandonments[t.ID]
+			existing := r.Finding().OwnerAbandonments[t.ID]
 			if existing.ID == "" {
 				allRecorded = false
 				continue
 			}
-			if existing.ID != decisionID || !s.ownerAbandonedFollowUp(ctx, t, r.Finding) {
+			if existing.ID != decisionID || !s.ownerAbandonedFollowUp(ctx, t, r.Finding()) {
 				return errors.New("the recorded owner cancellation no longer matches this follow-up")
 			}
 			recorded = existing
@@ -150,25 +151,25 @@ func (s *Service) recordFollowUpAbandonment(ctx context.Context, self string, t 
 	}
 	takeoverParents := map[string]string{}
 	for _, r := range received {
-		parent, ok := s.todoNow(r.ParentID)
+		parent, ok := s.todoNow(r.ParentID())
 		if !ok {
-			return fmt.Errorf("only the supervisor of source to-do %s may record owner abandonment", r.ParentID)
+			return fmt.Errorf("only the supervisor of source to-do %s may record owner abandonment", r.ParentID())
 		}
 		if !s.canReviewLedger(ctx, self, parent, parent.Supervision) && !(parent.DoneAt != nil && s.canReviewLedger(ctx, self, t, t.Supervision)) {
 			sup, allowed := s.findingsTakeoverSupervisor(ctx, self, parent)
 			if !allowed {
-				return fmt.Errorf("only the supervisor of source to-do %s may record owner abandonment", r.ParentID)
+				return fmt.Errorf("only the supervisor of source to-do %s may record owner abandonment", r.ParentID())
 			}
-			takeoverParents[r.ParentID] = sup
+			takeoverParents[r.ParentID()] = sup
 		}
-		if d.CreatedAt.Before(r.Finding.ReportedAt.Truncate(time.Microsecond)) {
+		if d.CreatedAt.Before(r.Finding().ReportedAt.Truncate(time.Microsecond)) {
 			return errors.New("the owner decision predates the received finding")
 		}
 	}
 	for _, r := range received {
 		var changed bool
-		takeoverSup := takeoverParents[r.ParentID]
-		_, _, err := s.updateSupervisionGuarded(ctx, r.ParentID, func(parent Todo) bool {
+		takeoverSup := takeoverParents[r.ParentID()]
+		_, _, err := s.updateSupervisionGuarded(ctx, r.ParentID(), func(parent Todo) bool {
 			child, ok := s.todoNow(t.ID)
 			if verifyOwnerCancelIntentScope(s, t.ID, d) != nil {
 				return false
@@ -181,7 +182,7 @@ func (s *Service) recordFollowUpAbandonment(ctx context.Context, self string, t 
 				return false
 			}
 			for i := range v.Investigation.Items {
-				if f := &v.Investigation.Items[i]; f.ID == r.Finding.ID && f.ReportedAt.Equal(r.Finding.ReportedAt) && f.BindingVersion == r.Finding.BindingVersion && f.investigationFinding == r.Finding.investigationFinding && slices.Equal(f.Disposition.followUpIDs(), r.Finding.Disposition.followUpIDs()) {
+				if f := &v.Investigation.Items[i]; f.ID == r.Finding().ID && f.ReportedAt.Equal(r.Finding().ReportedAt) && f.BindingVersion == r.Finding().BindingVersion && f.InvestigationFinding == r.Finding().InvestigationFinding && slices.Equal(f.Disposition.FollowUpIDs(), r.Finding().Disposition.FollowUpIDs()) {
 					if f.OwnerAbandonments == nil {
 						f.OwnerAbandonments = map[string]db.TodoDecisionRow{}
 					}
@@ -223,7 +224,7 @@ func recoverOwnerCancelTodo(ctx context.Context, s *Service, id, reason string, 
 		},
 		func() (Todo, int64, bool, bool, bool) {
 			b, ok := s.todoNow(id)
-			return b, b.StateRevision, b.isConcern(), b.DoneAt == nil, ok
+			return b, b.StateRevision, b.IsConcern(), b.DoneAt == nil, ok
 		},
 		func(base Todo) (string, bool, error) { return evalManualClose(ctx, s, id, base, false) },
 		func(base Todo) error {
@@ -247,7 +248,7 @@ func recoverOwnerCancelTodo(ctx context.Context, s *Service, id, reason string, 
 			}
 			var childSup *db.TodoSupervisionRow
 			if base.Supervision != nil {
-				r := base.Supervision.row(id)
+				r := base.Supervision.Row(id)
 				childSup = &r
 			}
 			sources, ok := followUpSourceRows(s, id)
@@ -261,19 +262,19 @@ func recoverOwnerCancelTodo(ctx context.Context, s *Service, id, reason string, 
 			s.todos.mu.Lock()
 			for _, srcRow := range updatedSources {
 				if parent := s.todos.todos[srcRow.TodoID]; parent != nil {
-					next := supervisionFromRow(srcRow)
+					next := todobook.SupervisionFromRow(srcRow)
 					// The audit projection predates the private assignment identity.
 					if prior := parent.Supervision; prior != nil && prior.Supervisor == next.Supervisor && prior.SupervisorSource == next.SupervisorSource {
-						next.transferID = prior.transferID
+						next.TransferID = prior.TransferID
 					}
 					if s.todos.history.Cold(srcRow.TodoID) {
-						s.todos.history.SetHandoff(srcRow.TodoID, next.handoffOnly())
+						s.todos.history.SetHandoff(srcRow.TodoID, next.HandoffOnly())
 					} else {
 						if parent.Supervision != nil {
-							next.Progress = ownCopy(parent.Supervision.Progress)
+							next.Progress = todobook.OwnCopy(parent.Supervision.Progress)
 						}
 						parent.Supervision = next
-						parent.resetReopenedUserCheck(time.Time{})
+						parent.ResetReopenedUserCheck(time.Time{})
 					}
 					mutatedIDs = append(mutatedIDs, srcRow.TodoID)
 				}

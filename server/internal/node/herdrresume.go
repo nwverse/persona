@@ -13,11 +13,14 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
 	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
 	herdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/launchhook"
+	mprobe "github.com/nwverse/persona/server/internal/node/machineops/probe"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/secgate"
 	"github.com/nwverse/persona/server/internal/node/secgate/readonlyreport"
 	"github.com/nwverse/persona/server/internal/nodeclient"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // Herdr resume_argv reporting: herdr restarts panes with its bare built-in command,
@@ -25,9 +28,6 @@ import (
 // construction, quoting, version gate and report state machine live in
 // agentexec/termhost/herdr; this file keeps the historical node names as aliases
 // and thin Node-bound delegates.
-
-// resumeSource is the reporter Persona sends resume_argv as (a custom source: herdr's own integration keeps its own).
-const resumeSource = herdr.ResumeSource
 
 // agentLaunch is what an agent in a pane was started with; the core exports the
 // shape (Launch) with unexported fields. The alias keeps launch maps/call sites unchanged.
@@ -56,17 +56,12 @@ func windowsRestoreShells(home string) []string {
 	return windowsPaneShellDecision(true, "", nil, classicherdr.TerminalDefaultShell(home))
 }
 
-// maxResumeArgv is herdr's resume_argv total-length limit (agent_resume.rs, v0.9.5).
-const maxResumeArgv = herdr.MaxResumeArgv
-
 // Keep alias credentials out of herdr's persisted command: a restore re-reads the launcher words via the same resolver
 // as a file-based start.
 func (n *Node) herdrCodexLauncher(name string, q func(string) string) string {
-	launcherCache.Lock()
-	words := launcherCache.codex[name]
-	launcherCache.Unlock()
+	words, _ := mprobe.DefaultDiscovery.CodexArgv(name)
 	managed := ""
-	if _, ok := n.managedLauncher(name); ok {
+	if _, ok := n.managed.Launcher(name); ok {
 		managed = q(n.bin) + " launch " + q(name)
 	}
 	return codexstart.RestoreLauncher(name, words, managed, q)
@@ -96,7 +91,7 @@ func herdrCodexRestore(args []string) (codexStartFile, error) {
 			return readonlyreport.RequestHerdrReissue(context.Background(), nodeclient.Dial, key, session, pane)
 		},
 		func() string { exe, _ := os.Executable(); return exe },
-		func(format string, a ...any) { codexStartNotef(os.Stderr, format, a...) },
+		func(format string, a ...any) { codexstart.StartNotef(os.Stderr, format, a...) },
 	))
 	if err != nil {
 		return codexStartFile{}, err
@@ -149,19 +144,13 @@ func (n *Node) backfillResume(agents []host.Agent) {
 		return
 	}
 	herdr.Backfill(resumeBuildDeps{n: n}, agents, h, cursor.EIsCursorSessionID, func(id, launcher, recordedCwd, paneCwd string) (string, string) {
-		return claude.DriftResumeInfo(n.claudeTranscript(id, true), n.home, launcher, recordedCwd, paneCwd, n.isAssistantSession(id), n.transcriptMeta, n.claudePinsOtherProfile, claudeProjectName, sameScopePath)
+		return claude.DriftResumeInfo(n.claudeTranscript(id, true), n.home, launcher, recordedCwd, paneCwd, n.isAssistantSession(id), n.transcriptMeta, n.claudePinsOtherProfile, nodeassistant.W122GuestClaudeProjectName, sameScopePath)
 	})
-}
-
-// backfillMode wraps the core mode decider with the sessionState shape; the
-// node-owned read-only/explicit rule is injected from secgate.
-func backfillMode(kind string, st sessionState) string {
-	return herdr.BackfillMode(kind, st.AppMode, st.AppModeExplicit, st.DispatchReadonly, validModes(st.AppMode, "") == nil, secgate.BackfillClaudeMode)
 }
 
 // followClaudeResumeMode is the Node binding for the core launch-map arbitration/report.
 func (n *Node) followClaudeResumeMode(id, mode string, pick bool) {
-	herdr.FollowClaudeResumeMode(resumeBuildDeps{n: n}, id, mode, pick)
+	herdr.FollowClaudeResumeMode(resumeBuildDeps{n: n}, n.state, id, mode, pick)
 }
 
 // noteAgyConversationMode records the companion row the core says is missing.
@@ -170,10 +159,6 @@ func (n *Node) noteAgyConversationMode(paneSessionID, conversation, mode string)
 		n.state.startAgyCompanion(id, st, mode)
 	}
 }
-
-// resumeLocks is the per-pane report turn-taker; the body lives in the
-// execution-domain core (termhost/herdr/resume_core.go).
-type resumeLocks = herdr.ResumeLocks
 
 // resumeBuildDeps adapts the Node's resume command construction and report
 // orchestration capabilities to the execution-domain herdr.BuildDeps /
@@ -245,7 +230,7 @@ func (d resumeBuildDeps) PSPane(shells ...string) bool       { return powerShell
 
 func (d resumeBuildDeps) ValidModes(mode, effort string) error { return validModes(mode, effort) }
 func (d resumeBuildDeps) PlanThenFlags(mode, then string) string {
-	return planThenFlags(mode, then)
+	return secgate.PlanThenFlags(mode, then, proto.PermissionModes)
 }
 func (d resumeBuildDeps) OmpKnownFile(id string) string { return d.n.ompKnownFile(id) }
 func (d resumeBuildDeps) LocalInvocation(program string, q func(string) string) string {
@@ -316,7 +301,7 @@ func (d resumeBuildDeps) RefuseBareResumeArgv() []string {
 	return launchhook.RefuseBareResumeArgv()
 }
 func (d resumeBuildDeps) IsManagedLauncher(name string) bool {
-	_, ok := d.n.managedLauncher(name)
+	_, ok := d.n.managed.Launcher(name)
 	return ok
 }
 
@@ -414,33 +399,6 @@ func (d resumeBuildDeps) RestorePersonaTab(ctx context.Context, h herdr.ResumeRe
 }
 
 func (d resumeBuildDeps) IsDispatchReadonly(id string) bool { return d.n.isDispatchReadonly(id) }
-
-// Mode rules live in node/secgate; the core calls them through these ports so it never imports node.
-func (d resumeBuildDeps) ClaudeStartMode(mode string, readonly bool) string {
-	return secgate.ClaudeStartMode(mode, readonly)
-}
-func (d resumeBuildDeps) StoredClaudeMode(mode string, readonly bool) string {
-	return secgate.StoredClaudeMode(mode, readonly)
-}
-func (d resumeBuildDeps) BackfillClaudeMode(appMode string, explicit, readonly, valid bool) string {
-	return secgate.BackfillClaudeMode(appMode, explicit, readonly, valid)
-}
-
-func (d resumeBuildDeps) UpdateClaudeStoredMode(id, storedMode string) {
-	if d.n.state == nil {
-		return
-	}
-	d.n.state.update(id, func(st *sessionState) bool {
-		if st.Launcher == "" {
-			return false
-		}
-		changed := preserveOrClearPlanThen(st, "", storedMode, storedMode == "plan")
-		if st.AppMode != storedMode || !st.AppModeExplicit {
-			st.AppMode, st.AppModeExplicit, changed = storedMode, true, true
-		}
-		return changed
-	})
-}
 
 // --- RecoveryDeps: pane_not_found recycle seams ---------------------------
 

@@ -62,7 +62,8 @@ func W122GuestSessionFlag(d W122GuestFlagDeps, subagentSep, id string, visitor b
 	if directOK && match(direct) {
 		return true
 	}
-	if visitorListed {
+	// The prebound Codex visitor ID identifies a visitor only. A router needs its own profile.
+	if visitor && visitorListed {
 		return true
 	}
 	return provisionalOK && match(provisional)
@@ -173,19 +174,18 @@ func W122GuestRuntimeMayAsk(d W122GuestProcessDeps, ctx context.Context, h any, 
 
 // W122GuestKnownSessionsDeps supplies the session-id snapshots sessionsBefore merges.
 type W122GuestKnownSessionsDeps interface {
-	StateSessionIDs() []string
 	NodeSessionIDs() (agents, codexWaiting []string)
 	RuntimeSessionIDs() []string
 }
 
 // W122GuestSessionsBefore snapshots every session id the node knows before a
 // runtime start, used to distinguish pre-existing owner sessions.
-func W122GuestSessionsBefore(d W122GuestKnownSessionsDeps, capture bool) map[string]bool {
+func W122GuestSessionsBefore(d W122GuestKnownSessionsDeps, stateIDs func() []string, capture bool) map[string]bool {
 	if !capture {
 		return nil
 	}
 	known := map[string]bool{}
-	for _, id := range d.StateSessionIDs() {
+	for _, id := range stateIDs() {
 		known[id] = true
 	}
 	agents, waiting := d.NodeSessionIDs()
@@ -247,16 +247,18 @@ type W122GuestStartDeps interface {
 	W122GuestOwnerDeps
 	AbortGuestStartIfUnattested(pending any) (string, bool)
 	AttestedGuestSessionOf(pending any) (string, bool)
-	RevokeGuestState(id, kind string)
 	CloseRuntimeSession(ctx context.Context, h any, id string)
 }
 
 // W122GuestAbortUnattestedGuest aborts an unattested guest start and closes its
 // runtime session when the session is not an existing owner session.
-func W122GuestAbortUnattestedGuest(d W122GuestStartDeps, ctx context.Context, h, pending any, revokeKind string) {
+func W122GuestAbortUnattestedGuest(d W122GuestStartDeps, rows guestRevoker, ctx context.Context, h, pending any, revokeKind string) {
+	if pending == nil {
+		return
+	}
 	if sid, ok := d.AbortGuestStartIfUnattested(pending); ok && sid != "" && !W122GuestIsKnownOwnerSession(d, pending, sid) {
 		if revokeKind != "" {
-			d.RevokeGuestState(sid, revokeKind)
+			rows.RevokeGuest(sid, revokeKind, "")
 		}
 		d.CloseRuntimeSession(ctx, h, sid)
 	}
@@ -264,14 +266,14 @@ func W122GuestAbortUnattestedGuest(d W122GuestStartDeps, ctx context.Context, h,
 
 // W122GuestVerifyAttestedGuestStart validates the attested start against the
 // advertised session and aborts/revokes/closes on mismatch.
-func W122GuestVerifyAttestedGuestStart(d W122GuestStartDeps, ctx context.Context, h, pending any, s proto.Session, revokeKind string) error {
+func W122GuestVerifyAttestedGuestStart(d W122GuestStartDeps, rows guestRevoker, ctx context.Context, h, pending any, s proto.Session, revokeKind string) error {
 	attestedID, attested := d.AttestedGuestSessionOf(pending)
 	return nodekit.CheckAttestedGuestStart(attestedID, attested, s.SessionID, s.PermissionMode,
 		func() (string, bool) { return d.AbortGuestStartIfUnattested(pending) },
 		func(sid string) bool { return W122GuestIsKnownOwnerSession(d, pending, sid) },
 		func(sid string) {
 			if revokeKind != "" {
-				d.RevokeGuestState(sid, revokeKind)
+				rows.RevokeGuest(sid, revokeKind, "")
 			}
 		},
 		func(sid string) { d.CloseRuntimeSession(ctx, h, sid) })
@@ -279,7 +281,8 @@ func W122GuestVerifyAttestedGuestStart(d W122GuestStartDeps, ctx context.Context
 
 // W122GuestStartProfile chooses the profile a start asks assistantProfileSelection
 // for: the asked one, or the legacy meeting-room profile for a new room start
-// on a node without session scope.
+// on a node without session scope. A private profile is a new config directory with no login in it (no credentials, no
+// settings.json with a gateway's token), and the room answered every question "Not logged in".
 func W122GuestStartProfile(asked, guestKind string, resume, hasSessionScope bool) string {
 	if !resume && asked == "" && !hasSessionScope && guestKind == execassistant.GuestMeeting {
 		return "legacy"

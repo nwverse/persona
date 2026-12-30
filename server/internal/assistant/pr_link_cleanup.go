@@ -7,7 +7,9 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/repository"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
+	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistant/todo/topology"
 	"github.com/nwverse/persona/server/internal/db"
 )
@@ -20,7 +22,7 @@ func prLinkRoles(rows []repository.TaskRepository) map[string]string {
 			if link.Kind != "pull_request" {
 				continue
 			}
-			if key := normalizePRKey(link.CanonicalURL); key != "" {
+			if key := taskapp.NormalizePRURL(link.CanonicalURL); key != "" {
 				role, _ := repository.NormalizeLinkRole(link.Role)
 				out[key] = role
 			}
@@ -63,7 +65,7 @@ func prLinkEditDelta(before, after repository.TaskSet, explicit []prLinkEditInpu
 		if link.Kind != "pull_request" || role != repository.LinkRoleReference {
 			return
 		}
-		if key := normalizePRKey(link.CanonicalURL); key != "" {
+		if key := taskapp.NormalizePRURL(link.CanonicalURL); key != "" {
 			removed[key], lostDelivery[key] = true, true
 		}
 	}
@@ -137,7 +139,7 @@ func (s *Service) deleteExcludedPRFollowups(ctx context.Context, id string, excl
 	}
 	var failures error
 	for _, sub := range subs {
-		if sub.TodoID == id && excluded[normalizePRKey(sub.PRURL)] {
+		if sub.TodoID == id && excluded[taskapp.NormalizePRURL(sub.PRURL)] {
 			if err := st.DeletePRFollowup(ctx, sub.ID); err != nil {
 				failures = errors.Join(failures, err)
 			}
@@ -177,7 +179,7 @@ func (s *Service) reopenStaleTodoDoneDependents(ctx context.Context, prerequisit
 	var candidates []string
 	for _, id := range dependents {
 		candidate, ok := s.todoNow(id)
-		if !ok || candidate.DoneAt != nil || candidate.Cancelled() || todoHasActiveAgent(candidate) {
+		if !ok || candidate.DoneAt != nil || candidate.Cancelled() || todobook.TodoHasActiveAgent(candidate) {
 			continue
 		}
 		rows, err := st.ListTodoBlockersByTodo(ctx, id)

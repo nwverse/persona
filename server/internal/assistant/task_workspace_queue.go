@@ -5,9 +5,11 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/managedworkspace"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -66,30 +68,13 @@ func (s *Service) taskWaitsAfter(t PlanTask, targetID string) bool {
 	if targetID == "" {
 		return false
 	}
-	s.todos.mu.RLock()
-	defer s.todos.mu.RUnlock()
-	queue := cleanIDs(t.After)
-	if todoID := firstNonEmpty(t.TodoID, t.ReuseTodo); todoID != "" {
-		if td := s.todos.todos[todoID]; td != nil {
-			queue = cleanIDs(slices.Concat(queue, td.After))
-		}
-	}
-	seen := map[string]bool{}
-	for len(queue) > 0 {
-		id := queue[len(queue)-1]
-		queue = queue[:len(queue)-1]
-		if id == targetID {
-			return true
-		}
-		if seen[id] {
-			continue
-		}
-		seen[id] = true
-		if dep := s.todos.todos[id]; dep != nil {
-			queue = append(queue, dep.After...)
-		}
-	}
-	return false
+	return s.todos.waitsAfter(firstNonEmpty(t.TodoID, t.ReuseTodo), t.After, targetID)
+}
+
+func (b *todoBook) waitsAfter(todoID string, after []string, targetID string) bool {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return todobook.WaitsAfter(b.todos, todoID, after, targetID)
 }
 
 func (s *Service) workspaceWaitReason(ctx context.Context, machine, cwd, ownerID, ownerTitle string) string {
@@ -208,6 +193,7 @@ type workspaceQueueCandidate struct {
 	conversation string
 	task         PlanTask
 	todo         Todo
+	prevQueue    *TaskQueue
 }
 
 // drainWorkspaceQueue is called when the folder cwd on machine may have been let go. Occupancy is folder overlap
@@ -334,13 +320,15 @@ func (w *workspaceQueueCandidate) Ready(ctx context.Context, machine string) boo
 }
 
 func (w *workspaceQueueCandidate) SaveClaim(ctx context.Context) bool {
-	claimed := *w.task.Queue
+	prev := *w.task.Queue
+	claimed := prev
 	claimed.Claimed = true
 	claimed.Blockers = nil
 	claimed.NextAt = time.Now().UTC()
 	if !w.s.replaceTaskQueue(ctx, w.task, &claimed, queueCAS) {
 		return false
 	}
+	w.prevQueue = &prev
 	w.task.Queue = &claimed
 	return true
 }
@@ -354,8 +342,23 @@ func (w *workspaceQueueCandidate) ShowOwner(ctx context.Context, machine, id, ti
 
 func (w *workspaceQueueCandidate) Start(ctx context.Context, machine string, finished func()) {
 	t := w.task
+	prev := w.prevQueue
+	if prev == nil && t.Queue != nil {
+		prevCopy := *t.Queue
+		prevCopy.Claimed = false
+		prev = &prevCopy
+	}
+	attempted := &atomic.Bool{}
+	t.launchAttempted = attempted
 	w.s.logf("task %s: workspace %s on %s is free; dequeuing FIFO waiter", t.TodoID, t.Queue.Workspace.Path, machine)
-	w.s.startPlanTaskAsync(t.planID, w.conversation, t.planIndex, t, t.Queue.Retry, finished)
+	w.s.startPlanTaskAsync(t.planID, w.conversation, t.planIndex, t, t.Queue.Retry, func() {
+		if finished != nil {
+			finished()
+		}
+		if prev != nil {
+			releaseOrphanedQueueClaim(w.s, t, *prev, attempted.Load())
+		}
+	})
 }
 
 // onTodoWorkspaceReleased handles a to-do that completed, was accepted/cancelled, failed, or was deleted:
@@ -513,34 +516,22 @@ func (s *Service) sweepWorkspaceQueues(ctx context.Context) {
 	}
 }
 
+func (b *todoBook) stoppedHolders(machine string, sessions []proto.Session) []TodoAgent {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return todobook.StoppedHolders(b.todos, machine, sessions)
+}
+
 // drainStoppedWorkspaceHolders runs on machine's session list: an Agent of an open to-do whose session has just ended
 // (listed, and every row naming it stopped or archived) no longer holds its folder (taskAgentHoldsWorkspace), though
 // its to-do stays open and nothing releases it. The waiters that folder blocked are drained on that transition only
 // (the workspace owner remembers the previous list), so a list push costs no plan scan otherwise.
 func (s *Service) drainStoppedWorkspaceHolders(ctx context.Context, machine string, list []proto.Session) {
-	var ended []managedworkspace.StoppedHolder
-	s.todos.mu.RLock()
-	for _, t := range s.todos.todos {
-		if t.DoneAt != nil || t.Cancelled() {
-			continue
-		}
-		for _, a := range t.Agents {
-			if a.MachineID != machine || a.Cwd == "" || a.ReleasedAt != nil || a.DismissedAt != nil || a.StartError != "" {
-				continue
-			}
-			listed, live := false, false
-			for _, c := range list {
-				if sessionNamesID(c, a.SessionID) {
-					listed = true
-					live = live || !(c.Archived || switchStopped(c))
-				}
-			}
-			if listed && !live {
-				ended = append(ended, managedworkspace.Stopped(a.SessionID, a.Cwd))
-			}
-		}
+	holders := s.todos.stoppedHolders(machine, list)
+	ended := make([]managedworkspace.StoppedHolder, 0, len(holders))
+	for _, holder := range holders {
+		ended = append(ended, managedworkspace.Stopped(holder.SessionID, holder.Cwd))
 	}
-	s.todos.mu.RUnlock()
 	drain := s.tasks.workspaces.NewlyStopped(machine, ended)
 	if len(drain) == 0 {
 		return

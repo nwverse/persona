@@ -10,6 +10,7 @@ import (
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/localpath"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexask"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -331,7 +332,7 @@ func (n *Node) liveCodexHomeReady(id string, deadline time.Time, pass *rolloutRo
 		// the Codex registry. The normal transcript lookup revalidates that
 		// path; it needs no inferred home or new public identity here.
 		n.mu.Lock()
-		path := n.paths[id]
+		path := n.localTranscripts.Paths().Path(id)
 		n.mu.Unlock()
 		return path != ""
 	}
@@ -601,6 +602,15 @@ func (c codexCLI) contextSources(s *proto.Session, detail bool) (profile, transc
 	return c.n.codexHomeOf(s.SessionID), transcriptPath, nil, nil
 }
 
+// fillWindow keeps the window the Codex service/rollout recorded: the managed launcher catalog must not overwrite
+// the native value.
+func (codexCLI) fillWindow(*proto.Session, *agyRound) {}
+
+// findRollout is this source's current rollout path for the session.
+func (c codexCLI) findRollout(id string, pass *listRound) string {
+	return c.n.codexPathIn(id, pass.rolloutFacts())
+}
+
 // codexPaneRow is the row of a live Codex pane, of the thread in home.
 type codexPaneRow struct {
 	*listedPane
@@ -680,8 +690,8 @@ func (r *codexPaneRow) dialog(string) string {
 
 // settled shows what the thread's app-server suggests to send next.
 func (r *codexPaneRow) settled() {
-	if s := &r.s; nodeassistant.CodexAppServerSuggestionEligible(s.Suggestion, s.CodexRoute, codexRouteAppServer, s.Status) {
-		if s.Suggestion = r.n.suggests.Text(r.id); s.Suggestion == "" && r.n.suggests.Pending(r.id) {
+	if s := &r.s; nodeassistant.CodexAppServerSuggestionEligible(s.Suggestion, s.CodexRoute, codexdaemon.RouteAppServer, s.Status) {
+		if s.Suggestion = r.n.listPolicy.Suggestions().Text(r.id); s.Suggestion == "" && r.n.listPolicy.Suggestions().Pending(r.id) {
 			s.SetNativeSuggestionPending(true)
 		}
 	}
@@ -712,7 +722,7 @@ func (r *codexPaneRow) archived() bool {
 func (r *codexPaneRow) decorated() {
 	// A node restart loses in-memory picks. Only a native model change in this
 	// terminal's rollout can supersede its launch choice, never a reply's model.
-	if s, at := &r.s, r.meta.codexModelSwitchAt; s.CodexRoute == codexRouteTerminal && s.RequestedModel != nil &&
+	if s, at := &r.s, r.meta.codexModelSwitchAt; s.CodexRoute == codexdaemon.RouteTerminal && s.RequestedModel != nil &&
 		!at.IsZero() && s.Model == r.meta.model && s.Model != *s.RequestedModel {
 		if st, ok := r.n.state.personaStart(r.id); ok && !at.Before(st.StartedAt) {
 			model := r.meta.model

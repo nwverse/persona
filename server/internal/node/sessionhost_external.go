@@ -142,7 +142,7 @@ func (rh *RuntimeHost) releaseSlotAgy(c *agyCompanion) bool {
 	if err != nil {
 		return false
 	}
-	cursor, ok := r.HandOff(runnerHandoverWithin)
+	cursor, ok := r.HandOffLive(runnerHandoverWithin)
 	if !ok {
 		return false
 	}
@@ -617,12 +617,12 @@ func decodeExternalAdapterState(blob []byte) (externalAdapterTarget, []byte, err
 // wrapped in the adapter's protocol version, target and revision.
 type externalRunner struct{}
 
-func (externalRunner) handOff(dataDir string, p *nodeassistant.Process, cursor uint64, gp runnerLeases) ([]byte, error) {
+func (externalRunner) handOff(dataDir string, p *nodeassistant.Process, cursor uint64) ([]byte, error) {
 	v, ok := externalTargets.Load(p.ID())
 	if !ok {
 		return nil, errors.New("no external adapter target recorded")
 	}
-	record, err := claudeRunner{}.handOff(dataDir, p, cursor, gp)
+	record, err := claudeRunner{}.handOff(dataDir, p, cursor)
 	if err != nil {
 		return nil, err
 	}

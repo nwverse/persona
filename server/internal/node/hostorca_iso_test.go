@@ -207,8 +207,8 @@ func TestOrcaIsolatedWorktreeCreateRemove(t *testing.T) {
 	if w == nil {
 		t.Fatalf("Orca does not list the new worktree at %s as one Persona may remove", created.Path)
 	}
-	n := &Node{home: o.Home, paths: map[string]string{}, panes: panes.SeededForTest(nil, map[string]host.Agent{}, nil),
-		panePIDs: map[string]panePID{}, state: newState(), cdirs: newClaudeDirs()}
+	n := &Node{home: o.Home, panes: panes.SeededForTest(nil, map[string]host.Agent{}, nil),
+		panePIDs: map[string]panePID{}, state: newState()}
 	n.hosts = host.NewRegistry(o.h)
 	res, done, err := n.orcaAgentWorktreeRemove(ctx, o.h, w, false, false)
 	if err != nil || !done || !res.Removed || res.BranchDeleted {
@@ -408,8 +408,8 @@ func TestOrcaIsolatedFolderProjectWorktree(t *testing.T) {
 	}
 	o.terminalGone(t, "the task's terminal closed", func(term orcart.Terminal) bool { return term.PaneKey() == tab.Pane.ID })
 
-	n := &Node{home: o.Home, paths: map[string]string{}, panes: panes.SeededForTest(nil, map[string]host.Agent{}, nil),
-		panePIDs: map[string]panePID{}, state: newState(), cdirs: newClaudeDirs()}
+	n := &Node{home: o.Home, panes: panes.SeededForTest(nil, map[string]host.Agent{}, nil),
+		panePIDs: map[string]panePID{}, state: newState()}
 	n.hosts = host.NewRegistry(o.h)
 	res, err := n.worktreeRemove(ctx, "orca", created.Path, false, false)
 	if err != nil || !res.Removed || res.BranchDeleted {
@@ -450,10 +450,11 @@ func (o *orcaIso) node(t *testing.T, companion ...proto.Session) *Node {
 	n.hosts = host.NewRegistry(o.h)
 	n.eng.name = proto.EngineOrca
 	n.panePIDs, n.modes, n.driving = map[string]panePID{}, map[string]sessionModes{}, map[string]bool{}
-	n.files, n.metas, n.bgScans = map[string]*transcript.File{}, map[string]quickMeta{}, map[string]*bgScan{}
+	n.localTranscripts.Files().Replace(map[string]*transcript.File{})
+	n.transcriptMetaCache.ClearMetaAndScans()
 	n.runtimes = newRuntimeRegistry()
 	c := n.runtimes.add(nil)
-	c.ready, c.hello.Runtime = true, agyAgent
+	readyAs(c, agyAgent, "")
 	n.runtimes.setSessions(c, companion)
 	return n
 }

@@ -195,12 +195,10 @@ func TestCodexStaleBlockedClearedByActiveRollout(t *testing.T) {
 		state:   &stateFile{},
 		codices: newCodexRegistry(),
 		panes:   panes.SeededForTest(nil, map[string]host.Agent{sid: {Agent: "codex", PaneID: "w2:p4", Cwd: dir, AgentStatus: proto.StatusBlocked, Attention: "waiting"}}, nil),
-		paths:   map[string]string{sid: rollout},
-		pathsAt: map[string]time.Time{sid: now},
-		metas:   map[string]quickMeta{},
-		bgScans: map[string]*bgScan{},
 	}
 
+	n.localTranscripts.Paths().Replace(map[string]string{sid: rollout}, nil)
+	n.localTranscripts.Paths().ReplaceTimestamps(map[string]time.Time{sid: now})
 	// Within the 10s grace window after blocked began, keep StatusBlocked so real prompts are not masked.
 	if row := paneRow(t, n, sid); row.Status != proto.StatusBlocked {
 		t.Fatalf("within grace window: got %q, want blocked", row.Status)
@@ -234,7 +232,7 @@ func TestCodexStaleBlockedClearedByActiveRollout(t *testing.T) {
 		t.Fatal(err)
 	}
 	n.mu.Lock()
-	delete(n.metas, rollout)
+	n.transcriptMetaCache.Metas().Delete(rollout)
 	n.blockedAt[sid] = now.Add(-15 * time.Second)
 	n.mu.Unlock()
 	if row := paneRow(t, n, sid); row.Status != proto.StatusBlocked {
@@ -251,7 +249,7 @@ func TestCodexStaleBlockedClearedByActiveRollout(t *testing.T) {
 		t.Fatal(err)
 	}
 	n.mu.Lock()
-	delete(n.metas, rollout)
+	n.transcriptMetaCache.Metas().Delete(rollout)
 	n.blockedAt[sid] = now.Add(-25 * time.Second)
 	n.mu.Unlock()
 	if row := paneRow(t, n, sid); row.Status != proto.StatusBlocked {
@@ -284,15 +282,13 @@ func TestCodexVisibleApprovalWithQuestionHistoryAndActivityKeepsBlocked(t *testi
 		state:   &stateFile{},
 		codices: newCodexRegistry(),
 		panes:   panes.SeededForTest(nil, map[string]host.Agent{sid: {Agent: "codex", PaneID: "w2:p4", Cwd: dir, AgentStatus: proto.StatusBlocked, Attention: "waiting"}}, nil),
-		paths:   map[string]string{sid: rollout},
-		pathsAt: map[string]time.Time{sid: now},
-		metas:   map[string]quickMeta{},
-		bgScans: map[string]*bgScan{},
 		blockedAt: map[string]time.Time{
 			sid: now.Add(-25 * time.Second),
 		},
 	}
 
+	n.localTranscripts.Paths().Replace(map[string]string{sid: rollout}, nil)
+	n.localTranscripts.Paths().ReplaceTimestamps(map[string]time.Time{sid: now})
 	// Visible TUI approval must keep StatusBlocked even with newer open-turn rollout activity after blockedAt.
 	if row := paneRow(t, n, sid); row.Status != proto.StatusBlocked {
 		t.Fatalf("visible approval with rollout activity: got %s, want blocked", row.Status)

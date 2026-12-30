@@ -140,12 +140,16 @@ type Curator struct {
 	// Fast-Path (RunFast) and mark_wrong/restore append to live-delta.jsonl WITHOUT acquiring runMu.
 	runMu sync.Mutex
 	// fastMu serializes concurrent RunFast invocations against each other without ever contending on runMu.
-	fastMu         sync.Mutex
-	forgetMu       sync.Mutex
-	forgetEpoch    uint64
-	forgottenEpoch map[string]uint64
-	authReadEpoch  map[string]uint64
-	hooksMu        sync.RWMutex
+	fastMu          sync.Mutex
+	fastOuterMu     sync.Mutex   // serializes the optional yesterday + today RunFast sequence
+	fastArmRequired atomic.Bool  // one 0 -> enabled transition advances existing cursors without model calls
+	fastPending     atomic.Int64 // owner-speaking units left for the next fast run
+	fastSweptDay    string       // previous day whose unfinished fast units were checked in this process
+	forgetMu        sync.Mutex
+	forgetEpoch     uint64
+	forgottenEpoch  map[string]uint64
+	authReadEpoch   map[string]uint64
+	hooksMu         sync.RWMutex
 	// cfgMu is a leaf lock protecting concurrent reads and hot-reload updates to Cfg.
 	// Invariants:
 	//   - Never acquire any other lock or invoke external callbacks while holding cfgMu.
@@ -1158,6 +1162,9 @@ func (c *Curator) unit(ctx context.Context, kind string, e wire.KBEntry, day str
 }
 
 func (c *Curator) unitWithResolutions(ctx context.Context, kind string, e wire.KBEntry, day string, resolutions *[]recordingDirtyResolution) (u Unit, ok bool, err error) {
+	if kind == srcs.KindMemory {
+		return Unit{}, false, nil
+	}
 	if kind == "recordings" {
 		return c.recordingUnitWithResolutions(ctx, e, day, true, resolutions)
 	}
@@ -1275,6 +1282,7 @@ func parseChatDayLines(meta kbsrc.Meta, msgs []wire.KBDayMessage) []norm.Line {
 		// A line under the user's name that an agent wrote is not the user's: it is relabelled here, once, so the
 		// triage, the checks and the prompts all see it as someone else's.
 		l := voice.Relabel(norm.Parse(m.N, m.Text))
+		l.AutomatedAuthor = m.AuthorType == wire.KBAuthorTypeBot || m.AuthorType == wire.KBAuthorTypeApp
 		// With sent.read, the hub marks archived messages Persona sent in the user's name: keep them as context
 		// under Ghost so AI-drafted sends are never taken for the user's own words.
 		if m.SentBy != "" && l.Speaker == norm.Me {

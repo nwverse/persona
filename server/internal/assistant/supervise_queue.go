@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp/roundbind"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -94,7 +95,7 @@ func (s *Service) renderQueuedDigest(ctx context.Context, to string, list []prom
 		level = supervisionInfo
 	}
 	list = sortEntries(supervisequeue.CoalesceAgentSendReplyEntries(joinTurnReports(list)))
-	return supervisequeue.RenderSuperviseDigest(level, list, leader, background, here.Prompt.ContextDedup(here.promptAutonomous()), fresh, to != here.Main && !leader, escalatedIn(list), askedIn(list), s.quietModeOn(ctx), int(askHoldFor.Minutes()), sigEscalated, sigLeaderStuck, sigOverdue, sigParkedDue, sigParkDecided, sigRecheck, sigUndecidable, sigOwnerCannot, sigCardlessWait, sigInbox)
+	return supervisequeue.RenderSuperviseDigest(level, list, leader, background, here.Prompt.ContextDedup(here.Permissions.SavedAutonomous()), fresh, to != here.Main && !leader, escalatedIn(list), askedIn(list), s.quietModeOn(ctx), int(askHoldFor.Minutes()), sigEscalated, sigLeaderStuck, sigOverdue, sigParkedDue, sigParkDecided, sigRecheck, sigUndecidable, sigOwnerCannot, sigCardlessWait, sigInbox)
 }
 
 // joinTurnReports delegates to supervisequeue.JoinTurnReports.
@@ -124,10 +125,10 @@ func (s *Service) recheckDigestTo(ctx context.Context, cfg Settings, g supervise
 	if g.TaskResultID != "" {
 		return g.To
 	}
-	if g.To != "" || t.Supervision.assigned() || s.independentFollowup(cfg, g) {
+	if g.To != "" || t.Supervision.Assigned() || s.independentFollowup(cfg, g) {
 		return s.digestTo(ctx, cfg, g)
 	}
-	if !ok || t.Supervision == nil || t.Supervision.Supervisor == "" || t.Supervision.Supervisor == cfg.Main || t.Supervision.state(t) == reviewNeedsUser && g.Kind != sigAllStopped {
+	if !ok || t.Supervision == nil || t.Supervision.Supervisor == "" || t.Supervision.Supervisor == cfg.Main || t.Supervision.StateOf(t) == todobook.ReviewNeedsUser && g.Kind != sigAllStopped {
 		return cfg.Main
 	}
 	switch g.Kind {
@@ -184,7 +185,7 @@ func (s *Service) legacySupervisionAllStaleFor(ctx context.Context, cfg Settings
 	}
 	for _, id := range ids {
 		t, ok := s.todoNow(id)
-		if !ok || t.closedForGood() || (t.Supervision != nil && t.Supervision.assigned() && s.effectiveSupervisor(ctx, cfg, t) != to) {
+		if !ok || t.ClosedForGood() || (t.Supervision != nil && t.Supervision.Assigned() && s.effectiveSupervisor(ctx, cfg, t) != to) {
 			continue
 		}
 		return false
@@ -278,7 +279,7 @@ func (s *Service) toldTargetLocked(ctx context.Context, from, target string, e p
 	}
 	source, _ := digestFingerprint(e, alt)
 	var review, reviewHash, epoch string
-	if g.Kind == sigReview {
+	if g.Kind == supervisequeue.SigReview {
 		g.Recipient = target
 		review, reviewHash = digestFingerprint(e, g)
 	}
@@ -356,7 +357,7 @@ func (s *Service) recheckQueuedDigestAtDetailed(ctx context.Context, to string, 
 	} else {
 		signals = mergeSignals(nil, signals)
 	}
-	ctx = supervisequeue.WithQueuedNoticeBatch(ctx, signals)
+	ctx = supervisequeue.WithQueuedNoticeBatch(ctx, turnSaidBatch(signals))
 	for _, g := range signals {
 		if s.externalRunFollowUpPaused(ctx, g) {
 			continue // the outbox still owns the follow-up
@@ -463,6 +464,7 @@ func (s *Service) recheckQueuedDigestAtDetailed(ctx context.Context, to string, 
 					clearSignalDriftCheck(&g)
 				}
 			}
+			g.RenderedDetail = supervisequeue.ReceiptDetail(e)
 			groups[target] = append(groups[target], g)
 			entries[target] = append(entries[target], e)
 		}
@@ -529,7 +531,7 @@ func (s *Service) recheckQueuedDigestAtDetailed(ctx context.Context, to string, 
 			if gm.Kind == sigAllStopped {
 				gm.hold = gm.hold.RememberRoute(target, here.BackgroundSupervisor)
 			}
-			if gm.Recipient != "" && gm.Recipient != target && (gm.Kind == sigReview ||
+			if gm.Recipient != "" && gm.Recipient != target && (gm.Kind == supervisequeue.SigReview ||
 				gm.Kind == sigFailed && target == here.BackgroundSupervisor && s.independentFollowup(here, g)) {
 				gm.Recipient = target
 			}
@@ -640,7 +642,7 @@ func (s *Service) restoreDrainedWakeSignals(ctx context.Context, deferred []supe
 	if len(deferred) == 0 {
 		return
 	}
-	s.turnsUntold(ctx, deferred)
+	s.tasks.turns.RetractTold(ctx, turnReceipts(deferred))
 	for i := range deferred {
 		deferred[i].queuedCopy, deferred[i].batchTo, deferred[i].batchUntil = false, "", time.Time{}
 	}
@@ -674,7 +676,7 @@ func (s *Service) noteToldSignals(ctx context.Context, to string, msg relayMsg, 
 	relayID := relayMsgID(to, msg)
 	for _, g := range signals {
 		if g.Kind == sigFailed && !g.Remedying && s.isBackground(ctx, to) && s.independentFollowup(s.settings(ctx), g) {
-			if t, ok := s.todoNow(g.Todo); ok && t.failedStart() && !t.DoneAt.After(g.failedGeneration()) {
+			if t, ok := s.todoNow(g.Todo); ok && t.FailedStart() && !t.DoneAt.After(g.failedGeneration()) {
 				if g.To == to {
 					s.rememberLegacyBackground(to, []superviseSignal{g})
 				}
@@ -722,7 +724,7 @@ func (s *Service) raiseRewound(ctx context.Context, _ string, raw json.RawMessag
 
 // agentAway says the Agent g names is still one of t's, and its computer does not answer. What was listed before it went off is no answer.
 func (s *Service) agentAway(ctx context.Context, t Todo, g superviseSignal) bool {
-	if !slices.ContainsFunc(t.Agents, func(a TodoAgent) bool { return a.active() && a.SessionID == g.Session }) {
+	if !slices.ContainsFunc(t.Agents, func(a TodoAgent) bool { return a.Active() && a.SessionID == g.Session }) {
 		return false
 	}
 	list, _, complete, err := s.sessionsMutedWithCompleteness(ctx, g.Machine)
@@ -735,7 +737,7 @@ func (s *Service) agentAway(ctx context.Context, t Todo, g superviseSignal) bool
 func (s *Service) rewoundEntry(ctx context.Context, g superviseSignal, web string) (prompts.SuperviseEntry, bool, bool) {
 	t, _ := s.todoNow(g.Todo)
 	agents := s.taskAgents(ctx, t)
-	agents = currentTaskAgents(agents, supersededAgents(t, agents))
+	agents = todobook.CurrentTaskAgents(agents, todobook.SupersededAgents(t, agents))
 	if g.Todo == "" { // it is about a direction's own conversation
 		if closed, known := (&directionIdleHost{Base: s, s: s}).Closed(ctx, g.RaisedBy); closed || !known {
 			return prompts.SuperviseEntry{}, false, !known

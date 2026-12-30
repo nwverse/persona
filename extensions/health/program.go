@@ -46,7 +46,7 @@ type Options struct {
 	WorkoutTasks devices.WorkoutTaskPort
 	DeviceID     string
 
-	// Background enables the runtime-admission probe and the two resident
+	// Background enables the runtime-admission probe and the resident
 	// loops. Program sets it; focused root tests can inject Qualify and short
 	// poll intervals without opening a real hub.
 	Background       bool
@@ -73,19 +73,21 @@ type service struct {
 	location  *time.Location
 
 	accessProvided bool
+	init           *ext.Init // which contributions are on, for this run
 	quickKnown     bool
 	quickSupported bool
 
-	lifecycleMu sync.Mutex
-	drainMu     sync.Mutex
-	business    ext.DrainGate
-	runtimeMu   sync.RWMutex
-	runContext  context.Context
-	hub         *ext.Hub
-	httpClient  *ext.HubHTTPClient
-	loops       *loopGeneration
-	loopsPaused bool
-	drainEpoch  uint64
+	lifecycleMu  sync.Mutex
+	drainMu      sync.Mutex
+	business     ext.DrainGate
+	runtimeMu    sync.RWMutex
+	runContext   context.Context
+	hub          *ext.Hub
+	offlineCache *offlineCacheStore
+	httpClient   *ext.HubHTTPClient
+	loops        *loopGeneration
+	loopsPaused  bool
+	drainEpoch   uint64
 
 	assembly         uint64
 	runtimeEligible  bool
@@ -101,6 +103,10 @@ type service struct {
 	hostInstallation string
 	// hostState caches the host-owned enablement/notification gate.
 	hostState healthStatePort
+	// Only completed, approved writes are remembered, with a digest of the
+	// host arguments instead of a copy of health data.
+	writeMu   sync.Mutex
+	writeRuns map[wire.MCPToolRequestID]healthWriteRun
 
 	// Tests replace the worker bodies to observe generation joining without
 	// constructing a full record store. Production leaves them nil.
@@ -118,7 +124,6 @@ func newService(options Options) *service {
 		intake:   options.Intake,
 		strength: options.Strength,
 		archive:  options.Archive,
-		devices:  options.Devices,
 
 		location:         time.UTC,
 		accessProvided:   options.Access != nil,
@@ -136,6 +141,7 @@ func newService(options Options) *service {
 	if svc.registry == nil {
 		svc.registry = healthapi.NewRegistry()
 	}
+	svc.setDevices(options.Devices)
 	return svc
 }
 
@@ -216,7 +222,7 @@ func (svc *service) initializeFeatures(_ context.Context, init *ext.Init, hub *e
 	notifyGranted := init != nil && slices.Contains(init.Granted.Hub, "notify")
 	if notifier == nil && notifyGranted {
 		if client, err := init.HubHTTPClient(); err == nil {
-			notifier = &hubReminderNotifier{client: client, locale: locale}
+			notifier = &hubReminderNotifier{client: client, locale: locale, offers: svc.offers}
 		}
 	}
 
@@ -353,6 +359,7 @@ func (svc *service) initializeFeatures(_ context.Context, init *ext.Init, hub *e
 	svc.mu.Lock()
 	svc.hubLocale = locale
 	svc.location = location
+	svc.init = init
 	svc.quickKnown = init != nil
 	svc.quickSupported = quickCapabilitySupported(capabilities)
 	svc.mu.Unlock()

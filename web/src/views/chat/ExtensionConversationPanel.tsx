@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useId, useRef, useState, useSyncExternalStore, type KeyboardEvent, type ReactNode } from "react";
+import { lazy, Suspense, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore, type KeyboardEvent, type ReactNode } from "react";
 import { t } from "../../i18n";
 import {
   hasBoundConversation,
@@ -6,14 +6,16 @@ import {
   type ConversationContextSummary,
   type ExtensionConversation,
 } from "../../lib/extension-conversation";
+import { createEphemeralChat } from "../../lib/extension-conversation-api";
 import { sessionTitle } from "../../lib/format";
 import { useComposition } from "../../lib/ime";
 import { getSession, useStore } from "../../lib/store";
-import { Button, Collapse, Loading } from "../../ui/atoms";
+import { Button, Collapse, Loading, toast } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
 import { PanelHeader } from "../../ui/PanelHeader";
 import "./ExtensionConversationPanel.css";
 
+const LazyArchive = lazy(() => import("./ReadOnlyChatView").then((m) => ({ default: m.ReadOnlyChatView })));
 const LazyChatView = lazy(() => import("../shell/chat/ChatView").then((m) => ({ default: m.ChatView })));
 
 type ActionKind = "sendDraft" | "startNew" | "reconnect" | "retry";
@@ -116,8 +118,11 @@ export default function ExtensionConversationPanel({
   renderChat,
 }: ExtensionConversationPanelProps) {
   const { draft, binding } = useSyncExternalStore(conversation.subscribe, conversation.getSnapshot);
+  const ephemeral = useMemo(() => createEphemeralChat(conversation, () => toast(t("lib-api.turn_outcome_uncertain"), "error")), [conversation]);
   const bound = hasBoundConversation(binding) ? binding : null;
   const session = useStore(() => (bound ? getSession(bound.mid, bound.sid) : undefined));
+  const archived = bound?.status === "archived" || session?.archived === true;
+  const waiting = binding.status === "sending" || binding.status === "processing" || binding.status === "loading";
   const rootRef = useRef<HTMLDivElement>(null);
   const mountedRef = useRef(true);
   const draftId = useId();
@@ -137,7 +142,7 @@ export default function ExtensionConversationPanel({
   useEffect(() => {
     setFeedback(null);
     setBusyAction(null);
-  }, [conversation.key, binding.status]);
+  }, [conversation, binding.status]);
 
   // Move keyboard focus into the panel shell on open when focus was blurred or remained behind a sheet,
   // without focusing a text input (which would unexpectedly raise a phone's soft keyboard).
@@ -160,7 +165,7 @@ export default function ExtensionConversationPanel({
     handler: (() => Promise<ConversationBinding | void>) | undefined,
     unavailableMessage: string,
   ) => {
-    if (busyAction !== null) return;
+    if (busyAction !== null || archived || waiting) return;
     if (!handler) {
       setFeedback({ tone: "info", message: unavailableMessage });
       return;
@@ -233,9 +238,11 @@ export default function ExtensionConversationPanel({
     }
   };
 
+  // Select a single transcript owner. The archive cannot mount the composer, including a custom one.
+  const Transcript = archived ? LazyArchive : LazyChatView;
   const chatView = bound ? (
     <div className="ext-collab-chat-host" data-extension-conversation-chat={`${bound.mid}/${bound.sid}`}>
-      {renderChat ? (
+      {!archived && renderChat ? (
         renderChat({
           mid: bound.mid,
           sid: bound.sid,
@@ -245,8 +252,9 @@ export default function ExtensionConversationPanel({
         })
       ) : (
         <Suspense fallback={<div className="ext-collab-chat-loading"><Loading /></div>}>
-          <LazyChatView
-            key={`${bound.mid}/${bound.sid}`}
+          <Transcript
+            key={JSON.stringify([conversation.draftKey, bound.mid, bound.sid])}
+            ephemeral={ephemeral}
             mid={bound.mid}
             sid={bound.sid}
             embedded
@@ -269,11 +277,13 @@ export default function ExtensionConversationPanel({
         <span className="ext-collab-sheet-handle-bar" />
       </div>
       <PanelHeader icon="chat" title={headerTitle} subtitle={subtitle} onClose={onClose} />
-      <ScopeSummaryBar context={context} titleShownInHeader={titleShownInHeader} />
+      {binding.status !== "revoked" && <ScopeSummaryBar context={context} titleShownInHeader={titleShownInHeader} />}
 
-      {bound ? (
+      {binding.status === "revoked" ? (
+        <div role="alert" className="ext-collab-body">{t("sidepanel.ext_revoked")}</div>
+      ) : bound ? (
         <>
-          {bound.status === "archived" && (
+          {archived && (
             <div className="ext-collab-banner" role="status" data-ext-collab-state="archived">
               <div className="ext-collab-banner-row">
                 <div className="ext-collab-banner-copy">
@@ -282,18 +292,13 @@ export default function ExtensionConversationPanel({
                   </span>
                   <span>{t("sidepanel.ext_archived_notice")}</span>
                 </div>
-                <Button
-                  size="sm"
-                  tone="secondary"
-                  icon="compose"
-                  busy={busyAction === "startNew"}
-                  disabled={busyAction !== null && busyAction !== "startNew"}
-                  onClick={handleStartNew}
-                >
-                  {t("sidepanel.ext_start_new")}
-                </Button>
               </div>
-              {feedback && <InlineFeedback feedback={feedback} />}
+            </div>
+          )}
+          {!archived && draft && (
+            <div className="ext-collab-dock">
+              <label htmlFor={draftId} className="text-label text-ink-2">{t("sidepanel.ext_unsent")}</label>
+              <textarea id={draftId} className="ext-collab-textarea" rows={2} value={draft} readOnly />
             </div>
           )}
           {chatView}
@@ -353,7 +358,7 @@ export default function ExtensionConversationPanel({
                     tone="secondary"
                     icon="compose"
                     busy={busyAction === "startNew"}
-                    disabled={busyAction !== null && busyAction !== "startNew"}
+                    disabled={!draft.trim() || busyAction !== null}
                     onClick={handleStartNew}
                   >
                     {t("sidepanel.ext_start_new")}
@@ -363,7 +368,12 @@ export default function ExtensionConversationPanel({
               </div>
             )}
 
-            {binding.status !== "unbound" && binding.status !== "invalidated" && (
+            {binding.status !== "unbound" && binding.status !== "invalidated" && (waiting ? (
+              <div className="ext-collab-stage" role="status">
+                <Loading label={binding.status === "loading" ? t("chat-chatview.loading_chat") :
+                  t(binding.status === "processing" ? "chat-segmentview.processing" : "chat-segmentview.sending")} />
+              </div>
+            ) : (
               <div
                 className="ext-collab-card"
                 role={binding.status === "unsupported" && binding.reason ? "alert" : "status"}
@@ -399,12 +409,12 @@ export default function ExtensionConversationPanel({
                 </div>
                 {feedback && <InlineFeedback feedback={feedback} />}
               </div>
-            )}
+            ))}
           </div>
 
           <div className="ext-collab-dock">
             {binding.status === "unbound" && feedback && <InlineFeedback feedback={feedback} />}
-            {binding.status !== "unbound" && (
+            {!waiting && binding.status !== "unbound" && (
               <div className="ext-collab-dock-note">
                 <Icon name="pencil" size={12} />
                 <span>{t("sidepanel.ext_draft_preserved")}</span>
@@ -413,11 +423,13 @@ export default function ExtensionConversationPanel({
             <div className="ext-collab-composer">
               <label className="sr-only" htmlFor={draftId}>{t("sidepanel.ext_draft_label")}</label>
               <textarea
+                autoComplete="off"
                 id={draftId}
                 className="ext-collab-textarea"
                 rows={3}
                 placeholder={t("sidepanel.ext_draft_placeholder")}
                 value={draft}
+                readOnly={waiting || Boolean(binding.turn_id) || busyAction !== null}
                 onChange={(event) => conversation.setDraft(event.target.value)}
                 {...ime.handlers}
                 onBlur={ime.onBlur}

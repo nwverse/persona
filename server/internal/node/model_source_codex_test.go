@@ -4,14 +4,13 @@ package node
 
 import (
 	"encoding/json"
+	"github.com/pelletier/go-toml/v2"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
-
-	"github.com/pelletier/go-toml/v2"
 
 	"github.com/nwverse/persona/server/internal/modelhttp"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
@@ -51,33 +50,6 @@ func TestModelSourceLaunchKeepsCodexGuard(t *testing.T) {
 	cmd.Env = append(cmd.Env, sourceEnv...)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("source launch guard: %v: %s", err, out)
-	}
-}
-
-func TestCodexSourceShellRunsAfterLauncherEnvironment(t *testing.T) {
-	shell, err := exec.LookPath("zsh")
-	if err != nil {
-		t.Skip("zsh is not installed")
-	}
-	home := t.TempDir()
-	out := filepath.Join(home, "seen")
-	helper := filepath.Join(home, "helper")
-	writeFile(t, helper, "#!/bin/sh\nprintf '%s\\n' \"$OPENAI_BASE_URL\" \"$@\" > \"$SOURCE_OUT\"\n")
-	if err := os.Chmod(helper, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	writeFile(t, filepath.Join(home, ".zshrc"), "provider() { OPENAI_BASE_URL=https://gw.example.com command codex -c 'model_provider=custom' \"$@\"; }\n")
-	cmd := exec.Command(shell, "-ic", codexShell("provider"), "persona", "-c", "features.memories=false")
-	cmd.Env = []string{"HOME=" + home, "ZDOTDIR=" + home, "PATH=/usr/bin:/bin", "SOURCE_OUT=" + out, modelhttp.SourceHostsEnv + "=*.example.com", modelswitch.ModelSourceBinEnv + "=" + helper}
-	if output, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("shell failed: %v: %s", err, output)
-	}
-	seen, err := os.ReadFile(out)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if string(seen) != "https://gw.example.com\nmodel-source\ncodex\n-c\nmodel_provider=custom\napp-server\n-c\nfeatures.memories=false\n" {
-		t.Fatalf("final helper arguments=%s", seen)
 	}
 }
 

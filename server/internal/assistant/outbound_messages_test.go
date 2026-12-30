@@ -22,6 +22,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
+	"github.com/nwverse/persona/server/internal/assistant/settings/savedtest"
 	"github.com/nwverse/persona/server/internal/assistant/settings/standing"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
@@ -160,7 +161,7 @@ func TestOutboundInboxAutomaticSendAndRevocation(t *testing.T) {
 	// The send tells the conversation in the background (tellSoon), and that prompt opens its next processing turn.
 	// The later suggestion below belongs to that turn: finish the delivery first; the item's delivery lock waits for
 	// one already under way.
-	h.Service.deliverNotes(ctx, it)
+	h.Service.deliverNotes(ctx, h.Service.inbox.inboxRef(it))
 	if w := serve(h.Service, "DELETE", "/api/v1/assistant/standing-authorizations/sa_messages", ""); w.Code != 200 {
 		t.Fatalf("revoke: %d %s", w.Code, w.Body)
 	}
@@ -1955,7 +1956,7 @@ func TestMessageSendPairedGroupBot(t *testing.T) {
 			switch tc {
 			case "failed probe", "approval":
 				setSettings(t, s, func(v *Settings) {
-					v.Main, v.MachineID, v.OrchestrationPolicy = "s1", "server", orchestrationAutonomous
+					v.Main, v.MachineID, v.Permissions = "s1", "server", savedtest.Autonomous(v.Permissions)
 				})
 				if !s.autonomousCaller(t.Context(), "server", "s1").Allowed() {
 					t.Fatal("expected a trusted caller")
