@@ -24,6 +24,15 @@ func OpenTask(row *Todo) bool {
 	return row != nil && row.DoneAt == nil
 }
 
+// OpenSessionTask copies the open row bound to the session.
+func OpenSessionTask(rows map[string]*Todo, active map[[2]string]string, machine, session string) (Todo, bool) {
+	row := rows[active[[2]string{machine, session}]]
+	if !OpenTask(row) {
+		return Todo{}, false
+	}
+	return CopyTodo(row), true
+}
+
 // OpenParked reports whether the open row is currently parked.
 func OpenParked(row *Todo) bool {
 	return row != nil && row.DoneAt == nil && row.Supervision.Parking() != nil

@@ -40,6 +40,17 @@ func AroundIDs(rows map[string]*Todo, children map[string]map[string]struct{}, h
 	})
 }
 
+// AffectedByMachines expands the active run heads on machines through child/parent graph.
+func AffectedByMachines(rows map[string]*Todo, children map[string]map[string]struct{}, active map[[2]string]string, machines map[string]bool) map[string]bool {
+	heads := map[string]bool{}
+	for key, id := range active {
+		if machines[key[0]] {
+			heads[id] = true
+		}
+	}
+	return AroundIDs(rows, children, heads)
+}
+
 // DetailNeighborhood returns subtree/parent ids and copied rows for the tree projection.
 func DetailNeighborhood(rows map[string]*Todo, children map[string]map[string]struct{}, id string, directions bool) (map[string]bool, []Todo) {
 	row := rows[id]

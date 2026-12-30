@@ -247,9 +247,5 @@ func (s *Service) todoOfSession(ctx context.Context, machine, sid string) (Todo,
 func (b *todoBook) openSessionTask(machine, sid string) (Todo, bool) {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
-	t := b.todos[b.activeBySession[[2]string{machine, sid}]]
-	if !todobook.OpenTask(t) {
-		return Todo{}, false
-	}
-	return todobook.CopyTodo(t), true
+	return todobook.OpenSessionTask(b.todos, b.activeBySession, machine, sid)
 }

@@ -151,13 +151,7 @@ func (s *Service) todosOnRuns(machines map[string]bool) map[string]bool {
 func (b *todoBook) affectedByMachines(machines map[string]bool) map[string]bool {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
-	heads := map[string]bool{}
-	for key, id := range b.activeBySession {
-		if machines[key[0]] {
-			heads[id] = true
-		}
-	}
-	return todobook.AroundIDs(b.todos, b.childrenByTodo, heads)
+	return todobook.AffectedByMachines(b.todos, b.childrenByTodo, b.activeBySession, machines)
 }
 
 func (b *todoBook) aroundIDs(heads map[string]bool) map[string]bool {
