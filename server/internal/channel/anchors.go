@@ -1,4 +1,4 @@
-package channelroute
+package channel
 
 import (
 	"cmp"
@@ -29,6 +29,16 @@ func anchorKey(machine, session string) string {
 func AnchorID(contribution, message string) string {
 	digest := sha256.Sum256(fmt.Appendf(nil, "%q:%q", contribution, message))
 	return fmt.Sprintf("%x", digest[:16])
+}
+
+// StoredAnchors returns the retained replies to one conversation, newest first.
+// A transfer must account for every topic sharing the conversation.
+func StoredAnchors(anchors Anchors, machine, session string) []assistantwire.ChannelAnchor {
+	saved, ok := anchors[anchorKey(machine, session)]
+	if !ok {
+		return nil
+	}
+	return append([]assistantwire.ChannelAnchor{saved.ChannelAnchor}, saved.Previous...)
 }
 
 func (anchors Anchors) Lookup(machine, session string) (assistantwire.ChannelAnchor, bool) {

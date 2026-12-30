@@ -9,7 +9,6 @@ import (
 	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/channelpace"
-	"github.com/nwverse/persona/server/internal/assistant/channelroute"
 	channelbook "github.com/nwverse/persona/server/internal/assistant/conversation/channels"
 	directionowner "github.com/nwverse/persona/server/internal/assistant/conversation/direction"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/direction/directiontest"
@@ -2104,9 +2103,9 @@ func keepRuns(s *Service, now func() time.Time, runs ...*channel.Run) *channelbo
 // storedChannels is what the store keeps of the channels' state, storedChannelPrefs of each one's settings.
 type (
 	storedChannels struct {
-		Runs          []*channel.Run       `json:"runs"`
-		Seen          map[string][]string  `json:"seen"`
-		ChannelAnchor channelroute.Anchors `json:"channel_anchor"`
+		Runs          []*channel.Run      `json:"runs"`
+		Seen          map[string][]string `json:"seen"`
+		ChannelAnchor channel.Anchors     `json:"channel_anchor"`
 	}
 	storedChannelPrefs struct {
 		Target       *channel.Target              `json:"target"`
