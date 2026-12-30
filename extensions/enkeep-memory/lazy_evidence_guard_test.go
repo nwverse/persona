@@ -61,7 +61,7 @@ func TestNoDirectLazyEvidenceAccess(t *testing.T) {
 		},
 		// History commit stages freshly synthesized entries before they enter State.
 		"history_wiring.go": {
-			"CommitHistoryUnit": "validates freshly produced history entries prior to store insertion",
+			"planHistoryUnitCommit": "validates freshly produced history entries prior to store insertion",
 		},
 		// Memory profiler intentionally measures resident in-memory Evidence slice sizes and runs offline simulation.
 		"memprof.go": {

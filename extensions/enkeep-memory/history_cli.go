@@ -20,6 +20,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"sort"
 	"strings"
 	"time"
 
@@ -317,17 +318,24 @@ func historyPurgeCmd(args []string) error {
 	return printHistoryJSON(rep)
 }
 
+func checkHistoryWriteGuards(st *store.Store, cmd string) error {
+	if pending, _ := st.LiveDelta().PendingUpTo(); len(pending) > 0 {
+		return fmt.Errorf("refusing %s: %d pending event(s) in live-delta.jsonl; drain pending live-delta events before running", cmd, len(pending))
+	}
+	if len(st.S.ClaimsReread) > 0 || len(st.S.ClaimsRereadBackups) > 0 {
+		return fmt.Errorf("refusing %s: authoritative claims re-read state is non-empty (claims_reread=%d, claims_reread_backups=%d); complete or resume the daily pass before running", cmd, len(st.S.ClaimsReread), len(st.S.ClaimsRereadBackups))
+	}
+	return nil
+}
+
 func runHistoryPurge(stateDir string, dryRun bool) (*historyPurgeReport, error) {
 	dir := strings.TrimSpace(stateDir)
 	st, err := store.Open(dir)
 	if err != nil {
 		return nil, fmt.Errorf("open state: %w", err)
 	}
-	if pending, _ := st.LiveDelta().PendingUpTo(); len(pending) > 0 {
-		return nil, fmt.Errorf("refusing history-purge: %d pending event(s) in live-delta.jsonl; drain pending live-delta events before purging", len(pending))
-	}
-	if len(st.S.ClaimsReread) > 0 || len(st.S.ClaimsRereadBackups) > 0 {
-		return nil, fmt.Errorf("refusing history-purge: authoritative claims re-read state is non-empty (claims_reread=%d, claims_reread_backups=%d); complete or resume the daily pass before purging", len(st.S.ClaimsReread), len(st.S.ClaimsRereadBackups))
+	if err := checkHistoryWriteGuards(st, "history-purge"); err != nil {
+		return nil, err
 	}
 	rep := &historyPurgeReport{Command: "history-purge", DryRun: dryRun, StateDir: dir}
 	if dryRun {
@@ -400,31 +408,58 @@ func runHistoryPurge(stateDir string, dryRun bool) (*historyPurgeReport, error) 
 	return rep, nil
 }
 
-// historyReplayReport is the history-replay JSON document.
-type historyReplayReport struct {
-	Command string                     `json:"command"`
-	DryRun  bool                       `json:"dry_run"`
-	Month   string                     `json:"month"`
-	AsOf    string                     `json:"as_of,omitempty"`
-	Report  *history.ReplayMonthReport `json:"report"`
-	Note    string                     `json:"note,omitempty"`
+// historyReplayOptions configures one zero-model replay run.
+type historyReplayOptions struct {
+	AsOf        string
+	Apply       bool
+	UndoJournal string
 }
 
-// historyReplayCmd: enkeep-memory history-replay -state <data dir> -month YYYY-MM [-dry-run] [-as-of YYYY-MM-DD]
+// historyReplayReport is the history-replay JSON document.
+type historyReplayReport struct {
+	Command          string                     `json:"command"`
+	DryRun           bool                       `json:"dry_run"`
+	Apply            bool                       `json:"apply"`
+	Month            string                     `json:"month"`
+	AsOf             string                     `json:"as_of,omitempty"`
+	Report           *history.ReplayMonthReport `json:"report"`
+	Added            int                        `json:"added"`
+	Merged           int                        `json:"merged"`
+	Skipped          int                        `json:"skipped"`
+	SkippedUnchanged int                        `json:"skipped_unchanged"`
+	SkippedProtected int                        `json:"skipped_protected"`
+	EntryIDsAdded    []string                   `json:"entry_ids_added"`
+	EntryIDsMerged   []string                   `json:"entry_ids_merged"`
+	UndoJournal      string                     `json:"undo_journal,omitempty"`
+	Note             string                     `json:"note,omitempty"`
+}
+
+// historyReplayCmd: enkeep-memory history-replay -state <data dir> -month YYYY-MM [-dry-run] [-apply] [-as-of YYYY-MM-DD] [-undo-journal <path>]
 //
 // Re-projects and re-settles every archived raw answer of one month with ZERO model
-// calls (reusing the archived extraction answers as input). It never writes state;
-// the structured counts let an operator verify a rule/settlement change before a
-// pilot recommit. -dry-run is accepted for CLI consistency; replay is read-only by
-// design.
+// calls (reusing the archived extraction answers as input). Default mode is dry-run
+// (read-only); with -apply it enforces live-delta and ClaimsReread guards, writes a
+// pre-write undo journal under <state>/history/undo/, persists changes through the
+// shared history commit planner, appends audit events, and saves state.json.
 func historyReplayCmd(args []string) error {
 	fs := flag.NewFlagSet("history-replay", flag.ContinueOnError)
 	stateDir := fs.String("state", "", "extension data directory containing the history/ sidecar")
 	month := fs.String("month", "", "archive month to replay, YYYY-MM")
 	asOf := fs.String("as-of", "", "deterministic settlement day YYYY-MM-DD (default: the engine epoch default)")
-	dryRun := fs.Bool("dry-run", false, "accepted for consistency; replay is always read-only")
+	dryRun := fs.Bool("dry-run", false, "preview add/merge/skip counts without writing state.json (default)")
+	apply := fs.Bool("apply", false, "write replayed changes to state.json with a pre-write undo journal")
+	undoJournal := fs.String("undo-journal", "", "optional custom path for the pre-write undo journal when -apply is set")
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+	dryRunExplicit := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "dry-run" {
+			dryRunExplicit = true
+		}
+	})
+	if dryRunExplicit && *dryRun && *apply {
+		return fmt.Errorf("conflicting flags: -dry-run=true and -apply=true cannot both be set")
 	}
 	dir := strings.TrimSpace(*stateDir)
 	if dir == "" {
@@ -440,7 +475,11 @@ func historyReplayCmd(args []string) error {
 			return fmt.Errorf("-as-of must be YYYY-MM-DD: %w", err)
 		}
 	}
-	rep, err := runHistoryReplay(dir, m, asOfDay, *dryRun)
+	rep, err := runHistoryReplayWithOptions(dir, m, historyReplayOptions{
+		AsOf:        asOfDay,
+		Apply:       *apply,
+		UndoJournal: strings.TrimSpace(*undoJournal),
+	})
 	if err != nil {
 		return err
 	}
@@ -448,6 +487,14 @@ func historyReplayCmd(args []string) error {
 }
 
 func runHistoryReplay(stateDir, month, asOf string, dryRun bool) (*historyReplayReport, error) {
+	_ = dryRun
+	return runHistoryReplayWithOptions(stateDir, month, historyReplayOptions{
+		AsOf:  asOf,
+		Apply: false,
+	})
+}
+
+func runHistoryReplayWithOptions(stateDir, month string, opts historyReplayOptions) (*historyReplayReport, error) {
 	dir := strings.TrimSpace(stateDir)
 	hs, err := history.Open(dir)
 	if err != nil {
@@ -457,19 +504,185 @@ func runHistoryReplay(stateDir, month, asOf string, dryRun bool) (*historyReplay
 	if err != nil {
 		return nil, fmt.Errorf("open state for slot population: %w", err)
 	}
+	if opts.Apply {
+		if err := checkHistoryWriteGuards(st, "history-replay"); err != nil {
+			return nil, err
+		}
+	}
 	rep, err := history.ReplayArchiveMonth(context.Background(), hs, month, history.ReplayOptions{
-		AsOf:       asOf,
+		AsOf:       opts.AsOf,
 		Population: historySlotPopulation{st: st},
 	})
 	if err != nil {
 		return nil, fmt.Errorf("replay month %s: %w", month, err)
 	}
-	return &historyReplayReport{
-		Command: "history-replay",
-		DryRun:  dryRun,
-		Month:   month,
-		AsOf:    asOf,
-		Report:  rep,
-		Note:    "zero-model read-only re-settlement; no state was written",
-	}, nil
+
+	out := &historyReplayReport{
+		Command:        "history-replay",
+		DryRun:         !opts.Apply,
+		Apply:          opts.Apply,
+		Month:          month,
+		AsOf:           opts.AsOf,
+		Report:         rep,
+		EntryIDsAdded:  []string{},
+		EntryIDsMerged: []string{},
+	}
+
+	st.Lock()
+	var pendingTombstones []entry.LineageTombstone
+	if snap := st.LiveDelta().Snapshot(); snap != nil {
+		pendingTombstones = snap.ActiveTombstones
+	}
+
+	overlay := make(map[string]*entry.Entry)
+	origAdded := make(map[string]bool)
+	origMerged := make(map[string]bool)
+	finalWrites := make(map[string]*entry.Entry)
+	preSnapshots := make(map[string]history.EntrySnapshot)
+	captureSnapshot := func(id string) error {
+		if _, ok := preSnapshots[id]; ok {
+			return nil
+		}
+		ex := st.S.Entries[id]
+		if ex == nil {
+			preSnapshots[id] = history.EntrySnapshot{ID: id, Existed: false}
+			return nil
+		}
+		fullEx, herr := st.HydrateEntryFullStrictLocked(id)
+		if herr != nil {
+			return fmt.Errorf("hydrate entry %s for undo snapshot: %w", id, herr)
+		}
+		ev, evErr := st.S.EntryEvidenceStrict(fullEx)
+		if evErr != nil {
+			return fmt.Errorf("read evidence for entry %s undo snapshot: %w", id, evErr)
+		}
+		cp := fullEx.Clone()
+		cp.Evidence = slices.Clone(ev)
+		preSnapshots[id] = history.EntrySnapshot{ID: id, Existed: true, Entry: cp}
+		return nil
+	}
+
+	for _, p := range rep.ProjectionsOut {
+		plan, perr := planHistoryUnitCommit(st, p, pendingTombstones, overlay)
+		if perr != nil {
+			st.Unlock()
+			return nil, fmt.Errorf("plan replay unit: %w", perr)
+		}
+		out.SkippedProtected += plan.SkippedProtected
+		out.SkippedUnchanged += plan.SkippedUnchanged
+		addedSet := make(map[string]bool, len(plan.AddedIDs))
+		for _, id := range plan.AddedIDs {
+			addedSet[id] = true
+		}
+		for _, e := range plan.ToWrite {
+			if addedSet[e.ID] {
+				// Enforce #43170 invariants on newly added history entries.
+				e.Status = entry.Candidate
+				e.Count = 0
+				for i := range e.Evidence {
+					e.Evidence[i].Era = entry.EraHistory
+				}
+			}
+			if _, existedInStore := st.S.Entries[e.ID]; !existedInStore {
+				origAdded[e.ID] = true
+			} else if !origAdded[e.ID] {
+				origMerged[e.ID] = true
+			}
+			if opts.Apply {
+				if serr := captureSnapshot(e.ID); serr != nil {
+					st.Unlock()
+					return nil, serr
+				}
+			}
+			overlay[e.ID] = e
+			finalWrites[e.ID] = e
+		}
+	}
+
+	for id := range origAdded {
+		out.EntryIDsAdded = append(out.EntryIDsAdded, id)
+	}
+	for id := range origMerged {
+		out.EntryIDsMerged = append(out.EntryIDsMerged, id)
+	}
+	sort.Strings(out.EntryIDsAdded)
+	sort.Strings(out.EntryIDsMerged)
+	out.Added = len(out.EntryIDsAdded)
+	out.Merged = len(out.EntryIDsMerged)
+	out.Skipped = out.SkippedProtected + out.SkippedUnchanged
+
+	if !opts.Apply {
+		st.Unlock()
+		out.Note = "dry run: zero-model replay; no state was written"
+		return out, nil
+	}
+
+	appliedIDs := make([]string, 0, len(finalWrites))
+	for id := range finalWrites {
+		appliedIDs = append(appliedIDs, id)
+	}
+	sort.Strings(appliedIDs)
+
+	if len(appliedIDs) == 0 {
+		st.Unlock()
+		out.Note = "apply mode: zero-model replay produced no state changes"
+		return out, nil
+	}
+
+	now := time.Now().UTC()
+	journalPath := opts.UndoJournal
+	if journalPath == "" {
+		journalPath = history.DefaultUndoJournalPath(hs, "replay", month, now)
+	}
+	snaps := make([]history.EntrySnapshot, 0, len(appliedIDs))
+	for _, id := range appliedIDs {
+		snaps = append(snaps, preSnapshots[id])
+	}
+	journal := &history.UndoJournal{
+		Op:         history.UndoOpReplay,
+		Month:      month,
+		CreatedAt:  now.Format(time.RFC3339Nano),
+		AppliedIDs: appliedIDs,
+		Snapshots:  snaps,
+	}
+	if jerr := history.WriteUndoJournal(journalPath, journal); jerr != nil {
+		st.Unlock()
+		return nil, fmt.Errorf("write pre-write undo journal: %w", jerr)
+	}
+
+	atStr := now.Format(time.RFC3339)
+	evs := make([]entry.Event, 0, len(appliedIDs))
+	for _, id := range appliedIDs {
+		e := finalWrites[id]
+		st.PutNewEntry(e)
+		kind := entry.EvObserve
+		detail := "history replay merge"
+		if origAdded[id] {
+			kind = entry.EvCreate
+			detail = "history replay add"
+		}
+		evs = append(evs, entry.Event{
+			V:      entry.EventVersionV2,
+			At:     atStr,
+			Run:    "history-replay",
+			Kind:   kind,
+			Entry:  id,
+			Detail: detail,
+			Patch:  entry.MarshalPatch(&entry.EventPatch{Entry: e.Clone()}),
+		})
+	}
+	st.MarkColdDirty(appliedIDs...)
+	if aerr := st.AppendEvents(evs...); aerr != nil {
+		st.Unlock()
+		return nil, fmt.Errorf("append history replay events: %w", aerr)
+	}
+	if serr := st.Save(); serr != nil {
+		st.Unlock()
+		return nil, fmt.Errorf("save state after history replay: %w", serr)
+	}
+	st.Unlock()
+
+	out.UndoJournal = journalPath
+	out.Note = "applied zero-model replay with pre-write undo journal; run with the extension stopped"
+	return out, nil
 }

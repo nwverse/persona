@@ -556,6 +556,97 @@ func (t *TypedQueue) compactLocked(r *queueReplay) (int, error) {
 	return len(lines), nil
 }
 
+// CleanQueueOptions controls a repeatable queue cleanup/compaction pass.
+type CleanQueueOptions struct {
+	Apply   bool
+	Compact bool
+	Reason  string
+	Match   func(QueueItem) bool
+}
+
+// CleanQueueReport reports deterministic counts for one queue clean/compact pass.
+type CleanQueueReport struct {
+	PendingBefore  int `json:"pending_before"`
+	PendingAfter   int `json:"pending_after"`
+	LinesBefore    int `json:"lines_before"`
+	SkippedCount   int `json:"skipped_count"`
+	CompactedLines int `json:"compacted_lines"`
+}
+
+// Clean optionally skips matching pending items (checking every durable append
+// before updating pending counts) and optionally compacts terminal events without
+// ever dropping un-matched pending items. When opts.Apply is false it is strictly
+// read-only and returns projected counts.
+func (t *TypedQueue) Clean(opts CleanQueueOptions) (CleanQueueReport, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	r, err := t.replayLocked()
+	if err != nil {
+		return CleanQueueReport{}, err
+	}
+	rep := CleanQueueReport{
+		PendingBefore: len(r.items),
+		LinesBefore:   r.lines,
+	}
+	var targets []QueueItem
+	if opts.Match != nil {
+		for _, it := range r.items {
+			if opts.Match(it) {
+				targets = append(targets, it)
+			}
+		}
+		sort.Slice(targets, func(i, j int) bool {
+			return QueueKey(targets[i].Chat, targets[i].Day, targets[i].Fingerprint) <
+				QueueKey(targets[j].Chat, targets[j].Day, targets[j].Fingerprint)
+		})
+	}
+	if !opts.Apply {
+		rep.SkippedCount = len(targets)
+		rep.PendingAfter = rep.PendingBefore - rep.SkippedCount
+		if opts.Compact {
+			rep.CompactedLines = (rep.LinesBefore + rep.SkippedCount) - rep.PendingAfter
+		}
+		return rep, nil
+	}
+	if len(targets) > 0 {
+		reason := opts.Reason
+		if reason == "" {
+			reason = "operator_clean"
+		}
+		at := nowRFC3339Nano()
+		for _, it := range targets {
+			ev := it
+			ev.Kind = QueueKindSkipped
+			ev.Reason = reason
+			ev.EventAt = at
+			if err := t.q.Enqueue(ev); err != nil {
+				t.refreshStatLocked()
+				rep.PendingAfter = len(r.items)
+				return rep, err
+			}
+			key := QueueKey(it.Chat, it.Day, it.Fingerprint)
+			delete(r.items, key)
+			r.removeIndex(key, it)
+			r.lines++
+			rep.SkippedCount++
+		}
+		t.refreshStatLocked()
+	}
+	linesBeforeCompact := r.lines
+	if opts.Compact {
+		kept, cerr := t.compactLocked(r)
+		if cerr != nil {
+			rep.PendingAfter = len(r.items)
+			return rep, cerr
+		}
+		rep.PendingAfter = kept
+		rep.CompactedLines = linesBeforeCompact - kept
+		return rep, nil
+	}
+	rep.PendingAfter = len(r.items)
+	return rep, nil
+}
+
 func nowRFC3339Nano() string {
 	return time.Now().UTC().Format(time.RFC3339Nano)
 }
