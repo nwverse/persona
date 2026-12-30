@@ -504,6 +504,26 @@ func TestOwnerChannelAppTurnOutboundUserConfirm(t *testing.T) {
 			hub.mu.Unlock()
 		}, "Wake mixed send", "Wake mixed send", true)
 
+		// 3p2. Verified owner opening with a non-user background Task notice present in page.Items even when
+		// TurnOrigin.UserItems omits it (e.g. older node) still fails closed.
+		assertExtAndMsgAsk(t, "mixed_non_user_task_notice_in_page_with_turn_origin", "lark-owner", func(t *testing.T, svc *assistant.Service, hub *autonomyTestHub, _ *autonomyMemStore) {
+			noteOwnerAppTurn(t, svc, hub, "lark-owner", "app-task-notice-1", "Send report")
+			hub.mu.Lock()
+			prev := hub.sessionItems
+			hub.sessionItems = func(device, sid string) (proto.TurnOriginPage, error) {
+				p, err := prev(device, sid)
+				if err != nil || sid != "lark-owner" || len(p.Items) == 0 {
+					return p, err
+				}
+				opening := p.Items[0]
+				taskNotice := proto.Item{ID: "line2#0", Role: "system", Kind: proto.KindNotice, Task: &proto.TaskNote{Kind: "shell", Status: "completed"}, Text: "shell finished"}
+				p.Items = append(p.Items, taskNotice)
+				p.TurnOrigin = &proto.TurnOrigin{Complete: true, Opening: &opening, UserItems: []proto.Item{opening}}
+				return p, nil
+			}
+			hub.mu.Unlock()
+		}, "Task notice mixed send", "Task notice mixed send", true)
+
 		// 3q. Live unattended scheduled round active before the transcript read fails closed.
 		assertExtAndMsgAsk(t, "live_unattended_scheduled_round", "lark-owner", func(t *testing.T, svc *assistant.Service, hub *autonomyTestHub, _ *autonomyMemStore) {
 			noteOwnerAppTurn(t, svc, hub, "lark-owner", "app-sched-round", "Send report")

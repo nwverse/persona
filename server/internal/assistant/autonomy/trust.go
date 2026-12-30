@@ -216,11 +216,14 @@ func itemHasNonOwnerProvenance(it proto.Item) bool {
 // from a latest turns=1 session.items response. It fails closed (returns nil, false) on partial/fallback
 // pages, incomplete or inconsistent TurnOrigin summaries, empty item lists, capped pages without a complete
 // TurnOrigin, non-interactive openings, or any item in the turn (regardless of Role) carrying Wake, Task,
-// Source, Injected, From, prompts.ItemSource, or hub-dispatched ClientMsgID provenance.
+// Source, Injected, From, prompts.ItemSource, or hub-dispatched ClientMsgID provenance — scanning both
+// TurnOrigin.UserItems and the latest turn of page.Items so older nodes whose TurnOrigin omits non-user
+// task/source/injected notices still fail closed.
 func TurnOriginPageHumanItems(page proto.TurnOriginPage, maxItems int) ([]proto.Item, bool) {
 	if page.Partial || page.Fallback || len(page.Items) == 0 {
 		return nil, false
 	}
+	_, pageTurn := turnread.SplitLastTurn(page.Items)
 	var turn []proto.Item
 	if page.TurnOrigin != nil {
 		if !page.TurnOrigin.Complete || page.TurnOrigin.Opening == nil || len(page.TurnOrigin.UserItems) == 0 {
@@ -235,12 +238,17 @@ func TurnOriginPageHumanItems(page proto.TurnOriginPage, maxItems int) ([]proto.
 		if itemHasNonOwnerProvenance(*opening) {
 			return nil, false
 		}
+		for _, it := range pageTurn {
+			if itemHasNonOwnerProvenance(it) {
+				return nil, false
+			}
+		}
 		turn = page.TurnOrigin.UserItems
 	} else {
 		if maxItems > 0 && len(page.Items) >= maxItems {
 			return nil, false
 		}
-		_, turn = turnread.SplitLastTurn(page.Items)
+		turn = pageTurn
 	}
 	if len(turn) == 0 {
 		return nil, false

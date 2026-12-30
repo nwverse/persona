@@ -326,8 +326,20 @@ func TestTurnOriginPageHumanItemsMatrixAndProperty(t *testing.T) {
 		{"mixed_non_user_task_denied", proto.TurnOriginPage{
 			Items: []proto.Item{u1, nonUserTask},
 		}, 10, false, 0},
+		{"mixed_non_user_task_in_page_items_with_turn_origin_denied", proto.TurnOriginPage{
+			Items:      []proto.Item{u1, nonUserTask},
+			TurnOrigin: &proto.TurnOrigin{Complete: true, Opening: &u1, UserItems: []proto.Item{u1}},
+		}, 10, false, 0},
+		{"mixed_non_user_task_in_turn_origin_denied", proto.TurnOriginPage{
+			Items:      []proto.Item{u1, nonUserTask},
+			TurnOrigin: &proto.TurnOrigin{Complete: true, Opening: &u1, UserItems: []proto.Item{u1, nonUserTask}},
+		}, 10, false, 0},
 		{"mixed_non_user_source_denied", proto.TurnOriginPage{
 			Items: []proto.Item{u1, nonUserSource},
+		}, 10, false, 0},
+		{"mixed_non_user_source_in_page_items_with_turn_origin_denied", proto.TurnOriginPage{
+			Items:      []proto.Item{u1, nonUserSource},
+			TurnOrigin: &proto.TurnOrigin{Complete: true, Opening: &u1, UserItems: []proto.Item{u1}},
 		}, 10, false, 0},
 		{"mixed_user_injected_denied", proto.TurnOriginPage{
 			Items: []proto.Item{u1, userInjected},
@@ -401,12 +413,13 @@ func TestTurnOriginPageHumanItemsMatrixAndProperty(t *testing.T) {
 			}
 		}
 
+		taintedInPageOnly := rapid.Bool().Draw(rt, "taintedInPageOnly")
 		taintedItem, hasTainted := makeTainted()
 		items := make([]proto.Item, itemCount)
 		for i := range items {
 			items[i] = u1
 		}
-		if hasTainted && itemCount > 0 && !hasOrigin {
+		if hasTainted && itemCount > 0 && (!hasOrigin || taintedInPageOnly) {
 			items = append(items, taintedItem)
 		}
 		page := proto.TurnOriginPage{Items: items, Partial: partial, Fallback: fallback}
@@ -415,7 +428,7 @@ func TestTurnOriginPageHumanItemsMatrixAndProperty(t *testing.T) {
 			for i := range userItems {
 				userItems[i] = u1
 			}
-			if hasTainted && userItemCount > 0 {
+			if hasTainted && userItemCount > 0 && !taintedInPageOnly {
 				userItems = append(userItems, taintedItem)
 			}
 			var opening *proto.Item
