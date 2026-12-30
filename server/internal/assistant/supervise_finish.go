@@ -4,10 +4,7 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
-	"errors"
-	"strings"
 	"time"
-	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/assistant/supervisepure"
 	"github.com/nwverse/persona/server/internal/db"
@@ -170,21 +167,10 @@ func (s *Service) quietInternalAcceptedReview(ctx context.Context, todoID string
 // toolSupervisionFinish records the caller's disposition in its persisted MCP result.
 // The transcript remains intact; clients fold the entire triage turn, not just its input.
 func (s *Service) toolSupervisionFinish(ctx context.Context, self string, args json.RawMessage) (string, error) {
-	var a struct {
-		Visibility string `json:"visibility"`
-		Summary    string `json:"summary"`
-	}
-	if err := json.Unmarshal(args, &a); err != nil {
+	visibility, summary, err := supervisepure.ParseFinishArgs(args)
+	if err != nil {
 		return "", err
 	}
-	a.Summary = strings.TrimSpace(a.Summary)
-	if (a.Visibility != "silent" && a.Visibility != "user") || a.Summary == "" || utf8.RuneCountInString(a.Summary) > 1000 {
-		return "", errors.New("visibility must be silent or user, with a summary of 1–1000 characters")
-	}
-	return s.finishSupervision(ctx, self, a.Visibility, a.Summary)
-}
-
-func (s *Service) finishSupervision(ctx context.Context, self, visibility, summary string) (string, error) {
 	key, b := s.supervisionHoldKey(ctx, self), &s.supervise
 	b.mu.Lock()
 	if err := s.loadSupervisionHoldsLocked(ctx); err != nil {
