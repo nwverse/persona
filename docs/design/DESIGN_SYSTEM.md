@@ -4637,6 +4637,12 @@ done, not applicable, or deviated (with the reason). It is short on purpose. The
 
 ## Conversation layout on Apple (#28869)
 
+On iPhone, people who check scheduled runs can set **Conversation Layout › Conversation Header › Run History**
+to **Move to More**. This adds one item to the first level of Main Chat’s menu. It opens the same list as
+**Details › Activity & Routines › Run History**. The shortcut starts hidden. Opening a run from either route
+keeps the drawer available and adds a leading Back chevron to return to Main Chat. The drawer highlights
+Main Chat only when that conversation is selected. Selecting it again returns to the latest message (#49815).
+
 People who use Terminal from an Agent conversation can change where the shortcut appears. On iPhone and iPad,
 **Settings › Appearance & Navigation › Conversation Layout** uses the system's inline picker. **Move to More** is
 the default. **Show in Main Menu** uses a spare slot in the conversation menu. If the menu is full, Terminal stays

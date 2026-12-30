@@ -29,6 +29,19 @@ struct ShellHostsTests {
         )
     }
 
+    @Test func runHistoryNeedsAnExplicitIPhoneMenuPlacement() {
+        let action = ConversationHeaderPlacement.runHistory
+        #expect(!action.isHosted(on: .iPad))
+        #expect(!action.isHosted(on: .mac))
+        #expect(!action.shows(in: nil))
+        #expect(AppleShellPlacements(scope: .iPhone).effectiveHeaderVisibility(action) == .hidden)
+        for choice in [UIPlacementVisibility.more, .hidden] {
+            let header = projection(ConversationHeaderPlacement.region, scope: .iPhone, entries: [(action.id, choice)])
+            #expect(action.shows(in: header) == (choice == .more))
+            #expect(AppleShellPlacements(scope: .iPhone, header: header).headerVisibility(action) == choice)
+        }
+    }
+
     @MainActor
     @Test func readerRegistersCanonicalRegionsPerScope() async {
         let data = Data(#"""

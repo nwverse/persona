@@ -49,6 +49,83 @@ final class ScheduledRunOutcomesUITests: XCTestCase {
         }
     }
 
+    private struct Chat: Decodable { let key: String }
+    private struct Rows: Decodable {
+        let items: Int
+        let newest: Bool
+        let follows: Bool
+    }
+    private let main = "server/b2e4d6f8-0000-4000-8000-000000000001"
+    private let execution = "server/b2e4d6f8-0000-4000-8000-000000000002"
+
+    @MainActor private func expectChat(_ key: String, in app: XCUIApplication) {
+        eventually("Assistant shows the expected conversation", within: 10) {
+            let shown = app.probe("chat", as: Chat.self, page: "assistant")
+            return shown?.key == key ? [] : ["Unexpected Assistant conversation"]
+        }
+    }
+
+    @MainActor private func expectLiveMain(in app: XCUIApplication) {
+        expectChat(main, in: app)
+        eventually("Main Chat follows its latest message", within: 10) {
+            guard let rows = app.probe("chat-rows", as: Rows.self, page: "assistant"),
+                  rows.items > 0, rows.newest, rows.follows else { return ["Still reading history"] }
+            return []
+        }
+    }
+
+    @MainActor private func openRun(_ id: String, layout: String, floating: Bool) throws -> XCUIApplication {
+        try XCTSkipUnless(UIDevice.current.userInterfaceIdiom == .phone)
+        try setMode("phases")
+        let app = XCUIApplication()
+        let encoded = try XCTUnwrap(hub.addingPercentEncoding(withAllowedCharacters: .alphanumerics))
+        app.launchArguments = ["-pairURL", "persona://pair?url=\(encoded)&token=mock", "-tab", "assistant",
+                               "-openAssistant", main, "-openAssistantPage", "runs", "-probes", "YES",
+                               "-app.navigation", layout, "-shell.tabs.noticeSeen", "YES", "-sidebar.conversationTree", "YES",
+                               "-chat.compactFloatingChrome", floating ? "YES" : "NO"]
+        app.launchPinned()
+        let run = app.buttons["assistant-run-" + id].firstMatch
+        XCTAssertTrue(run.waitForExistence(timeout: 15))
+        reach(run, in: app)
+        run.tap()
+        XCTAssertTrue(app.buttons["assistant-run-back"].firstMatch.waitForExistence(timeout: 10))
+        return app
+    }
+
+    @MainActor func testTabDrawerSelectionTracksTheChatAndAcceptsRepeatedMainPicks() throws {
+        let app = try openRun("run_acc", layout: "tabs", floating: true)
+        expectChat(execution, in: app)
+        let back = app.buttons["assistant-run-back"].firstMatch
+        let drawer = app.buttons["assistant-sidebar-button"].firstMatch
+        XCTAssertTrue(back.isHittable && drawer.isHittable)
+        XCTAssertFalse(back.frame.intersects(drawer.frame))
+        for selected in [false, true] {
+            drawer.tapCenter()
+            let row = app.buttons["sidebar-main"].firstMatch
+            XCTAssertTrue(row.waitForExistence(timeout: 10))
+            XCTAssertEqual(row.isSelected, selected)
+            row.tapCenter()
+            expectLiveMain(in: app)
+            eventually("Drawer closes on every pick", within: 5) {
+                drawer.isHittable && !row.isHittable && !back.exists ? [] : ["Main Chat is covered"]
+            }
+        }
+    }
+
+    @MainActor func testBackFromExecutionAndSameMainSourceAcrossHeaders() throws {
+        for (layout, floating, run, expected) in [("tabs", true, "run_succeeded", execution),
+                                                ("sidebar", false, "run_acc", execution),
+                                                ("separate", false, "run_unconfirmed", main)] {
+            let app = try openRun(run, layout: layout, floating: floating)
+            expectChat(expected, in: app)
+            let back = app.buttons["assistant-run-back"].firstMatch
+            back.tapCenter()
+            expectLiveMain(in: app)
+            XCTAssertTrue(back.waitForNonExistence(timeout: 5))
+            app.terminate()
+        }
+    }
+
     @MainActor func testPhasesDelayedCompletionLegacyFallbackAndChatNavigation() throws {
         try setMode("phases")
         let app = launch()
