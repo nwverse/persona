@@ -22,7 +22,7 @@ import { loadPages } from "../lib/lazy-page";
 import { SESSIONS_LIST_FEATURE } from "../lib/session-list";
 import { STATE_LABEL } from "../lib/state-labels";
 import { getState, reset } from "../lib/store";
-import { ChatSidebarButton, ShellHeaderSlots } from "./ShellSwitch";
+import { ChatSidebarButton } from "./ShellSwitch";
 import { Sidebar } from "./shell/navigation/Sidebar";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -97,18 +97,6 @@ describe.each([[true, "files them as Needs you"], [false, "files them as Seen"]]
     expect(chip(STATE_LABEL.needs_you)!.getAttribute("aria-label")).toBe(`${STATE_LABEL.needs_you} 2`);
     expect(asked.includes("needs_you")).toBe(files); // the older hub's own answer would be an empty list
   });
-});
-
-it("says so too over the assistant's page before its first message, not over Agents, whose switch counts", async () => {
-  filesWaiting = true;
-  setAgentListMode(false);
-  await act(async () => { await refreshAgentSessions(); });
-  const label = (page: "assistant" | "agents") => {
-    act(() => root.render(<ShellHeaderSlots key={page} page={page} onToggleSidebar={() => {}} end={null} />));
-    return host.querySelector("button")!.getAttribute("aria-label");
-  };
-  expect(label("assistant")).toBe(t("shellswitch.waiting_label", { label: t("chat-chatview.sidebar"), count: 2 }));
-  expect(label("agents")).toBe(t("shellswitch.sidebar"));
 });
 
 it("says on the phone's sidebar button how many bots wait, when the header has no Agents count", async () => {

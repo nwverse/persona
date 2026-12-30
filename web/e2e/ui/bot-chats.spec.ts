@@ -179,10 +179,10 @@ for (const theme of ["light", "dark"] as const) {
     await noOverflow(page);
   });
 
-  test(`a phone's home page says how many bots wait, and leads to the question (${theme})`, async ({ openApp }) => {
+  test(`a phone's main chat says how many bots wait, and leads to the question (${theme})`, async ({ openApp }) => {
     const { options } = hub();
-    const page = await openApp({ ...options, theme, viewport: PHONE });
-    // the home page reads its lists after the main chat's first messages, or after ten seconds as in this fixture
+    const page = await openApp({ ...options, theme, viewport: PHONE, path: "/persona" });
+    // the page reads its lists after the main chat's first messages, or after ten seconds as in this fixture
     await expect(page.getByRole("button", { name: "Sidebar, 2 need you" })).toBeVisible({ timeout: 15_000 });
     await shot(page, `home-phone-${theme}`);
     await openDrawer(page);

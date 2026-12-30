@@ -119,6 +119,34 @@ describe("starting a chat", () => {
     expect(new Set(ids()).size).toBe(2);
   });
 
+  // its computer went offline, or this device lost its access, after a first try that nobody answered: the chat may be there
+  it.each([
+    ["400", { error: "bad", code: "bad_request" }, 400],
+    ["a device that may not now", { error: "no", code: "forbidden" }, 403],
+    ["a computer that cannot now", { error: "no", code: "bot_chat_unsupported" }, 404],
+  ])("keeps an unanswered request's id through %s, and asks again only when told to", async (_, body, status) => {
+    const target = lib.botChatTarget(row())!, other = lib.botChatTarget(row({ machineId: "m2" }))!;
+    respond = () => Promise.reject(new TypeError("Failed to fetch"));
+    await lib.createBotChat(target).catch(() => {});
+    respond = () => answer(body, status);
+    await expect(lib.createBotChat(target)).rejects.toMatchObject({ status });
+    expect([sent.length, lib.unconfirmedBotChat(target), lib.unconfirmedBotChat(other)]).toEqual([2, true, false]);
+    await reload();
+    await expect(lib.createBotChat(target)).rejects.toMatchObject({ status }); // still refused: still the same request
+    respond = () => answer(made);
+    expect(await lib.createBotChat(target)).toEqual(made);
+    expect([sent.length, new Set(ids()).size, lib.unconfirmedBotChat(target)]).toEqual([4, 1, false]);
+  });
+
+  it("ends an unanswered request when the hub cannot tell what became of it", async () => {
+    const target = lib.botChatTarget(row())!;
+    respond = () => answer({ error: "x", code: "bot_chat_unavailable" }, 502);
+    await lib.createBotChat(target).catch(() => {});
+    respond = () => answer({ error: "unresolved", code: "bot_chat_unresolved" }, 409);
+    expect(lib.unresolvedBotChat(await lib.createBotChat(target).catch((e: unknown) => e))).toBe(true);
+    expect([sent.length, new Set(ids()).size, lib.unconfirmedBotChat(target)]).toEqual([2, 1, false]);
+  });
+
   it("waits for the hub's own answer, then gives up with the id kept", async () => {
     vi.useFakeTimers();
     try {

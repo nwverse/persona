@@ -189,9 +189,9 @@ export function fetchSources() {
 }
 
 // Removed here and not yet re-pulled from the hub: rows leave the list at once, and come back if the hub refuses.
-export let goingIds: ReadonlySet<string> = new Set();
+let goingIds: ReadonlySet<string> = new Set();
 const goingListeners = new Set<() => void>();
-export function setGoing(next: ReadonlySet<string>) {
+function setGoing(next: ReadonlySet<string>) {
   goingIds = next;
   goingListeners.forEach((l) => l());
 }
@@ -203,6 +203,48 @@ export function useGoingIds(): ReadonlySet<string> {
     },
     () => goingIds,
   );
+}
+
+/** What the hub does for a remove / restore; tests swap it. */
+export interface HideDeps {
+  hide: (id: string) => Promise<unknown>;
+  unhide: (id: string) => Promise<unknown>;
+  refresh: () => Promise<unknown>;
+  notify: (text: string, tone: "ok" | "error", action?: { label: string; run: () => void }) => void;
+}
+
+/** "Remove from list": the row goes at once; the toast offers Undo; a refusal puts it back and says why. */
+export async function removeAgentSession(s: Pick<AgentSession, "id" | "title">, deps: HideDeps): Promise<boolean> {
+  const title = s.title || t("lib-format.untitled_session");
+  setGoing(new Set([...goingIds, s.id]));
+  try {
+    await deps.hide(s.id);
+    deps.notify(t("lib-agents.removed_toast", { title }), "ok", { label: t("lib-agents.undo"), run: () => void restoreAgentSession(s, deps) });
+    return true;
+  } catch (e) {
+    deps.notify(t("lib-agents.hide_failed", { error: errorText(e) }), "error");
+    return false;
+  } finally {
+    await deps.refresh().catch(() => {});
+    const next = new Set(goingIds);
+    next.delete(s.id);
+    setGoing(next);
+  }
+}
+
+/** "Restore": back in the list. */
+export async function restoreAgentSession(s: Pick<AgentSession, "id" | "title">, deps: HideDeps): Promise<boolean> {
+  const title = s.title || t("lib-format.untitled_session");
+  try {
+    await deps.unhide(s.id);
+    deps.notify(t("lib-agents.restored_toast", { title }), "ok");
+    return true;
+  } catch (e) {
+    deps.notify(t("lib-agents.unhide_failed", { error: errorText(e) }), "error");
+    return false;
+  } finally {
+    await deps.refresh().catch(() => {});
+  }
 }
 
 // ── pure helpers (tested) ───────────────────────────────

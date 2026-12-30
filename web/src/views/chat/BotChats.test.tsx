@@ -145,6 +145,29 @@ describe("BotChatsDialog", () => {
     expect(button(t(open ? "bot-chats.try_again" : "bot-chats.new"))).toBeTruthy();
   });
 
+  it("does not take a refusal of the retry for the first try's answer", async () => {
+    let offline = false, n = 0;
+    on = (path, method) => {
+      if (!path.endsWith("/chats")) return undefined;
+      if (method === "GET") return offline ? answer({ error: "x", code: "bot_chat_unsupported" }, 404) : undefined;
+      if (n++ === 0) return Promise.reject(new TypeError("Failed to fetch")); // made there, its answer lost
+      return offline ? answer({ error: "x", code: "bot_chat_unsupported" }, 404) : answer({ machineId: "m1", botId: "b-1", chatId: "c9", sessionId: "s9" });
+    };
+    const over = { id: "bot_orca-retry:endpoint" };
+    await show(over);
+    await press(t("bot-chats.new"));
+    offline = true;
+    await press(t("bot-chats.try_again"));
+    expect(dialog()!.textContent).toContain(t("bot-chats.unconfirmed", { reason: t("bot-chats.why_unsupported") }));
+    expect([posts().length, document.querySelector("[data-testid=bot-chat-new]")]).toEqual([2, null]); // nothing to press while the list cannot be read
+    offline = false;
+    await act(async () => agentsChanged([over.id]));
+    await settle();
+    expect(posts()).toHaveLength(2); // nor does it ask by itself once it can
+    await press(t("bot-chats.try_again"));
+    expect([new Set(posts().map((c) => c.body!.clientId)).size, posts().length, location.pathname]).toEqual([1, 3, "/s/m1/s9"]);
+  });
+
   it("reads the list again when the hub cannot tell, and starts another only on a new press", async () => {
     on = (path, method) => (path.endsWith("/chats") && method === "POST" ? answer({ error: "unresolved", code: "bot_chat_unresolved" }, 409) : undefined);
     await show();

@@ -126,14 +126,17 @@ export const unconfirmedBotChat = (target: BotChatTarget) => createId(createKey(
 
 /** The hub cannot tell whether the first try made a chat, and asking again would not tell either: the list may have it. */
 export const unresolvedBotChat = (e: unknown) => e instanceof ApiError && e.code === "bot_chat_unresolved";
-/** The hub is done with this id: it refused the request, or can never settle it. A lost connection, the time running out
- *  and any 5xx leave the outcome open, as does an answer from something in front of the hub, so the id stays. */
-const settled = (e: unknown) => e instanceof ApiError && e.isJson && [400, 403, 404, 409].includes(e.status);
+/** The hub is done with this id. A 409 can never be settled by asking again. Any other refusal says that nothing was
+ *  made only when it answers the first request: with an earlier one unanswered (`again`) the chat may be there, and its
+ *  computer be out of reach or this device not allowed for now. A lost connection, the time running out and any 5xx
+ *  leave the outcome open, as does an answer from something in front of the hub: then the id stays. */
+const settled = (e: unknown, again: boolean) => e instanceof ApiError && e.isJson && (e.status === 409 || (!again && [400, 403, 404].includes(e.status)));
 
 /** Starts a new chat with the bot. A repeat before the hub has confirmed one is that same request. */
 export function createBotChat(target: BotChatTarget): Promise<OpenedBotChat> {
   const key = createKey(target);
-  const clientId = createId(key) || uuid();
+  const earlier = createId(key); // kept only while its outcome is not known
+  const clientId = earlier || uuid();
   return once(`create\n${botTargetKey(target)}`, target, async () => {
     unsaved.set(key.memory, clientId);
     try {
@@ -144,7 +147,7 @@ export function createBotChat(target: BotChatTarget): Promise<OpenedBotChat> {
     try {
       return await api<Partial<OpenedBotChat>>(path(target), { method: "POST", json: { machineId: target.machineId, botId: target.botId, clientId }, timeout: WRITE_TIMEOUT_MS });
     } catch (e) {
-      if (settled(e)) forgetCreate(key, clientId);
+      if (settled(e, earlier !== "")) forgetCreate(key, clientId);
       throw e;
     }
   }).then((opened) => {

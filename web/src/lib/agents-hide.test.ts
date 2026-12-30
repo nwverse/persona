@@ -1,7 +1,6 @@
 // "Remove from list" for personal agents: the row leaves at once, the toast offers Undo, a refusal puts it back.
 import { describe, expect, it, vi } from "vitest";
-import { normalizePrefs, emptyPrefs, type AgentSession } from "./agents";
-import { removeAgentSession, restoreAgentSession, type HideDeps } from "./agent-more";
+import { normalizePrefs, removeAgentSession, restoreAgentSession, emptyPrefs, type AgentSession, type HideDeps } from "./agents";
 
 const row: AgentSession = { id: "gw:a", source: "gw", sessionKey: "a", provider: "muse", title: "Weekly notes", canSend: true, unreadCount: 2, rankTimeMs: 1 };
 
