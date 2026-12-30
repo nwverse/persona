@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/nwverse/persona-extensions/extensions/token-usage/internal/budget"
@@ -12,6 +13,9 @@ import (
 )
 
 const (
+	yesterday   = "yesterday"
+	weekToDate  = "week_to_date"
+	lastWeek    = "last_week"
 	monthToDate = "month_to_date"
 	lastMonth   = "last_month"
 )
@@ -22,12 +26,12 @@ var (
 	errBudgetsUnavailable = errors.New("budgets are unavailable, check the saved data and retry")
 )
 
-func calendarMonth(name string) bool {
-	return name == monthToDate || name == lastMonth
+func calendarReport(name string) bool {
+	return name == yesterday || name == weekToDate || name == lastWeek || name == monthToDate || name == lastMonth
 }
 
 // readUsage takes one clock reading so a rollover cannot change the end date
-// between choosing the length of the month and reading the snapshot.
+// between choosing the reporting window and reading the snapshot.
 func (s *server) readUsage(name string, fields map[string]*string) (usage.Range, error) {
 	// A map preserves case. A misspelled or null field must never silently
 	// broaden the request to all computers, models or launchers.
@@ -52,10 +56,21 @@ func (s *server) readUsage(name string, fields map[string]*string) (usage.Range,
 	switch name {
 	case "today":
 		days = 1
+	case yesterday:
+		// Yesterday can be 23 or 25 hours long. Anchor the local date at noon.
+		end = time.Date(end.Year(), end.Month(), end.Day()-1, 12, 0, 0, 0, s.loc)
+		days = 1
 	case "7d":
 		days = 7
 	case "30d":
 		days = 30
+	case weekToDate:
+		days = budget.DaysSinceMonday(end) + 1
+	case lastWeek:
+		// Find the Sunday before this Monday by local date, even across a clock change.
+		sunday := end.Day() - budget.DaysSinceMonday(end) - 1
+		end = time.Date(end.Year(), end.Month(), sunday, 12, 0, 0, 0, s.loc)
+		days = 7
 	case monthToDate:
 		days = end.Day()
 	case lastMonth:
@@ -64,7 +79,7 @@ func (s *server) readUsage(name string, fields map[string]*string) (usage.Range,
 		end = time.Date(end.Year(), end.Month(), 0, 12, 0, 0, 0, s.loc)
 		days = end.Day()
 	default:
-		return usage.Range{}, fmt.Errorf("range must be today, 7d, 30d, month_to_date or last_month")
+		return usage.Range{}, fmt.Errorf("range must be today, yesterday, 7d, 30d, week_to_date, last_week, month_to_date or last_month")
 	}
 	var r usage.Range
 	err := s.st.View(func(st *store.State) error {
@@ -77,9 +92,12 @@ func (s *server) readUsage(name string, fields map[string]*string) (usage.Range,
 	return r, nil
 }
 
-func (s *server) period(name string, r usage.Range, fields map[string]*string) map[string]any {
+func (s *server) period(name string, r usage.Range, fields map[string]*string, rankBy string) map[string]any {
 	out := map[string]any{"range": name}
-	if calendarMonth(name) {
+	if rankBy != "" {
+		out["dim"] = rankBy
+	}
+	if calendarReport(name) || rankBy == "day" {
 		out["start_date"] = r.Trend[0].Date
 		out["end_date"] = r.Trend[len(r.Trend)-1].Date
 		out["time_zone"] = s.loc.String()
@@ -87,15 +105,16 @@ func (s *server) period(name string, r usage.Range, fields map[string]*string) m
 	if fields != nil {
 		out["filter"] = fields
 	}
-	if name == lastMonth || fields != nil {
+	// Preserve the original month_to_date reply for unfiltered group rankings and summaries.
+	if (calendarReport(name) && name != monthToDate) || fields != nil || rankBy == "day" {
 		out["recorded_days"] = r.RecordedDays
 	}
 	return out
 }
 
 // Keep the original wire shape for existing ranges.
-func rankedUsage(name string, shares []usage.Share) any {
-	if !calendarMonth(name) {
+func rankedUsage(shares []usage.Share, includeTotal bool) any {
+	if !includeTotal {
 		return shares
 	}
 	type entry struct {
@@ -130,23 +149,24 @@ func (s *server) summary(args json.RawMessage) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	out := s.period(p.Range, r, p.Filter)
+	out := s.period(p.Range, r, p.Filter, "")
 	out["total"] = r.Total
-	if calendarMonth(p.Range) {
-		// The preceding equal-length window can straddle calendar months.
+	calendar := calendarReport(p.Range)
+	if calendar {
+		// Calendar reports give absolute counts. Use usage_changes to compare complete days.
 		out["token_count"] = r.Total.Total()
 	} else {
 		out["before"] = r.Before
 	}
 	want := func(dim string) bool { return p.GroupBy == nil || *p.GroupBy == dim }
 	if want("model") {
-		out["by_model"] = rankedUsage(p.Range, r.Models)
+		out["by_model"] = rankedUsage(r.Models, calendar)
 	}
 	if want("machine") {
-		out["by_machine"] = rankedUsage(p.Range, r.Machines)
+		out["by_machine"] = rankedUsage(r.Machines, calendar)
 	}
 	if want("launcher") {
-		out["by_launcher"] = rankedUsage(p.Range, r.Launchers)
+		out["by_launcher"] = rankedUsage(r.Launchers, calendar)
 	}
 	if want("day") {
 		out["by_day"] = r.Trend
@@ -160,6 +180,7 @@ func (s *server) top(args json.RawMessage) (any, error) {
 		Range  string             `json:"range"`
 		Filter map[string]*string `json:"filter"`
 		Dim    string             `json:"dim"`
+		Metric *string            `json:"metric"`
 		N      int                `json:"n"`
 	}
 	p.N = 8
@@ -169,8 +190,11 @@ func (s *server) top(args json.RawMessage) (any, error) {
 	if p.N < 1 || p.N > 50 {
 		return nil, fmt.Errorf("n must be between 1 and 50")
 	}
-	if p.Dim != "model" && p.Dim != "machine" && p.Dim != "launcher" {
-		return nil, fmt.Errorf("dim must be model, machine or launcher")
+	if p.Metric != nil && !slices.Contains(usage.ChangeMetrics(), *p.Metric) {
+		return nil, fmt.Errorf("unknown usage ranking metric")
+	}
+	if !slices.Contains(usageDimensions(), p.Dim) {
+		return nil, fmt.Errorf("dim must be model, machine, launcher or day")
 	}
 	r, err := s.readUsage(p.Range, p.Filter)
 	if err != nil {
@@ -184,13 +208,23 @@ func (s *server) top(args json.RawMessage) (any, error) {
 		shares = r.Machines
 	case "launcher":
 		shares = r.Launchers
+	case "day":
+		shares = r.DayShares()
+	}
+	out := s.period(p.Range, r, p.Filter, p.Dim)
+	metric := "tokens"
+	if p.Metric != nil {
+		metric = *p.Metric
+		out["metric"] = metric
+	}
+	// Other dimensions are already ranked by total tokens.
+	if p.Dim == "day" || metric != "tokens" {
+		usage.RankShares(shares, metric)
 	}
 	if len(shares) > p.N {
 		shares = shares[:p.N]
 	}
-	out := s.period(p.Range, r, p.Filter)
-	out["dim"] = p.Dim
-	out["top"] = rankedUsage(p.Range, shares)
+	out["top"] = rankedUsage(shares, calendarReport(p.Range) || p.Dim == "day")
 	return out, nil
 }
 

@@ -38,6 +38,7 @@ const (
 	maxDialogRunes              = 2000  // runes of a screen dialog's detail and question
 	maxDialogOptions            = 8     // option buttons of a screen dialog
 	maxScreenRunes              = 2500  // runes of the terminal screen kept in its folded raw panel
+	maxMessagePreviewRunes      = 2500  // runes of one outbound message preview shown in a Feishu card
 	maxScreenBytes              = 6000  // JSON bytes the laid-out screen may take before it is shrunk (it shares the card)
 	minScreenBytes              = 64    // below this the screen is not what makes the card too big: safeCard's fallback is used
 	maxPermissionReason         = 1000  // runes of a permission's reason
@@ -172,7 +173,9 @@ func interactionCardBody(l i18n.Lang, ix proto.Interaction, v assistantwire.AskV
 		}
 		if sum := strings.TrimSpace(ix.Summary); sum != "" {
 			if !v.ExactProposal {
-				sum = clip(sum, 2500)
+				if r := []rune(sum); len(r) > 2500 {
+					sum = string(r[:2500]) + i18n.T(l, "assistant-feishu_cards.clipped")
+				}
 			}
 			if isProsePermission(ix) {
 				c.Markdown(botcard.EscapeMarkdown(sum))
@@ -215,19 +218,31 @@ func interactionCardBody(l i18n.Lang, ix proto.Interaction, v assistantwire.AskV
 			c.AppendToLinks(open)
 			return safeCard(l, c, open)
 		}
+		canApprove := outwardBodyFullyVisible(ix)
+		if ix.MessagePreview != nil {
+			if md := messagePreviewMarkdown(l, ix.MessagePreview); md != "" {
+				c.Markdown(md)
+			}
+		}
+		if !canApprove {
+			c.Note(i18n.T(l, "assistant-feishu_cards.outward_body_in_app"))
+		}
 		if ix.CanClarify && !ix.Private {
 			// Question-only form: no Resolution.Values, Allow or Deny travels with it.
 			c.Form("clarify", []any{botcard.Input("question", "", i18n.T(l, "assistant-feishu_cards.question_placeholder"), false)},
 				botcard.Submit(i18n.T(l, "assistant-feishu_cards.have_question"), botcard.Default, "permission_clarify", val(map[string]any{"clarify": "1"})))
 		}
-		bs := []botcard.Button{
-			botcard.Btn(i18n.T(l, "assistant-feishu_cards.allow"), botcard.Primary, val(map[string]any{"allow": "1"})),
-			botcard.Btn(i18n.T(l, "assistant-feishu_cards.deny"), botcard.Danger, val(map[string]any{"allow": "0"})),
+		bs := []botcard.Button{}
+		if canApprove {
+			bs = append(bs, botcard.Btn(i18n.T(l, "assistant-feishu_cards.allow"), botcard.Primary, val(map[string]any{"allow": "1"})))
 		}
-		if label := permissionAlwaysLabel(l, ix); label != "" {
-			// A permission that stays for the session asks first.
-			bs = append(bs, botcard.Confirm(botcard.Btn(clip(label, 20), botcard.Default, val(map[string]any{"allow": "1", "always": "1"})),
-				i18n.T(l, "assistant-feishu_cards.confirm_always_title"), i18n.T(l, "assistant-feishu_cards.confirm_always_text")))
+		bs = append(bs, botcard.Btn(i18n.T(l, "assistant-feishu_cards.deny"), botcard.Danger, val(map[string]any{"allow": "0"})))
+		if canApprove {
+			if label := permissionAlwaysLabel(l, ix); label != "" {
+				// A permission that stays for the session asks first.
+				bs = append(bs, botcard.Confirm(botcard.Btn(clip(label, 20), botcard.Default, val(map[string]any{"allow": "1", "always": "1"})),
+					i18n.T(l, "assistant-feishu_cards.confirm_always_title"), i18n.T(l, "assistant-feishu_cards.confirm_always_text")))
+			}
 		}
 		c.Buttons(bs...)
 		c.AppendToLinks(open)
@@ -476,9 +491,17 @@ func senderOptionsMarkdown(l i18n.Lang, ix proto.Interaction) string {
 // renderInteractivePermission builds the Feishu Card 2.0 interactive form for permission cards with
 // SenderOptions and/or EditableText, keeping strict non-auto-promotion, card nesting rules, and safe edit bounds.
 func renderInteractivePermission(l i18n.Lang, c *botcard.Card, ix proto.Interaction, val func(map[string]any) map[string]any) {
+	if ix.MessagePreview != nil {
+		if md := messagePreviewMarkdown(l, ix.MessagePreview); md != "" {
+			c.Markdown(md)
+		}
+	}
+	if !outwardBodyFullyVisible(ix) {
+		c.Note(i18n.T(l, "assistant-feishu_cards.outward_body_in_app"))
+	}
 	hasSenders := len(ix.SenderOptions) > 0
 	avail := availableSenderOptions(ix)
-	canAllow := !hasSenders || len(avail) > 0
+	canAllow := (!hasSenders || len(avail) > 0) && outwardBodyFullyVisible(ix)
 	defOpt, defOK := defaultAvailableSender(ix)
 
 	hasUserAvailable := false
@@ -513,7 +536,7 @@ func renderInteractivePermission(l i18n.Lang, c *botcard.Card, ix proto.Interact
 	}
 
 	var fields []any
-	if hasSenders && len(avail) > 0 {
+	if canAllow && hasSenders && len(avail) > 0 {
 		limit := min(len(avail), maxFormOptions)
 		selectOpts := make([]botcard.Option, 0, limit)
 		hasDefInSelect := false
@@ -594,6 +617,114 @@ func renderInteractivePermission(l i18n.Lang, c *botcard.Card, ix proto.Interact
 	}
 
 	c.Form("permission", fields, submits...)
+}
+
+// outwardBodyFullyVisible reports whether the Feishu card can show the complete
+// body an outward write will send. Non-outward cards and exact owner proposals
+// (which show their complete arguments unclipped in Summary) keep their existing
+// behavior. An upstream-truncated preview always fails, as does a preview whose
+// non-empty body exceeds maxMessagePreviewRunes; with no usable preview the card
+// must carry editable text within maxEditInputRunes. MCP preview bodies describe
+// the write rather than replacing its editable payload, so that payload must fit
+// the edit input too. Rendering and the allow callback share this gate so a card
+// whose body was cut or missing cannot approve one click.
+func outwardBodyFullyVisible(ix proto.Interaction) bool {
+	// An exact owner proposal shows its complete arguments in Summary, unclipped;
+	// preparation refuses one that cannot be displayed in full.
+	if !ix.IsOutwardCard() || (ix.OwnerProposal && ix.ApprovalBatchID != "") {
+		return true
+	}
+	p := ix.MessagePreview
+	if p != nil && p.Truncated {
+		return false
+	}
+	if p != nil && strings.TrimSpace(p.Body) != "" {
+		if len([]rune(p.Body)) > maxMessagePreviewRunes {
+			return false
+		}
+		if p.Channel == "mcp_outward" && len([]rune(ix.EditableText)) > maxEditInputRunes {
+			return false
+		}
+		return true
+	}
+	if strings.TrimSpace(ix.EditableText) == "" {
+		return false
+	}
+	return len([]rune(ix.EditableText)) <= maxEditInputRunes
+}
+
+// messagePreviewMarkdown renders the canonical additive message preview: target, sender,
+// subject, mentions, attachments, quoted reply and the full body or an explicit card_cap notice.
+func messagePreviewMarkdown(l i18n.Lang, p *proto.ApprovalMessagePreview) string {
+	if p == nil {
+		return ""
+	}
+	var meta []string
+	target := strings.TrimSpace(p.TargetName)
+	if target == "" {
+		target = strings.TrimSpace(string(p.TargetID))
+	}
+	if target != "" {
+		meta = append(meta, i18n.T(l, "assistant-feishu_cards.message_preview_target", i18n.Args{"target": target}))
+	}
+	sender := strings.TrimSpace(p.SenderLabel)
+	if sender == "" {
+		sender = strings.TrimSpace(p.SenderIdentity)
+	}
+	if sender == "" && p.SenderKey != "" {
+		sender = string(p.SenderKey)
+	}
+	if sender != "" {
+		meta = append(meta, i18n.T(l, "assistant-feishu_cards.message_preview_sender", i18n.Args{"sender": sender}))
+	}
+	if subject := strings.TrimSpace(p.Subject); subject != "" {
+		meta = append(meta, i18n.T(l, "assistant-feishu_cards.message_preview_subject", i18n.Args{"subject": subject}))
+	}
+	if len(p.Mentions) > 0 {
+		meta = append(meta, i18n.T(l, "assistant-feishu_cards.message_preview_mentions", i18n.Args{"mentions": strings.Join(p.Mentions, ", ")}))
+	}
+	if len(p.Attachments) > 0 {
+		meta = append(meta, i18n.T(l, "assistant-feishu_cards.message_preview_attachments", i18n.Args{"attachments": strings.Join(p.Attachments, ", ")}))
+	}
+	reply := strings.TrimSpace(p.ReplyPreview)
+	if reply == "" {
+		reply = strings.TrimSpace(p.ReplyTo)
+	}
+	if reply != "" {
+		meta = append(meta, i18n.T(l, "assistant-feishu_cards.message_preview_reply", i18n.Args{"reply": reply}))
+	}
+	body := p.Body
+	original := p.OriginalRunes
+	if original <= 0 {
+		original = len([]rune(body))
+	}
+	truncated := p.Truncated
+	reason := strings.TrimSpace(p.TruncationReason)
+	if r := []rune(body); len(r) > maxMessagePreviewRunes {
+		body = string(r[:maxMessagePreviewRunes])
+		truncated = true
+		reason = proto.MessagePreviewTruncationCard
+		if original < len(r) {
+			original = len(r)
+		}
+	}
+	if truncated && reason == "" {
+		reason = proto.MessagePreviewTruncationCard
+	}
+	var b strings.Builder
+	if len(meta) > 0 {
+		b.WriteString(botcard.EscapeMarkdown(strings.Join(meta, "\n")))
+		if strings.TrimSpace(body) != "" || truncated {
+			b.WriteString("\n\n")
+		}
+	}
+	if body != "" {
+		b.WriteString(botcard.EscapeMarkdown(body))
+	}
+	if truncated {
+		b.WriteString(i18n.T(l, "assistant-feishu_cards.message_preview_truncated", i18n.Args{"reason": reason, "original": original}))
+	}
+	return b.String()
 }
 
 func voiceLintHardBlocksMarkdown(l i18n.Lang, report *proto.VoiceLintReport) string {

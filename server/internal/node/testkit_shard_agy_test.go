@@ -226,7 +226,7 @@ func sameAgyIdleThresholds(n *Node) {
 
 // agyIdleReadyNow is IdleCompactor.Ready with the thresholds the node holds row's session to.
 func agyIdleReadyNow(n *Node, h *runtimeConn, row proto.Session, now time.Time) (time.Duration, bool) {
-	host := agyIdleHost{n}
+	host := agyIdleHost{n: n, IdleRecords: n.state}
 	limits := n.agyIdle.Limits(host, n.agyIdleCompactionPolicy(), row.SessionID, false)
 	match := n.agyIdle.Ready(host, idleCompactHostOf(h), row, limits, now, true)
 	return match.IdleFor(), match.Threshold() != 0
@@ -387,9 +387,6 @@ func agyScaleID(i int) string { return fmt.Sprintf("%08x-0000-4000-8000-%012x", 
 
 func setupFakeAgyWarm(t *testing.T, extraEnv map[string]string) *fakeAgyWarmFixture {
 	t.Helper()
-	prevKeychain := agyWarmKeychain
-	agyWarmKeychain = func(context.Context) string { return "keychain:none" }
-	t.Cleanup(func() { agyWarmKeychain = prevKeychain })
 	sh := loginShellProgram()
 	if sh == "" {
 		t.Skip("no supported login shell")
@@ -448,7 +445,8 @@ func setupFakeAgyWarm(t *testing.T, extraEnv map[string]string) *fakeAgyWarmFixt
 	writeFile(t, filepath.Join(realAgy, "antigravity-oauth-token"), "tok-v1")
 	writeFile(t, filepath.Join(realAgy, "settings.json"), `{"modelProvider":"oauth"}`)
 	n := &Node{home: home, dir: filepath.Join(home, ".persona"), logger: log.New(io.Discard, "", 0)}
-	t.Cleanup(n.closeAgyModelRunPool)
+	n.agyRuns().keychain = func(context.Context) string { return "keychain:none" }
+	t.Cleanup(n.agyRuns().close)
 	return &fakeAgyWarmFixture{
 		home:      home,
 		realAgy:   realAgy,

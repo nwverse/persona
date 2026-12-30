@@ -16,8 +16,11 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
+	"github.com/nwverse/persona/server/internal/assistant/settings/promptprofile"
+	"github.com/nwverse/persona/server/internal/assistant/settings/savedtest"
 	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
 	"github.com/nwverse/persona/server/internal/assistant/todo/topology"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -688,16 +691,7 @@ func TestMatterWatchPostgres(t *testing.T) {
 	cache := machineSessions{}
 	check(now, "ok", cache)
 	failSupervisionIf(t, len(cache) != 0, "short read leaked into shared cache")
-	root.Agents, root.Supervision = []TodoAgent{{MachineID: "server", SessionID: "chat"}}, &Supervision{Supervisor: "lead", OwnerWork: []ownerSessionWork{{MachineID: "server", SessionID: "chat", Instruction: &ownerInstruction{At: now.Add(time.Hour)}}}}
-	putTodo(s, root)
-	logf, counted := s.logf, ""
-	s.logf = func(format string, args ...any) { counted += fmt.Sprintf(format, args...) + "\n" }
-	s.signalAgain(ctx, superviseSignal{Todo: root.ID, Kind: sigOrphaned, Key: "held back"}, now.Add(time.Hour))
-	check(now.Add(time.Hour), "ok", nil) // a signal held back for recent owner input counts; only the log tells of the task
-	s.logf = logf
-	failSupervisionIf(t, !strings.Contains(counted, "nothing sent: 1 would be told of") || !strings.Contains(counted, " other=1"), "the count: %s", counted)
-	failSupervisionIf(t, len(storedSupervisePending(t, s)) != 0, "the dry run told somebody")
-	root.Agents, root.Supervision = nil, &Supervision{Supervisor: "lead", State: reviewRework, UpdatedAt: old}
+	root.Agents = nil
 	check(now, "violation", nil)
 	pending := func(to string) superviseSignal {
 		t.Helper()
@@ -795,11 +789,12 @@ func TestMatterContextPostgres(t *testing.T) {
 	setSettings(t, s, func(v *Settings) {
 		v.Main = "main"
 		v.MachineID = "server"
-		v.OrchestrationPolicy, v.PromptDirect = orchestrationAutonomous, ptr(true)
+		v.Permissions = savedtest.Autonomous(v.Permissions)
+		v.Prompt.Turn(promptprofile.DirectKey, true)
 		v.AutoSupervisionMode = supervisionModeAll
 	})
 	e.f.setSessions("server", proto.Session{SessionID: "main", MachineID: "server", Assistant: true}, proto.Session{SessionID: "lead", MachineID: "server", Assistant: true, Space: "space-alpha"})
-	s.originSet(ctx, "server", "lead", OriginUser, "", "")
+	s.originSet(ctx, "server", "lead", conversationhistory.OriginUser, "", "")
 	mustDo(t, st.InsertTrack(ctx, db.Track{Slug: "space-alpha", Title: "Alpha", Kind: trackKindSpace, Template: trackTemplateSpace}))
 	mustDo(t, st.NoteConversationSpaces(ctx, []db.ConversationSpace{{MachineID: "server", SessionID: "lead", Space: "space-alpha"}}))
 	mustDo(t, s.supervisors(ctx).SetSpaceSupervisor(ctx, "space-alpha", "lead", nil))

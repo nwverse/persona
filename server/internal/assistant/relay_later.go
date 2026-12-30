@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/channelpace"
 	"github.com/nwverse/persona/server/internal/assistant/custody/custodyadapt"
 	"github.com/nwverse/persona/server/internal/assistant/handoffstats"
 	"github.com/nwverse/persona/server/internal/assistant/keptwatch"
@@ -550,6 +551,13 @@ func (s *Service) keptMessages() *undelivered.Component {
 		RelayLaterOwnerOutcome:   s.relayLaterOwnerOutcome,
 		SettleReaction: func(ctx context.Context, r ConversationSent) {
 			s.reactions().Settle(ctx, r)
+			channelpace.ApplyKeptOutcome(r,
+				func() bool { return s.keptMessages().HasEntry(ctx, r.SessionID, r.ClientMsgID) },
+				func(machine, sid, mid string) { s.channels().KeptDelivered(ctx, machine, sid, mid) },
+				func(machine, sid, mid string) (string, string, bool) {
+					return s.channels().KeptRef(ctx, machine, sid, mid)
+				},
+				s.recallChannelRun)
 		},
 		VoidHumanSend: func(session, id string) {
 			s.humanSent.voidSend(session, id)

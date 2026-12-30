@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/modelhttp"
+	"github.com/nwverse/persona/server/internal/node/localext/program"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -86,7 +87,7 @@ func TestClaudePluginWorktreeSettingsSurviveLaunchWrappers(t *testing.T) {
 	fakeClaudeManagedSettings(t)
 	n := codexTestNode(t)
 	n.dir = t.TempDir()
-	cwd := mkdir(t, filepath.Join(n.dir, nodePluginsDir, "plugin", "worktree"))
+	cwd := mkdir(t, filepath.Join(n.dir, program.DirName, "plugin", "worktree"))
 	ctx := context.Background()
 	launcher := proto.ManagedLauncher{Name: "gateway", BaseURL: "https://gw.example.com", Model: "provider/default"}
 	n.setManaged([]proto.ManagedLauncher{launcher})
@@ -150,8 +151,8 @@ func TestClaudeAssistantStartCarriesKnownSessionSource(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer f.n.stopAssistant(p.id)
-	settings, err := readLauncherSettings(settingsArg(p.cmd.Args), p.cwd, f.n.home)
+	defer f.n.stopAssistant(p.ID())
+	settings, err := readLauncherSettings(settingsArg(nowOf(p).Cmd.Args), p.StartedWith().Cwd, f.n.home)
 	if err != nil {
 		t.Fatal(err)
 	}

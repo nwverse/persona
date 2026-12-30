@@ -161,7 +161,7 @@ func (c *Conn) nextReconnectWait(backoff, retryAfter time.Duration, err error) t
 	c.mu.Lock()
 	interval, nonce := c.reconnectInterval, c.reconnectNonce
 	c.mu.Unlock()
-	return botcodec.WSReconnectDelay(backoff, interval, nonce, retryAfter, errorCode(err), c.jitterRand())
+	return botcodec.WSReconnectDelay(backoff, interval, nonce, retryAfter, tokenSourceErrorCode(err), c.jitterRand())
 }
 
 // Run keeps the connection up until ctx ends, reconnecting with backoff; the same failure is logged once.
@@ -211,10 +211,11 @@ func (c *Conn) endpointWithWait(ctx context.Context) (string, *clientConfig, boo
 	if c.api.tokens != nil {
 		raw, cfg, official, err := c.tokenSourceEndpoint(ctx)
 		if err != nil {
-			if errorCode(err) == botcodec.CodeMonthlyQuotaExceeded {
+			if tokenSourceErrorCode(err) == botcodec.CodeMonthlyQuotaExceeded {
 				c.api.recordQuotaRefusal()
+				return "", nil, false, 0, err
 			}
-			return "", nil, false, 0, err
+			return "", nil, false, tokenSourceRetryAfter(err), err
 		}
 		c.api.quota().RecordSuccess(gen)
 		return raw, cfg, official, 0, nil
@@ -271,18 +272,62 @@ func (c *Conn) endpointWithWait(ctx context.Context) (string, *clientConfig, boo
 // the dial itself still has to be wss with a verified TLS peer on that host before callbacks are marked official. A
 // private deployment's, or another host's, never is.
 func (c *Conn) tokenSourceEndpoint(ctx context.Context) (string, *clientConfig, bool, error) {
-	raw, ping, err := c.api.tokens.Endpoint(ctx)
+	var ep botcard.EndpointConfig
+	var err error
+	if src, ok := c.api.tokens.(botcard.EndpointConfigSource); ok {
+		ep, err = src.EndpointConfig(ctx)
+	} else {
+		raw, ping, e := c.api.tokens.Endpoint(ctx)
+		ep, err = botcard.NewEndpointConfig(raw, ping, 0, 0, 0), e
+	}
 	if err != nil {
 		return "", nil, false, err
 	}
+	raw := ep.URL()
 	if raw == "" {
 		return "", nil, false, &APIError{Op: "endpoint", Msg: "the token source answered no address"}
 	}
 	var cfg *clientConfig
-	if ping > 0 {
-		cfg = &clientConfig{PingInterval: int(min(ping/time.Second, time.Duration(math.MaxInt)))}
+	pingSec := 0
+	if ping := ep.Ping(); ping > 0 {
+		pingSec = int(min(ping/time.Second, time.Duration(math.MaxInt)))
+	}
+	rc, ri, rn := ep.ReconnectCount(), ep.ReconnectInterval(), ep.ReconnectNonce()
+	if pingSec > 0 || rc != 0 || ri != 0 || rn != 0 {
+		cfg = &clientConfig{
+			PingInterval:      pingSec,
+			ReconnectCount:    rc,
+			ReconnectInterval: ri,
+			ReconnectNonce:    rn,
+		}
 	}
 	return raw, cfg, cloudHost(c.api.domain, raw), nil
+}
+
+func tokenSourceErrorCode(err error) int {
+	if err == nil {
+		return 0
+	}
+	var coded interface{ FeishuCode() int }
+	if errors.As(err, &coded) {
+		if code := coded.FeishuCode(); code != 0 {
+			return code
+		}
+	}
+	return errorCode(err)
+}
+
+func tokenSourceRetryAfter(err error) time.Duration {
+	if err == nil {
+		return 0
+	}
+	var timed interface{ RetryAfterDuration() time.Duration }
+	if errors.As(err, &timed) {
+		if d := timed.RetryAfterDuration(); d > 0 {
+			return d
+		}
+	}
+	return 0
 }
 
 // cloudHost says whether raw's host is the cloud of domain's: feishu.cn for Feishu's open platform, larksuite.com for
@@ -332,18 +377,20 @@ func clampPingInterval(sec int) (time.Duration, bool) {
 	return time.Duration(sec) * time.Second, true
 }
 
-func (c *Conn) configure(cfg *clientConfig) {
+func (c *Conn) configure(cfg *clientConfig) bool {
 	if cfg == nil {
-		return
+		return false
 	}
 	ping, pingOK := clampPingInterval(cfg.PingInterval)
 	reconnectInterval, reconnectNonce := botcodec.ClampWSReconnectPolicy(cfg.ReconnectInterval, cfg.ReconnectNonce)
 	if !pingOK && reconnectInterval == 0 && reconnectNonce == 0 {
-		return
+		return false
 	}
 	c.mu.Lock()
-	if pingOK {
+	pingChanged := false
+	if pingOK && c.ping != ping {
 		c.ping = ping
+		pingChanged = true
 	}
 	if reconnectInterval > 0 {
 		c.reconnectInterval = reconnectInterval
@@ -352,6 +399,7 @@ func (c *Conn) configure(cfg *clientConfig) {
 		c.reconnectNonce = reconnectNonce
 	}
 	c.mu.Unlock()
+	return pingChanged
 }
 
 func (c *Conn) reconnectPolicy() (interval, nonce time.Duration) {
@@ -390,10 +438,25 @@ func (c *Conn) onceWithWait(ctx context.Context) (time.Duration, error) {
 	ws, resp, err := websocket.Dial(dctx, raw, &websocket.DialOptions{HTTPClient: c.api.http})
 	dcancel()
 	if err != nil {
-		return 0, sanitizeDialError(err, resp)
+		var wait time.Duration
+		if resp != nil {
+			wait = botcodec.RetryWait(resp.Header, resp.StatusCode, 0, 0)
+		}
+		return wait, sanitizeDialError(err, resp)
 	}
 	defer ws.CloseNow()
 	ws.SetReadLimit(16 << 20)
+	isOfficial := official && u.Scheme == "wss" && verifiedTLS(resp) && resp.Request.URL.Host == u.Host
+	return 0, c.serveConn(ctx, ws, int32(service), isOfficial)
+}
+
+type wsTransport interface {
+	Read(context.Context) (websocket.MessageType, []byte, error)
+	Write(context.Context, websocket.MessageType, []byte) error
+	CloseNow() error
+}
+
+func (c *Conn) serveConn(ctx context.Context, ws wsTransport, service int32, official bool) error {
 	c.mu.Lock()
 	clear(c.parts) // a partial from a previous connection cannot inherit this connection's proof
 	c.partialBytes = 0
@@ -404,9 +467,15 @@ func (c *Conn) onceWithWait(ctx context.Context) (time.Duration, error) {
 	}
 
 	cctx, stop := context.WithCancel(ctx)
-	defer stop()
-	if official && u.Scheme == "wss" && verifiedTLS(resp) && resp.Request.URL.Host == u.Host {
+	if official {
 		cctx = botcard.WithOfficialConnection(cctx)
+	}
+	pingChanged := make(chan struct{}, 1)
+	notifyPingChanged := func() {
+		select {
+		case pingChanged <- struct{}{}:
+		default:
+		}
 	}
 	var wmu sync.Mutex
 	write := func(f *Frame) error {
@@ -416,9 +485,12 @@ func (c *Conn) onceWithWait(ctx context.Context) (time.Duration, error) {
 		defer cancel()
 		return ws.Write(wctx, websocket.MessageBinary, f.Marshal())
 	}
+	var pingWG sync.WaitGroup
+	pingWG.Add(1)
 	go func() {
+		defer pingWG.Done()
 		for {
-			ping := &Frame{Service: int32(service), Method: frameControl, Headers: []Header{{Key: "type", Value: "ping"}}}
+			ping := &Frame{Service: service, Method: frameControl, Headers: []Header{{Key: "type", Value: "ping"}}}
 			if err := write(ping); err != nil {
 				stop()
 				return
@@ -426,23 +498,15 @@ func (c *Conn) onceWithWait(ctx context.Context) (time.Duration, error) {
 			// A split message whose rest never arrives leaves a partial (up to the read limit in
 			// size); piggyback the sweep on the ping so it is reaped even with no more data frames.
 			c.sweepParts()
-			var tick <-chan time.Time
-			var timer *time.Timer
-			if c.pingAfter != nil {
-				tick = c.pingAfter(c.pingEvery())
-			} else {
-				timer = time.NewTimer(c.pingEvery())
-				tick = timer.C
-			}
-			select {
-			case <-cctx.Done():
-				if timer != nil {
-					timer.Stop()
-				}
+			if !waitNextPing(cctx, time.Time{}, c.clock, c.pingEvery, c.pingAfter, pingChanged) {
 				return
-			case <-tick:
 			}
 		}
+	}()
+	defer func() {
+		stop()
+		_ = ws.CloseNow()
+		pingWG.Wait()
 	}()
 	var lastEvent chan struct{} // closed once the last event frame read is handled
 	for {
@@ -453,9 +517,9 @@ func (c *Conn) onceWithWait(ctx context.Context) (time.Duration, error) {
 		cancel()
 		if err != nil {
 			if cctx.Err() != nil && ctx.Err() == nil {
-				return 0, errors.New("ping failed")
+				return errors.New("ping failed")
 			}
-			return 0, fmt.Errorf("read: %w", err)
+			return fmt.Errorf("read: %w", err)
 		}
 		if typ != websocket.MessageBinary {
 			continue
@@ -469,7 +533,9 @@ func (c *Conn) onceWithWait(ctx context.Context) (time.Duration, error) {
 			if f.Header("type") == "pong" && len(f.Payload) > 0 {
 				var cfg clientConfig
 				if json.Unmarshal(f.Payload, &cfg) == nil {
-					c.configure(&cfg)
+					if c.configure(&cfg) {
+						notifyPingChanged()
+					}
 				}
 			}
 		case frameData:
@@ -500,6 +566,85 @@ func (c *Conn) onceWithWait(ctx context.Context) (time.Duration, error) {
 				}
 				c.data(cctx, f, write)
 			}()
+		}
+	}
+}
+
+func nextPingWait(sentAt, now time.Time, interval time.Duration) time.Duration {
+	if interval <= 0 {
+		return 0
+	}
+	elapsed := now.Sub(sentAt)
+	if elapsed < 0 {
+		return interval
+	}
+	if elapsed >= interval {
+		return 0
+	}
+	return interval - elapsed
+}
+
+func waitNextPing(
+	ctx context.Context,
+	sentAt time.Time,
+	now func() time.Time,
+	interval func() time.Duration,
+	after func(time.Duration) <-chan time.Time,
+	changed <-chan struct{},
+) bool {
+	if ctx.Err() != nil {
+		return false
+	}
+	if now == nil {
+		now = time.Now
+	}
+	curInterval := interval()
+	var remain time.Duration
+	if sentAt.IsZero() {
+		sentAt = now()
+		remain = nextPingWait(sentAt, sentAt, curInterval)
+	} else {
+		remain = nextPingWait(sentAt, now(), curInterval)
+	}
+	if remain <= 0 {
+		return ctx.Err() == nil
+	}
+	var tick <-chan time.Time
+	var timer *time.Timer
+	if after != nil {
+		tick = after(remain)
+	} else {
+		timer = time.NewTimer(remain)
+		defer timer.Stop()
+		tick = timer.C
+	}
+	for {
+		select {
+		case <-ctx.Done():
+			return false
+		case <-tick:
+			return ctx.Err() == nil
+		case <-changed:
+			newInterval := interval()
+			if newInterval == curInterval {
+				continue
+			}
+			curInterval = newInterval
+			remain = nextPingWait(sentAt, now(), curInterval)
+			if remain <= 0 {
+				return ctx.Err() == nil
+			}
+			if after != nil {
+				tick = after(remain)
+			} else {
+				if !timer.Stop() {
+					select {
+					case <-timer.C:
+					default:
+					}
+				}
+				timer.Reset(remain)
+			}
 		}
 	}
 }

@@ -16,14 +16,14 @@ import (
 func TestCodexResolveRolloutPathStripsWinExtended(t *testing.T) {
 	const plain = `C:\Users\dev\.codex\sessions\rollout-01961234-5678-7000-8000-000000000002.jsonl`
 	for _, want := range []string{plain, plain + ".zst"} {
-		pass := newCodexListPass()
-		pass.statPath = func(p string) (os.FileInfo, error) {
+		pass := newListRound()
+		pass.fs.statPath = func(p string) (os.FileInfo, error) {
 			if p == want {
 				return os.Stat(".")
 			}
 			return nil, os.ErrNotExist
 		}
-		if got, err := resolveCodexRolloutPath(`\\?\`+plain, pass); err != nil || got != want {
+		if got, err := resolveCodexRolloutPath(`\\?\`+plain, pass.files()); err != nil || got != want {
 			t.Fatalf("got %q, %v, want %q", got, err, want)
 		}
 	}
@@ -38,37 +38,20 @@ func TestCodexRegisterCanonicalHealsWinExtendedPath(t *testing.T) {
 
 	n := remoteTestNode(t)
 	home := n.codexHome()
-
-	// 1. Registering a \\?\ path directly stores the unprefixed path.
-	id := n.registerCanonicalCodex(home, thread, verbatim)
-	if id == "" {
-		t.Fatal("registerCanonicalCodex returned empty id")
-	}
-	if src, ok := n.codexSource(id); !ok || src.path != plain {
-		t.Fatalf("registered path = %q (ok=%v), want %q", src.path, ok, plain)
-	}
-
-	// 2. If an older entry already held \\?\..., re-registering the normal path heals it instead of letting
-	//    the '\\' (0x5C) > 'C' (0x43) tiebreaker keep the verbatim prefix.
-	n.codices.mu.Lock()
-	n.codices.threads[id] = codexSource{home: home, thread: thread, path: verbatim}
-	n.codices.mu.Unlock()
-
-	if gotID := n.registerCanonicalCodex(home, thread, plain); gotID != id {
-		t.Fatalf("registerCanonicalCodex id = %q, want %q", gotID, id)
-	}
-	if src, ok := n.codexSource(id); !ok || src.path != plain {
-		t.Fatalf("healed path = %q (ok=%v), want %q", src.path, ok, plain)
-	}
-
-	// 3. Even an empty-path refresh heals a previously prefixed entry.
-	n.codices.mu.Lock()
-	n.codices.threads[id] = codexSource{home: home, thread: thread, path: verbatim}
-	n.codices.mu.Unlock()
-
-	n.registerCanonicalCodex(home, thread, "")
-	if src, ok := n.codexSource(id); !ok || src.path != plain {
-		t.Fatalf("empty-path refresh healed path = %q (ok=%v), want %q", src.path, ok, plain)
+	id := codexSourceID(home, thread, n.codexInventory().LegacyHome)
+	// Check direct registration and healing a stale registry entry with or without a new path.
+	for _, candidate := range []string{verbatim, plain, ""} {
+		if candidate != verbatim {
+			n.codices.mu.Lock()
+			n.codices.threads[id] = codexSource{home: home, thread: thread, path: verbatim}
+			n.codices.mu.Unlock()
+		}
+		if got := n.registerCanonicalCodex(home, thread, candidate); got == "" || got != id {
+			t.Fatalf("register %q = %q, want %q", candidate, got, id)
+		}
+		if src, ok := n.codexSource(id); !ok || src.path != plain {
+			t.Fatalf("register %q stored %q (ok=%v), want %q", candidate, src.path, ok, plain)
+		}
 	}
 }
 
@@ -78,8 +61,8 @@ func TestCodexSessionScopeAndRealPathStripWinExtended(t *testing.T) {
 		verbatim = `\\?\` + plain
 	)
 
-	pass := newCodexListPass()
-	pass.evalPath = func(p string) (string, error) {
+	pass := newListRound()
+	pass.fs.evalPath = func(p string) (string, error) {
 		if p == plain || p == verbatim {
 			// Simulate Windows EvalSymlinks preserving or returning a \\?\ prefix.
 			return verbatim, nil
@@ -87,10 +70,10 @@ func TestCodexSessionScopeAndRealPathStripWinExtended(t *testing.T) {
 		return "", os.ErrNotExist
 	}
 
-	if got := sessionScopePathIn(verbatim, pass); got != plain {
+	if got := sessionScopePathIn(verbatim, pass.files()); got != plain {
 		t.Fatalf("sessionScopePathIn(%q) = %q, want %q", verbatim, got, plain)
 	}
-	if got := realPathIn(verbatim, pass); got != plain {
+	if got := realPathIn(verbatim, pass.files()); got != plain {
 		t.Fatalf("realPathIn(%q) = %q, want %q", verbatim, got, plain)
 	}
 }
@@ -221,15 +204,15 @@ func TestCodexRegisterAppThreadsHealsWinExtendedRegistryEntry(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	pass := newCodexListPass()
-	pass.statPath = func(p string) (os.FileInfo, error) {
+	pass := newListRound()
+	pass.fs.statPath = func(p string) (os.FileInfo, error) {
 		if p == plain {
 			return info, nil
 		}
 		return nil, os.ErrNotExist
 	}
 
-	n.registerCodexAppThreads(home, pass)
+	n.registerCodexAppThreads(home, pass.files())
 
 	if src, ok := n.codexSource(id); !ok || src.path != plain {
 		t.Fatalf("after registerCodexAppThreads, path = %q (ok=%v), want %q", src.path, ok, plain)

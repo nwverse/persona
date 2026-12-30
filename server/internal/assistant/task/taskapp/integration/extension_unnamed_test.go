@@ -20,7 +20,10 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/nwverse/persona/server/internal/assistant"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
+	"github.com/nwverse/persona/server/internal/assistant/kernel"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
+	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/db"
@@ -205,6 +208,15 @@ func apartService(t *testing.T, hub apartHub, store assistant.Store) *assistant.
 	return svc
 }
 
+// taskWorkspaceInBuild reports whether the task-workspace module is compiled into this binary. The composition
+// root leaves it out under persona_core_only and persona_without_task_workspace; the runtime module switch cannot
+// add a module the build omitted, so the route is absent even when the settings row names it.
+func taskWorkspaceInBuild() bool {
+	return slices.ContainsFunc(kernel.Builtin(), func(module modapi.Module) bool {
+		return module.Info().ID == assistantwire.TaskWorkspaceModule
+	})
+}
+
 // apartBus is a manager on store as the hub reaches it, over the bus: its answer to a read of path by role.
 func apartBus(t *testing.T, hub apartHub, store assistant.Store) func(role, path string) []byte {
 	t.Helper()
@@ -352,6 +364,15 @@ func apartRecords(t *testing.T, svc *assistant.Service, hub apartHub, hide bool)
 	if code, raw := resumeHTTPJSON(t, svc, http.MethodPost, "/api/v1/todos/"+open+"/merge", map[string]any{"source_id": rows["merged"]}); code != http.StatusNotFound {
 		t.Errorf("retired merge route should be 404: %d %s", code, raw)
 	}
+	// The merge entry moved to the task-workspace module (#47537); perform it there so the row carries merged_into.
+	// When the module is compiled out (persona_core_only, persona_without_task_workspace) the route does not exist;
+	// the legacy 404 assertion above and the rest of the records still run, and the merged row stays unmerged.
+	if taskWorkspaceInBuild() {
+		if code, raw := resumeHTTPJSON(t, svc, http.MethodPost, assistantwire.TaskWorkspacePath+"/tasks/"+open+"/merge?manager=assistant",
+			map[string]any{"source_id": rows["merged"]}); code != http.StatusOK && code != http.StatusAccepted {
+			t.Fatalf("module merge = %d: %s", code, raw)
+		}
+	}
 
 	// A request whose pieces wait for each other's accepted result.
 	root := create("A request in pieces")
@@ -409,6 +430,11 @@ func TestAnExtensionReadsNoNameOfATodoItIsNotShown(t *testing.T) {
 	database := openIsolatedManagerDB(t)
 	store := repositorystore.New(database)
 	mustSeedSetting(t, store.PutSetting(ctx, "assistant", map[string]any{"machine_id": "server", "main": apartChat, "done_delay_ms": 1, "tasks_kernel": true, "covered_by_task": true}))
+	// The merge entry moved to the task-workspace module (#47537); enable it so the fixture can perform the merge there.
+	// The setting is only meaningful when the module is compiled into this build.
+	if taskWorkspaceInBuild() {
+		mustSeedSetting(t, store.PutSetting(ctx, db.ModulesSettingKey, assistant.ModuleSwitch{Enabled: []string{assistantwire.TaskWorkspaceModule}}))
+	}
 	hub := apartHub{&reopenDeadlockHub{settleIntegrationHub: newSettleIntegrationHub(t, "")}, &apartEvents{}}
 	hub.setSessions("server", proto.Session{SessionID: apartChat, MachineID: "server", Assistant: true, Status: proto.StatusIdle, State: proto.StateIdle, Cwd: "/home/u/.persona/assistant"})
 	svc := apartService(t, hub, store)
@@ -450,12 +476,16 @@ func TestAnExtensionReadsNoNameOfATodoItIsNotShown(t *testing.T) {
 		row("report"):                {".todo.wait_state.wait_target.ref", ".todo.wait_state.wait_target.summary", ".todo.wait_state.reason"},
 		row("covered"):               {".todo.covered_by", ".todo.supervision.parked.evidence.target"},
 		row("follow-up"):             {".todo.supervision.reviews[].follow_up_todo_id"},
-		row("merged"):                {".todo.merged_into"},
 		row("piece"):                 {".todo.after[]", ".todo.prerequisite_blockers[]", ".todo.prerequisites[].title"},
 		plans: {".plans[].start.overlaps[].todo_title", ".plans[].tasks[].continues", ".plans[].tasks[].reuse_todo", ".plans[].tasks[].reserved_todo_id",
 			".plans[].tasks[].distinct_from[].todo_id"},
 		"/api/v1/assistant/conversations/" + apartChat + "/feed": {".plans.<plan>.tasks[].queue.blockers[]", ".plans.<plan>.tasks[].queue.reason",
 			".plans.<plan>.tasks[].queue.workspace_wait.owner_title", ".plans.<plan>.tasks[].prerequisites[].title", ".task_cards[].reason"},
+	}
+	// The merged row only carries merged_into when the task-workspace module performs the merge; without it the
+	// owner app has no such field to read, so that expectation is omitted rather than asserting an absent link.
+	if taskWorkspaceInBuild() {
+		want[row("merged")] = []string{".todo.merged_into"}
 	}
 	t.Run("as they are made", func(t *testing.T) { check(t, svc, want) })
 
@@ -598,7 +628,7 @@ func TestAnExtensionReadsNoNameOfATodoItIsNotShown(t *testing.T) {
 			}{
 				{"task_plans", "id", "tasks", func() any { return new([]assistant.PlanTask) }},
 				{"todo_supervision", "todo_id", "reviews", func() any { return new([]assistant.TaskReview) }},
-				{"task_briefs", "id", "brief", func() any { return new(assistant.TaskBrief) }},
+				{"task_briefs", "id", "brief", func() any { return new(briefs.TaskBrief) }},
 			} {
 				list, err := tx.Query(ctx, "SELECT "+record.key+", "+record.column+" FROM "+record.table)
 				if err != nil {
@@ -728,7 +758,7 @@ func TestAnExtensionReadsTheSameUnderAnyTodoItIsNotShown(t *testing.T) {
 	store := repositorystore.New(openIsolatedManagerDB(t))
 	mustSeedSetting(t, store.PutSetting(ctx, "assistant", map[string]any{"machine_id": "server", "main": apartChat, "tasks_kernel": true}))
 	for _, id := range []string{"shown", "hidden", "deleted", "never"} {
-		raw, err := json.Marshal(assistant.InboxItem{ID: "item_" + id, Source: "github", Title: "Look at this", UpdatedAt: time.Now().UTC()})
+		raw, err := json.Marshal(record.InboxItem{ID: "item_" + id, Source: "github", Title: "Look at this", UpdatedAt: time.Now().UTC()})
 		mustSeedSetting(t, err)
 		mustSeedSetting(t, store.PutInboxItem(ctx, "item_"+id, raw, time.Now().UTC(), nil))
 	}
@@ -811,8 +841,8 @@ func TestAnExtensionIsNotToldOfATodoItWasNotShownOnceItIsDeleted(t *testing.T) {
 		if ids[name] = staleTodoIDPattern.FindString(out); err != nil || ids[name] == "" {
 			t.Fatalf("%s: %v %s", name, err, out)
 		}
-		raw, err := json.Marshal(assistant.InboxItem{ID: "item_" + name, Source: "github", Title: "Look at this", UpdatedAt: time.Now().UTC(),
-			TodoForward: &assistant.InboxTodoForward{TodoID: ids[name], TodoTitle: title, Status: assistant.TodoForwardSent, ForwardedAt: time.Now().UTC()}})
+		raw, err := json.Marshal(record.InboxItem{ID: "item_" + name, Source: "github", Title: "Look at this", UpdatedAt: time.Now().UTC(),
+			TodoForward: &record.InboxTodoForward{TodoID: ids[name], TodoTitle: title, Status: assistant.TodoForwardSent, ForwardedAt: time.Now().UTC()}})
 		mustSeedSetting(t, err)
 		mustSeedSetting(t, store.PutInboxItem(ctx, "item_"+name, raw, time.Now().UTC(), nil))
 	}
@@ -914,8 +944,8 @@ func TestADeletedRequestWaitsForItsStepToBeJudged(t *testing.T) {
 		if err != nil || id == "" {
 			t.Fatalf("%s: %v %s", title, err, out)
 		}
-		raw, err := json.Marshal(assistant.InboxItem{ID: "item_" + id, Source: "github", Title: "Look at this", UpdatedAt: time.Now().UTC(),
-			TodoForward: &assistant.InboxTodoForward{TodoID: id, TodoTitle: title, Status: assistant.TodoForwardSent, ForwardedAt: time.Now().UTC()}})
+		raw, err := json.Marshal(record.InboxItem{ID: "item_" + id, Source: "github", Title: "Look at this", UpdatedAt: time.Now().UTC(),
+			TodoForward: &record.InboxTodoForward{TodoID: id, TodoTitle: title, Status: assistant.TodoForwardSent, ForwardedAt: time.Now().UTC()}})
 		mustSeedSetting(t, err)
 		mustSeedSetting(t, store.PutInboxItem(t.Context(), "item_"+id, raw, time.Now().UTC(), nil))
 		return id
@@ -1044,7 +1074,7 @@ func TestAnExtensionPutsAnItemOnlyUnderATodoItIsShown(t *testing.T) {
 	ctx := t.Context()
 	store := repositorystore.New(openIsolatedManagerDB(t))
 	mustSeedSetting(t, store.PutSetting(ctx, "assistant", map[string]any{"machine_id": "server", "main": apartChat, "tasks_kernel": true}))
-	raw, err := json.Marshal(assistant.InboxItem{ID: "item", Source: "github", Title: "Look at this", UpdatedAt: time.Now().UTC()})
+	raw, err := json.Marshal(record.InboxItem{ID: "item", Source: "github", Title: "Look at this", UpdatedAt: time.Now().UTC()})
 	mustSeedSetting(t, err)
 	mustSeedSetting(t, store.PutInboxItem(ctx, "item", raw, time.Now().UTC(), nil))
 	hub := apartHub{&reopenDeadlockHub{settleIntegrationHub: newSettleIntegrationHub(t, "")}, &apartEvents{}}
@@ -1077,7 +1107,7 @@ func TestAnExtensionPutsAnItemOnlyUnderATodoItIsShown(t *testing.T) {
 		return w.Code, strings.ReplaceAll(w.Body.String(), id, "<id>")
 	}
 	under := func() string {
-		var item assistant.InboxItem
+		var item record.InboxItem
 		var raw []byte
 		if err := store.DB.QueryRow(ctx, `SELECT data FROM inbox_items WHERE id = 'item'`).Scan(&raw); err != nil {
 			t.Fatal(err)

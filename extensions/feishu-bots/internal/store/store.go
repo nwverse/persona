@@ -442,7 +442,7 @@ var pageTokenParamRe = regexp.MustCompile(`(?i)([?&]page_token=)[^&\s"'<>]+`)
 // restart dedup, the attempt budget and the user-leave intent survive history
 // eviction. Manual joins never create one.
 type AutoJoinRecord struct {
-	// Key is bot_id + "|" + instance identity + "|" + RFC3339 start time.
+	// Key is bot_id + "|" + instance identity + "|" + Unix start time.
 	Key string `json:"key"`
 	// BotID is the joining bot.
 	BotID string `json:"bot_id"`
@@ -456,11 +456,11 @@ type AutoJoinRecord struct {
 	// Attempts counts requests whose outcome is unknown or succeeded. An
 	// explicitly rejected request (e.g. 121014 not started) is not counted.
 	Attempts int `json:"attempts,omitempty"`
-	// Left marks an explicit user leave (or a definitive host-end) for this
+	// Left marks an explicit user leave for this
 	// instance. Auto-join must not undo it until the instance is rescheduled.
 	Left bool `json:"left,omitempty"`
-	// DefinitiveEnd marks a high-confidence meeting end (host event or definitive
-	// API refusal), as opposed to an ambiguous poll false-end.
+	// DefinitiveEnd marks a committed finalization or explicit leave.
+	// An unconfirmed push never sets this field.
 	DefinitiveEnd bool `json:"definitive_end,omitempty"`
 	// LastStatus mirrors the latest join outcome for diagnostics:
 	// pending | unknown | active | ended | left | failed | legacy_ended.

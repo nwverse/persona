@@ -463,8 +463,10 @@ struct AssistantRoutinesView: View {
                     .accessibilityIdentifier("task-chat-unresolved-\(t.id)")
                 }
             }
-            .padding(.leading, AppStyle.current.usesBeautifulUI ? Theme.Space.l : Theme.Size.wellM + Theme.Space.m)
-            .padding(.bottom, AppStyle.current.usesBeautifulUI ? Theme.Space.s : Theme.Space.xxs)
+            .stylePadding(
+                beautiful: EdgeInsets(top: 0, leading: Theme.Space.l, bottom: Theme.Space.s, trailing: 0),
+                plain: EdgeInsets(top: 0, leading: Theme.Size.wellM + Theme.Space.m, bottom: Theme.Space.xxs, trailing: 0)
+            )
         }
     }
 
@@ -492,7 +494,7 @@ struct AssistantTaskRow: View {
     var toggle: (Bool) -> Void
 
     var body: some View {
-        if AppStyle.current.usesBeautifulUI { capsule } else { plain }
+        StyleAdaptiveView { capsule } plain: { plain }
     }
 
     /// The BeautifulUI style: its task capsule. Its mark (red when it runs with Allow Everything), the title over the rule in
@@ -539,7 +541,7 @@ struct AssistantTaskRow: View {
                     Text(AssistantScheduleText.title(t)).font(Theme.Font.heading).lineLimit(1)
                     if t.createdBy == "assistant" && t.repeats != .once {
                         Text("By Persona").font(Theme.Font.labelMedium).foregroundStyle(Theme.accent)
-                            .padding(.horizontal, Theme.Space.sm).padding(.vertical, 1)
+                            .padding(.horizontal, Theme.Space.sm).padding(.vertical, Theme.Size.line)
                             .background(Theme.accent.opacity(0.12), in: .capsule)
                             .lineLimit(1)
                             .fixedSize()
@@ -1143,17 +1145,8 @@ struct AssistantTaskEditor: View {
 
     @ViewBuilder private var whenSection: some View {
         Section {
-            Group {
-                if AppStyle.current.usesBeautifulUI {
-                    BUISegmented(repeatOptions.map { .init($0.value, $0.label) }, selection: repeats, fills: true)
-                } else {
-                    Picker("Repeat", selection: repeats) {
-                        ForEach(repeatOptions, id: \.value) { o in Text(o.label).tag(o.value) }
-                    }
-                    .pickerStyle(.segmented)
-                }
-            }
-            .listRowInsets(EdgeInsets(top: 10, leading: 16, bottom: 10, trailing: 16))
+            SegmentedChoice(String(localized: "Repeat"), repeatOptions, selection: repeats)
+                .listRowInsets(EdgeInsets(top: 10, leading: 16, bottom: 10, trailing: 16))
             switch draft.repeats {
             case .once:
                 DatePicker("Time", selection: at, in: Date.now..., displayedComponents: [.date, .hourAndMinute])
@@ -1371,7 +1364,7 @@ struct AssistantWeekdayPicker: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: Theme.Space.m) {
-            HStack(spacing: 0) {
+            HStack(spacing: Theme.Space.flush) {
                 ForEach(1...7, id: \.self) { d in
                     let on = selected.contains(d)
                     Button { toggle(d) } label: {
@@ -1529,6 +1522,7 @@ struct AssistantMemoryView: View {
     @State private var page: AssistantMemoryModel
     @State private var dreaming = MemoryDreamingModel()
     @State private var dreamHistory = MemoryDreamHistoryModel()
+    @State private var dreamProposals = MemoryDreamProposalsModel()
     /// The health space's memory (Health › Health Memory, docs/assistant/health.md) instead of the assistant's.
     private var health: Bool { page.space == Session.healthSpace }
     private var showDreaming: Bool { !health && dreaming.value != nil }
@@ -1537,6 +1531,10 @@ struct AssistantMemoryView: View {
     private nonisolated struct DreamingScope: Hashable, Sendable {
         var hub: String?
         var assistant: Int
+    }
+
+    private var proposalsScope: MemoryDreamProposalsScope {
+        MemoryDreamProposalsScope(hub: model.hub?.group, assistant: model.assistantSwitches)
     }
 
     init(space: String? = nil) { _page = State(initialValue: AssistantMemoryModel(space: space)) }
@@ -1564,6 +1562,7 @@ struct AssistantMemoryView: View {
             }
             if showDreaming {
                 MemoryDreamHistorySection(history: dreamHistory, refreshMemory: page.load)
+                MemoryDreamProposalsSection(model: dreamProposals, scope: proposalsScope, api: model.api)
             }
             if !page.entries.isEmpty {
                 Section {
@@ -1626,22 +1625,42 @@ struct AssistantMemoryView: View {
         }
         .navigationDestination(item: $debugOpen) { AssistantMemoryDetail(initial: $0, page: page) }
         .task { await load() }
+        .onAppear {
+            dreamProposals.onApprovedRun = { _ in await dreamHistory.load() }
+            dreamProposals.onMemoryChanged = { await page.load() }
+        }
+        .background {
+            MemoryDreamProposalsVisibilityWatcher(
+                proposals: dreamProposals,
+                enabled: showDreaming,
+                scope: proposalsScope,
+                api: model.api
+            )
+        }
         .refreshable {
             await load()
-            if !health { await dreamHistory.load() }
+            if !health {
+                await dreamHistory.load()
+                await dreamProposals.load(scope: proposalsScope, api: model.api)
+            }
         }
         .tabActiveTask(id: DreamingScope(hub: model.hub?.group, assistant: model.assistantSwitches)) {
             if !health { await dreamHistory.observe() }
         }
+        .tabActiveTask(id: proposalsScope) {
+            if !health { await dreamProposals.observe(scope: proposalsScope, api: model.api) }
+        }
         .onChange(of: DreamingScope(hub: model.hub?.group, assistant: model.assistantSwitches)) {
             dreamHistory.reset()
+            dreamProposals.reset()
             Task {
                 if health {
                     await page.restart()
                 } else {
                     async let memory: Void = page.restart()
                     async let dreamingState: Void = dreaming.restart()
-                    _ = await (memory, dreamingState)
+                    async let proposals: Void = dreamProposals.load(scope: proposalsScope, api: model.api)
+                    _ = await (memory, dreamingState, proposals)
                 }
             }
         }
@@ -1677,22 +1696,92 @@ struct AssistantMemoryView: View {
     }
 }
 
+/// Isolates `@Environment(\.scenePhase)` and `@Environment(\.tabIsActive)` reads from `AssistantMemoryView`
+/// so tab and scene transitions only update proposal visibility without invalidating the memory `List`.
+struct MemoryDreamProposalsVisibilityWatcher: View {
+    let proposals: MemoryDreamProposalsModel
+    let enabled: Bool
+    let scope: MemoryDreamProposalsScope
+    let api: APIClient?
+
+    @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.tabIsActive) private var tabIsActive
+    @State private var mounted = false
+
+    struct Snapshot: Equatable, Sendable {
+        var mounted: Bool
+        var tabActive: Bool
+        var sceneActive: Bool
+    }
+
+    static func snapshot(
+        mounted: Bool,
+        enabled: Bool,
+        tabActive: Bool,
+        scenePhase: ScenePhase
+    ) -> Snapshot {
+        Snapshot(
+            mounted: mounted && enabled,
+            tabActive: tabActive,
+            sceneActive: VisibleScenePolicy.permits(scenePhase)
+        )
+    }
+
+    private var proposalsVisibility: Snapshot {
+        Self.snapshot(
+            mounted: mounted,
+            enabled: enabled,
+            tabActive: tabIsActive,
+            scenePhase: scenePhase
+        )
+    }
+
+    var body: some View {
+        Color.clear
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+            .onAppear { mounted = true }
+            .onDisappear {
+                let wasMounted = mounted
+                mounted = false
+                if wasMounted && enabled {
+                    let hidden = Self.snapshot(
+                        mounted: false,
+                        enabled: enabled,
+                        tabActive: tabIsActive,
+                        scenePhase: scenePhase
+                    )
+                    Task {
+                        await proposals.updateVisibility(
+                            mounted: hidden.mounted,
+                            tabActive: hidden.tabActive,
+                            sceneActive: hidden.sceneActive,
+                            scope: scope,
+                            api: api
+                        )
+                    }
+                }
+            }
+            .onChange(of: proposalsVisibility, initial: true) { _, visibility in
+                Task {
+                    await proposals.updateVisibility(
+                        mounted: visibility.mounted,
+                        tabActive: visibility.tabActive,
+                        sceneActive: visibility.sceneActive,
+                        scope: scope,
+                        api: api
+                    )
+                }
+            }
+    }
+}
+
 struct AssistantMemoryTag: View {
     var title: String
     var color: Color
 
     var body: some View {
-        if AppStyle.current.usesBeautifulUI {
-            BUIHueTag(title, base: color)
-        } else {
-            Text(title)
-                .font(Theme.Font.labelStrong)
-                .lineLimit(1)
-                .foregroundStyle(color)
-                .padding(.horizontal, Theme.Space.s)
-                .padding(.vertical, Theme.Space.xxs)
-                .background(Capsule().fill(color.opacity(0.14)))
-        }
+        ThemedHueTag(title: title, color: color)
     }
 }
 
@@ -1913,13 +2002,6 @@ struct AssistantNotesView: View {
 /// otherwise the list's row.
 private struct AssistantTaskRowLook: ViewModifier {
     func body(content: Content) -> some View {
-        if AppStyle.current.usesBeautifulUI {
-            content
-                .listRowBackground(Color.clear)
-                .listRowSeparator(.hidden)
-                .listRowInsets(EdgeInsets(top: Theme.Space.xs, leading: Theme.Space.l, bottom: Theme.Space.xs, trailing: Theme.Space.l))
-        } else {
-            content
-        }
+        content.floatingCardListRow()
     }
 }

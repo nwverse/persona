@@ -19,7 +19,7 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-const sendAsUserScope = "im:message:send_as_user"
+const sendAsUserScope = adapter.SendAsUserScope
 
 // validLarkReplyMessageID reports whether id is a safe Lark Open Platform
 // message ID ("om_...") suitable for lark-cli im +messages-reply.
@@ -261,6 +261,7 @@ func (c *Connector) PrepareOutbound(ctx context.Context, req connectorwire.Outbo
 	}
 
 	replyPreview := ""
+	checkedReply, confirmedSameChat := false, false
 	if (replyTo != "" || req.ReplyInThread) && !validLarkReplyMessageID(replyTo) {
 		if req.ReplyInThread {
 			// Fail closed: never allow posting a top-level message when a
@@ -287,7 +288,6 @@ func (c *Connector) PrepareOutbound(ctx context.Context, req connectorwire.Outbo
 		if botReplyPrefetch != nil && !prefetchCanceled.Load() {
 			replyCache["bot"] = *botReplyPrefetch
 		}
-		confirmedSameChat := false
 		enabledRemaining := false
 		for i := range options {
 			if options[i].Disabled {
@@ -301,6 +301,7 @@ func (c *Connector) PrepareOutbound(ctx context.Context, req connectorwire.Outbo
 			if lookupIdentity == "bot_invite" {
 				lookupIdentity = "user"
 			}
+			checkedReply = true
 			preview, confirmed, failRes := c.verifyAndPreviewReplyTargetWithCache(ctx, lang, lookupIdentity, target, replyTo, replyCache)
 			if failRes != nil {
 				options[i].Disabled = true
@@ -321,8 +322,10 @@ func (c *Connector) PrepareOutbound(ctx context.Context, req connectorwire.Outbo
 		}
 	}
 
+	var plain map[string][]connectorwire.OutboundMention
 	if len(req.Mentions) > 0 {
-		degradedByIdx := make([][]string, len(options))
+		plain = make(map[string][]connectorwire.OutboundMention, len(options))
+		degradedByIdx := make([][]connectorwire.OutboundMention, len(options))
 		var wg sync.WaitGroup
 		for i := range options {
 			if options[i].Disabled {
@@ -337,6 +340,7 @@ func (c *Connector) PrepareOutbound(ctx context.Context, req connectorwire.Outbo
 		wg.Wait()
 		for i := range options {
 			if degraded := degradedByIdx[i]; len(degraded) > 0 {
+				plain[options[i].OptionKey] = degraded
 				mentionHint := i18n.T(lang, "assistant-outbound.larkcli_mentions_plain_text", i18n.Args{
 					"mentions": formatLarkCLIMentionHintList(degraded),
 				})
@@ -345,10 +349,29 @@ func (c *Connector) PrepareOutbound(ctx context.Context, req connectorwire.Outbo
 		}
 	}
 
+	// The source can still identify the original conversation when its bot is
+	// absent. Never publish an alias on a name match or an unverified quote.
+	var canonical string
+	if !req.ReplyInThread && req.SourceAccount == "" && validLarkReplyMessageID(replyTo) &&
+		(userScope == connectorwire.OutboundChatScopeOwnerDM || userScope == connectorwire.OutboundChatScopeGroup) {
+		lookup, cancel := context.WithTimeout(ctx, 3*time.Second)
+		if !checkedReply && authErr == nil && auth.LoggedIn && !auth.Expired {
+			// A user session is needed only for this fallback read. A verified
+			// bot lookup already established the source message's chat.
+			chat, found, err := c.MessageChat(lookup, "user", replyTo)
+			confirmedSameChat = err == nil && found && chat == target
+		}
+		if confirmedSameChat {
+			canonical = c.runner.VerifiedChatID(lookup, target)
+		}
+		cancel()
+	}
 	return connectorwire.OutboundPrepareResult{
-		Supported:    true,
-		Options:      options,
-		ReplyPreview: replyPreview,
+		Supported:       true,
+		CanonicalTarget: canonical,
+		Options:         options,
+		ReplyPreview:    replyPreview,
+		InlineTags:      true, PlainMentions: plain,
 	}, nil
 }
 
@@ -1016,7 +1039,19 @@ func sanitizeLarkCLIMentionLabel(raw string) string {
 	return clean
 }
 
-func formatLarkCLIMentionHintList(labels []string) string {
+func formatLarkCLIMentionHintList(mentions []connectorwire.OutboundMention) string {
+	var labels []string
+	for _, m := range mentions {
+		name := sanitizeLarkCLIMentionLabel(m.Name)
+		if name == "" {
+			name = sanitizeLarkCLIMentionLabel(m.Ref)
+		}
+		label := "@" + strings.TrimPrefix(name, "@")
+		if name != "" && !slices.Contains(labels, label) {
+			labels = append(labels, label)
+		}
+	}
+
 	const maxListed = 4
 	if len(labels) <= maxListed {
 		return strings.Join(labels, ", ")

@@ -78,7 +78,6 @@ const SHARED_INDEX: SearchGroup[] = [
   { tab: "appearance", group: t("ui-look.agent_icon_backdrop"), hint: words(t("ui-look.agent_icon_backdrop_none"), t("ui-look.agent_icon_backdrop_circle")), anchor: "agent-icon-backdrop" },
   { tab: "appearance", group: t("ui-look.agent_engine_badge"), hint: t("ui-look.agent_engine_badge_hint"), anchor: "agent-engine-badge" },
   { tab: "appearance", group: t("ui-look.sidebar_icons"), hint: words(t("ui-look.sidebar_icons_monochrome"), t("ui-look.sidebar_icons_colored")), anchor: "sidebar-icons" },
-  { tab: "appearance", group: t("ui-look.directions_max_visible"), hint: words(t("ui-look.directions_unlimited"), t("ui-look.directions_max_visible_hint")), anchor: "directions-max-visible" },
   { tab: "appearance", group: t("ui-look.directions_order"), hint: words(t("ui-look.directions_order_manual"), t("ui-look.directions_order_recent"), t("ui-look.directions_order_hint")), anchor: "directions-order" },
   {
     tab: "appearance",
@@ -99,6 +98,19 @@ const SHARED_INDEX: SearchGroup[] = [
   { tab: "appearance", group: t("ui-look.assistant_token_speed"), hint: words(t("ui-look.assistant_token_speed_hint"), "tps", "tok/s", "token speed"), anchor: "assistant-token-speed" },
   { tab: "appearance", group: t("ui-look.conversation_topics_bar"), hint: t("ui-look.conversation_topics_bar_hint"), anchor: "conversation-topics-bar" },
   { tab: "appearance", group: t("ui-look.nav_rail_side"), hint: words(t("ui-look.nav_rail_side_right"), t("ui-look.nav_rail_side_left"), t("ui-look.nav_rail_side_hint")), anchor: "nav-rail-side" },
+  {
+    tab: "appearance",
+    group: t("ui-look.composer_quota_window"),
+    hint: words(
+      t("ui-look.composer_quota_window_hint"),
+      t("ui-look.composer_quota_window_tightest"),
+      t("ui-look.composer_quota_window_5h"),
+      t("ui-look.composer_quota_window_7d"),
+      "5h",
+      "7d",
+    ),
+    anchor: "composer-quota-window",
+  },
   // General › Translation (its language and what it translates show once it is on)
   { tab: "general", group: t("settings-nav.tab_translate"), anchor: "settings-translation" },
   { tab: "general", group: t("settings-translationsettings.allow"), anchor: "translate-allow" },
@@ -167,7 +179,6 @@ const SHARED_INDEX: SearchGroup[] = [
   { tab: "persona", group: t("settings-assistantsettings.next_suggestions"), anchor: "next-suggestions" },
   { tab: "persona", group: t("settings-autocompact.main_title"), hint: words(t("settings-autocompact.title"), t("settings-autocompact.main_window")), anchor: "main-compact-window" },
   { tab: "persona", group: t("settings-autocompact.idle_title"), hint: words(t("settings-autocompact.idle_enabled"), t("settings-autocompact.idle_minutes"), t("settings-autocompact.context_tokens")), anchor: "idle-auto-compact" },
-  { tab: "persona", group: t("settings-autocompact.agy_title"), hint: words(t("settings-autocompact.agy_enabled"), t("settings-autocompact.idle_minutes"), t("settings-autocompact.context_tokens")), anchor: "agy-idle-auto-compact" },
   { tab: "persona", group: t("settings-autocompact.release_title"), hint: t("settings-autocompact.release_minutes"), anchor: "idle-release" },
   { tab: "persona", group: t("settings-assistantsettings.dashboards"), anchor: "dashboards" },
   { tab: "persona", group: t("settings-assistantsettings.start_requested"), hint: t("settings-assistantsettings.start_title"), anchor: "start-requested" },
@@ -257,6 +268,7 @@ const SHARED_INDEX: SearchGroup[] = [
     ["stale_todo_supervisor", "stale-todo-after-minutes"],
     ["stale_todo_brief", "stale-todo-brief-after-minutes"],
     ["stale_todo_owner", "stale-todo-owner-after-minutes"],
+    ["direction_decisions_wait", "direction-decisions-wait"],
     ["delivery_gate", "delivery-gate"],
     ["accept_goal_landing_check", "accept-goal-landing-check"],
     ["accept_unlanded_followup_required", "accept-unlanded-followup"],
@@ -349,18 +361,18 @@ const SHARED_INDEX: SearchGroup[] = [
   { tab: "persona", group: t("settings-triagesettings.tool_loop"), anchor: "triage-tool-loop" },
   { tab: "persona", group: t("settings-triagesettings.closeout"), anchor: "triage-closeout" },
   { tab: "persona", group: t("settings-triagesettings.closeout_ask"), anchor: "triage-closeout-ask" },
+  { tab: "persona", group: t("settings-triagesettings.transient_retry"), anchor: "triage-transient-retry" },
   { tab: "persona", group: t("settings-triagesettings.reply_reminder"), anchor: "triage-reply-reminder" },
   // the hub's
   { tab: "avatar", group: t("settings.avatar"), anchor: "avatar" },
   // Models' sections and Agents' sections (their element ids)
-  { tab: "models", group: t("settings-nav.tab_providers"), anchor: "settings-providers" },
+  { tab: "models", group: t("settings-nav.tab_providers"), hint: words(t("execution.channels_title"), t("execution.channel_base_url"), t("execution.rollback")), anchor: "settings-providers" },
   // a provider's key is "API Key" in every language, and people call it a key or a secret too
   { tab: "models", group: t("settings.add_provider"), hint: words("API Key", t("settings.search_key_words"), t("settings-providerimport.import")), anchor: "settings-providers" },
   { tab: "models", group: t("settings-nav.tab_model_config"), anchor: "settings-model-config" },
   { tab: "models", group: path(t("settings-nav.tab_model_config"), t("settings-modelconfiguration.voice_model")), hint: words(t("settings-modelconfiguration.voice_extension"), "voice"), anchor: "settings-voice-model" },
   { tab: "models", group: path(t("settings-nav.tab_model_config"), t("settings-modelconfiguration.effort")), hint: words(t("settings-modelconfiguration.model_provider"), t("settings-modelconfiguration.model"), t("settings-modelconfiguration.search_effort_words")), anchor: "settings-model-config" },
   { tab: "models", group: t("execution.runtimes_title"), anchor: "settings-runtimes" },
-  { tab: "models", group: t("execution.channels_title"), hint: words(t("execution.channel_base_url"), t("execution.rollback")), anchor: "settings-execution-channels" },
   { tab: "models", group: t("settings-modelgroups.title"), hint: words(t("settings-modelgroups.pattern"), t("settings-modelgroups.search_words")), anchor: "settings-model-groups" },
   { tab: "models", group: t("settings-modelprofiles.title"), hint: t("settings-modelprofiles.search_profile_words"), anchor: "model-profiles" },
   { tab: "agents", group: "Claude Code", anchor: "settings-claude" },
@@ -370,7 +382,6 @@ const SHARED_INDEX: SearchGroup[] = [
   { tab: "agents", group: "Grok", anchor: "settings-grok" },
   ...AGENT_SETTINGS.flatMap(({ name, anchor, keys }) => keys.map((key): SearchGroup => ({ tab: "agents", group: path(name, t(`lib-agent-settings.setting_${key}`)), anchor }))),
   { tab: "knowledge", group: t("settings-knowledge.topics_title"), anchor: "knowledge-topics" },
-  { tab: "knowledge", group: t("settings-knowledge.topics_switch"), anchor: "knowledge-topics-switch" },
   { tab: "knowledge", group: t("settings-knowledge.items"), anchor: "knowledge-items" },
   { tab: "knowledge", group: t("settings-knowledge.messages"), hint: words(t("settings-knowledge.include_all"), t("settings-knowledge.context")), anchor: "knowledge-messages" },
   { tab: "knowledge", group: t("settings-knowledge.docs"), anchor: "knowledge-docs" },
@@ -411,6 +422,7 @@ const SHARED_INDEX: SearchGroup[] = [
   { tab: "labs", group: path(t("settings-labs.work_area"), t("settings-labs.session_insights_title")), hint: t("settings-labs.session_insights_hint"), anchor: "session-insights-lab" },
   { tab: "labs", group: path(t("settings-labs.work_area"), t("settings-labs.timeline_highlights_title")), anchor: "configuration-assistant-timeline-highlights-timeline_highlights" },
   { tab: "labs", group: path(t("settings-labs.work_area"), t("settings-labs.main_context_menu_title")), hint: t("settings-labs.main_context_menu_hint"), anchor: "configuration-assistant-main-context-menu-main_context_menu" },
+  { tab: "labs", group: path(t("settings-labs.work_area"), t("settings-labs.main_tray_exclude_directions_title")), hint: t("settings-labs.main_tray_exclude_directions_hint"), anchor: "main-tray-exclude-directions-lab" },
   { tab: "labs", group: path(t("settings-labs.work_area"), t("settings-labs.readable_work_rows_title")), hint: t("settings-labs.readable_work_rows_hint"), anchor: "readable-work-rows-lab" },
   { tab: "labs", group: path(t("settings-labs.work_area"), t("settings-labs.collaboration_workspace_title")), hint: words(t("settings-labs.collaboration_roles_title"), t("settings-labs.checkpoint_rewind_title"), t("settings-labs.worktree_build_cache_title")), anchor: "collaboration-workspace-lab" },
   { tab: "labs", group: path(t("settings-labs.area_agents"), t("settings-labs.agents_highlights_title")), hint: t("settings-labs.agents_highlights_hint"), anchor: "configuration-assistant-agents-highlights-agents_highlights", target: "agents.highlights" },
@@ -419,7 +431,6 @@ const SHARED_INDEX: SearchGroup[] = [
   { tab: "labs", group: path(t("settings-labs.area_agents"), t("settings-labs.terminal_local_output_title")), hint: t("settings-labs.terminal_local_output_hint"), anchor: "configuration-terminal-local-output-local_output" },
   { tab: "labs", group: path(t("settings-labs.meeting_auto_join_area"), t("settings-labs.meeting_auto_join_title")), hint: t("settings-labs.meeting_auto_join_hint"), anchor: "meeting-auto-join-lab" },
   { tab: "labs", group: path(t("settings-labs.online_meetings_area"), t("settings-labs.online_meetings_title")), hint: t("settings-labs.online_meetings_hint"), anchor: "online-meetings-lab" },
-  { tab: "labs", group: path(t("settings-labs.area_compaction_single_editor"), t("settings-labs.compaction_single_editor_title")), hint: t("settings-labs.compaction_single_editor_hint"), anchor: "compaction-single-editor-lab" },
   // This hub
   { tab: "hub", group: t("settings-hubsettings.sharing_title"), hint: words(t("settings-hubsettings.sharing_address"), t("settings-hubsettings.sharing_address_hint")), anchor: "hub-sharing-site" },
   { tab: "hub", group: t("settings-recovery.title"), hint: t("settings-recovery.entry_hint"), anchor: "hub-recovery" },
@@ -491,12 +502,15 @@ const fold = (s: string) => s.toLocaleLowerCase().replace(/\s+/g, "");
 export const SEARCH_INDEX: SearchGroup[] = [...SHARED_INDEX, ...integrationSearchGroups()];
 
 /** The search box's matches: categories by label / hint, and page groups and settings by their heading or label.
- *  `hasWebShells` exposes the Appearance Web Shell row only when at least one web_shells extension is installed. */
+ *  `hasWebShells` exposes the Appearance Web Shell row only when at least one web_shells extension is installed.
+ *  `hasDirectionDecisionsWait` is false when the assistant's profile has no `direction_decisions_wait` (an older hub, or not
+ *  read yet): no page draws the row then. */
 export function searchSettings(
   query: string,
   hasInboxSources = false,
   hasWebShells = false,
   features?: readonly FeatureDecision[] | null,
+  hasDirectionDecisionsWait = true,
 ): { tabs: Tab[]; groups: SearchGroup[] } {
   const q = fold(query);
   if (!q) return { tabs: [], groups: [] };
@@ -511,6 +525,7 @@ export function searchSettings(
   const baseIndexed = SEARCH_INDEX.filter((g) => {
     if (g.sub === "-sources" || g.sub?.startsWith("-sources:")) return hasInboxSources;
     if (g.tab === "persona" && g.anchor === "inbox-todo-forward") return !hasInboxSources;
+    if (g.anchor === "direction-decisions-wait") return hasDirectionDecisionsWait;
     return true;
   }).map((g): SearchGroup => {
     if (!g.target) return g;

@@ -7,6 +7,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -109,12 +111,12 @@ func TestInboxAgentTreatsLegacyWorkAsPersonal(t *testing.T) {
 				machine := "server"
 				cfg := InboxAgentConfig{Enabled: true}
 				if explicit {
-					machine, cfg.Machine = "twin", "twin"
+					machine, cfg.Machine, h.f.inbox.cfg.Agent.Machine = "twin", "twin", "twin"
 					h.f.setSessions(machine)
 				}
 				delegationMachineTrust(t, h.Service, machine, trust)
 				it := actionItem("event", time.Now())
-				it.Agent = &InboxAgent{State: AgentRunning, ProcessingTurn: "machine-trust"}
+				it.Agent = &record.InboxAgent{State: record.AgentRunning, ProcessingTurn: "machine-trust"}
 				h.Service.inbox.Hold()
 				h.Service.inbox.look().Items()[it.ID] = it
 				h.Service.inbox.Release()
@@ -140,13 +142,13 @@ func TestInboxResumesOnLegacyWorkMachine(t *testing.T) {
 	}
 	now := time.Now()
 	it := actionItem("event", now)
-	it.Agent = &InboxAgent{State: AgentRunning, MachineID: "work", SessionID: "twin-session", StartedAt: &now}
-	it.Handling = &InboxHandling{Owner: HandlingOwner, State: HandlingLooking, MachineID: "work", SessionID: "twin-session"}
+	it.Agent = &record.InboxAgent{State: record.AgentRunning, MachineID: "work", SessionID: "twin-session", StartedAt: &now}
+	it.Handling = &InboxHandling{Owner: record.HandlingOwner, State: record.HandlingLooking, MachineID: "work", SessionID: "twin-session"}
 	h.Service.inbox.Hold()
 	h.Service.inbox.look().Items()[it.ID] = it
-	h.Service.inbox.tell(it, inboxNote{Name: prompts.NoteInstructed, Text: "Update"}, true, now)
+	it.Tell(record.InboxNote{Name: prompts.NoteInstructed, Text: "Update"}, true, now)
 	h.Service.inbox.Release()
-	h.Service.originSet(ctx, "work", "twin-session", OriginInbox, it.ID, "")
+	h.Service.originSet(ctx, "work", "twin-session", conversationhistory.OriginInbox, it.ID, "")
 	if _, found := h.Service.conversationsByEvent(ctx)[it.ID]; !found {
 		t.Fatal("legacy work conversation not eligible for adoption")
 	}
@@ -165,7 +167,7 @@ func TestInboxResumesOnLegacyWorkMachine(t *testing.T) {
 	}
 	// A running twin on a legacy work computer stays listed and active across sweeps.
 	h.Service.sweepInboxAgents(ctx, InboxAgentConfig{Enabled: true}, now)
-	if it.Handling == nil || it.Handling.State != HandlingLooking || it.Agent.MachineID != "work" || it.Agent.SessionID != "twin-session" {
+	if it.Handling == nil || it.Handling.State != record.HandlingLooking || it.Agent.MachineID != "work" || it.Agent.SessionID != "twin-session" {
 		t.Fatalf("sweep dropped legacy work conversation: agent=%+v handling=%+v", it.Agent, it.Handling)
 	}
 }

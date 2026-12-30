@@ -64,7 +64,7 @@ func (s *Service) compactRecoverySource(ctx context.Context, p ContextParams) co
 			lead = id
 		}
 	}
-	if d := s.directionOf(lead); d != nil && d.EndedAt == nil {
+	if d := s.directions().Of(lead); d != nil && d.EndedAt == nil {
 		for _, line := range strings.Split(d.Notes, "\n") {
 			out.Rules = append(out.Rules, prompts.RecoveryEntry{Source: "direction/" + lead + "/notes", Text: line})
 		}
@@ -72,7 +72,7 @@ func (s *Service) compactRecoverySource(ctx context.Context, p ContextParams) co
 			slugs = append(slugs, d.Project)
 		}
 	}
-	if (main || leader) && cfg.workGuideOn() {
+	if (main || leader) && cfg.Prompt.WorkGuide() {
 		out.Rules = append(out.Rules, prompts.RecoveryEntry{
 			Source: "protocol/persona-work",
 			Text:   segmentrotate.DefaultWorkGuideProtocolSummary(answerLanguage(s.hello(ctx).Locale)),
@@ -239,7 +239,8 @@ func (s *Service) compactRecoveryContext(ctx context.Context, p ContextParams) C
 		data.Promises = promisecheck.Recovery(ctx, s.store(), p.MachineID, p.SessionID, string(s.lang(ctx)))
 	}
 	data.Evidence = compaction.Restore(p.Checkpoint, s.compactionProfile(ctx, p))
-	return ContextResult{RecoveryID: p.RecoveryID, Recovery: truth.Assemble(answerLanguage(s.hello(ctx).Locale), p.RecoveryID, data, budget, s.promptContextDedupOn(ctx))}
+	cfg := s.settings(ctx)
+	return ContextResult{RecoveryID: p.RecoveryID, Recovery: truth.Assemble(answerLanguage(s.hello(ctx).Locale), p.RecoveryID, data, budget, cfg.Prompt.ContextDedup(cfg.Permissions.SavedAutonomous()))}
 }
 
 type waitHost struct {
@@ -291,7 +292,7 @@ func (h waitHost) ReadWaits(ctx context.Context, p *truth.Projection) {
 		}
 		if a, readable, ok := s.accept.Read(t.ID); !readable {
 			p.Missing("acceptance")
-		} else if ok && a.AcceptedAt.IsZero() && a.Waits(taskFacts(t), cfg.OrchestrationPolicy, false) {
+		} else if ok && a.AcceptedAt.IsZero() && a.Waits(taskFacts(t), cfg.Permissions.SavedPolicy(), false) {
 			p.Acceptance(t.ID, a.IsDecision(), a.Held())
 		}
 		if t.DoneAt != nil {
@@ -300,7 +301,7 @@ func (h waitHost) ReadWaits(ctx context.Context, p *truth.Projection) {
 		if s.taskStartInFlight(t.ID) || queued[t.ID] != nil && todoWaitsForStart(t, queued[t.ID].Queue.QueuedAt) && truth.QueuedLaunchActive(queued[t.ID].Queue.Key, queued[t.ID].Skipped, queued[t.ID].Error) {
 			p.Launching(t.ID)
 		}
-		if t.Origin != "" && currentDelivery(t).waitsForOwner() {
+		if t.Origin != "" && currentDelivery(t).WaitsForOwner() {
 			p.Approval(t.ID)
 		}
 		agents := s.taskAgentsIn(ctx, t, lists)

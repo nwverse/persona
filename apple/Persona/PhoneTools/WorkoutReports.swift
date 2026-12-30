@@ -32,6 +32,11 @@ final class WorkoutReports {
     private(set) var scheduledRefresh: Task<Void, Never>?
     private let resetKey: String
     private var generation = 0
+    @ObservationIgnored private var hydrateTask: Task<Void, Never>?
+    @ObservationIgnored private var hydrated = false
+    @ObservationIgnored private var stateMutated = false
+    @ObservationIgnored private weak var pendingSyncModel: AppModel?
+    @ObservationIgnored private var pendingRefreshAfterHydrate = false
 
     /// Awaits any in-flight serialized subscription mutations sent to `HealthBackgroundDeliveryCoordinator`.
     func flushDeliveryChanges() async {
@@ -55,11 +60,22 @@ final class WorkoutReports {
         var hubID: String
         var anchor: Data?
         var pending: [Report] = []
+        /// Reports the hub explicitly refused (HTTP 400/413/422), kept in this source's state instead of the queue.
+        /// Optional so archives written before rejection isolation decode directly.
+        var rejected: [RejectedReport]? = nil
         var lastError: String?
 
         var scope: HubScope {
             HubScope(group: group, hubID: hubID)
         }
+    }
+
+    /// One report the current hub explicitly refused. The original report, its workout identifier and the HTTP status
+    /// are persisted; the response body is deliberately not stored.
+    nonisolated struct RejectedReport: Codable, Equatable, Sendable {
+        let id: String
+        let report: Report
+        let statusCode: Int
     }
 
     nonisolated struct LegacyState: Codable, Equatable, Sendable {
@@ -150,16 +166,44 @@ final class WorkoutReports {
         hooksOverride = hooks
         self.eligibility = eligibility
         self.deliveryCoordinator = deliveryCoordinator
+        state = State()
+        let stateFile = file
+        let resetFlag = UserDefaults.standard.bool(forKey: resetKey)
+        hydrateTask = Task { [weak self] in
+            let loaded = await Task.detached(priority: .userInitiated) {
+                Self.loadState(from: stateFile, resetFlag: resetFlag)
+            }.value
+            guard let self else { return }
+            self.hydrated = true
+            if !self.stateMutated {
+                self.state = loaded.state
+                self.loadError = loaded.error
+            }
+            if let model = self.pendingSyncModel {
+                let shouldRefresh = self.pendingRefreshAfterHydrate
+                self.pendingSyncModel = nil
+                self.pendingRefreshAfterHydrate = false
+                self.syncObservation(for: model)
+                if shouldRefresh { self.scheduleRefresh(model: model) }
+            }
+        }
+    }
+
+    func waitForLoad() async {
+        await hydrateTask?.value
+    }
+
+    private nonisolated static func loadState(from file: URL, resetFlag: Bool) -> (state: State, error: String?) {
         do {
-            guard !UserDefaults.standard.bool(forKey: resetKey) else {
+            guard !resetFlag else {
                 throw CocoaError(.fileReadUnknown)
             }
-            state = FileManager.default.fileExists(atPath: file.path)
+            let decoded = FileManager.default.fileExists(atPath: file.path)
                 ? try JSON.decoder.decode(State.self, from: Data(contentsOf: file))
                 : State()
+            return (decoded, nil)
         } catch {
-            state = State()
-            loadError = String(localized: "Couldn't read workout report settings. Turn the feature on again to start fresh.")
+            return (State(), String(localized: "Couldn't read workout report settings. Turn the feature on again to start fresh."))
         }
     }
 
@@ -186,12 +230,12 @@ final class WorkoutReports {
             if let cap = activeHub.surfaceCapabilitiesConfig, cap != activeHub.config { return nil }
             // Only fall back to durable eligibility while awaiting a handshake (suspended/cold wake).
             guard activeHub.isAwaitingHello else { return nil }
-            guard let durable = eligibility.activeEligibleScope, durable.group == activeHub.group else { return nil }
+            guard let durable = eligibility.activeHealthModuleScope, durable.group == activeHub.group else { return nil }
             let scope = HubScope(group: durable.group, hubID: durable.hubID)
             return serverState(for: scope)?.enabledAt != nil ? scope : nil
         }
         // Cold launch before AppModel.start() populates links.
-        guard let durable = eligibility.activeEligibleScope else { return nil }
+        guard let durable = eligibility.activeHealthModuleScope else { return nil }
         let scope = HubScope(group: durable.group, hubID: durable.hubID)
         return serverState(for: scope)?.enabledAt != nil ? scope : nil
     }
@@ -211,6 +255,12 @@ final class WorkoutReports {
         if settingErrorScope == scope, let settingError { return settingError }
         guard let entry = serverState(for: scope), entry.enabledAt != nil else { return nil }
         return entry.lastError
+    }
+
+    /// Reports this verified hub explicitly refused and that remain stored on this device for its source.
+    func rejectedReports(for model: AppModel) -> [RejectedReport] {
+        guard let scope = verifiedScope(for: model) else { return [] }
+        return serverState(for: scope)?.rejected ?? []
     }
 
     func snapshot() -> State {
@@ -235,15 +285,15 @@ final class WorkoutReports {
     }
 
     private func save(_ next: State) throws {
+        stateMutated = true
         try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
         try JSON.encoder.encode(next).write(to: file, options: [.atomic, .completeFileProtection])
         state = next
-        if UserDefaults.standard.bool(forKey: resetKey) {
-            UserDefaults.standard.removeObject(forKey: resetKey)
-        }
+        UserDefaults.standard.removePref(PrefKey<Bool>(resetKey, default: false))
     }
 
     func setEnabled(_ enabled: Bool, model: AppModel) async {
+        await waitForLoad()
         guard !busy, let targetScope = verifiedScope(for: model) else { return }
         generation += 1
         let expectedGeneration = generation
@@ -310,23 +360,32 @@ final class WorkoutReports {
 
     func handleHubChanged(model: AppModel) {
         generation += 1
+        if !hydrated {
+            pendingSyncModel = model
+            pendingRefreshAfterHydrate = true
+        }
         syncObservation(for: model)
         scheduleRefresh(model: model)
     }
 
     func handleHello(model: AppModel) {
         if activeScope != verifiedScope(for: model) { generation += 1 }
+        if !hydrated {
+            pendingSyncModel = model
+            pendingRefreshAfterHydrate = true
+        }
         syncObservation(for: model)
         scheduleRefresh(model: model)
     }
 
     private func revoke(_ next: State) {
+        stateMutated = true
         state = next
         do {
             try save(next)
             loadError = nil
         } catch {
-            UserDefaults.standard.set(true, forKey: resetKey)
+            UserDefaults.standard.setPref(true, for: PrefKey<Bool>(resetKey, default: false))
             loadError = String(localized: "Couldn't read workout report settings. Turn the feature on again to start fresh.")
         }
     }
@@ -367,6 +426,7 @@ final class WorkoutReports {
     }
 
     func syncObservation(for model: AppModel) {
+        if !hydrated { pendingSyncModel = model }
         let verified = verifiedScope(for: model)
         let desired = backgroundDeliveryEnabled ? backgroundObserverScope(for: model) : nil
         activeScope = verified ?? desired
@@ -465,6 +525,7 @@ final class WorkoutReports {
             await recordLockedWake()
             return
         }
+        await waitForLoad()
 
         // Primary path: acquire a reference-counted background wake lease so we do not cut short
         // a concurrent silent push, wait for verified hello, and run workout read/upload first.
@@ -493,6 +554,7 @@ final class WorkoutReports {
             await recordLockedWake()
             return
         }
+        await waitForLoad()
         if await refreshSummarySnapshot() {
             await pendingStore.clear(summary: true)
             await syncOfflineCache()
@@ -522,6 +584,7 @@ final class WorkoutReports {
     }
 
     func refresh(model: AppModel) async {
+        await waitForLoad()
         if busy {
             refreshRequested = isEnabled(for: model)
             return
@@ -544,7 +607,7 @@ final class WorkoutReports {
         busy = true
         defer { finishWork(model: model) }
         do {
-            var skippedCount = try await upload(for: targetScope, api: hubAPI, isAuthorized: isStillAuthorized)
+            _ = try await upload(for: targetScope, api: hubAPI, isAuthorized: isStillAuthorized)
             guard isStillAuthorized() else { return }
             if let hooks = hooksOverride {
                 await hooks.askForNewTypes()
@@ -566,14 +629,14 @@ final class WorkoutReports {
                 try save(nextState)
             }
             guard isStillAuthorized() else { return }
-            skippedCount += try await upload(for: targetScope, api: hubAPI, isAuthorized: isStillAuthorized)
+            _ = try await upload(for: targetScope, api: hubAPI, isAuthorized: isStillAuthorized)
             guard isStillAuthorized() else { return }
             var finalState = state
             guard var finalEntry = serverState(for: targetScope, in: finalState),
                   finalEntry.enabledAt == enabledAt else { return }
-            finalEntry.lastError = skippedCount == 0
-                ? nil
-                : String(localized: "Some workouts were skipped because the hub couldn't accept their data. Later workouts are still reported.")
+            // Explicit refusals are durable per-source records shown by the settings page; a successful run
+            // clears any older transport error.
+            finalEntry.lastError = nil
             upsert(finalEntry, in: &finalState)
             try save(finalState)
         } catch {
@@ -592,6 +655,7 @@ final class WorkoutReports {
         api: APIClient,
         isAuthorized: @MainActor () -> Bool
     ) async throws -> Int {
+        await waitForLoad()
         var skippedCount = 0
         while isAuthorized(), let report = serverState(for: scope)?.pending.first {
             var destination = api
@@ -600,17 +664,24 @@ final class WorkoutReports {
                 guard isAuthorized(), route == nil || route == api.config else { return skippedCount }
                 destination.requestRoute = nil
             }
+            var rejectionStatus: Int?
             do {
                 _ = try await destination.request("POST", "/api/v1/assistant/health/workouts", body: report, followRedirects: false)
             } catch let apiError as APIError where [400, 413, 422].contains(apiError.status) {
-                Self.log.error("hub rejected a workout report (HTTP \(apiError.status)): \(apiError.message, privacy: .public)")
+                Self.log.error("hub rejected a workout report (HTTP \(apiError.status))")
                 skippedCount += 1
+                rejectionStatus = apiError.status
             }
             guard isAuthorized() else { return skippedCount }
             var nextState = state
             guard var liveEntry = serverState(for: scope, in: nextState),
                   !liveEntry.pending.isEmpty else { return skippedCount }
-            liveEntry.pending.removeFirst()
+            let original = liveEntry.pending.removeFirst()
+            if let status = rejectionStatus {
+                var rejected = liveEntry.rejected ?? []
+                rejected.append(RejectedReport(id: original.id, report: original, statusCode: status))
+                liveEntry.rejected = rejected
+            }
             upsert(liveEntry, in: &nextState)
             try save(nextState)
         }

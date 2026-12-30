@@ -17,6 +17,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/settings/timezone"
+	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
 	"github.com/nwverse/persona/server/internal/assistant/todo/timeline/history"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -34,8 +36,7 @@ import (
 // It answers the to-do's id and its rounds' ids, oldest first.
 func todoHistory(t *testing.T, e *todoEnv, database *db.DB) (string, []string) {
 	t.Helper()
-	ctx := context.Background()
-	setSettings(t, e.s, func(v *Settings) { v.Timezone = "Asia/Tokyo" })
+	setSettings(t, e.s, func(v *Settings) { v.Zone = timezone.Named("Asia/Tokyo") })
 	began := time.Now().UTC().Add(-time.Minute)
 	e.sessions("server", proto.Session{SessionID: "s1", Title: "Hedge trimming", Status: proto.StatusWorking,
 		State: proto.StateWorking, StateSince: began, UpdatedAt: began, Activity: "measuring the hedge"})
@@ -50,10 +51,7 @@ func todoHistory(t *testing.T, e *todoEnv, database *db.DB) (string, []string) {
 	t0 := time.Now().UTC().Add(time.Minute)
 	add := func(kind string, body any, at time.Time) string {
 		t.Helper()
-		it, err := e.s.appendFeedAt(ctx, "conv1", kind, id, body, at)
-		if err != nil {
-			t.Fatal(err)
-		}
+		it := keepFeed(t, e.s, "conv1", kind, id, body, at)
 		return it.ID
 	}
 	add(feedReview, reviewFeedBody{Title: "Prune the hedge", Verdict: reviewRework, Round: 1, Note: "the corner is uneven"},
@@ -147,10 +145,7 @@ func TestTodoTimelinePageLimits(t *testing.T) {
 	id := e.create("Answer the letters").ID
 	t0 := time.Date(2026, 11, 1, 9, 0, 0, 0, time.UTC)
 	for i := range 130 {
-		if _, err := e.s.appendFeedAt(context.Background(), "conv1", feedRouted, id, map[string]string{"text": fmt.Sprint("letter ", i)},
-			t0.Add(time.Duration(i)*time.Minute)); err != nil {
-			t.Fatal(err)
-		}
+		keepFeed(t, e.s, "conv1", feedRouted, id, map[string]string{"text": fmt.Sprint("letter ", i)}, t0.Add(time.Duration(i)*time.Minute))
 	}
 	for query, n := range map[string]int{"": todoTimelinePage, "?limit=1000": todoTimelineMaxPage, "?limit=130": todoTimelineMaxPage, "?limit=7": 7} {
 		var tl assistantwire.TodoTimeline
@@ -249,7 +244,6 @@ func TestTodoTimelineWithoutItsStores(t *testing.T) {
 // extensions"). A device reads both whole.
 func TestTodoTimelineToAnExtension(t *testing.T) {
 	todoStores(t, func(t *testing.T, e *todoEnv, database *db.DB) {
-		ctx := context.Background()
 		e.sessions("server", proto.Session{SessionID: "s1", Title: "Passport renewal", Status: proto.StatusIdle, State: proto.StateIdle},
 			proto.Session{SessionID: "h1", Title: "Sleep log", Status: proto.StatusIdle, State: proto.StateIdle, Space: SpaceHealth},
 			proto.Session{SessionID: "conv1", Title: "Persona", Assistant: true, Status: proto.StatusIdle, State: proto.StateIdle})
@@ -259,13 +253,9 @@ func TestTodoTimelineToAnExtension(t *testing.T) {
 		const typed = "1980-01-01"
 		for _, ref := range []string{id, health} {
 			at := time.Now().UTC().Add(time.Minute)
-			if _, err := e.s.appendFeedAt(ctx, "conv1", feedRouted, ref, map[string]string{"text": "fill in the form"}, at); err != nil {
-				t.Fatal(err)
-			}
-			if _, err := e.s.appendFeedAt(ctx, "conv1", feedAnswered, ref, answeredBody{Question: "Your details", Answer: "Accepted",
-				Items: []answeredItem{{Question: "Your details", Answer: "Accepted\nDate of birth: " + typed}}}, at.Add(time.Minute)); err != nil {
-				t.Fatal(err)
-			}
+			keepFeed(t, e.s, "conv1", feedRouted, ref, map[string]string{"text": "fill in the form"}, at)
+			keepFeed(t, e.s, "conv1", feedAnswered, ref, answeredBody{Question: "Your details", Answer: "Accepted",
+				Items: []answeredItem{{Question: "Your details", Answer: "Accepted\nDate of birth: " + typed}}}, at.Add(time.Minute))
 		}
 		for _, path := range []string{"/api/v1/todos/" + id + "/timeline", "/api/v1/todos/" + id, "/api/v1/todos/" + health + "/timeline"} {
 			if w := e.must("GET", path, ""); !strings.Contains(w.Body.String(), typed) {
@@ -329,14 +319,10 @@ func TestTodoTimelineHiddenFromAnExtension(t *testing.T) {
 	history := func(t *testing.T, e *todoEnv, conversation, id, sid string) {
 		t.Helper()
 		at := time.Now().UTC().Add(time.Minute)
-		if _, err := e.s.appendFeedAt(context.Background(), conversation, feedRouted, id, map[string]string{"text": told,
-			"machine_id": "server", "session_id": sid}, at); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := e.s.appendFeedAt(context.Background(), conversation, feedReceipt, id, map[string]string{"state": "done",
-			"summary": summary, "machine_id": "server", "session_id": sid}, at.Add(time.Minute)); err != nil {
-			t.Fatal(err)
-		}
+		keepFeed(t, e.s, conversation, feedRouted, id, map[string]string{"text": told,
+			"machine_id": "server", "session_id": sid}, at)
+		keepFeed(t, e.s, conversation, feedReceipt, id, map[string]string{"state": "done",
+			"summary": summary, "machine_id": "server", "session_id": sid}, at.Add(time.Minute))
 	}
 	// linked is a hand-written to-do with runs sids, its history written in conversation about the first.
 	linked := func(t *testing.T, e *todoEnv, conversation string, sids ...string) string {
@@ -502,12 +488,12 @@ func TestTodoTimelineHiddenFromAnExtension(t *testing.T) {
 			ctx := context.Background()
 			first := e.create("Log the week").ID
 			e.must("PUT", "/api/v1/todos/"+first+"/agents/server/h1", "")
-			brief, err := e.s.putTaskBrief(ctx, briefRecord{Goal: "the week logged", StartedBy: briefByOwner}, first)
+			brief, err := e.s.tbriefs.Create(ctx, e.s, briefs.BriefRecord{Goal: "the week logged", StartedBy: briefs.ByOwner}, first)
 			if err != nil {
 				t.Fatal(err)
 			}
 			id := linked(t, e, "conv1", "s1")
-			if err := e.s.linkTaskBrief(ctx, brief.ID, id, first, "the first run stopped"); err != nil {
+			if err := e.s.tbriefs.Link(ctx, e.s, brief.ID, id, first, "the first run stopped"); err != nil {
 				t.Fatal(err)
 			}
 			return id
@@ -648,7 +634,6 @@ func readTodoRows(t *testing.T, role string, w *httptest.ResponseRecorder) (map[
 // from there, and the page before the first round served is empty with nothing more.
 func TestTodoTimelinePastItsFeedCap(t *testing.T) {
 	todoStores(t, func(t *testing.T, e *todoEnv, database *db.DB) {
-		ctx := context.Background()
 		e.sessions("server", proto.Session{SessionID: "s1", Title: "Letters", Status: proto.StatusIdle, State: proto.StateIdle})
 		id := e.create("Answer the letters").ID
 		e.must("PUT", "/api/v1/todos/"+id+"/agents/server/s1", "") // its start round: the run linked
@@ -658,11 +643,7 @@ func TestTodoTimelinePastItsFeedCap(t *testing.T) {
 		t0 := time.Now().UTC().Add(time.Minute)
 		var ids []string
 		for i := range todoTimelineFeedCap + 1 {
-			it, err := e.s.appendFeedAt(ctx, "conv1", feedRouted, id, map[string]string{"text": fmt.Sprint("letter ", i)},
-				t0.Add(time.Duration(i)*time.Second))
-			if err != nil {
-				t.Fatal(err)
-			}
+			it := keepFeed(t, e.s, "conv1", feedRouted, id, map[string]string{"text": fmt.Sprint("letter ", i)}, t0.Add(time.Duration(i)*time.Second))
 			ids = append(ids, "r:feed:"+it.ID)
 		}
 		var item struct{ assistantwire.TodoItemDetail }

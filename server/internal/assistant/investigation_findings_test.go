@@ -18,6 +18,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance/acceptancetest"
+	"github.com/nwverse/persona/server/internal/assistant/task/orphans/orphantest"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/conversationlog/logwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -463,7 +464,7 @@ func TestInvestigationFindingsStaleDeadWorkerRecovery(t *testing.T) {
 
 		// Once orphanWatch marks the unlisted agent as orphanClosed, the supervisor can review and dispose of stale findings.
 		s.orphanWatch(ctx, time.Now().Add(orphanReconnectWait+time.Minute))
-		if o, ok := s.orphanOf(todo.ID); !ok || o.Reason != orphanClosed {
+		if o, ok := s.orphans.Snapshot(todo.ID); !ok || o.Reason() != orphanClosed {
 			t.Fatalf("expected orphanClosed, got %+v ok=%v", o, ok)
 		}
 		completeTestFinding(t, s, todo.ID, r.Version, investigateLogs, "Verified follow-up coverage.")
@@ -767,11 +768,7 @@ func TestInvestigationFindingsWorkerGoneFailClosedOnUnknownAndReconnect(t *testi
 		f.sessions[worker.MachineID] = []proto.Session{}
 		f.mu.Unlock()
 		connect(devs, worker.MachineID, now.Add(-30*time.Second))
-		s.orphans.mu.Lock()
-		s.orphans.now = map[string]TodoOrphan{
-			todo.ID: {Reason: orphanClosed, Since: now.Add(-10 * time.Minute), observed: now.Add(-10 * time.Minute), key: "orphaned:" + worker.MachineID + "/" + worker.SessionID + "@2026-11-28T00:00:00Z"},
-		}
-		s.orphans.mu.Unlock()
+		orphantest.Look(&s.orphans).SetObservation(todo.ID, orphanClosed, now.Add(-10*time.Minute), now.Add(-10*time.Minute), "orphaned:"+worker.MachineID+"/"+worker.SessionID+"@2026-11-28T00:00:00Z")
 
 		if !s.todoAgentLiveListed(ctx, worker) {
 			t.Fatal("todoAgentLiveListed ignored reconnect grace")
@@ -790,11 +787,7 @@ func TestInvestigationFindingsWorkerGoneFailClosedOnUnknownAndReconnect(t *testi
 		f.sessions[worker.MachineID] = []proto.Session{}
 		f.mu.Unlock()
 		connect(devs, worker.MachineID, now.Add(-5*time.Minute))
-		s.orphans.mu.Lock()
-		s.orphans.now = map[string]TodoOrphan{
-			todo.ID: {Reason: orphanClosed, Since: now.Add(-10 * time.Minute), observed: now.Add(-10 * time.Minute), key: "orphaned:" + worker.MachineID + "/" + worker.SessionID + "@2026-11-28T00:00:00Z"},
-		}
-		s.orphans.mu.Unlock()
+		orphantest.Look(&s.orphans).SetObservation(todo.ID, orphanClosed, now.Add(-10*time.Minute), now.Add(-10*time.Minute), "orphaned:"+worker.MachineID+"/"+worker.SessionID+"@2026-11-28T00:00:00Z")
 
 		if _, gone := s.investigationWorkerGone(ctx, todo); gone {
 			t.Fatal("investigationWorkerGone trusted cached orphan predating node reconnect")
@@ -813,11 +806,7 @@ func TestInvestigationFindingsWorkerGoneFailClosedOnUnknownAndReconnect(t *testi
 			{SessionID: worker.SessionID, Status: proto.StatusWorking},
 		}
 		f.mu.Unlock()
-		s.orphans.mu.Lock()
-		s.orphans.now = map[string]TodoOrphan{
-			todo.ID: {Reason: orphanClosed, Since: now.Add(-10 * time.Minute), observed: now.Add(-10 * time.Minute), key: "orphaned:" + worker.MachineID + "/" + worker.SessionID + "@2026-11-28T00:00:00Z"},
-		}
-		s.orphans.mu.Unlock()
+		orphantest.Look(&s.orphans).SetObservation(todo.ID, orphanClosed, now.Add(-10*time.Minute), now.Add(-10*time.Minute), "orphaned:"+worker.MachineID+"/"+worker.SessionID+"@2026-11-28T00:00:00Z")
 
 		if !s.todoAgentLiveListed(ctx, worker) {
 			t.Fatal("stopped alias row hid live session row")
@@ -837,7 +826,7 @@ func TestInvestigationFindingsWorkerGoneFailClosedOnUnknownAndReconnect(t *testi
 		f.mu.Unlock()
 		connect(devs, worker.MachineID, now.Add(-10*time.Minute))
 		s.orphanWatch(ctx, now.Add(orphanReconnectWait+time.Minute))
-		if o, ok := s.orphanOf(todo.ID); !ok || o.Reason != orphanClosed {
+		if o, ok := s.orphans.Snapshot(todo.ID); !ok || o.Reason() != orphanClosed {
 			t.Fatalf("expected fresh orphanClosed, got %+v ok=%v", o, ok)
 		}
 		if _, gone := s.investigationWorkerGone(ctx, todo); !gone {
@@ -1131,7 +1120,7 @@ func TestInvestigationFindingsClosedFollowUpAllowsOwnerPassAndSupervisorAccept(t
 		}
 		now := time.Now().UTC()
 		if _, _, err := s.updateSupervision(ctx, agentOnlyFollow.ID, func(v *Supervision) bool {
-			v.Criteria = []db.TodoCriterion{{Criterion: investigateLogs.Next, State: criterionMet, Evidence: "Agent self-report", At: &now, By: "agent:box/s1"}}
+			v.Criteria = []db.TodoCriterion{{Criterion: investigateLogs.Next, State: "met", Evidence: "Agent self-report", At: &now, By: "agent:box/s1"}}
 			return true
 		}); err != nil {
 			t.Fatal(err)
@@ -1426,7 +1415,7 @@ func TestInvestigationConfirmedStaleDeadWorkerUnblocksPassCloseDeleteAndFailsClo
 			var writingHeld, writeMuHeld atomic.Bool
 			fx.f.mu.Lock()
 			fx.f.onList = func(_ *fakeHub, _ string) {
-				var buf [4096]byte
+				var buf [1 << 16]byte
 				if !strings.Contains(string(buf[:runtime.Stack(buf[:], false)]), "investigationWorkerGone") {
 					return
 				}
@@ -1475,7 +1464,7 @@ func TestInvestigationConfirmedStaleDeadWorkerUnblocksPassCloseDeleteAndFailsClo
 		var linked atomic.Bool
 		fx.f.mu.Lock()
 		fx.f.onList = func(_ *fakeHub, _ string) {
-			var buf [4096]byte
+			var buf [1 << 16]byte
 			if !strings.Contains(string(buf[:runtime.Stack(buf[:], false)]), "investigationWorkerGone") {
 				return
 			}
@@ -2073,7 +2062,7 @@ func TestReviewInvestigationFindingsCoalescesBoundCriteriaFeed(t *testing.T) {
 	if err != nil {
 		t.Fatalf("feed: %v", err)
 	}
-	var closeoutRouted []FeedItem
+	var closeoutRouted []assistantwire.FeedItem
 	for _, it := range items {
 		if it.Ref == todo.ID && it.Kind == feedRouted {
 			closeoutRouted = append(closeoutRouted, it)

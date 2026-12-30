@@ -19,6 +19,18 @@ import (
 	"github.com/nwverse/persona/server/internal/wireids"
 )
 
+// BuildInput constructs a TrayInput for one live round. excludeDirections is the display-only filter that keeps
+// direction tasks out of the main tray.
+func BuildInput(main, backgroundSupervisor string, excludeDirections bool, interactions []proto.Interaction, now time.Time) assistantwire.TrayInput {
+	return assistantwire.TrayInput{
+		Main:                  wireids.ConversationID(main),
+		BackgroundSupervisor:  wireids.SessionID(backgroundSupervisor),
+		ExcludeDirectionTasks: excludeDirections,
+		Interactions:          interactions,
+		Now:                   now,
+	}
+}
+
 // kept is a conversation's last tray and whether it was empty. A conversation stays kept for the run, so its rev only
 // goes up.
 type kept struct {

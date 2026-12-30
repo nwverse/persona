@@ -2,7 +2,6 @@ package assistant
 
 import (
 	"context"
-	"maps"
 	"slices"
 	"strings"
 	"time"
@@ -11,6 +10,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
+	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/assistant/task/workspace"
 	"github.com/nwverse/persona/server/internal/assistant/todo/journey"
 	"github.com/nwverse/persona/server/internal/assistant/todo/mergetrain"
@@ -48,7 +48,7 @@ func (h taskWorkspaceHost) TodosUnavailable() error { return errTodosUnavailable
 func (h taskWorkspaceHost) TodosHidden(ctx context.Context, ids []string, read map[[2]string]proto.Session) map[string]bool {
 	return h.s.todosHidden(ctx, ids, read)
 }
-func (h taskWorkspaceHost) TodoViewNow() time.Time { return h.s.todoViewNow() }
+func (h taskWorkspaceHost) TodoViewNow() time.Time { return h.s.viewBook.Now() }
 func (h taskWorkspaceHost) ListTodoBlockers(ctx context.Context, id string) ([]db.TodoBlockerRow, error) {
 	return h.s.listTodoBlockers(ctx, id)
 }
@@ -87,59 +87,6 @@ func (s *Service) withReviewsNow(t Todo) Todo {
 		t.Supervision = cur.Supervision
 	}
 	return t
-}
-
-type mergeTrainTiming struct {
-	QueuedAt time.Time `json:"queued_at"`
-	LeftAt   time.Time `json:"left_at,omitzero"`
-}
-
-// noteMergeTrainObservation keeps first-observed and terminal times for the legacy read endpoint.
-func (st *todoStage) noteMergeTrainObservation(status TodoPRStatus, previous *TodoPRStatus, now time.Time) {
-	_, _, prURL, ok := mergetrain.ParsePRURL(status.URL)
-	if !ok {
-		return
-	}
-	timing := st.MergeTrain[prURL]
-	switch status.State {
-	case "open":
-		if !timing.QueuedAt.IsZero() && timing.LeftAt.IsZero() {
-			return
-		}
-		timing = mergeTrainTiming{QueuedAt: now}
-		if previous != nil && previous.State == "open" && !previous.CheckedAt.IsZero() {
-			timing.QueuedAt = previous.CheckedAt
-		}
-	case "merged", "closed":
-		if timing.QueuedAt.IsZero() && previous != nil && previous.State == "open" {
-			timing.QueuedAt = previous.CheckedAt
-		}
-		if timing.QueuedAt.IsZero() || !timing.LeftAt.IsZero() {
-			return
-		}
-		timing.LeftAt = now
-	default:
-		return
-	}
-	st.MergeTrain = maps.Clone(st.MergeTrain)
-	if st.MergeTrain == nil {
-		st.MergeTrain = make(map[string]mergeTrainTiming)
-	}
-	st.MergeTrain[prURL] = timing
-}
-
-func (st *todoStage) pruneMergeTrain() {
-	if len(st.MergeTrain) == 0 {
-		return
-	}
-	kept := make(map[string]bool, len(st.PRs)+1)
-	for _, ref := range append([]string{st.PR}, st.PRs...) {
-		if _, _, url, ok := mergetrain.ParsePRURL(ref); ok {
-			kept[url] = true
-		}
-	}
-	st.MergeTrain = maps.Clone(st.MergeTrain)
-	maps.DeleteFunc(st.MergeTrain, func(url string, _ mergeTrainTiming) bool { return !kept[url] })
 }
 
 type mergeTrainTodo struct{ t Todo }
@@ -191,7 +138,7 @@ func (h taskWorkspaceHost) PRExclusions(ctx context.Context, ids []string) (map[
 
 func mergeTrainTaskEntries(todo Todo, excluded map[string]bool) []mergetrain.Entry {
 	var entries []mergetrain.Entry
-	add := func(status TodoPRStatus) {
+	add := func(status stages.TodoPRStatus) {
 		if status.State != "open" || excluded[normalizePRKey(status.URL)] {
 			return
 		}
@@ -289,7 +236,7 @@ func (h taskWorkspaceHost) AskWaiting(ctx context.Context, task workspace.TraceT
 	ask, readable, found := s.accept.Read(todo.ID)
 	question, questionFound, questionErr := askround.FindAskTodoRecordChecked(ctx, s, &s.askTodos, todo.ID)
 	waiting, cannotWaiting, since := false, false, time.Time{}
-	if found && (ask.Open(taskFacts(todo)) || ask.Conclusion && ask.Outcome == acceptance.OutcomeCannot && ask.AcceptedAt.IsZero() && ask.Waits(taskFacts(todo), s.settings(ctx).OrchestrationPolicy, false) || ask.Blocked() && todo.DoneAt == nil && !ask.Stale(taskFacts(todo)) || s.accept.OutsideWaits(todo.ID)) {
+	if found && (ask.Open(taskFacts(todo)) || ask.Conclusion && ask.Outcome == acceptance.OutcomeCannot && ask.AcceptedAt.IsZero() && ask.Waits(taskFacts(todo), s.settings(ctx).Permissions.SavedPolicy(), false) || ask.Blocked() && todo.DoneAt == nil && !ask.Stale(taskFacts(todo)) || s.accept.OutsideWaits(todo.ID)) {
 		waiting, since, cannotWaiting = true, ask.AskedAt, found && ask.Conclusion && ask.Outcome == acceptance.OutcomeCannot
 	}
 	if !waiting && questionErr == nil && questionFound && todo.DoneAt == nil && !question.ByDefault && question.AnsweredAt.IsZero() && question.DroppedAt.IsZero() && !question.Held(time.Now()) {

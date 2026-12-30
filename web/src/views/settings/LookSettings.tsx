@@ -27,7 +27,6 @@ import { MESSAGE_FOOTER_REGION, resolveMessageFooterPlacements } from "../chat/m
 import { NAV_SIDEBAR_USAGE, projectSidebarFooter, SIDEBAR_FOOTER_REGION } from "../sidebar-placements";
 import { setChatComposerWidth, setChatWidth, useChatComposerWidth, useChatWidth } from "../../ui/look-chat";
 import { useSidebarConversationTreeEnabled, writeSidebarConversationTreeEnabled } from "../../lib/sidebar-conversation-tree";
-import { DIRECTIONS_MAX_VISIBLE_PRESETS, setDirectionsMaxVisible, useDirectionsMaxVisible } from "../../lib/sidebar-directions";
 import {
   DIRECTIONS_ORDER_OPTIONS,
   setDirectionsOrder,
@@ -40,6 +39,12 @@ import {
 } from "../../lib/sidebar-time-sort";
 import { USAGE_ALERT_MAX, USAGE_ALERT_MIN, useSidebarUsageMode, useUsageAlertAt, type SidebarUsageMode } from "../../lib/sidebar-usage";
 import { setSidebarUsageMode, setUsageAlertAt, SIDEBAR_USAGE_MODES, USAGE_ALERT_STEP } from "../../lib/sidebar-usage-settings";
+import {
+  COMPOSER_QUOTA_WINDOWS,
+  setComposerQuotaWindow,
+  useComposerQuotaWindow,
+  type ComposerQuotaWindow,
+} from "../../lib/composer-quota-window";
 import { setSidebarIconMode, useSidebarIconMode } from "../../lib/sidebar-icons";
 import {
   AGENT_ICON_BACKDROPS,
@@ -198,21 +203,6 @@ export function TrayHeightRow() {
       </Row>
       <TrayHeightPreview value={height} onChange={setTrayHeight} />
     </CompactRowHints.Provider>
-  );
-}
-
-/** "Directions in the sidebar": how many pinned directions show before folding overflow (lib/sidebar-directions.ts).
- *  Defaults to 0 (No limit) so untouched profiles show every pinned direction unchanged. */
-export function DirectionsCountRow() {
-  const count = useDirectionsMaxVisible();
-  const options: readonly number[] = (DIRECTIONS_MAX_VISIBLE_PRESETS as readonly number[]).includes(count)
-    ? DIRECTIONS_MAX_VISIBLE_PRESETS
-    : [...DIRECTIONS_MAX_VISIBLE_PRESETS, count].sort((left, right) => left - right);
-  const label = (value: number) => (value === 0 ? t("ui-look.directions_unlimited") : String(value));
-  return (
-    <Row label={t("ui-look.directions_max_visible")} hint={t("ui-look.directions_max_visible_hint")} wrapHint stackOnNarrow anchor="directions-max-visible">
-      <Segmented label={t("ui-look.directions_max_visible")} value={String(count)} options={options.map((value) => ({ v: String(value), label: label(value) }))} onChange={(value) => setDirectionsMaxVisible(Number(value))} />
-    </Row>
   );
 }
 
@@ -653,6 +643,22 @@ export function SidebarUsageRow() {
         onCommit={() => undefined /* stored as it moves: a late commit would undo another tab's newer choice */}
       />
     </>
+  );
+}
+
+/** "Message box quota ring": which usage window the ring beside the message box tracks (lib/composer-quota-window.ts). */
+export function ComposerQuotaWindowRow() {
+  const mode = useComposerQuotaWindow();
+  const label = t("ui-look.composer_quota_window");
+  return (
+    <Row label={label} hint={t("ui-look.composer_quota_window_hint")} wrapHint wrapLabel stackOnNarrow anchor="composer-quota-window">
+      <Segmented<ComposerQuotaWindow>
+        label={label}
+        value={mode}
+        options={COMPOSER_QUOTA_WINDOWS.map((v) => ({ v, label: t(`ui-look.composer_quota_window_${v}`) }))}
+        onChange={setComposerQuotaWindow}
+      />
+    </Row>
   );
 }
 

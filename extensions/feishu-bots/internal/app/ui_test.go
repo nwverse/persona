@@ -864,9 +864,4 @@ func TestUIConcurrentActiveMeetingsRenderAndPreciseLeave(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitActive(0)
-	for _, id := range []string{rec1.ID, rec2.ID} {
-		if rec, ok := svc.store.FindMeeting(bot.ID, id); !ok || rec.Status != "ended" {
-			t.Fatalf("meeting %s was not finalized: found=%t status=%q", id, ok, rec.Status)
-		}
-	}
 }

@@ -1,4 +1,5 @@
 import Foundation
+import PersonaWire
 
 // All-day recording between the watch and the phone (docs/assistant/day-recap.md「Watch to phone」): the contract's
 // constants and keys, the chunk header and its envelope, the control events, acknowledgements, the phone's erase and
@@ -28,6 +29,7 @@ nonisolated enum RecordingDayContract {
     // Messages, user info and `transferFile` metadata. Every value is JSON `Data`.
     /// `transferFile` metadata, watch → phone: the chunk's `RecordingDayHeader`.
     static let chunkKey = "personaDayChunk"
+    static let fileAttemptKey = "personaDayFileAttempt"
     /// Watch → phone: a `RecordingDayEventEnvelope`.
     static let eventKey = "personaDayEvent"
     /// Phone → watch: a `RecordingDayAck`. (A live chunk's acknowledgement is the bare JSON of the
@@ -157,10 +159,10 @@ nonisolated protocol RecordingDayMessage: Codable, Sendable {
 
 nonisolated extension RecordingDayMessage {
     /// The JSON; empty only for a value no JSON can hold.
-    var data: Data { (try? JSONEncoder().encode(self)) ?? Data() }
+    var data: Data { (try? JSON.plainEncoder.encode(self)) ?? Data() }
 
     init?(data: Data?) {
-        guard let data, let value = try? JSONDecoder().decode(Self.self, from: data), value.valid else { return nil }
+        guard let data, let value = try? JSON.plainDecoder.decode(Self.self, from: data), value.valid else { return nil }
         self = value
     }
 }
@@ -207,7 +209,7 @@ nonisolated extension RecordingDayHeader {
     }
 
     /// The header as JSON (what `chunkKey` carries); empty only for a header no JSON can hold (a non-finite duration).
-    var json: Data { (try? JSONEncoder().encode(self)) ?? Data() }
+    var json: Data { (try? JSON.plainEncoder.encode(self)) ?? Data() }
 
     /// A `transferFile`'s metadata.
     var userInfo: [String: Any] { [RecordingDayContract.chunkKey: json] }
@@ -215,7 +217,7 @@ nonisolated extension RecordingDayHeader {
     /// From a `transferFile`'s metadata; nil when it holds no valid header.
     init?(userInfo: [String: Any]?) {
         guard let data = userInfo?[RecordingDayContract.chunkKey] as? Data,
-              let header = try? JSONDecoder().decode(Self.self, from: data), header.valid else { return nil }
+              let header = try? JSON.plainDecoder.decode(Self.self, from: data), header.valid else { return nil }
         self = header
     }
 
@@ -236,7 +238,7 @@ nonisolated extension RecordingDayHeader {
         let length = data.prefix(4).reduce(0) { $0 << 8 | Int($1) }
         let start = data.startIndex + 4
         guard length > 0, length <= maxHeaderBytes, data.count - 4 >= length,
-              let header = try? JSONDecoder().decode(Self.self, from: data.subdata(in: start..<start + length)),
+              let header = try? JSON.plainDecoder.decode(Self.self, from: data.subdata(in: start..<start + length)),
               header.valid else { return nil }
         return (header, data.subdata(in: start + length..<data.endIndex))
     }
@@ -771,10 +773,16 @@ nonisolated struct RecordingDayWatchState: Sendable, Equatable {
     var next: Int?
     /// Chunks the phone has not acknowledged yet.
     var pending: Int?
+    nonisolated enum TransferError: String, Codable, Sendable, CaseIterable {
+        case stalled, transfer, message, ackTimeout, unconfirmed, unknown, none
+    }
+    var build: Int?
+    var transferError: TransferError = .unknown
+    var stopSource: String = "unknown"
 }
 
 nonisolated extension RecordingDayWatchState: Codable {
-    private nonisolated enum CodingKeys: String, CodingKey { case recording, day, state, since, next, pending }
+    private nonisolated enum CodingKeys: String, CodingKey { case recording, day, state, since, next, pending, build, transferError, stopSource }
 
     /// Tolerant of a newer watch: a state this build does not know reads as `stopped` (not recording, needs a look).
     init(from decoder: Decoder) throws {
@@ -785,7 +793,10 @@ nonisolated extension RecordingDayWatchState: Codable {
                   state: State(rawValue: state) ?? .stopped,
                   since: try? c.decodeIfPresent(Date.self, forKey: .since),
                   next: try? c.decodeIfPresent(Int.self, forKey: .next),
-                  pending: try? c.decodeIfPresent(Int.self, forKey: .pending))
+                  pending: try? c.decodeIfPresent(Int.self, forKey: .pending),
+                  build: try? c.decodeIfPresent(Int.self, forKey: .build),
+                  transferError: (try? c.decode(TransferError.self, forKey: .transferError)) ?? .unknown,
+                  stopSource: (try? c.decode(String.self, forKey: .stopSource)) ?? "unknown")
     }
 
     func encode(to encoder: Encoder) throws {
@@ -796,6 +807,9 @@ nonisolated extension RecordingDayWatchState: Codable {
         try c.encodeIfPresent(since, forKey: .since)
         try c.encodeIfPresent(next, forKey: .next)
         try c.encodeIfPresent(pending, forKey: .pending)
+        try c.encodeIfPresent(build, forKey: .build)
+        try c.encode(transferError, forKey: .transferError)
+        try c.encode(stopSource, forKey: .stopSource)
     }
 }
 
@@ -805,13 +819,11 @@ nonisolated extension RecordingDayWatchState {
 
     /// The same state always gives the same bytes (sorted keys), so the watch can skip a push that changes nothing.
     var data: Data? {
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = .sortedKeys
-        return try? encoder.encode(self)
+        try? JSON.sortedEncoder.encode(self)
     }
 
     init?(data: Data?) {
-        guard let data, let value = try? JSONDecoder().decode(Self.self, from: data) else { return nil }
+        guard let data, let value = try? JSON.plainDecoder.decode(Self.self, from: data) else { return nil }
         self = value
     }
 }

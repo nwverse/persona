@@ -43,12 +43,6 @@ func (e *routeEnv) feishuCards() func() int {
 	return func() int { mu.Lock(); defer mu.Unlock(); return n }
 }
 
-func (e *routeEnv) announced(id string) bool {
-	e.s.chans.mu.Lock()
-	defer e.s.chans.mu.Unlock()
-	return e.s.chans.mem.Announced(id)
-}
-
 // With the switch on, a tool permission card of a supervised task stays off the owner's phone: it climbs leader → main
 // conversation, then goes back to the leader with internal reminders and no owner notification.
 // It stays with the leader, which is reminded again at each hold. Each step is a subtest of its own,
@@ -121,12 +115,12 @@ func TestQuietPermissionCardStaysWithItsSupervisor(t *testing.T) {
 		}
 	})
 	step("not_announced", func(t *testing.T) {
-		if e.announced("ix1") {
+		if announcedSince(e.s, e.lastShown("ix1")) {
 			t.Fatal("the card went to the channels")
 		}
 	})
 	step("with_the_leader", func(t *testing.T) {
-		if todo, ok := e.s.routedTo("ix1", "lead1", false); !ok || todo != e.todo.ID {
+		if todo, ok := e.s.fleet.cards.AnswersFrom("ix1", "lead1", false); !ok || todo != e.todo.ID {
 			t.Fatal("the card is not with the task's leader")
 		}
 	})
@@ -165,7 +159,7 @@ func TestQuietOwnerOnlyCardHasNoDeadline(t *testing.T) {
 	if got := e.cardPushes("ix1"); len(got) != 0 {
 		t.Fatalf("the owner was pushed on a timeout: %v", got)
 	}
-	if todo, ok := e.s.routedTo("ix1", "lead1", false); !ok || todo != e.todo.ID {
+	if todo, ok := e.s.fleet.cards.AnswersFrom("ix1", "lead1", false); !ok || todo != e.todo.ID {
 		t.Fatal("the card is not parked with its leader")
 	}
 	if !e.lastShown("ix1").Delegating {
@@ -199,7 +193,7 @@ func TestQuietQuestionHasNoAbsoluteDeadline(t *testing.T) {
 	if !e.lastShown("ix1").Delegating {
 		t.Fatal("the ordinary question left its supervisors")
 	}
-	if todo, ok := e.s.routedTo("ix1", "lead1", false); !ok || todo != e.todo.ID {
+	if todo, ok := e.s.fleet.cards.AnswersFrom("ix1", "lead1", false); !ok || todo != e.todo.ID {
 		t.Fatal("the ordinary question is not parked with its leader")
 	}
 }
@@ -225,7 +219,7 @@ func TestQuietOwnerOnlyNeedsYouReleaseStopsAtTheLastRung(t *testing.T) {
 	if got := e.cardPushes("ix1"); len(got) != 0 {
 		t.Fatalf("the owner was pushed because the main conversation needs them: %v", got)
 	}
-	if _, ok := e.s.routedTo("ix1", "conv1", false); !ok {
+	if _, ok := e.s.fleet.cards.AnswersFrom("ix1", "conv1", false); !ok {
 		t.Fatal("the card left the main conversation")
 	}
 	if got := len(e.heldNotices(e.todo.ID)); got != 0 {
@@ -256,7 +250,7 @@ func TestParkedCardStaysWhenTheSwitchIsOff(t *testing.T) {
 	if n := e.pushesOf("ix1"); n != 0 {
 		t.Fatalf("pushed %d times once the switch was off", n)
 	}
-	if _, ok := e.s.routedTo("ix1", "lead1", false); !ok {
+	if _, ok := e.s.fleet.cards.AnswersFrom("ix1", "lead1", false); !ok {
 		t.Fatal("the card left its leader")
 	}
 }
@@ -311,6 +305,7 @@ func TestEscalateLevelByWhyOwner(t *testing.T) {
 			e := newRouteEnv(t, nil, true)
 			pushQuietFor(t, e.s, tc.quiet)
 			cards := e.feishuCards()
+			e.s.channels().CatchUp(nil) // connected: what a later catch-up finds new is posted
 			e.raise(askPermission("ix1", "worker-1"))
 			e.noticeWith("lead1", "interaction_id=ix1")
 			args := map[string]any{"todo_id": e.todo.ID, "reason": "要推到远端分支", "recommend": "Proceed", "prior_decision": "none", "new_context": "new case"}
@@ -329,12 +324,11 @@ func TestEscalateLevelByWhyOwner(t *testing.T) {
 			if tc.announce {
 				waitFor(t, "the Feishu card", func() bool { return cards() == 1 })
 			} else {
-				waitFor(t, "the held card's announcement", func() bool { return e.announced("ix1") })
 				e.settle()
 				if n := cards(); n != 0 {
 					t.Fatalf("a held escalation posted %d Feishu cards", n)
 				}
-				if !e.announced("ix1") {
+				if missed := e.s.channels().CatchUp([]proto.Interaction{e.lastShown("ix1")}).Missed(); len(missed) != 0 {
 					t.Fatal("a held card is not marked announced: the channels' catch-up would post it")
 				}
 			}
@@ -437,9 +431,8 @@ func TestHeldEscalationIsNotReEscalatable(t *testing.T) {
 	if shown := e.lastShown("ix1"); shown.PushLevel != assistantwire.LevelP1 {
 		t.Fatalf("held escalation interaction push_level = %q, want %q", shown.PushLevel, assistantwire.LevelP1)
 	}
-	e.s.fleet.mu.Lock()
-	storedLevel := e.s.fleet.interactions["ix1"].ix.PushLevel
-	e.s.fleet.mu.Unlock()
+	stored, _ := e.s.fleet.cards.View("ix1")
+	storedLevel := stored.Ix().PushLevel
 	if storedLevel != assistantwire.LevelP1 {
 		t.Fatalf("stored pending interaction push_level = %q, want %q", storedLevel, assistantwire.LevelP1)
 	}

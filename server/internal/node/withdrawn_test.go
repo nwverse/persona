@@ -107,7 +107,7 @@ func withdrawNode(t *testing.T, sim *withdrawSim, lines []string) (*Node, string
 	n := remoteTestNode(t)
 	n.hosts, n.firstPromptParent = host.NewRegistry(sim), t.Context()
 	t.Cleanup(n.firstWait.Wait)
-	seedLiveAgentsLocked(n, map[string]host.Agent{withdrawID: {Agent: sim.agent, PaneID: "w1:p1", Cwd: "/work/repo", AgentStatus: sim.status, RawTitle: sim.title}})
+	seedLiveAgents(n, map[string]host.Agent{withdrawID: {Agent: sim.agent, PaneID: "w1:p1", Cwd: "/work/repo", AgentStatus: sim.status, RawTitle: sim.title}})
 	return n, writeRefusalTranscript(t, n, withdrawID, lines...)
 }
 
@@ -150,12 +150,12 @@ func TestWithdrawnTurnIsOverForTheStatus(t *testing.T) {
 	at := time.Now().Add(-2 * time.Second)
 	sim := newWithdrawSim("按这个做")
 	n, _ := withdrawNode(t, sim, withdrawLines(at))
-	a := n.panes.Agent(withdrawID)
-	if got := n.liveStatus(withdrawID, a, time.Now()); got != proto.StatusWorking {
+	a := n.panes.View().Agent(withdrawID)
+	if got := n.liveStatusIn(withdrawID, a, time.Now(), nil); got != proto.StatusWorking {
 		t.Fatalf("before the look: %q", got)
 	}
 	eventually(t, "the status starts the look and it decides", func() bool { return n.isWithdrawn(t, "u2") })
-	if got := n.liveStatus(withdrawID, a, time.Now()); got != proto.StatusIdle {
+	if got := n.liveStatusIn(withdrawID, a, time.Now(), nil); got != proto.StatusIdle {
 		t.Fatalf("after the verdict: %q, want the host's idle", got)
 	}
 }
@@ -219,8 +219,8 @@ func TestWithdrawnOnlyForClaude(t *testing.T) {
 	sim := newWithdrawSim("按这个做")
 	sim.agent = "codex"
 	n, _ := withdrawNode(t, sim, withdrawLines(at))
-	a := n.panes.Agent(withdrawID)
-	if n.liveStatus(withdrawID, a, time.Now()) != a.AgentStatus || !n.withdraws.first(withdrawID, at) ||
+	a := n.panes.View().Agent(withdrawID)
+	if n.liveStatusIn(withdrawID, a, time.Now(), nil) != a.AgentStatus || !n.withdraws.first(withdrawID, at) ||
 		n.withdraws.covers(withdrawID, at) || sim.pressed() != "" {
 		t.Fatal("a Codex session was touched")
 	}
@@ -282,7 +282,7 @@ func TestSendAfterWithdrawnEmptiesTheBox(t *testing.T) {
 			case "new identical turn":
 				appendEchoTestLine(t, path, userLine("u3", time.Now(), "go"))
 			case "rebound":
-				deleteLiveAgentLocked(n, withdrawID)
+				deleteLiveAgent(n, withdrawID)
 			default:
 				sim.box = cmp.Or(tc.edit, sim.box)
 			}
@@ -357,7 +357,7 @@ func TestWithdrawnAfterStop(t *testing.T) {
 			}
 			sim.set(func(s *withdrawSim) { s.status, s.box = proto.StatusIdle, "按这个做" })
 			a, _ := sim.Agent(t.Context(), host.PaneRef{})
-			n.liveStatus(withdrawID, *a, time.Now())
+			n.liveStatusIn(withdrawID, *a, time.Now(), nil)
 			eventually(t, "Stop detects the returned prompt", func() bool { return n.isWithdrawn(t, "u2") })
 			if sim.pressed() != "esc" || len(sim.sent) != 0 || sim.box == "" {
 				t.Fatal("Stop resubmitted or cleared the prompt")

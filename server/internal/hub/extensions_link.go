@@ -29,6 +29,7 @@ import (
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/hub/extterminal"
 	"github.com/nwverse/persona/server/internal/hub/federation/voice"
+	"github.com/nwverse/persona/server/internal/hub/personas"
 	"github.com/nwverse/persona/server/internal/hub/pushburst"
 	"github.com/nwverse/persona/server/internal/hub/taskcaps"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -75,6 +76,9 @@ type extLink struct {
 	// relays are the relay streams kept open to each manager between requests (extensions_relays.go).
 	relays               relayPools
 	webBundleOwnerProofs sync.Map // proof -> webBundleOwnerAdmission
+	looks                personas.LookCache[*personaPackage]
+	// Hub.mu serializes this event with phone registration and disconnect.
+	phoneReady taskcaps.PhoneReadiness[*client]
 }
 type keptAnswer struct {
 	header http.Header
@@ -111,7 +115,7 @@ func init() {
 		if old == nil || !slices.Equal(before.Features, after.Features) || !machineExtrasEqual(before.Machines, after.Machines) {
 			h.broadcastMachines()
 		}
-		h.looksReported(before.Looks, after.Looks) // the extensions' looks (looks.go)
+		h.looksReported(before, after) // the extensions' looks (looks.go)
 		if r.PushGradingDeclared {
 			h.reconcilePushGradingLayer(from, r.PushGradingExtensions)
 		}
@@ -139,6 +143,7 @@ const extReportStoreTimeout = deviceStoreTimeout
 // made in the bus loop. While a write is out, every report replaces the one pending behind it: N reports make at most
 // that write and one trailing write. A failure is logged and dropped, not retried in a loop; the next report tries.
 func (h *Hub) queueExtReportSave(r extwire.Report) {
+	r = personas.StripExtReportLooksForStore(r)
 	h.ext.saveMu.Lock()
 	h.ext.savePending = &r
 	if h.ext.saveRunning {
@@ -175,7 +180,7 @@ func (h *Hub) saveExtReports() {
 				return
 			}
 			ctx, cancel := context.WithTimeout(context.Background(), extReportStoreTimeout)
-			err := h.store.PutSetting(ctx, extReportKey, *r)
+			err := h.store.PutSetting(ctx, extReportKey, personas.StripExtReportLooksForStore(*r))
 			cancel()
 			h.quiesce.end()
 			if err != nil {
@@ -251,18 +256,8 @@ func (h *Hub) features() []string {
 	out = append(out, h.agentSessionArchiveFeatures()...)
 	out = append(out, h.agentAutonameFeatures()...)
 	out = append(out, h.sessionsManagerFeatures()...)
-	out = append(out, h.meetingAttendanceFeatures()...)
-	out = append(out, h.meetingConversationFeatures()...)
-	out = append(out, h.meetingPhotosFeatures()...)
-	out = append(out, h.meetingLiveViewFeatures()...)
-	out = append(out, h.meetingHighlightsFeatures()...)
-	out = append(out, h.meetingNotesFeatures()...)
-	out = append(out, h.meetingEchoFeatures()...)
-	out = append(out, h.meetingTranscriptionFeatures()...)
-	out = append(out, h.meetingSpeakersFeatures()...)
-	if h.defaultManagerNames(assistantwire.CapabilityRecordingDay) {
-		out = append(out, assistantwire.CapabilityRecordingDay)
-	}
+	_, defaultManager, defaultOnline, _ := h.defaultManagerFeaturesState()
+	out = append(out, assistantwire.ManagerFeatures(defaultOnline, defaultManager.Capabilities, assistantwire.BeforeDefaultManager)...)
 	out = append(out, h.assistantSearchFeatures()...)
 	if h.defaultManagerNames(assistantwire.CapabilityConversationTopics) {
 		out = append(out, assistantwire.CapabilityConversationTopics)
@@ -273,8 +268,7 @@ func (h *Hub) features() []string {
 		out = append(out, assistantwire.UIPlacementCapabilities(capabilities)...)
 	}
 	out = h.appendDefaultManagerFeatures(out)
-	_, defaultManager, defaultOnline, _ := h.defaultManagerFeaturesState()
-	out = append(out, assistantwire.ManagerFeatures(defaultOnline, defaultManager.Capabilities)...)
+	out = append(out, assistantwire.ManagerFeatures(defaultOnline, defaultManager.Capabilities, assistantwire.AfterDefaultManager)...)
 	for _, capability := range []string{
 		assistantwire.CapabilityAssistantSegments, assistantwire.CapabilityAssistantNewSegment, assistantwire.CapabilityAssistantDirectionClear, assistantwire.CapabilityAssistantTimelineV1,
 		assistantwire.CapabilityExecutionPools, assistantwire.CapabilityFeatureChannels, assistantwire.CapabilityQuickActions,
@@ -317,8 +311,7 @@ func (h *Hub) features() []string {
 		case assistantwire.CapabilityNavigationSidebarVisibilityV1, assistantwire.CapabilityNavigationSidebarVisibilityV2, assistantwire.CapabilityTaskContracts, assistantwire.CapabilityTaskWriteRoutes, assistantwire.CapabilityTaskSearch, assistantwire.CapabilityTaskSummaryV2, assistantwire.CapabilityTaskConversationFilter, assistantwire.CapabilityTaskRounds, assistantwire.CapabilityTaskWriteAckV2, assistantwire.CapabilityTodoListNotes, assistantwire.CapabilityTodoRelatedConversation, assistantwire.CapabilityModelRoles, assistantwire.CapabilityHandoffImages, assistantwire.CapabilityAssistantAsideImages, assistantwire.CapabilityDecisionReplyImages, assistantwire.CapabilityFeatureChannels, assistantwire.CapabilityAssistantTimelineV1, assistantwire.CapabilityQuickActions:
 			continue // reserved for negotiation with the live managers
 		case assistantwire.CapabilityExecutionPools, assistantwire.CapabilityEntityLinks,
-			assistantwire.CapabilityAssistantSegments, assistantwire.CapabilityAssistantNewSegment, assistantwire.CapabilityAssistantDirectionClear, featureAgentSessionArchives, featureAgentSessionArchiveClose, featureAgentSessionIdleArchive, featureAgentAutoname, featureMeetingAttendance, featureMeetingConversation,
-			featureMeetingPhotos, featureMeetingLiveView, featureMeetingHighlights, featureMeetingNotes, featureMeetingEcho, featureMeetingTranscription, featureMeetingSpeakers, featureRecordingDay,
+			assistantwire.CapabilityAssistantSegments, assistantwire.CapabilityAssistantNewSegment, assistantwire.CapabilityAssistantDirectionClear, featureAgentSessionArchives, featureAgentSessionArchiveClose, featureAgentSessionIdleArchive, featureAgentSessionVisibility, featureAgentAutoname,
 			assistantwire.CapabilityTaskInput, featureAssistantSearch, featureConversationTopics, featureAssistantPages, featureDirectionSessions, featureQuietExternalMessages, featureAssistantStartServiceTier, featureSessionsSideFold, featureSessionsSpaceOrder, featureRemoteImages, featureTodoView, featureTodoRevision, featureTodoPlaces, featureTodoAsks, featureTodoTimeline, featurePreviewOrigin, featureSandboxOrigin:
 			continue // only manager hello can promise fleet archives, requested names, meetings, all-day recordings, chat search, dashboards, direction sessions, start speed, the side-session fold, the space order, remote images, the To-dos view, its answers and its history
 		}
@@ -368,12 +361,35 @@ func (h *Hub) appendDefaultManagerFeatures(out []string) []string {
 	return out
 }
 
+// defaultManagerNames reports whether the default manager (the one the recordings' routes go to) is connected and
+// named capability in its hello.
+func (h *Hub) defaultManagerNames(capability string) bool {
+	id, _, _, _ := h.defaultManagerFeaturesState()
+	return h.archiveManagerHas(id, capability) == http.StatusOK
+}
+
 // managerModuleFeatures is the module list of one manager from the live bus roster.
 func (h *Hub) managerModuleFeatures(manager busPresence) []string {
 	if mods := taskcaps.ModuleFeatures(manager.Features); len(mods) > 0 {
 		return h.reportedModules(manager.ID, mods)
 	}
 	return nil
+}
+
+// moduleChoiceOff reports whether manager id has the module owning capability authoritatively off. It reads that
+// manager's hello and approved extension report and applies the single taskcaps rule: a push asks about the manager
+// that sent it, a receipt about the one its call is bound to. Core names only the capability a declaration passes.
+func (h *Hub) moduleChoiceOff(id, capability string) bool {
+	manager, online, _ := h.liveManagerHello(id)
+	state := h.moduleStateOf(manager, online)
+	moduleID, extension := modapi.ModuleIDForHelloCapability(capability)
+	var providers []extwire.ModuleProvider
+	if extension {
+		if report := h.extReportOf(id); report != nil {
+			providers = report.Modules
+		}
+	}
+	return state.ChoiceOff(capability, string(moduleID), extension, providers)
 }
 
 // reportedModules applies approved installed providers from a live manager that announced the modules marker
@@ -445,6 +461,25 @@ func callExtensionManager(ctx context.Context, c buswire.Caller, method string, 
 		return err
 	}
 	return json.Unmarshal(reply, out)
+}
+
+// phoneReadyLocked runs on registration and on a late hello. Only the live
+// socket matters here. Storage and manager writes stay off the socket reader.
+func (h *Hub) phoneReadyLocked(c *client, platform string) {
+	physical := c.phonePhysical && !clientClosed(c) && !h.socketUnavailableLocked(c)
+	if event := h.ext.phoneReady.Register(c, c.device, c.osName(), platform, physical, c.phoneToolNames, time.Now(), randomHex); event != nil {
+		go h.emitPhoneToolsReady(event)
+	}
+}
+
+func (h *Hub) emitPhoneToolsReady(event map[string]string) {
+	for _, peer := range h.busRoster() {
+		if r := h.extReportOf(peer.ID); peer.Role == bus.RoleManager && r != nil && r.PhoneToolsReady {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			h.emitToExtensionsContext(ctx, peer.ID, "phone.tools.ready", event)
+			cancel()
+		}
+	}
 }
 
 // emitToExtensions tells manager owner's extensions something the hub saw about one of its sessions (agent.finished,
@@ -576,14 +611,14 @@ func (h *Hub) extensionAPIs(next http.Handler, mux *http.ServeMux) http.Handler 
 			}
 			h.relayToManager(w, r, false)
 		}
-		if route, ok := assistantwire.MeetingReceiptRoute(r.Method, path); ok {
-			h.withBodyIDReceipt(meetingReceiptRoutes[route], relay)(w, withManager(r, ownerID))
+		if _, receipt, ok := assistantwire.RecordingBodyIDReceiptForRequest(r.Method, path); ok {
+			h.withBodyIDReceipt(string(receipt.Kind), relay)(w, withManager(r, ownerID))
 			return
 		}
 		if api != nil {
 			for _, rc := range api.Receipts {
 				if rc.Matches(r.Method, "/"+under) {
-					h.withReplyReceipt(rc.Kind, relay)(w, r)
+					h.withReplyReceipt(string(rc.Kind), relay)(w, r)
 					return
 				}
 			}
@@ -972,7 +1007,7 @@ func (h *Hub) pushPayloadAllowed(from string, payload map[string]any) error {
 	if !h.ownsRef(from, machine, session) {
 		return &rpc.Error{Code: devicewire.CodeNoDevice, Message: "a push about another manager's machine or session"}
 	}
-	if card, ok := h.pendingInteraction(ix); ix != "" && (!ok || cmp.Or(card.Manager, assistantwire.AssistantID) != from) {
+	if card, ok := h.reported.cards.Find(ix); ix != "" && (!ok || cmp.Or(card.Manager, assistantwire.AssistantID) != from) {
 		return &rpc.Error{Code: devicewire.CodeNoDevice, Message: "a push about another manager's card"}
 	}
 	return nil

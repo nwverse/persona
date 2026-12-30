@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/bgjobwire"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -38,9 +39,7 @@ func TestSupervisionPRConflictDedupPersistsAcrossHeadsAndRestart(t *testing.T) {
 		g := superviseSignal{Todo: tc.todo, Kind: sigPRConflict, Key: tc.url + "@" + tc.head,
 			Machine: fmt.Sprintf("machine-%d", i), Session: e.AgentID, To: fmt.Sprintf("conversation-%d", i)}
 		out, _, _, err := s.reserveSupervision(ctx, []prompts.SuperviseEntry{e}, []superviseSignal{g}, now.Add(time.Duration(i)*time.Hour))
-		if err != nil || len(out) != tc.want {
-			t.Fatalf("pass %d (%+v): %d entries, %v; want %d", i, tc, len(out), err, tc.want)
-		}
+		failSupervisionIf(t, err != nil || len(out) != tc.want, "pass %d (%+v): %d entries, %v; want %d", i, tc, len(out), err, tc.want)
 	}
 	var history map[string]superviseFingerprint
 	if ok, err := st.Setting(ctx, superviseDedupKey, &history); err != nil || !ok || len(history) != 4 {
@@ -127,9 +126,7 @@ func TestSupervisionPRConflictAndAllStoppedDedupHaveIndependentLifetimes(t *test
 	restarted.pruneAllStoppedDedup(ctx)
 
 	var history map[string]superviseFingerprint
-	if _, err := st.Setting(ctx, superviseDedupKey, &history); err != nil {
-		t.Fatal(err)
-	}
+	requireSupervisionOK(t, supervisionEditError(st.Setting(ctx, superviseDedupKey, &history)))
 	stoppedKey, _ := digestFingerprint(entries[0], stopped)
 	conflictKey, _ := digestFingerprint(entries[1], conflict)
 	if _, exists := history[stoppedKey]; exists {
@@ -171,9 +168,7 @@ func TestSupervisionAutomaticSummaryDedupPrunesClosedTasks(t *testing.T) {
 	restarted.pruneAllStoppedDedup(ctx)
 
 	var history map[string]superviseFingerprint
-	if _, err := st.Setting(ctx, superviseDedupKey, &history); err != nil {
-		t.Fatal(err)
-	}
+	requireSupervisionOK(t, supervisionEditError(st.Setting(ctx, superviseDedupKey, &history)))
 	closedKey, _ := digestFingerprint(entries[0], signals[0])
 	openKey, _ := digestFingerprint(entries[1], signals[1])
 	if _, exists := history[closedKey]; exists {
@@ -190,9 +185,7 @@ func TestSupervisionAutomaticSummaryDedupPrunesClosedTasks(t *testing.T) {
 	restarted.supervise.dedupMu.Unlock()
 	restarted.pruneAllStoppedDedup(ctx)
 	history = nil
-	if _, err := st.Setting(ctx, superviseDedupKey, &history); err != nil {
-		t.Fatal(err)
-	}
+	requireSupervisionOK(t, supervisionEditError(st.Setting(ctx, superviseDedupKey, &history)))
 	if _, exists := history[closedKey]; exists {
 		t.Fatal("closed task retained its legacy automatic-summary fingerprint")
 	}
@@ -227,7 +220,7 @@ func TestSupervisionPRConflictFailedDispatchReleasesReservation(t *testing.T) {
 	st.FailKey(relayKey, errors.New("synthetic relay queue read failure"))
 	s, f, task := newPRConflictTask(t, st)
 	ctx := context.Background()
-	if err := s.applyPRStatus(ctx, task, TodoPRStatus{
+	if err := s.applyPRStatus(ctx, task, stages.TodoPRStatus{
 		URL: task.PRURL, State: "open", HeadOID: "head-a", Conflicts: true, CheckedAt: time.Now(),
 	}); err != nil {
 		t.Fatal(err)
@@ -272,9 +265,7 @@ func TestParkWakeReviewNewRoundBypassesIdenticalAnswerDedup(t *testing.T) {
 	} {
 		g.Key, g.ParkWake = tc.key, tc.parkWake
 		out, kept, _, err := s.reserveSupervision(t.Context(), []prompts.SuperviseEntry{entry}, []superviseSignal{g}, now.Add(tc.at))
-		if err != nil || len(out) != tc.want || tc.want == 1 && len(kept) != 1 {
-			t.Fatalf("pass %d (%+v): out=%d kept=%d err=%v, want %d", i, tc, len(out), len(kept), err, tc.want)
-		}
+		failSupervisionIf(t, err != nil || len(out) != tc.want || tc.want == 1 && len(kept) != 1, "pass %d (%+v): out=%d kept=%d err=%v, want %d", i, tc, len(out), len(kept), err, tc.want)
 	}
 }
 

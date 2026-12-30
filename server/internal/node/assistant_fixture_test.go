@@ -54,11 +54,11 @@ func TestAssistantInterruptStopsTheProcess(t *testing.T) {
 	}
 	p := f.proc(id)
 	cliWait(t, "the turn", func() bool { return strings.Contains(f.file("stdin.jsonl"), `"type":"user"`) })
-	if err := f.n.assistantInterrupt(id); err != nil {
+	if err := interruptAssistantEntry(f.n, id); err != nil {
 		t.Fatal(err)
 	}
 	select {
-	case <-p.exited:
+	case <-p.Exited():
 	case <-time.After(10 * time.Second):
 		t.Fatal("claude is still running")
 	}

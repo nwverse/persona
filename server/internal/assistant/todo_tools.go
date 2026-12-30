@@ -218,8 +218,8 @@ func (s *Service) toolTodoGet(ctx context.Context, machine, self string, args js
 	if t.Audience != "" {
 		fmt.Fprintf(&b, "audience: %s\n", t.Audience)
 	}
-	if brief, ok := s.briefOfTodo(t.ID); ok {
-		fmt.Fprintf(&b, "scope_revision: %s\n", brief.scopeRevision().Format(time.RFC3339Nano))
+	if brief, ok := s.tbriefs.OfTodo(s, t.ID); ok {
+		fmt.Fprintf(&b, "scope_revision: %s\n", brief.ScopeRevision().Format(time.RFC3339Nano))
 	}
 	if t.followUpStartFailed() {
 		fmt.Fprintf(&b, "follow-up start failed %s: prior round remains open; task_retry retries the follow-up start, or task_review reviews the prior round\n", t.DoneAt.In(loc).Format(toolTimeLayout))
@@ -827,10 +827,14 @@ func (s *Service) planTodoSupervisionMove(ctx context.Context, self string, t To
 		}
 		return s.transferTarget(ctx, cfg, target)
 	}
+	var intent string
+	if t.Supervision != nil {
+		intent = t.Supervision.transferID
+	}
 	return tododir.PlanSupervisionMove(self, cfg.Main, todoDirRef(t).WithinScope(s.governsSpaceTask(ctx, self, t)), label,
 		func(id string) bool { return s.isMain(ctx, id) },
 		func(id string) bool { return s.supervisionRoleOf(ctx, id).IsLeader() },
-		func(id string) string { return s.conversationPhrase(ctx, id) }, check)
+		func(id string) string { return s.conversationPhrase(ctx, id) }, check, intent)
 }
 
 func (s *Service) moveTodoSupervision(ctx context.Context, t Todo, move tododir.MovePlan) (out Todo, notMoved string) {
@@ -846,7 +850,13 @@ func (s *Service) moveTodoSupervision(ctx context.Context, t Todo, move tododir.
 		return live, "Supervision was not transferred: the to-do has no supervision ledger any more."
 	}
 	describe := func(id string) string { return s.conversationPhrase(ctx, id) }
-	moved, blockedBy, err := s.transferTaskLocked(ctx, live, move.Target(), move.RequireSupervisor())
+	var err error
+	moved, blockedBy := live, ""
+	if live.Supervision.Supervisor == move.Target() && live.Supervision.transferID != "" && move.RequireSupervisor() == move.Target() {
+		err = s.transferPendingAsks(ctx, live)
+	} else {
+		moved, blockedBy, err = s.transferTaskLocked(ctx, live, move.Target(), move.RequireSupervisor())
+	}
 	if err != nil {
 		if cur, ok := s.todoNow(t.ID); ok {
 			live = cur
@@ -866,7 +876,10 @@ func (s *Service) moveTodoSupervision(ctx context.Context, t Todo, move tododir.
 func (s *Service) todoOwnershipNotes(ctx context.Context, t Todo, noLedgerAsked, notMoved bool) []string {
 	return tododir.OwnershipNotes(todoDirRef(t), noLedgerAsked, notMoved,
 		func(id string) bool { return s.isLeader(ctx, id) },
-		func(id string) bool { d, _, loaded := s.directionSnapshot(ctx, id); return loaded && d.Outside != nil },
+		func(id string) bool {
+			d, _, loaded := s.directions().Snapshot(ctx, id)
+			return loaded && d.Outside != nil
+		},
 		func(id string) string { return s.conversationPhrase(ctx, id) })
 }
 
@@ -908,12 +921,12 @@ func (s *Service) toolTodoDone(ctx context.Context, machine, self, name string, 
 	if complete {
 		approvalTool = "todo_complete"
 		if t.Supervision != nil && !isAskTodo(t.ID) && !isOutsideDecisionTodo(t.ID) {
-			brief, _ := s.committedBriefOfTodo(t.ID)
+			brief, _ := s.tbriefs.CommittedOfTodo(s, t.ID)
 			links, issues, excluded, _, err := s.todoLinkedDeliveryRefs(ctx, t.ID, t.PRURL)
 			if err != nil {
 				return "", err
 			}
-			if taskapp.RequiresDeliveryPR(brief.CompletionModeNow) || len(issues) > 0 || len(deliveryPRURLs(t, links, excluded)) > 0 {
+			if taskapp.RequiresDeliveryPR(brief.CompletionModeNow) || len(issues) > 0 || len(deliveryPRURLs(t, links, excluded, s.settings(ctx).PRValidation)) > 0 {
 				return "", fmt.Errorf("task %s has a supervised delivery; use task_review to verify it before closing", t.ID)
 			}
 		}

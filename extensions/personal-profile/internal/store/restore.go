@@ -56,17 +56,27 @@ func (store *Store) ExportBackup() ([]byte, BackupInfo, error) {
 func (store *Store) ExportBackupFile(path string) (BackupInfo, error) {
 	fileMu.Lock()
 	defer fileMu.Unlock()
+	if info, err := os.Lstat(path); err == nil {
+		if !info.Mode().IsRegular() {
+			return BackupInfo{}, ErrCorruptedVault
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return BackupInfo{}, err
+	}
 	raw, info, err := store.exportBackup()
 	if err != nil {
 		return BackupInfo{}, err
 	}
-	if err := writeAtomic(path, raw); err != nil {
+	if err := writeAtomicWithLimit(path, raw, (*os.File).Sync, maxLegacyVaultFileBytes); err != nil {
 		return BackupInfo{}, err
 	}
 	return info, nil
 }
 
 func (cred credential) decodeBackup(raw []byte) (*snapshot, error) {
+	if len(raw) > maxLegacyVaultFileBytes {
+		return nil, ErrCorruptedVault
+	}
 	if cred.mode == KeyModePassphrase {
 		state, key, err := decodePassphrase(raw, cred.secret)
 		key.wipe()
@@ -177,6 +187,9 @@ func restoreBackup(dataDir string, raw []byte, source, target credential) (Backu
 }
 
 func installBackup(dataDir string, raw []byte, replace bool) error {
+	if len(raw) > maxVaultFileBytes {
+		return ErrVaultTooLarge
+	}
 	fileMu.Lock()
 	defer fileMu.Unlock()
 	path := filepath.Join(dataDir, "vault.pv")

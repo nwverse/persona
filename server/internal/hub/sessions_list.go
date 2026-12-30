@@ -378,11 +378,12 @@ func (h *Hub) extensionMachines(r *http.Request) (own []string, limited bool) {
 // When crossMachine is false (legacy client without cross_machine_hierarchy=1), cross-machine folded children stay
 // listed on their own machine, so their cards are credited to their own row rather than a parent on another machine.
 func (h *Hub) heldNeedsIDs(crossMachine bool) (held, supervised []string) {
-	return sessioncache.HeldNeedsIDs(h.pendingInteractions(), crossMachine)
+	cards, _ := h.reported.cards.Snapshot()
+	return sessioncache.HeldNeedsIDs(cards, crossMachine)
 }
 
 func (h *Hub) countsWithHeld(index *sessionlist.Index, opts sessionlist.Options, own []string, limited bool) (sessionlist.Counts, error) {
-	return sessioncache.CountsWithHeld(index, opts, own, limited, h.pendingInteractions)
+	return sessioncache.CountsWithHeld(index, opts, own, limited, toldHost{h}.Cards)
 }
 
 // pruneSessionListMachines scans only machine ids, never session rows. Called
@@ -416,6 +417,7 @@ func (h *Hub) pruneSessionListMachines() bool {
 // list (sessions.revs): the "revs" broadcast updates whole-list apps, but paged
 // readers only ever see what the index holds.
 func (h *Hub) reindexSessions(m *Machine) {
+	h.listCache.Legacy().InvalidateMachine(m.cfg.ID)
 	h.sessionsMu.Lock()
 	defer h.sessionsMu.Unlock()
 	if h.listCache.Indexed(m.cfg.ID) { // a paginated reader, and the machine was not pruned
@@ -584,6 +586,7 @@ func (h *Hub) runtimeSearchContext(r *http.Request, opts sessionlist.Options) (*
 	}
 	// Session IDs can contain slashes: the pure mapper matches complete machine prefixes.
 	ctx.Pinned = sessioncache.SearchPinnedIDs(pins.Sessions, machines)
-	ctx.Errors = sessioncache.SearchErrorIDs(h.pendingInteractions())
+	cards, _ := h.reported.cards.Snapshot()
+	ctx.Errors = sessioncache.SearchErrorIDs(cards)
 	return ctx, nil
 }

@@ -98,8 +98,8 @@ func (d Decision) Tier() string { return d.tier }
 // Quiet is the time since the later of the observation start and the session's last activity.
 func (d Decision) Quiet() time.Duration { return d.quiet }
 
-// IdleAfter resolves idle_close_hours. An unset or invalid stored value keeps the default.
-func IdleAfter(hours *int) time.Duration {
+// idleAfter resolves idle_close_hours. An unset or invalid stored value keeps the default.
+func idleAfter(hours *int) time.Duration {
 	h := DefaultIdleCloseHours
 	if hours != nil && *hours >= 0 && *hours <= MaxIdleCloseHours {
 		h = *hours
@@ -120,17 +120,17 @@ const (
 	OutcomeAlreadyArchived    = "already_archived"
 )
 
-// TerminalGraceMinutes resolves the optional terminal-reclaim quiet window. Unset or invalid
+// terminalGraceMinutes resolves the optional terminal-reclaim quiet window. Unset or invalid
 // values keep the historical 30-minute default; the valid range is one minute through one day.
-func TerminalGraceMinutes(stored *int) int {
+func terminalGraceMinutes(stored *int) int {
 	if stored != nil && *stored >= 1 && *stored <= 1440 {
 		return *stored
 	}
 	return 30
 }
 
-// DoneAfter resolves done_close_minutes. An unset or invalid stored value keeps the default.
-func DoneAfter(minutes *int) time.Duration {
+// doneAfter resolves done_close_minutes. An unset or invalid stored value keeps the default.
+func doneAfter(minutes *int) time.Duration {
 	m := DefaultDoneCloseMinutes
 	if minutes != nil && *minutes >= 0 && *minutes <= MaxDoneCloseMinutes {
 		m = *minutes
@@ -138,8 +138,8 @@ func DoneAfter(minutes *int) time.Duration {
 	return time.Duration(m) * time.Minute
 }
 
-// ValidDoneMinutes reports whether the settings write accepts a completed-tier delay.
-func ValidDoneMinutes(minutes int) bool {
+// validDoneMinutes reports whether the settings write accepts a completed-tier delay.
+func validDoneMinutes(minutes int) bool {
 	return minutes >= 0 && minutes <= MaxDoneCloseMinutes
 }
 
@@ -615,18 +615,8 @@ func IsAntigravityDesktop(row, raw proto.Session, sid string) bool {
 // CollectForceConfirmations filters pending interactions for (machineID, sid), reporting whether a non-confirmation
 // question interaction blocks force-archive or whether no confirmations were captured.
 func CollectForceConfirmations(pending []proto.Interaction, machineID, sid string) (ixIDs []string, hasQuestion bool) {
-	for _, ix := range pending {
-		if ix.MachineID != machineID || ix.SessionID != sid {
-			continue
-		}
-		if ix.Kind != proto.IxPermission && ix.Kind != proto.IxPlan && ix.Kind != proto.IxScreen {
-			return nil, true
-		}
-		if ix.ID != "" {
-			ixIDs = append(ixIDs, ix.ID)
-		}
-	}
-	return ixIDs, false
+	ixIDs, _, hasQuestion = CollectForceTargets(pending, machineID, sid)
+	return ixIDs, hasQuestion
 }
 
 // CapturedIDSet builds a membership lookup map from confirmation interaction IDs.

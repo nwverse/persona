@@ -16,11 +16,14 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/modelhttp"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexask"
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	"github.com/nwverse/persona/server/internal/node/hooks"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/secgate/readonlyreport"
 	"github.com/nwverse/persona/server/internal/node/startreceipt"
 	localws "github.com/nwverse/persona/server/internal/node/taskworkspace/local"
+	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/wireids"
@@ -53,7 +56,8 @@ func (n *Node) beginStartOp(ctx context.Context, opID string) (existing *proto.S
 		return existing, nil, err
 	}
 	return nil, func(s *proto.Session) {
-		n.state.identifyStart(s, n.resolveAlias, opID) // before a waiting call or start.status reads the end
+		owner := startOwner(ctx, n)
+		owner.state.identifyStart(s, owner.resolveAlias, opID) // before a waiting call or start.status reads the end
 		end(s)
 	}, nil
 }
@@ -151,9 +155,7 @@ func (n *Node) liveSessionInWorkspace(cwd string) (proto.Session, bool) {
 			}
 		}
 	}
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	for sid, a := range n.panes.Agents() {
+	for sid, a := range n.panes.View().Agents() {
 		if a.AgentStatus == proto.StatusOffline {
 			continue
 		}
@@ -216,8 +218,9 @@ type sessionStartParams struct {
 	TitlePlaceholder        *bool                      `json:"title_placeholder"` // true: local tab placeholder; false: explicit title; nil: legacy peer
 	PermissionMode          string                     `json:"permission_mode"`
 	EnforceReadonly         bool                       `json:"enforce_readonly"` // hub-resolved readonly capability, independent of the legacy permission mode (Y1)
-	PlanThen                string                     `json:"plan_then"`        // session.start in plan mode: the mode after its plan (planthen.go)
-	SecretTicket            string                     `json:"secret_ticket"`    // session.start: a hand-off's values for this new Claude Code start (secretenv.go)
+	SkipLiveReplies         bool                       `json:"skip_live_replies,omitempty"`
+	PlanThen                string                     `json:"plan_then"`     // session.start in plan mode: the mode after its plan (planthen.go)
+	SecretTicket            string                     `json:"secret_ticket"` // session.start: a hand-off's values for this new Claude Code start (secretenv.go)
 	Effort                  string                     `json:"effort"`
 	Orchestrator            *proto.OrchestratorConfig  `json:"orchestrator"`
 	Speed                   string                     `json:"speed"`
@@ -307,7 +310,7 @@ func (n *Node) settleSessionStart(ctx context.Context, method string, p *session
 			return nil, release, err
 		}
 	}
-	if t := n.codexAttachedThread(p.SessionID); t != "" { // the thread a waiting Codex became since the client looked
+	if t := n.panes.View().Attached(p.SessionID); t != "" { // the thread a waiting Codex became since the client looked
 		p.SessionID, params = t, codexask.WithSessionID(params, t)
 	}
 	params = n.resolveCallAliases(method, p, params)
@@ -320,8 +323,8 @@ func (n *Node) settleSessionStart(ctx context.Context, method string, p *session
 	if err := n.identityConflict(method, p); err != nil {
 		return nil, release, err
 	}
-	if n.externalCodex(p.ResumeSessionID) && !n.codexResumable(withStartHost(ctx, p.Host), p.ResumeSessionID) { // codex_resume.go
-		if src, ok := n.codexSource(p.ResumeSessionID); ok && codexAppOrigin(src) {
+	if n.externalCodex(p.ResumeSessionID) && !n.codexResumableIn(withStartHost(ctx, p.Host), p.ResumeSessionID, nil) { // codex_resume.go
+		if src, ok := n.codexSource(p.ResumeSessionID); ok && codexAppOriginIn(src, nil) {
 			if running, _ := n.codexAppRunningNow(src.home); running {
 				return nil, release, refusal("codex_read_only", i18n.T(i18n.From(ctx), "codex-takeover.app_running"), nil)
 			}
@@ -469,6 +472,7 @@ func (n *Node) startSession(ctx context.Context, method string, p sessionStartPa
 			return replay, nil
 		}
 		defer startreceipt.Finish(finish, &result, &resultErr, n.logf)
+		ctx = context.WithValue(ctx, startOwnerKey{}, &startOwnerRef{})
 	}
 	var modelAliases *proto.ModelAliases
 	if err := p.ModelAliases.Validate(); err != nil {
@@ -856,12 +860,12 @@ func (n *Node) startSession(ctx context.Context, method string, p sessionStartPa
 		return nil, readonlyStartUnsupported()
 	}
 	if p.Async && p.ResumeSessionID == "" && n.claudeOwner(n.startAgentType(p.Launcher, p.AgentType)).asyncStart() {
-		s, err := n.startAsyncIn(p.Host, p.SessionID, p.Cwd, p.Launcher, p.Prompt, p.WorkspaceID, p.PermissionMode, p.Effort, tab, modelExecution{startEcho: terminalEcho, ModelAliases: modelAliases, ExplicitModel: p.ExplicitModel, CodexEffortFallback: p.CodexEffortFallback, Source: p.ModelSource, InPane: p.InPane, PlanThen: p.PlanThen, EnforceReadonly: p.EnforceReadonly, Visitor: visitor, Model: p.Model, Effort: p.Effort, Orchestrator: p.Orchestrator, UseEffort: p.ModelFingerprint != "", Fingerprint: p.ModelFingerprint, Ultracode: p.Ultracode, SecretTicket: p.SecretTicket, Goal: goal, Speed: p.Speed, TaskInstructions: p.TaskInstructions, TaskAttachments: p.TaskAttachments, taskSpace: taskSpace})
+		s, err := n.startAsyncIn(p.Host, p.SessionID, p.Cwd, p.Launcher, p.Prompt, p.WorkspaceID, p.PermissionMode, p.Effort, tab, modelExecution{startEcho: terminalEcho, ModelAliases: modelAliases, ExplicitModel: p.ExplicitModel, CodexEffortFallback: p.CodexEffortFallback, Source: p.ModelSource, InPane: p.InPane, PlanThen: p.PlanThen, EnforceReadonly: p.EnforceReadonly, SkipLiveReplies: p.SkipLiveReplies, Visitor: visitor, Model: p.Model, Effort: p.Effort, Orchestrator: p.Orchestrator, UseEffort: p.ModelFingerprint != "", Fingerprint: p.ModelFingerprint, Ultracode: p.Ultracode, SecretTicket: p.SecretTicket, Goal: goal, Speed: p.Speed, TaskInstructions: p.TaskInstructions, TaskAttachments: p.TaskAttachments, taskSpace: taskSpace})
 		return n.creationResultWithTodo(s, err, p.ResumeSessionID, p.CreationID, p.Incarnation, p.TodoCreationID, taskSpace)
 	}
 	r := resumed{cwd: p.Cwd, launcher: p.Launcher, mode: p.PermissionMode, effort: p.Effort, tab: tab,
 		taskID: p.TaskID, workspaceID: p.WorkspaceID, workspaceLabel: p.WorkspaceLabel,
-		execution: modelExecution{startEcho: terminalEcho, ModelAliases: modelAliases, ExplicitModel: p.ExplicitModel, CodexEffortFallback: p.CodexEffortFallback, Source: p.ModelSource, InPane: p.InPane, PlanThen: p.PlanThen, EnforceReadonly: p.EnforceReadonly, Visitor: visitor, Model: p.Model, Effort: p.Effort, Orchestrator: p.Orchestrator, ServiceTier: p.ServiceTier, UseEffort: p.ModelFingerprint != "", Fingerprint: p.ModelFingerprint, Ultracode: p.Ultracode, SecretTicket: p.SecretTicket, Goal: goal, Speed: p.Speed, TaskInstructions: p.TaskInstructions, TaskAttachments: p.TaskAttachments, taskSpace: taskSpace}}
+		execution: modelExecution{startEcho: terminalEcho, ModelAliases: modelAliases, ExplicitModel: p.ExplicitModel, CodexEffortFallback: p.CodexEffortFallback, Source: p.ModelSource, InPane: p.InPane, PlanThen: p.PlanThen, EnforceReadonly: p.EnforceReadonly, SkipLiveReplies: p.SkipLiveReplies, Visitor: visitor, Model: p.Model, Effort: p.Effort, Orchestrator: p.Orchestrator, ServiceTier: p.ServiceTier, UseEffort: p.ModelFingerprint != "", Fingerprint: p.ModelFingerprint, Ultracode: p.Ultracode, SecretTicket: p.SecretTicket, Goal: goal, Speed: p.Speed, TaskInstructions: p.TaskInstructions, TaskAttachments: p.TaskAttachments, taskSpace: taskSpace}}
 	if p.ResumeSessionID == "" {
 		r.execution.CompactHandoffID = p.CompactHandoffID
 	} else {
@@ -894,6 +898,7 @@ func (n *Node) startSession(ctx context.Context, method string, p sessionStartPa
 	var roReceipt *readonlyreport.StartReceipt
 	ctx, roReceipt = readonlyreport.WithStartReceipt(ctx)
 	s, err := n.start(ctx, r.cwd, r.launcher, p.Prompt, p.ResumeSessionID, r.workspaceID, r.mode, r.effort, r.tab, newID, p.AgentType, r.execution)
+	n = startOwner(ctx, n)
 	if err == nil && s != nil && p.ResumeSessionID == "" && p.Title != nil && strings.TrimSpace(*p.Title) != "" {
 		s.Title = cmp.Or(s.HerdrTabName(), strings.TrimSpace(*p.Title))
 	}
@@ -918,4 +923,40 @@ var errWebBundleReviewSession = i18n.Err("web-bundle.restricted_session")
 
 func webBundleSessionReserved(ids ...string) bool {
 	return slices.ContainsFunc(ids, extwire.IsWebBundleReviewSession)
+}
+
+// Only the goroutine holding the resident start receipt can move completion
+// to a new connection. Duplicates wait on that receipt, including over a reconnect.
+type startOwnerKey struct{}
+type startOwnerRef struct{ owner *Node }
+
+func startOwner(ctx context.Context, original *Node) *Node {
+	if ref, _ := ctx.Value(startOwnerKey{}).(*startOwnerRef); ref != nil && ref.owner != nil {
+		return ref.owner
+	}
+	return original
+}
+
+func (n *Node) reviewOwner() *Node {
+	if n.peer != nil && n.peer.Err() == nil {
+		return n
+	}
+	if next, ok := n.switches().serving().(*Node); ok && next.peer != nil && next.peer.Err() == nil {
+		return next
+	}
+	return nil
+}
+
+func (n *Node) askCodexReview(ctx context.Context, ix proto.Interaction) proto.Resolution {
+	res, ok, err := nodeassistant.AskResumableWith(ctx, ix, n.keeper() != nil, time.Until(ix.ExpiresAt), nodeclient.ResumeRetry, time.Now,
+		func(ctx context.Context, ix proto.Interaction) (proto.Resolution, bool, error) {
+			if owner := n.reviewOwner(); owner != nil {
+				return owner.askOnce(ctx, ix)
+			}
+			return proto.Resolution{}, false, hooks.ErrDisconnected
+		}, func(err error) bool { return errors.Is(err, hooks.ErrDisconnected) }, nil)
+	if err != nil || !ok {
+		return proto.Resolution{Dismiss: true}
+	}
+	return res
 }

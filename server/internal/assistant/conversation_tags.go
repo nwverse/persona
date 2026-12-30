@@ -46,11 +46,11 @@ func (h tagsHost) Model(ctx context.Context) (*ai.Client, error) {
 func (tagsHost) ValidConversationID(id string) bool { return validSessionID(id) }
 func (tagsHost) GroupFields(record storedSettings) ([]assistantwire.ConversationGroup, []string) {
 	v := record.Value()
-	return v.ConversationGroups, v.ConversationTagFilters
+	return v.Groups.SavedGroups(), v.Groups.Filters()
 }
 func (tagsHost) WithGroupFields(record storedSettings, groups []assistantwire.ConversationGroup, filters []string) storedSettings {
 	v := record.Value()
-	v.ConversationGroups, v.ConversationTagFilters = groups, filters
+	v.Groups.Set(groups, filters)
 	return record.With(v)
 }
 
@@ -61,7 +61,7 @@ func (s *Service) stageConversationDefaultTagsLocked(ctx context.Context, st Sto
 }
 
 func (h tagsHost) LegacyGroups(ctx context.Context) []assistantwire.ConversationGroup {
-	return h.s.settings(ctx).ConversationGroups
+	return h.s.settings(ctx).Groups.SavedGroups()
 }
 
 func (tagsHost) CompareGroupRename(ctx context.Context, st convtags.GroupStore, expected map[string]int64, values map[string]any, from, to string) (map[string]int64, bool, error) {
@@ -110,15 +110,16 @@ func (h tagsHost) SyncResidents(ctx context.Context, profile *storedSettings, pr
 }
 
 func (s *Service) syncResidentsInMemory(ctx context.Context, v *Settings, prevGroups, nextGroups []assistantwire.ConversationGroup, prevRecords, nextRecords convtags.Records, touchedIDs []string) (convtags.ResidentTransition, error) {
-	v.PinnedConversations = v.normalizedPins()
-	isOutside := convtags.NewOutsideChecker(ctx, s.store(), func(id string) bool { d := s.directionOf(id); return d != nil && d.Outside != nil })
+	v.Lists.SetPins(v.normalizedPins())
+	isOutside := convtags.NewOutsideChecker(ctx, s.store(), func(id string) bool { d := s.directions().Of(id); return d != nil && d.Outside != nil })
 	var tr convtags.ResidentTransition
 	_, err := s.updateProfile(ctx, nil, profileEditOptions{
 		inMemory: v,
 		leaders: func(seats *[]string, _ settings.ProfileEdit) error {
 			var err error
+			lists := v.Lists
 			tr, err = convtags.SyncResidentSeats(ctx, v.Main, v.BackgroundSupervisor, prevGroups, nextGroups, prevRecords, nextRecords, touchedIDs,
-				seats, &v.PinnedConversations, &v.AgentConversations, leadersMost, convpins.DropPin, convpins.HasPin, convpins.DropPlacement, convpins.End,
+				seats, &lists, leadersMost, convpins.End,
 				func(id string) (string, bool, error) {
 					if s.archive().Has(id) || isRouterSessionRestricted(ctx, s, id) {
 						return "", false, nil
@@ -129,6 +130,9 @@ func (s *Service) syncResidentsInMemory(ctx context.Context, v *Settings, prevGr
 				isOutside, func(limit int) error {
 					return convpins.WrapLocalized(convtags.ErrResidentLimit, convpins.DirectionLimitError(limit))
 				})
+			if err == nil {
+				v.Lists = lists
+			}
 			return err
 		},
 	})
@@ -139,13 +143,13 @@ func (h tagsHost) ResidentsChanged(ctx context.Context, prevProfile, nextProfile
 	s, cctx := h.s, context.WithoutCancel(ctx)
 	prev, next := prevProfile.Value(), nextProfile.Value()
 	convtags.FinishResidentTransition(prev.Main, prev.BackgroundSupervisor, next.Main, next.BackgroundSupervisor, tr,
-		s.directions.seats.ProfileChanged, func(a, b []string) { s.directionRolesChanged(cctx, a, b) },
+		s.directions().ProfileChanged, func(a, b []string) { s.directionRolesChanged(cctx, a, b) },
 		func(id, machine string) { s.promoteResidentDirection(cctx, id, machine) },
 		func(id string) { s.finishEndedDirectionWithHandBack(cctx, id, false) }, s.directionsSoon)
 }
 
 func (s *Service) promoteResidentDirection(ctx context.Context, id, machine string) {
-	if _, prior, err := s.recordPromotedDirection(ctx, id, machine, "", ""); err == nil {
+	if _, prior, err := s.directions().Promote(ctx, id, machine, "", ""); err == nil {
 		convpins.FinishPinPromotion(ctx, id, short(id), prior, s.directionTodoOps(), s.directionTreeSoon, s.directionsSoon)
 	}
 }
@@ -205,7 +209,7 @@ func (s *Service) toolConversationTagsSet(ctx context.Context, self string, args
 			return c.MachineID, c.SessionID, conversationName(c, s.settings(ctx).Main), nil
 		},
 		func(machine, sid, name string, project json.RawMessage) (string, error) {
-			return s.directions.projects.Tool(ctx, convProjectHost{s}, machine, sid, project, func(p string) error {
+			return s.convProjects.Tool(ctx, convProjectHost{s}, machine, sid, project, func(p string) error {
 				return s.confirmCrossSpaceMutation(ctx, self, target, "conversation_tags_set", p, "project of "+name, args, "nothing changed")
 			})
 		},
@@ -233,7 +237,7 @@ func (h convProjectHost) Conversation(ctx context.Context, id string) (string, [
 // A stale default must not prevent an otherwise valid task from being created.
 func (s *Service) inheritedProject(ctx context.Context, id, given string) string {
 	h := convProjectHost{s}
-	if v := s.directions.projects.Inherited(ctx, h, id, given); v != "" {
+	if v := s.convProjects.Inherited(ctx, h, id, given); v != "" {
 		return v
 	}
 	slug, known := s.conversationSpace(ctx, id)

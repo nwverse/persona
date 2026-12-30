@@ -85,7 +85,7 @@ func TestInterruptIdleClaudeGuard(t *testing.T) {
 	t.Run("stale idle host with open transcript turn still sends Esc", func(t *testing.T) {
 		n, f, home := herdrNode(t)
 		seedAgents(t, n, f, claudeAgent(sidA, proto.StatusIdle, "w1:p1", "w1:t1", "w1", "/tmp/m", ""))
-		// Written more than hooks.ClaudeFresh ago so liveStatus keeps host's idle, yet the turn has no turn_duration.
+		// Written more than hooks.ClaudeFresh ago so liveStatusIn keeps host's idle, yet the turn has no turn_duration.
 		old := time.Now().Add(-5 * time.Minute)
 		writeTranscript(t, home, "/tmp/m", sidA, old,
 			`{"type":"user","uuid":"u1","timestamp":"`+old.UTC().Format(time.RFC3339)+`","cwd":"/tmp/m","message":{"role":"user","content":"run long test"}}`,
@@ -108,7 +108,7 @@ func TestInterruptIdleClaudeGuard(t *testing.T) {
 
 	t.Run("idle agent discovered only via paneFor refresh presses nothing", func(t *testing.T) {
 		n, f, home := herdrNode(t)
-		// Snapshot reports the idle Claude, but n.panes.AgentsSnapshot() cache has not been populated yet.
+		// Snapshot reports the idle Claude, but the live rows cache has not been populated yet.
 		f.reply("session.snapshot", snapshot(nil, nil, []any{claudeAgent(sidA, proto.StatusIdle, "w1:p1", "w1:t1", "w1", "/tmp/m", "")}, nil))
 		writeTranscript(t, home, "/tmp/m", sidA, time.Now(), finishedTurn("/tmp/m")...)
 		f.setScreen("w1:p1", empty)

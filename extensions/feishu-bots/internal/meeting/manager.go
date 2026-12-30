@@ -16,6 +16,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 
@@ -61,6 +62,11 @@ const (
 	// or the very first immediate poll after restart recovery require one extra confirmation.
 	defaultPollEndStrictConfirmCount = 3
 	defaultPollEndConfirmDelay       = 2 * time.Second
+	// Bounded empty-room grace: when the authoritative roster explicitly reports no human
+	// participants (only the bot remains), leave after this bounded window instead of idling
+	// until the 24h cap. Unknown/absent rosters never arm the grace timer.
+	defaultEmptyRoomGrace      = 5 * time.Minute
+	defaultEmptyRoomProbeEvery = 30 * time.Second
 
 	// Bounded retry parameters for transient Hub errors (HTTP 502/503/504, launchers_pending,
 	// connection refused/reset/EOF) during post-meeting summary generation.
@@ -106,6 +112,8 @@ type Manager struct {
 	pollEndConfirmCount     int
 	pollEndStrictConfirm    int
 	pollEndConfirmDelay     time.Duration
+	emptyRoomGrace          time.Duration
+	emptyRoomProbeEvery     time.Duration
 	summaryRetryMaxAttempts int
 	summaryRetryInitialWait time.Duration
 	summaryRetryMaxWait     time.Duration
@@ -120,6 +128,7 @@ type Manager struct {
 	shutdownCtx        context.Context                          // host/plugin lifecycle context; cancellation detaches watchLoops without leaving or finalizing
 	activeByMeeting    map[string]*activeSession                // meetingNo or meetingID -> session
 	activeByBot        map[string]map[string]*activeSession     // botID -> recordID -> session (1:N concurrent meetings per bot)
+	leaseByMeeting     map[string]uint64                        // meetingNo or meetingID -> current lease generation
 	joiningByMeeting   map[string]string                        // meetingNo or meetingID -> botID currently executing join RPC
 	joiningByBot       map[string]map[string]struct{}           // botID -> set of reservation keys currently executing join RPC
 	joiningSummaryChat map[string]string                        // lockKey -> pending summary_chat_id while join RPC is in flight
@@ -130,6 +139,7 @@ type Manager struct {
 	botIdentities      map[string]botIdentity                   // botID -> Feishu open_id & app_name
 	lastScanByBot      map[string]BotScanStatus                 // botID -> most recent ScanAutoJoin status
 
+	calendarWriteMu   sync.Mutex
 	recoveryMu        sync.Mutex
 	recoveryRunning   bool
 	recoveryStartedAt time.Time
@@ -244,6 +254,21 @@ type sentEchoRecord struct {
 	at   time.Time
 }
 
+// globalLeaseGeneration is monotonic across Manager instances in the process so
+// a lease token minted before a hot-standby handover or recovery can never match
+// a later session, even when a fresh Manager is constructed.
+var globalLeaseGeneration atomic.Uint64
+
+// LeaseToken is the generation-fenced identity of one physical bot's meeting lease.
+// Commands bound to a stale generation (late push events, delayed leave instructions,
+// or a hot-standby handover race) are rejected by the manager.
+type LeaseToken struct {
+	BotID      string
+	MeetingID  string
+	MeetingNo  string
+	Generation uint64
+}
+
 type activeSession struct {
 	record    store.MeetingRecord
 	ctx       context.Context
@@ -251,6 +276,7 @@ type activeSession struct {
 	client    *feishu.Client
 	bot       store.BotConfig
 	meetingNo string
+	leaseGen  uint64
 
 	mu                     sync.Mutex
 	persistMu              sync.Mutex // serializes transcript JSONL appends and state.json writes for this session
@@ -275,6 +301,14 @@ type activeSession struct {
 	endReason              string
 	detached               bool
 	finalized              bool
+	endingConfirming       bool
+	endingReason           string
+	endingSource           string
+	endingSignals          int
+	endingStrict           bool
+	liveActivitySeq        uint64
+	wakeCh                 chan struct{}
+	finalizeDone           chan struct{}
 
 	qaWG sync.WaitGroup
 }
@@ -295,6 +329,105 @@ func (sess *activeSession) currentEndReason() string {
 	sess.mu.Lock()
 	defer sess.mu.Unlock()
 	return sess.endReason
+}
+
+func (sess *activeSession) wake() {
+	if sess == nil || sess.wakeCh == nil {
+		return
+	}
+	select {
+	case sess.wakeCh <- struct{}{}:
+	default:
+	}
+}
+
+// noteEndingSignalLocked records an end signal. Only authoritative observations
+// (successful poll responses or classified poll API errors) advance endingSignals;
+// a push event merely enters EndingConfirming and wakes the authority recheck.
+func (sess *activeSession) noteEndingSignalLocked(source, reason string, authoritative, strict bool) (signals int, strictNow bool, pendingReason string) {
+	if !sess.endingConfirming {
+		sess.endingConfirming = true
+		sess.endingSignals = 0
+		sess.endingStrict = false
+		sess.endingReason = sanitizeEndReason(reason)
+		sess.endingSource = strings.TrimSpace(source)
+	} else {
+		if sess.endingReason == "" {
+			sess.endingReason = sanitizeEndReason(reason)
+		}
+		if sess.endingSource == "" {
+			sess.endingSource = strings.TrimSpace(source)
+		}
+	}
+	if authoritative {
+		sess.endingSignals++
+		if strict {
+			sess.endingStrict = true
+		}
+	}
+	return sess.endingSignals, sess.endingStrict, sess.endingReason
+}
+
+func (sess *activeSession) clearEndingConfirmLocked() (had bool, reason string) {
+	had = sess.endingConfirming
+	reason = sess.endingReason
+	sess.endingConfirming = false
+	sess.endingReason = ""
+	sess.endingSource = ""
+	sess.endingSignals = 0
+	sess.endingStrict = false
+	return had, reason
+}
+
+func (sess *activeSession) clearEndingConfirm() (had bool, reason string) {
+	sess.mu.Lock()
+	defer sess.mu.Unlock()
+	return sess.clearEndingConfirmLocked()
+}
+
+// requestEnding enters EndingConfirming for a non-authoritative push signal and
+// wakes watchLoop to run the authoritative poll recheck. It never cancels the
+// session context directly.
+func (sess *activeSession) requestEnding(source, reason string) bool {
+	if sess == nil {
+		return false
+	}
+	sess.mu.Lock()
+	if sess.finalized || sess.detached {
+		sess.mu.Unlock()
+		return false
+	}
+	sess.noteEndingSignalLocked(source, reason, false, false)
+	sess.mu.Unlock()
+	sess.wake()
+	return true
+}
+
+func (sess *activeSession) markLiveActivityLocked() {
+	sess.liveActivitySeq++
+}
+
+func (sess *activeSession) liveActivitySnapshot() uint64 {
+	sess.mu.Lock()
+	defer sess.mu.Unlock()
+	return sess.liveActivitySeq
+}
+
+func (sess *activeSession) endingState() (confirming bool, signals int, strict bool, reason string) {
+	sess.mu.Lock()
+	defer sess.mu.Unlock()
+	return sess.endingConfirming, sess.endingSignals, sess.endingStrict, sess.endingReason
+}
+
+func (sess *activeSession) closeFinalizeDone() {
+	if sess == nil || sess.finalizeDone == nil {
+		return
+	}
+	select {
+	case <-sess.finalizeDone:
+	default:
+		close(sess.finalizeDone)
+	}
 }
 
 func (sess *activeSession) recordSnapshot() store.MeetingRecord {
@@ -319,6 +452,8 @@ func NewManager(st *store.Store, hc *hub.Client, logf func(string, ...any)) *Man
 		pollEndConfirmCount:     defaultPollEndConfirmCount,
 		pollEndStrictConfirm:    defaultPollEndStrictConfirmCount,
 		pollEndConfirmDelay:     defaultPollEndConfirmDelay,
+		emptyRoomGrace:          defaultEmptyRoomGrace,
+		emptyRoomProbeEvery:     defaultEmptyRoomProbeEvery,
 		summaryRetryMaxAttempts: defaultSummaryRetryMaxAttempts,
 		summaryRetryInitialWait: defaultSummaryRetryInitialWait,
 		summaryRetryMaxWait:     defaultSummaryRetryMaxWait,
@@ -335,6 +470,7 @@ func NewManager(st *store.Store, hc *hub.Client, logf func(string, ...any)) *Man
 		},
 		activeByMeeting:    map[string]*activeSession{},
 		activeByBot:        map[string]map[string]*activeSession{},
+		leaseByMeeting:     map[string]uint64{},
 		joiningByMeeting:   map[string]string{},
 		joiningByBot:       map[string]map[string]struct{}{},
 		joiningSummaryChat: map[string]string{},
@@ -422,6 +558,12 @@ func (m *Manager) addActiveSessionLocked(sess *activeSession) {
 	if sess == nil {
 		return
 	}
+	if sess.leaseGen == 0 {
+		sess.leaseGen = globalLeaseGeneration.Add(1)
+		for _, key := range meetingLeaseKeys(sess.record.MeetingID, sess.meetingNo) {
+			m.leaseByMeeting[key] = sess.leaseGen
+		}
+	}
 	if m.activeByBot[sess.bot.ID] == nil {
 		m.activeByBot[sess.bot.ID] = map[string]*activeSession{}
 	}
@@ -452,6 +594,22 @@ func (m *Manager) removeActiveSessionLocked(sess *activeSession) {
 	if sess.meetingNo != "" && m.activeByMeeting[sess.meetingNo] == sess {
 		delete(m.activeByMeeting, sess.meetingNo)
 	}
+	for _, key := range meetingLeaseKeys(sess.record.MeetingID, sess.meetingNo) {
+		if m.leaseByMeeting[key] == sess.leaseGen {
+			delete(m.leaseByMeeting, key)
+		}
+	}
+}
+
+func meetingLeaseKeys(meetingID, meetingNo string) []string {
+	keys := make([]string, 0, 2)
+	if id := strings.TrimSpace(meetingID); id != "" {
+		keys = append(keys, id)
+	}
+	if no := strings.TrimSpace(meetingNo); no != "" && no != strings.TrimSpace(meetingID) {
+		keys = append(keys, no)
+	}
+	return keys
 }
 
 func (m *Manager) addBotJoiningLocked(botID, key string) {
@@ -786,6 +944,8 @@ func (m *Manager) join(ctx context.Context, bot store.BotConfig, client *feishu.
 		seenEventIDs:     map[string]time.Time{},
 		seenFingerprints: map[string]fingerprintRecord{},
 		lastSavedAt:      rec.JoinedAt,
+		wakeCh:           make(chan struct{}, 1),
+		finalizeDone:     make(chan struct{}),
 	}
 
 	greeting := strings.TrimSpace(bot.Meeting.Greeting)
@@ -872,7 +1032,7 @@ func (m *Manager) join(ctx context.Context, bot store.BotConfig, client *feishu.
 		return abandonStopped()
 	}
 	if greeting != "" && sctx.Err() == nil {
-		_ = client.BotMeetingMessage(sctx, meetingID, greeting, "greet-"+rec.ID)
+		_ = m.sendMeetingMessage(sctx, sess, greeting, "greet-"+rec.ID)
 	}
 	if botStopped() {
 		return abandonStopped()
@@ -1037,6 +1197,23 @@ func (m *Manager) RecoverActiveMeetings(
 			client = clientOf(bot)
 		}
 
+		// A crash in the leave RPC can leave an active row behind. Finish that
+		// row without issuing another leave or resuming the old session.
+		if rec.EndReason == "manual_leave" {
+			m.convergeStaleRecord(rec, bot, hasBot, client, entries, false, rec.EndReason)
+			continue
+		}
+		if hasCalendarIdentity(rec) {
+			if decision, ok := m.lookupAutoJoinRecord(occurrenceFromRecord(rec)); ok && (decision.Left || decision.DefinitiveEnd) {
+				reason := "recover_stale:confirmed_end"
+				if decision.Left {
+					reason = "manual_leave"
+				}
+				m.convergeStaleRecord(rec, bot, hasBot, client, entries, false, reason)
+				continue
+			}
+		}
+
 		if remaining <= 0 || !hasBot || !bot.Enabled || client == nil {
 			// Guard against disrupting a live session that already owns this record or meeting
 			// (for example, an older expired record sharing a MeetingID with a newer resumed/live session,
@@ -1091,6 +1268,8 @@ func (m *Manager) RecoverActiveMeetings(
 			needsInitialStateFlush: true,
 			loggedFirstActivity:    len(entries) > 0,
 			hasPollError:           strings.HasPrefix(rec.Error, "poll: "),
+			wakeCh:                 make(chan struct{}, 1),
+			finalizeDone:           make(chan struct{}),
 		}
 		seedDedupFromPersisted(sess, persisted)
 
@@ -1276,8 +1455,14 @@ func (m *Manager) OnMeetingActivity(botID, botOpenID, botAppName string, ev feis
 	}
 	m.mu.Lock()
 	sess := m.activeByMeeting[meetingID]
-	m.mu.Unlock()
 	if sess == nil {
+		if no := feishu.ExtractMeetingNo(meetingID); no != "" {
+			sess = m.activeByMeeting[no]
+		}
+	}
+	validLease := sess != nil && m.leaseValidLocked(sess, sess.leaseGen)
+	m.mu.Unlock()
+	if sess == nil || !validLease {
 		return
 	}
 	if botID != "" && sess.bot.ID != botID {
@@ -1289,23 +1474,225 @@ func (m *Manager) OnMeetingActivity(botID, botOpenID, botAppName string, ev feis
 	m.ingestActivity(sess, ev)
 }
 
-// OnMeetingEnded finalizes an active session when vc.bot.meeting_ended_v1 arrives.
-func (m *Manager) OnMeetingEnded(meetingID string) {
+// OnMeetingActivityLease ingests a lease-tagged push activity. A stale generation
+// (old bot or pre-handover session) is fenced and rejected without touching state.
+func (m *Manager) OnMeetingActivityLease(token LeaseToken, ev feishu.MeetingActivityEvent) bool {
 	m.mu.Lock()
-	sess := m.activeByMeeting[meetingID]
+	sess := m.sessionForTokenLocked(token)
+	valid := sess != nil && m.tokenMatchesLocked(token, sess)
 	m.mu.Unlock()
-	if sess != nil {
-		rec := sess.recordSnapshot()
-		if strings.TrimSpace(rec.CalendarEventID) != "" || !rec.CalendarStartAt.IsZero() {
-			occ := occurrenceFromRecord(rec)
-			m.markHostEnd(occ)
-		}
-		sess.setEndReason("event:vc.bot.meeting_ended_v1")
-		sess.cancel()
+	if !valid {
+		return false
 	}
+	if ev.Source == "" {
+		ev.Source = "push"
+	}
+	m.ingestActivity(sess, ev)
+	return true
 }
 
-// Leave stops a bot's active meeting session and calls BotLeaveMeeting.
+// LeaseToken returns the generation-fenced lease identity currently held by botID
+// for meetingID (meeting_id, meeting_no or record ID).
+func (m *Manager) LeaseToken(botID, meetingID string) (LeaseToken, bool) {
+	botID = strings.TrimSpace(botID)
+	meetingID = strings.TrimSpace(meetingID)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var sess *activeSession
+	if meetingID != "" {
+		sess = m.lookupSessionLocked(botID, meetingID)
+	} else if botID != "" {
+		if botSessions := m.activeByBot[botID]; len(botSessions) == 1 {
+			for _, candidate := range botSessions {
+				sess = candidate
+			}
+		}
+	}
+	if sess == nil || (botID != "" && sess.bot.ID != botID) || !m.leaseValidLocked(sess, sess.leaseGen) {
+		return LeaseToken{}, false
+	}
+	return LeaseToken{
+		BotID:      sess.bot.ID,
+		MeetingID:  sess.record.MeetingID,
+		MeetingNo:  sess.meetingNo,
+		Generation: sess.leaseGen,
+	}, true
+}
+
+func (m *Manager) lookupSessionLocked(botID, meetingID string) *activeSession {
+	if meetingID == "" {
+		return nil
+	}
+	sess := m.activeByMeeting[meetingID]
+	if sess == nil {
+		if no := feishu.ExtractMeetingNo(meetingID); no != "" {
+			sess = m.activeByMeeting[no]
+		}
+	}
+	if sess == nil && botID != "" {
+		sess = m.activeByBot[botID][meetingID]
+	}
+	if sess == nil {
+		for _, botSessions := range m.activeByBot {
+			if candidate := botSessions[meetingID]; candidate != nil {
+				sess = candidate
+				break
+			}
+		}
+	}
+	return sess
+}
+
+func (m *Manager) leaseValidLocked(sess *activeSession, gen uint64) bool {
+	if sess == nil || gen == 0 || sess.leaseGen != gen {
+		return false
+	}
+	keys := meetingLeaseKeys(sess.record.MeetingID, sess.meetingNo)
+	if len(keys) == 0 {
+		return false
+	}
+	for _, key := range keys {
+		if m.leaseByMeeting[key] != gen || m.activeByMeeting[key] != sess {
+			return false
+		}
+	}
+	return m.activeByBot[sess.bot.ID][sess.record.ID] == sess
+}
+
+func (m *Manager) sessionForTokenLocked(token LeaseToken) *activeSession {
+	var sess *activeSession
+	if token.MeetingID != "" {
+		sess = m.activeByMeeting[token.MeetingID]
+	}
+	if sess == nil && token.MeetingNo != "" {
+		sess = m.activeByMeeting[token.MeetingNo]
+	}
+	if sess == nil && token.BotID != "" {
+		for _, candidate := range m.activeByBot[token.BotID] {
+			if candidate == nil {
+				continue
+			}
+			if token.MeetingID != "" && candidate.record.MeetingID == token.MeetingID {
+				sess = candidate
+				break
+			}
+			if token.MeetingNo != "" && candidate.meetingNo == token.MeetingNo {
+				sess = candidate
+				break
+			}
+		}
+	}
+	return sess
+}
+
+func (m *Manager) tokenMatchesLocked(token LeaseToken, sess *activeSession) bool {
+	if sess == nil || token.Generation == 0 || sess.leaseGen != token.Generation {
+		return false
+	}
+	if token.BotID != "" && sess.bot.ID != token.BotID {
+		return false
+	}
+	if token.MeetingID != "" && sess.record.MeetingID != token.MeetingID {
+		return false
+	}
+	if token.MeetingNo != "" && sess.meetingNo != token.MeetingNo {
+		return false
+	}
+	return m.leaseValidLocked(sess, token.Generation)
+}
+
+// OnMeetingEndedForBot handles vc.bot.meeting_ended_v1 for the bot that received
+// the push event. It enters EndingConfirming and triggers the authoritative poll
+// recheck; it never cancels the session directly.
+func (m *Manager) OnMeetingEndedForBot(botID, meetingID string) bool {
+	token, ok := m.LeaseToken(botID, meetingID)
+	if !ok {
+		return false
+	}
+	return m.OnMeetingEndedLease(token)
+}
+
+// OnMeetingEnded is the bot-agnostic entry kept for direct callers and tests.
+func (m *Manager) OnMeetingEnded(meetingID string) {
+	_ = m.OnMeetingEndedForBot("", meetingID)
+}
+
+// OnMeetingEndedLease handles a generation-fenced meeting_ended push signal.
+// Stale generations are rejected; accepted signals enter EndingConfirming and wake
+// watchLoop for authoritative poll confirmation.
+func (m *Manager) OnMeetingEndedLease(token LeaseToken) bool {
+	m.mu.Lock()
+	sess := m.sessionForTokenLocked(token)
+	valid := sess != nil && m.tokenMatchesLocked(token, sess)
+	m.mu.Unlock()
+	if !valid {
+		return false
+	}
+	return sess.requestEnding("push", "event:vc.bot.meeting_ended_v1")
+}
+
+var errStaleMeetingLease = errors.New("stale meeting lease generation")
+
+// LeaveLease stops a bot's active meeting session bound to a lease generation.
+// The single finalization path performs BotLeaveMeeting and summary delivery at
+// most once; a stale generation is rejected with errStaleMeetingLease.
+func (m *Manager) LeaveLease(ctx context.Context, token LeaseToken) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	m.mu.Lock()
+	sess := m.sessionForTokenLocked(token)
+	valid := sess != nil && m.tokenMatchesLocked(token, sess)
+	m.mu.Unlock()
+	if !valid {
+		return errStaleMeetingLease
+	}
+	// Serialize with detach/finalize and recheck the lease after waiting.
+	// Never hold the manager lock during disk I/O or while awaiting the watcher.
+	sess.persistMu.Lock()
+	m.mu.Lock()
+	valid = m.tokenMatchesLocked(token, sess)
+	m.mu.Unlock()
+	sess.mu.Lock()
+	done := sess.finalized || sess.detached
+	rec := sess.record
+	sess.mu.Unlock()
+	if !valid || done {
+		sess.persistMu.Unlock()
+		return errStaleMeetingLease
+	}
+	if hasCalendarIdentity(rec) {
+		if err := m.markLeftIntent(occurrenceFromRecord(rec)); err != nil {
+			sess.persistMu.Unlock()
+			return fmt.Errorf("persist calendar leave intent: %w", err)
+		}
+	} else if m.store != nil {
+		// Older sessions have no occurrence key. Keep the intent on the exact
+		// record instead of guessing a calendar slot from the meeting number.
+		rec.EndReason = "manual_leave"
+		if err := m.store.SaveMeeting(rec); err != nil {
+			sess.persistMu.Unlock()
+			return fmt.Errorf("persist meeting leave intent: %w", err)
+		}
+		sess.mu.Lock()
+		sess.record.EndReason = rec.EndReason
+		sess.mu.Unlock()
+	}
+	sess.setEndReason("manual_leave")
+	sess.cancel()
+	sess.persistMu.Unlock()
+	if sess.finalizeDone != nil {
+		select {
+		case <-sess.finalizeDone:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return nil
+}
+
+// Leave stops a bot's active meeting session and triggers the single authoritative
+// finalization path (BotLeaveMeeting + summary at most once).
 // meetingID may be a Feishu meeting_id, a 9-digit meeting_no, or a persisted record ID (mt_...).
 // When meetingID is omitted: if the bot is attending exactly one active meeting, it leaves that meeting;
 // if the bot is attending two or more active meetings, Leave returns an error asking the caller to
@@ -1316,25 +1703,7 @@ func (m *Manager) Leave(ctx context.Context, botID, meetingID string) error {
 	m.mu.Lock()
 	var sess *activeSession
 	if meetingID != "" {
-		sess = m.activeByMeeting[meetingID]
-		if sess == nil {
-			if no := feishu.ExtractMeetingNo(meetingID); no != "" {
-				sess = m.activeByMeeting[no]
-			}
-		}
-		if sess == nil {
-			if botID != "" {
-				sess = m.activeByBot[botID][meetingID]
-			}
-			if sess == nil {
-				for _, botSessions := range m.activeByBot {
-					if candidate := botSessions[meetingID]; candidate != nil {
-						sess = candidate
-						break
-					}
-				}
-			}
-		}
+		sess = m.lookupSessionLocked(botID, meetingID)
 	} else {
 		botSessions := m.activeByBot[botID]
 		if len(botSessions) > 1 {
@@ -1358,24 +1727,40 @@ func (m *Manager) Leave(ctx context.Context, botID, meetingID string) error {
 		m.mu.Unlock()
 		return fmt.Errorf("meeting %s is owned by bot %q, not %q", meetingID, sess.bot.ID, botID)
 	}
+	var token LeaseToken
+	if sess != nil && m.leaseValidLocked(sess, sess.leaseGen) {
+		token = LeaseToken{
+			BotID:      sess.bot.ID,
+			MeetingID:  sess.record.MeetingID,
+			MeetingNo:  sess.meetingNo,
+			Generation: sess.leaseGen,
+		}
+	}
 	m.mu.Unlock()
 	if sess == nil {
 		return nil
 	}
-	// Persist the leave intent BEFORE calling Feishu so a crash or failed final
-	// record write cannot make a restarted scan undo the user's explicit leave.
-	// A persistence failure is returned to the caller and the leave API is not
-	// called, avoiding a false "left" report.
-	rec := sess.recordSnapshot()
-	if strings.TrimSpace(rec.CalendarEventID) != "" || !rec.CalendarStartAt.IsZero() {
-		occ := occurrenceFromRecord(rec)
-		if err := m.markLeftIntent(occ); err != nil {
-			return fmt.Errorf("persist leave intent for meeting %s failed: %w", meetingID, err)
+	if token.Generation == 0 {
+		sess.mu.Lock()
+		done := sess.finalized || sess.detached
+		sess.mu.Unlock()
+		if done {
+			return nil
 		}
+		return errStaleMeetingLease
 	}
-	sess.setEndReason("manual_leave")
-	sess.cancel()
-	return sess.client.BotLeaveMeeting(ctx, rec.MeetingID)
+	if err := m.LeaveLease(ctx, token); err != nil {
+		if errors.Is(err, errStaleMeetingLease) {
+			sess.mu.Lock()
+			done := sess.finalized || sess.detached
+			sess.mu.Unlock()
+			if done {
+				return nil
+			}
+		}
+		return err
+	}
+	return nil
 }
 
 // ScanAutoJoin checks each auto-join-enabled bot's upcoming Feishu calendar meetings
@@ -1513,14 +1898,13 @@ func (m *Manager) ScanAutoJoinWithSummary(ctx context.Context, bots []store.BotC
 				continue
 			}
 			occ := occurrenceFromCalendar(bot.ID, mt)
-			if blocked, why := m.autoJoinBlocked(occ); blocked {
-				m.logf("feishu-bots [%s]: auto-join skipped for instance %s (%s): %s", bot.ID, mt.EventID, mt.MeetingNo, why)
+			why, err := m.reserveAutoJoin(occ)
+			if err != nil {
+				m.logf("feishu-bots [%s]: persist auto-join attempt failed, skipping: %v", bot.ID, err)
 				continue
 			}
-			// Durably consume the attempt BEFORE calling Feishu so a crash between
-			// success and meeting-record save cannot trigger an unbounded rejoin.
-			if err := m.noteJoinAttempt(occ); err != nil {
-				m.logf("feishu-bots [%s]: persist auto-join attempt failed, skipping: %v", bot.ID, err)
+			if why != "" {
+				m.logf("feishu-bots [%s]: auto-join skipped for instance %s (%s): %s", bot.ID, mt.EventID, mt.MeetingNo, why)
 				continue
 			}
 			_, err = m.JoinByNumberWithOptions(ctx, bot, client, mt.MeetingNo, "", mt.Summary, JoinOptions{
@@ -1664,6 +2048,7 @@ func (m *Manager) watchLoop(ctx, shutdownCtx context.Context, sess *activeSessio
 		m.mu.Lock()
 		m.removeActiveSessionLocked(sess)
 		m.mu.Unlock()
+		sess.closeFinalizeDone()
 	}()
 
 	sess.mu.Lock()
@@ -1700,11 +2085,11 @@ func (m *Manager) watchLoop(ctx, shutdownCtx context.Context, sess *activeSessio
 	}
 
 	var (
-		pendingEndCount  int
-		pendingEndWhy    string
-		pendingEndStrict bool
-		confirmTimer     *time.Timer
-		confirmCh        <-chan time.Time
+		confirmTimer    *time.Timer
+		confirmCh       <-chan time.Time
+		emptySince      time.Time
+		lastRosterCheck time.Time
+		lastLiveSeq     uint64
 	)
 	stopConfirmTimer := func() {
 		if confirmTimer != nil {
@@ -1720,33 +2105,32 @@ func (m *Manager) watchLoop(ctx, shutdownCtx context.Context, sess *activeSessio
 	}
 	defer stopConfirmTimer()
 
-	resetPendingEnd := func() {
-		pendingEndCount = 0
-		pendingEndWhy = ""
-		pendingEndStrict = false
+	resetPendingEnd := func() (had bool, reason string) {
 		stopConfirmTimer()
+		return sess.clearEndingConfirm()
 	}
 
-	recordPendingEnd := func(reason string, strict bool, isFirstRecoveredPoll bool) bool {
-		pendingEndCount++
-		pendingEndWhy = reason
-		if strict || isFirstRecoveredPoll {
-			pendingEndStrict = true
-		}
+	// recordPendingEnd feeds one authoritative poll end observation into the
+	// session's EndingConfirming state machine. Push signals never call it, so only
+	// authoritative poll confirmation can advance to finalization.
+	recordPendingEnd := func(reason string, strict bool, isFirstRecoveredPoll bool) (bool, string) {
+		sess.mu.Lock()
+		signals, strictNow, pendingReason := sess.noteEndingSignalLocked("poll", reason, true, strict || isFirstRecoveredPoll)
+		sess.mu.Unlock()
 		required := confirmCount
-		if pendingEndStrict {
+		if strictNow {
 			required = strictConfirmCount
 		}
-		if pendingEndCount >= required {
+		if signals >= required {
 			stopConfirmTimer()
-			return true
+			return true, pendingReason
 		}
 		m.logf("feishu-bots [%s]: meeting %s poll observed end signal (%s, %d/%d); deferring finalization for confirmation",
-			sess.bot.ID, sess.record.MeetingID, reason, pendingEndCount, required)
+			sess.bot.ID, sess.record.MeetingID, reason, signals, required)
 		stopConfirmTimer()
 		confirmTimer = time.NewTimer(confirmDelay)
 		confirmCh = confirmTimer.C
-		return false
+		return false, pendingReason
 	}
 
 	pollOnce := func(isFirstRecoveredPoll bool) bool {
@@ -1773,16 +2157,18 @@ func (m *Manager) watchLoop(ctx, shutdownCtx context.Context, sess *activeSessio
 				return true
 			}
 			if isEnded, reason, strict := classifyMeetingEndedError(err); isEnded {
-				if recordPendingEnd(reason, strict, isFirstRecoveredPoll) {
+				if confirmed, pendingReason := recordPendingEnd(reason, strict, isFirstRecoveredPoll); confirmed {
 					m.logf("feishu-bots [%s]: meeting %s poll confirmed meeting ended (%s, %v); finalizing",
 						sess.bot.ID, sess.record.MeetingID, reason, err)
-					m.finalizeWithReason(sess, reason)
+					m.finalizeWithReason(sess, pendingReason)
 					return true
 				}
 				return false
 			}
 			// Non-ended transient/network/scope error: do not let a stale pending count carry over.
-			resetPendingEnd()
+			if had, why := resetPendingEnd(); had {
+				m.logf("feishu-bots [%s]: meeting %s poll error cleared pending end signal (%s)", sess.bot.ID, sess.record.MeetingID, why)
+			}
 			m.handlePollError(sess, err)
 			return false
 		}
@@ -1794,7 +2180,8 @@ func (m *Manager) watchLoop(ctx, shutdownCtx context.Context, sess *activeSessio
 				sawActivityEnded = true
 				continue
 			}
-			if strings.TrimSpace(act.Text) != "" {
+			isSub := act.IsSubActivity || feishu.IsSubActivityType(act.ActivityType)
+			if (strings.TrimSpace(act.Text) != "" || isSub) && !m.activityIsBotAuthored(sess, act) {
 				sawLiveActivity = true
 			}
 			m.ingestActivity(sess, act)
@@ -1812,27 +2199,82 @@ func (m *Manager) watchLoop(ctx, shutdownCtx context.Context, sess *activeSessio
 			// A poll-sourced activity_ended item still goes through confirmation unless
 			// confirmed on a subsequent poll, preventing a single stale/replayed item right
 			// after recovery from triggering premature leave.
-			if recordPendingEnd("poll:activity_ended", false, isFirstRecoveredPoll) {
+			if confirmed, pendingReason := recordPendingEnd("poll:activity_ended", false, isFirstRecoveredPoll); confirmed {
 				m.logf("feishu-bots [%s]: meeting %s poll confirmed activity_ended; finalizing", sess.bot.ID, sess.record.MeetingID)
-				m.finalizeWithReason(sess, "poll:activity_ended")
+				m.finalizeWithReason(sess, pendingReason)
 				return true
 			}
 			return false
 		}
 		if ended {
-			if recordPendingEnd("poll:meeting_status_ended", false, isFirstRecoveredPoll) {
+			if confirmed, pendingReason := recordPendingEnd("poll:meeting_status_ended", false, isFirstRecoveredPoll); confirmed {
 				m.logf("feishu-bots [%s]: meeting %s poll confirmed meeting_status_ended; finalizing", sess.bot.ID, sess.record.MeetingID)
-				m.finalizeWithReason(sess, "poll:meeting_status_ended")
+				m.finalizeWithReason(sess, pendingReason)
 				return true
 			}
 			return false
 		}
 
-		// Clean live poll response clears any pending unconfirmed end signal.
-		if pendingEndCount > 0 {
+		// Clean live poll response clears any pending unconfirmed end signal, including a
+		// non-authoritative push signal that the authority recheck just disproved.
+		if confirming, _, _, why := sess.endingState(); confirming {
 			m.logf("feishu-bots [%s]: meeting %s live poll cleared pending end signal (%s, live_activity=%v)",
-				sess.bot.ID, sess.record.MeetingID, pendingEndWhy, sawLiveActivity)
+				sess.bot.ID, sess.record.MeetingID, why, sawLiveActivity)
 			resetPendingEnd()
+		}
+
+		// Bounded empty-room grace: only an explicit roster with zero humans arms the
+		// timer; live human activity or an explicit human participant clears it.
+		if m.emptyRoomGrace > 0 {
+			if seq := sess.liveActivitySnapshot(); seq != lastLiveSeq {
+				lastLiveSeq = seq
+				emptySince = time.Time{}
+			}
+			if sawLiveActivity {
+				emptySince = time.Time{}
+			}
+			probeEvery := m.emptyRoomProbeEvery
+			if probeEvery <= 0 {
+				probeEvery = defaultEmptyRoomProbeEvery
+			}
+			nowReal := time.Now()
+			if lastRosterCheck.IsZero() || nowReal.Sub(lastRosterCheck) >= probeEvery {
+				lastRosterCheck = nowReal
+				rctx, rcancel := context.WithTimeout(ctx, 5*time.Second)
+				stopRosterWatch := context.AfterFunc(shutdownCtx, rcancel)
+				roster, known, rerr := sess.client.GetMeetingRoster(rctx, sess.record.MeetingID)
+				stopRosterWatch()
+				rcancel()
+				if ctx.Err() != nil {
+					m.finalizeWithReason(sess, sess.currentEndReason())
+					return true
+				}
+				if shutdownCtx.Err() != nil {
+					m.detach(sess)
+					return true
+				}
+				if rerr == nil && known {
+					humans := 0
+					for _, p := range roster {
+						if !p.IsBot {
+							humans++
+						}
+					}
+					if humans == 0 {
+						if emptySince.IsZero() {
+							emptySince = nowReal
+						}
+						if nowReal.Sub(emptySince) >= m.emptyRoomGrace {
+							m.logf("feishu-bots [%s]: meeting %s only bot remains for %s; finalizing empty-room grace",
+								sess.bot.ID, sess.record.MeetingID, nowReal.Sub(emptySince).Round(time.Millisecond))
+							m.finalizeWithReason(sess, "empty_room_grace")
+							return true
+						}
+					} else {
+						emptySince = time.Time{}
+					}
+				}
+			}
 		}
 		return false
 	}
@@ -1858,6 +2300,10 @@ func (m *Manager) watchLoop(ctx, shutdownCtx context.Context, sess *activeSessio
 		case <-maxDeadline.C:
 			m.finalizeWithReason(sess, "max_duration")
 			return
+		case <-sess.wakeCh:
+			if pollOnce(false) {
+				return
+			}
 		case <-confirmCh:
 			confirmTimer = nil
 			confirmCh = nil
@@ -2123,16 +2569,34 @@ func (m *Manager) handlePollSuccess(sess *activeSession, nextPageToken string) {
 }
 
 // ingestActivity handles one normalized meeting activity event from either real-time
-// push or fallback polling. Returns true if the meeting ended.
+// push or fallback polling. Returns true only when the caller already confirmed the
+// meeting ended; end signals are routed through EndingConfirming, never canceled here.
 func (m *Manager) ingestActivity(sess *activeSession, ev feishu.MeetingActivityEvent) bool {
-	if ev.IsEnded {
-		if strings.EqualFold(strings.TrimSpace(ev.Source), "push") {
-			sess.setEndReason("event:vc.bot.meeting_activity_v1:ended")
-		} else {
-			sess.setEndReason("poll:activity_ended")
+	if ev.IsSubActivity || feishu.IsSubActivityType(ev.ActivityType) {
+		// Non-terminal sub-activity (share/presenter/magic share/recording/transcript
+		// lifecycle): live evidence only. It never ends the meeting, never becomes
+		// transcript and clears any pending end confirmation.
+		sess.mu.Lock()
+		if sess.finalized || sess.detached {
+			sess.mu.Unlock()
+			return false
 		}
-		sess.cancel()
-		return true
+		sess.markLiveActivityLocked()
+		sess.clearEndingConfirmLocked()
+		sess.mu.Unlock()
+		return false
+	}
+	if ev.IsEnded {
+		source := strings.TrimSpace(ev.Source)
+		if source == "" {
+			source = "push"
+		}
+		reason := "event:vc.bot.meeting_activity_v1:ended"
+		if strings.EqualFold(source, "poll") {
+			reason = "poll:activity_ended"
+		}
+		sess.requestEnding(source, reason)
+		return false
 	}
 
 	rawText := strings.TrimSpace(ev.Text)
@@ -2167,12 +2631,17 @@ func (m *Manager) ingestActivity(sess *activeSession, ev feishu.MeetingActivityE
 		return false
 	}
 
-	// Strict multi-layer self-echo suppression.
+	// Strict multi-layer self-echo suppression: bot-authored messages and card
+	// receipts never enter the transcript, never wake QA and never clear ending.
 	if sess.isSelfEchoLocked(ev, rawText, now) {
 		sess.mu.Unlock()
 		sess.persistMu.Unlock()
 		return false
 	}
+
+	// Genuine live human activity clears any EndingConfirming buffer.
+	sess.markLiveActivityLocked()
+	sess.clearEndingConfirmLocked()
 
 	speaker := strings.TrimSpace(ev.SpeakerName)
 	speakerOpenID := strings.TrimSpace(ev.SpeakerOpenID)
@@ -2386,6 +2855,19 @@ func (sess *activeSession) recordSentEcho(text string, now time.Time) {
 	sess.recordSentEchoLocked(norm, now)
 }
 
+// sendMeetingMessage is the single outbound in-meeting text path. It records the
+// echo fingerprint before the HTTP call so a bot-authored message or card receipt
+// can never re-enter wake detection, transcript storage or QA loops.
+func (m *Manager) sendMeetingMessage(ctx context.Context, sess *activeSession, text, uuid string) error {
+	if sess == nil || sess.client == nil {
+		return errors.New("meeting session client unavailable")
+	}
+	if strings.TrimSpace(text) != "" {
+		sess.recordSentEcho(text, m.now())
+	}
+	return sess.client.BotMeetingMessage(ctx, sess.record.MeetingID, text, uuid)
+}
+
 func (sess *activeSession) recordSentEchoLocked(norm string, now time.Time) {
 	cutoff := now.Add(-echoRetentionWindow)
 	kept := sess.sentReplies[:0]
@@ -2400,11 +2882,43 @@ func (sess *activeSession) recordSentEchoLocked(norm string, now time.Time) {
 	}
 }
 
-func (sess *activeSession) isSelfEchoLocked(ev feishu.MeetingActivityEvent, rawText string, now time.Time) bool {
-	if ev.IsBot {
+func isBotSenderTypeString(senderType string) bool {
+	switch strings.ToLower(strings.TrimSpace(senderType)) {
+	case "bot", "app", "assistant", "system":
+		return true
+	default:
+		return false
+	}
+}
+
+func (sess *activeSession) isBotAuthoredLocked(ev feishu.MeetingActivityEvent) bool {
+	if ev.IsBot || isBotSenderTypeString(ev.SenderType) {
 		return true
 	}
-	if sess.botOpenID != "" && ev.SpeakerOpenID != "" && strings.EqualFold(strings.TrimSpace(ev.SpeakerOpenID), sess.botOpenID) {
+	oid := strings.TrimSpace(ev.SpeakerOpenID)
+	if sess.botOpenID != "" && oid != "" && strings.EqualFold(oid, sess.botOpenID) {
+		return true
+	}
+	speaker := strings.TrimSpace(ev.SpeakerName)
+	if speaker != "" && (oid == "" || (sess.botOpenID != "" && strings.EqualFold(oid, sess.botOpenID))) {
+		if strings.EqualFold(speaker, strings.TrimSpace(sess.bot.Name)) {
+			return true
+		}
+		if sess.botAppName != "" && strings.EqualFold(speaker, strings.TrimSpace(sess.botAppName)) {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *Manager) activityIsBotAuthored(sess *activeSession, ev feishu.MeetingActivityEvent) bool {
+	sess.mu.Lock()
+	defer sess.mu.Unlock()
+	return sess.isBotAuthoredLocked(ev)
+}
+
+func (sess *activeSession) isSelfEchoLocked(ev feishu.MeetingActivityEvent, rawText string, now time.Time) bool {
+	if sess.isBotAuthoredLocked(ev) {
 		return true
 	}
 
@@ -2545,7 +3059,7 @@ func (m *Manager) answerMeetingQuestion(sess *activeSession, existingRef *hub.Se
 	// Record outbound reply before posting so immediate push/poll echo is suppressed.
 	sess.recordSentEcho(reply, m.now())
 	uuid := "qa-" + sess.record.ID + "-" + store.NewID("r")
-	if err := sess.client.BotMeetingMessage(ctx, sess.record.MeetingID, reply, uuid); err != nil {
+	if err := m.sendMeetingMessage(ctx, sess, reply, uuid); err != nil {
 		if shutdownCtx.Err() != nil {
 			return
 		}
@@ -2698,6 +3212,13 @@ func (m *Manager) finalizeWithReason(sess *activeSession, reason string) {
 		}
 	}
 	sess.mu.Unlock()
+	// Only the single finalizer can turn a confirmed end into a durable
+	// decision. A push merely wakes the poller. Manual leave was saved earlier.
+	if hasCalendarIdentity(rec) && effectiveReason != "manual_leave" {
+		if err := m.markFinalEnd(occurrenceFromRecord(rec)); err != nil {
+			m.logf("feishu-bots: persist confirmed calendar end failed: %v", err)
+		}
+	}
 	sess.persistMu.Unlock()
 	sess.cancel()
 
@@ -2735,11 +3256,6 @@ func (m *Manager) finalizeWithReason(sess *activeSession, reason string) {
 		sess.persistMu.Unlock()
 		if err != nil {
 			m.logf("feishu-bots [%s]: save finalized meeting %s failed: %v", sess.bot.ID, rec.ID, err)
-		}
-		// Mirror the end classification into the independent auto-join ledger so
-		// MeetingRecord eviction cannot reopen the instance.
-		if strings.TrimSpace(rec.CalendarEventID) != "" || !rec.CalendarStartAt.IsZero() {
-			m.markFinalEnd(occurrenceFromRecord(rec), effectiveReason)
 		}
 	}
 }

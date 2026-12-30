@@ -12,9 +12,11 @@ import { tellHubOfKeptRestores } from "../../lib/todo-restore";
 import type { TaskCardMetadata } from "../../lib/task-cards";
 import { directUserInteraction, directUserWaiting, projectDirectWaiting, takeDirectWaitingRequest } from "../../lib/direct-waiting";
 import { useRestoredTodos } from "../../lib/todo-restore";
+import { runtimeSessions } from "../../lib/runtime-list";
 import { parkedTaskRoots } from "../../lib/parked-task-roots";
 import { useClearedFinished } from "../../lib/finished-cleared";
 import { reviewReportLab, subscribeReviewReportLab } from "../../lib/labs";
+import { useUILab } from "../../lib/ui-lab-preferences";
 import {
   answeredItems,
   cardFiled,
@@ -46,7 +48,7 @@ import { conversationCards, useCards } from "../../lib/assistant-view-store";
 import { onSummaryTrayRequest, openedSummary, requestSummaryTray, summaryCard, summaryCount, summaryIsNew } from "../../lib/summary-card";
 import { pinnedInk } from "../extensions/pinned-look";
 import type { AssistantView } from "../../lib/extension-wire";
-import { getState, taskSessionLookup, useStore, type State } from "../../lib/store";
+import { assistantSessionRows, getState, taskSessionLookup, useStore, type State } from "../../lib/store";
 import type { AgentState, Interaction, Item, Machine, Session } from "../../lib/types";
 import { Button, Collapse, cx, Loading } from "../../ui/atoms";
 import { StatusMark } from "../../ui/StatusMark";
@@ -69,12 +71,12 @@ const ruleLine = (of: RuleCard) => (of.suggestion || underCard.made?.has(of.id!)
 underCard.line = ruleLine;
 import { SentLine } from "./Sent";
 import { HandoffCard, HandoffFeedRun, InboxForwardFeedLine, isInboxAutoForward } from "./Handoff";
-import {  useShownManager } from "../../lib/manager-choice";
+import { isLegacyCodexRouteFeed } from "../../lib/compatibility";
+import { useShownManager } from "../../lib/manager-choice";
 import { underCard } from "../chat/under-card";
 import type { RuleCard } from "../../lib/rule-suggestion";
 import { stateOf } from "../../lib/format";
 import { formatDate, formatList, formatNumber, t } from "../../i18n";
-import {} from "../../lib/compatibility";
 import { reportBoundary } from "../../lib/error-hook";
 import { reloadCardChunk } from "../../lib/card-chunk-reload";
 import { isChunkError } from "../PageBoundary";
@@ -340,7 +342,8 @@ export const FeedLineView = memo(function FeedLineView({ item, simplified = fals
       // an urgent call (docs/assistant/urgent-call.md): its row, loaded with the first one
       return <Suspense fallback={rowLoading}><LazyUrgentCallLine item={item} /></Suspense>;
     case "notice": {
-      const text = feedNotice(item);
+      const legacyRoute = isLegacyCodexRouteFeed(item);
+      const text = legacyRoute ? t("assistant-tasks.codex_effort_terminal") : feedNotice(item);
       if (!text) return null;
       const ref = item.ref;
       if (!text.includes("\n") && text.length <= 60 && !ref) {
@@ -699,7 +702,7 @@ export const AssistantActionBar = memo(function AssistantActionBar({ conversatio
   const metadata = useFeed((s) => s.taskCards[conversation] ?? EMPTY_CARDS);
   const deferred = useFeed((s) => s.later);
   const todos = useStore((s) => s.todos);
-  const sessionRows = useStoreRows<Session>((s) => s.features.includes("sessions_list") ? s.sessionSummaries : Object.values(s.sessions).flat());
+  const sessionRows = useStoreRows(assistantSessionRows);
   const interactions = useStore((s) => s.interactions);
   const answered = useStore((s) => s.answered);
   const main = useStore((s) => s.assistant?.main);
@@ -718,16 +721,24 @@ export const AssistantActionBar = memo(function AssistantActionBar({ conversatio
   // restores this browser kept before the hub did go to the hub once, so its tray reads them too (#25810 D4)
   const todosLoaded = todos.length > 0;
   useEffect(() => { if (todosLoaded) tellHubOfKeptRestores(); }, [todosLoaded]);
+  const excludeDirectionTasks = useUILab("main_tray_exclude_directions", manager);
   const own = useMemo(
-    () => assistantEntries({ conversation, main, backgroundSupervisor, manager, todos, sessions: answeredSessions(sessionRows, interactions, answered), interactions, plans, feed, cards: metadata, deferred, lookup, restored, clearedFinished, now: Date.now() }),
+    () => assistantEntries({ conversation, main, backgroundSupervisor, manager, todos, sessions: answeredSessions(sessionRows, interactions, answered), interactions, plans, feed, cards: metadata, deferred, lookup, restored, clearedFinished, excludeDirectionTasks, now: Date.now() }),
     // eslint-disable-next-line react-hooks/exhaustive-deps -- tick: re-read the clock once a minute
-    [conversation, main, backgroundSupervisor, manager, todos, sessionRows, interactions, answered, plans, feed, metadata, deferred, lookup, restored, clearedFinished, tick],
+    [conversation, main, backgroundSupervisor, manager, todos, sessionRows, interactions, answered, plans, feed, metadata, deferred, lookup, restored, clearedFinished, excludeDirectionTasks, tick],
   );
   const { entries, running: runningCount, finished: finishedCount, unknown: unknownFinished } = useMemo(() => {
     const ran = withTrayRunning(own, hubTray);
     return { ...ran, ...withTrayFinished(ran.entries, hubTray) };
   }, [own, hubTray]);
   const listReady = useStore((s) => s.todosLoaded);
+  const todosRecovering = useStore((s) => s.todosRecovering);
+  const sessionsRecovering = useSyncExternalStore(
+    runtimeSessions.subscribe,
+    () => runtimeSessions.getSnapshot().recovering,
+    () => false,
+  );
+  const recovering = todosRecovering || sessionsRecovering;
   const finishedOpen = !plain && tray === "finished" && trayAllowed("finished");
   const pendingFinished = useMemo(() => {
     const known = new Set(todos.map((todo) => todo.id));
@@ -988,6 +999,11 @@ export const AssistantActionBar = memo(function AssistantActionBar({ conversatio
       )}
       {trayPanel}
       {pipelinePanel}
+      {recovering && (
+        <p role="status" data-testid="assistant-tray-recovering" className="px-1 text-submeta leading-tight text-ink-3">
+          {t("app.reconnecting")}
+        </p>
+      )}
       {/* The entries are the dock's old "All" / task capsules (DOCK_CAPSULE), content-wide at the leading edge; the
           open tray is the selected capsule. The scroller pads by a capsule's touch area beyond it (6 px, #24551) and
           takes it back, as the dock's did for the focus ring, so a large font scrolls sideways instead of clipping

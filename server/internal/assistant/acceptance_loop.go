@@ -13,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/larkhost"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -147,7 +148,7 @@ func (s *Service) retryAcceptance(now time.Time) {
 			return // nothing waits: the bot's status is not even asked for
 		}
 		st, stErr := s.chat().Status(ctx)
-		quiet, policy := s.quietModeOn(ctx), s.settings(ctx).OrchestrationPolicy
+		quiet, policy := s.quietModeOn(ctx), s.settings(ctx).Permissions.SavedPolicy()
 		for _, id := range slices.Sorted(maps.Keys(due)) {
 			t, _, readErr := s.todo(ctx, id)
 			if readErr != nil {
@@ -156,7 +157,8 @@ func (s *Service) retryAcceptance(now time.Time) {
 			if f := s.acceptSweepHook; f != nil {
 				f(id)
 			}
-			cp, send, over := s.accept.Card(ctx, id, due[id], taskFacts(t), policy, stErr == nil, st.Ready && st.Features.Reports, quiet, now)
+			originCh, _ := s.taskOriginChannel(t)
+			cp, send, over := s.accept.Card(ctx, id, due[id], taskFacts(t), policy, stErr == nil, st.Ready && st.Features.Reports, quiet && originCh != channel.Feishu, now)
 			if over {
 				s.boardChanged()
 			}
@@ -170,7 +172,7 @@ func (s *Service) retryAcceptance(now time.Time) {
 				s.logf("task %s: acceptance story preparation: %v", id, prepErr)
 				continue
 			}
-			mid, err := s.chat().Post(ctx, larkhost.Target{}, "", s.acceptCard(ctx, t, cp, false), askSummary(s.botLang(ctx), &cp), acceptance.CardKey(id, cp.AskedAt))
+			mid, err := s.postAskCard(ctx, t, cp, false, acceptance.CardKey(id, cp.AskedAt))
 			if err != nil {
 				s.accept.CardPrepared(ctx, id, &cp, visualUpdated)
 				turn.End()
@@ -209,7 +211,7 @@ func (s *Service) remindAcceptance(now time.Time) {
 			s.logf("acceptance reminders: low-distraction mode, %d left to the briefing without a card", len(due))
 			return
 		}
-		policy := s.settings(ctx).OrchestrationPolicy
+		policy := s.settings(ctx).Permissions.SavedPolicy()
 		for _, id := range slices.Sorted(maps.Keys(due)) {
 			t, _, readErr := s.todo(ctx, id)
 			if readErr != nil {
@@ -264,7 +266,7 @@ func (s *Service) briefingClock(ctx context.Context) (int, int) {
 func (s *Service) snapshotUnaccepted(ctx context.Context, loc *time.Location) ([]prompts.SnapshotAccept, int) {
 	waiting, _ := s.accept.Waiting(ctx, nil, false)
 	list := slices.SortedFunc(maps.Keys(waiting), func(a, b string) int { return waiting[a].AskedAt.Compare(waiting[b].AskedAt) })
-	policy := s.settings(ctx).OrchestrationPolicy
+	policy := s.settings(ctx).Permissions.SavedPolicy()
 	var out []prompts.SnapshotAccept
 	ended := map[string]time.Time{}
 	total := 0

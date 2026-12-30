@@ -168,14 +168,14 @@ func (n *Node) claudeParked(ctx context.Context, id string, ps proto.PendingSwit
 }
 
 // codexParked says whether Codex thread id, the conversation's earlier stretch, can be resumed through launcher: its
-// directory and why not ("" when it can). Nothing may have it open (codexResumable), and the launcher must run Codex
+// directory and why not ("" when it can). Nothing may have it open (codexResumableIn), and the launcher must run Codex
 // in the home the thread is in (codexResumeLauncher).
 func (n *Node) codexParked(ctx context.Context, id, launcher string) (cwd, why string) {
 	return modelswitch.CodexParked(ctx, planHost(n), id, launcher)
 }
 
 // engineBusy says why a switch of session id (on engine from) waits for a later message, "" when it can go now: a
-// Claude Code agent as switchBusy says; a Codex one that works (and not only by herdr's stale word, codexTurnOver),
+// Claude Code agent as switchBusy says; a Codex one that works (and not only by herdr's stale word, codexTurnOverIn),
 // waits for the user, runs a turn on its app-server, or still starts; an Antigravity pane that works, waits for the
 // user, just received a message (workSent), or still starts.
 func (n *Node) engineBusy(ctx context.Context, id, from string) string {
@@ -554,16 +554,13 @@ var lateCodexWait = 5 * time.Minute
 // watchLateCodex keeps looking, in the background for lateCodexWait at most, for the thread of the fresh Codex a switch
 // started with prompt in its pane but did not see come up. Meanwhile the pane is no longer bound to the session
 // switched away from (its row would show the Codex, and a message to it be typed into it) and no other thread is
-// guessed for it (MarkStarting). The thread, once it shows, is bound to the pane and takes the conversation
+// guessed for it (ReleaseForStart). The thread, once it shows, is bound to the pane and takes the conversation
 // (engineSwitched); a pane back at its shell (the Codex exited) ends the look.
 func (n *Node) watchLateCodex(c *engineCarry, prompt string) {
 	p := c.plan
 	pane := p.a.PaneID
 	began := c.legs[len(c.legs)-1].Until // before the start: its thread began after it
-	n.mu.Lock()
-	n.panes.ReleaseIf(n.paneGrantsLocked(), pane, c.id)
-	opening := n.panes.MarkStarting(pane)
-	n.mu.Unlock()
+	opening := n.panes.ReleaseForStart(n.paneGrants(), pane, c.id)
 	// The switch is dropped (applyEngineSwitch), yet a thread may still come: listed as waiting, a row of its own if need be.
 	looked := n.switches().looking(proto.Session{SessionID: c.id, Cwd: p.cwd, Launcher: p.own, Agent: p.from, Status: proto.StatusOffline,
 		StartedByPersona: c.had, UpdatedAt: time.Now().UTC(), WorkspaceID: p.a.WorkspaceID, SessionPending: &proto.SessionPending{PendingSwitch: new(c.ps)}}, c.legs[len(c.legs)-1].SessionID)
@@ -577,7 +574,7 @@ func (n *Node) watchLateCodex(c *engineCarry, prompt string) {
 	n.firstWait.Add(1)
 	go func() {
 		defer n.firstWait.Done()
-		defer func() { n.mu.Lock(); n.panes.EndStarting(opening); n.mu.Unlock(); looked(); n.notifySessions() }()
+		defer func() { n.panes.EndStarting(opening); looked(); n.notifySessions() }()
 		ctx, cancel := context.WithTimeout(context.Background(), lateCodexWait)
 		defer cancel()
 		for ctx.Err() == nil && !n.paneAtShell(ctx, pane) {
@@ -741,7 +738,7 @@ func (n *Node) engineSwitchedTo(ctx context.Context, c *engineCarry, newID strin
 		n.noteSwitchedModel(newID, c.ps)
 	}
 	n.mu.Lock()
-	mark := n.personaTabLocked(p.a)
+	mark := n.personaTabLocked(n.panes.View(), p.a)
 	n.mu.Unlock()
 	if mark == c.id {
 		if launch, ok := p.h.(host.Launcher); ok {
@@ -973,7 +970,7 @@ func (a *planHostAdapter) LauncherModelCheck(ctx context.Context, name, model st
 }
 func (a *planHostAdapter) CodexCwd(id string) string { return a.n.codexCwd(id) }
 func (a *planHostAdapter) CodexResumable(ctx context.Context, id string) bool {
-	return a.n.codexResumable(ctx, id)
+	return a.n.codexResumableIn(ctx, id, nil)
 }
 func (a *planHostAdapter) CodexResumeLauncher(ctx context.Context, launcher string) string {
 	return a.n.codexResumeLauncher(ctx, launcher)
@@ -986,9 +983,7 @@ func (a *planHostAdapter) AgyPresence(dir, conversation string) (gone, held bool
 		return true, false
 	}
 	root.Close()
-	a.n.mu.Lock()
-	claimed := a.n.agyConversationClaimedElsewhereLocked("", conversation)
-	a.n.mu.Unlock()
+	claimed := a.n.panes.View().AgyClaimedElsewhere("", conversation)
 	return false, claimed || agyPresenceHeld(dir, conversation)
 }
 func (a *planHostAdapter) AgyPaneStartModel(ctx context.Context, launcher, model, effort string) (string, error) {
@@ -1018,7 +1013,7 @@ func (a *planHostAdapter) BusyView(ctx context.Context, id string, now time.Time
 		v.CodexTurn = t.turn
 		v.CodexTurnOK = true
 	}
-	v.CodexTurnOver = a.n.codexTurnOver(id, now)
+	v.CodexTurnOver = a.n.codexTurnOverIn(id, now, nil)
 	return v
 }
 func (a *planHostAdapter) SwitchBusy(ctx context.Context, id string) string {

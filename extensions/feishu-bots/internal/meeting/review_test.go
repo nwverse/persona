@@ -3,6 +3,7 @@ package meeting
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"github.com/nwverse/persona-extensions/extensions/feishu-bots/internal/feishu"
 	"github.com/nwverse/persona-extensions/extensions/feishu-bots/internal/store"
@@ -21,19 +22,20 @@ import (
 const no = "123456789"
 
 type probe struct {
-	t             *testing.T
-	dir           string
-	at            time.Time
-	event         string
-	bot           store.BotConfig
-	c             *feishu.Client
-	m             *Manager
-	stop          context.CancelFunc
-	count, polls  atomic.Int32
-	leaves        atomic.Int32
-	refuse, ended atomic.Bool
-	secondUnknown atomic.Bool
-	gate, resume  chan struct{}
+	t                          *testing.T
+	dir                        string
+	at                         time.Time
+	event                      string
+	bot                        store.BotConfig
+	c                          *feishu.Client
+	m                          *Manager
+	stop                       context.CancelFunc
+	count, polls               atomic.Int32
+	leaves                     atomic.Int32
+	refuse, ended              atomic.Bool
+	unknown, secondUnknown     atomic.Bool
+	gate, resume               chan struct{}
+	leaveStarted, leaveRelease chan struct{}
 }
 
 func setupProbe(t *testing.T) *probe {
@@ -64,6 +66,10 @@ func setupCalendarProbe(t *testing.T, twoMeetings bool) *probe {
 				close(p.gate)
 				<-p.resume
 			}
+			if p.unknown.Load() {
+				http.Error(w, "unavailable", http.StatusServiceUnavailable)
+				return
+			}
 			if p.refuse.Load() {
 				fmt.Fprint(w, `{"code":121014,"msg":"not started"}`)
 				return
@@ -87,6 +93,8 @@ func setupCalendarProbe(t *testing.T, twoMeetings bool) *probe {
 				}
 			}
 			fmt.Fprint(w, `{"code":0,"data":{"meeting_id":"9876543210"}}`)
+		case strings.HasPrefix(path, "/open-apis/vc/v1/meetings/"):
+			fmt.Fprint(w, `{"code":0,"data":{"participants":[{"is_bot":false}]}}`)
 		case strings.HasSuffix(path, "/events"):
 			p.polls.Add(1)
 			if p.ended.Load() {
@@ -95,7 +103,10 @@ func setupCalendarProbe(t *testing.T, twoMeetings bool) *probe {
 			}
 			fmt.Fprint(w, `{"code":0,"data":{}}`)
 		case strings.HasSuffix(path, "/leave"):
-			p.leaves.Add(1)
+			if p.leaves.Add(1) == 1 && p.leaveStarted != nil {
+				close(p.leaveStarted)
+				<-p.leaveRelease
+			}
 			fmt.Fprint(w, `{"code":0,"data":{}}`)
 		default:
 			t.Errorf("unexpected path %s", path)
@@ -159,9 +170,11 @@ func (p *probe) check(got, want int) {
 	}
 }
 func (p *probe) push() {
+	p.ended.Store(true)
 	p.m.OnMeetingEnded("9876543210")
 	p.idle()
 	p.reason("event:vc.bot.meeting_ended_v1")
+	p.ended.Store(false)
 }
 func (p *probe) reason(s string) {
 	r := p.m.store.ListMeetings("a")
@@ -287,35 +300,36 @@ func TestReviewRetry(t *testing.T) {
 func TestReviewCap(t *testing.T) {
 	p := setupProbe(t)
 	p.check(p.scan(), 1)
-	for i := 0; i < 2; i++ {
-		p.ended.Store(true)
-		p.boot()
-		p.check(p.recover(), 1)
-		p.idle()
-		p.reason("poll:meeting_status_ended")
-		p.ended.Store(false)
-		p.boot()
-		p.check(p.scan(), 1-i)
-	}
-	p.check(int(p.count.Load()), 2)
-	p.check(int(p.polls.Load()), 6)
+	p.ended.Store(true)
+	p.boot()
+	p.check(p.recover(), 1)
+	p.idle()
+	p.reason("poll:meeting_status_ended")
+	p.boot()
+	p.check(p.scan(), 0)
+	p.check(int(p.count.Load()), 1)
+	p.check(int(p.polls.Load()), 3)
+	p.ended.Store(false)
 	if _, err := p.m.JoinByNumber(context.Background(), p.bot, p.c, no, "", "manual"); err != nil {
 		t.Fatal(err)
 	}
 }
+
+func (p *probe) exhaustUnknownAttempts() {
+	p.unknown.Store(true)
+	for i := 0; i < 2; i++ {
+		p.check(p.scan(), 0)
+		p.boot()
+	}
+	p.unknown.Store(false)
+	p.check(p.scan(), 0)
+	p.check(int(p.count.Load()), 2)
+}
+
 func TestReviewEmptyID(t *testing.T) {
 	p := setupProbe(t)
 	p.event = ""
-	for i := 0; i < 2; i++ {
-		p.check(p.scan(), 1)
-		p.ended.Store(true)
-		p.boot()
-		p.check(p.recover(), 1)
-		p.idle()
-		p.reason("poll:meeting_status_ended")
-		p.boot()
-	}
-	p.check(p.scan(), 0)
+	p.exhaustUnknownAttempts()
 }
 func TestReviewLegacy(t *testing.T) {
 	p := setupProbe(t)
@@ -439,11 +453,11 @@ func TestReviewPollOnly(t *testing.T) {
 	p.check(p.recover(), 1)
 	p.idle()
 	p.reason("poll:meeting_status_ended")
-	p.refuse.Store(true)
+	p.ended.Store(false)
 	p.boot()
 	p.check(p.scan(), 0)
 	p.check(p.scan(), 0)
-	p.check(int(p.count.Load()), 3)
+	p.check(int(p.count.Load()), 1)
 }
 
 // TestReviewLeaveLoss verifies leave intent is persisted before the leave API
@@ -498,54 +512,92 @@ func TestReviewLeaveLoss(t *testing.T) {
 	p.check(p.scan(), 0)
 	p.check(int(p.count.Load()), 1)
 }
-func TestReviewLeaveCut(t *testing.T) {
+
+// Snapshot the durable state while the sole finalizer is blocked in the leave RPC.
+func testCalendarCrashDuringLeave(t *testing.T, manual bool) {
 	p := setupProbe(t)
-	cut := make(chan struct{})
-	resume := make(chan struct{})
-	var armed atomic.Bool
-	p.m.now = func() time.Time {
-		if armed.CompareAndSwap(true, false) {
-			close(cut)
-			<-resume
-		}
-		return p.at
-	}
+	p.leaveStarted, p.leaveRelease = make(chan struct{}), make(chan struct{})
 	p.check(p.scan(), 1)
-	armed.Store(true)
-	err := p.m.Leave(context.Background(), "a", "")
-	if err != nil {
-		close(resume)
-		t.Fatal(err)
+	done := make(chan error, 1)
+	if manual {
+		go func() { done <- p.m.Leave(context.Background(), p.bot.ID, no) }()
+	} else {
+		p.ended.Store(true)
+		p.m.OnMeetingEnded("9876543210")
 	}
 	select {
-	case <-cut:
-	case <-time.After(2 * time.Second):
-		close(resume)
-		t.Fatal("cut not reached")
+	case <-p.leaveStarted:
+	case <-time.After(5 * time.Second):
+		close(p.leaveRelease)
+		t.Fatal("leave RPC was not reached")
 	}
 	raw, err := os.ReadFile(filepath.Join(p.dir, "state.json"))
-	close(resume)
+	close(p.leaveRelease)
 	if err != nil {
 		t.Fatal(err)
 	}
+	if manual {
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+	}
 	p.idle()
-	p.reason("manual_leave")
+	p.check(int(p.leaves.Load()), 1)
 	p.dir = t.TempDir()
 	if err := os.WriteFile(filepath.Join(p.dir, "state.json"), raw, 0600); err != nil {
 		t.Fatal(err)
 	}
+	p.ended.Store(false)
 	p.boot()
-	r := p.m.store.ListMeetings("a")[0]
-	if r.Status != "active" || r.EndReason != "" {
-		t.Fatal(r)
-	}
-	p.ended.Store(true)
-	p.check(p.recover(), 1)
-	p.idle()
-	p.reason("poll:meeting_status_ended")
+	p.check(p.recover(), 0)
+	p.check(p.scan(), 0)
+	p.check(int(p.count.Load()), 1)
 	p.boot()
 	p.check(p.scan(), 0)
 }
+
+func TestReviewLeaveCut(t *testing.T)          { testCalendarCrashDuringLeave(t, true) }
+func TestCalendarConfirmedEndCut(t *testing.T) { testCalendarCrashDuringLeave(t, false) }
+
+func (p *probe) assertActiveDecision() {
+	p.t.Helper()
+	rec, ok := p.m.store.GetAutoJoinRecord(autoJoinKey(p.bot.ID, p.event, no, p.at))
+	if !ok || rec.Left || rec.DefinitiveEnd || rec.LastStatus != "active" {
+		p.t.Fatalf("unexpected terminal decision: %+v", rec)
+	}
+}
+
+func TestCalendarDisprovedPushAndStaleLeave(t *testing.T) {
+	p := setupProbe(t)
+	p.check(p.scan(), 1)
+	token, ok := p.m.LeaseToken(p.bot.ID, no)
+	if !ok || !p.m.OnMeetingEndedLease(token) {
+		t.Fatal("expected a valid end signal")
+	}
+	waitUntil(t, 3*time.Second, func() bool {
+		p.m.mu.Lock()
+		sess := p.m.activeByMeeting[no]
+		p.m.mu.Unlock()
+		if sess == nil || p.polls.Load() == 0 {
+			return false
+		}
+		pending, _, _, _ := sess.endingState()
+		return !pending
+	})
+	p.boot()
+	p.assertActiveDecision()
+	p.check(p.recover(), 1)
+	if err := p.m.LeaveLease(context.Background(), token); !errors.Is(err, errStaleMeetingLease) {
+		t.Fatalf("expected stale lease, got %v", err)
+	}
+	p.check(int(p.leaves.Load()), 0)
+	p.boot()
+	p.assertActiveDecision()
+	p.check(p.recover(), 1)
+	p.check(p.scan(), 0)
+	p.check(int(p.count.Load()), 1)
+}
+
 func TestReviewSameBotNewMeeting(t *testing.T) {
 	p := setupProbe(t)
 	p.save(store.MeetingRecord{ID: store.NewID("mt"), BotID: "a", MeetingID: "9999999999", MeetingNo: "222333444", JoinedAt: p.at.Add(-time.Hour), Status: "active", CalendarEventID: "old"})
@@ -595,16 +647,7 @@ func TestReviewFar(t *testing.T) {
 }
 func TestReviewBudgetEvicted(t *testing.T) {
 	p := setupProbe(t)
-	for i := 0; i < 2; i++ {
-		p.check(p.scan(), 1)
-		p.ended.Store(true)
-		p.boot()
-		p.check(p.recover(), 1)
-		p.idle()
-		p.reason("poll:meeting_status_ended")
-		p.boot()
-	}
-	p.check(p.scan(), 0)
+	p.exhaustUnknownAttempts()
 	for i := 0; i < 99; i++ {
 		p.save(store.MeetingRecord{ID: store.NewID("mt"), BotID: "b", Status: "failed", JoinedAt: p.at})
 	}
@@ -625,13 +668,9 @@ func TestReviewActiveEvict(t *testing.T) {
 }
 func TestReviewLostRejoin(t *testing.T) {
 	p := setupProbe(t)
-	p.check(p.scan(), 1)
-	p.ended.Store(true)
-	p.boot()
-	p.check(p.recover(), 1)
-	p.idle()
-	p.reason("poll:meeting_status_ended")
-	p.ended.Store(false)
+	p.unknown.Store(true)
+	p.check(p.scan(), 0)
+	p.unknown.Store(false)
 	p.boot()
 	func() {
 		defer func() {
@@ -809,4 +848,38 @@ func TestCalendarConcurrentUnknownBudgetIsolation(t *testing.T) {
 	if a.Attempts != 1 || a.LastStatus != "active" || b.Attempts != 2 || b.LastStatus != "unknown" {
 		t.Fatalf("unexpected per-meeting attempts: A=%+v B=%+v", a, b)
 	}
+}
+
+// A record restored from before calendar IDs were persisted still needs a
+// durable leave decision, even though it cannot identify an exact occurrence.
+func TestLegacyRecoveredLeaveWriteFailure(t *testing.T) {
+	p := setupProbe(t)
+	p.save(store.MeetingRecord{ID: "legacy", BotID: p.bot.ID, MeetingNo: no, MeetingID: "9876543210", JoinedAt: p.at, Status: "active"})
+	p.boot()
+	p.check(p.recover(), 1)
+	waitUntil(t, 3*time.Second, func() bool { return p.polls.Load() > 0 })
+	state := filepath.Join(p.dir, "state.json")
+	saved := filepath.Join(p.dir, "saved-state")
+	if err := os.Rename(state, saved); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(state, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.m.Leave(context.Background(), p.bot.ID, no); err == nil {
+		t.Fatal("leave succeeded without saving an intent")
+	}
+	p.check(int(p.leaves.Load()), 0)
+	if err := os.Remove(state); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(saved, state); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.m.Leave(context.Background(), p.bot.ID, no); err != nil {
+		t.Fatal(err)
+	}
+	p.check(int(p.leaves.Load()), 1)
+	p.boot()
+	p.check(p.scan(), 0)
 }

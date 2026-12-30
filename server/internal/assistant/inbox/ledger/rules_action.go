@@ -28,9 +28,9 @@ const (
 // DoneByMuted marks a filing a mute caused.
 const DoneByMuted = "muted"
 
-// MutedByLocked returns the mute that covers it, nil when none does. Extension-created mutes never cover an item the
+// mutedByLocked returns the mute that covers it, nil when none does. Extension-created mutes never cover an item the
 // extension rule snapshot hides. The caller holds mu.
-func (b *Book) MutedByLocked(it *record.InboxItem) *InboxMute {
+func (b *Book) mutedByLocked(it *record.InboxItem) *InboxMute {
 	return inboxcontext.MatchMute(b.mutes, record.MutesOf(it), it.Source, it.MuteSkipsSender(),
 		func(o record.MuteOption) (string, string) { return o.Tag, o.Value },
 		func(m *InboxMute) (string, string, string, string) {
@@ -63,8 +63,8 @@ func (b *Book) PolicyTwinLocked(it *record.InboxItem) string {
 	return ""
 }
 
-// PolicyAutoAgentLocked is the auto-start treatment its policy gives it. The caller holds mu.
-func (b *Book) PolicyAutoAgentLocked(it *record.InboxItem) string {
+// policyAutoAgentLocked is the auto-start treatment its policy gives it. The caller holds mu.
+func (b *Book) policyAutoAgentLocked(it *record.InboxItem) string {
 	if p := b.PolicyOfLocked(it); p != nil && b.PolicyTwinLocked(it) != TwinNever {
 		return p.AutoAgent
 	}
@@ -152,7 +152,7 @@ func (b *Book) ApplyMutesLocked(now time.Time, only map[string]bool) []*Write {
 		if !it.Open() {
 			continue
 		}
-		if m := b.MutedByLocked(it); m != nil {
+		if m := b.mutedByLocked(it); m != nil {
 			w := BeginWrite(it)
 			b.FileMutedLocked(it, now, m.Name)
 			b.Settle(w)
@@ -181,7 +181,9 @@ func (b *Book) MuteOptionFor(itemID, tag string) (string, record.MuteOption, boo
 
 // SyncRuleVisibility resolves the extension-rule visibility snapshot from the flows and stores it. It runs after a
 // rule change and at load.
-func (b *Book) SyncRuleVisibility(ctx context.Context) {
+func (b *Book) SyncRuleVisibility(ctx context.Context) { b.syncRuleVisibility(ctx) }
+
+func (b *Book) syncRuleVisibility(ctx context.Context) bool {
 	b.mu.Lock()
 	hasExt := false
 	for _, m := range b.mutes {
@@ -201,11 +203,12 @@ func (b *Book) SyncRuleVisibility(ctx context.Context) {
 	b.mu.Unlock()
 	snap, ok := b.flows.RuleVisibility(ctx, hasExt)
 	if !ok {
-		return
+		return false
 	}
 	b.mu.Lock()
 	b.extRuleVis = snap
 	b.mu.Unlock()
+	return true
 }
 
 // AddMute adds a mute (the same target twice is one) and files what it covers. It persists the rule before judging the
@@ -348,4 +351,57 @@ func deleteRules[R any](rules []R, drop func(R) bool) []R {
 		}
 	}
 	return out
+}
+
+// RecordActivity saves an already managed activity without ever publishing
+// it as pending. A matching open thread may have arrived independently.
+// The original mute decision survives a retry after the row was saved.
+// A row of another trust state is left alone: this content did not come from its source.
+func (b *Book) RecordActivity(ctx context.Context, it *record.InboxItem, managed bool) (bool, error) {
+	if err := b.Ready(ctx); err != nil {
+		return false, err
+	}
+	defer b.OneRound()()
+	visible := b.syncRuleVisibility(ctx)
+	b.mu.Lock()
+	if prior := b.items[it.ID]; prior != nil {
+		muted := prior.NowKey() == "done_muted"
+		b.mu.Unlock()
+		return muted, nil
+	}
+	w := NewWrite(it)
+	if it.Connector != nil {
+		for _, prior := range b.items {
+			if prior.Source == it.Source && prior.FromTrustedSource() == it.FromTrustedSource() && prior.Kind == it.Kind && prior.Connector != nil && prior.ActivityThread() == it.ActivityThread() {
+				if prior.Last == it.Last {
+					muted := prior.NowKey() == "done_muted"
+					b.mu.Unlock()
+					return muted, nil
+				}
+				if !prior.Open() {
+					continue
+				}
+				w = BeginWrite(prior)
+				prior.LastAlias, prior.Last, prior.UpdatedAt = prior.Last, it.Last, it.UpdatedAt
+				prior.Connector, prior.Context, prior.Preview = it.Connector, it.Context, it.Preview
+				it = prior
+				break
+			}
+		}
+	}
+	m := b.mutedByLocked(it)
+	muted := m != nil && (m.CreatedByExtension == "" || visible)
+	b.NoteTierLocked(it)
+	if muted {
+		b.FileMutedLocked(it, it.UpdatedAt, m.Name)
+	} else if managed {
+		b.File(it, it.UpdatedAt, record.DoneByManager)
+	}
+	b.Publish(it.ID, it)
+	b.Settle(w)
+	b.mu.Unlock()
+	if len(b.SaveWrites(ctx, []*Write{w}, "record activity")) != 0 {
+		return false, ErrNotPersisted
+	}
+	return muted, nil
 }

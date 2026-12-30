@@ -77,7 +77,7 @@ example, a note named `meeting.log` stays in the archive. Socket and FIFO entrie
 | `managers/*/bin/` | [Manager resident Node service](../../server/internal/manager/node_service.go) | No | No | Programs under a local Manager's directory: node/ holds its resident Node's own copy, and the Manager's own is beside it where it is updated on its own. |
 | `managers/*/node-attach.*` | [Resident Node](../../server/internal/node/attach.go) | No | No | Attach socket, locks, and log files of a local Manager's resident Node. |
 | `managers/*/*.sock` | [Node and local runtimes](../../server/internal/nodeclient/nodeclient.go) | No | No | Local sockets of a local Manager's resident Node. |
-| `managers/*/run/` | [Resident Node](../../server/internal/node/attach.go) | No | No | Live process coordination of a local Manager's resident Node. |
+| `managers/*/run/` | [Resident Node](../../server/internal/node/attach.go) | No | No | Live process coordination of a local Manager's resident Node. Includes the sealed handover fallback `handover/unsaved-*` and the reader installation marker `handover/installing`. Restoring either from backup could replay a stale generation. |
 | `managers/*/node-spool.jsonl*` | [Node delivery](../../server/internal/node/hooks/spool.go) | No | No | Delivery queue of a local Manager's resident Node, replayed by that Node. |
 | `managers/*/owner-lines.json*` | [Node line report](../../server/internal/node/ownerlines.go) | No | No | Queue of Agent session lines a local Manager's Node has for it, and its transcript read positions; replayed by that Node. |
 | `managers/*/report-outbox/` | [Worker report transport](../../server/internal/nodeclient/report_queue.go) | No | No | Worker reports a local Manager's Node has not delivered yet; never restored over newer reports. |
@@ -170,7 +170,7 @@ older deployment paths such as `releases/`, `deps/`, and `hub.json.bak-*` on exi
 | `node-spool.jsonl*` | [Node delivery](../../server/internal/node/hooks/spool.go) | No | No | Resident Node delivery queue is replayed by that Node. |
 | `owner-lines.json*` | [Node line report](../../server/internal/node/ownerlines.go) | No | No | Node queue of Agent session lines for its Manager and its transcript read positions; replayed by that Node. |
 | `hub-capabilities.json` | [Older node MCP configuration](../../server/internal/node/generated.go) | No | No | Older nodes cached the naming capability here. Current nodes leave the file untouched and always generate the Persona registration. |
-| `node-plugins/` | [Node extension host](../../server/internal/node/plugins.go) | No | No | Node-side extension programs and local data belong to the computer. |
+| `node-plugins/` | [Node extension host](../../server/internal/node/localext/program/host.go) | No | No | Node-side extension programs and local data belong to the computer. |
 | `health/` | [Manager and Node](../../server/internal/identity/paths.go) | No | No | Private health workspace on the Node is outside Hub upgrade recovery. |
 | `health-m-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]/` | [Manager and Node](../../server/internal/identity/paths.go) | No | No | Another Manager's private health workspace on the Node. |
 | `usage/` | [Node usage](../../server/internal/node/usagewindows.go) and local collectors | No | No | The Node keeps its usage cache in `usage/windows.json`. Collectors can publish [local usage snapshots](../server/usage-windows.md#local-usage-snapshots) in `usage/sources/`. These files belong to the computer and stay in place during Hub upgrades and rollbacks. |

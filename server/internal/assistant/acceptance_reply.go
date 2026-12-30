@@ -13,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/acceptfeedback"
 	"github.com/nwverse/persona/server/internal/assistant/acceptlanding"
 	"github.com/nwverse/persona/server/internal/assistant/agentdelivery"
+	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
@@ -143,7 +144,7 @@ func (s *Service) acceptReply(ctx context.Context, messageID, text string, media
 		}
 		// Free-text pass words ("ok"/"好的"/thumbs-up) do not inspect a button's
 		// outbound preview; fail closed and never mint a composite one-shot grant.
-		if result, err := s.acceptTry(ownerPassContext(s, withoutCompositeOneShot(ctx), id, ids[card], ""), id, ids[card]); errors.Is(err, acceptance.ErrStore) {
+		if result, err := s.acceptTry(ownerPassContext(s, approvaldurable.WithoutCompositeOneShot(ctx), id, ids[card], ""), id, ids[card]); errors.Is(err, acceptance.ErrStore) {
 			s.chat().Note(ctx, larkhost.Target{}, messageID, i18n.T(l, "http-status.unavailable"))
 		} else if errors.Is(err, errAcceptDeliveryHost) || errors.Is(err, errAcceptDeliveryQuery) {
 			s.chat().Note(ctx, larkhost.Target{}, messageID, i18n.Localize(err, l))
@@ -164,7 +165,7 @@ func (s *Service) acceptReply(ctx context.Context, messageID, text string, media
 	if ask.IsDecision() && ask.Check != "" {
 		if option := exactDecisionOption(text, ask.Options); option != "" {
 			// Chat-text option replies do not inspect a card's outbound preview; fail closed.
-			result, err := s.chooseOption(withoutCompositeOneShot(ctx), id, ask.AskedAt.UTC().Format(timeKeyLayout), option)
+			result, err := s.chooseOption(approvaldurable.WithoutCompositeOneShot(ctx), id, ask.AskedAt.UTC().Format(timeKeyLayout), option)
 			switch {
 			case errors.Is(err, acceptance.ErrStore):
 				s.chat().Note(ctx, larkhost.Target{}, messageID, i18n.T(l, "http-status.unavailable"))
@@ -281,7 +282,7 @@ func (s *Service) acceptReply(ctx context.Context, messageID, text string, media
 	if ask.IsDecision() && !rerouted {
 		// Preserve the chat message as the source and the wrapped relay as the
 		// only payload. Reuse the card's durable handoff before acknowledging it.
-		result, _, err := s.takeRecordedDecisionAnswer(withOwnerDecisionAnswer(withoutCompositeOneShot(ctx)), id, t, &ask, row, msg, row.Choice)
+		result, _, err := s.takeRecordedDecisionAnswer(withOwnerDecisionAnswer(approvaldurable.WithoutCompositeOneShot(ctx)), id, t, &ask, row, msg, row.Choice)
 		switch {
 		case errors.Is(err, acceptance.ErrStore):
 			note = i18n.T(l, "http-status.unavailable")
@@ -322,17 +323,17 @@ func (s *Service) acceptReply(ctx context.Context, messageID, text string, media
 }
 
 // resumeUserCheckFeedbackRound recovers one persisted owner feedback round: reopen the task, apply the pipeline rework under the round's operation key (or recognize it already applied), then append its feed item once.
-func (s *Service) resumeUserCheckFeedbackRound(ctx context.Context, t Todo, conversation string, round acceptfeedback.Round) (FeedItem, error) {
+func (s *Service) resumeUserCheckFeedbackRound(ctx context.Context, t Todo, conversation string, round acceptfeedback.Round) (assistantwire.FeedItem, error) {
 	key := acceptfeedback.Key(t.ID, round.AskedAt)
 	rerouted, err := s.preflightUserCheckFeedbackPipelineRequest(ctx, t, round.Text, key, round.At)
 	if err != nil {
-		return FeedItem{}, err
+		return assistantwire.FeedItem{}, err
 	}
 	if !rerouted {
-		return FeedItem{}, errors.New("the collaboration pipeline changed while reopening the user_check task; the feedback was not sent")
+		return assistantwire.FeedItem{}, errors.New("the collaboration pipeline changed while reopening the user_check task; the feedback was not sent")
 	}
 	if err := s.reopenTodo(ctx, t.ID); err != nil {
-		return FeedItem{}, err
+		return assistantwire.FeedItem{}, err
 	}
 	cur := t
 	if latest, ok := s.todoNow(t.ID); ok {
@@ -340,27 +341,27 @@ func (s *Service) resumeUserCheckFeedbackRound(ctx context.Context, t Todo, conv
 	}
 	res, err := s.syncRolePipelineTaskReviewRequest(ctx, cur, reviewRework, round.Text, nil, key, round.At)
 	if err != nil {
-		return FeedItem{}, err
+		return assistantwire.FeedItem{}, err
 	}
 	if !res.Rerouted {
-		return FeedItem{}, errors.New("the collaboration pipeline changed while reopening the user_check task; the feedback was not sent")
+		return assistantwire.FeedItem{}, errors.New("the collaboration pipeline changed while reopening the user_check task; the feedback was not sent")
 	}
 	return s.appendUserCheckFeedbackFeedOnce(ctx, conversation, t.ID, round, key)
 }
 
-func (s *Service) appendUserCheckFeedbackFeedOnce(ctx context.Context, conversation, todoID string, round acceptfeedback.Round, key string) (FeedItem, error) {
+func (s *Service) appendUserCheckFeedbackFeedOnce(ctx context.Context, conversation, todoID string, round acceptfeedback.Round, key string) (assistantwire.FeedItem, error) {
 	if conversation == "" {
-		return FeedItem{}, nil
+		return assistantwire.FeedItem{}, nil
 	}
 	body := acceptfeedback.Body(round)
 	raw, err := json.Marshal(body)
 	if err != nil {
-		return FeedItem{}, err
+		return assistantwire.FeedItem{}, err
 	}
 	id := acceptfeedback.FeedID(key)
 	it, fresh, err := s.appendFeedItem(ctx, id, true, conversation, feedRouted, todoID, body, round.At)
 	if err != nil {
-		return FeedItem{}, err
+		return assistantwire.FeedItem{}, err
 	}
 	if fresh {
 		return it, nil
@@ -368,7 +369,7 @@ func (s *Service) appendUserCheckFeedbackFeedOnce(ctx context.Context, conversat
 	if have, _ := s.feedItem(ctx, id); have != nil {
 		return *have, nil
 	}
-	return FeedItem{ID: id, Conversation: conversation, At: round.At.UTC(), Kind: feedRouted, Ref: todoID, Body: raw}, nil
+	return assistantwire.FeedItem{ID: id, Conversation: conversation, At: round.At.UTC(), Kind: feedRouted, Ref: todoID, Body: raw}, nil
 }
 
 // answeredInWords ends the round asked at once the owner's words reached the task.
@@ -590,7 +591,7 @@ func (s *Service) takeDecision(ctx context.Context, id string, t Todo, a accepta
 	if err != nil || !ok {
 		return acceptResult{}, err
 	}
-	result, err := s.takeRecommendation(ctx, id, a)
+	result, decisionID, err := s.takeRecommendation(ctx, id, a)
 	if err != nil {
 		// Not taken after all: the ask stays open for the owner to retry, without a default if it may be with the Agent.
 		if byDefault || writeDelivered(err) != "none" && s.accept.AnsweredElsewhere(ctx, id, asked) {
@@ -598,7 +599,20 @@ func (s *Service) takeDecision(ctx context.Context, id string, t Todo, a accepta
 		}
 		return acceptResult{}, err
 	}
-	if taken, ok := s.accept.Taken(ctx, id, asked, byDefault); ok {
+	// Ordinary decisions already have a saved answer receipt. A recurring
+	// check needs its answer saved here before it can authorize a follow-up.
+	idx := slices.IndexFunc(a.Options, func(o DecisionOption) bool { return o.Label == a.Recommend })
+	var taken acceptance.Ask
+	if a.Check != "" && !a.ByDefault && optionFollowUpMessage(&a, idx) != nil {
+		taken, err = s.accept.EndAnswered(ctx, id, asked, "", "", "", nil)
+		if err != nil {
+			return acceptResult{}, err
+		}
+	} else {
+		taken, ok = s.accept.Taken(ctx, id, asked, byDefault)
+	}
+	if ok {
+		s.issueCompositeOneShot(ctx, t, &a, idx, decisionID)
 		a = taken
 	}
 	s.askChanged(ctx)

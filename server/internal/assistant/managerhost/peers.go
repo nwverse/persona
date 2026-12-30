@@ -90,10 +90,11 @@ func (peers *Peers) NewExtensions(opts extmgr.Options, bus LocalBus, assistant A
 	if bridge, ok := assistant.(interface{ RecordingBridge() any }); ok {
 		opts.RecordingBridge = bridge.RecordingBridge
 	}
+	var recordingWriter *meetingbook.RecordingRuntime
 	if runtime, ok := assistant.(interface {
 		RecordingRuntime() *meetingbook.RecordingRuntime
 	}); ok {
-		opts.RecordingRuntime = runtime.RecordingRuntime()
+		recordingWriter = runtime.RecordingRuntime()
 	}
 	if opts.ClaimedModule == nil {
 		if store, ok := opts.Store.(healthhost.OwnershipStore); ok {
@@ -107,7 +108,7 @@ func (peers *Peers) NewExtensions(opts extmgr.Options, bus LocalBus, assistant A
 			managerID = assistantwire.AssistantID
 		}
 		healthSource := &healthMigrationManagerForwarder{current: &healthManager}
-		opts.ClaimMigration = newHealthClaimMigrationService(managerID, opts.Store, healthSource)
+		opts.ClaimMigration = newHealthClaimMigrationService(managerID, opts.Store, healthSource, opts.Logf)
 	}
 	// The Health builtin-space policy is composed here; extmgr itself stays domain-neutral. The Manager is created
 	// after the closures, so the policy binds to the live Manager through this forwarder.
@@ -137,7 +138,7 @@ func (peers *Peers) NewExtensions(opts extmgr.Options, bus LocalBus, assistant A
 	// is the single composition registration the extension manager reaches
 	// through the generic Runtime seam.
 	var currentManager *extmgr.Manager
-	opts.Runtime = NewRecordingRuntime(opts, func() *extmgr.Manager { return currentManager })
+	AttachRecording(&opts, recordingWriter, func() *extmgr.Manager { return currentManager })
 	healthManager = extmgr.New(opts)
 	currentManager = healthManager
 	host := healthManager

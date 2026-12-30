@@ -54,9 +54,7 @@ func (n *Node) piSession(a host.Agent) string {
 	if id := n.runtimes.sessionInPane(a.PaneID, n.ownPane); id != "" {
 		return id
 	}
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	return n.panes.Session(a.PaneID)
+	return n.panes.View().Session(a.PaneID)
 }
 
 func (n *Node) mergePiRow(s *proto.Session) {
@@ -154,3 +152,12 @@ func (n *Node) resumeInTerminal(ctx context.Context, cwd string, argv []string, 
 	res, err, _ := n.runtimeHandle(ctx, owner, "session.send", params)
 	return res, err
 }
+
+// piCLI is pi, and omp with it.
+type piCLI struct{ plainCLI }
+
+func (piCLI) live(r *listedPane) liveRow { return piPaneRow{r} }
+
+type piPaneRow struct{ *listedPane }
+
+func (r piPaneRow) merge() { r.n.mergePiRow(&r.s) } // its conversation is the extension's

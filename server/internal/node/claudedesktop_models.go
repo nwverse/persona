@@ -7,7 +7,9 @@ import (
 	"os/exec"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude/claudemodels"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude/desktop"
+	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -74,7 +76,7 @@ type desktopModelsDeps struct {
 
 func (d *desktopModelsDeps) Logf(format string, args ...any) { d.n.logf(format, args...) }
 
-func (d *desktopModelsDeps) Redact(s string) string { return redactSecrets(s) }
+func (d *desktopModelsDeps) Redact(s string) string { return nodekit.RedactSecrets(s) }
 
 func (d *desktopModelsDeps) GatewayClient(env map[string]string) *http.Client {
 	return gatewayClient(env)
@@ -91,5 +93,5 @@ func (d *desktopModelsDeps) PrepareChild(cmd *exec.Cmd) { prepareDesktopChild(cm
 func (d *desktopModelsDeps) KillGroup(cmd *exec.Cmd) { killGroupOnCancel(cmd) }
 
 func (d *desktopModelsDeps) ModelList(stdin io.Writer, stdout io.Reader) ([]proto.AgentModel, error) {
-	return claudeModelList(stdin, stdout)
+	return claudemodels.List(stdin, stdout)
 }

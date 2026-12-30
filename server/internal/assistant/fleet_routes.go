@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
+	"github.com/nwverse/persona/server/internal/assistant/settings/standing"
 	"net/http"
 	"slices"
 	"strings"
@@ -17,8 +18,10 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/agentdelivery"
 	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
 	"github.com/nwverse/persona/server/internal/assistant/cardanswer"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook"
 	"github.com/nwverse/persona/server/internal/assistant/fleetinventory"
 	"github.com/nwverse/persona/server/internal/assistant/fleetview"
+	"github.com/nwverse/persona/server/internal/assistant/outboundtext"
 	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
 	"github.com/nwverse/persona/server/internal/assistant/toolscope"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -66,7 +69,7 @@ func (s *Service) fleetHandler(next http.Handler) http.Handler {
 			by = db.EndedByExtension
 		}
 		answerer, occurrence := cardanswer.Of(r.Header), expected // kept once taken, on the occurrence answered (#22663)
-		if ix, open := s.openForAnswer(id); open && occurrence == nil {
+		if ix, open := s.fleet.cards.ForAnswer(id); open && occurrence == nil {
 			occurrence = &ix.CreatedAt
 		}
 		if cardanswer.NotOwner(r.Header) {
@@ -75,7 +78,7 @@ func (s *Service) fleetHandler(next http.Handler) http.Handler {
 			// alone decides (owner_only_cards.go); /choose comes here as a resolve too. Refused before anything is
 			// claimed: the card stays pending for the owner.
 			res.Always, res.AlwaysAllow = false, nil
-			if ix, open := s.openForAnswer(id); open {
+			if ix, open := s.fleet.cards.ForAnswer(id); open {
 				if card := extensionAnswerRefused(ix, res); card.ownerOnly() {
 					s.refuseOwnerOnly(w, r, ix, card, "resolve")
 					return
@@ -106,7 +109,7 @@ func (s *Service) fleetHandler(next http.Handler) http.Handler {
 				apierr.WriteCode(w, http.StatusConflict, proto.AnswerUnconfirmed, err)
 			case errors.Is(err, errInvalidCodexQuestionAnswer):
 				apierr.Write(w, http.StatusBadRequest, err)
-			case errors.Is(err, errOutboundSettingsChanged):
+			case errors.Is(err, standing.ErrSettingsChanged):
 				apierr.WriteCode(w, http.StatusConflict, "outbound_settings_changed", err)
 			case errors.Is(err, outboundvoice.ErrApprovedTextMismatch):
 				apierr.WriteCode(w, http.StatusConflict, "approved_text_mismatch", err)
@@ -114,16 +117,16 @@ func (s *Service) fleetHandler(next http.Handler) http.Handler {
 				apierr.WriteCode(w, http.StatusBadRequest, "voice_lint_ack_required", err)
 			case errors.Is(err, outboundvoice.ErrInvalidEditReason):
 				apierr.WriteCode(w, http.StatusBadRequest, "invalid_edit_reason", err)
-			case errors.Is(err, errOutboundOwnerAnswer):
+			case errors.Is(err, cardbook.ErrOwnerOutbound):
 				apierr.Write(w, http.StatusForbidden, err)
-			case errors.Is(err, errHandoffElsewhere):
+			case errors.Is(err, cardbook.ErrHandoffElsewhere):
 				apierr.WriteCode(w, http.StatusForbidden, proto.CodeSecretHandoffElsewhere, err)
-			case errors.Is(err, errSecretRunEnv):
+			case errors.Is(err, cardbook.ErrSecretRunEnv):
 				apierr.WriteCode(w, http.StatusForbidden, proto.CodeSecretRunEnvElsewhere, err)
-			case errors.Is(err, errNotPending):
+			case errors.Is(err, cardanswer.ErrNotPending):
 				s.writeEnded(r.Context(), w, id, res, err, r.Header.Get(RoleHeader) == roleExtension)
-			case errors.Is(err, errInvalidElicitation), errors.Is(err, cardanswer.ErrInvalidQuestionCancel), errors.Is(err, errInvalidEditedAnswer),
-				errors.Is(err, errInvalidSenderSelection), errors.Is(err, cardanswer.ErrMissingAllow), errors.Is(err, cardanswer.ErrMissingApprove), errors.Is(err, errMissingInteractionField):
+			case errors.Is(err, cardanswer.ErrInvalidElicitation), errors.Is(err, cardanswer.ErrInvalidQuestionCancel), errors.Is(err, cardanswer.ErrInvalidEditedAnswer),
+				errors.Is(err, cardanswer.ErrInvalidSenderSelection), errors.Is(err, cardanswer.ErrMissingAllow), errors.Is(err, cardanswer.ErrMissingApprove), errors.Is(err, cardanswer.ErrMissingField):
 				apierr.Write(w, http.StatusBadRequest, err)
 			default:
 				var refusal *commandInputRefusal
@@ -160,9 +163,9 @@ func (s *Service) fleetHandler(next http.Handler) http.Handler {
 			apierr.Write(w, http.StatusBadRequest, err)
 			return
 		}
-		if err := clarifyFlow.ClarifyAt(clarifyPortFor(s), r.Context(), r.PathValue("id"), in.Text, strings.TrimSpace(in.ClientMsgID), nil, expected); err != nil {
+		if err := clarifyFlow.ClarifyAt(resolvePortFor(s), r.Context(), r.PathValue("id"), in.Text, strings.TrimSpace(in.ClientMsgID), nil, expected); err != nil {
 			switch {
-			case errors.Is(err, errClarifyUnavailable):
+			case errors.Is(err, cardbook.ErrCannotAsk):
 				apierr.Write(w, http.StatusGone, err)
 			case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
 				apierr.Call(w, err)
@@ -249,11 +252,11 @@ func (s *Service) writeEnded(ctx context.Context, w http.ResponseWriter, id stri
 // The rows share their slices and pointers with the devices' list, as every decorated row does: read, never written
 // in place (proto.Session). false when the fleet is not this process's (the hub answers then).
 func (s *Service) localSessions(machine string) (list []proto.Session, muted map[string]bool, ok bool, err error) {
-	list, muted, _, ok, err = s.localSessionsComplete(machine)
+	list, muted, _, ok, err = s.localSessionsComplete(context.Background(), machine)
 	return list, muted, ok, err
 }
 
-func (s *Service) localSessionsComplete(machine string) (list []proto.Session, muted map[string]bool, complete, ok bool, err error) {
+func (s *Service) localSessionsComplete(ctx context.Context, machine string) (list []proto.Session, muted map[string]bool, complete, ok bool, err error) {
 	if !s.fleetOn() || machine == DeviceAll {
 		return nil, nil, false, false, nil
 	}
@@ -265,7 +268,9 @@ func (s *Service) localSessionsComplete(machine string) (list []proto.Session, m
 	raw, known, complete := s.decoratedUnarchivedSnapshot(m.ID, false)
 	if known {
 		var aerr error
-		if list, _, aerr = s.archiveInventory(context.Background(), m.ID, raw, mark); aerr != nil {
+		if list, _, aerr = s.archiveInventory(ctx, m.ID, raw, mark); aerr != nil && ctx.Err() != nil {
+			return nil, nil, false, true, ctx.Err()
+		} else if aerr != nil {
 			s.logf("load agent archives: %v", aerr)
 		}
 		list = s.filterHubDeletedInPlace(m.ID, list)
@@ -316,7 +321,7 @@ func (s *Service) localFleetDeviceCall(ctx context.Context, p DeviceCall) (json.
 		err := s.follow(ctx, m.ID, a.SessionID, p.Method == DeviceSessionFollow)
 		return json.RawMessage(`{}`), true, err
 	case p.Method == DeviceSessionsList:
-		list, muted, complete, _, err := s.localSessionsComplete(p.Device)
+		list, muted, complete, _, err := s.localSessionsComplete(ctx, p.Device)
 		if err != nil {
 			return nil, true, err
 		}
@@ -368,7 +373,7 @@ func (s *Service) fleetSessionRow(ctx context.Context, m fleetMachine, id string
 		return proto.Session{}, false, err
 	}
 	if !sess.LogicalPlaceholder {
-		sess.Assistant = m.isAssistant(sess) || s.isStartedAssistant(ctx, m.ID, m, &sess)
+		sess.Assistant = fleetIsAssistant(m, sess) || s.isStartedAssistant(ctx, m.ID, m, &sess)
 	}
 	if sess.Assistant && sess.Space == "" {
 		if sess.LogicalPlaceholder {
@@ -473,10 +478,10 @@ func (s *Service) channelResolveAt(ctx context.Context, ch, id string, r proto.R
 			return nil, i18n.Err("assistant-channels_plugin.fill_in_app")
 		}
 	}
-	if !editedAnswerAllowed(ix, r) {
-		return nil, errInvalidEditedAnswer
+	if !cardanswer.EditedAnswerAllowed(ix, r, outboundtext.MaxMessageBytes) {
+		return nil, cardanswer.ErrInvalidEditedAnswer
 	}
-	if err := validateSenderSelection(ix, r); err != nil {
+	if err := cardanswer.ValidateSenderSelection(ix, r); err != nil {
 		return nil, err
 	}
 	var sourceFacts string
@@ -485,7 +490,7 @@ func (s *Service) channelResolveAt(ctx context.Context, ch, id string, r proto.R
 		sourceFacts = q.sourceFacts
 	}
 	s.questions.mu.Unlock()
-	sourceFacts = cmp.Or(s.fleet.preparedSourceFacts(id), sourceFacts)
+	sourceFacts = cmp.Or(s.fleet.cards.SourceFactsOf(id), sourceFacts)
 	if err := outboundvoice.ValidateVoiceGateResolution(ix, r, sourceFacts); err != nil {
 		return nil, err
 	}
@@ -500,7 +505,7 @@ func (s *Service) channelResolveAt(ctx context.Context, ch, id string, r proto.R
 	if ownerActionProposal(ix) {
 		expectation := &interactionExpectation{occurrence: &ix}
 		if err := s.resolveOwnerProposalAt(ctx, ix, r, ownerActionCardProof(ix, ch), expectation); err != nil {
-			if errors.Is(err, errNotPending) {
+			if errors.Is(err, cardanswer.ErrNotPending) {
 				return endedReceipt(s, ctx, id, err), nil
 			}
 			return nil, err
@@ -519,7 +524,7 @@ func (s *Service) channelResolveAt(ctx context.Context, ch, id string, r proto.R
 		return map[string]any{"ok": true, "status": proto.AnswerQueued}, nil
 	}
 	if err != nil {
-		if errors.Is(err, errNotPending) {
+		if errors.Is(err, cardanswer.ErrNotPending) {
 			return endedReceipt(s, ctx, id, err), nil
 		}
 		return nil, err
@@ -551,7 +556,7 @@ func (s *Service) channelClarifyAt(ctx context.Context, ch, id, text, clientMsgI
 		return map[string]any{"ok": false, "status": "stale"}, nil
 	}
 	if ch != channel.Feishu || !ix.CanClarify || ix.Private {
-		return nil, errClarifyUnavailable
+		return nil, cardbook.ErrCannotAsk
 	}
 	var proof struct {
 		Token string `json:"clarification_proof"`
@@ -569,12 +574,12 @@ func (s *Service) channelClarifyAt(ctx context.Context, ch, id, text, clientMsgI
 	}
 	var err error
 	if expected == nil {
-		err = clarifyFlow.ClarifyAt(clarifyPortFor(s), ctx, id, text, clientMsgID, origin, nil)
+		err = clarifyFlow.ClarifyAt(resolvePortFor(s), ctx, id, text, clientMsgID, origin, nil)
 	} else {
-		err = clarifyFlow.ClarifyAt(clarifyPortFor(s), ctx, id, text, clientMsgID, origin, expected)
+		err = clarifyFlow.ClarifyAt(resolvePortFor(s), ctx, id, text, clientMsgID, origin, expected)
 	}
 	if err != nil {
-		if errors.Is(err, errClarifyUnavailable) {
+		if errors.Is(err, cardbook.ErrCannotAsk) {
 			return map[string]any{"ok": false, "status": s.interactionOutcome(ctx, id)}, nil
 		}
 		return nil, err

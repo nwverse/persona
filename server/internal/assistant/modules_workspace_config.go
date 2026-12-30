@@ -2,11 +2,13 @@ package assistant
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"slices"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	directionowner "github.com/nwverse/persona/server/internal/assistant/conversation/direction"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/modapi"
@@ -28,14 +30,14 @@ func (p workspaceConfigPort) CheckTarget(w http.ResponseWriter, r *http.Request)
 // WriteError preserves the details clients need to resolve configuration conflicts.
 // A stale notes edit returns the current notes and revision with the 409 response.
 func (p workspaceConfigPort) WriteError(w http.ResponseWriter, err error) {
-	var notes *notesChanged
+	var notes *directionowner.NotesChanged
 	var naming workspacenaming.Problem
 	switch {
-	case errors.Is(err, errNoDirection):
+	case errors.Is(err, directionowner.ErrNoDirection):
 		apierr.Write(w, http.StatusNotFound, err)
 	case errors.Is(err, errDirectionInvalid), errors.Is(err, modapi.ErrWorkspaceConfigInvalid):
 		apierr.Write(w, http.StatusBadRequest, err)
-	case errors.Is(err, errDirectionConflict), errors.Is(err, settings.ErrProfileConflict):
+	case errors.Is(err, directionowner.ErrConflict), errors.Is(err, settings.ErrProfileConflict):
 		apierr.Write(w, http.StatusConflict, err)
 	case errors.As(err, &notes):
 		writeDirectionNotesError(w, err)
@@ -56,9 +58,9 @@ func (p workspaceConfigPort) Profile(ctx context.Context) (modapi.WorkspaceProfi
 }
 
 func workspaceProfile(manager modapi.WorkspaceManagerID, cfg Settings) modapi.WorkspaceProfile {
-	effective, _ := workspacenaming.Effective(cfg.WorkspaceRules, workspacenaming.Rules{})
+	effective, _ := workspacenaming.Effective(cfg.Workspaces.Rules(), workspacenaming.Rules{})
 	return modapi.WorkspaceProfile{
-		Manager: manager, Rules: modapi.WorkspaceRules(cfg.WorkspaceRules), EffectiveRules: modapi.WorkspaceRules(effective),
+		Manager: manager, Rules: modapi.WorkspaceRules(cfg.Workspaces.Rules()), EffectiveRules: modapi.WorkspaceRules(effective),
 		SystemDefaults: modapi.WorkspaceRules(workspacenaming.Defaults()), NamingVersion: workspacenaming.Version,
 		Preference: modapi.WorkspacePreference(workspacePreferenceOf(cfg)),
 	}
@@ -80,11 +82,9 @@ func editWorkspaceProfile(cfg *Settings, edit modapi.WorkspaceProfileEdit) error
 	if edit.Preference != nil && !validWorkspacePreference(string(*edit.Preference)) {
 		return modapi.ErrWorkspaceConfigInvalid
 	}
-	rules, err := workspacenaming.Patch(cfg.WorkspaceRules, edit.Rules)
-	if err != nil {
+	if err := cfg.Workspaces.Patch(json.RawMessage(edit.Rules)); err != nil {
 		return err
 	}
-	cfg.WorkspaceRules = rules
 	if edit.Preference != nil {
 		cfg.TaskWorkspacePreference = string(*edit.Preference)
 	}

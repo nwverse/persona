@@ -208,11 +208,11 @@ sharing a deduplication set across the conversation. A failed optional read leav
 | Direction and space supervisors, rulebooks | 12,288 bytes per book, hard rules may exceed it | Unchanged |
 | Standard owner conversations, standing entries | Configured cache budget up to 4,096 bytes | Legacy cache |
 | Related entries and contact styles | Main 1,536 bytes, space 2,560 bytes, two contact styles | Legacy matching |
-| Owner main and eligible direction conversations, automatic facts | Six candidates, three whole lines within 1,536 rendered bytes, 1.2 seconds total including up to 525 ms for local search | No primary call |
+| Owner main and eligible direction conversations, automatic facts | No count or byte limit on engine results: the extension sets its token limit and minimum score, and the host only bounds the complete reply (128 KiB per answer, 256 KiB in all). 2 seconds total including up to 525 ms for local search. The engine decides relevance and order; the host only applies safety, visibility and project checks. Working rules and exact numbers follow the engine's results. Other local text, at most three entries, is used only when the engine fails or times out | No primary call |
 | Direction, project cache and knowledge | 1,536 bytes, five decisions and three pitfalls | Legacy cache and knowledge |
 | Direction, owner decisions | 12 decisions within 1,536 bytes | Unchanged |
 | Topic and space anchors | 1,024 and 600 bytes respectively | Unchanged |
-| Planned dispatch, shared facts | Three whole entries within 1,536 rendered bytes, 350 ms | No primary call |
+| Planned dispatch, shared facts | Three whole entries within 1,536 rendered bytes, 2 seconds | No primary call |
 | Planned dispatch and direct starts, local entries | 1,536 bytes for facts plus standing budget | Legacy assembly |
 | Dispatch, project background, decisions and work notes | Project and decision limits, 8 KiB default for notes | Unchanged |
 | Inbox, general entries | 1,024 bytes | Legacy cache |
@@ -421,8 +421,8 @@ the failure times and notice receipt in `assistant.kb_outage` so they survive a 
    Rewrite dirty project summaries, at most 3 calls per round with failed ones counted (#4246), each from the old summary + latest 40 timeline entries + bounded `memory.jsonl` records + summaries of up to 8 related chats, the most recently summarized (`compressed_at`; before #15308 the first 8 linked, so a project with dozens of chats read where it started); a failed one waits like a chat whose compression failed. Person / chat / project associations are written into each
    `meta.json` bidirectionally. Long-term projects (`long`) never revert to short-term.
    The memory input has at most 5 outcomes, 5 effective decisions and 3 pitfalls, newest first by kind. Each decision keeps its reason, the outcome matched by its durable record ID (never the legacy turn/item tuple), source time and verification; distinct conflicting IDs stay separate, and missing fields stay unrecorded. `summary.md` has a fixed **Decisions and reasons** section. The exact memory records join the frozen-input commit guard and freshness evidence, so a change during the model call cannot commit a stale summary. For freshness, each bounded record's ID and content hash are compared with the summary's recorded cutoff; new or changed records contribute to the existing uncovered-evidence review count. A `memory.jsonl` with no usable records (missing, empty, malformed or unreadable) adds no memory block, creates no file and needs no migration; the old summary/timeline/chat input is unchanged.
-3b. **Topics** (#3783, `kb/topic_distill.go`, `kb/topic_merge.go`; "Topics" below): in the topics lane, at most 2 distill calls (new timeline lines or a changed chat summary → candidate
-   knowledge points) and 2 merges (a topic's candidates folded into its points) per run, two calls at a time, while `assistant.kb_topics` is on.
+3b. **Topics** (#3783, `kb/topic_distill.go`, `kb/topic_merge.go`; "Topics" below): always on in the topics lane, at most 2 distill calls (new timeline lines or a changed chat summary → candidate
+   knowledge points) and 2 merges (a topic's candidates folded into its points) per run, two calls at a time.
 3c. **Daily tidy of topics** (`assistant/knowledge/kb_organize.go`; "Daily tidying of topics (Labs)" below): in the organize lane, beside the topics lane, once a day after the user's day is over,
    while `kb.organizing` is on (off by default): new points under the subtopics a topic has, small subtopics folded, new topics filed under a parent.
 3d. **Rewrite pacing** (`kb/pacing.go`, `assistant.kb_rewrite_pacing`): each step that rewrites a summary also waits its own
@@ -1402,8 +1402,7 @@ chat's progress, each Agent's last words, to-do conclusions) and chat summaries,
 - **Pinned facts and hand edits**: `pinned` on a topic is read-only input to the merge, which drops points contradicting it. By hand (`kb_update`, `PUT /api/v1/kb/topics/<id>`) a topic's
   name, `note` (its one line), aliases, tags and pinned facts change and lock as for other kinds; its summary cannot be replaced (it is written from the points).
 - **Failures** wait like a project rewrite's (`retryWait`, in memory) per source and per topic. Both steps use the model use `kb.topics`.
-- **Switch**: `assistant.kb_topics`, on by default (Settings › Knowledge on the web, Settings › Knowledge Selection on the iPhone and iPad, and Persona's settings tool after the user confirms). Off, neither step calls the model; the topics
-  already written stay readable, and turning it back on continues from the marks.
+- **Always on**: topic curation is always enabled (no toggle in Web Settings or `persona_settings`; `GET /api/v1/assistant` still returns `kb_topics: true` and `PUT /api/v1/assistant` tolerates legacy `kb_topics` payloads for rolling-upgrade compatibility).
 - **Reading**: topics list (the most points first), open (`points` in the detail, `links` to the projects and chats they came from), search (`summary.md` and `meta.json`) and change
   events (`kb.changed` with kind `topics`) like the other kinds, through the app API, the assistant's `kb_list` / `kb_get` / `kb_search` and the extension `kb.*` RPC. `kb.recent`
   does not include them by default (it is what came in, and topics are derived). The web shows them under Knowledge › Topics and in the knowledge map (`docs/web/web.md`); the iPhone
@@ -1545,7 +1544,7 @@ day it keeps the topics' subtopics and tree in order, through the edits above an
   and an optional `expected_enabled`, the value the caller read, answered with 409 when the switch is not that any more. The weekly
   pass will add `weekly` (a boolean; absent follows `enabled`), `machine`, `launcher` and `model` to this same document, so
   a document saved now reads on as it is. The assistant's root package has no field for it.
-- **Off means stopped, and nothing is lost.** With the switch off, or the topics off (`assistant.kb_topics`), the lane returns before it
+- **Off means stopped, and nothing is lost.** With the organizing switch off, the lane returns before it
   reads a topic or calls a model, and a run in progress stops before its next model call and its next topic. Turning it off keeps
   `kb.organizing_daily` and every batch: what was applied can still be undone, and turning it on again goes on from where it was.
 - **When it runs.** All of: the switch is on; the user's local time (the saved zone) is 03:00 or later; today was not tidied
@@ -1892,7 +1891,8 @@ The hub does not decide placements and makes no model call for them. They are ke
 ### Owner information and change notifications
 
 `kb.owner` returns `{name, aliases, handles:[{kind,value}]}`. Name comes from `assistant.owner`; aliases are edited by fully authorized users through existing
-`PUT /api/v1/assistant` field `owner_aliases` (omitted keeps, `[]` clears). An extension with only `kb.write` cannot change the global owner identity.
+`PUT /api/v1/assistant` field `owner_aliases` (omitted keeps, `[]` clears), or through `persona_settings` key `assistant.owner_aliases` (the whole list, at most 8 names, no
+addresses, @ handles or phone numbers), which always needs the owner's own approval. The name and these aliases, never the handles below, are also given to Inbox triage and grouping. An extension with only `kb.write` cannot change the global owner identity.
 Handles combine configured email addresses whose knowledge archiving remains enabled and sender identities explicitly marked `Mine` in later archives; they are neither reverse-engineered from other people's identity hashes nor guessed from historical "me" messages.
 
 Ordinary people's raw identity hints still never touch disk. Owner identity uses a separate private encrypted record isolated from ordinary entities, full-text search and profile snapshots; its key comes from the manager's

@@ -65,6 +65,9 @@ final class RecordingCapture {
     /// phone deleting the day being recorded), so a launch can tell a day the app lost (`haltedOnLaunch`) from one the
     /// user ended.
     nonisolated static let allDayIntentKey = "recording.allDay.on"
+    /// Only an observed stop belongs to the current day. A recovered open day cannot explain a process exit.
+    @ObservationIgnored private(set) var dayStopSource: (id: UUID, source: String)?
+
     /// All-day recording stopped recording without the user (a call, a failed resume, the microphone changing, the audio
     /// service resetting, low battery or storage, a failed write): the watch tells the user and offers to continue.
     @ObservationIgnored var onDayHalted: ((RecordingDayHalt) -> Void)?
@@ -153,11 +156,14 @@ final class RecordingCapture {
 
     private init() {
         // Before any seq is taken: a day recording's chunks cut short by the last exit become `lost` events here, and
-        // its counter stays (docs/assistant/day-recap.md「The day recording on the watch」).
-        let recovered = RecordingLibrary.shared.recover(source: Self.source)
-        // Here rather than as a callback: nothing can have installed `onDayHalted` this early (capture is made on first use).
-        haltedOnLaunch = Self.launchHalt(recovered: recovered, entries: RecordingLibrary.shared.entries,
-                                         intent: UserDefaults.standard.bool(forKey: Self.allDayIntentKey))
+        // its counter stays (docs/assistant/day-recap.md「The day recording on the watch」). Defer until the library's
+        // off-main-actor directory scan finishes so cold launch does not block `@MainActor` (P1 / P10).
+        RecordingLibrary.shared.whenLoaded { [weak self] in
+            guard let self else { return }
+            let recovered = RecordingLibrary.shared.recover(source: Self.source)
+            self.haltedOnLaunch = Self.launchHalt(recovered: recovered, entries: RecordingLibrary.shared.entries,
+                                                  intent: UserDefaults.standard.bool(forKey: Self.allDayIntentKey))
+        }
         sessionObserver = RecordingSessionObserver { [weak self] event in self?.handle(event) }
         let center = NotificationCenter.default
         observers.append(center.addObserver(forName: .AVAudioEngineConfigurationChange, object: nil, queue: .main) { @Sendable [weak self] note in
@@ -531,7 +537,10 @@ final class RecordingCapture {
             resumeTask?.cancel(); resumeTask = nil
             writer.pause(); state = .paused
             // What was said until now becomes a chunk, so it reaches the phone during the pause.
-            if allDay { pauseDay(reason: RecordingDayContract.Reason.paused) }
+            if let id = dayRecordingID {
+                dayStopSource = (id, "user")
+                pauseDay(reason: RecordingDayContract.Reason.paused)
+            }
         } else if state == .paused {
             resume(writer)
         }
@@ -559,7 +568,7 @@ final class RecordingCapture {
                 guard self.generation == token, self.writer === writer, self.state == .paused else { return }
                 // Just before the microphone opens, after whatever the session took: a day over by now gives way to today's.
                 guard !self.allDay || self.dayTakesAudio() else {
-                    self.onDayHalted?(.writeFailed)
+                    self.reportDayHalt(.writeFailed)
                     return
                 }
                 try self.checkCall()
@@ -576,7 +585,7 @@ final class RecordingCapture {
                 self.error = String(localized: "Can't open the microphone; the recording is still saved")
                 // Still `interrupted`: coming back to the app tries again.
                 if self.interrupted { self.onInterruptionNotResumed?() }
-                if self.allDay { self.onDayHalted?(.resumeFailed) }
+                if self.allDay { self.reportDayHalt(.resumeFailed) }
             }
         }
     }
@@ -641,8 +650,11 @@ final class RecordingCapture {
     /// all-day recording's day stays open either way (`endDaySession`). The user's Stop while nothing records (all-day
     /// recording stopped by itself and not continued) still ends their wish to record all day, so the watch stops
     /// offering to continue.
-    @discardableResult func stop(reason: RecordingStopReason = .user) -> UUID? {
-        finishStop(reason == .user ? .user : .system)
+    @discardableResult func stop(reason: RecordingStopReason = .user, halt: RecordingDayHalt? = nil) -> UUID? {
+        if let id = dayRecordingID {
+            dayStopSource = (id, reason == .user ? "user" : (halt?.rawValue ?? "unknown"))
+        }
+        return finishStop(reason == .user ? .user : .system)
     }
 
     /// How a recording ends: by the user, by the system, or because the phone deleted the day recording being recorded.
@@ -781,9 +793,14 @@ final class RecordingCapture {
 
     /// The system ended the recording: what was finished is saved, an all-day recording stays on (to continue), and the
     /// watch is told why.
+    private func reportDayHalt(_ reason: RecordingDayHalt) {
+        if let id = dayRecordingID { dayStopSource = (id, reason.rawValue) }
+        onDayHalted?(reason)
+    }
+
     private func haltBySystem(_ reason: RecordingDayHalt, error message: String) {
         let day = allDay
-        stop(reason: .system)
+        stop(reason: .system, halt: reason)
         error = message
         if day { onDayHalted?(reason) }
     }
@@ -820,7 +837,7 @@ final class RecordingCapture {
         // still open would be deleted by `recover`). The next segment starts when the recording resumes.
         if allDay {
             pauseDay(reason: RecordingDayContract.Reason.interrupted)
-            onDayHalted?(.interrupted)
+            reportDayHalt(.interrupted)
         } else {
             writer.cut()
             applyWriterEvents()
@@ -841,7 +858,7 @@ final class RecordingCapture {
         writer.pause(); state = .paused; interrupted = true
         if allDay {
             pauseDay(reason: RecordingDayContract.Reason.interrupted)
-            onDayHalted?(.microphoneChanged)
+            reportDayHalt(.microphoneChanged)
         } else {
             writer.cut()
             applyWriterEvents()
@@ -1036,6 +1053,7 @@ final class RecordingCapture {
     /// The microphone opened in a day recording (a start): all-day is on, also after a relaunch, and the phone learns when
     /// the audio began.
     private func beganDay(_ id: UUID, at opening: Date) {
+        dayStopSource = nil
         allDay = true
         Self.rememberIntent(true)
         announce(Changes(record(id, .started(0, at: opening))))
@@ -1044,6 +1062,7 @@ final class RecordingCapture {
     /// The microphone opened again within the day (a continue): a `started` event, and the watch withdraws its "paused"
     /// alert.
     private func dayResumed(at opening: Date) {
+        dayStopSource = nil
         if let id = recordingID { announce(Changes(record(id, .started(0, at: opening)))) }
         onDayResumed?()
     }

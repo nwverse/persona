@@ -8,7 +8,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelpool"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch/claudemodelpick"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordwire"
@@ -255,11 +255,8 @@ func (n *Node) setModelAndModes(ctx context.Context, id, model, mode, effort str
 	if isGuest && strings.TrimSpace(model) != "" {
 		return false, false, "", fmt.Errorf("guest sessions cannot switch models")
 	}
-	if n.isVisitorSession(id) && mode != "" && mode != proto.ModeDefault {
-		return false, false, "", refusal("visitor_session", "visitor sessions cannot escalate permission mode", nil)
-	}
-	if n.isRouterSession(id) && mode != "" && mode != proto.ModeDefault {
-		return false, false, "", refusal(assistantwire.CodeRouterPermissionUnsupported, "router sessions cannot escalate permission mode", nil)
+	if err := modelpool.ModeChangeRefusal(ctx, updateDeps{n}, id, mode, isGuest, n.isVisitorSession, n.isRouterSession, n.isDispatchReadonly); err != nil {
+		return false, false, "", err
 	}
 	if queued == nil && !n.isAssistantSession(id) && !isGuest {
 		if c, t, ok := n.codexEffortThreadCtx(ctx, id); ok {
@@ -360,7 +357,7 @@ func (n *Node) setModelAndModes(ctx context.Context, id, model, mode, effort str
 
 // adoptClaudeTerminalModel stores a /model <id> Claude Code confirmed in a Persona-started terminal's running claude as
 // its pick, as a stopped session's is: requested_model and the next resume use it (#34074, claudemodelpick).
-func (n *Node) adoptClaudeTerminalModel(s *proto.Session, m quickMeta, pass *codexListPass) {
+func (n *Node) adoptClaudeTerminalModel(s *proto.Session, m quickMeta, pass *listRound) {
 	id := s.SessionID
 	st, ok := n.state.personaStart(id)
 	if !ok || st.Launcher == "" || m.claudeModelSetAt.IsZero() || s.Assistant || n.isAssistantSessionIn(id, pass) || n.runtimeAssistantIn(id, pass) {
@@ -382,7 +379,7 @@ func (n *Node) adoptClaudeTerminalModel(s *proto.Session, m quickMeta, pass *cod
 	if !claudemodelpick.Needed(model, m.claudeModelSetAt, st.Model, st.ModelFingerprint, pending, pendingAt) {
 		return
 	}
-	pid, _ := n.agentProcessIn(id, pass)
+	pid, _ := n.agentProcessIn(id, pass.claudeFacts())
 	if started, _ := procinfo.StartTime(pid); !claudemodelpick.Current(m.claudeModelSetAt, started) {
 		return // pid 0 (no running claude) has no start time
 	}

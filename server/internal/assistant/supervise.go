@@ -67,6 +67,7 @@ const (
 
 // Supervision is a supervised task's ledger, as the apps get it on the todo (supervision).
 type Supervision struct {
+	transferID        string                   // private identity of the last explicit handoff
 	AcceptanceRecheck *acceptanceRecheckStatus `json:"acceptance_recheck,omitempty"`
 	Supervisor        string                   `json:"supervisor"`                  // the conversation currently supervising it
 	SupervisorSource  string                   `json:"supervisor_source,omitempty"` // "plan" for a planned leader assignment; "explicit" after a move
@@ -277,7 +278,7 @@ func (v *Supervision) header() *Supervision {
 	if v == nil {
 		return nil
 	}
-	out := &Supervision{Supervisor: v.Supervisor, SupervisorSource: v.SupervisorSource, State: v.State, Round: v.Round, UpdatedAt: v.UpdatedAt, ExpectMinutes: v.ExpectMinutes, hasDoneWhen: len(v.DoneWhen) > 0}
+	out := &Supervision{transferID: v.transferID, Supervisor: v.Supervisor, SupervisorSource: v.SupervisorSource, State: v.State, Round: v.Round, UpdatedAt: v.UpdatedAt, ExpectMinutes: v.ExpectMinutes, hasDoneWhen: len(v.DoneWhen) > 0}
 	if n := len(v.Reviews); n > 0 {
 		r := v.Reviews[n-1]
 		out.Reviews = []TaskReview{{At: r.At, Verdict: r.Verdict, By: r.By, UserCheck: r.UserCheck, Note: r.Note}}
@@ -515,8 +516,8 @@ func (s *Service) bindExplicitAskTodo(ctx context.Context, machine, session, exp
 	return "", false
 }
 func parkedDueReminder(r *TaskReview, key string) (int, bool) {
-	if r == nil {
-		return 0, false
+	if r == nil || key == parkKey(r)+wakeRefusalSuffix {
+		return 0, r != nil && r.AgentWait != nil && r.AgentWait.RefusalPending
 	}
 	return taskapp.ParkReminderReceipt(key, parkKey(r), !r.DueAt.IsZero(), r.DueResends)
 }
@@ -566,7 +567,7 @@ func supervisionFromRow(r db.TodoSupervisionRow) *Supervision {
 }
 
 func decodeSupervision(r db.TodoSupervisionRow) *Supervision {
-	v := &Supervision{Supervisor: r.Supervisor, SupervisorSource: r.SupervisorSource, DoneWhen: r.DoneWhen, Criteria: r.Criteria, ExpectMinutes: r.ExpectMinutes, State: r.State, Round: r.Round,
+	v := &Supervision{transferID: r.TransferIntentFor(r.Supervisor), Supervisor: r.Supervisor, SupervisorSource: r.SupervisorSource, DoneWhen: r.DoneWhen, Criteria: r.Criteria, ExpectMinutes: r.ExpectMinutes, State: r.State, Round: r.Round,
 		PendingSince: r.PendingSince, CardlessToldAt: r.CardlessToldAt, FollowedUpAt: r.FollowedUpAt, ResumedAt: r.ResumedAt, QuietUntil: r.QuietUntil, QuietSince: r.QuietSince, UpdatedAt: r.UpdatedAt}
 	if len(r.Reviews) != 0 && json.Unmarshal(r.Reviews, &v.Reviews) != nil {
 		return nil
@@ -638,7 +639,7 @@ func (v *Supervision) row(todoID string) db.TodoSupervisionRow {
 	if len(v.Reviews) > 0 && v.decisionAskKey != "" && v.Reviews[len(v.Reviews)-1].Verdict == reviewNeedsUser {
 		row.DecisionAskKey, row.DecisionImages = v.decisionAskKey, v.decisionImages
 	}
-	return row
+	return row.WithTransferIntent(v.transferID)
 }
 func cleanDoneWhen(list []string) []string { return taskapp.CleanDoneWhen(list) }
 
@@ -723,14 +724,12 @@ func (s *Service) startSupervisionRound(ctx context.Context, id string) {
 
 func (s *Service) dropPendingSignals(id string, kinds ...string) { // named in-process/durable pending keys
 	keys := make([]string, len(kinds))
-	b := &s.supervise
-	b.mu.Lock()
 	for i, kind := range kinds {
 		keys[i] = id + "|" + kind
-		delete(b.pending, keys[i])
 	}
-	b.mu.Unlock()
-	s.forgetSupervisePending(keys...)
+	s.supervise.mu.Lock()
+	forgetPendingLocked(s, keys...)
+	s.supervise.mu.Unlock()
 }
 func pendingSince(before, after string, since *time.Time, now time.Time) *time.Time {
 	return taskapp.PendingSince(before, after, since, now)
@@ -980,6 +979,7 @@ func (s *Service) updateSupervisionGuardedLockedAtEvent(ctx context.Context, id 
 	s.todos.unlockMutated(id)
 	s.todosChanged(ctx)
 	if clearedFailedStart {
+		s.resolveCard(taskFailedCardID(id))
 		s.republishTodoPlan(ctx, t)
 	}
 	after := t // a review or an owner wait opened a round (a judgment closes its own)
@@ -1103,7 +1103,7 @@ func taskHealth(t Todo, agents []proto.Session, now time.Time) (string, int) {
 		return "已交付·待看", 1 // i18n-ignore: the snapshot is the assistant's prompt
 	}
 	if b := t.stoppedRuntimeBlock(agents); b != nil {
-		return b.health(now), 2
+		return blockHealth(*b, now), 2
 	}
 	if label, rank, ok := taskapp.TaskHealthByAgents(agents, now, stallAfter(v.ExpectMinutes), taskprojection.AliveBackgroundWork, taskprojection.LastSessionProgress, v.activeTimeSince, schedule.HumanDuration); ok {
 		return label, rank

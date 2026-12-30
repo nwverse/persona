@@ -12,6 +12,8 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/healthtell"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
+	"github.com/nwverse/persona/server/internal/assistant/settings/featurechoice/choicetest"
+	"github.com/nwverse/persona/server/internal/assistant/settings/timezone"
 	"github.com/nwverse/persona/server/internal/assistant/workouts"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -39,7 +41,7 @@ func checkDisabledWorkout(t *testing.T, s *Service, f *fakeHub, task schedule.Ta
 func trainingReportFixture(t *testing.T) (*Service, *fakeHub, Store, schedule.Task, workouts.WorkoutReport) {
 	t.Helper()
 	s, f, _ := healthExecutionService(t)
-	setSettings(t, s, func(v *Settings) { v.Timezone = "Asia/Tokyo" })
+	setSettings(t, s, func(v *Settings) { v.Zone = timezone.Named("Asia/Tokyo") })
 	w := sampleWorkout()
 	w.ID = strengthReportTestID("training-report-" + randomHex(6))
 	w.Activity = assistantwire.WorkoutActivityStrength
@@ -99,10 +101,7 @@ func TestStrengthReportContinuesTrainingChat(t *testing.T) {
 	if before.SessionID != after.SessionID || before.Prompt != after.Prompt {
 		t.Fatal("transient selection changed stored task")
 	}
-	s.fleet.mu.Lock()
-	marked := !s.fleet.reportSent["training-source"].IsZero()
-	s.fleet.mu.Unlock()
-	if !marked {
+	if !s.fleet.done.ConsumeReportTurn("training-source", time.Now()) {
 		t.Fatal("report completion push not marked")
 	}
 }
@@ -204,7 +203,9 @@ func TestNonStrengthReportUnchanged(t *testing.T) {
 func TestHealthMainChatContinuesStrengthAndAerobicReports(t *testing.T) {
 	s, f, d, strength, _ := trainingReportFixture(t)
 	ctx := t.Context()
-	setSettings(t, s, func(v *Settings) { v.HealthMainChat = assistantwire.LabOn })
+	setSettings(t, s, func(v *Settings) {
+		v.Features = choicetest.Labs(assistantwire.UILabs{HealthMainChat: assistantwire.LabOn})
+	})
 	const sid = "ongoing-workout-chat"
 	putTrainingReportChat(t, s, f, "2001-01-01", sid)
 	if err := d.PutSetting(ctx, "health.main_chat", SessionRef{MachineID: "server", SessionID: sid}); err != nil {

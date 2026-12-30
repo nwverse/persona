@@ -107,7 +107,7 @@ type InboxItem struct {
 	FolderBy string `json:"folder_by,omitempty"`
 
 	// The event's part (inbox_events.go, inbox_handling.go): its section (listed only), urgent (someone waits, a
-	// deadline is near), the manager's recap, the processing conversation, the one current suggestion, the handling chain
+	// deadline is near, harm to the owner's own is under way or close), the manager's recap, the processing conversation, the one current suggestion, the handling chain
 	// and the items related to it across atoms.
 	Status             string                       `json:"status,omitempty"`
 	Urgent             bool                         `json:"urgent,omitempty"`
@@ -212,6 +212,16 @@ type InboxItem struct {
 	// a clipped body from formatted headers for the reply policy. Persisted; the list leaves it out, and the item's
 	// own page carries what ShownMailBodyTruncated makes of it, beside the context it describes.
 	MailBodyTruncated *bool `json:"mail_body_truncated,omitempty"`
+	// SourceTrusted is the host-derived trust marker for the source that reported the item. nil means a row stored
+	// before the marker existed; the host backfills legacy rows once. It is internal and never reaches a client or
+	// extension-slot projection.
+	SourceTrusted *bool `json:"source_trusted,omitempty"`
+}
+
+// FromTrustedSource reports whether the host stamped the source trusted. A nil marker (pre-marker row) reads as false
+// until Book.Stored backfills qualifying legacy rows.
+func (it *InboxItem) FromTrustedSource() bool {
+	return it.SourceTrusted != nil && *it.SourceTrusted
 }
 
 type InboxTaskEventMark struct {
@@ -252,6 +262,26 @@ func ConversationOf(it *InboxItem) *wire.MessagingConversationRef {
 	return ref
 }
 
+// LarkAccount is the gateway account a Feishu item came from, 0 for any other. Zero in rows from before accounts were
+// recorded is account 1.
+func (it *InboxItem) LarkAccount() int {
+	if it.Lark == nil {
+		return 0
+	}
+	return max(it.Lark.AccountID, 1)
+}
+
+// AskedWith tells the item which account the hub asks with unless told otherwise: its own is named only when it is another.
+func (it *InboxItem) AskedWith(account int) {
+	if it.Lark == nil {
+		return
+	}
+	it.Lark.OLAccount = 0
+	if a := it.LarkAccount(); a != account {
+		it.Lark.OLAccount = a
+	}
+}
+
 // ShownMailBodyTruncated is mail_body_truncated as GET /api/v1/inbox/{id} carries it beside the context: whether the
 // stored text is a clipped copy of the newest mail (true), all of it (false), or not known (nil). The stored flag
 // answers only for the text readMailBody wrote: while a newer mail's body is still unread the context is the
@@ -285,6 +315,7 @@ func (it *InboxItem) SourceCopy() InboxItem {
 // caller stored on a suggestion and its frozen proposals. Under b.mu.
 func (it *InboxItem) ExtensionSlotCopy() InboxItem {
 	c := it.SourceCopy()
+	c.SourceTrusted = nil // the extension slot never receives the host marker
 	if g := c.Suggestion; g != nil {
 		g.onDemandExtension, g.onDemandExtensionName = "", ""
 	}
@@ -299,6 +330,7 @@ func (it *InboxItem) ExtensionSlotCopy() InboxItem {
 // Listed is the item as the list shows it (no context), returned as an independent read-only clone via inboxread.Clone.
 func (it *InboxItem) Listed() InboxItem {
 	c := *it
+	c.SourceTrusted = nil // internal marker never in client data
 	c.SuggestionAttempts = ListedSuggestionAttempts(it.SuggestionAttempts)
 	c.Context, c.Last, c.TriagedAt, c.BodyOf, c.JudgedAt, c.Rules, c.ArrivedOf, c.FolderOf = "", "", "", "", "", "", "", ""
 	c.LastAlias = ""
@@ -482,4 +514,18 @@ func SuggestionOffers(g *InboxSuggestion) assistantwire.InboxSuggestionOffers {
 		return assistantwire.InboxSuggestionOffers{Actions: []assistantwire.InboxSuggestionAction{assistantwire.InboxSuggestionActionReject}}
 	}
 	return inboxofferadapt.Suggestion(g.Kind, g.Handback)
+}
+
+// RuleTierProvisional says that the item's rule tier only stands in for the model's: it is asked again until processing or
+// a follow-up owns that activity.
+func (it *InboxItem) RuleTierProvisional() bool {
+	return it.Open() && it.RuleOf == it.Last && it.TriagedAt != it.Last && it.Context != "" && !it.HandlesNewMessages() &&
+		it.Follow == nil && (it.Agent == nil || it.Agent.SessionID == "" || it.Agent.Of != it.Last)
+}
+
+// KeepsWords protects the user's wording, merged wording and a processing conversation's current summary.
+func (it *InboxItem) KeepsWords() bool {
+	a := it.Agent
+	return it.TitleBy == TitleByUser || it.TitleBy == TitleByMerged || it.TitleBy == TitleByAssistant &&
+		(it.HandlesNewMessages() || a != nil && a.SessionID != "" && a.Of == it.Last)
 }

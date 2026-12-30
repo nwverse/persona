@@ -136,6 +136,17 @@ struct ConversationLayoutSettingsPage: View {
                 Text("Sidebar pages sync across all devices on this hub.")
                 #endif
             }
+            if let reader {
+                let region = SecondaryPlacementRegion.assistantMigration
+                Section {
+                    ForEach(region.rows, id: \.id) { row in
+                        LayoutPlacementRow(title: String(localized: row.title), id: row.id, reader: reader,
+                                           defaultVisibility: row.defaultVisibility(on: scope), region: region.id,
+                                           showsDeviceChoice: true, fixedPosition: true,
+                                           isCurrent: { model.hub?.uiPlacementEditor === reader })
+                    }
+                } header: { Text(region.title) } footer: { LayoutScopeNote() }
+            }
             Section("Other Pages") {
                 ForEach(SecondaryLayoutPage.allCases) { page in
                     NavigationLink {
@@ -346,18 +357,26 @@ private enum PublicLayoutGroup: String {
 
 private struct PublicLayoutSettings: View {
     @Environment(AppModel.self) private var model
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.duoRegularWindow) private var duoRegularWindow
     let group: PublicLayoutGroup
 
     var body: some View {
         let reader = model.hub?.uiPlacementEditor
         let editor = reader?.editor(in: group.region)
+        let regularOnlyIDs = Set(ConversationHeaderPlacement.regularWidthOnlyIDs.map(\.rawValue))
         SettingsForm {
             LayoutPlacementStatus(editor: editor, id: "conversation-layout-status")
             if group == .composer, let reader {
                 ComposerModelSettings(reader: reader)
             }
             Section("Visibility [Interface Layout]") {
-                ForEach(group.actions(on: HubLink.placementScope)) { action in
+                ForEach(group.actions(on: HubLink.placementScope).filter { action in
+                    ApplePlacementWindowGate.shows(
+                        id: action.id.rawValue, regularOnlyIDs: regularOnlyIDs,
+                        localHorizontalSizeClassRegular: horizontalSizeClass == .regular,
+                        duoRegularWindow: duoRegularWindow)
+                }) { action in
                     LayoutPlacementRow(title: String(localized: action.title), id: action.id, reader: reader,
                                        defaultVisibility: action.nativePosition ?? action.defaultVisibility, region: group.region,
                                        showsDeviceChoice: group != .header, fixedPosition: action.fixedPosition,
@@ -567,6 +586,7 @@ struct LayoutPlacementRow: View {
     }
 
     private func allows(_ visibility: UIPlacementVisibility) -> Bool {
+        if id == ConversationHeaderPlacement.runHistory.id { return visibility == .hidden || visibility == .more }
         if let nativePosition {
             return visibility == .hidden || visibility == nativePosition
         }
@@ -710,6 +730,7 @@ extension ConversationHeaderPlacement {
         case .terminal: "Terminal Shortcut"
         case .find: "Find in Chat"
         case .contextDetails: "Context Details [Context Inspector]"
+        case .runHistory: "Run History"
         }
     }
 }

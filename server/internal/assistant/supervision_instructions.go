@@ -9,6 +9,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/tonecards"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/nodeproto"
+	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -45,7 +46,7 @@ func (s *Service) supervisionInstructions(ctx context.Context, machine, id strin
 
 func (s *Service) putSupervisionInstructions(ctx context.Context, machine, id string, p map[string]any) error {
 	cfg := s.settings(ctx)
-	if err := s.supervisionPolicyOf().PutInstructions(ctx, machine, id, p, cfg.CodeMode, string(cfg.CodeModeLevel)); err != nil {
+	if err := s.supervisionPolicyOf().PutInstructions(ctx, machine, id, p, nil, string(cfg.Tools.CodeMode())); err != nil {
 		return err
 	}
 	return s.startingAssistants.Profiles().ApplySendParams(ctx, s.store(), s.canonical(machine), id, p,
@@ -131,11 +132,11 @@ func (h *supervisionPolicyHost) AgentCallTarget(ctx context.Context, cm, cs, m, 
 func (h *supervisionPolicyHost) LeadIdle(c proto.Session, known bool) bool { return leadIdle(c, known) }
 
 func (h *supervisionPolicyHost) RecordSupervisionRole(ctx context.Context, machine, id string, role supervisionrole.Role) error {
-	return h.s.recordSupervisionRole(ctx, machine, id, role)
+	return h.s.directions().RecordRole(ctx, machine, id, role)
 }
 
 func (h *supervisionPolicyHost) WorkingSupervisionRole(ctx context.Context, machine, id string) (supervisionrole.Role, bool) {
-	return h.s.workingSupervisionRole(ctx, machine, id)
+	return h.s.directions().WorkingRole(ctx, machine, id)
 }
 
 func (h *supervisionPolicyHost) LeaderPolicy(ctx context.Context, id, policy string, idle bool, role supervisionrole.Role, cfg supervisionpolicy.Settings) (string, error) {
@@ -154,8 +155,8 @@ func (h *supervisionPolicyHost) NodeAnnounced(machine, capability string) bool {
 }
 
 func (h *supervisionPolicyHost) ConversationOriginOf(ctx context.Context, machine, id string) (origin, ref, ext string, found bool, err error) {
-	origin, ref, ext, _, found, err = h.s.conversationOriginOf(ctx, machine, id)
-	return origin, ref, ext, found, err
+	o, err := h.s.origins().On(ctx, machine, id)
+	return o.Kind(), o.Ref(), o.Extension(), o.Noted(), err
 }
 
 func (h *supervisionPolicyHost) RunsScheduledTask(ctx context.Context, session string) bool {
@@ -172,4 +173,31 @@ func (h *supervisionPolicyHost) ToneRevision(ctx context.Context) assistantwire.
 
 func (h *supervisionPolicyHost) ToneBlock(ctx context.Context, v tonecards.Session) (block, owner string, carries, ownerCleared bool) {
 	return h.s.tonecards().SessionBlockCleared(ctx, v)
+}
+
+// supervisionPolicy is the guided supervision policy for role: the common policy with only that role's own paragraphs.
+func supervisionPolicy(role supervisionrole.Role) string {
+	return (Settings{}).supervisionPolicyFor(role)
+}
+
+// supervisionPolicyFor returns the supervision policy for role under guided or autonomous orchestration.
+func (v Settings) supervisionPolicyFor(role supervisionrole.Role) string {
+	return prompts.RenderSupervisionInstructionsFor(v.supervisionParts(role))
+}
+
+// supervisionParts is role's policy as v selects it; the direct prompt profile's main conversation gets the pointer to
+// its complete policy (prompts.RenderSupervisionPointer), every other role its complete policy.
+func (v Settings) supervisionParts(role supervisionrole.Role) prompts.SupervisionParts {
+	return prompts.SupervisionParts{
+		Direct:           role.IsMain() && v.directPromptOn(),
+		Main:             role.IsMain(),
+		Leader:           role.IsLeader(),
+		Background:       role.IsBackground(),
+		StartRemedies:    !role.IsBackground(),
+		ModelLed:         v.Permissions.Autonomous(),
+		Autonomous:       v.Permissions.Autonomous(),
+		TasksKernel:      true,
+		OwnerWaits:       set(v.DirectionDecisionsWait),
+		LeaderAcceptance: v.SupervisionPrompts.LeaderAcceptance(),
+	}
 }

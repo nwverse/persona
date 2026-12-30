@@ -20,6 +20,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/cardreceipt"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/sharedresources"
+	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/chatsearch/searchtext"
 	"github.com/nwverse/persona/server/internal/conversationlog/logwire"
@@ -605,8 +606,7 @@ func automaticFixture(t *testing.T, reply string) (*Service, *fakeHub, Todo, pro
 	now := time.Now().UTC().Truncate(time.Second)
 	c.UpdatedAt, c.LastText = now.Add(-time.Hour), reply
 	f.setSessions("box", c)
-	task.Delivery = nil
-	task.Origin, task.PRURL = "conv1", ""
+	task.Delivery, task.Origin, task.PRURL = nil, "conv1", ""
 	task.Supervision.UpdatedAt = now.Add(-2 * time.Hour)
 	s.todos.mu.Lock()
 	copy := copyTodoLocked(&task)
@@ -652,7 +652,7 @@ type externalPRForge struct {
 	before   func()
 }
 
-func (f *externalPRForge) PRStatus(_ context.Context, repo string, number int) (TodoPRStatus, error) {
+func (f *externalPRForge) PRStatus(_ context.Context, repo string, number int) (stages.TodoPRStatus, error) {
 	f.calls = append(f.calls, fmt.Sprintf("%s#%d", repo, number))
 	if f.before != nil {
 		before := f.before
@@ -660,9 +660,9 @@ func (f *externalPRForge) PRStatus(_ context.Context, repo string, number int) (
 		before()
 	}
 	if repo == "example/app" && number == 12 {
-		return TodoPRStatus{State: f.terminal}, nil
+		return stages.TodoPRStatus{State: f.terminal}, nil
 	}
-	return TodoPRStatus{State: "open", HeadOID: "other-head"}, nil
+	return stages.TodoPRStatus{State: "open", HeadOID: "other-head"}, nil
 }
 
 func externalPRReceipt(t *testing.T, task Todo) map[string]any {
@@ -1287,7 +1287,7 @@ func taskLedger(t *testing.T, s *Service, convs ...string) string {
 	}
 	s.todos.mu.RUnlock()
 	slices.SortFunc(todos, func(a, b Todo) int { return strings.Compare(a.ID, b.ID) })
-	feeds := map[string][]FeedItem{}
+	feeds := map[string][]assistantwire.FeedItem{}
 	for _, c := range convs {
 		items, _, err := s.feed(t.Context(), c, time.Time{})
 		if err != nil {
@@ -1361,9 +1361,15 @@ func resourceMirrorKey(id string) string { return sharedresources.MirrorSettingK
 func stringOf(v any) string { s, _ := v.(string); return s }
 
 func (ft *fleetTest) watchAttribution(id string, first error, want int) {
-	ft.s.fleet.mu.Lock()
-	p := ft.s.fleet.interactions[id]
-	ft.s.fleet.mu.Unlock()
+	card, _ := ft.s.fleet.cards.PinNamed(id)
+	view, ok := ft.s.fleet.cards.View(id)
+	if !ok {
+		ft.t.Fatalf("card %s is not pending", id)
+	}
+	waiting, err := ft.s.fleet.cards.Await(card)
+	if err != nil {
+		ft.t.Fatal(err)
+	}
 	attempts := 0
 	ft.f.answerNode(DeviceSessionSend, func(_ string, raw json.RawMessage) (any, error) {
 		var m map[string]any
@@ -1374,14 +1380,14 @@ func (ft *fleetTest) watchAttribution(id string, first error, want int) {
 			return nil, nil
 		}
 		attempts++
-		if p.codex {
+		if view.Codex() {
 			if _, ok := ft.s.pendingIx(id); ok {
 				ft.t.Error("attributed before settlement")
 			}
 		} else {
 			released := false
 			select {
-			case <-p.resolved:
+			case <-waiting.Resolved():
 				released = true
 			default:
 			}

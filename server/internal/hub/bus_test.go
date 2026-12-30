@@ -61,7 +61,7 @@ func newBusHub(t *testing.T) (*Hub, *httptest.Server, *db.DB) {
 			_, _ = store.DeleteBusIdentity(context.Background(), b.ID)
 		}
 		// A test's moves are kept in the database: the next test's hub would read them (ownership_moves.go).
-		_ = store.PutSetting(context.Background(), machineOwnersKey, map[string]string{})
+		_ = store.PutSetting(context.Background(), "managers.machines", map[string]string{})
 	}
 	clearBus()
 	t.Cleanup(clearBus)
@@ -239,7 +239,7 @@ func TestBusHello(t *testing.T) {
 			ContextViewPush:     true, // input notifications with visual evidence open the question for an answer (#24465)
 			QuestionBodyPush:    true,
 			TodoAnswerDelivery:  true, // a recorded answer is pending until its delivery settles (#25416)
-			ModelOverrideWrites: true, ModelSwitchAll: true, UnverifiedP0Held: true, TodosTold: true,
+			ModelOverrideWrites: true, ModelSwitchAll: true, UnverifiedP0Held: true, LookBundles: true, TodosTold: true,
 			NotifyOccurrences: true,
 		}}
 	// Push grading is on unless the owner switched it off (#22529): the hello carries the switch and effective rules.

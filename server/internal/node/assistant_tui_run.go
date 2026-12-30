@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/devicewire"
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
 	"github.com/nwverse/persona/server/internal/node/assistant/tuisubmit"
 )
 
@@ -21,11 +22,11 @@ func (b *tuiBridge) run(ctx context.Context, lines <-chan []byte, stdout io.Writ
 	defer cancel()
 	b.tr = tuisubmit.NewTranslator()
 	if b.spec.InputJournal != "" {
-		journal, replay, outcomes, err := tuisubmit.PrepareInputJournal(ctx, b.spec.InputJournal)
+		journal, replay, outcomes, err := tuisubmit.PrepareBridgeInputs(ctx, b.spec.InputJournal, b.spec.InputLaunch, b.spec.Started)
 		switch {
 		case err == nil:
 			defer journal.Close()
-			b.inputJournal, b.replayInputs = journal, tuisubmit.SentBefore(replay, b.spec.Started)
+			b.inputJournal, b.replayInputs = journal, replay
 			b.emitInputOutcomes(outcomes)
 			if journal.Quarantined() {
 				b.inputRecoveryWarning("preserved a damaged pending input journal")
@@ -151,7 +152,7 @@ func (b *tuiBridge) control(ctx context.Context, l []byte, started bool) bool {
 			b.taskInventory.Reset()
 			b.mu.Unlock()
 		}
-	case "interrupt": // the stream-json request; the apps' Stop ends the process, as for claude -p (assistantInterrupt)
+	case "interrupt": // the stream-json request; the apps' Stop ends the process, as for claude -p (assistant/stop.go)
 		if now, _ := c.Request["send_now"].(bool); now {
 			err = errors.New("send now is not available while the assistant runs in interactive Claude Code")
 		} else if !started {
@@ -227,7 +228,7 @@ func (b *tuiBridge) submit(ctx context.Context, text string) error {
 		tuisubmit.WithStrict(strict),
 		tuisubmit.WithClaudeScreen(b.screens),
 		tuisubmit.WithAnchor(b.transcriptAnchor),
-		tuisubmit.WithOwn(func(box string) bool { return pendingPrompt(box, text) }),
+		tuisubmit.WithOwn(func(box string) bool { return claude.PendingPrompt(box, text) }),
 		tuisubmit.WithWarn(func(format string, args ...any) { fmt.Fprintf(b.stderr, format+"\n", args...) }),
 		tuisubmit.WithTypeableTimeout(tuiTypeableWait),
 	)

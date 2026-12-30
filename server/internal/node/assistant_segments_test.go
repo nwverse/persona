@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordwire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -578,7 +579,7 @@ func TestPreLoadSegmentInputFlushesOnFetchState(t *testing.T) {
 	if !n.fetchState(t.Context()) {
 		t.Fatal("fetchState returned false")
 	}
-	if boundTo(n, "w1:p1") != sidC || boundTo(n, "w1:p2") != sidB || !n.readonlyRegistry().Has(token) {
+	if boundTo(n, "w1:p1") != sidC || boundTo(n, "w1:p2") != sidB || !n.readonlyReports.Make().Has(token) {
 		t.Fatal("the restore took a live pane, missed a free one, or ended a grant")
 	}
 	if !segmentInputAcceptedRPC(t, n, sid, "segment-once:from-hub") || !segmentInputAcceptedRPC(t, n, sid, "segment-input:pre-load") {
@@ -604,7 +605,7 @@ func TestSyntheticSegmentIDDoesNotResetIdleCompaction(t *testing.T) {
 	oldTime := time.Now().Add(-2 * time.Hour).UTC().Truncate(time.Second)
 	n.state.update(sid, func(st *sessionState) bool {
 		st.IsMain = true
-		st.IdleCompaction = &idleCompactionState{Since: oldTime}
+		st.IdleCompaction = &recordwire.IdleCompactionState{Since: oldTime}
 		return true
 	})
 

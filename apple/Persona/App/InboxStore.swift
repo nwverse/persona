@@ -27,10 +27,29 @@ final class InboxStore {
     }
 
     private(set) var items: [InboxItem] {
-        didSet { itemsRevision &+= 1 }
+        didSet {
+            itemsRevision &+= 1
+            syncItemsIndexAndCells()
+        }
     }
     /// A synchronous cache stamp for every assignment and in-place optimistic item mutation.
     @ObservationIgnored private(set) var itemsRevision: UInt64 = 0
+    /// A synchronous cache stamp for every mutation to paginated Done `history`.
+    @ObservationIgnored private(set) var historyRevision: UInt64 = 0
+
+    /// Per-item observable box so `InboxDetailView` observes only its displayed item's key rather than the whole
+    /// `items` and `history` arrays (P5).
+    @MainActor @Observable
+    final class ItemCell {
+        var item: InboxItem?
+        init(_ item: InboxItem?) { self.item = item }
+    }
+
+    @ObservationIgnored private var itemsByKey: [String: InboxItem] = [:]
+    @ObservationIgnored private var historyByKey: [String: InboxItem] = [:]
+    @ObservationIgnored private var itemCells: [String: ItemCell] = [:]
+    @ObservationIgnored private var itemCellOrder: [String] = []
+    @ObservationIgnored var itemCellCacheLimit = 256
     /// How triage stands on the hub (new items held back until the model sorts them), with every list; nil from an
     /// older hub, and until the first list of this run (it is not kept on disk: an old count must not show offline).
     private(set) var triage: InboxTriageStatus?
@@ -44,6 +63,9 @@ final class InboxStore {
     @ObservationIgnored private(set) var hubVisit: UInt64 = 0
     @ObservationIgnored private var reloading: Task<Void, Never>?
     @ObservationIgnored private var pendingHint: APIClient?
+    /// True once cold-start `inbox-items.json` hydration has finished (immediately true for injected test stores).
+    private(set) var isLaunchCacheLoaded = true
+    @ObservationIgnored private var launchCacheTask: Task<Void, Never>?
     private let cacheFolder: URL?
     @ObservationIgnored private var cacheOwner: () -> String?
     /// Done marks the hub may not have yet, by `InboxItem.key`, laid over every list that comes in (#2201): a list from
@@ -52,7 +74,7 @@ final class InboxStore {
     /// The list on disk paints a cold start: written at most once a minute (3.3 MB on a busy hub, #4740), and when the
     /// app leaves. The cursor travels in this same record only while the items are exactly the hub list it names.
     @ObservationIgnored private let saver = Throttle(gap: .seconds(60))
-    private static let stateName = "inbox-items"
+    private nonisolated static let stateName = "inbox-items"
     nonisolated struct Saved: Codable, Sendable {
         let items: [InboxItem]
         let cursor: String?
@@ -98,9 +120,68 @@ final class InboxStore {
         self.cacheOwner = cacheOwner
         items = saved.items
         self.history = history
+        rebuildItemIndexes()
         if !saved.items.isEmpty, let stored = saved.storedCursor {
             cursor = stored
             cursorRevision = itemsRevision
+        }
+    }
+
+    /// Narrow per-item lookup for `InboxDetailView`: subscribes only to changes of `key` across `items` and `history`.
+    func item(for key: String, fallback: InboxItem) -> InboxItem {
+        itemCell(for: key).item ?? fallback
+    }
+
+    /// Returns a bounded per-key observable cell for `key`.
+    func itemCell(for key: String) -> ItemCell {
+        if let existing = itemCells[key] {
+            touchItemCell(key)
+            return existing
+        }
+        let cell = ItemCell(itemsByKey[key] ?? historyByKey[key])
+        itemCells[key] = cell
+        touchItemCell(key)
+        evictItemCellsIfNeeded()
+        return cell
+    }
+
+    private func rebuildItemIndexes() {
+        itemsByKey = Dictionary(items.map { ($0.key, $0) }, uniquingKeysWith: { first, _ in first })
+        historyByKey = Dictionary(history.map { ($0.key, $0) }, uniquingKeysWith: { first, _ in first })
+    }
+
+    private func syncItemsIndexAndCells() {
+        itemsByKey = Dictionary(items.map { ($0.key, $0) }, uniquingKeysWith: { first, _ in first })
+        syncItemCells()
+    }
+
+    private func syncHistoryIndexAndCells() {
+        historyByKey = Dictionary(history.map { ($0.key, $0) }, uniquingKeysWith: { first, _ in first })
+        syncItemCells()
+    }
+
+    private func syncItemCells() {
+        guard !itemCells.isEmpty else { return }
+        for (key, cell) in itemCells {
+            let next = itemsByKey[key] ?? historyByKey[key]
+            if cell.item != next {
+                cell.item = next
+            }
+        }
+    }
+
+    private func touchItemCell(_ key: String) {
+        if let idx = itemCellOrder.firstIndex(of: key) {
+            itemCellOrder.remove(at: idx)
+        }
+        itemCellOrder.append(key)
+    }
+
+    private func evictItemCellsIfNeeded() {
+        let limit = max(1, itemCellCacheLimit)
+        while itemCells.count > limit, !itemCellOrder.isEmpty {
+            let oldest = itemCellOrder.removeFirst()
+            itemCells.removeValue(forKey: oldest)
         }
     }
 
@@ -121,7 +202,34 @@ final class InboxStore {
             guard let group = model.hub?.group else { return nil }
             return model.registry.primary(group).map(Saved.owner(of:))
         }
-        let saved = Self.loadSaved().forHub(group: model.hub?.group, registry: model.registry, demo: model.isDemo)
+        restoreLaunchCacheAsync(group: model.hub?.group, registry: model.registry, demo: model.isDemo, folder: cacheFolder)
+    }
+
+    /// Reads `inbox-items.json` off `@MainActor` and hydrates `items` / `cursor` smoothly once decoded unless live
+    /// listings, local mutations, or a hub switch (`forget`) arrived first (P1 / P10).
+    func restoreLaunchCacheAsync(group: String?, registry: HubRegistry, demo: Bool, folder: URL? = nil) {
+        launchCacheTask?.cancel()
+        let visit = hubVisit
+        let startRevision = itemsRevision
+        let targetFolder = folder ?? cacheFolder
+        isLaunchCacheLoaded = false
+        launchCacheTask = Task { [weak self] in
+            let saved = await Task.detached(priority: .userInitiated) {
+                InboxStore.loadSaved(in: targetFolder).forHub(group: group, registry: registry, demo: demo)
+            }.value
+            guard !Task.isCancelled, let self else { return }
+            self.applyLaunchCache(saved, expectedVisit: visit, expectedRevision: startRevision)
+        }
+    }
+
+    /// Awaits completion of the off-main-actor cold-start `inbox-items.json` hydration.
+    func waitForLaunchCacheLoad() async {
+        await launchCacheTask?.value
+    }
+
+    private func applyLaunchCache(_ saved: Saved, expectedVisit: UInt64, expectedRevision: UInt64) {
+        isLaunchCacheLoaded = true
+        guard expectedVisit == hubVisit, !listed, itemsRevision == expectedRevision, items.isEmpty else { return }
         guard !saved.items.isEmpty else { return }
         items = saved.items
         cursor = saved.storedCursor
@@ -129,10 +237,32 @@ final class InboxStore {
         teachLarkSync()
     }
 
-    /// The current record, or the bare item array written before cursors were kept. One key keeps each pair atomic.
-    static func loadSaved(in folder: URL? = nil) -> Saved {
-        if let saved = StateCache.load(Self.stateName, as: Saved.self, in: folder) { return saved }
-        return Saved(items: StateCache.load(Self.stateName, as: [InboxItem].self, in: folder) ?? [], cursor: nil, hub: nil)
+    private nonisolated enum StoredPayload: Decodable {
+        case saved(Saved)
+        case legacy([InboxItem])
+
+        init(from decoder: Decoder) throws {
+            let container = try decoder.singleValueContainer()
+            if let saved = try? container.decode(Saved.self) {
+                self = .saved(saved)
+            } else {
+                self = .legacy(try container.decode([InboxItem].self))
+            }
+        }
+
+        var saved: Saved {
+            switch self {
+            case .saved(let saved): saved
+            case .legacy(let items): Saved(items: items, cursor: nil, hub: nil)
+            }
+        }
+    }
+
+    /// The current record, or the bare item array written before cursors were kept. One key keeps each pair atomic
+    /// and decodes both formats from a single disk read.
+    nonisolated static func loadSaved(in folder: URL? = nil) -> Saved {
+        StateCache.load(Self.stateName, as: StoredPayload.self, in: folder)?.saved
+            ?? Saved(items: [], cursor: nil, hub: nil)
     }
 
     /// A locally edited or overlaid list deliberately has no cursor: the next launch then reads the whole hub list.
@@ -166,7 +296,12 @@ final class InboxStore {
 
     /// Done items older than the list's few days, from the hub's history (GET /api/v1/inbox/done), newest done first:
     /// the current assistant's, as the history is one manager's (its cursor is, docs/protocol/protocol.md "Paged lists").
-    private(set) var history: [InboxItem] = []
+    private(set) var history: [InboxItem] = [] {
+        didSet {
+            historyRevision &+= 1
+            syncHistoryIndexAndCells()
+        }
+    }
     /// The hub may have more history: true until a page comes back without a next one, or a hub without it (404).
     private(set) var historyMore = true
     private(set) var historyLoading = false
@@ -187,7 +322,7 @@ final class InboxStore {
         Task {
             defer { if epoch == historyEpoch { historyLoading = false } }
             do {
-                let page = try await asked.api.inboxDone(after: historyNext, connectors: Self.drawsConnectors)
+                let page = try await asked.api.inboxDone(after: historyNext, connectors: true)
                 guard epoch == historyEpoch else { return }
                 let items = Self.stamped(page.items, manager: asked.manager)
                 let known = Set(history.map(\.key))
@@ -246,7 +381,7 @@ final class InboxStore {
         let epoch = historyEpoch
         Task {
             do {
-                let days = try await asked.api.inboxDoneDays(zone: TimeZone.current.identifier, connectors: Self.drawsConnectors)
+                let days = try await asked.api.inboxDoneDays(zone: TimeZone.current.identifier, connectors: true)
                 if epoch == historyEpoch { doneDays = days }
             } catch let e as APIError where e.status == 404 || e.status == 405 || e.status == 400 {
                 guard epoch == historyEpoch else { return }
@@ -266,7 +401,7 @@ final class InboxStore {
         Task {
             defer { if epoch == historyEpoch { groupLoading.remove(key) } }
             do {
-                let page = try await asked.api.inboxDone(after: groupNext[key], before: range.end, connectors: Self.drawsConnectors)
+                let page = try await asked.api.inboxDone(after: groupNext[key], before: range.end, connectors: true)
                 guard epoch == historyEpoch else { return }
                 let items = Self.stamped(page.items, manager: asked.manager)
                 var complete = page.next == nil
@@ -302,6 +437,9 @@ final class InboxStore {
     func forget() {
         hubVisit &+= 1
         retryingFailed = false
+        launchCacheTask?.cancel()
+        launchCacheTask = nil
+        isLaunchCacheLoaded = true
         reloading?.cancel()
         reloading = nil
         pendingHint = nil
@@ -395,6 +533,11 @@ final class InboxStore {
             return
         }
         guard visit == hubVisit else { return }
+        // Let any in-flight cold-start disk hydration finish off-main-actor so delta requests reuse the cached cursor.
+        if !isLaunchCacheLoaded {
+            await launchCacheTask?.value
+            guard visit == hubVisit else { return }
+        }
         let hub = api.config.url
         let held = listTag.flatMap { $0.hub == hub && $0.revision == itemsRevision ? $0.etag : nil }
         let baseRevision = itemsRevision
@@ -408,7 +551,7 @@ final class InboxStore {
         }
         do {
             if withoutDeltas.contains(hub) {
-                let answer = try await api.inboxListing(connectors: Self.drawsConnectors, etag: held)
+                let answer = try await api.inboxListing(connectors: true, etag: held)
                 guard visit == hubVisit else { return }
                 if let listing = answer.listing {
                     apply(marks.lay(listing.items, seq: seq))
@@ -418,7 +561,7 @@ final class InboxStore {
                 listTag = answer.etag.map { (etag: $0, hub: hub, revision: itemsRevision) }
             } else {
                 let since = Self.since(cursor: cursor, for: hub)
-                let listing = try await api.inboxListing(connectors: Self.drawsConnectors, since: since)
+                let listing = try await api.inboxListing(connectors: true, since: since)
                 guard visit == hubVisit else { return }
                 let isDelta = listing.delta == true && since != InboxListing.noCursor
                 let baseUnchanged = itemsRevision == baseRevision && cursor?.hub == hub && cursor?.value == since
@@ -468,7 +611,7 @@ final class InboxStore {
             // as a failed refresh's do. An offline assistant is said on the page itself.
             var failed: String?
             do {
-                _ = try await api.manager(manager).refreshInbox(connectors: Self.drawsConnectors)
+                _ = try await api.manager(manager).refreshInbox(connectors: true)
             } catch {
                 if (error as? APIError)?.code != "assistant_offline" { failed = error.shown }
             }
@@ -480,9 +623,6 @@ final class InboxStore {
         }
     }
 
-    /// The connectors' items (GitHub…) are drawn on iOS and visionOS (#2611, #2736); the watch fetches its own (WatchModel, #2727).
-    private static let drawsConnectors = true
-
     private func fetch(_ api: APIClient, visit: UInt64) async {
         loading = true
         let seq = marks.beginList()
@@ -493,7 +633,7 @@ final class InboxStore {
             }
         }
         do {
-            let listing = try await api.refreshInbox(connectors: Self.drawsConnectors)
+            let listing = try await api.refreshInbox(connectors: true)
             guard visit == hubVisit else { return }
             apply(marks.lay(listing.items, seq: seq))
             if storedSources != listing.storedSources { storedSources = listing.storedSources }

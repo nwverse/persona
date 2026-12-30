@@ -1,8 +1,12 @@
 package assistantwire
 
 import (
+	"bytes"
 	"encoding/json"
+	"errors"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/timelinewire"
 )
 
 // FeedTurnID names the conversation turn a feed card causally belongs to.
@@ -97,11 +101,72 @@ type FeedEventType string
 
 const FeedItemChanged FeedEventType = "assistant_feed"
 
-// FeedEvent carries an inserted or updated item to the clients watching a conversation.
+// FeedEvent carries an inserted or updated item to the clients watching a conversation. TimelineEntries, when present,
+// is the source-authoritative display metadata for Item (and the plan or task cards the item settles) in the same
+// shape a feed read returns; older clients ignore it and keep their own fail-closed rendering.
 type FeedEvent struct {
-	Conversation string        `json:"conversation"`
-	Item         FeedItem      `json:"item"`
-	Type         FeedEventType `json:"type"`
+	Conversation    string                           `json:"conversation"`
+	Item            FeedItem                         `json:"item"`
+	Type            FeedEventType                    `json:"type"`
+	TimelineEntries []timelinewire.TimelineEntryMeta `json:"timeline_entries,omitempty"`
+}
+
+// TaskAudience identifies who a task is meant for: unset (""), human-facing ("human"),
+// autonomous ("autonomous"), or an explicit unknown value decoded from a newer peer ("unknown").
+type TaskAudience string
+
+const (
+	TaskAudienceUnset      TaskAudience = ""
+	TaskAudienceHuman      TaskAudience = "human"
+	TaskAudienceAutonomous TaskAudience = "autonomous"
+	TaskAudienceUnknown    TaskAudience = "unknown"
+)
+
+// ParseTaskAudience normalizes a raw audience string into the closed TaskAudience set.
+func ParseTaskAudience(raw string) TaskAudience {
+	switch TaskAudience(raw) {
+	case TaskAudienceUnset:
+		return TaskAudienceUnset
+	case TaskAudienceHuman:
+		return TaskAudienceHuman
+	case TaskAudienceAutonomous:
+		return TaskAudienceAutonomous
+	default:
+		return TaskAudienceUnknown
+	}
+}
+
+// Valid reports whether a is one of the known audience values (unset, human, or autonomous).
+func (a TaskAudience) Valid() bool {
+	switch a {
+	case TaskAudienceUnset, TaskAudienceHuman, TaskAudienceAutonomous:
+		return true
+	default:
+		return false
+	}
+}
+
+// MarshalJSON encodes known values verbatim and normalizes any unrecognized value to TaskAudienceUnknown.
+func (a TaskAudience) MarshalJSON() ([]byte, error) {
+	return json.Marshal(string(ParseTaskAudience(string(a))))
+}
+
+// UnmarshalJSON decodes empty or null as TaskAudienceUnset, known values verbatim, and any
+// unrecognized string from a newer peer as TaskAudienceUnknown.
+func (a *TaskAudience) UnmarshalJSON(data []byte) error {
+	if a == nil {
+		return errors.New("assistantwire.TaskAudience: UnmarshalJSON on nil pointer")
+	}
+	if bytes.Equal(bytes.TrimSpace(data), []byte("null")) {
+		*a = TaskAudienceUnset
+		return nil
+	}
+	var raw string
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	*a = ParseTaskAudience(raw)
+	return nil
 }
 
 // TaskCard is a stable rendering slot for a task's plan, progress and completion.
@@ -120,4 +185,8 @@ type TaskCard struct {
 	Reason    string `json:"reason,omitempty"`
 	ReceiptID string `json:"receipt_id,omitempty"`
 	ReportID  string `json:"report_id,omitempty"`
+	// Audience and OwnerRequested reflect the live to-do's owner-facing flags so timeline projection sees updates
+	// made after a plan was created. Older clients ignore these optional fields.
+	Audience       TaskAudience `json:"audience,omitempty"`
+	OwnerRequested bool         `json:"owner_requested,omitempty"`
 }

@@ -11,10 +11,12 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/modelhttp/sourceproxy"
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	"github.com/nwverse/persona/server/internal/node/agentexec/runtimereg"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
+	"github.com/nwverse/persona/server/internal/node/secgate"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	localws "github.com/nwverse/persona/server/internal/node/taskworkspace/local"
 	"github.com/nwverse/persona/server/internal/nodeproto"
@@ -260,6 +262,11 @@ func (n *Node) readonlyStartIDsBlocked(h *runtimeConn, protected bool, ids ...st
 	})
 }
 
+func (h *runtimeConn) enforcedReadonlyMode(launcher string) string {
+	l, _ := h.launcherNamed(cmp.Or(launcher, h.helloLauncher()))
+	return secgate.EnforcedReadonlyMode(h.agent(), l.PermissionModes)
+}
+
 // runtimeStartOn starts a session in runtime h (session.start): the directory, the first message, the launcher picked
 // and what the form chose with it (model, permission mode, effort), the kind of agent a launcher it does not have
 // starts (agent_type, caps.same_kind), the session to continue. Fields are sent only when set: a runtime that knows
@@ -298,9 +305,8 @@ func (n *Node) runtimeStartOn(ctx context.Context, h *runtimeConn, p runtimeStar
 	enforcedResume := hasStickyBinding || (p.Resume != "" && n.enforcedReadonlyRuntimeOf(p.Resume) != "")
 	_, isEngineRuntime := engineRuntimes[h.id()]
 	h.mu.Lock()
-	capsReadonly := h.hello.Caps.Readonly
+	capsReadonly, startCapGen := h.hello.Caps.Readonly, h.capGen
 	h.mu.Unlock()
-	startCapGen := h.currentCapGen()
 	startGen := h.currentProfileGen()
 	_, discoveredWrapper := discoveredAgyWrapperEnv(p.Launcher)
 	launcherAgent, launcherKnown := h.launcherIdentity(p.Launcher)
@@ -312,15 +318,12 @@ func (n *Node) runtimeStartOn(ctx context.Context, h *runtimeConn, p runtimeStar
 		return nil, nil, readonlyStartUnsupported()
 	}
 	if enforceRO {
-		p.EnforceReadonly, p.PermissionMode = true, proto.ModeDefault
-	}
-	if wantEnforceRO && isEngineRuntime && !h.isDaemon() {
+		p.EnforceReadonly, p.PermissionMode = true, h.enforcedReadonlyMode(p.Launcher)
+	} else if wantEnforceRO && isEngineRuntime && !h.isDaemon() {
 		p.PermissionMode, p.EnforceReadonly = proto.ModePlan, true
 	}
-	if p.PermissionMode == "plan" {
-		if !runtimeextras.PlanStartReadonlyAllowed(p.PermissionMode, capsReadonly) {
-			return nil, nil, readonlyStartUnsupported()
-		}
+	if !runtimeextras.PlanStartReadonlyAllowed(p.PermissionMode, capsReadonly) {
+		return nil, nil, readonlyStartUnsupported()
 	}
 	// A remote companion owns its filesystem. For a fresh local start, check the
 	// requested directory on this node before the companion can spawn a worker.
@@ -512,14 +515,18 @@ func (n *Node) runtimeStartOn(ctx context.Context, h *runtimeConn, p runtimeStar
 			s.StartedByPersona = true
 		}
 	}
-	roEvidence := acceptedStart{runtime: runtimeextras.ReadonlyRuntimeBinding(enforceRO, h.id()), sandbox: agyOSSandbox, dispatch: enforceRO || p.EnforceReadonly && isEngineRuntime}
+	instead := runtimereg.CleanInstead(res.Instead, func(effort string) bool { return validModes("", effort) == nil }, maxLauncherText)
+	roEvidence := acceptedStart{runtime: runtimeextras.ReadonlyRuntimeBinding(enforceRO, h.id()), sandbox: agyOSSandbox, dispatch: enforceRO || p.EnforceReadonly && isEngineRuntime, keepDefaultModel: modelswitch.KeepRuntimeDefaultModel(h.agent(), p.Resume == "", p.Model)}
+	if instead != nil {
+		roEvidence.insteadModel = instead.Model
+	}
 	if enforceRO && !h.isDaemon() {
 		roStartID = runtimeextras.StartTaintCandidateID(s.SessionID, roPredictedIDs, runtimeIDRe.MatchString, n.readonlyExcludedID(h, beforeOwned))
 		if s.SessionID != "" && !slices.Contains(roPredictedIDs, s.SessionID) && beforeOwned[s.SessionID] {
 			return nil, nil, readonlyStartUnsupported()
 		}
 	}
-	if enforceRO && !h.isDaemon() && s.PermissionMode != "" && s.PermissionMode != proto.ModeDefault {
+	if enforceRO && !h.isDaemon() && s.PermissionMode != "" && s.PermissionMode != p.PermissionMode {
 		return nil, nil, n.refusedAnswer(ctx, h, p, s.SessionID, beforeOwned, readonlyStartUnsupported())
 	}
 	acceptedTranscript := runtimeextras.StartTranscriptPath(s.SessionID, row.Transcript, namesTranscript, n.transcriptPath)
@@ -544,7 +551,6 @@ func (n *Node) runtimeStartOn(ctx context.Context, h *runtimeConn, p runtimeStar
 	if p.Prompt != "" && started.SessionID != "" && p.SessionID == "" {
 		n.ttft.armIfUnarmedOwned(n.runtimeTrackKey(h, startGen, started.SessionID), h.serial, startGen, sentAt, "")
 	}
-	instead := runtimereg.CleanInstead(res.Instead, func(effort string) bool { return validModes("", effort) == nil }, maxLauncherText)
 	return started, instead, nil
 }
 
@@ -585,7 +591,7 @@ func (n *Node) recordAgyRuntimeStart(h *runtimeConn, s *proto.Session, p runtime
 		s.AutoDegraded = s.AutoDegraded || degraded
 		n.setAutoDegraded(s.SessionID, degraded)
 	}
-	start.model, start.effort, start.remote = cmp.Or(s.Model, p.Model), cmp.Or(s.Effort, p.Effort), h.remoteAgent()
+	start.model, start.effort, start.remote = modelswitch.RuntimeStartModel(h.agent(), p.Model, s.Model, start.insteadModel, start.keepDefaultModel), cmp.Or(s.Effort, p.Effort), h.remoteAgent()
 	n.state.acceptAgyStart(s.SessionID, start, mode, asked, degraded, src, managedAgy)
 }
 
@@ -596,7 +602,7 @@ func (n *Node) recordRuntimeStart(h *runtimeConn, s *proto.Session, p runtimeSta
 		return
 	}
 	start.launcher, start.cwd, start.remote, start.dispatch = cmp.Or(s.Launcher, p.Launcher), cmp.Or(s.Cwd, p.Cwd), h.remoteAgent(), start.dispatch || p.EnforceReadonly
-	start.model, start.effort = cmp.Or(strings.TrimSpace(s.Model), strings.TrimSpace(p.Model)), cmp.Or(strings.TrimSpace(s.Effort), strings.TrimSpace(p.Effort))
+	start.model, start.effort = modelswitch.RuntimeStartModel(h.agent(), p.Model, s.Model, start.insteadModel, start.keepDefaultModel), cmp.Or(strings.TrimSpace(s.Effort), strings.TrimSpace(p.Effort))
 	n.state.acceptStart(s.SessionID, start, transcript, engineRuntimes[h.id()])
 }
 

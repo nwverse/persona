@@ -39,7 +39,7 @@ func (s codexAbandonedStart) used(n *Node) bool {
 	if err != nil {
 		c = s.thread.server
 	}
-	return t.turn != "" || !codexstart.Unused(s.thread.path, codexRolloutReader) || codexstart.HasTurn(s.thread.raw, c.wire.call)
+	return t.turn != "" || !codexstart.Unused(s.thread.path, codexRolloutReader) || codexstart.HasTurn(s.thread.raw, c.wire.Call)
 }
 
 func (s codexAbandonedStart) leaf() codexstart.AbandonedStart {
@@ -165,7 +165,7 @@ func (n *Node) failedCodexSession(ctx context.Context, pane string, began time.T
 		return ""
 	}
 	at, _ := codexThreadStart(rolloutPath(home, thread))
-	if at.IsZero() || at.Before(began.Add(-2*time.Second)) || !n.claimCodexThread(pane, id) {
+	if at.IsZero() || at.Before(began.Add(-2*time.Second)) || !n.panes.Claim(pane, id) {
 		return ""
 	}
 	return id
@@ -181,7 +181,7 @@ func (n *Node) codexCleanupPorts(ctx context.Context) codexstart.CleanupPorts {
 		ArchiveBusyCode:       nativeArchiveBusy,
 		AgentPane:             n.agentPaneForCleanup,
 		Interrupt:             n.interruptCodex,
-		Unclaim:               n.unclaimCodexThread,
+		Unclaim:               n.panes.Unclaim,
 		Notify:                n.notifySessions,
 		CleanupFailedMessage:  codexstart.CleanupFailedMessage(i18n.From(ctx)),
 		CleanupTimeoutMessage: codexstart.CleanupTimeoutMessage(i18n.From(ctx)),
@@ -205,10 +205,8 @@ func (n *Node) closeFailedCodexStart(ctx context.Context, start codexAbandonedSt
 }
 
 func (n *Node) deleteFailedAgent(session, pane string) {
-	n.mu.Lock()
+	n.readonlyReports.Make().RevokeSession(session) // before the row goes: no moment with a grant and no session
 	n.panes.RemoveAgentIfPane(session, pane)
-	n.readonlyRegistryLocked().RevokeSession(session)
-	n.mu.Unlock()
 }
 
 func (n *Node) nativeArchiveLeaf(ctx context.Context, id string) error {

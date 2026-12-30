@@ -10,8 +10,10 @@ import (
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/fleetinventory"
 	"github.com/nwverse/persona/server/internal/assistant/startfailure"
+	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
 	"github.com/nwverse/persona/server/internal/assistant/task/gates"
 	taskview "github.com/nwverse/persona/server/internal/assistant/task/projection"
+	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -22,7 +24,7 @@ import (
 
 type taskDetails struct {
 	Task      taskDetailRow                  `json:"task"`
-	Criteria  []BriefCriterion               `json:"criteria"`
+	Criteria  []briefs.BriefCriterion        `json:"criteria"`
 	Rounds    []assistantwire.TodoRound      `json:"rounds"`
 	Results   []assistantwire.TodoResult     `json:"results,omitempty"`
 	Recap     *assistantwire.TodoRecap       `json:"recap,omitempty"`
@@ -45,20 +47,20 @@ type taskDetailRow struct {
 	Quiet          bool                             `json:"quiet"` // always present: strict detail decoders require the key, even when false
 	Agents         []TodoAgent                      `json:"agents"`
 	Images         []TodoImage                      `json:"images,omitempty"`
-	Brief          *TaskBrief                       `json:"brief,omitempty"`
+	Brief          *briefs.TaskBrief                `json:"brief,omitempty"`
 	Supervision    *Supervision                     `json:"supervision,omitempty"`
 	Ask            *todoAsk                         `json:"ask,omitempty"`
 	DecisionReview *projection.DecisionReview       `json:"decision_review,omitempty"`
 	DecisionLater  *assistantwire.TodoDecisionLater `json:"decision_later,omitempty"`
-	Delivery       *TodoDelivery                    `json:"delivery,omitempty"`
+	Delivery       *stages.TodoDelivery             `json:"delivery,omitempty"`
 	Check          *TodoCheck                       `json:"check,omitempty"`
 	ResultReport   *taskResultReport                `json:"result_report,omitempty"`
 	Stage          string                           `json:"stage,omitempty"`
 	StageKind      string                           `json:"stage_kind,omitempty"`
 	// Keep the pull request facts and ending flag available to existing clients.
 	PRURL        string                         `json:"pr_url,omitempty"`
-	PRStatus     *TodoPRStatus                  `json:"pr_status,omitempty"`
-	OtherPRs     []TodoPRStatus                 `json:"other_prs,omitempty"`
+	PRStatus     *stages.TodoPRStatus           `json:"pr_status,omitempty"`
+	OtherPRs     []stages.TodoPRStatus          `json:"other_prs,omitempty"`
 	StageDone    bool                           `json:"stage_done,omitempty"`
 	RuntimePhase assistantwire.TaskPhase        `json:"runtime_phase,omitempty"`
 	WaitState    *assistantwire.TaskWaitState   `json:"wait_state,omitempty"`
@@ -168,14 +170,14 @@ func (s *Service) readTaskDetail(w http.ResponseWriter, r *http.Request) {
 	apierr.WriteJSON(w, result)
 }
 
-func taskCriteria(t Todo) []BriefCriterion {
+func taskCriteria(t Todo) []briefs.BriefCriterion {
 	switch {
 	case t.Brief != nil:
 		return nonNilSlice(briefCriteriaFrom(t, *t.Brief))
 	case t.Supervision != nil:
-		return nonNilSlice(briefCriteriaFrom(t, TaskBrief{Criteria: t.Supervision.DoneWhen}))
+		return nonNilSlice(briefCriteriaFrom(t, briefs.TaskBrief{Criteria: t.Supervision.DoneWhen}))
 	default:
-		return []BriefCriterion{}
+		return []briefs.BriefCriterion{}
 	}
 }
 

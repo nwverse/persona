@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordwire"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -97,7 +98,7 @@ func TestEngineSwitchRefusals(t *testing.T) {
 		{"launcher not on this computer", nil, map[string]any{"launcher": "nowhere"}, proto.CodeSwitchLauncherMissing},
 		{"an assistant conversation", func(t *testing.T, n *Node, f *fakeHerdr, cwd string) {
 			n.mu.Lock()
-			n.processes.Register(sidA, "", &assistantProc{})
+			n.processes.Register(sidA, "", testProc(agentexec.ProcessStart{}))
 			n.mu.Unlock()
 		}, map[string]any{"launcher": "cx"}, proto.CodeSwitchUnsupported},
 		{"a runtime's session", func(t *testing.T, n *Node, f *fakeHerdr, cwd string) {
@@ -565,7 +566,7 @@ func TestASwitchUnderWayIsListedPastItsAge(t *testing.T) {
 		}
 		listed := slices.DeleteFunc(n.sessionList(t.Context(), false), func(s proto.Session) bool { return s.SessionID != sidA })
 		for _, s := range append(listed, proto.Session{SessionID: sidA}) {
-			if n.decorate(&s); len(listed) != 1 || s.PendingSwitchValue() == nil || s.PendingSwitchValue().Agent != "codex" {
+			if n.decorateIn(&s, nil); len(listed) != 1 || s.PendingSwitchValue() == nil || s.PendingSwitchValue().Agent != "codex" {
 				t.Errorf("a switch under way (late %v) past switchMaxAge is not listed (%d rows): %+v", late, len(listed), s.SessionPending)
 			}
 		}
@@ -667,14 +668,12 @@ func TestEngineSwitchStopsWhenTheStartMayHaveTheMessage(t *testing.T) {
 			if n.pendingSwitch(sidA) != nil || n.switches().inFlight(sidA) {
 				t.Error("the switch still waits, or is left under way")
 			}
-			n.mu.Lock()
-			bound, guarded := n.panes.Session("w1:p1"), n.panes.Starting("w1:p1")
-			n.mu.Unlock()
-			if st, _ := n.state.get(sidA); bound == sidA || st.Pane == "w1:p1" || !guarded || n.readonlyRegistry().Has(token) {
+			bound, guarded := n.panes.View().Session("w1:p1"), n.panes.View().Starting("w1:p1")
+			if st, _ := n.state.get(sidA); bound == sidA || st.Pane == "w1:p1" || !guarded || n.readonlyReports.Make().Has(token) {
 				t.Fatalf("the pane is still the old session's (bound %q, record %q) or open to a guess (%v)", bound, st.Pane, guarded)
 			}
 			row := proto.Session{SessionID: sidA} // listed as switching while the thread is looked for: it may yet make a session (#33523)
-			if n.decorate(&row); row.PendingSwitchValue() == nil {
+			if n.decorateIn(&row, nil); row.PendingSwitchValue() == nil {
 				t.Error("the switch whose thread is looked for late is not listed")
 			}
 			var kept []proto.EngineLeg
@@ -754,8 +753,8 @@ func TestLateLookEndingLeavesTheNextStartItsPane(t *testing.T) {
 	id := <-started
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	if w := n.panes.Wait("w1:p1"); w == nil || w.ID() != id || n.panes.Starting("w1:p1") {
-		t.Errorf("the start answered %q; the pane has row %v, still being opened %v", id, w, n.panes.Starting("w1:p1"))
+	if w := n.panes.View().Wait("w1:p1"); w == nil || w.ID() != id || n.panes.View().Starting("w1:p1") {
+		t.Errorf("the start answered %q; the pane has row %v, still being opened %v", id, w, n.panes.View().Starting("w1:p1"))
 	}
 }
 
@@ -1307,9 +1306,7 @@ func TestTookUpAgain(t *testing.T) {
 	if !n.tookUpAgain(sidA, left) {
 		t.Error("a session that runs, with a switch picked since, counts as not taken up")
 	}
-	n.mu.Lock()
-	deleteLiveAgentLocked(n, sidA)
-	n.mu.Unlock()
+	deleteLiveAgent(n, sidA)
 	if !n.tookUpAgain(sidA, left) {
 		t.Error("a switch picked since does not count")
 	}

@@ -12,6 +12,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
 	"github.com/nwverse/persona/server/internal/assistant/managerhost"
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistant/turnread"
 	"github.com/nwverse/persona/server/internal/assistant/turnrecovery"
@@ -175,7 +176,7 @@ func (s *Service) workTurnEnded(ctx context.Context, machine, sid string) {
 	}
 	s.wakeWaitersOn(machine, sid)
 	// On a timer: a goroutine asleep through the window would hold a stack per pending turn end (#2472).
-	s.afterTurnCompletion(settleOf(s.triageCfg(ctx)), func() { s.workTurnSettled(ctx, machine, sid) })
+	s.fleet.delayer.arm(settleOf(s.triageCfg(ctx)), func() { s.workTurnSettled(ctx, machine, sid) })
 }
 
 // workTurnSettled checks the turn after the settle window.
@@ -905,9 +906,7 @@ func (s *Service) launchWorkTurn1PlanReplacement(ctx, linkCtx context.Context, t
 	if repl.Reroute != nil {
 		repl.Reroute.Reason = finalNotice
 	}
-	s.restage(linkCtx, repl.TodoID, func(st *todoStage) {
-		st.NoReportChannelSessions = taskapp.RecordNoReportChannel(st.NoReportChannelSessions, s.canonical(mid), sid, repl.verifiedReportChannel)
-	})
+	s.restage(linkCtx, repl.TodoID, stages.ReportChannel(s.canonical(mid), sid, repl.verifiedReportChannel))
 	lerr := s.linkPlanAgent(linkCtx, repl, mid, sid, false)
 	if errors.Is(lerr, db.ErrTodoCompleted) {
 		lerr = s.linkPlanAgent(linkCtx, repl, mid, sid, true)

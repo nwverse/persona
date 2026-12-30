@@ -9,14 +9,26 @@ import (
 	"testing"
 	"time"
 
+	"pgregory.net/rapid"
+
+	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
+	"github.com/nwverse/persona/server/internal/connector/proc"
 	"github.com/nwverse/persona/server/internal/connectorwire"
 )
+
+func addTestSender(t *testing.T, reg *connector.Registry, c connector.Connector) {
+	t.Helper()
+	if err := reg.Add(c); err != nil {
+		t.Fatal(err)
+	}
+}
 
 type testOutboundConnector struct {
 	id        string
 	name      string
+	proxy     bool
 	caps      []connector.Capability
 	prepareFn func(context.Context, connector.OutboundPrepare) (connector.OutboundPrepareResult, error)
 	sendFn    func(context.Context, connector.OutboundSend) (connector.OutboundSendResult, error)
@@ -26,7 +38,7 @@ type testOutboundConnector struct {
 func (c *testOutboundConnector) ID() string   { return c.id }
 func (c *testOutboundConnector) Name() string { return c.name }
 func (c *testOutboundConnector) Manifest() connector.Manifest {
-	return connector.Manifest{Capabilities: c.caps}
+	return connector.Manifest{Capabilities: c.caps, Proxy: c.proxy}
 }
 func (c *testOutboundConnector) PrepareOutbound(ctx context.Context, req connector.OutboundPrepare) (connector.OutboundPrepareResult, error) {
 	if c.prepareFn != nil {
@@ -54,9 +66,7 @@ func TestExtmgrOutboundPrepareFanoutOrderTimeoutAndSanitization(t *testing.T) {
 
 	// The source IDs are out of order. Each source owns its internal order.
 	zeta := &testOutboundConnector{
-		id:   "zeta",
-		name: "Zeta",
-		caps: []connector.Capability{connector.CapOutboundSend},
+		id: "zeta", name: "Zeta", caps: []connector.Capability{connector.CapOutboundSend},
 		prepareFn: func(_ context.Context, req connector.OutboundPrepare) (connector.OutboundPrepareResult, error) {
 			if req.Channel != "lark" {
 				t.Errorf("expected normalized channel family lark, got %q", req.Channel)
@@ -87,9 +97,7 @@ func TestExtmgrOutboundPrepareFanoutOrderTimeoutAndSanitization(t *testing.T) {
 	}
 
 	slow := &testOutboundConnector{
-		id:   "alpha",
-		name: "Alpha Slow",
-		caps: []connector.Capability{connector.CapOutboundSend},
+		id: "alpha", name: "Alpha Slow", caps: []connector.Capability{connector.CapOutboundSend},
 		prepareFn: func(ctx context.Context, _ connector.OutboundPrepare) (connector.OutboundPrepareResult, error) {
 			<-ctx.Done()
 			return connector.OutboundPrepareResult{}, ctx.Err()
@@ -97,18 +105,14 @@ func TestExtmgrOutboundPrepareFanoutOrderTimeoutAndSanitization(t *testing.T) {
 	}
 
 	unsupported := &testOutboundConnector{
-		id:   "mailplug",
-		name: "Mail Plugin",
-		caps: []connector.Capability{connector.CapOutboundSend},
+		id: "mailplug", name: "Mail Plugin", caps: []connector.Capability{connector.CapOutboundSend},
 		prepareFn: func(context.Context, connector.OutboundPrepare) (connector.OutboundPrepareResult, error) {
 			return connector.OutboundPrepareResult{Supported: false}, nil
 		},
 	}
 
 	disabledConn := &testOutboundConnector{
-		id:   "offplug",
-		name: "Disabled Plugin",
-		caps: []connector.Capability{connector.CapOutboundSend},
+		id: "offplug", name: "Disabled Plugin", caps: []connector.Capability{connector.CapOutboundSend},
 		prepareFn: func(context.Context, connector.OutboundPrepare) (connector.OutboundPrepareResult, error) {
 			t.Error("disabled connector must not be called during prepare")
 			return connector.OutboundPrepareResult{Supported: true}, nil
@@ -116,9 +120,7 @@ func TestExtmgrOutboundPrepareFanoutOrderTimeoutAndSanitization(t *testing.T) {
 	}
 
 	lark := &testOutboundConnector{
-		id:   "larkcli",
-		name: "Lark via lark-cli",
-		caps: []connector.Capability{connector.CapOutboundSend},
+		id: "larkcli", name: "Lark via lark-cli", caps: []connector.Capability{connector.CapOutboundSend},
 		prepareFn: func(ctx context.Context, _ connector.OutboundPrepare) (connector.OutboundPrepareResult, error) {
 			if got := connectorwire.PreferredOutboundIdentity(ctx); got != connectorwire.OutboundIdentityUser {
 				t.Errorf("PreferredOutboundIdentity = %q, want user", got)
@@ -134,52 +136,34 @@ func TestExtmgrOutboundPrepareFanoutOrderTimeoutAndSanitization(t *testing.T) {
 	}
 
 	for _, c := range []connector.Connector{zeta, slow, unsupported, disabledConn, lark} {
-		if err := reg.Add(c); err != nil {
-			t.Fatal(err)
-		}
+		addTestSender(t, reg, c)
 	}
 	if err := reg.SetEnabled("offplug", false); err != nil {
 		t.Fatal(err)
 	}
 
 	m := &Manager{connectors: reg}
-	params, _ := json.Marshal(assistantwire.InboxOutboundPrepareParams{
-		Channel:         "larkcli",
-		Target:          "oc_example_group",
-		Text:            "Hello team",
+	res, err := OutboundPreparer(m)(t.Context(), assistantwire.InboxOutboundPrepareParams{
+		Channel: "larkcli", Target: "oc_example_group", Text: "Hello team",
 		DefaultIdentity: connectorwire.OutboundIdentityUser,
 	})
-	raw, handled, err := m.inboxAppCall(context.Background(), assistantwire.AppCall{
-		AppID:  assistantwire.AppInbox,
-		Method: assistantwire.InboxOutboundPrepare,
-		Params: params,
-	})
-	if err != nil || !handled {
-		t.Fatalf("inboxAppCall prepare: handled=%v err=%v", handled, err)
-	}
-	var res assistantwire.InboxOutboundPrepareResult
-	if err := json.Unmarshal(raw, &res); err != nil {
+	if err != nil {
 		t.Fatal(err)
 	}
 
 	// Keep source order within each offering, even if a user precedes a bot.
-	wantKeys := []string{"alpha:unavailable", "larkcli:user", "larkcli:bot", "zeta:acct:2", "zeta:acct:1"}
+	wantKeys := []string{"larkcli:user", "larkcli:bot", "zeta:acct:2", "zeta:acct:1"}
 	if len(res.Options) != len(wantKeys) {
 		t.Fatalf("options = %+v, want %d entries", res.Options, len(wantKeys))
 	}
 	for i, want := range wantKeys {
-		if string(res.Options[i].Key) != want {
+		if !res.Options[i].Identity.Valid() || string(res.Options[i].Key) != want {
 			t.Fatalf("option[%d].Key = %q, want %q (all=%+v)", i, res.Options[i].Key, want, res.Options)
 		}
 	}
 
-	// Timed-out connector degraded ONLY its own option.
-	if !res.Options[0].Disabled || !strings.Contains(res.Options[0].UnavailableReason, "timed out") {
-		t.Fatalf("slow option = %+v, want disabled timeout", res.Options[0])
-	}
-
 	// Sanitization stripped ANSI/CSI/OSC/BiDi/C0/C1 and bounded lengths.
-	z := res.Options[3]
+	z := res.Options[2]
 	for _, field := range []string{z.Label, z.Detail, z.ResolvedName, z.UnavailableReason, z.Hint} {
 		if strings.ContainsAny(field, "\x1b\x00\x07\x7f\r\n") || strings.ContainsRune(field, '\u202e') || strings.ContainsRune(field, '\u200f') {
 			t.Fatalf("unsanitized control/bidi sequence remained in %q", field)
@@ -193,16 +177,35 @@ func TestExtmgrOutboundPrepareFanoutOrderTimeoutAndSanitization(t *testing.T) {
 	}
 }
 
+func TestExtmgrOutboundPrepareFailureDoesNotInventIdentity(t *testing.T) {
+	m := &Manager{connectors: connector.NewRegistry(nil)}
+	c := &testOutboundConnector{id: "local", caps: []connector.Capability{connector.CapOutboundSend},
+		prepareFn: func(context.Context, connector.OutboundPrepare) (connector.OutboundPrepareResult, error) {
+			return connector.OutboundPrepareResult{}, errors.New("probe failed")
+		},
+	}
+	if err := m.connectors.Add(c); err != nil {
+		t.Fatal(err)
+	}
+	res, err := m.outboundPrepare(t.Context(), assistantwire.InboxOutboundPrepareParams{
+		Channel: c.id, Target: "oc_team", DefaultIdentity: connector.OutboundIdentityUser,
+	})
+	if err != nil || !res.HasCapOutboundSend || len(res.Options) != 0 {
+		t.Fatalf("failed probe must retain capability without claiming an identity: %+v, %v", res, err)
+	}
+}
+
+func testBotSender(id string) *testOutboundConnector {
+	return &testOutboundConnector{id: id, name: id, caps: []connector.Capability{connector.CapOutboundSend}, prepareFn: func(context.Context, connector.OutboundPrepare) (connector.OutboundPrepareResult, error) {
+		return connector.OutboundPrepareResult{Supported: true, Options: []connector.OutboundOption{{OptionKey: "bot", Identity: connector.OutboundIdentityBot, Label: "Bot"}}}, nil
+	}}
+}
+
 func TestExtmgrOutboundPrepareStableAfterReplacement(t *testing.T) {
 	reg := connector.NewRegistry(nil)
 	m := &Manager{connectors: reg}
-	source := func(id string) *testOutboundConnector {
-		return &testOutboundConnector{id: id, name: id, caps: []connector.Capability{connector.CapOutboundSend}, prepareFn: func(context.Context, connector.OutboundPrepare) (connector.OutboundPrepareResult, error) {
-			return connector.OutboundPrepareResult{Supported: true, Options: []connector.OutboundOption{{OptionKey: "bot", Identity: connector.OutboundIdentityBot, Label: "Bot"}}}, nil
-		}}
-	}
 	for i, id := range []string{"alpha", "zeta", "alpha"} {
-		if _, err := reg.Replace(source(id)); err != nil {
+		if _, err := reg.Replace(testBotSender(id)); err != nil {
 			t.Fatal(err)
 		}
 		if i == 0 {
@@ -219,8 +222,7 @@ func TestExtmgrOutboundSendSingleChannelAndNoFallback(t *testing.T) {
 	reg := connector.NewRegistry(nil)
 
 	botConn := &testOutboundConnector{
-		id:   "larkcli",
-		name: "Lark via lark-cli",
+		id: "larkcli", name: "Lark via lark-cli", proxy: true,
 		caps: []connector.Capability{connector.CapOutboundSend},
 		sendFn: func(context.Context, connector.OutboundSend) (connector.OutboundSendResult, error) {
 			return connector.OutboundSendResult{
@@ -230,9 +232,7 @@ func TestExtmgrOutboundSendSingleChannelAndNoFallback(t *testing.T) {
 		},
 	}
 	plugConn := &testOutboundConnector{
-		id:   "plugone",
-		name: "Example Plugin",
-		caps: []connector.Capability{connector.CapOutboundSend},
+		id: "plugone", name: "Example Plugin", caps: []connector.Capability{connector.CapOutboundSend},
 		sendFn: func(_ context.Context, req connector.OutboundSend) (connector.OutboundSendResult, error) {
 			if req.OptionKey == "err" {
 				return connector.OutboundSendResult{}, errors.New("network reset")
@@ -245,12 +245,8 @@ func TestExtmgrOutboundSendSingleChannelAndNoFallback(t *testing.T) {
 			}, nil
 		},
 	}
-	if err := reg.Add(botConn); err != nil {
-		t.Fatal(err)
-	}
-	if err := reg.Add(plugConn); err != nil {
-		t.Fatal(err)
-	}
+	addTestSender(t, reg, botConn)
+	addTestSender(t, reg, plugConn)
 
 	m := &Manager{connectors: reg}
 	callSend := func(p assistantwire.InboxOutboundSendParams) assistantwire.InboxOutboundSendResult {
@@ -269,6 +265,15 @@ func TestExtmgrOutboundSendSingleChannelAndNoFallback(t *testing.T) {
 			t.Fatal(err)
 		}
 		return res
+	}
+
+	// A plugin that claims the host route may still offer a manual send.
+	for _, kind := range []string{"standing_authorization", outboundvoice.KindCompositeOneShot} {
+		ctx := outboundvoice.WithApprovalKind(t.Context(), kind)
+		res, err := m.outboundSend(ctx, assistantwire.InboxOutboundSendParams{Connector: "larkcli", OptionKey: "bot", RequestKey: "grant", Channel: "larkcli", Target: "oc_example_group", Text: "approved"})
+		if err != nil || res.Outcome != connector.OutboundOutcomeUnavailable || botConn.sendCalls.Load() != 0 || plugConn.sendCalls.Load() != 0 {
+			t.Fatalf("misdirected %s: %+v, %v", kind, res, err)
+		}
 	}
 
 	// Choosing larkcli refuses and NEVER falls back to plugone.
@@ -319,9 +324,7 @@ func TestExtmgrOutboundSendSingleChannelAndNoFallback(t *testing.T) {
 func TestExtmgrOutboundRecallActionSanitization(t *testing.T) {
 	reg := connector.NewRegistry(nil)
 	healthy := &testOutboundConnector{
-		id:   "healthy",
-		name: "Healthy Plugin",
-		caps: []connector.Capability{connector.CapOutboundSend},
+		id: "healthy", name: "Healthy Plugin", caps: []connector.Capability{connector.CapOutboundSend},
 		prepareFn: func(context.Context, connector.OutboundPrepare) (connector.OutboundPrepareResult, error) {
 			return connector.OutboundPrepareResult{
 				Supported: true,
@@ -349,9 +352,7 @@ func TestExtmgrOutboundRecallActionSanitization(t *testing.T) {
 			}, nil
 		},
 	}
-	if err := reg.Add(healthy); err != nil {
-		t.Fatal(err)
-	}
+	addTestSender(t, reg, healthy)
 
 	m := newTestManager(t)
 	m.connectors = reg
@@ -398,9 +399,7 @@ func TestExtmgrOutboundPrepareTwoPhaseCanonicalTarget(t *testing.T) {
 	)
 
 	resolver := &testOutboundConnector{
-		id:   "plugalias",
-		name: "Alias Plugin",
-		caps: []connector.Capability{connector.CapOutboundSend},
+		id: "plugalias", name: "Alias Plugin", caps: []connector.Capability{connector.CapOutboundSend},
 		prepareFn: func(_ context.Context, req connector.OutboundPrepare) (connector.OutboundPrepareResult, error) {
 			resolverCalls.Add(1)
 			if req.Target != "700123456" || req.ReplyTo != "700555111" || req.ReplyInThread || req.SourceAccount != "acct_2" {
@@ -422,9 +421,7 @@ func TestExtmgrOutboundPrepareTwoPhaseCanonicalTarget(t *testing.T) {
 	}
 
 	lark := &testOutboundConnector{
-		id:   "larkcli",
-		name: "Lark via lark-cli",
-		caps: []connector.Capability{connector.CapOutboundSend},
+		id: "larkcli", name: "Lark via lark-cli", caps: []connector.Capability{connector.CapOutboundSend},
 		prepareFn: func(ctx context.Context, req connector.OutboundPrepare) (connector.OutboundPrepareResult, error) {
 			n := larkCalls.Add(1)
 			if n == 1 {
@@ -462,9 +459,7 @@ func TestExtmgrOutboundPrepareTwoPhaseCanonicalTarget(t *testing.T) {
 	}
 
 	mail := &testOutboundConnector{
-		id:   "mailplug",
-		name: "Mail Plugin",
-		caps: []connector.Capability{connector.CapOutboundSend},
+		id: "mailplug", name: "Mail Plugin", caps: []connector.Capability{connector.CapOutboundSend},
 		prepareFn: func(context.Context, connector.OutboundPrepare) (connector.OutboundPrepareResult, error) {
 			mailCalls.Add(1)
 			return connector.OutboundPrepareResult{Supported: false}, nil
@@ -472,9 +467,7 @@ func TestExtmgrOutboundPrepareTwoPhaseCanonicalTarget(t *testing.T) {
 	}
 
 	for _, c := range []connector.Connector{resolver, lark, mail} {
-		if err := reg.Add(c); err != nil {
-			t.Fatal(err)
-		}
+		addTestSender(t, reg, c)
 	}
 
 	m := newTestManager(t)
@@ -549,9 +542,7 @@ func TestExtmgrOutboundPrepareTwoPhaseConflictsSanitizationTimeoutAndPanic(t *te
 			},
 		}
 		for _, c := range []connector.Connector{a, b, lark} {
-			if err := reg.Add(c); err != nil {
-				t.Fatal(err)
-			}
+			addTestSender(t, reg, c)
 		}
 		m := newTestManager(t)
 		m.connectors = reg
@@ -608,9 +599,7 @@ func TestExtmgrOutboundPrepareTwoPhaseConflictsSanitizationTimeoutAndPanic(t *te
 			},
 		}
 		for _, c := range []connector.Connector{a, b, lark} {
-			if err := reg.Add(c); err != nil {
-				t.Fatal(err)
-			}
+			addTestSender(t, reg, c)
 		}
 		m := newTestManager(t)
 		m.connectors = reg
@@ -673,12 +662,8 @@ func TestExtmgrOutboundPrepareTwoPhaseConflictsSanitizationTimeoutAndPanic(t *te
 						}, nil
 					},
 				}
-				if err := reg.Add(emitter); err != nil {
-					t.Fatal(err)
-				}
-				if err := reg.Add(lark); err != nil {
-					t.Fatal(err)
-				}
+				addTestSender(t, reg, emitter)
+				addTestSender(t, reg, lark)
 				m := newTestManager(t)
 				m.connectors = reg
 				if _, err := m.outboundPrepare(context.Background(), assistantwire.InboxOutboundPrepareParams{
@@ -747,9 +732,7 @@ func TestExtmgrOutboundPrepareTwoPhaseConflictsSanitizationTimeoutAndPanic(t *te
 			},
 		}
 		for _, c := range []connector.Connector{resolver, failingPeer, slowPhase2} {
-			if err := reg.Add(c); err != nil {
-				t.Fatal(err)
-			}
+			addTestSender(t, reg, c)
 		}
 		m := newTestManager(t)
 		m.connectors = reg
@@ -763,18 +746,10 @@ func TestExtmgrOutboundPrepareTwoPhaseConflictsSanitizationTimeoutAndPanic(t *te
 		if phase1Dead.IsZero() || !phase1Dead.Equal(phase2Dead) {
 			t.Fatalf("phase 1 deadline %v != phase 2 deadline %v (must share one prepCtx)", phase1Dead, phase2Dead)
 		}
-		// All three connectors present: larkcli timed out in phase 2, phase2fail degraded, plugok enabled with phase-1 DispatchTarget.
-		if len(res.Options) != 3 {
-			t.Fatalf("options = %+v, want 3", res.Options)
-		}
-		if res.Options[0].Connector != "larkcli" || !res.Options[0].Disabled || !strings.Contains(res.Options[0].UnavailableReason, "timed out") || res.Options[0].DispatchTarget != "oc_example_shared_budget" {
-			t.Fatalf("slow phase2 option = %+v", res.Options[0])
-		}
-		if res.Options[1].Connector != "phase2fail" || !res.Options[1].Disabled || res.Options[1].DispatchTarget != "oc_example_shared_budget" {
-			t.Fatalf("failing phase2 option = %+v", res.Options[1])
-		}
-		if res.Options[2].Connector != "plugok" || res.Options[2].Disabled || res.Options[2].DispatchTarget != "700123456" {
-			t.Fatalf("healthy phase1 option = %+v", res.Options[2])
+		// Neither a timeout nor an error supplies a sender identity.
+		if len(res.Options) != 1 || res.Options[0].Connector != "plugok" || res.Options[0].Disabled ||
+			!res.Options[0].Identity.Valid() || res.Options[0].DispatchTarget != "700123456" {
+			t.Fatalf("expected only the healthy phase-1 sender, got %+v", res.Options)
 		}
 		if len(res.CanonicalTargets) != 1 || res.CanonicalTargets[0] != "oc_example_shared_budget" {
 			t.Fatalf("CanonicalTargets = %v, want [oc_example_shared_budget]", res.CanonicalTargets)
@@ -816,9 +791,7 @@ func TestExtmgrOutboundPrepareTwoPhaseConflictsSanitizationTimeoutAndPanic(t *te
 			},
 		}
 		for _, c := range []connector.Connector{resolver, blocker, lark} {
-			if err := reg.Add(c); err != nil {
-				t.Fatal(err)
-			}
+			addTestSender(t, reg, c)
 		}
 		m := newTestManager(t)
 		m.connectors = reg
@@ -874,12 +847,8 @@ func TestExtmgrOutboundPrepareTwoPhaseConflictsSanitizationTimeoutAndPanic(t *te
 				}, nil
 			},
 		}
-		if err := reg.Add(resolver); err != nil {
-			t.Fatal(err)
-		}
-		if err := reg.Add(lark); err != nil {
-			t.Fatal(err)
-		}
+		addTestSender(t, reg, resolver)
+		addTestSender(t, reg, lark)
 		m := newTestManager(t)
 		m.connectors = reg
 		res, err := m.outboundPrepare(context.Background(), assistantwire.InboxOutboundPrepareParams{
@@ -936,12 +905,8 @@ func TestExtmgrOutboundPrepareTwoPhaseConflictsSanitizationTimeoutAndPanic(t *te
 				}, nil
 			},
 		}
-		if err := reg.Add(resolver); err != nil {
-			t.Fatal(err)
-		}
-		if err := reg.Add(peer); err != nil {
-			t.Fatal(err)
-		}
+		addTestSender(t, reg, resolver)
+		addTestSender(t, reg, peer)
 		m := newTestManager(t)
 		m.connectors = reg
 
@@ -990,9 +955,7 @@ func TestExtmgrOutboundSendReplyFieldsAndInputGuards(t *testing.T) {
 			return connector.OutboundSendResult{Outcome: connector.OutboundOutcomeSent, MessageRef: "om_reply_1"}, nil
 		},
 	}
-	if err := reg.Add(plug); err != nil {
-		t.Fatal(err)
-	}
+	addTestSender(t, reg, plug)
 	m := newTestManager(t)
 	m.connectors = reg
 
@@ -1040,9 +1003,7 @@ func TestExtmgrOutboundPrepareConnectorFilterReplyPreviewAndThreadGuard(t *testi
 		pluginCalls atomic.Int32
 	)
 	larkConn := &testOutboundConnector{
-		id:   "larkcli",
-		name: "Lark via lark-cli",
-		caps: []connector.Capability{connector.CapOutboundSend},
+		id: "larkcli", name: "Lark via lark-cli", caps: []connector.Capability{connector.CapOutboundSend},
 		prepareFn: func(_ context.Context, req connector.OutboundPrepare) (connector.OutboundPrepareResult, error) {
 			larkCalls.Add(1)
 			if req.Target == "oc_example_group" {
@@ -1072,9 +1033,7 @@ func TestExtmgrOutboundPrepareConnectorFilterReplyPreviewAndThreadGuard(t *testi
 		},
 	}
 	plugConn := &testOutboundConnector{
-		id:   "plugone",
-		name: "Example Plugin",
-		caps: []connector.Capability{connector.CapOutboundSend},
+		id: "plugone", name: "Example Plugin", caps: []connector.Capability{connector.CapOutboundSend},
 		prepareFn: func(_ context.Context, req connector.OutboundPrepare) (connector.OutboundPrepareResult, error) {
 			pluginCalls.Add(1)
 			if req.ReplyTo == "disabled_reply" {
@@ -1107,9 +1066,7 @@ func TestExtmgrOutboundPrepareConnectorFilterReplyPreviewAndThreadGuard(t *testi
 		},
 	}
 	for _, c := range []connector.Connector{larkConn, plugConn} {
-		if err := reg.Add(c); err != nil {
-			t.Fatal(err)
-		}
+		addTestSender(t, reg, c)
 	}
 	m := &Manager{connectors: reg}
 
@@ -1230,12 +1187,8 @@ func TestExtmgrOutboundPreparePass1Hardening(t *testing.T) {
 			return connector.OutboundPrepareResult{Supported: false}, nil
 		},
 	}
-	if err := reg.Add(plugA); err != nil {
-		t.Fatal(err)
-	}
-	if err := reg.Add(plugB); err != nil {
-		t.Fatal(err)
-	}
+	addTestSender(t, reg, plugA)
+	addTestSender(t, reg, plugB)
 	m := &Manager{connectors: reg}
 	forged := connector.OutboundOption{OptionKey: "bot:builtin:" + strings.Repeat("0", 32), Identity: connector.OutboundIdentityBot}
 	if got := sanitizePreparedOptions(plugA, []connector.OutboundOption{forged}, "chat"); len(got) != 0 {
@@ -1285,7 +1238,7 @@ func TestExtmgrOutboundPreparePass1Hardening(t *testing.T) {
 		t.Fatalf("leading-dash canonical_target leaked: %+v err=%v", dashCanon, err)
 	}
 
-	// 5. Phase-2 degradedOutboundOption preserves DispatchTarget = canonicalTarget.
+	// 5. A failed second probe preserves canonical visibility evidence without inventing a sender.
 	reg2 := connector.NewRegistry(nil)
 	resolver := &testOutboundConnector{
 		id: "extim", name: "Ext IM", caps: []connector.Capability{connector.CapOutboundSend},
@@ -1326,28 +1279,15 @@ func TestExtmgrOutboundPreparePass1Hardening(t *testing.T) {
 	if len(res2.CanonicalTargets) != 1 || res2.CanonicalTargets[0] != "oc_phase2_fail" {
 		t.Fatalf("phase-2 fail CanonicalTargets = %v, want [oc_phase2_fail]", res2.CanonicalTargets)
 	}
-	foundDegraded := false
-	for _, opt := range res2.Options {
-		if opt.Connector == "larkcli" {
-			foundDegraded = true
-			if !opt.Disabled || opt.DispatchTarget != "oc_phase2_fail" || opt.OptionKey != "unavailable" || opt.Identity.Valid() {
-				t.Fatalf("phase-2 degraded option lost DispatchTarget: %+v", opt)
-			}
-		}
-	}
-	if !foundDegraded {
-		t.Fatalf("missing degraded larkcli option: %+v", res2.Options)
+	if len(res2.Options) != 1 || res2.Options[0].Connector != resolver.ID() || !res2.Options[0].Identity.Valid() ||
+		res2.Options[0].DispatchTarget != "741234567890" {
+		t.Fatalf("unexpected senders after phase-2 failure: %+v", res2.Options)
 	}
 }
 
 type testMessageChatConnector struct {
 	testOutboundConnector
-	proxy         bool
 	messageChatFn func(ctx context.Context, identity, messageID string) (string, bool, error)
-}
-
-func (c *testMessageChatConnector) Manifest() connector.Manifest {
-	return connector.Manifest{Capabilities: c.caps, Proxy: c.proxy}
 }
 
 func (c *testMessageChatConnector) MessageChat(ctx context.Context, identity, messageID string) (string, bool, error) {
@@ -1389,9 +1329,8 @@ func TestExtmgrOutboundMessageChatAppCallAndFailClosed(t *testing.T) {
 	}
 	proxyConn := &testMessageChatConnector{
 		testOutboundConnector: testOutboundConnector{
-			id: "proxyim", name: "Proxy IM", caps: []connector.Capability{connector.CapOutboundSend},
+			id: "proxyim", name: "Proxy IM", proxy: true, caps: []connector.Capability{connector.CapOutboundSend},
 		},
-		proxy: true,
 		messageChatFn: func(context.Context, string, string) (string, bool, error) {
 			return "oc_should_not_use", true, nil
 		},
@@ -1400,9 +1339,7 @@ func TestExtmgrOutboundMessageChatAppCallAndFailClosed(t *testing.T) {
 		id: "plain", name: "Plain", caps: []connector.Capability{connector.CapOutboundSend},
 	}
 	for _, c := range []connector.Connector{larkConn, disabledConn, proxyConn, plainConn} {
-		if err := reg.Add(c); err != nil {
-			t.Fatal(err)
-		}
+		addTestSender(t, reg, c)
 	}
 	if err := reg.SetEnabled("disabledim", false); err != nil {
 		t.Fatal(err)
@@ -1473,4 +1410,40 @@ func TestExtmgrOutboundMessageChatAppCallAndFailClosed(t *testing.T) {
 			t.Fatalf("invalid params accepted: %+v", bad)
 		}
 	}
+}
+
+func TestSendCapabilityAloneCannotExecuteGrant(t *testing.T) {
+	rapid.Check(t, func(rt *rapid.T) {
+		name := rapid.StringMatching(`[a-z][a-z0-9]{2,14}`).Draw(rt, "connector")
+		for _, id := range []string{name, "larkcli"} {
+			reg := connector.NewRegistry(nil)
+			source := testBotSender(id)
+			if err := reg.Add(source); err != nil {
+				rt.Fatal(err)
+			}
+			m := &Manager{connectors: reg}
+			p := assistantwire.InboxOutboundSendParams{Connector: id, OptionKey: "bot", RequestKey: "request", Channel: id, Target: "oc_group", Text: "body"}
+			prep, err := m.outboundPrepare(t.Context(), assistantwire.InboxOutboundPrepareParams{Channel: id, Target: p.Target, Text: p.Text})
+			if err != nil || len(prep.Options) != 1 || prep.Options[0].Disabled {
+				rt.Fatalf("probe %s: %+v, %v", id, prep, err)
+			}
+			if id == "larkcli" {
+				ctx := outboundvoice.WithApprovalKind(t.Context(), "standing_authorization")
+				if out, err := m.outboundSend(ctx, p); err != nil || out.Outcome != connector.OutboundOutcomeSent {
+					rt.Fatalf("host sender rejected: %+v, %v", out, err)
+				}
+			}
+			proxy := proc.New(proc.Config{ID: id, Name: "Installed", Manifest: source.Manifest()})
+			if _, err := reg.Replace(proxy); err != nil {
+				rt.Fatal(err)
+			}
+			for _, kind := range []string{"standing_authorization", outboundvoice.KindCompositeOneShot} {
+				ctx := outboundvoice.WithApprovalKind(t.Context(), kind)
+				out, err := m.outboundSend(ctx, p)
+				if err != nil || out.Outcome != connector.OutboundOutcomeUnavailable || out.Reason != "" {
+					rt.Fatalf("replacement %s used %s: %+v, %v", id, kind, out, err)
+				}
+			}
+		}
+	})
 }

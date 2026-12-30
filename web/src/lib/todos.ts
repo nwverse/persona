@@ -17,7 +17,7 @@ import type {
 import { enc } from "./api";
 import { parseAPIError, retryable, unrecoverableError } from "./api-errors";
 import { activityOf, stateOf } from "./format";
-import { foldedState, homeSessionKey, sessionKey } from "./child-sessions";
+import { foldedState, homeSessionKey, isFoldedIn, rowKey, sessionKey } from "./child-sessions";
 import { foldRows } from "./folded-rows";
 import { todoSessionOrder, splitAgentSessions, type AgentGroup, type AgentMutes } from "./agent-groups";
 import { supervisorHeld } from "./supervisor-held";
@@ -349,9 +349,25 @@ function hasPriorAgentRound(agents: Todo["agents"]): boolean {
   return (agents ?? []).some((agent) => agent.session_id && !agent.dismissed_at && !agent.start_error);
 }
 
+function isTerminalTodo(
+  todo: Pick<Todo, "phase" | "view"> & Partial<Pick<Todo, "done_at" | "done_by" | "cancelled_at">>,
+): boolean {
+  const v = todo.view;
+  return Boolean(
+    todo.cancelled_at ||
+    todo.done_by === "cancelled" ||
+    (v ? v.phase === "done" && v.reason !== "failed_start" : todo.phase === "done" || todo.phase === "cancelled") ||
+    (todo.done_at && todo.done_by && todo.done_by !== "reported"),
+  );
+}
+
 /** Its Agent did not start and no retry took over: explicit failed-start/retry signals win. A legacy view is not a Core
  *  phase: its explicit failed_start wins, while a prior round keeps every other projected state despite diagnostics. */
-export function failedToStart(todo: Pick<Todo, "start_error" | "failed_start_superseded" | "phase" | "idle" | "needs" | "view" | "agents">): boolean {
+export function failedToStart(
+  todo: Pick<Todo, "start_error" | "failed_start_superseded" | "phase" | "idle" | "needs" | "view" | "agents"> &
+    Partial<Pick<Todo, "done_at" | "done_by" | "cancelled_at">>,
+): boolean {
+  if (isTerminalTodo(todo)) return false;
   if (todo.failed_start_superseded === false || todo.needs?.kind === "retry" && todo.failed_start_superseded === undefined) return true;
   if (todo.view) {
     if (todo.view.reason === "failed_start") return true;
@@ -379,8 +395,8 @@ export function isSupersededFailedStart(todo: Pick<Todo, "view" | "failed_start_
 /** Match the hub's closed cursor window. FailTodo stores done_at for initial and follow-up start failures alike;
  *  legacy start_error and Core's explicit failed-start state keep it open unless cancelled or superseded. */
 export function isClosedForHistory(todo: Todo): boolean {
-  const failedStart = Boolean(todo.start_error) || failedToStart(todo);
-  return (Boolean(todo.done_at) && (!failedStart || isCancelled(todo))) || isSupersededFailedStart(todo);
+  if (isTerminalTodo(todo) || isSupersededFailedStart(todo)) return true;
+  return Boolean(todo.done_at) && (!(todo.start_error || failedToStart(todo)) || isCancelled(todo));
 }
 
 /**
@@ -1328,14 +1344,15 @@ export function dockAgents(sessions: Session[], todos: Todo[], conversation: str
   for (const t of todos) {
     // a Core summary row carries no origin: it is a task all the same, and its Agents fold under its row
     if (!t.origin && t.phase === undefined) manual.add(t.id);
-    else if (!t.done_at) for (const a of t.agents ?? []) if (!a.released_at) taskAgents.add(sessionKey(a.machine_id, a.session_id));
+    else if (!t.done_at) for (const a of t.agents ?? []) if (!a.released_at) taskAgents.add(rowKey(a.machine_id, a.session_id));
   }
   const out: DockAgent[] = [];
   for (const s of sessions) {
     if (s.assistant) continue;
     const state = activityOf(s);
     if (state !== "needs_you" && state !== "working") continue;
-    if (taskAgents.has(sessionKey(s.machine_id, s.session_id))) continue;
+    if (taskAgents.has(rowKey(s.machine_id, s.session_id))) continue;
+    if (!s.view?.counted && isFoldedIn(s, taskAgents)) continue;
     if (s.todo && !manual.has(s.todo.id)) continue;
     out.push({ session: s, state });
   }

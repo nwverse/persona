@@ -15,6 +15,10 @@ func TestIOSPreAdoptionKeepsShippedVisibility(t *testing.T) {
 	const detailRegion assistantwire.UIPlacementRegionID = "core/tasks.detail-toolbar"
 	const listRegion assistantwire.UIPlacementRegionID = "core/tasks.list-toolbar"
 	const boardRegion assistantwire.UIPlacementRegionID = "core/tasks.board-toolbar"
+	const headerActionsRegion assistantwire.UIPlacementRegionID = "core/conversation.header-actions"
+	const headerOverflowRegion assistantwire.UIPlacementRegionID = "core/conversation.header-overflow"
+	const chromeRegion assistantwire.UIPlacementRegionID = "core/conversation.chrome"
+	const sidebarFooterRegion assistantwire.UIPlacementRegionID = "core/navigation.sidebar-footer"
 
 	want := map[assistantwire.UIPlacementRegionID]map[assistantwire.UIPlacementID]assistantwire.UIPlacementVisibility{
 		menuRegion: {
@@ -25,6 +29,19 @@ func TestIOSPreAdoptionKeepsShippedVisibility(t *testing.T) {
 			"core/navigation.conversation-new-main":  more,
 			"core/navigation.conversation-archive":   more,
 			"core/navigation.conversation-delete":    more,
+		},
+		headerActionsRegion: {
+			"core/conversation.screen": more,
+		},
+		headerOverflowRegion: {
+			"core/conversation.panel-remove-task":   more,
+			"core/conversation.botmux-display-mode": more,
+		},
+		chromeRegion: {
+			"core/conversation.goal-bar": pinned,
+		},
+		sidebarFooterRegion: {
+			"core/navigation.sidebar-new-space": pinned,
 		},
 		detailRegion: {
 			"core/tasks.edit":       more,
@@ -77,7 +94,8 @@ func TestIOSPreAdoptionKeepsShippedVisibility(t *testing.T) {
 		}
 	}
 
-	// iPad regular-only entries (Find in Chat / Context Details) must not be offered on iPhone compact.
+	// Find in Chat / Context Details are offered on both iOS widths; the recommendation starts
+	// hidden while the pre-adoption mount keeps the shipped More position (#48537 follow-up).
 	header, ok := cat.Region("core/conversation.header")
 	if !ok {
 		t.Fatal("conversation header region missing")
@@ -90,19 +108,18 @@ func TestIOSPreAdoptionKeepsShippedVisibility(t *testing.T) {
 		"core/conversation.find", "core/conversation.context-details",
 	} {
 		entry := headerByID[id]
-		if _, supported := entry.Scope("ios:compact"); supported {
-			t.Fatalf("%s must not be offered on ios:compact", id)
-		}
-		se, supported := entry.Scope("ios:regular")
-		if !supported {
-			t.Fatalf("%s missing ios:regular", id)
-		}
-		if se.Recommended().Visibility() != hidden {
-			t.Fatalf("%s ios:regular recommended = %q, want hidden", id, se.Recommended().Visibility())
-		}
-		mount, ok := se.Released().Mount("pre_adoption")
-		if !ok || mount.Visibility() != more {
-			t.Fatalf("%s ios:regular pre_adoption = %+v, want more", id, mount)
+		for _, scope := range []assistantwire.UIPlacementScope{"ios:compact", "ios:regular"} {
+			se, supported := entry.Scope(scope)
+			if !supported {
+				t.Fatalf("%s missing %s", id, scope)
+			}
+			if se.Recommended().Visibility() != hidden {
+				t.Fatalf("%s %s recommended = %q, want hidden", id, scope, se.Recommended().Visibility())
+			}
+			mount, ok := se.Released().Mount("pre_adoption")
+			if !ok || mount.Visibility() != more {
+				t.Fatalf("%s %s pre_adoption = %+v, want more", id, scope, mount)
+			}
 		}
 	}
 

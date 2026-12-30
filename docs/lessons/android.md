@@ -1,5 +1,26 @@
 # Lessons: Android
 
+## Test Overview before opening a conversation (#49807)
+
+A cached Today card depends on visiting the main conversation and on the card surviving feed eviction. Exercise a
+cold Overview with one routine, then add a synced event and follow both taps to its detail. Test a refused read
+after a successful one. An empty response from a synced list only describes what has been imported.
+Test an undated list after a dated one as well (#49846). Throwing on missing optional times made the refresh
+keep the previous event and its tap destination. Keep missing dates distinct from a failed request.
+
+## A kept link does not say how a task ended (#11854)
+
+A hand-off card took "it still has a to-do id" to mean "the to-do is there". Once a to-do outside the list window kept its
+id for an exact read, its card said "Closed before an Agent started" about a task that had run. Ask
+`AgentHandoff.closedUnstarted`, not the id. The tests missed it because they left `hasOlderTodos` at its default and
+checked for a missing to-do before the card would. Pass what the screen passes, and read the state the way it does.
+
+## Check the drawer key and the organizer key together (#48633)
+
+A route can open the right checklist while its shortcut edits a different page on another device. Test with
+the key the other client sends, then with both spellings, an omission and an older server. Include a hide,
+reload and restore. A fixture that enables every built-in page hides this failure.
+
 ## Exercise the drawer with the older server’s own response (#48458)
 
 A test that sets both `pages.shown` and `sidebar_enabled` can pass even when no real phone on a v1 server can

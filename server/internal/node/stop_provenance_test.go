@@ -57,7 +57,7 @@ func TestStopRPCPersistsItsProvenance(t *testing.T) {
 			if tc.name == "supervision timeout stop" {
 				status = proto.StatusWorking
 			}
-			seedLiveAgentLocked(n, sidA, host.Agent{Agent: "claude", PaneID: "w1:p1", TabID: "w1:t1",
+			seedLiveAgent(n, sidA, host.Agent{Agent: "claude", PaneID: "w1:p1", TabID: "w1:t1",
 				WorkspaceID: "w1", AgentStatus: status})
 			quitsOn(f, "w1:p1", sidA, nil, shellPane("w1:p1", "w1:t1", "w1", cwd, sidA))
 			tc.params["session_id"] = sidA
@@ -96,7 +96,7 @@ func TestStopChangesNeedDurableProvenanceBeforeTouchingTerminal(t *testing.T) {
 			cwd := mkdir(t, filepath.Join(home, "project"))
 			initial := sessionState{Launcher: "claude", Cwd: cwd, Pane: "w1:p1", StopCause: proto.StopIdle, StopCauseAt: 1}
 			n.state.put(sidA, initial)
-			seedLiveAgentLocked(n, sidA, host.Agent{Agent: "claude", PaneID: "w1:p1", TabID: "w1:t1", WorkspaceID: "w1"})
+			seedLiveAgent(n, sidA, host.Agent{Agent: "claude", PaneID: "w1:p1", TabID: "w1:t1", WorkspaceID: "w1"})
 			var logs strings.Builder
 			n.logger = log.New(&logs, "", 0)
 			var mu sync.Mutex
@@ -136,7 +136,7 @@ func TestStopChangesNeedDurableProvenanceBeforeTouchingTerminal(t *testing.T) {
 			f.reset()
 			params := map[string]any{"session_id": sidA}
 			if tc.method == "session.start" {
-				deleteLiveAgentLocked(n, sidA)
+				deleteLiveAgent(n, sidA)
 				params = map[string]any{"resume_session_id": sidA, "resume_automatic": true}
 			}
 			_, err := request(t, n, tc.method, params)
@@ -192,7 +192,7 @@ func TestUnconfirmedAutomaticStopDoesNotGrantRecovery(t *testing.T) {
 	withStop(t, 1, 20*time.Millisecond)
 	cwd := mkdir(t, filepath.Join(home, "project"))
 	n.state.put(sidA, sessionState{Launcher: "claude", Cwd: cwd, Pane: "w1:p1", StopCause: proto.StopIdle})
-	seedLiveAgentLocked(n, sidA, host.Agent{Agent: "claude", PaneID: "w1:p1", TabID: "w1:t1",
+	seedLiveAgent(n, sidA, host.Agent{Agent: "claude", PaneID: "w1:p1", TabID: "w1:t1",
 		WorkspaceID: "w1", AgentStatus: proto.StatusIdle})
 	f.reply("session.snapshot", snapshot(nil, nil, []any{
 		claudeAgent(sidA, proto.StatusIdle, "w1:p1", "w1:t1", "w1", cwd, ""),
@@ -732,4 +732,22 @@ func TestCloseCauseProperty(t *testing.T) {
 			t.Fatalf("connection %#v, record %#v; want %#v and %#v", gotConn, gotRecord, wantConn, wantRecord)
 		}
 	})
+}
+
+func cursorACPTestPeerPair(t *testing.T, onReq func(context.Context, string, json.RawMessage) (any, error), onEvt func(string, json.RawMessage)) *rpc.Peer {
+	t.Helper()
+	serverConn, clientConn := net.Pipe()
+	ctx, cancel := context.WithCancel(context.Background())
+	srv := rpc.New("srv", serverConn)
+	srv.OnRequest = onReq
+	srv.OnEvent = onEvt
+	cli := rpc.New("cli", clientConn)
+	go func() { _ = srv.Serve(ctx, serverConn) }()
+	go func() { _ = cli.Serve(ctx, clientConn) }()
+	t.Cleanup(func() {
+		cancel()
+		_ = serverConn.Close()
+		_ = clientConn.Close()
+	})
+	return cli
 }

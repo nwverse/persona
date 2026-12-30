@@ -65,7 +65,7 @@ func (n *Node) cursorPaneSessionID(a host.Agent, bound string) string {
 }
 
 func (n *Node) cursorPaneLink(id string, a host.Agent) (native, path string, ok bool) {
-	if r, ok := n.cursorPanes.Report(a.PaneID); ok {
+	if r, ok := n.cursorPanes.Report(a.PaneID); ok && !cursor.IsBotmux(a) {
 		path := r.Path()
 		if path == "" {
 			path = n.cursorTranscriptOf(r.Conversation())
@@ -114,7 +114,7 @@ func (n *Node) cursorPaneSnapshot(id string, a host.Agent) (*cursor.Snapshot, er
 	if !ok || path == "" {
 		return nil, &rpc.Error{Code: codeNotFound, Message: "Cursor CLI conversation not linked yet"}
 	}
-	return n.cursor.history.SnapshotAt(id, cursor.IDPrefix+native, path)
+	return n.cursor.history.PaneSnapshot(a.PaneID, id, cursor.IDPrefix+native, path)
 }
 
 func (n *Node) cursorPaneCall(ctx context.Context, method, id string, a host.Agent, params json.RawMessage) (any, error, bool) {
@@ -144,27 +144,47 @@ func (n *Node) cursorPaneCall(ctx context.Context, method, id string, a host.Age
 	return n.cursorReadCalls(ctx, method, id, params, snap, info, false)
 }
 
-func (n *Node) decorateCursorPane(s *proto.Session, id string, a host.Agent, seen map[string]bool, linked map[string]string) {
+// decorateCursorPane completes s, the row of pane a, from its conversation, and answers the id Cursor's history lists
+// that under ("" while not linked).
+func (n *Node) decorateCursorPane(s *proto.Session, id string, a host.Agent) string {
 	native, path, ok := n.cursorPaneLink(id, a)
 	if !ok {
-		return
+		return ""
 	}
-	seen[cursor.IDPrefix+native] = true
-	linked[cursor.IDPrefix+native] = id
-	if path == "" {
-		return
-	}
-	if snap, err := n.cursor.history.SnapshotAt(id, cursor.IDPrefix+native, path); err == nil {
-		cursor.DecoratePaneSession(s, snap, snippet)
-	}
+	listed := cursor.IDPrefix + native
+	n.cursorPanes.DecoratePane(s, &n.cursor.history, a.PaneID, id, listed, path, snippet)
+	return listed
 }
 
-func (n *Node) cursorStatus(id string, a host.Agent, now time.Time) string {
-	r, hooked := n.cursorPanes.Report(a.PaneID)
-	return cursor.ResolvePaneStatus(n.workAgentStatus(a, now), r, hooked, now, n.cursorTranscriptOf, n.cursorPanes.TranscriptEnded, func() string {
+func (c cursorCLI) status(id string, a host.Agent, now time.Time, _ *listRound) string {
+	n := c.n
+	return n.cursorPanes.Status(a, n.workAgentStatus(a, now), now, n.cursorTranscriptOf, func() string {
 		if _, path, ok := n.cursorPaneLink(id, a); ok {
 			return path
 		}
 		return ""
 	})
+}
+
+// cursorCLI is Cursor's CLI, whose pane Herdr drives.
+type cursorCLI struct{ plainCLI }
+
+func (cursorCLI) live(r *listedPane) liveRow { return cursorPaneRow{r} }
+
+type cursorPaneRow struct{ *listedPane }
+
+func (r cursorPaneRow) merge() {
+	r.drivenByHost()
+	r.covers = r.n.decorateCursorPane(&r.s, r.id, r.a) // its linked conversation (cursor_pane.go)
+}
+
+// linkedCursorPanes is, by the id Cursor's history lists a conversation under, the pane row running it.
+func linkedCursorPanes(rows []*listedPane) map[string]string {
+	linked := map[string]string{}
+	for _, r := range rows {
+		if _, ok := r.steps.(cursorPaneRow); ok && r.covers != "" {
+			linked[r.covers] = r.id
+		}
+	}
+	return linked
 }

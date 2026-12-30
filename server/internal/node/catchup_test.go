@@ -17,6 +17,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -146,13 +147,13 @@ func testNodeBeforePrepareHome(t testing.TB) (*Node, string) {
 	// Register directory removal before cleanup so it runs after the conversations stop.
 	_ = t.TempDir()
 	home := shortTempDir(t)
-	n := &Node{home: home, allowTempCodexHomes: true, dir: filepath.Join(home, ".persona"), paths: map[string]string{}, files: map[string]*transcript.File{},
-		panes: panes.PaneBookWithRows(map[string]host.Agent{}, nil), watches: map[string]*watch{}, state: &stateFile{Sessions: map[string]sessionState{}},
+	n := (&Node{home: home, allowTempCodexHomes: true, dir: filepath.Join(home, ".persona"), paths: map[string]string{}, files: map[string]*transcript.File{},
+		panes: panes.SeededForTest(nil, map[string]host.Agent{}, nil), watches: map[string]*watch{}, state: &stateFile{Sessions: map[string]sessionState{}},
 		// The scripted shell is ready as soon as the fake creates it. Tests of shell readiness opt back into
 		// observation with watchShell (shellsettle_test.go).
 		shellSettled: true, readyPoll: 20 * time.Millisecond,
 		// Work a turn leaves behind can log after its test ended (checkTurnUsage, once home is gone).
-		logger: log.New(io.Discard, "", 0)}
+		logger: log.New(io.Discard, "", 0)}).bindUpdateService()
 	// A send looks at the box once after typing and confirms nothing: most fakes never write what was typed into the
 	// transcript, and would wait out the window (#6428). sendconfirm_test.go sets one.
 	n.claudeTiming = claude.DefaultPaneTiming()
@@ -164,7 +165,7 @@ func testNodeBeforePrepareHome(t testing.TB) (*Node, string) {
 	t.Cleanup(n.starts.close)
 	// Runners survive a node restart. Stop them before the test removes home.
 	t.Cleanup(func() {
-		n.cacheWarmPool().close()
+		n.cacheWarmPool().Close()
 		n.stopHostedAssistants()
 	})
 	return n, home
@@ -180,10 +181,10 @@ func (b *listPush) drain() {
 
 // Stop active, spare and retired conversations through their runners. A fake PID may belong to the test itself.
 func (n *Node) stopHostedAssistants() {
-	seen := map[*assistantProc]bool{}
-	var procs []*assistantProc
-	add := func(p *assistantProc) {
-		if p != nil && !seen[p] && p.runner != nil && p.runner.client != nil {
+	seen := map[*nodeassistant.Process]bool{}
+	var procs []*nodeassistant.Process
+	add := func(p *nodeassistant.Process) {
+		if p != nil && !seen[p] && p.RunnerProc() != nil && p.RunnerProc().Launched() {
 			seen[p] = true
 			procs = append(procs, p)
 		}
@@ -192,10 +193,10 @@ func (n *Node) stopHostedAssistants() {
 	for _, p := range n.processes.Active() {
 		add(p)
 	}
-	add(n.spare)
+	add(n.processes.Spare())
 	n.mu.Unlock()
-	liveAssistants.Range(func(k, _ any) bool {
-		if p := k.(*assistantProc); p.owner.Load() == n {
+	nodeassistant.EachLive(func(p *nodeassistant.Process) bool {
+		if ownerOf(p, nil) == n {
 			add(p)
 		}
 		return true
@@ -358,9 +359,7 @@ func TestParsedTranscriptsAreEvicted(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer n.unwatch(id(0))
-	n.mu.Lock()
-	seedLiveAgentLocked(n, id(1), host.Agent{})
-	n.mu.Unlock()
+	seedLiveAgent(n, id(1), host.Agent{})
 	for i := 1; i < total; i++ {
 		if _, err := n.file(id(i)); err != nil {
 			t.Fatal(err)

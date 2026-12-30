@@ -19,6 +19,7 @@ import (
 	"github.com/coder/websocket"
 
 	"github.com/nwverse/persona/sdk/go/wire"
+	"github.com/nwverse/persona/server/internal/assistant/meetingbook"
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extension/host"
 	"github.com/nwverse/persona/server/internal/extwire"
@@ -1085,18 +1086,6 @@ func tokenFromEnv(env []string, key string) string {
 // using a fictional id also proves no hardcoded id is required.
 const stopTestID = "generation-stop-plugin"
 
-// testRuntimeInstances adapts the manager's live process generation to the
-// module runtime for the stop-path tests.
-type testRuntimeInstances struct{ h *Manager }
-
-func (i testRuntimeInstances) InstanceGeneration(id string) uint64 {
-	return i.h.InstanceGeneration(id)
-}
-func (i testRuntimeInstances) InstanceStorageKey(id string) string { return id }
-func (i testRuntimeInstances) InstanceScopeGranted(string, string) bool {
-	return false
-}
-
 // revokeRecorder records generation-scoped RevokeRun calls and leaves the rest
 // to the real recording runtime.
 type revokeRecorder struct {
@@ -1132,6 +1121,17 @@ type stopHarness struct {
 	socket string
 }
 
+// anyPackageRuns lets a test's own program run: it is no recording package, and what is tested is the revocation.
+type anyPackageRuns struct{ *recordinghost.Service }
+
+func (anyPackageRuns) Withheld(string) error { return nil }
+
+func (r anyPackageRuns) BindRun(id string, spec *host.Spec) {
+	check := spec.Check
+	r.Service.BindRun(id, spec)
+	spec.Check = check
+}
+
 func newStopGenerationHarness(t *testing.T) *stopHarness {
 	t.Helper()
 	h := newTestManager(t)
@@ -1139,11 +1139,11 @@ func newStopGenerationHarness(t *testing.T) *stopHarness {
 	res := &c2cResolver{}
 	svc := recordinghost.New(stopTestID, h.cfg.dir,
 		recordinghost.WithRelay(h),
-		recordinghost.WithInstances(testRuntimeInstances{h: h}),
+		recordinghost.WithInstances(h), recordinghost.WithWriter(meetingbook.NewRecordingRuntime(true, true, nil)),
 		recordinghost.WithProvider(func() recordinghost.HostPorts {
 			return c2cHostPorts{target: res.resolve}
 		}))
-	h.opts.Runtime = svc
+	h.opts.Runtime = anyPackageRuns{svc}
 	if admission := svc.Start(); admission != nil {
 		h.opts.AudioStreamAdmission = admission
 	}
@@ -1181,7 +1181,7 @@ func (x *stopHarness) grantToken(t *testing.T) string {
 func (x *stopHarness) attachRecorder(t *testing.T) *revokeRecorder {
 	t.Helper()
 	hp := x.h.extensions.get(stopTestID)
-	rec := &revokeRecorder{RuntimeSeams: x.svc}
+	rec := &revokeRecorder{RuntimeSeams: anyPackageRuns{x.svc}}
 	hp.seams = rec
 	return rec
 }
@@ -1237,7 +1237,7 @@ func TestStaleGenerationStopDoesNotRevokeNewRun(t *testing.T) {
 	x := newStopGenerationHarness(t)
 	token := x.grantToken(t)
 	rec := x.attachRecorder(t)
-	current := x.h.InstanceGeneration(stopTestID)
+	current := x.h.Instance(stopTestID).Program().Generation()
 
 	hp := x.h.extensions.get(stopTestID)
 	if ok := hp.stopGeneration(current + 1); ok {

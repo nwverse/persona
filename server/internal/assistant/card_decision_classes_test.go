@@ -6,9 +6,11 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/nwverse/persona/server/internal/assistant/settings/standing"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/ownercard"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -131,17 +133,17 @@ func TestPersonaSettingsDecisionClassesAndZeroBugs(t *testing.T) {
 	waitFor(t, "settings_in_person recorded", func() bool { return cardsToday(t, e.s)[cardSettingsInPerson].N == 1 })
 
 	// Standing authorizations adding an outward message grant classify as category 3 (settings_outward).
-	standingClass := standingChangeDecisionClass(nil, []StandingAuthorization{{
+	standingClass := standing.DecisionClass(nil, []standing.StandingAuthorization{{
 		ID:         "g1",
 		Actions:    []string{"send"},
 		Reversible: true,
-		Messages:   &MessageAuthorization{Channel: "larkcli", Scenario: "assistant_message", Identity: "user"},
+		Messages:   &standing.MessageAuthorization{Channel: "larkcli", Scenario: "assistant_message", Identity: "user"},
 	}})
 	if standingClass != proto.DecisionOutward {
 		t.Fatalf("standing message grant class = %q, want %q", standingClass, proto.DecisionOutward)
 	}
 
-	e.s.originSet(ctx, "server", "conv1", OriginUser, "", "")
+	e.s.originSet(ctx, "server", "conv1", conversationhistory.OriginUser, "", "")
 	beforePushes := len(e.f.pushed())
 	e.f.hello.Assistant.AutoApproveReversibleSettings = true
 	revArgs, _ := json.Marshal(map[string]any{"action": "set", "key": "assistant.main_background_folded", "value": true})
@@ -267,10 +269,8 @@ func TestAskEscalateWhyOwnerSplitsLedgerCategories(t *testing.T) {
 			ix := askQuestion("ix_esc_"+tc.whyOwner, "worker-1")
 			done := e.raise(ix)
 			waitFor(t, "routed to supervisor", func() bool {
-				e.s.fleet.mu.Lock()
-				defer e.s.fleet.mu.Unlock()
-				p := e.s.fleet.interactions[ix.ID]
-				return p != nil && p.route != nil
+				v, _ := e.s.fleet.cards.View(ix.ID)
+				return v.Routed()
 			})
 			raw, _ := json.Marshal(map[string]any{
 				"todo_id":        e.todo.ID,
@@ -612,7 +612,7 @@ func TestUnparsedAndNonSupervisableScreenCardsClassifyInPerson(t *testing.T) {
 		if tally.ByKind[cardCatInPerson] != 1 {
 			t.Fatalf("unparsed screen ledger = %+v, want 1 in category 6", tally)
 		}
-		s.finishInteraction(ix.ID)
+		s.FinishInteraction(ix.ID)
 	})
 }
 

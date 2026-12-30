@@ -18,13 +18,14 @@ import (
 	"github.com/nwverse/persona/server/internal/extension/sandbox"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
-	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/modelhttp"
 	"github.com/nwverse/persona/server/internal/modelhttp/sourceproxy"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexmodel"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/launchhook"
 	"github.com/nwverse/persona/server/internal/node/netdiag"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
@@ -451,10 +452,6 @@ func shellAgentPath(ctx context.Context, bin string) (string, bool) {
 
 func claudeExecutable() (string, error) { return agentExecutable("claude") }
 
-func canProbeManagedClaudeDirectly() bool { return canProbeManagedDirectly("claude") }
-
-func canProbeManagedCodexDirectly() bool { return canProbeManagedDirectly("codex") }
-
 func managedProbeExecutable(agent string) string {
 	path := agentExecutableOnDisk(agent)
 	if path == "" && agent == "codex" {
@@ -514,7 +511,7 @@ type launcherEnvResponse struct {
 	// whose version the node checked. An older node sends neither: no catalog, as before.
 	CodexCatalogURL   string `json:"codex_catalog_url"`
 	CodexCatalogCodex string `json:"codex_catalog_codex"`
-	// the node's PERSONA_MODEL_SOURCE_HOSTS, which a pane's shell need not carry (adoptSourceHosts). An older node
+	// the node's PERSONA_MODEL_SOURCE_HOSTS, which a pane's shell need not carry (modelswitch.AdoptSourceHosts). An older node
 	// does not send it: the process's own, as before.
 	ModelSourceHosts string `json:"model_source_hosts"`
 	// DisableOneMillionSuffix keeps bare gateway model IDs unmarked when resolving [1m] tier aliases at launch.
@@ -634,9 +631,9 @@ func Launch(ctx context.Context, name string, args []string, ticket string) erro
 		env = append(withoutEnv(env, envNames(secrets)), secrets...)
 	}
 	catalog := resp.CodexCatalogURL
-	// The node checked another codex than this one (another PATH): this one is asked, within codexVersionTimeout. That
+	// The node checked another codex than this one (another PATH): this one is asked, within the version probe timeout. That
 	// is after the node answered (not part of LaunchNodeWait), and a fresh process has no version kept.
-	if catalog != "" && !sameFile(exe, resp.CodexCatalogCodex) && !codexReadsCatalog(codexVersionAt(context.Background(), exe)) {
+	if catalog != "" && !sameFile(exe, resp.CodexCatalogCodex) && !codexmodel.ReadsCatalog(codexVersionAt(context.Background(), exe)) {
 		catalog = ""
 	}
 	argv, env, err = owner.postTicketArgv(name, nodeDir, &resp, args, argv, env, catalog)
@@ -904,18 +901,16 @@ func (n *Node) launcherEnv(name string) map[string]any {
 		out["no_proxy_merge"] = n.userNoProxy(l)
 	}
 	if hosts := strings.TrimSpace(os.Getenv(modelhttp.SourceHostsEnv)); hosts != "" && (l.AgentType() == "codex" || l.AgentType() == agyAgent) {
-		out["model_source_hosts"] = hosts // a pane's shell need not carry the node's allowlist (adoptSourceHosts)
+		out["model_source_hosts"] = hosts // a pane's shell need not carry the node's allowlist (modelswitch.AdoptSourceHosts)
 	}
 	return out
 }
-
-var secretValue = lazyre.New(`(?i)((?:key|token|secret|password|passwd|auth)[A-Za-z0-9_]*\s*=\s*)("[^"]*"|'[^']*'|\S+)`)
 
 // launcherDefinition is a ~/.zshrc launcher's function body (a wrapper script's text, pathlaunchers.go), for its page
 // in "Settings › Model", with anything that looks like a key or token replaced by •••.
 func (n *Node) launcherDefinition(ctx context.Context, name string) (string, error) {
 	if proto.IsExternalLauncher(name) {
-		return "", externalRefusal(ctx, "adapter_probe_unsupported")
+		return "", nodeassistant.ExternalRefusal(ctx, "adapter_probe_unsupported")
 	}
 	if !shellcmd.NameRe.MatchString(name) {
 		return "", fmt.Errorf("invalid launcher %q", name)
@@ -931,76 +926,8 @@ func (n *Node) launcherDefinition(ctx context.Context, name string) (string, err
 	if err != nil && len(out) == 0 {
 		return "", fmt.Errorf("no launcher %s on this machine", name)
 	}
-	return redactSecrets(strings.TrimSpace(string(out))), nil
+	return nodekit.RedactSecrets(strings.TrimSpace(string(out))), nil
 }
-
-// tokenLike: a literal that looks like a key wherever it sits (an argument to _claude_proxy, "Bearer …"): a known
-// prefix, or a long run of letters and digits with no path or URL in it.
-var tokenLike = lazyre.New(`Bearer\s+[^\s"']+|\b(?:sk|vk|at|ak|pk|rk|plat|trxp_ak|ghp|gho|xox[bp])[-_][A-Za-z0-9._+/=-]{8,}|[A-Za-z0-9_+=-]{28,}`)
-
-func redactSecrets(s string) string {
-	s = tokenLike.ReplaceAllStringFunc(s, func(m string) string {
-		if strings.HasPrefix(m, "Bearer") {
-			return "Bearer •••"
-		}
-		hasDigit, hasLetter := strings.ContainsAny(m, "0123456789"), strings.ContainsAny(strings.ToLower(m), "abcdefghijklmnopqrstuvwxyz")
-		if len(m) >= 28 && !(hasDigit && hasLetter) {
-			return m // a long word, not a key
-		}
-		if len(m) >= 28 && strings.Count(m, "_") > 3 && !strings.ContainsAny(m, "0123456789") {
-			return m
-		}
-		return "•••"
-	})
-	s = secretValue.ReplaceAllStringFunc(s, func(m string) string {
-		sub := secretValue.FindStringSubmatch(m)
-		v := sub[2]
-		// A value read from a file or another variable shows where it comes from, not a secret.
-		if strings.Contains(v, "$") || strings.Contains(v, "<") {
-			return m
-		}
-		return sub[1] + "•••"
-	})
-	return maskNamed(s)
-}
-
-// maskNamed masks a value a name marks as secret in JSON ("ANTHROPIC_AUTH_TOKEN": "…", an inline --settings) and in
-// a header ("x-api-key: …"), and a URL's user and password (a proxy's).
-func maskNamed(s string) string {
-	s = secretJSON.ReplaceAllString(s, `$1$2"•••$2"`)
-	s = secretHeader.ReplaceAllString(s, "$1•••")
-	return urlUser.ReplaceAllString(s, "$1•••@")
-}
-
-// maskSecrets is redactSecrets without its guess by length: for values a page shows as they are (a launcher's
-// arguments and settings, where a long model id is no key). A key by its form (a known prefix, after Bearer) or by its
-// name (KEY=…, JSON, a header) is masked.
-func maskSecrets(s string) string {
-	s = knownToken.ReplaceAllStringFunc(s, func(m string) string {
-		sub := knownToken.FindStringSubmatch(m)
-		if strings.HasPrefix(sub[2], "Bearer") {
-			return sub[1] + "Bearer •••"
-		}
-		return sub[1] + "•••"
-	})
-	s = secretValue.ReplaceAllStringFunc(s, func(m string) string {
-		sub := secretValue.FindStringSubmatch(m)
-		if strings.Contains(sub[2], "$") || strings.Contains(sub[2], "<") {
-			return m
-		}
-		return sub[1] + "•••"
-	})
-	return maskNamed(s)
-}
-
-// knownToken: Bearer and a known key prefix, not inside a path or a name (settings.ak-prod.json, ~/work/sk-tools).
-var knownToken = lazyre.New(`(^|[^A-Za-z0-9./_-])(Bearer\s+[^\s"']+|(?:sk|vk|at|ak|pk|rk|plat|trxp_ak|ghp|gho|xox[bp])[-_][A-Za-z0-9._+/=-]{8,})`)
-
-var urlUser = lazyre.New(`(://)[^/@\s]+@`)
-
-var secretJSON = lazyre.New(`(?i)(\\?"[A-Za-z0-9_-]*(?:key|token|secret|password|passwd|auth)[A-Za-z0-9_-]*\\?"\s*:\s*)(\\?)"[^"\\]*\\?"`)
-
-var secretHeader = lazyre.New(`(?i)\b((?:x-)?[a-z0-9-]*(?:api-key|token|secret|password|authorization|auth)\s*:[ \t]*)([^\s"',;\\]+)`)
 
 // managedLaunchOwner is the one family decision for a managed launch. Launch
 // selects an owner once from the authenticated launcher identity and then
@@ -1154,10 +1081,10 @@ func (o *codexLaunchOwner) prepareNative(ctx context.Context, resp *launcherEnvR
 	if err := guardCodexWritableSymlinks(ctx, argv, env, cwd, home); err != nil {
 		return "", nil, nil, err
 	}
-	if hosts := adoptSourceHosts(resp.ModelSourceHosts); hosts != "" {
+	if hosts := modelswitch.AdoptSourceHosts(resp.ModelSourceHosts); hosts != "" {
 		env = append(withoutEnv(env, []string{modelhttp.SourceHostsEnv}), hosts)
 	}
-	argv, env = codexModelSource(argv, env, cwd, home)
+	argv, env = modelswitch.CodexModelSource(argv, env, cwd, home)
 	return exe, argv, env, nil
 }
 
@@ -1186,7 +1113,7 @@ type agyLaunchOwner struct {
 }
 
 func (o *agyLaunchOwner) prepareNative(_ context.Context, resp *launcherEnvResponse, exe string, argv, env []string) (string, []string, []string, error) {
-	if hosts := adoptSourceHosts(resp.ModelSourceHosts); hosts != "" {
+	if hosts := modelswitch.AdoptSourceHosts(resp.ModelSourceHosts); hosts != "" {
 		env = append(withoutEnv(env, []string{modelhttp.SourceHostsEnv}), hosts)
 	}
 	return exe, argv, env, nil

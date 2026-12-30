@@ -101,7 +101,7 @@ func newIDFrom(ctx context.Context) string { id, _ := ctx.Value(newIDKey{}).(str
 func (n *Node) knowsConversation(id string) bool {
 	return n.localSessionProc(id) != nil || n.transcriptPath(id) != ""
 }
-func (n *Node) localSessionProc(id string) *assistantProc {
+func (n *Node) localSessionProc(id string) *nodeassistant.Process {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	return n.processes.Session(id)
@@ -150,10 +150,7 @@ func (n *Node) guestKindOf(id string) string {
 	return nodeassistant.W122GuestKindOf(w122GuestDeps{n: n}, id)
 }
 
-// roomState: st is a meeting's room: its kind says so, or, a record that lost its kind (kept by a manager that did not
-// store it), its directory is a room's.
-func (n *Node) roomState(st sessionState) bool { return n.roomStateIn(st, nil) }
-func (n *Node) roomStateIn(st sessionState, pass *codexListPass) bool {
+func (n *Node) roomStateIn(st sessionState, pass *listRound) bool {
 	return st.GuestKind == guestMeeting ||
 		(st.GuestKind == "" || st.GuestKind == "revoked") && pass.guestDirs().room(n, st.Cwd)
 }
@@ -185,7 +182,7 @@ func (n *Node) checkAgentVisitor(ctx context.Context, resume, given, cwd string,
 // guestDirMemo keeps guest-directory answers by working directory and root spellings by kind for one list pass.
 // A nil memo uses current filesystem results.
 type guestDirMemo struct {
-	pass *codexListPass
+	pass *listRound
 	seen map[guestDirKey]bool
 	memo assistant.GuestDirMemo
 }
@@ -197,12 +194,12 @@ func (m *guestDirMemo) room(n *Node, cwd string) bool {
 func (m *guestDirMemo) ext(n *Node, cwd string) bool { return m.of(n, "guest", cwd, extensionGuestDir) }
 
 // of runs the full check only when cwd could be under a guest root, with links resolved on either side.
-func (m *guestDirMemo) of(n *Node, name, cwd string, check func(string, []string, *codexListPass) bool) bool {
+func (m *guestDirMemo) of(n *Node, name, cwd string, check func(string, []string, *listFS) bool) bool {
 	cwd = proto.ExpandHome(strings.TrimSpace(cwd), n.home)
 	if cwd == "" {
 		return false
 	}
-	var pass *codexListPass
+	var pass *listRound
 	var inner *assistant.GuestDirMemo
 	if m != nil {
 		if v, ok := m.seen[guestDirKey{name, cwd}]; ok {
@@ -210,13 +207,13 @@ func (m *guestDirMemo) of(n *Node, name, cwd string, check func(string, []string
 		}
 		pass, inner = m.pass, &m.memo
 	}
-	v := inner.Match(name, cwd, pass.ownPersona(n).dirs, guestPathResolver(pass), identity.NodePath, func(c string, bases []string) bool { return check(c, bases, pass) })
+	v := inner.Match(name, cwd, pass.ownPersona(n).dirs, guestPathResolver(pass.files()), identity.NodePath, func(c string, bases []string) bool { return check(c, bases, pass.files()) })
 	if m != nil {
 		m.seen[guestDirKey{name, cwd}] = v
 	}
 	return v
 }
-func (n *Node) guestSessionInfoLookup(id, fallbackCwd string, lookDisk bool, pass *codexListPass) (isGuest, isRoom bool, kind string, tools []string, cwd string) {
+func (n *Node) guestSessionInfoLookup(id, fallbackCwd string, lookDisk bool, pass *listRound) (isGuest, isRoom bool, kind string, tools []string, cwd string) {
 	return nodeassistant.W122GuestResolveSession(w122GuestDeps{n: n, pass: pass, lookDisk: lookDisk}, subagentSep, id, fallbackCwd)
 }
 func (n *Node) validateGuestRuntimePolicy(isRoom bool, kind string, tools []string, cwd string) error {
@@ -224,7 +221,7 @@ func (n *Node) validateGuestRuntimePolicy(isRoom bool, kind string, tools []stri
 }
 func guestPathCaseFold() bool       { return nodeassistant.W122GuestPathFold() }
 func foldGuestPath(p string) string { return nodeassistant.W122GuestFoldPath(p) }
-func guestPathResolver(pass *codexListPass) assistant.PathResolver {
+func guestPathResolver(pass *listFS) assistant.PathResolver {
 	if pass == nil {
 		return nodeassistant.W122GuestDefaultPathResolver()
 	}
@@ -242,7 +239,7 @@ func pathEqualOrUnder(candidate, target string) bool {
 func (n *Node) guestExtensionCwd(cwd string) bool {
 	return (*guestDirMemo)(nil).ext(n, cwd)
 }
-func extensionGuestDir(cwd string, bases []string, pass *codexListPass) bool {
+func extensionGuestDir(cwd string, bases []string, pass *listFS) bool {
 	return nodeassistant.W122GuestExtensionGuestDir(cwd, bases, guestPathResolver(pass))
 }
 func (n *Node) checkGuestCwd(isRoom bool, cwd string) error {
@@ -254,26 +251,18 @@ func (n *Node) guestCaller(c net.Conn) bool {
 func (n *Node) guestOrUnloadedAssistantSockCaller(ctx context.Context, c net.Conn) bool {
 	return nodeassistant.W122GuestOrUnloadedCaller(w122GuestDeps{n: n}, ctx, c)
 }
-func (n *Node) localGuestLauncherBootstrap(ctx context.Context, c net.Conn, launcherName string) (*assistantProc, bool) {
-	p, ok := nodeassistant.W122GuestLauncherBootstrap(w122GuestDeps{n: n}, ctx, c, launcherName)
-	if !ok {
-		return nil, false
-	}
-	return p.Raw().(*assistantProc), true
+func (n *Node) localGuestLauncherBootstrap(ctx context.Context, c net.Conn, launcherName string) (*nodeassistant.Process, bool) {
+	return nodeassistant.W122GuestLauncherBootstrap(w122GuestDeps{n: n}, ctx, c, launcherName)
 }
-func (n *Node) isMeetingRoomTranscriptPath(src string) bool {
-	return n.isMeetingRoomTranscriptPathIn(src, nil)
-}
-func (n *Node) isMeetingRoomTranscriptPathIn(src string, pass *codexListPass) bool {
+func (n *Node) isMeetingRoomTranscriptPathIn(src string, pass *listRound) bool {
 	_, meeting := n.guestTranscriptPathIn(src, pass)
 	return meeting
 }
-func (n *Node) isGuestTranscriptPath(src string) bool { return n.isGuestTranscriptPathIn(src, nil) }
-func (n *Node) isGuestTranscriptPathIn(src string, pass *codexListPass) bool {
+func (n *Node) isGuestTranscriptPathIn(src string, pass *listRound) bool {
 	guest, _ := n.guestTranscriptPathIn(src, pass)
 	return guest
 }
-func (n *Node) guestTranscriptPathIn(src string, pass *codexListPass) (guest, meeting bool) {
+func (n *Node) guestTranscriptPathIn(src string, pass *listRound) (guest, meeting bool) {
 	return guestTranscriptPath(src, guestPathCaseFold(), func() ownPersona { return pass.ownPersona(n) })
 }
 func guestTranscriptPath(src string, fold bool, own func() ownPersona) (guest, meeting bool) {
@@ -283,7 +272,7 @@ func guestTranscriptPath(src string, fold bool, own func() ownPersona) (guest, m
 	})
 }
 func (n *Node) roomCwd(cwd string) bool { return (*guestDirMemo)(nil).room(n, cwd) }
-func meetingRoomCwdIn(cwd string, bases []string, pass *codexListPass) bool {
+func meetingRoomCwdIn(cwd string, bases []string, pass *listFS) bool {
 	return nodeassistant.W122GuestMeetingRoomCwdIn(cwd, bases, guestPathResolver(pass))
 }
 
@@ -551,7 +540,7 @@ func (n *Node) stateRoot() string { return nodeassistant.W122GuestStateRoot(n.di
 func (n *Node) preparedDir(rel string) (string, error) {
 	return nodeassistant.W122GuestPreparedDir(n.dir, n.home, rel)
 }
-func workspaceDiskCaseIn(path string, pass *codexListPass) string {
+func workspaceDiskCaseIn(path string, pass *listFS) string {
 	if pass == nil {
 		return nodeassistant.W122GuestWorkspaceDiskCase(path, nil)
 	}
@@ -563,7 +552,7 @@ func workspaceDiskCaseIn(path string, pass *codexListPass) string {
 // call paths.
 type w122GuestDeps struct {
 	n        *Node
-	pass     *codexListPass
+	pass     *listRound
 	lookDisk bool
 }
 
@@ -581,7 +570,7 @@ func (d w122GuestDeps) GuestDeleteState(id string) (cwd string, room, known bool
 		return "", false, false
 	}
 	st, ok := d.n.state.get(id)
-	return st.Cwd, d.n.roomState(st), ok
+	return st.Cwd, d.n.roomStateIn(st, nil), ok
 }
 func (d w122GuestDeps) RevokedGuestInfo(id string) (kind, cwd string, revoked bool) {
 	if d.n.state == nil {
@@ -614,7 +603,7 @@ func (d w122GuestDeps) RevokeRuntimeGuestStart(ctx context.Context, id string) {
 	d.n.closeUnattestedRuntimeSession(ctx, h, id)
 }
 func (d w122GuestDeps) StopRoomProcess(id string) bool {
-	if p := d.n.takeAssistant(id); p != nil && stopAndWait([]*assistantProc{p}) > 0 {
+	if p := d.n.takeAssistant(id); p != nil && stopAndWait([]*nodeassistant.Process{p}) > 0 {
 		return true
 	}
 	return false
@@ -734,7 +723,7 @@ func (d w122GuestDeps) ClosedRuntimeWorkerCaller(c net.Conn) bool {
 func (d w122GuestDeps) RecordsLoaded() bool { return d.n.recordsLoaded() }
 func (d w122GuestDeps) SessionProcReady(id string) bool {
 	p := d.n.localSessionProc(id)
-	return p == nil || p.hasStarted()
+	return p == nil || p.HasStarted()
 }
 func (d w122GuestDeps) VisitorsNow() (nodekit.VisitorProcesses, bool) {
 	return nodeassistant.W122GuestVisitorsNow(d)
@@ -744,9 +733,7 @@ func (d w122GuestDeps) RuntimeRunsAlone(id string) (alone bool) {
 	return alone
 }
 func (d w122GuestDeps) TerminalsStarted() bool {
-	d.n.mu.Lock()
-	defer d.n.mu.Unlock()
-	return d.n.panes.LastPanesKnown() == false
+	return d.n.panes.View().LastPanesKnown() == false
 }
 func (d w122GuestDeps) RefreshHosts(ctx context.Context) error { return d.n.refreshHosts(ctx) }
 func (d w122GuestDeps) LocalLineRoots(line []int) ([]int, map[int]string) {
@@ -780,13 +767,8 @@ func (d w122GuestDeps) MatchingVisitorAgent(line []int) string {
 	}
 	return ""
 }
-func (d w122GuestDeps) BootstrapProc(id string) nodeassistant.W122GuestBootstrapProc {
-	p := d.n.localSessionProc(id)
-	if p == nil {
-		return nodeassistant.NewW122GuestBootstrapProc(false, false, "", "", "", false, false, false, nil)
-	}
-	return nodeassistant.NewW122GuestBootstrapProc(
-		true, p.guest, p.agent, p.launcher, p.cwd, p.attributable(), p.hasStarted(), p.guestLaunchDone.Load(), p)
+func (d w122GuestDeps) BootstrapProc(id string) *nodeassistant.Process {
+	return d.n.localSessionProc(id)
 }
 func (d w122GuestDeps) ManagedLauncher(name string) bool {
 	_, managed := d.n.managedLauncher(name)
@@ -802,14 +784,14 @@ func (d w122GuestDeps) StateFlagView(id string) (nodeassistant.W122GuestFlagView
 func (d w122GuestDeps) ProcFlagView(id string) (direct, provisional nodeassistant.W122GuestFlagView, directOK, provisionalOK, visitorListed bool) {
 	d.n.mu.Lock()
 	defer d.n.mu.Unlock()
-	view := func(p *assistantProc) nodeassistant.W122GuestFlagView {
-		return nodeassistant.NewW122GuestFlagView(p.visitor, p.model.SessionProfile != assistantwire.SessionProfileDefault)
+	view := func(p *nodeassistant.Process) nodeassistant.W122GuestFlagView {
+		return nodeassistant.NewW122GuestFlagView(p.StartedWith().Visitor, p.Profile() != assistantwire.SessionProfileDefault)
 	}
 	if p := d.n.processes.Session(id); p != nil {
 		direct, directOK = view(p), true
 	}
 	for _, p := range d.n.processes.Keys() {
-		if p.cx != nil && p.cx.visitorID == id {
+		if p.Codex() != nil && string(p.Codex().StartedWith().VisitorID) == id {
 			visitorListed = true
 		}
 	}
@@ -857,12 +839,11 @@ func (d w122GuestDeps) StateSessionIDs() []string {
 	return d.n.state.sessionIDs()
 }
 func (d w122GuestDeps) NodeSessionIDs() (agents, codexWaiting []string) {
-	d.n.mu.Lock()
-	defer d.n.mu.Unlock()
-	for id := range d.n.panes.Agents() {
+	v := d.n.panes.View()
+	for id := range v.Agents() {
 		agents = append(agents, id)
 	}
-	for _, w := range d.n.panes.Waits() {
+	for _, w := range v.Waits() {
 		codexWaiting = append(codexWaiting, w.ID())
 	}
 	return agents, codexWaiting

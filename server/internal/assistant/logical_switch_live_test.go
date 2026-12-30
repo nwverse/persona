@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 
+	directionowner "github.com/nwverse/persona/server/internal/assistant/conversation/direction"
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
@@ -104,7 +106,7 @@ func logicalPreparationPolicy(t *testing.T, directFirst bool, via string) {
 	ctx := t.Context()
 	source := proto.Session{SessionID: "side-chat", Assistant: true, Agent: "claude", Title: "Project notes", Rev: 100, Cwd: "/home/u/.persona/assistant"}
 	f.setSessions("server", source)
-	s.originSet(ctx, "server", "side-chat", OriginUser, "", "")
+	s.originSet(ctx, "server", "side-chat", conversationhistory.OriginUser, "", "")
 	target := "server"
 	if via == "space" {
 		target = "node-b"
@@ -137,8 +139,8 @@ func logicalPreparationPolicy(t *testing.T, directFirst bool, via string) {
 	if via == "space" {
 		want = s.settings(ctx).supervisionPolicyFor(s.supervisionRoleOf(ctx, "side-chat"))
 	}
-	if err != nil || want == "" || via != "space" && s.directionOf("side-chat") == nil {
-		t.Fatalf("leader policy: %q %v, direction record %v", want, err, s.directionOf("side-chat"))
+	if err != nil || want == "" || via != "space" && s.directions().Of("side-chat") == nil {
+		t.Fatalf("leader policy: %q %v, direction record %v", want, err, s.directions().Of("side-chat"))
 	}
 	c, _ := d.LogicalConversation(ctx, "server", "side-chat")
 	if via == "space" {
@@ -283,11 +285,8 @@ func TestLogicalPreparationCarriesCurrentDirectionNotes(t *testing.T) {
 		ctx := t.Context()
 		f.setSessions("server", proto.Session{SessionID: "side-chat", Assistant: true, Agent: "codex", Launcher: "codex", Status: proto.StatusIdle, Rev: 100})
 		setSettings(t, s, func(cfg *Settings) { cfg.Leaders = append(cfg.Leaders, "side-chat") })
-		s.directions.mu.Lock()
-		s.directions.loaded = true
-		s.directions.m = map[string]*direction{"side-chat": {MachineID: "server", Name: "Ops", By: directionByUser}}
-		s.directions.mu.Unlock()
-		s.originSet(ctx, "server", "side-chat", OriginUser, "", "")
+		setDirections(t, s, map[string]*directionowner.Direction{"side-chat": {MachineID: "server", Name: "Ops", By: directionowner.ByUser}})
+		s.originSet(ctx, "server", "side-chat", conversationhistory.OriginUser, "", "")
 		// Saved while the source runs its earlier policy, with no send since: that policy is still the one in effect.
 		_, _, err := s.setDirectionNotes(ctx, "side-chat", notes, nil)
 		mustDo(t, err)
@@ -318,7 +317,8 @@ func TestLogicalPreparationCarriesCurrentDirectionNotes(t *testing.T) {
 			todo, err := s.createTodo(ctx, "Choose herbs", "", "side-chat", "")
 			mustDo(t, err)
 			setSettings(t, s, func(cfg *Settings) {
-				cfg.Notes, cfg.SwitchReferenceHandoff = new("Use metric units."), new(true)
+				cfg.Notes = new("Use metric units.")
+				cfg.Carry.Turn(true)
 			})
 			skills := newSkillsNode(f, "current")
 			skills.sent = skills.digest // the node has lost a previously sent skill
@@ -381,9 +381,7 @@ func TestLogicalPreparationCarriesCurrentDirectionNotes(t *testing.T) {
 }
 
 func notesInEffectOf(s *Service, id string) *string {
-	s.directions.mu.Lock()
-	defer s.directions.mu.Unlock()
-	if d := s.directions.m[id]; d != nil && d.NotesInEffect != nil {
+	if d := s.directions().Of(id); d != nil && d.NotesInEffect != nil {
 		v := *d.NotesInEffect
 		return &v
 	}

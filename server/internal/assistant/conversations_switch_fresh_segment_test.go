@@ -15,6 +15,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
 	"github.com/nwverse/persona/server/internal/assistant/convswitch"
 	"github.com/nwverse/persona/server/internal/assistant/logicalhistory/logicalhistorytest"
 	"github.com/nwverse/persona/server/internal/assistant/models"
@@ -265,9 +266,7 @@ func TestConversationSwitchFreshSegmentRefusesPendingInteraction(t *testing.T) {
 		card, machine string
 		want          bool
 	}{{"connected", "server", true}, {"", "", false}} {
-		r.s.fleet.mu.Lock()
-		r.s.fleet.interactions = map[string]*pending{"ix_alias": {ix: proto.Interaction{ID: "ix_alias", SessionID: "busy-chat", MachineID: tc.card}}}
-		r.s.fleet.mu.Unlock()
+		pendCard(r.s, cardbooktest.Card{Ix: proto.Interaction{ID: "ix_alias", SessionID: "busy-chat", MachineID: tc.card}})
 		ordinaryBlocked := r.s.conversationExecutionView(tc.machine, "busy-chat", proto.Session{}, false).SwitchBlocked()
 		hostBlocked, _ := r.s.conversationSwitchBlocked(tc.machine, "busy-chat", proto.Session{}, false)
 		if ordinaryBlocked != tc.want || hostBlocked != tc.want {
@@ -391,7 +390,7 @@ func TestReferenceCarry(t *testing.T) {
 	for _, source := range []proto.HandoffSummarySource{proto.HandoffSummaryPersisted, proto.HandoffSummaryRuntime, proto.HandoffSummaryNone} {
 		t.Run(string(source), func(t *testing.T) {
 			r := newFreshAgyRig(t, "")
-			setSettings(t, r.s, func(v *Settings) { v.SwitchReferenceHandoff = new(true) })
+			setSettings(t, r.s, func(v *Settings) { v.Carry.Turn(true) })
 			r.f.setHello(logicalhistorytest.SummaryModel(t, false))
 			r.f.answerNode(DeviceAssistantHandoff, logicalhistorytest.ReferenceSource(t, r.d, source))
 			todo, err := r.s.createTodo(t.Context(), "Review the draft", "", "agy-chat", "")

@@ -7,7 +7,7 @@ import { activityOf } from "./format";
 import { trayTaskRoots } from "./parked-task-roots";
 import { triage } from "./todo-triage";
 import { waitReason } from "./todo-wait-reason";
-import { failedToStart, isCancelled, makeSessionLookup, mostUrgentAgent, todoStatus, type SessionLookup, type Todo } from "./todos";
+import { failedToStart, isCancelled, makeSessionLookup, mostUrgentAgent, todoStatus, type SessionLookup, type Todo, type TodoAgent } from "./todos";
 import { queuedStart } from "./todo-lines";
 import type { TodoWaitKind, TodoWaitPRBlocker } from "./todo-wait-wire";
 import type { PlanInfo, PlanStep, PlanStepStatus, Session } from "./types";
@@ -64,6 +64,7 @@ export interface RunningTrayInput {
   roots?: ReadonlyMap<string, string>;
   todos: readonly Todo[];
   sessions: readonly Session[];
+  lookup?: SessionLookup;
   plans?: Record<string, TaskPlan>;
   now?: number;
 }
@@ -389,7 +390,7 @@ function stepOrder(state: OverviewStep["state"]): number {
 /**
  * Partitions the top-level In progress rows, preserving order within each group and attaching prerequisite hints.
  */
-export function partitionRunningDetails({ running, shelved = [], todos, sessions, plans, now,
+export function partitionRunningDetails({ running, shelved = [], todos, sessions, lookup: inputLookup, plans, now,
   roots = trayTaskRoots([...running, ...shelved], todos),
 }: RunningTrayInput): RunningDetailsPartition {
   const byId = new Map<string, Todo>();
@@ -401,7 +402,7 @@ export function partitionRunningDetails({ running, shelved = [], todos, sessions
   for (const item of shelved) {
     if (item.kind === "task") shelvedIds.add(item.todo.id);
   }
-  const lookup = makeSessionLookup([...sessions]);
+  const lookup = inputLookup ?? makeSessionLookup([...sessions]);
   const working: RunningItem[] = [];
   const queued: QueuedRunningTask[] = [];
   const notStarted: RunningTask[] = [];
@@ -448,6 +449,29 @@ function stoppedState(status: string | undefined): StoppedState | undefined {
   return status === "interrupted" || status === "failed" ? status : undefined;
 }
 
+/** Task detail's Steps section (#49376): the checklist of the session the page resolved as the task's lead. */
+export interface LeadSteps {
+  /** The steps the node sent: all of them, or a window of a longer checklist (at most 12). */
+  items: PlanStep[];
+  /** Counted over the whole checklist, so `total` is more than `items` when only a window came. */
+  done: number;
+  total: number;
+  stopped?: StoppedState;
+}
+
+/** `link` is the task's link to `lead`. A failed start is the whole task's; an interruption is only ever this session's own,
+ *  not that of another Agent linked to the task. */
+export function leadPlanSteps(todo: Todo, link: TodoAgent | undefined, lead: Session | undefined, lookup: SessionLookup): LeadSteps | undefined {
+  const items = extractPlanItems(lead?.plan);
+  if (!link || !lead?.plan || !items.length) return undefined;
+  const { done, total } = lead.plan.total > items.length
+    ? lead.plan
+    : { done: items.filter((step) => step.status === "done").length, total: items.length };
+  const stopped = isTodoDone(todo) || isCancelled(todo) ? undefined
+    : stoppedState(failedToStart(todo) ? "failed" : todoStatus({ ...todo, agents: [link] }, lookup));
+  return { items, done, total, ...(stopped ? { stopped } : {}) };
+}
+
 interface StepContext {
   byId: ReadonlyMap<string, Todo>;
   runningByTodoId: ReadonlyMap<string, Extract<RunningItem, { kind: "task" }>>;
@@ -490,7 +514,7 @@ function subtaskStep(child: Todo, { byId, runningByTodoId, lookup, plans, shelve
  * The steps each root opens onto, including descendants through off-tray tasks. Other trays keep their own rows.
  * A task without subtasks shows its live Agent's checklist.
  */
-export function buildRowSteps({ running, shelved = [], todos, sessions, plans, now,
+export function buildRowSteps({ running, shelved = [], todos, sessions, lookup: inputLookup, plans, now,
   roots = trayTaskRoots([...running, ...shelved], todos),
 }: RunningTrayInput): ReadonlyMap<string, RowSteps> {
   const byId = new Map<string, Todo>();
@@ -507,7 +531,7 @@ export function buildRowSteps({ running, shelved = [], todos, sessions, plans, n
     shelvedIds.add(item.todo.id);
     if (!byId.has(item.todo.id)) byId.set(item.todo.id, item.todo);
   }
-  const lookup = makeSessionLookup([...sessions]);
+  const lookup = inputLookup ?? makeSessionLookup([...sessions]);
   const context: StepContext = { byId, runningByTodoId, lookup, plans, shelvedIds, now };
 
   const childrenOf = new Map<string, Todo[]>();

@@ -75,21 +75,16 @@ func (n *Node) forkStarted(id string) {
 	}
 }
 
-// markStopped makes a stopped agent's row read-only: it can be read and its terminal opened (the shell it left, or
+// markStoppedIn makes a stopped agent's row read-only: it can be read and its terminal opened (the shell it left, or
 // Resume when there is none), nothing else.
-func (n *Node) markStopped(s *proto.Session) { n.markStoppedIn(s, nil) }
-
-// markStoppedIn is markStopped with the list pass's path resolutions and guest-directory memo (nil for fresh checks).
-func (n *Node) markStoppedIn(s *proto.Session, pass *codexListPass) {
+func (n *Node) markStoppedIn(s *proto.Session, pass *listRound) {
 	if s.SourceKind != "" || s.Assistant || s.Capabilities != nil || s.PaneID != "" || s.AgentSurface == "desktop" {
 		return
 	}
 	if s.Status != proto.StatusOffline && s.Status != proto.StatusInterrupted {
 		return
 	}
-	switch s.Agent {
-	case "", "claude", "codex", traexAgent:
-	default:
+	if !n.cli(s.Agent).resumable() {
 		return
 	}
 	if h, _, known := n.runtimes.belongs(s.SessionID); h != nil || known || n.runtimes.unlistedTranscripts()[s.SessionID] {
@@ -122,13 +117,14 @@ func (n *Node) keptPane(id string) (p host.Agent, ok bool) {
 	}
 	n.mu.Lock()
 	defer n.mu.Unlock()
+	v := n.panes.View()
 	inUse := map[string]bool{}
-	for _, a := range n.panes.Agents() {
+	for _, a := range v.Agents() {
 		inUse[a.PaneID] = true
 	}
-	for _, l := range n.hostBook.Layouts() {
+	for _, l := range v.Layouts() {
 		for q := range l.Panes() {
-			if q.PaneID != "" && n.personaTabLocked(q) == id && q.Agent == "" && !inUse[q.PaneID] {
+			if q.PaneID != "" && n.personaTabLocked(v, q) == id && q.Agent == "" && !inUse[q.PaneID] {
 				return q, true
 			}
 		}
@@ -225,14 +221,15 @@ func (n *Node) closeFinished(ctx context.Context, only string, preview bool) (ma
 	}
 	var cands []cand
 	n.mu.Lock()
+	v := n.panes.View()
 	inUse := map[string]bool{}
-	for _, a := range n.panes.Agents() {
+	for _, a := range v.Agents() {
 		inUse[a.PaneID] = true
 	}
 	for _, h := range n.hosts.All() {
-		l, _ := n.hostBook.LayoutOf(h.Kind())
+		l, _ := v.LayoutOf(h.Kind())
 		for p := range l.Panes() {
-			id := n.personaTabLocked(p)
+			id := n.personaTabLocked(v, p)
 			if p.PaneID == "" || !validID(id) || p.Agent != "" || inUse[p.PaneID] || len(want) > 0 && !want[p.PaneID] {
 				continue
 			}

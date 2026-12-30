@@ -1,6 +1,8 @@
 import Foundation
 import os
+import PersonaClientInfo
 import PersonaWire
+import PersonaExtensionWire
 #if os(iOS) && canImport(Sentry)
 @preconcurrency import Sentry
 #endif
@@ -384,7 +386,7 @@ nonisolated extension SDKTelemetry {
         setClient(api)
         guard !testHost else { return }
         let on = features.contains(feature)
-        if UserDefaults.standard.bool(forKey: onKey) != on { UserDefaults.standard.set(on, forKey: onKey) }
+        UserDefaults.standard.setPref(on, for: .sdkTelemetryEnabled)
         wanted = on
         ErrorReports.sdkExpected.withLock { $0 = on }
         if on, shown, !SentrySDK.isEnabled {

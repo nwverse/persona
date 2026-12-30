@@ -138,7 +138,10 @@ func TestStandingPinRechecksScopeAndSpeaker(t *testing.T) {
 	no := false
 	original, _, _ := FromWire(wire.MemoryEntry{ID: "rule", Status: "active", Standing: true, Domain: "work", Text: "first", SpeakerVerified: &no})
 	var pins Pins
-	pins.Open("machine", "session", "").Remember([]Entry{original}, []proto.AssistantEntry{original.Assistant("")})
+	v := pins.Open("machine", "session", "")
+	turn := v.Begin()
+	_, snap := turn.Select([]Entry{original})
+	turn.Remember(snap, []proto.AssistantEntry{original.Assistant("")})
 	same, _, _ := FromWire(wire.MemoryEntry{ID: "rule", Status: "active", Standing: true, Domain: "work", Text: "first", SpeakerVerified: &no})
 	got := pins.Open("machine", "session", "").Select([]Entry{same})
 	if len(got) != 1 || got[0].record.Text != "first" || got[0].Guarded("en") == got[0].record.Text {
@@ -301,20 +304,20 @@ func TestMemorySceneSemanticAndLocalMatching(t *testing.T) {
 	}
 }
 
-func TestMainFactQueryBudgetAndDedup(t *testing.T) {
+func TestMainFactsCarryEveryEntryOnce(t *testing.T) {
 	var entries []Entry
-	for i, text := range []string{strings.Repeat("x", 1600), "warehouse delivery today", "warehouse delivery today", "warehouse delivery later", "warehouse delivery tomorrow", "warehouse delivery next week"} {
+	for i, text := range []string{strings.Repeat("x", 4000), "warehouse delivery today", "warehouse delivery today", "warehouse delivery later", "warehouse delivery tomorrow", "warehouse delivery next week"} {
 		entries = append(entries, Entry{record: wire.MemoryEntry{ID: strconv.Itoa(i), Status: "active", Layer: "fact", Text: text}}.AtSource("source", true, true))
 	}
 	if !entries[1].AutoFact() || entries[1].AtSource("source", true, false).AutoFact() {
 		t.Fatal("query evidence")
 	}
 	d := memrecall.NewTurnDedup()
-	text, sent := MainFacts(entries, "English", d, strings.ToLower)
-	if len(text) > 1536 || len(sent) != 3 || strings.Count(text, "today") != 1 || strings.Contains(text, "next week") {
-		t.Fatal("budget or duplicate")
+	text, sent, shown := MainFactsWithInjections(entries, "English", d, strings.ToLower)
+	if len(sent) != 5 || len(shown) != len(sent) || strings.Count(text, "today") != 1 || !strings.Contains(text, "xxx") || !strings.Contains(text, "next week") {
+		t.Fatalf("sent %d, shown %d", len(sent), len(shown))
 	}
-	if text, _ := MainFacts(entries[:5], "English", d, strings.ToLower); text != "" {
+	if text, _ := MainFacts(entries, "English", d, strings.ToLower); text != "" {
 		t.Fatal("repeated fact")
 	}
 }

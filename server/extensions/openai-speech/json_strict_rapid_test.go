@@ -206,6 +206,43 @@ func TestRapidSchemaKeysAcceptCanonicalAndAdditive(t *testing.T) {
 	})
 }
 
+func TestStrictJSONAcceptsValidNumbersOutsideFloatRange(t *testing.T) {
+	for _, raw := range []string{
+		`{"future_option":1e400}`,
+		`{"future_option":-1e400}`,
+		`{"future_option":1e1000}`,
+		`{"advanced":{"future_nested":1e400}}`,
+	} {
+		if err := checkStrictJSONObject([]byte(raw), maxConfigBytes); err != nil {
+			t.Fatalf("checkStrictJSONObject rejected valid JSON %s: %v", raw, err)
+		}
+		var probe map[string]json.RawMessage
+		if err := json.Unmarshal([]byte(raw), &probe); err != nil {
+			t.Fatalf("encoding/json rejected %s: %v", raw, err)
+		}
+		if _, err := decodeForm(json.RawMessage(raw)); err != nil {
+			t.Fatalf("decodeForm rejected unknown additive number %s: %v", raw, err)
+		}
+	}
+	// Known numeric fields still go through the typed decoder and are rejected.
+	for _, raw := range []string{
+		`{"tts_sample_rate":1e400}`,
+		`{"advanced":{"vad_silence_ms":1e400}}`,
+	} {
+		if _, err := decodeForm(json.RawMessage(raw)); err == nil {
+			t.Fatalf("decodeForm accepted out-of-range known number %s", raw)
+		}
+	}
+	// A known additive config next to the huge number still decodes normally.
+	f, err := decodeForm(json.RawMessage(`{"stt_url":"http://192.0.2.1:8000/v1","future_option":1e400}`))
+	if err != nil {
+		t.Fatalf("decodeForm rejected config with huge additive number: %v", err)
+	}
+	if f.STTURL != "http://192.0.2.1:8000/v1" {
+		t.Fatalf("known field lost beside huge additive number: %+v", f)
+	}
+}
+
 // TestStrictJSONConcreteCases pins hand-written failing examples the property
 // tests reduce to, plus one valid nested object.
 func TestStrictJSONConcreteCases(t *testing.T) {
@@ -234,5 +271,82 @@ func TestStrictJSONConcreteCases(t *testing.T) {
 	valid := `{"a":{"b":[1,2,{"c":"x"}]},"d":null}`
 	if err := checkStrictJSONObject([]byte(valid), maxConfigBytes); err != nil {
 		t.Fatalf("valid nested object rejected: %v", err)
+	}
+}
+
+func TestRapidStrictObjectRejectsLoneSurrogates(t *testing.T) {
+	var validPairs, loneHighs, loneLows, reversedPairs, keySurrogates, escapedLiterals int
+	rapid.Check(t, func(rt *rapid.T) {
+		hi := rapid.IntRange(0xD800, 0xDBFF).Draw(rt, "hi")
+		lo := rapid.IntRange(0xDC00, 0xDFFF).Draw(rt, "lo")
+
+		loneHi := fmt.Sprintf(`{"a":"\u%04X"}`, hi)
+		if err := checkStrictJSONObject([]byte(loneHi), maxConfigBytes); err == nil {
+			rt.Fatalf("accepted lone high surrogate: %s", loneHi)
+		}
+		loneHighs++
+
+		loneLo := fmt.Sprintf(`{"a":"\u%04x"}`, lo)
+		if err := checkStrictJSONObject([]byte(loneLo), maxConfigBytes); err == nil {
+			rt.Fatalf("accepted lone low surrogate: %s", loneLo)
+		}
+		loneLows++
+
+		reversed := fmt.Sprintf(`{"a":"\u%04X\u%04X"}`, lo, hi)
+		if err := checkStrictJSONObject([]byte(reversed), maxConfigBytes); err == nil {
+			rt.Fatalf("accepted reversed surrogate pair: %s", reversed)
+		}
+		reversedPairs++
+
+		inKey := fmt.Sprintf(`{"\u%04X":1}`, hi)
+		if err := checkStrictJSONObject([]byte(inKey), maxConfigBytes); err == nil {
+			rt.Fatalf("accepted lone surrogate in key: %s", inKey)
+		}
+		keySurrogates++
+
+		pair := fmt.Sprintf(`{"a":"\u%04X\u%04x"}`, hi, lo)
+		if err := checkStrictJSONObject([]byte(pair), maxConfigBytes); err != nil {
+			rt.Fatalf("rejected valid surrogate pair %s: %v", pair, err)
+		}
+		validPairs++
+
+		escaped := fmt.Sprintf(`{"a":"\\u%04X"}`, hi)
+		if err := checkStrictJSONObject([]byte(escaped), maxConfigBytes); err != nil {
+			rt.Fatalf("rejected escaped literal backslash before uXXXX %s: %v", escaped, err)
+		}
+		escapedLiterals++
+
+		triple := fmt.Sprintf(`{"a":"\\\u%04X"}`, hi)
+		if err := checkStrictJSONObject([]byte(triple), maxConfigBytes); err == nil {
+			rt.Fatalf("accepted escaped backslash followed by lone surrogate: %s", triple)
+		}
+	})
+	if validPairs == 0 || loneHighs == 0 || loneLows == 0 || reversedPairs == 0 || keySurrogates == 0 || escapedLiterals == 0 {
+		t.Fatalf("anti-vacuity check failed: valid=%d hi=%d lo=%d rev=%d key=%d esc=%d",
+			validPairs, loneHighs, loneLows, reversedPairs, keySurrogates, escapedLiterals)
+	}
+}
+
+func TestStrictJSONLoneSurrogatesEndToEnd(t *testing.T) {
+	badSettings := []string{
+		`{"stt_model":"\uD800"}`,
+		`{"tts_voice":"voice\uDC00"}`,
+		`{"stt_url":"http://192.0.2.1:8000/\uD800"}`,
+		`{"\uD800":1}`,
+	}
+	for _, raw := range badSettings {
+		if _, err := decodeForm(json.RawMessage(raw)); err == nil {
+			t.Fatalf("decodeForm accepted lone surrogate: %s", raw)
+		}
+	}
+	var sr speakRequest
+	if err := decodeSpeakRequest([]byte(`{"text":"hello \uD800"}`), &sr); err == nil {
+		t.Fatal("decodeSpeakRequest accepted lone surrogate")
+	}
+	if err := decodeSpeakRequest([]byte(`{"text":"hello \uD83D\uDE00"}`), &sr); err != nil {
+		t.Fatalf("decodeSpeakRequest rejected valid surrogate pair: %v", err)
+	}
+	if sr.Text != "hello 😀" {
+		t.Fatalf("decoded surrogate pair text = %q, want %q", sr.Text, "hello 😀")
 	}
 }

@@ -48,7 +48,8 @@ type RuntimeHost struct {
 	logger  *log.Logger
 	// pipe is the named pipe runtimes the node starts dial on Windows (runtimepipe_windows.go); "" elsewhere, or
 	// when it could not be made. Set before any runtime starts, then fixed.
-	pipe string
+	pipe          string
+	pipePublished bool
 
 	mu                   sync.Mutex
 	hub                  sessionexec.ConnectionRef[runtimeEndpoint]
@@ -713,6 +714,10 @@ func (rh *RuntimeHost) dialPath() string {
 	return rh.path
 }
 
+func (rh *RuntimeHost) usesPipeDiscovery() bool {
+	return rh != nil && rh.pipe != "" && rh.pipePublished && rh.dataDir != "" && sameDir(filepath.Dir(rh.path), rh.dataDir)
+}
+
 // SetDriverRegistry shares the process capability registry with relay drivers.
 func (rh *RuntimeHost) SetDriverRegistry(r *agentexec.Registry) {
 	rh.remoteBridge = remotedriver.NewBridge(r)
@@ -761,7 +766,7 @@ func (rh *RuntimeHost) serveConn(ctx context.Context, c io.ReadWriteCloser, daem
 	peer := rpc.New("r", c)
 	runtimeextras.ApplyRuntimeLimits(peer, "runtime", rh.logger.Printf)
 	peer.TrackReplies = true
-	peer.Cancels = map[string]bool{"session.start": true, "session.items": true, "session.item": true, "session.image": true, "session.close": true, "session.archive_guarded": true, "driver.invoke": true}
+	peer.Cancels = map[string]bool{"launchers.check": true, "session.start": true, "session.items": true, "session.item": true, "session.image": true, "session.close": true, "session.archive_guarded": true, "driver.invoke": true}
 	pid := 0
 	sameUser := false
 	var procID osproc.ProcIdentity

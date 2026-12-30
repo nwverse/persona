@@ -14,7 +14,7 @@ import (
 // installation, SQLite/rollout indexing, remote attachment and session listing. The node's own default home
 // (~/.codex / LegacyHome) is never blocked.
 
-func (n *Node) defaultCodexHomesLocked(pass *codexListPass) (def, legacy string) {
+func (n *Node) defaultCodexHomesLocked(pass *listFS) (def, legacy string) {
 	def = canonicalCodexHomeIn(n.codexHome(), n.home, pass)
 	if n.codices != nil {
 		legacy = n.codices.config.LegacyHome
@@ -22,7 +22,7 @@ func (n *Node) defaultCodexHomesLocked(pass *codexListPass) (def, legacy string)
 	return def, legacy
 }
 
-func (n *Node) codexDirBlockedBy(raw, canon, def, legacy string, patterns []string, pass *codexListPass) bool {
+func (n *Node) codexDirBlockedBy(raw, canon, def, legacy string, patterns []string, pass *listFS) bool {
 	return codexhome.NewHomeBlocker(n.home, func() string {
 		return realHome(n.home)
 	}, func(raw string) string {
@@ -32,33 +32,30 @@ func (n *Node) codexDirBlockedBy(raw, canon, def, legacy string, patterns []stri
 
 // codexDirBlockedLocked checks whether home matches the active blocklist. Caller holds n.codices.mu.
 func (n *Node) codexDirBlockedLocked(home string) bool {
-	if n == nil || n.codices == nil || len(n.codices.blockedDirs) == 0 {
+	if n == nil || n.codices == nil {
 		return false
 	}
-	def, legacy := n.defaultCodexHomesLocked(nil)
-	return n.codexDirBlockedBy(home, canonicalCodexHome(home, n.home), def, legacy, n.codices.blockedDirs, nil)
+	return n.codexDirBlockedWith(home, n.codices.config.LegacyHome, n.codices.blockedDirs, nil)
 }
 
-// codexDirBlocked reports whether home matches any blocked Codex directory pattern. The default home is never blocked.
-func (n *Node) codexDirBlocked(home string) bool {
-	return n.codexDirBlockedIn(home, nil)
+func (n *Node) codexDirBlockedWith(home, legacy string, patterns []string, pass *listFS) bool {
+	if len(patterns) == 0 {
+		return false
+	}
+	def := canonicalCodexHomeIn(n.codexHome(), n.home, pass)
+	return n.codexDirBlockedBy(home, canonicalCodexHomeIn(home, n.home, pass), def, legacy, patterns, pass)
 }
 
 // The default home's canonical path is shared with the pass's other path lookups. The blocklist and legacy home
 // are still read from the registry so a configuration update is visible during a rebuild.
-func (n *Node) codexDirBlockedIn(home string, pass *codexListPass) bool {
+func (n *Node) codexDirBlockedIn(home string, pass *listFS) bool {
 	if n == nil || n.codices == nil {
 		return false
 	}
 	n.codices.mu.Lock()
-	if len(n.codices.blockedDirs) == 0 {
-		n.codices.mu.Unlock()
-		return false
-	}
-	patterns := slices.Clone(n.codices.blockedDirs)
-	def, legacy := n.defaultCodexHomesLocked(pass)
+	legacy, patterns := n.codices.config.LegacyHome, slices.Clone(n.codices.blockedDirs)
 	n.codices.mu.Unlock()
-	return n.codexDirBlockedBy(home, canonicalCodexHomeIn(home, n.home, pass), def, legacy, patterns, pass)
+	return n.codexDirBlockedWith(home, legacy, patterns, pass)
 }
 
 // setBlockedCodexDirs applies the hub's blocked Codex directory patterns (node.configure codex_dirs_blocked),

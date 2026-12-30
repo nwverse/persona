@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/nwverse/persona/server/internal/assistant/settings/standing"
 	"io"
 	"maps"
 	"net/http"
@@ -15,6 +16,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/agentdelivery"
 	"github.com/nwverse/persona/server/internal/assistant/agentwait"
 	"github.com/nwverse/persona/server/internal/assistant/dbpools"
 	"github.com/nwverse/persona/server/internal/assistant/deliveryverify"
@@ -25,9 +27,13 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/managedworkspace"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/rolepipeline"
+	"github.com/nwverse/persona/server/internal/assistant/settings/permissions"
+	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
 	"github.com/nwverse/persona/server/internal/assistant/task/permconfirm"
 	"github.com/nwverse/persona/server/internal/assistant/task/planproposal"
 	"github.com/nwverse/persona/server/internal/assistant/task/records"
+	"github.com/nwverse/persona/server/internal/assistant/task/reports"
+	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistant/traytell"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -254,11 +260,11 @@ type PlanTask struct {
 	HandoffID                   string                     `json:"handoff_id,omitempty"`
 	HandoffOperationID          string                     `json:"handoff_operation_id,omitempty"`
 	ScopeRevision               string                     `json:"scope_revision,omitempty"`
-	DistinctFrom                []TaskDistinctFrom         `json:"distinct_from,omitempty"`
+	DistinctFrom                []briefs.TaskDistinctFrom  `json:"distinct_from,omitempty"`
 	RepositoryDuplicateWarnings []string                   `json:"-"`
 	// StartedWhy: why the assistant starts this on its own, when the owner did not just ask for it.
-	StartedWhy string     `json:"started_why,omitempty"`
-	Brief      *TaskBrief `json:"brief,omitempty"`
+	StartedWhy string            `json:"started_why,omitempty"`
+	Brief      *briefs.TaskBrief `json:"brief,omitempty"`
 	// Supervisor: optional initial direction lead chosen by main. Otherwise a planning lead supervises its own
 	// work and ordinary conversations use main. The durable task ledger takes precedence after a transfer.
 	Supervisor string `json:"supervisor,omitempty"`
@@ -425,7 +431,7 @@ func (t *PlanTask) normalizeReadonlyPermission(mode string) {
 		t.Capability = "readonly"
 	}
 	if t.Readonly && !t.preservePermission {
-		t.Permission = taskapp.ReadonlyPermission(mode == readonlyPrompt, t.CallerPermission)
+		t.Permission = taskapp.ReadonlyPermission(t.startReadonlyMode(mode) == permissions.ReadonlyPrompt, t.CallerPermission)
 	}
 }
 
@@ -469,9 +475,6 @@ func planResolution(p *TaskPlan) string {
 	return planResolutionCovered
 }
 
-// FeedItem is the conversation feed item shared by live events and feed reads.
-type FeedItem = assistantwire.FeedItem
-
 const (
 	feedPlan     = "plan"     // ref: the plan id
 	feedTask     = "task"     // ref: the todo id; body: taskCardBody, a wake for a task that did not start its Agent (taskCard)
@@ -502,22 +505,25 @@ func (s *Service) settleDelay(ctx context.Context) time.Duration {
 }
 
 type tasksState struct {
+	stageBook     atomic.Pointer[stages.Book]   // how far the tasks' work went (reports.go stages)
+	reportQueue   atomic.Pointer[reports.Queue] // their changes waiting for the bot's next card (reports.go reports)
 	deliveryGates deliveryverify.GateCache
 	timings       struct {
 		ReportDelay, ReportRetry, AcceptTick, DeployTick, CloseEvery, CloseIdle, QuietMarkKeep time.Duration
 	}
-	budget         atomic.Pointer[workflowbudget.Controller]
-	stopLoss       atomic.Pointer[stoploss.Controller]
-	replyWaits     agentwait.ReplyWaits
-	mu             sync.Mutex
-	closedTurnLogs []closedTurnLog // least recently seen first, protected by mu
+	budget          atomic.Pointer[workflowbudget.Controller]
+	stopLoss        atomic.Pointer[stoploss.Controller]
+	replyWaits      agentwait.ReplyWaits
+	compactFailures agentdelivery.CompactDeliveryBook
+	mu              sync.Mutex
+	closedTurnLogs  []closedTurnLog // least recently seen first, protected by mu
 	// recoverBefore excludes starts admitted by this service before its background loops begin.
 	recoverBefore time.Time
 	// completionMu serializes a resumed turn with committing an earlier judgment.
 	completionMu   sync.Mutex
 	planApprovalMu sync.Mutex // serialize pending-plan snapshots without nesting fleet and todo locks
 	planBook       records.Plans
-	feed           map[string][]FeedItem
+	memory         feed.Memory
 	// working: when one of a task's agents last started a turn; receipted: when its last receipt went out. A
 	// receipt is due when the task settles after working since the last one.
 	working      map[string]time.Time
@@ -548,6 +554,7 @@ type tasksState struct {
 	// retrySendsOut is writing them again. sendsRetryAfter: retrySendsOut's first wait (sendsRetryEvery as the
 	// service was made: a retry still running from an earlier service never reads what a test sets).
 	sendsOut                               map[[2]string]*sendsOut
+	sendsTaken                             taskapp.TakenSends // when the node took each noted send that is out (agentSendNote.sent)
 	sendsSaving                            sync.Mutex
 	sendsLoaded, sendsDirty, sendsRetrying bool
 	sendsRetryAfter                        time.Duration
@@ -572,10 +579,8 @@ type tasksState struct {
 	outcomeRuns sync.WaitGroup
 	// terminalRuns are the terminal cleanups an owner's Pass started (goFinishTaskTerminal; the tests wait on them).
 	terminalRuns sync.WaitGroup
-	// todayLocks serializes a local day's Today-card writes, including across a main-chat replacement.
-	todayLocks cardLocks
-	planStarts cardLocks
-	reviews    cardLocks
+	planStarts   cardLocks
+	reviews      cardLocks
 	// trustMu serializes the read-modify-writes of tasks.trust (trustKinds, forgetTrust), so that two plans
 	// remembered at once, or a forget racing a remember, do not drop each other's kinds.
 	trustMu    sync.Mutex
@@ -591,11 +596,11 @@ type tasksState struct {
 	overlapCache   map[string]planOverlapCache
 	overlapRefresh map[string]uint64
 	// admissionClaimsRecovered records that startup recovery has swept persisted stale admission-queue claims once.
-	admissionClaimsRecovered atomic.Bool
+	admissionClaimsRecovered taskapp.AdmissionRecovery
 }
 
 func newTasksState() tasksState {
-	return tasksState{recoverBefore: time.Now(), planBook: records.NewPlans(), feed: map[string][]FeedItem{}, sendFailures: taskapp.NewSendFailureWatch(),
+	return tasksState{recoverBefore: time.Now(), planBook: records.NewPlans(), sendFailures: taskapp.NewSendFailureWatch(),
 		working: map[string]time.Time{}, receipted: map[string]time.Time{}, starts: taskapp.NewStartClaims(),
 		outcomes: map[string]time.Time{}, sendsOut: map[[2]string]*sendsOut{},
 		workspaces:      managedworkspace.NewOccupancy(),
@@ -612,14 +617,7 @@ func newTasksState() tasksState {
 // ---- plans and the feed: storage ----
 
 func (p *TaskPlan) storedRow() db.TaskPlanRow {
-	return db.TaskPlanRow{
-		ID:           p.ID,
-		Conversation: p.Conversation,
-		Tasks:        marshalPlanTasks(p.Tasks),
-		State:        p.State,
-		CreatedAt:    p.CreatedAt,
-		UpdatedAt:    p.UpdatedAt,
-	}
+	return db.TaskPlanRow{ID: p.ID, Conversation: p.Conversation, Tasks: marshalPlanTasks(p.Tasks), State: p.State, CreatedAt: p.CreatedAt, UpdatedAt: p.UpdatedAt}
 }
 
 func (s *Service) savePlan(ctx context.Context, p *TaskPlan) error {
@@ -763,27 +761,12 @@ func (s *Service) planStateChanged(id, from, to string) {
 
 func (s *Service) movePlanWithStandingRevision(ctx context.Context, p *TaskPlan, from string, previous *time.Time, expectedRev int64) (bool, error) {
 	row := p.storedRow()
-	moved, err := s.tasks.planBook.MoveAuthorized(ctx, s.store(), &row, from, previous, standingAuthorizationsKey, expectedRev, s.withStandingRevision)
+	moved, err := s.tasks.planBook.MoveAuthorized(ctx, s.store(), &row, from, previous, standing.Key, expectedRev, &s.standing)
 	p.UpdatedAt = row.UpdatedAt
 	if moved && err == nil {
 		s.planStateChanged(p.ID, from, p.State)
 	}
 	return moved, err
-}
-
-// withStandingRevision keeps the settings check and the write together for
-// stores without a transaction that compares both revisions.
-func (s *Service) withStandingRevision(ctx context.Context, expectedRev int64, write func() (bool, error)) (bool, error) {
-	s.standingMu.Lock()
-	defer s.standingMu.Unlock()
-	list, err := s.standingAuthorizations(ctx)
-	if err != nil {
-		return false, err
-	}
-	if list.Revision != expectedRev {
-		return false, db.ErrSettingRevisionConflict
-	}
-	return write()
 }
 
 func (s *Service) publishTaskPlan(ctx context.Context, p *TaskPlan) {
@@ -800,7 +783,7 @@ func (s *Service) patchPlanTask(ctx context.Context, planID string, i int, chang
 
 func (s *Service) editPlanTask(ctx context.Context, id string, i int, revision *int64, change func(*PlanTask) error) (bool, error) {
 	edit := &planTaskPatch{s: s, change: change}
-	changed, err := s.tasks.planBook.EditTask(ctx, s.store(), id, i, standingAuthorizationsKey, revision, s.withStandingRevision, edit)
+	changed, err := s.tasks.planBook.EditTask(ctx, s.store(), id, i, standing.Key, revision, &s.standing, edit)
 	if errors.Is(err, db.ErrTaskPlanNotFound) {
 		return false, errPlanNotFound
 	}
@@ -860,18 +843,14 @@ func (e *planTaskPatch) PublishSaved(ctx context.Context, row db.TaskPlanRow) {
 	e.s.publishTaskPlan(ctx, p)
 }
 
-// appendFeed adds an item to a conversation's feed and tells the clients.
-func (s *Service) appendFeed(ctx context.Context, conversation, kind, ref string, body any) (FeedItem, error) {
-	return s.appendFeedAt(ctx, conversation, kind, ref, body, time.Now())
-}
-
-// appendFeedAt is appendFeed for an item that belongs at another time (a Today card or carried-over task).
-func (s *Service) appendFeedAt(ctx context.Context, conversation, kind, ref string, body any, at time.Time) (FeedItem, error) {
+// appendFeedAt appends an item at at and tells the clients. Most callers use time.Now(); a Today card or carried-over
+// task supplies its own time.
+func (s *Service) appendFeedAt(ctx context.Context, conversation, kind, ref string, body any, at time.Time) (assistantwire.FeedItem, error) {
 	it, _, err := s.appendFeedItem(ctx, "feed_"+randomHex(8), false, conversation, kind, ref, body, at)
 	return it, err
 }
 
-// appendFeedOnce is appendFeed for an item that has one id whoever writes it and however often (a turn's receipt,
+// appendFeedOnce appends an item with one id whoever writes it and however often (a turn's receipt,
 // receiptID): fresh is false when the feed has it already, and nothing is written or told then.
 func (s *Service) appendFeedOnce(ctx context.Context, id, conversation, kind, ref string, body any) (fresh bool, err error) {
 	_, fresh, err = s.appendFeedItem(ctx, id, true, conversation, kind, ref, body, time.Now())
@@ -879,39 +858,32 @@ func (s *Service) appendFeedOnce(ctx context.Context, id, conversation, kind, re
 }
 
 // appendFeedItem appends the item under id; once: unless the feed has that id already (fresh false).
-func (s *Service) appendFeedItem(ctx context.Context, id string, once bool, conversation, kind, ref string, body any, at time.Time) (it FeedItem, fresh bool, err error) {
+func (s *Service) appendFeedItem(ctx context.Context, id string, once bool, conversation, kind, ref string, body any, at time.Time) (it assistantwire.FeedItem, fresh bool, err error) {
 	if s.isLeaderRef(conversation) { // a task leader's agent is no conversation: nobody reads a feed there (task_leader.go)
-		return FeedItem{}, true, nil
+		return assistantwire.FeedItem{}, true, nil
 	}
-	it = FeedItem{ID: id, Conversation: conversation, At: at.UTC(), Kind: kind, Ref: ref}
+	it = assistantwire.FeedItem{ID: id, Conversation: conversation, At: at.UTC(), Kind: kind, Ref: ref}
 	if kind == feedTask || kind == feedPlan {
-		it.TodoWriteSeq = s.trevision.writes.Load()
+		it.TodoWriteSeq = s.revision.Writes()
 	}
 	if body != nil {
 		raw, err := json.Marshal(body)
 		if err != nil {
-			return FeedItem{}, false, err
+			return assistantwire.FeedItem{}, false, err
 		}
 		it.Body = raw
 	}
 	st := s.store()
 	if it, err = feedwindow.ResolveWrite(ctx, kind, it, st); err != nil {
-		return FeedItem{}, false, err
+		return assistantwire.FeedItem{}, false, err
 	}
 	if st == nil {
-		s.tasks.mu.Lock()
-		if kind == feedMessage && s.duplicateDismissedDraft(it) {
-			s.tasks.mu.Unlock()
-			return FeedItem{}, true, nil
+		fresh, proceed := s.tasks.memory.Append(it, once)
+		if !proceed {
+			return assistantwire.FeedItem{}, fresh, nil
 		}
-		if once && slices.ContainsFunc(s.tasks.feed[conversation], func(have FeedItem) bool { return have.ID == id }) {
-			s.tasks.mu.Unlock()
-			return FeedItem{}, false, nil
-		}
-		s.tasks.feed[conversation] = append(s.tasks.feed[conversation], it)
-		s.tasks.mu.Unlock()
 	} else if fresh, proceed, err := feedwindow.AppendStored(ctx, st, it, body, once); err != nil || !proceed {
-		return FeedItem{}, fresh, err
+		return assistantwire.FeedItem{}, fresh, err
 	}
 	s.fleet.told.Wrote(toldHost{s}, kind, ref, conversation)
 	s.broadcastFeedItem(ctx, conversation, s.presentFeedItem(ctx, it, nil))
@@ -922,22 +894,30 @@ func (s *Service) appendFeedItem(ctx context.Context, id string, once bool, conv
 }
 
 // broadcastFeedItem tells the apps of a feed item, unless its conversation is deleted (as event does). The message is a
-// literal with its event type, so the hub's TestBroadcastTypes reads it.
-func (s *Service) broadcastFeedItem(ctx context.Context, conversation string, item FeedItem) {
+// literal with its event type, so the hub's TestBroadcastTypes reads it. A plan or task item also carries the same
+// source-authoritative timeline projection a feed read reports, so live clients share the settled-dispatch verdict.
+func (s *Service) broadcastFeedItem(ctx context.Context, conversation string, item assistantwire.FeedItem) {
 	if s.conversationIDAvailable(ctx, conversation) != nil {
 		return
 	}
-	s.broadcastEvent(ctx, assistantwire.FeedEvent{
-		Conversation: conversation,
-		Item:         item,
-		Type:         assistantwire.FeedItemChanged,
-	})
+	ev := assistantwire.FeedEvent{Conversation: conversation, Item: item, Type: assistantwire.FeedItemChanged}
+	if item.Kind == feedPlan || item.Kind == feedTask {
+		projCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		defer cancel()
+		plans := s.feedPlans(projCtx, []assistantwire.FeedItem{item})
+		var cards []TaskCard
+		if projCtx.Err() == nil && s.todosLoaded() {
+			cards, _ = s.taskCards(records.OptionalInventory(projCtx), []assistantwire.FeedItem{item}, plans)
+		}
+		ev.TimelineEntries = feed.LiveTimelineEntries(item, plans, cards)
+	}
+	s.broadcastEvent(ctx, ev)
 }
 
 const feedPage = 500
 
 // presentFeedItem reconciles action cards with the current records before sending them to clients.
-func (s *Service) presentFeedItem(ctx context.Context, it FeedItem, current *TaskPlan) FeedItem {
+func (s *Service) presentFeedItem(ctx context.Context, it assistantwire.FeedItem, current *TaskPlan) assistantwire.FeedItem {
 	if it.Kind == modapi.FeedKindBrief {
 		return s.presentBriefAcceptance(ctx, it)
 	}
@@ -965,7 +945,7 @@ func (s *Service) presentFeedItem(ctx context.Context, it FeedItem, current *Tas
 
 // feedItems is a conversation's items after since, oldest first (with the message cards sent after since: the client
 // has them, not that they went out), without the plans they name: for readers that look only at the items.
-func (s *Service) feedItems(ctx context.Context, conversation string, since time.Time) ([]FeedItem, error) {
+func (s *Service) feedItems(ctx context.Context, conversation string, since time.Time) ([]assistantwire.FeedItem, error) {
 	items, err := s.rawFeed(ctx, conversation, since)
 	if err != nil {
 		return nil, err
@@ -974,7 +954,7 @@ func (s *Service) feedItems(ctx context.Context, conversation string, since time
 }
 
 // rawFeedAll is rawFeed without the 500-row store cap, for historical branch attribution.
-func (s *Service) rawFeedAll(ctx context.Context, conversation string, since time.Time) ([]FeedItem, error) {
+func (s *Service) rawFeedAll(ctx context.Context, conversation string, since time.Time) ([]assistantwire.FeedItem, error) {
 	if st := s.store(); st != nil {
 		return feedwindow.AllFeedItems(ctx, st, conversation, since)
 	}
@@ -982,14 +962,10 @@ func (s *Service) rawFeedAll(ctx context.Context, conversation string, since tim
 }
 
 // rawFeed is feedItems as stored, with nothing worked out on reading.
-func (s *Service) rawFeed(ctx context.Context, conversation string, since time.Time) ([]FeedItem, error) {
-	var items []FeedItem
+func (s *Service) rawFeed(ctx context.Context, conversation string, since time.Time) ([]assistantwire.FeedItem, error) {
+	var items []assistantwire.FeedItem
 	if st := s.store(); st == nil {
-		items = s.feedKept(conversation, func(it FeedItem, planAt *time.Time, _ bool) bool {
-			at, changed := cardSentAt(it), cardChangedAt(it)
-			return it.At.After(since) || it.Kind == feedPlan && planAt != nil && planAt.After(since) ||
-				it.Kind == feedMessage && (at != nil && at.After(since) || changed != nil && changed.After(since))
-		})
+		items = s.tasks.memory.Since(&s.tasks.planBook, conversation, since)
 		// Cards can be appended with earlier timestamps, so match the database's (at, id) order.
 		feedwindow.SortItems(items)
 	} else {
@@ -1005,7 +981,7 @@ func (s *Service) rawFeed(ctx context.Context, conversation string, since time.T
 }
 
 // feed is feedItems and the plans they name.
-func (s *Service) feed(ctx context.Context, conversation string, since time.Time) ([]FeedItem, map[string]*TaskPlan, error) {
+func (s *Service) feed(ctx context.Context, conversation string, since time.Time) ([]assistantwire.FeedItem, map[string]*TaskPlan, error) {
 	items, err := s.feedItems(ctx, conversation, since)
 	if err != nil {
 		return nil, nil, err
@@ -1015,19 +991,18 @@ func (s *Service) feed(ctx context.Context, conversation string, since time.Time
 
 // feedPlans are the plans items' plan cards name, by id. A plan that is gone is left out, and so is every plan when
 // reading them fails: the cards still show. The database reads them all in one query, not one per card.
-func (s *Service) feedPlans(ctx context.Context, items []FeedItem, refs ...string) map[string]*TaskPlan {
+func (s *Service) feedPlans(ctx context.Context, items []assistantwire.FeedItem, refs ...string) map[string]*TaskPlan {
 	ids := feedwindow.PlanRefs(items, refs)
 	plans := make(map[string]*TaskPlan, len(ids))
 	if len(ids) == 0 {
 		return plans
 	}
-	rows, err := s.tasks.planBook.ByID(ctx, s.store(), ids)
-	if err != nil {
+	if rows, err := s.tasks.planBook.ByID(ctx, s.store(), ids); err != nil {
 		s.logf("feed: read %d plans: %v", len(ids), err)
-		return plans
-	}
-	for _, row := range rows {
-		plans[row.ID] = planFromRow(row)
+	} else {
+		for _, row := range rows {
+			plans[row.ID] = planFromRow(row)
+		}
 	}
 	return plans
 }
@@ -1468,6 +1443,8 @@ func (s *Service) taskRoutes() {
 			writeTypedNothing(w, http.StatusConflict, "execution_permission_changed", err)
 		case apierr.WriteStartUnavailable(w, err):
 			return
+		case errors.Is(err, errAnswerTabGone), errors.Is(err, errAnswerNotWaiting):
+			apierr.Call(w, err)
 		case errors.Is(err, errTaskNotRetryable), errors.Is(err, errTaskNotInPlan), errors.Is(err, errMachineOffline), errors.As(err, &refused):
 			apierr.Write(w, http.StatusConflict, err)
 		default:
@@ -1497,7 +1474,7 @@ func (s *Service) taskRoutes() {
 			apierr.Write(w, http.StatusServiceUnavailable, err)
 			return
 		}
-		var items []FeedItem
+		var items []assistantwire.FeedItem
 		var nextCursor string
 		var tail feedwindow.TailPage
 		store := s.store()
@@ -1584,11 +1561,12 @@ func (s *Service) taskRoutes() {
 			}
 		}
 		if items == nil {
-			items = []FeedItem{}
+			items = []assistantwire.FeedItem{}
 		}
 		var cards []TaskCard
+		projectionPlans := maps.Clone(plans)
 		if cardErr == nil {
-			cards, cardErr = s.taskCards(cardCtx, items, plans, tail.TodoIDs()...)
+			cards, cardErr = s.taskCards(cardCtx, items, projectionPlans, tail.TodoIDs()...)
 		}
 		if cardErr != nil && !errors.Is(cardErr, records.ErrInventoryBusy) {
 			s.logf("feed: task card projection: %v", cardErr)
@@ -1598,7 +1576,7 @@ func (s *Service) taskRoutes() {
 		}
 		out := map[string]any{"items": items, "plans": plans, "task_cards": cards}
 		if query.Get(feed.TimelineMetaQuery) == "1" {
-			out["timeline_entries"] = feed.TimelineEntries(items, plans, cards)
+			out["timeline_entries"] = feed.TimelineEntries(items, projectionPlans, cards)
 		}
 		if tray, known := s.fleet.live.trays.Of(wireids.ConversationID(id)); known && !ext {
 			out["tray"] = tray // the conversation's tray as the last live round sorted it (#25810)

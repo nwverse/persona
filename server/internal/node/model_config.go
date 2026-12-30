@@ -9,6 +9,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -25,18 +26,27 @@ type modelExecution struct {
 	taskSpace       *taskSpace
 	opening         *record.OpeningRecord
 	launcherGuessed bool
-	supervision     bool // the turn is the manager's supervision delivery identity (message_source "supervision"); protects recovery and cancellation
+}
+
+// executionOf is e, which p runs or ran, as a send takes it: on the opening record p was started on.
+func executionOf(p *nodeassistant.Process, e modelswitch.Execution) modelExecution {
+	return modelExecution{Execution: e, opening: p.OpenedOn()}
 }
 
 // supervisionDeliveryKey marks a send that is the manager's own supervision message (message_source "supervision").
 type supervisionDeliveryKey struct{}
 
-// withSupervisionDelivery marks ctx for a send from message source src when that is a supervision message.
+type messageSourceKindKey struct{}
+
+// Carry the source kind for recall without granting other sources supervision privileges.
 func withSupervisionDelivery(ctx context.Context, src *proto.MessageSource) context.Context {
-	if src != nil && src.Kind == proto.SourceSupervision {
+	if src == nil {
+		return ctx
+	}
+	if src.Kind == proto.SourceSupervision {
 		return context.WithValue(ctx, supervisionDeliveryKey{}, true)
 	}
-	return ctx
+	return context.WithValue(ctx, messageSourceKindKey{}, src.Kind)
 }
 
 // runtimePolicyDropped decides what a runtime conversation does with a supervision policy it cannot carry: a runtime has no
@@ -175,7 +185,7 @@ func (n *Node) assistantModelDecision(ctx context.Context, id string) (string, m
 
 // strictProtectedExecution identifies owner-facing conversations without changing worker/task retry policy.
 func strictProtectedExecution(m modelExecution) bool {
-	return m.supervision || modelswitch.StrictProtectedExecution(m.Execution)
+	return m.Supervision || modelswitch.StrictProtectedExecution(m.Execution)
 }
 
 // --- modelswitch compatibility aliases ---

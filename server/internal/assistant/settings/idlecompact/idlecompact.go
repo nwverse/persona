@@ -25,57 +25,62 @@ const (
 	MaxReleaseMinutes     = assistantwire.MaxReleaseMinutes
 )
 
-// AutoEnabled reports assistant.idle_auto_compact: unset means on.
-func AutoEnabled(enabled *bool) bool { return enabled == nil || *enabled }
+// autoEnabled reports assistant.idle_auto_compact: unset means on.
+func autoEnabled(enabled *bool) bool { return enabled == nil || *enabled }
 
-// MainLeadsOnly reports the opt-in main/leads-only scope; unset or false keeps compacting every Assistant chat.
-func MainLeadsOnly(on *bool) bool { return on != nil && *on }
+// mainLeadsOnly reports the opt-in main/leads-only scope; unset or false keeps compacting every Assistant chat.
+func mainLeadsOnly(on *bool) bool { return on != nil && *on }
 
-// Minutes resolves assistant.idle_auto_compact_minutes with the default and bounds.
-func Minutes(v *int) int {
+// minutes resolves assistant.idle_auto_compact_minutes with the default and bounds.
+func minutes(v *int) int {
 	if v == nil || *v < MinMinutes || *v > MaxMinutes {
 		return DefaultMinutes
 	}
 	return *v
 }
 
-// Tokens resolves assistant.idle_auto_compact_tokens with the default and bounds.
-func Tokens(v *int) int {
+// tokens resolves assistant.idle_auto_compact_tokens with the default and bounds.
+func tokens(v *int) int {
 	if v == nil || *v < MinTokens || *v > MaxTokens {
 		return DefaultTokens
 	}
 	return *v
 }
 
-// ReleaseMinutes resolves assistant.idle_release_minutes; an unset/out-of-range value keeps the node default.
-func ReleaseMinutes(v *int) int {
+// releaseMinutes resolves assistant.idle_release_minutes; an unset/out-of-range value keeps the node default.
+func releaseMinutes(v *int) int {
 	if v == nil || *v < MinReleaseMinutes || *v > MaxReleaseMinutes {
 		return DefaultReleaseMinutes
 	}
 	return *v
 }
 
-// AgyEnabled reports assistant.agy_idle_auto_compact: unset means on.
-func AgyEnabled(enabled *bool) bool { return enabled == nil || *enabled }
-
-// AgyMinutes resolves the task-Agent Antigravity idle minutes via the wire bounds.
-func AgyMinutes(v *int) int {
-	if v == nil || !assistantwire.AgyIdleMinutesValid(*v) {
-		return assistantwire.DefaultAgyIdleAutoCompactMinutes
+// agyEnabled reports assistant.agy_idle_auto_compact: when unset, it follows the unified assistant.idle_auto_compact.
+func agyEnabled(override, unified *bool) bool {
+	if override != nil {
+		return *override
 	}
-	return *v
+	return autoEnabled(unified)
 }
 
-// AgyTokens resolves the task-Agent Antigravity idle tokens via the wire bounds.
-func AgyTokens(v *int) int {
-	if v == nil || !assistantwire.AgyIdleTokensValid(*v) {
-		return assistantwire.DefaultAgyIdleAutoCompactTokens
+// agyMinutes resolves Antigravity idle minutes: when unset or invalid, it follows the unified idle_auto_compact_minutes.
+func agyMinutes(override, unified *int) int {
+	if override != nil && assistantwire.AgyIdleMinutesValid(*override) {
+		return *override
 	}
-	return *v
+	return minutes(unified)
 }
 
-// ReleaseTokens reports whether a saved token threshold is a valid pre-release compaction size.
-func ReleaseTokens(v *int) (int, bool) {
+// agyTokens resolves Antigravity idle tokens: when unset or invalid, it follows the unified idle_auto_compact_tokens.
+func agyTokens(override, unified *int) int {
+	if override != nil && assistantwire.AgyIdleTokensValid(*override) {
+		return *override
+	}
+	return tokens(unified)
+}
+
+// releaseTokens reports whether a saved token threshold is a valid pre-release compaction size.
+func releaseTokens(v *int) (int, bool) {
 	if v != nil && *v >= MinTokens && *v <= MaxTokens {
 		return *v, true
 	}
