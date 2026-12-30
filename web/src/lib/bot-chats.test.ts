@@ -84,7 +84,8 @@ describe("starting a chat", () => {
   it.each([
     ["a lost answer", () => Promise.reject(new TypeError("Failed to fetch"))],
     ["a computer that did not answer", () => answer({ error: "unavailable", code: "bot_chat_unavailable" }, 502)],
-    ["a refusal that settles nothing", () => answer({ error: "no", code: "forbidden" }, 403)],
+    ["the hub's own failure", () => answer({ error: "x", code: "internal" }, 500)],
+    ["a gateway's page in front of the hub", () => new Response("<h1>Not found</h1>", { status: 404 })],
     ["an answer for another bot", () => answer({ ...made, botId: "b-2" })],
   ])("asks for the same chat again after %s, also after a reload", async (_, fail) => {
     const target = lib.botChatTarget(row())!;
@@ -103,6 +104,8 @@ describe("starting a chat", () => {
 
   it.each([
     ["400", { error: "bad", code: "bad_request" }, 400],
+    ["a device that may not", { error: "no", code: "forbidden" }, 403],
+    ["a computer that cannot", { error: "no", code: "bot_chat_unsupported" }, 404],
     ["an id the hub knows for another bot", { error: "conflict", code: "bot_chat_conflict" }, 409],
     ["an outcome the hub cannot tell", { error: "unresolved", code: "bot_chat_unresolved" }, 409],
   ])("lets go of the id after %s, and starts nothing by itself", async (_, body, status) => {
@@ -126,9 +129,9 @@ describe("starting a chat", () => {
       });
       let ended: unknown;
       void lib.createBotChat(target).catch((e: unknown) => { ended = e; });
-      await vi.advanceTimersByTimeAsync(85_000); // the longest the hub takes
+      await vi.advanceTimersByTimeAsync(50_000); // the longest the hub takes
       expect(ended).toBeUndefined();
-      await vi.advanceTimersByTimeAsync(20_000);
+      await vi.advanceTimersByTimeAsync(10_000);
       expect(ended).toBeInstanceOf(Error);
       expect(lib.unconfirmedBotChat(target)).toBe(true);
       void lib.createBotChat(target).catch(() => {});

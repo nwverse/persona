@@ -45,9 +45,9 @@ export interface OpenedBotChat {
 /** The answer was for another bot or chat, or for an earlier sign-in: nothing opens. */
 export class BotChatMismatch extends Error {}
 
-/** How long starting or opening a chat may take before its outcome counts as unknown. The hub itself takes up to 85
- *  seconds for a start (20 to read the bot's chats, then 65 for the computer), so its own word on it comes first. */
-const WRITE_TIMEOUT_MS = 100_000;
+/** How long starting or opening a chat may take before its outcome counts as unknown. The hub answers within 50 seconds
+ *  whatever becomes of the chat, and goes on with a start that takes longer: asking again then joins it. */
+const WRITE_TIMEOUT_MS = 60_000;
 
 /** What to ask the hub with for this row's bot; undefined on an older hub, or while its computer cannot list chats. */
 export function botChatTarget(row: Pick<AgentSession, "id" | "bot"> | undefined): BotChatTarget | undefined {
@@ -126,9 +126,9 @@ export const unconfirmedBotChat = (target: BotChatTarget) => createId(createKey(
 
 /** The hub cannot tell whether the first try made a chat, and asking again would not tell either: the list may have it. */
 export const unresolvedBotChat = (e: unknown) => e instanceof ApiError && e.code === "bot_chat_unresolved";
-/** The hub is done with this id: it took no such request, had the id for another bot, or can never settle it. Any other
- *  failure leaves the outcome open, so the id stays for the next try. */
-const settled = (e: unknown) => e instanceof ApiError && (e.status === 400 || e.code === "bot_chat_conflict" || unresolvedBotChat(e));
+/** The hub is done with this id: it refused the request, or can never settle it. A lost connection, the time running out
+ *  and any 5xx leave the outcome open, as does an answer from something in front of the hub, so the id stays. */
+const settled = (e: unknown) => e instanceof ApiError && e.isJson && [400, 403, 404, 409].includes(e.status);
 
 /** Starts a new chat with the bot. A repeat before the hub has confirmed one is that same request. */
 export function createBotChat(target: BotChatTarget): Promise<OpenedBotChat> {

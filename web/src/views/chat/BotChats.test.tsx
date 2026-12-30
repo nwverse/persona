@@ -130,8 +130,8 @@ describe("BotChatsDialog", () => {
 
   it.each([
     [502, "bot_chat_unavailable", "bot-chats.why_unavailable", true],
-    [404, "bot_chat_unsupported", "bot-chats.why_unsupported", true],
-    [403, "forbidden", "bot-chats.why_forbidden", true],
+    [404, "bot_chat_unsupported", "bot-chats.why_unsupported", false],
+    [403, "forbidden", "bot-chats.why_forbidden", false],
     [500, "internal", "bot-chats.why_refused", true],
     [409, "bot_chat_conflict", "bot-chats.why_refused", false],
   ])("says a %i %s in its own words, never the server's", async (status, code, why, open) => {
