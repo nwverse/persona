@@ -101,7 +101,7 @@ func TestRapidOrcaBotChatsFoldUnderTheOpenHomeChat(t *testing.T) {
 			}
 		}
 		for _, id := range runs {
-			if bot := botOf[id]; read[bot] && openHome[bot] != "" && !homes.keep[id] && under[id] != openHome[bot] {
+			if bot := botOf[id]; read[bot] && openHome[bot] != "" && under[id] != openHome[bot] {
 				t.Fatalf("%s folds under %q, want %s", id, under[id], openHome[bot])
 			}
 		}

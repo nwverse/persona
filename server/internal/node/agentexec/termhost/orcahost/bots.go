@@ -107,11 +107,13 @@ func LinkBotRuns(list []proto.Session, homes *BotHomes) {
 		return // no bot home known (from the bridge or a listed Orca Home Chat): nothing to fold, so no index of the list
 	}
 	// The rows know a new Home Chat before the bots' list does, read every orcaBotsPoll: it takes over at once. Else it
-	// would fold under the one it replaced, which folds under it a moment later.
+	// would fold under the one it replaced, which folds under it now if it is closed.
+	replaced := map[string]bool{}
 	for i := range list {
 		if s := &list[i]; !openHomeRow(s) {
 			continue
 		} else if at := slices.IndexFunc(allHomes, func(h orcaBotHome) bool { return h.session != "" && h.of(s) }); at >= 0 {
+			replaced[allHomes[at].session] = true
 			allHomes[at].session = s.SessionID
 		}
 	}
@@ -145,8 +147,9 @@ func LinkBotRuns(list []proto.Session, homes *BotHomes) {
 					s.SetBot(&cp)
 				}
 				// Under a Home Chat that is closed no open chat folds: it may be the one that replaces it, not marked so yet.
-				if homeOpen, listed := open[home.session]; s.ParentAgentID() == "" && !keep[s.SessionID] && home.session != "" && listed &&
-					(homeOpen || !open[s.SessionID]) {
+				homeOpen, listed := open[home.session]
+				apart := keep[s.SessionID] && (open[s.SessionID] || !replaced[s.SessionID])
+				if s.ParentAgentID() == "" && !apart && home.session != "" && listed && (homeOpen || !open[s.SessionID]) {
 					s.SetParentAgentID(home.session)
 				}
 				break
