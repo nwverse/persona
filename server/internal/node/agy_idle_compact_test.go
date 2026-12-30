@@ -438,9 +438,10 @@ func TestAgyIdleAutoCompactGuardsAndConfiguration(t *testing.T) {
 			}
 		})
 	}
+	testSetKnown(
 
-	// Custom thresholds and disable toggle via node.configure (preserving existing claude_dirs).
-	n.setKnownClaudeDirs([]string{"/tmp/kept-claude-dir"})
+		// Custom thresholds and disable toggle via node.configure (preserving existing claude_dirs).
+		n, []string{"/tmp/kept-claude-dir"})
 	if _, err := nodeCall(t, n, "node.configure", map[string]any{
 		"agy_idle_compaction": assistantwire.AgyIdleCompaction{Enabled: false, IdleMinutes: 5, ContextTokens: 150_000},
 	}); err != nil {
@@ -930,7 +931,7 @@ func TestAgyIdleAutoCompactFailoverWindowReconnectStaleSnapshot(t *testing.T) {
 	<-closedPeer.Done()
 	hClosed := n.runtimes.add(closedPeer)
 	hClosed.mu.Lock()
-	hClosed.hello = runtimeHello{Runtime: "agy-closing", Agent: agyAgent}
+	hClosed.acceptHello(runtimeHello{Runtime: "agy-closing", Agent: agyAgent})
 	hClosed.ready = true
 	hClosed.mu.Unlock()
 	n.runtimes.setSessions(hClosed, []proto.Session{{SessionID: s3, Cwd: cwd, Status: proto.StatusDone, Rev: 1, ContextTokens: 240_000}})

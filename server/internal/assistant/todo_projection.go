@@ -157,7 +157,8 @@ func (s *Service) projectTodoReads(ctx context.Context, list []listedTodo, now t
 			if row.Brief != nil && row.Brief.Criteria != nil {
 				scope = row.Brief.Criteria
 			}
-			task.StoryProgress = records.StoryProgress(row.Supervision.Criteria, scope, row.ReopenedAt)
+			progress := records.StoryProgress(row.Supervision.Criteria, scope, row.ReopenedAt)
+			task.StoryProgress, row.StoryProgress = progress, progress
 		}
 		task.RolePipeline = rolepipeline.ReconciledSummaryIn(p.tasks[i].summary.RolePipeline, view, wait, lang)
 		taskview.ApplyPipelineAttention(&task, task.RolePipeline)
@@ -719,9 +720,9 @@ func (s *Service) todoRunsForRows(ctx context.Context, list []listedTodo) todoRu
 	}
 	runs := s.readTodoRunInputs(ctx, want)
 	if len(want) != 0 {
-		observeTodoListInput(ctx, todolist.RunInputsDigest(ctx, runs.sessions, runs.failed, runs.cards), todolist.RunInputsDigestOf(func(ctx context.Context) todoRunInputs { return s.readTodoRunInputs(ctx, want) }, func(r todoRunInputs) (map[[2]string]proto.Session, map[string]bool, map[[2]string][]proto.Interaction) {
+		todolist.ObserveRunInputs(ctx, runs.sessions, runs.failed, runs.cards, func(ctx context.Context) todoRunInputs { return s.readTodoRunInputs(ctx, want) }, func(r todoRunInputs) (map[[2]string]proto.Session, map[string]bool, map[[2]string][]proto.Interaction) {
 			return r.sessions, r.failed, r.cards
-		}))
+		})
 	}
 	return runs
 }

@@ -1,5 +1,10 @@
 # Lessons: Claude Code, Codex, and herdr
 
+## Classic terminal delivery states and refusal markers (#50115)
+
+- herdr's `done` is a live agent waiting after a completed turn, alongside `idle` and `working` for prompt delivery. Cover both sides of the paste boundary, including registration while `done`, when validating terminal state.
+- `host.ErrNoAgent` lets the node use its fallback paste path (`server/internal/node/send.go`). An identified agent with a pending launch or unknown status must instead return `host.ErrNotDelivered` before input; assert no text or Enter was sent and no no-agent marker escaped. After paste, do not claim that nothing was delivered.
+
 ## A new CLI in a chat bridge needs its senders read back, not only its name listed
 
 In a botmux topic other people and bots write too, and each of their lines is a `user` line of the transcript.
@@ -1333,7 +1338,7 @@ the prompt's command from elapsed time; capture the hook event or use a known by
 Under `NO_COLOR` Claude Code draws its suggested next message exactly like typed text, so the color check called it a
 draft and refused every message. Clear and Send could not help: `ctrl+k` `ctrl+u` empty a draft but do nothing to a
 suggestion, and the refusal offered the same clear again. Don't answer a new look of the suggestion with only another
-color rule. When colors say nothing, or a clear changes nothing, ask the box (`node/boxprobe.go`): a typed character
+color rule. When colors say nothing, or a clear changes nothing, ask the box (`node/agentexec/claude/inputbox`): a typed character
 replaces a suggestion and joins a draft. Ask only for a message someone sends: a restart that retries in the background would
 keep typing into a box its owner may be using. Forget a remembered draft after clearing it, since a suggestion taken with Tab
 and then cleared comes back with the same words.

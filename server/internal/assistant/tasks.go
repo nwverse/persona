@@ -25,6 +25,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/duphints"
 	"github.com/nwverse/persona/server/internal/assistant/feed"
 	"github.com/nwverse/persona/server/internal/assistant/feedwindow"
+	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/managedworkspace"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/rolepipeline"
@@ -305,7 +306,7 @@ type PlanTask struct {
 	SkipProjectMemory bool `json:"skip_project_memory,omitempty"`
 	// ProjectMemoryMode optionally selects "index", "full", or "none" for Turn-1 project memory disclosure.
 	// Unset defaults to "index" when prompt_worker_slim is active for workers and "full" otherwise; SkipProjectMemory always wins.
-	ProjectMemoryMode string `json:"project_memory_mode,omitempty"`
+	ProjectMemoryMode knowledge.ProjectMemoryMode `json:"project_memory_mode,omitzero"`
 	// Attachments: pictures and files the user gave the assistant for this task, by their paths on AttachFrom, the
 	// assistant's computer (#2437, attachments.go); Mentioned: those of them the prompt names by path without listing
 	// them. Checked when the plan is made; copied to the task's computer when it starts. AttachFrom and Mentioned are
@@ -445,6 +446,7 @@ func (t *PlanTask) normalizeReadonlyPermission(mode string) {
 
 // TaskPlan is a plan the assistant handed the user.
 type TaskPlan struct {
+	route        *traytell.Route
 	Space        string     `json:"space,omitempty"`
 	ID           string     `json:"id"`
 	Conversation string     `json:"conversation"`
@@ -659,41 +661,24 @@ func (s *Service) loadPlan(ctx context.Context, id string) (*TaskPlan, error) {
 // planReads supplies the existing generation cache with decoded plans.
 // The caller owns the result map, but the plans are shared and read-only.
 type planReads struct {
-	book   *records.Plans
-	store  Store
-	decode func(db.TaskPlanRow) *TaskPlan
+	book        *records.Plans
+	store       Store
+	decode      func(db.TaskPlanRow) *TaskPlan
+	decodeRoute func(db.TaskPlanRow) *traytell.Route
 }
 
 func (s *Service) planReads() planReads {
-	return planReads{&s.tasks.planBook, s.store(), planFromRow}
+	return planReads{&s.tasks.planBook, s.store(), planFromRow, traytell.DecodeRoute}
 }
 
 func (r planReads) byID(ctx context.Context, ids []string) (map[string]*TaskPlan, error) {
-	return traytell.Map(ctx, r.book, ids, func(ctx context.Context, missing []string) (map[string]*TaskPlan, error) {
-		rows, err := r.book.ByID(ctx, r.store, missing)
-		if err != nil {
-			return nil, err
-		}
-		plans := make(map[string]*TaskPlan, len(missing))
-		for _, id := range missing {
-			plans[id] = nil
-		}
-		for _, row := range rows {
-			plans[row.ID] = r.decode(row)
-		}
-		return plans, nil
+	return traytell.MapRows(ctx, r.book, ids, r.decode, func(ctx context.Context, missing []string) ([]db.TaskPlanRow, error) {
+		return r.book.ByID(ctx, r.store, missing)
 	})
 }
 
 func plansFromRows(rows []db.TaskPlanRow, err error) ([]*TaskPlan, error) {
-	if err != nil {
-		return nil, err
-	}
-	var plans []*TaskPlan
-	for _, row := range rows {
-		plans = append(plans, planFromRow(row))
-	}
-	return plans, nil
+	return traytell.DecodeRows(planFromRow, rows, err)
 }
 
 // conversationPlans decodes persisted tasks including their internal admission fields.
@@ -781,7 +766,7 @@ func (s *Service) movePlanWithStandingRevision(ctx context.Context, p *TaskPlan,
 }
 
 func (s *Service) publishTaskPlan(ctx context.Context, p *TaskPlan) {
-	traytell.Invalidate()
+	traytell.InvalidatePlan(p.ID)
 	s.broadcastEvent(ctx, assistantwire.TaskPlanEvent[*TaskPlan]{Type: assistantwire.TaskPlanChanged, Plan: s.planWithSpace(ctx, p)})
 }
 

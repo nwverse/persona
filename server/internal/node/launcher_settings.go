@@ -20,8 +20,10 @@ import (
 
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/lazyre"
+	"github.com/nwverse/persona/server/internal/localpath"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude/claudemodels"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdesktop"
 	"github.com/nwverse/persona/server/internal/node/localext/program"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/osproc"
@@ -517,7 +519,7 @@ func (n *Node) excludePluginWorktreeInstructions(s map[string]any, cwd, configDi
 		if !filepath.IsAbs(configDir) {
 			configDir = cwd + string(filepath.Separator) + configDir
 		}
-		if claudeDirHasParent(configDir) {
+		if localpath.DirHasParent(configDir) {
 			configDir = realPath(configDir)
 		}
 		configs = append(configs, configDir)
@@ -525,7 +527,7 @@ func (n *Node) excludePluginWorktreeInstructions(s map[string]any, cwd, configDi
 	var paths []string
 	for _, config := range configs {
 		resolved := realPath(config)
-		if pathWithin(resolved, worktree) {
+		if codexdesktop.PathWithin(resolved, worktree) {
 			continue
 		}
 		for _, dir := range []string{config, resolved} {
@@ -672,7 +674,7 @@ func (n *Node) mergeManagedSettings(launcher string, l proto.ManagedLauncher, ou
 }
 
 func (n *Node) maskUserGatewayModelSettings(mine, env map[string]any, configDir ...string) {
-	dir := n.defaultClaudeDir()
+	dir := n.claudeDirsOwner().DefaultDir()
 	if len(configDir) > 0 {
 		legacyDir := filepath.Join(n.home, ".claude")
 		selected := n.expandClaudeDir(configDir[0])

@@ -32,6 +32,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/secgate/inboxpolicy"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
 	"github.com/nwverse/persona/server/internal/node/steerrest"
@@ -158,13 +159,13 @@ func (n *Node) assistantSessionRoute(id string, pass *listRound) (assistant bool
 			if ((st.RuntimeAssistant || len(st.Guest) > 0 && pass.guestDirs().ext(n, st.Cwd)) && st.Pane == "") || n.roomFor(st.GuestKind, st.Cwd, pass) {
 				return true, "" // a guest by its directory and the tools its record names: a revoked one has none (assistant_guest.go)
 			}
-			if cwd := n.resolvedCodexAssistantDir(id, st, pass.codexFacts()); cwd != "" {
+			if cwd := n.resolvedCodexAssistantDir(id, st.Cwd, pass.codexFacts()); cwd != "" {
 				if st.Cwd == "" {
 					return true, cwd
 				}
 				return true, ""
 			}
-			if canRestoreCodexAssistant(st) && (st.OriginKnown || identity.IsAssistantDir(st.Cwd)) {
+			if st.canRestoreCodexAssistant() && (st.OriginKnown || identity.IsAssistantDir(st.Cwd)) {
 				if _, known := n.codexSource(id); known || st.Launcher == "codex" || strings.HasPrefix(id, "c0de-") {
 					return true, ""
 				}
@@ -384,8 +385,6 @@ func (n *Node) checkAssistantResumable(ctx context.Context, id, launcher string)
 	return fmt.Errorf("conversation %s is gone", id)
 }
 
-type sendTraceKey struct{}
-
 // assistantInputOrigin resolves an existing conversation's origin for both content checks and sends.
 func assistantInputOrigin(st sessionState, requested modelExecution, resume bool) (origin string, known bool) {
 	return nodeassistant.InputOrigin(requested.Origin, requested.OriginKnown, st.OriginKnown, resume, st.Origin)
@@ -400,7 +399,7 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 	if text != "" || len(images) != 0 {
 		n.inputCacheWarm(id)
 	}
-	clientID, _ := ctx.Value(sendTraceKey{}).(string)
+	clientID := sessionexec.SendTrace(ctx)
 	timing := telemetry.NodeSendIn(ctx, n.logf, proto.SendTraceID(clientID), rpc.CallerTrace(ctx)).Via("assistant")
 	defer func() { timing.End(sendErr) }() // the node's span of the send, unless input_written ended it
 	timing.Mark("assistant_received", true)
@@ -517,7 +516,7 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 	}
 	st, _ := n.state.get(id)
 	if resume && cwd == "" && st.Cwd == "" {
-		cwd = n.resolvedCodexAssistantDir(id, st, nil)
+		cwd = n.resolvedCodexAssistantDir(id, st.Cwd, nil)
 	}
 	if executionOption(options).Strict {
 		if err := n.checkTaskDirectory(id, cwd, launcher); err != nil {
@@ -1161,7 +1160,7 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 			n.stopAssistantProcess(id)
 			n.notifySessionsSoon()
 		} else if preStateWritten && id != "" {
-			n.state.delete(id)
+			n.state.abandonStart(id)
 		}
 		if rewindBackupPath != "" {
 			n.restorePendingRewindReset(id, rewindOrigPath, rewindBackupPath)
@@ -2472,7 +2471,7 @@ func (n *Node) recoverAssistantTaskBatch(ctx context.Context, send func(id, text
 		if ctx.Err() != nil {
 			return
 		}
-		if attempted[id] || n.resolvedCodexAssistantDir(id, st, nil) == "" {
+		if attempted[id] || n.resolvedCodexAssistantDir(id, st.Cwd, nil) == "" {
 			continue
 		}
 		tasks := st.Tasks
@@ -2635,7 +2634,7 @@ func (n *Node) assistantSessionsIn(pass *listRound) []proto.Session {
 			// The persistent Codex queue waits while a turn runs and also while an interrupted
 			// thread is paused, so project it whenever the cache has it (never only while busy).
 			if threadID != "" {
-				texts, revision, _ := n.codexQueues.CachedRevision(threadID, time.Now(), codexQueueCacheTTL)
+				texts, revision, _ := n.codexQueues.CachedRevision(p.ID(), time.Now(), codexQueueCacheTTL)
 				queueRevision = revision
 				s.Queued = codexqueue.DisplayTexts(texts)
 			}

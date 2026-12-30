@@ -111,7 +111,7 @@ func TestAHandoverWaitsForAStopBehindARecoverySend(t *testing.T) {
 		case <-handed:
 			return true
 		default:
-			return goroutineAt("select", "sessionexec.(*Queue).Take(") && goroutineAt("select", "node.(*Node).handOverAssistants(")
+			return goroutineAt("select", "keyqueue.(*Queue).Take(") && goroutineAt("select", "node.(*Node).handOverAssistants(")
 		}
 	})
 	close(sent)

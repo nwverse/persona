@@ -16,9 +16,11 @@ import (
 
 	"github.com/nwverse/persona/server/internal/extension/sandbox"
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
 	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/launchhook"
+	"github.com/nwverse/persona/server/internal/node/secgate"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -346,7 +348,7 @@ func TestCodexStartExec(t *testing.T) {
 	command := func(words []string) []string {
 		if runtime.GOOS != "windows" {
 			if shell, err := exec.LookPath(loginShellProgram()); err == nil {
-				return append([]string{shell, shellFlag(shell), codexNativeStartScript, "persona-codex-start", proj, "--"}, words...)
+				return append([]string{shell, shellFlag(shell), codexstart.NativeStartScript(secgate.OpGuardShellRestorePathSnippet), "persona-codex-start", proj, "--"}, words...)
 			}
 		}
 		return append([]string{"/opt/bin/codex"}, words[1:]...)

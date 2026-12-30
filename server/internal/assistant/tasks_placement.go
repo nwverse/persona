@@ -691,10 +691,7 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 	}
 	t.verifiedReportChannel = entry.VerifiedEntry()
 	entry.Readonly, entry.Language = t.Readonly, language
-	contract, committed := s.tbriefs.CommittedOfTodo(s, t.TodoID)
-	if !committed && t.Brief != nil {
-		contract = *t.Brief
-	}
+	contract := s.tbriefs.EffectiveOfTodo(s, t.TodoID, t.Brief)
 	criteria := t.DoneWhen
 	if t.Role != roleLeader {
 		criteria = workerPromptCriteria(t)
@@ -738,10 +735,9 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 	}
 	// Project, direction and decision context follows the assignment unless skipped.
 	direction := s.taskDirectionOf(ctx, t)
-	memoryMode := knowledge.ResolveProjectMemoryMode(t.ProjectMemoryMode, t.SkipProjectMemory, slim)
-	slimMemory := memoryMode == knowledge.ProjectMemoryModeIndex
+	includeMemory, slimMemory := knowledge.ProjectMemoryDispatchBehavior(knowledge.ResolveProjectMemoryMode(t.ProjectMemoryMode, t.SkipProjectMemory, slim))
 	background := ""
-	if memoryMode != knowledge.ProjectMemoryModeNone {
+	if includeMemory {
 		background = s.projectHandoffContextForTodoMode(ctx, m.ID, t.Cwd, direction, s.todoForPlanContext(t), slimMemory)
 	}
 	var repoPaths []string
@@ -751,7 +747,7 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 				continue
 			}
 			repoPaths = append(repoPaths, repo.AbsolutePath)
-			if memoryMode != knowledge.ProjectMemoryModeNone {
+			if includeMemory {
 				if info := s.projectHandoffContextForTodoMode(ctx, m.ID, repo.AbsolutePath, direction, Todo{}, slimMemory); info != "" {
 					background = strings.TrimSpace(background + "\n\n" + repo.AbsolutePath + "\n" + info)
 				}
