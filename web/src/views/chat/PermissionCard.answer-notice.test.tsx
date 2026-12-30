@@ -64,8 +64,8 @@ it.each([
   "Antigravity 桌面版报告了 2 条不同的命令：",
   "Antigravity デスクトップは 2 件の異なるコマンドを報告しています：",
 ])("asks for care when Desktop reports two commands: %s", (label) => {
-  for (const [first, second] of [["echo safe", "rm -rf /"], ["ls", "pwd"], ["echo '", "rm -rf / '"], ["cat <<'EOF'", "rm -rf /\nEOF"]]) {
-    const command = [label, first, second].join("\n\n");
+  for (const [first, second] of [["echo safe", "rm -rf /"], ["ls", "pwd"], ["echo '", "rm -rf / '"], ["cat <<'EOF'", "rm -rf /\nEOF"], ["echo 'rm -rf /'", "rm -rf /"], ["ls # rm -rf /", "rm -rf /"]]) {
+    const command = `${label}\n${first}\n\n${second}`;
     const ix = { ...card, tool_input: { command }, summary: command };
     show(ix);
     expect(host.querySelector("[data-approval-command-preview]")?.textContent).toBe(label);

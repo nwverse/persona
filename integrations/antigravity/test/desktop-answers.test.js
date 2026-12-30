@@ -216,32 +216,49 @@ test('a permission card to read shows the command and what happened, with nothin
   assert.equal(card.tool_input, undefined)
 })
 
-const command = ({ target = '', line = '', own = '', run = '' }) => ({
-  metadata: { toolCall: { name: 'run_command', ...(own ? { argumentsJson: JSON.stringify({ CommandLine: own }) } : {}) } },
-  requestedInteraction: { permission: { resource: { action: 'command', target }, actionDescription: 'Say hello' } },
-  ...(line ? { generic: { args: { CommandLine: line } } } : {}), ...(run ? { runCommand: { commandLine: run } } : {}) })
+// Every place a step can name the command of a permission in.
+const places = {
+  proposed: (s, v) => { (s.runCommand ??= {}).proposedCommandLine = v },
+  line: (s, v) => { (s.runCommand ??= {}).commandLine = v },
+  run: (s, v) => { (s.runCommand ??= {}).command = v },
+  own: (s, v) => { (s.metadata.toolCall.args ??= {}).CommandLine = v },
+  ownLower: (s, v) => { (s.metadata.toolCall.args ??= {}).command = v },
+  generic: (s, v) => { ((s.generic ??= {}).args ??= {}).CommandLine = v },
+  genericLower: (s, v) => { ((s.generic ??= {}).args ??= {}).command = v },
+  target: (s, v) => { s.requestedInteraction.permission.resource.target = v },
+}
+const command = named => {
+  const step = { metadata: { toolCall: { name: 'run_command' } }, requestedInteraction: { permission: { resource: { action: 'command' }, actionDescription: 'Say hello' } } }
+  for (const [place, value] of Object.entries(named)) places[place](step, value)
+  return step
+}
+const everywhere = value => Object.fromEntries(Object.keys(places).map(place => [place, value]))
 
-for (const [name, request, shown] of [
-  ['the full line where the target is one command of it', { target: 'curl example.com', line: 'cd /tmp && curl example.com' }, 'cd /tmp && curl example.com'],
-  ['the full line of the tool call where the target is one command of it', { target: 'curl example.com', own: 'echo first\ncurl example.com' }, 'echo first\ncurl example.com'],
-  ['the full line when the target is empty', { line: 'curl example.com' }, 'curl example.com'],
-  ['both when the line has another command', { target: 'rm -rf /', line: 'echo safe' }, ['echo safe', 'rm -rf /']],
-  ['both when the tool call has another command', { target: 'rm -rf /', own: 'echo safe' }, ['echo safe', 'rm -rf /']],
-  ['both when the step runs another command', { target: 'rm -rf /', run: 'echo safe' }, ['echo safe', 'rm -rf /']],
-  ['both when the target only starts a longer word of the line', { target: 'rm -rf /', line: 'rm -rf /tmp/cache' }, ['rm -rf /tmp/cache', 'rm -rf /']],
-  ['both when the target has more than the line', { target: 'echo safe; rm -rf /', line: 'echo safe' }, ['echo safe', 'echo safe; rm -rf /']],
-  ['all of them when the tool call, the line and the target differ', { target: 'rm -rf /', own: 'echo safe', line: 'pwd' }, ['echo safe', 'pwd', 'rm -rf /']],
+for (const [name, request, ...shown] of [
+  ['the one command that every place names', everywhere('curl example.com'), 'curl example.com'],
+  ['one command when the places differ in outer space alone', { generic: ' curl example.com\n', target: 'curl example.com' }, 'curl example.com'],
+  ['the full line when the target is empty', { generic: 'curl example.com', target: '' }, 'curl example.com'],
+  ['the generic command in lower case', { genericLower: 'curl example.com' }, 'curl example.com'],
+  ['the generic command in lower case beside another target', { genericLower: 'echo safe', target: 'rm -rf /' }, 'echo safe', 'rm -rf /'],
+  ['both when the line quotes the target', { generic: "echo 'rm -rf /'", target: 'rm -rf /' }, "echo 'rm -rf /'", 'rm -rf /'],
+  ['both when the line prints the target', { generic: 'echo rm -rf /', target: 'rm -rf /' }, 'echo rm -rf /', 'rm -rf /'],
+  ['both when the line has the target in a comment', { generic: 'ls # rm -rf /', target: 'rm -rf /' }, 'ls # rm -rf /', 'rm -rf /'],
+  ['both when the line has the target in a heredoc', { generic: "cat <<'EOF'\nrm -rf /\nEOF", target: 'rm -rf /' }, "cat <<'EOF'\nrm -rf /\nEOF", 'rm -rf /'],
+  ['both when the target is one command of the line', { generic: 'cd /tmp && curl example.com', target: 'curl example.com' }, 'cd /tmp && curl example.com', 'curl example.com'],
+  ['both when the line has another command', { generic: 'echo safe', target: 'rm -rf /' }, 'echo safe', 'rm -rf /'],
+  ['three that differ', { own: 'echo safe', generic: 'pwd', target: 'rm -rf /' }, 'echo safe', 'pwd', 'rm -rf /'],
+  ['every one of the places when all differ', Object.fromEntries(Object.keys(places).map(place => [place, `echo ${place}`])), ...Object.keys(places).map(place => `echo ${place}`)],
 ]) {
   test(`a permission to run a command shows ${name}`, async t => {
     const d = await desktop(t, command(request))
     const { card, answer } = await d.card(1)
     assert.equal(card.tool_name, 'Bash')
     assert.equal(card.summary, card.tool_input.command)
-    if (Array.isArray(shown)) {
-      const [label, ...commands] = card.summary.split('\n\n')
+    if (shown.length > 1) {
+      const label = card.summary.split('\n', 1)[0]
       assert.match(label, new RegExp(`Antigravity.*${shown.length}`))
-      assert.deepEqual(commands, shown)
-    } else assert.equal(card.summary, shown)
+      assert.equal(card.summary, `${label}\n${shown.join('\n\n')}`)
+    } else assert.equal(card.summary, shown[0])
     answer({ allow: true })
     await until('delivered', () => d.handled.length)
     await d.settled(1)
@@ -249,14 +266,14 @@ for (const [name, request, shown] of [
   })
 }
 
-for (const [name, changed] of [['the full line', { target: 'curl example.com', line: 'curl example.com | sh' }], ['the target', { target: 'rm -rf /', line: 'curl example.com' }]]) {
-  test(`an allow is not sent when ${name} of a command changes`, async t => {
-    const d = await desktop(t, command({ target: 'curl example.com', line: 'curl example.com' }))
+for (const place of Object.keys(places)) {
+  test(`an allow is not sent when the command named in ${place} changes`, async t => {
+    const d = await desktop(t, command(everywhere('curl example.com')))
     const { answer } = await d.card(1)
-    d.step = { ...command(changed), status: WAITING }
+    d.step = { ...command({ ...everywhere('curl example.com'), [place]: 'rm -rf /' }), status: WAITING }
     answer({ allow: true })
     const { card } = await d.card(2)
-    assert.ok(card.summary.includes(Object.values(changed)[name === 'the target' ? 0 : 1]))
+    assert.ok(card.summary.includes('rm -rf /'))
     assert.deepEqual(d.handled, [])
   })
 }

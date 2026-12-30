@@ -43,10 +43,11 @@ function desktopCard(step){const spec=step.requestedInteraction??step.requested_
     permissionFields.find(field => field.toLowerCase() === type || step[field]) ?? (step.mcpTool && "mcp")))
   if (!field) return
   const request = spec?.[field] ?? step[field]
-  // Desktop asks to run a command as a permission on it, and mostly leaves the tool call without arguments.
-  const onCommand = field === "permission" && request?.resource?.action === "command"
-  const target = onCommand ? trim(request.resource.target) : "", line = onCommand ? trim(step.generic?.args?.CommandLine) : ""
-  const asked = onCommand ? commandAsked([trim(command), line], target) : "", subject = asked || command
+  // Desktop asks to run a command as a permission on it, and may name the command in any of these places.
+  const generic = step.generic?.args
+  const reported = field === "permission" && request?.resource?.action === "command" && [run?.proposedCommandLine, run?.commandLine, run?.command,
+    args.CommandLine, args.command, generic?.CommandLine, generic?.command, request.resource.target].map(v => v ?? "")
+  const asked = reported ? commandAsked(reported) : "", subject = asked || command
   const own = asked ? mapPermissionToolCall({ name: "run_command", rawInput: { ...rawInput, CommandLine: asked } }) : { toolName, toolInput }
   if (asked && request.actionDescription) own.toolInput.description = request.actionDescription
   const path = request?.absolutePathUri, input = path ? { file_path: path } : { ...request?.resource, ...own.toolInput }
@@ -55,7 +56,7 @@ function desktopCard(step){const spec=step.requestedInteraction??step.requested_
     : { kind: "permission", tool_name: own.toolName, tool_input: input, summary: subject || request?.actionDescription || summaryOf(toolName, input),
       ...(field === "runCommand" && (run?.cwd || step.cwd) ? { cwd: run?.cwd || step.cwd } : {}) }
   const fpPayload = { key: field, isReview, toolNameHint, command: command ?? "", cwd: run?.cwd ?? args.Cwd ?? step.cwd ?? "", path: path ?? "", resource: request?.resource ?? null, actionDescription: request?.actionDescription ?? "", args, plan: isReview ? (trim(args.Plan ?? args.plan ?? args.Content ?? step.plan ?? step.content) || step.notifyUser?.notificationContent || "") : "",
-    ...(line && line !== target ? { line } : {}) }
+    ...(reported ? { reported } : {}) }
   return { card, fpPayload, key: field, answer(reply) {
     const allow = isReview ? reply.approve ?? reply.allow : reply.allow
     if (typeof allow !== "boolean") return

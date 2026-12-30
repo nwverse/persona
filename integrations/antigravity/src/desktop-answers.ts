@@ -55,23 +55,16 @@ const differing: Record<string, (n: number) => string> = {
   ja: (n) => `Antigravity デスクトップは ${n} 件の異なるコマンドを報告しています：`,
 };
 
-/** Whether `line` has `part` in it as it stands, not as the start or end of longer words: `rm -rf /tmp` has no `rm -rf /`. */
-function holds(line: string, part: string): boolean {
-  const edge = (c: string | undefined) => c === undefined || /[\s;&|()<>{}`'"]/.test(c);
-  for (let i = line.indexOf(part); i >= 0; i = line.indexOf(part, i + 1)) if (edge(line[i - 1]) && edge(line[i + part.length])) return true;
-  return false;
-}
-
 /**
- * The command a permission is about, given the full `lines` Desktop reports for its step and the `target` it asks for.
- * The target may be a part of the line. When they do not fit together, all of them are shown under a sentence that says
- * so. That sentence is a line of its own and no shell comment: read as a shell command it is an unknown one, so no check
- * takes the whole for harmless, however the commands are quoted.
+ * The command a permission is about, given everything Desktop `reported` as one. Reports that differ are all shown, under
+ * a sentence that says so: which of them runs, and whether one is harmless inside another, is not for Persona to guess.
+ * The sentence is a line of its own and no shell comment: read as a shell command it is an unknown one, so no check takes
+ * the whole for harmless, however the commands are quoted. A single newline after it leaves room for two on a phone.
  */
-export function commandAsked(lines: string[], target: string, locale?: string): string {
-  const all = [...new Set(lines.filter(Boolean))];
-  if (target && !all.some((line) => holds(line, target))) all.push(target);
-  return all.length > 1 ? [inLocale(differing, locale)(all.length), ...all].join("\n\n") : (all[0] ?? "");
+export function commandAsked(reported: unknown[], locale?: string): string {
+  const texts = reported.map((v) => (typeof v === "string" ? v : v == null ? "" : JSON.stringify(v)).trim());
+  const all = [...new Set(texts.filter(Boolean))];
+  return all.length > 1 ? `${inLocale(differing, locale)(all.length)}\n${all.join("\n\n")}` : (all[0] ?? "");
 }
 
 /** What one more answer that never left makes of a request. */
