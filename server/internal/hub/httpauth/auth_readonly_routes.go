@@ -383,6 +383,8 @@ func (r *readOnlySessionHandlers) revokeAll(w http.ResponseWriter, req *http.Req
 	if !r.callerAllowed(w, req) {
 		return
 	}
+	// End the in-memory session and its sockets even if the device store fails.
+	probeRevoked := r.d.Probes != nil && r.d.Probes.Revoke()
 	store := r.d.Store()
 	if store == nil {
 		writeErr(w, http.StatusServiceUnavailable, errors.New("no database"))
@@ -420,7 +422,7 @@ func (r *readOnlySessionHandlers) revokeAll(w http.ResponseWriter, req *http.Req
 	if revoked > 0 {
 		r.d.SendRevocations()
 	}
-	if r.d.Probes != nil && r.d.Probes.Revoke() {
+	if probeRevoked {
 		revoked++
 	}
 	r.d.Logf("revoked %d read-only sessions", revoked)

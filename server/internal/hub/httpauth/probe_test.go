@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -19,6 +21,7 @@ import (
 
 	"github.com/coder/websocket"
 	"github.com/coder/websocket/wsjson"
+	"pgregory.net/rapid"
 
 	"github.com/nwverse/persona/server/internal/db"
 )
@@ -32,14 +35,15 @@ type probeFixture struct {
 	management *http.ServeMux
 	ingress    http.Handler
 	sessions   ProbeSessions
-	store      readOnlyStubStore
+	store      func() TokenStore
 	enabled    atomic.Bool
 	dispatches atomic.Int32
 }
 
 func newProbeFixture(t *testing.T) *probeFixture {
 	t.Helper()
-	f := &probeFixture{management: http.NewServeMux()}
+	store := &readOnlyStubStore{}
+	f := &probeFixture{management: http.NewServeMux(), store: func() TokenStore { return store }}
 	f.enabled.Store(true)
 	t.Cleanup(f.sessions.Stop)
 	var nonce atomic.Uint64
@@ -48,7 +52,7 @@ func newProbeFixture(t *testing.T) *probeFixture {
 		MasterLoopback: func(r *http.Request) bool {
 			return r.Header.Get("Authorization") == "Bearer synthetic-master" && r.RemoteAddr == "127.0.0.1:1234"
 		},
-		Store: func() TokenStore { return &f.store }, Mu: &sync.Mutex{},
+		Store: func() TokenStore { return f.store() }, Mu: &sync.Mutex{},
 		RandomHex: func(n int) string { return fmt.Sprintf("%0*x", 2*n, nonce.Add(1)) },
 		HashToken: SHA256Hex, Logf: func(string, ...any) {},
 		Revoked:           func(string) { t.Error("probe revoked a device") },
@@ -326,8 +330,23 @@ func TestProbeExpires(t *testing.T) {
 	})
 }
 
+func TestProbeMissingSessionsRejectsCredential(t *testing.T) {
+	var p *ProbeSessions
+	if p.authenticate(probeTokenPrefix+"missing") != nil {
+		t.Fatal("missing sessions accepted a credential")
+	}
+	h := ReadOnlyDeps{}.ProbeHandler(nil)
+	checkProbeRequest(t, h, probeRequest("GET", probeSelf, probeTokenPrefix+"missing", ""), 401)
+}
+
+type probeListFailure struct{ readOnlyStubStore }
+
+func (*probeListFailure) DeviceTokens(context.Context) ([]db.DeviceToken, error) {
+	return nil, errors.New("synthetic list failure")
+}
+
 func TestProbeSocketOnlyHello(t *testing.T) {
-	for _, end := range []string{"revoke", "rotate", "stop"} {
+	for _, end := range []string{"revoke", "rotate", "stop", "missing store", "list failure", "revoke failure"} {
 		t.Run(end, func(t *testing.T) {
 			f := newProbeFixture(t)
 			c := f.mint(t, probeBody)
@@ -368,6 +387,31 @@ func TestProbeSocketOnlyHello(t *testing.T) {
 				f.mint(t, probeBody)
 			case "stop":
 				f.sessions.Stop()
+			default:
+				var store TokenStore
+				want := http.StatusInternalServerError
+				switch end {
+				case "missing store":
+					want = http.StatusServiceUnavailable
+				case "list failure":
+					store = &probeListFailure{}
+				case "revoke failure":
+					store = &readOnlyStubStore{
+						tokens: []db.DeviceToken{{ID: "sample", Role: readOnlyCredentialRole}},
+						failID: "sample", failErr: errors.New("synthetic revocation failure"),
+					}
+				}
+				s := f.sessions.authenticate(c.Token)
+				f.store = func() TokenStore {
+					if s == nil || s.lifetime.Err() == nil || f.sessions.authenticate(c.Token) != nil {
+						t.Fatal("probe still active at first store access")
+					}
+					return store
+				}
+				checkProbeRequest(t, f.management, probeRequest("DELETE", managementPath, "synthetic-reader", ""), 403)
+				checkProbeRequest(t, f.ingress, probeRequest("GET", probeSelf, c.Token, ""), 200)
+				checkProbeRequest(t, f.management, probeRequest("DELETE", managementPath, "synthetic-master", ""), want)
+				checkProbeRequest(t, f.ingress, probeRequest("GET", probeSelf, c.Token, ""), 401)
 			}
 			if err := <-next; websocket.CloseStatus(err) != 4001 {
 				t.Fatalf("expected only close after hello, got %v", err)
@@ -377,4 +421,173 @@ func TestProbeSocketOnlyHello(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestProbeIngressDefaultDenyRapid(t *testing.T) {
+	f := newProbeFixture(t)
+	c := f.mint(t, probeBody)
+	rapid.Check(t, func(rt *rapid.T) {
+		stem := rapid.StringMatching(`[a-zA-Z0-9_-]{1,24}`).Draw(rt, "stem")
+		escape := rapid.SampledFrom([]string{"/", ".", "%2f", "%5C", "%2e%2e/", "%252f", "%00", "%61"}).Draw(rt, "prefix")
+		ext := rapid.SampledFrom([]string{".js", ".css", ".json", "", ".JS"}).Draw(rt, "extension")
+		target := rapid.SampledFrom([]string{
+			"/assets/" + escape + stem + ext, "/api/v1/" + escape + stem, "/" + stem + escape,
+			probeSelf + escape + stem, "/api/v1/%77s", "/%61ssets/" + stem + ".js",
+		}).Draw(rt, "path")
+		method := rapid.SampledFrom([]string{"GET", "HEAD", "POST", "DELETE", "OPTIONS", "PATCH", "X-" + stem}).Draw(rt, "method")
+		r := probeRequest(method, target+"?isolated=true&scopes=health", "", "")
+		switch rapid.IntRange(0, 2).Draw(rt, "transport") {
+		case 0:
+			r.Header.Set("Authorization", "Bearer "+c.Token)
+		case 1:
+			r.URL.RawQuery += "&token=" + c.Token
+		case 2:
+			r.Header.Set("Upgrade", "websocket")
+			r.Header.Set("Sec-WebSocket-Protocol", WSAuthSubprotocol+", "+WSAuthTokenPrefix+base64.RawURLEncoding.EncodeToString([]byte(c.Token)))
+		}
+		for _, key := range []string{"X-Persona-Admin", "X-Persona-Isolated", "X-Original-URL", "X-HTTP-Method-Override"} {
+			if rapid.Bool().Draw(rt, key) {
+				r.Header.Set(key, rapid.SampledFrom([]string{"true", "GET", probeSelf, stem}).Draw(rt, "value"))
+			}
+		}
+		w := httptest.NewRecorder()
+		f.ingress.ServeHTTP(w, r)
+		if probeAsset(r.URL.EscapedPath()) || w.Code != http.StatusForbidden || f.dispatches.Load() != 0 {
+			rt.Fatalf("unexpected access to %s %s (status %d)", method, target, w.Code)
+		}
+	})
+}
+
+func TestProbeRequestBoundariesRapid(t *testing.T) {
+	f := newProbeFixture(t)
+	rapid.Check(t, func(rt *rapid.T) {
+		seconds := rapid.OneOf(rapid.Int(), rapid.IntRange(-1, 14401),
+			rapid.SampledFrom([]int{-1, 0, 1, 14399, 14400, 14401, math.MinInt, math.MaxInt})).Draw(rt, "seconds")
+		ttl, err := ParseReadOnlyTTL("", &seconds)
+		valid := seconds >= 1 && seconds <= 14400
+		if (err == nil) != valid || valid && ttl != time.Duration(seconds)*time.Second {
+			rt.Fatalf("unexpected TTL for %d seconds", seconds)
+		}
+		if _, err := ParseReadOnlyTTL("1m", &seconds); err == nil {
+			rt.Fatal("accepted conflicting TTLs")
+		}
+		fields := []string{`"profile":"probe"`, `"scopes":[]`, fmt.Sprintf(`"ttl_seconds":%d`, seconds)}
+		body := func() string {
+			return "{" + strings.Join(rapid.Permutation(fields).Draw(rt, "order"), ",") + "}"
+		}
+		check := func(raw string, ambiguous bool, want int) {
+			if ambiguousReadOnlyRequest([]byte(raw), "probe") != ambiguous {
+				rt.Fatal("incorrect duplicate field detection")
+			}
+			w := httptest.NewRecorder()
+			f.management.ServeHTTP(w, probeRequest("POST", managementPath, "synthetic-master", raw))
+			if w.Code != want {
+				rt.Fatalf("status %d, want %d for %s", w.Code, want, raw)
+			}
+		}
+		want := http.StatusBadRequest
+		if valid {
+			want = http.StatusOK
+		}
+		check(body(), false, want)
+		duplicate := rapid.SampledFrom([]string{
+			`"PROFILE":""`, `"pRoFiLe":"probe"`, `"Scopes":["usage"]`, `"\u017fCoPeS":[]`,
+			`"ttl_seconds":1`, `"TtL_SeCoNdS":14400`,
+		}).Draw(rt, "duplicate")
+		fields = append(fields, duplicate)
+		check(body(), true, http.StatusBadRequest)
+	})
+}
+
+func TestProbeSessionTransitionsRapid(t *testing.T) {
+	rapid.Check(t, func(rt *rapid.T) {
+		f := newProbeFixture(t)
+		defer f.sessions.Stop()
+		var issued []readOnlySessionCreated
+		var current string
+		stopped := false
+		issue := func() *httptest.ResponseRecorder {
+			w := httptest.NewRecorder()
+			f.management.ServeHTTP(w, probeRequest("POST", managementPath, "synthetic-master", probeBody))
+			return w
+		}
+		checkIssue := func(w *httptest.ResponseRecorder) {
+			if stopped || !f.enabled.Load() {
+				if w.Code != http.StatusForbidden {
+					rt.Fatal("issuance allowed while stopped or disabled")
+				}
+				return
+			}
+			var c readOnlySessionCreated
+			if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &c) != nil || c.ID == "" || c.Token == "" {
+				rt.Fatal("missing issued probe")
+			}
+			issued = append(issued, c)
+			current = c.ID
+		}
+		checkIssue(issue())
+		checkIssue(issue())
+		actions := rapid.SliceOfN(rapid.SampledFrom([]string{"rotate", "authenticate", "revokeID", "revoke", "toggle"}), 1, 24).Draw(rt, "actions")
+		stopAt := rapid.IntRange(0, len(actions)).Draw(rt, "stopAt")
+		actions = slices.Insert(actions, stopAt, "stop")
+		for _, action := range actions {
+			c := issued[rapid.IntRange(0, len(issued)-1).Draw(rt, "credential")]
+			switch action {
+			case "rotate":
+				// A stale deletion racing a rotation must never kill the new slot.
+				stale := issued[0]
+				var deleted bool
+				var wg sync.WaitGroup
+				wg.Go(func() { deleted = f.sessions.revokeID(stale.ID) })
+				checkIssue(issue())
+				wg.Wait()
+				if deleted {
+					rt.Fatal("stale ID revoked a replacement")
+				}
+			case "authenticate":
+				w := httptest.NewRecorder()
+				f.ingress.ServeHTTP(w, probeRequest("GET", probeSelf, c.Token, ""))
+				if (w.Code == http.StatusOK) != (c.ID == current) {
+					rt.Fatal("unexpected identity response")
+				}
+			case "revokeID":
+				if f.sessions.revokeID(c.ID) != (c.ID == current) {
+					rt.Fatal("incorrect targeted revocation")
+				}
+				if c.ID == current {
+					current = ""
+				}
+			case "revoke":
+				if f.sessions.Revoke() != (current != "") {
+					rt.Fatal("incorrect slot revocation")
+				}
+				current = ""
+			case "toggle":
+				f.enabled.Store(!f.enabled.Load())
+				if !f.enabled.Load() {
+					f.sessions.Revoke()
+					current = ""
+				}
+			case "stop":
+				// A concurrent issuance can win the lock, but cannot survive Stop.
+				var wg sync.WaitGroup
+				wg.Go(f.sessions.Stop)
+				w := issue()
+				wg.Wait()
+				if w.Code != http.StatusForbidden {
+					checkIssue(w)
+				}
+				current = ""
+				stopped = true
+				f.enabled.Store(true)
+				checkIssue(issue())
+			}
+			for _, old := range issued {
+				s := f.sessions.authenticate(old.Token)
+				if (s != nil) != (old.ID == current) || s != nil && s.id != old.ID {
+					rt.Fatalf("incorrect live slot after %s", action)
+				}
+			}
+		}
+	})
 }

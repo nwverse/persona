@@ -104,6 +104,9 @@ func (p *ProbeSessions) Stop() {
 }
 
 func (p *ProbeSessions) authenticate(token string) *probeSession {
+	if p == nil {
+		return nil
+	}
 	digest := sha256.Sum256([]byte(token))
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -190,20 +193,25 @@ func probeAsset(name string) bool {
 // including subscriptions and resume requests. Only transport control frames
 // can follow the single hello.
 func (s *probeSession) socket(w http.ResponseWriter, r *http.Request, status probeStatus) {
+	// Reverse proxies must preserve the original Host for Accept's same-origin check.
 	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{Subprotocols: []string{WSAuthSubprotocol}})
 	if err != nil {
 		return
 	}
 	defer conn.CloseNow()
 	conn.SetReadLimit(16 << 10)
+	helloCtx, cancelHello := context.WithTimeout(r.Context(), 10*time.Second)
 	stop := context.AfterFunc(s.lifetime, func() {
+		cancelHello()
 		_ = conn.Close(websocket.StatusCode(4001), "read-only session ended")
 	})
 	defer stop()
 	status.Type = "hello"
-	if s.lifetime.Err() != nil || wsjson.Write(s.lifetime, conn, status) != nil {
+	if s.lifetime.Err() != nil || wsjson.Write(helloCtx, conn, status) != nil {
+		cancelHello()
 		return
 	}
+	cancelHello()
 	for {
 		if _, _, err := conn.Read(r.Context()); err != nil {
 			return
