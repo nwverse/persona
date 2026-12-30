@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"slices"
 	"strings"
@@ -54,8 +55,11 @@ type codexPlanDecision struct {
 
 type remoteThread struct {
 	id, publicID, title, cwd, path, status, turn, parent, partial string
-	liveItemID, liveTurnID                                        string
+	liveItemID, liveTurnID, liveKind, livePhase                   string
 	liveStreaming                                                 bool
+	startedTools                                                  map[string]bool
+	priorTools                                                    map[string]bool
+	completedLiveItems                                            map[string]bool
 	// ended is the last turn turn/completed ended: a snapshot read before it (join, activeTurn, the metadata read)
 	// does not bring it back, and its completion arriving again is not another end (#5598).
 	ended string
@@ -703,8 +707,7 @@ dispatch:
 			t.interrupted = false
 		} else {
 			t.turn = ""
-			t.partial, t.liveItemID, t.liveTurnID, t.liveStreaming = "", "", "", false
-			t.buffer = nil
+			t.resetLiveTurn()
 			if t.archived && t.status == proto.StatusDone {
 				t.status = proto.StatusIdle
 			}
@@ -764,7 +767,7 @@ dispatch:
 			t.plan = old.plan
 			t.checklist = old.checklist
 			if old.revision != seenRevision[raw] || old.provisional {
-				t.joined, t.archived, t.turn, t.partial, t.liveItemID, t.liveTurnID, t.liveStreaming, t.files, t.status, t.revision, t.buffer, t.lastDelta = old.joined, old.archived, old.turn, old.partial, old.liveItemID, old.liveTurnID, old.liveStreaming, old.files, old.status, old.revision, old.buffer, old.lastDelta
+				t.joined, t.archived, t.turn, t.partial, t.liveItemID, t.liveTurnID, t.liveKind, t.livePhase, t.liveStreaming, t.startedTools, t.priorTools, t.completedLiveItems, t.files, t.status, t.revision, t.buffer, t.lastDelta = old.joined, old.archived, old.turn, old.partial, old.liveItemID, old.liveTurnID, old.liveKind, old.livePhase, old.liveStreaming, old.startedTools, old.priorTools, old.completedLiveItems, old.files, old.status, old.revision, old.buffer, old.lastDelta
 				t.failure, t.failureKind, t.ended, t.interrupted = old.failure, old.failureKind, old.ended, old.interrupted
 				t.serviceTier, t.serviceTierRevision = old.serviceTier, old.serviceTierRevision
 				t.model, t.effort = old.model, old.effort // an effort just set (codex_effort.go) over a read from before it
@@ -1603,7 +1606,8 @@ func (c *codexRemote) message(m agentexec.CodexMessage) {
 	case "thread/archived":
 		t.permissions.Invalidate()
 		t.ended = firstNonEmpty(t.turn, t.ended)
-		t.status, t.turn, t.partial, t.liveItemID, t.liveTurnID, t.liveStreaming, t.buffer = proto.StatusIdle, "", "", "", "", false, nil
+		t.status, t.turn = proto.StatusIdle, ""
+		t.resetLiveTurn()
 		t.externalTurn, t.personaTurn, t.startingPersonaTurn, t.interrupted = false, "", false, false
 		t.archived, t.archivedAt = true, time.Now()
 		emit, refresh = true, true
@@ -1613,7 +1617,8 @@ func (c *codexRemote) message(m agentexec.CodexMessage) {
 	case "thread/closed":
 		t.permissions.Invalidate()
 		t.ended = firstNonEmpty(t.turn, t.ended)
-		t.status, t.turn, t.partial, t.liveItemID, t.liveTurnID, t.liveStreaming, t.buffer = proto.StatusDone, "", "", "", "", false, nil
+		t.status, t.turn = proto.StatusDone, ""
+		t.resetLiveTurn()
 		if t.archived {
 			t.status = proto.StatusIdle
 		}
@@ -1636,8 +1641,8 @@ func (c *codexRemote) message(m agentexec.CodexMessage) {
 	case "thread/reverted":
 		invalidateCodexPaginated(c.spec.Home)
 		t.checklist = codexdaemon.Checklist{}
-		t.partial, t.liveItemID, t.liveTurnID, t.liveStreaming, t.failure, t.failureKind, t.interrupted = "", "", "", false, "", "", false
-		t.buffer = nil
+		t.failure, t.failureKind, t.interrupted = "", "", false
+		t.resetLiveTurn()
 		emit, refresh = true, true
 	case "turn/started":
 		t.archived = false
@@ -1653,8 +1658,7 @@ func (c *codexRemote) message(m agentexec.CodexMessage) {
 			t.externalTurn = true
 		}
 		t.failure, t.failureKind = "", ""
-		t.partial, t.liveItemID, t.liveTurnID, t.liveStreaming = "", "", "", false
-		t.buffer = nil
+		t.resetLiveTurn()
 		emit = true
 	case "turn/completed":
 		// A turn that began before Persona joined (a resume started with its message, #5598) never had its
@@ -1677,8 +1681,7 @@ func (c *codexRemote) message(m agentexec.CodexMessage) {
 			t.startingPersonaTurn = false
 			outcome := codexdaemon.ResolveTurnCompletion(ev.Turn.Status, ev.Turn.Error)
 			t.failure, t.failureKind, t.interrupted = outcome.Failure(), outcome.FailureKind(), outcome.Interrupted()
-			t.partial, t.liveItemID, t.liveTurnID, t.liveStreaming = "", "", "", false
-			t.buffer = nil
+			t.resetLiveTurn()
 			emit = true
 			refresh = true
 			if ev.Turn.Status == "completed" && t.failure == "" && !t.interrupted {
@@ -1696,10 +1699,20 @@ func (c *codexRemote) message(m agentexec.CodexMessage) {
 		}
 		if codexEventTurnMatches(ev.TurnID, t.turn, t.ended) {
 			if ev.Item.Type == "agentMessage" || ev.Item.Type == "plan" {
+				if ev.Item.Type == "agentMessage" && ev.Item.ID != "" && t.completedLiveItems[ev.Item.ID] {
+					break
+				}
+				if t.liveItemID != "" && t.liveItemID != ev.Item.ID {
+					t.markLiveItemCompleted(t.liveItemID)
+				}
 				t.partial = ""
 				t.buffer = nil
 				t.liveStreaming = true
+				t.liveKind = ev.Item.Type
+				t.livePhase = ev.Item.Phase
 				t.liveTurnID = firstNonEmpty(ev.TurnID, t.turn)
+				t.priorTools = nil
+				t.lastDelta = time.Time{}
 				if ev.Item.Type == "agentMessage" {
 					t.liveItemID = ev.Item.ID
 				} else {
@@ -1707,38 +1720,58 @@ func (c *codexRemote) message(m agentexec.CodexMessage) {
 				}
 				emit = true
 				refresh = true
-			} else if codexItemClearsLiveText(ev.Item.Type) && !t.liveStreaming && t.partial != "" &&
-				(t.liveTurnID == "" || ev.TurnID == "" || ev.TurnID == t.liveTurnID) {
-				// A subsequent turn item after a completed message means that message is no longer live;
-				// clear the remembered delta without disturbing an actively streaming message.
-				t.partial, t.liveItemID, t.liveTurnID = "", "", ""
-				t.buffer = nil
-				emit = true
+			} else if codexItemClearsLiveText(ev.Item.Type) {
+				if ev.Item.ID != "" {
+					if t.startedTools == nil {
+						t.startedTools = map[string]bool{}
+					}
+					t.startedTools[ev.Item.ID] = true
+				}
+				if !t.liveStreaming && t.partial != "" && t.livePhase != "final_answer" &&
+					(t.liveTurnID == "" || ev.TurnID == "" || ev.TurnID == t.liveTurnID) {
+					// A subsequent turn item after a completed commentary means that message is no longer live;
+					// clear the remembered delta without disturbing actively streaming or final_answer messages.
+					t.clearLivePreview()
+					emit = true
+				}
 			}
 		}
 	case "item/agentMessage/delta", "item/plan/delta":
 		if !codexEventTurnMatches(ev.TurnID, t.turn, t.ended) {
 			break
 		}
+		kind := "agentMessage"
 		itemID := ev.ItemID
 		if m.Method == "item/plan/delta" {
+			kind = "plan"
 			itemID = ""
 		}
+		if kind == "agentMessage" && itemID != "" && t.completedLiveItems[itemID] {
+			break
+		}
+		startedFresh := false
 		if t.liveStreaming {
-			if t.liveItemID != "" && itemID != "" && itemID != t.liveItemID {
+			if t.liveKind != "" && t.liveKind != kind {
 				break
 			}
-			if t.liveItemID == "" && itemID != "" {
+			if kind == "agentMessage" && t.liveItemID != "" && itemID != "" && itemID != t.liveItemID {
+				break
+			}
+			if kind == "agentMessage" && t.liveItemID == "" && itemID != "" {
 				t.liveItemID = itemID
 			}
 		} else {
-			if t.partial != "" && t.liveItemID != "" && itemID != "" && itemID == t.liveItemID {
+			if kind == "agentMessage" && t.partial != "" && t.liveItemID != "" && itemID != "" && itemID == t.liveItemID {
 				break
 			}
+			startedFresh = t.partial != ""
 			t.buffer = nil
 			t.liveStreaming = true
+			t.liveKind = kind
+			t.livePhase = ""
 			t.liveTurnID = firstNonEmpty(ev.TurnID, t.turn)
 			t.liveItemID = itemID
+			t.priorTools = nil
 		}
 		if t.buffer == nil {
 			t.buffer = &strings.Builder{}
@@ -1746,10 +1779,10 @@ func (c *codexRemote) message(m agentexec.CodexMessage) {
 		t.buffer.WriteString(ev.Delta)
 		t.partial = t.buffer.String()
 		delta = t.partial
-		if m.Method == "item/agentMessage/delta" {
+		if kind == "agentMessage" {
 			deltaItemID = t.liveItemID
 		}
-		emit = time.Since(t.lastDelta) >= 80*time.Millisecond
+		emit = startedFresh || time.Since(t.lastDelta) >= 80*time.Millisecond
 		if emit {
 			t.lastDelta = time.Now()
 		}
@@ -1772,25 +1805,50 @@ func (c *codexRemote) message(m agentexec.CodexMessage) {
 		refresh = true
 		if codexEventTurnMatches(ev.TurnID, t.turn, t.ended) {
 			if ev.Item.Type == "agentMessage" || ev.Item.Type == "plan" {
-				if t.liveStreaming && t.liveItemID != "" && ev.Item.ID != "" && ev.Item.ID != t.liveItemID {
+				if ev.Item.Type == "agentMessage" && ev.Item.ID != "" && t.completedLiveItems[ev.Item.ID] {
 					break
+				}
+				if t.liveStreaming {
+					if t.liveKind != "" && t.liveKind != ev.Item.Type {
+						break
+					}
+					if ev.Item.Type == "agentMessage" && t.liveItemID != "" && ev.Item.ID != "" && ev.Item.ID != t.liveItemID {
+						break
+					}
+				}
+				resolvedID := ""
+				if ev.Item.Type == "agentMessage" {
+					resolvedID = firstNonEmpty(ev.Item.ID, t.liveItemID)
+					t.markLiveItemCompleted(resolvedID)
 				}
 				t.partial = ev.Item.Text
 				t.buffer = nil
 				t.liveStreaming = false
+				t.liveKind = ev.Item.Type
+				t.livePhase = firstNonEmpty(ev.Item.Phase, t.livePhase)
 				t.liveTurnID = firstNonEmpty(ev.TurnID, t.turn)
+				t.priorTools = maps.Clone(t.startedTools)
 				if ev.Item.Type == "agentMessage" && ev.Item.Text != "" {
-					t.liveItemID = firstNonEmpty(ev.Item.ID, t.liveItemID)
+					t.liveItemID = resolvedID
 					deltaItemID = t.liveItemID
 				} else {
 					t.liveItemID = ""
+					t.livePhase = ""
+					t.priorTools = nil
 				}
 				delta = t.partial
 				emit = true
-			} else if codexItemClearsLiveText(ev.Item.Type) && !t.liveStreaming && t.partial != "" &&
-				(t.liveTurnID == "" || ev.TurnID == "" || ev.TurnID == t.liveTurnID) {
-				t.partial, t.liveItemID, t.liveTurnID = "", "", ""
-				emit = true
+			} else if codexItemClearsLiveText(ev.Item.Type) {
+				wasPrior := ev.Item.ID != "" && t.priorTools[ev.Item.ID]
+				if ev.Item.ID != "" {
+					delete(t.startedTools, ev.Item.ID)
+					delete(t.priorTools, ev.Item.ID)
+				}
+				if !t.liveStreaming && t.partial != "" && t.livePhase != "final_answer" && !wasPrior &&
+					(t.liveTurnID == "" || ev.TurnID == "" || ev.TurnID == t.liveTurnID) {
+					t.clearLivePreview()
+					emit = true
+				}
 			}
 		}
 	}
@@ -1826,6 +1884,28 @@ func (c *codexRemote) message(m agentexec.CodexMessage) {
 		"thread/status/changed", "thread/archived", "thread/unarchived", "thread/closed", "thread/name/updated", "thread/queue/changed", "item/plan/delta", "turn/plan/updated":
 		c.n.notifyCodex()
 	}
+}
+
+func (t *remoteThread) clearLivePreview() {
+	t.partial, t.liveItemID, t.liveTurnID, t.liveKind, t.livePhase, t.liveStreaming = "", "", "", "", "", false
+	t.buffer = nil
+	t.priorTools = nil
+}
+
+func (t *remoteThread) resetLiveTurn() {
+	t.clearLivePreview()
+	t.startedTools = nil
+	t.completedLiveItems = nil
+}
+
+func (t *remoteThread) markLiveItemCompleted(id string) {
+	if id == "" {
+		return
+	}
+	if t.completedLiveItems == nil {
+		t.completedLiveItems = map[string]bool{}
+	}
+	t.completedLiveItems[id] = true
 }
 
 // codexEventTurnMatches reports whether an item event's turnId belongs to the thread's active turn

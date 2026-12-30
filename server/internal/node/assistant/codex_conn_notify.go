@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"maps"
 	"slices"
 	"time"
 
@@ -76,7 +77,7 @@ func (p *Process) CodexTurnStarted() (had, resumed bool) {
 	defer p.mu.Unlock()
 	had, resumed = p.partial.Len() > 0 || p.codexLiveItemID != "", !p.busy
 	p.partial.Reset()
-	p.codexLiveItemID, p.codexStreaming = "", false
+	p.resetCodexLiveLocked()
 	p.turnInterrupted = false
 	p.turnError, p.turnErrorKind = "", ""
 	p.busy = true
@@ -88,10 +89,23 @@ func (p *Process) CodexTurnStarted() (had, resumed bool) {
 func (p *Process) CodexMessageStarted(itemID string) (had bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if itemID != "" && p.codexCompletedItems[itemID] {
+		return false
+	}
+	if p.codexLiveItemID != "" && p.codexLiveItemID != itemID {
+		if p.codexCompletedItems == nil {
+			p.codexCompletedItems = map[string]bool{}
+		}
+		p.codexCompletedItems[p.codexLiveItemID] = true
+	}
 	had = p.partial.Len() > 0 || p.codexLiveItemID != ""
 	p.partial.Reset()
 	p.codexLiveItemID = itemID
+	p.codexLivePhase = ""
 	p.codexStreaming = true
+	p.codexPriorTools = nil
+	p.deltaSentItemID = ""
+	p.lastDelta = time.Time{}
 	p.lastActive = time.Now()
 	return had
 }
@@ -101,6 +115,9 @@ func (p *Process) CodexMessageStarted(itemID string) (had bool) {
 func (p *Process) CodexAcceptsDelta(itemID string) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if itemID != "" && p.codexCompletedItems[itemID] {
+		return false
+	}
 	if p.codexStreaming {
 		if p.codexLiveItemID != "" && itemID != "" && itemID != p.codexLiveItemID {
 			return false
@@ -115,45 +132,100 @@ func (p *Process) CodexAcceptsDelta(itemID string) bool {
 	}
 	p.partial.Reset()
 	p.codexLiveItemID = itemID
+	p.codexLivePhase = ""
 	p.codexStreaming = true
+	p.codexPriorTools = nil
+	p.deltaSentItemID = ""
+	p.lastDelta = time.Time{}
 	return true
 }
 
-// CodexMessageEnded records the completed message snapshot (updating partial for reconnect/handover)
-// and marks the message no longer actively streaming. Returns false for a stale completion from an older item
-// while a newer message is already streaming.
-func (p *Process) CodexMessageEnded(itemID, text string) bool {
+// CodexMessageEnded records the completed message snapshot (updating partial for reconnect/handover),
+// records its phase and already-started tools, and marks the message no longer actively streaming.
+// Returns (false, "") for a stale or duplicate completion from an older item.
+func (p *Process) CodexMessageEnded(itemID, phase, text string) (bool, string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if itemID != "" && p.codexCompletedItems[itemID] {
+		return false, ""
+	}
 	if p.codexStreaming && p.codexLiveItemID != "" && itemID != "" && itemID != p.codexLiveItemID {
-		return false
+		return false, ""
+	}
+	resolvedID := cmp.Or(itemID, p.codexLiveItemID)
+	if resolvedID != "" {
+		if p.codexCompletedItems == nil {
+			p.codexCompletedItems = map[string]bool{}
+		}
+		p.codexCompletedItems[resolvedID] = true
 	}
 	p.partial.Reset()
 	if text != "" {
 		p.partial.WriteString(text)
-		p.codexLiveItemID = cmp.Or(itemID, p.codexLiveItemID)
+		p.codexLiveItemID = resolvedID
+		p.codexLivePhase = phase
+		p.codexPriorTools = maps.Clone(p.codexStartedTools)
 		p.deltaSent = text
+		p.deltaSentItemID = resolvedID
 	} else {
 		p.codexLiveItemID = ""
+		p.codexLivePhase = ""
+		p.codexPriorTools = nil
+		p.deltaSentItemID = ""
 	}
 	p.codexStreaming = false
 	p.lastActive = time.Now()
-	return true
+	if text == "" {
+		return true, ""
+	}
+	return true, p.codexLiveItemID
 }
 
-// CodexClearCompletedLive clears a completed message's retained live preview when a subsequent non-message
-// turn item starts or completes. Actively streaming messages are never cleared by interleaved turn items.
-func (p *Process) CodexClearCompletedLive() (had bool) {
+// CodexClearCompletedLiveOnToolStart records a non-message turn item as started and clears a completed
+// non-final-answer message's retained live preview. Actively streaming messages and completed final_answer
+// replies are preserved.
+func (p *Process) CodexClearCompletedLiveOnToolStart(toolItemID string) (had bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.lastActive = time.Now()
-	if p.codexStreaming {
+	if toolItemID != "" {
+		if p.codexStartedTools == nil {
+			p.codexStartedTools = map[string]bool{}
+		}
+		p.codexStartedTools[toolItemID] = true
+	}
+	if p.codexStreaming || p.codexLivePhase == "final_answer" {
 		return false
 	}
 	had = p.partial.Len() > 0 || p.codexLiveItemID != ""
 	if had {
 		p.partial.Reset()
-		p.codexLiveItemID = ""
+		p.codexLiveItemID, p.codexLivePhase, p.deltaSentItemID = "", "", ""
+		p.codexPriorTools = nil
+	}
+	return had
+}
+
+// CodexClearCompletedLiveOnToolEnd clears a completed non-final-answer message when a non-message turn item
+// completes without a prior item/started (missed start). Tools that already started before the live message
+// completed, actively streaming messages, and completed final_answer replies are never cleared.
+func (p *Process) CodexClearCompletedLiveOnToolEnd(toolItemID string) (had bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.lastActive = time.Now()
+	wasPrior := toolItemID != "" && p.codexPriorTools[toolItemID]
+	if toolItemID != "" {
+		delete(p.codexStartedTools, toolItemID)
+		delete(p.codexPriorTools, toolItemID)
+	}
+	if p.codexStreaming || p.codexLivePhase == "final_answer" || wasPrior {
+		return false
+	}
+	had = p.partial.Len() > 0 || p.codexLiveItemID != ""
+	if had {
+		p.partial.Reset()
+		p.codexLiveItemID, p.codexLivePhase, p.deltaSentItemID = "", "", ""
+		p.codexPriorTools = nil
 	}
 	return had
 }
@@ -173,7 +245,7 @@ func (p *Process) CodexTurnEnded(recovering, completed bool, failure, kind strin
 	p.turnInterrupted = false
 	p.lastActive = time.Now()
 	p.partial.Reset()
-	p.codexLiveItemID, p.codexStreaming = "", false
+	p.resetCodexLiveLocked()
 	manual = p.manual
 	p.manual, p.compacting = false, false
 	return manual, turnOK

@@ -83,7 +83,7 @@ func (n *Node) codexNotified(c *nodeassistant.CodexConn, method string, params j
 			}
 			return
 		}
-		if codexItemClearsLiveText(ev.ItemType()) && p.CodexClearCompletedLive() {
+		if codexItemClearsLiveText(ev.ItemType()) && p.CodexClearCompletedLiveOnToolStart(ev.ItemID()) {
 			n.emitLive(p, "")
 		}
 	case "item/agentMessage/delta":
@@ -116,10 +116,10 @@ func (n *Node) codexNotified(c *nodeassistant.CodexConn, method string, params j
 		}
 		if c.MatchesTurn(ev.TurnID()) {
 			if ev.ItemType() == "agentMessage" {
-				if p.CodexMessageEnded(ev.ItemID(), ev.ItemText()) {
-					n.emitLive(p, ev.ItemText()) // until the item arrives from the rollout
+				if accepted, itemID := p.CodexMessageEnded(ev.ItemID(), ev.ItemPhase(), ev.ItemText()); accepted {
+					n.emitLiveItem(p, ev.ItemText(), itemID) // until the item arrives from the rollout
 				}
-			} else if codexItemClearsLiveText(ev.ItemType()) && p.CodexClearCompletedLive() {
+			} else if codexItemClearsLiveText(ev.ItemType()) && p.CodexClearCompletedLiveOnToolEnd(ev.ItemID()) {
 				// Clear completed commentary even if a tool's item/started was missed.
 				n.emitLive(p, "")
 			}

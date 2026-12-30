@@ -266,11 +266,41 @@ func TestCodexRemoteLiveClearAndInterleavedTurnItemValidation(t *testing.T) {
 		t.Fatalf("missed-start tool completion left stale DeltaWithItem: (%q, %q)", text, itemID)
 	}
 	waitFor(t, "missed-start tool completion emitted clear", func() bool { return lastDelta().Text == "" })
+
+	// 4. Late delta for already-completed & cleared m2 must NOT resurrect m2.
+	send("item/agentMessage/delta", map[string]any{"turnId": "turn-2", "itemId": "m2", "delta": "RESURRECT"})
+	if th := threadOf(c, remoteRaw); th.partial != "" || th.liveItemID != "" {
+		t.Fatalf("late delta resurrected completed item m2: %+v", th)
+	}
+
+	// 5. Same-turn late tool completion for a tool started BEFORE a completed final_answer (or commentary)
+	// must NOT clear that completed message.
+	send("item/started", map[string]any{"turnId": "turn-2", "item": map[string]any{"id": "cmd-before-final", "type": "commandExecution"}})
+	send("item/completed", map[string]any{"turnId": "turn-2", "item": map[string]any{
+		"id": "m-final", "type": "agentMessage", "phase": "final_answer", "text": "Done.",
+	}})
+	waitFor(t, "final_answer emitted", func() bool { d := lastDelta(); return d.Text == "Done." && d.ItemID == "m-final" })
+	send("item/completed", map[string]any{"turnId": "turn-2", "item": map[string]any{"id": "cmd-before-final", "type": "commandExecution"}})
+	send("item/started", map[string]any{"turnId": "turn-2", "item": map[string]any{"id": "cmd-after-final", "type": "commandExecution"}})
+	if th := threadOf(c, remoteRaw); th.partial != "Done." || th.liveItemID != "m-final" || th.livePhase != "final_answer" {
+		t.Fatalf("same-turn tool event cleared final_answer: %+v", th)
+	}
+	if text, itemID := n.execution().Output().DeltaWithItem(remoteRaw); text != "Done." || itemID != "m-final" {
+		t.Fatalf("DeltaWithItem lost final_answer after late tool event: (%q, %q)", text, itemID)
+	}
+
+	// 6. Interleaved agentMessage delta must NOT corrupt an actively streaming plan.
+	send("item/started", map[string]any{"turnId": "turn-2", "item": map[string]any{"id": "plan-1", "type": "plan"}})
+	send("item/plan/delta", map[string]any{"turnId": "turn-2", "itemId": "plan-1", "delta": "Plan step"})
+	send("item/agentMessage/delta", map[string]any{"turnId": "turn-2", "itemId": "m-interleaved", "delta": "WRONG"})
+	if th := threadOf(c, remoteRaw); th.partial != "Plan step" || th.liveItemID != "" || th.liveKind != "plan" {
+		t.Fatalf("agentMessage delta corrupted active plan stream: %+v", th)
+	}
 }
 
 func TestCodexAssistantCommentaryClearedOnToolStartSnapshotAndInterleavedEvents(t *testing.T) {
 	n := codexTestNode(t)
-	deltaCount, _, lastDelta := captureNodeDeltas(t, n)
+	deltaCount, allDeltas, lastDelta := captureNodeDeltas(t, n)
 	cwd := t.TempDir()
 	p, _, f := newFakeCodexOn(t, n, cwd, agentexec.CodexLink{Thread: testThread, Turn: "turn-1"}, func(s *procNow) { s.ID = testThread })
 
@@ -340,4 +370,29 @@ func TestCodexAssistantCommentaryClearedOnToolStartSnapshotAndInterleavedEvents(
 		d := lastDelta()
 		return text == commentary && itemID == "m3" && deltaCount() > beforeFollowUp && d.Text == commentary && d.ItemID == "m3"
 	})
+
+	// Same-turn late completion of a tool started before a completed final_answer must NOT clear final_answer.
+	f.push(map[string]any{"method": "item/started", "params": map[string]any{"threadId": testThread, "turnId": "turn-1", "item": map[string]any{"id": "cmd-early", "type": "commandExecution"}}})
+	f.push(map[string]any{"method": "item/completed", "params": map[string]any{"threadId": testThread, "turnId": "turn-1", "item": map[string]any{
+		"id": "m4", "type": "agentMessage", "phase": "final_answer", "text": "All done.",
+	}}})
+	waitFor(t, "assistant final_answer emitted", func() bool {
+		text, itemID := n.execution().Output().DeltaWithItem(p.ID())
+		return text == "All done." && itemID == "m4"
+	})
+	afterFinal := deltaCount()
+	f.push(map[string]any{"method": "item/completed", "params": map[string]any{"threadId": testThread, "turnId": "turn-1", "item": map[string]any{"id": "cmd-early", "type": "commandExecution"}}})
+	// Late delta for already-completed m1 must not resurrect it or overwrite m4.
+	f.push(map[string]any{"method": "item/agentMessage/delta", "params": map[string]any{"threadId": testThread, "turnId": "turn-1", "itemId": "m1", "delta": "LATE"}})
+	// Tool started after final_answer must not clear final_answer either.
+	f.push(map[string]any{"method": "item/started", "params": map[string]any{"threadId": testThread, "turnId": "turn-1", "item": map[string]any{"id": "cmd-after-final", "type": "commandExecution"}}})
+	// Flush via turn/completed and verify ONLY the single turn/completed clear followed m4.
+	f.push(map[string]any{"method": "turn/completed", "params": map[string]any{"threadId": testThread, "turn": map[string]any{"id": "turn-1", "status": "completed"}}})
+	waitFor(t, "assistant turn/completed clears final_answer", func() bool {
+		text, itemID := n.execution().Output().DeltaWithItem(p.ID())
+		return text == "" && itemID == "" && deltaCount() > afterFinal
+	})
+	if tail := allDeltas()[afterFinal:]; len(tail) != 1 || tail[0].Text != "" || tail[0].ItemID != "" {
+		t.Fatalf("unexpected delta(s) between final_answer and turn/completed: %+v", tail)
+	}
 }

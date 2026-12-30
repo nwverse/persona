@@ -218,17 +218,35 @@ describe("an agent's live text", () => {
     // New message m2 begins streaming before the older batch [m1#0, tool1, tool2] arrives.
     await delta(repeated, "m2");
     expect(tr.streaming).toBe(repeated);
+    expect(tr.streamingItemId).toBe("m2");
 
     items([{ ...said(6, repeated), id: "m1#0", narration: true }, ...call(7), ...call(9)], 5);
     expect(tr.streaming).toBe(repeated);
+    expect(tr.streamingItemId).toBe("m2");
 
     // Even after m2's end delta arrives, m1#0 must not retire m2; only m2#0 retires it.
     await delta("");
     expect(tr.streaming).toBe(repeated);
+    expect(tr.streamingItemId).toBe("m2");
     expect(tr.streamEnded).toBe(true);
 
     items([{ ...said(11, repeated), id: "m2#0" }], 10);
     expect(tr.streaming).toBe("");
+    expect(tr.streamingItemId).toBeUndefined();
+    expect(tr.streamEnded).toBe(false);
+  });
+
+  it("updates streamingItemId when a new identical-text message replaces an ended one before persistence", async () => {
+    const repeated = "Checking";
+    await delta(repeated, "m1");
+    expect(tr.streamingItemId).toBe("m1");
+    await delta("");
+    expect(tr.streamEnded).toBe(true);
+
+    // Same text, new item identity m2: streamingItemId must advance to m2 even though text did not change.
+    await delta(repeated, "m2");
+    expect(tr.streaming).toBe(repeated);
+    expect(tr.streamingItemId).toBe("m2");
     expect(tr.streamEnded).toBe(false);
   });
 
@@ -252,17 +270,35 @@ describe("an agent's live text", () => {
       await refreshPromise;
     });
     expect(tr.streaming).toBe(repeated);
+    expect(tr.streamingItemId).toBe("m2");
     expect(tr.streamEnded).toBe(true);
     items([{ ...said(9, repeated), id: "m2#0" }], 8);
     expect(tr.streaming).toBe("");
+    expect(tr.streamingItemId).toBeUndefined();
 
-    // 2. Reconnect when hub has cleared m3 (no delta replayed) and m3 was folded on the authoritative page.
+    // 2. Reconnect while an ended final answer is still waiting for its rollout item (to_seq unchanged) preserves it.
+    apiOverride = () => Promise.resolve({
+      items: [prompt, { ...said(6, repeated), id: "m1#0", narration: true }, ...call(7), { ...said(9, repeated), id: "m2#0" }],
+      to_seq: 9,
+      has_more: false,
+      history: "h2",
+    } as ItemsPage);
+    await delta("Final answer awaiting flush.", "m-final");
+    await delta("");
+    expect(tr.streaming).toBe("Final answer awaiting flush.");
+    await act(async () => { listener!.reconnected!(); });
+    expect(tr.streaming).toBe("Final answer awaiting flush.");
+    expect(tr.streamingItemId).toBe("m-final");
+    items([{ ...said(10, "Final answer awaiting flush."), id: "m-final#0" }], 9);
+    expect(tr.streaming).toBe("");
+
+    // 3. Reconnect when hub has cleared m3 (no delta replayed) and m3 was folded on the authoritative page.
     apiOverride = () => Promise.resolve({
       items: [
         prompt,
-        { id: "f6#0", seq: 6, role: "assistant", kind: "fold", fold: { through_seq: 10 } } as unknown as Item,
+        { id: "f6#0", seq: 6, role: "assistant", kind: "fold", fold: { through_seq: 12 } } as unknown as Item,
       ],
-      to_seq: 10,
+      to_seq: 12,
       has_more: false,
       history: "h2",
     } as ItemsPage);
@@ -270,6 +306,7 @@ describe("an agent's live text", () => {
     expect(tr.streaming).toBe("Old commentary folded during disconnect.");
     await act(async () => { listener!.reconnected!(); });
     expect(tr.streaming).toBe("");
+    expect(tr.streamingItemId).toBeUndefined();
     expect(tr.streamEnded).toBe(false);
   });
 });
