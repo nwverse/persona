@@ -45,7 +45,6 @@
 (*Service).classifyAutopullDirectionTodos: mu
 (*Service).clearDoneProgress: mu
 (*Service).clearTodoExternalRun: mu
-(*Service).closeGuardInputs: mu
 (*Service).closeStalledTask: mu
 (*Service).closedTaskOf: mu
 (*Service).closedTodoOfAgent: mu
@@ -80,14 +79,12 @@
 (*Service).failTodoWithPlan: mu
 (*Service).failedTodoDependents: mu
 (*Service).findPlanParents: mu
-(*Service).findingDoneCovered: mu
 (*Service).followLinkedDeliveryPRs: mu
 (*Service).followStagePRs: mu
 (*Service).groupCountLocked: mu
 (*Service).handOverTask: mu
 (*Service).highlightsTodoIndex: mu
 (*Service).insertPiece: mu
-(*Service).investigationReceivedFindings: mu
 (*Service).isLeaderSession: mu
 (*Service).knownTodoSessionIDs: mu
 (*Service).leaderAbove: mu
@@ -246,8 +243,11 @@
 (*todoBook).decisionCandidates: mu
 (*todoBook).dispatchCandidates: mu
 (*todoBook).feedSessionTodos: mu
+(*todoBook).findingDoneCovered: mu
+(*todoBook).findingTargets: mu
 (*todoBook).followUpsHeld: mu
 (*todoBook).handoffRefs: mu
+(*todoBook).hasChildren: mu
 (*todoBook).hasOpenSupervised: mu
 (*todoBook).hasRequestGate: mu
 (*todoBook).inboxLinkSource: mu
@@ -266,6 +266,7 @@
 (*todoBook).pendingDecisionInputs: mu
 (*todoBook).planRequestGate: mu
 (*todoBook).promiseCovered: mu
+(*todoBook).receivedFindings: mu
 (*todoBook).rerouted: mu
 (*todoBook).resident: mu
 (*todoBook).resourceLockCount: mu
@@ -296,7 +297,6 @@
 (taskWorkspaceHost).todoJourneyNeighbors: mu
 (webPublishHost).AgentTodoLinks: mu
 collectSelfCheckEfficiency: mu
-followUpFact: mu
 projectBookRows: mu
 recoverOwnerCancelTodo: mu
 settleCancelledTask: mu
