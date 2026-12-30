@@ -1,3 +1,4 @@
+import PersonaWire
 import SwiftUI
 
 /// An Agents chat hosted by a page that is about something else: a task's sheet opened from the main conversation

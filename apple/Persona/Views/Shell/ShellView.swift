@@ -1,4 +1,5 @@
 import BeautifulUI
+import PersonaWire
 import SwiftUI
 
 /// The iPhone's ChatGPT-style shell (docs/apple/ios.md「New shell」): no tab bar. Assistant (the Persona assistant) and Agents (the Agents

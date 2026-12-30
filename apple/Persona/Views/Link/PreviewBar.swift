@@ -1,4 +1,5 @@
 import PersonaModuleAPI
+import PersonaWire
 import SwiftUI
 import UIKit
 import WebKit

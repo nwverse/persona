@@ -1,4 +1,5 @@
 import Foundation
+import PersonaWire
 
 /// What opened an assistant conversation the user did not start (#3264, docs/protocol/protocol.md「Origin of assistant chats」): the hub's
 /// `origin`, with its name and symbol for the sidebar's Auto Chats and the list of conversations. Origins this app does

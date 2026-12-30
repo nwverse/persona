@@ -13,12 +13,6 @@ struct MultiHubTests {
 
     @Test func defaultGroupKeysAreWhatTheyWere() throws {
         let k = SessionKey(machineID: "mac", sessionID: "s1")
-        #expect(k.path == "mac/s1")
-        #expect(String(decoding: try JSONEncoder().encode(k), as: UTF8.self).contains("hubGroup") == false)
-        // What an older build wrote decodes into the default group.
-        let old = try JSONDecoder().decode(SessionKey.self, from: Data(#"{"machineID":"mac","sessionID":"s1"}"#.utf8))
-        #expect(old == k && old.group.isEmpty)
-        #expect(MachineRef(id: "mac").path == "mac")
         var s = try JSON.decoder.decode(Session.self, from: Data(#"{"machine_id":"mac","session_id":"s1"}"#.utf8))
         #expect(s.id == "mac/s1" && s.key == k)
         s.group = ""
@@ -27,15 +21,6 @@ struct MultiHubTests {
 
     @Test func anotherGroupsKeysCarryIt() throws {
         let k = SessionKey(group: "g1", machineID: "mac", sessionID: "s1")
-        #expect(k.path == "g1|mac/s1")
-        #expect(SessionKey(path: "g1|mac/s1") == k)
-        #expect(SessionKey(path: "mac/s1") == SessionKey(machineID: "mac", sessionID: "s1"))
-        #expect(SessionKey(path: "mac") == nil)
-        // A session id with a "|" in it is still the default group's.
-        #expect(SessionKey(path: "mac/a|b")?.group == "")
-        #expect(try JSONDecoder().decode(SessionKey.self, from: JSONEncoder().encode(k)) == k)
-        #expect(k != SessionKey(machineID: "mac", sessionID: "s1"))
-        #expect(MachineRef(path: "g1|mac") == MachineRef(group: "g1", id: "mac"))
         var ix = try JSON.decoder.decode(Interaction.self, from: Data(#"{"id":"ix1","machine_id":"mac","session_id":"s1","kind":"question"}"#.utf8))
         #expect(ix.uid == "ix1")
         ix.group = "g1"
@@ -136,6 +121,16 @@ struct MultiHubTests {
         var row = try JSON.decoder.decode(Session.self, from: Data(#"{"machine_id":"mac","session_id":"s1","title":"Owning hub's chat"}"#.utf8))
         row.group = "g1"
         return (model, row)
+    }
+
+    @MainActor @Test func onlyExternalPathsLookUpTheOwningGroup() throws {
+        let (model, row) = try coldChat()
+        model.applySessions([row.machineRef: [row]])
+        let saved = try #require(SessionKey(path: "mac/s1"))
+        #expect(saved.group.isEmpty)
+        #expect(model.resolve(path: "mac/s1") == row.key)
+        #expect(model.resolve(path: "|mac/s1") == saved)
+        #expect(model.resolve(path: row.key.path) == row.key)
     }
 
     @MainActor @Test(arguments: [false, true])

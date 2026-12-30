@@ -5,28 +5,6 @@ import PersonaWire
 // Wire types mirroring docs/protocol/protocol.md. Explicit CodingKeys everywhere: key strategies would also rewrite
 // arbitrary JSON keys inside tool inputs and answer dictionaries.
 
-/// A machine across groups of hubs (docs/protocol/multi-hub.md): its group and the id its hub gives it.
-nonisolated struct MachineRef: Hashable, Sendable, Codable {
-    var group: String
-    var id: String
-
-    init(group: String = "", id: String) {
-        self.group = group
-        self.id = id
-    }
-
-    /// The machine id, or "group|machine id" for another group: what pickers and filters remember.
-    var path: String { group.isEmpty ? id : group + "|" + id }
-
-    init(path: String) {
-        if let bar = path.firstIndex(of: "|") {
-            self.init(group: String(path[..<bar]), id: String(path[path.index(after: bar)...]))
-        } else {
-            self.init(id: path)
-        }
-    }
-}
-
 /// Nonisolated namespace for `Models.swift` wire structs that use property wrappers under
 /// `-default-isolation MainActor` without tripping Swift's mutable-property isolation check.
 nonisolated enum ModelsWireScope {}
@@ -44,48 +22,6 @@ nonisolated struct LenientText: Codable, Hashable, Sendable {
     func encode(to encoder: Encoder) throws {
         var c = encoder.singleValueContainer()
         if let value { try c.encode(value) } else { try c.encodeNil() }
-    }
-}
-
-/// A session across groups of hubs (docs/protocol/multi-hub.md): group, machine id, session id. The default group ("") has no
-/// group in its JSON or its string forms, so everything keyed by its sessions stays byte for byte what it was.
-nonisolated struct SessionKey: Hashable, Sendable, Codable {
-    var machineID: String
-    var sessionID: String
-    /// nil for the default group.
-    var hubGroup: String?
-
-    init(group: String = "", machineID: String, sessionID: String) {
-        self.machineID = machineID
-        self.sessionID = sessionID
-        hubGroup = group.isEmpty ? nil : group
-    }
-
-    var group: String {
-        get { hubGroup ?? "" }
-        set { hubGroup = newValue.isEmpty ? nil : newValue }
-    }
-    var machineRef: MachineRef { MachineRef(group: group, id: machineID) }
-    /// A terminal addressed by its pane (`pane:<id>`, docs/integrations/terminal.md section 19): a plain terminal of the
-    /// Terminals page or Open Terminal Here, with no session row of its own.
-    var isPane: Bool { sessionID.hasPrefix("pane:") }
-
-    /// "machine/session", or "group|machine/session" for another group: what launch arguments, remembered chats and
-    /// deep links write.
-    var path: String { (hubGroup.map { $0 + "|" } ?? "") + machineID + "/" + sessionID }
-
-    /// Reads `path` back (also the old "machine/session").
-    init?(path: String) {
-        var rest = Substring(path)
-        var group = ""
-        if let bar = rest.firstIndex(of: "|"), rest[..<bar].firstIndex(of: "/") == nil {
-            group = String(rest[..<bar])
-            rest = rest[rest.index(after: bar)...]
-        }
-        guard let slash = rest.firstIndex(of: "/") else { return nil }
-        let machine = String(rest[..<slash]), session = String(rest[rest.index(after: slash)...])
-        guard !machine.isEmpty, !session.isEmpty else { return nil }
-        self.init(group: group, machineID: machine, sessionID: session)
     }
 }
 

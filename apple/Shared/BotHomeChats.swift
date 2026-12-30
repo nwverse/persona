@@ -1,4 +1,5 @@
 import Foundation
+import PersonaWire
 
 /// Pure visibility rule for Orca bots' Home Chats in the Agents list (#42034).
 ///

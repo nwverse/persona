@@ -1,3 +1,4 @@
+import PersonaWire
 import SwiftUI
 
 // A domain space's home (#13500, docs/apple/ios.md "Domain spaces", the web's views/spaces/Space.tsx): a place of its own

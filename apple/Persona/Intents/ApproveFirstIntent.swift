@@ -1,5 +1,6 @@
 import AppIntents
 import Foundation
+import PersonaWire
 
 /// "Approve First Pending": settles the oldest interaction 「Persona 状态」 reads out (`IntentPicker.waiting`) when
 /// it is a permission or a plan. Questions, terminal prompts and MCP forms and links need the screen, so those answer
