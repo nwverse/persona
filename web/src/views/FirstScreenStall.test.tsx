@@ -34,8 +34,14 @@ vi.mock("../lib/chunk-recovery", () => ({
 vi.mock("../lib/diagnostic-report-queue", () => ({
   sharedDiagnosticReportQueue: () => ({ enqueue: mocks.enqueue }),
 }));
+vi.mock("../lib/ui-placements-client", () => ({ usePublicUIPlacements: () => [] }));
+vi.mock("../ui/media-query", () => ({ NARROW: "(max-width: 1px)", useMedia: () => false }));
+vi.mock("./machines/devices-actions-placements", () => ({
+  DEVICES_CONNECTION_DETAILS: "core/devices.connection-details",
+  projectDevicesActions: () => ({ visibility: { "core/devices.connection-details": "visible" } }),
+}));
 
-import { ConnectionPillView } from "./ConnectionPill";
+import { ConnectionPill } from "./ConnectionPill";
 import { NO_LINK } from "../lib/connection";
 import { clearFirstScreenStall, useFirstScreenWatchdog } from "./FirstScreenStall";
 
@@ -49,13 +55,7 @@ function Harness({ navigationKey }: { navigationKey: string }) {
   return (
     <div>
       <div key={firstScreen.navigationID} ref={firstScreen.contentRef}>Main content</div>
-      <ConnectionPillView
-        conn="connecting"
-        link={NO_LINK}
-        open={false}
-        onToggle={() => {}}
-        stalledPhase={firstScreen.stalledPhase}
-      />
+      <ConnectionPill conn="connecting" link={NO_LINK} />
     </div>
   );
 }
