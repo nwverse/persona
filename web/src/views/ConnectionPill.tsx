@@ -195,7 +195,7 @@ function SubscribedConnectionPill({
 }
 
 function ConnectionPillBody({ conn, link, deps }: { conn: Conn; link: ConnLink; deps?: ConnectionDetailsDeps }) {
-  const [open, setOpen] = useState(false);
+  const [open, setOpenState] = useState(false);
   const ref = useRef<HTMLDivElement>(null);
   const publicPlacements = usePublicUIPlacements();
   const narrow = useMedia(NARROW);
@@ -205,9 +205,13 @@ function ConnectionPillBody({ conn, link, deps }: { conn: Conn; link: ConnLink; 
   );
   const allowDetails = detailsVis !== "hidden";
   const stall = useSyncExternalStore(subscribeFirstScreenStall, firstScreenStallSnapshot, firstScreenStallSnapshot);
-  const onPillToggle = useCallback(() => {
-    if (stall) reloadPage();
-    else setOpen((value) => !value);
+  const setOpen = useCallback((next: boolean | ((value: boolean) => boolean)) => {
+    // The registered pill keeps its details-toggle signature; while stalled, that same press retries the page.
+    if (stall && typeof next === "function") {
+      reloadPage();
+      return;
+    }
+    setOpenState(next);
   }, [stall]);
 
   useEffect(() => {
@@ -233,7 +237,7 @@ function ConnectionPillBody({ conn, link, deps }: { conn: Conn; link: ConnLink; 
       conn={conn}
       link={link}
       open={allowDetails && open}
-      onToggle={onPillToggle}
+      onToggle={() => setOpen((o) => !o)}
       containerRef={ref}
       allowDetails={allowDetails}
       stalledPhase={stall?.phase ?? null}
