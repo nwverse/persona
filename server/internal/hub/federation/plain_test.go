@@ -25,7 +25,7 @@ func (h *plainTestHost) EndpointList() []EndpointInfo    { return nil }
 func (h *plainTestHost) Logf(format string, args ...any) {}
 
 func newPlainPeer(cfg MeshPlaintextConfig, gateways ...netip.Addr) *peer {
-	return NewPeer(&plainTestHost{cfg: cfg, gateways: gateways}, &TunnelState{}, nil)
+	return NewPeer(&plainTestHost{cfg: cfg, gateways: gateways}, &TunnelState{}, nil, nil)
 }
 
 // parsePlainRules keeps the exact accepted and rejected rule grammar the root

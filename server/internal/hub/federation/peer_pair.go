@@ -70,7 +70,7 @@ func (h *peer) selfPeerInfo() peerInfo {
 	}
 	g := h.groupState()
 	info := peerInfo{HubID: h.hubID(), Name: h.hubName(), Version: h.version(), FP: fp, FPNext: fpNext, TLSPort: port, Center: g.Center, Term: g.Term,
-		Instance: h.Host.DRCenterInstance(), PlainEndpoints: h.PlainEndpoints()}
+		Instance: h.DRCenterInstance(), PlainEndpoints: h.PlainEndpoints()}
 	for _, e := range h.endpointList() {
 		if e.Scheme == "https" {
 			info.Endpoints = append(info.Endpoints, e.URL)
@@ -256,7 +256,7 @@ func (h *peer) joinPeer(ctx context.Context, raw string) (*db.Peer, error) {
 		center = got.HubID
 	}
 	if got.Instance != "" {
-		h.Host.RememberDRCenterInstance(center, got.Instance)
+		h.rememberDRCenterInstance(center, got.Instance)
 	}
 	if err := h.savePeer(ctx, p, meshGroup{center, got.Term}); err != nil {
 		return nil, err
@@ -432,9 +432,9 @@ func (h *peer) servePeerPair(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.Instance != "" {
 		if req.Center != "" {
-			h.Host.RememberDRCenterInstance(req.Center, req.Instance)
+			h.rememberDRCenterInstance(req.Center, req.Instance)
 		} else {
-			h.Host.RememberDRCenterInstance(req.HubID, req.Instance)
+			h.rememberDRCenterInstance(req.HubID, req.Instance)
 		}
 	}
 	h.peerSaved(peer)

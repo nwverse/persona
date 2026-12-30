@@ -99,7 +99,7 @@ func TestPeerZeroStateSafeBeforeStartState(t *testing.T) {
 		},
 		recStore: newStateOwnerRecordStore(),
 	}
-	p := NewPeer(host, &TunnelState{}, nil)
+	p := NewPeer(host, &TunnelState{}, nil, nil)
 
 	if p.Running() {
 		t.Fatal("fresh Peer must not report running")
@@ -155,7 +155,7 @@ func TestStopPeerLinksUnlocksBeforeStopHandoverRetry(t *testing.T) {
 			}
 		},
 	}
-	p = NewPeer(host, &TunnelState{}, nil)
+	p = NewPeer(host, &TunnelState{}, nil, nil)
 	p.StartState(t.Context())
 	p.SetRecord("hub-b", &Record{HubID: "hub-b", Name: "B", Epoch: 1, Rev: 1}, time.Now())
 
@@ -200,7 +200,7 @@ func TestMeshPersistQuiesceDeferAndRetryRecovery(t *testing.T) {
 		},
 		recStore: recStore,
 	}
-	p := NewPeer(host, &TunnelState{}, nil)
+	p := NewPeer(host, &TunnelState{}, nil, nil)
 	p.StartState(t.Context())
 	p.MeshRecord(nil, &Record{HubID: "hub-b", Name: "B", Epoch: 1, Rev: 1})
 
@@ -255,7 +255,7 @@ func TestFederationStateOwnerConcurrentRace(t *testing.T) {
 		},
 	}
 	host.view.Store(NewTopologyView("hub-a", map[string]*ViewHub{"hub-b": {Reachable: true}}))
-	p = NewPeer(host, &TunnelState{}, nil)
+	p = NewPeer(host, &TunnelState{}, nil, nil)
 	p.StartState(t.Context())
 	p.SetGroupState(Group{Center: "hub-a", Term: 1})
 	p.SetPeer(db.Peer{HubID: "hub-b", Name: "B", CredentialID: "cred-b"})

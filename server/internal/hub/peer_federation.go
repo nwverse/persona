@@ -100,11 +100,13 @@ func (p federationPort) RecordStore() federation.RecordStore {
 func (p federationPort) GroupChanged(oldCenter, newCenter string) {
 	p.Hub.groupChanged(oldCenter, newCenter)
 }
-func (p federationPort) DRSelfFenced() bool       { return p.Hub.drSelfFenced() }
-func (p federationPort) DRInstance() string       { return p.Hub.drInstance() }
-func (p federationPort) DRCenterInstance() string { return p.Hub.drCenterInstance() }
-func (p federationPort) EnterDRSelfFence(ctx context.Context, localTerm, observedTerm int64, observedFrom, reason string) {
-	p.Hub.enterDRSelfFence(ctx, localTerm, observedTerm, observedFrom, reason)
+func (p federationPort) RawStore() any { return p.Hub.store }
+func (p federationPort) OnSelfFenced() {
+	h := p.Hub
+	h.forceAssistantUpdated()
+	h.devicesConfigChanged()
+	h.dropAppConnections("dr_self_fenced")
+	h.fleetRegroup()
 }
 
 func (p federationPort) AdmitFallback(w http.ResponseWriter, r *http.Request, verified *federation.PeerIdentity, unreachable bool, replay func()) (*http.Request, bool, bool) {
@@ -143,16 +145,6 @@ func (p federationPort) ManagerKnownForRequest(r *http.Request) bool {
 	named := namedManager(r)
 	return named == "" || p.Hub.knownManager(r.Context(), named)
 }
-func (p federationPort) RememberDRCenterInstance(id, inst string) {
-	p.Hub.admin.dr.RememberInstance(id, inst)
-}
-func (p federationPort) CheckDRPeerHello(peerHubID string, hello federation.Hello) error {
-	return p.Hub.checkDRPeerHello(peerHubID, hello)
-}
-func (p federationPort) ApplyDRPeerHello(l *federation.Link) error {
-	return p.Hub.applyDRPeerHello(l)
-}
-
 func (p federationPort) View() *federation.TopologyView           { return p.Hub.mesh.view.Load() }
 func (p federationPort) IndexPeerMachines(idx *peercount.Index)   { p.Hub.indexPeerMachines(idx) }
 func (p federationPort) RouteMachines() []federation.RouteMachine { return p.Hub.routeMachines() }
@@ -189,7 +181,7 @@ func (p federationPort) MachineUnrevoke(ctx context.Context, from string, params
 // its runtime state directly with no pointer view back into h.mesh.
 func (h *Hub) peerComponent() *federation.Peer {
 	h.peerFedOnce.Do(func() {
-		h.peerFed = federation.NewPeer(federationPort{h}, &h.tunnel, federation.DecodeMachineCfg[MachineConfig])
+		h.peerFed = federation.NewPeer(federationPort{h}, &h.tunnel, federation.DecodeMachineCfg[MachineConfig], &h.admin.dr)
 	})
 	return h.peerFed
 }
@@ -351,7 +343,7 @@ func (ms *meshState) stopHandoverRetry() {
 
 // Hand a member's device credentials to each reachable center once per term.
 func (h *Hub) handOverCredentials() {
-	if h.drQuarantined() {
+	if h.admin.dr.Quarantined() {
 		return
 	}
 	cs := h.centerStore()

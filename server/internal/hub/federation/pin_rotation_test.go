@@ -326,7 +326,7 @@ func (h *stubPeerHost) MeshRebuild()                            {}
 func (h *stubPeerHost) PrincipalOf(context.Context) Principal   { return h.principal }
 
 func newTestPeer(host Host) *peer {
-	p := NewPeer(host, &TunnelState{}, nil)
+	p := NewPeer(host, &TunnelState{}, nil, nil)
 	p.StartState(context.Background())
 	p.running = false
 	return p

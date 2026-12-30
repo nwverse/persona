@@ -111,17 +111,14 @@ func newBoundaryDRHost(id, inst string, st *recordingElectionStore, rs RecordSto
 	}
 }
 
-func (h *boundaryDRHost) DRSelfFenced() bool            { return h.fenced.Load() }
-func (h *boundaryDRHost) DRInstance() string            { return h.selfInst }
-func (h *boundaryDRHost) FleetRegroup()                 {}
-func (h *boundaryDRHost) UserLang() i18n.Lang           { return i18n.En }
-func (h *boundaryDRHost) HubNameOf(string) string       { return "" }
-func (h *boundaryDRHost) RouteMachines() []RouteMachine { return nil }
-func (h *boundaryDRHost) EnterDRSelfFence(_ context.Context, _, _ int64, _, _ string) {
-	h.fenceCalls.Add(1)
-	h.fenced.Store(true)
+func (h *boundaryDRHost) SelfFenced() bool { return h.fenced.Load() }
+func (h *boundaryDRHost) Instance() string { return h.selfInst }
+func (h *boundaryDRHost) KnownInstance(id string) string {
+	h.rememberedMu.Lock()
+	defer h.rememberedMu.Unlock()
+	return h.remembered[id]
 }
-func (h *boundaryDRHost) RememberDRCenterInstance(id, inst string) {
+func (h *boundaryDRHost) RememberInstance(id, inst string) {
 	if id == "" || inst == "" {
 		return
 	}
@@ -130,11 +127,25 @@ func (h *boundaryDRHost) RememberDRCenterInstance(id, inst string) {
 	h.rememberHistory = append(h.rememberHistory, id+"="+inst)
 	h.rememberedMu.Unlock()
 }
+func (h *boundaryDRHost) EnterSelfFence(_ context.Context, _ any, _, _ int64, _, _ string, _ func(string, ...any)) bool {
+	if h.fenced.Load() {
+		return false
+	}
+	h.fenceCalls.Add(1)
+	h.fenced.Store(true)
+	return true
+}
+func (h *boundaryDRHost) RawStore() any                 { return nil }
+func (h *boundaryDRHost) OnSelfFenced()                 {}
+func (h *boundaryDRHost) FleetRegroup()                 {}
+func (h *boundaryDRHost) UserLang() i18n.Lang           { return i18n.En }
+func (h *boundaryDRHost) HubNameOf(string) string       { return "" }
+func (h *boundaryDRHost) RouteMachines() []RouteMachine { return nil }
 
 func TestInactivePeerCannotSelfFenceOrOverwriteDRInstance(t *testing.T) {
 	st := newRecordingElectionStore()
 	host := newBoundaryDRHost("hub-a", "inst-a-1", st, newStateOwnerRecordStore())
-	p := NewPeer(host, &TunnelState{}, nil)
+	p := NewPeer(host, &TunnelState{}, nil, host)
 	p.StartState(t.Context())
 	p.SetGroupState(Group{Center: "hub-a", Term: 5})
 
@@ -223,7 +234,7 @@ func TestStalePendingGroupFromUnpairedPeerDoesNotBlockValidElectionsOrInflateTer
 	st.saveGroupErr = errors.New("db outage")
 
 	host := newBoundaryDRHost("hub-a", "inst-a", st, newStateOwnerRecordStore())
-	p := NewPeer(host, &TunnelState{}, nil)
+	p := NewPeer(host, &TunnelState{}, nil, host)
 	p.StartState(t.Context())
 	p.SetGroupState(Group{Center: "hub-a", Term: 1})
 
@@ -290,7 +301,7 @@ func TestDRFenceNMinus1EpochBumpNoOverflow(t *testing.T) {
 func TestSetCenterUnreadGroupReturnsElectionError(t *testing.T) {
 	st := newRecordingElectionStore()
 	host := newBoundaryDRHost("hub-a", "inst-a", st, newStateOwnerRecordStore())
-	p := NewPeer(host, &TunnelState{}, nil)
+	p := NewPeer(host, &TunnelState{}, nil, host)
 	p.StartState(t.Context())
 	p.mu.Lock()
 	p.groupUnread = true
@@ -347,7 +358,7 @@ func TestUnpairPeerAtomicallyCleansStateAndRevokesRotatedCredential(t *testing.T
 	host.peerStore = hookPS
 	host.view.Store(NewTopologyView("hub-a", map[string]*ViewHub{"hub-a": {Reachable: true}}))
 
-	p = NewPeer(host, &TunnelState{}, nil)
+	p = NewPeer(host, &TunnelState{}, nil, host)
 	p.StartState(t.Context())
 	p.SetGroupState(Group{Center: "hub-a", Term: 1})
 
@@ -490,7 +501,7 @@ func voiceMember(t *testing.T, center *httptest.Server) *Peer {
 	t.Helper()
 	host := newBoundaryDRHost("hub-a", "", newRecordingElectionStore(), newStateOwnerRecordStore())
 	host.view.Store(NewTopologyView("hub-a", map[string]*ViewHub{"hub-center": {Reachable: true, Next: "hub-center"}}))
-	p := NewPeer(host, &TunnelState{}, nil)
+	p := NewPeer(host, &TunnelState{}, nil, host)
 	p.running, p.group = true, Group{Center: "hub-center", Term: 1}
 	if center == nil {
 		return p
@@ -740,7 +751,7 @@ func TestMeshRecordBoundsClockRollbackAndDeterministicProjections(t *testing.T) 
 
 	st := newRecordingElectionStore()
 	host := newBoundaryDRHost("hub-self", "inst-self", st, recStore)
-	p := NewPeer(host, &TunnelState{}, nil)
+	p := NewPeer(host, &TunnelState{}, nil, host)
 	p.StartState(t.Context())
 	p.Bootstrap(t.Context())
 
@@ -782,7 +793,7 @@ func TestMeshRecordBoundsClockRollbackAndDeterministicProjections(t *testing.T) 
 	}
 
 	// 4. RecordsForCenter and MemberAndPeerHubIDs must return deterministic sorted order.
-	p2 := NewPeer(host, &TunnelState{}, nil)
+	p2 := NewPeer(host, &TunnelState{}, nil, host)
 	p2.StartState(t.Context())
 	for _, id := range []string{"hub-z", "hub-a", "hub-m", "hub-c", "hub-k"} {
 		p2.SetRecord(id, &Record{HubID: id, Center: "hub-self"}, time.Now())
@@ -832,7 +843,7 @@ func TestSendRevocationsRespectsPeerContextCancellation(t *testing.T) {
 		entered:                make(chan struct{}),
 		ctxErrCh:               make(chan error, 1),
 	}
-	p := NewPeer(&customCenterStoreHost{Host: host, cs: cs}, &TunnelState{}, nil)
+	p := NewPeer(&customCenterStoreHost{Host: host, cs: cs}, &TunnelState{}, nil, host)
 	ctx, cancel := context.WithCancel(t.Context())
 	p.StartState(ctx)
 
@@ -854,7 +865,7 @@ func TestSendRevocationsRespectsPeerContextCancellation(t *testing.T) {
 		recordingElectionStore: base,
 		ctxErrCh:               make(chan error, 1),
 	}
-	p2 := NewPeer(&customCenterStoreHost{Host: host, cs: cs2}, &TunnelState{}, nil)
+	p2 := NewPeer(&customCenterStoreHost{Host: host, cs: cs2}, &TunnelState{}, nil, host)
 	preCtx, preCancel := context.WithCancel(t.Context())
 	p2.StartState(preCtx)
 	preCancel()
@@ -898,7 +909,7 @@ func (c *dropOnReadConn) Read(p []byte) (int, error) {
 func TestLinkTunnelConnectDropProxiedBeforeHijackDoesNotSend200(t *testing.T) {
 	st := newRecordingElectionStore()
 	host := &tunnelConnectTestHost{boundaryDRHost: newBoundaryDRHost("hub-member", "inst-m", st, newStateOwnerRecordStore())}
-	p := NewPeer(host, &TunnelState{}, nil)
+	p := NewPeer(host, &TunnelState{}, nil, host)
 	p.StartState(t.Context())
 	p.SetGroupState(Group{Center: "hub-center", Term: 2})
 	p.SetRecord("hub-center", &Record{HubID: "hub-center", Name: "Center", TLSPort: 18662, FP: "fp-center", Epoch: 1, Rev: 1}, time.Now())

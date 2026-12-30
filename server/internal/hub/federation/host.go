@@ -95,13 +95,13 @@ type Host interface {
 
 	FleetRegroup()
 	GroupChanged(oldCenter, newCenter string)
-	DRSelfFenced() bool
-	DRInstance() string
-	DRCenterInstance() string
-	EnterDRSelfFence(ctx context.Context, localTerm, observedTerm int64, observedFrom, reason string)
-	RememberDRCenterInstance(hubID, instance string)
-	CheckDRPeerHello(peerHubID string, hello Hello) error
-	ApplyDRPeerHello(l *Link) error
+
+	// RawStore exposes the hub store for optional capability interfaces (DR
+	// persistence). It is the same untyped store the root already passes around.
+	RawStore() any
+	// OnSelfFenced runs the host-side effects after federation persisted and
+	// applied a STONITH self-fence (assistant, device config, app connections).
+	OnSelfFenced()
 
 	BuildRecord() *Record
 	MeshRebuild()

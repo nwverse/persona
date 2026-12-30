@@ -152,7 +152,7 @@ func (h *peer) startPairedDialer(p db.Peer) {
 	hubID := p.HubID
 	h.mu.Lock()
 	current, paired := h.peers[hubID]
-	if !h.running || h.Host.DRSelfFenced() || h.ctx == nil || h.ctx.Err() != nil || !paired || !samePairing(current, p) {
+	if !h.running || h.drSelfFenced() || h.ctx == nil || h.ctx.Err() != nil || !paired || !samePairing(current, p) {
 		h.mu.Unlock()
 		return
 	}

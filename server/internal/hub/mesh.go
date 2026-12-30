@@ -72,7 +72,7 @@ func (h *Hub) topologyView() *federation.TopologyView { return h.mesh.view.Load(
 // buildRecord is this hub's record as things are now (epoch and rev are set when it is published).
 func (h *Hub) buildRecord() *federation.Record {
 	port, fp, fpNext := h.tlsPins()
-	rec := &federation.Record{HubID: h.hubID(), Name: h.hubName(), Version: h.version, TLSPort: port, FP: fp, FPNext: fpNext, PlainEndpoints: h.peerComponent().PlainEndpoints(), Instance: h.drInstance(), CenterInstance: h.drCenterInstance()}
+	rec := &federation.Record{HubID: h.hubID(), Name: h.hubName(), Version: h.version, TLSPort: port, FP: fp, FPNext: fpNext, PlainEndpoints: h.peerComponent().PlainEndpoints(), Instance: h.peerComponent().DRInstance(), CenterInstance: h.peerComponent().DRCenterInstance()}
 	rec.Endpoints = h.meshEndpoints(false)
 	rec.Neighbors, rec.Center, rec.Term = h.peerComponent().RecordHeader()
 	rec.Machines = h.recordEntries() // how the manager reaches each (devices_link.go)

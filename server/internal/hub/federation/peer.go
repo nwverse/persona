@@ -22,6 +22,9 @@ type peer struct {
 	// the same slot books/listener.
 	Tunnel *TunnelState
 
+	// dr is the disaster-recovery quarantine/self-fence state owned by federation.
+	dr DRBook
+
 	// decodeCfg normalizes a remote machine cfg through the root's concrete
 	// MachineConfig type so it is never retained as map[string]any.
 	decodeCfg MachineCfgDecoder
@@ -70,8 +73,8 @@ type peer struct {
 }
 
 // NewPeer binds a Host, the root tunnel state and the root-owned machine cfg decoder.
-func NewPeer(host Host, tunnel *TunnelState, decodeCfg MachineCfgDecoder) *peer {
-	return &peer{Host: host, Tunnel: tunnel, decodeCfg: decodeCfg}
+func NewPeer(host Host, tunnel *TunnelState, decodeCfg MachineCfgDecoder, dr DRBook) *peer {
+	return &peer{Host: host, Tunnel: tunnel, decodeCfg: decodeCfg, dr: dr}
 }
 
 // TunnelStateView returns the shared tunnel state for root field access.
