@@ -3,8 +3,6 @@ package agyprofiletest_test
 import (
 	"bufio"
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -21,6 +19,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/node"
+	"github.com/nwverse/persona/server/internal/node/agyprofiletest"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/testkit/fakeexe"
@@ -116,10 +115,7 @@ func runFakeAgyProfileACP(args []string) int {
 				}
 			}
 			if text == "BLOCK_GATE_1" && gateAddr != "" {
-				if conn, err := net.Dial("tcp", gateAddr); err == nil {
-					if gateToken != "" {
-						_, _ = io.WriteString(conn, gateToken+"\n")
-					}
+				if conn, err := agyprofiletest.DialFakeAgyGate(gateAddr, gateToken); err == nil {
 					_, _ = io.ReadAll(conn)
 					_ = conn.Close()
 				}
@@ -139,63 +135,6 @@ func runFakeAgyProfileACP(args []string) int {
 		}
 	}
 	return 0
-}
-
-func acceptFakeProfileGateConn(t *testing.T, ln *net.TCPListener, token string, timeout time.Duration) net.Conn {
-	t.Helper()
-	deadline := time.Now().Add(timeout)
-	rejected := 0
-	var lastErr error
-	for {
-		if time.Until(deadline) <= 0 {
-			t.Fatalf("fake profile ACP gate timed out after %s waiting for matching token (rejected %d stray connections; last err: %v)", timeout, rejected, lastErr)
-		}
-		if err := ln.SetDeadline(deadline); err != nil {
-			t.Fatal(err)
-		}
-		conn, err := ln.Accept()
-		if err != nil {
-			var ne net.Error
-			if errors.As(err, &ne) && ne.Timeout() {
-				t.Fatalf("fake profile ACP gate timed out after %s waiting for matching token (rejected %d stray connections; last err: %v)", timeout, rejected, lastErr)
-			}
-			t.Fatal(err)
-		}
-		readTimeout := 250 * time.Millisecond
-		if r := time.Until(deadline); r < readTimeout {
-			readTimeout = r
-		}
-		_ = conn.SetReadDeadline(time.Now().Add(readTimeout))
-		buf := make([]byte, 0, 64)
-		var b [1]byte
-		var readErr error
-		for len(buf) < 256 {
-			n, err := conn.Read(b[:])
-			if n > 0 {
-				if b[0] == '\n' {
-					break
-				}
-				buf = append(buf, b[0])
-			}
-			if err != nil {
-				readErr = err
-				break
-			}
-		}
-		if readErr == nil && len(buf) < 256 && strings.TrimSuffix(string(buf), "\r") == token {
-			_ = conn.SetReadDeadline(time.Time{})
-			return conn
-		}
-		rejected++
-		if readErr != nil {
-			lastErr = readErr
-		} else if len(buf) >= 256 {
-			lastErr = errors.New("handshake exceeded 256 bytes")
-		} else {
-			lastErr = fmt.Errorf("unexpected token (%d bytes)", len(buf))
-		}
-		_ = conn.Close()
-	}
 }
 
 func startNodePeer(t *testing.T, home string) (*rpc.Peer, func()) {
@@ -269,21 +208,12 @@ func TestAgyProfileDisablePatchStopsOnlyItsWorkers(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(realAgy, "settings.json"), []byte(`{"modelProvider":"oauth"}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	gate, err := net.ListenTCP("tcp", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer gate.Close()
-	var tokenBytes [16]byte
-	if _, err := rand.Read(tokenBytes[:]); err != nil {
-		t.Fatal(err)
-	}
-	gateToken := hex.EncodeToString(tokenBytes[:])
+	gate := agyprofiletest.NewFakeAgyGate(t)
 	testBin, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
 	}
-	script := fmt.Sprintf("#!/bin/sh\nexport PERSONA_FAKE_AGY_PROFILE_HELPER=1\nexport FAKE_ACP_GATE_ADDR=%q\nexport FAKE_ACP_GATE_TOKEN=%q\nexec %q -test.run=^TestFakeAgyProfileACPHelper$ -- \"$@\"\n", gate.Addr().String(), gateToken, testBin)
+	script := fmt.Sprintf("#!/bin/sh\nexport PERSONA_FAKE_AGY_PROFILE_HELPER=1\nexport FAKE_ACP_GATE_ADDR=%q\nexport FAKE_ACP_GATE_TOKEN=%q\nexec %q -test.run=^TestFakeAgyProfileACPHelper$ -- \"$@\"\n", gate.Addr(), gate.Token(), testBin)
 	fakeexe.Write(t, filepath.Join(binDir, "agy"), script)
 	rcLine := fmt.Sprintf("export PATH=%q:$PATH\n", binDir)
 	for _, rc := range []string{".zshrc", ".bashrc", ".bash_profile"} {
@@ -328,7 +258,7 @@ func TestAgyProfileDisablePatchStopsOnlyItsWorkers(t *testing.T) {
 		_, err := runModel("agy@work", "BLOCK_GATE_1")
 		finished <- err
 	}()
-	conn := acceptFakeProfileGateConn(t, gate, gateToken, 10*time.Second)
+	conn := gate.Accept(t, agyprofiletest.FakeAgyGateTimeout)
 	defer conn.Close()
 
 	var view assistantwire.AgyProfiles
