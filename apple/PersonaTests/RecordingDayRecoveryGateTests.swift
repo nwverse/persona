@@ -1,5 +1,5 @@
 import Testing
-@testable import PersonaKit
+@testable import Persona
 
 struct RecordingDayRecoveryGateTests {
     @Test func launchArmsEveryLaneOnce() {

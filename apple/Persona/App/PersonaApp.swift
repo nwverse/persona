@@ -2,7 +2,6 @@ import SwiftUI
 import UIKit
 import UserNotifications
 import PersonaWire
-import PersonaKit
 
 @main
 struct PersonaApp: App {
