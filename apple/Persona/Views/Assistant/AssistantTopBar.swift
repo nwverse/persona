@@ -1554,7 +1554,7 @@ nonisolated enum AssistantCopyText {
 
 #if os(iOS)
 /// Keep the title's space while another page or the expanded editor owns input and VoiceOver.
-private struct PhoneHeaderVisibility: ViewModifier {
+struct PhoneHeaderVisibility: ViewModifier {
     @Environment(\.tabIsActive) private var inFront
     @Environment(\.shell) private var shell
 

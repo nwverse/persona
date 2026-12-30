@@ -31,6 +31,20 @@ struct RootView: View {
     #if os(iOS)
     /// The Agents page's New Session sheet (`\.newAgentShown`), here so a fold or an unfold keeps it (#2836).
     @State private var newAgentShown = false
+    @State private var agentCreation: PhoneAgentVisit.Request?
+
+    /// The sheet can survive a tree swap. Freeze the caller's place at presentation, not on redraw.
+    private var newAgentPresentation: Binding<Bool> {
+        Binding(get: { newAgentShown }, set: { shown in
+            if shown && !newAgentShown, model.usesPhoneChats {
+                model.leavePhoneAgentRequest()
+                agentCreation = .init(in: model, group: model.hub?.group ?? "")
+            } else if !shown {
+                agentCreation = nil
+            }
+            newAgentShown = shown
+        })
+    }
     /// The tree this window shows now (`\.shownTree`).
     @State private var shownTree = ShownTree()
     /// Active Place / pushed Agent carryover across `ShellView` <-> `SidebarRoot` fold/unfold swaps (#22225).
@@ -186,18 +200,27 @@ struct RootView: View {
         // The Agents page's New Session, presented here, above the shell / tabs swap: a fold or an unfold while it is open
         // builds the page again, and the sheet went with it, what was typed in it too (#2836). It still goes when something
         // else takes the pages' place (the welcome page after unpairing, an extension's page), as it went with the page.
-        .environment(\.newAgentShown, $newAgentShown)
-        .sheet(isPresented: $newAgentShown) {
-            NewChatView { session in
-                newAgentShown = false
+        .environment(\.newAgentShown, newAgentPresentation)
+        .sheet(isPresented: newAgentPresentation) {
+            NewChatView { [request = agentCreation] session in
+                if let request {
+                    guard newAgentShown, agentCreation == request else { return }
+                    newAgentPresentation.wrappedValue = false
+                    guard request.current(in: model) else { return }
+                } else {
+                    newAgentShown = false
+                }
                 model.selectedTab = .chats
                 model.openChat = session.key
             }
             .id(model.look) // outlives RootView's rebuild for a new look, as Settings' sheet does
         }
+        .onChange(of: agentCreation == nil ? nil : model.phoneChats.scope) { _, _ in
+            if let agentCreation, !agentCreation.ownsResponse(in: model) { newAgentPresentation.wrappedValue = false }
+        }
         .onChange(of: pagesShown) { _, shown in
             if !shown {
-                newAgentShown = false
+                newAgentPresentation.wrappedValue = false
                 foldNav.clearAll()
             }
         }

@@ -1277,7 +1277,11 @@ private struct AttachSheetPresenter: UIViewRepresentable {
         let coordinator = context.coordinator
         coordinator.anchor = view
         guard shown || coordinator.isPresented || coordinator.pendingOpen else { return }
-        coordinator.finish = finish
+        // Keep the finish closure captured when the sheet opened so a pairing change while presented
+        // cannot rebind an in-flight sheet to the replacement account's holder.
+        if !coordinator.isPresented {
+            coordinator.finish = finish
+        }
         let state = coordinator.state
         state.camera = camera
         state.scan = scan
@@ -1813,11 +1817,19 @@ extension ComposerAttachments {
     /// as files to `machine` past them, the ones edited there as edited (and still editable in the strip), videos uploaded
     /// to `machine` as files; a toast says how many could not be read.
     func addPicked(_ picks: AttachPicks, machine: MachineRef, model: AppModel, limits: ImageLimits, dest: String? = nil) async {
+        let owner = model.phoneChats.hasRun ? model.phoneComposerOwnership(for: machine.group) : nil
+        func alive() -> Bool {
+            guard !isInvalidated else { return false }
+            return owner.map { model.isCurrentPhoneComposerOwner($0) } ?? true
+        }
+        guard alive() else { return }
         var failed = 0
         let spill = MessagePhotos.spill(into: files, machine: machine, model: model, dest: dest)
         let uneditedIDs = picks.ids.filter { picks.edited[$0] == nil }
         let fetchedAssets = await AttachLibrary.assets(for: uneditedIDs)
+        guard alive() else { return }
         for id in picks.ids {
+            guard alive() else { return }
             if let edit = picks.edited[id] {
                 await addAsync(edit, model: model, limits: limits, spill: spill)
                 continue
@@ -1825,6 +1837,10 @@ extension ComposerAttachments {
             guard let asset = fetchedAssets[id] else { failed += 1; continue }
             if asset.mediaType == .video {
                 guard let url = await AttachLibrary.movie(asset) else { failed += 1; continue }
+                guard alive() else {
+                    try? FileManager.default.removeItem(at: url.deletingLastPathComponent())
+                    return
+                }
                 videos.start(staged: url, machine: machine, model: model)
             } else {
                 guard let data = await AttachLibrary.pictureData(asset),
@@ -1832,9 +1848,11 @@ extension ComposerAttachments {
                     failed += 1
                     continue
                 }
+                guard alive() else { return }
                 MessagePhotos.addPreencoded(pair.encoded, original: pair.original, to: &images, model: model, limits: limits, spill: spill)
             }
         }
+        guard alive() else { return }
         if failed > 0 {
             model.toast = Toast(String(localized: "Couldn't read \(failed) photos (they may still be downloading from iCloud) [Chat View 5712c0]"), style: .error)
         }

@@ -1451,6 +1451,17 @@ struct NewChatView: View {
             error = String(localized: "Can't reach this computer's hub. Try again later.")
             return
         }
+        #if os(iOS)
+        // A start can finish after a replacement pairing reused both the group and the URL.
+        // Keep delivery on the original account and let a later navigation win independently.
+        let owner = model.usesPhoneChats ? PhoneAgentVisit.Request(in: model, group: ref.group) : nil
+        #endif
+        func sameOwner() -> Bool {
+            #if os(iOS)
+            if let owner { return owner.ownsResponse(in: model) && api.sameSettingsScope(as: model.api(owner.group)) }
+            #endif
+            return true
+        }
         starting = true
         error = nil
         defer { starting = false }
@@ -1467,7 +1478,9 @@ struct NewChatView: View {
                 return
             }
         }
-        guard machineID == setup.machine, !needsAccount else { return }
+        // The root that presented the sheet owns its navigation, independently of an accepted
+        // start. Do not write preferences or adopt the returned row after changing accounts.
+        guard sameOwner(), machineID == setup.machine, !needsAccount else { return }
         do {
             let p = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
             let name = tabName.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1483,6 +1496,7 @@ struct NewChatView: View {
                                                       workspaceID: targetPreset?.workspaceID, host: targetPreset?.host,
                                                       model: sentModel, tabName: name.isEmpty ? nil : name,
                                                       nameHint: nameHint ?? (p.isEmpty ? nil : p), todoID: todoID))
+                    guard sameOwner() else { return }
                     UserDefaults.standard.setPref(launcher, for: .newChatLauncher(machine: machineID))
                     UserDefaults.standard.setPref(cwd, for: .newChatCwd(machine: machineID))
                     record(setup)
@@ -1506,6 +1520,7 @@ struct NewChatView: View {
                                                   model: sentModel, tabName: name.isEmpty ? nil : name,
                                                   nameHint: nameHint ?? (p.isEmpty ? nil : p), todoID: todoID,
                                                   orchestrator: sentOrchestrator))
+                guard sameOwner() else { return }
                 UserDefaults.standard.setPref(launcher, for: .newChatLauncher(machine: machineID))
                 UserDefaults.standard.setPref(cwd, for: .newChatCwd(machine: machineID))
                 record(setup)
@@ -1526,6 +1541,7 @@ struct NewChatView: View {
                                               async: true, nameHint: nameHint ?? (p.isEmpty ? nil : p), todoID: todoID,
                                               ultracode: sendsUltracode ? true : nil,
                                               orchestrator: sentOrchestrator))
+            guard sameOwner() else { return }
             if !unifiedModels {
                 UserDefaults.standard.setPref(launcher, for: .newChatLauncher(machine: machineID))
                 // The remembered effort is Claude Code's: a provider-scoped launcher's start leaves it as it was (#8261).
@@ -1554,6 +1570,7 @@ struct NewChatView: View {
             }
             onStarted(s)
         } catch {
+            guard sameOwner() else { return }
             // A folder can disappear after the sheet opens. Keep the draft
             // and require a new choice instead of resubmitting the same path.
             if (error as? APIError)?.code == "directory_missing", preset == nil,

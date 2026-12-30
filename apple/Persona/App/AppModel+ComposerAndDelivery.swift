@@ -33,7 +33,7 @@ extension AppModel {
 
     var drafts: [SessionKey: String] {
         get { composerDelivery.draftStorage }
-        set { composerDelivery.setAllDrafts(newValue, save: { self.saveDrafts() }, mark: { self.markDrafts() }) }
+        set { composerDelivery.setAllDrafts(newValue, in: self) }
     }
 
     func draftState(_ key: SessionKey) -> ComposerDraftState {
@@ -41,11 +41,21 @@ extension AppModel {
     }
 
     #if os(iOS)
+    typealias TakenPhoneInputs = ComposerDeliveryCoordinator.TakenPhoneInputs
+
+    func reconcileBootComposerOwnership() {
+        composerDelivery.reconcileBootComposerOwnership(in: self)
+    }
+
     func takePhoneInputs(in group: String) -> PhoneChatResume.SavedInputs {
         composerDelivery.takePhoneInputs(in: group, model: self)
     }
 
-    func restorePhoneInputs(_ saved: PhoneChatResume.SavedInputs, group: String, excluding edited: Set<SessionKey>) {
+    func takePhoneInputsForReplacement(in group: String) -> TakenPhoneInputs {
+        composerDelivery.takePhoneInputsForReplacement(in: group, model: self)
+    }
+
+    func restorePhoneInputs(_ saved: PhoneChatResume.SavedInputs, group: String, excluding edited: PhoneChatResume.EditedInputs) {
         composerDelivery.restorePhoneInputs(saved, group: group, excluding: edited, in: self)
     }
     #endif
@@ -55,11 +65,11 @@ extension AppModel {
     }
 
     func setComposerContexts(_ refs: [ContextRef], for key: SessionKey) {
-        composerDelivery.setComposerContexts(refs, for: key)
+        composerDelivery.setComposerContexts(refs, for: key, in: self)
     }
 
     func setComposerComments(_ comments: [MessageComment], for key: SessionKey) {
-        composerDelivery.setComposerComments(comments, for: key)
+        composerDelivery.setComposerComments(comments, for: key, in: self)
     }
 
     func clearAllComposerDrafts() {

@@ -545,6 +545,9 @@ extension AppModel {
             try await api.deleteSession(key)
             if let list = sessionsByMachine[key.machineRef] { sessionsByMachine[key.machineRef] = list.filter { $0.key != key } }
             if let list = pendingSessions[key.machineRef] { pendingSessions[key.machineRef] = list.filter { $0.key != key } }
+            #if os(iOS)
+            phoneChats.agents.forget(key)
+            #endif
             deletedSession = key
             toast = Toast(String(localized: "Chat deleted"), style: .success)
             Haptics.success()

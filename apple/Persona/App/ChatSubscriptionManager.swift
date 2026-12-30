@@ -211,7 +211,13 @@ final class ChatSubscriptionManager {
         } else {
             revealChild = nil
         }
-        if latestAnswer { model.latestAnswerFor = key }
+        if latestAnswer {
+            #if os(iOS)
+            // Two Done taps can name the same key. Retire the first before publishing the second.
+            if model.usesPhoneChats, model.session(key)?.assistant != true { model.phoneChats.agents.discardDelivery(in: model) }
+            #endif
+            model.latestAnswerFor = key
+        }
         if model.session(key)?.assistant == true {
             model.openAssistantConversation(key)
         } else {
@@ -275,6 +281,9 @@ final class ChatSubscriptionManager {
         if presenceChanged, model.interactionStore.hasAnyInteractionsOrGroups {
             model.refreshInteractionCells()
         }
+        #if os(iOS)
+        if row != nil { model.phoneChats.agents.reconcile(in: model) }
+        #endif
     }
 
     func releaseUnheldDetail(_ key: SessionKey, in model: AppModel) {
@@ -416,8 +425,14 @@ final class ChatSubscriptionManager {
 
     func loadSessionDetail(_ key: SessionKey, api: APIClient, listHint: String?, read: AppModel.DetailRead, in model: AppModel) async {
         let generation = read.listGeneration
+        #if os(iOS)
+        let account = model.usesPhoneChats ? model.phoneAccount(in: key.group) : nil
+        #endif
         func current() -> Bool {
-            !Task.isCancelled && detailReads[key] === read && generation == read.listGeneration
+            #if os(iOS)
+            if let account, model.phoneAccount(in: key.group) != account || !api.sameSettingsScope(as: model.api(key.group)) { return false }
+            #endif
+            return !Task.isCancelled && detailReads[key] === read && generation == read.listGeneration
                 && model.api(key.group)?.config.url == api.config.url && !model.isDeletedConversation(key)
         }
         #if canImport(PersonaAgentSwitch)
@@ -437,10 +452,16 @@ final class ChatSubscriptionManager {
                 }
                 noteMissingSessionDetail(key, openChat: model.openChat, visibleSession: model.visibleSession)
                 #if os(iOS)
-                if answer.hidden || answer.confirmedMissing { model.phoneChats.fallBack(from: key, in: model) }
+                if answer.hidden || answer.confirmedMissing {
+                    model.phoneChats.fallBack(from: key, in: model)
+                    model.phoneChats.agents.forget(key)
+                }
                 #endif
                 return
             }
+            #if os(iOS)
+            if full.unlisted || full.isArchivedAgent { model.phoneChats.agents.invalidateRestoration(of: key) }
+            #endif
             if full.unlisted {
                 if retainedSessionKeys.contains(key) { dropRetainedSessionRow(key, in: model) }
                 if isSubscribed(key) || model.openChat == key || model.visibleSession == key || model.currentStore == key {

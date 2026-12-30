@@ -148,7 +148,7 @@ extension ChatView {
     /// list scrolls under it.
     var headerRoom: CGFloat {
         #if os(iOS)
-        if compactFloatingActive {
+        if compactFloatingInputs.showsFloatingHeader {
             return CompactFloatingChromeMetrics.topScrollRoom + (style == .assistant ? topExtra : 0)
         }
         #endif

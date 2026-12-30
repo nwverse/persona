@@ -273,6 +273,9 @@ final class FileAttachments {
         let machine: MachineRef
         var dest: String?
         let model: AppModel
+        #if os(iOS)
+        let phoneOwner: AppModel.PhoneComposerOwnership?
+        #endif
     }
 
     private(set) var items: [Item] = []
@@ -280,6 +283,19 @@ final class FileAttachments {
     /// Each item's private copy (`FileUploads.stage`), kept until it is on the machine so a failed one can go again.
     @ObservationIgnored private var copies: [UUID: URL] = [:]
     @ObservationIgnored private var tasks: [UUID: Task<Void, Never>] = [:]
+    @ObservationIgnored private(set) var isInvalidated = false
+
+    /// Cancels all active and queued uploads and blocks any future starts or retries on this retired holder.
+    func invalidate() {
+        guard !isInvalidated else { return }
+        isInvalidated = true
+        let running = tasks.values
+        tasks.removeAll()
+        for task in running { task.cancel() }
+        let jobIDs = Array(jobs.keys)
+        items.removeAll()
+        for id in jobIDs { drop(id) }
+    }
 
     /// The files on the machine, in the order picked: what the message carries.
     var ready: [AttachedFile] { items.compactMap(\.file) }
@@ -294,6 +310,10 @@ final class FileAttachments {
     /// `owned`: the app's own copies, each in a directory of its own (a scan's PDF, DEBUG files), deleted with it once
     /// on the machine or removed.
     func start(_ urls: [URL], machine: MachineRef, model: AppModel, dest: String? = nil, owned: Bool = false) {
+        guard !isInvalidated else {
+            if owned { urls.forEach(Self.discardOwned) }
+            return
+        }
         let features = model.features(machine.group)
         if !features.isEmpty, !features.contains("file_upload") {
             model.toast = Toast(String(localized: "The hub is too old to receive files. Update the hub and try again."), style: .error)
@@ -306,11 +326,19 @@ final class FileAttachments {
             model.toast = Toast(String(localized: "Up to \(Self.most) files in one message"), style: .error)
             if owned { urls.dropFirst(room).forEach(Self.discardOwned) }
         }
+        #if os(iOS)
+        let phoneOwner = model.phoneChats.hasRun ? model.phoneComposerOwnership(for: machine.group) : nil
+        #endif
         for url in urls.prefix(room) {
             let scoped = !owned && url.startAccessingSecurityScopedResource()
             let item = Item(name: url.lastPathComponent, size: 0) // its size is read off the main actor (`run`)
             items.append(item)
+            #if os(iOS)
+            jobs[item.id] = Job(url: url, scoped: scoped, owned: owned, machine: machine, dest: dest, model: model,
+                                phoneOwner: phoneOwner)
+            #else
             jobs[item.id] = Job(url: url, scoped: scoped, owned: owned, machine: machine, dest: dest, model: model)
+            #endif
         }
         pump()
     }
@@ -338,7 +366,13 @@ final class FileAttachments {
 
     /// A failed one goes again, from the copy already made.
     func retry(_ id: UUID) {
-        guard let i = items.firstIndex(where: { $0.id == id }), items[i].step == .failed else { return }
+        guard !isInvalidated, let i = items.firstIndex(where: { $0.id == id }), items[i].step == .failed else { return }
+        #if os(iOS)
+        if let job = jobs[id], let owner = job.phoneOwner, !job.model.isCurrentPhoneComposerOwner(owner) {
+            remove(id)
+            return
+        }
+        #endif
         items[i].step = .waiting
         items[i].sent = 0
         items[i].problem = nil
@@ -370,6 +404,7 @@ final class FileAttachments {
 
     /// Starts the next waiting ones while fewer than `together` are on their way.
     private func pump() {
+        guard !isInvalidated else { return }
         while tasks.count < Self.together,
               let next = items.first(where: { $0.step == .waiting && tasks[$0.id] == nil && jobs[$0.id] != nil }) {
             let id = next.id
@@ -382,13 +417,21 @@ final class FileAttachments {
         }
     }
 
+    private func ownerCurrent(for job: Job) -> Bool {
+        guard !isInvalidated else { return false }
+        #if os(iOS)
+        if let owner = job.phoneOwner, !job.model.isCurrentPhoneComposerOwner(owner) { return false }
+        #endif
+        return true
+    }
+
     nonisolated static func isMovie(_ url: URL) -> Bool {
         guard let type = UTType(filenameExtension: url.pathExtension) else { return false }
         return type.conforms(to: .movie) || type.conforms(to: .video)
     }
 
     private func run(_ id: UUID) async {
-        guard let job = jobs[id], var name = items.first(where: { $0.id == id })?.name else { return }
+        guard let job = jobs[id], ownerCurrent(for: job), var name = items.first(where: { $0.id == id })?.name else { return }
         do {
             let copy: URL
             if let made = copies[id] {
@@ -399,6 +442,7 @@ final class FileAttachments {
                 }
                 let picked = await Self.size(of: job.url)
                 try Task.checkCancellation()
+                guard ownerCurrent(for: job) else { return }
                 if picked > FileUploads.limit, !Self.isMovie(job.url) {
                     let size = picked.storageText
                     job.model.toast = Toast(String(localized: "“\(name)” is \(size), over the 200 MB limit, and can't be sent"), style: .error)
@@ -412,13 +456,14 @@ final class FileAttachments {
                 } else {
                     copy = try await FileUploads.stage(job.url)
                 }
-                guard jobs[id] != nil else { // removed while it was being copied
+                guard jobs[id] != nil, ownerCurrent(for: job) else { // removed or pairing changed while copying
                     if !job.owned { try? FileManager.default.removeItem(at: copy.deletingLastPathComponent()) }
                     return
                 }
                 copies[id] = copy
             }
             try Task.checkCancellation()
+            guard ownerCurrent(for: job) else { return }
             // A provider may not know the size until the copy is local.
             var upload = job.fitted ?? copy
             var size = await Self.size(of: upload)
@@ -426,12 +471,14 @@ final class FileAttachments {
                 update(id) { $0.step = .waiting }
                 upload = try await VideoPrep.fit(copy, limit: FileUploads.limit) { _ in }
                 try Task.checkCancellation()
+                guard ownerCurrent(for: job) else { return }
                 jobs[id]?.fitted = upload
                 name = upload.lastPathComponent
                 size = await Self.size(of: upload)
                 update(id) { $0.name = name; $0.step = .uploading }
             }
             try Task.checkCancellation()
+            guard ownerCurrent(for: job) else { return }
             if size > 0 { update(id) { $0.size = size } }
             guard let api = job.model.api(job.machine.group) else {
                 throw APIError(status: 0, message: String(localized: "Not connected to the hub [App Model 93d955]"))
@@ -444,11 +491,12 @@ final class FileAttachments {
                 out = try await api.upload(file: upload, name: name, machine: job.machine.id, dest: job.dest, progress: progress)
             } catch let refused where job.dest == "attachment" && Self.refusedDest(refused) {
                 try Task.checkCancellation()
+                guard ownerCurrent(for: job) else { return }
                 jobs[id]?.dest = nil
                 out = try await api.upload(file: upload, name: name, machine: job.machine.id, dest: nil, progress: progress)
             }
             try Task.checkCancellation()
-            guard jobs[id] != nil else { return }
+            guard jobs[id] != nil, ownerCurrent(for: job) else { return }
             update(id) {
                 $0.step = .ready
                 $0.file = AttachedFile(kind: "file", path: out.path, name: name, size: out.size > 0 ? out.size : $0.size)
@@ -456,7 +504,7 @@ final class FileAttachments {
             drop(id) // on the machine: the copy and the picked file are no longer needed
             if !busy { Haptics.tap() }
         } catch {
-            guard jobs[id] != nil, !Task.isCancelled else { return } // removed
+            guard jobs[id] != nil, !Task.isCancelled, ownerCurrent(for: job) else { return } // removed or pairing changed
             let message = error as? VideoPrep.Failure == .tooLong
                 ? VideoAttachments.message(error, name: name, duration: nil)
                 : FileUploads.message(error, name: name)

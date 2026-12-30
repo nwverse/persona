@@ -109,7 +109,15 @@ struct Composer: View, Equatable {
     /// handler right after the open @ list's word picks its row, and the draft keeps what it was (`MentionMenuKeys`).
     var textBinding: Binding<String> {
         let draft = draftState
+        #if os(iOS)
+        let owner = model.phoneChats.hasRun ? model.phoneComposerOwnership(for: key.group) : nil
+        return Binding(get: { draft.text }, set: { new in
+            if let owner, !model.isCurrentPhoneComposerOwner(owner) { return }
+            applyTypedDraft(new)
+        })
+        #else
         return Binding(get: { draft.text }, set: { applyTypedDraft($0) })
+        #endif
     }
     /// The failure notice Retry was tapped on: its note stays hidden (the host takes Continue, the list follows).
     @State var retried: String?
@@ -279,11 +287,27 @@ struct Composer: View, Equatable {
     }
 
     var contexts: Binding<[ContextRef]> {
+        #if os(iOS)
+        let owner = model.phoneChats.hasRun ? model.phoneComposerOwnership(for: key.group) : nil
+        return Binding(get: { model.composerContexts[key] ?? [] }, set: { new in
+            if let owner, !model.isCurrentPhoneComposerOwner(owner) { return }
+            model.setComposerContexts(new, for: key)
+        })
+        #else
         Binding(get: { model.composerContexts[key] ?? [] }, set: { model.setComposerContexts($0, for: key) })
+        #endif
     }
 
     var comments: Binding<[MessageComment]> {
+        #if os(iOS)
+        let owner = model.phoneChats.hasRun ? model.phoneComposerOwnership(for: key.group) : nil
+        return Binding(get: { model.composerComments[key] ?? [] }, set: { new in
+            if let owner, !model.isCurrentPhoneComposerOwner(owner) { return }
+            model.setComposerComments(new, for: key)
+        })
+        #else
         Binding(get: { model.composerComments[key] ?? [] }, set: { model.setComposerComments($0, for: key) })
+        #endif
     }
 
     /// The notes over the box, the attachments and the box itself (`body` adds what happens around them). In a voice
@@ -469,9 +493,15 @@ struct Composer: View, Equatable {
                     .transition(.opacity)
             } else {
                 #if os(iOS)
+                // Capture the group's pairing owner when building the host so callbacks queued across a pairing
+                // replacement (including a fast A -> B -> A round-trip on the same key) cannot write or send into it.
+                let composerOwner = model.phoneChats.hasRun ? model.phoneComposerOwnership(for: key.group) : nil
                 // On iOS `ChatComposerKind.card` is always `true`, so iOS compiles directly to `ComposerShellHost`
                 // without retaining unreachable `PromptComposer` / `ComposerRow` branches.
-                ComposerShellHost(draft: draftState, selectionBox: selectionBox, writeDraft: { applyTypedDraft($0) },
+                ComposerShellHost(draft: draftState, selectionBox: selectionBox, writeDraft: { new in
+                    if let composerOwner, !model.isCurrentPhoneComposerOwner(composerOwner) { return }
+                    applyTypedDraft(new)
+                },
                                   placeholder: showQueueHint ? String(localized: "Add a note (queued)")
                                       : (suggestion ?? assistantPlaceholder),
                                   showsFieldHoldPrompt: !showQueueHint && suggestion == nil,
@@ -494,8 +524,11 @@ struct Composer: View, Equatable {
                                           controller.isDictating = active
                                       }
                                   },
-                                  pasteImage: { add($0) },
-                                  send: { deliverOrGate() }) {
+                                  pasteImage: { img in
+                                      if let composerOwner, !model.isCurrentPhoneComposerOwner(composerOwner) { return }
+                                      add(img)
+                                  },
+                                  send: { deliverOrGate(owner: composerOwner) }) {
                     // The iPhone's tap opens the panel, its touch and hold this menu; the iPad's + is the menu, with
                     // Photos and Files first.
                     let filesPlacement = composerPlacement?.deviceVisibility(of: ComposerActionPlacement.attachLocal.id)
@@ -825,8 +858,17 @@ struct Composer: View, Equatable {
     }
 
     private var composerSheetsAndSyncModifier: ComposerSheetsAndSyncModifier {
+        #if os(iOS)
+        let captureOwner = model.phoneChats.hasRun ? model.phoneComposerOwnership(for: key.group) : nil
+        let captureHeld = held
+        let captureAddImage: (UIImage) -> Void = { add($0, into: captureHeld, owner: captureOwner) }
+        let captureAddScan: ([UIImage]) -> Void = { addScan($0, into: captureHeld, owner: captureOwner) }
+        #else
+        let captureAddImage: (UIImage) -> Void = { add($0) }
+        let captureAddScan: ([UIImage]) -> Void = { addScan($0) }
+        #endif
         #if canImport(PersonaAgentSwitch)
-        ComposerSheetsAndSyncModifier(
+        return ComposerSheetsAndSyncModifier(
             key: key,
             files: files,
             uploadDest: uploadDest,
@@ -841,14 +883,14 @@ struct Composer: View, Equatable {
             assistantModelTaskID: assistantModelTaskID(),
             refreshAssistantModels: { await refreshAssistantModels() },
             picks: picks,
-            loadPicks: { await load($0) },
+            launchPicks: { _ = launchPhotoLoad($0) },
             covered: covered,
-            addImage: { add($0) },
-            addScan: { addScan($0) },
+            addImage: captureAddImage,
+            addScan: captureAddScan,
             setFocused: { focused = $0 }
         )
         #else
-        ComposerSheetsAndSyncModifier(
+        return ComposerSheetsAndSyncModifier(
             key: key,
             files: files,
             uploadDest: uploadDest,
@@ -862,10 +904,10 @@ struct Composer: View, Equatable {
             assistantModelTaskID: assistantModelTaskID(),
             refreshAssistantModels: { await refreshAssistantModels() },
             picks: picks,
-            loadPicks: { await load($0) },
+            launchPicks: { _ = launchPhotoLoad($0) },
             covered: covered,
-            addImage: { add($0) },
-            addScan: { addScan($0) },
+            addImage: captureAddImage,
+            addScan: captureAddScan,
             setFocused: { focused = $0 }
         )
         #endif

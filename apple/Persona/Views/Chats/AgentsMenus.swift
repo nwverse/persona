@@ -85,14 +85,19 @@ struct AgentsListMenu: View {
         func toggleHiddenSessions() { toggleHidden() }
     }
 
-    @StoredValue("dev.machineFilter") private var machineFilter = ""
-    @StoredValue(HubFilter.key) private var storedHubFilter = ""
+    private var machineFilter: Binding<String> { model.agentListFilters.selection(model, phone: phoneDirectory != nil) }
     /// The group the list shows when narrowed: the current hub's (`HubFilter.shown`, #11657).
-    private var hubFilter: String { HubFilter.shown(storedHubFilter, current: model.hub?.group) }
+    private var hubFilter: String { model.agentListFilters.hub(model, phone: phoneDirectory != nil) }
     @StoredValue("dev.grouping") private var grouping: DevGrouping = .standard
     /// The grouping the list shows: a stored By To-do is By Project on a hub without todos (`DevGrouping.resolved`).
-    private var shownGrouping: DevGrouping { DevGrouping.resolvedNow(grouping) }
-    private var groupingChoice: Binding<DevGrouping> { Binding(get: { shownGrouping }, set: { grouping = $0 }) }
+    @Environment(\.phoneAgentDirectory) private var phoneDirectory
+    private var shownGrouping: DevGrouping { DevGrouping.resolvedNow(phoneDirectory?.grouping ?? grouping) }
+    private var groupingChoice: Binding<DevGrouping> {
+        Binding(get: { shownGrouping }, set: { choice in
+            if let phoneDirectory { phoneDirectory.grouping = choice; phoneDirectory.highlights = false }
+            else { grouping = choice }
+        })
+    }
     @StoredValue("dev.sort") private var storedSort: AgentSort = .state
     /// The hub's order where it keeps one, which a choice saves there for every device (#21953); else this device's.
     private var sortStore: AgentsDisplayStore? { model.isDemo ? nil : model.hub?.agentsDisplay }
@@ -178,7 +183,8 @@ struct AgentsListMenu: View {
     @ViewBuilder private var menu: some View {
         let scope = model.assistantScope
         let machines = model.machineChoices.filter { scope.has($0.manager, group: $0.group) }
-        let chosen = machines.first { $0.id == machineFilter }
+        let picked = machineFilter.wrappedValue
+        let chosen = machines.first { $0.id == picked }
         let hub = model.isMultiHub ? HubFilter.group(hubFilter).map { model.groupName($0) } : nil
         if inline {
             items(machines)
@@ -240,8 +246,7 @@ struct AgentsListMenu: View {
                 // group is the current hub (#11657): picking it here makes it current, so Persona's sidebar, the Inbox and
                 // the hub's settings show it too; All Hubs leaves the current hub as it is.
                 Picker("hub", selection: Binding(get: { hubFilter }, set: { pick in
-                    storedHubFilter = pick
-                    machineFilter = ""
+                    model.agentListFilters.chooseHub(pick, phone: phoneDirectory != nil)
                     if let g = HubFilter.group(pick) { model.selectHub(g) }
                 })) {
                     Label("All Hubs", systemImage: Theme.Icon.hubGroup).tag("")
@@ -258,7 +263,7 @@ struct AgentsListMenu: View {
             Button(actions.showingHidden ? String(localized: "Hide directory matches") : String(localized: "Show hidden sessions")) {
                 actions.toggleHiddenSessions()
             }.lineLimit(1)
-            Picker("Machines", selection: $machineFilter) {
+            Picker("Machines", selection: machineFilter) {
                 Label("All Machines", systemImage: Theme.Icon.allMachines).tag("")
                 ForEach(machines.filter { m in HubFilter.matches(hubFilter, MachineRef(path: m.id).group) }) { m in
                     Label(m.name, systemImage: m.symbol).tag(m.id)
@@ -556,13 +561,17 @@ struct AgentsGroupingMenu: View, Equatable {
     nonisolated static func == (a: Self, b: Self) -> Bool { a.iconOnly == b.iconOnly }
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @StoredValue("dev.grouping") private var grouping: DevGrouping = .standard
-    private var shown: DevGrouping { DevGrouping.resolvedNow(grouping) }
+    @Environment(\.phoneAgentDirectory) private var phoneDirectory
+    private var shown: DevGrouping { DevGrouping.resolvedNow(phoneDirectory?.grouping ?? grouping) }
 
     var body: some View {
         Menu {
             Picker("Group By [Agents Menus 399ee6]", selection: Binding(get: { shown }, set: { g in
                 Haptics.tap()
-                withAnimation(reduceMotion ? nil : Theme.Motion.layout) { grouping = g }
+                withAnimation(reduceMotion ? nil : Theme.Motion.layout) {
+                    if let phoneDirectory { phoneDirectory.grouping = g; phoneDirectory.highlights = false }
+                    else { grouping = g }
+                }
             })) {
                 ForEach(DevGrouping.offeredNow) { g in
                     Label(g.title, systemImage: g.symbol).tag(g)

@@ -271,6 +271,9 @@ extension ChatView {
     /// `scrollTo(edge: .bottom)`, which trusts the lazy stack's estimated height and can land in unrendered space.
     /// Lands on the entry target once its line exists (the cache or the first page may not hold it yet).
     func landEntry(_ lines: [ChatLine]) {
+        #if os(iOS)
+        if retireStalePhoneEntry() || phoneEntry?.queued != nil { return }
+        #endif
         guard scratch.presentationActive, let target = entry, !lines.isEmpty || (store.clearFloorSeq != nil && store.backlogBuilt) else { return }
         var id: String?
         switch target {
@@ -281,8 +284,8 @@ extension ChatView {
             // A hub link's or a search result's message (#6284): brought to the middle and lit up as a quote's is, a
             // little longer, as the chat has just opened (`landingHold`); further up than what is loaded, older pages
             // the same way as for a saved place; not found, the chat stays at the newest.
-            if jumpToMessage(item, hold: Theme.Quote.landingHold, opening: questionReadOpening) {
-                entry = nil
+            if jumpToMessage(item, hold: Theme.Quote.landingHold, opening: questionReadOpening, stillMatches: entryStillCurrent) {
+                entryQueued()
             } else if store.backlogBuilt {
                 #if os(iOS)
                 if store.clearFloorSeq != nil {
@@ -303,7 +306,7 @@ extension ChatView {
             // Not in what is loaded: older pages as for a link; none at all, the chat stays at its newest.
             guard store.backlogBuilt else { return }
             if let item = CardSource.source(for: card, in: store.items) {
-                entry = .message(item)
+                entryTarget = .message(item) // keep the card's entry owner while resolving its message
                 landEntry(lines)
             } else if !(card.toolUseID ?? "").isEmpty, store.hasMore, scratch.entryPages < Self.entryPageLimit {
                 searchOlderForEntry() // a card without an id takes the newest question loaded, never an older page's
@@ -320,9 +323,10 @@ extension ChatView {
                     model.toast = Toast(String(localized: "The original message is unavailable."))
                     return
                 }
+                let current = entryStillCurrent
                 if jumpToMessage(source.item, hold: Theme.Quote.landingHold, opening: questionReadOpening, stillMatches: {
-                    shownKey == jump.key && store.items.contains(where: source.matches)
-                }) { entry = nil; return }
+                    current?() != false && shownKey == jump.key && store.items.contains(where: source.matches)
+                }) { entryQueued(); return }
             }
             if store.backlogBuilt {
                 if store.clearFloorSeq != nil {
@@ -355,12 +359,13 @@ extension ChatView {
             }
         }
         guard let id else { return }
-        entry = nil
         setFollow { $0.land() }
         if target == .latestAnswer, let i = lines.lastIndex(where: \.isInput) {
-            landUnderInput(lines[i].id)
+            landUnderInput(lines[i].id, stillCurrent: entryStillCurrent)
+            entryQueued()
             return
         }
+        entry = nil
         scratch.landingSpan = nil
         pin.touched = false
         land(on: id) {
@@ -388,21 +393,26 @@ extension ChatView {
     /// One older page for the saved place, then the look again once its lines are built. A page that fails or brings
     /// nothing ends the search (stay at the newest), as does leaving for another chat; each wait gives up after 10 s.
     func searchOlderForEntry() {
-        guard !scratch.entrySearching else { return }
-        scratch.entrySearching = true
+        // The next target can already be waiting for a different older page. Never let a
+        // superseded read's defer clear that target's lock.
+        let current = entryStillCurrent
+        guard let search = scratch.entrySearch.begin(generation: jumpRun.generation, targeted: current != nil) else { return }
         scratch.entryPages += 1
         let store = store, key = shownKey, generation = jumpRun.generation
         Task { @MainActor in
-            defer { scratch.entrySearching = false }
+            defer { scratch.entrySearch.finish(search) }
             let deadline = ContinuousClock.now + .seconds(10)
             while store.isLoadingOlder, ContinuousClock.now < deadline { try? await Task.sleep(for: .milliseconds(50)) }
+            if current != nil {
+                guard current?() == true, generation == jumpRun.generation, shownKey == key, entry != nil else { return }
+            }
             let before = store.items.count
             let loaded = await model.loadOlder(key, turns: Self.entryPageTurns)
-            guard generation == jumpRun.generation, shownKey == key, entry != nil else { return } // another chat, or the user took the list
+            guard generation == jumpRun.generation, shownKey == key, entry != nil, current?() != false else { return }
             guard loaded, store.items.count > before else { entry = nil; return }
             while store.isRebuilding, ContinuousClock.now < deadline + .seconds(10) { try? await Task.sleep(for: .milliseconds(20)) }
             guard generation == jumpRun.generation else { return }
-            scratch.entrySearching = false
+            scratch.entrySearch.finish(search)
             landEntry(currentLines())
         }
     }
@@ -413,7 +423,34 @@ extension ChatView {
         jumpRun.land(action)
     }
 
-    func invalidateScrollWork() {
+    /// `land` yields before it can move the transcript. Keep only an explicit phone target
+    /// through that gap. Other entries are consumed on scheduling, just as before.
+    func entryQueued() {
+        #if os(iOS)
+        if phoneEntry != nil {
+            phoneEntry?.queued = jumpRun.generation
+            return
+        }
+        #endif
+        entry = nil
+    }
+
+    func wroteEntryPosition() {
+        #if os(iOS)
+        if phoneEntry?.queued == jumpRun.generation { entry = nil }
+        #endif
+    }
+
+    func invalidateScrollWork(suspending: Bool = false) {
+        #if os(iOS)
+        if let phoneEntry, phoneEntry.queued != nil {
+            if suspending, let retry = phoneEntry.interrupted(generation: jumpRun.generation, pane: pane, for: key, in: model) {
+                self.phoneEntry = retry
+            } else {
+                entry = nil
+            }
+        }
+        #endif
         jumpRun.cancel()
         if landing != nil { landing = nil }
         if follow.mode == .landing { setFollow { $0.landed() } }
@@ -810,16 +847,18 @@ extension ChatView {
     static let inputTail: CGFloat = 34
 
     /// A finished turn you have not seen: your message's last line at the top of the page, the agent's answer under it.
-    /// Jumps to the message, then moves by what is measured (rows not drawn yet only have estimated heights). The
-    /// header folds to its slim bar at once (you came to read; it would fold a moment later anyway and uncover more of
-    /// your message), so the page is laid out against the slim bar.
-    func landUnderInput(_ input: String) {
+    /// Jumps to the message, then moves by what is measured (rows not drawn yet only have estimated heights).
+    /// Clear the ordinary header's slim bar or the full, fixed Agent row on the phone.
+    func landUnderInput(_ input: String, stillCurrent: (() -> Bool)?) {
         scratch.landingSpan = nil
         pin.touched = false
         land(on: input) {
+            guard stillCurrent?() != false else { invalidateScrollWork(); return }
             position.scrollTo(id: input, anchor: .bottomLeading)
+            wroteEntryPosition()
             for n in 0..<8 {
                 try await Task.sleep(for: .milliseconds(60))
+                guard stillCurrent?() != false else { invalidateScrollWork(); return }
                 if n == 1 { hideChrome() } // once the header has measured itself
                 guard let bottom = scratch.landingSpan?.upperBound, scratch.listFrame.height > 0 else { continue }
                 let want = scratch.listFrame.minY + (style == .dev ? (sideBars ? sideHeaderHeight : chrome.settledHeight) : AssistantTopBar.room(railEdge) + topExtra) + Self.inputTail
@@ -1573,8 +1612,8 @@ extension ChatView {
 
     /// How the chat draws (#1666): the new conversation layout in Persona's conversations on iPhone and iPad.
     var layout: ChatLayout {
-        var layout = ChatLayoutSettings.shared.layout(assistant: style == .assistant)
-        layout.reading = layout.on && !backgroundActivity && shell?.phoneChats == true
+        var layout = ChatLayoutSettings.shared.layout(assistant: style == .assistant, phoneAgent: phoneAgent)
+        if layout.on { layout.reading = !backgroundActivity && shell?.phoneChats == true }
         return layout
     }
 
@@ -2601,7 +2640,7 @@ extension ChatView {
         #if os(iOS)
         handleCompactFloatingDrag(delta: delta)
         #endif
-        guard style == .dev, pane == .chat, scratch.userDragging, delta != 0 else { return }
+        guard !phoneAgentRoot, style == .dev, pane == .chat, scratch.userDragging, delta != 0 else { return }
         scratch.lastActivity = .now
         let folded = min(max(chrome.collapse - delta, 0), chrome.maxCollapse)
         guard folded != chrome.collapse else { return }
@@ -2623,8 +2662,8 @@ extension ChatView {
             #endif
             if !entered { // only on entry: coming back from a full-screen cover must not move what you were reading
                 entered = true
-                if takeMessageJump() {
-                    // opened from a hub link to one of its messages (#2696): that message, not the newest
+                if hasPhoneLanding || takeMessageJump() {
+                    // The phone target is taken when the transcript is in front, before the unread fallback.
                 } else if style == .dev, session?.state == .unread || takeLatestAnswer() || Self.debugAsUnread {
                     entry = .latestAnswer // finished, not seen (or opened from its notification): the latest answer from its start
                 } else if let saved = savedReadPosition() {
@@ -2633,12 +2672,15 @@ extension ChatView {
                     #endif
                     entry = .line(saved) // where you left off (Persona's conversations too, #1666)
                 }
+                #if os(iOS)
+                deliverPhoneLanding()
+                #endif
                 settleAtEnd()
                 #if DEBUG && os(iOS)
                 if style == .assistant, Self.debugEdgeScrub > 0 { Task { await showEdgeScrub(Self.debugEdgeScrub) } }
                 #endif
             }
-            if style == .dev { model.rememberAgentVisit(key) }
+            if style == .dev && !phoneAgentRoot { model.rememberAgentVisit(key) }
             #if DEBUG
             if UserDefaults.standard.bool(forKey: "openTerminalPane") { openTerminal() }
             if UserDefaults.standard.bool(forKey: "openSpaceFromChat") { // chat → its space page

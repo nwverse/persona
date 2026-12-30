@@ -69,6 +69,22 @@ import SwiftUI
     /// The Tab Bar layout (#24480, `NavigationLayout.tabs`): the places lie along the foot, a tap switches them and the
     /// strip pages between them in the bar's order (`slot(for:)`). Off, the shell is the Separate layout's strip as it was.
     var phoneChats = false
+    /// Non-chat destinations picked from the full-width Agents drawer go on the page's existing stack.
+    /// Lazily instantiated on first access so `ShellState()` stays zero-cost on launch (P3).
+    private var _phoneAgentPath: NavigationPath?
+    var phoneAgentPath: NavigationPath {
+        get { _phoneAgentPath ?? NavigationPath() }
+        set { _phoneAgentPath = newValue.isEmpty ? nil : newValue }
+    }
+    #if os(iOS)
+    @ObservationIgnored private var _phoneDirectory: PhoneAgentDirectory?
+    var phoneDirectory: PhoneAgentDirectory {
+        if let existing = _phoneDirectory { return existing }
+        let created = PhoneAgentDirectory()
+        _phoneDirectory = created
+        return created
+    }
+    #endif
     var phoneEditorOpen = false
     var editingBar = false
     var tabBar = false {
@@ -322,6 +338,24 @@ import SwiftUI
     /// Keep a direct route out of a covered tab separate from a person's tap on an existing destination.
     func pick(_ choice: ShellTabChoice) {
         Keyboard.dismiss()
+        #if os(iOS)
+        if phoneChats {
+            switch choice {
+            case .more, .pin: model?.leavePhoneAgentRequest()
+            case .page: break // An actual tab change invalidates its requests in selectedTab.
+            }
+        }
+        if phoneChats, choice == .page(1), !phoneAgentPath.isEmpty {
+            phoneAgentPath = NavigationPath()
+        }
+        if phoneChats, case .page(1) = choice, page == 1, !isCoveringTab, let model {
+            // Reselecting the visible destination explicitly asks for the list. Coming back from
+            // More is an entry, even though More leaves selectedTab unchanged underneath it.
+            model.leavePhoneAgentRequest()
+            if model.phoneChats.agents.selected != nil { drawer.open() }
+            return
+        }
+        #endif
         if case .page(1) = choice { model?.selectHomeTab(.chats) }
         if case .page(0) = choice, !chatAtRoot { model?.assistantReveal += 1 }
         choice.apply(to: self)

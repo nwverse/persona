@@ -514,15 +514,46 @@ extension AppModel {
 
     nonisolated private static let draftsName = "drafts"
 
+    nonisolated static func savedDraftRecords(in folder: URL? = nil) -> [SavedDraft] {
+        StateCache.load(draftsName, as: [SavedDraft].self, in: folder) ?? []
+    }
+
     nonisolated static func savedDrafts(in folder: URL? = nil) -> [SessionKey: String] {
-        let list = StateCache.load(draftsName, as: [SavedDraft].self, in: folder) ?? []
+        let list = savedDraftRecords(in: folder)
         return Dictionary(list.map { ($0.key, $0.text) }, uniquingKeysWith: { a, _ in a })
     }
 
     /// Writes drafts synchronously on the caller's background queue (`CacheWrites` only; never call on `@MainActor`).
-    nonisolated static func saveDraftsNow(_ drafts: [SessionKey: String], in folder: URL? = nil) {
-        let list = drafts.filter { !$0.value.isEmpty }.map { SavedDraft(key: $0.key, text: $0.value) }
-        StateCache.saveNow(draftsName, list, in: folder)
+    /// When `preserveForeignOwners` is true, existing disk records tagged with a different account in a still-present
+    /// group (retained after a failed outgoing stash) are kept intact while remaining excluded from live memory.
+    @discardableResult
+    nonisolated static func saveDraftsNow(_ drafts: [SessionKey: String], owners: [String: String] = [:],
+                                          revisions: [String: UInt64] = [:],
+                                          preserving extra: [SavedDraft] = [],
+                                          preserveForeignOwners: Bool = false,
+                                          preserveGroups: Set<String> = [],
+                                          existingRecords: [SavedDraft]? = nil,
+                                          in folder: URL? = nil) -> Bool {
+        var list = drafts.filter { !$0.value.isEmpty && !preserveGroups.contains($0.key.group) }
+            .map { SavedDraft(key: $0.key, text: $0.value, owner: owners[$0.key.group], revision: revisions[$0.key.group]) }
+        if !extra.isEmpty { list.append(contentsOf: extra) }
+        if (preserveForeignOwners && !owners.isEmpty) || !preserveGroups.isEmpty {
+            let existing = existingRecords ?? savedDraftRecords(in: folder)
+            for item in existing where !item.text.isEmpty {
+                if preserveGroups.contains(item.key.group) {
+                    if !list.contains(where: { $0.key == item.key && $0.owner == item.owner }) {
+                        list.append(item)
+                    }
+                    continue
+                }
+                guard preserveForeignOwners, let recOwner = item.owner, !recOwner.isEmpty,
+                      let currentOwner = owners[item.key.group], recOwner != currentOwner else { continue }
+                if !list.contains(where: { $0.key == item.key && $0.owner == recOwner }) {
+                    list.append(item)
+                }
+            }
+        }
+        return StateCache.saveNow(draftsName, list, in: folder)
     }
 
     func saveDrafts() {
@@ -530,13 +561,50 @@ extension AppModel {
             pendingBootDraftsSave = true
             return
         }
+        #if os(iOS)
+        if phoneChats.hasRun {
+            savePhoneComposerState()
+            return
+        }
+        #endif
         draftWriter.run { [weak self] in
             guard let self else { return }
-            let name = Self.draftsName
-            let list = self.drafts.filter { !$0.value.isEmpty }.map { SavedDraft(key: $0.key, text: $0.value) }
+            let drafts = self.drafts
+            let owners = self.persistedComposerOwners
             let folder = self.stateFolder
-            StateCache.saveIfChanged(name, list, in: folder)
+            let preserve = !owners.isEmpty
+            CacheWrites.enqueue {
+                _ = Self.saveDraftsIfChangedNow(drafts, owners: owners, preserveForeignOwners: preserve, in: folder)
+            }
         }
+    }
+
+    @discardableResult
+    nonisolated static func saveDraftsIfChangedNow(_ drafts: [SessionKey: String], owners: [String: String] = [:],
+                                                   revisions: [String: UInt64] = [:],
+                                                   preserveForeignOwners: Bool = false,
+                                                   preserveGroups: Set<String> = [],
+                                                   existingRecords: [SavedDraft]? = nil,
+                                                   in folder: URL? = nil) -> Bool {
+        var list = drafts.filter { !$0.value.isEmpty && !preserveGroups.contains($0.key.group) }
+            .map { SavedDraft(key: $0.key, text: $0.value, owner: owners[$0.key.group], revision: revisions[$0.key.group]) }
+        if (preserveForeignOwners && !owners.isEmpty) || !preserveGroups.isEmpty {
+            let existing = existingRecords ?? savedDraftRecords(in: folder)
+            for item in existing where !item.text.isEmpty {
+                if preserveGroups.contains(item.key.group) {
+                    if !list.contains(where: { $0.key == item.key && $0.owner == item.owner }) {
+                        list.append(item)
+                    }
+                    continue
+                }
+                guard preserveForeignOwners, let recOwner = item.owner, !recOwner.isEmpty,
+                      let currentOwner = owners[item.key.group], recOwner != currentOwner else { continue }
+                if !list.contains(where: { $0.key == item.key && $0.owner == recOwner }) {
+                    list.append(item)
+                }
+            }
+        }
+        return StateCache.saveIfChangedNow(draftsName, list, in: folder)
     }
 }
 
@@ -596,17 +664,84 @@ extension AppModel {
 }
 
 extension AppModel {
+    /// Current per-group pairing account markers stamped onto persisted composer files when the phone trial has run.
+    /// Empty when the trial has never been enabled or on non-iOS platforms, keeping legacy untagged JSON identical.
+    var persistedComposerOwners: [String: String] {
+        #if os(iOS)
+        return phoneChats.hasRun ? phonePrimaryAccountsNow : [:]
+        #else
+        return [:]
+        #endif
+    }
+
     nonisolated private static let contextsName = "composer-contexts"
 
+    nonisolated static func savedContextRecords(in folder: URL? = nil) -> [SavedContexts] {
+        StateCache.load(contextsName, as: [SavedContexts].self, in: folder) ?? []
+    }
+
     nonisolated static func savedContexts(in folder: URL? = nil) -> [SessionKey: [ContextRef]] {
-        let list = StateCache.load(contextsName, as: [SavedContexts].self, in: folder) ?? []
+        let list = savedContextRecords(in: folder)
         return Dictionary(list.map { ($0.key, $0.refs) }, uniquingKeysWith: { a, _ in a })
     }
 
     /// Writes contexts synchronously on the caller's background queue (`CacheWrites` only; never call on `@MainActor`).
-    nonisolated static func saveContextsNow(_ contexts: [SessionKey: [ContextRef]], in folder: URL? = nil) {
-        let list = contexts.filter { !$0.value.isEmpty }.map { SavedContexts(key: $0.key, refs: $0.value) }
-        StateCache.saveNow(contextsName, list, in: folder)
+    @discardableResult
+    nonisolated static func saveContextsNow(_ contexts: [SessionKey: [ContextRef]], owners: [String: String] = [:],
+                                            revisions: [String: UInt64] = [:],
+                                            preserving extra: [SavedContexts] = [],
+                                            preserveForeignOwners: Bool = false,
+                                            preserveGroups: Set<String> = [],
+                                            existingRecords: [SavedContexts]? = nil,
+                                            in folder: URL? = nil) -> Bool {
+        var list = contexts.filter { !$0.value.isEmpty && !preserveGroups.contains($0.key.group) }
+            .map { SavedContexts(key: $0.key, refs: $0.value, owner: owners[$0.key.group], revision: revisions[$0.key.group]) }
+        if !extra.isEmpty { list.append(contentsOf: extra) }
+        if (preserveForeignOwners && !owners.isEmpty) || !preserveGroups.isEmpty {
+            let existing = existingRecords ?? savedContextRecords(in: folder)
+            for item in existing where !item.refs.isEmpty {
+                if preserveGroups.contains(item.key.group) {
+                    if !list.contains(where: { $0.key == item.key && $0.owner == item.owner }) {
+                        list.append(item)
+                    }
+                    continue
+                }
+                guard preserveForeignOwners, let recOwner = item.owner, !recOwner.isEmpty,
+                      let currentOwner = owners[item.key.group], recOwner != currentOwner else { continue }
+                if !list.contains(where: { $0.key == item.key && $0.owner == recOwner }) {
+                    list.append(item)
+                }
+            }
+        }
+        return StateCache.saveNow(contextsName, list, in: folder)
+    }
+
+    @discardableResult
+    nonisolated static func saveContextsIfChangedNow(_ contexts: [SessionKey: [ContextRef]], owners: [String: String] = [:],
+                                                     revisions: [String: UInt64] = [:],
+                                                     preserveForeignOwners: Bool = false,
+                                                     preserveGroups: Set<String> = [],
+                                                     existingRecords: [SavedContexts]? = nil,
+                                                     in folder: URL? = nil) -> Bool {
+        var list = contexts.filter { !$0.value.isEmpty && !preserveGroups.contains($0.key.group) }
+            .map { SavedContexts(key: $0.key, refs: $0.value, owner: owners[$0.key.group], revision: revisions[$0.key.group]) }
+        if (preserveForeignOwners && !owners.isEmpty) || !preserveGroups.isEmpty {
+            let existing = existingRecords ?? savedContextRecords(in: folder)
+            for item in existing where !item.refs.isEmpty {
+                if preserveGroups.contains(item.key.group) {
+                    if !list.contains(where: { $0.key == item.key && $0.owner == item.owner }) {
+                        list.append(item)
+                    }
+                    continue
+                }
+                guard preserveForeignOwners, let recOwner = item.owner, !recOwner.isEmpty,
+                      let currentOwner = owners[item.key.group], recOwner != currentOwner else { continue }
+                if !list.contains(where: { $0.key == item.key && $0.owner == recOwner }) {
+                    list.append(item)
+                }
+            }
+        }
+        return StateCache.saveIfChangedNow(contextsName, list, in: folder)
     }
 
     func saveContexts() {
@@ -614,26 +749,92 @@ extension AppModel {
             pendingBootContextsSave = true
             return
         }
+        #if os(iOS)
+        if phoneChats.hasRun {
+            savePhoneComposerState()
+            return
+        }
+        #endif
         contextWriter.run { [weak self] in
             guard let self else { return }
-            let name = Self.contextsName
-            let list = self.composerContexts.filter { !$0.value.isEmpty }.map { SavedContexts(key: $0.key, refs: $0.value) }
+            let contexts = self.composerContexts
+            let owners = self.persistedComposerOwners
             let folder = self.stateFolder
-            StateCache.saveIfChanged(name, list, in: folder)
+            let preserve = !owners.isEmpty
+            CacheWrites.enqueue {
+                _ = Self.saveContextsIfChangedNow(contexts, owners: owners, preserveForeignOwners: preserve, in: folder)
+            }
         }
     }
 
     nonisolated private static let commentsName = "composer-comments"
 
+    nonisolated static func savedCommentRecords(in folder: URL? = nil) -> [SavedComments] {
+        StateCache.load(commentsName, as: [SavedComments].self, in: folder) ?? []
+    }
+
     nonisolated static func savedComments(in folder: URL? = nil) -> [SessionKey: [MessageComment]] {
-        let list = StateCache.load(commentsName, as: [SavedComments].self, in: folder) ?? []
+        let list = savedCommentRecords(in: folder)
         return Dictionary(list.map { ($0.key, $0.comments) }, uniquingKeysWith: { a, _ in a })
     }
 
     /// Writes comments synchronously on the caller's background queue (`CacheWrites` only; never call on `@MainActor`).
-    nonisolated static func saveCommentsNow(_ comments: [SessionKey: [MessageComment]], in folder: URL? = nil) {
-        let list = comments.filter { !$0.value.isEmpty }.map { SavedComments(key: $0.key, comments: $0.value) }
-        StateCache.saveNow(commentsName, list, in: folder)
+    @discardableResult
+    nonisolated static func saveCommentsNow(_ comments: [SessionKey: [MessageComment]], owners: [String: String] = [:],
+                                            revisions: [String: UInt64] = [:],
+                                            preserving extra: [SavedComments] = [],
+                                            preserveForeignOwners: Bool = false,
+                                            preserveGroups: Set<String> = [],
+                                            existingRecords: [SavedComments]? = nil,
+                                            in folder: URL? = nil) -> Bool {
+        var list = comments.filter { !$0.value.isEmpty && !preserveGroups.contains($0.key.group) }
+            .map { SavedComments(key: $0.key, comments: $0.value, owner: owners[$0.key.group], revision: revisions[$0.key.group]) }
+        if !extra.isEmpty { list.append(contentsOf: extra) }
+        if (preserveForeignOwners && !owners.isEmpty) || !preserveGroups.isEmpty {
+            let existing = existingRecords ?? savedCommentRecords(in: folder)
+            for item in existing where !item.comments.isEmpty {
+                if preserveGroups.contains(item.key.group) {
+                    if !list.contains(where: { $0.key == item.key && $0.owner == item.owner }) {
+                        list.append(item)
+                    }
+                    continue
+                }
+                guard preserveForeignOwners, let recOwner = item.owner, !recOwner.isEmpty,
+                      let currentOwner = owners[item.key.group], recOwner != currentOwner else { continue }
+                if !list.contains(where: { $0.key == item.key && $0.owner == recOwner }) {
+                    list.append(item)
+                }
+            }
+        }
+        return StateCache.saveNow(commentsName, list, in: folder)
+    }
+
+    @discardableResult
+    nonisolated static func saveCommentsIfChangedNow(_ comments: [SessionKey: [MessageComment]], owners: [String: String] = [:],
+                                                     revisions: [String: UInt64] = [:],
+                                                     preserveForeignOwners: Bool = false,
+                                                     preserveGroups: Set<String> = [],
+                                                     existingRecords: [SavedComments]? = nil,
+                                                     in folder: URL? = nil) -> Bool {
+        var list = comments.filter { !$0.value.isEmpty && !preserveGroups.contains($0.key.group) }
+            .map { SavedComments(key: $0.key, comments: $0.value, owner: owners[$0.key.group], revision: revisions[$0.key.group]) }
+        if (preserveForeignOwners && !owners.isEmpty) || !preserveGroups.isEmpty {
+            let existing = existingRecords ?? savedCommentRecords(in: folder)
+            for item in existing where !item.comments.isEmpty {
+                if preserveGroups.contains(item.key.group) {
+                    if !list.contains(where: { $0.key == item.key && $0.owner == item.owner }) {
+                        list.append(item)
+                    }
+                    continue
+                }
+                guard preserveForeignOwners, let recOwner = item.owner, !recOwner.isEmpty,
+                      let currentOwner = owners[item.key.group], recOwner != currentOwner else { continue }
+                if !list.contains(where: { $0.key == item.key && $0.owner == recOwner }) {
+                    list.append(item)
+                }
+            }
+        }
+        return StateCache.saveIfChangedNow(commentsName, list, in: folder)
     }
 
     func saveComments() {
@@ -641,14 +842,48 @@ extension AppModel {
             pendingBootCommentsSave = true
             return
         }
+        #if os(iOS)
+        if phoneChats.hasRun {
+            savePhoneComposerState()
+            return
+        }
+        #endif
         commentWriter.run { [weak self] in
             guard let self else { return }
-            let name = Self.commentsName
-            let list = self.composerComments.filter { !$0.value.isEmpty }.map { SavedComments(key: $0.key, comments: $0.value) }
+            let comments = self.composerComments
+            let owners = self.persistedComposerOwners
             let folder = self.stateFolder
-            StateCache.saveIfChanged(name, list, in: folder)
+            let preserve = !owners.isEmpty
+            CacheWrites.enqueue {
+                _ = Self.saveCommentsIfChangedNow(comments, owners: owners, preserveForeignOwners: preserve, in: folder)
+            }
         }
     }
+
+    #if os(iOS)
+    /// Coalesced atomic composer persistence for devices where the phone trial has run: writes a versioned
+    /// single-file snapshot per dirty `(group, account)` before updating the three generic files, then removes
+    /// the staging snapshot once all three generic files succeed, so an interruption between files never mixes
+    /// old and new fields or resurrects explicit clears.
+    func savePhoneComposerState() {
+        guard !registryUnreadable else { return }
+        phoneInputsWriter.run { [weak self] in
+            guard let self, !self.registryUnreadable else { return }
+            let drafts = self.drafts
+            let contexts = self.composerContexts
+            let comments = self.composerComments
+            let owners = self.persistedComposerOwners
+            let pending = self.phoneChats.pendingReplacementGroups
+            let folder = self.stateFolder
+            CacheWrites.enqueue {
+                _ = PhoneChatResume.commitActiveComposerSnapshotsNow(
+                    drafts: drafts, contexts: contexts, comments: comments,
+                    owners: owners, pendingGroups: pending, in: folder
+                )
+            }
+        }
+    }
+    #endif
 
     /// Flushes any coalesced draft, quote, or comment persistence before leaving the foreground or terminating.
     /// If early edits/clears occurred before async boot draft load completed, snapshots the dirty state and dispatches
@@ -656,12 +891,18 @@ extension AppModel {
     func flushDraftCaches() {
         #if os(iOS)
         phoneChats.starterWriter.flush()
+        if phoneChats.hasRun, registryUnreadable { return }
         #endif
         if !bootDraftsLoaded {
             guard pendingBootDraftsSave || pendingBootContextsSave || pendingBootCommentsSave else { return }
             enqueueEarlyBootComposerFlush()
             return
         }
+        #if os(iOS)
+        if phoneChats.hasRun {
+            phoneInputsWriter.flush()
+        }
+        #endif
         draftWriter.flush()
         contextWriter.flush()
         commentWriter.flush()
@@ -696,19 +937,25 @@ extension AppModel {
     }
 }
 
-private nonisolated struct SavedComments: Codable, Sendable {
+nonisolated struct SavedComments: Codable, Sendable {
     var key: SessionKey
     var comments: [MessageComment]
+    var owner: String? = nil
+    var revision: UInt64? = nil
 }
 
-private nonisolated struct SavedContexts: Codable, Sendable {
+nonisolated struct SavedContexts: Codable, Sendable {
     var key: SessionKey
     var refs: [ContextRef]
+    var owner: String? = nil
+    var revision: UInt64? = nil
 }
 
-private nonisolated struct SavedDraft: Codable, Sendable {
+nonisolated struct SavedDraft: Codable, Sendable {
     var key: SessionKey
     var text: String
+    var owner: String? = nil
+    var revision: UInt64? = nil
 }
 
 extension View {

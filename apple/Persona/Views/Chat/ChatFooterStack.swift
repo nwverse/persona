@@ -66,6 +66,7 @@ struct ChatActiveFooterStack<SourceReason: View>: View {
     let viewing: Subagent?
     let usesShellComposer: Bool
     let layout: ChatLayout
+    let phoneAgent: Bool
     let floatsComposer: Bool
     let composerTyping: Bool
     let duoLandscapeBottomClearance: CGFloat?
@@ -132,6 +133,7 @@ struct ChatActiveFooterStack<SourceReason: View>: View {
             viewing: viewing,
             usesShellComposer: usesShellComposer,
             layout: layout,
+            phoneAgent: phoneAgent,
             floatsComposer: floatsComposer,
             composerTyping: composerTyping,
             duoLandscapeBottomClearance: duoLandscapeBottomClearance,
@@ -173,6 +175,7 @@ struct ChatActiveFooterStack<SourceReason: View>: View {
             viewing: viewing,
             usesShellComposer: usesShellComposer,
             layout: layout,
+            phoneAgent: phoneAgent,
             floatsComposer: floatsComposer,
             composerTyping: composerTyping,
             duoLandscapeBottomClearance: duoLandscapeBottomClearance,
@@ -263,6 +266,7 @@ private struct ChatMainFooterView<SourceReason: View>: View {
     let viewing: Subagent?
     let usesShellComposer: Bool
     let layout: ChatLayout
+    let phoneAgent: Bool
     let floatsComposer: Bool
     let composerTyping: Bool
     let duoLandscapeBottomClearance: CGFloat?
@@ -412,6 +416,7 @@ private struct ChatMainFooterView<SourceReason: View>: View {
                     ChatFooterComposerView(
                         usesShellComposer: usesShellComposer,
                         layout: layout,
+                        phoneAgent: phoneAgent,
                         viewing: viewing,
                         session: session,
                         footerRoom: footerRoom,
@@ -618,6 +623,7 @@ private struct ChatFooterComposerView: View {
     @Environment(\.shellChat) private var shellChat
     let usesShellComposer: Bool
     let layout: ChatLayout
+    let phoneAgent: Bool
     let viewing: Subagent?
     let session: Session?
     let footerRoom: FooterRoom
@@ -629,7 +635,7 @@ private struct ChatFooterComposerView: View {
             // The shell's expanding field stays in the page's layout graph; so does BeautifulUI's prompt bar,
             // whose menus hang above it: an island's hosting view takes no touches outside its bounds.
             .layoutIsland(enabled: !usesShellComposer && StyleSpec.current.components != .beautiful)
-            .environment(\.phoneChatComposer, layout.reading && shellChat && viewing == nil && session?.inSpace != true)
+            .environment(\.phoneChatComposer, layout.reading && (shellChat || phoneAgent) && viewing == nil && session?.inSpace != true)
             // The page's height for the @ list, which takes at most 40% of it (the object, read only by the open list).
             .environment(\.mentionRoom, footerRoom)
             .onPreferenceChange(MentionMenuOpen.self) { open in
@@ -678,6 +684,7 @@ extension ChatView {
             viewing: viewing,
             usesShellComposer: usesShellComposer,
             layout: layout,
+            phoneAgent: phoneAgent,
             floatsComposer: floatsComposer,
             composerTyping: composerTyping,
             duoLandscapeBottomClearance: duoLandscapeBottomClearance,
@@ -726,6 +733,7 @@ extension ChatView {
             viewing: viewing,
             usesShellComposer: usesShellComposer,
             layout: layout,
+            phoneAgent: phoneAgent,
             floatsComposer: floatsComposer,
             composerTyping: composerTyping,
             duoLandscapeBottomClearance: duoLandscapeBottomClearance,

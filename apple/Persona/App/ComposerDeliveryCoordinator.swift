@@ -17,7 +17,7 @@ final class ComposerDeliveryCoordinator {
         didSet {
             guard !mergingBootDrafts else { return }
             if !bootDraftsLoaded { bootContextsTouched.formUnion(composerContexts.keys); bootContextsTouched.formUnion(oldValue.keys) }
-            onContextsDidChange?()
+            onContextsDidChange?(oldValue, composerContexts)
         }
     }
     /// Comments waiting to lead a chat's next message as `> ` blocks (code, a page's element, picked words;
@@ -26,7 +26,7 @@ final class ComposerDeliveryCoordinator {
         didSet {
             guard !mergingBootDrafts else { return }
             if !bootDraftsLoaded { bootCommentsTouched.formUnion(composerComments.keys); bootCommentsTouched.formUnion(oldValue.keys) }
-            onCommentsDidChange?()
+            onCommentsDidChange?(oldValue, composerComments)
         }
     }
     /// The chats with something unsent (text or quotes): the Agents rows' Draft (#4578). Apart from `drafts`, which
@@ -73,6 +73,13 @@ final class ComposerDeliveryCoordinator {
     @ObservationIgnored var bootContextsTouched: Set<SessionKey> = []
     @ObservationIgnored var bootCommentsTouched: Set<SessionKey> = []
     @ObservationIgnored var bootClearedGroups: Set<String> = []
+    #if os(iOS)
+    @ObservationIgnored var bootSyncDraftRecords: [SavedDraft] = []
+    @ObservationIgnored var bootSyncContextRecords: [SavedContexts] = []
+    @ObservationIgnored var bootSyncCommentRecords: [SavedComments] = []
+    /// Single-file coalesced composer writer active once `phoneChats.hasRun` is true.
+    @ObservationIgnored let phoneInputsWriter = Debouncer()
+    #endif
     /// What each chat's composer holds besides its text (#2626): photos, videos and file uploads, in memory.
     @ObservationIgnored var heldAttachments: [SessionKey: ComposerAttachments] = [:]
     /// The new conversation's composer per hub group and page.
@@ -93,8 +100,8 @@ final class ComposerDeliveryCoordinator {
     @ObservationIgnored var batchSeenPending: Set<SessionKey> = []
 
     /// Wired by `AppModel` to persist & update marks when `composerContexts` / `composerComments` mutate.
-    @ObservationIgnored var onContextsDidChange: (() -> Void)?
-    @ObservationIgnored var onCommentsDidChange: (() -> Void)?
+    @ObservationIgnored var onContextsDidChange: ((_ oldValue: [SessionKey: [ContextRef]], _ newValue: [SessionKey: [ContextRef]]) -> Void)?
+    @ObservationIgnored var onCommentsDidChange: ((_ oldValue: [SessionKey: [MessageComment]], _ newValue: [SessionKey: [MessageComment]]) -> Void)?
 
     #if DEBUG
     @ObservationIgnored var fullDraftMarkScans = 0
@@ -107,6 +114,18 @@ final class ComposerDeliveryCoordinator {
     /// early edits/clears/group removals made before disk I/O finishes without overwriting untouched disk entries.
     func loadComposerDraftsAsync(in model: AppModel) {
         guard !bootDraftsLoaded else { return }
+        #if os(iOS)
+        // When the trial has run and the keychain is still locked, defer reading generic composer files until
+        // `retryRegistry()` reveals the real pairing owners so stale entries never appear and get wiped later.
+        if model.phoneChats.hasRun, model.registryUnreadable {
+            model.deferredBootDraftsForUnlock = true
+            return
+        }
+        let verifyOwnership = model.phoneChats.hasRun
+        let currentAccounts = verifyOwnership ? model.phonePrimaryAccountsNow : [:]
+        let legacyOwners = verifyOwnership ? model.pendingLegacyInputOwners : [:]
+        let skipGroups = bootClearedGroups
+        #endif
         let folder = model.stateFolder
         #if DEBUG
         let onDiskRead = onBootDraftsDiskReadForTests
@@ -115,12 +134,45 @@ final class ComposerDeliveryCoordinator {
             #if DEBUG
             onDiskRead?(Thread.isMainThread)
             #endif
+            #if os(iOS)
+            let drafts: [SessionKey: String]
+            let contexts: [SessionKey: [ContextRef]]
+            let comments: [SessionKey: [MessageComment]]
+            let clearLegacyOwners: Bool
+            if verifyOwnership {
+                let split = PhoneChatResume.reconcileDiskInputs(
+                    drafts: AppModel.savedDraftRecords(in: folder),
+                    contexts: AppModel.savedContextRecords(in: folder),
+                    comments: AppModel.savedCommentRecords(in: folder),
+                    currentAccounts: currentAccounts,
+                    legacyOwners: legacyOwners,
+                    skipQuarantineGroups: skipGroups,
+                    skipRestoreGroups: skipGroups,
+                    in: folder
+                )
+                drafts = split.drafts
+                contexts = split.contexts
+                comments = split.comments
+                clearLegacyOwners = split.stashSucceeded && split.genericWriteSucceeded
+            } else {
+                drafts = AppModel.savedDrafts(in: folder)
+                contexts = AppModel.savedContexts(in: folder)
+                comments = AppModel.savedComments(in: folder)
+                clearLegacyOwners = false
+            }
+            #else
             let drafts = AppModel.savedDrafts(in: folder)
             let contexts = AppModel.savedContexts(in: folder)
             let comments = AppModel.savedComments(in: folder)
+            #endif
             Task { @MainActor [weak self, weak model] in
                 guard let self, let model else { return }
                 self.applyLoadedComposerDrafts(drafts: drafts, contexts: contexts, comments: comments, in: model)
+                #if os(iOS)
+                if clearLegacyOwners, self.bootDraftsLoaded {
+                    model.clearPersistedLegacyInputOwnersIfNeeded()
+                }
+                #endif
             }
         }
     }
@@ -130,6 +182,9 @@ final class ComposerDeliveryCoordinator {
     /// both `loadComposerDraftsAsync()` and subsequent debounced saves).
     func enqueueEarlyBootComposerFlush(in model: AppModel) {
         guard !bootDraftsLoaded, !bootResetAllDrafts else { return }
+        #if os(iOS)
+        if model.phoneChats.hasRun, model.registryUnreadable { return }
+        #endif
         let folder = model.stateFolder
         let needDrafts = pendingBootDraftsSave
         let needContexts = pendingBootContextsSave
@@ -142,6 +197,13 @@ final class ComposerDeliveryCoordinator {
         let touchedContexts = bootContextsTouched
         let touchedComments = bootCommentsTouched
         let clearedGroups = bootClearedGroups
+        let owners = model.persistedComposerOwners
+        #if os(iOS)
+        let verifyOwnership = model.phoneChats.hasRun
+        let currentAccounts = verifyOwnership ? model.phonePrimaryAccountsNow : [:]
+        let legacyOwners = verifyOwnership ? model.pendingLegacyInputOwners : [:]
+        let pendingGroups = verifyOwnership ? model.phoneChats.pendingReplacementGroups : []
+        #endif
         #if DEBUG
         let onDiskRead = onBootDraftsDiskReadForTests
         #endif
@@ -149,17 +211,86 @@ final class ComposerDeliveryCoordinator {
             #if DEBUG
             onDiskRead?(Thread.isMainThread)
             #endif
+            #if os(iOS)
+            let diskDrafts: [SessionKey: String]
+            let diskContexts: [SessionKey: [ContextRef]]
+            let diskComments: [SessionKey: [MessageComment]]
+            var clearLegacyOwners = false
+            if verifyOwnership {
+                let split = PhoneChatResume.reconcileDiskInputs(
+                    drafts: AppModel.savedDraftRecords(in: folder),
+                    contexts: AppModel.savedContextRecords(in: folder),
+                    comments: AppModel.savedCommentRecords(in: folder),
+                    currentAccounts: currentAccounts,
+                    legacyOwners: legacyOwners,
+                    skipQuarantineGroups: clearedGroups,
+                    skipRestoreGroups: clearedGroups,
+                    rewriteGenericFiles: false,
+                    in: folder
+                )
+                diskDrafts = split.drafts
+                diskContexts = split.contexts
+                diskComments = split.comments
+                var mergedDrafts = earlyDrafts
+                for (key, text) in diskDrafts
+                where !clearedGroups.contains(key.group) && !touchedDrafts.contains(key) && mergedDrafts[key] == nil && !text.isEmpty {
+                    mergedDrafts[key] = text
+                }
+                var mergedContexts = earlyContexts
+                for (key, refs) in diskContexts
+                where !clearedGroups.contains(key.group) && !touchedContexts.contains(key) && mergedContexts[key] == nil && !refs.isEmpty {
+                    mergedContexts[key] = refs
+                }
+                var mergedComments = earlyComments
+                for (key, list) in diskComments
+                where !clearedGroups.contains(key.group) && !touchedComments.contains(key) && mergedComments[key] == nil && !list.isEmpty {
+                    mergedComments[key] = list
+                }
+                let wrote = PhoneChatResume.commitActiveComposerSnapshotsNow(
+                    drafts: mergedDrafts, contexts: mergedContexts, comments: mergedComments,
+                    owners: owners, pendingGroups: pendingGroups, in: folder
+                )
+                clearLegacyOwners = split.stashSucceeded && wrote
+            } else {
+                diskDrafts = AppModel.savedDrafts(in: folder)
+                diskContexts = AppModel.savedContexts(in: folder)
+                diskComments = AppModel.savedComments(in: folder)
+                if needDrafts {
+                    var merged = earlyDrafts
+                    for (key, text) in diskDrafts
+                    where !clearedGroups.contains(key.group) && !touchedDrafts.contains(key) && merged[key] == nil && !text.isEmpty {
+                        merged[key] = text
+                    }
+                    AppModel.saveDraftsNow(merged, owners: owners, in: folder)
+                }
+                if needContexts {
+                    var merged = earlyContexts
+                    for (key, refs) in diskContexts
+                    where !clearedGroups.contains(key.group) && !touchedContexts.contains(key) && merged[key] == nil && !refs.isEmpty {
+                        merged[key] = refs
+                    }
+                    AppModel.saveContextsNow(merged, owners: owners, in: folder)
+                }
+                if needComments {
+                    var merged = earlyComments
+                    for (key, list) in diskComments
+                    where !clearedGroups.contains(key.group) && !touchedComments.contains(key) && merged[key] == nil && !list.isEmpty {
+                        merged[key] = list
+                    }
+                    AppModel.saveCommentsNow(merged, owners: owners, in: folder)
+                }
+            }
+            #else
             let diskDrafts = AppModel.savedDrafts(in: folder)
             let diskContexts = AppModel.savedContexts(in: folder)
             let diskComments = AppModel.savedComments(in: folder)
-
             if needDrafts {
                 var merged = earlyDrafts
                 for (key, text) in diskDrafts
                 where !clearedGroups.contains(key.group) && !touchedDrafts.contains(key) && merged[key] == nil && !text.isEmpty {
                     merged[key] = text
                 }
-                AppModel.saveDraftsNow(merged, in: folder)
+                AppModel.saveDraftsNow(merged, owners: owners, in: folder)
             }
             if needContexts {
                 var merged = earlyContexts
@@ -167,7 +298,7 @@ final class ComposerDeliveryCoordinator {
                 where !clearedGroups.contains(key.group) && !touchedContexts.contains(key) && merged[key] == nil && !refs.isEmpty {
                     merged[key] = refs
                 }
-                AppModel.saveContextsNow(merged, in: folder)
+                AppModel.saveContextsNow(merged, owners: owners, in: folder)
             }
             if needComments {
                 var merged = earlyComments
@@ -175,12 +306,18 @@ final class ComposerDeliveryCoordinator {
                 where !clearedGroups.contains(key.group) && !touchedComments.contains(key) && merged[key] == nil && !list.isEmpty {
                     merged[key] = list
                 }
-                AppModel.saveCommentsNow(merged, in: folder)
+                AppModel.saveCommentsNow(merged, owners: owners, in: folder)
             }
+            #endif
 
             Task { @MainActor [weak self, weak model] in
                 guard let self, let model else { return }
                 self.applyLoadedComposerDrafts(drafts: diskDrafts, contexts: diskContexts, comments: diskComments, in: model)
+                #if os(iOS)
+                if clearLegacyOwners, self.bootDraftsLoaded {
+                    model.clearPersistedLegacyInputOwnersIfNeeded()
+                }
+                #endif
             }
         }
         CacheWrites.hurry()
@@ -193,6 +330,12 @@ final class ComposerDeliveryCoordinator {
         in model: AppModel
     ) {
         guard !bootDraftsLoaded, !bootResetAllDrafts else { return }
+        #if os(iOS)
+        if model.phoneChats.hasRun, model.registryUnreadable {
+            model.deferredBootDraftsForUnlock = true
+            return
+        }
+        #endif
         let touchedDrafts = bootDraftsTouched
         let touchedContexts = bootContextsTouched
         let touchedComments = bootCommentsTouched
@@ -213,17 +356,26 @@ final class ComposerDeliveryCoordinator {
         var changed = false
         for (key, text) in drafts
         where !clearedGroups.contains(key.group) && !touchedDrafts.contains(key) && draftStorage[key] == nil && !text.isEmpty {
+            #if os(iOS)
+            if model.phoneChats.hasPendingReplacement(in: key.group) { continue }
+            #endif
             draftStorage[key] = text
             draftCells[key]?.sync(text)
             changed = true
         }
         for (key, refs) in contexts
         where !clearedGroups.contains(key.group) && !touchedContexts.contains(key) && composerContexts[key] == nil && !refs.isEmpty {
+            #if os(iOS)
+            if model.phoneChats.hasPendingReplacement(in: key.group) { continue }
+            #endif
             composerContexts[key] = refs
             changed = true
         }
         for (key, list) in comments
         where !clearedGroups.contains(key.group) && !touchedComments.contains(key) && composerComments[key] == nil && !list.isEmpty {
+            #if os(iOS)
+            if model.phoneChats.hasPendingReplacement(in: key.group) { continue }
+            #endif
             composerComments[key] = list
             changed = true
         }
@@ -231,6 +383,15 @@ final class ComposerDeliveryCoordinator {
         bootDraftsLoaded = true
         if changed { model.markDrafts() }
 
+        #if os(iOS)
+        if model.phoneChats.hasRun {
+            if needDraftSave || needContextSave || needCommentSave {
+                model.savePhoneComposerState()
+                phoneInputsWriter.flush()
+            }
+            return
+        }
+        #endif
         if needDraftSave {
             model.saveDrafts()
             draftWriter.flush()
@@ -247,14 +408,22 @@ final class ComposerDeliveryCoordinator {
 
     // MARK: Drafts, contexts, comments, and attachments
 
-    func setAllDrafts(_ newValue: [SessionKey: String], save: () -> Void, mark: () -> Void) {
-        if !bootDraftsLoaded { bootDraftsTouched.formUnion(newValue.keys); bootDraftsTouched.formUnion(draftStorage.keys) }
+    func setAllDrafts(_ newValue: [SessionKey: String], in model: AppModel) {
+        let previous = draftStorage
+        if !bootDraftsLoaded { bootDraftsTouched.formUnion(newValue.keys); bootDraftsTouched.formUnion(previous.keys) }
+        #if os(iOS)
+        if !model.mutatingPhoneInputs, model.phoneChats.hasPendingReplacement {
+            for key in Set(previous.keys).union(newValue.keys) where previous[key] != newValue[key] {
+                model.phoneChats.noteDraftEdit(in: key)
+            }
+        }
+        #endif
         draftStorage = newValue
         for (key, cell) in draftCells {
             cell.sync(newValue[key] ?? "")
         }
-        save()
-        mark()
+        model.saveDrafts()
+        model.markDrafts()
     }
 
     /// Per-conversation observable draft state; read by `Composer` boundary flags and editor leaves.
@@ -266,8 +435,78 @@ final class ComposerDeliveryCoordinator {
     }
 
     #if os(iOS)
+    /// Reconciles synchronously loaded test-folder drafts against the registry once `init` has read both,
+    /// using the same `PhoneChatResume.reconcileDiskInputs` ownership policy as production async boot.
+    func reconcileBootComposerOwnership(in model: AppModel) {
+        let drafts = bootSyncDraftRecords
+        let contexts = bootSyncContextRecords
+        let comments = bootSyncCommentRecords
+        bootSyncDraftRecords = []
+        bootSyncContextRecords = []
+        bootSyncCommentRecords = []
+        let accounts = model.phonePrimaryAccountsNow
+        let legacyOwners = model.pendingLegacyInputOwners
+        let split = PhoneChatResume.reconcileDiskInputs(
+            drafts: drafts, contexts: contexts, comments: comments,
+            currentAccounts: accounts,
+            legacyOwners: legacyOwners,
+            rewriteGenericFiles: false,
+            in: model.stateFolder
+        )
+        model.mutatingPhoneInputs = true
+        defer { model.mutatingPhoneInputs = false }
+        if !split.mismatchedKeys.isEmpty {
+            draftCells = draftCells.filter { !split.mismatchedKeys.contains($0.key) }
+        }
+        draftStorage = split.drafts
+        composerContexts = split.contexts
+        composerComments = split.comments
+        model.markDrafts()
+        let folder = model.stateFolder
+        let needsDiskSync = !split.mismatchedKeys.isEmpty || !split.restoredStashTargets.isEmpty
+            || !legacyOwners.isEmpty
+            || drafts.contains { $0.owner == nil && accounts[$0.key.group] != nil }
+            || contexts.contains { $0.owner == nil && accounts[$0.key.group] != nil }
+            || comments.contains { $0.owner == nil && accounts[$0.key.group] != nil }
+        if needsDiskSync {
+            CacheWrites.enqueue { [weak model] in
+                let res = PhoneChatResume.reconcileDiskInputs(
+                    drafts: drafts, contexts: contexts, comments: comments,
+                    currentAccounts: accounts,
+                    legacyOwners: legacyOwners,
+                    in: folder
+                )
+                if res.stashSucceeded, res.genericWriteSucceeded {
+                    Task { @MainActor [weak model] in
+                        model?.clearPersistedLegacyInputOwnersIfNeeded()
+                    }
+                }
+            }
+        }
+    }
+
+    nonisolated struct TakenPhoneInputs: Sendable {
+        let inputs: PhoneChatResume.SavedInputs
+        let needsBootDisk: Bool
+        let bootTouched: PhoneChatResume.EditedInputs
+    }
+
     /// Only on replacement of the account in a still-named group. The ordinary editing path stays per key.
     func takePhoneInputs(in group: String, model: AppModel) -> PhoneChatResume.SavedInputs {
+        let taken = takePhoneInputsForReplacement(in: group, model: model)
+        model.flushDraftCaches()
+        return taken.inputs
+    }
+
+    /// Snapshots and clears a group's in-memory composer state before `changedPairings` queues the
+    /// departing account's save on `CacheWrites`.
+    func takePhoneInputsForReplacement(in group: String, model: AppModel) -> TakenPhoneInputs {
+        let needsBootDisk = !bootDraftsLoaded && !bootResetAllDrafts && !bootClearedGroups.contains(group)
+        let bootTouched = PhoneChatResume.EditedInputs(
+            drafts: bootDraftsTouched,
+            contexts: bootContextsTouched,
+            comments: bootCommentsTouched
+        )
         if !bootDraftsLoaded {
             bootClearedGroups.insert(group)
             pendingBootDraftsSave = true
@@ -278,22 +517,35 @@ final class ComposerDeliveryCoordinator {
                                                   contexts: composerContexts.filter { $0.key.group == group },
                                                   comments: composerComments.filter { $0.key.group == group })
         draftCells = draftCells.filter { $0.key.group != group }
+        for (key, holder) in heldAttachments where key.group == group { holder.invalidate() }
         heldAttachments = heldAttachments.filter { $0.key.group != group }
         composerInbox = composerInbox.filter { $0.key.group != group }
+        model.mutatingPhoneInputs = true
+        defer { model.mutatingPhoneInputs = false }
         if !leaving.drafts.isEmpty { model.drafts = draftStorage.filter { $0.key.group != group } }
         if !leaving.contexts.isEmpty { composerContexts = composerContexts.filter { $0.key.group != group } }
         if !leaving.comments.isEmpty { composerComments = composerComments.filter { $0.key.group != group } }
-        model.flushDraftCaches()
-        return leaving
+        return TakenPhoneInputs(inputs: leaving, needsBootDisk: needsBootDisk, bootTouched: bootTouched)
     }
 
-    func restorePhoneInputs(_ saved: PhoneChatResume.SavedInputs, group: String, excluding edited: Set<SessionKey>, in model: AppModel) {
-        func eligible(_ key: SessionKey) -> Bool {
-            key.group == group && !edited.contains(key) && !model.isDeletedConversation(key) && !draftMarks.contains(key)
+    func restorePhoneInputs(_ saved: PhoneChatResume.SavedInputs, group: String, excluding edited: PhoneChatResume.EditedInputs, in model: AppModel) {
+        let text = saved.drafts.filter {
+            $0.key.group == group && !edited.drafts.contains($0.key) && !model.isDeletedConversation($0.key)
+                && draftStorage[$0.key] == nil && !$0.value.isEmpty
         }
-        let text = saved.drafts.filter { eligible($0.key) }
-        let refs = saved.contexts.filter { eligible($0.key) }
-        let notes = saved.comments.filter { eligible($0.key) }
+        // Typing or erasing a fresh text draft while replacement restore is pending claims the whole
+        // session (skipping prior quotes/comments too), whereas explicitly clearing only quotes or
+        // comments leaves untouched text eligible to restore.
+        let refs = saved.contexts.filter {
+            $0.key.group == group && !edited.drafts.contains($0.key) && !edited.contexts.contains($0.key)
+                && !model.isDeletedConversation($0.key) && !draftMarks.contains($0.key) && !$0.value.isEmpty
+        }
+        let notes = saved.comments.filter {
+            $0.key.group == group && !edited.drafts.contains($0.key) && !edited.comments.contains($0.key)
+                && !model.isDeletedConversation($0.key) && !draftMarks.contains($0.key) && !$0.value.isEmpty
+        }
+        model.mutatingPhoneInputs = true
+        defer { model.mutatingPhoneInputs = false }
         if !text.isEmpty { model.drafts.merge(text) { current, _ in current } }
         if !refs.isEmpty { composerContexts.merge(refs) { current, _ in current } }
         if !notes.isEmpty { composerComments.merge(notes) { current, _ in current } }
@@ -308,7 +560,7 @@ final class ComposerDeliveryCoordinator {
             pendingBootDraftsSave = true
         }
         #if os(iOS)
-        model.phoneChats.noteTyping(in: key)
+        model.phoneChats.noteDraftEdit(in: key)
         #endif
         let existing = draftStorage[key]
         if text.isEmpty {
@@ -324,25 +576,34 @@ final class ComposerDeliveryCoordinator {
     }
 
     /// Updates composer contexts while recording explicit clears even before async boot draft load completes.
-    func setComposerContexts(_ refs: [ContextRef], for key: SessionKey) {
+    func setComposerContexts(_ refs: [ContextRef], for key: SessionKey, in model: AppModel) {
         if !bootDraftsLoaded {
             bootContextsTouched.insert(key)
             pendingBootContextsSave = true
         }
+        #if os(iOS)
+        model.phoneChats.noteContextEdit(in: key)
+        #endif
         composerContexts[key] = refs.isEmpty ? nil : refs
     }
 
     /// Updates composer comments while recording explicit clears even before async boot draft load completes.
-    func setComposerComments(_ comments: [MessageComment], for key: SessionKey) {
+    func setComposerComments(_ comments: [MessageComment], for key: SessionKey, in model: AppModel) {
         if !bootDraftsLoaded {
             bootCommentsTouched.insert(key)
             pendingBootCommentsSave = true
         }
+        #if os(iOS)
+        model.phoneChats.noteCommentEdit(in: key)
+        #endif
         composerComments[key] = comments.isEmpty ? nil : comments
     }
 
     /// Clears all persisted composer state immediately (e.g. `-openDraftsFresh`), superseding any pending async boot load.
     func clearAllComposerDrafts(in model: AppModel) {
+        #if os(iOS)
+        model.phoneChats.cancelReplacements()
+        #endif
         bootResetAllDrafts = true
         bootDraftsLoaded = true
         bootDraftsTouched.removeAll()

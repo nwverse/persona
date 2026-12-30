@@ -804,6 +804,20 @@ struct ShellPersonaButton: View {
         case capsule
     }
 
+    /// The two history buttons share a mark, not a destination or a spoken value.
+    enum Role: Equatable, Sendable {
+        case avatar, assistantHistory
+        case agentHistory(SidebarWaitingBadge.Count)
+    }
+
+    struct Face {
+        let label: String
+        let value: String
+        var hint = ""
+        var avatar: PersonaState?
+        var showsInboxDot = false
+    }
+
     @Environment(AppModel.self) private var model
     @Environment(\.dynamicTypeSize) private var typeSize
     @Environment(\.tabIsActive) private var inFront
@@ -811,7 +825,7 @@ struct ShellPersonaButton: View {
     var key: SessionKey?
     var machineID: String?
     var presentation: Presentation
-    var history: Bool
+    private(set) var role: Role
     var hint: String?
     var action: () -> Void
 
@@ -828,7 +842,7 @@ struct ShellPersonaButton: View {
         self.key = key
         self.machineID = machineID
         self.presentation = presentation
-        self.history = history
+        role = history ? .assistantHistory : .avatar
         self.hint = hint
         self.action = action
     }
@@ -857,6 +871,12 @@ struct ShellPersonaButton: View {
         )
     }
 
+    static func agentHistory(_ waiting: SidebarWaitingBadge.Count, action: @escaping () -> Void) -> Self {
+        var button = capsule(id: "phone-agent-history", key: nil, action: action)
+        button.role = .agentHistory(waiting)
+        return button
+    }
+
     /// How far up and left of the face frame's lower right corner the dot goes so that it lies on the face's rim at
     /// 45°, just inside the round face: its center `face / 2 - dot / 2` from the face's, down and right.
     nonisolated static func dotShift(face: CGFloat, dot: CGFloat) -> CGFloat {
@@ -869,56 +889,61 @@ struct ShellPersonaButton: View {
         inbox.unreadCount > 0
     }
 
+    /// Agent history never observes the assistant, its connection or the Inbox. The badge and
+    /// VoiceOver value use the same snapshot, including when the count is not yet available.
+    func face(in model: AppModel, inFront: Bool, inboxUnread: @autoclosure () -> Bool) -> Face {
+        if case .agentHistory(let waiting) = role {
+            return Face(label: String(localized: "Agents"), value: waiting.label)
+        }
+
+        let compactAvatar = presentation == .capsule && role == .avatar
+        let activeKey = compactAvatar ? key : (key ?? model.assistantCurrent)
+        let activeMachine = machineID ?? activeKey?.machineID ?? model.assistantMachineID(activeKey)
+        let state = model.personaState(activeKey, machineID: activeMachine, inFront: !compactAvatar || inFront)
+        let inbox = !compactAvatar && inboxUnread()
+        let value = compactAvatar ? "" : [String(localized: "\(model.assistantShownName), \(state.title)"),
+                                       inbox ? String(localized: "Something in the Inbox needs you") : nil]
+            .compactMap { $0 }.joined(separator: String(localized: ", ", comment: "List separator"))
+        return Face(label: String(localized: "Chat History [Shell Components 60636b]"), value: value,
+                    hint: hint ?? (compactAvatar ? "" : String(localized: "Opens the sidebar")),
+                    avatar: role == .avatar ? state : nil, showsInboxDot: presentation == .shell && role == .avatar && inbox)
+    }
+
     var body: some View {
         let isCapsule = presentation == .capsule
-        let activeKey = (isCapsule && !history) ? key : (key ?? model.assistantCurrent)
-        let activeMachine = (isCapsule && !history)
-            ? (machineID ?? activeKey?.machineID ?? model.assistantMachineID(activeKey))
-            : (machineID ?? activeKey?.machineID ?? model.assistantMachineID(activeKey))
-        let state = (isCapsule && !history)
-            ? model.personaState(activeKey, machineID: activeMachine, inFront: inFront)
-            : model.personaState(activeKey, machineID: activeMachine)
-        let inbox = (!isCapsule || history) ? Self.showsInboxDot(InboxStore.shared) : false
+        let face = face(in: model, inFront: inFront, inboxUnread: Self.showsInboxDot(InboxStore.shared))
         let k = Theme.sizeScale(typeSize)
         let dot = Theme.Size.dotXL * k
-        let valueText: String = (!isCapsule || history)
-            ? [String(localized: "\(model.assistantShownName), \(state.title)"),
-               inbox ? String(localized: "Something in the Inbox needs you") : nil]
-                .compactMap { $0 }.joined(separator: String(localized: ", ", comment: "List separator"))
-            : ""
-        let hintText = hint ?? ((!isCapsule || history) ? String(localized: "Opens the sidebar") : "")
 
         Button {
             Haptics.tap()
             action()
         } label: {
-            if history {
-                if isCapsule {
-                    HistoryMark(roomy: true)
-                        .frame(width: Theme.PhoneChats.doneHeight, height: Theme.PhoneChats.doneHeight)
-                        .contentShape(.circle)
-                } else {
-                    HistoryMark()
-                        .tapTargetFrame()
-                        .contentShape(.circle)
-                        .chromeSurface(in: Circle())
-                }
-            } else {
+            if let state = face.avatar {
                 PersonaDot(size: isCapsule ? Theme.Size.wellL : Theme.Size.tapTarget * k, state: state)
                     .contentShape(.circle)
+            } else if isCapsule {
+                HistoryMark(roomy: true)
+                    .frame(width: Theme.PhoneChats.doneHeight, height: Theme.PhoneChats.doneHeight)
+                    .contentShape(.circle)
+            } else {
+                HistoryMark()
+                    .tapTargetFrame()
+                    .contentShape(.circle)
+                    .chromeSurface(in: Circle())
             }
         }
         .buttonStyle(.plain)
-        .modifier(CapsuleHistorySurfaceModifier(active: isCapsule && history))
+        .modifier(CapsuleHistorySurfaceModifier(active: isCapsule && face.avatar == nil))
         .overlay(alignment: .bottomTrailing) {
-            if !isCapsule && inbox && !history {
+            if face.showsInboxDot {
                 let shift = Self.dotShift(face: Theme.Size.tapTarget * k, dot: dot)
                 InboxDot(size: dot).offset(x: shift, y: shift)
             }
         }
-        .accessibilityLabel(String(localized: "Chat History [Shell Components 60636b]"))
-        .modifier(OptionalAccessibilityValueModifier(value: valueText))
-        .accessibilityHint(hintText)
+        .accessibilityLabel(face.label)
+        .modifier(OptionalAccessibilityValueModifier(value: face.value))
+        .accessibilityHint(face.hint)
         .accessibilityIdentifier(id)
     }
 

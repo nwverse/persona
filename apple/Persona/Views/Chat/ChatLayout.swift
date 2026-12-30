@@ -40,9 +40,11 @@ extension EnvironmentValues {
     /// Accept a defaults domain so regression tests can prove old persisted and launch-argument values are ignored.
     init(defaults: UserDefaults = .standard) {}
 
-    func layout(assistant: Bool) -> ChatLayout {
+    func layout(assistant: Bool, phoneAgent: Bool = false) -> ChatLayout {
         #if os(iOS)
-        return ChatLayout(on: assistant)
+        // Reading rhythm is presentation only. Exchange boxes, background activity and assistant
+        // navigation still depend on the conversation kind, not on the phone's visual treatment.
+        return ChatLayout(on: assistant, reading: phoneAgent)
         #else
         return .off
         #endif

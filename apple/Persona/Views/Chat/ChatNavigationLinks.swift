@@ -430,6 +430,7 @@ extension ChatView {
             try await Task.sleep(for: .milliseconds(120)) // an opened work line's steps are laid out first
             guard stillMatches?() != false else { return }
             withAnimation(Theme.Motion.standard) { position.scrollTo(id: target, anchor: .center) }
+            wroteEntryPosition()
             try await Task.sleep(for: .milliseconds(250))
             guard stillMatches?() != false else { return }
             quoteFlash = QuoteFlashMark(line: target, hold: hold)
@@ -734,11 +735,73 @@ extension ChatView {
         withAnimation(Theme.Motion.standard) { pane = order[j] }
     }
 
+    /// The scroll runs after layout. The target may have left `entry` by then, so capture the
+    /// request now instead of looking up whatever is pending when the scroll finally runs.
+    var entryStillCurrent: (() -> Bool)? {
+        #if os(iOS)
+        if phoneAgentRoot, let request = phoneEntry?.request {
+            return { [model, key] in request.ownsEntry(key, in: model) }
+        }
+        #endif
+        return nil
+    }
+
+    var hasPhoneLanding: Bool {
+        #if os(iOS)
+        phoneAgentRoot && model.phoneChats.agents.delivery?.key == key
+        #else
+        false
+        #endif
+    }
+
+    #if os(iOS)
+    /// Only the accepted root request may replace a workspace. Never remount the whole chat:
+    /// the same Agent can still own a draft, a menu destination or a confirmation.
+    @discardableResult func deliverPhoneLanding() -> Bool {
+        guard phoneAgentRoot, entered, scratch.presentationActive,
+              let request = model.phoneChats.agents.delivery?.request,
+              let landing = model.phoneChats.agents.takeLanding(for: key, pane: pane, in: model) else { return false }
+        invalidateScrollWork()
+        phoneEntry = nil
+        entry = nil
+        directionLinkRequest = nil
+        if viewing != nil { view(nil) }
+        switch landing {
+        case .showChat:
+            pane = .chat
+            return true
+        case .latestAnswer: entry = .latestAnswer
+        case .message(let jump): _ = prepareMessageJump(jump)
+        }
+        phoneEntry = entry == nil ? nil : .init(request: request)
+        landEntry(currentLines())
+        return true
+    }
+
+    func retireStalePhoneEntry() -> Bool {
+        guard let phoneEntry, !phoneEntry.request.ownsEntry(key, in: model) else { return false }
+        self.phoneEntry = nil
+        entry = nil
+        directionLinkRequest = nil
+        invalidateScrollWork()
+        return true
+    }
+    #endif
+
     /// A hub link asked for one of this chat's messages (AppModel.messageJump): the entry target from now; taken once.
     func takeMessageJump() -> Bool {
         guard let j = model.messageJump, j.key == key else { return false }
         if j.item == nil, style != .assistant || backgroundActivity { return false }
+        #if os(iOS)
+        if model.usesPhoneChats, !model.phoneChats.agents.canTakeInline(.message(j.id), for: key, root: phoneAgentRoot,
+                                                                       visible: scratch.presentationActive, in: model) { return false }
+        #endif
         model.messageJump = nil
+        return prepareMessageJump(j)
+    }
+
+    func prepareMessageJump(_ j: MessageJump) -> Bool {
+        if j.item == nil, style != .assistant || backgroundActivity { return false }
         #if os(iOS)
         directionLinkRequest = nil
         #endif
@@ -782,6 +845,10 @@ extension ChatView {
     /// A "Done" notification for this chat asked for its latest answer (AppModel.latestAnswerFor); taken once.
     func takeLatestAnswer() -> Bool {
         guard model.latestAnswerFor == key else { return false }
+        #if os(iOS)
+        if model.usesPhoneChats, !model.phoneChats.agents.canTakeInline(.latestAnswer, for: key, root: phoneAgentRoot,
+                                                                       visible: scratch.presentationActive, in: model) { return false }
+        #endif
         model.latestAnswerFor = nil
         return true
     }

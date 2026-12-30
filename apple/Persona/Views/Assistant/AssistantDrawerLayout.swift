@@ -53,6 +53,9 @@ import PersonaNavigationSchedules
     var screenBottom: CGFloat = 0
     /// A settle's animation is running: the sidebar is hidden when it ends, not when it starts.
     @ObservationIgnored private var settling = false
+    @ObservationIgnored private var settleRevision = 0
+    /// The closing history is still painted even after its logical destination becomes zero.
+    private(set) var closingHistory = false
 
     var isOpen: Bool { isOut }
 
@@ -93,6 +96,8 @@ import PersonaNavigationSchedules
                 }
             }
             sidebarView.isHidden = hidden
+            if history { sidebarView.isUserInteractionEnabled = progress > 0 && !closingHistory }
+            else if !sidebarView.isUserInteractionEnabled { sidebarView.isUserInteractionEnabled = true }
             sidebarView.accessibilityElementsHidden = hidden || progress == 0
         }
     }
@@ -110,6 +115,8 @@ import PersonaNavigationSchedules
         dragStart = progress
         if progress == 0 {
             UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+        } else if history {
+            Keyboard.dismiss()
         }
     }
 
@@ -142,6 +149,10 @@ import PersonaNavigationSchedules
         #if DEBUG
         ShellTrace.shared.note("drawer \(target == 0 ? "close" : "open")")
         #endif
+        settleRevision &+= 1
+        let revision = settleRevision
+        if history && target == 0 && progress > 0 { Keyboard.dismiss() }
+        closingHistory = history && !reduceMotion && progress > 0 && target == 0
         if history && reduceMotion {
             settling = false
             UIView.performWithoutAnimation { progress = target }
@@ -152,8 +163,9 @@ import PersonaNavigationSchedules
         UIView.animate(motion) {
             withAnimation(motion) { progress = target }
         } completion: { [weak self] in
-            guard let self else { return }
+            guard let self, revision == settleRevision else { return }
             settling = false
+            closingHistory = false
             applyToUIKit()
         }
     }
@@ -217,8 +229,8 @@ struct AssistantDrawerLayout<Sidebar: View, Page: View>: View {
                     .zIndex(inPlace ? 1 : 0)
                 if history {
                     page
-                        .allowsHitTesting(!drawer.isOut)
-                        .accessibilityHidden(drawer.isOut)
+                        .allowsHitTesting(!drawer.isOut && !drawer.closingHistory)
+                        .accessibilityHidden(drawer.isOut || drawer.closingHistory)
                         .overlay { HistoryVeil(drawer: drawer) }
                 } else {
                     page.padding(.top, top)

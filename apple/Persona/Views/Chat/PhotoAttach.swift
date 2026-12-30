@@ -96,12 +96,26 @@ import SwiftUI
     /// away, with no computer or with the files full.
     static func spill(into files: FileAttachments, machine: MachineRef?, model: AppModel, dest: String? = nil) -> ((UIImage) -> Bool)? {
         guard let machine else { return nil }
+        #if os(iOS)
+        let owner = model.phoneChats.hasRun ? model.phoneComposerOwnership(for: machine.group) : nil
+        #endif
         return { img in
-            guard files.items.count < FileAttachments.most else { return false }
+            guard !files.isInvalidated, files.items.count < FileAttachments.most else { return false }
+            #if os(iOS)
+            if let owner, !model.isCurrentPhoneComposerOwner(owner) { return false }
+            #endif
             Task {
-                if let url = await Task.detached(priority: .userInitiated, operation: { fileCopy(img) }).value {
-                    files.start([url], machine: machine, model: model, dest: dest, owned: true)
+                guard let url = await Task.detached(priority: .userInitiated, operation: { fileCopy(img) }).value else { return }
+                #if os(iOS)
+                let ownerValid = owner.map { model.isCurrentPhoneComposerOwner($0) } ?? true
+                #else
+                let ownerValid = true
+                #endif
+                guard !files.isInvalidated, ownerValid else {
+                    try? FileManager.default.removeItem(at: url.deletingLastPathComponent())
+                    return
                 }
+                files.start([url], machine: machine, model: model, dest: dest, owned: true)
             }
             return true
         }

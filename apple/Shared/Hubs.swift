@@ -280,6 +280,10 @@ nonisolated struct HubRegistry: Codable, Hashable, Sendable {
     var hubs: [PairedHub] = []
     /// group id → the name the user gave it (Settings › hub › Rename).
     var groupNames: [String: String] = [:]
+    /// iPhone Chats-first trial: group id → primary account ID that owned legacy untagged generic
+    /// composer files before a primary change finished migrating on disk (`""` = whole group removed).
+    /// Nil on untouched devices and once disk ownership is confirmed; omitted from JSON when nil.
+    var phoneLegacyInputOwners: [String: String]? = nil
 
     /// The groups, in the order their first hub was paired; the default group first when there is one.
     var groups: [String] {

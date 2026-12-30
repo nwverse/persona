@@ -8,8 +8,24 @@ import UserNotifications
 extension AppModel {
     /// Saves the registry, unless it could not be read: writing then would replace the real one (or delete it, empty).
     func saveRegistry(_ r: HubRegistry) {
-        hubPairing.saveRegistry(r, syncExtensionSurfaces: { self.syncExtensionSurfaces() })
+        hubPairing.saveRegistry(r, in: self)
     }
+
+    /// Local-only handoff when an unreadable keychain registry becomes readable: adopts `r` without
+    /// treating the initial unlock as a pairing replacement, and kicks off any deferred composer draft load.
+    func adoptUnlockedRegistry(_ r: HubRegistry) {
+        hubPairing.adoptUnlockedRegistry(r, in: self)
+    }
+
+    #if os(iOS)
+    func preparePhonePairingHandoff(
+        from expected: HubRegistry,
+        to next: HubRegistry,
+        attempt: UUID? = nil
+    ) async throws {
+        try await hubPairing.preparePhonePairingHandoff(from: expected, to: next, attempt: attempt, in: self)
+    }
+    #endif
 
     /// The keychain could not be read at launch: try again (the app came to the front, the phone was unlocked), and
     /// once it reads, start as a launch with it would have.

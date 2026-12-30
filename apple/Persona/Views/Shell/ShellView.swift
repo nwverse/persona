@@ -32,12 +32,21 @@ struct ShellView: View {
         tabBar ? ShellTabBar.showsMessages(on: model) : MessagesPreference.shared.shows
     }
 
+    private var onPhoneAgents: Bool { phoneChats && shell.page == 1 && !shell.isCoveringTab }
+    private var agentDrawer: Bool {
+        #if os(iOS)
+        onPhoneAgents && model.phoneChats.agents.selected != nil && shell.phoneAgentPath.isEmpty
+        #else
+        false
+        #endif
+    }
+
     var body: some View {
         #if DEBUG || PERF_SIGNPOST
         let _ = PerfTrace.body("ShellView")
         #endif
         @Bindable var model = model
-        AssistantDrawerLayout(drawer: shell.drawer, enabled: shell.atRoot && !shell.phoneEditorOpen,
+        AssistantDrawerLayout(drawer: shell.drawer, enabled: shell.atRoot && !shell.phoneEditorOpen && (!onPhoneAgents || agentDrawer),
                               backdrop: Theme.Shell.drawer, pager: tabBar ? nil : shell.pager, edgeOpens: tabBar,
                               history: phoneChats, sidebar: { sidebar }, page: content)
             .environment(\.shell, shell)
@@ -58,8 +67,19 @@ struct ShellView: View {
                 // Targeted opens can replace the chat in place without the old footer disappearing.
                 if old != nil, old != new, shell.phoneEditorOpen { shell.phoneEditorOpen = false }
             }
+            #if os(iOS)
+            .onChange(of: phoneChats ? model.phoneChats.scope : nil) { _, _ in
+                shell.phoneAgentPath = NavigationPath()
+                shell.phoneDirectory.reset()
+                if shell.drawer.isOut { shell.drawer.close() }
+            }
+            #endif
+            .onChange(of: agentDrawer) { _, active in
+                if !active, shell.drawer.isOut { shell.drawer.close() }
+            }
             .onChange(of: phoneChats, initial: true) { _, on in
                 shell.phoneChats = on
+                shell.phoneAgentPath = NavigationPath()
                 if !on { shell.phoneEditorOpen = false }
                 shell.editingBar = false
                 if shell.drawer.isOut { shell.drawer.close() }
@@ -135,7 +155,7 @@ struct ShellView: View {
                         .modifier(ShellPageSlide(shell: shell, index: 0))
                 }
                 if shell.agentsBuilt {
-                    ChatsView()
+                    agentsPage
                         .modifier(ShellPageSlide(shell: shell, index: 1))
                         // A chat under the Agents page's rail keeps its buttons clear of the tab bar (iPhone Duo, #9837).
                         .modifier(SideColumnScope(own: true))
@@ -157,7 +177,33 @@ struct ShellView: View {
         }
     }
 
-    private var sidebar: some View {
+    @ViewBuilder private var agentsPage: some View {
+        #if os(iOS)
+        if phoneChats {
+            PhoneAgentHome(shell: shell)
+                .id(model.phoneChats.scope?.suffix)
+        } else {
+            ChatsView()
+        }
+        #else
+        ChatsView()
+        #endif
+    }
+
+    @ViewBuilder private var sidebar: some View {
+        #if os(iOS)
+        if agentDrawer {
+            PhoneAgentHistory(shell: shell)
+                .id(model.phoneChats.scope?.suffix)
+        } else {
+            assistantSidebar
+        }
+        #else
+        assistantSidebar
+        #endif
+    }
+
+    private var assistantSidebar: some View {
         AssistantSidebar(current: model.assistantCurrent,
                          open: { key in
                              // Under the open drawer: no slide; the page switches, then closes the drawer (AssistantView).

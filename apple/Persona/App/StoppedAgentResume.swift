@@ -36,6 +36,9 @@ struct ComposerSendSnapshot {
     let contextIDs: Set<UUID>
     let comments: [MessageComment]
     let commentIDs: Set<UUID>
+    #if os(iOS)
+    let phoneOwner: AppModel.PhoneComposerOwnership?
+    #endif
 
     var hasAttachments: Bool {
         !images.isEmpty || !attachedFiles.isEmpty || !contexts.isEmpty || !comments.isEmpty
@@ -140,11 +143,47 @@ extension AppModel {
         )
     }
 
+    #if os(iOS)
+    typealias ComposerSendOwner = PhoneComposerOwnership
+    #else
+    typealias ComposerSendOwner = Never
+    #endif
+
     /// Captures the exact draft generation, photos, ready uploads, quotes, and comments participating in a send.
     func captureComposerSendSnapshot(
         for key: SessionKey,
         rawText: String,
         draftClearedBeforeSend: Bool = false
+    ) -> ComposerSendSnapshot {
+        #if os(iOS)
+        return makeComposerSendSnapshot(
+            for: key, rawText: rawText, draftClearedBeforeSend: draftClearedBeforeSend,
+            phoneOwner: phoneChats.hasRun ? phoneComposerOwnership(for: key.group) : nil
+        )
+        #else
+        return makeComposerSendSnapshot(for: key, rawText: rawText, draftClearedBeforeSend: draftClearedBeforeSend, phoneOwner: nil)
+        #endif
+    }
+
+    #if os(iOS)
+    func captureComposerSendSnapshot(
+        for key: SessionKey,
+        rawText: String,
+        draftClearedBeforeSend: Bool = false,
+        owner: PhoneComposerOwnership?
+    ) -> ComposerSendSnapshot {
+        makeComposerSendSnapshot(
+            for: key, rawText: rawText, draftClearedBeforeSend: draftClearedBeforeSend,
+            phoneOwner: owner ?? (phoneChats.hasRun ? phoneComposerOwnership(for: key.group) : nil)
+        )
+    }
+    #endif
+
+    private func makeComposerSendSnapshot(
+        for key: SessionKey,
+        rawText: String,
+        draftClearedBeforeSend: Bool,
+        phoneOwner: ComposerSendOwner?
     ) -> ComposerSendSnapshot {
         let draft = draftState(key)
         let held = composerAttachments(key)
@@ -153,6 +192,23 @@ extension AppModel {
         let readyFiles = held.files.readyItems
         let capturedContexts = composerContexts[key] ?? []
         let capturedComments = composerComments[key] ?? []
+        #if os(iOS)
+        return ComposerSendSnapshot(
+            rawText: rawText,
+            draftClearedBeforeSend: draftClearedBeforeSend,
+            draftGeneration: draft.editGeneration,
+            images: capturedImages.map(\.0),
+            imagePayloads: capturedImages.map(\.1),
+            videoIDs: Set(readyVideos.map(\.id)),
+            fileIDs: Set(readyFiles.map(\.id)),
+            attachedFiles: readyVideos.map(\.file) + readyFiles.map(\.file),
+            contexts: capturedContexts,
+            contextIDs: Set(capturedContexts.map(\.id)),
+            comments: capturedComments,
+            commentIDs: Set(capturedComments.map(\.id)),
+            phoneOwner: phoneOwner
+        )
+        #else
         return ComposerSendSnapshot(
             rawText: rawText,
             draftClearedBeforeSend: draftClearedBeforeSend,
@@ -167,12 +223,16 @@ extension AppModel {
             comments: capturedComments,
             commentIDs: Set(capturedComments.map(\.id))
         )
+        #endif
     }
 
     /// Removes only the draft text, photos, ready uploads, quotes, and comments captured in `snapshot`.
     /// Returns `true` when the stored text draft was cleared so the caller can also clear its local selection.
     @discardableResult
     func consumeSentComposerSnapshot(_ snapshot: ComposerSendSnapshot, for key: SessionKey) -> Bool {
+        #if os(iOS)
+        if let owner = snapshot.phoneOwner, !isCurrentPhoneComposerOwner(owner) { return false }
+        #endif
         var clearedDraft = false
         if !snapshot.draftClearedBeforeSend {
             let draft = draftState(key)
@@ -207,6 +267,15 @@ extension AppModel {
         setDraft(restored, for: key)
         return true
     }
+
+    #if os(iOS)
+    /// Same as `restoreUnsentDraft(_:for:)`, dropping the restore if the group's pairing changed while the async callback waited.
+    @discardableResult
+    func restoreUnsentDraft(_ unsent: String, for key: SessionKey, owner: PhoneComposerOwnership?) -> Bool {
+        if let owner, !isCurrentPhoneComposerOwner(owner) { return false }
+        return restoreUnsentDraft(unsent, for: key)
+    }
+    #endif
 
     /// Upserts a refreshed or resumed session row into `sessionsByMachine`, replacing an existing stopped row in place.
     func upsertSession(_ session: Session) {
@@ -250,6 +319,49 @@ extension AppModel {
         isOwnerComposer: Bool = false,
         readOnly: Bool = false
     ) async -> StoppedAgentSendResult {
+        #if os(iOS)
+        return await sendWithAutoResumeIfNeeded(
+            key, text: text, images: images, via: via, isOwnerComposer: isOwnerComposer, readOnly: readOnly,
+            phoneOwner: phoneChats.hasRun ? phoneComposerOwnership(for: key.group) : nil
+        )
+        #else
+        return await sendWithAutoResumeIfNeededBody(
+            key, text: text, images: images, via: via, isOwnerComposer: isOwnerComposer, readOnly: readOnly,
+            ownerMatches: { true }
+        )
+        #endif
+    }
+
+    #if os(iOS)
+    func sendWithAutoResumeIfNeeded(
+        _ key: SessionKey,
+        text: String,
+        images: [ImagePayload] = [],
+        via: APIClient.MessageVia? = nil,
+        isOwnerComposer: Bool = false,
+        readOnly: Bool = false,
+        phoneOwner: PhoneComposerOwnership?
+    ) async -> StoppedAgentSendResult {
+        let ownerMatches: () -> Bool = { [self] in
+            phoneOwner.map { isCurrentPhoneComposerOwner($0) } ?? true
+        }
+        guard ownerMatches() else { return .failed("") }
+        return await sendWithAutoResumeIfNeededBody(
+            key, text: text, images: images, via: via, isOwnerComposer: isOwnerComposer, readOnly: readOnly,
+            ownerMatches: ownerMatches
+        )
+    }
+    #endif
+
+    private func sendWithAutoResumeIfNeededBody(
+        _ key: SessionKey,
+        text: String,
+        images: [ImagePayload] = [],
+        via: APIClient.MessageVia? = nil,
+        isOwnerComposer: Bool = false,
+        readOnly: Bool = false,
+        ownerMatches: () -> Bool
+    ) async -> StoppedAgentSendResult {
         guard let session = latest(key) else {
             let reason = String(localized: "This conversation isn't available")
             toast = Toast(reason, style: .error)
@@ -290,6 +402,7 @@ extension AppModel {
 
         do {
             var resumed = try await api.start(Self.stoppedResumeStartRequest(for: session))
+            guard ownerMatches() else { return .failed("") }
             if resumed.hubGroup == nil, !key.group.isEmpty {
                 resumed.hubGroup = key.group
             }
@@ -297,6 +410,7 @@ extension AppModel {
             upsertSession(resumed)
             if latest(targetKey)?.canSend != true {
                 await refreshSessionDetail(targetKey, force: true)
+                guard ownerMatches() else { return .failed("") }
             }
             guard latest(targetKey)?.canSend == true else {
                 Haptics.error()
@@ -313,6 +427,7 @@ extension AppModel {
             }
             return .sent(targetKey)
         } catch {
+            guard ownerMatches() else { return .failed("") }
             if error.isCancellation { return .failed("") }
             Haptics.error()
             let reason = error.shown ?? String(localized: "Couldn't resume the session")

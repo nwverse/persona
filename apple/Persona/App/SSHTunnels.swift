@@ -269,8 +269,12 @@ final class SSHTunnels {
     }
 
     /// The hub just paired keeps the tunnel it was paired through, under its own id.
-    func adopt(_ from: String, as id: String) {
-        guard from != id, let t = tunnels.removeValue(forKey: from) else { return }
+    /// When `owner` is given, adoption succeeds only if that pairing attempt still owns `from`,
+    /// never stealing a later attempt's tunnel or closing `id`'s existing tunnel prematurely.
+    func adopt(_ from: String, as id: String, openedBy owner: UUID? = nil) {
+        guard from != id, let existing = tunnels[from] else { return }
+        if let owner, existing.owner != owner { return }
+        guard let t = tunnels.removeValue(forKey: from) else { return }
         close(id)
         tunnels[id] = t
         states[id] = states.removeValue(forKey: from)

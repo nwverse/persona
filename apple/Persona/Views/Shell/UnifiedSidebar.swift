@@ -180,8 +180,20 @@ struct SidebarWaitingBadge: View {
         case dot
     }
 
+    /// A supplied snapshot, even one with no number, belongs to the button that announces it.
+    nonisolated struct Count: Equatable, Sendable {
+        let number: Int?
+        let label: String
+
+        init(_ waiting: Int?) {
+            number = waiting.flatMap { $0 > 0 ? $0 : nil }
+            label = number.map { StateName.count(.needsYou, $0) } ?? ""
+        }
+    }
+
     @Environment(AppModel.self) private var model
     var style: Style = .count
+    var count: Count?
 
     /// Convenience factory for the compact floating attention dot variant.
     static func dot() -> Self {
@@ -189,11 +201,12 @@ struct SidebarWaitingBadge: View {
     }
 
     var body: some View {
-        if let waiting = model.agentsWaiting, waiting > 0 {
+        let resolved = count ?? Count(model.agentsWaiting)
+        if let waiting = resolved.number {
             Group {
                 switch style {
                 case .count:
-                    CountBadge(count: waiting, look: .needs, label: StateName.count(.needsYou, waiting))
+                    CountBadge(count: waiting, look: .needs, label: resolved.label)
                         .offset(x: Theme.Space.xs, y: -Theme.Space.xs)
                 case .dot:
                     Circle()
@@ -202,7 +215,7 @@ struct SidebarWaitingBadge: View {
                         .overlay(Circle().strokeBorder(Theme.pageBackground, lineWidth: Theme.Size.line))
                         .padding(.top, Theme.Space.xs)
                         .padding(.trailing, Theme.Space.xs)
-                        .accessibilityLabel(StateName.count(.needsYou, waiting))
+                        .accessibilityLabel(resolved.label)
                 }
             }
             .allowsHitTesting(false)

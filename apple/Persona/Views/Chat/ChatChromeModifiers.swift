@@ -168,10 +168,13 @@ extension ChatView {
     }
 
     @inline(never) func applyChatSurfaceHeader(_ base: AnyView) -> AnyView {
-        base
+        #if os(iOS)
+        let floatingHeader = style == .dev && compactFloatingInputs.showsFloatingHeader
+        #endif
+        return base
             .overlay(alignment: {
                 #if os(iOS)
-                style == .dev && compactFloatingActive ? .topLeading : .top
+                floatingHeader ? .topLeading : .top
                 #else
                 .top
                 #endif
@@ -181,7 +184,7 @@ extension ChatView {
                 // header (`pane != .chat && horizontalSizeClass == .regular`); single-pane chats (including portrait and
                 // compact/outer displays) render `devChrome`/`sideHeader` at its exact original overlay site.
                 if style == .dev, !(horizontalSizeClass == .regular && pane != .chat) {
-                    if compactFloatingActive {
+                    if floatingHeader {
                         agentCompactFloatingTopBar()
                     } else if sideBars {
                         sideHeader
@@ -244,7 +247,7 @@ extension ChatView {
     @ViewBuilder var workflowBar: some View {
         if hasWorkflows, let session {
             ChatWorkflowBarSlot(runs: session.shownWorkflows(), room: footerRoom, compact: sideBars) { a in
-                openWorkflowAgent(a)
+                afterAgentDisclosure { openWorkflowAgent(a) }
             }
         }
     }
@@ -269,7 +272,8 @@ extension ChatView {
             isHostedSheet: host != nil,
             isChatPane: pane == .chat,
             isPickMode: pick.on,
-            isSideBars: sideBars
+            isSideBars: sideBars,
+            isPhoneAgentRoot: phoneAgent
         )
     }
 
@@ -407,7 +411,7 @@ extension ChatView {
     /// The finger lifted: never stay half folded. At the newest the chrome folds (the page is all chat); elsewhere
     /// it goes to whichever end is nearer.
     func settleChrome() {
-        guard style == .dev, pane == .chat else { return }
+        guard !phoneAgentRoot, style == .dev, pane == .chat else { return }
         let full = chrome.maxCollapse
         if chrome.offset < 40 {
             hideChrome()
@@ -417,7 +421,7 @@ extension ChatView {
     }
 
     func hideChrome() {
-        guard style == .dev, pane == .chat, chrome.collapse < chrome.maxCollapse else { return }
+        guard style == .dev, !phoneAgentRoot, pane == .chat, chrome.collapse < chrome.maxCollapse else { return }
         chrome.fold(to: chrome.maxCollapse, animation: Theme.Motion.layout)
         overviewUI.showOverview = false
     }
@@ -605,10 +609,10 @@ extension ChatView {
     @ViewBuilder var statusLine: some View {
         if let status = HeaderStatus.pick(subagents, viewing: viewing) {
             HeaderStatusLine(status: status, open: { a in
-                overviewUI.openDetail(.embedded(parent: key, agent: a), fromOverview: false)
+                afterAgentDisclosure { overviewUI.openDetail(.embedded(parent: key, agent: a), fromOverview: false) }
             }, openAll: {
                 Haptics.tap()
-                overviewUI.openOverview(focus: .subagents)
+                afterAgentDisclosure { overviewUI.openOverview(focus: .subagents) }
             })
         }
     }
@@ -730,18 +734,26 @@ final class ChatChrome {
     var slimHeight: CGFloat { max(Self.compactHeight - lift, 0) }
     /// The list's offset (0 = newest), kept for deciding where to settle.
     @ObservationIgnored var offset: CGFloat = 0
-    var maxCollapse: CGFloat { max(0, height - slimHeight) }
+    /// The phone root owns a fixed row from the first frame. Only its measured height changes with text size.
+    let fixed: Bool
+
+    init(fixed: Bool = false) {
+        self.fixed = fixed
+    }
+
+    var maxCollapse: CGFloat { fixed ? 0 : max(0, height - slimHeight) }
     /// How tall the header is drawn as it is folded now (`ChromeHeaderStack`); 0 until it is measured.
     var shownHeight: CGFloat {
-        height > 0 ? max(height - min(max(collapse, 0), maxCollapse), slimHeight) : 0
+        if fixed { return height }
+        return height > 0 ? max(height - min(max(collapse, 0), maxCollapse), slimHeight) : 0
     }
-    /// The header's height once a landing has settled: the slim bar.
-    var settledHeight: CGFloat { slimHeight }
+    /// A landing clears the full fixed row or the ordinary header's slim bar.
+    var settledHeight: CGFloat { fixed ? height : slimHeight }
 
     /// Folds the header to `value`: as the finger goes (no animation), or animated there. Already there, nothing
     /// changes: a move under way ends as it would have.
     func fold(to value: CGFloat, animation: Animation? = nil) {
-        guard value != collapse else { return }
+        guard !fixed, value != collapse else { return }
         foldCount &+= 1
         let fold = foldCount
         guard let animation else {

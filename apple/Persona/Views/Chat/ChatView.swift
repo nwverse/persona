@@ -93,6 +93,10 @@ struct ChatView: View {
     #endif
     /// A hosted header's goal mark opened (`GoalSheet`); the open header's `GoalBar` keeps its own.
     @State var showGoal = false
+    #if os(iOS)
+    @State var showAgentDetails = false
+    @State var disclosedAction: (() -> Void)?
+    #endif
     /// A permission-mode pick waiting for its confirmation (`SessionModes.confirmation`, #3719).
     @State var modeConfirm: ModeConfirm?
     /// A mode change on its way to the node: the header's mode draws a spinner in place of its symbol.
@@ -173,7 +177,21 @@ struct ChatView: View {
     #endif
     /// Where to land on entry, once the lines are there: the start of the latest answer (finished, unread) or where
     /// you left off (finished, read), or the message a hub link named (`?at=`, #2696).
-    @State var entry: Entry?
+    @State var entryTarget: Entry?
+    var entry: Entry? {
+        get { entryTarget }
+        nonmutating set {
+            entryTarget = newValue
+            #if os(iOS)
+            if phoneAgentRoot { phoneEntry = nil }
+            #endif
+        }
+    }
+    #if os(iOS)
+    /// Only an explicit phone navigation owns an entry. Reading anchors, ordinary unread
+    /// landings and inline jumps must not be cancelled when that navigation is superseded.
+    @State var phoneEntry: PhoneAgentVisit.FirstPosition?
+    #endif
     /// Lines on screen (for remembering where you were).
     /// Bookkeeping written while scrolling (visible rows, finger down) and the cached lines: kept out of SwiftUI's
     /// state so writing it never re-renders the page.
@@ -257,7 +275,7 @@ struct ChatView: View {
     @State var composerTyping = false
     /// Safari-style chrome (title row, agent strip, tabs): it follows the finger as the list scrolls and settles
     /// open or folded when the finger lifts. Its own object so the per-frame updates only redraw the header.
-    @State var chrome = ChatChrome()
+    @State var chrome: ChatChrome
     /// The page's height, read by the pending cards only (#926).
     @State var footerRoom = FooterRoom()
     /// The chat pane's bottom safe area (the home indicator, or the keyboard): a floating composer's list runs on under it.
@@ -311,15 +329,22 @@ struct ChatView: View {
     /// Explicit `#1808` session review menu availability and submission state (kept as one reference for stack budget).
     @State var sessionReview = SessionReviewMenuModel()
 
+    /// A root in the opt-in phone directory, never a task, assistant or nested detail.
+    let phoneAgentRoot: Bool
+    var phoneAgent: Bool { phoneAgentRoot && style == .dev && shell?.phoneChats == true && host == nil }
+
     /// `sidePage`: the page is a side session's or subagent's own (`SideSessionPage`, `SubagentDetailPage`), which shows
     /// that session directly without redirecting to its parent. `initialSubagent`: an embedded `parent@agent` subagent to
     /// show immediately when hosted by `SubagentDetailPage`.
     init(key: SessionKey, style: ChatStyle = .dev, itemManager: String? = nil, sidePage: Bool = false,
-         backgroundActivity: Bool = false, initialSubagent: Subagent? = nil, readingOwner: String? = nil) {
+         backgroundActivity: Bool = false, initialSubagent: Subagent? = nil, readingOwner: String? = nil,
+         phoneAgentRoot: Bool = false) {
+        self.phoneAgentRoot = phoneAgentRoot
+        _chrome = State(initialValue: ChatChrome(fixed: phoneAgentRoot))
         self.readingOwner = readingOwner
         // Built again for the same path (a tree swap): the agent its header switched to, not the one it opened with.
         #if os(iOS)
-        var start = style == .dev && !sidePage ? AppModel.shared.chatSwitched[key] ?? key : key
+        var start = style == .dev && !sidePage && !phoneAgentRoot ? AppModel.shared.chatSwitched[key] ?? key : key
         #else
         var start = key
         #endif
@@ -1690,12 +1715,20 @@ struct ChatView: View {
             }
         }
         if style == .dev, let host { hostedMenuItems(host) }
+        // Move the title's existing action into the same menu, not beside a second overview.
+        // An explicit More placement still uses the original menu row below.
+        if phoneAgent, showsTitleOverview || model.connection.shown != .online { infoTitleButton }
         if style == .dev, let session {
             if headerVisibility(.overview) == .more, model.connection.shown == .online {
                 Button { overviewUI.openOverview() } label: {
                     Label("Session overview [Session Overview]", systemImage: Theme.Icon.info)
                 }
                 .accessibilityIdentifier("chat-overview-action")
+            }
+            if phoneAgent, headerModeSession != nil || session.spaceKey != nil || session.loop != nil ||
+                !(session.background ?? []).isEmpty || (session.goal != nil && chromeLayout.isVisible(.goalBar)) || hasWorkflows || shownCloseout != nil ||
+                !(session.ports ?? []).isEmpty || !sides.isEmpty || !subagents.isEmpty {
+                compactTitleControl
             }
             // Not the header's to observe: the facts read the machines, links and pins (#10231).
             AgentActionMenuReader(session: session, currentPane: pane, hosted: host != nil, showsSpace: openSpace != nil,
@@ -1934,33 +1967,53 @@ struct ChatView: View {
 
     #endif
 
-    var compactTitleControl: some View {
-        Button { Haptics.tap(); showChrome() } label: {
-            HStack(spacing: Theme.Space.sm) {
-                // Out of reach: the slim bar says so too (the open header's subtitle explains on a tap).
-                if model.connection.shown != .online {
-                    ProgressView().controlSize(.mini)
-                    Text(ConnectionLabel.text(model.connection.shown, hubRestarting: model.hubUpdate?.restarting == true)).lineLimit(1)
-                } else {
-                    if let s = session {
-                        if !s.assistant { AgentMark(s, side: Theme.Size.markXS) } // its agent before its state (#6390)
-                        StatusDot(state: s.state, size: 7, waiting: s.waitsInBackground)
-                    }
-                    Text(compactTitle).lineLimit(1).truncationMode(.tail)
-                }
+    /// The existing detail disclosure moves from the folded title to More on the phone root.
+    @ViewBuilder var compactTitleControl: some View {
+        let disclosure = Button {
+            Haptics.tap()
+            #if os(iOS)
+            if phoneAgent { showAgentDetails = true; return }
+            #endif
+            showChrome()
+        } label: {
+            if phoneAgent {
+                Label("Agent controls [Phone Agents]", systemImage: Theme.Icon.agents)
+            } else {
+                foldedTitleLabel
             }
-            .animation(Theme.Motion.standard, value: model.connection.shown)
-            .font(Theme.Font.captionStrong)
-            .padding(.horizontal, Theme.Space.m)
-            .scaledFrame(height: Theme.Size.wellXS)
-            .background(Theme.Fill.chip, in: .capsule)
-            .contentShape(.capsule)
         }
-        .buttonStyle(.plain)
-        .accessibilityLabel(model.connection.shown != .online ? String(localized: "\(ConnectionLabel.text(model.connection.shown, hubRestarting: model.hubUpdate?.restarting == true)), show title and tags")
-                            : String(localized: "\(compactTitle), show title and tags"))
-        .accessibilityIdentifier("chat.compactTitle")
-        .titleSaysLink() // the slim bar says Connecting… too: the shell's floating pill does not say it again
+        if phoneAgent {
+            disclosure.accessibilityIdentifier("phone-agent-controls")
+        } else {
+            disclosure
+                .buttonStyle(.plain)
+                .accessibilityLabel(model.connection.shown != .online ? String(localized: "\(ConnectionLabel.text(model.connection.shown, hubRestarting: model.hubUpdate?.restarting == true)), show title and tags")
+                                    : String(localized: "\(compactTitle), show title and tags"))
+                .accessibilityIdentifier("chat.compactTitle")
+                .titleSaysLink()
+        }
+    }
+
+    var foldedTitleLabel: some View {
+        HStack(spacing: Theme.Space.sm) {
+            // Out of reach: the slim bar says Connecting too.
+            if model.connection.shown != .online {
+                ProgressView().controlSize(.mini)
+                Text(ConnectionLabel.text(model.connection.shown, hubRestarting: model.hubUpdate?.restarting == true)).lineLimit(1)
+            } else {
+                if let s = session {
+                    if !s.assistant { AgentMark(s, side: Theme.Size.markXS) } // its agent before its state (#6390)
+                    StatusDot(state: s.state, size: 7, waiting: s.waitsInBackground)
+                }
+                Text(compactTitle).lineLimit(1).truncationMode(.tail)
+            }
+        }
+        .animation(Theme.Motion.standard, value: model.connection.shown)
+        .font(Theme.Font.captionStrong)
+        .padding(.horizontal, Theme.Space.m)
+        .scaledFrame(height: Theme.Size.wellXS)
+        .background(Theme.Fill.chip, in: .capsule)
+        .contentShape(.capsule)
     }
 
     /// The chrome folded away: back, the session's name as the open header says it — tap it for everything again,
@@ -2180,6 +2233,9 @@ struct ChatView: View {
         } subtitle: {
             if link != .online {
                 ConnectionLabel(phase: link, compact: true).transition(.opacity)
+            } else if phoneAgent, let session {
+                Text(session.stateLabel(muted: model.isMuted(session)))
+                    .font(Theme.Font.caption).foregroundStyle(.secondary).lineLimit(1)
             } else if style == .dev, let s = session {
                 devCapsuleSubtitle(s).transition(.opacity)
             } else if !subtitle.isEmpty {
@@ -2309,9 +2365,78 @@ struct ChatView: View {
     }
 
 
-    /// The Agents header: back, title (with the state), the terminal and ⋯; under them, when there are any, the other
-    /// agents of the space (a menu) and a /loop or background work. It folds into a slim bar as the list scrolls.
-    var devChrome: some View {
+    /// The iPhone trial keeps a single row. Other Agent pages fold into a slim bar while scrolling.
+    @ViewBuilder var devChrome: some View {
+        #if os(iOS)
+        if phoneAgent { phoneAgentChrome() } else { foldingAgentChrome }
+        #else
+        foldingAgentChrome
+        #endif
+    }
+
+    #if os(iOS)
+    /// One stable row, even while scrolling. Only the overflow offers Info or Connection Details;
+    /// the title is the same non-interactive heading for touch, VoiceOver and keyboard navigation.
+    /// Note: `reviewRequest` stays mounted once in `ChatModalPresenter` (`ChatViewModularizationTests`).
+    @inline(never) func phoneAgentChrome() -> AnyView {
+        ChatSideSessionsHost(parent: key, on: true, ui: sideUI) {
+            HStack(spacing: Theme.Space.s) {
+                if pane == .chat, let shell {
+                    AgentCapsuleDrawerFace(key: key, history: true) { shell.drawer.open() }
+                } else {
+                    headerBackButton
+                }
+                agentCapsuleTitleLabel(chevron: false)
+                    .accessibilityElement(children: .combine)
+                    .accessibilityAddTraits(.isHeader)
+                    .accessibilityIdentifier("chat.title")
+                    .allowsHitTesting(false)
+                moreMenu { ShellCircleLabel(symbol: Theme.Icon.more) }
+                    .connectionDetails($showLink)
+            }
+            .padding(.horizontal, Theme.Space.l)
+            .padding(.top, AssistantTopBar.topInset)
+            .padding(.bottom, Theme.Space.xs)
+            .shellTopBarScaled()
+            .background(alignment: .top) { BarFog(solid: AssistantTopBar.fogSolid, fade: AssistantTopBar.fade) }
+            .onGeometryChange(for: CGFloat.self) { $0.size.height.rounded(.up) } action: { height in
+                if chrome.height != height { chrome.height = height }
+            }
+            .modifier(PhoneHeaderVisibility())
+            .phoneScreenshotStatusBarMark(visible: true) { Theme.pageBackground }
+            .sheet(isPresented: $showAgentDetails, onDismiss: finishAgentDisclosure) { phoneAgentDetails() }
+        }
+        .stackSegment()
+    }
+
+    @inline(never) func phoneAgentDetails() -> AnyView {
+        let tabs = session?.spaceKey != nil
+        let activity = session?.loop != nil || !(session?.background ?? []).isEmpty
+        let mode = headerModeSession
+        return NavigationStack {
+            ScrollView {
+                VStack(spacing: Theme.Space.m) {
+                    headerContextRow(tabs: tabs, activity: activity, mode: mode, sides: sides)
+                    if let goal = session?.goal, chromeLayout.isVisible(.goalBar) { headerGoal(goal) }
+                    if hasWorkflows { headerWorkflows() }
+                    if shownCloseout != nil { headerCloseout() }
+                    if let ports = session?.ports, !ports.isEmpty { headerPorts(ports) }
+                    if pane == .chat { headerStatus() }
+                }
+                .padding(.vertical, Theme.Space.l)
+            }
+            .navigationTitle(shownTitle)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { SheetClose { showAgentDetails = false } }
+        }
+        .presentationDetents([.medium, .large])
+        .presentationDragIndicator(.visible)
+        .stackSegment()
+    }
+    #endif
+
+    /// The ordinary header includes the space's other agents, loops and background work when present.
+    var foldingAgentChrome: some View {
         ChatSideSessionsHost(parent: key, on: host == nil, ui: sideUI) {
             ChromeHeader(chrome: chrome, allowPhoneStatusBarMark: host == nil, touched: { scratch.lastActivity = .now }) {
                 VStack(spacing: 0) {
@@ -2454,6 +2579,36 @@ struct ChatView: View {
         }
     }
 
+    /// The page already owns these sheets and the permission confirmation. Never ask UIKit
+    /// to present one behind the optional controls sheet, or apply it to a replacement chat.
+    func afterAgentDisclosure(_ action: @escaping () -> Void) {
+        #if os(iOS)
+        if phoneAgentRoot && showAgentDetails {
+            let request = PhoneAgentVisit.Request(in: model, group: key.group)
+            disclosedAction = { [model, key] in
+                guard request.current(in: model), model.phoneChats.agents.selected == key,
+                      model.selectedTabNow == .chats, model.tabRouter?.isCoveringTab != true else { return }
+                action()
+            }
+            showAgentDetails = false
+            return
+        }
+        #endif
+        action()
+    }
+
+    #if os(iOS)
+    func finishAgentDisclosure() {
+        let action = disclosedAction
+        disclosedAction = nil
+        action?()
+    }
+    #endif
+
+    func pickHeaderMode(_ mode: String) {
+        afterAgentDisclosure { requestMode(mode) }
+    }
+
     /// The header's second row: the space's other agents on the left, taking the width there is, and this agent's /loop
     /// and background work as one pill held at the trailing end (there too without tabs), so neither moves when the
     /// other comes or goes. Its side sessions' chip leads the trailing group while it has any (#7944).
@@ -2468,11 +2623,13 @@ struct ChatView: View {
             // which stays put as the work comes and goes.
             if activity || mode != nil || !sides.isEmpty {
                 HStack(spacing: Theme.Space.s) {
-                    if !sides.isEmpty { SideSessionsChip(sides: sides) { sideUI.showList = true } }
+                    if !sides.isEmpty { SideSessionsChip(sides: sides) { afterAgentDisclosure { sideUI.showList = true } } }
                     if activity {
-                        ActivityChips(loop: session?.loop, background: session?.background ?? []) { overviewUI.openOverview(focus: .background) }
+                        ActivityChips(loop: session?.loop, background: session?.background ?? []) {
+                            afterAgentDisclosure { overviewUI.openOverview(focus: .background) }
+                        }
                     }
-                    if let mode { HeaderModeButton(session: mode, changing: modeChanging, allowSwitch: headerModeAllowSwitch, pick: requestMode).equatable() }
+                    if let mode { HeaderModeButton(session: mode, changing: modeChanging, allowSwitch: headerModeAllowSwitch, pick: pickHeaderMode).equatable() }
                 }
             }
         }
@@ -2608,27 +2765,36 @@ struct ChatView: View {
         .titleSaysLink() // the shell's floating pill does not say Connecting… again under this title
     }
 
-    var infoTitleButton: some View {
+    @ViewBuilder var infoTitleButton: some View {
         let link = model.connection.shown
-        return Group {
-            if showsTitleOverview || link != .online {
-                Button {
-                    Haptics.tap()
-                    if link != .online { showLink = true } else { overviewUI.openOverview() }
-                } label: {
-                    titleLabel(chevron: false)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(link != .online ? String(localized: "\(shownTitle), \(ConnectionLabel.text(link, hubRestarting: model.hubUpdate?.restarting == true)), view connection details") : String(localized: "\(shownTitle), view session info"))
+        let info = Button {
+            Haptics.tap()
+            if link != .online { showLink = true } else { overviewUI.openOverview() }
+        } label: {
+            if phoneAgent {
+                if link != .online { Label("Connection Details", systemImage: Theme.Icon.offline) }
+                else { Label("Session overview [Session Overview]", systemImage: Theme.Icon.info) }
             } else {
                 titleLabel(chevron: false)
             }
         }
-        .accessibilityIdentifier("chat.title")
-        #if DEBUG
-        .modifier(UITestSessionProof(session: key.path))
-        #endif
-        .connectionDetails($showLink)
+        if phoneAgent {
+            info.accessibilityIdentifier(link != .online ? "chat-connection-action" : "chat-overview-action")
+        } else {
+            Group {
+                if showsTitleOverview || link != .online {
+                    info.buttonStyle(.plain)
+                        .accessibilityLabel(link != .online ? String(localized: "\(shownTitle), \(ConnectionLabel.text(link, hubRestarting: model.hubUpdate?.restarting == true)), view connection details") : String(localized: "\(shownTitle), view session info"))
+                } else {
+                    titleLabel(chevron: false)
+                }
+            }
+            .accessibilityIdentifier("chat.title")
+            #if DEBUG
+            .modifier(UITestSessionProof(session: key.path))
+            #endif
+            .connectionDetails($showLink)
+        }
     }
 
     /// A hosting page's part of ⋯ (#3255): what it is about (the session's own title when the page's differs, the
@@ -2871,17 +3037,26 @@ struct ChatView: View {
 #if os(iOS)
 /// Compact persona face drawer trigger inside an Agent chat's capsule top bar; delegates to `ShellPersonaButton`.
 private struct AgentCapsuleDrawerFace: View {
+    @Environment(AppModel.self) private var model
     let key: SessionKey
+    var history = false
     let action: () -> Void
 
     var body: some View {
-        ShellPersonaButton.capsule(
-            id: "sidebar-drawer-button",
-            key: key,
-            machineID: key.machineID,
-            action: action
-        )
-        .overlay(alignment: .topTrailing) { SidebarWaitingBadge() }
+        let waiting = history ? SidebarWaitingBadge.Count(model.agentsWaiting) : nil
+        let button = if let waiting {
+            ShellPersonaButton.agentHistory(waiting, action: action)
+        } else {
+            ShellPersonaButton.capsule(
+                id: "sidebar-drawer-button",
+                key: key,
+                machineID: key.machineID,
+                action: action
+            )
+        }
+        button.overlay(alignment: .topTrailing) {
+            SidebarWaitingBadge(count: waiting).accessibilityHidden(history)
+        }
     }
 }
 #endif

@@ -6,6 +6,25 @@ import PersonaWire
 extension AgentsList {
     // MARK: Recently active
 
+    @ViewBuilder func phoneGroups(_ rows: AgentListProjection.PhoneRows) -> some View {
+        if !rows.running.isEmpty {
+            listSection {
+                cappedRows(rows.running, key: "phone-running") { row in slotRow(row, context: true) }
+            } header: {
+                SectionHeader(title: String(localized: "Running [Phone Agents]"), count: nil, tone: StatusPalette.working)
+                    .accessibilityAddTraits(.isHeader)
+            }
+        }
+        if !rows.recent.isEmpty {
+            listSection {
+                cappedRows(rows.recent, key: "phone-recent") { row in slotRow(row, context: true) }
+            } header: {
+                SectionHeader(title: String(localized: "Recent [Phone Agents]"), count: nil, tone: StatusPalette.idle)
+                    .accessibilityAddTraits(.isHeader)
+            }
+        }
+    }
+
     @ViewBuilder func recentSection(_ sessions: [Session]) -> some View {
         if !sessions.isEmpty {
             listSection {
@@ -53,11 +72,11 @@ extension AgentsList {
     /// The Needs You section: one row per session that waits for the user, its cards under it (`AgentsNeedsYou`), the
     /// questions and approvals answered in place. Not while searching.
     @ViewBuilder func needsYouSection(_ needsYou: [AgentsNeedsYou.Row]) -> some View {
-        if !needsYou.isEmpty && query.isEmpty {
+        if !needsYou.isEmpty && query.isEmpty && (!phoneSections || appliedScope == .all) {
             listSection {
                 ForEach(needsYou) { row in needsYouRow(row).modifier(NeedsAnchor(unified: unified)) }
             } header: {
-                SectionHeader(title: StateName.needsYou.text, count: needsYou.count, tone: StatusPalette.needsYou)
+                SectionHeader(title: StateName.needsYou.text, count: phoneSections ? nil : needsYou.count, tone: StatusPalette.needsYou)
                     .searchTraceMark("needs")
                     .modifier(NeedsAnchor(unified: unified))
             }

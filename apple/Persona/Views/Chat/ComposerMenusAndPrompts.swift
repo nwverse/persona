@@ -521,20 +521,23 @@ extension Composer {
 
     #if os(iOS)
     var attachHost: AttachSheetHost {
+        let owner = model.phoneChats.hasRun ? model.phoneComposerOwnership(for: key.group) : nil
+        let targetHeld = held
         // past the hub's pictures a pick goes as a file (`add`), so the panel takes as many as the files have room for too
-        AttachSheetHost(panel: attachPanel, makeCaption: { textBinding },
+        return AttachSheetHost(panel: attachPanel, makeCaption: { textBinding },
                         photoRoom: model.imageLimits(key.group).roomLeft(holding: images.count) + max(0, FileAttachments.most - files.items.count),
                         videoRoom: max(0, VideoAttachments.most - videos.items.count),
                         camera: CameraPicker.isAvailable ? { showCamera = true } : nil,
                         scan: DocumentScanner.isAvailable ? { showScan = true } : nil,
                         files: { showFiles = true }, placement: composerPlacement, allPhotos: { showPhotos = true },
                         reference: { action in
+                            if let owner, !model.isCurrentPhoneComposerOwner(owner) { return }
                             switch action {
                             case .pick(let kind): contextPick = kind
                             default: reference(action)
                             }
                         },
-                        finish: attachFinished)
+                        finish: { attachFinished($0, owner: owner, targetHeld: targetHeld) })
     }
 
     /// The attachment menu on iPhone (touch and hold) and on iPad (tap).
@@ -554,31 +557,63 @@ extension Composer {
     }
 
     /// What the panel handed back: picked photos and videos into the composer (and sent, from its Send), or a row's action.
-    func attachFinished(_ outcome: AttachOutcome) {
+    func attachFinished(_ outcome: AttachOutcome, owner: AppModel.PhoneComposerOwnership?,
+                        targetHeld: ComposerAttachments) {
+        let captured = owner ?? (model.phoneChats.hasRun ? model.phoneComposerOwnership(for: key.group) : nil)
+        guard !targetHeld.isInvalidated, captured.map({ model.isCurrentPhoneComposerOwner($0) }) ?? true else { return }
         switch outcome {
         case .then(let picks, let action):
-            Task { await addPicked(picks) }
+            Task {
+                guard !targetHeld.isInvalidated, captured.map({ model.isCurrentPhoneComposerOwner($0) }) ?? true else { return }
+                await addPicked(picks, into: targetHeld)
+            }
             action()
         case .closed(let picks):
-            Task { await addPicked(picks) }
+            Task {
+                guard !targetHeld.isInvalidated, captured.map({ model.isCurrentPhoneComposerOwner($0) }) ?? true else { return }
+                await addPicked(picks, into: targetHeld)
+            }
         case .send(let picks):
             Task {
-                await addPicked(picks)
+                guard !targetHeld.isInvalidated, captured.map({ model.isCurrentPhoneComposerOwner($0) }) ?? true else { return }
+                await addPicked(picks, into: targetHeld)
+                guard !targetHeld.isInvalidated, captured.map({ model.isCurrentPhoneComposerOwner($0) }) ?? true else { return }
                 if startDirectionClear(text) { return }
                 // As the box's Send: /clear first, then the gate; videos still on their way hold the message and say so (sendText).
                 if offersMainClear, MainClearCommand.isCommand(text, attachments: ridingAlong) {
                     await runMainClear()
-                } else if let gate { gate.action() } else if allowsSend { await sendText(text) }
+                } else if let gate { gate.action() } else if allowsSend { await sendText(text, owner: captured) }
             }
         }
     }
 
-    func addPicked(_ picks: AttachPicks) async {
-        await held.addPicked(picks, machine: key.machineRef, model: model, limits: limits, dest: uploadDest)
+    func addPicked(_ picks: AttachPicks, into targetHeld: ComposerAttachments) async {
+        await targetHeld.addPicked(picks, machine: key.machineRef, model: model, limits: limits, dest: uploadDest)
     }
     #endif
 
     /// Send, unless the draft is the main conversation's `/clear`, which clears even while a turn runs and past a send gate.
+    #if os(iOS)
+    func deliverOrGate(owner: AppModel.PhoneComposerOwnership? = nil) {
+        let captured = owner ?? (model.phoneChats.hasRun ? model.phoneComposerOwnership(for: key.group) : nil)
+        if let captured, !model.isCurrentPhoneComposerOwner(captured) { return }
+        if startDirectionClear(text) { return }
+        if offersMainClear, MainClearCommand.isCommand(text, attachments: ridingAlong) {
+            Task {
+                if let captured, !model.isCurrentPhoneComposerOwner(captured) { return }
+                await runMainClear()
+            }
+            return
+        }
+        if let gate { gate.action() } else {
+            let raw = text
+            Task {
+                if let captured, !model.isCurrentPhoneComposerOwner(captured) { return }
+                await sendText(raw, owner: captured)
+            }
+        }
+    }
+    #else
     func deliverOrGate() {
         if startDirectionClear(text) { return }
         if offersMainClear, MainClearCommand.isCommand(text, attachments: ridingAlong) {
@@ -590,6 +625,7 @@ extension Composer {
             Task { await sendText(raw) }
         }
     }
+    #endif
 
     func clearSentDraft(ifMatching raw: String) {
         guard text == raw else { return }
@@ -597,8 +633,27 @@ extension Composer {
         text = ""
     }
 
+    #if os(iOS)
+    @discardableResult
+    func sendText(_ raw: String, draftClearedByBar: Bool = false,
+                  owner: AppModel.PhoneComposerOwnership? = nil) async -> Bool {
+        await sendTextBody(raw, draftClearedByBar: draftClearedByBar,
+                           phoneOwner: owner ?? (model.phoneChats.hasRun ? model.phoneComposerOwnership(for: key.group) : nil))
+    }
+    #else
     @discardableResult
     func sendText(_ raw: String, draftClearedByBar: Bool = false) async -> Bool {
+        await sendTextBody(raw, draftClearedByBar: draftClearedByBar)
+    }
+    #endif
+
+    @discardableResult
+    private func sendTextBody(_ raw: String, draftClearedByBar: Bool,
+                              phoneOwner: AppModel.ComposerSendOwner? = nil) async -> Bool {
+        #if os(iOS)
+        let captured = phoneOwner
+        if let captured, !model.isCurrentPhoneComposerOwner(captured) { return false }
+        #endif
         if startDirectionClear(raw) { return true }
         // `/permissions` typed and sent opens the mode list, as picking it does; nothing goes to the agent (#6513). With
         // anything attached it is a message (#7996 review).
@@ -616,7 +671,11 @@ extension Composer {
             selection = nil
             text = ""
             let ok = await model.clearMainContext()
+            #if os(iOS)
+            if !ok, model.restoreUnsentDraft(restoring, for: key, owner: captured) { selection = nil }
+            #else
             if !ok, model.restoreUnsentDraft(restoring, for: key) { selection = nil }
+            #endif
             return ok
         }
         #if os(iOS)
@@ -625,7 +684,12 @@ extension Composer {
         guard model.allowSend(key) else { return false }
         #endif
         if held.busy { holdForUploads(); return false }
+        #if os(iOS)
+        let snapshot = model.captureComposerSendSnapshot(for: key, rawText: raw, draftClearedBeforeSend: draftClearedByBar,
+                                                         owner: captured)
+        #else
         let snapshot = model.captureComposerSendSnapshot(for: key, rawText: raw, draftClearedBeforeSend: draftClearedByBar)
+        #endif
         let t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         let ctx = snapshot.contexts
         let comments = snapshot.comments
@@ -670,7 +734,8 @@ extension Composer {
         // For an eligible stopped Agent on iOS, transparently resume it first and preserve the draft on failure (#40706).
         #if os(iOS)
         let targetKey: SessionKey
-        switch await model.sendWithAutoResumeIfNeeded(key, text: message, images: snapshot.imagePayloads, isOwnerComposer: true) {
+        switch await model.sendWithAutoResumeIfNeeded(key, text: message, images: snapshot.imagePayloads,
+                                                      isOwnerComposer: true, phoneOwner: captured) {
         case .sent(let destination):
             targetKey = destination
         case .resumeInFlight, .failed:
@@ -684,24 +749,86 @@ extension Composer {
         #if os(iOS)
         if text.isEmpty, key == model.assistantMain { replySpeechContext?.sentDraft() }
         #endif
-        if targetKey != key { onOpenSession?(targetKey) }
+        if targetKey != key {
+            #if os(iOS)
+            if captured.map({ model.isCurrentPhoneComposerOwner($0) }) ?? true {
+                onOpenSession?(targetKey)
+            }
+            #else
+            onOpenSession?(targetKey)
+            #endif
+        }
         return true
     }
 
     /// A send while a video or a file is still on its way: nothing goes; what was typed goes back in the box (the
     /// prompt bar clears it right after asking to send).
+    #if os(iOS)
+    func holdForUploads(restoring raw: String? = nil, owner: AppModel.PhoneComposerOwnership? = nil) {
+        model.toast = Toast(held.waitNote)
+        if let raw {
+            let captured = owner ?? (model.phoneChats.hasRun ? model.phoneComposerOwnership(for: key.group) : nil)
+            Task { if model.restoreUnsentDraft(raw, for: key, owner: captured) { selection = nil } }
+        }
+    }
+    #else
     func holdForUploads(restoring raw: String? = nil) {
         model.toast = Toast(held.waitNote)
         if let raw { Task { if model.restoreUnsentDraft(raw, for: key) { selection = nil } } }
     }
+    #endif
 
-    func load(_ items: [PhotosPickerItem]) async {
-        let movies = items.filter(PickedMovie.isVideo) // sent as files (VideoAttach.swift)
-        if !movies.isEmpty { videos.start(movies, machine: key.machineRef, model: model) }
+    /// Captures the active attachment holder and pairing owner synchronously BEFORE spawning the async
+    /// `Task` so a pairing replacement queued on the same MainActor turn cannot rebind `load` to the new holder.
+    @discardableResult
+    func launchPhotoLoad(_ items: [PhotosPickerItem]) -> Task<Void, Never> {
+        let targetHeld = held
+        let machineRef = key.machineRef
+        let currentDest = uploadDest
         let currentLimits = limits
+        #if os(iOS)
+        let owner = model.phoneChats.hasRun ? model.phoneComposerOwnership(for: key.group) : nil
+        return Task {
+            await load(items, into: targetHeld, machine: machineRef, dest: currentDest, limits: currentLimits, owner: owner)
+        }
+        #else
+        return Task {
+            await load(items, into: targetHeld, machine: machineRef, dest: currentDest, limits: currentLimits)
+        }
+        #endif
+    }
+
+    func load(
+        _ items: [PhotosPickerItem],
+        into targetHeld: ComposerAttachments? = nil,
+        machine: MachineRef? = nil,
+        dest: String? = nil,
+        limits resolvedLimits: ImageLimits? = nil,
+        owner: AppModel.ComposerSendOwner? = nil
+    ) async {
+        let targetHeld = targetHeld ?? held
+        let targetFiles = targetHeld.files
+        let targetVideos = targetHeld.videos
+        let machineRef = machine ?? key.machineRef
+        let currentDest = dest ?? uploadDest
+        let currentLimits = resolvedLimits ?? limits
+        #if os(iOS)
+        let resolvedOwner = owner ?? (model.phoneChats.hasRun ? model.phoneComposerOwnership(for: key.group) : nil)
+        func ownerMatches() -> Bool {
+            guard !targetHeld.isInvalidated else { return false }
+            return resolvedOwner.map { model.isCurrentPhoneComposerOwner($0) } ?? true
+        }
+        #else
+        func ownerMatches() -> Bool { !targetHeld.isInvalidated }
+        #endif
+        guard ownerMatches() else { picks = []; return }
+        let movies = items.filter(PickedMovie.isVideo) // sent as files (VideoAttach.swift)
+        if !movies.isEmpty { targetVideos.start(movies, machine: machineRef, model: model) }
+        let spill = MessagePhotos.spill(into: targetFiles, machine: machineRef, model: model, dest: currentDest)
         await MessagePhotos.loadEncoded(items.filter { !PickedMovie.isVideo($0) }, maxSide: CGFloat(currentLimits.maxSide), model: model) { original, encoded in
-            MessagePhotos.addPreencoded(encoded, original: original, to: &images, model: model, limits: currentLimits,
-                                        spill: MessagePhotos.spill(into: files, machine: key.machineRef, model: model, dest: uploadDest))
+            guard ownerMatches() else { return }
+            MessagePhotos.addPreencoded(encoded, original: original, to: &targetHeld.images, model: model, limits: currentLimits,
+                                        spill: spill)
         }
         picks = []
     }
@@ -710,26 +837,65 @@ extension Composer {
     /// the session's row would redraw the box on every update (P5), so the panel and the picker take the hub's by group.
     var limits: ImageLimits { model.imageLimits(key) }
 
-    func add(_ img: UIImage) {
+    func add(
+        _ img: UIImage,
+        into resolvedHeld: ComposerAttachments? = nil,
+        owner: AppModel.ComposerSendOwner? = nil
+    ) {
         let currentLimits = limits
-        let targetHeld = held
-        let targetFiles = files
+        let targetHeld = resolvedHeld ?? held
+        let targetFiles = targetHeld.files
         let machineRef = key.machineRef
         let currentDest = uploadDest
         let appModel = model
+        #if os(iOS)
+        let resolvedOwner = owner ?? (appModel.phoneChats.hasRun ? appModel.phoneComposerOwnership(for: key.group) : nil)
+        #endif
+        guard !targetHeld.isInvalidated else { return }
+        #if os(iOS)
+        if let resolvedOwner, !appModel.isCurrentPhoneComposerOwner(resolvedOwner) { return }
+        #endif
+        let spill = MessagePhotos.spill(into: targetFiles, machine: machineRef, model: appModel, dest: currentDest)
         Task { @MainActor in
+            guard !targetHeld.isInvalidated else { return }
+            #if os(iOS)
+            if let resolvedOwner, !appModel.isCurrentPhoneComposerOwner(resolvedOwner) { return }
+            #endif
             guard let encoded = await MessagePhotos.encodeAsync(img, maxSide: CGFloat(currentLimits.maxSide)) else { return }
+            guard !targetHeld.isInvalidated else { return }
+            #if os(iOS)
+            if let resolvedOwner, !appModel.isCurrentPhoneComposerOwner(resolvedOwner) { return }
+            #endif
             MessagePhotos.addPreencoded(encoded, original: img, to: &targetHeld.images, model: appModel, limits: currentLimits,
-                                        spill: MessagePhotos.spill(into: targetFiles, machine: machineRef, model: appModel, dest: currentDest))
+                                        spill: spill)
         }
     }
 
     /// A scan's pages: the next message's photos while they fit, else one PDF uploaded as a picked file is (#3720).
-    func addScan(_ pages: [UIImage]) {
+    func addScan(
+        _ pages: [UIImage],
+        into resolvedHeld: ComposerAttachments? = nil,
+        owner: AppModel.ComposerSendOwner? = nil
+    ) {
         #if os(iOS)
+        let targetHeld = resolvedHeld ?? held
+        let resolvedOwner = owner ?? (model.phoneChats.hasRun ? model.phoneComposerOwnership(for: key.group) : nil)
+        guard !targetHeld.isInvalidated, resolvedOwner.map({ model.isCurrentPhoneComposerOwner($0) }) ?? true else { return }
         // A PDF goes as the panel's Files do: a card above the box (the app's own copy, deleted once it is there).
-        DocumentScanner.deliver(pages, room: limits.roomLeft(holding: images.count), model: model, add: { add($0) }) { urls in
-            files.start(urls, machine: key.machineRef, model: model, dest: uploadDest, owned: true)
+        DocumentScanner.deliver(pages, room: limits.roomLeft(holding: targetHeld.images.count), model: model,
+                                add: { add($0, into: targetHeld, owner: resolvedOwner) }) { urls in
+            guard !targetHeld.isInvalidated, resolvedOwner.map({ model.isCurrentPhoneComposerOwner($0) }) ?? true else {
+                // Only discard this app's own temporary PDF copy created by `DocumentScanner.pdf` under temp dir.
+                let tmpRoot = FileManager.default.temporaryDirectory.standardizedFileURL.path
+                for url in urls {
+                    let dir = url.deletingLastPathComponent().standardizedFileURL
+                    if dir.path.hasPrefix(tmpRoot + "/") {
+                        try? FileManager.default.removeItem(at: dir)
+                    }
+                }
+                return
+            }
+            targetHeld.files.start(urls, machine: key.machineRef, model: model, dest: uploadDest, owned: true)
         }
         #endif
     }

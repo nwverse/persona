@@ -416,7 +416,7 @@ struct ChatsView: View {
 }
 
 /// The pages the Agents list opens, in either layout (`SplitNavigation`).
-private struct AgentsDestinations: ViewModifier {
+struct AgentsDestinations: ViewModifier {
     @Binding var path: NavigationPath
     /// The Sidebar layout (#6332): the Persona page's places (Inbox, To-dos, Machines, extension pages) open on the same
     /// path, registered here with the Agents' own; nil elsewhere. `path` stays present in both layouts for task lineage.
@@ -496,7 +496,7 @@ extension AgentsList {
     func agentsMachineFilterChipTrigger<Label: View>(@ViewBuilder label: () -> Label) -> some View {
         Button {
             Haptics.tap()
-            withAnimation(Theme.Motion.standard) { machineFilter = "" }
+            withAnimation(Theme.Motion.standard) { machineSelection.wrappedValue = "" }
         } label: { label() }
             .buttonStyle(.plain)
     }
@@ -576,7 +576,7 @@ extension AgentsList {
     @ViewBuilder func agentNavigationLink<Content: View>(_ key: SessionKey, @ViewBuilder content: () -> Content) -> some View {
         #if os(iOS)
         // A split's sidebar can read compact: use the parent page's layout, not the column's width class.
-        if !ownsTop {
+        if !ownsTop || phoneOpen != nil {
             Button { openFromList(key) } label: { content() }
                 .buttonStyle(.plain)
         } else {

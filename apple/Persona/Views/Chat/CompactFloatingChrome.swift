@@ -35,6 +35,7 @@ nonisolated struct CompactFloatingChromeInputs: Equatable, Sendable {
     var isChatPane: Bool = true
     var isPickMode: Bool = false
     var isSideBars: Bool = false
+    var isPhoneAgentRoot: Bool = false
 
     var isFocused: Bool = false
     var hasDraft: Bool = false
@@ -56,6 +57,9 @@ nonisolated struct CompactFloatingChromeInputs: Equatable, Sendable {
             && !isPickMode
             && !isSideBars
     }
+
+    /// The Chats first Agent root keeps history and the session title in view even when the composer folds.
+    var showsFloatingHeader: Bool { isEligible && !isPhoneAgentRoot }
 
     var canCollapse: Bool { isEligible && !mustStayExpanded }
 

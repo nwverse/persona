@@ -112,6 +112,18 @@ final class ComposerAttachments {
     }
     let videos = VideoAttachments()
     let files = FileAttachments()
+    @ObservationIgnored private(set) var isInvalidated = false
+
+    /// One-shot invalidation when a group's pairing is replaced or removed: cancels all queued/active
+    /// file and video uploads, clears staged copies, and blocks any late photo/edit/spill completions.
+    func invalidate() {
+        guard !isInvalidated else { return }
+        isInvalidated = true
+        images.removeAll()
+        edited.removeAll()
+        videos.invalidate()
+        files.invalidate()
+    }
 
     /// A video or a file still on its way: the message waits for it.
     var busy: Bool { videos.busy || files.busy }
@@ -148,10 +160,10 @@ final class ComposerAttachments {
     /// `image` in the strip becomes `edit`'s result, in its place, and remembers how it was made; nothing when it is gone
     /// (another window on the same chat took it out). Encodes off `@MainActor` before mutating `images`.
     func replace(_ image: UIImage, with edit: EditedImage) {
-        guard edit.result !== image, images.contains(where: { $0.0 === image }) else { return }
+        guard !isInvalidated, edit.result !== image, images.contains(where: { $0.0 === image }) else { return }
         Task { @MainActor [weak self] in
-            guard let self, let p = await MessagePhotos.encodeAsync(edit.result) else { return }
-            guard let i = self.images.firstIndex(where: { $0.0 === image }) else { return }
+            guard let self, !self.isInvalidated, let p = await MessagePhotos.encodeAsync(edit.result) else { return }
+            guard !self.isInvalidated, let i = self.images.firstIndex(where: { $0.0 === image }) else { return }
             var kept = edit
             kept.result = p.0
             self.images[i] = p
@@ -162,7 +174,9 @@ final class ComposerAttachments {
     /// An edited picture after the photos while they fit `limits`; past them it goes through `spill`.
     /// Encodes off `@MainActor` before appending.
     func addAsync(_ edit: EditedImage, model: AppModel, limits: ImageLimits, spill: ((UIImage) -> Bool)?) async {
+        guard !isInvalidated else { return }
         guard let encoded = await MessagePhotos.encodeAsync(edit.result, maxSide: CGFloat(limits.maxSide)) else { return }
+        guard !isInvalidated else { return }
         let before = images.count
         MessagePhotos.addPreencoded(encoded, original: edit.result, to: &images, model: model, limits: limits, spill: spill)
         guard images.count > before, let added = images.last?.0 else { return }

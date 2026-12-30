@@ -115,6 +115,45 @@ struct NavigationCountsTests {
         #expect(model.agentsWaiting == nil)
     }
 
+    @Test func agentHistoryAnnouncesOnlyTheAgentsNavigationCount() async throws {
+        let model = try await app([try paired("home")])
+        try await roster(["assistant"], group: "", model: model)
+        let key = SessionKey(machineID: "fixture", sessionID: "agent")
+        var taps = 0
+        var inboxReads = 0
+        func unread() -> Bool { inboxReads += 1; return true }
+        let counts: [Int?] = [nil, 0, 1, 128, 0]
+        for (revision, count) in counts.enumerated() {
+            if let count { try push(Self.frame("assistant", agents: count, persona: 7, rev: revision), group: "", model: model) }
+            #expect(model.agentsWaiting == count)
+            let waiting = SidebarWaitingBadge.Count(model.agentsWaiting)
+            let button = ShellPersonaButton.agentHistory(waiting) { taps += 1 }
+            #expect(button.id == "phone-agent-history" && button.presentation == .capsule && button.role == .agentHistory(waiting))
+            button.action()
+            #expect(taps == revision + 1)
+            let face = button.face(in: model, inFront: true, inboxUnread: unread())
+            #expect(face.label == String(localized: "Agents") && face.hint.isEmpty)
+            #expect(face.avatar == nil && !face.showsInboxDot && inboxReads == 0)
+            if let count, count > 0 {
+                #expect(face.value == StateName.count(.needsYou, count))
+                #expect(waiting.number == count && waiting.label == face.value)
+            } else {
+                #expect(face.value.isEmpty && waiting.number == nil)
+            }
+        }
+
+        let ordinary = ShellPersonaButton.capsule(id: "sidebar-drawer-button", key: key, machineID: key.machineID) {}
+        let avatar = ordinary.face(in: model, inFront: false, inboxUnread: unread())
+        #expect(ordinary.role == .avatar && avatar.avatar != nil)
+        #expect(avatar.value.isEmpty && avatar.hint.isEmpty && !avatar.showsInboxDot && inboxReads == 0)
+        let assistant = ShellPersonaButton.capsule(id: "assistant-sidebar-button", key: nil, history: true) {}
+        let history = assistant.face(in: model, inFront: true, inboxUnread: unread())
+        #expect(assistant.role == .assistantHistory && history.avatar == nil)
+        #expect(history.label == avatar.label && history.label == String(localized: "Chat History [Shell Components 60636b]"))
+        #expect(history.value.contains(model.assistantShownName) && history.value.contains(String(localized: "Something in the Inbox needs you")))
+        #expect(inboxReads == 1 && !history.showsInboxDot)
+    }
+
     @Test func aMixedHubScopeDoesNotUseTheLegacyTotal() async throws {
         let model = try await app([try paired("home"), try paired("old", group: "old")])
         model.countsHello(HubHello(), group: "old")

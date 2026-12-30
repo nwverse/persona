@@ -78,8 +78,9 @@ struct AgentsListSheetsCoordinator: ViewModifier {
 /// with a concrete `ViewModifier`.
 struct AgentsListObservationCoordinator: ViewModifier {
     @Environment(AppModel.self) private var model
+    let listRequest: AgentListSettings.Request
     let listQuery: SessionListQuery
-    let selectedHub: String?
+    let hubTaskID: String
     let hubFilter: String
     let matching: Set<SessionKey>
     let noted: [SessionKey: AgentListOrder.Held]
@@ -128,9 +129,12 @@ struct AgentsListObservationCoordinator: ViewModifier {
                 paginationArmed = false
                 if !query.isEmpty { try? await Task.sleep(for: .milliseconds(250)) }
                 guard !Task.isCancelled else { return }
-                await model.sessionLists.select(listQuery, hub: selectedHub, model: model)
+                await model.sessionLists.select(listRequest, model: model)
             }
-            .task(id: hubFilter) { await model.sessionLists.select(listQuery, hub: selectedHub, model: model) }
+            .task(id: hubTaskID) {
+                guard !Task.isCancelled else { return }
+                await model.sessionLists.select(listRequest, model: model)
+            }
             .onChange(of: matching) { _, now in
                 // Mark All as Seen lets its rows go while the hub acknowledges them one at a time (#22027).
                 kept = AgentListProjection.keptAfterMatchingChange(kept, matching: now, batchSeenPending: model.batchSeenPending)
@@ -366,6 +370,7 @@ struct AgentsTop: ViewModifier {
 struct AgentsCoverWatch: View {
     @Environment(AppModel.self) private var model
     @Environment(\.shell) private var shell
+    @Environment(\.tabIsActive) private var tabActive
     @Environment(\.unifiedSidebar) private var unified
     @Environment(\.splitDetail) private var split
     let pushedOver: Bool
@@ -387,7 +392,7 @@ struct AgentsCoverWatch: View {
         #else
         if unified != nil { return false }
         #endif
-        if pushedOver { return true }
+        if pushedOver || (shell?.phoneChats == true && !tabActive) { return true }
         if model.selectedTab != .chats && shell?.pager.moving != true { return true }
         return false
     }

@@ -26379,6 +26379,29 @@
         }
       }
     },
+    "Agent controls [Phone Agents]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Agent controls"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "エージェントの操作"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Agent 操作"
+          }
+        }
+      }
+    },
     "Agent couldn’t start [Supervision Trigger]": {
       "localizations": {
         "en": {
@@ -196758,6 +196781,29 @@
       },
       "extractionState": "manual"
     },
+    "Recent [Phone Agents]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Recent"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "最近"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "最近"
+          }
+        }
+      }
+    },
     "Recent photos and screenshots": {
       "localizations": {
         "en": {
@@ -210018,6 +210064,29 @@
         }
       },
       "extractionState": "manual"
+    },
+    "Running [Phone Agents]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Running"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "実行中"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "运行中"
+          }
+        }
+      }
     },
     "Running [Session Panes 1f0eb9]": {
       "localizations": {

@@ -503,6 +503,29 @@ steady typing.
   behind a page, `safeAreaInsets.top` was 0 where the page's was 82, and the top bar's region ran on under the clock. Ask the
   enclosing view controller's view for the layout guide and the insets (`StatusBarRow`).
 
+## Agent restoration waits for publication, not a fetch return (#47664)
+
+A second detail read of the same key can join a running fetch and return before either request has a row.
+Keep the scoped intent until a valid publication, a confirmed removal or a newer choice. Cancelling a visit must not
+cancel another subscriber's read. A filtered page is not a deletion. Conversely, two notifications can carry the
+same key but different message targets. Observe the request serial, not just the key. Consume it once, after the
+stack settles, checking ownership, the visible page and the serial again. A server URL alone does not identify a pairing.
+
+Taking the route is not the same as landing on its message. A retained Agent may be showing Files with no
+transcript mounted. Return to Chat before consuming a message or Done target, and retire only the superseded
+request: a card for the same Agent can belong to a different stack. Likewise, resolve a saved computer against
+the menu's current assistant before paging, including when the drawer is closed. A manager change can reissue a
+page before a view observes it. Test the shared list with `MOCK_MANAGERS=1` and the switch with multiple assistants.
+
+On compact screens, use the same header choice for the overlay, its alignment and the transcript's top margin.
+A fixed Agent header must still pass drags to the floating composer. Keep the draft and card observers mounted
+while it is collapsed. Tests of the full Assistant title or resting field need the full bars; test the default
+corner controls separately, with `MOCK_LONG_HISTORY=1` for scrolling the Agent away from the latest reply.
+
+The two-stroke mark does not tell the button which history it opens. Choose the Agent role before reading
+assistant or Inbox state. Give the button and its visual badge the same waiting count, and hide the badge
+from VoiceOver so it does not announce that number again.
+
 ## Tab selection and targeted opens are different navigation intents (#5641)
 
 - An Agent pushed on Assistant's stack still uses the dev chat view, which writes the shared last-opened Agent marker.

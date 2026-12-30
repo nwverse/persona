@@ -108,4 +108,22 @@ import Testing
         #expect(lifted.maxCollapse == 52)
         #expect(lifted.settledHeight == 0)
     }
+
+    @Test func fixedPhoneAgentKeepsItsMeasuredHeightThroughTextSizeChanges() {
+        let header = ChatChrome(fixed: true)
+        let slim = ChatChrome.compactHeight
+        #expect(header.maxCollapse == 0 && header.shownHeight == 0 && header.settledHeight == 0)
+
+        // A landing can start before measurement. Resizing the same row must update its clearance in both directions.
+        for height in [slim + 12, slim + 64, slim - 4, slim + 12] {
+            header.height = height
+            header.fold(to: slim, animation: .smooth)
+            #expect(header.collapse == 0 && !header.moving)
+            #expect(header.maxCollapse == 0 && header.shownHeight == height)
+            #expect(header.settledHeight == height)
+        }
+        header.lift = slim + 10
+        #expect(header.slimHeight == 0 && header.maxCollapse == 0)
+        #expect(header.shownHeight == header.height && header.settledHeight == header.height)
+    }
 }

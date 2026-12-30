@@ -213,8 +213,8 @@ struct ComposerPickersModifier: ViewModifier {
                 }
             }
             #endif
-            .fileUploadPicker(isPresented: $showFiles) { urls in
-                files.start(urls, machine: key.machineRef, model: model, dest: uploadDest)
+            .fileUploadPicker(isPresented: $showFiles) { [targetFiles = files, machine = key.machineRef, dest = uploadDest] urls in
+                targetFiles.start(urls, machine: machine, model: model, dest: dest)
             }
     }
 }
@@ -237,7 +237,7 @@ struct ComposerSheetsAndSyncModifier: ViewModifier {
     let assistantModelTaskID: String
     let refreshAssistantModels: () async -> Void
     let picks: [PhotosPickerItem]
-    let loadPicks: ([PhotosPickerItem]) async -> Void
+    let launchPicks: ([PhotosPickerItem]) -> Void
     let covered: Bool
     let addImage: (UIImage) -> Void
     let addScan: ([UIImage]) -> Void
@@ -283,7 +283,7 @@ struct ComposerSheetsAndSyncModifier: ViewModifier {
             }
             .onChange(of: picks) { _, items in
                 guard !items.isEmpty else { return }
-                Task { await loadPicks(items) }
+                launchPicks(items)
             }
             .onChange(of: model.composerInbox[key]?.count ?? 0, initial: true) { _, n in
                 guard n > 0, let incoming = model.composerInbox[key] else { return }

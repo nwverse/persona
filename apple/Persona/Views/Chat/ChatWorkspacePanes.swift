@@ -17,6 +17,11 @@ extension ChatView {
         #else
         paneContent
             .gesture(SwipeTo(direction: .right, enabled: style == .dev && pane != .chat) { swipePane(forward: false) })
+            #if os(iOS)
+            .background {
+                if phoneAgentRoot, pane != .chat { AgentPaneSwipeOwner() }
+            }
+            #endif
         #endif
     }
 

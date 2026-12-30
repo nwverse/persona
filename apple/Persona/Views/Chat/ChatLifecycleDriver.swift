@@ -148,7 +148,7 @@ extension ChatView {
         // Left alone for a few seconds, the open chrome folds away by itself (the page goes back to being all chat).
         .stackSegment()
         .tabActiveTask(id: style == .dev && pane == .chat) {
-            guard style == .dev, pane == .chat else { return }
+            guard style == .dev, !phoneAgentRoot, pane == .chat else { return }
             scratch.lastActivity = .now
             while !Task.isCancelled {
                 try? await Task.sleep(for: .milliseconds(500))
@@ -160,13 +160,27 @@ extension ChatView {
             }
         }
         .onChange(of: computerActivity, initial: true) { _, a in if let a { model.computerActivities[a.machine] = a } }
+        #if os(iOS)
+        .onChange(of: phoneAgentRoot ? model.phoneChats.agents.delivery : nil) { _, _ in
+            deliverPhoneLanding()
+        }
+        .onChange(of: phoneEntry == nil ? nil : model.agentsNavigationRevision) { _, _ in
+            _ = retireStalePhoneEntry()
+        }
+        #endif
         .onChange(of: pane) { _, p in
+            #if os(iOS)
+            if p != .chat, phoneEntry != nil { entry = nil }
+            #endif
             invalidateScrollWork()
             showChrome()
             // The chat's scroll view is rebuilt when you come back to it: start at the latest message.
             if p == .chat {
                 scratch.scrollGesture.reset()
                 visiblePlanCallID = nil
+                #if os(iOS)
+                if deliverPhoneLanding() { return }
+                #endif
                 position = ScrollPosition(edge: .top)
                 settled = false
                 setFollow { $0.follow() }
@@ -321,10 +335,13 @@ extension ChatView {
             registerScrollCallbacks()
             scratch.presentationActive = true
             scratch.reading.beginVisit()
+            #if os(iOS)
+            if deliverPhoneLanding() { return }
+            #endif
             if entry != nil { landEntry(currentLines()) }
         }, disappear: {
             scratch.presentationActive = false
-            invalidateScrollWork()
+            invalidateScrollWork(suspending: true)
             pin.unregisterCallbacks()
             #if DEBUG
             if ScrollTrace.enabled { ScrollTrace.shared.stop(owner: ObjectIdentifier(pin)) }
@@ -353,6 +370,9 @@ extension ChatView {
                 model.sawChat(key)
             }
             #if os(iOS)
+            // A menu action on the current history row returns to this mounted root. The key
+            // has not changed, so neither onAppear nor the key-based detail task runs again.
+            if phoneAgentRoot { takeAgentMenuDestination() }
             updateQuestionReads(shown: true)
             if !backgroundActivity {
                 fullPage.document = { fullPageDocument() }
@@ -859,6 +879,12 @@ extension ChatView {
 
     func closedAgent(_ closed: SessionKey, order: [SessionKey]) {
         guard closed == key else { return }
+        #if os(iOS)
+        if phoneAgentRoot {
+            model.phoneChats.agents.forget(closed)
+            return
+        }
+        #endif
         // Hosted, it was this one agent's page: it goes, rather than turning into a tab mate's.
         if host != nil { pane = .chat; return back() }
         if let next = AgentCloseRules.next(after: closed, in: order, available: model.siblings(of: key).map(\.key)) {
@@ -871,6 +897,13 @@ extension ChatView {
 
     func switchTo(_ next: SessionKey) {
         guard next != key else { return }
+        #if os(iOS)
+        if phoneAgentRoot {
+            showAgentDetails = false
+            model.open(next)
+            return
+        }
+        #endif
         Haptics.tap()
         rememberReadPosition()
         invalidateScrollWork()
@@ -1323,8 +1356,25 @@ final class ChatScratch {
     /// Headers opened or folded (`ChatView.holdFollow`): only the last one's hold ends the follow state's.
     var holds = 0
     /// The saved place's search for older pages (`ChatView.searchOlderForEntry`).
+    /// A new targeted entry can start while an older read for this chat is still finishing.
+    /// The late completion must not release the next read, even on a recursive page of the same jump.
+    struct EntrySearch {
+        private var generation: UInt?
+        private var serial = 0
+
+        mutating func begin(generation: UInt, targeted: Bool) -> Int? {
+            guard self.generation == nil || (targeted && self.generation != generation) else { return nil }
+            self.generation = generation
+            serial &+= 1
+            return serial
+        }
+
+        mutating func finish(_ read: Int) {
+            if read == serial { generation = nil }
+        }
+    }
     var entryPages = 0
-    var entrySearching = false
+    var entrySearch = EntrySearch()
     /// Per-gesture automatic older-page fill budget (`ChatOlderPagingBudget`).
     var olderPaging = ChatOlderPagingBudget()
     /// Last time the user scrolled or touched the header: the chrome folds itself after a few idle seconds.

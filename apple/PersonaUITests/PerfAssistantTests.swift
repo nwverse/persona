@@ -165,6 +165,67 @@ final class PerfAssistantTests: PerfTestCase {
         see(app.buttons["assistant-sidebar-button"], "Assistant in front again after an even number of switches", timeout: 10)
     }
 
+    /// Run against the same isolated assistant fixture on both revisions. Only the expected
+    /// destination differs: before the change, tapping Agents always went back to its list.
+    @MainActor func testPhoneAgentReturnByCue() throws {
+        let before = ProcessInfo.processInfo.environment["PERSONA_PERF_AGENT_BASELINE"] == "1"
+        let key = "macbook/a1f3c2d4-0000-4000-8000-000000000001"
+        launch(["-labs.phoneChats", "YES", "-showScrollState", "YES", "-openSession", key, "-dev.openChat", "",
+                "-AppleLanguages", "(zh-Hans)", "-holdChromeOpen", "YES", "-probes", "YES"])
+        let exact = app.staticTexts.matching(identifier: "chat.scrollState")
+            .matching(NSPredicate(format: "label CONTAINS %@", "key=" + key)).firstMatch
+        let list = app.buttons["agents-new"].firstMatch
+        let assistant = app.buttons["assistant-sidebar-button"].firstMatch
+        func tap(_ id: String) {
+            let control = app.descendants(matching: .any)[id].firstMatch
+            XCTAssertTrue(control.waitForExistence(timeout: 12) && control.isHittable, id)
+            control.tap()
+        }
+        func verifyAgents() {
+            XCTAssertTrue(app.waitAgentsDrawn(true), app.shellTrace)
+            XCTAssertEqual(app.shellShown?.drawerOpen, false)
+            if before {
+                XCTAssertTrue(see(list, "the baseline list").isHittable)
+            } else {
+                see(exact, "the exact Agent, not just its tab")
+                XCTAssertTrue(see(app.buttons["phone-agent-history"].firstMatch, "Agent history").isHittable)
+            }
+        }
+        func verifyChats() {
+            XCTAssertTrue(app.waitAgentsDrawn(false), app.shellTrace)
+            XCTAssertEqual(app.shellShown?.drawerOpen, false)
+            XCTAssertTrue(see(assistant, "Chats in front").isHittable)
+        }
+        see(exact, "the synthetic Agent", timeout: 30)
+        XCTAssertTrue(app.waitAgentsDrawn(true), app.shellTrace)
+        if before {
+            // The previous trial hides the strip on pushed Agent details.
+            app.buttons["返回"].firstMatch.tap()
+        }
+        tap("phone-tab-assistant")
+        verifyChats()
+        if app.descendants(matching: .any)["phone-tab-agents"].firstMatch.exists {
+            tap("phone-tab-agents")
+        } else {
+            tap("phone-tab-more")
+            tap("more-card-agents")
+        }
+        verifyAgents()
+        tap("phone-tab-assistant")
+        verifyChats()
+        measureTransition(navigation: false) {
+            darwinPost("com.persona.perf.tab.chats")
+            RunLoop.current.run(until: Date().addingTimeInterval(1))
+            darwinPost("com.persona.perf.tab.assistant")
+            RunLoop.current.run(until: Date().addingTimeInterval(1))
+        }
+        verifyChats()
+        darwinPost("com.persona.perf.tab.chats")
+        verifyAgents()
+        darwinPost("com.persona.perf.tab.assistant")
+        verifyChats()
+    }
+
     /// The task board sheet from the action bar's Progress tray (#2879), presented and closed.
     @MainActor func testTaskBoardSheet() throws {
         openMain()

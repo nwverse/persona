@@ -39,6 +39,121 @@ final class AppModel {
         set { hubPairing.registry = newValue }
     }
     #if os(iOS)
+    @ObservationIgnored var loadingUnreadableRegistry = false
+    @ObservationIgnored var mutatingPhoneInputs = false
+    /// Unobserved mirror of each group's primary account ID and monotonic pairing epoch so composer bindings
+    /// and async callbacks check ownership without subscribing SwiftUI bodies to `registry` (P5).
+    @ObservationIgnored private(set) var phonePrimaryAccountsNow: [String: String] = [:]
+    @ObservationIgnored private var phonePairingEpochs: [String: UInt64] = [:]
+    /// Pending async boot draft load deferred while the keychain registry was unreadable at launch.
+    @ObservationIgnored var deferredBootDraftsForUnlock = false
+    /// Snapshot of `registry.phoneLegacyInputOwners` captured before `bootDraftsLoaded` completes.
+    @ObservationIgnored var pendingLegacyInputOwners: [String: String] = [:]
+    var phoneInputsWriter: Debouncer { composerDelivery.phoneInputsWriter }
+    var activePairingAttemptID: UUID? {
+        get { hubPairing.activePairingAttemptID }
+        set { hubPairing.activePairingAttemptID = newValue }
+    }
+
+    func syncPhonePrimaryAccounts() {
+        var accounts: [String: String] = [:]
+        for group in registry.groups {
+            if let id = registry.primary(group)?.phoneAccountID { accounts[group] = id }
+        }
+        phonePrimaryAccountsNow = accounts
+    }
+
+    struct PhoneComposerOwnership: Equatable, Sendable {
+        let group: String
+        let account: String?
+        let epoch: UInt64
+    }
+
+    func phoneComposerOwnership(for group: String) -> PhoneComposerOwnership {
+        PhoneComposerOwnership(group: group, account: phonePrimaryAccountsNow[group], epoch: phonePairingEpochs[group] ?? 0)
+    }
+
+    func isCurrentPhoneComposerOwner(_ owner: PhoneComposerOwnership) -> Bool {
+        guard phoneChats.hasRun else { return true }
+        return (phonePairingEpochs[owner.group] ?? 0) == owner.epoch
+            && phonePrimaryAccountsNow[owner.group] == owner.account
+    }
+
+    private func handleRegistryDidChange(from oldValue: HubRegistry, to newValue: HubRegistry) {
+        syncPhonePrimaryAccounts()
+        guard phoneChats.hasRun, !loadingUnreadableRegistry else { return }
+        // All Hubs and cross-group links can target a background group, and a pairing can be
+        // replaced while the trial is off or after the group was removed and added back.
+        // Collect all changed groups first so multi-group transitions separate every group in
+        // memory before flushing generic files once with consistent per-group owners.
+        var groups = oldValue.groups
+        for group in newValue.groups where !groups.contains(group) { groups.append(group) }
+        var changes: [(group: String, oldAccount: String?, nextAccount: String?)] = []
+        for group in groups {
+            let old = oldValue.primary(group)
+            let next = newValue.primary(group)
+            guard old?.id != next?.id || old?.config.token != next?.config.token || old?.tradedPairing != next?.tradedPairing,
+                  old?.phoneAccountID != next?.phoneAccountID else { continue }
+            changes.append((group: group, oldAccount: old?.phoneAccountID, nextAccount: next?.phoneAccountID))
+        }
+        guard !changes.isEmpty else { return }
+        handlePhonePairingChanges(changes)
+    }
+
+    private func handlePhonePairingChanges(_ changes: [(group: String, oldAccount: String?, nextAccount: String?)]) {
+        for change in changes {
+            phonePairingEpochs[change.group, default: 0] &+= 1
+            if !bootDraftsLoaded, pendingLegacyInputOwners[change.group] == nil, let old = change.oldAccount {
+                // Capture the earliest departing owner before boot draft load finishes so a cold-launch
+                // primary change (including `removeHub`, `removeGroup`, `regroup`, `pair`) never lets a
+                // successor adopt legacy untagged generic records.
+                pendingLegacyInputOwners[change.group] = change.nextAccount == nil ? "" : old
+            }
+            if change.oldAccount != nil {
+                agentListFilters.forgetMachine(in: change.group)
+                sessionLists.phonePairingChanged(change.group, in: self)
+                phoneChats.agents.pairingChanged(in: change.group, model: self)
+                if usesPhoneChats,
+                   phoneAgentRequest?.group == change.group || phoneAgentRequest?.owner?.group == change.group
+                   || openChat?.group == change.group || resolvingLink?.group == change.group || provisionalChat?.key.group == change.group {
+                    leavePhoneAgentRequest()
+                }
+            }
+        }
+        phoneChats.changedPairings(changes, in: self)
+    }
+
+    /// Stamps `phoneLegacyInputOwners` onto `r` before saving a registry whose primary changed while
+    /// cold boot composer disk reconciliation may not have completed yet.
+    func stampedForRegistrySave(_ r: HubRegistry) -> HubRegistry {
+        guard phoneChats.hasRun, !registryUnreadable else { return r }
+        var out = r
+        var merged = out.phoneLegacyInputOwners ?? [:]
+        for (group, owner) in pendingLegacyInputOwners where merged[group] == nil {
+            merged[group] = owner
+        }
+        out.phoneLegacyInputOwners = merged.isEmpty ? nil : merged
+        return out
+    }
+
+    /// Clears persisted `phoneLegacyInputOwners` once all generic disk records have been reconciled and stamped.
+    func clearPersistedLegacyInputOwnersIfNeeded() {
+        pendingLegacyInputOwners.removeAll()
+        guard registry.phoneLegacyInputOwners != nil, !registryUnreadable else { return }
+        var cleaned = registry
+        cleaned.phoneLegacyInputOwners = nil
+        loadingUnreadableRegistry = true
+        registry = cleaned
+        loadingUnreadableRegistry = false
+        saveRegistry(cleaned)
+    }
+
+    /// Compares two registries ignoring transient `phoneLegacyInputOwners` migration metadata.
+    nonisolated static func registriesMatchIgnoringLegacyOwners(_ a: HubRegistry, _ b: HubRegistry) -> Bool {
+        a.hubs == b.hubs && a.groupNames == b.groupNames
+    }
+    #endif
+    #if os(iOS)
     @ObservationIgnored lazy var workoutReports = WorkoutReports.shared
     /// The personal to-dos page's copy on this phone, on this model's own disk in a test.
     @ObservationIgnored lazy var keptTodos = stateFolder.map { PersonalTodosKept(folder: $0) } ?? .shared
@@ -158,7 +273,10 @@ final class AppModel {
             machinesNow = machineStore
             linkSwitches.reconcile(machineStore)
             let choices = machineStore.map(MachineChoice.init)
-            if choices != machineChoices { machineChoices = choices }
+            if choices != machineChoices {
+                machineChoices = choices
+                sessionLists.phoneMachinesChanged(in: self)
+            }
             if !heartbeatOnly { saveSnapshot() }
         }
     }
@@ -495,6 +613,14 @@ final class AppModel {
         get { hubPairing.saveRegistryForTests }
         set { hubPairing.saveRegistryForTests = newValue }
     }
+    #if os(iOS)
+    /// Unit tests: invoked right when `preparePhonePairingHandoff` begins awaiting off-main-thread work,
+    /// so concurrency tests prove the task actually entered the suspension point before mutating state.
+    var onPairingHandoffWaitForTests: (() -> Void)? {
+        get { hubPairing.onPairingHandoffWaitForTests }
+        set { hubPairing.onPairingHandoffWaitForTests = newValue }
+    }
+    #endif
     /// Unit tests: what the address lines tell Developing Persona's tally, as if the switch were on (#11390).
     @ObservationIgnored var tallyForTests: ((DevProbe.Link) -> Void)?
     /// Unit tests: no machines, agents or cards, whatever `init` restored. A simulator paired by an earlier run keeps
@@ -557,13 +683,47 @@ final class AppModel {
             // person's action (a side session of the chat already open is no switch, #40918)
             let before = switchingFrom ?? oldValue
             if !redirected, let k = openChat, k != before { SDKOperations.chatSwitchBegan(k, kind: "agent") }
-            if openChat != nil { agentsNavigationRevision += 1 }
+            if openChat != nil {
+                agentsNavigationRevision += 1
+                #if os(iOS)
+                if usesPhoneChats, let key = openChat {
+                    let request = PhoneAgentVisit.Request(in: self, group: key.group)
+                    phoneAgentRequest = request
+                    phoneChats.agents.reserve(request, for: key, in: self)
+                    phoneChats.agents.cancelRestore()
+                    if openPersonalAgent != nil { openPersonalAgent = nil }
+                }
+                #endif
+            }
         }
     }
     /// The side session to show over its parent's chat once that chat is on screen (`openChat`); taken by the chat.
     var sideLanding: SideLanding?
-    /// Cancels deferred list resets even after a newer targeted open has already been consumed.
-    @ObservationIgnored var agentsNavigationRevision = 0
+    /// Every nonempty assignment is a request, even two links to different messages in the
+    /// same Agent. The phone root watches this serial instead of comparing session keys.
+    var agentsNavigationRevision = 0
+    #if os(iOS)
+    @ObservationIgnored private(set) var phoneAgentRequest: PhoneAgentVisit.Request?
+    /// A launch link can precede the router. An attached regular-width tree has its own stack instead.
+    var usesPhoneAgentRoot: Bool {
+        usesPhoneChats && (tabRouter == nil || (tabRouter as? ShellState)?.phoneChats == true)
+    }
+
+    /// Cancel only navigation. An in-flight detail read can still serve another subscriber.
+    func leavePhoneAgentRequest() {
+        guard usesPhoneChats else { return }
+        phoneChats.agents.cancelRestore()
+        archivedLinkLookup?.cancel()
+        archivedLinkLookup = nil
+        provisionalChat = nil
+        phoneChats.agents.discardDelivery(in: self)
+        if let key = openChat, sideLanding?.parent == key { sideLanding = nil }
+        openChat = nil
+        openPersonalAgent = nil
+        phoneAgentRequest = nil
+        agentsNavigationRevision &+= 1
+    }
+    #endif
     /// An external link without a group can open the first hub before any hub has listed its sessions.
     var provisionalChat: (key: SessionKey, latestAnswer: Bool, revision: Int)? {
         get { chatSubscriptions.provisionalChat }
@@ -575,8 +735,15 @@ final class AppModel {
     /// also while its page stays up: the section bar opens on Needs You on every entry (#9053, `InboxPage`).
     var inboxEntries = 0
 
-    /// User navigation, unlike `open` (notifications / links): choosing Agents discards its retained detail.
+    /// A home tap is distinct from an open request. Only the opt-in phone root resumes an Agent.
     func selectHomeTab(_ tab: AppTab) {
+        #if os(iOS)
+        if usesPhoneAgentRoot, tab == .chats {
+            if selectedTab != tab { selectedTab = tab }
+            phoneChats.agents.enter(in: self)
+            return
+        }
+        #endif
         if tab == .chats {
             openChat = nil
             openPersonalAgent = nil
@@ -589,7 +756,19 @@ final class AppModel {
     /// A personal agent's conversation to open on the Agents page, over its list (a Spotlight result, #4519): ChatsView
     /// takes it as it takes `openChat`.
     var openPersonalAgent: PersonalAgentSession? {
-        didSet { if openPersonalAgent != nil { agentsNavigationRevision += 1 } }
+        didSet {
+            if openPersonalAgent != nil {
+                agentsNavigationRevision += 1
+                #if os(iOS)
+                if usesPhoneChats {
+                    phoneAgentRequest = .init(in: self, group: hub?.group ?? "")
+                    phoneChats.agents.discardDelivery(in: self)
+                    phoneChats.agents.cancelRestore()
+                    if openChat != nil { openChat = nil }
+                }
+                #endif
+            }
+        }
     }
     /// A chat to open at its latest answer, like a finished one from the list (ChatView takes it): a tap on a
     /// "Done" notification. From the background the session list is stale (the agent still reads as working until the
@@ -663,6 +842,9 @@ final class AppModel {
             // The shell routes it now, not when a view is next drawn (docs/apple/shell.md).
             // Forward same-tab assignments while the router covers the tab with More or a pinned place (#39284).
             if selectedTab != oldValue || tabRouter?.isCoveringTab == true { tabRouter?.route(selectedTab, in: self) }
+            #if os(iOS)
+            if usesPhoneChats, oldValue == .chats, selectedTab != .chats { leavePhoneAgentRequest() }
+            #endif
             // A to-dos push held while the Persona tab was not in front is read as it comes back.
             if selectedTab != oldValue { TodoStore.frontChanged() }
             #if os(visionOS)
@@ -683,8 +865,8 @@ final class AppModel {
     /// The iPhone's shell while it is on screen (`ShellState`): it takes every new tab as it is set.
     @ObservationIgnored weak var tabRouter: (any TabRouter)?
 
-    /// An explicit tap in the trial opens the Agents list. It must not clear or replace the regular layout's
-    /// last Agent. Targeted opens still go through openChat, independently of this launch preference.
+    /// Only the regular stack consumes this marker. The trial restores its own root on an Agents tap,
+    /// not from a chat's onAppear (a task sheet and a notification can also draw a dev chat).
     var agentVisit: String? { usesPhoneChats ? nil : Self.rememberedChat }
 
     func rememberAgentVisit(_ key: SessionKey?) {
@@ -1246,7 +1428,19 @@ final class AppModel {
         // `deferBootDraftsLoad`; production app boot loads once off the main thread via `CacheWrites` and merges
         // without overwriting any draft typed early.
         if stateFolder != nil, !deferBootDraftsLoad {
-            let saved = (Self.savedDrafts(in: stateFolder), Self.savedContexts(in: stateFolder), Self.savedComments(in: stateFolder))
+            let draftRecords = Self.savedDraftRecords(in: stateFolder)
+            let contextRecords = Self.savedContextRecords(in: stateFolder)
+            let commentRecords = Self.savedCommentRecords(in: stateFolder)
+            let saved = (
+                Dictionary(draftRecords.map { ($0.key, $0.text) }, uniquingKeysWith: { a, _ in a }),
+                Dictionary(contextRecords.map { ($0.key, $0.refs) }, uniquingKeysWith: { a, _ in a }),
+                Dictionary(commentRecords.map { ($0.key, $0.comments) }, uniquingKeysWith: { a, _ in a })
+            )
+            #if os(iOS)
+            composerDelivery.bootSyncDraftRecords = draftRecords
+            composerDelivery.bootSyncContextRecords = contextRecords
+            composerDelivery.bootSyncCommentRecords = commentRecords
+            #endif
             composerDelivery.draftStorage = saved.0
             composerDelivery.composerContexts = saved.1
             composerDelivery.composerComments = saved.2
@@ -1304,6 +1498,11 @@ final class AppModel {
             readHubRegistry: readHubRegistry,
             hubSelectionDefaults: hubSelectionDefaults
         )
+        #if os(iOS)
+        hubPairing.onRegistryDidChange = { [weak self] oldValue, newValue in
+            self?.handleRegistryDidChange(from: oldValue, to: newValue)
+        }
+        #endif
         hubPairing.onLinksDidChange = { [weak self] oldValue, newValue in
             guard let self else { return }
             #if os(iOS)
@@ -1311,13 +1510,29 @@ final class AppModel {
             #endif
             self.syncHerdrTabNameGroups()
         }
-        composerDelivery.onContextsDidChange = { [weak self] in
-            self?.saveContexts()
-            self?.markDrafts()
+        composerDelivery.onContextsDidChange = { [weak self] oldValue, newValue in
+            guard let self else { return }
+            #if os(iOS)
+            if !self.mutatingPhoneInputs, self.phoneChats.hasPendingReplacement {
+                for key in Set(oldValue.keys).union(newValue.keys) where oldValue[key] != newValue[key] {
+                    self.phoneChats.noteContextEdit(in: key)
+                }
+            }
+            #endif
+            self.saveContexts()
+            self.markDrafts()
         }
-        composerDelivery.onCommentsDidChange = { [weak self] in
-            self?.saveComments()
-            self?.markDrafts()
+        composerDelivery.onCommentsDidChange = { [weak self] oldValue, newValue in
+            guard let self else { return }
+            #if os(iOS)
+            if !self.mutatingPhoneInputs, self.phoneChats.hasPendingReplacement {
+                for key in Set(oldValue.keys).union(newValue.keys) where oldValue[key] != newValue[key] {
+                    self.phoneChats.noteCommentEdit(in: key)
+                }
+            }
+            #endif
+            self.saveComments()
+            self.markDrafts()
         }
         assistantDomain.currentScopeProvider = { [weak self] in self?.conversationOrderScope ?? "" }
         assistantDomain.onAssistantConfigDidChange = { [weak self] oldValue, newValue in
@@ -1339,6 +1554,32 @@ final class AppModel {
             HomeWidgetWriter.shared.schedule()
             #endif
         }
+        #if os(iOS)
+        syncPhonePrimaryAccounts()
+        if phoneChats.hasRun, let legacy = registry.phoneLegacyInputOwners {
+            pendingLegacyInputOwners = legacy
+        }
+        // Reconcile synchronous test-folder composer drafts against the now-known registry owners.
+        if bootDraftsLoaded, phoneChats.hasRun {
+            if registryUnreadable {
+                // Keep composer state empty while the keychain is locked; unlock will load once via `retryRegistry`.
+                mutatingPhoneInputs = true
+                draftCells = [:]
+                draftStorage = [:]
+                composerContexts = [:]
+                composerComments = [:]
+                draftMarks = []
+                mutatingPhoneInputs = false
+                bootDraftsLoaded = false
+                deferredBootDraftsForUnlock = true
+                composerDelivery.bootSyncDraftRecords = []
+                composerDelivery.bootSyncContextRecords = []
+                composerDelivery.bootSyncCommentRecords = []
+            } else {
+                reconcileBootComposerOwnership()
+            }
+        }
+        #endif
         if !usesPhoneChats, let raw = homeDefaults?.string(forKey: "app.tab"), let tab = AppTab(rawValue: raw) {
             selectedTab = tab
         }
@@ -2153,6 +2394,9 @@ final class AppModel {
         }
         if openChat == key { openChat = nil }
         if Self.rememberedChat == key.path { Self.rememberChat(nil) }
+        #if os(iOS)
+        phoneChats.agents.forget(key)
+        #endif
         if composerFocus == key { composerFocus = nil }
         if !bootDraftsLoaded {
             bootDraftsTouched.insert(key)
@@ -2190,6 +2434,7 @@ final class AppModel {
         }
     }
     let sessionLists = RuntimeSessionLists()
+    @ObservationIgnored private(set) lazy var agentListFilters = AgentListSettings.Filters(store: hubSelectionDefaults)
     @ObservationIgnored var sessionsFlushScheduled = false
     /// Agents marked seen that the hub has not taken yet (#1588): shown seen, sent again until it has.
     var seenOutbox: SeenOutbox {
@@ -2298,6 +2543,7 @@ final class AppModel {
             redirectFoldedOpenChat()
             #if os(iOS)
             phoneChats.reconcile(in: self)
+            phoneChats.agents.reconcile(in: self)
             #endif
         }
     }
@@ -2369,6 +2615,9 @@ final class AppModel {
         // manager held rows; a row of this filter that really left the list (deleted, archived) still drops.
         retainHeldSessionRows(&updates, group: group, manager: manager)
         applySessions(updates)
+        #if os(iOS)
+        phoneChats.agents.landedCompleteList(group: group, manager: manager, in: self)
+        #endif
     }
 
     /// Keys of chats this group is still showing or streaming: candidates to keep across a filtered complete landing.
@@ -2659,6 +2908,9 @@ final class AppModel {
             for id in remove {
                 let key = SessionKey(group: group, machineID: machineID, sessionID: id)
                 if resolvingLink == key { resolvingLink = nil }
+                #if os(iOS)
+                if usesPhoneChats, !upsert.contains(where: { $0.key == key }) { phoneChats.agents.forget(key) }
+                #endif
                 detailReads[key]?.listGeneration &+= 1
                 detailAt[key] = nil
                 if sessionIndex[key]?.unlisted == true {
@@ -3376,8 +3628,13 @@ final class AppModel {
             _ = keepingUndeletedConversations(activeRestoredSessions)
         }
         #if os(iOS)
-        if usesPhoneChats, openChat == nil, assistantCurrent == nil {
-            phoneChats.resume(phoneChatScope, in: self)
+        if usesPhoneChats {
+            if openChat == nil, assistantCurrent == nil {
+                phoneChats.resume(phoneChatScope, in: self)
+            }
+            if !activeRestoredSessions.isEmpty {
+                phoneChats.agents.reconcile(in: self)
+            }
         }
         #endif
         followedScope = assistantScope // what was just restored was worked out for it
@@ -3428,6 +3685,7 @@ final class AppModel {
         drafts = drafts.filter { !gone.contains($0.key.group) }
         composerContexts = composerContexts.filter { !gone.contains($0.key.group) }
         composerComments = composerComments.filter { !gone.contains($0.key.group) }
+        for (key, holder) in heldAttachments where gone.contains(key.group) { holder.invalidate() }
         heldAttachments = heldAttachments.filter { !gone.contains($0.key.group) }
         healthReports = healthReports.filter { !gone.contains($0.key) }
         TodosV1.shared.forget(gone)
@@ -3443,6 +3701,12 @@ final class AppModel {
         #endif
         if let k = openChat, gone.contains(k.group) { openChat = nil }
         if let k = assistantCurrent, gone.contains(k.group) { assistantCurrent = nil }
+        #if os(iOS)
+        for g in gone {
+            phoneChats.forgetRemovedGroup(g, in: stateFolder)
+            phoneChats.agents.pairingChanged(in: g, model: self)
+        }
+        #endif
         for g in gone {
             link(g)?.stopHealthRelay(notifyHub: false, forgetConsent: true)
             StateCache.remove(Self.snapshotName(g), in: stateFolder)
@@ -3695,6 +3959,9 @@ extension AppModel {
         if let visibleSession = visibleSessionNow { keys.insert(visibleSession) }
         if let currentStore { keys.insert(currentStore) }
         if let main = assistantMainNow { keys.insert(main) }
+        #if os(iOS)
+        if phoneChats.enabledNow, let selected = phoneChats.agents.selectedNow { keys.insert(selected) }
+        #endif
         keys.formUnion(subscribers.keys)
         for entry in shown { keys.insert(entry.key) }
         keys.formUnion(chats.keys)

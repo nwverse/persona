@@ -509,7 +509,8 @@
           "builders": ["messagesPlacement", "showsMessages", "PhoneBarCatalog", "project", "showsBar", "active", "pinStack", "choice"],
           "bindings": ["follow", "open", "revealDropTarget", "edit", "unpin", "confirm", "commit"]
         },
-        "apple/Persona/Views/Shell/ShellView.swift": {"containers": ["content", "pages", "ShellMovingBar"], "builders": ["phoneChats", "tabBar", "showsMessages"]},
+        "apple/Persona/Views/Shell/ShellView.swift": {"containers": ["content", "pages", "ShellMovingBar", "agentsPage", "sidebar"], "builders": ["phoneChats", "tabBar", "showsMessages", "agentDrawer", "onPhoneAgents"]},
+        "apple/Persona/Views/Chats/PhoneAgentHome.swift": {"containers": ["PhoneAgentHome", "PhoneAgentHistory"], "bindings": ["root", "takeOpen"]},
         "apple/Persona/Views/Shell/MoreTab.swift": {
           "containers": ["MoreTab", "MorePage", "MoreCard", "PhoneMorePage", "PhoneBarEditActions"],
           "builders": ["cards", "visibleCards", "matching", "navigationButtons", "scrollableCards", "header", "footer", "badge", "adjustmentActions", "Adjustment"],
@@ -588,15 +589,20 @@
       "surface": "conversation-header",
       "adapter": "swiftui",
       "binding": {
+        "apple/Persona/Views/Shell/UnifiedSidebar.swift": {"bindings": ["SidebarWaitingBadge"]},
         "apple/Persona/Views/Assistant/AssistantTopBar.swift": {
           "containers": ["bar", "body", "classicBar", "phoneChatRow", "shellBar", "shellRow"],
           "builders": ["menuItems", "sessionActions", "phoneChatActions", "availableSessionActions", "runBack"],
           "bindings": ["knowledgeShortcut", "menu", "namePill", "newChatShortcut", "sidebarFace", "moshiCenter", "moshiTrailing", "MoshiTopBarDrawerFace", "AssistantTopBarMenuView", "sessionAction", "copySessionIDMenuItem", "PhoneHeaderVisibility"]
         },
         "apple/Persona/Views/Chat/ChatView.swift": {
-          "containers": ["devChrome", "headerRowOne", "sideHeader", "sideHeaderRows", "toolbar"],
+          "containers": ["devChrome", "foldingAgentChrome", "phoneAgentChrome", "phoneAgentDetails", "headerRowOne", "sideHeader", "sideHeaderRows", "toolbar"],
           "builders": ["hostedMenuActions", "legacyMoreMenuItems", "moreMenuItems", "sideButtons"],
           "bindings": [
+            "AgentCapsuleDrawerFace",
+            "agentCapsuleTitleLabel",
+            "agentCapsuleTitleControl",
+            "compactTitleControl",
             "headerBack",
             "headerBackButton",
             "hostedMenuItems",
@@ -634,6 +640,10 @@
       "surface": "agent-list",
       "adapter": "swiftui",
       "binding": {
+        "apple/Persona/Views/Chats/PhoneAgentHome.swift": {
+          "containers": ["PhoneAgentList", "PhoneAgentListTitle", "PhoneAgentSearch", "directory"],
+          "bindings": ["open", "creation", "close", "dismiss", "claimList"]
+        },
         "apple/Persona/Views/Chats/AgentsMenus.swift": {
           "containers": ["AgentsListMenu", "AgentRowMenu", "PinnedAgentOrderMenu", "SpaceHeaderMenu", "AgentsGroupingMenu"]
         }

@@ -1732,6 +1732,25 @@ Android's `JMenu` takes a choice list in groups: an action can open a group with
   `spec/cross-client-tracking.yaml` as `mobile-chats-first`): Android and HarmonyOS follow the same opt-in device-only
   trial semantics, history drawer behavior, four-shortcut More bar contract and reversible rollback, keeping only
   documented platform-mandated differences.
+- **Agents in Chats first (iPhone trial, #47664)**: for people working directly with multiple Agents. Entering
+  Agents for the first time shows its searchable directory. Later entries resume the last eligible Agent for this
+  pairing and assistant. The app still opens in Chats. The two-stroke button or a leading-edge swipe brings the
+  directory over the stationary conversation. Close, swipe back or choose a row. The button carries the existing
+  Agents waiting badge, not the unread count or a count of loaded rows. VoiceOver reads Agents and a positive
+  count once, even above 99. An unknown or zero count adds no value. The two-stroke mark is shared with Chats,
+  but the assistant's status and Inbox do not describe this button. The first section is Needs You, then
+  Running and Recent. Keep each request at its existing home, each Agent in one section, and omit empty sections.
+  Search uses the same session rows, scopes and matches. Display offers the usual project, repository and other
+  groupings. Apply a computer filter only while the menu offers it, including offline computers. A missing
+  list must not erase the saved choice. Trial filter changes leave the regular layout's computer and hub picks
+  alone. A message link or Done notification returns from Files or Git to its target in Chat, even on the
+  same Agent. New Session opens the usual creation sheet; computer, project and model choices stay there.
+  Keep the history button, static Agent name and state, and More in a fixed row while scrolling. On compact
+  screens the floating capsules preference still controls the composer and Jump to Latest. Only this Agent root
+  keeps its full header with the preference on. Connection details, visible session information and the collapsed
+  controls move to More. Keep the same permission prompts and destructive confirmations. Share the reading
+  margins, row rhythm and expanding phone field, not the assistant's message processing or model controls.
+  This is part of the same device-only opt-in, not a new default or another primary destination.
 - **Chats first (Android compact-phone trial, #49077)**: mirrors the iPhone trial on Android compact phone widths
   only (leaving tablets, unfolded foldables, and PICO Space Pro untouched). Initially off under **Settings › Labs ›
   This device › Chats first** with a live token-backed light/dark/reduced-motion preview; stored in device-local

@@ -46,6 +46,9 @@ struct AgentsList: View {
     /// The Sidebar layout (#6332): the Persona sidebar's rows (the pages, Persona's chats), held above the Agents, which
     /// get a heading of their own with the list's ⋯, Bots and New Session (`UnifiedSidebarColumn`).
     var sidebarRows: AssistantSidebar? = nil
+    var phoneOpen: ((any Hashable) -> Void)? = nil
+    @Environment(\.phoneAgentDirectory) var phoneDirectory
+    var phoneSections: Bool { phoneDirectory?.grouping == .recent && !showingHighlights }
     @Environment(\.unifiedSidebar) var unified
     /// The split it is in (the Sidebar layout on a phone: the drawer's, `SplitDetail.drawer`).
     @Environment(\.splitDetail) var split
@@ -56,13 +59,17 @@ struct AgentsList: View {
     var compactTop: Bool { ownsTop && header.compact }
     // What the list keeps is read by the keys and rules Forward To reads it by too (`AgentListSettings`, #28723); the
     // machine menu and Search In are read here as well, for the controls that show them.
-    @StoredValue(AgentListSettings.machineKey) var machineFilter = ""
+    var machineSelection: Binding<String> { model.agentListFilters.selection(model, phone: phoneDirectory != nil) }
+    var machineFilter: String { model.agentListFilters.machine(model, phone: phoneDirectory != nil) }
     /// What the search reads (#7443; the ⋯ menu's Search In), applied only while something is searched.
     @StoredValue(AgentSearchScope.key) var searchScope: AgentSearchScope = .all
     /// The group the list shows when narrowed: the current hub's (`HubFilter.shown`, #11657).
-    var hubFilter: String { AgentListSettings.hubFilter(model) }
+    var hubFilter: String { model.agentListFilters.hub(model, phone: phoneDirectory != nil) }
     /// The grouping in use (`DevGrouping.resolved`), by repository first (#2108).
-    var grouping: DevGrouping { AgentListSettings.grouping(console: agentConsole) }
+    var grouping: DevGrouping {
+        if let phoneDirectory { return DevGrouping.resolvedNow(phoneDirectory.grouping) }
+        return AgentListSettings.grouping(console: agentConsole)
+    }
     /// The order in use: the hub's where it keeps one (#21953), else this device's (`AgentSort`).
     var sort: AgentSort { AgentListSettings.sort(model) }
     /// Compact List: one line per agent.
@@ -74,7 +81,17 @@ struct AgentsList: View {
     /// The notice that read rows now stay (`seenRowsNotice`, #12514) was closed, or the choice made in Settings.
     @StoredValue(SeenRows.noticedKey) var seenRowsNoticed = false
     /// Whether the user manually picked the experimental Highlights tab (#18803, #18885); never auto-enabled.
-    @StoredValue(AgentHighlightsTab.storedSelectionKey) var storedHighlightsSelected = false
+    @StoredValue(AgentHighlightsTab.storedSelectionKey) private var highlightsPreference = false
+    var storedHighlightsSelected: Bool {
+        get { phoneDirectory?.highlights ?? highlightsPreference }
+        nonmutating set {
+            if let phoneDirectory { phoneDirectory.highlights = newValue }
+            else { highlightsPreference = newValue }
+        }
+    }
+    private var highlightsSelection: Binding<Bool> {
+        Binding(get: { storedHighlightsSelected }, set: { storedHighlightsSelected = $0 })
+    }
     @State var quick: AgentFilter = .all
     @State var directorySearchRequested = false
 
@@ -95,16 +112,18 @@ struct AgentsList: View {
                                      agentConsole: agentConsole)
     }
 
-    var selectedHub: String? { AgentListSettings.selectedHub(model) }
+    var listRequest: AgentListSettings.Request { .init(live) }
+    var selectedHub: String? { listRequest.resolve(model).selectedHub }
 
     /// What this open list holds on top of what it keeps (`AgentListSettings.Live`).
     var live: AgentListSettings.Live {
-        .init(console: agentConsole, quick: quick, query: query, scope: appliedScope, kept: kept, includeHidden: showHiddenDirectories,
+        .init(console: agentConsole, phoneGrouping: phoneDirectory == nil ? nil : grouping, phoneSections: phoneSections,
+              quick: quick, query: query, scope: appliedScope, kept: kept, includeHidden: showHiddenDirectories,
               revealAgentIntroducedUnread: showHiddenAgentIntroduced,
               botsShown: showsPersonalEntry, listedBotChats: listedBotChats)
     }
 
-    var listQuery: SessionListQuery { AgentListSettings.listQuery(model, live: live) }
+    var listQuery: SessionListQuery { listRequest.resolve(model).query }
     /// Under a quick filter, the agents it showed stay until it is chosen again: one opened from Unread is seen now
     /// but keeps its place, so the next one is still right below it.
     @State var kept = Set<SessionKey>()
@@ -161,10 +180,25 @@ struct AgentsList: View {
         var sessions: [SessionKey: Session] = [:]
         var scopes: [String: RuntimeSessionLists.Scope] = [:]
         var projection: AgentListProjection?
+        var allMachines = true
         /// The Needs You section's rows (`AgentsNeedsYou`), which its filter counts too: sessions, not cards.
         var needsYou: Int?
         /// Cached parsed set for `dev.folded` so `isFolded(_:)` avoids per-call `.split` + `Set` rebuilds.
         var foldedCache: AgentsFoldedCache?
+        private var partition: UUID?
+        private var requestHomes: Set<SessionKey> = []
+        private var rows: AgentListProjection.PhoneRows?
+
+        func phoneRows(excluding requests: [AgentsNeedsYou.Row]) -> AgentListProjection.PhoneRows {
+            guard let projection else { return .init() }
+            let homes = Set(requests.map(\.key))
+            if partition == projection.identity, homes == requestHomes, let rows { return rows }
+            let next = AgentListProjection.PhoneRows(projection, excluding: homes)
+            rows = next
+            partition = projection.identity
+            requestHomes = homes
+            return next
+        }
 
         func update(_ projection: AgentListProjection) {
             guard self.projection?.identity != projection.identity else { return }
@@ -348,6 +382,7 @@ struct AgentsList: View {
         #endif
         let projection = listProjection()
         let _ = lookup.update(projection)
+        let _ = (lookup.allMachines = machineFilter.isEmpty)
         let base = projection.base
         let matching = projection.matching
         let filtered = projection.filtered
@@ -521,7 +556,9 @@ struct AgentsList: View {
                     hiddenAgentIntroducedUnreadCount: hiddenAgentIntroducedUnreadCount
                 )
 
-                if !pinnedAgents.isEmpty {
+                if phoneSections {
+                    AgentsPhoneSectionsView(host: host, needsYou: needsYou)
+                } else if !pinnedAgents.isEmpty {
                     AgentsPinnedSectionView(host: host, pinnedAgents: pinnedAgents)
                 }
 
@@ -533,7 +570,10 @@ struct AgentsList: View {
                 }
                 #endif
 
-                if grouping == .recent {
+                if phoneSections {
+                    // Rendered above, including pinned Agents.
+                    EmptyView()
+                } else if grouping == .recent {
                     AgentsByRecentListView(host: host, unpinned: unpinned)
                 } else if grouping == .todo {
                     AgentsByTodoListView(host: host, liveUnpinned: liveUnpinned, todoGroups: todoGroups)
@@ -554,6 +594,18 @@ struct AgentsList: View {
                 AgentsListFooterSectionsView(host: host, base: base, filtered: filtered, hasSearchResults: hasSearchResults)
             }
         }
+        #if DEBUG || PERF_SIGNPOST
+        .overlay {
+            if phoneSections, ScreenProbe.enabled {
+                let requests = appliedScope.isSearch(query: query) ? [] : needsYou
+                let groups = lookup.phoneRows(excluding: requests)
+                Color.clear.allowsHitTesting(false).screenProbe("phone-agent-groups", page: "agents", [
+                    "needs": requests.map(\.key.path), "running": groups.running.map(\.key.path),
+                    "recent": groups.recent.map(\.key.path)
+                ])
+            }
+        }
+        #endif
         #if os(iOS)
         // The one sidebar's column (#18438): what runs on down to its foot (the Needs You jump, the usage, New Chat) fades
         // out into the column's color instead of stopping flush against it, where the jump read as laid over the rows.
@@ -575,7 +627,7 @@ struct AgentsList: View {
 
     func styledAgentList<Content: View>(_ list: Content, base: [Session], interactions: [Interaction]) -> some View {
         list
-        .modifier(AgentsListStyle(capsules: floating || sidebarRows?.alignedColumn == true, room: ownsTop && shell != nil && railEdge == nil && !compactTop, ownsTop: ownsTop))
+        .modifier(AgentsListStyle(capsules: floating || sidebarRows?.alignedColumn == true, room: phoneDirectory == nil && ownsTop && shell != nil && railEdge == nil && !compactTop, ownsTop: ownsTop))
         // Between the two layouts, slid with the field (`AgentsHeader.compact`); the page's color behind it.
         .modifier(ListShift(progress: ownsTop && header.up ? 1 : 0, compact: ownsTop && header.compact,
                             shift: AgentsHeader.shift(shell: shell != nil)) { [header] in
@@ -611,7 +663,7 @@ struct AgentsList: View {
         // (toolbar(removing: .title) would hide that too).
         .navigationBarTitleDisplayMode(.inline)
         .modifier(AgentsTop(ownsTop: ownsTop, searchClose: searchClose,
-                            retainsQuery: AgentsSearchVisibility.retained(query: query)))
+                            retainsQuery: phoneDirectory != nil || AgentsSearchVisibility.retained(query: query)))
         #if (DEBUG || PERF_SIGNPOST) && (os(iOS) || os(visionOS))
         .background { if ScreenProbe.enabled { AgentsScrollProbe(page: shell == nil ? nil : "agents") } }
         #endif
@@ -674,8 +726,9 @@ struct AgentsList: View {
                 openFromList: { openFromList($0) }
             ))
             .modifier(AgentsListObservationCoordinator(
+                listRequest: listRequest,
                 listQuery: listQuery,
-                selectedHub: selectedHub,
+                hubTaskID: phoneDirectory == nil ? hubFilter : selectedHub.map(HubFilter.value) ?? "",
                 hubFilter: hubFilter,
                 matching: matching,
                 noted: noted,
@@ -691,11 +744,11 @@ struct AgentsList: View {
                 highlights: highlights,
                 paginationArmed: $paginationArmed,
                 kept: $kept,
-                machineFilter: $machineFilter,
+                machineFilter: machineSelection,
                 queryText: $query,
                 isSearching: $searching,
                 directorySearchRequested: $directorySearchRequested,
-                storedHighlightsSelected: $storedHighlightsSelected,
+                storedHighlightsSelected: highlightsSelection,
                 chooseAll: { choose(.all, base) },
                 releaseSeenRows: releaseSeenRows
             ))
@@ -714,6 +767,9 @@ struct AgentsList: View {
                 PerfScroll.mark("Agents list \(phase)")
                 #endif
                 if phase != .idle { feed.reader.cancel(); paginationArmed = true }
+                #if os(iOS)
+                if phoneDirectory != nil, phase == .interacting { model.phoneChats.agents.cancelRestore() }
+                #endif
                 if ownsTop, phase == .idle { header.settle() }
                 feed.hold.set(.scrolling, phase != .idle)
                 if showingHighlights { highlights.setHeld(phase != .idle) }
@@ -764,8 +820,19 @@ struct AgentsList: View {
     /// The machine the list is narrowed to, in the shell: its menu sits behind the selected Agents switch and says
     /// nothing while closed, so a machine chosen once hid every other computer's agents with no trace (#1659). A tap
     /// shows every machine again.
+    @ViewBuilder func phoneFilters(_ base: [Session]) -> some View {
+        VStack(alignment: .leading, spacing: Theme.Space.xs) {
+            if showsDirectorySearch {
+                PhoneAgentSearch(query: $query, searching: $searching, scope: $searchScope, begin: beginSearch)
+            }
+            filterBar(base)
+            machineFilterChip
+        }
+    }
+
     @ViewBuilder var machineFilterChip: some View {
-        if shell != nil, !machineFilter.isEmpty, let chosen = model.machineChoices.first(where: { $0.id == machineFilter }) {
+        let path = machineFilter
+        if shell != nil, !path.isEmpty, let chosen = model.machineChoices.first(where: { $0.id == path }) {
             agentsMachineFilterChipTrigger {
                 Chip(text: String(localized: "Only \(chosen.name)"), symbol: Theme.Icon.clear, look: .tint(Theme.accent))
             }
@@ -779,6 +846,9 @@ struct AgentsList: View {
 
     /// A quick filter chosen (again): it starts from what matches now, without the rows read during the visit (#12514).
     func choose(_ f: AgentFilter, _ base: [Session]) {
+        #if os(iOS)
+        if phoneDirectory != nil { model.leavePhoneAgentRequest() }
+        #endif
         Haptics.tap()
         storedHighlightsSelected = false
         quick = f
@@ -1079,6 +1149,7 @@ struct AgentsList: View {
     /// this is the same as pushing it.
     func openFromList(_ value: some Hashable) {
         openedWorkspace = nil
+        if let phoneOpen { phoneOpen(value); return }
         #if os(iOS)
         if let unified {
             // The page beside the one sidebar (#8359, #8603): its root replaced, not pushed. A space at the root is index -1 (`openSpace`).
@@ -1192,6 +1263,7 @@ struct AgentsList: View {
     /// Opens a search result: the search closes first (open, it keeps the system navigation bar up over the chat), and
     /// the chat is pushed once it has folded away. The search's text and results stay for coming back.
     func openFromSearch(_ key: SessionKey) {
+        if let phoneOpen { phoneOpen(key); return }
         if ownsTop {
             // The compact path binding closes the custom field before pushing (`AgentsHeader.closeSearchForPush`).
             // Nothing to wait for: our own field holds no navigation bar up. The text and results stay.
@@ -1268,11 +1340,11 @@ struct AgentsList: View {
     func rowMachine(_ s: Session, context: Bool, forHighlights: Bool = false) -> String? {
         guard context else { return nil }
         if forHighlights {
-            guard machineFilter.isEmpty else { return nil }
+            guard lookup.allMachines else { return nil }
             if listRowStyle != nil, !StyleDispatch.usesBeautifulUI(), machines.count <= 1 { return nil }
             return machine(s.machineRef)?.title
         }
-        guard grouping != .machine, machineFilter.isEmpty else { return nil }
+        guard grouping != .machine, lookup.allMachines else { return nil }
         if listRowStyle != nil, !StyleDispatch.usesBeautifulUI(), lookup.projection?.byHost == false { return nil }
         return machine(s.machineRef)?.title
     }
@@ -1434,7 +1506,7 @@ struct AgentsList: View {
         let open = treeSelected(s.key)
         let key = SlotRowKey(session: shown, context: context, inStateSection: inStateSection, cardLast: cardLast, showHost: showHost,
                              depth: depth, pane: pane, branch: branch, searching: searching, query: searching ? query : "",
-                             compact: compact, floating: floating, grouping: grouping.rawValue, allMachines: machineFilter.isEmpty,
+                             compact: compact, floating: floating, grouping: grouping.rawValue, allMachines: lookup.allMachines,
                              machine: rowMachine(s, context: context, forHighlights: forHighlights), rowStyle: listRowStyle?.rawValue, dense: !ownsTop,
                              pinned: model.isPinned(s.key),
                              muted: model.isMuted(s), open: open, highlightReason: highlightReason,
@@ -1598,7 +1670,9 @@ private struct AgentsListTopSectionsView: View {
                 #if os(iOS)
                 if list.unified != nil { list.unifiedAgentsHeading }
                 #endif
-                if list.ownsTop {
+                if list.phoneDirectory != nil {
+                    AgentsPhoneFiltersView(host: host, base: base)
+                } else if list.ownsTop {
                     // The room for the shell's bar and the search field above the filters (`AgentsHeader`).
                     AgentsHeaderRow(header: list.header, query: list.$query, begin: list.beginSearch, showsSearch: list.showsDirectorySearch) {
                         VStack(alignment: .leading, spacing: 0) {
@@ -1722,6 +1796,25 @@ private struct AgentsNeedsYouSectionView: View {
 
     var body: some View {
         host.list.needsYouSection(needsYou)
+    }
+}
+
+private struct AgentsPhoneFiltersView: View {
+    let host: AgentsListBox
+    let base: [Session]
+
+    var body: some View {
+        host.list.phoneFilters(base)
+    }
+}
+
+private struct AgentsPhoneSectionsView: View {
+    let host: AgentsListBox
+    let needsYou: [AgentsNeedsYou.Row]
+
+    var body: some View {
+        let list = host.list
+        list.phoneGroups(list.lookup.phoneRows(excluding: list.appliedScope.isSearch(query: list.query) ? [] : needsYou))
     }
 }
 

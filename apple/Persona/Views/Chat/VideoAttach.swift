@@ -287,6 +287,18 @@ final class VideoAttachments {
     private(set) var items: [Item] = []
     @ObservationIgnored private var tasks: [UUID: Task<Void, Never>] = [:]
     @ObservationIgnored private var last: Task<Void, Never>?
+    @ObservationIgnored private(set) var isInvalidated = false
+
+    /// Cancels all queued and active video transfers and blocks further starts on this retired holder.
+    func invalidate() {
+        guard !isInvalidated else { return }
+        isInvalidated = true
+        let running = tasks.values
+        tasks.removeAll()
+        last = nil
+        for task in running { task.cancel() }
+        items.removeAll()
+    }
 
     var ready: [AttachedFile] { items.compactMap(\.file) }
     var readyItems: [(id: UUID, file: AttachedFile)] {
@@ -344,6 +356,10 @@ final class VideoAttachments {
     }
 
     private func add(_ source: Source, name: String, machine: MachineRef, model: AppModel) {
+        guard !isInvalidated else {
+            Self.discard(source)
+            return
+        }
         let features = model.features(machine.group)
         if !features.isEmpty, !features.contains("file_upload") {
             model.toast = Toast(String(localized: "The hub is too old to send videos. Update the hub and try again."), style: .error)
@@ -355,20 +371,41 @@ final class VideoAttachments {
             Self.discard(source)
             return
         }
+        #if os(iOS)
+        let phoneOwner = model.phoneChats.hasRun ? model.phoneComposerOwnership(for: machine.group) : nil
+        #endif
         let item = Item(name: name)
         items.append(item)
         let prev = last
         let task = Task { [weak self] in
             await prev?.value
-            guard let self, !Task.isCancelled else { Self.discard(source); return }
-            await self.run(item.id, source: source, machine: machine, model: model)
+            guard let self, !Task.isCancelled, !self.isInvalidated else { Self.discard(source); return }
+            #if os(iOS)
+            if let phoneOwner, !model.isCurrentPhoneComposerOwner(phoneOwner) {
+                Self.discard(source)
+                self.items.removeAll { $0.id == item.id }
+                return
+            }
+            await self.run(item.id, source: source, machine: machine, model: model, ownerMatches: {
+                phoneOwner.map { model.isCurrentPhoneComposerOwner($0) } ?? true
+            })
+            #else
+            await self.run(item.id, source: source, machine: machine, model: model, ownerMatches: { true })
+            #endif
         }
         tasks[item.id] = task
         last = task
     }
 
-    private func run(_ id: UUID, source: Source, machine: MachineRef, model: AppModel) async {
+    private func run(_ id: UUID, source: Source, machine: MachineRef, model: AppModel,
+                     ownerMatches: () -> Bool) async {
         defer { tasks[id] = nil }
+        func alive() -> Bool { !isInvalidated && ownerMatches() }
+        guard alive() else {
+            Self.discard(source)
+            items.removeAll { $0.id == id }
+            return
+        }
         var name = items.first { $0.id == id }?.name ?? String(localized: "Video")
         var staged: URL?
         defer { if let staged { try? FileManager.default.removeItem(at: staged.deletingLastPathComponent()) } }
@@ -386,6 +423,7 @@ final class VideoAttachments {
             }
             staged = url
             try Task.checkCancellation()
+            guard alive() else { items.removeAll { $0.id == id }; return }
             name = url.lastPathComponent
             let duration = try? await AVURLAsset(url: url).load(.duration).seconds
             update(id) { $0.name = name; $0.size = VideoPrep.size(url); $0.duration = duration.flatMap { $0.isFinite ? $0 : nil } }
@@ -393,6 +431,7 @@ final class VideoAttachments {
                 Task { @MainActor in self.update(id) { if $0.step != .uploading, $0.step != .ready { $0.step = .compressing(p) } } } // a late one
             }
             try Task.checkCancellation()
+            guard alive() else { items.removeAll { $0.id == id }; return }
             let size = VideoPrep.size(fitted)
             name = fitted.lastPathComponent
             update(id) { $0.name = name; $0.size = size; $0.step = .uploading }
@@ -401,9 +440,17 @@ final class VideoAttachments {
                 Task { @MainActor in self.update(id) { $0.sent = max($0.sent, sent) } }
             }
             try Task.checkCancellation()
-            await Task.detached(priority: .userInitiated) {
+            guard alive(), items.contains(where: { $0.id == id }) else { items.removeAll { $0.id == id }; return }
+            let kept = await Task.detached(priority: .userInitiated) {
                 AttachedVideos.keep(fitted, machine, out.path) // plays at once from the sent message
             }.value
+            if Task.isCancelled || !alive() || !items.contains(where: { $0.id == id }) {
+                items.removeAll { $0.id == id }
+                if let keptDir = kept?.deletingLastPathComponent() {
+                    Task.detached(priority: .utility) { try? FileManager.default.removeItem(at: keptDir) }
+                }
+                return
+            }
             Haptics.tap()
             update(id) {
                 $0.step = .ready
@@ -412,7 +459,7 @@ final class VideoAttachments {
         } catch {
             let duration = items.first { $0.id == id }?.duration
             items.removeAll { $0.id == id }
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, alive() else { return }
             if let msg = Self.message(error, name: name, duration: duration) { model.toast = Toast(msg, style: .error) }
         }
     }

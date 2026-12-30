@@ -1,7 +1,7 @@
 import SwiftUI
 
 extension EnvironmentValues {
-    /// Set by the iPhone chat roots only, never by the Agents page or a nested composer.
+    /// Set only on the iPhone trial's Chats and Agents roots, never on a nested composer.
     @Entry var phoneChatComposer = false
 }
 

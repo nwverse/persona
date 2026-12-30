@@ -20,8 +20,8 @@ extension AgentsList {
                 }
             }
         } else {
-            ForEach(active) { g in spaceSection(g, namesMachine: machineFilter.isEmpty) }
-            quietSection(quiet, title: String(localized: "Idle Spaces"), namesMachine: machineFilter.isEmpty)
+            ForEach(active) { g in spaceSection(g, namesMachine: lookup.allMachines) }
+            quietSection(quiet, title: String(localized: "Idle Spaces"), namesMachine: lookup.allMachines)
         }
     }
 

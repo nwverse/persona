@@ -16,6 +16,39 @@ import PersonaWire
         .init(sessions: sessions, machines: [], settings: settings)
     }
 
+    @Test func phoneGroupsPartitionPinnedAndMutedAgentsWithoutCountingRowsAsRequests() throws {
+        let pinned = try session("pinned", state: "working")
+        let muted = try session("muted", state: "working")
+        let unread = try session("unread", state: "unread")
+        let waiting = try session("waiting", state: "needs_you")
+        var hidden = try session("hidden", state: "working")
+        hidden.hiddenInAgents = true
+        var archived = try session("archived")
+        archived.archived = true
+        var settings = AgentListProjection.Settings()
+        settings.grouping = "recent"
+        settings.phoneSections = true
+        settings.preferences[""] = .init()
+        settings.preferences[""]!.pins.sessions = ["fixture-box/pinned", "fixture-box/waiting"]
+        settings.preferences[""]!.mutes.sessions = ["fixture-box/muted"]
+        let supplied = [unread, pinned, waiting, muted, archived, hidden]
+        let projection = AgentListProjection.build(input(supplied, settings: settings))
+        let needs = AgentsNeedsYou.rows(cards: [], waiting: AgentsNeedsYou.waiting(projection.base))
+        let rows = AgentListProjection.PhoneRows(projection, excluding: Set(needs.map(\.key)))
+        #expect(needs.map(\.key) == [waiting.key])
+        #expect(rows.running.map(\.key) == [pinned.key])
+        #expect(Set(rows.recent.map(\.key)) == [unread.key, muted.key])
+        let keys = needs.map(\.key) + rows.running.map(\.key) + rows.recent.map(\.key)
+        #expect(keys.count == Set(keys).count)
+        settings.query = "waiting"
+        let search = AgentListProjection.build(input(supplied, settings: settings))
+        let matches = AgentListProjection.PhoneRows(search, excluding: [])
+        #expect(matches.running.isEmpty && matches.recent.map(\.key) == [waiting.key])
+        settings.phoneSections = false
+        let normal = AgentListProjection.build(input(supplied, settings: settings))
+        #expect(normal.phoneRunning.isEmpty && normal.phoneRecent.isEmpty)
+    }
+
     @Test func directoryHiddenSessionsLeaveEveryGroupingAndCanBeRevealed() throws {
         let visible = try session("visible", state: "working")
         var hidden = try session("hidden", state: "needs_you")

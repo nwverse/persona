@@ -466,6 +466,7 @@ struct AgentsTopBar: View, Equatable {
     @Environment(\.shellRailEdge) private var railEdge
     let shell: ShellState
     var menuActions: AgentsListMenu.Actions
+    var dismiss: (() -> Void)? = nil
     var newSession: () -> Void // sets the page's state: the same each time
 
     /// The bar holds the list's options menu: built again with the page (a new `newSession` each time), an open menu
@@ -493,7 +494,11 @@ struct AgentsTopBar: View, Equatable {
         } else if shell.tabBar {
             // The Tab Bar layout (#24480): no switch, the places are along the foot. ⋯ and New Session stay.
             HStack(alignment: .top, spacing: Theme.Space.s) {
-                topBarDrawerTrigger
+                if shell.phoneChats {
+                    PhoneAgentListTitle(dismiss: dismiss)
+                } else {
+                    topBarDrawerTrigger
+                }
                 Spacer(minLength: 0)
                 Menu { AgentsListMenu(actions: menuActions, inline: true) } label: {
                     ShellCircleLabel(symbol: Theme.Icon.more)

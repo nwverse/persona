@@ -97,15 +97,25 @@ extension AppModel {
             return
         }
         archivedLinkLookup?.cancel()
+        #if os(iOS)
+        if usesPhoneChats { leavePhoneAgentRequest() }
+        let visit = usesPhoneChats ? PhoneAgentVisit.Request(in: self, group: key.group) : nil
+        #endif
         resolvingLink = key
         archivedLinkLookup = Task {
             let answer = try? await api.sessionListDetailAnswer(key, title: "", includingArchived: true)
+            #if os(iOS)
+            if let visit, !visit.current(in: self) { return }
+            #endif
             var row = answer?.row
             if resolvingLink == key, answer?.confirmedMissing == true, row == nil, latest(key) == nil, !Task.isCancelled,
                let archives = try? await api.archivedAgents(machine: key.machineID) {
                 row = Self.archivedLinkMatch(key, in: archives)
             }
             guard !Task.isCancelled, self.api(key.group)?.config.url == api.config.url else { return }
+            #if os(iOS)
+            if let visit, !visit.current(in: self) || !api.sameSettingsScope(as: self.api(key.group)) { return }
+            #endif
             if resolvingLink != key || latest(key) != nil { row = latest(key) }
             archivedLinkLookup = nil
             if let row, row.isArchivedAgent { holdArchivedAgent(row) }

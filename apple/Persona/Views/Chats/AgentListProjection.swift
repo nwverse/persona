@@ -231,6 +231,7 @@ nonisolated struct AgentListProjection: Sendable {
         var filter = AgentFilter.all
         /// The native Agent console's Running segment (#17129): terminal agents that still have a live pane, by machine.
         var runningTerminalOnly = false
+        var phoneSections = false
         var query = ""
         var searchScope = AgentSearchScope.all
         var searchAsCode = false
@@ -326,6 +327,8 @@ nonisolated struct AgentListProjection: Sendable {
     var matching = Set<SessionKey>()
     var unpinned: [Session] = []
     var pinnedAgents: [Session] = []
+    var phoneRunning: [Session] = []
+    var phoneRecent: [Session] = []
     var unread: [SessionKey] = []
     /// The rows the list shows as Unread or Just finished now, by that section: what this visit holds once seen
     /// (`AppModel.noteShownUnseen`, #12514).
@@ -359,6 +362,19 @@ nonisolated struct AgentListProjection: Sendable {
     var searchPlan = AgentSearchPlan(code: "session.where(s => true)", parsed: .init())
     /// Bot Home Chats omitted from this projection because Bots is shown and lists them (#42034).
     var omittedBotHomeKeys = Set<SessionKey>()
+    /// The same request home must not be repeated as an ordinary chat (even when pinned).
+    struct PhoneRows: Sendable {
+        var running: [Session] = []
+        var recent: [Session] = []
+
+        init() {}
+
+        init(_ projection: AgentListProjection, excluding: Set<SessionKey>) {
+            running = projection.phoneRunning.filter { !excluding.contains($0.key) }
+            recent = projection.phoneRecent.filter { !excluding.contains($0.key) }
+        }
+    }
+
     /// Searching can match an Agent-free worktree even when no session matches the query.
     var hasSearchResults: Bool { !base.isEmpty || !tree.isEmpty }
 
@@ -494,6 +510,16 @@ nonisolated struct AgentListProjection: Sendable {
             }
         }
         result.filterCounts = counts
+        if settings.phoneSections {
+            // Pins take part in the same partition. A matching search result is still a normal
+            // session row; only the unsearched directory draws actionable request cards.
+            var seen = Set<SessionKey>()
+            for row in AgentListOrder.recent(result.filtered) where row.archived != true && row.deleted != true && !row.unlisted {
+                guard seen.insert(row.key).inserted else { continue }
+                if AgentFilter.working.matches(row, muted: settings.muted(row)) { result.phoneRunning.append(row) }
+                else { result.phoneRecent.append(row) }
+            }
+        }
         result.unpinned = result.filtered.filter { !settings.pinned($0.key) }
         result.pinnedAgents = result.filtered.filter { settings.pinned($0.key) }
             .map { (session: $0, rank: settings.preferences[$0.group]?.pins.sessions.firstIndex(of: "\($0.machineID)/\($0.sessionID)") ?? 0) }
