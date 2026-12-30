@@ -1,4 +1,4 @@
-package agyprofiletest
+package agytest
 
 import (
 	"errors"
@@ -128,6 +128,143 @@ func TestFakeAgyGateRejectsStrayConnections(t *testing.T) {
 			}
 		case <-time.After(5 * time.Second):
 			t.Fatal("timed out waiting for gate to accept authentic helper")
+		}
+	})
+
+	t.Run("rejects partial token that stalls without newline before accepting helper", func(t *testing.T) {
+		gate := NewFakeAgyGate(t)
+
+		accepted := make(chan net.Conn)
+		errCh := make(chan error, 1)
+		done := make(chan struct{})
+		var wg sync.WaitGroup
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			c, err := gate.AcceptConn(5 * time.Second)
+			if err != nil {
+				select {
+				case errCh <- err:
+				case <-done:
+				}
+				return
+			}
+			select {
+			case accepted <- c:
+			case <-done:
+				_ = c.Close()
+			}
+		}()
+		t.Cleanup(func() {
+			close(done)
+			_ = gate.Close()
+			wg.Wait()
+		})
+
+		partial, err := net.Dial("tcp", gate.Addr())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer partial.Close()
+		if _, err := io.WriteString(partial, gate.Token()[:len(gate.Token())/2]); err != nil {
+			t.Fatal(err)
+		}
+		_ = partial.SetReadDeadline(time.Now().Add(2 * time.Second))
+		var pbuf [1]byte
+		if _, readErr := partial.Read(pbuf[:]); !errors.Is(readErr, io.EOF) {
+			t.Fatalf("expected stalled partial-token connection to be closed with EOF, got %v", readErr)
+		}
+
+		realConn, err := DialFakeAgyGate(gate.Addr(), gate.Token())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer realConn.Close()
+
+		select {
+		case err := <-errCh:
+			t.Fatalf("AcceptConn failed after stalled partial-token stray: %v", err)
+		case srvConn := <-accepted:
+			_ = srvConn.Close()
+			_ = realConn.SetReadDeadline(time.Now().Add(time.Second))
+			var b [1]byte
+			if _, readErr := realConn.Read(b[:]); !errors.Is(readErr, io.EOF) {
+				t.Fatalf("expected authentic helper connection to close with EOF after gate release, got %v", readErr)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for gate to accept authentic helper after stalled partial token")
+		}
+	})
+
+	t.Run("rejects full token without newline on EOF before accepting helper", func(t *testing.T) {
+		gate := NewFakeAgyGate(t)
+
+		accepted := make(chan net.Conn)
+		errCh := make(chan error, 1)
+		done := make(chan struct{})
+		var wg sync.WaitGroup
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			c, err := gate.AcceptConn(5 * time.Second)
+			if err != nil {
+				select {
+				case errCh <- err:
+				case <-done:
+				}
+				return
+			}
+			select {
+			case accepted <- c:
+			case <-done:
+				_ = c.Close()
+			}
+		}()
+		t.Cleanup(func() {
+			close(done)
+			_ = gate.Close()
+			wg.Wait()
+		})
+
+		noNewline, err := net.Dial("tcp", gate.Addr())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer noNewline.Close()
+		if _, err := io.WriteString(noNewline, gate.Token()); err != nil {
+			t.Fatal(err)
+		}
+		if tcpConn, ok := noNewline.(*net.TCPConn); ok {
+			if err := tcpConn.CloseWrite(); err != nil {
+				t.Fatal(err)
+			}
+		} else {
+			t.Fatal("expected *net.TCPConn from loopback dial")
+		}
+		_ = noNewline.SetReadDeadline(time.Now().Add(2 * time.Second))
+		var nbuf [1]byte
+		if _, readErr := noNewline.Read(nbuf[:]); !errors.Is(readErr, io.EOF) {
+			t.Fatalf("expected full-token-without-newline connection to be closed with EOF, got %v", readErr)
+		}
+
+		realConn, err := DialFakeAgyGate(gate.Addr(), gate.Token())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer realConn.Close()
+
+		select {
+		case err := <-errCh:
+			t.Fatalf("AcceptConn failed after full-token-without-newline stray: %v", err)
+		case srvConn := <-accepted:
+			_ = srvConn.Close()
+			_ = realConn.SetReadDeadline(time.Now().Add(time.Second))
+			var b [1]byte
+			if _, readErr := realConn.Read(b[:]); !errors.Is(readErr, io.EOF) {
+				t.Fatalf("expected authentic helper connection to close with EOF after gate release, got %v", readErr)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for gate to accept authentic helper after EOF without newline")
 		}
 	})
 

@@ -1,5 +1,4 @@
-//persona:layer testkit
-package agyprofiletest
+package agytest
 
 import (
 	"crypto/rand"

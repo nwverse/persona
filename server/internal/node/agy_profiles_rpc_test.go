@@ -16,7 +16,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
-	"github.com/nwverse/persona/server/internal/node/agyprofiletest"
+	"github.com/nwverse/persona/server/internal/node/agentexec/agy/agytest"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -59,7 +59,7 @@ func TestAgyProfileDeletionStopsOnlyItsWorkers(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("fixture needs a Unix shell")
 	}
-	gate := agyprofiletest.NewFakeAgyGate(t)
+	gate := agytest.NewFakeAgyGate(t)
 	fixture := setupFakeAgyWarm(t, gate.Env())
 	node := fixture.node
 	for _, id := range []string{"work", "other"} {
@@ -74,7 +74,7 @@ func TestAgyProfileDeletionStopsOnlyItsWorkers(t *testing.T) {
 		_, err := runModelWithNode(t, node, proto.ModelRunParams{Launcher: "agy@work", Prompt: "BLOCK_GATE_1"})
 		finished <- err
 	}()
-	conn := gate.Accept(t, agyprofiletest.FakeAgyGateTimeout)
+	conn := gate.Accept(t, agytest.FakeAgyGateTimeout)
 	defer conn.Close()
 	if err := node.changeAgyProfiles(assistantwire.AgyProfilesDeleteRPC, assistantwire.AgyProfileChange{ID: "work"}); err != nil {
 		t.Fatal(err)

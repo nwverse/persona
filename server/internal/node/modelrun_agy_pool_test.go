@@ -24,8 +24,8 @@ import (
 	"github.com/nwverse/persona/server/internal/aiwire"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy/agygeminidir"
+	"github.com/nwverse/persona/server/internal/node/agentexec/agy/agytest"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelpool"
-	"github.com/nwverse/persona/server/internal/node/agyprofiletest"
 	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -471,7 +471,7 @@ func runFakeAgyHelper(args []string) int {
 			})
 			if mode == "block_stdin_after_session_new" {
 				if gateAddr != "" {
-					if conn, err := agyprofiletest.DialFakeAgyGate(gateAddr, gateToken); err == nil {
+					if conn, err := agytest.DialFakeAgyGate(gateAddr, gateToken); err == nil {
 						_ = conn.Close()
 					}
 				}
@@ -722,7 +722,7 @@ func runFakeAgyHelper(args []string) int {
 			case strings.HasPrefix(promptText, "BLOCK_GATE") && gateAddr != "":
 				// Handle asynchronously so session/cancel notification can still be read on stdin.
 				go func(rid json.RawMessage, sid, pt string) {
-					conn, err := agyprofiletest.DialFakeAgyGate(gateAddr, gateToken)
+					conn, err := agytest.DialFakeAgyGate(gateAddr, gateToken)
 					if err == nil {
 						var b [1]byte
 						_, _ = conn.Read(b[:])
@@ -1263,7 +1263,7 @@ func TestModelRunAgyWarmSecurityInterceptionDestroysWorker(t *testing.T) {
 // Scenario 5: 2-way concurrent requests — 1st holds warm worker, 2nd immediately falls back to
 // modelRunAgyCold without blocking or spawning a 2nd warm worker, clean under -race.
 func TestModelRunAgyWarmConcurrentFallbackNoBlock(t *testing.T) {
-	gate := agyprofiletest.NewFakeAgyGate(t)
+	gate := agytest.NewFakeAgyGate(t)
 
 	fx := setupFakeAgyWarm(t, gate.Env())
 
@@ -1278,7 +1278,7 @@ func TestModelRunAgyWarmConcurrentFallbackNoBlock(t *testing.T) {
 	}()
 
 	// Wait deterministically until Request 1 is inside warm session/prompt.
-	conn := gate.Accept(t, agyprofiletest.FakeAgyGateTimeout)
+	conn := gate.Accept(t, agytest.FakeAgyGateTimeout)
 
 	// Launch Request 2 while Request 1 is still holding the warm worker.
 	got2, err2 := runModelWithNode(t, fx.node, proto.ModelRunParams{Launcher: "agy", Prompt: "concurrent-2"})
@@ -1313,9 +1313,9 @@ func TestModelRunAgyWarmConcurrentFallbackNoBlock(t *testing.T) {
 // model+effort conflict fallback, and mid-turn crash all destroy cleanly with 0 directory residue and rebuild.
 func TestModelRunAgyWarmAnomaliesDestroyAndRebuild(t *testing.T) {
 	t.Run("timeout sends cancel destroys worker and rebuilds", func(t *testing.T) {
-		gate := agyprofiletest.NewFakeAgyGate(t)
+		gate := agytest.NewFakeAgyGate(t)
 		go func() {
-			if c, e := gate.AcceptConn(agyprofiletest.FakeAgyGateTimeout); e == nil {
+			if c, e := gate.AcceptConn(agytest.FakeAgyGateTimeout); e == nil {
 				defer c.Close()
 				var b [1]byte
 				_, _ = c.Read(b[:])
@@ -1366,7 +1366,7 @@ func TestModelRunAgyWarmAnomaliesDestroyAndRebuild(t *testing.T) {
 	})
 
 	t.Run("ctx cancel destroys worker", func(t *testing.T) {
-		gate := agyprofiletest.NewFakeAgyGate(t)
+		gate := agytest.NewFakeAgyGate(t)
 
 		fx := setupFakeAgyWarm(t, gate.Env())
 		if _, err := runModelWithNode(t, fx.node, proto.ModelRunParams{Launcher: "agy", Prompt: "warm-init"}); err != nil {
@@ -1385,7 +1385,7 @@ func TestModelRunAgyWarmAnomaliesDestroyAndRebuild(t *testing.T) {
 			errCh <- e
 		}()
 
-		conn := gate.Accept(t, agyprofiletest.FakeAgyGateTimeout)
+		conn := gate.Accept(t, agytest.FakeAgyGateTimeout)
 		defer conn.Close()
 		cancel()
 
@@ -2024,9 +2024,9 @@ func TestModelRunAgyWarmTransientVsPermanentInitFailures(t *testing.T) {
 // and never deadlocks with destroy() / pool.close(), leaving zero leaked goroutines or temp directories.
 func TestModelRunAgyWarmWriteBlockedNoDeadlock(t *testing.T) {
 	t.Run("request_timeout_unblocks_stalled_prompt_write_and_cleans_up", func(t *testing.T) {
-		gate := agyprofiletest.NewFakeAgyGate(t)
+		gate := agytest.NewFakeAgyGate(t)
 		go func() {
-			if c, e := gate.AcceptConn(agyprofiletest.FakeAgyGateTimeout); e == nil {
+			if c, e := gate.AcceptConn(agytest.FakeAgyGateTimeout); e == nil {
 				_ = c.Close()
 			}
 		}()
@@ -2061,7 +2061,7 @@ func TestModelRunAgyWarmWriteBlockedNoDeadlock(t *testing.T) {
 	})
 
 	t.Run("concurrent_pool_close_unblocks_stalled_prompt_write", func(t *testing.T) {
-		gate := agyprofiletest.NewFakeAgyGate(t)
+		gate := agytest.NewFakeAgyGate(t)
 
 		env := gate.Env()
 		env["FAKE_ACP_MODE"] = "block_stdin_after_session_new"
@@ -2077,7 +2077,7 @@ func TestModelRunAgyWarmWriteBlockedNoDeadlock(t *testing.T) {
 		}()
 
 		// Wait deterministically until fake ACP finished session/new and stopped reading stdin.
-		conn := gate.Accept(t, agyprofiletest.FakeAgyGateTimeout)
+		conn := gate.Accept(t, agytest.FakeAgyGateTimeout)
 		_ = conn.Close()
 
 		closeDone := make(chan struct{})

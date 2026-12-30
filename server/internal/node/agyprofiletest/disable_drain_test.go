@@ -19,7 +19,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/node"
-	"github.com/nwverse/persona/server/internal/node/agyprofiletest"
+	"github.com/nwverse/persona/server/internal/node/agentexec/agy/agytest"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/testkit/fakeexe"
@@ -115,7 +115,7 @@ func runFakeAgyProfileACP(args []string) int {
 				}
 			}
 			if text == "BLOCK_GATE_1" && gateAddr != "" {
-				if conn, err := agyprofiletest.DialFakeAgyGate(gateAddr, gateToken); err == nil {
+				if conn, err := agytest.DialFakeAgyGate(gateAddr, gateToken); err == nil {
 					_, _ = io.ReadAll(conn)
 					_ = conn.Close()
 				}
@@ -208,7 +208,7 @@ func TestAgyProfileDisablePatchStopsOnlyItsWorkers(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(realAgy, "settings.json"), []byte(`{"modelProvider":"oauth"}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	gate := agyprofiletest.NewFakeAgyGate(t)
+	gate := agytest.NewFakeAgyGate(t)
 	testBin, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
@@ -258,7 +258,7 @@ func TestAgyProfileDisablePatchStopsOnlyItsWorkers(t *testing.T) {
 		_, err := runModel("agy@work", "BLOCK_GATE_1")
 		finished <- err
 	}()
-	conn := gate.Accept(t, agyprofiletest.FakeAgyGateTimeout)
+	conn := gate.Accept(t, agytest.FakeAgyGateTimeout)
 	defer conn.Close()
 
 	var view assistantwire.AgyProfiles
