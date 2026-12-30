@@ -344,13 +344,10 @@ def mock_domain_inputs(root=ROOT):
     return [f"scripts/mock/{name}.py" for name in names]
 
 
-# CI's lanes. check-fast's own per-path table, for the checks it runs beyond the web plan above, is beside this file in
-# scripts/ci/check_fast_map.py (#11535): a module of its own, because importing this one scans web/ and check-fast asks
-# the table on every run.
-FILTERS = {
+_BASE_FILTERS = {
     "server": ["server/**", "sdk/go/**", "sdk/ts/src/**", "schema/**", "spec/**", "integrations/**", "docs/assistant/prompts.md", "docs/protocol/**", "scripts/test/server_test_env.py", "scripts/test/go_trimpath.sh", "scripts/ci/*server*", "scripts/ci/postgres.py", "scripts/ci/gofmt.py", ".github/workflows/server-test.yml"] + SERVER_CLIENT_INPUTS,
-    # The files outside web/ that web/src and its tests read are derived, never listed (web_inputs).
-    "web": ["web/**", *web_inputs(), "scripts/ci/web.sh", ".github/workflows/web-test.yml"],
+    # The files outside web/ that web/src and its tests read are derived lazily via web_inputs().
+    "web": ["web/**", "scripts/ci/web.sh", ".github/workflows/web-test.yml"],
     "android": ["android/**", "native/app-core/**", "schema/**", "spec/**", "scripts/app/*android*", "scripts/ci/*android*", ".github/workflows/android-test.yml"],
     "apple": ["apple/**", "native/app-core/**", "schema/**", "spec/**", "scripts/app/sim-boot.sh", "scripts/i18n/**", "scripts/ci/apple*", "scripts/test/isolation-lint*", "scripts/test/isolation-lint/**", "scripts/test/apple_isolation_baseline.json", "scripts/test/test_apple_no_callkit.py", "scripts/release/check_no_callkit.py", ".github/workflows/apple-test.yml"],
     "core": ["native/app-core/**", "spec/fixtures/continuity/**", "spec/fixtures/sync-driver/**", "android/core/rustcore/src/main/kotlin/**", "apple/Packages/PersonaCore/**", "harmony/entry/src/main/ets/core/rustcore/**", "harmony/entry/src/main/ets/core/PersonaCore.ts",
@@ -366,6 +363,63 @@ FILTERS = {
     "scripts": ["**"],
     "image": ["Dockerfile", ".dockerignore", "deploy/docker/**", "server/**", "sdk/go/**", "web/**", "integrations/**", "schema/extension/**", "spec/fixtures/**", "scripts/ci/hub-image.sh", ".github/workflows/release.yml", ".github/workflows/hub-image.yml"],
 }
+
+
+def _ensure_web_checkout(root=ROOT):
+    """In a minimal sparse checkout that omitted web/, expand sparse-checkout on demand before scanning web/."""
+    root = Path(root)
+    if (root / "web").is_dir():
+        return
+    try:
+        sparse = subprocess.run(
+            ["git", "-C", str(root), "config", "--bool", "--get", "core.sparseCheckout"],
+            capture_output=True, text=True, timeout=15,
+        )
+        if sparse.returncode == 0 and sparse.stdout.strip() == "true":
+            subprocess.run(
+                ["git", "-C", str(root), "sparse-checkout", "set", "--no-cone",
+                 "/scripts/ci/", "/scripts/mock/mock_domains.py", "/web/", "/schema/"],
+                check=True, stdout=sys.stderr, timeout=180,
+            )
+    except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
+        pass
+
+
+class _LazyFilters(dict):
+    """dict of lane filters whose `web` entry resolves web_inputs() only when accessed."""
+
+    def __init__(self, base):
+        super().__init__(base)
+        self._web_loaded = False
+
+    def _load_web(self):
+        if not self._web_loaded:
+            _ensure_web_checkout(ROOT)
+            super().__setitem__("web", ["web/**", *web_inputs(), "scripts/ci/web.sh", ".github/workflows/web-test.yml"])
+            self._web_loaded = True
+
+    def __getitem__(self, key):
+        if key == "web":
+            self._load_web()
+        return super().__getitem__(key)
+
+    def get(self, key, default=None):
+        if key == "web":
+            self._load_web()
+        return super().get(key, default)
+
+    def items(self):
+        self._load_web()
+        return super().items()
+
+    def values(self):
+        self._load_web()
+        return super().values()
+
+
+# CI's lanes. check-fast's own per-path table, for the checks it runs beyond the web plan above, is beside this file in
+# scripts/ci/check_fast_map.py (#11535).
+FILTERS = _LazyFilters(_BASE_FILTERS)
 SHARED = [".github/workflows/ci.yml", "scripts/ci/common.sh", "scripts/ci/run.py", "scripts/ci/paths.py", "scripts/ci/test_ci.py"]
 # Spec files holding repository governance metadata validated only by the scripts lane (never read by platform builds).
 SCRIPTS_ONLY_PATHS = ("spec/cross-client-tracking.yaml",)
@@ -374,14 +428,17 @@ SCRIPTS_ONLY_PATHS = ("spec/cross-client-tracking.yaml",)
 def select(paths, all_platforms=False):
     shared = all_platforms or any(fnmatch.fnmatchcase(path, pattern) for path in paths for pattern in SHARED)
     platform_paths = [path for path in paths if path not in SCRIPTS_ONLY_PATHS]
-    selected = {
-        platform: shared or any(
-            fnmatch.fnmatchcase(path, pattern)
-            for path in (paths if platform == "scripts" else platform_paths)
-            for pattern in patterns
-        )
-        for platform, patterns in FILTERS.items()
-    }
+    selected = {}
+    for platform in _BASE_FILTERS:
+        if shared:
+            selected[platform] = True
+            continue
+        candidate_paths = paths if platform == "scripts" else platform_paths
+        base_patterns = _BASE_FILTERS[platform]
+        matched = any(fnmatch.fnmatchcase(path, pattern) for path in candidate_paths for pattern in base_patterns)
+        if not matched and platform == "web" and candidate_paths:
+            matched = any(fnmatch.fnmatchcase(path, pattern) for path in candidate_paths for pattern in FILTERS["web"])
+        selected[platform] = matched
     if not selected["desktop"] and any(path.startswith("scripts/mock/") and path.endswith(".py") for path in paths):
         # The synthetic minimal repositories used by the Web planner have no mock registry and no desktop input.
         registry = ROOT / "scripts/mock/mock_domains.py"
@@ -391,7 +448,7 @@ def select(paths, all_platforms=False):
     return selected
 
 
-LANES = tuple(name for name in FILTERS if name != "image")
+LANES = tuple(name for name in _BASE_FILTERS if name != "image")
 
 
 def head_parents():

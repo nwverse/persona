@@ -694,7 +694,14 @@ class ManualWorkflowTests(unittest.TestCase):
         scripts = yaml.load((root / '.github/workflows/scripts-tests.yml').read_text(), Loader=yaml.BaseLoader)['jobs']
 
         changes_checkout = next(step for step in ci['changes']['steps'] if step.get('uses') == 'actions/checkout@v4')
-        self.assertEqual(changes_checkout['with'], {'fetch-depth': '2', 'persist-credentials': 'false'})
+        self.assertEqual(changes_checkout['with']['fetch-depth'], '2')
+        self.assertEqual(changes_checkout['with']['filter'], 'tree:0')
+        self.assertEqual(changes_checkout['with']['sparse-checkout-cone-mode'], 'false')
+        self.assertEqual(changes_checkout['with']['persist-credentials'], 'false')
+        self.assertEqual(
+            changes_checkout['with']['sparse-checkout'].splitlines(),
+            ['/scripts/ci/', '/scripts/mock/mock_domains.py'],
+        )
         base_step = next(step for step in ci['changes']['steps'] if step.get('id') == 'base')
         self.assertIn('--fetch-base', base_step['run'])
 

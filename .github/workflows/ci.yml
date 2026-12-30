@@ -44,13 +44,17 @@ jobs:
       desktop: ${{ steps.paths.outputs.desktop }}
       scripts: ${{ steps.paths.outputs.scripts }}
     steps:
-      # Shallow checkout without sparse-checkout so actions/checkout@v4 skips implicit --filter=blob:none
-      # (which adds ~15s of server-side filtering latency on GitHub), fetching only the target commit + its
-      # parent (depth=2) in ~2s + ~6s local unpack. paths.py --fetch-base fetches only the comparison base
-      # history on demand when not already present in the depth-2 checkout.
+      # Minimal treeless shallow sparse checkout: only /scripts/ci/ and /scripts/mock/mock_domains.py (~213 files)
+      # are checked out initially. paths.py --fetch-base fetches only the comparison base on demand, and lazily
+      # expands sparse-checkout to /web/ and /schema/ only when an auto-selected PR touches paths outside web/.
       - uses: actions/checkout@v4
         with:
           fetch-depth: 2
+          filter: tree:0
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /scripts/ci/
+            /scripts/mock/mock_domains.py
           persist-credentials: false
       - id: base
         name: Resolve comparison base
