@@ -112,7 +112,7 @@ func (n *Node) openCodexWait(ctx context.Context, pane, cwd, launcher, mode stri
 		excluded = p.id
 	}
 	w := panes.NewWait(id, pane, cwd, began, false, excluded)
-	at := startPlace{pane: pane, backend: localws.LaunchFrom(ctx) != nil && host.ParsePane(pane).Kind == host.Orca, cleared: clearingSession(ctx)}
+	at := startPlace{pane: pane, backend: localws.LaunchFrom(ctx) != nil && host.ParsePane(pane).Kind == host.Orca, cleared: clearingSession(ctx), retry: retryStartFrom(ctx)}
 	n.state.startCodexWait(id, at, launcher, cwd, mode, execution, began)
 	// The hub gives the binding back after a restart, which is how the row is known again (codexWaitOf).
 	previous := n.panes.AddWait(n.paneGrants(), w, reportToken)
@@ -237,7 +237,7 @@ func (n *Node) codexHeldThreads() codexHeld {
 				continue
 			}
 			id := n.codexPublicID(home, thread)
-			if n.herdrSessionBlocked(p.herdrSession) && !n.isAssistantSession(id) && !n.keptSessions()[id] {
+			if n.herdrSessionBlocked(p.herdrSession) && !n.isAssistantSession(id) && !n.listPolicy.KeepHas(id) {
 				n.noteHerdrSessionID(id, p.herdrSession)
 				continue
 			}

@@ -10464,7 +10464,8 @@
               "core/navigation.conversation-row-timestamp",
               "core/navigation.conversation-row-secondary-hints",
               "core/navigation.conversation-row-direction-badge",
-              "core/navigation.conversation-create-direction"
+              "core/navigation.conversation-create-direction",
+              "core/navigation.conversation-direction-todo-tree"
             ]
           },
           "recommended": {
@@ -10489,7 +10490,8 @@
               "core/navigation.conversation-row-timestamp",
               "core/navigation.conversation-row-secondary-hints",
               "core/navigation.conversation-row-direction-badge",
-              "core/navigation.conversation-create-direction"
+              "core/navigation.conversation-create-direction",
+              "core/navigation.conversation-direction-todo-tree"
             ]
           }
         },
@@ -10516,7 +10518,8 @@
               "core/navigation.conversation-row-timestamp",
               "core/navigation.conversation-row-secondary-hints",
               "core/navigation.conversation-row-direction-badge",
-              "core/navigation.conversation-create-direction"
+              "core/navigation.conversation-create-direction",
+              "core/navigation.conversation-direction-todo-tree"
             ]
           },
           "recommended": {
@@ -10541,7 +10544,8 @@
               "core/navigation.conversation-row-timestamp",
               "core/navigation.conversation-row-secondary-hints",
               "core/navigation.conversation-row-direction-badge",
-              "core/navigation.conversation-create-direction"
+              "core/navigation.conversation-create-direction",
+              "core/navigation.conversation-direction-todo-tree"
             ]
           }
         }
@@ -10962,6 +10966,27 @@
         },
         {
           "id": "core/navigation.conversation-create-direction",
+          "scopes": {
+            "web:compact": {
+              "released": {
+                "visibility": "hidden"
+              },
+              "recommended": {
+                "visibility": "hidden"
+              }
+            },
+            "web:regular": {
+              "released": {
+                "visibility": "hidden"
+              },
+              "recommended": {
+                "visibility": "hidden"
+              }
+            }
+          }
+        },
+        {
+          "id": "core/navigation.conversation-direction-todo-tree",
           "scopes": {
             "web:compact": {
               "released": {

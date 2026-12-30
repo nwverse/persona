@@ -3,8 +3,8 @@ import { hubViewWindow } from "./hub-view-window.js";
 import { HubSwitcher, applyKnownHubEntries, extractHubsHandoff, savedHubRoutes, cleanHubEntries, type HubConnection, type HubHandoffEntry } from "./hub-switch.js";
 import { networkInterfaces } from "node:os";
 import { join } from "node:path";
-import { BaseWindow, WebContentsView, BrowserWindow, Menu, app, desktopCapturer, dialog, nativeTheme, net, protocol, screen, shell, powerMonitor, powerSaveBlocker, Notification } from "electron";
-import type { Session, WebContents } from "electron";
+import { BaseWindow, WebContentsView, BrowserWindow, Menu, app, clipboard, desktopCapturer, dialog, nativeTheme, net, protocol, screen, shell, powerMonitor, powerSaveBlocker, Notification } from "electron";
+import type { ContextMenuParams, Session, WebContents } from "electron";
 import { parseDeepLink, parseHubAddress, inHub, allowHubPermission } from "./urls.js";
 import { AdminWindow, bindImagePreviewCleanup, ImagePreviewWindow, keepNavigation, openNewWindowLink, type HubLinkTargets } from "./hub-links.js";
 import type { HubAddress } from "./urls.js";
@@ -40,12 +40,14 @@ import { EntryPreferences, type SavedEntries } from "./entry-preferences.js";
 import { JSONStore } from "./store.js";
 import { restoreWindow, DEFAULT_WINDOW } from "./window-state.js";
 import { WindowZoom } from "./window-zoom.js";
+import { MacCloseShortcut } from "./close-shortcut.js";
 import { closeToTray, installTray } from "./tray.js";
 import { openDesktop, trayLabels } from "./tray-menu.js";
 import type { DesktopTray } from "./tray.js";
 import { desktopLocale, loadStrings, type DesktopStrings } from "./strings.js";
 import { appMenuTemplate } from "./app-menu.js";
 import { installFileMenu } from "./file-menu.js";
+import { installLinkMenu } from "./link-menu.js";
 import { updateMenu } from "./update-state.js";
 import type { UpdateMenuItem } from "./update-state.js";
 import { hubPartition } from "./sessions.js";
@@ -451,6 +453,7 @@ let presenceTimer: ReturnType<typeof setInterval> | undefined;
 const hubWindow = new HubWindowLifecycle<BrowserWindow | undefined>();
 const store = () => JSONStore.inUserData(app.getPath("userData"));
 const windowZoom = new WindowZoom(process.platform, zoomFactor => store().update({ zoomFactor }));
+const closeShortcut = new MacCloseShortcut(process.platform);
 
 function normalizeHubKey(raw: unknown): string | undefined {
   if (typeof raw !== "string" || !raw.trim()) return undefined;
@@ -1115,6 +1118,7 @@ function createAdminWindow(owner: HubAddress | undefined): BrowserWindow {
   });
   windowZoom.attach(admin.webContents);
   secureHubWindow(admin, undefined, owner);
+  installLinkMenu(admin, () => owner, desktopStrings, { Menu, clipboard });
   admin.once("ready-to-show", () => {
     if (!quitting && !admin.isDestroyed()) admin.show();
   });
@@ -1505,6 +1509,31 @@ async function createHubView(owner: HubAddress, route: SavedHubRoute | undefined
   }
   if (!provisional) mainWindow = current;
   windowZoom.attach(current.webContents);
+  const closeRequest = closeShortcut.attach({
+    webContents: current.webContents,
+    canAskRenderer: () => {
+      if (
+        quitting ||
+        switchingHub ||
+        mainWindowRecovery.isFallbackActive ||
+        current !== mainWindow ||
+        !hostWindow ||
+        hostWindow.isDestroyed() ||
+        !hostWindow.isVisible() ||
+        current.isDestroyed() ||
+        current.webContents.isDestroyed()
+      ) return false;
+      try {
+        const frame = current.webContents.mainFrame;
+        return Boolean(frame && !frame.detached && inHub(owner, frame.url));
+      } catch {
+        return false;
+      }
+    },
+    closeWindow: () => {
+      if (hostWindow && !hostWindow.isDestroyed()) hostWindow.close();
+    },
+  });
   let surfaceStyle: DesktopSurfaceStyle = initialStyle;
   if (process.platform === "darwin") {
     seedMacSurfaceState(current, {
@@ -1557,9 +1586,13 @@ async function createHubView(owner: HubAddress, route: SavedHubRoute | undefined
       preview.open(url);
     }
   });
+  let showLinkMenu: ((params: ContextMenuParams) => boolean) | undefined;
   if (process.platform === "darwin") {
-    installFileMenu(current, () => mainWindow === current ? hub : undefined, desktopStrings, { Menu, shell, dialog }, entries, undefined, host);
+    installFileMenu(current, () => mainWindow === current ? hub : undefined, desktopStrings, { Menu, shell, dialog }, entries, undefined, host, params => {
+      showLinkMenu?.(params);
+    });
   }
+  showLinkMenu = installLinkMenu(current, () => mainWindow === current ? hub : undefined, desktopStrings, { Menu, clipboard }, host);
   // Tier 1 native HTML sandbox (ADR-2): frame-level navigation + webRequest blocking and non-persistent detached views.
   const htmlSandbox = new HtmlSandboxController(current, {
     getPin: () => activePinFor(owner),
@@ -1756,6 +1789,7 @@ async function createHubView(owner: HubAddress, route: SavedHubRoute | undefined
       void store().update({ themeSource: theme });
     },
     htmlSandbox,
+    closeRequest,
   });
   const save = () => {
     if (current.isDestroyed() || current.isMinimized()) return;
@@ -1801,6 +1835,7 @@ async function createHubView(owner: HubAddress, route: SavedHubRoute | undefined
     nativeTheme.removeListener("updated", onThemeUpdated);
     removeIPC();
     removeTerminalIPC();
+    closeRequest.dispose();
     activeRouteController.windowClosed(current);
     hubViews.forget(kept);
     sessionOwners.release(hubSession, sessionOwner);
