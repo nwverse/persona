@@ -1269,8 +1269,13 @@ const (
 	fakeAgyGateMaxHandshakeBytes = 256
 )
 
+type fakeAgyGateListener interface {
+	net.Listener
+	SetDeadline(time.Time) error
+}
+
 type fakeAgyGate struct {
-	ln    *net.TCPListener
+	ln    fakeAgyGateListener
 	token string
 }
 
@@ -1380,22 +1385,83 @@ func dialFakeAgyGate(addr, token string) (net.Conn, error) {
 	return conn, nil
 }
 
+type stubGateListener struct {
+	conns    chan net.Conn
+	deadline time.Time
+}
+
+func (l *stubGateListener) Accept() (net.Conn, error) {
+	select {
+	case c := <-l.conns:
+		return c, nil
+	default:
+		if !l.deadline.IsZero() {
+			if wait := time.Until(l.deadline); wait > 0 {
+				timer := time.NewTimer(wait)
+				defer timer.Stop()
+				<-timer.C
+			}
+		}
+		return nil, &stubTimeoutError{}
+	}
+}
+
+func (l *stubGateListener) Close() error                       { return nil }
+func (l *stubGateListener) Addr() net.Addr                     { return &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)} }
+func (l *stubGateListener) SetDeadline(t time.Time) error      { l.deadline = t; return nil }
+
+type stubTimeoutError struct{}
+
+func (e *stubTimeoutError) Error() string   { return "i/o timeout" }
+func (e *stubTimeoutError) Timeout() bool   { return true }
+func (e *stubTimeoutError) Temporary() bool { return true }
+
+type countingByteReader struct {
+	b     byte
+	count int
+}
+
+func (r *countingByteReader) Read(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	p[0] = r.b
+	r.count++
+	return 1, nil
+}
+
 // Regression test (#25522): stray local connections hitting the ephemeral gate listener before the
 // fake ACP helper dials in must be rejected rather than hijacking accept and stranding the helper.
 func TestFakeAgyGateRejectsStrayConnections(t *testing.T) {
 	t.Run("rejects wrong token silent and overlong strays before accepting helper", func(t *testing.T) {
 		gate := newFakeAgyGate(t)
 
-		accepted := make(chan net.Conn, 1)
+		accepted := make(chan net.Conn)
 		errCh := make(chan error, 1)
+		done := make(chan struct{})
+		var wg sync.WaitGroup
+		wg.Add(1)
 		go func() {
+			defer wg.Done()
 			c, err := gate.acceptConn(5 * time.Second)
 			if err != nil {
-				errCh <- err
+				select {
+				case errCh <- err:
+				case <-done:
+				}
 				return
 			}
-			accepted <- c
+			select {
+			case accepted <- c:
+			case <-done:
+				_ = c.Close()
+			}
 		}()
+		t.Cleanup(func() {
+			close(done)
+			_ = gate.ln.Close()
+			wg.Wait()
+		})
 
 		wrong, err := net.Dial("tcp", gate.addr())
 		if err != nil {
@@ -1439,7 +1505,7 @@ func TestFakeAgyGateRejectsStrayConnections(t *testing.T) {
 		}
 	})
 
-	t.Run("timeout reports rejected stray connection count", func(t *testing.T) {
+	t.Run("timeout reports at least sent stray connections on real TCP listener", func(t *testing.T) {
 		gate := newFakeAgyGate(t)
 		stray, err := net.Dial("tcp", gate.addr())
 		if err != nil {
@@ -1452,8 +1518,51 @@ func TestFakeAgyGateRejectsStrayConnections(t *testing.T) {
 		if err == nil {
 			t.Fatal("expected timeout error when only a stray connection dialed")
 		}
-		if !strings.Contains(err.Error(), "rejected 1 stray") {
+		var rejected int
+		idx := strings.Index(err.Error(), "rejected ")
+		if idx < 0 {
 			t.Fatalf("expected rejected stray count in error, got: %v", err)
+		}
+		if _, scanErr := fmt.Sscanf(err.Error()[idx:], "rejected %d stray", &rejected); scanErr != nil || rejected < 1 {
+			t.Fatalf("expected rejected >= 1 stray connection in error, got %v (scan err: %v)", err, scanErr)
+		}
+	})
+
+	t.Run("exact rejected stray count with in-memory listener", func(t *testing.T) {
+		conns := make(chan net.Conn, 2)
+		s1, c1 := net.Pipe()
+		s2, c2 := net.Pipe()
+		go func() {
+			_, _ = io.WriteString(c1, "wrong-token\n")
+			_ = c1.Close()
+		}()
+		go func() {
+			_ = c2.Close()
+		}()
+		conns <- s1
+		conns <- s2
+
+		gate := &fakeAgyGate{
+			ln:    &stubGateListener{conns: conns},
+			token: "expected-token",
+		}
+		_, err := gate.acceptConn(150 * time.Millisecond)
+		if err == nil {
+			t.Fatal("expected timeout error when only stray connections connected")
+		}
+		if !strings.Contains(err.Error(), "rejected 2 stray") {
+			t.Fatalf("expected exact count 'rejected 2 stray' in error, got: %v", err)
+		}
+	})
+
+	t.Run("readBoundedGateLine stops at byte cap without newline", func(t *testing.T) {
+		r := &countingByteReader{b: 'x'}
+		_, err := readBoundedGateLine(r, fakeAgyGateMaxHandshakeBytes)
+		if err == nil || !strings.Contains(err.Error(), "handshake exceeded") {
+			t.Fatalf("expected handshake exceeded error, got %v", err)
+		}
+		if r.count != fakeAgyGateMaxHandshakeBytes {
+			t.Fatalf("expected readBoundedGateLine to stop after %d bytes, read %d", fakeAgyGateMaxHandshakeBytes, r.count)
 		}
 	})
 }
