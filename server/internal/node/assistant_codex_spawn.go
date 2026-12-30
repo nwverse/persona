@@ -17,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
+	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/noderunner"
 	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -97,7 +98,7 @@ func (n *Node) spawnAssistantAppServer(agent, id, cwd, launcher string, resume, 
 	visitor := execution.Visitor || n.isVisitorSession(id)
 	var visitorID string
 	if visitor && !resume && execution.StartupContext != nil {
-		visitorID = newIDFrom(execution.StartupContext)
+		visitorID = sessionassistant.NewIDFrom(execution.StartupContext)
 	}
 	if visitor && !resume && visitorID == "" {
 		return nil, nodekit.ErrVisitorMismatch
@@ -295,7 +296,7 @@ func (d w123bCodexCommandDeps) LauncherForScript(name string) string {
 	return d.n.launcherForScript(name)
 }
 func (d w123bCodexCommandDeps) ManagedLauncher(name string) (proto.ManagedLauncher, bool) {
-	return d.n.managedLauncher(name)
+	return d.n.managed.Launcher(name)
 }
 func (d w123bCodexCommandDeps) CodexCatalog(l proto.ManagedLauncher) string {
 	catalog, _ := d.n.codexCatalogFor(l)
@@ -311,7 +312,7 @@ func (d w123bCodexCommandDeps) LauncherDefaultEffort(l proto.ManagedLauncher) st
 func (d w123bCodexCommandDeps) EnvClearFor(l proto.ManagedLauncher) []string { return envClearFor(l) }
 func (d w123bCodexCommandDeps) OtherSpelling(key string) []string            { return otherSpelling(key) }
 func (d w123bCodexCommandDeps) ShellEnvCarriers(assignments []string) (args, env []string) {
-	return codexShellEnvCarriers(assignments)
+	return codexstart.ShellEnvCarriers(assignments)
 }
 func (d w123bCodexCommandDeps) ShellFlag(shell string) string { return shellFlag(shell) }
 func (d w123bCodexCommandDeps) WithOpGuardEnv(env []string, dir string) []string {
