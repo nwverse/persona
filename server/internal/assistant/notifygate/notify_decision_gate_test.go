@@ -393,3 +393,46 @@ func TestPhoneNotifyDoesNotGainBriefingAuthorization(t *testing.T) {
 		}
 	}
 }
+
+func TestClassifyHoldsNonOwnerScheduledBriefingTurn(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().UTC()
+	h := newFakeHost(t)
+	g := h.gate()
+
+	ownerTask := schedule.Task{
+		ID: "rt_briefing_owner", Title: "Morning briefing", Repeat: schedule.RepeatDaily, Enabled: true,
+		EveryRunNotice: true, RunMachineID: "box", RunSessionID: "owner-briefing-chat",
+	}
+	ownerTask.NoticeGrant = ownerTask.NoticeBasis()
+	h.setBriefingTurnTask("box", "owner-briefing-chat", now, ownerTask, true)
+	if d := g.Classify(ctx, "box", "owner-briefing-chat", "", "", "notify_user", now); d.GateClass != assistantwire.PushGateSubscribed || !d.ScheduledBriefing || d.HeldReason != "" {
+		t.Fatalf("owner briefing turn = %+v, want subscribed with ScheduledBriefing", d)
+	}
+
+	for _, tc := range []struct {
+		name      string
+		session   string
+		visitor   bool
+		dmVisitor string
+	}{
+		{"visitor bool with valid grant", "visitor-briefing-chat", true, ""},
+		{"dm visitor without bool with valid grant", "dm-visitor-briefing-chat", false, "visitor-session"},
+		{"whitespace dm visitor without bool with valid grant", "ws-visitor-briefing-chat", false, "   "},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			task := schedule.Task{
+				ID: "rt_briefing_" + tc.session, Title: "Morning briefing", Repeat: schedule.RepeatDaily, Enabled: true,
+				EveryRunNotice: true, Visitor: tc.visitor, DMVisitor: tc.dmVisitor,
+				RunMachineID: "box", RunSessionID: tc.session,
+			}
+			task.NoticeGrant = task.NoticeBasis()
+			h.setTasks(t, []schedule.Task{task}, nil)
+			h.setBriefingTurnTask("box", tc.session, now, task, true)
+			d := g.Classify(ctx, "box", tc.session, "", "", "notify_user", now)
+			if d.GateClass != assistantwire.PushGateSilent || d.ScheduledBriefing || d.HeldReason != assistantwire.PushHeldDecisionGate {
+				t.Fatalf("Classify = %+v, want silent without ScheduledBriefing held by %q", d, assistantwire.PushHeldDecisionGate)
+			}
+		})
+	}
+}
