@@ -24,6 +24,7 @@ import (
 	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/extmgr/mailhost"
+	"github.com/nwverse/persona/server/internal/extmgr/outwardwrite"
 	"github.com/nwverse/persona/server/internal/extmgr/sandboxmedia"
 	"github.com/nwverse/persona/server/internal/extmgr/sourceguard"
 	"github.com/nwverse/persona/server/internal/extwire"
@@ -148,37 +149,39 @@ func (h *Manager) callConnector(ctx context.Context, by asker, name string, args
 		}
 	}
 	// A standing send rule never releases files; confirm each send in spaces or with attachments.
-	files, cwd := mailHasAttachments(name, args), h.askerCwd(by)
+	files, cwd := mailHasAttachments(name, args) || sandboxmedia.HasLocalFiles(h.connectors, name, args), h.askerCwd(by)
 	if inSpace(cwd) || files {
 		ctx = connector.ConfirmEach(ctx)
 	}
-	trace := &sentTrace{by: by}
-	ctx = context.WithValue(ctx, sentTraceKey{}, trace)
+	ctx = context.WithValue(ctx, sentTraceKey{}, &sentTrace{by: by})
 	var moveCall *mailMoveCall
 	if name == mailwire.ToolMove {
 		moveCall = newMailMoveCall()
 		ctx = context.WithValue(ctx, mailMoveKey{}, moveCall)
 	}
 	class := connectorApprovalDecisionClass(name, args)
-	privacyReview, privacyChecked := false, false
-	var checkPrivacy func(context.Context) bool
+	privacyReview, privacyChecked, screenedText := false, false, ""
+	screenPrivacy := func(ctx context.Context, text string) bool {
+		if text == "" || (privacyChecked && text == screenedText) {
+			return text != "" && privacyReview
+		}
+		privacyChecked, screenedText = true, text
+		check, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		res, err := buswire.Call(check, assistantCaller(h.callAssistant), assistantwire.OutboundPrivacyMethod,
+			assistantwire.OutboundPrivacyParams{Text: text})
+		if err != nil {
+			h.logf("outbound privacy check unavailable for %s: %v", name, err)
+			privacyReview = false
+			return false
+		}
+		privacyReview = !res.Clear
+		return privacyReview
+	}
+	argsText := ""
 	if class == proto.DecisionOutward {
-		if content := connectorPrivacyText(args); content != "" {
-			checkPrivacy = func(ctx context.Context) bool {
-				privacyChecked = true
-				check, cancel := context.WithTimeout(ctx, 5*time.Second)
-				defer cancel()
-				res, err := buswire.Call(check, assistantCaller(h.callAssistant), assistantwire.OutboundPrivacyMethod,
-					assistantwire.OutboundPrivacyParams{Text: content})
-				if err != nil {
-					h.logf("outbound privacy check unavailable for %s: %v", name, err)
-					privacyReview = false
-					return false
-				}
-				privacyReview = !res.Clear
-				return privacyReview
-			}
-			ctx = connector.WithOutboundPrivacy(ctx, checkPrivacy)
+		if argsText = connectorPrivacyText(args); argsText != "" {
+			ctx = connector.WithOutboundPrivacy(ctx, func(ctx context.Context) bool { return screenPrivacy(ctx, argsText) })
 		}
 	}
 	if err := sandboxmedia.VerifyCleanup(h.userLang(), args); err != nil {
@@ -192,7 +195,10 @@ func (h *Manager) callConnector(ctx context.Context, by asker, name string, args
 		sandboxmedia.CleanupIf(!immediate.IsError, args)
 		return *immediate
 	}
-	summary := prep.Summary()
+	summary, preview := prep.Summary(), prep.Preview()
+	if preview != nil && len(preview.Attachments) > 0 {
+		files, ctx = true, connector.ConfirmEach(ctx)
+	}
 	confirmEach, workspace := connector.ConfirmsEach(ctx), connector.WorkspaceOperation(name) != ""
 	if workspace {
 		var change wire.WorkspaceApplyRequest
@@ -201,8 +207,8 @@ func (h *Manager) callConnector(ctx context.Context, by asker, name string, args
 		}
 		summary = string(change.ObjectRef) + " · " + string(change.ApprovalSummary) + "\n\n" + summary
 	}
-	if !privacyChecked && checkPrivacy != nil && !confirmEach && !files && !workspace && h.opts.Assistant != nil {
-		checkPrivacy(ctx)
+	if class == proto.DecisionOutward && !privacyReview && !confirmEach && !files && !workspace && h.opts.Assistant != nil {
+		screenPrivacy(ctx, outwardwrite.ConnectorPrivacyText(argsText, preview))
 	}
 	if privacyReview {
 		summary = i18n.T(h.userLang(), "assistant-outbound.privacy_review") + "\n\n" + summary
@@ -214,8 +220,7 @@ func (h *Manager) callConnector(ctx context.Context, by asker, name string, args
 		Kind: proto.IxPermission, ToolName: name, Summary: summary, Format: prep.Format(), ToolInput: prep.Input(),
 		SessionTitle: "Persona", Cwd: cwd,
 		DecisionClass: class, OutwardWrite: class == proto.DecisionOutward, Private: privacyReview || files,
-		MessagePreview: prep.Preview(),
-		CreatedAt:      now, ExpiresAt: now.Add(15 * time.Minute),
+		MessagePreview: preview, CreatedAt: now, ExpiresAt: now.Add(15 * time.Minute),
 	}
 	ix.EnforceMessagePreviewReviewFloor()
 	var followRule connector.UserRule

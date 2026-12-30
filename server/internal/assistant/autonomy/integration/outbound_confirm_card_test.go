@@ -16,7 +16,7 @@ func TestAutonomousAskPreparedOpensOwnerCardForReviewAndOwnerOnlyBoundaries(t *t
 	svc, hub, _ := seedTrustedService(t, permissions.OrchestrationAutonomous)
 	now := time.Now().UTC()
 	fullPreview := &proto.ApprovalMessagePreview{
-		Channel: "larkx_send", Operation: "send", TargetID: "oc_1", Body: "hello team",
+		Channel: "exampleim_send", Operation: "send", TargetID: "oc_1", Body: "hello team",
 	}
 
 	for _, tc := range []struct {
@@ -28,7 +28,7 @@ func TestAutonomousAskPreparedOpensOwnerCardForReviewAndOwnerOnlyBoundaries(t *t
 			name: "owner_only_confirm_each_with_full_preview",
 			ix: proto.Interaction{
 				ID: "ix_confirm_each", MachineID: "server", SessionID: "main-sess",
-				Kind: proto.IxPermission, ToolName: "larkx_send",
+				Kind: proto.IxPermission, ToolName: "exampleim_send",
 				OutwardWrite: true, DecisionClass: proto.DecisionOutward,
 				Summary: "Send update", ToolInput: json.RawMessage(`{"chat":"oc_1","text":"hello team"}`),
 				MessagePreview: fullPreview, CreatedAt: now, ExpiresAt: now.Add(5 * time.Minute),
@@ -39,7 +39,7 @@ func TestAutonomousAskPreparedOpensOwnerCardForReviewAndOwnerOnlyBoundaries(t *t
 			name: "private_privacy_review_with_full_preview",
 			ix: proto.Interaction{
 				ID: "ix_privacy_review", MachineID: "server", SessionID: "main-sess",
-				Kind: proto.IxPermission, ToolName: "larkx_send",
+				Kind: proto.IxPermission, ToolName: "exampleim_send",
 				OutwardWrite: true, DecisionClass: proto.DecisionOutward, Private: true,
 				Summary: "Privacy review required", ToolInput: json.RawMessage(`{"chat":"oc_1","text":"hello team"}`),
 				MessagePreview: fullPreview, CreatedAt: now, ExpiresAt: now.Add(5 * time.Minute),
@@ -50,7 +50,7 @@ func TestAutonomousAskPreparedOpensOwnerCardForReviewAndOwnerOnlyBoundaries(t *t
 			name: "outward_missing_preview_requires_review",
 			ix: proto.Interaction{
 				ID: "ix_missing_preview", MachineID: "server", SessionID: "main-sess",
-				Kind: proto.IxPermission, ToolName: "larkx_send",
+				Kind: proto.IxPermission, ToolName: "exampleim_send",
 				OutwardWrite: true, DecisionClass: proto.DecisionOutward,
 				Summary: "Send update", RequiresReview: true,
 				ToolInput: json.RawMessage(`{"chat":"oc_1","text":"hello team"}`),
@@ -64,7 +64,7 @@ func TestAutonomousAskPreparedOpensOwnerCardForReviewAndOwnerOnlyBoundaries(t *t
 				ID: "ix_non_outward_review", MachineID: "server", SessionID: "main-sess",
 				Kind: proto.IxPermission, ToolName: "mail_move",
 				DecisionClass: proto.DecisionOwnerKnows,
-				Summary: "Move mail", RequiresReview: true,
+				Summary:       "Move mail", RequiresReview: true,
 				ToolInput: json.RawMessage(`{"uid":1}`),
 				CreatedAt: now, ExpiresAt: now.Add(5 * time.Minute),
 			},
@@ -99,7 +99,11 @@ func TestAutonomousAskPreparedOpensOwnerCardForReviewAndOwnerOnlyBoundaries(t *t
 				t.Fatal("timed out waiting for owner confirmation card")
 			}
 			cancel()
-			<-done
+			select {
+			case <-done:
+			case <-time.After(3 * time.Second):
+				t.Fatal("timed out waiting for AskPreparedCard to exit after cancel")
+			}
 			if applied != 0 {
 				t.Fatalf("write executed %d times without owner approval", applied)
 			}
