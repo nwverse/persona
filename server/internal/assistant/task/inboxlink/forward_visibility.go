@@ -28,7 +28,7 @@ func PRForwardVisible(kind, url string, urgent bool) bool {
 	if err != nil {
 		return false
 	}
-	github := strings.EqualFold(id.Provider, "github") || strings.Contains(strings.ToLower(id.InstanceURL), "github.com")
+	github := strings.EqualFold(id.Provider, repository.GitHub) || strings.Contains(strings.ToLower(id.InstanceURL), "github.com")
 	if !github || kind == "" {
 		return false
 	}
