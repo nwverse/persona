@@ -14,10 +14,14 @@ import persona.core.contracts.api.ConversationTagFilters
 import persona.core.contracts.api.AssistantSkills
 import persona.core.contracts.api.DefaultRepositoryProviders
 import persona.core.contracts.api.DirectionClearAnswer
+import persona.core.contracts.api.DirectionClearPhase
 import persona.core.contracts.api.DirectionClearReceipt
 import persona.core.contracts.api.DirectionClearRefusal
+import persona.core.contracts.api.DirectionClearRefusalCode
 import persona.core.contracts.api.DirectionClearRequest
 import persona.core.contracts.api.DirectionClearTurn
+import persona.core.contracts.api.DirectionClearTurnReason
+import persona.core.contracts.api.DirectionClearTurnStatus
 import persona.core.contracts.api.DirectionNotesConflictException
 import persona.core.contracts.api.GovernanceUnsupportedException
 import persona.core.contracts.api.MemoryEdit

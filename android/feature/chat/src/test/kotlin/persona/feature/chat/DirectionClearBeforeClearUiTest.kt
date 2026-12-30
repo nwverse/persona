@@ -5,6 +5,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
+import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -167,7 +168,8 @@ class DirectionClearBeforeClearUiTest {
 
             rule.waitUntil(10_000) {
                 transport.queries.any { it.includeBeforeClear && it.beforeSeq == 42 } &&
-                    rule.onAllNodesWithTag("chat.direction.earlier-history").fetchSemanticsNodes().isEmpty()
+                    rule.onAllNodesWithTag("chat.direction.earlier-history").fetchSemanticsNodes().isEmpty() &&
+                    rule.onAllNodesWithText("Earlier message 20").fetchSemanticsNodes().isNotEmpty()
             }
             rule.onNodeWithText("Earlier message 20").assertExists()
             assertEquals(1, transport.queries.count { it.includeBeforeClear })
@@ -188,10 +190,13 @@ class DirectionClearBeforeClearUiTest {
             rule.onNodeWithTag("chat.direction.earlier-history").performClick()
 
             rule.waitUntil(10_000) {
-                transport.queries.any { it.includeBeforeClear && it.beforeSeq == 42 }
+                transport.queries.any { it.includeBeforeClear && it.beforeSeq == 42 } &&
+                    rule.onAllNodesWithTag("chat.direction.earlier-history").fetchSemanticsNodes().isEmpty() &&
+                    rule.onAllNodesWithText("Earlier message 20").fetchSemanticsNodes().isNotEmpty()
             }
             rule.onNodeWithText("Earlier message 20").assertExists()
             assertTrue(rule.onAllNodesWithTag("chat.direction.earlier-history").fetchSemanticsNodes().isEmpty())
+            rule.onNodeWithText("Load earlier messages").assertExists()
         }
     }
 }

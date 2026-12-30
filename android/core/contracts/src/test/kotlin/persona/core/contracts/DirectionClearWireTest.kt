@@ -146,7 +146,7 @@ class DirectionClearWireTest {
         )
         assertEquals(41, itemsResponse.clearFloorSeq)
 
-        val itemsEvent = decodeEvent(
+        val itemsEvent = ServerEvent.decode(
             """{"type":"items","machine_id":"mac","session_id":"dir-1","items":[],"history":"hist-2","from_seq":41,"to_seq":41,"clear_floor_seq":41}""",
         )
         assertTrue(itemsEvent is ItemsEvent)
