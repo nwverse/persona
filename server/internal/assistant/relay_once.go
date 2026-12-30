@@ -158,7 +158,7 @@ func (s *Service) lookForRelay(ctx context.Context, machine, to string, msg *rel
 	landed, err := s.scanTarget(ctx, &target, msg)
 	if err != nil {
 		wait := deferRelayScan(s, to, msg, err)
-		supervisequeue.NobodyToRead((*relayMessage)(msg), approvalResultFrom, err)
+		supervisequeue.NobodyToRead((*relayMessage)(msg), approvalResultFrom, askAnswerTool, err)
 		return false, wait
 	}
 	msg.ScanFrom, msg.ScanThrough, msg.ReadFailures = 0, 0, 0

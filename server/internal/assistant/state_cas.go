@@ -237,6 +237,7 @@ type relayStock struct {
 	relayReceiver
 	from, tool string
 	bound      *db.ManagerWriterLease
+	candidate  *relayMsg
 }
 
 func (r *relayStock) LinesIn(st *relayState) *relay.Lines[relayMsg] { return &st.Queue }
@@ -300,12 +301,40 @@ func (r *relayStock) Admit(change func(*relayState), must bool) error {
 			}
 			s.logf("save conversation relay: %v", rerr)
 		}, r.retry)
+	if err != nil && r.candidate != nil && must && relayrows.IsUncertainWriteError(err) {
+		// The write may have committed although its receipt was lost. Reload the current target queue under the
+		// relay lock and accept only when this call's candidate is provably there unchanged. A reload failure, an
+		// absent candidate or a replaced one keeps the original failure and zero waiting count.
+		b.loaded = false
+		readCtx, cancelRead := s.relayWriteCtx()
+		if s.relayLocked(readCtx) && r.confirmAdmission(r.LinesIn(&b.st).Of(r.to)) {
+			committed, err = true, nil
+		}
+		cancelRead()
+	}
 	if committed && !usedFallback && r.tool == "conversation_send" && r.from != "" && r.from != r.to {
 		relayrows.SyncSenderFanout(&b.st.Fanout, b.persisted.Fanout, r.from, s.sendFanout.SenderWindow(r.from, r.now))
 		s.saveRelayRowsLocked(r.from)
 	}
 	return err
 }
+
+// confirmAdmission reports whether queue holds this call's candidate under its delivery id with the same content. It
+// only compares the reloaded queue with the candidate passed by the entry; it does not read state or take the lock.
+func (r *relayStock) confirmAdmission(queue []relayMsg) bool {
+	if r.candidate == nil {
+		return false
+	}
+	want := *r.candidate
+	id := relayMsgID(r.to, want)
+	for _, got := range queue {
+		if relayMsgID(r.to, got) == id && sameRelayHeadContent(got, want) {
+			return true
+		}
+	}
+	return false
+}
+
 func (r *relayStock) Retire(change func(*relayState) bool, whole func()) (bool, error) {
 	s, b := r.s, &r.s.relays
 	r.bound = s.boundWriterLease()

@@ -62,7 +62,7 @@ func TestAskEscalateUnattendedCard(t *testing.T) {
 				t.Fatal("an answer admitted before the handoff could still approve the card")
 			}
 			e.f.setItems(cardWakeInput(first), proto.Item{Role: "assistant", Kind: proto.KindText, Text: "Done."})
-			e.s.recoverCardWakes(context.Background(), "server", proto.Session{SessionID: "conv1", Status: proto.StatusIdle})
+			e.s.recoverCardWakes(context.Background(), "server", proto.Session{SessionID: "conv1", Status: proto.StatusIdle}, false)
 			if got := len(e.f.noticesTo("conv1")); got != 1 || len(queuedRelays(e.s, "conv1")) != 0 {
 				t.Fatalf("handoff woke the reviewer again: %d notices", got)
 			}

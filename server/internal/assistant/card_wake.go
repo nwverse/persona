@@ -218,10 +218,23 @@ func (s *Service) cardWakeFollowupCopy(ctx context.Context, lang i18n.Lang, mach
 	}
 	return title, strings.Join(lines, "\n") + "\n\n" + strings.Join(action, "\n")
 }
-func (s *Service) recoverCardWakes(ctx context.Context, machine string, sess proto.Session) {
+
+// cardWakeCanCheck reports whether sess is settled enough for wake recovery: not stopped, working, starting, running
+// background work, with no queued input and no recoverable blocked failure.
+func cardWakeCanCheck(sess proto.Session) bool {
 	failed := sess.TurnError != "" && sess.TurnErrorKind != proto.TurnErrorNoOutput
 	if missingreply.Stopped(sess) || sess.Status == proto.StatusWorking || sess.Starting || todoruntime.BackgroundRunning(sess) ||
 		proto.HasQueuedInput(sess) || failed && (sess.TurnErrorResumes || sess.Status == proto.StatusBlocked) {
+		return false
+	}
+	return true
+}
+
+// recoverCardWakes finishes card wakes whose turn ended without the requested action. ownerOnly is the post-retirement
+// recheck for an owner answer that was still queued when its turn settled: it selects only owner answers and resolves a
+// fresh settled session instead of trusting the session captured at drain time.
+func (s *Service) recoverCardWakes(ctx context.Context, machine string, sess proto.Session, ownerOnly bool) {
+	if !ownerOnly && !cardWakeCanCheck(sess) {
 		return
 	}
 	to := sess.SessionID
@@ -238,7 +251,8 @@ func (s *Service) recoverCardWakes(ctx context.Context, machine string, sess pro
 			return
 		}
 		for id, wake := range entries {
-			if cardpolicy.WakeRecoverable(wake.Done, wake.To, to, wake.Msg.At, time.Now()) {
+			if cardpolicy.WakeRecoverable(wake.Done, wake.To, to, wake.Msg.At, time.Now()) &&
+				(!ownerOnly || wake.Msg.Owner && wake.Msg.Tool == askAnswerTool) {
 				wakes[id] = wake
 			}
 		}
@@ -246,6 +260,16 @@ func (s *Service) recoverCardWakes(ctx context.Context, machine string, sess pro
 	if !ready || len(wakes) == 0 {
 		return
 	}
+	if ownerOnly {
+		// The session at retirement time may have started a new turn meanwhile. Resolve the current settled row
+		// outside the relay lock and only act when it is checkable.
+		fresh, _, ok := missingReplyOf(s).SettledSession(ctx, machine, sess.SessionID)
+		if !ok || !cardWakeCanCheck(fresh) {
+			return
+		}
+		sess = fresh
+	}
+	failed := sess.TurnError != "" && sess.TurnErrorKind != proto.TurnErrorNoOutput
 	ctx, cancel := context.WithTimeout(ctx, relayCheckWait)
 	defer cancel()
 	var page struct{ Items []proto.Item }

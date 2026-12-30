@@ -575,7 +575,8 @@ func relayText(msg relayMsg, w quoteWords) string {
 
 // queueRelay keeps a message for a conversation until it may go in: its turn ended and the owner is not talking in it
 func (s *Service) queueRelay(to string, msg relayMsg) int {
-	n, _ := s.admitRelay(to, msg, msg.Tool == superviseTool || msg.Tool == "conversation_send")
+	verifyWrite := msg.Tool == "conversation_send"
+	n, _ := s.admitRelay(to, msg, msg.Tool == superviseTool || verifyWrite, verifyWrite)
 	if n > 0 {
 		s.handovers.Set(msg.Handover, relayfold.HandoverQueued, "", nil)
 		go s.releaseHeldAsks(to)
@@ -669,17 +670,25 @@ func (p conversationPatrolSource) SendQueuedNow(ctx context.Context, machine, co
 }
 func (p conversationPatrolSource) Logf(format string, args ...any) { p.s.logf(format, args...) }
 
-func (s *Service) admitRelay(to string, msg relayMsg, durable bool) (int, error) {
+func (s *Service) admitRelay(to string, msg relayMsg, durable, verifyWrite bool) (int, error) {
 	at := relayReceiver{s: s, to: to, now: time.Now().UTC()}
-	return relay.Enqueue(context.Background(), relay.NewReceiver(&s.relays.mu, at),
-		&relayStock{relayReceiver: at, from: msg.From, tool: msg.Tool}, relayEntry{at, msg}, durable)
+	entry := relayEntry{relayReceiver: at, msg: msg}
+	stock := &relayStock{relayReceiver: at, from: msg.From, tool: msg.Tool}
+	if verifyWrite {
+		// One candidate location shared by the entry and the stock for this call only; it is never stored on Service.
+		var candidate relayMsg
+		entry.candidate = &candidate
+		stock.candidate = &candidate
+	}
+	return relay.Enqueue(context.Background(), relay.NewReceiver(&s.relays.mu, at), stock, entry, durable)
 }
 
 // relayEntry is msg on its way into the queue (relay.Entry): a wake for the same reason as one that waits joins it, and
 // the signals of a supervision message are no longer pending.
 type relayEntry struct {
 	relayReceiver
-	msg relayMsg
+	msg       relayMsg
+	candidate *relayMsg
 }
 
 func (e relayEntry) Message() relayMsg {
@@ -714,6 +723,9 @@ func (e relayEntry) Apart(queue []relayMsg, inc relayMsg) relayMsg {
 	if id := e.ID(inc); inc.OnceID == "" && slices.ContainsFunc(queue, func(m relayMsg) bool { return e.ID(m) == id }) {
 		inc.OnceID = fmt.Sprintf("%s-%d-%d", id, e.now.UnixNano(), len(queue))
 	}
+	if e.candidate != nil {
+		*e.candidate = inc // the value actually stored after this round's separation; overwritten on every retry
+	}
 	return inc
 }
 
@@ -728,7 +740,7 @@ func (s *Service) queueRelayDurable(to string, msg relayMsg) (int, error) {
 	if !supervisionRelayAllowed(s.supervisionMode(context.Background()), msg) {
 		return 0, errSupervisionSuppressed // nothing the mode drops waits in a queue (supervise_switch.go)
 	}
-	n, err := s.admitRelay(to, msg, true)
+	n, err := s.admitRelay(to, msg, true, false)
 	if err != nil {
 		return 0, err
 	}

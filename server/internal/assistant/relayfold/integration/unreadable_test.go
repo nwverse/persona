@@ -1,10 +1,13 @@
 package integration_test
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -221,6 +224,105 @@ func TestApprovalResultOffline(t *testing.T) {
 				}
 				r.keptWaiting("after one failed read", 0)
 				r.readable(0)
+			})
+		})
+	}
+}
+
+// answerUnreadableIDs copies the owner-answer notices under the node lock and returns their ids and related keys.
+func (r *rig) answerUnreadableIDs() (ids, keys []string) {
+	r.node.set(func() {
+		for _, p := range r.node.pushes {
+			if strings.HasPrefix(p.Notification.ID, "answer_unreadable_") {
+				ids = append(ids, p.Notification.ID)
+				keys = append(keys, p.Notification.RelatedKey)
+			}
+		}
+	})
+	return ids, keys
+}
+
+// TestOwnerAnswerUnreadable: an owner card answer whose history cannot be read is kept and the owner is told once that
+// confirmation is pending. The notice is independent of approval notices; after reads recover, a received answer is
+// confirmed and a never-received one is sent once normally.
+func TestOwnerAnswerUnreadable(t *testing.T) {
+	for _, cell := range []string{"received without receipt", "never received"} {
+		t.Run(cell, func(t *testing.T) {
+			layouts(t, func(t *testing.T) {
+				r := newRig(t)
+				k := questionAnswer
+				var attempts atomic.Int64
+				r.begin(k)
+				r.node.set(func() {
+					r.node.unread = true
+					r.node.onSend = func(session, _ string) bool {
+						if session == "side" {
+							attempts.Add(1)
+						}
+						return cell == "received without receipt"
+					}
+					if cell == "received without receipt" {
+						r.node.onTaken = func(string, string) error { return rpc.ErrClosed }
+					}
+				})
+				k.send(r)
+				r.waitFor("the answer is queued", func() bool { return len(r.queued("side")) == 1 })
+				from := r.seen
+
+				r.node.status("side", "idle")
+				r.pass(0)
+				r.minutes(9)
+				if ids, _ := r.answerUnreadableIDs(); len(ids) != 0 {
+					t.Fatalf("no answer notice before ten minutes, got %v", ids)
+				}
+				r.minutes(6)
+				ids, keys := r.answerUnreadableIDs()
+				sum := sha256.Sum256([]byte("side\x00" + from))
+				digest := hex.EncodeToString(sum[:8])
+				wantID := "answer_unreadable_" + digest
+				wantKey := "answer.unreadable." + digest
+				if len(ids) != 1 || ids[0] != wantID {
+					t.Fatalf("answer notices = %v, want %s once", ids, wantID)
+				}
+				if len(keys) != 1 || keys[0] != wantKey {
+					t.Fatalf("related keys = %v, want %s", keys, wantKey)
+				}
+				if left := len(r.queued("side")); left != 1 {
+					t.Fatalf("queue = %d while unreadable, want 1", left)
+				}
+				if attempts.Load() != 1 {
+					t.Fatalf("send attempts = %d, want 1", attempts.Load())
+				}
+
+				r.minutes(180)
+				if ids, _ := r.answerUnreadableIDs(); len(ids) != 1 {
+					t.Fatalf("after three hours notices = %v, want the same one", ids)
+				}
+
+				// The told mark is saved with the queue, so a restart does not repeat it.
+				r.p.kill()
+				r.start().run()
+				r.minutes(30)
+				if ids, _ := r.answerUnreadableIDs(); len(ids) != 1 {
+					t.Fatalf("after restart notices = %v, want the same one", ids)
+				}
+
+				r.node.set(func() {
+					r.node.unread = false
+					r.node.onSend = nil
+					r.node.onTaken = nil
+				})
+				r.node.status("side", "idle")
+				r.recover("side", 10*time.Minute)
+				if arrived := r.node.arrived("side", mark); arrived != 1 {
+					t.Fatalf("arrived %d time(s), want 1", arrived)
+				}
+				if left := len(r.queued("side")); left != 0 {
+					t.Fatalf("queue = %d after recovery, want 0", left)
+				}
+				if ids, _ := r.answerUnreadableIDs(); len(ids) != 1 {
+					t.Fatalf("recovery added notices %v", ids)
+				}
 			})
 		})
 	}

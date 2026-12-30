@@ -1455,7 +1455,7 @@ func TestUnattendedPermissionReviewerTurnError(t *testing.T) {
 	check := func(held bool, items ...proto.Item) {
 		t.Helper()
 		ownerDeliveryHistory(e.f, "bg1", items...)
-		e.s.recoverCardWakes(t.Context(), "server", reviewer)
+		e.s.recoverCardWakes(t.Context(), "server", reviewer, false)
 		e.s.askTick(time.Now())
 		shown := e.lastShown(ix.ID)
 		failIf(t, shown.Delegating != held || !shown.ExpiresAt.Equal(ix.ExpiresAt) || e.pushesOf(ix.ID) != 0, "want held=%v without a push, got %+v", held, shown)

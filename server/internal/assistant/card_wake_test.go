@@ -48,7 +48,7 @@ func TestCardWakeOwnerAnswerRetriesThenNeedsYou(t *testing.T) {
 
 	e.f.setItems(cardWakeInput(first), placeholder, cardWakeInput(retry), placeholder)
 	e.s.assistantTurnSettled(ctx, "server", "conv1")
-	e.s.recoverCardWakes(ctx, "server", sess)
+	e.s.recoverCardWakes(ctx, "server", sess, false)
 	id := "todo_ask_followup_" + ix.ID
 	if _, ok := e.s.todoAsks(ctx)[id]; !ok {
 		t.Fatalf("review of the unhandled answer is missing from Needs you: %s", id)
@@ -184,14 +184,14 @@ func TestCardWakeOwnerAnswerNoOutputRetriesAndEscalatesWithContext(t *testing.T)
 		TurnErrorKind: proto.TurnErrorNoOutput,
 	}
 	e.f.setItems(cardWakeInput(first))
-	e.s.recoverCardWakes(ctx, "server", silentSess)
+	e.s.recoverCardWakes(ctx, "server", silentSess, false)
 	retry := e.noticeIn("lead1", "previous turn left this card unhandled")
 	if !strings.Contains(retry, "Add it") || prompts.RelayMessageID(retry) != firstID+"-retry" {
 		t.Fatalf("retry lost the answer or its distinct delivery ID: %s", retry)
 	}
 
 	e.f.setItems(cardWakeInput(first), cardWakeInput(retry))
-	e.s.recoverCardWakes(ctx, "server", silentSess)
+	e.s.recoverCardWakes(ctx, "server", silentSess, false)
 	if got := len(e.f.noticesTo("lead1")); got != 2 {
 		t.Fatalf("got %d wakeups, want original plus one retry", got)
 	}

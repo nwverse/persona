@@ -223,6 +223,21 @@ type process struct {
 	dead                   atomic.Bool
 	calls                  atomic.Int64
 	save                   atomic.Pointer[func(key string, value any) string]
+	readFault              atomic.Bool // the next relay read fails, simulating a lost read after an uncertain write
+}
+
+func (p *process) SettingsPrefix(ctx context.Context, prefix string) (map[string]json.RawMessage, error) {
+	if p.readFault.Load() && strings.HasPrefix(prefix, relayKey+".conv:") {
+		return nil, errSave
+	}
+	return p.Store.SettingsPrefix(ctx, prefix)
+}
+
+func (p *process) Setting(ctx context.Context, key string, out any) (bool, error) {
+	if p.readFault.Load() && isRelay(key) {
+		return false, errSave
+	}
+	return p.Store.Setting(ctx, key, out)
 }
 
 // kill is the process gone at this instant: no more calls out, no more writes, nothing flushed.

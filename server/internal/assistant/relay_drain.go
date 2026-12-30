@@ -580,23 +580,34 @@ type relaySend struct {
 	compactDeferred    bool
 	compactTracked     bool
 
-	failure   relayFailure
-	refused   bool // for good
-	stays     bool // though it was refused
-	ended     bool // it waited as long as it may
-	deferGone bool
-	leaves    bool
-	backoff   time.Duration
-	on        string // the computer it was for
-	then      func(context.Context)
-	log       string // the line that says that the computer is away, when that is due
-	away      bool   // that is said, or need not be
-	sent      *sentRelay
+	failure          relayFailure
+	refused          bool // for good
+	stays            bool // though it was refused
+	ended            bool // it waited as long as it may
+	deferGone        bool
+	leaves           bool
+	backoff          time.Duration
+	on               string // the computer it was for
+	then             func(context.Context)
+	unreadableAnswer bool   // this try's owner answer was noted as unreadable; the notice is sent after the note is adopted
+	log              string // the line that says that the computer is away, when that is due
+	away             bool   // that is said, or need not be
+	sent             *sentRelay
 }
 
 // sendPicked sends the message that is marked as being sent and settles it.
 func (s *Service) sendPicked(d *relaySend) {
 	defer s.relays.endInflight()
+	var settled relay.Settled
+	var settledOK bool
+	// After the head really left the queue and nothing waits behind it, recheck the owner answer whose turn ended
+	// while it was blocked. Registered before the routing lock so the deferred order releases that lock (and the
+	// settlement's relay lock) before the outside-lock recheck, and endInflight runs last.
+	defer func() {
+		if settledOK && settled.Left() && !settled.More() {
+			s.recoverCardWakes(s.runCtx(), d.machine, d.c, true)
+		}
+	}()
 	// A transfer must finish before a supervision drain selects its routing state.
 	s.supervise.routingMu.RLock()
 	defer s.supervise.routingMu.RUnlock()
@@ -629,7 +640,8 @@ func (s *Service) sendPicked(d *relaySend) {
 	}
 	line := d.relayLine
 	line.closed = false // the look after a send only sets a timer: the round it leads to asks whether the gate is closed
-	if settled, ok := s.delivery().Settle(d.outcome(), line, d.sent, d.sent, d); ok {
+	settled, settledOK = s.delivery().Settle(d.outcome(), line, d.sent, d.sent, d)
+	if settledOK {
 		if settled.Left() && d.sent.stopAction != "" {
 			s.reconcileStops(fenced)
 		}
@@ -788,8 +800,12 @@ func (s *Service) deliverPicked(fenced context.Context, d *relaySend) (lost bool
 			d.confirmExhausted, d.stale = true, true
 		} else if d.msg.DeliveryQueued || d.msg.Looks < relayLookLimit || scanning {
 			d.keep, d.retry = true, lookWait
-			if !d.placeholder && !d.parkedQueue && supervisequeue.NoteUnreadable((*relayMessage)(&d.msg), approvalResultFrom, d.c, relayLookLimit, now, relayDeliveryQueuedMaxWait) {
-				d.then = func(ctx context.Context) { s.approvalUnconfirmed(ctx, machine, id, d.msg, true) }
+			if !d.placeholder && !d.parkedQueue && supervisequeue.NoteUnreadable((*relayMessage)(&d.msg), approvalResultFrom, askAnswerTool, d.c, relayLookLimit, now, relayDeliveryQueuedMaxWait) {
+				if strings.HasPrefix(d.msg.From, approvalResultFrom) {
+					d.then = func(ctx context.Context) { s.approvalUnconfirmed(ctx, machine, id, d.msg, true) }
+				} else {
+					d.unreadableAnswer = true
+				}
 			}
 		}
 	}
@@ -1015,6 +1031,11 @@ func (s *Service) tellPicked(d *relaySend, settled relay.Settled) {
 		if line := supervisequeue.RelayFailureLog(short(id), d.err, d.away, d.log, d.backoff, relayRetryGap); line != "" {
 			s.logf("%s", line)
 		}
+	}
+	if d.unreadableAnswer && d.keep && !settled.Absent() && settled.Noted() {
+		// The owner's answer is still queued and the read-failure note was adopted: tell once, using this adopted
+		// message's identity. A replaced head or a removed one yields no notice.
+		s.answerUnreadable(context.Background(), machine, id, msg)
 	}
 }
 

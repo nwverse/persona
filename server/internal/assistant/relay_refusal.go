@@ -3,6 +3,8 @@ package assistant
 import (
 	"cmp"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"github.com/nwverse/persona/server/internal/assistant/fleetstate"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/safetyrefusal"
@@ -63,6 +65,28 @@ func refusedForGood(err error) bool {
 
 // approvalResultFrom starts the From of an approval result's relay message (approval_journal.go), which is otherwise a
 const approvalResultFrom = "approval-result-"
+
+// answerUnreadable tells the owner once that their card answer's delivery could not be confirmed because the target
+// conversation history cannot be read, and that Persona keeps checking. The id and related key derive only from the
+// target and the answer's sender, never from the answer text or the delivery id.
+func (s *Service) answerUnreadable(ctx context.Context, machine, to string, msg relayMsg) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	lang := s.lang(ctx)
+	c, listed := s.session(ctx, machine, to)
+	name := supervisequeue.OwnerConversationName(lang, to, s.settings(ctx).Main, short(to), c, listed)
+	sum := sha256.Sum256([]byte(to + "\x00" + msg.From))
+	digest := hex.EncodeToString(sum[:8])
+	s.push(withCard(ctx, cardRelayRefusal), assistantwire.Notification{
+		ID:         "answer_unreadable_" + digest,
+		DeviceID:   machine,
+		SessionID:  to,
+		RelatedKey: "answer.unreadable." + digest,
+		Level:      assistantwire.LevelP1,
+		Title:      i18n.T(lang, "assistant-conversations.answer_unreadable_title"),
+		Body:       i18n.T(lang, "assistant-conversations.answer_unreadable", i18n.Args{"conversation": name}),
+	})
+}
 
 // relayRefused retains a review receipt with the message until the task ledger can store it.
 func (s *Service) relayRefused(machine, to string, head *relayMsg, err error) (stays bool, then func(context.Context)) {

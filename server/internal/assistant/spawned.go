@@ -107,7 +107,7 @@ func (s *Service) assistantTurnSettled(ctx context.Context, machine, sid string)
 	s.turnResumeComponent().SettleLedger(s.runCtx(), machine, sess)
 	s.readiness().RememberMainSuccess(ctx, machine, sess)
 	s.spawnedTurnSettled(ctx, sess, failed)
-	s.recoverCardWakes(ctx, machine, sess)
+	s.recoverCardWakes(ctx, machine, sess, false)
 	reply.RecoverSettled(ctx, machine, sess) // queued relay input takes precedence
 	s.drainIfIdle(ctx, machine, sess.SessionID)
 	if !failed {
