@@ -5,6 +5,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -197,4 +198,89 @@ func CardSessionGone(id, why string, now time.Time, goneAfter time.Duration, gon
 func HTTPSLink(u string) bool {
 	p, err := url.Parse(strings.TrimSpace(u))
 	return err == nil && (p.Scheme == "https" || p.Scheme == "http") && p.Host != ""
+}
+
+// MayBeRuleUserWorkCard is a lock-free superset check for AdvanceOverdue: it reports whether ix may be a
+// manager-raised rule work card that only the user can resolve, to be verified off-lock against the session's
+// work state.
+func MayBeRuleUserWorkCard(ix proto.Interaction) bool {
+	return !ix.Private && ix.Kind == proto.IxQuestion && ix.ToolName == assistantwire.WorkCardTool && len(ix.Questions) > 0
+}
+
+var ruleUserWorkHeaders = []string{
+	"assistant-agents_work.header_wakes",
+	"assistant-agents_work.header_limit",
+	"assistant-agents_work.header_model",
+}
+
+// RuleUserWorkCard reports whether ix is a manager-raised rule work card that only the user can unblock
+// (wake cap reached, usage limit after automatic continues, or an unrecoverable model stop). When hasWork is
+// true, work is the card's matching SessionWork entry and decides authoritatively (excluding closeout statement
+// cards). Without a matching work entry, localized rule headers identify the card.
+func RuleUserWorkCard(ix proto.Interaction, hasWork bool, work proto.WorkState) bool {
+	if !MayBeRuleUserWorkCard(ix) {
+		return false
+	}
+	if hasWork {
+		return work.By == "rule" && work.On == proto.WaitUser && work.Closeout == nil
+	}
+	header := strings.TrimSpace(ix.Questions[0].Header)
+	if header == "" {
+		return false
+	}
+	for _, key := range ruleUserWorkHeaders {
+		for _, l := range i18n.Langs {
+			if i18n.T(l, key) == header {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// RuleUserWorkCardFor checks RuleUserWorkCard using lookup for ix's machine and canonical machine fallback.
+func RuleUserWorkCardFor(ix proto.Interaction, canonicalMachine string, lookup func(machine, session string) (interactionID string, work proto.WorkState, ok bool)) bool {
+	if !MayBeRuleUserWorkCard(ix) {
+		return false
+	}
+	if id, work, ok := lookup(ix.MachineID, ix.SessionID); ok && id == ix.ID {
+		return RuleUserWorkCard(ix, true, work)
+	}
+	if canonicalMachine != "" && canonicalMachine != ix.MachineID {
+		if id, work, ok := lookup(canonicalMachine, ix.SessionID); ok && id == ix.ID {
+			return RuleUserWorkCard(ix, true, work)
+		}
+	}
+	return RuleUserWorkCard(ix, false, proto.WorkState{})
+}
+
+// LadderRoutable is Routable for a supervised task's ladder (routeAsk, restoreRoute, waitingCards). A work card
+// that only states what its agent waits for goes up too: its supervisor can act on it, and the ladder holds and
+// reminds, where handNonOwnerCard would hold it until it expires. A custody chain keeps Routable.
+func LadderRoutable(ix proto.Interaction, asksForInput bool) bool {
+	return Routable(ix, asksForInput) || ix.Kind == proto.IxQuestion && ix.ToolName == assistantwire.WorkCardTool && len(ix.Questions) > 0
+}
+
+// AsksForInput reports whether ix actually asks something. An agent's own question (AskUserQuestion, a Codex
+// request) waits for input by itself. A card the manager made from a stopped turn's text (WorkCardTool) asks only
+// when one of its questions has a question mark or at least two non-canned options.
+func AsksForInput(ix proto.Interaction, isCanned func(string) bool) bool {
+	if ix.ToolName != assistantwire.WorkCardTool {
+		return true
+	}
+	for _, q := range ix.Questions {
+		if strings.ContainsAny(q.Question, "?？") {
+			return true
+		}
+		own := 0
+		for _, o := range q.Options {
+			if !isCanned(o.Label) {
+				own++
+			}
+		}
+		if own >= 2 {
+			return true
+		}
+	}
+	return false
 }

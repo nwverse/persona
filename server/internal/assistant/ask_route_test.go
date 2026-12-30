@@ -13,8 +13,10 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/conversation/archive"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
+	"github.com/nwverse/persona/server/internal/assistant/limitwait"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
+	"github.com/nwverse/persona/server/internal/assistant/turnrecovery"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -913,85 +915,21 @@ func TestAskWithoutLeadersRoutesSupervisedAsksToMain(t *testing.T) {
 				ix   proto.Interaction
 				res  proto.Resolution
 			}{
-				{
-					name: "secret_permission",
-					ix: proto.Interaction{
-						ID: "ix_owner_secret", MachineID: "mac", SessionID: "worker-1", Kind: proto.IxPermission,
-						ToolName: "Bash", Summary: "enter password", Secret: true, CreatedAt: now, ExpiresAt: now.Add(time.Hour),
-					},
-					res: proto.Resolution{Allow: &allow},
-				},
-				{
-					name: "form_permission",
-					ix: proto.Interaction{
-						ID: "ix_owner_form", MachineID: "mac", SessionID: "worker-1", Kind: proto.IxPermission,
-						ToolName: "Bash", Fields: []proto.Field{{Key: "otp", Label: "OTP"}},
-						CreatedAt: now, ExpiresAt: now.Add(time.Hour),
-					},
-					res: proto.Resolution{Allow: &allow, Values: map[string]string{"otp": "123456"}},
-				},
-				{
-					name: "user_approval_delete",
-					ix: proto.Interaction{
-						ID: "ix_owner_delete", MachineID: "mac", SessionID: "worker-1", Kind: proto.IxPermission,
-						ToolName: "Bash", Summary: "delete user records permanently",
-						CreatedAt: now, ExpiresAt: now.Add(time.Hour),
-					},
-					res: proto.Resolution{Allow: &allow},
-				},
-				{
-					name: "outward_write_gate",
-					ix: proto.Interaction{
-						ID: "ix_owner_outward", MachineID: "mac", SessionID: "worker-1", Kind: proto.IxPermission,
-						ToolName: "Feishu", Summary: "Send external message", OutwardWrite: true,
-						CreatedAt: now, ExpiresAt: now.Add(time.Hour),
-					},
-					res: proto.Resolution{Allow: &allow},
-				},
-				{
-					name: "confirm_outbound",
-					ix:   confirmOut,
-					res:  proto.Resolution{Allow: &allow},
-				},
-				{
-					name: "secret_question",
-					ix: proto.Interaction{
-						ID: "ix_owner_secret_q", MachineID: "mac", SessionID: "worker-1", Kind: proto.IxQuestion,
-						Secret: true, Questions: []proto.Question{{Question: "API token?"}},
-						CreatedAt: now, ExpiresAt: now.Add(time.Hour),
-					},
-					res: proto.Resolution{Answers: map[string]string{"API token?": "ok"}},
-				},
-				{
-					name: "elicitation",
-					ix: proto.Interaction{
-						ID: "ix_owner_elicit", MachineID: "mac", SessionID: "worker-1", Kind: proto.IxElicitation,
-						Summary: "Sign in form", CreatedAt: now, ExpiresAt: now.Add(time.Hour),
-					},
-					res: proto.Resolution{Action: "decline"},
-				},
-				{
-					name: "main_owner_only_permission",
-					ix: proto.Interaction{
-						ID: "ix_main_own", MachineID: "server", SessionID: "conv1", Kind: proto.IxPermission, OwnerProposal: true,
-						ToolName: "Bash", Summary: "go test ./...", CreatedAt: now, ExpiresAt: now.Add(time.Hour),
-					},
-					res: proto.Resolution{Allow: &allow},
-				},
+				{"secret_permission", proto.Interaction{ID: "ix_owner_secret", MachineID: "mac", SessionID: "worker-1", Kind: proto.IxPermission, ToolName: "Bash", Summary: "enter password", Secret: true, CreatedAt: now, ExpiresAt: now.Add(time.Hour)}, proto.Resolution{Allow: &allow}},
+				{"form_permission", proto.Interaction{ID: "ix_owner_form", MachineID: "mac", SessionID: "worker-1", Kind: proto.IxPermission, ToolName: "Bash", Fields: []proto.Field{{Key: "otp", Label: "OTP"}}, CreatedAt: now, ExpiresAt: now.Add(time.Hour)}, proto.Resolution{Allow: &allow, Values: map[string]string{"otp": "123456"}}},
+				{"user_approval_delete", proto.Interaction{ID: "ix_owner_delete", MachineID: "mac", SessionID: "worker-1", Kind: proto.IxPermission, ToolName: "Bash", Summary: "delete user records permanently", CreatedAt: now, ExpiresAt: now.Add(time.Hour)}, proto.Resolution{Allow: &allow}},
+				{"outward_write_gate", proto.Interaction{ID: "ix_owner_outward", MachineID: "mac", SessionID: "worker-1", Kind: proto.IxPermission, ToolName: "Feishu", Summary: "Send external message", OutwardWrite: true, CreatedAt: now, ExpiresAt: now.Add(time.Hour)}, proto.Resolution{Allow: &allow}},
+				{"confirm_outbound", confirmOut, proto.Resolution{Allow: &allow}},
+				{"secret_question", proto.Interaction{ID: "ix_owner_secret_q", MachineID: "mac", SessionID: "worker-1", Kind: proto.IxQuestion, Secret: true, Questions: []proto.Question{{Question: "API token?"}}, CreatedAt: now, ExpiresAt: now.Add(time.Hour)}, proto.Resolution{Answers: map[string]string{"API token?": "ok"}}},
+				{"elicitation", proto.Interaction{ID: "ix_owner_elicit", MachineID: "mac", SessionID: "worker-1", Kind: proto.IxElicitation, Summary: "Sign in form", CreatedAt: now, ExpiresAt: now.Add(time.Hour)}, proto.Resolution{Action: "decline"}},
+				{"main_owner_only_permission", proto.Interaction{ID: "ix_main_own", MachineID: "server", SessionID: "conv1", Kind: proto.IxPermission, OwnerProposal: true, ToolName: "Bash", Summary: "go test ./...", CreatedAt: now, ExpiresAt: now.Add(time.Hour)}, proto.Resolution{Allow: &allow}},
 			}
 			if withBackground {
 				ownerCards = append(ownerCards, struct {
 					name string
 					ix   proto.Interaction
 					res  proto.Resolution
-				}{
-					name: "background_owner_only_permission",
-					ix: proto.Interaction{
-						ID: "ix_bg_own", MachineID: "server", SessionID: "bg1", Kind: proto.IxPermission, OwnerProposal: true,
-						ToolName: "Bash", Summary: "go test ./...", CreatedAt: now, ExpiresAt: now.Add(time.Hour),
-					},
-					res: proto.Resolution{Allow: &allow},
-				})
+				}{"background_owner_only_permission", proto.Interaction{ID: "ix_bg_own", MachineID: "server", SessionID: "bg1", Kind: proto.IxPermission, OwnerProposal: true, ToolName: "Bash", Summary: "go test ./...", CreatedAt: now, ExpiresAt: now.Add(time.Hour)}, proto.Resolution{Allow: &allow}})
 			}
 			for _, tc := range ownerCards {
 				done := e.raise(tc.ix)
@@ -1455,64 +1393,18 @@ func TestAskSideConversationFallbacksAndEdgeCases(t *testing.T) {
 		setup   func(t *testing.T, e *routeEnv)
 		want    []string
 	}{
-		{
-			name:    "archived_in_store",
-			session: &proto.Session{SessionID: "side1", MachineID: "server", Cwd: assistantHome, Assistant: true, Status: proto.StatusIdle},
-			setup:   func(_ *testing.T, e *routeEnv) { markArchived(e, "side1") },
-			want:    []string{"conv1"},
-		},
-		{
-			name:    "archived_on_node",
-			session: &proto.Session{SessionID: "side1", MachineID: "server", Cwd: assistantHome, Assistant: true, Archived: true, Status: proto.StatusIdle},
-			want:    []string{"conv1"},
-		},
-		{
-			name:    "deleted_on_node",
-			session: &deletedSide,
-			want:    []string{"conv1"},
-		},
-		{
-			name:    "non_assistant_session",
-			session: &proto.Session{SessionID: "side1", MachineID: "server", Cwd: "/code/app", Assistant: false, Status: proto.StatusIdle},
-			want:    []string{"conv1"},
-		},
-		{
-			name:    "missing_from_complete_inventory",
-			session: nil,
-			want:    []string{"conv1"},
-		},
-		{
-			// Custody: a conversation in a space supervises the tasks it dispatched.
-			name:    "space_conversation_supervises",
-			session: &proto.Session{SessionID: "side1", MachineID: "server", Cwd: assistantHome, Assistant: true, Space: "health", Status: proto.StatusIdle},
-			want:    []string{"side1", "conv1"},
-		},
-		{
-			name: "runtime_without_supervision_policy",
-			session: &proto.Session{
-				SessionID: "side1", MachineID: "server", Cwd: assistantHome, Assistant: true,
-				SourceKind: proto.SourceRuntime, Status: proto.StatusIdle,
-			},
-			want: []string{"conv1"},
-		},
-		{
-			name: "runtime_with_supervision_policy",
-			session: &proto.Session{
-				SessionID: "side1", MachineID: "server", Cwd: assistantHome, Assistant: true,
-				SourceKind: proto.SourceRuntime, Capabilities: &proto.SessionCapabilities{SupervisionPolicy: true}, Status: proto.StatusIdle,
-			},
-			want: []string{"side1"},
-		},
-		{
-			name:    "former_main_conversation",
-			session: &proto.Session{SessionID: "side1", MachineID: "server", Cwd: assistantHome, Assistant: true, Status: proto.StatusIdle},
-			setup: func(t *testing.T, e *routeEnv) {
-				setSettings(t, e.s, func(v *Settings) {
-					v.Former = []FormerMain{{MachineID: "server", SessionID: "side1", Until: now}}
-				})
-			},
-			want: []string{"conv1"},
-		},
+		{"archived_in_store", &proto.Session{SessionID: "side1", MachineID: "server", Cwd: assistantHome, Assistant: true, Status: proto.StatusIdle}, func(_ *testing.T, e *routeEnv) { markArchived(e, "side1") }, []string{"conv1"}},
+		{"archived_on_node", &proto.Session{SessionID: "side1", MachineID: "server", Cwd: assistantHome, Assistant: true, Archived: true, Status: proto.StatusIdle}, nil, []string{"conv1"}},
+		{"deleted_on_node", &deletedSide, nil, []string{"conv1"}},
+		{"non_assistant_session", &proto.Session{SessionID: "side1", MachineID: "server", Cwd: "/code/app", Assistant: false, Status: proto.StatusIdle}, nil, []string{"conv1"}},
+		{"missing_from_complete_inventory", nil, nil, []string{"conv1"}},
+		// Custody: a conversation in a space supervises the tasks it dispatched.
+		{"space_conversation_supervises", &proto.Session{SessionID: "side1", MachineID: "server", Cwd: assistantHome, Assistant: true, Space: "health", Status: proto.StatusIdle}, nil, []string{"side1", "conv1"}},
+		{"runtime_without_supervision_policy", &proto.Session{SessionID: "side1", MachineID: "server", Cwd: assistantHome, Assistant: true, SourceKind: proto.SourceRuntime, Status: proto.StatusIdle}, nil, []string{"conv1"}},
+		{"runtime_with_supervision_policy", &proto.Session{SessionID: "side1", MachineID: "server", Cwd: assistantHome, Assistant: true, SourceKind: proto.SourceRuntime, Capabilities: &proto.SessionCapabilities{SupervisionPolicy: true}, Status: proto.StatusIdle}, nil, []string{"side1"}},
+		{"former_main_conversation", &proto.Session{SessionID: "side1", MachineID: "server", Cwd: assistantHome, Assistant: true, Status: proto.StatusIdle}, func(t *testing.T, e *routeEnv) {
+			setSettings(t, e.s, func(v *Settings) { v.Former = []FormerMain{{MachineID: "server", SessionID: "side1", Until: now}} })
+		}, []string{"conv1"}},
 	}
 
 	for _, tc := range fallbackCases {
@@ -1718,5 +1610,100 @@ func TestPermissionApprovalDoesNotPolluteTodoDecisionsWhileAskUserQuestionDoes(t
 	}
 	if list[0].SourceMessage != "ix-askuser-1" && list[1].SourceMessage != "ix-askuser-1" {
 		t.Fatalf("missing AskUserQuestion decision in %+v", list)
+	}
+}
+
+// Rule work cards only the user can unblock escalate through ask_escalate's push grading once supervisor reminders
+// run out; ordinary parked cards keep staying with their supervisor (#35336).
+func TestRuleWorkCardsEscalateAfterSupervisorRemindersRunOut(t *testing.T) {
+	now := time.Now().UTC()
+	wakeWork := func() proto.WorkState {
+		w := proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal, Wait: "CI checks", TurnAt: now, At: now}
+		if _, ok := turnrecovery.ActOnWakeLimit(&w, 6, 6, now, "zh-Hans", answerLabel("zh-Hans", answerWait), answerLabel("zh-Hans", answerStop)); !ok {
+			t.Fatal("ActOnWakeLimit did not produce a rule card")
+		}
+		return w
+	}
+	limitWork := func() proto.WorkState {
+		e := db.SessionWork{MachineID: "mac", SessionID: "worker-1", TurnAt: now, Retries: limitwait.MaxLimitContinues, Work: proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal, ResetsAt: now.Add(time.Hour), TurnAt: now, At: now}}
+		if !actOnLimit(proto.Session{SessionID: "worker-1", TurnError: "usage limit reached"}, &e, true, "zh-Hans", now) {
+			t.Fatal("actOnLimit did not produce a rule card")
+		}
+		return e.Work
+	}
+	invalidArgWork := func() proto.WorkState {
+		return turnrecovery.InvalidArgumentStoppedWork("zh-Hans", "HTTP 400 invalid argument", answerLabel("zh-Hans", answerHandled), answerLabel("zh-Hans", answerSkip), now, now)
+	}
+	tickPastReminders := func(e *routeEnv, start time.Time, id string) {
+		e.noticeWith("lead1", "interaction_id="+id)
+		for step := 1; step <= 1+askRemindMax; step++ {
+			e.s.askTick(start.Add(time.Duration(2*step) * askHoldFor))
+			e.settle()
+		}
+		if len(workEventsOf(e.s, "ask_quiet_reminded")) != askRemindMax || e.pushesOf(id) != 0 || !e.lastShown(id).Delegating {
+			t.Fatalf("before exhaustion: reminded=%d pushes=%d delegating=%v", len(workEventsOf(e.s, "ask_quiet_reminded")), e.pushesOf(id), e.lastShown(id).Delegating)
+		}
+		e.s.askTick(start.Add(time.Duration(2*(2+askRemindMax)) * askHoldFor))
+		e.settle()
+	}
+	for _, tc := range []struct {
+		name  string
+		work  func() proto.WorkState
+		quiet bool
+	}{
+		{"wake_cap", wakeWork, false}, {"usage_limit", limitWork, false}, {"invalid_argument", invalidArgWork, false}, {"quiet_mode_grading", wakeWork, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e, w, id, start := newRouteEnv(t, nil, true), tc.work(), "work_"+tc.name, time.Now()
+			if tc.quiet {
+				pushQuietFor(t, e.s, true)
+			}
+			ix := managerWorkCard(&w, id, "worker-1")
+			e.s.putWork(t.Context(), db.SessionWork{MachineID: "mac", SessionID: "worker-1", TurnAt: w.TurnAt, Work: w, InteractionID: id})
+			e.raise(ix)
+			tickPastReminders(e, start, id)
+			waitFor(t, "rule work card escalated to user", func() bool { s, ok := e.shown(id); return ok && !s.Delegating && e.pushesOf(id) == 1 })
+			shown := e.lastShown(id)
+			_, held := e.s.fleet.cards.AnswersFrom(id, "lead1", false)
+			var levels []string
+			for _, p := range e.f.pushed() {
+				if p.Interaction != nil && p.Interaction.ID == id {
+					levels = append(levels, p.Level)
+				}
+			}
+			if shown.PushLevel != assistantwire.LevelP1 || held || !e.s.escalatedUserSessions()[[2]string{"mac", "worker-1"}] || len(levels) != 1 || levels[0] != assistantwire.LevelP1 || tc.quiet && announcedSince(e.s, shown) {
+				t.Fatalf("escalated=%+v held=%v levels=%v quiet=%v announced=%v", shown, held, levels, tc.quiet, announcedSince(e.s, shown))
+			}
+			e.s.askTick(start.Add(time.Duration(2*(4+askRemindMax)) * askHoldFor))
+			e.settle()
+			if e.pushesOf(id) != 1 || len(workEventsOf(e.s, "ask_quiet_reminded")) != askRemindMax {
+				t.Fatalf("after extra tick: pushes=%d reminded=%d", e.pushesOf(id), len(workEventsOf(e.s, "ask_quiet_reminded")))
+			}
+		})
+	}
+	for _, tc := range []struct {
+		name string
+		make func(*routeEnv) proto.Interaction
+	}{
+		{"ordinary_question", func(*routeEnv) proto.Interaction { return askQuestion("ix_ord_q", "worker-1") }},
+		{"ordinary_permission", func(*routeEnv) proto.Interaction { return askPermission("ix_ord_p", "worker-1") }},
+		{"closeout_statement", func(e *routeEnv) proto.Interaction {
+			w := statementWork()
+			ix := managerWorkCard(w, "work_stmt", "worker-1")
+			e.s.putWork(t.Context(), db.SessionWork{MachineID: "mac", SessionID: "worker-1", TurnAt: w.TurnAt, Work: *w, InteractionID: ix.ID})
+			return ix
+		}},
+	} {
+		t.Run("parked_"+tc.name, func(t *testing.T) {
+			e, start := newRouteEnv(t, nil, true), time.Now()
+			ix := tc.make(e)
+			e.raise(ix)
+			tickPastReminders(e, start, ix.ID)
+			e.s.askTick(start.Add(time.Duration(2*(4+askRemindMax)) * askHoldFor))
+			e.settle()
+			if todo, ok := e.s.fleet.cards.AnswersFrom(ix.ID, "lead1", false); !ok || todo != e.todo.ID || !e.lastShown(ix.ID).Delegating || e.pushesOf(ix.ID) != 0 {
+				t.Fatalf("ordinary parked card %s left supervisor: ok=%v todo=%q delegating=%v pushes=%d", ix.ID, ok, todo, e.lastShown(ix.ID).Delegating, e.pushesOf(ix.ID))
+			}
+		})
 	}
 }

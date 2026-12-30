@@ -10,6 +10,7 @@ import (
 	approvalops "github.com/nwverse/persona/server/internal/approval"
 	"github.com/nwverse/persona/server/internal/assistant/fleetinventory"
 	"github.com/nwverse/persona/server/internal/assistant/ownercard"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -219,5 +220,38 @@ func TestAHandoffIsSavedBeforeTheCardIsLetGo(t *testing.T) {
 		if refused != (fail == nil) {
 			t.Fatalf("save failed %v: an assistant's answer refused %v", fail != nil, refused)
 		}
+	}
+}
+
+func TestAdvanceOverdueReportsExhaustedWorkCardsOnly(t *testing.T) {
+	var b Book
+	workIx := proto.Interaction{
+		ID: "work_1", MachineID: "mac", SessionID: "run", Kind: proto.IxQuestion, ToolName: assistantwire.WorkCardTool,
+		Questions: []proto.Question{{Question: "wait cap reached"}}, CreatedAt: start, ExpiresAt: start.Add(24 * time.Hour),
+	}
+	privateWorkIx := workIx
+	privateWorkIx.ID, privateWorkIx.Private = "work_priv", true
+	ordQ := question("ix_q")
+	ordPerm := permission("ix_p")
+	for _, ix := range []proto.Interaction{workIx, privateWorkIx, ordQ, ordPerm} {
+		put(&b, ix)
+		b.RouteAsk(ix, "todo_1", NewLadder("mac", []string{"mac"}, []string{"lead"}), start)
+	}
+	holds := NewHolds(time.Minute, time.Hour, 2)
+	neverDead := func(string) bool { return false }
+	notInternal := func(proto.Interaction) bool { return false }
+	list := &sessionList{state: map[string]string{}}
+
+	// Tick 1: park + reminder 1/2; Tick 2: reminder 2/2. Neither exhausts reminders yet.
+	for step := 1; step <= 2; step++ {
+		due := b.AdvanceOverdue(start.Add(time.Duration(2*step)*time.Minute), holds, list, neverDead, "", notInternal)
+		if len(due.Remind) != 4 || len(due.Exhausted) != 0 {
+			t.Fatalf("step %d: remind=%d exhausted=%d, want 4 and 0", step, len(due.Remind), len(due.Exhausted))
+		}
+	}
+	// Tick 3: reminders ran out; only the non-private work card is reported in Exhausted.
+	due := b.AdvanceOverdue(start.Add(6*time.Minute), holds, list, neverDead, "", notInternal)
+	if len(due.Remind) != 0 || len(due.Exhausted) != 1 || due.Exhausted[0].Ix.ID != "work_1" || due.Exhausted[0].Todo != "todo_1" {
+		t.Fatalf("step 3: remind=%d exhausted=%+v, want only work_1", len(due.Remind), due.Exhausted)
 	}
 }

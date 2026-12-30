@@ -346,11 +346,8 @@ func (s *Service) askLadder(ctx context.Context, ix proto.Interaction) (ladder [
 	return []string{own}, t.ID, homeFor(own), true
 }
 
-// ladderRoutable is routable for a supervised task's ladder (routeAsk, restoreRoute, waitingCards). A work card that
-// only states what its agent waits for goes up too: its supervisor can act on it, and the ladder holds and reminds,
-// where handNonOwnerCard would hold it until it expires. A custody chain keeps routable.
 func ladderRoutable(ix proto.Interaction) bool {
-	return routable(ix) || ix.Kind == proto.IxQuestion && ix.ToolName == workCardTool && len(ix.Questions) > 0
+	return cardpolicy.LadderRoutable(ix, asksForInput(ix))
 }
 
 // sideAskSupervisor reports whether lead is a side conversation that can supervise non-screen interaction cards
@@ -571,6 +568,29 @@ func (s *Service) askTick(now time.Time) {
 	for todo, ids := range due.ToUser {
 		s.logf("asks %v of task %s: no supervisor holds them, to the user", ids, todo)
 		s.ringAsks(todo, ids, nil, escalation{})
+	}
+	if len(due.Exhausted) > 0 {
+		ruleToUser := map[string][]string{}
+		for _, c := range due.Exhausted {
+			if cardpolicy.RuleUserWorkCardFor(c.Ix, s.canonical(c.Ix.MachineID), func(m, sid string) (string, proto.WorkState, bool) {
+				e, ok := s.workEntry([2]string{m, sid})
+				return e.InteractionID, e.Work, ok
+			}) {
+				s.workEvent(c.Ix.MachineID, c.Ix.SessionID, "ask_rule_escalated", map[string]any{"id": c.Ix.ID, "todo": c.Todo, "kind": c.Ix.Kind})
+				ruleToUser[c.Todo] = append(ruleToUser[c.Todo], c.Ix.ID)
+			}
+		}
+		if len(ruleToUser) > 0 {
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			s.ensureEscalatedLoaded(ctx)
+			level := escalateLevel("", false)
+			esc := escalation{level: level, held: level != assistantwire.LevelP0 && s.quietModeOn(ctx)}
+			cancel()
+			for todo, ids := range ruleToUser {
+				s.logf("asks %v of task %s: supervisor reminders ran out on rule work card, to the user", ids, todo)
+				s.ringAsks(todo, ids, nil, esc)
+			}
+		}
 	}
 	for todo, ids := range due.Unreachable {
 		s.logf("asks %v of task %q: no conversation they could go to takes messages, to the user", ids, todo)
