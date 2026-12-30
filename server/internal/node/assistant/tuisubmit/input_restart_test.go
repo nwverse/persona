@@ -98,7 +98,7 @@ func TestHasInputsIgnoresArtifacts(t *testing.T) {
 }
 
 func TestRepairAcceptanceSteps(t *testing.T) {
-	for _, step := range []string{"backup failure", "missing source", "previous damage", "resend", "published"} {
+	for _, step := range []string{"missing slot", "missing slot with backup", "backup failure", "missing source", "previous damage", "resend", "published"} {
 		t.Run(step, func(t *testing.T) {
 			f := newInputFixture(t)
 			a := f.accept("A")
@@ -123,6 +123,11 @@ func TestRepairAcceptanceSteps(t *testing.T) {
 			}
 			writeInputFixture(t, name, []byte("{"))
 			switch step {
+			case "missing slot", "missing slot with backup":
+				ReleaseOwner(f.journal, "A")
+				if step == "missing slot with backup" {
+					writeInputFixture(t, name+".damaged", []byte("old"))
+				}
 			case "missing source":
 				if err := repairAccepted(f.journal, "A", tmp+"-missing"); !os.IsNotExist(err) {
 					t.Fatalf("expected failed replacement, got %v", err)
@@ -148,9 +153,18 @@ func TestRepairAcceptanceSteps(t *testing.T) {
 				return
 			}
 			backup := name + ".damaged"
-			if step == "previous damage" {
+			if step == "missing slot" {
+				if _, err := os.Stat(backup); !os.IsNotExist(err) {
+					t.Fatalf("unexpected backup: %v", err)
+				}
+				return
+			}
+			if step == "previous damage" || step == "missing slot with backup" {
 				if raw, err := os.ReadFile(backup); err != nil || string(raw) != "old" {
 					t.Fatalf("overwrote previous damage: %q, %v", raw, err)
+				}
+				if step == "missing slot with backup" {
+					return
 				}
 				backup += ".1"
 			}

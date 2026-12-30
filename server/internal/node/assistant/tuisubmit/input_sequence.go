@@ -133,10 +133,12 @@ func repairAccepted(path, id, tmp string) error {
 		return nil
 	}
 	name := acceptedFile(path, id)
-	if _, err := os.Lstat(name); errors.Is(err, os.ErrNotExist) {
-		return os.Link(tmp, name)
-	}
 	if err := backupDamaged(name); err != nil {
+		// ReleaseOwner can remove the slot without this lock. A concurrent
+		// reaccept may already have filled it, so never overwrite it here.
+		if errors.Is(err, os.ErrNotExist) {
+			return os.Link(tmp, name)
+		}
 		return err
 	}
 	return os.Rename(tmp, name)
