@@ -4,8 +4,8 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
-	"net"
 	"net/http"
+	"net/netip"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/db"
@@ -68,11 +68,15 @@ type Host interface {
 	PublicCertificate() *tls.Certificate
 
 	AllowPublicPlaintext() bool
-	PlainEndpoints() []string
-	PlainPeersOn() bool
-	PlainPeerRequest(r *http.Request) bool
-	PlainPeerDial(ctx context.Context, d *net.Dialer, network, addr string) (net.Conn, error)
-	PeerDialable(eps []string) []string
+	// MeshPlaintextConfig is the mesh.plaintext subset the federation link
+	// admission policy reads; the hub core owns the authoritative config.
+	MeshPlaintextConfig() MeshPlaintextConfig
+	// IsContainerGateway reports whether ip is a container gateway that must
+	// never be admitted for plaintext mesh links.
+	IsContainerGateway(ip netip.Addr) bool
+	// PeerRequestForwarded reports whether r arrived through the authenticated
+	// peer entry (a member's forwarded stream).
+	PeerRequestForwarded(r *http.Request) bool
 	EndpointList() []EndpointInfo
 	SourceIsPublic(r *http.Request) bool
 	WithPublicProxy(ctx context.Context) context.Context

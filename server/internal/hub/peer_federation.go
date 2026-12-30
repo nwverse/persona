@@ -7,6 +7,7 @@ import (
 	"maps"
 	"net"
 	"net/http"
+	"net/netip"
 	"slices"
 	"sort"
 	"strconv"
@@ -47,6 +48,20 @@ func (p federationPort) PublicCertificate() *tls.Certificate {
 }
 func (p federationPort) AllowPublicPlaintext() bool {
 	return p.Hub.cfg != nil && p.Hub.cfg.Security.AllowPublicPlaintext
+}
+func (p federationPort) MeshPlaintextConfig() federation.MeshPlaintextConfig {
+	if p.Hub.cfg == nil {
+		return federation.MeshPlaintextConfig{}
+	}
+	return federation.MeshPlaintextConfig{
+		Allow:     p.Hub.cfg.Mesh.Plaintext.Allow,
+		Advertise: p.Hub.cfg.Mesh.Plaintext.Advertise,
+	}
+}
+func (p federationPort) IsContainerGateway(ip netip.Addr) bool { return p.Hub.adminGateway(ip) }
+func (p federationPort) PeerRequestForwarded(r *http.Request) bool {
+	_, ok := forwardedOf(r)
+	return ok
 }
 func (p federationPort) EndpointList() []federation.EndpointInfo {
 	eps := p.Hub.endpointList()
@@ -182,16 +197,9 @@ func (h *Hub) peerComponent() *federation.Peer {
 var _ federation.Host = federationPort{}
 
 // Uppercase Host forwards for Hub methods that remain lowercase in root.
-func (p federationPort) MeshRebuild()                          { p.Hub.meshRebuild() }
-func (p federationPort) IsDeviceRevoked(id string) bool        { return p.Hub.devtok.devices.Revoked(id) }
-func (p federationPort) Revoked(id string)                     { p.Hub.revoked(id) }
-func (p federationPort) PlainEndpoints() []string              { return p.Hub.plainEndpoints() }
-func (p federationPort) PlainPeersOn() bool                    { return p.Hub.plainPeersOn() }
-func (p federationPort) PlainPeerRequest(r *http.Request) bool { return p.Hub.plainPeerRequest(r) }
-func (p federationPort) PlainPeerDial(ctx context.Context, d *net.Dialer, n, a string) (net.Conn, error) {
-	return p.Hub.plainPeerDial(ctx, d, n, a)
-}
-func (p federationPort) PeerDialable(eps []string) []string { return p.Hub.peerDialable(eps) }
+func (p federationPort) MeshRebuild()                   { p.Hub.meshRebuild() }
+func (p federationPort) IsDeviceRevoked(id string) bool { return p.Hub.devtok.devices.Revoked(id) }
+func (p federationPort) Revoked(id string)              { p.Hub.revoked(id) }
 func (p federationPort) SecurityError(w http.ResponseWriter, r *http.Request, st int, code string, f int) {
 	p.Hub.securityError(w, r, st, code, f)
 }
