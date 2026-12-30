@@ -160,7 +160,7 @@ nonisolated struct CompactFloatingChromeState: Equatable, Sendable {
     }
 
     /// Pure gating helper for whether the top-left compact floating capsule shows an offline connection icon button.
-    static func showsOfflineConnectionButton(connection: ConnectionStatus.Phase) -> Bool {
+    @MainActor static func showsOfflineConnectionButton(connection: ConnectionStatus.Phase) -> Bool {
         connection != .online
     }
 }

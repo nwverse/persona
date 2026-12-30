@@ -223,7 +223,7 @@ struct CompactFloatingChromeTests {
         #expect(state.isCollapsed(for: idle))
     }
 
-    @Test func offlineConnectionButtonOnlyAppearsWhenNotOnline() {
+    @MainActor @Test func offlineConnectionButtonOnlyAppearsWhenNotOnline() {
         #expect(!CompactFloatingChromeState.showsOfflineConnectionButton(connection: .online))
         for phase in [
             ConnectionStatus.Phase.waitingForNetwork,
