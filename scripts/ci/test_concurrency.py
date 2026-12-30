@@ -234,6 +234,7 @@ class ConcurrencyTests(unittest.TestCase):
                 shutil.copyfile(ROOT / 'scripts/ci' / name, root / 'scripts/ci' / name)
             log = root / 'npm-log.txt'
             fake_exe.write(root / 'bin/npm', '#!/usr/bin/env bash\nprintf \'%s\\n\' "$*" >> "$MOCK_NPM_LOG"\n')
+            fake_exe.write(root / 'bin/node', '#!/usr/bin/env bash\nprintf \'node %s\\n\' "$*" >> "$MOCK_NPM_LOG"\n')
             base_env = dict(
                 os.environ,
                 MOCK_NPM_LOG=str(log),
@@ -269,11 +270,20 @@ class ConcurrencyTests(unittest.TestCase):
                     self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
                     calls = log.read_text().splitlines()
                     self.assertEqual(calls[0], 'ci --no-audit --no-fund')
-                    self.assertIn('test', calls)
-                    self.assertIn('run test:core-only', calls)
+                    self.assertTrue(any(c == 'test' or c.startswith('test -- ') for c in calls), (shard, calls))
+                    self.assertTrue(any(c == 'run test:core-only' or c.startswith('run test:core-only -- ') for c in calls), (shard, calls))
                     self.assertEqual('run lint' in calls, expect_lint, (shard, calls))
-                    for build_cmd in ('run typecheck', 'run build'):
-                        self.assertEqual(build_cmd in calls, expect_build, (shard, build_cmd, calls))
+                    self.assertEqual('run typecheck' in calls, expect_build, (shard, 'run typecheck', calls))
+                    if expect_build:
+                        if shard in (None, '1/1'):
+                            self.assertIn('run build', calls, (shard, calls))
+                        else:
+                            self.assertIn('run prebuild', calls, (shard, calls))
+                            self.assertIn('node scripts/heap.mjs vite build', calls, (shard, calls))
+                            self.assertIn('node scripts/build-subapps.mjs', calls, (shard, calls))
+                    else:
+                        self.assertNotIn('run build', calls, (shard, calls))
+                        self.assertNotIn('run prebuild', calls, (shard, calls))
                     self.assertEqual('run build:core-only' in calls, expect_core_build, (shard, calls))
 
 

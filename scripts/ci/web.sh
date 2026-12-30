@@ -63,26 +63,39 @@ if [ "$RUN_LINT" -eq 1 ] && [ "$RUN_BUILD" -eq 1 ]; then
   ci_run 'Web lint' 300 bash -c 'cd web && npm run lint'
 fi
 if [ "$RUN_BUILD" -eq 1 ]; then
-  # The typecheck and the build (whose own tsc -b then has the typecheck's build info) run beside the tests rather than
-  # after them: neither reads what the other writes (the build writes web/dist, ../dist/public-share and public/pake,
-  # which npm test does not read). Their output follows the tests'; the exit code is the first failed step's, in this order.
+  # The typecheck and the build run beside the tests rather than after them: neither reads what the other writes (the
+  # build writes web/dist, ../dist/public-share and public/pake, which npm test does not read). On shard 1/N (N >= 3),
+  # keep shard 1's Vitest load lighter by running build/typecheck with full CPU headroom alongside its Vitest slices.
+  # Their output follows the tests'; the exit code is the first failed step's, in this order.
   log="$(mktemp "${TMPDIR:-/tmp}/persona-web-build.XXXXXX")"
   trap 'rm -f "$log" "${core_log:-}" "${lint_log:-}"' EXIT
   (
     set -e
     ci_run 'Web typecheck' 300 bash -c 'cd web && PERSONA_TYPECHECK_JOBS="${PERSONA_TYPECHECK_JOBS:-2}" npm run typecheck'
-    ci_run 'Web build and privacy' 600 bash -c 'cd web && PERSONA_TYPECHECK_JOBS="${PERSONA_TYPECHECK_JOBS:-2}" npm run build'
+    # Typecheck already passed above and wrote the incremental buildinfo; run build's prebuild + Vite bundles directly
+    # on multi-shard hosted runs without re-running typecheck, while keeping unsharded local runs on plain `npm run build`.
+    if [ -n "${PERSONA_WEB_TEST_SHARD:-}" ] && [ "${PERSONA_WEB_TEST_SHARD}" != "1/1" ]; then
+      ci_run 'Web build and privacy' 600 bash -c 'cd web && npm run prebuild && node scripts/heap.mjs vite build && node scripts/build-subapps.mjs'
+    else
+      ci_run 'Web build and privacy' 600 bash -c 'cd web && PERSONA_TYPECHECK_JOBS="${PERSONA_TYPECHECK_JOBS:-2}" npm run build'
+    fi
   ) > "$log" 2>&1 &
   build_pid=$!
   tests_rc=0
+  # On multi-shard runs where shard 1 runs 4 concurrent tsc processes alongside Vitest, cap Vitest workers slightly so
+  # tsc does not stall on CPU contention while both streams still finish well under 3 minutes.
+  vitest_extra=""
+  if [ -n "${PERSONA_WEB_TEST_SHARD:-}" ] && [ "${PERSONA_WEB_TEST_SHARD}" != "1/1" ] && [ "${PERSONA_WEB_TEST_SHARD}" != "1/2" ]; then
+    vitest_extra=" -- --maxWorkers=4"
+  fi
   # The inner watchdog stops and reports its own processes first; the outer runner leaves 20 seconds for that cleanup.
-  ci_run 'Web tests' 920 bash -c 'cd web && PERSONA_WEB_TEST_TIMEOUT_MS=900000 npm test' || tests_rc=$?
+  ci_run 'Web tests' 920 bash -c "cd web && PERSONA_WEB_TEST_TIMEOUT_MS=900000 npm test${vitest_extra}" || tests_rc=$?
   # On multi-shard runs where this shard does not run core-only build, overlap core-only tests with typecheck+build too
   # so shard 1 finishes as soon as max(typecheck+build, tests+core-only-tests) completes.
   core_tests_done=0
   core_tests_rc=0
   if [ "$RUN_CORE_ONLY_BUILD" -eq 0 ] && [ "$tests_rc" -eq 0 ]; then
-    ci_run 'Web core-only tests' 920 bash -c 'cd web && PERSONA_WEB_TEST_TIMEOUT_MS=900000 npm run test:core-only' || core_tests_rc=$?
+    ci_run 'Web core-only tests' 920 bash -c "cd web && PERSONA_WEB_TEST_TIMEOUT_MS=900000 npm run test:core-only${vitest_extra}" || core_tests_rc=$?
     core_tests_done=1
   fi
   build_rc=0
