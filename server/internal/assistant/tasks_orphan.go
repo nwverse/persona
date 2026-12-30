@@ -161,6 +161,12 @@ func (w workerCompletion) key() string {
 	return fmt.Sprintf("%x", sha256.Sum256([]byte(strings.Join(w.accepted, "|"))))
 }
 
+func (b *todoBook) orphanInputs() (map[string]todobook.OrphanWorkerSet, []Todo) {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return todobook.OrphanInputs(b.todos)
+}
+
 // orphanWatch looks at the open to-dos' agents and records which to-dos nobody works on (taskOrphan). A to-do one of
 // whose computers could not be asked keeps what was found before. The apps are told to read the to-dos again when
 // what they show changed.
@@ -168,15 +174,12 @@ func (s *Service) orphanWatch(ctx context.Context, now time.Time) {
 	if !s.todosLoaded() {
 		return
 	}
-	s.todos.mu.RLock()
-	workers := completedWorkerSets(s.todos.todos)
-	var open []Todo
-	for _, t := range s.todos.todos {
-		if t.DoneAt == nil && (len(t.Agents) > 0 || t.Origin != "") {
-			open = append(open, copyTodoLocked(t))
-		}
+	workerSets, openRows := s.todos.orphanInputs()
+	workers := make(map[string]workerCompletion, len(workerSets))
+	for id, set := range workerSets {
+		workers[id] = workerCompletion{accepted: set.Accepted, incomplete: set.Incomplete}
 	}
-	s.todos.mu.RUnlock()
+	open := openRows
 
 	queued := map[string]orphans.Observation{}
 	if len(open) > 0 {
