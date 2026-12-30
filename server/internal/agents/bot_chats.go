@@ -82,9 +82,10 @@ func (s *Service) BotChats(ctx context.Context, id string, mayStart bool) (*prot
 	if err != nil {
 		return nil, err
 	}
+	shown := chats.Chats[:min(len(chats.Chats), proto.SessionBotChatsMax)]
 	out := &proto.SessionBotChats{MachineID: wireids.MachineID(bot.reg.MachineID), BotID: proto.OrcaRef(bot.reg.BotID),
-		CanCreate: chats.CanCreate && mayStart, Chats: make([]proto.SessionBotChat, 0, len(chats.Chats))}
-	for _, c := range chats.Chats {
+		CanCreate: chats.CanCreate && mayStart, Chats: make([]proto.SessionBotChat, 0, len(shown))}
+	for _, c := range shown {
 		out.Chats = append(out.Chats, proto.SessionBotChat{ChatID: c.ChatID, SessionID: c.SessionID, Title: botLine(c.Title), Home: c.Home,
 			Automatic: c.Automatic, Closed: c.Closed, CanOpen: c.CanOpen, LastActiveMs: c.LastActiveMs})
 	}

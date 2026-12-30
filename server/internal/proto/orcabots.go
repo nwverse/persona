@@ -78,16 +78,13 @@ type OrcaBotWaiting struct {
 	LastActiveMs int64             `json:"last_active_ms,omitempty"`
 }
 
-// OrcaBotChats is what agentbot.chats answers: one bot's chats, its open Home Chat first, then by their last activity,
-// at most OrcaBotChatsMax. CanCreate says that this Orca starts a new chat of a bot (agentbot.chat.start).
+// OrcaBotChats is what agentbot.chats answers: all of one bot's chats, its open Home Chat first, then by their last
+// activity. CanCreate says that this Orca starts a new chat of a bot (agentbot.chat.start).
 type OrcaBotChats struct {
 	BotID     OrcaRef       `json:"bot_id"`
 	CanCreate bool          `json:"can_create,omitempty"`
 	Chats     []OrcaBotChat `json:"chats"`
 }
-
-// OrcaBotChatsMax bounds OrcaBotChats.Chats.
-const OrcaBotChatsMax = 200
 
 // OrcaBotChat is one chat of a bot. SessionID is the Persona session the computer lists it under, empty while no list
 // has it. Home marks the bot's open Home Chat, Automatic a run the bot started by itself (Orca lists those apart, so
@@ -208,8 +205,11 @@ type SessionBotWaiting struct {
 	TerminalOnly bool              `json:"terminalOnly,omitempty"`
 }
 
-// SessionBotChats answers `GET /api/v1/agents/sessions/{id}/chats`: the chats of the bot BotID on MachineID
-// (OrcaBotChats). CanCreate: whoever asked may start a new one there.
+// SessionBotChatsMax bounds SessionBotChats.Chats.
+const SessionBotChatsMax = 200
+
+// SessionBotChats answers `GET /api/v1/agents/sessions/{id}/chats`: the first SessionBotChatsMax chats of the bot BotID on
+// MachineID (OrcaBotChats). CanCreate: whoever asked may start a new one there.
 type SessionBotChats struct {
 	MachineID wireids.MachineID `json:"machineId"`
 	BotID     OrcaRef           `json:"botId"`

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -111,6 +112,24 @@ func TestBotChatsShape(t *testing.T) {
 	computer.chats = proto.OrcaBotChats{BotID: "bot-1"}
 	if got, err := svc.BotChats(t.Context(), helper, true); err != nil || got.CanCreate || got.Chats == nil {
 		t.Errorf("on a computer that starts none: %+v %v", got, err)
+	}
+}
+
+// An app gets the newest chats of a bot that has very many. A request is stored with all of them: an old one left out
+// would pass for one made since.
+func TestBotWithVeryManyChats(t *testing.T) {
+	computer := &chatComputer{start: newChat}
+	computer.chats.CanCreate = true
+	for i := range proto.SessionBotChatsMax + 50 {
+		computer.chats.Chats = append(computer.chats.Chats, proto.OrcaBotChat{ChatID: proto.OrcaRef("c" + strconv.Itoa(i)), LastActiveMs: int64(1000 - i)})
+	}
+	svc, helper, _ := chatService(t, nil, computer)
+	got, err := svc.BotChats(t.Context(), helper, true)
+	if err != nil || len(got.Chats) != proto.SessionBotChatsMax || got.Chats[0].ChatID != "c0" {
+		t.Fatalf("%d chats %v", len(got.Chats), err)
+	}
+	if _, err := svc.StartBotChat(t.Context(), helper, helperChat(proto.SessionBotChatRequest{ClientID: chatRequest})); err != nil || len(computer.starts[0].Known) != len(computer.chats.Chats) {
+		t.Fatalf("known %d, want all %d (%v)", len(computer.starts[0].Known), len(computer.chats.Chats), err)
 	}
 }
 

@@ -129,7 +129,7 @@ func (s *BotChats) list(ctx context.Context, c *orcart.Client, bot proto.OrcaRef
 		}
 		return cmp.Or(cmp.Compare(b.LastActiveMs, a.LastActiveMs), cmp.Compare(a.ChatID, b.ChatID))
 	})
-	return &proto.OrcaBotChats{BotID: bot, CanCreate: offers.start, Chats: chats[:min(len(chats), proto.OrcaBotChatsMax)]}, nil
+	return &proto.OrcaBotChats{BotID: bot, CanCreate: offers.start, Chats: chats}, nil
 }
 
 // offered are the actions the running Orca has, asked once for each runtime; none while it does not say.
