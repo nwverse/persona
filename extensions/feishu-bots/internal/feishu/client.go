@@ -290,6 +290,16 @@ func joinPreflightError(op string, err error) error {
 	return err
 }
 
+// refusedStatus lists HTTP statuses that mean the request was turned away
+// unprocessed. Others, such as 408 and 5xx, leave the outcome unknown.
+func refusedStatus(status int) bool {
+	switch status {
+	case http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound, http.StatusTooManyRequests:
+		return true
+	}
+	return false
+}
+
 func (c *Client) callWithToken(ctx context.Context, explicitToken, op, method, path string, in, out any) error {
 	var payload []byte
 	if in != nil {
@@ -349,7 +359,12 @@ func (c *Client) callWithToken(ctx context.Context, explicitToken, op, method, p
 			Data json.RawMessage `json:"data"`
 			Bot  json.RawMessage `json:"bot"`
 		}
-		if err := json.Unmarshal(raw, &env); err != nil {
+		err = json.Unmarshal(raw, &env)
+		if op == "bot_join_meeting" && refusedStatus(resp.StatusCode) && (err != nil || env.Code == 0) {
+			// A gateway can refuse without the usual JSON code. The bot did not join.
+			return &APIError{Op: op, Code: resp.StatusCode, Msg: "HTTP " + http.StatusText(resp.StatusCode)}
+		}
+		if err != nil {
 			return fmt.Errorf("feishu %s: HTTP %d: %w", op, resp.StatusCode, err)
 		}
 		if env.Code != 0 {

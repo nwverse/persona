@@ -463,7 +463,8 @@ type AutoJoinRecord struct {
 	// An unconfirmed push never sets this field.
 	DefinitiveEnd bool `json:"definitive_end,omitempty"`
 	// LastStatus mirrors the latest join outcome for diagnostics:
-	// pending | unknown | active | ended | left | failed | legacy_ended.
+	// pending | unknown | active | ended | left | failed. "active" means only that
+	// the last join succeeded, not that the bot is still in the meeting.
 	LastStatus string `json:"last_status,omitempty"`
 	// UpdatedAt drives time-based pruning.
 	UpdatedAt time.Time `json:"updated_at,omitzero"`

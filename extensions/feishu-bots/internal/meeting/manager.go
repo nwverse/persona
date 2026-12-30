@@ -140,6 +140,7 @@ type Manager struct {
 	lastScanByBot      map[string]BotScanStatus                 // botID -> most recent ScanAutoJoin status
 
 	calendarWriteMu   sync.Mutex
+	autoJoinInFlight  map[calendarOccurrence]struct{} // guarded by calendarWriteMu
 	recoveryMu        sync.Mutex
 	recoveryRunning   bool
 	recoveryStartedAt time.Time
@@ -475,6 +476,7 @@ func NewManager(st *store.Store, hc *hub.Client, logf func(string, ...any)) *Man
 		joiningByBot:       map[string]map[string]struct{}{},
 		joiningSummaryChat: map[string]string{},
 		joiningCancels:     map[string]map[string]context.CancelFunc{},
+		autoJoinInFlight:   map[calendarOccurrence]struct{}{},
 		botStopGeneration:  map[string]uint64{},
 		seenExternalEvts:   map[string]time.Time{},
 		inFlightExtEvents:  map[string]struct{}{},
@@ -1204,7 +1206,8 @@ func (m *Manager) RecoverActiveMeetings(
 			continue
 		}
 		if hasCalendarIdentity(rec) {
-			if decision, ok := m.lookupAutoJoinRecord(occurrenceFromRecord(rec)); ok && (decision.Left || decision.DefinitiveEnd) {
+			occ := occurrenceFromRecord(rec)
+			if decision, ok := m.lookupAutoJoinRecord(occ); ok && (decision.Left || decision.DefinitiveEnd) {
 				reason := "recover_stale:confirmed_end"
 				if decision.Left {
 					reason = "manual_leave"
@@ -1212,6 +1215,7 @@ func (m *Manager) RecoverActiveMeetings(
 				m.convergeStaleRecord(rec, bot, hasBot, client, entries, false, reason)
 				continue
 			}
+			m.confirmJoinFromHistory(occ)
 		}
 
 		if remaining <= 0 || !hasBot || !bot.Enabled || client == nil {
@@ -1894,7 +1898,7 @@ func (m *Manager) ScanAutoJoinWithSummary(ctx context.Context, bots []store.BotC
 				continue
 			}
 			// Only join meetings that are live or starting within 2 minutes.
-			if mt.StartAt.After(now.Add(2*time.Minute)) || mt.EndAt.Before(now) {
+			if mt.StartAt.After(now.Add(calendarJoinLead)) || mt.EndAt.Before(now) {
 				continue
 			}
 			occ := occurrenceFromCalendar(bot.ID, mt)
@@ -1914,16 +1918,24 @@ func (m *Manager) ScanAutoJoinWithSummary(ctx context.Context, bots []store.BotC
 			if err != nil {
 				var unsent *feishu.RequestNotSent
 				var rejected *feishu.APIError
+				var saveErr error
 				if errors.As(err, &unsent) || (errors.As(err, &rejected) && rejected.Code != 0) {
-					m.rollbackJoinAttempt(occ)
+					saveErr = m.rollbackJoinAttempt(occ)
 				} else {
 					// Feishu may have admitted the bot before the response was lost.
-					m.markJoinOutcome(occ, "unknown")
+					saveErr = m.markJoinOutcome(occ, "unknown")
+				}
+				m.releaseAutoJoin(occ)
+				if saveErr != nil {
+					m.logf("feishu-bots [%s]: record auto-join outcome failed: %v", bot.ID, saveErr)
 				}
 				m.logf("feishu-bots [%s]: auto-join meeting %s (%s) skipped: %v", bot.ID, mt.MeetingNo, mt.Summary, err)
 				continue
 			}
-			m.markJoinOutcome(occ, "active")
+			if err := m.markJoinOutcome(occ, "active"); err != nil {
+				m.logf("feishu-bots [%s]: record auto-join outcome failed: %v", bot.ID, err)
+			}
+			m.releaseAutoJoin(occ)
 			botJoined++
 			summary.Joined++
 		}

@@ -108,6 +108,9 @@ func setupCalendarProbe(t *testing.T, twoMeetings bool) *probe {
 				<-p.leaveRelease
 			}
 			fmt.Fprint(w, `{"code":0,"data":{}}`)
+		case path == "/":
+			// Local port probes hit the fixture; the client never requests this.
+			http.NotFound(w, r)
 		default:
 			t.Errorf("unexpected path %s", path)
 			http.Error(w, "unexpected", 400)
@@ -196,7 +199,8 @@ func (p *probe) recover() int {
 
 // TestReviewCrash verifies the new write-ahead attempt ledger: when the process
 // dies after the join RPC but before the MeetingRecord is saved, the persisted
-// "unknown outcome" attempt blocks a restart re-join. The attempt is counted once.
+// attempt counts as an unknown outcome. On disk that is identical to a refused
+// join whose refund could not be saved, so both get one retry and then stop.
 func TestReviewCrash(t *testing.T) {
 	p := setupProbe(t)
 	func() {
@@ -218,9 +222,12 @@ func TestReviewCrash(t *testing.T) {
 	p.boot()
 	p.check(len(p.m.store.ListMeetings("")), 0)
 	p.check(p.recover(), 0)
-	// Unknown outcome after restart: no second automatic request.
-	p.check(p.scan(), 0)
-	p.check(int(p.count.Load()), 1)
+	p.unknown.Store(true)
+	for range 3 {
+		p.check(p.scan(), 0)
+		p.boot()
+	}
+	p.check(int(p.count.Load()), 2)
 }
 func TestReviewSaveError(t *testing.T) {
 	p := setupProbe(t)
