@@ -108,14 +108,11 @@ func AcceptBridgeInput(path string, line []byte, launch string) error {
 			return err
 		}
 		defer unlock()
-		if err := os.Rename(tmp, name); err != nil {
-			return err
+		// A newer attempt may have been published while this file synced.
+		if in.behindAccepted(path) {
+			return nil
 		}
-		// A resend supersedes an interrupted repair of the same slot.
-		if !exists {
-			_ = os.Remove(name + ".repair")
-		}
-		return nil
+		return os.Rename(tmp, name)
 	})
 }
 
@@ -156,7 +153,7 @@ func (j *InputJournal) accepted() []tuiPendingInput {
 		}
 		if err != nil || json.Unmarshal(raw, &in) != nil || in.ID == "" {
 			var ok bool
-			if in, ok = j.recoverDamaged(name); !ok {
+			if in, ok = j.quarantineDamaged(name); !ok {
 				j.quarantined = true
 				continue
 			}
@@ -169,7 +166,7 @@ func (j *InputJournal) accepted() []tuiPendingInput {
 }
 
 // Recheck after locking: a resend may have won since the directory scan.
-func (j *InputJournal) recoverDamaged(name string) (tuiPendingInput, bool) {
+func (j *InputJournal) quarantineDamaged(name string) (tuiPendingInput, bool) {
 	unlock, err := managerconf.LockDir(acceptedDir(j.path))
 	if err != nil {
 		return tuiPendingInput{}, false
@@ -179,16 +176,12 @@ func (j *InputJournal) recoverDamaged(name string) (tuiPendingInput, bool) {
 	if raw, err := os.ReadFile(name); err == nil && json.Unmarshal(raw, &in) == nil && in.ID != "" {
 		return in, true
 	}
-	raw, err := os.ReadFile(name + ".repair")
-	if errors.Is(err, os.ErrNotExist) {
-		_ = os.Rename(name, name+".damaged")
-		return tuiPendingInput{}, false
+	// After an interrupted repair the backup may already be a hard
+	// link to name. Renaming one link over the other would do nothing.
+	if backupDamaged(name) == nil {
+		_ = os.Remove(name)
 	}
-	var staged tuiPendingInput
-	if err != nil || json.Unmarshal(raw, &staged) != nil || staged.ID == "" || acceptedFile(j.path, staged.ID) != name {
-		return tuiPendingInput{}, false
-	}
-	return staged, finishRepair(name) == nil
+	return tuiPendingInput{}, false
 }
 
 // HasInputs says whether the session has a journal or accepted messages to look at.

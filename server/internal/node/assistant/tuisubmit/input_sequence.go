@@ -68,7 +68,7 @@ func latestInputOrder(path string) time.Time {
 	dir := acceptedDir(path)
 	files, _ := os.ReadDir(dir)
 	for _, f := range files {
-		if f.Type().IsRegular() && strings.HasSuffix(strings.TrimSuffix(f.Name(), ".repair"), ".json") {
+		if f.Type().IsRegular() && strings.HasSuffix(f.Name(), ".json") {
 			raw, err := os.ReadFile(filepath.Join(dir, f.Name()))
 			var in tuiPendingInput
 			if err == nil && json.Unmarshal(raw, &in) == nil {
@@ -136,34 +136,28 @@ func repairAccepted(path, id, tmp string) error {
 	if _, err := os.Lstat(name); errors.Is(err, os.ErrNotExist) {
 		return os.Link(tmp, name)
 	}
-	// Give the synced replacement a stable name so a restart can finish
-	// the repair. Never move the damaged slot out of the way first.
-	if err := os.Rename(tmp, name+".repair"); err != nil {
+	if err := backupDamaged(name); err != nil {
 		return err
 	}
-	return finishRepair(name)
+	return os.Rename(tmp, name)
 }
 
 // Called with the accepted directory locked. A backup may already exist
 // from an interrupted repair or from a different damaged attempt.
-func finishRepair(name string) error {
+func backupDamaged(name string) error {
 	backup := name + ".damaged"
 	for i := 1; ; i++ {
 		err := os.Link(name, backup)
-		if err == nil || errors.Is(err, os.ErrNotExist) {
-			break
-		}
 		if !errors.Is(err, os.ErrExist) {
 			return err
 		}
-		if a, err := os.Stat(name); err == nil {
-			if b, err := os.Stat(backup); err == nil && os.SameFile(a, b) {
-				break
+		if a, err := os.Lstat(name); err == nil {
+			if b, err := os.Lstat(backup); err == nil && os.SameFile(a, b) {
+				return nil
 			}
 		}
 		backup = name + ".damaged." + strconv.Itoa(i)
 	}
-	return os.Rename(name+".repair", name)
 }
 
 // Start with acceptance order. Reorder only the slots with hub times so

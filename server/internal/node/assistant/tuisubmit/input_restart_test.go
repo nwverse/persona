@@ -4,11 +4,14 @@ package tuisubmit
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/managerconf"
 	"pgregory.net/rapid"
 )
 
@@ -95,7 +98,7 @@ func TestHasInputsIgnoresArtifacts(t *testing.T) {
 }
 
 func TestRepairAcceptanceSteps(t *testing.T) {
-	for _, step := range []string{"missing source", "staged", "backed up", "previous damage", "resend", "published"} {
+	for _, step := range []string{"backup failure", "missing source", "previous damage", "resend", "published"} {
 		t.Run(step, func(t *testing.T) {
 			f := newInputFixture(t)
 			a := f.accept("A")
@@ -104,70 +107,135 @@ func TestRepairAcceptanceSteps(t *testing.T) {
 			if err := os.Rename(name, tmp); err != nil {
 				t.Fatal(err)
 			}
+			if step == "backup failure" {
+				// A directory cannot be hard-linked, even by a privileged writer.
+				if err := os.Mkdir(name, 0700); err != nil {
+					t.Fatal(err)
+				}
+				var linkErr *os.LinkError
+				if err := repairAccepted(f.journal, "A", tmp); !errors.As(err, &linkErr) || linkErr.Op != "link" {
+					t.Fatalf("expected backup failure, got %v", err)
+				}
+				if info, err := os.Stat(name); err != nil || !info.IsDir() {
+					t.Fatalf("lost original slot: %v", err)
+				}
+				return
+			}
 			writeInputFixture(t, name, []byte("{"))
 			switch step {
 			case "missing source":
-				if err := repairAccepted(f.journal, "A", tmp+"-missing"); err == nil {
-					t.Fatal("missing source succeeded")
+				if err := repairAccepted(f.journal, "A", tmp+"-missing"); !os.IsNotExist(err) {
+					t.Fatalf("expected failed replacement, got %v", err)
 				}
-				if raw, err := os.ReadFile(name); err != nil || string(raw) != "{" {
-					t.Fatalf("lost original slot: %q, %v", raw, err)
+				for _, path := range []string{name, name + ".damaged"} {
+					if raw, err := os.ReadFile(path); err != nil || string(raw) != "{" {
+						t.Fatalf("lost damaged slot after rename failure: %q, %v", raw, err)
+					}
 				}
 			case "previous damage":
 				writeInputFixture(t, name+".damaged", []byte("old"))
-			default:
-				// Inject a failed final rename by withholding the staged file.
-				// Restore it below to model the next process retrying publication.
-				if step == "backed up" {
-					if err := finishRepair(name); !os.IsNotExist(err) {
-						t.Fatalf("expected missing replacement, got %v", err)
-					}
-					for _, path := range []string{name, name + ".damaged"} {
-						if raw, err := os.ReadFile(path); err != nil || string(raw) != "{" {
-							t.Fatalf("lost damaged slot after rename failure: %q, %v", raw, err)
-						}
-					}
-				}
-				if err := os.Rename(tmp, name+".repair"); err != nil {
+			case "resend":
+				if err := AcceptBridgeInput(f.journal, resend(t, a, time.Now()), "new"); err != nil {
 					t.Fatal(err)
-				}
-				if step == "published" {
-					if err := finishRepair(name); err != nil {
-						t.Fatal(err)
-					}
-				}
-				if step == "resend" {
-					if err := AcceptBridgeInput(f.journal, resend(t, a, time.Now()), "new"); err != nil {
-						t.Fatal(err)
-					}
 				}
 			}
-			if step == "missing source" || step == "previous damage" {
-				if err := repairAccepted(f.journal, "A", tmp); err != nil {
-					t.Fatal(err)
-				}
+			if err := repairAccepted(f.journal, "A", tmp); err != nil {
+				t.Fatal(err)
 			}
 			f.want(f.recover(true), "replay A")
 			if step == "resend" {
 				f.wantHeld("A", "second", "new")
+				return
 			}
+			backup := name + ".damaged"
 			if step == "previous damage" {
+				if raw, err := os.ReadFile(backup); err != nil || string(raw) != "old" {
+					t.Fatalf("overwrote previous damage: %q, %v", raw, err)
+				}
+				backup += ".1"
+			}
+			if raw, err := os.ReadFile(backup); err != nil || string(raw) != "{" {
+				t.Fatalf("lost damaged bytes: %q, %v", raw, err)
+			}
+		})
+	}
+}
+
+func TestInterruptedRepairQuarantinesOnce(t *testing.T) {
+	for _, suffix := range []string{".damaged", ".damaged.1"} {
+		t.Run(suffix, func(t *testing.T) {
+			f := newInputFixture(t)
+			f.accept("A")
+			name := acceptedFile(f.journal, "A")
+			writeInputFixture(t, name, []byte("{"))
+			if suffix == ".damaged.1" {
+				writeInputFixture(t, name+".damaged", []byte("old"))
+			}
+			if err := os.Link(name, name+suffix); err != nil {
+				t.Fatal(err)
+			}
+			j := f.open()
+			if len(j.accepted()) != 0 || !j.Quarantined() {
+				t.Fatal("expected one quarantine")
+			}
+			j.Close()
+			if _, err := os.Stat(name); !os.IsNotExist(err) {
+				t.Errorf("broken slot still present: %v", err)
+			}
+			if raw, err := os.ReadFile(name + suffix); err != nil || string(raw) != "{" {
+				t.Fatalf("lost backup: %q, %v", raw, err)
+			}
+			if suffix == ".damaged.1" {
 				if raw, err := os.ReadFile(name + ".damaged"); err != nil || string(raw) != "old" {
 					t.Fatalf("overwrote previous damage: %q, %v", raw, err)
 				}
 			}
-			if step != "resend" {
-				backup := name + ".damaged"
-				if step == "previous damage" {
-					backup += ".1"
-				}
-				if raw, err := os.ReadFile(backup); err != nil || string(raw) != "{" {
-					t.Fatalf("lost damaged bytes: %q, %v", raw, err)
-				}
-			}
-			if _, err := os.Stat(name + ".repair"); !os.IsNotExist(err) {
-				t.Fatalf("stale repair: %v", err)
+			next := f.open()
+			if len(next.accepted()) != 0 || next.Quarantined() {
+				t.Fatal("scanned damage again")
 			}
 		})
 	}
+}
+
+func TestLateAcceptanceKeepsNewerAttempt(t *testing.T) {
+	f := newInputFixture(t)
+	old := f.accept("A")
+	if err := AcceptBridgeInput(f.journal, resend(t, old, time.Now().Add(time.Hour)), "new"); err != nil {
+		t.Fatal(err)
+	}
+	dir := acceptedDir(f.journal)
+	name := acceptedFile(f.journal, "A")
+	winner := filepath.Join(dir, ".winner")
+	if err := os.Rename(name, winner); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	func() {
+		unlock, err := managerconf.LockDir(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer unlock()
+		go func() { done <- AcceptInput(f.journal, old) }()
+		// Creating the temporary file proves the first read has finished.
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			files, err := filepath.Glob(filepath.Join(dir, ".input-*"))
+			if err != nil || time.Now().After(deadline) {
+				t.Fatalf("old writer did not reach publication: %v", err)
+			}
+			if len(files) != 0 {
+				break
+			}
+			runtime.Gosched()
+		}
+		if err := os.Rename(winner, name); err != nil {
+			t.Fatal(err)
+		}
+	}()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	f.wantHeld("A", "second", "new")
 }
