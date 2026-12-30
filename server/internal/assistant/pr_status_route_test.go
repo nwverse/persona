@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -22,7 +23,9 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
+	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
+	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
@@ -639,9 +642,7 @@ func TestPRStatusForgeCapturesActionableReviewAndFailingChecks(t *testing.T) {
 	reviews := fmt.Sprintf(`[{"id":401,"user":{"login":"rev-a"},"state":"CHANGES_REQUESTED","commit_id":%q,"submitted_at":%q,"body":"Fix error wrapping","html_url":"https://github.com/example/app/pull/12#pullrequestreview-401"}]`, head, t1)
 	runs := `{"total_count":2,"check_runs":[{"id":901,"name":"server-tests","status":"completed","conclusion":"failure","html_url":"https://github.com/example/app/runs/901","output":{"title":"1 test failed"}},{"id":902,"name":"lint","status":"completed","conclusion":"success"}]}`
 	got, err := githubCheckRunsForge(t, head, reviews, func(int) string { return runs }).PRStatus(context.Background(), "example/app", 12)
-	if err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, err)
 	if got.ActionableReview.ID != 401 || got.ActionableReview.Body != "Fix error wrapping" {
 		t.Fatalf("actionableReview = %+v, want id=401 body=%q", got.ActionableReview, "Fix error wrapping")
 	}
@@ -757,14 +758,10 @@ func TestPRStatusFailingCheckDigestStableAcrossPaginationAndReruns(t *testing.T)
 		phase := 0
 		forge := githubCheckRunsForge(t, head, `[]`, platformtest.PaginatedChecks(&phase))
 		st1, err := forge.PRStatus(context.Background(), "example/app", 12)
-		if err != nil {
-			t.Fatal(err)
-		}
+		mustDo(t, err)
 		phase = 1
 		st2, err := forge.PRStatus(context.Background(), "example/app", 12)
-		if err != nil {
-			t.Fatal(err)
-		}
+		mustDo(t, err)
 		if st1.FailingCheck.Digest != "go test,lint" || st2.FailingCheck.Digest != "go test,lint" {
 			t.Fatalf("multi-page digests = %q / %q, want go test,lint", st1.FailingCheck.Digest, st2.FailingCheck.Digest)
 		}
@@ -786,14 +783,10 @@ func TestPRStatusFailingCheckDigestStableAcrossPaginationAndReruns(t *testing.T)
 		phase := 0
 		forge := githubCheckRunsForge(t, head, `[]`, platformtest.TruncatedChecks(&phase))
 		st1, err := forge.PRStatus(context.Background(), "example/app", 12)
-		if err != nil {
-			t.Fatal(err)
-		}
+		mustDo(t, err)
 		phase = 1
 		st2, err := forge.PRStatus(context.Background(), "example/app", 12)
-		if err != nil {
-			t.Fatal(err)
-		}
+		mustDo(t, err)
 		if st1.FailingCheck.Digest != "truncated" || st2.FailingCheck.Digest != "truncated" {
 			t.Fatalf("truncated digests = %q / %q, want truncated", st1.FailingCheck.Digest, st2.FailingCheck.Digest)
 		}
@@ -858,7 +851,7 @@ func TestPRStatusSupersededCancelledCheckHoldsParkAndRoutesRealFailures(t *testi
 			w.Status, w.State = proto.StatusWorking, proto.StateWorking
 			nodeListed(s, f, w)
 			drain := make(chan struct{})
-			s.inOrder(func() { close(drain) })
+			s.logicalHistory().InOrder(func() { close(drain) })
 			<-drain
 			if st := todoNow(s, id).Supervision.State; st == reviewParked {
 				t.Fatalf("real ci_failure turn did not end park: state=%s", st)
@@ -1081,9 +1074,7 @@ func prRoleTasks(t *testing.T, sessions ...proto.Session) (*Service, *fakeHub, *
 	ids := map[string]string{}
 	for _, c := range sessions {
 		task, err := s.createTodo(t.Context(), "The "+c.SessionID+" task", "Work alongside the upstream PR.", "conv1", "")
-		if err != nil {
-			t.Fatal(err)
-		}
+		mustDo(t, err)
 		s.superviseTodo(t.Context(), task.ID, "conv1", []string{"The work is done."}, 0)
 		mustDo(t, s.linkTodoAgent(t.Context(), task.ID, "box", c.SessionID, c.SessionID, "/code/app", "claude"))
 		ids[c.SessionID] = task.ID
@@ -1098,9 +1089,7 @@ func setPRRole(t *testing.T, s *Service, store *repositorystore.Store, id, role,
 	if err = cmp.Or(err, readErr); err == nil {
 		_, err = s.setTodoRepositoryLinks(t.Context(), id, set.Repositories[0].RepoID, repository.LinksInput{ExpectedRevision: &set.Revision, Links: []repository.LinkInput{{URL: url, Role: role}}})
 	}
-	if err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, err)
 }
 
 // forwardInboxNow runs a forwarding pass once any the Inbox started in the background has finished, and keeps others out.
@@ -1344,9 +1333,7 @@ func TestPRInboxEventsLeaveATaskThatRemovedThePR(t *testing.T) {
 				} else if err == nil {
 					_, err = s.setTodoRepositoryLinks(ctx, ids["former"], set.Repositories[0].RepoID, in)
 				}
-				if err != nil {
-					t.Fatal(err)
-				}
+				mustDo(t, err)
 			}
 			if demote {
 				relink(repository.LinkInput{URL: pr, Role: repository.LinkRoleReference})
@@ -1557,7 +1544,7 @@ func TestAnInboxItemIsAboutItsOwnPR(t *testing.T) {
 			t.Errorf("the comment %s was not the business of the task delivering %s", item, stage)
 		}
 	}
-	if normalizePRKey("https://review.example.com/c/12/?tab=1#c3") != normalizePRKey("https://review.example.com/c/12") {
+	if taskapp.NormalizePRURL("https://review.example.com/c/12/?tab=1#c3") != taskapp.NormalizePRURL("https://review.example.com/c/12") {
 		t.Errorf("a query or anchor changed which review a link names")
 	}
 	waitOnPR(s, ids["waiter"], pr(63), now.Add(-time.Minute))
@@ -1966,9 +1953,7 @@ func TestPRFeedbackIssueCommentConcurrentAndRestartDedupAcrossHeads(t *testing.T
 	source.mu.Unlock()
 	var observed prFeedback
 	status, err := forge.readPRStatus(ctx, "example/app", 12, &observed)
-	if err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, err)
 	status.URL, status.CheckedAt = task.PRURL, now.Add(deployRecheck)
 	mustDo(t, s.applyPRStatus(ctx, task, status))
 	before := len(sentToAgent(f))
@@ -2043,9 +2028,7 @@ func TestPRFeedbackConcurrentAndRestartDedup(t *testing.T) {
 	source.mu.Unlock()
 	var observed prFeedback
 	status, err := forge.readPRStatus(t.Context(), "example/app", 12, &observed)
-	if err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, err)
 	status.URL, status.CheckedAt = task.PRURL, now.Add(deployRecheck)
 	mustDo(t, s.applyPRStatus(t.Context(), task, status))
 	key := prFeedbackKey(task.ID, strings.ToUpper(task.PRURL)+"/?view=all")
@@ -2153,7 +2136,15 @@ func TestPREventsRouteStoppedAgentNotResumedForPlainCommentedReview(t *testing.T
 
 type ciHandoffStore struct {
 	*inboxMemStore
-	cut bool
+	cut  bool
+	read func() // while the profile is read
+}
+
+func (st *ciHandoffStore) Setting(ctx context.Context, key string, out any) (bool, error) {
+	if key == settings.ProfileKey && st.read != nil {
+		st.read()
+	}
+	return st.inboxMemStore.Setting(ctx, key, out)
 }
 
 func (st *ciHandoffStore) UpdateSetting(ctx context.Context, key string, edit func(json.RawMessage) (json.RawMessage, error)) (json.RawMessage, error) {
@@ -2168,12 +2159,13 @@ func (st *ciHandoffStore) UpdateSetting(ctx context.Context, key string, edit fu
 }
 
 func TestInboxOwnedCIFailureDelivery(t *testing.T) {
-	for _, mode := range []string{"direct", "forward", "mute", "retry", "new-head", "recovered", "parked", "stopped", "shared", "external", "upgrade", "wait", "switch", "notifyFirst", "notifyLater", "notifyOverlap", "greenOnVerify", "addedCheck", "otherForge"} {
+	for _, mode := range []string{"direct", "forward", "mute", "retry", "new-head", "recovered", "parked", "stopped", "shared", "external", "upgrade", "wait", "switch", "notifyFirst", "notifyLater", "notifyOverlap", "greenOnVerify", "addedCheck", "otherForge",
+		"missedRecovery", "missedRecoveryStopped", "unsupervised", "unsupervisedStopped"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx := t.Context()
 			st := &ciHandoffStore{inboxMemStore: newInboxMemStore(), cut: mode == "switch"}
 			agent := prWorker("worker-ci")
-			if mode == "stopped" {
+			if strings.HasSuffix(strings.ToLower(mode), "stopped") {
 				agent = prWorker("worker-ci", proto.StopUser)
 			}
 			s, f, task := newBoundPRTask(t, st, agent)
@@ -2185,6 +2177,7 @@ func TestInboxOwnedCIFailureDelivery(t *testing.T) {
 			if mode != "direct" {
 				turnInboxTodoForwardOn(t, s)
 			}
+			turnInboxSignalsOn(t, s)
 			mustDo(t, s.inboxReady(ctx))
 			// Collection starts background passes that forward too. Hold them: a case runs every pass itself.
 			s.inbox.handing.Lock()
@@ -2201,6 +2194,12 @@ func TestInboxOwnedCIFailureDelivery(t *testing.T) {
 			forge := &statusForge{status: p}
 			s.deploy.forge = forge
 			want := 1
+			if strings.HasPrefix(mode, "unsupervised") { // Inbox forwarding alone reaches its Agent, or the conversation it came from
+				s.todos.mu.Lock()
+				s.todos.todos[task.ID].Supervision = nil
+				s.todos.mu.Unlock()
+				task = todoNow(s, task.ID)
+			}
 			if mode == "otherForge" { // Inbox cannot file this link: the direct route keeps it
 				p.URL = "https://code.example.com/team/app/reviews/12"
 				s.setTaskStage(ctx, task.ID, "review", p.URL)
@@ -2222,7 +2221,7 @@ func TestInboxOwnedCIFailureDelivery(t *testing.T) {
 			case "recovered", "greenOnVerify":
 				forge.status.Checks = "success"
 				want = 0
-			case "stopped":
+			case "stopped", "missedRecoveryStopped", "unsupervisedStopped":
 				want = 0
 			case "retry", "switch":
 				inboxWriteFails(st.inboxMemStore, mode == "retry")
@@ -2303,10 +2302,34 @@ func TestInboxOwnedCIFailureDelivery(t *testing.T) {
 				}
 			}
 			check(1, want)
-			if _, ok := pendingPREventSignal(s, task.ID, p.URL, prEventKindCIFailure); ok != (mode == "stopped") {
+			s.linkInboxTaskURLs(ctx)
+			if got := pendingKinds(s, task.ID); slices.ContainsFunc(got, func(k string) bool { return strings.HasPrefix(k, sigInbox) }) {
+				t.Fatalf("the supervisor hears of the item too: %v", got)
+			}
+			if _, ok := pendingPREventSignal(s, task.ID, p.URL, prEventKindCIFailure); ok != (mode == "stopped" || mode == "missedRecoveryStopped") {
 				t.Fatalf("fallback=%v", ok)
 			}
 			switch mode {
+			case "missedRecovery", "missedRecoveryStopped":
+				other := supervisedTodo(t, s, "second task")
+				s.setTaskStage(ctx, other.ID, "review", task.PRURL)
+				for _, p.Checks = range []string{"failure", "success"} {
+					observe(other)
+				}
+				p.Checks = "failure" // the first task only ever sees it failing
+				observe(task)
+				observe(other)
+				observe(task)
+				check(2, 2*want)
+				g, _ := pendingPREventSignal(s, task.ID, p.URL, prEventKindCIFailure)
+				if mode == "missedRecoveryStopped" && (!strings.Contains(g.Key, "#") || !s.prEventSignalStillHolds(ctx, todoNow(s, task.ID), g)) {
+					t.Fatalf("the supervisor is not told of the second failure: %s", g.Key)
+				}
+			case "unsupervisedStopped":
+				observe(task)
+				if got := f.sentTexts("conv1"); len(got) != 1 || !strings.Contains(got[0], p.URL) {
+					t.Fatalf("the conversation got %q, want the failure once", got)
+				}
 			case "greenOnVerify":
 				forge.status.Checks = "failure"
 				observe(task)
@@ -2330,5 +2353,163 @@ func TestInboxOwnedCIFailureDelivery(t *testing.T) {
 				check(2, 2)
 			}
 		})
+	}
+}
+
+// While the task waits on the owner, its supervisor hears of a CI failure once: from the PR's status, not from the item
+// that status filed or a notification of it, and also when the Inbox tells no one or could not be written at first.
+func TestNeedsUserCIFailureWakesSupervisorOnce(t *testing.T) {
+	for _, mode := range []string{"both", "firstLook", "notified", "signalsOff", "forwardOff", "writeFails"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx, st := t.Context(), &ciHandoffStore{inboxMemStore: newInboxMemStore()}
+			s, f, task := newBoundPRTask(t, st, prWorker("worker-ci"))
+			s.stopSuperviseTimers()
+			setSettings(t, s, func(v *Settings) {
+				forward, signals := mode != "forwardOff", mode != "signalsOff"
+				v.InboxTodoForward, v.InboxSignals = &forward, &signals
+			})
+			mustDo(t, s.inboxReady(ctx))
+			s.inbox.handing.Lock()
+			defer s.inbox.handing.Unlock()
+			s.inbox.forwarding.Lock()
+			defer s.inbox.forwarding.Unlock()
+			p := stages.TodoPRStatus{URL: task.PRURL, State: "open", Own: true, HeadOID: "one", CheckedAt: time.Now().UTC(), FailingCheck: stages.PrFailingCheck{Name: "unit", Branch: "feature"}}
+			look := func(checks string) error {
+				p.Checks, p.CheckedAt = checks, p.CheckedAt.Add(time.Second)
+				s.deploy.forge = &statusForge{status: p}
+				defer s.linkInboxTaskURLs(ctx)
+				return s.applyPRStatus(ctx, todoNow(s, task.ID), p)
+			}
+			if mode != "firstLook" {
+				mustDo(t, look("pending"))
+			}
+			reviewTask(t, s, task.ID, rolloutDecision())
+			if mode == "writeFails" {
+				inboxWriteFails(st.inboxMemStore, true)
+				if look("failure") == nil {
+					t.Fatal("the lost write went unnoticed")
+				}
+				inboxWriteFails(st.inboxMemStore, false)
+				mustDo(t, s.replayPRStatusClaims(ctx))
+			}
+			for i, checks := range []string{"failure", "success", "failure", "new commit"} {
+				if checks == "new commit" {
+					p.HeadOID, checks = "two", "failure"
+				}
+				mustDo(t, look(checks))
+				if mode == "notified" && checks == "failure" {
+					mustDo(t, s.InboxCollected(ctx, platformtest.CINotification("github", p.URL, p.CheckedAt)))
+					s.linkInboxTaskURLs(ctx)
+					s.forwardInboxToTodos(ctx)
+				}
+				mustDo(t, look(checks))
+				told := slices.DeleteFunc(pendingKinds(s, task.ID), func(k string) bool {
+					return !strings.HasPrefix(k, sigNeedsUserExternalInfo) || strings.Contains(k, ":checks:success")
+				})
+				if want := []int{1, 1, 2, 3}[i]; len(told) != want || len(sentToAgent(f)) != 0 {
+					t.Fatalf("step %d: told %d times, want %d, Agent %d: %v", i, len(told), want, len(sentToAgent(f)), told)
+				}
+			}
+		})
+	}
+}
+
+// expiringHub ages the cached profile as each settings read ends, so the next one goes to the store.
+type expiringHub struct {
+	*fakeHub
+	expire func()
+}
+
+func (h expiringHub) Hello(ctx context.Context) (Hello, error) {
+	h.expire()
+	return h.fakeHub.Hello(ctx)
+}
+
+// needsUserCITask is a forwarding task that waits on its owner, and look, which observes its PR with checks for a task.
+func needsUserCITask(t *testing.T) (*Service, *fakeHub, *ciHandoffStore, Todo, func(id, checks string)) {
+	t.Helper()
+	st := &ciHandoffStore{inboxMemStore: newInboxMemStore()}
+	s, f, task := newBoundPRTask(t, st, prWorker("worker-ci"))
+	s.stopSuperviseTimers()
+	turnInboxTodoForwardOn(t, s)
+	turnInboxSignalsOn(t, s)
+	mustDo(t, s.inboxReady(t.Context()))
+	p := stages.TodoPRStatus{URL: task.PRURL, State: "open", Own: true, HeadOID: "one", CheckedAt: time.Now().UTC(), FailingCheck: stages.PrFailingCheck{Name: "unit", Branch: "feature"}}
+	look := func(id, checks string) {
+		p.Checks, p.CheckedAt = checks, p.CheckedAt.Add(time.Second)
+		s.deploy.forge = &statusForge{status: p}
+		mustDo(t, s.applyPRStatus(t.Context(), todoNow(s, id), p))
+	}
+	look(task.ID, "pending")
+	reviewTask(t, s, task.ID, rolloutDecision())
+	look(task.ID, "failure")
+	return s, f, st, task, look
+}
+
+func TestInboxTakesUpdatesWhileCISettingsAreRead(t *testing.T) {
+	s, f, st, task, _ := needsUserCITask(t)
+	it := linkedItem(s, "github:ci", task.ID, "notice", "CI failed", 1)
+	s.inbox.Hold()
+	it.Source, it.Kind, it.Connector = "github", "ci_failed", &InboxConnector{Thread: "ci:example/app@feature", URL: task.PRURL}
+	s.inbox.Release()
+	var reads, updates atomic.Int32
+	st.read = func() {
+		reads.Add(1)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			s.inbox.Hold()
+			defer s.inbox.Release()
+			s.inbox.look().Items()["github:meanwhile"] = &record.InboxItem{ID: "github:meanwhile"}
+		}()
+		select {
+		case <-done:
+			updates.Add(1)
+		case <-time.After(2 * time.Second): // sleep-ok: only a read that holds the items gets here
+		}
+	}
+	s.hubMu.Lock()
+	s.hub = expiringHub{f, s.prefs.profile.Expire}
+	s.hubMu.Unlock()
+	s.prefs.profile.Expire()
+	s.superviseInbox(t.Context(), []*record.InboxItem{it}, map[*record.InboxItem]bool{it: true})
+	if reads.Load() < 2 || updates.Load() != reads.Load() {
+		t.Fatalf("the Inbox took an update during %d of %d settings reads", updates.Load(), reads.Load())
+	}
+	if got := pendingKinds(s, task.ID); slices.ContainsFunc(got, func(k string) bool { return strings.Contains(k, "@inbox:") }) {
+		t.Fatalf("the notification told the supervisor too: %v", got)
+	}
+}
+
+// No record says yet that the supervisor was told, as after an upgrade: a failure the task saw before is known, one after
+// a recovery only another task saw is not.
+func TestNeedsUserCIFailureKnownOnlyWithoutRecovery(t *testing.T) {
+	for _, recovered := range []bool{false, true} {
+		s, _, st, task, look := needsUserCITask(t)
+		told := func() int {
+			return len(slices.DeleteFunc(pendingKinds(s, task.ID), func(k string) bool { return !strings.Contains(k, ":checks:failure@") }))
+		}
+		before := told()
+		rows, err := st.SettingsPrefix(t.Context(), "inbox.ci_told.")
+		mustDo(t, err)
+		for key := range rows {
+			_, err := st.UpdateSetting(t.Context(), key, func(json.RawMessage) (json.RawMessage, error) { return json.RawMessage("{}"), nil })
+			mustDo(t, err)
+		}
+		if recovered {
+			other := supervisedTodo(t, s, "second task")
+			s.setTaskStage(t.Context(), other.ID, "review", task.PRURL)
+			look(other.ID, "failure")
+			look(other.ID, "success")
+		}
+		look(task.ID, "failure")
+		look(task.ID, "failure")
+		want := 0
+		if recovered {
+			want = 1
+		}
+		if got := told() - before; before != 1 || len(rows) == 0 || got != want {
+			t.Fatalf("recovered=%t: told %d times at first and %d after, want 1 and %d", recovered, before, got, want)
+		}
 	}
 }

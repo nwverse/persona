@@ -11,15 +11,20 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.async
+import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.channelFlow
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.getAndUpdate
 import kotlinx.coroutines.flow.update
@@ -246,6 +251,8 @@ class TasksStore(
     private val agentLookup = TaskAgentLookup(api, scope)
     val agentSessions = agentLookup.sessions
     val agentLookupFailures = agentLookup.failures
+    /** The hub's session list changed, or the connection came back: what [follow] reads may have too. */
+    private val sessionHints = MutableSharedFlow<Unit>(extraBufferCapacity = 1, onBufferOverflow = BufferOverflow.DROP_OLDEST)
 
     /**
      * Undo is offered for what this phone can take back: its own calendar events. A reminder is not one (Android has no
@@ -282,6 +289,19 @@ class TasksStore(
         _quickResultUndos.update { it + (id to QuickResultUndo.Undone) }
         return true
     }
+
+    /**
+     * The complete rows of [keys], whether or not the Agents window holds them (a hidden one is only here), read
+     * again as [watchAgents]' are, for as long as they are collected. Nothing until the first read.
+     */
+    fun follow(keys: Set<SessionKey>): Flow<Map<SessionKey, Session>> =
+        if (keys.isEmpty()) flowOf(emptyMap()) else channelFlow {
+            val lookup = TaskAgentLookup(api, this)
+            // collected before anything is asked, so what is dropped is the empty start and never a quick first answer
+            launch(start = CoroutineStart.UNDISPATCHED) { lookup.sessions.drop(1).collect(::send) }
+            launch(start = CoroutineStart.UNDISPATCHED) { sessionHints.collect { lookup.refresh() } }
+            lookup.watch(keys)
+        }
 
     /** Called by the visible conversation; exact lookups never change the Agents list window. */
     fun watchAgents(keys: Set<persona.core.contracts.SessionKey>) = agentLookup.watch(keys)
@@ -3245,7 +3265,10 @@ class TasksStore(
                             }
                         }
                     }
-                    is persona.core.contracts.SessionsListEvent -> agentLookup.refresh()
+                    is persona.core.contracts.SessionsListEvent -> {
+                        agentLookup.refresh()
+                        sessionHints.tryEmit(Unit)
+                    }
                     is AssistantFeedEvent -> {
                         api.noteFeedOwner(e.item, e.manager)
                         told(e.item)
@@ -3278,6 +3301,7 @@ class TasksStore(
                 if (online) {
                     reloadTodos()
                     agentLookup.refresh()
+                    sessionHints.tryEmit(Unit)
                     feedsToReadAgain().forEach(::load)
                     refreshPushIntercepts()
                 } else {

@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	"github.com/nwverse/persona/server/internal/assistant/limitwait"
 	"slices"
 	"sync"
 	"time"
@@ -124,7 +125,8 @@ type taskTurn struct {
 	Signal        *turnSignal `json:"signal,omitempty"`
 	// Silent: the turn, taken up as interrupted, had no output at all (proto.TurnErrorNoOutput, or
 	// proto.TurnErrorStopped when Persona's Stop interrupted it): what the Agent's row says of it (silent_turns.go).
-	Silent string `json:"silent,omitempty"`
+	Silent  string      `json:"silent,omitempty"`
+	Covered [][3]string `json:"covered,omitempty"`
 	// Placeholder: the streak of consecutive placeholder-only turns this one continues (supervise_placeholder_resume.go).
 	Placeholder *placeholderStreak `json:"placeholder,omitempty"`
 }
@@ -641,19 +643,19 @@ func (s *Service) turnLookup(ctx context.Context, todo string) (taskTurn, bool, 
 // the ledger has it is answered then. The ledger's turn is this one when it has the same end; when it was taken with
 // no end yet and this is that turn (sameUnnamed: it gets its name now); or when no end is known now either and
 // nothing was written to the transcript since (sameRow).
-func (s *Service) takeTurn(ctx context.Context, t Todo, last proto.Session, items []proto.Item, end turnClose, named bool, since time.Time, state string) (e taskTurn, again bool) {
-	return s.takeTurnAs(ctx, t, last, items, end, named, since, state, "", "")
+func (s *Service) takeTurn(ctx context.Context, t Todo, last proto.Session, items []proto.Item, end turnClose, named bool, since time.Time, state string, covered ...[3]string) (e taskTurn, again bool) {
+	return s.takeTurnAs(ctx, t, last, items, end, named, since, state, "", "", covered...)
 }
 
 // takeTurnAs is takeTurn for an interrupted turn with no output (silent: its kind, silent_turns.go), kept on the ledger
 // in the same write that takes the turn up: a manager that stops between the two never has the turn without it. A
 // turn taken before without it (an older manager) gets it now.
-func (s *Service) takeTurnAs(ctx context.Context, t Todo, last proto.Session, items []proto.Item, end turnClose, named bool, since time.Time, state, silent, loopEvidence string) (e taskTurn, again bool) {
+func (s *Service) takeTurnAs(ctx context.Context, t Todo, last proto.Session, items []proto.Item, end turnClose, named bool, since time.Time, state, silent, loopEvidence string, covered ...[3]string) (e taskTurn, again bool) {
 	if !named {
 		end = turnClose{}
 	}
 	fresh := taskTurn{Machine: last.MachineID, Session: last.SessionID, Key: end.Key, Open: turnOpen(items), Rev: last.Rev,
-		Seen: last.UpdatedAt.UTC(), State: state, Work: since.UTC(), At: time.Now().UTC(), Silent: silent}
+		Seen: last.UpdatedAt.UTC(), State: state, Work: since.UTC(), At: time.Now().UTC(), Silent: silent, Covered: roundbind.MergeCovered(nil, state == turnInterrupted, covered)}
 	if end.recovered {
 		fresh.RecoveredEndAt = end.At
 	}
@@ -673,7 +675,7 @@ func (s *Service) takeTurnAs(ctx context.Context, t Todo, last proto.Session, it
 		if stands && cur.Key != end.Key {
 			cur.Key, cur.Open, cur.Receipt, changed = end.Key, fresh.Open, true, true // its receipt is out under the end before
 		} else if named && cur.Key == "" {
-			cur.Key, cur.Open, changed = end.Key, fresh.Open, true // its name, now that the transcript has it
+			cur.Key, cur.Open, cur.Covered, changed = end.Key, fresh.Open, roundbind.MergeCovered(cur.Covered, state == turnInterrupted, covered), true // its name, now that the transcript has it
 		}
 		if cur.RecoveredEndAt.IsZero() && end.recovered {
 			cur.RecoveredEndAt, changed = end.At, true
@@ -1276,7 +1278,7 @@ func (s *Service) roundProofs(ctx context.Context, t Todo, agents []proto.Sessio
 			}
 		}
 		return clean, aborted, end
-	})
+	}).WithInterruptedReceipt(e.State == turnInterrupted && e.Receipt, e.Machine, e.Session, e.Key, e.Covered)
 }
 
 // roundOpens lists times of creation, reopening, explicit reviews and owner waits, excluding automatic system reviews.
@@ -1376,25 +1378,16 @@ func (s *Service) proveStoppedRound(ctx context.Context, t Todo, listed []proto.
 			defer b.mu.Unlock()
 			return b.proofs.OpenCached(c, conn, gen, now)
 		},
-		s.roundPeerItems(ctx, t.ID),
-		func(c proto.Session, items []proto.Item) bool {
-			_, closed := turnEndForSession(c, items)
-			return closed
-		},
-		s.noteOpenRowEpoch, s.noteProofRowAt,
+		s.roundPeerItems(ctx, t.ID), s.noteOpenRowEpoch, s.noteProofRowAt,
 		func() roundbind.RoundLink { s.markRound(ctx, t.ID, time.Time{}); return s.roundLink(ctx, t) },
 		func(all []proto.Session, c proto.Session) bool { return s.taskAgentSettledIn(t, all, c) })
 }
 
-// watchTurn looks for a supervised task's unheard turn, or retries an unsupervised task's pending judgment. It
-// costs no call to a node unless the task's agents all look stopped and the last one's row moved since the sweep last
-// looked (once after a start of the manager); then one transcript read, at most turnRecoverMost going at a time. A
-// look that could not finish (the node did not answer, the judgment did not land) is tried again on the next tick and
-// then ever later while the row stays as it is (taskapp.TurnRetryBackoff). A usage limit that is waited out is not looked at until
-// the wait is over (its turn goes on then), nor an agent whose computer is not connected. An unchanged revision lets
-// the sweep replay a previous manager's untold signal from the ledger alone. Recorded recipients are recovered
-// independently of a working peer or another recipient's failed read. Reads remain serial within a task and bounded
-// by turnRecoverMost across tasks.
+// watchTurn recovers unheard turns and pending judgments. Once the agents rest, it checks changed
+// rows (once after restart), including peers of an interrupted representative. An unchanged revision
+// allows replay from the ledger alone. Failed reads and judgments back off (taskapp.TurnRetryBackoff).
+// Disconnected agents and usage-limit waits defer recovery. Recorded recipients are checked independently
+// of a working peer or a failed read. Reads are serial per task and bounded by turnRecoverMost across tasks.
 func (s *Service) watchTurn(ctx context.Context, t Todo, agents []proto.Session) {
 	rawAgents, agentAt := agents, todoAgentAt(t)
 	gone := taskapp.SupersededAgentsWith(len(t.Agents), agentAt, rawAgents, s.machineFresh, nil)
@@ -1412,7 +1405,7 @@ func (s *Service) watchTurn(ctx context.Context, t Todo, agents []proto.Session)
 		b.mu.Unlock()
 		return
 	}
-	agents, probe, gone, allFresh, waiting := roundbind.WatchProbeAgents(len(t.Agents), agentAt, rawAgents, agents, gone, p, &b.proofs, actNow, s.machineFresh, s.machineProofEpochLocked, func(c proto.Session) bool { return limitTakenUp(c, now) })
+	agents, probe, gone, allFresh, waiting := roundbind.WatchProbeAgents(len(t.Agents), agentAt, rawAgents, agents, gone, p, &b.proofs, actNow, s.machineFresh, s.machineProofEpochLocked, func(c proto.Session) bool { return limitwait.LimitTakenUp(c, now) })
 	last, _ := roundbind.SelectRankedSession(agents, p.Rank)
 	if missing {
 		last = pending
@@ -1421,7 +1414,7 @@ func (s *Service) watchTurn(ctx context.Context, t Todo, agents []proto.Session)
 	for i, c := range agents {
 		retry, retrying := b.retry[turnRecoveryKey{Todo: t.ID, Machine: c.MachineID, Session: c.SessionID}]
 		// A closed row can still need its settlement read retried.
-		if p.Proven(c) && (!retrying || retry.look != lookOf(c)) || !s.taskAgentSettledIn(t, probe, probe[i]) || limitTakenUp(c, now) {
+		if p.Proven(c) && !p.Aborted(c) && (!retrying || retry.look != lookOf(c)) || !s.taskAgentSettledIn(t, probe, probe[i]) || limitwait.LimitTakenUp(c, now) {
 			continue
 		}
 		for _, e := range b.doc.InboxEvents {
@@ -1440,14 +1433,15 @@ func (s *Service) watchTurn(ctx context.Context, t Todo, agents []proto.Session)
 	}
 	confirmed := known && e.Signal != nil && e.Signal.Told != nil || slices.ContainsFunc(agents, func(c proto.Session) bool { return c.Status != proto.StatusOffline && c.CreationID() == t.ID })
 	startUnknown := known && e.Signal != nil && e.Signal.Kind == sigUnjudged && e.Signal.Key == "start-unknown@"+t.ID && confirmed
+	settled := !waiting && s.taskAgentsSettledCurrent(t, probe, gone)
 	fallback := len(candidates) == 0 // the representative, picked before a stopped row's last turn was read
-	if fallback {
-		if waiting || !s.taskAgentsSettledCurrent(t, probe, gone) {
-			b.mu.Unlock()
-			flushWatchTurnSignals(ctx, s, t, startUnknown, tell)
-			return // one works, waits, or is not listed: its end comes later
-		}
-		candidates = taskapp.WatchFallbackCandidates(last, agents, p.Interrupted(last) || known && e.State == turnInterrupted)
+	if fallback && !settled {
+		b.mu.Unlock()
+		flushWatchTurnSignals(ctx, s, t, startUnknown, tell)
+		return // one works, waits, or is not listed: its end comes later
+	}
+	if fallback || settled && (p.Interrupted(last) || known && e.State == turnInterrupted) {
+		candidates = roundbind.AppendWatchCandidates(candidates, taskapp.WatchFallbackCandidates(last, agents, p.Interrupted(last) || known && e.State == turnInterrupted))
 	}
 	if tell == nil && known && e.Signal != nil && e.Signal.Told == nil && slices.ContainsFunc(candidates, func(row proto.Session) bool {
 		return e.Machine == row.MachineID && e.Session == row.SessionID && e.Rev == row.Rev
@@ -1504,7 +1498,7 @@ func (s *Service) watchTurn(ctx context.Context, t Todo, agents []proto.Session)
 			if skip || !s.machineFresh(row.MachineID) {
 				continue
 			}
-			looked := s.recoverTurn(recoveryCtx, t, row)
+			looked := s.recoverTurn(recoveryCtx, t, row, agents...)
 			if fallback && i == 0 && known && e.State == turnDone && !e.settled() && (e.Machine != row.MachineID || e.Session != row.SessionID) && (e.owed() || s.roundProofs(recoveryCtx, t, agents).Aborted(row)) {
 				// An aborted child stands for nothing: the agent whose turn the ledger has unjudged, or still owing, is looked at instead.
 				if j := slices.IndexFunc(agents, func(c proto.Session) bool { return c.MachineID == e.Machine && c.SessionID == e.Session }); j >= 0 {
@@ -1647,7 +1641,7 @@ func (s *Service) recoverUnjudgedResumed(ctx context.Context, t Todo, curRaw []p
 	}
 	agents, proofs := s.proveStoppedRound(ctx, cur, curRaw)
 	now := time.Now()
-	target, ok := roundbind.SelectRankedSession(agents, proofs.Rank)
+	target, ok := proofs.RecoverySession(agents)
 	if !ok || !s.taskAgentsSettledCurrent(cur, agents, gone) || slices.ContainsFunc(agents, func(c proto.Session) bool { return sessionBlocksResumed(ctx, s, c, now) }) {
 		return
 	}
@@ -1689,6 +1683,9 @@ func (s *Service) recoverUnjudgedResumed(ctx context.Context, t Todo, curRaw []p
 	}
 	resumeOrSeen := func(todo Todo, turn taskTurn) {
 		roundbind.ResumeOrSupersede(roundbind.TurnPredatesRound(end.At, roundOpens(todo, turn.Work)...), func() bool { return s.turnSeen(ctx, todo.ID, target, end, &turn) }, markLooked, func() { s.resumeTurn(ctx, todo, turn) })
+	}
+	if proofs.HandleCoveredPeer(target, end.Key, closed, closed && taskapp.TurnEndInterrupted(items), forAccept, func() { s.noteProofRowAt(target, conn, gen, true, roundbind.RoundEnd(items)) }, markLooked, markRec) {
+		return
 	}
 	if peer, yields := roundbind.EarlierEndYields(agents, &proofs, target, roundbind.RoundEnd(items), closed && matches && e.At.Before(resumedAt), s.machineProofEpoch, s.noteProofRowAt, s.roundPeerItems(ctx, t.ID)); closed && yields {
 		// A turn from before the round does not end it beside an agent interrupted within it (#42817): the settlement
@@ -1791,7 +1788,7 @@ func deferUnconfirmedListStart(ctx context.Context, s *Service, t Todo, mid, sid
 		})
 }
 func sessionBlocksResumed(ctx context.Context, s *Service, c proto.Session, now time.Time) bool {
-	return taskapp.SessionBlocksResumedRecovery(c, logicalrow.HasPendingInput(&c) || s.queuedFor(c.SessionID) > 0, limitTakenUp(c, now), transientRateLimited(c), s.endHeld(ctx, c.MachineID, c.SessionID))
+	return taskapp.SessionBlocksResumedRecovery(c, logicalrow.HasPendingInput(&c) || s.queuedFor(c.SessionID) > 0, limitwait.LimitTakenUp(c, now), models.TransientRateLimited(c), s.endHeld(ctx, c.MachineID, c.SessionID))
 }
 func readUnconfirmedTurn(ctx context.Context, s *Service, id string, c proto.Session) (string, bool, bool, bool, bool, bool, bool, []proto.Item) {
 	_, items, err := fetchLastTurns(ctx, s, c.MachineID, c.SessionID, 1)
@@ -1898,9 +1895,11 @@ func resumedNoNewWork(ctx context.Context, s *Service, t Todo) (func() bool, boo
 		},
 		s.sessionsMutedWithCompleteness, s.readNodeSession, s.machineFresh, s.machineProofEpoch, s.queuedFor,
 		func(c proto.Session) bool {
-			return limitTakenUp(c, time.Now()) || transientRateLimited(c) || s.endHeld(ctx, c.MachineID, c.SessionID)
+			return limitwait.LimitTakenUp(c, time.Now()) || models.TransientRateLimited(c) || s.endHeld(ctx, c.MachineID, c.SessionID)
 		},
-		func(c proto.Session) bool { return limitTakenUp(c, time.Now()) || transientRateLimited(c) },
+		func(c proto.Session) bool {
+			return limitwait.LimitTakenUp(c, time.Now()) || models.TransientRateLimited(c)
+		},
 		func(all []proto.Session, c proto.Session) bool { return s.taskAgentSettledIn(t, all, c) },
 		func(c proto.Session) ([]proto.Item, bool, string, time.Time, bool, bool, bool, bool) {
 			items, ok, key, endAt, closed, awaiting, interrupted := readResumedTurn(ctx, s, c)
@@ -2088,7 +2087,7 @@ func (s *Service) missingPendingTurnAgent(ctx context.Context, t Todo, agents []
 // and the signal. A turn the ledger has but that is not judged yet is judged (resumeTurn); one it has with no name
 // gets its name (sameUnnamed). looked: the row needs no second look while it stays as it is; false has the sweep try
 // again, later each time (the node did not answer, the task's agents did not all stop, the judgment did not land).
-func (s *Service) recoverTurn(ctx context.Context, t Todo, last proto.Session) (looked bool) {
+func (s *Service) recoverTurn(ctx context.Context, t Todo, last proto.Session, agents ...proto.Session) (looked bool) {
 	gen, conn := s.machineProofEpoch(last.MachineID)
 	items, read := s.lastTurnItems(ctx, last.MachineID, last.SessionID)
 	if !read || s.tasks.turns.judging.Stopped() { // stopped for good while it was read: the next service looks
@@ -2096,8 +2095,11 @@ func (s *Service) recoverTurn(ctx context.Context, t Todo, last proto.Session) (
 	}
 	end, closed := turnEndForSession(last, items)
 	interrupted := closed && taskapp.TurnEndInterrupted(items)
-	if interrupted && s.roundProofs(ctx, t, []proto.Session{last}).Releasable(last) {
-		s.noteProofRowAt(last, conn, gen, true, roundbind.RoundEnd(items)) // ranks it after a peer whose clean end can stand for the round
+	if interrupted {
+		_, settling := s.turnStartHeard(t.ID)
+		if done, ok := s.roundProofs(ctx, t, agents).HandleRecoveredInterruption(last, end.Key, settling, s.taskInboxRecipient(ctx, t.ID, last.MachineID, last.SessionID), func() { s.noteProofRowAt(last, conn, gen, true, roundbind.RoundEnd(items)) }, func() bool { return s.settleTurn(ctx, last.MachineID, last.SessionID, t.ID) != settleLater }); done {
+			return ok
+		}
 	}
 	b := &s.tasks.turns
 	b.mu.Lock()

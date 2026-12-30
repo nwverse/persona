@@ -389,7 +389,7 @@ func run(ctx context.Context, build update.Build, o runOptions) error {
 		// The messages held for a machine's Agents changed (devices held.go): its rows again, nothing else of a list.
 		HeldChanged: func(machine string) { svc.publishSessions(machine) },
 		NodeUpdateFailed: func(machine, name, from, target string) { // an automatic update failed for good (#24921): the owner is pushed
-			svc.deliverCard(cardNodeUpdateFailed, nodeupdate.FailedNotice(svc.lang(context.Background()), machine, name, from, target))
+			svc.deliverCardThen(cardNodeUpdateFailed, nodeupdate.FailedNotice(svc.lang(context.Background()), machine, name, from, target), nil)
 		},
 		// Manager-side checks appended to node.doctor / node.doctor.fix (execution_doctor.go).
 		DoctorChecks: func(ctx context.Context, machine string, lang i18n.Lang, fix bool) []devicewire.DoctorCheck {
@@ -475,11 +475,9 @@ func run(ctx context.Context, build update.Build, o runOptions) error {
 		ModuleAliasesChanged: bh.PublishManagerStatus,
 		EnableModule:         func(ctx context.Context, id string) error { return svc.moduleChanges.Enable(ctx, svc.store(), id) },
 		Store:                database, Build: build, ManagerID: o.ID, HubURL: hub, HubClient: httpClient, HubProofKey: extwire.ProofKey(token), HubRemote: deploy != "child",
-		WorkspaceTurns: func() extmgr.WorkspaceTurns {
-			return svc.workspaceTurns()
-		},
-		Logf: log.New(stderr, "extensions: ", log.LstdFlags).Printf,
-		Hub:  lazyHost{c: bh.Client, b: func() *BusHub { return bh }}, Devices: devs,
+		WorkspaceTurns: func() extmgr.WorkspaceTurns { return svc.workspaceTurns() },
+		Logf:           log.New(stderr, "extensions: ", log.LstdFlags).Printf,
+		Hub:            lazyHost{c: bh.Client, b: func() *BusHub { return bh }}, Devices: devs,
 		TranscriptionChanged: svc.transcriptionReadinessChanged,
 		TracksChanged:        svc.tracksChanged,
 		MCPToolsChanged:      svc.extensionToolsChanged,

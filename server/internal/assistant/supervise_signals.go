@@ -188,9 +188,10 @@ type superviseSignal struct {
 	Remedying          bool
 	InterruptAttempted bool `json:"interrupt_attempted,omitempty"`
 	// Failed-start event or stop reservation, independent of queue position.
-	Generation  time.Time `json:"generation,omitzero"`
-	failedClaim string
-	Detail, Ask string
+	Generation     time.Time `json:"generation,omitzero"`
+	failedClaim    string
+	Detail, Ask    string
+	RenderedDetail *string `json:"rendered_detail,omitempty"`
 	// AgentSendIncomplete records whether any target settled without a reply.
 	AgentSendIncomplete        bool                        `json:"agent_send_incomplete,omitempty"`
 	AgentSendTargets           []agentwait.ReplyWakeTarget `json:"agent_send_targets,omitempty"`
@@ -380,7 +381,7 @@ func (g superviseSignal) id() string {
 		WithRoute(mergeRepo, conflictPeer, inboxTo, leaderID, replyID).
 		WithFlags(hasTodoDelivery(g), len(g.Cards) > 0, g.inboxForwardFailed(), g.decisionHandback(), g.Kind == truth.Escalated,
 			g.Kind == sigParkedDue && strings.HasSuffix(g.Key, wakeRefusalSuffix) || g.Kind == sigOwnerWords || g.Kind == sigBgJobAlert || g.Kind == sigBgJobEscalated || g.Kind == sigBgJobCompleted || g.Kind == sigNeedsUserExternalInfo)
-	return supervisequeue.SignalSlotID(d, normalizePRKey)
+	return supervisequeue.SignalSlotID(d, taskapp.NormalizePRURL)
 }
 
 // own names g among those its task's Agents may have of one kind, which share a slot.
@@ -1963,7 +1964,7 @@ func (s *Service) superviseWatch(ctx context.Context, now time.Time) {
 	}
 	s.recoverOutsideDirectionDigests(ctx)
 	s.pruneAllStoppedDedup(ctx)
-	s.prunePRMergeWakes(ctx)
+	s.todos.markers.PruneMerged(ctx, s.todos.closedWakeIDs)
 	s.startParkWatchSweep(ctx, now)
 	s.startAgentWaitSweep(ctx, now)
 	s.sweepTodoAfterReady(ctx)

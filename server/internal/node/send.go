@@ -11,7 +11,7 @@ import (
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
-	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/node/workspace"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/telemetry"
@@ -132,7 +132,7 @@ func (n *Node) a2aInterruptBusy(ctx context.Context, id, kind string) error {
 		return n.interruptCodex(ctx, id)
 	}
 	if n.isAssistantSession(id) {
-		return n.interruptAssistantTarget(id, nodeassistant.Ref{})
+		return n.interruptAssistantTarget(id)
 	}
 	if (kind == "claude" || kind == "") && !n.canSteerClaude(id) {
 		return a2aBusy()
@@ -197,7 +197,7 @@ func (n *Node) send(ctx context.Context, id, text string, images []proto.Image, 
 		return err
 	}
 	telemetry.NodeSendOf(ctx).Mark("checkpoint_waited", true)
-	if exitCommand(text) {
+	if sessionexec.IsExitCommand(text) {
 		release := n.execution().Recovery().Take(id)
 		defer release()
 	}
@@ -278,7 +278,7 @@ func (n *Node) sendLocked(ctx context.Context, id, text string, images []proto.I
 		}
 	}
 	n.suggests.Drop(id)
-	if exitCommand(text) && len(images) == 0 && !n.isAssistantSession(id) && !n.runtimeAssistant(id) {
+	if sessionexec.IsExitCommand(text) && len(images) == 0 && !n.isAssistantSession(id) && !n.runtimeAssistant(id) {
 		return n.exitAgent(ctx, id)
 	}
 	pane, err := n.paneFor(ctx, id)

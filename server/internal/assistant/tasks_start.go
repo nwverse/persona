@@ -422,7 +422,7 @@ func (s *Service) startPlanWithReleaseOptions(ctx context.Context, id string, ed
 		}
 		return nil, errPlanNotOpen
 	}
-	s.clearPlanOverlapCache(p.ID)
+	s.tasks.overlaps.Forget(p.ID)
 	admitted = true
 	planOwners := map[string]Todo{}
 	planQueuedKeys := map[string]bool{}
@@ -1673,6 +1673,7 @@ func (s *Service) runPlanTaskStart(planID, conversation string, i int, t PlanTas
 			}
 		}
 		if err == nil {
+			s.stages().ClearSlimCloseoutSkip(s.canonical(mid), sid)
 			patchSettlementTask(s, ctx, planID, i, t, "record dispatch", func(pt *PlanTask) {
 				pt.Dispatch, pt.WorkspaceError = t.Dispatch, nil
 				pt.StartOpID, pt.startAttempt, pt.dispatchActionKey = "", nil, ""
@@ -2646,7 +2647,7 @@ func (s *Service) dismissPending(ctx context.Context, p *TaskPlan, covered map[i
 	}, func(row db.TaskPlanRow) {
 		*p = *planFromRow(row)
 		s.snapshotStale()
-		s.clearPlanOverlapCache(p.ID)
+		s.tasks.overlaps.Forget(p.ID)
 		s.publishTaskPlan(saved, p)
 	}, errPlanNotOpen)
 	if err != nil {
