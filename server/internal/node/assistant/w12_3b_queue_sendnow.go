@@ -20,7 +20,7 @@ type CodexSendNowDeps interface {
 	ThreadSnapshot() (thread, turnID, endedTurn string)
 	// TurnStarted records the turn Codex started and marks the conversation busy.
 	TurnStarted(id string)
-	CachedWant(thread string) ([]string, string, bool)
+	CachedWant(thread string) ([]string, string, bool, *QueueRecovery)
 	RememberTexts(thread string, texts []string, revision string)
 	RememberQueue(ctx context.Context, thread string)
 	// A missing steer receipt never authorizes deleting the queued input.
@@ -39,7 +39,7 @@ func CodexSendNow(ctx context.Context, call CodexQueueCallFunc, d CodexSendNowDe
 	// while removal is unconfirmed must keep delivered="unknown", not report
 	// "none" and invite another steer (#44285).
 	doubtID, doubtCID, steerUnknown := d.SendNowDoubt(thread)
-	cached, revision, fresh := d.CachedWant(thread)
+	cached, revision, fresh, recovery := d.CachedWant(thread)
 	entries, err := ListCodexQueue(ctx, call, thread)
 	if err != nil {
 		if doubtID != "" {
@@ -81,10 +81,22 @@ func CodexSendNow(ctx context.Context, call CodexQueueCallFunc, d CodexSendNowDe
 			}
 		}
 	}
+	if !activeTurn && !interrupted {
+		return queueRefusal("send_now_unsupported",
+			"the Codex turn just ended, so Send now cannot steer into it without starting a new turn", nil)
+	}
 	if activeTurn {
 		if perr := entry.SteerInputsValid(); perr != nil {
 			return perr
 		}
+	}
+	// Finish only the selected input's move before committing to a steer or
+	// start. Its surviving ID also owns any subsequent delivery doubt.
+	entry, err = recovery.prepareSend(ctx, call, d, thread, entries)
+	if err != nil {
+		return err
+	}
+	if activeTurn {
 		steerFields := map[string]any{
 			"threadId":       thread,
 			"expectedTurnId": turnID,
@@ -129,12 +141,6 @@ func CodexSendNow(ctx context.Context, call CodexQueueCallFunc, d CodexSendNowDe
 		return nil
 	}
 
-	// No running turn. Codex pauses auto-drain only after an interrupted turn; a normally
-	// completed turn already drained its queue, so there is nothing safe to start here.
-	if !interrupted {
-		return queueRefusal("send_now_unsupported",
-			"the Codex turn just ended, so Send now cannot steer into it without starting a new turn", nil)
-	}
 	var started struct {
 		Turn struct {
 			ID string `json:"id"`

@@ -192,3 +192,50 @@ func RefreshCodexQueue[R any](cache *codexqueue.WireCache[R], remote R, thread s
 		return r.snapshot(context.Background(), call, thread)
 	}, func(R, []string) { notify() })
 }
+
+// prepareSend runs under Begin. A pending delete can still land after
+// steering, so never steer one row and leave its peer for normal drain.
+func (r *QueueRecovery) prepareSend(ctx context.Context, call CodexQueueCallFunc, d CodexSendNowDeps, thread string, entries []CodexQueueEntry) (CodexQueueEntry, error) {
+	head := entries[0]
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for i, m := range r.moves {
+		if m.thread != thread || !m.bind(entries) || (head.ID() != m.original && head.ID() != m.copyID) {
+			continue
+		}
+		drop, keep := m.copyID, m.original
+		if m.target == removeOriginal {
+			drop, keep = keep, drop
+		}
+		refuse := func() (CodexQueueEntry, error) {
+			return CodexQueueEntry{}, queueRefusal("queue_edit_in_doubt", "Check the queue before sending this message.", map[string]any{"position": "1"})
+		}
+		if !codexQueueHasID(entries, keep) {
+			// The head may itself be awaiting withdrawal after consumption.
+			return refuse()
+		}
+		if codexQueueHasID(entries, drop) {
+			// Pin this direction even when the delete reply is lost.
+			if m.target == rollbackMove {
+				m.target = removeCopy
+			}
+			if deleted, err := deleteQueueEntry(ctx, call, thread, drop); err != nil || !deleted {
+				return refuse()
+			}
+			after, err := ListCodexQueue(ctx, call, thread)
+			if err != nil || codexQueueHasID(after, drop) || CodexQueueRevision(thread, after) == "" {
+				return refuse()
+			}
+			rememberCodexQueueTexts(d, thread, after)
+			entries = after
+		}
+		for _, entry := range entries {
+			if entry.ID() == keep {
+				r.moves = slices.Delete(r.moves, i, i+1)
+				return entry, nil
+			}
+		}
+		return refuse()
+	}
+	return head, nil
+}

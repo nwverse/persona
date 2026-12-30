@@ -55,8 +55,9 @@ func (d w123SendNowDeps) TurnStarted(id string) {
 	d.p.QueuedTurnStarted()
 }
 
-func (d w123SendNowDeps) CachedWant(thread string) ([]string, string, bool) {
-	return d.n.codexQueues.CachedRevision(thread, time.Now(), codexQueueCacheTTL)
+func (d w123SendNowDeps) CachedWant(thread string) ([]string, string, bool, *nodeassistant.QueueRecovery) {
+	texts, revision, fresh := d.n.codexQueues.CachedRevision(thread, time.Now(), codexQueueCacheTTL)
+	return texts, revision, fresh, d.c.QueueRecovery()
 }
 
 func (d w123SendNowDeps) RememberTexts(thread string, texts []string, revision string) {
