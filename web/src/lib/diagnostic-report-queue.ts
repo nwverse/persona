@@ -86,9 +86,7 @@ function mergeEntries(maxEntries: number, ...lists: PendingDiagnostic[][]): Pend
       byDedupe.set(entry.dedupeKey, entry);
     }
   }
-  return [...byIdentity.values()]
-    .sort((a, b) => a.queuedAt - b.queuedAt || a.id.localeCompare(b.id))
-    .slice(-maxEntries);
+  return [...byIdentity.values()].slice(-maxEntries);
 }
 
 export class DiagnosticReportQueue {
