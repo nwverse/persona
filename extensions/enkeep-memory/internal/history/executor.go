@@ -303,6 +303,18 @@ type ExecReport struct {
 	// SkippedByRefusal counts units permanently skipped and acknowledged after a
 	// content-policy refusal so later rounds never retry the refused input.
 	SkippedByRefusal int `json:"skipped_by_refusal,omitempty"`
+	// SkippedMissingDay counts units durably skipped because KB.ReadDay returned
+	// ErrDayNotFound.
+	SkippedMissingDay int `json:"skipped_missing_day,omitempty"`
+	// SkippedBotChat counts bot conversations (meta.Kind == "bot") durably
+	// skipped before ranking or model calls.
+	SkippedBotChat int `json:"skipped_bot_chat,omitempty"`
+	// SkippedNoOwnerGroup counts group conversations where resolved owner
+	// attribution confirmed zero owner turns.
+	SkippedNoOwnerGroup int `json:"skipped_no_owner_group,omitempty"`
+	// SkippedShortFragment counts units whose visible message body is empty or
+	// below MinHistoryBodyRunes.
+	SkippedShortFragment int `json:"skipped_short_fragment,omitempty"`
 	Scanned          int `json:"scanned"`
 	Planned          int `json:"planned"`
 	Processed        int `json:"processed"`
@@ -498,6 +510,10 @@ func RunExecute(ctx context.Context, deps ExecDeps) (*ExecReport, error) {
 			ExcludedByChatMetaError: rep.ExcludedByChatMetaError,
 			SkippedByPrivacy:        rep.SkippedByPrivacy,
 			SkippedUnsafeArchive:    rep.SkippedUnsafeArchive,
+			SkippedMissingDay:       rep.SkippedMissingDay,
+			SkippedBotChat:          rep.SkippedBotChat,
+			SkippedNoOwnerGroup:     rep.SkippedNoOwnerGroup,
+			SkippedShortFragment:    rep.SkippedShortFragment,
 			Processed:               rep.Processed,
 			Replayed:                rep.Replayed,
 			ModelCalls:              rep.ModelCalls,
@@ -726,6 +742,13 @@ func RunExecute(ctx context.Context, deps ExecDeps) (*ExecReport, error) {
 	policySkipped := make(map[string]bool)
 	scanPrivacySkips := 0
 	scanUnsafeArchiveSkips := 0
+	scanMissingDaySkips := 0
+	scanShortFragmentSkips := 0
+	recordTerminalSkip := func(it QueueItem, reason string) {
+		if serr := queue.Skip(it, reason); serr != nil {
+			addError("skip queue item %s (%s): %v", QueueKey(it.Chat, it.Day, it.Fingerprint), reason, serr)
+		}
+	}
 	recordSkip := func(it QueueItem, reason string) {
 		if guardID == "" {
 			return
@@ -741,6 +764,12 @@ func RunExecute(ctx context.Context, deps ExecDeps) (*ExecReport, error) {
 		key := QueueKey(it.Chat, it.Day, it.Fingerprint)
 		day, derr := deps.KB.ReadDay(ctx, it.Chat, it.Day)
 		if derr != nil {
+			if errors.Is(derr, ErrDayNotFound) {
+				recordTerminalSkip(it, SkipReasonMissingDay)
+				policySkipped[key] = true
+				scanMissingDaySkips++
+				continue
+			}
 			addError("scan day for priority %s/%s: %v", it.Chat, it.Day, derr)
 			signals[key] = QueuePrioritySignal{}
 			continue
@@ -779,6 +808,12 @@ func RunExecute(ctx context.Context, deps ExecDeps) (*ExecReport, error) {
 				}
 			}
 		}
+		if visibleBodyRunes(messages) < MinHistoryBodyRunes {
+			recordTerminalSkip(it, SkipReasonShortFragment)
+			policySkipped[key] = true
+			scanShortFragmentSkips++
+			continue
+		}
 		text := strings.Join(CanonicalDayLines(messages), "\n")
 		sig := ScanEventSignals(text)
 		ps := QueuePrioritySignal{
@@ -809,6 +844,8 @@ func RunExecute(ctx context.Context, deps ExecDeps) (*ExecReport, error) {
 	ranked := RankQueueDetailed(rankWindow, signalFn, cfg.EventPriorityEnabled)
 	rep.SkippedByPrivacy += scanPrivacySkips
 	rep.SkippedUnsafeArchive += scanUnsafeArchiveSkips
+	rep.SkippedMissingDay += scanMissingDaySkips
+	rep.SkippedShortFragment += scanShortFragmentSkips
 	if len(ranked) > cfg.MaxUnitsPerRun {
 		ranked = ranked[:cfg.MaxUnitsPerRun]
 	}
@@ -824,6 +861,9 @@ func RunExecute(ctx context.Context, deps ExecDeps) (*ExecReport, error) {
 	var privacySkips atomic.Int64
 	var unsafeArchiveSkips atomic.Int64
 	var refusalSkips atomic.Int64
+	var missingDaySkips atomic.Int64
+	var botChatSkips atomic.Int64
+	var noOwnerGroupSkips atomic.Int64
 	var memPeak atomic.Int64
 	var memYields atomic.Int64
 	memPeak.Store(rep.MemoryPeakMiB)
@@ -969,6 +1009,15 @@ func RunExecute(ctx context.Context, deps ExecDeps) (*ExecReport, error) {
 			var derr error
 			day, derr = deps.KB.ReadDay(ctx, it.Chat, it.Day)
 			if derr != nil {
+				if errors.Is(derr, ErrDayNotFound) {
+					commitMu.Lock()
+					recordTerminalSkip(it, SkipReasonMissingDay)
+					commitMu.Unlock()
+					oc.Status = "skipped"
+					oc.Reason = SkipReasonMissingDay
+					missingDaySkips.Add(1)
+					return oc
+				}
 				// Fail closed: without a fresh look at the source lines, neither
 				// an old archive nor a fresh request can be proven safe.
 				oc.Status = "error"
@@ -1044,6 +1093,15 @@ func RunExecute(ctx context.Context, deps ExecDeps) (*ExecReport, error) {
 				var derr error
 				day, derr = deps.KB.ReadDay(ctx, it.Chat, it.Day)
 				if derr != nil {
+					if errors.Is(derr, ErrDayNotFound) {
+						commitMu.Lock()
+						recordTerminalSkip(it, SkipReasonMissingDay)
+						commitMu.Unlock()
+						oc.Status = "skipped"
+						oc.Reason = SkipReasonMissingDay
+						missingDaySkips.Add(1)
+						return oc
+					}
 					oc.Status = "error"
 					oc.Error = derr.Error()
 					return oc
@@ -1051,8 +1109,21 @@ func RunExecute(ctx context.Context, deps ExecDeps) (*ExecReport, error) {
 			}
 			// One shared provenance value feeds BOTH the model input and the
 			// archive row below (same source as the live evidence stamping).
+			meta, metaErr := chatNames.resolveMeta(ctx, it.Chat)
+			if reason := checkChatStructuralAdmission(ctx, it, day.Messages, meta, metaErr == nil, speakerCtx); reason != "" {
+				commitMu.Lock()
+				recordTerminalSkip(it, reason)
+				commitMu.Unlock()
+				oc.Status = "skipped"
+				oc.Reason = reason
+				if reason == SkipReasonBotChat {
+					botChatSkips.Add(1)
+				} else if reason == SkipReasonNoOwnerGroup {
+					noOwnerGroupSkips.Add(1)
+				}
+				return oc
+			}
 			prov = archiveProvenance(ctx, deps, it, day)
-			meta, _ := chatNames.resolveMeta(ctx, it.Chat)
 			if len(cfg.PrivacyKeywords) > 0 {
 				privacy.DisplayName = meta.Name
 			}
@@ -1372,6 +1443,9 @@ dispatch:
 	rep.SkippedByPrivacy += int(privacySkips.Load())
 	rep.SkippedUnsafeArchive += int(unsafeArchiveSkips.Load())
 	rep.SkippedByRefusal += int(refusalSkips.Load())
+	rep.SkippedMissingDay += int(missingDaySkips.Load())
+	rep.SkippedBotChat += int(botChatSkips.Load())
+	rep.SkippedNoOwnerGroup += int(noOwnerGroupSkips.Load())
 	rep.MemoryPeakMiB = memPeak.Load()
 	rep.MemoryYields = int(memYields.Load())
 	if ys.stopped() && rep.YieldReason == "" {
