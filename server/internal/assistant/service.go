@@ -101,6 +101,8 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/sessionauth"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistant/settings/processpolicy"
+	"github.com/nwverse/persona/server/internal/assistant/settings/standing"
+	"github.com/nwverse/persona/server/internal/assistant/settings/toolbudget"
 	"github.com/nwverse/persona/server/internal/assistant/setuproutes"
 	"github.com/nwverse/persona/server/internal/assistant/suggestnext"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
@@ -422,7 +424,7 @@ type Service struct {
 	kernel             *seam.Registry
 	routing            *seam.Kernel
 	standingJudgeModel jsonModel                            // nil: the configured agent.delegate model; tests can supply a deterministic model.
-	standingMu         sync.Mutex                           // standing_authorizations.go: revocation and automatic answers serialize
+	standing           standing.Book                        // standing authorizations and communication settings serialize through their owner
 	oneShot            approvaldurable.CompositeOneShotBook // composite one-shot bot group send approvals (approvaldurable)
 	// rules: the answers to suggested rules, and the last count of what earns one (rule_suggest.go).
 	rules ruleSuggestState
@@ -825,7 +827,7 @@ func New(o Options) *Service {
 	if _, ok := s.store().(logicalhistory.LogicalConversationStore); ok && s.devs != nil {
 		s.devs = logicalhistory.NewLogicalDevices(s.devs, s.logicalHistory())
 	}
-	s.fleet.telemetry = tooltelemetry.New(s.id, func() tooltelemetry.Database { return tooltelemetry.DatabaseOf(s.store()) }, s.logf).WithToolBudgets(func(ctx context.Context) assistantwire.ToolBudgets { return s.settings(ctx).ToolBudgets })
+	s.fleet.telemetry = tooltelemetry.New(s.id, func() tooltelemetry.Database { return tooltelemetry.DatabaseOf(s.store()) }, s.logf).WithToolBudgets(func(ctx context.Context) toolbudget.Settings { return s.settings(ctx).ToolBudgets })
 	s.prefs.mcpLanguage = s.toolLanguage(context.Background())
 	s.commandGate = commandgate.New(commandGateHost{s}, s.mcpChanges.Notify)
 	// The kept old keys too while a rotation keeps them (keyrotate.go).
@@ -1822,7 +1824,7 @@ func (s *Service) seedBookSessionViews(ctx context.Context, cfg Settings) (map[s
 		pick.Pinned = pinned[id]
 		view(id, p.MachineID).ModelPick = pick
 	}
-	convpins.ApplyPlacementViews(views, view, cfg.AgentConversations, cfg.Main, cfg.BackgroundSupervisor, activeIDs, validSessionID)
+	convpins.ApplyPlacementViews(views, view, cfg.Lists.Placements(), cfg.Main, cfg.BackgroundSupervisor, activeIDs, validSessionID)
 	return views, view, titles, partial
 }
 
@@ -1940,7 +1942,7 @@ func (s *Service) UserSpokeMessage(ctx context.Context, r SessionRef, text, clie
 	// A supervisor / direction conversation is never a task's active worker session, so the
 	// Agent-chat path above finds nothing for it. Settle the needs_user cards it supervises by
 	// reverse lookup instead (decision_supervisor_reply.go). Provenance-marked input is ignored.
-	if s.activeTodoOf(r.MachineID, r.SessionID) == "" {
+	if s.ActiveTodoOf(r.MachineID, r.SessionID) == "" {
 		s.supervisorDecisionSpoke(ctx, r, time.Now(), text, clientMsgID)
 	}
 	s.ownerHeard(r.SessionID)

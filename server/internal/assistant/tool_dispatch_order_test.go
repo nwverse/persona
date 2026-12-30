@@ -13,7 +13,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistant/meetingbook"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
@@ -27,7 +26,6 @@ var nextRunRe = regexp.MustCompile(`next \d{2}-\d{2} \d{2}:\d{2} [A-Z][a-z]{2}`)
 func dispatchOrderHarness(t *testing.T, state string) (*dispatchPolicyHarness, *memStore, context.Context, string) {
 	t.Helper()
 	st, ctx := &memStore{}, t.Context()
-	mustDo(t, st.PutSetting(ctx, meetingbook.WriterSettingKey, meetingbook.WriterSetting{Mode: meetingbook.WriterCandidate}))
 	d := newDispatchPolicyHarnessOn(t, st)
 	self := d.sideID
 	d.s.originSet(ctx, "server", self, OriginUser, "", "")
@@ -56,7 +54,7 @@ func dispatchOrderHarness(t *testing.T, state string) (*dispatchPolicyHarness, *
 			d.s.meetingHooks().TurnStarted("server", self, true)
 		case "policy":
 			self = d.patrolID
-			d.putPolicy(t, &DispatchPolicy{Rules: []DispatchRule{{ConversationClass: dispatchClassScheduled, Deny: []string{dispatchActionTaskPlan}, Message: "Write the finding into the matching leader's requirement-pool file instead."}}})
+			d.putPolicy(t, `{"rules":[{"conversation_class":"scheduled","deny":["task_plan"],"message":"Write the finding into the matching leader's requirement-pool file instead."}]}`)
 		case "compact": // the main conversation's
 			self = d.mainID
 			setSettings(t, d.s, func(v *Settings) {

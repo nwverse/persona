@@ -23,7 +23,8 @@ const (
 	personalItemsRel  = "modules/personal-todos/items"
 )
 
-// errOwnerRowsNotHonored marks a task-list answer from a peer that ignored include=owner_rows.
+// errOwnerRowsNotHonored marks a task-list answer from a peer that ignored include=owner_rows. Servers from v0.18 to
+// v0.22 ignore unknown includes and answer 200 with core tasks only; their complete ledger is /api/v1/todos.
 var errOwnerRowsNotHonored = errors.New("任务列表未确认 owner_rows 能力")
 
 func errorFields(body []byte) (code, message string) {
@@ -64,10 +65,11 @@ func (c *Client) todoPrefix() string {
 }
 
 // routeGenerationAbsent reports whether the hub lacks the planning task list contract. Only a
-// pre-handler absent route or the exact 400 invalid_task_include rejection permits the legacy read;
-// a present route with incomplete planning data is a hard error and must not be masked by fallback.
+// pre-handler absent route, the exact 400 invalid_task_include rejection or an answer without the
+// owner-rows marker permits the legacy read; a marked answer with incomplete planning data is a hard
+// error and must not be masked by fallback.
 func routeGenerationAbsent(err error) bool {
-	if ext.IsExtensionRouteAbsent(err) {
+	if ext.IsExtensionRouteAbsent(err) || errors.Is(err, errOwnerRowsNotHonored) {
 		return true
 	}
 	var he *ext.HubHTTPError
@@ -204,12 +206,12 @@ func (c *Client) snapshotTasks(ctx context.Context) (TodoSnapshot, error) {
 			q.Set("cursor", cursor)
 		}
 		var out taskPage
-		res, err := c.getJSON(ctx, http.MethodGet, tasksPath+"?"+q.Encode(), nil, &out)
+		header, err := c.getJSON(ctx, http.MethodGet, tasksPath+"?"+q.Encode(), nil, &out)
 		if err != nil {
 			return TodoSnapshot{}, err
 		}
-		if res.Header.Get(ext.TaskOwnerRowsHeader) != "1" {
-			return TodoSnapshot{}, fmt.Errorf("%w: %v", ErrTodoIncomplete, errOwnerRowsNotHonored)
+		if header.Get(ext.TaskOwnerRowsHeader) != "1" {
+			return TodoSnapshot{}, errOwnerRowsNotHonored
 		}
 		for _, raw := range out.Tasks {
 			var row struct {
@@ -278,8 +280,9 @@ func (c *Client) listPersonalItems(ctx context.Context) ([]json.RawMessage, erro
 	return out.Items, nil
 }
 
-// getJSON performs a read and returns the response so callers can inspect headers.
-func (c *Client) getJSON(ctx context.Context, method, path string, query url.Values, out any) (*http.Response, error) {
+// getJSON performs a read and returns the response headers; the body is always closed
+// here so ownership never transfers to callers.
+func (c *Client) getJSON(ctx context.Context, method, path string, query url.Values, out any) (http.Header, error) {
 	if query == nil {
 		query = url.Values{}
 	}
@@ -303,21 +306,21 @@ func (c *Client) getJSON(ctx context.Context, method, path string, query url.Val
 	defer res.Body.Close()
 	raw, err := io.ReadAll(io.LimitReader(res.Body, 16<<20+1))
 	if err != nil {
-		return res, err
+		return res.Header, err
 	}
 	if len(raw) > 16<<20 {
-		return res, errors.New("Hub 响应超过 16 MiB 安全上限")
+		return res.Header, errors.New("Hub 响应超过 16 MiB 安全上限")
 	}
 	if res.StatusCode/100 != 2 {
 		code, message := errorFields(raw)
-		return res, &ext.HubHTTPError{Method: method, Path: path, StatusCode: res.StatusCode, Code: code, Message: message, Body: bytes.TrimSpace(raw)}
+		return res.Header, &ext.HubHTTPError{Method: method, Path: path, StatusCode: res.StatusCode, Code: code, Message: message, Body: bytes.TrimSpace(raw)}
 	}
 	if out != nil {
 		if err := json.Unmarshal(raw, out); err != nil {
-			return res, err
+			return res.Header, err
 		}
 	}
-	return res, nil
+	return res.Header, nil
 }
 
 // GetTodo reads one row from the domain it belongs to. The task route is tried first; a business
@@ -518,14 +521,14 @@ func updateTodoMap(req ext.UpdateTodoRequest) map[string]any {
 	return body
 }
 
-// endOfLocalDay is the next calendar day minus one second in the hub timezone, avoiding a 24h
-// assumption across DST.
+// endOfLocalDay is 23:59:59 of the day in the hub timezone. It is built from the date, because a
+// zone that changes clocks at midnight has days without a 00:00 to count from.
 func endOfLocalDay(zone *time.Location, day string) (time.Time, error) {
-	when, err := time.ParseInLocation(time.DateOnly, day, zone)
+	when, err := time.Parse(time.DateOnly, day)
 	if err != nil {
 		return time.Time{}, err
 	}
-	return when.AddDate(0, 0, 1).Add(-time.Second), nil
+	return time.Date(when.Year(), when.Month(), when.Day(), 23, 59, 59, 0, zone), nil
 }
 
 func taskUpdateBody(req ext.UpdateTodoRequest, zone *time.Location) (ext.UpdateTaskRequest, error) {

@@ -250,9 +250,10 @@ func (s *Service) decisionConclusionCard(ctx context.Context, t Todo, a acceptan
 
 	var deadlineLine string
 	if a.AcceptedAt.IsZero() {
-		if d := askDeadlineText(&a, l, loc, time.Now(), t.Agents); d != "" && a.AgentReply == nil {
+		waits := s.directionDecisionWaits(ctx, a.WhyOwner)
+		if d := askDeadlineText(&a, l, loc, time.Now(), t.Agents, waits); d != "" && a.AgentReply == nil {
 			deadlineLine = d
-		} else if neverTaken(&a) {
+		} else if a.NeverTaken(waits, optionFollowUpMessage(&a, 0) != nil) {
 			deadlineLine = i18n.T(l, "assistant-reports.decision_never_default")
 		}
 	}
@@ -472,10 +473,10 @@ type conclusionInput struct {
 }
 
 // ownerResultNotice uses the ordinary conversation feed, which keeps notices outside supervision folds.
-func (s *Service) ownerResultNotice(ctx context.Context, t Todo, result string) *FeedItem {
+func (s *Service) ownerResultNotice(ctx context.Context, t Todo, result string) *assistantwire.FeedItem {
 	title := i18n.T(s.lang(ctx), "assistant-reports.verdict_title", i18n.Args{"task": clip(oneLine(t.Title), 80)})
 	body, _ := json.Marshal(noticeBody{Text: title + "\n" + clip(result, 2000)})
-	return new(feedwindow.Anchored(ctx, FeedItem{ID: "feed_" + randomHex(8), Conversation: cmp.Or(t.Origin, supervisorOf(t)), Kind: feedNotice, Ref: t.ID, Body: body}))
+	return new(feedwindow.Anchored(ctx, assistantwire.FeedItem{ID: "feed_" + randomHex(8), Conversation: cmp.Or(t.Origin, supervisorOf(t)), Kind: feedNotice, Ref: t.ID, Body: body}))
 }
 
 // askConclusion keeps supervised task t's conclusion as its ask and posts its card when the bot can; true when the card
@@ -659,6 +660,7 @@ func (s *Service) conclusionLink(ctx context.Context, t Todo, in conclusionInput
 // supersession note (#13112).
 func (s *Service) supersedeDecision(ctx context.Context, id, reason string) {
 	ended, ok := s.accept.Supersede(ctx, id, clip(oneLine(strings.TrimSpace(reason)), 300))
+	releaseExecuteWakeTodo(s, id)
 	if !ok {
 		return
 	}
