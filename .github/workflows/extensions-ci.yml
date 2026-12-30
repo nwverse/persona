@@ -161,8 +161,7 @@ jobs:
   guards:
     name: Extension repository guards
     needs: [select]
-    # Run the CPU-intensive race scans away from concurrent extension checkouts.
-    runs-on: ubuntu-latest
+    runs-on: persona-linux-fast
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
