@@ -7,6 +7,7 @@ import (
 	"io"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1700,8 +1701,96 @@ func TestReconnectConvergenceTransitionsRapid(t *testing.T) {
 	h.opts.Store = store
 	origHandler := n.peer.OnRequest
 
+	type confirmAttempt struct {
+		run          *deployRun
+		workerOwned  bool
+		disconnected bool
+		competing    bool
+		acked        bool
+		err          error
+	}
+	type reconnectTrial struct {
+		mu           sync.Mutex
+		wg           sync.WaitGroup
+		active       bool
+		workerRun    *deployRun
+		attempts     []confirmAttempt
+		peerSwitch   bool
+		concurrent   bool
+		confirmErr   bool
+		origResponse func(context.Context, string, json.RawMessage) (any, error)
+	}
+
+	var activeTrial atomic.Pointer[reconnectTrial]
+	n.peer.OnRequest = func(c context.Context, method string, params json.RawMessage) (any, error) {
+		trial := activeTrial.Load()
+		if trial == nil {
+			return origHandler(c, method, params)
+		}
+		trial.wg.Add(1)
+		defer trial.wg.Done()
+		if method != "node.update.confirm" {
+			return origHandler(c, method, params)
+		}
+		trial.mu.Lock()
+		isActive := trial.active
+		peerSwitch := trial.peerSwitch
+		concurrent := trial.concurrent
+		confirmErr := trial.confirmErr
+		trial.mu.Unlock()
+		if !isActive {
+			return nil, errors.New("stale trial request")
+		}
+		m.mu.Lock()
+		capturedRun := m.deployRun
+		workerOwned := m.deploying && capturedRun != nil
+		m.mu.Unlock()
+		if workerOwned {
+			trial.mu.Lock()
+			if trial.workerRun == nil {
+				trial.workerRun = capturedRun
+			}
+			trial.mu.Unlock()
+		}
+		attempt := confirmAttempt{
+			run:         capturedRun,
+			workerOwned: workerOwned,
+		}
+		if peerSwitch {
+			m.mu.Lock()
+			m.online = false
+			m.mu.Unlock()
+			attempt.disconnected = true
+		}
+		if concurrent && !workerOwned {
+			// On synchronous reconciliation paths, the caller does not own m.deploying;
+			// flipping it to true models a competing deploy starting during confirm.
+			// On resumed post-commit worker paths, the worker already owns m.deploying,
+			// so flipping it again does not start a second deploy.
+			m.mu.Lock()
+			m.deploying = true
+			m.mu.Unlock()
+			attempt.competing = true
+		}
+		if confirmErr {
+			attempt.err = errors.New("confirm refused")
+			trial.mu.Lock()
+			trial.attempts = append(trial.attempts, attempt)
+			trial.mu.Unlock()
+			return nil, attempt.err
+		}
+		res, err := origHandler(c, method, params)
+		attempt.err = err
+		attempt.acked = err == nil
+		trial.mu.Lock()
+		trial.attempts = append(trial.attempts, attempt)
+		trial.mu.Unlock()
+		return res, err
+	}
+
 	rapid.Check(t, func(rt *rapid.T) {
-		ctx := t.Context()
+		trialCtx, cancelTrial := context.WithCancel(t.Context())
+		defer cancelTrial()
 
 		hubVer := "v2-current"
 		h.mu.Lock()
@@ -1788,79 +1877,62 @@ func TestReconnectConvergenceTransitionsRapid(t *testing.T) {
 		m.online = true
 		peer := m.peer
 		m.mu.Unlock()
-		if err := m.saveDeployRecord(ctx, initialRec); err != nil {
+		if err := m.saveDeployRecord(trialCtx, initialRec); err != nil {
 			rt.Fatal(err)
 		}
 
-		var (
-			confirmMu                 sync.Mutex
-			confirmCalls              int
-			confirmAcked              bool
-			workerOwnedConfirm        bool
-			peerDisconnectedInConfirm bool
-		)
-		n.peer.OnRequest = func(c context.Context, method string, params json.RawMessage) (any, error) {
-			if method == "node.update.confirm" {
-				m.mu.Lock()
-				alreadyDeploying := m.deploying && m.deployRun != nil
-				m.mu.Unlock()
-				confirmMu.Lock()
-				confirmCalls++
-				if alreadyDeploying {
-					workerOwnedConfirm = true
-				}
-				confirmMu.Unlock()
-				if peerSwitchedDuringConfirm {
-					m.mu.Lock()
-					m.online = false
-					m.mu.Unlock()
-					confirmMu.Lock()
-					peerDisconnectedInConfirm = true
-					confirmMu.Unlock()
-				}
-				if concurrentDeploy && !alreadyDeploying {
-					// On synchronous reconciliation paths, the caller does not own m.deploying;
-					// flipping it to true models a competing deploy starting during confirm.
-					// On resumed post-commit worker paths, the worker already owns m.deploying,
-					// so flipping it again does not start a second deploy.
-					m.mu.Lock()
-					m.deploying = true
-					m.mu.Unlock()
-				}
-				if confirmErr {
-					return nil, errors.New("confirm refused")
-				}
-				res, err := origHandler(c, method, params)
-				if err == nil {
-					confirmMu.Lock()
-					confirmAcked = true
-					confirmMu.Unlock()
-				}
-				return res, err
-			}
-			return origHandler(c, method, params)
+		trial := &reconnectTrial{
+			active:       true,
+			peerSwitch:   peerSwitchedDuringConfirm,
+			concurrent:   concurrentDeploy,
+			confirmErr:   confirmErr,
+			origResponse: origHandler,
 		}
+		activeTrial.Store(trial)
+		defer func() {
+			trial.mu.Lock()
+			trial.active = false
+			run := trial.workerRun
+			trial.mu.Unlock()
+			activeTrial.CompareAndSwap(trial, nil)
+			cancelTrial()
+			m.mu.Lock()
+			if m.deployRun != nil {
+				run = m.deployRun
+			}
+			m.mu.Unlock()
+			if run != nil {
+				_ = m.waitDeploy(context.Background(), run)
+			}
+			trial.wg.Wait()
+		}()
 
-		m.nodeUpdateConnected(ctx, peer, info)
+		m.nodeUpdateConnected(trialCtx, peer, info)
 
-		// Drain any background confirmation worker spawned by post-commit resume paths
-		// before starting the next property trial on the shared fixture.
+		// Capture the worker handle from either m.deployRun (if still running) or the
+		// node.update.confirm handler (if the worker already finished and cleared m.deployRun).
 		m.mu.Lock()
 		run := m.deployRun
 		m.mu.Unlock()
+		trial.mu.Lock()
+		if run == nil {
+			run = trial.workerRun
+		}
+		trial.mu.Unlock()
 		if run != nil {
-			_ = m.waitDeploy(ctx, run)
+			_ = m.waitDeploy(trialCtx, run)
 		}
 
-		confirmMu.Lock()
-		gotConfirmCalls := confirmCalls
-		gotConfirmAcked := confirmAcked
-		gotWorkerOwnedConfirm := workerOwnedConfirm
-		gotPeerDisconnectedInConfirm := peerDisconnectedInConfirm
-		confirmMu.Unlock()
+		// Snapshot per-call confirm records after the worker finishes.
+		trial.mu.Lock()
+		attempts := append([]confirmAttempt(nil), trial.attempts...)
+		if run == nil {
+			run = trial.workerRun
+		}
+		trial.mu.Unlock()
 
 		var saved nodeDeployRecord
-		found, err := store.Setting(ctx, m.deployRecordKey(), &saved)
+		found, err := store.Setting(trialCtx, m.deployRecordKey(), &saved)
 		if err != nil || !found {
 			rt.Fatalf("load saved record: found=%v err=%v", found, err)
 		}
@@ -1878,15 +1950,24 @@ func TestReconnectConvergenceTransitionsRapid(t *testing.T) {
 					rt.Fatalf("converged to succeeded despite peer disconnect or concurrent deploy: peerSwitched=%v concurrent=%v saved=%+v",
 						peerSwitchedDuringConfirm, concurrentDeploy, saved)
 				}
-			} else {
-				// Resumed post-commit workers own m.deploying themselves and converge once
-				// the target peer actually acknowledges node.update.confirm.
-				if gotConfirmCalls == 0 || !gotConfirmAcked {
-					rt.Fatalf("resumed worker converged to succeeded without acknowledged confirm: calls=%d acked=%v peerDisconnected=%v saved=%+v",
-						gotConfirmCalls, gotConfirmAcked, gotPeerDisconnectedInConfirm, saved)
+				for _, a := range attempts {
+					if a.workerOwned {
+						rt.Fatalf("synchronous path saw worker-owned confirm attempt: attempt=%+v saved=%+v", a, saved)
+					}
 				}
-				if !gotWorkerOwnedConfirm {
-					rt.Fatalf("resumed worker confirmed without owning deployment state: initial=%+v saved=%+v", initialRec, saved)
+			} else {
+				// Resumed post-commit workers own m.deploying themselves and converge only
+				// when the SAME worker-owned confirm call actually returned an ack (err == nil).
+				hasOwnedAck := false
+				for _, a := range attempts {
+					if a.workerOwned && a.run == run && a.acked && a.err == nil {
+						hasOwnedAck = true
+						break
+					}
+				}
+				if !hasOwnedAck {
+					rt.Fatalf("resumed worker converged to succeeded without worker-owned acknowledged confirm: run=%p attempts=%+v saved=%+v",
+						run, attempts, saved)
 				}
 			}
 			if recTarget != infoVer && (infoVer != hubVer || devHold) {
@@ -1982,17 +2063,26 @@ func TestReconnectConfirmOwnershipRegression(t *testing.T) {
 			mu          sync.Mutex
 			confirms    int
 			workerOwned bool
+			capturedRun *deployRun
+			confirmAck  bool
 		)
 		n.peer.OnRequest = func(c context.Context, method string, params json.RawMessage) (any, error) {
 			if method == "node.update.confirm" {
 				m.mu.Lock()
-				owned := m.deploying && m.deployRun != nil
+				run := m.deployRun
+				owned := m.deploying && run != nil
 				m.online = false
 				m.mu.Unlock()
+				res, err := origHandler(c, method, params)
 				mu.Lock()
 				confirms++
 				workerOwned = owned
+				if capturedRun == nil {
+					capturedRun = run
+				}
+				confirmAck = err == nil
 				mu.Unlock()
+				return res, err
 			}
 			return origHandler(c, method, params)
 		}
@@ -2002,6 +2092,11 @@ func TestReconnectConfirmOwnershipRegression(t *testing.T) {
 		m.mu.Lock()
 		run := m.deployRun
 		m.mu.Unlock()
+		mu.Lock()
+		if run == nil {
+			run = capturedRun
+		}
+		mu.Unlock()
 		if run == nil {
 			t.Fatal("expected resumed post-commit deploy worker")
 		}
@@ -2010,10 +2105,10 @@ func TestReconnectConfirmOwnershipRegression(t *testing.T) {
 		}
 
 		mu.Lock()
-		gotConfirms, gotOwned := confirms, workerOwned
+		gotConfirms, gotOwned, gotAck := confirms, workerOwned, confirmAck
 		mu.Unlock()
-		if gotConfirms != 1 || !gotOwned {
-			t.Fatalf("confirms=%d workerOwned=%v, want 1/true", gotConfirms, gotOwned)
+		if gotConfirms != 1 || !gotOwned || !gotAck {
+			t.Fatalf("confirms=%d workerOwned=%v ack=%v, want 1/true/true", gotConfirms, gotOwned, gotAck)
 		}
 		var saved nodeDeployRecord
 		found, err := store.Setting(ctx, m.deployRecordKey(), &saved)
@@ -2062,8 +2157,25 @@ func TestReconnectConfirmOwnershipRegression(t *testing.T) {
 			t.Fatal(err)
 		}
 
+		var (
+			mu          sync.Mutex
+			confirms    int
+			workerOwned bool
+			capturedRun *deployRun
+		)
 		n.peer.OnRequest = func(c context.Context, method string, params json.RawMessage) (any, error) {
 			if method == "node.update.confirm" {
+				m.mu.Lock()
+				run := m.deployRun
+				owned := m.deploying && run != nil
+				m.mu.Unlock()
+				mu.Lock()
+				confirms++
+				workerOwned = workerOwned || owned
+				if capturedRun == nil {
+					capturedRun = run
+				}
+				mu.Unlock()
 				return nil, errors.New("confirm refused")
 			}
 			return origHandler(c, method, params)
@@ -2074,16 +2186,121 @@ func TestReconnectConfirmOwnershipRegression(t *testing.T) {
 		m.mu.Lock()
 		run := m.deployRun
 		m.mu.Unlock()
+		mu.Lock()
+		if run == nil {
+			run = capturedRun
+		}
+		mu.Unlock()
 		if run == nil {
 			t.Fatal("expected resumed post-commit deploy worker")
 		}
 		if err := m.waitDeploy(ctx, run); err == nil {
 			t.Fatal("waitDeploy = nil, want failure on refused confirm")
 		}
+		mu.Lock()
+		gotConfirms, gotOwned := confirms, workerOwned
+		mu.Unlock()
+		if gotConfirms == 0 || !gotOwned {
+			t.Fatalf("confirms=%d workerOwned=%v, want >=1/true", gotConfirms, gotOwned)
+		}
+		var saved nodeDeployRecord
+		found, err := store.Setting(ctx, m.deployRecordKey(), &saved)
+		if err != nil || !found || saved.State != "failed" || !strings.Contains(saved.Error, "confirm refused") {
+			t.Fatalf("saved = %+v (found=%v err=%v), want failed with confirm refusal", saved, found, err)
+		}
+	})
+
+	t.Run("resumed switching worker stays failed when connection drops before confirm ack", func(t *testing.T) {
+		ctx := t.Context()
+		h, m, n, _ := linkedDeployFixture(t, kindLink)
+		store := newMemStore()
+		h.opts.Store = store
+		h.cfg.HubVersion = "v2-current"
+		h.cfg.AutoUpdateNodes = false
+		h.cfg.DevelopmentHold = true
+		n.target = "v1-older"
+		origHandler := n.peer.OnRequest
+
+		info := proto.NodeInfo{
+			OS:           "linux",
+			Arch:         "amd64",
+			Version:      "v1-older",
+			NodeUpdate:   true,
+			Protocol:     nodeproto.Version,
+			Capabilities: []string{nodeproto.Sessions, nodeproto.NodeUpdate, nodeproto.NodeInstance},
+			Instance:     &proto.NodeInstance{ID: "inst-new", PID: 202, StartedAt: time.Now().UTC()},
+		}
+		initialRec := nodeDeployRecord{
+			Target:           "v1-older",
+			From:             "v0-base",
+			State:            "queued",
+			Phase:            "switching",
+			TransactionID:    "tx-live",
+			Auto:             true,
+			RunnersBefore:    1,
+			PreviousInstance: "inst-prev",
+			At:               time.Now().UTC().Add(-time.Minute),
+		}
+		m.mu.Lock()
+		m.info = info
+		m.online = true
+		peer := m.peer
+		m.mu.Unlock()
+		if err := m.saveDeployRecord(ctx, initialRec); err != nil {
+			t.Fatal(err)
+		}
+
+		var (
+			mu          sync.Mutex
+			confirms    int
+			workerOwned bool
+			capturedRun *deployRun
+		)
+		n.peer.OnRequest = func(c context.Context, method string, params json.RawMessage) (any, error) {
+			if method == "node.update.confirm" {
+				m.mu.Lock()
+				run := m.deployRun
+				owned := m.deploying && run != nil
+				m.online = false
+				m.mu.Unlock()
+				mu.Lock()
+				confirms++
+				workerOwned = workerOwned || owned
+				if capturedRun == nil {
+					capturedRun = run
+				}
+				mu.Unlock()
+				return nil, errors.New("connection lost during confirm")
+			}
+			return origHandler(c, method, params)
+		}
+
+		m.nodeUpdateConnected(ctx, peer, info)
+
+		m.mu.Lock()
+		run := m.deployRun
+		m.mu.Unlock()
+		mu.Lock()
+		if run == nil {
+			run = capturedRun
+		}
+		mu.Unlock()
+		if run == nil {
+			t.Fatal("expected resumed post-commit deploy worker")
+		}
+		if err := m.waitDeploy(ctx, run); err == nil {
+			t.Fatal("waitDeploy = nil, want failure when peer disconnected before confirm ack")
+		}
+		mu.Lock()
+		gotConfirms, gotOwned := confirms, workerOwned
+		mu.Unlock()
+		if gotConfirms != 1 || !gotOwned {
+			t.Fatalf("confirms=%d workerOwned=%v, want 1/true", gotConfirms, gotOwned)
+		}
 		var saved nodeDeployRecord
 		found, err := store.Setting(ctx, m.deployRecordKey(), &saved)
 		if err != nil || !found || saved.State != "failed" {
-			t.Fatalf("saved = %+v (found=%v err=%v), want failed", saved, found, err)
+			t.Fatalf("saved = %+v (found=%v err=%v), want failed after unacknowledged disconnect", saved, found, err)
 		}
 	})
 
@@ -2138,21 +2355,35 @@ func TestReconnectConfirmOwnershipRegression(t *testing.T) {
 					t.Fatal(err)
 				}
 
+				var (
+					mu       sync.Mutex
+					confirms int
+					injected bool
+					ownedAny bool
+				)
 				n.peer.OnRequest = func(c context.Context, method string, params json.RawMessage) (any, error) {
 					if method == "node.update.confirm" {
 						m.mu.Lock()
 						owned := m.deploying && m.deployRun != nil
 						m.mu.Unlock()
-						if owned {
-							t.Errorf("synchronous cleanup unexpectedly ran under a deploy worker")
-						}
 						tc.mutate(m)
+						mu.Lock()
+						confirms++
+						injected = true
+						ownedAny = ownedAny || owned
+						mu.Unlock()
 					}
 					return origHandler(c, method, params)
 				}
 
 				m.nodeUpdateConnected(ctx, peer, info)
 
+				mu.Lock()
+				gotConfirms, gotInjected, gotOwned := confirms, injected, ownedAny
+				mu.Unlock()
+				if gotConfirms != 1 || !gotInjected || gotOwned {
+					t.Fatalf("confirms=%d injected=%v owned=%v, want 1/true/false", gotConfirms, gotInjected, gotOwned)
+				}
 				var saved nodeDeployRecord
 				found, err := store.Setting(ctx, m.deployRecordKey(), &saved)
 				if err != nil || !found || saved.State != "failed" || saved.Error != staleErr {
