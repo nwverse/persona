@@ -1010,9 +1010,12 @@ export function useTranscript(mid: string, sid: string, opts: {
         if (covered.current > 0) queueGapFill();
       }
     };
-    const clearPending = (nextHistory = "", throughTicket = Infinity) => {
+    const frameMatchesHistory = (frame: PendingFrame, targetHistory: string, dropUntagged: boolean) =>
+      frame.history ? frame.history === targetHistory : !dropUntagged;
+    const clearPending = (nextHistory = "", throughTicket = Infinity, keepHistory?: string, dropUntagged = false) => {
       replacementReplay = undefined;
-      pendingFrames = pendingFrames.filter(frame => frame.ticket > throughTicket);
+      pendingFrames = pendingFrames.filter((frame) =>
+        frame.ticket > throughTicket && (!keepHistory || frameMatchesHistory(frame, keepHistory, dropUntagged)));
       pendingItemCount = pendingFrames.reduce((count, frame) => count + frame.items.length, 0);
       pendingBytes = pendingFrames.reduce((count, frame) => count + frame.bytes, 0);
       pendingHistory = nextHistory || (pendingFrames.findLast(frame => frame.history)?.history ?? "");
@@ -1986,9 +1989,9 @@ export function useTranscript(mid: string, sid: string, opts: {
           frames = frames.map(frame => frame.ticket >= ticket ? frame : { ...frame, items: frame.items.filter(item => !pageIds.has(item.id)) });
         } else frames = frames.filter(frame => frame.ticket >= ticket);
       }
+      const dropUntagged = Boolean(p.history && (replacing.current || changed || (pendingHistory !== "" && pendingHistory !== p.history)));
       if (p.history) {
-        const dropUntagged = replacing.current || changed || (pendingHistory !== "" && pendingHistory !== p.history);
-        frames = frames.filter((frame) => frame.history ? frame.history === p.history : !dropUntagged);
+        frames = frames.filter((frame) => frameMatchesHistory(frame, p.history!, dropUntagged));
       }
       if (keepPushes && frames.length) {
         if (nextHasMore && windowFirstSeq !== undefined) {
@@ -2126,7 +2129,7 @@ export function useTranscript(mid: string, sid: string, opts: {
           emptyConfirmKey = confirmKey;
           const hadDelta = pendingDelta;
           const hadEnd = pendingEnd;
-          clearPending("", ticket);
+          clearPending("", ticket, dropUntagged ? p.history : undefined, dropUntagged);
           setNotLive(true);
           setReplacing(false);
           if (!latest.length) saveShown();
@@ -2188,7 +2191,7 @@ export function useTranscript(mid: string, sid: string, opts: {
         }
         const hadDelta = pendingDelta;
         const hadEnd = pendingEnd;
-        clearPending("", clearChanged ? undefined : ticket);
+        clearPending("", clearChanged ? undefined : ticket, dropUntagged ? p.history : undefined, dropUntagged);
         const startCovered = replace ? pageTo : Math.max(covered.current, pageTo);
         const { nextCovered, pendingGap } = isFallback
           ? { nextCovered: startCovered, pendingGap: false }

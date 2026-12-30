@@ -12,7 +12,7 @@ interface Pending {
   reject: (e: unknown) => void;
 }
 const calls: Pending[] = [];
-const listeners = new Map<string, { items?: (e: ItemsEvent) => void; reconnected?: () => void }>();
+const listeners = new Map<string, Set<{ items?: (e: ItemsEvent) => void; reconnected?: () => void }>>();
 
 vi.mock("../../lib/api", async (orig) => ({
   ...(await orig<typeof import("../../lib/api")>()),
@@ -22,9 +22,15 @@ vi.mock("../../lib/store", async (orig) => ({
   ...(await orig<typeof import("../../lib/store")>()),
   listenSession: (mid: string, sid: string, h: { items?: (e: ItemsEvent) => void; reconnected?: () => void }) => {
     const k = `${mid}/${sid}`;
-    listeners.set(k, h);
+    let set = listeners.get(k);
+    if (!set) {
+      set = new Set();
+      listeners.set(k, set);
+    }
+    set.add(h);
     return () => {
-      listeners.delete(k);
+      set.delete(h);
+      if (!set.size) listeners.delete(k);
     };
   },
   send: () => {},
@@ -47,6 +53,21 @@ function Probe({ sid }: { sid: string }) {
 }
 
 const render = (sid: string) => act(() => root.render(<Probe key={sid} sid={sid} />));
+let views: Record<string, Transcript> = {};
+function DualProbe({ sid }: { sid: string }) {
+  views.a = useTranscript("m", sid);
+  views.b = useTranscript("m", sid);
+  return null;
+}
+const renderDual = (sid: string) => act(() => root.render(<DualProbe key={sid} sid={sid} />));
+async function answerAt(index: number, page: ItemsPage) {
+  expect(calls.length).toBeGreaterThan(index);
+  const [c] = calls.splice(index, 1);
+  await act(async () => {
+    c.resolve(page);
+    await vi.dynamicImportSettled();
+  });
+}
 const item = (id: string, seq: number, text = id, role: Item["role"] = "assistant"): Item => ({
   id,
   seq,
@@ -56,7 +77,7 @@ const item = (id: string, seq: number, text = id, role: Item["role"] = "assistan
 });
 const push = (sid: string, event: Omit<ItemsEvent, "machine_id" | "session_id">) => {
   act(() => {
-    listeners.get(`m/${sid}`)?.items?.({ machine_id: "m", session_id: sid, ...event });
+    for (const h of listeners.get(`m/${sid}`) ?? []) h.items?.({ machine_id: "m", session_id: sid, ...event });
   });
 };
 
@@ -86,6 +107,7 @@ beforeEach(() => {
   calls.length = 0;
   listeners.clear();
   readingIds = undefined;
+  views = {};
   clearMemoryPages();
   host = document.createElement("div");
   document.body.append(host);
@@ -242,22 +264,31 @@ describe("useTranscript pendingFrames history filtering", () => {
     push("s-aba", { history: "A", from_seq: 0, to_seq: 2, items: [] });
     push("s-aba", { history: "A", from_seq: 2, to_seq: 3, items: [item("a3", 3)] });
 
-    // Answer the latest turns=2 request (the A rewrite read, not the superseded B read).
+    // Answer the latest turns=2 request (the A rewrite read).
     const latestIdx = calls.findLastIndex((c) => c.url.includes("turns=2"));
     expect(latestIdx).toBeGreaterThanOrEqual(0);
-    const [latestCall] = calls.splice(latestIdx, 1);
-    await act(async () => {
-      latestCall.resolve({
-        history: "A",
-        has_more: false,
-        to_seq: 2,
-        items: [item("a1", 1), item("a2", 2)],
-      });
-      await vi.dynamicImportSettled();
+    await answerAt(latestIdx, {
+      history: "A",
+      has_more: false,
+      to_seq: 2,
+      items: [item("a1", 1), item("a2", 2)],
     });
 
     expect(shown.history).toBe("A");
     expect(shown.replacing).toBe(false);
+    expect(ids()).toEqual(["a1", "a2", "a3"]);
+
+    // Settle the late superseded B response: it must not overwrite A or inflate covered to 6.
+    const lateBIdx = calls.findIndex((c) => c.url.includes("turns=2"));
+    if (lateBIdx >= 0) {
+      await answerAt(lateBIdx, {
+        history: "B",
+        has_more: false,
+        to_seq: 6,
+        items: [item("b6", 6)],
+      });
+    }
+    expect(shown.history).toBe("A");
     expect(ids()).toEqual(["a1", "a2", "a3"]);
 
     // Covered is 3, so next push at 3->4 attaches cleanly with no after_seq gap-fill.
@@ -267,6 +298,112 @@ describe("useTranscript pendingFrames history filtering", () => {
     });
     expect(calls.some((c) => c.url.includes("after_seq="))).toBe(false);
     expect(ids()).toEqual(["a1", "a2", "a3", "a4"]);
+
+    // Covered is exactly 4 (not 6 from late B): a push starting at 5 triggers gap-fill from after_seq=4.
+    push("s-aba", { history: "A", from_seq: 5, to_seq: 6, items: [item("a6", 6)] });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1500);
+    });
+    expect(calls.some((c) => c.url.includes("after_seq=4"))).toBe(true);
+  });
+
+  it("does not resurrect untagged frames from a newer ticket on second commit in dual views", async () => {
+    vi.useFakeTimers();
+    renderDual("s-dual-drop");
+    // Both initial reads share the session pageHub. Settle them to establish h1.
+    while (calls.length > 0) {
+      await answerAt(0, {
+        history: "h1",
+        has_more: false,
+        to_seq: 1,
+        items: [item("h1-1", 1)],
+      });
+    }
+    expect(views.a.history).toBe("h1");
+    expect(views.b.history).toBe("h1");
+
+    // Start history replacement h1 -> h2: both views issue new turns=2 reads with distinct tickets (A: lower, B: higher).
+    push("s-dual-drop", { history: "h2", from_seq: 0, to_seq: 1, items: [] });
+    expect(calls.length).toBe(2);
+
+    // While the higher ticket is latest, buffer an untagged push (seq 5) that could belong to h1.
+    push("s-dual-drop", { from_seq: 1, to_seq: 5, items: [item("untagged-5", 5)] });
+
+    // Lower ticket commits first with h2 at seq 1 (clears replacing=true and drains <= lower ticket).
+    await answerAt(0, {
+      history: "h2",
+      has_more: false,
+      to_seq: 1,
+      items: [item("h2-1", 1)],
+    });
+    expect(views.a.history).toBe("h2");
+    expect(views.b.history).toBe("h2");
+    expect(views.a.items.map((i) => i.id)).toEqual(["h2-1"]);
+    expect(views.b.items.map((i) => i.id)).toEqual(["h2-1"]);
+
+    // Higher ticket commits second with h2 at seq 1: neither view may resurrect untagged-5.
+    await answerAt(0, {
+      history: "h2",
+      has_more: false,
+      to_seq: 1,
+      items: [item("h2-1", 1)],
+    });
+    expect(views.a.items.map((i) => i.id)).toEqual(["h2-1"]);
+    expect(views.b.items.map((i) => i.id)).toEqual(["h2-1"]);
+
+    // Verify covered remained 1 on both views: a push at 3->4 triggers gap-fill from after_seq=1.
+    push("s-dual-drop", { history: "h2", from_seq: 3, to_seq: 4, items: [item("h2-4", 4)] });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1500);
+    });
+    expect(calls.some((c) => c.url.includes("after_seq=1"))).toBe(true);
+  });
+
+  it("preserves legitimate same-history frames from a newer ticket across dual-view replacement commits", async () => {
+    vi.useFakeTimers();
+    renderDual("s-dual-keep");
+    while (calls.length > 0) {
+      await answerAt(0, {
+        history: "h1",
+        has_more: false,
+        to_seq: 1,
+        items: [item("h1-1", 1)],
+      });
+    }
+
+    push("s-dual-keep", { history: "h2", from_seq: 0, to_seq: 1, items: [] });
+    expect(calls.length).toBe(2);
+
+    // Same-history push (h2, seq 2) and untagged push (seq 5) both arrive under the higher ticket.
+    push("s-dual-keep", { history: "h2", from_seq: 1, to_seq: 2, items: [item("h2-2", 2)] });
+    push("s-dual-keep", { from_seq: 1, to_seq: 5, items: [item("untagged-5", 5)] });
+
+    // Lower ticket commits first, then higher ticket commits.
+    await answerAt(0, {
+      history: "h2",
+      has_more: false,
+      to_seq: 1,
+      items: [item("h2-1", 1)],
+    });
+    await answerAt(0, {
+      history: "h2",
+      has_more: false,
+      to_seq: 1,
+      items: [item("h2-1", 1)],
+    });
+
+    // Only h2-2 is merged; untagged-5 is dropped.
+    expect(views.a.items.map((i) => i.id)).toEqual(["h2-1", "h2-2"]);
+    expect(views.b.items.map((i) => i.id)).toEqual(["h2-1", "h2-2"]);
+
+    // Covered advanced to 2 (not 5): seq 3 attaches cleanly without gap-fill.
+    push("s-dual-keep", { history: "h2", from_seq: 2, to_seq: 3, items: [item("h2-3", 3)] });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1500);
+    });
+    expect(calls.some((c) => c.url.includes("after_seq="))).toBe(false);
+    expect(views.a.items.map((i) => i.id)).toEqual(["h2-1", "h2-2", "h2-3"]);
+    expect(views.b.items.map((i) => i.id)).toEqual(["h2-1", "h2-2", "h2-3"]);
   });
 
   it("stays backward compatible with older backends that omit history on pages and pushes", async () => {
