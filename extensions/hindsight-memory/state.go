@@ -64,11 +64,12 @@ type access struct {
 	trial    map[string]string
 	evidence map[string][]string
 
-	projects   []string
-	separate   bool
-	globalOnly bool
-	topic      string
-	allTopics  bool
+	projects          []string
+	separate          bool
+	globalOnly        bool
+	allSharedProjects bool
+	topic             string
+	allTopics         bool
 	partition
 	Scopes     []scope  `json:"scope"`
 	Visibility []string `json:"visibility"`
@@ -92,7 +93,9 @@ func (a access) validate() error {
 }
 
 func (a access) permits(s scope, visibility string) bool {
-	return (slices.Contains(a.Scopes, s) || a.allTopics && (s.Kind == "project" || s.Kind == "direction")) && (slices.Contains(a.Visibility, visibility) || slices.Contains(a.Visibility, canonicalVisibility(visibility)))
+	allowed := slices.Contains(a.Scopes, s) || a.allSharedProjects && s.Kind == "project" && s.valid() ||
+		a.allTopics && (s.Kind == "project" || s.Kind == "direction")
+	return allowed && (slices.Contains(a.Visibility, visibility) || slices.Contains(a.Visibility, canonicalVisibility(visibility)))
 }
 
 type sourceRef struct {
@@ -232,6 +235,7 @@ type engine struct {
 	client  *hindsightClient
 	dir     string
 	changed func(string)
+	recalls *heldRecalls
 }
 
 func (e *engine) snapshot() (config, *hindsightClient, string, func(string)) {

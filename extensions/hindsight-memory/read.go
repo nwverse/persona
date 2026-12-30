@@ -188,12 +188,15 @@ type recallRequest struct {
 	Query     string `json:"query"`
 	Limit     int    `json:"limit"`
 	MaxTokens int    `json:"max_tokens,omitempty"`
+	// held is this read's earlier provider answer. The provider is then not asked again.
+	held *recallResponse
 }
 
 type recallResult struct {
 	Candidates []candidate `json:"candidates"`
 	Degraded   string      `json:"degraded,omitempty"`
 	Truncated  bool        `json:"truncated,omitempty"`
+	response   recallResponse
 }
 
 type recallResponse struct {
@@ -331,7 +334,7 @@ func (e *engine) recall(ctx context.Context, p recallRequest) (recallResult, err
 		slices.Sort(excluded)
 		groups = append(groups, map[string]any{"not": map[string]any{"tags": slices.Compact(excluded), "match": "any_strict"}})
 	}
-	if !p.allTopics {
+	if !p.allTopics && !p.allSharedProjects {
 		groups = append(groups, map[string]any{"tags": scopeTags, "match": "any_strict"})
 	}
 	groups = append(groups, map[string]any{"tags": visibilityTags, "match": "any_strict"})
@@ -379,7 +382,9 @@ func (e *engine) recall(ctx context.Context, p recallRequest) (recallResult, err
 	if floor := cfg.RecallMinScore; floor != nil {
 		query["min_scores"] = map[string]float64{"final": *floor}
 	}
-	if err := b.client.request(ctx, http.MethodPost, b.path+"/memories/recall", query, &res); err != nil || res.Results == nil {
+	if p.held != nil {
+		res = *p.held
+	} else if err := b.client.request(ctx, http.MethodPost, b.path+"/memories/recall", query, &res); err != nil || res.Results == nil {
 		result.Degraded = "provider_unavailable"
 		return result, nil
 	}
@@ -395,6 +400,7 @@ func (e *engine) recall(ctx context.Context, p recallRequest) (recallResult, err
 	// the newest ledger so only its committed document records authorize the
 	// provider response. Purge tombstones remain a hard fence.
 	b.state = current
+	result.response = res
 	result.Candidates = b.recallCandidates(p.access, res, strings.TrimSpace(p.Query))
 	if len(result.Candidates) > p.Limit {
 		result.Truncated = true
@@ -593,6 +599,9 @@ func (e *engine) mutate(ctx context.Context, p mutateRequest) (receipt, error) {
 // service/bank configuration, not this deadline.
 const entriesInteractiveTimeout = 2500 * time.Millisecond
 
+// An active worker search across shared projects has a 3s host deadline.
+const sharedProjectsTimeout = 3500 * time.Millisecond
+
 // entriesEnvelope is the published memory.entries params plus the host's
 // opt-in v2 contract fields. They ride the same RPC and stay private to the
 // trusted host experiment; older hosts never send them.
@@ -629,17 +638,13 @@ func (a entriesAnswer) MarshalJSON() ([]byte, error) {
 	if a.labels == nil {
 		return json.Marshal(plain(a))
 	}
-	type labeled struct {
-		wire.MemoryEntry
-		entryLabels
-	}
-	entries := make([]labeled, len(a.Entries))
+	entries := make([]labeledEntry, len(a.Entries))
 	for i, e := range a.Entries {
-		entries[i] = labeled{e, a.labels[i]}
+		entries[i] = labeledEntry{e, a.labels[i]}
 	}
 	return json.Marshal(struct {
 		plain
-		Entries []labeled `json:"entries"`
+		Entries []labeledEntry `json:"entries"`
 	}{plain(a), entries})
 }
 
@@ -679,6 +684,10 @@ func (e *engine) answerEntries(ctx context.Context, env entriesEnvelope) (entrie
 	if v2 {
 		out.ContractVersion, out.DatasetID = 2, cfg.DatasetID
 	}
+	if p.AllSharedProjects && !validSharedRequest(env) {
+		return out, errDenied
+	}
+	out.AllSharedProjects = p.AllSharedProjects
 	if p.Domain != "" && p.Domain != "work" && p.Domain != "general" {
 		return out, nil
 	}
@@ -713,9 +722,17 @@ func (e *engine) answerEntries(ctx context.Context, env entriesEnvelope) (entrie
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	ctx, cancel := context.WithTimeout(ctx, entriesInteractiveTimeout)
+	timeout := entriesInteractiveTimeout
+	if p.AllSharedProjects {
+		timeout = sharedProjectsTimeout
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	res, err := e.recall(ctx, recallRequest{access: a, Query: p.Query, Limit: 500})
+	// The cursor is fingerprint:offset[:token]. Without a held answer, recall
+	// again. The fingerprint still rejects a different result.
+	version, position, _ := strings.Cut(p.After, ":")
+	offset, token, _ := strings.Cut(position, ":")
+	res, err := e.recall(ctx, recallRequest{access: a, Query: p.Query, Limit: 500, held: e.recalls.get(token)})
 	if err != nil {
 		return out, err
 	}
@@ -762,22 +779,34 @@ func (e *engine) answerEntries(ctx context.Context, env entriesEnvelope) (entrie
 	}
 	start := 0
 	fingerprint := digest([]any{env.ContractVersion, env.DatasetID, env.Scope, env.Project, env.Visibility, env.Topic, spaceID, a.Visibility, a.Scopes, p.Query, p.Domain, p.Layers, entries, labels})
+	if p.AllSharedProjects {
+		fingerprint = digest([]any{fingerprint, "all_shared_projects"})
+	}
 	if p.After != "" {
-		version, offset, ok := strings.Cut(p.After, ":")
 		n, err := strconv.Atoi(offset)
-		if !ok || err != nil || version != fingerprint || n < 1 || n >= len(entries) {
+		if err != nil || version != fingerprint || n < 1 || n >= len(entries) {
 			return out, invalid("Memory cursor is invalid or stale.")
 		}
 		start = n
 	}
-	// Bound even a page of large UTF-8 entries below the v1 one-megabyte limit.
-	end := min(start+p.Limit, len(entries), start+40)
+	end, err := entriesPageEnd(entries, labels, start, p.Limit)
+	if err != nil {
+		return out, err
+	}
 	out.Entries = entries[start:end]
 	if v2 {
 		out.labels = labels[start:end]
 	}
 	if end < len(entries) {
+		if e.recalls.get(token) == nil {
+			token = e.recalls.hold(res.response)
+		}
 		out.HasMore, out.After = true, fingerprint+":"+strconv.Itoa(end)
+		if token != "" {
+			out.After += ":" + token
+		}
+	} else {
+		e.recalls.drop(token)
 	}
 	return out, nil
 }
@@ -795,6 +824,12 @@ func validEntryLayer(layer string) bool {
 		return true
 	}
 	return false
+}
+
+func validSharedRequest(env entriesEnvelope) bool {
+	return env.ContractVersion == 2 && (env.Space == "" || env.Space == "main") &&
+		(env.SpaceID == "" || env.SpaceID == "main") && env.Scope == "worker" && env.Visibility == "shared" &&
+		!env.IncludeAssistantOnly && env.Project == "" && len(env.Projects) == 0 && env.Topic == ""
 }
 
 // entriesAccess derives the grant once for both v2 read methods.
@@ -829,6 +864,12 @@ func (e *engine) entriesAccess(env entriesEnvelope) (access, error) {
 	}
 	mainSpaceGranted := spaceID == "main"
 	a := access{partition: e.configuredPartition(spaceID), Visibility: []string{"shared"}, topic: env.Topic}
+	if p.AllSharedProjects {
+		if !validSharedRequest(env) {
+			return access{}, errDenied
+		}
+		a.allSharedProjects = true
+	}
 	a.separate = env.Project != "" || env.Visibility != ""
 	if a.separate && !v2 {
 		return access{}, errDenied
@@ -862,7 +903,7 @@ func (e *engine) entriesAccess(env entriesEnvelope) (access, error) {
 	}
 	if a.separate {
 		a.projects = p.Projects
-		a.globalOnly = !owner && len(a.projects) == 0
+		a.globalOnly = !owner && !a.allSharedProjects && len(a.projects) == 0
 		a.allTopics = owner && len(a.projects) == 0
 	} else if env.Scope != "" {
 		a.allTopics = len(p.Projects) == 0 && env.Topic == ""
@@ -943,7 +984,7 @@ func (e *engine) recallRPC(ctx context.Context, raw json.RawMessage) (any, error
 		return e.recall(ctx, legacy.recallRequest)
 	}
 	var env entriesEnvelope
-	if json.Unmarshal(raw, &env) != nil || env.DatasetID != cfg.DatasetID || env.Visibility == "" {
+	if json.Unmarshal(raw, &env) != nil || env.AllSharedProjects || env.DatasetID != cfg.DatasetID || env.Visibility == "" {
 		return nil, errDenied
 	}
 	a, err := e.entriesAccess(env)

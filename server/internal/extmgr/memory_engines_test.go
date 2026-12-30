@@ -34,7 +34,7 @@ func TestMemoryEngineFixtureProgram(t *testing.T) {
 			r := extension.InitializeResult{ID: id, Version: "1.0.0", Protocol: extension.Protocol}
 			if mode != "v1" {
 				r.HostCapabilities = negotiation.Set{{Name: negotiation.MemoryEntriesContract, Methods: []negotiation.Method{{
-					Name: extwire.MethodMemoryEntries, Contribution: id, Version: memoryhost.ContractVersion,
+					Name: extwire.MethodMemoryEntries, Contribution: id, Version: memoryhost.ContractVersion, AllSharedProjects: mode == "shared",
 				}}}}
 			}
 			return r, nil

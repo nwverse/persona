@@ -272,7 +272,9 @@ func trimMemoryEngineRead(read *MemorySourceRead, space string, budget int, prio
 			used += size
 		}
 	}
-	read.Pages = []wire.MemoryEntriesResult{{Tagged: true, Entries: kept}}
+	// Every page of a shared project read repeats the provider's acknowledgement.
+	shared := len(read.Pages) > 0 && read.Pages[0].AllSharedProjects
+	read.Pages = []wire.MemoryEntriesResult{{Tagged: true, AllSharedProjects: shared, Entries: kept}}
 	return used
 }
 

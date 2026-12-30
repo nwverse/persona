@@ -383,6 +383,8 @@ func (s *Service) allOwnSettings(ctx context.Context) []ownSetting {
 			func(v Settings) any { return v.Knowledge.Image() }, func(v *Settings, on bool) { v.Knowledge.Turn(on) }),
 		s.offByDefaultBoolSetting(settings.AgentMemorySearchKey, "assistant-settings_tool.change_agent_memory_search", getSet,
 			func(v *Settings) **bool { return &v.AgentMemorySearch }),
+		s.offByDefaultBoolSetting(settings.AgentMemoryCrossProjectKey, "assistant-settings_tool.change_agent_memory_cross_project", getSet,
+			func(v *Settings) **bool { return &v.AgentMemoryCrossProject }),
 		s.offByDefaultBoolSetting(spacereview.SettingKey, "assistant-settings_tool.change_space_local_review", getSet,
 			func(v *Settings) **bool { return &v.SpaceLocalReview }),
 		s.promptSetting(promptprofile.RuntimeSlimKey, "assistant-settings_tool.change_prompt_runtime_slim", getSet),
