@@ -515,6 +515,16 @@ class OutboundSenderTest(unittest.TestCase):
         self.assertEqual(len([r for r in self.backend.reactions
                                if r[1] == "request" and r[2] == "DONE"]), 1)
 
+    def test_rich_text_echo_without_a_report_counts_as_success(self):
+        claim = self.claim_async()
+        send = self.send("p1", "## Status\n- **done**")
+        claim.result(5)
+        self.c._on_live(tc.message("echo-post", "direct", 2, sender=ME, msg_type="POST",
+                                   text="[富文本] \n## Status\n- **done**"))
+        self.assertEqual(send.result(5), {"message_id": "echo-post"})
+        self.assertEqual(self.backend.sent, [])
+        self.assertEqual(self.done_reactions(), 1)
+
     def test_retry_after_external_success_does_not_send_or_react_again(self):
         claim = self.claim_async()
         send = self.executor.submit(

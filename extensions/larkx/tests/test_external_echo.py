@@ -10,6 +10,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import test_connector as tc
 from larkx_persona.connector import Connector, echo_fingerprints
+from larkx_persona.real import normalize
 from larkx_persona.store import Store
 
 ME = tc.ME
@@ -252,6 +253,42 @@ class ExternalEchoEntryTest(unittest.TestCase):
             ref="channel:ref2", text=command_body, now=self.now, ttl=3600))
         self.assertTrue(self.c._is_outgoing(
             echo_message("e2", "c1", command_body)))
+
+    def read_back(self, ident, *elements, title="", chat="c1"):
+        """A rich-text message as larkx itself decodes it, with the marker and title line it adds."""
+        fixture = tc.NormalizeTest()
+        data = dict(fixture.rich(*((tag, fixture.prop(*fields)) for tag, fields in elements)), title=title)
+        m = normalize({"msg_id": ident, "chat_id": chat, "msg_type": 2, "msg_type_name": "POST",
+                       "content": "[富文本] " + title, "content_data": data}, fixture.key)
+        self.assertEqual(m["text"].partition("\n")[0], "[富文本] " + title)
+        return dict(m, sender=ME)
+
+    def test_decoded_rich_text_matches_the_markdown_that_was_sent(self):
+        native, paragraph, text, link = 49, 3, 1, 6
+        cases = {
+            "native markdown": ("## Status\n- **done** `run.sh`", "", [(native, [(1, "## Status\n- **done** `run.sh`")])]),
+            "paragraphs": ("First line.\n\nSecond (line)!", "",
+                           [(paragraph, [(1, "First line.")]), (paragraph, [(1, "Second (line)!")])]),
+            "link and punctuation": ("See [docs](https://example.com/a), v1.2 (new).", "",
+                                     [(text, [(1, "See ")]), (link, [(1, "https://example.com/a"), (2, "docs")]),
+                                      (text, [(1, ", v1.2 (new).")])]),
+            "heading sent as the title": ("# Weekly\nAll good.", "Weekly", [(paragraph, [(1, "All good.")])]),
+        }
+        for name, (body, title, elements) in cases.items():
+            with self.subTest(name):
+                self.store.create_outbound_delivery(delivery("channel:" + name, chat=name, text=body, now=self.now))
+                echo = self.read_back("e:" + name, *elements, title=title, chat=name)
+                self.assertTrue(self.c._is_outgoing(echo))
+                self.assertTrue(self.store.sent_message(echo["id"], ME))
+
+    def test_rich_text_with_other_words_is_not_taken_for_the_sent_answer(self):
+        self.register(text="All good.")
+        for ident, title, words in (("o1", "", "All good!"), ("o2", "Weekly", "All good."), ("o3", "", "All good. Thanks")):
+            with self.subTest(ident):
+                self.assertFalse(self.c._is_outgoing(self.read_back(ident, (3, [(1, words)]), title=title)))
+        # The marker belongs to decoded rich text only: typed into a plain message it is the user's own words.
+        self.assertFalse(self.c._is_outgoing(echo_message("o4", "c1", "[富文本] \nAll good.")))
+        self.assertTrue(self.c._is_outgoing(self.read_back("yes", (3, [(1, "All good.")]))))
 
     def test_guest_chain_yield_does_not_count_the_external_echo_as_human_reply(self):
         self.store.touch_chat("c1", "dm", self.now)

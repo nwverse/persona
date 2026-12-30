@@ -11,6 +11,7 @@ import re
 import secrets
 import socket
 import sqlite3
+import string
 import threading
 import time
 import unicodedata
@@ -1387,7 +1388,12 @@ class Connector:
         ident = message.get("id")
         if not sender or not chat or not ident:
             return False
-        fingerprints = echo_fingerprints(message.get("text") or "", message.get("markdown") or "")
+        # The decoder escapes punctuation in markdown and starts rich text with a marker before the title. Neither was
+        # sent. The title was, so its words stay: the same body under another title is another message.
+        forms = [message.get("text") or "", _MD_ESCAPE_RE.sub(r"\1", message.get("markdown") or "")]
+        if message.get("type") == "POST":
+            forms = [form.removeprefix("[富文本]") for form in forms]
+        fingerprints = echo_fingerprints(*forms)
         if not fingerprints:
             return False
         with self._outbound_lock:
@@ -6480,6 +6486,7 @@ _MD_ITALIC_RE = re.compile(r"(?<!\w)\*([^*]+)\*(?!\w)")
 _MD_STRIKE_RE = re.compile(r"~~([^~]+)~~")
 _MD_CODE_FENCE_RE = re.compile(r"```[^\n]*\n?(.*?)```", re.S)
 _MD_CODE_RE = re.compile(r"`([^`]*)`")
+_MD_ESCAPE_RE = re.compile(r"\\([%s])" % re.escape(string.punctuation))
 _WS_RE = re.compile(r"\s+")
 
 
