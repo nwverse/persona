@@ -103,6 +103,7 @@ type memorySourceState struct {
 	lifetime                      context.Context
 	cancel                        context.CancelFunc
 	lastGen                       uint64
+	changes                       uint64 // accepted notifications, for reads that began before one
 	dirty                         bool
 	cached                        MemorySourceRead
 	cachedAt                      time.Time
@@ -203,13 +204,26 @@ func (t *Tracker) DropExtension(ids ...string) {
 	t.dropMethods(ids...)
 }
 
-func (t *Tracker) markChanged(hp Runtime, epoch, procGen uint64, keys []memorySourceKey, dataGen uint64, current func() bool) string {
+// ordinaryWrite says a notification only adds or replaces text. The adapter
+// authorizes every answer with its newest ledger, so a read in flight stays
+// valid. Any other reason, or none, may withdraw something and ends such reads.
+func ordinaryWrite(reason string) bool {
+	return reason == "retain_pending" || reason == "retain_complete"
+}
+
+func (t *Tracker) markChanged(hp Runtime, epoch, procGen uint64, keys []memorySourceKey, dataGen uint64, ordinary bool, current func() bool) string {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if !current() {
 		return memoryChangedStale
 	}
 	changed, stale := false, false
+	fence := func(st *memorySourceState) {
+		st.cancel()
+		st.lifetime, st.cancel = context.WithCancel(context.Background())
+		st.probing = false
+		t.invalidateScenes()
+	}
 	for _, key := range keys {
 		prev := t.entries[key]
 		st := t.sourceState(key, hp, procGen, epoch)
@@ -217,21 +231,26 @@ func (t *Tracker) markChanged(hp Runtime, epoch, procGen uint64, keys []memorySo
 		if dataGen > 0 {
 			if dataGen <= st.lastGen {
 				stale = stale || dataGen < st.lastGen
+				if !ordinary && dataGen < st.lastGen {
+					fence(st) // overtaken by a write, which did not end the reads
+					st.dirty, st.cachedOK = true, false
+					st.changes++
+				}
 				continue
 			}
 			st.lastGen = dataGen
 		}
 		st.dirty = true
 		st.cachedOK = false
-		st.cancel()
-		st.lifetime, st.cancel = context.WithCancel(context.Background())
-		st.probing = false
+		st.changes++
+		if !ordinary {
+			fence(st)
+		}
 		st.lastFailed = false
 		st.dirtyReason = memoryrpc.ChangedDirtyReason(restarted, dataGen)
 		changed = true
 	}
 	if changed {
-		t.invalidateScenes()
 		t.targetedPending = true
 		return memoryChangedAccepted
 	}
@@ -298,6 +317,7 @@ func (t *Tracker) sourceState(key memorySourceKey, hp Runtime, procGen, epoch ui
 }
 
 type memoryReadLease struct {
+	changes     uint64
 	state       *memorySourceState
 	ctx         context.Context
 	order       uint64
@@ -330,7 +350,7 @@ func (t *Tracker) beginRead(key memorySourceKey, hp Runtime, gen, epoch uint64, 
 	if !scene {
 		delete(t.reconfigured, key)
 	}
-	lease := memoryReadLease{state: st, ctx: st.lifetime, scope: scope}
+	lease := memoryReadLease{state: st, ctx: st.lifetime, scope: scope, changes: st.changes}
 	if memoryrpc.CanReuseSourceCache(targeted, st.dirty, st.cachedOK, st.cachedAt, now, fresh) {
 		lease.cached, lease.reuse = cloneMemorySourceRead(st.cached), true
 	} else {
@@ -479,7 +499,9 @@ func (t *Tracker) finishRead(lease memoryReadLease, read MemorySourceRead, scene
 	}
 	releaseSharedProbe()
 	releaseScopeProbe()
-	if !scene && tried && lease.order > st.cachedRead {
+	// The caller keeps an answer read across an ordinary write, but it may lack
+	// that write, so the pool is read again.
+	if !scene && tried && lease.changes == st.changes && lease.order > st.cachedRead {
 		st.cachedRead = lease.order
 		st.cachedOK = read.Err == nil
 		st.lastFailed = !st.cachedOK
@@ -583,7 +605,7 @@ func (ps *Sources) Changed(hp Runtime, p *extension.Extension, params json.RawMe
 		return
 	}
 	gen := ps.tracker.procGeneration(hp)
-	result := ps.tracker.markChanged(hp, epoch, gen, keys, ev.DataGeneration, func() bool {
+	result := ps.tracker.markChanged(hp, epoch, gen, keys, ev.DataGeneration, ordinaryWrite(ev.Reason), func() bool {
 		return ps.memorySourceCurrent(id, hp, epoch, gen)
 	})
 	changed := result == memoryChangedAccepted
@@ -633,6 +655,7 @@ const memoryFailuresBeforeBackoff = 2
 type memorySceneRead struct {
 	wire.MemoryEntriesParams
 	includeAssistantOnly bool
+	evidence             map[string][]string
 }
 
 // MemorySourceReads reads the active unfiltered v1 pools, ordered by extension id. When
@@ -807,7 +830,7 @@ func (ps *Sources) readMemorySource(ctx context.Context, b MemoryReadBounds, sce
 			r.Err = ErrReadNotGranted
 			return out
 		}
-		b.ReadTimeout = min(b.ReadTimeout, time.Duration(binding.TimeoutMS)*time.Millisecond)
+		b.ReadTimeout = engineReadTimeout(b, *binding)
 	}
 	callCtx, cancel := context.WithTimeout(ctx, b.ReadTimeout)
 	defer cancel()
@@ -852,7 +875,25 @@ func (ps *Sources) readMemorySource(ctx context.Context, b MemoryReadBounds, sce
 	tried := false
 	switch {
 	case binding != nil:
-		tried = readMemoryEngine(readCtx, caller, capabilities, b, *binding, *scene, r)
+		request := *scene
+		var allowed func(string) bool
+		if archiveWriter(cfg) != nil && cfg.Primary.Extension == binding.Extension && cfg.Primary.Contribution == binding.Contribution && cfg.Primary.Dataset == binding.Dataset && binding.ShareQuery && ps.evidence != nil {
+			if selected := conversationSelection(p, binding.Contribution); len(selected) > 0 {
+				request.evidence, allowed = ps.evidence(readCtx, selected)
+				if allowed == nil {
+					r.Err = ErrReadNotGranted
+					return out
+				}
+			}
+		}
+		tried = readMemoryEngine(readCtx, caller, capabilities, b, *binding, request, r)
+		if allowed != nil {
+			for i := range r.Pages {
+				r.Pages[i].Entries = slices.DeleteFunc(r.Pages[i].Entries, func(entry wire.MemoryEntry) bool {
+					return !allowed(entry.SourceRef) || slices.ContainsFunc(entry.SourceRefs, func(ref string) bool { return !allowed(ref) })
+				})
+			}
+		}
 	case scene != nil && out.hp != nil && ps.tracker.readScene(readCtx, out.hp, gen, caller, b, scene.MemoryEntriesParams, r):
 		tried = true
 	case lease.reuse:
@@ -988,6 +1029,8 @@ func memoryPage(ctx context.Context, proc Caller, params wire.MemoryEntriesParam
 			return wire.MemoryEntriesResult{}, 0, fmt.Errorf("canceled: %w", ctx.Err())
 		case cctx.Err() != nil:
 			return wire.MemoryEntriesResult{}, 0, fmt.Errorf("no answer in %s", b.CallTimeout)
+		case errors.Is(err, errSharedProjectsUnsupported):
+			return wire.MemoryEntriesResult{}, 0, errSharedProjectsUnsupported
 		case errors.As(err, &re):
 			return wire.MemoryEntriesResult{}, 0, fmt.Errorf("%s: %s", re.Code, responseWords(re.Message))
 		}
@@ -999,6 +1042,7 @@ func memoryPage(ctx context.Context, proc Caller, params wire.MemoryEntriesParam
 		return page, len(raw), err
 	}
 	page, err := decodeMemoryPage(raw, b.AnswerMost, drops, &params, v2.includeAssistantOnly)
+	page.AllSharedProjects = params.AllSharedProjects
 	return page, len(raw), err
 }
 
@@ -1029,6 +1073,20 @@ func decodeMemoryPage(raw json.RawMessage, most int, drops *map[string]int, para
 		if !labels.allowed(*params, owner) {
 			return false
 		}
+		if params.AllSharedProjects && labels.Project != "" && !strings.HasPrefix(w.SourceRef, "project:") {
+			// Shared document references do not encode a slug. Require a matching
+			// location so the host can check the label against the live document.
+			var location struct {
+				Where *wire.MemoryWhere `json:"where"`
+			}
+			if json.Unmarshal(data, &location) != nil || location.Where == nil || location.Where.Mode != "limited" || len(location.Where.Places) != 1 {
+				return false
+			}
+			place := location.Where.Places[0]
+			if place.Kind != "project" || string(place.ID) != labels.Project {
+				return false
+			}
+		}
 		if labels.Space != "" {
 			w.OriginSpace = labels.Space
 		}
@@ -1053,7 +1111,11 @@ func (e memoryEntryJSON) allowed(p wire.MemoryEntriesParams, owner bool) bool {
 	if e.Space != "" && (mainSpace(e.Space) != mainSpace(p.Space) || e.OriginSpace != "" && mainSpace(e.Space) != mainSpace(e.OriginSpace)) {
 		return false
 	}
-	if e.Project != "" && !(owner && len(p.Projects) == 0) && !slices.Contains(p.Projects, e.Project) {
+	if p.AllSharedProjects {
+		if owner || mainSpace(p.Space) != "" || len(p.Projects) != 0 || ext.NormalizeMemoryVisibility(e.Visibility) != ext.MemoryShared || len(e.Categories) != 0 {
+			return false
+		}
+	} else if e.Project != "" && !(owner && len(p.Projects) == 0) && !slices.Contains(p.Projects, e.Project) {
 		return false
 	}
 	if !owner && strings.HasPrefix(e.SourceRef, "project:") {

@@ -170,6 +170,10 @@ func (d documentRecord) equivalentRevision(next documentRecord) bool {
 }
 
 func (e *engine) retain(ctx context.Context, p retainRequest) (receipt, error) {
+	trial := conversationStrategy(p, e.currentConfig().ConversationSources)
+	if strings.HasPrefix(p.Source.ID, "conversation:") && !trial {
+		return receipt{}, errDenied
+	}
 	if err := p.validate(); err != nil {
 		return receipt{}, err
 	}
@@ -178,6 +182,11 @@ func (e *engine) retain(ctx context.Context, p retainRequest) (receipt, error) {
 	}
 	ctx, cancel := e.deadline(ctx)
 	defer cancel()
+	if trial {
+		if err := e.checkConversationStrategy(ctx, p.partition); err != nil {
+			return receipt{}, err
+		}
+	}
 	b, err := e.openBank(ctx, p.partition, true)
 	if err != nil {
 		return receipt{}, err
@@ -352,6 +361,9 @@ func (e *engine) retain(ctx context.Context, p retainRequest) (receipt, error) {
 	expected = *in
 	d = *in.Document
 	item := map[string]any{"content": p.Content, "document_id": id, "update_mode": "replace", "metadata": d.metadata(), "tags": d.tags(), "observation_scopes": [][]string{d.observationTags()}}
+	if trial {
+		item["strategy"] = "conversation"
+	}
 	if p.Context != "" {
 		item["context"] = p.Context
 	}

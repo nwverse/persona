@@ -66,7 +66,7 @@ func program(client *http.Client) ext.Program {
 	var about struct{ Version string }
 	_ = json.Unmarshal(manifest, &about)
 	var stopPages context.CancelFunc
-	e := &engine{mu: &sync.RWMutex{}}
+	e := &engine{mu: &sync.RWMutex{}, recalls: &heldRecalls{}}
 	return ext.Program{
 		ID: extensionID, Version: about.Version, Manifest: manifest,
 		Init: func(ctx context.Context, in *ext.Init, hub *ext.Hub) (map[string]any, error) {
@@ -180,9 +180,10 @@ func settingsCheck(ctx context.Context, method string, raw json.RawMessage) (any
 }
 
 type receiptRequest struct {
-	Space   string `json:"space,omitempty"`
-	Project string `json:"project,omitempty"`
-	Topic   string `json:"topic,omitempty"`
+	Reconcile bool   `json:"experimental_reconcile,omitempty"`
+	Space     string `json:"space,omitempty"`
+	Project   string `json:"project,omitempty"`
+	Topic     string `json:"topic,omitempty"`
 	access
 	OperationID string `json:"operation_id"`
 }
@@ -223,8 +224,33 @@ func (e *engine) operationReceipt(ctx context.Context, p receiptRequest) (receip
 	matches := func(d documentRecord) bool {
 		return (p.Project == "" || p.Project == d.projectID()) && (p.Topic == "" || p.Topic == d.knowledgeTopic())
 	}
+	if p.Reconcile {
+		allowed := false
+		for _, project := range ext.ExperimentalConversationSources(e.currentConfig().ConversationSources) {
+			allowed = allowed || project == p.Project
+		}
+		if !allowed || p.SpaceID != "main" || len(p.Visibility) != 1 || canonicalVisibility(p.Visibility[0]) != "private" || !p.permits(scope{"global", "main"}, "private") || b.state.Rebuild {
+			return receipt{}, errDenied
+		}
+		if in := b.state.Intent; in != nil && in.ID == p.OperationID {
+			if in.Document == nil || !matches(*in.Document) || !p.access.permits(in.Scope, in.Visibility) || !strings.HasPrefix(in.Document.Source.ID, "conversation:") {
+				return receipt{}, errDenied
+			}
+			if err := b.reconcileRetain(ctx, false); err != nil {
+				return receipt{}, err
+			}
+		}
+		if _, found := b.state.Receipts[p.OperationID]; !found {
+			status := "absent"
+			if in := b.state.Intent; in != nil && in.ID == p.OperationID {
+				status = "pending"
+			}
+			return receipt{OperationID: p.OperationID, Status: status}, nil
+		}
+	}
 	if r, ok := b.state.Receipts[p.OperationID]; ok {
-		if !matches(b.state.Documents[r.Result.DocumentID]) {
+		doc := b.state.Documents[r.Result.DocumentID]
+		if !matches(doc) || p.Reconcile && (doc.projectID() != p.Project || !strings.HasPrefix(doc.Source.ID, "conversation:")) {
 			return receipt{}, errDenied
 		}
 		if !p.access.permits(r.Scope, r.Visibility) {

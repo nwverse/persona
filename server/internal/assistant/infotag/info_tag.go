@@ -97,26 +97,39 @@ func (c *Component) ConfirmedClear(ctx context.Context, sid string) bool {
 
 // CategoryStateIn is CategoryState of conversation sid of track space, known telling whether its track is.
 func (c *Component) CategoryStateIn(ctx context.Context, sid, space string, known bool) (cats []string, tagged, ok bool) {
+	c.CategoryStatesIn(ctx, []string{sid}, space, known, func(_ string, found []string, any, readable bool) {
+		cats, tagged, ok = found, any, readable
+	})
+	return cats, tagged, ok
+}
+
+// CategoryStatesIn gives each the CategoryStateIn of every conversation of sids, all in track space, from one read.
+func (c *Component) CategoryStatesIn(ctx context.Context, sids []string, space string, known bool, each func(sid string, cats []string, tagged, ok bool)) {
 	floor, registered := c.host.TrackFloor(ctx, space)
-	cats = append(cats, floor...)
-	ok = known && registered
-	if st, durable := c.host.Store().(CategoryStore); durable && sid != "" {
+	ok := known && registered
+	named := slices.DeleteFunc(slices.Clone(sids), func(sid string) bool { return sid == "" })
+	var rows map[string][]db.InfoCategory
+	if st, durable := c.host.Store().(CategoryStore); durable && len(named) > 0 {
 		rctx, cancel := context.WithTimeout(ctx, StoreTimeout)
-		rows, err := st.InfoCategories(rctx, db.InfoCategoryConversation, []string{sid})
+		var err error
+		rows, err = st.InfoCategories(rctx, db.InfoCategoryConversation, named)
 		cancel()
 		if err != nil {
-			c.host.Logf("info categories: read %s: %v", sid, err)
+			c.host.Logf("info categories: read %s: %v", strings.Join(named, ", "), err)
 			ok = false
 		}
+	}
+	for _, sid := range sids {
+		cats, tagged := slices.Clone(floor), false
 		for _, r := range rows[sid] {
 			tagged = true
 			if !r.RemovedByUser {
 				cats = append(cats, r.Category)
 			}
 		}
+		cats, _ = c.normalize(cats)
+		each(sid, cats, tagged, ok)
 	}
-	cats, _ = c.normalize(cats)
-	return cats, tagged, ok
 }
 
 // tagConversation adds cats to conversation sid's categories, by a tagger (model names the model, when one did): a

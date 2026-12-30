@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
+type memoryCallbacks = memoryhost.Callbacks
 type MemorySourceRead = memoryhost.MemorySourceRead
 type MemoryReadBounds = memoryhost.MemoryReadBounds
 
@@ -53,6 +54,7 @@ func (h *Manager) memoryService() *memoryhost.Service {
 	var sources *memoryhost.Sources
 	if h.startedNow() {
 		sources = h.extensions.memoryHost()
+		h.BindSources(sources)
 	}
 	return memoryhost.New(sources, h.store, h.isMember, h.startedNow, cfg)
 }
@@ -61,24 +63,11 @@ func (h *Manager) resolvePurgeEngine(target assistantwire.PurgeTarget) memorypur
 	return h.memoryService().ResolvePurgeEngine(target)
 }
 
-// OnMemorySourcesChanged registers a non-blocking callback invoked whenever a running memory extension reports a
-// live data mutation via the "memory.changed" event so downstream caches can refresh immediately without waiting
-// for the periodic polling interval.
-func (h *Manager) OnMemorySourcesChanged(fn func(context.Context)) {
-	if fn == nil {
-		h.memorySourcesChangedCb.Store(nil)
-		return
-	}
-	h.memorySourcesChangedCb.Store(&fn)
-}
-
 func (h *Manager) notifyMemorySourcesChanged(ctx context.Context) {
 	if h == nil {
 		return
 	}
-	if cb := h.memorySourcesChangedCb.Load(); cb != nil && *cb != nil {
-		(*cb)(ctx)
-	}
+	h.NotifyChanged(ctx)
 }
 
 // memoryConnector says whether connector c is an extension's that declares memory_sources: the extension that runs it
@@ -196,4 +185,10 @@ func (h *Manager) MemoryTensionBrief(ctx context.Context, provider string, param
 
 func (h *Manager) MemoryLedgerFeedback(ctx context.Context, provider string, params wire.MemoryLedgerFeedbackParams) (wire.MemoryLedgerFeedbackResult, error) {
 	return h.memoryService().MemoryLedgerFeedback(ctx, provider, params)
+}
+
+func (h *Manager) ConversationExtension() string { return h.memoryService().ConversationExtension() }
+
+func (h *Manager) ConversationSources(consumer kbwire.EventConsumer) map[string]string {
+	return h.memoryService().ConversationSources(consumer)
 }

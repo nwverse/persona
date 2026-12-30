@@ -28,6 +28,8 @@ func (s *Store) ReserveRetainDispatch(material kbwire.RetainMaterial) (func(), e
 func (s *Store) retainClassification(material kbwire.RetainMaterial) ([]string, bool, error) {
 	ref := material.Ref
 	switch ref.Kind {
+	case "conversation":
+		return nil, !material.SharedWithWorkers && s.ConversationProjectAllowed(material.Project), nil
 	case kbwire.SourceRemember:
 		item, found, err := s.ItemStrict(KindDoc, string(ref.DocID))
 		if err != nil || !found || !IsUserRemember(item) {
@@ -71,4 +73,22 @@ func (s *Store) retainClassification(material kbwire.RetainMaterial) ([]string, 
 		return nil, false, err
 	}
 	return chat.SensitiveCategories, chat.SourceEpoch == ref.SourceEpoch && ChatRetainSourceID(chat) == ref.SourceID, nil
+}
+
+// ConversationProjectAllowed uses the same classification lock as summary
+// dispatch. Main has no project and is separately authorized by the caller.
+func (s *Store) ConversationProjectAllowed(slug string) bool {
+	if slug == "" {
+		return true
+	}
+	if SafeID(slug) != slug {
+		return false
+	}
+	p, ok, err := s.ProjectStrict(slug)
+	return err == nil && ok && conversationProjectAllowed(p, slug)
+}
+
+func conversationProjectAllowed(p *Project, slug string) bool {
+	return p != nil && p.Slug == slug && p.Live() && p.Status != "ignored" &&
+		!p.referenceOnly() && !p.LocalOnly && len(p.SensitiveCategories) == 0
 }

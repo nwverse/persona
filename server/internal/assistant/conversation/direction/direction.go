@@ -41,14 +41,15 @@ type DirectionOutside struct {
 
 // Direction is one leader's record. Told is what the extensions were last told of it (nil: nothing yet).
 type Direction struct {
-	MachineID   string            `json:"machine_id,omitempty"`
-	Outside     *DirectionOutside `json:"-"`
-	Project     string            `json:"project,omitempty"`
-	By          string            `json:"by"`
-	At          time.Time         `json:"at"`
-	EndedAt     *time.Time        `json:"ended_at,omitempty"`
-	LastEndedAt *time.Time        `json:"last_ended_at,omitempty"`
-	Told        *LeaderTold       `json:"told,omitempty"`
+	MachineID    string            `json:"machine_id,omitempty"`
+	Outside      *DirectionOutside `json:"-"`
+	Project      string            `json:"project,omitempty"`
+	ProjectSince time.Time         `json:"project_since,omitzero"`
+	By           string            `json:"by"`
+	At           time.Time         `json:"at"`
+	EndedAt      *time.Time        `json:"ended_at,omitempty"`
+	LastEndedAt  *time.Time        `json:"last_ended_at,omitempty"`
+	Told         *LeaderTold       `json:"told,omitempty"`
 	// Name: the name the owner or the secretary gave the direction (#3679, "" none: ShownName falls back); NameBy
 	// who gave it (ByUser or ByAssistant).
 	Name   string `json:"name,omitempty"`

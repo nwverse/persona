@@ -306,6 +306,7 @@ type Store struct {
 	itemAliases itemAliasIndex
 	mu          sync.Mutex
 	metaMu      sync.Mutex // acquire before mu when both are needed (projectInput reads Log under metaMu)
+	trialCache  map[string]projectDigestSnapshot
 	applyMu     sync.Mutex
 	purgeEpoch  atomic.Uint64 // invalidates derived jobs that read before Forget
 

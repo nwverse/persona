@@ -217,6 +217,13 @@ func retainParams(grant retainGrant, event kbwire.DurableEvent, material kbwire.
 	}
 }
 
+// SummarySegments are the segments a project's summary is kept in, private and
+// shared. They stay the same across its revisions.
+func SummarySegments(stream kbwire.EventStreamID, ref kbwire.DurableSourceRef, project string) []string {
+	segment := retainSourceCoordinate(stream, ref.SourceID, ref.SourceEpoch, ref.Day, 1).Segment
+	return []string{segment, retainIdentity(segment, project, kbwire.RetainWorkerVisibility)}
+}
+
 func retainSourceCoordinate(stream kbwire.EventStreamID, source kbwire.SourceID, epoch kbwire.SourceEpoch, day string, position kbwire.EventPosition) memoryRetainSourceRef {
 	return memoryRetainSourceRef{ID: string(source), Segment: retainIdentity(string(stream), string(epoch), day), Revision: uint64(position)}
 }
@@ -423,13 +430,13 @@ func (h *Service) PollMemoryRetain(ctx context.Context, consumer kbwire.EventCon
 	if r.Shared {
 		visibility = kbwire.RetainWorkerVisibility
 	}
-	params := ext.MemoryReceiptParams{Space: "main", Project: r.Project, Contribution: b.Contribution, ContractVersion: ContractVersion, OwnerID: string(b.OwnerID), SpaceID: "main", DatasetID: b.Dataset, OperationID: r.Operation, Scopes: []memoryRetainScope{legacyRetainScope(r.Project, r.Shared)}, Visibility: []string{visibility}}
+	params := ext.MemoryReceiptParams{Reconcile: r.Reconcile, Space: "main", Project: r.Project, Contribution: b.Contribution, ContractVersion: ContractVersion, OwnerID: string(b.OwnerID), SpaceID: "main", DatasetID: b.Dataset, OperationID: r.Operation, Scopes: []memoryRetainScope{legacyRetainScope(r.Project, r.Shared)}, Visibility: []string{visibility}}
 	var raw json.RawMessage
 	if err := (fencedMemoryCaller{caller, current}).Call(ctx, ext.MemoryReceiptMethod, params, &raw); err != nil {
 		return "", err
 	}
 	var result ext.MemoryRetainResult
-	if !current() || len(raw) > memoryrpc.MaxResponseBytes || memoryrpc.DecodeObject(raw, &result) != nil || result.OperationID != r.Operation || result.ProviderOperation != r.Provider {
+	if !current() || len(raw) > memoryrpc.MaxResponseBytes || memoryrpc.DecodeObject(raw, &result) != nil || result.OperationID != r.Operation || !r.Reconcile && result.ProviderOperation != r.Provider {
 		return "", ErrMemoryResponseInvalid
 	}
 	return result.Status, nil
@@ -439,4 +446,43 @@ func (h *Service) PollMemoryRetain(ctx context.Context, consumer kbwire.EventCon
 func (h *Service) ArchiveTarget() (assistantwire.PurgeTarget, bool) {
 	g, ok := h.retainGrant()
 	return g.target, ok
+}
+
+// ConversationExtension is the extension the conversation sources go to. The
+// host judges what it may read by the trust the owner gave that extension.
+func (h *Service) ConversationExtension() string {
+	g, ok := h.retainGrant()
+	if !ok {
+		return ""
+	}
+	return g.binding.Extension
+}
+
+// ConversationSources is restricted to the selected installation. A different
+// primary writer must never inherit access to assistant transcripts.
+func (h *Service) ConversationSources(consumer kbwire.EventConsumer) map[string]string {
+	g, ok := h.retainGrant()
+	if !ok || g.consumer != consumer {
+		return nil
+	}
+	p, epoch := h.sources.registry.SnapshotExactWithSettingsEpoch(g.binding.Extension)
+	if p == nil || epoch != g.epoch {
+		return nil
+	}
+	return conversationSelection(p, g.binding.Contribution)
+}
+
+func conversationSelection(p *extension.Extension, contribution string) map[string]string {
+	if p.Manifest == nil || !slices.ContainsFunc(p.Manifest.MemorySources(), func(source extension.MemorySourceItem) bool {
+		return source.ID == contribution && slices.Contains(source.Methods, "experimental_conversation")
+	}) {
+		return nil
+	}
+	var settings struct {
+		Selection string `json:"conversation_sources"`
+	}
+	if json.Unmarshal(p.Record.Config, &settings) != nil {
+		return nil
+	}
+	return ext.ExperimentalConversationSources(settings.Selection)
 }

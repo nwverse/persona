@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"testing"
 	"time"
 
@@ -234,5 +235,22 @@ func TestSupersedeSummaryRequiresDeclaredWriterAndSendsOnlyCoordinates(t *testin
 				t.Fatal(calls)
 			}
 		})
+	}
+}
+
+func TestSummarySegmentsMatchTheRetainedDocuments(t *testing.T) {
+	ref := kbwire.DurableSourceRef{Kind: kbwire.SourceSummary, SourceID: "project:work", SourceEpoch: "created", SourceRevision: "1-a", Digest: "a"}
+	event := kbwire.DurableEvent{StreamID: "stream", EventID: "event", Position: 4}
+	grant := retainGrant{consumer: "writer", binding: &Binding{Contribution: "memory", OwnerID: "test-owner", Dataset: "default"}}
+	segments := SummarySegments(event.StreamID, ref, "work")
+	for i, shared := range []bool{false, true} {
+		if got := retainParams(grant, event, kbwire.RetainMaterial{Ref: ref, SharedWithWorkers: shared}).SourceRef.Segment; got != segments[i] {
+			t.Fatalf("shared %v: %s", shared, got)
+		}
+	}
+	timeline := ref
+	timeline.SourceRevision = "log-1"
+	if got := retainParams(grant, event, kbwire.RetainMaterial{Ref: timeline}).SourceRef.Segment; slices.Contains(segments, got) {
+		t.Fatal("a timeline entry shares the summary's segment")
 	}
 }

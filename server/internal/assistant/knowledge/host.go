@@ -149,6 +149,9 @@ type Component struct {
 	broadcastEvent          func(context.Context, any)
 	// heavyDisk is the data directory's heavy-disk lock shared with host tools (kb_heavy_disk.go).
 	heavyDisk kbHeavyDisk
+	// conversationActive is the last reported state per path, session and project (conversation_retain.go).
+	conversationActive sync.Map
+	conversationHealth sync.Map // conversationHealth by checkpoint key
 }
 
 // searchContext applies the interactive KB read budget while preserving the caller's cancellation and deadline.

@@ -61,11 +61,15 @@ func canonicalVisibility(v string) string {
 }
 
 type access struct {
-	projects   []string
-	separate   bool
-	globalOnly bool
-	topic      string
-	allTopics  bool
+	trial    map[string]string
+	evidence map[string][]string
+
+	projects          []string
+	separate          bool
+	globalOnly        bool
+	allSharedProjects bool
+	topic             string
+	allTopics         bool
 	partition
 	Scopes     []scope  `json:"scope"`
 	Visibility []string `json:"visibility"`
@@ -89,7 +93,9 @@ func (a access) validate() error {
 }
 
 func (a access) permits(s scope, visibility string) bool {
-	return (slices.Contains(a.Scopes, s) || a.allTopics && (s.Kind == "project" || s.Kind == "direction")) && (slices.Contains(a.Visibility, visibility) || slices.Contains(a.Visibility, canonicalVisibility(visibility)))
+	allowed := slices.Contains(a.Scopes, s) || a.allSharedProjects && s.Kind == "project" && s.valid() ||
+		a.allTopics && (s.Kind == "project" || s.Kind == "direction")
+	return allowed && (slices.Contains(a.Visibility, visibility) || slices.Contains(a.Visibility, canonicalVisibility(visibility)))
 }
 
 type sourceRef struct {
@@ -125,6 +131,30 @@ type documentRecord struct {
 	Uncommitted  bool      `json:"uncommitted,omitempty"`
 	Superseded   bool      `json:"superseded,omitempty"`
 	Purged       bool      `json:"purged,omitempty"`
+	// Previous is the verified version a submitted replacement has not yet
+	// been read back over. It is never used once the document is retired.
+	Previous *documentRecord `json:"previous,omitempty"`
+}
+
+// readable is the version recall may use now.
+func (d documentRecord) readable() documentRecord {
+	if d.Uncommitted && !d.Purged && !d.Superseded && d.Previous != nil {
+		return *d.Previous
+	}
+	return d
+}
+
+// replacing keeps the last verified version of old while d is processed. A
+// document that moved, or belongs to an epoch snapshot, is not carried over.
+func (d documentRecord) replacing(old documentRecord) documentRecord {
+	d.Previous = nil
+	last := old.readable()
+	if last.committed() && last.Epoch == "" && d.Epoch == "" && last.Scope == d.Scope && last.projectID() == d.projectID() &&
+		canonicalVisibility(last.Visibility) == canonicalVisibility(d.Visibility) {
+		last.Previous = nil
+		d.Previous = &last
+	}
+	return d
 }
 
 func (d documentRecord) committed() bool { return !d.Uncommitted && !d.Purged && !d.Superseded }
@@ -233,6 +263,7 @@ type engine struct {
 	client  *hindsightClient
 	dir     string
 	changed func(string)
+	recalls *heldRecalls
 }
 
 func (e *engine) snapshot() (config, *hindsightClient, string, func(string)) {

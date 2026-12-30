@@ -7,6 +7,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantshare"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -22,6 +23,46 @@ type OwnerReceipts struct {
 	byItemID        map[string]string // item_id -> content_digest
 	firstTurnDigest string
 	hasFirstTurn    bool
+	byDigest        map[string][]sentReceipt // for a stored copy that lost its client_msg_id
+}
+
+type sentReceipt struct {
+	clientMsgID string
+	at          time.Time
+}
+
+// receiptLinkWindow is how far the receipt of a send may be from its item.
+const receiptLinkWindow = 2 * time.Minute
+
+// terminalImageNotes are the lines the assistant's terminal puts before words sent with pictures.
+var terminalImageNotes = lazyre.New(`^(?:\[Image attached: [^\]]*persona-tui-[^\]]*image-\d+-\d+\.(?:png|jpe?g|gif|webp)\]\s*)+`)
+
+// Linked is it with the owner's own words and send id, when a receipt proves them exactly: without the terminal's
+// picture notes, and with the client_msg_id the stored copy lacks. The words must be the receipt's, sent within
+// receiptLinkWindow of the item. Anything else comes back unchanged and is verified as usual.
+func (r OwnerReceipts) Linked(it proto.Item) proto.Item {
+	if it.Role != "user" || it.Kind != proto.KindText || it.FullSize > 0 || it.From != "" || it.Injected != nil || it.Source != nil || it.Botmux != nil {
+		return it
+	}
+	own := it
+	own.Text = terminalImageNotes.ReplaceAllString(it.Text, "")
+	_, digest, ok := assistantshare.PrepareOwnerTypedReceipt(own.Text)
+	if !ok {
+		return it
+	}
+	if it.ClientMsgID != "" {
+		if r.byClientMsgID[it.ClientMsgID] == digest {
+			return own
+		}
+		return it
+	}
+	for _, sent := range r.byDigest[digest] {
+		if !sent.at.IsZero() && it.TS.Sub(sent.at).Abs() <= receiptLinkWindow {
+			own.ClientMsgID = sent.clientMsgID
+			return own
+		}
+	}
+	return it
 }
 
 // NewOwnerReceipts builds an immutable OwnerReceipts lookup from persisted receipt rows.
@@ -43,6 +84,10 @@ func NewOwnerReceipts(rows []db.AssistantShareReceipt) OwnerReceipts {
 			}
 			if _, exists := out.byClientMsgID[r.ClientMsgID]; !exists {
 				out.byClientMsgID[r.ClientMsgID] = r.ContentDigest
+				if out.byDigest == nil {
+					out.byDigest = map[string][]sentReceipt{}
+				}
+				out.byDigest[r.ContentDigest] = append(out.byDigest[r.ContentDigest], sentReceipt{r.ClientMsgID, r.CreatedAt})
 			}
 		}
 		if r.ItemID != "" {
@@ -60,12 +105,20 @@ func NewOwnerReceipts(rows []db.AssistantShareReceipt) OwnerReceipts {
 // LoadOwnerReceipts loads persisted write-once owner receipts for conversation (machine, session), including any
 // logical conversation segments and machine aliases known to opts. Errors or unsupported stores fail closed.
 func (o Options) LoadOwnerReceipts(ctx context.Context, store any, machine, session string) OwnerReceipts {
+	receipts, _ := o.LoadOwnerReceiptsChecked(ctx, store, machine, session)
+	return receipts
+}
+
+// LoadOwnerReceiptsChecked reports a failed read so an incremental consumer
+// never permanently skips a turn while its authorization record is unavailable.
+func (o Options) LoadOwnerReceiptsChecked(ctx context.Context, store any, machine, session string) (OwnerReceipts, bool) {
 	rs, ok := store.(OwnerReceiptStore)
 	if !ok || rs == nil || machine == "" || session == "" {
-		return OwnerReceipts{}
+		return OwnerReceipts{}, false
 	}
 	type key struct{ machine, session string }
 	seen := map[key]bool{}
+	complete := true
 	var rows []db.AssistantShareReceipt
 	add := func(m, sid string) {
 		if m == "" || sid == "" || seen[key{m, sid}] {
@@ -74,6 +127,7 @@ func (o Options) LoadOwnerReceipts(ctx context.Context, store any, machine, sess
 		seen[key{m, sid}] = true
 		got, err := rs.AssistantShareReceipts(ctx, m, sid)
 		if err != nil {
+			complete = false
 			return
 		}
 		rows = append(rows, got...)
@@ -99,7 +153,7 @@ func (o Options) LoadOwnerReceipts(ctx context.Context, store any, machine, sess
 			}
 		}
 	}
-	return NewOwnerReceipts(rows)
+	return NewOwnerReceipts(rows), complete
 }
 
 // Matches reports whether it is corroborated by a durable write-once owner receipt.

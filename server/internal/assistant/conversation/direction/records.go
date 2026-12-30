@@ -32,7 +32,9 @@ func (o *Owner) Promote(ctx context.Context, id, machine, project, title string)
 		o.m[id] = d
 	}
 	prev := convpins.PromoteDirectionRecord(d.Outside != nil, &d.MachineID, &d.EndedAt, &d.LastEndedAt, &d.At, &d.By, &d.ConversationOnly, machine, ByUser, now)
-	d.Project = cmp.Or(project, d.Project)
+	if project != "" && project != d.Project {
+		d.Project, d.ProjectSince = project, now
+	}
 	if name := CleanName(title); name != "" && d.Name == "" {
 		d.Name, d.NameBy = name, ByUser
 	}

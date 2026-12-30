@@ -160,7 +160,7 @@ func (a access) sharedOnly() bool {
 }
 
 func (a access) allowsDocument(d documentRecord) bool {
-	if !d.committed() || !a.permits(d.Scope, d.Visibility) {
+	if !d.committed() || !a.permits(d.Scope, d.Visibility) || !a.trialAllows(d) {
 		return false
 	}
 	if !a.separate && a.topic == "" && !a.allTopics && d.projectID() != "" && !slices.Contains(a.Scopes, scope{"project", d.projectID()}) {

@@ -32,6 +32,11 @@ func (c *Component) BindExtensions(host any) {
 	c.bindImporter(history)
 	c.memoryRetainer, _ = host.(MemoryRetainer)
 	c.workspaces, _ = host.(WorkspaceProvider)
+	if binder, ok := host.(interface {
+		BindConversationEvidence(func(context.Context, map[string]string) (map[string][]string, func(string) bool))
+	}); ok {
+		binder.BindConversationEvidence(c.conversationEvidence)
+	}
 }
 
 // MemoryRetainConfigured reports whether the owner enabled the authorized primary writer. Prompt and node policy use
@@ -351,6 +356,9 @@ func (c *Component) supersedeSummary(ctx context.Context, consumer kbwire.EventC
 
 func (c *Component) retainSummaryMaterial(ctx context.Context, e *kb.Engine, consumer kbwire.EventConsumer, ref kbwire.DurableSourceRef, pending *kbwire.RetainPending, event kbwire.DurableEvent) (*kbwire.RetainMaterial, error) {
 	position := event.Position
+	if c.skipTrialSummary(ctx, e, consumer, ref) {
+		return nil, nil
+	}
 	material, status, err := e.Store.ReadSummaryRef(ref)
 	if err != nil {
 		return nil, err

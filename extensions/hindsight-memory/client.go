@@ -21,8 +21,10 @@ import (
 )
 
 type config struct {
-	StandingPages     bool     `json:"standing_pages"`
-	StandingProjects  string   `json:"standing_projects"`
+	StandingPages       bool   `json:"standing_pages"`
+	StandingProjects    string `json:"standing_projects"`
+	ConversationSources string `json:"conversation_sources"`
+
 	DocumentOnly      bool     `json:"document_only_observations"`
 	Endpoint          string   `json:"endpoint"`
 	Enabled           bool     `json:"enabled"`
@@ -60,6 +62,9 @@ func localEndpoint(host string) bool {
 }
 
 func normalizeConfig(c config, key string) (config, error) {
+	if c.ConversationSources != "" && len(ext.ExperimentalConversationSources(c.ConversationSources)) == 0 {
+		return c, invalid("Invalid conversation selection.")
+	}
 	if c.BankPrefix == "" {
 		c.BankPrefix = "persona"
 	}
