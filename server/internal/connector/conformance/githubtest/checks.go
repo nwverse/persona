@@ -25,6 +25,7 @@ const SnapshotTool = "github_ci_snapshot_v1"
 func ChecksHandler(t *testing.T, limited *atomic.Bool, calls *atomic.Int32) http.Handler {
 	t.Helper()
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Local service discovery probes the server root without credentials.
 		if r.Method == http.MethodGet && r.URL.Path == "/" && r.Header.Get("Authorization") == "" {
 			http.NotFound(w, r)
 			return

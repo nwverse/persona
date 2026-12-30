@@ -4,17 +4,16 @@ package extmgr
 
 import (
 	"context"
+	"github.com/nwverse/persona/server/internal/connector"
+	"github.com/nwverse/persona/server/internal/connector/conformance/githubtest"
+	"github.com/nwverse/persona/server/internal/connector/proc"
+	"github.com/nwverse/persona/server/internal/githubwire"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
 	"sync/atomic"
 	"testing"
 	"time"
-
-	"github.com/nwverse/persona/server/internal/connector"
-	"github.com/nwverse/persona/server/internal/connector/conformance/githubtest"
-	"github.com/nwverse/persona/server/internal/connector/proc"
-	"github.com/nwverse/persona/server/internal/githubwire"
 )
 
 func TestGitHubChecksUsesOnlyTheWatchedHost(t *testing.T) {
@@ -30,9 +29,11 @@ func TestGitHubChecksUsesOnlyTheWatchedHost(t *testing.T) {
 		}
 	}
 }
+
 func TestGitHubChecksDoesNotQueryOtherHost(t *testing.T) {
 	var otherCalls atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Local service discovery probes the server root without credentials.
 		if r.Method == http.MethodGet && r.URL.Path == "/" && r.Header.Get("Authorization") == "" {
 			http.NotFound(w, r)
 			return
