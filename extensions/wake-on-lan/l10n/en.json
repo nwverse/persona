@@ -1,0 +1,5 @@
+{
+  "name": "Wake on LAN",
+  "description": "Sends a wake-up packet to a sleeping computer on your own network, from another of your computers that is online there. You register the computers that may be woken; each wake needs your approval and is recorded. Wake-on-LAN gives no answer, so Persona can say that the packet was sent, not that the computer woke.",
+  "tags": ["Wake-on-LAN", "Computers", "Home network"]
+}

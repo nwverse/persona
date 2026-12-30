@@ -1,0 +1,74 @@
+{
+  "manifest_version": 1,
+  "id": "wake-on-lan",
+  "name": "Wake on LAN",
+  "version": "0.1.0",
+  "icon": "assets/icon.png",
+  "description": "Sends a wake-up packet to a sleeping computer on your own network, from another of your computers that is online there. You register the computers that may be woken; each wake needs your approval and is recorded. Wake-on-LAN gives no answer, so Persona can say that the packet was sent, not that the computer woke.",
+  "publisher": "nwverse",
+  "homepage": "https://github.com/nwverse/persona/blob/main/docs/extensions/wake-on-lan.md",
+  "tags": ["Wake-on-LAN", "Computers", "Home network"],
+  "engines": {"persona": ">=202612081410", "extension_protocol": 1},
+  "activation_events": ["on_startup"],
+  "settings_check": true,
+  "runtime": {
+    "command": {
+      "linux-amd64": "bin/wake-on-lan-linux-amd64",
+      "linux-arm64": "bin/wake-on-lan-linux-arm64",
+      "darwin-arm64": "bin/wake-on-lan-darwin-arm64",
+      "darwin-amd64": "bin/wake-on-lan-darwin-amd64"
+    }
+  },
+  "node": {
+    "command": {
+      "linux-amd64": "bin/wake-on-lan-linux-amd64",
+      "linux-arm64": "bin/wake-on-lan-linux-arm64",
+      "darwin-arm64": "bin/wake-on-lan-darwin-arm64",
+      "darwin-amd64": "bin/wake-on-lan-darwin-amd64"
+    },
+    "args": ["node"],
+    "machines": "machines"
+  },
+  "permissions": {"hub": ["decisions.raise"]},
+  "contributes": {
+    "cloud_hosts": [{"id": "lan", "name": "Wake on LAN", "vendor": "lan"}]
+  },
+  "configuration": {
+    "type": "object",
+    "properties": {
+      "machines": {
+        "type": "array",
+        "title": "Computers that send the packet",
+        "description": "Pick computers that stay on, on the same network as the ones to wake.",
+        "items": {"type": "string", "format": "machine", "x-os": ["darwin", "linux"]},
+        "maxItems": 8,
+        "x-confirm": "Persona runs the Wake on LAN program on this computer. When you approve a wake, it sends a wake-up packet to this computer's own network, and only for the computers registered here."
+      },
+      "devices": {
+        "type": "array",
+        "title": "Computers that may be woken",
+        "description": "Only these can be woken. Wake-on-LAN must be on in each one's firmware and system settings.",
+        "maxItems": 32,
+        "items": {
+          "type": "object",
+          "required": ["name", "mac", "address"],
+          "properties": {
+            "name": {"type": "string", "title": "Name", "minLength": 1, "maxLength": 60},
+            "mac": {
+              "type": "string",
+              "title": "MAC address",
+              "description": "Of the network adapter that stays powered, for example 02:00:5e:10:00:01.",
+              "maxLength": 17
+            },
+            "address": {
+              "type": "string",
+              "title": "Usual IPv4 address",
+              "description": "Its address on your network. It picks which network the packet goes to.",
+              "maxLength": 15
+            }
+          }
+        }
+      }
+    }
+  }
+}

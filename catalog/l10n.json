@@ -3194,5 +3194,25 @@
         "Doubao"
       ]
     }
+  },
+  "wake-on-lan": {
+    "en": {
+      "name": "Wake on LAN",
+      "description": "Sends a wake-up packet to a sleeping computer on your own network, from another of your computers that is online there. You register the computers that may be woken; each wake needs your approval and is recorded. Wake-on-LAN gives no answer, so Persona can say that the packet was sent, not that the computer woke.",
+      "tags": [
+        "Wake-on-LAN",
+        "Computers",
+        "Home network"
+      ]
+    },
+    "ja": {
+      "name": "Wake on LAN",
+      "description": "オンラインの別のコンピューターから、同じネットワークでスリープ中のコンピューターへ起動パケットを送信します。起動できるのは登録したコンピューターだけで、毎回あなたの承認が必要で、記録が残ります。Wake-on-LAN には応答がないため、Persona が伝えられるのはパケットを送信したことまでで、起動したかどうかは分かりません。",
+      "tags": [
+        "Wake-on-LAN",
+        "コンピューター",
+        "ホームネットワーク"
+      ]
+    }
   }
 }

@@ -264,6 +264,14 @@
       "license_url": "https://raw.githubusercontent.com/nwverse/persona/main/extensions/doubao-asr/assets/LICENSE",
       "license_file": "assets/LICENSE",
       "attribution": "Original artwork drawn for the doubao-asr extension by its contributor from flat geometric shapes via extensions/doubao-asr/tools/draw_icon.go; it depicts no existing character and is not the mark of any external service."
+    },
+    "wake-on-lan-original": {
+      "repository": "https://github.com/nwverse/persona",
+      "revision": "main",
+      "license": "MIT",
+      "license_url": "https://raw.githubusercontent.com/nwverse/persona/main/extensions/wake-on-lan/assets/LICENSE",
+      "license_file": "assets/LICENSE",
+      "attribution": "Original artwork drawn for the wake-on-lan extension from flat geometric shapes via extensions/wake-on-lan/tools/draw_icon.py; it is not the mark of any external service."
     }
   },
   "icons": {
@@ -2007,6 +2015,17 @@
       "height": 512,
       "trademark_owner": "doubao-asr contributors",
       "usage": "Original icon of this Persona transcription extension, drawn from flat geometric shapes (microphone, sound-wave bars and transcript lines) by tools/draw_icon.go; it depicts no existing character and is not the mark of any external service. Doubao and ByteDance marks identify the public service this integration talks to and imply no affiliation or endorsement."
+    },
+    "wake-on-lan": {
+      "path": "assets/icon.png",
+      "source_id": "wake-on-lan-original",
+      "source_url": "https://raw.githubusercontent.com/nwverse/persona/main/extensions/wake-on-lan/tools/draw_icon.py",
+      "sha256": "d8aeec5b142af3df7de750b979748c3291abfd6fd4e0d2eba072952139b9db08",
+      "format": "png",
+      "width": 512,
+      "height": 512,
+      "trademark_owner": "nwverse",
+      "usage": "Original icon of this Persona extension: a monitor and a power mark from flat geometric shapes."
     }
   }
 }

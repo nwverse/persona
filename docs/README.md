@@ -249,6 +249,7 @@ see [Extensions](#extensions).
 - [`docs/extensions/project-hub.md`](extensions/project-hub.md) Project coordination, causal evolution topology and controlled KB write-back
 - [`docs/extensions/model-vitals.md`](extensions/model-vitals.md) Local model speed, reasoning and tool telemetry
 - [`docs/extensions/sentry.md`](extensions/sentry.md) Log collection
+- [`docs/extensions/wake-on-lan.md`](extensions/wake-on-lan.md) Wake a sleeping computer on your network
 
 #### Organize conversations and knowledge
 
