@@ -80,7 +80,7 @@ func MatchesFastCue(body string, includeDecisions, expandedEnabled bool) (matche
 }
 
 // ArmFastNextRun makes the next fast run advance every current unit's cursor
-// without calling the model. It is used at process start and 0 -> enabled.
+// without calling the model. It is used only for the 0 -> enabled transition.
 func (c *Curator) ArmFastNextRun() {
 	if c != nil {
 		c.fastArmRequired.Store(true)

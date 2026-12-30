@@ -62,10 +62,12 @@ type dispositionArgs struct {
 func correctionEntryID(id string) string { return stripMemoryIDPrefix(strings.TrimSpace(id)) }
 
 func (a *app) dispositionSnapshot() *store.State {
+	base := a.c.St.S
 	if snap := a.c.Live.Snapshot(); snap != nil && snap.State != nil {
-		return snap.State
+		base = snap.State
 	}
-	return a.c.St.S
+	st, _, _ := a.c.EffectiveState(base)
+	return st
 }
 
 func ruleForCorrection(ls *ledger.State, e *entry.Entry) *ledger.LedgerRule {
@@ -103,6 +105,10 @@ func dispositionJSON(v any) (string, error) {
 func correctionDailySuggestion(e *entry.Entry, ls *ledger.State) (map[string]any, string) {
 	if e == nil {
 		return nil, "daily mapping has not processed this correction yet"
+	}
+	if r := ruleForCorrection(ls, e); r != nil && r.Status != ledger.StatusRetired && r.MergedInto == "" {
+		// The existing ledger link is a real prior daily-map judgment, not a guess.
+		return map[string]any{"action": "merge", "rule_id": r.ID}, ""
 	}
 	sug := e.MapSuggestion
 	pendingDay := entry.FastHotDay(e)
@@ -252,7 +258,7 @@ func dispositionNamedRule(ls *ledger.State, id string) (*ledger.LedgerRule, erro
 	return r, nil
 }
 
-func (a *app) validateDispositions(ls *ledger.State, st *store.State, ds []dispositionDecision) error {
+func (a *app) validateDispositions(ls *ledger.State, st, pending *store.State, ds []dispositionDecision) error {
 	if len(ds) == 0 || len(ds) > 50 {
 		return errors.New("decisions: 1..50 required")
 	}
@@ -269,6 +275,11 @@ func (a *app) validateDispositions(ls *ledger.State, st *store.State, ds []dispo
 			}
 			seenCorrections[cid] = true
 			if e := st.Entries[cid]; e == nil || !e.Live() {
+				if pending != nil {
+					if pe := pending.Entries[cid]; pe != nil && pe.Live() {
+						return fmt.Errorf("correction %s is not persisted yet; retry shortly", cid)
+					}
+				}
 				return fmt.Errorf("correction %s not found or not live", cid)
 			}
 		}
@@ -465,7 +476,8 @@ func (a *app) dispositionWriteTool(ctx context.Context, raw json.RawMessage) (st
 		return a.undoDispositionLocked(h, in.UndoOpID)
 	}
 	st := a.c.St.S
-	if err := a.validateDispositions(h.Snapshot(), st, in.Decisions); err != nil {
+	visible, _, _ := a.c.EffectiveState(st)
+	if err := a.validateDispositions(h.Snapshot(), st, visible, in.Decisions); err != nil {
 		return "", err
 	}
 	before := h.Snapshot().Clone()
