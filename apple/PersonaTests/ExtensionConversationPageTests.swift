@@ -107,6 +107,39 @@ struct ExtensionConversationPageTests {
         #expect(hub.sent("POST", Self.resolve).count == 3)
     }
 
+    @Test func samePageReopensOnlyWithMatchingProofAndClearsItOnExit() async throws {
+        let hub = FakeHub(), host = Host(), presenter = ExtensionConversationHostController(actions: .live)
+        let page = try await open(hub, host, presenter, reply: Self.unbound)
+        let row = Self.row.replacingOccurrences(of: "true", with: #"true,"space":"notes""#)
+        hub.on("GET", "/api/v1/sessions", json: row)
+        hub.on("POST", Self.resolve, json: Self.active)
+        hub.on("POST", Self.send) { request in
+            let input = try #require(JSONSerialization.jsonObject(with: request.body ?? Data()) as? [String: Any])
+            let id = try #require(input["operation_id"] as? String)
+            hub.on("GET", "/api/v1/assistant/turns/" + id, json:
+                #"{"operation_id":"\#(id)","state":"done","session":{"machine_id":"box","session_id":"thread","space":"notes"}}"#)
+            return Data((String(Self.active.dropLast()) + #","turn_id":"\#(id)"}"#).utf8)
+        }
+        presenter.setDraft("Question")
+        #expect(await presenter.sendDraft())
+        try await settle(presenter)
+        let completed = try #require(page.completedConversation)
+        let path = "/api/v1/assistant/turns/" + completed.operation.uuidString.lowercased()
+        presenter.dismiss()
+        _ = await page.perform(.init(id: "open"))
+        try await settle(presenter)
+        #expect(presenter.displayState.showsEmbeddedChat)
+        #expect(hub.sent("GET", path).count == 2 && hub.sent("POST", Self.send).count == 1)
+
+        presenter.dismiss()
+        hub.on("GET", path, json: #"{"operation_id":"other","state":"done","session":{"machine_id":"box","session_id":"thread","space":"notes"}}"#)
+        _ = await page.perform(.init(id: "open"))
+        try await settle(presenter)
+        #expect(!presenter.displayState.showsEmbeddedChat && !presenter.displayState.canOpenFull)
+        page.setVisible(false)
+        #expect(page.completedConversation == nil && presenter.activeVisit == nil)
+    }
+
     @Test func onlyHostSpaceCanAuthorizeTheExactRow() async throws {
         for (proof, space, allowed) in [(true, "notes", true), (true, "other", false),
                                         (false, "notes", false), (true, "", false), (false, "", true)] {
@@ -168,12 +201,12 @@ struct ExtensionConversationPageTests {
     }
 
     @Test func refusalsAndRevocation() async throws {
-        for (status, code) in [(403, "denied"), (404, "workspace_unavailable"), (409, "operation_reused"), (503, "start_unavailable")] {
+        for (status, code) in [(403, "denied"), (404, "workspace_unavailable"), (409, "operation_reused"), (503, "start_unavailable"), (503, "")] {
             let hub = FakeHub(), host = Host(), presenter = ExtensionConversationHostController(actions: .live)
             let page = try await open(hub, host, presenter, reply: Self.unbound)
             let visit = try #require(presenter.activeVisit)
             presenter.setDraft("Private")
-            hub.on("POST", Self.send) { _ in throw APIError(status: status, message: "", fields: ["code": code]) }
+            hub.on("POST", Self.send) { _ in throw APIError(status: status, message: "", fields: code.isEmpty ? [:] : ["code": code]) }
             #expect(await presenter.sendDraft() == false)
             if status == 403 || status == 404 {
                 #expect(!visit.isCurrent && visit.draft.isEmpty && page.conversationAccess == nil)
@@ -216,7 +249,7 @@ struct ExtensionConversationPageTests {
                 : #"{"status":"unbound","revision":0,"start_available":false}"#
             let page = try await open(hub, host, presenter, reply: reply)
             #expect(presenter.displayState.showsEmbeddedChat == archived)
-            #expect(!presenter.displayState.canOpenFull)
+            #expect(!presenter.displayState.canOpenFull && !presenter.displayState.canSendDraft)
             #expect(await presenter.sendDraft() == false)
             #expect(await presenter.startNew() == false)
             #expect(hub.sent("POST", Self.send).isEmpty && hub.sent("POST", Self.replace).isEmpty)

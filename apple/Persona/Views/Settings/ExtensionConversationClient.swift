@@ -88,6 +88,24 @@ extension ExtensionConversation {
         do {
             let reply = try await post(.resolve(intent))
             try checkVisit()
+            // Same page, same object, same revision. A dismissed panel retains no
+            // draft or space authority. Read the manager's receipt again before routing.
+            if let completed = page?.completedConversation {
+                if reply.spaceID == nil, let target = reply.conversation,
+                   completed.matches(origin, intent), let previous = completed.admission,
+                   previous.revision == reply.revision, previous.conversation == target {
+                    let id = completed.operation.uuidString.lowercased()
+                    let turn: ExtensionConversationReceipt = try await request("/api/v1/assistant/turns/" + id)
+                    try checkVisit()
+                    guard turn.operationID == id, turn.state == .done, let session = turn.session,
+                          session.machineID == target.mid, session.sessionID == target.sid,
+                          let space = session.space, !space.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                        return unavailable
+                    }
+                    return accept(reply, space: space)
+                }
+                page?.completedConversation = nil
+            }
             return accept(reply)
         } catch let error as APIError where error.status == 503 {
             return unavailable
@@ -117,7 +135,7 @@ extension ExtensionConversation {
             pending.admission = reply
             page.pendingConversation = pending
             processing = true
-        } catch let error as APIError where (400..<500).contains(error.status) || error.code == "start_unavailable" {
+        } catch let error as APIError where (400..<500).contains(error.status) || error.status == 503 {
             try checkVisit()
             page.pendingConversation = nil
             submittedDraft = nil
@@ -171,6 +189,11 @@ extension ExtensionConversation {
                               admitted.spaceID == current.spaceID else { return uncertain }
                     }
                     page?.pendingConversation = nil
+                    if session.space != nil && current.spaceID == nil {
+                        var completed = pending
+                        completed.admission = current
+                        page?.completedConversation = completed
+                    }
                     if draft == submittedDraft { draft = "" }
                     submittedDraft = nil
                     return accept(current, space: session.space)

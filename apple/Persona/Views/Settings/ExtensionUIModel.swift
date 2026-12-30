@@ -319,6 +319,7 @@ extension APIClient {
     @ObservationIgnored var mountedAccess: ConversationAccess?
     @ObservationIgnored var conversation: ExtensionConversation?
     @ObservationIgnored var pendingConversation: ExtensionConversation.Pending?
+    @ObservationIgnored var completedConversation: ExtensionConversation.Pending?
     private(set) var confirmation: ExtensionPageStream.Frozen?
     @ObservationIgnored private var confirmReply: CheckedContinuation<Outcome, Never>?
     var managesConfirmation: Bool { stream?.supported == true }
@@ -327,12 +328,14 @@ extension APIClient {
 
     func revokeConversationAccess() {
         pendingConversation = nil
+        completedConversation = nil
         mountedAccess = nil
         closeConversation()
     }
 
     func leaveConversationPage() {
         pendingConversation = nil
+        completedConversation = nil
         generation += 1
         closeConversation()
     }

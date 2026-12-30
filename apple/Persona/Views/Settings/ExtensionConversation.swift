@@ -206,6 +206,7 @@ extension ExtensionViewModel {
     func presentConversation(_ intent: ExtensionConversationIntent, access: ConversationAccess?) -> Bool {
         guard let access, access == conversationAccess, let host = conversationHost else { return false }
         if let pending = pendingConversation, !pending.matches(access.origin, intent) { pendingConversation = nil }
+        if let completed = completedConversation, !completed.matches(access.origin, intent) { completedConversation = nil }
         var draft = ""
         if let previous = conversation, previous.origin == access.origin,
            previous.intent.scope == intent.scope, previous.intent.objectRef == intent.objectRef {

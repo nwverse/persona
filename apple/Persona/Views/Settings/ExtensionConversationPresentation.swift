@@ -297,7 +297,9 @@ nonisolated enum ExtensionConversationCopy {
         activeVisit?.isCurrent == true && layoutMode == .sheet
     }
 
-    var canSendDraft: Bool { actions?.sendDraft != nil }
+    var canSendDraft: Bool {
+        binding.showsSendAction && !verifyingSession && actions?.sendDraft != nil
+    }
 
     var headerTitle: String {
         ExtensionConversationDisplayState.resolveHeaderTitle(
@@ -321,7 +323,7 @@ nonisolated enum ExtensionConversationCopy {
             binding: binding,
             draft: draft,
             canSendDraft: canSendDraft,
-            canSubmitDraft: binding.showsSendAction && !trimmedDraft.isEmpty && busyAction == nil && currentVisit != nil,
+            canSubmitDraft: binding.showsSendAction && !verifyingSession && !trimmedDraft.isEmpty && busyAction == nil && currentVisit != nil,
             canOpenFull: verified != nil && busyAction == nil && !binding.showsArchivedBanner,
             verifiedSessionKey: verified,
             verifyingSession: verifyingSession,
