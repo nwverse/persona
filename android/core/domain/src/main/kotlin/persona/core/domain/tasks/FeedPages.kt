@@ -157,9 +157,11 @@ internal class FeedPages(
     val plans = LinkedHashMap<String, TaskPlan>()
     /** When the page that has a plan was asked for ([ChangeLog.ask]). */
     private val plansAsked = HashMap<String, Long>()
-    /** Every plan of the manager that waits for its start; null: no page said. */
+    /** Open plans the conversation's `pending_plan_ids` named (Main excludes Health and hidden spaces); null: no page said. */
     var pendingPlans: Set<String>? = null
         private set
+    /** Every plan id any page of this read named in `pending_plan_ids`. */
+    val seenPendingPlans = HashSet<String>()
     var pendingPlansAsked = 0L
         private set
     var taskCards: LinkedHashMap<String, AssistantTaskCard>? = null
@@ -182,6 +184,7 @@ internal class FeedPages(
         page.pendingPlanIds?.let { ids ->
             if (pendingPlans == null) pendingPlansAsked = asked
             pendingPlans = pendingPlans.orEmpty() + ids
+            seenPendingPlans += ids
         }
         take(page, asked)
     }
@@ -190,6 +193,7 @@ internal class FeedPages(
     fun add(page: FeedResponse, asked: Long = 0L) {
         page.pendingPlanIds?.let { ids ->
             pendingPlans = ids.toSet()
+            seenPendingPlans += ids
             pendingPlansAsked = asked
         }
         take(page, asked)

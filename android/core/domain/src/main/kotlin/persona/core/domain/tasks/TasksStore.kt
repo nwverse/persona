@@ -343,6 +343,8 @@ class TasksStore(
     private val feedOwners = HashMap<String, String?>()
     /** Whose read brought a plan, and when it was asked for. No entry: an event or an action did. */
     private val planReads = HashMap<String, PlanRead>()
+    /** Plans a main feed's `pending_plan_ids` has named as open, by the manager whose index it was. */
+    private val indexedPendingPlans = HashMap<String, String?>()
     /** Up to where the hub has told of each conversation's feed. No entry: it was not read, or has been forgotten. */
     private val feedMarks = mutableMapOf<String, FeedMark>()
     /**
@@ -414,6 +416,7 @@ class TasksStore(
     private fun changedPlan(plan: TaskPlan) = synchronized(feedLock) {
         feedChanges.note(planKey(plan.id))
         planReads.remove(plan.id)
+        if (!plan.isPendingStart) indexedPendingPlans.remove(plan.id)
         putPlans(mapOf(plan.id to plan))
     }
 
@@ -1562,6 +1565,7 @@ class TasksStore(
         if (gone.isEmpty()) return
         for (id in gone) {
             planReads.remove(id)
+            indexedPendingPlans.remove(id)
             feedChanges.note(readPlanKey(id))
         }
         _plans.update { it - gone }
@@ -1631,6 +1635,15 @@ class TasksStore(
     private fun hasRoomForEarlier(conversation: String): Boolean = earlierNeeds[conversation]?.let { room(conversation) >= it } != false
 
     /**
+     * Called holding [feedLock]: whether [read]'s `pending_plan_ids` authoritatively covers [plan]. Main's index excludes
+     * visibility-filtered spaces such as Health, so it only prunes its own plans and plans its manager's index has named.
+     */
+    private fun pendingIndexCovers(id: String, plan: TaskPlan, read: FeedRead, pages: FeedPages): Boolean =
+        (plan.conversation.isNotBlank() && plan.conversation == read.conversation) ||
+            id in pages.seenPendingPlans ||
+            (id in indexedPendingPlans && indexedPendingPlans[id] == read.owner)
+
+    /**
      * Called holding [feedLock]. Plans are the same ones in every conversation, whose reads overtake each other: of two
      * copies the one asked for later counts, except that a plan found settled is not open again in an answer that was on its
      * way by then.
@@ -1640,24 +1653,32 @@ class TasksStore(
         val open = pages.pendingPlans
         when {
             feedChanges.changedSince(if (plan.isPendingStart) read.changes else asked, planKey(id)) -> false
-            plan.isPendingStart && open != null && id !in open && asked < pages.pendingPlansAsked -> false
+            plan.isPendingStart && open != null && id !in open && pendingIndexCovers(id, plan, read, pages) && asked < pages.pendingPlansAsked -> false
             !plan.isPendingStart || !feedChanges.changedSince(asked, readPlanKey(id)) -> true
             else -> _plans.value[id]?.isPendingStart == true && planReads[id]?.let { it.asked < asked } == true
         }
     }
 
-    /** Called holding [feedLock]. A plan the hub no longer names among the open ones is gone; [plans] are the ones to take in. */
+    /**
+     * Called holding [feedLock]. A plan whose pending state [read]'s index covers and no longer names among the open ones
+     * is gone; [plans] are the ones to take in.
+     */
     private fun putSnapshots(read: FeedRead, pages: FeedPages, plans: Map<String, TaskPlan>) {
         val open = pages.pendingPlans
         if (open != null) dropPlans { id, plan ->
-            plan.isPendingStart && id !in open && ownerOf(plan) == read.owner && !changedSince(pages.pendingPlansAsked, id)
+            plan.isPendingStart && id !in open && ownerOf(plan) == read.owner &&
+                pendingIndexCovers(id, plan, read, pages) && !changedSince(pages.pendingPlansAsked, id)
         }
         for (id in plans.keys) {
             planReads[id] = PlanRead(read.owner, pages.planAsked(id))
             feedChanges.note(readPlanKey(id))
         }
         putPlans(plans)
+        if (open != null) {
+            for (id in open) if (_plans.value[id]?.isPendingStart == true) indexedPendingPlans[id] = read.owner
+        }
         if (planReads.size > maxPlans * 2) planReads.keys.retainAll(_plans.value.keys)
+        if (indexedPendingPlans.size > maxPlans * 2) indexedPendingPlans.keys.retainAll(_plans.value.keys)
         pages.taskCards?.takeIf { it.isNotEmpty() }?.let { cards ->
             _taskCards.update { held ->
                 val merged = held[read.conversation].orEmpty().associateByTo(LinkedHashMap()) { it.id }

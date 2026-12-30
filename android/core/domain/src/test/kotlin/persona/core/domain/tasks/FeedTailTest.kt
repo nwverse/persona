@@ -813,6 +813,65 @@ class FeedTailTest {
         }
     }
 
+    /**
+     * Main's `pending_plan_ids` excludes visibility-filtered spaces such as Health (`pending_plans.go`), so a same-manager
+     * Main read must not prune Health's open plans or break its live pending signal (`activePendingSignals`).
+     */
+    @Test fun mainPendingPlanPruningPreservesHealthPlansAndPrunesCoveredOnes() = runBlocking {
+        for (manager in listOf("assistant", null)) {
+            val healthPlan = TaskPlan("hp", "health", state = "open")
+            val mainPlan = TaskPlan("mp", "main", state = "open")
+            val sidePlan = TaskPlan("sp", "side", state = "open")
+            val healthWsPlan = TaskPlan("health-ws", "health", state = "open")
+            val mainWsPlan = TaskPlan("main-ws", "main", state = "open")
+            var mainPending = listOf("mp", "sp")
+            var mainPlans: Map<String, TaskPlan> = mapOf("mp" to mainPlan, "sp" to sidePlan)
+            var healthPlans: Map<String, TaskPlan> = mapOf("hp" to healthPlan)
+            val hub = object : TasksApi by Hub(emptyList()) {
+                override fun feedPages(conversation: String) = object : FeedPageReader {
+                    override val owner = manager
+                    override suspend fun tail(cursor: String?) = FeedTail(
+                        when (conversation) {
+                            "main" -> FeedResponse(plans = mainPlans, pendingPlanIds = mainPending, watermark = now.toString())
+                            "health" -> FeedResponse(plans = healthPlans, watermark = now.toString())
+                            else -> FeedResponse(watermark = now.toString())
+                        },
+                        oldest = null,
+                    )
+                    override suspend fun read(since: String?, cursor: String?) = when (conversation) {
+                        "main" -> FeedResponse(plans = mainPlans, pendingPlanIds = mainPending, watermark = now.toString())
+                        "health" -> FeedResponse(plans = healthPlans, watermark = now.toString())
+                        else -> FeedResponse(watermark = now.toString())
+                    }
+                }
+            }
+            val store = store(hub)
+            // 1. Health feed loads its still-open plan (no pending_plan_ids on non-Main feeds).
+            store.load("health")
+            assertEquals(setOf("hp"), store.plans.value.keys)
+            assertEquals(setOf("hp"), activePendingSignals("health", emptyList(), store.plans.value).activePlanIds)
+            // 2. Same-manager Main read excludes Health from pending_plan_ids: Health plan stays live.
+            store.load("main")
+            assertEquals(setOf("hp", "mp", "sp"), store.plans.value.keys)
+            assertEquals(setOf("hp"), activePendingSignals("health", emptyList(), store.plans.value).activePlanIds)
+            // 3. WS delivers a Health plan and a Main plan; a later Main read with empty pending_plan_ids prunes Main's
+            //    own plans and previously Main-indexed plans, while preserving both Health plans.
+            connection.events.emit(TaskPlanEvent(healthWsPlan))
+            connection.events.emit(TaskPlanEvent(mainWsPlan))
+            assertEquals(setOf("hp", "mp", "sp", "health-ws", "main-ws"), store.plans.value.keys)
+            mainPending = emptyList()
+            mainPlans = emptyMap()
+            store.load("main")
+            assertEquals(setOf("hp", "health-ws"), store.plans.value.keys)
+            assertEquals(setOf("hp", "health-ws"), activePendingSignals("health", emptyList(), store.plans.value).activePlanIds)
+            // 4. Health's own tail read settles Health plans once they are no longer open.
+            healthPlans = emptyMap()
+            store.load("health", whole = true)
+            assertEquals(emptySet<String>(), store.plans.value.keys)
+            assertEquals(emptySet<String>(), activePendingSignals("health", emptyList(), store.plans.value).activePlanIds)
+        }
+    }
+
     /** The to-dos were read once, and are asked for again as the feed is read: only that answer tells of the new task. */
     @Test fun aRunningTasksCardIsKeptThoughTheToDosReadBeforeDoNotHaveIt() {
         for (tail in listOf(null, 3)) for (kind in listOf("task", "start_remedy")) for (asked in listOf(true, false)) {
